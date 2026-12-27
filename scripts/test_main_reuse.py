@@ -119,7 +119,7 @@ class ScopeHash(unittest.TestCase):
         ).strip()
 
     def test_scope_rules(self):
-        # ci-linux keeps the workflows checked by test_main_reuse.py and excludes only ffmpeg-oldest/ffmpeg-text/whisper/tag/prune-tmp-branches.
+        # ci-linux keeps the workflows checked by test_main_reuse.py and excludes only tag/prune-tmp-branches.
         self.assertTrue(m.in_scope("ci-linux", "brand_new_dir/file.txt"))
         for kept in (
             ".github/workflows/ci.yml",
@@ -127,18 +127,24 @@ class ScopeHash(unittest.TestCase):
             ".github/workflows/ffmpeg-devices-macos.yml",
             ".github/workflows/ffmpeg-web.yml",
             ".github/workflows/ffmpeg-windows.yml",
-        ):
-            self.assertTrue(m.in_scope("ci-linux", kept), kept)
-        for excluded in (
             ".github/workflows/ffmpeg-oldest.yml",
             ".github/workflows/ffmpeg-text.yml",
             ".github/workflows/whisper.yml",
+        ):
+            self.assertTrue(m.in_scope("ci-linux", kept), kept)
+        for excluded in (
             ".github/workflows/tag.yml",
             ".github/workflows/prune-tmp-branches.yml",
         ):
             self.assertFalse(m.in_scope("ci-linux", excluded), excluded)
-        self.assertFalse(m.in_scope("ci-macos", ".github/workflows/prune-tmp-branches.yml"))
-        self.assertFalse(m.in_scope("ci-windows", ".github/workflows/prune-tmp-branches.yml"))
+        for mac_win_excluded in (
+            ".github/workflows/ffmpeg-oldest.yml",
+            ".github/workflows/ffmpeg-text.yml",
+            ".github/workflows/whisper.yml",
+            ".github/workflows/prune-tmp-branches.yml",
+        ):
+            self.assertFalse(m.in_scope("ci-macos", mac_win_excluded), mac_win_excluded)
+            self.assertFalse(m.in_scope("ci-windows", mac_win_excluded), mac_win_excluded)
 
         # ci-macos keeps whisper/native, aio/audio_out markdown, and unknown paths.
         self.assertTrue(m.in_scope("ci-macos", "future_pkg/src/main.pion"))
@@ -240,6 +246,135 @@ class ScopeHash(unittest.TestCase):
         self.assertFalse(m.in_scope("ffmpeg-web", "packages/ffmpeg/native/pion_ffmpeg_rgba_test.h"))
         self.assertFalse(m.in_scope("ffmpeg-web", "packages/ffmpeg/native/pion_ffmpeg_fake.h"))
         self.assertFalse(m.in_scope("ffmpeg-web", "packages/ffmpeg/native/sub/a.h"))
+
+        # ffmpeg-text covers packages/ffmpeg (excluding web/, bench/, *.md) plus locks/workflow/script.
+        for hit in (
+            ".github/workflows/ffmpeg-text.yml",
+            "scripts/main_reuse.py",
+            "pion.lock",
+            "pion.toml",
+            "packages/ffmpeg/pion.toml",
+            "packages/ffmpeg/bundled/prebuilt.tsv",
+            "packages/ffmpeg/e2e/text/src/main.pion",
+            "packages/ffmpeg/src/ffmpeg.pion",
+            "packages/ffmpeg/native/pion_ffmpeg.c",
+        ):
+            self.assertTrue(m.in_scope("ffmpeg-text", hit), hit)
+        for miss in (
+            "packages/ffmpeg/web/src/index.mjs",
+            "packages/ffmpeg/web/README.md",
+            "packages/ffmpeg/bench/against.sh",
+            "packages/ffmpeg/README.md",
+            "packages/ffmpeg/e2e/text/README.md",
+            # Documentation only; not used by the build or subtitle test.
+            "packages/ffmpeg/bundled/README.md",
+            "packages/whisper/src/whisper.pion",
+            "README.md",
+        ):
+            self.assertFalse(m.in_scope("ffmpeg-text", miss), miss)
+
+        # ffmpeg-windows matches ffmpeg-windows.yml paths plus main_reuse.py.
+        for hit in (
+            ".github/workflows/ffmpeg-windows.yml",
+            "scripts/main_reuse.py",
+            "packages/ffmpeg/bundled/prebuilt.tsv",
+            "packages/ffmpeg/native/pion_ffmpeg.c",
+            "packages/ffmpeg/native/pion_ffmpeg_test.c",
+            "packages/ffmpeg/native/pion_ffmpeg_device_test.c",
+            "packages/ffmpeg/native/pion_ffmpeg_rgba_test.h",
+            "packages/ffmpeg/native/pion_ffmpeg_av1_test.h",
+            "packages/ffmpeg/native/sub/pion_ffmpeg_driver_foo.c",
+            "packages/ffmpeg_devices/native/pion_ffmpeg_devices.c",
+            "packages/ffmpeg_devices/native/pion_ffmpeg_devices_test.c",
+            "packages/ffmpeg_devices/native/sub/foo_mac.m",
+            "packages/ffmpeg_devices/native/foo_mac_test.c",
+        ):
+            self.assertTrue(m.in_scope("ffmpeg-windows", hit), hit)
+        for miss in (
+            "packages/ffmpeg/native/pion_ffmpeg_cuda_test.c",
+            "packages/ffmpeg/native/pion_ffmpeg_driver_fake.c",
+            "packages/ffmpeg/native/pion_ffmpeg_driver_test.c",
+            "packages/ffmpeg/native/pion_ffmpeg_net_test.c",
+            "packages/ffmpeg/native/pion_ffmpeg_version_test.c",
+            "packages/ffmpeg_devices/native/pion_ffmpeg_devices_mac.m",
+            "packages/ffmpeg_devices/native/pion_ffmpeg_devices_test_mac.m",
+            "packages/ffmpeg_devices/native/pion_ffmpeg_devices_test_mac.h",
+            "packages/ffmpeg/src/ffmpeg.pion",
+            "pion.lock",
+        ):
+            self.assertFalse(m.in_scope("ffmpeg-windows", miss), miss)
+
+        # ffmpeg-oldest covers only packages/ffmpeg/native/**, workflow, and main_reuse.py.
+        for hit in (
+            ".github/workflows/ffmpeg-oldest.yml",
+            "scripts/main_reuse.py",
+            "packages/ffmpeg/native/pion_ffmpeg.c",
+            "packages/ffmpeg/native/pion_ffmpeg_net_test.c",
+        ):
+            self.assertTrue(m.in_scope("ffmpeg-oldest", hit), hit)
+        for miss in (
+            "packages/ffmpeg/bundled/prebuilt.tsv",
+            "packages/ffmpeg/src/ffmpeg.pion",
+            "packages/ffmpeg_devices/native/pion_ffmpeg_devices.c",
+            "pion.lock",
+        ):
+            self.assertFalse(m.in_scope("ffmpeg-oldest", miss), miss)
+
+        # whisper covers packages/whisper/**, ffmpeg (excluding web/, bench/, *.md), locks, workflow, and main_reuse.py.
+        for hit in (
+            ".github/workflows/whisper.yml",
+            "scripts/main_reuse.py",
+            "pion.lock",
+            "pion.toml",
+            "packages/whisper/src/whisper.pion",
+            "packages/whisper/native/pion_whisper.c",
+            "packages/whisper/engine/prebuilt.tsv",
+            "packages/whisper/README.md",
+            "packages/ffmpeg/pion.toml",
+            "packages/ffmpeg/bundled/prebuilt.tsv",
+            "packages/ffmpeg/src/ffmpeg.pion",
+            "packages/ffmpeg/native/pion_ffmpeg.c",
+        ):
+            self.assertTrue(m.in_scope("whisper", hit), hit)
+        for miss in (
+            "packages/ffmpeg/web/src/index.mjs",
+            "packages/ffmpeg/bench/against.sh",
+            "packages/ffmpeg/README.md",
+            "packages/aio/src/aio.pion",
+            "scripts/c-suite.sh",
+            "README.md",
+        ):
+            self.assertFalse(m.in_scope("whisper", miss), miss)
+
+        # seep-blind-interop covers its 6 packages, locks, scripts/seep-blind-interop*, workflow, and main_reuse.py.
+        for hit in (
+            ".github/workflows/seep-blind-interop.yml",
+            "scripts/main_reuse.py",
+            "pion.lock",
+            "pion.toml",
+            "scripts/seep-blind-interop.sh",
+            "scripts/seep-blind-interop-helper.py",
+            "packages/seep_blind_host/src/main.pion",
+            "packages/seep_runtime/src/lib.pion",
+            "packages/sqlite/native/pion_sqlite.c",
+            "packages/fs_ops/src/fs_ops.pion",
+            "packages/netwatch/pion.toml",
+            "packages/netwatch/src/netwatch.pion",
+            "packages/netwatch/native/pion_netwatch.c",
+            "packages/udp/pion.toml",
+            "packages/udp/src/udp.pion",
+            "packages/udp/native/pion_udp.c",
+        ):
+            self.assertTrue(m.in_scope("seep-blind-interop", hit), hit)
+        for miss in (
+            "scripts/seep-blind-interop/nested.sh",
+            "scripts/seep-other.sh",
+            "packages/ffmpeg/src/ffmpeg.pion",
+            "packages/whisper/src/whisper.pion",
+            "packages/aio/src/aio.pion",
+            "README.md",
+        ):
+            self.assertFalse(m.in_scope("seep-blind-interop", miss), miss)
 
     def test_workflow_paths_match_scopes(self):
         prod_headers = [
@@ -345,6 +480,7 @@ class ScopeHash(unittest.TestCase):
                 ".github/workflows/ffmpeg-windows.yml",
             ):
                 self.assertTrue(_gha_paths_match(pats, p), f"ffmpeg-windows {ev} missed {p}")
+                self.assertTrue(m.in_scope("ffmpeg-windows", p), f"ffmpeg-windows scope missed {p}")
             for p in (
                 "packages/ffmpeg/native/pion_ffmpeg_cuda_test.c",
                 "packages/ffmpeg/native/pion_ffmpeg_driver_fake.c",
@@ -355,6 +491,7 @@ class ScopeHash(unittest.TestCase):
                 "packages/ffmpeg_devices/native/pion_ffmpeg_devices_test_mac.m",
             ):
                 self.assertFalse(_gha_paths_match(pats, p), f"ffmpeg-windows {ev} should ignore {p}")
+                self.assertFalse(m.in_scope("ffmpeg-windows", p), f"ffmpeg-windows scope should ignore {p}")
 
     def test_scope_hash_cli_and_sensitivity(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -850,6 +987,204 @@ class Reuse(unittest.TestCase):
         # workflow_dispatch always runs Safari.
         self.assertTrue(m.decide_ffmpeg_web(dict(main_env, GITHUB_EVENT_NAME="workflow_dispatch"), Mock(), self.now))
 
+    def test_multi_job_and_oldest_workflow_outputs(self):
+        scopes = {
+            name: m.scope_tree_hash(name, "HEAD")
+            for name in ("ffmpeg-text", "ffmpeg-windows", "ffmpeg-oldest", "whisper", "seep-blind-interop")
+        }
+
+        def make_fetch(wf_file, job_names, art_proofs):
+            run = dict(self.run, path=f".github/workflows/{wf_file}")
+            final_run = dict(run, head_commit=dict(run["head_commit"]), head_repository=dict(run["head_repository"]))
+            jobs = [
+                dict(head_sha="b" * 40, run_attempt=1, status="completed", conclusion="success", name=name)
+                for name in job_names
+            ]
+            arts = [
+                dict(id=100 + i, name=name, expired=False, size_in_bytes=len(body) or 1)
+                for i, (name, body) in enumerate(art_proofs.items())
+            ]
+            by_id = {100 + i: body for i, (_, body) in enumerate(art_proofs.items())}
+
+            def fetch(path):
+                if path.startswith("commits/"):
+                    return json.dumps([self.pr])
+                if path == f"actions/workflows/{wf_file}/runs?event=pull_request&head_sha={'b'*40}":
+                    return json.dumps(dict(workflow_runs=[run], total_count=1))
+                if path == "actions/runs/8":
+                    return json.dumps(final_run)
+                if path == "actions/runs/8/attempts/1/jobs":
+                    return json.dumps(dict(jobs=jobs, total_count=len(jobs)))
+                if path == "actions/runs/8/artifacts":
+                    return json.dumps(dict(artifacts=arts, total_count=len(arts)))
+                if path.startswith("actions/artifacts/") and path.endswith("/zip"):
+                    return _make_zip(by_id[int(path.split("/")[2])])
+                raise AssertionError(path)
+
+            return fetch, run, final_run, jobs, arts, by_id
+
+        specs = [
+            (
+                "ffmpeg-text",
+                "ffmpeg-text.yml",
+                [f"Subtitles on {o}" for o in ("ubuntu-latest", "macos-15", "macos-26", "windows-2022")],
+                [f"reuse-ffmpeg-text-pr7-{o}" for o in ("ubuntu-latest", "macos-15", "macos-26", "windows-2022")],
+            ),
+            (
+                "ffmpeg-windows",
+                "ffmpeg-windows.yml",
+                ["H.264 through Media Foundation", "Screen through gdigrab"],
+                ["reuse-ffmpeg-windows-pr7-h264", "reuse-ffmpeg-windows-pr7-devices"],
+            ),
+            (
+                "whisper",
+                "whisper.yml",
+                [f"Hear on {t}" for t in ("linux-x86_64", "linux-arm64", "macos-arm64", "windows-x86_64")],
+                [f"reuse-whisper-pr7-{t}" for t in ("linux-x86_64", "linux-arm64", "macos-arm64", "windows-x86_64")],
+            ),
+            (
+                "seep-blind-interop",
+                "seep-blind-interop.yml",
+                ["interop"],
+                ["reuse-seep-blind-interop-pr7"],
+            ),
+        ]
+
+        for name, wf_file, job_names, art_names in specs:
+            with self.subTest(workflow=name):
+                proof = scopes[name] + "\n"
+                art_proofs = {a: proof for a in art_names}
+                fetch, run, final_run, jobs, arts, by_id = make_fetch(wf_file, job_names, art_proofs)
+
+                # All jobs green and all proofs matching -> skip=True.
+                self.assertEqual(m.workflow_output(name, self.env, fetch, self.now), [("skip", True)])
+
+                # Non-main push or rerun on main -> skip=False without API calls.
+                no_fetch = Mock()
+                self.assertEqual(
+                    m.workflow_output(name, dict(self.env, GITHUB_REF="refs/heads/dev"), no_fetch, self.now),
+                    [("skip", False)],
+                )
+                self.assertEqual(
+                    m.workflow_output(name, dict(self.env, GITHUB_RUN_ATTEMPT="2"), no_fetch, self.now),
+                    [("skip", False)],
+                )
+                no_fetch.assert_not_called()
+
+                # PR run changed (retried / in_progress) during verification -> skip=False.
+                final_run["run_attempt"] = 2
+                self.assertEqual(m.workflow_output(name, self.env, fetch, self.now), [("skip", False)])
+                final_run["run_attempt"] = 1
+                final_run["status"] = "in_progress"
+                self.assertEqual(m.workflow_output(name, self.env, fetch, self.now), [("skip", False)])
+                final_run["status"] = "completed"
+
+                # API exception fails closed to skip=False.
+                self.assertEqual(
+                    m.workflow_output(name, self.env, Mock(side_effect=TimeoutError), self.now),
+                    [("skip", False)],
+                )
+
+                # Concurrent scope change on main -> False.
+                pairs = [(jn, an.replace("7", "{number}")) for jn, an in zip(job_names, art_names)]
+                self.assertFalse(m.decide_multi_job_workflow_reuse(
+                    self.env, wf_file, pairs, name, fetch, scope_fn=lambda s, r="HEAD": "f" * 64,
+                ))
+
+                # Any single job missing, failed, or retried -> skip=False.
+                saved_job = jobs[0].copy()
+                jobs[0]["conclusion"] = "failure"
+                self.assertEqual(m.workflow_output(name, self.env, fetch, self.now), [("skip", False)])
+                jobs[0]["conclusion"] = "success"
+                jobs[0]["run_attempt"] = 2
+                self.assertEqual(m.workflow_output(name, self.env, fetch, self.now), [("skip", False)])
+                jobs.pop(0)
+                self.assertEqual(m.workflow_output(name, self.env, fetch, self.now), [("skip", False)])
+                jobs.insert(0, saved_job)
+
+                # Any single artifact missing, tampered, empty, or multi-line -> skip=False.
+                saved_art = arts[-1].copy()
+                arts.pop()
+                self.assertEqual(m.workflow_output(name, self.env, fetch, self.now), [("skip", False)])
+                arts.append(saved_art)
+                last_id = saved_art["id"]
+                saved_body = by_id[last_id]
+                for bad_body in ("0" * 64 + "\n", "not-hex\n", "", f"{proof}extra\n", f"{proof}\n"):
+                    by_id[last_id] = bad_body
+                    self.assertEqual(m.workflow_output(name, self.env, fetch, self.now), [("skip", False)], repr(bad_body))
+                by_id[last_id] = saved_body
+
+        # ffmpeg-oldest: debian:12 oldest (HEX40) + ubuntu between (HEX40 + HEX64).
+        sha = "b" * 40
+        other_sha = "c" * 40
+        scope_hash = scopes["ffmpeg-oldest"]
+        oldest_art = "reuse-ffmpeg-oldest-pr7-oldest"
+        between_art = "reuse-ffmpeg-oldest-pr7-between"
+        fetch, run, final_run, jobs, arts, by_id = make_fetch(
+            "ffmpeg-oldest.yml",
+            ["FFmpeg 5.1", "FFmpeg 6.0 to 9.1, compiled only"],
+            {oldest_art: f"{sha}\n", between_art: f"{sha}\n{scope_hash}\n"},
+        )
+        self.assertEqual(m.workflow_output("ffmpeg-oldest", self.env, fetch, self.now), [("skip", True)])
+
+        # PR run changed (retried / in_progress) during verification -> skip=False.
+        final_run["run_attempt"] = 2
+        self.assertEqual(m.workflow_output("ffmpeg-oldest", self.env, fetch, self.now), [("skip", False)])
+        final_run["run_attempt"] = 1
+        final_run["status"] = "in_progress"
+        self.assertEqual(m.workflow_output("ffmpeg-oldest", self.env, fetch, self.now), [("skip", False)])
+        final_run["status"] = "completed"
+
+        # Rerun on main -> skip=False without API calls.
+        no_fetch = Mock()
+        self.assertEqual(
+            m.workflow_output("ffmpeg-oldest", dict(self.env, GITHUB_RUN_ATTEMPT="2"), no_fetch, self.now),
+            [("skip", False)],
+        )
+        no_fetch.assert_not_called()
+
+        # Concurrent scope change on main -> False.
+        self.assertFalse(m.decide_ffmpeg_oldest_reuse(
+            self.env, fetch, scope_fn=lambda s, r="HEAD": "f" * 64,
+        ))
+
+        # Mismatched GITHUB_SHA between oldest and between -> skip=False.
+        by_id[100] = f"{other_sha}\n"
+        self.assertEqual(m.workflow_output("ffmpeg-oldest", self.env, fetch, self.now), [("skip", False)])
+        # Extra or invalid line in oldest -> skip=False.
+        by_id[100] = f"{sha}\n{scope_hash}\n"
+        self.assertEqual(m.workflow_output("ffmpeg-oldest", self.env, fetch, self.now), [("skip", False)])
+        by_id[100] = "badsha\n"
+        self.assertEqual(m.workflow_output("ffmpeg-oldest", self.env, fetch, self.now), [("skip", False)])
+        by_id[100] = f"{sha}\n"
+
+        # Invalid or truncated between proof -> skip=False.
+        by_id[101] = f"{sha}\n"
+        self.assertEqual(m.workflow_output("ffmpeg-oldest", self.env, fetch, self.now), [("skip", False)])
+        by_id[101] = f"{sha}\n{'0'*64}\n"
+        self.assertEqual(m.workflow_output("ffmpeg-oldest", self.env, fetch, self.now), [("skip", False)])
+        by_id[101] = f"{sha}\n{scope_hash}\nextra\n"
+        self.assertEqual(m.workflow_output("ffmpeg-oldest", self.env, fetch, self.now), [("skip", False)])
+        by_id[101] = f"{sha}\n{scope_hash}\n"
+
+        # Failed or retried job -> skip=False.
+        jobs[1]["run_attempt"] = 2
+        self.assertEqual(m.workflow_output("ffmpeg-oldest", self.env, fetch, self.now), [("skip", False)])
+        jobs[1]["run_attempt"] = 1
+        jobs[0]["conclusion"] = "failure"
+        self.assertEqual(m.workflow_output("ffmpeg-oldest", self.env, fetch, self.now), [("skip", False)])
+        jobs[0]["conclusion"] = "success"
+
+        # Non-main push and API error -> skip=False.
+        self.assertEqual(
+            m.workflow_output("ffmpeg-oldest", dict(self.env, GITHUB_EVENT_NAME="pull_request"), Mock(), self.now),
+            [("skip", False)],
+        )
+        self.assertEqual(
+            m.workflow_output("ffmpeg-oldest", self.env, Mock(side_effect=RuntimeError), self.now),
+            [("skip", False)],
+        )
+
     def test_workflow_fallback(self):
         ci = Path(".github/workflows/ci.yml").read_text()
         self.assertIn(
@@ -887,6 +1222,81 @@ class Reuse(unittest.TestCase):
         self.assertNotIn("devices-macos:", ff_win)
         self.assertNotIn("!packages/ffmpeg/native/*_test.h", ff_win)
         self.assertIn("!packages/ffmpeg_devices/native/*_mac.*", ff_win)
+
+        skip_if = "${{ !cancelled() && (needs.main-reuse.result != 'success' || needs.main-reuse.outputs.skip != 'true') }}"
+        for wf_name, wf_jobs, needs_cr, art_checks in (
+            (
+                "ffmpeg-text",
+                ["text"],
+                True,
+                ["reuse-ffmpeg-text-pr${{ github.event.pull_request.number }}-${{ matrix.os }}"],
+            ),
+            (
+                "ffmpeg-windows",
+                ["h264", "devices"],
+                True,
+                [
+                    "reuse-ffmpeg-windows-pr${{ github.event.pull_request.number }}-h264",
+                    "reuse-ffmpeg-windows-pr${{ github.event.pull_request.number }}-devices",
+                ],
+            ),
+            (
+                "ffmpeg-oldest",
+                ["oldest", "between"],
+                False,
+                [
+                    "reuse-ffmpeg-oldest-pr${{ github.event.pull_request.number }}-oldest",
+                    "reuse-ffmpeg-oldest-pr${{ github.event.pull_request.number }}-between",
+                ],
+            ),
+            (
+                "whisper",
+                ["hear"],
+                True,
+                ["reuse-whisper-pr${{ github.event.pull_request.number }}-${{ matrix.target }}"],
+            ),
+            (
+                "seep-blind-interop",
+                ["interop"],
+                False,
+                ["reuse-seep-blind-interop-pr${{ github.event.pull_request.number }}"],
+            ),
+        ):
+            with self.subTest(workflow=wf_name):
+                text = Path(f".github/workflows/{wf_name}.yml").read_text()
+                self.assertIn(
+                    "  main-reuse:\n    if: github.event_name == 'push' && github.ref == 'refs/heads/main'",
+                    text,
+                )
+                self.assertIn("outputs:\n      skip: ${{ steps.reuse.outputs.skip }}", text)
+                self.assertIn(f"timeout 40s python3 -B scripts/main_reuse.py --workflow {wf_name}", text)
+                self.assertIn(f"--scope {wf_name}", text)
+                self.assertIn("actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2", text)
+                self.assertEqual(
+                    text.count("id: reuse_proof"),
+                    len(wf_jobs),
+                )
+                self.assertEqual(
+                    text.count("if: \"github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.run_attempt == 1\""),
+                    len(wf_jobs),
+                )
+                self.assertEqual(
+                    text.count("if: \"github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.run_attempt == 1 && steps.reuse_proof.outputs.ready == 'true'\""),
+                    len(wf_jobs),
+                )
+                self.assertEqual(text.count('if [ "$ELAPSED" -gt 130 ]; then'), len(wf_jobs))
+                self.assertEqual(text.count('echo "ready=true" >> "$GITHUB_OUTPUT"'), len(wf_jobs))
+                for job in wf_jobs:
+                    self.assertIn(f"  {job}:\n    needs: main-reuse\n    if: {skip_if}", text)
+                for art in art_checks:
+                    self.assertIn(f"name: {art}", text)
+                if needs_cr:
+                    self.assertIn("tr -d '\\r'", text)
+                if wf_name == "ffmpeg-oldest":
+                    self.assertIn("printf '%s\\n' \"$GITHUB_SHA\" > \"$RUNNER_TEMP/reuse.txt\"", text)
+                    self.assertIn("printf '%s\\n%s\\n' \"$GITHUB_SHA\" \"$SCOPE\" > \"$RUNNER_TEMP/reuse.txt\"", text)
+                if wf_name == "whisper":
+                    self.assertIn("target: macos-arm64", text)
 
         ff_web = Path(".github/workflows/ffmpeg-web.yml").read_text()
         self.assertIn("--workflow ffmpeg-web", ff_web)

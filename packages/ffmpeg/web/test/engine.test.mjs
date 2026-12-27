@@ -6943,8 +6943,20 @@ test('a phone can go from a still to playing and back on the same worker, and ta
       await strip;
       overlapping.stop();
       await overlapping.done;
+
+      // After a strip has kept the workers apart, a play on its own can lend its worker again.
+      let resumed;
+      const alone = media.play({}, { onPicture(picture) {
+        picture.close();
+        alone.stop();
+        resumed = still();
+      } });
+      const player = engine.player.worker;
+      const noScreen = !engine.screen.worker;
+      await alone.done;
+      const returned = same(await resumed) && noScreen && engine.screen.worker === player && !engine.player.worker;
       await media.close();
-      return { results, shared, separate, kept: same(own) && same(again), thumbnails };
+      return { results, shared, separate, kept: same(own) && same(again), thumbnails, returned };
     } finally {
       engine.close();
     }
@@ -6952,6 +6964,7 @@ test('a phone can go from a still to playing and back on the same worker, and ta
   assert.deepEqual(got.results, Array(2).fill({ plays: true, stopped: 'stopped', same: true, back: true }));
   assert.ok(got.shared && got.kept, 'play while the last still finishes');
   assert.ok(got.separate && got.thumbnails === 2, 'finish the strip on its own worker');
+  assert.ok(got.returned, 'use the player again after the strip');
 
   // Unlike the browser's decoder, FFmpeg keeps the reference pictures until the job closes.
   const released = await page.run(async () => {

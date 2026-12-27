@@ -482,6 +482,48 @@ test('audio with mid-run timestamp gaps bridges locally, late start plans sound 
   const hugeCopy = await exported('audio-huge-jump.mp4', edit([[0, 3_600_000]]));
   assert.deepEqual([hugeCopy.plan.copy.possible, hugeCopy.plan.copy.sound], [true, 'encode']);
   assert.deepEqual([hugeCopy.copied, hugeCopy.sound, hugeCopy.fellBack], [true, 'encode', null]);
+
+  // 4. Huge (+3.0 s > 2 s cap) audio hole that lies AFTER the preceding video keyframe (4.80 s) but ends
+  //    entirely BEFORE the cut (hole 5.50..8.50 s, cut at 8.80 s / 8.52 s): both plan and export ignore the
+  //    pre-cut hole and copy audio verbatim (single MP4, joined MP4, and unindexed MKV), while a cut spanning
+  //    the hole still plans and exports with re-encoded audio.
+  await ffmpeg('-i', at('closed264-silent.mp4'), '-c:v', 'copy', '-bsf:v', 'setts=pts=PTS*10:dts=DTS*10', at('wide-gop-silent.mp4'));
+  await ffmpeg('-f', 'lavfi', '-i', 'anoisesrc=d=19.2:r=48000:a=0.4:seed=11', '-af', 'lowpass=f=2500', '-c:a', 'pcm_s16le', at('noise19.wav'));
+  await ffmpeg('-i', at('wide-gop-silent.mp4'), '-i', at('noise19.wav'), '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', at('wide-gop-base.mp4'));
+  await ffmpeg('-i', at('wide-gop-base.mp4'), '-c', 'copy', '-bsf:a', 'noise=drop=between(pts\\,264000\\,408000)', at('precut-gap3.mp4'));
+  await ffmpeg('-i', at('precut-gap3.mp4'), '-c', 'copy', at('precut-gap3.mkv'));
+  for (const name of ['precut-gap3.mp4', 'precut-gap3.mkv']) {
+    const afterHole = await exported(name, edit([[8_800_000, 14_000_000]]));
+    assert.deepEqual([afterHole.plan.copy.possible, afterHole.plan.copy.sound], [true, 'copy'], `${name} plan after pre-cut hole`);
+    assert.deepEqual([afterHole.copied, afterHole.sound, afterHole.fellBack], [true, 'copy', null], `${name} export after pre-cut hole`);
+    const inPkts = new Set(await soundPackets(at(name)));
+    const outPkts = await soundPackets(afterHole.path);
+    const verbatim = outPkts.filter((h) => inPkts.has(h)).length;
+    assert.ok(verbatim > outPkts.length * 0.6, `${name}: expected verbatim AAC copy after pre-cut hole, got ${verbatim}/${outPkts.length}`);
+    const spanHole = await exported(name, edit([[4_800_000, 14_000_000]]));
+    assert.deepEqual([spanHole.plan.copy.possible, spanHole.plan.copy.sound], [true, 'encode'], `${name} plan spanning hole`);
+    assert.deepEqual([spanHole.copied, spanHole.sound, spanHole.fellBack], [true, 'encode', null], `${name} export spanning hole`);
+  }
+  const joinedGap = await page.run(async () => {
+    const [a, b] = await Promise.all(['wide-gop-base.mp4', 'precut-gap3.mp4'].map(load));
+    const reel = engine.join({ 1: a, 2: b });
+    try {
+      const e = { parts: [{ file: 1, startUs: 0, endUs: 2_000_000 }, { file: 2, startUs: 8_520_000, endUs: 14_000_000 }] };
+      const p = await reel.plan(e);
+      const out = await reel.export(e, { sink: 'memory' });
+      const data = new Uint8Array(await out.file.arrayBuffer());
+      await out.release?.();
+      return { planSound: p.copy.sound, planPossible: p.copy.possible, copied: out.copied, sound: out.sound, fellBack: out.fellBack, bytes: data.length };
+    } finally {
+      await reel.close();
+      await Promise.all([a, b].map((m) => m.close()));
+    }
+  });
+  assert.deepEqual(
+    [joinedGap.planPossible, joinedGap.planSound, joinedGap.copied, joinedGap.sound, joinedGap.fellBack],
+    [true, 'copy', true, 'copy', null],
+    `joined precut-gap3: ${JSON.stringify(joinedGap)}`,
+  );
 });
 
 test('an end may lie anywhere that needs no picture after it', async () => {

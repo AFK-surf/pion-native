@@ -510,6 +510,7 @@ lint_web() {
 
 run_web() {
   node --test packages/ffmpeg/web/test/unit.test.mjs || return 1 # the rest needs what build.sh makes, and Chrome
+  node --test scripts/web-check/share.test.mjs || return 1
   if [ "$(uname)" = Linux ]; then
     lint_web || return 1
   fi

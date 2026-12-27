@@ -2,7 +2,7 @@
 // by side: all, or those of the files named, `patch:3` for one. Its last line is the result; web-check.sh says how to call it.
 
 import { execFile, spawn } from 'node:child_process';
-import { createWriteStream, existsSync, readFileSync, readdirSync } from 'node:fs';
+import { createWriteStream, existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { availableParallelism, loadavg, totalmem } from 'node:os';
 import { join } from 'node:path';
@@ -62,14 +62,48 @@ async function part(file, id, env) {
   let trouble = null;
   if (isLate) trouble = `not done after ${LIMIT_MS / 60_000} minutes`;
   else if (count === undefined || (code !== 0 && !hasFailed)) trouble = `it ended with ${code}:\n${readFileSync(log, 'utf8').split('\n').filter((line) => /error|not ok|cannot|chrome/i.test(line)).slice(0, 8).join('\n')}`;
+  if ((code !== 0 || isLate) && env.SHARED_DIR && Number.isInteger(child.pid)) {
+    const reason = isLate
+      ? `worker ${id} did not finish after ${LIMIT_MS / 60_000} minutes`
+      : [
+          `worker ${id} ended with ${code}`,
+          ...readFileSync(log, 'utf8').split('\n').filter((line) => /error|not ok|cannot|chrome/i.test(line)).slice(0, 8),
+        ].join('\n');
+    for (const name of existsSync(env.SHARED_DIR) ? readdirSync(env.SHARED_DIR) : []) {
+      if (!name.endsWith('.lock')) continue;
+      const lock = join(env.SHARED_DIR, name);
+      let owner = '';
+      try {
+        owner = readFileSync(lock, 'utf8').trim();
+      } catch {
+        continue;
+      }
+      if (owner !== String(child.pid)) continue;
+      const base = join(env.SHARED_DIR, name.slice(0, -'.lock'.length));
+      if (!existsSync(`${base}.ready`)) {
+        try {
+          writeFileSync(`${base}.failed`, `${reason.slice(0, 2000)}\n`, { flag: 'wx' });
+        } catch (error) {
+          if (error.code !== 'EEXIST') throw error;
+        }
+      }
+      rmSync(`${base}.tmp-${child.pid}`, { recursive: true, force: true });
+      rmSync(lock, { force: true });
+    }
+  }
   return { count, tests, trouble };
 }
 
 async function whole(file, processes) {
   const claims = join(dir, `claims-${file}`);
-  await mkdir(claims);
+  const sharedDir = join(dir, `shared-${file}`);
+  await Promise.all([mkdir(claims), mkdir(sharedDir)]);
   const from = Date.now();
-  const parts = await Promise.all(Array.from({ length: processes }, (_, i) => part(file, `${file}-${i + 1}`, { CLAIMS: claims })));
+  const parts = await Promise.all(Array.from({ length: processes }, (_, i) => part(file, `${file}-${i + 1}`, {
+    CLAIMS: claims,
+    SHARED_DIR: sharedDir,
+    ...(processes > 1 && i % 2 === 1 ? { SHARE_ORDER: 'reverse' } : {}),
+  })));
   const tests = new Map(parts.flatMap((p) => p.tests).map((test) => [test.n, test]));
   const count = Math.max(0, ...parts.map((p) => p.count ?? 0));
   const troubles = parts.flatMap((p) => (p.trouble ? [p.trouble] : []));

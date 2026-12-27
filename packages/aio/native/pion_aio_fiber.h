@@ -338,7 +338,7 @@ __attribute__((weak)) uint64_t pion_rc_new_tid(void) { return 0; }
 __attribute__((weak)) void pion_rc_set_tid(uint64_t tid) { (void)tid; }
 #endif
 static uint64_t own_get(struct fiber *f, uint32_t *of, uint64_t (*init)(void), int32_t obj);
-#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
+#ifdef PION_AIO_SLOW
 #define QUICK_NS 200000 /* everything takes longer there */
 #else
 #define QUICK_NS 5000 /* about what it takes to have another thread go on with something */

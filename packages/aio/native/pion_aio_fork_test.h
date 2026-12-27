@@ -299,7 +299,9 @@ static void test_fork_batch(void) {
   waits_begin(g_mode);
   if (g_mode == PION_AIO_FIBERS) IS(pion_aio_group_enter(g_both.io), 0);
   g_both.b = pion_aio_batch_open(g_both.io, 8, 64);
+  int had = count_fds();
   CHECK(one_more(0) > 0);
+  if (g_mode == PION_AIO_THREADS) UNTIL(count_fds() == had + 1); /* now a thread of the pool waits, and `child_submits` finds what with */
   fork_does(parent_submits, child_submits);
   bytes_come();
   for (int i = 0; i < 2; i++) IS(one(g_both.b).res, 1);

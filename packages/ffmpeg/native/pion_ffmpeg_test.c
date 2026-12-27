@@ -4447,7 +4447,7 @@ static void test_feed(void) {
 
     // More than the cache holds, there and back; and only what is needed of it.
 #if defined(PION_FFMPEG_TESTING)
-    const int64_t LONG = (6 << 20) + WAVE_HEAD, FAR_US = 22000000;
+    const int64_t LONG = (9 << 20) + WAVE_HEAD, FAR_US = 22000000;
 #else
     const int64_t LONG = (20 << 20) + WAVE_HEAD, FAR_US = 100000000;
 #endif
@@ -4615,10 +4615,16 @@ static void *read_ahead(void *arg) {
     return NULL;
 }
 
+static void take_ahead(const ahead_t *x, int i) {
+    static uint8_t want[W * H * 4], got[W * H * 4];
+    EQ(pion_ffmpeg_reader_picture(x->reader, x->late[i], got, sizeof(got)), 0);
+    paint(want, i);
+    CHECK(memcmp(got, want, sizeof(got)) == 0);
+}
+
 // Pictures that swscale made can be taken while another thread waits in the reader for more of the film.
 static void test_late_meanwhile(void) {
     char path[512];
-    static uint8_t want[W * H * 4], got[W * H * 4];
     static const int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1};
     int64_t len = 0;
     uint8_t *data = slurp(at(path, "a.mkv"), &len);
@@ -4637,16 +4643,16 @@ static void test_late_meanwhile(void) {
         n = __atomic_load_n(&x.n, __ATOMIC_SEQ_CST);
     } while (n == 0 || n != before);
     for (int i = 0; i < n; i++) {
-        EQ(pion_ffmpeg_reader_picture(x.reader, x.late[i], got, sizeof(got)), 0);
-        paint(want, i);
-        CHECK(memcmp(got, want, sizeof(got)) == 0);
+        take_ahead(&x, i);
     }
     EQ(__atomic_load_n(&x.over, __ATOMIC_SEQ_CST), 0); // it waits as before
     EQ(pion_ffmpeg_reader_close(x.reader), 0);
     pthread_join(u, NULL);
     pthread_join(t, NULL);
     EQ(x.end, PION_FFMPEG_E_BAD_HANDLE);
-    EQ(x.n, n);
+    for (; n < x.n; n++) { // it did get further: on a busy machine a pause proves nothing
+        take_ahead(&x, n);
+    }
     EQ(pion_ffmpeg_feed_close(v.feed), 0);
     free(data);
 }

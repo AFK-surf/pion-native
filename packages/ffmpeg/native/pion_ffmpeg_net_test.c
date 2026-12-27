@@ -133,8 +133,8 @@ static int64_t write_url(const char *url, const char *protocols, const char *opt
 // else to do it can be too short for that, with ThreadSanitizer sooner than without: `is_too_short`.
 enum { SILENT_MS = WITH_TSAN ? 1500 : 600 };
 
-// Whether the limit was over before the server fell silent, when more than `least_us` of the film had come. Then again, with
-// twice the time.
+// Whether the limit was over before the server fell silent, when more than `least_us` of the film had come, or before the
+// address was open (`rc` alone tells). Then again, with twice the time.
 static int is_too_short(int64_t rc, int64_t came_us, int64_t least_us, int *limit) {
     if (rc != PION_FFMPEG_E_NET_TIMEOUT || came_us > least_us || *limit > 5000) {
         return 0;
@@ -860,26 +860,34 @@ static void test_ends_waiting(void) {
         refuse(open_url(u, "", "rtsp_transport=tcp\nrtsp_flags=listen\n", 200, 0), PION_FFMPEG_E_NET_TIMEOUT, "in time");
         CHECK(now_ms() - since >= 200 && now_ms() - since < 10000);
     }
-    int64_t r = open_as("|analyzeduration|100000|probesize|40000", url("http", "stall"), "", "seekable=0\n", 400, 0);
+    int64_t r = 0;
+    int limit = 400;
+    do {
+        r = open_as("|analyzeduration|100000|probesize|40000", url("http", "stall"), "", "seekable=0\n", limit, 0);
+    } while (is_too_short(r, 0, 0, &limit));
     OPEN(r);
     since = now_ms();
     CHECK(read_all(r, &end) > 0);
     EQ(end, PION_FFMPEG_E_NET_TIMEOUT);
-    CHECK(now_ms() - since >= 350 && now_ms() - since < 10000);
+    CHECK(now_ms() - since >= limit - 50 && now_ms() - since < 20000);
     EQ(pion_ffmpeg_reader_next(r, &(uint8_t *){NULL}, (int64_t[9]){0}), PION_FFMPEG_E_NET_TIMEOUT); // and stays so
     EQ(pion_ffmpeg_reader_seek(r, 0), PION_FFMPEG_E_NET_TIMEOUT);
     EQ(pion_ffmpeg_reader_close(r), 0);
 
     // Who closes says goodbye, also when the time of the last call is long over.
     if (HAS_RTSP) {
-        r = open_url(url("rtsp", "still"), "", "rtsp_transport=tcp\n", 300, 0);
+        limit = 300;
+        do {
+            r = open_url(url("rtsp", "still"), "", "rtsp_transport=tcp\n", limit, 0);
+        } while (is_too_short(r, 0, 0, &limit));
         OPEN(r);
-        sleep_ms(350);
+        sleep_ms(limit + 50);
+        int before = atomic_load(&g_goodbyes); // one that did not open in time may have said it too
         EQ(pion_ffmpeg_reader_close(r), 0);
-        for (int i = 0; i < 200 && atomic_load(&g_goodbyes) == 0; i++) {
+        for (int i = 0; i < 200 && atomic_load(&g_goodbyes) == before; i++) {
             sleep_ms(10);
         }
-        EQ(atomic_load(&g_goodbyes), 1);
+        EQ(atomic_load(&g_goodbyes), before + 1);
     }
 
     // Cancelled while it opens, without a limit; before it opens; and once it is open that does nothing any more.

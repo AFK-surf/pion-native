@@ -360,13 +360,13 @@ build_x265() { # 8 bits, and 10 in a library of its own that the first one asks
   pc x265 4.2 "-lx265 -lx265_main10 $runtime"
 }
 
-# What `slim` keeps, beside what these select.
-SLIM_DECODERS="h264 hevc vp8 vp9 av1 libdav1d mpeg4 mpeg2video ffv1 mjpeg png gif webp bmp aac mp3 mp2 opus vorbis flac alac ac3 pcm_s16le pcm_s16be pcm_s24le pcm_s32le pcm_f32le pcm_u8 pcm_alaw pcm_mulaw subrip ass webvtt movtext pgssub dvdsub dvbsub ccaption rawvideo"
-SLIM_ENCODERS="mpeg4 mpeg2video ffv1 mjpeg png gif aac mp2 flac pcm_s16le pcm_s24le pcm_f32le subrip ass webvtt movtext rawvideo"
+# What `slim` keeps, beside what these select. RTMP and RTMPS need the FLV muxer and demuxer even for H.264 and AAC.
+SLIM_DECODERS="h264 hevc vp8 vp9 av1 libdav1d mpeg4 mpeg2video ffv1 mjpeg png gif webp bmp aac mp3 mp2 opus vorbis flac alac ac3 pcm_s16le pcm_s16be pcm_s24le pcm_s32le pcm_f32le pcm_u8 pcm_alaw pcm_mulaw subrip ass webvtt movtext pgssub dvdsub dvbsub ccaption rawvideo flv"
+SLIM_ENCODERS="mpeg4 mpeg2video ffv1 mjpeg png gif aac mp2 flac pcm_s16le pcm_s24le pcm_f32le subrip ass webvtt movtext rawvideo flv"
 # The last two are for the tests, which make their own files.
 SLIM_ENCODERS="$SLIM_ENCODERS dvdsub dvbsub"
-SLIM_MUXERS="mp4 mov ipod tgp matroska matroska_audio webm mpegts mp3 wav flac ogg opus gif image2 adts avi null srt ass webvtt h264 hevc rawvideo pcm_s16le dash segment"
-SLIM_DEMUXERS="mov matroska mpegts mp3 wav flac ogg gif image2 image2pipe image_png_pipe image_jpeg_pipe image_webp_pipe image_bmp_pipe aac avi concat hls srt ass webvtt sup vobsub h264 hevc rawvideo pcm_s16le pcm_s24le pcm_f32le pcm_u8"
+SLIM_MUXERS="mp4 mov ipod tgp matroska matroska_audio webm mpegts mp3 wav flac ogg opus gif image2 adts avi null srt ass webvtt h264 hevc rawvideo pcm_s16le dash segment flv"
+SLIM_DEMUXERS="mov matroska mpegts mp3 wav flac ogg gif image2 image2pipe image_png_pipe image_jpeg_pipe image_webp_pipe image_bmp_pipe aac avi concat hls srt ass webvtt sup vobsub h264 hevc rawvideo pcm_s16le pcm_s24le pcm_f32le pcm_u8 flv"
 SLIM_PROTOCOLS="file http https tls tcp udp rtp rtmp rtmps crypto"
 SLIM_FILTERS="buffer buffersink abuffer abuffersink scale format fps crop pad overlay rotate transpose hflip vflip setpts asetpts trim atrim fade afade setsar setdar colorbalance colorchannelmixer hue lut3d unsharp gblur drawbox concat split asplit null anull aformat aresample volume amix atempo loudnorm highpass lowpass equalizer acompressor alimiter xfade acrossfade thumbnail tile yadif bwdif palettegen paletteuse chromakey colorkey alphamerge color testsrc testsrc2 sine anullsrc hwupload hwdownload curves lut lut1d hstack vstack xstack negate normalize mix amerge pan channelmap adelay apad tpad zoompan loop aloop select aselect settb asettb copy acopy anullsink nullsink interleave ainterleave metadata ametadata psnr movie amovie arnndn exposure colortemperature colorlevels vibrance selectivecolor vignette dynaudnorm silencedetect tonemap"
 # Refused by the package whatever their options, as `hls` is behind `movie`; there so that its refusals are

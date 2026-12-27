@@ -291,12 +291,15 @@ static int is_one_kind(formats_t list) {
     return all;
 }
 
+// Whether a filter makes its pictures of others, not of nothing or of sound.
+static int has_pictures(const AVFilterContext *ctx) { return ctx->nb_inputs > 0 && ctx->inputs[0]->type == AVMEDIA_TYPE_VIDEO; }
+
 // Of the formats that are left on a link the one nearest to what comes. FFmpeg goes the same way when it chooses: up to where only
 // one kind is left, or to a source, which gives the first of its formats. AV_PIX_FMT_NONE: that is not known yet.
 static enum AVPixelFormat nearest(const AVFilterLink *link) {
     const formats_t left = read_formats(link->incfg.formats);
     enum AVPixelFormat best = AV_PIX_FMT_NONE;
-    while (link->src->nb_inputs > 0 && link->incfg.formats != NULL && !is_one_kind(read_formats(link->incfg.formats))) {
+    while (has_pictures(link->src) && link->incfg.formats != NULL && !is_one_kind(read_formats(link->incfg.formats))) {
         link = link->src->inputs[0];
     }
     for (unsigned i = 0; link->incfg.formats != NULL && i < left.n; i++) {
@@ -359,7 +362,7 @@ static int32_t check_kinds(AVFilterContext *const *own, unsigned n, settled_t *s
 // to draw take one or two planes behind their own, and go round at the end. When what comes in has opacity and what comes behind
 // takes none, there is none to draw into, and that ends the process in every version.
 static int draws_opacity(const AVFilterContext *ctx) {
-    static const uint8_t MORE[] = {0, 1, 2, 0, 2, 2, 2, 2}; // planes behind its own, for each `filter`
+    static const uint8_t MORE[] = {0, 1, 2, 0, 2, 2, 2, 2}; // planes behind its own, for each `filter`; 2 for one that is new
     const char *name = ctx->filter->name;
     const int is_wave = strcmp(name, "waveform") == 0, is_histogram = strcmp(name, "histogram") == 0;
     if (!is_wave && !is_histogram && strcmp(name, "thistogram") != 0) {
@@ -370,12 +373,13 @@ static int draws_opacity(const AVFilterContext *ctx) {
     av_opt_get_int(ctx->priv, is_wave ? "display" : "display_mode", 0, &display); // 0 is `overlay`
     av_opt_get_int(ctx->priv, "filter", 0, &kind);                                // 0 is `lowpass`
     av_opt_get_int(ctx->priv, "graticule", 0, &lines);
+    const int more = kind >= 0 && kind < (int64_t)COUNT(MORE) ? MORE[kind] : 2;
     const AVPixFmtDescriptor *d = av_pix_fmt_desc_get((enum AVPixelFormat)ctx->inputs[0]->format);
     int draws = lines > 0;
     for (int i = 0; i < d->nb_components; i++) {
         int plane = d->comp[i].plane;
         if (is_wave) {
-            plane = kind == 0 && display != 0 && (d->flags & AV_PIX_FMT_FLAG_RGB) == 0 ? 0 : plane + MORE[kind];
+            plane = kind == 0 && display != 0 && (d->flags & AV_PIX_FMT_FLAG_RGB) == 0 ? 0 : plane + more;
         }
         draws |= (shown >> i & 1) != 0 && plane >= 3 && (!is_histogram || display == 0);
     }

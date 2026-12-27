@@ -32,7 +32,7 @@
 
 | 系统 | 要装什么 |
 | --- | --- |
-| Linux（Debian、Ubuntu） | `sudo apt update && sudo apt install git curl python3 build-essential procps xz-utils` |
+| Linux（Debian、Ubuntu） | `sudo apt update && sudo apt install git curl python3 build-essential procps` |
 | macOS，arm64 | `xcode-select --install` |
 | Windows，x86-64 | [MSYS2](https://www.msys2.org)，再在它的 UCRT64 窗口里运行 `pacman -S git python mingw-w64-ucrt-x86_64-gcc` |
 
@@ -378,7 +378,7 @@ Whisper 写简体还是繁体全凭它自己，一部片子里常常混着来。
 | Linux，x86-64 | [从这里开始](#从这里开始)的每一步，从空的 Debian 13 一直走到打印出句子。CI 用 `tiny-q5_1` 识别，并做出带字幕的片子 | 显卡：那里不用显卡 |
 | Linux，arm64 | CI 用 `tiny-q5_1` 识别，从 C 调用 | 从 Pion 调用 |
 | macOS，arm64 | 同样的步骤，用户目录是空的：在真的 Mac（M5 Pro，macOS 27）上，也在 GitHub 的 macOS 15 上，那是虚拟机。CI 也在那里识别 | |
-| Windows，x86-64 | CI 用 `tiny-q5_1` 识别，从 Pion 调用 | 从空的系统开始，照着步骤走 |
+| Windows，x86-64 | 在 Windows Server 2022 的 MSYS2（GCC 16.2）里，从空目录走完了[从这里开始](#从这里开始)的每一步。CI 用 `tiny-q5_1` 跑 Pion 示例 | |
 | iOS、Android | 库编译出来了 | 识别任何声音，真机和模拟器都没有 |
 
 CI 识别的是一段 11 秒的英语录音。下载模型在 Linux、macOS 和 Windows 的 CI 上都试过，对面是一个会断线、会拒绝、会给错文件的本机服务器。

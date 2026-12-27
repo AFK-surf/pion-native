@@ -1296,7 +1296,11 @@ fr.close()?
 
 ## 安装和许可证
 
-在 Linux、macOS 和 Windows 上什么都不用装，只有一种情况除外：最精简的 Debian、Ubuntu 镜像里没有 `xz`，解不开给 Linux 的压缩包，先运行 `apt install xz-utils`。`pionc build` 第一次会从本仓库的发布页下载 FFmpeg 9.0.3，和包里写死的 SHA-256 核对，再把它的六个库放到你的程序旁边，许可证放在 `licenses/ffmpeg/`。发布程序时把它们一起带上。在 Windows 上，如果你的 MinGW GCC 比较旧（例如 14.2），还要带上 `gcc.exe` 旁边的 `libwinpthread-1.dll`，不然程序在没装这个编译器的电脑上打不开；MSYS2 现在装的 GCC 16 不用。`pionc diag deps app.exe` 会列出程序要哪些库。
+在 Linux、macOS 和 Windows 上都不用另装 FFmpeg。第一次运行 `pionc build` 时，它会从本仓库的发布页下载 FFmpeg 9.0.3，核对包里写的 SHA-256，把六个库放到程序旁边，许可证放在 `licenses/ffmpeg/`。发布程序时把它们一起带上。
+
+从 Pion 0.2.0 起，解开 `.tar.xz` 不再需要系统的 `xz` 命令。如果用的是更早的 Pion 和精简的 Debian 或 Ubuntu 镜像，先运行 `apt install xz-utils`。
+
+从 Pion 0.2.1 起，用 MinGW 默认设置编译的 Windows 程序不用再单独带 `libwinpthread-1.dll`。如果编译时用的 Pion 更早，MinGW GCC 低于 16 且采用 POSIX 线程，程序可能还需要它。运行 `pionc diag deps app.exe` 检查一下。如果列出了这个 DLL，就用 Pion 0.2.1 或更高版本重新编译，或者把配套的 DLL 放在程序旁边。
 
 ### 带哪一份 FFmpeg
 

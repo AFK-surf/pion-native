@@ -953,7 +953,7 @@ What only `Fibers` has is [above](#fibers-an-experiment).
 - With `direct=true` (past the page cache), positions and lengths have to be multiples of 512 bytes (4096 on some disks), else
   `Invalid`. A `Bytes` of your own may lie anywhere; one that does not lie on a multiple of 4096 is copied, in pieces of up to 1 MiB. The buffers
   of a batch always lie right, from 512 bytes up (whatever `buf_size` is).
-- A task that waits holds one `eventfd` (none with `Fibers`; on macOS a kqueue, on Windows an event), so count two descriptors for each connection that has a task. On macOS a listener has a second descriptor too.
+- A task that waits holds one `eventfd` (none with `Fibers`; on macOS a kqueue, on Windows an event), so count two descriptors for each connection that has a task. On macOS and in gVisor a listener has a second descriptor too.
 - With io_uring a thread keeps the ring of a `Batch` that was closed for its next one, and with `Fibers` that of a group: two
   descriptors each. They go when nobody took them for a second or two (at most 256 in a second), when the thread ends, with the last
   `Io`, and at once when this library gets no descriptor or no memory for something else. At most 64 stay, more only while hundreds

@@ -2970,7 +2970,8 @@ static void *cu_ends(void *p) { /* an Io whose own users are still at it */
   shared *s = p;
   while (!s->over) {
     int64_t io = io_open(4), l = pion_aio_listen(io, "127.0.0.1", 9, 0), c = pion_aio_connect(io, "127.0.0.1", 9, pion_aio_port(io, l), 5000);
-    CHECK(l > 0 && c > 0);
+    IS(l > 0 ? 0 : l, 0); /* so that it says what went wrong */
+    IS(c > 0 ? 0 : c, 0);
     s->io2 = io;
     s->c2 = c;
     nap(0);
@@ -3257,10 +3258,13 @@ static void test_deaf(void) {
   int has_tasks = g_mode != PION_AIO_SINGLE;
   int64_t io = io_open(4), l;
   int fds = count_fds();
-  CHECK((l = pion_aio_listen(io, "127.0.0.1", 9, 0)) > 0);
-  IS(count_fds(), fds + 2 - door_tells());
-  pion_aio_close(io, l);
-  pion_aio_test_deaf(1);
+  pion_aio_test_deaf(0);
+  for (int i = 0; i < 3; i++) {
+    CHECK((l = pion_aio_listen(io, "127.0.0.1", 9, 0)) > 0);
+    IS(count_fds(), fds + 2 - door_tells());
+    pion_aio_close(io, l);
+  }
+  IS(pion_aio_test_deaf(1), 1); /* the system was asked once */
   CHECK((l = pion_aio_listen(io, "127.0.0.1", 9, 0)) > 0);
   job in_task, alone = {.io = io, .a = l};
   test_closed_under_batch(io);
@@ -3800,6 +3804,7 @@ static void where_run(void *p) { *(int64_t *)p = (int64_t)pthread_self(); }
 static void gives(int32_t asked, int32_t mode, const char *why) {
   char p[300];
   int64_t at = 0, io = pion_aio_open(asked, 4);
+  int64_t me = (int64_t)pthread_self(); /* asked before the task runs: on Windows that is an address, and one that was freed comes again */
   CHECK(io > 0);
   p[pion_aio_reason(io, p, sizeof p - 1)] = 0;
   if (pion_aio_backend(io) != mode || strcmp(p, why)) {
@@ -3810,7 +3815,7 @@ static void gives(int32_t asked, int32_t mode, const char *why) {
     IS(pion_aio_group_enter(io), 0);
     CHECK(pion_aio_task_start(io, (void *)(uintptr_t)where_run, &at, NULL, 0) > 0);
     pion_aio_group_exit();
-    IS(at == (int64_t)pthread_self(), mode == PION_AIO_FIBERS);
+    IS(at == me, mode == PION_AIO_FIBERS);
   }
   IS(pion_aio_shutdown(io), 0);
 }
@@ -4008,6 +4013,7 @@ int main(int argc, char **argv) {
 #if !defined(__SANITIZE_THREAD__)
   SECTION(PION_AIO_EPOLL, "fork on epoll", without_ring(RUN(test_set_fork())));
 #endif
+  SECTION(PION_AIO_EPOLL, "epoll", RUN(test_bell_full()));
 #endif
   SECTION(PION_AIO_EPOLL, "epoll", test_backend());
 #elif defined(_WIN32)

@@ -273,6 +273,27 @@ static int64_t asks_for(int what, int64_t io, int64_t l, int64_t b) {
   d = one(b);
   return d.res < 0 ? d.res : d.made;
 }
+/* A listener that needs a bell (`is_deaf`) and gets none is refused, and nothing of it stays. To find out whether it needs one takes a
+ * descriptor for a moment, but never the last one away from the listener. */
+static void test_bell_full(void) {
+  int64_t io = pion_aio_open(PION_AIO_EPOLL, 1);
+  int32_t has = pion_aio_test_open_handles();
+  pion_aio_test_rings_back(); /* as `fill_up` does, or what other tests left would be missed below */
+  int fds = count_fds();
+  for (int deaf = 0; deaf < 2; deaf++)
+    for (int left = 0; left < 3; left++) {
+      pion_aio_test_deaf(deaf);
+      fill_up(0);
+      for (int i = 0; i < left; i++) close(g_full.fd[--g_full.n]);
+      int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+      unfill();
+      if (left > (deaf || !door_tells())) { CHECK(l > 0); pion_aio_close(io, l); } else IS(l, -EMFILE);
+      IS(pion_aio_test_open_handles(), has);
+      IS(count_fds(), fds);
+    }
+  pion_aio_test_deaf(0);
+  IS(pion_aio_shutdown(io), 0);
+}
 /* What is kept for later never keeps anything else from getting a descriptor. `spare`: of the two or three that this one wants
  * so many are there still, so that another call of it finds none. `no_ring`: this `Io` has none, but another one does. */
 static void test_rings_give_way(int mode, int no_ring) {
@@ -590,7 +611,7 @@ static void test_rings_two_kinds(void) {
       CHECK(b > 0 && pion_aio_batch_submit(b, PION_AIO_RECV, c, buf_of(b), 0, -1, 0, 0) > 0);
       IS(pion_aio_batch_wait(b, &d, 1, 1), 0);
       fgo(&k);
-      IS(pion_aio_batch_wait(b, &d, 1, 20000), 1);
+      IS(pion_aio_batch_wait(b, &d, 1, -1), 1); /* no limit: at its end it finds what nobody told it of */
       IS(d.res, 5);
       pion_aio_batch_close(b);
     }
@@ -650,6 +671,7 @@ static void test_set_fork(void) {
   int64_t io = pion_aio_open(PION_AIO_FIBERS, 100), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
   int raw, st;
   int64_t c = pair(io, l, &raw);
+  pion_aio_close(io, l); /* it may have a bell (`is_deaf`), which the child gives back as well */
   fjob other = {.io = io};
   pthread_t t;
   CHECK(!pthread_create(&t, NULL, has_a_set, &other));

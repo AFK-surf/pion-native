@@ -307,5 +307,6 @@ export class Sides {
   async close() {
     for (const stretch of [...this.open.keys()]) this.leave(stretch);
     await Promise.all(this.closing);
+    this.joiner?.close();
   }
 }

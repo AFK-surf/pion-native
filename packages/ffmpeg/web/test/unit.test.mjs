@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { bridgeEncoderFor, bridgeRangeMatches, Decoder, decoderFor, encoderFor, h264SpsInfo, hevcSpsInfo, nextEncoder, normalizeBridgeChunk, rememberBrokenEncoder, rememberGoodEncoder, resetBrokenEncoders } from '../src/codecs.js';
+import { bridgeEncoderFor, bridgeRangeMatches, Decoder, decoderFor, encoderFor, h264SpsInfo, hevcSpsInfo, isBrokenEncoder, nextEncoder, normalizeBridgeChunk, readEncoderMemory, rememberBrokenEncoder, rememberGoodEncoder, resetBrokenEncoders, seedEncoderMemory } from '../src/codecs.js';
 import { copiedPictures, isHevcBridgeWorthwhile, largestSize, packetsOf, planCopy, probeBridgeFullRange, soundStays } from '../src/copy.js';
 import { cellsOf, coverContains, coverGrid, coverRect, coverStrength, heldBy } from '../src/cover.js';
 import { encodeWavInt16, interleaveInt16, isIdenticalChannels, makeSilentWavBlob, makeWavHeader, planChunks, prependReverseWarmup, RNNOISE_FRAME, WARMUP_FRAMES } from '../src/denoise.js';
@@ -16,8 +16,8 @@ import { inputFile, sweepPrivate } from '../src/files.js';
 import { dirtyIntervalsOf, patchExport, planPatch } from '../src/patch.js';
 import { COPY, CUT, FfmpegError, Reader, STEP } from '../src/ffmpeg.js';
 import { StallWatch } from '../src/stall.js';
-import { copyPictures, Pump, push, transcode } from '../src/transcode.js';
-import { BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, coversAt, cubicOf, editedSize, entersOf, fadedTo, flipped, frameStartUs, framesUntil, gifSize, isSeen, jobParts, jobViews, joinOf, LOOKS, overAt, overBox, overlayBox, overlayLayout, oversOf, paintFor, picturesStay, placeBehind, placeOf, shapeFilters, shownAt, soundFilters, turned, uprightSize, videoFilters, viewsOf, withPicture } from '../src/edit.js';
+import { bicubicDownscaleStrip, copyPictures, Pump, push, transcode } from '../src/transcode.js';
+import { BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, coversAt, cubicOf, editedSize, entersOf, fadedTo, flipped, frameStartUs, framesUntil, gifSize, isSeen, jobParts, jobViews, joinOf, LOOKS, overAt, overBox, overlayBox, overlayLayout, oversOf, paintFor, picturesStay, placeBehind, placeOf, shapeFilters, shownAt, soundFilters, surfaceReadSize, turned, uprightSize, videoFilters, viewsOf, withPicture } from '../src/edit.js';
 import { EngineError } from '../src/engine.js';
 import { openOutput } from '../src/files.js';
 import { Duck, DUCK_WARMUP_SPANS_US, heard, Mix, mixFor } from '../src/mix.js';
@@ -27,7 +27,7 @@ import { Pace } from '../src/pace.js';
 import { Playback } from '../src/playback.js';
 import { Preview } from '../src/preview.js';
 import { samplesOf, Thinner } from '../src/samples.js';
-import { AAC_FRAME_SAMPLES, extractAudioSpecificConfig, resetSoundEncoderCache, snapAudioBitRate, SoundEncoder, warmSoundEncoder } from '../src/sound-encoder.js';
+import { AAC_FRAME_SAMPLES, extractAudioSpecificConfig, readSoundCalibration, resetSoundEncoderCache, seedSoundCalibration, snapAudioBitRate, SoundEncoder, warmSoundEncoder } from '../src/sound-encoder.js';
 import { Timeline } from '../src/timeline.js';
 import { isCutShort, isIndexCutOff } from '../src/whole.js';
 import { viewAt } from '../src/zoom.js';
@@ -5855,5 +5855,181 @@ test('whatever is cut out and put back at random, nothing is lost, and nothing i
       error.message = `seed ${seed}: ${error.message}`;
       throw error;
     });
+  }
+});
+
+test('surfaceReadSize scales down only when geometrically safe and respects rotation and bars', () => {
+  const s4k = { width: 3840, height: 2160, sarNum: 1, sarDen: 1, rotation: 0 };
+  const s4kRot = { width: 3840, height: 2160, sarNum: 1, sarDen: 1, rotation: 90 };
+  const plain = complete({}, 5 * S);
+  // Plain 4K -> 720p and 1080p downscale directly to output size.
+  assert.deepEqual(surfaceReadSize(s4k, plain, plain.parts[0], { width: 1280, height: 720 }), { width: 1280, height: 720 });
+  assert.deepEqual(surfaceReadSize(s4k, plain, plain.parts[0], { width: 1920, height: 1080 }), { width: 1920, height: 1080 });
+  // Same size or upscale returns null (no-op / never upscale).
+  assert.equal(surfaceReadSize(s4k, plain, plain.parts[0], { width: 3840, height: 2160 }), null);
+  assert.equal(surfaceReadSize({ width: 1280, height: 720, sarNum: 1, sarDen: 1, rotation: 0 }, plain, plain.parts[0], { width: 1920, height: 1080 }), null);
+  // Colour looks and fades happen after scaling, so direct pre-downscale stays safe.
+  const looked = complete({ look: 'warm', brightness: 0.15, fadeInUs: 5e5 }, 5 * S);
+  assert.deepEqual(surfaceReadSize(s4k, looked, looked.parts[0], { width: 1280, height: 720 }), { width: 1280, height: 720 });
+  // Rotated 90 deg (stream or edit.rotate): target swaps back into pre-transpose decoded orientation.
+  assert.deepEqual(surfaceReadSize(s4kRot, plain, plain.parts[0], { width: 720, height: 1280 }), { width: 1280, height: 720 });
+  const rotEdit = complete({ rotate: 1 }, 5 * S);
+  assert.deepEqual(surfaceReadSize(s4k, rotEdit, rotEdit.parts[0], { width: 720, height: 1280 }), { width: 1280, height: 720 });
+  // Letterboxed whole/blur fit (no crop): scales directly to `inner` dimensions.
+  const whole = complete({ aspect: 9 / 16, parts: [{ startUs: 0, endUs: 5 * S, fit: 'whole' }] }, 5 * S);
+  assert.deepEqual(surfaceReadSize(s4k, whole, whole.parts[0], { width: 720, height: 1280 }), { width: 720, height: 406 });
+  const blurred = complete({ aspect: 9 / 16, parts: [{ startUs: 0, endUs: 5 * S, fit: 'blur' }] }, 5 * S);
+  assert.deepEqual(surfaceReadSize(s4k, blurred, blurred.parts[0], { width: 720, height: 1280 }), { width: 720, height: 406 });
+  // Any crop (fill aspect mismatch, zoom > 1), tilt, animated zoom, cover, or PiP motion must preserve full source pixels.
+  const cropped = complete({ aspect: 1 }, 5 * S);
+  assert.equal(surfaceReadSize(s4k, cropped, cropped.parts[0], { width: 720, height: 720 }), null);
+  const zoomed = complete({ zoom: 1.5 }, 5 * S);
+  assert.equal(surfaceReadSize(s4k, zoomed, zoomed.parts[0], { width: 1280, height: 720 }), null);
+  const tilted = complete({ tilt: 5 }, 5 * S);
+  assert.equal(surfaceReadSize(s4k, tilted, tilted.parts[0], { width: 1280, height: 720 }), null);
+  const animZoom = complete({ zooms: [{ fromUs: 0, untilUs: 2 * S, x: 0.1, y: 0.1, width: 0.5 }] }, 5 * S);
+  assert.equal(surfaceReadSize(s4k, animZoom, animZoom.parts[0], { width: 1280, height: 720 }), null);
+  const covered = complete({ covers: [{ startUs: 0, endUs: 2 * S, x: 0.1, y: 0.1, width: 0.2, height: 0.2 }] }, 5 * S);
+  assert.equal(surfaceReadSize(s4k, covered, covered.parts[0], { width: 1280, height: 720 }), null);
+  assert.equal(surfaceReadSize(s4k, { ...plain, way: {} }, plain.parts[0], { width: 1280, height: 720 }), null);
+});
+
+test('bicubicDownscaleStrip low-pass filters moving period-2/3/4/5 stripes without aliasing flicker across integer and fractional ratios', () => {
+  // Moving vertical stripes shifted by 1 source pixel per frame: 3x (4K->720p), 2x (4K->1080p), and fractional ratios.
+  for (const [srcW, srcH, dstW, dstH, periods] of [
+    [180, 36, 60, 12, [2, 3, 4, 5]],
+    [144, 32, 72, 16, [2, 3]],
+    [120, 30, 48, 12, [2, 3]],
+  ]) {
+    for (const period of periods) {
+      const rows = [];
+      for (let shift = 0; shift < 3; shift++) {
+        const data = new Uint8Array(srcW * srcH * 4);
+        for (let y = 0; y < srcH; y++) {
+          for (let x = 0; x < srcW; x++) {
+            const v = (x + shift) % period === 0 ? 216 : 16;
+            const p = (y * srcW + x) * 4;
+            data[p] = data[p + 1] = data[p + 2] = v;
+            data[p + 3] = 255;
+          }
+        }
+        const stride = dstW * 4 + 8;
+        const heap = new Uint8Array(dstH * stride + 32).fill(0x5a);
+        bicubicDownscaleStrip(data, srcW, srcH, 0, srcH, heap, { offset: 16, stride }, dstW, dstH, 0, dstH, {});
+        const midY = dstH >> 1;
+        const line = [];
+        for (let x = 6; x < dstW - 6; x++) line.push(heap[16 + midY * stride + x * 4]);
+        for (let y = 0; y < dstH; y++) {
+          for (let b = dstW * 4; b < stride; b++) assert.equal(heap[16 + y * stride + b], 0x5a);
+        }
+        rows.push(line);
+      }
+      // Mean luma stays constant across 1-px shifts for all periods.
+      const means = rows.map((r) => r.reduce((a, b) => a + b, 0) / r.length);
+      assert.ok(Math.max(...means) - Math.min(...means) <= 2.0, `${srcW}x${srcH}->${dstW}x${dstH} p=${period} mean drift: ${means}`);
+      // For periods below the Nyquist cutoff of the downscale ratio (e.g. p=2,3 at 3x; p=2 at 2x), fixed-pixel adjacent-frame diff stays tightly damped (no box-filter aliasing flicker).
+      if (period <= srcW / dstW) {
+        let adjDiff = 0;
+        for (let f = 1; f < rows.length; f++) {
+          let sum = 0;
+          for (let i = 0; i < rows[f].length; i++) sum += Math.abs(rows[f][i] - rows[f - 1][i]);
+          adjDiff = Math.max(adjDiff, sum / rows[f].length);
+        }
+        assert.ok(adjDiff <= 6.0, `${srcW}x${srcH}->${dstW}x${dstH} p=${period} adjacent-frame flicker too high: ${adjDiff.toFixed(2)}`);
+      }
+    }
+  }
+});
+
+test('seedSoundCalibration and readSoundCalibration preserve calibrated configs and confirmed unavailable null across exporter restarts without recording cancel', async () => {
+  resetSoundEncoderCache();
+  assert.equal(await readSoundCalibration(), null);
+  const entry = {
+    config: { codec: 'mp4a.40.2', sampleRate: 48000, numberOfChannels: 2, bitrate: 160000 },
+    priming: 2112,
+    lead: 0,
+    asc: new Uint8Array([0x11, 0x90]),
+    sampleRate: 48000,
+    channels: 2,
+    bitRate: 160000,
+  };
+  seedSoundCalibration({ '48000:2:160000': entry });
+  // Must resolve straight from seeded cache without touching AudioEncoder.
+  const hit = await warmSoundEncoder({
+    bitRate: 160000,
+    sampleRate: 48000,
+    channels: 2,
+    AudioEncoderCtor: undefined,
+    AudioDecoderCtor: undefined,
+    AudioDataCtor: undefined,
+    EncodedAudioChunkCtor: undefined,
+  });
+  assert.equal(hit.priming, 2112);
+  assert.deepEqual([...hit.asc], [0x11, 0x90]);
+  const exported = await readSoundCalibration();
+  assert.equal(exported['48000:2:160000'].priming, 2112);
+  assert.ok(exported['48000:2:160000'].asc instanceof Uint8Array);
+
+  // Confirmed unavailable (`null`) must be preserved across restarts so next worker skips re-probing.
+  resetSoundEncoderCache();
+  let probes = 0;
+  class FailingAudioEncoder {
+    static async isConfigSupported() { probes++; return { supported: false }; }
+  }
+  const dummy = { AudioDecoderCtor: class {}, AudioDataCtor: class {}, EncodedAudioChunkCtor: class {} };
+  assert.equal(await warmSoundEncoder({ bitRate: 160000, sampleRate: 48000, channels: 2, AudioEncoderCtor: FailingAudioEncoder, ...dummy }), null);
+  const probesAfterFirst = probes;
+  assert.ok(probesAfterFirst > 0);
+  const failedSnap = await readSoundCalibration();
+  assert.ok(failedSnap && Object.prototype.hasOwnProperty.call(failedSnap, '48000:2:160000') && failedSnap['48000:2:160000'] === null);
+  resetSoundEncoderCache();
+  seedSoundCalibration(failedSnap);
+  assert.equal(await warmSoundEncoder({ bitRate: 160000, sampleRate: 48000, channels: 2, AudioEncoderCtor: FailingAudioEncoder, ...dummy }), null);
+  assert.equal(probes, probesAfterFirst, 'seeded null calibration must skip re-probing AudioEncoder');
+
+  // Cancelling a caller mid-probe must NOT record null while the probe is unsettled.
+  resetSoundEncoderCache();
+  const ac = new AbortController();
+  class HangingAudioEncoder {
+    static isConfigSupported() { return new Promise(() => {}); }
+  }
+  const pending = warmSoundEncoder({ bitRate: 160000, sampleRate: 48000, channels: 2, signal: ac.signal, probeTimeoutMs: 100, AudioEncoderCtor: HangingAudioEncoder, ...dummy });
+  ac.abort(new Error('cancelled'));
+  await assert.rejects(pending, /cancelled/);
+  assert.equal(await readSoundCalibration(), null, 'cancelled in-flight probe must not be saved as null');
+  resetSoundEncoderCache();
+});
+
+test('readEncoderMemory and seedEncoderMemory preserve broken/preferred encoder profiles across exporter restarts', async () => {
+  resetBrokenEncoders();
+  assert.equal(readEncoderMemory(), null);
+  const broken = { codec: 'avc1.64001e', width: 640, height: 360, framerate: 25, bitrate: 1_000_000, latencyMode: 'quality' };
+  const good = { codec: 'avc1.42e01e', width: 640, height: 360, framerate: 25, bitrate: 1_000_000, latencyMode: 'quality' };
+  rememberBrokenEncoder(broken);
+  rememberGoodEncoder(broken, good);
+  const snap = readEncoderMemory();
+  assert.ok(snap && snap.broken.includes('avc1.6400|no-preference|quality'));
+  assert.equal(snap.preferred['avc1.6400|no-preference|quality'].profile, '42e0');
+
+  resetBrokenEncoders();
+  assert.equal(isBrokenEncoder(broken), false);
+  seedEncoderMemory(snap);
+  assert.equal(isBrokenEncoder(broken), true);
+
+  const orig = globalThis.VideoEncoder;
+  const tried = [];
+  globalThis.VideoEncoder = {
+    async isConfigSupported(cfg) {
+      tried.push(cfg.codec);
+      return { supported: true };
+    },
+  };
+  try {
+    const picked = await encoderFor({ width: 640, height: 360, fps: 25, bitRate: 1_000_000 });
+    assert.equal(picked.codec, 'avc1.42e01e');
+    assert.deepEqual(tried, ['avc1.42e01e']);
+  } finally {
+    globalThis.VideoEncoder = orig;
+    resetBrokenEncoders();
   }
 });

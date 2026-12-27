@@ -6084,3 +6084,354 @@ test('sounds with speech: true duck music alongside video speech and match mid-c
     assert.ok(diff <= 0.5, `both speaking start=${fromUs / S}s: diff ${diff.toFixed(2)} dB`);
   }
 });
+
+test('surface readViaCanvas reads multi-strip frames without seams, pre-scales safely, and preserves matrix on fallback', async () => {
+  await tallFile();
+  // 1. Direct push() verification across 3 strips (height 600 > 2*256): exact byte parity, scaled target + BT.709 preservation, and context-lost fallback to full copyTo.
+  const direct = await page.run(async () => {
+    const { clearScratch, push } = await import('/src/transcode.js');
+    const [w, h] = [64, 600]; // spans 3 strips: [0..256), [256..512), [512..600)
+    const rgba = new Uint8Array(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4;
+        rgba[i] = (x * 4) & 255;
+        rgba[i + 1] = Math.round((y * 255) / (h - 1));
+        rgba[i + 2] = ((x + y) * 3) & 255;
+        rgba[i + 3] = 255;
+      }
+    }
+    const vf = new VideoFrame(rgba, { format: 'RGBA', codedWidth: w, codedHeight: h, timestamp: 0 });
+    try {
+      const expected = new Uint8Array(w * h * 4);
+      await vf.copyTo(expected, { format: 'RGBA', rect: vf.visibleRect });
+      let copyCalls = 0;
+      const origCopyTo = vf.copyTo.bind(vf);
+      Object.defineProperty(vf, 'format', { value: null, configurable: true });
+      Object.defineProperty(vf, 'copyTo', {
+        value: async (buf, opts) => { copyCalls++; return origCopyTo(buf, opts); },
+        configurable: true,
+      });
+      // Unscaled 3-strip readback with padded stride must match copyTo byte for byte across all 600 rows (including y=255..257 and y=511..513).
+      const stride = w * 4 + 16;
+      const heap = new Uint8Array(stride * h + 64);
+      const scratch = {};
+      await push({ heap }, { frame: () => [{ offset: 32, stride }], push: () => {} }, vf, 1000, 33333, { hdr: { primaries: 9, transfer: 18 }, matrix: 9, onlyBrowser: false }, scratch, null);
+      let maxDiff = 0;
+      for (let y = 0; y < h; y++) {
+        for (let b = 0; b < w * 4; b++) {
+          const d = Math.abs(heap[32 + y * stride + b] - expected[y * w * 4 + b]);
+          if (d > maxDiff) maxDiff = d;
+        }
+      }
+      // Scaled readback from 720p+ source to <720p target allocates scaled frame, preserves BT.709 matrix (said=1), and low-pass filters moving period-3 stripes without flicker.
+      const stripeMeans = [];
+      for (let shift = 0; shift < 3; shift++) {
+        const [sw, sh] = [96, 720];
+        const buf = new Uint8Array(sw * sh * 4);
+        for (let y = 0; y < sh; y++) {
+          for (let x = 0; x < sw; x++) {
+            const v = (x + shift) % 3 === 0 ? 216 : 16;
+            const p = (y * sw + x) * 4;
+            buf[p] = buf[p + 1] = buf[p + 2] = v;
+            buf[p + 3] = 255;
+          }
+        }
+        const vfStripe = new VideoFrame(buf, { format: 'RGBA', codedWidth: sw, codedHeight: sh, timestamp: shift * 33333 });
+        Object.defineProperty(vfStripe, 'format', { value: null, configurable: true });
+        try {
+          const outW = 32, outH = 240;
+          const heapS = new Uint8Array(outW * outH * 4);
+          await push(
+            { heap: heapS },
+            { frame: (fmt, fw, fh) => [{ offset: 0, stride: fw * 4 }], push: () => {} },
+            vfStripe, shift * 33333, 33333, { hdr: { primaries: 9, transfer: 18 }, matrix: 9, onlyBrowser: false }, {}, { width: outW, height: outH },
+          );
+          let sum = 0;
+          for (let i = 0; i < outW * outH; i++) sum += heapS[i * 4];
+          stripeMeans.push(sum / (outW * outH));
+        } finally {
+          vfStripe.close();
+        }
+      }
+      const vfTall = new VideoFrame(new Uint8Array(32 * 720 * 4).fill(180), { format: 'RGBA', codedWidth: 32, codedHeight: 720, timestamp: 0 });
+      let tallAlloc = null;
+      let tallPushed = null;
+      let fallbackAllocs = [];
+      let fallbackCopies = 0;
+      try {
+        const origTallCopy = vfTall.copyTo.bind(vfTall);
+        Object.defineProperty(vfTall, 'format', { value: null, configurable: true });
+        Object.defineProperty(vfTall, 'copyTo', {
+          value: async (buf, opts) => { fallbackCopies++; return origTallCopy(buf, opts); },
+          configurable: true,
+        });
+        const heapScaled = new Uint8Array(16 * 360 * 4 + 64);
+        await push(
+          { heap: heapScaled },
+          { frame: (fmt, fw, fh) => { tallAlloc = [fmt, fw, fh]; return [{ offset: 0, stride: fw * 4 }]; }, push: (...args) => { tallPushed = args; } },
+          vfTall, 2000, 33333, { hdr: { primaries: 9, transfer: 18 }, matrix: 9, onlyBrowser: false }, {}, { width: 16, height: 360 },
+        );
+        // Context-lost during scaled readViaCanvas must re-allocate full srcW x srcH layout before falling back to copyTo.
+        const heapFb = new Uint8Array(32 * 720 * 4 + 64);
+        const lostScratch = {
+          glFailed: true,
+          canvas: { width: 32, height: 720 },
+          ctx: {
+            lost: false,
+            isContextLost() { return this.lost; },
+            drawImage() {},
+            getImageData() { this.lost = true; return { data: new Uint8ClampedArray(32 * 256 * 4) }; },
+          },
+        };
+        await push(
+          { heap: heapFb },
+          { frame: (fmt, fw, fh) => { fallbackAllocs.push([fmt, fw, fh]); return [{ offset: 0, stride: fw * 4 }]; }, push: () => {} },
+          vfTall, 3000, 33333, { hdr: { primaries: 9, transfer: 18 }, matrix: 9, onlyBrowser: false }, lostScratch, { width: 16, height: 360 },
+        );
+      } finally {
+        vfTall.close();
+      }
+      // GL error injection (upload & readPixels) and oversized dimensions (> MAX_TEXTURE_SIZE) must never commit stale GPU pixels.
+      let glErrorBad = 0;
+      const glScratch = {};
+      const checkSolid = async (w, h, tw, th, val) => {
+        const px = new Uint32Array(w * h).fill(0xff000000 + val);
+        const v = new VideoFrame(px, { format: 'RGBA', codedWidth: w, codedHeight: h, timestamp: 0 });
+        Object.defineProperty(v, 'format', { value: null, configurable: true });
+        const hp = new Uint8Array(tw * th * 4).fill(0xab);
+        try {
+          await push({ heap: hp }, { frame: (fmt, fw, fh) => [{ offset: 0, stride: fw * 4 }], push: () => {} }, v, 0, 33333, { hdr: { primaries: 9, transfer: 18 }, matrix: 9, onlyBrowser: false }, glScratch, { width: tw, height: th });
+          for (let i = 0; i < tw * th * 4; i += 4) if (Math.abs(hp[i] - val) > 1 || hp[i + 1] > 1 || hp[i + 2] > 1) glErrorBad++;
+        } finally {
+          v.close();
+        }
+      };
+      await checkSolid(128, 320, 64, 300, 45);
+      if (glScratch.gl) {
+        const origSub = glScratch.gl.texSubImage2D;
+        glScratch.gl.texSubImage2D = function (...args) { args[2] = 1; return origSub.apply(this, args); };
+        try { await checkSolid(128, 320, 64, 300, 210); } finally { delete glScratch.gl.texSubImage2D; }
+        const origRead = glScratch.gl.readPixels;
+        glScratch.gl.readPixels = function (...args) { if (args[1] === 256) args[3]++; return origRead.apply(this, args); };
+        try { await checkSolid(128, 320, 64, 300, 155); } finally { delete glScratch.gl.readPixels; }
+      }
+      clearScratch(glScratch);
+      return { copyCalls, maxDiff, stripeMeans, tallAlloc, tallPushed, fallbackAllocs, fallbackCopies, glErrorBad };
+    } finally {
+      vf.close();
+    }
+  });
+  assert.equal(direct.copyCalls, 0);
+  assert.equal(direct.maxDiff, 0, '3-strip readViaCanvas must be bit-identical to copyTo across strip boundaries');
+  assert.ok(Math.max(...direct.stripeMeans) - Math.min(...direct.stripeMeans) <= 1.0, `moving period-3 stripe must not flicker across shifts: ${direct.stripeMeans}`);
+  assert.ok(direct.stripeMeans.every((m) => Math.abs(m - (216 + 16 + 16) / 3) <= 1.5), `period-3 stripe mean shifted: ${direct.stripeMeans}`);
+  assert.deepEqual(direct.tallAlloc, ['rgba', 16, 360]);
+  assert.equal(direct.tallPushed[2], 1, 'pre-scaling >=720p BT.2020 surface below 720p must preserve BT.709 matrix');
+  assert.deepEqual(direct.fallbackAllocs, [['rgba', 16, 360], ['rgba', 32, 720]]);
+  assert.equal(direct.fallbackCopies, 1);
+  assert.equal(direct.glErrorBad, 0, 'GL upload/readPixels errors must fall back cleanly without committing stale pixels');
+
+  // 2. End-to-end export on 1280x720 surface (`tall.mp4` with fault:'surface'): scaled (480p) vs full-res 256-row strips (via tiny corner cover).
+  const [scaledExp, stripExp] = await Promise.all([
+    exported('tall.mp4', 'surface-scaled.mp4', { parts: [{ startUs: 0, endUs: 5e5 }] }, { shortSide: 480, copy: 'never' }, { fault: 'surface' }),
+    exported('tall.mp4', 'surface-strip.mp4', {
+      parts: [{ startUs: 0, endUs: 5e5 }],
+      covers: [{ startUs: 0, endUs: 5e5, x: 0, y: 0, width: 0.02, height: 0.02, look: 'plain' }],
+    }, { shortSide: 480, copy: 'never' }, { fault: 'surface' }),
+  ]);
+  assert.deepEqual([scaledExp.decodedBy, stripExp.decodedBy], ['browser', 'browser']);
+  assert.deepEqual([scaledExp.width, scaledExp.height], [stripExp.width, stripExp.height]);
+  const [rgbScaled, rgbStrip] = await Promise.all([still(scaledExp.path, 0.2), still(stripExp.path, 0.2)]);
+  // Compare bottom 90% (away from the 2% top-left cover): mean RGB difference between direct scaled and 256-row strip readback stays small and seamless.
+  const [ew, eh] = [scaledExp.width, scaledExp.height];
+  const skipBytes = Math.floor(eh * 0.1) * ew * 3;
+  const meanDiff = difference(rgbScaled.subarray(skipBytes), rgbStrip.subarray(skipBytes), 3, 3);
+  assert.ok(meanDiff <= 3.5, `scaled vs 256-row strip export mean RGB diff too high: ${meanDiff.toFixed(2)}`);
+});
+
+test('idle GPU release does not trigger card loss recovery, fires after natural thumbnail idle, and compact mode manages workers lazily', async () => {
+  await browserFile();
+  // 1. Intentional GPU release across 3 consecutive rest cycles must never increment `losses` (losses > 1 would permanently disable WebGL).
+  const cardRes = await runWithCard(async () => {
+    const S = 1e6;
+    const engine = faulty({ draw: 'card' });
+    const media = await engine.open(await bytes('h264.mp4'));
+    const cycles = [];
+    const edits = [{}, { look: 'warm', brightness: 0.1 }, {}];
+    try {
+      for (let i = 0; i < edits.length; i++) {
+        const before = await engine.counts('screen');
+        const pic = await media.frame((0.5 + i * 0.4) * S, { edit: edits[i] });
+        const ok = pic !== null && pic.width > 0 && pic.height > 0;
+        pic?.close();
+        const after = await engine.counts('screen');
+        cycles.push({ ok, drawnDelta: after.drawn - before.drawn, copiedDelta: after.copied - before.copied });
+        // Trigger intentional idle GPU release (`WEBGL_lose_context`) between cycles.
+        engine.screen.tell('rest');
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      // Natural idle release when thumbnails follow a rested frame in compact mode: must release GPU after 5 s and re-decode cleanly.
+      engine.compact = true;
+      const beforeThumb = await media.frame(0.5 * S);
+      beforeThumb?.close();
+      await new Promise((r) => setTimeout(r, 1400));
+      await media.thumbnails([0, 0.4 * S], ({ bitmap }) => bitmap?.close());
+      await new Promise((r) => setTimeout(r, 4600));
+      const cBeforeRe = await engine.counts('screen');
+      const afterNatural = await media.frame(0.5 * S, { edit: { brightness: 0.05 } });
+      const naturalOk = afterNatural !== null && afterNatural.width > 0;
+      afterNatural?.close();
+      const cAfterRe = await engine.counts('screen');
+      // Desktop mode (`compact = false`) must NOT arm the idle WebGL release timer so slider tweaks stay hot.
+      engine.compact = false;
+      const beforeDesk = await media.frame(0.5 * S, { edit: { brightness: 0.06 } });
+      beforeDesk?.close();
+      await new Promise((r) => setTimeout(r, 5500));
+      const cBeforeDesk = await engine.counts('screen');
+      const afterDesk = await media.frame(0.5 * S, { edit: { brightness: 0.07 } });
+      afterDesk?.close();
+      const cAfterDesk = await engine.counts('screen');
+      // Seamless playback resume after intentional GPU release.
+      let played = 0;
+      const pb = media.play({ look: 'warm' }, { fromUs: 0.2 * S, onPicture: (p) => { played++; p.close(); if (played >= 3) pb.stop(); } });
+      await pb.done;
+      return {
+        cycles,
+        naturalOk,
+        naturalRedecoded: cAfterRe.decoded - cBeforeRe.decoded,
+        naturalDrawn: cAfterRe.drawn - cBeforeRe.drawn,
+        naturalCopied: cAfterRe.copied - cBeforeRe.copied,
+        desktopIdleRedecoded: cAfterDesk.decoded - cBeforeDesk.decoded,
+        played,
+      };
+    } finally {
+      await media.close();
+      engine.close();
+    }
+  });
+  for (const [i, c] of cardRes.cycles.entries()) {
+    assert.ok(c.ok && c.drawnDelta > 0 && c.copiedDelta === 0, `cycle ${i} must keep using WebGL without crash fallback: ${JSON.stringify(c)}`);
+  }
+  assert.ok(cardRes.naturalOk && cardRes.naturalRedecoded > 0 && cardRes.naturalDrawn > 0 && cardRes.naturalCopied === 0,
+    `frame + thumbnails + natural 4.6 s idle must release GPU and re-decode via WebGL: ${JSON.stringify(cardRes)}`);
+  assert.equal(cardRes.desktopIdleRedecoded, 0, 'desktop compact=false must keep idle frame texture warm');
+  assert.ok(cardRes.played >= 3, `playback after idle GPU release must resume seamlessly, got ${cardRes.played} frames`);
+
+  // 2. Desktop keeps workers warm for zero latency regression; compact/mobile mode spawns lazily and stops idle workers across exports (preserving calibration).
+  const lifecycle = await page.run(async () => {
+    const desktop = new Engine();
+    const compact = new Engine();
+    compact.compact = true;
+    try {
+      const dm = await desktop.open(await bytes('h264.mp4'));
+      const desktopAfterOpen = {
+        screen: desktop.screen.worker !== undefined,
+        player: desktop.player.worker !== undefined,
+        exporter: desktop.exporter.worker !== undefined,
+      };
+      const de1 = await dm.export({ parts: [{ startUs: 0, endUs: 5e5 }], brightness: 0.05 }, { copy: 'never', sink: 'memory' });
+      await de1.release();
+      const desktopAfterExp = {
+        screen: desktop.screen.worker !== undefined,
+        exporter: desktop.exporter.worker !== undefined,
+      };
+      await dm.close();
+
+      const media = await compact.open(await bytes('h264.mp4'));
+      const afterOpen = {
+        screen: compact.screen.worker !== undefined,
+        player: compact.player.worker !== undefined,
+        exporter: compact.exporter.worker !== undefined,
+      };
+      const f1 = await media.frame(5e5);
+      f1?.close();
+      const exp1 = await media.export({ parts: [{ startUs: 0, endUs: 5e5 }], brightness: 0.05 }, { copy: 'never', sink: 'memory' });
+      await exp1.release();
+      const afterExp1 = {
+        screen: compact.screen.worker !== undefined,
+        player: compact.player.worker !== undefined,
+        exporter: compact.exporter.worker !== undefined,
+        bytes1: exp1.bytes,
+      };
+      // Frame and 2nd export work seamlessly after idle worker termination, carrying failed/settled soundCalibration across restarts.
+      const f2 = await media.frame(8e5, { edit: { look: 'cool' } });
+      const f2Ok = f2 !== null && f2.width > 0;
+      f2?.close();
+      compact.soundCalibration['48000:2:160000'] = null;
+      const exp2 = await media.export({ parts: [{ startUs: 0, endUs: 5e5 }], volume: 0.8 }, { sink: 'memory' });
+      await exp2.release();
+      const afterExp2 = {
+        exporter: compact.exporter.worker !== undefined,
+        bytes2: exp2.bytes,
+        soundBy2: exp2.soundBy,
+        calStillNull: compact.soundCalibration['48000:2:160000'] === null,
+      };
+      await media.close();
+      return { desktopAfterOpen, desktopAfterExp, afterOpen, afterExp1, f2Ok, afterExp2 };
+    } finally {
+      desktop.close();
+      compact.close();
+    }
+  });
+  assert.deepEqual(lifecycle.desktopAfterOpen, { screen: true, player: true, exporter: true }, 'desktop must keep pre-warming player/exporter');
+  assert.deepEqual(lifecycle.desktopAfterExp, { screen: true, exporter: true }, 'desktop must keep screen/exporter warm across exports');
+  assert.deepEqual(lifecycle.afterOpen, { screen: true, player: false, exporter: false }, 'compact mode must spawn player and exporter lazily');
+  assert.equal(lifecycle.afterExp1.screen, false, 'compact mode must stop idle screen worker during export');
+  assert.equal(lifecycle.afterExp1.player, false, 'compact mode must keep idle player worker stopped');
+  assert.equal(lifecycle.afterExp1.exporter, false, 'compact mode must stop idle exporter worker after export');
+  assert.ok(lifecycle.afterExp1.bytes1 > 0 && lifecycle.f2Ok && lifecycle.afterExp2.bytes2 > 0);
+  assert.equal(lifecycle.afterExp2.exporter, false, 'compact mode must stop exporter again after 2nd export');
+  assert.equal(lifecycle.afterExp2.soundBy2, 'ffmpeg', 'seeded null soundCalibration must skip browser AAC and use FFmpeg');
+  assert.equal(lifecycle.afterExp2.calStillNull, true, 'confirmed null soundCalibration must stay preserved');
+
+  // 3. Desktop (`compact: false`) reuses Painter.light across distinct HDR frames and frees it on rest(); compact mode releases it immediately after each frame.
+  const hdrLight = await runWithCard(async () => {
+    const { Preview } = await import('/src/preview.js');
+    const { cardFor, Painter } = await import('/src/card.js');
+    const { complete } = await import('/src/edit.js');
+    const stream = { width: 64, height: 36, fpsNum: 30, fpsDen: 1, sarNum: 1, sarDen: 1, rotation: 0, matrix: 1, primaries: 1, hdr: { primaries: 9, transfer: 18 } };
+    const card = cardFor(stream, { draw: 'card' });
+    const painter = new Painter(card);
+    const edit = complete({}, 2e6);
+    const size = { width: 64, height: 36, fpsNum: 30, fpsDen: 1 };
+    const mkSurface = (v) => {
+      const c = new OffscreenCanvas(64, 36);
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = `rgb(${v},${v},${v})`;
+      ctx.fillRect(0, 0, 64, 36);
+      return Object.assign(c, { format: null, visibleRect: { x: 0, y: 0, width: 64, height: 36 }, codedWidth: 64, codedHeight: 36 });
+    };
+    const preview = Object.assign(new Preview(), {
+      job: { rest() {}, close() {} },
+      stream,
+      painter,
+      times: [],
+      cursor: null,
+      decodeForCard: async (us) => {
+        painter.load(mkSurface(40 + (Math.round(us / 1000) % 180)), stream);
+      },
+    });
+    const desktopCanvases = [];
+    const compactLights = [];
+    try {
+      for (const us of [0, 50_000, 100_000]) {
+        const pic = await preview.picture({ edit, size, shown: { number: us / 50_000, part: edit.parts[0], us }, compact: false });
+        pic.close();
+        desktopCanvases.push(painter.light?.canvas ?? null);
+      }
+      const desktopReused = desktopCanvases[0] !== null && desktopCanvases[0] === desktopCanvases[1] && desktopCanvases[1] === desktopCanvases[2];
+      preview.rest();
+      const clearedOnRest = painter.light === null;
+      for (const us of [150_000, 200_000]) {
+        const pic = await preview.picture({ edit, size, shown: { number: us / 50_000, part: edit.parts[0], us }, compact: true });
+        pic.close();
+        compactLights.push(painter.light);
+      }
+      return { desktopReused, clearedOnRest, compactReleasedEach: compactLights.every((l) => l === null) };
+    } finally {
+      preview.close();
+    }
+  });
+  assert.deepEqual(hdrLight, { desktopReused: true, clearedOnRest: true, compactReleasedEach: true });
+});

@@ -7,7 +7,7 @@ import { abortOf, breathe, layOver, madeBy, openExport, pumpOf, runExport, sides
 const SHARE = 0.45; // of the whole time, what the first round takes
 
 /** As `transcode`, but for a GIF: `inputs` are those of `inputsOf` with `joined`, which brings all colours to those of a screen. */
-export async function makeGif(ff, { output, edit, size, overlays = [], signal, onProgress, ...from }) {
+export async function makeGif(ff, { output, edit, size, overlays = [], compact = false, signal, onProgress, ...from }) {
   const total = lengthUs(edit);
   size = withPicture(size, edit); // one picture is the least
   const { aborted, letGo } = abortOf(signal);
@@ -38,7 +38,7 @@ export async function makeGif(ff, { output, edit, size, overlays = [], signal, o
       sides?.lookAhead(us);
       return !(sides !== null && job.waits);
     };
-    const pump = pumpOf(ff, job, { inputs: from.inputs, parts, size, signal, move });
+    const pump = pumpOf(ff, job, { inputs: from.inputs, parts, edit, size, signal, move, compact });
     const sides = sidesOf(ff, pump, { ...from, edit, size, signal });
     try {
       await layOver(job, overlays, { size, end: framesUntil(size, total) }, signal);

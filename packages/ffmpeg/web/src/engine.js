@@ -56,10 +56,19 @@ const checked = (work, about) => {
 class Remote {
   waiting = new Map();
   last = 0;
+  pinned = false;
+  onCache = null;
 
   start() {
+    this.pinned = true;
+    this.spawn();
+  }
+
+  spawn() {
+    if (this.worker !== undefined) return;
     this.worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
     this.worker.onmessage = ({ data }) => {
+      if (data.cache) this.onCache?.(data.cache);
       const call = this.waiting.get(data.id);
       if (call === undefined) {
         // Pictures nobody waits for any more.
@@ -76,7 +85,7 @@ class Remote {
   /** `settle`: a cancelled call waits until the worker has cleaned up. */
   call(op, message, { onProgress, signal, settle = false } = {}) {
     if (signal?.aborted) return Promise.reject(cancelled());
-    if (this.worker === undefined) this.start();
+    if (this.worker === undefined) this.spawn();
     const id = ++this.last;
     return new Promise((resolve, reject) => {
       let patience;
@@ -103,11 +112,39 @@ class Remote {
     this.worker?.postMessage({ op, ...message });
   }
 
+  /** Terminates the worker when no call is in flight and it was not explicitly started (`pinned`). */
+  stopIfIdle() {
+    if (this.pinned || this.worker === undefined || this.waiting.size > 0) return false;
+    this.worker.terminate();
+    this.worker = undefined;
+    return true;
+  }
+
   stop(why) {
     this.worker?.terminate();
     this.worker = undefined;
     for (const call of [...this.waiting.values()]) call.reject(new EngineError(why));
   }
+}
+
+/**
+ * Whether this browser environment has constrained tab+GPU memory (phones/tablets, low-RAM devices, or compact
+ * phone-sized viewports) and should keep only active workers resident instead of pre-warming all three workers.
+ */
+export function isConstrainedMemory() {
+  if (typeof navigator !== 'undefined') {
+    if (typeof navigator.deviceMemory === 'number' && navigator.deviceMemory <= 4) return true;
+    if (/Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent ?? '')) return true;
+  }
+  if (typeof globalThis.matchMedia === 'function' && globalThis.matchMedia('(pointer: coarse)').matches) return true;
+  if (typeof globalThis.innerWidth === 'number' && globalThis.innerWidth > 0
+    && typeof globalThis.innerHeight === 'number' && globalThis.innerHeight > 0
+    && Math.min(globalThis.innerWidth, globalThis.innerHeight) <= 500) return true;
+  if (typeof globalThis.screen === 'object' && globalThis.screen !== null
+    && typeof globalThis.screen.width === 'number' && globalThis.screen.width > 0
+    && typeof globalThis.screen.height === 'number' && globalThis.screen.height > 0
+    && Math.min(globalThis.screen.width, globalThis.screen.height) <= 500) return true;
+  return false;
 }
 
 export class Engine {
@@ -119,18 +156,43 @@ export class Engine {
   closed = false;
   denoisedPlaces = new Set();
   probeCache = {};
+  soundCalibration = {};
+  encoderMemory = { broken: [], preferred: {} };
+  playerIdleTimer = null;
+
+  clearPlayerIdle() {
+    if (this.playerIdleTimer !== null) {
+      clearTimeout(this.playerIdleTimer);
+      this.playerIdleTimer = null;
+    }
+  }
+
+  mergeEncoderMemory(memory) {
+    if (!memory) return;
+    for (const key of memory.broken ?? []) if (!this.encoderMemory.broken.includes(key)) this.encoderMemory.broken.push(key);
+    if (memory.preferred) Object.assign(this.encoderMemory.preferred, memory.preferred);
+  }
+
+  mergeCache(cache) {
+    if (!cache) return;
+    if (cache.probeCache) Object.assign(this.probeCache, cache.probeCache);
+    if (cache.soundCalibration) Object.assign(this.soundCalibration, cache.soundCalibration);
+    this.mergeEncoderMemory(cache.encoderMemory);
+  }
 
   /** `prefer`: `{ decode: 'ffmpeg', encode: 'ffmpeg' }` leaves the browser's codecs alone, `draw: 'ffmpeg'` the graphics card. */
   constructor({ prefer = {} } = {}) {
     this.prefer = prefer;
+    this.compact = isConstrainedMemory();
+    this.screen.onCache = this.exporter.onCache = (cache) => this.mergeCache(cache);
     sweepPrivate().catch(() => {});
   }
 
   /** Loads FFmpeg ahead of the first file: `{ version, license }`. */
   async load() {
     if (this.closed) throw closed('engine');
-    if (this.prefer.encode !== 'ffmpeg') this.exporter.call('warmSound', { prefer: this.prefer }).catch(() => {});
-    return this.screen.call('load');
+    if (!this.compact && this.prefer.encode !== 'ffmpeg') this.exporter.call('warmSound', { prefer: this.prefer, compact: this.compact }).catch(() => {});
+    return this.screen.call('load', { compact: this.compact });
   }
 
   /**
@@ -139,11 +201,13 @@ export class Engine {
    */
   async open(blob, { signal } = {}) {
     if (this.closed) throw closed('engine');
-    const { info, decodable, config } = await this.screen.call('open', { blob, prefer: this.prefer }, { signal });
+    const { info, decodable, config } = await this.screen.call('open', { blob, prefer: this.prefer, compact: this.compact }, { signal });
     if (this.closed) throw closed('engine');
-    const draws = info.video === null ? null : { stream: info.streams[info.video], prefer: this.prefer };
-    this.player.call('load', { draws }).catch(() => {}); // so that the first play starts at once; an error shows then
-    if (this.prefer.encode !== 'ffmpeg') this.exporter.call('warmSound', { prefer: this.prefer }).catch(() => {});
+    if (!this.compact) {
+      const draws = info.video === null ? null : { stream: info.streams[info.video], prefer: this.prefer };
+      this.player.call('load', { draws, compact: this.compact }).catch(() => {}); // so that the first play starts at once; an error shows then
+      if (this.prefer.encode !== 'ffmpeg') this.exporter.call('warmSound', { prefer: this.prefer, compact: this.compact }).catch(() => {});
+    }
     return new Media(this, ++this.last, blob, info, decodable, config);
   }
 
@@ -161,6 +225,7 @@ export class Engine {
   /** Ends everything that runs. */
   close() {
     this.closed = true;
+    this.clearPlayerIdle();
     this.playing?.stop();
     this.sound?.close();
     this.sound = undefined;
@@ -223,7 +288,7 @@ class Media {
   /** Calls the worker for single pictures. It gets all there is to know of the file: it may be a new one. */
   ask(op, message, options) {
     this.check();
-    return this.engine.screen.call(op, { file: this.file, ...message }, options);
+    return this.engine.screen.call(op, { file: this.file, compact: this.engine.compact, ...message }, options);
   }
 
   get file() {
@@ -624,8 +689,9 @@ class Media {
     const ownSound = this.hasSound(all);
     const hasSound = others.length > 0 || ownSound;
     const length = lengthUs(all);
-    const { _probeCache, ...how } = await this.ask('plan', { edit: this.given(edit), size, format, sound: ownSound, sounds: others, overlays: places, copy, probeCache: this.engine.probeCache });
+    const { _probeCache, _encoderMemory, ...how } = await this.ask('plan', { edit: this.given(edit), size, format, sound: ownSound, sounds: others, overlays: places, copy, probeCache: this.engine.probeCache, encoderMemory: this.engine.encoderMemory });
     if (_probeCache) Object.assign(this.engine.probeCache, _probeCache);
+    this.engine.mergeEncoderMemory(_encoderMemory);
     const video = this.stream ? videoBitRate(size, how.encodedBy === 'browser') : 0;
     const bytes = isGif ? null : Math.round(((video + (hasSound ? AUDIO_BIT_RATE : 0)) * length) / 8e6);
     const { usage = 0, quota = 0 } = (await navigator.storage?.estimate?.().catch(() => null)) ?? {};
@@ -682,10 +748,15 @@ class Media {
     } else {
       startFromUs = fromUs !== undefined ? align(fromUs) : hereUs;
     }
-    engine.screen.tell('rest'); // the memory of single pictures is for what plays now
+    engine.clearPlayerIdle();
+    if (engine.compact) {
+      if (!engine.screen.stopIfIdle()) engine.screen.tell('rest');
+    } else {
+      engine.screen.tell('rest', { keepGpu: true }); // the memory of single pictures is for what plays now
+    }
     engine.sound ??= new AudioContext({ sampleRate: SOUND_RATE, latencyHint: 'playback' });
     const playback = ++engine.last;
-    engine.playing = new Playback({
+    const pb = new Playback({
       context: engine.sound, fromUs: startFromUs, align, lengthUs: length, hasSound: (us) => hasSound || heard(others, all, us).length > 0, onState,
       takesOver: prior,
       loudAt: current?.loudAt,
@@ -702,14 +773,26 @@ class Media {
         const readySounds = extra.length > 0 ? this.under(sounds ?? [], edit) : others;
         const releaseDenoised = this.holdDenoised(all, extra);
         try {
-          return await engine.player.call('play', { playback, file: this.fileFor(all), edit: this.given(edit), size, hasSound, sounds: readySounds, fromNumber: numberAt(fromUs), prefer }, how);
+          return await engine.player.call('play', { playback, file: this.fileFor(all), edit: this.given(edit), size, hasSound, sounds: readySounds, fromNumber: numberAt(fromUs), prefer, compact: engine.compact }, how);
         } finally {
           releaseDenoised();
         }
       },
       tellPlayhead: (us, moving, waits = false) => engine.player.tell('playhead', { playback, us, moving, waits }),
     });
+    engine.playing = pb;
     Object.assign(engine.playing, { media: this, edit: all });
+    if (engine.compact) {
+      const onPlayDone = () => {
+        if (engine.closed || engine.playing !== pb) return;
+        engine.clearPlayerIdle();
+        engine.playerIdleTimer = setTimeout(() => {
+          engine.playerIdleTimer = null;
+          if (!engine.closed && engine.playing === pb && pb.finished) engine.player.stopIfIdle();
+        }, 1400);
+      };
+      pb.done.then(onPlayDone, onPlayDone);
+    }
     return engine.playing;
   }
 
@@ -755,11 +838,12 @@ class Media {
     const { engine } = this;
     if (engine.exporting) throw new EngineError({ reason: 'busy', message: 'Another export is not done yet.' });
     engine.exporting = true;
-    engine.screen.tell('rest');
+    engine.screen.tell('rest', engine.compact ? undefined : { keepGpu: true });
     try {
       return await this.exportAlone(edit, size, { format, sounds: others, rawSounds: isGif ? [] : (sounds ?? []), overlays: images, copy, handle, onProgress, signal, sink });
     } finally {
       engine.exporting = false;
+      if (engine.compact) engine.exporter.stopIfIdle();
     }
   }
 
@@ -791,8 +875,15 @@ class Media {
       }
       const readySounds = extra.length > 0 ? this.under(rawSounds, edit) : sounds;
       if (format !== 'gif') releaseDenoised = this.holdDenoised(all, extra);
+      if (engine.compact) {
+        engine.clearPlayerIdle();
+        if (!engine.screen.stopIfIdle()) engine.screen.tell('rest');
+        if (!engine.playing || engine.playing.finished) engine.player.stopIfIdle();
+      } else {
+        engine.screen.tell('rest', { keepGpu: true });
+      }
       const rawResult = await engine.exporter.call('export', {
-        file: this.fileFor(all), edit: this.given(edit), size, format, copy, sound: format !== 'gif' && this.hasSound(all), sounds: readySounds, overlays, handle, name: place?.name, sink, probeCache: engine.probeCache,
+        file: this.fileFor(all), edit: this.given(edit), size, format, copy, sound: format !== 'gif' && this.hasSound(all), sounds: readySounds, overlays, handle, name: place?.name, sink, compact: engine.compact, probeCache: engine.probeCache, soundCalibration: engine.soundCalibration, encoderMemory: engine.encoderMemory,
       }, {
         onProgress: emitProgress && denoiseShare > 0
           ? (info) => emitProgress({ ...info, progress: denoiseShare + (info.progress ?? 0) * (1 - denoiseShare) })
@@ -800,8 +891,10 @@ class Media {
         signal,
         settle: true,
       });
-      const { _probeCache, ...cleanResult } = rawResult;
+      const { _probeCache, _soundCalibration, _encoderMemory, ...cleanResult } = rawResult;
       if (_probeCache) Object.assign(engine.probeCache, _probeCache);
+      if (_soundCalibration) Object.assign(engine.soundCalibration, _soundCalibration);
+      engine.mergeEncoderMemory(_encoderMemory);
       result = cleanResult;
     } catch (error) {
       await place?.letGo();
@@ -825,7 +918,7 @@ class Media {
     const { playing } = this.engine;
     if (playing?.media.uses(this, playing.edit) || playing?.takingOver?.media.uses(this, playing.takingOver.edit)) playing.stop();
     const { screen } = this.engine;
-    this.closing ??= screen.worker === undefined ? Promise.resolve() : screen.call('close', { media: this.id });
+    this.closing ??= screen.worker === undefined ? Promise.resolve() : screen.call('close', { media: this.id, compact: this.engine.compact });
     this._denoiseJob?.abort.abort();
     const hold = this._denoisedPlace;
     this._denoisedPlace = null;

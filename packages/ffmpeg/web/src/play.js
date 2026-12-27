@@ -114,7 +114,7 @@ function warmDuck(ff, { inputs, ofPart, joined, edit, size, hasSound, sounds, fr
  * `tell({ sound: [samples of each channel] })`, `tell({})`, each with `picturesUntilUs`, `soundUntilUs` and `held`: whether
  * the clock is to stand still until the pictures have caught up.
  */
-export async function play(ff, { inputs, ofPart, joined, stream, edit, size, prefer = {}, hasSound, sounds = [], fromNumber, playhead, signal, tell }) {
+export async function play(ff, { inputs, ofPart, joined, stream, edit, size, prefer = {}, hasSound, sounds = [], fromNumber, playhead, compact = false, signal, tell }) {
   const fromUs = frameStartUs(size, fromNumber);
   playhead.us = Math.max(playhead.us, fromUs);
   const streamOf = (part) => inputs[ofPart(part)].stream;
@@ -311,7 +311,7 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
     return performance.now() - stands.since < STILL_MS;
   };
 
-  const pump = new Pump(ff, job, { inputs, parts, fps: size.fpsNum / size.fpsDen, signal, move, pace, timeline, card });
+  const pump = new Pump(ff, job, { inputs, parts, fps: size.fpsNum / size.fpsDen, signal, move, pace, timeline, card, compact });
   playhead.bell = pump.bell;
   try {
     if (stream !== null && layered(edit)) {

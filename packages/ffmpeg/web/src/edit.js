@@ -967,6 +967,22 @@ export function shapeFilters(stream, edit, part, size, scaler = 'bicubic', view 
 
 const quartersOf = (stream, edit) => ((turns[stream.rotation] ? stream.rotation / 90 : 0) + edit.rotate) % 4;
 
+/**
+ * Target `{ width, height }` for reading a format-less hardware surface (e.g. 10-bit HLG/PQ) directly at scaled
+ * resolution before FFmpeg filters, or `null` when full source resolution must be preserved (covers, zooms,
+ * PiP motion, tilt, crop, or when the target is not strictly smaller than the source).
+ */
+export function surfaceReadSize(stream, edit, part, size) {
+  if (!stream || !edit || !part || !size) return null;
+  if (edit.way || edit.zooms !== null || part.tilt !== 0 || coversOf(edit, part).length > 0) return null;
+  const { isBlack, isCut, inner } = layoutOf(stream, edit, part, size);
+  if (isBlack || isCut) return null;
+  const quarters = quartersOf(stream, edit);
+  const [width, height] = quarters % 2 === 0 ? [inner.width, inner.height] : [inner.height, inner.width];
+  if (!(width > 0 && height > 0 && width <= stream.width && height <= stream.height && (width < stream.width || height < stream.height))) return null;
+  return { width, height };
+}
+
 /** What says where in the turned and flipped picture a point is, changed so that it says where in the decoded one. */
 function unturned([ax, bx, cx, ay, by, cy], edit, quarters) {
   if (edit.flip) [ax, bx, cx] = [-ax, -bx, 1 - cx];

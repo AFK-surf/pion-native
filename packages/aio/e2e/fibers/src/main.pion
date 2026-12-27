@@ -2,6 +2,7 @@
 ///| argument it does something wrong on purpose: `deep`, `wide`, `panic`, `stall`. `run.sh` looks at how that ends, and at what
 ///| PION_AIO_TASKS does to a program that leaves the choice to the library: `auto`. `profile.sh` looks at what
 ///| `pionc run --profile` tells of `profile`. `print.py` asks `serve` what each task waits for while clients come and go.
+///| `debug.sh` stops `places` to see what the debugger says of its tasks.
 ///| PION_AIO_REQUIRE_URING=1 and PION_AIO_REQUIRE_EPOLL=1 say what the tasks have to wait with, where that is known, and
 ///| PION_AIO_REQUIRE_GCC=11 which GCC has to have compiled the C part.
 
@@ -888,6 +889,11 @@ pub fn main(world : World) -> Int {
   }
   expect(why == "" || env_get(world, "PION_AIO_REQUIRE_URING") != Some("1"), "io_uring is refused here")
   expect(why.starts_with("epoll, since ") || env_get(world, "PION_AIO_REQUIRE_EPOLL") != Some("1"), "io_uring is not refused here")
+  if what == "places" {
+    places(io)
+    must(io.shutdown(), "shutdown")
+    return 0
+  }
   if what != "" {
     io.group(fn(g) {
       let other = must(io.concurrent(g, fn() { io.sleep(1L) is Ok(_) }), "other")

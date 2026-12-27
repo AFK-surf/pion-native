@@ -1365,6 +1365,10 @@ static pthread_mutex_t g_watch_lock = PTHREAD_MUTEX_INITIALIZER;
 #ifdef __linux__
 static pthread_mutex_t g_area_lock = PTHREAD_MUTEX_INITIALIZER;
 #endif
+#ifdef _WIN32
+/* Keep the table for a debugger with this address, else MinGW's linker drops it when nothing asks for a list. */
+__attribute__((section(".aiotask")))
+#endif
 static sched *g_watched;
 static int g_watching; /* there is such a thread: while it has something to look at. `g_watch_lock`, as all of that */
 #ifdef PION_AIO_TESTING

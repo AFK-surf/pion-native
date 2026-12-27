@@ -296,6 +296,28 @@ At most 100 groups are shown, with counts of the remaining groups and tasks. The
 A task that moves during the read may be marked as running or left out. `...` means the stack could only be read
 in part. Calling `io.tasks()` occupies the caller's thread while it makes the report.
 
+### From GDB or LLDB
+
+If the program has already stopped making progress, you can ask where the tasks wait even if it never
+calls `io.tasks()`. Stop all its threads in a debugger with Python 3, or open the executable and its core
+file together. Load [aio_tasks.py](tools/aio_tasks.py) from the version of `aio` that built the program.
+Here are the commands from the root of this repository.
+
+```text
+(gdb) source packages/aio/tools/aio_tasks.py
+(gdb) aio-tasks
+```
+
+```text
+(lldb) command script import packages/aio/tools/aio_tasks.py
+(lldb) aio-tasks
+```
+
+The command only reads memory and symbols. It needs a build with support for `Fibers`. Use the debugger's
+own backtrace for a task that is running. A task caught in a switch may be marked `switching`. A core with
+pages missing can give an incomplete list. With names stripped, some stacks are shorter and addresses are
+those of the loaded program. To see names, load the matching symbols in the debugger.
+
 ## Batch
 
 Many operations under way in one thread. The batch owns the buffers: handing one over ends your value, and the event

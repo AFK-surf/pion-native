@@ -30,6 +30,41 @@ static int room_retry(int err) {
 #endif
 #include "pion_aio_symbols.h"
 
+/* ---- When the program is stopped ---- */
+/* `tools/aio_tasks.py` has to find the tasks even in a core of a program that never asked for a list.
+ * Keep just these addresses and offsets in such a program. A section has a name even after `strip`.
+ * Change the number in both places if how to read them changes. */
+#ifdef FIBERS
+#if defined(__APPLE__)
+__attribute__((used, section("__DATA,__aio_tasks")))
+#elif defined(_WIN32)
+__attribute__((used, section(".aiotask")))
+#else
+#if defined(__has_attribute)
+#if __has_attribute(retain)
+__attribute__((retain))
+#endif
+#endif
+__attribute__((used, section(".aiotask")))
+#endif
+static struct {
+  char name[8];
+  const void *slots, *used, *watched;
+  uint32_t fields[36];
+} g_task_layout = {
+  {'A', 'i', 'o', 'L', 'i', 's', 't', '3'}, g_slots, &g_used, &g_watched,
+  { CHUNK, SLOTS, SLOT_BITS, GEN_AT, CLOSING, K_TASK, PION_AIO_FIBERS,
+    sizeof(slot), offsetof(slot, state), offsetof(slot, kind), offsetof(slot, p),
+    offsetof(task, self), offsetof(task, over), offsetof(task, io), offsetof(task, fib), offsetof(io_t, mode),
+    offsetof(fiber, at.sp), offsetof(fiber, at.bp), offsetof(fiber, on), offsetof(fiber, of),
+    offsetof(fiber, run), offsetof(fiber, closure), offsetof(fiber, stack),
+    offsetof(sched, cur), offsetof(sched, asleep), offsetof(sched, first), offsetof(sched, next), offsetof(sched, seats),
+    offsetof(seat, hired), offsetof(sched, runs),
+    offsetof(fiber, as), offsetof(fiber, nth), offsetof(sched, number), NUMBERS,
+    offsetof(fiber, t), offsetof(sched, idler) }
+};
+#endif
+
 /* ---- Copies ---- */
 #ifdef _WIN32
 typedef struct { void *iov_base; size_t iov_len; } slice;

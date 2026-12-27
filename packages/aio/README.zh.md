@@ -661,7 +661,7 @@ PION_AIO_TASKS=fibers ./server
 
 | `PION_AIO_TASKS` | `Auto` 选什么 | `io.info().reason` 怎么开头 |
 | --- | --- | --- |
-| `fibers` | `Fibers`；程序没写 `cores` 时只用一个核 | `PION_AIO_TASKS=fibers` |
+| `fibers` | `Fibers`。Linux 和 macOS 上默认用所有可用的核，Windows 上每组用一条线程。只想用一个核时写 `cores=1` | `PION_AIO_TASKS=fibers` |
 | `fibers`，但这个程序用不了 | 和没设时一样 | `PION_AIO_TASKS=fibers, but`，后面是原因 |
 | `threads` | 和没设时一样。以后的版本如果会自己选 `Fibers`，设了它就不会选 | `PION_AIO_TASKS=threads` |
 | 其他任何值 | 和没设时一样 | `PION_AIO_TASKS is "fibres", neither` 等等 |

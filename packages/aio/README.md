@@ -884,7 +884,7 @@ PION_AIO_TASKS=fibers ./server
 
 | `PION_AIO_TASKS` | What `Auto` takes | How `io.info().reason` begins |
 | --- | --- | --- |
-| `fibers` | `Fibers`, on one core unless the program says `cores` | `PION_AIO_TASKS=fibers` |
+| `fibers` | `Fibers`. By default it uses all available cores on Linux and macOS, and one thread per group on Windows. Pass `cores=1` for one core | `PION_AIO_TASKS=fibers` |
 | `fibers`, and this program cannot have them | the same as without the variable | `PION_AIO_TASKS=fibers, but`, then why |
 | `threads` | the same as without the variable. Should a later version choose `Fibers` by itself, this keeps it from that | `PION_AIO_TASKS=threads` |
 | anything else | the same as without the variable | `PION_AIO_TASKS is "fibres", neither` and so on |

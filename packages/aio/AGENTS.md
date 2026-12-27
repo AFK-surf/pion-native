@@ -91,6 +91,16 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 - The public interface must not name threads, stacks or schedulers, so that tasks can become fibers without a change to it. The one that does is `on_one_thread`, which only who binds a C library needs.
 - Every entry point is also in `native/pion_aio_none.c`, which Android links and which answers `UNSUPPORTED`; add new ones there.
 
+### Before making `Fibers` the default
+
+With `PION_AIO_TASKS` unset, keep `Auto` on a thread per task until all five checks pass.
+
+1. Each task keeps its own Pion `#thread_local` values. Check the compiled code for addresses of thread-local storage that survive a wait and get used after a task moves to another thread (#596).
+2. When one task computes for a long time or blocks its thread, another thread can take over the other tasks and their waits (#608).
+3. After `fork`, the child can use the library and close inherited handles without shutting down the parent's connections or listeners (#630).
+4. Saturate a server with four cores of its own and 16,384 connections. Time every request, including the first, until the client application has read the whole reply. Subtract any delay the request asked for. Require zero requests over 300 ms and a p99 at most 20% above the same run with batching off.
+5. CI passes on Linux, macOS and Windows. Run the full 34-cell comparison against zio on the latest `main` with `bench/zio/compare.py` and check that performance has not regressed overall.
+
 ### Tests, files and headers
 
 - Test hooks (`pion_aio_test_*`) exist only under `PION_AIO_TESTING`, and each test runs in `RUN`, which fails one that hangs.

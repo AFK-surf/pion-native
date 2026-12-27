@@ -43,6 +43,8 @@ before(async () => {
     file('star.mp4', STAR, 400),
     file('grey.mp4', 'color=c=gray:s=180x320:r=25:d=3', 400),
     ffmpeg('-f', 'lavfi', '-i', `testsrc2=s=${W}x${H}:r=25:d=3`, '-vf', 'scale=out_color_matrix=bt2020:out_range=tv,format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc', '-c:v', 'ffv1', '-g', '12', join(dir, 'hdr.mkv')),
+    ...Object.entries({ pq: 'smpte2084', hlg: 'arib-std-b67' }).map(([name, curve]) => ffmpeg('-f', 'lavfi', '-i', 'color=c=gray:s=180x320:r=25:d=3',
+      '-vf', `format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=${curve}:colorspace=bt2020nc:range=tv`, '-c:v', 'ffv1', '-g', '12', join(dir, `grey-${name}.mkv`))),
   ]);
   server = await serve(0, { '/media/': `${dir}/` });
   chrome = await launch({ args: ['--disable-gpu'] });
@@ -1109,30 +1111,35 @@ test('a slow zoom goes on evenly from frame to frame, also over a picture that s
   for (const by of ['filters', 'card']) evenly(by, await onScreen(['stays264.mp4'], edit, by, { numbers }), zooms);
 });
 
-test('where bars lie beside a picture, its edges go as evenly in a zoom as what is in it', async () => {
+test('where bars lie beside a picture, its edges go as evenly in a zoom as what is in it, in HDR too', async () => {
   const zooms = [{ fromUs: 0, untilUs: 2.4 * S, x: 0.06, y: 0.02, width: 0.9, easeUs: 0.8 * S }];
-  const edit = { canvas: DISSOLVE.canvas, parts: [{ file: 1, startUs: 0, endUs: S, fit: 'whole' }], zooms };
   const numbers = Array.from({ length: 22 }, (_, n) => n);
-  for (const by of ['filters', 'card']) {
-    const shown = await onScreen(['grey264.mp4'], edit, by, { numbers });
+  const CASES = [['grey264.mp4', 'filters'], ['grey264.mp4', 'card'], ['grey-pq.mkv', 'filters'], ['grey-hlg.mkv', 'filters']];
+  for (const fit of ['whole', 'blur']) for (const [name, by] of CASES) {
+    const edit = { canvas: DISSOLVE.canvas, parts: [{ file: 1, startUs: 0, endUs: S, fit }], zooms };
+    const shown = await onScreen([name], edit, by, { numbers });
     for (const side of ['left', 'right']) {
-      // How much lighter than the bars it is, so many pixels from that side.
-      const lightAt = (picture, x) => Array.from({ length: H }, (_, y) => picture[y * W + (side === 'left' ? x : W - 1 - x)] - 16).reduce((a, b) => a + b) / H;
+      const at = (picture, x) => Array.from({ length: H }, (_, y) => picture[y * W + (side === 'left' ? x : W - 1 - x)]).reduce((a, b) => a + b) / H;
+      // Both are the same all over, since the film is plain and so is what lies blurred behind it.
+      const [bar, film] = [at(shown[0][1], 2), at(shown[0][1], W / 2)];
+      const near = Math.max(0.05, 2 / (film - bar)); // of blurred bars the film is only some twenty levels away
+      // How much of the film is there, so many pixels from that side.
+      const lightAt = (picture, x) => (at(picture, x) - bar) / (film - bar);
       const edgeAt = (picture, about) => {
         const at = Math.floor(about);
         const inside = (lightAt(picture, at + 3) + lightAt(picture, at + 4) + lightAt(picture, at + 5)) / 3;
         return at + 2 - [-2, -1, 0, 1].reduce((sum, x) => sum + lightAt(picture, at + x) / inside, 0);
       };
-      const first = Array.from({ length: W / 2 }, (_, x) => x).find((x) => lightAt(shown[0][1], x) > 50); // all is seen there: it lies on a whole one
+      const first = Array.from({ length: W / 2 }, (_, x) => x).find((x) => lightAt(shown[0][1], x) > 0.9); // all is seen there: it lies on a whole one
       const off = shown.map(([n, picture]) => {
         const { x, width } = viewAt(zooms, (n * S) / 25);
         const wanted = side === 'left' ? ((first / W - x) / width) * W : W - (((W - first) / W - x) / width) * W;
         return edgeAt(picture, wanted) - wanted;
       });
-      if (process.env.LOOK) console.log(`${by}, ${side} edge from ${first}:`, off.map((v) => v.toFixed(3)).join(' '));
+      if (process.env.LOOK) console.log(`${name}, ${fit}, ${by}, ${side} edge from ${first}, ${film} beside ${bar}:`, off.map((v) => v.toFixed(3)).join(' '));
       assert.ok(first > 100, `${first}`);
-      for (const [n, v] of off.entries()) assert.ok(Math.abs(v) < 0.1, `${by}, ${side} edge in frame ${n}: ${v} pixels`);
-      for (const [n, v] of off.slice(1).entries()) assert.ok(Math.abs(v - off[n]) < 0.05, `${by}, ${side} edge from frame ${n} to the next: ${v - off[n]} pixels too much or too little`);
+      for (const [n, v] of off.entries()) assert.ok(Math.abs(v) < 0.1, `${name}, ${fit}, ${by}, ${side} edge in frame ${n}: ${v} pixels`);
+      for (const [n, v] of off.slice(1).entries()) assert.ok(Math.abs(v - off[n]) < near, `${name}, ${fit}, ${by}, ${side} edge from frame ${n} to the next: ${v - off[n]} pixels too much or too little`);
     }
   }
 });

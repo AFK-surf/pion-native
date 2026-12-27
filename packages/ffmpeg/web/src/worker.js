@@ -748,6 +748,12 @@ const ops = {
     try {
       const all = await completed(file, edit);
       const inputs = await inputsOf(sourcesOf(file), all, prefer);
+      // Thumbnails can have kept the preview worker busy. A fresh player can lend
+      // its worker back too. Say so before the first picture: stop and the request
+      // for a still can arrive together, before the reply to the cancelled play.
+      if (compact && !livePreviews.size && !what.signal.aborted) {
+        postMessage({ canShare: inputs.inputs.every((one) => one.decoder !== null) });
+      }
       const ff = await ffmpeg();
       const { infoOf, nextTo } = timing(ff, file, what.signal);
       const cuts = picturesAsNeeded(all, infoOf, nextTo);
@@ -991,7 +997,8 @@ onmessage = async ({ data: { id, op, ...message } }) => {
           : Array.isArray(result?.channels) ? result.channels.map((c) => c.buffer) : [];
     // A browser decoder can be closed on rest. FFmpeg keeps its reference pictures
     // with the open job. Do not add a second decoder in the same heap in that case.
-    const canShare = compactMode && livePreviews.size > 0 && Array.from(livePreviews).every((p) => p.decoder !== null);
+    const canShare = op === 'play' && !livePreviews.size ? undefined
+      : compactMode && livePreviews.size > 0 && Array.from(livePreviews).every((p) => p.decoder !== null);
     postMessage({ id, result, canShare }, move);
   } catch (error) {
     const { number: file, atUs = null } = error; // `file`: of joined ones, the one that it is about

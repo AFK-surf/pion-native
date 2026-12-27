@@ -3173,7 +3173,18 @@ test('a video encoder that saves all its pictures for flush cannot hold up denoi
   };
   try {
     const edit = complete({ denoise: true }, seconds * S);
-    await transcode(ff, { inputs: [source], ofPart: () => 0, joined: false, stream, output, edit, size, encoder: {} });
+    const options = { inputs: [source], ofPart: () => 0, joined: false, stream, output, edit, size };
+    await transcode(ff, { ...options, encoder: {} });
+    assert.equal(written, seconds);
+    assert.equal(mixed, seconds * 48000);
+
+    // FFmpeg encodes in step(). It must not get the whole WAV while still on the first picture.
+    written = read = mixed = rounds = 0;
+    job.step = () => {
+      assert.ok(mixed <= (written + 1) * 48000, 'denoised sound ran ahead of the pictures');
+      return ++written === seconds ? STEP.DONE : STEP.MORE;
+    };
+    await transcode(ff, { ...options, encoder: null });
     assert.equal(written, seconds);
     assert.equal(mixed, seconds * 48000);
   } finally {

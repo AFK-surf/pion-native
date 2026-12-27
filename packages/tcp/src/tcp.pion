@@ -4,6 +4,8 @@
 // table in `native/pion_tcp.c`. Every handle is `priv`: callers can neither forge nor read one, and
 // every use after `close` returns `TcpError::BadHandle`.
 
+import "udp"
+
 extern "C" fn pion_tcpio_read(stream : Int64, buf : Ptr, buf_len : Int64, off : Int64, len : Int64) -> Int64
 extern "C" fn pion_tcpio_write(stream : Int64, buf : Ptr, buf_len : Int64, off : Int64, len : Int64) -> Int64
 extern "C" fn pion_tcpio_addrs(stream : Int64, out : Ptr) -> Int
@@ -23,6 +25,15 @@ extern "C" fn pion_tcpio_poller_wait(poller : Int64, out_events : Ptr, max_event
 extern "C" fn pion_tcpio_poller_wait_us(poller : Int64, out_events : Ptr, max_events : Int, timeout_us : Int64) -> Int
 extern "C" fn pion_tcpio_poller_wake(poller : Int64) -> Int
 extern "C" fn pion_tcpio_poller_close(poller : Int64) -> Int
+extern "C" fn pion_tcpio_foreign_ops() -> Ptr
+extern "C" fn pion_tcpio_dial_ext(
+  host : Ptr,
+  host_len : Int64,
+  port : Int,
+  timeout_ms : Int,
+  wake_ops : Ptr,
+  wake_arg : Int64,
+) -> Int64
 extern "C" fn pion_tcpio_monotonic_ns() -> Int64
 extern "C" fn pion_tcpio_strerror(code : Int, out_len : Ptr) -> Ptr
 extern "C" fn pion_tcpio_free(ptr : Ptr) -> Unit
@@ -168,6 +179,19 @@ fn status_int(rc : Int) -> Result[Int, TcpError] {
     Ok(rc)
   } else {
     Err(error_from_status(rc))
+  }
+}
+
+fn tcp_err_from_udp(e : udp::UdpError) -> TcpError {
+  match e {
+    udp::UdpError::WouldBlock => TcpError::WouldBlock
+    udp::UdpError::BadHandle => TcpError::BadHandle
+    udp::UdpError::InvalidInput => TcpError::InvalidInput
+    udp::UdpError::NoMemory => TcpError::NoMemory
+    udp::UdpError::TableFull => TcpError::TableFull
+    udp::UdpError::Unsupported => TcpError::InvalidInput
+    udp::UdpError::BadAddress => TcpError::InvalidInput
+    udp::UdpError::Os(code) => TcpError::Os(code)
   }
 }
 
@@ -387,6 +411,42 @@ pub fn TcpStream::close(self : TcpStream) -> Result[Unit, TcpError] {
   status_unit(unsafe { pion_tcpio_close(self.handle) })
 }
 
+/// Watches this stream on a `udp::UdpPoller` (`events`: `udp::EVENT_READ | udp::EVENT_WRITE`).
+pub fn TcpStream::register_udp_poller(
+  self : TcpStream,
+  poller : udp::UdpPoller,
+  token : Int,
+  events : Int,
+) -> Result[Unit, TcpError] {
+  match unsafe { poller.add_foreign(self.handle, pion_tcpio_foreign_ops(), token, events) } {
+    Ok(()) => Ok(())
+    Err(e) => Err(tcp_err_from_udp(e))
+  }
+}
+
+/// Updates the watched events of this stream on `poller`.
+pub fn TcpStream::modify_udp_poller(
+  self : TcpStream,
+  poller : udp::UdpPoller,
+  events : Int,
+) -> Result[Unit, TcpError] {
+  match unsafe { poller.modify_foreign(self.handle, pion_tcpio_foreign_ops(), events) } {
+    Ok(()) => Ok(())
+    Err(e) => Err(tcp_err_from_udp(e))
+  }
+}
+
+/// Stops watching this stream on `poller`; `Ok(())` if it was not registered.
+pub fn TcpStream::unregister_udp_poller(
+  self : TcpStream,
+  poller : udp::UdpPoller,
+) -> Result[Unit, TcpError] {
+  match unsafe { poller.remove_foreign(self.handle, pion_tcpio_foreign_ops()) } {
+    Ok(()) => Ok(())
+    Err(e) => Err(tcp_err_from_udp(e))
+  }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Dials & lookups
 // ---------------------------------------------------------------------------------------------
@@ -416,6 +476,25 @@ fn waker_handle(waker : Option[TcpWaker]) -> Int64 {
 pub fn TcpDial::start(host : String, port : Int, timeout_ms : Int, waker? : TcpWaker) -> Result[TcpDial, TcpError] {
   let b = host.to_bytes()
   let h = unsafe { pion_tcpio_dial(bytes_data_ptr(b), b.length().to_int64(), port, timeout_ms, waker_handle(waker)) }
+  let _ = b.length()
+  if h <= 0L {
+    return Err(error_from_status(h.to_int()))
+  }
+  Ok(TcpDial::{ handle: h })
+}
+
+/// Starts connecting to `host:port`, waking `waker` (`udp::UdpWaker`) once the result is ready.
+pub fn TcpDial::start_with_udp_waker(
+  host : String,
+  port : Int,
+  timeout_ms : Int,
+  waker : udp::UdpWaker,
+) -> Result[TcpDial, TcpError] {
+  let b = host.to_bytes()
+  let h = unsafe {
+    let (ops, arg) = waker.raw_wake_ops()
+    pion_tcpio_dial_ext(bytes_data_ptr(b), b.length().to_int64(), port, timeout_ms, ops, arg)
+  }
   let _ = b.length()
   if h <= 0L {
     return Err(error_from_status(h.to_int()))

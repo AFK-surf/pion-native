@@ -1,6 +1,7 @@
 #ifndef PION_NATIVE_UDP_H
 #define PION_NATIVE_UDP_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -241,6 +242,53 @@ int32_t pion_udp_poller_wake(int64_t poller);
 // Closes the poller (its sockets stay open); a wait in progress returns PION_UDP_E_BAD_HANDLE.
 // PION_UDP_E_BAD_HANDLE when it is already closed.
 int32_t pion_udp_poller_close(int64_t poller);
+
+// Safe C-level foreign socket interop (e.g. for `packages/tcp` streams on a `UdpPoller`).
+// Foreign handles are pinned around the OS poll without exposing raw descriptors to callers.
+// Locking contract:
+//   - `pin` and `is_gone` are called under the poller lock (`p->lock`) and MUST be lock-free and
+//     non-blocking (never acquiring a table lock or blocking mutex).
+//   - `watch_close`, `unwatch_close`, and `unpin` are always called with NO poller lock held.
+//   - Any closeable foreign object whose `close()` waits for `inflight` pins to drain MUST provide
+//     `watch_close` and `unwatch_close` so `close()` wakes any waiting poller without deadlocking.
+typedef void (*pion_udp_wake_fn_t)(int64_t arg);
+
+typedef struct pion_udp_wake_ops {
+    pion_udp_wake_fn_t wake;
+} pion_udp_wake_ops_t;
+
+typedef struct pion_udp_foreign_ops {
+    size_t struct_size; // MUST equal `sizeof(pion_udp_foreign_ops_t)`
+    // Atomically pins `handle`. On success writes the OS socket descriptor (`int` on POSIX,
+    // `SOCKET` on Windows) to `*out_fd` and `*out_closing` (1 if closing), returning a non-NULL
+    // opaque pin. On failure returns NULL and sets `*out_overloaded = 1` when saturated.
+    void *(*pin)(int64_t handle, uintptr_t *out_fd, int *out_closing, int *out_overloaded);
+    void (*unpin)(void *pin);
+    int (*is_gone)(int64_t handle);
+    // Optional: register/unregister a close-wake callback so closing `handle` wakes the poller.
+    // `watch_close` returns 0 on success or if already registered, PION_UDP_E_BAD_HANDLE (-2) if
+    // `handle` is invalid or closing, or PION_UDP_E_TABLE_FULL (-5) if no watcher slot is free.
+    int32_t (*watch_close)(int64_t handle, pion_udp_wake_fn_t wake, int64_t arg);
+    void (*unwatch_close)(int64_t handle, pion_udp_wake_fn_t wake, int64_t arg);
+} pion_udp_foreign_ops_t;
+
+int32_t pion_udp_poller_add_foreign(
+    int64_t poller,
+    int64_t handle,
+    const void *ops,
+    int32_t token,
+    int32_t events);
+int32_t pion_udp_poller_modify_foreign(
+    int64_t poller,
+    int64_t handle,
+    const void *ops,
+    int32_t events);
+int32_t pion_udp_poller_remove_foreign(
+    int64_t poller,
+    int64_t handle,
+    const void *ops);
+// Returns a static read-only `pion_udp_wake_ops_t*` whose `wake(poller)` posts `EVENT_WAKE`.
+const void *pion_udp_poller_wake_ops(void);
 
 // Monotonic clock in nanoseconds (timers and benchmarks).
 int64_t pion_udp_monotonic_ns(void);

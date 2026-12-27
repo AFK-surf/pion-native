@@ -2,7 +2,8 @@
 
 Dials, name lookups and streams that never block the calling thread, and a poller that waits on many
 streams and a cross-thread wake at once. No `World` is needed, so a library can use it on its own
-thread. It has no dependencies; its poller works like the one of [`udp`](../udp).
+thread. Its C bridge is self-contained and its poller works like the one of [`udp`](../udp); the
+Pion package depends on [`udp`](../udp) to provide optional `UdpPoller` and `UdpWaker` attachment.
 
 | | Linux / Android | macOS / iOS | Windows |
 | --- | --- | --- | --- |

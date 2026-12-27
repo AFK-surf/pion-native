@@ -222,12 +222,36 @@ typedef struct pion_tcpio_item {
     pion_tcpio_job_t *job;            // the others: one reference
 } pion_tcpio_item_t;
 
+#define PION_TCP_MAX_CLOSE_WATCHERS 16
+
+typedef void (*pion_tcpio_wake_fn_t)(int64_t arg);
+
+typedef struct pion_tcpio_wake_ops {
+    pion_tcpio_wake_fn_t wake;
+} pion_tcpio_wake_ops_t;
+
+typedef struct pion_tcpio_close_watcher {
+    pion_tcpio_wake_fn_t wake;
+    int64_t arg;
+} pion_tcpio_close_watcher_t;
+
+typedef struct pion_tcpio_foreign_ops {
+    size_t struct_size; // MUST equal `sizeof(pion_udp_foreign_ops_t)`
+    void *(*pin)(int64_t handle, uintptr_t *out_fd, int *out_closing, int *out_overloaded);
+    void (*unpin)(void *pin);
+    int (*is_gone)(int64_t handle);
+    int32_t (*watch_close)(int64_t handle, pion_tcpio_wake_fn_t wake, int64_t arg);
+    void (*unwatch_close)(int64_t handle, pion_tcpio_wake_fn_t wake, int64_t arg);
+} pion_tcpio_foreign_ops_t;
+
 typedef struct pion_tcpio_slot {
     volatile uint64_t state;        // generation << 17 | closing << 16 | inflight
     pion_tcpio_item_t it;
     uint64_t gen;                   // last generation handed out (g_table_lock)
     uint8_t in_use;                 // g_table_lock
     uint8_t retired;                // g_table_lock
+    uint8_t watcher_count;          // g_table_lock
+    pion_tcpio_close_watcher_t watchers[PION_TCP_MAX_CLOSE_WATCHERS]; // g_table_lock
 } pion_tcpio_slot_t;
 
 static pion_tcpio_lock_t g_table_lock = PION_TCP_LOCK_INIT;
@@ -326,6 +350,7 @@ static int64_t publish(const pion_tcpio_item_t *it) {
         uint64_t gen = ++s->gen;
         s->it = *it;
         s->in_use = 1;
+        s->watcher_count = 0;
         // Publishing the generation (release) makes the fields above visible to acquire().
         a_store64(&s->state, gen << PION_TCP_ST_GEN_SHIFT);
         handle = encode_handle(PION_TCP_FIRST_SLOT, i, gen);
@@ -359,8 +384,19 @@ static int32_t retract(int64_t h, pion_tcpio_kind_t kind, pion_tcpio_item_t *out
         // Make the pollers watching the stream drop their pins. No poller lock is ever taken under
         // g_table_lock; the slot cannot be reused meanwhile (`in_use` stays set and `closing`
         // refuses every other close and pin).
+        pion_tcpio_close_watcher_t watchers[PION_TCP_MAX_CLOSE_WATCHERS];
+        uint8_t wcount = s->watcher_count;
+        for (uint8_t i = 0; i < wcount; i++) {
+            watchers[i] = s->watchers[i];
+        }
+        s->watcher_count = 0;
         pion_tcpio_unlock(&g_table_lock);
         pollers_notify_closing(h);
+        for (uint8_t i = 0; i < wcount; i++) {
+            if (watchers[i].wake != NULL) {
+                watchers[i].wake(watchers[i].arg);
+            }
+        }
         pion_tcpio_lock(&g_table_lock);
     }
     while ((a_load64(&s->state) & PION_TCP_ST_INFLIGHT) != 0) {
@@ -1816,6 +1852,111 @@ int32_t pion_tcpio_local_addr_gone(int64_t stream) {
     return rc;
 }
 
+static void *tcp_foreign_pin(int64_t handle, uintptr_t *out_fd, int *out_closing, int *out_overloaded) {
+    *out_overloaded = 0;
+    uint32_t idx = 0;
+    uint64_t gen = 0;
+    if (!decode_handle_in(handle, PION_TCP_FIRST_SLOT, PION_TCP_MAX_SLOTS, &idx, &gen)) {
+        return NULL;
+    }
+    pion_tcpio_slot_t *s = &g_slots[idx];
+    uint64_t st = a_load64(&s->state);
+    for (;;) {
+        if ((st >> PION_TCP_ST_GEN_SHIFT) != gen || (st & PION_TCP_ST_CLOSING) != 0) {
+            return NULL;
+        }
+        if ((st & PION_TCP_ST_INFLIGHT) == PION_TCP_ST_INFLIGHT) {
+            *out_overloaded = 1;
+            return NULL;
+        }
+        if (a_cas64(&s->state, &st, st + 1u)) {
+            break;
+        }
+    }
+    if (s->it.kind != KIND_STREAM) {
+        // Unreachable for registered `TcpStream` handles (validated outside `p->lock` at
+        // `add_foreign` time and generation-checked thereafter); drop the pin lock-free so
+        // `tcp_foreign_pin` never touches `g_table_lock` while a foreign poller holds `p->lock`.
+        (void)a_fetch_sub64(&s->state, 1u);
+        return NULL;
+    }
+    *out_fd = (uintptr_t)s->it.fd;
+    *out_closing = slot_closing(s);
+    return s;
+}
+
+static void tcp_foreign_unpin(void *pin) { release((pion_tcpio_slot_t *)pin); }
+
+static int tcp_foreign_is_gone(int64_t handle) { return stream_gone(handle); }
+
+static int32_t tcp_foreign_watch_close(int64_t handle, pion_tcpio_wake_fn_t wake, int64_t arg) {
+    uint32_t idx = 0;
+    uint64_t gen = 0;
+    if (wake == NULL || !decode_handle_in(handle, PION_TCP_FIRST_SLOT, PION_TCP_MAX_SLOTS, &idx, &gen)) {
+        return PION_TCP_E_BAD_HANDLE;
+    }
+    pion_tcpio_slot_t *s = &g_slots[idx];
+    int32_t rc = PION_TCP_E_BAD_HANDLE;
+    pion_tcpio_lock(&g_table_lock);
+    uint64_t st = a_load64(&s->state);
+    if (s->in_use && (st >> PION_TCP_ST_GEN_SHIFT) == gen && (st & PION_TCP_ST_CLOSING) == 0 &&
+        s->it.kind == KIND_STREAM) {
+        int exists = 0;
+        for (uint8_t i = 0; i < s->watcher_count; i++) {
+            if (s->watchers[i].wake == wake && s->watchers[i].arg == arg) {
+                exists = 1;
+                break;
+            }
+        }
+        if (exists) {
+            rc = 0;
+        } else if (s->watcher_count >= PION_TCP_MAX_CLOSE_WATCHERS) {
+            rc = PION_TCP_E_TABLE_FULL;
+        } else {
+            s->watchers[s->watcher_count].wake = wake;
+            s->watchers[s->watcher_count].arg = arg;
+            s->watcher_count++;
+            rc = 0;
+        }
+    }
+    pion_tcpio_unlock(&g_table_lock);
+    return rc;
+}
+
+static void tcp_foreign_unwatch_close(int64_t handle, pion_tcpio_wake_fn_t wake, int64_t arg) {
+    uint32_t idx = 0;
+    uint64_t gen = 0;
+    if (wake == NULL || !decode_handle_in(handle, PION_TCP_FIRST_SLOT, PION_TCP_MAX_SLOTS, &idx, &gen)) {
+        return;
+    }
+    pion_tcpio_slot_t *s = &g_slots[idx];
+    pion_tcpio_lock(&g_table_lock);
+    uint64_t st = a_load64(&s->state);
+    if (s->in_use && (st >> PION_TCP_ST_GEN_SHIFT) == gen) {
+        for (uint8_t i = 0; i < s->watcher_count; i++) {
+            if (s->watchers[i].wake == wake && s->watchers[i].arg == arg) {
+                s->watcher_count--;
+                if (i < s->watcher_count) {
+                    s->watchers[i] = s->watchers[s->watcher_count];
+                }
+                break;
+            }
+        }
+    }
+    pion_tcpio_unlock(&g_table_lock);
+}
+
+static const pion_tcpio_foreign_ops_t g_tcp_foreign_ops = {
+    sizeof(pion_tcpio_foreign_ops_t),
+    tcp_foreign_pin,
+    tcp_foreign_unpin,
+    tcp_foreign_is_gone,
+    tcp_foreign_watch_close,
+    tcp_foreign_unwatch_close,
+};
+
+const void *pion_tcpio_foreign_ops(void) { return &g_tcp_foreign_ops; }
+
 int32_t pion_tcpio_close(int64_t stream) {
     pion_tcpio_item_t it;
     int32_t rc = retract(stream, KIND_STREAM, &it);
@@ -1844,6 +1985,8 @@ struct pion_tcpio_job {
     int32_t port;
     int64_t deadline;               // monotonic ns
     int64_t waker;                  // a poller handle or 0
+    const pion_tcpio_wake_ops_t *ext_wake_ops;
+    int64_t ext_wake_arg;
     char host[PION_TCP_MAX_HOST + 1];
 
     pion_tcpio_lock_t lock;           // guards what follows
@@ -2158,8 +2301,13 @@ static void run_job(pion_tcpio_job_t *j) {
     if (won.fd != PION_TCP_BAD_FD) {
         close_fd(won.fd);
     }
-    if (wanted && j->waker != 0) {
-        (void)pion_tcpio_poller_wake(j->waker); // (closed meanwhile: the handle is refused)
+    if (wanted) {
+        if (j->waker != 0) {
+            (void)pion_tcpio_poller_wake(j->waker); // (closed meanwhile: the handle is refused)
+        }
+        if (j->ext_wake_ops != NULL && j->ext_wake_ops->wake != NULL) {
+            j->ext_wake_ops->wake(j->ext_wake_arg);
+        }
     }
     job_unref(j);
     (void)a_fetch_sub64(&g_threads, 1);
@@ -2207,7 +2355,15 @@ static int reserve_thread(void) {
     return 1;
 }
 
-static int64_t start_job(pion_tcpio_kind_t kind, const uint8_t *host, int64_t host_len, int32_t port, int32_t timeout_ms, int64_t waker) {
+static int64_t start_job_ext(
+    pion_tcpio_kind_t kind,
+    const uint8_t *host,
+    int64_t host_len,
+    int32_t port,
+    int32_t timeout_ms,
+    int64_t waker,
+    const void *ext_wake_ops,
+    int64_t ext_wake_arg) {
     if (host == NULL || host_len <= 0 || host_len > PION_TCP_MAX_HOST || timeout_ms <= 0) {
         return PION_TCP_E_INVALID_INPUT;
     }
@@ -2248,6 +2404,8 @@ static int64_t start_job(pion_tcpio_kind_t kind, const uint8_t *host, int64_t ho
     j->port = port;
     j->deadline = now + (int64_t)timeout_ms * 1000000LL;
     j->waker = waker;
+    j->ext_wake_ops = (const pion_tcpio_wake_ops_t *)ext_wake_ops;
+    j->ext_wake_arg = ext_wake_arg;
     memcpy(j->host, host, (size_t)host_len);
     j->stream.fd = PION_TCP_BAD_FD;
     j->refs = 2;
@@ -2275,11 +2433,24 @@ int64_t pion_tcpio_dial(const uint8_t *host, int64_t host_len, int32_t port, int
     if (port <= 0 || port > 65535) {
         return PION_TCP_E_INVALID_INPUT;
     }
-    return start_job(KIND_DIAL, host, host_len, port, timeout_ms, waker);
+    return start_job_ext(KIND_DIAL, host, host_len, port, timeout_ms, waker, NULL, 0);
+}
+
+int64_t pion_tcpio_dial_ext(
+    const uint8_t *host,
+    int64_t host_len,
+    int32_t port,
+    int32_t timeout_ms,
+    const void *wake_ops,
+    int64_t wake_arg) {
+    if (port <= 0 || port > 65535) {
+        return PION_TCP_E_INVALID_INPUT;
+    }
+    return start_job_ext(KIND_DIAL, host, host_len, port, timeout_ms, 0, wake_ops, wake_arg);
 }
 
 int64_t pion_tcpio_lookup(const uint8_t *host, int64_t host_len, int32_t timeout_ms, int64_t waker) {
-    return start_job(KIND_LOOKUP, host, host_len, 0, timeout_ms, waker);
+    return start_job_ext(KIND_LOOKUP, host, host_len, 0, timeout_ms, waker, NULL, 0);
 }
 
 // The status of a job (`lock` held). Its limit counts even while its thread is stuck: the job then ends

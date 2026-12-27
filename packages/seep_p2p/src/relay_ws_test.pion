@@ -320,3 +320,136 @@ test "send_datagram write failure closes relay, clears tx_buf, and emits RelayDi
   driver.close(w, now_ms() * 1000L)
   tcp_close(w, listener)
 }
+
+test "event-driven relay TCP stays idle below 5 wakeups/s and wakes immediately on data" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  expect(listener >= 0 && net::tcp_set_nonblock_result(w, listener, true).is_ok(), "relay listener")
+  let url = "ws://127.0.0.1:" + tcp_local_port(w, listener).to_string()
+  let t0 = netwatch::monotonic_ns() / 1000L
+  let driver = make_driver(w, 84, t0)
+  guard udp::UdpPoller::new() is Ok(poller) else { panic("relay poller") }
+  expect(driver.register_poller(poller, 0, udp::EVENT_READ).is_ok(), "register poller")
+  expect(driver.apply(w, t0, NetCommand::SetRelays([url])).is_ok(), "configure relay")
+  let fd = test_relay_admit(w, driver, listener, url, 0L)
+
+  // Measure idle wakeups over a 2-second window with an active relay connection.
+  let idle_start = netwatch::monotonic_ns() / 1000L
+  let idle_end = idle_start + 2000000L
+  let mut wakeups = 0
+  while netwatch::monotonic_ns() / 1000L < idle_end {
+    let cur = netwatch::monotonic_ns() / 1000L
+    let _ = driver.poll(w, cur)
+    let due = driver.next_timeout_us().unwrap_or(idle_end).min(idle_end)
+    let wait_us = (due - netwatch::monotonic_ns() / 1000L).max(0L)
+    if wait_us > 0L {
+      expect(poller.wait_us(wait_us).is_ok(), "idle wait")
+    }
+    wakeups = wakeups + 1
+  }
+  // Target: <= 5 wakeups/s (<= 10 over 2 s), compared to ~200 wakeups/s (~400 over 2 s) before.
+  expect(wakeups <= 10, "idle relay wakeups in 2s exceeded 10: " + wakeups.to_string())
+
+  // Sending a WS Ping from the relay peer must wake the poller immediately (not after 50/500 ms).
+  let ping = websocket::encode_frame(websocket::Frame::ping("wake".to_bytes(), None))
+  let send_t0 = netwatch::monotonic_ns() / 1000L
+  test_relay_write(w, fd, ping)
+  guard poller.wait_us(1000000L) is Ok(evs) else { panic("wake wait") }
+  let wake_latency_ms = (netwatch::monotonic_ns() / 1000L - send_t0) / 1000L
+  expect(evs.length() > 0, "inbound relay frame must wake UdpPoller")
+  expect(wake_latency_ms < 100L, "event-driven wakeup took too long: " + wake_latency_ms.to_string() + " ms")
+
+  poller.close()
+  driver.close(w, netwatch::monotonic_ns() / 1000L)
+  tcp_close(w, fd)
+  tcp_close(w, listener)
+}
+
+test "event-driven backpressure drains queued relay frames past high water with zero drops" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  expect(listener >= 0 && net::tcp_set_nonblock_result(w, listener, true).is_ok(), "relay listener")
+  let url = "ws://127.0.0.1:" + tcp_local_port(w, listener).to_string()
+  let t0 = netwatch::monotonic_ns() / 1000L
+  let driver = make_driver(w, 85, t0)
+  guard udp::UdpPoller::new() is Ok(poller) else { panic("relay poller") }
+  expect(driver.register_poller(poller, 0, udp::EVENT_READ).is_ok(), "register poller")
+  expect(driver.apply(w, t0, NetCommand::SetRelays([url])).is_ok(), "configure relay")
+  let fd = test_relay_admit(w, driver, listener, url, 0L)
+  guard driver.relays.get(url) is Some(conn) else { panic("configured relay") }
+
+  let dst_seed = Bytes::new(32)
+  for i in 0..<32 { dst_seed[i] = ((i * 17 + 1) & 255).to_byte() }
+  guard seep_quic::SecretKey::from_seed(dst_seed) is Ok(dst_key) else { panic("dst key") }
+  let dst = dst_key.public()
+  let payload = Bytes::new(1200)
+  for i in 0..<1200 { payload[i] = ((i * 23 + 7) & 255).to_byte() }
+  let entropy = TestEntropy::{ state: 905UL }
+
+  // Pause server reads and pump datagrams until tx_buf crosses high water, then queue 128 more
+  // frames (~153 KiB extra) inside RelayClient.queue so total backlog exceeds 400 KiB.
+  let mut sent_frames = 0
+  let mut extra_after_hw = 0
+  let pump_t0 = netwatch::monotonic_ns() / 1000L
+  while sent_frames < 4000 && extra_after_hw < 128 {
+    let ok = conn.send_datagram(netwatch::monotonic_ns() / 1000L, dst, payload, entropy)
+    expect(ok, "send_datagram must succeed under backpressure")
+    sent_frames = sent_frames + 1
+    if conn.tx_buf.length() >= relay_pkt_tx_high_water {
+      extra_after_hw = extra_after_hw + 1
+    }
+  }
+  expect(extra_after_hw == 128, "must queue frames past high-water mark")
+  expect((conn.poller_events & udp::EVENT_WRITE) != 0, "EVENT_WRITE must be armed while tx_buf > 0")
+
+  // Resume reading on server side and drive client purely via UdpPoller wakeups.
+  let decoder = websocket::Decoder::new(websocket::Role::Server, relay_ws_max_msg)
+  let mut rx_frames = 0
+  let drain_t0 = netwatch::monotonic_ns() / 1000L
+  let drain_deadline = drain_t0 + 2000000L
+  let sb = StringBuilder::with_capacity(65536)
+  while rx_frames < sent_frames && netwatch::monotonic_ns() / 1000L < drain_deadline {
+    let mut read_any = false
+    while true {
+      sb.reset()
+      match net::tcp_read_nb_result(w, fd, sb, 65536) {
+        net::IoResult::Bytes(n) => {
+          if n <= 0 { break }
+          read_any = true
+          decoder.feed(sb.to_string().to_bytes())
+          while decoder.next_message() is Ok(Some(websocket::Message::Binary(msg))) {
+            if msg.length() >= payload.length() {
+              rx_frames = rx_frames + 1
+            }
+          }
+        }
+        _ => break
+      }
+    }
+    if rx_frames >= sent_frames { break }
+    let due = driver.next_timeout_us().unwrap_or(drain_deadline).min(drain_deadline)
+    let wait_us = (due - netwatch::monotonic_ns() / 1000L).max(0L)
+    if !read_any || wait_us > 0L {
+      expect(poller.wait_us(wait_us.min(200000L)).is_ok(), "backpressure poller wait")
+    }
+    let _ = driver.poll(w, netwatch::monotonic_ns() / 1000L)
+  }
+  let drain_ms = (netwatch::monotonic_ns() / 1000L - drain_t0) / 1000L
+  expect(
+    rx_frames == sent_frames,
+    "queued relay frames dropped or stalled: got " +
+    rx_frames.to_string() +
+    "/" +
+    sent_frames.to_string() +
+    " (pump_ms=" +
+    ((drain_t0 - pump_t0) / 1000L).to_string() +
+    " drain_ms=" +
+    drain_ms.to_string() +
+    ")",
+  )
+  expect(conn.tx_buf.length() == 0, "tx_buf must be empty after full drain")
+  expect(conn.poller_events == udp::EVENT_READ, "EVENT_WRITE must disarm once tx_buf drains")
+
+  poller.close()
+  driver.close(w, netwatch::monotonic_ns() / 1000L)
+  tcp_close(w, fd)
+  tcp_close(w, listener)
+}

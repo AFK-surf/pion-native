@@ -247,6 +247,7 @@ struct sched {
   _Atomic int32_t seated;       /* whether it has any, for `stall_watch` */
   int32_t nnew;                 /* so many of `ready` lay there and have not begun, see `fresh_begin` */
   int32_t odd;                  /* see `sched_next` */
+  int16_t lock_pass, lock_vain; /* how many waits to let pass before looking on; how many next time */
   int32_t talks;                /* one of its tasks waited for another one, or woke one: see `sched_talks` */
   int64_t switches, enters;
   int64_t since;                /* while that is measured: when the running task woke somebody, see `pace_of` */

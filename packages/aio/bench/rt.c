@@ -17,6 +17,11 @@ void *pion_arr_push_flat_grow(void *a) { return a; }
 void pion_panic(const char *what, const char *file, int32_t line);
 void pion_panic(const char *what, const char *file, int32_t line) { fprintf(stderr, "%s %s:%d\n", what, file, line), abort(); }
 // `Fibers` runs only where these are there.
+int32_t pion_mutex_try_lock(void *m, int64_t *v) {
+  if (pthread_mutex_trylock(m)) return 0;
+  if (v) *v = 0;
+  return 1;
+}
 int64_t __real_pion_mutex_lock(void *m) { return pthread_mutex_lock(m); }
 void __real_pion_mutex_unlock(void *m) { pthread_mutex_unlock(m); }
 void __real_pion_mutex_set(void *m, int64_t v) { (void)m, (void)v; }

@@ -703,9 +703,6 @@ QUICK int64_t soft_begin(int64_t io, task *t) { /* 0: `t` may wait now */
  * than that. So one whose last value came from there looks on for as long as that would take, if its thread has nothing else
  * to do. When it was in vain it lets pass twice as many waits as the last time before it tries again: a thread to which
  * little comes sleeps, as it should. */
-#ifndef LOOK_ON_NS
-#define LOOK_ON_NS 20000
-#endif
 #ifdef _WIN32 /* the three share one word */
 #define t_far (((int32_t *)(void *)my_word(MY_FAR))[0])
 #define t_pass (((int16_t *)(void *)my_word(MY_FAR))[2])

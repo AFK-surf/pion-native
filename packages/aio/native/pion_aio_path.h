@@ -1,7 +1,8 @@
 /* What is done with names in the file system: delete, rename, make, list, look at. A part of `pion_aio.c`, included once.
  *
  * All of it may wait for a disk and none can be broken off, so a cancel counts only before it begins. A thread just does
- * it. A task of `Fibers` must not hold up the others: the ring does what it can, and another thread (`fiber_aside`) the rest. */
+ * it. A task of `Fibers` must not hold up the others: a thread of the `Io`'s pool does it (`path_go`), but for what the system
+ * can say of a name from memory (`look_at_once`). */
 typedef struct {
   char name[4096];
 } path;
@@ -19,6 +20,7 @@ typedef struct {
   int64_t *out;
   uint8_t *list; /* [kind, length of the name in 4 bytes, the name] for each */
   size_t used, room;
+  int32_t said; /* what `look_at_once` found out */
 } path_job;
 
 static int32_t list_add(path_job *j, int32_t kind, const char *name, size_t len) {
@@ -207,31 +209,88 @@ static int32_t path_run(void *with) {
     default: return list_all(j);
   }
 }
-#ifdef FIBERS
-/* Always on the pool: file system operations in io_uring run on kernel worker threads (`io-wq`) even while the owning thread computes,
- * which would clash with another thread taking over its tasks. */
-static int32_t path_fiber(int64_t io, path_job *j) { return fiber_pool(io, path_run, j); }
+#if defined(HELD) && defined(__linux__)
+#ifndef RESOLVE_CACHED
+#define RESOLVE_CACHED 0x20 /* Linux 5.12 */
 #endif
-static int32_t path_start(int64_t io, path_job *j, const void *a, int32_t alen, const void *b, int32_t blen) {
+/* So many names in a row went to a thread. From the 8th on only one in 64 is looked at here first, until the system knows one. While many tasks ask, the
+ * threads that do it for them go from one name to the next. But with a look in vain before each of these they are through too soon, and have to be woken
+ * for every single one: names in `/proc` took 2.5 times the processor time, and only a quarter of what came on top was the look itself. */
+static _Thread_local uint32_t t_unknown;
+#ifdef PION_AIO_TESTING
+static _Atomic int32_t g_refuse_names;
+void pion_aio_test_refuse_names(int32_t code) {
+  atomic_store(&g_refuse_names, code);
+  t_unknown = 0;
+}
+static int refused(int32_t code) { return code > 0 && (errno = code); }
+#define REFUSED(sign) refused(atomic_load(&g_refuse_names) * (sign))
+#else
+#define REFUSED(sign) 0
+#endif
+/* What the system knows of a name without having to wait for anybody. 1: `said` and `out` are the answer, the one that `stat` gives. 0: a thread has to ask.
+ *
+ * The first call goes from name to name in memory alone, or gives up with EAGAIN. The second has a file system say what it knows by itself. That may be
+ * old where others change the same files: over a network, or behind a daemon, which may even be a task of this very thread. So it counts only from one
+ * that keeps its files on this machine. Those tell which files a backup leaves out (NODUMP), and none of the others does.
+ *
+ * With any other error of either call it does not go this way: an old kernel, the rules of a container, no descriptor left. Some of these come for a
+ * single odd name as well, so one alone says nothing about the next name.
+ *
+ * The call has not come in yet, so this is what the program itself does. Nothing here should take long. But a few file systems ask another machine all the
+ * same about the very place where they are mounted, and the last one to close a big file that was just deleted has to clear it away. Then this
+ * task holds up its thread as with any other thing that the library knows nothing of, and the others go on elsewhere (`pion_aio_held.h`). */
+static int is_in_memory(path_job *j) {
+  struct open_how how = {.flags = (uint64_t)(O_PATH | O_CLOEXEC | (j->follow ? 0 : O_NOFOLLOW)), .resolve = RESOLVE_CACHED};
+  struct statx x;
+  int fd = REFUSED(1) ? -1 : (int)syscall(__NR_openat2, AT_FDCWD, j->a.name, &how, sizeof how);
+  j->said = fd < 0 ? -errno : 0;
+  if (fd < 0) return j->said == -ENOENT || j->said == -ENOTDIR || j->said == -ELOOP;
+  gap(28);
+  int known = !REFUSED(-1) && !statx(fd, "", AT_EMPTY_PATH | AT_STATX_DONT_SYNC, STATX_BASIC_STATS, &x) && (x.stx_attributes_mask & STATX_ATTR_NODUMP);
+  close(fd);
+  if (known) {
+#define NS_IN(t) ns_of(x.stx_##t##time.tv_sec, x.stx_##t##time.tv_nsec)
+    const int64_t all[] = {kind_of(x.stx_mode), (int64_t)x.stx_size, NS_IN(m), NS_IN(c), NS_IN(a), (int64_t)x.stx_ino, x.stx_nlink};
+    memcpy(j->out, all, sizeof all);
+  }
+  return known;
+}
+static AWAY int look_at_once(path_job *j) {
+  if (!HAS_TASKS()) return 0; /* a thread asks by itself */
+  if (t_unknown++ >= 8 && t_unknown % 64) return 0;
+  if (!is_in_memory(j)) return 0;
+  t_unknown = 0;
+  return 1;
+}
+#else
+#define look_at_once(j) 0
+#endif
+/* `known`: whether the answer is there already. Else it is done, and never in io_uring: file system operations run on kernel worker threads (`io-wq`)
+ * there, even while the owning thread computes, which would clash with another thread taking over its tasks. */
+static int32_t path_go(int64_t io, path_job *j, int32_t named, int known) {
   int32_t e = real_io(io);
-  if (!e) e = path_of(&j->a, a, alen);
-  if (!e && j->op == PION_AIO_RENAME) e = path_of(&j->b, b, blen);
+  if (!e) e = named;
   if (!e && take_cancel(task_in(io))) e = CANCELED;
   if (e) return e;
 #ifdef FIBERS
-  if (t_sched) return path_fiber(io, j);
+  if (known && t_sched) fiber_turn_amid(); /* it may go round with this alone */
+  else if (t_sched) return fiber_pool(io, path_run, j);
 #endif
-  return path_run(j);
+  return known ? j->said : path_run(j);
 }
 int32_t pion_aio_path(int64_t io, int32_t op, const void *a, int32_t alen, const void *b, int32_t blen, int32_t follow, void *out) {
-  CALL(WAITS);
   if (op < PION_AIO_DELETE_FILE || op > PION_AIO_STAT) return INVALID;
   int64_t what[7] = {0};
   path_job j;
   j.op = op;
   j.follow = follow;
   j.out = what;
-  int32_t e = path_start(io, &j, a, alen, b, blen);
+  int32_t named = path_of(&j.a, a, alen);
+  if (!named && op == PION_AIO_RENAME) named = path_of(&j.b, b, blen);
+  int known = !named && op == PION_AIO_STAT && look_at_once(&j);
+  CALL(WAITS);
+  int32_t e = path_go(io, &j, named, known);
   if (!e && op == PION_AIO_STAT) memcpy(out, what, sizeof what);
   return e;
 }
@@ -241,7 +300,7 @@ void *pion_aio_list_dir(int64_t io, const void *name, int32_t len, void *out) {
   j.op = PION_AIO_LIST;
   j.list = NULL;
   j.used = j.room = 0;
-  int32_t e = path_start(io, &j, name, len, NULL, 0);
+  int32_t e = path_go(io, &j, path_of(&j.a, name, len), 0);
   if (e) { free(j.list); j.list = NULL; }
   int32_t r = e ? e : (int32_t)j.used;
   memcpy(out, &r, sizeof r);

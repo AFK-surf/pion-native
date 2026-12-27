@@ -134,6 +134,8 @@ jobs:
       # Starts zero-apt suites early while packages install; scripts/ci-tests.sh waits for its end.
       - name: Start the C sanitizer suite
         run: |
+          # A test of aio mounts a file system that it serves itself, which Ubuntu else allows root alone.
+          sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0 || true
           cd "$RUNNER_TEMP/ci-tests"
           (
             rc=0

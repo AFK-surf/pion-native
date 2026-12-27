@@ -7,7 +7,7 @@ What tells which of two versions of `aio` is faster is there, too: `zio/compare.
 [`small/`](#a-few-small-tasks) is for a few small tasks at a time, [`steady/`](#a-server-that-is-half-idle) for a server that is half idle.
 
 ```sh
-./run.sh                 # builds all four programs, then one short round at 100 connections
+./run.sh                 # builds all five programs, then one short round at 100 connections
 ./run.sh 5000 5 0 1      # 5000 connections, 5 seconds, server on CPU 0, clients on CPU 1
 ```
 
@@ -24,6 +24,9 @@ What tells which of two versions of `aio` is faster is there, too: `zio/compare.
   `pkg-direct`, `pkg-uring`, `pkg-epoll`, `pkg-single`, `pkg-threads`.
 - **`send.c`**: several tasks that send on one connection at once, with a lock of the program around each `send` or without.
   `send fibers 1 100 2000 200 lock`: 100 tasks of `Fibers` on one core, 2000 times 200 bytes each. It prints the time for each.
+- **`names.c`**: tasks that ask for the size and the times of a file again and again (`stat_file`), each of one of its own.
+  `names auto 4 64 1000 /var/tmp`: 64 tasks on four cores for a second, with files that it makes in that directory. It prints how many answers a
+  second come, and the processor time for each. With `/proc` instead of a directory it asks for what no system tells from memory.
 
 `load` prints requests a second, the median and the 99th percentile, the server's CPU load, its CPU time for a
 request, TCP segments and late acknowledgements for a request, its memory, page tables and threads, and after how many

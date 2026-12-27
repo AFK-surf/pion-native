@@ -177,6 +177,10 @@ int64_t pion_aio_test_took(int32_t what); /* so often somebody did; (1) one that
 #if defined(__linux__) && defined(__x86_64__)
 int32_t pion_aio_test_translator(const char *hypervisor, const char *cpu); /* whether these are the names of an emulator. Not with ThreadSanitizer */
 #endif
+#ifdef __linux__
+void pion_aio_test_refuse_names(int32_t code); /* `openat2` answers this error, or with a minus `statx`, as the rules of a container do; 0: no longer.
+                                                * And this thread forgets how many names it looked at in vain */
+#endif
 void pion_aio_test_unmet_unsaid(void); /* what a process says once of `PION_AIO_TASKS`, it says again */
 void pion_aio_test_say(const char *line); /* as the library says something itself */
 int32_t pion_aio_test_stalls(void); /* so often was said that a task holds up its thread */

@@ -373,8 +373,16 @@ nothing for nearly half of the time: all pictures share 256 colours, which FFmpe
 The times of a GIF are hundredths of a second, so its pictures stay for 8 or 9 of them at 12 a second; the sum does not
 run away from the video, and its length is right to a hundredth. A video too short for a picture has one all the same. Only one picture is in memory at a time, however long the
 video is, and how often each colour was there: the first 65,536 colours are counted one by one, and of later ones those that differ in
-the last bit alone count as one, so that this takes about 120 MB at the very most, for a video of nothing but noise. The pictures are 4:2:0 on their way, as
-in an MP4, so a video of large even areas can make a file some 10 % larger than the `ffmpeg` command would. The file goes where an MP4 would.
+the last bit alone count as one, so that this takes about 120 MB at the very most, for a video of nothing but noise. The file goes where an MP4 would.
+
+Reducing the frame rate can skip a brief picture even at a cut. For example, at 12 fps the first two pictures of a
+30 fps video both start closest to frame zero. The GIF shows the second one there. A still from `media.frame(0)` at the
+original rate shows the first.
+
+The engine scales the pictures and uses 4:2:0 colour before choosing the palette. This can soften sharp colour edges
+and change the file size, especially on graphics with flat colours. The GIF tests compare size and RGB PSNR with
+`ffmpeg` given the **same scaled 4:2:0 pictures**. Their 5% size and 0.3 dB quality tolerances apply to that step.
+Starting both conversions from the original video can give larger differences.
 
 **Files that break off**, as after a download that did not end: `media.missing` is null for one that is whole, else
 `{ fromUs, lengthUs }`.

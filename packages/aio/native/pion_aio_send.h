@@ -290,13 +290,15 @@ static void pass_on(slot *s, news *w) {
   if (x) w->leads = x;
   else atomic_store_explicit(&s->line, s->first ? LINE_LEFT : LINE_FREE, memory_order_release);
 }
-/* A copy of what is left of a part that has begun. NULL: nothing goes out here any more, so nothing comes behind half of one. */
+/* A copy of what is left of a part that has begun. NULL: nothing goes out here any more, so nothing comes behind half of one. But a
+ * `close` in the child of a `fork` ends only what the child has of the connection. */
 static sending *rest_of(slot *s, const sending *me, int32_t why) {
   int32_t n = me->len - me->done;
   sending *k = NULL;
   if (SEND_BREAKS(1)) return NULL;
   if ((why == CANCELED || why == TIMED_OUT) && n <= REST_MOST) k = malloc(sizeof *k + (size_t)n);
-  if (!k) { END_SENDING(s->fd); return NULL; }
+  if (!k && !(s->shared && why == CLOSED)) END_SENDING(s->fd);
+  if (!k) return NULL;
   *k = (sending){.p = (const uint8_t *)(k + 1), .len = n, .left = 1, .fd = -1};
   memcpy(k + 1, me->p + me->done, (size_t)n);
   return k;

@@ -171,16 +171,19 @@ static int32_t epoll_put(int set, int fd, uint32_t what, uint64_t h) {
   return epoll_ctl(set, EPOLL_CTL_ADD, fd, &ev) && (errno != EEXIST || epoll_ctl(set, EPOLL_CTL_MOD, fd, &ev)) ? -errno : 0;
 }
 /* Only for whoever has just tried and got EAGAIN, or has just made `fd`: see above. */
-static AWAY int32_t epoll_poll(int fd, short events, const slot *of, int64_t deadline) {
+static AWAY int32_t epoll_poll(int fd, short events, slot *of, int64_t deadline) {
   sched *s = t_sched;
   fiber *me = s->cur;
   uint64_t h = (uint64_t)handle_of(of, atomic_load(&of->state));
   in_set *at = set_place(&s->set, h, 1);
   if (!at) return -ENOMEM;
   if (at->of / IN_VAIN != h) { /* the kernel then tells of what is there already, too */
-    int bell = atomic_load(&of->bell);
-    int32_t e = epoll_put(s->set.fd, fd, EPOLLIN | EPOLLOUT | EPOLLRDHUP, h);
-    if (!e && bell >= 0) e = epoll_put(s->set.fd, bell, EPOLLIN, h);
+    int bell;
+    int32_t held, e = bell_in(of, &bell, &held);
+    if (e) return e;
+    e = epoll_put(s->set.fd, fd, EPOLLIN | EPOLLOUT | EPOLLRDHUP, h);
+    if (!e && bell >= 0) e = epoll_put(s->set.fd, bell, EPOLLIN | EPOLLOUT, h); /* so whoever waits to send hears it, too */
+    bell_out(of, held);
     if (e && s->set.fd < 0) wait_failed("epoll", -e);
     if (e) return e;
     at->of = h * IN_VAIN;

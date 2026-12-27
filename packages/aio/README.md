@@ -471,7 +471,9 @@ change or go. What to know before you try it:
   A thread keeps up to 64 idle stacks once others have gone unused for a while.
 - On Linux, `Fibers` gets stacks ready before tasks need them, up to 64 at a time: with several cores from a thread's fifth one on, and
   from Linux 6.13 on with one core too, as many as the thread has made so far. Such a batch goes back to the system as a whole, once none of it
-  is in use, so there may be more stacks than the tasks need just then. From Linux 6.13 on a batch is one memory mapping, whose guards
+  is in use, so there may be more stacks than the tasks need just then. Their page tables stay as long, about 4 KiB for each stack:
+  one task that goes on for long can keep up to 256 KiB of them. 10,000 tasks at once took 40 MiB of page tables, and 19 to 40 MiB
+  of that stayed for as long as one task in 64 went on. From Linux 6.13 on a batch is one memory mapping, whose guards
   one call closes (`MADV_GUARD_INSTALL`), and a stack in it that was not used yet takes 4 KiB. On Linux 7.0 we ran 500,000 tasks waiting on
   channels at once. Even with very little on each stack, the process and its page tables together took about 4 GiB. A task with a
   connection also needs two handles.

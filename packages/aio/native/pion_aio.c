@@ -205,7 +205,12 @@ enum { K_IO = 1, K_TASK, K_LISTENER, K_CONN, K_FILE, K_BATCH, K_UDP };
 typedef struct {
   _Alignas(SLOT_SIZE) _Atomic uint64_t state;
   _Atomic int64_t owner; /* handle of the Io it belongs to */
-  int32_t fd, next_free, at; /* at: which slot this is */
+  int32_t fd;
+  union {
+    int32_t next_free;
+    _Atomic int32_t mine;    /* in the child of a `fork`, see `bell_in` */
+  };
+  int32_t at;                /* which slot this is */
   union {
     _Atomic int32_t has;     /* an Io: so many things open that its `shutdown` closes, so 0 in the end; changed under the table's lock */
     _Atomic int32_t whole;   /* a connection on macOS: see `whole_of` */
@@ -214,12 +219,13 @@ typedef struct {
   uint8_t direct, six, over; /* six: an IPv6 listener; over: an Io that takes no new handles, under the table's lock */
   uint8_t asked;             /* a listener: see `turn_wait` */
   uint8_t ours;              /* a connection that this side opened: what comes there is an answer */
+  uint8_t shared;            /* a socket in the child of a `fork` that its parent has, too: MSG_DONTWAIT, else 0 (see `bell_in`) */
   void *p; /* an io, task, batch or fake object */
   struct sending *first;     /* of a connection: those that wait to send, see `pion_aio_send.h` */
   _Atomic int32_t line;      /* and whether one does */
   /* Rings when it closes, for those that the system does not wake then. macOS: of a listener or a socket for datagrams, since
-   * `shutdown` wakes nobody who waits there. Linux: of a listener, where that is so too (`is_deaf`). Windows: of a connection,
-   * see `room_bell`. */
+   * `shutdown` wakes nobody who waits there. Linux: of a listener, where that is so too (`is_deaf`). In the child of a `fork`: of
+   * all that was open before, once somebody waited there (`bell_in`). Windows: of a connection, see `room_bell`. */
   _Atomic int32_t bell;
 #if defined(_WIN32) && defined(FIBERS)
   _Alignas(64) mu mu;  /* of the next. A leaf */
@@ -295,6 +301,17 @@ static int64_t handle_of(const slot *s, uint64_t state) { return (int64_t)(state
 /* What `shutdown` closes: tasks and batches it only tells. */
 static int is_thing(int32_t kind) { return kind == K_CONN || kind == K_LISTENER || kind == K_UDP || kind == K_FILE; }
 
+#ifndef _WIN32
+/* In the child of a `fork`: its parent has it, too (`bell_in`). */
+static void share(slot *s) {
+  s->shared = MSG_DONTWAIT;
+  atomic_store(&s->mine, 1);
+}
+#ifdef PION_AIO_TESTING
+static _Atomic int32_t g_as_child;
+#endif
+#endif
+
 /* The new generation makes the whole slot visible to whoever pins it. */
 static int64_t slot_publish(slot *s, int64_t owner, unsigned pins) {
   uint64_t gen = (atomic_load(&s->state) >> GEN_AT) + 1;
@@ -316,11 +333,14 @@ static int64_t slot_new(int32_t kind, int64_t owner, int fd, void *p, unsigned p
     else s->at = g_used++; /* once: `shutdown` reads it without the lock */
     s->fd = fd;
     s->p = p;
-    s->direct = s->six = s->over = s->asked = s->ours = 0;
+    s->direct = s->six = s->over = s->asked = s->ours = s->shared = 0;
     s->first = NULL;
     atomic_store(&s->line, 0);
 #if defined(_WIN32) && defined(FIBERS)
     s->mute = 0;
+#endif
+#if defined(PION_AIO_TESTING) && !defined(_WIN32)
+    if (atomic_load(&g_as_child) && is_thing(kind) && kind != K_FILE) share(s);
 #endif
     if (is_thing(kind)) atomic_fetch_add(&io->has, 1);
     atomic_store_explicit(&s->whole, 0, memory_order_relaxed);
@@ -511,6 +531,26 @@ static _Thread_local struct aside *t_aside;
 #endif
 #include "pion_aio_gate.h"
 static _Thread_local group *t_holds; /* of a task's thread: the group that waits until its closure is gone too */
+#ifdef PION_AIO_TESTING
+/* 0: a task is about to go on the list of a wait, 1: about to stop; 2: somebody is about to cancel one; 12: the system has
+ * been asked, and the task is about to stop; 13: it answered, and the task has not gone on yet; 14: whoever looks for one to
+ * wake at a `Channel` knows who is on its way; 19: a thread is about to be called for the tasks of another one, 17: it came
+ * and is about to look for them, 18: the system had none; 20: a thread has seen the next one in its ring and not taken it yet,
+ * 21: or another one that takes half of them; 22: somebody is about to wait at what a parent has, too, and may lack its bell
+ * yet, 23: or to ask for an address. What others do right then is what the tests are after. */
+static void (*_Atomic g_gap)(int32_t);
+void pion_aio_test_gap(void (*f)(int32_t));
+void pion_aio_test_gap(void (*f)(int32_t)) { atomic_store(&g_gap, f); }
+static void gap(int32_t at) {
+  void (*f)(int32_t) = atomic_load(&g_gap);
+  if (!f) return;
+  hooked(1);
+  f(at);
+  hooked(-1);
+}
+#else
+#define gap(at) ((void)0)
+#endif
 #ifdef FIBERS
 static void fiber_tell(task *t);
 static int32_t fiber_wait_fd(int fd, short events, slot *s, io_t *io, task *t, int64_t deadline);
@@ -530,25 +570,6 @@ static _Atomic int32_t g_ring_ios; /* so many use io_uring */
 static void rings_back(int room);
 /* A call got no descriptor or no memory: the rings that are kept for later go, and it is made once more. */
 static int rings_give_way(int err);
-#endif
-#ifdef PION_AIO_TESTING
-/* 0: a task is about to go on the list of a wait, 1: about to stop; 2: somebody is about to cancel one; 12: the system has
- * been asked, and the task is about to stop; 13: it answered, and the task has not gone on yet; 14: whoever looks for one to
- * wake at a `Channel` knows who is on its way; 19: a thread is about to be called for the tasks of another one, 17: it came and is about to
- * look for them, 18: the system had none; 20: a thread has seen the next one in its ring and not taken it yet, 21: or another one that takes
- * half of them. What others do right then is what the tests are after. */
-static void (*_Atomic g_gap)(int32_t);
-void pion_aio_test_gap(void (*f)(int32_t));
-void pion_aio_test_gap(void (*f)(int32_t)) { atomic_store(&g_gap, f); }
-static void gap(int32_t at) {
-  void (*f)(int32_t) = atomic_load(&g_gap);
-  if (!f) return;
-  hooked(1);
-  f(at);
-  hooked(-1);
-}
-#else
-#define gap(at) ((void)0)
 #endif
 static void fiber_rest(void);
 #ifdef _WIN32
@@ -646,6 +667,67 @@ static void wake_left(int fd) {
   wake_free(fd);
 #endif
 }
+
+#ifndef _WIN32
+/* ---- What a child has from its parent ----
+ * A socket that was open at a `fork` is one and the same for both. So the child must not `shutdown` what it closes: that would end
+ * it for the parent, too, for whoever waits there and for the peer. Nor can it wait until nobody uses it: `state` counts what the
+ * parent's other threads were doing there, and these are not in the child to let go of it.
+ *
+ * So there a `close` gives back the child's own descriptor and nothing else, as soon as nobody of the child waits at it. Those are
+ * counted from the `fork` on (`mine`: they, and one until it is closed), and each of them waits for the `bell` as well, which the
+ * first one makes. The number stays taken, by something that is no socket: another thread of the child may be about to use it.
+ *
+ * That they are counted is for macOS: what a kqueue is given while it is being closed keeps that `close` from ever coming back.
+ *
+ * Whoever waits has to be woken by the bell, so nothing of the child may stay with the kernel at such a socket: what a ring does
+ * there answers at once (`shared`), and what waits for it is a poll of both (`with_bell`). */
+static int32_t g_child; /* so many times this process, and those that it comes from, were the child of a `fork` */
+#ifdef PION_AIO_TESTING
+/* As if every socket from here on came from a parent. */
+void pion_aio_test_as_child(int32_t yes);
+void pion_aio_test_as_child(int32_t yes) {
+  g_child++;
+  atomic_store(&g_as_child, yes);
+}
+#endif
+/* Behind a wait that `roams` too, where the compiler may still have the `errno` of the thread before it: so it is a call. */
+static __attribute__((noinline)) void give_back(slot *s) {
+  int none = wake_new();
+  if (none < 0) return; /* there is no other descriptor to be had: this one stays open */
+#ifdef __APPLE__
+  while (dup2(none, s->fd) < 0 && errno == EINTR) {}
+  fcntl(s->fd, F_SETFD, FD_CLOEXEC);
+#else
+  while (dup3(none, s->fd, O_CLOEXEC) < 0 && errno == EINTR) {}
+#endif
+  close(none);
+}
+/* `held`: as `bell_in` gave it. What was taken in front of another `fork` counts no longer. */
+static void bell_out(slot *s, int32_t held) {
+  if (held && held == g_child && atomic_fetch_sub(&s->mine, 1) == 1) give_back(s);
+}
+/* Before the system is asked to wait for `s`, or is given it. `bell` can be read once `s` is closed; -1: whoever waits there hears
+ * of that without. 0, or why nobody can wait there; behind a 0 comes a `bell_out`, once the system has nothing more of this. */
+static int32_t bell_in(slot *s, int *bell, int32_t *held) {
+  *bell = atomic_load(&s->bell);
+  *held = 0;
+  if (!s->shared) return 0;
+  int32_t n = atomic_load(&s->mine), none = -1;
+  do
+    if (!n) return CLOSED;
+  while (!atomic_compare_exchange_weak(&s->mine, &n, n + 1));
+  *held = g_child;
+  gap(22);
+  if (*bell < 0 && (*bell = wake_new()) >= 0 && !atomic_compare_exchange_strong(&s->bell, &none, *bell)) {
+    wake_free(*bell);
+    *bell = none;
+  }
+  n = is_closing(s) ? CLOSED : *bell < 0 ? *bell : 0; /* asked behind the bell: a `close` before this may not have seen it */
+  if (n) bell_out(s, *held);
+  return n;
+}
+#endif
 static void wake_batch(batch *b);
 
 /* With the Io's lock held. Also ends what the task itself is waiting for in its own groups. */
@@ -936,14 +1018,8 @@ static int wake_fd_of(task *t) {
   return fd;
 }
 
-/* Waits until `fd` (or nothing, -1) is ready: 0, or why the call has to end. A task may come back from there on another thread. */
-static AWAY int32_t wait_fd(int fd, short events, slot *s, io_t *io, task *t, int64_t deadline) {
-#ifdef FIBERS
-  if (t_sched && deadline) return fiber_wait_fd(fd, events, s, io, t, deadline);
-#endif
-  struct pollfd p[3] = {{.fd = fd, .events = events}, {.fd = -1, .events = POLLIN}, {.fd = -1, .events = POLLIN}};
-  if (s) p[2].fd = atomic_load(&s->bell);
-  if (t && (p[1].fd = wake_fd_of(t)) < 0) return p[1].fd;
+/* `p`: what it waits for, what a cancel rings and what a `close` does. */
+static int32_t wait_polls(struct pollfd p[3], slot *s, io_t *io, task *t, int64_t deadline) {
   for (;;) {
     if (take_cancel(t)) return CANCELED;
     if (s ? is_closing(s) : io && atomic_load(&io->closing)) return CLOSED;
@@ -954,6 +1030,19 @@ static AWAY int32_t wait_fd(int fd, short events, slot *s, io_t *io, task *t, in
     if (p[1].revents) { drain(p[1].fd); continue; }
     if (p[0].revents) return is_closing(s) ? CLOSED : 0;
   }
+}
+/* Waits until `fd` (or nothing, -1) is ready: 0, or why the call has to end. A task may come back from there on another thread. */
+static AWAY int32_t wait_fd(int fd, short events, slot *s, io_t *io, task *t, int64_t deadline) {
+#ifdef FIBERS
+  if (t_sched && deadline) return fiber_wait_fd(fd, events, s, io, t, deadline);
+#endif
+  struct pollfd p[3] = {{.fd = fd, .events = events}, {.fd = -1, .events = POLLIN}, {.fd = -1, .events = POLLIN}};
+  int32_t held = 0, e = 0;
+  if (t && (p[1].fd = wake_fd_of(t)) < 0) return p[1].fd;
+  if (s && (e = bell_in(s, &p[2].fd, &held))) return e;
+  e = wait_polls(p, s, io, t, deadline);
+  if (s) bell_out(s, held);
+  return e;
 }
 
 static AWAY int this_errno(void) { return errno; }
@@ -979,7 +1068,7 @@ static int64_t accept_next(slot *s, task *t, int64_t deadline, int *mine, const 
     if (table_full()) return is_closing(s) ? CLOSED : -ENFILE;
     int fd = take_client(s->fd);
     if (fd >= 0) client_came();
-    if (is_closing(s)) {
+    if (is_closing(s) && (fd < 0 || !s->shared)) { /* the parent goes on listening, so there no client is sent away for it */
       if (fd >= 0) close(fd);
       return CLOSED;
     }
@@ -1626,7 +1715,8 @@ static void finish(batch *b, int32_t i, int64_t res) {
   if ((o->kind == PION_AIO_ACCEPT || o->kind == PION_AIO_CONNECT) && res > 0) { o->made = res; res = 0; }
   if (o->made && o->kind == PION_AIO_ACCEPT) client_came();
   if (o->s) {
-    if (side >= 0 && is_closing(o->s) && (res < 0 || o->kind != PION_AIO_SEND)) {
+    int kept = o->made && o->s->shared; /* as in `accept_next` */
+    if (side >= 0 && is_closing(o->s) && !kept && (res < 0 || o->kind != PION_AIO_SEND)) {
       if (o->made) { close_handle(o->made); o->made = 0; }
       if (res <= 0) res = CLOSED;
     }
@@ -1669,6 +1759,11 @@ static void start_waiting(batch *b) {
 
 #ifndef _WIN32
 static void wake_batch(batch *b) { poke(b->wake_fd); }
+/* What only this operation has: the socket that it is connecting, or see `with_bell`. */
+static void op_fd_close(op *o) {
+  if (o->fd >= 0) close(o->fd);
+  o->fd = -1;
+}
 #endif
 static uint8_t *op_ptr(batch *b, const op *o) {
   return buf_ptr(b, o->buf) + o->from + o->done;
@@ -1921,11 +2016,10 @@ static int32_t set_open(batch *b) {
 }
 static int32_t set_task(batch *b, int fd) { return kq_add(b, fd, EVFILT_READ, 0, EV_TASK); }
 static int32_t set_connect(batch *b, int fd, int32_t i) { return kq_add(b, fd, EVFILT_WRITE, EV_ONESHOT, EV_CONNECT | (uint64_t)i); }
-static int32_t set_socket(batch *b, slot *s, int64_t h) {
-  int bell = atomic_load(&s->bell);
+static int32_t set_both(batch *b, slot *s, int bell, int64_t h) {
   int32_t e = kq_add(b, s->fd, EVFILT_READ, EV_CLEAR, (uint64_t)h);
-  if (e) return e;
-  return bell >= 0 ? kq_add(b, bell, EVFILT_READ, EV_CLEAR, (uint64_t)h) : kq_add(b, s->fd, EVFILT_WRITE, EV_CLEAR, (uint64_t)h);
+  if (!e && bell >= 0) e = kq_add(b, bell, EVFILT_READ, EV_CLEAR, (uint64_t)h);
+  return e || atomic_load(&s->kind) != K_CONN ? e : kq_add(b, s->fd, EVFILT_WRITE, EV_CLEAR, (uint64_t)h);
 }
 #else
 static int32_t set_add(batch *b, int fd, uint32_t events, uint64_t id) {
@@ -1943,13 +2037,20 @@ static int32_t set_task(batch *b, int fd) {
   return e == -EEXIST ? 0 : e;
 }
 static int32_t set_connect(batch *b, int fd, int32_t i) { return set_add(b, fd, EPOLLOUT | EPOLLONESHOT, EV_CONNECT | (uint64_t)i); }
-static int32_t set_socket(batch *b, slot *s, int64_t h) {
-  int bell = atomic_load(&s->bell);
+static int32_t set_both(batch *b, slot *s, int bell, int64_t h) {
   int32_t e = set_add(b, s->fd, EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, (uint64_t)h);
   if (!e && bell >= 0 && (e = set_add(b, bell, EPOLLIN | EPOLLET, (uint64_t)h))) epoll_ctl(b->ep, EPOLL_CTL_DEL, s->fd, NULL);
   return e;
 }
 #endif
+static int32_t set_socket(batch *b, slot *s, int64_t h) {
+  int bell;
+  int32_t held, e = bell_in(s, &bell, &held);
+  if (e) return e;
+  e = set_both(b, s, bell, h);
+  bell_out(s, held);
+  return e;
+}
 
 /* After a receive: is there more? Asked at once, since a recv that waits for the hand-out finds the next request there,
  * if the answer to this one was fast. Taking that would let whoever answers fast jump the queue, and read so early it
@@ -2061,7 +2162,8 @@ static void set_event(batch *b, uint64_t id, int in, int out) {
   if (out) w->can[1] = 1;
   for (int side = 0; side < 2; side++) {
     int32_t i = w->head[side];
-    if (w->can[side] && i >= 0 && b->ops[i].state == RUN) attempt(b, i, w);
+    if (i < 0 || b->ops[i].state != RUN) continue;
+    if (w->can[side] || is_closing(b->ops[i].s)) attempt(b, i, w); /* a bell can only be read, whoever waits there */
   }
 }
 /* How much to take from the system: no more than one turn hands out. What was read lies here until its turn comes, and
@@ -2281,11 +2383,37 @@ static int uring_poll(batch *b, int fd, unsigned events, uint64_t id) {
   q->user_data = id;
   return 1;
 }
+/* A ring waits for one descriptor. So this is a new one for both, the socket and its bell (`bell_in`), and whoever waited
+ * closes it; or below 0. */
+static int with_bell(slot *s, uint32_t events) {
+  int bell, both;
+  int32_t held, e = bell_in(s, &bell, &held);
+  if (e) return e;
+  both = epoll_create1(EPOLL_CLOEXEC);
+  if (both < 0 && rings_give_way(errno)) both = epoll_create1(EPOLL_CLOEXEC);
+  if (both < 0 || epoll_ctl(both, EPOLL_CTL_ADD, s->fd, &(struct epoll_event){.events = events}) ||
+      epoll_ctl(both, EPOLL_CTL_ADD, bell, &(struct epoll_event){.events = EPOLLIN})) {
+    e = -errno;
+    if (both >= 0) close(both);
+    both = e;
+  }
+  bell_out(s, held);
+  return both;
+}
 /* The operation waits for its socket, and is tried when that can be used. */
 static void uring_wait(batch *b, int32_t i) {
   op *o = &b->ops[i];
+  unsigned events = o->kind == PION_AIO_SEND ? POLLOUT : POLLIN;
+  if (o->s->shared) {
+    int both = with_bell(o->s, events);
+    if (both < 0) { finish(b, i, both); return; }
+    o->fd = both;
+    events = POLLIN;
+  }
   o->state = POLLING;
-  if (!uring_poll(b, o->s->fd, o->kind == PION_AIO_SEND ? POLLOUT : POLLIN, (uint64_t)i)) finish(b, i, b->r.broken);
+  if (uring_poll(b, o->fd >= 0 ? o->fd : o->s->fd, events, (uint64_t)i)) return;
+  op_fd_close(o);
+  finish(b, i, b->r.broken);
 }
 static void tell_lent(batch *b) {
   atomic_store_explicit((_Atomic uint16_t *)(void *)&b->lent[0].resv, b->lent_tail, memory_order_release);
@@ -2356,8 +2484,9 @@ static void uring_start(batch *b, int32_t i) {
     if (!(b->no_lent ? b->nfree_bufs : b->nlent)) { park(b, i); return; }
   }
   /* Behind those that have something, as `look_behind`; read once its turn comes, see `poll_ended`. */
-  if (o->all ? b->no_lent : b->far && (o->kind == PION_AIO_RECV || o->kind == PION_AIO_ACCEPT)) {
-    /* The ring is long then, and a client would wait at its end twice: for the poll and for the accept. */
+  if (o->all ? b->no_lent : (b->far && o->kind == PION_AIO_RECV) || (o->kind == PION_AIO_ACCEPT && (b->far || o->s->shared))) {
+    /* The ring is long then, and a client would wait at its end twice: for the poll and for the accept. And no accept is with the
+     * kernel in the child of a `fork`, where no `close` would end it. */
     if (o->kind == PION_AIO_ACCEPT && client_now(b, i)) { b->unasked = TURN; return; } /* what waits in the ring has its turn too */
     uring_wait(b, i);
     return;
@@ -2371,7 +2500,7 @@ static void uring_start(batch *b, int32_t i) {
   }
   struct io_uring_sqe *q = ring_sqe(&b->r);
   if (!q) {
-    if (o->fd >= 0) { close(o->fd); o->fd = -1; }
+    op_fd_close(o);
     finish(b, i, b->r.broken);
     return;
   }
@@ -2386,14 +2515,16 @@ static void uring_start(batch *b, int32_t i) {
     if (atomic_load(&g_refuse_uring) == 4) q->ioprio |= 1 << 15; /* the kernel knows no such flag */
 #endif
   }
-  /* As `look_behind`: not tried first where nothing was left, but behind those that have something. */
-  if (o->kind == PION_AIO_RECV && !o->all && watch_of(b, o->target)->empty) q->ioprio = IORING_RECVSEND_POLL_FIRST;
+  /* As `look_behind`: not tried first where nothing was left, but behind those that have something. A shared one never waits. */
+  if (o->kind == PION_AIO_RECV && !o->all && !o->s->shared && watch_of(b, o->target)->empty)
+    q->ioprio = IORING_RECVSEND_POLL_FIRST;
   if (o->buf >= 0) {
     q->addr = (uint64_t)(uintptr_t)op_ptr(b, o);
     q->len = (uint32_t)(o->len - o->done);
   }
   if (o->kind == PION_AIO_READ || o->kind == PION_AIO_WRITE) q->off = (uint64_t)(o->at + o->done);
-  if (o->kind == PION_AIO_SEND) q->msg_flags = MSG_NOSIGNAL;
+  if (o->kind == PION_AIO_RECV) q->msg_flags = o->s->shared;
+  if (o->kind == PION_AIO_SEND) q->msg_flags = MSG_NOSIGNAL | o->s->shared;
   if (o->kind == PION_AIO_ACCEPT) q->accept_flags = SOCK_CLOEXEC;
   if (o->kind == PION_AIO_CONNECT) { q->addr = (uint64_t)(uintptr_t)&o->addr; q->off = o->addr_len; }
 }
@@ -2431,6 +2562,7 @@ static void poll_ended(batch *b, int32_t i, int32_t res) {
   void (*f)(void) = atomic_exchange(&g_on_ready, NULL);
   if (f) { hooked(1); f(); hooked(-1); }
 #endif
+  op_fd_close(o);
   o->state = QUEUED;
   if (res < 0) { finish(b, i, res); return; }
   if (o->kind != PION_AIO_RECV || o->canceled || is_closing(o->s)) { start(b, i); return; }
@@ -2746,7 +2878,7 @@ static void cancel_op(batch *b, int32_t i) {
 #else
 #ifdef __linux__
   if (on_ring(io)) {
-    if (b->left) { finish(b, i, CANCELED); return; }
+    if (b->left) { op_fd_close(o); finish(b, i, CANCELED); return; }
     struct io_uring_sqe *q = o->state == RUN || o->state == POLLING ? ring_sqe(&b->r) : NULL;
     if (q) {
       q->opcode = IORING_OP_ASYNC_CANCEL;
@@ -2757,7 +2889,7 @@ static void cancel_op(batch *b, int32_t i) {
   }
 #endif
   if (io->mode != PION_AIO_THREADS && (side >= 0 || o->kind == PION_AIO_CONNECT)) {
-    if (o->fd >= 0) { close(o->fd); o->fd = -1; }
+    op_fd_close(o);
     finish(b, i, CANCELED);
     return;
   }
@@ -2818,6 +2950,17 @@ static void batch_left(batch *b) {
 }
 #endif
 
+#ifndef _WIN32
+/* Noted first, so that the child of a `fork` can tell what it still has of one that is just being closed (`things_forked`). One
+ * right in between leaves it a descriptor that nobody there knows of: with the note behind it could close one that is somebody
+ * else's by then. */
+static void fd_close(slot *s) {
+  int fd = s->fd, bell = atomic_exchange(&s->bell, -1);
+  s->fd = -1;
+  close(fd);
+  wake_free(bell);
+}
+#endif
 /* What is behind a handle, once nobody uses it. */
 static void destroy(slot *s) {
   switch (atomic_load(&s->kind)) {
@@ -2836,10 +2979,10 @@ static void destroy(slot *s) {
 #ifdef _WIN32
       if (atomic_load(&s->kind) == K_FILE) CloseHandle(file_of(s->fd));
       else closesocket(sock_of(s->fd));
-#else
-      close(s->fd);
-#endif
       wake_free(atomic_load(&s->bell));
+#else
+      fd_close(s);
+#endif
   }
 }
 
@@ -3125,8 +3268,10 @@ static void close_handle(int64_t h) {
   int32_t k = atomic_load(&s->kind);
   if (k == K_CONN) tell_parked(s);
 #ifndef _WIN32
-  if ((k == K_CONN || (k == K_LISTENER && !AS_DEAF()) || k == K_UDP) && s->fd >= 0 && (atomic_load(&s->state) & PINS) > 1) shutdown(s->fd, SHUT_RDWR);
-  if (k == K_LISTENER || k == K_UDP) poke(atomic_load(&s->bell)); /* it stays rung */
+  int used = (k == K_CONN || k == K_LISTENER || k == K_UDP) && s->fd >= 0 && (atomic_load(&s->state) & PINS) > 1;
+  if (used && !s->shared && !(k == K_LISTENER && AS_DEAF())) shutdown(s->fd, SHUT_RDWR);
+  if (k == K_LISTENER || k == K_UDP || s->shared) poke(atomic_load(&s->bell)); /* it stays rung */
+  if (used && s->shared) bell_out(s, g_child);
 #else
   /* Who starts something after this sees the close itself. */
   if ((k == K_CONN || k == K_LISTENER || k == K_UDP) && s->fd >= 0 && (atomic_load(&s->state) & PINS) > 1) {

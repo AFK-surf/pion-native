@@ -1,9 +1,10 @@
 /* What the child of a `fork` can do, and what stays with its parent (`pion_aio_fork.h`). A part of `pion_aio_test.c`, on Linux and
  * macOS; what only a kept ring or an epoll set has is in `pion_aio_rings_test.h`. With ThreadSanitizer such a child may begin no
- * thread, as each group with tasks does (`stall_watch`), nor change from one task to another, since from there on it looks only at
- * some of them: so there the child does what needs neither. */
+ * thread, as each group with tasks does and each batch that leaves its ring behind (`stall_watch`), nor change from one task to
+ * another, since from there on it looks only at some of them: so there the child does what needs neither. */
 int32_t pion_aio_test_hold(int32_t kind, _Atomic int32_t *has);
 void pion_aio_test_lock_unlisted(void), pion_aio_test_lock_backwards(void);
+void pion_aio_test_as_child(int32_t yes);
 /* The child ends well, or this test does not. One that stands still ends by its alarm, and one whose only thread ended somewhere else with 0. */
 enum { WENT_WELL = 17 };
 static void child_does(pid_t child, void (*f)(void)) {
@@ -228,7 +229,7 @@ static void test_fork_mutex(void) {
 /* Something waits for a byte, and behind the `fork` the parent begins one more of these. Then the child tries that too, on a third
  * connection: it is told that it cannot, and the parent misses nothing. With io_uring both would prepare what is next at the same place,
  * in memory that is one and the same in both. */
-static struct { int64_t io, l, u, b, c[3]; int raw[3]; fjob j[3]; } g_both;
+static struct { int64_t io, l, u, b, c[3]; int raw[3], shared; fjob j[3]; } g_both; /* shared: as `test_as_child` has it */
 static void waits_begin(int32_t mode) {
   CHECK((g_both.io = pion_aio_open(mode, 100)) > 0);
   CHECK((g_both.l = pion_aio_listen(g_both.io, "127.0.0.1", 9, 0)) > 0);
@@ -324,7 +325,7 @@ static void child_submits(void) {
 #ifdef __APPLE__
   IS(count_fds(), had - 5);
 #else
-  IS(count_fds(), had - 5 - (g_mode == PION_AIO_THREADS)); /* what a thread of the pool waits with */
+  IS(count_fds(), had - 5 - (g_mode == PION_AIO_THREADS || (g_both.shared && has_ring()))); /* what the parent waits with there */
 #endif
   for (int i = 0; i < n; i++) CHECK(fcntl(fd[i], F_GETFD) >= 0);
 }
@@ -334,7 +335,9 @@ static void test_fork_batch(void) {
   g_both.b = pion_aio_batch_open(g_both.io, 8, 64);
   int had = count_fds();
   CHECK(one_more(0) > 0);
-  if (g_mode == PION_AIO_THREADS) UNTIL(count_fds() == had + 1); /* now a thread of the pool waits, and `child_submits` finds what with */
+  /* So that `child_submits` finds what it waits with: a thread of the pool begins with that now, and a ring has tried it first. */
+  if (g_mode == PION_AIO_THREADS) UNTIL(count_fds() == had + 1 + g_both.shared);
+  if (g_both.shared && has_ring()) IS(pion_aio_batch_wait(g_both.b, &(pion_aio_done){0}, 1, 1), 0);
   fork_does(parent_submits, child_submits);
   bytes_come();
   for (int i = 0; i < 2; i++) IS(one(g_both.b).res, 1);
@@ -343,16 +346,449 @@ static void test_fork_batch(void) {
   waits_end();
 }
 
+/* ---- What both have open ----
+ * A socket from before the `fork` is one and the same in both. What the child closes is its own descriptor, whoever waits there:
+ * those who do so in the child are told, and the parent and the peers notice nothing. Once the parent has closed it, too, the peer
+ * hears of that, however long the child goes on, and one of its own. */
+enum { DOOR, GETS, STANDS, FULL, MAIL, OURS }; /* a listener, two that something comes to, one with no room to send, datagrams */
+/* Its peer reads nothing, so nothing goes there. For TCP that would hold for 200 ms: then it asks whether there is room by now. */
+static int64_t stands_full(int64_t io, int64_t l, int *raw) {
+  int two[2], small = 1 << 14;
+  int64_t c = pair(io, l, raw);
+  hang_up(*raw);
+  CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, two) && dup2(two[0], pion_aio_test_fd(c)) >= 0);
+  hang_up(two[0]);
+  no_wait(pion_aio_test_fd(c));
+  IS(setsockopt(pion_aio_test_fd(c), SOL_SOCKET, SO_SNDBUF, &small, sizeof small), 0);
+  *raw = two[1];
+  return c;
+}
+/* Who waits there: other threads (with `Fibers` tasks of another one), tasks of the one that forks, or a batch of it. SHUTS: nobody
+ * does, and the child ends the whole Io. */
+enum { NOBODY, BY_CALLS, AS_TASKS, IN_BATCH, SHUTS };
+#define AWAITED INT64_MIN
+typedef struct { int how; pthread_t t[OURS]; fjob j[OURS]; int64_t b; } waiting;
+static struct { int64_t io, h[OURS]; int raw[OURS], parent, child; waiting w; _Atomic int32_t there; } g_ours;
+static void waits_at(fjob *j) {
+  char x;
+  int64_t who[5];
+  atomic_fetch_add(&g_ours.there, 1);
+  if (j->nth == FULL) sends_a_lot(j);
+  else if (j->nth == DOOR) j->got = pion_aio_accept(j->io, j->a, -1);
+  else j->got = j->nth == MAIL ? pion_aio_receive_from(j->io, j->a, &x, 1, who, -1) : pion_aio_recv(j->io, j->a, &x, 1, -1);
+}
+static void *waits_alone(void *p) {
+  waits_at(p);
+  return p;
+}
+static void *wait_as_tasks(void *p) {
+  waiting *w = p;
+  IS(pion_aio_group_enter(g_ours.io), 0);
+  for (int i = 0; i < OURS; i++) if (w->j[i].f) fgo(&w->j[i]);
+  pion_aio_group_exit();
+  return p;
+}
+static void settled(const waiting *w) { /* whoever still can has gone on */
+  if (w->how == AS_TASKS) IS(pion_aio_sleep(g_ours.io, 1), 0);
+  else while (!others_sleep()) usleep(50);
+}
+/* `but`: nobody waits there; -1: at all of them. */
+static void begin_there(waiting *w, int how, int but) {
+  static const int does[] = {PION_AIO_ACCEPT, PION_AIO_RECV, PION_AIO_RECV_ALL, PION_AIO_SEND};
+  int n = 0, tasks = g_mode == PION_AIO_FIBERS;
+  *w = (waiting){.how = how};
+  g_ours.there = 0;
+  if (tasks && how != BY_CALLS) IS(pion_aio_group_enter(g_ours.io), 0);
+  if (how == IN_BATCH) {
+    pion_aio_done d;
+    CHECK((w->b = pion_aio_batch_open(g_ours.io, 8, FILLS)) > 0);
+    int had = count_fds();
+    for (int i = 0; i < MAIL; i++) if (i != but) { sub(w->b, does[i], g_ours.h[i], i); n++; }
+    /* A thread of the pool does each, and may be late: it is there once it has what it waits with, and the child's its bell. */
+    if (g_mode == PION_AIO_THREADS) UNTIL(count_fds() == had + (w == &g_ours.w ? n : 2 * n));
+    IS(pion_aio_batch_wait(w->b, &d, 1, 1), 0);
+    return;
+  }
+  for (int i = 0; i < OURS; i++) {
+    if (i == but) continue;
+    w->j[i] = (fjob){.f = waits_at, .io = g_ours.io, .a = g_ours.h[i], .nth = i, .got = AWAITED};
+    n++;
+    if (how == AS_TASKS) fgo(&w->j[i]);
+    else if (!tasks) CHECK(!pthread_create(&w->t[i], NULL, waits_alone, &w->j[i]));
+  }
+  if (tasks && how == BY_CALLS) CHECK(!pthread_create(&w->t[0], NULL, wait_as_tasks, w));
+  while (g_ours.there < n) if (how == AS_TASKS) IS(pion_aio_sleep(g_ours.io, 0), 0); else usleep(50);
+  settled(w);
+}
+static void end_there(waiting *w, int but) {
+  int tasks = g_mode == PION_AIO_FIBERS;
+  if (w->how == IN_BATCH) pion_aio_batch_close(w->b);
+  for (int i = 0; w->how == BY_CALLS && i < (tasks ? 1 : OURS); i++) if (tasks || i != but) CHECK(!pthread_join(w->t[i], NULL));
+  if (tasks && w->how != BY_CALLS) pion_aio_group_exit();
+}
+/* Nobody was told of anything. */
+static void still_there(waiting *w, int but) {
+  pion_aio_done d;
+  if (w->how == IN_BATCH) { IS(pion_aio_batch_wait(w->b, &d, 1, 1), 0); return; }
+  settled(w);
+  for (int i = 0; i < OURS; i++) if (i != but) IS(w->j[i].got, AWAITED);
+}
+static void told_closed(waiting *w, int but) {
+  for (int n = but < 0 ? MAIL : MAIL - 1; w->how == IN_BATCH && n; n--) IS(one(w->b).res, PION_AIO_E_CLOSED);
+  end_there(w, but);
+  for (int i = 0; w->how != IN_BATCH && i < OURS; i++) if (i != but) IS(w->j[i].got, PION_AIO_E_CLOSED);
+}
+/* A child that has done `f` says so, and stays until it may go. */
+typedef struct { pid_t pid; int go; } stayer;
+static void goes_now(stayer s) {
+  close(s.go);
+  child_does(s.pid, NULL);
+}
+static stayer g_its; /* what the child has of that kind */
+static stayer does_and_stays(void (*f)(void)) {
+  int said[2], go[2];
+  char x = 0;
+  CHECK(!pipe(said) && !pipe(go));
+  pid_t child = forks();
+  if (!child) {
+    alarm(20);
+    close(go[1]);
+    g_its = (stayer){0};
+    f();
+    CHECK(write(said[1], "x", 1) == 1);
+    IS(read(go[0], &x, 1), 0);
+    if (g_its.pid) goes_now(g_its);
+    _exit(WENT_WELL);
+  }
+  close(said[1]);
+  close(go[0]);
+  IS(read(said[0], &x, 1), 1);
+  close(said[0]);
+  return (stayer){child, go[1]};
+}
+static void close_ours(void) { for (int i = 0; i < OURS; i++) pion_aio_close(g_ours.io, g_ours.h[i]); }
+static void child_closes(void) {
+  waiting w = {0};
+  int had = count_fds(), but = g_ours.parent == NOBODY ? -1 : FULL, waits = g_ours.child != NOBODY && g_ours.child != SHUTS;
+  if (waits) begin_there(&w, g_ours.child, but);
+  g_its = does_and_stays(close_ours);
+  if (waits) still_there(&w, but);
+  if (g_ours.child == SHUTS) IS(pion_aio_shutdown(g_ours.io), 0);
+  else close_ours();
+  if (waits) told_closed(&w, but);
+  if (g_ours.parent == IN_BATCH) end_there(&g_ours.w, -1);
+  /* Where others were, the number stays taken, and the bell of those who waited there. */
+  int left = !waits ? 0 : g_ours.child == IN_BATCH ? MAIL - 1 : OURS - 1;
+  if (g_ours.parent == NOBODY || g_ours.parent == IN_BATCH) left = -OURS;
+#ifndef __APPLE__
+  if (g_ours.parent == IN_BATCH && g_mode == PION_AIO_THREADS) left -= MAIL; /* what each thread of the pool waits with */
+#endif
+  IS(count_fds(), had + 1 + left); /* 1: `g_its` */
+  if (!waits) return;
+  /* What it opens itself is its own, though it gets the place of one of these: nobody needs one more bell to wait there. */
+  int64_t l = pion_aio_listen(g_ours.io, "127.0.0.1", 9, 0);
+  had = count_fds();
+  IS(pion_aio_accept(g_ours.io, l, 1), PION_AIO_E_TIMED_OUT);
+  IS(count_fds(), had);
+  pion_aio_close(g_ours.io, l);
+}
+/* All that they wait for comes. */
+static void comes_there(waiting *w) {
+  int raw = raw_to(pion_aio_port(g_ours.io, g_ours.h[DOOR])), n, left = w->how == IN_BATCH ? MAIL : OURS;
+  int64_t at[4], got[OURS] = {[MAIL] = 1};
+  char x[4096];
+  pion_aio_done d;
+  IS(pion_aio_addr(g_ours.io, g_ours.h[MAIL], 0, at), 0);
+  for (int i = GETS; i <= FULL; i++) no_wait(g_ours.raw[i]);
+  for (int i = GETS; i <= STANDS; i++) {
+    CHECK(get(g_ours.raw[i], x, 1) < 0 && would_block()); /* the peer reads no end */
+    CHECK(put(g_ours.raw[i], "x", 1) == 1);
+  }
+  while (left) {
+    while ((n = get(g_ours.raw[FULL], x, sizeof x)) > 0) {}
+    CHECK(n < 0 && would_block());
+    if (w->how == IN_BATCH) {
+      if (pion_aio_batch_wait(w->b, &d, 1, 1) != 1) continue;
+      got[d.tag] = d.made ? d.made : d.res;
+      left--;
+    } else {
+      IS(pion_aio_send_to(g_ours.io, g_ours.h[MAIL], "x", 1, at, 5000), 0); /* one may get lost */
+      if (w->how == AS_TASKS) IS(pion_aio_sleep(g_ours.io, 1), 0);
+      else poll(&(struct pollfd){.fd = g_ours.raw[FULL], .events = POLLIN}, 1, 1);
+      left = 0;
+      for (int i = 0; i < OURS; i++) left += (got[i] = w->j[i].got) == AWAITED;
+    }
+  }
+  CHECK(got[DOOR] > 0);
+  for (int i = GETS; i < OURS; i++) IS(got[i], i != FULL);
+  end_there(w, -1);
+  pion_aio_close(g_ours.io, got[DOOR]);
+  hang_up(raw);
+}
+static void reads_end(int raw) {
+  char x[4096];
+  for (int n = 1; n;) {
+    IS(poll(&(struct pollfd){.fd = raw, .events = POLLIN}, 1, -1), 1);
+    CHECK((n = get(raw, x, sizeof x)) >= 0);
+  }
+}
+static void both_have(int parent, int child) {
+  g_ours.parent = parent;
+  g_ours.child = child;
+  g_ours.io = io_open(100);
+  CHECK((g_ours.h[DOOR] = pion_aio_listen(g_ours.io, "127.0.0.1", 9, 0)) > 0);
+  CHECK((g_ours.h[MAIL] = pion_aio_udp_open(g_ours.io, "127.0.0.1", 9, 0)) > 0);
+  for (int i = GETS; i <= FULL; i++) g_ours.h[i] = (i == FULL ? stands_full : pair)(g_ours.io, g_ours.h[DOOR], &g_ours.raw[i]);
+  if (parent != NOBODY) begin_there(&g_ours.w, parent, -1);
+  stayer s = does_and_stays(child_closes);
+  if (parent == NOBODY) begin_there(&g_ours.w, BY_CALLS, -1);
+  comes_there(&g_ours.w);
+  close_ours();
+  for (int i = GETS; i <= FULL; i++) {
+    reads_end(g_ours.raw[i]);
+    hang_up(g_ours.raw[i]);
+  }
+  goes_now(s);
+  IS(pion_aio_shutdown(g_ours.io), 0);
+}
+/* A `fork` takes a Mac of CI 0.03 s with AddressSanitizer and 0.2 s with ThreadSanitizer, even while the program is small. And with
+ * the latter nobody can wait in the child. */
+#ifdef __SANITIZE_THREAD__
+#define FORKS(all, some) 1
+#else
+#define FORKS(all, some) TIMES(all, some)
+#endif
+static void test_fork_open(void) {
+  int its = g_mode == PION_AIO_FIBERS ? AS_TASKS : BY_CALLS;
+  /* Who waits in the parent, and who in the child. A `shutdown` there waits for ever for the tasks that others have. */
+  const int cases[][2] = {
+    {its, NOBODY}, {BY_CALLS, its}, {BY_CALLS, IN_BATCH}, {IN_BATCH, NOBODY},
+    {NOBODY, its}, {NOBODY, IN_BATCH}, {NOBODY, SHUTS}, {BY_CALLS, its == BY_CALLS ? SHUTS : NOBODY},
+  };
+  for (int i = 0; i < FORKS(8, 4); i++) both_have(cases[i][0], cases[i][1]);
+}
+/* A client that comes just as the child closes the listener is handed out all the same: it is not sent away, for the parent goes on
+ * listening. */
+static int g_by_batch;
+static void gets_client(void) {
+  char x = 0;
+  pion_aio_test_on_client(then_close);
+  int64_t c = take_client(g_at.io, g_by_batch);
+  IS(pion_aio_is_open(g_at.l), 0);
+  CHECK(c > 0);
+  IS(pion_aio_recv(g_at.io, c, &x, 1, -1), 1);
+  IS(x, 'x');
+}
+static void test_fork_client(void) {
+  g_at.io = io_open(4);
+  CHECK((g_at.l = pion_aio_listen(g_at.io, "127.0.0.1", 9, 0)) > 0);
+  for (g_by_batch = 0; g_by_batch < FORKS(2, 2); g_by_batch++) {
+    int raw = raw_to(pion_aio_port(g_at.io, g_at.l));
+    CHECK(put(raw, "x", 1) == 1);
+    child_does(forks(), gets_client);
+    hang_up(raw);
+  }
+  IS(pion_aio_shutdown(g_at.io), 0);
+}
+static int is_socket(int fd) {
+  int kind;
+  socklen_t n = sizeof kind;
+  return !getsockopt(fd, SOL_SOCKET, SO_TYPE, &kind, &n);
+}
+/* What the parent is just closing is over in the child as well: the last one who uses it is not there to do that. */
+static struct { int64_t io, l; int fd; _Atomic int32_t at, on; } g_late;
+static int32_t is_held_up(void) {
+  g_late.at = 1;
+  while (!g_late.on) poll(NULL, 0, 1);
+  return 0;
+}
+static void *comes_too_late(void *p) {
+  IS(pion_aio_accept(g_late.io, g_late.l, -1), PION_AIO_E_CLOSED);
+  return p;
+}
+static void is_gone_here(void) { CHECK(!is_socket(g_late.fd)); }
+static void test_fork_closing(void) {
+  pthread_t t;
+  CHECK((g_late.io = pion_aio_open(PION_AIO_FIBERS, 10)) > 0);
+  CHECK((g_late.l = pion_aio_listen(g_late.io, "127.0.0.1", 9, 0)) > 0);
+  int raw = raw_to(pion_aio_port(g_late.io, g_late.l));
+  g_late.fd = pion_aio_test_fd(g_late.l);
+  g_late.at = g_late.on = 0;
+  pion_aio_test_on_client(is_held_up);
+  CHECK(!pthread_create(&t, NULL, comes_too_late, NULL));
+  UNTIL(g_late.at);
+  pion_aio_close(g_late.io, g_late.l);
+  fork_does(NULL, is_gone_here);
+  CHECK(is_socket(g_late.fd));
+  g_late.on = 1;
+  CHECK(!pthread_join(t, NULL));
+  hang_up(raw);
+  IS(pion_aio_shutdown(g_late.io), 0);
+}
+/* Somebody is about to wait and has no bell yet that a `close` could ring: one that comes just then is seen all the same, and the
+ * number stays that of the socket for as long as the system may be given it. */
+static struct { int64_t c; int fd, at; pid_t pid; _Atomic int32_t there, on; } g_then;
+static _Thread_local int t_stays;
+static void closes_then(int32_t at) {
+  int64_t c = g_then.c;
+  if (at != g_then.at || !c) return;
+  if (t_stays) {
+    g_then.there = 1;
+    while (!g_then.on) poll(NULL, 0, 1);
+    return;
+  }
+  g_then.c = 0;
+  pion_aio_close(g_at.io, c);
+  CHECK(is_socket(g_then.fd) == (at != 23)); /* nobody waits then */
+}
+static void *stays_there(void *p) {
+  char x;
+  t_stays = 1;
+  IS(pion_aio_recv(g_at.io, g_then.c, &x, 1, -1), PION_AIO_E_CLOSED);
+  return p;
+}
+static void forks_then(int32_t at) {
+  if (at != g_then.at) return;
+  g_then.at = -1;
+  g_then.pid = forks();
+}
+static void test_just_then(void) {
+  int raw, ways = g_mode == PION_AIO_FIBERS ? 3 : 2;
+  char x;
+  int64_t io = g_at.io = io_open(4), l = pion_aio_listen(io, "127.0.0.1", 9, 0), b, c;
+  CHECK(l > 0 && (b = pion_aio_batch_open(io, 1, 1)) > 0);
+  pion_aio_test_gap(closes_then);
+  for (int way = 0; way < ways; way++) { /* a call, a batch, a task */
+    g_then.at = 22;
+#ifdef __APPLE__
+    for (; g_then.at >= (way == 2 ? 12 : 22); g_then.at -= 10) /* 12: until the task goes on, a kqueue may be told of it */
+#endif
+    {
+      c = pair(io, l, &raw);
+      g_then.fd = pion_aio_test_fd(c);
+      g_then.c = c;
+      if (way == 1) {
+        sub(b, PION_AIO_RECV, c, 0);
+        IS(one(b).res, PION_AIO_E_CLOSED);
+      } else {
+        if (way) IS(pion_aio_group_enter(io), 0);
+        IS(pion_aio_recv(io, c, &x, 1, -1), PION_AIO_E_CLOSED);
+        if (way) pion_aio_group_exit();
+      }
+      IS(g_then.c, 0);
+      hang_up(raw);
+    }
+  }
+  pion_aio_batch_close(b);
+  /* Or its address is asked for: the number is no socket any more. */
+  int64_t name[4];
+  c = g_then.c = pair(io, l, &raw);
+  g_then.fd = pion_aio_test_fd(c);
+  g_then.at = 23;
+  IS(pion_aio_addr(io, c, 0, name), PION_AIO_E_CLOSED);
+  hang_up(raw);
+  /* One that has sent a part of something leaves while another one is there still. The parent can go on sending all the same. */
+  pthread_t t;
+  char *much = calloc(1, FILLS);
+  c = g_then.c = stands_full(io, l, &raw);
+  g_then.fd = pion_aio_test_fd(c);
+  g_then.at = 22;
+  g_then.there = g_then.on = 0;
+  CHECK(!pthread_create(&t, NULL, stays_there, NULL));
+  UNTIL(g_then.there);
+  IS(pion_aio_send(io, c, much, FILLS, -1), PION_AIO_E_CLOSED);
+  no_wait(raw);
+  int n;
+  while ((n = get(raw, much, FILLS)) > 0) {}
+  CHECK(n < 0 && would_block()); /* the peer reads no end */
+  g_then.on = 1;
+  CHECK(!pthread_join(t, NULL));
+  hang_up(raw);
+  free(much);
+  /* A signal may `fork` there, too. One that goes on waiting in the child then was not counted by it, so its end closes nothing. */
+  c = pair(io, l, &raw);
+  g_then.fd = pion_aio_test_fd(c);
+  g_then.at = 22;
+  pion_aio_test_gap(forks_then);
+  IS(pion_aio_recv(io, c, &x, 1, 1), PION_AIO_E_TIMED_OUT);
+  pion_aio_test_gap(NULL);
+  CHECK(is_socket(g_then.fd));
+  if (!g_then.pid) _exit(WENT_WELL);
+  child_does(g_then.pid, NULL);
+  hang_up(raw);
+  IS(pion_aio_shutdown(io), 0);
+}
+/* Several come at once, and none of them finds a bell: they wait for the same one, so it is there for all when it rings. The
+ * last one to leave, whoever that is, gives the number back, and nobody does before: so many looks go in and out again at once
+ * that a count which is taken in two steps is wrong by the end. */
+static struct { int64_t l; _Atomic int32_t there, on; } g_door;
+static void comes_with_others(int32_t at) {
+  if (at != 22) return;
+  g_door.there++;
+  while (!g_door.on) poll(NULL, 0, 1);
+}
+static void *waits_with_others(void *p) {
+  IS(pion_aio_accept(g_at.io, g_door.l, -1), PION_AIO_E_CLOSED);
+  return p;
+}
+static void *looks_with_others(void *p) {
+  for (int i = 0; i < 1000; i++) IS(pion_aio_accept(g_at.io, g_door.l, 0), PION_AIO_E_TIMED_OUT);
+  return p;
+}
+static void test_same_bell(void) {
+  enum { ALL = 4 };
+  pthread_t t[ALL];
+  g_at.io = io_open(1);
+  for (int looks = 0; looks < 2; looks++) {
+    CHECK((g_door.l = pion_aio_listen(g_at.io, "127.0.0.1", 9, 0)) > 0);
+    int fd = pion_aio_test_fd(g_door.l);
+    g_door.there = g_door.on = 0;
+    if (!looks) pion_aio_test_gap(comes_with_others);
+    for (int i = 0; i < ALL; i++) CHECK(!pthread_create(&t[i], NULL, looks ? looks_with_others : waits_with_others, NULL));
+    if (!looks) {
+      UNTIL(g_door.there == ALL);
+      pion_aio_test_gap(NULL);
+      g_door.on = 1;
+      while (!others_sleep()) usleep(50);
+      pion_aio_close(g_at.io, g_door.l);
+    }
+    for (int i = 0; i < ALL; i++) CHECK(!pthread_join(t[i], NULL));
+    if (looks) {
+      CHECK(is_socket(fd));
+      pion_aio_close(g_at.io, g_door.l);
+    }
+    CHECK(!is_socket(fd));
+  }
+  IS(pion_aio_shutdown(g_at.io), 0);
+}
+/* Whoever waits at a socket that the parent has, too, is told of its close in another way than anywhere else (`bell_in`). So here
+ * every socket is such a one, in a process that may have threads and tasks whichever sanitizer looks on. */
+static void test_as_child(void) {
+  pion_aio_test_as_child(1);
+  RUN(test_just_then());
+  RUN(test_same_bell());
+#if !defined(__SANITIZE_THREAD__) /* it has seen that one */
+  g_both.shared = 1;
+  RUN(test_fork_batch());
+  g_both.shared = 0;
+#endif
+  int64_t io = io_open(64), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  RUN(test_standing_random(io, l));
+  RUN(test_random(io, l));
+  RUN(test_close_in_use(io, l, 20)); /* a fifth: here it is about `bell_in` and `give_back` alone */
+  IS(pion_aio_shutdown(io), 0);
+  pion_aio_test_as_child(0);
+}
+
 #ifdef __linux__
 /* The bell of a listener (`is_deaf`) is the parent's: the child would ring it with its own `close`, and it stays rung. */
-static int g_had;
-static void has_no_bell(void) { IS(count_fds(), g_had - 1); }
 static void test_fork_bell(void) {
   pion_aio_test_deaf(1);
   int64_t io = pion_aio_open(PION_AIO_EPOLL, 1);
+  int had = open_now(), in_child = open_in_child();
   CHECK(pion_aio_listen(io, "127.0.0.1", 9, 0) > 0);
-  g_had = count_fds();
-  child_does(forks(), has_no_bell);
+  IS(open_now(), had + 2);
+  IS(open_in_child(), in_child + 1);
   IS(pion_aio_shutdown(io), 0);
   pion_aio_test_deaf(0);
 }
@@ -424,6 +860,7 @@ static void test_fork_any_time(void) {
 #endif
 static void test_forks(void) {
   RUN(test_fork_locks());
+  RUN(test_fork_closing());
 #ifdef __linux__
   RUN(test_fork_bell());
 #endif

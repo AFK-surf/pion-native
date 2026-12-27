@@ -89,8 +89,8 @@ async function stopAndWait(child, ms = 5_000) {
     await withTimeout(child.ended.then(() => true), 2_000, false);
   }
 }
-async function run(command, cwd) {
-  const code = await start(command, cwd).ended;
+async function run(command, cwd, env) {
+  const code = await start(command, cwd, env).ended;
   if (code !== 0) throw new Error(`${command}: ended with ${code}`);
 }
 
@@ -377,7 +377,10 @@ try {
     if (way !== 'none' && !isInstalled) {
       const page = await readFile(join(folder, 'index.html'), 'utf8');
       await writeFile(join(folder, 'index.html'), page.replace('./node_modules/ffmpeg-web/src/engine.js', 'ffmpeg-web'));
-      await run(install, folder);
+      // On a Mac Vite brings `fsevents`. Its archive holds the finished binary and no sources, but the registry says
+      // `install: node-gyp rebuild` of it. npm starts that, it fails, and npm leaves the package out, since it is optional.
+      // It took 15 to 21 s of this test on GitHub's Macs. None of Vite's other packages has a script to install.
+      await run(install, folder, process.platform === 'darwin' ? { npm_config_ignore_scripts: 'true' } : {});
       isInstalled = true;
     }
     if (way === 'vite-build') await run('npx vite build', folder);

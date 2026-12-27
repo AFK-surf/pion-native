@@ -2954,6 +2954,42 @@ test('images lie on an export where and as long as they are to, whoever encodes 
   }
 });
 
+test('of images in the same place the one given last is on top, whichever begins first', async () => {
+  const [W, H] = [640, 360];
+  const edit = { parts: [{ startUs: 0, endUs: 2 * S }] };
+  const colours = { red: [230, 30, 60], green: [30, 160, 60], blue: [20, 90, 220], white: [250, 250, 250] };
+  const overlays = [['red', 1, 9], ['green', 0.4, 1.6], ['blue', 0, 1.2], ['white', 0.8, 1]].map(([name, from, until]) => ({
+    pixels: [200, 120], colour: `rgb(${colours[name].join(' ')})`, x: 100 / W, y: 100 / H, width: 200 / W, height: 120 / H, fromUs: from * S, untilUs: until * S,
+  }));
+  for (const by of ['browser', 'ffmpeg']) {
+    const r = await exported('lossless.mkv', `heaped-${by}.mp4`, edit, { videoBitRate: 2e7, overlays }, by);
+    const top = [];
+    for (const t of [0.2, 0.6, 0.88, 1.08, 1.4, 1.8]) {
+      const is = (await still(r.path, t)).subarray((130 * W + 130) * 3);
+      const far = ([, colour]) => colour.reduce((sum, c, i) => sum + Math.abs(c - is[i]), 0);
+      top.push(Object.entries(colours).sort((a, b) => far(a) - far(b))[0][0]);
+    }
+    assert.deepEqual(top, ['blue', 'blue', 'white', 'blue', 'green', 'red'], by);
+  }
+});
+
+test('an image is seen from when it begins until it ends, whatever was given before it', async () => {
+  const [W, H] = [640, 360];
+  // (one that comes late, two runs that begin in turn, some at the same moment, and one before all of them)
+  const times = [[1.6, 1.9], [0.2, 0.5], [0.4, 1.2], [0.6, 0.7], [1.3, 1.7], [0.1, 0.3], [0.4, 0.6], [0.4, 0.9], [0.9, 1.1], [1.6, 1.8], [0, 0.2], [0.5, 1.5]];
+  const of = (colour, [from, until], [x, y, width, height]) => ({
+    pixels: [width, height], colour, x: x / W, y: y / H, width: width / W, height: height / H, fromUs: Math.round(from * S), untilUs: Math.round(until * S),
+  });
+  const at = (i) => [40 + (i % 4) * 160, 40 + Math.floor(i / 4) * 120];
+  const overlays = [of('black', [0, 2], [0, 0, W, H]), ...times.map((time, i) => of('white', time, [...at(i), 40, 40]))];
+  const r = await exported('lossless.mkv', 'in-turn.mp4', { parts: [{ startUs: 0, endUs: 2 * S }] }, { videoBitRate: 1e7, overlays }, 'ffmpeg');
+  for (let t = 0.05; t < 2; t += 0.1) {
+    const seen = await still(r.path, t);
+    const is = times.map((_, i) => seen[((at(i)[1] + 10) * W + at(i)[0] + 10) * 3] > 128); // (in its middle is a black dot)
+    assert.deepEqual(is, times.map(([from, until]) => from <= t && t < until), t.toFixed(2));
+  }
+});
+
 test('an image that cannot be is refused, and the page keeps those it gave', async () => {
   const r = await page.run(async () => {
     const [video, sound] = [await load('mpeg4.mp4'), await load('tone.wav')];

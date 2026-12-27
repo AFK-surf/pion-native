@@ -1275,15 +1275,22 @@ test('just before the first copied key picture, the shorter piece of a cut pictu
     return (i) => stdout.subarray(i * 64 * 64, (i + 1) * 64 * 64);
   };
   const original = await grey(at(name));
-  // Picture 11 lasts from 440 to 480 ms. Key picture 12 begins the unmodified part of the copy.
+  // Picture 11 lasts from 440 to 480 ms. Move its start to 455 ms without touching the key picture.
+  // At 466 ms there are still 14 ms before the key, but that is now more than half of picture 11.
+  const short = 'short-before-key.mp4';
+  await ffmpeg('-i', at(name), '-c:v', 'copy', '-bsf:v', "setts=pts='if(eq(PTS,round(0.44/TB)),round(0.455/TB),PTS)':dts=DTS", at(short));
+  assert.deepEqual((await pictures(at(short))).slice(11, 13).map(([s]) => s), [0.455, 0.48]);
   for (const decode of ['browser', 'ffmpeg']) {
-    for (const [startUs, expected] of [[466_000, 12], [454_000, 11]]) {
-      const out = await exported(name, edit([[startUs, 1_440_000]]), {}, { decode });
+    for (const [file, startUs, expected] of [
+      [name, 466_000, 12], [name, 454_000, 11],
+      [short, 466_000, 11], [short, 467_500, 11], [short, 469_000, 12],
+    ]) {
+      const out = await exported(file, edit([[startUs, 1_440_000]]), {}, { decode });
       assert.deepEqual([out.copied, out.plan.copy.encodedUs], [true, 480_000 - startUs]);
       const frame = await grey(out.path);
       const first = frame(0);
       const distance = (ref) => first.reduce((sum, v, i) => sum + Math.abs(v - ref[i]), 0);
-      assert.ok(distance(original(expected)) < distance(original(expected === 11 ? 12 : 11)), `${decode}, cut at ${startUs}`);
+      assert.ok(distance(original(expected)) < distance(original(expected === 11 ? 12 : 11)), `${file}, ${decode}, cut at ${startUs}`);
       for (let i = 12; i < 36; i++) assert.deepEqual(frame(i - 11), original(i));
       assert.equal(frame(25).length, 0);
     }

@@ -962,6 +962,33 @@ void pion_aio_test_quick(int32_t yes) {
   s->cur->pace = yes ? QUICK_ONE : LONG_ONE;
   s->cur->due = s->cur->step = yes ? PACE_MOST : 0;
 }
+/* One task in line and two pairs that wake each other, one pair at each seat. In how many turns does the one in line
+ * go on? There is always one in each ring again when the next turn of the rings comes. */
+int32_t pion_aio_test_two_rings(void);
+int32_t pion_aio_test_two_rings(void) {
+  model m = model_new(5);
+  io_t io[2] = {0};
+  seat at[2] = {0};
+  m.s->seats = at;
+  at[0].beside = &at[1];
+  for (int i = 0; i < 2; i++) {
+    at[i].io = &io[i];
+    at[i].on = m.s;
+    if (!woken_put(&at[i], &m.f[2 * i])) abort();
+  }
+  m.s->odd = 1; /* the rings go first */
+  fiber_ready(&m.f[4]);
+  int32_t turn;
+  for (turn = 1; turn <= 10; turn++) {
+    if (!sched_next(m.s)) abort();
+    fiber *f = ready_take(m.s, 1);
+    if (f == &m.f[4]) break;
+    int i = (int)(f - m.f);
+    if (!woken_put(&at[i / 2], &m.f[i ^ 1])) abort();
+  }
+  model_over(m);
+  return turn;
+}
 /* The next turn here is that of a task which is ready, not of a woken one (`sched_next`). */
 void pion_aio_test_ready_next(void);
 void pion_aio_test_ready_next(void) { t_sched->odd = 0; }

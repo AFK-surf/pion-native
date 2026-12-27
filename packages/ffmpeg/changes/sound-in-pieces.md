@@ -1,2 +1,0 @@
-| After a seek in MPEG-PS, MPEG-TS or some old AVI files, the first read could give a decode error even with good sound | `Reader` and `FrameReader` resume at the next whole frame of MP2 or AC-3. A VOB file may start in a frame too | No change to make. `PacketReader` still gives the packets as they come |
-| 在 MPEG-PS、MPEG-TS 和一些旧 AVI 里跳转后，声音完好也可能在第一次读取时报解码错误 | `Reader` 和 `FrameReader` 从下一整帧 MP2 或 AC-3 接着读。开头只有半帧的 VOB 也能读 | 原有程序不用改。`PacketReader` 仍原样给出数据包 |

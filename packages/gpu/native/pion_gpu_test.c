@@ -4170,6 +4170,7 @@ long long pion_gpu_test_metal_archive_hits(void);
 long long pion_gpu_test_metal_archive_flushes(void);
 void pion_gpu_test_set_metal_flush_hook(void (*fn)(const char *));
 int pion_gpu_test_metal_archive_supported(void);
+int64_t pion_gpu_test_metal_adopt(char **err);
 
 static _Atomic int g_metal_hook_entered;
 static _Atomic int g_metal_hook_abort;
@@ -4222,6 +4223,21 @@ static void *metal_concurrent_flush_worker(void *vp) {
   return NULL;
 }
 
+static void test_metal_adopt_without_archive(const tpipe *p) {
+  long long hits = pion_gpu_test_metal_archive_hits();
+  long long flushes = pion_gpu_test_metal_archive_flushes();
+  char *err = NULL;
+  int64_t dev = pion_gpu_test_metal_adopt(&err);
+  CHECK(dev > 0 && !err);
+  drop_err(&err);
+  if (dev <= 0) return;
+  CHECK(make_pipe(dev, p, &err) > 0 && !err);
+  drop_err(&err);
+  pion_gpu_device_close(dev);
+  CHECK_EQ(pion_gpu_test_metal_archive_hits(), hits);
+  CHECK_EQ(pion_gpu_test_metal_archive_flushes(), flushes);
+}
+
 static void test_metal_disk_archive_cache(const char *backend) {
   if (strcmp(backend, "metal") != 0) {
     return;
@@ -4248,6 +4264,18 @@ static void test_metal_disk_archive_cache(const char *backend) {
            MSL_COLOR);
   tpipe p = color_pipe();
   p.msl = msl_salted;
+
+  /* Adopting a device and creating a pipeline must leave the empty directory alone. */
+  test_metal_adopt_without_archive(&p);
+  DIR *empty = opendir(cache_dir);
+  CHECK(empty != NULL);
+  if (empty) {
+    struct dirent *de;
+    while ((de = readdir(empty)) != NULL) {
+      CHECK(!strcmp(de->d_name, ".") || !strcmp(de->d_name, ".."));
+    }
+    closedir(empty);
+  }
 
   /* 1. Cold device builds pipeline and serializes MTLBinaryArchive to disk. */
   char *err = NULL;
@@ -4294,20 +4322,23 @@ static void test_metal_disk_archive_cache(const char *backend) {
   pion_gpu_device_close(d2);
 
   if (supported) {
+    /* The same pipeline hits on a standalone device but must not hit on adoption. */
+    test_metal_adopt_without_archive(&p);
+
     /* 3. Corrupt .metalbin on disk -> fresh device falls back cleanly and repairs archive. */
     DIR *dirp = opendir(cache_dir);
     int corrupted = 0;
+    char fp[512] = {0};
+    const char junk[] = "CORRUPT_METALBIN_ARCHIVE";
     if (dirp) {
       struct dirent *de;
       while ((de = readdir(dirp)) != NULL) {
         if (strstr(de->d_name, ".metalbin")) {
-          char fp[512];
           snprintf(fp, sizeof fp, "%s/%s", cache_dir, de->d_name);
           FILE *f = fopen(fp, "wb");
           if (f) {
-            const char junk[] = "CORRUPT_METALBIN_ARCHIVE";
-            fwrite(junk, 1, sizeof junk, f);
-            fclose(f);
+            CHECK_EQ(fwrite(junk, 1, sizeof junk, f), sizeof junk);
+            CHECK_EQ(fclose(f), 0);
             corrupted++;
           }
         }
@@ -4315,6 +4346,16 @@ static void test_metal_disk_archive_cache(const char *backend) {
       closedir(dirp);
     }
     CHECK(corrupted >= 1);
+
+    /* Adoption must still succeed and leave the broken file for d3 to repair. */
+    test_metal_adopt_without_archive(&p);
+    FILE *file = fopen(fp, "rb");
+    CHECK(file != NULL);
+    if (file) {
+      char got[sizeof junk + 1];
+      CHECK(fread(got, 1, sizeof got, file) == sizeof junk && !memcmp(got, junk, sizeof junk));
+      fclose(file);
+    }
 
     long long h1 = pion_gpu_test_metal_archive_hits();
     int64_t d3 = pion_gpu_device_new(&err);

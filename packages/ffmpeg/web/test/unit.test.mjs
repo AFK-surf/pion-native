@@ -18,6 +18,7 @@ import { COPY, CUT, FfmpegError, Reader, STEP } from '../src/ffmpeg.js';
 import { StallWatch } from '../src/stall.js';
 import { copyPictures, Pump, push, transcode } from '../src/transcode.js';
 import { BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, coversAt, cubicOf, editedSize, entersOf, fadedTo, flipped, frameStartUs, framesUntil, gifSize, isSeen, jobParts, jobViews, joinOf, LOOKS, overAt, overBox, overlayBox, overlayLayout, oversOf, paintFor, picturesStay, placeBehind, placeOf, shapeFilters, shownAt, soundFilters, turned, uprightSize, videoFilters, viewsOf, withPicture } from '../src/edit.js';
+import { EngineError } from '../src/engine.js';
 import { openOutput } from '../src/files.js';
 import { Duck, DUCK_WARMUP_SPANS_US, heard, Mix, mixFor } from '../src/mix.js';
 import { boxAround, easePopEnter, isMoving, motionAt, motionDurs, poseAt, restOf } from '../src/motion.js';
@@ -30,6 +31,7 @@ import { Timeline } from '../src/timeline.js';
 import { isCutShort, isIndexCutOff } from '../src/whole.js';
 import { viewAt } from '../src/zoom.js';
 import { serve } from '../serve.mjs';
+import { fileAt, staged } from './stage.mjs';
 
 const S = 1e6;
 
@@ -4545,8 +4547,14 @@ test('Playback takesOver crossfades at identical crossAt without suspending, sup
   assert.equal(p2.waking, false, 'waking must stay false while waiting for prior to reach fromUs');
   assert.ok(p2ReadyMs !== null && p2ReadyMs >= 0);
 
-  // Advance p1 to 0.20 s (so now + lead = 0.23 s >= reachT = 0.22 s) -> p2 hands off seamlessly!
+  // At 0.20 s the fade could start 10 ms into the new sound. This is within its first AAC frame,
+  // which can be faint after a seek. Wait until that frame has passed before starting the fade.
   context.currentTime = origin1 + 0.20;
+  p2.tick();
+  await soon();
+  assert.equal(p2.moving, false);
+  assert.equal(p2.waking, false);
+  context.currentTime = origin1 + 0.23;
   p2.tick();
   await soon();
   assert.equal(p2.state, 'playing');
@@ -4935,4 +4943,764 @@ test('Playback takesOver never flashes backward under uneven rAF and yieldMaker 
   assert.ok(p1.untilUs <= 1.55 * S, `expected yieldMaker to cap untilUs <= 1.55 s, got ${p1.untilUs / S}`);
   p1.stop();
   await p1.done;
+});
+
+// From here on the whole engine plays, on the page of stage.mjs, where each sample that is heard is known.
+
+const FILM_US = 20 * S;
+/** The film without `holes`, `[fromUs, untilUs]` each in the file and in order. */
+const without = (...holes) => {
+  const ends = [0, ...holes.flat(), FILM_US];
+  return { parts: Array.from({ length: holes.length + 1 }, (_, i) => ({ startUs: ends[2 * i], endUs: ends[2 * i + 1] })) };
+};
+const longOf = ({ parts }) => parts.reduce((sum, { startUs, endUs }) => sum + endUs - startUs, 0);
+/** `runsDry`: the page is away for longer than there is sound in hand, which then ends as it is; `isRough`: whatever is said to the device comes too late. */
+const onStage = ({ runsDry = false, isRough = false, ...options }, f) => async () => {
+  const stage = await staged({ durationUs: FILM_US, ...options });
+  try {
+    await f(stage);
+    assert.equal(stage.open, 0, 'every picture is closed');
+    if (isRough) return;
+    const sound = stage.heard();
+    assert.deepEqual(stage.clicks(sound).filter(({ to }) => !runsDry || to > 0), [], 'the sound never comes or goes at once');
+    assert.ok(sound.loud.every((gain) => gain < 1.001), 'nor is it louder than the file');
+  } finally {
+    stage.close();
+  }
+};
+/** Where the pictures go back in the file, or leave out more than `mostUs`. */
+const jumpsOf = (shown, mostUs) => shown.flatMap(({ fileUs, atMs }, i) => {
+  const step = i === 0 ? 1 : fileUs - shown[i - 1].fileUs;
+  return step > 0 && step <= mostUs ? [] : [{ atMs, fromUs: fileUs - step, untilUs: fileUs }];
+});
+const near = (one, other, by = 1.1e6 / 48000) => Math.abs(one - other) <= by; // a sample
+
+test('what is cut out or put back before the playhead does not break what plays', onStage({}, async ({ play, run, placeOf, breaks, shown }) => {
+  const edits = [[], [[S, 2_234_567]], [[S, 2_234_567], [3 * S, 3_500_001]], [[S, 2_234_567]], []].map((holes) => without(...holes));
+  let on = play(edits[0], { fromUs: 5 * S });
+  await run(1000);
+  for (const [i, edit] of edits.entries()) {
+    if (i === 0) continue;
+    const before = on;
+    on = play(edit, { takesOver: before, shiftUs: longOf(edit) - longOf(edits[i - 1]) });
+    for (let n = 0; n < 70; n++) {
+      const place = placeOf(on);
+      if (before.state === 'playing') assert.ok(near(place, placeOf(before)), `${place}, not ${placeOf(before)}`);
+      await run(10);
+      assert.ok(placeOf(on) - place > -25 && placeOf(on) - place < 25_000, `from ${place} to ${placeOf(on)}`);
+    }
+    assert.deepEqual([before.state, on.state], ['stopped', 'playing']);
+  }
+  on.stop();
+  await run(100);
+  assert.deepEqual(breaks(), []);
+  assert.deepEqual(jumpsOf(shown, 81_000), []);
+  assert.ok(shown.length > 90, `${shown.length}`);
+}));
+
+test('of several cuts and undos before the playhead within a moment, each moves what plays by its own', onStage({}, async ({ play, run, placeOf, breaks, shown }) => {
+  const edits = [[], [[S, 2_234_567]], [[S, 2_234_567], [3 * S, 3_500_001]], [[3 * S, 3_500_001]]].map((holes) => without(...holes));
+  const all = [play(edits[0], { fromUs: 5 * S })];
+  const places = [];
+  await run(1000);
+  for (const [i, edit] of edits.entries()) {
+    if (i === 0) continue;
+    const place = placeOf(all.at(-1));
+    all.push(play(edit, { takesOver: all.at(-1), shiftUs: longOf(edit) - longOf(edits[i - 1]) }));
+    assert.ok(near(placeOf(all.at(-1)), place));
+    if (i > 1) places.push(place);
+    await run(30);
+  }
+  await run(700);
+  assert.ok(places.every((place, i) => near(placeOf(all[i + 1]), place)), 'one that never came to play stays where it was');
+  assert.deepEqual(all.map(({ state }) => state), ['stopped', 'stopped', 'stopped', 'playing']);
+  all.at(-1).stop();
+  await run(100);
+  assert.deepEqual([breaks(), jumpsOf(shown, 81_000)], [[], []]);
+}));
+
+test('one that is paused, stopped or late while it waits to take over stays at the place in the film', async () => {
+  const cut = without([S, 2_234_567]);
+  const shiftUs = longOf(cut) - FILM_US;
+  // Paused before anything of it is there, and with all in hand but too early.
+  for (const waitsMs of [20, 110]) {
+    await onStage({}, async ({ play, run, placeOf, breaks, shown }) => {
+      const before = play(without(), { fromUs: 5 * S });
+      await run(1000);
+      const on = play(cut, { takesOver: before, shiftUs });
+      await run(waitsMs);
+      const place = placeOf(before);
+      on.pause();
+      assert.deepEqual([before.state, on.state, near(placeOf(on), place)], ['stopped', 'paused', true]);
+      await run(500);
+      assert.ok(near(placeOf(on), place));
+      on.resume();
+      await run(700);
+      assert.equal(on.state, 'playing');
+      on.stop();
+      await run(100);
+      const [stop, ...others] = breaks(); // which ends once it is as loud as before
+      assert.deepEqual(others, []);
+      assert.ok(near(stop.untilUs, place, 8100) && near(stop.fromUs, place, 31_100), JSON.stringify([place, stop]));
+      assert.deepEqual(jumpsOf(shown, 121_000), []);
+    })();
+  }
+  // Not there before the old one has played all that it had.
+  await onStage({ firstMs: 900 }, async ({ play, run, placeOf, breaks, shown }) => {
+    const before = play(without(), { fromUs: 5 * S });
+    await run(2000);
+    const on = play(cut, { takesOver: before, shiftUs });
+    await run(700);
+    assert.deepEqual([before.state, on.state, near(placeOf(on), placeOf(before))], ['stopped', 'waiting', true]);
+    await run(1000);
+    assert.equal(on.state, 'playing');
+    on.stop();
+    await run(100);
+    const [gap, ...others] = breaks();
+    assert.deepEqual(others, []);
+    assert.ok(gap.silentMs > 100 && near(gap.fromUs, gap.untilUs, 16_100), JSON.stringify(gap)); // which fades out, and the other one in
+    assert.deepEqual(jumpsOf(shown, 81_000), []);
+  })();
+  await onStage({}, async ({ play, run, placeOf }) => {
+    const before = play(without(), { fromUs: 5 * S });
+    await run(1000);
+    const on = play(cut, { takesOver: before, shiftUs });
+    await run(20);
+    const place = placeOf(before);
+    on.stop();
+    assert.deepEqual([before.state, on.state, near(placeOf(on), place)], ['stopped', 'stopped', true]);
+    await run(100);
+  })();
+});
+
+test('one that does not move is taken over at its place in the film too', onStage({}, async ({ play, run, placeOf, breaks }) => {
+  const cut = without([S, 2_234_567]);
+  const before = play(without(), { fromUs: 5 * S });
+  await run(1000);
+  before.pause();
+  await run(300);
+  const place = placeOf(before);
+  const on = play(cut, { takesOver: before, shiftUs: longOf(cut) - FILM_US });
+  assert.ok(near(placeOf(on), place), `${placeOf(on)}, not ${place}`); // within a picture too
+  await run(500);
+  assert.equal(on.state, 'playing');
+  on.stop();
+  await run(100);
+  assert.equal(breaks().length, 1);
+}));
+
+test('the end comes where the new edit ends', onStage({}, async ({ play, run, breaks, heard, placeOf }) => {
+  // What is behind the playhead is cut out up to the end, and something before it.
+  const edit = { parts: [{ startUs: 0, endUs: S }, { startUs: 2_234_567, endUs: 7 * S }] };
+  const before = play(without(), { fromUs: 5 * S });
+  await run(1000);
+  const on = play(edit, { takesOver: before, shiftUs: S - 2_234_567, sameUntilUs: longOf(edit) });
+  await run(1500);
+  assert.deepEqual([before.state, on.state, on.positionUs], ['stopped', 'ended', longOf(edit)]);
+  assert.deepEqual(breaks(), []);
+  const { last } = heard();
+  assert.ok(near(last.reduce((a, b) => Math.max(a, b)) / 0.048, 7 * S, 50));
+}));
+/** What is heard of the file between two times of it, or whether any picture is from there. */
+const isGiven = ({ heard, shown }, fromUs, untilUs) => {
+  const { loud, first, last } = heard();
+  const [from, until] = [fromUs, untilUs].map((us) => (us * 48000) / S);
+  return loud.some((gain, i) => gain > 1e-3 && last[i] >= from + 1 && first[i] < until - 1) || shown.some(({ fileUs }) => fileUs >= fromUs && fileUs < untilUs - 1000);
+};
+
+test('the new end alone limits the sound and pictures of the old edit, even when the new one comes late', async () => {
+  for (const shiftUs of [0, -1_234_567, 1_234_567]) {
+    await onStage({ firstMs: 360 }, async (stage) => {
+      const { play, run, shown, placeOf } = stage;
+      const oldStartUs = Math.max(0, shiftUs);
+      const before = play({ parts: [{ startUs: oldStartUs, endUs: FILM_US }] }, { fromUs: 5 * S - oldStartUs });
+      await run(1000);
+      const startUs = oldStartUs - shiftUs;
+      const endUs = Math.round(placeOf(before)) + 160_000;
+      const on = play({ parts: [{ startUs, endUs }] }, { takesOver: before, shiftUs });
+      await run(1000);
+      assert.equal(isGiven(stage, endUs, FILM_US), false);
+      assert.ok(near(stage.heard().last.reduce((a, b) => Math.max(a, b)) / 0.048, endUs, 60));
+      assert.deepEqual([before.state, on.state, on.positionUs], ['stopped', 'ended', endUs - startUs]);
+      assert.ok(shown.at(-1).fileUs > endUs - 80_000);
+    })();
+  }
+});
+
+test('losing the drawing surface before the first picture cannot bring back the picture before a cut', async () => {
+  let made = 0;
+  await onStage({ fails: () => ++made === 2 ? 'draw' : null }, async ({ play, run, shown }) => {
+    const before = play(without(), { fromUs: 5 * S });
+    await run(1000);
+    const fromUs = 5_671_000;
+    const untilUs = fromUs + S;
+    const on = play(without([fromUs, untilUs]), { takesOver: before, sameUntilUs: fromUs });
+    await run(800);
+    assert.deepEqual([made, on.state, on.without], [3, 'playing', ['draw']]);
+    const first = shown.find(({ playback }) => playback === on);
+    assert.ok(first.fileUs >= untilUs && first.fileUs < untilUs + 40_000, String(first.fileUs));
+    on.stop();
+    await run(100);
+  })();
+});
+
+test('a pause after handoff also stops the pictures still on their way to a slow device', onStage({ latencyS: 0.3 }, async ({ play, run, shown }) => {
+  const before = play(without(), { fromUs: 5 * S });
+  await run(1000);
+  const on = play(without([S, 2 * S]), { takesOver: before, shiftUs: -S });
+  await run(600, () => on.moving);
+  assert.ok(on.moving && on.before === before && before.pictures.length > 0);
+  const n = shown.length;
+  on.pause();
+  await run(600);
+  assert.deepEqual([shown.length, before.state, before.pictures.length, on.state], [n, 'stopped', 0, 'paused']);
+  assert.equal(await before.done, 'stopped');
+  on.resume();
+  await run(600);
+  assert.ok(shown.length > n && shown.slice(n).every(({ playback }) => playback === on));
+  assert.deepEqual(jumpsOf(shown, S), []);
+  on.stop();
+  await run(100);
+}));
+
+test('a cut shortly behind the playhead comes without a gap, and nothing of what was cut out is heard or seen', async () => {
+  for (const aheadMs of [200, 330, 900, 2400]) {
+    await onStage({}, async (stage) => {
+      const { play, run, placeOf, breaks, shown } = stage;
+      const before = play(without(), { fromUs: 5 * S });
+      await run(1000);
+      const cutUs = Math.round(placeOf(before)) + aheadMs * 1000;
+      const on = play(without([cutUs, cutUs + 1_200_001]), { takesOver: before, sameUntilUs: cutUs });
+      await run(aheadMs + 500);
+      assert.deepEqual([before.state, on.state], ['stopped', 'playing']);
+      assert.ok(before.successor === null && on.before === null); // neither keeps the other alive
+      on.stop();
+      await run(100);
+      const [cut, ...others] = breaks();
+      assert.deepEqual([others, cut.ms, near(cut.fromUs, cutUs), near(cut.untilUs, cutUs + 1_200_001)], [[], 0, true, true], `${aheadMs}: ${JSON.stringify(cut)}`);
+      assert.equal(isGiven(stage, cutUs, cutUs + 1_200_001), false);
+      assert.equal(jumpsOf(shown, 81_000).length, 1);
+    })();
+  }
+});
+
+test('what plays ends at a cut that comes before the new one is ready, which goes on from there', async () => {
+  for (const { aheadMs = 300, firstMs = 500, busyMs = 0, fromUs = 5 * S, holeUs = 1_200_001, ...device } of [
+    {}, // it takes longer than ever
+    { aheadMs: 60, firstMs: 80 }, // the cut is nearer than it can be there
+    { firstMs: 80, busyMs: 700 }, // the page does something else
+    { stepS: 0.09 }, // the device tells only now and then how far it is
+    { aheadMs: 200, fromUs: 18 * S, holeUs: 100_001 }, // what plays has all of its film in hand
+    { aheadMs: 200, firstMs: 900, fromUs: 18.2 * S, holeUs: 100_001 }, // and would be at the end of it by then
+  ]) {
+    let busy = 0;
+    await onStage({ firstMs, ...device, runsDry: busyMs > 0, busyMs: () => { const ms = busy; busy = 0; return ms; } }, async (stage) => {
+      const { play, run, placeOf, breaks, shown } = stage;
+      const before = play(without(), { fromUs });
+      await run(1400 + firstMs);
+      const cutUs = Math.round(placeOf(before)) + aheadMs * 1000;
+      const on = play(without([cutUs, cutUs + holeUs]), { takesOver: before, sameUntilUs: cutUs });
+      busy = busyMs;
+      await run(1000 + firstMs);
+      assert.deepEqual([before.state, on.state], ['stopped', fromUs > 10 * S ? 'ended' : 'playing']);
+      on.stop();
+      await run(100);
+      const [cut, ...others] = breaks(); // as it fades out before it, and in behind it
+      const about = JSON.stringify([aheadMs, firstMs, busyMs, device, cutUs, cut, others]);
+      assert.equal(others.length, 0, about);
+      assert.ok(cut.silentMs > 0 && near(cut.fromUs, cutUs - 8000, 100) && near(cut.untilUs, cutUs + holeUs + 8000, 100), about);
+      assert.equal(isGiven(stage, cutUs, cutUs + holeUs), false, about);
+      assert.equal(jumpsOf(shown, busyMs > 0 ? S : 81_000).length, 1, about); // the cut: a page that does something else shows fewer
+    })();
+  }
+});
+
+test('one that is not ready before what plays ends is made only once', async () => {
+  // It is made from where that ends, not from where it would have been once the new one is ready.
+  for (const aheadMs of [60, 130, 200]) {
+    for (const holes of [[], [[S, 2_234_567]]]) {
+      await onStage({ firstMs: 500 }, async (stage) => {
+        const { play, run } = stage;
+        const before = play(without(), { fromUs: 5 * S });
+        await run(1900);
+        const cutUs = Math.round(before.positionUs) + aheadMs * 1000;
+        const shiftUs = longOf(without(...holes)) - FILM_US;
+        const on = play(without(...holes, [cutUs, cutUs + S]), { takesOver: before, shiftUs, sameUntilUs: cutUs + shiftUs });
+        const sinceMs = stage.now;
+        await run(2000, () => on.state === 'playing');
+        assert.ok(stage.now - sinceMs < 600, `${aheadMs}: ${stage.now - sinceMs} ms`);
+        on.stop();
+        await run(100);
+      })();
+    }
+  }
+});
+
+test('a cut too near even for a fade begins anew behind it, at once', onStage({}, async (stage) => {
+  const { play, run, placeOf, breaks } = stage;
+  const before = play(without(), { fromUs: 5 * S });
+  await run(1000);
+  const place = placeOf(before);
+  const cutUs = Math.round(place) + 20_000;
+  const on = play(without([cutUs, cutUs + 1_200_001]), { takesOver: before, sameUntilUs: cutUs, fromUs: 0 }); // which counts only where nothing plays
+  const atS = stage.context.currentTime;
+  assert.deepEqual([before.state, near(placeOf(on), place)], ['stopped', true]);
+  await run(1000);
+  assert.equal(on.state, 'playing');
+  on.stop();
+  await run(100);
+  const [stop, cut, ...others] = breaks();
+  assert.deepEqual([others, cut.ms, near(cut.fromUs, cutUs), near(cut.untilUs, cutUs + 1_200_001)], [[], 0, true, true]);
+  assert.ok(stop.atS - atS < 0.031 && near(stop.untilUs, place + 8000, 100), JSON.stringify([place, stop]));
+}));
+
+test('of what is cut out right at the playhead, what is behind it comes at once', onStage({}, async (stage) => {
+  const { play, run, placeOf, breaks } = stage;
+  const before = play(without(), { fromUs: 5 * S });
+  await run(1000);
+  const [fromUs, untilUs] = [-100_000, 1_100_001].map((us) => Math.round(placeOf(before)) + us);
+  const on = play(without([fromUs, untilUs]), { takesOver: before, sameUntilUs: fromUs });
+  assert.deepEqual([before.state, on.positionUs], ['stopped', fromUs]);
+  await run(500);
+  on.stop();
+  await run(100);
+  const [cut, ...others] = breaks();
+  assert.ok(others.length === 0 && near(cut.untilUs, untilUs + 8000, 100), JSON.stringify([untilUs, cut, others]));
+  // This cut is between pictures. The one just before it was on the screen already.
+  assert.ok(stage.shown.find(({ playback }) => playback === on).fileUs >= untilUs - 1000);
+}));
+
+test('of several cuts ahead the nearest ends what plays, whatever becomes of it', async () => {
+  // The new one is there before that, or late; then what plays has all in hand up to the further one too.
+  for (const { firstMs, nearMs = 400, farMs = 1500 } of [{ firstMs: 80 }, { firstMs: 900 }, { firstMs: 900, nearMs: 200, farMs: 450 }]) {
+    await onStage({ firstMs }, async (stage) => {
+      const { play, run, placeOf, breaks } = stage;
+      const before = play(without(), { fromUs: 5 * S });
+      await run(2000);
+      const [nearUs, farUs] = [nearMs, farMs].map((ms) => Math.round(placeOf(before)) + ms * 1000);
+      const far = without([farUs, farUs + S]);
+      const one = play(far, { takesOver: before, sameUntilUs: farUs });
+      await run(20);
+      const two = play(without([nearUs, nearUs + 100_000], [farUs, farUs + S]), { takesOver: one, sameUntilUs: nearUs });
+      await run(20);
+      const on = play(far, { takesOver: two, sameUntilUs: nearUs }); // undone
+      await run(2500);
+      assert.deepEqual([before, one, two, on].map(({ state }) => state), ['stopped', 'stopped', 'stopped', 'playing']);
+      on.stop();
+      await run(100);
+      const all = breaks();
+      const cut = all.pop();
+      assert.deepEqual([cut.ms, near(cut.fromUs, farUs), near(cut.untilUs, farUs + S)], [0, true, true]);
+      if (firstMs === 80) return assert.deepEqual(all, []);
+      assert.ok(all.length === 1 && near(all[0].fromUs, nearUs - 8000, 100) && near(all[0].untilUs, nearUs + 8000, 100), JSON.stringify([nearUs, all]));
+    })();
+  }
+});
+
+test('two cuts closer to each other than a fade is long end what plays once', async () => {
+  for (const apartUs of [1000, 5000, 8000, 12_000]) {
+    await onStage({ firstMs: 900 }, async ({ play, run, placeOf, breaks }) => {
+      const before = play(without(), { fromUs: 5 * S });
+      await run(2000);
+      const farUs = Math.round(placeOf(before)) + 200_000;
+      const nearUs = farUs - apartUs;
+      const far = play(without([farUs, farUs + S]), { takesOver: before, sameUntilUs: farUs });
+      await run(20);
+      const on = play(without([nearUs, farUs + S]), { takesOver: far, sameUntilUs: nearUs });
+      await run(1500);
+      assert.deepEqual([before.state, on.state], ['stopped', 'playing']);
+      on.stop();
+      await run(100);
+      const [gap, ...others] = breaks();
+      assert.ok(others.length === 0 && near(gap.fromUs, nearUs - 8000, 100) && near(gap.untilUs, farUs + S + 8000, 100), JSON.stringify([nearUs, gap, others]));
+    })();
+  }
+});
+
+test('what is about to end goes on up to there when another cut comes that is further on', onStage({ firstMs: 900 }, async ({ play, run, placeOf, breaks }) => {
+  const before = play(without(), { fromUs: 5 * S });
+  await run(2000);
+  const cutUs = Math.round(placeOf(before)) + 200_000;
+  const one = play(without([cutUs, cutUs + S]), { takesOver: before, sameUntilUs: cutUs });
+  await run(180);
+  const on = play(without([cutUs, cutUs + S], [cutUs + 2 * S, cutUs + 3 * S]), { takesOver: one, sameUntilUs: cutUs + S });
+  assert.equal(before.state, 'playing');
+  await run(1500);
+  on.stop();
+  await run(100);
+  const [gap, ...others] = breaks();
+  assert.ok(others.length === 0 && near(gap.fromUs, cutUs - 8000, 100) && near(gap.untilUs, cutUs + S + 8000, 100), JSON.stringify([cutUs, gap, others]));
+}));
+
+test('one that takes over while the one before it still rises waits until it has', async () => {
+  const edits = [[], [[S, 2_234_567]], [[S, 2_234_567], [3 * S, 3_500_001]]].map((holes) => without(...holes));
+  for (let waitsMs = 0; waitsMs < 60; waitsMs += 6) {
+    await onStage({ stepS: 0.09, firstMs: 10, speed: 20 }, async ({ play, run, breaks, shown }) => {
+      const before = play(edits[0], { fromUs: 5 * S });
+      await run(1000);
+      const one = play(edits[1], { takesOver: before, shiftUs: longOf(edits[1]) - longOf(edits[0]) });
+      await run(500, () => one.state === 'playing');
+      await run(waitsMs);
+      const on = play(edits[2], { takesOver: one, shiftUs: longOf(edits[2]) - longOf(edits[1]) });
+      await run(700);
+      assert.deepEqual([before, one, on].map(({ state }) => state), ['stopped', 'stopped', 'playing']);
+      on.stop();
+      await run(100);
+      assert.deepEqual([breaks(), jumpsOf(shown, 121_000)], [[], []]);
+    })();
+  }
+});
+
+test('a new audio clock never waits for the fade on the old one', async () => {
+  for (const takingOver of [false, true]) {
+    await onStage({ isRough: true }, async ({ engine, play, run }) => {
+      // The first clock is already ten seconds ahead, even when the second starts at zero.
+      engine.sound = new class extends AudioContext {
+        get currentTime() { return super.currentTime + 10; }
+      }();
+      const before = play(without());
+      await run(500);
+      assert.ok(before.positionUs > 200_000);
+      if (!takingOver) before.stop();
+      engine.sound = new AudioContext();
+      const on = play(without(), takingOver ? { takesOver: before } : {});
+      const at = on.positionUs;
+      await run(500);
+      assert.ok(on.positionUs > at + 200_000, 'the sound went on in the new context');
+      assert.equal(before.state, 'stopped');
+      on.stop();
+      await run(250);
+    })();
+  }
+});
+
+test('at the playhead during a crossfade even a new start waits for the two ramps', onStage({ firstMs: 10, stepS: 0.09, speed: 20 }, async ({ play, run, heard }) => {
+  const before = play(without(), { fromUs: 5 * S });
+  await run(1000);
+  const one = play(without(), { takesOver: before });
+  await run(500, () => one.state === 'playing');
+  // The third is ready in the very same step of the audio clock. Its fade and the second one's must match.
+  const at = Math.round(one.positionUs);
+  const on = play(without([at, at + S]), { takesOver: one, sameUntilUs: at });
+  await run(500);
+  assert.equal(on.state, 'playing');
+  assert.ok(heard().loud.subarray(48000 / 2).every((gain) => Math.abs(gain - 1) < 1e-6));
+  on.stop();
+  await run(250);
+}));
+
+test('a cut shortly behind the playhead right after one took over fades out nothing that has not risen yet', async () => {
+  for (let aheadMs = 32; aheadMs < 60; aheadMs += 2) {
+    await onStage({}, async (stage) => {
+      const { play, run, placeOf } = stage;
+      const [film, cut] = [without(), without([S, 2_234_567])];
+      const before = play(film, { fromUs: 5 * S });
+      await run(1000);
+      const one = play(cut, { takesOver: before, shiftUs: longOf(cut) - FILM_US });
+      await run(500, () => one.state === 'playing');
+      const cutUs = Math.round(one.positionUs) + aheadMs * 1000;
+      const place = Math.round(placeOf(one)) + aheadMs * 1000;
+      const on = play(without([S, 2_234_567], [place, place + S]), { takesOver: one, sameUntilUs: cutUs });
+      await run(600);
+      assert.equal(on.state, 'playing');
+      on.stop();
+      await run(100);
+    })();
+  }
+});
+
+test('nothing is lost where one takes over just as the other has no more', async () => {
+  const cut = without([S, 2_234_567]);
+  let gaps = 0;
+  for (let firstMs = 400; firstMs < 520; firstMs += 8) {
+    await onStage({ firstMs }, async ({ play, run, breaks, shown }) => {
+      const before = play(without(), { fromUs: 5 * S });
+      await run(1500);
+      const on = play(cut, { takesOver: before, shiftUs: longOf(cut) - FILM_US });
+      await run(1200);
+      assert.equal(on.state, 'playing');
+      on.stop();
+      await run(100);
+      const all = breaks();
+      gaps += all.length;
+      assert.ok(all.length === 0 || (all.length === 1 && near(all[0].fromUs, all[0].untilUs, 16_100)), `${firstMs}: ${JSON.stringify(all)}`);
+      assert.deepEqual(jumpsOf(shown, 81_000), []);
+    })();
+  }
+  assert.ok(gaps > 3 && gaps < 12, `${gaps}`); // so that it was tried with and without
+});
+
+test('one that the browser cannot make while it waits to take over is made anew from where it is to go on by then', async () => {
+  const cut = without([S, 2_234_567]);
+  const fails = ({ prefer, edit }) => (edit.parts.length > 1 && prefer.decode !== 'ffmpeg' ? 'decode' : null);
+  await onStage({ fails }, async ({ play, run, breaks, shown }) => {
+    const before = play(without(), { fromUs: 5 * S });
+    await run(1000);
+    const on = play(cut, { takesOver: before, shiftUs: longOf(cut) - FILM_US });
+    await run(700);
+    assert.deepEqual([before.state, on.state], ['stopped', 'playing']);
+    on.stop();
+    await run(100);
+    assert.deepEqual([breaks(), jumpsOf(shown, 81_000)], [[], []]);
+  })();
+  // And once what played has no more.
+  await onStage({ fails, firstMs: 900 }, async ({ play, run, breaks, shown }) => {
+    const before = play(without(), { fromUs: 5 * S });
+    await run(2000);
+    const on = play(cut, { takesOver: before, shiftUs: longOf(cut) - FILM_US });
+    await run(2500);
+    assert.deepEqual([before.state, on.state], ['stopped', 'playing']);
+    on.stop();
+    await run(100);
+    const [gap, ...others] = breaks();
+    assert.ok(others.length === 0 && near(gap.fromUs, gap.untilUs, 16_100), JSON.stringify([gap, others]));
+    assert.deepEqual(jumpsOf(shown, 81_000), []);
+  })();
+  // Before what plays ends at a cut, and behind that: then the picture that is on, the last one before the cut, does not come again.
+  for (const firstMs of [80, 900]) {
+    await onStage({ fails, firstMs }, async ({ play, run, breaks, shown, placeOf }) => {
+      const before = play(without(), { fromUs: 5 * S });
+      await run(1100 + firstMs);
+      const cutUs = (Math.ceil(placeOf(before) / 40_000) + 3.5) * 40_000; // within a picture
+      const on = play(without([cutUs, cutUs + S]), { takesOver: before, sameUntilUs: cutUs });
+      await run(700 + 2 * firstMs);
+      assert.deepEqual([before.state, on.state], ['stopped', 'playing']);
+      on.stop();
+      await run(100);
+      const [gap, ...others] = breaks();
+      assert.ok(others.length === 0 && near(gap.fromUs, cutUs, 8100) && near(gap.untilUs, cutUs + S, 8100), JSON.stringify([cutUs, gap, others]));
+      assert.equal(jumpsOf(shown, 81_000).length, 1);
+    })();
+  }
+});
+
+test('pictures that are seen as late as their sound is heard come in order, and none once it is stopped', async () => {
+  const edits = [[], [[S, 2_234_567]], [[S, 2_234_567], [3 * S, 3_500_001]]].map((holes) => without(...holes));
+  for (const [latencyS, isStopped] of [[0.2, false], [0.2, true], [0.5, false], [0.5, true]]) {
+    let busy = 0;
+    await onStage({ latencyS, runsDry: !isStopped, busyMs: () => { const ms = busy; busy = 0; return ms; } }, async ({ play, run, shown }) => {
+      let on = play(edits[0], { fromUs: 5 * S });
+      await run(1500);
+      // Each begins while those before it have pictures left.
+      for (const [i, edit] of edits.entries()) {
+        if (i === 0) continue;
+        on = play(edit, { takesOver: on, shiftUs: longOf(edit) - longOf(edits[i - 1]) });
+        await run(500, () => on.state === 'playing');
+      }
+      const before = shown.length;
+      if (isStopped) {
+        on.stop();
+        await run(700);
+        return assert.equal(shown.length, before);
+      }
+      busy = latencyS * 1000 + 100; // all of them have some that are due then
+      await run(1200);
+      on.stop();
+      await run(300);
+      assert.ok(shown.length > before + 3);
+      assert.deepEqual(jumpsOf(shown, S), []);
+    })();
+  }
+});
+
+test('of pictures that were on before their time by the clock none comes twice, and none behind a cut is left out', async () => {
+  // Between two steps of its clock it is guessed how far the device is.
+  for (let waitsMs = 20; waitsMs < 120; waitsMs += 10) {
+    await onStage({ stepS: 0.09 }, async ({ play, run, shown }) => {
+      const cut = without([S, 2_234_567]);
+      const before = play(without(), { fromUs: 5 * S });
+      await run(1000);
+      const on = play(cut, { takesOver: before, shiftUs: longOf(cut) - FILM_US });
+      await run(waitsMs);
+      on.pause();
+      await run(100);
+      on.resume();
+      await run(700);
+      on.stop();
+      await run(100);
+      assert.deepEqual(jumpsOf(shown, S), []);
+    })();
+    // One that says nothing of its long steps.
+    await onStage({ stepS: 0.09, baseLatency: 0, isRough: true }, async ({ play, run, shown, placeOf }) => {
+      const before = play(without(), { fromUs: 5 * S });
+      await run(900 + waitsMs);
+      const cutUs = Math.ceil((placeOf(before) + 39_000) / 40_000) * 40_000; // where a picture begins
+      const on = play(without([cutUs, cutUs + S]), { takesOver: before, sameUntilUs: cutUs });
+      await run(700);
+      on.stop();
+      await run(100);
+      assert.equal(shown.find(({ playback }) => playback === on).fileUs, cutUs + S);
+    })();
+  }
+});
+
+test('where the new edit ends just as the new one is ready, what plays shows all pictures up to there', async () => {
+  const edit = { parts: [{ startUs: 0, endUs: S }, { startUs: 2_234_567, endUs: 7 * S }] };
+  let times = 0;
+  for (let firstMs = 280; firstMs < 400; firstMs += 8) {
+    await onStage({ latencyS: 0.2, firstMs }, async ({ play, run, shown }) => {
+      const before = play(without(), { fromUs: 5 * S });
+      await run(1700 + firstMs);
+      const on = play(edit, { takesOver: before, shiftUs: S - 2_234_567, sameUntilUs: longOf(edit) });
+      await run(1500);
+      assert.deepEqual([before.state, on.state], ['stopped', 'ended']);
+      if (shown.every(({ playback }) => playback === before) && shown.at(-1).fileUs === 6_960_000) times++;
+    })();
+  }
+  assert.ok(times > 1, `${times}`);
+});
+
+test('one that is to be taken over does not begin again', onStage({ firstMs: 500 }, async (stage) => {
+  const { play, run } = stage;
+  const before = play(without(), { fromUs: 18 * S });
+  await run(2130); // all of its film is in hand
+  const cutUs = Math.round(before.positionUs) + 150_000;
+  const on = play(without([cutUs, cutUs + 200_000]), { takesOver: before, sameUntilUs: cutUs });
+  await run(20);
+  before.pause();
+  before.resume();
+  await run(1500);
+  assert.deepEqual([before.state, on.state, isGiven(stage, cutUs, cutUs + 200_000)], ['stopped', 'ended', false]);
+}));
+
+test('where the new edit is to go on is told in numbers, and lies within it', async () => {
+  await onStage({}, async ({ play, run }) => {
+    const before = play(without(), {});
+    await run(500);
+    for (const [name, value] of [['shiftUs', NaN], ['shiftUs', Infinity], ['shiftUs', '1'], ['shiftUs', null], ['sameUntilUs', NaN], ['sameUntilUs', '1'], ['sameUntilUs', null]]) {
+      assert.throws(() => play(without(), { takesOver: before, [name]: value }), (error) => error instanceof EngineError && error.reason === 'bad-edit' && error.message.includes(name), `${name} ${value}`);
+    }
+    assert.equal(before.state, 'playing');
+    before.stop();
+    await run(100);
+  })();
+  await onStage({}, async ({ play, run }) => {
+    const before = play(without(), { fromUs: 5 * S });
+    await run(1000);
+    const on = play(without(), { takesOver: before, shiftUs: -before.untilUs - 20_000 }); // all that it has in hand would lie before the beginning
+    await run(1500, () => {
+      assert.ok(on.positionUs >= 0, `${on.positionUs}`);
+      return false;
+    });
+    assert.equal(on.state, 'playing');
+    on.stop();
+    await run(300);
+  })();
+  for (const isPaused of [false, true]) {
+    for (const [shiftUs, atUs, state] of [[-60 * S, 0, 'playing'], [60 * S, FILM_US, 'ended']]) {
+      await onStage({}, async ({ play, run }) => {
+        const before = play(without(), { fromUs: 5 * S + 15_000 });
+        assert.equal(before.positionUs, 5 * S); // from its picture on
+        await run(1000);
+        if (isPaused) before.pause();
+        const on = play(without(), { takesOver: before, shiftUs });
+        assert.equal(on.positionUs, atUs);
+        await run(30);
+        assert.equal(on.positionUs, atUs);
+        await run(2000);
+        assert.equal(on.state, state);
+        on.stop();
+        await run(300);
+      })();
+    }
+  }
+});
+
+/** Where in `edit` that goes on which `was` has at `atUs`, or what is left behind it, and up to where both have the same from there on. */
+const followed = (was, edit, atUs) => {
+  const place = fileAt(was.parts, atUs);
+  const [old, now] = [was, edit].map(({ parts }) => parts.filter(({ endUs }) => endUs > place).map(({ startUs, endUs }) => ({ startUs: Math.max(startUs, place), endUs })));
+  const hereUs = longOf(edit) - longOf({ parts: now });
+  let sameUntilUs = hereUs;
+  for (let i = 0; i < old.length || i < now.length; i++) {
+    if (old[i]?.startUs !== now[i]?.startUs) return { hereUs, sameUntilUs };
+    sameUntilUs += Math.min(old[i].endUs, now[i].endUs) - old[i].startUs;
+    if (old[i].endUs !== now[i].endUs) return { hereUs, sameUntilUs };
+  }
+  return { hereUs, sameUntilUs: Infinity };
+};
+
+const cutOut = ({ parts }, fromUs, untilUs) => ({
+  parts: parts.flatMap(({ startUs, endUs }) => [{ startUs, endUs: Math.min(endUs, fromUs) }, { startUs: Math.max(startUs, untilUs), endUs }]).filter(({ startUs, endUs }) => endUs > startUs),
+});
+
+/** What two edits have both. */
+const both = (one, other) => ({
+  parts: one.parts.flatMap((a) => other.parts.map((b) => ({ startUs: Math.max(a.startUs, b.startUs), endUs: Math.min(a.endUs, b.endUs) }))).filter(({ startUs, endUs }) => endUs > startUs),
+});
+
+/** Cuts and undoes near the playhead at random, and looks at all that is heard and seen meanwhile. */
+const editAtRandom = async (seed) => {
+  let last = seed * 7919 + 1;
+  const rnd = () => (last = (last * 48271) % 2147483647) / 2147483647;
+  const pick = (of) => of[Math.floor(rnd() * of.length)];
+  for (let i = 0; i < 5; i++) rnd();
+  const [isBusy, isPoor] = [rnd() < 0.4, rnd() < 0.2];
+  const [fps, latencyS, stepS, firstMs, fromUs] = [[8, 25, 30, 50], [0, 0, 0.02, 0.2, 0.5], [128 / 48000, 0.01, 0.02, 0.09], [40, 80, 80, 150, 300], [5 * S, 5 * S, 15 * S]].map(pick);
+  const frameMs = pick([() => 17, () => 8, () => 5 + Math.floor(rnd() * 40)]);
+  const fails = ({ prefer }) => (isPoor && prefer.decode !== 'ffmpeg' && rnd() < 0.3 ? 'decode' : null);
+  await onStage({ fps, latencyS, stepS, firstMs, frameMs, fails, runsDry: isBusy, busyMs: () => (isBusy && rnd() < 0.004 ? 20 + Math.floor(rnd() * 200) : 0) }, async (stage) => {
+    const { play, run, heard, breaks, shown, placeOf } = stage;
+    const [undone, made] = [[], [without()]];
+    let on = play(made[0], { fromUs });
+    const lateS = Math.max(0.03, 1.5 * stage.context.baseLatency) + 0.017 + stepS; // to fade out what plays takes that long
+    const all = [{ edit: made[0], atS: 0, atMs: 0, playback: on }];
+    await run(800);
+    for (const end = stage.now + 3500; stage.now < end && !on.finished;) {
+      const [was, place] = [made.at(-1), placeOf(on)];
+      const what = pick(['cut', 'cut', 'cut', 'undo', 'redo', 'same']);
+      if (what === 'cut') {
+        const fromUs = Math.round(place + (rnd() < 0.5 ? -rnd() * 4 : rnd() * 2.5) * S);
+        undone.length = 0;
+        made.push(cutOut(was, fromUs, fromUs + Math.round((0.03 + rnd() ** 2 * 1.5) * S)));
+      } else if (what === 'undo' && made.length > 1) undone.push(made.pop());
+      else if (what === 'redo' && undone.length > 0) made.push(undone.pop());
+      const edit = made.at(-1);
+      const { hereUs, sameUntilUs } = followed(was, edit, on.positionUs);
+      const one = { edit, atS: stage.context.currentTime, atMs: stage.now, stands: !on.moving && !on.takingOver?.moving };
+      on = play(edit, { takesOver: on, shiftUs: hereUs - on.positionUs, sameUntilUs });
+      all.push({ ...one, playback: on, isAnew: sameUntilUs - hereUs < lateS * S });
+      await run(pick([10, 30, 60, 120, 250, 500, 900]) * (0.5 + rnd()));
+    }
+    await run(700);
+    if (on.finished) assert.ok(near(on.positionUs, longOf(made.at(-1)), 1));
+    on.stop();
+    await run(400);
+
+    const sound = heard();
+    /** Whether an edit that was asked for by then, and which no other had replaced since `late` before, has the time `fileUs` of the file. */
+    const isIn = (fileUs, at, by, late) => all.some(({ edit, [by]: from }, i) => from <= at && (all[i + 1]?.[by] ?? Infinity) + late > at && edit.parts.some(({ startUs, endUs }) => fileUs > startUs - 1000 && fileUs < endUs + 1000));
+    for (let i = 0; i < sound.loud.length; i += 7) {
+      if (sound.loud[i] < 1e-3) continue;
+      assert.ok(sound.loud[i] < 1.01, `loud ${sound.loud[i]}`);
+      for (const sample of [sound.first[i], sound.last[i]]) assert.ok(isIn((sample * S) / 48000, i / 48000, 'atS', lateS), `${i / 48000} s: ${sample / 48000} s of the file, which was cut out`);
+    }
+    for (const { atS, ms, fromUs, untilUs } of breaks(sound)) {
+      // What lies between and is in every edit that was asked for meanwhile is lost, or heard twice: never more than a fade in, or out.
+      const meanwhile = all.filter(({ atS: since }, i) => since <= atS + ms / 1000 && (all[i + 1]?.atS ?? Infinity) + lateS > atS);
+      const [startUs, endUs] = [fromUs, untilUs].sort((a, b) => a - b);
+      const us = longOf(meanwhile.reduce((left, { edit }) => both(left, edit), { parts: [{ startUs, endUs }] }));
+      assert.ok(us < (fromUs < untilUs ? 16_500 : lateS * S), `${atS} s in ${us} us are ${fromUs < untilUs ? 'lost' : 'heard twice'}, and ${ms} ms without a sound`);
+    }
+    for (const [i, { playback, fileUs, atMs }] of shown.entries()) {
+      assert.ok(isIn(fileUs, atMs, 'atMs', latencyS * 1000 + 60), `${atMs} ms: the picture at ${fileUs}, which was cut out`);
+      if (i === 0) continue;
+      const [before, by] = [shown[i - 1].playback, playback].map((one) => all.findIndex((other) => other.playback === one));
+      assert.ok(by >= before, `${atMs} ms: a picture of ${by} after one of ${before}`);
+      const isAgain = fileUs <= shown[i - 1].fileUs && isIn(shown[i - 1].fileUs, atMs, 'atMs', 0);
+      assert.ok(!isAgain || (by > before && all.slice(before + 1, by + 1).some(({ stands, isAnew }) => stands || isAnew)), `${atMs} ms: ${fileUs} after ${shown[i - 1].fileUs}`);
+    }
+  })();
+};
+
+test('whatever is cut out and put back at random, nothing is lost, and nothing is heard or seen of what was cut out', async () => {
+  // Each of these shows a mistake that no other test here does. After a change to what takes over EDITS_ROUNDS=2000 tries as many others, from EDITS_SEED on.
+  const rounds = Number(process.env.EDITS_ROUNDS) || 0;
+  const first = Number(process.env.EDITS_SEED) || 1;
+  for (const seed of rounds > 0 ? Array.from({ length: rounds }, (_, i) => first + i) : [7, 8, 39, 77, 943, 1111, 1709, 2177]) {
+    await editAtRandom(seed).catch((error) => {
+      error.message = `seed ${seed}: ${error.message}`;
+      throw error;
+    });
+  }
 });

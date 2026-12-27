@@ -37,13 +37,15 @@ export class Playback {
   paused = false;
   moving = false; // the clock is meant to run
   over = false; // everything has arrived
-  shownUs = -1; // the time of the last picture shown
+  shownUs = -Infinity; // the time of the last picture shown
   mostUs = Infinity; // how far it goes at most, once another is to take over
   leastUs = 0; // that of the earliest that may be shown yet
   successor = null; // Playback that took over from this one
+  before = null; // and the one that this one took over from, which shows its last pictures as long as they are heard
   held = false; // it waits for the pictures, which came too late
   origin = null; // when `fromUs` was, by the clock of the context
   goesAt = 0; // when it last began or went on, by that clock
+  loudAt = 0; // and when its sound had risen, or will have
   waking = false; // the context was asked to go on, and has not answered yet
   pictures = [];
   sounds = []; // not yet given to the context
@@ -52,6 +54,8 @@ export class Playback {
   output = null;
   pausedAt = null;
   takingOver = null; // prior Playback still playing while this one prepares to take over
+  shiftUs = 0; // how much later in this edit is what that one plays at a time
+  endUs = Infinity; // once it yields: from when on it has no more, or its successor is another film, and nothing may be heard or seen of it
   yielding = false; // make() was aborted for a successor; keep playing buffered audio/pictures
   handOffAt = null; // AudioContext time when crossfade to successor begins
   handOffEndUs = null; // edited-video timestamp from which successor owns pictures
@@ -67,14 +71,18 @@ export class Playback {
    * the browser failed at: 'decode' or 'draw';
    * `tellPlayhead(us, moving)` keeps it going. `hasSound(fromUs)` says whether anything is heard from there on.
    */
-  constructor({ context, fromUs, align, lengthUs, hasSound, make, tellPlayhead, onPicture, onState, takesOver = null, onReady = null }) {
-    Object.assign(this, { context, align, lengthUs, hasSound, make, tellPlayhead, onPicture, onState, takingOver: takesOver, onReady });
+  constructor({ context, fromUs, align, lengthUs, hasSound, make, tellPlayhead, onPicture, onState, takesOver = null, shiftUs = 0, loudAt = 0, onReady = null }) {
+    Object.assign(this, { context, align, lengthUs, hasSound, make, tellPlayhead, onPicture, onState, takingOver: takesOver, shiftUs, loudAt, onReady });
     this.done = new Promise((resolve, reject) => Object.assign(this, { resolve, reject }));
+    // At a cut between two pictures we begin at the cut itself, never showing the one before it again.
+    if (!takesOver) this.leastUs = fromUs;
     this.start(fromUs);
   }
 
-  start(fromUs, without = []) {
-    Object.assign(this, { fromUs, without, sinceUs: fromUs, showsFromUs: null, isHeard: this.hasSound(fromUs), origin: null, pausedAt: null, samples: 0, picturesUntilUs: fromUs, soundUntilUs: fromUs, begun: false, slowSince: null, endSince: null, held: false, startedAt: performance.now(), readyReported: false });
+  /** Has all made from the picture on that there is at `atUs`, and plays from right there. */
+  start(atUs, without = []) {
+    const fromUs = this.align(atUs);
+    Object.assign(this, { fromUs, without, sinceUs: atUs, showsFromUs: null, isHeard: this.hasSound(fromUs), origin: null, pausedAt: atUs, samples: 0, picturesUntilUs: fromUs, soundUntilUs: fromUs, begun: false, slowSince: null, endSince: null, held: false, startedAt: performance.now(), readyReported: false });
     // A context may only be woken in a click, which this still is. When taking over from a moving playback, the context is already running.
     if (!this.paused && !this.takingOver) this.wake().catch(() => {}); // (closing it rejects)
     const { signal } = this.abort;
@@ -89,12 +97,12 @@ export class Playback {
         const { outside } = error;
         if ((outside !== 'decode' && outside !== 'draw') || without.includes(outside)) return this.finish('stopped', error);
         // The browser said it can do this and then could not: FFmpeg goes on from here.
-        const at = this.align(this.takingOver ? Math.min(this.lengthUs, this.takingOver.positionUs + 120_000) : this.positionUs);
+        const at = this.positionUs;
         this.halt();
         this.drop();
         // The first picture is the one due now, or even one before it (`smoothClock` is ahead of `positionUs`), which the
         // page has by now. Only one drawn on a card that was lost may be gone, and is given again.
-        this.leastUs = this.takingOver ? 0 : (outside === 'draw' ? this.shownUs : this.shownUs + 1);
+        this.leastUs = outside === 'draw' ? Math.max(this.leastUs, this.shownUs) : this.unseenUs;
         if (!this.paused) this.say('waiting');
         this.start(at, [...without, outside]);
       },
@@ -114,14 +122,29 @@ export class Playback {
   /** Where the playing is, in the edited video. */
   get positionUs() {
     if (this.state === 'ended') return this.lengthUs;
-    if (this.takingOver) return Math.min(this.takingOver.positionUs, this.lengthUs);
+    if (this.takingOver) return this.placeOf(this.takingOver);
     return Math.max(this.sinceUs, Math.min(this.stoppedAt ?? this.clock(), this.untilUs, this.lengthUs));
+  }
+
+  /** Where `prior`, which this one takes over from, is in this edit. */
+  placeOf(prior) {
+    return Math.max(0, Math.min(prior.positionUs + this.shiftUs, this.lengthUs));
+  }
+
+  /** From when on nobody has seen a picture yet, neither of this one nor of the one before it. */
+  get unseenUs() {
+    return Math.min(this.endUs, Math.max(this.leastUs, this.shownUs + 1));
+  }
+
+  /** When it comes to `us`, by the clock of the context. */
+  timeAt(us) {
+    return this.origin + (us - this.fromUs) / 1e6;
   }
 
   /** How far the clock can go: to where there is sound, or in a video without any to where the pictures were taken on. */
   get untilUs() {
-    if (this.over) return this.lengthUs; // all of it is in hand: it plays on, and so does the clock
-    return Math.min(this.mostUs, this.isHeard ? this.soundUntilUs : this.picturesUntilUs);
+    if (this.over) return Math.min(this.endUs, this.lengthUs); // all of it is in hand: it plays on, and so does the clock
+    return Math.min(this.endUs, this.mostUs, this.isHeard ? this.soundUntilUs : this.picturesUntilUs);
   }
 
   get ready() {
@@ -154,6 +177,7 @@ export class Playback {
   pause() {
     this.paused = true;
     if (this.finished) return;
+    this.endBefore();
     if (this.handoffTimer) {
       clearTimeout(this.handoffTimer);
       this.handoffTimer = null;
@@ -225,7 +249,9 @@ export class Playback {
             this.readyReported = true;
             this.onReady?.(performance.now() - this.startedAt);
           }
-          const reachT = prior.origin + (this.fromUs - prior.fromUs) / 1e6;
+          // Right after a seek the first frame of sound may lack its previous frame's overlap (1024
+          // samples of AAC). Let it pass if there is room. Keep the fade itself within the device lead.
+          const reachT = Math.min(prior.timeAt(this.fromUs - this.shiftUs) + LEAD_S, prior.timeAt(prior.untilUs) - FADE_S);
           const now = this.context.currentTime;
           if (now + this.lead >= reachT) {
             if (!this.paused) this.go();
@@ -243,7 +269,8 @@ export class Playback {
       }
     }
     if (this.moving) {
-      if (this.clock() >= this.lengthUs + latencyUs) {
+      const isCut = this.endUs < this.lengthUs;
+      if (this.clock() >= this.lengthUs + latencyUs && !isCut) {
         if (this.endSince === null) {
           this.endSince = performance.now();
           setTimeout(this.tick, LAST_MS); // a page in the background has nothing else that ticks
@@ -252,11 +279,11 @@ export class Playback {
           this.show(Infinity);
           return this.finish('ended');
         }
-      } else if (this.untilUs <= this.clock() && !this.over) {
+      } else if (this.untilUs <= this.clock() && (isCut || !this.over)) {
         this.halt();
         this.say('waiting');
       }
-    } else if (!this.paused && this.ready) {
+    } else if (!this.paused && !this.yielding && this.ready) {
       if (!this.readyReported) {
         this.readyReported = true;
         this.onReady?.(performance.now() - this.startedAt);
@@ -315,35 +342,38 @@ export class Playback {
       } else {
         this.takingOver = null;
         const now = this.context.currentTime;
-        const reachT = prior.origin + (this.fromUs - prior.fromUs) / 1e6;
-        const T = Math.ceil(Math.max(now + this.lead, reachT) * SOUND_RATE) / SOUND_RATE;
-        const atUs = prior.fromUs + (T - prior.origin) * 1e6;
+        const T = Math.ceil(Math.max(now + this.lead, prior.loudAt, prior.timeAt(this.fromUs - this.shiftUs)) * SOUND_RATE) / SOUND_RATE;
+        // From where that one is then, or from where it has ended by then: nothing is left out.
+        const atUs = Math.max(this.fromUs, Math.min(prior.fromUs + (T - prior.origin) * 1e6, prior.untilUs) + this.shiftUs);
         if (atUs >= this.lengthUs) {
-          prior.handOff(T, this.lengthUs);
+          prior.handOff(T, this.lengthUs - this.shiftUs);
           this.finish('ended');
           return false;
         }
         this.goesAt = T;
-        this.sinceUs = Math.min(atUs, prior.positionUs);
+        this.sinceUs = Math.min(atUs, this.placeOf(prior));
         this.setOrigin(T - (atUs - this.fromUs) / 1e6);
         Object.assign(this, { moving: true, pausedAt: null, slowSince: null, wokeAt: now, leads: { since: 0, last: -Infinity, now: -Infinity } });
         this.schedule();
         const crossAt = Math.ceil(Math.max(T, this.context.currentTime + this.lead) * SOUND_RATE) / SOUND_RATE;
         const crossUs = this.fromUs + (crossAt - this.origin) * 1e6;
         // Hand off pictures right after what prior has already shown (clamped to [fromUs, crossUs]) so outputLatency > FADE_S never drops frames.
-        const picCutUs = Math.max(this.fromUs, Math.min(crossUs, prior.shownUs + 1));
+        const picCutUs = Math.max(this.fromUs, Math.min(crossUs, prior.unseenUs + this.shiftUs));
         this.leastUs = Math.max(this.leastUs, picCutUs);
         this.showsFromUs = 0;
         const { gain } = this.out().rise;
         gain.setValueAtTime(0, crossAt);
         gain.linearRampToValueAtTime(1, crossAt + FADE_S);
-        prior.handOff(crossAt, picCutUs);
+        this.loudAt = crossAt + FADE_S;
+        prior.handOff(crossAt, picCutUs - this.shiftUs);
         prior.successor = this;
+        this.before = prior;
         return true;
       }
     }
     const now = this.context.currentTime;
-    const at = now + this.lead;
+    // A cut during a crossfade can start this one afresh. Finish the fade before starting another.
+    const at = Math.max(now + this.lead, this.loudAt);
     this.goesAt = at;
     this.sinceUs = this.pausedAt ?? this.fromUs;
     this.setOrigin(at - (this.sinceUs - this.fromUs) / 1e6);
@@ -354,37 +384,66 @@ export class Playback {
     const { gain } = this.out().rise;
     gain.setValueAtTime(0, from);
     gain.linearRampToValueAtTime(1, from + FADE_S);
+    this.loudAt = from + FADE_S;
     return true;
   }
 
-  /** Stops waiting on `prior` and continues (or restarts if `at < fromUs`) from `prior.positionUs`. Returns `true` if `this` can proceed without waiting for a new `make()`. */
+  /** Stops waiting on `prior` and continues (or restarts if `at < fromUs`) from where that is. Returns `true` if `this` can proceed without waiting for a new `make()`. */
   fallBackFrom(prior, { stopAtEnd = true } = {}) {
     this.takingOver = null;
-    const at = Math.min(prior.positionUs, this.lengthUs);
+    const at = this.placeOf(prior);
     if (!prior.finished) prior.finish('stopped');
     if (stopAtEnd && at >= this.lengthUs) {
       this.finish('ended');
       return false;
     }
-    this.leastUs = Math.max(this.leastUs, at);
+    this.leastUs = Math.max(this.leastUs, at, prior.unseenUs + this.shiftUs); // its pictures may be ahead of `positionUs` (`smoothClock`)
     const restarted = at < this.fromUs - 1000;
     if (restarted) {
       this.drop();
       this.abort.abort();
       this.abort = new AbortController();
-      this.start(this.align(at), this.without);
+      this.start(at, this.without);
     }
     this.pausedAt = at;
     this.sinceUs = at;
     return !restarted;
   }
 
-  /** Stops producing new media so a successor can use the worker while this playback finishes its buffer. */
-  yieldMaker() {
-    if (this.yielding || this.finished) return;
-    this.yielding = true;
-    this.mostUs = this.positionUs + 1_000_000; // sound can be there for seconds more where no picture is: the new one would run after it
-    this.abort.abort();
+  /**
+   * Stops producing new media so a successor can use the worker while this playback finishes its buffer. From `sameUntilUs` on
+   * that is another film. Returns `false` if this one cannot even be faded out by then.
+   */
+  yieldMaker(sameUntilUs = Infinity, nextEndUs = this.lengthUs) {
+    if (this.finished) return false;
+    if (!this.yielding) {
+      this.yielding = true;
+      this.mostUs = this.positionUs + 1_000_000; // sound can be there for seconds more where no picture is: the new one would run after it
+      this.abort.abort();
+    }
+    const endUs = Math.min(sameUntilUs, nextEndUs, this.untilUs);
+    // If a cut at the end is undone, that end can fall inside a crossfade too.
+    if (endUs >= this.endUs || (endUs >= this.lengthUs && nextEndUs <= this.lengthUs)) return true;
+    const endsAt = this.timeAt(endUs);
+    if (endsAt - FADE_S < Math.max(this.context.currentTime + this.lead, this.loudAt)) return false;
+    // Said now, by the clock of the sound: the page may be busy when it is time.
+    const { gain } = this.out().rise;
+    if (this.endUs < Infinity) gain.cancelScheduledValues(this.timeAt(this.endUs) - FADE_S); // that end, which was further on
+    gain.setValueAtTime(1, endsAt - FADE_S);
+    gain.linearRampToValueAtTime(0, endsAt);
+    this.endUs = endUs;
+    this.keepPictures(endUs - 1000);
+    return true;
+  }
+
+  /** Closes the pictures from `untilUs` on. */
+  keepPictures(untilUs) {
+    const kept = [];
+    for (const item of this.pictures) {
+      if (item.atUs < untilUs) kept.push(item);
+      else item.picture.close();
+    }
+    this.pictures = kept;
   }
 
   /** Crossfades out at `crossAt` without suspending the context and hands pictures >= `crossUs` to the successor. */
@@ -392,18 +451,14 @@ export class Playback {
     if (this.finished) return;
     this.handOffAt = crossAt;
     this.handOffEndUs = crossUs;
-    const kept = [];
-    for (const item of this.pictures) {
-      if (item.atUs < crossUs) kept.push(item);
-      else item.picture.close();
-    }
-    this.pictures = kept;
+    this.keepPictures(crossUs);
     this.sounds = [];
     this.fadeOutAt(crossAt, () => this.tick());
   }
 
   finishHandOff() {
     if (this.finished) return;
+    this.endBefore();
     this.stoppedAt = this.handOffEndUs ?? this.positionUs;
     this.moving = false;
     for (const { picture } of this.pictures) picture.close();
@@ -415,6 +470,14 @@ export class Playback {
     this.resolve('stopped');
   }
 
+  /** Whoever ends, ends with the one before it: else the pictures that this has left would come later, over those of another. */
+  endBefore() {
+    this.before?.finishHandOff();
+    this.before = null;
+    if (this.successor) this.successor.before = null;
+    this.successor = null;
+  }
+
   /** Drops an unstarted successor without touching the playback it was waiting to take over from. */
   abandon() {
     if (this.finished) return;
@@ -423,6 +486,7 @@ export class Playback {
       this.handoffTimer = null;
     }
     this.stoppedAt = this.positionUs;
+    this.sinceUs = Math.min(this.sinceUs, this.stoppedAt);
     this.takingOver = null;
     this.moving = false;
     for (const { picture } of this.pictures) picture.close();
@@ -497,7 +561,8 @@ export class Playback {
     return this.context.resume();
   }
 
-  // Two single-use GainNodes per run: `rise` fades in once, `fall` fades out once, so nothing scheduled is ever cancelled.
+  // Two GainNodes per run: `rise` fades in once, `fall` fades out once, so neither gets in the way of the other. Only where another
+  // film ends a run, which `rise` does, that may come to be earlier than was said (`yieldMaker`).
   out() {
     if (this.output === null) {
       const rise = this.context.createGain();
@@ -527,7 +592,7 @@ export class Playback {
       return;
     }
     const now = this.context.currentTime;
-    const from = now + this.lead;
+    const from = Math.max(now + this.lead, this.loudAt);
     const end = from + FADE_S;
     const tailS = suspend ? Math.max(SUSPEND_TAIL_S, (this.context.outputLatency || 0) + 0.1) : 0;
     const doneAt = end + tailS;
@@ -612,10 +677,18 @@ export class Playback {
       due = this.pictures.shift();
     }
     if (due === null) return;
-    if (due.atUs < this.leastUs || due.atUs <= (this.successor?.shownUs ?? -1)) return due.picture.close();
+    if (due.atUs < this.leastUs || this.isPast(due.atUs)) return due.picture.close();
     this.shownUs = due.atUs;
     if (this.onPicture) this.onPicture(due.picture, due.atUs); // who closes it
     else due.picture.close();
+  }
+
+  /** Whether one that took over, from this one or later on, has shown a picture as late as this. */
+  isPast(atUs) {
+    const { successor } = this;
+    if (successor === null) return false;
+    const thereUs = atUs + successor.shiftUs;
+    return thereUs <= successor.shownUs || successor.isPast(thereUs);
   }
 
   drop() {
@@ -637,9 +710,11 @@ export class Playback {
       clearTimeout(this.handoffTimer);
       this.handoffTimer = null;
     }
+    this.endBefore();
     const prior = this.takingOver;
     this.takingOver = null;
-    this.stoppedAt = prior ? Math.min(prior.positionUs, this.lengthUs) : this.positionUs;
+    this.stoppedAt = prior ? this.placeOf(prior) : this.positionUs;
+    this.sinceUs = Math.min(this.sinceUs, this.stoppedAt); // of one that never began: it was to begin further on
     this.moving = false;
     for (const { picture } of this.pictures) picture.close();
     this.pictures = [];

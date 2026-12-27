@@ -15,7 +15,7 @@ const ffmpeg = (...args) => run('ffmpeg', ['-v', 'error', '-y', ...args], { enco
 
 let dir, server, chrome, page;
 
-/** Script installed in Chrome before engine runs: taps AudioDestinationNode via ScriptProcessorNode to record every rendered sample. */
+/** Script installed in Chrome before engine runs: taps the audio going to AudioDestinationNode to record every rendered sample. */
 const installAudioTap = () => {
   const { connect } = AudioNode.prototype;
   const taps = new WeakMap();
@@ -23,6 +23,11 @@ const installAudioTap = () => {
   AudioNode.prototype.connect = function (to, ...rest) {
     if (!(to instanceof AudioDestinationNode) || !(this.context instanceof AudioContext)) {
       return connect.call(this, to, ...rest);
+    }
+    const { worklet } = globalThis.__tap;
+    if (worklet?.context === this.context) {
+      connect.call(this, worklet, ...rest);
+      return to;
     }
     let node = taps.get(this.context);
     if (!node) {
@@ -57,6 +62,14 @@ before(async () => {
     '-c:v', 'mpeg4', '-q:v', '2', '-pix_fmt', 'yuv420p', '-g', '25',
     '-c:a', 'aac', '-b:a', '192k', '-ac', '2', '-ar', '48000',
     join(dir, 'sine-numbered.mp4'),
+  );
+  // The same with a sound that tells every place of the film from all others.
+  await ffmpeg(
+    '-f', 'lavfi', '-i', `color=c=black:s=160x96:r=25:d=10,format=yuv420p,geq=lum='${frameExpr}':cb=128:cr=128`,
+    '-f', 'lavfi', '-i', 'aevalsrc=0.35*sin(2*PI*(300*t+150*t*t)):s=48000:d=10',
+    '-c:v', 'mpeg4', '-q:v', '2', '-pix_fmt', 'yuv420p', '-g', '25',
+    '-c:a', 'aac', '-aac_pns', '0', '-b:a', '192k', '-ac', '2',
+    join(dir, 'sweep-numbered.mp4'),
   );
   await ffmpeg(
     '-f', 'lavfi', '-i', `color=c=black:s=160x96:r=25:d=5,format=yuv420p,geq=lum='${frameExpr}':cb=128:cr=128`,
@@ -569,4 +582,157 @@ test('takesOver into PiP (over): first 5 frames after handoff all include the se
   });
   assert.equal(res.length, 5, `expected 5 frames after PiP takeover, got ${res.length}`);
   assert.deepEqual(res.filter((f) => !f.red), [], `first 5 PiP takeover frames missing second stream: ${JSON.stringify(res)}`);
+});
+
+test('takesOver with shiftUs and sameUntilUs: cuts and undos before the playhead and cuts just ahead have the sound of uninterrupted playback', async () => {
+  const res = await page.run(async () => {
+    const S = 1e6;
+    const FROM_US = 4 * S;
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const eng = new Engine();
+    const media = await eng.open(await (await fetch('/media/sweep-numbered.mp4')).blob());
+    // Collect on the audio thread. A busy page can miss entire blocks of a ScriptProcessorNode.
+    const ctx = new AudioContext({ sampleRate: 48000, latencyHint: 'playback' });
+    eng.sound = ctx;
+    const url = URL.createObjectURL(new Blob([`
+      registerProcessor('hear', class extends AudioWorkletProcessor {
+        process([input], [output]) {
+          // Chrome can give several successive blocks the same currentFrame and catch up on the next one.
+          // Never overwrite a block we heard. Keep real gaps too, including a block without input.
+          const at = Math.max(currentFrame, this.next ?? 0);
+          const sound = input[0] ?? output[0];
+          this.next = at + sound.length;
+          this.port.postMessage({ at, sound });
+          if (input[0]) output.forEach((channel, i) => channel.set(input[i] ?? input[0]));
+          return true;
+        }
+      });
+    `], { type: 'text/javascript' }));
+    await ctx.audioWorklet.addModule(url);
+    URL.revokeObjectURL(url);
+    const tap = new AudioWorkletNode(ctx, 'hear', { outputChannelCount: [2] });
+    tap.connect(ctx.destination);
+    __tap.worklet = tap;
+    await ctx.resume();
+    const without = (...holes) => {
+      const ends = [0, ...holes.flat(), 10 * S];
+      return { parts: Array.from({ length: holes.length + 1 }, (_, i) => ({ startUs: ends[2 * i], endUs: ends[2 * i + 1] })) };
+    };
+    const decodeNum = (pic) => {
+      const c = new OffscreenCanvas(160, 96).getContext('2d', { willReadFrequently: true });
+      c.drawImage(pic, 0, 0, 160, 96);
+      const [l, r] = [40, 120].map((x) => Math.round((c.getImageData(x, 48, 1, 1).data[0] * 219) / 255 / 14));
+      return l * 16 + r;
+    };
+    const sampleOf = (us) => Math.round((us * ctx.sampleRate) / S);
+
+    /** What is heard (`pcm`, from 4 s on) and seen (`numbers`) of `edit` while `change(play, on)` has others take over. */
+    const played = async (edit, ms, change = async () => {}) => {
+      const blocks = [];
+      tap.port.onmessage = ({ data }) => blocks.push(data);
+      const numbers = [];
+      let on;
+      const play = (edit, options) => {
+        on = media.play(edit, { ...options, onPicture: (pic) => { numbers.push(decodeNum(pic)); pic.close(); } });
+      };
+      play(edit, { fromUs: FROM_US });
+      const deadline = performance.now() + 10000;
+      while (!on.moving) {
+        if (performance.now() >= deadline || on.finished) throw new Error('playback did not start: ' + on.state);
+        await wait(5);
+      }
+      const { origin } = on;
+      const full = () => Math.ceil((on.loudAt - origin) * ctx.sampleRate);
+      const initial = full();
+      // The device can take longer than 3 s of wall time to render 3 s of sound. Make the edits on
+      // the audio clock too, so the third one cannot slide into the first or miss the word to cut.
+      const reach = async (ms) => {
+        const end = origin + ms / 1000;
+        while (ctx.currentTime < end) {
+          if (performance.now() >= deadline) throw new Error('audio clock stopped at ' + ctx.currentTime);
+          await wait(Math.min(100, (end - ctx.currentTime) * 1000));
+        }
+      };
+      await change(play, () => on, reach);
+      await reach(ms);
+      const { state } = on;
+      const final = full();
+      on.stop();
+      await wait(250);
+      tap.port.onmessage = null;
+      const pcm = new Float32Array(blocks.at(-1).at + blocks.at(-1).sound.length - blocks[0].at);
+      for (const { at, sound } of blocks) pcm.set(sound, at - blocks[0].at);
+      // Keep the clock of the context, even across silent blocks and the tail of an earlier play.
+      const start = Math.round(origin * ctx.sampleRate) - blocks[0].at;
+      if (start < 0) throw new Error('the recording began after the first sample');
+      return { pcm: pcm.subarray(start), numbers, state, initial, final, at: (us) => Math.round((on.origin + (us - on.fromUs) / S - origin) * ctx.sampleRate) };
+    };
+    // A cold start can take another device buffer to fade in. Compare from the scheduled end of that fade
+    // (a restart for a cut at the playhead has its own), including every sample of every crossfade.
+    const apart = (one, other, ms, at = 0, from = 0) => {
+      const first = Math.max(0, (at ? one.final : one.initial) - at, other.initial - from);
+      if (!(first < sampleOf(100_000))) throw new Error('slow fade-in: ' + first);
+      let most = 0;
+      for (let i = first; i < sampleOf(ms * 1000); i++) most = Math.max(most, Math.abs(one.pcm[at + i] - other.pcm[from + i]));
+      return most;
+    };
+    const inOrder = (numbers) => numbers[0] <= 105 && numbers.at(-1) >= 165 && numbers.every((n, i) => i === 0 || n >= numbers[i - 1]);
+
+    const cut = [5.2 * S, 6.4 * S];
+    const uncut = await played(without(), 3300);
+    const short = await played(without(cut), 2300);
+
+    // Before the playhead: one cut, another, both put back, and then three edits within a tenth of a second. The film goes on all the time.
+    const [a, b, c] = [[S, 2.2 * S], [0.2 * S, 0.9 * S], [2.3 * S, 3.1 * S]];
+    const before = await played(without(), 3300, async (play, on, reach) => {
+      for (const [holes, shiftS, ms] of [[[a], -1.2, 500], [[b, a], -0.7, 1100], [[], 1.9, 1700], [[a], -1.2, 2300], [[a, c], -0.8, 2340], [[c], 1.2, 2380]]) {
+        await reach(ms);
+        play(without(...holes), { takesOver: on(), shiftUs: shiftS * S });
+      }
+    });
+
+    // Just ahead of the playhead.
+    const behind = await played(without(), 2300, async (play, on, reach) => {
+      await reach(500);
+      play(without(cut), { takesOver: on(), sameUntilUs: cut[0] });
+    });
+
+    // At the playhead.
+    const hole = [4_671_000, 5_871_000]; // between two frames on either side
+    let at;
+    const there = await played(without(), 2300, async (play, on, reach) => {
+      await reach(1000);
+      at = on().positionUs;
+      play(without(hole), { takesOver: on(), sameUntilUs: hole[0] });
+    });
+    if (!(at >= hole[0] && at < hole[1])) throw new Error('missed the word at ' + at);
+    const goesOn = there.at(hole[0]);
+    const seen = Math.floor((at / S) * 25) + 3; // the last picture that could have been shown at the time of the cut, plus the device's lead
+
+    __tap.worklet = null;
+    tap.disconnect();
+    await media.close();
+    eng.close();
+    return {
+      states: [uncut, short, before, behind, there].map(({ state }) => state),
+      loudest: uncut.pcm.reduce((most, v) => Math.max(most, Math.abs(v)), 0),
+      sorted: [before, behind, there].map(({ numbers }) => inOrder(numbers)),
+      before: apart(before, uncut, 3100),
+      behind: apart(behind, short, 2100),
+      behindCut: behind.numbers.filter((n) => n >= 130 && n < 160),
+      resumeMs: ((goesOn - sampleOf(at - FROM_US)) / ctx.sampleRate) * 1000,
+      there: apart(there, uncut, 700, goesOn, sampleOf(hole[1] - FROM_US)),
+      thereCut: there.numbers.filter((n) => n >= seen && n < Math.floor((hole[1] / S) * 25)),
+    };
+  });
+  assert.deepEqual(res.states, Array(5).fill('playing'));
+  assert.ok(res.loudest > 0.20 && res.loudest < 0.45, String(res.loudest));
+  assert.deepEqual(res.sorted, [true, true, true]);
+  assert.ok(res.before < 0.001, 'before the playhead: ' + res.before);
+  assert.ok(res.behind < 0.001, 'just ahead: ' + res.behind);
+  assert.deepEqual(res.behindCut, []);
+  // Here the word itself was cut out. Resume right behind it, without playing any more of it.
+  assert.ok(res.resumeMs >= 0 && res.resumeMs < 600, res.resumeMs + ' ms to resume');
+  assert.ok(res.there < 0.001, 'after the cut: ' + res.there);
+  assert.deepEqual(res.thereCut, []);
 });

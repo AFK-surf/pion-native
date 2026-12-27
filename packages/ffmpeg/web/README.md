@@ -106,7 +106,7 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 | `engine.load()` | `{ version, license }`; loads FFmpeg ahead of the first file |
 | `engine.open(blob, { signal })` | a media: `durationUs`, `format`, `bitRate` (of the whole file), `video` (`width`, `height`, `fps`, `codec`, `bitRate`, 0 where the file does not say it, `decodable`) or null, `audio` (`codec`, `sampleRate`, `channels`, `decodable`) or null |
 | `media.frame(atUs, { edit, maxWidth, maxHeight, quick })` | an `ImageBitmap` of the edited video at that time; a later call overtakes it, it then gives null. Moving a picture in the picture, its corners and its opacity decode nothing. While its size is dragged pass `quick: true`: the picture there is only stretched then, so ask once more without it at the end |
-| `media.play(edit, { fromUs, maxWidth, maxHeight, sounds, onPicture, onState, takesOver })` | a `Playback`, see below; it ends the one before (or crossfades seamlessly from `takesOver` when it is playing) |
+| `media.play(edit, { fromUs, maxWidth, maxHeight, sounds, onPicture, onState, takesOver, shiftUs, sameUntilUs })` | a `Playback`, see below; it ends the one before (or can crossfade from `takesOver` when it is playing) |
 | `media.thumbnails(times, onPicture, { edit, maxWidth, maxHeight, signal })` | `onPicture({ index, atUs, bitmap })` for each time; where FFmpeg has to decode, the key picture before it |
 | `media.peaks(count, { onProgress, signal })` | a `Float32Array`: the loudest of each stretch of the file across channels at 48 kHz, 0 to 1; `no-sound` where it has none |
 | `media.denoise({ onProgress, signal })` | speech denoising via standalone `xiph/rnnoise` v0.1.1 Wasm (`dist/rnnoise.wasm`, BSD-3-Clause, lazy-loaded on first use): streams in 30 s chunks across up to 2 Web Workers (reverse-2 s warmup at the start, forward-2 s overlap at chunk seams, identical L/R mono dedup) directly into OPFS private storage (memory `Blob` fallback) as a cached 48 kHz PCM16 WAV `File`/`Blob` (or `null` where the file has no decodable sound). The returned `File` is only readable until `media.close()` |
@@ -137,12 +137,34 @@ Sound and pictures wait together only in these cases:
 
 A `Playback` has `pause()`, `resume()`, `stop()`, `positionUs`, `state` (`waiting`, `playing`, `paused`, `ended`,
 `stopped`; `onState` hears of each change) and `done`, a promise of `ended` or `stopped`. Call `play` in a click:
-until there was one, browsers keep a page silent and the state stays `waiting`. For an edit that changed, play again
-from `positionUs`, or pass `takesOver: playback` to crossfade seamlessly once ready (`fromUs` is not used while
-`takesOver` is moving, and defaults to `takesOver.positionUs` otherwise). **Both edits must have the same content at
-the same time**; if an earlier stretch was cut or its speed changed, play again with `fromUs` without `takesOver`.
-While a takeover is still `waiting`, do not call `play` again on every slider move: wait until `onState` reports
-`playing`, then call once more with the latest edit.
+until there was one, browsers keep a page silent and the state stays `waiting`.
+
+**Changing the edit during playback.** Pass `takesOver: playback` to keep playing the old edit from its buffer
+while the new one gets ready. Where the two agree, the engine can crossfade between them. Give the times in
+microseconds on the edited video.
+
+- `shiftUs` is the new time of the current content minus its old time. It defaults to zero. Cutting out a second
+  before the playhead moves the rest a second earlier, so pass `-1_000_000`. Undoing that cut takes `1_000_000`.
+- `sameUntilUs` is the first time **in the new edit** at which the two diverge from here on. By default they
+  agree to the end. The old edit yields by this time. If it has already reached the cut, playback resumes
+  at the cut in the new edit.
+
+For example, `shorter` removes the interval `[aUs, bUs)` from the edited video.
+
+```js
+const how = playback.positionUs >= bUs ? { shiftUs: aUs - bUs } : { sameUntilUs: aUs };
+playback = media.play(shorter, { takesOver: playback, ...how, onPicture });
+```
+
+There may be a brief pause when you cut out what is playing, or the new edit is still loading when the buffer
+runs out or reaches the cut. A device may still play a short tail it has already received. While the new playback
+is `waiting`, keep the latest change and apply it once it is `playing`. This saves work while dragging a slider.
+Each playback reports pictures and times on its own timeline, even when some last pictures of the old one
+arrive after the new one has started. The new `positionUs` includes the shift from the start.
+
+`sounds` follow the timeline of the edit, so music can jump when time shifts. A moving playback determines the
+start of its successor. Otherwise `fromUs` overrides the new position. When the current content itself changes
+speed, use `fromUs` alone to start afresh.
 
 Times are microseconds. Where there is an edit they are times of the edited video, else of the file.
 

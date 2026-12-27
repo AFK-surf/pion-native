@@ -127,7 +127,8 @@ int32_t pion_aio_is_open(int64_t handle);
 #ifdef PION_AIO_TESTING
 /* 1: io_uring_setup is refused; 2: the first real operation on the ring is; 3: the ring of buffers of a standing
  * receive is (before Linux 5.19); 4: such a receive is (before 6.0); 5: nothing is, but a batch works as on a kernel
- * that reads far ahead (before 6.14). */
+ * that reads far ahead (before 6.14); 6: the kernel lacks an operation; 7: nothing is, but this thread is late when it looks for the
+ * answer to the first one. */
 void pion_aio_test_refuse_uring(int32_t stage);
 /* Whether the end of a listener wakes nobody who waits there, as in gVisor. The library has to find out anew; how often it asked since the
  * last call of this is told. */

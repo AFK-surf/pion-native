@@ -3573,6 +3573,10 @@ static void test_fallback(int uring) {
     expect_fallback("io_uring_enter", -EPERM, 1);
     pion_aio_test_refuse_uring(6);
     expect_fallback("lacks an operation", -EOPNOTSUPP, 1);
+    pion_aio_test_refuse_uring(7); /* this thread stood still for as long as the answer may take, but there it is */
+    int64_t io = pion_aio_open(PION_AIO_URING, 4);
+    CHECK(io > 0);
+    IS(pion_aio_shutdown(io), 0);
   }
   pion_aio_test_refuse_uring(0);
   /* As a container does it. Its rules may not know `epoll_pwait2` either, and say so in one way or another. */

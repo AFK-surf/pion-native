@@ -42,7 +42,7 @@ uniform sampler2D tables; // 256 x 3, for Y, U and V
 uniform vec3 placeX, placeY; // see placeOf
 uniform vec4 piece; // of the picture, its left, top, right and bottom
 uniform vec2 pixels; // of the picture that go into one of the result, at least 1
-uniform vec2 edge; // so many of the result it is large where its edges may lie between two of them; else 0
+uniform vec2 edge; // so many of the result it is large where its edges may lie between two of them; else 0; below that it has none
 uniform int kind;
 uniform bool tabled;
 uniform bool isBlurred; // what is beyond the picture is not black, but this small one
@@ -64,7 +64,7 @@ void main() {
   // How much of this pixel the picture has.
   bool isBeyond = any(lessThan(where, piece.xy - 1e-6)) || any(greaterThan(where, piece.zw + 1e-6));
   vec2 within = clamp(min(where - piece.xy, piece.zw - where) * edge + 0.5, 0.0, 1.0);
-  float much = edge.x > 0.0 ? within.x * within.y : isBeyond ? 0.0 : 1.0;
+  float much = edge.x > 0.0 ? within.x * within.y : edge.x < 0.0 || !isBeyond ? 1.0 : 0.0;
   vec3 rgb = vec3(0); // the bars
   if (much < 1.0 && isBlurred) rgb = float(${BEHIND.light}) * scaled(behind, vec2(dot(behindX, vec3(at, 1)), dot(behindY, vec3(at, 1))), vec2(1), SPLINE, vec4(0, 0, 1, 1));
   if (much > 0.0) rgb = mix(rgb, scaled(picture, where, pixels, kind, piece), much);
@@ -391,10 +391,11 @@ export class Painter {
     gl.uniform4f(at.piece, ...piece);
     const pixels = [Math.hypot(ax / size.width, bx / size.height) * picture.width, Math.hypot(ay / size.width, by / size.height) * picture.height];
     gl.uniform2f(at.pixels, Math.max(1, pixels[0]), Math.max(1, pixels[1]));
-    // On whole pixels it would move in steps.
-    gl.uniform2f(at.edge, ...(view === null || pixels[0] === 0 ? [0, 0] : [picture.width / pixels[0], picture.height / pixels[1]]));
+    // On whole pixels it would move in steps. A picture in the picture has its edges where it is laid on.
+    const each = Math.sqrt(pixels[0] * pixels[1]);
+    gl.uniform2f(at.edge, ...(edit.way ? [-1, -1] : view === null || pixels[0] === 0 ? [0, 0] : [picture.width / pixels[0], picture.height / pixels[1]]));
     gl.uniform1i(at.kind, !fine ? TENT : view === null ? BICUBIC : CUBIC);
-    if (view !== null) gl.uniform2f(at.cubic, ...cubicOf(view, Math.sqrt(pixels[0] * pixels[1]) / view.width));
+    if (view !== null) gl.uniform2f(at.cubic, ...(edit.way ? cubicOf({ width: Math.min(1, each) }, 1) : cubicOf(view, each / view.width)));
     gl.uniform1i(at.isBlurred, behind !== null);
     if (behind !== null) {
       const { place } = behind;
@@ -408,7 +409,14 @@ export class Painter {
     gl.uniform1i(at.american, primaries === 6);
     gl.uniform1i(at.wide, stream.wide !== undefined);
     if (stream.wide) gl.uniformMatrix3fv(at.to709, false, TO_709[stream.wide.primaries]);
+    if (edit.way) { // nobody sees more of it, and it may be small in there
+      const [left, right] = [Math.floor(view.x) - 1, Math.ceil(view.x + view.width) + 1];
+      const [top, bottom] = [Math.floor(view.y) - 1, Math.ceil(view.y + view.height) + 1];
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(left, size.height - bottom, right - left, bottom - top);
+    }
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.disable(gl.SCISSOR_TEST);
     let bitmap = null;
     try {
       bitmap = canvas.transferToImageBitmap();

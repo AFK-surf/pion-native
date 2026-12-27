@@ -17,13 +17,14 @@ import {
 import { coverContains, coverGrid, coverRect, coverStrength } from './cover.js';
 import { MEMORY_LIMIT, reserve, sweepPrivate } from './files.js';
 import { heard } from './mix.js';
+import { motionAt, motionDurs, wholeBox } from './motion.js';
 import { Playback } from './playback.js';
 import { mayBreakOff } from './whole.js';
 import { viewAt } from './zoom.js';
 
-// Which piece of the frame is seen when, and what is covered, for a page that shows where a zoom or a cover is: with these very
-// numbers the pictures are made.
-export { coverContains, coverGrid, coverRect, coverStrength, viewAt };
+// Which piece of the frame is seen when, what is covered, and where something lies that comes, goes or moves, for a page that
+// shows that too: with these very numbers the pictures are made.
+export { coverContains, coverGrid, coverRect, coverStrength, motionAt, motionDurs, viewAt, wholeBox };
 
 const MAX_SAMPLES_US = 600e6; // 38 MB of samples
 

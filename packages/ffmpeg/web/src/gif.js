@@ -1,7 +1,7 @@
 // A GIF of an edited video. All its pictures share 256 colours, which FFmpeg looks for in all of them (`palettegen`)
 // before it writes the first (`paletteuse`), so the video is gone through twice; only one picture is held at a time.
 
-import { lengthUs, withPicture } from './edit.js';
+import { framesUntil, lengthUs, withPicture } from './edit.js';
 import { abortOf, breathe, layOver, madeBy, openExport, pumpOf, runExport, sidesOf } from './transcode.js';
 
 const SHARE = 0.45; // of the whole time, what the first round takes
@@ -41,7 +41,7 @@ export async function makeGif(ff, { output, edit, size, overlays = [], signal, o
     const pump = pumpOf(ff, job, { inputs: from.inputs, parts, size, signal, move });
     const sides = sidesOf(ff, pump, { ...from, edit, size, signal });
     try {
-      await layOver(job, overlays, size, signal);
+      await layOver(job, overlays, { size, end: framesUntil(size, total) }, signal);
       sides?.begin(job);
       await runExport(pump, {
         tick: () => {

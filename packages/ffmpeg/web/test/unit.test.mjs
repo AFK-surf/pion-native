@@ -17,9 +17,10 @@ import { dirtyIntervalsOf, patchExport, planPatch } from '../src/patch.js';
 import { COPY, CUT, FfmpegError, STEP } from '../src/ffmpeg.js';
 import { StallWatch } from '../src/stall.js';
 import { copyPictures, transcode } from '../src/transcode.js';
-import { BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, coversAt, cubicOf, editedSize, entersOf, fadedTo, flipped, frameStartUs, framesUntil, gifSize, isSeen, jobParts, jobViews, joinOf, LOOKS, overAt, overBox, overlayBox, oversOf, paintFor, picturesStay, placeBehind, placeOf, shapeFilters, shownAt, soundFilters, turned, uprightSize, videoFilters, viewsOf, withPicture } from '../src/edit.js';
+import { BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, coversAt, cubicOf, editedSize, entersOf, fadedTo, flipped, frameStartUs, framesUntil, gifSize, isSeen, jobParts, jobViews, joinOf, LOOKS, overAt, overBox, overlayBox, overlayLayout, oversOf, paintFor, picturesStay, placeBehind, placeOf, shapeFilters, shownAt, soundFilters, turned, uprightSize, videoFilters, viewsOf, withPicture } from '../src/edit.js';
 import { openOutput } from '../src/files.js';
 import { Duck, DUCK_WARMUP_SPANS_US, heard, Mix, mixFor } from '../src/mix.js';
+import { boxAround, easePopEnter, isMoving, motionAt, motionDurs, poseAt, restOf } from '../src/motion.js';
 import { biquadCoeffs, LOUDNESS_RATE, LoudnessMeter } from '../src/loudness.js';
 import { Pace } from '../src/pace.js';
 import { Playback } from '../src/playback.js';
@@ -98,6 +99,130 @@ test('an image beside the picture or behind the end of the video is not seen', (
   const seen = (overlay) => isSeen(completeOverlay({ width: 0.1, height: 0.1, ...overlay }, 0), edit, { width: 1280, height: 720 });
   for (const overlay of [{}, { x: -0.09 }, { y: -0.09 }, { x: 0.99 }, { y: 0.99 }, { fromUs: 2 * S - 1 }, { untilUs: 1 }]) assert.ok(seen(overlay), JSON.stringify(overlay));
   for (const overlay of [{ x: 3 }, { x: -0.1 }, { x: 1 }, { y: 1 }, { y: -0.1 }, { fromUs: 2 * S }, { fromUs: 5 * S, untilUs: 6 * S }]) assert.ok(!seen(overlay), JSON.stringify(overlay));
+  // Or it is only while it comes, goes or moves: from below, larger than it is for a moment, or at the other place.
+  const [slide, pop, move] = [{ kind: 'slide' }, { kind: 'pop' }, { x: 0.5, y: 0.5, width: 0.1, height: 0.1 }];
+  for (const overlay of [{ y: -0.12, enter: slide }, { y: -0.12, leave: slide }, { x: 1.001, enter: pop }, { x: 1, move }, { x: 0.5, y: 0.5, move: { ...move, x: 3 } }]) assert.ok(seen(overlay), JSON.stringify(overlay));
+  for (const overlay of [{ y: -0.17, enter: slide }, { y: 1, enter: slide }, { x: 1.002, enter: pop }, { x: 1.001, leave: pop }, { x: 1, move: { ...move, x: 3 } }]) assert.ok(!seen(overlay), JSON.stringify(overlay));
+});
+
+/** `n` images that come, go and move in all ways that there are, the same with every run; some are there for hardly any time. `isInside`: no place reaches beyond the frame. */
+function* motions(n, isInside = false) {
+  let state = 1;
+  const next = () => (state = (state * 48271) % 2147483647) / 2147483647;
+  const edge = () => (next() < 0.3 ? null : { kind: ['fade', 'slide', 'pop'][Math.floor(3 * next())], durUs: Math.round(9e5 * next()) });
+  const box = () => {
+    if (!isInside) return { x: 1.4 * next() - 0.4, y: 1.4 * next() - 0.4, width: 0.02 + 1.3 * next(), height: 0.02 + 1.3 * next() };
+    const [width, height] = [0.01 + 0.99 * next(), 0.01 + 0.99 * next()];
+    return { x: (1 - width) * next(), y: (1 - height) * next(), width, height };
+  };
+  for (let i = 0; i < n; i++) {
+    const fromUs = Math.round(5 * S * next());
+    const untilUs = fromUs + 1 + Math.round((next() < 0.4 ? 0.8 : 8) * S * next());
+    const move = next() < 0.5 ? null : { ...box(), easeUs: Math.round(S * next()), go: next() < 0.8, back: next() < 0.8 };
+    yield { item: completeOverlay({ ...box(), fromUs, untilUs, enter: edge(), leave: edge(), move }, i), next };
+  }
+}
+const isNear = (a, b, most, what) => {
+  for (const key of ['x', 'y', 'width', 'height', 'opacity']) assert.ok(Math.abs(a[key] - b[key]) <= most, `${key} is ${a[key]} and ${b[key]}: ${what()}`);
+};
+
+test('a way to come, go or move that cannot be is refused, and what it leaves out is filled in', () => {
+  const place = { x: 0.1, y: 0.2, width: 0.3, height: 0.4 };
+  const motion = (more) => {
+    const { enter, leave, move } = completeOverlay({ untilUs: 9 * S, ...more }, 2);
+    return { enter, leave, move };
+  };
+  assert.deepEqual(motion({}), { enter: null, leave: null, move: null });
+  assert.deepEqual(motion({ enter: null, leave: { kind: 'none' }, move: null }), motion({}));
+  assert.deepEqual(motion({ enter: { kind: 'pop' }, leave: { kind: 'fade' }, move: place }), {
+    enter: { kind: 'pop', durUs: 350_000 }, leave: { kind: 'fade', durUs: 245_000 }, move: { ...place, easeUs: 600_000, go: true, back: true },
+  });
+  assert.deepEqual(motion({ enter: { kind: 'slide', durUs: 1e5 + 0.4 }, leave: { kind: 'slide' } }).leave, { kind: 'slide', durUs: 70_000 }); // faster than it came
+  const bad = [
+    { enter: 'fade' }, { enter: {} }, { enter: { kind: 'type' } }, { leave: { kind: 'spin' } }, { enter: { kind: 'fade', durUs: -1 } }, { leave: { kind: 'pop', durUs: NaN } }, { enter: { kind: 'pop', ease: 1 } },
+    { move: true }, { move: {} }, { move: { ...place, width: 0 } }, { move: { ...place, x: '0' } }, { move: { ...place, easeUs: -1 } }, { move: { ...place, go: 1 } }, { move: { ...place, scale: 2 } },
+  ];
+  for (const one of bad) assert.throws(() => motion(one), { name: 'RangeError', message: /^edit\.overlays\[2\]\.(enter|leave|move) is not possible$/ }, JSON.stringify(one));
+});
+
+test('what comes, goes and moves never jumps, and rests to the digit in the box that is given', () => {
+  const size = { width: 1920, height: 1080 };
+  let rests = 0;
+  for (const { item, next } of motions(3000)) {
+    const [what, durs, rest] = [() => JSON.stringify(item), motionDurs(item), restOf(item)];
+    const { enterUs, leaveUs, easeUs } = durs;
+    const turns = [item.fromUs + enterUs, item.fromUs + enterUs + easeUs, item.untilUs - leaveUs - easeUs, item.untilUs - leaveUs, item.untilUs - 1, item.fromUs + durs.dur * next()];
+    const least = Math.min(...[item.enter && enterUs, item.leave && leaveUs, item.move && easeUs].filter((us) => us !== null)); // (none: Infinity)
+    for (const us of least > 1000 ? turns.map(Math.round) : []) {
+      if (us > item.fromUs && us < item.untilUs) isNear(motionAt(item, us - 1, size), motionAt(item, us, size), 2e4 / least, what);
+    }
+    const [from, until] = [Math.ceil(rest.fromUs), Math.ceil(rest.untilUs)];
+    const { left, top, width, height } = overlayBox(item.move ?? item, size);
+    for (const us of from < until ? [from, until - 1, Math.floor(from + (until - from) * next())] : []) {
+      assert.deepEqual(motionAt(item, us, size), { visible: true, x: left, y: top, width, height, scale: 1, opacity: 1, reveal: 1 }, what());
+      rests++;
+    }
+  }
+  assert.ok(rests > 6000, `${rests}`);
+  assert.deepEqual([easePopEnter(0), easePopEnter(1)].map((x) => Math.round(1e9 * x) / 1e9), [0.6, 1]);
+  const most = Math.max(...Array.from({ length: 1001 }, (_, i) => easePopEnter(i / 1000)));
+  assert.ok(most > 1.03 && most < 1.034, `${most}`);
+});
+
+test('something that is cut in two while it rests is at every time just where it was before', () => {
+  const size = { width: 1280, height: 720 };
+  let cuts = 0;
+  for (const { item, next } of motions(4000)) {
+    const [{ enterUs, leaveUs, easeUs }, rest] = [motionDurs(item), restOf(item)];
+    // (as an edit has them, which would round them in the halves)
+    assert.ok([enterUs, leaveUs, easeUs].every((us) => us >= 0 && Number.isInteger(us)), JSON.stringify({ item, enterUs, leaveUs, easeUs }));
+    const cutUs = Math.round(rest.fromUs + (rest.untilUs - rest.fromUs) * next());
+    if (cutUs < rest.fromUs || cutUs > rest.untilUs || cutUs <= item.fromUs || cutUs >= item.untilUs) continue;
+    cuts++;
+    const [enter, leave, move] = [item.enter && { ...item.enter, durUs: enterUs }, item.leave && { ...item.leave, durUs: leaveUs }, item.move && { ...item.move, easeUs }];
+    const halves = [{ ...item, untilUs: cutUs, enter, leave: null, move: move && { ...move, back: false } }, { ...item, fromUs: cutUs, enter: null, leave, move: move && { ...move, go: false } }];
+    for (let k = 0; k < 20; k++) {
+      const us = item.fromUs + Math.floor((item.untilUs - item.fromUs) * next());
+      assert.deepEqual(motionAt(halves[us < cutUs ? 0 : 1], us, size), motionAt(item, us, size), JSON.stringify({ item, cutUs, us }));
+    }
+  }
+  assert.ok(cuts > 2000, `${cuts}`);
+});
+
+test('an image that keeps its place is drawn as far as it is seen, and one that moves once and whole, as large as it ever rests', () => {
+  const size = { width: 1280, height: 720, fpsNum: 30, fpsDen: 1 };
+  const of = (overlay, first = 0, end = 300) => overlayLayout(completeOverlay({ x: 0.9, y: -0.1, width: 0.2, height: 0.3, fromUs: S, untilUs: 3 * S, ...overlay }, 0), size, first, end);
+  const image = { left: 0, top: -72, width: 256, height: 216 };
+  assert.deepEqual(of({}), { width: 128, height: 144, image, poses: [0, 1, 1152, 0, 128, 144] });
+  const fades = of({ enter: { kind: 'fade', durUs: 100_000 }, leave: { kind: 'fade', durUs: 0 } });
+  assert.deepEqual({ ...fades, poses: null }, { width: 128, height: 144, image, poses: null });
+  assert.deepEqual([fades.poses.length, fades.poses.slice(0, 6), fades.poses.slice(-6)], [4 * 6, [0, 0, 1152, 0, 128, 144], [33, 1, 1152, 0, 128, 144]]);
+  const moves = of({ move: { x: 0.1, y: 0.1, width: 0.1, height: 0.5, easeUs: 100_000 } });
+  assert.deepEqual({ ...moves, poses: null }, { width: 256, height: 360, image: { left: 0, top: 0, width: 256, height: 360 }, poses: null });
+  assert.deepEqual([moves.poses.slice(2, 6), moves.poses.slice(4 * 6 - 5, 4 * 6)], [[1152, -72, 256, 216], [1, 128, 72, 128, 360]]);
+  const large = of({ width: 90, height: 60, enter: { kind: 'pop' } }); // no canvas may be as large as that
+  assert.ok(large.width <= 8192 && large.width * large.height <= 2 ** 24 && Math.abs(large.width / large.height - (90 * 1280) / (60 * 720)) < 0.01, `${large.width} x ${large.height}`);
+
+  // Whichever frames are asked for: each has the pose of its time, those in which it rests share one, and it is seen where it is.
+  for (const { item, next } of motions(2000)) {
+    const [first, end] = [0, 1 + next()].map((from) => Math.floor(150 * from + 60 * next()));
+    const { poses, width, height } = overlayLayout(item, size, first, end);
+    const frames = Array.from({ length: end - first }, (_, i) => first + i).filter((number) => frameStartUs(size, number) >= item.fromUs && frameStartUs(size, number) < item.untilUs);
+    const [box, other, what] = [overlayBox(item, size), item.move && overlayBox(item.move, size), () => JSON.stringify({ item, first, end })];
+    if (frames.length === 0 && (item.enter ?? item.leave ?? item.move) !== null) assert.equal(poses.length, 0, what());
+    const around = boxAround(item, box, other, size.height);
+    let at = 0;
+    for (const number of poses.length > 0 ? frames : []) {
+      while (at + 6 < poses.length && poses[at + 6] <= number) at += 6;
+      const [, opacity, x, y, w, h] = poses.slice(at, at + 6);
+      const pose = poseAt(item, frameStartUs(size, number), box, other, size.height);
+      assert.equal(opacity, pose.opacity, what());
+      if (isMoving(item)) {
+        assert.deepEqual([x, y, w, h], [pose.x, pose.y, pose.width, pose.height], what());
+        assert.ok(x > around.left - 1e-6 && y > around.top - 1e-6 && x + w < around.left + around.width + 1e-6 && y + h < around.top + around.height + 1e-6, what());
+      } else assert.deepEqual([w, h], [width, height], what());
+    }
+  }
 });
 
 test('a picture that would be too large with square pixels keeps its shape', () => {
@@ -2818,7 +2943,9 @@ test('a picture in the picture that cannot be is refused, and what it leaves out
     ...[{ x: -0.1 }, { x: 0.7 }, { width: 0 }, { width: NaN }, { height: 1 }, { y: '0' }, { z: 1 }].map((off) => [[{ ...PIECE, box: { ...box, ...off } }], 'over[0].box']),
     ...[-0.1, 0.51, NaN, '0'].map((radius) => [[{ ...PIECE, radius }], 'over[0].radius']), ...[-0.1, 1.1, NaN, true].map((opacity) => [[{ ...PIECE, opacity }], 'over[0].opacity']),
     [[{ ...PIECE, speed: 0 }], 'over[0].speed'], [[{ ...PIECE, file: 1 }], 'over[0].file'], [[{ ...PIECE, zoom: 99 }], 'over[0].zoom'], [[{ ...PIECE, look: 'toString' }], 'over[0].look'],
-    [[{ ...PIECE, fadeInUs: 1 }], 'over[0].fadeInUs'], [[{ ...PIECE, enter: null }], 'over[0].enter'], [[{ ...PIECE, fit: 'whole' }], 'over[0].fit'],
+    [[{ ...PIECE, fadeInUs: 1 }], 'over[0].fadeInUs'], [[{ ...PIECE, fit: 'whole' }], 'over[0].fit'],
+    ...['fade', {}, { kind: 'type' }, { kind: 'dissolve', lengthUs: 1 }, { kind: 'pop', durUs: -1 }].flatMap((edge) => ['enter', 'leave'].map((at) => [[{ ...PIECE, [at]: edge }], `over[0].${at}`])),
+    ...[true, {}, { ...box, x: 0.7 }, { ...box, height: 0 }, { ...box, easeUs: NaN }, { ...box, back: 'no' }].map((move) => [[{ ...PIECE, move }], 'over[0].move']),
     [[PIECE, { ...PIECE, atUs: 1.9 * S }], 'over'], [[{ ...PIECE, speed: 0.5 }, { ...PIECE, atUs: 2.5 * S }], 'over'],
   ]) assert.throws(() => lying(over), { name: 'RangeError', message: `edit.${name} is not possible` }, JSON.stringify(over));
   assert.equal(lying([]).over, null);
@@ -2826,6 +2953,9 @@ test('a picture in the picture that cannot be is refused, and what it leaves out
   const [first, second] = lying([{ ...PIECE, atUs: 2 * S, endUs: 99 * S }, PIECE], { zoom: 2, look: 'warm' }).over;
   assert.deepEqual([first.atUs, second.atUs, second.endUs], [S, 2 * S, 10 * S]); // in their order, and no longer than the file
   assert.deepEqual([first.zoom, first.look, first.radius, first.opacity, first.speed], [1, 'none', 0, 1, 1]);
+  assert.deepEqual([first.enter, first.leave, first.move], [null, null, null]);
+  assert.deepEqual(lying([{ ...PIECE, enter: null, leave: { kind: 'none' }, move: null }]), lying([PIECE]));
+  assert.deepEqual(lying([{ ...PIECE, enter: { kind: 'pop', durUs: 1e5 }, move: box }]).over[0].move, { ...box, easeUs: 600_000, go: true, back: true });
   const joined = (file) => complete({ canvas: { width: 320, height: 180, fps: 25 }, parts: [{ file: 1, startUs: 0, endUs: S }], over: [{ ...PIECE, file }] }, { 1: 2 * S, 7: 0.5 * S });
   assert.deepEqual([joined(7).over[0].file, joined(7).over[0].endUs], [7, 0.5 * S]);
   for (const file of [2, undefined, '7']) assert.throws(() => joined(file), { name: 'RangeError', message: 'edit.over[0].file is not possible' });
@@ -2859,6 +2989,62 @@ test('a picture in the picture lies on the frames that begin while it is there, 
   assert.deepEqual([25, 49].map((n) => Math.floor((overAt(edit, size, n).shown.us - 4 * S) / 40_000)), [0, 24]);
   assert.deepEqual(overAt(edit, size, 30).how, { box: { left: 160, top: 18, width: 128, height: 72 }, radius: 36, opacity: 0.5 });
   assert.equal(picturesStay({ width: 320, height: 180 }, lying([PIECE])), false);
+});
+
+test('one that comes, goes or moves is made in frames of one size, and lies in them where it is', () => {
+  const size = { width: 1280, height: 720, fpsNum: 30, fpsDen: 1 };
+  const picture = { width: 1920, height: 1080 };
+  const stream = { ...picture, sarNum: 1, sarDen: 1, rotation: 0 };
+  const near = (a, b, what) => assert.ok(Math.abs(a - b) < 1e-9, `${a} and ${b}: ${what()}`);
+  let moved = 0;
+  for (const { item, next } of motions(1500, true)) {
+    const { x, y, width, height, fromUs, untilUs, ...motion } = item;
+    const over = { startUs: 0, endUs: untilUs - fromUs, atUs: fromUs, box: { x, y, width, height }, radius: 0.5 * next(), tilt: next() < 0.5 ? 0 : 40 * next() - 20, ...motion };
+    const [stretch] = oversOf(complete({ over: [over] }, 20 * S), size);
+    if (stretch === undefined) continue; // no frame begins while it is there
+    const { first, end, how, edit, size: made } = stretch;
+    const [what, part, seen] = [() => JSON.stringify(over), edit.parts[0], viewsOf(edit, made)];
+    const [box, other] = [overBox(over.box, size), over.move && overBox(over.move, size)];
+    const views = jobViews(edit, made, first, end, stream);
+    if (!isMoving(over)) assert.deepEqual([views, seen(first)], [[], null], what());
+    else assert.deepEqual([views[0].first, ...views.map(({ end }) => end)], [...views.map(({ first }) => first), end - first + 1], what()); // from the first one on without a gap
+    for (const number of new Set([first, end - 1, ...Array.from({ length: 5 }, () => first + Math.floor((end - first) * next()))])) {
+      const pose = poseAt(item, Math.max(fromUs, Math.min(untilUs - 1, frameStartUs(size, number))), box, other, size.height);
+      const lies = how(number);
+      assert.equal(lies.opacity, pose.opacity, what());
+      if (!isMoving(over)) {
+        assert.deepEqual({ ...lies, radius: 0 }, { box, radius: 0, opacity: pose.opacity }, what());
+        continue;
+      }
+      moved++;
+      const { box: { left, top, ...patch }, place } = lies;
+      assert.deepEqual([patch, seen(number)], [{ width: made.width, height: made.height }, place], what());
+      assert.ok([left, top, patch.width, patch.height].every((n) => n >= 0 && n % 2 === 0) && left + patch.width <= size.width && top + patch.height <= size.height, what());
+      for (const [a, b] of [[left + place.x, pose.x], [top + place.y, pose.y], [place.width, pose.width], [place.height, pose.height], [lies.radius, over.radius * Math.min(pose.width, pose.height)]]) near(a, b, what);
+      // Whatever is seen of it lies in those frames.
+      assert.ok(Math.max(0, pose.x) >= left && Math.max(0, pose.y) >= top && Math.min(size.width, pose.x + pose.width) <= left + patch.width && Math.min(size.height, pose.y + pose.height) <= top + patch.height, what());
+
+      // The card and FFmpeg take it from the same place in the film, whose middle is its own, and as much of it as fills it.
+      const { ax, bx, cx, ay, by, cy } = placeOf(stream, edit, part, made, picture, place);
+      const [mx, my] = [(place.x + place.width / 2) / patch.width, (place.y + place.height / 2) / patch.height];
+      near(ax * mx + bx * my + cx, 0.5, what);
+      near(ay * mx + by * my + cy, 0.5, what);
+      const each = Math.hypot(ax * picture.width, ay * picture.height) / patch.width;
+      near(Math.hypot(bx * picture.width, by * picture.height) / patch.height, each, what);
+      const [cos, sin] = [Math.cos, Math.sin].map((f) => Math.abs(f((over.tilt * Math.PI) / 180)));
+      if (over.tilt === 0) near(each, Math.min(picture.width / place.width, picture.height / place.height), what);
+      else assert.ok(each * (place.width * cos + place.height * sin) <= picture.width + 1e-6 && each * (place.width * sin + place.height * cos) <= picture.height + 1e-6, what());
+      const view = views.find((one) => number - first >= one.first && number - first < one.end);
+      const whole = shapeFilters(stream, edit, part, made, 'bicubic', place).match(/w=(\d+):h=(\d+)/).slice(1).map(Number);
+      near((view.width * picture.width) / whole[0], each, what);
+      near((view.height * picture.height) / whole[1], each, what);
+      const [px, py] = [(whole[0] - patch.width) / 2 + place.x + place.width / 2 - whole[0] / 2, (whole[1] - patch.height) / 2 + place.y + place.height / 2 - whole[1] / 2];
+      const [c, s] = [Math.cos, Math.sin].map((f) => f((over.tilt * Math.PI) / 180));
+      near(view.x + ((whole[0] / 2 + c * px + s * py) / whole[0]) * view.width, 0.5, what);
+      near(view.y + ((whole[1] / 2 + c * py - s * px) / whole[1]) * view.height, 0.5, what);
+    }
+  }
+  assert.ok(moved > 4000, `${moved}`);
 });
 
 test('both READMEs show the example as it is, and the version that package.json names', () => {

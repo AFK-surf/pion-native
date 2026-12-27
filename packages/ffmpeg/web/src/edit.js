@@ -1,6 +1,7 @@
 // An edit, and what it means: the FFmpeg filters that make it, the size and length of the result.
 
 import { cellsOf, completeCovers, holds, paintOf } from './cover.js';
+import { boxAround, completeMotion, isMoving, poseAt, restOf, sizeAtLeast, sizeAtMost, wholeBox } from './motion.js';
 import { completeZooms, isNearer, meet, pieceOf, viewAt } from './zoom.js';
 
 export { viewAt };
@@ -23,7 +24,8 @@ const ALL_SEEN = { x: 0, y: 0, width: 1 };
  * `over` are pictures in the picture, one after the other: `{ file, startUs, endUs, speed, atUs, box, radius, opacity }`. From
  * `atUs` of the edited video on that piece of a file lies on `box` of the result, `{ x, y, width, height }` in shares of it, whose
  * shape it is cut to around its middle; `radius` of its corners is in shares of the shorter side of the box. It may hold any
- * of PART_SETTINGS too; one that it leaves out changes nothing, whatever the edit has.
+ * of PART_SETTINGS too; one that it leaves out changes nothing, whatever the edit has. How it comes and goes say `enter` and
+ * `leave`, `{ kind, durUs }`, and to which other box it moves meanwhile `move`, `{ x, y, width, height, easeUs, go, back }`: see motion.js.
  * `zooms` are where the frame is seen from nearer by, one after the other: `{ fromUs, untilUs, x, y, width, easeUs }`. From `fromUs`
  * until `untilUs` of the edited video only that piece of it is seen, as large as all of it, which begins at `x` and `y` and is
  * `width` wide, and `width` high, in shares of the frame, 0.25..1. It takes `easeUs` (0.6 s) to get there and as long to get back,
@@ -75,7 +77,7 @@ export const LOOKS = {
 export const PART_SETTINGS = ['look', 'brightness', 'contrast', 'saturation', 'warmth', 'volume', 'zoom', 'center', 'tilt'];
 const PART_FIELDS = ['startUs', 'endUs', 'speed', 'keepPitch', 'file', 'fit', 'fadeInUs', 'fadeOutUs', 'enter', ...PART_SETTINGS];
 
-const OVER_FIELDS = ['startUs', 'endUs', 'speed', 'file', 'atUs', 'box', 'radius', 'opacity', ...PART_SETTINGS];
+const OVER_FIELDS = ['startUs', 'endUs', 'speed', 'file', 'atUs', 'box', 'radius', 'opacity', 'enter', 'leave', 'move', ...PART_SETTINGS];
 const FITS = ['fill', 'whole', 'blur'];
 export const ENTERS = ['dissolve', 'black', 'white', 'push', 'wipe'];
 export const FROM = ['right', 'left', 'top', 'bottom'];
@@ -167,11 +169,12 @@ export function complete(edit, durationUs) {
       if (!isIn(atUs, 0, Number.MAX_SAFE_INTEGER)) bad(`${where}.atUs`);
       // What was reckoned may be off by the last digit.
       const isInside = (from, length) => isIn(from, 0, 1) && isIn(length, 0, 1) && length > 0 && from + length <= 1 + 1e-6;
-      if (!isInside(x, width) || !isInside(y, height) || Object.keys(others).length > 0) bad(`${where}.box`);
+      const isPlace = (place) => isInside(place.x, place.width) && isInside(place.y, place.height);
+      if (!isPlace({ x, y, width, height }) || Object.keys(others).length > 0) bad(`${where}.box`);
       if (!isIn(radius, 0, 0.5)) bad(`${where}.radius`);
       if (!isIn(opacity, 0, 1)) bad(`${where}.opacity`);
       if (partLengthUs(over) < 1) bad(where);
-      return over;
+      return { ...over, ...completeMotion(given, (what) => bad(`${where}.${what}`), isPlace) };
     }).sort((a, b) => a.atUs - b.atUs);
     out.over.forEach((over, i) => {
       if (i > 0 && over.atUs < out.over[i - 1].atUs + partLengthUs(out.over[i - 1])) bad('over');
@@ -438,13 +441,45 @@ export function withPicture(size, edit) {
   return framesUntil(size, us) > 0 ? size : { ...size, fpsNum: 1e6, fpsDen: us + 2 * LATER_US };
 }
 
+/** The frames of a result with the rate of `size` that begin at one time or later and before another one, `{ first, end }`. */
+export function framesOn(size, { fromUs, untilUs }) {
+  const firstFrom = (us) => {
+    let number = Math.max(0, framesUntil(size, us));
+    while (number > 0 && frameStartUs(size, number - 1) >= us) number--;
+    while (frameStartUs(size, number) < us) number++;
+    return number;
+  };
+  return { first: firstFrom(fromUs), end: firstFrom(untilUs) };
+}
+
+/** When `item` (see `poseAt`) is asked where it is in frame `number`: as that begins, or the first or last moment that it is there. */
+const askedAt = (item, size, number) => Math.max(item.fromUs, Math.min(item.untilUs - 1, frameStartUs(size, number)));
+
+/**
+ * The frames from `first` to `end` as what has a motion takes them, `[{ first, end, us }]`: each by itself while `item` comes, goes
+ * or is on its way, and all those at once in which it rests. `us`: when it is asked where it is then.
+ */
+function posesIn(item, size, first, end) {
+  const rest = framesOn(size, restOf(item));
+  const out = [];
+  for (let number = first; number < end; number = out.at(-1).end) {
+    const isResting = number >= rest.first && number < rest.end;
+    out.push({ first: number, end: isResting ? Math.min(end, rest.end) : number + 1, us: askedAt(item, size, number) });
+  }
+  return out;
+}
+
 /** Each zoom of `edit` in frames of a result with the rate of `size`, `{ first, end }`: those that a part with its times would have. */
 const zoomFrames = ({ zooms }, size) => zooms.map((zoom, i) => (
   { first: framesUntil(size, zoom.fromUs), end: framesUntil(size, meet(zoom, zooms[i + 1]) ? zooms[i + 1].fromUs : zoom.untilUs) }));
 
-/** `viewsOf(edit, size)(number)`: what is seen of frame `number` of the edited video, a piece as `viewAt` gives it, or null for all of it. */
+/**
+ * `viewsOf(edit, size)(number)`: what is seen of frame `number` of the edited video, a piece as `viewAt` gives it, or null for all of
+ * it. Of an edit that makes a picture in the picture on its way (see `wayOf`): where that lies in its own frame then, in pixels.
+ */
 export function viewsOf(edit, size) {
-  const { zooms } = edit;
+  const { zooms, way } = edit;
+  if (way) return (number) => placedAt(way, askedAt(way.item, size, number)).place;
   if (zooms === null) return () => null;
   const frames = zoomFrames(edit, size);
   return (number) => {
@@ -462,13 +497,20 @@ export function viewsOf(edit, size) {
 }
 
 /** Whether what is seen of two frames is the same piece, or all of both. */
-export const isSameView = (a, b) => a === b || (a !== null && b !== null && a.x === b.x && a.y === b.y && a.width === b.width);
+export const isSameView = (a, b) => a === b || (a !== null && b !== null && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height);
 
 /**
  * The same as a job takes it, which counts its frames from `fromNumber` on: `{ first, end, x, y, width }` of each stretch of frames
  * of which only a piece is seen, and the same one. A zoom may go on for as long as it likes, the video ends where it ends.
+ * Of a picture in the picture on its way, of `stream`, all that `laidOn` gives: the last frame goes on once more, or what comes in the
+ * last half of it, and is rounded to the one behind it, would be made for nobody.
  */
-export function jobViews(edit, size, fromNumber = 0, untilNumber = framesUntil(size, lengthUs(edit)) + 1) {
+export function jobViews(edit, size, fromNumber = 0, untilNumber = framesUntil(size, lengthUs(edit)) + 1, stream = null) {
+  if (edit.way) {
+    const poses = posesIn(edit.way.item, size, fromNumber, untilNumber);
+    return poses.map(({ first, end, us }, i) => (
+      { first: first - fromNumber, end: end - fromNumber + Number(i === poses.length - 1), ...laidOn(stream, edit, edit.parts[0], size, placedAt(edit.way, us).place) }));
+  }
   if (edit.zooms === null) return [];
   const viewOf = viewsOf(edit, size);
   const out = [];
@@ -617,19 +659,62 @@ export function overBox({ x, y, width, height }, size) {
   return { left, top, width: w, height: h };
 }
 
-/** What makes the pictures of `over` as large as their `box`: an edit with that one part. */
-export const overEdit = (edit, over, box) => ({
+/** A picture in the picture as `poseAt` takes it. */
+const itemOf = (over) => ({ fromUs: over.atUs, untilUs: over.atUs + partLengthUs(over), enter: over.enter, leave: over.leave, move: over.move, opacity: over.opacity });
+
+/**
+ * How the pictures of `over` are made that comes, goes or moves in a result of `size`, else than by fading alone. Between two pixels
+ * nothing can be made as large as its box, nor may a job change the size of what it gives. So its frames are all as large as `patch`,
+ * a piece of the result around where it is that begins at an even column and row (see `placedAt`) and into which it fits at its
+ * largest, wherever it lies between them. How it comes and goes makes no difference to that, or the halves of one that is cut in two
+ * would not be made alike. `box` and `other` are its places while it rests.
+ */
+function wayOf(over, size) {
+  const item = itemOf(over);
+  const [box, other] = [overBox(over.box, size), over.move && overBox(over.move, size)];
+  const most = sizeAtMost(box, other);
+  const patch = (side) => Math.min(size[side] - (size[side] % 2), 2 * Math.ceil(most[side] / 2) + 2);
+  return { item, box, other, within: { width: size.width, height: size.height }, patch: { width: patch('width'), height: patch('height') } };
+}
+
+/**
+ * Where what goes such a way is at `us`: `left` and `top` of its patch in the result, `place`, `{ x, y, width, height }`, in which it
+ * lies in there, and its `opacity`.
+ */
+function placedAt({ item, box, other, within, patch }, us) {
+  const { x, y, width, height, opacity } = poseAt(item, us, box, other, within.height);
+  const from = (at, side) => Math.max(0, Math.min(within[side] - (within[side] % 2) - patch[side], 2 * Math.floor(at / 2)));
+  const [left, top] = [from(x, 'width'), from(y, 'height')];
+  return { left, top, place: { x: x - left, y: y - top, width, height }, opacity };
+}
+
+/** What makes the pictures of `over` as large as their `box`, or on their `way`: an edit with that one part. */
+const overEdit = (edit, over, box, way) => ({
   ...NO_CHANGE,
   canvas: edit.canvas && { ...edit.canvas, width: box.width, height: box.height }, // all colours are the same then
   aspect: edit.canvas ? null : box.width / box.height,
-  parts: [{ ...over, keepPitch: true, fit: 'fill', fadeInUs: 0, fadeOutUs: 0, enter: null }],
+  parts: [{ ...over, keepPitch: true, fit: 'fill', fadeInUs: 0, fadeOutUs: 0, enter: null, leave: null, move: null }],
   covers: edit.covers, // they are the file's
+  ...(way === null ? {} : { way }),
 });
+
+/** `overHow(over, size, way)(number)`: how the pictures of `over` lie on frame `number`, see `oversOf`. */
+function overHow(over, size, way) {
+  const round = ({ width, height }) => over.radius * Math.min(width, height);
+  if (way === null) {
+    const [item, box] = [itemOf(over), overBox(over.box, size)];
+    return (number) => ({ box, radius: round(box), opacity: poseAt(item, askedAt(item, size, number), box, null, size.height).opacity });
+  }
+  return (number) => {
+    const { left, top, place, opacity } = placedAt(way, askedAt(way.item, size, number));
+    return { box: { left, top, ...way.patch }, place, radius: round(place), opacity };
+  };
+}
 
 /**
  * The pictures in the picture, in frames of a result of `size` from `fromNumber` on: `{ first, end, over, part, edit, size, how }`
- * of each, with a part that is as long, and the edit and the size that make its pictures. `how` they lie there: `{ box, radius,
- * opacity }`, in pixels.
+ * of each, with a part that is as long, and the edit and the size that make its pictures. `how(number)` they lie on a frame:
+ * `{ box, radius, opacity }`, in pixels, and for one on its way `place`, the part of `box` that it has there (see `placedAt`).
  */
 export function oversOf(edit, size, fromNumber = 0) {
   if (edit.over === null) return [];
@@ -638,14 +723,14 @@ export function oversOf(edit, size, fromNumber = 0) {
     const first = Math.max(fromNumber, framesUntil(size, over.atUs));
     const end = Math.min(last, framesUntil(size, over.atUs + partLengthUs(over)));
     if (first >= end) return [];
-    const box = overBox(over.box, size);
-    const own = overEdit(edit, over, box);
+    const way = isMoving(over) ? wayOf(over, size) : null;
+    const box = way?.patch ?? overBox(over.box, size);
+    const own = overEdit(edit, over, box, way);
     const [startUs, endUs] = [first, end].map((number) => Math.round(over.startUs + (frameStartUs(size, number) - over.atUs) * over.speed));
     // Rounded to frames, it may begin a little earlier or end later: there the first and the last picture stay.
     const { fromUs, untilUs } = picturesOf(over);
     const part = { ...own.parts[0], startUs, endUs: Math.max(startUs + 1, endUs), fromUs: Math.max(startUs, fromUs), untilUs: Math.min(untilUs, endUs) };
-    const how = { box, radius: over.radius * Math.min(box.width, box.height), opacity: over.opacity };
-    return [{ first, end, over, part, edit: own, size: { ...size, width: box.width, height: box.height }, how }];
+    return [{ first, end, over, part, edit: own, size: { ...size, width: box.width, height: box.height }, how: overHow(over, size, way) }];
   });
 }
 
@@ -654,7 +739,7 @@ export function overAt(edit, size, number) {
   const stretch = oversOf(edit, size, number).find(({ first }) => first === number);
   if (stretch === undefined) return null;
   const { over, edit: own, size: ownSize, how } = stretch;
-  return { edit: own, size: ownSize, how, shown: { number, part: own.parts[0], us: shownIn(over, over.atUs, size, number) } };
+  return { edit: own, size: ownSize, how: how(number), shown: { number, part: own.parts[0], us: shownIn(over, over.atUs, size, number) } };
 }
 
 /** Whether any frame of `edit` may be made of more than one picture. */
@@ -707,13 +792,14 @@ const n = (x) => String(Number(x.toFixed(6)));
  * The filters that the pictures of one part go through, each by itself: those that shape it and that of its
  * colours. `scaler`: FFmpeg's name of the way to another size, the one thing in which what plays may differ from
  * an export. `viewFilters`, where the edit has zooms, are those for the frames of which only a piece is seen: a job tells them
- * for each frame which one.
+ * for each frame which one. And so it does for all frames of a picture in the picture that is on its way.
  */
 function partVideoFilters(stream, edit, part, size, scaler) {
   const colours = colourFilter(part);
   const isJoined = edit.canvas !== null;
   const all = (view) => [shapeFilters(stream, edit, part, size, scaler, view), ...(isJoined || colours === null ? [] : [colours])].join(',');
-  return { videoFilters: all(null), ...(edit.zooms === null ? {} : { viewFilters: all(ALL_SEEN) }), ...(isJoined && colours !== null ? { colourFilters: colours } : {}) };
+  const seen = edit.way ? { x: 0, y: 0, width: size.width, height: size.height } : edit.zooms && ALL_SEEN;
+  return { videoFilters: all(edit.way ? seen : null), ...(seen === null ? {} : { viewFilters: all(seen) }), ...(isJoined && colours !== null ? { colourFilters: colours } : {}) };
 }
 
 // Joined pictures all become BT.709; the bridge changes them (see colour_video). FFmpeg's numbers of the primaries
@@ -786,18 +872,67 @@ const behindFilter = ({ columns, rows, x, y, w, h }, front, own, seen) => `behin
 const angleOf = (part) => n((part.tilt * Math.PI) / 180);
 
 /**
+ * What of the turned `picture` is where in the frame of a picture in the picture that lies on `place` of it: `x` and `y`, the point
+ * in the middle of the frame, and `each`, how many pixels go into one, around which all is tilted. It is cut to the shape
+ * that it has there. What is beyond `place` nobody sees.
+ */
+function takenFrom(stream, edit, part, { width, height }, place) {
+  const { picture, box, ...piece } = shownPiece(stream, { ...edit, aspect: place.width / place.height }, part);
+  const each = piece.width / place.width;
+  const [cos, sin] = [Math.cos, Math.sin].map((f) => f((part.tilt * Math.PI) / 180));
+  const [across, down] = [each * (width / 2 - place.x) - piece.width / 2, each * (height / 2 - place.y) - piece.height / 2];
+  return { picture, each, cos, sin, x: box.x + box.width / 2 + cos * across + sin * down, y: box.y + box.height / 2 + cos * down - sin * across };
+}
+
+/** The frame that is made of it before it is tilted: the part of that which `rotate` keeps is as large as `size`. */
+const beforeTilt = (part, { width, height }) => {
+  if (part.tilt === 0) return { width, height };
+  const [cos, sin] = [Math.cos, Math.sin].map((f) => Math.abs(f((part.tilt * Math.PI) / 180)));
+  return { width: 2 * Math.ceil((width * cos + height * sin) / 2) + 2, height: 2 * Math.ceil((width * sin + height * cos) / 2) + 2 };
+};
+
+/**
+ * The same for the bridge's own filter `view`: which piece of the turned picture all of the frame shows, `{ x, y, width, height }` in
+ * shares of it, which may reach beyond it, and `on`, the pixels of the frame that are needed.
+ */
+function laidOn(stream, edit, part, size, place) {
+  const { picture, each, x, y } = takenFrom(stream, edit, part, size, place);
+  const { width, height } = beforeTilt(part, size);
+  return {
+    x: (x - (each * width) / 2) / picture.width, y: (y - (each * height) / 2) / picture.height, width: (each * width) / picture.width, height: (each * height) / picture.height,
+    on: part.tilt === 0 ? place : { x: 0, y: 0, width, height },
+  };
+}
+
+/** What makes the frames of a picture in the picture that is on its way, in the places of FFmpeg's `crop` and `scale`. */
+function wayFilter(stream, edit, part, size, scaler, place) {
+  const least = sizeAtLeast(edit.way.item, edit.way.box, edit.way.other);
+  const { picture, each } = takenFrom(stream, edit, part, size, { x: 0, y: 0, ...least });
+  const { on, ...piece } = laidOn(stream, edit, part, size, place);
+  // The memory of the filter goes by how small the whole picture ever is.
+  const [across, down] = [picture.width, picture.height].map((side) => Math.max(2, 2 * Math.floor(side / each / 2)));
+  return `view=${optionsOf({
+    w: beforeTilt(part, size).width, h: beforeTilt(part, size).height, across, down, tent: Number(scaler === 'bilinear'),
+    fromx: piece.x, fromy: piece.y, fromw: piece.width, fromh: piece.height, onx: on.x, ony: on.y, onw: on.width, onh: on.height,
+  })}`;
+}
+
+/**
  * What makes a part's pictures as large as the result and shows the right piece of them, as 8-bit yuv420p. `view`: the piece of
- * that frame which alone is seen, as large as all of it (see `viewsOf`). It is made of the picture of the file, by the
- * bridge's own filter `view` (`pion_ffmpeg_web_view.h`): FFmpeg's cut and place by whole pixels, on which nothing moves evenly.
+ * that frame which alone is seen, as large as all of it, or where a picture in the picture is on its way (see `viewsOf`). Both are
+ * made of the picture of the file, by the bridge's own filter `view` (`pion_ffmpeg_web_view.h`): FFmpeg's cut and place by whole
+ * pixels, on which nothing moves evenly.
  */
 export function shapeFilters(stream, edit, part, size, scaler = 'bicubic', view = null) {
   const turn = [];
   if (turns[stream.rotation]) turn.push(turns[stream.rotation]);
   if (turns[edit.rotate * 90]) turn.push(turns[edit.rotate * 90]);
   if (edit.flip) turn.push('hflip');
-  const { picture, x, y, w, h, isBlack, isCut, scale, hasBars, inner, left, top, behind } = layoutOf(stream, edit, part, size);
   const joined = edit.canvas !== null;
   const toSdr = stream.hdr ? `scale=out_primaries=bt709:out_transfer=bt709${joined ? ':out_color_matrix=bt709' : ''}` : null;
+  const tilt = part.tilt === 0 ? [] : [`rotate=a=${angleOf(part)}:ow=${size.width}:oh=${size.height}`];
+  if (edit.way) return [...turn, wayFilter(stream, edit, part, size, scaler, view), 'scale=out_range=tv', ...(toSdr === null ? [] : [toSdr]), 'setsar=1', 'format=yuv420p', ...tilt].join(',');
+  const { picture, x, y, w, h, isBlack, isCut, scale, hasBars, inner, left, top, behind } = layoutOf(stream, edit, part, size);
   const seen = seenOptions(view, part, size);
   const isNear = view !== null && !isBlack;
   const f = [];
@@ -814,7 +949,6 @@ export function shapeFilters(stream, edit, part, size, scaler = 'bicubic', view 
   // By itself, since it takes less time once it is smaller.
   if (toSdr !== null) f.push(toSdr);
   f.push('setsar=1', 'format=yuv420p');
-  const tilt = part.tilt === 0 ? [] : [`rotate=a=${angleOf(part)}:ow=${size.width}:oh=${size.height}`];
   if (isBlack) f.push('lutyuv=y=16:u=128:v=128');
   if (hasBars && !isNear) f.push(`pad=${scale.width}:${scale.height}:${left}:${top}:black`);
   if (behind === null) return [...turn, ...f, ...tilt].join(',');
@@ -854,10 +988,15 @@ function seenIn(place, view) {
  * The same as numbers, for a picture that is drawn on the graphics card: where in the decoded picture of `width` x
  * `height` each point of the result is. `at(x, y)`, both 0..1 from the top left, are `[ax * x + bx * y + cx,
  * ay * x + by * y + cy]`, 0..1 as well, and black beyond `piece`, its left, top, right and bottom. It cuts at the whole
- * pixels at which the `crop` filter does.
+ * pixels at which the `crop` filter does, but for a picture in the picture that is on its way.
  */
 export function placeOf(stream, edit, part, size, { width, height }, view = null) {
   const quarters = quartersOf(stream, edit);
+  if (edit.way) {
+    const { picture, each, cos, sin, x, y } = takenFrom(stream, edit, part, size, view);
+    const [ax, bx, ay, by] = [[cos, size.width, picture.width], [sin, size.height, picture.width], [-sin, size.width, picture.height], [cos, size.height, picture.height]].map(([much, side, of]) => (much * side * each) / of);
+    return { ...unturned([ax, bx, x / picture.width - (ax + bx) / 2, ay, by, y / picture.height - (ay + by) / 2], edit, quarters), piece: [0, 0, 1, 1] };
+  }
   const [w, h] = quarters % 2 === 0 ? [width, height] : [height, width]; // as it is turned
   const shown = layoutOf(stream, edit, part, size);
   if (shown.isBlack) return { ax: 0, bx: 0, cx: -1, ay: 0, by: 0, cy: -1, piece: [0, 0, 1, 1] };
@@ -1019,9 +1158,9 @@ export const MAX_OVERLAYS = 10_000;
 
 /**
  * Number `i` of the images laid on the edited video, but for the image: where it lies, in shares of the picture (it may
- * reach beyond it), and from when until when. Throws as `complete` does.
+ * reach beyond it), from when until when, and how it comes, goes and moves (`completeMotion`). Throws as `complete` does.
  */
-export function completeOverlay(overlay, i) {
+export function completeOverlay({ enter, leave, move, ...overlay }, i) {
   const bad = (what) => {
     throw new RangeError(`edit.overlays[${i}]${what} is not possible`);
   };
@@ -1031,22 +1170,50 @@ export function completeOverlay(overlay, i) {
   for (const [key, value] of Object.entries(all)) if (!Number.isFinite(value) || Math.abs(value) > (key.endsWith('Us') ? Number.MAX_SAFE_INTEGER : 100)) bad(`.${key}`);
   for (const key of ['fromUs', 'untilUs']) all[key] = Math.round(all[key]);
   if (all.width <= 0 || all.height <= 0 || all.fromUs < 0 || all.untilUs <= all.fromUs) bad('');
-  return all;
+  return { ...all, ...completeMotion({ enter, leave, move }, (what) => bad(`.${what}`)) };
 }
 
-/**
- * The pixels of a picture of `size` that an overlay covers, `{ left, top, width, height }`: from its edges, each rounded to
- * a whole one. An image that has as many is laid on as it is.
- */
-export function overlayBox({ x, y, width, height }, size) {
-  const [left, top] = [Math.round(x * size.width), Math.round(y * size.height)];
-  return { left, top, width: Math.max(1, Math.round((x + width) * size.width) - left), height: Math.max(1, Math.round((y + height) * size.height) - top) };
-}
+/** The pixels of a picture of `size` that an overlay covers while it rests. An image that has as many is laid on as it is. */
+export const overlayBox = wholeBox;
+const otherBox = ({ move = null }, size) => move && wholeBox(move, size);
 
 /** Whether anything of an overlay is seen: it can lie beside the picture, or begin when the video is over. */
 export function isSeen(overlay, edit, size) {
-  const { left, top, width, height } = overlayBox(overlay, size);
+  const { left, top, width, height } = boxAround(overlay, overlayBox(overlay, size), otherBox(overlay, size), size.height);
   return overlay.fromUs < lengthUs(edit) && left < size.width && top < size.height && left + width > 0 && top + height > 0;
+}
+
+/** An image that moves is drawn with no more pixels than a phone lets a canvas have, and no longer side: beyond that it is made larger. */
+const MOST_DRAWN = { pixels: 2 ** 24, side: 8192 };
+
+/**
+ * How the image of `overlay` is laid on the frames from `first` to `end` of a result of `size`: `{ width, height, image, poses }`.
+ * It is to be drawn once, as large as `image`, `{ left, top, width, height }`, on a canvas of `width` x `height`, and `poses` has six
+ * numbers for each place of that: from which frame on it lies there, how much of it is seen, 0..1, and where, `x`, `y`, `width`
+ * and `height`. One that keeps its place has only what is seen of it; of one that moves all is drawn, as large as it ever rests.
+ */
+export function overlayLayout(overlay, size, first, end) {
+  const [box, other] = [overlayBox(overlay, size), otherBox(overlay, size)];
+  const [x, y] = [Math.max(0, box.left), Math.max(0, box.top)];
+  let [width, height] = [Math.min(size.width, box.left + box.width) - x, Math.min(size.height, box.top + box.height) - y];
+  let image = { left: box.left - x, top: box.top - y, width: box.width, height: box.height };
+  const { enter, leave, move } = overlay;
+  if (!enter && !leave && !move) return { width, height, image, poses: [0, 1, x, y, width, height] };
+  const moves = isMoving(overlay);
+  const place = [x, y, width, height];
+  if (moves) {
+    const most = [Math.max(box.width, other?.width ?? 0), Math.max(box.height, other?.height ?? 0)];
+    const less = Math.min(1, MOST_DRAWN.side / Math.max(...most), Math.sqrt(MOST_DRAWN.pixels / (most[0] * most[1])));
+    [width, height] = most.map((side) => Math.max(1, Math.floor(side * less)));
+    image = { left: 0, top: 0, width, height };
+  }
+  const frames = framesOn(size, overlay);
+  // The first one holds from the very beginning on: from when on it is seen, the job knows by itself.
+  const poses = posesIn(overlay, size, Math.max(first, frames.first), Math.min(end, frames.end)).flatMap(({ first: number, us }, i) => {
+    const pose = poseAt(overlay, us, box, other, size.height);
+    return [i === 0 ? 0 : number, pose.opacity, ...(moves ? [pose.x, pose.y, pose.width, pose.height] : place)];
+  });
+  return { width, height, image, poses };
 }
 
 const RAMP_US = 5000;

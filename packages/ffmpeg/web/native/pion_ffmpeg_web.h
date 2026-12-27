@@ -167,12 +167,17 @@ int64_t pion_ffmpeg_web_job_open(const char *texts, int64_t texts_len, const int
 int32_t pion_ffmpeg_web_job_restart(int64_t h, const char *texts, int64_t texts_len, const int64_t *parts,
                                     int32_t n_parts, int32_t near_ok);
 
-// Only a piece is seen of some frames, as large as all of a frame. `views` holds `n` times five numbers, in the order of the frames:
-// from which one on and up to which one, and of the piece the left and the top side and the width, in shares of the frame. These
-// frames are made with the filters that the eleventh number of their part names, of which `view` and `behind` are told the piece, and so one by
-// one: a picture waits until the next one comes, which says in how many it is shown. For that they are counted as the `fps`
-// filter does, with which the filters for all parts have to begin, for pictures that begin `later_us` later.
+// Only a piece is seen of some frames, as large as all of a frame. `views` holds `n` times PION_FFMPEG_VIEW_CELLS numbers, in the
+// order of the frames: from which one on and up to which one, and of the piece the left and the top side and the width, in shares
+// of the frame; the others are 0. These frames are made with the filters that the eleventh number of their part names, of which
+// `view` and `behind` are told the piece, and so one by one: a picture waits until the next one comes, which says in how many it is
+// shown. For that they are counted as the `fps` filter does, with which the filters for all parts have to begin, for pictures that
+// begin `later_us` later.
+// Or the frames are those of a picture in the picture that is on its way: then the third to the sixth number say which piece of its
+// picture all of the frame shows, left, top, width and height in shares of that, also beyond it, and the last four which pixels of
+// the frame are needed, alike. `view` has to be there without `behind`, and opened with such numbers.
 // To be called before the first step.
+#define PION_FFMPEG_VIEW_CELLS 10
 int32_t pion_ffmpeg_web_job_views(int64_t h, const double *views, int32_t n, int64_t later_us);
 // How many pictures wait for that, or for `pull`, which makes their frames. They are as large as the file has them.
 int32_t pion_ffmpeg_web_job_waiting(int64_t h);
@@ -228,10 +233,12 @@ int32_t pion_ffmpeg_web_job_pull_sound(int64_t h, int64_t *info);
 // behind them those of the second, at PION_FFMPEG_JOB_SOUND_RATE, at most a second of each.
 int32_t pion_ffmpeg_web_job_push_sound(int64_t h, const float *samples, int32_t n);
 // Lays an image on what the filters give, from `from_us` up to `until_us` in the output, on top of those that were given
-// before; its first pixel lies on (x, y), and all of it within the picture. `rgba`: 4 * width * height bytes in sRGB, the
-// alpha not multiplied in, of which a copy is kept. To be called before the first step; for a preview only of joined files,
-// which can then not be started over.
-int32_t pion_ffmpeg_web_job_overlay(int64_t h, const uint8_t *rgba, int32_t width, int32_t height, int32_t x, int32_t y,
+// before. `rgba`: 4 * width * height bytes in sRGB, the alpha not multiplied in, of which a copy is kept. Where it lies and how
+// much of it is seen say `n` times 6 numbers of `poses`: from which frame on, by the number that `pull` gives, up to that of the
+// next six; how much, 0..1; and x, y, width and height of the box it fills, in pixels of the output, which may reach beyond it.
+// Where that begins at a whole pixel and is as large as the image, this is laid on as it is; else it is taken from between its
+// pixels. To be called before the first step; for a preview only of joined files, which can then not be started over.
+int32_t pion_ffmpeg_web_job_overlay(int64_t h, const uint8_t *rgba, int32_t width, int32_t height, const double *poses, int32_t n,
                                     int64_t from_us, int64_t until_us);
 // Where frames of the output are made of two pictures. What the filters give waits from the frame on that was named last, and
 // `pull` answers 0 then, or FFmpeg's encoder gets nothing more. cells[PION_FFMPEG_JOIN_CELLS] say what is to be done with
@@ -261,7 +268,13 @@ int32_t pion_ffmpeg_web_job_join(int64_t h, int64_t side, const int64_t *cells);
 #define PION_FFMPEG_COVER_RADIUS  4 // of its corners, in 256ths of a pixel, at most half of the shorter side
 #define PION_FFMPEG_COVER_OPACITY 5 // 0..255
 #define PION_FFMPEG_COVER_LIGHT   6 // 0..65536, how much of it a fade leaves
-#define PION_FFMPEG_COVER_CELLS   7
+// The part of the picture that is laid on, in 65536ths of a pixel from its left and its top on: it may begin and end between two, and
+// beyond the picture. The corners are those of that part then. All four 0: the whole picture.
+#define PION_FFMPEG_COVER_PLACE_X      7
+#define PION_FFMPEG_COVER_PLACE_Y      8
+#define PION_FFMPEG_COVER_PLACE_WIDTH  9
+#define PION_FFMPEG_COVER_PLACE_HEIGHT 10
+#define PION_FFMPEG_COVER_CELLS        11
 int32_t pion_ffmpeg_web_job_cover(int64_t h, int64_t side, const int64_t *cells);
 // One encoded picture, in decoding order; `number` is the frame number `pull` gave.
 int32_t pion_ffmpeg_web_job_packet(int64_t h, const uint8_t *data, int64_t len, int64_t number, int32_t key);

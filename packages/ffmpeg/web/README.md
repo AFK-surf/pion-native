@@ -199,7 +199,7 @@ it, from beginning to end. A later one lies on top. An image that has exactly th
 page draws a title for the `width` and `height` of `plan`, on edges that are whole pixels; others are made larger or
 smaller. **The page shows the same images itself**, above the picture of `frame` and `play`: so one can be dragged without
 a new picture for each step. The fades of the video do not change them. One of which nothing is seen, since it lies beside the picture
-or begins behind the end, is left out.
+or begins behind the end, is left out. `enter`, `leave` and `move` say how one comes, goes and moves: see **Motion** below.
 
 `turned(edit, quarters)` and `flipped(edit)` of `ffmpeg-web/edit.js` give the edit, parts included, whose picture
 is turned or flipped as it is seen, for buttons that do so.
@@ -248,6 +248,7 @@ is a cut. The first part cannot have one.
 | `box` | `{ x, y, width, height }`, where it lies, in shares of the result, inside of it. The piece is cut to that shape around its middle |
 | `radius` | of its corners, in shares of the shorter side of the box: 0 (as without it) to 0.5 |
 | `opacity` | 0 to 1 (as without it) |
+| `enter`, `leave`, `move` | how it comes, goes and moves to another place: see **Motion** below |
 | `look`, `zoom`, `center`, `tilt` and the others that a part can have | of the piece alone. What is left out changes nothing, whatever the edit has |
 
 - **It changes neither how long the video is nor its sound**: what goes on beyond the end is cut off there, and the piece is
@@ -257,6 +258,32 @@ is a cut. The first part cannot have one.
 - `frame`, `play` and `export` show it, `thumbnails` do not. A device too slow for two pictures at a time
   shows an older one, or none, and the sound goes on; an export waits for each. On compatible 8-bit limited-range H.264/HEVC video with at most 60% touched, only the `over` spans are re-encoded and untouched GOPs copy verbatim (`plan.copy` has `possible: true, patch: true`); otherwise it is not a copy (`plan` says `over`).
 - `overBox(box, { width, height })` from `ffmpeg-web/edit.js` says which pixels of the result it covers.
+
+**Motion**: an image of `overlays`, and a picture in the picture, may come, go, and move to another place. Three fields of it say
+so, the same in both; each is null, as without it, where there is none:
+
+| Field | Values |
+| --- | --- |
+| `enter` | how it comes, `{ kind, durUs }`. `fade`: out of nothing; `slide`: the same, from a little below its place; `pop`: from 0.6 of its size, and 3.4% too large for a moment. It takes `durUs`, 350,000 as without it |
+| `leave` | how it goes: the same backwards, only that `pop` just gets smaller. Without `durUs` it takes 0.7 of the time of `enter`, or of 350,000 where it has none |
+| `move` | `{ x, y, width, height, easeUs, go, back }`, its other place: it sets out once it has come, stays there, and is back before it goes. Either way takes `easeUs`, 600,000 as without it. With `go: false` it begins there, with `back: false` it ends there |
+
+- **All of that lies within the time that it is there**, and takes less where this is short: `motionDurs(item)` from `ffmpeg-web` says
+  how long each takes in the end, `{ dur, enterUs, leaveUs, easeUs }`.
+- **It looks even**: neither its place nor its size goes by whole pixels on the way. While it rests it lies on whole ones, those that it
+  covers without a motion.
+- **An image that moves is given once**, as large as it is while it rests: `wholeBox(box, { width, height })` from `ffmpeg-web` says which
+  pixels a box covers, `{ left, top, width, height }`. With a `move` it is as wide as the wider and as high as the higher of its two places.
+  What lies beyond an edge of the picture belongs to it, since that may come in. Its other sizes are all made of this one. An image
+  that only fades is given as ever.
+- **It may be cut in two while it rests**, as when the video is cut there, and no picture changes: the first half has `leave: null` and
+  `back: false`, the second one `enter: null` and `go: false`, and both have the times that `motionDurs` said before. Where a half of
+  a picture in the picture has nothing left, `enter: { kind: 'pop', durUs: 0 }` keeps its picture exactly where that of the other half is.
+- `motionAt(item, atUs, { width, height })` from `ffmpeg-web` says where it is at that time in a picture of that size, by the very numbers of
+  the pictures: `{ visible, opacity, x, y, width, height, scale, reveal }`, in pixels. So a page shows the images itself while a video
+  plays. `item` is one of `overlays`, with its `fromUs` and `untilUs`; a picture in the picture is one with its `box`, `{ ...box, fromUs, untilUs, enter, leave, move }`, and at rest it lies where `overBox`
+  says, up to a pixel beside that. A text that a page shows letter by letter has `enter: { kind: 'type', durUs }` there, and `reveal` says how much of it is seen, 0 to 1;
+  in an export that kind is a `bad-edit`.
 
 **Zooms**: `zooms` in an edit is a list of times at which the picture is seen from nearer by, as of a button that is clicked in the
 film of a screen:
@@ -313,7 +340,7 @@ not done yet), `not-a-video`, `no-decoder`, `no-picture` (the file has none, or 
 `no-space`, `file-gone`, `incomplete` (see below), `out-of-memory`, `failed`. An edit with a field, a number or a type that is not in the
 tables is a `bad-edit`; nothing is guessed.
 
-**A GIF** shows everything an MP4 of the edit would, transitions, pictures in the picture, zooms and covers too, without the sound (`sounds` may be given and are left out), and begins
+**A GIF** shows everything an MP4 of the edit would, transitions, pictures in the picture, motion, zooms and covers too, without the sound (`sounds` may be given and are left out), and begins
 anew for ever. `longSide` is that of the picture, 16 to 1080, 480 where it is left out; none gets larger than the edited video. `fps` is 1 to 50, or
 12. `shortSide`, `videoBitRate` and `copy` belong to an MP4 and are a `bad-edit` here, as `longSide` and `fps` are there; `FORMATS` in
 `ffmpeg-web` lists what this engine can make. `encodedBy` is always `ffmpeg` and `copied` false. How large a GIF gets depends on what

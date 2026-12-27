@@ -315,9 +315,10 @@ async function picture(file, use, { atUs, edit, maxWidth, maxHeight, near, quick
   };
   if (over === null) return below();
   const how = { ...over.how, light: fadedTo(besideEdit(all), size, shown.number) };
-  // Of what lies there only its size makes another picture, not the place, the corners and how much of it is seen.
+  // Of what lies there only its size makes another picture, not the place, the corners and how much of it is seen; and of one on its
+  // way where it lies in its own frame.
   const own = { ...over.shown.part, box: null, radius: null, opacity: null };
-  const what = JSON.stringify([{ ...over.edit, parts: null, canvas: over.edit.canvas !== null, aspect: null }, { ...over.shown, part: own }]);
+  const what = JSON.stringify([{ ...over.edit, parts: null, canvas: over.edit.canvas !== null, aspect: null, way: over.how.place ?? null }, { ...over.shown, part: own }]);
   const about = { below: { key: JSON.stringify([{ ...all, over: null }, size, shown]) }, above: { key: JSON.stringify([what, over.edit.canvas, over.edit.aspect, over.size]), what } };
   const above = () => of({ use: 'frames over', edit: over.edit, size: over.size, shown: over.shown });
   for (let isAgain = false; ; ) {

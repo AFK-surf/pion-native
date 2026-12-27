@@ -240,9 +240,10 @@ function anyEdit(random) {
   });
   const lengthUs = parts.reduce((sum, { startUs, endUs, speed }) => sum + (endUs - startUs) / speed, 0);
   const zooms = random() < 0.5 ? null : [{ fromUs: 0.1 * lengthUs, untilUs: between(0.5, 0.9) * lengthUs, x: random(), y: random(), width: between(0.25, 0.8), easeUs: pick(0, 0.2 * S, 0.6 * S) }];
+  const box = () => ({ x: between(0, 0.4), y: between(0, 0.4), width: between(0.3, 0.6), height: between(0.3, 0.6) });
   const over = random() < 0.6 ? null : [{
-    startUs: 0.5 * S, endUs: between(1, 2.6) * S, atUs: between(0, 0.4) * lengthUs, speed: pick(1, 1.7),
-    box: { x: between(0, 0.4), y: between(0, 0.4), width: between(0.3, 0.6), height: between(0.3, 0.6) }, radius: pick(0, 0.3), opacity: pick(1, 0.7),
+    startUs: 0.5 * S, endUs: between(1, 2.6) * S, atUs: between(0, 0.4) * lengthUs, speed: pick(1, 1.7), box: box(), radius: pick(0, 0.3), opacity: pick(1, 0.7),
+    enter: pick(null, { kind: 'pop' }, { kind: 'slide' }), leave: pick(null, { kind: 'pop' }, { kind: 'slide' }), move: pick(null, box()),
   }];
   return { parts, zooms, over, aspect: pick(null, null, 9 / 16, 1, 16 / 9), rotate: pick(0, 0, 1, 2, 3), flip: random() < 0.3 };
 }
@@ -298,7 +299,10 @@ for (const { name, shape = 'box' } of FILMS) test(`whatever is done to ${name}, 
 test('nothing is seen of it while it plays, on the card and without it', async () => {
   const edit = {
     parts: [{ startUs: 0.5 * S, endUs: 1.4 * S, fit: 'blur' }, { startUs: 1 * S, endUs: 2.4 * S, speed: 1.3, zoom: 1.4, enter: { kind: 'push', lengthUs: 0.4 * S, from: 'left' } }],
-    over: [{ startUs: 0.7 * S, endUs: 2 * S, atUs: 0.2 * S, box: { x: 0.5, y: 0.5, width: 0.4, height: 0.4 }, radius: 0.2 }],
+    over: [{
+      startUs: 0.7 * S, endUs: 2 * S, atUs: 0.2 * S, box: { x: 0.5, y: 0.5, width: 0.4, height: 0.4 }, radius: 0.2,
+      enter: { kind: 'pop' }, move: { x: 0.05, y: 0.4, width: 0.55, height: 0.55 }, leave: { kind: 'slide' },
+    }],
     zooms: [{ fromUs: 0.6 * S, untilUs: 1.5 * S, x: 0.05, y: 0.2, width: 0.5, easeUs: 0.3 * S }], aspect: 1,
   };
   const ci = Boolean(process.env.COVERS_CI);
@@ -681,6 +685,39 @@ const pairOf = ([last, first], kind, seconds, [speed, next], from = 'right') => 
 };
 const BACK = [169, 137]; // the end of the middle part, and then its beginning
 
+/** How much of what was cut out is in each picture that is given out of `edit`: exported, the frames `numbers` one by one, and `short` played. Of the films `names`, one alone or two joined; `look(what, all, least)` gets them. */
+async function everyWay(what, names, { edit, numbers, short }, { exporting, seeing }, look, least) {
+  for (const by of exporting) {
+    const data = await page.run(async (by, names, edit) => {
+      const film = await filmOf(by, names);
+      return base64((await film.export(edit, { copy: 'never', videoBitRate: 6e6 })).file);
+    }, by, names, edit);
+    await writeFile(join(dir, 'gone-out.mp4'), Buffer.from(data, 'base64'));
+    look(`${what}, exported by ${by}`, (await leftIn('gone-out.mp4')).map((one, n) => ({ n, ...one })), least);
+  }
+  for (const [by, on] of seeing) {
+    const shown = await (await on()).run(async (by, names, edit, numbers, short) => {
+      const film = await filmOf(by, names);
+      const all = [];
+      for (const n of numbers) all.push({ n, ...left(pixels(await film.frame(((n + 0.5) * 1e6) / 30, { edit, maxWidth: 320, maxHeight: 320 }))) });
+      await film.play(short, { maxWidth: 320, maxHeight: 320, onPicture: (picture, us) => all.push({ played: us, ...left(pixels(picture)) }) }).done;
+      return all;
+    }, by, names, edit, numbers, short);
+    look(`${what}, single, ${by}`, shown.slice(0, numbers.length), numbers.length);
+    look(`${what}, played, ${by}`, shown.slice(numbers.length), 20);
+  }
+}
+/** A `look` for that, and `seen`: in which way how many pictures have any of it. */
+function looking() {
+  const seen = {};
+  return { seen, look: (what, all, least) => {
+    said(what, all);
+    assert.ok(all.length >= least, `${what}: ${all.length}`);
+    const of = all.filter(({ left }) => left > 0.03);
+    if (of.length > 0) seen[what] = `${of.length} of ${all.length}, ${JSON.stringify(of.reduce((a, b) => (b.left > a.left ? b : a)))}`;
+  } };
+}
+
 test('a transition shows nothing of what was cut out, however long it is, however fast the parts are and whichever comes first', async () => {
   await cutOut();
   const bare = await leftIn('gone-1.mp4');
@@ -698,39 +735,15 @@ test('a transition shows nothing of what was cut out, however long it is, howeve
     ['one film', ['gone-1.mp4'], (parts) => ({ parts })],
     ['two films', ['gone-1.mp4', 'gone-2.mp4'], (parts) => ({ canvas, parts: parts.map((part, i) => ({ ...part, file: 1 + (Math.ceil(i / 2) % 2) })) })],
   ];
-  const seen = {}; // in which way how many pictures have any of it
-  const look = (what, all, least) => {
-    said(what, all);
-    assert.ok(all.length >= least, `${what}: ${all.length}`);
-    const of = all.filter(({ left }) => left > 0.03);
-    if (of.length > 0) seen[what] = `${of.length} of ${all.length}, ${JSON.stringify(of.reduce((a, b) => (b.left > a.left ? b : a)))}`;
-  };
+  const { seen, look } = looking();
   for (const [what, names, editOf] of films) {
     const edit = editOf(pairs.flat());
     // In CI each way has only one of the two.
     const isOne = names.length === 1;
-    for (const by of ci ? [isOne ? 'browser' : 'inside'] : ['browser', 'inside']) {
-      const data = await page.run(async (by, names, edit) => {
-        const film = await filmOf(by, names);
-        return base64((await film.export(edit, { copy: 'never', videoBitRate: 6e6 })).file);
-      }, by, names, edit);
-      await writeFile(join(dir, 'gone-out.mp4'), Buffer.from(data, 'base64'));
-      look(`${what}, exported by ${by}`, (await leftIn('gone-out.mp4')).map((one, n) => ({ n, ...one })), 1500);
-    }
     const numbers = entersOf(edit, { fpsNum: 30, fpsDen: 1 }).flatMap(({ first, end }) => (ci ? [(first + end) / 2 - 1, (first + end) / 2] : [first, (first + end) / 2 - 1, (first + end) / 2, end - 1]));
     assert.ok(numbers.length >= 2 * pairs.length, `${numbers.length}`);
-    for (const [by, on] of SEEN) {
-      if (ci && isOne === (by === 'filters')) continue;
-      const shown = await (await on()).run(async (by, names, edit, numbers, short) => {
-        const film = await filmOf(by, names);
-        const all = [];
-        for (const n of numbers) all.push({ n, ...left(pixels(await film.frame(((n + 0.5) * 1e6) / 30, { edit, maxWidth: 320, maxHeight: 320 }))) });
-        await film.play(short, { maxWidth: 320, maxHeight: 320, onPicture: (picture, us) => all.push({ played: us, ...left(pixels(picture)) }) }).done;
-        return all;
-      }, by, names, edit, numbers, editOf(short));
-      look(`${what}, single, ${by}`, shown.slice(0, numbers.length), numbers.length);
-      look(`${what}, played, ${by}`, shown.slice(numbers.length), 20);
-    }
+    const by = { exporting: ci ? [isOne ? 'browser' : 'inside'] : ['browser', 'inside'], seeing: ci ? SEEN.filter(([by]) => isOne !== (by === 'filters')) : SEEN };
+    await everyWay(what, names, { edit, numbers, short: editOf(short) }, by, look, 1500);
   }
   // Where the rest of the film is copied, and in a GIF.
   const enter = { kind: 'dissolve', lengthUs: 0.5 * S };
@@ -739,6 +752,48 @@ test('a transition shows nothing of what was cut out, however long it is, howeve
   await exported('gone-1.mp4', { parts }, 'gone-out.gif', { format: 'gif', longSide: 320, fps: 15 });
   look('partly copied', (await leftInAll('gone-out.mp4')).map((one, n) => ({ n, ...one })), 200);
   look('a GIF', (await leftIn('gone-out.gif')).map((one, n) => ({ n, ...one })), 100);
+  assert.deepEqual(seen, {});
+});
+
+test('nor does a picture in the picture show any of what was cut out of its film, neither while it rests nor on its way', async () => {
+  await cutOut();
+  const ci = Boolean(process.env.COVERS_CI);
+  const box = { x: 0.45, y: 0.4, width: 0.5, height: 0.5 };
+  const ways = [
+    { box }, { box, enter: { kind: 'pop' }, leave: { kind: 'slide' } },
+    { box, enter: { kind: 'slide' }, move: { x: 0.05, y: 0.1, width: 0.6, height: 0.7 }, leave: { kind: 'pop' }, radius: 0.3 },
+  ];
+  // Pieces of what is left between the two holes, up to both of them. By turns they begin in the first half of a frame, which then is
+  // the first with one, though it begins before that, and in the second half.
+  const [piece, whole] = [{ startUs: momentOf(137), endUs: momentOf(169) }, { startUs: 0, endUs: momentOf(91) }];
+  const over = [];
+  let lastUs = 0;
+  for (const speed of ci ? [1, 2.3] : [1, 2.3, 0.4]) for (const way of ways) {
+    const atUs = momentOf(Math.ceil((30 * lastUs) / S) + 1) + (over.length % 2 === 0 ? 12_345 : 23_456);
+    over.push({ ...piece, speed, atUs, ...way });
+    lastUs = Math.ceil(atUs + (piece.endUs - piece.startUs) / speed);
+  }
+  /** What there is of them in so many parts. */
+  const within = (count) => ({ parts: Array(count).fill(whole), over: over.filter(({ atUs, speed }) => atUs + (piece.endUs - piece.startUs) / speed < count * whole.endUs) });
+  const numbers = over.flatMap(({ speed, atUs }) => {
+    const [first, end] = [atUs, atUs + (piece.endUs - piece.startUs) / speed].map((us) => framesUntil({ fpsNum: 30, fpsDen: 1 }, us));
+    return [first, first + 1, end - 2, end - 1];
+  });
+  const [edit, short] = [within(Math.ceil(lastUs / whole.endUs) + 1), within(ci ? 1 : 2)];
+  assert.deepEqual([edit.over.length, short.over.length], [over.length, ci ? 2 : 6]);
+  const { seen, look } = looking();
+  const by = ci ? { exporting: ['browser'], seeing: SEEN.slice(0, 1) } : { exporting: ['browser', 'inside'], seeing: SEEN };
+  await everyWay('in the picture', ['gone-1.mp4'], { edit, numbers, short }, by, look, 30 * lastUs / S);
+  if (!ci) {
+    const joined = ({ parts, over }) => ({ canvas: { width: 320, height: 192, fps: 30 }, parts: parts.map((part) => ({ ...part, file: 1 })), over: over.map((one) => ({ ...one, file: 2 })) });
+    await everyWay('of another film', ['gone-1.mp4', 'gone-2.mp4'], { edit: joined(edit), numbers, short: joined(short) }, by, look, 30 * lastUs / S);
+  }
+  // Where the rest of the film is copied, and in a GIF.
+  const some = { parts: [whole, { startUs: momentOf(215), endUs: momentOf(306) }], over: [{ ...over.at(-1), speed: 1, atUs: 2.5 * S }] };
+  assert.equal((await exported('gone-1.mp4', some, 'gone-out.mp4')).patch, true);
+  look('partly copied', (await leftInAll('gone-out.mp4')).map((one, n) => ({ n, ...one })), 180);
+  await exported('gone-1.mp4', some, 'gone-out.gif', { format: 'gif', longSide: 320, fps: 15 });
+  look('a GIF', (await leftIn('gone-out.gif')).map((one, n) => ({ n, ...one })), 90);
   assert.deepEqual(seen, {});
 });
 

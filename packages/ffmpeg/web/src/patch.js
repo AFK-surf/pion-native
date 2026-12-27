@@ -4,7 +4,7 @@
 import { bridgeEncoderFor, bridgeRangeMatches, browserError, colorSpaceOf, decoderFor, nextEncoder, normalizeBridgeChunk, rememberBrokenEncoder, rememberGoodEncoder, videoSpsInfo, videoSpsInterlaced } from './codecs.js';
 import { coveredSpans, ENCODED_AUDIO_HEADROOM, estimateEncodedSpanBytes, isHevcBridgeWorthwhile, PICTURES, planSoundCopy, probeBridgeFullRange, probeHevcBridgeSpeedRatio, sameSar, smartFraming, soundStays, sourcesOf, UNINDEXED_COPY_HEADROOM, usedSources, WHY } from './copy.js';
 import { heldBy } from './cover.js';
-import { AUDIO_BIT_RATE, audioFilters, coversOf, editedSize, entersOf, frameStartUs, framesUntil, isSeen, jobParts, jobViews, lengthUs, OTHER_PRIMARIES, outputRate, oversOf, partPicturesStay, videoBitRate, videoFilters } from './edit.js';
+import { AUDIO_BIT_RATE, audioFilters, coversOf, editedSize, entersOf, frameStartUs, framesOn, framesUntil, isSeen, jobParts, jobViews, lengthUs, OTHER_PRIMARIES, outputRate, oversOf, partPicturesStay, videoBitRate, videoFilters } from './edit.js';
 import { COPY, CUT, CUT_SHORT, FfmpegError, FRAME_COUNT, NO_MEMORY, STEP } from './ffmpeg.js';
 import { mixFor, openDenoisedSound } from './mix.js';
 import { Sides } from './side.js';
@@ -53,12 +53,8 @@ export function dirtyIntervalsOf(edit, size, overlays, streamOf, coveredOf = (pa
     const rawFrom = Math.max(0, ov.fromUs ?? 0);
     const rawUntil = Math.min(totalUs, ov.untilUs ?? totalUs);
     if (rawUntil <= rawFrom) continue;
-    let first = Math.max(0, framesUntil(size, rawFrom));
-    while (first > 0 && frameStartUs(size, first - 1) >= rawFrom) first--;
-    while (first < lastFrame && frameStartUs(size, first) < rawFrom) first++;
-    let end = Math.min(lastFrame, Math.max(first, framesUntil(size, rawUntil)));
-    while (end > first && frameStartUs(size, end - 1) >= rawUntil) end--;
-    while (end < lastFrame && frameStartUs(size, end) < rawUntil) end++;
+    const frames = framesOn(size, { fromUs: rawFrom, untilUs: rawUntil });
+    const [first, end] = [frames.first, Math.min(lastFrame, frames.end)];
     if (end <= first) continue;
     const fromUs = Math.max(0, frameStartUs(size, first));
     const untilUs = untilOf(size, end, totalUs);
@@ -548,7 +544,7 @@ async function encodeDirtySpan(ff, { allSources, edit, size, overlays, span, cod
       return { ptsUs, durUs: Math.max(1, nextUs - ptsUs) };
     };
 
-    await layOver(job, relevantOverlays, size, signal);
+    await layOver(job, relevantOverlays, { size, first: firstFrame, end: endFrame }, signal);
     const drainPending = async () => {
       pump.check();
       while (pending.length > 0) {

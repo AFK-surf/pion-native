@@ -21,11 +21,254 @@ static int32_t check_grey_waves(const AVFilterContext *ctx) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Pictures that lie upside down
+// ---------------------------------------------------------------------------------------------
+//
+// `vflip` draws nothing: it hands on the picture that it got, to be read from the last row to the first, and has the filter in
+// front of it draw one that lies like that. Some twenty filters crash or draw wrong beside such a picture, others with each version
+// and each kind of processor: `deshake`, `interlace`, `lut3d`, `phase`, `super2xsai`, `tinterlace`, `xpsnr`. What `vectorscope`
+// gives lies like that too.
+//
+// So a `null` goes before `vflip`, which costs nothing and has the filter in front draw as it always does, and a `copy` sets the
+// picture right where one behind gets it that is not known to take it (`mend_turned`).
+//
+// `crop`, `field`, `pad`, `separatefields` and `untile` draw little or nothing either: what they hand on is a part of a picture,
+// or every other row. They get no such aids, since they need none: all filters of `ALLOWED` were tried behind them and in front
+// of them, in all formats, and few went wrong. Two need a `null` behind them, which stand here, and two more `mend_lut`.
+
+// Filters that never forward a downstream `get_video_buffer` and are known safe right before `vflip`.
+static const char *const SAFE_BEFORE_VFLIP[] = {"buffer", "copy", "hflip", "null", "rotate", "transpose", "vflip", "view"};
+// Filters that forward `get_video_buffer` without triggering a format conversion (`auto_scale`).
+static const char *const PASS_BEFORE_VFLIP[] = {"crop", "fps", "select", "setdar", "setpts", "setsar", "trim"};
+// Filters that break `get_video_buffer` forwarding behind `maskedclamp` or `tonemap`.
+static const char *const SAFE_AFTER_CLAMP[] = {"copy", "null"};
+static const char *const PASS_AFTER_CLAMP[] = {"format", "fps", "noformat", "select", "setdar", "setpts", "setsar", "trim"};
+
+static int32_t keep_apart(AVFilterGraph *graph, AVFilterContext *const *own, unsigned n) {
+    for (unsigned i = 0; i < n; i++) {
+        const char *name = own[i]->filter->name;
+        if (strcmp(name, "vflip") == 0) {
+            const AVFilterContext *prev = own[i]->nb_inputs > 0 && own[i]->inputs[0] != NULL ? own[i]->inputs[0]->src : NULL;
+            for (; prev != NULL && prev->nb_inputs == 1 &&
+                   is_listed(PASS_BEFORE_VFLIP, COUNT(PASS_BEFORE_VFLIP), prev->filter->name);
+                 prev = prev->inputs[0]->src) {
+            }
+            if (prev == NULL || (prev->enable_str == NULL &&
+                                 is_listed(SAFE_BEFORE_VFLIP, COUNT(SAFE_BEFORE_VFLIP), prev->filter->name))) {
+                continue;
+            }
+            int rc = put_beside(graph, own[i], 0, "null");
+            if (rc == AVERROR_FILTER_NOT_FOUND) {
+                return why_says(PION_FFMPEG_E_BAD_GRAPH,
+                                "vflip crashes or draws wrong in FFmpeg behind %s: put `null` or `copy` between them",
+                                prev->filter->name);
+            }
+            if (rc < 0) {
+                return rc == AVERROR(E2BIG) ? PION_FFMPEG_E_LIMIT : status_of(rc);
+            }
+        } else if (strcmp(name, "maskedclamp") == 0 || strcmp(name, "tonemap") == 0) {
+            const AVFilterContext *next = own[i]->nb_outputs > 0 && own[i]->outputs[0] != NULL ? own[i]->outputs[0]->dst : NULL;
+            for (; next != NULL && next->nb_outputs == 1 &&
+                   is_listed(PASS_AFTER_CLAMP, COUNT(PASS_AFTER_CLAMP), next->filter->name);
+                 next = next->outputs[0]->dst) {
+            }
+            if (next == NULL || next->nb_outputs == 0 ||
+                is_listed(SAFE_AFTER_CLAMP, COUNT(SAFE_AFTER_CLAMP), next->filter->name)) {
+                continue;
+            }
+            int rc = put_beside(graph, own[i], AID_BEHIND, "null");
+            if (rc == AVERROR_FILTER_NOT_FOUND) {
+                return why_says(PION_FFMPEG_E_BAD_GRAPH,
+                                "%s crashes or draws wrong in FFmpeg before %s: put `null` or `copy` between them", name,
+                                next->filter->name);
+            }
+            if (rc < 0) {
+                return rc == AVERROR(E2BIG) ? PION_FFMPEG_E_LIMIT : status_of(rc);
+            }
+        }
+    }
+    return 0;
+}
+
+// These draw the right thing from a picture that lies upside down. Each of them may hand on the very picture that it got.
+static const char *const TAKE_TURNED[] = {
+    "behind", "colorbalance", "copy",    "crop",   "drawbox",  "drawgrid", "eq",       "fade",         "format",       "fps",
+    "hflip",  "hide",         "hue",     "lutrgb", "lutyuv",   "negate",   "noformat", "null",         "overlay_move", "overlay_rest",
+    "pad",    "rotate",       "scale",   "select", "setdar",   "setpts",   "setsar",   "transpose",    "trim",         "view",
+};
+
+// Whether it always makes a right-side-up picture of its own out of the one that it got (and has no timeline `enable=`).
+static int made_another(const AVFilterContext *ctx) {
+    const char *name = ctx->filter->name;
+    if (strcmp(name, "copy") == 0 || strcmp(name, "view") == 0) {
+        return 1;
+    }
+    const AVFilterLink *in = ctx->inputs[0], *out = ctx->outputs[0];
+    return (strcmp(name, "scale") == 0 || strcmp(name, "transpose") == 0) &&
+           (in->w != out->w || in->h != out->h || in->format != out->format);
+}
+
+static int32_t mend_turned_link(const AVFilterContext *origin, const AVFilterLink *link, unsigned at, aids_t *aids, int depth) {
+    const AVFilterContext *next = link->dst;
+    for (; next->nb_outputs == 1 && is_listed(TAKE_TURNED, COUNT(TAKE_TURNED), next->filter->name); next = next->outputs[0]->dst) {
+        if (made_another(next)) {
+            return 0;
+        }
+        // As late as it can be, since `crop` and `fps` leave less to copy, but before a `format`: the next one may go by what that
+        // gives, and would see all formats behind a `copy`.
+        const unsigned place = place_of(origin->graph->filters, aids->own, next);
+        at = place < aids->own && strstr(next->filter->name, "format") == NULL ? place : at;
+    }
+    if (next->nb_outputs == 0 || strcmp(next->filter->name, "vflip") == 0) {
+        return 0;
+    }
+    if (depth < 32 && strcmp(next->filter->name, "split") == 0) {
+        int asks = 0;
+        for (unsigned k = 0; k < next->nb_outputs; k++) {
+            int32_t st = mend_turned_link(origin, next->outputs[k], at, aids, depth + 1);
+            if (st < 0) {
+                return st;
+            }
+            asks |= st == GRAPH_AGAIN;
+        }
+        return asks ? GRAPH_AGAIN : 0;
+    }
+    if (has_aid_on(aids, at, AID_TURNED)) {
+        return 0;
+    }
+    int32_t st = ask_aid(aids, at, AID_TURNED, "copy");
+    return st != 0 ? st
+                   : why_says(PION_FFMPEG_E_BAD_GRAPH,
+                              "%s crashes or draws wrong in FFmpeg behind %s: put `copy` or a format conversion between them",
+                              next->filter->name, origin->filter->name);
+}
+
+// Goes on from a filter that gives such pictures to the first one that is not known to take them. None is where the picture goes
+// out before, is made anew or turned back.
+static int32_t mend_turned(AVFilterContext *ctx, unsigned at, aids_t *aids) {
+    return mend_turned_link(ctx, ctx->outputs[0], at, aids, 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Two ways to help a filter with a picture that it gets wrong
+// ---------------------------------------------------------------------------------------------
+//
+// It is given a larger one, and only the part that is wanted goes on (`enlarge`). Or it is given one with a colour for each pixel,
+// where some share one, and that goes back into the old format behind it (`spread`): `scale` with `flags=neighbor` only repeats
+// colours and picks them out again, so no value changes. In either way what goes on has the size and the format that it had, so
+// nothing changes for the filters around.
+//
+// What makes a picture larger is `tile`, since `pad` leaves out a last row or column that shares its colour with none.
+
+// Columns and rows that do for every filter here, in each plane.
+static int room_beside(const AVPixFmtDescriptor *desc) { return 16 << FFMAX(desc->log2_chroma_w, desc->log2_chroma_h); }
+
+// The format with a plane for each colour and the same numbers, for `fillborders`, which knows no other.
+static const char *name_apart(const AVPixFmtDescriptor *desc) {
+    if ((desc->flags & AV_PIX_FMT_FLAG_PLANAR) != 0 || desc->nb_components < 3) {
+        return desc->name;
+    }
+    if ((desc->flags & AV_PIX_FMT_FLAG_RGB) == 0) {
+        return "yuv422p";
+    }
+    return (desc->flags & AV_PIX_FMT_FLAG_ALPHA) != 0 ? "gbrap" : "gbrp";
+}
+
+// `more_w` columns at the right, `more_h` rows at the bottom and, with `lead`, that room at the left and at the top. They are
+// filled as `fill` says, a mode of `fillborders`, or black. 0 where this FFmpeg lacks a filter for it.
+static int32_t enlarge(const AVFilterContext *ctx, unsigned at, aids_t *aids, int lead, int more_w, int more_h,
+                       const char *fill) {
+    const AVFilterLink *out = ctx->outputs[0];
+    int32_t st = GRAPH_AGAIN;
+    int room = 0;
+    AVBPrint b;
+    for (unsigned i = 0; st == GRAPH_AGAIN && i < ctx->nb_inputs; i++) {
+        const AVFilterLink *in = ctx->inputs[i];
+        const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(in->format);
+        room = room_beside(desc);
+        int from = lead ? 0 : room, beside = lead ? room : 0;
+        av_bprint_init(&b, 0, AV_BPRINT_SIZE_AUTOMATIC);
+        av_bprintf(&b, "format=%s,", desc->name);
+        if (fill != NULL && strcmp(name_apart(desc), desc->name) != 0) {
+            av_bprintf(&b, "format=%s,", name_apart(desc));
+        }
+        av_bprintf(&b, "tile=1x1:margin=%d,", room);
+        if (fill != NULL) {
+            av_bprintf(&b, "fillborders=%d:%d:%d:%d:%s,", room, room, room, room, fill);
+        }
+        av_bprintf(&b, "crop=%d:%d:%d:%d:exact=1,format=%s", in->w + beside + more_w, in->h + beside + more_h, from, from,
+                   desc->name);
+        st = ask_aid(aids, at, (int)i, b.str);
+    }
+    if (st == GRAPH_AGAIN) {
+        int from = lead ? room : 0;
+        av_bprint_init(&b, 0, AV_BPRINT_SIZE_AUTOMATIC);
+        av_bprintf(&b, "crop=%d:%d:%d:%d:exact=1,format=%s", out->w, out->h, from, from, av_get_pix_fmt_name(out->format));
+        st = ask_aid(aids, at, AID_BEHIND, b.str);
+    }
+    return st;
+}
+
+// Writes the name of the format that is like `desc` but has a colour for each pixel: "yuva444p10" for `yuva420p10le`.
+static const char *name_full(const AVPixFmtDescriptor *desc, char name[32]) {
+    char bits[12] = "";
+    if (desc->comp[0].depth > 8) {
+        snprintf(bits, sizeof(bits), "%d", desc->comp[0].depth);
+    }
+    snprintf(name, 32, "yuv%s%s444p%s", (desc->flags & AV_PIX_FMT_FLAG_ALPHA) != 0 ? "a" : "",
+             strncmp(desc->name, "yuvj", 4) == 0 ? "j" : "", bits);
+    return name;
+}
+
+// All its pictures have the same format. 0 where that cannot be taken apart, or this FFmpeg lacks a filter for it.
+// `scale` with `flags=neighbor` keeps every number unchanged, whatever the range: before 7.0 only frames carry the range, and
+// `scale` tags limited without converting numbers; from 7.0 the link carries it unchanged through `scale`.
+static int32_t spread(const AVFilterContext *ctx, unsigned at, aids_t *aids) {
+    enum AVPixelFormat f = ctx->outputs[0]->format;
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(f);
+    int wide = 1 << desc->log2_chroma_w, high = 1 << desc->log2_chroma_h, room = room_beside(desc);
+    char full[32];
+    if (av_get_pix_fmt(name_full(desc, full)) == AV_PIX_FMT_NONE || !sws_isSupportedInput(f) || !sws_isSupportedOutput(f)) {
+        return 0;
+    }
+    int32_t st = GRAPH_AGAIN;
+    for (unsigned i = 0; st == GRAPH_AGAIN && i <= ctx->nb_inputs; i++) {
+        const AVFilterLink *link = i < ctx->nb_inputs ? ctx->inputs[i] : ctx->outputs[0];
+        int w = FFALIGN(link->w, wide), h = FFALIGN(link->h, high); // `scale` goes astray with half a colour at an edge
+        AVBPrint b;
+        av_bprint_init(&b, 0, AV_BPRINT_SIZE_AUTOMATIC);
+        av_bprintf(&b, "format=%s,", i < ctx->nb_inputs ? desc->name : full);
+        if (w != link->w || h != link->h) {
+            if (i < ctx->nb_inputs && f == AV_PIX_FMT_UYVY422) {
+                // `tile` takes no packed format and would ask for `yuv422p`, which crashes or draws wrong from `uyvy422` at odd
+                // widths in FFmpeg 8.0 on x86-64.
+                av_bprintf(&b, "format=yuva422p,");
+            }
+            av_bprintf(&b, "tile=1x1:margin=%d,crop=%d:%d:%d:%d,", room, w, h, room, room);
+        }
+        if (i < ctx->nb_inputs) { // the middle of what shares a colour, where `scale` finds the same for all of it
+            av_bprintf(&b, "scale=flags=neighbor:in_h_chr_pos=%d:in_v_chr_pos=%d,format=%s", 128 * wide - 128, 128 * high - 128,
+                       full);
+        } else { // the first pixel of it
+            av_bprintf(&b, "scale=flags=neighbor:out_h_chr_pos=0:out_v_chr_pos=0,format=%s", desc->name);
+        }
+        if (w != link->w || h != link->h) {
+            av_bprintf(&b, ",crop=%d:%d:0:0:exact=1", link->w, link->h);
+        }
+        st = ask_aid(aids, at, i < ctx->nb_inputs ? (int)i : AID_BEHIND, b.str);
+    }
+    return st;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Pictures too small for a blur
 // ---------------------------------------------------------------------------------------------
 //
 // `gblur` in x86 assembler works on as many rows and columns at once as fit a register, and takes for granted that a plane has
 // more columns than that and more than one row (5.1 to 9.1). A smaller one goes wrong, by up to half of the scale.
+//
+// It begins each row with the first pixel, as if there were more of the same before it. So with more of the same there, and above
+// the picture, it draws the very picture that its C code does.
 
 // Whether `gblur` draws a plane of that size wrong with the instructions FFmpeg uses here.
 static int blur_fails(int w, int h) {
@@ -41,24 +284,37 @@ static int blur_fails(int w, int h) {
 #endif
 }
 
-// Refuses a `gblur` whose picture has a plane too small for it.
-static int32_t check_blur(const AVFilterContext *ctx) {
+static int32_t mend_blur(AVFilterContext *ctx, unsigned at, aids_t *aids) {
     const AVFilterLink *link = ctx->inputs[0];
     const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(link->format);
-    int64_t blurred = 15; // of the planes, by their bits
+    int64_t blurred = 15, steps = 1; // of the planes, by their bits
     av_opt_get_int(ctx->priv, "planes", 0, &blurred);
-    for (int i = 0; desc != NULL && i < av_pix_fmt_count_planes(link->format); i++) {
+    av_opt_get_int(ctx->priv, "steps", 0, &steps);
+    int fails = 0, rows = link->h;
+    for (int i = 0; i < av_pix_fmt_count_planes(link->format); i++) {
         int half = i == 1 || i == 2;
         int w = half ? AV_CEIL_RSHIFT(link->w, desc->log2_chroma_w) : link->w;
         int h = half ? AV_CEIL_RSHIFT(link->h, desc->log2_chroma_h) : link->h;
-        if ((blurred >> i & 1) != 0 && blur_fails(w, h)) {
-            return why_says(PION_FFMPEG_E_LIMIT,
-                            "a picture of %dx%d (%s) is too small for gblur, FFmpeg would draw it wrong: make it larger before, "
-                            "68x8 is enough for all",
-                            link->w, link->h, desc->name);
+        if ((blurred >> i & 1) != 0) {
+            fails |= blur_fails(w, h);
+            rows = FFMIN(rows, h);
         }
     }
-    return 0;
+    // A thread more than there are rows gets none to draw, and draws one that is another's all the same.
+    if (ctx->nb_threads <= 0 || ctx->nb_threads > rows) {
+        ctx->nb_threads = rows;
+    }
+    if (!fails) {
+        return 0;
+    }
+    // With more steps the margin is blurred too, before it is needed again, and `fillborders` has no floating point.
+    int fills = steps == 1 && (desc->flags & AV_PIX_FMT_FLAG_FLOAT) == 0;
+    int32_t st = fills ? enlarge(ctx, at, aids, 1, 0, 0, "smear") : 0;
+    return st != 0 ? st
+                   : why_says(PION_FFMPEG_E_LIMIT,
+                              "a picture of %dx%d (%s) is too small for gblur, FFmpeg would draw it wrong: make it larger before, "
+                              "68x8 is enough for all",
+                              link->w, link->h, desc->name);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -153,115 +409,263 @@ static int32_t check_marks(const AVFilterContext *ctx) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Pictures below each other
+// Sizes that end with half a colour
 // ---------------------------------------------------------------------------------------------
 //
-// `yuv420p` and others have one row of colour for two of brightness, and a whole one for a last row that is alone. Where a
-// picture that ends like that comes below another one, `vstack`, `xstack` and `framepack` with `lines` go wrong (5.1 to 9.1),
-// unless FFmpeg makes the picture of both a little higher than it was asked to, as its newer releases do at most heights.
+// `yuv420p` and others have one row of colour for two of brightness, and a whole one for a last row that is alone; so with columns.
+// Filters that put pictures or rows together take that one for more than it is, and go wrong (5.1 to 9.1).
 
-static int colour_rows(int rows, const AVPixFmtDescriptor *desc) { return AV_CEIL_RSHIFT(rows, desc->log2_chroma_h); }
-
-// How many rows of colour a picture of `h` rows for `link` really gets. FFmpeg is asked for one to see, with whole groups of pixels
-// at its edges: older versions of `color` leave out the rest of one, and the rows and lines of colour are the same.
-static int64_t rows_made(const AVFilterLink *link, int h, const AVPixFmtDescriptor *desc) {
-    char size[64];
-    snprintf(size, sizeof(size), "size=%dx%d:rate=1:duration=1", FFALIGN(link->w, 1 << desc->log2_chroma_w),
-             FFALIGN(h, 1 << desc->log2_chroma_h));
-    const char *const CHAIN[][2] = {{"color", size}, {"format", av_get_pix_fmt_name(link->format)}, {"buffersink", NULL}};
-    AVFilterGraph *graph = avfilter_graph_alloc();
-    AVFilterContext *made[COUNT(CHAIN)] = {NULL};
-    AVFrame *one = av_frame_alloc();
-    int64_t rows = 0;
-    int rc = graph == NULL || one == NULL ? AVERROR(ENOMEM) : 0;
-    for (size_t i = 0; rc >= 0 && i < COUNT(CHAIN); i++) {
-        graph->nb_threads = 1;
-        rc = avfilter_graph_create_filter(&made[i], avfilter_get_by_name(CHAIN[i][0]), NULL, CHAIN[i][1], NULL, graph);
-        rc = rc < 0 || i == 0 ? rc : avfilter_link(made[i - 1], 0, made[i], 0);
+// `colormatrix`, `tinterlace` where it makes pictures twice as high, and `framepack` with `lines` need whole rows of colour, and
+// `kerndeint` a whole pair of them, since it works on two fields.
+static int32_t mend_height(AVFilterContext *ctx, unsigned at, aids_t *aids) {
+    const char *name = ctx->filter->name;
+    const AVFilterLink *link = ctx->inputs[0];
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(link->format);
+    int fields = strcmp(name, "kerndeint") == 0, h = FFALIGN(link->h, 1 << (desc->log2_chroma_h + fields));
+    int64_t way = 0;
+    int doubles = 1;
+    if (strcmp(name, "tinterlace") == 0) {
+        av_opt_get_int(ctx->priv, "mode", 0, &way);
+        doubles = way == 0 || way == 3 || way == 7; // `merge`, `pad`, `mergex2`
+    } else if (strcmp(name, "framepack") == 0) {
+        av_opt_get_int(ctx->priv, "format", 0, &way);
+        doubles = way == AV_STEREO3D_LINES;
     }
-    rc = rc < 0 ? rc : avfilter_graph_config(graph, NULL);
-    rc = rc < 0 ? rc : av_buffersink_get_frame(made[COUNT(CHAIN) - 1], one);
-    if (rc >= 0 && one->buf[1] != NULL && one->linesize[1] > 0) {
-        rows = (one->buf[1]->data + one->buf[1]->size - one->data[1]) / one->linesize[1];
+    if (fields && AV_CEIL_RSHIFT(link->h, desc->log2_chroma_h) < 4) { // FFmpeg's newest releases say so themselves
+        return why_says(PION_FFMPEG_E_LIMIT, "kerndeint crashes or draws wrong in FFmpeg at %dx%d in %s: it needs %d rows or more",
+                        link->w, link->h, desc->name, (3 << desc->log2_chroma_h) + 1);
     }
-    av_frame_free(&one);
-    avfilter_graph_free(&graph);
-    return rows;
-}
-
-// How many rows `pad` puts above its picture, or -1 where its own words do not tell that for sure: it gives its height rounded.
-static int rows_above(const AVFilterContext *pad) {
-    static const char *const NAMES[] = {"in_w", "iw", "in_h", "ih", "out_w", "ow", "out_h", "oh", NULL};
-    const AVFilterLink *in = pad->inputs[0], *out = pad->outputs[0];
-    const double sizes[] = {in->w, in->w, in->h, in->h, out->w, out->w, out->h, out->h};
-    int left = out->h - in->h;
-    double y = NAN;
-    uint8_t *text = NULL;
-    if (av_opt_get(pad->priv, "y", 0, &text) >= 0) {
-        av_expr_parse_and_eval(&y, (const char *)text, NAMES, sizes, NULL, NULL, NULL, NULL, NULL, 0, NULL);
-    }
-    av_free(text);
-    return y > -1 && y < left + 1 ? (int)y : y <= -1 || y >= left + 2 ? left / 2 : -1; // in the middle where it does not fit
-}
-
-// Whether one more row of colour finds room behind the last one of a picture of `h` rows for `link`, or before the first one
-// where the picture lies `turned`. The filter behind makes that picture, or asks the one behind itself for it.
-static int has_room(const AVFilterLink *link, int h, int turned, const AVPixFmtDescriptor *desc) {
-    static const char *const ASK_ON[] = {"concat", "format", "interleave", "noformat", "xfade"};
-    const AVFilterContext *next = link->dst;
-    const char *name = next->filter->name;
-    unsigned i = 0;
-    while (i < next->nb_inputs && next->inputs[i] != link) {
-        i++;
-    }
-    const AVFilterLink *out = next->nb_outputs > 0 ? next->outputs[i % next->nb_outputs] : NULL;
-    if (strcmp(name, "vflip") == 0) {
-        return has_room(out, h, !turned, desc);
-    }
-    if (strcmp(name, "pad") == 0) {
-        int above = rows_above(next), all = h + out->h - link->h;
-        int beside = turned ? above / 2 : colour_rows(all, desc) - above / 2 - colour_rows(h, desc);
-        return above >= 0 && (beside > 0 || has_room(out, all, turned, desc));
-    }
-    int64_t passes = is_listed(ASK_ON, COUNT(ASK_ON), name);
-    if (strcmp(name, "transpose") == 0) {
-        av_opt_get_int(next->priv, "passthrough", 0, &passes); // by now only where it turns nothing
-    }
-    if (passes != 0 && strcmp(name, "xfade") != 0) {
-        return has_room(out, h, turned, desc);
-    }
-    int own = !turned && rows_made(link, h, desc) > colour_rows(h, desc);
-    return own && (passes == 0 || has_room(out, h, turned, desc)); // `xfade` does either, as its time comes
-}
-
-static int32_t check_rows(const AVFilterContext *ctx) {
-    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(ctx->outputs[0]->format);
-    const AVFilterLink *alone = NULL; // an input whose last row of colour has no place of its own
-    int columns = 1, rows = 0, y = 0, all = ctx->outputs[0]->h;
-    if (strcmp(ctx->filter->name, "xstack") == 0) {
-        columns = 0;
-        av_opt_get_image_size(ctx->priv, "grid", 0, &columns, &rows);
-    }
-    for (unsigned i = 0; desc != NULL && i < ctx->nb_inputs; i++) {
-        int h = ctx->inputs[i]->h;
-        int at = columns > 0 ? y : all - h; // FFmpeg takes `layout` apart as it reads it: each may be the lowest one
-        alone = colour_rows(at, desc) + colour_rows(h, desc) > colour_rows(all, desc) ? ctx->inputs[i] : alone;
-        y += columns > 0 && (i + 1) % (unsigned)columns == 0 ? h : 0;
-    }
-    if (alone == NULL || (desc->log2_chroma_h == 1 && has_room(ctx->outputs[0], all, 0, desc))) { // `yuv410p` is not worth it
+    if (h == link->h || !doubles) {
         return 0;
     }
-    char bits[12] = "", even[64] = "";
-    if (desc->log2_chroma_h == 1) {
-        snprintf(even, sizeof(even), "`scale=%d:-2`, which makes it even, or ", alone->w);
+    // A mirror shows each field its own rows.
+    int32_t st = enlarge(ctx, at, aids, 0, 0, h - link->h, fields ? "reflect" : NULL);
+    return st != 0 ? st
+                   : why_says(PION_FFMPEG_E_BAD_GRAPH,
+                              "%s crashes or draws wrong in FFmpeg with a height like %d in %s: put `scale=%d:%d` before it", name,
+                              link->h, desc->name, link->w, h);
+}
+
+// `waveform` with `lowpass` draws each row or column of colour as many times as pixels share it: at an odd size the last one goes
+// past the picture (5.1 to 9.1). With `parade` several components lie side by side, so one crop behind it cannot take the extra
+// rows or columns off each.
+static int32_t mend_waveform(AVFilterContext *ctx, unsigned at, aids_t *aids) {
+    const AVFilterLink *in = ctx->inputs[0];
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(in->format);
+    int64_t mode = 1, filter = 0, display = 1, shown = 1;
+    av_opt_get_int(ctx->priv, "mode", 0, &mode);
+    av_opt_get_int(ctx->priv, "filter", 0, &filter);
+    av_opt_get_int(ctx->priv, "display", 0, &display);
+    av_opt_get_int(ctx->priv, "components", 0, &shown);
+    if (filter != 0 || desc == NULL || (shown & 6) == 0) {
+        return 0;
     }
-    if (desc->comp[0].depth > 8) {
-        snprintf(bits, sizeof(bits), "%d", desc->comp[0].depth);
+    int w = mode != 0 ? FFALIGN(in->w, 1 << desc->log2_chroma_w) : in->w;
+    int h = mode == 0 ? FFALIGN(in->h, 1 << desc->log2_chroma_h) : in->h;
+    if (w == in->w && h == in->h) {
+        return 0;
     }
-    return why_says(PION_FFMPEG_E_BAD_GRAPH,
-                    "%s crashes or draws wrong in FFmpeg with a height like %d in %s: before each of its inputs put "
-                    "%s`format=yuv%s444p%s`",
-                    ctx->filter->name, alone->h, desc->name, even, (desc->flags & AV_PIX_FMT_FLAG_ALPHA) != 0 ? "a" : "", bits);
+    int acomp = 0;
+    for (int i = 0; i < desc->nb_components; i++) {
+        acomp += (shown >> i & 1) != 0;
+    }
+    int32_t st = display != 2 || acomp <= 1 ? enlarge(ctx, at, aids, 0, w - in->w, h - in->h, NULL) : 0;
+    return st != 0 ? st
+                   : why_says(PION_FFMPEG_E_BAD_GRAPH,
+                              "waveform crashes or draws wrong in FFmpeg at %dx%d in %s: put `scale=%d:%d` before it", in->w,
+                              in->h, desc->name, w, h);
+}
+
+// Whether a picture that ends where the `all` of them ends brings a row or column of colour more than there is place for.
+static int sticks_out(int all, int size, int log2) {
+    return AV_CEIL_RSHIFT(all - size, log2) + AV_CEIL_RSHIFT(size, log2) > AV_CEIL_RSHIFT(all, log2);
+}
+
+// `hstack`, `vstack` and `xstack` put each picture where the last one ends, and what one has too much into the next: that draws
+// over it when they come one after the other. Only the last one has none behind it. In a format with only one plane, `yuyv422`,
+// they put a picture that begins with the second pixel of a pair one pixel too far.
+static int32_t mend_stack(AVFilterContext *ctx, unsigned at, aids_t *aids) {
+    const char *name = ctx->filter->name;
+    const AVFilterLink *out = ctx->outputs[0], *fails = NULL;
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(out->format);
+    int across = strcmp(name, "vstack") != 0, down = strcmp(name, "hstack") != 0;
+    // A column too much is seen only where a row of colour is a multiple of 16 long.
+    int is_full = AV_CEIL_RSHIFT(out->w, desc->log2_chroma_w) * desc->comp[desc->nb_components > 2].step % 16 == 0;
+    uint8_t *layout = NULL;
+    int is_chosen = across && down && av_opt_get(ctx->priv, "layout", 0, &layout) >= 0 && layout != NULL && layout[0] != 0;
+    int is_free = is_chosen && ctx->nb_inputs > 2; // of places that the caller chose any may be the next one of any other
+    av_free(layout);
+    int is_packed = across && desc->log2_chroma_w > 0 && (desc->flags & AV_PIX_FMT_FLAG_PLANAR) == 0 &&
+                    sws_isSupportedOutput(out->format); // else nothing could be done about it
+    for (unsigned i = 0; i < ctx->nb_inputs; i++) {
+        const AVFilterLink *in = ctx->inputs[i];
+        if ((!down || in->h % (1 << desc->log2_chroma_h) == 0) && (!across || in->w % (1 << desc->log2_chroma_w) == 0) &&
+            !(is_packed && is_chosen)) {
+            continue;
+        }
+        ctx->nb_threads = 1;                                       // one after the other
+        int is_last = (across && down) || i == ctx->nb_inputs - 1; // of those of `xstack` any may be
+        int too_long = down && sticks_out(out->h, in->h, desc->log2_chroma_h);
+        int too_wide = across && is_full && sticks_out(out->w, in->w, desc->log2_chroma_w);
+        fails = is_free || (is_packed && (down || !is_last)) || (is_last && (too_long || too_wide)) ? in : fails;
+    }
+    if (fails == NULL) {
+        return 0;
+    }
+    char full[32];
+    int32_t st = spread(ctx, at, aids);
+    return st != 0 ? st
+                   : why_says(PION_FFMPEG_E_BAD_GRAPH,
+                              "%s crashes or draws wrong in FFmpeg with a size like %dx%d in %s: before each of its inputs put "
+                              "`format=%s`",
+                              name, fails->w, fails->h, desc->name, name_full(desc, full));
+}
+
+// Whether `crop` with `exact=1` can take colours from a wrong place in this input format.
+static int crop_can_fail(const AVFilterContext *ctx) {
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(ctx->inputs[0]->format);
+    int64_t exact = 0;
+    av_opt_get_int(ctx->priv, "exact", 0, &exact);
+    return exact != 0 && desc != NULL && desc->log2_chroma_w > 0 && desc->comp[1].step >= 2;
+}
+
+// Whether `crop` with `exact=1` takes the colours from a wrong place: so it does where `x` is odd, in a format with half the
+// columns of colour and two bytes or more from one to the next. `x` may change with each picture.
+static int crop_fails(const AVFilterContext *ctx, const char *x) {
+    static const char *const NAMES[] = {"in_w", "iw",  "in_h", "ih",  "out_w", "ow",   "out_h",
+                                        "oh",   "a",   "sar",  "dar", "hsub",  "vsub", NULL};
+    if (!crop_can_fail(ctx)) {
+        return 0;
+    }
+    const AVFilterLink *in = ctx->inputs[0], *out = ctx->outputs[0];
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(in->format);
+    int wide = 1 << desc->log2_chroma_w, high = 1 << desc->log2_chroma_h;
+    double a = (double)in->w / in->h, sar = in->sample_aspect_ratio.num > 0 ? av_q2d(in->sample_aspect_ratio) : 1;
+    const double sizes[] = {in->w, in->w, in->h, in->h, out->w, out->w, out->h, out->h, a, sar, a * sar, wide, high};
+    AVExpr *e = NULL;
+    double now = NAN, later = NAN;
+    if (av_expr_parse(&e, x, NAMES, NULL, NULL, NULL, NULL, 100, NULL) >= 0) { // else it asks for more than sizes
+        now = av_expr_eval(e, sizes, NULL);
+        later = av_expr_eval(e, sizes, NULL); // `random` gives another
+    }
+    av_expr_free(e);
+    if (!(now == later)) { // or no number
+        return 1;
+    }
+    double most = in->w - out->w;
+    return lrint(now <= 0 ? 0 : now >= most ? most : now) % wide != 0;
+}
+
+static int32_t crop_says(const AVFilterContext *ctx, int32_t code) {
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(ctx->inputs[0]->format);
+    char full[32];
+    return why_says(code, "crop with `exact=1` draws wrong in FFmpeg where `x` is odd in %s: put `format=%s` before it", desc->name,
+                    name_full(desc, full));
+}
+
+// Whether FFmpeg's own expression parser reads `hsub` or `vsub` from `s` (which strips whitespace first, so `h sub` == `hsub`).
+static int uses_subsampling(const char *s) {
+    static const char *const WITHOUT[] = {"in_w", "iw",  "in_h", "ih", "out_w", "ow", "out_h", "oh",
+                                          "a",    "sar", "dar",  "x",  "y",     "n",  "pos",   "t", NULL};
+    static const char *const WITH[] = {"in_w", "iw",  "in_h", "ih",   "out_w", "ow", "out_h", "oh",  "a",
+                                       "sar",  "dar", "hsub", "vsub", "x",     "y",  "n",     "pos", "t", NULL};
+    AVExpr *e = NULL;
+    if (av_expr_parse(&e, s, WITHOUT, NULL, NULL, NULL, NULL, 100, NULL) >= 0) {
+        av_expr_free(e);
+        return 0;
+    }
+    int used = av_expr_parse(&e, s, WITH, NULL, NULL, NULL, NULL, 100, NULL) >= 0;
+    av_expr_free(e);
+    return used;
+}
+
+// Whether `mend_crop` widened this `crop` filter to 4:4:4 with `spread`.
+static int crop_was_spread(const AVFilterContext *ctx, unsigned own) {
+    if (ctx->nb_inputs < 1 || ctx->nb_outputs < 1 || ctx->inputs[0] == NULL || ctx->outputs[0] == NULL) {
+        return 0;
+    }
+    const AVFilterContext *src = ctx->inputs[0]->src, *dst = ctx->outputs[0]->dst;
+    return place_of(ctx->graph->filters, own, src) == own && strcmp(src->name, "format") == 0 &&
+           place_of(ctx->graph->filters, own, dst) == own;
+}
+
+static int32_t mend_crop(AVFilterContext *ctx, unsigned at, aids_t *aids) {
+    if (!crop_can_fail(ctx)) {
+        return 0;
+    }
+    uint8_t *x = NULL;
+    int fails = av_opt_get(ctx->priv, "x", 0, &x) < 0 || x == NULL || crop_fails(ctx, (const char *)x);
+    av_free(x);
+    if (!fails) {
+        return 0;
+    }
+    static const char *const OPTIONS[] = {"w", "h", "x", "y"};
+    int by_group = 0;
+    for (size_t i = 0; i < COUNT(OPTIONS); i++) {
+        uint8_t *text = NULL;
+        // Whoever asks how many pixels share a colour keeps to that, and gets another answer behind `spread`.
+        if (av_opt_get(ctx->priv, OPTIONS[i], 0, &text) < 0 || text == NULL) {
+            by_group = 1;
+        } else {
+            by_group |= uses_subsampling((const char *)text);
+        }
+        av_free(text);
+    }
+    if (by_group) {
+        const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(ctx->inputs[0]->format);
+        char full[32];
+        return why_says(PION_FFMPEG_E_BAD_GRAPH,
+                        "crop with `exact=1` draws wrong in FFmpeg where `x` is odd in %s: put `format=%s` before it and write "
+                        "numbers instead of `hsub`/`vsub`",
+                        desc->name, name_full(desc, full));
+    }
+    int32_t st = spread(ctx, at, aids);
+    return st != 0 ? st : crop_says(ctx, PION_FFMPEG_E_BAD_GRAPH);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Formats that a filter takes for others
+// ---------------------------------------------------------------------------------------------
+
+// `alphaextract` and `extractplanes` look for the opacity behind three colours, and grey pictures have one (5.1 to 9.1): what they
+// give is that of the next pixel.
+static int32_t mend_grey(AVFilterContext *ctx, unsigned at, aids_t *aids) {
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(ctx->inputs[0]->format);
+    int64_t planes = 8; // that of the opacity
+    if (strcmp(ctx->filter->name, "extractplanes") == 0) {
+        av_opt_get_int(ctx->priv, "planes", 0, &planes);
+    }
+    if ((planes & 8) == 0 || desc->nb_components != 2 || (desc->flags & AV_PIX_FMT_FLAG_ALPHA) == 0) {
+        return 0;
+    }
+    char chain[128];
+    const char *bits = desc->comp[0].depth <= 8 ? "" : (desc->flags & AV_PIX_FMT_FLAG_BE) != 0 ? "16be" : "16";
+    snprintf(chain, sizeof(chain), "format=%s,scale=in_range=full:out_range=full,format=yuva444p%s", desc->name, bits);
+    int32_t st = (desc->flags & AV_PIX_FMT_FLAG_FLOAT) == 0 ? ask_aid(aids, at, 0, chain) : 0;
+    return st != 0 ? st
+                   : why_says(PION_FFMPEG_E_BAD_GRAPH,
+                              "%s draws wrong in FFmpeg with pictures of the format %s: put `format=yuva444p%s` before it",
+                              ctx->filter->name, desc->name, bits);
+}
+
+// `lut3d` and `haldclut` in x86 assembler crash behind `crop` and `untile` with pictures of floating point.
+static int32_t mend_lut(AVFilterContext *ctx, unsigned at, aids_t *aids) {
+    int moved = 0;
+#if defined(__x86_64__) || defined(_M_X64)
+    const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(ctx->inputs[0]->format);
+    for (unsigned i = 0; (desc->flags & AV_PIX_FMT_FLAG_FLOAT) != 0 && i < ctx->graph->nb_filters; i++) {
+        const char *name = ctx->graph->filters[i]->filter->name;
+        moved |= strcmp(name, "crop") == 0 || strcmp(name, "untile") == 0;
+    }
+#endif
+    if (!moved || has_aid_on(aids, at, 0)) {
+        return 0;
+    }
+    int32_t st = ask_aid(aids, at, 0, "copy");
+    return st != 0 ? st
+                   : why_says(PION_FFMPEG_E_BAD_GRAPH,
+                              "%s crashes in FFmpeg behind `crop` with pictures of floating point: put `format=gbrp16` before it",
+                              ctx->filter->name);
 }
 
 // `framepack` knows nothing of opacity: pictures that have some go wrong (5.1 to 9.1), unless it takes them one after the other
@@ -277,7 +681,7 @@ static int32_t check_pack(const AVFilterContext *ctx) {
                         "inputs put `format=%.*s%s`",
                         desc->name, (int)(a - desc->name), desc->name, a + 1);
     }
-    return way == AV_STEREO3D_LINES ? check_rows(ctx) : 0;
+    return 0;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -325,18 +729,37 @@ static int32_t check_motion(const AVFilterContext *ctx) {
 
 // ---------------------------------------------------------------------------------------------
 
-// What can be told of a filter only once its graph is made.
-static int32_t check_made(const AVFilterContext *ctx) {
+// Puts all aids into a graph, whose own filters are `own`: those that some always need, and what was asked for.
+static int32_t put_aids(AVFilterGraph *graph, AVFilterContext *const *own, const aids_t *aids) {
+    int32_t st = keep_apart(graph, own, aids->own);
+    int rc = 0;
+    for (int i = 0; st == 0 && rc >= 0 && i < aids->n; i++) {
+        rc = put_beside(graph, own[aids->all[i].at], aids->all[i].input, aids->all[i].chain);
+    }
+    return st != 0 ? st : rc == AVERROR(E2BIG) ? PION_FFMPEG_E_LIMIT : rc < 0 ? status_of(rc) : 0;
+}
+
+// What can be told of a filter only once its graph is made. It is refused, or asks for aids: GRAPH_AGAIN.
+static int32_t check_made(AVFilterContext *ctx, unsigned at, aids_t *aids) {
     static const struct {
         const char *name;
         int32_t (*check)(const AVFilterContext *);
-    } CHECKS[] = {{"ahistogram", check_loudness}, {"avsynctest", check_marks},    {"datascope", check_axis},
-                  {"framepack", check_pack},      {"gblur", check_blur},          {"minterpolate", check_motion},
-                  {"vstack", check_rows},         {"waveform", check_grey_waves}, {"xstack", check_rows}};
-    for (size_t i = 0; i < COUNT(CHECKS); i++) {
-        if (strcmp(ctx->filter->name, CHECKS[i].name) == 0) {
-            return CHECKS[i].check(ctx);
+        int32_t (*mend)(AVFilterContext *, unsigned at, aids_t *);
+    } MADE[] = {
+        {"ahistogram", check_loudness, NULL}, {"alphaextract", NULL, mend_grey},    {"avsynctest", check_marks, NULL},
+        {"colormatrix", NULL, mend_height},   {"crop", NULL, mend_crop},            {"datascope", check_axis, NULL},
+        {"extractplanes", NULL, mend_grey},   {"framepack", check_pack, mend_height}, {"gblur", NULL, mend_blur},
+        {"haldclut", NULL, mend_lut},         {"hstack", NULL, mend_stack},         {"kerndeint", NULL, mend_height},
+        {"lut3d", NULL, mend_lut},            {"minterpolate", check_motion, NULL}, {"tinterlace", NULL, mend_height},
+        {"vectorscope", NULL, mend_turned},   {"vflip", NULL, mend_turned},         {"vstack", NULL, mend_stack},
+        {"waveform", check_grey_waves, mend_waveform}, {"xstack", NULL, mend_stack},
+    };
+    int32_t st = 0;
+    for (size_t i = 0; i < COUNT(MADE); i++) {
+        if (strcmp(ctx->filter->name, MADE[i].name) == 0) {
+            st = MADE[i].check != NULL ? MADE[i].check(ctx) : 0;
+            st = st == 0 && MADE[i].mend != NULL ? MADE[i].mend(ctx, at, aids) : st;
         }
     }
-    return 0;
+    return st;
 }

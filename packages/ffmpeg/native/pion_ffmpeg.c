@@ -10913,6 +10913,7 @@ static void filter_free(filter_t *f) {
     }
 }
 
+#include "pion_ffmpeg_aids.h"
 #include "pion_ffmpeg_scopes.h"
 #include "pion_ffmpeg_yuv.h"
 
@@ -11150,8 +11151,15 @@ static int32_t check_loops(const AVFilterGraph *graph) {
 // Makes a graph whose ends are all linked ready to run, and looks at the sizes it came to. GRAPH_AGAIN: make it anew and come here
 // once more, with `settled` as it is now. Whoever opens a graph begins with an empty one and frees it.
 static int32_t configure_graph(AVFilterGraph *graph, settled_t *settled) {
-    int32_t st = check_loops(graph);
+    const unsigned n = settled->aids.own = graph->nb_filters;
+    AVFilterContext **own = av_memdup(graph->filters, n * sizeof(own[0]));
+    int32_t st = own == NULL ? PION_FFMPEG_E_NOMEM : check_loops(graph);
+    st = st == 0 ? put_aids(graph, own, &settled->aids) : st;
     st = st == 0 ? config_graph(graph, settled) : st;
+    if (own != NULL) {
+        own_first(graph, own, n);
+    }
+    av_free(own);
     for (unsigned i = 0; st == 0 && i < graph->nb_filters; i++) {
         const AVFilterContext *ctx = graph->filters[i];
         for (unsigned k = 0; k < ctx->nb_inputs; k++) {
@@ -11161,8 +11169,15 @@ static int32_t configure_graph(AVFilterGraph *graph, settled_t *settled) {
             }
         }
     }
-    for (unsigned i = 0; st == 0 && i < graph->nb_filters; i++) {
-        st = check_made(graph->filters[i]);
+    int asks = 0;
+    for (unsigned i = 0; st == 0 && i < n; i++) {
+        st = check_made(graph->filters[i], i, &settled->aids);
+        asks |= st == GRAPH_AGAIN;
+        st = st == GRAPH_AGAIN ? 0 : st;
+    }
+    if (st == 0 && asks) {
+        settled_anew(settled);
+        st = GRAPH_AGAIN;
     }
     return st;
 }

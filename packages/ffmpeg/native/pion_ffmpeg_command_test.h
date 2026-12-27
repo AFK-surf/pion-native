@@ -138,6 +138,16 @@ static void test_command_changes(void) {
         {"crop=60:40:0:0", "crop", "x", "20", "crop=60:40:20:0"},
         {"crop=60:40:0:0", "crop", "y", "n*2", "crop=60:40:0:n*2"},
         {"crop=60:40:8:0", "crop", "x", "no_such(", NULL},
+        {"format=nv12,crop=30:20:0:0:exact=1", "crop", "x", "20", "format=nv12,crop=30:20:20:0:exact=1"},
+        {"format=nv12,crop=30:20:0:0:exact=1", "crop", "x", "21", NULL}, // FFmpeg would take the colours from a wrong place
+        {"format=nv12,crop=30:20:0:0:exact=1", "crop", "x", "n", NULL},
+        {"format=nv12,crop=30:20:0:0:exact=1", "crop", "y", "21", "format=nv12,crop=30:20:0:21:exact=1"},
+        {"format=nv12,crop=30:20:0:0", "crop", "x", "21", "format=nv12,crop=30:20:21:0"},
+        {"format=nv12,crop=30:20:3:0:exact=1", "crop", "x", "21", "format=nv12,crop=30:20:21:0:exact=1"},
+        {"format=yuv420p,crop=30:20:0:0:exact=1", "crop", "x", "21", "format=yuv420p,crop=30:20:21:0:exact=1"},
+        // The package has put some of that name beside `vstack`, and they are nobody's to change.
+        {"format=yuv420p,crop=30:33:0:0:exact=1,split[a][b];[a][b]vstack", "crop", "x", "20",
+         "format=yuv420p,crop=30:33:20:0:exact=1,split[a][b];[a][b]vstack"},
         {"split[a][b];[b]crop=20:20[c];[a][c]overlay=0:0", "overlay", "x", "30", "split[a][b];[b]crop=20:20[c];[a][c]overlay=30:0"},
         {"split[a][b];[b]crop=20:20[c];[a][c]overlay=9:0", "overlay", "x", "no_such(", NULL},
         {"split[a][b];[b]negate[c];[a][c]streamselect=inputs=2:map=0", "streamselect", "map", "1", "negate"},

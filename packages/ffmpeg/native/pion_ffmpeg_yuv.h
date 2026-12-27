@@ -50,7 +50,7 @@ static enum AVPixelFormat yuv_before(const filter_t *f, const filter_output_t *o
         return AV_PIX_FMT_NONE;
     }
     const AVFilterContext *last = o->sink->inputs[0]->src->inputs[0]->src;
-    unsigned i = f->linked; // from there on they are FFmpeg's
+    unsigned i = f->linked; // from there on they are FFmpeg's, or aids, of which none ends in a `scale`
     while (i < f->graph->nb_filters && f->graph->filters[i] != last) {
         i++;
     }

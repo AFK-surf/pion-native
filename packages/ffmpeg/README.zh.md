@@ -978,6 +978,7 @@ f.command("drawtext", "text", "0:01")? // not escaped
 - **`streamselect`、`astreamselect`**：只能在尺寸和格式都相同的几路输入之间切换。
 - **`curves`**：可以改各个颜色的点，不能改 `preset` 或文件。
 - **`gblur`**：`sigma` 和 `sigmaV` 相等时，改 `sigma` 会两个一起改，哪怕滤镜图里两个都写了。想让 `sigmaV` 保持原来的值，改完再设一次 `sigmaV`。
+- **`crop`**：在 `nv12`、`yuv420p10` 等横向色度减半且每份色度占两字节以上的格式里开 `exact=1` 时，除非打开滤镜图时 `x` 就已经是奇数或随画面变化的表达式，否则运行中把 `x` 改成这类值会返回 `Other(COMMAND_VALUE)`。
 
 <details>
 <summary>可以改的参数</summary>
@@ -1191,13 +1192,16 @@ fr.close()?
 - 滤镜图不能有环，也就是数据又回到它经过的滤镜（`BadGraph`）：比如遇到 `amix` 和 `acrossfade`，FFmpeg 会卡死或耗尽内存。所以必须有环才能用的 `feedback` 不能用。最多 1024 个滤镜（`Limit`）。
 - 滤镜图仍然可以占用任意多的时间和内存。可以把陌生人给的数字放进去，绝不要把他们给的文字放进去。
 - 超过 2^28 个像素，或者单边超过 65,535 的画面会被拒绝（`Limit`）。
-- 在 x86-64 上，`gblur` 会拒绝很小的画面（`Limit`），因为 FFmpeg 5.1 到 9.1 会把它画错：指的是有一个平面只有一行，或者只有很少几列（`yuv420p` 的颜色平面只有一半大小）。68x8 起的画面都没问题；更小的先用 `scale` 或 `pad` 放大。
-- 有些滤镜的尺寸或选项看着很平常，FFmpeg 5.1 到 9.1 却会崩溃或者画错。这样的滤镜图会被拒绝，`message()` 会写明该怎么改：
+- 在 x86-64 上，`gblur` 对单步整数格式的小画面会自动绕开画对，只有在多步（`steps > 1`）、浮点格式，或所用 FFmpeg 缺少 `tile`/`fillborders` 时才拒绝（`Limit`）；68x8 起的画面都没问题。
+- FFmpeg 5.1 到 9.1 里，接在 `vflip` 或 `vectorscope` 旁的滤镜、浮点格式下接在 `crop` 或 `untile` 后的 `lut3d`/`haldclut`、色度减半或打包格式里奇数尺寸的 `vstack`/`hstack`/`xstack`/`framepack=lines`/`colormatrix`/`tinterlace`/`kerndeint` 与 `waveform`（`lowpass`）、奇数 `x` 的 `crop=exact=1`、以及 `ya8`/`ya16` 上取透明通道的 `alphaextract`/`extractplanes`，凡是能画对的都会自动绕开；所用 FFmpeg 缺少所需辅助滤镜时会拒绝并写明怎么改。
+- 无法绕开的滤镜图会被拒绝，`message()` 会写明该怎么改：
 
   | 滤镜 | 会拒绝的写法 | 换成什么 |
   | --- | --- | --- |
-  | `vstack`、`xstack`、`framepack=lines` | `yuv420p`、`nv12` 等颜色行数减半的格式，有几路输入的高是奇数，而且用的这一版 FFmpeg 会弄错（`BadGraph`） | 每路输入前加 `scale=640:-2`，把高改成偶数；或者加 `format=yuv444p` |
+  | `crop` | `nv12`/`yuv420p10` 下 `exact=1` 的 `x` 为奇数或变化表达式，且任一表达式用到 `hsub`/`vsub`（`BadGraph`） | 前面加 `format=yuv444p`（或 `yuv444p10`），并改写具体数值替代 `hsub`/`vsub` |
   | `framepack` | 画面带透明，`frameseq` 和 `columns` 除外（`BadGraph`） | 每路输入前加 `format=yuv420p` 或 `format=gbrp` |
+  | `kerndeint` | 颜色平面不足 4 行（`Limit`） | `yuv420p` 至少 7 行，或更大 |
+  | `waveform` | `lowpass` 且 `display=parade` 显示多个分量时，色度减半的宽或高为奇数（`BadGraph`） | 按 `message()` 提示加 `scale=W:H` |
   | `minterpolate` | `mc_mode=aobmc`，而宽或高不是块大小（16）的倍数，比如 1920x1080；FFmpeg 5.1.11、6.1.7、7.1.6、8.0.4、8.1.4、9.0.3 起不受影响（`BadGraph`） | `mc_mode=obmc`，或者 `me_mode=bidir` |
   | `ahistogram` | `hmode=sign` 而宽是偶数（默认尺寸就是），`ascale=lin` 除外；`dmode=separate` 而 `rheight=1`，或者只有一行（`BadGraph`） | `size=1281x720,scale=1280:720`；`rheight=0.9` |
   | `datascope` | `axis=1`，而画面放不下那些数字（`Limit`） | `message()` 里给出的尺寸 |

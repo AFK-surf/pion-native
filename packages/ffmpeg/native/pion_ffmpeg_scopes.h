@@ -1,4 +1,4 @@
-// Filters that go by the format of the one in front of them, a part of `pion_ffmpeg.c`, included before `pion_ffmpeg_yuv.h`.
+// Filters that go by the format of the one in front of them, a part of `pion_ffmpeg.c`, included behind `pion_ffmpeg_aids.h`.
 //
 // FFmpeg settles the formats of a graph in rounds. In each it first asks all filters that have not answered yet, in the order of
 // the graph's list, what they take and what they give. Then it goes through the links between them, in the same order. Where both
@@ -24,8 +24,6 @@
 //
 // Three of them also draw into the opacity of a picture that has none: see `draws_opacity`.
 
-enum { GRAPH_AGAIN = 1 }; // in the place of a status: make the graph anew
-
 static const char *const GO_BY_OTHERS[] = {"alphaextract", "extractplanes", "histogram", "thistogram", "vectorscope", "waveform"};
 
 // All that one of the six looks at in a format: for two of the same kind it gives the same.
@@ -47,6 +45,7 @@ typedef struct {
     settled_one_t *all; // by the place of the filter in the graph, the same each time that is made. NULL: it has none of the six
     unsigned n;
     int mended; // so many times there were some that went by a wrong format
+    aids_t aids;
 } settled_t;
 
 // Where one of the six stands in this graph.
@@ -68,7 +67,16 @@ static void settled_free(settled_t *settled) {
         av_free(settled->all[i].takes);
     }
     av_freep(&settled->all);
-    settled->n = 0;
+    av_freep(&settled->aids.all);
+    *settled = (settled_t){0};
+}
+
+// Forgets all but the `aids`, since there are more of them now: so the graph is another one.
+static void settled_anew(settled_t *settled) {
+    const aids_t aids = settled->aids;
+    settled->aids = (aids_t){0};
+    settled_free(settled);
+    settled->aids = aids;
 }
 
 // Makes room for `n` filters, 0 where there is none. One more graph from the same text has others behind those (`end_in_yuv`).
@@ -103,31 +111,6 @@ static kind_t given_for(const AVFilterContext *ctx, kind_t kind) {
         return (kind_t){0, kind.depth, 0};
     }
     return (kind_t){kind.is_rgb, kind.depth, kind.has_colour || !is_called(ctx, "waveform")};
-}
-
-// Where a filter stands in a list of `n`, or `n`.
-static unsigned place_of(AVFilterContext *const *list, unsigned n, const AVFilterContext *ctx) {
-    unsigned i = 0;
-    while (i < n && list[i] != ctx) {
-        i++;
-    }
-    return i;
-}
-
-// Makes a filter at `place` in the graph's list: in that order FFmpeg asks the filters, and goes through the links to them.
-static int make_at(AVFilterGraph *graph, unsigned place, const char *name, const char *options, AVFilterContext **to) {
-    int rc = avfilter_graph_create_filter(to, avfilter_get_by_name(name), name, options, NULL, graph);
-    if (rc >= 0) {
-        memmove(graph->filters + place + 1, graph->filters + place, (graph->nb_filters - 1 - place) * sizeof(graph->filters[0]));
-        graph->filters[place] = *to;
-    }
-    return rc;
-}
-
-static int put_into(AVFilterGraph *graph, AVFilterLink *link, unsigned place, const char *name, const char *options) {
-    AVFilterContext *made = NULL;
-    int rc = graph->nb_filters < PION_FFMPEG_MAX_FILTERS ? make_at(graph, place, name, options, &made) : AVERROR(E2BIG);
-    return rc < 0 ? rc : avfilter_insert_filter(link, made, 0, 0);
 }
 
 // Puts a `format` right before one of the six: with all that it takes, or only what is like `only`. `waveform` goes by the first
@@ -406,19 +389,6 @@ static int32_t keep_opacity(AVFilterContext *const *own, unsigned n, settled_t *
         st = one->needs_opacity ? GRAPH_AGAIN : st;
     }
     return st;
-}
-
-// Puts the filters that the graph had before all others in its list, in their order: by that place they are known.
-static void own_first(AVFilterGraph *graph, AVFilterContext *const *own, unsigned n) {
-    unsigned to = graph->nb_filters, left = n;
-    for (unsigned i = to; i-- > 0;) {
-        if (left > 0 && graph->filters[i] == own[left - 1]) {
-            left--;
-        } else {
-            graph->filters[--to] = graph->filters[i];
-        }
-    }
-    memcpy(graph->filters, own, n * sizeof(own[0]));
 }
 
 // Puts beside the six what is known that they need.

@@ -3152,7 +3152,10 @@ test('a video encoder that saves all its pictures for flush cannot hold up denoi
   let given = 0, written = 0, read = 0, mixed = 0, rounds = 0;
   const job = {
     step: () => STEP.DONE,
-    pull: () => given < seconds ? { number: given++, planes, matrix: 1 } : false,
+    pull() {
+      assert.ok(mixed <= 48000, 'denoised sound ran ahead before the browser had all the pictures');
+      return given < seconds ? { number: given++, planes, matrix: 1 } : false;
+    },
     writePacket: () => written++,
     positionUs: () => written * S,
     pushSound: (piece) => { mixed += piece[0].length; },

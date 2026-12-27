@@ -778,6 +778,9 @@ static void test_refused(void) {
     h = open_devices(&(wish_t){.format = "fake-mono", .video = 1, .width = W, .fps = 25});
     OPEN(h);
     EQ(pion_ffmpeg_reader_seek(h, 0), PION_FFMPEG_E_BAD_ARG);
+    int64_t info[9];
+    uint8_t *out = NULL;
+    EQ(pion_ffmpeg_reader_next_sound(h, 1 << 20, 0, &out, info), PION_FFMPEG_E_BAD_ARG);
     EQ(pion_ffmpeg_reader_close(h), 0);
     int64_t cells[PION_FFMPEG_CAPTURE_CELLS];
     EQ(pion_ffmpeg_reader_capture(h, cells), PION_FFMPEG_E_BAD_HANDLE);

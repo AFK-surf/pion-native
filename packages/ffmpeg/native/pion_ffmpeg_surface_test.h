@@ -109,8 +109,8 @@ static int64_t next_picture(walk_t *x, int decoded) {
     }
 }
 
-// All that the reader gives without any surface.
-static void learn_film(int64_t h, given_t *film) {
+// All that the reader still gives, without any surface, and what it answers at last.
+static int64_t learn_rest(int64_t h, given_t *film) {
     int64_t n, info[9];
     uint8_t *x = NULL;
     memset(film, 0, sizeof(*film));
@@ -123,7 +123,14 @@ static void learn_film(int64_t h, given_t *film) {
         film->is[sound][i].h = info[4];
         film->is[sound][i].sum = sum_up(h, x, n, 0);
     }
-    EQ(n, 0);
+    return n;
+}
+
+static void learn_film(int64_t h, given_t *film) {
+    if (h <= 0) {
+        EQ(h, 1);
+    }
+    EQ(learn_rest(h, film), 0);
     EQ(pion_ffmpeg_reader_close(h), 0);
 }
 

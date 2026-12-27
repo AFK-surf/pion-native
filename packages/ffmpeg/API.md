@@ -89,6 +89,10 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - `Reader`: [`read_decoded`](#readerread_decoded), [`read_step`](#readerread_step), [`read_passed`](#readerread_passed), [`surfaces_held`](#readersurfaces_held)
   - `Surface`: [`with_pixel_buffer`](#surfacewith_pixel_buffer), [`rgba`](#surfacergba), [`close`](#surfaceclose)
 
+- **[Reading sound ahead of pictures](#reading-sound-ahead-of-pictures)**
+  - Types: [`NextSound`](#nextsound)
+  - `Reader`: [`read_sound`](#readerread_sound)
+
 - **[cut](#cut)**
   - Types: [`Remuxed`](#remuxed)
   - Functions: [`remux_keep_cut`](#remux_keep_cut)
@@ -3428,6 +3432,46 @@ pub fn Surface::close(self : Surface) -> Result[Unit, FfmpegError]
 ```
 
 Gives the memory back. Later calls on any copy return `Err(BadHandle)`. It waits for nobody, so it may be called inside `with_pixel_buffer` too.
+
+## Reading sound ahead of pictures
+
+### `NextSound`
+
+```pion
+pub enum NextSound {
+  Block(Int, AudioFrame)
+  /// The film has no sound here: silence in its place, as long as `duration_us` says.
+  Silence(Int, AudioFrame)
+  /// Waiting for more input.
+  Later
+  /// The packets of pictures fill the space. Read some pictures before asking again.
+  Full
+  /// The film has no more sound. Pictures may still wait.
+  Over
+}
+```
+
+What `Reader::read_sound` gives. The number is that of the stream (`StreamInfo.index`).
+
+### `Reader::read_sound`
+
+```pion
+pub fn Reader::read_sound(self : Reader, max_bytes : Int64, wait : Bool) -> Result[NextSound, FfmpegError]
+```
+
+The next sound, past all pictures that come before it in the file. For players: some sound has to lie ready, or it breaks off, while decoded pictures are large and only a few of them can. With `read_frame` alone a program has to take every picture on the way to the next sound, and an input that comes only once, like a `Feed`, has no second reader to ask.
+
+Pictures passed over wait as compressed packets. Reading stops when these reach `max_bytes`, counting an extra 1024 bytes per packet. The last packet can take the total over the limit. Calls that give pictures (`read_frame`, `read_decoded`, `read_step`) take the waiting packets first. A seek drops them except with `Parts`, which can only go forward.
+
+`wait` says how much this sound is needed.
+
+With `false` it takes what is here. It gives `Later` when a `Feed` or `Parts` needs more input. It still waits for data that only the demuxer knows it needs, such as the rest of a packet larger than any before. With `true` it waits for input as `read_frame` does.
+
+At `max_bytes` it gives `Full`. Only reading pictures can make room. With `true`, except on a `Feed`, the reader first gives silence up to the time of the pictures read.
+
+After 10 s of pictures without sound the reader gives `Silence`. With `wait` it does so after 2 s, except on a `Feed`: there it allows the same 10 s however fast the pieces come. Silence goes by the time of the pictures. Sound that comes too late is left out. If the input breaks off, a reader with video reports the cut after the last picture, a reader of sound alone after the last sound.
+
+`BadArg` for `max_bytes` below 1 and for a reader of devices, `NoStream` for one without sound.
 
 ## cut
 

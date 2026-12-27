@@ -1,0 +1,152 @@
+// Tests for `Reader::read_sound`. Films with sound far from its pictures, clocks that jump, feeds that stand still and threads
+// that close the reader meanwhile are in `native/pion_ffmpeg_sound_test.h`.
+
+let PLENTY : Int64 = 1L << 30
+
+// `seconds` of pictures, and sound under the first of them alone.
+fn film_with_sound(format : String, seconds : Int) -> Bytes {
+  let video = VideoConfig::{ ..video_config(64, 48, 25), encoder: "mpeg2video", options: [("g", "12"), ("bf", "2")] }
+  let audio = [AudioConfig::{ ..audio_config(48000, 2), encoder: "mp2" }]
+  let w = ok_or_panic(Writer::open_memory(WriterConfig::{ ..writer_config(), format, video: Some(video), audio }), "open_memory")
+  let picture = Bytes::new(64 * 48 * 4)
+  for n in 0..<(25 * seconds) {
+    for i in 0..<picture.length() {
+      picture[i] = if i % 4 == 3 { 255.to_byte() } else { (i / 7 * (n + 3) & 255).to_byte() }
+    }
+    ok_or_panic(w.write_video(picture), "write_video")
+    if n < 25 {
+      ok_or_panic(w.write_audio(sound(n)), "write_audio")
+    }
+  }
+  let film = ok_or_panic(w.finish_bytes(), "finish_bytes")
+  ok_or_panic(w.close(), "close")
+  film
+}
+
+fn same_sound(got : AudioFrame, want : AudioFrame) -> Unit {
+  expect(got.pts_us == want.pts_us && got.duration_us == want.duration_us, "time " + got.pts_us.to_string())
+  expect(got.sample_rate == want.sample_rate && got.channels == want.channels, "format")
+  expect(got.samples == want.samples && got.pcm == want.pcm, "sound at " + got.pts_us.to_string())
+}
+
+test "sound alone: all of it first, and then every picture" {
+  for format in ["matroska", "mp4", "mpegts"] {
+    let film = film_with_sound(format, 1)
+    let plain = ok_or_panic(Reader::open_bytes(film, read_options()), "open")
+    let sounds : Array[AudioFrame] = []
+    let pictures : Array[VideoFrame] = []
+    while true {
+      match ok_or_panic(plain.read_frame(), "read_frame") {
+        Some(Video(f)) => pictures.push(f)
+        Some(Audio(f)) => sounds.push(f)
+        None => break
+      }
+    }
+    expect(pictures.length() == 25 && sounds.length() > 30, "the film")
+    let r = ok_or_panic(Reader::open_bytes(film, read_options()), "open")
+    let index = ok_or_panic(r.info(), "info").audio.unwrap_or(-1)
+    let first = ok_or_panic(r.read_frame(), "read_frame")
+    let mut heard = if first is Some(Audio(_)) { 1 } else { 0 }
+    let mut seen = 1 - heard
+    while true {
+      match ok_or_panic(r.read_sound(PLENTY, heard % 2 == 0), "read_sound") {
+        Block(stream, block) => {
+          expect(stream == index, "its stream")
+          same_sound(block, sounds[heard])
+          heard += 1
+        }
+        Over => break
+        _ => panic("sound that is there")
+      }
+    }
+    expect(heard == sounds.length(), "all sound of " + format)
+    while true {
+      match ok_or_panic(r.read_frame(), "read_frame") {
+        Some(Video(f)) => {
+          expect(f.pts_us == pictures[seen].pts_us && f.rgba == pictures[seen].rgba, "picture \{seen}")
+          seen += 1
+        }
+        Some(Audio(_)) => panic("sound twice")
+        None => break
+      }
+    }
+    expect(seen == pictures.length(), "every picture of " + format)
+    ok_or_panic(plain.close(), "close")
+    ok_or_panic(r.close(), "close")
+  }
+}
+
+test "sound alone: silence where a film has none" {
+  let film = film_with_sound("matroska", 5)
+  for few in [false, true] {
+    let r = ok_or_panic(Reader::open_bytes(film, read_options()), "open")
+    let mut end_us = 0L
+    let mut silent_us = 0L
+    let mut pictures = 0
+    let mut open = true
+    // Let the sound come first. With room for just one packet the decoder may still need more before it has a picture.
+    while open {
+      match r.read_sound(if few && end_us >= 1000000L { 1L } else { PLENTY }, true) {
+        Ok(Block(_, f)) => {
+          expect(silent_us == 0L, "sound behind the silence")
+          end_us = f.pts_us + f.duration_us
+        }
+        Ok(Silence(_, f)) => {
+          expect((f.pts_us - end_us).abs() <= 1L, "silence right behind what came before")
+          expect(f.sample_rate == 48000 && f.channels == 2 && f.pcm.length() == f.samples * 4, "its format")
+          expect(f.pcm == Bytes::new(f.pcm.length()), "silence")
+          silent_us += f.duration_us
+          end_us = f.pts_us + f.duration_us
+        }
+        Ok(Over) => open = false
+        Err(e) => panic(e.message())
+        Ok(Later) => panic("all the bytes are here")
+        Ok(Full) => {
+          expect(few, "nobody has to wait for bytes in memory")
+          expect(ok_or_panic(r.read_frame(), "read_frame") is Some(Video(_)), "a picture that waited")
+          pictures += 1
+        }
+      }
+    }
+    expect((pictures > 0) == few, "\{pictures} pictures first")
+    // The last 2 s may still get their sound, unless nobody can look so far ahead.
+    let to_us = if few { 4900000L } else { 2900000L }
+    expect(end_us >= to_us && end_us <= to_us + 200000L, "silence up to " + end_us.to_string())
+    ok_or_panic(r.close(), "close")
+  }
+}
+
+test "sound alone: a full queue, and refusals" {
+  let film = film_with_sound("mpegts", 1)
+  let bell = ok_or_panic(Bell::new(), "Bell::new")
+  let parts = ok_or_panic(Parts::new(bell, "mpegts", timeout_ms=30), "Parts::new")
+  expect(ok_or_panic(parts.give(film), "give"), "taken")
+  ok_or_panic(parts.end(), "end")
+  let r = ok_or_panic(Reader::open_parts(parts, read_options()), "open_parts")
+  let mut blocks = 0
+  // The first packet of video fills the space. No picture has to be decoded or lost by this call.
+  while true {
+    match ok_or_panic(r.read_sound(1L, false), "read_sound") {
+      Block(_, _) => blocks += 1
+      Full => break
+      _ => panic("should have waited for the pictures")
+    }
+  }
+  while true {
+    match ok_or_panic(r.read_sound(PLENTY, false), "read_sound with room") {
+      Block(_, _) => blocks += 1
+      Over => break
+      _ => panic("there is sound, and room enough")
+    }
+  }
+  expect(blocks > 30, "\{blocks} blocks")
+  expect(ok_or_panic(r.read_frame(), "read_frame") is Some(Video(_)), "a picture that waited")
+  expect_err(r.read_sound(0L, false), FfmpegError::BadArg, "no room")
+  ok_or_panic(r.close(), "close")
+  expect_err(r.read_sound(PLENTY, false), FfmpegError::BadHandle, "after close")
+  ok_or_panic(parts.close(), "close")
+  ok_or_panic(bell.close(), "close")
+  let silent = ok_or_panic(Reader::open_bytes(film, ReadOptions::{ ..read_options(), audio: false }), "open")
+  expect_err(silent.read_sound(PLENTY, true), FfmpegError::NoStream, "without sound")
+  ok_or_panic(silent.close(), "close")
+}

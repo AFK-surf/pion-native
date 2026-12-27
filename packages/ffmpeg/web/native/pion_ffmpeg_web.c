@@ -715,8 +715,9 @@ static void job_free(job_t *j) {
     free(j);
 }
 
-// Builds the graph for frames like `f`, whose times are microseconds: `start`, the filters of `c`, `end`.
-static int chain_open(chain_t *c, const AVFrame *f, int video, const char *start, const char *end) {
+// Makes the graph of `chain_open`. GRAPH_AGAIN as with `configure_graph`.
+static int chain_make(chain_t *c, const AVFrame *f, int video, const char *start, const char *end, settled_t *settled) {
+    avfilter_graph_free(&c->graph);
     c->graph = avfilter_graph_alloc();
     AVBufferSrcParameters *par = av_buffersrc_parameters_alloc();
     AVFilterInOut *in = NULL;
@@ -768,7 +769,7 @@ static int chain_open(chain_t *c, const AVFrame *f, int video, const char *start
         rc = avfilter_link(out->filter_ctx, (unsigned)out->pad_idx, c->sink, 0);
     }
     if (rc >= 0) {
-        rc = configure_graph(c->graph);
+        rc = configure_graph(c->graph, settled);
     }
     avfilter_inout_free(&in);
     avfilter_inout_free(&out);
@@ -777,6 +778,17 @@ static int chain_open(chain_t *c, const AVFrame *f, int video, const char *start
     }
     av_free(par);
     av_free(text);
+    return rc;
+}
+
+// Builds the graph for frames like `f`, whose times are microseconds: `start`, the filters of `c`, `end`.
+static int chain_open(chain_t *c, const AVFrame *f, int video, const char *start, const char *end) {
+    settled_t settled = {0};
+    int rc;
+    do {
+        rc = chain_make(c, f, video, start, end, &settled);
+    } while (rc == GRAPH_AGAIN);
+    settled_free(&settled);
     return rc;
 }
 

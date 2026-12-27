@@ -59,8 +59,10 @@ static int make_dir(char *path) { return _mkdir(path); }
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 static int make_dir(char *path) { return mkdtemp(path) != NULL ? 0 : -1; }
 #endif
 
@@ -9543,6 +9545,7 @@ static int lacks_chip(int hevc) { return !vt_decodes(hevc ? kCMVideoCodecType_HE
 #include "pion_ffmpeg_crew_test.h"
 #include "pion_ffmpeg_rgba_test.h"
 #include "pion_ffmpeg_yuv_test.h"
+#include "pion_ffmpeg_scopes_test.h"
 #include "pion_ffmpeg_imm_test.h"
 #include "pion_ffmpeg_list_test.h"
 #include "pion_ffmpeg_nvidia_test.h"
@@ -10353,7 +10356,13 @@ static const test_t TESTS[] = {
     {test_command_text, "command text", ONE_THREAD},
     {test_command_broken, "command broken", 0},
     {test_command_race, "command race", 0},
-    {test_half_answers, "half answers", ONE_THREAD},
+#if defined(PION_FFMPEG_TESTING)
+    {test_scopes, "scopes", ONE_THREAD},
+    {test_scopes_in_a_row, "scopes in a row", ONE_THREAD},
+    {test_scopes_together, "scopes together", ONE_THREAD},
+    {test_scopes_formats, "scopes formats", ONE_THREAD},
+    {test_scopes_films, "scopes films", 0},
+#endif
     {test_small_blurs, "small blurs", ONE_THREAD},
     {test_measured_pictures, "measured pictures", ONE_THREAD},
     {test_stacked_pictures, "stacked pictures", ONE_THREAD},

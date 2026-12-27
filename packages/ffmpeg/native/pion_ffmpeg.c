@@ -9758,6 +9758,11 @@ static _Thread_local lost_text_t *t_lost;
 static const char HEARD[] = " "; // as the format of a line: is `hear_log` still the one that gets them?
 static _Thread_local int t_heard;
 
+// This thread does something that may fail without harm: what FFmpeg logs of it is only for who wants to see everything. All of
+// that, or only that a graph's formats could not be settled.
+enum { TRIES = 1, TRIES_TO_SETTLE };
+static _Thread_local int t_tries;
+
 #if !defined(__EMSCRIPTEN__)
 static void log_as(void *from, int level, const char *format, ...) {
     va_list args;
@@ -9822,7 +9827,8 @@ static void hear_log(void *from, int level, const char *format, va_list args) {
 #endif
         }
     }
-    av_log_default_callback(from, level, format, args);
+    const int tries = t_tries == TRIES || (t_tries == TRIES_TO_SETTLE && strstr(format, "could not choose their formats") != NULL);
+    av_log_default_callback(from, tries && (level & 0xff) < AV_LOG_VERBOSE ? AV_LOG_VERBOSE : level, format, args);
 }
 
 static int is_heard(void) {
@@ -10285,6 +10291,7 @@ static void filter_free(filter_t *f) {
     }
 }
 
+#include "pion_ffmpeg_scopes.h"
 #include "pion_ffmpeg_yuv.h"
 
 static int32_t check_filter_cfg(const int64_t *cfg) {
@@ -10518,18 +10525,11 @@ static int32_t check_loops(const AVFilterGraph *graph) {
 
 #include "pion_ffmpeg_faults.h"
 
-// Makes a graph whose ends are all linked ready to run, and looks at the sizes it came to.
-static int32_t configure_graph(AVFilterGraph *graph) {
+// Makes a graph whose ends are all linked ready to run, and looks at the sizes it came to. GRAPH_AGAIN: make it anew and come here
+// once more, with `settled` as it is now. Whoever opens a graph begins with an empty one and frees it.
+static int32_t configure_graph(AVFilterGraph *graph, settled_t *settled) {
     int32_t st = check_loops(graph);
-    if (st == 0) {
-        ask_first(graph);
-        st = check_halves(graph);
-    }
-    if (st == 0) {
-        int rc = WHY(avfilter_graph_config(graph, NULL));
-        // `scale` of old versions finds an option it does not know only here.
-        st = rc == AVERROR_OPTION_NOT_FOUND ? why_is(PION_FFMPEG_E_FILTER_OPTION) : rc < 0 ? status_of(rc) : 0;
-    }
+    st = st == 0 ? config_graph(graph, settled) : st;
     for (unsigned i = 0; st == 0 && i < graph->nb_filters; i++) {
         const AVFilterContext *ctx = graph->filters[i];
         for (unsigned k = 0; k < ctx->nb_inputs; k++) {
@@ -10545,7 +10545,8 @@ static int32_t configure_graph(AVFilterGraph *graph) {
     return st;
 }
 
-static int32_t filter_start(filter_t *f, const char *names, const int64_t *cfg, int outputs) {
+// GRAPH_AGAIN as with `configure_graph`: free `f` and start with a new one.
+static int32_t filter_start(filter_t *f, const char *names, const int64_t *cfg, int outputs, settled_t *settled) {
     AVFilterInOut *ins = NULL;
     AVFilterInOut *outs = NULL;
     f->n = (int)cfg[PION_FFMPEG_FCFG_INPUTS];
@@ -10590,7 +10591,7 @@ static int32_t filter_start(filter_t *f, const char *names, const int64_t *cfg, 
     for (unsigned i = 0; st == 0 && i < f->graph->nb_filters; i++) {
         will_draw(f->lost, f->graph->filters[i]);
     }
-    st = st == 0 ? configure_graph(f->graph) : st;
+    st = st == 0 ? configure_graph(f->graph, settled) : st;
     return st == 0 ? find_feeds(f) : st;
 }
 
@@ -10622,12 +10623,15 @@ int64_t pion_ffmpeg_filter_open_outputs(const char *names, int64_t names_len, co
     if (st != 0) {
         return st;
     }
-    filter_t *f = filter_new(cfg);
-    if (f == NULL) {
-        return PION_FFMPEG_E_NOMEM;
-    }
-    st = filter_start(f, names, cfg, outputs);
-    f = st == 0 ? end_in_yuv(f, names, cfg, outputs) : f;
+    filter_t *f = NULL;
+    settled_t settled = {0};
+    do {
+        filter_free(f);
+        f = filter_new(cfg);
+        st = f != NULL ? filter_start(f, names, cfg, outputs, &settled) : PION_FFMPEG_E_NOMEM;
+    } while (st == GRAPH_AGAIN);
+    f = st == 0 ? end_in_yuv(f, names, cfg, outputs, &settled) : f;
+    settled_free(&settled);
     int64_t h = st == 0 ? publish(f, PION_FFMPEG_SLOT_FILTER) : st;
     if (h <= 0) {
         filter_free(f);

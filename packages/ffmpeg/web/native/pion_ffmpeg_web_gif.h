@@ -146,7 +146,8 @@ static int gif_graph(gif_t *g, const AVFrame *f) {
         }
     }
     if (rc >= 0) {
-        rc = configure_graph(g->graph);
+        settled_t none = {0}; // none of these filters goes by the one before it
+        rc = configure_graph(g->graph, &none);
     }
     if (rc >= 0 && g->table != NULL) {
         rc = av_buffersrc_add_frame_flags(g->colours, g->table, AV_BUFFERSRC_FLAG_KEEP_REF);

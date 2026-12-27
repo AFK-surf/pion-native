@@ -200,10 +200,14 @@ async function pictures(path) {
   });
 }
 
-/** The hash of each packet of sound. FFmpeg 9 puts what goes with a packet into columns after it. */
-async function soundPackets(path) {
-  const { stdout } = await ffmpeg('-i', path, '-map', '0:a:0', '-c', 'copy', '-f', 'framehash', '-');
+/** One hash per packet. FFmpeg 9 puts what goes with a packet into columns after it. */
+async function packetHashes(path, stream, ...filters) {
+  const { stdout } = await ffmpeg('-i', path, '-map', stream, '-c', 'copy', ...filters, '-f', 'framehash', '-');
   return stdout.toString().split('\n').filter((line) => line && line[0] !== '#').map((line) => line.split(',')[5].trim());
+}
+
+function soundPackets(path) {
+  return packetHashes(path, '0:a:0');
 }
 
 async function streams(path) {
@@ -734,12 +738,17 @@ test('plan copy.bytes matches actual copied bytes from packet index', async () =
   assert.ok(out.plan.copy.bytes - out.bytes < out.bytes * 0.08 + ends, `plan.copy.bytes=${out.plan.copy.bytes} actual=${out.bytes}`);
 });
 
-test('plan copy.bytes is never less than what comes, though pictures are decoded earlier than they are shown', async () => {
+test('the plan counts the copied pictures even when they are decoded before they are shown', async () => {
   // Key pictures as large as many others, each decoded two pictures before it is shown: one that is left out where a stretch begins, or
   // counted where the next one does, is seen in the sum.
   const even = at('num-bytes-b3.mp4');
   await makeNumberedH264(even, { fileId: 1, frames: 240, gop: 60, bf: 3, highDetail: true, crf: 20, audioHz: 440 });
   const packets = async (path) => JSON.parse((await run('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=pts,dts,size,flags', '-of', 'json', path])).stdout).packets.map((p) => ({ pts: Number(p.pts), dts: Number(p.dts), size: Number(p.size), isKey: p.flags.includes('K') }));
+  // All six files have the same H.264 slices. A copied key picture can acquire parameter sets at a join,
+  // so identify pictures by their slices alone, then count the full packets, headers included.
+  const slices = (path) => packetHashes(path, '0:v:0', '-bsf:v', 'filter_units=pass_types=1-5');
+  const original = new Set(await slices(even));
+  assert.equal(original.size, 240);
   const all = await packets(even), tick = all[2].dts - all[1].dts, turn = all[60].pts;
   const key = Math.min(...all.filter(({ isKey }) => isKey).map(({ size }) => size));
   assert.ok(all[0].dts < all[0].pts, 'the film has no picture that is decoded before its time');
@@ -769,12 +778,22 @@ test('plan copy.bytes is never less than what comes, though pictures are decoded
   ]) {
     for (const cuts of stretches) {
       for (const more of mores) {
-        const { plan: { copy }, bytes, copied, sound } = await exported(`${name}.mp4`, edit(cuts.map((cut) => cut.map((s) => s * 1e6)), more));
+        const { plan: { copy }, bytes, path, copied, sound } = await exported(`${name}.mp4`, edit(cuts.map((cut) => cut.map((s) => s * 1e6)), more));
         const of = `${name}, ${JSON.stringify(cuts)} s, sound ${sound}: ${copy.bytes} planned, ${bytes} made`;
         assert.equal(copied, true, of);
         assert.ok(copy.encodedUs ? copy.encodedBytes > 0 && copy.encodedBytes < copy.bytes : copy.encodedBytes === 0, of);
-        assert.ok(bytes <= copy.bytes, `more came than was said: ${of}`);
-        // (what is encoded anew may come to less than was reckoned with)
+        // What the encoder makes can overshoot its target. Do not let an undershoot hide a missing
+        // copied picture either. Check the two parts of the file against their own budgets.
+        const rest = copy.bytes - copy.encodedBytes;
+        let encoded = 0;
+        if (copy.encodedUs) {
+          const [out, hashes] = await Promise.all([packets(path), slices(path)]);
+          assert.equal(hashes.length, out.length, of);
+          for (const [i, packet] of out.entries()) if (!original.has(hashes[i])) encoded += packet.size;
+          const room = copy.reserveBytes - rest;
+          assert.ok(encoded > 0 && encoded <= room, `${of}, ${room} reserved for new pictures, ${encoded} written`);
+        }
+        assert.ok(bytes - encoded <= rest, `${of}, ${rest} for the rest of the file, ${bytes - encoded} written`);
         if (sound !== 'encode' && !copy.smart) assert.ok(copy.bytes - bytes < key / 2, `a picture too many was counted: ${of}, a key picture has ${key}`);
       }
     }

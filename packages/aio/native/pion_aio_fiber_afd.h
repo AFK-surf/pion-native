@@ -1,17 +1,16 @@
 /* The ring of a thread with tasks of its own on Windows is a completion port. A part of `pion_aio_fiber.h`.
  *
  * As on macOS a task only waits here until its socket can be read or written, and then does that itself when its turn has
- * come: so data stay with the system until somebody wants them, and no buffer is held meanwhile. Who tells it is AFD, the
- * driver behind Windows' sockets, which answers questions like `poll` through the port (`asked`): the way of libuv, mio
- * and wepoll, on every Windows. Microsoft has no document for it. That exists for `ProcessSocketNotifications`, which is
- * faster too, but needs Windows 11 or Server 2022: that one is to become the way here, and AFD then stays for older ones,
- * and for two threads that wait for one socket, which only AFD can.
+ * come: so data stay with the system until somebody wants them, and no buffer is held meanwhile. From Windows 11 and Server
+ * 2022 on the socket itself tells the port (`pion_aio_fiber_notes.h`). Before, and for all but one of the threads that wait
+ * for the same socket, AFD does, the driver behind Windows' sockets. It answers questions like `poll` through the port
+ * (`asked`): the way of libuv, mio and wepoll, on every Windows, though Microsoft has no document for it.
  *
- * Each wait is a question of its own. The system writes into it until its packet came, whatever became of the wait
+ * To AFD each wait is a question of its own. The system writes into it until its packet came, whatever became of the wait
  * meanwhile. So it is never on the task's stack, and one that was left early is taken back (`CancelIoEx`) and free again
  * only then. The port is also what other threads wake this one with (`sched_poke`), and the times are the thread's own
  * (`timers`). Files go to the threads of the `Io` that do the same for its batches. */
-enum { KEY_ASKED, KEY_WAKE, KEY_TIME };
+enum { KEY_ASKED, KEY_WAKE, KEY_TIME }; /* anything else is a handle */
 #define AFD_POLL 0x00012024 /* IOCTL_AFD_POLL */
 enum { AFD_RECEIVE = 1, AFD_SEND = 4, AFD_DISCONNECT = 8, AFD_ABORT = 0x10, AFD_LOCAL_CLOSE = 0x20, AFD_ACCEPT = 0x80, AFD_CONNECT_FAIL = 0x100 };
 #define TAKEN_BACK ((NTSTATUS)0xC0000120) /* STATUS_CANCELLED */
@@ -36,6 +35,7 @@ struct asked_block {
   asked all[AT_ONE];
 };
 static unsigned ring_ready(const ring *r) { (void)r; return 0; } /* whatever it told of can go on already */
+#include "pion_aio_fiber_notes.h"
 
 static int32_t asked_more(ring *r) {
   static WCHAR name[] = L"\\Device\\Afd\\Pion";
@@ -83,25 +83,28 @@ static void ask_again(slot *s, const asked *answered) {
 /* Its task goes on, for whatever reason. */
 static void asked_left(ring *r, asked *q) {
   slot *s = q->of;
-  if (s) {
-    mu_lock(&s->mu);
-    if (q->listed) ask_again(s, q->flying ? NULL : q);
-    mu_unlock(&s->mu);
-  } else if (q->flying) take_back(q);
+  mu_lock(&s->mu);
+  if (q->listed) ask_again(s, q->flying ? NULL : q);
+  mu_unlock(&s->mu);
   q->f = NULL;
-  q->of = NULL;
   if (!q->flying) asked_spare(r, q); /* else free once its packet came */
 }
 /* `s` is closed, or sends no more (`mute`), which the system tells nobody who waits until there is room. */
 static void asks_end(slot *s, int mute) {
   mu_lock(&s->mu);
-  if (mute) s->mute = 1;
+  if (mute) atomic_store(&s->mute, 1);
   ask_again(s, NULL);
+  for (const home *h; (h = atomic_load(&s->home)) && h->port && !PostQueuedCompletionStatus(h->port, mute ? NOTE_OUT : NOTE_ERR, (ULONG_PTR)key_of(s), NULL);) {
+    mu_unlock(&s->mu); /* there is no memory for it: but without a word somebody would wait there for ever */
+    Sleep(1);
+    mu_lock(&s->mu);
+  }
   mu_unlock(&s->mu);
 }
 static void fiber_got(fiber *f, int32_t res) {
-  if (f->w) asked_left(&f->on->r, f->w);
-  f->w = NULL;
+  if (f->w.at.next) note_left(&f->on->r, &f->w.at);
+  if (f->w.q) asked_left(&f->on->r, f->w.q);
+  f->w.q = NULL;
   timer_off(f->on, f);
   f->res = res;
   f->in_ring = 0;
@@ -110,7 +113,14 @@ static void fiber_got(fiber *f, int32_t res) {
 }
 static void op_cancel(fiber *f) { fiber_got(f, -ECANCELED); }
 #ifdef PION_AIO_TESTING
-int32_t pion_aio_test_asked(void) { return t_sched ? t_sched->r.flying : 0; } /* so many questions of this thread the system has */
+int32_t pion_aio_test_asked(int32_t lost) {
+  const ring *r = t_sched ? &t_sched->r : NULL;
+  if (!r || !lost) return r ? r->flying : 0;
+  int32_t n = -r->flying;
+  for (const struct asked_block *b = r->blocks; b; b = b->next) n += AT_ONE;
+  for (const asked *q = r->spare; q; q = q->next) n--;
+  return n;
+}
 #endif
 /* What the packet of a question says. An answer about no socket at all is none. */
 static int32_t answer_of(const asked *q) {
@@ -161,7 +171,7 @@ static void ring_ask(sched *s, int64_t wait) {
   wait = timer_wait(s, wait);
   int64_t ms = wait >= LOOK_UP * INT64_C(1000000) || (wait && wait <= FINE && fine_set(r, wait)) ? LOOK_UP : (wait + 999999) / 1000000;
   if (wait) falls_asleep(s);
-  DWORD e = GetQueuedCompletionStatusEx(r->port, got, TURN, &n, (DWORD)ms, FALSE) ? 0 : GetLastError();
+  DWORD e = port_ask(r, got, TURN, &n, (DWORD)ms);
   if (wait) wakes_up(s);
   s->enters++;
   if (e) {
@@ -182,6 +192,7 @@ static void ring_ask(sched *s, int64_t wait) {
         atomic_store(&r->rung, 0); /* before it looks what for: who comes from here on rings again */
         sched_heard(s);
       } else if (got[i].lpCompletionKey == KEY_TIME) r->goes_at = 0;
+      else if (got[i].lpCompletionKey != KEY_ASKED) fed |= note_came(r, (int64_t)got[i].lpCompletionKey, (int32_t)got[i].dwNumberOfBytesTransferred);
       else {
         asked *q = (asked *)(void *)got[i].lpOverlapped;
         q->flying = 0;
@@ -192,7 +203,7 @@ static void ring_ask(sched *s, int64_t wait) {
       }
     }
     told += (int32_t)n;
-    if (n < TURN || !is_apart(s) || !GetQueuedCompletionStatusEx(r->port, got, TURN, &n, 0, FALSE)) n = 0;
+    if (n < TURN || !is_apart(s) || port_ask(r, got, TURN, &n, 0)) n = 0;
   }
   if (!s->seats) crews_fed(s, fed);
   fiber *f;
@@ -202,8 +213,10 @@ static void ring_ask(sched *s, int64_t wait) {
 static int32_t ring_begin(sched *s, int no_ring) {
   (void)no_ring;
   s->wake_fd = -1;
-  s->r.port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
-  return s->r.port ? 0 : last_error();
+  s->r.port = port_new();
+  if (!s->r.port) return last_error();
+  notes_begin(&s->r);
+  return 0;
 }
 /* No task waits any more, but what the last ones left early may still be under way. */
 static void ring_end(sched *s) {
@@ -222,6 +235,11 @@ static void ring_end(sched *s) {
       r->flying--;
     }
   }
+#ifdef PION_AIO_TESTING
+  for (const struct asked_block *b = r->blocks; b; b = b->next)
+    for (int i = 0; i < AT_ONE; i++) if (b->all[i].flying) { fprintf(stderr, "aio: the system still writes into a question whose thread is over\n"); abort(); }
+  if (r->nwants) { fprintf(stderr, "aio: a thread is over that was to tell the system of %d more sockets\n", r->nwants); abort(); }
+#endif
   for (struct asked_block *b = r->blocks, *next; b; b = next) {
     next = b->next;
     CloseHandle(b->afd);
@@ -232,7 +250,11 @@ static void ring_end(sched *s) {
     CloseHandle(r->packet);
     CloseHandle(r->timer);
   }
-  CloseHandle(r->port);
+  if (!r->home) CloseHandle(r->port);
+  else { /* sockets may still have it for theirs */
+    atomic_store(&r->home->over, 1);
+    home_drop(r->home);
+  }
 }
 
 /* ---- Waiting ---- */
@@ -266,6 +288,16 @@ static AWAY int32_t fiber_poll(int fd, short events, slot *of, int64_t deadline)
     if (!me->firm && me->of && (atomic_load(&me->of->cancel) == 1 || atomic_load(&me->of->io->closing))) return -ECANCELED;
   }
 #endif
+  int side = (events & POLLOUT) != 0;
+  gap(25);
+  if (r->home && note_wait(s, of, side)) {
+    if (is_closing(of) || (side && atomic_load(&of->mute))) { /* its packet may have been there before, for nobody */
+      note_left(r, &me->w.at);
+      return 0;
+    }
+    gap(12);
+    return fiber_stop(s, deadline);
+  }
   int32_t bad = r->spare ? 0 : asked_more(r);
   if (bad) return bad;
   asked *q = r->spare;
@@ -276,20 +308,20 @@ static AWAY int32_t fiber_poll(int fd, short events, slot *of, int64_t deadline)
   q->what.one.h = base_of(fd);
   q->what.one.status = 0;
   /* That the peer sends no more is no reason to write, or a task that waits for room would go round and round. */
-  q->what.one.events = events & POLLOUT ? AFD_SEND | AFD_ABORT | AFD_CONNECT_FAIL | AFD_LOCAL_CLOSE
-                                        : AFD_RECEIVE | AFD_DISCONNECT | AFD_ABORT | AFD_ACCEPT | AFD_LOCAL_CLOSE;
+  q->what.one.events = side ? AFD_SEND | AFD_ABORT | AFD_CONNECT_FAIL | AFD_LOCAL_CLOSE
+                            : AFD_RECEIVE | AFD_DISCONNECT | AFD_ABORT | AFD_ACCEPT | AFD_LOCAL_CLOSE;
   q->io.Status = STATUS_PENDING;
   NTSTATUS e = TAKEN_BACK;
-  if (of) mu_lock(&of->mu);
-  if (!of || !of->mute || !(events & POLLOUT))
+  mu_lock(&of->mu);
+  if (!side || !atomic_load(&of->mute))
     e = g_win.ask(q->afd, NULL, NULL, q, &q->io, AFD_POLL, &q->what, sizeof q->what, &q->what, sizeof q->what);
   q->flying = e == STATUS_PENDING;
-  if (of && q->flying) { /* a close either finds it there, or was before, and is seen below */
+  if (q->flying) { /* a close either finds it there, or was before, and is seen below */
     q->listed = 1;
     q->next = of->asks;
     of->asks = q;
   }
-  if (of) mu_unlock(&of->mu);
+  mu_unlock(&of->mu);
   if (!q->flying) { /* it is so already, or cannot be asked: no packet comes */
     q->io.Status = e;
     int32_t res = answer_of(q);
@@ -305,8 +337,8 @@ static AWAY int32_t fiber_poll(int fd, short events, slot *of, int64_t deadline)
   q->f = me;
   q->of = of;
   r->flying++;
-  me->w = q;
-  if (of && is_closing(of)) take_back(q);
+  me->w.q = q;
+  if (is_closing(of)) take_back(q);
   gap(12);
   return fiber_stop(s, deadline);
 }

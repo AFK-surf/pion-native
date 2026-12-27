@@ -38,6 +38,14 @@ typedef NTSTATUS(NTAPI *bind_fn)(HANDLE, HANDLE, HANDLE, void *, void *, NTSTATU
 typedef NTSTATUS(NTAPI *unbind_fn)(HANDLE, BOOLEAN);
 typedef BOOL(WINAPI *wait_fn)(volatile void *, void *, SIZE_T, DWORD);
 typedef void(WINAPI *call_fn)(void *);
+typedef struct note { /* SOCK_NOTIFY_REGISTRATION, which not every compiler has, nor the function */
+  SOCKET socket;
+  int64_t key; /* of a pointer's size */
+  UINT16 events;
+  UINT8 op, trigger;
+  DWORD result;
+} note;
+typedef DWORD(WINAPI *notify_fn)(HANDLE, UINT32, note *, UINT32, ULONG, OVERLAPPED_ENTRY *, UINT32 *);
 static struct {
   open_fn open;
   ask_fn ask;
@@ -47,11 +55,12 @@ static struct {
   unbind_fn unbind;
   wait_fn wait;     /* `WaitOnAddress` and `WakeByAddressSingle` */
   call_fn call;
+  notify_fn notify; /* `ProcessSocketNotifications`, from Windows 11 and Server 2022 on: `pion_aio_fiber_notes.h` */
 } g_win;
 static __attribute__((constructor)) void win_begin(void) {
   for (int i = 0; i < MY_WORDS; i++)
     if ((g_words[i] = TlsAlloc()) == TLS_OUT_OF_INDEXES) { fprintf(stderr, "aio: this program has no thread-local words left\n"); abort(); }
-  HMODULE nt = GetModuleHandleW(L"ntdll.dll"), base = GetModuleHandleW(L"kernelbase.dll");
+  HMODULE nt = GetModuleHandleW(L"ntdll.dll"), base = GetModuleHandleW(L"kernelbase.dll"), net = GetModuleHandleW(L"ws2_32.dll");
   FARPROC f;
 #define FIND(to, from, name) (f = from ? GetProcAddress(from, name) : NULL, memcpy(&g_win.to, &f, sizeof f))
   FIND(open, nt, "NtCreateFile");
@@ -62,6 +71,7 @@ static __attribute__((constructor)) void win_begin(void) {
   FIND(unbind, nt, "NtCancelWaitCompletionPacket");
   FIND(wait, base, "WaitOnAddress");
   FIND(call, base, "WakeByAddressSingle");
+  FIND(notify, net, "ProcessSocketNotifications");
 #undef FIND
 }
 

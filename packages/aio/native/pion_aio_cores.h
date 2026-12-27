@@ -104,11 +104,22 @@ static int32_t usable_cores(void) { /* no limit but the machine's */
   return n < 1 ? 1 : n > 1024 ? 1024 : (int32_t)n;
 }
 #elif defined(_WIN32)
-static int32_t usable_cores(void) { /* the program's own limit, or with more than 64 of them all there are */
-  DWORD_PTR mine = 0, all = 0;
-  DWORD n = GetProcessAffinityMask(GetCurrentProcess(), &mine, &all) && mine ? (DWORD)__builtin_popcountll(mine) : GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-  return n < 1 ? 1 : n > 1024 ? 1024 : (int32_t)n;
+/* More than 64 processors come in groups. A program is told of those in one of them (`mine` of `all`). It has no others, but from
+ * Windows 11 and Server 2022 on it has `every` one there is, unless it was given a limit. */
+static int32_t cores_of(uint64_t mine, uint64_t all, int spans, int32_t every) {
+  int32_t n = mine && (mine != all || !spans) ? __builtin_popcountll(mine) : every;
+  return n < 1 ? 1 : n > 1024 ? 1024 : n;
 }
+static int32_t usable_cores(void) {
+  DWORD_PTR mine = 0, all = 0;
+  if (!GetProcessAffinityMask(GetCurrentProcess(), &mine, &all)) mine = 0;
+  int spans = GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetProcessDefaultCpuSetMasks") != NULL; /* came with that */
+  return cores_of(mine, all, spans, (int32_t)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
+}
+#ifdef PION_AIO_TESTING
+int32_t pion_aio_test_cores_of(uint64_t mine, uint64_t all, int32_t spans, int32_t every); /* `every` 0: as it is here */
+int32_t pion_aio_test_cores_of(uint64_t mine, uint64_t all, int32_t spans, int32_t every) { return every ? cores_of(mine, all, spans, every) : usable_cores(); }
+#endif
 #else
 /* As many as may run at once: the threads' own limit and that of the containers around, whichever is less. */
 static int32_t quota_in(const char *dir) {

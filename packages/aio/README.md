@@ -517,7 +517,7 @@ Processor time for 4 KB of a file on ext4, through the page cache unless it says
 
 An echo server on one core (the one of [zio's benchmarks](bench/zio/README.md), 64 bytes to and fro, `bench/load.c`), all clients without a pause, on four machines of GitHub, two for
 each kernel: with all in order, as before 0.13.0; with groups from 112 busy tasks on, as 0.13.0 and 0.13.1 had them; and as it is now. By turns on the same machine, 16 rounds, each with the
-functions of the program in another order. "More" is against in order. The tables above and those below are from before there were groups.
+functions of the program in another order. "More" is against in order. The tables above and [that of one more machine](#one-more-machine) are from before there were groups.
 
 | Connections | Linux | Answers a second: 0.13.0 and 0.13.1 | now | The slowest 1%: in order | 0.13.0 and 0.13.1 | now | The longest wait now |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -592,102 +592,41 @@ while you compute yourself goes to another core: 20 ms there and 20 ms here take
 
 #### Against zio
 
-[zio](https://github.com/lalinsky/zio) is another `std.Io` written in Zig, here its release 0.20.1 built with Zig 0.17.1. Pinned means
-`.scheduling = .pinned`: a task that has begun stays on its thread, as with `Fibers` before 0.12.0. The rest is what zio does by default. Measured as above, 18 or 36 rounds
-for each number; answers a second against `Fibers` in the same round, and "the same" where the rounds do not tell which is faster. Measured on 26 December 2026,
-before tasks went on [in groups](#many-busy-connections-on-one-core): that changes the rows with 5000 clients on one core most.
+[zio](https://github.com/lalinsky/zio) is another `std.Io` written in Zig. These are [its own benchmarks](bench/zio/README.md), on one core and on the four of GitHub's
+machines (x86-64, Linux 6.8 and 7.0), with its release 0.20.1, Go 1.27.5 and Tokio 1.52.3, on 26 and 27 December 2026. Measured is `Fibers`, which a program has to
+choose: `Backend::Auto`, the default, still gives each task a thread of its own. The numbers say how much more `Fibers` gets done in the same time, from the kind of processor
+where it does worst to the one where it does best, of four: EPYC 7763, 9V74 and 9V45, Xeon 8573C. **Bold** is where it is certainly behind on each of them, and "the same" where the
+machines do not tell which is faster. Where no kind tells by itself, but all machines together do, their one number stands there:
 
-| Cores | Clients | Who talks | Linux | `zio` | `zio`, pinned | The slowest 1%: `Fibers` | `zio` |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | 100 | all | 7.0 | the same | the same | 0.84 ms | 0.85 ms |
-| 1 | 100 | all | 6.8 | **16% more** | **13% more** | 1.2 ms | 1.12 ms |
-| 1 | 100 | half of them, drawn at random | 7.0 | **10% more** | 8% more | 0.4 ms | 0.37 ms |
-| 1 | 100 | half of them, drawn at random | 6.8 | 4% more | 9% more | 0.54 ms | 0.52 ms |
-| 1 | 5000 | all | 7.0 | **27% more** | 19% less | 64 ms | 326 ms |
-| 1 | 5000 | all | 6.8 | **25% more** | 7% less | 83 ms | 481 ms |
-| 1 | 5000 | half of them, drawn at random | 7.0 | **25% more** | 3% less | 34 ms | 158 ms |
-| 1 | 5000 | half of them, drawn at random | 6.8 | **19% more** | 15% less | 41 ms | 232 ms |
-| 2 | 100 | all | 7.0 | the same | 2% more | 0.59 ms | 0.53 ms |
-| 2 | 100 | all | 6.8 | the same | 1% more | 1.04 ms | 0.98 ms |
-| 2 | 100 | half of them, drawn at random | 7.0 | the same | 1% more | 0.31 ms | 0.27 ms |
-| 2 | 100 | half of them, drawn at random | 6.8 | the same | the same | 0.54 ms | 0.51 ms |
-| 2 | 100 | half of them, all on one core | 7.0 | **60% more** | 7% more | 0.33 ms | 0.3 ms |
-| 2 | 100 | half of them, all on one core | 6.8 | **40% more** | 3% less | 0.5 ms | 0.64 ms |
-| 2 | 5000 | all | 7.0 | the same | 9% less | 29 ms | 115 ms |
-| 2 | 5000 | all | 6.8 | 3% more | the same | 42 ms | 43 ms |
-| 2 | 5000 | half of them, drawn at random | 7.0 | **15% more** | 4% less | 14 ms | 74 ms |
-| 2 | 5000 | half of them, drawn at random | 6.8 | 4% more | 4% more | 18 ms | 93 ms |
-| 2 | 5000 | half of them, all on one core | 7.0 | **96% more** | 2% more | 22 ms | 74 ms |
-| 2 | 5000 | half of them, all on one core | 6.8 | **63% more** | 6% more | 26 ms | 29 ms |
-
-Processor time for 4 KB of a file, µs (ext4, through the page cache):
-
-| | Cores | Linux | `Fibers` | `zio` |
+| | zio, one core | zio, four cores | Go, four cores | Tokio, four cores |
 | --- | --- | --- | --- | --- |
-| Read, in memory, one at a time | 1 | 7.0 | **1.2** | 1.9 |
-| Read, in memory, one at a time | 1 | 6.8 | **1.6** | 2.2 |
-| Read, in memory, 32 at a time | 1 | 7.0 | 1.1 | 1.1 |
-| Read, in memory, 32 at a time | 1 | 6.8 | 1.3 | 1.3 |
-| Write, one at a time | 1 | 7.0 | **4.3** | 12.3 |
-| Write, one at a time | 1 | 6.8 | **2.1** | 10.2 |
-| Write, 32 at a time | 1 | 7.0 | **4.6** | 5.4 |
-| Write, 32 at a time | 1 | 6.8 | **2.2** | 3.4 |
-| Read, in memory, one at a time | 2 | 7.0 | **1.2** | 1.9 |
-| Read, in memory, one at a time | 2 | 6.8 | **1.6** | 2.2 |
-| Read, in memory, 32 at a time | 2 | 7.0 | 1.6 | **1.5** |
-| Read, in memory, 32 at a time | 2 | 6.8 | 1.9 | **1.7** |
-| Write, one at a time | 2 | 7.0 | **4.3** | 31.4 |
-| Write, one at a time | 2 | 6.8 | **2.0** | 29.0 |
-| Write, 32 at a time | 2 | 7.0 | **8.9** | 12.0 |
-| Write, 32 at a time | 2 | 6.8 | **3.0** | 4.9 |
+| 10,000 tasks that do nothing, `start` | −4.1 to +60% | +170 to +354% | −32 to +16% | +95 to +234% |
+| the same, `concurrent` | −47 to +12% | +58 to +109% | **−60 to −46%** | +13 to +54% |
+| 10,000 tasks that sleep for 10 ms, `start` | −1.2 to 0% | +22 to +37% | **−46 to −36%** | **−63 to −57%** |
+| the same, `concurrent` | −2.6 to −1.1% | +16 to +32% | **−48 to −39%** | **−65 to −58%** |
+| Two tasks send a number to and fro | +26 to +145% | −6.9 to +21% | +167 to +213% | +300 to +432% |
+| 100 such pairs | +22 to +104% | +1.4 to +24% | +43 to +112% | −5.6 to +48% |
+| 1000 tasks send to one | −15 to +136% | +119 to +231% | +60 to +227% | +38 to +95% |
+| One task sends to 1000 | 0 to +35% | +119 to +200% | +33 to +146% | +53 to +125% |
+| 1000 send to one, which works on each number | +3.8 to +5.9% | +1.2 to +8.0% | −5.1 to +7.7% | +13 to +23% |
+| One sends to 1000, which work on each number | the same | +6.4 to +12% | **−11 to −7.9%** | −15 to +1.2% |
+| 1 connection, 4 KB to and fro | the same | 0 to +6.2% | +5.9 to +13% | the same |
+| 1000 connections, 64 bytes to and fro | −5.2 to 0% | the same | +5.2 to +7.9% | the same |
+| 64 connections, 16 messages of 64 bytes at once | the same | +2.5 to +3.1% | −1.9 to 0% | **−7.0 to −6.2%** |
+| 1 connection, the server only receives | the same | the same | −1.2 to +8.8% | 0 to +2.3% |
+| 8 connections, the server only receives | the same | −4.3 to +0.9% | −7.4 to −1.8% | −8.0 to −3.8% |
+| 1 connection, the server only sends | the same | the same | −6.3 to +0.9% | −4.9% |
+| 8 connections, the server only sends | the same | −6.0% | **−9.1 to −6.1%** | **−11 to −5.3%** |
+| HTTP, 128 connections | the same | −1.0 to +3.1% | +1.2 to +3.9% | −3.4 to +5.2% |
+| HTTP, 512 connections | the same | +1.4 to +4.6% | +3.6 to +6.6% | −2.1 to 0% |
 
-**Where the lead of `zio` with 5000 clients on one core comes from.** The queue at its hand holds 256 tasks. The rest wait in a shared one, from which
-a busy core takes 3 at a time. So it serves the same few clients again and again: fast, since what they need is still in the processor's
-cache, while the others wait. With a queue that holds everybody, so that all take turns, it is slower than `Fibers`, where all did too when this was
-measured. By now `Fibers` also lets some go on again and again, but nobody waits for more than 0.3 s. Here with clients that wait a little after an answer before they send again:
-
-| Sends again after | Linux | `zio` | `zio` taking turns | The slowest 1%: `Fibers` | `zio` | The longest wait: `Fibers` | `zio` |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| at once | 7.0 | **26% more** | 18% less | 64 ms | 326 ms | 65 ms | 960 ms |
-| at once | 6.8 | **19% more** | 8% less | 57 ms | 326 ms | 58 ms | 961 ms |
-| 0.2 ms | 7.0 | **27% more** | 27% less | 54 ms | 324 ms | 55 ms | 806 ms |
-| 0.2 ms | 6.8 | 9% more | 3% less | 43 ms | 324 ms | 44 ms | 810 ms |
-| 1 ms | 7.0 | **13% more** | 28% less | 53 ms | 336 ms | 54 ms | 834 ms |
-| 1 ms | 6.8 | 5% more | 6% less | 44 ms | 245 ms | 45 ms | 644 ms |
-| 5 ms | 7.0 | 3% more | 25% less | 50 ms | 318 ms | 51 ms | 817 ms |
-| 5 ms | 6.8 | 6% less | 7% less | 41 ms | 296 ms | 45 ms | 753 ms |
-
-- **With a busy core and clients that send again within 1 ms, `zio` gives 5 to 27% more answers a second.**
-- **The slowest 1% then wait 5 to 8 times as long, and the longest wait comes close to a second.**
-- **When the core is not busy it takes 5 to 8% more processor time for an answer**, and both answer 99% of the messages within 1 ms:
-
-| 5000 clients, one core, messages a second in all | Linux | `Fibers`, one answer | `zio` | `zio`, pinned |
-| --- | --- | --- | --- | --- |
-| 30,000 | 7.0 | 18.2 µs | 6% more | 6% more |
-| 30,000 | 6.8 | 12.4 µs | 7% more | 8% more |
-| 50,000 | 7.0 | 16.9 µs | 5% more | 6% more |
-| 50,000 | 6.8 | 11.1 µs | 6% more | 5% more |
-
-#### Passing messages on four cores
-
-In [zio's queue benchmark](bench/zio/README.md), 100 pairs of tasks pass 100,000 messages in all. The clock includes
-starting the tasks and waiting for them to finish. Preparing stack guards together saves time at the start, so the
-saving is smaller when the same tasks go on for longer: with a million messages it was 2 to 5%.
-
-Time in milliseconds on four logical CPUs, with release builds and the default alignment, on 26 December 2026.
-Each machine ran each version of `Fibers` 108 times and both versions of the zio 0.20.1 program 54 times each.
-We took the median for each program and the faster of the two for zio. The last two columns compare times on
-the same machine. Each row gives the median across machines of that kind. A positive difference means `Fibers` took longer.
-
-| Processor | Linux | Machines | Before | Now | zio | Change | Against zio |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Xeon 6973P-C | 6.8 | 2 | 4.26 | 3.81 | 4.44 | −10.6% | −14.3% |
-| EPYC 7763 | 6.8 | 2 | 7.21 | 6.11 | 6.12 | −15.2% | 0.0% |
-| EPYC 9V74 | 6.8 | 4 | 5.16 | 4.78 | 4.71 | −7.3% | −0.7% |
-| EPYC 7763 | 7.0 | 1 | 6.56 | 5.16 | 5.37 | −21.4% | −4.0% |
-| Xeon 8573C | 7.0 | 3 | 5.14 | 4.59 | 5.39 | −10.2% | −14.8% |
-| EPYC 9V45 | 7.0 | 2 | 3.93 | 3.46 | 3.27 | −11.8% | +5.8% |
-| EPYC 9V74 | 7.0 | 1 | 4.60 | 3.98 | 3.95 | −13.5% | +0.9% |
+- **Ten thousand tasks that sleep at once are where it is furthest behind**: with four cores they take 1.6 to 1.9 times as long as in Go and 2.4 to 2.9 times as long as in
+  Tokio. Each has a stack of its own, and most of the time goes into making new stacks. With one core that takes as long in `zio`.
+- **Who passes messages faster on one core depends on the processor**: `zio` takes a lock for each message, `Fibers` none, and
+  [what such a lock costs](bench/zio/README.md#on-one-core-it-depends-on-the-processor) differs by a factor of three.
+- **`concurrent` gives a Future that somebody may wait for, `start` does not.** Nor do the tasks of `zio` and Go, so the rows with `start` hold against these two, and those with
+  `concurrent` against Tokio.
+- [All cells for each kind of processor](bench/zio/README.md#what-came-out), on how many machines they were measured, and how.
 
 #### Without io_uring
 
@@ -735,9 +674,6 @@ core for the server:
   that only waits like that gave 40,500 answers a second, the library 39,000, one that sleeps in `recv` 46,600, and Zig
   44,300, there with 9% of the clients left without any answer for 2 s.
 - **`recv_all` costs 15% more than `recv`** (6.1 µs an answer against 5.3), where it had cost less on 6.8 and 7.0.
-- With two cores `Fibers` gave 281,000 answers a second when all talk (Zig's `Evented`: 232,000), 276,000 when a half drawn at
-  random does (260,000), and 123,000 when all who talk are on one core (250,000: **half of Zig's**). That was before 0.12.0,
-  when a task never changed its core; nobody has measured it there since.
 
 Processor time for 4 KB of a file through the page cache, µs: btrfs does far more for a write than ext4, so there is less to gain.
 
@@ -751,8 +687,11 @@ Processor time for 4 KB of a file through the page cache, µs: btrfs does far mo
 Where it loses:
 
 - **Small tasks take longer with several cores than with one**, see [the table](#more-than-one-core).
-- **Against zio**: a third to a half fewer answers when those who talk are on one of two cores (before 0.12.0, when no task changed its core; not measured again since); 16 to 21% fewer with 5000 busy clients on one core, where
-  zio lets some of them wait far longer (before tasks went on in groups, not measured again since); up to 14% fewer with 100 clients on one core. See [the tables](#against-zio).
+- **Against Go and Tokio**: with four cores ten thousand tasks that sleep at once take 1.6 to 1.9 times as long as in Go, and 2.4 to 2.9 times as long as in Tokio. With eight connections that
+  only send or only receive these two get 2 to 13% more done, and Go 9 to 12% more where one task sends to a thousand that work on what they get. With one core Go passes messages from one
+  task to a thousand 1.2 to 2.2 times as fast. See [the full table](bench/zio/README.md#what-came-out).
+- **Against zio**, on the EPYC 7763 and 9V74 alone: with one core 11 to 15% less where a thousand tasks send to one, with four cores 3 to 7% less where two tasks send a number to and
+  fro. With eight connections that the server only sends to, 6% less on four cores.
 - **Against a loop by hand** it takes some 7% more with 5000 busy clients, up to 15% more when they are not busy, and
   some 13 KB for each client where that takes nothing.
 - **One small read from memory** costs 0.2 to 0.3 µs more than `pread`, which is a sixth on Linux 6.8 and two fifths

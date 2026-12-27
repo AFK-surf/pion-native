@@ -469,13 +469,22 @@ typedef struct overlay {
     uint8_t *packed; // the image as it was given, by `pack`, until then
     int left, top;   // of the pixels at its left and above it, 1 where it begins between those that share colours
     int given_width, given_height;
-    struct overlay *next; // lies on this one
+    int nth;              // of all that were given: it lies on those before it
+    struct overlay *next; // in the list that it is in
 } overlay_t;
 
 static void overlay_free(overlay_t *o) {
     free(o->adds[0]); // and what the others point to
     free(o->packed);
     free(o);
+}
+
+static void overlays_free(overlay_t *o) {
+    while (o != NULL) {
+        overlay_t *next = o->next;
+        overlay_free(o);
+        o = next;
+    }
 }
 
 // A piece of the frame, which alone is seen in the frames from `first` to `end`, see pion_ffmpeg_web_job_views.
@@ -554,7 +563,10 @@ typedef struct job {
     AVFrame *newest;            // with covers, the picture that came last: the next one says until when it is on screen
     int64_t newest_us, newest_dur;
     int64_t after_us[2];        // when the first two pictures behind the part begin, as far as the packets said it; INT64_MAX: none did
-    overlay_t *overlays;        // the lowest one first
+    overlay_t *overlays;        // those whose time has come, the lowest one first
+    overlay_t *coming;          // the others, that which comes first in front: there can be thousands, and no picture goes through them
+    overlay_t *coming_put;      // the one of these that was given last; NULL once its time has come
+    int n_overlays;             // that were given
     int64_t late_us;            // what begins by then in the output is late; INT64_MIN: nothing
     int64_t left_us;            // where the next one begins after one that was left out, or 0
     piece_t *pieces;            // in the order of their frames
@@ -696,11 +708,8 @@ static void job_free(job_t *j) {
     free(j->copy.pending_win_ends);
     av_packet_free(&j->copy.held_pkt);
     smart_free(&j->copy.smart);
-    while (j->overlays != NULL) {
-        overlay_t *o = j->overlays;
-        j->overlays = o->next;
-        overlay_free(o);
-    }
+    overlays_free(j->overlays);
+    overlays_free(j->coming);
     free(j->parts);
     free(j->texts);
     free(j->inputs);
@@ -1139,14 +1148,47 @@ static int cover_held(job_t *j) {
     return 0;
 }
 
+// Keeps an overlay until its time comes. Thousands are given in the order in which they begin, but maybe behind others that begin
+// later than all of them: so its place is looked for from the one before it on.
+static void overlay_wait(job_t *j, overlay_t *o) {
+    overlay_t **at = j->coming_put != NULL && j->coming_put->from_us <= o->from_us ? &j->coming_put->next : &j->coming;
+    while (*at != NULL && (*at)->from_us <= o->from_us) {
+        at = &(*at)->next;
+    }
+    o->next = *at;
+    *at = o;
+    j->coming_put = o;
+}
+
+// Those that begin by `us` are looked at for each picture from now on, each above all that were given before it. Thousands may begin with
+// one picture: the place of each is looked for from the one before it on, as in `overlay_wait`.
+static void overlays_begin(job_t *j, int64_t us) {
+    overlay_t *put = NULL;
+    while (j->coming != NULL && j->coming->from_us <= us) {
+        overlay_t *o = j->coming;
+        j->coming = o->next;
+        if (j->coming_put == o) {
+            j->coming_put = NULL;
+        }
+        overlay_t **at = put != NULL && put->nth < o->nth ? &put->next : &j->overlays;
+        while (*at != NULL && (*at)->nth < o->nth) {
+            at = &(*at)->next;
+        }
+        o->next = *at;
+        *at = o;
+        put = o;
+    }
+}
+
 // The next picture of the output into `j->out`, as `pull_joined` says, with the overlays that are seen at its time.
 static int pull_video(job_t *j) {
     AVFrame *f = j->out;
     int rc = pull_joined(j);
-    if (rc != 1 || j->overlays == NULL) {
+    if (rc != 1 || (j->overlays == NULL && j->coming == NULL)) {
         return rc;
     }
     const int64_t us = av_rescale_q(f->pts, av_buffersink_get_time_base(j->video.sink), US);
+    overlays_begin(j, us);
     int is_mine = 0; // a picture that is shown again shares its memory with the one before
     for (overlay_t **at = &j->overlays; *at != NULL;) {
         overlay_t *o = *at;
@@ -1156,9 +1198,6 @@ static int pull_video(job_t *j) {
             continue;
         }
         at = &o->next;
-        if (us < o->from_us) {
-            continue;
-        }
         if (f->format != AV_PIX_FMT_YUV420P || o->x + o->width > f->width || o->y + o->height > f->height) {
             return PION_FFMPEG_E_BAD_ARG; // the filters do not end in the pictures of the output
         }
@@ -8096,7 +8135,7 @@ int32_t pion_ffmpeg_web_job_restart(int64_t h, const char *texts, int64_t texts_
                                     int32_t n_parts, int32_t near_ok) {
     web_clear_why();
     ENTER_JOB(j)
-    if (!j->preview || j->sounds || j->n_inputs != 1 || j->overlays != NULL) { // whose times are those of the parts before
+    if (!j->preview || j->sounds || j->n_inputs != 1 || j->overlays != NULL || j->coming != NULL) { // whose times are those of the parts before
         return leave(s, PION_FFMPEG_E_BAD_ARG);
     }
     int32_t st = set_work(j, texts, texts_len, 1, parts, n_parts);
@@ -8421,12 +8460,9 @@ int32_t pion_ffmpeg_web_job_overlay(int64_t h, const uint8_t *rgba, int32_t widt
     // Colours belong to four pixels, so the image gets an empty line where it begins or ends between them.
     const int left = x & 1, top = y & 1;
     *o = (overlay_t){.from_us = from_us, .until_us = until_us, .x = x - left, .y = y - top, .width = (left + width + 1) & ~1,
-                     .height = (top + height + 1) & ~1, .packed = packed, .left = left, .top = top, .given_width = width, .given_height = height};
-    overlay_t **last = &j->overlays;
-    while (*last != NULL) {
-        last = &(*last)->next;
-    }
-    *last = o;
+                     .height = (top + height + 1) & ~1, .packed = packed, .left = left, .top = top, .given_width = width, .given_height = height,
+                     .nth = j->n_overlays++};
+    overlay_wait(j, o);
     return leave(s, 0);
 }
 

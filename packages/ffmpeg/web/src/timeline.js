@@ -26,6 +26,7 @@ export class Timeline {
   before = null; // may be on screen where the part begins: the last that begins by then, else the first of all
   times = null; // of the picture that came last, `{ fromUs, untilUs }` in its file: the next one says until when
   begun = false; // the part has a picture
+  shows = false; // and one of them is in `shown`, or was
   part = 0;
   atUs = 0; // where the part begins, counted from the first frame
   over = false;
@@ -61,7 +62,9 @@ export class Timeline {
       this.before = null;
     }
     this.showBefore();
-    this.show({ picture, times }, this.atUs + sped(us - startUs, speed));
+    // Where the one that is on screen as the part begins was given up, the first of the part's own stands in for it.
+    this.show({ picture, times }, this.shows ? this.atUs + sped(us - startUs, speed) : this.atUs);
+    this.shows = true;
   }
 
   showBefore() {
@@ -71,6 +74,7 @@ export class Timeline {
     this.before = null;
     if (before.times.fromUs > fromUs) before.times.fromUs = 0; // the first of all, which is on screen from the start of its file on
     this.show(before, this.atUs);
+    this.shows = true;
   }
 
   /** Pictures were given up. `leadUs`: when the one begins that is on screen as the part begins; none from before it is shown in its place. */
@@ -107,7 +111,7 @@ export class Timeline {
     this.showBefore();
     const { startUs, endUs, speed } = this.parts[this.part];
     this.atUs += sped(endUs - startUs, speed);
-    this.begun = false;
+    this.begun = this.shows = false;
     this.part++;
   }
 

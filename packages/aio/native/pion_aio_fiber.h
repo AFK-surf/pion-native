@@ -140,8 +140,10 @@ struct fiber {
   fiber *before, *behind; /* `here`: those that run a task on this thread, once `waited` */
   int32_t res, in_ring; /* in_ring: 1 the kernel tells when it goes on, ONLY_TIME it waits for `lim` alone, IN_SET it is in the list of an `in_set` */
   limit lim;
-  int32_t roams, moves; /* what it waits for lets it move: 1, only the kernel ends the wait, 2, only another task; it is on its way to another thread */
+  int8_t roams, moves; /* what it waits for lets it move: 1, only the kernel ends the wait, 2, only another task; it is on its way to another thread */
+  int8_t brought; /* it counts in `nnew` */
   _Atomic int32_t loose; /* with 2: its stack is at rest, so whoever wakes it may take it along, see `fiber_along` */
+  seat *from;     /* another thread took it from there, and it counts in `taken` */
   /* `bare_at` of `pion_aio_chan.h`, for one that waits at a thread without a bit. Not on its stack, which in the child of a
    * `fork` may be another thread's by then. */
   uint64_t key;   /* its thread, and what it waits for */
@@ -243,6 +245,7 @@ struct sched {
   fiber *timers;                /* whose time is over first */
   seat *seats;                  /* one for each Io with more cores that has a group here */
   _Atomic int32_t seated;       /* whether it has any, for `stall_watch` */
+  int32_t nnew;                 /* so many of `ready` lay there and have not begun, see `fresh_begin` */
   int32_t odd;                  /* see `sched_next` */
   int32_t talks;                /* one of its tasks waited for another one, or woke one: see `sched_talks` */
   int64_t switches, enters;
@@ -644,6 +647,7 @@ static void sched_ask(sched *s, int64_t wait) {
 static unsigned ring_ready(const ring *r);
 #endif
 static int fresh_begin(sched *s);
+static void taken_over(fiber *f);
 static int32_t woken_here(const sched *s);
 static int sched_next(sched *s);
 static void sched_idle(sched *s);
@@ -814,7 +818,8 @@ PLAINLY void fiber_some(sched *s, int over, const int cores) { /* `cores`: the t
     f = ready_take(s, cores);
     if (s->owed > 0) s->owed--;
     if (!f->run) break;
-    if (!f->of->in->at) s->nahead--;
+    if (!cores || !f->of->in->at) s->nahead--;
+    else s->nnew -= f->brought;
     if (over) { /* nothing of this stack is needed any more, so there is nothing to switch */
       fiber *me = s->cur;
       stack_lend(f, me->stack);
@@ -838,7 +843,8 @@ PLAINLY void fiber_some(sched *s, int over, const int cores) { /* `cores`: the t
     else s->starved = f;
     s->starved_last = f;
     if (!atomic_fetch_add(&g_starved, 1)) stacks_lack();
-    if (!f->of->in->at) s->nahead++;
+    if (!cores || !f->of->in->at) s->nahead++;
+    else s->nnew += f->brought;
     /* A woken task already has a stack. If we wait only for the ready queue, we can keep
      * retrying the new tasks forever without running the one that could give a stack back.
      * There is none in the hand: `sched_next` took it out before this loop, and no task has run since. */
@@ -955,6 +961,7 @@ static int fiber_list(sched *s, fiber *f) { /* 1: the caller has to tell that th
 }
 static void fiber_told(sched *s) {
 #ifdef PION_AIO_TESTING
+  has_none(); /* or whoever needs that lock meanwhile sleeps and is woken too */
   if (atomic_load(&g_post_gap)) pause_us(atomic_load(&g_post_gap));
 #endif
   sched_poke(s);
@@ -976,6 +983,14 @@ static io_t *fiber_wake(fiber *f) {
   case TO_TELL: fiber_told(s);
   }
   return call;
+}
+/* The same with the Io's lock held, for one that waits with `fiber_park`: that thread is to be told once the lock is free, see
+ * `to_tell`. */
+static sched *fiber_waited(fiber *f) {
+  sched *s = f->on;
+  if (s != t_sched) return fiber_list(s, f) ? s : NULL;
+  fiber_resume(f);
+  return NULL;
 }
 static void posted_lay(sched *s, fiber *f);
 static void sched_posted(sched *s, const fiber *but) {
@@ -2030,6 +2045,7 @@ static AWAY sched *fiber_over(fiber *me) {
   s->since = 0;
   if (me->room_own) own_drop(me);
   if (me->waited) here_drop(s, me);
+  if (me->from) taken_over(me); /* before its group may be over, and with that who has the seat */
   group *g = me->leaves;
   me->leaves = NULL;
   if (g) task_gone(g); /* from here on the group may be over, on another thread too */

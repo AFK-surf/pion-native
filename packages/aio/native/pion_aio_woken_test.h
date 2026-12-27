@@ -7,7 +7,7 @@ int64_t pion_aio_test_unstuck(void), pion_aio_test_woken_looks(void), pion_aio_t
 int64_t pion_aio_test_guest_looks(void);
 void pion_aio_test_doze(int64_t ns), pion_aio_test_rob(int32_t yes), pion_aio_test_quick(int32_t yes), pion_aio_test_get_on(int32_t yes);
 void pion_aio_test_second(int64_t ns), pion_aio_test_soon(int64_t *out), pion_aio_test_ready_next(void);
-enum { HERE_IDLE, HERE_LOOKS, HERE_DOZES, HERE_HAND, HERE_RING, HERE_PACE, HERE_SLOW, HERE_TALKS, HERE_GAVE_UP, HERE_LACKS };
+enum { HERE_IDLE, HERE_LOOKS, HERE_DOZES, HERE_HAND, HERE_RING, HERE_PACE, HERE_SLOW, HERE_TALKS, HERE_GAVE_UP, HERE_LACKS, HERE_FRESH, HERE_TAKEN, HERE_ASLEEP, HERE_LASTS };
 #define HERE(what) pion_aio_test_here(HERE_##what) /* threads of this Io with nothing to do, and so on; of this thread; of this task */
 #if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
 #define ROBBED 300
@@ -73,7 +73,7 @@ static void says_so(fjob *j) {
  * woken here, so not all of them get as far as that. */
 static int are_away(const waker *w) {
   if (w->way == ROUSES) return HERE(IDLE) && HERE(DOZES);
-  return HERE(IDLE) && !HERE(LOOKS) && (w->way != KEPT || w->alone || g_cores > 2 || HERE(GAVE_UP));
+  return HERE(ASLEEP) && !HERE(LOOKS) && (w->way != KEPT || w->alone || g_cores > 2 || HERE(GAVE_UP));
 }
 static void wakes_one(fjob *j) {
   waker *w = (waker *)(uintptr_t)j->a;
@@ -211,7 +211,7 @@ static void test_woken_here(int64_t io, int32_t many) {
       CHECK(comes_here(j[i].in, back, &g_naps.held));
     }
     for (int i = 1; many == MANY_WOKEN && i < g_cores; i++) { k[i] = (fjob){.f = has_a_core, .io = io}; fgo(&k[i]); while (!k[i].got) {} }
-    if (many < MANY_WOKEN) while (HERE(IDLE) < g_cores - 1 || HERE(LOOKS)) {}
+    if (many < MANY_WOKEN) while (HERE(ASLEEP) < g_cores - 1 || HERE(LOOKS)) {}
     __wrap_pion_chan_close(g_naps.hold[0]);
     atomic_store(&g_naps.over, 1);
     pion_aio_group_exit();
@@ -519,6 +519,7 @@ static void test_woken_watch_in_time(int64_t io) {
 static void only_naps(fjob *j) {
   j->got = 1;
   while (!HERE(GAVE_UP) || HERE(LOOKS)) {}
+  IS(pion_aio_sleep(j->io, 1), 0); /* a thread that took this task looks on once for more of them (`lingers`) */
   int64_t looked = pion_aio_test_woken_looks(), calls = pion_aio_test_watch_calls(), from = now_us();
   for (int i = 0; i < 50; i++) IS(pion_aio_sleep(j->io, 1), 0);
   IS(pion_aio_test_woken_looks(), looked);
@@ -741,7 +742,7 @@ static void test_woken_of_two(void) {
       while (atomic_load(&w.waits) <= i) IS(pion_aio_sleep(io[i], 1), 0); /* so it waits here */
     }
     atomic_store(&w.leave, 1);
-    while (!HERE(IDLE) || HERE(LOOKS) || !HERE(IDLE + 16) || HERE(LOOKS + 16)) {}
+    while (!HERE(ASLEEP) || HERE(LOOKS) || !HERE(ASLEEP + 16) || HERE(LOOKS + 16)) {}
     __wrap_pion_chan_close(w.c);
     while (atomic_load(&w.ran) < 2) {}
     pion_aio_group_exit();

@@ -734,12 +734,27 @@ static int side_by_side(void) {
   if (!n) atomic_store_explicit(&g_beside, n = usable_cores(), memory_order_relaxed);
   return n > 1;
 }
+#ifdef PION_AIO_TESTING
+static _Atomic int32_t g_far_asks; /* so often a wait had to call this */
+int32_t pion_aio_test_far_asks(void);
+int32_t pion_aio_test_far_asks(void) { return atomic_load(&g_far_asks); }
+#endif
 static AWAY int may_look_far(void) {
-  if (t_pass && t_pass--) return 0;
   const sched *s = t_sched;
+#ifdef PION_AIO_TESTING
+  atomic_fetch_add(&g_far_asks, 1);
+#endif
+  if (!t_far && (!AWAKE() || LASTS(s->seats->io) > LASTS_MOST || !side_by_side())) return 0;
+  if (t_pass && t_pass--) return 0;
   return !(can_go(s) || fresh_here(s) || atomic_load_explicit(&s->posted, memory_order_relaxed));
 }
-static int may_look_on(void) { return t_sched && t_far && may_look_far(); }
+/* What others took from this thread, and what does not last long, is as good as that. But first of all it is asked whether there
+ * is something in the thread's hand: with several cores that is so in each wait of two tasks that talk to each other, and to
+ * find that out behind a call took them 51 instructions more for each message, of 614 (`test_fresh_talks`). */
+static inline __attribute__((always_inline)) int may_look_on(void) {
+  const sched *s = t_sched;
+  return s && !soon_of(s) && (t_far || (s->seats && !s->nready && atomic_load_explicit(&s->seats->taken, memory_order_relaxed) > 0)) && may_look_far();
+}
 #ifdef PION_AIO_TESTING
 static _Atomic int32_t g_looked;
 int32_t pion_aio_test_looked(void);
@@ -753,7 +768,7 @@ static void look_on(channel *c, waiter *w) {
 #endif
   if (t_sched && t_sched->since) pace_of(t_sched); /* that is as good as a stop */
   int64_t from = now_ns();
-  for (int64_t end = from + LOOK_ON_NS;;) {
+  for (int64_t end = from + (t_far ? LOOK_ON_NS : AWAKE());;) {
     for (int i = 0; i < 32; i++) {
       if (atomic_load_explicit(&w->got, memory_order_acquire) != WAITING) { t_vain = 0; looked_on(from); return; }
       relax();
@@ -846,12 +861,12 @@ QUICK int32_t chan_wait(channel *c, waiter *w, int side, int64_t until, task *so
   if (away && until == FOREVER) return chan_waits(c, w, side, FOREVER, soft, 1);
   return away ? chan_wait_away(c, w, side, until, soft) : chan_waits(c, w, side, until, soft, 0);
 }
-QUICK void waiter_new(waiter *w, int64_t v, task *soft) {
+QUICK void waiter_new(waiter *w, int64_t v, task *soft, const int own) {
   w->f = t_sched ? t_sched->cur : NULL;
   w->party = w->comes = !w->f ? THREADS : t_sched->party;
   if (__builtin_expect(!w->party, 0)) party_new(w);
   w->v = v;
-  w->up = may_look_on();
+  w->up = !own && may_look_on(); /* where only this thread has been so far, nothing comes from another one */
   w->far = w->told = 0;
 #ifdef PION_AIO_TESTING
   if (soft) gap(10);
@@ -887,7 +902,7 @@ QUICK int32_t chan_sends(channel *c, int64_t v, int64_t until, task *soft, const
     if (r == WAITING && t_sched) fiber_turn(); /* it may be asked again and again */
     return soft ? r > 0 : r;
   }
-  waiter_new(&w, v, soft);
+  waiter_new(&w, v, soft, b.own);
   if (__builtin_expect(!w.comes, 0)) bare_queue(c, &w, SEND);
   else queue(c, &w, SEND);
   leave_it(c, b.own);
@@ -928,7 +943,7 @@ QUICK int32_t chan_recvs(channel *c, int64_t *out, int64_t until, task *soft, co
     if (r && t_sched) fiber_turn();
     return soft ? r > 0 : r;
   }
-  waiter_new(&w, 0, soft);
+  waiter_new(&w, 0, soft, b.own);
   if (__builtin_expect(!w.comes, 0)) bare_queue(c, &w, RECV);
   else queue(c, &w, RECV);
   leave_it(c, b.own);

@@ -20,12 +20,14 @@ a hand (`soon_rob`) is one step here, too: `test_woken_robbed` is for how.
   pion_aio_cores_model.py <setup> [fix]   one of them, with the shortest way there
 
 PyPy is several times as fast as CPython here. The biggest setups have tens of millions of states, and take gigabytes and up
-to an hour each. `one` has more, so it is gone through in 56 parts: each has three given tasks (who starts it, and for which
+to an hour each; with `MODEL_GB=4` none gets more than that. `one` has more, so it is gone through in 56 parts: each has three given tasks (who starts it, and for which
 guest), and any three are one part. Where `wakes` is given so many are put into a ring; which guest they are for makes no
 difference, since a guest takes none while there is another one. Whoever looked in vain may look a few times more
-(`STAYS_FOR`), and does so only while somebody runs: here it may do so any number of times, and always.
+(`STAYS_FOR`), and does so only while somebody runs: here it may do so any number of times, and always. So may one that
+looks for tasks that have not begun, which in C is only who just had such a one, or was called and came too late, for some us
+(`lingers`), and here anybody.
 """
-import itertools, sys, time
+import itertools, os, sys, time
 from collections import deque
 
 # setup: Ios as (hired at the start, most hired); guests as the Ios each has a group in; tasks that may be started; those that
@@ -356,8 +358,9 @@ class Model:
             if S[v][IDLE] == 1: seat(v, IDLE, 2); return [(f'makes seat {v} look', go(('poke', v, k, then)))]
             io(k, WATCHED, 0); return [('which has something to do again', go(('call', 1, k, 1 if self.on['lost'] else hire, then)))]
         if op == 'poke':
-            v, k, then = pc[1:]; o = self.seats[v][1]
-            q = T_[o]; T_[o] = (q[0], 1, *q[2:]); io(k, LOCK, -1)
+            v, k, then = pc[1:3] + pc[-1:]; o = self.seats[v][1]
+            if len(pc) == 4: io(k, LOCK, -1); return [('is done with the lock', go(('poke', v, k, 0, then)))]
+            q = T_[o]; T_[o] = (q[0], 1, *q[2:])
             return [('wakes it', go(then))]
         if op == 'born':
             v = own[0]; k = self.seats[v][0]
@@ -376,7 +379,7 @@ class Model:
             return [('has hired', go(then))]
         if op == 'idle':
             i, a = pc[1], pc[2]
-            some = pc[3] if len(pc) > 3 else 0 # 1: it looks again soon, 4: it was called to look, 8 and 16: see `spin`
+            some = pc[3] if len(pc) > 3 else 0 # 1: it looks again soon, 4: it was called to look, 8 and 16: see `spin`, 32: beside the one that looks
             if i == len(own): some &= 3
             if i == len(own) and some & 2: return [('goes on', go(('late', 0, some & 1)))]
             if i == len(own): return [('sleeps' + (' a little' if some else ''), go(('ask', some)))]
@@ -390,10 +393,10 @@ class Model:
             if a == 1: io(k, NIDLE, I[k][NIDLE] + 1); return [('counts as idle', go(('idle', i, 2, some)))]
             if a == 2:
                 if I[k][LAID] and self.takes(I, v) and self.on['laid']: return [('sees that a woken one lies there', go(('idle', i, 13, some)))]
-                looks = self.stays and (self.takes(I, v) or not self.on['may'])
-                if some & 4 and looks: return [('will look, as it was called', go(('idle', i, 13, some)))]
+                looks = self.takes(I, v) or not self.on['may']
+                if some & 4 and looks and self.stays: return [('will look, as it was called', go(('idle', i, 13, some)))]
                 r = [('sees that something lies there', go(('idle', i, 3, some)))] if I[k][NFRESH] else [('sees nothing', go(nxt))]
-                if looks: r.append(('will look all the same', go(('idle', i, 13, some))))
+                if looks: r.append(('will look all the same', go(('idle', i, 13, some)))) # it just had one, or looks for woken ones
                 return r
             if a == 3: return lock(k, ('idle', i, 4, some))
             if a == 13: return lock(k, ('idle', i, 5, some))
@@ -402,15 +405,16 @@ class Model:
                 io(k, LOCK, -1); return [('cannot run it', go(nxt))]
             if a == 5: # `looks_for_woken` or `seat_sees`, with the lock
                 io(k, LOCK, -1)
-                if I[k][WATCHED]: return [('somebody looks', go(nxt))]
+                if I[k][WATCHED]: return [('somebody looks', go(nxt))] + ([('somebody looks, and it does so once, too', go(('idle', i, 17, some)))] if I[k][NFRESH] else [])
                 r = []
                 may = self.takes(I, v) or not self.on['may']
                 if not self.sees(S, I, v) and not (may and (I[k][LAID] or some & 4)): r.append(('has no reason any more', go(nxt)))
-                if self.sees(S, I, v) or (may and (I[k][LAID] or self.stays)):
+                if self.sees(S, I, v) or may:
                     io(k, LOCK, t); io(k, WATCHED, 1); r.append(('will look', go(('idle', i, 6, some))))
                 return r
             if a == 6: seat(v, IDLE, 2); io(k, LOCK, -1); return [('looks', go(('idle', i, 7, some)))]
             if a == 16: return lock(k, ('look', i, 0, some))
+            if a == 17: return lock(k, ('look', i, 0, some | 32))
             if a == 7 and W: return lock(k, ('rings', i, 0, some) if I[k][LAID] else ('note', i, some)) if self.takes(I, v) else [('may not take one', go(('idle', i, 16, some)))]
             if a == 7:
                 if I[k][LAID] and (self.takes(I, v) or not self.on['own']): return [('looks for woken ones', go(('idle', i, 14, some)))]
@@ -447,7 +451,8 @@ class Model:
                 if S[x][IDLE] == 1: seat(x, IDLE, 2)
                 return [(f'makes seat {x} look, if that still sleeps', go(('passes', i, x, 2, some)))]
             if a == 2: seat(v, IDLE, 1); return [('is idle only', go(('passes', i, x, 3, some)))]
-            o = self.seats[x][1]; q = T_[o]; T_[o] = (q[0], 1, *q[2:]); io(k, LOCK, -1)
+            if a == 3: io(k, LOCK, -1); return [('is done with the lock', go(('passes', i, x, 4, some)))]
+            o = self.seats[x][1]; q = T_[o]; T_[o] = (q[0], 1, *q[2:])
             return [('wakes it', go(('idle', i + 1, 0, some)))]
         if op == 'rings': # `woken_look`, with the lock
             i, j, some = pc[1:]
@@ -516,7 +521,8 @@ class Model:
         if op == 'look':
             i, j, some = pc[1:]
             w = own[i]; k = self.seats[w][0]; vs = self.of_io[k]
-            if j == len(vs): io(k, LOCK, -1); return [('found none', go(('idle', i, 8, some)))]
+            if j == len(vs) and some & 32: io(k, LOCK, -1); return [('found none', go(('idle', i + 1, 0, some & 31)))]
+            if j == len(vs): io(k, LOCK, -1); return [('found none', go(('idle', i, 8, some))), ('found none, and looks once more', go(('idle', i, 16, some)))]
             v = vs[j]
             on = go(('look', i, j + 1, some))
             if v == w or not S[v][LISTED] or not S[v][LIE]: return [('.', on)]
@@ -529,8 +535,12 @@ class Model:
             i, v, x, j, some = pc[1:]
             k = self.seats[v][0]
             if not take(v, x): return [('too late', go(('look', i, j + 1, some)))]
-            io(k, NFRESH, I_[k][NFRESH] - 1); io(k, LOCK, -1); give(x)
-            return [(f'gives it to seat {x}', go(('begin', len(own), 1) if self.seats[x][1] == t else ('idle', i, 8, some)))]
+            io(k, NFRESH, I_[k][NFRESH] - 1); io(k, LOCK, -1)
+            return [(f'takes it for seat {x}', go(('gives', i, x, some)))]
+        if op == 'gives':
+            i, x, some = pc[1:]
+            give(x)
+            return [(f'gives it to seat {x}', go(('begin', len(own), 1) if self.seats[x][1] == t else ('idle', i + 1, 0, some & 31) if some & 32 else ('idle', i, 8, some)))]
         if op == 'ask':
             r = []
             if poked and home: r.append(('wakes', go(('heard', home, ('begin', 0, 1)), poked=0, posted=0, ready=1 if posted else ready, home=0)))
@@ -638,6 +648,13 @@ def one(setup, off=(), show=False, tasks=None):
     if show and why: print('\n'.join('    ' + x for x in way))
     return why
 
+def alone():
+    """A worker gets at most so much memory, and ends with the one that started it: left behind it went on until the machine was full."""
+    import ctypes, resource, signal
+    most = int(os.environ.get('MODEL_GB', 12)) << 30
+    resource.setrlimit(resource.RLIMIT_AS, (most, most))
+    if sys.platform == 'linux': ctypes.CDLL(None).prctl(1, signal.SIGKILL) # PR_SET_PDEATHSIG
+
 if __name__ == '__main__':
     import multiprocessing as mp
     a = sys.argv[1:]
@@ -646,7 +663,7 @@ if __name__ == '__main__':
     jobs = [] if named else [(FIXES[f][0], (f,)) for f in FIXES]
     for s in [named] if named else [s for s in SETUPS if not a or s not in BIG]:
         jobs += [(s, (), False, list(x)) for x in PARTS[s]] if s in PARTS else [(s, ())]
-    with mp.get_context('fork').Pool(min(4, mp.cpu_count()), maxtasksperchild=1) as p: r = p.starmap(one, jobs, chunksize=1)
+    with mp.get_context('fork').Pool(min(4, mp.cpu_count()), alone, maxtasksperchild=1) as p: r = p.starmap(one, jobs, chunksize=1)
     fail = [f'{j[0]} {"without " + j[1][0] if j[1] else "as it is"}' for j, why in zip(jobs, r) if bool(why) != bool(j[1])]
     print('NOT AS IT HAS TO BE: ' + ', '.join(fail) if fail else 'all as it has to be')
     sys.exit(bool(fail))

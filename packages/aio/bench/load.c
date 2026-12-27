@@ -2,6 +2,7 @@
 // load <port> <connections> <seconds> <server cpus> <client cpus> <client threads> -- <server> <arguments...>
 #include "sys.h"
 
+#include <math.h>
 #include <sched.h>
 #include <signal.h>
 #include <sys/wait.h>
@@ -27,6 +28,7 @@ static void cpus(const char *s, cpu_set_t *c) {
   for (char *p = strtok(d, ","); p; p = strtok(0, ",")) CPU_SET(atoi(p), c);
   free(d);
 }
+static th *T0;
 static void *client(void *v) {
   th *t = v;
   sched_setaffinity(0, sizeof ccpu, &ccpu);
@@ -40,8 +42,10 @@ static void *client(void *v) {
     if (write(t->fds[i], b, M) != M) DIE("write");
   }
   // RATE: requests a second of all threads together; answered connections wait
-  // their turn in a ring.
+  // their turn in a ring. UNEVEN: some come close together and some far apart, as from people who know nothing of each other.
   double rate = getenv("RATE") ? atof(getenv("RATE")) / nthr : 0;
+  unsigned short draw[3] = {7, 7, (unsigned short)(t - T0)};
+  int uneven = getenv("UNEVEN") && atoi(getenv("UNEVEN"));
   int *q = calloc((size_t)conns + 1, 4);
   int qh = 0, ql = 0;
   int64_t next = now_ns();
@@ -99,7 +103,7 @@ static void *client(void *v) {
         int i = q[qh];
         qh = (qh + 1) % (conns + 1);
         ql--;
-        next += (int64_t)(1e9 / rate);
+        next += (int64_t)(1e9 / rate * (uneven ? -log(1 - erand48(draw)) : 1));
         t->t0[i] = now_ns();
         if (write(t->fds[i], b, M) != M) DIE("write");
       }
@@ -211,6 +215,39 @@ static int switches_of(int pid, long *id, long *used, int max) { // how often ea
   if (x) closedir(x);
   return n;
 }
+static long slept_of(int pid) { // how often all of them together did
+  static long id[256], n[256];
+  int k = switches_of(pid, id, n, 256);
+  long sum = 0;
+  for (int i = 0; i < k; i++) sum += n[i];
+  return sum;
+}
+static double idle_of(const cpu_set_t *of) { // idle time of these processors together, in s; whoever has none of it left is at its limit
+  char l[512];
+  FILE *f = fopen("/proc/stat", "r");
+  double sum = 0;
+  while (f && fgets(l, sizeof l, f)) {
+    int k;
+    double i, w;
+    if (!strncmp(l, "cpu", 3) && l[3] != ' ' && sscanf(l + 3, "%d %*f %*f %*f %lf %lf", &k, &i, &w) == 3 && CPU_ISSET(k, of)) sum += i + w;
+  }
+  if (f) fclose(f);
+  return sum / (double)sysconf(_SC_CLK_TCK);
+}
+static double waited_of(void) { // so long the threads of this program could have gone on but had no processor, in s, as the kernel counts it
+  char f[300];
+  struct dirent *e;
+  double sum = 0, w;
+  DIR *x = opendir("/proc/self/task");
+  while (x && (e = readdir(x))) {
+    snprintf(f, sizeof f, "/proc/self/task/%s/schedstat", e->d_name);
+    FILE *y = e->d_name[0] == '.' ? NULL : fopen(f, "r");
+    if (y && fscanf(y, "%*f %lf", &w) == 1) sum += w / 1e9;
+    if (y) fclose(y);
+  }
+  if (x) closedir(x);
+  return sum;
+}
 int main(int c, char **v) {
   if (c < 9) return 2;
   port = atoi(v[1]);
@@ -219,6 +256,8 @@ int main(int c, char **v) {
   nthr = atoi(v[6]);
   if (nthr > conns) nthr = conns;
   cpus(v[5], &ccpu);
+  cpu_set_t scpu;
+  cpus(v[4], &scpu);
   signal(SIGPIPE, SIG_IGN);
   int pp[2];
   if (pipe(pp)) DIE("pipe");
@@ -328,6 +367,7 @@ int main(int c, char **v) {
   int hold = getenv("HOLD") ? atoi(getenv("HOLD")) : 0;
   atomic_store(&held, hold > 0);
   pthread_t p[64];
+  T0 = t;
   for (int i = 0; i < nthr; i++) pthread_create(&p[i], 0, client, &t[i]);
   pthread_t q[3];
   if (base) {
@@ -341,17 +381,22 @@ int main(int c, char **v) {
   usleep(getenv("WARM") ? atoi(getenv("WARM")) * 1000 : 300000);
   clockid_t ck;
   if (clock_getcpuclockid(pid, &ck)) DIE("clock");
-  int64_t w0 = now_ns(), c0 = cpu_ns(ck);
+  double si0 = idle_of(&scpu), ci0 = idle_of(&ccpu), cw0 = waited_of();
+  int64_t w0 = now_ns(), c0 = cpu_ns(ck), o0 = cpu_ns(CLOCK_PROCESS_CPUTIME_ID); // own: what the clients take
   double n0[3], n1[3];
   static long i0[256], u0[256], i1[256], u1[256];
   int k0 = threads_of(pid, i0, u0, 256);
+  long s0 = slept_of(pid);
   net(n0);
   int came = atomic_load(&answered);
   atomic_store(&phase, 1);
   usleep((useconds_t)(secs * 1e6));
+  double cw1 = waited_of(); // while its threads are still there
   atomic_store(&phase, 2);
-  int64_t w1 = now_ns(), c1 = cpu_ns(ck);
+  int64_t w1 = now_ns(), c1 = cpu_ns(ck), o1 = cpu_ns(CLOCK_PROCESS_CPUTIME_ID);
+  double si1 = idle_of(&scpu), ci1 = idle_of(&ccpu);
   int k1 = threads_of(pid, i1, u1, 256);
+  long s1 = slept_of(pid);
   long most = 0, sum = 0;
   for (int i = 0; i < k1; i++) {
     for (int j = 0; j < k0; j++)
@@ -386,9 +431,10 @@ int main(int c, char **v) {
   }
   printf("rps %.0f p50us %.0f p99us %.0f cpu%% %.0f ns/req %.0f segs/req %.2f "
          "delack/req %.3f rssK %ld pteK %ld thr %ld "
-         "half %.0f all %.0f in %d none %d maxus %.0f most%% %.0f\n",
+         "half %.0f all %.0f in %d none %d maxus %.0f most%% %.0f sleeps/req %.3f clients%% %.0f clients-ns/req %.0f clients-wait%% %.0f clients-idle%% %.0f idle%% %.0f\n",
          done / ((w1 - w0) / 1e9), all[nl / 2] / 1e3, all[nl * 99 / 100] / 1e3, 100.0 * (c1 - c0) / (w1 - w0),
          (double)(c1 - c0) / done, (n1[0] - n0[0]) / done, (n1[1] - n0[1]) / done, rss, pte, nt,
-         t_half ? (t_half - begin) / 1e6 : -1, t_all ? (t_all - begin) / 1e6 : -1, came, none, nl ? all[nl - 1] / 1e3 : -1, sum ? 100.0 * most / sum : -1);
+         t_half ? (t_half - begin) / 1e6 : -1, t_all ? (t_all - begin) / 1e6 : -1, came, none, nl ? all[nl - 1] / 1e3 : -1, sum ? 100.0 * most / sum : -1, (double)(s1 - s0) / done,
+         100.0 * (o1 - o0) / (w1 - w0), (double)(o1 - o0) / done, 1e11 * (cw1 - cw0) / (w1 - w0), 1e11 * (ci1 - ci0) / (w1 - w0), 1e11 * (si1 - si0) / (w1 - w0));
   return 0;
 }

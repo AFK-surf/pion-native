@@ -1,0 +1,2 @@
+| A `seek` in an MP4 or MOV decoded up to two stretches between keyframes more than it needs, for some places near a keyframe: in a film that was trimmed without encoding it anew just behind each, by up to some pictures, and with open GOPs just before each | It decodes from the last keyframe on that is shown by then | Nothing; such a `seek` takes less time, in a large film by seconds |
+| 在 MP4 和 MOV 里 `seek` 到关键帧附近的某些位置，会多解码一到两段（一段是相邻两个关键帧之间的画面）：不重新编码就剪过开头的影片，是每个关键帧后面的几张；用开放式 GOP 的影片，是每个关键帧前面的几张 | 只从那个时刻以前显示的最后一个关键帧开始解码 | 不用改；这样的 `seek` 变快了，大影片能快几秒 |

@@ -39,12 +39,23 @@ fn relay_test_socketpair(w : World) -> (Int, Int) {
 }
 
 fn relay_test_conn(id : Int, fd : Int) -> RelayClientConn {
+  let peer_ip = match relay_peer_ip(fd) {
+    Some(ip) => ip
+    None => {
+      let ip = Bytes::new(4)
+      ip[0] = (127).to_byte()
+      ip[3] = (1).to_byte()
+      ip
+    }
+  }
   RelayClientConn::{
     id: id,
     fd: fd,
-    peer_ip: relay_conn_peer_ip(id),
+    peer_ip: peer_ip,
+    opened_ms: monotonic_ms(),
     peer_id: 0,
     pkt_conn: 0UL,
+    pkt_ip_key: "",
     outer_tls: None,
     mode: RelayConnMode::TcpMeet,
     read_buf: Bytes::new(0),
@@ -1052,14 +1063,15 @@ test "pending_close closes immediately on WS Text or corrupt frame, enforces quo
 
   // (d) pending_close_after_rx expires cleanly at closing_deadline_ms.
   let (p4, c4, f4, core4, a4, _b4, ap4, bp4) = relay_test_pair(w)
+  let pkt_ip_counts4 : Map[String, Int] = Map::new()
   let t0 = monotonic_ms()
   a4.pending_rx = Bytes::new(128)
   a4.read_credit = 0
   relay_arm_pending_close(w, p4, c4, a4, t0)
   expect(a4.pending_close_after_rx && relay_max_read_bytes(c4, a4) == 0, "armed pending_close_after_rx")
-  relay_expire_closing_conns(w, p4, c4, f4, core4, t0 + relay_closing_drain_timeout_ms - 1L)
+  relay_expire_closing_conns(w, p4, c4, f4, pkt_to_id, pkt_ip_counts4, core4, pkt_server, t0 + relay_closing_drain_timeout_ms - 1L)
   expect(c4.length() == 2, "pending_close not expired before deadline")
-  relay_expire_closing_conns(w, p4, c4, f4, core4, t0 + relay_closing_drain_timeout_ms)
+  relay_expire_closing_conns(w, p4, c4, f4, pkt_to_id, pkt_ip_counts4, core4, pkt_server, t0 + relay_closing_drain_timeout_ms)
   expect(
     c4.length() == 0 && f4.length() == 0 && core4.next_deadline_ms().is_none(),
     "pending_close expired cleanly: c4=" +
@@ -1388,6 +1400,7 @@ fn relay_test_read_all_until_eof(w : World, fd : Int, timeout_ms : Int64) -> Byt
   expect(net::poller_add(w, poller, fd, net::EV_READ), "read_all poller_add")
   let deadline = monotonic_ms() + timeout_ms
   let sb = StringBuilder::with_capacity(256)
+  let mut got_eof = false
   while monotonic_ms() < deadline {
     let rem = deadline - monotonic_ms()
     if rem <= 0L { break }
@@ -1397,7 +1410,10 @@ fn relay_test_read_all_until_eof(w : World, fd : Int, timeout_ms : Int64) -> Byt
         let slice = if rem < 250L { rem.to_int() } else { 250 }
         let _ = net::poller_wait_result(w, poller, slice)
       }
-      net::IoResult::Eof => break
+      net::IoResult::Eof => {
+        got_eof = true
+        break
+      }
       net::IoResult::Error => {
         net::poller_close(w, poller)
         panic("read_all expected clean EOF, got socket error")
@@ -1405,6 +1421,7 @@ fn relay_test_read_all_until_eof(w : World, fd : Int, timeout_ms : Int64) -> Byt
     }
   }
   net::poller_close(w, poller)
+  expect(got_eof, "read_all timed out before EOF")
   sb.to_string().to_bytes()
 }
 
@@ -1622,6 +1639,11 @@ test "pkt Replaced closing drain expires silent peer at 1000 ms and closes on EO
   guard net::poller_new(w) is Ok(poller) && seep::RelayCore::new(None) is Ok(core) else {
     panic("replaced timeout fixture")
   }
+  guard seep_quic::RelayServer::new(seep_quic::RelayServerConfig::default(), RelayEntropy::{}) is Ok(pkt_server) else {
+    panic("pkt_server")
+  }
+  let pkt_to_id : Map[UInt64, Int] = Map::new()
+  let pkt_ip_counts : Map[String, Int] = Map::new()
   let conns : Map[Int, RelayClientConn] = Map::new()
   let fd_to_id : Map[Int, Int] = Map::new()
   let (fd, peer) = relay_test_socketpair(w)
@@ -1646,9 +1668,9 @@ test "pkt Replaced closing drain expires silent peer at 1000 ms and closes on EO
   expect(got_close == expected_close, "peer received exact Close(4009, replaced) frame")
 
   // Silent peer stays open at t0 + 999 ms and is reclaimed at t0 + 1000 ms.
-  relay_expire_closing_conns(w, poller, conns, fd_to_id, core, t0 + 999L)
+  relay_expire_closing_conns(w, poller, conns, fd_to_id, pkt_to_id, pkt_ip_counts, core, pkt_server, t0 + 999L)
   expect(conns.length() == 1 && fd_to_id.length() == 1, "silent peer still open at t0 + 999 ms")
-  relay_expire_closing_conns(w, poller, conns, fd_to_id, core, t0 + 1000L)
+  relay_expire_closing_conns(w, poller, conns, fd_to_id, pkt_to_id, pkt_ip_counts, core, pkt_server, t0 + 1000L)
   expect(conns.length() == 0 && fd_to_id.length() == 0, "silent peer closed at t0 + 1000 ms")
   relay_test_expect_eof(w, peer, 1000L, "silent peer timeout EOF")
   tcp_close(w, peer)
@@ -1733,4 +1755,91 @@ test "pkt Replaced closing drain closes connection at 64 KiB discard cap" (w : W
   expect(c.discarded_rx_bytes == 65536, "discarded bytes capped at 65536")
   tcp_close(w, peer)
   net::poller_close(w, poller)
+}
+
+test "serve_relay_loop enforces real peer IP 8-slot limit returning 429 on 9th concurrent Listen" (w : World) {
+  guard relay_bind(w, "127.0.0.1", 0) is Ok((lfd, wk, relay)) else {
+    panic("relay_bind")
+  }
+  let port = relay.port
+  scope(w, fn(s) {
+    let _ = spawn(s, fn() {
+      guard seep::RelayCore::new(None) is Ok(core) else { panic("RelayCore") }
+      serve_relay_loop(w, lfd, wk, relay, core)
+    })
+    let url = "ws://127.0.0.1:" + port.to_string()
+    let streams : Array[RelayStream] = []
+    for i in 0..<8 {
+      let slot = relay_test_pattern(32, 100 + i)
+      match dial_meet_ws(w, url, seep::MeetRequest::{ role: .Listen, slot: slot, mac: None }, .PairingSlot, 3000) {
+        Ok(st) => streams.push(st)
+        Err(e) => {
+          for prev in streams { prev.close(w) }
+          relay.stop(w)
+          panic("listen #" + i.to_string() + " unexpectedly failed: " + e.to_string())
+        }
+      }
+    }
+    // 9th concurrent Listen from the same loopback IP must be rejected with HTTP 429.
+    let slot9 = relay_test_pattern(32, 199)
+    let ninth = dial_meet_ws(w, url, seep::MeetRequest::{ role: .Listen, slot: slot9, mac: None }, .PairingSlot, 3000)
+    match ninth {
+      Ok(st) => {
+        st.close(w)
+        for prev in streams { prev.close(w) }
+        relay.stop(w)
+        panic("9th concurrent Listen from same IP must be rejected with 429")
+      }
+      Err(e) => {
+        let msg = e.to_string()
+        expect(msg.contains("http_status=429"), "expected 429 on 9th Listen, got: " + msg)
+      }
+    }
+    for st in streams { st.close(w) }
+    relay.stop(w)
+  })
+}
+
+test "serve_relay_loop closes slow Detecting and WsHandshake connections after pre-handshake timeout" (w : World) {
+  guard relay_bind(w, "127.0.0.1", 0) is Ok((lfd, wk, relay)) else {
+    panic("relay_bind")
+  }
+  let port = relay.port
+  scope(w, fn(s) {
+    let _ = spawn(s, fn() {
+      guard seep::RelayCore::new(None) is Ok(core) else { panic("RelayCore") }
+      serve_relay_loop_internal(w, lfd, wk, relay, core, None, None, 60L)
+    })
+
+    // 1. Detecting stall: connect and send nothing.
+    guard dial::tcp_connect_timeout(w, "127.0.0.1", port, 2000) is Ok(fd1) else {
+      relay.stop(w)
+      panic("connect detecting stall")
+    }
+    expect(net::tcp_set_nonblock_result(w, fd1, true).is_ok(), "nonblock fd1")
+    relay_test_expect_eof(w, fd1, 1500L, "Detecting stall closed after timeout")
+    tcp_close(w, fd1)
+
+    // 2. WsHandshake stall: send partial HTTP GET without header terminator.
+    guard dial::tcp_connect_timeout(w, "127.0.0.1", port, 2000) is Ok(fd2) else {
+      relay.stop(w)
+      panic("connect ws handshake stall")
+    }
+    expect(net::tcp_set_nonblock_result(w, fd2, true).is_ok(), "nonblock fd2")
+    relay_test_write_all_bounded(w, fd2, "GET /v1/pkt HTTP/1.1\r\nHost: 127.0.0.1\r\n".to_bytes(), 1000L)
+    relay_test_expect_eof(w, fd2, 1500L, "WsHandshake stall closed after timeout")
+    tcp_close(w, fd2)
+
+    // 3. TcpMeet partial header stall: send 4-byte "SEEP" prefix and stop.
+    guard dial::tcp_connect_timeout(w, "127.0.0.1", port, 2000) is Ok(fd3) else {
+      relay.stop(w)
+      panic("connect tcp meet stall")
+    }
+    expect(net::tcp_set_nonblock_result(w, fd3, true).is_ok(), "nonblock fd3")
+    relay_test_write_all_bounded(w, fd3, "SEEP".to_bytes(), 1000L)
+    relay_test_expect_eof(w, fd3, 1500L, "TcpMeet 4-byte SEEP stall closed after timeout")
+    tcp_close(w, fd3)
+
+    relay.stop(w)
+  })
 }

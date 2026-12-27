@@ -285,6 +285,7 @@ fn close_transport(w : World, conn : TransportConn) -> Unit {
       if alert.length() > 0 {
         let _ = tcp_write(w, fd, bytes_to_raw_string(alert))
       }
+      let _ = tc.transport_closed()
       tcp_close(w, fd)
     }
   }
@@ -1453,6 +1454,8 @@ fn HttpHop::open_connection(
       let start_outs = match tc.start() {
         Ok(o) => o
         Err(fail) => {
+          let _ = tc.close()
+          let _ = tc.transport_closed()
           tcp_close(w, fd)
           return Err(RuntimeError::Network("tls13 start: " + tls13::tls_error_message(fail.error)))
         }
@@ -1464,6 +1467,8 @@ fn HttpHop::open_connection(
           match write_all_transport(w, TransportConn::Plain(fd), rec, self.policy.write_timeout_ms) {
             Ok(_) => ()
             Err(e) => {
+              let _ = tc.close()
+              let _ = tc.transport_closed()
               tcp_close(w, fd)
               return Err(e)
             }
@@ -1476,10 +1481,14 @@ fn HttpHop::open_connection(
         let raw = match read_chunk_transport(w, TransportConn::Plain(fd), 16384, self.policy.read_timeout_ms) {
           Ok(Some(b)) => b
           Ok(None) => {
+            let _ = tc.close()
+            let _ = tc.transport_closed()
             tcp_close(w, fd)
             return Err(RuntimeError::Closed)
           }
           Err(e) => {
+            let _ = tc.close()
+            let _ = tc.transport_closed()
             tcp_close(w, fd)
             return Err(e)
           }
@@ -1490,6 +1499,8 @@ fn HttpHop::open_connection(
             if fail.alert.length() > 0 {
               let _ = write_all_transport(w, TransportConn::Plain(fd), fail.alert, self.policy.write_timeout_ms)
             }
+            let _ = tc.close()
+            let _ = tc.transport_closed()
             tcp_close(w, fd)
             return Err(RuntimeError::Network("tls13 handshake: " + tls13::tls_error_message(fail.error)))
           }
@@ -1501,11 +1512,15 @@ fn HttpHop::open_connection(
             match write_all_transport(w, TransportConn::Plain(fd), rec, self.policy.write_timeout_ms) {
               Ok(_) => ()
               Err(e) => {
+                let _ = tc.close()
+                let _ = tc.transport_closed()
                 tcp_close(w, fd)
                 return Err(e)
               }
             }
             tls13::Output::PeerClosed => {
+              let _ = tc.close()
+              let _ = tc.transport_closed()
               tcp_close(w, fd)
               return Err(RuntimeError::Closed)
             }

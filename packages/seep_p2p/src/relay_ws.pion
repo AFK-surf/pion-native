@@ -11,6 +11,8 @@ let relay_backoff_min_ms : Int64 = 200L
 let relay_backoff_max_ms : Int64 = 30000L
 let relay_upgrade_timeout_us : Int64 = 5000000L
 let relay_ws_max_msg : Int = 1024 * 1024
+let relay_pkt_tx_high_water : Int = 256 * 1024
+let relay_tx_buf_max : Int = 1024 * 1024
 
 ///| Trust anchor policy for outer `wss://` TLS 1.3 connections to a packet relay.
 pub enum RelayTrustMode {
@@ -67,7 +69,9 @@ fn build_relay_tls_client(
     p256_secret: entropy.random_bytes(32),
     mlkem_seed: entropy.random_bytes(64),
   }
-  match tls13::TlsClient::new(cfg, tls_ent) {
+  let res = tls13::TlsClient::new(cfg, tls_ent)
+  tls_ent.wipe()
+  match res {
     Ok(tc) => Some(tc)
     Err(_) => None
   }
@@ -236,6 +240,7 @@ struct RelayWsConn {
   mut last_poll_us : Int64
   mut last_activity_us : Int64
   mut ready_reported : Bool
+  mut pending_disconnected : Bool
 }
 
 fn RelayWsConn::new(
@@ -268,6 +273,7 @@ fn RelayWsConn::new(
     last_poll_us: now_us,
     last_activity_us: now_us,
     ready_reported: false,
+    pending_disconnected: false,
   })
 }
 
@@ -290,6 +296,10 @@ fn RelayWsConn::close_socket(
     c.close()
   }
   self.client = None
+  if self.outer_tls is Some(tc) {
+    let _ = tc.close()
+    let _ = tc.transport_closed()
+  }
   self.outer_tls = None
   self.upgrade_buf = Bytes::new(0)
   self.decoder = websocket::Decoder::new(websocket::Role::Client, relay_ws_max_msg)
@@ -301,8 +311,16 @@ fn RelayWsConn::close_socket(
     self.next_retry_us = now_us + delay_ms * 1000L
     let doubled = self.backoff_ms * 2L
     self.backoff_ms = if doubled > relay_backoff_max_ms { relay_backoff_max_ms } else { doubled }
+  } else {
+    self.pending_disconnected = false
   }
   was_ready
+}
+
+fn RelayWsConn::take_pending_disconnected(self : RelayWsConn) -> Bool {
+  let pending = self.pending_disconnected
+  self.pending_disconnected = false
+  pending
 }
 
 fn RelayWsConn::reset_backoff(self : RelayWsConn, now_us : Int64) -> Unit {
@@ -315,25 +333,33 @@ fn RelayWsConn::reset_backoff(self : RelayWsConn, now_us : Int64) -> Unit {
 fn RelayWsConn::rearm_if_replaced(self : RelayWsConn, now_us : Int64) -> Unit {
   if self.state is RelayWsState::Replaced {
     self.state = RelayWsState::Disconnected
+    self.pending_disconnected = false
     self.reset_backoff(now_us)
   }
+}
+
+fn RelayWsConn::queue_tx_bytes(self : RelayWsConn, data : Bytes) -> Bool {
+  if data.length() > relay_tx_buf_max - self.tx_buf.length() {
+    return false
+  }
+  self.tx_buf = self.tx_buf.concat(data)
+  true
 }
 
 fn RelayWsConn::queue_raw(self : RelayWsConn, data : Bytes) -> Bool {
   if self.stream.is_none() { return false }
   match self.outer_tls {
-    Some(tc) =>
-    match tc.write(data) {
-      Ok(rec) => {
-        self.tx_buf = self.tx_buf.concat(rec)
-        true
+    Some(tc) => {
+      let needed = data.length() + 64 * ((data.length() / 16384) + 1)
+      if needed > relay_tx_buf_max - self.tx_buf.length() {
+        return false
       }
-      Err(_) => false
+      match tc.write(data) {
+        Ok(rec) => self.queue_tx_bytes(rec)
+        Err(_) => false
+      }
     }
-    None => {
-      self.tx_buf = self.tx_buf.concat(data)
-      true
-    }
+    None => self.queue_tx_bytes(data)
   }
 }
 
@@ -401,21 +427,30 @@ fn RelayWsConn::on_tcp_connected(
   self.upgrade_deadline_us = now_us + relay_upgrade_timeout_us
   if self.parsed.secure {
     match build_relay_tls_client(w, self.parsed.host, self.trust, entropy) {
-      Some(tc) =>
-      match tc.start() {
-        Ok(outs) => {
-          for o in outs {
-            if o is tls13::Output::Send(rec) {
-              self.tx_buf = self.tx_buf.concat(rec)
+      Some(tc) => {
+        self.outer_tls = Some(tc)
+        match tc.start() {
+          Ok(outs) => {
+            let mut queued = true
+            for o in outs {
+              if o is tls13::Output::Send(rec) {
+                if !self.queue_tx_bytes(rec) {
+                  queued = false
+                  break
+                }
+              }
+            }
+            if !queued {
+              let _ = self.close_socket(now_us, true, entropy)
+            } else {
+              self.state = RelayWsState::TlsHandshake
+              if !self.flush_write(now_us) {
+                let _ = self.close_socket(now_us, true, entropy)
+              }
             }
           }
-          self.outer_tls = Some(tc)
-          self.state = RelayWsState::TlsHandshake
-          if !self.flush_write(now_us) {
-            let _ = self.close_socket(now_us, true, entropy)
-          }
+          Err(_) => { let _ = self.close_socket(now_us, true, entropy) }
         }
-        Err(_) => { let _ = self.close_socket(now_us, true, entropy) }
       }
       None => { let _ = self.close_socket(now_us, true, entropy) }
     }
@@ -433,14 +468,21 @@ fn RelayWsConn::send_datagram(
 ) -> Bool {
   guard self.state is RelayWsState::Active && self.client is Some(c) && c.is_ready() else { return false }
   if !c.send(now_us, dst, data) { return false }
-  self.drain_client_tx(now_us, entropy)
+  if !self.drain_client_tx(now_us, entropy) {
+    if self.close_socket(now_us, true, entropy) {
+      self.pending_disconnected = true
+    }
+    return false
+  }
+  true
 }
 
 fn RelayWsConn::drain_client_tx(
   self : RelayWsConn, now_us : Int64, entropy : dyn quic::EntropySource,
 ) -> Bool {
   guard self.client is Some(c) else { return false }
-  while c.poll_transmit(now_us) is Some(msg) {
+  if !self.flush_write(now_us) { return false }
+  while self.tx_buf.length() < relay_pkt_tx_high_water && c.poll_transmit(now_us) is Some(msg) {
     let frame = encode_ws_client_binary(msg, mask_key_from_entropy(entropy))
     if !self.queue_raw(frame) { return false }
   }
@@ -559,6 +601,12 @@ fn RelayWsConn::poll(
     became_disconnected = self.close_socket(now_us, true, entropy)
     return (false, became_disconnected, false)
   }
+  if self.state is RelayWsState::Active && self.tx_buf.length() < relay_pkt_tx_high_water {
+    if !self.drain_client_tx(now_us, entropy) {
+      became_disconnected = self.close_socket(now_us, true, entropy)
+      return (false, became_disconnected, false)
+    }
+  }
   // Read all available non-blocking bytes.
   let mut alive = true
   for _ in 0..<32 {
@@ -582,7 +630,8 @@ fn RelayWsConn::poll(
                 let out = q[qi]
                 qi = qi + 1
                 match out {
-                  tls13::Output::Send(rec) => self.tx_buf = self.tx_buf.concat(rec)
+                  tls13::Output::Send(rec) =>
+                  if !self.queue_tx_bytes(rec) { alive = false }
                   tls13::Output::VerifyChain(_) => {
                     // Fail closed: TLS certificate verification is enforced via `tls13::VerifyPolicy`.
                     alive = false

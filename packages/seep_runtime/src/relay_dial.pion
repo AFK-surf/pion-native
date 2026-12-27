@@ -193,14 +193,32 @@ fn RelayWsAttempt::new(w : World, plan : RelayWsPlan, socket : DialSocket) -> Re
   }
   match tls_client {
     Some(client) => {
-      guard client.start() is Ok(outputs) else { return Err(state.failure("wss start failed")) }
+      guard client.start() is Ok(outputs) else {
+        state.close_tls()
+        return Err(state.failure("wss start failed"))
+      }
       for output in outputs {
-        if output is tls13::Output::Send(record) { state.queue_wire(record)? }
+        if output is tls13::Output::Send(record) {
+          match state.queue_wire(record) {
+            Ok(_) => ()
+            Err(e) => {
+              state.close_tls()
+              return Err(e)
+            }
+          }
+        }
       }
     }
     None => state.send_upgrade()?
   }
   Ok(state)
+}
+
+fn RelayWsAttempt::close_tls(self : RelayWsAttempt) -> Unit {
+  if self.tls_client is Some(tc) {
+    let _ = tc.close()
+    let _ = tc.transport_closed()
+  }
 }
 
 let relay_handshake_write_limit : Int = 65536

@@ -121,3 +121,202 @@ test "ordinary packet relay close and EOF reconnect with backoff" (w : World) {
   test_relay_disconnect(w, Some(1000))
   test_relay_disconnect(w, None)
 }
+
+test "slow unread relay peer flooding WS Ping closes connection without exceeding tx_buf cap" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  expect(listener >= 0 && net::tcp_set_nonblock_result(w, listener, true).is_ok(), "relay listener")
+  let url = "ws://127.0.0.1:" + tcp_local_port(w, listener).to_string()
+  let t0 = now_ms() * 1000L
+  let driver = make_driver(w, 81, t0)
+  expect(driver.apply(w, t0, NetCommand::SetRelays([url])).is_ok(), "configure relay")
+  let fd = test_relay_admit(w, driver, listener, url, 0L)
+  guard driver.relays.get(url) is Some(conn) else { panic("configured relay") }
+
+  // Build a batch of 64 max-size (125-byte) unmasked WS Ping frames (~8 KiB per batch).
+  let ping_payload = Bytes::new(125)
+  for i in 0..<125 {
+    ping_payload[i] = (i & 255).to_byte()
+  }
+  let one_ping = websocket::encode_frame(websocket::Frame::ping(ping_payload, None))
+  let batch_frames = 64
+  let batch = Bytes::new(one_ping.length() * batch_frames)
+  for f in 0..<batch_frames {
+    let off = f * one_ping.length()
+    for j in 0..<one_ping.length() {
+      batch[off + j] = one_ping[j]
+    }
+  }
+
+  // Never read from server-side `fd` while flooding Ping frames until client closes on tx_buf cap.
+  let mut disconnected = false
+  let mut max_tx_seen = 0
+  let mut batch_off = 0
+  let mut total_sent = 0
+  let deadline = now_ms() + 8000L
+  while !disconnected && now_ms() < deadline && total_sent < 32 * 1024 * 1024 {
+    let mut writes = 0
+    while writes < 8 {
+      match net::tcp_write_bytes_nb_result(w, fd, batch, batch_off) {
+        net::IoResult::Bytes(n) => {
+          if n <= 0 { break }
+          total_sent = total_sent + n
+          batch_off = batch_off + n
+          if batch_off >= batch.length() { batch_off = 0 }
+        }
+        net::IoResult::WouldBlock => break
+        net::IoResult::Eof | net::IoResult::Error => break
+      }
+      writes = writes + 1
+    }
+    let now_us = now_ms() * 1000L
+    for ev in driver.poll(w, now_us) {
+      if ev is NetEvent::RelayDisconnected(u) && u == url {
+        disconnected = true
+      }
+    }
+    if conn.tx_buf.length() > max_tx_seen {
+      max_tx_seen = conn.tx_buf.length()
+    }
+    expect(
+      conn.tx_buf.length() <= relay_tx_buf_max,
+      "tx_buf exceeded cap: " + conn.tx_buf.length().to_string(),
+    )
+    if !disconnected {
+      sleep_ms(w, 1)
+    }
+  }
+  expect(disconnected, "relay client must close when unread peer overflows tx_buf cap")
+  expect(conn.state is RelayWsState::Disconnected, "relay conn transitioned to Disconnected")
+  expect(conn.tx_buf.length() == 0, "tx_buf cleared on close")
+  expect(max_tx_seen <= relay_tx_buf_max, "observed tx_buf stayed within cap")
+
+  driver.close(w, now_ms() * 1000L)
+  tcp_close(w, fd)
+  tcp_close(w, listener)
+}
+
+test "send_datagram backpressures at high water without disconnecting and resumes after peer reads" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  expect(listener >= 0 && net::tcp_set_nonblock_result(w, listener, true).is_ok(), "relay listener")
+  let url = "ws://127.0.0.1:" + tcp_local_port(w, listener).to_string()
+  let t0 = now_ms() * 1000L
+  let driver = make_driver(w, 82, t0)
+  expect(driver.apply(w, t0, NetCommand::SetRelays([url])).is_ok(), "configure relay")
+  let fd = test_relay_admit(w, driver, listener, url, 0L)
+  guard driver.relays.get(url) is Some(conn) else { panic("configured relay") }
+
+  let dst_seed = Bytes::new(32)
+  for i in 0..<32 { dst_seed[i] = ((i * 7 + 3) & 255).to_byte() }
+  guard seep_quic::SecretKey::from_seed(dst_seed) is Ok(dst_key) else { panic("dst key") }
+  let dst = dst_key.public()
+  let payload = Bytes::new(1200)
+  for i in 0..<1200 { payload[i] = ((i * 13 + 5) & 255).to_byte() }
+  let entropy = TestEntropy::{ state: 901UL }
+
+  // Pump datagrams while peer is unread until tx_buf crosses high water.
+  let mut max_tx_seen = 0
+  let mut sent_count = 0
+  let deadline = now_ms() + 5000L
+  while now_ms() < deadline && sent_count < 4000 {
+    let ok = conn.send_datagram(now_ms() * 1000L, dst, payload, entropy)
+    expect(ok, "send_datagram must stay healthy under backpressure")
+    sent_count = sent_count + 1
+    if conn.tx_buf.length() > max_tx_seen {
+      max_tx_seen = conn.tx_buf.length()
+    }
+    expect(
+      conn.tx_buf.length() < relay_pkt_tx_high_water + 4096,
+      "tx_buf exceeded high-water bound: " + conn.tx_buf.length().to_string(),
+    )
+    expect(conn.state is RelayWsState::Active, "relay must not disconnect under datagram backpressure")
+    if conn.tx_buf.length() >= relay_pkt_tx_high_water && sent_count > 100 {
+      break
+    }
+  }
+  expect(max_tx_seen >= relay_pkt_tx_high_water, "reached datagram backpressure high-water mark")
+  expect(conn.state is RelayWsState::Active, "relay remains Active at high-water mark")
+
+  // Resume reading on server side and verify client drains tx_buf and continues delivering data.
+  let mut bytes_drained = 0
+  let drain_deadline = now_ms() + 5000L
+  while now_ms() < drain_deadline && (conn.tx_buf.length() > 0 || bytes_drained < max_tx_seen) {
+    let sb = StringBuilder::with_capacity(16384)
+    while net::tcp_read_nb_result(w, fd, sb, 16384) is net::IoResult::Bytes(n) {
+      if n <= 0 { break }
+      bytes_drained = bytes_drained + n
+      sb.reset()
+    }
+    for ev in driver.poll(w, now_ms() * 1000L) {
+      expect(!(ev is NetEvent::RelayDisconnected(_)), "must not disconnect while draining")
+    }
+    if conn.tx_buf.length() > 0 {
+      sleep_ms(w, 1)
+    }
+  }
+  expect(conn.tx_buf.length() == 0, "tx_buf drained after peer resumed reading")
+  expect(conn.state is RelayWsState::Active, "relay still Active after drain")
+
+  // Send one more datagram after recovery and confirm peer receives new wire bytes.
+  let before_more = bytes_drained
+  expect(conn.send_datagram(now_ms() * 1000L, dst, payload, entropy), "send_datagram after recovery")
+  let more_deadline = now_ms() + 3000L
+  while now_ms() < more_deadline && bytes_drained == before_more {
+    let _ = driver.poll(w, now_ms() * 1000L)
+    let sb = StringBuilder::with_capacity(4096)
+    if net::tcp_read_nb_result(w, fd, sb, 4096) is net::IoResult::Bytes(n) && n > 0 {
+      bytes_drained = bytes_drained + n
+    } else {
+      sleep_ms(w, 1)
+    }
+  }
+  expect(bytes_drained > before_more, "post-recovery datagram delivered to peer")
+
+  driver.close(w, now_ms() * 1000L)
+  tcp_close(w, fd)
+  tcp_close(w, listener)
+}
+
+test "send_datagram write failure closes relay, clears tx_buf, and emits RelayDisconnected on poll" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  expect(listener >= 0 && net::tcp_set_nonblock_result(w, listener, true).is_ok(), "relay listener")
+  let url = "ws://127.0.0.1:" + tcp_local_port(w, listener).to_string()
+  let t0 = now_ms() * 1000L
+  let driver = make_driver(w, 83, t0)
+  expect(driver.apply(w, t0, NetCommand::SetRelays([url])).is_ok(), "configure relay")
+  let fd = test_relay_admit(w, driver, listener, url, 0L)
+  guard driver.relays.get(url) is Some(conn) else { panic("configured relay") }
+
+  // Close server socket so subsequent client writes fail.
+  tcp_close(w, fd)
+
+  let dst_seed = Bytes::new(32)
+  for i in 0..<32 { dst_seed[i] = ((i * 11 + 9) & 255).to_byte() }
+  guard seep_quic::SecretKey::from_seed(dst_seed) is Ok(dst_key) else { panic("dst key") }
+  let dst = dst_key.public()
+  let payload = Bytes::new(512)
+  let entropy = TestEntropy::{ state: 902UL }
+
+  let mut failed = false
+  let deadline = now_ms() + 3000L
+  while !failed && now_ms() < deadline {
+    if !conn.send_datagram(now_ms() * 1000L, dst, payload, entropy) {
+      failed = true
+    } else {
+      sleep_ms(w, 2)
+    }
+  }
+  expect(failed, "send_datagram must fail after peer closed socket")
+  expect(conn.state is RelayWsState::Disconnected, "relay immediately transitions to Disconnected")
+  expect(conn.tx_buf.length() == 0, "tx_buf cleared immediately on send_datagram failure")
+
+  let mut emitted_disc = false
+  for ev in driver.poll(w, now_ms() * 1000L) {
+    if ev is NetEvent::RelayDisconnected(u) && u == url {
+      emitted_disc = true
+    }
+  }
+  expect(emitted_disc, "driver.poll emits NetEvent::RelayDisconnected after send_datagram failure")
+
+  driver.close(w, now_ms() * 1000L)
+  tcp_close(w, listener)
+}

@@ -14,7 +14,7 @@ import { cellsOf, coverContains, coverGrid, coverRect, coverStrength, heldBy } f
 import { encodeWavInt16, interleaveInt16, isIdenticalChannels, makeSilentWavBlob, makeWavHeader, planChunks, prependReverseWarmup, RNNOISE_FRAME, WARMUP_FRAMES } from '../src/denoise.js';
 import { sweepPrivate } from '../src/files.js';
 import { dirtyIntervalsOf, patchExport, planPatch } from '../src/patch.js';
-import { COPY, CUT, FfmpegError, STEP } from '../src/ffmpeg.js';
+import { COPY, CUT, FfmpegError, Reader, STEP } from '../src/ffmpeg.js';
 import { StallWatch } from '../src/stall.js';
 import { copyPictures, Pump, transcode } from '../src/transcode.js';
 import { BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, coversAt, cubicOf, editedSize, entersOf, fadedTo, flipped, frameStartUs, framesUntil, gifSize, isSeen, jobParts, jobViews, joinOf, LOOKS, overAt, overBox, overlayBox, overlayLayout, oversOf, paintFor, picturesStay, placeBehind, placeOf, shapeFilters, shownAt, soundFilters, turned, uprightSize, videoFilters, viewsOf, withPicture } from '../src/edit.js';
@@ -3560,6 +3560,17 @@ test('dirtyIntervalsOf marks overlays, PiP, transitions, zooms, fades, per-part 
   ]);
 });
 
+test('a stretch without a picture of its own comes to nothing, and one that begins nobody knows when is not counted', () => {
+  const asked = [];
+  const reader = new Reader({ core: { _pion_ffmpeg_web_reader_bytes: (...args) => { asked.push(args); return 700n; } } }, 5n);
+  assert.equal(reader.bytes(0, -80_000.4, 2000), 700);
+  assert.deepEqual(asked, [[5n, 0, -80_000n, 2000n]]);
+  assert.equal(reader.bytes(0, 2000, 2000), 0);
+  assert.equal(reader.bytes(0, 2000, 1000), 0);
+  assert.equal(reader.bytes(0, null, 2000), null);
+  assert.equal(asked.length, 1);
+});
+
 test('planPatch respects the 60% dirty cap, reports encodedUs, and refuses rotated/hdr/bad-codec streams', async () => {
   const prevVE = globalThis.VideoEncoder;
   const prevVF = globalThis.VideoFrame;
@@ -3578,17 +3589,21 @@ test('planPatch respects the 60% dirty cap, reports encodedUs, and refuses rotat
     close() { this.state = 'closed'; }
   };
   try {
+    // Films whose pictures are decoded two before they are shown, with a key picture every other second.
+    const EARLY = 80_000;
+    const cutAt = (atUs, edgeCode) => {
+      const gop = 2 * S, prev = Math.floor(atUs / gop) * gop, next = Math.ceil(atUs / gop) * gop;
+      return { answer: atUs % gop === 0 ? CUT.OK : CUT.NO, nearest: [prev, next], decodedUs: (edgeCode === 0 ? prev : next) - EARLY };
+    };
+    const counted = [];
     const ffFake = {
       openReader() {
         return {
-          cut(_idx, atUs, edgeCode) {
-            const gop = 2 * S;
-            const prev = Math.floor(atUs / gop) * gop;
-            const next = Math.ceil(atUs / gop) * gop;
-            if (atUs % gop === 0) return { answer: CUT.OK, nearest: [atUs, atUs] };
-            return { answer: CUT.NO, nearest: [prev, edgeCode === 0 ? next : next] };
+          cut: (_idx, atUs, edgeCode) => cutAt(atUs, edgeCode),
+          bytes(_idx, a, b) {
+            counted.push([a, b]);
+            return Math.max(0, Math.round(((b - a) * 2_000_000) / 8e6));
           },
-          bytes(_idx, a, b) { return Math.max(0, Math.round(((b - a) * 2_000_000) / 8e6)); },
           close() {},
         };
       },
@@ -3615,6 +3630,7 @@ test('planPatch respects the 60% dirty cap, reports encodedUs, and refuses rotat
     assert.equal(small.encodedUs, 4 * S);
     assert.equal(small.cleanWindows.length, 1);
     assert.deepEqual([small.cleanWindows[0].inStart, small.cleanWindows[0].inEnd], [4 * S, 20 * S]);
+    assert.deepEqual(counted[0], [4 * S - EARLY, 20 * S - EARLY], 'what is copied is counted by when it is decoded');
 
     // Low-bitrate 1080p stream caps bridge encoder target at 2*sourceBitRate + fullBitRate/4 instead of
     // fullBitRate (keeping both encoder target and plan.copy.bytes proportional to low-bitrate sources).
@@ -3647,12 +3663,7 @@ test('planPatch respects the 60% dirty cap, reports encodedUs, and refuses rotat
       },
       openReader() {
         return {
-          cut(_idx, atUs) {
-            const gop = 2 * S;
-            const prev = Math.floor(atUs / gop) * gop;
-            const next = Math.ceil(atUs / gop) * gop;
-            return atUs % gop === 0 ? { answer: CUT.OK, nearest: [atUs, atUs] } : { answer: CUT.NO, nearest: [prev, next] };
-          },
+          cut: (_idx, atUs, edgeCode) => cutAt(atUs, edgeCode),
           bytes(idx, a, b) {
             if (!indexed) return null;
             return Math.max(0, Math.round(((b - a) * (idx === 1 ? 128_000 : 400_000)) / 8e6));

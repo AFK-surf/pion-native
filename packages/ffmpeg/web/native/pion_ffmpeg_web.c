@@ -9040,6 +9040,7 @@ typedef struct cut {
     int64_t before, after; // the nearest that are possible
     int packets;
     int64_t bytes;
+    int64_t decoded; // when the first picture is decoded of what begins at the cut: a start at `at_us` or else `after`, an end there or else `before`
 } cut_t;
 
 // The next packet of the stream that has a picture: 1, 0 = the end or far enough, PION_FFMPEG_E_NO_TIMES.
@@ -9094,12 +9095,16 @@ static int cut_start(cut_t *c, int first) {
                 continue;
             }
             if (llabs(t - c->at_us) <= CUT_NEAR_US || (is_first && t > c->at_us && t <= c->at_us + CUT_LATE_US)) {
+                c->decoded = dts;
                 return PION_FFMPEG_CUT_OK;
             }
             if (t < c->at_us) {
                 c->before = c->before == PION_FFMPEG_UNKNOWN || t > c->before ? t : c->before;
             } else {
-                c->after = c->after == PION_FFMPEG_UNKNOWN || t < c->after ? t : c->after;
+                if (c->after == PION_FFMPEG_UNKNOWN || t < c->after) {
+                    c->after = t;
+                    c->decoded = dts;
+                }
                 break;
             }
         }
@@ -9119,18 +9124,18 @@ static int cut_start(cut_t *c, int first) {
 }
 
 static int cut_end(cut_t *c) {
-    int64_t *t = malloc(CUT_PACKETS * sizeof(*t));
+    int64_t *t = malloc(2 * CUT_PACKETS * sizeof(*t));
     if (t == NULL) {
         return AVERROR(ENOMEM);
     }
+    int64_t *dts = t + CUT_PACKETS;
     int n = 0;
     int beyond = 0;
-    int64_t dts = 0;
     int64_t until = c->at_us - CUT_NEAR_US; // a picture from then on belongs to what follows
     int rc = go_near(c->r, c->stream, until, PION_FFMPEG_UNKNOWN);
     // Enough of what follows to know of each picture whether a later one is shown before it.
-    while (rc >= 0 && beyond < 4 * MOST_AHEAD && (rc = next_of_cut(c, &t[n], &dts)) > 0) {
-        beyond += dts >= until;
+    while (rc >= 0 && beyond < 4 * MOST_AHEAD && (rc = next_of_cut(c, &t[n], &dts[n])) > 0) {
+        beyond += dts[n] >= until;
         n++;
     }
     int is_end = rc == 0 && c->packets < CUT_PACKETS && c->bytes < CUT_BYTES;
@@ -9138,6 +9143,7 @@ static int cut_end(cut_t *c) {
     int out = 0;
     // The pictures so far are complete by themselves where none of the rest is shown before one of them.
     int64_t most = INT64_MIN;
+    int64_t beyond_dts = PION_FFMPEG_UNKNOWN;
     for (int i = 0; rc >= 0 && i < n; i++) {
         int64_t rest = INT64_MAX;
         for (int k = i; k < n && k < i + 2 * MOST_AHEAD; k++) {
@@ -9147,18 +9153,23 @@ static int cut_end(cut_t *c) {
         if (known && rest > most) {
             if (rest < until) {
                 c->before = rest;
+                c->decoded = dts[i];
             } else if (c->after == PION_FFMPEG_UNKNOWN && rest > c->at_us) {
                 c->after = rest;
             }
         }
         most = t[i] > most ? t[i] : most;
-        out |= t[i] >= until;
+        if (!out && t[i] >= until) {
+            out = 1;
+            beyond_dts = dts[i];
+        }
         ok &= !(out && t[i] < until);
     }
     free(t);
     if (rc < 0) {
         return rc;
     }
+    c->decoded = ok ? beyond_dts : c->decoded;
     return ok ? PION_FFMPEG_CUT_OK : PION_FFMPEG_CUT_NO;
 }
 
@@ -9209,7 +9220,7 @@ static int32_t find_cut(int64_t h, int32_t index, int64_t at_us, int32_t edge, i
     if (s == NULL) {
         return PION_FFMPEG_E_BAD_HANDLE;
     }
-    cut_t c = {s->obj, index, at_us, PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, 0, 0};
+    cut_t c = {s->obj, index, at_us, PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, 0, 0, PION_FFMPEG_UNKNOWN};
     int rc = PION_FFMPEG_E_BAD_ARG;
     if (index >= 0 && (unsigned)index < c.r->fmt->nb_streams && c.r->fmt->streams[index]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
         for (unsigned i = 0; i < c.r->fmt->nb_streams; i++) {
@@ -9220,6 +9231,9 @@ static int32_t find_cut(int64_t h, int32_t index, int64_t at_us, int32_t edge, i
         rc = rc != PION_FFMPEG_E_NO_TIMES ? rc : edge == NEXT_TO ? 0 : PION_FFMPEG_CUT_TIMES;
         info[0] = c.before;
         info[1] = c.after;
+        if (edge != NEXT_TO) {
+            info[2] = c.decoded;
+        }
     }
     release(s);
     return rc < 0 ? status_of(rc) : rc;
@@ -9240,7 +9254,7 @@ int32_t pion_ffmpeg_web_reader_next_to(int64_t h, int32_t index, int64_t at_us, 
 }
 
 int64_t pion_ffmpeg_web_reader_bytes(int64_t h, int32_t index, int64_t start_us, int64_t end_us) {
-    if (start_us < 0 || end_us <= start_us || end_us > FAR_US / 2) {
+    if (start_us < -FAR_US / 2 || end_us <= start_us || end_us > FAR_US / 2) {
         return PION_FFMPEG_E_BAD_ARG;
     }
     pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
@@ -9251,12 +9265,13 @@ int64_t pion_ffmpeg_web_reader_bytes(int64_t h, int32_t index, int64_t start_us,
     int64_t total = -1;
     if (index >= 0 && (unsigned)index < r->fmt->nb_streams) {
         AVStream *st = r->fmt->streams[index];
-        int n = knows_order(r->fmt, st) ? avformat_index_get_entries_count(st) : 0;
-        if (n > 0) {
+        // Fewer than the file has is all of them too: what an edit list hides of the sound but for its last second FFmpeg leaves out of the index.
+        int n = strstr(r->fmt->iformat->name, "mp4") != NULL ? avformat_index_get_entries_count(st) : 0;
+        if (n > 0 && n <= st->nb_frames) {
             const AVIndexEntry *first = avformat_index_get_entry(st, 0);
             if (first != NULL && first->size > 0) {
                 int lo = 0, hi = n;
-                int64_t search_us = start_us > 1000000 ? start_us - 1000000 : 0;
+                int64_t search_us = start_us - 1000000;
                 while (lo < hi) {
                     int mid = lo + (hi - lo) / 2;
                     const AVIndexEntry *e = avformat_index_get_entry(st, mid);
@@ -9282,8 +9297,10 @@ int64_t pion_ffmpeg_web_reader_bytes(int64_t h, int32_t index, int64_t start_us,
                         count++;
                     }
                 }
-                // Include ~12 bytes/packet for MP4 moov sample tables.
-                total = sum + count * 12;
+                // And what the tables of an MP4 may take for each: 4 bytes for its size, for a picture 8 for how long it stands and 8 for how much later
+                // than it was decoded it is shown, and 10 for its half of the 20 that it costs to go to the other stream and back (where a chunk lies, how
+                // many it has).
+                total = sum + count * (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO ? 30 : 14);
             }
         }
     }

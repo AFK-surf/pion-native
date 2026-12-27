@@ -2,7 +2,7 @@
 // per-part colour/zoom/tilt/fit/speed) and copies all untouched GOPs verbatim with identical colour tags.
 
 import { bridgeEncoderFor, bridgeRangeMatches, browserError, colorSpaceOf, decoderFor, nextEncoder, normalizeBridgeChunk, rememberBrokenEncoder, rememberGoodEncoder, videoSpsInfo, videoSpsInterlaced } from './codecs.js';
-import { coveredSpans, ENCODED_AUDIO_HEADROOM, estimateEncodedSpanBytes, isHevcBridgeWorthwhile, PICTURES, planSoundCopy, probeBridgeFullRange, probeHevcBridgeSpeedRatio, sameSar, smartFraming, soundStays, sourcesOf, UNINDEXED_COPY_HEADROOM, usedSources, WHY } from './copy.js';
+import { coveredSpans, ENCODED_AUDIO_HEADROOM, estimateEncodedSpanBytes, isHevcBridgeWorthwhile, packetsOf, PICTURES, planSoundCopy, probeBridgeFullRange, probeHevcBridgeSpeedRatio, sameSar, smartFraming, soundStays, sourcesOf, UNINDEXED_COPY_HEADROOM, usedSources, WHY } from './copy.js';
 import { heldBy } from './cover.js';
 import { AUDIO_BIT_RATE, audioFilters, coversOf, editedSize, entersOf, frameStartUs, framesOn, framesUntil, isSeen, jobParts, jobViews, lengthUs, OTHER_PRIMARIES, outputRate, oversOf, partPicturesStay, videoBitRate, videoFilters } from './edit.js';
 import { COPY, CUT, CUT_SHORT, FfmpegError, FRAME_COUNT, NO_MEMORY, STEP } from './ffmpeg.js';
@@ -244,18 +244,18 @@ export async function planPatch(ff, given, baseRefusal = null) {
         const inStart = run.startUs + (cOutStart - run.outStartUs);
         const inEnd = run.startUs + (cOutEnd - run.outStartUs);
         const isOutputStart = rIdx === 0 && !multi && cOutStart === 0;
-        const startCut = reader.cut(videoIdx, inStart, isOutputStart ? 1 : 2);
+        let startCut = reader.cut(videoIdx, inStart, isOutputStart ? 1 : 2);
         if (WHY[startCut.answer]) return no(WHY[startCut.answer]);
         let copyStart = startCut.answer === CUT.OK
           ? inStart
           : (startCut.nearest[1] !== null && startCut.nearest[1] > inStart && startCut.nearest[1] < inEnd ? startCut.nearest[1] : null);
         // When piece 0 starts after a dirty head, copied start is no longer output start and cannot use HEVC CRA.
         if (copyStart !== null && isOutputStart && copyStart > inStart && s0.codec === 'hevc') {
-          const cleanCut = reader.cut(videoIdx, inStart, 2);
-          if (WHY[cleanCut.answer] && cleanCut.answer !== CUT.HIDDEN) return no(WHY[cleanCut.answer]);
-          copyStart = cleanCut.answer === CUT.OK
+          startCut = reader.cut(videoIdx, inStart, 2);
+          if (WHY[startCut.answer] && startCut.answer !== CUT.HIDDEN) return no(WHY[startCut.answer]);
+          copyStart = startCut.answer === CUT.OK
             ? inStart
-            : (cleanCut.nearest[1] !== null && cleanCut.nearest[1] > inStart && cleanCut.nearest[1] < inEnd ? cleanCut.nearest[1] : null);
+            : (startCut.nearest[1] !== null && startCut.nearest[1] > inStart && startCut.nearest[1] < inEnd ? startCut.nearest[1] : null);
         }
         const endCut = copyStart === null ? null : reader.cut(videoIdx, inEnd, 0);
         if (endCut !== null && WHY[endCut.answer]) return no(WHY[endCut.answer]);
@@ -272,6 +272,7 @@ export async function planPatch(ff, given, baseRefusal = null) {
               runIdx: rIdx,
               inStart: copyStart,
               inEnd: copyEnd,
+              packets: packetsOf(startCut, endCut),
               outStartUs: run.outStartUs + (copyStart - run.startUs),
               outEndUs: run.outStartUs + (copyEnd - run.startUs),
             };
@@ -365,7 +366,7 @@ export async function planPatch(ff, given, baseRefusal = null) {
       const run = runs[w.runIdx];
       const key = joined ? run.file : undefined;
       const src = byFile.get(key);
-      const vb = readers.get(key).bytes(src.info.video, w.inStart, w.inEnd);
+      const vb = readers.get(key).bytes(src.info.video, w.packets.fromUs, w.packets.untilUs);
       if (vb === null || vb < 0) { indexed = false; break; }
       videoBytes += vb;
     }

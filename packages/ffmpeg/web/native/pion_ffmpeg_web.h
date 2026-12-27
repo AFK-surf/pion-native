@@ -50,7 +50,9 @@ int32_t pion_ffmpeg_web_reader_scan(int64_t reader, int64_t *until_us);
 
 // Whether the pictures of stream `index` can be cut `at_us` (from the start of the input) without encoding them anew.
 // `edge`: 0 = the end of a part, 1 = the start of the first part, 2 = of any later one.
-// For PION_FFMPEG_CUT_NO, info[2] gives the nearest times before and after `at_us` where a cut would do (PION_FFMPEG_UNKNOWN: none).
+// For PION_FFMPEG_CUT_NO, info[0] and info[1] give the nearest times before and after `at_us` where a cut would do (PION_FFMPEG_UNKNOWN: none).
+// info[2] is when the first picture is decoded of what begins at `at_us`, or, for PION_FFMPEG_CUT_NO, at the later of the two for a start and
+// at the earlier one for an end (PION_FFMPEG_UNKNOWN: nothing begins there).
 #define PION_FFMPEG_CUT_OK     0
 #define PION_FFMPEG_CUT_NO     1
 #define PION_FFMPEG_CUT_HIDDEN 2 // an edit list hides pictures before the start; copying would show them
@@ -64,8 +66,8 @@ int32_t pion_ffmpeg_web_reader_cut(int64_t reader, int32_t index, int64_t at_us,
 // begins with its first key picture here, since nobody can make those before.
 int32_t pion_ffmpeg_web_reader_next_to(int64_t reader, int32_t index, int64_t at_us, int64_t *info);
 
-// Estimated output bytes of stream `index` between `start_us` and `end_us` from the container's packet index,
-// or -1 when the container does not expose per-packet sizes.
+// Estimated output bytes of what is decoded of stream `index` between `start_us` and `end_us` from the container's packet index,
+// or -1 when the container does not expose per-packet sizes. When a picture is shown that index does not tell: `reader_cut` does (info[2]).
 int64_t pion_ffmpeg_web_reader_bytes(int64_t reader, int32_t index, int64_t start_us, int64_t end_us);
 
 // Byte size of a keyframe of stream `index` near `at_us` (max of nearest keyframe at/before and after `at_us`)

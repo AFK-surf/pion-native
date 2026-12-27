@@ -365,6 +365,19 @@ int64_t pion_ffmpeg_captions(const char *path, int64_t path_len, const uint8_t *
 // sample rate, channels, samples per channel, stream; 0 at the end; or a negative status. `*out` is NULL with both of these.
 int64_t pion_ffmpeg_reader_next(int64_t h, uint8_t **out, int64_t *info);
 
+// The next sound alone, as above. Packets of pictures before it wait in the reader, still compressed. Calls that give pictures
+// take those first. Reading stops when the packets reach `most` bytes, counting an extra 1024 bytes each. The last can go over.
+//   Silence, with info[3] = 1, stands for sound that a film does not have, so that nobody reads through all of it for the next one:
+// after 10 s of pictures without sound, or 2 s with `wait` except on a feed. There it is 10 s however fast the pieces come.
+// Silence goes by the clock of the pictures. Sound that comes too late is left out.
+//   Without `wait` it takes what is here. When a feed or parts need more input it returns 0 with info[0] = -1. It still waits
+// where only the demuxer knows what it needs, e.g. for the rest of a packet larger than those before it.
+//   With `wait` it waits for the input. On reaching `most`, a reader other than a feed can give silence up to the pictures read.
+//   0 with info[0] = -2 means that the packets fill the space. Take pictures first, even with `wait`.
+//   0 with info[0] = 0 ends the sound. With video, reader_next reports a cut after the last picture. Without video the sound
+// itself reports it. E_BAD_ARG for devices, which have no sound to look for.
+int64_t pion_ffmpeg_reader_next_sound(int64_t h, int64_t most, int32_t wait, uint8_t **out, int64_t *info);
+
 // The same, but a picture is still on its way: `*out` goes to pion_ffmpeg_reader_picture, exactly once, also after the reader
 // was closed. That spares a block of memory and a copy for each. Sound comes as ever.
 int64_t pion_ffmpeg_reader_next_late(int64_t h, uint8_t **out, int64_t *info);

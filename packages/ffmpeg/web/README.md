@@ -485,6 +485,7 @@ decoding it, for the last time it holds.
 
 `native/pion_ffmpeg_web.c` includes the bridge of the native package unchanged, so `Reader` in `src/ffmpeg.js`
 has the options, times and error codes of the Pion package.
+Only the native package has `Reader::read_sound`, which reads past pictures to the next sound.
 
 **Damaged files**: a packet that cannot be decoded costs its own picture or sound, and the work goes on; a file
 that cannot be read any more is `file-gone`. Where the size of the picture, or the rate or channels of the sound,

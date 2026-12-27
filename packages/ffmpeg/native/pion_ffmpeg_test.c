@@ -9562,6 +9562,7 @@ static int lacks_chip(int hevc) { return !vt_decodes(hevc ? kCMVideoCodecType_HE
 #include "pion_ffmpeg_hw_tc_test.h"
 #include "pion_ffmpeg_ahead_test.h"
 #include "pion_ffmpeg_why_test.h"
+#include "pion_ffmpeg_sound_test.h"
 #include "pion_ffmpeg_crew_test.h"
 #include "pion_ffmpeg_rgba_test.h"
 #include "pion_ffmpeg_yuv_test.h"
@@ -10294,6 +10295,15 @@ static const test_t TESTS[] = {
 #if defined(__APPLE__)
     {test_surface_labels, "surface labels", 0},
 #endif
+    {test_sound_alone, "sound alone", ONE_THREAD},
+    {test_sound_places, "sound places", ONE_THREAD},
+    {test_sound_silence, "sound with gaps", ONE_THREAD},
+    {test_sound_joined, "sound joined", ONE_THREAD},
+    {test_sound_feed, "sound of a feed", MAY_WAIT},
+    {test_sound_device, "sound and devices", ONE_THREAD},
+    {test_sound_damage, "sound damaged", ONE_THREAD},
+    {test_sound_refusals, "sound refusals", ONE_THREAD},
+    {test_sound_threads, "sound threads", MAY_WAIT},
 #endif
     {test_encoders, "encoders", 0},
     {test_openh264, "openh264", 0},

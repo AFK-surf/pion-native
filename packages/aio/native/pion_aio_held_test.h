@@ -1956,7 +1956,21 @@ static void test_held_ring(void) {
 }
 #endif
 
+#if defined(__linux__) && defined(__x86_64__) && !TSAN
+static void test_held_translated(void) {
+  static const struct { const char *hypervisor, *cpu; int32_t yes; } all[] = {
+      {"", "AMD EPYC 7763 64-Core Processor", 0}, {"KVMKVMKVM", "Intel(R) Xeon(R) Platinum 8481C CPU @ 2.70GHz", 0},
+      {"Microsoft Hv", "", 0}, {"VMwareVMware", "", 0}, {"XenVMMXenVMM", "", 0},
+      {"TCGTCGTCGTCG", "QEMU Virtual CPU version 2.5+", 1}, {"FEXIFEXIEMU", "", 1}, {"", "VirtualApple @ 2.50GHz processor", 1}, {"", "Box64 v0.3.8 on Cortex-A76", 1},
+  };
+  for (int i = 0; i < (int)(sizeof all / sizeof *all); i++) IS(pion_aio_test_translator(all[i].hypervisor, all[i].cpu), all[i].yes);
+}
+#endif
+
 static void test_held(void) {
+#if defined(__linux__) && defined(__x86_64__) && !TSAN
+  RUN(test_held_translated());
+#endif
 /* One core, and one goes round for another; then more of them than cores. */
 #define HELD_ROUNDS(way) do { RUN(test_held_round(1, 1, way)); RUN(test_held_round(4, 8, way)); } while (0)
   HELD_ROUNDS(NOT_BEGUN);

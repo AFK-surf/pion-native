@@ -2554,6 +2554,42 @@ static void test_gif(void) {
     }
     EQ(pion_ffmpeg_reader_next(r, &out, info), 0);
     EQ(pion_ffmpeg_reader_close(r), 0);
+
+    // Closing a GIF writer (memory or file) or remuxer before its trailer must not leak the muxer's `prev_pkt`.
+    w = pion_ffmpeg_writer_open(NULL, 0, NAMES("gif\0\0\0\0"), cfg, NULL, 0, (int64_t[2]){0}, NULL, 0);
+    CHECK(w > 0);
+    for (int i = 0; i < 2; i++) {
+        ramps(rgba, W, H, i * 51);
+        EQ(pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), -1), 1);
+    }
+    EQ(pion_ffmpeg_writer_close(w), 0);
+
+    char gif_path[512];
+    at(gif_path, "gif_abort.gif");
+    w = pion_ffmpeg_writer_open(gif_path, (int64_t)strlen(gif_path), NAMES("gif\0\0\0\0"), cfg, NULL, 0,
+                                (int64_t[2]){0}, NULL, 0);
+    CHECK(w > 0);
+    for (int i = 0; i < 2; i++) {
+        ramps(rgba, W, H, i * 51);
+        EQ(pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), -1), 1);
+    }
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    struct stat left;
+    CHECK(stat(gif_path, &left) == 0 && left.st_size > 1000); // the first picture, which the second one sent on its way
+    unlink(gif_path);
+
+    at(gif_path, "gif_remux_abort.gif");
+    int64_t rm = pion_ffmpeg_remux_open(gif_path, (int64_t)strlen(gif_path), "gif", 3, PION_FFMPEG_COPY_ALL, NULL, 0, 0);
+    CHECK(rm > 0);
+    int64_t actual = 0;
+    EQ(pion_ffmpeg_remux_add(rm, NULL, 0, file, n, 0, PION_FFMPEG_UNKNOWN, 0, &actual), 0);
+    EQ(pion_ffmpeg_remux_start(rm), 0);
+    int64_t rinfo[3];
+    EQ(pion_ffmpeg_remux_step(rm, 0, rinfo), 1);
+    EQ(pion_ffmpeg_remux_step(rm, 0, rinfo), 1);
+    EQ(pion_ffmpeg_remux_close(rm), 0);
+    unlink(gif_path);
+
     pion_ffmpeg_free(file);
 }
 

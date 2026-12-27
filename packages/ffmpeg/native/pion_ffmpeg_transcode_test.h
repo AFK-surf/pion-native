@@ -1656,6 +1656,25 @@ static void test_transcode_kinds(void) {
     tc_see(out, &s);
     CHECK(s.n == TC_N && s.streams == 1);
     unlink(out);
+
+    // Closing a GIF transcode halfway (header written, trailer not) must not leak the muxer's `prev_pkt`.
+    int64_t th = pion_ffmpeg_transcode_open(1);
+    CHECK(th > 0);
+    EQ(tc_output(th, &(tc_out_t){.path = at(out, "t2_abort.gif")}), 0);
+    EQ(tc_input(th, in, 0, 0), 0);
+    EQ(tc_start(th, ""), 0);
+    int64_t tinfo[4] = {0};
+    int32_t trc = 1;
+    for (int i = 0; i < 500 && trc == 1 && tinfo[2] == 0; i++) {
+        trc = pion_ffmpeg_transcode_step(th, 0, tinfo);
+        if (trc == 1 && tinfo[2] == 0) {
+            sleep_ms(1);
+        }
+    }
+    CHECK(trc == 1 && tinfo[2] > 0);
+    EQ(pion_ffmpeg_transcode_close(th), 0);
+    tc_settle();
+    unlink(out);
     EQ(tc_one(in, 0, 0, (tc_out_t){.path = at(out, "t2.wav")}), 0);
     tc_see(out, &s);
     CHECK(s.streams == 1 && s.samples == 57600);

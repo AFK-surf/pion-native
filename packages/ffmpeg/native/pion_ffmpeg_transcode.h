@@ -2729,6 +2729,9 @@ static int32_t begin_output(tc_output_t *o) {
     w->fmt->nb_chapters = later ? 0 : o->chapters;
     rc = rc < 0 ? rc : WHY(avformat_write_header(w->fmt, NULL));
     w->fmt->nb_chapters = o->chapters;
+    if (rc >= 0) {
+        w->header_open = 1;
+    }
     if (rc >= 0 && w->cover != NULL) {
         rc = write_cover(w->fmt, (int)w->fmt->nb_streams - 1, w->cover);
         av_packet_free(&w->cover);
@@ -2976,7 +2979,11 @@ static int32_t finish_output(transcode_t *t, tc_output_t *o) {
         return rc < 0 ? status_of(rc) : 0;
     }
     int rc = w->n_subtitles > 0 ? write_cues(w, INT64_MAX) : 0;
-    rc = rc < 0 ? rc : WHY(av_write_trailer(w->fmt));
+    if (rc >= 0) {
+        w->header_open = 0;
+        rc = WHY(av_write_trailer(w->fmt));
+    }
+    drop_unfinished_muxer(w->fmt, &w->header_open);
     rc = rc >= 0 && tc_is_closed(t) ? AVERROR_EXIT : rc;
     int64_t size = w->outlet != NULL ? avio_tell(w->fmt->pb) : avio_size(w->fmt->pb);
     o->bytes = FFMAX(size, 0);
@@ -3043,6 +3050,7 @@ static void drop_outputs(transcode_t *t) {
         }
         o->bytes = output_bytes(o);
         if (o->w->fmt != NULL && o->w->fmt->pb != NULL) {
+            drop_unfinished_muxer(o->w->fmt, &o->w->header_open);
             if (o->w->outlet != NULL) {
                 outlet_flush(o->w->fmt);
             } else {

@@ -178,7 +178,7 @@ begins more than 30 s later, and then starts with the sound alone.)
 
 | Field | Values |
 | --- | --- |
-| `parts` | `[{ startUs, endUs, speed, keepPitch }]` in playing order, `speed` 1/16 to 16; with `keepPitch: false` the pitch goes with the speed. A stretch may come more than once. If a cut falls inside a picture, the shorter side leaves it out when it takes less than half a frame there. This keeps a picture that a phone took a little early or late from flashing up at another frame rate or speed. Near the middle of a picture this can change one picture compared with 0.3.3. Where the parts continue in the same file the pictures keep their times |
+| `parts` | `[{ startUs, endUs, speed, keepPitch }]` in playing order, `speed` 1/16 to 16; with `keepPitch: false` the pitch goes with the speed. A stretch may come more than once. A picture that begins less than a millisecond beside a cut counts as at it, since many files round their times to that |
 | `rotate`, `flip` | quarter turns clockwise; then `true` swaps left and right |
 | `aspect` | width / height of the result, 0.1 to 10; `null` is that of the turned picture. It alone, with `rotate`, decides the size of the result |
 | `zoom`, `center` | 1 to 8; `{ x, y }`, 0 to 1 in the turned and flipped picture, moved as far as the edges need it |

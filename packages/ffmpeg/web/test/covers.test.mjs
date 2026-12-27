@@ -666,10 +666,8 @@ test('the first picture of all is covered for as long as it stays, also where a 
 // What is cut out of these films has a colour that nothing else in them has: the pictures 91 to 136 and 169 to 214 of 306, 30 a second. They
 // begin at whole milliseconds: so the first one that is cut out is there a third of one before the part ends, and the last one goes on
 // for as long when the next part has begun. The others say which one they are, by ten bars at their top: from 1 on, and in the second film from 513 on.
-// Those of the second film come as a phone takes them, up to 8 ms beside their place: where a part ends, too soon, and where one begins, too late.
 const GONE = [[91, 136], [169, 214]];
 const momentOf = (n) => Math.round((n * S) / 30);
-const BESIDE_MS = 'if(eq(N,91)+eq(N,169),-8,if(eq(N,137)+eq(N,215),8,if(N,mod(N*N*37,17)-8,0)))'.replaceAll(',', '\\,');
 const cutOut = () => (made.cutOut ??= onceIn('fixtures-cut-out', ['gone-1.mp4', 'gone-2.mp4'], async () => {
   await Promise.all([[0.01, 0.005], [-0.005, 0.02]].map(([across, down], i) => ffmpeg(
     '-f', 'lavfi', '-i', `nullsrc=s=320x192:r=30:d=0.03,format=gray,geq=lum='128+60*sin(2*PI*X/64)*cos(2*PI*Y/48)',loop=-1:1,setpts=N/30/TB,scroll=h=${across}:v=${down},trim=duration=10.2,format=gbrp`,
@@ -679,7 +677,7 @@ const cutOut = () => (made.cutOut ??= onceIn('fixtures-cut-out', ['gone-1.mp4', 
     '-map', '[v]', '-map', '3', '-c:v', 'ffv1', '-c:a', 'flac', join(dir, `gone-${i + 1}.mkv`))));
   for (const name of ['gone-1', 'gone-2']) {
     await exported(`${name}.mkv`, {}, 'exact.mp4', { copy: 'never', videoBitRate: 4e6 });
-    await ffmpeg('-i', join(dir, 'exact.mp4'), '-c', 'copy', ...(name === 'gone-2' ? ['-bsf:v', `setts=ts=TS+(${BESIDE_MS})/1000/TB`] : []), '-video_track_timescale', '1000', join(dir, `${name}.mp4`));
+    await ffmpeg('-i', join(dir, 'exact.mp4'), '-c', 'copy', '-video_track_timescale', '1000', join(dir, `${name}.mp4`));
   }
 }));
 /** Two parts, the first up to a picture that is cut out and the second from the one behind such on: `[last, first]`, or both to and from one within. The transition takes all of both. */
@@ -838,9 +836,7 @@ function closeCuts(fps, files) {
     const number = frameNear(atUs + 0.3 * S);
     const cutUs = lastUs(number) + (isBehind ? BESIDE / speed : -BESIDE / next);
     add(momentOf(last) - Math.round((cutUs - atUs) * speed), momentOf(last), speed, more[i] && { enter: null });
-    // At half speed even the shorter piece (15 ms) lasts a whole output frame at 50 or 60 fps.
-    // Leave it out, but keep the very same picture if the cut gives it the longer piece (19 ms).
-    add(momentOf(first), momentOf(first + 10 * next) + (isBehind ? 15_000 : 19_000), next, more[i] && { enter: more[i] });
+    add(momentOf(first), momentOf(first + 10 * next) + 15_000, next, more[i] && { enter: more[i] });
     close.push(number);
   }
   // Two that lie on it: the one begins with such a cut, the other ends with one.
@@ -861,23 +857,15 @@ test('a cut shows nothing of what was cut out and misses nothing of what was kep
   await cutOut();
   const ci = Boolean(process.env.COVERS_CI);
   const wrong = {};
-  const times = await Promise.all(['gone-1.mp4', 'gone-2.mp4'].map(async (name) => {
-    const { stdout } = await run('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=pts_time', '-of', 'csv=p=0', join(dir, name)]);
-    return stdout.trim().split('\n').map((line) => Math.round(parseFloat(line) * S)).sort((a, b) => a - b);
-  }));
-  assert.ok(times[1][91] < momentOf(91) - 7000 && times[1][137] > momentOf(137) + 7000);
   // `longerThanUs`: pictures that a part keeps for longer than that have to be there.
   const check = (what, pieces, shown, longerThanUs = Infinity) => {
     const all = shown.filter(({ left }) => left > 0.03).map(({ n, left }) => `${n}: ${left.toFixed(2)} of it`);
     for (const { first, end, startUs, endUs, speed, file = 1, box } of pieces) {
-      const t = times[file - 1];
-      // How much of a picture remains counts in the source, before changing speed or frame rate.
-      const held = (i) => Math.min(endUs, t[i + 1]) - Math.max(startUs, t[i]);
-      const kept = range(0, t.length - 1).filter((i) => held(i) >= Math.min(S / 60, (t[i + 1] - t[i]) / 2));
+      const kept = range(Math.floor(((startUs + 1000) * 30) / S), Math.ceil(((endUs - 1000) * 30) / S));
       const numberOf = (picture) => picture + 512 * (file - 1) + 1;
       const seen = shown.filter(({ n }) => n >= first && n < end).map(({ n, numbers }) => ({ n, number: numbers[box === LAID ? 1 : 0] }));
       all.push(...seen.filter(({ number }) => !kept.some((picture) => numberOf(picture) === number)).map(({ n, number }) => `${n}: ${number}, not ${kept.map(numberOf).join(', ')}`));
-      const stays = (picture) => held(picture) / speed;
+      const stays = (picture) => (Math.min(endUs, momentOf(picture + 1)) - Math.max(startUs, momentOf(picture))) / speed;
       all.push(...kept.filter((picture) => stays(picture) > longerThanUs && !seen.some(({ number }) => number === numberOf(picture))).map((picture) => `${first} to ${end}: no ${numberOf(picture)}`));
     }
     if (process.env.LOOK) console.log(`${what}: ${shown.length} frames, ${all.length} wrong: ${all.slice(0, 12).join('; ')}`);

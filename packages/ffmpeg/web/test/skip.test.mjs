@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { before, test } from 'node:test';
 import { brotliDecompressSync, gunzipSync } from 'node:zlib';
-import { audioFilters, complete, jobParts, SOUND_RATE, videoFilters, withPictures } from '../src/edit.js';
+import { audioFilters, complete, jobParts, SOUND_RATE, videoFilters } from '../src/edit.js';
 import { STEP } from '../src/ffmpeg.js';
 import { engineInNode, Film } from './node.mjs';
 
@@ -238,28 +238,6 @@ test('behind on pictures, FFmpeg decodes none that is over where the edit ends',
     const all = decoded.reduce((sum, n) => sum + n);
     assert.ok(all >= least && doneUs <= endS * S, `${decoded} decoded, done at ${doneUs / S} s of ${endS}`);
   }
-});
-
-test('starting in the last few milliseconds of a slowed part holds its last picture', async () => {
-  // The first blue picture starts at 4 s. The cut leaves 15 ms of it, so the part ends on green.
-  const what = await withPictures(complete({ parts: [{ startUs: 3 * S, endUs: 4_015_000, speed: 0.25 }] }, 6 * S),
-    () => ({ video: 0, streams: [size], durationUs: 6 * S }), (_, us) => ({ before: us === 3 * S ? us : 4 * S, after: us === 3 * S ? us + 40_000 : 4_040_000 }));
-  const parts = jobParts(null, what, size, { fromUs: 4_020_000 });
-  assert.deepEqual([parts[0].startUs, parts[0].untilUs], [4_005_000, 4 * S]);
-  const job = ff.openJob([{ blob, decodeOutside: false, sound: false }], null, {
-    ...size, parts, video: true, audio: false, encodeOutside: true, videoBitRate: 0, audioBitRate: 0,
-    videoFilters: videoFilters(what, size), audioFilters: '',
-  });
-  const colours = [];
-  for (let step; step !== STEP.DONE; ) {
-    job.hurry(null, { lostUs: 0, nearUs: 500_000, costUs: 70_000 });
-    step = job.step();
-    for (let frame; (frame = job.pull()); ) {
-      colours.push(frame.planes.slice(1).map(({ offset, stride }) => ff.heap[offset + 9 * stride + 16] > 128));
-    }
-  }
-  job.close();
-  assert.deepEqual(colours, [[false, false]]);
 });
 
 test('FFmpeg skips a part whose first picture would arrive after it ends', () => {

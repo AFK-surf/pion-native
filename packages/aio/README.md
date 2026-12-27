@@ -363,6 +363,8 @@ change or go. What to know before you try it:
   changes rounding, FTZ/DAZ, exception masks or x87 precision, it must restore them before calling any function in this
   library (including `io.check()`), waiting or returning. Otherwise another task on the thread may use the changed settings
   until the next check. Floating-point exception flags (read with `fetestexcept`) stay with the thread when a task moves.
+  Only those of the x87 (`long double` on x86-64) are cleared when the next task has a trap enabled for one of them: it would
+  otherwise get `SIGFPE` for what another task did.
 - Another task may run wherever yours waits. A `Mutex` keeps them out all the same.
 - A task has 8 MiB of stack, as a thread does, and only what it used takes memory. One that needs more ends the program with
   a message that says so, unless the program handles `SIGSEGV` (on macOS `SIGBUS`) itself. A single C function whose own variables take more than

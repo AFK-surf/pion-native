@@ -2297,6 +2297,113 @@ static void test_fiber_goes_along(int64_t io) {
   CHECK(RemoveVectoredExceptionHandler(h));
 #endif
 }
+/* ---- Who gets a trap of the x87 ----
+ * What goes wrong there while its trap is off is only noted, in a word that stays with the thread. Once the controls ask for
+ * that trap, the next x87 instruction gets it, whosever it is. SSE traps for what the instruction itself does, and no more. */
+#define X87(bits) ((uint64_t)(bits) << 32) /* where `controls` has them */
+/* In the controls the first two keep their trap off. In what is noted they say that it came to that. */
+enum { BY_ZERO = 4, NOT_EXACT = 32, UPWARD = 0x800 };
+static _Thread_local int t_divided;
+static _Atomic int g_divided_before; /* so often one that wants the trap came right behind one that divided without it */
+static int noted_87(void) {
+  uint16_t w;
+  __asm__ volatile("fnstsw %0" : "=m"(w));
+  return w & 0x3f;
+}
+static void divides_87(void *p) {
+  fjob *j = p;
+  volatile long double one = 1, zero = 0, inf = one / zero;
+  j->got = inf > one && noted_87() & BY_ZERO;
+  t_divided = 1;
+}
+static void adds_87(void *p) {
+  fjob *j = p;
+  volatile long double one = 1, two = one + one;
+  j->got = two == 2 && controls() == (uint64_t)j->a;
+  if (t_divided) atomic_fetch_add(&g_divided_before, 1);
+  t_divided = 0;
+}
+/* With several cores as a task of another caller, with one as a task that forgets to put the controls back. */
+static void divides_untrapped(fjob *j) {
+  set_controls((controls() | X87(BY_ZERO)) ^ X87(UPWARD));
+  if (g_cores > 1) CHECK(pion_aio_test_guest_fp());
+  divides_87(j);
+}
+static void adds_trapped(fjob *j) { adds_87(j); }
+#ifdef __linux__
+static _Atomic int g_trapped;
+static void is_trapped(int n, siginfo_t *i, void *c) {
+  (void)n, (void)i;
+  ((ucontext_t *)c)->uc_mcontext.fpregs->swd &= 0x7f00; /* or it comes again and again */
+  atomic_fetch_add(&g_trapped, 1);
+}
+/* The trap comes at the next x87 instruction, which is not here. It is the one for what is not exact: any other leaves the number in
+ * the x87's registers, and the same test later in this program, on epoll, then divides wrongly. */
+static void rounds_last(fjob *j) {
+  long double fine = 0x1.000000000000001p0L; /* too fine for a `double` */
+  double less;
+  set_controls(controls() ^ X87(UPWARD));
+  __asm__ volatile("fldt %1\n\tfstpl %0" : "=m"(less) : "m"(fine));
+  j->got = 1;
+}
+#endif
+static void test_fiber_traps(int64_t io) {
+  const uint64_t was = controls(), of[2] = {was, was & ~X87(BY_ZERO)};
+  fjob j[64];
+  __asm__ volatile("fnclex");
+  atomic_store(&g_divided_before, 0);
+  if (g_cores > 1) {
+    set_controls(of[1]);
+    for (int round = 0; atomic_load(&g_divided_before) < 100; round++) {
+      SAY_WHY(round == 100, "only %d came right behind one that divided\n", atomic_load(&g_divided_before));
+      IS(pion_aio_group_enter(io), 0);
+      for (int i = 0; i < 64; i++) { j[i] = (fjob){.f = i & 1 ? adds_trapped : divides_untrapped, .io = io, .a = (int64_t)of[1]}; fgo(&j[i]); }
+      pion_aio_group_exit();
+      for (int i = 0; i < 64; i++) IS(j[i].got, 1);
+    }
+    set_controls(was);
+    return;
+  }
+  for (int i = 0; i < 2; i++) { /* the caller goes on behind the task */
+    set_controls(of[i]);
+    j[0] = (fjob){.f = divides_untrapped, .io = io};
+    j[1] = (fjob){.a = (int64_t)of[i]};
+    IS(pion_aio_group_enter(io), 0);
+    fgo(&j[0]);
+    pion_aio_group_exit();
+    IS(noted_87() & BY_ZERO, i ? 0 : BY_ZERO); /* what nobody here wants a trap for stays noted */
+    adds_87(&j[1]);
+    for (int k = 0; k < 2; k++) IS(j[k].got, 1);
+    __asm__ volatile("fnclex");
+  }
+  atomic_store(&g_divided_before, 0);
+  for (int round = 0; !atomic_load(&g_divided_before); round++) { /* a thread kept for io.blocking goes from one caller to the next */
+    int i = round & 1;
+    void *cell = &j[i];
+    SAY_WHY(round == 1000, "no call was on the thread of the one before\n");
+    set_controls(of[i]);
+    j[i] = (fjob){.a = (int64_t)of[i]};
+    IS(pion_aio_group_enter(io), 0);
+    pion_aio_blocking((void *)(uintptr_t)(i ? adds_87 : divides_87), &cell);
+    pion_aio_group_exit();
+    IS(j[i].got, 1);
+  }
+#ifdef __linux__
+  /* A trap that is still to come for the task itself does come, though the caller wants the same one. */
+  struct sigaction to = {.sa_sigaction = is_trapped, .sa_flags = SA_SIGINFO}, old;
+  CHECK(!sigaction(SIGFPE, &to, &old));
+  atomic_store(&g_trapped, 0);
+  set_controls(was & ~X87(NOT_EXACT));
+  j[0] = (fjob){.f = rounds_last, .io = io};
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&j[0]);
+  pion_aio_group_exit();
+  IS(j[0].got, 1);
+  IS(atomic_load(&g_trapped), 1);
+  CHECK(!sigaction(SIGFPE, &old, NULL));
+#endif
+  set_controls(was);
+}
 #endif
 
 /* ---- Something ends the wait for a connection ----
@@ -3435,6 +3542,9 @@ static void test_fibers(void) {
   RUN(test_in_time(io));
 #endif
   RUN(test_fiber_rounding(io));
+#ifdef __x86_64__
+  RUN(test_fiber_traps(io));
+#endif
   RUN(test_fiber_full_ring(io));
   RUN(test_fiber_times(io));
   RUN(test_fiber_time_among_busy(io));
@@ -5067,6 +5177,9 @@ static void test_cores(int32_t cores) {
   RUN(test_fiber_sleep(io));
   RUN(test_fiber_rounding(io));
   RUN(test_cores_slot_rounding(io));
+#ifdef __x86_64__
+  RUN(test_fiber_traps(io));
+#endif
   RUN(test_fiber_full_ring(io));
   RUN(test_fiber_times(io));
   RUN(test_fiber_time_among_busy(io));

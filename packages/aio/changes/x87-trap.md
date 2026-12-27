@@ -1,0 +1,2 @@
+| On x86-64, once C code had enabled a floating-point trap (`feenableexcept`) for a task or its caller, `SIGFPE` could end the program for what another task on the same thread had done with `long double` while that trap was off | A trap comes only for what the task itself did | Nothing |
+| x86-64 上，如果 C 代码给一个任务或它的调用方打开了浮点异常中断（`feenableexcept`），同一线程上别的任务在没打开这个中断时用 `long double` 做过的运算，可能让程序收到 `SIGFPE` 退出 | 只有任务自己做的运算才会触发中断 | 不用改 |

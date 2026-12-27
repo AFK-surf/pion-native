@@ -1,5 +1,6 @@
 # The C tests of packages/ffmpeg on Debian 12, whose FFmpeg (5.1) is the oldest that its README promises. The Linux job of
-# ci.yml runs them, with the sanitizers too, on the FFmpeg of its Ubuntu: several versions newer.
+# ci.yml runs them, with the sanitizers too, on the FFmpeg of its Ubuntu: several versions newer. What compiles with neither
+# is found by the second job.
 name: ffmpeg-oldest
 
 on:
@@ -84,4 +85,59 @@ jobs:
           echo "Job oldest duration: ${ELAPSED}s"
           if [ "$ELAPSED" -gt 60 ]; then
             echo "::warning title=CI duration > 60s::oldest took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi
+
+  # Every release between the oldest and the newest, compiled alone: each lacks names, or calls others deprecated, that the
+  # bridge has to look out for. 5.1 is in the job above and 9.0 the package's own build. The one that the Linux job of ci.yml
+  # has is in the list as well, since it changes with Ubuntu.
+  between:
+    name: FFmpeg 6.0 to 9.1, compiled only
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Compile
+        run: |
+          set -eu
+          T="$RUNNER_TEMP/t"
+          one() {
+            mkdir -p "$T/$1"
+            curl -sfSL --retry 5 --retry-all-errors --connect-timeout 10 --max-time 60 \
+              "https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n$1.tar.gz" |
+              tar xz -C "$T/$1" --strip-components 1 --wildcards '*/lib*/*.h'
+            # These two its `configure` writes.
+            printf '#define AV_HAVE_BIGENDIAN 0\n#define AV_HAVE_FAST_UNALIGNED 1\n' >"$T/$1/libavutil/avconfig.h"
+            printf '#define FFMPEG_VERSION "%s"\n' "$1" >"$T/$1/libavutil/ffversion.h"
+            compile="gcc -std=c11 -fsyntax-only -Wall -Wextra -Werror -I $T/$1"
+            cd packages/ffmpeg/native
+            $compile pion_ffmpeg.c
+            for f in pion_ffmpeg.c pion_ffmpeg_test.c pion_ffmpeg_net_test.c; do
+              $compile -DPION_FFMPEG_TESTING "$f"
+            done
+          }
+          mkdir "$T"
+          all=""
+          for version in 6.0 6.1 7.0 7.1 8.0 8.1 9.1; do
+            one "$version" >"$T/$version.log" 2>&1 &
+            all="$all $version:$!"
+          done
+          failed=0
+          for v in $all; do
+            wait "${v#*:}" && echo "ok   FFmpeg ${v%:*}" || { failed=1; echo "FAIL FFmpeg ${v%:*}"; cat "$T/${v%:*}.log"; }
+          done
+          exit "$failed"
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job between duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::between took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
           fi

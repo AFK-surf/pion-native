@@ -1339,7 +1339,7 @@ static int tc_graph_can_stay_hw(const transcode_t *t, const tc_graph_t *g, const
     if ((f->crop_left | f->crop_top) != 0 || tc_frame_has_matrix(t, in, f)) {
         return 0;
     }
-#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 2, 100)
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 10, 100)
     const uint8_t *edge = stream_data(t->streams[in->stream].st, AV_PKT_DATA_FRAME_CROPPING, 16);
     if (edge != NULL && (AV_RL32(edge) | AV_RL32(edge + 4) | AV_RL32(edge + 8) | AV_RL32(edge + 12)) != 0) {
         return 0;
@@ -1480,7 +1480,7 @@ static int add_source(transcode_t *t, tc_graph_t *g, tc_end_t *in, const AVFilte
     av_bprint_finalize(&args, NULL);
     rc = rc < 0 ? rc : put_mix(in);
     AVFilterContext *last = in->src;
-#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 2, 100)
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 10, 100)
     const uint8_t *edge = video ? stream_data(s->st, AV_PKT_DATA_FRAME_CROPPING, 16) : NULL;
     if (rc >= 0 && edge != NULL) { // the container's, on top of the codec's
         uint32_t top = AV_RL32(edge), bottom = AV_RL32(edge + 4), left = AV_RL32(edge + 8), right = AV_RL32(edge + 12);

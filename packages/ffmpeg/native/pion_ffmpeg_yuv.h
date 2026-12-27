@@ -39,6 +39,10 @@ static enum AVPixelFormat format_for_loops(enum AVPixelFormat f, int *full) {
     }
 }
 
+// FFmpeg 7.0 has no matrix for a link with pictures of a format that is always of full range, and the `scale` of an end in YUV
+// (`put_yuv_end`) takes theirs away.
+#define FORGETS_MATRIX (LIBAVFILTER_VERSION_MAJOR == 10 && LIBAVFILTER_VERSION_MINOR < 4)
+
 // The format of the last filter before `o`, where our loops can take the place of the `scale` that FFmpeg put behind it. Not
 // with half a colour at the edge: swscale spreads what there is over the odd width, and its RGBA undoes just that.
 static enum AVPixelFormat yuv_before(const filter_t *f, const filter_output_t *o) {
@@ -56,7 +60,7 @@ static enum AVPixelFormat yuv_before(const filter_t *f, const filter_output_t *o
     const AVFilterLink *link = last->inputs[0];
     int full = 0;
     enum AVPixelFormat plain = format_for_loops(link->format, &full);
-    if (!rgba_can(plain) || is_grey(plain)) {
+    if (!rgba_can(plain) || is_grey(plain) || (FORGETS_MATRIX && full)) {
         return AV_PIX_FMT_NONE;
     }
     const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(plain);

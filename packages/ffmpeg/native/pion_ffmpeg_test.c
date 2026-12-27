@@ -761,8 +761,8 @@ static void test_hdr(void) {
     unlink(path);
 }
 
-// Pictures with 16 bits a colour are written, HDR said so, and read again as they were.
-static void deep_in(const char *names, int64_t names_len, const char *codec, int transfer, int off) {
+// Pictures with 16 bits a colour are written, HDR said so, and read again as they were. 0: there is no such encoder here.
+static int deep_in(const char *names, int64_t names_len, const char *codec, int transfer, int off) {
     enum { N = 8 };
     static const int PX[N][3] = {{0, 0, 0},         {1000, 1000, 1000},    {20000, 20000, 20000}, {20100, 20100, 20100},
                                  {65535, 65535, 65535}, {40000, 30000, 20000}, {15000, 40000, 25000}, {20000, 25000, 45000}};
@@ -772,7 +772,7 @@ static void deep_in(const char *names, int64_t names_len, const char *codec, int
     int got[N][3];
     if (pion_ffmpeg_has_codec(codec, (int64_t)strlen(codec), 1) != 1) {
         printf("skipped: %s with 10 bits, no encoder\n", codec);
-        return;
+        return 0;
     }
     for (int i = 0; i < N * FIELD * FIELD; i++) {
         for (int k = 0; k < 4; k++) {
@@ -782,7 +782,7 @@ static void deep_in(const char *names, int64_t names_len, const char *codec, int
     int64_t w = writer(at(path, "deep.out"), names, names_len, cfg);
     if (w < 0 && strstr(codec, "_videotoolbox") != NULL) {
         printf("skipped: %s with 10 bits cannot run here (%d)\n", codec, (int)w);
-        return;
+        return 0;
     }
     if (w <= 0) {
         EQ(w, 1);
@@ -801,16 +801,30 @@ static void deep_in(const char *names, int64_t names_len, const char *codec, int
         }
     }
     unlink(path);
+    return 1;
 }
 
 static int64_t graph(const char *text, const char *labels, int64_t labels_len, const int64_t *cfg);
 
 static void test_deep_color(void) {
-    for (int transfer = PION_FFMPEG_TRANSFER_SDR; transfer <= PION_FFMPEG_TRANSFER_HLG; transfer++) {
-        deep_in(NAMES("matroska\0\0ffv1\0\0"), "ffv1", transfer, 150);       // 10 bits: a step is 75
-        deep_in(NAMES("matroska\0\0ffv1\0gbrp16le\0"), "ffv1", transfer, 0); // and the colours as they are
-        deep_in(NAMES("mov\0\0prores_ks\0\0"), "prores_ks", transfer, 300);
-        deep_in(NAMES("mov\0\0hevc_videotoolbox\0\0"), "hevc_videotoolbox", transfer, 1500);
+    static const struct {
+        const char *names;
+        int64_t len;
+        const char *codec;
+        int off;
+    } INTO[] = {{NAMES("matroska\0\0ffv1\0\0"), "ffv1", 150},        // 10 bits: a step is 75
+                {NAMES("matroska\0\0ffv1\0gbrp16le\0"), "ffv1", 0}, // and the colours as they are
+                {NAMES("mov\0\0prores_ks\0\0"), "prores_ks", 300},
+                {NAMES("mov\0\0hevc_videotoolbox\0\0"), "hevc_videotoolbox", 1500},
+                // The caller may ask for a header too, also where the container needs none.
+                {NAMES("mov\0\0hevc_videotoolbox\0\0flags=+global_header"), "hevc_videotoolbox", 1500},
+                {NAMES("mpegts\0muxrate=8000000\0hevc_videotoolbox\0\0flags=+global_header"), "hevc_videotoolbox", 1500},
+                {NAMES("mov\0\0prores_videotoolbox\0\0"), "prores_videotoolbox", 1500}};
+    for (size_t i = 0; i < sizeof(INTO) / sizeof(INTO[0]); i++) {
+        int is_there = 1; // else said once, not for each of these
+        for (int transfer = PION_FFMPEG_TRANSFER_SDR; is_there && transfer <= PION_FFMPEG_TRANSFER_HLG; transfer++) {
+            is_there = deep_in(INTO[i].names, INTO[i].len, INTO[i].codec, transfer, INTO[i].off);
+        }
     }
 
     // 8 bits are enough for what is not HDR, never for HDR; then no file is made.

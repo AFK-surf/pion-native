@@ -87,7 +87,7 @@ scripts/late-loopback.sh         # Runs a command while loopback is some ms late
 scripts/web-check.sh             # Builds the browser's engine at a commit and runs its tests in Chrome, on a Mac a few films in WebKit too (CI runs two files of them, in ffmpeg-web.yml; web-check/ holds its parts)
 scripts/c-suite.sh               # All packages' C11 tests: -O2 -Werror, ASan+UBSan, TSan, in parallel
 .github/workflows/whisper.yml    # Hears with a real model on Linux, macOS and Windows when `packages/whisper` changes
-.github/workflows/ffmpeg-oldest.yml # The C tests of `packages/ffmpeg` on Debian 12, with the oldest FFmpeg it supports
+.github/workflows/ffmpeg-oldest.yml # The C tests of `packages/ffmpeg` on Debian 12, with the oldest FFmpeg it supports; compiles them with the versions up to the newest
 .github/workflows/ffmpeg-text.yml # Draws Chinese subtitles with the system's fonts on Linux, macOS and Windows and looks at the pictures, when the builds of `packages/ffmpeg/bundled` change
 .github/workflows/ffmpeg-web.yml # Builds the browser's package, runs two files of its tests in Chrome, follows its README in Chrome and Safari, and releases a new version of it from `main`
 .github/workflows/ci.yml         # Ubuntu + macOS + Windows CI (<= 60s target, 3m hard cap; Windows runs gpu + sqlite + opus + tcp + aio C tests, the udp poller & multicast C tests, and aio from Pion)

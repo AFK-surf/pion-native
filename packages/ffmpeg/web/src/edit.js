@@ -544,6 +544,7 @@ export function shownAt(edit, size, atUs) {
 /** The last moment of the edited video that is rounded to frame `number`. */
 const lastOf = (size, number) => Math.ceil(((number + 0.5) * 1e6 * size.fpsDen) / size.fpsNum) - 1 - LATER_US;
 
+export const REAL_RATE = 240; // and what is above that says nothing: FFmpeg makes 1000 of pictures that come at uneven times
 export const CUT_NEAR_US = 1000; // a cut is meant for a picture that is this near, as in native/pion_ffmpeg_web.c
 
 /**
@@ -555,6 +556,67 @@ export const CUT_NEAR_US = 1000; // a cut is meant for a picture that is this ne
 function picturesOf({ startUs, endUs, fromUs, untilUs }) {
   const nearUs = Math.min(CUT_NEAR_US, Math.floor((endUs - startUs) / 2));
   return { fromUs: fromUs ?? startUs + nearUs, untilUs: untilUs ?? endUs - nearUs };
+}
+
+const goesOn = (a, b) => a && b && a.file === b.file && a.endUs === b.startUs;
+
+/**
+ * Where a cut falls inside a picture, leave the smaller piece out if it is shorter than half a frame.
+ * Use the picture's own times: a phone may take several within half a frame. Nothing was cut out at
+ * the ends of the file or between two parts that go on in it. For a single frame only a cut near it matters.
+ */
+function atCuts(part, before, after, infoOf, nextTo, us) {
+  const { streams, video, durationUs } = infoOf(part);
+  if (video === null) return part;
+  const { startUs, endUs } = part;
+  const { fpsNum, fpsDen } = streams[video];
+  const fps = fpsDen > 0 ? fpsNum / fpsDen : 0;
+  const half = Math.min(50_000, 5e5 / (fps >= 5 && fps <= REAL_RATE ? fps : 30), (endUs - startUs) / 2);
+  const bounds = picturesOf(part);
+  const close = (cut) => half > CUT_NEAR_US && (us === undefined || Math.abs(us - cut) <= half);
+  if (startUs > 0 && !goesOn(before, part) && close(startUs)) {
+    const near = nextTo(part, startUs, half);
+    if (near?.before != null && near.after !== null) {
+      const right = near.after - startUs;
+      if (right < half && right < startUs - near.before) bounds.fromUs = Math.max(bounds.fromUs, near.after);
+    }
+  }
+  if (endUs < durationUs && !goesOn(part, after) && close(endUs)) {
+    const near = nextTo(part, endUs, half);
+    if (near?.before != null && near.after !== null) {
+      const left = endUs - near.before;
+      if (left < half && left < near.after - endUs) bounds.untilUs = Math.min(bounds.untilUs, near.before);
+    }
+  }
+  return { ...part, ...bounds };
+}
+
+/** Which pictures of each part a job may show. Ask for the cuts of each file together, so it opens only once. */
+export async function withPictures(edit, infoOf, nextTo, rest) {
+  const parts = edit.parts.slice();
+  const over = edit.over && edit.over.slice();
+  const byFile = new Map();
+  for (const list of [parts, over ?? []]) {
+    for (const [i, { file }] of list.entries()) {
+      if (!byFile.has(file)) byFile.set(file, []);
+      byFile.get(file).push([list, i]);
+    }
+  }
+  for (const group of byFile.values()) {
+    for (const [list, i] of group) {
+      const beside = list === parts ? edit.parts : []; // a picture on top stands alone
+      list[i] = atCuts(list[i], beside[i - 1], beside[i + 1], infoOf, nextTo);
+      if (rest) await rest();
+    }
+  }
+  return { ...edit, parts, over };
+}
+
+/** The same for just one picture, including one beside what is played or lying on it. */
+export function atCut(edit, { part, us }, infoOf, nextTo) {
+  const i = edit.parts.indexOf(part); // -1 for a picture lying on the others, which stands alone
+  const { fromUs, untilUs } = atCuts(part, edit.parts[i - 1], i < 0 ? null : edit.parts[i + 1], infoOf, nextTo, us);
+  return fromUs === undefined ? us : Math.min(untilUs - 1, Math.max(fromUs, us));
 }
 
 /** Which moment of its file `part`, which begins at `atUs`, shows in frame `number`: the last that is rounded to that once it has its speed. */

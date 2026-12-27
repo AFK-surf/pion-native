@@ -54,7 +54,7 @@ export class Timeline {
       this.begun = true;
       this.before?.picture.close();
       this.before = { picture, times };
-      if (Math.abs(fromUs - us) <= CUT_NEAR_US) this.showBefore(); // no other one follows so soon
+      if (us >= startUs - CUT_NEAR_US && us <= fromUs + CUT_NEAR_US) this.showBefore(); // one that begins by `fromUs` as well takes its place
       return;
     }
     if (us === fromUs) {

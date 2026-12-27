@@ -10758,6 +10758,7 @@ static const test_t TESTS[] = {
     {test_hardware, "hardware", ONE_THREAD | HEAVY},
     {test_device_lost_times, "device lost times", ONE_THREAD},
 #if defined(PION_FFMPEG_TESTING)
+    {test_undated_audio, "undated audio", 0},
 #if !WITH_TSAN
     {test_seeks_once, "seeks once", ONE_THREAD},
 #endif

@@ -49,6 +49,7 @@ typedef struct tc_stream {
     int hurt, broken, whole; // the decoder refused this packet; what it said of the first one; it has given a frame
     int hw_active, hw_asked; // whether it is a chip that decodes, `by_chip`
     hw_keep_t hw_keep;
+    undated_t undated;
 #if defined(PION_FFMPEG_TESTING)
     int hw_got;
 #endif
@@ -942,7 +943,9 @@ static int give_packet(transcode_t *t, int source, tc_stream_t *self) {
 static int decode_one(transcode_t *t, tc_stream_t *s, AVFrame *f) {
     tc_source_t *c = &t->sources[s->source];
     while (!tc_is_over(t)) {
-        int rc = avcodec_receive_frame(s->ctx, f);
+        int rc = s->ctx->codec_type == AVMEDIA_TYPE_AUDIO
+                     ? undated_receive(s->ctx, s->st->time_base, can_hold_undated(c->r), &s->undated, f)
+                     : avcodec_receive_frame(s->ctx, f);
         if (rc >= 0) {
             if (!s->hw_active && hw_keep_skip(&s->hw_keep, f)) {
                 av_frame_unref(f);
@@ -2944,6 +2947,7 @@ static void close_sources(transcode_t *t) {
         }
         s->packets.n = s->taken = 0;
         avcodec_free_context(&s->ctx);
+        undated_reset(&s->undated);
     }
     for (int i = 0; i < t->n_sources; i++) {
         tc_source_t *c = &t->sources[i];
@@ -3323,6 +3327,7 @@ static void transcode_free(transcode_t *t) {
     for (int i = 0; i < t->n_streams; i++) {
         free(t->streams[i].packets.at);
         hw_keep_destroy(&t->streams[i].hw_keep);
+        undated_free(&t->streams[i].undated);
     }
     free(t->streams);
     for (int i = 0; i < (int)COUNT(t->hw_devs); i++) {

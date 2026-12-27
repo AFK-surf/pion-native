@@ -1012,3 +1012,257 @@ static void test_transcode_rest(void) {
     CHECK(got.shown == 0 && got.sound >= 0 && got.sound <= 25000 && got.over >= 990000);
     EQ(remove(path), 0);
 }
+
+#if defined(PION_FFMPEG_TESTING)
+void pion_ffmpeg_test_drop_audio_ts(int n);
+
+// Builds a synthetic MKV with MPEG-4 video (keyframes every 2 s) and lossless mono PCM audio where frame `m`
+// (each 1024 samples at 48 kHz = 21.333 ms) carries constant sample value `100 + m * 40`.
+static void make_tagged_pcm_mkv(const char *path, int video_frames) {
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {
+        [0] = 1, [1] = W, [2] = H, [3] = FPS, [4] = 1, [5] = 200000, [6] = 1, [9] = 1,
+        [PION_FFMPEG_WCFG_CELLS] = RATE, 1, 0};
+    int64_t w = writer(path, NAMES("\0\0mpeg4\0\0g=50\0pcm_s16le\0"), cfg);
+    CHECK(w > 0);
+    uint8_t pic[W * H * 4];
+    memset(pic, 0x40, sizeof(pic));
+    int16_t pcm[1024];
+    int64_t total_samples = (int64_t)video_frames * RATE / FPS;
+    int64_t sent_samples = 0;
+    int a_idx = 0;
+    for (int f = 0; f < video_frames; f++) {
+        int64_t v_us = (int64_t)f * 1000000 / FPS;
+        EQ(pion_ffmpeg_writer_video(w, pic, (int64_t)sizeof(pic), v_us), 1);
+        while (sent_samples < total_samples && (sent_samples * 1000000 / RATE) <= v_us + 40000) {
+            int16_t val = (int16_t)(100 + a_idx * 40);
+            for (int k = 0; k < 1024; k++) {
+                pcm[k] = val;
+            }
+            EQ(pion_ffmpeg_writer_audio(w, 0, (const uint8_t *)pcm, (int64_t)sizeof(pcm)), 0);
+            sent_samples += 1024;
+            a_idx++;
+        }
+    }
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+}
+
+static void test_undated_audio(void) {
+    if (!can_lay("undated.mkv", "mpeg4", "pcm_s16le")) {
+        return;
+    }
+    char path[512], short_path[512], out_path[512];
+    make_tagged_pcm_mkv(at(path, "undated.mkv"), 4 * FPS);        // 4.0 s (~188 audio frames), video keys at 0 s & 2 s
+    make_tagged_pcm_mkv(at(short_path, "undated_s.mkv"), FPS / 4); // 0.24 s (~12 audio frames < UNDATED_MAX)
+
+    int64_t rinfo[16];
+    uint8_t *out = NULL;
+    int64_t n = 0;
+
+    // 1. Linear open with 10 initial undated frames: back-dated to 0, continuous timestamps, first frame value == 100.
+    pion_ffmpeg_test_drop_audio_ts(10);
+    int64_t r = reader(path, 1, 1);
+    CHECK(r > 0);
+    int64_t prev_end = -1;
+    int a_count = 0;
+    while ((n = pion_ffmpeg_reader_next(r, &out, rinfo)) > 0) {
+        if (rinfo[0] == PION_FFMPEG_KIND_AUDIO) {
+            if (a_count == 0) {
+                CHECK(rinfo[1] >= -2000 && rinfo[1] <= 2000);
+                EQ(((const int16_t *)out)[0], 100);
+            } else {
+                CHECK(llabs(rinfo[1] - prev_end) <= 2000);
+            }
+            prev_end = rinfo[1] + rinfo[2];
+            a_count++;
+        }
+        pion_ffmpeg_free(out);
+    }
+    EQ(n, 0);
+    CHECK(a_count >= 180);
+
+    // 2. Reader::seek(3.0 s) lands at 2.0 s keyframe; first 12 decoded audio frames (~2.00..2.25 s) are undated
+    // and must be back-dated before 3.0 s and skipped, not delivered at 3.0 s.
+    pion_ffmpeg_test_drop_audio_ts(12);
+    EQ(pion_ffmpeg_reader_seek(r, 3000000), 0);
+    int got_audio = 0;
+    while ((n = pion_ffmpeg_reader_next(r, &out, rinfo)) > 0) {
+        if (rinfo[0] == PION_FFMPEG_KIND_AUDIO) {
+            CHECK(rinfo[1] + rinfo[2] > 3000000 && rinfo[1] <= 3025000);
+            int16_t sample = ((const int16_t *)out)[0];
+            // Frame at 2.0 s is m~=93 (val~=3820); frame at 3.0 s is m~=140 (val~=5700).
+            CHECK(sample >= 5500);
+            got_audio = 1;
+            pion_ffmpeg_free(out);
+            break;
+        }
+        pion_ffmpeg_free(out);
+    }
+    EQ(got_audio, 1);
+
+    // 3. Reader::seek(2.10 s) with 12 undated frames (2.00..2.25 s) straddling target: frames before 2.10 s are
+    // skipped while the in-range undated frames (2.10..2.25 s) are delivered at their true timestamps & values.
+    EQ(pion_ffmpeg_reader_seek(r, 2100000), 0);
+    int64_t first_pts = -1;
+    int16_t first_val = 0;
+    prev_end = -1;
+    a_count = 0;
+    while ((n = pion_ffmpeg_reader_next(r, &out, rinfo)) > 0) {
+        if (rinfo[0] == PION_FFMPEG_KIND_AUDIO) {
+            if (a_count == 0) {
+                first_pts = rinfo[1];
+                first_val = ((const int16_t *)out)[0];
+                CHECK(first_pts <= 2105000 && first_pts + rinfo[2] > 2100000);
+                // Frame at 2.10 s is m~=98 (val~=4020), not m~=93 (val~=3820).
+                CHECK(first_val >= 3940 && first_val <= 4140);
+            } else {
+                CHECK(llabs(rinfo[1] - prev_end) <= 2000);
+            }
+            prev_end = rinfo[1] + rinfo[2];
+            a_count++;
+            if (a_count >= 20) {
+                pion_ffmpeg_free(out);
+                break;
+            }
+        }
+        pion_ffmpeg_free(out);
+    }
+    EQ(a_count, 20);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+
+    // 4. FrameReader with a short range [2.05 s, 2.18 s] cutting inside the 12-frame undated burst (2.00..2.25 s):
+    // must send one dated packet past end_us to anchor the burst and deliver the in-range audio frames.
+    int32_t rc;
+    int64_t finfo[11];
+    char names[5 * PION_FFMPEG_NAME_CAP];
+    int64_t fh = pion_ffmpeg_inspect_open(path, (int64_t)strlen(path), NULL, 0, 1, -1, 2050000, 2180000, 1);
+    CHECK(fh > 0);
+    int fr_audio = 0;
+    int64_t fr_first = PION_FFMPEG_UNKNOWN, fr_last = PION_FFMPEG_UNKNOWN;
+    while ((rc = pion_ffmpeg_inspect_next_frame(fh, finfo, names)) == 1) {
+        if (finfo[1] == PION_FFMPEG_KIND_AUDIO) {
+            CHECK(finfo[3] >= 2050000 && finfo[3] < 2180000);
+            if (fr_first == PION_FFMPEG_UNKNOWN) {
+                fr_first = finfo[3];
+            }
+            fr_last = finfo[3];
+            fr_audio++;
+        }
+    }
+    EQ(rc, 0);
+    EQ(pion_ffmpeg_inspect_close(fh), 0);
+    CHECK(fr_audio >= 5 && fr_first <= 2075000 && fr_last >= 2150000);
+
+    // 5. Transcoder cut [3.0 s, 3.6 s] with 12 undated frames after seek: output must contain 3.0 s audio, not 2.0 s.
+    EQ(tc_one(path, 3000, 3600,
+              (tc_out_t){.path = at(out_path, "undated_cut.mkv"), .video = "mpeg4", .audio = "pcm_s16le"}),
+       0);
+    pion_ffmpeg_test_drop_audio_ts(0);
+    int64_t r2 = reader(out_path, 0, 1);
+    CHECK(r2 > 0);
+    int checked_tc = 0;
+    while ((n = pion_ffmpeg_reader_next(r2, &out, rinfo)) > 0) {
+        if (rinfo[0] == PION_FFMPEG_KIND_AUDIO) {
+            int16_t sample = ((const int16_t *)out)[0];
+            CHECK(sample >= 5500); // 3.0 s audio (~5700), not 2.0 s audio (~3820)
+            checked_tc = 1;
+            pion_ffmpeg_free(out);
+            break;
+        }
+        pion_ffmpeg_free(out);
+    }
+    EQ(checked_tc, 1);
+    EQ(pion_ffmpeg_reader_close(r2), 0);
+
+    // 6. EOF with all frames undated (< UNDATED_MAX) and cap exceeded (> UNDATED_MAX): flushes cleanly without hanging.
+    pion_ffmpeg_test_drop_audio_ts(500);
+    int64_t rs = reader(short_path, 0, 1);
+    CHECK(rs > 0);
+    int short_cnt = 0;
+    while ((n = pion_ffmpeg_reader_next(rs, &out, rinfo)) > 0) {
+        if (rinfo[0] == PION_FFMPEG_KIND_AUDIO) {
+            short_cnt++;
+        }
+        pion_ffmpeg_free(out);
+    }
+    EQ(n, 0);
+    CHECK(short_cnt >= 10);
+    EQ(pion_ffmpeg_reader_close(rs), 0);
+
+    int64_t rl = reader(path, 0, 1);
+    CHECK(rl > 0);
+    int long_cnt = 0;
+    while ((n = pion_ffmpeg_reader_next(rl, &out, rinfo)) > 0) {
+        if (rinfo[0] == PION_FFMPEG_KIND_AUDIO) {
+            long_cnt++;
+        }
+        pion_ffmpeg_free(out);
+    }
+    EQ(n, 0);
+    CHECK(long_cnt >= 180);
+    EQ(pion_ffmpeg_reader_close(rl), 0);
+
+    // 7. reader_next_sound(..., most=4096, wait=1) while undated frames are held must return -2 to let
+    // the caller drain interleaved video instead of forging silence and permanently dropping real frames.
+    pion_ffmpeg_test_drop_audio_ts(10);
+    int64_t rsnd = reader(path, 1, 1);
+    CHECK(rsnd > 0);
+    int silent_cnt = 0, got_real = 0;
+    int64_t first_real_pts = -1;
+    int16_t first_real_val = 0;
+    for (;;) {
+        int64_t sn = pion_ffmpeg_reader_next_sound(rsnd, 4096, 1, &out, rinfo);
+        CHECK(sn >= 0);
+        if (sn == 0) {
+            if (rinfo[0] == -2) {
+                int64_t vn = pion_ffmpeg_reader_next(rsnd, &out, rinfo);
+                CHECK(vn > 0);
+                EQ(rinfo[0], PION_FFMPEG_KIND_VIDEO);
+                pion_ffmpeg_free(out);
+                continue;
+            }
+            break;
+        }
+        if (rinfo[3] != 0) {
+            silent_cnt++;
+        } else if (!got_real) {
+            got_real = 1;
+            first_real_pts = rinfo[1];
+            first_real_val = ((const int16_t *)out)[0];
+            pion_ffmpeg_free(out);
+            break;
+        }
+        pion_ffmpeg_free(out);
+    }
+    EQ(silent_cnt, 0);
+    EQ(got_real, 1);
+    CHECK(first_real_pts >= -2000 && first_real_pts <= 2000);
+    EQ(first_real_val, 100);
+    EQ(pion_ffmpeg_reader_close(rsnd), 0);
+
+    // 8. Cap enforcement: when more than UNDATED_MAX (128) initial frames are undated, the held burst
+    // flushes at the 128-frame cap as undated (falling back to skip_us=500000 with frame 0 value 100)
+    // rather than buffering unboundedly until frame 140 back-dates and drops frame 0.
+    pion_ffmpeg_test_drop_audio_ts(140);
+    int64_t rcap = reader(path, 1, 1);
+    CHECK(rcap > 0);
+    EQ(pion_ffmpeg_reader_seek(rcap, 500000), 0);
+    int got_cap = 0;
+    while ((n = pion_ffmpeg_reader_next(rcap, &out, rinfo)) > 0) {
+        if (rinfo[0] == PION_FFMPEG_KIND_AUDIO) {
+            EQ(((const int16_t *)out)[0], 100);
+            got_cap = 1;
+            pion_ffmpeg_free(out);
+            break;
+        }
+        pion_ffmpeg_free(out);
+    }
+    EQ(got_cap, 1);
+    EQ(pion_ffmpeg_reader_close(rcap), 0);
+
+    pion_ffmpeg_test_drop_audio_ts(0);
+    EQ(remove(out_path), 0);
+    EQ(remove(short_path), 0);
+    EQ(remove(path), 0);
+}
+#endif

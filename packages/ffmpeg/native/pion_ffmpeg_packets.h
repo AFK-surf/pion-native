@@ -13,10 +13,12 @@ typedef struct inspect_dec {
     int defer_explode;
     int sent_key;
     int draining;
+    int past_sent;
     int done;
     int got_frame;
     int32_t first_err;
     sound_rest_t rest; // of sound
+    undated_t undated;
     first_sound_t first;
 } inspect_dec_t;
 
@@ -98,6 +100,7 @@ static void inspect_free(inspect_t *in) {
     }
     for (int i = 0; i < in->n_decs; i++) {
         avcodec_free_context(&in->decs[i].ctx);
+        undated_free(&in->decs[i].undated);
     }
     free(in->decs);
     free(in->last_in_range);
@@ -998,7 +1001,10 @@ static int32_t inspect_next_frame(inspect_t *in, int64_t *info, char *names, int
                 continue;
             }
             all_done = 0;
-            int rc = avcodec_receive_frame(d->ctx, in->frame);
+            int rc = d->ctx->codec_type == AVMEDIA_TYPE_AUDIO
+                         ? undated_receive(d->ctx, in->r->fmt->streams[d->index]->time_base, can_hold_undated(in->r),
+                                           &d->undated, in->frame)
+                         : avcodec_receive_frame(d->ctx, in->frame);
             if (rc == AVERROR(EAGAIN)) {
                 continue;
             }
@@ -1223,18 +1229,23 @@ static int32_t inspect_next_frame(inspect_t *in, int64_t *info, char *names, int
         }
         if (in->end_us != PION_FFMPEG_UNKNOWN) {
             if (dts_us != PION_FFMPEG_UNKNOWN && dts_us >= in->end_us) {
-                in->stream_done[si] = 1;
-                if (!d->draining) {
-                    d->draining = 1;
-                    avcodec_send_packet(d->ctx, NULL);
+                if (d->ctx->codec_type == AVMEDIA_TYPE_AUDIO && !d->undated.dated && d->undated.n > d->undated.head &&
+                    d->past_sent < 32) {
+                    // Send dated packet(s) past `end_us` so initial undated frames get anchored; frames >= end_us are filtered out.
+                    d->past_sent++;
+                } else {
+                    in->stream_done[si] = 1;
+                    if (!d->draining) {
+                        d->draining = 1;
+                        avcodec_send_packet(d->ctx, NULL);
+                    }
+                    if (inspect_all_done(in)) {
+                        in->eof = 1;
+                        inspect_drain_all(in);
+                    }
+                    continue;
                 }
-                if (inspect_all_done(in)) {
-                    in->eof = 1;
-                    inspect_drain_all(in);
-                }
-                continue;
-            }
-            if (inspect_all_done(in)) {
+            } else if (inspect_all_done(in)) {
                 in->eof = 1;
                 inspect_drain_all(in);
                 continue;

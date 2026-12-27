@@ -192,12 +192,15 @@ static int64_t reader_next_sound(reader_t *r, int64_t most, int wait, uint8_t **
         for (int i = 0; i < r->n_audio; i++) {
             decoder_t *d = &r->audio[i];
             int64_t n = poll_decoder(r, d, out, info);
-            if (n == 0 && !d->done) {
+            // Do not forge silence while initial undated frames are held awaiting their timestamp anchor:
+            // let the `full` branch below return -2 so the caller drains video and keeps feeding audio.
+            int holding = !d->undated.dated && d->undated.n > d->undated.head;
+            if (n == 0 && !d->done && !holding) {
                 n = give_quiet(r, d, QUIET_US, 1000000, out, info);
             }
             // A feed supplies a file in pieces. Waiting for the next piece must not cut off sound that would
             // come in time if the whole file were here.
-            if (n == 0 && !d->done && wait && r->feed == NULL) {
+            if (n == 0 && !d->done && !holding && wait && r->feed == NULL) {
                 n = give_quiet(r, d, full ? 0 : NEEDED_US, 100000, out, info);
             }
             if (n != 0) {

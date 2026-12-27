@@ -2415,6 +2415,7 @@ test('snapAudioBitRate clamps to Windows Media Foundation AAC-LC tiers and extra
 function fakeAudioWebCodecs({
   priming = 2112,
   primings = null,
+  deaf = 0, // of so many samples, the first it is given, nothing comes (Safari 27.3: 1024)
   description = new Uint8Array([0x11, 0x90]),
   supported = true,
   emitAdts = false,
@@ -2475,6 +2476,7 @@ function fakeAudioWebCodecs({
       this._emitted = 0;
       this._priming = primings ? primings[Math.min(probeCall++, primings.length - 1)] : priming;
       this._primed = false;
+      this._given = 0;
       this._sentMeta = false;
     }
     configure(cfg) {
@@ -2539,7 +2541,7 @@ function fakeAudioWebCodecs({
       }
       const ch0 = new Float32Array(ad.numberOfFrames);
       ad.copyTo(ch0, { planeIndex: 0 });
-      for (let i = 0; i < ch0.length; i++) this._buf.push(ch0[i]);
+      for (let i = 0; i < ch0.length; i++) this._buf.push(this._given++ < deaf ? 0 : ch0[i]);
       this._emitFrames(false);
     }
     async flush() {
@@ -2611,10 +2613,10 @@ test('warmSoundEncoder calibrates priming dynamically with double-probe sanity c
   assert.equal(r1.priming, 2112);
   assert.equal(r1.bitRate, 160_000);
   assert.deepEqual([...r1.asc], [0x11, 0x90]);
-  assert.equal(env1.getCreated(), 2); // two probes: 2048 and 3072
+  assert.equal(env1.getCreated(), 3); // three probes: 2048, 3072 and, in the very first frame, 256
   const r1Cached = await warmSoundEncoder({ ...env1, bitRate: 162_000 }); // snaps to same 160k cache key
   assert.equal(r1Cached, r1);
-  assert.equal(env1.getCreated(), 2); // cache hit, no re-probe
+  assert.equal(env1.getCreated(), 3); // cache hit, no re-probe
 
   // Known runtime primings (Windows Media Foundation = 0, standard 2-frame = 2048) are detected dynamically, not hardcoded.
   for (const knownPriming of [0, 2048]) {
@@ -2683,6 +2685,35 @@ test('SoundEncoder stamps strict 1024-sample PTS grid, clamps trailing duration,
   }
   assert.equal(packets[6].ptsSamples, 6 * 1024 - 2112);
   assert.equal(packets[6].durSamples, 5000 - (6 * 1024 - 2112));
+});
+
+test('the very first sound is in the file also where the encoder makes nothing of its first frame', async () => {
+  // Which one does that is found out: Safari's, not Chrome's; with no priming nothing before the sound could be left out.
+  for (const [how, lead] of [[{ priming: 2112, deaf: 1024 }, 1024], [{ priming: 2048, deaf: 1024 }, 1024], [{ priming: 2112 }, 0], [{ priming: 0, deaf: 1024 }, 0]]) {
+    const env = fakeAudioWebCodecs(how);
+    const info = await warmSoundEncoder({ ...env, useCache: false });
+    assert.equal(info?.priming, how.priming);
+
+    const packets = [];
+    const enc = new SoundEncoder({ config: info.config, priming: info.priming, lead: info.lead, onPacket: (pkt) => packets.push(pkt), ...env });
+    const sound = Float32Array.from({ length: 5000 }, (_, i) => 0.1 + i / 10_000);
+    for (let at = 0; at < 5000; at += 700) await enc.encode([sound.subarray(at, at + 700)]);
+    await enc.flush();
+    enc.close();
+
+    // As many packets as ever, at the same times,
+    const count = Math.ceil((5000 + how.priming) / 1024);
+    assert.deepEqual(packets.map((p) => p.ptsSamples), Array.from({ length: count }, (_, i) => i * 1024 - how.priming), JSON.stringify(how));
+    // and what a player makes of them is the sound, each sample at its place.
+    const heard = new Float32Array(count * 1024);
+    let at = 0;
+    const dec = new env.AudioDecoderCtor({ output: (data) => { const one = new Float32Array(data.numberOfFrames); data.copyTo(one, { planeIndex: 0 }); heard.set(one, at); at += one.length; } });
+    dec.configure({ description: info.asc });
+    for (const { bytes } of packets) dec.decode(new env.EncodedAudioChunkCtor({ type: 'key', timestamp: 0, duration: 0, data: bytes }));
+    const wrong = sound.findIndex((x, i) => heard[how.priming + i] !== x);
+    assert.equal(wrong, how.priming === 0 ? 0 : -1, `the first sample that is not there, with ${JSON.stringify(how)}`);
+    assert.equal(info.lead, lead, JSON.stringify(how));
+  }
 });
 
 test('SoundEncoder fails cleanly with outside=audio-encode on all four fault modes and preserves AbortError on cancel', async () => {

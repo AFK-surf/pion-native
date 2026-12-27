@@ -1065,6 +1065,7 @@ export function openAudioPipe(job, { mix, ownSoundJob = null, soundEncoderInfo, 
     ? new SoundEncoder({
         config: soundEncoderInfo.config,
         priming: soundEncoderInfo.priming,
+        lead: soundEncoderInfo.lead,
         sampleRate: soundEncoderInfo.sampleRate,
         channels: soundEncoderInfo.channels,
         signal,

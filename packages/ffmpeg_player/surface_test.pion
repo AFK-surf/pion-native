@@ -2,6 +2,7 @@
 ///| elsewhere all of these come in RGBA, and the film has to play just the same.
 
 import "ffmpeg"
+import "os"
 
 /// A film in H.264 where the system has an encoder for it, and then VideoToolbox decodes it too. Every picture is of a grey
 /// of its own, and one of `gop` can be decoded alone.
@@ -31,10 +32,10 @@ fn silent_sink() -> FakeAudioOut {
   FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 200, latency_ms = 20, virtual_clock = true)
 }
 
-/// Whether the player's reader decodes on the card, once it has given a picture.
-fn on_hardware(p : Player) -> Bool {
+/// Whether these pictures should stay on the card. CUDA also decodes on the card but gives RGBA.
+fn expect_surfaces(p : Player) -> Bool {
   match p.core.with_lock(fn(c) { c.video_reader }) {
-    Some(r) => r.uses_hardware()
+    Some(r) => (os::os_name() == "macos" || os::os_name() == "ios") && r.uses_hardware()
     None => false
   }
 }
@@ -116,13 +117,13 @@ test "surfaces: a film shows the same pictures wherever they lie" {
     }
     match next_decoded(p, what) {
       Surface(s) => {
-        assert_eq(on_hardware(p), true, "\{what}: a picture on the card without one")
+        assert_eq(expect_surfaces(p), true, "\{what}: a surface without VideoToolbox")
         assert_eq((s.shown_width, s.shown_height), (128, 96), "\{what}: size of a surface")
         same_as(ok_ff(s.rgba(), "rgba"), want, what)
         ok_ff(s.close(), "close")
       }
       Rgba(f) => {
-        assert_eq(on_hardware(p), false, "\{what}: RGBA though it was decoded on the card")
+        assert_eq(expect_surfaces(p), false, "\{what}: RGBA from VideoToolbox")
         same_as(
           ffmpeg::VideoFrame::{ pts_us: f.pts_us, duration_us: f.duration_us, width: f.width, height: f.height, rgba: f.rgba.to_bytes() },
           want,
@@ -177,7 +178,7 @@ test "surfaces: each one that is shown, dropped or left over is closed, and one 
       ok_pl(p.seek(us + 200000L), "seek again at once")
     }
   }
-  assert_eq((cards, plains), if on_hardware(p) { (18, 0) } else { (0, 18) }, "\{cards} surfaces, \{plains} in RGBA")
+  assert_eq((cards, plains), if expect_surfaces(p) { (18, 0) } else { (0, 18) }, "\{cards} surfaces, \{plains} in RGBA")
   let deadline = mono_us() + 30000000L
   while !(p.state().status is Ended) && mono_us() < deadline {
     sink.advance_us(100000L)
@@ -242,29 +243,34 @@ fn open_for_surfaces(film : Bytes, as_feed : Bool, sink : FakeAudioOut) -> (Play
 }
 
 /// Plays until the film ends or fails, never faster than its pictures are read, and hands each on. Those on the card are the
-/// caller's to close. Also says whether it is decoded on the card: after a failure the reader is gone and cannot be asked.
-fn play_through(p : Player, sink : FakeAudioOut, each : (PictureDecodedResult) -> Unit) -> (PlayerState, Bool) {
+/// caller's to close. Also says whether to expect surfaces. After a failure the reader is gone and cannot be asked.
+fn play_through(p : Player, sink : FakeAudioOut, each : (PictureDecodedResult) -> Unit, keep : Bool = false) -> (PlayerState, Bool) {
   let deadline = mono_us() + 60000000L
   let mut began = false
-  let mut hardware = false
+  let mut on_card = false
   let mut st = p.state()
   while !(st.status is Ended || st.status is Failed) && mono_us() < deadline {
     let got = p.picture_decoded()
     let is_new = got is Surface(_) || got is Rgba(_)
     each(got)
+    // A slow decode can make the player skip pictures it expects to finish late. Keep its test clock still
+    // until it has read ahead. When the caller keeps all the surfaces, one may be all that still fits.
     if is_new && !began {
       began = true
-      hardware = on_hardware(p)
+      on_card = expect_surfaces(p)
+      while !p.core.with_lock(fn(c) { c.video_eof || c.failed is Some(_) || c.video_q_enough() }) && mono_us() < deadline {
+        unsafe { pion_ffmpeg_player_sleep_ms(1) }
+      }
       ok_pl(p.play(), "play")
     }
     st = p.state()
-    if st.status is Playing && p.core.with_lock(fn(c) { c.video_eof || c.video_q.length() > 0 }) {
+    if st.status is Playing && p.core.with_lock(fn(c) { c.video_eof || (keep && on_card && !c.video_q.is_empty()) || c.video_q_enough() }) {
       sink.advance_us(5000L)
     } else {
       unsafe { pion_ffmpeg_player_sleep_ms(1) }
     }
   }
-  (st, hardware)
+  (st, on_card)
 }
 
 test "surfaces: a program that closes none is told so" {
@@ -290,13 +296,13 @@ test "surfaces: a program that closes none is told so" {
       }
     }
   }
-  if on_hardware(p) {
+  if expect_surfaces(p) {
     assert_eq(kept.length(), SURFACES_MOST, "kept \{kept.length()}")
     assert_status(wait_status(p, PlaybackStatus::Failed, 2000), PlaybackStatus::Failed, "with \{kept.length()} kept")
     assert_true(p.state().error is Some(PlayerError::Media(ffmpeg::FfmpegError::Other(code))) && code == ffmpeg::SURFACES_HELD)
   } else {
-    assert_eq(kept.length(), 0, "surfaces without hardware")
-    assert_eq(p.state().status is Failed, false, "failed without hardware")
+    assert_eq(kept.length(), 0, "surfaces without VideoToolbox")
+    assert_eq(p.state().status is Failed, false, "failed without VideoToolbox")
   }
   for s in kept {
     ok_ff(s.close(), "close")
@@ -331,14 +337,14 @@ test "surfaces: a program that plays on and closes none is told so, and gets no 
     let (p, feed) = open_for_surfaces(film, as_feed, sink)
     let kept : Array[ffmpeg::Surface] = []
     let mut plains = 0
-    let (st, hardware) = play_through(p, sink, fn(got) {
+    let (st, on_card) = play_through(p, sink, fn(got) {
       match got {
         Surface(s) => kept.push(s)
         Rgba(_) => plains = plains + 1
         _ => ()
       }
-    })
-    if hardware {
+    }, keep = true)
+    if on_card {
       assert_eq(plains, 0, "\{what}: \{plains} in RGBA beside \{kept.length()} surfaces")
       assert_status(st, PlaybackStatus::Failed, "\{what}: \{kept.length()} kept")
       assert_true(st.error is Some(PlayerError::Media(ffmpeg::FfmpegError::Other(code))) && code == ffmpeg::SURFACES_HELD)
@@ -347,7 +353,7 @@ test "surfaces: a program that plays on and closes none is told so, and gets no 
       assert_msg(kept.length() >= least && kept.length() <= SURFACES_MOST, "\{what}: \{kept.length()} kept")
     } else {
       assert_status(st, PlaybackStatus::Ended, what)
-      assert_eq((kept.length(), plains), (0, 150), "\{what} without hardware")
+      assert_eq((kept.length(), plains), (0, 150), "\{what} without VideoToolbox")
     }
     for s in kept {
       ok_ff(s.close(), "close")
@@ -378,7 +384,7 @@ test "surfaces: a jump finds room though the program keeps all but one" {
     mono_us() < deadline {
       unsafe { pion_ffmpeg_player_sleep_ms(1) }
     }
-    if on_hardware(p) { // FFmpeg's own encoder makes more pictures of this film ones to be decoded alone
+    if expect_surfaces(p) { // FFmpeg's own encoder makes more pictures of this film ones to be decoded alone
       assert_eq(early() - before, on_the_way, "\{what}: pictures on the way")
     }
     // One of its own goes before it takes the new one: a program that has them all, if only for a moment, is told that it closes
@@ -392,7 +398,7 @@ test "surfaces: a jump finds room though the program keeps all but one" {
         kept.push(s)
       }
       Rgba(got) => {
-        assert_eq(on_hardware(p), false, "\{what}: in RGBA")
+        assert_eq(expect_surfaces(p), false, "\{what}: in RGBA")
         assert_eq_i64(got.pts_us, want_us, what)
       }
       _ => ()
@@ -415,7 +421,7 @@ test "surfaces: a feed whose sound lies behind more pictures than may stay on th
   let mut cards = 0
   let mut plains = 0
   let mut last_us = -1L
-  let (st, hardware) = play_through(p, sink, fn(got) {
+  let (st, on_card) = play_through(p, sink, fn(got) {
     let us = match got {
       Surface(s) => {
         cards = cards + 1
@@ -433,11 +439,11 @@ test "surfaces: a feed whose sound lies behind more pictures than may stay on th
   })
   assert_status(st, PlaybackStatus::Ended, "the end")
   assert_eq(cards + plains, 125, "\{cards} surfaces and \{plains} in RGBA")
-  if hardware {
+  if on_card {
     // Those that the card had no room for before the sound came. The ones after it could wait for room.
     assert_msg(plains > 0 && plains < 125 - SURFACES_MOST, "\{plains} in RGBA")
   } else {
-    assert_eq(cards, 0, "surfaces without hardware")
+    assert_eq(cards, 0, "surfaces without VideoToolbox")
   }
   assert_held(p, 0, "at the end")
   p.close()
@@ -454,7 +460,7 @@ test "surfaces: a feed of 60 pictures a second keeps each on the card" {
   let (p, feed) = open_for_surfaces(film, true, sink)
   let mut cards = 0
   let mut plains = 0
-  let (st, hardware) = play_through(p, sink, fn(got) {
+  let (st, on_card) = play_through(p, sink, fn(got) {
     match got {
       Surface(s) => {
         cards = cards + 1
@@ -465,7 +471,7 @@ test "surfaces: a feed of 60 pictures a second keeps each on the card" {
     }
   })
   assert_status(st, PlaybackStatus::Ended, "the end")
-  assert_eq((cards, plains), if hardware { (180, 0) } else { (0, 180) }, "\{cards} surfaces, \{plains} in RGBA")
+  assert_eq((cards, plains), if on_card { (180, 0) } else { (0, 180) }, "\{cards} surfaces, \{plains} in RGBA")
   assert_held(p, 0, "at the end")
   p.close()
   if let Some(f) = feed {

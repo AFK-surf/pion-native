@@ -16,7 +16,7 @@ void pion_arr_push_owned(void *a, int64_t v) { (void)a, (void)v; }
 void *pion_arr_push_flat_grow(void *a) { return a; }
 void pion_panic(const char *what, const char *file, int32_t line);
 void pion_panic(const char *what, const char *file, int32_t line) { fprintf(stderr, "%s %s:%d\n", what, file, line), abort(); }
-// `Fibers` runs only where these are there.
+// `Fibers` runs only where these are there. `e2e/docs` looks for each `__real_` one (`FLAGS` in `pion_aio_waits.h`).
 int32_t pion_mutex_try_lock(void *m, int64_t *v) {
   if (pthread_mutex_trylock(m)) return 0;
   if (v) *v = 0;
@@ -29,3 +29,4 @@ void __real_pion_mutex_set_and_unlock(void *m, int64_t v) { (void)v, pthread_mut
 void __real_pion_scope_spawn(void *s, void (*f)(void *), void *v) { (void)s, (void)f, (void)v; }
 void __real_pion_scope_end(void *s) { (void)s; }
 uint64_t __real_pion_tl_get(uint32_t *id, uint64_t (*init)(void), int32_t object) { (void)id, (void)object; return init(); }
+void *__real_pion_chan_new(int64_t most, int32_t objects) { (void)most, (void)objects; return NULL; }

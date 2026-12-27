@@ -46,7 +46,15 @@ cat >"$tmp/clock.c" <<'END'
 #endif
 typedef long long ns;
 typedef struct timespec when;
-#define REAL(f) ({ static void *_Atomic at; if (!at) at = dlsym(RTLD_NEXT, #f); (__typeof__(&f))at; })
+#define FOUND(f, by) ({ static void *_Atomic at; if (!at) at = by; (__typeof__(&f))at; })
+#define REAL(f) FOUND(f, dlsym(RTLD_NEXT, #f))
+#if defined(__GLIBC__) && defined(__x86_64__)
+/* It has two kinds of conditions, and before 2.36 `dlsym` finds the waits of the old one, which lose the wakes of the other. */
+void __tsan_init(void) __attribute__((weak)); /* that has waits of its own, which stand in front */
+#define REAL_WAIT(f) FOUND(f, __tsan_init ? dlsym(RTLD_NEXT, #f) : dlvsym(RTLD_NEXT, #f, "GLIBC_2.3.2"))
+#else
+#define REAL_WAIT(f) REAL(f)
+#endif
 static ns g_times, g_held; /* it goes so many times as fast; and a thread is held up for so many ms by it at most, 0: never */
 static ns g_from;          /* when the program began */
 static ns of(when t) { return t.tv_sec * 1000000000LL + t.tv_nsec; }
@@ -105,10 +113,10 @@ int nanosleep(const when *t, when *rest) {
 }
 int usleep(useconds_t us) { return nanosleep(&(when){us / 1000000, us % 1000000 * 1000}, NULL); }
 int poll(struct pollfd *p, nfds_t n, int ms) { THEN_HELD(int, REAL(poll)(p, n, brief_ms(ms)), NULL); }
-int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m) { THEN_HELD(int, REAL(pthread_cond_wait)(c, m), m); }
+int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m) { THEN_HELD(int, REAL_WAIT(pthread_cond_wait)(c, m), m); }
 int pthread_cond_timedwait(pthread_cond_t *c, pthread_mutex_t *m, const when *t) {
   when until = moment(t);
-  THEN_HELD(int, REAL(pthread_cond_timedwait)(c, m, &until), m);
+  THEN_HELD(int, REAL_WAIT(pthread_cond_timedwait)(c, m, &until), m);
 }
 static struct first { void *(*f)(void *), *p; _Atomic int used; } g_first[4096]; /* what threads that begin are to do */
 static void *begin(void *p) {

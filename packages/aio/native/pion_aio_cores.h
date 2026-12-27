@@ -1160,7 +1160,8 @@ int32_t pion_aio_test_two_rings(void);
 int32_t pion_aio_test_two_rings(void) {
   model m = model_new(5);
   io_t io[2] = {0};
-  seat at[2] = {0};
+  static seat at[2]; /* on the stack GCC 11 does not align it for AddressSanitizer */
+  memset(at, 0, sizeof at);
   m.s->seats = at;
   at[0].beside = &at[1];
   for (int i = 0; i < 2; i++) {

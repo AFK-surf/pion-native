@@ -95,12 +95,13 @@ def plan(a, b, cells, args):
 
 def differ(tree):
     """Did the linker shuffle? Else all layouts of a side share the luck of one, and nothing in the table would say so. And the
-    checksum of each program, without the names in it: zig numbers some of them anew each time."""
+    checksum of each program, without the names in it (zig numbers some of them anew each time) and what else tells only which
+    build it is."""
     where = collections.defaultdict(list)   # for each program of a side, in each layout: {function: address}
     for p in sorted(glob.glob(f"{tree}/pion/*.*/*") + glob.glob(f"{tree}/zio/*.*/*")):
         if os.path.isfile(p):
             with tempfile.NamedTemporaryFile() as f:
-                out("objcopy", "--strip-all", p, f.name)
+                out("objcopy", "--strip-all", "-R", ".note.gnu.build-id", "-R", ".pion.prov", p, f.name)
                 print(hashlib.sha256(open(f.name, "rb").read()).hexdigest(), os.path.relpath(p, tree))
             side, layout = os.path.basename(os.path.dirname(p)).rsplit(".", 1)
             if layout != "0":
@@ -261,6 +262,8 @@ def show(where):
                     systems_on[linux[path]] += 1
             if not on:
                 continue
+            # With one layout of each side on a machine it takes more of them until the ends of the range hold what they say.
+            few_here = len(on) < (3 if any(len(shuffled(m[s])) > 1 for m in on for s in "AB") else 6)
             def worth(s):   # its middle layout, the fastest and the slowest one
                 has = [shuffled(m[s]) for m in on if s in m]
                 if not has:
@@ -276,16 +279,18 @@ def show(where):
             def itself(s):
                 return words(faster([[{l: v for l, v in m[s].items() if l and l % 2 == odd} for odd in (1, 0)] for m in on], rate))
             row = [c + (", `io.start`" if start else ", `io.concurrent`" if TASKS.get(c) == "sleep" else ""), cores,
-                   f"{kind} ({' + '.join(str(systems_on[v]) for v in systems)}{' †' * (len(on) < 3)})"]
-            few |= len(on) < 3
+                   f"{kind} ({' + '.join(str(systems_on[v]) for v in systems)}{' †' * few_here})"]
+            few |= few_here
             row += [worth("A"), plain("A"), worth("B"), plain("B"), against("A"), itself("A"), itself("B")]
             row += [x for o in others for x in (worth(o), *[plain(o)] * (o not in OTHERS), against(o))]
             print("| " + " | ".join(row) + " |")
     print(f"\nms, or messages, requests or GB a second: the middle one of {about['layouts']} layouts of each side (the fastest to the slowest)."
           "\nNot shuffled: the one program that everybody else gets, whose functions stand in the order in which they came. By itself it proves little."
+          "\nThat of zio is built with a section for each function, too, as the shuffled ones: without, some of them lie elsewhere, and it is as fast."
           "\nBehind each difference: between what it lies nineteen times in twenty. Against itself: half of its layouts against the other half.")
     if few:
-        print("\n† Only one or two machines. How much machines of one kind differ is not in the numbers behind the difference then: a hint, no result.")
+        print("\n† Only one or two machines, or less than six with one layout of each side. How much machines of one kind differ is hardly in the"
+              "\nnumbers behind the difference then: a hint, no result.")
     if any(TASKS.get(c) == "sleep" for c, _, _ in results) and (others or about["A"] in ZIO or about["B"] in ZIO):
         print("\nThe others start their tasks in one way, which stands beside both of ours. zio's `group.spawn` and Go's `go` keep no result, and"
               "\nneither does `io.start`. `io.concurrent` gives a Future, as Tokio's `spawn` gives a handle.")

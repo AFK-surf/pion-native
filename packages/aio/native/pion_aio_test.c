@@ -43,6 +43,7 @@
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include "pion_aio_mac.h"
 #endif
 #include "pion_aio_sanitize.h"
@@ -1198,6 +1199,41 @@ static int64_t sends_nth(int64_t b, int64_t c, int tag) {
   CHECK((op = pion_aio_batch_submit(b, PION_AIO_SEND, c, h, 0, 1, 0, tag)) > 0);
   return op;
 }
+#ifdef __APPLE__
+/* Whoever is told not to wait does not sleep (`kq_ask`): neither for a look at what a batch waits for, nor for the one behind what
+ * a connection brought (`look_behind`). */
+static int64_t slept(void) {
+  struct rusage u;
+  CHECK(!getrusage(RUSAGE_SELF, &u));
+  return u.ru_nvcsw + u.ru_nivcsw; /* the system counts all of it in the second one */
+}
+static void test_looks_awake(int64_t io, int64_t l) {
+  enum { LOOKS = 1000 };
+  int raw;
+  int64_t c = pair(io, l, &raw), b = pion_aio_batch_open(io, 2, 8), before = slept();
+  pion_aio_done d;
+  sub(b, PION_AIO_RECV, c, 1);
+  for (int i = 0; i < LOOKS; i++) IS(pion_aio_batch_wait(b, &d, 1, 0), 0);
+  int64_t looks = slept() - before, behind = 0;
+  for (int i = 0; i < LOOKS; i++) {
+    if (i) sub(b, PION_AIO_RECV, c, 1);
+    CHECK(put(raw, "x", 1) == 1);
+    for (int there = 0; !there;) CHECK(!ioctl(pion_aio_test_fd(c), FIONREAD, &there));
+    before = slept();
+    d = one(b);
+    behind += slept() - before;
+    IS(d.res, 1);
+    pion_aio_batch_free(b, d.buf);
+  }
+  if (looks > LOOKS / 2 || behind > LOOKS / 2) {
+    fprintf(stderr, "slept %d times in %d looks, and %d times behind as many bytes\n", (int)looks, LOOKS, (int)behind);
+    CHECK(0);
+  }
+  pion_aio_batch_close(b);
+  hang_up(raw);
+  pion_aio_close(io, c);
+}
+#endif
 static void test_batch_no_memory(int64_t io, int64_t l) {
   int raw[2];
   char x;
@@ -3457,6 +3493,9 @@ static void test_backend(void) {
   RUN(test_direct(io, l));
   RUN(test_files(io));
   RUN(test_batch_net(io, l));
+#ifdef __APPLE__
+  if (mode == PION_AIO_KQUEUE) RUN(test_looks_awake(io, l));
+#endif
   RUN(test_short_reads(io, l));
   RUN(test_order(io, l));
 #ifndef _WIN32

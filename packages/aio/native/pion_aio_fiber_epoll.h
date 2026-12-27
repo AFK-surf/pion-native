@@ -21,7 +21,6 @@
 #define __NR_epoll_pwait2 441
 #endif
 #define IN_VAIN 4 /* a power of two, or `in_set.of` has no room for it: handles have 62 bits */
-#define REST 10000 /* ns: while others can go on the set is not asked again sooner */
 #define READ_LONG 50000 /* ns: a small one from memory takes a tenth of that, one from the disk more */
 #ifdef PION_AIO_TESTING
 static _Atomic int64_t g_in_vain;
@@ -120,10 +119,7 @@ static int epoll_wait_ns(int fd, struct epoll_event *ev, int64_t wait) {
   }
   return epoll_wait(fd, ev, TURN, wait ? -1 : 0);
 }
-/* See `sched_ask`. A ring shows whether the kernel has something to tell (`ring_quiet`), a set does not. So while others can go
- * on it is asked only if somebody waits for a descriptor, and then once in `REST`, or two tasks that talk to each other
- * would pay for a system call each 32 switches. What comes for a descriptor may be seen that much later, but what another
- * thread tells this one is not.
+/* See `sched_ask` and `ask_rests`.
  *
  * With many busy connections hardly anybody waits here: what a client sent lies there when the turn of its task comes. So for
  * the crews (`crews_fed`) one that tried is as good as something that the kernel told of. */
@@ -131,12 +127,12 @@ static void epoll_ask(sched *s, int64_t wait) {
   epoll_set *e = &s->set;
   struct epoll_event ev[TURN];
   int n = 0, fed = e->tried;
-  int32_t told = 0, others = can_go(s); /* wherever they lie: with several cores the next one is in the thread's hand */
+  int32_t told = 0;
   int64_t now = 0;
   e->tried = 0;
   s->unasked = 0;
   wait = timer_wait(s, wait);
-  int rests = !wait && others && (!e->waits || (others >= TURN && s->owed > 0) || ((uint64_t)((now = turns_now()) - e->asked) < REST && !MOVE_ALL()));
+  int rests = ask_rests(s, wait, e->waits, e->asked, &now);
   if (rests && (atomic_load_explicit(&s->posted, memory_order_relaxed) || atomic_load_explicit(&s->told, memory_order_relaxed))) sched_heard(s);
   if (!rests) {
     if (wait) atomic_store_explicit(&s->asleep, 1, memory_order_relaxed);

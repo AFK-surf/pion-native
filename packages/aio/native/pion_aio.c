@@ -547,24 +547,33 @@ static void wake_free(int fd) { if (fd >= 0) CloseHandle((HANDLE)(intptr_t)fd); 
 #else
 static void wake_free(int fd) { if (fd >= 0) close(fd); }
 #ifdef __APPLE__
+/* With a time of 0 `kevent` does not come back at once when nothing is there: the thread goes to sleep, and is woken some 14 us
+ * later because its time is over. So it is with `poll`. Only `kevent64` can be told not to wait, which takes 0.2 us. A kqueue that
+ * has been asked by one of the two calls refuses the other, so all goes through here. `wait`: in ns, or FOREVER. */
+typedef struct kevent64_s event;
+static int kq_ask(int kq, const event *change, int changes, event *got, int most, int64_t wait) {
+  struct timespec ts = {.tv_sec = wait / 1000000000, .tv_nsec = wait % 1000000000};
+  return kevent64(kq, change, changes, got, most, wait ? 0 : KEVENT_FLAG_IMMEDIATE, wait == FOREVER ? NULL : &ts);
+}
+static int kq_change(int kq, uint64_t id, int16_t filter, uint16_t flags, uint32_t more, uint64_t says) { /* or an error */
+  event e;
+  int r;
+  EV_SET64(&e, id, filter, flags, more, 0, says, 0, 0);
+  while ((r = kq_ask(kq, &e, 1, NULL, 0, 0)) < 0 && errno == EINTR) {}
+  return r < 0 ? -errno : 0;
+}
 static int wake_new(void) {
-  struct kevent e;
   int fd = kqueue(); /* no child process gets it */
   if (fd < 0) return -errno;
-  EV_SET(&e, 0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
-  if (!kevent(fd, &e, 1, NULL, 0, NULL)) return fd;
-  int err = errno;
+  int err = kq_change(fd, 0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0);
+  if (!err) return fd;
   close(fd);
-  return -err;
+  return err;
 }
-static void poke(int fd) {
-  struct kevent e;
-  EV_SET(&e, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
-  if (fd >= 0) while (kevent(fd, &e, 1, NULL, 0, NULL) < 0 && errno == EINTR) {}
-}
+static void poke(int fd) { if (fd >= 0) kq_change(fd, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0); }
 static void drain(int fd) {
-  struct kevent e;
-  while (kevent(fd, NULL, 0, &e, 1, &(struct timespec){0, 0}) < 0 && errno == EINTR) {}
+  event e;
+  while (kq_ask(fd, NULL, 0, &e, 1, 0) < 0 && errno == EINTR) {}
 }
 #else
 static int wake_new(void) {
@@ -1846,11 +1855,7 @@ static void take_over(batch *b) {
 #define EV_CONNECT (UINT64_C(1) << 63)
 
 #ifdef __APPLE__
-static int kq_add(batch *b, int fd, int16_t filter, uint16_t flags, uint64_t id) {
-  struct kevent e;
-  EV_SET(&e, (uintptr_t)fd, filter, EV_ADD | flags, 0, 0, (void *)(uintptr_t)id);
-  return kevent(b->ep, &e, 1, NULL, 0, NULL) ? -errno : 0;
-}
+static int kq_add(batch *b, int fd, int16_t filter, uint16_t flags, uint64_t id) { return kq_change(b->ep, (uint64_t)fd, filter, EV_ADD | flags, 0, id); }
 static int32_t set_open(batch *b) {
   b->ep = b->wake_fd = wake_new();
   if (b->ep < 0) return b->ep;
@@ -1892,8 +1897,14 @@ static int32_t set_socket(batch *b, slot *s, int64_t h) {
  * if the answer to this one was fast. Taking that would let whoever answers fast jump the queue, and read so early it
  * costs a packet more (`room_for`). An event says when there is more, also before the hand-out. */
 static void look_behind(int fd, int64_t got, int32_t asked, watch *w) {
+  if (got <= 0 || got >= asked) return;
+#ifdef __APPLE__ /* where a `poll` that finds nothing sleeps, see `kq_ask` */
+  char c;
+  if (recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) w->can[0] = 0;
+#else
   struct pollfd p = {.fd = fd, .events = POLLIN};
-  if (got > 0 && got < asked && !poll(&p, 1, 0)) w->can[0] = 0;
+  if (!poll(&p, 1, 0)) w->can[0] = 0;
+#endif
 }
 static int attempt(batch *b, int32_t i, watch *w) {
   op *o = &b->ops[i];
@@ -2002,12 +2013,11 @@ static int room_for(const batch *b) { return b->ndone > TURN - 4 ? 4 : TURN - b-
 /* Takes at most `most` events; how many there were. */
 static int set_events(batch *b, int most, int64_t left) {
 #ifdef __APPLE__
-  struct kevent ev[TURN];
-  struct timespec ts = {.tv_sec = left / 1000000000, .tv_nsec = left % 1000000000};
-  int n = kevent(b->ep, NULL, 0, ev, most, left < 0 ? NULL : &ts);
+  event ev[TURN];
+  int n = kq_ask(b->ep, NULL, 0, ev, most, left < 0 ? FOREVER : left);
   for (int k = 0; k < n; k++) {
     if (ev[k].filter == EVFILT_USER) continue; /* the wake of this batch, over by being told */
-    set_event(b, (uint64_t)(uintptr_t)ev[k].udata, ev[k].filter == EVFILT_READ, ev[k].filter == EVFILT_WRITE); /* a lost connection says both */
+    set_event(b, ev[k].udata, ev[k].filter == EVFILT_READ, ev[k].filter == EVFILT_WRITE); /* a lost connection says both */
   }
 #else
   struct epoll_event ev[TURN];

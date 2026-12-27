@@ -6,7 +6,7 @@
  * left early the kernel may still tell of once, and then there is nobody; but it is not asked for that any more (`fd_unasked`).
  * The kqueue is also what other threads wake this one with (`poke`), and the times are the thread's own (`timers`). Files, which
  * have nothing to wait for, go to the threads of the `Io` that do the same for its batches. */
-#define MOST_CHANGES (int32_t)(sizeof((ring *)0)->changes / sizeof(struct kevent))
+#define MOST_CHANGES (int32_t)(sizeof((ring *)0)->changes / sizeof(event))
 static unsigned ring_ready(const ring *r) { (void)r; return 0; } /* whatever it told of can go on already */
 
 /* ---- Descriptors ---- */
@@ -23,7 +23,8 @@ static int32_t fd_room(ring *r, int fd) {
 }
 static void fd_on(ring *r, fiber *f, on_fd *x, int fd, int side) { /* there is room for a change */
   *x = (on_fd){.f = f, .fd = fd, .side = side};
-  if (fd_join(&r->fds[fd][side], x)) EV_SET(&r->changes[r->nchanges++], (uintptr_t)fd, side ? EVFILT_WRITE : EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, NULL);
+  r->waits++;
+  if (fd_join(&r->fds[fd][side], x)) EV_SET64(&r->changes[r->nchanges++], (uint64_t)fd, side ? EVFILT_WRITE : EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, 0, 0, 0);
 }
 /* Whoever waits for a descriptor keeps it open. So once nobody does the kernel must not be asked for it: another thread may be
  * closing it, or what has its number by now. `close` first drops what kqueues hold of a descriptor and then waits for whoever
@@ -31,13 +32,15 @@ static void fd_on(ring *r, fiber *f, on_fd *x, int fd, int side) { /* there is r
  * for a listener may be never, and a program with a thread in there does not end even when it is killed. */
 static void fd_unasked(ring *r, int fd, int side) {
   for (int32_t i = r->nchanges; i-- > 0;)
-    if (r->changes[i].ident == (uintptr_t)fd && (r->changes[i].filter == EVFILT_WRITE) == side) {
+    if (r->changes[i].ident == (uint64_t)fd && (r->changes[i].filter == EVFILT_WRITE) == side) {
       r->changes[i] = r->changes[--r->nchanges];
       return;
     }
 }
 static void fd_off(ring *r, on_fd *x) {
-  if (x->next && fd_part(&r->fds[x->fd][x->side], x)) fd_unasked(r, x->fd, x->side);
+  if (!x->next) return;
+  r->waits--;
+  if (fd_part(&r->fds[x->fd][x->side], x)) fd_unasked(r, x->fd, x->side);
 }
 static void fiber_got(fiber *f, int32_t res) {
   ring *r = &f->on->r;
@@ -50,34 +53,41 @@ static void fiber_got(fiber *f, int32_t res) {
   gap(13);
 }
 static void op_cancel(fiber *f) { fiber_got(f, -ECANCELED); }
-static void fd_told(ring *r, const struct kevent *e, int32_t err) {
+static void fd_told(ring *r, const event *e, int32_t err) {
   int side = e->filter == EVFILT_WRITE;
-  while (e->ident < (uintptr_t)r->nfds && r->fds[e->ident][side]) fiber_got(r->fds[e->ident][side]->next->f, err);
+  while (e->ident < (uint64_t)r->nfds && r->fds[e->ident][side]) fiber_got(r->fds[e->ident][side]->next->f, err);
 }
 
 /* The kernel takes what is new and says what is there. `wait`: so long until something came, at most, in ns; 0 not at all. */
 static void ring_ask(sched *s, int64_t wait) {
   ring *r = &s->r;
-  struct kevent ev[TURN];
+  event ev[TURN];
+  int n = 0, e = 0;
+  int64_t now = 0;
   s->unasked = 0;
   if (has_enough(s) && r->nchanges + 2 <= MOST_CHANGES) return;
   wait = timer_wait(s, wait);
-  struct timespec ts = {.tv_sec = wait / 1000000000, .tv_nsec = wait % 1000000000};
-  if (wait) atomic_store_explicit(&s->asleep, 1, memory_order_relaxed);
-  int n = kevent(r->fd, r->changes, r->nchanges, ev, TURN, wait == FOREVER ? NULL : &ts), e = n < 0 ? errno : 0;
-  if (wait) atomic_store_explicit(&s->asleep, 0, memory_order_relaxed);
-  s->enters++;
-  if (n >= 0) r->nchanges = 0;
-  else if (e != EINTR) { /* one of the changes was refused: then the kernel went no further */
+  int rests = r->nchanges + 2 <= MOST_CHANGES && ask_rests(s, wait, r->waits, r->asked, &now);
+  if (rests && (atomic_load_explicit(&s->posted, memory_order_relaxed) || atomic_load_explicit(&s->told, memory_order_relaxed))) sched_heard(s);
+  if (!rests) {
+    if (wait) atomic_store_explicit(&s->asleep, 1, memory_order_relaxed);
+    n = kq_ask(r->fd, r->changes, r->nchanges, ev, TURN, wait);
+    e = n < 0 ? errno : 0;
+    if (wait) atomic_store_explicit(&s->asleep, 0, memory_order_relaxed);
+    s->enters++;
+    s->owed = 2 * TURN;
+    r->asked = n == TURN ? 0 : now; /* 0, and the next look asks: there may be more, or nobody has read the clock */
+    if (n >= 0) r->nchanges = 0;
+  }
+  if (e && e != EINTR) { /* one of the changes was refused: then the kernel went no further */
     if (!r->nchanges || r->fd < 0) wait_failed("kqueue", OWN_ERRNO);
     while (r->nchanges) { /* one by one, and whoever is told of one takes back its other one */
-      struct kevent one = r->changes[--r->nchanges];
+      event one = r->changes[--r->nchanges];
       int k;
-      while ((k = kevent(r->fd, &one, 1, NULL, 0, NULL)) < 0 && errno == EINTR) {}
+      while ((k = kq_ask(r->fd, &one, 1, NULL, 0, 0)) < 0 && errno == EINTR) {}
       if (k < 0) fd_told(r, &one, -errno);
     }
   }
-  s->owed = 2 * TURN;
   if (s->crewed || s->timers) s->now = turns_now(); /* nobody else needs it */
   int32_t told = 0, fed = 0;
   while (n > 0) {
@@ -87,7 +97,7 @@ static void ring_ask(sched *s, int64_t wait) {
       fed |= ev[i].filter != EVFILT_USER;
     }
     told += n;
-    n = n == TURN && is_apart(s) ? kevent(r->fd, NULL, 0, ev, TURN, &(struct timespec){0}) : 0;
+    n = n == TURN && is_apart(s) ? kq_ask(r->fd, NULL, 0, ev, TURN, 0) : 0;
   }
   if (!s->seats) crews_fed(s, fed);
   fiber *f;
@@ -128,9 +138,7 @@ static AWAY int32_t fiber_poll(int fd, short events, slot *of, int64_t deadline)
 /* Whether the kernel looks after `fd` for this thread, to read; then no longer. */
 int32_t pion_aio_test_looks_after(int fd);
 int32_t pion_aio_test_looks_after(int fd) {
-  struct kevent e;
-  EV_SET(&e, (uintptr_t)fd, EVFILT_READ, EV_DELETE, 0, 0, NULL);
-  return !kevent(t_sched->r.fd, &e, 1, NULL, 0, NULL);
+  return !kq_change(t_sched->r.fd, (uint64_t)fd, EVFILT_READ, EV_DELETE, 0, 0);
 }
 #endif
 

@@ -725,7 +725,7 @@ aio: PION_AIO_TASKS is "fibres", neither `fibers` nor `threads`. So `Auto` took 
 
 从头到尾顺序读一个文件，io_uring 并不更快。读文件的数字都来自 C 部分，Pion 这一层还会给每个操作加上一点。
 
-macOS 的速度完全没有测过，Windows 上也只有[前面](#windows-上的-fibers)写的那些。检查过的是能正确工作：每次改动都会在 GitHub 的 Windows Server 2025 和 macOS 15 机器上跑整套测试，既测 C 部分，也用 Pion 写的程序把每种实现跑一遍；也在一台 macOS 27.3 的 Mac 上跑过。`Fibers` 也跑同样的测试，macOS 上只在 arm64 上（Intel 的 Mac 只编译过），Windows 上是用 MinGW 编译的 x86-64 程序。iOS 只编译过 C 部分（真机和模拟器两种目标），从来没有在真机或模拟器上运行过。
+macOS 上只测过任务之间互发消息，用的是 C 部分：`Fibers` 只用一个核时，一个值从一个任务发给另一个再发回来要 0.13 到 0.16 微秒，一个什么都不做的任务从开始到结束要 0.05 到 0.06 微秒（一台装 macOS 27.2 的 M4，和 GitHub 上装 macOS 15 的 M1 虚拟机）。Windows 上只测过[前面](#windows-上的-fibers)写的那些。检查过的是能正确工作：每次改动都会在 GitHub 的 Windows Server 2025 和 macOS 15 机器上跑整套测试，既测 C 部分，也用 Pion 写的程序把每种实现跑一遍；也在一台 macOS 27.3 的 Mac 上跑过。`Fibers` 也跑同样的测试，macOS 上只在 arm64 上（Intel 的 Mac 只编译过），Windows 上是用 MinGW 编译的 x86-64 程序。iOS 只编译过 C 部分（真机和模拟器两种目标），从来没有在真机或模拟器上运行过。
 
 ## 限制
 

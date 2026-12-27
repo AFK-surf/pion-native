@@ -205,14 +205,21 @@ export class Ffmpeg {
     }
   }
 
-  /** Whether copying the sound of `runs` (`[{ readerIdx, startUs, endUs }]`) across `readers` will succeed in C. */
-  soundPlan(readers, runs, whole = false, byteBudget = -1) {
-    if (readers.length === 0 || runs.length === 0) return false;
+  /**
+   * How many bytes at most a file gets by the sound of `runs`, `[{ readerIdx, startUs, endUs }]` across `readers`, if that is copied, with what is
+   * encoded all the same where a run begins, meets the next one or ends; null: it cannot be copied. `places`, `[{ run, from, until }]` in the order
+   * of the runs, are stretches of the file of a run that the caller has counted whole: what lies in one of them is not counted again.
+   */
+  soundPlan(readers, runs, whole = false, places = [], byteBudget = -1) {
+    if (readers.length === 0 || runs.length === 0) return null;
     const handles = readers.map((r) => r.handle);
     const cells = runs.flatMap(({ readerIdx, startUs, endUs }) => [readerIdx, Math.round(startUs), Math.round(endUs)]);
+    const stretches = places.flatMap(({ run, from, until }) => [run, from, until]);
     return this.withNumbers(handles, (rp) =>
       this.withNumbers(cells, (cp) =>
-        this.check(this.core._pion_ffmpeg_web_sound_plan(rp, readers.length, cp, runs.length, Number(whole), BigInt(Math.round(byteBudget)))))) === 1;
+        this.withNumbers(stretches, (pp) =>
+          this.check(this.core._pion_ffmpeg_web_sound_plan(rp, readers.length, cp, runs.length, Number(whole), BigInt(Math.round(byteBudget)), pp, places.length, this.cells))))) === 1
+      ? this.cell(0) : null;
   }
 
   /** A GIF of `size` that goes into `output`, see native/pion_ffmpeg_web.h. */
@@ -298,12 +305,13 @@ export class Reader {
   /**
    * Whether stream `index` can be cut `atUs` without encoding; `edge`: 0 end, 1 first start, 2 later start. `decodedUs` is when the first picture
    * is decoded of what begins there, or, where it cannot be cut, at the nearest place that would do (the later one for a start, the earlier one for
-   * an end); null: nothing begins there.
+   * an end); null: nothing begins there. `place` is where in the file that picture lies: what is decoded before it lies before that, all else from
+   * there on; null: nothing begins there, or the container does not tell.
    */
   cut(index, atUs, edge) {
     const { ff } = this;
     const answer = ff.check(ff.core._pion_ffmpeg_web_reader_cut(this.handle, index, BigInt(Math.round(atUs)), edge, ff.cells), [this.file]);
-    return { answer, nearest: [ff.known(0), ff.known(1)], decodedUs: ff.known(2) };
+    return { answer, nearest: [ff.known(0), ff.known(1)], decodedUs: ff.known(2), place: ff.known(3) };
   }
 
   /**
@@ -335,8 +343,9 @@ export class Reader {
   }
 
   /**
-   * Estimated output bytes of what is decoded of stream `index` in `[startUs, endUs)`, or null if unindexed. A stretch so short that its
-   * start and its end meet the same picture has none of its own: 0. Where it begins may not be known (null, a packet without a time).
+   * How many bytes at most an MP4 gets by what is decoded of stream `index` in `[startUs, endUs)`, or null where the file has no index of all its
+   * packets. A stretch so short that its start and its end meet the same picture has none of its own: 0. Where it begins may not be known (null, a
+   * packet without a time).
    */
   bytes(index, startUs, endUs) {
     if (startUs === null || endUs === null) return null;

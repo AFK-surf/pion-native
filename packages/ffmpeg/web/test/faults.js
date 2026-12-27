@@ -258,9 +258,9 @@ Ffmpeg.prototype.openGif = function (output, size) {
 // `sound-plan-budget`: overrides the byte budget passed to `pion_ffmpeg_web_sound_plan` (`bytes: 0` forces immediate
 // tail-jump on unindexed containers so short test clips exercise the same path as long high-bitrate files).
 const { soundPlan } = Ffmpeg.prototype;
-Ffmpeg.prototype.soundPlan = function (readers, runs, whole = false, byteBudget = -1) {
+Ffmpeg.prototype.soundPlan = function (readers, runs, whole = false, places = [], byteBudget = -1) {
   const fault = armed.get('sound-plan-budget');
-  return soundPlan.call(this, readers, runs, whole, fault ? fault.bytes : byteBudget);
+  return soundPlan.call(this, readers, runs, whole, places, fault ? fault.bytes : byteBudget);
 };
 
 // `unreadable`: the file cannot be read, once.

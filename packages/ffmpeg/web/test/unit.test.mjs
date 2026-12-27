@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { bridgeEncoderFor, bridgeRangeMatches, Decoder, decoderFor, encoderFor, h264SpsInfo, hevcSpsInfo, nextEncoder, normalizeBridgeChunk, rememberBrokenEncoder, rememberGoodEncoder, resetBrokenEncoders } from '../src/codecs.js';
-import { isHevcBridgeWorthwhile, planCopy, probeBridgeFullRange, soundStays } from '../src/copy.js';
+import { copiedPictures, isHevcBridgeWorthwhile, largestSize, packetsOf, planCopy, probeBridgeFullRange, soundStays } from '../src/copy.js';
 import { cellsOf, coverContains, coverGrid, coverRect, coverStrength, heldBy } from '../src/cover.js';
 import { encodeWavInt16, interleaveInt16, isIdenticalChannels, makeSilentWavBlob, makeWavHeader, planChunks, prependReverseWarmup, RNNOISE_FRAME, WARMUP_FRAMES } from '../src/denoise.js';
 import { sweepPrivate } from '../src/files.js';
@@ -2320,7 +2320,7 @@ test('hevcSpsInfo, normalizeBridgeChunk, and bridgeEncoderFor handle 8-bit SDR H
             if (edgeCode === 1) return { answer: CUT.NO, nearest: [0, 2_000_000] };
             return { answer: CUT.NO, nearest: [0, 6_000_000] };
           },
-          bytes() { return -1; },
+          bytes() { return null; },
           close() {},
         };
       },
@@ -3393,7 +3393,7 @@ test('isHevcBridgeWorthwhile and planCopy skip slow HEVC bridges on short clips 
             if (edgeCode === 0) return { answer: CUT.OK, nearest: [atUs, atUs] };
             return { answer: CUT.NO, nearest: [0, 2_000_000] };
           },
-          bytes() { return -1; },
+          bytes() { return null; },
           close() {},
         };
       },
@@ -3737,6 +3737,43 @@ test('a stretch without a picture of its own comes to nothing, and one that begi
   assert.equal(asked.length, 1);
 });
 
+test('copied pictures come to what the index of their file says, or else to all that this has between two cuts', () => {
+  const file = (size, fpsNum, headers) => ({ blob: { size }, config: headers === undefined ? null : { description: new Uint8Array(headers) }, info: { video: 0, streams: [{ fpsNum, fpsDen: 1 }] } });
+  const byFile = new Map([['told', file(90_000, 120, 40)], ['fast', file(9000, 120, 40)], ['slow', file(9000, 15)], ['faster', file(9000, 144)], ['uneven', file(9000, 1000)]]);
+  const asked = [];
+  const readers = new Map([
+    ['told', { bytes: (...args) => { asked.push(args); return 700; } }],
+    ['fast', { bytes: () => null }],
+    ...['slow', 'faster', 'uneven'].map((name) => [name, { bytes: () => null }]),
+  ]);
+  const known = (decodedUs, place) => ({ decodedUs, place });
+  const span = (run, name, start, end) => ({ run, file: name, startUs: 0, endUs: 2 * S, packets: packetsOf(start, end) });
+  const counted = (spans, withHeaders = false, used = ['slow']) => copiedPictures({ joined: true, used: used.map((name) => byFile.get(name)), byFile }, readers, spans, withHeaders);
+  // By the index, which has a row for each picture and its parameter sets in what it says.
+  assert.deepEqual(counted([span(0, 'told', known(-80_000, 100), known(1_920_000, 5000))], true), { bytes: 700, places: [] });
+  assert.deepEqual(asked, [[0, -80_000, 1_920_000]]);
+  // Without one, with a row for each picture, of at least 60 a second: a film may have as many now and then, whatever its rate says.
+  assert.deepEqual(counted([span(3, 'fast', known(null, 100), known(null, 5000))]), { bytes: 4900 + 240 * 30, places: [{ run: 3, from: 100, until: 5000 }] });
+  assert.deepEqual(counted([span(3, 'slow', known(null, 100), known(null, 5000))]), { bytes: 4900 + 120 * 30, places: [{ run: 3, from: 100, until: 5000 }] });
+  // Films have more than what an export is made with, 120, and 1000 is what FFmpeg says where the times have no rate.
+  assert.equal(counted([span(3, 'faster', known(null, 100), known(null, 5000))]).bytes, 4900 + 288 * 30);
+  assert.equal(counted([span(3, 'uneven', known(null, 100), known(null, 5000))]).bytes, 4900 + 120 * 30);
+  // Each may be a key picture, and gets the parameter sets of its file where the export puts them there.
+  assert.equal(counted([span(3, 'fast', known(null, 100), known(null, 5000))], true).bytes, 4900 + 240 * (30 + 20 + 40));
+  assert.equal(counted([span(3, 'slow', known(null, 100), known(null, 5000))], true).bytes, 4900 + 120 * (30 + 20));
+  // The head has the parameter sets of one of the files, whatever the pictures bring along.
+  assert.equal(counted([span(3, 'slow', known(null, 100), known(null, 5000))], true, ['slow', 'fast', 'told']).bytes, 4900 + 120 * (30 + 20) + 40);
+  // What a cut does not tell is taken as far as it may go, and so is a stretch that would end before it begins.
+  assert.deepEqual(counted([span(1, 'slow', known(null, null), known(null, 5000))]).places, [{ run: 1, from: 0, until: 5000 }]);
+  assert.deepEqual(counted([span(1, 'slow', known(null, 100), known(null, null))]).places, [{ run: 1, from: 100, until: 9000 }]);
+  assert.deepEqual(counted([span(1, 'slow', known(null, 5000), known(null, 100))]), { bytes: 9000 + 120 * 30, places: [{ run: 1, from: 0, until: 9000 }] });
+  // Several, in the order of the runs.
+  assert.deepEqual(counted([
+    span(0, 'slow', known(null, 0), known(null, 1000)), span(1, 'told', known(0, 0), known(S, 90)), span(2, 'fast', known(null, 10), known(null, 20)),
+  ]), { bytes: 1000 + 120 * 30 + 700 + 10 + 240 * 30, places: [{ run: 0, from: 0, until: 1000 }, { run: 2, from: 10, until: 20 }] });
+  assert.deepEqual(['none', 'copy', 'encode'].map((sound) => largestSize({ pictures: 5000, sound, soundBytes: 300, lengthUs: 2 * S })), [6536, 6836, 6536 + 42_000]);
+});
+
 test('planPatch respects the 60% dirty cap, reports encodedUs, and refuses rotated/hdr/bad-codec streams', async () => {
   const prevVE = globalThis.VideoEncoder;
   const prevVF = globalThis.VideoFrame;
@@ -3755,11 +3792,13 @@ test('planPatch respects the 60% dirty cap, reports encodedUs, and refuses rotat
     close() { this.state = 'closed'; }
   };
   try {
-    // Films whose pictures are decoded two before they are shown, with a key picture every other second.
+    // Films whose pictures are decoded two before they are shown, with a key picture every other second, and which have as many bytes in each.
     const EARLY = 80_000;
+    const PER_SECOND = 62_500;
     const cutAt = (atUs, edgeCode) => {
       const gop = 2 * S, prev = Math.floor(atUs / gop) * gop, next = Math.ceil(atUs / gop) * gop;
-      return { answer: atUs % gop === 0 ? CUT.OK : CUT.NO, nearest: [prev, next], decodedUs: (edgeCode === 0 ? prev : next) - EARLY };
+      const nearest = edgeCode === 0 ? prev : next;
+      return { answer: atUs % gop === 0 ? CUT.OK : CUT.NO, nearest: [prev, next], decodedUs: nearest - EARLY, place: (nearest / S) * PER_SECOND };
     };
     const counted = [];
     const ffFake = {
@@ -3820,12 +3859,12 @@ test('planPatch respects the 60% dirty cap, reports encodedUs, and refuses rotat
     assert.ok(lowBrPlan.bytes >= minHonest, `patch estimate ${lowBrPlan.bytes} must never undercut configured encoder bitrate (${minHonest})`);
     assert.ok(lowBrPlan.bytes < 8_500_000, `low-bitrate 1080p estimate should stay well below full 8 Mbps target, got ${lowBrPlan.bytes}`);
 
-    // Sound-copy delegation to C (`ff.soundPlan`) and unindexed byte estimates in planPatch and planCopy.
+    // Sound-copy delegation to C (`ff.soundPlan`: null, or how many bytes it adds) and how large the file gets, in planPatch and planCopy.
     const soundCalls = [];
-    const audioReader = (soundOk, indexed = true) => ({
-      soundPlan(readers, runs, whole) {
-        soundCalls.push({ readers: readers.length, runs, whole });
-        return soundOk;
+    const audioReader = (soundBytes, indexed = true) => ({
+      soundPlan(readers, runs, whole, places) {
+        soundCalls.push({ readers: readers.length, runs, whole, places });
+        return soundBytes;
       },
       openReader() {
         return {
@@ -3858,7 +3897,7 @@ test('planPatch respects the 60% dirty cap, reports encodedUs, and refuses rotat
       prefer: { decode: 'ffmpeg' },
     });
     const tailPatch = await planPatch(
-      audioReader(false),
+      audioReader(null),
       makeAudioGiven([{ startUs: 34 * S, endUs: 40 * S, brightness: 0.15 }, { startUs: 0, endUs: 34 * S }]),
       { possible: false, because: 'changed', sound: 'encode' },
     );
@@ -3867,27 +3906,47 @@ test('planPatch respects the 60% dirty cap, reports encodedUs, and refuses rotat
       readers: 1,
       runs: [{ readerIdx: 0, startUs: 34 * S, endUs: 40 * S }, { readerIdx: 0, startUs: 0, endUs: 34 * S }],
       whole: false,
+      places: [],
     });
-    const coveredPatch = await planPatch(
-      audioReader(true),
-      makeAudioGiven([{ startUs: 0, endUs: 10 * S, brightness: 0.15 }, { startUs: 10 * S, endUs: 34 * S }]),
-      { possible: false, because: 'changed', sound: 'encode' },
-    );
+    const changedBase = { possible: false, because: 'changed', sound: 'encode' };
+    const brightStart = (endUs) => makeAudioGiven([{ startUs: 0, endUs: 10 * S, brightness: 0.15 }, { startUs: 10 * S, endUs }]);
+    const coveredPatch = await planPatch(audioReader(70_000), brightStart(34 * S), changedBase);
     assert.deepEqual([coveredPatch.possible, coveredPatch.patch, coveredPatch.sound], [true, true, 'copy']);
-    const wholeCopy = await planCopy(
-      audioReader(true),
-      makeAudioGiven([{ startUs: 0, endUs: 40 * S }], { channels: 6, durationUs: 40 * S }),
-    );
+    const wholeFile = makeAudioGiven([{ startUs: 0, endUs: 40 * S }], { channels: 6, durationUs: 40 * S });
+    const wholeCopy = await planCopy(audioReader(70_000), wholeFile);
     assert.deepEqual([wholeCopy.possible, wholeCopy.sound], [true, 'copy']);
-    assert.equal(soundCalls.at(-1).whole, true);
-    const unindexedPatch = await planPatch(
-      audioReader(false, false),
-      makeAudioGiven([{ startUs: 0, endUs: 10 * S, brightness: 0.15 }, { startUs: 10 * S, endUs: 40 * S }]),
-      { possible: false, because: 'changed', sound: 'encode' },
-    );
+    assert.deepEqual([soundCalls.at(-1).whole, soundCalls.at(-1).places], [true, []]);
+    const unindexedPatch = await planPatch(audioReader(null, false), brightStart(40 * S), changedBase);
     assert.deepEqual([unindexedPatch.possible, unindexedPatch.patch, unindexedPatch.sound], [true, true, 'encode']);
     assert.ok(unindexedPatch.bytes >= Math.round((400_000 * 30 * S + 800_000 * 10 * S + 160_000 * 40 * S) / 8e6),
       `unindexed patch bytes ${unindexedPatch.bytes} must include copied + encoded video + encoded audio`);
+
+    // What the sound adds is what C says, with an index and without one, and no more is made of it.
+    for (const [name, plan] of [
+      ['patched', (soundBytes, indexed) => planPatch(audioReader(soundBytes, indexed), brightStart(34 * S), changedBase)],
+      ['whole', (soundBytes, indexed) => planCopy(audioReader(soundBytes, indexed), wholeFile)],
+      ['cut', (soundBytes, indexed) => planCopy(audioReader(soundBytes, indexed), makeAudioGiven([{ startUs: 2 * S, endUs: 8 * S }]))],
+    ]) {
+      for (const indexed of [true, false]) {
+        const [some, more] = [await plan(70_000, indexed), await plan(100_000, indexed)];
+        assert.deepEqual([some.sound, more.sound, more.bytes - some.bytes], ['copy', 'copy', 30_000], `${name}, ${indexed ? 'indexed' : 'without an index'}`);
+      }
+    }
+
+    // Without an index the pictures are all that the file has between two cuts. C hears of that, by the run, since the sound of that time lies in there too.
+    const placesOf = async (plan, ...parts) => {
+      const { bytes } = await plan(audioReader(70_000, false), makeAudioGiven(parts), changedBase);
+      return { bytes, places: soundCalls.at(-1).places };
+    };
+    const [HEAD, ROWS] = [1536 + avccLim.length, 60 * 30];
+    assert.deepEqual(await placesOf(planCopy, { startUs: 0, endUs: 40 * S }), { bytes: 2_500_000 + 40 * ROWS + 70_000 + HEAD, places: [{ run: 0, from: 0, until: 2_500_000 }] });
+    assert.deepEqual(await placesOf(planCopy, { startUs: 6 * S, endUs: 8 * S }, { startUs: 2 * S, endUs: 4 * S }), {
+      bytes: 4 * (PER_SECOND + ROWS) + 70_000 + HEAD,
+      places: [{ run: 0, from: 6 * PER_SECOND, until: 8 * PER_SECOND }, { run: 1, from: 2 * PER_SECOND, until: 4 * PER_SECOND }],
+    });
+    // A run that is encoded whole has none, and the next one keeps its number.
+    assert.deepEqual((await placesOf(planCopy, { startUs: 0.5 * S, endUs: 1.5 * S }, { startUs: 10.5 * S, endUs: 30.5 * S })).places, [{ run: 1, from: 12 * PER_SECOND, until: 30 * PER_SECOND }]);
+    assert.deepEqual((await placesOf(planPatch, { startUs: 34 * S, endUs: 40 * S, brightness: 0.15 }, { startUs: 0, endUs: 34 * S })).places, [{ run: 1, from: 0, until: 34 * PER_SECOND }]);
 
     // Bug 1A guard: a COPY.PARTS audio-copy refusal thrown during advanceAudio inside encodeDirtySpan must keep
     // copying=true without videoCopyFailed=true so export retries COPY.PICTURES instead of falling back to full transcode;

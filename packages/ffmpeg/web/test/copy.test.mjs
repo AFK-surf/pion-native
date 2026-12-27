@@ -182,6 +182,9 @@ async function exported(name, edit = {}, options = {}, prefer = null) {
   await writeFile(path, Buffer.from(data, 'base64'));
   const { stderr } = await ffmpeg('-xerror', '-i', path, '-f', 'null', '-');
   assert.equal(stderr.toString(), '');
+  // (what is encoded anew around a cut goes by the encoder, not by the file)
+  const { copied, bytes, plan: { copy } } = result;
+  if (copied && !(copy.encodedUs > 0)) assert.ok(bytes <= copy.bytes, `more came than was said: ${copy.bytes} bytes planned, ${bytes} made of ${name}, ${JSON.stringify(edit)}`);
   return { ...result, path };
 }
 
@@ -673,8 +676,9 @@ test('many joins do not add up', async () => {
 test('plan copy.bytes matches actual copied bytes from packet index', async () => {
   const out = await exported('closed264.mp4', edit([[480_000, 1_440_000]]));
   assert.equal(out.copied, true);
-  assert.ok(Math.abs(out.plan.copy.bytes - out.bytes) / out.bytes < 0.08,
-    `plan.copy.bytes=${out.plan.copy.bytes} actual=${out.bytes}`);
+  // The sound at either end is made anew: nine packets at most, which count as much as the encoder gives for loud sound. Here they are nearly silent.
+  const ends = 2 * 9 * 700;
+  assert.ok(out.plan.copy.bytes - out.bytes < out.bytes * 0.08 + ends, `plan.copy.bytes=${out.plan.copy.bytes} actual=${out.bytes}`);
 });
 
 test('plan copy.bytes is never less than what comes, though pictures are decoded earlier than they are shown', async () => {
@@ -725,6 +729,66 @@ test('plan copy.bytes is never less than what comes, though pictures are decoded
   const [alone, beside] = await Promise.all([[[2, 4]], [[2, 4], [5.9995, 6.0005]]].map((cuts) => plan('num-bytes-b3.mp4', edit(cuts.map((cut) => cut.map((s) => s * 1e6)), { volume: 0.99 }))));
   assert.ok(alone.possible && beside.possible && !beside.smart);
   assert.ok(beside.bytes >= alone.bytes && beside.bytes - alone.bytes < 100, `${alone.bytes} without it, ${beside.bytes} with it`);
+});
+
+test('plan copy.bytes holds for either half of a film that is quiet first and busy then, without an index too', async () => {
+  // Who goes by the rate of the whole file says far too much of the one half and too little of the other, for the pictures and for the sound.
+  const [first, second] = [[0, 4], [4, 8]];
+  await ffmpeg(
+    '-f', 'lavfi', '-i', 'color=c=0x305070:size=320x180:rate=30:duration=8',
+    '-f', 'lavfi', '-i', "aevalsrc='if(lt(t,4),0,0.4*(random(0)*2-1))|if(lt(t,4),0,0.4*(random(1)*2-1))':s=48000:d=8",
+    '-vf', "noise=alls=20:allf=t:enable='gte(t,4)',format=yuv420p", '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '30', '-bf', '3',
+    '-g', '60', '-keyint_min', '60', '-sc_threshold', '0', '-c:a', 'aac', '-b:a', '320k', at('halves.mp4'),
+  );
+  // Each begins with a picture and no sound before it, or its key pictures would lie beside the cuts.
+  const even = ['-bsf:a', 'noise=drop=lt(pts\\,0)'];
+  const films = { 'halves.mp4': [], 'halves.mkv': even, 'halves.ts': even, 'halves.frag.mp4': ['-movflags', '+frag_keyframe+delay_moov+default_base_moof'] };
+  await Promise.all(Object.entries(films).slice(1).map(([name, how]) => ffmpeg('-i', at('halves.mp4'), '-c', 'copy', ...how, at(name))));
+  const cut = (...cuts) => edit(cuts.map((times) => times.map((s) => s * 1e6)));
+  for (const name of Object.keys(films)) {
+    const isTs = name === 'halves.ts'; // (it has more around its packets than an MP4, and as soon as it is cut its sound is made anew, which counts as loud)
+    const { size } = await stat(at(name));
+    const quiet = await exported(name, cut(first));
+    const ofQuiet = quiet.plan.copy.bytes - (isTs ? (160_000 * 1.05 * 4) / 8 : 0);
+    assert.ok(quiet.copied && !quiet.plan.copy.smart && ofQuiet < size / 5, `${name} of ${size} bytes: ${quiet.plan.copy.bytes} planned of its quiet half, ${quiet.bytes} made`);
+    for (const cuts of [[second], [[2, 6]], [second, first], [[6, 8], [4, 6], [6, 8]], null]) {
+      const { plan: { copy }, bytes, copied, sound } = await exported(name, cuts ? cut(...cuts) : {});
+      const of = `${name}, ${JSON.stringify(cuts)} s, sound ${sound}: ${copy.bytes} planned, ${bytes} made`;
+      assert.deepEqual([copied, copy.smart, sound], [true, undefined, isTs && cuts ? 'encode' : 'copy'], of);
+      // Nothing is in there twice, neither a group of pictures nor the sound.
+      assert.ok(isTs || copy.bytes < bytes * 1.2, `far too much was said: ${of}`);
+    }
+    await exported(name, { ...cut(second), volume: 0.99 });
+  }
+  // Two files in one film, one with an index and one without.
+  const joined = await page.run(async () => {
+    const files = await Promise.all(['halves.mp4', 'halves.mkv'].map(load));
+    const reel = engine.join({ 1: files[0], 2: files[1] });
+    try {
+      const edit = { parts: [{ file: 2, startUs: 4e6, endUs: 8e6 }, { file: 1, startUs: 4e6, endUs: 8e6 }, { file: 2, startUs: 2e6, endUs: 6e6 }] };
+      const { copy } = await reel.plan(edit);
+      const { file, ...done } = await reel.export(edit);
+      return { copy, ...done };
+    } finally {
+      await reel.close();
+      await Promise.all(files.map((file) => file.close()));
+    }
+  });
+  const of = `${joined.copy.bytes} planned, ${joined.bytes} made`;
+  assert.deepEqual([joined.copied, joined.sound, joined.copy.encodedUs], [true, 'copy', 0], of);
+  assert.ok(joined.bytes <= joined.copy.bytes && joined.copy.bytes < joined.bytes * 1.2, `joined: ${of}`);
+});
+
+test('plan copy.bytes has the parameter sets that go before each key picture beside new ones', async () => {
+  // Nothing but small key pictures, so that these sets come to more than what is kept in reserve for the few that are made anew.
+  await ffmpeg('-f', 'lavfi', '-i', 'color=c=0x305070:size=320x180:rate=30:duration=80', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-preset', 'ultrafast', '-crf', '40', '-g', '1', at('all-keys.mp4'));
+  await ffmpeg('-i', at('all-keys.mp4'), '-c', 'copy', at('all-keys.mkv'));
+  for (const name of ['all-keys.mp4', 'all-keys.mkv']) {
+    const { plan: { copy }, bytes, copied, patch } = await exported(name, { fadeInUs: 200_000 });
+    const of = `${name}: ${copy.bytes} planned, ${bytes} made`;
+    assert.deepEqual([copied, patch], [true, true], of);
+    assert.ok(bytes <= copy.bytes, `more came than was said: ${of}`);
+  }
 });
 
 test('pictures of a phone stay upright, and turning them is a change', async () => {

@@ -10,6 +10,7 @@
 #include <libavutil/opt.h>
 
 // Of FFmpeg's source.
+#include "libavformat/isom.h"
 #include "libswscale/cms.h"
 #include "libswscale/swscale_internal.h"
 
@@ -9042,6 +9043,8 @@ typedef struct cut {
     int packets;
     int64_t bytes;
     int64_t decoded; // when the first picture is decoded of what begins at the cut: a start at `at_us` or else `after`, an end there or else `before`
+    int64_t place;   // and where in the file that lies: no later for a start, no earlier for an end
+    int64_t reached; // where the last packet lies of which the container tells it, since the reader went elsewhere
 } cut_t;
 
 // The next packet of the stream that has a picture: 1, 0 = the end or far enough, PION_FFMPEG_E_NO_TIMES.
@@ -9065,6 +9068,7 @@ static int next_of_cut(cut_t *c, int64_t *t, int64_t *dts) {
         }
         *t = rel_us(r, st, r->pkt->pts);
         *dts = r->pkt->dts == AV_NOPTS_VALUE ? INT64_MIN : rel_us(r, st, r->pkt->dts);
+        c->reached = r->pkt->pos >= 0 ? r->pkt->pos : c->reached;
         return 1;
     }
 }
@@ -9078,6 +9082,7 @@ static int cut_start(cut_t *c, int first) {
     // From one key picture before to the one before that, while they cannot be the start of anything.
     for (int64_t last = INT64_MAX; from >= 0;) {
         int64_t t = 0, dts = 0, landed = INT64_MAX;
+        c->reached = -1;
         int rc = go_near(c->r, c->stream, from, PION_FFMPEG_UNKNOWN);
         while (rc >= 0 && (rc = next_of_cut(c, &t, &dts)) > 0) {
             const AVPacket *p = c->r->pkt;
@@ -9097,6 +9102,7 @@ static int cut_start(cut_t *c, int first) {
             }
             if (llabs(t - c->at_us) <= CUT_NEAR_US || (is_first && t > c->at_us && t <= c->at_us + CUT_LATE_US)) {
                 c->decoded = dts;
+                c->place = c->reached;
                 return PION_FFMPEG_CUT_OK;
             }
             if (t < c->at_us) {
@@ -9105,6 +9111,7 @@ static int cut_start(cut_t *c, int first) {
                 if (c->after == PION_FFMPEG_UNKNOWN || t < c->after) {
                     c->after = t;
                     c->decoded = dts;
+                    c->place = c->reached;
                 }
                 break;
             }
@@ -9125,11 +9132,11 @@ static int cut_start(cut_t *c, int first) {
 }
 
 static int cut_end(cut_t *c) {
-    int64_t *t = malloc(2 * CUT_PACKETS * sizeof(*t));
+    int64_t *t = malloc(3 * CUT_PACKETS * sizeof(*t));
     if (t == NULL) {
         return AVERROR(ENOMEM);
     }
-    int64_t *dts = t + CUT_PACKETS;
+    int64_t *dts = t + CUT_PACKETS, *pos = dts + CUT_PACKETS;
     int n = 0;
     int beyond = 0;
     int64_t until = c->at_us - CUT_NEAR_US; // a picture from then on belongs to what follows
@@ -9137,14 +9144,18 @@ static int cut_end(cut_t *c) {
     // Enough of what follows to know of each picture whether a later one is shown before it.
     while (rc >= 0 && beyond < 4 * MOST_AHEAD && (rc = next_of_cut(c, &t[n], &dts[n])) > 0) {
         beyond += dts[n] >= until;
+        pos[n] = c->r->pkt->pos;
         n++;
     }
     int is_end = rc == 0 && c->packets < CUT_PACKETS && c->bytes < CUT_BYTES;
     int ok = is_end || beyond >= MOST_AHEAD;
-    int out = 0;
+    // Of several pictures in one packet of a transport stream only the first has a place: the others lie before the next one that has.
+    for (int i = n - 2; i >= 0; i--) {
+        pos[i] = pos[i] >= 0 ? pos[i] : pos[i + 1];
+    }
     // The pictures so far are complete by themselves where none of the rest is shown before one of them.
     int64_t most = INT64_MIN;
-    int64_t beyond_dts = PION_FFMPEG_UNKNOWN;
+    int first_out = -1;
     for (int i = 0; rc >= 0 && i < n; i++) {
         int64_t rest = INT64_MAX;
         for (int k = i; k < n && k < i + 2 * MOST_AHEAD; k++) {
@@ -9155,22 +9166,25 @@ static int cut_end(cut_t *c) {
             if (rest < until) {
                 c->before = rest;
                 c->decoded = dts[i];
+                c->place = pos[i];
             } else if (c->after == PION_FFMPEG_UNKNOWN && rest > c->at_us) {
                 c->after = rest;
             }
         }
         most = t[i] > most ? t[i] : most;
-        if (!out && t[i] >= until) {
-            out = 1;
-            beyond_dts = dts[i];
+        if (first_out < 0 && t[i] >= until) {
+            first_out = i;
         }
-        ok &= !(out && t[i] < until);
+        ok &= !(first_out >= 0 && t[i] < until);
+    }
+    if (rc >= 0 && ok) {
+        c->decoded = first_out < 0 ? PION_FFMPEG_UNKNOWN : dts[first_out];
+        c->place = first_out < 0 ? -1 : pos[first_out];
     }
     free(t);
     if (rc < 0) {
         return rc;
     }
-    c->decoded = ok ? beyond_dts : c->decoded;
     return ok ? PION_FFMPEG_CUT_OK : PION_FFMPEG_CUT_NO;
 }
 
@@ -9221,7 +9235,7 @@ static int32_t find_cut(int64_t h, int32_t index, int64_t at_us, int32_t edge, i
     if (s == NULL) {
         return PION_FFMPEG_E_BAD_HANDLE;
     }
-    cut_t c = {s->obj, index, at_us, PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, 0, 0, PION_FFMPEG_UNKNOWN};
+    cut_t c = {s->obj, index, at_us, PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, 0, 0, PION_FFMPEG_UNKNOWN, -1, -1};
     int rc = PION_FFMPEG_E_BAD_ARG;
     if (index >= 0 && (unsigned)index < c.r->fmt->nb_streams && c.r->fmt->streams[index]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
         for (unsigned i = 0; i < c.r->fmt->nb_streams; i++) {
@@ -9234,6 +9248,7 @@ static int32_t find_cut(int64_t h, int32_t index, int64_t at_us, int32_t edge, i
         info[1] = c.after;
         if (edge != NEXT_TO) {
             info[2] = c.decoded;
+            info[3] = c.place >= 0 ? c.place : PION_FFMPEG_UNKNOWN;
         }
     }
     release(s);
@@ -9254,6 +9269,55 @@ int32_t pion_ffmpeg_web_reader_next_to(int64_t h, int32_t index, int64_t at_us, 
     return find_cut(h, index, at_us, NEXT_TO, info);
 }
 
+// What the tables of an MP4 may take for a packet: 4 bytes for its size, for a picture 8 for how long it stands and 8 for how much later than it was
+// decoded it is shown, and 10 for its half of the 20 that it costs to go to the other stream and back (where a chunk lies, how many it has).
+#define PICTURE_ROW 30
+#define SOUND_ROW   14
+#define AAC_MOST    768 // how many bytes a packet of AAC may have for each channel
+
+// Whether the index of a stream has all its packets. It does so with fewer than the file has, since FFmpeg leaves out of it what an edit list hides,
+// and with more, since that may show a part twice. The fragments of a film are in there as well, since FFmpeg reads what each has as it opens the
+// file. Only where a table names them all (`sidx`, `mfra`) it leaves that for when somebody comes to them, and until then the index lacks them, in the
+// middle too, once somebody went on to a later one. The number of packets that the head of the file names says nothing of all that.
+static int has_sizes(const reader_t *r, AVStream *st) {
+    return strstr(r->fmt->iformat->name, "mp4") != NULL && avformat_index_get_entries_count(st) > 0 &&
+           !((const MOVContext *)r->fmt->priv_data)->frag_index.complete;
+}
+
+// What those packets of a stream add to an MP4 that are decoded in `[start_us, end_us)`, by its index.
+static int64_t index_bytes(const reader_t *r, AVStream *st, int64_t start_us, int64_t end_us) {
+    int is_video = st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO;
+    int n = avformat_index_get_entries_count(st);
+    int lo = 0, hi = n;
+    int64_t search_us = start_us - 1000000;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        const AVIndexEntry *e = avformat_index_get_entry(st, mid);
+        if (e != NULL && rel_us(r, st, e->timestamp) < search_us) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    int64_t sum = 0;
+    for (int i = lo; i < n; i++) {
+        const AVIndexEntry *e = avformat_index_get_entry(st, i);
+        if (e == NULL) {
+            break;
+        }
+        int64_t t = rel_us(r, st, e->timestamp);
+        if (t >= end_us) {
+            break;
+        }
+        if (t >= start_us - CUT_NEAR_US) {
+            sum += e->size + (is_video ? PICTURE_ROW : SOUND_ROW);
+            // A key picture may get its parameter sets before it (`smart_prepend_sps_pps`), for a join with a few bytes more, and has 4 bytes in a list.
+            sum += is_video && (e->flags & AVINDEX_KEYFRAME) != 0 ? st->codecpar->extradata_size + 20 : 0;
+        }
+    }
+    return sum;
+}
+
 int64_t pion_ffmpeg_web_reader_bytes(int64_t h, int32_t index, int64_t start_us, int64_t end_us) {
     if (start_us < -FAR_US / 2 || end_us <= start_us || end_us > FAR_US / 2) {
         return PION_FFMPEG_E_BAD_ARG;
@@ -9263,48 +9327,8 @@ int64_t pion_ffmpeg_web_reader_bytes(int64_t h, int32_t index, int64_t start_us,
         return PION_FFMPEG_E_BAD_HANDLE;
     }
     const reader_t *r = s->obj;
-    int64_t total = -1;
-    if (index >= 0 && (unsigned)index < r->fmt->nb_streams) {
-        AVStream *st = r->fmt->streams[index];
-        // Fewer than the file has is all of them too: what an edit list hides of the sound but for its last second FFmpeg leaves out of the index.
-        int n = strstr(r->fmt->iformat->name, "mp4") != NULL ? avformat_index_get_entries_count(st) : 0;
-        if (n > 0 && n <= st->nb_frames) {
-            const AVIndexEntry *first = avformat_index_get_entry(st, 0);
-            if (first != NULL && first->size > 0) {
-                int lo = 0, hi = n;
-                int64_t search_us = start_us - 1000000;
-                while (lo < hi) {
-                    int mid = lo + (hi - lo) / 2;
-                    const AVIndexEntry *e = avformat_index_get_entry(st, mid);
-                    if (e != NULL && rel_us(r, st, e->timestamp) < search_us) {
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                int64_t sum = 0;
-                int64_t count = 0;
-                for (int i = lo; i < n; i++) {
-                    const AVIndexEntry *e = avformat_index_get_entry(st, i);
-                    if (e == NULL) {
-                        break;
-                    }
-                    int64_t t = rel_us(r, st, e->timestamp);
-                    if (t >= end_us) {
-                        break;
-                    }
-                    if (t >= start_us - CUT_NEAR_US) {
-                        sum += e->size;
-                        count++;
-                    }
-                }
-                // And what the tables of an MP4 may take for each: 4 bytes for its size, for a picture 8 for how long it stands and 8 for how much later
-                // than it was decoded it is shown, and 10 for its half of the 20 that it costs to go to the other stream and back (where a chunk lies, how
-                // many it has).
-                total = sum + count * (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO ? 30 : 14);
-            }
-        }
-    }
+    AVStream *st = index >= 0 && (unsigned)index < r->fmt->nb_streams ? r->fmt->streams[index] : NULL;
+    int64_t total = st != NULL && has_sizes(r, st) ? index_bytes(r, st, start_us, end_us) : -1;
     release(s);
     return total;
 }
@@ -9358,6 +9382,8 @@ int64_t pion_ffmpeg_web_reader_keyframe_bytes(int64_t h, int32_t index, int64_t 
     release(s);
     return best;
 }
+
+#define PLAN_EARLY_US 200000 // how long before the start of a file sound may begin that is copied
 
 typedef struct plan_pkt_meta {
     int64_t end_s;
@@ -9424,6 +9450,9 @@ typedef struct plan_sim {
     int n_tail_cand;
     plan_pkt_meta_t post_meta[SMART_POST_FRAMES];
     int n_post_pkts;
+    int64_t waits_s; // samples that wait for the next join (`n_tail_pcm`)
+    int emitted_any;
+    int64_t anew;    // packets that are encoded, at most
 } plan_sim_t;
 
 static void plan_pre_push(plan_sim_t *sim, plan_pkt_meta_t m) {
@@ -9435,9 +9464,20 @@ static void plan_pre_push(plan_sim_t *sim, plan_pkt_meta_t m) {
     }
     sim->last_copied_end_s = m.end_s;
     sim->run_copied_any = 1;
+    sim->emitted_any = 1;
 }
 
-static int plan_close_left_tail(plan_sim_t *sim, int64_t seam_end_s) {
+// What waits is encoded, with `more_s` samples behind it. A join puts the next copied packet where it belongs to within half a packet, so it may take
+// one more than these fill, and an encoder that gives the first packets of all has one before them. One that has just begun spends more on these than
+// its rate allows, by up to half a packet for noise, so one more is counted for each.
+static void plan_encode(plan_sim_t *sim, int64_t more_s, int joins) {
+    int64_t all_s = sim->waits_s + more_s;
+    sim->anew += (all_s + (joins ? SMART_FRAME_SIZE : SMART_FRAME_SIZE - 1)) / SMART_FRAME_SIZE + !sim->emitted_any + 1;
+    sim->emitted_any = 1;
+    sim->waits_s = 0;
+}
+
+static int plan_close_left_tail(plan_sim_t *sim, int64_t seam_end_s, int64_t gap_zeros) {
     int cut_idx = -1, left_shape = -1;
     int fallback_idx = -1, fallback_shape = -1;
     for (int i = sim->n_tail_cand - 1; i >= 0; i--) {
@@ -9477,6 +9517,8 @@ static int plan_close_left_tail(plan_sim_t *sim, int64_t seam_end_s) {
         left_shape = sim->pre_meta[sim->n_pre_pkts - 1].shape;
     }
     int pre_frames = sim->run_copied_any && sim->n_pre_pkts > 1 ? sim->n_pre_pkts - 1 : 0;
+    int64_t from_s = sim->run_copied_any ? sim->last_copied_end_s : sim->splice_in_start_s;
+    sim->waits_s = FFMAX(seam_end_s - from_s, 0) + FFMAX(gap_zeros, 0);
     sim->n_pre_pkts = 0;
     sim->n_tail_cand = 0;
     sim->pending_left_shape = pre_frames > 0 ? left_shape : -1;
@@ -9531,7 +9573,7 @@ static int plan_sim_step(plan_sim_t *sim, const reader_t *r, const AVStream *in,
                 if (sim->run_copied_any && seam_end_s < sim->last_copied_end_s) {
                     return 0;
                 }
-                if (!plan_close_left_tail(sim, seam_end_s)) {
+                if (!plan_close_left_tail(sim, seam_end_s, gap_s)) {
                     return 0;
                 }
                 sim->need_head_splice = 1;
@@ -9549,6 +9591,7 @@ static int plan_sim_step(plan_sim_t *sim, const reader_t *r, const AVStream *in,
             int add_zeros = gap_s > 0 ? (int)gap_s : 0;
             if ((int)seg_len + add_zeros > 0) {
                 sim->has_pending = 1;
+                sim->waits_s += seg_len + add_zeros;
             }
             sim->splice_in_start_s = raw_s;
             sim->head_slide_count = 0;
@@ -9611,6 +9654,7 @@ static int plan_sim_step(plan_sim_t *sim, const reader_t *r, const AVStream *in,
         sim->prev_pkt_shape = cur_shp;
         sim->post_meta[sim->n_post_pkts++] = m;
         if (sim->n_post_pkts == SMART_POST_FRAMES) {
+            plan_encode(sim, sim->post_meta[0].end_s - SMART_FRAME_SIZE - sim->splice_in_start_s, 1);
             sim->has_pending = 0;
             sim->pending_left_shape = -1;
             sim->n_pre_pkts = 0;
@@ -9626,7 +9670,7 @@ static int plan_sim_step(plan_sim_t *sim, const reader_t *r, const AVStream *in,
     if (!sim->tail_active) {
         if (sim->n_tail_cand == 0 && sim->is_first_run && sim->start_us == 0 && p_s < 0 &&
             (p_e <= 0 || sim->copy_to_eof || p_e <= sim->run_in_end_s - sim->stop_margin)) {
-            if (t < -200000) {
+            if (t < -PLAN_EARLY_US) {
                 return 0;
             }
             plan_pre_push(sim, m);
@@ -9659,6 +9703,10 @@ static int plan_finish_run(plan_sim_t *sim, int is_final) {
         int64_t end_s = sim->copy_to_eof && sim->next_in_s > sim->run_in_end_s ? sim->next_in_s : sim->run_in_end_s;
         if (end_s > sim->splice_in_start_s) {
             sim->has_pending = 1;
+            sim->waits_s += end_s - sim->splice_in_start_s;
+        }
+        if (is_final && sim->waits_s > 0) {
+            plan_encode(sim, 0, 0);
         }
         return 1;
     }
@@ -9668,9 +9716,54 @@ static int plan_finish_run(plan_sim_t *sim, int is_final) {
         return 1;
     }
     if (sim->run_copied_any || sim->n_tail_cand > 0) {
-        return plan_close_left_tail(sim, sim->run_in_end_s);
+        if (!plan_close_left_tail(sim, sim->run_in_end_s, 0)) {
+            return 0;
+        }
+        if (is_final && sim->waits_s > 0) {
+            plan_encode(sim, 0, 0);
+        }
     }
     return 1;
+}
+
+// What the sound of one run adds to an MP4, where no index tells: packet by packet, as they are read. `places` are the stretches of the file that the
+// caller counts whole, as `{ run, from, until }`, the `n` of this run. What lies in one of them is in there already, but for its row.
+typedef struct plan_sum {
+    const int64_t *places;
+    int n;
+    int64_t place; // of the last packet that says one, -1 before the first
+    int64_t held;  // of what lies there: only the place of the next one says how far that goes
+    int64_t bytes;
+} plan_sum_t;
+
+// How much of the file between two places lies in none of the stretches, at most: INT64_MAX where one of the places is not known.
+static int64_t plan_beside(const plan_sum_t *sum, int64_t from, int64_t until) {
+    if (from < 0 || until < from || until == INT64_MAX) {
+        return INT64_MAX;
+    }
+    int64_t beside = 0;
+    for (int i = 0; i < sum->n && from < until; i++) {
+        beside += FFMAX(FFMIN(sum->places[i * 3 + 1], until) - from, 0);
+        from = FFMAX(from, sum->places[i * 3 + 2]);
+    }
+    return beside + FFMAX(until - from, 0);
+}
+
+// What was held ends before `until`, INT64_MAX where nobody knows.
+static void plan_settle(plan_sum_t *sum, int64_t until) {
+    sum->bytes += FFMIN(sum->held, plan_beside(sum, sum->place, until));
+    sum->held = 0;
+}
+
+static void plan_add(plan_sum_t *sum, const AVPacket *p) {
+    sum->held += p->size;
+    sum->bytes += SOUND_ROW;
+}
+
+// `n` packets of at most `most` bytes were passed over between the place `from` and that of the last one. What was read before says nothing of them:
+// a film may begin in silence.
+static void plan_add_unread(plan_sum_t *sum, int64_t from, int64_t n, int64_t most) {
+    sum->bytes += n * SOUND_ROW + FFMIN(n * most, plan_beside(sum, from, sum->place));
 }
 
 static int plan_seek_start(reader_t *r, int ai, int vi) {
@@ -9703,9 +9796,12 @@ static int plan_seek_run(reader_t *r, int ai, int vi, int64_t start_us, int fres
 }
 
 int32_t pion_ffmpeg_web_sound_plan(const int64_t *readers, int32_t n_readers, const int64_t *runs, int32_t n_runs,
-                                   int32_t whole, int64_t byte_budget) {
+                                   int32_t whole, int64_t byte_budget, const int64_t *places, int32_t n_places, int64_t *bytes) {
+    if (bytes != NULL) {
+        *bytes = 0;
+    }
     if (readers == NULL || runs == NULL || n_readers <= 0 || (unsigned)n_readers > PION_FFMPEG_MAX_HANDLES ||
-        n_runs <= 0 || n_runs > PION_FFMPEG_JOB_MAX_PARTS) {
+        n_runs <= 0 || n_runs > PION_FFMPEG_JOB_MAX_PARTS || n_places < 0 || (n_places > 0 && places == NULL)) {
         return PION_FFMPEG_E_BAD_ARG;
     }
     for (int i = 0; i < n_readers; i++) {
@@ -9720,6 +9816,12 @@ int32_t pion_ffmpeg_web_sound_plan(const int64_t *readers, int32_t n_readers, co
         int64_t a = runs[(size_t)k * 3 + 1];
         int64_t b = runs[(size_t)k * 3 + 2];
         if (ri < 0 || ri >= n_readers || a < 0 || b <= a || b > FAR_US / 2) {
+            return PION_FFMPEG_E_BAD_ARG;
+        }
+    }
+    for (int i = 0; i < n_places; i++) {
+        const int64_t *at = &places[(size_t)i * 3];
+        if (at[0] < (i > 0 ? at[-3] : 0) || at[0] >= n_runs || at[1] < 0 || at[2] < at[1]) {
             return PION_FFMPEG_E_BAD_ARG;
         }
     }
@@ -9766,7 +9868,7 @@ int32_t pion_ffmpeg_web_sound_plan(const int64_t *readers, int32_t n_readers, co
     if (whole) {
         reader_t *r = rds[0].r;
         int ai = rds[0].audio_idx;
-        const AVStream *in = r->fmt->streams[ai];
+        AVStream *in = r->fmt->streams[ai];
         enum AVCodecID cid = in->codecpar->codec_id;
         if (cid != AV_CODEC_ID_AAC && cid != AV_CODEC_ID_MP3 && cid != AV_CODEC_ID_OPUS) {
             res = 0;
@@ -9788,7 +9890,7 @@ int32_t pion_ffmpeg_web_sound_plan(const int64_t *readers, int32_t n_readers, co
             }
             if ((r->pkt->flags & AV_PKT_FLAG_CORRUPT) != 0 || check_copied(in, r->pkt) < 0 ||
                 !smart_valid_length_prefixed_nalus(in->codecpar, r->pkt->data, r->pkt->size) ||
-                rel_us(r, in, r->pkt->pts) < -200000) {
+                rel_us(r, in, r->pkt->pts) < -PLAN_EARLY_US) {
                 res = 0;
                 goto cleanup;
             }
@@ -9796,20 +9898,38 @@ int32_t pion_ffmpeg_web_sound_plan(const int64_t *readers, int32_t n_readers, co
             break;
         }
         res = saw ? 1 : 0;
+        if (saw && bytes != NULL) {
+            // Where no index tells, all there is may be sound, but for what the caller has counted. The first packet says how many there are, by its samples
+            // since its duration may have a gap in it, but for Opus: there each may have a length of its own, and the shortest there is lasts 2.5 ms.
+            const plan_sum_t sum = {.places = places, .n = n_places};
+            int64_t size = r->fmt->pb != NULL ? avio_size(r->fmt->pb) : 0;
+            int rate = 0;
+            int samples = packet_samples(in->codecpar, r->pkt, &rate);
+            int64_t each_us = cid == AV_CODEC_ID_OPUS || rate <= 0 ? 0 : av_rescale(samples > 0 ? samples : SMART_FRAME_SIZE, 1000000, rate);
+            if (r->pkt->duration > 0) {
+                each_us = FFMIN(each_us, near_us(r->pkt->duration - 1, in->time_base));
+            }
+            int64_t all_us = FFMAX(runs[2], FFMAX(r->fmt->duration, near_us(in->duration, in->time_base))) + PLAN_EARLY_US;
+            int64_t rows = all_us / FFMAX(each_us, 2500) + 2;
+            *bytes = has_sizes(r, in) ? index_bytes(r, in, -FAR_US / 2, FAR_US / 2) : rows * SOUND_ROW + plan_beside(&sum, 0, FFMAX(size, 0));
+        }
         goto cleanup;
     }
 
     // COPY_PARTS: validate every unique reader's AAC-LC compatibility and scan indexed audio gaps once.
     const AVCodecParameters *par0 = rds[0].r->fmt->streams[rds[0].audio_idx]->codecpar;
+    int64_t packet_bytes = 0; // of a packet that is encoded, at most
     for (int i = 0; i < n_readers; i++) {
         reader_t *r = rds[i].r;
         int ai = rds[i].audio_idx;
         AVStream *in = r->fmt->streams[ai];
         const AVCodecParameters *par = in->codecpar;
-        if (!smart_aac_eligible(par, 160000, NULL)) {
+        int64_t br = 0;
+        if (!smart_aac_eligible(par, 160000, &br)) {
             res = 0;
             goto cleanup;
         }
+        packet_bytes = FFMAX(packet_bytes, FFMIN(av_rescale_rnd(br, SMART_FRAME_SIZE, 8LL * par->sample_rate, AV_ROUND_UP), AAC_MOST * par->ch_layout.nb_channels));
         if (i > 0 && !smart_par_compatible(par, par0)) {
             res = 0;
             goto cleanup;
@@ -9862,9 +9982,13 @@ int32_t pion_ffmpeg_web_sound_plan(const int64_t *readers, int32_t n_readers, co
 
     int has_pending = 0;
     int pending_left_shape = -1;
+    int64_t waits_s = 0, anew = 0;
+    int emitted_any = 0;
     int last_r_idx = -1;
     int64_t unindexed_bytes = 0;
     const int64_t budget = byte_budget < 0 ? (16LL << 20) : byte_budget;
+    int64_t total = 0;
+    int next_place = 0;
 
     for (int k = 0; k < n_runs; k++) {
         int r_idx = (int)runs[(size_t)k * 3];
@@ -9889,6 +10013,19 @@ int32_t pion_ffmpeg_web_sound_plan(const int64_t *readers, int32_t n_readers, co
         int64_t tail_seek_s = (is_final && copy_to_eof)
                                   ? (run_in_end_s - sr - 4 * SMART_FRAME_SIZE)
                                   : (run_in_end_s - stop_margin - (SMART_MAX_SLIDE + 4) * SMART_FRAME_SIZE);
+
+        // Packets from before the start come along only at the beginning of a file, as `plan_sim_step` lets them.
+        int64_t from_us = (start_us > 0 ? start_us : -PLAN_EARLY_US) - CUT_NEAR_US;
+        int64_t until_us = copy_to_eof ? pkt_end_us : end_us;
+        plan_sum_t sum = {.place = -1, .places = n_places > 0 ? &places[(size_t)next_place * 3] : NULL};
+        while (next_place < n_places && places[(size_t)next_place * 3] == k) {
+            next_place++;
+            sum.n++;
+        }
+        int is_told = has_sizes(r, in);
+        if (is_told) {
+            total += index_bytes(r, in, from_us, until_us);
+        }
 
         int indexed_ok = rd->is_mp4 && rd->n_aidx > 1 && rd->last_idx_s >= run_in_end_s - sr;
         int has_tail_gap = 0;
@@ -9927,6 +10064,8 @@ int32_t pion_ffmpeg_web_sound_plan(const int64_t *readers, int32_t n_readers, co
         sim.need_head_splice = has_pending || run_in_start_s > 0;
         sim.has_pending = has_pending;
         sim.pending_left_shape = pending_left_shape;
+        sim.waits_s = waits_s;
+        sim.emitted_any = emitted_any;
 
         if (indexed_ok) {
             // Seek the audio stream directly (video remains AVDISCARD_ALL) to avoid reading unused video payloads
@@ -10111,6 +10250,8 @@ int32_t pion_ffmpeg_web_sound_plan(const int64_t *readers, int32_t n_readers, co
             int64_t skip_before_s = INT64_MIN;
             int64_t phase_bytes = 0;
             const int64_t PHASE_CAP = 32LL << 20;
+            int64_t left_at = -1; // the place from which it jumped
+            int at_eof = 0;
             for (;;) {
                 if (!jumped_tail && unindexed_bytes >= budget && !sim.need_head_splice && sim.have_in_s &&
                     sim.next_in_s > sim.run_in_start_s) {
@@ -10132,6 +10273,9 @@ int32_t pion_ffmpeg_web_sound_plan(const int64_t *readers, int32_t n_readers, co
                         }
                         pos_before = r->fmt->pb != NULL ? avio_tell(r->fmt->pb) : -1;
                         skip_before_s = prev_next_s - tick_tol;
+                        plan_settle(&sum, INT64_MAX);
+                        left_at = sum.place;
+                        sum.place = -1;
                         sim.have_in_s = 0;
                         sim.sought_tail = 1;
                         sim.snap_after_jump = 1;
@@ -10143,6 +10287,7 @@ int32_t pion_ffmpeg_web_sound_plan(const int64_t *readers, int32_t n_readers, co
                 av_packet_unref(r->pkt);
                 int rc = read_on(r, r->pkt);
                 if (rc == AVERROR_EOF) {
+                    at_eof = 1;
                     break;
                 }
                 if (rc < 0) {
@@ -10168,6 +10313,10 @@ int32_t pion_ffmpeg_web_sound_plan(const int64_t *readers, int32_t n_readers, co
                 if (r->pkt->stream_index != ai) {
                     continue;
                 }
+                if (r->pkt->pos >= 0 && r->pkt->pos != sum.place) { // where a parser takes several out of one piece, only the first one says it
+                    plan_settle(&sum, r->pkt->pos);
+                    sum.place = r->pkt->pos;
+                }
                 int64_t ts = r->pkt->dts != AV_NOPTS_VALUE ? r->pkt->dts : r->pkt->pts;
                 if (ts != AV_NOPTS_VALUE && near_us(ts, in->time_base) - r->start_us >= pkt_end_us) {
                     break;
@@ -10177,6 +10326,8 @@ int32_t pion_ffmpeg_web_sound_plan(const int64_t *readers, int32_t n_readers, co
                     if (raw_s < skip_before_s) {
                         continue;
                     }
+                    plan_add_unread(&sum, left_at, FFMAX(raw_s - skip_before_s - tick_tol + SMART_FRAME_SIZE - 1, 0) / SMART_FRAME_SIZE,
+                                    AAC_MOST * in->codecpar->ch_layout.nb_channels);
                     skip_before_s = INT64_MIN;
                 }
                 if (!plan_sim_step(&sim, r, in, r->pkt)) {
@@ -10186,7 +10337,14 @@ int32_t pion_ffmpeg_web_sound_plan(const int64_t *readers, int32_t n_readers, co
                 if (sim.audio_over) {
                     break;
                 }
+                int64_t shown_us = rel_us(r, in, r->pkt->pts);
+                if (r->pkt->size > 0 && shown_us >= from_us && shown_us < until_us) {
+                    plan_add(&sum, r->pkt);
+                }
             }
+            int64_t ends_at = at_eof && r->fmt->pb != NULL ? avio_size(r->fmt->pb) : -1;
+            plan_settle(&sum, ends_at > 0 ? ends_at : INT64_MAX);
+            total += is_told ? 0 : sum.bytes;
         }
 
         if (!plan_finish_run(&sim, is_final)) {
@@ -10195,6 +10353,12 @@ int32_t pion_ffmpeg_web_sound_plan(const int64_t *readers, int32_t n_readers, co
         }
         has_pending = sim.has_pending;
         pending_left_shape = sim.pending_left_shape;
+        waits_s = sim.waits_s;
+        emitted_any = sim.emitted_any;
+        anew += sim.anew;
+    }
+    if (bytes != NULL) {
+        *bytes = total + anew * (packet_bytes + SOUND_ROW);
     }
 
 cleanup:

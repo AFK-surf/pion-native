@@ -407,6 +407,8 @@ after(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
+const noMoreThanSaid = ({ bytes, plan: { copy } }, what) => assert.ok(bytes <= copy.bytes, `${what}: ${copy.bytes} bytes planned, ${bytes} made`);
+
 async function runSingle(name, edit = {}, options = {}) {
   const { data, ...done } = await page.run(async (name, edit, options) => {
     const useFault = options.soundPlanBudget !== undefined;
@@ -1760,6 +1762,7 @@ test('plan() matches export() on seeded random edits across odd-audio clips', as
       const res = await runSingle('odd-hole85.mp4', edit, budget === 0 ? { soundPlanBudget: 0 } : {});
       assert.deepEqual([res.plan.copy.possible, res.plan.copy.sound], [true, 'copy'], `odd-hole85 ${tag} budget=${budget} plan=${JSON.stringify(res.plan.copy)}`);
       assert.deepEqual([res.copied, res.sound, res.fellBack], [true, 'copy', null], `odd-hole85 ${tag} budget=${budget} did=${JSON.stringify({ copied: res.copied, sound: res.sound, fellBack: res.fellBack })}`);
+      noMoreThanSaid(res, `odd-hole85 ${tag} budget=${budget}`);
     }
   }
   // 2) Unindexed MKV & fragmented MP4 with budget=0 jump to tail cleanly (1024-sample grid snap) and keep sound:'copy',
@@ -1774,6 +1777,7 @@ test('plan() matches export() on seeded random edits across odd-audio clips', as
       const res = await runSingle(clip, edit, { soundPlanBudget: 0 });
       assert.deepEqual([res.plan.copy.possible, res.plan.copy.sound], [true, 'copy'], `${clip} ${tag} budget=0 plan=${JSON.stringify(res.plan.copy)}`);
       assert.deepEqual([res.copied, res.sound, res.fellBack], [true, 'copy', null], `${clip} ${tag} budget=0 export`);
+      noMoreThanSaid(res, `${clip} ${tag} budget=0`);
       const outHashes = await audioPacketHashes(res.path);
       const srcSet = await getHashes(clip);
       const matched = outHashes.filter((h) => srcSet.has(h)).length;
@@ -1789,6 +1793,7 @@ test('plan() matches export() on seeded random edits across odd-audio clips', as
     const res = await runSingle('odd-longer-sound.mkv', edit, { soundPlanBudget: 0 });
     assert.deepEqual([res.plan.copy.possible, res.plan.copy.sound], [true, 'copy'], `odd-longer-sound.mkv ${tag} plan=${JSON.stringify(res.plan.copy)}`);
     assert.deepEqual([res.copied, res.sound, res.fellBack], [true, 'copy', null], `odd-longer-sound.mkv ${tag} export`);
+    noMoreThanSaid(res, `odd-longer-sound.mkv ${tag}`);
   }
 
   const rng = seededRng(0x5152026);
@@ -1862,10 +1867,7 @@ test('plan() matches export() on seeded random edits across odd-audio clips', as
     if (p.possible) {
       assert.equal(res.encodedUs, p.encodedUs, `${c.label}: encodedUs ${res.encodedUs} vs ${p.encodedUs}`);
       assert.equal(res.fellBack, null, `${c.label}: unexpected fallback: ${res.fellBack}`);
-      if (p.bytes != null) {
-        const limit = Math.max(Math.round(p.bytes * 1.05), p.bytes + 2048);
-        assert.ok(res.bytes <= limit, `${c.label}: actual ${res.bytes} B exceeded plan.copy.bytes ${p.bytes} B (+5% limit ${limit} B)`);
-      }
+      noMoreThanSaid(res, c.label);
       if (p.patch) sawPatch++;
       // Verify output audio packets actually match what plan.copy.sound promised.
       const outHashes = await audioPacketHashes(res.path);

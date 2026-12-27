@@ -3,11 +3,11 @@
 // And how soon it tells what is on screen up to a cut, without which playback falls behind there.
 
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import { before, test } from 'node:test';
 import { gunzipSync } from 'node:zlib';
 import { audioFilters, complete, jobParts, SOUND_RATE, videoFilters } from '../src/edit.js';
-import { Ffmpeg, STEP } from '../src/ffmpeg.js';
+import { STEP } from '../src/ffmpeg.js';
+import { engineInNode, Film } from './node.mjs';
 
 // 6 s of 64 x 36 at 25 fps in open-GOP H.264 (-g 50 -bf 2): magenta up to 3 s, green up to 4 s, then blue. Its key pictures are at 0, 2 and 4 s.
 const FILM = [
@@ -52,34 +52,10 @@ const edit = complete({ parts: [{ startUs: 5 * S, endUs: 5.4 * S }, { startUs: 3
 const FIRST = 10; // frames of the first part, and of the second
 const SECOND = 22;
 
-/** A file as a worker of a browser reads it. */
-class Film extends Blob {
-  constructor(bytes) {
-    super();
-    this.bytes = bytes;
-  }
-
-  get size() {
-    return this.bytes.length;
-  }
-
-  slice(from, to) {
-    return new Film(this.bytes.subarray(from, to));
-  }
-}
-
 let ff, blob, screen;
 
 before(async () => {
-  globalThis.FileReaderSync = class {
-    readAsArrayBuffer(film) {
-      return film.bytes.slice().buffer;
-    }
-  };
-  const { default: createCore } = await import('../dist/ffmpeg-core.mjs');
-  const wasm = await readFile(new URL('../dist/ffmpeg-core.wasm', import.meta.url));
-  const instantiateWasm = (imports, done) => void WebAssembly.instantiate(wasm, imports).then(({ instance, module }) => done(instance, module));
-  ff = new Ffmpeg(await createCore({ instantiateWasm }));
+  ff = await engineInNode();
   [blob, screen] = [FILM, SCREEN].map((film) => new Film(new Uint8Array(gunzipSync(Buffer.from(film.join(''), 'base64')))));
 });
 

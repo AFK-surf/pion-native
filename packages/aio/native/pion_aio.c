@@ -2492,10 +2492,10 @@ static int32_t uring_works(char *why, size_t cap) {
     q->addr = (uint64_t)(uintptr_t)&got;
     q->len = 1;
     if (atomic_load(&g_refuse_uring) == 2) e = -EPERM;
-    int64_t end = now_ns() + 1000000000;
+    int64_t end = now_ns() + (atomic_load(&g_refuse_uring) == 7 ? -1 : 1000000000);
     while (!e && !ring_ready(&r)) {
       e = ring_enter(&r, 1, 100000000, IORING_ENTER_GETEVENTS);
-      if (!e && now_ns() > end) e = -ETIMEDOUT;
+      if (!e && !ring_ready(&r) && now_ns() > end) e = -ETIMEDOUT; /* the answer may be there, and only this thread was late */
     }
     if (!e) { int32_t res = r.cqes[*r.cq_head & r.cq_mask].res; e = res < 0 ? res : res == 1 && got == 'x' ? 0 : -EIO; }
     if (e < 0) snprintf(why, cap, "io_uring_enter: %s", strerror(-e));

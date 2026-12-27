@@ -304,7 +304,14 @@ if (typeof FileSystemSyncAccessHandle !== 'undefined') {
   const dirs = new WeakMap();
   const { getFileHandle, removeEntry } = FileSystemDirectoryHandle.prototype;
   FileSystemDirectoryHandle.prototype.removeEntry = function (...args) {
-    if (!args[0].includes('.lock') && take('no-cleanup')) return new Promise(() => {});
+    if (!args[0].includes('.lock')) {
+      if (take('no-cleanup')) return new Promise(() => {});
+      if (take('hold-cleanup')) {
+        const held = new Promise((resolve) => (release = resolve));
+        postMessage({ fault: 'removing' });
+        return held.then(() => removeEntry.apply(this, args));
+      }
+    }
     return removeEntry.apply(this, args);
   };
   FileSystemDirectoryHandle.prototype.getFileHandle = async function (name, options) {

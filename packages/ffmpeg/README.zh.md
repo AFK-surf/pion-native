@@ -1186,6 +1186,8 @@ fr.close()?
 
 | 版本 | 以前 | 现在 | 要改什么 |
 | --- | --- | --- | --- |
+| 0.37.0 | 在 Mac 上用系统的 FFmpeg（`prebuilt = "none"`）6.1 到 7.0 时，`hevc_videotoolbox` 编的 HDR 影片在 MP4、MOV、Matroska 里红绿颜色不对，`prores_videotoolbox` 编的 HDR 影片读出来成了普通影片 | 颜色是对的 | 不用改。错在文件里，以前这样编的影片要重新编 |
+| 0.37.0 | 用系统的 FFmpeg 7.0（`prebuilt = "none"`）时，这个包编译不过：不认识 `AV_PKT_DATA_FRAME_CROPPING` | 能编译了 | 不用改 |
 | 0.36.0 | 影片的声音比画面先开始时，`seek(0)` 或者 `seek` 到第一张画面之前的位置，都会直接跳到第一张画面，中间的声音就丢了。MP4、MOV、MPEG-TS、NUT 都这样，WMV 除了 `seek(0)` 也这样，Matroska 只在画面晚约 5 秒以上时这样；`.mpg` 和 `.vob` 多半下一次读就报 `InvalidData` | 声音从 `seek` 去的位置开始，和在影片别处一样 | 不用改 |
 | 0.36.0 | 列给滤镜的文件不存在或者读不了时，报错里没有说原因。同一个文件列了两次（本名和链接），滤镜拿到的总是写在前面的那个名字，而 `lut3d` 靠文件名的结尾认格式 | `message()` 会说它不存在，或者系统给的原因。滤镜拿到的就是描述里写的那个名字 | 不用改 |
 | 0.36.0 | `Transcoder::hardware()` 只看编码器的名字：用了系统自带的编码器，`encode` 就是 `true`，在 Mac 上 `zero_copy` 也常常是，哪怕实际是软件在编。说错的有：Windows 上的 `h264_mf`；还有 0.35.0 为止的 Mac：宽或高超过 4096 的 H.264、虚拟机里的全部 H.264、写了选项 `require_sw` 的。Mac 上的虚拟机里解 HEVC 的是苹果的软件，`decode` 和 `Reader::uses_hardware()` 却是 `true` | 说的是实际由谁来做，这几种情况都是 `false`，`zero_copy` 也是（[详情](#从文件到文件transcodetranscoder)） | 不用改。程序如果按其中哪一个决定怎么做，现在可能会走另一条路 |

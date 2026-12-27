@@ -2622,6 +2622,7 @@ test('snapAudioBitRate clamps to Windows Media Foundation AAC-LC tiers and extra
 function fakeAudioWebCodecs({
   priming = 2112,
   primings = null,
+  held = 0, // Samples the encoder keeps even on flush.
   deaf = 0, // of so many samples, the first it is given, nothing comes (Safari 27.3: 1024)
   description = new Uint8Array([0x11, 0x90]),
   supported = true,
@@ -2711,7 +2712,7 @@ function fakeAudioWebCodecs({
       return raw;
     }
     _emitFrames(allowPartial) {
-      while (this._buf.length >= AAC_FRAME_SAMPLES || (allowPartial && this._buf.length > 0)) {
+      while (this._buf.length >= AAC_FRAME_SAMPLES + held || (allowPartial && this._buf.length > held)) {
         if (mode === 'no-first-packet') {
           this.encodeQueueSize = 1;
           return;
@@ -2721,7 +2722,7 @@ function fakeAudioWebCodecs({
           return;
         }
         const slice = new Float32Array(AAC_FRAME_SAMPLES);
-        const take = Math.min(AAC_FRAME_SAMPLES, this._buf.length);
+        const take = Math.min(AAC_FRAME_SAMPLES, this._buf.length - held);
         for (let i = 0; i < take; i++) slice[i] = this._buf[i];
         this._buf.splice(0, take);
         const bytes = this._makePacket(slice);
@@ -2756,6 +2757,7 @@ function fakeAudioWebCodecs({
       if (mode === 'no-first-packet' || mode === 'stall-mid-stream') return new Promise(() => {});
       // Emit remaining buffered frames plus one extra trailing pad frame to exercise trailing-frame trimming.
       this._emitFrames(true);
+      if (held) return;
       const extra = this._makePacket(new Float32Array(AAC_FRAME_SAMPLES));
       this._emitted++;
       this._output(new FakeEncodedAudioChunk({ type: 'key', timestamp: 999_999, duration: 21_333, data: extra }));
@@ -2830,6 +2832,7 @@ test('warmSoundEncoder calibrates priming dynamically with double-probe sanity c
     const envKnown = fakeAudioWebCodecs({ priming: knownPriming });
     const rKnown = await warmSoundEncoder({ ...envKnown, useCache: false });
     assert.equal(rKnown?.priming, knownPriming);
+    assert.equal(rKnown.tail, 0);
   }
 
   // Priming outside the known AAC-LC set {0, 2048, 2112} -> rejected (null -> falls back to FFmpeg AAC).
@@ -2894,6 +2897,20 @@ test('SoundEncoder stamps strict 1024-sample PTS grid, clamps trailing duration,
   assert.equal(packets[6].durSamples, 5000 - (6 * 1024 - 2112));
 });
 
+function heardFrom(env, info, packets) {
+  const heard = new Float32Array(packets.length * AAC_FRAME_SAMPLES);
+  let at = 0;
+  const dec = new env.AudioDecoderCtor({ output: (data) => {
+    data.copyTo(heard.subarray(at), { planeIndex: 0 });
+    at += data.numberOfFrames;
+    data.close();
+  } });
+  dec.configure({ description: info.asc });
+  for (const { bytes } of packets) dec.decode(new env.EncodedAudioChunkCtor({ type: 'key', timestamp: 0, duration: 0, data: bytes }));
+  dec.close();
+  return heard;
+}
+
 test('the very first sound is in the file also where the encoder makes nothing of its first frame', async () => {
   // Which one does that is found out: Safari's, not Chrome's; with no priming nothing before the sound could be left out.
   for (const [how, lead] of [[{ priming: 2112, deaf: 1024 }, 1024], [{ priming: 2048, deaf: 1024 }, 1024], [{ priming: 2112 }, 0], [{ priming: 0, deaf: 1024 }, 0]]) {
@@ -2912,14 +2929,36 @@ test('the very first sound is in the file also where the encoder makes nothing o
     const count = Math.ceil((5000 + how.priming) / 1024);
     assert.deepEqual(packets.map((p) => p.ptsSamples), Array.from({ length: count }, (_, i) => i * 1024 - how.priming), JSON.stringify(how));
     // and what a player makes of them is the sound, each sample at its place.
-    const heard = new Float32Array(count * 1024);
-    let at = 0;
-    const dec = new env.AudioDecoderCtor({ output: (data) => { const one = new Float32Array(data.numberOfFrames); data.copyTo(one, { planeIndex: 0 }); heard.set(one, at); at += one.length; } });
-    dec.configure({ description: info.asc });
-    for (const { bytes } of packets) dec.decode(new env.EncodedAudioChunkCtor({ type: 'key', timestamp: 0, duration: 0, data: bytes }));
+    const heard = heardFrom(env, info, packets);
     const wrong = sound.findIndex((x, i) => heard[how.priming + i] !== x);
     assert.equal(wrong, how.priming === 0 ? 0 : -1, `the first sample that is not there, with ${JSON.stringify(how)}`);
     assert.equal(info.lead, lead, JSON.stringify(how));
+  }
+});
+
+test('an encoder that keeps the end of its input still gives the last sample without a second export', async () => {
+  // Android 17 gives ceil(n / 1024) + 1 packets for n samples, though its priming is two packets.
+  const env = fakeAudioWebCodecs({ priming: 2048, held: 1024 });
+  const info = await warmSoundEncoder({ ...env, useCache: false });
+  assert.equal(info?.priming, 2048);
+  for (const n of [1, 1023, 1024, 1025, 48_000, 48_128, 48_129, 49_151, 49_152, 49_153, 50_000, 96_000, 144_001, 480_000]) {
+    const packets = [];
+    const before = env.getCreated();
+    const enc = new SoundEncoder({ ...info, ...env, onPacket: (pkt) => packets.push(pkt) });
+    const sound = Float32Array.from({ length: n }, (_, i) => (i + 1) / n);
+    try {
+      for (let at = 0; at < n; at += 700) await enc.encode([sound.subarray(at, at + 700)]);
+      await enc.flush(); // A short count here makes the worker start the export over.
+    } finally {
+      enc.close();
+    }
+    assert.equal(env.getCreated() - before, 1);
+    assert.equal(packets.length, Math.ceil((n + info.priming) / AAC_FRAME_SAMPLES));
+    for (const [i, { ptsSamples, durSamples }] of packets.entries()) {
+      assert.equal(ptsSamples, i * AAC_FRAME_SAMPLES - info.priming);
+      assert.equal(durSamples, Math.min(AAC_FRAME_SAMPLES, n - ptsSamples));
+    }
+    assert.deepEqual(heardFrom(env, info, packets).subarray(info.priming, info.priming + n), sound);
   }
 });
 

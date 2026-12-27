@@ -2,8 +2,8 @@
 ///|
 ///| - File and bytes inputs run separate video and audio readers on separate threads, so a full
 ///|   video queue never starves audio even when audio lags video by seconds in container order.
-///| - Feed and stream inputs use one reader thread plus an audio output thread, dynamically
-///|   expanding the video queue (up to `max_video_queue_bytes`) whenever audio runs low.
+///| - Feed and stream inputs use one reader thread plus an audio output thread. A Feed keeps
+///|   pictures compressed while looking for more sound when the picture queue is full.
 ///| - Audio is the master clock (via `AudioClock.position_frames` / `position_at`); video-only
 ///|   inputs fall back to the monotonic system clock.
 ///| - `picture()`, `subtitle()`, `state()`, `seek()`, and `close()` never block on decoding or I/O.
@@ -135,7 +135,8 @@ pub val struct PlayerOptions {
   pub buffer_low_ms : Int
   /// Leave `Buffering` once buffered media reaches this (ms) or EOF.
   pub buffer_high_ms : Int
-  /// Maximum memory (bytes) for dynamic video queue expansion on single-reader sources (Feed/Stream).
+  /// Budget for queued decoded pictures, always allowing two. A larger next picture or a Stream reading ahead
+  /// for sound can exceed it. A Feed can also hold 32 MiB of compressed picture packets plus the last packet.
   /// A picture in the memory of the video hardware counts 3 bytes a pixel, what it takes with 10 bits a colour.
   pub max_video_queue_bytes : Int64
   /// Optional caller-provided `audio_out::AudioOut` (e.g. `AudioOut::open_fake` for tests).
@@ -199,7 +200,7 @@ fn config_of(o : PlayerOptions) -> PlayerConfig {
 /// What a reader may keep on the card at once: all that `ffmpeg` allows.
 let SURFACES_MOST : Int = 64
 
-/// How many of them wait in the queue; the rest are the program's. Only a `Feed` goes beyond, until it has a second of sound.
+/// How many of them wait in the queue; the rest are the program's.
 let SURFACES_QUEUED : Int = 32
 
 /// Refuses what cannot go together.
@@ -415,7 +416,11 @@ struct PlayerCore {
   mut video_last_end_us : Int64
   mut audio_q : Array[QueuedAudio]
   mut audio_q_us : Int64
+  // Both decoded pictures and their compressed packets fill the space. Only showing a picture can make room.
+  mut feed_full : Bool
   mut audio_eof : Bool
+  // The last sample sent to the sink, or -1 until the pump has written the last block and drained its filter.
+  mut audio_end_frame : Int64
   mut audio_last_pts_us : Int64
   mut audio_written_any : Bool
 
@@ -467,6 +472,18 @@ fn PlayerCore::is_seeking(self : PlayerCore) -> Bool {
   v_seeking || a_seeking
 }
 
+/// A reader can reach the end while the pump is still writing. A clock taken before that write
+/// can also say that everything has played. Wait for a reading that covers the last write.
+fn PlayerCore::sound_done(self : PlayerCore, clk : Option[AudioClock]) -> Bool {
+  if !self.audio_eof || self.audio_seek_gen != self.seek_gen || self.audio_end_frame < 0L {
+    return false
+  }
+  match clk {
+    Some(c) => c.position_frames >= c.written_frames.max(self.audio_end_frame)
+    None => true
+  }
+}
+
 /// Compute master playback clock in media microseconds.
 fn PlayerCore::clock_us(
   self : PlayerCore,
@@ -480,11 +497,7 @@ fn PlayerCore::clock_us(
     }
   }
   if self.has_audio && !self.audio_drained_to_sys {
-    let audio_done = self.audio_eof && self.audio_q.is_empty() && self.audio_seek_gen == self.seek_gen && match clk {
-      Some(c) => c.position_frames >= c.written_frames
-      None => true
-    }
-    if audio_done {
+    if self.sound_done(clk) {
       let final_pos = match clk {
         Some(c) => {
           if self.segments.is_empty() {
@@ -568,12 +581,14 @@ fn PlayerCore::clock_us(
 }
 
 fn PlayerCore::queue_picture(self : PlayerCore, q : QueuedVideo) -> Unit {
+  self.feed_full = false
   self.video_q.push(q)
   self.video_q_bytes = self.video_q_bytes + q.bytes
 }
 
 /// Takes the first queued picture out.
 fn PlayerCore::take_picture(self : PlayerCore) -> QueuedVideo {
+  self.feed_full = false
   let q = self.video_q.remove(0)
   self.video_q_bytes = (self.video_q_bytes - q.bytes).max(0L)
   q
@@ -584,6 +599,7 @@ fn PlayerCore::drop_pictures(self : PlayerCore) -> Unit {
   for q in self.video_q {
     q.discard()
   }
+  self.feed_full = false
   self.video_q.clear()
   self.video_q_bytes = 0L
 }
@@ -614,18 +630,6 @@ fn PlayerCore::show_early(self : PlayerCore, q : QueuedVideo) -> Unit {
   self.preview_frames_queued = self.preview_frames_queued + 1
 }
 
-/// Where in the queue the last picture lies that is on the card.
-fn PlayerCore::last_surface(self : PlayerCore) -> Option[Int] {
-  let mut i = self.video_q.length() - 1
-  while i >= 0 {
-    if self.video_q[i].surface is Some(_) {
-      return Some(i)
-    }
-    i = i - 1
-  }
-  None
-}
-
 /// How many pictures in the queue are on the card.
 fn PlayerCore::surfaces_queued(self : PlayerCore) -> Int {
   let mut n = 0
@@ -640,7 +644,9 @@ fn PlayerCore::surfaces_queued(self : PlayerCore) -> Int {
 /// Whether the video queue has hit its hard capacity (frame cap or byte cap).
 fn PlayerCore::video_q_at_cap(self : PlayerCore) -> Bool {
   let most = if self.config.surfaces { SURFACES_QUEUED } else { 64 }
-  self.video_q.length() >= most || (self.video_q.length() >= 2 && self.video_q_bytes >= self.config.max_video_queue_bytes)
+  let n = self.video_q.length()
+  // Allow for the next picture before reading it. A change of size can only be seen on the new picture itself.
+  n >= most || (n >= 2 && self.video_q_bytes + self.video_q[n - 1].bytes > self.config.max_video_queue_bytes)
 }
 
 /// Whether the video worker should pause reading ahead.
@@ -718,14 +724,12 @@ fn PlayerCore::buffered_us(self : PlayerCore, pos_us : Int64, clk : Option[Audio
 /// - Local video-only (`File` / `Bytes`) never enters `Buffering` after first picture.
 /// - Streaming video-only (`Feed` / `Stream`) keeps `Buffering` on video underrun so network stalls don't skip segments.
 fn PlayerCore::buffering_level_us(self : PlayerCore, pos_us : Int64, clk : Option[AudioClock]) -> Option[Int64] {
+  // A full queue or the end of a stream can leave less than the requested high watermark. Waiting
+  // cannot help in either case, even when that watermark is higher than the ten seconds reported at EOF.
   if self.has_audio {
-    Some(self.audio_buffered_us(clk))
-  } else if self.has_video {
-    if self.is_local_source() {
-      None
-    } else {
-      Some(self.video_buffered_us(pos_us))
-    }
+    if self.audio_eof || self.feed_full { None } else { Some(self.audio_buffered_us(clk)) }
+  } else if self.has_video && !self.is_local_source() && !self.video_eof && !self.video_q_at_cap() {
+    Some(self.video_buffered_us(pos_us))
   } else {
     None
   }
@@ -779,16 +783,6 @@ fn PlayerCore::update_buffering(
   if self.is_seeking() {
     return None
   }
-  let all_eof = (!self.has_video || self.video_eof) && (!self.has_audio || self.audio_eof)
-  if all_eof {
-    self.prebuffered = true
-    if self.buffering {
-      self.buffering = false
-      self.resume_sys_clock(now_us)
-      return Some(false)
-    }
-    return None
-  }
   let buf = match self.buffering_level_us(pos_us, clk) {
     Some(b) => b
     None => {
@@ -839,16 +833,7 @@ fn PlayerCore::check_ended(self : PlayerCore, clk : Option[AudioClock], now_us :
     return false
   }
   let v_done = !self.has_video || (self.video_eof && self.video_q.is_empty())
-  let a_done = if !self.has_audio {
-    true
-  } else if !self.audio_eof || !self.audio_q.is_empty() {
-    false
-  } else {
-    match clk {
-      Some(c) => c.position_frames >= c.written_frames
-      None => true
-    }
-  }
+  let a_done = !self.has_audio || self.sound_done(clk)
   if v_done && a_done && self.user_playing {
     self.ended = true
     self.user_playing = false
@@ -1134,6 +1119,13 @@ pub fn AudioLine::expected_us(self : AudioLine) -> Int64 {
 }
 
 pub fn AudioLine::step(self : AudioLine, pts_us : Int64, samples : Int) -> AudioLineAction {
+  self.place(pts_us, samples, false)
+}
+
+/// When the pump has supplied silence it may still get the sound for the same time from the reader,
+/// or the reader's own silence. Trim just what was supplied, even several seconds of it. The clock
+/// was not set back.
+fn AudioLine::place(self : AudioLine, pts_us : Int64, samples : Int, after_silence : Bool) -> AudioLineAction {
   let s = samples.max(0)
   if !self.has_base {
     self.start_us = pts_us
@@ -1143,19 +1135,23 @@ pub fn AudioLine::step(self : AudioLine, pts_us : Int64, samples : Int) -> Audio
   }
   let exp = self.expected_us()
   let gap = pts_us - exp
-  if gap < -1000000L || gap > 600000000L {
+  if (gap < -1000000L && !after_silence) || gap > 600000000L {
     self.start_us = pts_us
     self.frames = s.to_int64()
     return AudioLineAction::Reset(pts_us)
   }
-  if gap > 20000L && self.sample_rate > 0 {
+  let tolerance = if after_silence { 0L } else { 20000L }
+  if gap > tolerance && self.sample_rate > 0 {
     let sil = (gap * self.sample_rate.to_int64()) / 1000000L
     self.frames = self.frames + sil + s.to_int64()
     return AudioLineAction::Pad(sil)
   }
-  if gap < -20000L && self.sample_rate > 0 {
-    let trim64 = ((-gap) * self.sample_rate.to_int64()) / 1000000L
-    let trim = if trim64 >= s.to_int64() { s } else { trim64.to_int() }
+  if gap < -tolerance && self.sample_rate > 0 {
+    let rate = self.sample_rate.to_int64()
+    if -gap >= (s.to_int64() * 1000000L + rate - 1L) / rate {
+      return AudioLineAction::Trim(s)
+    }
+    let trim = (-gap * rate / 1000000L).to_int()
     self.frames = self.frames + (s - trim).to_int64()
     return AudioLineAction::Trim(trim)
   }
@@ -1219,7 +1215,7 @@ fn write_silence_frames(
 }
 
 /// Unified timed audio write shared by `audio_worker_loop` and `audio_pump_worker`.
-/// Delegates all gap/overlap/discontinuity decisions to pure `AudioLine::step`.
+/// Delegates all gap/overlap/discontinuity decisions to `AudioLine::place`.
 fn write_timed_audio_frame(
   core : Mutex[PlayerCore],
   bell : ffmpeg::Bell,
@@ -1233,10 +1229,11 @@ fn write_timed_audio_frame(
   my_rate : Float,
   my_seek_gen : Int64,
   my_track_gen : Int64,
+  after_silence : Bool = false,
 ) -> (Bool, Bool) {
   let mut ns = need_segment
   let seg_media_before = line.expected_us()
-  let action = line.step(af.pts_us, af.samples)
+  let action = line.place(af.pts_us, af.samples, after_silence)
 
   let push_seg_at : Option[Int64] = match action {
     AudioLineAction::Reset(new_start) => Some(new_start)
@@ -1602,7 +1599,7 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
           if skipped_n > 0L {
             c.dropped_frames = c.dropped_frames + skipped_n
           }
-          if is_card_full(e) && c.when_card_full(on_card, clk_pre, now_pre) is CardFull::Wait {
+          if is_card_full(e) && on_card > 0 {
             return true
           }
           c.failed = Some(read_failed(c.video_last_pts_us, e))
@@ -1758,75 +1755,6 @@ fn when_card_has_room[T](core : Mutex[PlayerCore], read : () -> Result[T, ffmpeg
     }) => read()
     got => got
   }
-}
-
-/// What to do when the card is full (`is_card_full`).
-enum CardFull {
-  /// Go on once the program has taken those in the queue: by then it has closed some, or it holds them all.
-  Wait
-  /// Make the last one in the queue RGBA (`make_room`).
-  Convert
-  /// Give up: the program closes too few.
-  Fail
-}
-
-/// `queued` of the pictures on the card waited in the queue before the reader was asked, and the program has the others.
-///
-/// A `Feed` has one reader for pictures and sound, so without room the sound stops as well. Mostly that does no harm: both
-/// lie side by side in the film, and what is queued lasts until a picture was shown and closed. Only when the sound runs out
-/// while the queue is long do the pictures lie far before their sound, and more of them have to be read than the card may
-/// keep. With a short queue it is the program that has them, and turning the last few into RGBA would hide that for the
-/// rest of the film.
-fn PlayerCore::when_card_full(self : PlayerCore, queued : Int, clk : Option[AudioClock], now_us : Int64) -> CardFull {
-  if queued == 0 {
-    return CardFull::Fail
-  }
-  if self.is_local_source() {
-    return CardFull::Wait
-  }
-  // `Buffering` that only more reading can end: until then no picture is shown.
-  let high_us = self.config.buffer_high_ms.max(self.config.buffer_low_ms).to_int64() * 1000L
-  let stands = self.buffering && match self.buffering_level_us(self.clock_us(clk, now_us, None), clk) {
-    Some(level) => level < high_us
-    None => false
-  }
-  let no_sound = self.has_audio && !self.audio_eof && (stands || self.audio_q_us < 100000L)
-  if no_sound && queued >= SURFACES_QUEUED {
-    CardFull::Convert
-  } else if stands {
-    CardFull::Fail
-  } else {
-    CardFull::Wait
-  }
-}
-
-/// The last picture on the card that waits in the queue becomes RGBA.
-fn make_room(core : Mutex[PlayerCore]) -> Unit {
-  let last = core.with_lock(fn(c) {
-    match c.last_surface() {
-      Some(i) => c.video_q[i].surface
-      None => None
-    }
-  })
-  guard last is Some(s) else { return }
-  // Without the lock, since it takes time. If the window takes the picture meanwhile, that makes room as well.
-  let made = s.rgba()
-  core.with_lock(fn(c) {
-    // Only this thread puts pictures into the queue, so the last one there is still the same one, or it is gone.
-    if let Some(i) = c.last_surface() {
-      let q = c.video_q.remove(i)
-      q.discard()
-      c.video_q_bytes = (c.video_q_bytes - q.bytes).max(0L)
-      match made {
-        Ok(f) => {
-          let rgba = QueuedVideo::from_frame(f, q.seek_gen, q.is_preview)
-          c.video_q.insert(i, rgba)
-          c.video_q_bytes = c.video_q_bytes + rgba.bytes
-        }
-        Err(_) => c.dropped_frames = c.dropped_frames + 1L
-      }
-    }
-  })
 }
 
 /// Why reading ended there: damage, or a program that keeps every picture it is given.
@@ -2070,10 +1998,30 @@ fn audio_worker_loop(
   let _ = r.close()
 }
 
-/// Combined single-reader worker for `Feed`: dynamically expands video queue
-/// up to `max_video_queue_bytes` whenever audio runs low so lagging audio never starves.
-fn combined_feed_worker(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffmpeg::Reader, sink : AudioSink) -> Unit {
-  let mut r = reader
+/// Sound for the pump. It comes either on the way to a picture, or from reading the sound alone.
+fn PlayerCore::queue_sound(self : PlayerCore, q : QueuedAudio) -> Unit {
+  self.audio_q.push(q)
+  self.audio_q_us += q.time_us()
+  self.audio_last_pts_us = q.pts_us
+}
+
+fn QueuedAudio::time_us(self : QueuedAudio) -> Int64 {
+  if self.duration_us > 0L {
+    self.duration_us
+  } else if self.sample_rate > 0 {
+    self.samples.to_int64() * 1000000L / self.sample_rate.to_int64()
+  } else {
+    20000L
+  }
+}
+
+/// The reader keeps packets of pictures on the way to the next sound. At most this much, and the packet that gets there.
+let FEED_PICTURE_BYTES : Int64 = 32L * 1024L * 1024L
+
+/// The one reader of a Feed. While there is room for pictures it may read either. Once there is none it reads sound
+/// alone, leaving the pictures compressed in the reader, even where the sound lies far behind, or ends first.
+fn combined_feed_worker(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffmpeg::Reader, sink : AudioSink, packet_bytes : Int64) -> Unit {
+  let r = reader
   let mut heard = 0L
   let mut my_seek_gen = 0L
   let work = Work::new()
@@ -2081,25 +2029,43 @@ fn combined_feed_worker(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : 
   let mut last_frame_dur_us = 33333L
   let mut skip_active = false
   let mut discard_mode = ffmpeg::VideoDiscard::Default
+  let mut card_full = false
+  let mut got_sound = false
   while true {
-    let (closed, failed, want_seek, can_read, both_eof, on_card) = core.with_lock(fn(c) {
+    let clk_pre = match sink.clock() {
+      Ok(c) => Some(c)
+      Err(_) => None
+    }
+    let (closed, failed, want_seek, picture, sound, needed, on_card) = core.with_lock(fn(c) {
       let ws = if c.seek_gen != my_seek_gen {
         Some((c.seek_gen, c.pending_seek_us.unwrap_or(0L)))
       } else {
         None
       }
-      let audio_low = c.has_audio && !c.audio_eof && c.audio_q_us < 300000L
-      let v_room = !c.video_q_enough() || (audio_low && c.video_q_bytes < c.config.max_video_queue_bytes)
-      let a_room = c.audio_q_us < 1000000L
-      let cr = (c.has_video && !c.video_eof && v_room) || (c.has_audio && !c.audio_eof && a_room)
-      let be = (!c.has_video || c.video_eof) && (!c.has_audio || c.audio_eof)
-      (c.closed, c.failed is Some(_), ws, cr, be, c.surfaces_queued())
+      let high_us = c.config.buffer_high_ms.max(c.config.buffer_low_ms).to_int64() * 1000L
+      let room = c.has_audio && !c.audio_eof && c.audio_q_us < high_us.max(1000000L)
+      // A normal read can give sound instead. Usually one second is enough. When there is no picture
+      // left, allow for the same ten seconds between streams as the reader does. In particular the decoder
+      // can hold the last pictures until the end of the file, behind all the remaining sound.
+      let can_read = !got_sound || room || (c.video_q.is_empty() && c.audio_q_us < 10000000L)
+      if !can_read && c.video_need_show && c.video_q.is_empty() && c.seek_gen == my_seek_gen {
+        // Let the sound clock run even if the first picture is still missing, also after a seek.
+        c.video_need_show = false
+      }
+      let picture = c.has_video && !c.video_eof && can_read && !c.video_q_enough()
+      // Get the first picture at once. After it keep enough sound ready to cover a slow decoder.
+      let sound = room && !c.feed_full && (!picture || card_full || (!c.video_q.is_empty() && c.audio_q_us < 300000L))
+      // Avoid waiting for the network while pictures already here could be decoded.
+      let needed = c.user_playing && (!picture || card_full) && (c.buffering || c.audio_buffered_us(clk_pre) < 100000L)
+      (c.closed, c.failed is Some(_), ws, picture, sound, needed, c.surfaces_queued())
     })
     if closed || failed {
       break
     }
     if let Some((gen, target_us)) = want_seek {
       my_seek_gen = gen
+      card_full = false
+      got_sound = false
       skip_active = false
       work.first = true
       discard_mode = ffmpeg::VideoDiscard::Default
@@ -2111,8 +2077,8 @@ fn combined_feed_worker(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : 
               c.audio_q.clear()
               c.audio_q_us = 0L
               c.video_seek_gen = gen
-              c.video_eof = false
-              c.audio_eof = false
+              c.video_eof = !c.has_video
+              c.audio_eof = !c.has_audio
               c.video_need_show = true
             }
           })
@@ -2128,16 +2094,63 @@ fn combined_feed_worker(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : 
       }
       continue
     }
-    if both_eof || !can_read {
+    if sound {
+      got_sound = false
+      match r.read_sound(packet_bytes, needed) {
+        Ok(ffmpeg::NextSound::Block(_, af)) | Ok(ffmpeg::NextSound::Silence(_, af)) => {
+          let q = QueuedAudio::from_frame(af, my_seek_gen)
+          core.with_lock(fn(c) {
+            if !c.closed && c.seek_gen == my_seek_gen {
+              c.queue_sound(q)
+            }
+          })
+          let _ = bell.ring()
+          continue
+        }
+        Ok(ffmpeg::NextSound::Over) => {
+          core.with_lock(fn(c) {
+            if !c.closed && c.seek_gen == my_seek_gen {
+              c.audio_eof = true
+            }
+          })
+          let _ = bell.ring()
+          continue
+        }
+        Ok(ffmpeg::NextSound::Later) => ()
+        Ok(ffmpeg::NextSound::Full) => {
+          // Waiting for more input cannot help. Release Buffering even if the requested lead will not fit.
+          let blocked = core.with_lock(fn(c) {
+            if !c.closed && c.seek_gen == my_seek_gen && !c.video_q.is_empty() && (card_full || c.video_q_enough()) {
+              c.feed_full = true
+              return true
+            }
+            false
+          })
+          if blocked {
+            let _ = bell.ring()
+          }
+        }
+        Err(e) => {
+          core.with_lock(fn(c) {
+            if !c.closed && c.seek_gen == my_seek_gen {
+              if e is ffmpeg::FfmpegError::Other(code) && code == ffmpeg::INPUT_CUT {
+                c.audio_eof = true
+              } else {
+                c.failed = Some(read_failed(c.video_last_pts_us.max(c.audio_last_pts_us), e))
+              }
+            }
+          })
+          let _ = bell.ring()
+          continue
+        }
+      }
+    }
+    if !picture {
       match bell.wait(heard, Some(25L)) {
         Some(n) => heard = n
         None => break
       }
       continue
-    }
-    let clk_pre = match sink.clock() {
-      Ok(c) => Some(c)
-      Err(_) => None
     }
     let now_pre = sink.now_us()
     let feed_lag = core.with_lock(fn(c) {
@@ -2173,6 +2186,8 @@ fn combined_feed_worker(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : 
     }
     let read_t0 = mono_us()
     let read_res = next_frame(r, my_seek_gen)
+    card_full = false
+    got_sound = read_res is Ok(Some(Next::Sound(_)))
     let read_dt = (mono_us() - read_t0).max(0L)
     let skipped_n = if skip_active {
       match r.take_skipped_video() {
@@ -2214,16 +2229,7 @@ fn combined_feed_worker(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : 
             if skipped_n > 0L {
               c.dropped_frames = c.dropped_frames + skipped_n
             }
-            let dur = if qaf.duration_us > 0L {
-              qaf.duration_us
-            } else if qaf.sample_rate > 0 {
-              (qaf.samples.to_int64() * 1000000L) / qaf.sample_rate.to_int64()
-            } else {
-              20000L
-            }
-            c.audio_q.push(qaf)
-            c.audio_q_us = c.audio_q_us + dur
-            c.audio_last_pts_us = qaf.pts_us
+            c.queue_sound(qaf)
           }
         })
         let _ = bell.ring()
@@ -2241,30 +2247,26 @@ fn combined_feed_worker(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : 
         let _ = bell.ring()
       }
       Err(e) => {
-        let todo = core.with_lock(fn(c) {
+        card_full = core.with_lock(fn(c) {
           if c.closed || c.seek_gen != my_seek_gen {
-            return None
+            return false
           }
-          if skipped_n > 0L {
-            c.dropped_frames = c.dropped_frames + skipped_n
+          c.dropped_frames += skipped_n
+          // A picture on the card may wait in the reader while we go on with the sound. If none in the
+          // queue can be released, the program itself has kept all of them.
+          if is_card_full(e) && on_card > 0 {
+            return true
           }
-          let todo = if is_card_full(e) { c.when_card_full(on_card, clk_pre, now_pre) } else { CardFull::Fail }
-          if todo is CardFull::Fail {
-            c.failed = Some(read_failed(c.video_last_pts_us.max(c.audio_last_pts_us), e))
-          }
-          Some(todo)
+          c.failed = Some(read_failed(c.video_last_pts_us.max(c.audio_last_pts_us), e))
+          false
         })
-        match todo {
-          Some(CardFull::Convert) => make_room(core)
-          Some(CardFull::Wait) => match bell.wait(heard, Some(25L)) {
+        if card_full {
+          match bell.wait(heard, Some(25L)) {
             Some(n) => heard = n
             None => break
           }
-          Some(CardFull::Fail) => {
-            let _ = bell.ring()
-            break
-          }
-          None => ()
+        } else {
+          let _ = bell.ring()
         }
       }
     }
@@ -2414,16 +2416,7 @@ fn combined_stream_worker(
               c.dropped_frames = c.dropped_frames + skipped_n
             }
             c.has_audio = true
-            let dur = if qaf.duration_us > 0L {
-              qaf.duration_us
-            } else if qaf.sample_rate > 0 {
-              (qaf.samples.to_int64() * 1000000L) / qaf.sample_rate.to_int64()
-            } else {
-              20000L
-            }
-            c.audio_q.push(qaf)
-            c.audio_q_us = c.audio_q_us + dur
-            c.audio_last_pts_us = qaf.pts_us
+            c.queue_sound(qaf)
           }
         })
         let _ = bell.ring()
@@ -2465,6 +2458,34 @@ fn combined_stream_worker(
   sr.close()
 }
 
+/// A feed can fill both picture queues before the next sound. Only the pump knows when it has finished
+/// writing the last block. Once that block has played, advance just far enough to show a picture and make
+/// room for more sound. Never supply silence to reach a buffer watermark.
+fn PlayerCore::silence_until_picture(self : PlayerCore, sink : AudioSink, line : AudioLine) -> Option[QueuedAudio] {
+  if self.is_seeking() || self.video_q.is_empty() || !self.shown_any || self.video_need_show {
+    return None
+  }
+  guard sink.clock() is Ok(clk) else { return None }
+  if self.audio_buffered_us(Some(clk)) > 0L {
+    return None
+  }
+  let gap = self.video_q[0].pts_us - self.clock_us(Some(clk), clk.at_mono_us, None)
+  if gap <= 0L {
+    return None
+  }
+  let rate = self.sample_rate.to_int64()
+  let n = ((gap.min(20000L) * rate + 999999L) / 1000000L).to_int()
+  Some(QueuedAudio::{
+    pts_us: line.expected_us(),
+    duration_us: n.to_int64() * 1000000L / rate,
+    sample_rate: self.sample_rate,
+    channels: self.channels,
+    samples: n,
+    pcm: Bytes::new(n * self.channels * 4).take_imm(),
+    seek_gen: self.seek_gen,
+  })
+}
+
 /// Audio pump worker for single-reader sources (`Feed` and `Stream`): drains `audio_q` into `sink`.
 fn audio_pump_worker(
   core : Mutex[PlayerCore],
@@ -2480,33 +2501,31 @@ fn audio_pump_worker(
   let mut atempo : Option[ffmpeg::Filter] = None
   let mut need_segment = true
   let line = AudioLine::new(sample_rate)
+  let mut after_silence = false
   let init_reset = core.with_lock(fn(c) { c.has_video && !(c.source is PlayerSource::Stream) })
   if init_reset {
     line.reset(0L)
   }
 
   while true {
-    let (closed, failed, want_seek, cur_rate, next_af, audio_eof) = core.with_lock(fn(c) {
+    let (closed, failed, want_seek, cur_rate, next_af, padding, audio_eof) = core.with_lock(fn(c) {
       let ws = if c.seek_gen != my_seek_gen {
         Some((c.seek_gen, c.pending_seek_us.unwrap_or(0L)))
       } else {
         None
       }
-      let popped = if !c.audio_q.is_empty() && c.audio_q[0].seek_gen == my_seek_gen {
+      let empty = c.audio_q.is_empty()
+      let padding = empty && c.feed_full && c.user_playing && !c.buffering
+      let popped = if !empty && c.audio_q[0].seek_gen == my_seek_gen {
         let qa = c.audio_q.remove(0)
-        let dur = if qa.duration_us > 0L {
-          qa.duration_us
-        } else if qa.sample_rate > 0 {
-          (qa.samples.to_int64() * 1000000L) / qa.sample_rate.to_int64()
-        } else {
-          20000L
-        }
-        c.audio_q_us = (c.audio_q_us - dur).max(0L)
+        c.audio_q_us = (c.audio_q_us - qa.time_us()).max(0L)
         Some(qa)
+      } else if ws is None && padding {
+        c.silence_until_picture(sink, line)
       } else {
         None
       }
-      (c.closed, c.failed is Some(_), ws, c.rate, popped, c.audio_eof)
+      (c.closed, c.failed is Some(_), ws, c.rate, popped, padding, c.audio_eof && c.audio_end_frame < 0L)
     })
     if closed || failed {
       break
@@ -2526,6 +2545,7 @@ fn audio_pump_worker(
       atempo = open_atempo_filter(my_rate, sample_rate, channels)
       need_segment = true
       line.reset(target_us)
+      after_silence = false
       core.with_lock(fn(c) {
         if c.seek_gen == gen {
           let was_seeking = c.is_seeking()
@@ -2537,6 +2557,7 @@ fn audio_pump_worker(
           })
           c.audio_written_any = false
           c.audio_drained_to_sys = false
+          c.audio_end_frame = -1L
           c.audio_seek_gen = gen
           if was_seeking && !c.is_seeking() {
             if c.user_playing && !c.buffering && !c.ended {
@@ -2580,6 +2601,7 @@ fn audio_pump_worker(
           raw_af
         }
         let _ = bell.ring()
+        let before = line.expected_us()
         let (_, next_ns) = write_timed_audio_frame(
           core,
           bell,
@@ -2593,7 +2615,10 @@ fn audio_pump_worker(
           my_rate,
           my_seek_gen,
           my_track_gen,
+          after_silence=after_silence,
         )
+        // Once a block from the reader extends past our silence, follow its clock as usual.
+        after_silence = padding || (after_silence && line.expected_us() == before)
         need_segment = next_ns
       }
       None => {
@@ -2613,8 +2638,18 @@ fn audio_pump_worker(
             let _ = f.close()
             atempo = None
           }
+          let end = match sink.clock() {
+            Ok(clk) => clk.written_frames
+            Err(_) => 0L
+          }
+          core.with_lock(fn(c) {
+            if c.seek_gen == my_seek_gen {
+              c.audio_end_frame = end
+            }
+          })
         }
-        match bell.wait(heard, Some(25L)) {
+        // The device may finish a short block without ringing the bell.
+        match bell.wait(heard, Some(if padding { 2L } else { 25L })) {
           Some(n) => heard = n
           None => break
         }
@@ -2798,7 +2833,9 @@ fn open_dual_source(source : PlayerSource, options : PlayerOptions) -> Result[Pl
     video_last_end_us: 0L,
     audio_q: [],
     audio_q_us: 0L,
+    feed_full: false,
     audio_eof: !has_audio,
+    audio_end_frame: 0L,
     audio_last_pts_us: 0L,
     audio_written_any: false,
     shown_any: false,
@@ -2878,8 +2915,12 @@ pub fn Player::open_imm(data : ImmBytes, options : PlayerOptions = player_option
   open_dual_source(PlayerSource::Bytes(data), options)
 }
 
-/// Open a caller-served `ffmpeg::Feed` for playback (single reader + dynamic video queue expansion).
+/// Open a caller-served `ffmpeg::Feed` for playback. Pictures waiting for their sound stay compressed.
 pub fn Player::open_feed(feed : ffmpeg::Feed, options : PlayerOptions = player_options()) -> Result[Player, PlayerError] {
+  open_feed_with_budget(feed, options, FEED_PICTURE_BYTES)
+}
+
+fn open_feed_with_budget(feed : ffmpeg::Feed, options : PlayerOptions, packet_bytes : Int64) -> Result[Player, PlayerError] {
   check_options(options)?
   let sr = if options.sample_rate > 0 { options.sample_rate } else { 48000 }
   let ch = if options.channels > 0 { options.channels } else { 2 }
@@ -2975,7 +3016,9 @@ pub fn Player::open_feed(feed : ffmpeg::Feed, options : PlayerOptions = player_o
     video_last_end_us: 0L,
     audio_q: [],
     audio_q_us: 0L,
+    feed_full: false,
     audio_eof: !has_audio,
+    audio_end_frame: -1L,
     audio_last_pts_us: 0L,
     audio_written_any: false,
     shown_any: false,
@@ -2993,7 +3036,7 @@ pub fn Player::open_feed(feed : ffmpeg::Feed, options : PlayerOptions = player_o
   let c1 = core
   let b1 = bell
   let s1 = sink
-  if spawn_worker(fn() -> Unit { combined_feed_worker(c1, b1, r, s1) }) is Err(ec) {
+  if spawn_worker(fn() -> Unit { combined_feed_worker(c1, b1, r, s1, packet_bytes) }) is Err(ec) {
     let _ = r.close()
     let _ = bell.close()
     sink.close_nonblocking()
@@ -3076,7 +3119,9 @@ pub fn Player::open_stream(
     video_last_end_us: 0L,
     audio_q: [],
     audio_q_us: 0L,
+    feed_full: false,
     audio_eof: false,
+    audio_end_frame: -1L,
     audio_last_pts_us: 0L,
     audio_written_any: false,
     shown_any: false,
@@ -3392,6 +3437,9 @@ fn Player::pop_picture(self : Player, at_mono_us : Option[Int64], decoded : Bool
     }
 
     let pause_chg = c.update_buffering(pos_us, clk, now)
+    if c.feed_full && pause_chg is Some(false) {
+      ring = true
+    }
     let ended_now = c.check_ended(clk, now)
     if pause_chg is Some(_) || ended_now || !c.is_seeking() {
       c.sync_sink_paused(sink)
@@ -3544,6 +3592,9 @@ pub fn Player::state(self : Player) -> PlayerState {
       }
     }
     let p_chg = c.update_buffering(pos, clk, now)
+    if c.feed_full && p_chg is Some(false) {
+      ring = true
+    }
     let ended_now = c.check_ended(clk, now)
     if p_chg is Some(_) || ended_now || !c.is_seeking() {
       c.sync_sink_paused(sink)

@@ -212,9 +212,15 @@ What else can be done with a `Surface`, a still of it for one, is written [in th
 
 ## Memory
 
-Decoded pictures wait in memory until they are due: at most 128 MiB (`max_video_queue_bytes`), but always two of them, however large. A picture in 4K takes 33 MB, one that stays on the graphics card is counted as 25 MB.
+The queue of decoded pictures has a budget of 128 MiB by default (`max_video_queue_bytes`). At 3840 × 2160 that is four RGBA pictures or five pictures on the graphics card, counted at three bytes a pixel. The queue always allows two pictures, however large. It estimates the size of the next picture from the last one, so a change to a larger size can take it over budget.
 
-A file and a film in memory are read by two threads, one for the pictures and one for the sound, so that neither has to wait for the other. A `Feed` or a stream is read by one. That one reads until it has a second of sound, and the pictures that lie before it wait as well, even beyond the limit.
+A file or a film in memory has separate readers for pictures and sound. A `Feed` has just one. When the queue is full it can still read ahead for sound, keeping up to 32 MiB of compressed picture packets separately (including 1024 bytes per packet, plus the packet that crosses the limit). The player normally queues a second of sound. While waiting for a picture it can hold up to ten seconds, or more if the requested buffer is larger. If ten seconds of pictures come without sound, [the reader](../ffmpeg) can supply silence for the gap.
+
+When the compressed packets and the decoded pictures both fill their queues, the player can leave buffering early. If the audio device runs dry during playback, the player sends silence just until it can show another picture and free some space. It skips sound that arrives for time already played.
+
+An HLS or DASH stream can still exceed the picture budget while reading ahead for sound.
+
+These limits cover the queues. The decoder, the input, the current picture and any pictures the program holds also use memory.
 
 ## What was tried on which system
 

@@ -628,7 +628,7 @@ test "2s+ audio lag in container: dual-reader Bytes and single-reader Feed never
   p1.close()
   assert_true(wait_workers_zero(2000))
 
-  // 2. Single-reader Feed mode (video queue dynamically expands past 8 to reach lagged audio).
+  // 2. Single-reader Feed mode (pictures on the way to the sound stay compressed).
   let imm = lagged.to_imm()
   let feed = ok_ff(ffmpeg::Feed::new(imm.length().to_int64()), "Feed::new")
   feed_all_bg(feed, imm)
@@ -2393,8 +2393,9 @@ fn run_timed_audio_ranges(ranges_ms : Array[(Int, Int)], init_reset_us : Option[
       video_last_end_us: 0L,
       audio_q: [],
       audio_q_us: 0L,
+      feed_full: false,
       audio_eof: false,
-      audio_last_pts_us: 0L,
+      audio_end_frame: 0L, audio_last_pts_us: 0L,
       audio_written_any: false,
       shown_any: true,
       shown_on_surface: false,
@@ -2554,8 +2555,9 @@ test "real playback audio-content alignment: continuous file, 3s hole, 2s late s
       video_last_end_us: 0L,
       audio_q: [],
       audio_q_us: 0L,
+      feed_full: false,
       audio_eof: false,
-      audio_last_pts_us: 0L,
+      audio_end_frame: 0L, audio_last_pts_us: 0L,
       audio_written_any: false,
       shown_any: true,
       shown_on_surface: false,
@@ -2683,9 +2685,11 @@ fn silence_before(b : Bytes, audio_delay_ms : Int) -> Unit {
         i = pay + sz
         continue
       }
-    } else if id == 0xEC {
+    } else if id == 0xEC || id == 0xBF {
+      // A changed cluster's CRC-32 no longer holds. Skip its bytes too: one of them may look like a SimpleBlock.
       let (sz, sz_len) = ebml_vint(b, i + 1)
       if sz >= 0 && i + 1 + sz_len + sz <= n {
+        b[i] = 0xEC.to_byte()
         i = i + 1 + sz_len + sz
         continue
       }
@@ -2867,8 +2871,9 @@ test "audio sink stays paused while seek is in flight" {
     video_last_end_us: 0L,
     audio_q: [],
     audio_q_us: 0L,
+    feed_full: false,
     audio_eof: false,
-    audio_last_pts_us: 0L,
+    audio_end_frame: 0L, audio_last_pts_us: 0L,
     audio_written_any: false,
     shown_any: true,
     shown_on_surface: false,
@@ -3061,8 +3066,9 @@ test "late video skip threshold rules, anti-freeze 250ms, and scoped Buffering" 
       video_last_end_us: 433333L,
       audio_q: [],
       audio_q_us: 300000L,
+      feed_full: false,
       audio_eof: !has_a,
-      audio_last_pts_us: 800000L,
+      audio_end_frame: 0L, audio_last_pts_us: 800000L,
       audio_written_any: has_a,
       shown_any: true,
       shown_on_surface: false,

@@ -12,7 +12,7 @@
   - `sample_rate`, `channels`: audio output format (`48000`, `2` by default).
   - `audio_buffer_ms`: audio ring buffer target in ms (`40` by default).
   - `buffer_low_ms` / `buffer_high_ms`: buffering watermarks (`40` / `150` ms).
-  - `max_video_queue_bytes`: hard memory cap for queued decoded RGBA video frames (`128 MiB` by default, at least 2 frames allowed so 4K/8K never stall).
+  - `max_video_queue_bytes`: budget for queued decoded pictures (`128 MiB` by default, at least two pictures). A change to a larger picture can exceed it. A `Feed` can also hold compressed packets and a stream can exceed the budget for sound. See [Memory](README.md#memory).
   - `audio_out`: optional caller-provided `audio_out::AudioOut` (e.g. `AudioOut::open_fake`).
   - `audio_sink`: optional `FakeAudioOut` for deterministic virtual-clock tests.
 - `PlaybackStatus`: `Paused | Playing | Buffering | Ended | Failed`.

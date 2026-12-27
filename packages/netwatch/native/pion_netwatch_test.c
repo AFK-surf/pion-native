@@ -565,6 +565,24 @@ static void test_route_find_default(void) {
 
 // --- monitor handles ---------------------------------------------------------------------------
 
+#if defined(PION_NETWATCH_TESTING) && defined(__linux__)
+int64_t pion_netwatch_test_monitor_open_wake_only(void);
+
+static void test_monitor_wake_only(void) {
+    int64_t mon = pion_netwatch_test_monitor_open_wake_only();
+    CHECK(mon > 0);
+    if (mon <= 0) {
+        return;
+    }
+    CHECK(pion_netwatch_monitor_poll(mon, 0) == 0);
+    CHECK(pion_netwatch_monitor_wake(mon) == 0);
+    CHECK(pion_netwatch_monitor_poll(mon, 0) == 1);
+    CHECK(pion_netwatch_monitor_poll(mon, 0) == 0);
+    CHECK(pion_netwatch_monitor_close(mon) == 0);
+    CHECK(pion_netwatch_monitor_poll(mon, 0) == PION_NETWATCH_E_BAD_HANDLE);
+}
+#endif
+
 static void test_monitor_basics(void) {
     int64_t mon = pion_netwatch_monitor_open();
     CHECK(mon > 0);
@@ -1178,6 +1196,9 @@ int main(int argc, char **argv) {
     }
 #endif
     test_monitor_basics();
+#if defined(PION_NETWATCH_TESTING) && defined(__linux__)
+    test_monitor_wake_only();
+#endif
     test_concurrent_close();
     test_parallel_snapshots();
     test_resolv_conf();

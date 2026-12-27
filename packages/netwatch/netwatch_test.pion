@@ -522,6 +522,16 @@ test "Linux reports IFA_F_PERMANENT on ::1" {
   }
 }
 
+test "NetMonitor manual wake works without an interface change" {
+  let mon = ok_or_panic(NetMonitor::open(), "open for host notifications")
+  let _ = mon.poll_status(0)
+  ok_or_panic(mon.wake(), "notify network change")
+  expect(mon.poll_status(0) == 1, "explicit wake is ready")
+  expect(mon.poll_status(0) == 0, "explicit wake was consumed")
+  ok_or_panic(mon.close(), "close after wake")
+  expect(mon.poll_status(0) == STATUS_BAD_HANDLE, "closed monitor cannot be polled")
+}
+
 test "NetMonitor poll, wake, timeout and closed handles" {
   let mon = ok_or_panic(NetMonitor::open(), "open")
   let first = ok_or_panic(mon.poll_change(0), "poll 0")

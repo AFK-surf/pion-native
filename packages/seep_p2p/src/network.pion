@@ -145,9 +145,8 @@ fn LanDriver::close(self : LanDriver) -> Unit {
 
 fn collect_local_addrs(bound : udp::SocketAddr) -> Array[netaddr::SocketAddr] {
   let addrs : Array[netaddr::SocketAddr] = []
-  let snapshot = netwatch::detailed_snapshot()
   if bound.ip == udp::IpAddr::unspecified_v4() || bound.ip == udp::IpAddr::unspecified_v6() {
-    if snapshot is Ok(snap) {
+    if netwatch::detailed_snapshot() is Ok(snap) {
       for ip in snap.lan_addrs(false) {
         if (!bound.is_ipv4() || ip.is_ipv4()) &&
         netaddr::IpAddr::parse(ip.to_string()) is Some(address) &&

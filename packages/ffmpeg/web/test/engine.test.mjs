@@ -6892,6 +6892,62 @@ test('surface readViaCanvas reads multi-strip frames without seams, pre-scales s
   assert.ok(meanDiff <= 3.5, `scaled vs 256-row strip export mean RGB diff too high: ${meanDiff.toFixed(2)}`);
 });
 
+test('a phone lends the screen worker, gives playback priority and still closes the file', async () => {
+  await browserFile();
+  for (const how of ['idle', 'moving', 'stopping']) {
+    const result = await page.run(async (how) => {
+      const engine = new Engine();
+      engine.compact = true;
+      const Real = Worker;
+      try {
+        window.Worker = class extends Real {
+          constructor(url, options) { super('/test/borrow.js', options); }
+        };
+        engine.screen.spawn();
+      } finally {
+        window.Worker = Real;
+      }
+      try {
+        const media = await engine.open(await bytes('h264.mp4'));
+        const { worker } = engine.screen;
+        const told = (key) => new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error(`no ${key} message while ${how}`)), 30_000);
+          worker.addEventListener('message', function answer({ data }) {
+            if (!data[key]) return;
+            clearTimeout(timer);
+            worker.removeEventListener('message', answer);
+            resolve(data);
+          });
+        });
+        (await media.frame(0)).close();
+        let pending;
+        if (how !== 'idle') {
+          const queued = told('queued');
+          pending = media.frame(0.5e6);
+          await Promise.race([queued, pending.then(() => { throw new Error('the still did not queue'); })]);
+        }
+        const playing = media.play({}, { onPicture: (image) => image.close() });
+        if (engine.player.worker !== worker) throw new Error('the player did not borrow the screen worker');
+        engine.player.pinned = true; // inspect it even after playback stops
+        if (how === 'moving') playing.tellPlayhead(0, true);
+        else playing.stop();
+        if (pending) (await pending).close();
+        playing.stop();
+        await playing.done;
+        await media.close();
+        const checked = told('checked');
+        worker.postMessage({ op: 'check' });
+        return await checked;
+      } finally {
+        engine.close();
+      }
+    }, how);
+    assert.equal(result.resumed, how === 'idle' ? undefined : how, 'start the still on the first tick or on stop, without waiting for a timeout');
+    if (how !== 'stopping') assert.ok(result.released, 'let go of the still’s textures while playing');
+    assert.ok(result.closed, 'close the preview on the borrowed worker');
+  }
+});
+
 test('a phone can go from a still to playing and back on the same worker, and take a still while playing', async () => {
   await browserFile();
   const got = await page.run(async () => {

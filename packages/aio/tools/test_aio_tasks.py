@@ -86,6 +86,8 @@ class Tasks(unittest.TestCase):
         for name, want in [
             ("__wrap_pion_sleep_ms", "sleep_ms"),
             ("pion_chan_recv.isra.1", "Channel::recv"),
+            ("pion_aio_chan_recv", "aio::Io::take"),
+            ("_pion_aio_chan_send.constprop.1", "aio::Io::put"),
             ("__wrap_pion_mutex_lock.part.0", "Mutex::lock"),
             ("pion_aio_group_exit.constprop.3", "aio::Io::group"),
             ("pion_aio_sleep", "aio::Io::sleep"),

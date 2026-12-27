@@ -60,7 +60,7 @@ fn LanDriver::configure(self : LanDriver, addrs : Array[netaddr::SocketAddr]) ->
   let next : Array[udp::IpAddr] = []
   for addr in addrs {
     let ip = udp_ip(addr.ip())
-    if ip.is_ipv4() {
+    if ip.is_ipv4() && !next.contains(ip) {
       if self.joined.contains(ip) || sock.join_multicast_v4(lan_beacon_group, ip).is_ok() {
         next.push(ip)
       }
@@ -112,7 +112,16 @@ fn LanDriver::poll(self : LanDriver, now_ms : Int64, out : Array[seep_lan::Beaco
     while self.beacon.poll_transmit() is Some(tx) {
       match tx.target {
         seep_lan::BeaconTarget::Broadcast => {
-          let _ = sock.send_to(mcast_dst, tx.payload, 0, tx.payload.length())
+          if self.joined.length() > 0 {
+            for iface in self.joined {
+              if sock.set_multicast_if_v4(iface).is_ok() {
+                let _ = sock.send_to(mcast_dst, tx.payload, 0, tx.payload.length())
+              }
+            }
+          } else {
+            let _ = sock.set_multicast_if_v4(udp::IpAddr::unspecified_v4())
+            let _ = sock.send_to(mcast_dst, tx.payload, 0, tx.payload.length())
+          }
         }
         seep_lan::BeaconTarget::Unicast(ip, port) => {
           let dst = udp::SocketAddr::new(udp_ip(ip), port)
@@ -168,4 +177,117 @@ test "native and protocol addresses preserve IPv4, IPv6 and mapped IPv6" {
     guard net_addr(native) is Some(roundtrip) else { panic("invalid native port") }
     assert(roundtrip.ip().eq(addr.ip()) && roundtrip.port() == addr.port(), text)
   }
+}
+
+test "LanDriver::poll sends multicast probes per joined interface and completes bidirectional discovery" (w : World) {
+  let secret = Bytes::new(32)
+  for i in 0..<32 { secret[i] = (i + 1).to_byte() }
+  guard seep_lan::BeaconKey::invite(secret) is Ok(key) else { panic("invite key") }
+  let seed_a = Bytes::new(32)
+  let seed_b = Bytes::new(32)
+  let id_a = Bytes::new(32)
+  let id_b = Bytes::new(32)
+  for i in 0..<32 {
+    seed_a[i] = (i + 11).to_byte()
+    seed_b[i] = (i + 43).to_byte()
+    id_a[i] = (i + 71).to_byte()
+    id_b[i] = (i + 97).to_byte()
+  }
+  guard netaddr::IpAddr::parse("127.0.0.0") is Some(lo_net) &&
+  netaddr::IpPrefix::new(lo_net, 8) is Some(lo_prefix) else {
+    panic("loopback prefix")
+  }
+  let cfg = seep_lan::BeaconConfig::{ ..seep_lan::BeaconConfig::default(), extra_sources: [lo_prefix] }
+
+  // Bind an ephemeral multicast port first so parallel runs never collide on a fixed port.
+  guard udp::UdpSocket::bind_multicast_v4(0) is Ok(rx_sock) else { panic("bind rx multicast") }
+  let port = match rx_sock.local_addr() {
+    Ok(addr) => addr.port
+    Err(_) => panic("rx local_addr")
+  }
+  let lo_v4 = udp::IpAddr::v4(127, 0, 0, 1)
+  assert(rx_sock.join_multicast_v4(lan_beacon_group, lo_v4).is_ok(), "rx join multicast")
+
+  guard LanDriver::open(cfg, seed_a, port) is Ok(inviter) else { panic("open inviter") }
+  guard netaddr::SocketAddr::new(net_ip(lo_v4), port.to_uint()) is Some(lo_addr) else {
+    panic("loopback addr")
+  }
+  inviter.configure([lo_addr, lo_addr])
+  inviter.configure([lo_addr, lo_addr])
+  assert(inviter.joined.length() == 1, "configure should deduplicate joined IPv4 interfaces")
+
+  // Passive peer never calls probe(); only inviter.poll emits multicast datagrams.
+  guard seep_lan::LanBeacon::new(cfg, seed_b) is Ok(peer_beacon) else { panic("peer beacon") }
+  guard udp::UdpSocket::bind(udp::SocketAddr::new(lo_v4, 0)) is Ok(reply_sock) else {
+    panic("bind reply socket")
+  }
+
+  let start = netwatch::monotonic_ns() / 1000000L
+  assert(
+    inviter.set_roles([seep_lan::BeaconRole::Invite(seep_lan::InviteRole::{ key, self_id: id_a, port: 54321 })], start).is_ok(),
+    "inviter role",
+  )
+  assert(
+    peer_beacon.set_roles([seep_lan::BeaconRole::Invite(seep_lan::InviteRole::{ key, self_id: id_b, port: 54322 })]).is_ok(),
+    "peer role",
+  )
+
+  let rx_buf = udp::RecvBuffers::new(8, 2048)
+  let reply_buf = udp::RecvBuffers::new(8, 2048)
+  let mut rx_open = true
+  let mut saw_driver_mcast = false
+  let mut peer_found_port = 0
+  let mut inviter_found_port = 0
+  let deadline = start + 3000L
+  while (!saw_driver_mcast || peer_found_port == 0 || inviter_found_port == 0) &&
+  netwatch::monotonic_ns() / 1000000L < deadline {
+    let now = netwatch::monotonic_ns() / 1000000L
+    let ev_inv : Array[seep_lan::BeaconEvent] = []
+    inviter.poll(now, ev_inv)
+    for ev in ev_inv {
+      if ev is seep_lan::BeaconEvent::Found(peer) && peer.port == 54322 {
+        inviter_found_port = peer.port
+      }
+    }
+    if rx_open && rx_sock.recv(rx_buf) is Ok(n) && n > 0 {
+      for i in 0..<n {
+        let meta = rx_buf.meta(i)
+        if !meta.truncated && meta.addr.ip == lo_v4 && meta.addr.port == port {
+          peer_beacon.handle_datagram(now, net_ip(meta.addr.ip), meta.addr.port, rx_buf.payload_bytes(i))
+        }
+      }
+    }
+    if reply_sock.recv(reply_buf) is Ok(n) && n > 0 {
+      for i in 0..<n {
+        let meta = reply_buf.meta(i)
+        if !meta.truncated && meta.addr.ip == lo_v4 && meta.addr.port == port {
+          peer_beacon.handle_datagram(now, net_ip(meta.addr.ip), meta.addr.port, reply_buf.payload_bytes(i))
+        }
+      }
+    }
+    while peer_beacon.poll_transmit() is Some(tx) {
+      if tx.target is seep_lan::BeaconTarget::Unicast(ip, p) && p == port {
+        saw_driver_mcast = true
+        if rx_open {
+          let _ = rx_sock.close()
+          rx_open = false
+        }
+        let _ = reply_sock.send_to(udp::SocketAddr::new(udp_ip(ip), p), tx.payload, 0, tx.payload.length())
+      }
+    }
+    while peer_beacon.poll_event() is Some(ev) {
+      if ev is seep_lan::BeaconEvent::Found(peer) && peer.port == 54321 {
+        peer_found_port = peer.port
+      }
+    }
+    if !saw_driver_mcast || peer_found_port == 0 || inviter_found_port == 0 {
+      sleep_ms(w, 15)
+    }
+  }
+  if rx_open { let _ = rx_sock.close() }
+  let _ = reply_sock.close()
+  inviter.close()
+  assert(saw_driver_mcast, "LanDriver::poll should transmit authenticated multicast probe via joined loopback interface")
+  assert(peer_found_port == 54321, "passive peer should discover inviter port 54321")
+  assert(inviter_found_port == 54322, "inviter should discover passive peer port 54322 from unicast reply")
 }

@@ -5,7 +5,8 @@
 ///| `held` wants PION_AIO_TASKS=fibers on Linux (Auto on epoll, plus explicit Fibers on io_uring).
 ///| `debug.sh` stops `places` to see what the debugger says of its tasks.
 ///| PION_AIO_REQUIRE_URING=1 and PION_AIO_REQUIRE_EPOLL=1 say what the tasks have to wait with, where that is known, and
-///| PION_AIO_REQUIRE_GCC=11 which GCC has to have compiled the C part.
+///| PION_AIO_REQUIRE_GCC=11 which GCC has to have compiled the C part. PION_AIO_FIBERS_CORES picks one of the rounds with 1, 2
+///| and 5 cores.
 
 import "aio"
 import "os"
@@ -1087,17 +1088,22 @@ pub fn main(world : World) -> Int {
     })
     return 0
   }
-  all(io, world, 1)
   must(io.shutdown(), "shutdown")
   expect(aio::Backend::Fibers.why_not() == "", "nothing speaks against them")
-  crowd(world, 1)
-  for cores in [2, 5] {
-    let io = open(world, cores~)
-    io_println(world, "with " + cores.to_string() + " cores:")
-    all(io, world, cores)
-    must(io.shutdown(), "shutdown")
-    crowd(world, cores)
+  // One round after the other, or a single one: run.sh starts one program for each.
+  let only = env_get(world, "PION_AIO_FIBERS_CORES").unwrap_or("")
+  let mut rounds = 0
+  for cores in [1, 2, 5] {
+    if only == "" || only == cores.to_string() {
+      rounds += 1
+      let io = open(world, cores~)
+      io_println(world, "cores: " + cores.to_string())
+      all(io, world, cores)
+      must(io.shutdown(), "shutdown")
+      crowd(world, cores)
+    }
   }
+  expect(rounds > 0, "no round with PION_AIO_FIBERS_CORES=" + only)
   unasked(world)
   for cores in [-1, 1025] {
     expect(aio::Io::open(world, backend=aio::Backend::Fibers, cores~) is Err(aio::IoError::Invalid), "so many cores")

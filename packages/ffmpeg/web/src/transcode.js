@@ -743,8 +743,8 @@ export class Pump {
   early = null; // of the next part
   known = []; // the times of packets of the part that its decoder already has
 
-  constructor(ff, job, { inputs, fps, signal, move, pace = null, timeline = null, card = null, parts, targets = null, frameOf = null, giveWay = null, compact = false }) {
-    Object.assign(this, { ff, job, inputs, fps, signal, move, pace, timeline, card, parts, targets, frameOf, giveWay, compact });
+  constructor(ff, job, { inputs, fps, signal, move, pace = null, timeline = null, card = null, parts, targets = null, frameOf = null, giveWay = null, compact = false, prepare = null }) {
+    Object.assign(this, { ff, job, inputs, fps, signal, move, pace, timeline, card, parts, targets, frameOf, giveWay, compact, prepare });
     this.enough = compact ? (pace ? 4 : 3) : ENOUGH;
     this.scratch = compact ? { compact: true } : {};
     signal?.addEventListener('abort', this.bell.ring);
@@ -817,6 +817,7 @@ export class Pump {
     if (!pace || next === undefined || next.input === this.input || inputs[next.input].decoder === null) return;
     if (pace.isShort() || pace.parts[this.part + 1].atUs - pace.playhead.us > EARLY_US) return;
     try {
+      if (!this.early) this.prepare?.(this.part + 1);
       this.early ??= new Early(this.ff, inputs, next, this.decoderOf(next.input));
       this.early.move();
     } catch (error) {
@@ -981,6 +982,7 @@ export class Pump {
       } else if (step === STEP.PART) {
         if (this.dec !== null) await this.finishDecoding();
         this.timeline?.endPart((us) => this.job.after(us));
+        this.prepare?.(this.part + 1);
         this.pace?.nextPart();
         this.part++;
         this.begun = false;

@@ -12,11 +12,11 @@
 // The exported functions, read by build.sh:
 // export: pion_ffmpeg_version pion_ffmpeg_license pion_ffmpeg_strerror pion_ffmpeg_free
 // export: pion_ffmpeg_set_log_level pion_ffmpeg_reader_open pion_ffmpeg_reader_close pion_ffmpeg_reader_info
-// export: pion_ffmpeg_reader_stream pion_ffmpeg_web_reader_sound
+// export: pion_ffmpeg_reader_stream pion_ffmpeg_web_reader_sound pion_ffmpeg_web_reader_times
 // export: pion_ffmpeg_web_reader_seek_video pion_ffmpeg_web_reader_video
 // export: pion_ffmpeg_web_reader_cut pion_ffmpeg_web_reader_next_to pion_ffmpeg_web_reader_bytes pion_ffmpeg_web_reader_keyframe_bytes pion_ffmpeg_web_sound_plan
 // export: pion_ffmpeg_web_reader_config pion_ffmpeg_web_reader_scan pion_ffmpeg_web_job_open pion_ffmpeg_web_job_restart
-// export: pion_ffmpeg_web_job_step pion_ffmpeg_web_job_hurry pion_ffmpeg_web_job_views pion_ffmpeg_web_job_waiting
+// export: pion_ffmpeg_web_job_step pion_ffmpeg_web_job_cut pion_ffmpeg_web_job_hurry pion_ffmpeg_web_job_views pion_ffmpeg_web_job_waiting
 // export: pion_ffmpeg_web_job_hide pion_ffmpeg_web_job_pass pion_ffmpeg_web_job_after
 // export: pion_ffmpeg_web_job_frame pion_ffmpeg_web_job_push pion_ffmpeg_web_job_push_end
 // export: pion_ffmpeg_web_job_pull pion_ffmpeg_web_job_pull_sound pion_ffmpeg_web_job_push_sound pion_ffmpeg_web_job_packet
@@ -62,10 +62,16 @@ int32_t pion_ffmpeg_web_reader_scan(int64_t reader, int64_t *until_us);
 #define PION_FFMPEG_E_FRAME_COUNT (-10103) // output video frame count did not match input
 int32_t pion_ffmpeg_web_reader_cut(int64_t reader, int32_t index, int64_t at_us, int32_t edge, int64_t *info);
 
-// The times of the last picture of video stream `index` before `at_us` and of the first one from then on into info[2]
+// The presentation times, in microseconds, in an MP4 index. Returns their count or zero without a complete table.
+// Free the array with pion_ffmpeg_free.
+int32_t pion_ffmpeg_web_reader_times(int64_t reader, int32_t index, double **out);
+
+// The times of the last picture of video stream `index` before `at_us` and of the first one from then on into info[0..1]
 // (PION_FFMPEG_UNKNOWN: there is none). 1, or 0 where that cannot be told from what lies near. A film that begins in the middle of a group
 // begins with its first key picture here, since nobody can make those before.
-int32_t pion_ffmpeg_web_reader_next_to(int64_t reader, int32_t index, int64_t at_us, int64_t *info);
+// Pass 20 cells. info[2] gives how many of the latest times follow (at most 17). Seek with n = -1. To go on to a nearby cut,
+// give that many times in info[3..] with their count n > 0, or n = 0 on a reader just opened.
+int32_t pion_ffmpeg_web_reader_next_to(int64_t reader, int32_t index, int64_t at_us, int32_t n, int64_t *info);
 
 // How many bytes at most an MP4 gets by what is decoded of stream `index` from `start_us` until `end_us`, by the index of the file, or -1 where that
 // does not have all packets. When a picture is shown an index does not tell: `reader_cut` does (info[2]).
@@ -213,6 +219,8 @@ int64_t pion_ffmpeg_web_job_after(int64_t h, int64_t us);
 // `for_sound`, of what plays: the caller lacks sound and has enough pictures to go on with. Those that lie before the next sound in the file are
 // kept, as packets, and come with the steps that are not.
 int32_t pion_ffmpeg_web_job_step(int64_t h, int32_t for_sound, int64_t *info);
+// Tighten the bounds of the pictures shown in the next part of a playback, without moving its sound.
+int32_t pion_ffmpeg_web_job_cut(int64_t h, int32_t index, int64_t from_us, int64_t until_us);
 // During playback, omit pictures before filtering when the next is due by late_us (INT64_MIN disables this). If decoding
 // at cost_us per picture would miss lost_us, look for a keyframe by near_us. Allow time for the next part at a cut and
 // stop decoding overdue pictures at the end. With skip, give up pictures up to the next keyframe once the sound is ready.

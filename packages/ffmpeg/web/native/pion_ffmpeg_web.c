@@ -1953,7 +1953,8 @@ static int push_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
         j->before_us = pts;
         av_frame_unref(j->before);
         av_frame_move_ref(j->before, f);
-        return llabs(j->from_us - pts) <= CUT_NEAR_US ? show_before(j) : 0; // no other one follows so soon
+        // At the cut, or a little behind it: the filters let one that begins by `from_us` as well take its place.
+        return pts >= j->start_us - CUT_NEAR_US && pts <= j->from_us + CUT_NEAR_US ? show_before(j) : 0;
     }
     if (pts == j->from_us) {
         av_frame_unref(j->before);
@@ -7402,7 +7403,7 @@ static int64_t lead_of_next(const job_t *j) {
         return -1;
     }
     AVStream *st = j->r->fmt->streams[j->video_index];
-    const int64_t from_us = p[8] + j->r->start_us, from = av_rescale_q(from_us, US, st->time_base);
+    const int64_t from_us = FFMIN(p[8], p[9]) + j->r->start_us, from = av_rescale_q(from_us, US, st->time_base);
     const AVIndexEntry *key = avformat_index_get_entry_from_timestamp(st, from, AVSEEK_FLAG_BACKWARD);
     const int is_known = key != NULL && st->avg_frame_rate.num > 0 && av_index_search_timestamp(st, from, AVSEEK_FLAG_ANY) >= 0;
     return is_known ? pictures_in(j, from_us - near_us(key->timestamp, st->time_base)) : -1;
@@ -7461,8 +7462,9 @@ static int enter_part(job_t *j) {
             j->video_over = 1;
         }
     }
-    // The picture that is on screen there comes first, and the sound begins no later: the first picture may come a little behind the start.
-    int64_t to_us = FFMAX(FFMIN(FFMAX(j->from_us - CUT_NEAR_US, j->start_us), j->until_us - 1), 0);
+    // The picture that is on screen there comes first, which may begin a little behind the start; but the sound begins right there.
+    const int64_t shows_us = j->sounds && r->audio[0].index >= 0 ? j->start_us : FFMAX(j->from_us - CUT_NEAR_US, j->start_us);
+    int64_t to_us = FFMAX(FFMIN(shows_us, j->until_us - 1), 0);
     j->lead = plays(j) && !j->decode ? lead_of_next(j) : -1;
     if (!j->moved_on && to_us == 0) {
         return 0;
@@ -7582,12 +7584,16 @@ static int64_t due_at(const job_t *j, const AVPacket *p) {
     return p->pts == AV_NOPTS_VALUE && p->dts == AV_NOPTS_VALUE ? INT64_MAX : in_output(j, shown_from(j, p));
 }
 
+// A seek can leave just the tail of a part, where the last picture stays until the cut.
+// Decode up to that picture, never count a packet on the far side of the cut as leading up to it.
+static int64_t first_until(const job_t *j) { return FFMIN(j->from_us, j->until_us); }
+
 // Count a picture as it joins the queue and take it off when it leaves. Looking over the whole queue on each step can
 // keep the sound waiting for seconds where the key picture is a long way before the cut.
 static void count_picture(job_t *j, const AVPacket *p, int change) {
     ahead_t *a = &j->ahead;
     const int64_t us = shown_from(j, p);
-    a->before += us < j->from_us ? change : 0;
+    a->before += us < first_until(j) ? change : 0;
     a->until += us < j->until_us ? change : 0;
     if (change < 0) {
         a->through_key = FFMAX(a->through_key - 1, 0);
@@ -7634,7 +7640,7 @@ static int64_t queued_key(job_t *j, int64_t near_us) {
 // Pictures to decode ahead of the first picture of the part, or of its last once the first is shown.
 static int64_t pictures_before(const job_t *j) {
     const ahead_t *a = &j->ahead;
-    const int64_t us = j->shows ? j->until_us : j->from_us;
+    const int64_t us = j->shows ? j->until_us : first_until(j);
     int64_t n = j->shows ? a->until : a->before;
     if (a->end == 0 && a->seen_us < us) {
         const int waiting = a->of[AHEAD_PICTURES] != NULL ? (int)av_fifo_can_read(a->of[AHEAD_PICTURES]) : 0;
@@ -7676,7 +7682,7 @@ static int catch_up(job_t *j) {
             return 0;
         }
         // The average is far off where pictures come unevenly, as in a recorded screen. Read all that lead up to the first one, and count them.
-        if (a->end == 0 && a->seen_us < j->from_us) {
+        if (a->end == 0 && a->seen_us < first_until(j)) {
             return 1;
         }
         reach_us = FFMAX(j->near_us, j->offset_us + 3 * late_us);
@@ -8802,6 +8808,22 @@ int32_t pion_ffmpeg_web_job_step(int64_t h, int32_t for_sound, int64_t *info) {
     return leave(s, rc);
 }
 
+int32_t pion_ffmpeg_web_job_cut(int64_t h, int32_t index, int64_t from_us, int64_t until_us) {
+    ENTER_JOB(j)
+    // After JOB_PART the caller is already on the next part. It may prepare
+    // another before job_step advances ours. Only unopened parts can change.
+    if (index <= j->part || index >= j->n_parts || j->copy.mode != 0) {
+        return leave(s, PION_FFMPEG_E_BAD_ARG);
+    }
+    int64_t *p = j->parts + (size_t)index * PION_FFMPEG_PART_CELLS;
+    if (from_us < p[8] || until_us > p[9] || from_us > until_us) {
+        return leave(s, PION_FFMPEG_E_BAD_ARG);
+    }
+    p[8] = from_us;
+    p[9] = until_us;
+    return leave(s, 0);
+}
+
 int64_t pion_ffmpeg_web_job_hurry(int64_t h, int64_t late_us, int64_t lost_us, int64_t near_us, int64_t cost_us, int32_t skip) {
     ENTER_JOB(j)
     if (!j->preview || cost_us < 0 || cost_us > MOST_COST_US) {
@@ -9688,34 +9710,54 @@ static int go_next_to(const cut_t *c) {
     return rc;
 }
 
+static void near_cut(cut_t *c, int64_t t) {
+    if (t < c->at_us) {
+        c->before = FFMAX(c->before, t);
+    } else if (c->after == PION_FFMPEG_UNKNOWN || t < c->after) {
+        c->after = t;
+    }
+}
+
 // The times of the pictures next to `at_us`: 1, or 0 where they cannot be told. Reading begins with a key picture. What lies before that in
 // the file or on the screen is farther from `at_us` than it, or, where the film itself begins in the middle of a group, no decoder can make
 // it: then the first picture of all is that key picture.
-static int cut_next_to(cut_t *c) {
+static int cut_next_to(cut_t *c, int n, int64_t *times) {
+    // Keep the latest pictures in presentation order, including the one read to know that no more
+    // can be before the cut. With B pictures, several of them may be past even the next cut.
+    order_t seen = {0};
     int64_t t = 0, dts = 0, first = 0;
-    int begun = 0;
-    int rc = go_next_to(c);
-    while (rc >= 0 && (rc = next_of_cut(c, &t, &dts)) > 0) {
-        if (c->after != PION_FFMPEG_UNKNOWN && dts >= c->after) {
-            return 1; // and no picture is shown before it is decoded
+    // Walk from the beginning on a fresh reader, or from the previous cut where its
+    // saved times bracket the start of this search. Seek for a longer move.
+    int resume = n > 0 && times[n] < c->at_us && times[1] >= c->at_us - AV_TIME_BASE;
+    if (resume) {
+        first = times[n];
+        seen.n = n;
+        memcpy(seen.latest, times + 1, (size_t)n * sizeof(*times));
+        for (int i = 0; i < n; i++) {
+            near_cut(c, seen.latest[i]);
         }
+    }
+    int begun = resume;
+    int rc = resume || (n == 0 && c->at_us <= AV_TIME_BASE) ? 0 : go_next_to(c);
+    while (rc >= 0 && (rc = next_of_cut(c, &t, &dts)) > 0) {
         if (!begun && (c->r->pkt->flags & AV_PKT_FLAG_KEY) != 0) {
             begun = 1;
             first = t;
         }
-        if (!begun || t < first || (c->r->pkt->flags & AV_PKT_FLAG_DISCARD) != 0) {
-            continue;
+        if (begun && t >= first && !(c->r->pkt->flags & AV_PKT_FLAG_DISCARD)) {
+            order_add(&seen, t);
+            near_cut(c, t);
         }
-        if (t < c->at_us) {
-            c->before = c->before == PION_FFMPEG_UNKNOWN || t > c->before ? t : c->before;
-        } else {
-            c->after = c->after == PION_FFMPEG_UNKNOWN || t < c->after ? t : c->after;
+        if (c->after != PION_FFMPEG_UNKNOWN && dts >= c->after) {
+            break; // no picture is shown before it is decoded
         }
     }
-    return rc < 0 ? rc : c->packets < CUT_PACKETS && c->bytes < CUT_BYTES;
+    times[0] = seen.n;
+    memcpy(times + 1, seen.latest, (size_t)seen.n * sizeof(*times));
+    return rc < 0 ? rc : rc > 0 || (c->packets < CUT_PACKETS && c->bytes < CUT_BYTES);
 }
 
-static int32_t find_cut(int64_t h, int32_t index, int64_t at_us, int32_t edge, int64_t *info) {
+static int32_t find_cut(int64_t h, int32_t index, int64_t at_us, int32_t edge, int n, int64_t *info) {
     pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
     if (s == NULL) {
         return PION_FFMPEG_E_BAD_HANDLE;
@@ -9726,7 +9768,7 @@ static int32_t find_cut(int64_t h, int32_t index, int64_t at_us, int32_t edge, i
         for (unsigned i = 0; i < c.r->fmt->nb_streams; i++) {
             c.r->fmt->streams[i]->discard = i == (unsigned)index ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
         }
-        rc = edge == NEXT_TO ? cut_next_to(&c) : edge == 0 ? cut_end(&c) : cut_start(&c, edge == 1);
+        rc = edge == NEXT_TO ? cut_next_to(&c, n, info + 2) : edge == 0 ? cut_end(&c) : cut_start(&c, edge == 1);
         av_packet_unref(c.r->pkt);
         rc = rc != PION_FFMPEG_E_NO_TIMES ? rc : edge == NEXT_TO ? 0 : PION_FFMPEG_CUT_TIMES;
         info[0] = c.before;
@@ -9744,14 +9786,14 @@ int32_t pion_ffmpeg_web_reader_cut(int64_t h, int32_t index, int64_t at_us, int3
     if (info == NULL || at_us < 0 || at_us > FAR_US / 2 || edge < 0 || edge > 2) {
         return PION_FFMPEG_E_BAD_ARG;
     }
-    return find_cut(h, index, at_us, edge, info);
+    return find_cut(h, index, at_us, edge, -1, info);
 }
 
-int32_t pion_ffmpeg_web_reader_next_to(int64_t h, int32_t index, int64_t at_us, int64_t *info) {
-    if (info == NULL || at_us < 0 || at_us > FAR_US / 2) {
+int32_t pion_ffmpeg_web_reader_next_to(int64_t h, int32_t index, int64_t at_us, int32_t n, int64_t *info) {
+    if (info == NULL || at_us < 0 || at_us > FAR_US / 2 || n < -1 || n > MOST_AHEAD + 1) {
         return PION_FFMPEG_E_BAD_ARG;
     }
-    return find_cut(h, index, at_us, NEXT_TO, info);
+    return find_cut(h, index, at_us, NEXT_TO, n, info);
 }
 
 // What the tables of an MP4 may take for a packet: 4 bytes for its size, for a picture 8 for how long it stands and 8 for how much later than it was
@@ -9767,6 +9809,77 @@ int32_t pion_ffmpeg_web_reader_next_to(int64_t h, int32_t index, int64_t at_us, 
 static int has_sizes(const reader_t *r, AVStream *st) {
     return strstr(r->fmt->iformat->name, "mp4") != NULL && avformat_index_get_entries_count(st) > 0 &&
            !((const MOVContext *)r->fmt->priv_data)->frag_index.complete;
+}
+
+// The index is already in memory when the file is opened. Seeking to every cut instead may read an entire
+// group for each, even when the only key picture in the film is its first. Keep just the presentation times.
+static int indexed_pictures(const reader_t *r, AVStream *st, double **out) {
+    int n = avformat_index_get_entries_count(st);
+    if (!has_sizes(r, st) || ((const MOVContext *)r->fmt->priv_data)->frag_index.nb_items || n > 512 * 1024) {
+        return 0;
+    }
+    const MOVStreamContext *sc = st->priv_data;
+    if (!sc || sc->stsd_count != 1 || (sc->ctts_count && !sc->tts_data)) {
+        return 0;
+    }
+    double *times = malloc((size_t)n * sizeof(*times));
+    if (times == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    unsigned run = 0, sample = 0;
+    int count = 0;
+    int64_t first = AV_NOPTS_VALUE;
+    for (int i = 0; i < n; i++) {
+        const AVIndexEntry *e = avformat_index_get_entry(st, i);
+        if (!e || e->timestamp == AV_NOPTS_VALUE || e->size <= 0) {
+            free(times);
+            return 0;
+        }
+        int64_t pts = e->timestamp;
+        // As in mov_finalize_packet, the index has decoding times. The composition offsets run over
+        // all samples, even those that an edit list tells us to discard.
+        if (sc->ctts_count) {
+            if (run >= sc->tts_count || !sc->tts_data[run].count) {
+                free(times);
+                return 0;
+            }
+            pts = av_sat_add64(pts, av_sat_add64(sc->dts_shift, sc->tts_data[run].offset));
+            if (++sample == sc->tts_data[run].count) {
+                run++;
+                sample = 0;
+            }
+        }
+        if (first == AV_NOPTS_VALUE && (e->flags & AVINDEX_KEYFRAME)) {
+            first = pts;
+        }
+        if (first != AV_NOPTS_VALUE && pts >= first && !(e->flags & AVINDEX_DISCARD_FRAME)) {
+            times[count++] = (double)rel_us(r, st, pts);
+        }
+    }
+    if (count == 0) {
+        free(times);
+        return 0;
+    }
+    *out = times;
+    return count;
+}
+
+int32_t pion_ffmpeg_web_reader_times(int64_t h, int32_t index, double **out) {
+    if (!out) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    *out = NULL;
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    const reader_t *r = s->obj;
+    int n = PION_FFMPEG_E_BAD_ARG;
+    if (index >= 0 && (unsigned)index < r->fmt->nb_streams && r->fmt->streams[index]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+        n = indexed_pictures(r, r->fmt->streams[index], out);
+    }
+    release(s);
+    return n;
 }
 
 // What those packets of a stream add to an MP4 that are decoded in `[start_us, end_us)`, by its index.

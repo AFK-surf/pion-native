@@ -3,7 +3,7 @@
 
 import { bridgeEncoderFor, bridgeRangeMatches, colorSpaceOf, correctRangeOf, decoderFor, encodeOne, encoderFor, encoderKey, inOrder, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder, RGB, triedSize, videoSpsInfo, videoSpsInterlaced } from './codecs.js';
 import { heldBy } from './cover.js';
-import { AUDIO_BIT_RATE, coversOf, CUT_NEAR_US, editedSize, entering, lengthUs, OTHER_PRIMARIES, outputRate, picturesStay } from './edit.js';
+import { AUDIO_BIT_RATE, coversOf, CUT_NEAR_US, editedSize, entering, lengthUs, OTHER_PRIMARIES, outputRate, picturesStay, REAL_RATE } from './edit.js';
 import { CUT, FfmpegError, NO_MEMORY } from './ffmpeg.js';
 import { STALL_TICK_MS, StallWatch } from './stall.js';
 import { breathe } from './transcode.js';
@@ -438,7 +438,6 @@ export const ENCODED_SPAN_OVERHEAD = 4096;
 const PICTURE_ROW = 30; // what the tables of an MP4 may take for a picture, as in native/pion_ffmpeg_web.c
 const HEADERS_ROW = 20; // and what they and a join may add to parameter sets that are put before one
 const MOST_PICTURES = 60; // a second: where that many come only now and then the rate of a film does not say so
-const REAL_RATE = 240; // and what is above that says nothing: FFmpeg makes 1000 of pictures that come at uneven times
 const MP4_HEAD = 1536; // what an MP4 has besides its packets, a row for each and the parameter sets
 
 /**

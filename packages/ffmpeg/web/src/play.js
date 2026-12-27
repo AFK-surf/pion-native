@@ -118,11 +118,29 @@ function warmDuck(ff, { inputs, ofPart, joined, edit, size, hasSound, sounds, fr
  * `tell({ sound: [samples of each channel] })`, `tell({})`, each with `picturesUntilUs`, `soundUntilUs` and `held`: whether
  * the clock is to stand still until the pictures have caught up.
  */
-export async function play(ff, { inputs, ofPart, joined, stream, edit, size, prefer = {}, hasSound, sounds = [], fromNumber, playhead, compact = false, signal, tell }) {
+export async function play(ff, { inputs, ofPart, joined, stream, edit, size, prefer = {}, hasSound, sounds = [], fromNumber, playhead, compact = false, cuts = null, signal, tell }) {
   const fromUs = frameStartUs(size, fromNumber);
   playhead.us = Math.max(playhead.us, fromUs);
   const streamOf = (part) => inputs[ofPart(part)].stream;
   const parts = jobParts(streamOf, edit, size, { fromUs, scaler: SCALER, input: ofPart });
+  // The sound, filters and clock go by the edit. Only the picture limits of a part depend on packet times.
+  let ready = -1;
+  const prepare = (i) => {
+    if (!cuts || i <= ready || stream === null) return;
+    const part = parts[i];
+    const own = cuts(part.of);
+    ready = i;
+    if (own.fromUs === undefined) return;
+    const fromUs = Math.max(part.startUs, own.fromUs);
+    if (fromUs === part.fromUs && own.untilUs === part.untilUs) return;
+    part.fromUs = fromUs;
+    part.untilUs = own.untilUs;
+    if (i > 0) {
+      job.cut(i, part);
+      pace.parts[i].untilUs = part.untilUs;
+    }
+  };
+  prepare(0);
   const isOutside = inputs[parts[0].input].decoder !== null;
   // All of it or nothing: what the card cannot do of one file goes through the filters, and so does the rest. Of a transition
   // that began before `fromNumber`, one file may be there only beside what is played, and so may one that lies on it.
@@ -308,11 +326,11 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
     return performance.now() - stands.since < STILL_MS;
   };
 
-  const pump = new Pump(ff, job, { inputs, parts, fps: size.fpsNum / size.fpsDen, signal, move, pace, timeline, card, compact });
+  const pump = new Pump(ff, job, { inputs, parts, fps: size.fpsNum / size.fpsDen, signal, move, pace, timeline, card, compact, prepare });
   playhead.bell = pump.bell;
   try {
     if (stream !== null && layered(edit)) {
-      sides = new Sides(ff, { inputs, ofPart, joined, stream, edit, size, signal, bell: pump.bell, fromNumber, played: { card, scaler: SCALER, giveWay, isPatient } });
+      sides = new Sides(ff, { inputs, ofPart, joined, stream, edit, size, signal, bell: pump.bell, fromNumber, played: { card, cuts, scaler: SCALER, giveWay, isPatient } });
       if (card === null) sides.begin(job);
     }
     await pump.run();

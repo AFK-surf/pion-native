@@ -949,14 +949,30 @@ static void undated_pop(undated_t *u, AVFrame *f) {
     }
 }
 
-static void undated_backdate(undated_t *u, AVRational tb, int64_t anchor) {
+// Bit-reservoir WMAv1/WMAv2 (`flags2 & 0x0002`) stamps its first decoded superframe after open or
+// flush with a fixed +2-block offset even when 1 block (at open) or 3 blocks (after seek into a
+// partial frame) were actually dropped; the second superframe's PTS is accurate.
+static int wma_reservoir(const AVCodecContext *ctx) {
+    if (ctx == NULL || ctx->extradata == NULL) {
+        return 0;
+    }
+    if (ctx->codec_id == AV_CODEC_ID_WMAV1 && ctx->extradata_size >= 4) {
+        return (AV_RL16(ctx->extradata + 2) & 2) != 0;
+    }
+    if (ctx->codec_id == AV_CODEC_ID_WMAV2 && ctx->extradata_size >= 6) {
+        return (AV_RL16(ctx->extradata + 4) & 2) != 0;
+    }
+    return 0;
+}
+
+static void undated_backdate(undated_t *u, int from, AVRational tb, int64_t anchor) {
     if (tb.num <= 0 || tb.den <= 0) {
         return;
     }
     int64_t base = anchor;
     int64_t samples = 0;
     int rate = 0;
-    for (int i = u->n - 1; i >= u->head; i--) {
+    for (int i = u->n - 1; i >= from; i--) {
         AVFrame *h = u->at[i];
         if (h->sample_rate <= 0 || h->nb_samples <= 0) {
             break;
@@ -1020,11 +1036,41 @@ static int undated_receive(AVCodecContext *ctx, AVRational tb, int hold, undated
         }
         int64_t ts = f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
         if (ts != AV_NOPTS_VALUE) {
-            u->dated = 1;
             if (u->n == u->head) {
+                if (wma_reservoir(ctx) && f->sample_rate > 0 && f->nb_samples > 0) {
+                    rc = undated_push(u, f);
+                    if (rc < 0) {
+                        av_frame_unref(f);
+                        return rc;
+                    }
+                    continue;
+                }
+                u->dated = 1;
                 return 0;
             }
-            undated_backdate(u, tb, ts);
+            u->dated = 1;
+            int from = u->head;
+            AVFrame *h = u->at[u->head];
+            int64_t ts0 = h->best_effort_timestamp != AV_NOPTS_VALUE ? h->best_effort_timestamp : h->pts;
+            if (ts0 != AV_NOPTS_VALUE) {
+                int shift = 0;
+                if (u->n == u->head + 1 && tb.num > 0 && tb.den > 0 && h->sample_rate > 0 && h->nb_samples > 0) {
+                    int64_t dur = av_rescale_q(h->nb_samples, (AVRational){1, h->sample_rate}, tb);
+                    int64_t want = av_sat_sub64(ts, dur);
+                    int64_t diff = av_sat_sub64(near_us(want, tb), near_us(ts0, tb));
+                    if (diff < 0) {
+                        diff = diff == INT64_MIN ? INT64_MAX : -diff;
+                    }
+                    int64_t cap = av_clip64(av_rescale_q(4096, (AVRational){1, h->sample_rate}, AV_TIME_BASE_Q) + 100000, 100000, 600000);
+                    shift = dur >= 0 && diff <= cap;
+                }
+                if (!shift) {
+                    from = u->head + 1;
+                }
+            }
+            if (from < u->n) {
+                undated_backdate(u, from, tb, ts);
+            }
             rc = undated_push(u, f);
             if (rc < 0) {
                 av_frame_unref(f);

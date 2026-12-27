@@ -544,6 +544,7 @@ typedef struct job {
     int shows;                  // and gave the filters one of them, or keeps it in `late`
     int undated;                // packets of pictures after the part that did not say when they are decoded
     int moved_on;               // the demuxer is no longer where it was opened
+    int64_t file_end_us;        // see the function of that name, asked once for each file that is opened; AV_NOPTS_VALUE: not yet
     int ended;                  // the part is over, the next one not entered
     int over;                   // everything was read and the decoders are empty
     int64_t read_us[2];         // when the last packet of the pictures and of the sound ends, by the file; -1: the part had none
@@ -5067,6 +5068,51 @@ static int64_t smart_video_dts_shift(AVStream *in, AVRational fr, AVRational out
     return est > 0 ? est : 0;
 }
 
+// When the last packet of pictures or sound in the file ends, of whatever stream, or -1 where nothing tells. Not when a subtitle does: one that begins before
+// a file breaks off may name an end behind that. The reader has come to the end, and is somewhere else then.
+static int64_t file_end_us(reader_t *r, int stream) {
+    unsigned n = r->fmt->nb_streams;
+    enum AVDiscard *were = av_malloc_array(n, sizeof(*were));
+    if (were == NULL) {
+        return -1;
+    }
+    for (unsigned i = 0; i < n; i++) {
+        were[i] = r->fmt->streams[i]->discard;
+        r->fmt->streams[i]->discard = AVDISCARD_DEFAULT;
+    }
+    int64_t us = -1;
+    before_seek(r);
+    forget_end(r);
+    int rc = avformat_seek_file(r->fmt, stream, INT64_MIN, INT64_MAX, INT64_MAX, 0); // to the last key picture
+    for (av_packet_unref(r->pkt); rc >= 0 && next_whole(r, r->pkt) >= 0; av_packet_unref(r->pkt)) {
+        const AVStream *st = r->fmt->streams[r->pkt->stream_index];
+        enum AVMediaType type = st->codecpar->codec_type;
+        int64_t ts = shown_at(r->pkt);
+        if (ts != AV_NOPTS_VALUE && (type == AVMEDIA_TYPE_VIDEO || type == AVMEDIA_TYPE_AUDIO)) {
+            us = FFMAX(us, rel_us(r, st, ts) + (r->pkt->duration > 0 ? near_us(r->pkt->duration, st->time_base) : 0));
+        }
+    }
+    for (unsigned i = 0; i < n; i++) {
+        r->fmt->streams[i]->discard = were[i];
+    }
+    av_free(were);
+    return us;
+}
+
+// How far the file goes, which was read to its end, where pictures are expected until `until_us`. Of Matroska FFmpeg knows no length but that of the whole,
+// which is that of the longest stream: of a sound that goes on after the pictures, and that may be one that nobody wants or can decode.
+static int64_t file_reaches(job_t *j, const AVStream *video, int64_t until_us) {
+    int64_t us = j->copy.last_end_us;
+    if (video->duration > 0 && video->duration != AV_NOPTS_VALUE) {
+        return us;
+    }
+    us = FFMAX(us, j->read_us[1]);
+    if (us < until_us && j->file_end_us == AV_NOPTS_VALUE) {
+        j->file_end_us = file_end_us(j->r, video->index);
+    }
+    return us < until_us ? FFMAX(us, j->file_end_us) : us;
+}
+
 static int check_copy_window_count(job_t *j) {
     copied_t *c = &j->copy;
     if ((c->smart_video && !c->video_has_copy) || c->run_has_hidden || j->video_index < 0 ||
@@ -5087,10 +5133,7 @@ static int check_copy_window_count(job_t *j) {
         if (margin < 120000) {
             margin = 120000;
         }
-        // MKV/TS omit per-stream video duration so fmt->duration reflects the longest stream (which may be audio).
-        int64_t reached_us = c->run_end_seen_us != AV_NOPTS_VALUE
-                                 ? c->run_end_seen_us
-                                 : (has_v_dur ? c->last_end_us : FFMAX(c->last_end_us, j->read_us[1]));
+        int64_t reached_us = c->run_end_seen_us != AV_NOPTS_VALUE ? c->run_end_seen_us : file_reaches(j, in, expected_end - margin);
         if ((c->passed && c->run_end_seen_us == AV_NOPTS_VALUE) ||
             (expected_end > margin && reached_us < expected_end - margin)) {
             return PION_FFMPEG_E_FRAME_COUNT;
@@ -7130,9 +7173,7 @@ static int end_copy(job_t *j) {
         if (v_dur_us > 0 && expected_end > v_dur_us) {
             expected_end = v_dur_us;
         }
-        // MKV/TS omit per-stream video duration so fmt->duration reflects the longest stream (which may be audio).
-        int64_t reached_us = has_v_dur ? c->last_end_us : FFMAX(c->last_end_us, j->read_us[1]);
-        if (expected_end > 120000 && reached_us < expected_end - 120000) {
+        if (expected_end > 120000 && file_reaches(j, in, expected_end - 120000) < expected_end - 120000) {
             return AVERROR_INVALIDDATA; // truncated input ended before the requested cut end
         }
     }
@@ -7160,6 +7201,7 @@ static int32_t open_file(job_t *j, int i) {
     }
     j->input = i;
     j->moved_on = 0;
+    j->file_end_us = AV_NOPTS_VALUE;
     j->skip = 0;
     j->video_index = -1;
     j->copy.rate = (AVRational){0, 1};

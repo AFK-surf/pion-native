@@ -311,6 +311,56 @@ test('a copy lacks no sound that the file has ahead of its pictures', async () =
   }
 });
 
+test('a film is not taken for one that breaks off when something goes on after its pictures that is not copied', async () => {
+  // Of Matroska FFmpeg knows no length but that of the whole. Here it is that of a sound that cannot be decoded, then that of a second one.
+  await ffmpeg('-f', 'lavfi', '-i', 'sine=1000:r=48000:d=2.5', '-ac', '2', at('goes-on.wav'));
+  const [film, beside] = [['-i', at('closed264-silent.mp4')], ['-c:v', 'copy', '-bsf:a', 'noise=drop=lt(pts\\,0)']];
+  await ffmpeg(...film, '-i', at('goes-on.wav'), ...beside, '-c:a', 'dca', '-strict', '-2', at('unheard.mkv'));
+  await ffmpeg(...film, '-i', at('beeps.wav'), '-i', at('goes-on.wav'), '-map', '0:v', '-map', '1:a', '-map', '2:a', ...beside, '-c:a', 'aac', at('second.mkv'));
+  const all = (await pictures(at('closed264-silent.mp4'))).map(([, hash]) => hash);
+  for (const [name, sound] of [['unheard.mkv', undefined], ['second.mkv', 'aac']]) {
+    // The whole film; then from between two key pictures on, where the pictures up to the next one are encoded.
+    for (const [from, copied] of [[0, 0], [600_000, 960_000]]) {
+      const out = await exported(name, edit([[from, 2_500_000]]));
+      assert.deepEqual([out.copied, out.fellBack], [true, null], `${name} from ${from}`);
+      const made = (await pictures(out.path)).map(([, hash]) => hash);
+      assert.equal(made.length, all.length - from / 40_000, `${name} from ${from}`);
+      assert.deepEqual(made.slice((copied - from) / 40_000), all.slice(copied / 40_000), `${name} from ${from}`);
+      assert.equal((await streams(out.path)).audio?.codec_name, sound, name);
+    }
+    // One that does break off is not taken for whole.
+    const bytes = await readFile(at(name));
+    await writeFile(at(`half-${name}`), bytes.subarray(0, Math.floor(bytes.length / 2)));
+    const why = await page.run(async (name) => {
+      const media = await load(name);
+      return media.export().then(() => null, (error) => error.reason).finally(() => media.close());
+    }, `half-${name}`);
+    assert.equal(why, 'incomplete', name);
+  }
+});
+
+test('a film that breaks off is not taken for a whole one because a subtitle goes on behind that', async () => {
+  await writeFile(at('words.srt'), '1\n00:00:00,600 --> 00:00:01,920\nwords\n');
+  await ffmpeg('-i', at('closed264-silent.mp4'), '-i', at('words.srt'), '-map', '0:v', '-map', '1', '-c:v', 'copy', '-c:s', 'srt', at('words.mkv'));
+  const { stdout } = await run('ffprobe', ['-v', 'error', '-select_streams', 'v', '-show_entries', 'packet=pts_time,pos', '-of', 'csv=p=0', at('words.mkv')]);
+  const end = Number(stdout.split('\n').find((line) => line.startsWith('0.96')).split(',')[1]); // two of the four stretches between key pictures lie before this
+  const whole = await readFile(at('words.mkv'));
+  // The same where nothing says how many bytes there were, as when it was never written to its end. And with nothing in the rest of them, as when a download only made room.
+  const unsaid = Buffer.from(whole);
+  unsaid.set([1, 255, 255, 255, 255, 255, 255, 255], whole.indexOf('18538067', 0, 'hex') + 4);
+  const films = { whole, said: whole.subarray(0, end), unsaid: unsaid.subarray(0, end), empty: Buffer.from(whole).fill(0, end) };
+  for (const [name, film] of Object.entries(films)) await writeFile(at(`words-${name}.mkv`), film);
+  const copied = await page.run(async (names) => {
+    const all = {};
+    for (const name of names) {
+      const media = await load(`words-${name}.mkv`);
+      all[name] = await media.export().then((made) => made.copied, (error) => error.reason).finally(() => media.close());
+    }
+    return all;
+  }, Object.keys(films));
+  assert.deepEqual(copied, { whole: true, said: 'incomplete', unsaid: false, empty: false });
+});
+
 test('smart-cut audio leaks zero deleted sound across a cut boundary', async () => {
   // Keep [0, 480ms] (silent) and [1440ms, 1920ms] (silent), cut out [480ms, 1440ms] (loud 1.5 kHz tone).
   await ffmpeg('-f', 'lavfi', '-i', "aevalsrc='if(between(t,0.48,1.44),0.8*sin(2*PI*1500*t),0)':s=48000:d=1.92", at('middle-loud.wav'));

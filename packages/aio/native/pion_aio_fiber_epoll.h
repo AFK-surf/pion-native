@@ -135,9 +135,11 @@ static void epoll_ask(sched *s, int64_t wait) {
   int rests = ask_rests(s, wait, e->waits, e->asked, &now);
   if (rests && (atomic_load_explicit(&s->posted, memory_order_relaxed) || atomic_load_explicit(&s->told, memory_order_relaxed))) sched_heard(s);
   if (!rests) {
-    if (wait) atomic_store_explicit(&s->asleep, 1, memory_order_relaxed);
-    n = epoll_wait_ns(e->fd, ev, wait);
-    if (wait) atomic_store_explicit(&s->asleep, 0, memory_order_relaxed);
+    if (wait) {
+      falls_asleep(s);
+      n = epoll_wait_ns(e->fd, ev, wait);
+      wakes_up(s);
+    } else n = epoll_wait_ns(e->fd, ev, 0);
     s->enters++;
     s->owed = 2 * TURN;
   }

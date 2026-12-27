@@ -1,11 +1,12 @@
 ///| Tasks that are no threads (`Backend::Fibers`): what holds for threads by itself and has to hold here too. With an
 ///| argument it does something wrong on purpose: `deep`, `wide`, `panic`, `stall`. `run.sh` looks at how that ends, and at what
 ///| PION_AIO_TASKS does to a program that leaves the choice to the library: `auto`. `profile.sh` looks at what
-///| `pionc run --profile` tells of `profile`.
+///| `pionc run --profile` tells of `profile`. `print.py` asks `serve` what each task waits for while clients come and go.
 ///| PION_AIO_REQUIRE_URING=1 and PION_AIO_REQUIRE_EPOLL=1 say what the tasks have to wait with, where that is known, and
 ///| PION_AIO_REQUIRE_GCC=11 which GCC has to have compiled the C part.
 
 import "aio"
+import "os"
 
 extern "C" fn foreign_count() -> Int
 extern "C" fn foreign_thread() -> Int64
@@ -759,6 +760,7 @@ fn all(io : aio::Io, world : World, cores : Int) -> Unit {
     parts.push(("frames", fn() { frames(io) }))
   }
   if cores == 1 {
+    parts.push(("what tasks wait for", fn() { places(io) }))
     parts.push(("thread-local values", fn() { locals(io, world) }))
   } else {
     parts.push(("one core inside several", fn() { nested(io, world) }))
@@ -861,6 +863,10 @@ pub fn main(world : World) -> Int {
     io_println(world, "fibers: C compiled by GCC " + by)
   }
   let what = env_get(world, "PION_AIO_FIBERS_DO").unwrap_or("")
+  if what == "serve" {
+    serve(world)
+    return 0
+  }
   if what == "auto" {
     auto(world)
     return 0

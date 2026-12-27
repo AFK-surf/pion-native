@@ -39,6 +39,8 @@ extern "C" fn pion_aio_path(io : Int64, op : Int, a : Ptr, a_len : Int, b : Ptr,
 extern "C" fn pion_aio_stat(io : Int64, file : Int64, out : Ptr) -> Int
 extern "C" fn pion_aio_list_dir(io : Int64, path : Ptr, len : Int, out : Ptr) -> Ptr
 extern "C" fn pion_aio_free(p : Ptr) -> Unit
+extern "C" fn pion_aio_tasks(len : Ptr) -> Ptr
+extern "C" fn pion_aio_print_tasks_on(signal : Int) -> Int
 extern "C" fn pion_aio_lookup(io : Int64, host : Ptr, host_len : Int, port : Int, names : Int, out : Ptr, max : Int) -> Int
 extern "C" fn pion_aio_addr_text(addr : Ptr, out : Ptr, cap : Int) -> Int
 extern "C" fn pion_aio_addr(io : Int64, handle : Int64, peer : Int, out : Ptr) -> Int
@@ -302,6 +304,36 @@ pub fn Io::info(self : Io) -> Info {
     _ => Auto
   }
   Info::{ backend: backend, reason: text.slice(0, n).to_string() }
+}
+
+/// What the tasks of all `Io`s in this process are waiting for. For `Fibers`, tasks with the same call stack
+/// appear together. The report shows up to 100 groups and counts the rest. For tasks that have their own
+/// threads it gives a count. A debugger can show their stacks.
+///
+/// This occupies the caller's thread while other threads keep running. A task that moves during the read
+/// may appear as running or be left out.
+pub fn Io::tasks(self : Io) -> String {
+  let _ = self.h
+  let said = Bytes::new(4)
+  let p = unsafe { pion_aio_tasks(bytes_data_ptr(said)) }
+  let size = said.read_i32_le(0)
+  if size <= 0 { return "aio: the tasks cannot be listed: there is no memory for it, or no implementation for this system\n" }
+  let out = StringBuilder::with_capacity(size)
+  out.write_bytes(unsafe { bytes_from_ptr(p, size) })
+  unsafe { pion_aio_free(p) }
+  out.to_string()
+}
+
+/// Ask a separate thread to print the report of `tasks` to standard error on this signal. For example,
+/// register `os::sigusr1()` at startup, then use `kill -USR1` with the process ID even if a task has stopped
+/// yielding. Several signals may produce one report. A child of `fork` must register again.
+///
+/// Errors: `Os(16)` if the program already handles or ignores the signal. Its disposition stays unchanged.
+/// `Invalid` for an invalid signal number, `SIGKILL`, `SIGSTOP` or a fault signal such as `SIGSEGV` or `SIGABRT`.
+/// `Unsupported` on Windows. `Os` with the system error number if a thread, memory or a descriptor is unavailable.
+pub fn Io::print_tasks_on(self : Io, signal : Int) -> Result[Unit, IoError] {
+  let _ = self.h
+  nothing(unsafe { pion_aio_print_tasks_on(signal) })
 }
 
 /// Cancels every task, closes every handle and waits for the tasks, also until what only they held is closed: a port that one

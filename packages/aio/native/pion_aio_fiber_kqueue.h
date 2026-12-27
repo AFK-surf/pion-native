@@ -70,10 +70,10 @@ static void ring_ask(sched *s, int64_t wait) {
   int rests = r->nchanges + 2 <= MOST_CHANGES && ask_rests(s, wait, r->waits, r->asked, &now);
   if (rests && (atomic_load_explicit(&s->posted, memory_order_relaxed) || atomic_load_explicit(&s->told, memory_order_relaxed))) sched_heard(s);
   if (!rests) {
-    if (wait) atomic_store_explicit(&s->asleep, 1, memory_order_relaxed);
+    if (wait) falls_asleep(s);
     n = kq_ask(r->fd, r->changes, r->nchanges, ev, TURN, wait);
     e = n < 0 ? errno : 0;
-    if (wait) atomic_store_explicit(&s->asleep, 0, memory_order_relaxed);
+    if (wait) wakes_up(s);
     s->enters++;
     s->owed = 2 * TURN;
     r->asked = n == TURN ? 0 : now; /* 0, and the next look asks: there may be more, or nobody has read the clock */

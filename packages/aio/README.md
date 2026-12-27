@@ -249,6 +249,53 @@ pub fn count_up(io : aio::Io, names : Channel[String], total : aio::Lock[Int64])
 A `Channel` is Pion's own, and others may use its `recv` and `send` at the same time. `Lock` is this library's: it holds the value it guards, `f` gets that and returns the new
 one, together with what `io.lock` is to return.
 
+## What the tasks wait for
+
+When a program stops making progress, `io.tasks()` tells you what each task is waiting for. It returns a string.
+For example, a server can include it in a diagnostic report, or you can print it once.
+
+```pion
+io_print(world, io.tasks())
+```
+
+Here two workers wait for work on a channel. The third task went to sleep holding a lock.
+
+```text
+3 tasks wait, 0 run
+
+    2  aio::Io::take[Int]
+       demo::worker +0x5e
+       demo::run, closure 1.2 +0x14
+
+    1  aio::Io::sleep
+       a closure +0x1e
+       aio::Io::lock[Int, Unit] +0xa9
+       demo::keeps_the_lock +0x37
+       demo::run, closure 1.4 +0x14
+```
+
+Read each group from the top down. The number counts tasks with the same call stack. Next to it is what they wait
+for, then the functions that called it. `+0x5e` is a byte offset in the function. A closure is numbered within the
+function that made it. There are no line numbers or elapsed times. A program built with `--strip` has addresses
+in place of names. Keep a copy with the names to look them up.
+
+To ask from outside a program on Linux or macOS, import `os` and add this once at startup.
+
+```pion
+io.print_tasks_on(os::sigusr1())?
+```
+
+Send `kill -USR1` followed by the process ID. A separate thread writes the same report to standard error, even
+when one task keeps all others from running. Several requests can produce one report. If the signal already has
+a handler or is ignored, the call returns `Os(16)` and leaves it alone. A child of `fork` must register again.
+On Windows use `io.tasks()` or a debugger. Windows has no `SIGUSR1`.
+
+The report covers all `Io`s in the process. It shows call stacks for `Fibers`. Tasks with a thread each are counted
+separately, since a debugger already shows their stacks. A thread waiting outside a task appears separately too.
+At most 100 groups are shown, with counts of the remaining groups and tasks. The other threads keep running.
+A task that moves during the read may be marked as running or left out. `...` means the stack could only be read
+in part. Calling `io.tasks()` occupies the caller's thread while it makes the report.
+
 ## Batch
 
 Many operations under way in one thread. The batch owns the buffers: handing one over ends your value, and the event

@@ -1,0 +1,61 @@
+/// Two tasks wait for the same thing here. The third waits for its time to come.
+fn waits_for_work(io : aio::Io, work : Channel[Int], ready : AtomicInt) -> Unit {
+  let _ = ready.fetch_add(1)
+  let _ = io.take(work)
+}
+
+/// With one core, each has come to rest by the time the caller gets its turn again.
+fn places(io : aio::Io) -> Unit {
+  let work : Channel[Int] = Channel::new(1)
+  let ready = AtomicInt::new(0)
+  io.group(fn(g) {
+    for _ in 0..<2 {
+      must(io.start(g, fn() { waits_for_work(io, work, ready) }), "worker")
+    }
+    must(
+      io.start(g, fn() {
+        let _ = ready.fetch_add(1)
+        let _ = io.sleep(60000L)
+      }),
+      "timer",
+    )
+    while ready.load() != 3 {
+      must(io.sleep(0L), "let them begin")
+    }
+    let text = io.tasks()
+    expect(text.starts_with("3 tasks wait, 0 run\n"), text)
+    expect(text.contains("    2  aio::Io::take[Int]\n       aio_e2e_fibers::waits_for_work +0x"), text)
+    expect(text.contains("    1  aio::Io::sleep\n"), text)
+    expect(text.contains("aio_e2e_fibers::places, closure"), text)
+    io.cancel_group(g)
+  })
+  expect(io.tasks() == "0 tasks wait, 0 run\n", "all gone")
+}
+
+/// Each connection of `print.py` asks once, the same request each time.
+fn answer(io : aio::Io, c : aio::Conn) -> Unit {
+  let b = Bytes::new("GET / HTTP/1.0\r\n\r\n".length())
+  let mut n = 0
+  while n < b.length() {
+    let got = must(io.recv(c, b, from=n), "request")
+    expect(got > 0, "the whole request")
+    n = n + got
+  }
+  must(io.send(c, "HTTP/1.0 200 OK\r\nContent-Length: 1\r\n\r\nx".to_bytes()), "answer")
+  io.close(c)
+}
+
+fn serve(world : World) -> Unit {
+  let io = open(world, cores=2)
+  let l = must(io.listen("127.0.0.1", 0), "listen")
+  must(io.print_tasks_on(os::sigusr1()), "print tasks")
+  io_println(world, must(io.port(l), "port").to_string())
+  io.group(fn(g) {
+    for _ in 0..<2000 {
+      let c = must(io.accept(l), "accept")
+      must(io.start(g, fn() { answer(io, c) }), "handle a connection")
+    }
+  })
+  io.close_listener(l)
+  must(io.shutdown(), "shutdown")
+}

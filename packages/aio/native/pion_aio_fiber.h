@@ -129,7 +129,7 @@ struct fiber {
   int32_t more;   /* so many times it may wait for something else and need not stand in the long line again */
   /* `pion_aio_move.h` */
   uint32_t as;    /* whose its counts are: the `tid` of its stack, 0: the thread's */
-  uint32_t nth;   /* the last round of its thread's in which it ran */
+  uint32_t nth;   /* the last round of its thread's in which it ran, and by the number in there which thread that was, see `NUMBERS` */
   int32_t stays;  /* so many reasons not to move */
   stack *stack;   /* NULL: it has not begun, or it is a thread's own */
   uint64_t fp;    /* the floating-point controls of whoever started it, on whichever thread it runs */
@@ -203,7 +203,6 @@ struct sched {
   _Atomic int32_t posting;      /* threads that still use this one's `wake_fd` for that */
   _Atomic int32_t told;         /* another thread canceled something here */
   _Atomic int32_t busy;         /* tasks that have begun here, or are about to, and are not over */
-  _Atomic int32_t asleep;       /* in the ring */
   _Atomic int32_t rests;        /* it has nothing to do, and takes what it is given at once, see `sched_rests` */
   _Atomic int32_t find;         /* `stall_watch`: somebody keeps what another thread could do */
   _Atomic int64_t beat;
@@ -248,7 +247,7 @@ struct sched {
   int32_t odd;                  /* see `sched_next` */
   int16_t lock_pass, lock_vain; /* how many waits to let pass before looking on; how many next time */
   int32_t talks;                /* one of its tasks waited for another one, or woke one: see `sched_talks` */
-  int64_t switches, enters;
+  int64_t switches, enters;     /* and from `NUMBER_AT` on in `enters`: its number */
   int64_t since;                /* while that is measured: when the running task woke somebody, see `pace_of` */
   int32_t calls;
   int32_t slow;                 /* turns took long here of late, on average, see `are_slow` */
@@ -263,7 +262,7 @@ struct sched {
     int64_t since, busy, from;  /* when it began to measure, its own time then, its `switches` then */
     int64_t until;
     int32_t tasks, idle;        /* so many ran since then; so often there was nothing to do */
-    uint32_t nth;
+    uint32_t nth;               /* so many rounds, times `NUMBERS`, and its number */
     int32_t give, hired;        /* so many are still to go to `to`, before `until` */
     int32_t uneven;             /* by the last measure it should have given some away */
     const seat *to;
@@ -277,6 +276,10 @@ struct sched {
 #ifdef __linux__
   epoll_set set;                /* RINGLESS */
 #endif
+  /* Behind all that a switch touches. */
+  _Atomic uintptr_t asleep;     /* it waits for the kernel, and from here on up its stack lies still. 0: it does not, see `falls_asleep` */
+  task **runs;                  /* where the thread keeps which task it runs (`t_task`), for `pion_aio_tasks.h` */
+  uint32_t number;              /* see `number_new` */
 };
 #define PARTIES ((UINT64_C(1) << 62) - 2)
 static _Atomic uint64_t g_parties = PARTIES; /* the bits that no thread has */
@@ -582,6 +585,7 @@ static inline __attribute__((always_inline)) void sched_talks(sched *s) {
 static int may_loose(const fiber *f) { return f->roams == 2 && f->as && f->of && !f->stays && !f->g; }
 /* With several cores, just before `to` goes on in place of `me`. */
 static inline __attribute__((always_inline)) void fiber_leaves(sched *s, fiber *me, fiber *to, int over) {
+  atomic_signal_fence(memory_order_seq_cst); /* `cur` and `switches` come before `nth`: see `look_judge` */
   if (to->nth != s->lap.nth && to != &s->idler) { to->nth = s->lap.nth; s->lap.tasks++; }
   counts_of(s, to);
   fp_of(s, to);
@@ -606,6 +610,16 @@ static void same_turn(sched *s) {
   s->turns_at--;
   s->share_at--;
 }
+#ifdef PION_AIO_TESTING
+static void (*_Atomic g_on_switch)(void);
+void pion_aio_test_on_switch(void (*f)(void)) { atomic_store(&g_on_switch, f); }
+static void in_switch(void) {
+  void (*f)(void) = atomic_load(&g_on_switch);
+  if (f) f();
+}
+#else
+#define in_switch() ((void)0)
+#endif
 /* `over`: the task is, and its stack is free for another one that begins. */
 PLAINLY void fiber_go(sched *s, fiber *to, int over, const int cores) {
   fiber *me = s->cur;
@@ -615,6 +629,7 @@ PLAINLY void fiber_go(sched *s, fiber *to, int over, const int cores) {
   s->cur = to;
   s->switches++;
   atomic_store_explicit(&s->beat, s->switches, memory_order_relaxed);
+  in_switch();
 #if defined(__SANITIZE_ADDRESS__)
   void **kept = over ? NULL : &me->shadow; /* NULL: what the sanitizer has for this stack goes too */
   if (over) me->shadow = NULL;
@@ -633,6 +648,16 @@ PLAINLY void fiber_go(sched *s, fiber *to, int over, const int cores) {
   fiber_jump(over ? &me->stack->at : &me->at, &to->at);
   fiber_landed();
 }
+/* From where the functions around this one are found: where the address lies to which it returns, or, where each has a frame, this one's.
+ * See `pion_aio_tasks.h`. */
+#if defined(__x86_64__) && !defined(__APPLE__)
+#define GOES_UP_FROM() ((uintptr_t)__builtin_dwarf_cfa() - 8)
+#else
+#define GOES_UP_FROM() ((uintptr_t)__builtin_frame_address(0))
+#endif
+/* Around the call in which a thread waits. It counts `enters` right behind that, and only then goes on. */
+#define falls_asleep(s) atomic_store_explicit(&(s)->asleep, GOES_UP_FROM(), memory_order_relaxed)
+#define wakes_up(s) (atomic_store_explicit(&(s)->asleep, 0, memory_order_relaxed), atomic_signal_fence(memory_order_seq_cst))
 static void ring_ask(sched *s, int64_t wait);
 static void stacks_tidy(sched *s);
 static void stacks_lack(void), stacks_share(sched *s);
@@ -1076,7 +1101,7 @@ int32_t pion_aio_test_asks(int32_t *shown) {
 #else
   *shown = 0;
 #endif
-  return (int32_t)t_sched->enters;
+  return (int32_t)t_sched->enters; /* without its number */
 }
 /* How many since it was asked last. From now on a write sleeps for `slow` ms, or below 0 it is busy for 2, and that is all it
  * does: a real one may wait for the disk besides, however small, while others have theirs written there. Whether it waited is
@@ -1093,9 +1118,6 @@ int32_t pion_aio_test_at_once(int32_t slow, int32_t waited) {
 #define WAITS_FIRST() ((void)0)
 #define SLOW_WRITE(kind) 0
 #define WAITED(is) (is)
-#endif
-#ifndef OWN_ERRNO
-#define OWN_ERRNO errno
 #endif
 #include "pion_aio_fiber_timers.h"
 #ifndef _WIN32
@@ -1534,23 +1556,19 @@ static void watch_call_begin(void) {
 /* With `g_watch_lock`, by whoever has something for it to look at. 0: the system has no thread for that. */
 static int watch_begin(void) {
   static pthread_once_t once = PTHREAD_ONCE_INIT;
+  if (g_watching) return 1;
+  pthread_once(&once, watch_call_begin);
+#ifdef _WIN32
   pthread_t th;
   pthread_attr_t a;
-  if (g_watching) return 1;
   if (pthread_attr_init(&a)) return 0;
-  pthread_once(&once, watch_call_begin);
   pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
   pthread_attr_setstacksize(&a, 128 << 10);
-#ifndef _WIN32
-  sigset_t all, had;
-  sigfillset(&all);
-  pthread_sigmask(SIG_SETMASK, &all, &had); /* the program's signals are for its own threads */
-#endif
   g_watching = !pthread_create(&th, &a, stall_watch, NULL);
-#ifndef _WIN32
-  pthread_sigmask(SIG_SETMASK, &had, NULL);
-#endif
   pthread_attr_destroy(&a);
+#else
+  g_watching = !thread_begin(stall_watch, NULL, 128 << 10);
+#endif
   return g_watching;
 }
 
@@ -2192,6 +2210,48 @@ static void fiber_start(fiber *f, void *run, void *closure, int waits) {
   fiber_ready(f);
   if (++s->nahead >= AHEAD) fiber_turn_amid();
 }
+/* With `g_watch_lock`: a number that no other thread has, nor had until so many others came. 0: all of them have one. By that a copy of what
+ * threads and tasks keep is told from one of another thread that came to be at the same place (`look_judge`). */
+#define NUMBERS 4096
+#define NUMBER_AT 51
+static uint32_t number_new(void) {
+  static uint32_t last;
+  uint64_t had[NUMBERS / 64] = {1};
+  for (const sched *s = g_watched; s; s = s->next) had[s->number / 64] |= UINT64_C(1) << s->number % 64;
+  for (int n = NUMBERS; n; n--) {
+    last = (last + 1) % NUMBERS;
+    if (!(had[last / 64] >> last % 64 & 1)) return last;
+  }
+  return 0;
+}
+#ifdef PION_AIO_TESTING
+/* As many threads as there are numbers for: each gets another one, the next none, and once one has gone its number is there again. 0, or what
+ * was wrong. */
+int32_t pion_aio_test_numbers(void) {
+  sched *all = calloc(NUMBERS, sizeof *all), *was;
+  uint8_t had[NUMBERS] = {1};
+  int32_t wrong = 0, n = 0;
+  if (!all) return -1;
+  pthread_mutex_lock(&g_watch_lock);
+  was = g_watched;
+  for (const sched *s = was; s; s = s->next) n += !had[s->number], had[s->number] = 1;
+  for (int32_t i = 0; n < NUMBERS - 1; i++, n++) {
+    all[i].number = number_new();
+    if (had[all[i].number]) wrong = 1;
+    had[all[i].number] = 1;
+    all[i].next = g_watched;
+    g_watched = &all[i];
+  }
+  if (number_new()) wrong |= 2;
+  uint32_t gone = g_watched->number;
+  g_watched->number = 0;
+  if (number_new() != gone) wrong |= 4;
+  g_watched = was;
+  pthread_mutex_unlock(&g_watch_lock);
+  free(all);
+  return wrong;
+}
+#endif
 static int32_t sched_enter(int no_ring) {
   sched *s = t_sched;
   if (!s) {
@@ -2220,11 +2280,14 @@ static int32_t sched_enter(int no_ring) {
     s->held_at = -1;
     pthread_mutex_init(&s->mu, NULL);
     atomic_store(&s->first.on, s);
+    s->runs = &t_task;
 #if defined(__SANITIZE_THREAD__)
     s->first.shadow = __tsan_get_current_fiber();
 #endif
     pthread_mutex_lock(&g_watch_lock);
     watch_begin(); /* else nobody says who holds up the others */
+    s->number = s->lap.nth = number_new();
+    s->enters |= (int64_t)s->number << NUMBER_AT;
     s->next = g_watched;
     g_watched = s;
     pthread_mutex_unlock(&g_watch_lock);
@@ -2237,7 +2300,7 @@ static void sched_exit(void) {
   sched *s = t_sched;
   if (--s->groups) return;
 #ifdef FIBER_STATS
-  fprintf(stderr, "aio fibers: %lld switches, %lld enters\n", (long long)s->switches, (long long)s->enters);
+  fprintf(stderr, "aio fibers: %lld switches, %lld enters\n", (long long)s->switches, (long long)(s->enters & ((INT64_C(1) << NUMBER_AT) - 1)));
 #endif
   pthread_mutex_lock(&g_watch_lock);
   for (sched **at = &g_watched; *at; at = &(*at)->next)

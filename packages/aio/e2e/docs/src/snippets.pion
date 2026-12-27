@@ -1,6 +1,7 @@
 // What README.md and README.zh.md show and no example has. It only has to compile.
 
 import "aio"
+import "os"
 
 pub fn choose(world : World) -> Result[Array[aio::Io], aio::IoError] {
   let chosen = aio::Io::open(world)? // the library chooses
@@ -71,5 +72,12 @@ pub fn count_up(io : aio::Io, names : Channel[String], total : aio::Lock[Int64])
     let size = io.stat_file(name)?.size
     io.lock(total, fn(t) { (t + size, ()) })?
   }
+  Ok(())
+}
+
+/// Ask once here and, from now on, from outside the program too.
+pub fn show_tasks(world : World, io : aio::Io) -> Result[Unit, aio::IoError] {
+  io_print(world, io.tasks())
+  io.print_tasks_on(os::sigusr1())?
   Ok(())
 }

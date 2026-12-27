@@ -7,6 +7,7 @@
 #include "pion_aio.h"
 #include <errno.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,7 +40,13 @@
 #include "pion_aio_sanitize.h"
 #ifdef __APPLE__
 #include <TargetConditionals.h>
+#if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
+#include <mach/mach.h>
+#endif
 #include "pion_aio_mac.h" /* the last one: it changes the error numbers */
+#endif
+#ifndef OWN_ERRNO
+#define OWN_ERRNO errno
 #endif
 
 #define CANCELED PION_AIO_E_CANCELED
@@ -1807,20 +1814,23 @@ static int pool_grow(io_t *io) {
 }
 #else
 static void *pool_thread(void *io) { pool_run(io); return NULL; }
-static int pool_grow(io_t *io) {
+/* A thread that nobody waits for, and that gets none of the program's signals: these are for its own threads. `stack`: 0 is what the
+ * system gives. 0, or an errno. */
+static int thread_begin(void *(*run)(void *), void *with, size_t stack) {
   pthread_t t;
   pthread_attr_t a;
   sigset_t all, old;
   sigfillset(&all);
   pthread_attr_init(&a);
   pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
+  if (stack) pthread_attr_setstacksize(&a, stack);
   pthread_sigmask(SIG_SETMASK, &all, &old);
   int err;
 #ifdef PION_AIO_TESTING
-  if (atomic_exchange(&g_no_thread, 0)) err = NO_THREAD;
+  if (run == pool_thread && atomic_exchange(&g_no_thread, 0)) err = NO_THREAD;
   else
 #endif
-    err = pthread_create(&t, &a, pool_thread, io);
+    err = pthread_create(&t, &a, run, with);
   pthread_sigmask(SIG_SETMASK, &old, NULL);
   pthread_attr_destroy(&a);
 #ifdef __APPLE__
@@ -1828,6 +1838,7 @@ static int pool_grow(io_t *io) {
 #endif
   return err;
 }
+static int pool_grow(io_t *io) { return thread_begin(pool_thread, io, 0); }
 #endif
 /* 0, or an errno: then nobody does it. */
 static int32_t pool_add(io_t *io, op *o) {
@@ -2840,6 +2851,7 @@ void pion_aio_test_post_gap(int32_t us) { atomic_store(&g_post_gap, us); }
 static int slots_find(void) { return 0; }
 #endif
 #include "pion_aio_send.h"
+#include "pion_aio_tasks.h"
 #ifndef _WIN32
 #include "pion_aio_fork.h"
 #endif
@@ -3429,6 +3441,10 @@ static __attribute__((noinline)) void waits_over(task *t) {
   }
 }
 /* With its pin. `holds`: its closure is still there, and whoever runs it says when it is gone. */
+#ifdef PION_AIO_TESTING
+static void (*_Atomic g_on_over)(void); /* a task of `Fibers` has let go of its fiber, and is not over yet */
+void pion_aio_test_on_over(void (*f)(void)) { atomic_store(&g_on_over, f); }
+#endif
 static void task_over(task *t, int holds) {
   io_t *io = t->io;
   slot *s = slot_at(t->self);
@@ -3450,6 +3466,10 @@ static void task_over(task *t, int holds) {
   if (t->prev) t->prev->next = t->next;
   else t->in->tasks = t->next;
   if (t->next) t->next->prev = t->prev;
+#ifdef PION_AIO_TESTING
+  void (*f)(void) = atomic_load(&g_on_over);
+  if (f) f();
+#endif
   t->over = 1;
   if (t->waits) waits_over(t);
   mu_unlock(&io->lock);

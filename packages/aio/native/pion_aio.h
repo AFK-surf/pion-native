@@ -84,6 +84,10 @@ int32_t pion_aio_stat(int64_t io, int64_t file, void *out);
 /* For each name the kind, its length in 4 bytes and the name. `out` gets the length of all or an error. */
 void *pion_aio_list_dir(int64_t io, const void *path, int32_t len, void *out);
 void pion_aio_free(void *p);
+/* What every task of the program waits for, as text; its length goes to `len`. See `pion_aio_tasks.h`. */
+void *pion_aio_tasks(void *len);
+/* From now on each of these signals writes that to stderr. */
+int32_t pion_aio_print_tasks_on(int32_t signal);
 /* An address is 4 numbers of 8 bytes, see `pion_aio_udp.h`. */
 int32_t pion_aio_lookup(int64_t io, const void *host, int32_t host_len, int32_t port, int32_t names, void *out, int32_t max);
 int32_t pion_aio_addr_text(const void *addr, void *out, int32_t cap);

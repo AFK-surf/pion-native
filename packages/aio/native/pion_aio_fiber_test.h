@@ -2813,6 +2813,44 @@ static void test_fiber_ended(void) {
   }
 }
 
+/* At one connection a task waits for a byte and another one for room. Each hears of what it waits for, whoever of them began and
+ * whatever comes first, also when the one that began gives up: Windows tells only that one of anything. */
+static _Atomic int32_t g_waiting;
+static void counts_waiting(int32_t at) { if (at == 12) atomic_fetch_add(&g_waiting, 1); }
+static void test_fiber_both_ways(int64_t io) {
+  enum { A_BYTE, ROOM, GIVES_UP, YET = 99 };
+  static char some[1 << 16];
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  pion_aio_test_gap(counts_waiting);
+  for (int began = A_BYTE; began <= ROOM; began++) for (int first = A_BYTE; first <= GIVES_UP; first++) {
+    int raw;
+    int64_t c = pair(io, l, &raw);
+    fjob j[] = {{.f = waits_bytes, .io = io, .a = c, .got = YET}, {.f = waits_room, .io = io, .a = c, .got = YET}};
+    no_wait(raw);
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < 2; i++) {
+      int32_t before = atomic_load(&g_waiting);
+      fgo(&j[began ^ i]);
+      while (atomic_load(&g_waiting) == before) IS(pion_aio_sleep(io, 1), 0);
+    }
+    if (first == GIVES_UP) {
+      pion_aio_task_cancel(j[began].id);
+      while (j[began].got == YET) IS(pion_aio_sleep(io, 1), 0);
+      IS(j[began].got, PION_AIO_E_CANCELED);
+    }
+    for (int i = first == GIVES_UP; i < 2; i++) {
+      int what = first == GIVES_UP ? !began : first ^ i;
+      if (what == A_BYTE) IS(put(raw, "x", 1), 1);
+      while (j[what].got == YET) if (what == A_BYTE || get(raw, some, sizeof some) < 0) IS(pion_aio_sleep(io, 1), 0);
+      IS(j[what].got, what == A_BYTE);
+    }
+    pion_aio_group_exit();
+    hang_up(raw);
+    pion_aio_close(io, c);
+  }
+  pion_aio_test_gap(NULL);
+  pion_aio_close(io, l);
+}
 #ifdef _WIN32
 /* AFD may answer only one question. All the readers have to see the end of a stream, and where the peer sends one
  * byte for each, they must all get theirs before it closes. More readers than fit behind one handle of AFD's. */
@@ -3749,9 +3787,20 @@ static int count_threads(void) {
 #ifdef _WIN32
   THREADENTRY32 e = {.dwSize = sizeof e};
   HANDLE all = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+  HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+  LONG(NTAPI *ask)(HANDLE, int, void *, ULONG, ULONG *) = (LONG(NTAPI *)(HANDLE, int, void *, ULONG, ULONG *))(void (*)(void))GetProcAddress(nt, "NtQueryInformationThread");
   int n = 0;
-  CHECK(all != INVALID_HANDLE_VALUE);
-  for (BOOL is = Thread32First(all, &e); is; is = Thread32Next(all, &e)) n += e.th32OwnerProcessID == GetCurrentProcessId();
+  CHECK(all != INVALID_HANDLE_VALUE && ask);
+  for (BOOL is = Thread32First(all, &e); is; is = Thread32Next(all, &e)) {
+    HANDLE t = e.th32OwnerProcessID == GetCurrentProcessId() ? OpenThread(THREAD_QUERY_INFORMATION, FALSE, e.th32ThreadID) : NULL;
+    HMODULE in = NULL;
+    void *from = NULL;
+    if (!t) continue;
+    ask(t, 9 /* where it began */, &from, sizeof from, NULL);
+    CloseHandle(t);
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, from, &in);
+    n += in != nt; /* those of the system's pool begin there, and come and go as it likes: two are there from the start, for 30 s or more */
+  }
   CHECK(CloseHandle(all));
   return n;
 #elif defined(__APPLE__)
@@ -3872,6 +3921,7 @@ static void test_fibers(void) {
   RUN(test_fiber_goes_along(io));
 #endif
   RUN(test_fiber_ended());
+  RUN(test_fiber_both_ways(io));
 #ifdef _WIN32
   RUN(test_fiber_takes_back(io));
   RUN(test_fiber_readers(io));

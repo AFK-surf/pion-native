@@ -24,9 +24,10 @@ struct asked {
     struct { HANDLE h; ULONG events; NTSTATUS status; } one;
   } what;
   fiber *f;            /* NULL: nobody waits for it any more */
-  asked *next, **list; /* among those of its socket, or among the spare ones. `list`: under the socket's lock */
+  asked *next;         /* among those of its socket, or among the spare ones */
   slot *of;
   HANDLE afd;
+  int32_t listed;      /* it is among those of its socket, whose lock this needs */
   int32_t flying;      /* the system has it */
 };
 struct asked_block {
@@ -67,22 +68,24 @@ static void asked_spare(ring *r, asked *q) {
   r->spare = q;
 }
 static void take_back(const asked *q) { CancelIoEx(q->afd, (OVERLAPPED *)(void *)(uintptr_t)&q->io); }
-/* For a socket that can be read, AFD may tell just one of all who asked, even at the end of the stream. Let the
- * others try too, each on its own thread, as for a close. Also when that one goes on early: its packet may already
- * be on the way. With the socket's lock. Take the whole list off once, so none of the packets wakes a later wait. */
-static void ask_again(asked **list, const asked *answered) {
-  for (asked *q = *list; q; q = q->next) {
-    q->list = NULL;
+/* Of all who asked about one socket AFD tells only the first, and that one also of what another one asked for: it hears of
+ * room, though it asked for something to read. Once it was told, or took its question back, the others hear nothing any
+ * more, whatever comes. So when one goes on, let all the others try too, each on its own thread, as for a close, and ask
+ * anew. Also when it goes on early: its packet may already be on the way. With the socket's lock. Take the whole list off
+ * once, so none of the packets wakes a later wait. */
+static void ask_again(slot *s, const asked *answered) {
+  for (asked *q = s->asks; q; q = q->next) {
+    q->listed = 0;
     if (q != answered) take_back(q);
   }
-  *list = NULL;
+  s->asks = NULL;
 }
 /* Its task goes on, for whatever reason. */
 static void asked_left(ring *r, asked *q) {
   slot *s = q->of;
   if (s) {
     mu_lock(&s->mu);
-    if (q->list) ask_again(q->list, q->flying ? NULL : q);
+    if (q->listed) ask_again(s, q->flying ? NULL : q);
     mu_unlock(&s->mu);
   } else if (q->flying) take_back(q);
   q->f = NULL;
@@ -93,8 +96,7 @@ static void asked_left(ring *r, asked *q) {
 static void asks_end(slot *s, int mute) {
   mu_lock(&s->mu);
   if (mute) s->mute = 1;
-  ask_again(&s->asks[0], NULL);
-  ask_again(&s->asks[1], NULL);
+  ask_again(s, NULL);
   mu_unlock(&s->mu);
 }
 static void fiber_got(fiber *f, int32_t res) {
@@ -283,9 +285,9 @@ static AWAY int32_t fiber_poll(int fd, short events, slot *of, int64_t deadline)
     e = g_win.ask(q->afd, NULL, NULL, q, &q->io, AFD_POLL, &q->what, sizeof q->what, &q->what, sizeof q->what);
   q->flying = e == STATUS_PENDING;
   if (of && q->flying) { /* a close either finds it there, or was before, and is seen below */
-    q->list = &of->asks[!!(events & POLLOUT)];
-    q->next = *q->list;
-    *q->list = q;
+    q->listed = 1;
+    q->next = of->asks;
+    of->asks = q;
   }
   if (of) mu_unlock(&of->mu);
   if (!q->flying) { /* it is so already, or cannot be asked: no packet comes */

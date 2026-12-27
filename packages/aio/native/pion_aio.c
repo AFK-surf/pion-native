@@ -223,7 +223,7 @@ typedef struct {
   _Atomic int32_t bell;
 #if defined(_WIN32) && defined(FIBERS)
   _Alignas(64) mu mu;  /* of the next. A leaf */
-  struct asked *asks[2]; /* about this socket: for something to read, or room to write */
+  struct asked *asks;  /* about this socket: `ask_again` */
   int32_t mute;        /* this side sends no more: nobody waits until it can */
 #endif
 } slot;

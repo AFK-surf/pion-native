@@ -11,7 +11,7 @@ With [Node.js](https://nodejs.org) 20 or later:
 
 ```sh
 mkdir cutter && cd cutter
-npm install https://github.com/AFK-surf/pion-native/releases/download/ffmpeg_web-v0.3.3/ffmpeg-web-0.3.3.tgz
+npm install https://github.com/AFK-surf/pion-native/releases/download/ffmpeg_web-v0.3.4/ffmpeg-web-0.3.4.tgz
 cp node_modules/ffmpeg-web/example/index.html .
 node node_modules/ffmpeg-web/serve.mjs .
 ```
@@ -56,7 +56,7 @@ The download is 3.0 MB, and nothing else is fetched. With it done, a script that
 picture about a second later, in Chrome on Linux and in Chrome and Safari on a Mac. Visitors of a page load 2.7 MB if its server compresses,
 8.5 MB if not.
 
-- **The package** comes from this repository's [releases](https://github.com/AFK-surf/pion-native/releases/tag/ffmpeg_web-v0.3.3), not from the npm registry. The `.zip` there
+- **The package** comes from this repository's [releases](https://github.com/AFK-surf/pion-native/releases/tag/ffmpeg_web-v0.3.4), not from the npm registry. The `.zip` there
   holds the same files, for pages without npm: `src/` and `dist/` have to stay next to each other, on the page's own origin.
 - **Where it runs**: browsers only allow what the engine needs on `https:` and on `localhost`, never in a file opened by a double
   click. No special headers are needed (no `COOP`, no `COEP`); a Content Security Policy needs `'wasm-unsafe-eval'` in `script-src`.
@@ -500,6 +500,6 @@ files in `dist/licenses/` are those of what emscripten adds.
 A page that ships `dist/` has to say that it uses FFmpeg under the LGPL, bring the text of that licence along, and say where
 the source is, so that anybody can build a changed FFmpeg and put it in the place of this one:
 
-- FFmpeg itself: <https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz>, also beside the package in its [release](https://github.com/AFK-surf/pion-native/releases/tag/ffmpeg_web-v0.3.3).
+- FFmpeg itself: <https://ffmpeg.org/releases/ffmpeg-8.1.4.tar.xz>, also beside the package in its [release](https://github.com/AFK-surf/pion-native/releases/tag/ffmpeg_web-v0.3.4).
 - What is changed in it: `patches/`, each with the files, the date, the reason and the exact version of FFmpeg.
-- The rest of what `ffmpeg-core.wasm` is made of, and how: `build.sh` and `native/` at the [tag of the release](https://github.com/AFK-surf/pion-native/tree/ffmpeg_web-v0.3.3/packages/ffmpeg/web).
+- The rest of what `ffmpeg-core.wasm` is made of, and how: `build.sh` and `native/` at the [tag of the release](https://github.com/AFK-surf/pion-native/tree/ffmpeg_web-v0.3.4/packages/ffmpeg/web).

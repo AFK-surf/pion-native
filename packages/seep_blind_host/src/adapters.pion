@@ -972,6 +972,14 @@ fn s3_parse_delete_ok(view : seep_s3::HttpResponseView) -> Result[Unit, StoreFai
 // 2. WebDavBlindStore (PROPFIND Depth:0 exists + atomic PUT+MOVE + streaming PUT/GET)
 // ---------------------------------------------------------------------------------------------
 
+let max_webdav_list_cache_keys : Int = 65536
+
+struct WebDavListCursor {
+  prefix : String
+  expected_cursor : String
+  keys : Array[String]
+}
+
 struct WebDavScanItem {
   sort_key : String
   path : String
@@ -1082,6 +1090,7 @@ pub struct WebDavBlindStore {
   pub hop : seep_runtime::HttpHop
   priv extra_headers : Array[(String, String)]
   priv known_dirs : Map[String, Bool]
+  priv mut list_cursor : Option[WebDavListCursor]
   priv mut prefer_precheck : Bool
   priv traffic : Mutex[BlindTrafficCounters]
   priv last_err : Mutex[LastFailure]
@@ -1109,6 +1118,7 @@ pub fn WebDavBlindStore::new(
     hop: hop,
     extra_headers: extra_headers,
     known_dirs: Map::new(),
+    list_cursor: None,
     prefer_precheck: true,
     traffic: Mutex::new(blind_traffic_new()),
     last_err: last_failure_new(),
@@ -1144,7 +1154,12 @@ pub fn WebDavBlindStore::last_http_status(self : WebDavBlindStore) -> Option[Int
   }
 }
 
+fn WebDavBlindStore::invalidate_list_cache(self : WebDavBlindStore) -> Unit {
+  self.list_cursor = None
+}
+
 pub fn WebDavBlindStore::close(self : WebDavBlindStore) -> Unit {
+  self.invalidate_list_cache()
   self.hop.close(self.world)
 }
 
@@ -1367,6 +1382,7 @@ fn WebDavBlindStore::put_stream_op(
   if content_length < 0L {
     return Err(local_failure(BlindHostError::InvalidConfig("negative content_length")))
   }
+  self.invalidate_list_cache()
   if self.ensure_parent_dirs(name) is Err(e) {
     return Err(e)
   }
@@ -1463,6 +1479,7 @@ fn WebDavBlindStore::verify_existing_len(
 }
 
 fn WebDavBlindStore::delete_raw(self : WebDavBlindStore, name : String) -> Result[Unit, StoreFailure] {
+  self.invalidate_list_cache()
   let req = match seep_webdav::delete_request(self.cfg, name) {
     Ok(r) => r
     Err(e) => return Err(local_failure(BlindHostError::WebDav(e)))
@@ -1483,8 +1500,35 @@ fn WebDavBlindStore::list_op(
   cursor : Option[String],
   limit : Int,
 ) -> Result[seep::BlindPage, StoreFailure] {
-  let all = self.list_all_under(prefix)?
-  Ok(slice_list_page(all, prefix, cursor, limit))
+  let keys = match cursor {
+    Some(c) =>
+    match self.list_cursor {
+      Some(saved) => {
+        self.list_cursor = None
+        if saved.prefix == prefix && saved.expected_cursor == c {
+          saved.keys
+        } else {
+          self.list_all_under(prefix)?
+        }
+      }
+      None => self.list_all_under(prefix)?
+    }
+    None => {
+      self.list_cursor = None
+      self.list_all_under(prefix)?
+    }
+  }
+  let page = slice_list_page(keys, prefix, cursor, limit)
+  match page.next {
+    Some(next_cursor) =>
+    if keys.length() <= max_webdav_list_cache_keys {
+      self.list_cursor = Some(
+        WebDavListCursor::{ prefix: prefix, expected_cursor: next_cursor, keys: keys },
+      )
+    }
+    None => self.list_cursor = None
+  }
+  Ok(page)
 }
 
 fn WebDavBlindStore::get_op(self : WebDavBlindStore, name : String) -> Result[Option[Bytes], StoreFailure] {
@@ -1507,6 +1551,7 @@ fn WebDavBlindStore::create_op(
   name : String,
   data : Bytes,
 ) -> Result[seep::BlindCreate, StoreFailure] {
+  self.invalidate_list_cache()
   let expected_len = data.length().to_int64()
   if seep::should_precheck_blind_create(name, data.length(), false, self.prefer_precheck) {
     if self.verify_existing_len(name, expected_len) is Ok(Some(existing)) {

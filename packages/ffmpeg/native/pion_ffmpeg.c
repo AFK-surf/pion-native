@@ -5408,7 +5408,11 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
             if ((r->pkt->flags & AV_PKT_FLAG_KEY) != 0) {
                 r->seek_fresh = 0;
                 r->seek_dropped = 0;
-                if (uses_videotoolbox(r) && par->codec_id == AV_CODEC_ID_H264 && !is_clean_break(par, r->pkt)) {
+                // A B-picture before the keyframe lacks its earlier reference. If it comes last, some MPEG-4
+                // decoders give the keyframe once more with the time of that B-picture (FFmpeg 6 and 7).
+                if (par->codec_id == AV_CODEC_ID_MPEG4) {
+                    r->seek_key_pts = r->pkt->pts;
+                } else if (uses_videotoolbox(r) && par->codec_id == AV_CODEC_ID_H264 && !is_clean_break(par, r->pkt)) {
                     r->seek_key_pts = r->pkt->pts;
                     if (r->vt_dirty) {
                         reopen_hw_video(r);

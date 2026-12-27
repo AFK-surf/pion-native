@@ -254,7 +254,8 @@ async function measureImpulseOnce(cfg, impulseAt, {
     offset += part.length;
   }
   if (peakVal < 0.25 || peakIdx < 0) return null;
-  return { priming: peakIdx - impulseAt, asc };
+  const priming = peakIdx - impulseAt;
+  return { priming, asc, short: chunks.length * AAC_FRAME_SAMPLES < PROBE_TOTAL_SAMPLES + priming };
 }
 
 async function calibrate({
@@ -298,7 +299,9 @@ async function calibrate({
       });
       if (early?.priming !== first.priming) lead = AAC_FRAME_SAMPLES;
     }
-    return { config: chosen, priming: first.priming, lead, asc: first.asc, sampleRate, channels, bitRate: snapped };
+    // Android's AAC encoder can keep the last packet even on flush. Give it two frames of silence to finish on.
+    const tail = first.short || second.short ? 2 * AAC_FRAME_SAMPLES : 0;
+    return { config: chosen, priming: first.priming, lead, tail, asc: first.asc, sampleRate, channels, bitRate: snapped };
   } catch {
     return null;
   }
@@ -358,7 +361,7 @@ export function resetSoundEncoderCache() {
  * Streams 48 kHz planar float32 audio (`[left]` or `[left, right]`) through one WebCodecs
  * `AudioEncoder` and invokes `onPacket({ bytes, ptsSamples, durSamples })` with raw AAC-LC packets
  * stamped strictly on the 48 kHz sample grid (`idx * 1024 - priming`). `lead` samples of silence go in
- * before the first of them, and what comes of these is left out.
+ * before the first of them and `tail` after the last. Neither changes the length of the sound.
  */
 export class SoundEncoder {
   enc = null;
@@ -377,6 +380,7 @@ export class SoundEncoder {
     config,
     priming,
     lead = 0,
+    tail = 0,
     sampleRate = SOUND_RATE,
     channels = 2,
     onPacket,
@@ -392,7 +396,7 @@ export class SoundEncoder {
       throw soundEncodeError(new Error(`unsupported priming delay: ${priming}`));
     }
     Object.assign(this, {
-      config, priming, lead, sampleRate, channels, onPacket, signal, queueCap,
+      config, priming, lead, tail, sampleRate, channels, onPacket, signal, queueCap,
       firstPacketTimeoutMs, stallTimeoutMs, flushTimeoutMs, AudioDataCtor,
     });
     this.failed = new Promise((_, reject) => {
@@ -558,7 +562,7 @@ export class SoundEncoder {
     } finally {
       ad?.close();
     }
-    this.fedSamples += n;
+    if (!this.flushing) this.fedSamples += n;
     this.armTimers();
   }
 
@@ -566,7 +570,11 @@ export class SoundEncoder {
   async flush() {
     this.check();
     if (this.fedSamples === 0) return;
-    this.flushing = true;
+    this.flushing = true; // even packets that arrive during encode() stop at the original sample count
+    if (this.tail) {
+      await this.encode([new Float32Array(this.tail)]);
+      this.check();
+    }
     this.clearTimers();
     let flushTimer = null;
     let onAbort = null;

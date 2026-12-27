@@ -6749,7 +6749,10 @@ static int copy_audio(job_t *j, AVPacket *p) {
     int64_t p_s = first_in_run ? raw_s : sa->next_in_s;
     if (!first_in_run && llabs(raw_s - sa->next_in_s) > tick_tol) {
         int64_t gap_s = raw_s - sa->next_in_s;
-        if (!smart_gap_ok(gap_s, sa->sample_rate)) {
+        // However long, a hole that ends before the cut says nothing of what is kept.
+        int before_cut = sa->need_head_splice && sa->n_post_pkts == 0 && raw_s <= sa->splice_in_start_s &&
+                         !sa->run_copied_any && sa->splice_in_start_s == sa->run_in_start_s;
+        if (!before_cut && !smart_gap_ok(gap_s, sa->sample_rate)) {
             return web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: mid-run timestamp jump too large for splice");
         }
         if (sa->tail_active) {
@@ -9495,7 +9498,10 @@ static int plan_sim_step(plan_sim_t *sim, const reader_t *r, const AVStream *in,
     }
     if (!first_in_run && llabs(raw_s - sim->next_in_s) > sim->tick_tol) {
         int64_t gap_s = raw_s - sim->next_in_s;
-        if (!smart_gap_ok(gap_s, sim->sr)) {
+        // However long, a hole that ends before the cut says nothing of what is kept.
+        int before_cut = sim->need_head_splice && sim->n_post_pkts == 0 && raw_s <= sim->splice_in_start_s &&
+                         !sim->run_copied_any && sim->splice_in_start_s == sim->run_in_start_s;
+        if (!before_cut && !smart_gap_ok(gap_s, sim->sr)) {
             return 0;
         }
         if (sim->tail_active) {

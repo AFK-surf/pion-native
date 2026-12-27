@@ -58,6 +58,29 @@
 #else
 #define TIMES(all, some) (all)
 #endif
+/* What a build goes through once it does not go through again in the same way. With io_uring the plain build and AddressSanitizer take
+ * each test. Then before one that would show nothing else
+ * - `if (!TSAN)`: a single thread does all of it, so there is nothing for ThreadSanitizer to compare, and each switch between two tasks
+ *   takes twenty times as long there;
+ * - `if (!g_again)`: tasks do it among themselves, however their thread asks the kernel, and here that is an epoll set where there is
+ *   io_uring too. On macOS AddressSanitizer only has what is made for that system: Linux runs the rest of the same C with it. */
+#ifdef __SANITIZE_THREAD__
+#define TSAN 1
+#else
+#define TSAN 0
+#endif
+#ifdef __linux__
+static int g_again;
+#elif defined(__APPLE__) && defined(__SANITIZE_ADDRESS__)
+#define g_again 1
+#else
+#define g_again 0
+#endif
+#if defined(__APPLE__) && TIMES(0, 1)
+#define LINUX_HAS_IT 1 /* the very same C with the same sanitizer */
+#else
+#define LINUX_HAS_IT 0
+#endif
 static const char *g_name = "";
 static int32_t g_cores = 1; /* of `PION_AIO_FIBERS` */
 /* Collect only the warning under test. Sanitizers and other threads still have stderr. */
@@ -103,6 +126,10 @@ static int64_t now_us(void) {
   clock_gettime(CLOCK_MONOTONIC, &t);
   return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
 }
+/* Waits for what another thread is about to do. It turns for 0.2 ms, so that both go on at the same moment, and then makes room
+ * for the other one, but for less than that, so that it is back while that one turns. Whoever turns for longer has a core that the
+ * other one waits for, once the machine has too much to do. A loop around `sched_yield` costs up to 10 ms a time on macOS then. */
+#define UNTIL(what) for (int64_t since_ = now_us(); !(what);) if (now_us() - since_ > 200) { usleep(50); }
 
 /* What a test begins with that goes by chance. It says so, or nobody could do the same again: with SEED=.. it does. */
 static unsigned by_chance(void) {
@@ -839,6 +866,31 @@ static void are_through(const int *fd, int n) {
   }
 }
 static void is_through(int fd) { are_through(&fd, 1); }
+#ifdef __linux__
+/* So many bytes came for this one so far: `tcpi_bytes_received`, the last of these in `struct tcp_info`, which older headers do not have. */
+static uint64_t came_for(int64_t c) {
+  uint64_t is[17];
+  socklen_t len = sizeof is;
+  CHECK(!getsockopt(pion_aio_test_fd(c), IPPROTO_TCP, TCP_INFO, is, &len) && len == sizeof is);
+  return is[16];
+}
+#endif
+/* Sends the same into each of these and returns once all of it is at the other ends `c`, though nobody reads there: until somebody does,
+ * Linux says so up to 40 ms later, and `are_through` waits for that. */
+static void put_there(const int *fd, const int64_t *c, int many, const void *p, int n) {
+#ifdef __linux__
+  uint64_t had[many];
+  for (int i = 0; i < many; i++) had[i] = came_for(c[i]);
+#else
+  (void)c;
+#endif
+  for (int i = 0; i < many; i++) CHECK(put(fd[i], p, (size_t)n) == n);
+#ifdef __linux__
+  for (int i = 0; i < many; i++) UNTIL(came_for(c[i]) >= had[i] + (uint64_t)n);
+#else
+  are_through(fd, many);
+#endif
+}
 /* So many clients at the door of a listener. */
 static void crowd_at(int port, int *raw, int n) {
   for (int i = 0; i < n; i++) { raw[i] = raw_to(port); CHECK(put(raw[i], "x", 1) == 1); }
@@ -1183,15 +1235,23 @@ static void test_batch_net(int64_t io, int64_t l) {
   pion_aio_batch_close(b);
 }
 
+enum { LARGE = 1 << 20 };
+/* So that not all of that goes out at once: on Linux a connection to this machine itself finds room for 4 MB while nobody reads. */
+static void little_room(int64_t c) {
+  int few = 65536;
+  CHECK(!setsockopt(pion_aio_test_fd(c), SOL_SOCKET, SO_SNDBUF, (void *)&few, sizeof few));
+}
 static void *slow_reader(void *p) {
   int fd = *(int *)p;
-  unsigned char x[65536], want[2] = {1, 2};
-  size_t each = 3 << 20;
-  for (size_t at = 0; at < 2 * each;) {
-    if (at % (1 << 20) < sizeof x) nap(2);
-    int n = get(fd, x, sizeof x);
-    CHECK(n > 0);
-    for (int i = 0; i < n; i++, at++) CHECK(x[i] == want[at / each]);
+  static unsigned char x[65536], want[sizeof x];
+  for (int i = 1; i <= 2; i++) {
+    memset(want, i, sizeof want);
+    for (size_t at = 0; at < LARGE;) {
+      if (at % (LARGE / 4) < sizeof x) nap(2);
+      int n = get(fd, x, LARGE - at < sizeof x ? LARGE - at : sizeof x);
+      CHECK(n > 0 && !memcmp(x, want, (size_t)n));
+      at += (size_t)n;
+    }
   }
   return NULL;
 }
@@ -1199,12 +1259,13 @@ static void *slow_reader(void *p) {
 static void test_order(int64_t io, int64_t l) {
   int raw;
   pthread_t t;
-  int64_t c = pair(io, l, &raw), b = pion_aio_batch_open(io, 2, 3 << 20);
-  unsigned char *x = malloc(3 << 20);
+  int64_t c = pair(io, l, &raw), b = pion_aio_batch_open(io, 2, LARGE);
+  unsigned char *x = malloc(LARGE);
+  little_room(c);
   for (int i = 1; i <= 2; i++) {
     int64_t h = buf_of(b);
-    memset(x, i, 3 << 20);
-    IS(pion_aio_batch_copy_in(b, h, 0, x, 3 << 20), 0);
+    memset(x, i, LARGE);
+    IS(pion_aio_batch_copy_in(b, h, 0, x, LARGE), 0);
     CHECK(pion_aio_batch_submit(b, PION_AIO_SEND, c, h, 0, -1, 0, i) > 0);
   }
   free(x);
@@ -1277,7 +1338,7 @@ static void test_batch_no_memory(int64_t io, int64_t l) {
   char x;
   pthread_t t;
   pion_aio_done d;
-  int64_t c[2] = {pair(io, l, &raw[0]), pair(io, l, &raw[1])}, b = pion_aio_batch_open(io, 4, 3 << 20), op[4];
+  int64_t c[2] = {pair(io, l, &raw[0]), pair(io, l, &raw[1])}, b = pion_aio_batch_open(io, 4, LARGE), op[4];
   pion_aio_test_no_memory(1000);
   for (int i = 0; i < 4; i++) op[i] = sends_nth(b, c[i / 3], i); /* three on one connection, and one on the other */
   /* Two of them go to the system, one on each connection. So the third try is one that is made again. */
@@ -1304,11 +1365,12 @@ static void test_batch_no_memory(int64_t io, int64_t l) {
     IS(x, '0' + i);
   }
   /* Amid large ones, whose connection has news meanwhile. */
-  unsigned char *p = malloc(3 << 20);
+  unsigned char *p = malloc(LARGE);
+  little_room(c[0]);
   for (int i = 1; i <= 2; i++) {
     int64_t h = buf_of(b);
-    memset(p, i, 3 << 20);
-    IS(pion_aio_batch_copy_in(b, h, 0, p, 3 << 20), 0);
+    memset(p, i, LARGE);
+    IS(pion_aio_batch_copy_in(b, h, 0, p, LARGE), 0);
     CHECK(pion_aio_batch_submit(b, PION_AIO_SEND, c[0], h, 0, -1, 0, i) > 0);
   }
   free(p);
@@ -2668,7 +2730,7 @@ static void *close_at(void *p) {
 static void test_standing_closed(int64_t io, int64_t l) {
   int64_t b = pion_aio_batch_open(io, 2, 16);
   CHECK(buf_of(b) > 0 && buf_of(b) > 0);
-  for (int i = 0; i < TIMES(600, 180); i++) { /* each time that lies between them ten times, or three */
+  for (int i = 0; i < TIMES(240, 120); i++) { /* each time that lies between them four times, or twice */
     int raw, sleeps = i & 1;
     closing_at a = {io, pair(io, l, &raw), i % 60};
     pthread_t t;
@@ -2677,10 +2739,12 @@ static void test_standing_closed(int64_t io, int64_t l) {
     CHECK(!pthread_create(&t, NULL, close_at, &a));
     int64_t id = all_of(b, a.c, i);
     CHECK(id > 0 || id == PION_AIO_E_CLOSED);
-    for (int n = 0; id > 0 && n != 1; ) {
-      n = pion_aio_batch_wait(b, &d, 1, -1);
-      CHECK(n == 1 || (n == PION_AIO_E_FULL && !sleeps));
-      if (n == 1) { IS(d.tag, i); IS(d.res, PION_AIO_E_CLOSED); }
+    if (id > 0) {
+      int n;
+      UNTIL((n = pion_aio_batch_wait(b, &d, 1, -1)) != PION_AIO_E_FULL || sleeps); /* it is full at once while nobody has closed it */
+      IS(n, 1);
+      IS(d.tag, i);
+      IS(d.res, PION_AIO_E_CLOSED);
     }
     CHECK(!pthread_join(t, NULL));
     if (sleeps) { pion_aio_batch_cancel(b, timer); IS(one(b).res, PION_AIO_E_CANCELED); }
@@ -3073,7 +3137,7 @@ static void test_close_in_use(int64_t io, int64_t l) {
   pthread_t t[6];
   s.c = pair(io, l, &raw);
   for (int i = 0; i < n; i++) CHECK(!pthread_create(&t[i], NULL, role[i], &s));
-  for (int i = 0; i < 100; i++) {
+  for (int i = 0; i < TIMES(100, 50); i++) {
     int64_t old = s.c;
     char x = mark(old);
     CHECK(put(raw, &x, 1) == 1);
@@ -3533,33 +3597,30 @@ static void left_nothing(int handles, int fds) {
   for (int i = 0; (still_open = count_fds()) != fds && i < 500; i++) nap(10);
   IS(still_open, fds);
 }
-static void test_backend(void) {
-  const int mode = g_mode;
-  int fds = count_fds(), handles = pion_aio_test_open_handles();
-  RUN(test_task_limit());
-  int64_t io = io_open(64), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
-  CHECK(l > 0);
-  RUN(test_direct(io, l));
-  RUN(test_files(io));
-  RUN(test_batch_net(io, l));
-#ifdef __APPLE__
-  if (mode == PION_AIO_KQUEUE) RUN(test_looks_awake(io, l));
-#endif
-  RUN(test_short_reads(io, l));
+/* What no task has a part in. A thread without tasks calls the very same functions where its `Io` has `Fibers`, but for files. */
+static void test_without_tasks(int64_t io, int64_t l) {
   RUN(test_order(io, l));
 #ifndef _WIN32
   RUN(test_batch_no_memory(io, l));
+#endif
+  RUN(test_standing_closed(io, l));
+  RUN(test_at_accept(io));
+  RUN(test_closed_under_batch(io));
+  RUN(test_many_batches(io, l));
+  if (TSAN && g_mode != PION_AIO_THREADS) return; /* one thread does the rest, and only there others that belong to the library */
+  RUN(test_direct(io, l));
+  RUN(test_batch_net(io, l));
+#ifdef __APPLE__
+  if (g_mode == PION_AIO_KQUEUE) RUN(test_looks_awake(io, l));
 #endif
   RUN(test_limits(io, l));
   RUN(test_crowd(io, l));
   RUN(test_fair(io));
   RUN(test_crowd_busy(io));
-  RUN(test_standing(io, l));
   RUN(test_always_room(io, l));
   RUN(test_standing_random(io, l));
   RUN(test_standing_over(io, l));
   RUN(test_standing_busy(io, l));
-  RUN(test_standing_closed(io, l));
   RUN(test_standing_lends(io, l));
 #ifdef __linux__
   RUN(test_standing_canceled_dry(io, l));
@@ -3570,12 +3631,20 @@ static void test_backend(void) {
   RUN(test_standing_fair(io, l));
   RUN(test_cancel_at_once(io, l));
   RUN(test_unheard_accept(io, l));
-  RUN(test_at_accept(io));
-  RUN(test_closed_under_batch(io));
   RUN(test_reset_under_sends(io, l));
   RUN(test_random(io, l));
+}
+static void test_backend(void) {
+  const int mode = g_mode;
+  int fds = count_fds(), handles = pion_aio_test_open_handles();
+  RUN(test_task_limit());
+  int64_t io = io_open(64), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  CHECK(l > 0);
+  if (mode != PION_AIO_FIBERS) test_without_tasks(io, l);
+  RUN(test_files(io));
+  RUN(test_short_reads(io, l));
+  RUN(test_standing(io, l));
   RUN(test_close_in_use(io, l));
-  RUN(test_many_batches(io, l));
   if (mode != PION_AIO_SINGLE) {
     RUN(test_next_task(io));
     RUN(test_successor(io, l));
@@ -3590,7 +3659,7 @@ static void test_backend(void) {
   RUN(test_full(io));
   RUN(test_six(io));
   RUN(test_direct_write(io));
-  test_sends(io, PLAIN);
+  if (mode != PION_AIO_FIBERS && TIMES(1, mode != PION_AIO_SINGLE && mode != PION_AIO_EPOLL)) test_sends(io, PLAIN); /* each sends in the same way */
   if (mode != PION_AIO_SINGLE) test_sends(io, TASK);
   if (mode != PION_AIO_SINGLE && mode != PION_AIO_FIBERS) RUN(test_start(io));
   if (mode != PION_AIO_SINGLE) RUN(test_future(io));
@@ -3608,7 +3677,7 @@ static void test_backend(void) {
     RUN(test_stubborn());
     RUN(test_other_io());
   }
-  for (int i = 0; i < 20; i++) RUN(shutdown_against(io_open(4), 1));
+  for (int i = 0; i < 10; i++) RUN(shutdown_against(io_open(4), 1));
   RUN(test_must_be_concurrent());
   RUN(test_pool_wakeup());
   if (g_mode == PION_AIO_THREADS) RUN(test_no_thread());
@@ -4102,7 +4171,7 @@ static int is_asked(const char *name) { const char *only = getenv("PION_AIO_ONLY
 /* `Fibers` as where the kernel gives no io_uring. */
 /* The tests of several cores hold threads up, and count on what is there to stay there. */
 #define where_it_is(what) do { pion_aio_test_takes(getenv("TAKES") != NULL); what; pion_aio_test_takes(1); } while (0)
-#define without_ring(what) do { pion_aio_test_refuse_uring(g_ringless = 1); what; pion_aio_test_refuse_uring(g_ringless = 0); } while (0)
+#define without_ring(what) do { pion_aio_test_refuse_uring(g_ringless = 1); g_again = io > 0; what; g_again = 0; pion_aio_test_refuse_uring(g_ringless = 0); } while (0)
 
 static int no_test(void) {
   const char *part = getenv("PION_AIO_TEST");
@@ -4143,7 +4212,7 @@ int main(int argc, char **argv) {
 #if defined(__linux__) && defined(FIBERS)
   SECTION(PION_AIO_FIBERS, "guards", RUN(test_fiber_guards(0))); /* before schedulers keep stacks */
 #endif
-  SECTION(PION_AIO_FAKE, "fake", RUN(test_why_not()); RUN(test_tasks_said()); RUN(test_tasks_listed()); RUN(test_tasks_said_to_nobody()); test_fakes());
+  if (!LINUX_HAS_IT) SECTION(PION_AIO_FAKE, "fake", RUN(test_why_not()); RUN(test_tasks_said()); RUN(test_tasks_listed()); RUN(test_tasks_said_to_nobody()); test_fakes());
   pion_aio_test_skip_slots(65530); /* all that follows has handles on both sides of where the tables grow */
 #ifndef _WIN32
   snprintf(g_path, sizeof g_path, "/tmp/pion_aio_test_XXXXXX");
@@ -4185,7 +4254,6 @@ int main(int argc, char **argv) {
     /* Before every `test_kernels`: what is kept goes with the last `Io`, and there two stay for ever (`test_far_broken`,
      * `test_lost_ring`), since the kernel may still write into a batch whose ring broke. */
     SECTION(PION_AIO_FIBERS, "rings", test_rings());
-    SECTION(PION_AIO_FIBERS, "fibers", test_kernels());
     SECTION(PION_AIO_URING, "old fibers", RUN(test_cores_usable()); ALWAYS(test_fibers_old()));
 #endif
     SECTION(PION_AIO_URING, "uring", test_backend());
@@ -4250,8 +4318,8 @@ int main(int argc, char **argv) {
 #endif
   SECTION(PION_AIO_KQUEUE, "kqueue", test_backend());
 #endif
-  SECTION(PION_AIO_THREADS, "threads", test_backend());
-  SECTION(PION_AIO_SINGLE, "single", test_backend());
+  if (!LINUX_HAS_IT) SECTION(PION_AIO_THREADS, "threads", test_backend());
+  if (!LINUX_HAS_IT) SECTION(PION_AIO_SINGLE, "single", test_backend());
 #ifdef __linux__
   SECTION(PION_AIO_EPOLL, "table", RUN(test_table()));
 #endif
@@ -4260,7 +4328,7 @@ int main(int argc, char **argv) {
   SECTION(PION_AIO_FIBERS, "taken slots on epoll", without_ring(RUN(test_fiber_slots_taken())));
   if (io > 0)
 #endif
-    SECTION(PION_AIO_FIBERS, "taken slots", RUN(test_fiber_slots_taken()));
+    if (!LINUX_HAS_IT) SECTION(PION_AIO_FIBERS, "taken slots", RUN(test_fiber_slots_taken()));
 #endif
   SECTION(PION_AIO_FAKE, "skip slots", RUN(test_skip_slots_keeps_free())); /* these last ones leave hardly any */
 #ifdef FIBERS

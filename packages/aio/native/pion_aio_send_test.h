@@ -9,8 +9,13 @@ static int64_t s_count(int what) {
   pion_aio_test_send_counts(n);
   return n[what];
 }
-/* Tasks may share this thread, so it waits in a way that lets them go on. At first it only looks: a tick may take 16 ms. */
-#define TILL(what) for (int64_t since = now_us(); !(what);) IS(pion_aio_sleep(io, now_us() - since > 2000), 0)
+/* As `UNTIL`, but tasks may share this thread, so it waits in a way that lets them go on. */
+#ifdef _WIN32
+#define TILL_SLEEPS 2000 /* us: a tick may take 16 ms */
+#else
+#define TILL_SLEEPS 200
+#endif
+#define TILL(what) for (int64_t since = now_us(); !(what);) IS(pion_aio_sleep(io, now_us() - since > TILL_SLEEPS), 0)
 
 /* ---- The other side ----
  * What one sends says whose it is, which one of those, and how long; what follows can be told from that. So whoever reads knows

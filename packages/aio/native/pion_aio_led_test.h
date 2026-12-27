@@ -41,7 +41,7 @@ static int64_t led_gap(int32_t at, int64_t n) {
 static void led_first(sends *s) {
   led *x = g_led;
   s->got = s_send(s, 0, s->len, -1);
-  while (x->then == COMPUTES_ON && !x->over) {}
+  UNTIL(x->then != COMPUTES_ON || x->over);
   while (x->then == TRIES_ON && s_send(s, 1, 50, 0) == PION_AIO_E_TIMED_OUT) {} /* so long somebody else is at it */
 }
 static void led_sends(sends *s) {
@@ -330,7 +330,7 @@ static void *led_guest(void *p) {
   s_go(&x->w.s[L_NEXT]);
   TILL(s_count(S_CAME) >= x->came + L_NEXT);
   x->ready = 1;
-  while (!x->over) {}
+  UNTIL(x->over);
   pion_aio_group_exit();
   return NULL;
 }

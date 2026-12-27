@@ -42,7 +42,7 @@ static int one_batch(int64_t io, int64_t l, int32_t ops) {
 }
 static void *many_groups(void *p) {
   fjob *j = p;
-  for (int i = 0; i < 100; i++) one_group(j->io, i % 3 ? i % 3 - 2 : i % 20 == 0);
+  for (int i = 0; i < TIMES(100, 40); i++) one_group(j->io, i % 3 ? i % 3 - 2 : i % 20 == 0);
   return NULL;
 }
 static const int32_t g_sizes[] = {2, 100, 8, 3000};
@@ -471,7 +471,7 @@ static void *in_a_crowd(void *p) {
   pion_aio_group_exit();
   atomic_fetch_add(&g_crowd, 1);
   crowd_waits(2 * GUESTS + 1);
-  for (int i = 0; i < 50; i++) one_group(j->io, -1);
+  for (int i = 0; i < TIMES(50, 20); i++) one_group(j->io, -1);
   atomic_fetch_add(&g_crowd, 1);
   crowd_waits(3 * GUESTS + 2);
   return NULL;

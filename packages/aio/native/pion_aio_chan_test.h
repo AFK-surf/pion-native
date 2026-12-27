@@ -936,7 +936,7 @@ static void test_chan_next_waits(int64_t io, int called) {
   watch_waits();
   CHECK(!pthread_create(&t, NULL, next_waits, j));
   if (called) {
-    until_waits(1);
+    until_parks(1); /* it sleeps, or it would be through with that at once and the second one be given the next */
     IS(__wrap_pion_chan_send(c, 1), 1);
     g_came = 1;
   }
@@ -1197,7 +1197,8 @@ static void *send_and_compute(void *p) { /* until the sum of all that came is `a
   fjob *of = p, j[SENDERS];
   IS(pion_aio_group_enter(of->io), 0);
   for (int i = 0; i < SENDERS; i++) { j[i] = (fjob){.f = sends_next, .io = of->io, .in = of->in}; fgo(&j[i]); }
-  while (g_came < SENDERS) IS(pion_aio_check(of->io), 0);
+  UNTIL(pion_aio_check(of->io) || g_came == SENDERS); /* its tasks, which may be at another thread by then */
+  IS(g_came, SENDERS);
   g_computes = 1;
   UNTIL(g_sum == of->a);
   pion_aio_group_exit();
@@ -1676,6 +1677,9 @@ static void test_chan_owned(int64_t io) {
  * A longer run with `-DBREAKS=`. */
 #ifndef BREAKS
 #define BREAKS 3000
+#define BREAKS_FOR 60000
+#else
+#define BREAKS_FOR (INT64_MAX / 2)
 #endif
 enum { ANOTHER = 1 << 30 };
 static struct { chan *c; int64_t got; _Atomic int go, done; } g_breaks;
@@ -1694,7 +1698,7 @@ static void *breaks_in(void *p) {
   }
 }
 static void has_it_at_first(fjob *j) {
-  int64_t until = now_us() + (BREAKS > 3000 ? INT64_MAX / 2 : 500000);
+  int64_t until = now_us() + BREAKS_FOR;
   for (int n = 1; n <= BREAKS && now_us() < until; n++, j->got++) {
     chan *c = g_breaks.c = CHAN(8);
     int64_t in = 0, out = 0, missing = ANOTHER, v; /* so many of its own */
@@ -1720,15 +1724,17 @@ static void has_it_at_first(fjob *j) {
   g_breaks.go = -1;
 }
 static void test_chan_breaks(int64_t io) {
-  fjob j = {.f = has_it_at_first, .io = io};
-  pthread_t t;
-  g_breaks.go = g_breaks.done = 0;
-  CHECK(!pthread_create(&t, NULL, breaks_in, NULL));
-  IS(pion_aio_group_enter(io), 0);
-  fgo(&j);
-  pion_aio_group_exit();
-  CHECK(!pthread_join(t, NULL));
-  CHECK(j.got > 0);
+  for (int left = TIMES(8, 2); left; left--) { /* where the system has both on one core nothing shows, so each time with a new thread */
+    fjob j = {.f = has_it_at_first, .io = io};
+    pthread_t t;
+    g_breaks.go = g_breaks.done = 0;
+    CHECK(!pthread_create(&t, NULL, breaks_in, NULL));
+    IS(pion_aio_group_enter(io), 0);
+    fgo(&j);
+    pion_aio_group_exit();
+    CHECK(!pthread_join(t, NULL));
+    CHECK(j.got > 0);
+  }
 }
 #endif
 /* A thread to which little comes from others does not stay awake for it; one without tasks never does, nor any where only one

@@ -93,13 +93,20 @@ aio_compile() { # unit flags...
     -c "$ROOT/packages/aio/native/$unit.c" -o "$bin.$unit.o" >"$bin.$unit.log" 2>&1
 }
 
+# So many seconds of the processors this shell's programs took, as `times` wrote it into a file: not into a pipe, which would
+# count for itself.
+aio_took() { sed -n 2p "$1" | tr ms '  ' | awk '{printf "%.0f", $1 * 60 + $2 + $3 * 60 + $4}'; }
+
 # The library and its test are compiled side by side, and the test is not optimized: with that it takes the compiler twice
 # as long as the library, and it runs no faster, since it calls the library and waits. UBSan looks at the library alone.
-# The library stays optimized with the sanitizers: what the compiler takes less without that, the tests take longer.
+# The library stays optimized with the sanitizers: what the compiler takes less without that, the tests take longer. But with
+# `-Og` GCC takes a third less time than with `-O1`, and the tests run as fast. To Clang both are the same.
 aio_one() { # flags... (`variant`, `bin` and `log` are those of `run_one`)
   runner=""
   test_flags=-O0
+  library_flags=-Og
   case "$variant" in
+    o2) library_flags="" ;;
     asan)
       test_flags="$test_flags -fno-sanitize=undefined"
       # GCC then calls a function for each check, which it compiles in less time.
@@ -109,7 +116,7 @@ aio_one() { # flags... (`variant`, `bin` and `log` are those of `run_one`)
       ;;
     tsan) runner=$TSAN_RUN ;;
   esac
-  aio_compile pion_aio "$@" &
+  aio_compile pion_aio "$@" $library_flags &
   library=$!
   compiled=0
   # shellcheck disable=SC2086 # word-split flag lists on purpose
@@ -119,8 +126,11 @@ aio_one() { # flags... (`variant`, `bin` and `log` are those of `run_one`)
   # shellcheck disable=SC2046,SC2086 # word-split flag lists on purpose
   if [ "$compiled" = 0 ] &&
     $CC "$@" "$bin.pion_aio.o" "$bin.pion_aio_test.o" $(libs_for aio) -o "$bin" >>"$log" 2>&1 &&
-    release_slot && aio_parts $runner "$bin" >>"$log" 2>&1; then
+    release_slot && times >"$bin.built" && aio_parts $runner "$bin" >>"$log" 2>&1; then
+    times >"$bin.times"
+    cpu=$(sed -n 's/^model name[^:]*: //p' /proc/cpuinfo 2>/dev/null | head -n 1)
     echo "ok   aio $variant: $(tail -n 1 "$log")"
+    echo "     aio $variant: $(aio_took "$bin.times") s of the processors, $(aio_took "$bin.built") of them to build it${cpu:+, $cpu}"
   else
     echo "FAIL aio $variant" >"$bin.failed"
     echo "FAIL aio $variant"

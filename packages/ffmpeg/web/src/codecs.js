@@ -64,33 +64,42 @@ export function colorSpaceOf(stream) {
 
 const fromBase64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 
-// 128 x 64 (Macs decode pictures of 48 rows without their hardware) in full-range BT.709 H.264: left half black (Y=0), right half white (Y=255).
+// 128 x 64 (Macs decode pictures of 48 rows without their hardware) in full-range BT.709 H.264: four equal bars.
+// Black and white alone stay black and white even if the decoder expands the whole range again.
 const FULL_RANGE_PROBE = {
   width: 128,
   height: 64,
   codec: 'avc1.42c00a',
-  avcc: 'AULACv/hABpnQsAK2QIJpuAgICgAAAMACAAAAwAQeJEyQAEABmjLgEMsgA==',
-  idr: 'AAAAKmWIhDomKAANwcnJyfh//h6KAAK1Xk5OTrrrrrrrrrrrrrrrrrrrrrrrrw==',
+  avcc: 'AULACv/hABpnQsAK2QIJpuAgICgAAAMACAAAAwCgeJEyQAEABWjLgOyy',
+  idr: 'AAAANmWIhAz///w9FAAFkXycmKAALIkn4f/4eigADLx5OTFAAFhKTrrrrrrrrrrrrrrrrrrrrrrrrw==',
 };
 const PROBE_MS = 3000; // a decoder that is stuck must not hold up the film as well
 const fullRangeProbes = new WeakMap();
+const annexProbes = new WeakMap();
+const annexHeaders = new WeakMap();
 
 /**
  * How this browser's `VideoDecoder` hands out full range (0-255): `right`; `squashed`, as RGB that was made of studio range (16-235) as if
  * that were full, which Firefox on macOS does with what the hardware decodes; or `wrong` in another way. Null when it did not answer in time.
  */
-async function probeFullRange() {
-  if (typeof VideoDecoder !== 'function' || typeof EncodedVideoChunk === 'undefined') return 'right';
+async function probeFullRange(annex = false) {
+  const failed = annex ? 'wrong' : 'right';
+  if (typeof VideoDecoder !== 'function' || typeof EncodedVideoChunk === 'undefined') return failed;
   const { width, height, codec, avcc, idr } = FULL_RANGE_PROBE;
   const config = {
     codec, description: fromBase64(avcc), codedWidth: width, codedHeight: height,
     colorSpace: { matrix: 'bt709', primaries: 'bt709', transfer: 'bt709', fullRange: true },
   };
+  let data = fromBase64(idr);
+  if (annex) {
+    data = normalizeBridgeChunk('h264', data, true, config.description);
+    delete config.description;
+  }
   let frame = null;
   let decoder = null;
   let timer;
   try {
-    if (!(await VideoDecoder.isConfigSupported(config)).supported) return 'right';
+    if (!(await VideoDecoder.isConfigSupported(config)).supported) return failed;
     let isLate = false;
     await new Promise((resolve, reject) => {
       timer = setTimeout(() => resolve((isLate = true)), PROBE_MS);
@@ -102,26 +111,28 @@ async function probeFullRange() {
         error: reject,
       });
       decoder.configure(config);
-      decoder.decode(new EncodedVideoChunk({ type: 'key', timestamp: 0, duration: 100_000, data: fromBase64(idr) }));
+      decoder.decode(new EncodedVideoChunk({ type: 'key', timestamp: 0, duration: 100_000, data }));
       decoder.flush().then(resolve, reject);
     });
-    if (frame === null) return isLate ? null : 'right';
-    const [xs, y] = [[width >> 2, (width * 3) >> 2], height >> 1];
-    const isNear = (levels, black, white) => Math.abs(levels[0] - black) <= 8 && Math.abs(levels[1] - white) <= 8;
+    if (frame === null) return isLate ? null : failed;
+    const xs = [1, 3, 5, 7].map((part) => (width * part) >> 3);
+    const y = height >> 1;
+    const full = [0, 32, 224, 255], studio = [16, 43, 208, 235];
+    const isNear = (levels, wanted) => levels.every((value, i) => Math.abs(value - wanted[i]) <= 7);
     const isRgb = RGB.test(frame.format);
     if (isRgb || /^(I420|NV12|I422|I444)/.test(frame.format)) {
       const data = new Uint8Array(frame.allocationSize());
       const [plane] = await frame.copyTo(data);
       // Of RGB green, which is the second in RGBA, RGBX, BGRA and BGRX alike.
       const levels = xs.map((x) => data[plane.offset + y * plane.stride + (isRgb ? x * 4 + 1 : x)]);
-      if (!isRgb && !frame.colorSpace?.fullRange) return isNear(levels, 16, 235) ? 'right' : 'wrong';
-      return isNear(levels, 0, 255) ? 'right' : isRgb && isNear(levels, 16, 235) ? 'squashed' : 'wrong';
+      if (!isRgb && !frame.colorSpace?.fullRange) return isNear(levels, studio) ? 'right' : 'wrong';
+      return isNear(levels, full) ? 'right' : isRgb && isNear(levels, studio) ? 'squashed' : 'wrong';
     }
     const ctx = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
     ctx.drawImage(frame, 0, 0);
-    return isNear(xs.map((x) => ctx.getImageData(x, y, 1, 1).data[1]), 0, 255) ? 'right' : 'wrong';
+    return isNear(xs.map((x) => ctx.getImageData(x, y, 1, 1).data[1]), full) ? 'right' : 'wrong';
   } catch {
-    return 'right';
+    return failed;
   } finally {
     clearTimeout(timer);
     frame?.close();
@@ -130,15 +141,16 @@ async function probeFullRange() {
 }
 
 /** What `probeFullRange` says, asked once for each `VideoDecoder` class. */
-async function fullRangeLevels() {
-  let probe = fullRangeProbes.get(VideoDecoder);
+async function fullRangeLevels(annex = false) {
+  const probes = annex ? annexProbes : fullRangeProbes;
+  let probe = probes.get(VideoDecoder);
   if (probe === undefined) {
-    probe = probeFullRange();
-    fullRangeProbes.set(VideoDecoder, probe);
+    probe = probeFullRange(annex);
+    probes.set(VideoDecoder, probe);
   }
   const levels = await probe;
-  if (levels === null) fullRangeProbes.delete(VideoDecoder); // too late: the next film asks again
-  return levels ?? 'right';
+  if (levels === null) probes.delete(VideoDecoder); // too late: the next film asks again
+  return levels ?? (annex ? 'wrong' : 'right');
 }
 
 /**
@@ -162,6 +174,20 @@ export async function decoderFor(stream, config) {
   stream.isSquashed = levels === 'squashed' && sps !== null && sps.fullRange && !sps.interlaced
     && stream.width >= FULL_RANGE_PROBE.width && stream.height >= FULL_RANGE_PROBE.height;
   if (levels === 'right' || stream.isSquashed) return full;
+  // Some decoders on iOS expand full range again with avcC, but leave it alone with the same headers in-band.
+  if (levels === 'wrong' && await fullRangeLevels(true) === 'right') {
+    // Only AVC with a description showed the error. In particular, the same devices decode full-range HEVC correctly.
+    if (stream.codec !== 'h264') return full;
+    if (!sps?.fullRange || sps.interlaced) return stream.onlyBrowser ? full : null;
+    if (!full.description) return full;
+    if ((full.description[4] & 3) === 3) {
+      const { description, ...annex } = full;
+      if (await isSupported(annex)) {
+        annexHeaders.set(annex, description);
+        return annex;
+      }
+    }
+  }
   // VP9 and AV1 have a decoder in software as well, which leaves them as they are.
   const soft = { ...full, hardwareAcceleration: 'prefer-software' };
   if ((stream.codec === 'vp9' || stream.codec === 'av1') && (await isSupported(soft))) return soft;
@@ -888,8 +914,14 @@ export function normalizeBridgeChunk(codec, bytes, isKey, description = null) {
   return out;
 }
 
-/** Whether an encoded bridge keyframe's SPS `video_full_range_flag` matches the source stream's colour range. */
-export const bridgeRangeMatches = (sps, sourceFullRange) => sps !== null && sps.fullRange === Boolean(sourceFullRange);
+// Only the settings tested on I420 may have their full-range flag corrected. A retry with a different encoder must pass on its own.
+const markedFull = new WeakSet();
+export const correctRangeOf = (config) => markedFull.add(config);
+
+/** Whether the cut can keep the source range, after any correction by the muxer. */
+export const bridgeRangeMatches = (sps, sourceFullRange, config) => sps !== null && (
+  sps.fullRange === Boolean(sourceFullRange) || (!sourceFullRange && sps.fullRange && markedFull.has(config))
+);
 
 /**
  * What the browser threw or reported as it was to `where`, 'decode' or 'encode', marked with that in `outside`:
@@ -987,6 +1019,7 @@ export class Decoder {
 
   constructor(config, { onPicture, onError, onMove }) {
     this.config = config;
+    this.avcc = annexHeaders.get(config);
     this.onPicture = onPicture;
     this.onError = (error) => onError(browserError('decode', error));
     this.depth = config.codec.startsWith('hvc1') ? (hevcSpsInfo(config.description)?.maxReorder ?? 0) : null;
@@ -1018,6 +1051,7 @@ export class Decoder {
       if (!key) return false;
       this.begin(ptsUs);
     } else if (ptsUs < this.startUs && (ptsUs + this.aheadUs < 0 || needsEarlier(this.config, data))) return false;
+    if (this.avcc) data = normalizeBridgeChunk('h264', data, key, this.avcc);
     this.order?.sent.push(ptsUs);
     this.ask(() => this.decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp: ptsUs + this.aheadUs, duration: durationUs, data })));
     return true;

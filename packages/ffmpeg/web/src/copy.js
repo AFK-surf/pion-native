@@ -1,7 +1,7 @@
 // Exports that do not encode the pictures anew: whether an edit allows it, and how its parts go into the file.
 // Supports both a single file and joined files sharing the same `files` + `parts[{ file, startUs, endUs, ... }]` model.
 
-import { bridgeEncoderFor, bridgeRangeMatches, colorSpaceOf, decoderFor, encoderFor, encoderKey, nextEncoder, normalizeBridgeChunk, rememberBrokenEncoder, rememberGoodEncoder, RGB, videoSpsInfo, videoSpsInterlaced } from './codecs.js';
+import { bridgeEncoderFor, bridgeRangeMatches, colorSpaceOf, correctRangeOf, decoderFor, encoderFor, encoderKey, nextEncoder, normalizeBridgeChunk, rememberBrokenEncoder, rememberGoodEncoder, RGB, videoSpsInfo, videoSpsInterlaced } from './codecs.js';
 import { heldBy } from './cover.js';
 import { AUDIO_BIT_RATE, coversOf, CUT_NEAR_US, editedSize, entering, lengthUs, OTHER_PRIMARIES, outputRate, picturesStay } from './edit.js';
 import { CUT, FfmpegError, NO_MEMORY } from './ffmpeg.js';
@@ -140,6 +140,21 @@ function hevcFraming(description) {
 
 export const smartFraming = (codec, description) => (codec === 'hevc' ? hevcFraming(description) : codec === 'h264' ? h264Framing(description) : null);
 
+// The browser may also expand the range while decoding. Check the two patches of the test picture in the raw Y plane instead.
+function keptStudioRange(ff, bytes, width, height) {
+  const reader = ff.openReader(new Blob([bytes]), { audio: false });
+  try {
+    const frame = reader.readVideo();
+    if (!frame || frame.width !== width || frame.height !== height) return false;
+    const { offset, stride } = frame.planes[0];
+    const middle = offset + (height >> 1) * stride;
+    const y = ff.heap;
+    return Math.abs(y[middle + (width >> 2)] - 16) <= 5 && Math.abs(y[middle + (3 * width >> 2)] - 235) <= 5;
+  } finally {
+    reader.close();
+  }
+}
+
 /**
  * Probes whether the browser's `VideoEncoder` (and optionally `VideoDecoder`) preserves the source stream's
  * `video_full_range_flag` in SPS VUI on a tiny I420 frame (up to 256×256, clamped to the stream's dimensions).
@@ -168,11 +183,18 @@ export async function probeBridgeFullRange(ff, codec, encoderCfg, stream, decode
   const decKey = `dec|${encKey}`;
   if (cache.has(encKey)) {
     if (!cache.get(encKey)) return false;
+    if (cache.get(encKey) === 'mislabelled') {
+      correctRangeOf(encoderCfg);
+      return 'ffmpeg';
+    }
     if (!wantBrowserDec) return 'ffmpeg';
     if (cache.has(decKey)) return cache.get(decKey) ? 'browser' : 'ffmpeg';
   }
   const yuv = new Uint8Array((w * h * 3) >> 1);
-  yuv.fill(180, 0, w * h);
+  for (let i = 0; i < w * h; i += w) {
+    yuv.fill(16, i, i + w / 2);
+    yuv.fill(235, i + w / 2, i + w);
+  }
   yuv.fill(128, w * h);
   const cfg = {
     ...encoderCfg,
@@ -249,7 +271,15 @@ export async function probeBridgeFullRange(ff, codec, encoderCfg, stream, decode
     frame = null;
     signal?.throwIfAborted();
     if (seed === null) return false;
-    if (!bridgeRangeMatches(videoSpsInfo(codec, seed.annexb), sourceFullRange)) {
+    const sps = videoSpsInfo(codec, seed.annexb);
+    if (!bridgeRangeMatches(sps, sourceFullRange)) {
+      // Earlier WebKit keeps the I420 samples but calls them full range. Use only FFmpeg's I420 with this encoder,
+      // never the browser decoder's output, which can really be full range.
+      if (!sourceFullRange && sps?.fullRange && keptStudioRange(ff, seed.annexb, w, h)) {
+        cache.set(encKey, 'mislabelled');
+        correctRangeOf(encoderCfg);
+        return 'ffmpeg';
+      }
       cache.set(encKey, false);
       return false;
     }

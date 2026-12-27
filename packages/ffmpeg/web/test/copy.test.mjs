@@ -11,6 +11,7 @@ import { promisify } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import { launch } from './chrome.mjs';
 import { serve } from '../serve.mjs';
+import { h264SpsInfo } from '../src/codecs.js';
 
 const run = promisify(execFile);
 const ffmpeg = (...args) => run('ffmpeg', ['-v', 'error', '-y', ...args], { encoding: 'buffer', maxBuffer: 1 << 28 });
@@ -1964,6 +1965,64 @@ test('frame-by-frame GOP cut-in and cut-out sweep across both low-bitrate and hi
   }
 });
 
+test('studio-range I420 mislabelled as full range keeps its levels, both in a whole export and at a cut', async () => {
+  const name = 'num-range.mp4';
+  await makeNumberedH264(at(name), {
+    fileId: 1, frames: 180, gop: 60, bf: 3,
+    extraVideoArgs: ['-x264-params', 'colorprim=bt709:transfer=bt709:colormatrix=bt709'],
+  });
+  for (const copy of ['never', 'auto']) {
+    const out = await page.run(async (name, copy) => {
+      const engine = faulty();
+      try {
+        for (const worker of ['screen', 'exporter']) engine.fail(worker, { fault: 'range', fullRange: true, always: true });
+        // High gives pictures out of order, so the bridge retries with Baseline. Both mislabel I420.
+        if (copy === 'auto') engine.fail('exporter', { fault: 'reorder' });
+        const media = await engine.open(await bytes(name));
+        const edit = { parts: [{ startUs: 1_000_000, endUs: 5_000_000 }] };
+        try {
+          const planned = [(await media.plan(edit)).copy.possible, (await media.plan(edit)).copy.possible];
+          const { file, copied, encodedBy, fellBack } = await media.export(edit, { sink: 'memory', copy });
+          const data = await new Promise((resolve) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result.split(',')[1]);
+            reader.readAsDataURL(file);
+          });
+          return { planned, copied, encodedBy, fellBack, data };
+        } finally {
+          await media.close();
+        }
+      } finally {
+        engine.close();
+      }
+    }, name, copy);
+    const data = Buffer.from(out.data, 'base64');
+    const dst = at(`range-${copy}.mp4`);
+    await writeFile(dst, data);
+    if (copy === 'auto') {
+      assert.deepEqual(out.planned, [true, true]);
+      assert.equal(out.copied, true, out.fellBack ?? 'only the ends need encoding');
+    } else {
+      assert.equal(out.encodedBy, 'browser');
+      assert.equal(out.copied, false);
+    }
+    const box = data.indexOf('colrnclx');
+    assert.ok(box >= 0 && (data[box + 14] & 128) === 0, `MP4 range with copy=${copy}`);
+    const avcc = data.indexOf('avcC');
+    assert.ok(avcc >= 0);
+    assert.equal(h264SpsInfo(data.subarray(avcc + 4))?.fullRange, false, `avcC range with copy=${copy}`);
+    const { stdout } = await ffmpeg('-i', dst, '-map', '0:v', '-c', 'copy', '-bsf:v', 'h264_mp4toannexb', '-f', 'h264', '-');
+    let headers = 0;
+    for (let i = stdout.indexOf('\0\0\x01'); i >= 0; i = stdout.indexOf('\0\0\x01', i + 3)) {
+      if ((stdout[i + 3] & 31) !== 7) continue;
+      assert.equal(h264SpsInfo(stdout.subarray(i, i + 256))?.fullRange, false, `SPS ${++headers} with copy=${copy}`);
+    }
+    assert.ok(headers >= 2);
+    const ids = (await decodeNumbered(dst)).map(({ fileId, frameIdx }) => ({ fileId, frameIdx }));
+    assert.deepEqual(ids, expectedNumberedFrames([[1, 1_000_000, 5_000_000]]));
+  }
+});
+
 test('always-on frame-count and timestamp integrity gates catch silent encoder drops and bad timestamps on both smart-cut and full re-encode', async () => {
   await makeNumberedH264(at('num-gate.mp4'), { fileId: 1, frames: 180, gop: 60, bf: 3, audioHz: 440 });
 
@@ -2047,12 +2106,12 @@ test('always-on frame-count and timestamp integrity gates catch silent encoder d
   assert.match(encBadTs.fellBack ?? '', /video encoder frame index mismatch/, `unexpected transcode badts fellBack: ${encBadTs.fellBack}`);
   assert.equal(encBadTs.decoded.length, expectedSmart.length, `transcode badts retry frame count ${encBadTs.decoded.length} != ${expectedSmart.length}`);
 
-  // 7a. Bridge colour range mismatch in plan() (encoder-side): browser encoder emits full-range SPS for a limited-range source ->
+  // 7a. Real expansion in plan(): the encoder turns studio range into full range and the SPS agrees ->
   // plan() refuses smart-cut with because:'cut' (and caches it per engine), while keyframe-aligned cuts still copy.
   const planRange = await page.run(async ({ name, smartEdit }) => {
     const own = faulty();
     try {
-      own.fail('screen', { fault: 'range', fullRange: true, at: 1 });
+      own.fail('screen', { fault: 'range', fullRange: true, expand: true, at: 1 });
       const media = await own.open(await bytes(name));
       try {
         const smart1 = await media.plan(smartEdit);

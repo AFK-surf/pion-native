@@ -671,6 +671,18 @@ if (typeof VideoEncoder !== 'undefined') {
     }
 
     encode(picture, options) {
+      if (armed.get('range')?.expand) {
+        // This encoder also expands the two patches of the I420 probe, from 16 and 235 to 0 and 255.
+        const { codedWidth: w, codedHeight: h, timestamp } = picture;
+        const data = new Uint8Array((w * h * 3) / 2).fill(128);
+        for (let i = 0; i < w * h; i += w) {
+          data.fill(0, i, i + w / 2);
+          data.fill(255, i + w / 2, i + w);
+        }
+        const expanded = new VideoFrame(data, { format: 'I420', codedWidth: w, codedHeight: h, timestamp });
+        try { return super.encode(expanded, options); }
+        finally { expanded.close(); }
+      }
       return super.encode(picture, armed.has('onekey') ? {} : options);
     }
 

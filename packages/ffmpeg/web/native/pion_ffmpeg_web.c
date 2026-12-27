@@ -522,6 +522,8 @@ typedef struct job {
     int input;       // the one that is open: one at a time, since each holds memory
     AVRational fps;  // of the output
     int width, height;
+    uint8_t old_sps[128]; // the header to replace where old WebKit repeated its wrong range
+    int old_sps_len;
     int video_index; // input stream, -1 = none
     int decode;      // the caller decodes
     int encode;      // the caller encodes
@@ -1804,6 +1806,9 @@ static int show_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
     const enum AVCodecID codec = j->r->fmt->streams[j->video_index]->codecpar->codec_id;
     int full = f->color_range == AVCOL_RANGE_JPEG;
     f->format = plain_format(f->format, &full);
+    if (j->old_sps_len && !j->decode) {
+        full = 0; // the software decoder opened with the original headers
+    }
     if (!is_yuv(f->format) && f->color_range == AVCOL_RANGE_UNSPECIFIED) {
         full = codec != AV_CODEC_ID_H264 && codec != AV_CODEC_ID_HEVC; // grey that says nothing, by the custom of its format
     }
@@ -2903,6 +2908,64 @@ static int h264_parse_sps(const uint8_t *nalu, int nalu_len, h264_sps_info_t *ou
     return !br.err;
 }
 
+// A film exported by our old MP4 writer on WebKit can say full range in H.264 even though the
+// pictures, like the MP4 track, are studio range. Limit this exception to that writer and the pair
+// of NAL headers of the Apple encoder. A full-range phone recording copied by the same writer can
+// have the same mismatch, but keeps its own headers. Change only the range, leaving the matrix alone.
+static int old_studio_range(const AVFormatContext *fmt, const AVCodecParameters *par, uint8_t *avcc, uint8_t *old) {
+    const int size = par->extradata_size;
+    if (par->codec_id != AV_CODEC_ID_H264 || par->color_range != AVCOL_RANGE_MPEG || size < 13 ||
+        avcc == NULL || avcc[0] != 1 || avcc[4] != 0xff || avcc[5] != 0xe1 || avcc[8] != 0x27) {
+        return 0;
+    }
+    const int n = AV_RB16(avcc + 6);
+    const int pps = 8 + n;
+    if (pps > size - 4 || avcc[pps] != 1 || avcc[pps + 3] != 0x28 ||
+        AV_RB16(avcc + pps + 1) == 0 || AV_RB16(avcc + pps + 1) > size - pps - 3) {
+        return 0;
+    }
+    const AVDictionaryEntry *writer = av_dict_get(fmt->metadata, "encoder", NULL, 0);
+    if (writer == NULL || strcmp(writer->value, "Lavf62.12.104") != 0) {
+        return 0;
+    }
+    uint8_t rbsp[sizeof(((job_t *)0)->old_sps)], fixed[sizeof(rbsp)];
+    int len = 0;
+    h264_sps_info_t sps;
+    if (!h264_parse_sps(avcc + 8, n, &sps, rbsp, sizeof(rbsp), &len) || !sps.full_range) {
+        return 0;
+    }
+    const int bit = sps.vst_start_bit + 4; // after video_signal_type_present_flag and video_format
+    rbsp[bit >> 3] &= ~(128 >> (bit & 7));
+    if (h264_rbsp_to_ebsp(avcc[8], rbsp, len, fixed, sizeof(fixed)) != n) {
+        return 0;
+    }
+    if (old != NULL) {
+        memcpy(old, avcc + 8, (size_t)n);
+    }
+    memcpy(avcc + 8, fixed, (size_t)n);
+    return n;
+}
+
+// The same parameter set can also be at the head of each key picture. Keep the picture itself intact.
+static int fix_old_packet(const job_t *j, AVPacket *p) {
+    for (int at = 0; at <= p->size - 5;) {
+        const uint32_t n = AV_RB32(p->data + at);
+        at += 4;
+        if (n == 0 || n > (uint32_t)(p->size - at)) {
+            break;
+        }
+        if (n == (uint32_t)j->old_sps_len && memcmp(p->data + at, j->old_sps, n) == 0) {
+            const int rc = av_packet_make_writable(p);
+            if (rc < 0) {
+                return rc;
+            }
+            memcpy(p->data + at, j->r->fmt->streams[j->video_index]->codecpar->extradata + 8, n);
+        }
+        at += (int)n;
+    }
+    return 0;
+}
+
 static int smart_sps_bounds(const h264_sps_info_t *sps, const AVCodecParameters *par, int *out_reorder, int *out_dpb) {
     int reorder = 0;
     int dpb = 1;
@@ -3001,15 +3064,24 @@ static int smart_record_src_sps(copied_t *c, const AVCodecParameters *par, const
     return 0;
 }
 
+// Some phones write studio range in the MP4 box even for full-range H.264. Count the range in the
+// pixel format as well, just as when the filters are given these pictures (plain_format).
+static int full_pixels(const AVCodecParameters *par) {
+    int full = par->color_range == AVCOL_RANGE_JPEG;
+    if (par->codec_type == AVMEDIA_TYPE_VIDEO) {
+        plain_format(par->format, &full);
+    }
+    return full;
+}
+
 static int is_full_range(const copied_t *c) {
     return c->video != NULL && c->video->codecpar->color_range == AVCOL_RANGE_JPEG;
 }
 
-// Whether the headers of a picture that was encoded here have to be written anew because of the colours. The encoder itself knows
-// the range, if it says it.
-static int needs_colours(const copied_t *c, int has_vst, const colours_t *is) {
-    return is->primaries != c->said.primaries || is->transfer != c->said.transfer || is->matrix != c->said.matrix ||
-           (!has_vst && is_full_range(c));
+// WebKit may mark studio-range I420 as full range. For an export the filters give studio range, and at a cut we have
+// checked that the encoder kept the levels of the original. The MP4 track already says which.
+static int needs_colours(const copied_t *c, int full, int want_full, const colours_t *is) {
+    return full != want_full || is->primaries != c->said.primaries || is->transfer != c->said.transfer || is->matrix != c->said.matrix;
 }
 
 static void smart_put_vui_vst(h264_bw_t *bw, int vf, int fr, const colours_t *says) {
@@ -3029,7 +3101,7 @@ static void smart_put_vui_vst(h264_bw_t *bw, int vf, int fr, const colours_t *sa
 // as the maximum reorder/DPB across all source inputs, and its VUI says of the colours what `said` has: no two browsers
 // write the same there, and some nothing. Of a whole export, which has no source of its own, that alone is changed.
 // Returns patched EBSP length (>0) in `out`, or 0 if no rewrite is needed.
-static int smart_patch_bridge_sps(const copied_t *c, const uint8_t *nalu, int nalu_len, uint8_t *out, int out_cap) {
+static int smart_patch_bridge_sps(const copied_t *c, const uint8_t *nalu, int nalu_len, uint8_t *out, int out_cap, int encoded) {
     int want_br_cfg = c->src_sps_parsed && (c->src_max_reorder > 0 || c->src_max_dpb > 1);
     int want_lvl_cfg = c->src_sps_parsed && c->src_max_level > 0;
     if (nalu_len < 4 || (nalu[0] & 0x1f) != 7 || nalu_len > 4096) {
@@ -3058,7 +3130,9 @@ static int smart_patch_bridge_sps(const copied_t *c, const uint8_t *nalu, int na
     int needs_level = want_lvl_cfg && bs.level_idc < c->src_max_level;
     int needs_br = want_br_cfg && (!bs.has_vui || !bs.has_br || want_reorder > bs.max_num_reorder_frames ||
                                    want_dpb > bs.max_dec_frame_buffering);
-    int needs_colour = needs_colours(c, bs.has_vst, &bs.colours);
+    // In a join we also visit the original headers to align decoder limits. Preserve their explicit range.
+    int full = !encoded && bs.has_vst ? bs.full_range : is_full_range(c);
+    int needs_colour = needs_colours(c, bs.full_range, full, &bs.colours);
     if (!needs_level && !needs_br && !needs_colour) {
         return 0;
     }
@@ -3100,9 +3174,8 @@ static int smart_patch_bridge_sps(const copied_t *c, const uint8_t *nalu, int na
         int cur = 0;
         if (needs_colour) {
             int vf = bs.has_vst ? bs.video_format : 5;
-            int fr = bs.has_vst ? bs.full_range : is_full_range(c);
             h264_bw_copy_bit_range(&bw, rbsp, cur, bs.vst_start_bit);
-            smart_put_vui_vst(&bw, vf, fr, &c->said);
+            smart_put_vui_vst(&bw, vf, full, &c->said);
             cur = bs.vst_end_bit;
         }
         if (needs_br && bs.has_br) {
@@ -3491,7 +3564,7 @@ static int smart_patch_hevc_bridge_nalu(const copied_t *c, const uint8_t *nalu, 
         }
     }
     int needs_level = want_hdr_cfg && ps.level_idc < want_level;
-    int needs_colour = !is_vps && needs_colours(c, ps.has_vst, &ps.colours);
+    int needs_colour = !is_vps && needs_colours(c, ps.full_range, is_full_range(c), &ps.colours);
     if (!needs_ord && !needs_level && !needs_colour) {
         return 0;
     }
@@ -3525,7 +3598,7 @@ static int smart_patch_hevc_bridge_nalu(const copied_t *c, const uint8_t *nalu, 
     if (needs_colour) {
         if (ps.has_vui) {
             int vf = ps.has_vst ? ps.video_format : 5;
-            int fr = ps.has_vst ? ps.full_range : is_full_range(c);
+            int fr = is_full_range(c);
             h264_bw_copy_bit_range(&bw, rbsp, cur, ps.vst_start_bit);
             smart_put_vui_vst(&bw, vf, fr, &c->said);
             cur = ps.vst_end_bit;
@@ -3855,7 +3928,7 @@ static int smart_convert_bridge_packet(const copied_t *c, const uint8_t *data, i
                     plen = smart_patch_hevc_bridge_nalu(c, data + nalu_start, n, nt == 32, patched, (int)sizeof(patched));
                 }
             } else if ((data[nalu_start] & 0x1f) == 7) {
-                plen = smart_patch_bridge_sps(c, data + nalu_start, n, patched, (int)sizeof(patched));
+                plen = smart_patch_bridge_sps(c, data + nalu_start, n, patched, (int)sizeof(patched), 1);
             }
             total += 4 + (int64_t)(plen > 0 ? plen : n);
         }
@@ -3916,7 +3989,7 @@ static int smart_convert_bridge_packet(const copied_t *c, const uint8_t *data, i
                 *has_pps |= nt == 8;
                 *has_idr |= nt == 5;
                 if (nt == 7) {
-                    int plen = smart_patch_bridge_sps(c, src, n, patched, (int)sizeof(patched));
+                    int plen = smart_patch_bridge_sps(c, src, n, patched, (int)sizeof(patched), 1);
                     if (plen > 0) {
                         src = patched;
                         slen = plen;
@@ -4943,7 +5016,7 @@ static int smart_patch_packet_sps(const copied_t *c, AVPacket *p) {
             n = (next >= 0 ? next : p->size) - at;
         }
         uint8_t patched[6144];
-        int plen = type == 7 ? smart_patch_bridge_sps(c, p->data + at, n, patched, (int)sizeof(patched)) : 0;
+        int plen = type == 7 ? smart_patch_bridge_sps(c, p->data + at, n, patched, (int)sizeof(patched), !c->smart_video) : 0;
         if (plen > 0 && (plen != n || memcmp(patched, p->data + at, (size_t)n) != 0)) {
             AVPacket *np = av_packet_alloc();
             int rc = np == NULL || p->size > INT32_MAX - AV_INPUT_BUFFER_PADDING_SIZE - plen ? AVERROR(ENOMEM) : av_new_packet(np, p->size - n + plen);
@@ -7226,6 +7299,15 @@ static int32_t open_file(job_t *j, int i) {
             }
         }
     }
+    j->old_sps_len = 0;
+    if (st == 0 && j->video_index >= 0) {
+        AVCodecParameters *par = j->r->fmt->streams[j->video_index]->codecpar;
+        j->old_sps_len = old_studio_range(j->r->fmt, par, par->extradata, j->old_sps);
+        if (j->old_sps_len) {
+            int full = 0;
+            par->format = plain_format(par->format, &full);
+        }
+    }
     if (st == 0 && j->joined && j->want_video && j->video_index < 0) {
         st = PION_FFMPEG_E_NO_STREAM;
     }
@@ -7445,6 +7527,12 @@ static int job_step(job_t *j, int64_t *info) {
         return rc;
     }
     AVPacket *p = r->pkt;
+    if (j->old_sps_len && p->stream_index == j->video_index && (p->flags & AV_PKT_FLAG_KEY) != 0) {
+        rc = fix_old_packet(j, p);
+        if (rc < 0) {
+            return rc;
+        }
+    }
     if (j->copy.mode != 0 && is_mp4_eof_half_packet(r, p)) {
         return PION_FFMPEG_JOB_MORE; // half a packet, where an MP4 breaks off at EOF; other corruption falls back to re-encoding
     }
@@ -7780,6 +7868,9 @@ static int32_t start_copy(job_t *j, const char *in_url, const char *url, const i
     c->video = add_copied(w->fmt, in);
     if (c->video == NULL) {
         return PION_FFMPEG_E_NOMEM;
+    }
+    if (full_pixels(in->codecpar)) {
+        c->video->codecpar->color_range = AVCOL_RANGE_JPEG;
     }
     c->video_codec_id = id;
     c->rate = stream_frame_rate(j->r->fmt, j->r->fmt->streams[j->video_index]);
@@ -10650,7 +10741,7 @@ int64_t pion_ffmpeg_web_reader_config(int64_t h, int32_t index, uint8_t **out, i
              (avcodec_find_decoder(par->codec_id) == NULL && par->codec_id != AV_CODEC_ID_AV1))) {
             info[6] = -1;
         }
-        info[7] = par->color_range == AVCOL_RANGE_JPEG;
+        info[7] = full_pixels(par);
         info[8] = missing_from(r, r->fmt->streams[index]);
         info[9] = indexed_until(r, r->fmt->streams[index]);
         n = par->extradata_size;
@@ -10660,6 +10751,9 @@ int64_t pion_ffmpeg_web_reader_config(int64_t h, int32_t index, uint8_t **out, i
                 n = PION_FFMPEG_E_NOMEM;
             } else {
                 memcpy(*out, par->extradata, (size_t)n);
+                if (old_studio_range(r->fmt, par, *out, NULL)) {
+                    info[7] = 0;
+                }
             }
         }
     }

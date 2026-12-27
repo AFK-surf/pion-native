@@ -288,7 +288,7 @@ static void anything(fjob *j) {
     int64_t v;
     char b;
     int64_t me;
-    switch (any(&x, 12)) {
+    switch (any(&x, 13)) {
       case 0: works((int)any(&x, 300)); break;
       case 1: IS(pion_aio_sleep(j->io, any(&x, 2)), 0); break;
       case 2: case 3: takes_a_token(j, &x); break;
@@ -347,6 +347,9 @@ static void anything(fjob *j) {
         CHECK(this_tid() == tid && same_own(&s));
         break;
       }
+#ifdef __linux__
+      case 11: IS(kind_at(j->io, any(&x, 2) ? "/" : "/proc", 1), 1); break; /* the first one it knows from memory */
+#endif
       default: IS(pion_aio_check(j->io), 0);
     }
   }
@@ -925,7 +928,12 @@ static void test_held_guest(int over) {
 enum { AT_ITS_THREAD, NO_THREAD, IN_ITS_GROUP, BEHIND_A_GROUP }; /* where that one is; the last two with an Io of the task's own, asked for by name,
                                                                    * the last one with one core or two */
 enum { BY_STAY, BY_BATCH, BY_MUTEX };
-enum { CHECKS, TRIES_TO_TAKE, TRIES_TO_SEND, DRAINS, TAKES_ON, SPINS };
+enum { CHECKS, TRIES_TO_TAKE, TRIES_TO_SEND, DRAINS, TAKES_ON, ASKS_A_NAME };
+#ifdef __linux__
+#define SPINS (ASKS_A_NAME + 1)
+#else
+#define SPINS ASKS_A_NAME /* there it waits for each name */
+#endif
 static struct { int64_t inner; chan *none, *full, *one; } g_spins;
 static void spins_bound(fjob *j) {
   int64_t b = 0, v = 0, got = 0, gave = pion_aio_test_took(2);
@@ -942,7 +950,10 @@ static void spins_bound(fjob *j) {
     else if (j->limit == TRIES_TO_TAKE) CHECK(__wrap_pion_chan_recv_timeout(g_spins.none, 0, &got) != 1);
     else if (j->limit == TRIES_TO_SEND) CHECK(__wrap_pion_chan_try_send(g_spins.full, 1) != 1);
     else if (j->limit == DRAINS) IS(__wrap_pion_chan_try_drain(g_spins.none, &into, 1), 0);
-    else { /* there is always something */
+    else if (j->limit == ASKS_A_NAME) {
+      IS(kind_at(j->io, "/", 1), 1);
+      IS(pion_aio_test_alone(), j->a == AT_ITS_THREAD); /* from the first call on, or the others would wait until the system once does not know that name */
+    } else { /* there is always something */
       IS(pion_aio_chan_recv(j->io, g_spins.one, &got), 0);
       IS(pion_aio_chan_send(j->io, g_spins.one, got), 0);
     }

@@ -466,6 +466,12 @@ change or go. What to know before you try it:
   wait goes to those threads so no file operation runs on a thread's io_uring. Some file systems do not tell whether the page
   cache can answer: `tmpfs`, all of them on macOS and Windows, and often what a container sees as its own disk. There a small
   read is done at once as well, and goes to a thread for as long as such calls were seen to wait; larger ones always do.
+- `stat_file` on Linux: when the system has all of the path in memory, and the file lies on this machine (ext4, XFS, Btrfs, `tmpfs` from
+  Linux 6.1 on, and what a container lays over one of them), it is answered at once. Else one of those threads asks, as for all other calls
+  on a name: when something has to come from the disk first, on NFS, SMB, FUSE and FAT, in `/proc`, before Linux 5.12, and where a container
+  refuses `openat2` or `statx`. To ask at once takes a descriptor for a moment. Kernels without a fix of July 2024 (it is in Linux 6.10,
+  6.6.39, 6.1.98 and 5.15.163) tell whoever watches the file or its directory with inotify that it was opened and closed (`IN_OPEN`,
+  `IN_CLOSE_NOWRITE`). So a program that calls `stat_file` for a file each time it hears that goes round for ever there.
 - A task has its stack from its first step to its last, so ten thousand that never wait need one, for all of them. Whoever
   starts a task may let others go first, once 64 it started have not begun.
   A thread keeps up to 64 idle stacks once others have gone unused for a while.

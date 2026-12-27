@@ -30,6 +30,7 @@
 #include <sys/wait.h>
 #endif
 #ifdef __linux__
+#include <sys/mount.h> /* behind <linux/fs.h> that of Ubuntu 22.04 does not compile */
 #include <linux/audit.h>
 #include <linux/filter.h>
 #include <linux/io_uring.h>
@@ -37,7 +38,6 @@
 #include <sched.h>
 #include <semaphore.h>
 #include <stddef.h>
-#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -4232,6 +4232,9 @@ static void test_tasks_said_to_nobody(void) {
 #endif
 #if (defined(__linux__) || defined(__APPLE__)) && defined(FIBERS)
 #include "pion_aio_held_test.h"
+#ifdef __linux__
+#include "pion_aio_known_test.h"
+#endif
 #endif
 /* PION_AIO_ONLY=fibers, for whoever works on them: the sections of that name alone. */
 static int is_asked(const char *name) { const char *only = getenv("PION_AIO_ONLY"); return !only || !strcmp(only, name); }
@@ -4312,6 +4315,9 @@ int main(int argc, char **argv) {
   SECTION(PION_AIO_FIBERS, "tasks on epoll", without_ring(ALWAYS(test_tasks_all())));
 #endif
   SECTION(PION_AIO_EPOLL, "fallback", RUN(test_fallback(io > 0)));
+#ifdef FIBERS
+  if (!TSAN) SECTION(PION_AIO_FIBERS, "names", RUN(test_names_known()); RUN(test_names_in_vain()); RUN(test_names_held_up()); RUN(test_names_served()));
+#endif
   if (io > 0) {
 #ifdef FIBERS
     SECTION(PION_AIO_FIBERS, "held", test_held_ring());

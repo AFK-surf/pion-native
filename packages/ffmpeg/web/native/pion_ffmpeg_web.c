@@ -5001,7 +5001,7 @@ static int smart_measure_order(copied_t *c, reader_t *r, int stream, const int64
             continue;
         }
         order_t order = {{0}, 0};
-        rc = go_near(r, stream, p[0]);
+        rc = go_near(r, stream, p[0], PION_FFMPEG_UNKNOWN);
         for (int n = 0; rc >= 0 && n < ORDER_PICTURES && bytes < ORDER_BYTES;) {
             av_packet_unref(r->pkt);
             rc = next_packet(r, r->pkt);
@@ -7286,7 +7286,7 @@ static int enter_part(job_t *j) {
     // go_to looks for a keyframe of the stream that reader_start selected.
     int own = r->video.index;
     r->video.index = j->video_index;
-    int rc = go_to(r, to_us + r->start_us);
+    int rc = go_to(r, to_us + r->start_us, j->start_us + r->start_us);
     r->video.index = own;
     return rc;
 }
@@ -7368,7 +7368,7 @@ static int job_step(job_t *j, int64_t *info) {
         j->copy.has_held_pkt = 0;
         rc = 0;
     } else if (!j->video_over || !j->audio_over) {
-        rc = av_read_frame(r->fmt, r->pkt);
+        rc = read_on(r, r->pkt);
     }
     if (rc == AVERROR_EOF && (!j->video_over || !j->audio_over) && is_cut_short(j)) {
         return PION_FFMPEG_E_CUT_SHORT;
@@ -9010,7 +9010,7 @@ int32_t pion_ffmpeg_web_reader_scan(int64_t h, int64_t *until_us) {
     }
     int rc = 0;
     for (int n = 0; rc >= 0 && n < 256; n++) {
-        rc = av_read_frame(r->fmt, r->pkt);
+        rc = read_on(r, r->pkt);
         if (rc < 0) {
             break;
         }
@@ -9076,7 +9076,7 @@ static int cut_start(cut_t *c, int first) {
     // From one key picture before to the one before that, while they cannot be the start of anything.
     for (int64_t last = INT64_MAX; from >= 0;) {
         int64_t t = 0, dts = 0, landed = INT64_MAX;
-        int rc = go_near(c->r, c->stream, from);
+        int rc = go_near(c->r, c->stream, from, PION_FFMPEG_UNKNOWN);
         while (rc >= 0 && (rc = next_of_cut(c, &t, &dts)) > 0) {
             const AVPacket *p = c->r->pkt;
             if ((p->flags & AV_PKT_FLAG_DISCARD) != 0) {
@@ -9127,7 +9127,7 @@ static int cut_end(cut_t *c) {
     int beyond = 0;
     int64_t dts = 0;
     int64_t until = c->at_us - CUT_NEAR_US; // a picture from then on belongs to what follows
-    int rc = go_near(c->r, c->stream, until);
+    int rc = go_near(c->r, c->stream, until, PION_FFMPEG_UNKNOWN);
     // Enough of what follows to know of each picture whether a later one is shown before it.
     while (rc >= 0 && beyond < 4 * MOST_AHEAD && (rc = next_of_cut(c, &t[n], &dts)) > 0) {
         beyond += dts >= until;
@@ -9166,7 +9166,7 @@ static int cut_end(cut_t *c) {
 // one: then to that one.
 static int go_next_to(const cut_t *c) {
     reader_t *r = c->r;
-    int rc = go_near(r, c->stream, c->at_us - 1);
+    int rc = go_near(r, c->stream, c->at_us - 1, PION_FFMPEG_UNKNOWN);
     const AVIndexEntry *e = NULL;
     for (int i = 0; rc < 0 && (e = avformat_index_get_entry(r->fmt->streams[c->stream], i)) != NULL; i++) {
         if ((e->flags & AVINDEX_KEYFRAME) != 0) {
@@ -9681,7 +9681,7 @@ static int plan_seek_run(reader_t *r, int ai, int vi, int64_t start_us, int fres
     r->audio[0].index = ai;
     r->n_audio = 1;
     r->video.index = vi;
-    return go_to(r, start_us + r->start_us);
+    return go_to(r, start_us + r->start_us, start_us + r->start_us); // with the sound that lies before the pictures, as `enter_part`
 }
 
 int32_t pion_ffmpeg_web_sound_plan(const int64_t *readers, int32_t n_readers, const int64_t *runs, int32_t n_runs,
@@ -10123,7 +10123,7 @@ int32_t pion_ffmpeg_web_sound_plan(const int64_t *readers, int32_t n_readers, co
                     }
                 }
                 av_packet_unref(r->pkt);
-                int rc = av_read_frame(r->fmt, r->pkt);
+                int rc = read_on(r, r->pkt);
                 if (rc == AVERROR_EOF) {
                     break;
                 }
@@ -10224,7 +10224,7 @@ int64_t pion_ffmpeg_web_reader_sound(int64_t h, uint8_t **out, int64_t *info) {
         if (n != 0 || d->done) {
             break;
         }
-        int rc = r->eof ? AVERROR_EOF : av_read_frame(r->fmt, r->pkt);
+        int rc = r->eof ? AVERROR_EOF : read_on(r, r->pkt);
         if (rc == AVERROR_EOF) {
             r->eof = 1;
             rc = avcodec_send_packet(d->ctx, NULL);
@@ -10259,7 +10259,7 @@ int32_t pion_ffmpeg_web_reader_seek_video(int64_t h, int64_t at_us) {
         r->video.next_us = at_us;
         r->eof = 0;
         r->skip_us = PION_FFMPEG_UNKNOWN;
-        rc = go_to(r, at_us + r->start_us);
+        rc = go_to(r, at_us + r->start_us, PION_FFMPEG_UNKNOWN);
     }
     release(s);
     return rc < 0 ? status_of(rc) : 0;
@@ -10330,7 +10330,7 @@ int32_t pion_ffmpeg_web_reader_video(int64_t h, int64_t cut_end_us, int64_t stop
             }
             continue;
         }
-        rc = av_read_frame(r->fmt, r->pkt);
+        rc = read_on(r, r->pkt);
         if (rc == AVERROR_EOF) {
             r->eof = 1;
             avcodec_send_packet(d->ctx, NULL);

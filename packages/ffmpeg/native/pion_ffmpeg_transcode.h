@@ -590,21 +590,9 @@ static int32_t keep_packet(int64_t *all, packets_t *q, AVPacket *pkt, int64_t mo
     if (*all + bytes > most) {
         return PION_FFMPEG_E_LIMIT;
     }
-    if (q->n == q->cap) {
-        int cap = q->cap == 0 ? 16 : q->cap * 2;
-        AVPacket **at = realloc(q->at, (size_t)cap * sizeof(*at));
-        if (at == NULL) {
-            return PION_FFMPEG_E_NOMEM;
-        }
-        q->at = at;
-        q->cap = cap;
-    }
-    AVPacket *own = av_packet_alloc();
-    if (own == NULL) {
+    if (put_last(q, pkt) < 0) {
         return PION_FFMPEG_E_NOMEM;
     }
-    av_packet_move_ref(own, pkt);
-    q->at[q->n++] = own;
     *all += bytes;
     return 0;
 }
@@ -4204,7 +4192,7 @@ static int32_t seek_sources(transcode_t *t) {
             c->lead = lead;
         }
         if (lead >= 0 && (c->start_us > 0 || c->moved)) {
-            int rc = go_near(c->r, lead, c->start_us);
+            int rc = go_near(c->r, lead, c->start_us, c->start_us);
             if (rc < 0) {
                 return status_of(rc);
             }

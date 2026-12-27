@@ -1726,6 +1726,8 @@ test('plan() matches export() on seeded random edits across odd-audio clips', as
   await ffmpeg('-i', at('odd-full.mp4'), '-c', 'copy', at('odd-full.mkv'));
   await ffmpeg('-i', at('odd-full.mp4'), '-c', 'copy', '-movflags', '+frag_keyframe+empty_moov+default_base_moof', at('odd-full.frag.mp4'));
   await ffmpeg('-i', at('odd-full.mp4'), '-c', 'copy', at('odd-full.ts'));
+  // As films are sent live: each second of sound comes 1.5 s before the pictures that it belongs to.
+  await ffmpeg('-i', at('odd-full.mp4'), '-c', 'copy', '-audio_preload', '1500000', '-max_interleave_delta', '0', at('odd-ahead.mkv'));
   // Indexed MP4 with an 85 ms mid-run audio gap (4 AAC packets dropped at ~6 s): must stay sound:'copy' even under budget=0.
   await ffmpeg('-i', at('odd-full.mp4'), '-map', '0', '-c', 'copy', '-bsf:a', "noise=drop='between(n\\,280\\,283)'", '-movflags', '+faststart', at('odd-hole85.mp4'));
   // MKV whose audio runs 1 s past its 12 s video: end_copy() must not mistake the longer audio duration for truncation.
@@ -1743,7 +1745,7 @@ test('plan() matches export() on seeded random edits across odd-audio clips', as
 
   const hashSets = new Map();
   const getHashes = async (name) => {
-    const key = name === 'odd-full.ts' || name === 'odd-full.mkv' || name === 'odd-full.frag.mp4' ? 'odd-full.mp4' : name;
+    const key = ['odd-full.ts', 'odd-full.mkv', 'odd-full.frag.mp4', 'odd-ahead.mkv'].includes(name) ? 'odd-full.mp4' : name;
     if (!hashSets.has(key)) hashSets.set(key, new Set(await audioPacketHashes(at(key))));
     return hashSets.get(key);
   };
@@ -1760,8 +1762,10 @@ test('plan() matches export() on seeded random edits across odd-audio clips', as
       assert.deepEqual([res.copied, res.sound, res.fellBack], [true, 'copy', null], `odd-hole85 ${tag} budget=${budget} did=${JSON.stringify({ copied: res.copied, sound: res.sound, fellBack: res.fellBack })}`);
     }
   }
-  // 2) Unindexed MKV & fragmented MP4 with budget=0 jump to tail cleanly (1024-sample grid snap) and keep sound:'copy'.
-  for (const clip of ['odd-full.mkv', 'odd-full.frag.mp4']) {
+  // 2) Unindexed MKV & fragmented MP4 with budget=0 jump to tail cleanly (1024-sample grid snap) and keep sound:'copy',
+  //    also where the sound lies ahead of the pictures: behind the jump to a part, and to its tail, the plan has to look for it
+  //    as the export does.
+  for (const clip of ['odd-full.mkv', 'odd-full.frag.mp4', 'odd-ahead.mkv']) {
     for (const [tag, edit] of [
       ['cut-head', { parts: [{ startUs: 2 * S, endUs: 12 * S }] }],
       ['mid-cut', { parts: [{ startUs: 0, endUs: 4 * S }, { startUs: 8 * S, endUs: 12 * S }] }],

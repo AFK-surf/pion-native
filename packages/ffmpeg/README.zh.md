@@ -38,6 +38,7 @@
 | HDR：转成 SDR，或者保留 | 读：`ReadOptions.hdr`；写：`VideoConfig.transfer` 和 `VideoConfig.light` |
 | 用硬件编码、解码 | `VideoConfig.encoder`（`h264_videotoolbox`、`h264_nvenc`）、`ReadOptions.hardware`、`Clip.hardware` / `transcode(..., hardware=Hardware::Auto)` |
 | 解码出的画面留在显存里直接显示，不拷贝也不转换（macOS、iOS） | [`ReadOptions.surfaces` 和 `Reader::read_decoded`](#画面留在显存里surfaces) |
+| 跳转的画面还没解出来就改去别处，或者先显示路上的一张：拖进度条用得着 | `Reader::read_step`、`Reader::read_passed` |
 | 让文件大小接近指定的数 | 两遍编码：先 `measure`，再 `transcode`；用 `Writer` 时是 `Writer::measure` |
 | 放视频 | [`ffmpeg_player`](../ffmpeg_player/README.zh.md)；只把声音放出来：[`audio_out`](../audio_out/README.zh.md) |
 | 把说的话转成文字或字幕 | [`whisper`](../whisper/README.zh.md) |
@@ -609,7 +610,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 - **硬件编码**：`h264_videotoolbox`、`h264_mf` 之类和普通编码器一样接收画面。在 Windows 上，不写名字时会先试着打开一次 `h264_mf`，打不开就换成 `libopenh264`。在 Mac 上，芯片编不了的 H.264 会自动改用苹果的软件编码器，写了 `h264_videotoolbox` 也一样：宽或高超过 4096 时；机器没有编码芯片时（例如虚拟机）；芯片没有空位时，它同时只编大约 30 部片子，所有程序加在一起算。它慢一些，不认画质，只认码率。不想用它，就写 `options: [("allow_sw", "0")]`，这样的画面就会报错。HEVC 要写 `options: [("allow_sw", "1")]` 才会改用它，不写就是这个报错。只接收显存里画面的编码器（`h264_vaapi`），会由这个包把画面复制到系统默认的设备上；没有这样的设备时，`Writer::create` 失败。`h264_nvenc` 和 `hevc_nvenc`（8 位和 10 位）在 Tesla T4 上测过。VAAPI 编码还没有在真实设备上试过。
 - **硬件解码**：在 `ReadOptions` 里写 `hardware: ffmpeg::Hardware::Auto`，如果有 VideoToolbox、VAAPI、Direct3D 11 或 CUDA 设备，而且 FFmpeg 能用它解这条流，就交给它，否则用 FFmpeg 自己的解码器；`Reader::uses_hardware` 说明是不是芯片或显卡在解：用 FFmpeg 自己的解码器时是 `false`；Mac 上没有芯片能解 HEVC 时（例如在虚拟机里），VideoToolbox 会改用苹果的软件来解，这时也是 `false`。
   - 少数 H.264 和 HEVC 影片的流里写明要裁掉画面的左边或上边。在苹果系统上，这种影片用 FFmpeg 自己的解码器，因为 VideoToolbox 给出的画面裁错了位置。
-  - 在 Mac 上，开放 GOP 的 H.264 每次跳转都要重开 VideoToolbox 解码器，以免旧参考画面弄坏新画面（1080p 约 46 毫秒、4K 约 146 毫秒）；软件解码跳得快得多（约 3.8 / 16 毫秒），需要拖动找画面时不要开 `hardware`。
+  - 在 Mac 上，开放 GOP 的 H.264 每次跳转都要重开 VideoToolbox 解码器，以免旧参考画面弄坏新画面。跳到任意位置、解出那张画面要多久，在一台 M4 的 Mac mini 上量过，片子是 3840 x 2160、每秒 60 张、40 Mbit/s、每秒一个关键帧（各跳 12 次，取中间值）：这种 H.264 用显卡 266 毫秒，软件解码 124 毫秒；10 位的 HEVC 反过来，显卡 76 毫秒，软件解码 205 毫秒。所以在 H.264 里拖动找画面时不要开 `hardware`。
   - 设备在影片中途出错时，FFmpeg 自己的解码器从上一个关键帧接手，一直用到影片结束：画面不缺也不重复，只是下一张要多等一会儿，相当于从那个关键帧重新解码过来。为此 `Reader` 会保留从上一个关键帧起的数据包，最多 64 MiB；两个关键帧之间超过这个量时，`Reader::read_frame` 会返回设备的错误。
   - 用 VideoToolbox 和 CUDA 测过（Tesla T4，FFmpeg 6.1）。T4 解出的 H.264、VP9，以及 8 位和 10 位的 HEVC，和 FFmpeg 自己的解码器一个比特都不差；MPEG-2 和 Motion JPEG 有个别像素点最多差 11（满值 255）。T4 上测的是影片中途真实发生的故障，VideoToolbox 上是模拟的故障。VAAPI 和 Direct3D 11 还没有在真实设备上试过。
   - 它默认关闭：它省的主要是 CPU 的工作量，不一定更快。在一台同时忙着别的事的 Apple M5 Max 上，把 10 秒 3840 x 2160、每秒 30 帧的视频解成 RGBA：H.264 的 CPU 时间从 8.0 秒降到 0.9 秒，10 位 HEVC 从 26.2 秒降到 12.9 秒，但 H.264 并没有更早完成。帧是 `Bytes`，所以画面最后都会回到普通内存；在苹果系统上也[可以留在显存里](#画面留在显存里surfaces)。在 Android 上没有变化：MediaCodec 不在这几种之内。
@@ -624,6 +625,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
   - 浏览器里没有这个功能。
 - **按需取数据（`Feed`）**：这时 FFmpeg 不连接任何人，所以向谁要数据只由你的程序决定。放在 `Feed` 里的播放列表会被拒绝，和从内存打开时一样：[`ffmpeg_stream`](../ffmpeg_stream/README.zh.md) 用同样的方式播放 HLS 和 DASH。总大小必须事先知道。`Reader::open_feed`、`read_frame` 和 `seek` 会等取数据的线程：绝不要在那个线程上调用它们，也不要在不能等待的线程上调用。如果那个线程没了或卡住了，等到 `timeout_ms`（默认 30 秒）内没有来任何需要的数据，它们就返回 `FEED_TIMEOUT`；只要来了一个需要的字节，就重新计时。调用 `Feed::fail` 之后，会立即返回 `FEED_FAILED`。这类失败绝不会被当成影片结束，而且这个 `Reader` 从此一直是失败状态。浏览器里没有这个功能。
 - **按顺序送数据（`Parts`）**：用于从第一个字节到最后一个字节依次到来、谁也不知道总大小的输入，例如网络流里一段接一段的分片：用 `Parts::give` 送进去，用 `Reader::open_parts` 读（支持 MPEG-TS、分段 MP4、ADTS、MP3，写了 `input` 时还有没有文件头的裸数据）。`give` 从不等待，所以要看着 `Parts::waiting`，别让内存无限增长；每用完一段，`Bell`（用来叫醒等待线程的铃）会响一次。在这种输入上，`seek` 只能往后跳，`info` 也不知道总时长。`ffmpeg_stream` 就是用它做的。
+- **去某个位置的路上**：`seek` 之后，要从前面的关键帧开始一张一张解过去，4K 影片可能要一秒多，`read_frame` 和 `read_decoded` 要等那个位置的画面出来才返回。`Reader::read_step` 每解一张就返回一次，路过的给 `Step::Passed(pts_us, duration_us)`，不拷贝也不转换。这样用户拖进度条时，播放器马上就能 `seek` 到下一处，也可以先显示刚路过的那一张：用 `Reader::read_passed` 拿。`seek` 到片尾后面时，等 `read_step` 返回 `None`，它给的就是影片的最后一张。
 - **转色前跳过过期画面**：`Reader::set_video_skip_before(Some(min_pts_us))` 会在 GPU 回读、色彩转换与 RGBA 分配之前丢弃结束时间（`pts_us + duration_us`）不晚于 `min_pts_us` 的视频帧，不影响音频，也不破坏参考帧（含 B 帧），并保留最近跳过的末帧以保证片尾仍能停在最后一张画面。传 `None` 或 `seek` 会清空门槛；`Reader::take_skipped_video()` 返回并清零已跳过的帧数。当解码本身慢于实时时，`Reader::set_video_discard(VideoDiscard::NonRef)` 可让解码器跳过非参考帧（VP9、AV1 几乎没有非参考帧，应直接跳关键帧；`seek` 会重置为 `Default`），`Reader::seek_keyframe_after(min_pts_us)` 则直接向前跳到不早于 `min_pts_us` 的首个关键帧而不做逐帧追赶（若无更晚关键帧或输入不可跳转，返回 `Ok(false)` 且不改变当前位置）。
 - **没有的**：把图片形式的字幕（PGS、DVD、DVB）读成文字，因为这里不认图片里的字。它们可以[画到画面上，也可以读成图片](#图片形式的字幕subtitlereader)，还可以原样复制。
 

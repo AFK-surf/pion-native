@@ -1,6 +1,9 @@
-// Pictures that stay in the memory of the video hardware (`Reader::read_decoded`, `Surface`).
+// Pictures that stay in the memory of the video hardware (`Reader::read_decoded`, `Surface`), and those on the way to a place
+// (`Reader::read_step`).
 
 extern "C" fn pion_ffmpeg_reader_next_decoded(h : Int64, out : Ptr, info : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_reader_next_step(h : Int64, out : Ptr, info : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_reader_passed(h : Int64, out : Ptr, info : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_reader_surfaces(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_surface_borrow(h : Int64, picture : Ptr, hold : Ptr) -> Int
 extern "C" fn pion_ffmpeg_surface_return(hold : Ptr) -> Unit
@@ -13,6 +16,15 @@ pub enum Decoded {
   Surface(Surface)
   /// Sound, or a picture as `Reader::read_frame` gives it.
   Frame(Frame)
+}
+
+/// What `Reader::read_step` gives.
+pub enum Step {
+  /// What `Reader::read_decoded` gives.
+  Here(Decoded)
+  /// A picture before the place that `Reader::seek` was asked for: its `pts_us` and `duration_us`. It was only decoded, because
+  /// those behind it need it, and neither copied nor converted. `Reader::read_passed` gives it.
+  Passed(Int64, Int64)
 }
 
 /// A picture in the memory of the video hardware. **Always `close` it**: it is not freed by itself, and one of 3840 x 2160
@@ -60,12 +72,51 @@ pub fn PixelBuffer::ptr(self : PixelBuffer) -> Ptr {
 pub fn Reader::read_decoded(self : Reader) -> Result[Option[Decoded], FfmpegError] {
   let cell = unsafe { ptr_alloc(96L) }
   let n = unsafe { pion_ffmpeg_reader_next_decoded(self.handle, cell, ptr_offset(cell, 8L)) }
+  let decoded = unsafe { decoded_in(self.handle, cell, n) }
+  unsafe { ptr_free(cell) }
+  decoded
+}
+
+/// `read_decoded`, but it comes back on the way to a place, too. Behind a `seek` every picture from the keyframe on has to be
+/// decoded, which can take more than a second in 4K, and `read_frame` and `read_decoded` come back only with the one that is
+/// shown there. This also says `Passed` for each picture before it, so a program that is to be somewhere else by then can `seek`
+/// at once: a player whose user drags a pointer along the film. And it can show one of them meanwhile (`read_passed`).
+pub fn Reader::read_step(self : Reader) -> Result[Option[Step], FfmpegError] {
+  let cell = unsafe { ptr_alloc(96L) }
+  let n = unsafe { pion_ffmpeg_reader_next_step(self.handle, cell, ptr_offset(cell, 8L)) }
+  let step = if n > 0L && unsafe { ptr_read_i64(cell, 8L) } == PASSED {
+    Ok(Some(Step::Passed(unsafe { ptr_read_i64(cell, 16L) }, unsafe { ptr_read_i64(cell, 24L) })))
+  } else {
+    match unsafe { decoded_in(self.handle, cell, n) } {
+      Ok(Some(decoded)) => Ok(Some(Step::Here(decoded)))
+      Ok(None) => Ok(None)
+      Err(e) => Err(e)
+    }
+  }
+  unsafe { ptr_free(cell) }
+  step
+}
+
+/// The picture of the last `Step::Passed`, as `read_decoded` gives one. It is there until the next picture is given or `seek` is
+/// called, and `None` then. Behind a `seek` past the end of the film, once `read_step` has said `None`, it is the last one that
+/// the film has.
+pub fn Reader::read_passed(self : Reader) -> Result[Option[Decoded], FfmpegError] {
+  let cell = unsafe { ptr_alloc(96L) }
+  let n = unsafe { pion_ffmpeg_reader_passed(self.handle, cell, ptr_offset(cell, 8L)) }
+  let decoded = unsafe { decoded_in(self.handle, cell, n) }
+  unsafe { ptr_free(cell) }
+  decoded
+}
+
+let PASSED : Int64 = 4L // PION_FFMPEG_KIND_PASSED
+
+// What a call put into `cell`, the pointer and then the row about it, when it returned `n`.
+unsafe fn decoded_in(handle : Int64, cell : Ptr, n : Int64) -> Result[Option[Decoded], FfmpegError] {
   if n <= 0L {
-    unsafe { ptr_free(cell) }
     return if n == 0L { Ok(None) } else { Err(error_from_status(n.to_int())) }
   }
   let about = fn(i : Int) -> Int64 { unsafe { ptr_read_i64(cell, (8 + i * 8).to_int64()) } }
-  let decoded = if about(0) == 1L && about(5) == 1L {
+  if about(0) == 1L && about(5) == 1L {
     let surface = Surface::{
       handle: about(6),
       pts_us: about(1),
@@ -77,15 +128,12 @@ pub fn Reader::read_decoded(self : Reader) -> Result[Option[Decoded], FfmpegErro
       shown_width: about(9).to_int(),
       shown_height: about(10).to_int(),
     }
-    Ok(Some(Decoded::Surface(surface)))
-  } else {
-    match unsafe { frame_in(self.handle, cell, n) } {
-      Ok(frame) => Ok(Some(Decoded::Frame(frame)))
-      Err(e) => Err(e)
-    }
+    return Ok(Some(Decoded::Surface(surface)))
   }
-  unsafe { ptr_free(cell) }
-  decoded
+  match unsafe { frame_in(handle, cell, n) } {
+    Ok(frame) => Ok(Some(Decoded::Frame(frame)))
+    Err(e) => Err(e)
+  }
 }
 
 /// How many pictures of this reader are held: 0 once each `Surface` is closed.

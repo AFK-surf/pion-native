@@ -120,6 +120,7 @@ extern "C" {
 #define PION_FFMPEG_KIND_VIDEO    1
 #define PION_FFMPEG_KIND_AUDIO    2
 #define PION_FFMPEG_KIND_SUBTITLE 3
+#define PION_FFMPEG_KIND_PASSED   4 // `reader_next_step` alone
 
 // Pictures are RGBA: 4 bytes a pixel, or where a configuration says DEEP or WIDE 8, as 16-bit numbers in the order of
 // the machine (little-endian on every one that this runs on). How their colours are to be read:
@@ -382,6 +383,13 @@ const uint8_t *pion_ffmpeg_late_bytes(const uint8_t *picture);
 // the left or the top come as `reader_next_late` gives them, with 0 in info[5]. With as many held as RCFG_SURFACES says the
 // call answers E_SURFACES_HELD, and what comes next, sound too, waits.
 int64_t pion_ffmpeg_reader_next_decoded(int64_t h, uint8_t **out, int64_t *info);
+// `reader_next_decoded`, but it comes back for each picture too that is decoded only because one behind it needs it, between the
+// keyframe and the place that `reader_seek` was asked for: it returns 1 then, info[0] is KIND_PASSED, info[1] and info[2] are its
+// times, and nothing was copied. So whoever wants to be somewhere else by now need not wait for the rest of the way.
+int64_t pion_ffmpeg_reader_next_step(int64_t h, uint8_t **out, int64_t *info);
+// The picture that `reader_next_step` passed last, given as `reader_next_decoded` gives one, as often as it is asked for. 0: there
+// is none, since the next one was given or the reader went elsewhere.
+int64_t pion_ffmpeg_reader_passed(int64_t h, uint8_t **out, int64_t *info);
 // How many pictures of this reader are held.
 int32_t pion_ffmpeg_reader_surfaces(int64_t h);
 

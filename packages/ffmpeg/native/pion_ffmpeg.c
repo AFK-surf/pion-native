@@ -2473,6 +2473,9 @@ typedef struct reader {
     int64_t last_skipped_dur;
 
     int may_stay; // the caller of this call takes a surface too
+    int in_steps; // and hears of each picture before `skip_us`
+    AVFrame *passed; // the last of those, as it was decoded, until the next picture is given; empty: none
+    int64_t passed_pts, passed_dur;
     int want_w, want_h, want_rate, want_channels, want_float, threads, upright, to_sdr, hardware, deep;
     int by_command; // opens an MPEG-TS as the `ffmpeg` command does, which looks for the streams of every programme
     int uncut; // the decoders leave the edge that the codec wants cut off to the caller
@@ -2499,6 +2502,7 @@ static int begins_inside(const AVCodecParameters *par, const AVPacket *pkt);
 static void cut_learn(reader_t *r, int64_t at, const uint8_t *p, int n);
 static int read_any(reader_t *r, AVPacket *pkt);
 static int read_whole(reader_t *r, AVPacket *pkt);
+static int is_half(const reader_t *r, const AVPacket *pkt);
 static void forget_end(reader_t *r);
 static void learn_reach(reader_t *r);
 static int went_by(const reader_t *r);
@@ -2697,6 +2701,7 @@ static void reader_free(reader_t *r) {
     av_packet_free(&r->pkt);
     av_frame_free(&r->frame);
     av_frame_free(&r->last_skipped);
+    av_frame_free(&r->passed);
     av_frame_free(&r->fetched);
     if (r->has_last_skipped) {
         av_frame_unref(r->last_skipped);
@@ -3084,6 +3089,7 @@ static int leave_device(reader_t *r) {
     r->video.ctx = c;
     r->video.ctx->skip_frame = r->video_discard;
     av_frame_free(&r->fetched);
+    av_frame_free(&r->passed);
     if (r->has_last_skipped) {
         av_frame_unref(r->last_skipped);
         r->has_last_skipped = 0;
@@ -4928,6 +4934,46 @@ static int32_t capture_next(reader_t *r) {
 }
 #endif
 
+// The picture in `r->frame` lies before the place that was asked for, and the caller wants to hear of it. It is kept, so that he
+// can have it.
+static int64_t pass(reader_t *r, int64_t pts, int64_t dur, int64_t *info) {
+    av_frame_free(&r->passed);
+    r->passed = av_frame_alloc();
+    if (r->passed == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    av_frame_move_ref(r->passed, r->frame);
+    r->passed_pts = pts;
+    r->passed_dur = dur;
+    info[0] = PION_FFMPEG_KIND_PASSED;
+    info[1] = pts;
+    info[2] = dur;
+    info[8] = r->video.index;
+    return 1;
+}
+
+// Gives the picture that was passed last, as often as he asks before the next one is given.
+static int64_t give_passed(reader_t *r, uint8_t **out, int64_t *info) {
+    if (r->passed == NULL) {
+        return 0;
+    }
+    int stay = stays(r, r->passed);
+    if (stay && is_full(r)) {
+        return PION_FFMPEG_E_SURFACES_HELD;
+    }
+    int rc = av_frame_ref(r->frame, r->passed); // empty: none waits there as long as one was passed
+    if (rc < 0) {
+        return status_of(rc);
+    }
+    info[8] = r->video.index;
+    rc = stay ? 0 : fetch(r);
+    int64_t n = rc < 0 ? (leave_device(r) ? 0 : status_of(rc))
+                : stay ? give_surface(r, r->passed_pts, r->passed_dur, out, info)
+                       : give_video(r, r->passed_pts, r->passed_dur, out, info);
+    av_frame_unref(r->frame);
+    return n;
+}
+
 // One frame of `d` if its decoder has one: its length, 0 when it needs input or is done.
 static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *info) {
     while (d->index >= 0 && !d->done) {
@@ -4988,6 +5034,10 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
         int64_t next_us = d->next_us;
         frame_times(r, d, &pts, &dur);
         int skip_seek = (r->skip_us != PION_FFMPEG_UNKNOWN && pts < r->skip_us && pts + dur <= r->skip_us);
+        int is_step = skip_seek && r->in_steps && d == &r->video;
+        if (d == &r->video && !is_step) {
+            av_frame_free(&r->passed);
+        }
         if (!skip_seek && d->from_us != PION_FFMPEG_UNKNOWN) {
             if (pts < d->from_us && pts + dur <= d->from_us) {
                 skip_seek = 1;
@@ -5035,6 +5085,9 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
             if (n > 0) {
                 d->gave = 1;
             }
+        }
+        if (is_step) {
+            n = pass(r, pts, dur, info);
         }
         av_frame_unref(r->frame);
         if (n >= 0 && r->fetched != NULL) {
@@ -5226,21 +5279,25 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
     }
 }
 
-// `may_stay`: the caller takes a picture that stayed where it is, too.
-static int64_t reader_next_as(int64_t h, uint8_t **out, int64_t *info, int may_stay) {
+// What the caller takes: every picture as RGBA; one that stayed where it is too; the same, and word of each that is passed on
+// the way to a place; the last of those.
+enum { AS_RGBA, AS_IT_LIES, IN_STEPS, THE_PASSED };
+
+static int64_t reader_next_as(int64_t h, uint8_t **out, int64_t *info, int how) {
     if (out == NULL || info == NULL) {
         return PION_FFMPEG_E_BAD_ARG;
     }
     *out = NULL;
-    memset(info, 0, (may_stay ? 11 : 9) * sizeof(*info));
+    memset(info, 0, (how == AS_RGBA ? 9 : 11) * sizeof(*info));
     pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
     if (s == NULL) {
         return PION_FFMPEG_E_BAD_HANDLE;
     }
     reader_t *r = s->obj;
     NET_ENTER(r);
-    r->may_stay = may_stay;
-    int64_t n = reader_next(r, out, info);
+    r->may_stay = how != AS_RGBA;
+    r->in_steps = how == IN_STEPS;
+    int64_t n = how == THE_PASSED ? give_passed(r, out, info) : reader_next(r, out, info);
     int is_picture = n > 0 && info[0] == PION_FFMPEG_KIND_VIDEO, stayed = is_picture && info[5] == 1;
     if (is_picture && !stayed) {
         ((late_t *)*out)->owner = h;
@@ -5263,7 +5320,7 @@ static int64_t reader_next_as(int64_t h, uint8_t **out, int64_t *info, int may_s
 }
 
 int64_t pion_ffmpeg_reader_next_late(int64_t h, uint8_t **out, int64_t *info) {
-    return reader_next_as(h, out, info, 0);
+    return reader_next_as(h, out, info, AS_RGBA);
 }
 
 int32_t pion_ffmpeg_reader_picture(int64_t h, uint8_t *picture, uint8_t *to, int64_t len) {
@@ -5331,16 +5388,17 @@ int pion_ffmpeg_test_has_device(int64_t h) { // 2 = one that says where a pictur
 // The reader goes elsewhere: what it kept for the place where it was is of no use any more.
 static void forget_place(reader_t *r) {
     hw_keep_reset(&r->keep);
+    av_frame_free(&r->passed);
     if (r->waits) {
         av_frame_unref(r->frame);
         r->waits = 0;
     }
 }
 
-// Whether `st` from here on starts with a keyframe due by `limit`. Consumes packets.
+// Whether `st` from here on starts with a keyframe due by `limit`. Consumes packets. One that is cut short is none.
 static int starts_by(reader_t *r, const AVStream *st, int64_t limit) {
     while (av_read_frame(r->fmt, r->pkt) >= 0) {
-        int key = r->pkt->stream_index == st->index && (r->pkt->flags & AV_PKT_FLAG_KEY) != 0;
+        int key = r->pkt->stream_index == st->index && (r->pkt->flags & AV_PKT_FLAG_KEY) != 0 && !is_half(r, r->pkt);
         int64_t t = r->pkt->pts != AV_NOPTS_VALUE ? r->pkt->pts : r->pkt->dts;
         av_packet_unref(r->pkt);
         if (key) {

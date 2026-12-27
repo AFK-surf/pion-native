@@ -125,3 +125,75 @@ test "surfaces: what cannot go with them is refused" {
   }
   expect(FfmpegError::Other(SURFACES_HELD).message().contains("surfaces"), "words for it")
 }
+
+test "steps: each picture on the way to a place is told and can be had, and the rest is as without" {
+  let film = film_for_surfaces()
+  let options = ReadOptions::{ ..read_options(), hardware: Hardware::Auto }
+  let plain = ok_or_panic(Reader::open_bytes(film, options), "open")
+  let all : Array[VideoFrame] = []
+  let mut more = true
+  while more {
+    match ok_or_panic(plain.read_frame(), "read_frame") {
+      Some(Video(f)) => all.push(f)
+      Some(Audio(_)) => ()
+      None => {
+        more = false
+      }
+    }
+  }
+  ok_or_panic(plain.close(), "close")
+  let same = fn(got : Option[Decoded], want : VideoFrame) -> Unit {
+    match got {
+      Some(Decoded::Surface(s)) => {
+        same_picture(ok_or_panic(s.rgba(), "rgba"), want)
+        expect(ok_or_panic(s.with_pixel_buffer(fn(p) { !ptr_is_null(p.ptr()) }), "with_pixel_buffer"), "the system's own")
+        ok_or_panic(s.close(), "close a surface")
+      }
+      Some(Decoded::Frame(Video(f))) => same_picture(f, want)
+      _ => panic("no picture")
+    }
+  }
+  for surfaces in [0, 2] {
+    let r = ok_or_panic(Reader::open_bytes(film, ReadOptions::{ ..options, surfaces }), "open")
+    for to in [FRAMES - 1, 20, FRAMES, 3] {
+      ok_or_panic(r.seek(if to < FRAMES { all[to].pts_us } else { 9000000L }), "seek")
+      let mut last = -1
+      let mut here = false
+      while !here {
+        match ok_or_panic(r.read_step(), "read_step") {
+          Some(Step::Passed(pts_us, duration_us)) => {
+            let mut i = last + 1
+            while last < 0 && i < to && all[i].pts_us < pts_us {
+              i += 1 // up to the keyframe
+            }
+            expect(i < to && all[i].pts_us == pts_us && all[i].duration_us == duration_us, "passed " + pts_us.to_string())
+            last = i
+            if i % 2 == 0 {
+              same(ok_or_panic(r.read_passed(), "read_passed"), all[i])
+              same(ok_or_panic(r.read_passed(), "read_passed"), all[i])
+            }
+          }
+          Some(Step::Here(Decoded::Frame(Audio(_)))) => ()
+          Some(Step::Here(d)) => {
+            same(Some(d), all[to])
+            here = true
+          }
+          None => {
+            expect(to == FRAMES && last == FRAMES - 1, "the end")
+            here = true
+          }
+        }
+      }
+      expect(to == 0 || last < 0 || last == to - 1, "all up to it")
+      let left = ok_or_panic(r.read_passed(), "read_passed")
+      if to == FRAMES {
+        same(left, all[last]) // what a player stays with
+      } else {
+        expect(left.is_none(), "none is left")
+      }
+    }
+    ok_or_panic(r.close(), "close")
+    expect_err(r.read_step(), FfmpegError::BadHandle, "read_step after close")
+    expect_err(r.read_passed(), FfmpegError::BadHandle, "read_passed after close")
+  }
+}

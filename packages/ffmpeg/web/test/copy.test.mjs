@@ -139,8 +139,7 @@ before(async () => {
       });
     };
     window.storedFiles = async () => {
-      const names = [];
-      for await (const name of (await navigator.storage.getDirectory()).keys()) names.push(name);
+      const names = await storedNames();
       return names.length;
     };
   });

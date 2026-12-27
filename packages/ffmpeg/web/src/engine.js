@@ -15,7 +15,7 @@ import {
   AUDIO_BIT_RATE, canvasOf, complete, completeOverlay, completeSound, editedSize, fitInside, fitShortSide, frameNumberAt, frameStartUs, framesUntil, gifSize, isSeen, lengthUs, MAX_OVERLAYS, MAX_SOUNDS, outputRate, SOUND_RATE, uprightSize, videoBitRate,
 } from './edit.js';
 import { coverContains, coverGrid, coverRect, coverStrength } from './cover.js';
-import { MEMORY_LIMIT, reserve, sweepPrivate } from './files.js';
+import { MEMORY_LIMIT, reserve, storageReply, sweepPrivate } from './files.js';
 import { heard } from './mix.js';
 import { motionAt, motionDurs, wholeBox } from './motion.js';
 import { Playback } from './playback.js';
@@ -35,7 +35,7 @@ export class EngineError extends Error {
     this.name = 'EngineError';
     this.reason = reason;
     this.code = code; // FFmpeg's, where it was FFmpeg
-    this.outside = outside; // 'decode', 'encode' or 'draw', where it was the browser
+    this.outside = outside; // 'decode', 'encode', 'draw' or 'storage', where it was the browser
     if (file !== undefined) this.file = file; // of joined ones, the number of the one that it is about
     this.sound = sound; // the number of the one among `sounds` that it was, where it was one
     this.atUs = atUs ?? null; // how far the file could be read, where reading it failed
@@ -51,6 +51,23 @@ const checked = (work, about) => {
     throw error instanceof RangeError ? new EngineError({ reason: 'bad-edit', message: error.message, ...about }) : error;
   }
 };
+
+const STORAGE_MS = 30_000;
+const lostOutput = () => new EngineError({ reason: 'file-gone', outside: 'storage', message: 'The exported file cannot be read.' });
+
+// A File still reports its original size after its backing file has gone.
+async function checkOutput({ file, bytes, storedIn }, signal) {
+  if (!(bytes > 0) || file?.size !== bytes) throw lostOutput();
+  if (storedIn !== 'private') return;
+  try {
+    const edges = [file.slice(0, 1), file.slice(-1)];
+    const read = await storageReply(Promise.all(edges.map((part) => part.arrayBuffer())), STORAGE_MS, signal);
+    if (read.every((part) => part.byteLength === 1)) return;
+  } catch {
+    if (signal?.aborted) throw cancelled();
+  }
+  throw lostOutput();
+}
 
 // A worker with calls that can be cancelled.
 class Remote {
@@ -83,13 +100,25 @@ class Remote {
   }
 
   /** `settle`: a cancelled call waits until the worker has cleaned up. */
-  call(op, message, { onProgress, signal, settle = false } = {}) {
+  call(op, message, { onProgress: progress, signal, settle = false } = {}) {
     if (signal?.aborted) return Promise.reject(cancelled());
     if (this.worker === undefined) this.spawn();
     const id = ++this.last;
     return new Promise((resolve, reject) => {
       let patience;
+      // Time the close and the reply, not the writes or the final flush to disk.
+      // Progress reaching 1 can still be followed by more work or a retry.
+      const onProgress = op === 'export' || op === 'denoiseSound' ? (info) => {
+        if (info.closing === undefined) return progress?.(info);
+        if (signal?.aborted) return; // cancellation has its own deadline
+        if (info.closing) patience ??= setTimeout(() => this.stop(lostOutput()), STORAGE_MS);
+        else {
+          clearTimeout(patience);
+          patience = undefined; // a different codec may now get another attempt
+        }
+      } : progress;
       const cancel = () => {
+        clearTimeout(patience);
         this.worker.postMessage({ op: 'cancel', target: id });
         if (!settle) return this.waiting.get(id).reject(cancelled());
         // One picture is the longest it can be deaf; a worker that stays so is ended.
@@ -420,24 +449,50 @@ class Media {
     this.check();
     if (signal?.aborted) throw cancelled();
     if (!this.audio?.decodable) return null;
-    if (this._denoisedBlob !== undefined) return this._denoisedBlob;
+    if (this._denoisedBlob !== undefined && !this._denoisedPlace) return this._denoisedBlob;
 
     if (this._denoiseJob === null) {
       const job = { abort: new AbortController(), waiters: 0, listeners: new Set() };
       job.promise = (async () => {
+        // Eviction may have taken the cached WAV while the source is still
+        // open. Check it once for everyone waiting on this job.
+        const hold = this._denoisedPlace;
+        const { signal } = job.abort;
+        if (hold) {
+          let file;
+          try {
+            file = await storageReply(hold.place.file(), STORAGE_MS, signal);
+            await checkOutput({ file, bytes: this._denoisedBlob.size, storedIn: 'private' }, signal);
+          } catch {
+            if (signal.aborted) throw cancelled();
+            this._denoisedPlace = null;
+            this._denoisedBlob = undefined;
+            hold.release();
+            file = null;
+          }
+          if (signal.aborted) throw cancelled();
+          if (file) {
+            this._denoisedBlob = file;
+            for (const fn of job.listeners) fn(1);
+            return file;
+          }
+        }
         const place = await reserve('wav');
         let result;
         try {
           result = await this.ask(
             'denoiseSound',
-            { name: place?.name ?? null },
+            { target: place?.target },
             {
-              signal: job.abort.signal,
+              signal,
+              settle: true,
               onProgress: (p) => {
                 for (const fn of job.listeners) fn(p);
               },
             },
           );
+          if (result.storedIn === 'private') await checkOutput({ ...result, file: result.blob }, signal);
+          if (signal.aborted) throw cancelled();
         } catch (error) {
           await place?.letGo();
           throw error;
@@ -852,7 +907,6 @@ class Media {
     const { engine } = this;
     const all = this.completed(edit);
     const place = handle || sink === 'memory' ? null : await reserve(format);
-    let result;
     let releaseDenoised = null;
     try {
       if (engine.closed) throw closed('engine'); // meanwhile, and nothing would end what begins now
@@ -884,7 +938,7 @@ class Media {
         engine.screen.tell('rest', { keepGpu: true });
       }
       const rawResult = await engine.exporter.call('export', {
-        file: this.fileFor(all), edit: this.given(edit), size, format, copy, sound: format !== 'gif' && this.hasSound(all), sounds: readySounds, overlays, handle, name: place?.name, sink, compact: engine.compact, probeCache: engine.probeCache, soundCalibration: engine.soundCalibration, encoderMemory: engine.encoderMemory,
+        file: this.fileFor(all), edit: this.given(edit), size, format, copy, sound: format !== 'gif' && this.hasSound(all), sounds: readySounds, overlays, handle, target: place?.target, sink, compact: engine.compact, probeCache: engine.probeCache, soundCalibration: engine.soundCalibration, encoderMemory: engine.encoderMemory,
       }, {
         onProgress: emitProgress && denoiseShare > 0
           ? (info) => emitProgress({ ...info, progress: denoiseShare + (info.progress ?? 0) * (1 - denoiseShare) })
@@ -896,21 +950,27 @@ class Media {
       if (_probeCache) Object.assign(engine.probeCache, _probeCache);
       if (_soundCalibration) Object.assign(engine.soundCalibration, _soundCalibration);
       engine.mergeEncoderMemory(_encoderMemory);
-      result = cleanResult;
+      const temporary = cleanResult.storedIn === 'private';
+      await checkOutput(cleanResult, signal);
+      if (temporary && (signal?.aborted || engine.closed)) throw cancelled();
+      if (!temporary) await place?.letGo();
+
+      // Only a complete, readable file can replace the previous one. The browser may
+      // clear storage during removal as well, so check again before handing it over.
+      if (engine.exported) {
+        await engine.exported();
+        engine.exported = null;
+        if (temporary) await checkOutput(cleanResult);
+      }
+      if (temporary) engine.exported = place.letGo;
+      const release = temporary ? place.letGo : async () => {};
+      return { ...cleanResult, width: size.width, height: size.height, release };
     } catch (error) {
       await place?.letGo();
       throw error;
     } finally {
       releaseDenoised?.();
     }
-    if (result.storedIn !== 'private') await place?.letGo();
-    const release = async () => {
-      if (result.storedIn === 'private') await place.letGo();
-    };
-    const before = engine.exported;
-    engine.exported = release;
-    await before?.();
-    return { ...result, width: size.width, height: size.height, release };
   }
 
   /** Ends what is made of the file, but not an export. */
@@ -1047,7 +1107,7 @@ const NOTHING = { streams: [], video: null, audio: null, durationUs: 0, format: 
 
 /** Denoises `list` of `Media` instances one at a time, reporting duration-weighted overall progress (0..1) via `onProgress`. */
 async function denoiseSequential(list, { signal, onProgress } = {}) {
-  const todo = list.filter((m) => m._denoisedBlob === undefined);
+  const todo = list.filter((m) => m._denoisedBlob === undefined || m._denoisedPlace);
   if (todo.length === 0) {
     if (list.length > 0) onProgress?.(1);
     return;

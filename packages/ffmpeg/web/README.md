@@ -109,7 +109,7 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 | `media.play(edit, { fromUs, maxWidth, maxHeight, sounds, onPicture, onState, takesOver, shiftUs, sameUntilUs })` | a `Playback`, see below; it ends the one before (or can crossfade from `takesOver` when it is playing) |
 | `media.thumbnails(times, onPicture, { edit, maxWidth, maxHeight, signal })` | `onPicture({ index, atUs, bitmap })` for each time; where FFmpeg has to decode, the key picture before it |
 | `media.peaks(count, { onProgress, signal })` | a `Float32Array`: the loudest of each stretch of the file across channels at 48 kHz, 0 to 1; `no-sound` where it has none |
-| `media.denoise({ onProgress, signal })` | speech denoising via standalone `xiph/rnnoise` v0.1.1 Wasm (`dist/rnnoise.wasm`, BSD-3-Clause, lazy-loaded on first use): streams in 30 s chunks across up to 2 Web Workers (reverse-2 s warmup at the start, forward-2 s overlap at chunk seams, identical L/R mono dedup) directly into OPFS private storage (memory `Blob` fallback) as a cached 48 kHz PCM16 WAV `File`/`Blob` (or `null` where the file has no decodable sound). The returned `File` is only readable until `media.close()` |
+| `media.denoise({ onProgress, signal })` | speech denoising via standalone `xiph/rnnoise` v0.1.1 Wasm (`dist/rnnoise.wasm`, BSD-3-Clause, lazy-loaded on first use): streams in 30 s chunks across up to 2 Web Workers (reverse-2 s warmup at the start, forward-2 s overlap at chunk seams, identical L/R mono dedup) directly into OPFS private storage (memory `Blob` fallback) as a cached 48 kHz PCM16 WAV `File`/`Blob` (or `null` where the file has no decodable sound). If the browser removes the cached WAV, the next request cleans the speech again from the source. The returned `File` cannot be read after `media.close()` |
 | `media.loudness({ denoise, signal })` | integrated loudness of the file as output in LUFS (ITU-R BS.1770-4; dual-mono for mono files, float stereo downmix for multichannel), or `null` where it has no sound, is shorter than 0.4 s, or is silent; reuses `peaks()` when already measured, and measures the denoised track (cached separately) when `denoise: true` |
 | `media.samples({ startUs, endUs, signal })` | a `Float32Array`: the sound of that stretch of the file, at most ten minutes, as what recognizes speech takes it: one channel, 16000 samples a second, silent where there is none; `no-sound` where the file has none, `incomplete` where it breaks off |
 | `media.lengthUs(edit)` | how long the edited video is |
@@ -401,10 +401,15 @@ of the browser takes (Chrome took 100 Mbit/s and not 300), the export becomes MP
 says so before, unless the browser only finds out as it encodes (Chrome with 370 Mbit/s): that of the export is right.
 
 **Where an export goes**: to `handle` (from `showSaveFilePicker`) when one is given, else to the origin's
-private storage on disk, else to memory, there with at most 1 GiB. `file` is on disk in the first two
-cases. **The one in private storage is good until a later export has succeeded**, `release()` is called or the
-page is gone; an export that fails or is cancelled does not touch it. Keep a copy, or let the person save it,
-before that. A page that is done with it calls `release()`, which gives the room on the disk back. After an export
+private storage on disk (the `pion-ffmpeg` storage bucket where available, otherwise the default
+bucket), else to memory, there with at most 1 GiB. `file` is on disk in the first two
+cases. The engine checks the size and reads the first and last bytes of a private file before it returns it.
+If the file has disappeared or cannot be read, the export fails with `reason: 'file-gone'` and `outside: 'storage'`.
+**The engine keeps the last successful private export until the next one succeeds**, `release()` is called or
+the page is gone. A failed or cancelled export leaves the previous file alone. The browser can clear site data
+at any time, so save a copy before leaving the page. If the site data is cleared, discard old private files
+without reading them again. Reading a stale file can cause older Chromium versions to lose new files too.
+Call `release()` when done to free the space. After an export
 into a `handle` failed or was cancelled, a file that the person has just named may be left with 0 bytes: the
 picker makes it. The engine cannot tell it from one that was there before, so the page removes it if it is
 still empty.

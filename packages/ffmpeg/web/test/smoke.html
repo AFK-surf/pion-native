@@ -14,7 +14,11 @@
   const files = async () => {
     const names = [];
     try {
-      for await (const name of (await navigator.storage.getDirectory()).keys()) names.push(name);
+      const roots = [await navigator.storage.getDirectory()];
+      if ((await navigator.storageBuckets?.keys())?.includes('pion-ffmpeg')) {
+        roots.push(await (await navigator.storageBuckets.open('pion-ffmpeg')).getDirectory());
+      }
+      for (const root of roots) for await (const name of root.keys()) if (!name.includes('.lock')) names.push(name);
     } catch (error) {
       return String(error);
     }

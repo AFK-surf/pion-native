@@ -701,6 +701,43 @@ test('Joined reels (with silent middle clip), canvas edit, concurrent cancel, cl
   assert.ok(Math.abs(wavDb - expDb) < 0.8, `expected denoise-only export not limited by -3 dB limiter: wav=${wavDb.toFixed(2)} dBFS, exp=${expDb.toFixed(2)} dBFS`);
 });
 
+test('speech is cleaned again if the browser took away the cached WAV', async () => {
+  const got = await page.run(async () => {
+    const m = await engine.open(await (await fetch('/media/noisy.mp4')).blob());
+    try {
+      const first = await m.denoise();
+      const wav = new Uint8Array(await first.arrayBuffer());
+      const root = (await navigator.storageBuckets?.keys())?.includes('pion-ffmpeg')
+        ? await (await navigator.storageBuckets.open('pion-ffmpeg')).getDirectory()
+        : await navigator.storage.getDirectory();
+      const equal = async (file) => {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        return bytes.length === wav.length && bytes.every((v, i) => v === wav[i]);
+      };
+      const checks = [];
+      const cached = await m.denoise({ onProgress: (p) => checks.push(p) });
+      await root.removeEntry(first.name);
+      // The two callers share the new job, including its check of the old file.
+      const [second, shared] = await Promise.all([m.denoise(), m.denoise()]);
+      const same = await equal(second);
+      await root.removeEntry(second.name);
+      const out = await m.export({ denoise: true });
+      const bytes = (await out.file.arrayBuffer()).byteLength;
+      await out.release();
+      const files = (await storedNames()).filter((name) => name.endsWith('.wav'));
+      const third = await m.denoise();
+      return {
+        cached: first.name === cached.name && checks.at(-1) === 1,
+        rebuilt: second.name !== first.name && shared === second && same,
+        exported: bytes > 0 && files.length === 1 && files[0] === third.name && third.name !== second.name && await equal(third),
+      };
+    } finally {
+      await m.close();
+    }
+  });
+  assert.deepEqual(got, { cached: true, rebuilt: true, exported: true });
+});
+
 test('denoise-worker.js 404 falls back in-thread, close mid-export finishes byte-identically, and progress ticks sub-30s', async () => {
   // 1) Closing media mid-export must NOT delete the OPFS denoised WAV until export finishes, and OPFS must be empty after.
   const midClose = await page.run(async () => {
@@ -729,11 +766,7 @@ test('denoise-worker.js 404 falls back in-thread, close mid-export finishes byte
     if (!closedMid) await m.close();
     // Wait briefly for async letGo() cleanup and inspect OPFS root.
     await new Promise((r) => setTimeout(r, 150));
-    const root = await navigator.storage.getDirectory();
-    const leftover = [];
-    for await (const k of root.keys()) {
-      if (k.startsWith('pion-ffmpeg-export-')) leftover.push(k);
-    }
+    const leftover = (await storedNames()).filter((k) => k.startsWith('pion-ffmpeg-export-'));
     return {
       closedMid,
       sameLen: refBytes.length === expBytes.length,

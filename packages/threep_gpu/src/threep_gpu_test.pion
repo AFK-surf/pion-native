@@ -1,0 +1,1214 @@
+///| Hardware GPU integration tests for `threep_gpu`.
+
+import "gpu"
+import "threep"
+
+let N : Int = 16
+
+fn renderer(w : Int, h : Int, antialias~ : Bool = false) -> threep::WebGLRenderer {
+  match new_renderer(w, h, antialias~) {
+    Ok(r) => r
+    Err(e) => panic("no renderer: \{e}")
+  }
+}
+
+fn ok(res : Result[Unit, String]) -> Unit {
+  match res {
+    Ok(_) => ()
+    Err(e) => panic(e)
+  }
+}
+
+fn read(r : threep::WebGLRenderer) -> Bytes {
+  match r.read_pixels_rgba() {
+    Ok(b) => b
+    Err(e) => panic("read: \{e}")
+  }
+}
+
+fn draw(r : threep::WebGLRenderer, scene : threep::Object3D, cam : threep::Object3D) -> Bytes {
+  ok(r.render(scene, cam))
+  read(r)
+}
+
+fn ortho() -> threep::Object3D {
+  let cam = threep::OrthographicCamera::new(left=-1.0, right=1.0, top=1.0, bottom=-1.0, near=0.1, far=10.0)
+  cam.set_position(0.0, 0.0, 5.0)
+  cam
+}
+
+fn quad(color : Int, w : Double, h : Double, x : Double, y : Double, z : Double) -> threep::Object3D {
+  let m = threep::Mesh::new(
+    threep::PlaneGeometry::new(width=w, height=h),
+    threep::MeshBasicMaterial::new(color~),
+  )
+  m.set_position(x, y, z)
+  m
+}
+
+fn shader_quad(vs : String, fs : String, values : Map[String, threep::UniformValue]) -> threep::Object3D {
+  let uniforms : Map[String, threep::Uniform] = Map::new()
+  for k in values.keys() {
+    if values.get(k) is Some(v) {
+      uniforms.set(k, threep::Uniform::new(v))
+    }
+  }
+  threep::Mesh::new(
+    threep::PlaneGeometry::new(width=2.0, height=2.0),
+    threep::ShaderMaterial::new(vertex_shader=vs, fragment_shader=fs, uniforms~),
+  )
+}
+
+fn expect_px(px : Bytes, w : Int, x : Int, y : Int, r : Int, g : Int, b : Int, what : String) -> Unit {
+  let i = (y * w + x) * 4
+  let gr = px[i].to_int()
+  let gg = px[i + 1].to_int()
+  let gb = px[i + 2].to_int()
+  let ga = px[i + 3].to_int()
+  if (gr - r).abs() > 1 || (gg - g).abs() > 1 || (gb - b).abs() > 1 || ga != 255 {
+    panic("\{what} at (\{x}, \{y}): got \{gr},\{gg},\{gb},\{ga} want \{r},\{g},\{b},255")
+  }
+}
+
+fn expect_px_rgba(px : Bytes, w : Int, x : Int, y : Int, r : Int, g : Int, b : Int, a : Int, what : String) -> Unit {
+  let i = (y * w + x) * 4
+  let gr = px[i].to_int()
+  let gg = px[i + 1].to_int()
+  let gb = px[i + 2].to_int()
+  let ga = px[i + 3].to_int()
+  if (gr - r).abs() > 1 || (gg - g).abs() > 1 || (gb - b).abs() > 1 || (ga - a).abs() > 1 {
+    panic("\{what} at (\{x}, \{y}): got \{gr},\{gg},\{gb},\{ga} want \{r},\{g},\{b},\{a}")
+  }
+}
+
+fn expect_all(px : Bytes, w : Int, h : Int, r : Int, g : Int, b : Int, what : String) -> Unit {
+  for y in 0..h {
+    for x in 0..w {
+      expect_px(px, w, x, y, r, g, b, what)
+    }
+  }
+}
+
+fn expect_same(px : Bytes, want : Bytes, w : Int, what : String) -> Unit {
+  if px.length() != want.length() {
+    panic("\{what}: \{px.length()} bytes, want \{want.length()}")
+  }
+  for i in 0..px.length() {
+    if (px[i].to_int() - want[i].to_int()).abs() > 1 {
+      let p = i / 4
+      panic("\{what} at (\{p % w}, \{p / w}) channel \{i % 4}: got \{px[i].to_int()} want \{want[i].to_int()}")
+    }
+  }
+}
+
+fn float_bytes(values : FixedArray[Float]) -> Bytes {
+  let b = Bytes::new(values.length() * 4)
+  for i, v in values {
+    let bits = v.to_bits()
+    b[i * 4] = (bits & 0xff).to_byte()
+    b[i * 4 + 1] = ((bits >> 8) & 0xff).to_byte()
+    b[i * 4 + 2] = ((bits >> 16) & 0xff).to_byte()
+    b[i * 4 + 3] = ((bits >> 24) & 0xff).to_byte()
+  }
+  b
+}
+
+fn minimal_pipeline_desc() -> (threep::PipelineDesc, threep::PipelineOptions) {
+  let desc = threep::PipelineDesc::{
+    glsl_vertex: "#version 300 es\nlayout(location = 0) in vec2 p;\nvoid main() { gl_Position = vec4(p, 0.0, 1.0); }\n",
+    glsl_fragment: "#version 300 es\nprecision mediump float;\nout vec4 o;\nvoid main() { o = vec4(1.0, 0.0, 0.0, 1.0); }\n",
+    msl_source: "using namespace metal;\nstruct VIn { float2 p [[attribute(0)]]; };\nvertex float4 vs(VIn in [[stage_in]]) { return float4(in.p, 0.0, 1.0); }\nfragment float4 fs() { return float4(1.0, 0.0, 0.0, 1.0); }\n",
+    msl_vertex_entry: "vs",
+    msl_fragment_entry: "fs",
+    uniform_blocks: [],
+    texture_bindings: [],
+    vertex_layout: threep::VertexBufferLayout::{
+      stride: 8,
+      attrs: [threep::VertexAttr::{ location: 0, format: .Float32x2, offset: 0 }],
+    },
+    color_format: .Rgba8Unorm,
+    has_depth: false,
+    sample_count: 1,
+    topology: .TriangleList,
+    cull_mode: .None,
+    front_face: .Ccw,
+    depth_state: threep::DepthState::{ test_enabled: false, write_enabled: false, compare: .Always },
+    blend_state: threep::BlendState::{
+      enabled: false,
+      src_rgb: .One,
+      dst_rgb: .Zero,
+      op_rgb: .Add,
+      src_alpha: .One,
+      dst_alpha: .Zero,
+      op_alpha: .Add,
+    },
+  }
+  let opts = threep::PipelineOptions::{
+    ..threep::PipelineOptions::default(),
+    hlsl: Some(threep::HlslShader::{
+      source: "struct VIn { float2 p : ATTR0; };\nfloat4 vs(VIn i) : SV_Position { return float4(i.p, 0.0, 1.0); }\nfloat4 fs() : SV_Target { return float4(1.0, 0.0, 0.0, 1.0); }\n",
+      vertex_entry: "vs",
+      fragment_entry: "fs",
+    }),
+  }
+  (desc, opts)
+}
+
+fn depth_sample_pipeline_desc() -> (threep::PipelineDesc, threep::PipelineOptions) {
+  let desc = threep::PipelineDesc::{
+    glsl_vertex: "#version 300 es\nlayout(location = 0) in vec2 p;\nvoid main() { gl_Position = vec4(p, 0.0, 1.0); }\n",
+    glsl_fragment: "#version 300 es\nprecision mediump float;\nuniform highp sampler2D u_tex;\nout vec4 o;\nvoid main() { float d = texture(u_tex, vec2(0.5, 0.5)).r; o = vec4(d, d, d, 1.0); }\n",
+    msl_source: "#include <metal_stdlib>\nusing namespace metal;\nstruct VIn { float2 p [[attribute(0)]]; };\nvertex float4 vs(VIn in [[stage_in]]) { return float4(in.p, 0.0, 1.0); }\nfragment float4 fs(depth2d<float> u_tex [[texture(0)]], sampler u_samp [[sampler(0)]]) { float d = u_tex.sample(u_samp, float2(0.5, 0.5)); return float4(d, d, d, 1.0); }\n",
+    msl_vertex_entry: "vs",
+    msl_fragment_entry: "fs",
+    uniform_blocks: [],
+    texture_bindings: [(0, 0, "u_tex")],
+    vertex_layout: threep::VertexBufferLayout::{
+      stride: 8,
+      attrs: [threep::VertexAttr::{ location: 0, format: .Float32x2, offset: 0 }],
+    },
+    color_format: .Rgba8Unorm,
+    has_depth: false,
+    sample_count: 1,
+    topology: .TriangleList,
+    cull_mode: .None,
+    front_face: .Ccw,
+    depth_state: threep::DepthState::{ test_enabled: false, write_enabled: false, compare: .Always },
+    blend_state: threep::BlendState::{
+      enabled: false,
+      src_rgb: .One,
+      dst_rgb: .Zero,
+      op_rgb: .Add,
+      src_alpha: .One,
+      dst_alpha: .Zero,
+      op_alpha: .Add,
+    },
+  }
+  let opts = threep::PipelineOptions::{
+    ..threep::PipelineOptions::default(),
+    hlsl: Some(threep::HlslShader::{
+      source: "Texture2D<float> u_tex : register(t0);\nSamplerState u_samp : register(s0);\nstruct VIn { float2 p : ATTR0; };\nfloat4 vs(VIn i) : SV_Position { return float4(i.p, 0.0, 1.0); }\nfloat4 fs() : SV_Target { float d = u_tex.Sample(u_samp, float2(0.5, 0.5)); return float4(d, d, d, 1.0); }\n",
+      vertex_entry: "vs",
+      fragment_entry: "fs",
+    }),
+  }
+  (desc, opts)
+}
+
+fn sky_equirect() -> threep::Texture {
+  let w = 64
+  let h = 32
+  let px : FixedArray[Float] = FixedArray::make(w * h * 4, (0.0).to_float())
+  for y in 0..h {
+    for x in 0..w {
+      let o = (y * w + x) * 4
+      px[o] = (0.2 + 3.0 * x.to_double() / w.to_double()).to_float()
+      px[o + 1] = (0.5 + (if y < h / 2 { 1.5 } else { 0.0 })).to_float()
+      px[o + 2] = (1.0 + y.to_double() / h.to_double()).to_float()
+      px[o + 3] = (1.0).to_float()
+    }
+  }
+  let tex = threep::DataTexture::from_floats(px, w, h)
+  tex.mapping = .EquirectangularReflectionMapping
+  tex
+}
+
+test "new_renderer rejects invalid dimensions" {
+  for sz in [(0, 16), (16, 0), (-4, 16), (16, -4), (0, 0)] {
+    let (w, h) = sz
+    match new_renderer(w, h) {
+      Ok(_) => panic("accepted invalid size \{w}x\{h}")
+      Err(e) => {
+        let want = "render target: invalid size \{w}x\{h}"
+        if e != want {
+          panic("size \{w}x\{h}: got '\{e}', want '\{want}'")
+        }
+      }
+    }
+  }
+  match new_renderer(65536, 16) {
+    Ok(bad) => {
+      bad.dispose()
+      panic("accepted oversized render target 65536x16")
+    }
+    Err(e) => if !e.contains("render target:") {
+      panic("oversized RT: unexpected error '\{e}'")
+    }
+  }
+  let r = renderer(N, N)
+  if r.backend_name().length() == 0 {
+    panic("empty backend_name")
+  }
+  r.dispose()
+  r.dispose()
+}
+
+test "new_renderer preserves initial transparent black background (1x and 4x)" {
+  for antialias in [false, true] {
+    let label = if antialias { "4x" } else { "1x" }
+    let r = renderer(8, 8, antialias~)
+    let init_px = read(r)
+    for y in 0..8 {
+      for x in 0..8 {
+        expect_px_rgba(init_px, 8, x, y, 0, 0, 0, 0, "\{label} initial")
+      }
+    }
+    r.auto_clear = false
+    let scene = threep::Scene::new()
+    scene.add(quad(0x22cc66, 0.5, 0.5, 0.0, 0.0, 0.0))
+    let drawn = draw(r, scene, ortho())
+    for pt in [(0, 0), (7, 0), (0, 7), (7, 7)] {
+      expect_px_rgba(drawn, 8, pt.0, pt.1, 0, 0, 0, 0, "\{label} auto_clear=false corner")
+    }
+    expect_px_rgba(drawn, 8, 4, 4, 0x22, 0xcc, 0x66, 255, "\{label} auto_clear=false center")
+    r.dispose()
+  }
+}
+
+test "handle ID counter is 64-bit and refuses wrap at INT64_MAX" {
+  let c31 = Mutex::new(2147483647L)
+  let a1 = next_handle_id_from(c31)
+  let a2 = next_handle_id_from(c31)
+  if a1 != 2147483647L || a2 != 2147483648L {
+    panic("31-bit boundary failed: \{a1}, \{a2}")
+  }
+  let c32 = Mutex::new(4294967295L)
+  let b1 = next_handle_id_from(c32)
+  let b2 = next_handle_id_from(c32)
+  if b1 != 4294967295L || b2 != 4294967296L {
+    panic("32-bit boundary failed: \{b1}, \{b2}")
+  }
+  let cmax = Mutex::new(9223372036854775807L)
+  let m1 = next_handle_id_from(cmax)
+  let left = cmax.with_lock(fn(v) { v })
+  if m1 != 9223372036854775807L || left != 0L {
+    panic("INT64_MAX exhaustion sentinel failed: \{m1}, left=\{left}")
+  }
+}
+
+test "backend_from_device_with_hooks handles re-entrant acquire and destroy safely" {
+  let check_view_alive = fn(bk : threep::GpuBackend, tex : threep::TextureId, is_depth : Bool, what : String) -> Unit {
+    match (bk.generate_mipmaps)(tex) {
+      Ok(_) => if is_depth {
+        panic("\{what}: depth view unexpectedly accepted generate_mipmaps")
+      }
+      Err(InvalidArgument(_)) => if !is_depth {
+        panic("\{what}: color view rejected generate_mipmaps with InvalidArgument")
+      }
+      Err(e) => panic("\{what}: live view failed: \{e.message()}")
+    }
+  }
+  for is_depth in [false, true] {
+    for mode in [1, 2] {
+      let label = (if is_depth { "depth" } else { "color" }) + " mode=\{mode}"
+      let dev = match gpu::Device::new_headless() {
+        Ok(d) => d
+        Err(e) => panic("\{label}: no gpu device: \{e.message()}")
+      }
+      let bk_cell : Array[Option[threep::GpuBackend]] = [None]
+      let rt_cell : Array[Option[threep::RenderTargetId]] = [None]
+      let inner_cell : Array[Option[threep::TextureId]] = [None]
+      let reentered : Array[Bool] = [false]
+      let gets : Array[Int] = [0]
+      let destroys : Array[Int] = [0]
+      let acquire_inner = fn() -> Unit {
+        if reentered[0] {
+          return
+        }
+        reentered[0] = true
+        match (bk_cell[0], rt_cell[0]) {
+          (Some(bk), Some(rt)) => {
+            let res = if is_depth {
+              (bk.render_target_depth_texture)(rt)
+            } else {
+              (bk.render_target_texture)(rt)
+            }
+            match res {
+              Ok(t) => inner_cell[0] = Some(t)
+              Err(e) => panic("\{label}: re-entrant acquire failed: \{e.message()}")
+            }
+          }
+          _ => panic("\{label}: hook cell unset")
+        }
+      }
+      let bk = backend_from_device_with_hooks(
+        dev,
+        on_color_get=fn() {
+          gets[0] = gets[0] + 1
+          if !is_depth && mode == 1 {
+            acquire_inner()
+          }
+        },
+        on_depth_get=fn() {
+          gets[0] = gets[0] + 1
+          if is_depth && mode == 1 {
+            acquire_inner()
+          }
+        },
+        on_tex_destroy=fn() {
+          destroys[0] = destroys[0] + 1
+          if mode == 2 {
+            acquire_inner()
+          }
+        },
+      )
+      bk_cell[0] = Some(bk)
+      let rdesc = threep::RenderTargetDesc::{
+        width: 4,
+        height: 4,
+        color_format: Some(.Rgba8Unorm),
+        depth_format: Some(.Depth24Stencil8),
+        sample_count: 1,
+        mipmaps: true,
+      }
+      let rt = match (bk.create_render_target_ex)(rdesc) {
+        Ok(x) => x
+        Err(e) => panic("\{label}: create_render_target_ex: \{e.message()}")
+      }
+      rt_cell[0] = Some(rt)
+      let outer = match (if is_depth { (bk.render_target_depth_texture)(rt) } else { (bk.render_target_texture)(rt) }) {
+        Ok(t) => t
+        Err(e) => panic("\{label}: outer acquire: \{e.message()}")
+      }
+      if mode == 1 {
+        let inner = match inner_cell[0] {
+          Some(t) => t
+          None => panic("\{label}: getter hook did not acquire inner view")
+        }
+        if outer == inner || gets[0] != 1 || destroys[0] != 0 {
+          panic("\{label}: unexpected getter counts gets=\{gets[0]} destroys=\{destroys[0]}")
+        }
+        (bk.destroy_texture_2d)(outer)
+        (bk.destroy_texture_2d)(outer)
+        if destroys[0] != 0 {
+          panic("\{label}: destroying outer freed cached view while inner is live")
+        }
+        check_view_alive(bk, inner, is_depth, "\{label} inner after outer destroy")
+        (bk.destroy_texture_2d)(inner)
+        if destroys[0] != 1 {
+          panic("\{label}: expected 1 destroy after releasing inner, got \{destroys[0]}")
+        }
+      } else {
+        if gets[0] != 1 || destroys[0] != 0 {
+          panic("\{label}: unexpected counts before destroy gets=\{gets[0]} destroys=\{destroys[0]}")
+        }
+        (bk.destroy_texture_2d)(outer)
+        (bk.destroy_texture_2d)(outer)
+        let inner = match inner_cell[0] {
+          Some(t) => t
+          None => panic("\{label}: destroy hook did not acquire inner view")
+        }
+        if outer == inner || gets[0] != 2 || destroys[0] != 1 {
+          panic("\{label}: unexpected counts after destroy hook gets=\{gets[0]} destroys=\{destroys[0]}")
+        }
+        check_view_alive(bk, inner, is_depth, "\{label} inner after destroy hook")
+        (bk.destroy_texture_2d)(inner)
+        if destroys[0] != 2 {
+          panic("\{label}: expected 2 destroys after releasing inner, got \{destroys[0]}")
+        }
+      }
+      (bk.destroy_render_target)(rt)
+      (bk.close)()
+    }
+  }
+}
+
+test "backend_from_device isolates handles, ref-counts RT views, and rejects bad buffer writes" {
+  let dev_a = match gpu::Device::new_headless() {
+    Ok(d) => d
+    Err(e) => panic("no gpu device A: \{e.message()}")
+  }
+  let dev_b = match gpu::Device::new_headless() {
+    Ok(d) => d
+    Err(e) => panic("no gpu device B: \{e.message()}")
+  }
+  let color_gets : Array[Int] = [0]
+  let depth_gets : Array[Int] = [0]
+  let tex_destroys : Array[Int] = [0]
+  let a = backend_from_device(dev_a)
+  let b = backend_from_device_with_hooks(
+    dev_b,
+    on_color_get=fn() { color_gets[0] = color_gets[0] + 1 },
+    on_depth_get=fn() { depth_gets[0] = depth_gets[0] + 1 },
+    on_tex_destroy=fn() { tex_destroys[0] = tex_destroys[0] + 1 },
+  )
+  let tri : FixedArray[Float] = [
+    (-1.0).to_float(),
+    (-1.0).to_float(),
+    (3.0).to_float(),
+    (-1.0).to_float(),
+    (-1.0).to_float(),
+    (3.0).to_float(),
+  ]
+  let vdata = float_bytes(tri)
+  let tdata = Bytes::new(4)
+  let sdesc = threep::SamplerDesc::{
+    wrap_s: .ClampToEdge,
+    wrap_t: .ClampToEdge,
+    mag_filter: .Nearest,
+    min_filter: .Nearest,
+    compare: .None,
+  }
+  let rdesc = threep::RenderTargetDesc::{
+    width: 4,
+    height: 4,
+    color_format: Some(.Rgba8Unorm),
+    depth_format: Some(.Depth24Stencil8),
+    sample_count: 1,
+    mipmaps: true,
+  }
+  let sample_rdesc = threep::RenderTargetDesc::{
+    width: 4,
+    height: 4,
+    color_format: Some(.Rgba8Unorm),
+    depth_format: None,
+    sample_count: 1,
+    mipmaps: false,
+  }
+  let (pdesc, popts) = minimal_pipeline_desc()
+  let (dpdesc, dpopts) = depth_sample_pipeline_desc()
+  let buf_a = match (a.create_buffer)(.Vertex, vdata) {
+    Ok(x) => x
+    Err(e) => panic("buf_a: \{e.message()}")
+  }
+  let buf_b = match (b.create_buffer)(.Vertex, vdata) {
+    Ok(x) => x
+    Err(e) => panic("buf_b: \{e.message()}")
+  }
+  let idx_b = match (b.create_buffer)(.Index32, Bytes::new(8)) {
+    Ok(x) => x
+    Err(e) => panic("idx_b: \{e.message()}")
+  }
+  let tex_a = match (a.create_texture_2d)(1, 1, .Rgba8Unorm, true, tdata) {
+    Ok(x) => x
+    Err(e) => panic("tex_a: \{e.message()}")
+  }
+  let tex_b = match (b.create_texture_2d)(1, 1, .Rgba8Unorm, true, tdata) {
+    Ok(x) => x
+    Err(e) => panic("tex_b: \{e.message()}")
+  }
+  let samp_a = match (a.create_sampler)(sdesc) {
+    Ok(x) => x
+    Err(e) => panic("samp_a: \{e.message()}")
+  }
+  let samp_b = match (b.create_sampler)(sdesc) {
+    Ok(x) => x
+    Err(e) => panic("samp_b: \{e.message()}")
+  }
+  let rt_a = match (a.create_render_target_ex)(rdesc) {
+    Ok(x) => x
+    Err(e) => panic("rt_a: \{e.message()}")
+  }
+  let rt_b = match (b.create_render_target_ex)(rdesc) {
+    Ok(x) => x
+    Err(e) => panic("rt_b: \{e.message()}")
+  }
+  let pipe_a = match (a.create_pipeline_with)(pdesc, popts) {
+    Ok(x) => x
+    Err(e) => panic("pipe_a: \{e.message()}")
+  }
+  let pipe_b = match (b.create_pipeline_with)(pdesc, popts) {
+    Ok(x) => x
+    Err(e) => panic("pipe_b: \{e.message()}")
+  }
+  if buf_a == buf_b || tex_a == tex_b || samp_a == samp_b || rt_a == rt_b || pipe_a == pipe_b {
+    panic("handle IDs collided across backend_from_device instances")
+  }
+  // Out-of-bounds and unaligned buffer writes must be rejected.
+  match (b.update_buffer)(buf_b, -1, Bytes::new(4)) {
+    Err(InvalidArgument(_)) => ()
+    Err(e) => panic("negative offset: unexpected error \{e.message()}")
+    Ok(_) => panic("negative offset accepted")
+  }
+  match (b.update_buffer)(buf_b, vdata.length(), Bytes::new(4)) {
+    Err(InvalidArgument(_)) => ()
+    Err(e) => panic("oob offset: unexpected error \{e.message()}")
+    Ok(_) => panic("oob offset accepted")
+  }
+  match (b.update_buffer)(idx_b, 2, Bytes::new(4)) {
+    Err(InvalidArgument(_)) => ()
+    Err(e) => panic("unaligned Index32 offset: unexpected error \{e.message()}")
+    Ok(_) => panic("unaligned Index32 offset accepted")
+  }
+  match (b.update_buffer)(idx_b, 0, Bytes::new(3)) {
+    Err(InvalidArgument(_)) => ()
+    Err(e) => panic("unaligned Index32 length: unexpected error \{e.message()}")
+    Ok(_) => panic("unaligned Index32 length accepted")
+  }
+  let pass = threep::RenderPassDesc::{
+    clear_color: Some(((0.0).to_float(), (1.0).to_float(), (0.0).to_float(), (1.0).to_float())),
+    clear_depth: None,
+    viewport_x: 0,
+    viewport_y: 0,
+    viewport_w: 4,
+    viewport_h: 4,
+  }
+  let draw_a = threep::BackendInstancedDraw::{
+    call: threep::BackendDrawCall::{
+      pipeline: pipe_a,
+      vertex_buffer: buf_a,
+      index_buffer: None,
+      index_is_u32: false,
+      count: 3,
+      first: 0,
+      uniforms: [],
+      textures: [],
+      scissor: None,
+    },
+    extra_vertex_buffers: [],
+    instance_count: 1,
+  }
+  if (b.update_buffer)(buf_a, 0, vdata) != Err(threep::GpuError::InvalidHandle) {
+    panic("expected InvalidHandle on cross-instance update_buffer")
+  }
+  if (b.generate_mipmaps)(tex_a) != Err(threep::GpuError::InvalidHandle) {
+    panic("expected InvalidHandle on cross-instance generate_mipmaps")
+  }
+  if (b.render_target_texture)(rt_a) != Err(threep::GpuError::InvalidHandle) {
+    panic("expected InvalidHandle on cross-instance render_target_texture")
+  }
+  if (b.render_target_depth_texture)(rt_a) != Err(threep::GpuError::InvalidHandle) {
+    panic("expected InvalidHandle on cross-instance render_target_depth_texture")
+  }
+  if (b.render_pass_instanced)(rt_a, pass, []) != Err(threep::GpuError::InvalidHandle) {
+    panic("expected InvalidHandle on cross-instance render_pass target")
+  }
+  if (b.render_pass_instanced)(rt_b, pass, [draw_a]) != Err(threep::GpuError::InvalidHandle) {
+    panic("expected InvalidHandle on cross-instance render_pass draw handles")
+  }
+  if (b.read_rgba8)(rt_a) != Err(threep::GpuError::InvalidHandle) {
+    panic("expected InvalidHandle on cross-instance read_rgba8")
+  }
+  if (b.read_rgba8_into)(rt_a, Bytes::new(1 << 16)) != Err(threep::GpuError::InvalidHandle) {
+    panic("expected InvalidHandle on cross-instance read_rgba8_into")
+  }
+  (b.destroy_buffer)(buf_a)
+  (b.destroy_texture_2d)(tex_a)
+  (b.destroy_sampler)(samp_a)
+  (b.destroy_render_target)(rt_a)
+  (b.destroy_pipeline)(pipe_a)
+  match (b.update_buffer)(buf_b, 0, vdata) {
+    Ok(_) => ()
+    Err(e) => panic("B update_buffer failed after cross-instance ops: \{e.message()}")
+  }
+  match (b.render_pass_instanced)(rt_b, pass, []) {
+    Ok(_) => ()
+    Err(e) => panic("B render_pass_instanced failed: \{e.message()}")
+  }
+  match (b.read_rgba8)(rt_b) {
+    Ok(px) => if px[1].to_int() != 255 { panic("B read_rgba8 got unexpected pixel") }
+    Err(e) => panic("B read_rgba8 failed: \{e.message()}")
+  }
+  let rt_sample = match (b.create_render_target_ex)(sample_rdesc) {
+    Ok(x) => x
+    Err(e) => panic("rt_sample: \{e.message()}")
+  }
+  let depth_pipe = match (b.create_pipeline_with)(dpdesc, dpopts) {
+    Ok(x) => x
+    Err(e) => panic("depth_pipe: \{e.message()}")
+  }
+  let clear_depth_pass = threep::RenderPassDesc::{
+    clear_color: Some(((0.0).to_float(), (1.0).to_float(), (0.0).to_float(), (1.0).to_float())),
+    clear_depth: Some((0.5).to_float()),
+    viewport_x: 0,
+    viewport_y: 0,
+    viewport_w: 4,
+    viewport_h: 4,
+  }
+  let sample_pass = threep::RenderPassDesc::{
+    clear_color: Some(((0.0).to_float(), (0.0).to_float(), (0.0).to_float(), (1.0).to_float())),
+    clear_depth: None,
+    viewport_x: 0,
+    viewport_y: 0,
+    viewport_w: 4,
+    viewport_h: 4,
+  }
+  match (b.render_pass_instanced)(rt_b, clear_depth_pass, []) {
+    Ok(_) => ()
+    Err(e) => panic("B clear_depth_pass failed: \{e.message()}")
+  }
+  // Color attachment ref-counting and 1:1 native pairing.
+  let view1 = match (b.render_target_texture)(rt_b) {
+    Ok(t) => t
+    Err(e) => panic("view1: \{e.message()}")
+  }
+  let view2 = match (b.render_target_texture)(rt_b) {
+    Ok(t) => t
+    Err(e) => panic("view2: \{e.message()}")
+  }
+  if view1 == view2 {
+    panic("render_target_texture returned duplicate handle")
+  }
+  if color_gets[0] != 1 || tex_destroys[0] != 0 {
+    panic("expected 1 native color get and 0 destroys, got gets=\{color_gets[0]} destroys=\{tex_destroys[0]}")
+  }
+  (b.destroy_texture_2d)(view1)
+  if tex_destroys[0] != 0 {
+    panic("color view destroyed prematurely while view2 is still live")
+  }
+  match (b.generate_mipmaps)(view2) {
+    Ok(_) => ()
+    Err(e) => panic("view2 invalidated after destroying view1: \{e.message()}")
+  }
+  (b.destroy_texture_2d)(view2)
+  if tex_destroys[0] != 1 {
+    panic("expected 1 native destroy after releasing both color views, got \{tex_destroys[0]}")
+  }
+  let view3 = match (b.render_target_texture)(rt_b) {
+    Ok(t) => t
+    Err(e) => panic("view3: \{e.message()}")
+  }
+  if color_gets[0] != 2 {
+    panic("expected 2nd native color get after refcount dropped to zero, got \{color_gets[0]}")
+  }
+  (b.destroy_texture_2d)(view3)
+  if tex_destroys[0] != 2 {
+    panic("expected 2 native destroys after releasing view3, got \{tex_destroys[0]}")
+  }
+  // Depth attachment ref-counting and live sampling after destroying first handle.
+  let dview1 = match (b.render_target_depth_texture)(rt_b) {
+    Ok(t) => t
+    Err(e) => panic("dview1: \{e.message()}")
+  }
+  let dview2 = match (b.render_target_depth_texture)(rt_b) {
+    Ok(t) => t
+    Err(e) => panic("dview2: \{e.message()}")
+  }
+  if dview1 == dview2 {
+    panic("render_target_depth_texture returned duplicate handle")
+  }
+  if depth_gets[0] != 1 || tex_destroys[0] != 2 {
+    panic("expected 1 native depth get and 2 total destroys, got gets=\{depth_gets[0]} destroys=\{tex_destroys[0]}")
+  }
+  (b.destroy_texture_2d)(dview1)
+  if tex_destroys[0] != 2 {
+    panic("depth view destroyed prematurely while dview2 is still live")
+  }
+  let draw_depth = fn(dtex : threep::TextureId) -> threep::BackendInstancedDraw {
+    threep::BackendInstancedDraw::{
+      call: threep::BackendDrawCall::{
+        pipeline: depth_pipe,
+        vertex_buffer: buf_b,
+        index_buffer: None,
+        index_is_u32: false,
+        count: 3,
+        first: 0,
+        uniforms: [],
+        textures: [(0, 0, dtex, samp_b)],
+        scissor: None,
+      },
+      extra_vertex_buffers: [],
+      instance_count: 1,
+    }
+  }
+  let check_depth_gray = fn(what : String) -> Unit {
+    match (b.read_rgba8)(rt_sample) {
+      Ok(px) => {
+        if px.length() != 4 * 4 * 4 {
+          panic("\{what}: unexpected readback length \{px.length()}")
+        }
+        let off = (2 * 4 + 2) * 4
+        let cr = px[off].to_int()
+        let cg = px[off + 1].to_int()
+        let cb = px[off + 2].to_int()
+        let ca = px[off + 3].to_int()
+        if cr < 126 || cr > 130 || cg < 126 || cg > 130 || cb < 126 || cb > 130 || ca != 255 {
+          panic("\{what}: expected center depth pixel near (128, 128, 128, 255), got (\{cr}, \{cg}, \{cb}, \{ca})")
+        }
+      }
+      Err(e) => panic("\{what}: read_rgba8 failed: \{e.message()}")
+    }
+  }
+  match (b.render_pass_instanced)(rt_sample, sample_pass, [draw_depth(dview2)]) {
+    Ok(_) => ()
+    Err(e) => panic("sampling dview2 after destroying dview1 failed: \{e.message()}")
+  }
+  check_depth_gray("dview2 depth sample")
+  (b.destroy_texture_2d)(dview2)
+  if tex_destroys[0] != 3 {
+    panic("expected 3 total destroys after releasing both depth views, got \{tex_destroys[0]}")
+  }
+  let dview3 = match (b.render_target_depth_texture)(rt_b) {
+    Ok(t) => t
+    Err(e) => panic("dview3: \{e.message()}")
+  }
+  if depth_gets[0] != 2 {
+    panic("expected 2nd native depth get after refcount dropped to zero, got \{depth_gets[0]}")
+  }
+  match (b.render_pass_instanced)(rt_sample, sample_pass, [draw_depth(dview3)]) {
+    Ok(_) => ()
+    Err(e) => panic("sampling re-acquired dview3 failed: \{e.message()}")
+  }
+  check_depth_gray("dview3 depth sample")
+  (b.destroy_texture_2d)(dview3)
+  if tex_destroys[0] != 4 {
+    panic("expected 4 total destroys after releasing dview3, got \{tex_destroys[0]}")
+  }
+  // Parent RT destroyed before view release: late releases still pair 1:1.
+  let c_late1 = match (b.render_target_texture)(rt_b) {
+    Ok(t) => t
+    Err(e) => panic("c_late1: \{e.message()}")
+  }
+  let c_late2 = match (b.render_target_texture)(rt_b) {
+    Ok(t) => t
+    Err(e) => panic("c_late2: \{e.message()}")
+  }
+  let d_late1 = match (b.render_target_depth_texture)(rt_b) {
+    Ok(t) => t
+    Err(e) => panic("d_late1: \{e.message()}")
+  }
+  let d_late2 = match (b.render_target_depth_texture)(rt_b) {
+    Ok(t) => t
+    Err(e) => panic("d_late2: \{e.message()}")
+  }
+  (b.destroy_render_target)(rt_b)
+  if (b.render_target_texture)(rt_b) != Err(threep::GpuError::InvalidHandle) {
+    panic("expected InvalidHandle for render_target_texture after destroy_render_target")
+  }
+  if (b.render_target_depth_texture)(rt_b) != Err(threep::GpuError::InvalidHandle) {
+    panic("expected InvalidHandle for render_target_depth_texture after destroy_render_target")
+  }
+  if color_gets[0] != 3 || depth_gets[0] != 3 {
+    panic("fetches on destroyed RT must not call native getters")
+  }
+  (b.destroy_texture_2d)(c_late1)
+  if tex_destroys[0] != 4 {
+    panic("c_late1 destroyed cached color view prematurely")
+  }
+  (b.destroy_texture_2d)(c_late2)
+  if tex_destroys[0] != 5 {
+    panic("c_late2 did not release cached color view once")
+  }
+  (b.destroy_texture_2d)(d_late1)
+  if tex_destroys[0] != 5 {
+    panic("d_late1 destroyed cached depth view prematurely")
+  }
+  (b.destroy_texture_2d)(d_late2)
+  if tex_destroys[0] != 6 {
+    panic("d_late2 did not release cached depth view once")
+  }
+  if color_gets[0] + depth_gets[0] != tex_destroys[0] {
+    panic("native view get/destroy mismatch: c=\{color_gets[0]} d=\{depth_gets[0]} del=\{tex_destroys[0]}")
+  }
+  (b.destroy_buffer)(buf_b)
+  (b.destroy_buffer)(idx_b)
+  (b.destroy_texture_2d)(tex_b)
+  if tex_destroys[0] != 7 {
+    panic("expected standalone tex_b destroy to increment count to 7, got \{tex_destroys[0]}")
+  }
+  (b.destroy_sampler)(samp_b)
+  (b.destroy_render_target)(rt_sample)
+  (b.destroy_pipeline)(pipe_b)
+  (b.destroy_pipeline)(depth_pipe)
+  (a.destroy_buffer)(buf_a)
+  (a.destroy_texture_2d)(tex_a)
+  (a.destroy_sampler)(samp_a)
+  (a.destroy_render_target)(rt_a)
+  (a.destroy_pipeline)(pipe_a)
+  (a.close)()
+  (b.close)()
+}
+
+test "borrowed shared backend preserves external_target across renderer.dispose()" {
+  let dev = match gpu::Device::new_headless() {
+    Ok(d) => d
+    Err(e) => panic("no gpu device: \{e.message()}")
+  }
+  let inner = backend_from_device(dev)
+  let closes : Array[Int] = [0]
+  let shared = threep::GpuBackend::{
+    ..inner,
+    close: fn() {
+      closes[0] = closes[0] + 1
+      (inner.close)()
+    },
+  }
+  let ext_rt = match (shared.create_render_target_ex)(threep::RenderTargetDesc::{
+    width: N,
+    height: N,
+    color_format: Some(.Rgba8Unorm),
+    depth_format: Some(.Depth24Stencil8),
+    sample_count: 1,
+    mipmaps: false,
+  }) {
+    Ok(t) => t
+    Err(e) => panic("ext_rt: \{e.message()}")
+  }
+  let r_default = renderer(N, N)
+  let r_shared = threep::WebGLRenderer::new_with_backend(shared, N, N)
+  r_shared.set_external_target(Some((ext_rt, N, N)))
+  let scene = threep::Scene::new()
+  scene.add(quad(0x2299dd, 2.0, 2.0, 0.0, 0.0, 0.0))
+  let a = draw(r_default, scene, ortho())
+  ok(r_shared.render(scene, ortho()))
+  r_shared.dispose()
+  if closes[0] != 0 {
+    panic("borrowed shared backend was closed by renderer.dispose()")
+  }
+  let b = match (shared.read_rgba8)(ext_rt) {
+    Ok(px) => px
+    Err(e) => panic("host read_rgba8 after renderer.dispose() failed: \{e.message()}")
+  }
+  if a != b {
+    panic("shared external_target output differs from new_renderer")
+  }
+  expect_all(b, N, N, 0x22, 0x99, 0xdd, "shared external_target")
+  (shared.destroy_render_target)(ext_rt)
+  (shared.close)()
+  if closes[0] != 1 {
+    panic("expected host close count 1, got \{closes[0]}")
+  }
+  r_default.dispose()
+}
+
+test "offscreen PBR: AgXToneMapping, transparent clear alpha, and read_pixels_rgba_into" {
+  let r = renderer(N, N)
+  let hdr_scene = threep::Scene::new()
+  let hot = threep::MeshBasicMaterial::new(color=0xffffff)
+  hot.color = threep::Color::new(4.0, 2.0, 0.5)
+  hdr_scene.add(threep::Mesh::new(threep::PlaneGeometry::new(width=2.0, height=2.0), hot))
+  r.tone_mapping = .NoToneMapping
+  let raw_px = draw(r, hdr_scene, ortho())
+  r.tone_mapping = .AgXToneMapping
+  let agx_px = draw(r, hdr_scene, ortho())
+  let c = (8 * N + 8) * 4
+  if raw_px[c].to_int() < 250 || raw_px[c + 1].to_int() < 250 {
+    panic("NoToneMapping should clip bright HDR channels: got (\{raw_px[c].to_int()},\{raw_px[c + 1].to_int()},\{raw_px[c + 2].to_int()})")
+  }
+  if agx_px[c + 3].to_int() != 255 {
+    panic("AgX alpha: \{agx_px[c + 3].to_int()}")
+  }
+  if agx_px[c].to_int() == raw_px[c].to_int() && agx_px[c + 1].to_int() == raw_px[c + 1].to_int() {
+    panic("AgXToneMapping did not alter HDR output")
+  }
+  if !(agx_px[c].to_int() > agx_px[c + 2].to_int()) {
+    panic("AgX should keep red above blue for (4, 2, 0.5): got (\{agx_px[c].to_int()},\{agx_px[c + 1].to_int()},\{agx_px[c + 2].to_int()})")
+  }
+
+  // Transparent background: corners (0,0,0,0), center opaque a=255.
+  r.tone_mapping = .NoToneMapping
+  r.set_clear_color(0x000000, alpha=0.0)
+  let tscene = threep::Scene::new()
+  tscene.add(quad(0x44aa66, 0.6, 0.6, 0.0, 0.0, 0.0))
+  let tpx = draw(r, tscene, ortho())
+  for pt in [(0, 0), (N - 1, 0), (0, N - 1), (N - 1, N - 1)] {
+    expect_px_rgba(tpx, N, pt.0, pt.1, 0, 0, 0, 0, "transparent corner")
+  }
+  expect_px_rgba(tpx, N, N / 2, N / 2, 0x44, 0xaa, 0x66, 255, "opaque center")
+
+  // read_pixels_rgba_into exact / longer / shorter-untouched.
+  let assert_reads_into = fn(w : Int, h : Int, what : String) -> Unit {
+    let want = read(r)
+    let need = w * h * 4
+    let filled = fn(n : Int) -> Bytes {
+      let b = Bytes::new(n)
+      for i in 0..n {
+        b[i] = (0xa5).to_byte()
+      }
+      b
+    }
+    let exact = filled(need)
+    ok(r.read_pixels_rgba_into(exact))
+    if exact != want {
+      panic("\{what}: exact bytes differ from read_pixels_rgba")
+    }
+    let long = filled(need + 5)
+    ok(r.read_pixels_rgba_into(long))
+    if long.slice(0, need) != want || long.slice(need, need + 5) != filled(5) {
+      panic("\{what}: longer buffer corrupted")
+    }
+    for n in [0, need - 1] {
+      let short = filled(n)
+      match r.read_pixels_rgba_into(short) {
+        Ok(_) => panic("\{what}: short buffer \{n} accepted")
+        Err(e) => if e != "read_pixels_rgba_into: buffer of \{n} bytes, \{w}x\{h} pixels need \{need}" { panic(e) }
+      }
+      if short != filled(n) {
+        panic("\{what}: refused buffer modified")
+      }
+    }
+  }
+  assert_reads_into(N, N, "drawing buffer")
+  ok(r.set_pixel_ratio(2.0))
+  let _ = draw(r, tscene, ortho())
+  assert_reads_into(2 * N, 2 * N, "pixel ratio 2")
+  let rt = threep::RenderTarget::new(12, 7)
+  r.set_render_target(target=rt)
+  let _ = draw(r, tscene, ortho())
+  assert_reads_into(12, 7, "render target")
+  r.set_render_target()
+  r.dispose()
+}
+
+test "offscreen PBR: 4x MSAA depth resolve, PCFShadowMap, and PMREMGenerator IBL" {
+  // 4x antialias drawing buffer: full coverage and half-pixel edge vs 1x.
+  let raa = renderer(N, N, antialias=true)
+  let aa_scene = threep::Scene::new()
+  aa_scene.add(quad(0x11aa88, 2.0, 2.0, 0.0, 0.0, 0.0))
+  expect_all(draw(raa, aa_scene, ortho()), N, N, 0x11, 0xaa, 0x88, "4x antialias buffer")
+  let edge_scene = threep::Scene::new()
+  edge_scene.add(quad(0xffffff, 1.0, 1.0, 0.0625, 0.0, 0.0))
+  let aa_edge = draw(raa, edge_scene, ortho())
+  raa.dispose()
+  let r1x = renderer(N, N, antialias=false)
+  let one_edge = draw(r1x, edge_scene, ortho())
+  r1x.dispose()
+  let aa_red = aa_edge[(8 * N + 4) * 4].to_int()
+  let one_red = one_edge[(8 * N + 4) * 4].to_int()
+  if aa_red <= 0 || aa_red >= 255 || (one_red != 0 && one_red != 255) || aa_red == one_red {
+    panic("4x MSAA edge did not differ from 1x at (4, 8): 4x=\{aa_red} 1x=\{one_red}")
+  }
+
+  let r = renderer(N, N)
+  // 4x MSAA render target resolves depth identically to 1x.
+  let depth_scene = threep::Scene::new()
+  depth_scene.add(quad(0xff0000, 1.0, 1.0, -0.5, 0.5, 0.5))
+  depth_scene.add(quad(0x00ff00, 1.0, 1.0, -0.5, -0.5, -0.5))
+  let fill = fn(rt : threep::RenderTarget) {
+    r.set_render_target(target=rt)
+    ok(r.render(depth_scene, ortho()))
+    r.set_render_target()
+  }
+  let vs = "varying vec2 vUv;\nvoid main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4( position, 1.0 ); }"
+  let fs = "uniform sampler2D tColor;\nuniform sampler2D tDepth;\nvarying vec2 vUv;\nvoid main() {\n\tvec4 c = texture2D( tColor, vUv );\n\tgl_FragColor = vec4( c.r, c.g, texture2D( tDepth, vUv ).x, 1.0 );\n}"
+  let show = fn(rt : threep::RenderTarget, depth : threep::Texture) -> Result[Bytes, String] {
+    let u : Map[String, threep::UniformValue] = Map::new()
+    u.set("tColor", threep::UniformValue::Texture(Some(rt.texture)))
+    u.set("tDepth", threep::UniformValue::Texture(Some(depth)))
+    let s = threep::Scene::new()
+    s.add(shader_quad(vs, fs, u))
+    r.render(s, ortho())?
+    r.read_pixels_rgba()
+  }
+  let depth_1x = threep::DepthTexture::new(N, N)
+  let rt1 = threep::RenderTarget::new(N, N, depth_texture=depth_1x)
+  fill(rt1)
+  let ref_px = match show(rt1, depth_1x) {
+    Ok(px) => px
+    Err(e) => panic("1x depth: \{e}")
+  }
+  r.dispose_render_target(rt1)
+  let depth_4x = threep::DepthTexture::new(N, N)
+  let rt4 = threep::RenderTarget::new(N, N, samples=4, depth_texture=depth_4x)
+  fill(rt4)
+  match show(rt4, depth_4x) {
+    Ok(px) => {
+      expect_px(px, N, 4, 4, 255, 0, 113, "4x top left red and near")
+      expect_px(px, N, 4, 11, 0, 255, 139, "4x bottom left green and far")
+      expect_px(px, N, 11, 4, 0, 0, 255, "4x top right cleared")
+      expect_same(px, ref_px, N, "4x against 1x")
+    }
+    Err(e) => panic("4x depth: \{e}")
+  }
+  r.dispose_render_target(rt4)
+  if r.resource_counts().render_targets != 0 {
+    panic("render_targets leaked after 4x dispose: \{r.resource_counts().render_targets}")
+  }
+
+  // PCFShadowMap with alpha-tested cut-out caster.
+  r.shadow_map_enabled = true
+  r.shadow_map_type = .PCFShadowMap
+  let data = Bytes::new(8)
+  for k in 0..4 {
+    data[k] = (255).to_byte()
+  }
+  data[7] = (255).to_byte()
+  let amap = threep::DataTexture::new(data, 2, 1)
+  let sscene = threep::Scene::new()
+  let receiver = threep::Mesh::new(
+    threep::PlaneGeometry::new(width=2.0, height=2.0),
+    threep::MeshLambertMaterial::new(color=0xffffff),
+  )
+  receiver.set_position(0.0, 0.0, -1.0)
+  receiver.receive_shadow = true
+  sscene.add(receiver)
+  let caster_m = threep::MeshBasicMaterial::new(color=0x0000ff, side=.DoubleSide)
+  caster_m.alpha_map = Some(amap)
+  caster_m.alpha_test = 0.5
+  let caster = threep::Mesh::new(threep::PlaneGeometry::new(width=2.0, height=2.0), caster_m)
+  caster.cast_shadow = true
+  sscene.add(caster)
+  let light = threep::DirectionalLight::new(color=0xffffff, intensity=2.0)
+  light.set_position(0.0, 0.0, 10.0)
+  light.cast_shadow = true
+  sscene.add(light)
+  let spx = draw(r, sscene, ortho())
+  expect_px(spx, N, 3, 8, 0, 0, 255, "opaque half of caster")
+  let si = (8 * N + 12) * 4
+  if spx[si].to_int() < 200 {
+    panic("receiver behind cut-away half is shadowed: \{spx[si].to_int()}")
+  }
+  caster_m.alpha_test = 0.0
+  caster_m.alpha_map = None
+  caster_m.transparent = true
+  caster_m.opacity = 0.0
+  let spx2 = draw(r, sscene, ortho())
+  if spx2[si].to_int() > 20 {
+    panic("solid caster failed to shadow receiver: \{spx2[si].to_int()}")
+  }
+  r.shadow_map_enabled = false
+
+  // PMREMGenerator IBL high-metalness reflection contrast.
+  let env_tex = sky_equirect()
+  let env_rt = match threep::PMREMGenerator::new(r).from_equirectangular(env_tex) {
+    Ok(rt) => rt
+    Err(e) => panic("PMREMGenerator: \{e}")
+  }
+  let make_metal_scene = fn(env : Option[threep::Texture]) -> threep::Object3D {
+    let s = threep::Scene::new()
+    match s.scene_props() {
+      Some(p) => p.environment = env
+      None => ()
+    }
+    s.add(threep::Mesh::new(
+      threep::SphereGeometry::new(radius=0.9),
+      threep::MeshStandardMaterial::new(color=0xffffff, roughness=0.4, metalness=1.0),
+    ))
+    s
+  }
+  r.set_clear_color(0x000000, alpha=1.0)
+  let dark_px = draw(r, make_metal_scene(None), ortho())
+  let lit_px = draw(r, make_metal_scene(Some(env_rt.texture)), ortho())
+  let mid = (8 * N + 8) * 4
+  let dark_sum = dark_px[mid].to_int() + dark_px[mid + 1].to_int() + dark_px[mid + 2].to_int()
+  let lit_sum = lit_px[mid].to_int() + lit_px[mid + 1].to_int() + lit_px[mid + 2].to_int()
+  if dark_sum > 10 || lit_sum < 60 || lit_sum <= dark_sum + 50 {
+    panic("PMREM IBL metal reflection contrast failed: dark=\{dark_sum} lit=\{lit_sum}")
+  }
+  r.dispose_render_target(env_rt)
+  r.dispose()
+}
+
+test "EffectComposer + UnrealBloomPass + OutputPass render on real GPU" {
+  let size = 32
+  let bright_scene = threep::Scene::new()
+  let bg = threep::Mesh::new(
+    threep::PlaneGeometry::new(width=2.0, height=2.0),
+    threep::MeshBasicMaterial::new(color=0x202020),
+  )
+  bg.set_position(0.0, 0.0, -1.0)
+  bright_scene.add(bg)
+  let hot = threep::MeshBasicMaterial::new(color=0xffffff)
+  hot.color = threep::Color::new(4.0, 3.0, 2.0)
+  bright_scene.add(threep::Mesh::new(threep::PlaneGeometry::new(width=0.25, height=0.25), hot))
+
+  // RenderPass + OutputPass matches direct render.
+  let direct = renderer(size, size)
+  let want = draw(direct, bright_scene, ortho())
+  direct.dispose()
+
+  let r_pass = renderer(size, size)
+  let c_pass = threep::EffectComposer::new(r_pass)
+  c_pass.add_pass(threep::RenderPass::new(bright_scene, ortho()))
+  c_pass.add_pass(threep::OutputPass::new())
+  ok(c_pass.render(delta_time=0.0))
+  let got = read(r_pass)
+  expect_same(got, want, size, "RenderPass + OutputPass vs direct")
+  c_pass.dispose()
+  r_pass.dispose()
+
+  // UnrealBloomPass glows around bright square when below threshold, no-op when above.
+  let render_bloom = fn(threshold : Double, strength : Double) -> Bytes {
+    let r = renderer(size, size)
+    r.tone_mapping = .ACESFilmicToneMapping
+    let composer = threep::EffectComposer::new(r)
+    composer.add_pass(threep::RenderPass::new(bright_scene, ortho()))
+    composer.add_pass(threep::UnrealBloomPass::new(
+      threep::Vector2::new(size.to_double(), size.to_double()),
+      strength~,
+      radius=0.4,
+      threshold~,
+    ))
+    composer.add_pass(threep::OutputPass::new())
+    ok(composer.render(delta_time=0.0))
+    let b = read(r)
+    composer.dispose()
+    r.dispose()
+    b
+  }
+  let plain = render_bloom(100.0, 1.0)
+  let glow = render_bloom(0.5, 1.5)
+  let none = render_bloom(100.0, 3.0)
+  let r_at = fn(buf : Bytes, x : Int, y : Int) -> Int { buf[(y * size + x) * 4].to_int() }
+  let pr = r_at(plain, 12, 16)
+  let gr = r_at(glow, 12, 16)
+  let cr = r_at(plain, 1, 1)
+  let cg = r_at(glow, 1, 1)
+  if pr != cr || gr <= cg || cg <= cr {
+    panic("bloom glow failed: next \{pr}->\{gr}, corner \{cr}->\{cg}")
+  }
+  if none != plain {
+    panic("high bloom threshold altered frame")
+  }
+}
+
+test "public API is Send-safe inside spawn and Mutex::with_lock" (w : World) {
+  let lock = Mutex::new(0)
+  let seen = lock.with_lock(fn(n) {
+    let err_msg = match new_renderer(0, 16) {
+      Ok(_) => panic("accepted 0x16 inside Mutex::with_lock")
+      Err(e) => e
+    }
+    if err_msg != "render target: invalid size 0x16" {
+      panic("unexpected err inside Mutex::with_lock: \{err_msg}")
+    }
+    let dev = match gpu::Device::new_headless() {
+      Ok(d) => d
+      Err(e) => panic("mutex device: \{e.message()}")
+    }
+    let bk = backend_from_device(dev)
+    let buf = match (bk.create_buffer)(.Vertex, Bytes::new(16)) {
+      Ok(x) => x
+      Err(e) => panic("mutex buffer: \{e.message()}")
+    }
+    (bk.destroy_buffer)(buf)
+    (bk.close)()
+    n + 1
+  })
+  if seen != 1 {
+    panic("mutex return mismatch")
+  }
+  let id1 = Mutex::new(0L)
+  let id2 = Mutex::new(0L)
+  scope(w, fn(s : Scope) {
+    let _ = spawn(s, fn() {
+      let dev = match gpu::Device::new_headless() {
+        Ok(d) => d
+        Err(e) => panic("spawn 1 device: \{e.message()}")
+      }
+      let bk = backend_from_device(dev)
+      let buf = match (bk.create_buffer)(.Vertex, Bytes::new(16)) {
+        Ok(x) => x
+        Err(e) => panic("spawn 1 buffer: \{e.message()}")
+      }
+      id1.set(buf.id)
+      (bk.destroy_buffer)(buf)
+      (bk.close)()
+    })
+    let _ = spawn(s, fn() {
+      let r = renderer(4, 4)
+      let ok_name = r.backend_name().length() > 0
+      r.dispose()
+      if !ok_name {
+        panic("spawn 2 empty backend_name")
+      }
+      let dev = match gpu::Device::new_headless() {
+        Ok(d) => d
+        Err(e) => panic("spawn 2 device: \{e.message()}")
+      }
+      let bk = backend_from_device(dev)
+      let buf = match (bk.create_buffer)(.Vertex, Bytes::new(16)) {
+        Ok(x) => x
+        Err(e) => panic("spawn 2 buffer: \{e.message()}")
+      }
+      id2.set(buf.id)
+      (bk.destroy_buffer)(buf)
+      (bk.close)()
+    })
+  })
+  let v1 = id1.with_lock(fn(x) { x })
+  let v2 = id2.with_lock(fn(x) { x })
+  if v1 == 0L || v2 == 0L || v1 == v2 {
+    panic("handle IDs invalid or collided across spawned workers: \{v1} vs \{v2}")
+  }
+}

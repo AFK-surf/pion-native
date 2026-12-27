@@ -348,6 +348,11 @@ aio_pion_build() {
   all $pids
 }
 
+threep_gpu_pion_build() {
+  PATH="${CC%/*}:$PATH"
+  pionc test --locked --no-run --json --package threep_gpu .
+}
+
 # The packages of Seep use what differs on Windows of `udp`, `fs_ops`, `netwatch` and `sqlite`. A check compiles no C.
 seep_check() {
   pionc check --json --package seep_p2p --package seep_node --package seep_fs_host --package seep_blind_host \
@@ -364,6 +369,7 @@ if has gpu; then
 fi
 # }}}
 start aio-pion-build aio_pion_build
+start threep-gpu-pion-build threep_gpu_pion_build
 start seep-check seep_check
 # {{{ aio
 if has aio; then
@@ -438,6 +444,18 @@ aio_pion() {
   sh packages/aio/e2e/fibers/run.sh "$DIR/aio-fibers"
 }
 
+threep_gpu_pion() {
+  local out
+  PATH="${CC%/*}:$PATH"
+  out=$(pionc test --locked --json --package threep_gpu .) || { printf '%s\n' "$out"; return 1; }
+  printf '%s\n' "$out"
+  case "$out" in *'"ok":true'*) ;; *) return 1 ;; esac
+  case "$out" in *'"failed":0'*) ;; *) return 1 ;; esac
+  case "$out" in *'"deps_skipped":0'*) ;; *) return 1 ;; esac
+  case "$out" in *'"total":0'*) echo "threep_gpu: ran 0 tests" >&2; return 1 ;; esac
+  case "$out" in *'"pkg":"threep_gpu"'*) ;; *) echo "threep_gpu: missing pkg in JSON" >&2; return 1 ;; esac
+}
+
 short() {
   # {{{ udp
   if has udp; then
@@ -479,6 +497,7 @@ if has aio; then
 fi
 # }}}
 start aio-pion aio_pion
+start threep-gpu-pion threep_gpu_pion
 if [ "$short_needed" = 1 ]; then
   start udp-netwatch-audio_out-fs_ops short
 fi

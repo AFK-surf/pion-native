@@ -1,0 +1,744 @@
+///| Thin pure-Pion bridge connecting `threep`'s pluggable `GpuBackend` to
+///| `pion-native`'s `gpu::Device`.
+///|
+///| Handle IDs come from an immutable global `Mutex[Int64]` counter so the
+///| package carries no mutable global bindings, never wraps at 32 bits, refuses
+///| reuse on exhaustion, and stays safe inside `spawn` and `Mutex::with_lock`.
+
+import "gpu"
+import "threep"
+
+let NEXT_DEVICE_HANDLE_ID : Mutex[Int64] = Mutex::new(1L)
+
+fn next_handle_id_from(counter : Mutex[Int64]) -> Int64 {
+  counter.replace_with(fn(cur) {
+    if cur <= 0L {
+      panic("threep_gpu: handle ID counter exhausted")
+    }
+    let next = if cur == 9223372036854775807L { 0L } else { cur + 1L }
+    (next, cur)
+  })
+}
+
+fn alloc_device_handle_id() -> Int64 {
+  next_handle_id_from(NEXT_DEVICE_HANDLE_ID)
+}
+
+fn from_gpu_error(e : gpu::GpuError) -> threep::GpuError {
+  match e {
+    Unsupported(m) => threep::GpuError::Unsupported(m)
+    DeviceLost(m) => threep::GpuError::DeviceLost(m)
+    InvalidHandle => threep::GpuError::InvalidHandle
+    InvalidArgument(m) => threep::GpuError::InvalidArgument(m)
+    ShaderCompile(m) => threep::GpuError::ShaderCompile(m)
+    PipelineLink(m) => threep::GpuError::PipelineLink(m)
+    OutOfMemory => threep::GpuError::OutOfMemory
+    IoError(m) => threep::GpuError::IoError(m)
+  }
+}
+
+fn map_unit(r : Result[Unit, gpu::GpuError]) -> Result[Unit, threep::GpuError] {
+  match r {
+    Ok(_) => Ok(())
+    Err(e) => Err(from_gpu_error(e))
+  }
+}
+
+fn map_bool(r : Result[Bool, gpu::GpuError]) -> Result[Bool, threep::GpuError] {
+  match r {
+    Ok(v) => Ok(v)
+    Err(e) => Err(from_gpu_error(e))
+  }
+}
+
+fn map_bytes(r : Result[Bytes, gpu::GpuError]) -> Result[Bytes, threep::GpuError] {
+  match r {
+    Ok(b) => Ok(b)
+    Err(e) => Err(from_gpu_error(e))
+  }
+}
+
+fn to_gpu_texture_format(f : threep::GpuTextureFormat) -> gpu::TextureFormat {
+  match f {
+    Rgba8Unorm => gpu::TextureFormat::Rgba8Unorm
+    Rgba8UnormSrgb => gpu::TextureFormat::Rgba8UnormSrgb
+    Rg16Float => gpu::TextureFormat::Rg16Float
+    Rgba16Float => gpu::TextureFormat::Rgba16Float
+    Depth24Stencil8 => gpu::TextureFormat::Depth24Stencil8
+    Depth32Float => gpu::TextureFormat::Depth32Float
+    Rgba32Float => gpu::TextureFormat::Rgba32Float
+  }
+}
+
+fn to_gpu_buffer_usage(u : threep::BufferUsage) -> gpu::BufferUsage {
+  match u {
+    Vertex => gpu::BufferUsage::Vertex
+    Index16 => gpu::BufferUsage::Index16
+    Index32 => gpu::BufferUsage::Index32
+    Uniform => gpu::BufferUsage::Uniform
+  }
+}
+
+fn to_gpu_address_mode(m : threep::AddressMode) -> gpu::AddressMode {
+  match m {
+    ClampToEdge => gpu::AddressMode::ClampToEdge
+    Repeat => gpu::AddressMode::Repeat
+    MirroredRepeat => gpu::AddressMode::MirroredRepeat
+  }
+}
+
+fn to_gpu_filter_mode(m : threep::FilterMode) -> gpu::FilterMode {
+  match m {
+    Nearest => gpu::FilterMode::Nearest
+    Linear => gpu::FilterMode::Linear
+    LinearMipmapLinear => gpu::FilterMode::LinearMipmapLinear
+    NearestMipmapNearest => gpu::FilterMode::NearestMipmapNearest
+    LinearMipmapNearest => gpu::FilterMode::LinearMipmapNearest
+    NearestMipmapLinear => gpu::FilterMode::NearestMipmapLinear
+  }
+}
+
+fn to_gpu_compare_func(c : threep::CompareFunc) -> gpu::CompareFunc {
+  match c {
+    None => gpu::CompareFunc::None
+    Never => gpu::CompareFunc::Never
+    Less => gpu::CompareFunc::Less
+    Equal => gpu::CompareFunc::Equal
+    LessEqual => gpu::CompareFunc::LessEqual
+    Greater => gpu::CompareFunc::Greater
+    NotEqual => gpu::CompareFunc::NotEqual
+    GreaterEqual => gpu::CompareFunc::GreaterEqual
+    Always => gpu::CompareFunc::Always
+  }
+}
+
+fn to_gpu_vertex_format(f : threep::VertexFormat) -> gpu::VertexFormat {
+  match f {
+    Float32 => gpu::VertexFormat::Float32
+    Float32x2 => gpu::VertexFormat::Float32x2
+    Float32x3 => gpu::VertexFormat::Float32x3
+    Float32x4 => gpu::VertexFormat::Float32x4
+    Uint32 => gpu::VertexFormat::Uint32
+  }
+}
+
+fn to_gpu_primitive_topology(t : threep::PrimitiveTopology) -> gpu::PrimitiveTopology {
+  match t {
+    TriangleList => gpu::PrimitiveTopology::TriangleList
+    LineList => gpu::PrimitiveTopology::LineList
+    PointList => gpu::PrimitiveTopology::PointList
+  }
+}
+
+fn to_gpu_cull_mode(m : threep::CullMode) -> gpu::CullMode {
+  match m {
+    None => gpu::CullMode::None
+    Front => gpu::CullMode::Front
+    Back => gpu::CullMode::Back
+  }
+}
+
+fn to_gpu_front_face(f : threep::FrontFace) -> gpu::FrontFace {
+  match f {
+    Ccw => gpu::FrontFace::Ccw
+    Cw => gpu::FrontFace::Cw
+  }
+}
+
+fn to_gpu_blend_factor(f : threep::BlendFactor) -> gpu::BlendFactor {
+  match f {
+    Zero => gpu::BlendFactor::Zero
+    One => gpu::BlendFactor::One
+    SrcColor => gpu::BlendFactor::SrcColor
+    OneMinusSrcColor => gpu::BlendFactor::OneMinusSrcColor
+    SrcAlpha => gpu::BlendFactor::SrcAlpha
+    OneMinusSrcAlpha => gpu::BlendFactor::OneMinusSrcAlpha
+    DstColor => gpu::BlendFactor::DstColor
+    OneMinusDstColor => gpu::BlendFactor::OneMinusDstColor
+    DstAlpha => gpu::BlendFactor::DstAlpha
+    OneMinusDstAlpha => gpu::BlendFactor::OneMinusDstAlpha
+  }
+}
+
+fn to_gpu_blend_op(op : threep::BlendOp) -> gpu::BlendOp {
+  match op {
+    Add => gpu::BlendOp::Add
+    Subtract => gpu::BlendOp::Subtract
+    ReverseSubtract => gpu::BlendOp::ReverseSubtract
+    Min => gpu::BlendOp::Min
+    Max => gpu::BlendOp::Max
+  }
+}
+
+fn to_gpu_vertex_step_mode(m : threep::VertexStepMode) -> gpu::VertexStepMode {
+  match m {
+    Vertex => gpu::VertexStepMode::Vertex
+    Instance => gpu::VertexStepMode::Instance
+  }
+}
+
+fn to_gpu_sampler_desc(d : threep::SamplerDesc) -> gpu::SamplerDesc {
+  gpu::SamplerDesc::{
+    wrap_s: to_gpu_address_mode(d.wrap_s),
+    wrap_t: to_gpu_address_mode(d.wrap_t),
+    mag_filter: to_gpu_filter_mode(d.mag_filter),
+    min_filter: to_gpu_filter_mode(d.min_filter),
+    compare: to_gpu_compare_func(d.compare),
+  }
+}
+
+fn to_gpu_vertex_attr(a : threep::VertexAttr) -> gpu::VertexAttr {
+  gpu::VertexAttr::{
+    location: a.location,
+    format: to_gpu_vertex_format(a.format),
+    offset: a.offset,
+  }
+}
+
+fn to_gpu_vertex_attrs(attrs : Array[threep::VertexAttr]) -> Array[gpu::VertexAttr] {
+  let out : Array[gpu::VertexAttr] = []
+  for a in attrs {
+    out.push(to_gpu_vertex_attr(a))
+  }
+  out
+}
+
+fn to_gpu_vertex_stream(s : threep::VertexStream) -> gpu::VertexStream {
+  gpu::VertexStream::{
+    stride: s.stride,
+    step_mode: to_gpu_vertex_step_mode(s.step_mode),
+    attrs: to_gpu_vertex_attrs(s.attrs),
+  }
+}
+
+fn to_gpu_vertex_buffer_layout(l : threep::VertexBufferLayout) -> gpu::VertexBufferLayout {
+  gpu::VertexBufferLayout::{
+    stride: l.stride,
+    attrs: to_gpu_vertex_attrs(l.attrs),
+  }
+}
+
+fn to_gpu_blend_state(b : threep::BlendState) -> gpu::BlendState {
+  gpu::BlendState::{
+    enabled: b.enabled,
+    src_rgb: to_gpu_blend_factor(b.src_rgb),
+    dst_rgb: to_gpu_blend_factor(b.dst_rgb),
+    op_rgb: to_gpu_blend_op(b.op_rgb),
+    src_alpha: to_gpu_blend_factor(b.src_alpha),
+    dst_alpha: to_gpu_blend_factor(b.dst_alpha),
+    op_alpha: to_gpu_blend_op(b.op_alpha),
+  }
+}
+
+fn to_gpu_depth_state(d : threep::DepthState) -> gpu::DepthState {
+  gpu::DepthState::{
+    test_enabled: d.test_enabled,
+    write_enabled: d.write_enabled,
+    compare: to_gpu_compare_func(d.compare),
+  }
+}
+
+fn to_gpu_pipeline_desc(d : threep::PipelineDesc) -> gpu::PipelineDesc {
+  gpu::PipelineDesc::{
+    glsl_vertex: d.glsl_vertex,
+    glsl_fragment: d.glsl_fragment,
+    msl_source: d.msl_source,
+    msl_vertex_entry: d.msl_vertex_entry,
+    msl_fragment_entry: d.msl_fragment_entry,
+    uniform_blocks: d.uniform_blocks,
+    texture_bindings: d.texture_bindings,
+    vertex_layout: to_gpu_vertex_buffer_layout(d.vertex_layout),
+    color_format: to_gpu_texture_format(d.color_format),
+    has_depth: d.has_depth,
+    sample_count: d.sample_count,
+    topology: to_gpu_primitive_topology(d.topology),
+    cull_mode: to_gpu_cull_mode(d.cull_mode),
+    front_face: to_gpu_front_face(d.front_face),
+    depth_state: to_gpu_depth_state(d.depth_state),
+    blend_state: to_gpu_blend_state(d.blend_state),
+  }
+}
+
+fn to_gpu_hlsl_shader(h : threep::HlslShader) -> gpu::HlslShader {
+  gpu::HlslShader::{
+    source: h.source,
+    vertex_entry: h.vertex_entry,
+    fragment_entry: h.fragment_entry,
+  }
+}
+
+fn to_gpu_wgsl_shader(w : threep::WgslShader) -> gpu::WgslShader {
+  gpu::WgslShader::{
+    source: w.source,
+    vertex_entry: w.vertex_entry,
+    fragment_entry: w.fragment_entry,
+  }
+}
+
+fn to_gpu_pipeline_options(o : threep::PipelineOptions) -> gpu::PipelineOptions {
+  let streams : Array[gpu::VertexStream] = []
+  for s in o.vertex_streams {
+    streams.push(to_gpu_vertex_stream(s))
+  }
+  let hlsl = match o.hlsl {
+    Some(h) => Some(to_gpu_hlsl_shader(h))
+    None => None
+  }
+  let wgsl = match o.wgsl {
+    Some(w) => Some(to_gpu_wgsl_shader(w))
+    None => None
+  }
+  gpu::PipelineOptions::{
+    polygon_offset_enabled: o.polygon_offset_enabled,
+    polygon_offset_factor: o.polygon_offset_factor,
+    polygon_offset_units: o.polygon_offset_units,
+    vertex_streams: streams,
+    hlsl,
+    wgsl,
+  }
+}
+
+fn to_gpu_pipeline_batch(
+  items : Array[(threep::PipelineDesc, threep::PipelineOptions)],
+) -> Array[(gpu::PipelineDesc, gpu::PipelineOptions)] {
+  let out : Array[(gpu::PipelineDesc, gpu::PipelineOptions)] = []
+  for item in items {
+    out.push((to_gpu_pipeline_desc(item.0), to_gpu_pipeline_options(item.1)))
+  }
+  out
+}
+
+fn to_gpu_render_target_desc(d : threep::RenderTargetDesc) -> gpu::RenderTargetDesc {
+  let color_format = match d.color_format {
+    Some(f) => Some(to_gpu_texture_format(f))
+    None => None
+  }
+  let depth_format = match d.depth_format {
+    Some(f) => Some(to_gpu_texture_format(f))
+    None => None
+  }
+  gpu::RenderTargetDesc::{
+    width: d.width,
+    height: d.height,
+    color_format,
+    depth_format,
+    sample_count: d.sample_count,
+    mipmaps: d.mipmaps,
+  }
+}
+
+fn to_gpu_render_pass_desc(d : threep::RenderPassDesc) -> gpu::RenderPassDesc {
+  gpu::RenderPassDesc::{
+    clear_color: d.clear_color,
+    clear_depth: d.clear_depth,
+    viewport_x: d.viewport_x,
+    viewport_y: d.viewport_y,
+    viewport_w: d.viewport_w,
+    viewport_h: d.viewport_h,
+  }
+}
+
+struct DeviceHandles {
+  buffers : Map[Int64, gpu::Buffer]
+  textures : Map[Int64, gpu::Texture]
+  samplers : Map[Int64, gpu::Sampler]
+  targets : Map[Int64, gpu::RenderTarget]
+  pipelines : Map[Int64, gpu::Pipeline]
+  tex_color_owner : Map[Int64, Int64]
+  tex_depth_owner : Map[Int64, Int64]
+  rt_color_view : Map[Int64, (gpu::Texture, Int)]
+  rt_depth_view : Map[Int64, (gpu::Texture, Int)]
+}
+
+fn DeviceHandles::destroy_texture(
+  self : DeviceHandles,
+  dev : gpu::Device,
+  tex : threep::TextureId,
+  on_tex_destroy : () -> Unit,
+) -> Unit {
+  if self.textures.get(tex.id) is Some(t) {
+    self.textures.remove(tex.id)
+    if self.tex_color_owner.get(tex.id) is Some(rt_id) {
+      self.tex_color_owner.remove(tex.id)
+      if self.rt_color_view.get(rt_id) is Some((cached_tex, refs)) {
+        if refs <= 1 {
+          self.rt_color_view.remove(rt_id)
+          dev.destroy_texture(cached_tex)
+          on_tex_destroy()
+        } else {
+          self.rt_color_view.set(rt_id, (cached_tex, refs - 1))
+        }
+      }
+    } else if self.tex_depth_owner.get(tex.id) is Some(rt_id) {
+      self.tex_depth_owner.remove(tex.id)
+      if self.rt_depth_view.get(rt_id) is Some((cached_tex, refs)) {
+        if refs <= 1 {
+          self.rt_depth_view.remove(rt_id)
+          dev.destroy_texture(cached_tex)
+          on_tex_destroy()
+        } else {
+          self.rt_depth_view.set(rt_id, (cached_tex, refs - 1))
+        }
+      }
+    } else {
+      dev.destroy_texture(t)
+      on_tex_destroy()
+    }
+  }
+}
+
+fn DeviceHandles::add_pipelines(
+  self : DeviceHandles,
+  made : Result[Array[gpu::Pipeline], gpu::GpuError],
+) -> Result[Array[threep::PipelineId], threep::GpuError] {
+  let pipes = match made {
+    Ok(ps) => ps
+    Err(e) => return Err(from_gpu_error(e))
+  }
+  let out : Array[threep::PipelineId] = []
+  for p in pipes {
+    let id = alloc_device_handle_id()
+    self.pipelines.set(id, p)
+    out.push(threep::PipelineId::{ id })
+  }
+  Ok(out)
+}
+
+fn DeviceHandles::to_gpu_draw(
+  self : DeviceHandles,
+  d : threep::BackendDrawCall,
+) -> Result[gpu::DrawCall, threep::GpuError] {
+  let pipeline = match self.pipelines.get(d.pipeline.id) {
+    Some(p) => p
+    None => return Err(threep::GpuError::InvalidHandle)
+  }
+  let vertex_buffer = match self.buffers.get(d.vertex_buffer.id) {
+    Some(b) => b
+    None => return Err(threep::GpuError::InvalidHandle)
+  }
+  let index_buffer = match d.index_buffer {
+    Some(ib) =>
+    match self.buffers.get(ib.id) {
+      Some(b) => Some(b)
+      None => return Err(threep::GpuError::InvalidHandle)
+    }
+    None => None
+  }
+  let uniforms : Array[(Int, gpu::Buffer)] = []
+  for u in d.uniforms {
+    match self.buffers.get(u.1.id) {
+      Some(b) => uniforms.push((u.0, b))
+      None => return Err(threep::GpuError::InvalidHandle)
+    }
+  }
+  let textures : Array[(Int, Int, gpu::Texture, gpu::Sampler)] = []
+  for t in d.textures {
+    let tex = match self.textures.get(t.2.id) {
+      Some(x) => x
+      None => return Err(threep::GpuError::InvalidHandle)
+    }
+    let samp = match self.samplers.get(t.3.id) {
+      Some(x) => x
+      None => return Err(threep::GpuError::InvalidHandle)
+    }
+    textures.push((t.0, t.1, tex, samp))
+  }
+  Ok(gpu::DrawCall::{
+    pipeline,
+    vertex_buffer,
+    index_buffer,
+    index_is_u32: d.index_is_u32,
+    count: d.count,
+    first: d.first,
+    uniforms,
+    textures,
+    scissor: d.scissor,
+  })
+}
+
+///| Wraps a native `gpu::Device` as a `threep::GpuBackend`.
+///|
+///| Handle IDs are globally unique across all backend instances so passing a handle
+///| from one instance to another fails with `InvalidHandle` (or is a no-op on
+///| `destroy_*`). Each `render_target_texture` / `render_target_depth_texture` call
+///| returns an independent `TextureId` that must be paired with `destroy_texture_2d`;
+///| a single underlying attachment view is cached and reference-counted per render
+///| target so native getter and `destroy_texture` calls pair strictly 1:1.
+///| Calling `close` clears the handle tables and closes `dev`.
+pub fn backend_from_device(dev : gpu::Device) -> threep::GpuBackend {
+  backend_from_device_with_hooks(dev)
+}
+
+///| Like `backend_from_device`, with optional lifecycle hooks observing native
+///| attachment-view acquisitions and native texture destroys.
+pub fn backend_from_device_with_hooks(
+  dev : gpu::Device,
+  on_color_get? : () -> Unit,
+  on_depth_get? : () -> Unit,
+  on_tex_destroy? : () -> Unit,
+) -> threep::GpuBackend {
+  let color_hook = match on_color_get {
+    Some(f) => f
+    None => fn() {}
+  }
+  let depth_hook = match on_depth_get {
+    Some(f) => f
+    None => fn() {}
+  }
+  let destroy_hook = match on_tex_destroy {
+    Some(f) => f
+    None => fn() {}
+  }
+  let h = DeviceHandles::{
+    buffers: Map::new(),
+    textures: Map::new(),
+    samplers: Map::new(),
+    targets: Map::new(),
+    pipelines: Map::new(),
+    tex_color_owner: Map::new(),
+    tex_depth_owner: Map::new(),
+    rt_color_view: Map::new(),
+    rt_depth_view: Map::new(),
+  }
+  threep::GpuBackend::{
+    backend_name: fn() { dev.backend_name() },
+    create_buffer: fn(usage, data) {
+      match dev.create_buffer(to_gpu_buffer_usage(usage), data) {
+        Ok(b) => {
+          let id = alloc_device_handle_id()
+          h.buffers.set(id, b)
+          Ok(threep::BufferId::{ id })
+        }
+        Err(e) => Err(from_gpu_error(e))
+      }
+    },
+    update_buffer: fn(buf, offset, data) {
+      match h.buffers.get(buf.id) {
+        Some(b) => map_unit(dev.update_buffer(b, offset, data))
+        None => Err(threep::GpuError::InvalidHandle)
+      }
+    },
+    destroy_buffer: fn(buf) {
+      if h.buffers.get(buf.id) is Some(b) {
+        h.buffers.remove(buf.id)
+        dev.destroy_buffer(b)
+      }
+    },
+    create_texture_2d: fn(width, height, format, mipmaps, data) {
+      match dev.create_texture_2d(width, height, to_gpu_texture_format(format), mipmaps, data) {
+        Ok(t) => {
+          let id = alloc_device_handle_id()
+          h.textures.set(id, t)
+          Ok(threep::TextureId::{ id })
+        }
+        Err(e) => Err(from_gpu_error(e))
+      }
+    },
+    destroy_texture_2d: fn(tex) { h.destroy_texture(dev, tex, destroy_hook) },
+    generate_mipmaps: fn(tex) {
+      match h.textures.get(tex.id) {
+        Some(t) => map_unit(dev.generate_mipmaps(t))
+        None => Err(threep::GpuError::InvalidHandle)
+      }
+    },
+    create_sampler: fn(desc) {
+      match dev.create_sampler(to_gpu_sampler_desc(desc)) {
+        Ok(s) => {
+          let id = alloc_device_handle_id()
+          h.samplers.set(id, s)
+          Ok(threep::SamplerId::{ id })
+        }
+        Err(e) => Err(from_gpu_error(e))
+      }
+    },
+    destroy_sampler: fn(samp) {
+      if h.samplers.get(samp.id) is Some(s) {
+        h.samplers.remove(samp.id)
+        dev.destroy_sampler(s)
+      }
+    },
+    create_render_target_ex: fn(desc) {
+      match dev.create_render_target_ex(to_gpu_render_target_desc(desc)) {
+        Ok(t) => {
+          let id = alloc_device_handle_id()
+          h.targets.set(id, t)
+          Ok(threep::RenderTargetId::{ id })
+        }
+        Err(e) => Err(from_gpu_error(e))
+      }
+    },
+    render_target_texture: fn(rt) {
+      match h.targets.get(rt.id) {
+        Some(t) =>
+        match h.rt_color_view.get(rt.id) {
+          Some((cached_tex, refs)) => {
+            let id = alloc_device_handle_id()
+            h.textures.set(id, cached_tex)
+            h.tex_color_owner.set(id, rt.id)
+            h.rt_color_view.set(rt.id, (cached_tex, refs + 1))
+            Ok(threep::TextureId::{ id })
+          }
+          None =>
+          match dev.render_target_texture(t) {
+            Ok(tex) => {
+              let id = alloc_device_handle_id()
+              h.textures.set(id, tex)
+              h.tex_color_owner.set(id, rt.id)
+              h.rt_color_view.set(rt.id, (tex, 1))
+              color_hook()
+              Ok(threep::TextureId::{ id })
+            }
+            Err(e) => Err(from_gpu_error(e))
+          }
+        }
+        None => Err(threep::GpuError::InvalidHandle)
+      }
+    },
+    render_target_depth_texture: fn(rt) {
+      match h.targets.get(rt.id) {
+        Some(t) =>
+        match h.rt_depth_view.get(rt.id) {
+          Some((cached_tex, refs)) => {
+            let id = alloc_device_handle_id()
+            h.textures.set(id, cached_tex)
+            h.tex_depth_owner.set(id, rt.id)
+            h.rt_depth_view.set(rt.id, (cached_tex, refs + 1))
+            Ok(threep::TextureId::{ id })
+          }
+          None =>
+          match dev.render_target_depth_texture(t) {
+            Ok(tex) => {
+              let id = alloc_device_handle_id()
+              h.textures.set(id, tex)
+              h.tex_depth_owner.set(id, rt.id)
+              h.rt_depth_view.set(rt.id, (tex, 1))
+              depth_hook()
+              Ok(threep::TextureId::{ id })
+            }
+            Err(e) => Err(from_gpu_error(e))
+          }
+        }
+        None => Err(threep::GpuError::InvalidHandle)
+      }
+    },
+    destroy_render_target: fn(rt) {
+      if h.targets.get(rt.id) is Some(t) {
+        h.targets.remove(rt.id)
+        dev.destroy_render_target(t)
+      }
+    },
+    create_pipeline_with: fn(desc, opts) {
+      match dev.create_pipeline_with(to_gpu_pipeline_desc(desc), to_gpu_pipeline_options(opts)) {
+        Ok(p) => {
+          let id = alloc_device_handle_id()
+          h.pipelines.set(id, p)
+          Ok(threep::PipelineId::{ id })
+        }
+        Err(e) => Err(from_gpu_error(e))
+      }
+    },
+    create_pipelines_with: fn(items) {
+      h.add_pipelines(dev.create_pipelines_with(to_gpu_pipeline_batch(items)))
+    },
+    begin_pipelines_with: fn(items) {
+      h.add_pipelines(dev.begin_pipelines_with(to_gpu_pipeline_batch(items)))
+    },
+    pipeline_ready: fn(pipe) {
+      match h.pipelines.get(pipe.id) {
+        Some(p) => map_bool(dev.pipeline_ready(p))
+        None => Err(threep::GpuError::InvalidHandle)
+      }
+    },
+    destroy_pipeline: fn(pipe) {
+      if h.pipelines.get(pipe.id) is Some(p) {
+        h.pipelines.remove(pipe.id)
+        dev.destroy_pipeline(p)
+      }
+    },
+    render_pass_instanced: fn(rt, pass, draws) {
+      let target = match h.targets.get(rt.id) {
+        Some(t) => t
+        None => return Err(threep::GpuError::InvalidHandle)
+      }
+      let gpu_pass = to_gpu_render_pass_desc(pass)
+      if draws.length() == 0 {
+        return map_unit(dev.render_pass(target, gpu_pass, []))
+      }
+      let gpu_draws : Array[gpu::InstancedDraw] = []
+      for d in draws {
+        let call = match h.to_gpu_draw(d.call) {
+          Ok(c) => c
+          Err(e) => return Err(e)
+        }
+        let extra : Array[gpu::Buffer] = []
+        for eb in d.extra_vertex_buffers {
+          match h.buffers.get(eb.id) {
+            Some(b) => extra.push(b)
+            None => return Err(threep::GpuError::InvalidHandle)
+          }
+        }
+        gpu_draws.push(gpu::InstancedDraw::{
+          call,
+          extra_vertex_buffers: extra,
+          instance_count: d.instance_count,
+        })
+      }
+      map_unit(dev.render_pass_instanced(target, gpu_pass, gpu_draws))
+    },
+    read_rgba8: fn(rt) {
+      match h.targets.get(rt.id) {
+        Some(t) => map_bytes(dev.read_rgba8(t))
+        None => Err(threep::GpuError::InvalidHandle)
+      }
+    },
+    read_rgba8_into: fn(rt, out) {
+      match h.targets.get(rt.id) {
+        Some(t) => map_unit(dev.read_rgba8_into(t, out))
+        None => Err(threep::GpuError::InvalidHandle)
+      }
+    },
+    is_idle: fn() { map_bool(dev.is_idle()) },
+    close: fn() {
+      h.buffers.clear()
+      h.textures.clear()
+      h.samplers.clear()
+      h.targets.clear()
+      h.pipelines.clear()
+      h.tex_color_owner.clear()
+      h.tex_depth_owner.clear()
+      h.rt_color_view.clear()
+      h.rt_depth_view.clear()
+      dev.close()
+    },
+  }
+}
+
+///| Creates a headless `threep::WebGLRenderer` backed by a newly opened
+///| `gpu::Device` with a `width` x `height` drawing buffer.
+///|
+///| Rejects non-positive sizes before opening a GPU device and eagerly allocates
+///| the drawing buffer without clearing it so initial transparent-black pixels
+///| (`(0, 0, 0, 0)`) and depth (`1.0`) are preserved while invalid render-target
+///| parameters still fail here and close the device.
+pub fn new_renderer(
+  width : Int,
+  height : Int,
+  antialias~ : Bool = false,
+) -> Result[threep::WebGLRenderer, String] {
+  if width <= 0 || height <= 0 {
+    return Err("render target: invalid size \{width}x\{height}")
+  }
+  let device = match gpu::Device::new_headless() {
+    Ok(d) => d
+    Err(e) => return Err("gpu: " + e.message())
+  }
+  let backend = backend_from_device(device)
+  let r = threep::WebGLRenderer::new_with_backend(backend, width, height, antialias~, owns_backend=true)
+  match r.clear(color=false, depth=false) {
+    Ok(_) => Ok(r)
+    Err(e) => {
+      r.dispose()
+      Err(e)
+    }
+  }
+}

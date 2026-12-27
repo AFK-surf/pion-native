@@ -93,6 +93,13 @@ rev = "b67a4fe4dbe692e28fa703abfd89d8e2cd88f810"
 subdir = "packages/seep_webdav"
 
 [[package]]
+name = "threep"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:threep-v0.1.0"
+rev = "77d021cfeea5cdf7efb2c6ba95d4a9e6526e08cb"
+subdir = "packages/threep"
+
+[[package]]
 name = "tls13"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:b67a4fe4dbe692e28fa703abfd89d8e2cd88f810"

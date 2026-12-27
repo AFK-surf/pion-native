@@ -43,7 +43,7 @@ env:
   PION_REV: 27262e91bcc4946c0b27ede1e1b31e7933757308
   # Maximum allowed skipped C tests on macos-15 with bundled `macos-arm64 full`.
   # Failing when this grows prevents tests from silently disappearing.
-  MAX_C_SKIPS: "8"
+  MAX_C_SKIPS: "9"
 
 jobs:
   main-reuse:

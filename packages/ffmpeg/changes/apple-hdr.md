@@ -1,0 +1,2 @@
+| On a Mac with the system's FFmpeg (`prebuilt = "none"`) from 6.1 to 7.0, films with HDR from `hevc_videotoolbox` had wrong red and green in MP4, MOV and Matroska, and those from `prores_videotoolbox` were read as films without HDR | The colours are right | Nothing. The mistake is in the files, so make such films again |
+| 在 Mac 上用系统的 FFmpeg（`prebuilt = "none"`）6.1 到 7.0 时，`hevc_videotoolbox` 编的 HDR 影片在 MP4、MOV、Matroska 里红绿颜色不对，`prores_videotoolbox` 编的 HDR 影片读出来成了普通影片 | 颜色是对的 | 不用改。错在文件里，以前这样编的影片要重新编 |

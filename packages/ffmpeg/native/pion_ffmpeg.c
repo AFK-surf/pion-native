@@ -6727,12 +6727,91 @@ int64_t pion_ffmpeg_test_hevc_tag(const char *format, const uint8_t *header, int
 
 static int32_t tag_for_encoder(const void *extras, enum AVMediaType type, int nth, int index, unsigned int *out);
 
+// FFmpeg 6.1 to 7.0 opens two encoders of Apple's, one for the header of the file and then one for the pictures, and forgets in
+// between what the colours are. HEVC with HDR then has pictures that do not fit the header, whose red and green come out wrong,
+// and ProRes says in each picture that nobody knows, so that HDR is taken for none.
+#if defined(__APPLE__) && LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(60, 31, 100) && LIBAVCODEC_VERSION_INT < AV_VERSION_INT(61, 19, 100)
+#define FORGETS_COLORS 1
+#else
+#define FORGETS_COLORS 0
+#endif
+
+#if FORGETS_COLORS || (defined(__APPLE__) && TARGET_OS_OSX)
+// Another encoder with the settings of `c`, which is not open yet: FFmpeg opens none again that failed. NULL: no memory.
+static AVCodecContext *same_again(const AVCodecContext *c, const AVCodec *codec) {
+    AVCodecParameters *par = avcodec_parameters_alloc();
+    AVCodecContext *t = avcodec_alloc_context3(codec);
+    int rc = par == NULL || t == NULL ? AVERROR(ENOMEM) : avcodec_parameters_from_context(par, c);
+    rc = rc < 0 ? rc : avcodec_parameters_to_context(t, par);
+    rc = rc < 0 ? rc : av_opt_copy(t, c);
+    rc = rc < 0 ? rc : av_opt_copy(t->priv_data, c->priv_data);
+    if (rc >= 0) {
+        t->time_base = c->time_base;
+        t->framerate = c->framerate;
+#if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(60, 12, 100)
+        t->ticks_per_frame = c->ticks_per_frame;
+#endif
+        t->hw_device_ctx = c->hw_device_ctx != NULL ? av_buffer_ref(c->hw_device_ctx) : NULL;
+        t->hw_frames_ctx = c->hw_frames_ctx != NULL ? av_buffer_ref(c->hw_frames_ctx) : NULL;
+        int lacks = (c->hw_device_ctx != NULL && t->hw_device_ctx == NULL) || (c->hw_frames_ctx != NULL && t->hw_frames_ctx == NULL);
+        rc = lacks ? AVERROR(ENOMEM) : 0;
+    }
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 19, 100)
+    for (int i = 0; rc >= 0 && i < c->nb_decoded_side_data; i++) {
+        rc = av_frame_side_data_clone(&t->decoded_side_data, &t->nb_decoded_side_data, c->decoded_side_data[i], 0);
+    }
+#endif
+    avcodec_parameters_free(&par);
+    if (rc < 0) {
+        avcodec_free_context(&t);
+    }
+    return t;
+}
+#endif
+
+#if FORGETS_COLORS
+// The pictures from an encoder that is asked for no header, so that it is the first one and knows the colours: `again`, which has
+// the settings of `e->ctx`. That one is open and has made the header. Its flags go over those of the caller's options, which may
+// ask for a header too.
+static int32_t reopen_colored(encoder_t *e, AVCodecContext *again, const AVCodec *codec, const char *options,
+                              const AVDictionary *more) {
+    int size = e->ctx->extradata_size;
+    unsigned int flags = (unsigned int)e->ctx->flags & ~(unsigned int)AV_CODEC_FLAG_GLOBAL_HEADER;
+    uint8_t *header = av_mallocz((size_t)size + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (header != NULL) {
+        memcpy(header, e->ctx->extradata, (size_t)size);
+    }
+    avcodec_free_context(&e->ctx); // first: a chip has room for some 30
+    e->ctx = again;
+    AVDictionary *bare = NULL;
+    int rc = header == NULL ? AVERROR(ENOMEM) : av_dict_copy(&bare, more, 0);
+    rc = rc < 0 ? rc : av_dict_set_int(&bare, "flags", flags, 0);
+    int32_t st = rc < 0 ? PION_FFMPEG_E_NOMEM : open_context(again, codec, options, bare);
+    av_dict_free(&bare);
+    if (st != 0) {
+        av_free(header);
+        return st;
+    }
+    again->extradata = header;
+    again->extradata_size = size;
+    again->flags |= AV_CODEC_FLAG_GLOBAL_HEADER; // or each keyframe would say it again, which `hvc1` promises not to
+    return 0;
+}
+#endif
+
 // Opens the encoder with the caller's options and gives its parameters to the stream.
 static int32_t open_encoder(const AVOutputFormat *of, encoder_t *e, const AVCodec *codec, const char *options,
                             const AVDictionary *more) {
     if (e->ctx->codec_tag == 0 && e->st->codecpar->codec_tag != 0) {
         e->ctx->codec_tag = e->st->codecpar->codec_tag;
     }
+#if FORGETS_COLORS
+    int forgets = strstr(codec->name, "_videotoolbox") != NULL && codec->id != AV_CODEC_ID_H264;
+    AVCodecContext *again = forgets ? same_again(e->ctx, codec) : NULL;
+    if (forgets && again == NULL) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+#endif
     int32_t st = open_context(e->ctx, codec, options, more);
     if (st == 0) {
         e->st->time_base = e->times != NULL ? e->clock : e->ctx->time_base;
@@ -6741,6 +6820,13 @@ static int32_t open_encoder(const AVOutputFormat *of, encoder_t *e, const AVCode
     if (st >= 0 && (e->ctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) != 0 && strstr(codec->name, "_mediacodec") != NULL) {
         st = reopen_mediacodec(e, codec, options);
     }
+#if FORGETS_COLORS
+    if (st >= 0 && forgets && (e->ctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) != 0) { // known now: the options may say it too
+        st = reopen_colored(e, again, codec, options, more);
+    } else {
+        avcodec_free_context(&again);
+    }
+#endif
     tag_hevc(of, e->st->codecpar);
     return st < 0 ? st : 0;
 }
@@ -7077,37 +7163,6 @@ static int takes_either(AVCodecContext *c, const AVCodec *codec, const AVDiction
 }
 
 #if defined(__APPLE__) && TARGET_OS_OSX
-// Another encoder with the settings of `c`, which is not open yet: FFmpeg opens none again that failed. NULL: no memory.
-static AVCodecContext *same_again(const AVCodecContext *c, const AVCodec *codec) {
-    AVCodecParameters *par = avcodec_parameters_alloc();
-    AVCodecContext *t = avcodec_alloc_context3(codec);
-    int rc = par == NULL || t == NULL ? AVERROR(ENOMEM) : avcodec_parameters_from_context(par, c);
-    rc = rc < 0 ? rc : avcodec_parameters_to_context(t, par);
-    rc = rc < 0 ? rc : av_opt_copy(t, c);
-    rc = rc < 0 ? rc : av_opt_copy(t->priv_data, c->priv_data);
-    if (rc >= 0) {
-        t->time_base = c->time_base;
-        t->framerate = c->framerate;
-#if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(60, 12, 100)
-        t->ticks_per_frame = c->ticks_per_frame;
-#endif
-        t->hw_device_ctx = c->hw_device_ctx != NULL ? av_buffer_ref(c->hw_device_ctx) : NULL;
-        t->hw_frames_ctx = c->hw_frames_ctx != NULL ? av_buffer_ref(c->hw_frames_ctx) : NULL;
-        int lacks = (c->hw_device_ctx != NULL && t->hw_device_ctx == NULL) || (c->hw_frames_ctx != NULL && t->hw_frames_ctx == NULL);
-        rc = lacks ? AVERROR(ENOMEM) : 0;
-    }
-#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 19, 100)
-    for (int i = 0; rc >= 0 && i < c->nb_decoded_side_data; i++) {
-        rc = av_frame_side_data_clone(&t->decoded_side_data, &t->nb_decoded_side_data, c->decoded_side_data[i], 0);
-    }
-#endif
-    avcodec_parameters_free(&par);
-    if (rc < 0) {
-        avcodec_free_context(&t);
-    }
-    return t;
-}
-
 // Apple's software knows no quality, only a rate. One that the caller says stays, and is refused.
 static void keep_to_rate(encoder_t *e) {
     if (e->is_usual && (e->ctx->flags & AV_CODEC_FLAG_QSCALE) != 0) {

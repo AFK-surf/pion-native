@@ -5,9 +5,14 @@
 void pion_ffmpeg_test_end_in_rgba(int always);
 int pion_ffmpeg_test_end_format(int64_t h, int i);
 
+#define FORGETS_MATRIX (LIBAVFILTER_VERSION_MAJOR == 10 && LIBAVFILTER_VERSION_MINOR < 4) // FFmpeg 7.0, see `yuv_before`
+
 // With an opacity, and JPEG's, which are of full range by their name.
 static const enum AVPixelFormat MORE_FORMATS[] = {AV_PIX_FMT_YUVA420P, AV_PIX_FMT_YUVA422P, AV_PIX_FMT_YUVA444P,
-                                                  AV_PIX_FMT_YUVJ420P, AV_PIX_FMT_YUVJ422P, AV_PIX_FMT_YUVJ444P};
+#if !FORGETS_MATRIX
+                                                  AV_PIX_FMT_YUVJ420P, AV_PIX_FMT_YUVJ422P, AV_PIX_FMT_YUVJ444P
+#endif
+};
 
 // Format `i` of those that our loops take over, or AV_PIX_FMT_NONE behind the last one.
 static enum AVPixelFormat yuv_format(int i) {
@@ -79,6 +84,9 @@ static void expect_near(const char *what, const uint8_t *a, const uint8_t *b, in
 static void test_yuv_ends(void) {
     static const char *const others[] = {"null",           "hflip",               "format=gray", "format=gbrp",
                                          "format=yuv440p", "format=yuva420p10le", "format=bgra", "format=yuv420p,format=rgba",
+#if FORGETS_MATRIX
+                                         "format=yuvj420p", "format=yuvj422p,vflip", "format=yuvj444p",
+#endif
                                          "format=yuv420p,scale=32:24"};
     char text[128];
     int ours = 0;

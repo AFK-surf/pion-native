@@ -1,16 +1,19 @@
 /* Who goes on next where many tasks can. A part of `pion_aio_fiber.h`.
  *
- * While only a few tasks can go on they do so in the order in which they could. With `CROWD` of them, what a task needs (its
- * stack, its socket) is no longer in the processor's cache when its turn comes, and to fetch it again takes a third of the
- * time. So then a crew of `CREW` goes on again and again for a while, and only after that the next ones do. Until the time of
- * a task is over (`until`) it is hot: what it receives it takes at once if it is there (see `fiber_op`). When nobody of the
- * crew can go on, since all wait for their clients, the next ones join it, with a time of their own. So the crew becomes as
- * large as it takes to have work all the time, and with clients that take their time nobody loses.
+ * All stand in one line and go on in the order in which they could. But once `FAR_APART` others had a turn since a task had its last one,
+ * what it needs (its stack, its socket) is no longer in the processor's cache, and to fetch it again takes a third of the time. So
+ * then a crew of `CREW` goes on again and again for a while, and only after that the next ones do. Until the time of a task is over
+ * (`until`) it is hot: what it receives it takes at once if it is there (`takes_at_once`). When nobody of the crew can go on, since
+ * all wait for their clients, the next ones join it, with a time of their own. So the crew becomes as large as it takes to have work
+ * all the time, and with clients that take their time nobody loses.
  *
- * Crews begin when the kernel tells of something and that makes so many (`crews_fed`). They are over when fewer than `STILL` can
- * go on, or when it has told of nothing for a `ROUND`. Tasks that only wake each other or compute never have them: they need
- * little from memory, and to write down whose turn it is takes as long as a tenth of a message. Without crews nothing of this is
- * written.
+ * Whether they are that far apart they say by one count, the same with crews and without (`fiber_votes`). Crews begin when the
+ * kernel tells of something and most say yes (`crews_fed`). They are over when most say no, when fewer than a crew can go on, or
+ * when the kernel has told of nothing for a `ROUND` (`crew_next`). Tasks that only wake each other or compute never have them: they
+ * need little from memory, and to write down whose turn it is takes as long as a tenth of a message.
+ *
+ * Nothing is handed over when they begin or end. Whoever can go on stands in line, before and after in the order in which it could,
+ * and what the others wait for the kernel tells this thread, whichever way it was asked: so nothing is lost, and nobody is left out.
  *
  * Only a thread that has its tasks for itself does this. With several cores (`seats`) all stand in one line as ever: what makes
  * the threads even goes by how long it takes until everybody has had a turn (`sched_share`).
@@ -42,16 +45,26 @@
  * work of that crew too, in what is left of its time. Once that is over nobody goes in front any more: those that do nothing
  * but wake each other would else make every crew as long as they like, and be in all of them (`test_fiber_mix`).
  *
- * The time is as old as the last question to the ring, some 32 turns. Whoever stood in line when the crews began has waited
- * since then (`since_of`): it is not known what was before, a round without crews at most. Who waited for a time has waited
+ * The time is as old as the last question to the ring, some 32 turns. Whoever stood in line when the crews began may have waited
+ * for half a `ROUND` by then (`row_look`), and counts as if it had (`since_of`). Who waited for a time has waited
  * since that was over (`over_at`), however late the thread saw it. It may then stand behind others who came later: its whole
  * wait is longer than `ROUND` by as much as it was seen late at most, everybody else's is not. A task that computes for a second
  * makes everybody late: then the crews are as short as they can be, longest waiter first, until the line has passed once. */
 #define CREW 64
-#define CROWD 112 /* of those that have begun: the others need nothing yet, and whoever starts tasks has 64 of them (`AHEAD`). 100
-                   * connections have no crews: to change them would cost more there than the cache gives */
-#define STILL (CROWD * 6 / 7) /* 96: with `CROWD` for both, 128 connections would begin and end them again and again, and get 1 to
-                                * 9% more answers instead of 5 to 13% */
+/* Where one line and crews are equally fast: by how many % an HTTP server on one core answers more a second in one line, with so
+ * many connections that are all busy (GitHub's machines, 16 layouts, the middle one of the machines of a kind):
+ *                io_uring                                           epoll
+ *                 500   512   640   700   850  1000  1400  2000      128   256   512   700  1000  2000
+ * Xeon 6973P       +6     0    -9    -2          -6   -12   -13       +4    -3    -7         -12   -22
+ * Xeon 8573C             +5    +5    +4    +1    -3          -1
+ * Xeon 8370C                                                          +7    +2    +3         -20   -24
+ * EPYC 7763        +7    +7    +7    +8    +4    -3    +1    -8       +4          +6    +1    -9
+ * EPYC 9V45                         +11          +5                   -1     0     0         -14   -26
+ * EPYC 9V74        +4    +6    +4    +1    -3    -2    -1   -26        0    +4     0    -5    -4   -11
+ * mean             +5    +4    +1    +3    +2    -3    -3   -12       +3    +1    +1    -2   -11   -21
+ * So they tie at some 900 connections with io_uring, and at some 600 with epoll, where a turn needs more of the cache. (On macOS,
+ * whose clients shared the processor, one line was not behind with 850 either.) One number for all of them, in between. */
+#define FAR_APART 700
 #define DOOR 8 /* so of a flood about as many come in as without crews, while those that are in still get more done */
 #define AGAIN 16
 #define EARLY (CREW + TURN) /* turns: until the ring is asked, and with a crew in front */
@@ -72,12 +85,14 @@ int64_t pion_aio_test_now(int64_t more) {
   if (t_clock) t_clock += more;
   return turns_now();
 }
-static _Atomic int32_t g_crew = CREW, g_crowd = CROWD;
+static _Atomic int32_t g_crew = CREW, g_far = FAR_APART;
 static _Atomic int64_t g_round = ROUND, g_stay; /* `g_stay`: so long whoever is there, unless 0 */
 static _Atomic int64_t g_crews, g_turns, g_overdue;
-void pion_aio_test_turns(int32_t crowd, int64_t round);
-void pion_aio_test_turns(int32_t crowd, int64_t round) {
-  atomic_store(&g_crowd, crowd ? crowd : CROWD);
+void pion_aio_test_turns(int32_t crew, int32_t far, int64_t round);
+/* So many in a crew, so many others in between that a task is far apart, and so long that nobody waits longer; 0: as it is by itself. */
+void pion_aio_test_turns(int32_t crew, int32_t far, int64_t round) {
+  atomic_store(&g_crew, crew ? crew : CREW);
+  atomic_store(&g_far, far ? far : FAR_APART);
   atomic_store(&g_round, round ? round : ROUND);
   atomic_store(&g_stay, round); /* one bound at a time */
 }
@@ -89,11 +104,14 @@ int64_t pion_aio_test_stay(void) {
 }
 /* The longest that one whose time was over had waited before its thread saw that, in ns, since it was asked last. */
 int64_t pion_aio_test_overdue(void) { return atomic_exchange(&g_overdue, 0); }
+/* What this thread has counted so far of how far apart its tasks are, and of how long their turns take. */
+int32_t pion_aio_test_counted(void);
+int32_t pion_aio_test_counted(void) { return t_sched->nfar + t_sched->fewer; }
 #undef CREW
-#undef CROWD
+#undef FAR_APART
 #undef ROUND
 #define CREW atomic_load_explicit(&g_crew, memory_order_relaxed)
-#define CROWD atomic_load_explicit(&g_crowd, memory_order_relaxed)
+#define FAR_APART atomic_load_explicit(&g_far, memory_order_relaxed)
 #define ROUND atomic_load_explicit(&g_round, memory_order_relaxed)
 #define COUNTS(what) atomic_fetch_add_explicit(&g_##what, 1, memory_order_relaxed)
 #else
@@ -129,20 +147,33 @@ static void line_join(line *l, line *behind) {
   }
   *behind = (line){0};
 }
-/* `n` are so many that crews begin, or go on. */
-static int is_many(const sched *s, int32_t n) { return n >= (s->crewed ? STILL : CROWD) && !s->seats; }
-static int is_crowd(const sched *s) { return is_many(s, s->nready - s->nahead); }
-/* So many that it may come to that: then the ring is asked for all that can go on, since whoever is still there has no place in
- * the line, and its time does not count. */
-static int has_many(const sched *s) { return is_many(s, atomic_load_explicit(&s->busy, memory_order_relaxed)); }
+/* So many can go on that there is a next crew. Those that have not begun need nothing yet, and whoever starts tasks has 64 of
+ * them (`AHEAD`). */
+static int is_crowd(const sched *s) { return s->nready - s->nahead >= CREW; }
+/* Most say that they are far apart (`fiber_votes`), or it is so already. Then the kernel is asked for all that can go on: whoever is
+ * still there has no place in the line, and its time does not count. */
+static int is_apart(const sched *s) { return s->crewed || s->nfar >= CREW; }
 static int is_hot(const sched *s, const fiber *f) { return s->crewed && s->now < f->until; }
-static int64_t since_of(const sched *s, const fiber *f) { return f->able > s->began ? f->able : s->began; }
+/* `f` has a turn from the line, with crews from the long one, for something that came to it (`fiber.asked`). If `FAR_APART` others had one
+ * since its last, that is a vote for crews, else one against them. The votes are counted up to `CREW`: so they change only when most
+ * say so, and neither a few that ask all the time do that nor some that come once in a while. Only what came over a socket has a vote:
+ * where a request sends and reads a file besides, each of its three turns would seem near.
+ * - Whoever comes for the first time has no vote yet.
+ * - Nor has whoever came from another thread (`fiber_arrived`): that one counted its own turns.
+ * - Whoever comes after a long time votes for crews, once. When many of these come together they are far apart indeed. */
+static void fiber_votes(sched *s, fiber *f) {
+  int32_t far = s->crewed ? FAR_APART - FAR_APART / 8 : FAR_APART; /* or, where just about so many go on, crews would begin and end again and again */
+  if (f->seen && (uint32_t)s->gone - f->seen >= (uint32_t)far) s->nfar += s->nfar < CREW;
+  else if (f->seen) s->nfar -= s->nfar > 0;
+  f->seen = (uint32_t)++s->gone;
+}
+static int64_t since_of(const sched *s, const fiber *f) { return f->able >= s->began ? f->able : s->began - ROUND / 2; }
 
 /* The last one in the long line may have come just now, and tells nothing of a thousand before it that came long ago. So every
  * so often it is noted how many stand there, and since when the last of them does. Those that come soon after count as if they
  * had come with it: so nobody is left out, and nobody waits longer for it. */
 static void marks_none(sched *s) {
-  s->gone = s->mark = 0;
+  s->mark = 0;
   memset(s->marks, 0, sizeof s->marks);
 }
 static void marks_add(sched *s, int64_t able, int64_t at) {
@@ -152,10 +183,24 @@ static void marks_add(sched *s, int64_t able, int64_t at) {
   }
   s->marks[s->mark].at = at;
 }
-/* The kernel was asked and has told of something, or not (`fed`): with a crowd there are crews from now on, or soon none. */
+/* In one line `IN_A_ROW` of those that wake each other go in front for each turn that somebody has from it (`fiber_first`). Where
+ * turns take long, all who stand there would wait too long for that. So as many fewer do that everybody has a turn within half a
+ * `ROUND`, and none at all once the line alone takes that time: what is in the cache hardly matters then. The clock is read after
+ * `TURN` turns, and after `TURNS` where they are short, since that takes as long as half of one that only wakes another task. With
+ * two of those nobody stands in line, and it is not read. */
+static void row_look(sched *s) {
+  int64_t now = turns_now(), took = s->row_from ? now - s->row_from : 0, turns = s->switches - s->row_at;
+  int64_t lap = took / turns * s->nready, may = lap ? ROUND / 2 / lap - 1 : TURN;
+  s->fewer = may >= TURN ? 0 : may > 0 ? TURN - (int32_t)may : TURN;
+  s->quick = took && took < turns * 1000;
+  s->row_from = now;
+  s->row_at = s->switches;
+}
+/* The kernel was asked and has told of something, or not (`fed`): there are crews from now on, or soon none. */
 static void crews_fed(sched *s, int fed) {
   if (!s->crewed) {
-    if (!fed || !is_crowd(s)) return;
+    if ((s->nready > 1 || s->fewer) && s->switches - s->row_at >= (s->quick && s->row_from ? TURNS : TURN)) row_look(s);
+    if (!fed || !is_apart(s) || !is_crowd(s)) return;
     s->crewed = 1;
     s->news = (line){s->ready, s->ready_last, s->nready};
     s->ready = NULL;
@@ -203,7 +248,7 @@ static void crew_join(sched *s) {
   s->until = s->now + (stay > 0 ? stay : 0);
   while (s->news.first != behind) {
     fiber *f = line_take(&s->news);
-    s->gone++;
+    fiber_votes(s, f);
     f->able = s->now; /* so these two count when it comes back, see `crew_ready` */
     f->until = s->until;
     f->more = AGAIN;
@@ -211,11 +256,11 @@ static void crew_join(sched *s) {
   }
   COUNTS(crews);
 }
-/* Nobody of the crew can go on: the next ones join it. 0: so few can go on, or the kernel tells of so little, that all stand in
- * one line again. */
+/* Nobody of the crew can go on: the next ones join it. 0: they are not that far apart, so few can go on, or the kernel tells of so
+ * little, that all stand in one line again. */
 static int crew_next(sched *s) {
   s->now = turns_now();
-  if (!s->unfed && (is_crowd(s) || s->now < s->until)) crew_join(s);
+  if (!s->unfed && s->nfar && (is_crowd(s) || s->now < s->until)) crew_join(s);
   else crews_over(s);
   return s->crewed;
 }
@@ -228,7 +273,7 @@ static __attribute__((noinline)) void crew_ready(sched *s, fiber *f) {
   }
   if (f->run) f->asked = 0;
   f->able = f->over_at ? f->over_at : s->now;
-  f->able = since_of(s, f);
+  if (f->able < s->began) f->able = s->began;
   f->over_at = 0;
   f->queued = 1;
 #ifdef PION_AIO_TESTING
@@ -246,7 +291,7 @@ static __attribute__((noinline)) void crew_ready(sched *s, fiber *f) {
   if (f->run) { /* a new one goes on with the crew that is there */
     f->until = s->until;
     l = is_hot(s, f) ? &s->crew : &s->back;
-  } else if (f->asked) {
+  } else if (f->asked == QUESTION) {
     if (is_hot(s, f) && f->more >= AGAIN / 2) l = &s->crew;
   } else if (f->more > 0) {
     f->more--;
@@ -284,6 +329,16 @@ static int back_next(sched *s) {
   if (s->backs > 0) { s->backs--; return 1; }
   return 0;
 }
+/* What `n` needs first, whose turn is the next one, comes from memory meanwhile, and where the one behind it lies. */
+static inline __attribute__((always_inline)) void fetch_ahead(const fiber *n) {
+  if (!n) return;
+  if (!n->run) { /* it has begun, so it has a stack; 0: the thread itself, which stops for the first time, and that does no harm */
+    uintptr_t stack = (uintptr_t)n->at.sp;
+    for (uintptr_t i = 0; i < 4; i++) __builtin_prefetch((const void *)(stack + 64 * i));
+  }
+  __builtin_prefetch(n);
+  if (n->next) __builtin_prefetch(n->next);
+}
 /* With crews: whoever goes on next is `ready` then, if anybody can. */
 static __attribute__((noinline)) void crew_take(sched *s) {
   if (!s->crewed || !s->nready) return;
@@ -307,27 +362,27 @@ static __attribute__((noinline)) void crew_take(sched *s) {
   }
   f->turn = f->early ? 0 : s->switches; /* so the next one is not `early` again */
   COUNTS(turns);
-  const fiber *n = f->next;
-  if (n) { /* what the next one needs first comes from memory meanwhile, and where the one behind it lies */
-    if (!n->run) { /* it has begun, so it has a stack */
-      const char *stack = n->at.sp;
-      for (int i = 0; i < 4; i++) __builtin_prefetch(stack + 64 * i);
-    }
-    __builtin_prefetch(n);
-    if (n->next) __builtin_prefetch(n->next);
-  }
+  fetch_ahead(f->next);
   f->next = NULL;
 }
+/* `f` has its turn, and that is for something that came over a socket. It lies apart from `ready_take`, where those who only wake
+ * each other come through with every message: they would feel it. */
+static __attribute__((noinline)) void line_turn(sched *s, fiber *f) {
+  if (f->led || f->run || s->crewed) return;
+  fiber_votes(s, f);
+  fetch_ahead(s->ready);
+}
 /* Who goes on next. There is one. */
-static fiber *ready_take(sched *s) {
+static inline __attribute__((always_inline)) fiber *ready_take(sched *s, const int cores) {
 #ifdef PION_AIO_TESTING
   t_clock += t_tick;
 #endif
   fiber *f = s->ready;
   s->ready = f->next;
+  if (__builtin_expect(!cores && f->asked, 0)) line_turn(s, f);
   f->asked = f->early = f->queued = 0;
   s->nready--;
-  if (!f->led && !s->crewed) s->nled = 0; /* a turn from the line, and that counts once, however many this one wakes. With crews see `crew_first` */
+  if (!f->led && !s->crewed) s->nled = cores ? 0 : s->fewer; /* a turn from the line, and that counts once, however many this one wakes. With crews see `crew_first` */
   return f;
 }
 #ifdef PION_AIO_TESTING
@@ -355,7 +410,7 @@ static void model_told(model m, int32_t from, int32_t to) {
 }
 static fiber *model_next(model m) {
   if (!m.s->ready) crew_take(m.s);
-  return ready_take(m.s);
+  return ready_take(m.s, 0);
 }
 static void model_over(model m) {
   t_clock = 0;
@@ -367,9 +422,14 @@ int64_t pion_aio_test_crew(int32_t n, int32_t before, int32_t early, int64_t us)
 /* Of `n` in line the first `before` came 1 ms before the next `early`, and these have waited for `us` when the others come: how
  * long the next crew goes on then, in us. */
 int64_t pion_aio_test_crew(int32_t n, int32_t before, int32_t early, int64_t us) {
-  model m = model_new(n);
+  model m = model_new(n + CREW);
   sched *s = m.s;
-  for (int32_t i = 0; i < n; i++) m.f[i].asked = 1;
+  s->nfar = CREW; /* most have said that they are far apart */
+  model_told(m, n, n + CREW); /* others for whom there are crews already, and who wait again */
+  model_next(m);
+  s->nready -= s->crew.n;
+  s->crew = (line){0};
+  for (int32_t i = 0; i < n; i++) m.f[i].asked = QUESTION;
   for (int32_t k = 0, i = 0; k < 3; k++) {
     int32_t to = k == 0 ? before : k == 1 ? before + early : n;
     model_told(m, i, to);
@@ -387,11 +447,12 @@ int64_t pion_aio_test_crew(int32_t n, int32_t before, int32_t early, int64_t us)
   return r;
 }
 int32_t pion_aio_test_many(int32_t n);
-/* `n` can go on at once, each has one turn and then waits, and the time of every crew is over with it: how many turns until they
- * stand in one line again. */
+/* `n` that are far apart can go on at once, each has one turn and then waits, and the time of every crew is over with it: how many
+ * turns until they stand in one line again. */
 int32_t pion_aio_test_many(int32_t n) {
   model m = model_new(n);
-  for (int32_t i = 0; i < n; i++) m.f[i].asked = 1;
+  m.s->nfar = CREW;
+  for (int32_t i = 0; i < n; i++) m.f[i].asked = QUESTION;
   model_told(m, 0, n);
   int32_t r = 0;
   while (r < n && m.s->crewed) {
@@ -400,6 +461,30 @@ int32_t pion_aio_test_many(int32_t n) {
     r++;
     t_clock += STAY_MOST;
   }
+  model_over(m);
+  return r;
+}
+int32_t pion_aio_test_votes(int32_t n, const int32_t (*of)[4], int32_t steps);
+static void fiber_arrived(sched *s, fiber *f);
+static void fiber_give(fiber *f, task *t);
+/* In each step of `of` something new comes for the tasks from the first number to the second, at the same time for all of them, and
+ * all have their turn; that so many times. With the fourth they came from another thread just before (1), or are new ones where
+ * others have been (2). How many votes for crews there are in the end, or -1 if there are crews. */
+int32_t pion_aio_test_votes(int32_t n, const int32_t (*of)[4], int32_t steps) {
+  static task new_one;
+  model m = model_new(n);
+  for (int32_t k = 0; k < steps; k++)
+    for (int32_t times = of[k][2]; times > 0; times--) {
+      for (int32_t i = of[k][0]; i < of[k][1]; i++) {
+        if (of[k][3] == 1) fiber_arrived(m.s, &m.f[i]);
+        else if (of[k][3]) fiber_give(&m.f[i], &new_one);
+        m.f[i].asked = QUESTION;
+      }
+      model_told(m, of[k][0], of[k][1]);
+      while (m.s->nready) model_next(m);
+      t_clock += STAY_MOST;
+    }
+  int32_t r = m.s->crewed ? -1 : m.s->nfar;
   model_over(m);
   return r;
 }
@@ -453,6 +538,8 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
     int64_t from, ticket;  /* since when it can go on; its number in the long line, 0: it is in another one, or -1: it got in at the front */
     int64_t turn, until;   /* its last one, unless that was `early`; so long it was hot then */
     int32_t ahead;         /* it was put in front of a crew */
+    int64_t voted;         /* the number of its last turn from the long line for something that came to it, 0: none yet */
+    int32_t asked;         /* what it waits for */
   } place_of;
   model m = model_new(n);
   sched *s = m.s;
@@ -460,15 +547,20 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
   place_of *at = calloc((size_t)n, sizeof *at);
   line ready = {0}; /* the long one */
   int64_t given = 0, called = 0, joined = t_clock, fed = 0; /* the numbers in there; when the last crew began; when the kernel told of something */
-  int32_t bad = 0, nready = 0, asked = 0, row = 0, ahead = 0, unfed = 0, turns = 0;
-  int32_t was_crew = atomic_load(&g_crew), was_crowd = atomic_load(&g_crowd);
+  int64_t votes = 0, spoke = t_clock; /* so many such turns; until when nothing spoke against crews */
+  int32_t bad = 0, nready = 0, asked = 0, row = 0, ahead = 0, against = 0, turns = 0, far = 0; /* `far`: so many votes for crews */
+  int32_t was_crew = atomic_load(&g_crew), was_far = atomic_load(&g_far), apart = 1;
   int64_t was_round = atomic_load(&g_round), was_stay = atomic_load(&g_stay);
   if (!at) abort();
   atomic_store(&g_crew, crew);
-  atomic_store(&g_crowd, 2 * crew);
+  atomic_store(&g_far, apart);
   atomic_store(&g_round, round);
   atomic_store(&g_stay, round / 2);
 #define NEXT(k) ((int32_t)(((seed = seed * UINT64_C(6364136223846793005) + UINT64_C(1442695040888963407)) >> 33) % (uint64_t)(k)))
+#define VOTES(i) do { \
+    if (at[i].voted) far = votes - at[i].voted >= (s->crewed ? apart - apart / 8 : apart) ? far + (far < crew) : far - (far > 0); \
+    at[i].voted = ++votes; \
+  } while (0)
   /* `i` can go on, and stands where it has to: whoever is told something by one of the crew in front; who comes to a listener at
    * the door; a new one with the crew as long as that has its time; who has something new there too if it is one of them, until
    * half of `AGAIN` is used up; and who goes on with something it has begun every other time at most, else in the short line. */
@@ -486,7 +578,7 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
     else if (g->led) l = &s->crew; \
     else if (g->door && (s->doors.n < CREW || s->doors.last == g)) l = &s->doors; \
     else if (g->run) l = is_hot(s, g) ? &s->crew : &s->back; \
-    else if (g->asked) l = is_hot(s, g) && p->own <= AGAIN / 2 ? &s->crew : &ready; \
+    else if (g->asked == QUESTION) l = is_hot(s, g) && p->own <= AGAIN / 2 ? &s->crew : &ready; \
     else if (p->own < AGAIN) { \
       p->own++; \
       p->early = s->switches - p->turn + s->crew.n - (s->crew.n && s->crew.last == g) < EARLY; \
@@ -515,6 +607,8 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
       wakes = of[NEXT(5)];
       doors = NEXT(3) ? NEXT(4) : NEXT(n);
       for (int32_t i = 0; i < n; i++) f[i].door = i < doors;
+      apart = (int32_t[]){1, n / 8 + 1, n / 4 + 1, n / 2 + 1, 1 << 30}[NEXT(5)];
+      atomic_store(&g_far, apart);
     }
     if (++asked >= TURN || !s->nready) { /* the ring is asked: who waits may go on, all at once or some; and new ones come */
       asked = 0;
@@ -524,6 +618,7 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
         for (int32_t k = 0, i = NEXT(n); k < n; k++, i = i + 1 < n ? i + 1 : 0)
           if (at[i].is != READY && ((together && at[i].is == WAITS) || NEXT(100) < (at[i].is == WAITS ? back : 5))) {
             f[i].run = at[i].is == GONE ? begins_none : NULL;
+            if (f[i].run) at[i].voted = f[i].seen = 0;
             int64_t due = s->crewed && at[i].is == WAITS && NEXT(100) < late ? t_clock - NEXT(round / 6) : 0;
             f[i].over_at = due;
             s->nahead += f[i].run != NULL;
@@ -534,7 +629,7 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
       int32_t crewed = s->crewed, many = is_crowd(s);
       if (tells) fed = t_clock;
       crews_fed(s, tells);
-      HOLDS(s->crewed == (crewed || (many && tells)));
+      HOLDS(s->crewed == (crewed || (many && tells && far == crew)));
       if (!crewed && s->crewed) { /* all stand in the long line, since now at the latest, and nothing counts that was before */
         HOLDS(s->news.n == nready && !s->ready && s->began == t_clock);
         joined = t_clock;
@@ -546,7 +641,7 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
     }
     if (s->nready) {
       int64_t gone = s->gone;
-      int32_t crewed = s->crewed, many = is_crowd(s);
+      int32_t crewed = s->crewed, many = is_crowd(s), some = far;
       fiber *g = model_next(m);
       int32_t i = (int32_t)(g - f);
       place_of *p = &at[i];
@@ -555,7 +650,6 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
       p->is = WAITS;
       nready--;
       HOLDS(s->nready == nready && (crewed || !s->crewed));
-      HOLDS((unfed = s->crewed && t_clock - fed > round + round / 2 ? unfed + 1 : 0) <= (AGAIN + 2) * n + 6 * (CREW + TURN)); /* over when nothing came */
       if (s->crewed && s->gone != gone) { /* others joined: the first ones of the long line, in their order */
         int32_t k = 0;
         for (fiber *x = g; x; x = k++ ? x->next : s->crew.first)
@@ -564,6 +658,7 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
             if (at[x - f].ticket > 0) called = at[x - f].ticket;
             at[x - f].ticket = 0;
             at[x - f].own = 0;
+            VOTES(x - f);
             gone++;
           }
         HOLDS(gone == s->gone);
@@ -576,9 +671,13 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
         for (const fiber *x = s->ready; x; x = x->next)
           if (!at[x - f].ticket) { at[x - f].ticket = -1; at[x - f].in = &ready; }
       if (!s->crewed) p->own = 0;
+      if (!s->crewed && !g->led && !g->run && p->asked) VOTES(i);
+      HOLDS(s->nfar == far);
+      if (!s->crewed || (far && t_clock - fed <= round)) spoke = t_clock;
+      HOLDS((against = t_clock - spoke > round / 2 ? against + 1 : 0) <= (AGAIN + 2) * n + 6 * (CREW + TURN)); /* then they are over */
       p->turn = p->early ? 0 : s->switches;
       p->until = g->until;
-      HOLDS(s->crewed == crewed || !many || t_clock - fed >= round); /* they are not over before */
+      HOLDS(s->crewed == crewed || !many || !some || t_clock - fed >= round); /* they are not over before */
       turns++;
       /* The door has one turn after each crew of others, and the short line every other `TURN`, but for those that are `early`,
        * one for each other turn at most. */
@@ -604,10 +703,12 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
           HOLDS(f[t].led ? may : !there || !may || s->nled >= (s->crewed ? crew / 2 : TURN));
           NOW_READY(t);
         }
-      g->asked = p->is == WAITS && NEXT(100) < news;
+      p->asked = p->is != WAITS ? 0 : NEXT(100) < news ? QUESTION : NEXT(3) ? 0 : ANSWER;
+      g->asked = (int8_t)p->asked;
       for (int32_t k = NEXT(30) ? 0 : NEXT(65), t = NEXT(n); k; k--, t = t + 1 < n ? t + 1 : 0) /* it starts some, up to `AHEAD` */
         if (at[t].is == GONE && t != i) {
           f[t].run = begins_none;
+          at[t].voted = f[t].seen = 0;
           s->nahead++;
           fiber_ready(&f[t]);
           NOW_READY(t);
@@ -636,13 +737,14 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
   }
 out:
   atomic_store(&g_crew, was_crew);
-  atomic_store(&g_crowd, was_crowd);
+  atomic_store(&g_far, was_far);
   atomic_store(&g_round, was_round);
   atomic_store(&g_stay, was_stay);
   free(at);
   model_over(m);
   return bad;
 }
+#undef VOTES
 #undef NOW_READY
 #undef NEXT
 #undef HOLDS

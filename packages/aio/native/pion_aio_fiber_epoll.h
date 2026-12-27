@@ -130,7 +130,7 @@ static int epoll_wait_ns(int fd, struct epoll_event *ev, int64_t wait) {
 static void epoll_ask(sched *s, int64_t wait) {
   epoll_set *e = &s->set;
   struct epoll_event ev[TURN];
-  int n = 0, many = has_many(s), fed = e->tried;
+  int n = 0, fed = e->tried;
   int32_t told = 0, others = can_go(s); /* wherever they lie: with several cores the next one is in the thread's hand */
   int64_t now = 0;
   e->tried = 0;
@@ -153,13 +153,13 @@ static void epoll_ask(sched *s, int64_t wait) {
       fed |= ev[i].data.u64 != 0;
     }
     told += n;
-    if (n < TURN || !many) break;
+    if (n < TURN || !is_apart(s)) break;
     n = epoll_wait_ns(e->fd, ev, 0);
     s->enters++;
   }
   if (n < 0 && errno != EINTR) wait_failed("epoll", errno);
   if (!rests) e->asked = n == TURN ? 0 : now; /* 0, and the next look asks: there may be more, or nobody has read the clock */
-  if (many || s->crewed) crews_fed(s, fed);
+  if (!s->seats) crews_fed(s, fed);
   fiber *f;
   for (int left = timer_turn(told); (f = timer_due(s, left)); left--) op_cancel(f);
   if (s->crewed) s->owed = 0; /* it is asked each turn */

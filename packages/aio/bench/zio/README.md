@@ -103,6 +103,8 @@ python3 compare.py zio main "1 pair,100 pairs,fan_in,fan_out" --github
 - The programs in `pion/` do what the others do: as many tasks, queues as long, buffers as large, the same work for each
   item, and the clock starts once the `Io` is open. They use tasks and direct calls only, no `Batch`. The
   [next table](#what-each-cell-does) says which.
+- The server in `pion/` takes as many clients as an `Io` can have tasks (`tasks=1048574`, which reserves no memory). The
+  others have no limit of their own.
 - `zig-0.17.patch` is the only change to their programs: zio 0.20 calls an error `Closed` that was `ChannelClosed`.
 - zio is built for `x86-64-v3`, so that one build runs on every machine (`ZIG_CPU=native` for its default). The others
   and `aio` are built as they come, for any x86-64.

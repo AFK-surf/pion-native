@@ -312,7 +312,8 @@ static void seat_take(group *g, seat *spare) {
     v = spare;
     v->on = t_sched;
     v->beside = t_sched->seats;
-    crews_over(t_sched); /* from here on they are not this thread's alone */
+    crews_over(t_sched); /* from here on they are not this thread's alone, */
+    t_sched->nfar = t_sched->fewer = 0; /* and what it counted while they were is over */
     t_sched->seats = v;
     atomic_store(&t_sched->seated, 1);
     v->next = io->seats;

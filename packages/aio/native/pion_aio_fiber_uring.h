@@ -29,6 +29,15 @@ static void op_cancel(fiber *f) {
   q->addr = (uint64_t)(uintptr_t)f;
 }
 
+/* How many of those told of from `had` on had been waiting since before the ring was asked last, that is until turn `before`. */
+static unsigned ring_waited(const ring *r, unsigned had, unsigned told, int64_t before) {
+  unsigned n = 0;
+  for (unsigned at = *r->cq_head + had, end = *r->cq_head + told; at != end; at++) {
+    uint64_t of = r->cqes[at & r->cq_mask].user_data;
+    n += of && of != UD_BELL && ((const fiber *)(uintptr_t)of)->turn <= before;
+  }
+  return n;
+}
 /* See `sched_ask`. */
 static void ring_ask(sched *s, int64_t wait) {
   if (RINGLESS(s)) { epoll_ask(s, wait); return; }
@@ -43,7 +52,9 @@ static void ring_ask(sched *s, int64_t wait) {
     s->armed = 1;
   }
   unsigned told = ring_ready(r), had = told;
-  int many = has_many(s), fed = 0, later = has_enough(s); /* then the kernel only takes what is new */
+  int alone = !s->crewed && !s->seats, fed = 0, later = has_enough(s); /* `later`: the kernel only takes what is new */
+  const int64_t before = s->asked;
+  s->asked = s->switches;
   if (!told) wait = timer_wait(s, wait);
   int32_t sleeps = !told && wait;
   int quiet = ring_quiet(r) && !s->batches; /* what comes for a batch waits until this thread enters the kernel, and shows nowhere */
@@ -57,7 +68,9 @@ static void ring_ask(sched *s, int64_t wait) {
       s->owed = 2 * (int32_t)(told > TURN ? told : TURN);
       s->far = !r->few && told > 2 * TURN; /* see `uring_step` */
     }
-    while (many && !later && !r->broken && told - had >= 16) { /* Linux 7.0 tells of some 20 at a time */
+    /* Linux 7.0 tells of some 20 at a time that had to wait, and does not say that there are more. For crews all need a place
+     * in the line. Else this only matters where it is so, and counts those that waited: the others were done at once. */
+    while (!later && !r->broken && (is_apart(s) ? told - had : alone && r->few ? ring_waited(r, had, told, before) : 0) >= 16) {
       had = told;
       r->broken = ring_enter(r, 0, 0, IORING_ENTER_GETEVENTS);
       s->enters++;
@@ -66,7 +79,8 @@ static void ring_ask(sched *s, int64_t wait) {
   }
   if (r->broken) ring_lost(r);
   if (s->crewed || s->timers) s->now = turns_now(); /* nobody else needs it */
-  for (unsigned n = told < TURN || many ? told : TURN; n > 0; n--) {
+  fiber *others = NULL, **end = &others;
+  for (unsigned n = s->crewed || told < (unsigned)turns_of(s) ? told : (unsigned)turns_of(s); n > 0; n--) {
     struct io_uring_cqe c = r->cqes[*r->cq_head & r->cq_mask];
     atomic_store_explicit((_Atomic unsigned *)r->cq_head, *r->cq_head + 1, memory_order_release);
     if (c.user_data == UD_BELL) {
@@ -74,17 +88,30 @@ static void ring_ask(sched *s, int64_t wait) {
       drain(s->wake_fd);
       sched_heard(s);
     } else if (c.user_data) {
-      fiber_got((fiber *)(uintptr_t)c.user_data, c.res);
+      fiber *f = (fiber *)(uintptr_t)c.user_data;
       fed = 1;
+      if (alone && f->turn > before) { /* it was done as soon as it was handed in: whoever had to wait goes first */
+        f->res = c.res;
+        *end = f;
+        end = &f->next;
+      } else fiber_got(f, c.res);
     }
   }
-  if (many || s->crewed) crews_fed(s, fed);
+  *end = NULL;
+  for (fiber *f = others, *next; f; f = next) {
+    next = f->next;
+    fiber_got(f, f->res);
+  }
+  if (!s->seats) crews_fed(s, fed);
   fiber *f;
   for (int left = timer_turn((int32_t)told); (f = timer_due(s, left)); left--)
     op_cancel(f); /* the kernel takes it back with the next question, and only then the task goes on */
   if (s->crewed) s->owed = 0; /* it is asked each turn */
 }
 
+/* What lies there already is given to it at once, and does not only wake it up to fetch that when its turn has come. In one line
+ * nobody goes in front of anybody else by that (`ring_ask`), and those of a crew have their time and no more. */
+static int takes_at_once(const sched *s, const fiber *f) { return s->crewed ? s->now < f->until : !s->seats; }
 /* One operation of the kernel: what it answered. `deadline`: it is canceled then. The kernel is not told of that: a second
  * entry for a limit that hardly ever passes would cost two thirds of the wait. Nothing here asks the ring, so what others
  * tell this thread meanwhile is heard once the task has stopped. */
@@ -99,9 +126,13 @@ static AWAY int32_t fiber_op(int32_t opcode, int fd, uint64_t addr, uint32_t len
   q->len = len;
   q->off = off;
   q->msg_flags = flags;
-  /* Never at once, though something may lie there: that would let it go in front of all who wait. In a crew it may, since
-   * that has its time and no more. Not known before 5.19. */
-  if (opcode == IORING_OP_RECV && r->tells && !is_hot(s, me)) q->ioprio = IORING_RECVSEND_POLL_FIRST;
+  /* What lies there already is not given to it at once where that would let it go in front of all who wait. Not known before
+   * 5.19. */
+  if (opcode == IORING_OP_RECV && !takes_at_once(s, me)) {
+    WAITS_FIRST();
+    if (r->tells) q->ioprio = IORING_RECVSEND_POLL_FIRST;
+  }
+  if (!s->crewed) me->turn = s->switches;
   q->user_data = (uint64_t)(uintptr_t)me;
   timer_on(s, me, deadline);
   me->in_ring = 1;

@@ -340,10 +340,10 @@ change or go. What to know before you try it:
   four, `cores=0` as many as the process may use, by its affinity and by the limit of its container (`cpu.max`; on macOS all the machine has), and the
   program stays the same. On Windows it is one for now, whatever `cores` says. The threads come when there is work for them and stay until `shutdown`. It is worth it for thousands
   of connections, or where each task computes for more than some 10 to 20 µs; [smaller ones](#more-than-one-core) get slower.
-- **On one core, tasks go on in groups when many are busy** (since 0.13.0). Once 112 can go on at once, 64 of
-  them go on again and again for 1 to 4 ms, then the next ones, since what they need is still in the processor's cache. When fewer than 96 can,
-  each has its turn in order again. With 500 to 5000 busy connections that gives 3 to 38% more answers a second, and [some come later](#many-busy-connections-on-one-core).
-  With `cores=` all take turns in order, as before.
+- **On one core, tasks go on in groups when very many are busy** (since 0.13.0). Once 700 others have a turn before a task has its next one,
+  most of what it needs is no longer in the processor's cache. So 64 of them go on again and again for 1 to 4 ms, then the next ones. Where the next turn comes
+  sooner, all take turns in order. With 1000 to 5000 busy connections groups give 17 to 42% more answers a second, and [some come later](#many-busy-connections-on-one-core).
+  Up to 0.13.1 there were groups from 112 busy tasks on. With `cores=` all take turns in order, as before.
 - **With more than one core a task may change its thread** (since 0.12.0), but only while it waits: in `recv` or `send` for its connection
   (on macOS in a `send` only while it waits for others that send there, since 0.13.1), in `sleep`, for a `Channel` without a time limit, in `io.take` or `io.put`, or for a lock. When those who are busy happen to be on
   one core, some of them go on at another. One that another task wakes goes on at the thread of that task, if that one does little after each wake
@@ -504,28 +504,29 @@ Processor time for 4 KB of a file on ext4, through the page cache unless it says
 
 #### Many busy connections on one core
 
-The same server on one core, by the code just before tasks went on in groups and by that which does it, one after the other on the same machine, at least 48
-rounds on six machines for each kernel. All clients talk without a pause. Each was built three times, with its functions at other addresses, since those alone
-make some percent: "more" is from the lowest to the highest of the three, and "the same" where they do not agree. The tables above and those below are from before.
+An echo server on one core (the one of [zio's benchmarks](bench/zio/README.md), 64 bytes to and fro, `bench/load.c`), all clients without a pause, on four machines of GitHub, two for
+each kernel: with all in order, as before 0.13.0; with groups from 112 busy tasks on, as 0.13.0 and 0.13.1 had them; and as it is now. By turns on the same machine, 16 rounds, each with the
+functions of the program in another order. "More" is against in order. The tables above and those below are from before there were groups.
 
-| Connections | Linux | Answers a second | The slowest 1%: before | in groups | The longest wait: before | in groups |
-| --- | --- | --- | --- | --- | --- | --- |
-| 128 | 7.0 | 2 to 8% more | 1.1 ms | 1.9 ms | 2.0 ms | 2.5 ms |
-| 128 | 6.8 | 10 to 13% more | 1.2 ms | 1.9 ms | 2.0 ms | 2.3 ms |
-| 500 | 7.0 | 3 to 6% more | 5.3 ms | 9.6 ms | 6.2 ms | 10.6 ms |
-| 500 | 6.8 | **18 to 20% more** | 7.2 ms | 11.5 ms | 8.0 ms | 12.2 ms |
-| 1000 | 7.0 | **17 to 19% more** | 12 ms | 36 ms | 13 ms | 36 ms |
-| 1000 | 6.8 | **13 to 14% more** | 16 ms | 39 ms | 16 ms | 39 ms |
-| 5000 | 7.0 | **36 to 38% more** | 64 ms | 227 ms | 65 ms | 229 ms |
-| 5000 | 6.8 | **30 to 32% more** | 85 ms | 228 ms | 85 ms | 230 ms |
+| Connections | Linux | Answers a second: 0.13.0 and 0.13.1 | now | The slowest 1%: in order | 0.13.0 and 0.13.1 | now | The longest wait now |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 100 | 7.0 | the same | 7% more | 0.9 ms | 0.9 ms | 0.8 ms | 3.0 ms |
+| 100 | 6.8 | the same | 20% more | 1.2 ms | 1.2 ms | 0.8 ms | 2.6 ms |
+| 128 | 7.0 | 5% more | 6% more | 1.3 ms | 1.8 ms | 1.1 ms | 2.9 ms |
+| 128 | 6.8 | 14% more | 20% more | 1.6 ms | 1.9 ms | 1.2 ms | 3.5 ms |
+| 500 | 7.0 | 4% more | 5% more | 4.8 ms | 9.8 ms | 4.8 ms | 6.6 ms |
+| 500 | 6.8 | 13% more | 16% more | 4.5 ms | 8.8 ms | 4.1 ms | 5.5 ms |
+| 1000 | 7.0 | 18% more | 17% more | 12 ms | 34 ms | 34 ms | 35 ms |
+| 1000 | 6.8 | 22% more | 21% more | 9.0 ms | 32 ms | 33 ms | 34 ms |
+| 5000 | 7.0 | 31% more | 30% more | 55 ms | 227 ms | 227 ms | 230 ms |
+| 5000 | 6.8 | 44% more | 42% more | 49 ms | 219 ms | 221 ms | 226 ms |
 
-- **Most answers come sooner, the slowest ones later.** With 5000 connections half of them take less than 1 ms, where it was 61 to 83 ms, and the slowest 1% take about three times as long as before.
+- **In groups most answers come sooner, the slowest ones later.** With 5000 connections half of them take less than 1 ms, where it is 46 ms in order, and the slowest 1% take more than four times as long.
 - **Nobody who has something to do waits for more than 0.3 s**, as long as the core can serve everybody once in that time. With more to do than that all wait longer, as before.
-- **With 100 connections or fewer nothing changes**: 112 have to be able to go on at once before there are groups, since with so few going from one group to the
-  next costs more than the cache gives.
+- **With fewer connections all take turns in order.** What a task needs is still in the cache then, and to go from one group to the next costs more than that saves. The border is
+  where both ways were equally fast on six kinds of processors: about 900 connections with io_uring and 600 with epoll. 700 lies in between and is taken for both.
 - Tasks that compute, wake each other or wait for a `Channel` go on in order, however many there are: groups begin when the system tells of something, as of what a client sent.
-- [Without io_uring](#without-io_uring) groups help, too: with epoll 1% more answers a second with 128 connections, 5% with 500, 16% with 1000 and twice as many with
-  5000, each the mean of 8 machines, and the slowest ones take about as long as above.
+- [Without io_uring](#without-io_uring) groups help, too: with epoll 5 to 23% more answers a second with 1000 connections and 66 to 96% with 5000, and the slowest ones take about as long as above.
 
 #### More than one core
 

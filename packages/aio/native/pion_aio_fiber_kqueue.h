@@ -87,9 +87,9 @@ static void ring_ask(sched *s, int64_t wait) {
       fed |= ev[i].filter != EVFILT_USER;
     }
     told += n;
-    n = n == TURN && has_many(s) ? kevent(r->fd, NULL, 0, ev, TURN, &(struct timespec){0}) : 0;
+    n = n == TURN && is_apart(s) ? kevent(r->fd, NULL, 0, ev, TURN, &(struct timespec){0}) : 0;
   }
-  if (s->crewed || has_many(s)) crews_fed(s, fed);
+  if (!s->seats) crews_fed(s, fed);
   fiber *f;
   for (int left = timer_turn(told); (f = timer_due(s, left)); left--) fiber_got(f, -ECANCELED);
   if (s->crewed) s->owed = 0; /* it is asked each turn */

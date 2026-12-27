@@ -183,9 +183,9 @@ static void ring_ask(sched *s, int64_t wait) {
       }
     }
     told += (int32_t)n;
-    if (n < TURN || !has_many(s) || !GetQueuedCompletionStatusEx(r->port, got, TURN, &n, 0, FALSE)) n = 0;
+    if (n < TURN || !is_apart(s) || !GetQueuedCompletionStatusEx(r->port, got, TURN, &n, 0, FALSE)) n = 0;
   }
-  if (s->crewed || has_many(s)) crews_fed(s, fed);
+  if (!s->seats) crews_fed(s, fed);
   fiber *f;
   for (int left = timer_turn(told); (f = timer_due(s, left)); left--) fiber_got(f, -ECANCELED);
   if (s->crewed) s->owed = 0; /* it is asked each turn */

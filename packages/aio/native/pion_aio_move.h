@@ -19,13 +19,14 @@
  * client waits for. Each thread that never has nothing to do measures its own: the time that passed, divided by how often
  * each of its tasks had a turn. Only a turn from the queue is one (`lap_turn`), what passes while nobody waits for one is left
  * out (`lap_look`), and only who is still there counts (`busy_less`, `lap_tasks`). It gives to one whose round is shorter, or
- * that has time left, as many as make both the same. Only so many are ready at once, so that takes some looks, and then both
- * measure anew. Only one half as long again is too long, and only when it was so twice: moving costs, too. By the time in use
- * alone, a thread with thirty busy clients would look as full as one with three thousand. A thread with a seat in several
- * `Io`s tries them in turns. */
+ * that has time left (`LAP_ROOM`), as many as make both the same. Only so many are ready at once, so that takes some looks, and
+ * then both measure anew. Only one half as long again is too long, and only when it was so twice: moving costs, too. By the
+ * time in use alone, a thread with thirty busy clients would look as full as one with three thousand. A thread with a seat in
+ * several `Io`s tries them in turns. */
 #define LAP_LEAST 20000000  /* ns: no shorter than that is measured */
 #define LAP_MOST 100000000  /* and no longer */
 #define LAP_OLD (LAP_MOST + LAP_MOST / 2) /* so old a round says nothing any more */
+#define LAP_ROOM 640 /* of 1024: one that uses more of its time, but not all of it, takes no more tasks */
 
 #ifdef PION_AIO_TESTING
 /* `g_move_all`: the ring is asked in each turn, and each time one goes to anybody. */
@@ -84,9 +85,9 @@ static void lap_look(sched *s, int64_t now) {
   s->lap.at = now;
   s->lap.ran = s->lap.waits = 0;
 }
-/* What a round takes. That is never 0 where there was something to do, or everybody would take this thread for the best one
- * (`even_in`): where all that had a turn are over, as at one that takes only short ones from the others, it is as if one were
- * there, and where nobody had a turn it is all of that time. */
+/* What a round takes. That is never 0 where there was something to do, or nobody would give this thread any, however short its
+ * round is (`even_in`): where all that had a turn are over, as at one that takes only short ones from the others, it is as if
+ * one were there, and where nobody had a turn it is all of that time. */
 static int64_t lap_ns(const sched *s, int32_t tasks) {
   int waited = s->lap.turns[1] > 0;
   int64_t turns = s->lap.turns[waited];
@@ -262,7 +263,7 @@ static int even_in(sched *s, io_t *io, int64_t now, int64_t lap, int32_t *uneven
     else if (now - at > LAP_OLD) {
       if (!atomic_load(&x->on->asleep)) continue; /* one task computes there */
       one = used = 0;
-    }
+    } else if (!one && used >= LAP_ROOM) continue; /* it gets none, so it must not stand in front of one that would get some */
     if (best && (one > least || (one == least && used >= load))) continue;
     best = x;
     least = one;
@@ -271,7 +272,7 @@ static int even_in(sched *s, io_t *io, int64_t now, int64_t lap, int32_t *uneven
   }
   if (!best) n = 0;
   else if (MOVE_ALL()) n = 1;
-  else if (!least) n = load < 640 ? (int64_t)s->lap.tasks * (1024 - load) / (2048 - load) : 0;
+  else if (!least) n = (int64_t)s->lap.tasks * (1024 - load) / (2048 - load);
   else if (lap > least + least / 2) n = s->lap.tasks * (lap - least) / (2 * lap);
   if (n > 0 && !MOVE_ALL() && !s->lap.uneven) { /* once may be an accident of the system's */
     *uneven = 1;
@@ -286,6 +287,42 @@ static int even_in(sched *s, io_t *io, int64_t now, int64_t lap, int32_t *uneven
   mu_unlock(&io->lock);
   return n > 0;
 }
+#ifdef PION_AIO_TESTING
+/* Of 100 tasks that each wait 10 ms for a turn so many would go from here, and to the how manieth (`to`) of the `n` other threads
+ * of the Io in which this one took its last seat, if those had just told so (a round in us, so much of their time in use), and
+ * (`again`) for the second time. -1: there are not so many. All of them sleep meanwhile, and nothing does go. */
+int32_t pion_aio_test_even(const int32_t (*told)[2], int32_t n, int32_t again, int32_t *to);
+int32_t pion_aio_test_even(const int32_t (*told)[2], int32_t n, int32_t again, int32_t *to) {
+  CALL(WAITS);
+  sched *s = t_sched;
+  io_t *io = s->seats->io;
+  sched *all[8];
+  int32_t there = 0, uneven = 0, goes = 0;
+  int64_t now = now_ns();
+  mu_lock(&io->lock);
+  for (const seat *x = io->seats; x; x = x->next) if (x->on && x->on != s && there < 8) all[there++] = x->on;
+  mu_unlock(&io->lock);
+  if (there != n) return -1;
+  for (int32_t i = 0; i < n; i++) {
+    atomic_store(&all[i]->lap.ns, (int64_t)told[i][0] * 1000);
+    atomic_store(&all[i]->lap.used, told[i][1]);
+    atomic_store(&all[i]->lap.given, 0); /* or what an earlier test gave it would count */
+    atomic_store(&all[i]->lap.told, now);
+  }
+  s->lap.tasks = 100;
+  s->lap.uneven = again;
+  if (even_in(s, io, now, 10000000, &uneven)) goes = s->lap.give;
+  *to = -1;
+  for (int32_t i = 0; i < n; i++) {
+    if (goes && all[i] == s->lap.to->on) *to = i;
+    atomic_store(&all[i]->lap.told, 0);
+    atomic_store(&all[i]->lap.given, 0);
+  }
+  s->lap.uneven = 0;
+  lap_begin(s, now);
+  return goes;
+}
+#endif
 /* A thread may have a seat in several Ios, and what goes to a thread of one has to be a task of that one. So they have their
  * turns, or one whose threads have nothing to do would be chosen each time though none of its tasks is here. */
 static const seat *seat_behind(const sched *s, const seat *v) { return v->beside ? v->beside : s->seats; }

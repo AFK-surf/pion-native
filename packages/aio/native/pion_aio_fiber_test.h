@@ -6170,6 +6170,33 @@ static void test_cores_busy(int64_t io) {
   IS(has_any("eventpoll"), g_ringless);
 #endif
 }
+/* Who gets some, and how many, by what the others told last, whichever of them comes first: one with time left, the more the
+ * better, and only then the one with the shortest round, if it takes half as long again here, and all that for the second time.
+ * One with little time left gets none, and must not stand in front of the others either: once all tasks stayed where they were
+ * for as long as there was such a one, though a round took a third thread a fortieth of the time and less. */
+int32_t pion_aio_test_even(const int32_t (*told)[2], int32_t n, int32_t again, int32_t *to);
+static void test_cores_even(int64_t io) {
+  enum { ALL = 1024 };
+  static const struct { int32_t told[3][2], goes, to; } is[] = { /* a round in us, so much of the time in use */
+    {{{0, 0}, {0, 600}, {10, ALL}}, 50, 0},
+    {{{0, 639}, {0, 921}, {10, ALL}}, 27, 0},
+    {{{100, ALL}, {0, 640}, {9000, ALL}}, 49, 0},
+    {{{6666, ALL}, {0, 640}, {0, 921}}, 16, 0},
+    {{{6667, ALL}, {0, 640}, {0, 921}}, 0, -1},
+    {{{1000, ALL}, {2000, ALL}, {3000, ALL}}, 45, 0}};
+  all_there(io, g_cores);
+  IS(pion_aio_group_enter(io), 0);
+  UNTIL(HERE(ASLEEP) == g_cores - 1);
+  for (size_t i = 0; i < sizeof is / sizeof *is; i++)
+    for (int first = 0; first < 3; first++) {
+      int32_t told[3][2], to;
+      for (int k = 0; k < 3; k++) memcpy(told[(first + k) % 3], is[i].told[k], sizeof told[0]);
+      IS(pion_aio_test_even(told, 3, 0, &to), 0);
+      IS(pion_aio_test_even(told, 3, 1, &to), is[i].goes);
+      IS(to, is[i].to < 0 ? -1 : first);
+    }
+  pion_aio_group_exit();
+}
 /* What needs just two cores. */
 static void test_cores_of_two(int64_t io) {
   RUN(test_cores_pull_canceled(io)); /* with four a canceled task that is pulled shows only now and then */
@@ -6242,6 +6269,7 @@ static void test_cores_all(int64_t io) {
   RUN(test_cores_begins_first(io));
   RUN(test_cores_compute(io));
   RUN(test_cores_half());
+  if (g_cores > 2 && !TSAN) RUN(test_cores_even(io)); /* one thread alone chooses */
   RUN(test_cores_whose(io));
   RUN(test_cores_let_go(io));
   RUN(test_cores_check_away(io));

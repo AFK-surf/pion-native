@@ -892,6 +892,13 @@ static int check_neighbours(void) {
         {"vectorscope|,crop=64:48:90:90,phase=A", "yuva444p", 1},
         {"vflip|,vflip,kerndeint", "yuv420p", 1},
         {"vflip|,field,super2xsai", "rgb24", 1},
+        // The six of `GO_BY_OTHERS` get no `copy` and take the picture as it lies.
+        {"vflip|,alphaextract", "yuva420p", 1},
+        {"vflip|,extractplanes=u", "yuv420p", 1},
+        {"vflip|,histogram,scale=64:64:flags=area", "yuv420p10le", 1},
+        {"vflip|,thistogram,scale=64:64:flags=area", "gbrp", 1},
+        {"vflip|,vectorscope,scale=64:64:flags=area", "yuv444p", 1},
+        {"vflip|,waveform=filter=color:c=7,scale=64:64:flags=area", "yuv422p", 1},
     };
     int drawn = 0;
     for (int i = 0; i < (int)FF_ARRAY_ELEMS(ROWS); i++) {

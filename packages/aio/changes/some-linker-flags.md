@@ -1,0 +1,2 @@
+| A program that something else than `pionc` linked, with only some of the `--wrap` flags of this package, could open `Fibers` and then hang | `Fibers` answers `Unsupported`, `why_not()` says why, and with `PION_AIO_TASKS=fibers` `Auto` takes threads | Give the linker [all of these flags](#fibers-an-experiment) or none |
+| 程序不是由 `pionc` 链接的，而且只带了这个包的一部分 `--wrap` 参数时，`Fibers` 可能打得开，然后卡死 | `Fibers` 返回 `Unsupported`，原因看 `why_not()`；设了 `PION_AIO_TASKS=fibers` 时，`Auto` 改用线程 | 链接时[这些参数](#fibers试验)要么全带，要么一个都不带 |

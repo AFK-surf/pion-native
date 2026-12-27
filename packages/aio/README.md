@@ -43,7 +43,8 @@ pub fn main(world : World) -> Int {
 
 It takes [Pion 0.2.0](https://github.com/AFK-surf/pion/releases/tag/v0.2.0) or later (`pionc --version` tells), `git` and a C compiler with its headers (Debian and
 Ubuntu: `apt install git gcc libc6-dev`). An older `pionc` says that a parameter in `aio.pion` "has non-C-ABI type". Where `git` is missing, `pionc add`
-says no more than `exit 127`.
+says no more than `exit 127`. To build for another system than yours, `pionc` takes Zig where it finds one. That has to be 0.17.1 or later here:
+0.16 ends with `unsupported linker arg: --wrap`.
 
 ```sh
 pionc init --template cli demo
@@ -397,14 +398,22 @@ change or go. What to know before you try it:
   writing to what the tasks gave it, and without the others no task could be told to go on.
 - AddressSanitizer and ThreadSanitizer have to be told of each change of the stack. That is done where the C part is built
   with one of them (GCC's `-fsanitize=address` or `thread`), and nothing is known of other such tools.
-- **It needs `pionc` to link the program.** Pion's own waits come to this library through the linker (`--wrap`, on macOS
-  `-interposable`, in this package's `pion.toml`). A program that something else links gets `Unsupported` from `open`, and so does one
-  for Windows that is built with MSVC, whose linker has no such flag.
-  So does one that is linked for a macOS before 12 (`MACOSX_DEPLOYMENT_TARGET`), unless its own `pion.toml` adds
-  `-Wl,-bind_at_load` to the `flags` of `[link.macos]`. In every program with this package a `Channel` is
-  this library's own on Linux, macOS and Windows (with MinGW) because of that, also without `Fibers`, and does what Pion's does; between threads
-  a value took 13 to 37% less time than with Pion's (Linux, four of GitHub's machines). A call of a `Mutex` goes through this
-  library: 2 to 4 ns more on Linux; on macOS and Windows neither was measured.
+- **The linker needs the flags in this package's `pion.toml`** (`--wrap`, on macOS `-interposable`): they lead Pion's own waits to
+  this library. `pionc` gives them by itself. If something else links your program, `cc` or Xcode for instance, give it all that
+  stand there for your processor. With none of them `open` answers `Unsupported`, and with only some as well (after 0.13.1; before,
+  such a program could hang). `open` cannot see all of it. Never leave out only some of those for the `Channel` (`pion_chan_...`):
+  it would not work without `Fibers` either. And without the one for `pion_sleep_ms`, a task that calls Pion's `sleep_ms` puts its
+  whole thread to sleep. Three kinds of programs get `Unsupported` although `pionc` links them. For Windows with MSVC, since that
+  linker has no such flag. For Windows with Zig, which drops the flags without a word (0.17.1 does, and the 0.18-dev of December
+  2026): `CC=x86_64-w64-mingw32-gcc` has `pionc` take MinGW instead. And for a macOS before 12 (`MACOSX_DEPLOYMENT_TARGET`), unless
+  the program's own `pion.toml` adds `-Wl,-bind_at_load` to the `flags` of `[link.macos]`. Because of these flags a `Channel` is this
+  library's own in every program with this package, also without `Fibers`: on Linux (x86-64 and arm64), macOS and Windows (with
+  MinGW). It does what Pion's does; between threads a value took 13 to 37% less time than with Pion's (Linux, four of GitHub's
+  machines). A call of a `Mutex` goes through this library: 2 to 4 ns more on Linux; on macOS and Windows neither was measured.
+- **Not with a shadow stack**: some processors can keep a second list of where a program's calls return to, and end the program where
+  the two differ. No task could have a stack of its own then, so `open` answers `Unsupported` in a program that has this turned on.
+  Windows does that for a program when it is told to, and calls it "hardware-enforced stack protection". On Linux the C library or the
+  program itself does (after 0.13.1; before, the first task ended such a program).
 
 ### `Fibers` on Windows
 
@@ -422,8 +431,6 @@ The program stays the same there too. What is particular to it, beside what stan
   left `wait` answers `NoConcurrency`, and what is under way goes on.
 - A time limit or a `sleep` of up to a second ended at most 0.6 ms late there; longer ones end up to a clock tick late (16 ms), as all do without
   `Fibers`.
-- `open` answers `Unsupported` as well in a program for which the processor keeps a second list of where its calls return to (a "hardware-enforced
-  stack protection" that somebody turned on for it): no task could have a stack of its own there.
 
 ### Tasks in `perf` and Instruments
 
@@ -788,6 +795,11 @@ reason is `epoll, since io_uring_setup: Operation not permitted`, for instance. 
 - What cannot be done at once with a file goes to a thread, and at most 32 of them go on at once. io_uring has no such limit.
 - While other tasks keep a thread busy, what comes from the network is seen up to 10 µs later.
 
+`io.take` and `io.put` hear of a cancel at once where the `Channel` is this library's own. Where it is Pion's they hear of it up to
+50 ms late, and a `put` that waits for room looks once a millisecond. That is so on iOS, on Linux with another processor than x86-64
+or arm64, in a program for Windows that is built with MSVC, and in one that was linked without
+[the flags of this package](#fibers-an-experiment).
+
 System errors carry Linux's numbers on every system (`Os(104)`: reset by the peer), so a program compares them once. What
 has no such number is 20000 plus the system's own.
 
@@ -798,8 +810,6 @@ On macOS and iOS, whichever implementation runs:
 - `sync` waits until the drive itself has written the data (`F_FULLFSYNC`), which takes much longer than `fsync`.
 - `direct=true` reads and writes past the cache, but the system may still use what the cache already holds.
 - A block device cannot be opened (`Invalid`).
-- Only on iOS, and where something else than `pionc` linked the program: `io.take` and `io.put` hear of a cancel up to 50 ms
-  late, and a `put` that waits for room looks once a millisecond. On Windows that is so in a program built with MSVC.
 - A listener keeps at most 128 clients waiting, unless the system was told otherwise (`kern.ipc.somaxconn`).
 - What was sent and not read yet is kept in memory that all programs share, 64 to 512 MB by how much the Mac has. When many
   peers do not read and there is none left, a `send` waits until there is some, within its time limit. Give it at most 64 KiB

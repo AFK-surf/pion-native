@@ -36,7 +36,7 @@ pub fn main(world : World) -> Int {
 }
 ```
 
-需要先装好 [Pion 0.2.0](https://github.com/AFK-surf/pion/releases/tag/v0.2.0) 或更新的版本（`pionc --version` 可以看到是哪一版）、`git` 和带头文件的 C 编译器（Debian、Ubuntu 上是 `apt install git gcc libc6-dev`）。`pionc` 太旧时，编译会报 `aio.pion` 里有个参数 "has non-C-ABI type"。没有 `git` 时，`pionc add` 只会报一句 `exit 127`。
+需要先装好 [Pion 0.2.0](https://github.com/AFK-surf/pion/releases/tag/v0.2.0) 或更新的版本（`pionc --version` 可以看到是哪一版）、`git` 和带头文件的 C 编译器（Debian、Ubuntu 上是 `apt install git gcc libc6-dev`）。`pionc` 太旧时，编译会报 `aio.pion` 里有个参数 "has non-C-ABI type"。没有 `git` 时，`pionc add` 只会报一句 `exit 127`。给别的系统编译时，`pionc` 找得到 Zig 就用它来链接，这里要用 0.17.1 或更新的版本：0.16 会报 `unsupported linker arg: --wrap`。
 
 ```sh
 pionc init --template cli demo
@@ -296,7 +296,8 @@ let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000)?
 - 任务被取消时，正在进行的文件读写仍会做完，和用线程时一样。
 - 如果 io_uring 本身坏了，或者代替它的 epoll、kqueue、完成端口坏了，程序会退出：io_uring 坏了时，任务交出去的内存，内核可能还在写；另外几个坏了时，没有办法再叫任务继续。
 - AddressSanitizer 和 ThreadSanitizer 需要有人告诉它们栈换了。用 GCC 的 `-fsanitize=address` 或 `thread` 编译 C 部分时，这件事已经做好；别的同类工具没有试过。
-- **程序必须由 `pionc` 链接。** Pion 自己的那些等待，是靠链接参数（`--wrap`，macOS 上是 `-interposable`，都写在这个包的 `pion.toml` 里）转到这个库的。用别的方式链接的程序，`open` 会返回 `Unsupported`；Windows 上用 MSVC 编译的程序也一样，因为它的链接器没有这个参数；要在 macOS 12 之前的系统上运行的程序（`MACOSX_DEPLOYMENT_TARGET`）也一样，除非它自己的 `pion.toml` 在 `[link.macos]` 的 `flags` 里加上 `-Wl,-bind_at_load`。因为这个参数，凡是用了这个包的程序，在 Linux、macOS 和 Windows（MinGW）上用的 `Channel` 都是这个库自己的，不用 `Fibers` 也一样；它做的事和 Pion 的相同，线程之间传一个值的时间比 Pion 的少 13% 到 37%（Linux，GitHub 的四台机器）。`Mutex` 的每次调用都会先经过这个库，在 Linux 上多花 2 到 4 纳秒。这两样在 macOS 和 Windows 上都没有量过。
+- **链接程序时，要带上这个包 `pion.toml` 里的参数**（`--wrap`，macOS 上是 `-interposable`）：Pion 自己的那些等待，就是靠它们转到这个库的。由 `pionc` 链接时不用管，它自己会带。由别的工具链接（比如 `cc`、Xcode）时，那里给你的处理器写了哪些，就要全带上。一个都不带，`open` 会返回 `Unsupported`；只带一部分也一样（0.13.1 之后；以前这样的程序可能卡死）。有两种漏法 `open` 看不出来：`Channel` 的那几个（`pion_chan_...`）千万不要只漏掉其中几个，那样不用 `Fibers` 时它也是坏的；`pion_sleep_ms` 也别漏，漏了的话，任务里用 Pion 的 `sleep_ms` 会让整条线程一起睡。有三种程序，由 `pionc` 链接也会得到 `Unsupported`：给 Windows 编译、用 MSVC 链接的，因为它没有这个参数；给 Windows 编译、用 Zig 链接的，因为它会悄悄丢掉这些参数（0.17.1 和 2026 年 12 月的 0.18 开发版都是这样），设上 `CC=x86_64-w64-mingw32-gcc`，`pionc` 就改用 MinGW；要在 macOS 12 之前的系统上运行的（`MACOSX_DEPLOYMENT_TARGET`），除非程序自己的 `pion.toml` 在 `[link.macos]` 的 `flags` 里加上 `-Wl,-bind_at_load`。因为这些参数，凡是用了这个包的程序，在 Linux（x86-64 和 arm64）、macOS 和 Windows（MinGW）上用的 `Channel` 都是这个库自己的，不用 `Fibers` 也一样；它做的事和 Pion 的相同，线程之间传一个值的时间比 Pion 的少 13% 到 37%（Linux，GitHub 的四台机器）。`Mutex` 的每次调用都会先经过这个库，在 Linux 上多花 2 到 4 纳秒。这两样在 macOS 和 Windows 上都没有量过。
+- **不能和「影子栈」一起用**：有些处理器能另记一份「每次调用该返回到哪里」，两份对不上就让程序退出。那样任务没法有自己的栈，所以在开着它的程序里，`open` 返回 `Unsupported`。Windows 上由系统按设置给程序打开，叫「硬件强制实施的堆栈保护」；Linux 上由 C 库或者程序自己打开（0.13.1 之后；以前这样的程序，第一个任务一跑就崩）。
 
 ### Windows 上的 `Fibers`
 
@@ -307,7 +308,6 @@ let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000)?
 - 目前所有任务都在一个核上跑。
 - 任务等自己开的 `Batch` 时，会一直占着一个线程；别的任务照常跑。系统开不出线程时，`wait` 返回 `NoConcurrency`，已经开始的操作照常进行。
 - 一秒以内的时限和 `sleep`，在那里最多晚了 0.6 毫秒；更长的最多晚一个时钟周期（16 毫秒），不用 `Fibers` 时都是这样。
-- 如果有人给程序打开了处理器的「影子栈」（系统里叫「硬件强制实施的堆栈保护」，处理器另记一份每次调用该返回到哪里），`open` 也返回 `Unsupported`：那样任务没法有自己的栈。
 
 ### 在 `perf` 和 Instruments 里看任务
 
@@ -617,6 +617,8 @@ Linux 上的 `Fibers`，这张表里看 `Uring` 那一列；内核或容器不�
 - 文件操作不能当场做完的，交给线程，同时最多 32 个。用 io_uring 没有这个限制。
 - 别的任务一直占着线程时，网络上来的东西最多晚 10 微秒看到。
 
+`Channel` 是这个库自己的时，`io.take` 和 `io.put` 马上就知道被取消。是 Pion 自带的时，最多晚 50 毫秒才知道，`put` 在等空位时每毫秒看一次。用 Pion 自带的有这几种：iOS；Linux 上 x86-64 和 arm64 以外的处理器；Windows 上用 MSVC 编译的程序；链接时没有带上这个包的[那些参数](#fibers试验)的程序。
+
 系统错误在每个系统上都用 Linux 的编号（`Os(104)` 是被对方重置），所以程序只需比较一次。没有对应编号的，是 20000 加上系统自己的编号。
 
 在 macOS 和 iOS 上，不管用哪种实现：
@@ -625,7 +627,6 @@ Linux 上的 `Fibers`，这张表里看 `Uring` 那一列；内核或容器不�
 - `sync` 会等到硬盘自己真正写完（`F_FULLFSYNC`），比 `fsync` 慢得多。
 - `direct=true` 读写时绕过缓存，但缓存里已有的数据，系统仍可能拿来用。
 - 不能打开块设备（返回 `Invalid`）。
-- 只在 iOS 上，或者程序不是由 `pionc` 链接的时候：`io.take` 和 `io.put` 最多晚 50 毫秒才知道被取消；`put` 在等空位时，每毫秒看一次。Windows 上用 MSVC 编译的程序也是这样。
 - 除非改过系统设置（`kern.ipc.somaxconn`），一个监听最多让 128 个客户排队。
 - 发出去、对方还没读的数据，存在所有程序共用的一块内存里，按机器大小有 64 到 512 MB。很多对方都不读、这块内存用完时，`send` 会等到有空的为止，最多等到它的超时。可能遇到这种情况的话，一次最多给它 64 KiB：给得更多，macOS 不说已经发了多少，这样的 `send` 可能以 `Os(105)` 结束，之后这条连接上什么也发不出去，关掉它就行。曾经被塞满过的连接，超过 2 KiB 就可能这样。
 

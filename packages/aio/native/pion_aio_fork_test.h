@@ -226,7 +226,8 @@ static void test_fork_tasks(void) {
   waits_begin(PION_AIO_FIBERS);
   IS(pion_aio_group_enter(g_both.io), 0);
   one_waits(0);
-  ends_behind(parent_waits, child_waits, "in the child of a `fork`");
+  ends_behind(parent_waits, child_waits, SIGABRT, "in the child of a `fork`");
+  ends_behind(NULL, child_waits, SIGABRT, NULL);
   bytes_come();
   pion_aio_group_exit();
   for (int i = 0; i < 2; i++) IS(g_both.j[i].got, 1);
@@ -322,6 +323,46 @@ static void test_fork_bell(void) {
 }
 #endif
 
+/* ---- Where nobody reads stderr ----
+ * What the library only tells there ends no program with a `SIGPIPE`, and one that has to end does so for its own reason. */
+#if !defined(__SANITIZE_THREAD__)
+static void told_of(void (*f)(fjob *)) {
+  fjob j = {.f = f, .io = pion_aio_open(PION_AIO_FIBERS, 1)};
+  IS(pion_aio_group_enter(j.io), 0);
+  fgo(&j);
+  pion_aio_group_exit();
+  IS(j.got, 1);
+  IS(pion_aio_shutdown(j.io), 0);
+  CHECK(ferror(stderr)); /* so it was told */
+}
+static void told_of_rounding(void) {
+  pion_aio_test_fp_unsaid();
+  told_of(forgets);
+}
+static void holds_up(fjob *j) {
+  for (int32_t n = pion_aio_test_stalls(); pion_aio_test_stalls() == n; nap(1)) pion_aio_test_look();
+  j->got = 1;
+}
+static void told_of_stall(void) { told_of(holds_up); }
+#if !defined(__SANITIZE_ADDRESS__) /* that one looks at it itself */
+#ifdef __APPLE__
+#define GUARD_HIT SIGBUS
+#else
+#define GUARD_HIT SIGSEGV
+#endif
+static void needs_more(fjob *j) { j->got = goes_deep(3999); }
+static void told_of_stack(void) { told_of(needs_more); }
+#endif
+static void test_told_nobody(void) {
+  ends_behind(NULL, told_of_rounding, 0, NULL);
+  ends_behind(NULL, told_of_stall, 0, NULL);
+#if !defined(__SANITIZE_ADDRESS__)
+  ends_behind(NULL, told_of_stack, GUARD_HIT, "a task needs more stack than the 8 MiB it has");
+  ends_behind(NULL, told_of_stack, GUARD_HIT, NULL);
+#endif
+}
+#endif
+
 /* ---- At any time ---- */
 #if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) /* not every version of these lets go of its own locks */
 static struct { int64_t io; _Atomic int32_t over; } g_any;
@@ -356,6 +397,7 @@ static void test_forks(void) {
   RUN(test_fork_unlisted());
   RUN(test_fork_order());
   RUN(test_fork_tasks());
+  RUN(test_told_nobody());
   RUN(test_fork_told());
 #endif
 #if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)

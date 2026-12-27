@@ -71,10 +71,12 @@ static void say(const char *line) {
 #ifdef _WIN32
   fputs(line, SAY_TO);
 #elif defined(__APPLE__) /* there any thread may get it, whatever this one keeps out */
+  flockfile(SAY_TO); /* what is set is the file's, and another thread may be here too */
   int fd = fileno(SAY_TO), never = fcntl(fd, F_GETNOSIGPIPE);
   fcntl(fd, F_SETNOSIGPIPE, 1);
   fputs(line, SAY_TO);
   if (!never) fcntl(fd, F_SETNOSIGPIPE, 0);
+  funlockfile(SAY_TO);
 #else
   sigset_t pipes, had, due;
   sigemptyset(&pipes);
@@ -85,6 +87,16 @@ static void say(const char *line) {
   pthread_sigmask(SIG_SETMASK, &had, NULL);
 #endif
 }
+#ifdef PION_AIO_TESTING
+void pion_aio_test_say(const char *line) { say(line); }
+#endif
+#ifdef FIBERS
+/* Where it cannot go on. Also with nobody to read that line the program ends as `abort` has it end. */
+static _Noreturn void say_last(const char *line) {
+  say(line);
+  abort();
+}
+#endif
 /* Whoever opens something first: from then on a `fork` leaves the child what it can use, see `pion_aio_fork.h`. */
 #ifdef _WIN32
 #define hear_forks() ((void)0)
@@ -2177,11 +2189,13 @@ static int32_t ring_open(ring *r, unsigned entries, unsigned completions, int us
 static unsigned ring_ready(ring *r) {
   return atomic_load_explicit((_Atomic unsigned *)r->cq_tail, memory_order_acquire) - *r->cq_head;
 }
+#ifdef FIBERS
 /* The kernel has nothing to tell, and that is known without asking it. Only a glance: what comes just then is seen by the
  * next one. */
 static int ring_quiet(ring *r) {
   return r->shown && !(atomic_load_explicit((_Atomic unsigned *)r->shown, memory_order_relaxed) & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW));
 }
+#endif
 /* Hands over what was prepared and waits for `want` completions, at most `left` ns (negative: no limit). Without the flag
  * GETEVENTS it only hands over: the kernel then moves nothing for operations that waited. */
 static int32_t ring_enter(ring *r, unsigned want, int64_t left, unsigned flags) {

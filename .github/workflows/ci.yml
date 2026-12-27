@@ -86,8 +86,8 @@ jobs:
           fetch-depth: 2 # scripts/changes.py compares with the commit before
           persist-credentials: false
 
-      # libsqlite3-dev, libzstd-dev, FFmpeg, libpulse0 and Mesa EGL / GLES, from the cache where it has them for this
-      # runner image, so that most runs ask no Ubuntu mirror (see scripts/ci-apt.sh).
+      # libsqlite3-dev, libzstd-dev, FFmpeg, libpulse0, Mesa EGL / GLES and the files of GCC 11, from the cache where it has
+      # them for this runner image, so that most runs ask no Ubuntu mirror (see scripts/ci-apt.sh).
       - name: Name the missing system packages
         id: apt
         run: sh scripts/ci-apt.sh missing
@@ -249,8 +249,8 @@ jobs:
 
       - name: Format, check, test, WebGL2 smoke, and end of the C sanitizer suite
         run: >-
-          CI_WEBGL2=1 CI_CC="$RUNNER_TEMP/ci-cc" C_SUITE_PASSED="$RUNNER_TEMP/c-suite-passed"
-          sh scripts/ci-tests.sh "$RUNNER_TEMP/ci-tests"
+          CI_WEBGL2=1 CI_CC="$RUNNER_TEMP/ci-cc" CI_GCC11="$RUNNER_TEMP/debs/gcc-11"
+          C_SUITE_PASSED="$RUNNER_TEMP/c-suite-passed" sh scripts/ci-tests.sh "$RUNNER_TEMP/ci-tests"
 
       - name: Save system packages
         if: github.ref == 'refs/heads/main' && steps.apt.outputs.packages != '' && steps.debs.outputs.cache-hit != 'true'

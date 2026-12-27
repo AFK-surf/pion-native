@@ -17,6 +17,24 @@
 static _Thread_local int32_t t_count;
 int32_t foreign_count(void) { return ++t_count; }
 int64_t foreign_thread(void) { return (int64_t)(intptr_t)&t_count; }
+/* What a profiler does to find out who called whom: from one frame to the one before, until there is none. So many there are,
+   or -1 when what stands there leads out of the stack. */
+int32_t foreign_frames(void) {
+  int32_t n = 0;
+  for (uintptr_t *at = __builtin_frame_address(0), *next; at; at = next, n++) {
+    next = (uintptr_t *)at[0];
+    if (next && (next <= at || (uintptr_t)next % sizeof(void *) || next - at > (8 << 20) / (int)sizeof *at)) return -1;
+  }
+  return n;
+}
+/* Which GCC compiled this, and so the library's C part as well. 0 for any other compiler. */
+int32_t foreign_gcc(void) {
+#if defined(__GNUC__) && !defined(__clang__)
+  return __GNUC__;
+#else
+  return 0;
+#endif
+}
 /* 0: memory in KB, 1: address space in MB, 2: mappings, 3: descriptors, 4: threads, 5: cores for tasks, 0 for any number */
 #ifdef _WIN32
 /* The Windows thread pool can grow between counts. Its workers enter through

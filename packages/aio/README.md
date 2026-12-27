@@ -423,6 +423,34 @@ The program stays the same there too. What is particular to it, beside what stan
 - `open` answers `Unsupported` as well in a program for which the processor keeps a second list of where its calls return to (a "hardware-enforced
   stack protection" that somebody turned on for it): no task could have a stack of its own there.
 
+### Tasks in `perf` and Instruments
+
+A profiler finds out who called whom in a task as it does in a thread: from the function that runs just then up to the first one of
+the task. Nothing has to be added for that. So it is with `perf` on Linux, and with Instruments and `sample` on macOS.
+
+```sh
+pionc build --release -o server .
+perf record --call-graph fp ./server
+perf report
+```
+
+On Linux on x86-64 the C part of this library has no frame pointers, like most C there. So the time that is spent in it, with what the
+kernel does for it, stands in the picture by itself, and nothing tells for which task it was: about half of all samples in a small
+server. Two lines in the `pion.toml` of the program connect that as well. With them 99.8% of all samples went up to the first function
+of a task:
+
+```toml
+[link.dep.aio]
+cc_flags = ["-fno-omit-frame-pointer"]
+```
+
+It works without them, too. Then only the stretch through this library's C part is not connected.
+
+- io_uring does in one go what several tasks asked for. All of that stands below the task that stopped last.
+- `--call-graph dwarf` shows no more, and what it wrote was 40 to 57 times as large.
+- On x86-64 the direct caller of a function that keeps no frame of its own is left out, as in any thread.
+- `pionc run --profile=cpu` shows only the innermost function of a task for now.
+
 ### What was measured of `Fibers`
 
 On Linux only, as [below](#what-was-measured): three idle machines of GitHub (ext4) for each of two kernels, one core for the server

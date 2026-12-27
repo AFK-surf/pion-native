@@ -1017,7 +1017,6 @@ static AWAY void door_shut(void) { /* behind the wait for a client */
   if (s->door != s->switches) { s->door = s->switches; s->let_in = 0; }
   s->let_in++;
 }
-static int in_crowd(void) { return t_sched->crewed && t_sched->cur->waited; }
 /* It waits for what comes to `s`. That is something new to do, unless this side asked for it, or it is what a task waits for
  * first: whoever came to it has waited at the door already. */
 static void fiber_asked(fiber *me, const slot *s) { me->asked = !s || !me->waited ? 0 : s->ours ? ANSWER : QUESTION; }

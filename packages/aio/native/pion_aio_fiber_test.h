@@ -1691,7 +1691,7 @@ static void nap_together(int64_t io, fjob *j, int all, int n, int late) {
     IS(pion_aio_group_enter(io), 0);
     for (int i = 0; i < all; i++) fgo(&j[i]);
     while (atomic_load(&g_asleep) < n) IS(pion_aio_check(io), 0);
-    IS(pion_aio_check(io), 0); /* a sleep begins with a turn for the others */
+    IS(pion_aio_check(io), 0); /* the first sleep of each begins with a turn for the others */
     soon = now_us() - since >= g_nap * 1000;
     usleep((useconds_t)(g_nap + late) * 1000);
     g_since = pion_aio_test_switches();
@@ -1770,11 +1770,11 @@ static struct {
 } g_rush;
 static chan *g_talk[1000];
 static int64_t rush_us(void) { return g_rush.tick ? pion_aio_test_now(0) / 1000 : worked_us(); }
-/* What each of them does all the time: something new comes for it (`EATS`), which it answers (`ANSWERS`), or after which it
- * waits for 1 ms (`THINKS`). The kernel has nothing for the others: they compute for a little and let everybody go
- * (`COMPUTES`), or two of them send each other messages. These have no vote for crews, so the other half computes (`TALKS`), or eats
- * (`HALVES`). Those that compute or talk have no crews until the kernel tells of something, for whomever, and `round` after that
- * the last one. */
+/* What each of them does all the time: something new comes for it (`EATS`), which it answers (`ANSWERS`), or for which it computes
+ * a little and then sleeps for 1 ms (`THINKS`): so long that no more than a hundred sleep at once, and the others are a crowd. The
+ * kernel has nothing for the others: they compute for a little and let everybody go (`COMPUTES`), or two of them send each other
+ * messages. These have no vote for crews, so the other half computes (`TALKS`), or eats (`HALVES`). Those that compute or talk have
+ * no crews until the kernel tells of something, for whomever, and `round` after that the last one. */
 enum { EATS, ANSWERS, THINKS, HALVES, COMPUTES, TALKS };
 static int rush(fjob *j) {
   char x;
@@ -1786,7 +1786,10 @@ static int rush(fjob *j) {
   }
   IS(pion_aio_recv(j->io, j->a, &x, 1, 20000), 1);
   if (g_rush.kind == ANSWERS) IS(pion_aio_send(j->io, j->a, &x, 1, 20000), 0);
-  if (g_rush.kind == THINKS) IS(pion_aio_sleep(j->io, 1), 0);
+  if (g_rush.kind == THINKS) {
+    works(10);
+    IS(pion_aio_sleep(j->io, 1), 0);
+  }
   return 1;
 }
 static void is_there(int fd) { /* on macOS a thread of the system's brings it */
@@ -1966,6 +1969,39 @@ static void test_fiber_together(int64_t io) {
   for (int i = 0; i < 64; i++) { j[i] = (fjob){.f = sleeps_later, .io = io}; fgo(&j[i]); }
   pion_aio_group_exit();
   for (int i = 0; i < 64; i++) CHECK(j[i].got >= g_begun_at + 20000);
+}
+/* A sleep lasts from its call on, whatever the others do meanwhile. Here one computes for twice as long as the other sleeps: the
+ * body of a group, or a task that has waited before. If these let it go first, they would be back only after three times as long. */
+enum { NAPS_FOR = 20 };
+static int g_napped; /* us */
+static void computes_beside(fjob *j) { works(2000 * NAPS_FOR); (void)j; }
+static void naps_beside(fjob *j) {
+  fjob k = {.f = computes_beside, .io = j->io};
+  IS(pion_aio_group_enter(j->io), 0);
+  fgo(&k);
+  int64_t since = now_us();
+  IS(pion_aio_sleep(j->io, NAPS_FOR), 0);
+  g_napped = (int)(now_us() - since);
+  pion_aio_group_exit();
+}
+static void naps_twice(fjob *j) {
+  IS(pion_aio_sleep(j->io, 1), 0);
+  naps_beside(j);
+}
+static void test_fiber_sleeps_at_once(int64_t io) {
+  for (int task = 0; task < 2; task++) for (int round = 1;; round++) {
+    fjob j = {.f = naps_twice, .io = io};
+    if (task) {
+      IS(pion_aio_group_enter(io), 0);
+      fgo(&j);
+      pion_aio_group_exit();
+    } else {
+      naps_beside(&j);
+    }
+    CHECK(g_napped >= 1000 * NAPS_FOR);
+    if (g_napped < 3000 * NAPS_FOR) break;
+    SAY_WHY(round % 50 == 0, "to sleep for %d ms beside one that computes for %d took %s %d us\n", NAPS_FOR, 2 * NAPS_FOR, task ? "a task" : "the body", g_napped);
+  }
 }
 /* However many there are that never have anything new, nobody waits for longer than anybody should. If they wake each other they
  * go in front of all others each time, but only in their crew's own time. Else some go on with the crew and the others fill the
@@ -3955,6 +3991,7 @@ static void test_fibers_alone(int64_t io) {
   RUN(test_fiber_few(io));
   RUN(test_fiber_doors(io));
   RUN(test_fiber_together(io));
+  RUN(test_fiber_sleeps_at_once(io));
   for (int kind = 0; kind < 3; kind++) for (int n = 97; n <= 300; n += 203) RUN(test_fiber_own_work(io, kind, n));
   RUN(test_fiber_crowd(io));
 }

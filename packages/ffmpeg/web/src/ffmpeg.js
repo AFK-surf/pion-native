@@ -452,7 +452,8 @@ class Job {
 
   /**
    * For what plays, where FFmpeg decodes: a picture is left out ahead of the filters once the next one begins by
-   * `lateUs`, in the output (null: none is); `skip`: nothing is decoded up to the next key picture.
+   * `lateUs`, in the output (null: none is); `skip`: nothing is decoded up to the next key picture. Where the caller decodes: it
+   * gave up pictures of the part, so the next one is on screen only from when it begins.
    * Gives up to where pictures were left out since the last call, or 0.
    */
   hurry(lateUs, skip) {

@@ -276,6 +276,7 @@ export class Pump {
   part = 0;
   kept = 0; // how many of the pictures wait for the one behind them
   begun = false; // the filters have a picture of the part
+  leadUs = -Infinity; // when the last picture of the part begins, of those that were read, which is no later than the part does
   scratch = {};
   early = null; // of the next part
   known = []; // the times of packets of the part that its decoder already has
@@ -334,6 +335,7 @@ export class Pump {
     }
     this.dec = this.decoderOf(input);
     this.known = [];
+    this.leadUs = -Infinity;
     if (this.early !== null) {
       this.early.leave();
       this.known = this.early.read;
@@ -373,6 +375,21 @@ export class Pump {
   check() {
     this.signal?.throwIfAborted();
     if (this.failure) throw this.failure;
+  }
+
+  firstUs() {
+    const { startUs, endUs, fromUs = startUs, untilUs = endUs } = this.parts[this.part];
+    return Math.min(fromUs, untilUs - 1);
+  }
+
+  /**
+   * What the decoder still has is given up. Of the pictures that lead up to the part only the last is on screen where it begins:
+   * an earlier one is not shown in the place of that. None of the decoder's comes after this, for it goes on with a clean key picture.
+   */
+  dropPreroll() {
+    while (this.pictures.length > 0 && this.pictures[0].timestamp < this.leadUs) this.pictures.shift().close();
+    if (this.timeline) this.timeline.dropBefore(this.leadUs);
+    else this.job.hurry(null, true);
   }
 
   /**
@@ -485,11 +502,13 @@ export class Pump {
       this.pace?.afterStep(step);
       if (step === STEP.PACKET) {
         const packet = this.job.packet();
+        if (packet.ptsUs <= this.firstUs()) this.leadUs = Math.max(this.leadUs, packet.ptsUs);
         if (this.isKnown(packet)) {
           this.pace.read(packet, false);
           continue;
         }
         if (packet.clean && this.dec.waiting > 0 && this.pace?.isBehind()) {
+          this.dropPreroll();
           this.dec.restart();
           this.pace.restarted();
         }
@@ -523,6 +542,7 @@ export class Pump {
     while (!done) {
       if (this.pace?.isLost()) {
         done = true; // before the flush fails for it
+        this.dropPreroll();
         this.dec.restart();
         break;
       }

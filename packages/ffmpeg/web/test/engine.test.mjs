@@ -1928,25 +1928,37 @@ test('cancelling while a lost private file is being removed still counts as a ca
         engine.fail(who, { fault: 'lose-file' });
         return make().then(() => 'none', (error) => [error.reason, error.outside ?? null]);
       };
-      const cancelled = async (options) => {
-        const removing = engine.told('exporter', 'removing');
-        engine.fail('exporter', { fault: 'hold-cleanup' });
+      const cancelled = async (who, make) => {
+        const removing = engine.told(who, 'removing');
+        engine.fail(who, { fault: 'hold-cleanup' });
         const stop = new AbortController();
-        const done = lost('exporter', () => media.export({}, { ...options, signal: stop.signal }));
+        const done = lost(who, () => make(stop.signal));
         // Wait for the actual removal, without relying on how long it takes to write the file.
         await Promise.race([removing, done.then(() => { throw new Error('no cleanup'); })]);
+        // The page can report cancellation on its own. Check what the worker sends too.
+        const { worker } = engine[who];
+        const reply = new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('no reply after cleanup')), 10_000);
+          worker.addEventListener('message', function answer({ data }) {
+            if (!data.error) return;
+            worker.removeEventListener('message', answer);
+            clearTimeout(timer);
+            resolve(data.error.reason);
+          });
+        });
         stop.abort();
-        engine.fail('exporter', { fault: 'release' });
-        return done;
+        engine.fail(who, { fault: 'release' });
+        return Promise.all([done, reply]);
       };
       const copy = await lost('exporter', () => media.export({}, whole));
-      const duringCopy = await cancelled(whole);
-      const duringEncode = await cancelled({ copy: 'never' });
+      const duringCopy = await cancelled('exporter', (signal) => media.export({}, { ...whole, signal }));
+      const duringEncode = await cancelled('exporter', (signal) => media.export({}, { copy: 'never', signal }));
       const wav = await lost('screen', () => media.denoise());
+      const duringWav = await cancelled('screen', (signal) => media.denoise({ signal }));
       const kept = (await previous.file.arrayBuffer()).byteLength === previous.bytes;
       await previous.release();
       const again = (await media.denoise()).size > 44;
-      return { copied: previous.copied && !previous.patch, copy, duringCopy, duringEncode, wav, kept, again };
+      return { copied: previous.copied && !previous.patch, copy, duringCopy, duringEncode, wav, duringWav, kept, again };
     } finally {
       engine.close();
     }
@@ -1954,8 +1966,35 @@ test('cancelling while a lost private file is being removed still counts as a ca
   const gone = ['file-gone', 'storage'];
   const stopped = ['cancelled', null];
   assert.deepEqual(result, {
-    copied: true, copy: gone, duringCopy: stopped, duringEncode: stopped, wav: gone, kept: true, again: true,
+    copied: true, copy: gone, duringCopy: [stopped, 'cancelled'], duringEncode: [stopped, 'cancelled'],
+    wav: gone, duringWav: [stopped, 'cancelled'], kept: true, again: true,
   });
+});
+
+test('a cancellation on the page can overtake the worker’s report of a lost file', async () => {
+  await browserFile();
+  const result = await page.run(async () => {
+    const engine = faulty();
+    try {
+      const media = await engine.open(await bytes('h264.mp4'));
+      const whole = { copy: 'auto', videoBitRate: 1e9 };
+      const previous = await media.export({}, whole);
+      const stop = new AbortController();
+      // The worker has already sent the error. Cancel before the page handles its message.
+      engine.exporter.worker.addEventListener('message', ({ data }) => {
+        if (data.error?.reason === 'file-gone') stop.abort();
+      }, { capture: true });
+      engine.fail('exporter', { fault: 'lose-file' });
+      const reason = await why(() => media.export({}, { ...whole, signal: stop.signal }));
+      const kept = (await previous.file.arrayBuffer()).byteLength === previous.bytes;
+      const next = await media.export({}, whole);
+      await next.release();
+      return [stop.signal.aborted, reason, kept, next.bytes > 0];
+    } finally {
+      engine.close();
+    }
+  });
+  assert.deepEqual(result, [true, 'cancelled', true, true]);
 });
 
 test('an export that cannot be written says why, leaves nothing and keeps the one before', async () => {

@@ -985,6 +985,8 @@ class Media {
       return { ...cleanResult, width: size.width, height: size.height, release };
     } catch (error) {
       await place?.letGo();
+      // The page may cancel while the worker's error is on its way or the file is being removed.
+      if (signal?.aborted) throw cancelled();
       throw error;
     } finally {
       releaseDenoised?.();

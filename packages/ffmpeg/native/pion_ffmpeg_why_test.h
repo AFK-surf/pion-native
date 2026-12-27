@@ -243,7 +243,7 @@ static void test_why(void) {
     EQ(only_filters("v", "nope"), PION_FFMPEG_E_BSF_REFUSED);
     WHY_HAS(graph1("crop=6400:10"), AVERROR(EINVAL), "crop: ");
     WHY_HAS(PION_FFMPEG_E_BSF_REFUSED, PION_FFMPEG_E_BSF_REFUSED, "'nope'");
-    // The transcoder builds its graphs in another thread.
+    // The transcoder builds its graphs in another thread and must leave unrelated `t_bsf` words alone.
     int64_t h = pion_ffmpeg_transcode_open(1), info[4];
     tc_out_t o = {.path = other, .video = "mpeg4", .maps = {"0:v"}, .vf = "crop=6400:10"};
     CHECK(h > 0);
@@ -253,6 +253,17 @@ static void test_why(void) {
     int32_t st = tc_steps(h, info);
     EQ(pion_ffmpeg_transcode_close(h), 0);
     WHY_HAS(st, AVERROR(EINVAL), "crop: ");
+    WHY_HAS(PION_FFMPEG_E_BSF_REFUSED, PION_FFMPEG_E_BSF_REFUSED, "'nope'");
+    // A succeeding transcode must also leave the caller thread's remembered `t_bsf` words intact.
+    h = pion_ffmpeg_transcode_open(1);
+    tc_out_t ok = {.path = other, .video = "mpeg4", .maps = {"0:v"}};
+    CHECK(h > 0);
+    EQ(tc_output(h, &ok), 0);
+    EQ(tc_input(h, path, 0, 0), 0);
+    EQ(tc_start(h, ""), 0);
+    EQ(tc_steps(h, info), 0);
+    EQ(pion_ffmpeg_transcode_close(h), 0);
+    WHY_HAS(PION_FFMPEG_E_BSF_REFUSED, PION_FFMPEG_E_BSF_REFUSED, "'nope'");
     tc_settle();
     unlink(path);
     unlink(other);

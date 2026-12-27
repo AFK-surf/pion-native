@@ -1076,6 +1076,27 @@ static int next_source(transcode_t *t) {
     return best;
 }
 
+// Carries a worker thread's error text onto the current thread without wiping unrelated `t_bsf` messages.
+static void tc_take_why(int32_t st, const why_t *w, const bsf_why_t *b) {
+    if (st >= 0) {
+        return;
+    }
+    if (t_why.code == st) {
+        t_why.code = 0;
+    }
+    forget_bsf(st);
+    if (w->code != 0) {
+        t_why = *w;
+        forget_bsf(w->code);
+    }
+    if (b->code != 0) {
+        t_bsf = *b;
+        if (t_why.code == b->code) {
+            t_why.code = 0;
+        }
+    }
+}
+
 static void read_thread(transcode_t *t) {
     pion_ffmpeg_lock(&t->lock);
     while (!tc_is_over(t) && t->lost == 0) {
@@ -1090,8 +1111,10 @@ static void read_thread(transcode_t *t) {
             int one = read_one(t, source, NULL);
             pion_ffmpeg_lock(&t->lock);
             t->lost = one < 0 ? status_of(one) : 0;
-            t->lost_why = t_why;
-            t->lost_bsf = t_bsf;
+            if (one < 0) {
+                t->lost_why = t_why;
+                t->lost_bsf = t_bsf;
+            }
             pion_ffmpeg_cond_broadcast(&t->cond);
             continue;
         }
@@ -1156,8 +1179,7 @@ static int32_t wait_frame(transcode_t *t, int i, AVFrame **f) {
     } else {
         s->ran_out |= s->ended;
         st = s->ended ? 0 : t->lost;
-        t_why = t->lost_why;
-        t_bsf = t->lost_bsf;
+        tc_take_why(st, &t->lost_why, &t->lost_bsf);
     }
     pion_ffmpeg_unlock(&t->lock);
     return st;
@@ -3223,9 +3245,8 @@ static int32_t tc_step_one(transcode_t *t, int64_t until) {
         pion_ffmpeg_cond_broadcast(&t->cond);
     } else {
         st = !is_all_there(t) ? AVERROR(EAGAIN) : t->status != 0 ? t->status : t->copying > 0 ? t->lost : 0;
-        if (is_all_there(t)) {
-            t_why = t->status != 0 ? t->why : t->lost_why;
-            t_bsf = t->status != 0 ? t->bsf : t->lost_bsf;
+        if (is_all_there(t) && st < 0) {
+            tc_take_why(st, t->status != 0 ? &t->why : &t->lost_why, t->status != 0 ? &t->bsf : &t->lost_bsf);
         }
         st = t->cut != 0 && (st == 0 || st == PION_FFMPEG_E_EMPTY) ? TC_CUT : st;
     }

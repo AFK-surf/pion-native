@@ -191,6 +191,8 @@ fn show_now(p : ffmpeg_player::Player) -> Unit {
 }
 ```
 
+A window made with [Invar](https://github.com/AFK-surf/invar) needs no `show` of its own: from its commit `4bd94909` on, a `ui::Stream` made with `layer=true` has `show_pixel_buffer(picture.ptr(), ts, turn=s.rotation, mirrored=s.mirrored)`, which hands the picture to the system's layer and turns it the right way; `ts` is `s.pts_us` in milliseconds. Where it answers `false`, the picture was not shown and has to go another way. Call `play` when the window draws its first frame, or the beginning of the film goes by before anybody sees it.
+
 - **Be ready for both.** What cannot stay on the card comes as `Rgba`, and that may change in the middle of a film: pictures that the card cannot decode, some of a `Feed` that lie seconds before their sound, everything from `open_stream`, and everything on Linux and Windows. `on_surface` of `state` says which of the two came last.
 - **Turn it yourself.** On the card a picture lies as the film has it, and phones store it lying down: mirror it left to right if `mirrored`, then turn it clockwise by `rotation`. `Rgba` is upright already, and SDR.
 - **Close each one** once it was handed on; the layer holds on to what it shows. Once your program keeps about 64 of them, the film ends in `Failed`.

@@ -191,6 +191,8 @@ fn show_now(p : ffmpeg_player::Player) -> Unit {
 }
 ```
 
+用 [Invar](https://github.com/AFK-surf/invar) 写的窗口不用自己写 `show`：从它的提交 `4bd94909` 起，用 `layer=true` 建的 `ui::Stream` 有 `show_pixel_buffer(picture.ptr(), ts, turn=s.rotation, mirrored=s.mirrored)`，它把画面交给系统的图层，也替你转正；`ts` 是 `s.pts_us` 换成的毫秒。它返回 `false` 时画面没有显示，要换别的办法。窗口画第一帧时再调 `play`，不然片子的开头没人看见。
+
 - **两种都要接得住。** 留不下来的画面会以 `Rgba` 给你，放到一半也可能换过来：显卡解不了的片子、`Feed` 里比声音早好几秒的一部分画面、`open_stream` 放的片子，以及 Linux 和 Windows 上的一切。`state` 里的 `on_surface` 告诉你上一张走的是哪条路。
 - **要自己转正。** 显存里的画面是片子里存的样子，手机拍的往往是躺着存的：`mirrored` 为真就先左右翻转，再顺时针转 `rotation` 度。`Rgba` 已经是正的，也已经转成 SDR。
 - **每张用完就 `close`。** 交出去以后就可以关，图层自己会留住正在显示的那张。攒到 64 张左右没关，片子就以 `Failed` 结束。

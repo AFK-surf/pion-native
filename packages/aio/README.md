@@ -41,8 +41,8 @@ pub fn main(world : World) -> Int {
 }
 ```
 
-It takes [Pion 0.2.0](https://github.com/AFK-surf/pion/releases/tag/v0.2.0) or later (`pionc --version` tells), `git` and a C compiler with its headers (Debian and
-Ubuntu: `apt install git gcc libc6-dev`). An older `pionc` says that a parameter in `aio.pion` "has non-C-ABI type". Where `git` is missing, `pionc add`
+It takes [Pion 0.2.1](https://github.com/AFK-surf/pion/releases/tag/v0.2.1) or later (`pionc --version` tells), `git` and a C compiler with its headers (Debian and
+Ubuntu: `apt install git gcc libc6-dev`). An older `pionc` says of `aio.pion` that `recv_via` is an "unknown method". Where `git` is missing, `pionc add`
 says no more than `exit 127`. To build for another system than yours, `pionc` takes Zig where it finds one. That has to be 0.17.1 or later here:
 0.16 ends with `unsupported linker arg: --wrap`.
 

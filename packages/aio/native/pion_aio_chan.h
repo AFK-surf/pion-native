@@ -669,24 +669,14 @@ static void arrive(channel *c, waiter *w, int side) {
 }
 
 /* ---- Waiting ----
- * `io.take` and `io.put` say with `pion_aio_doze`, right before they ask the channel, that this one wait may end when their
- * task is canceled. It then answers as if the time were over, and they look why. */
-#ifdef _WIN32
-#define t_soft (*(task **)(void *)my_word(MY_SOFT))
-#else
-static _Thread_local task *t_soft; /* that task, until the call right behind */
-#endif
+ * `soft` is the task whose cancel ends the wait, from `io.take` and `io.put`, else NULL. It then answers as if the time were
+ * over, and they look why. */
 /* A task that never has to wait lets others go on after so many calls, some 5 us of nothing but this. With 32 it costs a
  * tenth more, since each switch then serves fewer values, and what would have been done in one go stops in the middle and
  * keeps its stack; with 256 nothing is won any more. */
 #ifndef STRAIGHT
 #define STRAIGHT 128
 #endif
-static task *soft_task(void) {
-  task *t = t_soft;
-  t_soft = NULL; /* others may run on this thread before the wait is over */
-  return t;
-}
 QUICK int soft_over(task *t) { return atomic_load(&t->cancel) == 1 || atomic_load(&t->io->closing); }
 static __attribute__((noinline)) int64_t soft_other(int64_t io, task *t) {
   if (!t || (!t_sched && !waits_linked())) {
@@ -700,17 +690,14 @@ static __attribute__((noinline)) int64_t soft_other(int64_t io, task *t) {
     fiber_turn();
   }
   if (soft_over(t)) return take_cancel(t) ? CANCELED : CLOSED;
-  t_soft = t;
-  return INT64_MAX;
+  return 0;
 }
-static int64_t soft_begin(int64_t io) {
-  task *t = t_task;
+QUICK int64_t soft_begin(int64_t io, task *t) { /* 0: `t` may wait now */
   io_t *here;
   if (__builtin_expect(!t || (here = t->io)->self != io, 0)) return soft_other(io, NULL);
   if (__builtin_expect(!t_sched || ++t->straight >= STRAIGHT, 0)) return soft_other(io, t);
   if (__builtin_expect(atomic_load(&t->cancel) == 1 || atomic_load(&here->closing), 0)) return soft_other(io, t);
-  t_soft = t;
-  return INT64_MAX;
+  return 0;
 }
 /* What comes from another thread often comes at once, and to be put to sleep and called again takes both of them far longer
  * than that. So one whose last value came from there looks on for as long as that would take, if its thread has nothing else
@@ -881,7 +868,7 @@ enum { NOT_AT_ALL = 0 };
 QUICK int32_t chan_sends(channel *c, int64_t v, int64_t until, task *soft, const int own) {
   waiter w;
   bell b = {0};
-  if (c->objects && v) pion_rc_freeze((void *)(uintptr_t)v);
+  if (c->objects && v && !soft) pion_rc_freeze((void *)(uintptr_t)v); /* `send_via` has done that, `send` not with every type */
   b.own = own || (c->objects || until == NOT_AT_ALL ? enter(c) : enter_locked(c));
   int32_t r = c->closed ? 0 : c->count < c->most ? 1 : WAITING;
   waiter *one = c->first[RECV];
@@ -989,31 +976,46 @@ void *__wrap_pion_chan_new(int64_t most, int32_t objects) {
   pion_rc_freeze(c);
   return c;
 }
-int32_t __wrap_pion_chan_send(void *ch, int64_t v) {
+QUICK int32_t send_here(void *ch, int64_t v, task *soft) {
   channel *c = known(ch);
   int own = !c->objects && enter_own(c);
   if (__builtin_expect(own && !c->closed && c->count < c->room && !c->first[RECV], 1)) {
-    t_soft = NULL;
     put_here(c, v);
     leave_it(c, 1);
     return 1;
   }
-  if (own) return chan_send_mine(c, v, soft_task());
-  return chan_send(c, v, soft_task());
+  if (own) return chan_send_mine(c, v, soft);
+  return chan_send(c, v, soft);
 }
+int32_t __wrap_pion_chan_send(void *ch, int64_t v) { return send_here(ch, v, NULL); }
 int32_t __wrap_pion_chan_try_send(void *ch, int64_t v) { return chan_sends(known(ch), v, NOT_AT_ALL, NULL, 0); }
-int32_t __wrap_pion_chan_recv(void *ch, int64_t *out) {
+QUICK int32_t recv_here(void *ch, int64_t *out, task *soft) {
   channel *c = known(ch);
   int own = enter_own(c);
   if (__builtin_expect(own && c->count && all_told(c, SEND), 1)) {
-    t_soft = NULL;
     int64_t v = take_out(c);
     leave_it(c, 1);
     if (out) *out = v;
     return 1;
   }
-  if (own) return chan_recv_mine(c, out, soft_task());
-  return chan_recv(c, out, soft_task());
+  if (own) return chan_recv_mine(c, out, soft);
+  return chan_recv(c, out, soft);
+}
+int32_t __wrap_pion_chan_recv(void *ch, int64_t *out) { return recv_here(ch, out, NULL); }
+/* A cancel is told before the channel is looked at, or one that always finds room or a value would never hear of it. */
+int64_t pion_aio_chan_send(int64_t io, void *ch, int64_t v) {
+  task *t = t_task;
+  int64_t r = soft_begin(io, t);
+  if (__builtin_expect(r != 0, 0)) return r;
+  gap(16);
+  return send_here(ch, v, t) ? 0 : FOREVER;
+}
+int64_t pion_aio_chan_recv(int64_t io, void *ch, int64_t *out) {
+  task *t = t_task;
+  int64_t r = soft_begin(io, t);
+  if (__builtin_expect(r != 0, 0)) return r;
+  gap(16);
+  return recv_here(ch, out, t) ? 0 : FOREVER;
 }
 int32_t __wrap_pion_chan_recv_timeout(void *ch, int64_t ms, int64_t *out) {
   int64_t until = ms <= 0 ? NOT_AT_ALL : now_ns() + (ms > INT64_MAX / 2000000 ? INT64_MAX / 2 : ms * 1000000);

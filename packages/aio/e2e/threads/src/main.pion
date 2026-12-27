@@ -900,8 +900,70 @@ fn take_ready(first : Channel[String], second : Channel[String]) -> Option[Strin
   second.try_recv().unwrap_or(None)
 }
 
+#derive(Eq)
+struct Named {
+  name : String
+  n : Int
+}
+
+#derive(Eq)
+val struct Pair {
+  x : Int
+  y : Int
+}
+
+#derive(Eq)
+enum Kind {
+  Nothing
+  Number(Int)
+  Word(String)
+}
+
+// One value lies there, the other is for another task. Neither may be taken for the end.
+fn goes_through[T : Send + Eq](io : aio::Io, one : T, other : T, what : String) -> Unit {
+  let ch : Channel[T] = Channel::new(1)
+  expect(must(io.put(ch, one), what), what + ": there is room")
+  expect(must(io.take(ch), what) == Some(one), what + ": it lay there")
+  io.group(fn(g) {
+    let ready : Channel[Unit] = Channel::new(1)
+    let taker = must(
+      io.concurrent(g, fn() {
+        let _ = ready.send(())
+        io.take(ch)
+      }),
+      "concurrent",
+    )
+    expect(ready.recv() is Some(_), "taker started")
+    expect(must(io.put(ch, other), what), what + ": put")
+    expect(must(io.wait(taker), what) == Some(other), what + ": received by the other task")
+  })
+  ch.close()
+  expect(must(io.take(ch), what) is None && !must(io.put(ch, one), what), what + ": closed")
+}
+
+// Of each kind that the compiler hands over in its own way: a word, a small number, a count, several fields, and `None` in between.
+fn kinds(io : aio::Io) -> Unit {
+  goes_through(io, 0UL, 18446744073709551615UL, "UInt64")
+  goes_through(io, 0, -1, "Int")
+  goes_through(io, false, true, "Bool")
+  goes_through(io, 0.0, -1.5, "Double")
+  goes_through(io, (), (), "Unit")
+  goes_through(io, "", "\{CLIENTS} and more", "String")
+  goes_through(io, Pair::{ x: 0, y: -1 }, Pair::{ x: 1, y: 2 }, "a flat structure")
+  goes_through(io, Named::{ name: "", n: 0 }, Named::{ name: "\{1 + 1}", n: 2 }, "a structure")
+  goes_through(io, Nothing, Word("\{1 + 2}"), "an enum")
+  goes_through(io, Number(0), Nothing, "an enum without a value")
+  let no_int : Option[Int] = None
+  goes_through(io, no_int, Some(0), "Option[Int]")
+  let no_string : Option[String] = None
+  goes_through(io, Some(""), no_string, "Option[String]")
+  let nothing : Option[Option[Int64]] = None
+  goes_through(io, Some(None), nothing, "Option[Option[Int64]]")
+}
+
 // Channels and a lock whose waits a cancel ends.
 fn queues(io : aio::Io) -> Unit {
+  kinds(io)
   let some : Channel[String] = Channel::new(1)
   expect(must(io.put(some, "one"), "put"), "put into an open one")
   expect(must(io.take(some), "take") == Some("one"), "take")

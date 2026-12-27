@@ -24,7 +24,7 @@ struct asked {
     struct { HANDLE h; ULONG events; NTSTATUS status; } one;
   } what;
   fiber *f;            /* NULL: nobody waits for it any more */
-  asked *next, *prev;  /* among those of its socket, or among the spare ones */
+  asked *next, **list; /* among those of its socket, or among the spare ones. `list`: under the socket's lock */
   slot *of;
   HANDLE afd;
   int32_t flying;      /* the system has it */
@@ -67,27 +67,34 @@ static void asked_spare(ring *r, asked *q) {
   r->spare = q;
 }
 static void take_back(const asked *q) { CancelIoEx(q->afd, (OVERLAPPED *)(void *)(uintptr_t)&q->io); }
+/* For a socket that can be read, AFD may tell just one of all who asked, even at the end of the stream. Let the
+ * others try too, each on its own thread, as for a close. Also when that one goes on early: its packet may already
+ * be on the way. With the socket's lock. Take the whole list off once, so none of the packets wakes a later wait. */
+static void ask_again(asked **list, const asked *answered) {
+  for (asked *q = *list; q; q = q->next) {
+    q->list = NULL;
+    if (q != answered) take_back(q);
+  }
+  *list = NULL;
+}
 /* Its task goes on, for whatever reason. */
 static void asked_left(ring *r, asked *q) {
   slot *s = q->of;
   if (s) {
     mu_lock(&s->mu);
-    if (q->prev) q->prev->next = q->next;
-    else s->asks = q->next;
-    if (q->next) q->next->prev = q->prev;
+    if (q->list) ask_again(q->list, q->flying ? NULL : q);
     mu_unlock(&s->mu);
-  }
+  } else if (q->flying) take_back(q);
   q->f = NULL;
   q->of = NULL;
-  if (q->flying) take_back(q); /* free once its packet came */
-  else asked_spare(r, q);
+  if (!q->flying) asked_spare(r, q); /* else free once its packet came */
 }
-/* `s` is closed, or sends no more (`mute`), which the system tells nobody who waits until there is room: whoever waits
- * looks again. On whichever thread. */
+/* `s` is closed, or sends no more (`mute`), which the system tells nobody who waits until there is room. */
 static void asks_end(slot *s, int mute) {
   mu_lock(&s->mu);
   if (mute) s->mute = 1;
-  for (const asked *q = s->asks; q; q = q->next) take_back(q);
+  ask_again(&s->asks[0], NULL);
+  ask_again(&s->asks[1], NULL);
   mu_unlock(&s->mu);
 }
 static void fiber_got(fiber *f, int32_t res) {
@@ -106,7 +113,7 @@ int32_t pion_aio_test_asked(void) { return t_sched ? t_sched->r.flying : 0; } /*
 /* What the packet of a question says. An answer about no socket at all is none. */
 static int32_t answer_of(const asked *q) {
   NTSTATUS e = q->io.Status;
-  if (e == TAKEN_BACK) return 0; /* `asks_end`: the call itself knows what became of it */
+  if (e == TAKEN_BACK) return 0; /* `ask_again`: the call itself knows what became of it */
   return e < 0 ? win_error(g_win.error(e)) : q->what.n ? 0 : -EAGAIN;
 }
 
@@ -276,9 +283,9 @@ static AWAY int32_t fiber_poll(int fd, short events, slot *of, int64_t deadline)
     e = g_win.ask(q->afd, NULL, NULL, q, &q->io, AFD_POLL, &q->what, sizeof q->what, &q->what, sizeof q->what);
   q->flying = e == STATUS_PENDING;
   if (of && q->flying) { /* a close either finds it there, or was before, and is seen below */
-    q->prev = NULL;
-    if ((q->next = of->asks)) q->next->prev = q;
-    of->asks = q;
+    q->list = &of->asks[!!(events & POLLOUT)];
+    q->next = *q->list;
+    *q->list = q;
   }
   if (of) mu_unlock(&of->mu);
   if (!q->flying) { /* it is so already, or cannot be asked: no packet comes */

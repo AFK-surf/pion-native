@@ -1,0 +1,2 @@
+| `slim` reported RTMP support but lacked FLV. A build with RTSP and no TLS reported support for `rtsps` | `slim` can send and receive RTMP. `has_protocol` checks for FLV with RTMP and for TLS with `rtmps` and `rtsps`. A missing part gives `NET_NO_PROTOCOL` on open | Nothing |
+| `slim` 报告支持 RTMP，却缺少 FLV。带 RTSP 但没有 TLS 的版本也会报告支持 `rtsps` | `slim` 能推送和接收 RTMP 了。`has_protocol` 会检查 RTMP 所需的 FLV 和 `rtmps`、`rtsps` 所需的 TLS。缺少时，打开地址会报 `NET_NO_PROTOCOL` | 不用改 |

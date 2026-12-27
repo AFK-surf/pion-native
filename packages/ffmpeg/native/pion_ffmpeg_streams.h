@@ -539,7 +539,7 @@ int64_t pion_ffmpeg_writer_open_with(void *extras, const char *path, int64_t pat
     struct net *n = NULL;
 #if !defined(__EMSCRIPTEN__)
     if (h == 0 && net != NULL) {
-        h = net_new(path, path_len, net, net_len, timeout_ms, cancel, strcmp(names, "tee") == 0, &n);
+        h = net_new(path, path_len, net, net_len, timeout_ms, cancel, names, &n);
         if (h != 0) {
             net_free(n);
         }

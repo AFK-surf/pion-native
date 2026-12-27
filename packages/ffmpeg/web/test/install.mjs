@@ -1,11 +1,11 @@
 // Does what the first pages of README.md say, word for word, in an empty folder and with a real browser: installs the
 // package, opens the example, picks a film, plays it, cuts it, exports it and plays what came out.
 //
-//   node test/install.mjs <film.mp4> [--package <ffmpeg-web.tgz>] [--browser chrome|safari] [--with none,vite,vite-build]
+//   node test/install.mjs <film.mp4>… [--package <ffmpeg-web.tgz>] [--browser chrome|safari] [--with none,vite,vite-build]
 //
-// --with: the ways to serve the page, one after the other in the same folder, as somebody reads on. Without --package it is
-// the one of README.md, from GitHub. Needs npm, and Chrome (CHROME names it) or Safari with
-// "Allow remote automation" (`safaridriver --enable`).
+// --with: the ways to serve the page, one after the other in the same folder, as somebody reads on. Several films are for one
+// way each, in that order, and ways that are left get the last one. Without --package it is the one of README.md, from
+// GitHub. Needs npm, and Chrome (CHROME names it) or Safari with "Allow remote automation" (`safaridriver --enable`).
 
 import { execFile, spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -15,7 +15,7 @@ import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { launch } from './chrome.mjs';
 
-const { values: options, positionals: [film] } = parseArgs({
+const { values: options, positionals: films } = parseArgs({
   allowPositionals: true,
   options: { package: { type: 'string' }, browser: { type: 'string', default: 'chrome' }, with: { type: 'string', default: 'none' } },
 });
@@ -315,7 +315,7 @@ const seen = () => {
 const seconds = (text) => Number(/^([\d.]+) seconds$/.exec(text)?.[1] ?? NaN);
 
 /** Opens the page, picks the film and does with it what the page can do. */
-async function walk(way, url, from) {
+async function walk(way, url, film, from) {
   await until(url, () => fetch(url).then(({ ok }) => ok, () => false));
   await browser.open(url);
   await browser.pick('pick', resolve(film));
@@ -372,7 +372,7 @@ try {
   }
   const [install, dev] = block('sh', 'npx vite').trim().split('\n').map((line) => line.replace(/ *#.*/, ''));
   let isInstalled = false;
-  for (const way of options.with.split(',')) {
+  for (const [i, way] of options.with.split(',').entries()) {
     const port = await freePort();
     if (way !== 'none' && !isInstalled) {
       const page = await readFile(join(folder, 'index.html'), 'utf8');
@@ -386,7 +386,7 @@ try {
     if (way === 'vite-build') await run('npx vite build', folder);
     const server = way === 'none' ? start(/^node .*$/m.exec(quick)[0], folder, { PORT: String(port) })
       : start(`${way === 'vite' ? dev : 'npx vite preview'} --port ${port} --strictPort`, folder);
-    await walk(way, `http://localhost:${port}/`, from);
+    await walk(way, `http://localhost:${port}/`, films[i] ?? films.at(-1), from);
     await stopAndWait(server);
     from = performance.now();
   }

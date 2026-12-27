@@ -362,6 +362,7 @@ export async function planPatch(ff, given, baseRefusal = null) {
     const copySound = !hasOutSound ? 'none' : soundBytes !== null ? 'copy' : 'encode';
     const encBitRate = picked.bitrate ?? Math.max(Math.round(sourceBitRate * 1.25), patchFloor);
     let encVideoBytes = 0;
+    let extraBytes = 0;
     for (const span of dirtySpans) {
       const spanUs = span.outEndUs - span.outStartUs;
       let spanKf = null;
@@ -384,12 +385,15 @@ export async function planPatch(ff, given, baseRefusal = null) {
           else spanSrcBytes += Math.round(sb / Math.max(1, run.speed));
         }
       }
-      encVideoBytes += estimateEncodedSpanBytes({
+      const estimate = estimateEncodedSpanBytes({
         spanUs,
         encBitRate,
+        encoder: picked,
         keyBytes: spanKf,
         srcSpanBytes: spanSrcOk && spanSrcBytes > 0 ? spanSrcBytes : null,
       });
+      encVideoBytes += estimate.bytes;
+      extraBytes += estimate.reserveBytes - estimate.bytes;
     }
     const bytes = largestSize({ pictures: copied.bytes + encVideoBytes, sound: copySound, soundBytes, lengthUs: totalOutUs });
 
@@ -400,7 +404,9 @@ export async function planPatch(ff, given, baseRefusal = null) {
       smart: true,
       sound: copySound,
       bytes,
+      reserveBytes: bytes + extraBytes,
       encodedUs,
+      encodedBytes: encVideoBytes,
       inputs: used,
       runs,
       cleanWindows,

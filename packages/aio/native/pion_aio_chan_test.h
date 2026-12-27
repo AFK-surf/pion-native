@@ -339,7 +339,7 @@ static void between(int32_t at) {
   pion_aio_test_gap(NULL);
   CHECK(!pthread_create(&t, NULL, comes_between, NULL) && !pthread_join(t, NULL));
 }
-/* A cancel belongs to just the call after `doze`, even when that call only used the buffer. */
+/* `io.take` and `io.put` tell of a cancel also when there is a value or room, and nobody else does. */
 static void buffered(fjob *j) {
   chan *c = j->in;
   int64_t v, put = 0, took = 0;
@@ -361,7 +361,7 @@ static void buffered(fjob *j) {
   pion_aio_task_cancel(j->id);
   IS(__wrap_pion_chan_recv(j->out, &v), 1); /* ordinary recv waits all the same */
   IS(v, 77);
-  IS(pion_aio_doze(j->io), PION_AIO_E_CANCELED);
+  IS(j->a ? pion_aio_chan_send(j->io, c, -1) : pion_aio_chan_recv(j->io, c, &v), PION_AIO_E_CANCELED);
   __wrap_pion_chan_close(c);
   IS(soft(j->io, c, 1, &v), 0); /* closed, though there is room */
   while (took < put) {
@@ -376,6 +376,8 @@ static void test_chan_own_object(int64_t io) {
   chan *c = __wrap_pion_chan_new(1, 1);
   int64_t one = thing(), v;
   IS(pion_aio_group_enter(io), 0);
+  IS(pion_aio_chan_send(io, c, one), 50); /* here is no task that could wait: nothing was done */
+  IS(pion_aio_chan_recv(io, c, &v), 50);
   IS(__wrap_pion_chan_recv_timeout(c, 0, &v), -1); /* this thread is the first to use it */
   IS(__wrap_pion_chan_send(c, one), 1);
   let_go(one);
@@ -413,10 +415,9 @@ static void waits_for_answer(fjob *j) {
   int64_t v = j->limit ? 7 : -1;
   if (j->a == TIME_UP) IS(__wrap_pion_chan_recv_timeout(j->in, 1, &v), -1);
   else {
-    IS(pion_aio_doze(j->io), INT64_MAX);
-    int32_t r = j->limit ? __wrap_pion_chan_send(j->in, v) : __wrap_pion_chan_recv(j->in, &v);
-    IS(r, j->a == HAND_OVER);
-    if (j->a != SHUT) IS(pion_aio_doze(j->io), PION_AIO_E_CANCELED);
+    int64_t r = j->limit ? pion_aio_chan_send(j->io, j->in, v) : pion_aio_chan_recv(j->io, j->in, &v);
+    IS(r, j->a == HAND_OVER ? 0 : INT64_MAX);
+    if (j->a != SHUT) IS(pion_aio_chan_recv(j->io, j->in, &v), PION_AIO_E_CANCELED);
   }
   IS(v, j->limit || j->a == HAND_OVER ? 7 : -1);
   IS(pion_aio_check(j->io), 0);

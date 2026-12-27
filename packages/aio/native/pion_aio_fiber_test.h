@@ -2907,10 +2907,9 @@ static void test_fiber_let_go(int64_t io) {
 /* ---- `io.take` and `io.put`, with tasks of every kind ---- */
 static int64_t soft(int64_t io, chan *c, int sends, int64_t *v) {
   for (;;) {
-    int64_t ms = pion_aio_doze(io);
-    if (ms < 0) return ms;
+    int64_t ms = sends ? pion_aio_chan_send(io, c, *v) : pion_aio_chan_recv(io, c, v);
+    if (ms <= 0) return ms ? ms : 1;
     IS(ms, INT64_MAX);
-    if (sends ? __wrap_pion_chan_send(c, *v) : __wrap_pion_chan_recv(c, v)) return 1;
     int32_t r = sends ? __wrap_pion_chan_try_send(c, *v) : __wrap_pion_chan_recv_timeout(c, 0, v);
     if (r >= 0) return r;
   }
@@ -2941,39 +2940,52 @@ static void *shuts_soon(void *p) { nap(5); IS(pion_aio_shutdown(*(int64_t *)p), 
 /* A cancel right between the look and the wait, before there is anything that could wake the task; and from another thread
  * even later, once the channel has looked too: from there on nobody does until something wakes it. */
 static _Atomic int64_t g_to_cancel;
+static _Atomic int32_t g_cancel_at;
 static _Atomic int g_blind; /* had nothing to be woken with, and looked now and then */
 static void *cancels_it(void *id) { pion_aio_task_cancel(*(int64_t *)id); return id; }
 static void cancels_then(int32_t at) {
   int64_t id;
   pthread_t t;
   if (at == 11) g_blind++;
-  if (at == 10 && (id = atomic_exchange(&g_to_cancel, 0))) CHECK(!pthread_create(&t, NULL, cancels_it, &id) && !pthread_join(t, NULL));
+  if (at != g_cancel_at || !(id = atomic_exchange(&g_to_cancel, 0))) return;
+  if (at == 16) pion_aio_task_cancel(id);
+  else CHECK(!pthread_create(&t, NULL, cancels_it, &id) && !pthread_join(t, NULL));
 }
-static void dozes_too_late(fjob *j) {
+static void hears_too_late(fjob *j) {
   int64_t v;
-  IS(pion_aio_doze(j->io), INT64_MAX);
   while (!j->id) nap(1); /* on a thread of its own it may be faster */
-  if (j->limit) atomic_store(&g_to_cancel, j->id);
-  else pion_aio_task_cancel(j->id);
-  IS(__wrap_pion_chan_recv(j->in, &v), 0);
-  j->got = pion_aio_doze(j->io);
+  g_cancel_at = j->limit ? 10 : 16;
+  atomic_store(&g_to_cancel, j->id);
+  IS(j->a ? pion_aio_chan_send(j->io, j->in, 2) : pion_aio_chan_recv(j->io, j->in, &v), INT64_MAX);
+  j->got = j->a ? pion_aio_chan_send(j->io, j->in, 2) : pion_aio_chan_recv(j->io, j->in, &v);
 }
 static void test_soft(int64_t io) {
   for (int round = 0; round < 40; round++) test_soft_handed_on(io, round & 1);
-  /* Nobody sends: the end of the `Io` ends the wait, and so does that of the channel. */
-  chan *c = CHAN(1);
   pion_aio_test_gap(cancels_then);
-  for (int later = 0; later < 3; later++) {
-    pion_aio_test_move_all(later == 2); /* its thread hears of it while the task stops, for the first time that it does */
-    fjob late = {.f = dozes_too_late, .io = io, .in = c, .limit = later};
-    IS(pion_aio_group_enter(io), 0);
-    fgo(&late);
-    pion_aio_group_exit();
-    IS(late.got, PION_AIO_E_CANCELED);
-    IS(g_to_cancel + g_blind, 0);
+  for (int sends = 0; sends < 2; sends++) {
+    chan *c = CHAN(1);
+    if (sends) {
+      IS(__wrap_pion_chan_send(c, 1), 1);
+    }
+    for (int later = 0; later < 3; later++) {
+      pion_aio_test_move_all(later == 2); /* its thread hears of it while the task stops, for the first time that it does */
+      fjob late = {.f = hears_too_late, .io = io, .in = c, .limit = later, .a = sends};
+      IS(pion_aio_group_enter(io), 0);
+      fgo(&late);
+      pion_aio_group_exit();
+      IS(late.got, PION_AIO_E_CANCELED);
+      IS(g_to_cancel + g_blind, 0);
+    }
+    if (sends) {
+      int64_t v;
+      IS(__wrap_pion_chan_recv(c, &v), 1); IS(v, 1);
+    }
+    pion_rc_dec(c);
   }
   pion_aio_test_move_all(0);
   pion_aio_test_gap(NULL);
+  /* Nobody sends: the end of the `Io` ends the wait, and so does that of the channel. */
+  chan *c = CHAN(1);
   int64_t other = io_open(4);
   fjob j = {.f = softly, .io = other, .in = c};
   pthread_t t;

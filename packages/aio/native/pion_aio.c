@@ -3598,16 +3598,15 @@ int32_t pion_aio_check(int64_t h) {
 #endif
   return may_go_on(h);
 }
-/* Before a wait of Pion's own that a cancel should end: how many ms to wait at most until the next look, or why not at
- * all. The channel's call has to come right behind (see `soft_begin`). */
-int64_t pion_aio_doze(int64_t h) {
-#ifdef FIBERS
-  return soft_begin(h);
-#else
-  int32_t r = pion_aio_check(h);
+#ifndef FIBERS
+/* A `Channel` is the runtime's here, and a cancel does not end its waits: they last 50 ms at most until the next look. */
+static int64_t chan_look(int64_t io) {
+  int32_t r = pion_aio_check(io);
   return r ? r : 50;
-#endif
 }
+int64_t pion_aio_chan_send(int64_t io, void *ch, int64_t v) { return (void)ch, (void)v, chan_look(io); }
+int64_t pion_aio_chan_recv(int64_t io, void *ch, int64_t *out) { return (void)ch, (void)out, chan_look(io); }
+#endif
 int32_t pion_aio_sleep(int64_t h, int64_t ms) {
 #ifdef FIBERS
   /* First the others that were started begin too: all of them then sleep until about the same time, and the thread wakes up for

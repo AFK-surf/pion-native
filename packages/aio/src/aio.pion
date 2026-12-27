@@ -19,7 +19,8 @@ extern "C" fn pion_aio_task_run(f : () -> Unit) -> Unit { f() }
 extern "C" fn pion_aio_task_wait(task : Int64) -> Unit
 extern "C" fn pion_aio_task_cancel(task : Int64) -> Unit
 extern "C" fn pion_aio_check(io : Int64) -> Int
-extern "C" fn pion_aio_doze(io : Int64) -> Int64
+extern "C" fn pion_aio_chan_send(io : Int64, ch : Ptr, v : Int64) -> Int64
+extern "C" fn pion_aio_chan_recv(io : Int64, ch : Ptr, out : Ptr) -> Int64
 extern "C" fn pion_aio_sleep(io : Int64, ms : Int64) -> Int
 extern "C" fn pion_aio_listen(io : Int64, host : Ptr, host_len : Int, port : Int) -> Int64
 extern "C" fn pion_aio_port(io : Int64, listener : Int64) -> Int
@@ -480,35 +481,25 @@ pub fn Io::sleep(self : Io, ms : Int64) -> Result[Unit, IoError] {
 /// task hears of a cancel up to 50 ms late.
 /// Errors: `Canceled`, `Closed` (the `Io` was shut down).
 pub fn Io::take[T : Send](self : Io, ch : Channel[T]) -> Result[Option[T], IoError] {
-  let ms = unsafe { pion_aio_doze(self.h) }
-  if ms <= 50L {
-    return self.take_more(ch, ms)
+  match unsafe { ch.recv_via(c_fn_ptr(pion_aio_chan_recv), self.h) } {
+    Ok(v) => Ok(Some(v))
+    Err(ms) => self.take_more(ch, ms)
   }
-  let v = ch.recv()
-  if v is Some(_) {
-    return Ok(v)
-  }
-  self.take_more(ch, 0L)
 }
 
+// Closed, canceled, or a `Channel` that only the runtime knows: its own call tells, and does not wait for long.
 fn Io::take_more[T : Send](self : Io, ch : Channel[T], first : Int64) -> Result[Option[T], IoError] {
   let mut ms = first
-  while true {
-    if ms < 0L {
-      return Err(error_of(ms.to_int()))
-    }
+  while ms >= 0L {
     if ch.recv_timeout(if ms > 50L { 0L } else { ms }) is Ok(v) {
       return Ok(v)
     }
-    ms = unsafe { pion_aio_doze(self.h) }
-    if ms > 50L {
-      let v = ch.recv()
-      if v is Some(_) {
-        return Ok(v)
-      }
+    match unsafe { ch.recv_via(c_fn_ptr(pion_aio_chan_recv), self.h) } {
+      Ok(v) => return Ok(Some(v))
+      Err(more) => ms = more
     }
   }
-  Err(Closed)
+  Err(error_of(ms.to_int()))
 }
 
 /// Puts a value into a Pion `Channel`, as its own `send` does (`false`: it is closed), but a cancel ends the wait for room.
@@ -517,34 +508,25 @@ fn Io::take_more[T : Send](self : Io, ch : Channel[T], first : Int64) -> Result[
 /// when its memory is used up.
 /// Errors: `Canceled`, `Closed` (the `Io` was shut down).
 pub fn Io::put[T : Send](self : Io, ch : Channel[T], v : T) -> Result[Bool, IoError] {
-  let ms = unsafe { pion_aio_doze(self.h) }
-  if ms <= 50L {
-    return self.put_more(ch, v, ms)
-  }
-  if ch.send(v) {
+  let ms = unsafe { ch.send_via(c_fn_ptr(pion_aio_chan_send), self.h, v) }
+  if ms == 0L {
     return Ok(true)
   }
-  self.put_more(ch, v, 0L)
+  self.put_more(ch, v, ms)
 }
 
 fn Io::put_more[T : Send](self : Io, ch : Channel[T], v : T, first : Int64) -> Result[Bool, IoError] {
   let mut ms = first
-  while true {
-    if ms < 0L {
-      return Err(error_of(ms.to_int()))
-    }
+  while ms > 0L {
     match ch.try_send(v) {
       Ok(sent) => return Ok(sent)
-      Err(_) => if ms > 0L && ms <= 50L {
+      Err(_) => if ms <= 50L {
         self.sleep(1L)?
       }
     }
-    ms = unsafe { pion_aio_doze(self.h) }
-    if ms > 50L && ch.send(v) {
-      return Ok(true)
-    }
+    ms = unsafe { ch.send_via(c_fn_ptr(pion_aio_chan_send), self.h, v) }
   }
-  Err(Closed)
+  if ms == 0L { Ok(true) } else { Err(error_of(ms.to_int())) }
 }
 
 /// A value that one task at a time may use, like a Pion `Mutex`, but a cancel ends the wait for it: see `Io::lock`. `Send`.

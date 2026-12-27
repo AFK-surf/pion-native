@@ -36,7 +36,7 @@ pub fn main(world : World) -> Int {
 }
 ```
 
-需要先装好 [Pion 0.2.0](https://github.com/AFK-surf/pion/releases/tag/v0.2.0) 或更新的版本（`pionc --version` 可以看到是哪一版）、`git` 和带头文件的 C 编译器（Debian、Ubuntu 上是 `apt install git gcc libc6-dev`）。`pionc` 太旧时，编译会报 `aio.pion` 里有个参数 "has non-C-ABI type"。没有 `git` 时，`pionc add` 只会报一句 `exit 127`。给别的系统编译时，`pionc` 找得到 Zig 就用它来链接，这里要用 0.17.1 或更新的版本：0.16 会报 `unsupported linker arg: --wrap`。
+需要先装好 [Pion 0.2.1](https://github.com/AFK-surf/pion/releases/tag/v0.2.1) 或更新的版本（`pionc --version` 可以看到是哪一版）、`git` 和带头文件的 C 编译器（Debian、Ubuntu 上是 `apt install git gcc libc6-dev`）。`pionc` 太旧时，编译会报 `aio.pion` 里的 `recv_via` 是 "unknown method"。没有 `git` 时，`pionc add` 只会报一句 `exit 127`。给别的系统编译时，`pionc` 找得到 Zig 就用它来链接，这里要用 0.17.1 或更新的版本：0.16 会报 `unsupported linker arg: --wrap`。
 
 ```sh
 pionc init --template cli demo

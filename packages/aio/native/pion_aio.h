@@ -59,7 +59,10 @@ void pion_aio_task_end(void);
 void pion_aio_task_wait(int64_t task); /* until it is over */
 void pion_aio_task_cancel(int64_t task);
 int32_t pion_aio_check(int64_t io);
-int64_t pion_aio_doze(int64_t io);
+/* `io.put` and `io.take`. 0: the value is in the channel, or in `out`; negative: an error. Else nothing was done, and the
+ * channel's own call may wait for so many ms until the next look. INT64_MAX: not at all, it is closed or a cancel came. */
+int64_t pion_aio_chan_send(int64_t io, void *ch, int64_t v);
+int64_t pion_aio_chan_recv(int64_t io, void *ch, int64_t *out);
 int32_t pion_aio_sleep(int64_t io, int64_t ms);
 
 int64_t pion_aio_listen(int64_t io, const void *host, int32_t host_len, int32_t port);

@@ -19,7 +19,7 @@
 // As the reader and the writer convert. Without `accurate_rnd` colours are off by up to 5.
 #define SCALE_OPTIONS "flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp"
 
-static int32_t filter_start(filter_t *f, const char *names, const int64_t *cfg, int outputs);
+static int32_t filter_start(filter_t *f, const char *names, const int64_t *cfg, int outputs, settled_t *settled);
 
 #if defined(PION_FFMPEG_TESTING)
 static _Thread_local int t_ends_in_rgba; // FFmpeg makes all RGBA, as if nothing here could
@@ -105,7 +105,7 @@ static int links_agree(const AVFilterLink *a, const AVFilterLink *b) {
 }
 
 // Whether all filters of the description work the same way in both graphs, and all but the ends in YUV give the same. They lie in
-// the same order: one text made both, and `ask_first` goes by names.
+// the same order: that of the text which made both (`own_first`).
 static int graphs_agree(const filter_t *a, const filter_t *b) {
     int same = a->described == b->described;
     for (unsigned i = 0; same && i < a->described; i++) {
@@ -128,7 +128,7 @@ static int graphs_agree(const filter_t *a, const filter_t *b) {
 }
 
 // `f`, which has just been opened and has seen no picture, or the graph that takes its place; the other one is freed.
-static filter_t *end_in_yuv(filter_t *f, const char *names, const int64_t *cfg, int outputs) {
+static filter_t *end_in_yuv(filter_t *f, const char *names, const int64_t *cfg, int outputs, settled_t *settled) {
     filter_t *g = filter_new(cfg);
     int any = 0;
     for (int i = 0; g != NULL && i < f->n_out; i++) {
@@ -138,7 +138,7 @@ static filter_t *end_in_yuv(filter_t *f, const char *names, const int64_t *cfg, 
             g->out[i].in_yuv = any = 1;
         }
     }
-    if (any && filter_start(g, names, cfg, outputs) == 0 && graphs_agree(f, g)) {
+    if (any && filter_start(g, names, cfg, outputs, settled) == 0 && graphs_agree(f, g)) {
         FFSWAP(filter_t *, f, g);
     }
     filter_free(g);

@@ -1810,8 +1810,8 @@ static void fix_lane(tc_lane_t *l, AVFilterContext *sink, int fallback_sw_fmt) {
     l->fixed = 1;
 }
 
-// Builds the graph for the frames its inputs have now, and gives it those.
-static int32_t build_graph(transcode_t *t, tc_graph_t *g) {
+// Makes the graph for the frames its inputs have now. GRAPH_AGAIN as with `configure_graph`.
+static int32_t make_graph(transcode_t *t, tc_graph_t *g, settled_t *settled) {
     AVFilterInOut *ins = NULL, *outs = NULL;
     avfilter_graph_free(&g->graph);
     g->hw_mode = g->n_ins == 1 && g->ins[0].like_hw_frames != NULL && !g->hw_failed;
@@ -1835,7 +1835,18 @@ static int32_t build_graph(transcode_t *t, tc_graph_t *g) {
     }
     avfilter_inout_free(&ins);
     avfilter_inout_free(&outs);
-    st = st != 0 ? st : rc < 0 ? status_of(rc) : configure_graph(g->graph);
+    return st != 0 ? st : rc < 0 ? status_of(rc) : configure_graph(g->graph, settled);
+}
+
+// Builds the graph for the frames its inputs have now, and gives it those.
+static int32_t build_graph(transcode_t *t, tc_graph_t *g) {
+    settled_t settled = {0};
+    int32_t st = 0;
+    do {
+        st = make_graph(t, g, &settled);
+    } while (st == GRAPH_AGAIN);
+    settled_free(&settled);
+    int i = 0, rc = 0;
     if (st != 0) {
         // If GPU filter graph setup failed (e.g. unsupported format/driver), download to CPU RAM and rebuild in software.
         if (g->hw_mode && g->n_ins == 1 && g->ins[0].held != NULL) {

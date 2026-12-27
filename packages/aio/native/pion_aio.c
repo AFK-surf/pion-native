@@ -3452,7 +3452,7 @@ static void task_over(task *t, int holds) {
   if (t->fib) {
     t->fib->of = NULL;
     t->fib->leaves = t->in;
-    busy_add(t->fib->on, -1);
+    busy_less(t->fib);
     if (!t->fib->waited) is_brief(io, 1);
   }
 #endif

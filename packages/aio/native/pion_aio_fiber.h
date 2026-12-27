@@ -128,6 +128,7 @@ struct fiber {
   int64_t until;  /* so long it is hot */
   int32_t more;   /* so many times it may wait for something else and need not stand in the long line again */
   /* `pion_aio_move.h` */
+  uint32_t lap;   /* the last round of its thread's for which it counts, see `lap_turn` */
   uint32_t as;    /* whose its counts are: the `tid` of its stack, 0: the thread's */
   uint32_t nth;   /* the last round of its thread's in which it ran, and by the number in there which thread that was, see `NUMBERS` */
   int32_t stays;  /* so many reasons not to move */
@@ -259,12 +260,15 @@ struct sched {
   fiber *left;                  /* the one that stopped last, until the next one is on its own stack */
   pthread_mutex_t mu;           /* of `here`, `rests` and `robbed`: others may take a task from here (`fiber_fetch`, `soon_rob`) or leave one. A leaf */
   struct {
-    int64_t since, busy, from;  /* when it began to measure, its own time then, its `switches` then */
+    int64_t since, busy;        /* when it began to measure, its own time then */
+    int64_t at, ran;            /* its last look, and so many turns since, see `lap_turn` */
+    int64_t took[2], turns[2];  /* the time from look to look and the turns in it: 1 where somebody waited for one, 0 where nobody did, see `lap_look` */
     int64_t until;
-    int32_t tasks, idle;        /* so many ran since then; so often there was nothing to do */
+    int32_t tasks, idle;        /* of so many tasks; so often there was nothing to do */
     uint32_t nth;               /* so many rounds, times `NUMBERS`, and its number */
     int32_t give, hired;        /* so many are still to go to `to`, before `until` */
     int32_t uneven;             /* by the last measure it should have given some away */
+    int32_t waits;              /* since its last look somebody waited while another one had a turn */
     const seat *to;
     const io_t *io;
     _Atomic int64_t ns, told, given; /* a round, 0: it has time left; when that was measured; when somebody gave it tasks */
@@ -586,7 +590,7 @@ static int may_loose(const fiber *f) { return f->roams == 2 && f->as && f->of &&
 /* With several cores, just before `to` goes on in place of `me`. */
 static inline __attribute__((always_inline)) void fiber_leaves(sched *s, fiber *me, fiber *to, int over) {
   atomic_signal_fence(memory_order_seq_cst); /* `cur` and `switches` come before `nth`: see `look_judge` */
-  if (to->nth != s->lap.nth && to != &s->idler) { to->nth = s->lap.nth; s->lap.tasks++; }
+  if (to->nth != s->lap.nth && to != &s->idler) to->nth = s->lap.nth;
   counts_of(s, to);
   fp_of(s, to);
   if (!over && may_loose(me)) { s->left = me; sched_talks(s); }
@@ -781,6 +785,12 @@ static void busy_add(sched *s, int32_t n) {
   if (s->seats) atomic_fetch_add_explicit(&s->busy, n, memory_order_relaxed);
   else atomic_store_explicit(&s->busy, atomic_load_explicit(&s->busy, memory_order_relaxed) + n, memory_order_relaxed);
 }
+/* The task of `f` is over, and so it is none of those that a round is for (`lap_turn`). */
+static void busy_less(fiber *f) {
+  sched *s = f->on;
+  if (s->seats && f->lap == s->lap.nth) s->lap.tasks--;
+  busy_add(s, -1);
+}
 static void here_add(sched *s, fiber *f) {
   if (s->seats) pthread_mutex_lock(&s->mu);
   f->before = NULL;
@@ -818,6 +828,15 @@ static __attribute__((noinline)) void ready_await(sched *s) {
 #ifndef IN_A_ROW
 #define IN_A_ROW TURN
 #endif
+/* `f` goes on next, and for `sched_share` that is one more turn if it stood in the queue. Whoever goes in front of that has none: two
+ * that only talk to each other do so thousands of times while everybody else waits for one, and a thread that has them would
+ * seem to be through with all its tasks at once. Nor has one that goes in front out of the ring of a seat (`fiber_front`). */
+static inline __attribute__((always_inline)) void lap_turn(sched *s, fiber *f) {
+  if (f->led) return;
+  s->lap.ran++;
+  if (!s->lap.waits && can_go(s)) s->lap.waits = 1;
+  if (f->lap != s->lap.nth) { f->lap = s->lap.nth; s->lap.tasks++; }
+}
 PLAINLY void fiber_some(sched *s, int over, const int cores) { /* `cores`: the thread has `seats` */
   if (cores && s->since) pace_of(s);
   if (!s->cur->waited && s->cur->of && !over) fiber_waits(s, s->cur); /* before the ring is asked: it may tell of a cancel */
@@ -865,9 +884,7 @@ PLAINLY void fiber_some(sched *s, int over, const int cores) { /* `cores`: the t
       fiber *me = s->cur;
       stack_lend(f, me->stack);
       s->cur = f;
-      if (cores) { counts_of(s, f); fp_of(s, f); }
-      s->lap.tasks++;
-      f->nth = s->lap.nth;
+      if (cores) { lap_turn(s, f); counts_of(s, f); fp_of(s, f); f->nth = s->lap.nth; }
       atomic_store_explicit(&s->beat, ++s->switches, memory_order_relaxed);
       t_task = f->t;
       t_group = f->g;
@@ -893,6 +910,7 @@ PLAINLY void fiber_some(sched *s, int over, const int cores) { /* `cores`: the t
     ready_await(s);
   }
   if (over) stack_put(s, s->cur->stack); /* still in use, but nobody takes it before `fiber_go` is through */
+  if (cores) lap_turn(s, f);
   fiber_go(s, f, over | (s->cur == &s->idler), cores); /* that one keeps nothing either */
 }
 /* The thread without `seats` has a way of its own, or it would pay for all that only several cores need. */
@@ -2188,7 +2206,7 @@ static fiber *fiber_new(sched *s) {
 static void fiber_give(fiber *f, task *t) {
   f->of = f->t = t;
   f->g = NULL;
-  f->as = f->nth = 0;
+  f->as = f->nth = f->lap = 0;
   f->stays = f->pace = f->due = f->step = 0;
   f->seen = 0;
   t->fib = f;

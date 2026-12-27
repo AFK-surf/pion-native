@@ -5419,6 +5419,164 @@ static void test_cores_crowd(int64_t io) {
     if (getenv("SHOW")) fprintf(stderr, "%d at one of %d threads: even after %d us, at most %d at another one\n", NAPPERS, g_cores, even, elsewhere);
   }
 }
+/* Who gives some away is told by how long a round takes, and that by two counts of a thread (`lap_turn`): of the turns that
+ * somebody had from the queue, and of the tasks here that had them. Two that only talk to each other go in front and have none of
+ * these. A task that is over is not here any more, however many of them there were beside those that only wait, nor is one that
+ * another thread took along. And one that has the thread for itself has its turns, too. Where all that had one are over by then,
+ * or nobody had one, a round still takes some time. The only other thread computes meanwhile, so all begin here. */
+int64_t pion_aio_test_lap(int32_t begin, int32_t *tasks);
+int64_t pion_aio_test_lap_look(int64_t each);
+void pion_aio_test_quick(int32_t yes);
+#define ROUNDERS 20
+static struct { _Atomic int busy, over, done, gone, alone; int64_t took[2]; } g_round;
+static void round_computes(fjob *j) {
+  j->got = 1;
+  while (atomic_load(&g_round.busy)) {}
+}
+static void round_turns(fjob *j) { for (; !atomic_load(&g_round.over); j->got++) IS(pion_aio_check(j->io), 0); }
+/* Two that talk to each other. Once they are alone, and whoever left them has stopped, one of them looks three times: as if each
+ * turn until then had taken 1000 ns, as if each of their own since then had taken 10, and, after a new beginning, 500. */
+#define WHILE_ALONE TIMES(3300, 660) /* so many messages: every 33rd time one of the two comes from the queue */
+static void round_talks(fjob *j) {
+  int64_t v, from = 0;
+  if (j->nth) IS(__wrap_pion_chan_send(j->out, 1), 1);
+  for (; __wrap_pion_chan_recv(j->in, &v) > 0; j->got++) {
+    if (!j->nth && atomic_load(&g_round.alone)) {
+      if (!from) from = j->got;
+      if (j->got == from + WHILE_ALONE) pion_aio_test_lap_look(1000);
+      if (j->got == from + 2 * WHILE_ALONE) {
+        g_round.took[0] = pion_aio_test_lap_look(10);
+        pion_aio_test_lap(1, NULL);
+      }
+      if (j->got == from + 3 * WHILE_ALONE) {
+        g_round.took[1] = pion_aio_test_lap_look(500);
+        break;
+      }
+    }
+    IS(__wrap_pion_chan_send(j->out, 1), 1);
+  }
+  __wrap_pion_chan_close(j->out);
+}
+static void round_short(fjob *j) {
+  for (int i = 0; i < 2; i++) IS(pion_aio_check(j->io), 0);
+  atomic_fetch_add(&g_round.done, 1);
+}
+static void round_calls(chan *to) { /* whoever waits there goes in front */
+  pion_aio_test_quick(1);
+  IS(__wrap_pion_chan_send(to, 1), 1);
+}
+static void round_once(fjob *j) { if (atomic_fetch_add(&g_round.done, 1) == ROUNDERS - 1) round_calls(j->out); }
+static void round_answers(fjob *j) {
+  int64_t v;
+  for (j->got = 1; __wrap_pion_chan_recv(j->in, &v) > 0;) round_calls(j->out);
+}
+/* It only ever goes in front: called by the last of those that are over at once, and then by the one that answers. */
+static void round_sees(fjob *j) {
+  int64_t v;
+  int32_t tasks;
+  j->got = 1;
+  for (int i = 0; i < 2; i++) {
+    CHECK(__wrap_pion_chan_recv(j->in, &v) > 0);
+    IS(pion_aio_test_lap(0, &tasks), i ? 0 : ROUNDERS);
+    IS(tasks, 0);
+    IS(pion_aio_test_lap_look(1000), 1000);
+    pion_aio_test_lap(1, NULL);
+    if (!i) round_calls(j->out);
+  }
+  __wrap_pion_chan_close(j->out);
+}
+static void round_waits(fjob *j) {
+  int64_t v;
+  j->got = 1;
+  IS(__wrap_pion_chan_recv(j->in, &v), 0);
+  if (this_thread() != j->a) atomic_fetch_add(&g_round.gone, 1);
+  IS(__wrap_pion_chan_recv(j->out, &v), 0);
+}
+static void test_cores_round(void) {
+  static fjob j[ROUNDERS * 5], k[ROUNDERS * 4];
+  int64_t io = (pion_aio_open)(PION_AIO_FIBERS, 1000, 2), me = this_thread(), had;
+  fjob two[2], other = {.f = round_computes, .io = io};
+  int32_t tasks;
+  chan *c[7];
+  CHECK(io > 0);
+  for (int i = 0; i < 7; i++) c[i] = CHAN(1);
+  atomic_store(&g_round.busy, 1);
+  atomic_store(&g_round.over, 0);
+  atomic_store(&g_round.done, 0);
+  atomic_store(&g_round.gone, 0);
+  atomic_store(&g_round.alone, 0);
+  IS(pion_aio_group_enter(io), 0);
+  pion_aio_test_lap(1, NULL);
+  fgo(&other);
+  UNTIL(other.got);
+  pion_aio_test_get_on(1); /* what begins from here on does so at this thread */
+
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 2; i++) { two[i] = (fjob){.f = round_talks, .io = io, .in = c[i], .out = c[i ^ 1], .nth = i}; fgo(&two[i]); }
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < ROUNDERS; i++) { j[i] = (fjob){.f = round_turns, .io = io}; fgo(&j[i]); }
+  while (two[0].got < 10 || !j[ROUNDERS - 1].got) IS(pion_aio_check(io), 0);
+  pion_aio_test_lap(1, NULL);
+  had = two[0].got;
+  for (int i = 0; i < 10; i++) IS(pion_aio_check(io), 0);
+  IS(pion_aio_test_lap(0, &tasks), (ROUNDERS + 1) * 10);
+  IS(tasks, ROUNDERS + 1);
+  CHECK(two[0].got > had); /* they did go in front meanwhile */
+  atomic_store(&g_round.over, 1);
+  pion_aio_group_exit();
+  atomic_store(&g_round.alone, 1);
+  pion_aio_group_exit();
+  IS(g_round.took[0], 3 * 1000); /* this one counts, too */
+  IS(g_round.took[1], 2 * 500);
+
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < ROUNDERS * 5; i++) { j[i] = (fjob){.f = round_waits, .io = io, .in = c[2], .out = c[2], .a = me}; fgo(&j[i]); }
+  while (!j[ROUNDERS * 5 - 1].got) IS(pion_aio_check(io), 0);
+  pion_aio_test_lap(1, NULL);
+  int turns = 0;
+  for (int i = 0; i < ROUNDERS * 4; i++) {
+    k[i] = (fjob){.f = round_short, .io = io};
+    fgo(&k[i]);
+    for (; atomic_load(&g_round.done) < (i < ROUNDERS * 4 - 1 ? i - 7 : i + 1); turns++) IS(pion_aio_check(io), 0);
+  }
+  IS(pion_aio_test_lap(0, &tasks), turns + ROUNDERS * 4 * 3);
+  IS(tasks, 1);
+  __wrap_pion_chan_close(c[2]);
+  pion_aio_group_exit();
+
+  atomic_store(&g_round.done, 0);
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 2; i++) { two[i] = (fjob){.f = i ? round_answers : round_sees, .io = io, .in = c[5 + i], .out = c[6 - i]}; fgo(&two[i]); }
+  while (!two[0].got || !two[1].got) IS(pion_aio_check(io), 0);
+  pion_aio_test_lap(1, NULL);
+  for (int i = 0; i < ROUNDERS; i++) { k[i] = (fjob){.f = round_once, .io = io, .out = c[5]}; fgo(&k[i]); }
+  pion_aio_group_exit();
+
+  IS(pion_aio_group_enter(io), 0);
+  pion_aio_test_lap(1, NULL);
+  for (int i = 0; i < ROUNDERS; i++) { j[i] = (fjob){.f = round_waits, .io = io, .in = c[3], .out = c[4], .a = me}; fgo(&j[i]); }
+  while (!j[ROUNDERS - 1].got) IS(pion_aio_check(io), 0);
+  pion_aio_test_lap(0, &tasks);
+  IS(tasks, ROUNDERS + 1);
+  atomic_store(&g_round.busy, 0);
+  __wrap_pion_chan_close(c[3]);
+  UNTIL(atomic_load(&g_round.gone)); /* this one does not stop, so the other one takes some */
+  int gone = atomic_load(&g_round.gone);
+  pion_aio_test_lap(0, &tasks);
+  CHECK(tasks <= ROUNDERS + 1 - gone);
+  __wrap_pion_chan_close(c[4]);
+  pion_aio_group_exit();
+
+  pion_aio_test_lap(1, NULL);
+  for (int i = 0; i < 3; i++) IS(pion_aio_sleep(io, 1), 0);
+  CHECK(pion_aio_test_lap(0, &tasks) >= 3);
+  IS(tasks, 1);
+  pion_aio_test_lap(-1, NULL);
+  pion_aio_test_get_on(0);
+  pion_aio_group_exit();
+  for (int i = 0; i < 7; i++) pion_rc_dec(c[i]);
+  IS(pion_aio_shutdown(io), 0);
+}
 /* With several cores all stand in one line, however many they are and whatever the kernel tells of (each 40th reads). A thread
  * that has crews has none any more once one of its tasks goes where several cores work, and everybody in line still has a turn;
  * when that task is back there are some again. */
@@ -5539,6 +5697,7 @@ static void test_cores_busy(int64_t io) {
 static void test_cores_of_two(int64_t io) {
   RUN(test_cores_two_looks());
   RUN(test_cores_two_even());
+  RUN(test_cores_round());
   RUN(test_cores_handed_on());
   RUN(test_cores_behind());
   RUN(test_cores_pull_canceled(io)); /* with four a canceled task that is pulled shows only now and then */

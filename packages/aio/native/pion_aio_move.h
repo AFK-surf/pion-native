@@ -17,10 +17,12 @@
  *
  * Who gives how many to whom: one round is how long a thread takes to come back to the same task (`lap`), and that is what a
  * client waits for. Each thread that never has nothing to do measures its own: the time that passed, divided by how often
- * each of its tasks ran. It gives to one whose round is shorter, or that has time left, as many as make both the same. Only
- * so many are ready at once, so that takes some looks, and then both measure anew. Only one half as long again is too
- * long, and only when it was so twice: moving costs, too. By the time in use alone, a thread with thirty busy clients would
- * look as full as one with three thousand. A thread with a seat in several `Io`s tries them in turns. */
+ * each of its tasks had a turn. Only a turn from the queue is one (`lap_turn`), what passes while nobody waits for one is left
+ * out (`lap_look`), and only who is still there counts (`busy_less`, `lap_tasks`). It gives to one whose round is shorter, or
+ * that has time left, as many as make both the same. Only so many are ready at once, so that takes some looks, and then both
+ * measure anew. Only one half as long again is too long, and only when it was so twice: moving costs, too. By the time in use
+ * alone, a thread with thirty busy clients would look as full as one with three thousand. A thread with a seat in several
+ * `Io`s tries them in turns. */
 #define LAP_LEAST 20000000  /* ns: no shorter than that is measured */
 #define LAP_MOST 100000000  /* and no longer */
 #define LAP_OLD (LAP_MOST + LAP_MOST / 2) /* so old a round says nothing any more */
@@ -57,14 +59,69 @@ static int64_t busy_time(void) {
 }
 #endif
 static void lap_begin(sched *s, int64_t now) {
-  s->lap.since = now;
+  s->lap.since = s->lap.at = now;
   s->lap.busy = busy_time();
-  s->lap.from = s->switches;
+  s->lap.ran = s->lap.took[0] = s->lap.took[1] = s->lap.turns[0] = s->lap.turns[1] = 0;
+  s->lap.waits = 0;
   s->lap.idle = 0;
   s->lap.tasks = 0;
   s->lap.nth += NUMBERS;
   s->lap.give = 0;
 }
+/* So many had a turn since then and are still here. One that another thread took along is not taken off `lap.tasks`, and counts
+ * once more when it comes back from a turn there. */
+static int32_t lap_tasks(const sched *s) {
+  int32_t here = atomic_load_explicit(&s->busy, memory_order_relaxed) + 1; /* what the thread did before has turns, too */
+  return s->lap.tasks < here ? s->lap.tasks : here;
+}
+/* Every so often, with the time. While all others sleep, two that talk to each other have one turn after the other, thousands of
+ * them, and each is over at once. With these a round would seem to be short, however long it takes as soon as the others are
+ * back. So where nobody waited since the last look neither the time nor the turns count, unless nobody ever waits. */
+static void lap_look(sched *s, int64_t now) {
+  if (now <= s->lap.at) return;
+  s->lap.took[s->lap.waits] += now - s->lap.at;
+  s->lap.turns[s->lap.waits] += s->lap.ran;
+  s->lap.at = now;
+  s->lap.ran = s->lap.waits = 0;
+}
+/* What a round takes. That is never 0 where there was something to do, or everybody would take this thread for the best one
+ * (`even_in`): where all that had a turn are over, as at one that takes only short ones from the others, it is as if one were
+ * there, and where nobody had a turn it is all of that time. */
+static int64_t lap_ns(const sched *s, int32_t tasks) {
+  int waited = s->lap.turns[1] > 0;
+  int64_t turns = s->lap.turns[waited];
+  return turns ? s->lap.took[waited] * (tasks > 0 ? tasks : 1) / turns : s->lap.took[0];
+}
+#ifdef PION_AIO_TESTING
+/* `begin` 1: this thread counts anew, and until that is -1 it gives nothing away. 0: so many turns has it counted since then, of
+ * so many `tasks`. */
+int64_t pion_aio_test_lap(int32_t begin, int32_t *tasks);
+int64_t pion_aio_test_lap(int32_t begin, int32_t *tasks) {
+  sched *s = t_sched;
+  if (begin) {
+    lap_begin(s, INT64_MAX / 2);
+    if (begin < 0) s->lap.since = 0;
+    return 0;
+  }
+  *tasks = lap_tasks(s);
+  return s->lap.turns[0] + s->lap.turns[1] + s->lap.ran;
+}
+/* It looks, as if each turn since the last look had taken so many ns, and where nobody had one, all of the time: what a round
+ * takes by all since it began. */
+int64_t pion_aio_test_lap_look(int64_t each);
+int64_t pion_aio_test_lap_look(int64_t each) {
+  sched *s = t_sched;
+  lap_look(s, s->lap.at + each * (s->lap.ran ? s->lap.ran : 1));
+  return lap_ns(s, lap_tasks(s));
+}
+static void takes_time(int64_t lap) { /* that of a thread which is never without something to do */
+  if (lap > 0) return;
+  fprintf(stderr, "aio: a thread at full load told that a round takes no time\n");
+  abort();
+}
+#else
+#define takes_time(lap) ((void)0)
+#endif
 /* It came with `fiber_post`. */
 static void fiber_arrived(sched *s, fiber *f) {
   f->moves = 0;
@@ -252,11 +309,15 @@ static void sched_share(sched *s) {
     return;
   }
   if (!s->lap.since) lap_begin(s, now);
-  int64_t took = now - s->lap.since, ran = s->switches - s->lap.from;
-  if (!MOVE_ALL() && (took < LAP_LEAST || (ran < 3 * (int64_t)s->lap.tasks && took < LAP_MOST))) return;
+  lap_look(s, now);
+  int64_t took = now - s->lap.since, ran = s->lap.turns[0] + s->lap.turns[1];
+  int32_t tasks = lap_tasks(s);
+  if (!MOVE_ALL() && (took < LAP_LEAST || (ran < 3 * (int64_t)tasks && took < LAP_MOST))) return;
+  s->lap.tasks = tasks;
   int64_t used = took > 0 ? (busy_time() - s->lap.busy) * 1024 / took : 1024;
   int full = !s->lap.idle || used >= 922; /* nine tenths: with few clients there is nothing to do for a moment now and then */
-  int64_t lap = full && ran > 0 ? took * s->lap.tasks / ran : 0;
+  int64_t lap = full ? lap_ns(s, tasks) : 0;
+  if (full && took >= LAP_LEAST) takes_time(lap); /* less only with `MOVE_ALL`, which may be over by now */
   atomic_store(&s->lap.ns, lap);
   atomic_store(&s->lap.used, full ? 1024 : used < 0 ? 0 : (int32_t)used);
   atomic_store(&s->lap.told, now);

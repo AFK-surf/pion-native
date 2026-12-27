@@ -47,7 +47,7 @@ FIXES = {
     'here':     ('two', 'the copy asks whether that is the number of the thread it is at'),
     'nth':      ('two', 'and whether it still is at the end'),
     'idler':    ('first', 'only from a task a thread goes to the idler. So what it did outside of them lies still there, though it runs none'),
-    'left':     ('held', 'whoever takes over writes 0 for that number into the task that goes on by itself'),
+    'left':     ('held', 'whoever takes over writes `NUMBERS` for that number into the task that goes on by itself'),
     'taken':    ('held', 'and counts that as a switch'),
     'early':    ('held', 'both before it says that the thread is at another one (`cur`)'),
     'whose':    ('held', 'it also says where that thread keeps which task it runs (`sched.runs`), which is another place now'),
@@ -61,7 +61,7 @@ FIXES = {
 STEPS = {'c': 'says to whom it goes', 's': 'counts that', 'n': 'writes its number', 'a': 'writes where it stops', 'j': 'goes there',
          'r': 'writes which task it runs', 'z': 'falls asleep', 'w': 'says that it is awake', 'e': 'counts that', 'o': 'ends its task',
          'low': 'writes to the stack', 'high': 'writes to the stack above', 't': 'takes the task along', 'x': 'loses the others to a new one',
-         'u': 'writes 0 into the held task', 'v': 'says that it is at none', 'p': 'says where it keeps which task it runs',
+         'u': 'writes NUMBERS into the held task', 'v': 'says that it is at none', 'p': 'says where it keeps which task it runs',
          'k': 'keeps them all, since there is no new one', 'b': 'writes where the held task stops', 'i': 'has it among the others again'}
 RESTS, SLEEPS, ALONE, STOPS = 1, 2, 3, 4 # the last two: it goes on by itself, or is about to end that
 OTHERS = -1 # where another one sleeps
@@ -137,7 +137,7 @@ class Model:
                 elif step == 'n': g = (on, 1 + x * self.has['number']) + f[2:]
                 elif step == 'a': g = (on, nth, None, low, high, n, 0)
                 elif step == 'r': r = self.t[y] if runs != ANYTHING else runs
-                elif step == 'u': g = (on, 0) + f[2:]
+                elif step == 'u': g = (on, 9) + f[2:]
                 elif step == 'v': was = 0
                 elif step == 'p': r = 0 if self.has['whose'] else ANYTHING
                 elif step == 'j':

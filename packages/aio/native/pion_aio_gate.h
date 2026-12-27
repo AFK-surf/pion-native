@@ -53,7 +53,7 @@ static int g_own_ok; /* whether `membarrier` is there. Written before `main` */
 static __attribute__((constructor)) void own_ask(void) { g_own_ok = !syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0); }
 static int all_halt(void) { return !syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0); }
 #define HALTS g_own_ok
-#define HELD 1 /* a thread can lose its tasks to another one: so far on Linux, where it has an epoll set (`RINGLESS`) */
+#define HELD 1 /* a thread can lose its tasks to another one on Linux (epoll, or io_uring with DEFER_TASKRUN) */
 #elif defined(_WIN32)
 static int all_halt(void) { FlushProcessWriteBuffers(); return 1; }
 #define HALTS 1
@@ -81,9 +81,14 @@ typedef struct helm {
   void *shadow;   /* what the sanitizers have for it, */
   uint64_t fp;    /* its floating-point controls, */
   void *alt;      /* and its stack for `out_of_stack` */
+  ring old_ring;  /* abandoned io_uring of this thread, to cancel and keep once it returns (fd < 0 if none) */
+  int32_t old_ops; /* so many tasks waited in it whose operations the kernel still has */
+  struct helm *old_next; /* list `g_old_rings`, under `g_watch_lock`, so `fork` closes every thread's abandoned ring */
 } helm;
 #define GATE_SHUT INT32_MIN
-static _Thread_local helm t_helm = {.in = GATE_SHUT, .shut = 1};
+static _Thread_local helm t_helm = {.in = GATE_SHUT, .shut = 1, .old_ring = {.fd = -1}};
+static _Atomic int32_t g_rings_left; /* how many threads currently hold an abandoned `old_ring` */
+static helm *g_old_rings; /* under `g_watch_lock`: every `helm` with `old_ring.fd >= 0` */
 #define t_sched t_helm.sched
 #if defined(__SANITIZE_THREAD__)
 #define GATE_LOCKED 1 /* with one locked instruction instead: that sanitizer knows nothing of `membarrier` */

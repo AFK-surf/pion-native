@@ -703,6 +703,7 @@ static int look_judge(listing *l, const look *k) {
   int same = w->seen == now.n.switches;
   w->seen = now.n.switches;
   int sleeps = now.cur == w->f;
+  if (!sleeps && f.as && f.nth == NUMBERS) return entry_end(l, w, w->t ? IS_RUNNING : OUT_RUNNING);
   if (!sleeps && !is_away(w, now.cur, now.runs, &f)) {
     w->hash = 0;
     if (!same) w->held = 0;

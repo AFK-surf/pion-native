@@ -25,6 +25,9 @@ said() { # value, how both lines begin, how many name the variable, how often st
   sed 1d "$f.said"
 }
 said fibers "fibers: PION_AIO_TASKS=fibers" 2 0
+if [ "$(uname -s)" = Linux ]; then
+  PION_AIO_TASKS=fibers PION_AIO_FIBERS_DO=held "$f" || exit 1
+fi
 said threads "threads: PION_AIO_TASKS=threads" 2 0
 said fibres 'threads: PION_AIO_TASKS is "fibres", ' 2 1
 said "" "threads: " 0 0

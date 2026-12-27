@@ -145,6 +145,9 @@ struct fiber {
   fiber *posted;  /* woken by another thread */
   fiber *before, *behind; /* `here`: those that run a task on this thread, once `waited` */
   int32_t res, in_ring; /* in_ring: 1 the kernel tells when it goes on, ONLY_TIME it waits for `lim` alone, IN_SET it is in the list of an `in_set` */
+#ifdef HELD
+  slot *ring_slot; /* socket slot while `in_ring == 1` in io_uring, so `ring_drain_taken` can mark it */
+#endif
   limit lim;
   int8_t roams, moves; /* what it waits for lets it move: 1, only the kernel ends the wait, 2, only another task; it is on its way to another thread */
   int8_t brought; /* it counts in `nnew` */
@@ -173,6 +176,16 @@ typedef struct saved_tasks {
 
 typedef struct { fiber *first, *last; int32_t n; } line;
 #define MARKS 16
+#ifdef __linux__
+typedef struct {
+  aio_context_t ctx;
+  int fd;            /* eventfd for IOCB_FLAG_RESFD; -1 if not open */
+  int32_t armed;     /* 1 if POLL_ADD (ring) or EPOLL_CTL_ADD (set) is installed on `fd` */
+  int32_t inflight;  /* in-flight `io_submit` operations on `ctx` */
+  int32_t room;      /* max concurrent operations on `ctx` */
+  int64_t failed_at; /* when `aio_open` last failed, to back off retries */
+} direct_aio;
+#endif
 struct sched {
   ring r;
   int wake_fd, armed;
@@ -279,6 +292,9 @@ struct sched {
   uint64_t bare;                /* or its number among those that had to do without, and then do so to the end */
 #ifdef __linux__
   epoll_set set;                /* RINGLESS */
+  direct_aio aio;               /* O_DIRECT files via `io_submit` (not tied to any thread) */
+  int32_t ring_ops;             /* fibers waiting in `s->r` (`in_ring == 1`) */
+  int32_t bell_missed, aio_missed; /* deferred from `ring_drain_overflow` inside `fiber_sqe` */
 #endif
   /* Behind all that a switch touches. */
   _Atomic uintptr_t asleep;     /* it waits for the kernel, and from here on up its stack lies still. 0: it does not, see `falls_asleep` */
@@ -394,7 +410,12 @@ static owns g_owns_none = {.at = {{NULL, 0}}}, g_owns_gone = {.at = {{NULL, 0}}}
 #define ONLY_TIME 2
 #define FIRST 2
 #define IN_SET 3
-#define UD_BELL 1 /* 0: nobody asks; else the fiber */
+#define IN_AIO 4
+#define UD_BELL 1 /* 0: nobody asks; 1..UD_LAST: internal; else the fiber */
+#define UD_AIO 2
+#define UD_CANCEL 3
+#define UD_LAST 3
+#define IS_FIBER_UD(u) ((u) > UD_LAST)
 
 #ifdef __aarch64__
 #ifdef __APPLE__
@@ -565,7 +586,7 @@ static inline __attribute__((always_inline)) int is_bound(const sched *s) {
 /* The others could: none of them has to stay here itself, nor has the running one opened a group that does. */
 static int may_part(const sched *s) {
   const fiber *f = s->cur;
-  return f->as && !s->tied && s->nstays == f->counted && !f->inside;
+  return f->as && !s->tied && s->nstays == f->counted && !f->inside && (RINGLESS(s) || s->r.shown != NULL);
 }
 #endif
 /* From here on Pion counts for this one. */
@@ -1277,7 +1298,7 @@ static int32_t fiber_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t dea
 #ifdef __linux__
     const sched *on = atomic_load(&me->on);
     if (!s->shared && (!on->far || (takes_at_once(on, me) && !RINGLESS(on))))
-      n = fiber_op(IORING_OP_RECV, s->fd, (uint64_t)(uintptr_t)p, (uint32_t)len, 0, 0, deadline);
+      n = fiber_op(IORING_OP_RECV, s->fd, (uint64_t)(uintptr_t)p, (uint32_t)len, 0, 0, s, deadline);
     else
 #endif
     { /* the kernel only waits, and it is read when its turn has come */
@@ -1305,7 +1326,7 @@ static int32_t fiber_send(slot *s, task *t, const uint8_t *p, int32_t len, int64
   for (int32_t n = 0, e; *done < len;) {
     me->roams = 1;
     if (!tries_first(me, s))
-      n = fiber_op(IORING_OP_SEND, s->fd, (uint64_t)(uintptr_t)(p + *done), (uint32_t)(len - *done), 0, MSG_NOSIGNAL, deadline);
+      n = fiber_op(IORING_OP_SEND, s->fd, (uint64_t)(uintptr_t)(p + *done), (uint32_t)(len - *done), 0, MSG_NOSIGNAL, s, deadline);
     else {
       n = n == -EAGAIN ? fiber_poll(s->fd, POLLOUT, s, deadline) : turn_away(0);
       if (n >= 0) n = is_closing(s) ? 0 : send_away(s->fd, p + *done, len - *done);
@@ -2458,6 +2479,9 @@ static int32_t sched_enter(int no_ring) {
   sched *s = t_sched;
   if (!s) {
     if (!(s = calloc(1, sizeof *s))) return -ENOMEM;
+#ifdef __linux__
+    s->aio.fd = -1;
+#endif
     int32_t e = ring_begin(s, no_ring);
     if (e < 0) { free(s); return e; }
     if (!idler_new(s)) {
@@ -2519,6 +2543,9 @@ static void sched_exit(void) {
   while (atomic_load(&s->posting)) sched_yield(); /* `fiber_post` */
 #ifndef _WIN32
   alt_drop(s->alt);
+#endif
+#ifdef __linux__
+  aio_close(s);
 #endif
   ring_end(s);
   for (fiber *f = s->spare, *next; f; f = next) { next = f->next; free(f); }

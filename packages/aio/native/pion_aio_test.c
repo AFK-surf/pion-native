@@ -34,8 +34,10 @@
 #include <linux/filter.h>
 #include <linux/io_uring.h>
 #include <linux/seccomp.h>
+#include <sched.h>
 #include <semaphore.h>
 #include <stddef.h>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -4006,8 +4008,12 @@ static void gives(int32_t asked, int32_t mode, const char *why) {
     IS(pion_aio_group_enter(io), 0);
     CHECK(pion_aio_task_start(io, (void *)(uintptr_t)where_run, &at, NULL, 0) > 0);
     pion_aio_group_exit();
-    /* `Fibers` by name runs them right here. Where `Auto` took that, whoever opens the group only waits (`strict`), so far with epoll. */
-    IS(at == this_thread(), mode == PION_AIO_FIBERS && !(asked == PION_AIO_AUTO && strstr(p, "epoll, since")));
+    /* `Fibers` by name runs them right here. Where `Auto` took that, whoever opens the group only waits (`strict`) on Linux. */
+#if defined(__linux__) && defined(FIBERS)
+    IS(at == this_thread(), mode == PION_AIO_FIBERS && asked != PION_AIO_AUTO);
+#else
+    IS(at == this_thread(), mode == PION_AIO_FIBERS);
+#endif
   }
   IS(pion_aio_shutdown(io), 0);
 }
@@ -4051,7 +4057,11 @@ static void test_tasks_said(void) {
   snprintf(why, sizeof why, "PION_AIO_TASKS=threads%s%s", and, no);
   gives(PION_AIO_AUTO, threads, why);
   say_tasks("fibers");
+#if defined(__linux__) && defined(FIBERS)
+  snprintf(why, sizeof why, "PION_AIO_TASKS=fibers; epoll, since %s", *no ? no : "io_uring cannot hand its ring over");
+#else
   snprintf(why, sizeof why, "PION_AIO_TASKS=fibers%s%s%s", and, since, no);
+#endif
   if (!*lacks) gives(PION_AIO_AUTO, PION_AIO_FIBERS, why);
   IS(ftell(out), 0); /* it is as it says */
   for (int i = *lacks ? 0 : 1; i < 2; i++) {
@@ -4267,10 +4277,11 @@ int main(int argc, char **argv) {
   SECTION(PION_AIO_EPOLL, "fallback", RUN(test_fallback(io > 0)));
   if (io > 0) {
 #ifdef FIBERS
+    SECTION(PION_AIO_FIBERS, "held", test_held_ring());
     SECTION(PION_AIO_URING, "channels", test_chan_alone());
     SECTION(PION_AIO_URING, "fibers", ALWAYS(test_fibers()));
-    SECTION(PION_AIO_URING, "2 cores", ALWAYS(test_cores(2)));
-    SECTION(PION_AIO_URING, "4 cores", ALWAYS(test_cores(4)));
+    SECTION(PION_AIO_URING, "2 cores", where_it_is(ALWAYS(test_cores(2))));
+    SECTION(PION_AIO_URING, "4 cores", where_it_is(ALWAYS(test_cores(4))));
     SECTION(PION_AIO_FIBERS, "fibers", test_backend());
     /* Before every `test_kernels`: what is kept goes with the last `Io`, and there two stay for ever (`test_far_broken`,
      * `test_lost_ring`), since the kernel may still write into a batch whose ring broke. */

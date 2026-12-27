@@ -535,14 +535,15 @@ class Listing:
             return
         if not cur:
             if task and integer(data, d.owner):
-                if not integer(data, d.nth):
+                nth = integer(data, d.nth)
+                if nth == d.numbers:
                     # It keeps a thread for itself: `helm_parts` in pion_aio_held.h.
                     self.add(task, "running", self.entry(closure))
                     return
                 # As in look_judge, the saved stack of a task that can move
                 # must be from this thread. It may be running elsewhere.
                 number = integer(self.read(sched + d.number, 4))
-                if not number or integer(data, d.nth) % d.numbers != number:
+                if not number or nth % d.numbers != number:
                     self.add(task, "switching", 0)
                     return
             runs = self.ptr(sched + d.runs)

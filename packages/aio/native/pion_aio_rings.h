@@ -70,7 +70,7 @@ static kept *kept_take(kept **at) {
 static void kept_close(kept **at) {
   kept *x = kept_take(at);
   ring_close(&x->r);
-  close(x->wake_fd);
+  if (x->wake_fd >= 0) close(x->wake_fd);
   free(x);
 }
 static void keeper_in(keeper *k) {
@@ -107,7 +107,35 @@ static void rings_unused(int32_t most) {
   }
 }
 static void rings_look(void) { rings_unused(RINGS_CLOSED); }
+/* What reads and writes `direct` (`aio_open`) is kept too, but for whichever thread wants one next: it belongs to none. It has no descriptor either, so
+ * it stays until the program ends. To end one takes the system 30 to 75 ms whatever was done with it (it waits until no processor can still be at it),
+ * and a plain thread would pay that for each group it opens. The system has 65,536 places in all of them together (`fs.aio-max-nr`), 256 are in one. */
+enum { AIOS_KEPT = 16 };
+static aio_context_t g_aios[AIOS_KEPT]; /* `g_watch_lock` */
+static int32_t g_naios;
+#ifdef PION_AIO_TESTING
+static _Atomic int64_t g_aios_new;
+int64_t pion_aio_test_aios(void);
+int64_t pion_aio_test_aios(void) { return atomic_load(&g_aios_new); }
+#endif
+static aio_context_t aio_kept(void) {
+  pthread_mutex_lock(&g_watch_lock);
+  aio_context_t ctx = g_naios ? g_aios[--g_naios] : 0;
+  pthread_mutex_unlock(&g_watch_lock);
+#ifdef PION_AIO_TESTING
+  if (!ctx) atomic_fetch_add(&g_aios_new, 1);
+#endif
+  return ctx;
+}
+static int aio_keep(aio_context_t ctx) {
+  pthread_mutex_lock(&g_watch_lock);
+  int stays = g_naios < AIOS_KEPT;
+  if (stays) g_aios[g_naios++] = ctx;
+  pthread_mutex_unlock(&g_watch_lock);
+  return stays;
+}
 static void rings_forked(void) {
+  g_naios = 0; /* they are the parent's alone */
   for (keeper *k = g_kept.all, *next; k; k = next) {
     next = k->next;
     while (k->all) kept_close(&k->all);
@@ -121,9 +149,25 @@ static void rings_forked(void) {
     if (!RINGLESS(s)) ring_left(&s->r);
     else if (s->set.fd >= 0) close(s->set.fd); /* else the parent was such a child itself */
     s->set.fd = -1;
+    s->aio.ctx = 0;
+    if (s->aio.fd >= 0) close(s->aio.fd);
+    s->aio.fd = -1;
+    s->aio.armed = s->aio.inflight = s->aio.room = 0;
+    s->aio.failed_at = 0;
     wake_left(s->wake_fd);
     s->wake_fd = -1;
   }
+#ifdef HELD
+  for (helm *h = g_old_rings; h; h = h->old_next) {
+    if (h->old_ring.fd >= 0) {
+      ring_left(&h->old_ring);
+      h->old_ring.fd = -1;
+      h->old_ops = 0;
+    }
+  }
+  g_old_rings = NULL;
+  atomic_store(&g_rings_left, 0);
+#endif
 }
 /* Without it. Whether one more may be opened that is closed at once: that counts too. */
 static int ring_to_try(void) {
@@ -204,16 +248,99 @@ static void ring_keep(ring *r, int wake_fd, int32_t armed) {
     free(x);
   }
   ring_close(r);
-  close(wake_fd);
+  if (wake_fd >= 0) close(wake_fd);
 }
+
+#ifdef HELD
+/* Discard unsubmitted SQEs, drain pre-existing CQEs, cancel all in-flight operations before deferred task_work runs, and drain. */
+static void ring_cancel_all(ring *r, int32_t ops) { /* `ops`: of so many tasks. The kernel does not count one that a worker of it is at */
+  if (r->broken) return;
+  r->tail = r->sent;
+  unsigned pre = ring_ready(r);
+  for (unsigned i = 0; i < pre; i++) ops -= IS_FIBER_UD(r->cqes[(*r->cq_head + i) & r->cq_mask].user_data);
+  if (pre) atomic_store_explicit((_Atomic unsigned *)r->cq_head, *r->cq_head + pre, memory_order_release);
+  struct io_uring_sqe *q = ring_sqe(r);
+  if (q) {
+    q->opcode = IORING_OP_ASYNC_CANCEL;
+    q->cancel_flags = (1U << 0) | (1U << 2); /* IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY */
+    q->user_data = UD_CANCEL;
+    for (int tries = 0; !r->broken && r->tail != r->sent; tries++) {
+      r->broken = ring_enter(r, 0, -1, 0);
+      if (tries > 100) r->broken = -EAGAIN;
+    }
+  }
+  int32_t need = 0, got = 0, saw = 0;
+  while (!r->broken && (!saw || got < need || ops > 0 || ring_ready(r) || !ring_quiet(r))) {
+    unsigned n = ring_ready(r);
+    if (!n) {
+      int wait = !saw || got < need || ops > 0;
+      r->broken = ring_enter(r, wait ? 1 : 0, -1, IORING_ENTER_GETEVENTS);
+      n = ring_ready(r);
+      if (!n && !wait) {
+        /* Canceling a POLL_ADD that raced with task_work can leave IORING_SQ_TASKRUN set with an empty work list;
+         * GETEVENTS(0) then returns 0 with 0 CQEs. All canceled ops are drained, so close this ring instead of keeping it. */
+        if (!ring_quiet(r)) r->broken = -EAGAIN;
+        break;
+      }
+    }
+    for (; n > 0; n--) {
+      struct io_uring_cqe c = r->cqes[*r->cq_head & r->cq_mask];
+      atomic_store_explicit((_Atomic unsigned *)r->cq_head, *r->cq_head + 1, memory_order_release);
+      if (c.user_data == UD_CANCEL) {
+        saw = 1;
+        if (c.res > 0) need = c.res;
+      } else if (c.user_data != 0) {
+        got++;
+        ops -= IS_FIBER_UD(c.user_data);
+      }
+    }
+  }
+}
+#ifdef PION_AIO_TESTING
+static _Atomic int32_t g_no_ring_relief;
+void pion_aio_test_no_ring_relief(int32_t yes);
+void pion_aio_test_no_ring_relief(int32_t yes) { atomic_store(&g_no_ring_relief, yes); }
+#define NO_RING_RELIEF() atomic_load(&g_no_ring_relief)
+#else
+#define NO_RING_RELIEF() 0
+#endif
+/* A clean `OF_TASKS` ring with DEFER_TASKRUN for a relief thread, with no wake_fd armed in it. */
+static int32_t ring_for_relief(ring *out) {
+  memset(out, 0, sizeof *out);
+  out->fd = -1;
+  if (NO_RING_RELIEF()) return -EMFILE;
+  kept *x = ring_take(OF_TASKS, ROOM(256), ROOM(8192));
+  if (x) {
+    if (x->armed) ring_cancel_all(&x->r, 0);
+    if (x->wake_fd >= 0) close(x->wake_fd);
+    if (!x->r.broken && x->r.shown) {
+      *out = x->r;
+      free(x);
+      return 0;
+    }
+    ring_close(&x->r);
+    free(x);
+  }
+  int32_t e = ring_open(out, ROOM(256), ROOM(8192), OF_TASKS);
+  if (e < 0) return e;
+  if (!out->shown) { ring_close(out); return -ENOSYS; }
+  return 0;
+}
+#endif
 
 /* What a thread with tasks of its own waits in. An epoll set, if there is no ring, is not kept: the kernel frees it at once. */
 static int32_t ring_begin(sched *s, int no_ring) {
   kept *x = no_ring ? NULL : ring_take(OF_TASKS, ROOM(256), ROOM(8192));
   if (x) {
+    int wake = x->wake_fd >= 0 ? x->wake_fd : wake_new();
+    if (wake < 0) {
+      ring_keep(&x->r, -1, 0);
+      free(x);
+      return wake;
+    }
     s->r = x->r;
-    s->wake_fd = x->wake_fd;
-    s->armed = x->armed;
+    s->wake_fd = wake;
+    s->armed = x->wake_fd >= 0 ? x->armed : 0;
     free(x);
     return 0;
   }

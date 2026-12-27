@@ -392,7 +392,7 @@ aio_fibers_boxed() { # program
   tar c -T /dev/null | docker import - pion-empty &&
     docker run --rm --network none -e PION_AIO_REQUIRE_EPOLL=1 "$@" pion-empty /fibers &&
     docker run --rm --network none -e PION_AIO_TASKS=fibers -e PION_AIO_FIBERS_DO=auto "$@" pion-empty /fibers &&
-    docker run --rm --network none -e PION_AIO_TASKS=fibers -e PION_AIO_FIBERS_DO=held "$@" pion-empty /fibers
+    docker run --rm --network none -e PION_AIO_REQUIRE_EPOLL=1 -e PION_AIO_TASKS=fibers -e PION_AIO_FIBERS_DO=held "$@" pion-empty /fibers
 }
 
 # And with its C compiled by GCC 11, as on Ubuntu 22.04. It keeps things in other registers than those behind it, and in one

@@ -430,14 +430,19 @@ static uint64_t fp_now(void) {
   return (uint64_t)x87 << 32 | (sse & ~0x3fu); /* without what has happened, which a call may change */
 #endif
 }
-static void fp_set(uint64_t v) {
+/* Always inline, as `fp_of` is: else GCC makes calls of them, and each switch pays for that, also where nothing has to be set. */
+static inline __attribute__((always_inline)) void fp_set(uint64_t v) {
 #ifdef __aarch64__
   __asm__ volatile("msr fpcr, %0" : : "r"(v));
 #else
   uint32_t sse;
   __asm__ volatile("stmxcsr %0" : "=m"(sse));
   sse = ((uint32_t)v & ~0x3fu) | (sse & 0x3fu); /* keep the exception flags */
-  uint16_t x87 = (uint16_t)(v >> 32);
+  uint16_t x87 = (uint16_t)(v >> 32), had;
+  __asm__ volatile("fnstsw %0" : "=m"(had));
+  /* The x87 traps for a flag that is already there, too, at the next instruction once the controls ask for it: whoever goes on
+   * here would die of what another one did. Not `fnclex`, which would also drop a trap that is still due to that one. */
+  if (had & ~x87 & 0x3f) __asm__ volatile("fclex");
   __asm__ volatile("ldmxcsr %0\n\tfldcw %1" : : "m"(sse), "m"(x87));
 #endif
 }
@@ -511,7 +516,7 @@ static uint32_t tid_new(void);
 /* From here on Pion counts for this one. */
 static void counts_of(sched *s, const fiber *to) { if (to->as != s->as) pion_rc_set_tid(s->as = to->as); }
 /* The idler has no controls of its own. Usually comparing the two saved words is enough. */
-static void fp_of(sched *s, const fiber *to) { if (to->fp != s->fp && to != &s->idler) fp_set(s->fp = to->fp); }
+static inline __attribute__((always_inline)) void fp_of(sched *s, const fiber *to) { if (to->fp != s->fp && to != &s->idler) fp_set(s->fp = to->fp); }
 static void stack_lend(fiber *f, stack *k) {
   f->stack = k;
 #ifdef _WIN32 /* it may take over from the one before without a switch */

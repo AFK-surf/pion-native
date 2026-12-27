@@ -314,14 +314,28 @@ export class Reader {
     return { answer, nearest: [ff.known(0), ff.known(1)], decodedUs: ff.known(2), place: ff.known(3) };
   }
 
+  /** The presentation times already in the file's index, in order, or null if only the packets can tell. */
+  pictureTimes(index) {
+    const { ff } = this;
+    const n = ff.check(ff.core._pion_ffmpeg_web_reader_times(this.handle, index, ff.cells));
+    return n ? new Float64Array(ff.take(ff.cells, n * 8).buffer).sort() : null;
+  }
+
   /**
    * When the last picture of video stream `index` before `atUs` is shown, and the first one from then on (null: there is none):
    * `{ before, after }`, or null where that cannot be told from what lies near. The first of all is the first key picture: nobody can make
    * those that a film has before it.
    */
-  nextTo(index, atUs) {
+  nextTo(index, atUs, cursor = null) {
     const { ff } = this;
-    const isKnown = ff.check(ff.core._pion_ffmpeg_web_reader_next_to(this.handle, index, BigInt(Math.round(atUs)), ff.cells), [this.file]) === 1;
+    const at = (ff.cells >> 3) + 3;
+    const n = cursor?.latest?.length ?? -1;
+    if (cursor) {
+      if (n > 0) ff.core.HEAP64.set(cursor.latest, at);
+      cursor.latest = null; // seek again on failure
+    }
+    const isKnown = ff.check(ff.core._pion_ffmpeg_web_reader_next_to(this.handle, index, BigInt(Math.round(atUs)), n, ff.cells), [this.file]) === 1;
+    if (cursor && isKnown && ff.cell(2)) cursor.latest = ff.core.HEAP64.slice(at, at + ff.cell(2));
     return isKnown ? { before: ff.known(0), after: ff.known(1) } : null;
   }
 
@@ -449,6 +463,11 @@ class Job {
   after(us) {
     const nextUs = Number(this.ff.core._pion_ffmpeg_web_job_after(this.handle, BigInt(Math.round(us))));
     return nextUs > Number.MAX_SAFE_INTEGER ? Infinity : nextUs;
+  }
+
+  /** Narrow the picture limits of a part that has yet to be entered. */
+  cut(index, { fromUs, untilUs }) {
+    this.check(this.ff.core._pion_ffmpeg_web_job_cut(this.handle, index, BigInt(fromUs), BigInt(untilUs)));
   }
 
   /** Whether `pull` comes before any other picture: those that wait for it are as large as the file has them. */

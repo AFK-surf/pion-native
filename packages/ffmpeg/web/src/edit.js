@@ -544,6 +544,7 @@ export function shownAt(edit, size, atUs) {
 /** The last moment of the edited video that is rounded to frame `number`. */
 const lastOf = (size, number) => Math.ceil(((number + 0.5) * 1e6 * size.fpsDen) / size.fpsNum) - 1 - LATER_US;
 
+export const REAL_RATE = 240; // and what is above that says nothing: FFmpeg makes 1000 of pictures that come at uneven times
 export const CUT_NEAR_US = 1000; // a cut is meant for a picture that is this near, as in native/pion_ffmpeg_web.c
 
 /**
@@ -555,6 +556,83 @@ export const CUT_NEAR_US = 1000; // a cut is meant for a picture that is this ne
 function picturesOf({ startUs, endUs, fromUs, untilUs }) {
   const nearUs = Math.min(CUT_NEAR_US, Math.floor((endUs - startUs) / 2));
   return { fromUs: fromUs ?? startUs + nearUs, untilUs: untilUs ?? endUs - nearUs };
+}
+
+const goesOn = (a, b) => a && b && a.file === b.file && a.endUs === b.startUs;
+
+/**
+ * Where a cut falls inside a picture, leave the smaller piece out if it is shorter than half a frame.
+ * Use the picture's own times: a phone may take several within half a frame. Nothing was cut out at
+ * the ends of the file or between two parts that go on in it. For a single frame only a cut near it matters.
+ */
+function atCuts(part, before, after, infoOf, nextTo, us) {
+  const { streams, video, durationUs } = infoOf(part);
+  if (video === null) return part;
+  const { startUs, endUs } = part;
+  const { fpsNum, fpsDen } = streams[video];
+  const fps = fpsDen > 0 ? fpsNum / fpsDen : 0;
+  const half = Math.min(50_000, 5e5 / (fps >= 5 && fps <= REAL_RATE ? fps : 30), (endUs - startUs) / 2);
+  const bounds = picturesOf(part);
+  const close = (cut) => half > CUT_NEAR_US && (us === undefined || Math.abs(us - cut) <= half);
+  if (startUs > 0 && !goesOn(before, part) && close(startUs)) {
+    const near = nextTo(part, startUs, half);
+    if (near?.before != null && near.after !== null) {
+      const right = near.after - startUs;
+      if (right < half && right < startUs - near.before) bounds.fromUs = Math.max(bounds.fromUs, near.after);
+    }
+  }
+  if (endUs < durationUs && !goesOn(part, after) && close(endUs)) {
+    const near = nextTo(part, endUs, half);
+    if (near?.before != null && near.after !== null) {
+      const left = endUs - near.before;
+      if (left < half && left < near.after - endUs) bounds.untilUs = Math.min(bounds.untilUs, near.before);
+    }
+  }
+  return { ...part, ...bounds };
+}
+
+/** Playback needs just the part it starts in. Look up others as the decoder or a transition gets to them. */
+export function picturesAsNeeded(edit, infoOf, nextTo) {
+  const index = new Map(edit.parts.map((part, i) => [part, i]));
+  const known = new Map();
+  return (part) => {
+    if (!known.has(part)) {
+      const i = index.get(part);
+      // An overlay stands alone, even if it begins where a part ends.
+      const before = i === undefined ? null : edit.parts[i - 1];
+      const after = i === undefined ? null : edit.parts[i + 1];
+      known.set(part, atCuts(part, before, after, infoOf, nextTo));
+    }
+    return known.get(part);
+  };
+}
+
+/** Which pictures of each part a job may show. Ask for the cuts of each file together, so it opens only once. */
+export async function withPictures(edit, infoOf, nextTo, rest) {
+  const parts = edit.parts.slice();
+  const over = edit.over && edit.over.slice();
+  const byFile = new Map();
+  for (const list of [parts, over ?? []]) {
+    for (const [i, { file }] of list.entries()) {
+      if (!byFile.has(file)) byFile.set(file, []);
+      byFile.get(file).push([list, i]);
+    }
+  }
+  for (const group of byFile.values()) {
+    for (const [list, i] of group) {
+      const beside = list === parts ? edit.parts : []; // a picture on top stands alone
+      list[i] = atCuts(list[i], beside[i - 1], beside[i + 1], infoOf, nextTo);
+      if (rest) await rest();
+    }
+  }
+  return { ...edit, parts, over };
+}
+
+/** The same for just one picture, including one beside what is played or lying on it. */
+export function atCut(edit, { part, us }, infoOf, nextTo) {
+  const i = edit.parts.indexOf(part); // -1 for a picture lying on the others, which stands alone
+  const { fromUs, untilUs } = atCuts(part, edit.parts[i - 1], i < 0 ? null : edit.parts[i + 1], infoOf, nextTo, us);
+  return fromUs === undefined ? us : Math.min(untilUs - 1, Math.max(fromUs, us));
 }
 
 /** Which moment of its file `part`, which begins at `atUs`, shows in frame `number`: the last that is rounded to that once it has its speed. */
@@ -617,7 +695,7 @@ function staysOf(edit, size, { index, first, end, kind }) {
   if (kind === 'black' || kind === 'white') return [];
   const at = eachPart(edit, (part, fromUs) => ({ part, fromUs }));
   const cut = (first + end) / 2;
-  const stays = (from, until, { part, fromUs }, number) => ({ first: from, end: until, part, us: shownIn(part, fromUs, size, number) });
+  const stays = (from, until, { part, fromUs }, number) => ({ first: from, end: until, part, at: (own) => shownIn(own, fromUs, size, number) });
   return [stays(first, cut, at[index], cut), stays(cut, end, at[index - 1], cut - 1)];
 }
 
@@ -628,12 +706,13 @@ export const besideEdit = (edit) => ({ ...edit, parts: edit.parts.map((part) => 
  * What the transitions need beside what is played there: `{ first, end, part }` of each stretch of frames from `fromNumber` on, with a part
  * that is as long and ends behind its first picture, which therefore stays.
  */
-export function besideOf(edit, size, fromNumber = 0) {
-  return entersOf(edit, size).flatMap((enter) => staysOf(edit, size, enter)).flatMap(({ first, end, part, us }) => {
+export function besideOf(edit, size, fromNumber = 0, pictures = null) {
+  return entersOf(edit, size).flatMap((enter) => staysOf(edit, size, enter)).flatMap(({ first, end, part, at }) => {
     const begin = Math.max(first, fromNumber);
     if (begin >= end) return [];
-    const endUs = us + frameStartUs(size, end) - frameStartUs(size, begin);
-    return [{ first: begin, end, part: { ...part, startUs: us, endUs, fromUs: us, untilUs: us + 1, speed: 1 } }];
+    const held = (us) => ({ ...part, startUs: us, endUs: us + frameStartUs(size, end) - frameStartUs(size, begin), fromUs: us, untilUs: us + 1, speed: 1 });
+    if (pictures) return [{ first: begin, end, part, resolve: () => held(at(pictures(part))) }];
+    return [{ first: begin, end, part: held(at(part)) }];
   });
 }
 
@@ -645,7 +724,7 @@ export function besideAt(edit, size, number) {
   const enter = entersOf(edit, size).find(({ first, end }) => number >= first && number < end);
   if (enter === undefined) return null;
   const one = staysOf(edit, size, enter).find(({ end }) => number < end);
-  return { enter, shown: one === undefined ? null : { number, part: one.part, us: one.us } };
+  return { enter, shown: one === undefined ? null : { number, part: one.part, us: one.at(one.part) } };
 }
 
 /** The pixels of a result of `size` that `box` of a picture in the picture covers, `{ left, top, width, height }`, all even. */
@@ -716,7 +795,7 @@ function overHow(over, size, way) {
  * of each, with a part that is as long, and the edit and the size that make its pictures. `how(number)` they lie on a frame:
  * `{ box, radius, opacity }`, in pixels, and for one on its way `place`, the part of `box` that it has there (see `placedAt`).
  */
-export function oversOf(edit, size, fromNumber = 0) {
+export function oversOf(edit, size, fromNumber = 0, pictures = null) {
   if (edit.over === null) return [];
   const last = framesUntil(size, lengthUs(edit));
   return edit.over.flatMap((over) => {
@@ -728,9 +807,11 @@ export function oversOf(edit, size, fromNumber = 0) {
     const own = overEdit(edit, over, box, way);
     const [startUs, endUs] = [first, end].map((number) => Math.round(over.startUs + (frameStartUs(size, number) - over.atUs) * over.speed));
     // Rounded to frames, it may begin a little earlier or end later: there the first and the last picture stay.
-    const { fromUs, untilUs } = picturesOf(over);
-    const part = { ...own.parts[0], startUs, endUs: Math.max(startUs + 1, endUs), fromUs: Math.max(startUs, fromUs), untilUs: Math.min(untilUs, endUs) };
-    return [{ first, end, over, part, edit: own, size: { ...size, width: box.width, height: box.height }, how: overHow(over, size, way) }];
+    const placed = ({ fromUs, untilUs }) => ({
+      ...own.parts[0], startUs, endUs: Math.max(startUs + 1, endUs), fromUs: Math.max(startUs, fromUs), untilUs: Math.min(untilUs, endUs),
+    });
+    const here = pictures ? { part: over, resolve: () => placed(picturesOf(pictures(over))) } : { part: placed(picturesOf(over)) };
+    return [{ first, end, over, ...here, edit: own, size: { ...size, width: box.width, height: box.height }, how: overHow(over, size, way) }];
   });
 }
 

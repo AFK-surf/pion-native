@@ -231,14 +231,14 @@ export class Engine {
    */
   async open(blob, { signal } = {}) {
     if (this.closed) throw closed('engine');
-    const { info, decodable, config } = await this.screen.call('open', { blob, prefer: this.prefer, compact: this.compact }, { signal });
+    const { info, decodable, config, times } = await this.screen.call('open', { blob, prefer: this.prefer, compact: this.compact }, { signal });
     if (this.closed) throw closed('engine');
     if (!this.compact) {
       const draws = info.video === null ? null : { stream: info.streams[info.video], prefer: this.prefer };
       this.player.call('load', { draws, compact: this.compact }).catch(() => {}); // so that the first play starts at once; an error shows then
       if (this.prefer.encode !== 'ffmpeg') this.exporter.call('warmSound', { prefer: this.prefer, compact: this.compact }).catch(() => {});
     }
-    return new Media(this, ++this.last, blob, info, decodable, config);
+    return new Media(this, ++this.last, blob, info, decodable, config, times);
   }
 
   /**
@@ -285,8 +285,8 @@ function formatOf(options) {
 }
 
 class Media {
-  constructor(engine, id, blob, info, decodable, config) {
-    Object.assign(this, { engine, blob, info, config });
+  constructor(engine, id, blob, info, decodable, config, times) {
+    Object.assign(this, { engine, blob, info, config, times });
     this.id = id;
     this.closing = null;
     this._loudness = undefined;
@@ -322,8 +322,8 @@ class Media {
   }
 
   get file() {
-    const { id, blob, info, config } = this;
-    return { media: id, blob, info, config, sound: this.audio?.decodable ?? false, prefer: this.engine.prefer };
+    const { id, blob, info, config, times } = this;
+    return { media: id, blob, info, config, times, sound: this.audio?.decodable ?? false, prefer: this.engine.prefer };
   }
 
   fileFor(all) {

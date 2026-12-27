@@ -146,7 +146,7 @@ playback = media.play(shorter, { takesOver: playback, ...how, onPicture });
 
 | 字段 | 取值 |
 | --- | --- |
-| `parts` | `[{ startUs, endUs, speed, keepPitch }]`，按播放顺序排列，`speed` 从 1/16 到 16；`keepPitch: false` 时音调随速度变化。同一段可以出现多次。开始时间离剪口不到 1 毫秒的画面，当作正好从剪口开始，因为不少文件的时间只记到整毫秒 |
+| `parts` | `[{ startUs, endUs, speed, keepPitch }]`，按播放顺序排列，`speed` 从 1/16 到 16；`keepPitch: false` 时音调随速度变化。同一段可以出现多次。剪口落在一张画面中间时，占得少的那边如果不到半格，就不显示这张画面。这样，手机拍早或拍晚几毫秒的画面，剪掉以后再换帧率或放慢，也不会闪出来。剪在画面正中间附近时，和 0.3.3 可能差一张。两段在同一个文件里接着播时，每张画面照原来的时间显示 |
 | `rotate`、`flip` | 顺时针转几个 90 度；然后 `true` 表示左右翻转 |
 | `aspect` | 结果的宽 / 高，0.1 到 10；`null` 就是旋转后画面的比例。结果的尺寸只由它和 `rotate` 决定 |
 | `zoom`、`center` | 1 到 8；`{ x, y }`，是旋转翻转后画面里的位置，0 到 1，为了不超出边缘会自动移动 |

@@ -142,8 +142,8 @@ export class Sides {
     this.enters = entersOf(edit, size).filter(({ end }) => end > fromNumber);
     const beside = besideEdit(edit);
     this.whole = beside; // which has the fades of the whole alone
-    this.stretches = besideOf(edit, size, fromNumber).map((stretch) => ({ ...stretch, edit: beside, size }));
-    this.overs = oversOf(edit, size, fromNumber);
+    this.stretches = besideOf(edit, size, fromNumber, played?.cuts).map((stretch) => ({ ...stretch, edit: beside, size }));
+    this.overs = oversOf(edit, size, fromNumber, played?.cuts);
     this.number = this.nextFrom(fromNumber); // the frame that is joined next
     this.joiner = played?.card ? new Joiner(size, canvasSpace(stream, joined)) : null;
   }
@@ -175,6 +175,7 @@ export class Sides {
         const { ff, inputs, joined, signal, bell, played } = this;
         const { card = null, scaler, giveWay = null } = played ?? {};
         const keep = played !== null && card === null ? (job) => (stretch.how ? this.job.keepAbove(job) : this.job.keep(job)) : null;
+        if (stretch.resolve) stretch.part = stretch.resolve();
         side = new Side(ff, stretch, { input: inputs[index], index, joined, scaler, signal, bell, card, giveWay, keep });
         this.open.set(stretch, side);
       }

@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { before, test } from 'node:test';
 import { brotliDecompressSync, gunzipSync } from 'node:zlib';
-import { audioFilters, complete, jobParts, SOUND_RATE, videoFilters } from '../src/edit.js';
+import { audioFilters, complete, jobParts, SOUND_RATE, videoFilters, withPictures } from '../src/edit.js';
 import { STEP } from '../src/ffmpeg.js';
 import { engineInNode, Film } from './node.mjs';
 
@@ -238,6 +238,108 @@ test('behind on pictures, FFmpeg decodes none that is over where the edit ends',
     const all = decoded.reduce((sum, n) => sum + n);
     assert.ok(all >= least && doneUs <= endS * S, `${decoded} decoded, done at ${doneUs / S} s of ${endS}`);
   }
+});
+
+test('the MP4 index gives the times of pictures in display order, including B frames', () => {
+  const reader = ff.openReader(blob, { video: false, audio: false });
+  try {
+    const times = reader.pictureTimes(0);
+    assert.deepEqual(times, Float64Array.from({ length: 150 }, (_, i) => i * 40_000));
+    for (const cut of [2_985_000, 4_015_000]) {
+      const i = times.findIndex((us) => us >= cut);
+      assert.deepEqual(reader.nextTo(0, cut), { before: times[i - 1], after: times[i] });
+    }
+  } finally {
+    reader.close();
+  }
+});
+
+test('looking up cuts in one reader keeps the B pictures read past a cut, and can go back or jump ahead', () => {
+  const reader = ff.openReader(blob, { video: false, audio: false });
+  const cursor = { latest: [] };
+  try {
+    const cuts = [0, 1, 40_000, 40_001, 2_985_000];
+    for (let cut = 3 * S; cut <= 4 * S; cut += 13_000) cuts.push(cut);
+    cuts.push(3_999_999, 4_000_000, 4_000_001, 3_960_000, 120_000, 5_930_000, 6 * S, 6 * S + 1, 1);
+    for (const cut of cuts) {
+      const next = Math.ceil(cut / 40_000) * 40_000;
+      const before = cut === 0 ? null : Math.min(next, 6 * S) - 40_000;
+      assert.deepEqual(reader.nextTo(0, cut, cursor), { before, after: next < 6 * S ? next : null }, String(cut));
+      assert.ok(cursor.latest?.length > 0 && cursor.latest.length <= 17);
+    }
+  } finally {
+    reader.close();
+  }
+});
+
+test('at a change of parts the decoder can already look ahead to a third', () => {
+  const what = complete({ parts: [edit.parts[0], edit.parts[0], { startUs: 2_985_000, endUs: 4_015_000 }] }, 6 * S);
+  const job = open(false, blob, what);
+  const bounds = { fromUs: 3 * S, untilUs: 4 * S };
+  try {
+    for (;;) {
+      const step = job.step();
+      while (job.pull());
+      assert.notEqual(step, STEP.DONE);
+      if (step === STEP.PART) break;
+    }
+    assert.throws(() => job.cut(3, bounds));
+    job.cut(2, bounds);
+    assert.throws(() => job.cut(2, { ...bounds, untilUs: 4_001_000 }));
+  } finally {
+    job.close();
+  }
+});
+
+test('narrowing a cut on the way to the next part keeps out both neighbours at quarter speed', () => {
+  // Leave 15 ms of magenta at the start and 15 ms of blue at the end of the green part.
+  const what = complete({ parts: [edit.parts[0], { startUs: 2_985_000, endUs: 4_015_000, speed: 0.25 }] }, 6 * S);
+  const job = open(false, blob, what);
+  const bounds = { fromUs: 3 * S, untilUs: 4 * S };
+  let cuts = 0;
+  const colours = [];
+  try {
+    assert.throws(() => job.cut(0, bounds));
+    assert.throws(() => job.cut(1, { ...bounds, untilUs: 5 * S }));
+    for (let step; step !== STEP.DONE; ) {
+      step = job.step();
+      if (step === STEP.PART) {
+        job.cut(1, bounds);
+        cuts++;
+      }
+      for (let frame; (frame = job.pull()); ) {
+        colours.push(frame.planes.slice(1).map(({ offset, stride }) => ff.heap[offset + 9 * stride + 16] > 128));
+      }
+    }
+  } finally {
+    job.close();
+  }
+  assert.equal(cuts, 1);
+  assert.equal(colours.length, FIRST + 103);
+  assert.deepEqual(colours.slice(0, FIRST), Array(FIRST).fill([true, false]));
+  assert.deepEqual(colours.slice(FIRST), Array(103).fill([false, false]));
+});
+
+test('starting in the last few milliseconds of a slowed part holds its last picture', async () => {
+  // The first blue picture starts at 4 s. The cut leaves 15 ms of it, so the part ends on green.
+  const what = await withPictures(complete({ parts: [{ startUs: 3 * S, endUs: 4_015_000, speed: 0.25 }] }, 6 * S),
+    () => ({ video: 0, streams: [size], durationUs: 6 * S }), (_, us) => ({ before: us === 3 * S ? us : 4 * S, after: us === 3 * S ? us + 40_000 : 4_040_000 }));
+  const parts = jobParts(null, what, size, { fromUs: 4_020_000 });
+  assert.deepEqual([parts[0].startUs, parts[0].untilUs], [4_005_000, 4 * S]);
+  const job = ff.openJob([{ blob, decodeOutside: false, sound: false }], null, {
+    ...size, parts, video: true, audio: false, encodeOutside: true, videoBitRate: 0, audioBitRate: 0,
+    videoFilters: videoFilters(what, size), audioFilters: '',
+  });
+  const colours = [];
+  for (let step; step !== STEP.DONE; ) {
+    job.hurry(null, { lostUs: 0, nearUs: 500_000, costUs: 70_000 });
+    step = job.step();
+    for (let frame; (frame = job.pull()); ) {
+      colours.push(frame.planes.slice(1).map(({ offset, stride }) => ff.heap[offset + 9 * stride + 16] > 128));
+    }
+  }
+  job.close();
+  assert.deepEqual(colours, [[false, false]]);
 });
 
 test('FFmpeg skips a part whose first picture would arrive after it ends', () => {

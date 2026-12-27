@@ -2545,6 +2545,8 @@ test('of a film that breaks off, what is there is the film, if an index tells', 
   const at = (name) => join(dir, name);
   await browserFile();
   await ffmpeg('-i', at('h264.mp4'), '-c', 'copy', '-movflags', '+faststart', at('front.mp4'));
+  const { stdout: packets } = await run('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=pts_time,pos,size', '-of', 'csv=p=0', at('front.mp4')]);
+  const video = packets.trim().split('\n').map((line) => line.split(',').map(Number));
   for (const share of [0.1, 0.6, 0.99]) {
     const name = await cutTo('front.mp4', share);
     // The packets that are whole, by ffprobe: the film ends with the first one of either stream that is not.
@@ -2554,9 +2556,11 @@ test('of a film that breaks off, what is there is the film, if an index tells', 
     const ends = Math.min(...gone);
     assert.ok(ends < 5.99, `${ends}`);
     const media = await page.run(async (name) => {
-      const { missing, durationUs } = await load(name);
-      return { missing, durationUs };
+      const { missing, durationUs, times } = await load(name);
+      return { missing, durationUs, pictures: times && [...new Float64Array(await times.arrayBuffer())] };
     }, name);
+    const whole = video.filter(([, bytes, pos]) => pos + bytes <= size);
+    assert.deepEqual(media.pictures, whole.map(([pts]) => Math.round(pts * S)).sort((a, b) => a - b));
     assert.ok(Math.abs(media.durationUs / S - ends) < 0.001 && media.missing.fromUs === media.durationUs, `${share}: ${JSON.stringify(media)}, not ${ends}`);
     assert.ok(Math.abs(media.missing.lengthUs - 6 * S) < 0.05 * S);
     if (ends < 0.1) continue;

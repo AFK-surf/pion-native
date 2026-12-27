@@ -254,6 +254,22 @@ test('the MP4 index gives the times of pictures in display order, including B fr
   }
 });
 
+test('an MP4 that breaks off keeps the index of just the whole pictures', () => {
+  // The last four packets in this file start at 5.92, 5.84, 5.88 and 5.96 s, in that order.
+  // At 5426 bytes the first is whole but the two B pictures before it on screen are missing.
+  for (const [bytes, count, lastUs] of [[5425, 146, 5_800_000], [5426, 147, 5_920_000], [blob.size - 1, 149, 5_920_000]]) {
+    const reader = ff.openReader(blob.slice(0, bytes), { video: false, audio: false });
+    try {
+      const times = reader.pictureTimes(0);
+      assert.equal(times.length, count);
+      assert.equal(times.at(-1), lastUs);
+      assert.deepEqual(reader.nextTo(0, 2_985_000), { before: 2_960_000, after: 3_000_000 });
+    } finally {
+      reader.close();
+    }
+  }
+});
+
 test('looking up cuts in one reader keeps the B pictures read past a cut, and can go back or jump ahead', () => {
   const reader = ff.openReader(blob, { video: false, audio: false });
   const cursor = { latest: [] };

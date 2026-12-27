@@ -427,6 +427,33 @@ static void test_sound_joined(void) {
     while (film.is[0][joint].at > film.is[0][joint - 1].at) {
         joint++;
     }
+    // One read can skip a whole recording. The threshold set on the first must expire
+    // before the first picture of the second, even when no picture has been returned yet.
+    {
+        int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, [PION_FFMPEG_RCFG_THREADS] = 1};
+        int64_t len = 0, info[9], got;
+        uint8_t *data = slurp(path, &len), *out = NULL;
+        server_t v;
+        pthread_t t;
+        server(data, len, 65536, 60000, &t, &v);
+        int64_t h = pion_ffmpeg_reader_open_feed(v.feed, cfg);
+        CHECK(h > 0);
+        EQ(pion_ffmpeg_reader_skip_video(h, 20000000), 0);
+        int i = joint;
+        while ((got = pion_ffmpeg_reader_next(h, &out, info)) > 0) {
+            CHECK(i < film.n[0]);
+            EQ(info[1], film.is[0][i].at);
+            i++;
+            pion_ffmpeg_free(out);
+        }
+        EQ(got, 0);
+        EQ(i, film.n[0]);
+        EQ(pion_ffmpeg_reader_take_skipped_video(h), joint);
+        EQ(pion_ffmpeg_reader_close(h), 0);
+        pthread_join(t, NULL);
+        EQ(pion_ffmpeg_feed_close(v.feed), 0);
+        free(data);
+    }
     for (int wait = 0; wait < 2; wait++) {
         listener_t l = listener(reader(path, 1, 1), &film);
         hear_film(&l, wait);

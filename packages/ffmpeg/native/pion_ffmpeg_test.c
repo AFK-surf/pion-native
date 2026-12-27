@@ -10298,7 +10298,7 @@ static const test_t TESTS[] = {
     {test_sound_alone, "sound alone", ONE_THREAD},
     {test_sound_places, "sound places", ONE_THREAD},
     {test_sound_silence, "sound with gaps", ONE_THREAD},
-    {test_sound_joined, "sound joined", ONE_THREAD},
+    {test_sound_joined, "sound joined", MAY_WAIT},
     {test_sound_feed, "sound of a feed", MAY_WAIT},
     {test_sound_device, "sound and devices", ONE_THREAD},
     {test_sound_damage, "sound damaged", ONE_THREAD},

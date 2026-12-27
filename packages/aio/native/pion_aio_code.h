@@ -199,28 +199,40 @@ static uint32_t goes_to(const program *g, const tube *t, uint32_t at) {
   (void)g, (void)t;
   return at;
 }
-/* Where the call of the task itself in `fiber_once` returns to. On macOS looking up the thread's own
- * `t_sched` is another indirect call before that one. */
+#if defined(__aarch64__) || defined(PION_AIO_TESTING)
+/* On arm64, getting t_sched can itself take a call through a pointer (a TLS descriptor), or the linker can
+ * do away with that call. Take the last BLR before fiber_once returns or jumps to fiber_done. */
+static uint32_t last_blr(const program *g, uint32_t at, uint32_t end) {
+  int32_t next = keys_find(g->starts, g->n, at) + 1;
+  if (next < g->n && g->starts[next] >> 32 < end) end = (uint32_t)(g->starts[next] >> 32);
+  uint32_t behind = 0;
+  for (; at < end && end - at >= 4; at += 4) {
+    uint32_t i = (uint32_t)int_at((const uint8_t *)g->text + at);
+    if ((i & 0xfffffc1f) == 0xd63f0000) behind = at + 4;
+    if ((i & 0xfc000000) == 0x14000000 || (i & 0xfffffc1f) == 0xd65f0000 || (i & 0xfffffc1f) == 0xd61f0000) break; /* b, ret, br */
+  }
+  return behind;
+}
+#endif
+/* Where the call of the task itself in fiber_once returns to. */
 static uint32_t behind_pointer(const program *g, uintptr_t f) {
-  uint32_t at = code_at(g, f), n;
+  uint32_t at = code_at(g, f);
   if (!at) return 0;
   uint32_t size = (uint32_t)(g->end - g->text);
   uint32_t end = size - at < 4096 ? size : at + 4096;
+#ifdef __aarch64__
+  return last_blr(g, at, end);
+#else
 #ifdef __APPLE__
-  int skip = 1;
+  int skip = 1; /* t_sched */
 #else
   int skip = 0;
 #endif
-#ifdef __aarch64__
-  for (n = 4; at < end && end - at >= 4; at += n) {
-    if (((uint32_t)int_at((const uint8_t *)g->text + at) & 0xfffffc1f) != 0xd63f0000) continue;
-#else
-  for (; at < end && end - at >= INSN_MOST && (n = insn_at((const uint8_t *)g->text + at).size); at += n) {
-    if (!calls_pointer((const uint8_t *)g->text + at)) continue;
-#endif
-    if (!skip--) return at + n;
+  for (uint32_t n; at < end && end - at >= INSN_MOST && (n = insn_at((const uint8_t *)g->text + at).size); at += n) {
+    if (calls_pointer((const uint8_t *)g->text + at) && !skip--) return at + n;
   }
   return 0;
+#endif
 }
 
 #if READS_CODE

@@ -140,7 +140,7 @@ static int32_t say_filters(int64_t h, const char *spec, const char *filters) {
     return pion_ffmpeg_remux_bsf(h, text, a + b, 1);
 }
 
-#if !WITH_TSAN || defined(__APPLE__)
+#if !WITH_TSAN || (defined(__APPLE__) && defined(PION_FFMPEG_TESTING))
 static int32_t copy_with(const char *from, const char *to, int which, const char *spec, const char *filters) {
     unlink(to);
     int64_t h = remuxer(to, which), actual = 0;
@@ -150,6 +150,11 @@ static int32_t copy_with(const char *from, const char *to, int which, const char
     EQ(pion_ffmpeg_remux_close(h), 0);
     return rc;
 }
+#endif
+
+#if defined(PION_FFMPEG_TESTING) && (!WITH_TSAN || defined(__APPLE__))
+// FFmpeg before 8.1 forgets what the container says of colours where HEVC's stream says nothing.
+static int keeps_label(int hevc) { return !hevc || avformat_version() >= AV_VERSION_INT(62, 12, 100); }
 #endif
 
 // `code`, and what it says holds each of `a` and `b`.
@@ -824,9 +829,6 @@ static void join_as_flv(const char *to, const char *a, const char *b) {
     avformat_free_context(out);
     av_packet_free(&pkt);
 }
-
-// FFmpeg before 8.1 forgets what the container says of colours where HEVC's stream says nothing.
-static int keeps_label(int hevc) { return !hevc || avformat_version() >= AV_VERSION_INT(62, 12, 100); }
 
 static uint64_t sum_first(const char *path) {
     int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, [PION_FFMPEG_RCFG_THREADS] = 1}, info[9];

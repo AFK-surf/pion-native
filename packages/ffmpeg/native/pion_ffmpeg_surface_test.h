@@ -163,10 +163,14 @@ static int all_as_surfaces(const char *path, const int64_t *how, int threads) {
     CHECK(kind != 2 || n == 0);
     return kind == 2 ? -1 : n;
 }
+#endif // !WITH_TSAN
 
+#if !WITH_TSAN || defined(__APPLE__)
 // Whether the pictures of a film by `make_tiny` can be surfaces, where there are any.
 static int can_stay(int hevc) { return hevc || !lacks_chip(0); }
+#endif
 
+#if !WITH_TSAN
 static void test_surface_film(void) {
     static const struct {
         const char *names;

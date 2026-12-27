@@ -1,2 +1,0 @@
-| Where a `Feed` is several recordings one behind the other and one of them has no sound, the sound of the next one was played with the pictures of the silent one, and was over before its own came. Behind a recording of a second or two some of the next pictures could be left out | The silent recording is silent, each sound is played with its own pictures, and all pictures are shown | No change to make |
-| `Feed` 里几段录像首尾相接、其中一段没有声音时，下一段的声音会提前配着没声音那一段的画面放出来，轮到自己的画面时已经放完。某一段只有一两秒时，后面一段还可能少放几张画面 | 没声音的那一段就是安静的，每段声音都配着自己的画面，画面一张不少 | 不用改 |

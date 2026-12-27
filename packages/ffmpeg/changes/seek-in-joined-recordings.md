@@ -1,2 +1,0 @@
-| After `Reader::seek` in an MPEG-TS or MPEG-PS of several recordings one behind the other, each later recording came without the pictures and the sound that lie before the sought time by its own clock | Every recording behind the one in which the time was found comes whole | No change to make |
-| 几段录像首尾相接的 MPEG-TS 或 MPEG-PS，`Reader::seek` 之后，后面每一段都会缺掉自己时钟上早于跳转时间的画面和声音 | 找到这个时间的那一段之后，每一段都完整给出 | 不用改 |

@@ -207,7 +207,10 @@ async function safari(tries = 3, signal) {
     // A file chosen in Safari's dialog can be read; one that a driver chose may be kept from every page by Safari's sandbox.
     // Where a page without this package cannot read it either, the same bytes are given as a file made in the page.
     pick: async (id, path) => {
-      if (driverCanRead === undefined) {
+      if (driverCanRead === undefined && isHostedSafariJob()) {
+        driverCanRead = false;
+        console.log('hosted Safari runner: skipping driver file probe; giving file as bytes');
+      } else if (driverCanRead === undefined) {
         const probeToken = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
         await run((token) => {
           const input = Object.assign(document.createElement('input'), { type: 'file', id: 'probe' });

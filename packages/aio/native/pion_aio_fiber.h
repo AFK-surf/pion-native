@@ -161,6 +161,7 @@ struct fiber {
   limit lim;
   int8_t roams, moves; /* what it waits for lets it move: 1, only the kernel ends the wait, 2, only another task; it is on its way to another thread */
   int8_t brought; /* it counts in `nnew` */
+  int8_t ahead;   /* it counts in `nahead` */
   uint8_t checked; /* `pion_aio_check` state: 0 none, 1 active, 2 yielding inside check */
   _Atomic int32_t loose; /* with 2: its stack is at rest, so whoever wakes it may take it along, see `fiber_along` */
   seat *from;     /* another thread took it from there, and it counts in `taken` */
@@ -937,8 +938,8 @@ PLAINLY void fiber_some(sched *s, int over, const int cores) { /* `cores`: the t
     f = ready_take(s, cores);
     if (s->owed > 0) s->owed--;
     if (!f->run) break;
-    if (!cores || !f->of->in->at) s->nahead--;
-    else s->nnew -= f->brought;
+    if (f->ahead) s->nahead--;
+    else if (cores) s->nnew -= f->brought;
     if (over) { /* nothing of this stack is needed any more, so there is nothing to switch */
       fiber *me = s->cur;
       stack_lend(f, me->stack);
@@ -960,8 +961,8 @@ PLAINLY void fiber_some(sched *s, int over, const int cores) { /* `cores`: the t
     else s->starved = f;
     s->starved_last = f;
     if (!atomic_fetch_add(&g_starved, 1)) stacks_lack();
-    if (!cores || !f->of->in->at) s->nahead++;
-    else s->nnew += f->brought;
+    if (f->ahead) s->nahead++;
+    else if (cores) s->nnew += f->brought;
     /* A woken task already has a stack. If we wait only for the ready queue, we can keep
      * retrying the new tasks forever without running the one that could give a stack back.
      * There is none in the hand: `sched_next` took it out before this loop, and no task has run since. */
@@ -2407,6 +2408,7 @@ static void fiber_give(fiber *f, task *t) {
   f->stays = 0;
 #endif
   f->pace = f->due = f->step = 0;
+  f->brought = f->ahead = 0;
   f->checked = 0;
   f->seen = 0;
   t->fib = f;
@@ -2423,15 +2425,28 @@ static int fiber_start(fiber *f, void *run, void *closure, int waits) { /* 1: it
       g->shared = 1;
     }
     pion_rc_freeze(closure); /* by now: who takes it from here cannot, while this thread goes on */
+    sched *s = t_sched;
+    if (s && !g->apart && atomic_load_explicit(&f->on, memory_order_relaxed) == s && g->root == g->at && g->io->strict && atomic_load_explicit(&g->io->cores, memory_order_relaxed) == 2) {
+      /* `Auto` with `cores=1`: this hired thread is the only one that runs tasks of this Io, so no other seat can steal from `v->fresh`. */
+      f->ahead = 1;
+      s->nahead++;
+      busy_add(s, 1);
+      fiber_ready(f);
+      if (waits || s->nahead < AHEAD) return 0;
+      fiber_turn_amid();
+      return 1;
+    }
     if (fresh_add(g->at, f, waits) < AHEAD || !t_sched) return 0;
     fiber_turn_amid();
     return 1;
   }
   sched *s = f->on;
   if (s->as) pion_rc_freeze(closure); /* the caller's own counts, the new task uses the thread's */
+  f->ahead = 1;
+  s->nahead++;
   busy_add(s, 1);
   fiber_ready(f);
-  if (++s->nahead < AHEAD) return 0;
+  if (s->nahead < AHEAD) return 0;
   fiber_turn_amid();
   return 1;
 }

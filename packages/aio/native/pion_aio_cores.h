@@ -299,6 +299,7 @@ static void *hired_main(void *p) {
     int32_t n = atomic_load(&io->nhired);
     v->on = t_sched;
     v->on->seats = v;
+    if (io->strict && atomic_load_explicit(&io->cores, memory_order_relaxed) == 2) v->on->share_at = INT64_MAX;
     atomic_store(&v->on->seated, 1);
     v->next = io->seats; /* now, not by who hired it: it may sleep before that one goes on, and has to be found then */
     io->seats = v;
@@ -397,6 +398,7 @@ static void seat_take(group *g, seat *spare) {
     crews_over(t_sched); /* from here on they are not this thread's alone, */
     t_sched->nfar = t_sched->fewer = 0; /* and what it counted while they were is over */
     t_sched->seats = v;
+    t_sched->share_at = 0;
     atomic_store(&t_sched->seated, 1);
     v->next = io->seats;
     io->seats = v;
@@ -490,7 +492,9 @@ static int woken_put(seat *v, fiber *f) { /* its thread does. 0: there is no roo
   return 1;
 }
 static fiber *woken_get(seat *v) { /* its thread does, too */
-  uint32_t t = atomic_load_explicit(&v->tail, memory_order_relaxed), h = atomic_load_explicit(&v->head, memory_order_acquire);
+  uint32_t t = atomic_load_explicit(&v->tail, memory_order_relaxed), h = atomic_load_explicit(&v->head, memory_order_relaxed);
+  if (h == t) return NULL;
+  h = atomic_load_explicit(&v->head, memory_order_acquire);
   while (h != t) {
     fiber *f = atomic_load_explicit(&v->woken[h % WOKEN], memory_order_relaxed);
     gap(20);
@@ -825,7 +829,7 @@ static void fiber_uncheck(sched *s, fiber *me) {
  * them along, one with each switch: what it left there would lie for long, and each that another thread takes costs a wake. */
 static int fresh_begin(sched *s) {
   for (seat *v = s->seats; v; v = v->beside)
-    while (atomic_load(&v->nfresh)) {
+    while (atomic_load_explicit(&v->nfresh, memory_order_relaxed)) {
       if (s->nnew && s->nready <= 2 && LASTS(v->io) >= BRIEF && others_up(v)) break;
       fiber *f = fresh_take(v, v);
       if (!f) break;

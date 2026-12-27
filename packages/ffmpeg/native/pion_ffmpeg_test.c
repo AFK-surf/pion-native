@@ -8056,15 +8056,15 @@ static void test_delay_late_pictures(void) {
     static const struct {
         const char *name, *codecs;
         int64_t codecs_len, by_us, ahead_us; // so much later than the sound, and decoded so much before they are shown
-        int frames, alone;                   // `alone`: can be sought in without its pictures
+        int frames;
     } FILMS[] = {
-        {"late.mkv", NAMES("\0\0mpeg4\0\0\0" AAC), 7000000, 0, 150, 1}, // so far FFmpeg does not look when it opens a file
-        {"late.mp4", NAMES("\0\0mpeg4\0\0\0" AAC), 1500000, 0, FRAMES, 1},
-        {"late.mov", NAMES("\0\0mpeg2video\0\0\0" AAC), 1500000, 40000, FRAMES, 1},
-        {"late.nut", NAMES("\0\0mpeg4\0\0\0" AAC), 1500000, 0, FRAMES, 1},
-        {"late.ts", NAMES("\0\0mpeg2video\0\0\0" AAC), 1500000, 40000, FRAMES, 1},
-        {"late.mpg", NAMES("\0\0mpeg2video\0\0\0mp2\0"), 1500000, 40000, FRAMES, 0},
-        {"late.asf", NAMES("\0\0mpeg4\0\0\0" AAC), 1500000, 0, FRAMES, 1},
+        {"late.mkv", NAMES("\0\0mpeg4\0\0\0" AAC), 7000000, 0, 150}, // so far FFmpeg does not look when it opens a file
+        {"late.mp4", NAMES("\0\0mpeg4\0\0\0" AAC), 1500000, 0, FRAMES},
+        {"late.mov", NAMES("\0\0mpeg2video\0\0\0" AAC), 1500000, 40000, FRAMES},
+        {"late.nut", NAMES("\0\0mpeg4\0\0\0" AAC), 1500000, 0, FRAMES},
+        {"late.ts", NAMES("\0\0mpeg2video\0\0\0" AAC), 1500000, 40000, FRAMES},
+        {"late.mpg", NAMES("\0\0mpeg2video\0\0\0mp2\0"), 1500000, 40000, FRAMES},
+        {"late.asf", NAMES("\0\0mpeg4\0\0\0" AAC), 1500000, 0, FRAMES},
     };
     char path[512], late[512];
     for (size_t i = 0; i < sizeof(FILMS) / sizeof(FILMS[0]); i++) {
@@ -8076,9 +8076,7 @@ static void test_delay_late_pictures(void) {
         moved(path, at(late, FILMS[i].name), (const int64_t[]){FILMS[i].by_us, 0}, NULL, FILMS[i].ahead_us, 0);
         heard_t all = sounds_again(late, 1, 0, 0);
         CHECK(all.first < 30000 && all.shown == FILMS[i].frames && all.from > FILMS[i].by_us - 100000);
-        if (FILMS[i].alone) {
-            sounds_alone(late, all.first, 1200000, 400000);
-        }
+        sounds_alone(late, all.first, 1200000, 400000);
         EQ(remove(late), 0);
         EQ(remove(path), 0);
     }
@@ -9561,6 +9559,7 @@ static int lacks_chip(int hevc) { return !vt_decodes(hevc ? kCMVideoCodecType_HE
 #include "pion_ffmpeg_transcode_test.h"
 #include "pion_ffmpeg_hw_tc_test.h"
 #include "pion_ffmpeg_ahead_test.h"
+#include "pion_ffmpeg_rest_test.h"
 #include "pion_ffmpeg_why_test.h"
 #include "pion_ffmpeg_sound_test.h"
 #include "pion_ffmpeg_crew_test.h"
@@ -10265,6 +10264,10 @@ static const test_t TESTS[] = {
     {test_delay_of_a_packet, "delay of a packet", ONE_THREAD},
     {test_delay_unspent, "delay unspent", ONE_THREAD},
     {test_delay_late_pictures, "delay with late pictures", ONE_THREAD},
+    {test_rest_of_frame, "rest of a frame", ONE_THREAD},
+    {test_split_sound, "split sound", ONE_THREAD},
+    {test_torn_sound, "torn sound", ONE_THREAD},
+    {test_transcode_rest, "transcode rest", 0},
     {test_sound_ahead, "sound ahead", ONE_THREAD},
     {test_sound_pauses, "sound pauses", ONE_THREAD},
     {test_sound_sought_again, "sound sought again", ONE_THREAD},

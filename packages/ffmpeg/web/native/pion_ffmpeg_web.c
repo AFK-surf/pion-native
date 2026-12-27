@@ -1953,7 +1953,8 @@ static int push_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
         j->before_us = pts;
         av_frame_unref(j->before);
         av_frame_move_ref(j->before, f);
-        return llabs(j->from_us - pts) <= CUT_NEAR_US ? show_before(j) : 0; // no other one follows so soon
+        // At the cut, or a little behind it: the filters let one that begins by `from_us` as well take its place.
+        return pts >= j->start_us - CUT_NEAR_US && pts <= j->from_us + CUT_NEAR_US ? show_before(j) : 0;
     }
     if (pts == j->from_us) {
         av_frame_unref(j->before);
@@ -7402,7 +7403,7 @@ static int64_t lead_of_next(const job_t *j) {
         return -1;
     }
     AVStream *st = j->r->fmt->streams[j->video_index];
-    const int64_t from_us = p[8] + j->r->start_us, from = av_rescale_q(from_us, US, st->time_base);
+    const int64_t from_us = FFMIN(p[8], p[9]) + j->r->start_us, from = av_rescale_q(from_us, US, st->time_base);
     const AVIndexEntry *key = avformat_index_get_entry_from_timestamp(st, from, AVSEEK_FLAG_BACKWARD);
     const int is_known = key != NULL && st->avg_frame_rate.num > 0 && av_index_search_timestamp(st, from, AVSEEK_FLAG_ANY) >= 0;
     return is_known ? pictures_in(j, from_us - near_us(key->timestamp, st->time_base)) : -1;
@@ -7461,8 +7462,9 @@ static int enter_part(job_t *j) {
             j->video_over = 1;
         }
     }
-    // The picture that is on screen there comes first, and the sound begins no later: the first picture may come a little behind the start.
-    int64_t to_us = FFMAX(FFMIN(FFMAX(j->from_us - CUT_NEAR_US, j->start_us), j->until_us - 1), 0);
+    // The picture that is on screen there comes first, which may begin a little behind the start; but the sound begins right there.
+    const int64_t shows_us = j->sounds && r->audio[0].index >= 0 ? j->start_us : FFMAX(j->from_us - CUT_NEAR_US, j->start_us);
+    int64_t to_us = FFMAX(FFMIN(shows_us, j->until_us - 1), 0);
     j->lead = plays(j) && !j->decode ? lead_of_next(j) : -1;
     if (!j->moved_on && to_us == 0) {
         return 0;
@@ -7582,12 +7584,16 @@ static int64_t due_at(const job_t *j, const AVPacket *p) {
     return p->pts == AV_NOPTS_VALUE && p->dts == AV_NOPTS_VALUE ? INT64_MAX : in_output(j, shown_from(j, p));
 }
 
+// A seek can leave just the tail of a part, where the last picture stays until the cut.
+// Decode up to that picture, never count a packet on the far side of the cut as leading up to it.
+static int64_t first_until(const job_t *j) { return FFMIN(j->from_us, j->until_us); }
+
 // Count a picture as it joins the queue and take it off when it leaves. Looking over the whole queue on each step can
 // keep the sound waiting for seconds where the key picture is a long way before the cut.
 static void count_picture(job_t *j, const AVPacket *p, int change) {
     ahead_t *a = &j->ahead;
     const int64_t us = shown_from(j, p);
-    a->before += us < j->from_us ? change : 0;
+    a->before += us < first_until(j) ? change : 0;
     a->until += us < j->until_us ? change : 0;
     if (change < 0) {
         a->through_key = FFMAX(a->through_key - 1, 0);
@@ -7634,7 +7640,7 @@ static int64_t queued_key(job_t *j, int64_t near_us) {
 // Pictures to decode ahead of the first picture of the part, or of its last once the first is shown.
 static int64_t pictures_before(const job_t *j) {
     const ahead_t *a = &j->ahead;
-    const int64_t us = j->shows ? j->until_us : j->from_us;
+    const int64_t us = j->shows ? j->until_us : first_until(j);
     int64_t n = j->shows ? a->until : a->before;
     if (a->end == 0 && a->seen_us < us) {
         const int waiting = a->of[AHEAD_PICTURES] != NULL ? (int)av_fifo_can_read(a->of[AHEAD_PICTURES]) : 0;
@@ -7676,7 +7682,7 @@ static int catch_up(job_t *j) {
             return 0;
         }
         // The average is far off where pictures come unevenly, as in a recorded screen. Read all that lead up to the first one, and count them.
-        if (a->end == 0 && a->seen_us < j->from_us) {
+        if (a->end == 0 && a->seen_us < first_until(j)) {
             return 1;
         }
         reach_us = FFMAX(j->near_us, j->offset_us + 3 * late_us);

@@ -572,12 +572,16 @@ test('sound that begins late, has holes or is twice in the file stays with the p
 });
 
 test('a part has its sound from the cut on where its file says a little later of its first picture', async () => {
-  // Matroska has 667 ms for the key picture of 666.67: from there on there is no packet of the sound from before it, and these are 85 ms long.
-  await ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=30:d=2', '-f', 'lavfi', '-i', 'sine=f=1000:r=48000:d=2', '-c:v', 'mpeg4', '-g', '10', '-c:a', 'flac', '-frame_size', '4096', join(dir, 'behind.mkv'));
-  const { path } = await exported('behind.mkv', 'behind-out.mp4', { parts: [{ startUs: 0, endUs: 0.5 * S }, { startUs: 666_667, endUs: 1.5 * S }] }, { copy: 'never' });
-  const wave = await waveOf(path);
-  const loud = Array.from({ length: 100 }, (_, i) => Math.sqrt(wave.subarray((30 + i) * 480, (31 + i) * 480).reduce((sum, x) => sum + x * x, 0) / 480));
-  assert.ok(Math.min(...loud) > 0.7 * Math.max(...loud), `each 10 ms from 0.3 s on: ${loud.map((x) => x.toFixed(3))}`);
+  // Matroska has 667 ms for the key picture of 666.67: from there on there is no packet of the sound from before it, and these are 85 ms long. A phone
+  // may have taken it 14 ms late.
+  for (const late of [0, 0.42]) {
+    await ffmpeg('-f', 'lavfi', '-i', `testsrc2=s=160x90:r=30:d=2,settb=1/1000,setpts=round((N+${late}*eq(N\\,20))/0.03)`, '-f', 'lavfi', '-i', 'sine=f=1000:r=48000:d=2',
+      '-fps_mode', 'passthrough', '-enc_time_base', '1/1000', '-c:v', 'mpeg4', '-g', '10', '-c:a', 'flac', '-frame_size', '4096', join(dir, 'behind.mkv'));
+    const { path } = await exported('behind.mkv', 'behind-out.mp4', { parts: [{ startUs: 0, endUs: 0.5 * S }, { startUs: 666_667, endUs: 1.5 * S }] }, { copy: 'never' });
+    const wave = await waveOf(path);
+    const loud = Array.from({ length: 100 }, (_, i) => Math.sqrt(wave.subarray((30 + i) * 480, (31 + i) * 480).reduce((sum, x) => sum + x * x, 0) / 480));
+    assert.ok(Math.min(...loud) > 0.7 * Math.max(...loud), `${late} of a frame late, each 10 ms from 0.3 s on: ${loud.map((x) => x.toFixed(3))}`);
+  }
 });
 
 /** That the tone of `samples`, at 48 kHz, is there without a gap: `[from, to, hz]` for each stretch, in seconds. */
@@ -2894,6 +2898,24 @@ test('pictures that lie behind the sound in the file are not said to be there be
   });
   if (process.env.LOOK) console.log(`up to ${aheadUs / S} s of pictures more than there were`);
   assert.ok(state === 'ended' && aheadUs > 0 && aheadUs < 0.4 * S, `${state}, ${aheadUs}`); // each stays for 0.16 s
+});
+
+test('where FFmpeg decodes, a picture at a cut or a little behind it says at once until when the one before the cut is on screen', async () => {
+  await ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=64x64:r=25:d=3', '-c:v', 'mpeg4', '-q:v', '5', '-g', '10', join(dir, 'cuts.mp4'));
+  const all = await withFfmpeg('cuts.mp4', (ff, blob, config) => [2e6, 1.988e6].map((startUs) => {
+    const job = ff.openJob(blob, null, { ...config, parts: [{ startUs: 0, endUs: 0.4e6, speed: 1 }, { startUs, endUs: 2.8e6, speed: 1, fromUs: startUs + 19_000 }] });
+    const gave = []; // how many at once
+    for (let isOver = false; !isOver; ) {
+      isOver = job.step() === 0;
+      let n = 0;
+      while (job.pull()) n++;
+      if (n > 0) gave.push(n);
+    }
+    job.close();
+    return gave;
+  }));
+  // Those of the first part, the last of them once the other part has a picture, and then those of that.
+  for (const gave of all) assert.deepEqual([gave.length >= 29, gave.slice(0, 28).every((n) => n === 1)], [true, true], `${gave}`);
 });
 
 test('where FFmpeg is slower than the film, it goes on with a key picture that is near, and never stands still for long', async () => {

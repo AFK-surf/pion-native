@@ -16,6 +16,7 @@ typedef struct inspect_dec {
     int done;
     int got_frame;
     int32_t first_err;
+    sound_rest_t rest; // of sound
 } inspect_dec_t;
 
 typedef struct inspect {
@@ -201,7 +202,7 @@ static int32_t inspect_add_decoder(inspect_t *in, int index) {
         avcodec_free_context(&ctx);
         return status_of(rc);
     }
-    in->decs[in->n_decs++] = (inspect_dec_t){index, ctx, defer_explode, 0, 0, 0, 0, 0};
+    in->decs[in->n_decs++] = (inspect_dec_t){.index = index, .ctx = ctx, .defer_explode = defer_explode};
     s->discard = AVDISCARD_DEFAULT;
     return 0;
 }
@@ -955,6 +956,9 @@ static int32_t inspect_next_frame(inspect_t *in, int64_t *info, char *names, int
             int64_t best_us =
                 f->best_effort_timestamp == AV_NOPTS_VALUE ? PION_FFMPEG_UNKNOWN : rel_us(in->r, st, f->best_effort_timestamp);
             int64_t t = best_us != PION_FFMPEG_UNKNOWN ? best_us : pts_us;
+            if (in->start_us == PION_FFMPEG_UNKNOWN || t == PION_FFMPEG_UNKNOWN || t >= in->start_us) {
+                d->rest.needed = 0;
+            }
             if (t != PION_FFMPEG_UNKNOWN) {
                 int in_range = (in->start_us == PION_FFMPEG_UNKNOWN || t >= in->start_us) &&
                                (in->end_us == PION_FFMPEG_UNKNOWN || t < in->end_us);
@@ -1045,6 +1049,10 @@ static int32_t inspect_next_frame(inspect_t *in, int64_t *info, char *names, int
                 return err;
             }
             for (int i = 0; i < in->n_decs; i++) {
+                if (in->decs[i].rest.needed) {
+                    in->decs[i].rest.needed = 0;
+                    return status_of(AVERROR_INVALIDDATA);
+                }
                 if (!in->decs[i].got_frame && in->decs[i].first_err < 0) {
                     int32_t err = status_of(in->decs[i].first_err);
                     in->decs[i].first_err = 0;
@@ -1092,6 +1100,14 @@ static int32_t inspect_next_frame(inspect_t *in, int64_t *info, char *names, int
             av_packet_unref(in->pkt);
             return AVERROR_INVALIDDATA;
         }
+        inspect_dec_t *d = inspect_decoder_of(in, si);
+        if (d != NULL && d->ctx->codec_type == AVMEDIA_TYPE_AUDIO) {
+            shift_piece(in->pkt, &d->rest);
+            if (is_far_ts(in->pkt->pts, st) || is_far_ts(in->pkt->dts, st)) {
+                av_packet_unref(in->pkt);
+                return AVERROR_INVALIDDATA;
+            }
+        }
         int64_t pts_us = in->pkt->pts == AV_NOPTS_VALUE ? PION_FFMPEG_UNKNOWN : rel_us(in->r, st, in->pkt->pts);
         int64_t dts_us = in->pkt->dts == AV_NOPTS_VALUE ? PION_FFMPEG_UNKNOWN : rel_us(in->r, st, in->pkt->dts);
         if (pts_us != PION_FFMPEG_UNKNOWN || dts_us != PION_FFMPEG_UNKNOWN) {
@@ -1109,7 +1125,6 @@ static int32_t inspect_next_frame(inspect_t *in, int64_t *info, char *names, int
             }
         }
         // Lazily open decoders for streams that appear mid-file (e.g. FLV/TS late-starting audio).
-        inspect_dec_t *d = inspect_decoder_of(in, si);
         if (d == NULL && in->only_stream < 0 && !in->stream_dec_tried[si]) {
             enum AVMediaType t = st->codecpar->codec_type;
             if ((t == AVMEDIA_TYPE_VIDEO || t == AVMEDIA_TYPE_AUDIO) && !is_cover(st)) {
@@ -1156,8 +1171,12 @@ static int32_t inspect_next_frame(inspect_t *in, int64_t *info, char *names, int
         if ((in->pkt->flags & AV_PKT_FLAG_KEY) != 0) {
             d->sent_key = 1;
         }
-        rc = avcodec_send_packet(d->ctx, in->pkt);
+        rc = d->ctx->codec_type == AVMEDIA_TYPE_AUDIO ? send_piece(in->r, d->ctx, in->pkt, &d->rest, in->start_us)
+                                                       : avcodec_send_packet(d->ctx, in->pkt);
         av_packet_unref(in->pkt);
+        if (rc > 0) {
+            continue;
+        }
         if (rc < 0) {
             if (d->defer_explode && !d->sent_key && !d->got_frame && rc == AVERROR_INVALIDDATA) {
                 if (d->first_err == 0) {

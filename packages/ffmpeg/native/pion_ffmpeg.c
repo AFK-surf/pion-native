@@ -43,6 +43,7 @@
 
 #include "pion_ffmpeg_build.h"
 
+#include <libavcodec/ac3_parser.h>
 #include <libavcodec/avcodec.h>
 #include <libavfilter/avfilter.h>
 #include <libavfilter/buffersink.h>
@@ -870,6 +871,13 @@ typedef struct quiet {
     int64_t to_us;    // silence was given up to here; UNKNOWN = none since the last sound
 } quiet_t;
 
+typedef struct { // Rejected packets from the middle of a frame of sound, before the first whole one.
+    int64_t shift; // by how much FFmpeg advanced the clock for a piece of AC-3, in stream ticks
+    int rate;      // before the jump: a few bytes in the first packet can look like another rate
+    int count;     // -1 once a whole frame or one to be played has gone through
+    int needed;    // some would have been heard: an error if no whole one follows
+} sound_rest_t;
+
 typedef struct decoder {
     int index; // stream, -1 = not selected
     int done;  // every frame was given
@@ -879,6 +887,7 @@ typedef struct decoder {
     int64_t first_pos, first_pts;
     // Whether its decoder was told to leave samples out and has given none since, and if they lie where the reader was before.
     enum { OWES_NOTHING, OWES_HERE, OWES_ELSEWHERE } owes;
+    sound_rest_t rest;
     AVCodecContext *ctx;
     int64_t next_us; // where the next frame starts if it does not say
     int64_t from_us; // frames that end by then were given before the demuxer had to go back; UNKNOWN = none
@@ -5254,6 +5263,10 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
             d->done = 1;
             info[8] = d->index;
             if (d != &r->video) {
+                // Both reader_next and reader_next_sound drain here.
+                if (d->rest.needed) {
+                    return input_decode_err(r, r->fmt->streams[d->index], d->ctx->codec, status_of(AVERROR_INVALIDDATA));
+                }
                 return give_audio(r, d, NULL, d->next_us, out, info);
             }
             if (r->has_last_skipped) {
@@ -5281,6 +5294,9 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
         if (rc < 0) {
             return d == &r->video && leave_device(r) ? 0
                                                      : input_decode_err(r, r->fmt->streams[d->index], d->ctx->codec, status_of(rc));
+        }
+        if (d != &r->video) {
+            d->rest.needed = 0;
         }
         r->waits = 0;
         if (d == &r->video && r->fetched == NULL && hw_keep_skip(&r->keep, r->frame)) {
@@ -5399,6 +5415,8 @@ static int is_first(const reader_t *r, decoder_t *d, const AVPacket *pkt) {
     return d->met && pkt->pts != AV_NOPTS_VALUE && pkt->pts == d->first_pts && pkt->pos == d->first_pos;
 }
 
+#include "pion_ffmpeg_rest.h"
+
 // Gives a packet of sound to its decoder. The first one of the stream says what an encoder put before the beginning, which is
 // no sound of the film: FFmpeg's demuxers mostly say it only when they read the file for the first time, or not at all.
 // Whoever reads by itself, as the browser's engine, has to come by here.
@@ -5422,7 +5440,12 @@ static int send_sound(reader_t *r, decoder_t *d, AVPacket *pkt) {
         d->ctx = c;
         d->owes = OWES_NOTHING;
     }
-    return rc < 0 ? rc : avcodec_send_packet(d->ctx, pkt);
+    if (rc < 0) {
+        return rc;
+    }
+    shift_piece(pkt, &d->rest);
+    rc = send_piece(r, d->ctx, pkt, &d->rest, r->skip_us);
+    return rc > 0 ? 0 : rc;
 }
 
 static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
@@ -5724,6 +5747,10 @@ static void before_seek(reader_t *r) {
     }
     for (int i = 0; i < r->n_audio; i++) {
         r->audio[i].owes = r->audio[i].owes == OWES_NOTHING ? OWES_NOTHING : OWES_ELSEWHERE;
+        int rate = r->audio[i].rest.count < 0 || r->audio[i].rest.rate == 0
+                       ? (r->audio[i].ctx != NULL ? r->audio[i].ctx->sample_rate : 0)
+                       : r->audio[i].rest.rate;
+        r->audio[i].rest = (sound_rest_t){.rate = rate};
     }
     r->went = WENT_ELSEWHERE;
 }
@@ -6110,8 +6137,15 @@ static int go_to(reader_t *r, int64_t ts, int64_t heard) {
     int index = av_find_default_stream_index(r->fmt), hears = heard != PION_FFMPEG_UNKNOWN;
     r->goes_by = index;
     AVStream *base = index < 0 ? NULL : r->fmt->streams[index];
-    if (hears && base != NULL && reads_sound(r, index) && is_wma(base->codecpar->codec_id)) {
-        ts = FFMAX(ts - WMA_LOSES_US, FFMIN(ts, r->start_us));
+    // Where FFmpeg goes by sound it may land in a frame of it. Leave room to catch the first whole frame well before
+    // `heard`, as for WMA, whose decoder needs several. A program stream can give a whole pack of pieces at once.
+    if (hears && base != NULL && reads_sound(r, index)) {
+        const decoder_t *bd = decoder_of(r, index);
+        enum AVCodecID cid = bd != NULL && bd->ctx != NULL ? bd->ctx->codec_id : base->codecpar->codec_id;
+        if (is_wma(cid) || may_split_sound(r, cid)) {
+            int lead = program_stream(r) ? LOOK_LESS_US : WMA_LOSES_US;
+            ts = FFMAX(ts - lead, FFMIN(ts, r->start_us));
+        }
     }
     int there = base != NULL && is_container(r, "matroska") && first_key_us(base) == INT64_MAX;
     int rc = there ? demux_seek(r, ts) : -1; // reads the file's index, or looks for what was not met yet

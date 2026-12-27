@@ -119,7 +119,7 @@ class ScopeHash(unittest.TestCase):
         ).strip()
 
     def test_scope_rules(self):
-        # ci-linux keeps the workflows checked by test_main_reuse.py and excludes only ffmpeg-oldest/ffmpeg-text/whisper/tag.
+        # ci-linux keeps the workflows checked by test_main_reuse.py and excludes only ffmpeg-oldest/ffmpeg-text/whisper/tag/prune-tmp-branches.
         self.assertTrue(m.in_scope("ci-linux", "brand_new_dir/file.txt"))
         for kept in (
             ".github/workflows/ci.yml",
@@ -134,8 +134,11 @@ class ScopeHash(unittest.TestCase):
             ".github/workflows/ffmpeg-text.yml",
             ".github/workflows/whisper.yml",
             ".github/workflows/tag.yml",
+            ".github/workflows/prune-tmp-branches.yml",
         ):
             self.assertFalse(m.in_scope("ci-linux", excluded), excluded)
+        self.assertFalse(m.in_scope("ci-macos", ".github/workflows/prune-tmp-branches.yml"))
+        self.assertFalse(m.in_scope("ci-windows", ".github/workflows/prune-tmp-branches.yml"))
 
         # ci-macos keeps whisper/native, aio/audio_out markdown, and unknown paths.
         self.assertTrue(m.in_scope("ci-macos", "future_pkg/src/main.pion"))
@@ -170,6 +173,10 @@ class ScopeHash(unittest.TestCase):
         self.assertFalse(m.in_scope("ci-macos", "scripts/release-tags-test.sh"))
         self.assertFalse(m.in_scope("ci-macos", "scripts/changes.py"))
         self.assertFalse(m.in_scope("ci-macos", "scripts/test_changes.py"))
+        for path in ("scripts/prune_tmp_branches.py", "scripts/test_prune_tmp_branches.py"):
+            self.assertTrue(m.in_scope("ci-linux", path), path)
+            self.assertFalse(m.in_scope("ci-macos", path), path)
+            self.assertFalse(m.in_scope("ci-windows", path), path)
         self.assertFalse(m.in_scope("ci-macos", "packages/ffmpeg/changes/a.md"))
         self.assertTrue(m.in_scope("ci-macos", "scripts/c-suite.sh"))
         self.assertTrue(m.in_scope("ci-macos", "scripts/ci-tests.sh"))

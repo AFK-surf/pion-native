@@ -22,6 +22,7 @@ CI_LINUX_EXCLUDED_WORKFLOWS = frozenset({
     ".github/workflows/ffmpeg-text.yml",
     ".github/workflows/whisper.yml",
     ".github/workflows/tag.yml",
+    ".github/workflows/prune-tmp-branches.yml",
 })
 FFMPEG_WORKFLOWS = frozenset({
     ".github/workflows/ffmpeg-macos.yml",
@@ -55,6 +56,8 @@ MACOS_EXCLUDED_FILES = frozenset({
     "scripts/release-tags-test.sh",
     "scripts/changes.py",
     "scripts/test_changes.py",
+    "scripts/prune_tmp_branches.py",
+    "scripts/test_prune_tmp_branches.py",
 }) | FFMPEG_WORKFLOWS
 CAS_MACOS_RE = re.compile(
     r"pion-native-cas-macos-darwin-arm64-[0-9a-f]{16}-[0-9a-f]{16}-"

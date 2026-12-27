@@ -62,9 +62,9 @@ static void tiny_units(int hevc, units_t *u) {
     split_units(u);
 }
 
-// The three pictures as a file, `times` over. `label`: the container calls them BT.2020 with 1 HLG, with 2 PQ and how bright it
-// gets, 3 BT.709, or 4 P3 with PQ, whatever the stream says.
-static void make_tiny(const char *to, int hevc, int times, int label, int rate) {
+// The three pictures as a file, over and over until there are `count`. `label`: the container calls them BT.2020 with 1 HLG, with
+// 2 PQ and how bright it gets, 3 BT.709, or 4 P3 with PQ, whatever the stream says.
+static void make_tiny_of(const char *to, int hevc, int count, int label, int rate) {
     units_t u;
     tiny_units(hevc, &u);
     AVFormatContext *out = NULL;
@@ -105,9 +105,8 @@ static void make_tiny(const char *to, int hevc, int times, int label, int rate) 
     }
     st->time_base = (AVRational){1, rate};
     CHECK(avio_open(&out->pb, to, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
-    int n = 0;
-    for (int i = 0; i < times; i++) {
-        for (int k = head, from = head; k < u.n; k++) {
+    for (int n = 0; n < count;) {
+        for (int k = head, from = head; k < u.n && n < count; k++) {
             int kind = unit_kind(&u, k, hevc);
             if (hevc ? kind >= 32 : kind > 5) {
                 continue; // goes with the picture behind it
@@ -125,6 +124,10 @@ static void make_tiny(const char *to, int hevc, int times, int label, int rate) 
     avio_closep(&out->pb);
     avformat_free_context(out);
     av_packet_free(&pkt);
+}
+
+static void make_tiny(const char *to, int hevc, int times, int label, int rate) {
+    make_tiny_of(to, hevc, 3 * times, label, rate);
 }
 
 // `rules`: which streams and their filters in turn, as one literal.

@@ -2585,7 +2585,7 @@ typedef struct reader {
     uint64_t unread;      // a bit for each of the first 64 streams whose packets a copy passes over
     uint8_t head[256];    // the first bytes, as far as they were seen
     int n_head;
-    // What `go_to` saw behind the place it went to: `read_on` gives that first, so that nobody reads it twice.
+    // What `go_to` saw behind the place it went to, or `find_key` found: `read_on` gives that first, so that nobody reads it twice.
     packets_t seen;
     int seen_next;
     // Where it went back for the sound the pictures of the stream `key_of` are left out until the keyframe that it chose:
@@ -2625,8 +2625,11 @@ typedef struct reader {
     int64_t video_skip_us; // video frames ending by then skip fetch/convert; UNKNOWN = none
     int64_t video_skipped; // count of video frames skipped via video_skip_us since last take
     int64_t jumped_us; // min_pts_us of the last successful seek_keyframe_after; UNKNOWN = none
+    int64_t n_opened;    // the packets of all streams that the index had when the file was opened (`count_indexed`)
+    int in_order;        // the index has the whole film in order (`is_in_order`), ...
+    int n_indexed;       // ... as long as it has so many entries
+    int64_t last_key_us; // then its last keyframe is shown at this time; UNKNOWN = nobody read on from that one to the end yet
     enum { WENT_NOWHERE, WENT_BACK, WENT_ELSEWHERE } went; // the last seek: nothing was passed over but by the third
-    int await_key; // after a jump: video packets before the first keyframe are left out
     int seek_fresh; // awaiting the first video keyframe after a seek/flush
     int seek_dropped; // video packets dropped while waiting for the first keyframe after a seek
     int vt_dirty; // at least one video packet has been sent since the decoder was opened/reopened
@@ -2854,8 +2857,17 @@ static void learn_ahead(reader_t *r, const AVPacket *pkt) {
     }
 }
 
+#if defined(PION_FFMPEG_TESTING)
+static _Thread_local int t_read; // so many packets came out of a demuxer
+int pion_ffmpeg_test_read(void) { return t_read; }
+#define COUNT_READ() t_read++
+#else
+#define COUNT_READ() (void)0
+#endif
+
 // The demuxer's next packet.
 static int read_next(reader_t *r, AVPacket *pkt) {
+    COUNT_READ();
     int rc = av_read_frame(r->fmt, pkt);
     if (rc >= 0) {
         learn_ahead(r, pkt);
@@ -3411,6 +3423,51 @@ static int64_t first_key_us(AVStream *st) {
     return first == NULL ? INT64_MAX : near_us(first->timestamp, st->time_base);
 }
 
+// Of so many packets, of all streams, FFmpeg's index knows by now where they are.
+static int64_t count_indexed(const reader_t *r) {
+    int64_t n = 0;
+    for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
+        n += avformat_index_get_entries_count(r->fmt->streams[i]);
+    }
+    return n;
+}
+
+// Whether the index of an MP4 or MOV has the whole of `st` in order, each picture decoded later than the one before. That of a
+// fragmented one has only what was read of it, maybe with a gap in between, and one that an edit list puts together may go back in
+// time. `nb_frames` is what the header has: the first fragment may be all of that, and then the film lasts longer than those.
+static int is_in_order(const reader_t *r, AVStream *st) {
+    int n = avformat_index_get_entries_count(st);
+    if (!is_container(r, "mov") || n < 1 || st->nb_frames < n || st->duration == AV_NOPTS_VALUE) {
+        return 0;
+    }
+    int64_t first = avformat_index_get_entry(st, 0)->timestamp, last = first, longest = 0;
+    for (int i = 1; i < n; i++) {
+        int64_t ts = avformat_index_get_entry(st, i)->timestamp;
+        if (ts <= last) {
+            return 0;
+        }
+        longest = FFMAX(longest, av_sat_sub64(ts, last));
+        last = ts;
+    }
+    int64_t rest = av_sat_sub64(st->duration, av_sat_sub64(last, first)); // the last picture, which may last as long as any other
+    return near_us(av_sat_sub64(rest, longest), st->time_base) <= 1000000; // that much more does no harm: `indexed_key` reads on to the end
+}
+
+// The next keyframe in the index from entry `i` on, forwards or backwards (`step`), -1 = none. Those that an edit list hides are none.
+static int key_at(AVStream *st, int i, int step) {
+    const AVIndexEntry *e = avformat_index_get_entry(st, i);
+    while (e != NULL && (e->flags & (AVINDEX_KEYFRAME | AVINDEX_DISCARD_FRAME)) != AVINDEX_KEYFRAME) {
+        e = avformat_index_get_entry(st, i += step);
+    }
+    return e != NULL ? i : -1;
+}
+
+// So much later than it is decoded the first picture of an MP4 or MOV is shown, in ticks of `st`. Most of the others are as late.
+static int64_t shown_late(AVStream *st) {
+    const AVIndexEntry *first = avformat_index_get_entry(st, 0);
+    return first == NULL || st->start_time == AV_NOPTS_VALUE ? 0 : FFMAX(av_sat_sub64(st->start_time, first->timestamp), 0);
+}
+
 // Opens the decoder of stream `wanted`, or with -1 of the best one of `type`. That there is no best one is no
 // error, but a wanted one has to be there.
 static int32_t open_decoder(reader_t *r, enum AVMediaType type, int64_t wanted, decoder_t *d) {
@@ -3552,6 +3609,8 @@ static int32_t reader_setup(reader_t *r, const int64_t *cfg) {
     }
     r->video_skip_us = PION_FFMPEG_UNKNOWN;
     r->jumped_us = PION_FFMPEG_UNKNOWN;
+    r->in_order = r->n_indexed = 0;
+    r->last_key_us = PION_FFMPEG_UNKNOWN;
     r->goes_by = NOT_ASKED;
     r->base_us = r->sound_us = r->lead_us = r->ahead_us = PION_FFMPEG_UNKNOWN;
     r->soon_us = LOOK_FAR_US;
@@ -3561,7 +3620,6 @@ static int32_t reader_setup(reader_t *r, const int64_t *cfg) {
     r->seek_fresh = 0;
     r->seek_dropped = 0;
     r->seek_key_pts = AV_NOPTS_VALUE;
-    r->await_key = 0;
     if (r->has_last_skipped) {
         av_frame_unref(r->last_skipped);
         r->has_last_skipped = 0;
@@ -3731,6 +3789,7 @@ static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
             return dec_st;
         }
     }
+    r->n_opened = count_indexed(r);
     r->start_us = r->fmt->start_time == AV_NOPTS_VALUE ? 0 : r->fmt->start_time;
     // Of H.264 that does not say how far its pictures are out of order FFmpeg looks at seven before it knows when they
     // start. With one a second it gives up earlier, and takes the start of the subtitles for theirs and the file's. The
@@ -5521,13 +5580,6 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
         if (d == &r->video && !waited) {
             film_on(r, r->pkt);
         }
-        if (d == &r->video && r->await_key) {
-            if ((r->pkt->flags & AV_PKT_FLAG_KEY) == 0) {
-                av_packet_unref(r->pkt);
-                continue;
-            }
-            r->await_key = 0;
-        }
         if (d == &r->video && r->seek_fresh) {
             const AVCodecParameters *par = r->fmt->streams[r->video.index]->codecpar;
             if ((r->pkt->flags & AV_PKT_FLAG_KEY) != 0) {
@@ -5795,9 +5847,10 @@ static AVStream *first_in_time(reader_t *r, AVStream *base) {
 
 // Goes back to where the reader was when it was opened, so that all comes again that came then: sound may begin long before
 // the pictures, by which most demuxers go. `base` is the stream that FFmpeg goes by. <0 = no way there is known, or nothing
-// is lost by the usual one, as no sound is read.
+// is lost by the usual one, as no sound is read. In ASF no other way is right even then: behind a jump to a byte its demuxer
+// goes on as if it were still within the packet where it was.
 static int to_beginning(reader_t *r, AVStream *base) {
-    int matroska = is_container(r, "matroska"), mov = is_container(r, "mov"), rc = -1, any = 0;
+    int matroska = is_container(r, "matroska"), mov = is_container(r, "mov"), asf = is_container(r, "asf"), rc = -1, any = asf;
     for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
         any |= reads_sound(r, (int)i);
     }
@@ -5808,7 +5861,7 @@ static int to_beginning(reader_t *r, AVStream *base) {
     if (matroska || mov) { // a time before all of its index is that of its first entry
         AVStream *lead = matroska ? first_in_file(r, base) : first_in_time(r, base);
         rc = avformat_index_get_entry(lead, 0) == NULL ? -1 : avformat_seek_file(r->fmt, lead->index, INT64_MIN, INT64_MIN / 2, INT64_MIN / 2, 0);
-    } else if (is_container(r, "asf")) { // its 0 is the first byte behind the header, whatever the stream
+    } else if (asf) { // its 0 is the first byte behind the header, whatever the stream
         rc = avformat_seek_file(r->fmt, base->index, INT64_MIN, 0, 0, 0);
     } else if ((is_container(r, "mpeg") || is_container(r, "nut") || (is_container(r, "ogg") && !is_mistimed(r))) && r->fmt->pb != NULL &&
                (r->fmt->pb->seekable & AVIO_SEEKABLE_NORMAL) != 0 && avio_size(r->fmt->pb) > 0) { // else FFmpeg stays, and says nothing
@@ -6193,11 +6246,14 @@ static int go_to(reader_t *r, int64_t ts, int64_t heard) {
             r->went = WENT_ELSEWHERE;
             return s.lacks ? go_back(r, base, st, to, heard, s) : s.whole ? 0 : seek_again(r, to, NULL, &s, &s);
         }
+        if (r->lost != 0) { // what lies farther back does not come either
+            return rc;
+        }
         if (at_start) {
             break;
         }
     }
-    rc = hears ? to_beginning(r, base) : -1;
+    rc = hears || is_container(r, "asf") ? to_beginning(r, base) : -1;
     if (rc < 0 && (r->fmt->iformat->flags & AVFMT_NO_BYTE_SEEK) == 0) {
         forget_end(r);
         rc = avformat_seek_file(r->fmt, -1, 0, 0, 0, AVSEEK_FLAG_BYTE);
@@ -6253,7 +6309,6 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us) {
     forget_place(r);
     r->skip_us = pos_us;
     r->jumped_us = PION_FFMPEG_UNKNOWN;
-    r->await_key = 0;
     r->seek_fresh = 1;
     r->seek_dropped = 0;
     r->seek_key_pts = AV_NOPTS_VALUE;
@@ -6317,18 +6372,149 @@ int32_t pion_ffmpeg_reader_video_discard(int64_t h, int32_t mode) {
     return 0;
 }
 
-// Whether a keyframe shown at or after `limit` comes from here on. Consumes packets.
-static int key_from(reader_t *r, int64_t limit) {
+typedef struct {
+    int64_t ts; // when the last keyframe that was read is shown, in ticks of its stream
+    int before; // one was read that is shown too early
+} keyframe_t;
+
+// Reads on to the first keyframe that is shown at `limit` or later. That one is the next to come then, behind the sound that the
+// file has before it and that is not over when it is decoded. Nobody jumps to it: by now the demuxer knows more of the file, and
+// the way may lead elsewhere, as in a fragmented MP4, or in an FLV that ends with a keyframe. 0 = it is none of those that are
+// decoded up to `till`, <0 = no more came.
+static int find_key(reader_t *r, int64_t limit, int64_t till, keyframe_t *key) {
     const AVStream *st = r->fmt->streams[r->video.index];
-    while (av_read_frame(r->fmt, r->pkt) >= 0) {
-        int key = r->pkt->stream_index == r->video.index && (r->pkt->flags & AV_PKT_FLAG_KEY) != 0;
-        int64_t t = r->pkt->pts != AV_NOPTS_VALUE ? r->pkt->pts : r->pkt->dts;
-        av_packet_unref(r->pkt);
-        if (key && t != AV_NOPTS_VALUE && near_us(t, st->time_base) >= limit - 1) {
-            return 1;
+    AVPacket *pkt = r->pkt;
+    packets_t sound = {0};
+    int rc = 0, found = 0, over = 0, first = 0; // of `sound` those from `first` on are still there
+    for (; !over && (rc = read_on(r, pkt)) >= 0; over |= rc < 0) {
+        int64_t ts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts, dts = pkt->dts != AV_NOPTS_VALUE ? pkt->dts : ts;
+        // An edit list may hide a keyframe, and that may have the time of another one. One that is cut short is none.
+        int shown = (pkt->flags & (AV_PKT_FLAG_KEY | AV_PKT_FLAG_DISCARD)) == AV_PKT_FLAG_KEY && ts != AV_NOPTS_VALUE && !is_half(r, pkt);
+        if (pkt->stream_index == st->index && shown) {
+            found = near_us(ts, st->time_base) >= limit - 1;
+            over = found || dts >= till;
+            *key = (keyframe_t){ts, key->before || !found};
+        } else if (pkt->stream_index != st->index && decoder_of(r, pkt->stream_index) != NULL) {
+            sound.bytes += (int64_t)pkt->size + COPY_HELD_EACH;
+            rc = put_last(&sound, pkt);
+            for (; sound.bytes > LOOK_BYTES && first < sound.n; av_packet_free(&sound.at[first++])) {
+                sound.bytes -= (int64_t)sound.at[first]->size + COPY_HELD_EACH;
+            }
+        }
+        if (found) {
+            // Nothing waits in `seen` now: `land` leaves no more than one picture there, and `go_to` without sound to be heard one keyframe.
+            for (int i = first; i < sound.n; i++) {
+                const AVStream *of = r->fmt->streams[sound.at[i]->stream_index];
+                int64_t from = sound.at[i]->pts != AV_NOPTS_VALUE ? sound.at[i]->pts : sound.at[i]->dts;
+                if (from == AV_NOPTS_VALUE || near_us(from, of->time_base) + lasts_us(sound.at[i], of) > near_us(dts, st->time_base)) {
+                    (void)put_last(&r->seen, sound.at[i]);
+                }
+            }
+            rc = put_last(&r->seen, pkt);
+        }
+        av_packet_unref(pkt);
+    }
+    for (int i = first; i < sound.n; i++) {
+        av_packet_free(&sound.at[i]);
+    }
+    free(sound.at);
+    return rc < 0 ? rc : found;
+}
+
+// Puts an MP4 on the last keyframe that is decoded by `at`, which is the next to come then. With a `sidx` for the whole file FFmpeg
+// reads the fragments only as they are needed, and such a jump goes wrong in two ways. What it reads once it has found the keyframe
+// gives that one, and all behind it, the times of other pictures: so the same jump again, until nothing is read any more. And it
+// goes to the last keyframe that it knows of, but reads on behind the fragment that is shown at `at`: what lies between the two, and
+// was never read, is passed over. So then to where the keyframe that came is shown, behind which only pictures are missed that are
+// shown before it.
+static int land(reader_t *r, const AVStream *st, int64_t at) {
+    for (;;) {
+        int64_t n = count_indexed(r), ts = AV_NOPTS_VALUE;
+        forget_end(r);
+        COUNT_SEEK();
+        int rc = avformat_seek_file(r->fmt, st->index, INT64_MIN, at, at, 0);
+        while (rc >= 0 && ts == AV_NOPTS_VALUE && (rc = read_next(r, r->pkt)) >= 0) {
+            if (r->pkt->stream_index == st->index) {
+                ts = r->pkt->pts != AV_NOPTS_VALUE ? r->pkt->pts : r->pkt->dts;
+            }
+            rc = put_last(&r->seen, r->pkt);
+            av_packet_unref(r->pkt);
+        }
+        int64_t now = count_indexed(r);
+        if (rc < 0 || now == r->n_opened || (now == n && ts >= at)) {
+            return rc;
+        }
+        at = now == n ? ts : at;
+    }
+}
+
+// Goes to a keyframe that is shown before `limit`, or else to the beginning, and reads on from there. That is right whatever the
+// file has for an index: a fragmented MP4 only what was read of it, Matroska maybe not every keyframe, and many a container none.
+// In an MP4 one that an edit list hides does not count: some of the piece before may be shown later, and it stands behind those.
+static int timed_key(reader_t *r, int64_t limit) {
+    AVStream *st = r->fmt->streams[r->video.index];
+    if (!is_container(r, "mov")) {
+        keyframe_t key = {0};
+        int rc = go_to(r, FFMAX(limit - 2, r->start_us), PION_FFMPEG_UNKNOWN); // which looks at what comes, and goes farther back
+        return rc >= 0 && find_key(r, limit, INT64_MAX, &key) > 0;
+    }
+    for (int64_t back = 2;; back = FFMAX(2 * back, 1000000)) {
+        // An MP4 may have some that are decoded before its start: for a time before all of them FFmpeg takes the first.
+        int first = limit - back <= r->start_us;
+        int64_t at = first ? INT64_MIN / 2 : av_sat_sub64(av_rescale_q_rnd(limit - back, AV_TIME_BASE_Q, st->time_base, AV_ROUND_DOWN), shown_late(st));
+        keyframe_t key = {0};
+        int rc = land(r, st, at);
+        rc = rc < 0 ? rc : find_key(r, limit, INT64_MAX, &key);
+        if (key.before || first || lost_in(r, rc) != 0) {
+            return rc > 0;
         }
     }
-    return 0;
+}
+
+// The same with an index in order, which says when each keyframe is decoded, but not how much later it is shown: that may change in
+// the middle of a film. So look only at those near `limit`, back until one is shown before it, and then on until one is not. A file
+// that is cut short lacks some that its index has, and then the other way finds what is left.
+static int indexed_key(reader_t *r, AVStream *st, int64_t limit) {
+    int64_t ts = av_rescale_q_rnd(limit - 2, AV_TIME_BASE_Q, st->time_base, AV_ROUND_DOWN); // INT64_MIN: does not fit
+    int i = av_index_search_timestamp(st, ts == INT64_MIN ? INT64_MAX : av_sat_sub64(ts, shown_late(st)), AVSEEK_FLAG_BACKWARD);
+    int from = FFMAX(i, 0);
+    i = key_at(st, from, 1);
+    i = i < 0 ? key_at(st, from, -1) : i;
+    int rc = 0;
+    for (int before = 0; i >= 0;) {
+        int64_t at = avformat_index_get_entry(st, i)->timestamp;
+        int next = key_at(st, i + 1, 1), last = key_at(st, i - 1, -1);
+        keyframe_t key = {0};
+        forget_end(r);
+        COUNT_SEEK();
+        rc = avformat_seek_file(r->fmt, st->index, at, at, INT64_MAX, 0);
+        rc = rc < 0 ? rc : find_key(r, limit, next < 0 ? INT64_MAX : at, &key);
+        if (next < 0 && key.before && rc == AVERROR_EOF && lost_in(r, rc) == 0) {
+            r->last_key_us = near_us(key.ts, st->time_base);
+            return 0;
+        }
+        if (rc < 0) {
+            break;
+        }
+        before |= key.before;
+        if (rc > 0 && (before || last < 0)) {
+            return 1;
+        }
+        i = rc > 0 ? last : next;
+    }
+    return lost_in(r, rc) == 0 && timed_key(r, limit);
+}
+
+// Puts the reader on the first keyframe that is shown at `limit` or later. 0 = none comes, and it is somewhere else now.
+static int to_key_from(reader_t *r, int64_t limit) {
+    AVStream *st = r->fmt->streams[r->video.index];
+    int n = avformat_index_get_entries_count(st);
+    if (n != r->n_indexed) {
+        r->n_indexed = n;
+        r->in_order = is_in_order(r, st);
+        r->last_key_us = PION_FFMPEG_UNKNOWN;
+    }
+    return r->in_order ? indexed_key(r, st, limit) : timed_key(r, limit);
 }
 
 int32_t pion_ffmpeg_reader_seek_keyframe(int64_t h, int64_t min_pts_us) {
@@ -6350,29 +6536,24 @@ int32_t pion_ffmpeg_reader_seek_keyframe(int64_t h, int64_t min_pts_us) {
         release(s);
         return lost != 0 ? lost : 0;
     }
-    if (r->fmt->duration != AV_NOPTS_VALUE && r->fmt->duration > 0 && min_pts_us >= r->fmt->duration) {
-        release(s);
-        return 0;
-    }
-    AVStream *vst = r->fmt->streams[r->video.index];
     int64_t target_us = min_pts_us + r->start_us;
-    int64_t min_st = av_rescale_q_rnd(target_us, AV_TIME_BASE_Q, vst->time_base, AV_ROUND_UP);
-    // An MP4 with a populated index knows all keyframes up front: what is not there does not come.
-    if (strstr(r->fmt->iformat->name, "mp4") != NULL && avformat_index_get_entries_count(vst) > 0 &&
-        av_index_search_timestamp(vst, min_st, 0) < 0) {
+    // The edits of an MP4 can last longer than its header says.
+    if ((!is_container(r, "mov") && r->fmt->duration != AV_NOPTS_VALUE && r->fmt->duration > 0 && min_pts_us - 1 > r->fmt->duration) ||
+        (r->last_key_us != PION_FFMPEG_UNKNOWN && target_us - 1 > r->last_key_us)) {
         int32_t lost = r->lost;
         release(s);
         return lost;
     }
-    int was_eof = r->eof;
+    const int was_eof = r->eof, half = r->half, lacks = r->lacks;
+    const int64_t cut = r->cut;
     NET_ENTER(r);
     before_seek(r);
-    int rc = avformat_seek_file(r->fmt, r->video.index, min_st, min_st, INT64_MAX, 0);
-    int found = rc >= 0 && key_from(r, target_us) &&
-                avformat_seek_file(r->fmt, r->video.index, min_st, min_st, INT64_MAX, 0) >= 0;
-    if (!found) {
-        if (was_eof) {
+    if (!to_key_from(r, target_us)) {
+        if (was_eof) { // nothing changes there
             r->eof = 1;
+            r->cut = cut;
+            r->half = half;
+            r->lacks = lacks;
             NET_LOOK(r);
             int32_t err = (int32_t)NET_LEAVE(r, r->lost);
             release(s);
@@ -6401,16 +6582,9 @@ int32_t pion_ffmpeg_reader_seek_keyframe(int64_t h, int64_t min_pts_us) {
         r->seek_fresh = 1;
         r->seek_dropped = 0;
         r->seek_key_pts = AV_NOPTS_VALUE;
-        if (r->jumped_us != PION_FFMPEG_UNKNOWN && any_not_gave) {
-            int64_t jtarget_us = r->jumped_us + r->start_us;
-            int64_t jmin_st = av_rescale_q_rnd(jtarget_us, AV_TIME_BASE_Q, vst->time_base, AV_ROUND_UP);
-            r->cut = r->half = r->lacks = 0;
-            r->await_key = r->video.gave == 0;
-            rc = avformat_seek_file(r->fmt, r->video.index, jmin_st, jmin_st, INT64_MAX, 0);
-        } else {
-            r->await_key = 0;
-            rc = go_to(r, from + r->start_us, from + r->start_us);
-        }
+        // Once the input is lost there is no way back: nothing comes there either.
+        int again = r->lost == 0 && r->jumped_us != PION_FFMPEG_UNKNOWN && any_not_gave && to_key_from(r, r->jumped_us + r->start_us);
+        int rc = again || r->lost != 0 ? 0 : go_to(r, from + r->start_us, from + r->start_us);
         NET_LOOK(r);
         rc = (int)NET_LEAVE(r, r->lost != 0 ? r->lost : rc);
         release(s);
@@ -6428,10 +6602,8 @@ int32_t pion_ffmpeg_reader_seek_keyframe(int64_t h, int64_t min_pts_us) {
         }
     }
     r->eof = 0;
-    r->cut = r->half = r->lacks = 0;
     forget_place(r);
     r->jumped_us = min_pts_us;
-    r->await_key = 1;
     r->seek_fresh = 1;
     r->seek_dropped = 0;
     r->seek_key_pts = AV_NOPTS_VALUE;

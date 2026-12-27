@@ -67,6 +67,22 @@ void pion_rc_set_tid(uint64_t tid) {
   if (t_tid) CHECK(atomic_exchange(&g_tid_on[t_tid], 0));
   if ((t_tid = tid)) CHECK(!atomic_exchange(&g_tid_on[tid], 1));
 }
+/* What `pionc run --profile` is told at every switch of these tests: where the stack is that comes next, and then that the
+ * thread is there. Of its own it is told NULL, and that lies elsewhere than the one it leaves. */
+void pion_prof_stack_switch(const void *low, const void *high, const void **was_low, const void **was_high);
+void pion_prof_stack_switched(void);
+static _Thread_local struct { uintptr_t low, high; int own, there; } t_stack = {0, 0, 1, 1};
+void pion_prof_stack_switch(const void *low, const void *high, const void **was_low, const void **was_high) {
+  CHECK(t_stack.there && !was_low && !was_high && !low == !high && (low || !t_stack.own));
+  if (low) t_stack.low = (uintptr_t)low, t_stack.high = (uintptr_t)high;
+  t_stack.own = !low;
+  t_stack.there = 0;
+}
+void pion_prof_stack_switched(void) {
+  uintptr_t at = (uintptr_t)__builtin_frame_address(0);
+  CHECK(!t_stack.there && (at > t_stack.low && at < t_stack.high) == !t_stack.own);
+  t_stack.there = 1;
+}
 
 int32_t pion_aio_test_at_once(int32_t slow, int32_t waited), pion_aio_test_switches(void), pion_aio_test_asks(int32_t *shown), pion_aio_test_waits_first(void), pion_aio_test_counted(void);
 void pion_aio_test_small_ring(int32_t room);

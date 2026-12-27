@@ -184,6 +184,7 @@ jobs:
           export CC=cc
           sh "$P/scripts/build-qbe.sh" "$O/qbe"
           sh "$P/scripts/build-runtime.sh" --out-dir "$O" --cli
+          sh "$P/scripts/build-prof-rt.sh" --out-dir "$O"
           gzip -dc "$P/bootstrap/pionc-seed.ssa.gz" > "$W/seed.ssa"
           "$O/qbe" -t amd64_sysv --obj -o "$W/pionc0.o" "$W/seed.ssa"
           cc "$W/pionc0.o" "$O/libpionrt_cli.a" -lm -lpthread -o "$W/pionc0"
@@ -193,7 +194,7 @@ jobs:
           mkdir -p "$PION_OUT/bin" "$PION_OUT/lib"
           cp "$O/pionc1" "$PION_OUT/bin/pionc"
           cp "$O/qbe" "$PION_OUT/bin/qbe"
-          cp "$O/libpionrt.a" "$O/libpionrt_simd.a" "$PION_OUT/lib/"
+          cp "$O/libpionrt.a" "$O/libpionrt_simd.a" "$O/libpionrt_prof.a" "$PION_OUT/lib/"
           sh "$P/scripts/stage-std.sh" "$P/std" "$PION_OUT/std"
           mkdir -p "$PION_OUT/share/pion"
           cp "$P/runtime/pion_wasm_rt_web.mjs" "$PION_OUT/share/pion/"
@@ -437,6 +438,7 @@ jobs:
           export CC=cc
           sh "$P/scripts/build-qbe.sh" "$O/qbe"
           sh "$P/scripts/build-runtime.sh" --out-dir "$O" --cli
+          sh "$P/scripts/build-prof-rt.sh" --out-dir "$O"
           gzip -dc "$P/bootstrap/pionc-seed.ssa.gz" > "$W/seed.ssa"
           "$O/qbe" -t arm64_apple --obj -o "$W/pionc0.o" "$W/seed.ssa"
           cc "$W/pionc0.o" "$O/libpionrt_cli.a" -lm -lpthread -o "$W/pionc0"
@@ -446,7 +448,7 @@ jobs:
           mkdir -p "$PION_OUT/bin" "$PION_OUT/lib"
           cp "$O/pionc1" "$PION_OUT/bin/pionc"
           cp "$O/qbe" "$PION_OUT/bin/qbe"
-          cp "$O/libpionrt.a" "$O/libpionrt_simd.a" "$PION_OUT/lib/"
+          cp "$O/libpionrt.a" "$O/libpionrt_simd.a" "$O/libpionrt_prof.a" "$PION_OUT/lib/"
           sh "$P/scripts/stage-std.sh" "$P/std" "$PION_OUT/std"
           cd "$GITHUB_WORKSPACE"
           rm -rf "$P" "$W"

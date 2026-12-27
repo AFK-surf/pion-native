@@ -27,6 +27,10 @@ int32_t foreign_frames(void) {
   }
   return n;
 }
+/* More variables than a task has stack, and fewer. Only the last one on the way down is used, so nothing of the guard is touched
+   unless the compiler has a function touch each page on its way. */
+int32_t foreign_too_wide(void) { volatile char room[10 << 20]; room[0] = 1; return room[0]; }
+int32_t foreign_wide(void) { volatile char room[3 << 20]; room[0] = 1; return room[0]; }
 /* Which GCC compiled this, and so the library's C part as well. 0 for any other compiler. */
 int32_t foreign_gcc(void) {
 #if defined(__GNUC__) && !defined(__clang__)

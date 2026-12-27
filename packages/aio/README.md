@@ -368,8 +368,10 @@ change or go. What to know before you try it:
   otherwise get `SIGFPE` for what another task did.
 - Another task may run wherever yours waits. A `Mutex` keeps them out all the same.
 - A task has 8 MiB of stack, as a thread does, and only what it used takes memory. One that needs more ends the program with
-  a message that says so, unless the program handles `SIGSEGV` (on macOS `SIGBUS`) itself. A single C function whose own variables take more than
-  1 MiB may step over the guard below the stack and write into something else, as on any thread (not on Windows, whose compilers touch each page).
+  a message that says so, unless the program handles `SIGSEGV` (on macOS `SIGBUS`) itself. A C function with very large variables ends it the
+  same way. On Linux that takes a Pion newer than 0.2.0: in C that 0.2.0 or an older one compiled, and in a library that came compiled without
+  `-fstack-clash-protection`, a function whose own variables take more than 1 MiB may step over the guard below the stack and write into
+  something else, as on any thread.
 - A `Mutex` that somebody took while no `Io` with `Fibers` was open, and still has, is one this library knows nothing of: a
   task that wants it keeps its thread asleep until it is free. Open the `Io` first.
 - Files: a read that the page cache can answer and a write of up to 64 KiB through the cache are done at once, since the ring
@@ -432,21 +434,24 @@ The program stays the same there too. What is particular to it, beside what stan
 - A time limit or a `sleep` of up to a second ended at most 0.6 ms late there; longer ones end up to a clock tick late (16 ms), as all do without
   `Fibers`.
 
-### Tasks in `perf` and Instruments
+### Tasks in a profiler
 
 A profiler finds out who called whom in a task as it does in a thread: from the function that runs just then up to the first one of
-the task. Nothing has to be added for that. So it is with `perf` on Linux, and with Instruments and `sample` on macOS.
+the task. Nothing has to be added for that. So it is with `perf` on Linux, with Instruments and `sample` on macOS, and on both with
+`pionc run --profile`, if Pion is newer than 0.2.0. Up to that one it knows only the innermost function of a task.
 
 ```sh
+pionc run --profile .
+
 pionc build --release -o server .
 perf record --call-graph fp ./server
 perf report
 ```
 
-On Linux on x86-64 the C part of this library has no frame pointers, like most C there. So the time that is spent in it, with what the
-kernel does for it, stands in the picture by itself, and nothing tells for which task it was: about half of all samples in a small
-server. Two lines in the `pion.toml` of the program connect that as well. With them 99.8% of all samples went up to the first function
-of a task:
+On Linux on x86-64 the C part of this library has no frame pointers, like most C there. So in `perf` the time that is spent in it, with
+what the kernel does for it, stands in the picture by itself, and nothing tells for which task it was: about half of all samples in a
+small server. Two lines in the `pion.toml` of the program connect that as well (`pionc run --profile` needs none). With them 99.8% of
+all samples went up to the first function of a task:
 
 ```toml
 [link.dep.aio]
@@ -458,7 +463,6 @@ It works without them, too. Then only the stretch through this library's C part 
 - io_uring does in one go what several tasks asked for. All of that stands below the task that stopped last.
 - `--call-graph dwarf` shows no more, and what it wrote was 40 to 57 times as large.
 - On x86-64 the direct caller of a function that keeps no frame of its own is left out, as in any thread.
-- `pionc run --profile=cpu` shows only the innermost function of a task for now.
 
 ### What was measured of `Fibers`
 

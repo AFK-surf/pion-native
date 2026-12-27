@@ -483,9 +483,19 @@ static void fiber_ready(fiber *f) {
   f->queued = 1;
   f->led = 0;
 }
+/* `pionc run --profile` finds out who called whom only on a stack that it was told of, right before the jump and right behind it.
+ * Its runtime alone has these, and `pionc` sets PION_PROF for C that will run with it. */
+#if defined(PION_PROF) || defined(PION_AIO_TESTING)
+#define PROFILED
+void pion_prof_stack_switch(const void *low, const void *high, const void **was_low, const void **was_high);
+void pion_prof_stack_switched(void);
+#endif
 /* A stack that was idle may come back on another thread. These are no part of whoever calls them: the compiler would keep
  * where a thread's own things are, from before. */
 static JUMP void fiber_landed(void) {
+#ifdef PROFILED
+  pion_prof_stack_switched(); /* first, while nobody else can have the stack that was left */
+#endif
   sched *s = t_sched;
   fiber *me = s->cur, *left = s->left;
   if (left) {
@@ -597,6 +607,10 @@ PLAINLY void fiber_go(sched *s, fiber *to, int over, const int cores) {
   __tsan_switch_to_fiber(to->stack ? to->stack->shadow : to->shadow, 0);
 #endif
   if (cores) fiber_leaves(s, me, to, over); /* else no task here ever leaves this thread, and all have its counts */
+#ifdef PROFILED
+  const char *room = to->stack ? to->stack->low + FIBER_GUARD : NULL; /* the thread's own it knows */
+  pion_prof_stack_switch(room, room ? room + FIBER_ROOM : NULL, NULL, NULL);
+#endif
   fiber_jump(over ? &me->stack->at : &me->at, &to->at);
   fiber_landed();
 }
@@ -1239,7 +1253,7 @@ static int fiber_lookup(const char *name, const char *service, const struct addr
 }
 
 /* ---- A task that needs more stack than it has ---- */
-#define OUT_OF_STACK "aio: a task needs more stack than the 8 MiB it has (recursion without an end?)\n"
+#define OUT_OF_STACK "aio: a task needs more stack than the 8 MiB it has (recursion without an end, or C with very large variables?)\n"
 #ifdef _WIN32
 #define STACK_LEFT (64 << 10) /* what stays to say so */
 /* The program ends then as it would when a thread has no more, but Windows would do it without a word. */

@@ -1908,7 +1908,7 @@ static int push_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
         j->before_us = pts;
         av_frame_unref(j->before);
         av_frame_move_ref(j->before, f);
-        return 0;
+        return llabs(j->from_us - pts) <= CUT_NEAR_US ? show_before(j) : 0; // no other one follows so soon
     }
     if (pts == j->from_us) {
         av_frame_unref(j->before);

@@ -1,0 +1,2 @@
+| With `Fibers` on several cores, a thread on which two tasks mostly talked to each other passed its other tasks back and forth with another thread, up to 900 times a second. And one whose only task was always busy was given none of those that waited at another | How long tasks wait for their turn is measured right, so they move only where they have it sooner | Nothing |
+| 用 `Fibers` 跑多个核时，如果一个线程上有两个任务总在互相发消息，它的其他任务会在两个线程之间来回搬，一秒最多 900 次；如果一个线程上只有一个任务而且一直在忙，别的线程上排着队的任务也分不过来 | 任务要等多久才轮到，现在量得准了，只有搬过去能更早轮到时才搬 | 不用改 |

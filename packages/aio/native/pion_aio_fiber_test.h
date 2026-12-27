@@ -2801,6 +2801,32 @@ static void test_fiber_door(int64_t io) {
   for (int i = 0; i < CROWD; i++) closed += j[i].got == PION_AIO_E_CLOSED;
   IS(closed, CROWD - 40 - 4);
 }
+#ifdef __linux__
+/* Where the end of a listener wakes nobody who waits there (`is_deaf`) its bell does. That lies in the set of their thread too, and still
+ * does when the listener was taken out, since clients came that nobody waited for. */
+static void test_fiber_deaf(int64_t io) {
+  pion_aio_test_deaf(1);
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  fjob j[3];
+  pthread_t t;
+  IS(pion_aio_group_enter(io), 0);
+  do IS(pion_aio_accept(io, l, 1), PION_AIO_E_TIMED_OUT); while (!pion_aio_test_set_has(l)); /* on a busy machine that is over before it waits */
+  while (pion_aio_test_set_has(l)) {
+    int raw = raw_to(pion_aio_port(io, l));
+    is_there(pion_aio_test_fd(l));
+    IS(pion_aio_sleep(io, 1), 0);
+    pion_aio_close(io, pion_aio_accept(io, l, 0));
+    hang_up(raw);
+  }
+  for (int i = 0; i < 3; i++) { j[i] = (fjob){.f = at_door, .io = io, .a = l}; fgo(&j[i]); }
+  g_at.io = io;
+  CHECK(!pthread_create(&t, NULL, late_close, &l));
+  pion_aio_group_exit();
+  CHECK(!pthread_join(t, NULL));
+  for (int i = 0; i < 3; i++) IS(j[i].got, PION_AIO_E_CLOSED);
+  pion_aio_test_deaf(0);
+}
+#endif
 /* A crowd at the door while all inside are busy: it does not wait for a turn of all of them for each that comes in, nor do they
  * wait until the last one is in. */
 static int g_row, g_longest; /* so many came in since one of the others had its turn */
@@ -3456,6 +3482,9 @@ static void test_fibers(void) {
   RUN(test_fiber_crowd(io));
   RUN(test_chan(io));
   RUN(test_fiber_door(io));
+#ifdef __linux__
+  if (g_ringless) RUN(test_fiber_deaf(io));
+#endif
   RUN(test_fiber_door_busy(io));
   RUN(test_fiber_nested_cancel(io));
   RUN(test_fiber_cancels(io));

@@ -3238,6 +3238,45 @@ static void test_closed_under_batch(int64_t io) {
   pion_aio_batch_close(b);
   hang_up(raw);
 }
+#ifdef __linux__
+/* Whether the system tells whoever waits at a listener of its end. Linux does, gVisor does not. */
+static int door_tells(void) {
+  struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  struct pollfd p = {.fd = socket(AF_INET, SOCK_STREAM, 0), .events = POLLIN};
+  CHECK(!bind(p.fd, (struct sockaddr *)&a, sizeof a) && !listen(p.fd, 1) && !shutdown(p.fd, SHUT_RDWR));
+  int told = poll(&p, 1, 0);
+  close(p.fd);
+  return told;
+}
+/* Where it does not, the bell of the listener does, in whichever way somebody waits there. Where it does there is none: that would be
+ * one descriptor more for each. */
+static void before_door(void *p) { job *j = p; j->got[0] = pion_aio_accept(j->io, j->a, 10000); }
+static void *before_door_alone(void *p) { before_door(p); return NULL; }
+static void test_deaf(void) {
+  if (g_mode == PION_AIO_URING || (g_mode == PION_AIO_FIBERS && !g_ringless)) return; /* no such system has a ring */
+  int has_tasks = g_mode != PION_AIO_SINGLE;
+  int64_t io = io_open(4), l;
+  int fds = count_fds();
+  CHECK((l = pion_aio_listen(io, "127.0.0.1", 9, 0)) > 0);
+  IS(count_fds(), fds + 2 - door_tells());
+  pion_aio_close(io, l);
+  pion_aio_test_deaf(1);
+  CHECK((l = pion_aio_listen(io, "127.0.0.1", 9, 0)) > 0);
+  job in_task, alone = {.io = io, .a = l};
+  test_closed_under_batch(io);
+  IS(pion_aio_group_enter(io), 0);
+  if (has_tasks) go(&in_task, io, before_door, l, 0);
+  CHECK(!pthread_create(&alone.t, NULL, before_door_alone, &alone));
+  while (!others_sleep()) nap(1);
+  pion_aio_close(io, l);
+  done_with(&alone);
+  IS(alone.got[0], PION_AIO_E_CLOSED);
+  if (has_tasks) { done_with(&in_task); IS(in_task.got[0], PION_AIO_E_CLOSED); }
+  pion_aio_group_exit();
+  IS(pion_aio_shutdown(io), 0);
+  pion_aio_test_deaf(0);
+}
+#endif
 /* Many wait to be sent, and the peer resets the connection: every one is told. With so little room at both ends not one of them can
  * be through before the peer reads, and it never does. */
 static void test_reset_under_sends(int64_t io, int64_t l) {
@@ -3466,6 +3505,9 @@ static void test_backend(void) {
   IS(pion_aio_shutdown(io), 0);
   RUN(test_shutdown());
   RUN(test_close_own());
+#ifdef __linux__
+  RUN(test_deaf());
+#endif
   RUN(test_owned());
   if (mode != PION_AIO_SINGLE) {
     RUN(test_shutdown_closures());

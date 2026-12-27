@@ -66,9 +66,7 @@ static void things_forked(void) {
   for (int32_t i = SWEEP_FROM; i < g_used; i++) {
     slot *s = slot_at(i);
     int32_t kind = atomic_load(&s->state) & CLOSING ? 0 : atomic_load(&s->kind);
-#ifdef HAS_BELLS
-    if (kind == K_LISTENER || kind == K_UDP) atomic_store(&s->bell, -1);
-#endif
+    if (kind == K_LISTENER || kind == K_UDP) wake_left(atomic_exchange(&s->bell, -1));
     if (kind == K_TASK) wake_left(atomic_exchange(&((task *)s->p)->wake_fd, -1));
     if (kind == K_BATCH) batch_left(s->p);
   }

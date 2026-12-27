@@ -165,6 +165,11 @@ static void epoll_ask(sched *s, int64_t wait) {
   if (s->crewed) s->owed = 0; /* it is asked each turn */
 }
 
+/* EEXIST: the ring of a batch that is over, which the thread kept for this one, or the bell of a listener that was taken out. */
+static int32_t epoll_put(int set, int fd, uint32_t what, uint64_t h) {
+  struct epoll_event ev = {.events = what | EPOLLET, .data.u64 = h};
+  return epoll_ctl(set, EPOLL_CTL_ADD, fd, &ev) && (errno != EEXIST || epoll_ctl(set, EPOLL_CTL_MOD, fd, &ev)) ? -errno : 0;
+}
 /* Only for whoever has just tried and got EAGAIN, or has just made `fd`: see above. */
 static AWAY int32_t epoll_poll(int fd, short events, const slot *of, int64_t deadline) {
   sched *s = t_sched;
@@ -173,12 +178,11 @@ static AWAY int32_t epoll_poll(int fd, short events, const slot *of, int64_t dea
   in_set *at = set_place(&s->set, h, 1);
   if (!at) return -ENOMEM;
   if (at->of / IN_VAIN != h) { /* the kernel then tells of what is there already, too */
-    struct epoll_event ev = {.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, .data.u64 = h};
-    /* EEXIST: the ring of a batch that is over, which the thread kept for this one. */
-    if (epoll_ctl(s->set.fd, EPOLL_CTL_ADD, fd, &ev) && (errno != EEXIST || epoll_ctl(s->set.fd, EPOLL_CTL_MOD, fd, &ev))) {
-      if (s->set.fd < 0) wait_failed("epoll", errno);
-      return -errno;
-    }
+    int bell = atomic_load(&of->bell);
+    int32_t e = epoll_put(s->set.fd, fd, EPOLLIN | EPOLLOUT | EPOLLRDHUP, h);
+    if (!e && bell >= 0) e = epoll_put(s->set.fd, bell, EPOLLIN, h);
+    if (e && s->set.fd < 0) wait_failed("epoll", -e);
+    if (e) return e;
     at->of = h * IN_VAIN;
   }
   on_fd x = {.f = me, .at = at, .what = (uint32_t)events | EPOLLERR | EPOLLHUP | (events & POLLIN ? EPOLLRDHUP : 0)};

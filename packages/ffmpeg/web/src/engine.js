@@ -1,5 +1,5 @@
 // The engine as a page uses it. It knows nothing of what the page looks like; everything that takes
-// time happens in workers: one for single pictures, one for playing and one for the export.
+// time happens in workers. On a phone a single worker can take turns making stills and playing.
 //
 //   const engine = new Engine();
 //   const media = await engine.open(file);
@@ -83,8 +83,10 @@ class Remote {
 
   spawn() {
     if (this.worker !== undefined) return;
+    this.canShare = false;
     this.worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
     this.worker.onmessage = ({ data }) => {
+      if (data.canShare !== undefined) this.canShare = data.canShare;
       if (data.cache) this.onCache?.(data.cache);
       const call = this.waiting.get(data.id);
       if (call === undefined) {
@@ -130,7 +132,7 @@ class Remote {
         signal?.removeEventListener('abort', cancel);
         end(value);
       };
-      this.waiting.set(id, { resolve: ending(resolve), reject: ending(reject), onProgress });
+      this.waiting.set(id, { op, resolve: ending(resolve), reject: ending(reject), onProgress });
       this.worker.postMessage({ id, op, ...message });
       signal?.addEventListener('abort', cancel);
     });
@@ -176,6 +178,15 @@ export function isConstrainedMemory() {
   return false;
 }
 
+// Keep the whole Remote together: its open files, the ids of cancelled calls and the
+// handler that closes any of their pictures still on the way. Leave concurrent work alone.
+function lendWorker(engine, from, to) {
+  if (!engine.compact || to.worker || to.pinned || from.pinned || !from.worker || !from.canShare) return;
+  // A still being made when the pointer comes up can finish where it began.
+  for (const call of from.waiting.values()) if (call.op !== 'frame') return;
+  [engine.screen, engine.player] = [engine.player, engine.screen];
+}
+
 export class Engine {
   screen = new Remote();
   player = new Remote();
@@ -214,7 +225,7 @@ export class Engine {
   constructor({ prefer = {} } = {}) {
     this.prefer = prefer;
     this.compact = isConstrainedMemory();
-    this.screen.onCache = this.exporter.onCache = (cache) => this.mergeCache(cache);
+    this.screen.onCache = this.player.onCache = this.exporter.onCache = (cache) => this.mergeCache(cache);
     sweepPrivate().catch(() => {});
   }
 
@@ -318,6 +329,8 @@ class Media {
   /** Calls the worker for single pictures. It gets all there is to know of the file: it may be a new one. */
   ask(op, message, options) {
     this.check();
+    const { engine } = this;
+    if (op === 'frame' && engine.playing?.finished) lendWorker(engine, engine.player, engine.screen);
     return this.engine.screen.call(op, { file: this.file, compact: this.engine.compact, ...message }, options);
   }
 
@@ -808,7 +821,10 @@ class Media {
     }
     engine.clearPlayerIdle();
     if (engine.compact) {
-      if (!engine.screen.stopIfIdle()) engine.screen.tell('rest');
+      const { screen } = engine;
+      if (!prior) lendWorker(engine, screen, engine.player);
+      screen.tell('rest', { keepGpu: engine.player === screen });
+      engine.screen.stopIfIdle();
     } else {
       engine.screen.tell('rest', { keepGpu: true }); // the memory of single pictures is for what plays now
     }
@@ -980,8 +996,10 @@ class Media {
     this.asked?.abort();
     const { playing } = this.engine;
     if (playing?.media.uses(this, playing.edit) || playing?.takingOver?.media.uses(this, playing.takingOver.edit)) playing.stop();
-    const { screen } = this.engine;
-    this.closing ??= screen.worker === undefined ? Promise.resolve() : screen.call('close', { media: this.id, compact: this.engine.compact });
+    // On a phone either worker may have kept previews of this file.
+    const { screen, player, compact } = this.engine;
+    this.closing ??= Promise.all((compact ? [screen, player] : [screen])
+      .filter((r) => r.worker).map((r) => r.call('close', { media: this.id, compact }))).then(() => {});
     this._denoiseJob?.abort.abort();
     const hold = this._denoisedPlace;
     this._denoisedPlace = null;

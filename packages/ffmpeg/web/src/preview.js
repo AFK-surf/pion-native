@@ -56,6 +56,8 @@ export class Preview {
     });
     await before;
     try {
+      const first = what.starting?.();
+      if (first) await first;
       what.signal?.throwIfAborted();
       if (this.job === null) throw Object.assign(new Error('An earlier picture failed.'), { late: true });
       return await this.make(what);
@@ -124,7 +126,7 @@ export class Preview {
       if (samePicture) return draw();
       this.kept = null;
       try {
-        await this.decodeForCard(us, signal);
+        await this.decodeForCard(us, signal, what.starting);
       } catch (error) {
         this.resetCursor();
         signal?.throwIfAborted();
@@ -199,7 +201,7 @@ export class Preview {
   }
 
   /** Decodes to `us` and loads the picture into `painter`, continuing without seeking on short forward scrubs. */
-  async decodeForCard(us, signal) {
+  async decodeForCard(us, signal, starting) {
     const { job, painter } = this;
     const bell = new Bell();
     let best = null;
@@ -284,6 +286,8 @@ export class Preview {
         while (this.dec.waiting > (pastPackets > 0 ? 4 : 8) && cursor.failure === null && !(passed = drain())) {
           await orAbort(bell.wait());
         }
+        const first = starting?.();
+        if (first) await orAbort(first);
         check();
         if (passed || (passed = drain())) break;
         const step = job.step();
@@ -302,6 +306,8 @@ export class Preview {
           check();
         }
       }
+      const first = starting?.();
+      if (first) await orAbort(first);
       check();
       if (best === null && cursor.bestTs === -Infinity) throw browserError('decode', new Error('no picture'));
       if (best !== null) {

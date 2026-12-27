@@ -157,7 +157,7 @@ export class Engine {
   denoisedPlaces = new Set();
   probeCache = {};
   soundCalibration = {};
-  encoderMemory = { broken: [], preferred: {} };
+  encoderMemory = { broken: [], preferred: {}, reorders: {} };
   playerIdleTimer = null;
 
   clearPlayerIdle() {
@@ -171,6 +171,7 @@ export class Engine {
     if (!memory) return;
     for (const key of memory.broken ?? []) if (!this.encoderMemory.broken.includes(key)) this.encoderMemory.broken.push(key);
     if (memory.preferred) Object.assign(this.encoderMemory.preferred, memory.preferred);
+    if (memory.reorders) Object.assign(this.encoderMemory.reorders, memory.reorders);
   }
 
   mergeCache(cache) {

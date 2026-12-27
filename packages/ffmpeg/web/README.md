@@ -444,7 +444,7 @@ These were tried on `test/smoke.html`:
 | MPEG-4 Part 2 | FFmpeg | FFmpeg | FFmpeg |
 | HDR in HEVC | browser on a Mac | browser, with 8 bits: up to 7 of 255 off | FFmpeg |
 | HDR in VP9 | browser | FFmpeg: the pictures of the browser have no format | FFmpeg: those of the browser are 8-bit RGB, with bands |
-| encoding as H.264 | browser | browser | browser; its first try puts pictures out of order, the second, as Baseline, is good |
+| encoding as H.264 | browser | browser | browser, in the Baseline profile: in the others it puts pictures out of order |
 
 **Safari** can do all of it. Installing from the package, showing a picture, cutting and exporting were done in Safari 27.2 on a
 Mac. Playing was tried with clicks of the mouse in the WebKit of macOS 27.2.1 and 27.3, which Safari is made of, not in a window of

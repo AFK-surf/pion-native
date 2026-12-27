@@ -12,8 +12,9 @@ let release;
 
 // What a test may ask for by `{ fault: 'counts' }`: pictures the browser decoded, copied into FFmpeg's memory and drawn on
 // the graphics card, the most of these that it still had to draw, decoders and pictures of theirs that nobody closed yet, the
-// most decoders at once, bytes read of files, the milliseconds spent in FFmpeg, and its memory.
-const counts = { fault: 'counts', decoded: 0, copied: 0, drawn: 0, asked: 0, decoders: 0, mostDecoders: 0, held: 0, read: 0, ffmpegMs: 0, memoryBytes: 0 };
+// most decoders at once, bytes read of files, pictures that an encoder gave ahead of others, the milliseconds spent in FFmpeg, and its
+// memory.
+const counts = { fault: 'counts', decoded: 0, copied: 0, drawn: 0, asked: 0, decoders: 0, mostDecoders: 0, held: 0, read: 0, swapped: 0, ffmpegMs: 0, memoryBytes: 0 };
 let memory = null;
 // And `bitmaps`: those that the worker made, and neither closed nor gave away.
 let bitmaps = [];
@@ -30,6 +31,7 @@ if (typeof OffscreenCanvas !== 'undefined') {
 // Ahead of the worker's own handler, which does not see these.
 let rangeKeys = 0;
 let made = 0; // decoders since a fault was armed that is for one of them
+let encoders = 0; // and encoders
 addEventListener('message', (event) => {
   if (event.data.fault === undefined) return;
   event.stopImmediatePropagation();
@@ -37,7 +39,7 @@ addEventListener('message', (event) => {
   else if (event.data.fault === 'counts') postMessage({ ...counts, bitmaps: bitmaps.filter((one) => one.width > 0).length, memoryBytes: memory?.buffer.byteLength ?? 0 });
   else {
     if (event.data.fault === 'range') rangeKeys = 0;
-    if (event.data.of !== undefined) made = 0;
+    if (event.data.of !== undefined) made = encoders = 0;
     armed.set(event.data.fault, event.data);
   }
 });
@@ -204,7 +206,7 @@ for (const name of ['instantiate', 'instantiateStreaming']) {
 }
 
 // `pictures`, for as long as the worker lives: the page is sent each picture that goes to the browser's encoder, as
-// `{ fault: 'encoded' }`.
+// `{ fault: 'encoded' }`, also the small one with which `inOrder` tries it.
 if (typeof VideoEncoder !== 'undefined') {
   const { encode } = VideoEncoder.prototype;
   VideoEncoder.prototype.encode = function (picture, options) {
@@ -532,8 +534,8 @@ if (typeof VideoDecoder !== 'undefined') {
   };
 }
 
-/** Rewrites the first Annex B H.264 SPS NAL unit to carry `video_full_range_flag = fullRange ? 1 : 0`. */
-function rewriteAnnexbSpsRange(bytes, fullRange) {
+/** Where the first Annex B H.264 SPS NAL unit of `bytes` begins and ends, or null. */
+function annexbSpsAt(bytes) {
   let spsStart = -1;
   let spsEnd = -1;
   for (let i = 0; i + 3 < bytes.length; i++) {
@@ -553,8 +555,23 @@ function rewriteAnnexbSpsRange(bytes, fullRange) {
     if (start < end && (bytes[start] & 0x1f) === 7) { spsStart = start; spsEnd = end; break; }
     i = end - 1;
   }
-  if (spsStart < 0) return bytes;
-  const nalu = bytes.subarray(spsStart, spsEnd);
+  return spsStart < 0 ? null : [spsStart, spsEnd];
+}
+
+/** `bytes` with `sps` in the place of the SPS that lies from `start` to `end`. */
+function withSps(bytes, [start, end], sps) {
+  const out = new Uint8Array(start + sps.length + (bytes.length - end));
+  out.set(bytes.subarray(0, start), 0);
+  out.set(sps, start);
+  out.set(bytes.subarray(end), start + sps.length);
+  return out;
+}
+
+/** Rewrites the first Annex B H.264 SPS NAL unit to carry `video_full_range_flag = fullRange ? 1 : 0`. */
+function rewriteAnnexbSpsRange(bytes, fullRange) {
+  const at = annexbSpsAt(bytes);
+  if (at === null) return bytes;
+  const nalu = bytes.subarray(...at);
   const rbsp = [];
   for (let i = 1, zeros = 0; i < nalu.length; i++) {
     const b = nalu[i];
@@ -605,31 +622,37 @@ function rewriteAnnexbSpsRange(bytes, fullRange) {
     newNal.push(b);
     zeros = b === 0 ? zeros + 1 : 0;
   }
-  const out = new Uint8Array(spsStart + newNal.length + (bytes.length - spsEnd));
-  out.set(bytes.subarray(0, spsStart), 0);
-  out.set(newNal, spsStart);
-  out.set(bytes.subarray(spsEnd), spsStart + newNal.length);
-  return out;
+  return withSps(bytes, at, newNal);
 }
 
-// `encoder`: it cannot be configured (`after` 0), or gives up after that many pictures.
+// What Firefox writes on Windows, in High: one picture may come ahead of others.
+const SAYS_REORDER = Uint8Array.from('6764001eac2cac0a02ff9610000003001000000303c0da08845380'.match(/../g), (byte) => parseInt(byte, 16));
+
+// `encoder`: it cannot be configured (`after` 0), or gives up after that many pictures. With `of` only the one of that number.
 // `drop`: silently swallows the `at`-th encoded chunk without raising an error (simulates realtime VBV frame drops).
 // `badts`: alters the `at`-th encoded chunk's timestamp (simulates timestamp mismatch).
 // `range`: rewrites the `at`-th keyframe's Annex B SPS `video_full_range_flag` (simulates Safari full-range encoding).
 // `onekey`: it makes no key picture but the first.
 // `reorder`: an encoder that gives every other picture before the one ahead of it, as one with B pictures
-// does. With `always` it does so in the Baseline profile too, which has none.
+// does. With `always` it does so in the Baseline profile too, which has none. With `says` its headers say so, as Firefox's do
+// on Windows and Linux, and with `alone` the browser has no Baseline.
 if (typeof VideoEncoder !== 'undefined') {
   const Real = VideoEncoder;
   self.VideoEncoder = class extends Real {
+    static async isConfigSupported(config) {
+      if (armed.get('reorder')?.alone && config.codec.startsWith('avc1.42')) return { supported: false, config };
+      return super.isConfigSupported(config);
+    }
+
     constructor({ output, error }) {
+      const nth = ++encoders;
       let held = null;
       let given = 0;
       super({
         output: (chunk, meta) => {
           given++;
           const encFault = armed.get('encoder');
-          if (encFault !== undefined && given === encFault.after) {
+          if (encFault !== undefined && given === encFault.after && (encFault.of ?? nth) === nth) {
             if (!encFault.always) take('encoder');
             this.close();
             return error(new DOMException('Encoding error.', 'EncodingError'));
@@ -662,14 +685,23 @@ if (typeof VideoEncoder !== 'undefined') {
               type: chunk.type, timestamp: chunk.timestamp + (badts.delta ?? 1_000_000), duration: chunk.duration, data: copy,
             }), meta);
           }
+          if (this.reorders && armed.get('reorder')?.says && chunk.type === 'key') {
+            const copy = new Uint8Array(chunk.byteLength);
+            chunk.copyTo(copy);
+            return output(new EncodedVideoChunk({
+              type: chunk.type, timestamp: chunk.timestamp, duration: chunk.duration, data: withSps(copy, annexbSpsAt(copy), SAYS_REORDER),
+            }), meta);
+          }
           if (!this.reorders || chunk.type === 'key') return output(chunk, meta);
           if (held === null) return void (held = chunk);
+          counts.swapped++;
           output(chunk);
           output(held);
           held = null;
         },
         error,
       });
+      this.nth = nth;
     }
 
     encode(picture, options) {
@@ -690,7 +722,7 @@ if (typeof VideoEncoder !== 'undefined') {
 
     configure(config) {
       const encFault = armed.get('encoder');
-      if (encFault !== undefined && encFault.after === 0) {
+      if (encFault !== undefined && encFault.after === 0 && (encFault.of ?? this.nth) === this.nth) {
         if (!encFault.always) take('encoder');
         throw new DOMException('Not now.', 'NotSupportedError');
       }

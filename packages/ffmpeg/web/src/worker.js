@@ -10,7 +10,7 @@ import { loadFfmpeg } from './load.js';
 import { LOUDNESS_RATE, LoudnessMeter } from './loudness.js';
 import { openOutput } from './files.js';
 import { besideAt, besideEdit, canvasOf, complete, editedSize, fadedTo, fitInside, joinOf, outputRate, overAt, shownAt } from './edit.js';
-import { decoderFor, nextEncoder, readEncoderMemory, rememberBrokenEncoder, rememberGoodEncoder, seedEncoderMemory } from './codecs.js';
+import { decoderFor, inOrder, nextEncoder, readEncoderMemory, rememberBrokenEncoder, rememberGoodEncoder, seedEncoderMemory } from './codecs.js';
 import { makeGif } from './gif.js';
 import { canvasSpace, Joiner } from './join.js';
 import { play } from './play.js';
@@ -714,7 +714,7 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
   }
   const how = await inputsOf(sourcesOf(file), edit, file.prefer, { likeJoined: isGif }); // a GIF cannot say that its colours are others
   const { inputs } = how;
-  let encoder = isGif || inputs[0].stream === null ? null : await outsideEncoder(size, file.prefer);
+  let encoder = isGif || inputs[0].stream === null ? null : await inOrder(await outsideEncoder(size, file.prefer), signal);
   let firstBroken = null;
   const transcodeHasOutSound = !isGif && (sounds.length > 0 || (sound && inputs.some((one) => one.info.audio !== null)));
   for (;;) {

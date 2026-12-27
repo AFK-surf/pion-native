@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { bridgeEncoderFor, bridgeRangeMatches, Decoder, decoderFor, encoderFor, h264SpsInfo, hevcSpsInfo, isBrokenEncoder, nextEncoder, normalizeBridgeChunk, readEncoderMemory, rememberBrokenEncoder, rememberGoodEncoder, resetBrokenEncoders, seedEncoderMemory } from '../src/codecs.js';
+import { bridgeEncoderFor, bridgeRangeMatches, Decoder, decoderFor, encoderFor, h264SpsInfo, hevcSpsInfo, inOrder, isBrokenEncoder, nextEncoder, normalizeBridgeChunk, readEncoderMemory, rememberBrokenEncoder, rememberGoodEncoder, resetBrokenEncoders, seedEncoderMemory } from '../src/codecs.js';
 import { copiedPictures, isHevcBridgeWorthwhile, largestSize, packetsOf, planCopy, probeBridgeFullRange, soundStays } from '../src/copy.js';
 import { cellsOf, coverContains, coverGrid, coverRect, coverStrength, heldBy } from '../src/cover.js';
 import { encodeWavInt16, interleaveInt16, isIdenticalChannels, makeSilentWavBlob, makeWavHeader, planChunks, prependReverseWarmup, RNNOISE_FRAME, WARMUP_FRAMES } from '../src/denoise.js';
@@ -18,7 +18,7 @@ import { COPY, CUT, FfmpegError, Reader, STEP } from '../src/ffmpeg.js';
 import { StallWatch } from '../src/stall.js';
 import { bicubicDownscaleStrip, copyPictures, Pump, push, transcode } from '../src/transcode.js';
 import { BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, coversAt, cubicOf, editedSize, entersOf, fadedTo, flipped, frameStartUs, framesUntil, gifSize, isSeen, jobParts, jobViews, joinOf, LOOKS, overAt, overBox, overlayBox, overlayLayout, oversOf, paintFor, picturesStay, placeBehind, placeOf, shapeFilters, shownAt, soundFilters, surfaceReadSize, turned, uprightSize, videoFilters, viewsOf, withPicture } from '../src/edit.js';
-import { EngineError } from '../src/engine.js';
+import { Engine, EngineError } from '../src/engine.js';
 import { openOutput } from '../src/files.js';
 import { Duck, DUCK_WARMUP_SPANS_US, heard, Mix, mixFor } from '../src/mix.js';
 import { boxAround, easePopEnter, isMoving, motionAt, motionDurs, poseAt, restOf } from '../src/motion.js';
@@ -2369,20 +2369,20 @@ test('h264SpsInfo parses VUI colour range with VUI, without VUI, and across emul
   // 1. With VUI (limited BT.709 and full BT.601), both Annex B and AVCC.
   const lim709 = buildSps({ vui: { fullRange: false, primaries: 1, transfer: 1, matrix: 1 } });
   const full601 = buildSps({ profile: 66, vui: { fullRange: true, primaries: 6, transfer: 6, matrix: 6 } });
-  assert.deepEqual(h264SpsInfo(asAnnexB(lim709)), { interlaced: false, fullRange: false, primaries: 1, transfer: 1, matrix: 1 });
-  assert.deepEqual(h264SpsInfo(asAvcc(lim709)), { interlaced: false, fullRange: false, primaries: 1, transfer: 1, matrix: 1 });
-  assert.deepEqual(h264SpsInfo(asAnnexB(full601)), { interlaced: false, fullRange: true, primaries: 6, transfer: 6, matrix: 6 });
+  assert.deepEqual(h264SpsInfo(asAnnexB(lim709)), { interlaced: false, fullRange: false, primaries: 1, transfer: 1, matrix: 1, reorder: null });
+  assert.deepEqual(h264SpsInfo(asAvcc(lim709)), { interlaced: false, fullRange: false, primaries: 1, transfer: 1, matrix: 1, reorder: null });
+  assert.deepEqual(h264SpsInfo(asAnnexB(full601)), { interlaced: false, fullRange: true, primaries: 6, transfer: 6, matrix: 6, reorder: null });
 
   // 2. Without VUI (defaults to limited range, unspecified colour tags).
   const noVui = buildSps({ vui: null });
-  assert.deepEqual(h264SpsInfo(asAnnexB(noVui)), { interlaced: false, fullRange: false, primaries: 2, transfer: 2, matrix: 2 });
+  assert.deepEqual(h264SpsInfo(asAnnexB(noVui)), { interlaced: false, fullRange: false, primaries: 2, transfer: 2, matrix: 2, reorder: null });
 
   // 3. With emulation prevention bytes (00 00 03) inside VUI Extended_SAR right before video_signal_type.
   const epbSps = buildSps({ extendedSar: [0x0000, 0x0001], vui: { fullRange: true, primaries: 1, transfer: 1, matrix: 1 } });
   let hasEpb = false;
   for (let i = 0; i + 2 < epbSps.length; i++) if (epbSps[i] === 0 && epbSps[i + 1] === 0 && epbSps[i + 2] === 3) hasEpb = true;
   assert.equal(hasEpb, true, 'test fixture must exercise 00 00 03 emulation prevention bytes');
-  assert.deepEqual(h264SpsInfo(asAnnexB(epbSps)), { interlaced: false, fullRange: true, primaries: 1, transfer: 1, matrix: 1 });
+  assert.deepEqual(h264SpsInfo(asAnnexB(epbSps)), { interlaced: false, fullRange: true, primaries: 1, transfer: 1, matrix: 1, reorder: null });
 
   // 4. Both mismatch directions in bridgeRangeMatches (limited vs full and full vs limited).
   assert.equal(bridgeRangeMatches({ fullRange: false }, false), true);
@@ -2390,6 +2390,200 @@ test('h264SpsInfo parses VUI colour range with VUI, without VUI, and across emul
   assert.equal(bridgeRangeMatches({ fullRange: false }, true), false);
   assert.equal(bridgeRangeMatches({ fullRange: true }, true), true);
   assert.equal(bridgeRangeMatches(null, false), false);
+});
+
+// The headers of H.264 that encoders wrote for pictures of 640 x 360.
+const HEADERS = {
+  windows: { high: '6764001eac2cac0a02ff9610000003001000000303c0da08845380', main: '674d401e965605017fcb08000003000800000301e06d044229c0', baseline: '6742c01e95b0280bfe5840000003004000000f03682211b8' }, // Firefox
+  linux: { high: '6764001eacd940a02ff9610000030001001e84800f162d96', main: '674d401eeca05017fcb08000000300800f4240078b16cb', baseline: '6742c01ed900a02ff9610000030001001e84800f162e48' }, // Firefox
+  chrome: { high: '67640c1eac18d01405ff2cd40404181e1108d4', main: '674d4c1e8c680a02ff966a02020c0f08846a', baseline: '6742c01e8c680a02ff966a02020c0f08846a' },
+  mac: { high: '2764001eac5230280bfe5c05a8101011856bdef808', main: '274d401ea9181405ff2e02d4080808c2b5ef7c04', baseline: '2742e01ea9181405ff2e02d4080808c2b5ef7c04' }, // Firefox
+  safari: { high: '2764001eac5680a02ff950', main: '274d001eab405017fca8', baseline: '2742001eab405017fca8' },
+};
+const headerOf = (nal) => Uint8Array.from([0, 0, 0, 1, ...Buffer.from(nal, 'hex'), 0, 0, 0, 1, 0x68, 0xee]);
+
+test('h264SpsInfo tells how many pictures may come ahead of others, where the header says it', () => {
+  const said = Object.fromEntries(Object.entries(HEADERS).map(([by, all]) => [by, Object.values(all).map((nal) => h264SpsInfo(headerOf(nal)).reorder)]));
+  assert.deepEqual(said, { windows: [1, 1, 0], linux: [2, 2, 0], chrome: [0, 0, 0], mac: [null, null, null], safari: [null, null, null] });
+  // By x264, with all that can stand before it but the buffers of the slices; and with three B pictures of which none refers to another.
+  assert.equal(h264SpsInfo(headerOf('6764001eacd940a02ff9701294000003000400000300c9898003d090007a12930c01e2c5b2c0')).reorder, 2);
+  assert.equal(h264SpsInfo(headerOf('6764001eacd100a02ff97011000003000100000300328f162d12')).reorder, 1);
+
+  const put = (bits, val, n) => { for (let i = n - 1; i >= 0; i--) bits.push(Number((BigInt(val) >> BigInt(i)) & 1n)); };
+  const putUe = (bits, val) => put(bits, val + 1, 2 * Math.floor(Math.log2(val + 1)) + 1);
+  const spsOf = ({ poc, chroma, timing, buffers, restriction }) => {
+    const bits = [];
+    put(bits, 0x4d001e, 24);
+    putUe(bits, 0); putUe(bits, 0); // seq_parameter_set_id, log2_max_frame_num_minus4
+    putUe(bits, poc);
+    if (poc === 0) putUe(bits, 2);
+    if (poc === 1) { put(bits, 0, 1); putUe(bits, 3); putUe(bits, 4); putUe(bits, 2); putUe(bits, 5); putUe(bits, 6); }
+    putUe(bits, 4); put(bits, 0, 1); putUe(bits, 39); putUe(bits, 22); // references, gaps, size
+    put(bits, 0b1101, 4); // frame_mbs_only, direct_8x8_inference, no cropping, VUI
+    put(bits, 0b001, 3); put(bits, 0b10111, 5); put(bits, 0x060606, 24); // no shape, no overscan, colours: SMPTE 170M in full range
+    put(bits, chroma ? 1 : 0, 1);
+    if (chroma) { putUe(bits, 1); putUe(bits, 2); }
+    put(bits, timing ? 1 : 0, 1);
+    if (timing) { put(bits, 0xffffffff, 32); put(bits, 0x80000001, 32); put(bits, 1, 1); }
+    for (const count of buffers) {
+      put(bits, count > 0 ? 1 : 0, 1);
+      if (count === 0) continue;
+      putUe(bits, count - 1);
+      put(bits, 0x34, 8);
+      for (let i = 0; i < count; i++) { putUe(bits, 70000 + i); putUe(bits, 5); put(bits, i & 1, 1); }
+      put(bits, 0b10111_10111_10111_11000, 20);
+    }
+    if (buffers.some((count) => count > 0)) put(bits, 1, 1);
+    put(bits, 1, 1); // pic_struct_present_flag
+    put(bits, restriction === null ? 0 : 1, 1);
+    if (restriction !== null) { put(bits, 1, 1); for (const n of [2, 1, 11, 11, restriction, 4]) putUe(bits, n); }
+    put(bits, 1, 1);
+    while (bits.length % 8 !== 0) bits.push(0);
+    const nal = [0x67];
+    for (let i = 0, zeros = 0; i < bits.length; i += 8) {
+      const b = parseInt(bits.slice(i, i + 8).join(''), 2);
+      if (zeros === 2 && b <= 3) { nal.push(3); zeros = 0; }
+      nal.push(b);
+      zeros = b === 0 ? zeros + 1 : 0;
+    }
+    return Buffer.from(nal).toString('hex');
+  };
+  const colours = { interlaced: false, fullRange: true, primaries: 6, transfer: 6, matrix: 6 };
+  for (const poc of [0, 1, 2]) for (const chroma of [false, true]) for (const timing of [false, true]) for (const nal of [0, 1, 32]) for (const vcl of [0, 2]) for (const restriction of [null, 0, 1, 16]) {
+    const header = { poc, chroma, timing, buffers: [nal, vcl], restriction };
+    assert.deepEqual(h264SpsInfo(headerOf(spsOf(header))), { ...colours, reorder: poc === 2 ? 0 : restriction }, JSON.stringify(header));
+  }
+  // One that breaks off says no more than what is there, and never another number.
+  const whole = spsOf({ poc: 0, chroma: true, timing: true, buffers: [2, 1], restriction: 3 });
+  const answers = new Set();
+  for (let n = 2; n < whole.length; n += 2) {
+    const info = h264SpsInfo(headerOf(whole.slice(0, n)));
+    if (info !== null) assert.deepEqual({ ...info, reorder: null }, { ...colours, reorder: null }, `${n / 2} bytes`);
+    answers.add(info === null ? 'nothing' : info.reorder);
+  }
+  assert.deepEqual([...answers], ['nothing', null, 3]);
+});
+
+test('an encoder that says it puts pictures ahead of others gives way to Baseline before the first one of a film', async () => {
+  const kept = ['VideoEncoder', 'VideoFrame', 'setInterval'].map((name) => [name, globalThis[name]]);
+  const now = performance.now;
+  const open = new Set(); // encoders and pictures that nobody closed
+  let tried = [];
+  let [gives, takes] = [null, /./];
+  globalThis.VideoFrame = class {
+    constructor(data, { codedWidth, codedHeight }) {
+      if (gives === 'no picture') throw new TypeError('As the test wants it.');
+      assert.equal(data.length, (codedWidth * codedHeight * 3) / 2);
+      open.add(this);
+    }
+    close() { open.delete(this); }
+  };
+  globalThis.VideoEncoder = class {
+    static async isConfigSupported({ codec, hardwareAcceleration = '' }) { return { supported: takes.test(`${codec} ${hardwareAcceleration}`) }; }
+    encodeQueueSize = 0;
+    state = 'unconfigured';
+    constructor(to) { this.to = to; open.add(this); }
+    configure(config) {
+      tried.push(config);
+      if (gives === 'no encoder') throw new TypeError('As the test wants it.');
+      this.state = 'configured';
+    }
+    encode() { this.encodeQueueSize = 1; }
+    async flush() {
+      if (gives === 'nothing') return new Promise(() => {});
+      this.encodeQueueSize = 0;
+      if (gives === 'an error') return this.to.error(new Error('As the test wants it.'));
+      const bytes = headerOf(gives);
+      return this.to.output({ type: 'key', byteLength: bytes.length, copyTo: (to) => to.set(bytes) }, {});
+    }
+    close() { this.state = 'closed'; open.delete(this); }
+  };
+  const configOf = (codec, more = {}) => ({ codec, width: 1920, height: 1080, framerate: 30, bitrate: 8_000_000, latencyMode: 'quality', avc: { format: 'annexb' }, ...more });
+  const [high, main] = [configOf('avc1.640028'), configOf('avc1.4d0028')];
+  const asked = async (config, signal) => {
+    const before = tried.length;
+    const result = await inOrder(config, signal);
+    assert.equal(open.size, 0, 'something was left open');
+    return [result, tried.length - before];
+  };
+  const fresh = (what, all = /./) => { resetBrokenEncoders(); [gives, takes, tried] = [what, all, []]; };
+  try {
+    // Firefox on Windows says 1, on Linux 2: Baseline from the start, and a small picture says so once for all films.
+    for (const by of ['windows', 'linux']) for (const [config, name] of [[high, 'high'], [main, 'main']]) {
+      fresh(HEADERS[by][name]);
+      assert.deepEqual(await asked(config), [{ ...config, codec: 'avc1.42e028' }, 1], `${by}, ${name}`);
+      assert.deepEqual([tried[0].codec, tried[0].width, tried[0].height, tried[0].bitrate], [config.codec, 256, 256, 500_000]);
+      const small = { ...config, codec: config.codec.replace('28', '1e'), width: 640, height: 100 };
+      assert.deepEqual(await asked(small), [{ ...small, codec: 'avc1.42e01e' }, 0]);
+      assert.equal(isBrokenEncoder(config), false);
+      // A compact device discards its exporter after use. Reuse the probe, but check the next size independently.
+      const engine = new Engine();
+      engine.mergeEncoderMemory(readEncoderMemory());
+      resetBrokenEncoders();
+      seedEncoderMemory(structuredClone(engine.encoderMemory));
+      assert.deepEqual(await asked(config), [{ ...config, codec: 'avc1.42e028' }, 0]);
+      takes = /^avc1\.(?!42)/;
+      assert.deepEqual(await asked(small), [small, 0]);
+      assert.equal(isBrokenEncoder(config), false);
+      engine.close();
+      // Keep the original path if Baseline is unavailable, even if a second High encoder is supported.
+      fresh(HEADERS[by][name], /^avc1\.(?!42)/);
+      assert.deepEqual(await asked(config), [config, 1]);
+      fresh(HEADERS[by][name], /prefer-software/);
+      assert.deepEqual(await asked(config), [{ ...config, codec: 'avc1.42e028', hardwareAcceleration: 'prefer-software' }, 1]);
+      fresh(HEADERS[by][name], / $/);
+      assert.deepEqual(await asked({ ...config, hardwareAcceleration: 'prefer-software' }), [{ ...config, hardwareAcceleration: 'prefer-software' }, 1]);
+    }
+    // No more than the level of a small film allows.
+    fresh(HEADERS.windows.high);
+    await asked(configOf('avc1.64000a', { width: 98, height: 51, bitrate: 200_000 }));
+    assert.deepEqual([tried[0].width, tried[0].height, tried[0].bitrate], [98, 64, 200_000]);
+    // One that says it does not, or says nothing, stays the one it was.
+    for (const by of ['chrome', 'mac', 'safari']) {
+      fresh(HEADERS[by].high);
+      assert.deepEqual([await asked(high), await asked(high)], [[high, 1], [high, 0]], by);
+      const snap = readEncoderMemory();
+      resetBrokenEncoders();
+      seedEncoderMemory(snap);
+      assert.deepEqual(await asked(high), [high, 0], by);
+    }
+    // So does one that fails, and the next film asks again.
+    for (const how of ['an error', 'no encoder', 'no picture']) {
+      fresh(how);
+      const times = how === 'no picture' ? 0 : 1;
+      assert.deepEqual([await asked(high), await asked(high)], [[high, times], [high, times]], how);
+      gives = HEADERS.windows.high;
+      assert.deepEqual(await asked(high), [{ ...high, codec: 'avc1.42e028' }, 1], how);
+      assert.equal(isBrokenEncoder(high), false);
+    }
+    // HEVC and Baseline are not asked, nor is what is not there.
+    fresh(HEADERS.windows.high);
+    for (const config of [configOf('hvc1.1.6.L120.B0'), configOf('avc1.42e028'), null]) assert.deepEqual(await asked(config), [config, 0]);
+    // From one that gives nothing it goes on after four seconds, which take a fiftieth of that here, and nobody asks it again.
+    fresh('nothing');
+    const began = now.call(performance);
+    performance.now = () => began + (now.call(performance) - began) * 50;
+    globalThis.setInterval = (work, ms) => kept[2][1](work, ms / 50);
+    assert.deepEqual(await asked(high), [{ ...high, codec: 'avc1.42e028' }, 1]);
+    assert.equal(isBrokenEncoder(high), true);
+    assert.equal((await encoderFor({ width: 1920, height: 1080, fps: 30, bitRate: 8e6 })).codec, 'avc1.42e028');
+    assert.deepEqual(await asked(high), [{ ...high, codec: 'avc1.42e028' }, 0]);
+    // Who cancels meanwhile hears so, and it says nothing about the encoder.
+    for (const late of [false, true]) {
+      fresh('nothing');
+      const stop = new AbortController();
+      const asking = asked(high, stop.signal);
+      if (late) await new Promise((resolve) => setTimeout(resolve, 5));
+      stop.abort(new Error('enough'));
+      await assert.rejects(asking, /enough/);
+      assert.equal(open.size, 0, 'something was left open');
+      assert.equal(isBrokenEncoder(high), false);
+    }
+  } finally {
+    resetBrokenEncoders();
+    delete performance.now;
+    for (const [name, was] of kept) if (was === undefined) delete globalThis[name]; else globalThis[name] = was;
+  }
 });
 
 test('the pictures behind a cut never go from the decoder to the encoder of a browser as RGB', async () => {
@@ -2681,6 +2875,71 @@ test('StallWatch detects stalled encoders while ignoring slow progress and backg
   assert.equal(w3.stalled, false);
   for (let t = 24_000; t <= 27_000; t += 500) assert.equal(w3.tick(8, t), false);
   assert.equal(w3.tick(8, 27_500), true);
+});
+
+test('StallWatch lets an encoder look ahead, and still finds one that has stopped', () => {
+  // As the pump feeds: the next one as soon as one is taken, so the queue always reads 8. `take(n, ms)`: n more taken, one each `ms`, ticks between.
+  const fill = (options) => {
+    const w = new StallWatch(options);
+    let [now, next, fed] = [0, 500, 0];
+    let isStalled = false;
+    const until = (t, queue) => {
+      for (; next <= t; next += 500) isStalled ||= w.tick(queue, next);
+      now = t;
+    };
+    const take = (n, ms) => {
+      for (let i = 0; i < n; i++) {
+        until(now + ms, 8);
+        w.fed(8, now);
+        fed++;
+      }
+    };
+    for (; fed < 8; fed++) w.fed(fed + 1, 0);
+    return { w, take, until, at: () => now, isStalled: () => isStalled };
+  };
+  // Slow and far ahead: 50 taken in 8 s and none given.
+  const slow = fill();
+  slow.take(50, 160);
+  assert.equal(slow.isStalled(), false);
+  // From then on it takes none: found after 4 s, as before.
+  slow.until(slow.at() + 3400, 8);
+  assert.equal(slow.isStalled(), false);
+  slow.until(slow.at() + 1200, 8);
+  assert.equal(slow.isStalled(), true);
+
+  // One that takes whatever it gets and gives nothing is found too, only later.
+  const greedy = fill();
+  greedy.take(100, 160);
+  assert.equal(greedy.isStalled(), false);
+  greedy.take(40, 160);
+  assert.equal(greedy.isStalled(), true);
+
+  // Once it gave one, taking more is no sign of life any longer.
+  const gaveOne = fill();
+  gaveOne.take(4, 160);
+  gaveOne.w.out(8, gaveOne.at());
+  gaveOne.take(40, 160);
+  assert.equal(gaveOne.isStalled(), true);
+
+  // It holds 50 all the time, and waits for a decoder that is on its way to a far picture: not stalled.
+  const far = new StallWatch();
+  for (let i = 0; i < 50; i++) far.fed(0, i * 10);
+  for (let i = 0; i < 40; i++) {
+    far.out(0, 500 + i * 10);
+    far.fed(0, 505 + i * 10);
+  }
+  for (let t = 1000; t <= 9000; t += 500) assert.equal(far.tick(0, t), false);
+  // 30 more without one of them given: stalled.
+  for (let i = 0; i < 30; i++) far.fed(0, 9010);
+  for (let t = 9500; t <= 12_500; t += 500) assert.equal(far.tick(0, t), false);
+  assert.equal(far.tick(0, 13_000) || far.tick(0, 13_500), true);
+
+  // The last ones are given when all of them are done: half a second for each on top of the 4 s.
+  const last = new StallWatch();
+  for (let i = 0; i < 50; i++) last.fed(0, i * 10);
+  last.flushing(0, 1000);
+  for (let t = 1500; t <= 29_500; t += 500) assert.equal(last.tick(0, t), false);
+  assert.equal(last.tick(0, 30_000), true);
 });
 
 test('transcode switches encoder on stall and remembers working config across exports', async () => {

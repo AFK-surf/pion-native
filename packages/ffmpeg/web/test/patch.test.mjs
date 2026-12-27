@@ -739,6 +739,34 @@ test('MP4 A/V file-order interleaving stays <= 2 s across long mid & trailing di
   assert.ok(musicSkew <= 2.0, `mid 30s dirty span COPY.PICTURES A/V skew ${musicSkew.toFixed(3)}s > 2.0s`);
 });
 
+/**
+ * What clip-a.mp4 becomes by `edit`, with a badge by `overlaySpec` on it, in an engine in which `fault` happens; `swapped`: how many
+ * pictures the encoder gave ahead of others.
+ */
+async function runFault(fault, overlaySpec, edit = {}, options = {}) {
+  const { data, ...rest } = await page.run(async (fault, s, edit, options) => {
+    const eng = faulty();
+    const media = await eng.open(await bytes('clip-a.mp4'));
+    try {
+      const overlays = s && [{
+        image: await makeBadge(s.color, 96, 40),
+        x: s.x, y: s.y, width: s.width, height: s.height, fromUs: s.fromUs, untilUs: s.untilUs,
+      }];
+      eng.fail('exporter', fault);
+      const { file, ...info } = await media.export(edit, { ...options, ...(overlays && { overlays }) });
+      const counts = new Promise((resolve) => eng.exporter.worker.addEventListener('message', ({ data }) => data.fault === 'counts' && resolve(data)));
+      eng.fail('exporter', { fault: 'counts' });
+      return { ...info, data: await toBase64(file), swapped: (await counts).swapped };
+    } finally {
+      await media.close();
+      await eng.close();
+    }
+  }, fault, overlaySpec, edit, options);
+  const outName = `patch-fault-${++outSeq}.mp4`;
+  await writeFile(at(outName), Buffer.from(data, 'base64'));
+  return { ...rest, path: at(outName) };
+}
+
 test('8-bit unrecognized color matrix (BT.2020 matrix=9) refuses patch and preserves base refusal', async () => {
   await ffmpeg(
     '-f', 'lavfi', '-i', `testsrc2=s=${W}x${H}:r=${FPS}:d=12`,
@@ -797,29 +825,6 @@ test('sub-frame overlay bounds align to frame grid without duplicating boundary 
 });
 
 test('dirty-span browser decode error, encoder reorder, and late keyframe full-range fall back cleanly to full re-encode', async () => {
-  const runFault = async (fault, overlaySpec) => {
-    const { data, ...rest } = await page.run(async (fault, s) => {
-      const eng = faulty();
-      const media = await eng.open(await bytes('clip-a.mp4'));
-      try {
-        const ovs = [{
-          image: await makeBadge(s.color, 96, 40),
-          x: s.x, y: s.y, width: s.width, height: s.height, fromUs: s.fromUs, untilUs: s.untilUs,
-        }];
-        eng.fail('exporter', fault);
-        const res = await media.export({}, { overlays: ovs });
-        const { file, ...info } = res;
-        return { ...info, data: await toBase64(file) };
-      } finally {
-        await media.close();
-        await eng.close();
-      }
-    }, fault, overlaySpec);
-    const outName = `patch-fault-${++outSeq}.mp4`;
-    await writeFile(at(outName), Buffer.from(data, 'base64'));
-    return { ...rest, path: at(outName) };
-  };
-
   const ov2s = { color: '#cc2222', x: 0.1, y: 0.1, width: 0.3, height: 0.2, fromUs: 2 * S, untilUs: 4 * S };
   const ov6s = { color: '#2288cc', x: 0.1, y: 0.1, width: 0.3, height: 0.2, fromUs: 2 * S, untilUs: 8 * S };
 
@@ -842,15 +847,44 @@ test('dirty-span browser decode error, encoder reorder, and late keyframe full-r
   assert.equal(tagged.length, 300);
   assert.ok(tagged.every((frame) => frame.color_range === 'tv'));
 
-  // 3. P2: Encoder switching to full-range (pc) on keyframe #4 (2nd keyframe of 6s dirty span, after 2 probe keyframes + 1st dirty keyframe).
-  const range4 = await runFault({ fault: 'range', fullRange: true, at: 4 }, ov6s);
-  assert.equal(range4.copied, false, `late full-range keyframe should fall back, got ${JSON.stringify(range4)}`);
-  assert.ok(range4.fellBack, `late full-range keyframe must populate fellBack: ${JSON.stringify(range4)}`);
-  const [rangeFrames, rangeMeta] = await Promise.all([rawFrames(range4.path), frameMeta(range4.path)]);
+  // 3. P2: Encoder switching to full-range (pc) on keyframe #5 (2nd keyframe of 6s dirty span, after the one that tells the order, 2 probe
+  // keyframes and the 1st dirty keyframe).
+  const lateRange = await runFault({ fault: 'range', fullRange: true, at: 5 }, ov6s);
+  assert.equal(lateRange.copied, false, `late full-range keyframe should fall back, got ${JSON.stringify(lateRange)}`);
+  assert.ok(lateRange.fellBack, `late full-range keyframe must populate fellBack: ${JSON.stringify(lateRange)}`);
+  const [rangeFrames, rangeMeta] = await Promise.all([rawFrames(lateRange.path), frameMeta(lateRange.path)]);
   assert.equal(rangeFrames.length, 300);
   for (let i = 0; i < rangeMeta.length; i++) {
     assert.equal(rangeMeta[i].color_range, 'tv', `fallback frame ${i} must stay tv range`);
   }
+});
+
+test('an encoder that says it puts pictures ahead of others is not begun with, and where there is no other FFmpeg takes over', async () => {
+  const title = { color: '#cc2222', x: 0.1, y: 0.1, width: 0.3, height: 0.2, fromUs: 2 * S, untilUs: 4 * S };
+  const cases = { title: [300, title], cut: [150, null, { parts: [{ startUs: S, endUs: 7 * S }] }], whole: [300, null, {}, { copy: 'never' }] };
+  for (const [what, [count, ...how]] of Object.entries(cases)) {
+    const made = await runFault({ fault: 'reorder', says: true }, ...how);
+    assert.deepEqual([made.swapped, made.fellBack, made.copied, made.encodedBy], what === 'whole' ? [0, null, false, 'browser'] : [0, null, true, null], what);
+    assert.equal((await rawFrames(made.path)).length, count, what);
+    const alone = await runFault({ fault: 'reorder', says: true, alone: true }, ...how);
+    assert.deepEqual([alone.swapped > 0, typeof alone.fellBack, alone.copied, alone.encodedBy], [true, 'string', false, 'ffmpeg'], `${what}, without Baseline`);
+    assert.equal((await rawFrames(alone.path)).length, count, `${what}, without Baseline`);
+  }
+});
+
+test('the pictures of a fade are those of an export of the whole, from its first to its last', async () => {
+  // Of the whole film and of its parts. The last picture of one is a key picture, which could be copied; the last part begins between two pictures.
+  const edit = {
+    canvas: { width: W, height: H, fps: FPS }, // for both to be in BT.709: a small film that is encoded as a whole is not
+    fadeInUs: 0.4 * S, fadeOutUs: 0.4 * S,
+    parts: [{ startUs: 0, endUs: 1.64 * S }, { startUs: 1.64 * S, endUs: 7.01 * S, fadeInUs: 0.4 * S, fadeOutUs: 0.4 * S }, { startUs: 7.01 * S, endUs: 12 * S, fadeInUs: 0.4 * S }],
+  };
+  const patched = await runSingle('clip-a.mp4', edit);
+  const full = await runSingle('clip-a.mp4', edit, { copy: 'never', videoBitRate: 8e6 });
+  assert.deepEqual([patched.copied, patched.patch, patched.fellBack, full.copied], [true, true, null, false]);
+  const [got, ref] = await Promise.all([rawFrames(patched.path), rawFrames(full.path)]);
+  assert.deepEqual([got.length, ref.length], [300, 300]);
+  got.forEach((picture, i) => assert.ok(psnr(picture, ref[i]) >= 38, `picture ${i}: ${psnr(picture, ref[i]).toFixed(1)} dB`));
 });
 
 test('joined dirty-span export stays O(1) in WASM memory and interleaves A/V regardless of dirty-span length', async () => {

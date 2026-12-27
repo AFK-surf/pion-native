@@ -2352,8 +2352,8 @@ test('an export of a file without any good picture says so and leaves nothing', 
 
 test('an encoder of the browser that fails tries other H.264 configs before falling back to FFmpeg', async () => {
   for (const after of [0, 20]) {
-    // One-shot failure on the first H.264 config retries with the next H.264 config via nextEncoder().
-    const retried = await exported('mpeg4.mp4', `encoder-retry-${after}.mp4`, { parts: [{ startUs: 0, endUs: 2 * S }] }, {}, { fault: 'encoder', after });
+    // One-shot failure on the first H.264 config, which a small picture was tried with before, retries with the next one via nextEncoder().
+    const retried = await exported('mpeg4.mp4', `encoder-retry-${after}.mp4`, { parts: [{ startUs: 0, endUs: 2 * S }] }, {}, { fault: 'encoder', after, of: 2 });
     assert.deepEqual([retried.encodedBy, retried.video.codec_name, retried.video.nb_read_frames, typeof retried.fellBack], ['browser', 'h264', '50', 'string']);
     // Persistent failure exhausts all H.264 configs and falls back to FFmpeg.
     const replaced = await exported('mpeg4.mp4', `encoder-${after}.mp4`, { parts: [{ startUs: 0, endUs: 2 * S }] }, {}, { fault: 'encoder', after, always: true });

@@ -6,14 +6,21 @@
 #define HANDS_KEPT 16
 #define HANDS_REST INT64_C(10000000000) /* ns */
 typedef struct hand hand;
-typedef struct aside {
+typedef void (*aside_ask_fn)(void *);
+typedef struct aside { /* one call. Its task waits, and has this on its stack */
   int32_t (*f)(void *);
   void *with;
   fiber *who;
   int err;
   int32_t r;
   uint64_t fp; /* the controls of the task waiting for this call */
-  hand *leaves; /* the thread that did it and is about to end */
+  hand *by;    /* the thread that does it; in the end NULL, unless that one is about to end */
+  _Atomic(aside_ask_fn) asks; /* what the task has to do meanwhile, see `aside_ask` */
+  void *about;
+  /* Where a program's own function runs, see `pion_aio_own.h`. */
+  uint32_t as;    /* the `tid` that the task lends, or 0 */
+  owns **values;  /* the task's, or `told` */
+  owns *told;     /* what the task said of its thread's */
 } aside;
 struct hand {
   hand *next, *before; /* among those that rest: the last one to begin that goes first, so that the others may leave */
@@ -100,8 +107,13 @@ static void *hand_main(void *v) {
   h->th = pthread_self(); /* not by who began it: another Io's end may join it before `pthread_create` is back there */
   do {
     aside *a = h->a;
+    a->by = h;
     if (fp_now() != a->fp) fp_set(a->fp);
+    t_aside = a;
+    if (a->as) pion_rc_set_tid(a->as);
     aside_do(a);
+    if (a->as) pion_rc_set_tid(0);
+    t_aside = NULL;
     mu_lock(&g_hands_mu);
     int stays = g_hands_ios > 0 && g_hands_rest < HANDS_KEPT;
     h->a = NULL;
@@ -114,11 +126,31 @@ static void *hand_main(void *v) {
       h->next = NULL; /* joined alone: it may have rested among others before */
     }
     mu_unlock(&g_hands_mu);
-    a->leaves = stays ? NULL : h;
+    if (stays) a->by = NULL;
     fiber_wake(a->who); /* and nothing of `a` from here on: who waits goes on */
     if (!stays) return NULL;
   } while (hand_rest(h));
   return NULL;
+}
+/* Of the thread that does `a`: something that only the task's own can do, which that one does while it waits. */
+static void aside_ask(aside *a, void (*f)(void *), void *v) {
+  a->about = v;
+  atomic_store_explicit(&a->asks, f, memory_order_release);
+  fiber_wake(a->who);
+  mu_lock(&g_hands_mu);
+  while (atomic_load_explicit(&a->asks, memory_order_acquire)) cv_wait(&a->by->cond, &g_hands_mu);
+  mu_unlock(&g_hands_mu);
+}
+/* Of the task, once it was woken: 0, the call is over. Else it has to wait again, and for nothing else before that. */
+static int aside_asked(aside *a) {
+  aside_ask_fn f = atomic_load_explicit(&a->asks, memory_order_acquire);
+  if (!f) return 0;
+  f(a->about);
+  mu_lock(&g_hands_mu);
+  atomic_store_explicit(&a->asks, NULL, memory_order_release);
+  cv_one(&a->by->cond);
+  mu_unlock(&g_hands_mu);
+  return 1;
 }
 /* Somebody does `a` and wakes its task then: 0, or nobody does. */
 static int hand_take(aside *a) {

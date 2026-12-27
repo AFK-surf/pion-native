@@ -87,7 +87,6 @@ MADE(void, mutex_set_and_unlock, void *m, int64_t v) { ((lock *)m)->v = v; __rea
 
 MADE(void, scope_spawn, void *s, void (*f)(void *), void *v) { if (f) CHECK(!pthread_create(s, NULL, (void *(*)(void *))(uintptr_t)f, v)); }
 MADE(void, scope_end, void *s) { if (*(pthread_t *)s) CHECK(!pthread_join(*(pthread_t *)s, NULL)); }
-MADE(uint64_t, tl_get, uint32_t *id, uint64_t (*init)(void), int32_t obj) { (void)id, (void)obj; return init(); }
 MADE(void *, chan_new, int64_t most, int32_t objects) { (void)most, (void)objects; CHECK(!"nobody asks for the runtime's `Channel`"); return NULL; }
 void __wrap_pion_sleep_ms(void *w, int32_t ms);
 /* Whose the counts of a thread are. Nobody's are two threads' at once. */
@@ -115,6 +114,28 @@ void pion_prof_stack_switched(void) {
   uintptr_t at = (uintptr_t)__builtin_frame_address(0);
   CHECK(!t_stack.there && (at > t_stack.low && at < t_stack.high) == !t_stack.own);
   t_stack.there = 1;
+}
+
+/* The values of a thread. One that needs itself ends the program, and so does one that a task asks for: it has its own. */
+typedef struct { const uint32_t *of; uint64_t v; int32_t obj, there; } value;
+static _Thread_local struct { value at[16]; int32_t n, asked; } t_values;
+MADE(uint64_t, tl_get, uint32_t *of, uint64_t (*init)(void), int32_t obj) {
+  value *p = t_values.at;
+  t_values.asked++;
+  while (p < &t_values.at[t_values.n] && p->of != of) p++;
+  int32_t had = p < &t_values.at[t_values.n];
+  if (t_tid || (had && !p->there)) pion_panic("#thread_local reentry", __FILE__, __LINE__);
+  if (had) return p->v;
+  CHECK(t_values.n++ < 16);
+  *p = (value){.of = of, .obj = obj};
+  uint64_t v = init();
+  p->v = v;
+  p->there = 1;
+  return v;
+}
+static void values_go(void) { /* as this thread's end lets go of them */
+  for (int32_t i = 0; i < t_values.n; i++) if (t_values.at[i].obj) pion_rc_dec((void *)(uintptr_t)t_values.at[i].v);
+  t_values.n = 0;
 }
 
 int32_t pion_aio_test_at_once(int32_t slow, int32_t waited), pion_aio_test_switches(void), pion_aio_test_asks(int32_t *shown), pion_aio_test_waits_first(void), pion_aio_test_counted(void);
@@ -3793,6 +3814,7 @@ static void test_fiber_gives_back(void) {
   if (getenv("SHOW")) fprintf(stderr, "%d handles, %d threads (%d before), %lld KB more\n", count_fds(), count_threads(), threads, (long long)(memory_taken() - memory) / 1024);
   CHECK(memory_taken() - memory < MUCH);
 }
+#include "pion_aio_own_test.h"
 /* in `pion_aio_led_test.h` */
 static void test_led_guests(int64_t io);
 static void test_led_again(int64_t io);
@@ -3897,6 +3919,10 @@ static void test_fibers(void) {
   RUN(test_share(io));
   RUN(test_fiber_let_go(io));
   RUN(test_fiber_slots_closing());
+  RUN(test_own(io));
+  RUN(test_own_outside(io));
+  RUN(test_own_body(io));
+  RUN(test_own_ends());
   RUN(test_fiber_scope(io));
   RUN(test_fiber_scope_shared(io));
   RUN(test_fiber_batches(io));
@@ -4767,12 +4793,7 @@ static void test_cores_no_thread(void) {
 }
 /* Tasks that go on at another thread after each wait for their connection, but not while they may not: with a lock, a batch, a
  * group of their own or `pion_aio_stay`. What is theirs as if they were threads goes along. */
-static __attribute__((noinline)) uint64_t this_tid(void) { ASKED_ANEW; return t_tid; }
-static _Atomic int64_t g_own_made, g_own_gone;
-static void own_gone(void *p) { (void)p; atomic_fetch_add(&g_own_gone, 1); }
-static uint64_t own_plain(void) { return (uint64_t)atomic_fetch_add(&g_own_made, 1) + 1000; }
 static uint64_t own_waits(void) { static uint32_t in; uint64_t v = __wrap_pion_tl_get(&in, own_plain, 0); __wrap_pion_sleep_ms(NULL, 1); return v + 1; }
-static uint64_t own_counted(void) { return (uint64_t)(uintptr_t)pion_alloc(8, 4, own_gone); }
 static void echoes(fjob *j) {
   static uint32_t keys[12];
   char p[500];
@@ -5549,6 +5570,10 @@ static void test_cores(int32_t cores) {
   RUN(test_kept_first(pion_aio_open(PION_AIO_FIBERS, 1000)));
   RUN(test_share(io));
   RUN(test_fiber_let_go(io));
+  RUN(test_own(io));
+  RUN(test_own_outside(io));
+  RUN(test_own_body(io));
+  RUN(test_own_ends());
   RUN(test_fiber_scope(io));
   RUN(test_fiber_scope_shared(io));
   RUN(test_fiber_batches(io));

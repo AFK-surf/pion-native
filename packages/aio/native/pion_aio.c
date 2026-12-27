@@ -478,17 +478,26 @@ struct task {
 #endif
   fiber *fib; /* fibers: what runs it */
 };
-/* `t_sched`: of a thread that is in a group of `PION_AIO_FIBERS`. */
+/* `t_sched`: of a thread that is in a group of `PION_AIO_FIBERS`. `t_aside`: of one that does something for such a task. */
 #if defined(_WIN32) && defined(FIBERS)
 typedef struct asked asked;
 #define t_task (*(task **)my_word(MY_TASK))
 #define t_group (*(group **)my_word(MY_GROUP))
 #define t_sched (*(sched **)my_word(MY_SCHED))
+#define t_aside (*(aside **)my_word(MY_ASIDE))
 #else
 static _Thread_local task *t_task;
 static _Thread_local group *t_group;
 #ifdef FIBERS
+#ifdef __APPLE__
+/* On macOS a thread that checks both needs just one call to find them. */
+static _Thread_local struct { sched *sched; struct aside *aside; } t_mine;
+#define t_sched t_mine.sched
+#define t_aside t_mine.aside
+#else
 static _Thread_local sched *t_sched;
+static _Thread_local struct aside *t_aside;
+#endif
 #endif
 #endif
 static _Thread_local group *t_holds; /* of a task's thread: the group that waits until its closure is gone too */
@@ -2824,6 +2833,7 @@ void pion_aio_test_post_gap(int32_t us) { atomic_store(&g_post_gap, us); }
 #include "pion_aio_fiber.h"
 #include "pion_aio_cores.h"
 #include "pion_aio_waits.h"
+#include "pion_aio_own.h"
 #include "pion_aio_move.h"
 #include "pion_aio_chan.h"
 #else
@@ -3181,23 +3191,10 @@ int32_t pion_aio_shutdown(int64_t h) {
 }
 
 /* What blocks, or needs much stack. Where a task is a thread it runs right here. */
-#ifdef FIBERS
-typedef struct { void (*run)(void *); void *closure; } outside;
-static int32_t run_outside(void *v) {
-  outside *o = v;
-  o->run(o->closure);
-  return 0;
-}
-#endif
 void pion_aio_blocking(void *run, const void *cell) {
   void *closure = *(void *const *)cell;
 #ifdef FIBERS
-  if (t_sched) {
-    pion_enter_mt();
-    pion_rc_freeze(closure); /* the counts of what it holds are now for all threads */
-    fiber_aside(run_outside, &(outside){(void (*)(void *))(uintptr_t)run, closure});
-    return;
-  }
+  if (t_sched) { fiber_outside((void (*)(void *))(uintptr_t)run, closure); return; }
 #endif
   ((void (*)(void *))(uintptr_t)run)(closure);
 }

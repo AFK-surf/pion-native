@@ -139,6 +139,38 @@ static void test_fork_locks(void) {
   IS(pion_aio_shutdown(io), 0);
 }
 
+/* What runs outside for a task, or for the body of a group, forks. The child goes on with the values it has seen and makes what is
+ * missing, although nobody is there who could be asked for it; the parent hears of nothing. */
+static uint64_t g_split;
+static void own_in_child(void) {
+  CHECK(OWN_OF(0, own_plain) == g_split);
+  uint64_t v = OWN_OF(1, own_plain);
+  CHECK(v != g_split && OWN_OF(1, own_plain) == v);
+}
+static void forks_outside(void *p) {
+  (void)p;
+  g_split = OWN_OF(0, own_plain);
+  child_does(forks(), own_in_child);
+  own_in_child();
+}
+static void has_child(fjob *j) {
+  uint64_t had = OWN_OF(0, own_plain);
+  seen s = {.io = j->io};
+  go_outside(forks_outside, &s);
+  CHECK(g_split == had && OWN_OF(0, own_plain) == had);
+}
+static void test_fork_own(void) {
+  fjob j = {.f = has_child, .io = pion_aio_open(PION_AIO_FIBERS, 10)};
+  for (int i = 0; i < 2; i++) {
+    IS(pion_aio_group_enter(j.io), 0);
+    if (i) fgo(&j);
+    else has_child(&j);
+    pion_aio_group_exit();
+  }
+  values_go();
+  IS(pion_aio_shutdown(j.io), 0);
+}
+
 #if !defined(__SANITIZE_THREAD__)
 /* ---- Who waits ---- */
 /* Tasks of two threads wait for the same `Mutex`, by turns, and only those of one are in the child: whoever lets go of it there calls
@@ -394,6 +426,7 @@ static void test_forks(void) {
 #ifdef __linux__
   RUN(test_fork_bell());
 #endif
+  RUN(test_fork_own());
 #if !defined(__SANITIZE_THREAD__)
   RUN(test_fork_mutex());
   RUN(test_fork_unlisted());

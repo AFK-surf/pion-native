@@ -428,12 +428,6 @@ void __wrap_pion_mutex_set(void *m, int64_t v) {
   mutex_left(m);
 }
 
-/* ---- `#thread_local` ---- A task that may change its thread has its own, see `pion_aio_move.h`. */
-uint64_t __wrap_pion_tl_get(uint32_t *id, uint64_t (*init)(void), int32_t obj) {
-  if (t_sched && t_sched->cur->as) return own_get(t_sched->cur, id, init, obj);
-  return __real_pion_tl_get(id, init, obj);
-}
-
 /* ---- The end of a scope, sleeping ---- */
 void __wrap_pion_scope_spawn(void *scope, void (*fn)(void *), void *env) {
   if (t_sched) {

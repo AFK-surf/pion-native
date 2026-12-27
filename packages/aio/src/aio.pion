@@ -248,15 +248,16 @@ pub struct Io {
 /// it looks at the environment variable `PION_AIO_TASKS` first, and nothing that stands there lets it fail.
 /// On Linux `Fibers` chooses in the same way. With epoll, what comes from the network is seen up to 10 µs later while other tasks keep the thread busy.
 /// `tasks`: how many may run at once, 1 to 1048574. Each task needs a free handle. The limit reserves no memory.
-/// `cores`: on how many threads `Fibers` runs them, 1 to 1024; 0 is as many as
-/// the program may use (its CPU affinity and the limit of its container, rounded up). The others take no notice of it, and on
+/// `cores`: how many threads `Fibers` may use, 1 to 1024. By default (`cores=0`) it uses as many as the program may have
+/// (its CPU affinity and the limit of its container, rounded up). With `cores=1` all tasks of a group run on the thread
+/// that opened it. Each task has its own `#thread_local` values in either case. Other backends ignore `cores`, and on
 /// Windows `Fibers` does not yet: there it is one. With more than one, a task that another one woke through a `Channel` or a lock
 /// waits some 40 ms at most, on macOS some 60, while one of the threads that this `Io` started has nothing to do, even if whoever
 /// woke it computes on and on. Not so, until that one stops, for a task that has to stay at its thread (one with a group, a `Batch`
 /// or a `Mutex` of its own, or in `recv_timeout`), nor for those behind it that wait for the same `Channel` at the same thread. Tasks
 /// that `send` on one connection wait as little for one that computes; the README names the exceptions.
 /// Errors: `Invalid` (`tasks` or `cores` out of range, or `Scripted`), `Unsupported` (one of another system; on Android every one), `Os` (the system refuses it: no io_uring, descriptors or memory).
-pub fn Io::open(w : World, backend~ : Backend = Auto, tasks~ : Int = 1024, cores~ : Int = 1) -> Result[Io, IoError] {
+pub fn Io::open(w : World, backend~ : Backend = Auto, tasks~ : Int = 1024, cores~ : Int = 0) -> Result[Io, IoError] {
   let h = handle(unsafe { pion_aio_open(mode_of(backend), tasks, cores) })?
   Ok(Io::{ h: h, w: Some(w) })
 }
@@ -557,7 +558,8 @@ pub fn Io::lock[T : Send, R](self : Io, l : Lock[T], f : (T) -> (T, R)) -> Resul
 
 /// Runs a blocking or stack-hungry call (SQLite, FFmpeg) where it holds nobody up: with `Fibers` on a thread that
 /// does nothing else meanwhile, else right here, since every task has a thread. Such a thread serves later calls too, so what
-/// a C library keeps for a thread may be there already, and may be gone in the next call. Nothing cancels `f`, and calls of
+/// a C library keeps for a thread may be there already, and may be gone in the next call. In `f` the task has the same
+/// `#thread_local` values it has outside, including those first made in `f`. Nothing cancels `f`, and calls of
 /// the `Io` inside it may not hear of a cancel either.
 /// Errors: `Canceled`, `Closed` (the `Io` was shut down). `f` was not run then.
 pub fn Io::blocking[T : Send](self : Io, move f : () -> T) -> Result[T, IoError] {

@@ -82,6 +82,7 @@ static void fork_child(void) {
   g_watching = 0; /* nobody looks once a second there */
   watch_call_begin();
   hands_forked();
+  own_forked();
   waits_forked();
 #ifdef __APPLE__
   beds_forked();

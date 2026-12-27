@@ -134,8 +134,7 @@ struct fiber {
   stack *stack;   /* NULL: it has not begun, or it is a thread's own */
   uint64_t fp;    /* the floating-point controls of whoever started it, on whichever thread it runs */
   void *shadow;   /* of the sanitizers */
-  int32_t nown, room_own;
-  struct own *own;
+  struct owns *owns; /* `pion_aio_own.h` */
   fiber *posted;  /* woken by another thread */
   fiber *before, *behind; /* `here`: those that run a task on this thread, once `waited` */
   int32_t res, in_ring; /* in_ring: 1 the kernel tells when it goes on, ONLY_TIME it waits for `lim` alone, IN_SET it is in the list of an `in_set` */
@@ -257,7 +256,7 @@ struct sched {
   int64_t share_at;             /* `sched_share` is due once so many `switches` are over */
   int64_t door;                 /* `let_in` clients were taken since this one of the `switches` */
   int32_t let_in;
-  uint32_t as;                  /* whose counts are this thread's now, see `fiber.as` */
+  uint32_t as, base;            /* whose counts are this thread's now, see `fiber.as`; what 0 stands for there: 0, its own, or the `tid` lent to it (`aside.as`) */
   fiber *left;                  /* the one that stopped last, until the next one is on its own stack */
   pthread_mutex_t mu;           /* of `here`, `rests` and `robbed`: others may take a task from here (`fiber_fetch`, `soon_rob`) or leave one. A leaf */
   struct {
@@ -341,7 +340,15 @@ extern void pion_rc_set_tid(uint64_t tid);
 __attribute__((weak)) uint64_t pion_rc_new_tid(void) { return 0; }
 __attribute__((weak)) void pion_rc_set_tid(uint64_t tid) { (void)tid; }
 #endif
-static uint64_t own_get(struct fiber *f, uint32_t *of, uint64_t (*init)(void), int32_t obj);
+/* The `#thread_local` values of a task, see `pion_aio_own.h`. */
+struct own { const uint32_t *of; uint64_t v; }; /* `of`: the program's name for it, one more while it is being made; NULL: a free place */
+typedef struct owns {
+  uint32_t mask;          /* so many places there are, less one */
+  int32_t n;              /* so many are taken */
+  int32_t nkept, nshared; /* so many values are counted, and let go of in the end; so many of these are frozen */
+  struct own at[];        /* and behind the last one those that are counted, in the order in which they were made */
+} owns;
+static owns g_owns_none = {.at = {{NULL, 0}}}, g_owns_gone = {.at = {{NULL, 0}}}; /* a task has none yet; its own are going */
 #ifdef PION_AIO_SLOW
 #define QUICK_NS 200000 /* everything takes longer there */
 #else
@@ -542,7 +549,11 @@ static stack *stack_get(sched *s);
 static void stack_put(sched *s, stack *k);
 static uint32_t tid_new(void);
 /* From here on Pion counts for this one. */
-static void counts_of(sched *s, const fiber *to) { if (to->as != s->as) pion_rc_set_tid(s->as = to->as); }
+static void counts_of(sched *s, const fiber *to) {
+  if (to->as == s->as) return;
+  s->as = to->as;
+  pion_rc_set_tid(to->as ? to->as : s->base);
+}
 /* The idler has no controls of its own. Usually comparing the two saved words is enough. */
 static inline __attribute__((always_inline)) void fp_of(sched *s, const fiber *to) { if (to->fp != s->fp && to != &s->idler) fp_set(s->fp = to->fp); }
 static void stack_lend(fiber *f, stack *k) {
@@ -1220,17 +1231,23 @@ int32_t pion_aio_test_asides(void) { return atomic_load(&g_asides); }
 #endif
 /* What sleeps in its own way (the system's resolver, `blocking`) gets a thread, and the task waits for that. With no
  * thread left it runs here, and holds up the others: never what may wait for one of them (`or_else`, the answer then). */
-static int32_t fiber_aside_or(int32_t (*f)(void *), void *with, int32_t or_else) {
+static int32_t aside_wait(aside *a, int32_t or_else) {
 #ifdef PION_AIO_TESTING
   atomic_fetch_add(&g_asides, 1);
 #endif
-  aside a = {.f = f, .with = with, .who = t_sched->cur, .fp = t_sched->fp};
-  if (hand_take(&a)) return or_else ? or_else : f(with);
-  fiber_park(t_sched); /* a cancel does not end it */
-  if (a.leaves) hands_join(a.leaves);
-  OWN_ERRNO = a.err;
-  return a.r;
+  sched *s = t_sched;
+  a->who = s->cur;
+  a->fp = s->fp;
+  if (a->as) counts_of(s, &s->none); /* it is nobody's here until that thread is done */
+  int none = hand_take(a);
+  if (!none) do fiber_park(s); while (aside_asked(a)); /* a cancel does not end it */
+  if (a->as) counts_of(s, s->cur); /* it may go on without a switch */
+  if (none) return or_else ? or_else : a->f(a->with);
+  if (a->by) hands_join(a->by);
+  OWN_ERRNO = a->err;
+  return a->r;
 }
+static int32_t fiber_aside_or(int32_t (*f)(void *), void *with, int32_t or_else) { return aside_wait(&(aside){.f = f, .with = with}, or_else); }
 static int32_t fiber_aside(int32_t (*f)(void *), void *with) { return fiber_aside_or(f, with, 0); }
 static void aside_run(aside *a) {
   aside_do(a);
@@ -2044,7 +2061,7 @@ static AWAY sched *fiber_over(fiber *me) {
   pion_rc_dec(me->closure);
   me->closure = NULL;
   s->since = 0;
-  if (me->room_own) own_drop(me);
+  if (me->owns != &g_owns_none) own_drop(me);
   if (me->waited) here_drop(s, me);
   if (me->from) taken_over(me); /* before its group may be over, and with that who has the seat */
   group *g = me->leaves;
@@ -2087,7 +2104,10 @@ static fiber *fiber_new(sched *s) {
     s->nspare--;
     f->stack = NULL;
     f->shadow = NULL;
-  } else if (!(f = calloc(1, sizeof *f))) return NULL;
+  } else {
+    if (!(f = calloc(1, sizeof *f))) return NULL;
+    f->owns = &g_owns_none;
+  }
   atomic_store_explicit(&f->on, s, memory_order_relaxed); /* nobody knows of it yet */
   f->fp = s->fp;
   return f;
@@ -2145,6 +2165,7 @@ static int32_t sched_enter(int no_ring) {
       sigaltstack(&(stack_t){.ss_sp = s->alt, .ss_size = ALT_STACK}, NULL);
 #endif
     s->cur = &s->first;
+    s->base = t_aside ? t_aside->as : 0;
     s->held_at = -1;
     pthread_mutex_init(&s->mu, NULL);
     atomic_store(&s->first.on, s);

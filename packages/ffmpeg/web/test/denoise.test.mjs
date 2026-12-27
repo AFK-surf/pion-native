@@ -95,10 +95,11 @@ function crossCorrLagMs(ref, sig, sampleRate = 48000, maxLagMs = 1500) {
 
 before(async () => {
   dir = await mkdtemp(join(tmpdir(), 'ffmpeg-web-denoise-'));
-  // 4 s H.264 + AAC clip: 0..2 s broadband pink noise (-22 dBFS), 2..4 s loud voiced harmonics + same noise.
+  // 4 s H.264 + AAC clip: 0..2 s broadband pink noise (-22 dBFS), 2..4 s loud voiced harmonics + same noise. The noise has a
+  // seed, since RNNoise takes some for speech in part: of the first 24 it brings 23 down by 27 to 54 dB and the ninth by 11.
   await ffmpeg(
     '-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=25:d=4',
-    '-f', 'lavfi', '-i', 'anoisesrc=color=pink:amplitude=0.15:r=48000:d=4',
+    '-f', 'lavfi', '-i', 'anoisesrc=color=pink:amplitude=0.15:r=48000:d=4:seed=1',
     '-f', 'lavfi', '-i', "aevalsrc='if(gte(t,2),0.35*(sin(2*PI*180*t)+0.6*sin(2*PI*360*t)+0.35*sin(2*PI*540*t)),0)':s=48000:d=4",
     '-filter_complex', '[1:a][2:a]amix=inputs=2:normalize=0,aformat=channel_layouts=stereo[a]',
     '-map', '0:v', '-map', '[a]',

@@ -181,7 +181,9 @@ export function isConstrainedMemory() {
 // Keep the whole Remote together: its open files, the ids of cancelled calls and the
 // handler that closes any of their pictures still on the way. Leave concurrent work alone.
 function lendWorker(engine, from, to) {
-  if (!engine.compact || to.worker || to.pinned || from.pinned || !from.worker || !from.canShare) return;
+  if (!engine.compact || to.pinned || from.pinned || !from.worker || !from.canShare) return;
+  // The other worker may already be making thumbnails beside the borrowed one.
+  if (to.worker && engine.borrowed !== from) return;
   // A still being made when the pointer comes up can finish where it began.
   for (const call of from.waiting.values()) if (call.op !== 'frame') return;
   [engine.screen, engine.player] = [engine.player, engine.screen];
@@ -199,12 +201,19 @@ export class Engine {
   soundCalibration = {};
   encoderMemory = { broken: [], preferred: {}, reorders: {} };
   playerIdleTimer = null;
+  borrowed = null; // the player making stills after a stop, until it rests or plays again
 
   clearPlayerIdle() {
     if (this.playerIdleTimer !== null) {
       clearTimeout(this.playerIdleTimer);
       this.playerIdleTimer = null;
     }
+  }
+
+  restPlayer() {
+    // The idle wait may end before the strip does. Until then, playback
+    // can still take back the worker that is making stills.
+    if (!this.player.worker || this.player.stopIfIdle()) this.borrowed = null;
   }
 
   mergeEncoderMemory(memory) {
@@ -330,8 +339,21 @@ class Media {
   ask(op, message, options) {
     this.check();
     const { engine } = this;
-    if (op === 'frame' && engine.playing?.finished) lendWorker(engine, engine.player, engine.screen);
-    return this.engine.screen.call(op, { file: this.file, compact: this.engine.compact, ...message }, options);
+    if (op === 'frame' && engine.playing?.finished) {
+      const { player } = engine;
+      lendWorker(engine, player, engine.screen);
+      if (engine.screen === player) engine.borrowed = player;
+    }
+    // A strip can outlast the press. Leave the borrowed worker free for the
+    // next still and for playback when the finger comes up.
+    const beside = op === 'thumbnails' && engine.borrowed === engine.screen;
+    const remote = beside ? engine.player : engine.screen;
+    const call = remote.call(op, { file: this.file, compact: engine.compact, ...message }, options);
+    if (!beside) return call;
+    return call.finally(() => {
+      // The idle timer or an export may have found the strip still in progress.
+      if (engine.player === remote && engine.playing?.finished && engine.playerIdleTimer === null) engine.restPlayer();
+    });
   }
 
   get file() {
@@ -823,6 +845,7 @@ class Media {
     if (engine.compact) {
       const { screen } = engine;
       if (!prior) lendWorker(engine, screen, engine.player);
+      engine.borrowed = null;
       screen.tell('rest', { keepGpu: engine.player === screen });
       engine.screen.stopIfIdle();
     } else {
@@ -862,7 +885,7 @@ class Media {
         engine.clearPlayerIdle();
         engine.playerIdleTimer = setTimeout(() => {
           engine.playerIdleTimer = null;
-          if (!engine.closed && engine.playing === pb && pb.finished) engine.player.stopIfIdle();
+          if (!engine.closed && engine.playing === pb && pb.finished) engine.restPlayer();
         }, 1400);
       };
       pb.done.then(onPlayDone, onPlayDone);
@@ -950,6 +973,7 @@ class Media {
       if (format !== 'gif') releaseDenoised = this.holdDenoised(all, extra);
       if (engine.compact) {
         engine.clearPlayerIdle();
+        engine.borrowed = null;
         if (!engine.screen.stopIfIdle()) engine.screen.tell('rest');
         if (!engine.playing || engine.playing.finished) engine.player.stopIfIdle();
       } else {

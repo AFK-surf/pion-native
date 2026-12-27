@@ -167,6 +167,7 @@ class Program:
         self.target = target
         self.read = target.read
         self.start, self.end = target.text
+        self.startup = target.startup
         self.stubs = target.stubs if target.apple else (0, 0)
         self.parents = {}
         for name in target.names():
@@ -180,9 +181,14 @@ class Program:
         self.frames = {}
         self.bare = False
 
+    def in_text(self, pc, before=0):
+        # lld can keep main and the initializers in .text.startup.
+        return (self.start + before <= pc < self.end
+                or self.startup[0] + before <= pc < self.startup[1])
+
     def in_code(self, pc):
         # On Darwin a direct call can go through a named stub outside __text.
-        return self.start <= pc < self.end or self.stubs[0] <= pc < self.stubs[1]
+        return self.in_text(pc) or self.stubs[0] <= pc < self.stubs[1]
 
     def symbol(self, pc):
         if not self.in_code(pc):
@@ -207,7 +213,7 @@ class Program:
 
     def call_before(self, pc):
         """Destination of the call before a return address. Zero for an indirect call."""
-        if not self.start + 8 <= pc < self.end:
+        if not self.in_text(pc, 8):
             return None
         try:
             b = self.read(pc - 8, 8)
@@ -290,6 +296,17 @@ class Program:
             n += integer(after, 3)
         return start, n
 
+    def at_root(self, pc, name):
+        if name in ("pion_aio_task_run", "fiber_once", "main"):
+            return True
+        if not name or name.startswith(("pion_pkg_", "pion_clo_")):
+            return False
+        # --entry-symbol can rename main. The wrapper still calls the
+        # program's Pion main, and there is no Pion frame above it.
+        to = self.call(pc)
+        called = self.symbol(to)[1] if to else ""
+        return called.startswith("pion_pkg_") and called.endswith("_fn_main")
+
     def chain(self, stack, sp, bp, start=0):
         """Saved frame pointers, as on arm64, Darwin and in Pion on Linux."""
         result = []
@@ -297,13 +314,13 @@ class Program:
             up, pc = struct.unpack_from("<QQ", stack, bp - sp)
             if self.target.arm:
                 pc &= (1 << 48) - 1  # leave off the return address signature
-            if self.start <= pc < self.end:
+            if self.in_text(pc):
                 if not self.target.arm and not self.target.apple:
                     called = self.call(pc)
                     if called is None or (start and called and called != start):
                         break
                 start, name = self.symbol(pc - 1)
-                if name in ("pion_aio_task_run", "fiber_once") or not up:
+                if not up or self.at_root(pc, name):
                     return result, True
                 if not name or name.startswith(("pion_pkg_", "pion_clo_")):
                     result.append(pc)
@@ -364,7 +381,7 @@ class Program:
                 pc = word(stack, i)
                 if self.call(pc) not in (0, start):
                     break
-                if self.symbol(pc - 1)[1] == "pion_aio_task_run":
+                if self.at_root(pc, self.symbol(pc - 1)[1]):
                     return frames, True
                 f = self.pion_frame(pc)
                 if not f:
@@ -632,21 +649,36 @@ class LLDB:
         self.process = t.GetProcess()
         if self.process.GetState() not in (lldb.eStateStopped, lldb.eStateCrashed, lldb.eStateSuspended):
             raise ValueError("Stop the program first or open a core file.")
-        self.module = t.GetModuleAtIndex(0)
         self.arm = t.triple.startswith(("arm64", "aarch64"))
         self.windows = "windows" in t.triple
         self.apple = "apple" in t.triple
+        # The code and symbols belong to the file with the table, which
+        # can be a shared library loaded by a host written in C.
+        for module in t.module_iter():
+            if self.apple:
+                section = module.FindSection("__DATA").FindSubSection("__aio_tasks")
+            else:
+                section = module.FindSection(".aiotask")
+            if section:
+                self.module = module
+                break
+        else:
+            self.layout = 0
+            return
+        self.layout = section.GetLoadAddress(t)
+        self.startup = (0, 0)
         if self.apple:
-            section = self.module.FindSection("__DATA").FindSubSection("__aio_tasks")
             text = self.module.FindSection("__TEXT")
             code = text.FindSubSection("__text")
             stubs = text.FindSubSection("__stubs")
             at = stubs.GetLoadAddress(t)
             self.stubs = at, at + stubs.GetByteSize()
         else:
-            section = self.module.FindSection(".aiotask")
             code = self.module.FindSection(".text")
-        self.layout = section.GetLoadAddress(t) if section else 0
+            init = self.module.FindSection(".text.startup")
+            if init:
+                at = init.GetLoadAddress(t)
+                self.startup = at, at + init.GetByteSize()
         self.text = code.GetLoadAddress(t), code.GetLoadAddress(t) + code.GetByteSize()
 
     def read(self, addr, n):
@@ -654,7 +686,8 @@ class LLDB:
         error = lldb.SBError()
         if addr < 0 or addr + n > 1 << 64:
             raise Missing()
-        if self.text[0] <= addr and addr + n <= self.text[1]:
+        if (self.text[0] <= addr and addr + n <= self.text[1]
+                or self.startup[0] <= addr and addr + n <= self.startup[1]):
             # LLDB's modified-memory cores omit code. Let LLDB read those
             # bytes from the matching object file, never globals or stacks.
             data = self.target.ReadMemory(self.target.ResolveLoadAddress(addr), n, error)
@@ -698,12 +731,16 @@ class GDB:
         files = gdb.execute("info files", to_string=True)
         self.windows = "pei-x86-64" in files
         self.apple = "mach-o" in files
-        sections = {}
-        for a, b, name in re.findall(r"(0x\w+) - (0x\w+) is (\S+)", files):
-            sections.setdefault(name, (int(a, 16), int(b, 16)))
-        self.layout = sections.get("__DATA.__aio_tasks" if self.apple else ".aiotask", (0, 0))[0]
+        # aio can be in a shared library. Take the code from the file that has the table.
+        table = "__DATA.__aio_tasks" if self.apple else ".aiotask"
+        parts = {}
+        for a, b, name, file in re.findall(r"(0x\w+) - (0x\w+) is (\S+)(?: in (.+))?", files):
+            parts.setdefault(file, {}).setdefault(name, (int(a, 16), int(b, 16)))
+        sections = next((s for s in parts.values() if table in s), {})
+        self.layout = sections.get(table, (0, 0))[0]
         self.text = sections.get("__TEXT.__text" if self.apple else ".text", (0, 0))
         self.stubs = sections.get("__TEXT.__stubs", (0, 0))
+        self.startup = sections.get(".text.startup", (0, 0))
 
     def read(self, addr, n):
         try:

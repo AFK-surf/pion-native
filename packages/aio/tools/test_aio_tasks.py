@@ -2,7 +2,9 @@
 
 import struct
 import unittest
+from unittest.mock import Mock, patch
 
+import aio_tasks
 from aio_tasks import Listing, Missing, Program, parent_key, plain, pretty, wait_name
 
 
@@ -11,6 +13,7 @@ class Core:
 
     layout = 0x100
     text = (0x100000, 0x110000)
+    startup = (0, 0)
     windows = apple = False
     arm = True
 
@@ -118,6 +121,116 @@ class Tasks(unittest.TestCase):
         c.b[pc - 5:pc] = bytes.fromhex("e8 01 00 00 00")
         c.symbol = lambda at: (0, "")  # stripped
         self.assertEqual(Program(c).call(pc), pc + 1)
+
+    def test_main(self):
+        # What libc leaves in the frame pointer of main need not be a frame.
+        c = Core(0)
+        c.text = (0x8000, 0x9000)
+        c.symbol = lambda at: (0x8000, "main") if at < 0x8100 else (0x8100, "pion_pkg_demo_fn_main")
+        stack = struct.pack("<4Q", 0x2010, 0x8110, 0x2100, 0x8010)
+        self.assertEqual(Program(c).chain(stack, 0x2000, 0x2000), ([0x8110], True))
+
+    def test_shared(self):
+        # The host also has .text. Only the shared object carries the task table.
+        files = """    0x1000 - 0x2000 is .text
+    0x3000 - 0x4000 is .text in /some other library.so
+    0x5000 - 0x6000 is .text in /opt/My App/libtasks.so
+    0x7000 - 0x7100 is .text.startup in /opt/My App/libtasks.so
+    0x8000 - 0x80b0 is .aiotask in /opt/My App/libtasks.so
+"""
+        with patch.object(aio_tasks, "gdb", create=True) as gdb:
+            gdb.execute.return_value = files
+            inferior = gdb.selected_inferior.return_value
+            inferior.architecture.return_value.name.return_value = "i386:x86-64"
+            inferior.threads.return_value = [Mock(is_running=lambda: False)]
+            target = aio_tasks.GDB()
+            self.assertEqual(target.layout, 0x8000)
+            self.assertEqual(target.text, (0x5000, 0x6000))
+            self.assertEqual(target.startup, (0x7000, 0x7100))
+
+        with patch.dict("sys.modules", lldb=Mock()) as modules:
+            debugger = Mock()
+            target = debugger.GetSelectedTarget.return_value
+            target.triple = "x86_64-pc-linux-gnu"
+            target.GetProcess.return_value.GetState.return_value = modules["lldb"].eStateStopped
+            host, lib = Mock(), Mock()
+            host.FindSection.return_value = None
+            target.module_iter.return_value = iter((host, lib))
+            code, init, table = Mock(), Mock(), Mock()
+            lib.FindSection.side_effect = {".text": code, ".text.startup": init, ".aiotask": table}.get
+            init.GetLoadAddress.return_value = 0x7000
+            init.GetByteSize.return_value = 0x100
+            code.GetLoadAddress.return_value = 0x5000
+            code.GetByteSize.return_value = 0x1000
+            table.GetLoadAddress.return_value = 0x8000
+            image = aio_tasks.LLDB(debugger)
+            self.assertIs(image.module, lib)
+            self.assertEqual(image.layout, 0x8000)
+            self.assertEqual(image.text, (0x5000, 0x6000))
+            self.assertEqual(image.startup, (0x7000, 0x7100))
+
+    def test_x86(self):
+        # A Pion frame above C code, with a call to the Pion main above it.
+        # On Windows only the stack distances lead from one to the next.
+        for windows in (False, True):
+            with self.subTest(windows=windows):
+                c = Core(1)
+                c.arm = False
+                c.windows = windows
+                c.text = (0x8000, 0x9000)
+                names = {0x8000: "pion_chan_recv", 0x8100: "pion_pkg_demo_fn_read",
+                         0x8200: "pion_pkg_demo_fn_main", 0x8300: "main"}
+                c.symbol = lambda at: (at & ~255, names[at & ~255])
+                for fn in (0x8100, 0x8200, 0x8300):
+                    # sub rsp, 40 on Windows, push rbp and mov rbp, rsp elsewhere.
+                    c.put(fn, "4s", bytes.fromhex("48 83 ec 28" if windows else "55 48 89 e5"))
+                    c.put(fn + 11, "Bi", 0xe8, -0x110)
+                sp = 0x6000
+                stride = 48 if windows else 16
+                top = sp + 3 * stride
+                c.put(0x4120, "Q", sp)
+                c.put(0x4120 + 48, "Q", top)
+                c.put(sp, "2Q", 0x8110, sp + stride + 8)
+                c.put(sp + stride, "2Q", 0x8210, top + 128)
+                c.put(sp + 2 * stride, "Q", 0x8310)
+                report = Listing(c).report()
+                self.assertIn("Channel::recv\n       demo::read +0x10\n       demo::main +0x10", report)
+                self.assertNotIn("...", report)
+                # Old return addresses look like frames, but the calls lead to the wrong functions.
+                old = sp - 2 * stride
+                c.put(0x4120, "Q", old)
+                c.put(old, "2Q", 0x8210, old + stride + 8)
+                c.put(old + stride, "2Q", 0x8110, sp + 8)
+                self.assertEqual(Listing(c).report(), report)
+                # A host can rename the wrapper with --entry-symbol.
+                names[0x8300] = "begin_demo"
+                self.assertNotIn("...", Listing(c).report())
+                # lld can keep the wrapper in a different section.
+                c.text, c.startup = (0x8000, 0x82a0), (0x8300, 0x8400)
+                self.assertNotIn("...", Listing(c).report())
+                self.assertFalse(Program(c).in_code(0x82e0))
+                # The outer return address is gone. Do still mark a short stack.
+                c.put(sp + 2 * stride, "Q", 0)
+                self.assertIn("demo::main +0x10\n       ...", Listing(c).report())
+
+    def test_signed(self):
+        c = Core(1)
+        c.apple = True
+        c.stubs = (0, 0)
+        c.put(0x4100 + 192 + 8, "Q", (0xabcd << 48) | (c.text[0] + 16))
+        self.assertIn("1  aio::Io::sleep", Listing(c).report())
+
+    def test_closing(self):
+        c = Core(4)
+        c.put(0x1000 + 32, "Q", 512 | 256)
+        c.put(0x4200 + 24, "Q", 0)  # There is no fiber yet, but one is due.
+        c.put(0x400, "I", 4)
+        for task in (0x4300, 0x4400):
+            c.put(task + 16, "2Q", 0x500, 0)
+        report = Listing(c).report()
+        self.assertIn("0 tasks wait, 0 run", report)
+        self.assertIn("2  a thread each", report)
+        self.assertNotIn("incomplete", report)
 
     def test_stub(self):
         c = Core(0)

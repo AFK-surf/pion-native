@@ -361,6 +361,8 @@ static void has_turns(fjob *j) {
   for (int turns = 0; turns < 200 || atomic_load(&g_turns.rounds) < 200; turns++) gives_way(j->in);
   atomic_store(&g_turns.over, 1);
 }
+int32_t pion_aio_test_two_rings(void);
+static void test_woken_two_rings(void) { IS(pion_aio_test_two_rings(), 2); }
 static void test_woken_by_turns(int64_t io) {
   fjob j[5];
   chan *none = CHAN(1);
@@ -812,6 +814,7 @@ static void test_woken(int64_t io) {
   RUN(test_woken_guests(own));
   RUN(test_woken_told(own));
   RUN(test_woken_by_turns(own));
+  RUN(test_woken_two_rings());
   RUN(test_woken_circle(own));
   RUN(test_woken_calm(own, 0));
   RUN(test_woken_slow_turns(own));

@@ -918,7 +918,10 @@ static void fiber_resume(fiber *f) {
   if (f->in_ring) op_cancel(f); /* it only waits for the time there */
   else fiber_ready(f);
 }
-static void fiber_front(sched *s, fiber *f) { /* it goes on now, and that is no turn of those that wait in this queue */
+/* A thread with two seats may take one from each ring. Only one of them goes in front: else two that wake two
+ * others take both turns, including the one for those in line. */
+static void fiber_front(sched *s, fiber *f) {
+  if (s->ready && s->ready->led) { fiber_ready(f); return; }
   f->queued = 1;
   f->led = s->ready != NULL;
   s->nready++;

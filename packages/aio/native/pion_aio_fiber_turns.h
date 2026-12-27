@@ -498,9 +498,10 @@ int64_t pion_aio_test_mix(int32_t n, int32_t each, int32_t talk, int64_t us, int
   int64_t *from = calloc((size_t)n, sizeof *from), most = 0;
   if (!from) abort();
   for (int32_t i = 0; i < n; i++) {
+    if (talk && !(i % each)) continue;
     from[i] = t_clock;
     m.f[i].asked = i % each > 1;
-    if (i % each || !talk) fiber_ready(&m.f[i]);
+    fiber_ready(&m.f[i]);
   }
   for (int32_t asked = TURN; t_clock < 2000000000; asked = asked < TURN ? asked + 1 : 1) {
     if (asked == TURN) model_told(m, 0, 0);
@@ -510,11 +511,16 @@ int64_t pion_aio_test_mix(int32_t n, int32_t each, int32_t talk, int64_t us, int
     if (t_clock - from[i] > most) most = t_clock - from[i];
     t_clock += news ? 5000 : us * 1000;
     turns[news]++;
-    if (!news && talk) i ^= 1; /* it waits for the same then */
+    if (!news && talk) {
+      from[i] = 0; /* it waits for the other one of this pair */
+      i += i % each ? -1 : 1;
+    }
     from[i] = t_clock;
     if (!news && talk) fiber_first(s, &m.f[i]);
     else { g->asked = news; fiber_ready(g); }
   }
+  /* Who never got a turn is still waiting. */
+  for (int32_t i = 0; i < n; i++) if (from[i] && t_clock - from[i] > most) most = t_clock - from[i];
   free(from);
   model_over(m);
   return most / 1000;

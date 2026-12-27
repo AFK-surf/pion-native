@@ -1206,15 +1206,18 @@ static void test_batch_no_memory(int64_t io, int64_t l) {
   int64_t c[2] = {pair(io, l, &raw[0]), pair(io, l, &raw[1])}, b = pion_aio_batch_open(io, 4, 3 << 20), op[4];
   pion_aio_test_no_memory(1000);
   for (int i = 0; i < 4; i++) op[i] = sends_nth(b, c[i / 3], i); /* three on one connection, and one on the other */
-  CHECK(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 10, 4) > 0);
-  d = one(b);
-  if (d.tag != 4) { /* the kernel sends */
-    IS(pion_aio_test_no_memory(0), 1000);
+  /* Two of them go to the system, one on each connection. So the third try is one that is made again. */
+  for (int tried = 0, round = 0; tried < 3; tried += 1000 - pion_aio_test_no_memory(1000)) {
+    SAY_WHY(++round == 500, "%d tries in all\n", tried);
+    CHECK(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 10, 4) > 0);
+    d = one(b);
+    if (d.tag == 4) continue;
+    IS(pion_aio_test_no_memory(0), 1000); /* the kernel sends */
     pion_aio_batch_close(b);
     for (int i = 0; i < 2; i++) { hang_up(raw[i]); pion_aio_close(io, c[i]); }
     return;
   }
-  CHECK(pion_aio_test_no_memory(-1) < 999);
+  pion_aio_test_no_memory(-1);
   pion_aio_batch_cancel(b, op[0]);
   sent(b, 0, PION_AIO_E_CANCELED);
   IS(pion_aio_batch_wait(b, &d, 1, 10), 0);

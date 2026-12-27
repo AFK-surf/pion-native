@@ -1212,6 +1212,7 @@ fr.close()?
 
 | 版本 | 以前 | 现在 | 要改什么 |
 | --- | --- | --- | --- |
+| 0.39.0 | 要读到下一段声音，读取器得先解码路上的每张画面 | `Reader::read_sound` 把这些画面存成压缩包，等程序再要画面时解码 | 不用改。画面和声音共用一个读取器时，画面排满了可以用这个新接口接着读声音 |
 | 0.38.4 | MPEG-4 Part 2 视频跳过片尾后，`read_step` 可能重复报告末张画面，第二次给出的时间还更早（FFmpeg 6.1 和 7.1） | `read_passed` 给出的末张画面时间与从头播放时一致 | 无需改动 |
 | 0.38.3 | 0.38.0～0.38.2 中，`showcqt,scale` 后的 `histogram`、`thistogram`、`vectorscope` 把 YUV 当成 RGB 来算。接在 `showwaves` 后面，无论中间有没有 `scale`，都把 RGB 当成了 YUV。`scale` 后的 `extractplanes` 也选错了颜色分量。0.37.0 打不开这些带 `scale` 的图 | 示波器和 `extractplanes` 对 `showcqt` 用 YUV，对 `showwaves` 用 RGB。`showwaves,scale,alphaextract` 输出的像素也已修正，FFmpeg 5.1.9 上还修正了 `showwaves,scale,waveform` 的画面 | 0.38.0～0.38.2 能打开的部分滤镜图现在会报错。`showcqt,scale` 后用 `extractplanes` 取 `y`、`u` 或 `v`，`showwaves,scale` 后取 `r`、`g` 或 `b` |
 | 0.38.2 | `slim` 报告支持 RTMP，却缺少 FLV。带 RTSP 但没有 TLS 的版本也会报告支持 `rtsps` | `slim` 能推送和接收 RTMP 了。`has_protocol` 会检查 RTMP 所需的 FLV 和 `rtmps`、`rtsps` 所需的 TLS。缺少时，打开地址会报 `NET_NO_PROTOCOL` | 不用改 |

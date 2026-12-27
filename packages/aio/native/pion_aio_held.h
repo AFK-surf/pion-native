@@ -41,11 +41,36 @@ int32_t pion_aio_test_alone(void) { /* this one is outside, so another thread ma
 #define TAKES() 1
 #define TOOK(what) ((void)0)
 #endif
-/* Why no thread could go on with what another one had, or "": that one has to be stopped for a moment, and each task needs counts of
- * its own, which not every runtime has. `Auto` does without `Fibers` then. */
+#if defined(__linux__) && defined(__x86_64__) && !defined(GATE_LOCKED)
+#include <cpuid.h>
+/* Whether something translates these x86-64 instructions, as an arm64 does that runs a container for amd64. The one in `gate_in` is several there, and
+ * `membarrier` may stop the thread between two of them: then it goes on with tasks that another one has by now. All else that rests on `membarrier`
+ * writes one word and then reads another, and that stays right. QEMU and FEX give their names where a hypervisor gives its own, Rosetta and Box64 in
+ * the name of the processor. KVM and the others run the instructions as they are. (A whole machine that QEMU translates says the same, though
+ * nothing is stopped within an instruction there. It does without for nothing.) */
+static int is_translator(const char *hypervisor, const char *cpu) {
+  return !strcmp(hypervisor, "TCGTCGTCGTCG") || !strcmp(hypervisor, "FEXIFEXIEMU") || strstr(cpu, "VirtualApple") || strstr(cpu, "Box64");
+}
+static int is_translated(void) {
+  unsigned a, b, c, d, hv[4] = {0}, cpu[13] = {0};
+  __cpuid(1, a, b, c, d);
+  if (c >> 31) __cpuid(0x40000000, a, hv[0], hv[1], hv[2]);
+  for (unsigned i = 0; i < 3; i++) __cpuid(0x80000002 + i, cpu[4 * i], cpu[4 * i + 1], cpu[4 * i + 2], cpu[4 * i + 3]);
+  return is_translator((const char *)hv, (const char *)cpu);
+}
+#ifdef PION_AIO_TESTING
+int32_t pion_aio_test_translator(const char *hypervisor, const char *cpu) { return is_translator(hypervisor, cpu); }
+#endif
+#else
+#define is_translated() 0
+#endif
+/* Why no thread could go on with what another one had, or "": that one has to be stopped for a moment, between two of its
+ * instructions, and each task needs counts of its own, which not every runtime has. `Auto` does without `Fibers` then. Asked only once there are
+ * tasks: a program without any does not pay for it when it starts. */
 static const char *takeover_lacks(void) {
   static const char *const why[] = {NULL, "", "the system has no `membarrier`, so one task could hold up others for good",
-                                    "Pion's runtime is too old, so one task could hold up others for good"};
+                                    "Pion's runtime is too old, so one task could hold up others for good",
+                                    "this program runs under a CPU emulator, so one task could hold up others for good"};
   static _Atomic int32_t known;
   if (!atomic_load(&known)) {
     uint32_t tid = tid_new();
@@ -53,7 +78,7 @@ static const char *takeover_lacks(void) {
 #ifdef GATE_LOCKED
     atomic_store(&known, tid ? 1 : 3);
 #else
-    atomic_store(&known, !tid ? 3 : HALTS ? 1 : 2);
+    atomic_store(&known, !tid ? 3 : !HALTS ? 2 : is_translated() ? 4 : 1);
 #endif
   }
   return TAKES() < 0 ? "a test has it so" : why[atomic_load(&known)];

@@ -984,7 +984,8 @@ PION_AIO_TASKS=fibers ./server
 - Only `Auto` looks at it, each time that a program opens an `Io`. One that names its backend gets that.
 - It says what a task is and nothing else: whether io_uring or epoll serves the network is found out as ever.
 - On Linux and macOS it is `Fibers` only where another thread can go on with the others when one task
-  [keeps its thread](#a-task-that-keeps-its-thread). On Linux that needs the call `membarrier`, of Linux 4.14, which a container may refuse;
+  [keeps its thread](#a-task-that-keeps-its-thread). On Linux that needs the call `membarrier`, of Linux 4.14, which a container may refuse,
+  and a processor that runs the program itself: a container for amd64 on an arm64 machine has an emulator for that (QEMU, Rosetta);
   and `Auto` uses epoll for `Fibers` on Linux so handing a thread over costs one descriptor rather than every waiting task.
 - `open` never fails for it. In the second and the last case one line on stderr tells what runs instead, once in a process:
 

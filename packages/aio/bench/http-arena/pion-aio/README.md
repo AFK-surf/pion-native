@@ -23,11 +23,15 @@ has less to do.
 | `GET`, `POST` `/baseline11?a=&b=` | the sum of `a`, `b` and the number in the body |
 | `GET /delay/{ms}` | `ms`, after `io.sleep(ms)` |
 
-## Departures from the defaults
+## Server settings
 
-- `tasks=32768` (default 1024), the most aio allows: one for each connection.
-- `cores=0` (default 1): as many threads as CPUs.
+- `tasks=32768` allows one task per connection, up from the default of 1024. The library allows up to 1,048,574.
+- `cores=0` uses all available CPUs. The pinned `aio` 0.13.0 defaults to one. On Linux, 0.14.0 uses all of them by default.
 - No idle timeout.
 
-Before Linux 6.13 a task takes two memory mappings, of which a process gets 65,530 (`vm.max_map_count`), so there is room for
+The pinned `aio` 0.13.0 needs io_uring. If Docker blocks it, the server reports `system error 1` at startup.
+To test newer versions, [`compare.sh`](../README.md#after-a-change-to-aio) builds each copy in Docker and runs it on the host.
+Since 0.13.1, `Fibers` can also use epoll when io_uring is unavailable.
+
+With the pinned version, a task uses two mappings on Linux before 6.13. A limit of 65,530 mappings (`vm.max_map_count`) leaves room for
 about 32,000 connections.

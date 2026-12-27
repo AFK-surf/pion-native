@@ -17,11 +17,28 @@ ROUNDS=${ROUNDS:-6} SECS=${SECS:-3} PROFILES=${PROFILES:-baseline limited-conn a
 source "$here/pins.sh"
 echo "MACHINE $(uname -r) | $(lscpu | sed -n 's/^Model name: *//p') | $(nproc) CPUs"
 [ -d arena ] || git clone -q https://github.com/http-arena/HttpArena arena; git -C arena checkout -q $ARENA_REV || exit 1
+# Wait for every build. A bare wait can hide a failure and leave us using an old image.
+builds=()
 docker build -q --build-arg GCANNON_REF=$GCANNON_REV -t gcannon -f arena/docker/gcannon.Dockerfile arena/docker > /dev/null &
+builds[$!]=gcannon
 docker build -q -t zrk:local -f arena/docker/zrk.Dockerfile arena/docker > /dev/null &
+builds[$!]=zrk:local
 docker build -q --target build -t pion-aio-build "$here/pion-aio" > /dev/null &
-for o in ${OTHERS:-}; do docker build -q -t "httparena-$o" "arena/frameworks/$o" > "$o.log" 2>&1 & done
-wait
+builds[$!]=pion-aio-build
+for o in ${OTHERS:-}; do
+  docker build -q -t "httparena-$o" "arena/frameworks/$o" > "$o.log" 2>&1 &
+  builds[$!]="httparena-$o"
+done
+failed=0
+for pid in "${!builds[@]}"; do
+  if ! wait "$pid"; then
+    image=${builds[pid]}
+    echo "$image failed" >&2
+    if [[ $image = httparena-* ]]; then tail -20 "${image#httparena-}.log" >&2; fi
+    failed=1
+  fi
+done
+if ((failed)); then exit 1; fi
 
 names=""
 for v; do

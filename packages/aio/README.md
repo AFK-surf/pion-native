@@ -712,38 +712,48 @@ while you compute yourself goes to another core: 20 ms there and 20 ms here take
 
 #### Against zio
 
-[zio](https://github.com/lalinsky/zio) is another `std.Io` written in Zig. These are [its own benchmarks](bench/zio/README.md), on one core and on the four of GitHub's
-machines (x86-64, Linux 6.8 and 7.0), with its release 0.20.1, Go 1.27.5 and Tokio 1.52.3, on 26 and 27 December 2026. Measured is `Fibers`, which a program has to
-choose: `Backend::Auto`, the default, still gives each task a thread of its own. The numbers say how much more `Fibers` gets done in the same time, from the kind of processor
-where it does worst to the one where it does best, of four: EPYC 7763, 9V74 and 9V45, Xeon 8573C. **Bold** is where it is certainly behind on each of them, and "the same" where the
-machines do not tell which is faster. Where no kind tells by itself, but all machines together do, their one number stands there:
+[zio](https://github.com/lalinsky/zio) implements `std.Io` in Zig. We ran [its benchmarks](bench/zio/README.md) with
+`Backend::Fibers` on one and four cores on GitHub's x86-64 machines with Linux 6.8 and 7.0. Choose `Fibers` explicitly.
+By default `Backend::Auto` still gives each task a thread of its own.
 
-| | zio, one core | zio, four cores | Go, four cores | Tokio, four cores |
+- [27 December 2026](https://github.com/AFK-surf/pion-native/actions/runs/52123198132) — `aio` 0.14.0 (`12a5ce5c`, Pion 0.2.1) against zio 0.20.1 (Zig 0.17.1).
+- The Go 1.27.5 and Tokio 1.52.3 columns are from [earlier runs](bench/zio/README.md#go-and-tokio) with
+  `aio` at `d9488c54` and `720d1728`.
+
+The percentages show how much more or less `Fibers` gets done in the same time. The range covers the EPYC 7763, 9V74
+and 9V45 and the Xeon 8573C wherever we had enough machines. It includes uncertain estimates. **Bold** means behind on
+every processor. If no processor alone shows a clear difference, we give the result across all machines or “the same”
+if that too is uncertain. We round differences below 0.5% to zero in the ranges.
+
+| | zio, one core | zio, four cores | Go, four cores (earlier) | Tokio, four cores (earlier) |
 | --- | --- | --- | --- | --- |
-| 10,000 tasks that do nothing, `start` | −4.1 to +60% | +170 to +354% | −32 to +16% | +95 to +234% |
-| the same, `concurrent` | −47 to +12% | +58 to +109% | **−60 to −46%** | +13 to +54% |
-| 10,000 tasks that sleep for 10 ms, `start` | −1.2 to 0% | +22 to +37% | **−46 to −36%** | **−63 to −57%** |
-| the same, `concurrent` | −2.6 to −1.1% | +16 to +32% | **−48 to −39%** | **−65 to −58%** |
-| Two tasks send a number to and fro | +26 to +145% | −6.9 to +21% | +167 to +213% | +300 to +432% |
-| 100 such pairs | +22 to +104% | +1.4 to +24% | +43 to +112% | −5.6 to +48% |
-| 1000 tasks send to one | −15 to +136% | +119 to +231% | +60 to +227% | +38 to +95% |
-| One task sends to 1000 | 0 to +35% | +119 to +200% | +33 to +146% | +53 to +125% |
-| 1000 send to one, which works on each number | +3.8 to +5.9% | +1.2 to +8.0% | −5.1 to +7.7% | +13 to +23% |
-| One sends to 1000, which work on each number | the same | +6.4 to +12% | **−11 to −7.9%** | −15 to +1.2% |
-| 1 connection, 4 KB to and fro | the same | 0 to +6.2% | +5.9 to +13% | the same |
-| 1000 connections, 64 bytes to and fro | −5.2 to 0% | the same | +5.2 to +7.9% | the same |
-| 64 connections, 16 messages of 64 bytes at once | the same | +2.5 to +3.1% | −1.9 to 0% | **−7.0 to −6.2%** |
-| 1 connection, the server only receives | the same | the same | −1.2 to +8.8% | 0 to +2.3% |
-| 8 connections, the server only receives | the same | −4.3 to +0.9% | −7.4 to −1.8% | −8.0 to −3.8% |
+| 10,000 tasks that do nothing, `start` | −4.1 to +60% | +164 to +320% | −32 to +16% | +95 to +234% |
+| the same, `concurrent` | −47 to +13% | +51 to +106% | **−60 to −46%** | +13 to +54% |
+| 10,000 tasks that sleep for 10 ms, `start` | +4.6 to +15% | +29 to +47% | **−46 to −36%** | **−63 to −57%** |
+| the same, `concurrent` | +3.1 to +13% | +23 to +42% | **−48 to −39%** | **−65 to −58%** |
+| Two tasks send a number to and fro | +30 to +141% | −0.9 to +24% | +167 to +213% | +300 to +432% |
+| 100 such pairs | +31 to +89% | +9.5 to +18% | +43 to +112% | −5.6 to +48% |
+| 1000 tasks send to one | +14 to +220% | +147 to +252% | +60 to +227% | +38 to +95% |
+| One task sends to 1000 | +20 to +50% | +149 to +220% | +33 to +146% | +53 to +125% |
+| 1000 send to one, which works on each number | +3.7 to +5.6% | +3.0 to +9.0% | −5.1 to +7.7% | +13 to +23% |
+| One sends to 1000, which work on each number | 0 to +1.4% | +5.9 to +15% | **−11 to −7.9%** | −15 to +1.2% |
+| 1 connection, 4 KB to and fro | the same | +1.0 to +7.2% | +5.9 to +13% | the same |
+| 1000 connections, 64 bytes to and fro | −6.2 to +2.5% | the same | +5.2 to +7.9% | the same |
+| 64 connections, 16 messages of 64 bytes at once | the same | +2.0 to +3.0% | −1.9 to 0% | **−7.0 to −6.2%** |
+| 1 connection, the server only receives | the same | −1.4% | −1.2 to +8.8% | 0 to +2.3% |
+| 8 connections, the server only receives | 0 to +6.0% | the same | −7.4 to −1.8% | −8.0 to −3.8% |
 | 1 connection, the server only sends | the same | the same | −6.3 to +0.9% | −4.9% |
-| 8 connections, the server only sends | the same | −6.0% | **−9.1 to −6.1%** | **−11 to −5.3%** |
-| HTTP, 128 connections | the same | −1.0 to +3.1% | +1.2 to +3.9% | −3.4 to +5.2% |
-| HTTP, 512 connections | the same | +1.4 to +4.6% | +3.6 to +6.6% | −2.1 to 0% |
+| 8 connections, the server only sends | the same | −7.5 to 0% | **−9.1 to −6.1%** | **−11 to −5.3%** |
+| HTTP, 128 connections | the same | −2.0 to +2.4% | +1.2 to +3.9% | −3.4 to +5.2% |
+| HTTP, 512 connections | the same | +1.1 to +3.8% | +3.6 to +6.6% | −2.1 to 0% |
 
-- **Ten thousand tasks that sleep at once are where it is furthest behind**: with four cores they take 1.6 to 1.9 times as long as in Go and 2.4 to 2.9 times as long as in
-  Tokio. Each has a stack of its own, and most of the time goes into making new stacks. With one core that takes as long in `zio`.
-- **Who passes messages faster on one core depends on the processor**: `zio` takes a lock for each message, `Fibers` none, and
-  [what such a lock costs](bench/zio/README.md#on-one-core-it-depends-on-the-processor) differs by a factor of three.
+- **10,000 tasks that sleep for 10 ms.** With `io.start`, `aio` gets 4.6 to 15% more done than zio on one core and
+  29 to 47% more on four. In the earlier four-core runs this workload took 1.6 to 1.9 times as long in `aio` as in Go
+  and 2.4 to 2.9 times as long as in Tokio.
+- **1,000 tasks sending to one.** On one core `aio` gets 14% more done than zio on the EPYC 7763 and 17% more on the 9V74.
+  With two tasks sending to each other on four cores, the difference is unclear on the 7763 and `aio` gets 3% more done on the 9V74.
+  That is the middle of 16 programs with their functions shuffled. The program as it is usually linked gets 21% less done
+  than zio's on the 7763 and 25% less on the 9V74 ([more on that](bench/zio/README.md#where-aio-trails-zio)).
 - **`concurrent` gives a Future that somebody may wait for, `start` does not.** Nor do the tasks of `zio` and Go, so the rows with `start` hold against these two, and those with
   `concurrent` against Tokio.
 - [All cells for each kind of processor](bench/zio/README.md#what-came-out), on how many machines they were measured, and how.
@@ -807,11 +817,16 @@ Processor time for 4 KB of a file through the page cache, µs: btrfs does far mo
 Where it loses:
 
 - **Tasks of up to some 2 µs take longer with several cores than with one**, and a few of 5 µs gain nothing, see [the table](#more-than-one-core).
-- **Against Go and Tokio**: with four cores ten thousand tasks that sleep at once take 1.6 to 1.9 times as long as in Go, and 2.4 to 2.9 times as long as in Tokio. With eight connections that
+- **In the earlier runs against Go and Tokio**, with four cores ten thousand tasks that sleep at once take 1.6 to 1.9 times as long as in Go, and 2.4 to 2.9 times as long as in Tokio. With eight connections that
   only send or only receive these two get 2 to 13% more done, and Go 9 to 12% more where one task sends to a thousand that work on what they get. With one core Go passes messages from one
   task to a thousand 1.2 to 2.2 times as fast. See [the full table](bench/zio/README.md#what-came-out).
-- **Against zio**, on the EPYC 7763 and 9V74 alone: with one core 11 to 15% less where a thousand tasks send to one, with four cores 3 to 7% less where two tasks send a number to and
-  fro. With eight connections that the server only sends to, 6% less on four cores.
+- **Against zio on one core**, starting empty tasks with `io.start` falls 4.1% behind on the EPYC 7763. With `io.concurrent`,
+  which also returns a Future, it falls 47% behind on the 7763 and 42% on the 9V74. With 1,000 connections (`many`),
+  `aio` gets 2.8% less done on the Xeon 8573C.
+- **Against zio on four cores**, the server sending on eight connections (`recv8`) trails by 7.5% on the EPYC 7763 and
+  5.1% across all machines. With the server receiving on one connection (`send1`), only the combined result shows a gap of 1.4%.
+  Two tasks sending to each other get 21% less done on the 7763 and 25% less on the 9V74 when the program is linked as
+  usual ([more on that](bench/zio/README.md#where-aio-trails-zio)).
 - **Against a loop by hand** it takes some 7% more with 5000 busy clients, up to 15% more when they are not busy, and
   some 13 KB for each client where that takes nothing.
 - **One small read from memory** costs 0.2 to 0.3 µs more than `pread`, which is a sixth on Linux 6.8 and two fifths
@@ -1076,7 +1091,7 @@ What a program written for an older version may notice, and what to do about it.
 | 0.13.1 | When `Io::start`, `Io::concurrent`, `Io::async` or `Io::all` started a task, it put the closure in an array to pass it to C | C borrows the closure directly. Each task saves one array | Build with [Pion 0.2.0](https://github.com/AFK-surf/pion/releases/tag/v0.2.0) or later (`pionc --version` tells). An older one refuses this version and says that a parameter "has non-C-ABI type". The calls stay the same |
 | 0.13.1 | With `cores=`, a task that waited for what another thread sends could keep its own thread busy with waiting, for up to 20 µs at a time, even while tasks lay there that had not begun. So of a few small tasks that `Io::all` started, the other thread did nearly all, one after the other | Its thread begins those tasks instead. With two cores `Io::all` takes 42 µs instead of 59 for 4 tasks of 12 µs, and 25 instead of 30 for 4 of 5 µs | Nothing |
 | 0.13.1 | With `Fibers`, once tasks of more than 62 threads had waited for a `Channel`, a value for one of them could lie there until another thread had stopped computing | It goes to that task at once, however many threads there are or were | Nothing |
-| 0.13.1 | Where Linux refuses io_uring, as in most containers, `Backend::Fibers` did not open: `Unsupported` | It opens there and waits with epoll, and `io.info()` says why in `reason`. [What is different then](#what-differs) | Nothing. A program that asks for `Fibers` first, and takes another backend where that is refused, now gets `Fibers` there too |
+| 0.13.1 | Where Linux refused io_uring, `Backend::Fibers` failed to open with the system error, for example `Os(1)` when Docker denied permission | It opens there and waits with epoll, and `io.info()` says why in `reason`. [What is different then](#what-differs) | Nothing. A program that asks for `Fibers` first, and takes another backend where that is refused, now gets `Fibers` there too |
 | 0.13.1 | In the child of a `fork`, a call of `aio` could stand still for ever if another thread of the parent was in the middle of one just then. On Linux the child could take away what a task or a `Batch` of the parent waited for. On macOS it could close a file of its own when it closed something from before the `fork` | What the child opens itself works. Only the parent goes on waiting for what it had begun: a task of the child that would have to wait in a group from before the `fork` ends the child with a message, and a `Batch` from before it gives an error. To close something from before it can still stand still if another thread of the parent was at that very thing just then | Open an `Io` of its own in the child |
 | 0.13.1 | In a program that `launchd` started on macOS, as a service is, `sleep_ms` and `recv_timeout` outside the tasks of `Fibers` ended up to some 150 ms late. With `cores=`, a task that another one woke could wait there for 0.1 to 0.3 s while a thread had nothing to do, when whoever woke it computed on | They end 2 to 12 ms late, `recv_timeout` only from macOS 14.4 on: before that it ends as late as it did. Such a task waits some 40 ms, at most some 60 | Nothing |
 | 0.13.1 | On macOS a `send` failed with `Os(105)` as soon as the system had no memory left for what all programs had sent and nobody had read yet, whatever its time limit. Of more than 64 KiB a part could have gone out by then | It waits until there is some, within its time limit. Only one of more than 64 KiB (on a connection that was full before, more than 2 KiB) may still end with `Os(105)`, and then nothing can be sent on that connection any more | Nothing. Close a connection that answers `Os(105)`, and send at most 64 KiB at once where many peers may not read |

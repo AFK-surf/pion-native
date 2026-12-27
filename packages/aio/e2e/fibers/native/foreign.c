@@ -13,6 +13,8 @@
 #include <time.h>
 #ifdef __APPLE__
 #include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <mach/vm_statistics.h>
 #endif
 static _Thread_local int32_t t_count;
 int32_t foreign_count(void) { return ++t_count; }
@@ -118,19 +120,27 @@ int64_t foreign_use(int32_t what) {
     vm_deallocate(me, (vm_address_t)all, k * sizeof *all);
     return k;
   }
-  if (what == 2) {
-    vm_address_t at = 0;
-    for (vm_size_t size = 0;; at += size, n++) {
-      vm_region_basic_info_data_64_t r;
-      mach_msg_type_number_t k = VM_REGION_BASIC_INFO_COUNT_64;
-      mach_port_t object;
-      if (vm_region_64(me, &at, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&r, &k, &object)) return n;
+  if (what == 1 || what == 2) {
+    mach_vm_address_t at = 0;
+    for (;;) {
+      natural_t depth = 0;
+      mach_vm_size_t size;
+      vm_region_submap_info_data_64_t r;
+      mach_msg_type_number_t k = VM_REGION_SUBMAP_INFO_COUNT_64;
+      kern_return_t e = mach_vm_region_recurse(me, &at, &size, &depth, (vm_region_recurse_info_t)&r, &k);
+      if (e == KERN_INVALID_ADDRESS) return what == 1 ? n >> 20 : n;
+      if (e != KERN_SUCCESS || !size || at + size <= at) return -1;
+      /* malloc can keep another 128 MiB for medium blocks after all stacks have gone back.
+         Leave it out of the address count only. Task stacks use anonymous mmap with no tag. */
+      if (what == 2) n++;
+      else if (r.user_tag != VM_MEMORY_MALLOC_MEDIUM) n += size;
+      at += size;
     }
   }
   struct mach_task_basic_info i;
   mach_msg_type_number_t k = MACH_TASK_BASIC_INFO_COUNT;
   if (task_info(me, MACH_TASK_BASIC_INFO, (task_info_t)&i, &k)) return -1;
-  return (int64_t)(what ? i.virtual_size >> 20 : i.resident_size >> 10);
+  return (int64_t)(i.resident_size >> 10);
 #else
   FILE *f = fopen(what == 2 ? "/proc/self/maps" : "/proc/self/status", "r");
   const char *key = what == 0 ? "VmRSS:" : what == 1 ? "VmSize:" : "Threads:";

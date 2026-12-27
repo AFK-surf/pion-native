@@ -148,6 +148,7 @@ struct fiber {
   limit lim;
   int8_t roams, moves; /* what it waits for lets it move: 1, only the kernel ends the wait, 2, only another task; it is on its way to another thread */
   int8_t brought; /* it counts in `nnew` */
+  uint8_t checked; /* `pion_aio_check` state: 0 none, 1 active, 2 yielding inside check */
   _Atomic int32_t loose; /* with 2: its stack is at rest, so whoever wakes it may take it along, see `fiber_along` */
   seat *from;     /* another thread took it from there, and it counts in `taken` */
   /* `bare_at` of `pion_aio_chan.h`, for one that waits at a thread without a bit. Not on its stack, which in the child of a
@@ -959,7 +960,9 @@ static PLAIN void fiber_next(sched *s, int over) {
   if (s->owed > 0) s->owed--;
   fiber_go(s, f, 0, 1);
 }
+static void fiber_uncheck(sched *s, fiber *me);
 static inline __attribute__((always_inline)) void fiber_park(sched *s) {
+  if (__builtin_expect(s->cur->checked == 1, 0)) fiber_uncheck(s, s->cur);
   if (s->seats) fiber_next(s, 0);
   else fiber_alone(s);
 }
@@ -2361,6 +2364,7 @@ static void fiber_give(fiber *f, task *t) {
   f->stays = 0;
 #endif
   f->pace = f->due = f->step = 0;
+  f->checked = 0;
   f->seen = 0;
   t->fib = f;
 }

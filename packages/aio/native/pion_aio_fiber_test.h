@@ -5785,6 +5785,384 @@ static int has_any(const char *kind) { /* whether this program has a descriptor 
 }
 #endif
 #include "pion_aio_led_test.h"
+int32_t pion_aio_test_checking(void);
+enum { CHECK_AWAY_TURN = 32 }; /* iterations per loop */
+typedef struct {
+  int64_t io;
+  chan *wake, *c2_go;
+  _Atomic int64_t spin_tid, waiter_tid, fresh_tid;
+  _Atomic int waiter_in, c2_in, c2_turns, c1_turns, fresh_ran, waiter_ran, c2_parking;
+} check_away_st;
+static void check_away_waiter(fjob *j) {
+  check_away_st *st = (check_away_st *)(uintptr_t)j->a;
+  int64_t val = 0;
+  pion_aio_stay(1);
+  atomic_store(&st->waiter_tid, this_thread());
+  atomic_store(&st->waiter_in, 1);
+  IS(__wrap_pion_chan_recv(st->wake, &val), 1);
+  IS(val, 1);
+  IS(this_thread(), atomic_load(&st->spin_tid));
+  atomic_store(&st->waiter_ran, 1);
+  pion_aio_stay(-1);
+}
+static void check_away_c2(fjob *j) {
+  check_away_st *st = (check_away_st *)(uintptr_t)j->a;
+  int64_t val = 0;
+  pion_aio_stay(1);
+  atomic_store(&st->c2_in, 1);
+  IS(__wrap_pion_chan_recv(st->c2_go, &val), 1);
+  IS(this_thread(), atomic_load(&st->spin_tid));
+  while (!atomic_load(&st->waiter_ran) || atomic_load(&st->c1_turns) <= CHECK_AWAY_TURN ||
+         atomic_load(&st->c2_turns) <= CHECK_AWAY_TURN) {
+    atomic_fetch_add(&st->c2_turns, 1);
+    IS(pion_aio_check(st->io), 0);
+  }
+  atomic_store(&st->c2_parking, 1);
+  IS(__wrap_pion_chan_recv(st->c2_go, &val), 1);
+  pion_aio_stay(-1);
+}
+static void check_away_fresh(fjob *j) {
+  check_away_st *st = (check_away_st *)(uintptr_t)j->a;
+  atomic_store(&st->fresh_tid, this_thread());
+  CHECK(atomic_load(&st->fresh_tid) != atomic_load(&st->spin_tid));
+  IS(__wrap_pion_chan_send(st->wake, 1), 1);
+  atomic_store(&st->fresh_ran, 1);
+}
+static void check_away_c1(fjob *j) {
+  check_away_st *st = (check_away_st *)(uintptr_t)j->a;
+  IS(atomic_load(&st->waiter_in), 1);
+  IS(atomic_load(&st->c2_in), 1);
+  atomic_store(&st->spin_tid, this_thread());
+  IS(atomic_load(&st->waiter_tid), atomic_load(&st->spin_tid));
+  IS(pion_aio_check(st->io), 0);
+  IS(pion_aio_test_checking(), 1);
+  IS(__wrap_pion_chan_send(st->c2_go, 1), 1);
+  while (atomic_load(&st->c2_turns) <= CHECK_AWAY_TURN || atomic_load(&st->c1_turns) <= CHECK_AWAY_TURN) {
+    atomic_fetch_add(&st->c1_turns, 1);
+    IS(pion_aio_check(st->io), 0);
+  }
+  IS(pion_aio_test_checking(), 2);
+  pion_aio_test_get_on(2); /* keep `v->slow == 0` so only `!v->checking` steals under `LASTS_LITTLE` */
+  fjob fresh = {.f = check_away_fresh, .io = st->io, .a = (int64_t)(uintptr_t)st};
+  IS(pion_aio_group_enter(st->io), 0);
+  fgo(&fresh);
+  /* Wait without calling `pion_aio_check` so `fresh_begin`/`seat_for` cannot push `fresh`:
+   * only an idle core's `seat_look` seeing `v->checking > 0` under `LASTS_LITTLE` can take it. */
+  for (int64_t end = now_us() + 2000000; !atomic_load(&st->fresh_ran);) { CHECK(now_us() < end); usleep(50); }
+  while (!atomic_load(&st->waiter_ran)) IS(pion_aio_check(st->io), 0);
+  /* Wait for `c2` to park on `c2_go` (same OS thread via `pion_aio_stay(1)`), proving `fiber_park` unchecks. */
+  while (!atomic_load(&st->c2_parking)) IS(pion_aio_check(st->io), 0);
+  IS(pion_aio_test_checking(), 1);
+  IS(__wrap_pion_chan_send(st->c2_go, 1), 1);
+  pion_aio_group_exit();
+  /* Re-mark before returning so `task_over` must clear `checked` even if `group_exit` parked above. */
+  IS(pion_aio_check(st->io), 0);
+}
+/* Covers `pion_aio_check` on several cores: ready waiter runs on the same core, idle core steals from
+ * `v->fresh` under `LASTS_LITTLE` (`!v->checking`), two compute loops yield in turn, and counters clear to 0. */
+static void test_cores_check_away(int64_t io) {
+  check_away_st st = {.io = io, .wake = CHAN(1), .c2_go = CHAN(1)};
+  fjob waiter = {.f = check_away_waiter, .io = io, .a = (int64_t)(uintptr_t)&st};
+  fjob c2 = {.f = check_away_c2, .io = io, .a = (int64_t)(uintptr_t)&st};
+  fjob c1 = {.f = check_away_c1, .io = io, .a = (int64_t)(uintptr_t)&st};
+  all_there(io, g_cores);
+  IS(pion_aio_group_enter(io), 0);
+  UNTIL(HERE(ASLEEP) == g_cores - 1);
+  pion_aio_test_lasts(LASTS_LITTLE);
+  pion_aio_test_get_on(1);
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&waiter);
+  fgo(&c2);
+  fgo(&c1);
+  pion_aio_group_exit();
+  /* Still inside the outer group so `v0` is the exact seat `c1`/`c2` ran on (catches leaked `v->checking`). */
+  IS(pion_aio_test_checking(), 0);
+  pion_aio_group_exit();
+  as_usual();
+  pion_rc_dec(st.wake);
+  pion_rc_dec(st.c2_go);
+}
+/* Regression for `fresh_begin` deferral when the idle hired core holds more parked tasks than the
+ * computing core (`least > v->on->busy`) while `v->moves` keeps refreshing within `STUCK_FOR`. */
+typedef struct {
+  int64_t io;
+  chan *stop_ch, *go_ch;
+  _Atomic int64_t home_tid;
+  _Atomic int parked, c_in, c_spin, probe_ran, probe_while_busy, stop;
+} check_busier_st;
+static void busier_wait(fjob *j) {
+  check_busier_st *st = (check_busier_st *)(uintptr_t)j->a;
+  int64_t v = 0;
+  CHECK(this_thread() != atomic_load(&st->home_tid));
+  pion_aio_stay(1);
+  atomic_fetch_add(&st->parked, 1);
+  __wrap_pion_chan_recv(st->stop_ch, &v);
+  pion_aio_stay(-1);
+}
+static void busier_spin(fjob *j) {
+  check_busier_st *st = (check_busier_st *)(uintptr_t)j->a;
+  int64_t v = 0;
+  pion_aio_stay(1);
+  atomic_fetch_add(&st->c_in, 1);
+  IS(__wrap_pion_chan_recv(st->go_ch, &v), 1);
+  IS(this_thread(), atomic_load(&st->home_tid));
+  IS(pion_aio_check(st->io), 0);
+  atomic_fetch_add(&st->c_spin, 1);
+  while (!atomic_load(&st->stop) && !atomic_load(&st->probe_ran)) IS(pion_aio_check(st->io), 0);
+  pion_aio_stay(-1);
+}
+static void busier_probe(fjob *j) {
+  check_busier_st *st = (check_busier_st *)(uintptr_t)j->a;
+  if (!atomic_load(&st->stop)) atomic_store(&st->probe_while_busy, 1);
+  atomic_store(&st->probe_ran, 1);
+}
+static void busier_bump(fjob *j) { (void)j; }
+static void busier_driver(fjob *j) {
+  check_busier_st *st = (check_busier_st *)(uintptr_t)j->a;
+  enum { MAX_BUMP = 200 };
+  fjob w[8], c[2], p0, bumps[MAX_BUMP];
+  int nb = 0;
+  pion_aio_stay(1);
+  atomic_store(&st->home_tid, this_thread());
+  IS(pion_aio_group_enter(st->io), 0);
+  for (int i = 0; i < 8; i++) {
+    w[i] = (fjob){.f = busier_wait, .io = st->io, .a = (int64_t)(uintptr_t)st};
+    fgo(&w[i]);
+  }
+  for (int64_t wait_end = now_us() + 10000000; atomic_load(&st->parked) < 8;) {
+    CHECK(now_us() < wait_end);
+    usleep(100);
+  }
+  pion_aio_test_get_on(1);
+  for (int i = 0; i < 2; i++) { c[i] = (fjob){.f = busier_spin, .io = st->io, .a = (int64_t)(uintptr_t)st}; fgo(&c[i]); }
+  while (atomic_load(&st->c_in) < 2) IS(pion_aio_sleep(st->io, 1), 0);
+  pion_aio_test_get_on(0);
+  for (int i = 0; i < 2; i++) IS(__wrap_pion_chan_send(st->go_ch, 1), 1);
+  while (atomic_load(&st->c_spin) < 2) IS(pion_aio_sleep(st->io, 1), 0);
+  p0 = (fjob){.f = busier_probe, .io = st->io, .a = (int64_t)(uintptr_t)st};
+  fgo(&p0);
+  int64_t deadline = now_us() + 1000000;
+  while (!atomic_load(&st->probe_ran) && now_us() < deadline && nb < MAX_BUMP) {
+    IS(pion_aio_sleep(st->io, 1), 0);
+    if (!atomic_load(&st->probe_ran)) {
+      bumps[nb] = (fjob){.f = busier_bump, .io = st->io, .a = (int64_t)(uintptr_t)st};
+      fgo(&bumps[nb++]);
+    }
+  }
+  atomic_store(&st->stop, 1);
+  __wrap_pion_chan_close(st->stop_ch);
+  pion_aio_group_exit();
+  pion_aio_stay(-1);
+}
+static void test_cores_check_busier_idle(void) {
+  int32_t was = g_cores;
+  g_cores = 2;
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 1000);
+  g_cores = was;
+  CHECK(io > 0);
+  all_there(io, 2);
+  check_busier_st st = {.io = io, .stop_ch = CHAN(1), .go_ch = CHAN(2)};
+  fjob drv = {.f = busier_driver, .io = io, .a = (int64_t)(uintptr_t)&st};
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&drv);
+  pion_aio_group_exit();
+  IS(atomic_load(&st.parked), 8);
+  IS(atomic_load(&st.probe_ran), 1);
+  IS(atomic_load(&st.probe_while_busy), 1);
+  IS(pion_aio_shutdown(io), 0);
+  pion_rc_dec(st.stop_ch);
+  pion_rc_dec(st.go_ch);
+}
+/* Regression for `fresh_begin` deferral when an idle guest thread counts in `io->nidle`
+ * though `lies_for` forbids it from taking the second guest's tasks, while the hired core spins too. */
+typedef struct {
+  int64_t io;
+  chan *stop_ch, *go_ch;
+  _Atomic int64_t g0_tid, g1_tid, h_tid;
+  _Atomic int g0_in, c_in, h_in, spin_n, says_ran, says_while_busy, stop;
+} check_guest_st;
+static void cguest_sleep(fjob *j) {
+  check_guest_st *st = (check_guest_st *)(uintptr_t)j->a;
+  int64_t v = 0;
+  pion_aio_stay(1);
+  atomic_store(&st->g0_in, 1);
+  __wrap_pion_chan_recv(st->stop_ch, &v);
+  pion_aio_stay(-1);
+}
+static void cguest_spin(fjob *j) {
+  check_guest_st *st = (check_guest_st *)(uintptr_t)j->a;
+  int64_t v = 0;
+  pion_aio_stay(1);
+  atomic_fetch_add(&st->c_in, 1);
+  IS(__wrap_pion_chan_recv(st->go_ch, &v), 1);
+  IS(this_thread(), atomic_load(&st->g1_tid));
+  IS(pion_aio_check(st->io), 0);
+  atomic_fetch_add(&st->spin_n, 1);
+  while (!atomic_load(&st->stop) && !atomic_load(&st->says_ran)) IS(pion_aio_check(st->io), 0);
+  pion_aio_stay(-1);
+}
+static void cguest_hired_spin(fjob *j) {
+  check_guest_st *st = (check_guest_st *)(uintptr_t)j->a;
+  int64_t v = 0;
+  int64_t me = this_thread();
+  CHECK(me != atomic_load(&st->g1_tid) && me != atomic_load(&st->g0_tid));
+  pion_aio_stay(1);
+  atomic_store(&st->h_tid, me);
+  atomic_fetch_add(&st->h_in, 1);
+  IS(__wrap_pion_chan_recv(st->go_ch, &v), 1);
+  IS(pion_aio_check(st->io), 0);
+  atomic_fetch_add(&st->spin_n, 1);
+  while (!atomic_load(&st->stop) && !atomic_load(&st->says_ran)) IS(pion_aio_check(st->io), 0);
+  pion_aio_stay(-1);
+}
+static void cguest_says(fjob *j) {
+  check_guest_st *st = (check_guest_st *)(uintptr_t)j->a;
+  if (!atomic_load(&st->stop)) atomic_store(&st->says_while_busy, 1);
+  atomic_store(&st->says_ran, 1);
+}
+static void cguest_driver(fjob *j) {
+  check_guest_st *st = (check_guest_st *)(uintptr_t)j->a;
+  fjob c[2], h[2], says;
+  pion_aio_stay(1);
+  atomic_store(&st->g1_tid, this_thread());
+  while (!atomic_load(&st->g0_in)) IS(pion_aio_sleep(st->io, 1), 0);
+  IS(pion_aio_group_enter(st->io), 0);
+  pion_aio_test_get_on(1);
+  for (int i = 0; i < 2; i++) { c[i] = (fjob){.f = cguest_spin, .io = st->io, .a = (int64_t)(uintptr_t)st}; fgo(&c[i]); }
+  while (atomic_load(&st->c_in) < 2) IS(pion_aio_sleep(st->io, 1), 0);
+  pion_aio_test_get_on(0);
+  for (int i = 0; i < 2; i++) {
+    h[i] = (fjob){.f = cguest_hired_spin, .io = st->io, .a = (int64_t)(uintptr_t)st};
+    fgo(&h[i]);
+  }
+  for (int64_t wait_end = now_us() + 10000000; atomic_load(&st->h_in) < 2;) {
+    CHECK(now_us() < wait_end);
+    usleep(100);
+  }
+  for (int i = 0; i < 4; i++) IS(__wrap_pion_chan_send(st->go_ch, 1), 1);
+  while (atomic_load(&st->spin_n) < 4) IS(pion_aio_sleep(st->io, 1), 0);
+  says = (fjob){.f = cguest_says, .io = st->io, .a = (int64_t)(uintptr_t)st};
+  fgo(&says);
+  int64_t deadline = now_us() + 1000000;
+  while (!atomic_load(&st->says_ran) && now_us() < deadline) IS(pion_aio_sleep(st->io, 1), 0);
+  atomic_store(&st->stop, 1);
+  __wrap_pion_chan_close(st->stop_ch);
+  pion_aio_group_exit();
+  pion_aio_stay(-1);
+}
+static void *cguest_second(void *p) {
+  check_guest_st *st = p;
+  fjob drv = {.f = cguest_driver, .io = st->io, .a = (int64_t)(uintptr_t)st};
+  IS(pion_aio_group_enter(st->io), 0);
+  pion_aio_test_get_on(1);
+  fgo(&drv);
+  pion_aio_group_exit();
+  return NULL;
+}
+static void test_cores_check_guest_idle(void) {
+  int32_t was = g_cores;
+  g_cores = 2;
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 1000);
+  g_cores = was;
+  CHECK(io > 0);
+  all_there(io, 2);
+  check_guest_st st = {.io = io, .stop_ch = CHAN(1), .go_ch = CHAN(4)};
+  fjob sleeper = {.f = cguest_sleep, .io = io, .a = (int64_t)(uintptr_t)&st};
+  pthread_t t2;
+  atomic_store(&st.g0_tid, this_thread());
+  IS(pion_aio_group_enter(io), 0);
+  pion_aio_test_get_on(1);
+  fgo(&sleeper);
+  CHECK(!pthread_create(&t2, NULL, cguest_second, &st));
+  pion_aio_group_exit();
+  CHECK(!pthread_join(t2, NULL));
+  pion_aio_test_get_on(0);
+  IS(atomic_load(&st.says_ran), 1);
+  IS(atomic_load(&st.says_while_busy), 1);
+  IS(pion_aio_shutdown(io), 0);
+  pion_rc_dec(st.stop_ch);
+  pion_rc_dec(st.go_ch);
+}
+/* Checks that `pion_aio_check` flushes unsubmitted ring entries (kqueue changes / io_uring SQEs)
+ * before `TURN` switches, and does not spuriously enter the kernel once the ring is quiet. */
+typedef struct {
+  int64_t io, c;
+  int raw;
+  chan *go;
+  _Atomic int waiter_in, waiter_recv, waiter_got;
+} check_flush_st;
+static void cflush_waiter(fjob *j) {
+  check_flush_st *st = (check_flush_st *)(uintptr_t)j->a;
+  int64_t v = 0;
+  char buf[4];
+  pion_aio_stay(1);
+  atomic_store(&st->waiter_in, 1);
+  IS(__wrap_pion_chan_recv(st->go, &v), 1);
+  atomic_store(&st->waiter_recv, 1);
+  atomic_store(&st->waiter_got, pion_aio_recv(st->io, st->c, buf, 1, 5000));
+  pion_aio_stay(-1);
+}
+static void cflush_driver(fjob *j) {
+  check_flush_st *st = (check_flush_st *)(uintptr_t)j->a;
+  fjob w = {.f = cflush_waiter, .io = st->io, .a = (int64_t)(uintptr_t)st};
+  int32_t shown;
+  pion_aio_stay(1);
+  pion_aio_test_get_on(1);
+  IS(pion_aio_group_enter(st->io), 0);
+  fgo(&w);
+  while (!atomic_load(&st->waiter_in)) IS(pion_aio_sleep(st->io, 1), 0);
+  IS(pion_aio_sleep(st->io, 1), 0); /* reset s->unasked and empty the ring */
+  int32_t asks0 = pion_aio_test_asks(&shown);
+  pion_aio_test_quick(1);
+  IS(__wrap_pion_chan_send(st->go, 1), 1);
+  IS(pion_aio_check(st->io), 0); /* runs waiter via s->soon; waiter queues recv and parks */
+  IS(atomic_load(&st->waiter_recv), 1);
+  IS(atomic_load(&st->waiter_got), 0);
+  int32_t asks1 = pion_aio_test_asks(&shown);
+  IS(asks1, asks0);
+  IS(pion_aio_check(st->io), 0); /* must flush queued recv immediately */
+  int32_t asks2 = pion_aio_test_asks(&shown);
+#ifdef __APPLE__
+  IS(asks2, asks1 + 1);
+  IS(pion_aio_check(st->io), 0); /* quiet kqueue: no extra syscall */
+  IS(pion_aio_test_asks(&shown), asks2);
+#elif defined(__linux__)
+  if (!g_ringless) {
+    IS(asks2, asks1 + 1);
+    IS(pion_aio_check(st->io), 0); /* quiet ring (or unshown pre-6.1 ring): no extra syscall */
+    IS(pion_aio_test_asks(&shown), asks2);
+    /* What has come for another task is seen by the next check, not only once `TURN` of them went by. */
+    CHECK(put(st->raw, "x", 1) == 1);
+    for (int left = 1; left; usleep(100)) CHECK(!ioctl(st->raw, TIOCOUTQ, &left));
+    IS(pion_aio_check(st->io), 0);
+    IS(atomic_load(&st->waiter_got), 1);
+  }
+#else
+  (void)asks2;
+#endif
+  if (!atomic_load(&st->waiter_got)) CHECK(put(st->raw, "x", 1) == 1);
+  pion_aio_group_exit();
+  pion_aio_stay(-1);
+}
+static void test_cores_check_flush(int64_t io) {
+  int raw;
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), c = pair(io, l, &raw);
+  check_flush_st st = {.io = io, .c = c, .raw = raw, .go = CHAN(1)};
+  fjob drv = {.f = cflush_driver, .io = io, .a = (int64_t)(uintptr_t)&st};
+  all_there(io, g_cores);
+  IS(pion_aio_group_enter(io), 0);
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&drv);
+  pion_aio_group_exit();
+  IS(pion_aio_test_checking(), 0);
+  pion_aio_group_exit();
+  as_usual();
+  IS(atomic_load(&st.waiter_got), 1);
+  hang_up(raw);
+  pion_aio_close(io, c);
+  pion_aio_close(io, l);
+  pion_rc_dec(st.go);
+}
 static void test_cores_busy(int64_t io) {
   for (int round = 0; round < TIMES(3, 1); round++) test_fiber_busy(io);
 #ifdef __linux__
@@ -5866,6 +6244,10 @@ static void test_cores_all(int64_t io) {
   RUN(test_cores_half());
   RUN(test_cores_whose(io));
   RUN(test_cores_let_go(io));
+  RUN(test_cores_check_away(io));
+  RUN(test_cores_check_busier_idle());
+  RUN(test_cores_check_guest_idle());
+  RUN(test_cores_check_flush(io));
   test_fresh(io);
   test_woken(io);
   RUN(test_fiber_among_pairs(io, 2, 0));
@@ -5937,6 +6319,14 @@ static void test_fibers_old(void) {
   RUN(test_fiber_batch_alone(io));
   RUN(test_fiber_calls(io));
   IS(pion_aio_shutdown(io), 0);
+  if (!g_ringless) { /* this ring does not show whether the kernel has something to tell */
+    int32_t was = g_cores;
+    g_cores = 2;
+    CHECK((io = pion_aio_open(PION_AIO_FIBERS, 1000)) > 0);
+    RUN(test_cores_check_flush(io));
+    IS(pion_aio_shutdown(io), 0);
+    g_cores = was;
+  }
   pion_aio_test_no_pwait2(0);
   pion_aio_test_old_ring(0);
 }

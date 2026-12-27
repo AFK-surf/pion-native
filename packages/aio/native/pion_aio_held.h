@@ -148,6 +148,7 @@ static void helm_parts(helm *h, sched *s) {
   s->alt = NULL;
   s->nstays -= s->cur->counted;
   s->cur->counted = 0;
+  if (__builtin_expect(s->cur->checked, 0)) fiber_uncheck(s, s->cur);
   s->by = NULL;
 }
 
@@ -272,6 +273,7 @@ static JUMP PLAIN void held_back(void) {
   fiber *me = h->held;
 #ifdef PION_AIO_TESTING /* it runs, so all of this is so already, and the thread with the others reads it (`sched_heard`) */
   if (me->in_ring || me->roams || atomic_load(&me->loose)) say_last("aio: one that is held waits for something\n");
+  if (me->checked) say_last("aio: one that is held is still checked\n");
 #endif
   me->t = t_task;
   me->g = t_group;
@@ -285,6 +287,9 @@ static JUMP PLAIN void held_back(void) {
 static AWAY stack *held_ends(void) {
   helm *h = &t_helm;
   fiber *me = h->held;
+#ifdef PION_AIO_TESTING
+  if (me->checked) say_last("aio: one that is held is still checked\n");
+#endif
   if (me->waited) { /* as in `here_drop`, but which seats that one has is its own affair */
     sched *s = atomic_load(&me->on);
     pthread_mutex_lock(&s->mu);

@@ -66,6 +66,7 @@ struct seat {
   int64_t took_at; /* then it began with the last of those, see `took_over` */
   int32_t pass, idled; /* as `t_pass` and `t_vain`, see `lingers` */
   _Atomic int32_t called; /* somebody made it the one that looks, and it has not looked since */
+  _Atomic int32_t checking; /* tasks at this seat that called pion_aio_check and have not waited since; only its thread writes it */
   int32_t lay;  /* so many tasks lay in the Io when it looked last and took none; its thread's own, too */
   uint32_t seen; /* from here on: of whoever looks */
   int32_t slow;
@@ -797,6 +798,17 @@ static int others_up(const seat *v) {
   const io_t *io = v->io;
   return atomic_load_explicit(&io->nidle, memory_order_relaxed) < atomic_load_explicit(&io->nhired, memory_order_relaxed) + atomic_load_explicit(&io->guests, memory_order_relaxed) - 1;
 }
+/* No count for the whole Io beside it: each task that checks once and then waits would write that twice, and with several cores all of them the same
+ * place: two tasks that send each other a number and check once for each took a third longer. */
+static void seat_checks(seat *v, int32_t n) {
+  atomic_store_explicit(&v->checking, atomic_load_explicit(&v->checking, memory_order_relaxed) + n, memory_order_relaxed);
+}
+static void fiber_uncheck(sched *s, fiber *me) {
+  /* v != NULL: checked is set only with seat_in != NULL, cleared before park/over/held, checked==2 stays local (roams==0). */
+  seat *v = seat_in(s, me->of->io);
+  me->checked = 0;
+  if (v) seat_checks(v, -1);
+}
 /* Of the tasks that lie here, the next one: 1, it can go on; 0, there is none for this thread. One that has hardly anything else to
  * do, as where `io.all` waits for its tasks, leaves the next ones to whoever comes for them. With more to do than that it takes
  * them along, one with each switch: what it left there would lie for long, and each that another thread takes costs a wake. */
@@ -874,7 +886,7 @@ static int seat_look(seat *w, int single) {
 #ifdef PION_AIO_TESTING
     if (atomic_load(&g_get_on)) v->slow = 0;
 #endif
-    if (!v->slow && (lie < 2 - single || LASTS(io) < BRIEF)) {
+    if (!v->slow && !atomic_load_explicit(&v->checking, memory_order_relaxed) && (lie < 2 - single || LASTS(io) < BRIEF)) {
 #ifdef PION_AIO_TESTING
       atomic_fetch_add(&g_got_on[lie > 1], 1);
 #endif
@@ -1161,6 +1173,18 @@ static void sched_busy(sched *s) {
  * whether its tasks talk to each other, (9) whether one that would begin here lacks a stack, and (11) how many tasks of its own
  * others took and still have. (13) How long tasks of that Io last, as measured, in ns. */
 int32_t pion_aio_test_here(int32_t what);
+int32_t pion_aio_test_checking(void); /* tasks of this Io that called pion_aio_check and have not waited since */
+int32_t pion_aio_test_checking(void) {
+  CALL(WAITS);
+  const sched *s = t_sched;
+  if (!s || !s->seats) return -1;
+  io_t *io = s->seats->io;
+  int32_t sum = 0;
+  mu_lock(&io->lock);
+  for (const seat *v = io->seats; v; v = v->next) sum += atomic_load(&v->checking);
+  mu_unlock(&io->lock);
+  return sum;
+}
 int32_t pion_aio_test_here(int32_t what) {
   CALL(WAITS);
   const sched *s = t_sched;

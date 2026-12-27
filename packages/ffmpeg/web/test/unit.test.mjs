@@ -4296,6 +4296,7 @@ test('Playback takesOver never flashes backward under uneven rAF and yieldMaker 
     let back = 0;
     let twice = 0;
     let took = 0;
+    const silence = new Map();
     for (let r = 0; r < 150; r++) {
       now = 1000;
       timers = new Set();
@@ -4331,8 +4332,39 @@ test('Playback takesOver never flashes backward under uneven rAF and yieldMaker 
         signal.addEventListener('abort', () => { m.on = false; reject(new Error('cancelled')); });
       });
       let nextFrame = now + 17;
+      const clockAt = (t) => Math.floor((t - 1000) / 1000 / clockStep) * clockStep;
+      const nextEventAt = (limit) => {
+        let next = limit + 1;
+        for (const t of timers) {
+          const at = Math.max(now + 1, Math.ceil(t.at));
+          if (at < next) next = at;
+        }
+        const limitTime = clockAt(limit);
+        for (const s of sounding) {
+          if (!(s.end <= limitTime)) continue;
+          let at;
+          if (s.end <= 0) {
+            at = now + 1;
+          } else {
+            let k = Math.max(0, Math.ceil(s.end / clockStep - 1e-9));
+            while (k > 0 && (k - 1) * clockStep >= s.end) k--;
+            while (k * clockStep < s.end) k++;
+            at = Math.max(now + 1, 1000 + Math.ceil(k * clockStep * 1000 - 1e-9));
+            while (at > now + 1 && clockAt(at - 1) >= s.end) at--;
+            while (at <= limit && clockAt(at) < s.end) at++;
+          }
+          if (at < next) next = at;
+        }
+        for (const m of makers) {
+          if (!m.on || m.head >= Math.max(m.play ?? 0, m.from) + 0.5 * S || m.head >= 10 * S) continue;
+          const at = Math.max(now + 1, Math.ceil(m.at));
+          if (at < next) next = at;
+        }
+        const frameAt = Math.max(now + 1, Math.ceil(nextFrame));
+        if (frameAt < next) next = frameAt;
+        return next;
+      };
       const step = async () => {
-        now += 1;
         for (const t of [...timers]) if (t.at <= now && timers.delete(t)) t.f(...t.a);
         for (const s of [...sounding]) if (s.end <= context.currentTime) { sounding.delete(s); s.onended?.(); }
         await flush();
@@ -4343,7 +4375,12 @@ test('Playback takesOver never flashes backward under uneven rAF and yieldMaker 
           for (let us = align(m.head + frameUs - 1); us < until; us = align(us + frameUs + 2)) {
             m.tell({ picture: { close() {} }, atUs: us, picturesUntilUs: us + frameUs, soundUntilUs: m.head });
           }
-          m.tell({ sound: [new Float32Array(n)], picturesUntilUs: until, soundUntilUs: until });
+          let samples = silence.get(n);
+          if (!samples) {
+            samples = new Float32Array(n);
+            silence.set(n, samples);
+          }
+          m.tell({ sound: [samples], picturesUntilUs: until, soundUntilUs: until });
           m.head = until;
           m.at = now + 100 / m.speed;
         }
@@ -4356,18 +4393,40 @@ test('Playback takesOver never flashes backward under uneven rAF and yieldMaker 
         }
         await flush();
       };
+      const runFor = async (ms, checkStop = null) => {
+        const end = now + ms;
+        const first = now + 1;
+        let i = 0;
+        while (now < end) {
+          const next = now < first ? first : nextEventAt(end);
+          const limit = Math.min(end, next);
+          if (checkStop) {
+            while (now < limit) {
+              if (checkStop(i)) return;
+              i++;
+              now++;
+            }
+            if (next > end) return;
+          } else {
+            now = limit;
+            if (next > end) return;
+          }
+          await step();
+        }
+      };
       const a = { name: 'old' };
       const b = { name: 'new' };
       a.p = new Playback({ context, fromUs: 0, align, lengthUs: 10 * S, hasSound: () => true, tellPlayhead: (us) => { if (a.maker) a.maker.play = us; }, onPicture: (_, atUs) => shown.push(['old', atUs, now]), make: make(a, 30, 8) });
       a.p.done.catch(() => {});
-      for (let i = 0; i < 1000 + Math.floor(some(0, 400)); i++) await step();
+      // Preserve the original per-ms PRNG draws from `i < 1000 + Math.floor(some(0, 400))`.
+      await runFor(1400, (i) => i >= 1000 + Math.floor(some(0, 400)));
       const pressed = now;
       a.p.yieldMaker();
       const ready = pick([60, 120, 200, 300]) * 1000;
       const from = align(Math.min(10 * S, a.p.positionUs + ready, Math.max(a.p.positionUs, a.p.untilUs - 60_000)));
       b.p = new Playback({ context, fromUs: from, align, lengthUs: 10 * S, hasSound: () => true, takesOver: a.p, tellPlayhead: (us) => { if (b.maker) b.maker.play = us; }, onPicture: (_, atUs) => shown.push(['new', atUs, now]), make: make(b, firstMs, 100 / 24) });
       b.p.done.catch(() => {});
-      for (let i = 0; i < 1200; i++) await step();
+      await runFor(1200);
       if (shown.some(([w]) => w === 'new')) took++;
       const around = shown.filter(([, , t]) => t > pressed - 200);
       for (let i = 1; i < around.length; i++) {

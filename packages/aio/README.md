@@ -922,7 +922,8 @@ Processor time for one read of 4 KB at a random place, in µs (range over three 
 Reading a file from front to back is no faster with io_uring. The numbers for reading are those of the C part;
 the Pion side adds a little to each operation.
 
-On macOS nothing about speed has been measured at all, and on Windows no more than [stands above](#fibers-on-windows). What was checked there is that it works: the test suite
+On macOS only tasks that talk to each other were measured, in C: with `Fibers` on one core a value goes from one task to another and back in 0.13 to 0.16 µs,
+and a task that does nothing takes 0.05 to 0.06 µs with its start (an M4 with macOS 27.2, and GitHub's virtual M1 with macOS 15). On Windows nothing was measured but what [stands above](#fibers-on-windows). What was checked there is that it works: the test suite
 runs on GitHub's Windows Server 2025 and macOS 15 machines, for every change, the C part and a program in Pion on every
 implementation, and ran on a Mac with macOS 27.3. `Fibers` runs in the same tests, on macOS on
 arm64 alone (for a Mac with an Intel processor it was only compiled), on Windows on x86-64 with MinGW. For iOS the

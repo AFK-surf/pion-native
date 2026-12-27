@@ -48,7 +48,9 @@ typedef struct {
 typedef struct {
   int fd; /* the kqueue, which is also what wakes the thread */
   int32_t broken, nchanges, nfds;
-  struct kevent changes[256];
+  int32_t waits;  /* so many wait for a descriptor */
+  int64_t asked;  /* the last time, see `ask_rests` */
+  event changes[256];
   on_fd *(*fds)[2]; /* by descriptor, who waits to read and to write, the last one */
 } ring;
 #elif defined(_WIN32)
@@ -681,6 +683,18 @@ static _Atomic int32_t g_move_all;
 #define MOVE_ALL() atomic_load_explicit(&g_move_all, memory_order_relaxed)
 #else
 #define MOVE_ALL() 0
+#endif
+#ifndef _WIN32
+/* Whether a look at an epoll set or a kqueue can be left out (`sched_turn`). A ring shows whether the kernel has something to
+ * tell (`ring_quiet`), these do not. So while others can go on they are asked only if somebody waits for a descriptor, and then
+ * once in `REST`, or two tasks that talk to each other would pay for a system call each 32 switches. What comes for a
+ * descriptor may be seen that much later, but what another thread tells this one is not (`sched_heard`). `now`: the clock, if it
+ * was read. */
+#define REST 10000 /* ns */
+static int ask_rests(sched *s, int64_t wait, int32_t waits, int64_t asked, int64_t *now) {
+  int32_t others = can_go(s); /* wherever they lie: with several cores the next one is in the thread's hand */
+  return !wait && others && (!waits || (others >= TURN && s->owed > 0) || ((uint64_t)((*now = turns_now()) - asked) < REST && !MOVE_ALL()));
+}
 #endif
 static void sched_posted(sched *s, const fiber *but);
 static __attribute__((noinline)) void sched_turn(sched *s) {

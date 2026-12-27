@@ -75,6 +75,11 @@ int64_t pion_aio_test_now(int64_t more);
 int64_t pion_aio_test_crew(int32_t n, int32_t before, int32_t early, int64_t us);
 int32_t pion_aio_test_many(int32_t n);
 int64_t pion_aio_test_stay(void), pion_aio_test_overdue(void);
+#ifdef __APPLE__
+#define UNSHOWN 1 /* whether the kernel has something to tell, as with an epoll set: see `ask_rests` */
+#else
+#define UNSHOWN g_ringless
+#endif
 typedef struct fjob { void (*f)(struct fjob *); int64_t io, a; _Atomic int64_t id, got; chan *in, *out; lock *m; int32_t limit, waits, nth; } fjob;
 static void fjob_run(void *p) { fjob *j = p; j->f(j); pion_aio_task_end(); }
 static void fbegin(int64_t io, fjob *j, void (*run)(void *)) {
@@ -1176,6 +1181,7 @@ static struct {
   int came, over, late, rounds, from;
   int64_t at;
   _Atomic int go, there;
+  int64_t cancel; /* this task */
   pthread_t by;
 } g_look;
 static void goes_on(fjob *j) {
@@ -1229,6 +1235,7 @@ static void by_thread(fjob *j) {
   has_come(0);
 }
 static void by_time(fjob *j) { IS(pion_aio_sleep(j->io, 3), 0); has_come(0); }
+static void by_cancel(fjob *j) { IS(pion_aio_sleep(j->io, 20000), PION_AIO_E_CANCELED); has_come(0); }
 static void by_limit(fjob *j) {
   char x;
   IS(pion_aio_recv(j->io, j->a, &x, 1, 30), PION_AIO_E_TIMED_OUT);
@@ -1239,6 +1246,7 @@ static void *brings_there(void *p) {
   const int *raw = (const int *)(uintptr_t)j->a;
   while (!atomic_load(&g_look.go)) {}
   if (j->in) IS(__wrap_pion_chan_send(j->in, 1), 1);
+  if (g_look.cancel) pion_aio_task_cancel(g_look.cancel);
   for (int i = 0; raw && i < g_look.all; i++) CHECK(put(raw[i], "xx", (size_t)g_look.bytes) == g_look.bytes);
   if (raw) are_through(raw, g_look.all);
   atomic_store(&g_look.there, 1);
@@ -1256,7 +1264,7 @@ static void lets_come(fjob *j) {
   } else {
     atomic_store(&g_look.go, 1);
     while (!atomic_load(&g_look.there)) {}
-    g_look.at = now_us() + (g_ringless && j->a ? 11 : 0); /* `REST`: an epoll set may have been asked just before */
+    g_look.at = now_us() + (UNSHOWN && j->a ? 11 : 0); /* `REST`: it may have been asked just before */
   }
 }
 static void test_fiber_looked_for(int64_t io) {
@@ -1270,7 +1278,7 @@ static void test_fiber_looked_for(int64_t io) {
 #ifndef _WIN32
       {"from the net in a batch", by_batch, 1, 2, 0, 0},
 #endif
-      {"from a thread", by_thread, 1, 1, 0, 0}, {"a time", by_time, 1, 1, 3, 0}, {"a limit", by_limit, 1, 2, 30, 0},
+      {"from a thread", by_thread, 1, 1, 0, 0}, {"a cancel", by_cancel, 1, 1, 0, 0}, {"a time", by_time, 1, 1, 3, 0}, {"a limit", by_limit, 1, 2, 30, 0},
       /* Two answers for each, and the kernel keeps for itself what has no place. */
       {"more limits than places", by_limit, COMING, 4 + 2 * COMING / FEW, 30, FEW}};
   static const int busy[] = {0, 1, 2, 40, 200};
@@ -1285,6 +1293,7 @@ static void test_fiber_looked_for(int64_t io) {
     IS(pion_aio_group_enter(io), 0);
     j[0] = (fjob){.f = lets_come, .io = io, .a = ways[w].f == by_net || ways[w].f == by_net_twice || ways[w].f == by_batch ? (int64_t)(uintptr_t)raw : 0, .in = ways[w].f == by_thread ? in : NULL, .limit = ways[w].limit};
     for (int i = 0; i < n; i++) { j[i + 1] = (fjob){.f = ways[w].f, .io = io, .a = c[i], .in = in}; fgo(&j[i + 1]); }
+    if (ways[w].f == by_cancel) g_look.cancel = j[1].id;
     for (int i = 0; i < busy[k]; i++) { j[n + 1 + i] = (fjob){.f = goes_on, .io = io}; fgo(&j[n + 1 + i]); }
     fgo(&j[0]);
     pion_aio_group_exit();
@@ -1341,8 +1350,8 @@ static void test_fiber_quiet(int64_t io, int old, int waits) {
   pion_aio_group_exit();
   IS(all_the_while.got, waits);
   CHECK(switches >= 2 * TOSSES);
-  /* An epoll set does not show it, so while somebody waits for what it tells it is asked once in 10 us (`REST`). */
-  if (g_ringless && waits ? !asks || asks > took / 10 + 10 : g_ringless || shown ? asks > 10 : asks < switches / 64) {
+  /* An epoll set or a kqueue does not show it, so while somebody waits for what it tells it is asked once in 10 us (`REST`). */
+  if (UNSHOWN && waits ? !asks || asks > took / 10 + 10 : UNSHOWN || shown ? asks > 10 : asks < switches / 64) {
     fprintf(stderr, "asked %d times in %d switches, which took %lld us\n", asks, switches, (long long)took);
     CHECK(0);
   }
@@ -4895,7 +4904,7 @@ static void test_cores_apart_sending(int64_t io) {
   pion_aio_close(io, l);
 }
 void pion_aio_test_rob(int32_t yes);
-#ifdef __linux__
+#ifndef _WIN32
 /* `test_fiber_quiet` with several cores: there the one that goes on next lies in the hand of its thread, not in the queue.
  * No other thread can be hired, so both are at one. */
 static void says_quietly(fjob *j) {
@@ -4908,7 +4917,7 @@ static void asks_quietly(fjob *j) {
     if (i) IS(__wrap_pion_chan_recv(j->in, &v), 1);
   }
   int32_t asks = pion_aio_test_asks(&shown) - before;
-  CHECK(asks <= 10 || (!shown && !g_ringless));
+  CHECK(asks <= 10 || (!shown && !UNSHOWN));
 }
 static void test_cores_quiet(void) {
   chan *a = CHAN(1), *b = CHAN(1);
@@ -5301,6 +5310,8 @@ static void test_cores(int32_t cores) {
   RUN(test_cores_move_out(io));
 #ifdef __linux__
   if (g_ringless) RUN(test_cores_left_behind(io));
+#endif
+#ifndef _WIN32
   RUN(test_cores_quiet());
 #endif
   RUN(test_cores_pull(io));

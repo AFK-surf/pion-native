@@ -1210,6 +1210,7 @@ fr.close()?
 
 | 版本 | 以前 | 现在 | 要改什么 |
 | --- | --- | --- | --- |
+| 0.38.3 | 0.38.0～0.38.2 中，`showcqt,scale` 后的 `histogram`、`thistogram`、`vectorscope` 把 YUV 当成 RGB 来算。接在 `showwaves` 后面，无论中间有没有 `scale`，都把 RGB 当成了 YUV。`scale` 后的 `extractplanes` 也选错了颜色分量。0.37.0 打不开这些带 `scale` 的图 | 示波器和 `extractplanes` 对 `showcqt` 用 YUV，对 `showwaves` 用 RGB。`showwaves,scale,alphaextract` 输出的像素也已修正，FFmpeg 5.1.9 上还修正了 `showwaves,scale,waveform` 的画面 | 0.38.0～0.38.2 能打开的部分滤镜图现在会报错。`showcqt,scale` 后用 `extractplanes` 取 `y`、`u` 或 `v`，`showwaves,scale` 后取 `r`、`g` 或 `b` |
 | 0.38.2 | `slim` 报告支持 RTMP，却缺少 FLV。带 RTSP 但没有 TLS 的版本也会报告支持 `rtsps` | `slim` 能推送和接收 RTMP 了。`has_protocol` 会检查 RTMP 所需的 FLV 和 `rtmps`、`rtsps` 所需的 TLS。缺少时，打开地址会报 `NET_NO_PROTOCOL` | 不用改 |
 | 0.38.1 | 有些影片在文件里把声音放在同一时刻的画面前面，早好几秒：很多 WMV 是这样；直播录下来的，或者声音和画面一大段一大段轮流存放的 FLV、Matroska、MPEG-TS、NUT 也是。这种影片在 `Reader` 每次 `seek` 之后，以及 `Remuxer` 和 `Transcoder` 从中间截取的片段开头，都会少掉这么长的声音，有时整段都没有声音。`FrameReader` 写了 `start_us` 时，MP4、MOV、AVI 也会少；`PacketReader` 单独读 WMV 的声音时也一样。不读画面、只读几条声音时，除了 MP4、MOV 和 AVI，第一条以外的声音都可能这样少；第一条结束以后，其余几条也会少。声音是 WMA 的，每次 `seek` 之后还可能少最多 0.14 秒 | 每条声音都从 `seek` 去的位置、片段开始的位置响起。它在文件里最多可以比同一时刻的画面或别的声音早 10 秒 | 不用改。`Transcoder` 从这种影片中间截取的片段，不再和 `ffmpeg -ss` 的结果相同：那个命令会丢掉这段声音 |
 | 0.38.0 | 10 位的影片和每色 16 位的画面，交给 `h264_nvenc` 会失败：除了最新的几款，显卡的 H.264 只能编 8 位 | 在这种显卡上编成 8 位。`hevc_nvenc` 保留 10 位 | 不用改 |

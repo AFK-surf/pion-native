@@ -7119,8 +7119,9 @@ test('a phone can go from a still to playing and back on the same worker, and ta
         bitmap.close();
         thumbnails++;
       });
+      const beside = engine.player.worker;
       const overlapping = media.play({}, { onPicture: (picture) => picture.close() });
-      const separate = engine.screen.worker === worker && !!engine.player.worker && engine.player.worker !== worker;
+      const separate = !!beside && beside !== worker && engine.player.worker === worker && engine.screen.worker === beside;
       await strip;
       overlapping.stop();
       await overlapping.done;
@@ -7134,18 +7135,61 @@ test('a phone can go from a still to playing and back on the same worker, and ta
       } });
       const player = engine.player.worker;
       const noScreen = !engine.screen.worker;
-      await alone.done;
+      const timeout = window.setTimeout;
+      let idle;
+      try {
+        window.setTimeout = (fn, ms, ...args) => {
+          if (ms !== 1400) return timeout(fn, ms, ...args);
+          idle = fn;
+          return 0;
+        };
+        await alone.done;
+      } finally {
+        window.setTimeout = timeout;
+      }
       const returned = same(await resumed) && noScreen && engine.screen.worker === player && !engine.player.worker;
+      // Press, move and release without waiting for either the still or the strip.
+      const first = media.frame(0);
+      const row = media.thumbnails([0, 0.5e6], ({ bitmap }) => {
+        bitmap.close();
+        thumbnails++;
+      });
+      idle(); // the press outlasted the idle timer, but the strip is still running
+      const moved = still();
+      const drawing = [...engine.screen.waiting.values()].some((call) => call.op === 'frame');
+      const next = media.play({}, { onPicture: (picture) => picture.close() });
+      const warm = drawing && engine.player.worker === player
+        && [...engine.screen.waiting.values()].some((call) => call.op === 'thumbnails');
+      const cancelled = await first === null;
+      const match = same(await moved);
+      await row;
+      next.stop();
+      await next.done;
+
+      // End the idle wait with the strip still running, as at the start of an export.
+      const last = media.play({}, { onPicture(picture) {
+        picture.close();
+        last.stop();
+      } });
+      await last.done;
+      await still();
+      const finishing = media.thumbnails([0], ({ bitmap }) => bitmap.close());
+      const busy = !!engine.player.worker;
+      engine.clearPlayerIdle();
+      await finishing;
+      const rested = busy && !engine.player.worker && !engine.borrowed;
       await media.close();
-      return { results, shared, separate, kept: same(own) && same(again), thumbnails, returned };
+      return { results, shared, separate, kept: same(own) && same(again), thumbnails, returned, warm, cancelled, match, rested };
     } finally {
       engine.close();
     }
   });
   assert.deepEqual(got.results, Array(2).fill({ plays: true, stopped: 'stopped', same: true, back: true }));
   assert.ok(got.shared && got.kept, 'play while the last still finishes');
-  assert.ok(got.separate && got.thumbnails === 2, 'finish the strip on its own worker');
+  assert.ok(got.separate && got.thumbnails === 4, 'finish both strips on their own worker');
+  assert.ok(got.warm && got.cancelled && got.match, 'skip the old still and resume on the warm worker beside the strip');
   assert.ok(got.returned, 'use the player again after the strip');
+  assert.ok(got.rested, 'release the second worker once the last thumbnail arrives');
 
   // Unlike the browser's decoder, FFmpeg keeps the reference pictures until the job closes.
   const released = await page.run(async () => {

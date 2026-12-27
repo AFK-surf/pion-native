@@ -638,10 +638,21 @@ fn check_readmes(w : World, p : Package, dir : String, wrong : Array[String]) ->
 }
 
 /// The linker leads to `aio` each function that its C part stands in for, on each processor where that part has them, and
-/// nothing else. With one too few a program would still link, and all of its tasks be threads.
+/// nothing else. With one too few a program would still link, and all of its tasks be threads. The programs in `bench` have no
+/// runtime of Pion, so what `Fibers` ask for has to stand in `bench/rt.c`: with one too few these do not run.
 fn check_wraps(w : World, p : Package, wrong : Array[String]) -> Unit {
+  let waits = read(w, p, "native/pion_aio_waits.h")
+  let bench = read(w, p, "bench/rt.c")
+  let asked = waits.split("REAL(")
+  for i in 1..<asked.length() {
+    let parts = asked[i].split(", ")
+    let name = if parts.length() > 1 { parts[1] } else { "name" }
+    if name != "name" && !bench.contains(" __real_pion_" + name + "(") && !bench.contains(" *__real_pion_" + name + "(") {
+      wrong.push(p.name + "/bench/rt.c lacks `__real_pion_" + name + "`, which `Fibers` ask for")
+    }
+  }
   let ours = ["pion_sleep_ms"]
-  for l in read(w, p, "native/pion_aio_waits.h").split("\n") {
+  for l in waits.split("\n") {
     if starts_one_of(l, ["  OWN(", "  REAL("]) {
       ours.push("pion_" + l.split(", ")[1])
     }

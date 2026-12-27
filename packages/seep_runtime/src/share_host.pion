@@ -366,6 +366,14 @@ fn ShareConnection::close(self : ShareConnection, w : World, send_alert : Bool =
       let _ = pairing_io_write_app(w, self.io, alert)
     }
   }
+  match self.tls {
+    Client(client) => {
+      let _ = client.transport_closed()
+    }
+    Server(server) => {
+      let _ = server.transport_closed()
+    }
+  }
   net::poller_close(w, self.io.poller)
   close_relay_transport(w, self.io.fd, self.io.outer_tls)
 }

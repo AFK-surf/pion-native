@@ -488,6 +488,11 @@ pub fn NetDriver::poll(self : NetDriver, w : World, now_us : Int64) -> Array[Net
   }
   self.endpoint.flush(now_us)
   self.flush_outputs(w, now_us, events)
+  for url in self.relays.keys() {
+    if self.relays.get(url) is Some(rc) && rc.take_pending_disconnected() {
+      events.push(NetEvent::RelayDisconnected(url))
+    }
+  }
   events
 }
 
@@ -498,6 +503,11 @@ pub fn NetDriver::flush_tx(self : NetDriver, w : World, now_us : Int64) -> Array
     self.last_now_us = now_us
     self.endpoint.flush(now_us)
     self.flush_outputs(w, now_us, events)
+    for url in self.relays.keys() {
+      if self.relays.get(url) is Some(rc) && rc.take_pending_disconnected() {
+        events.push(NetEvent::RelayDisconnected(url))
+      }
+    }
   }
   events
 }

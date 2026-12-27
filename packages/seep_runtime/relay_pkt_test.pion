@@ -283,3 +283,221 @@ test "relay UDP public address probe echoes nonce and source address without amp
   handle.stop()
   server.close()
 }
+
+fn ws_raw_pkt_upgrade_open(
+  w : World,
+  port : Int,
+  path : String,
+  ws_key : String,
+) -> (Int, Int) {
+  guard dial::tcp_connect_timeout(w, "127.0.0.1", port, 3000) is Ok(fd) &&
+  net::tcp_set_nonblock_result(w, fd, true).is_ok() &&
+  net::poller_new(w) is Ok(poller) &&
+  net::poller_add(w, poller, fd, net::EV_READ) else {
+    panic("ws_raw_pkt_upgrade_open setup")
+  }
+  let req = "GET " +
+  path +
+  " HTTP/1.1\r\nHost: 127.0.0.1:" +
+  port.to_string() +
+  "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " +
+  ws_key +
+  "\r\nSec-WebSocket-Version: 13\r\n\r\n"
+  let deadline = monotonic_ms() + 3000L
+  expect(write_all_nb_poller(w, poller, fd, req.to_bytes(), deadline).is_ok(), "write raw ws upgrade")
+  let diag = relay_dial_diag_new(seep::MeetRole::Dial, MeetSlotKind::PairingSlot, monotonic_ms(), deadline)
+  let mut buf = Bytes::new(0)
+  while find_header_end(buf) < 0 {
+    match read_chunk_nb_poller(w, poller, fd, 4096, diag, None) {
+      Ok(chunk) => buf = buf.concat(chunk)
+      Err(_) => break
+    }
+  }
+  net::poller_close(w, poller)
+  let end = find_header_end(buf)
+  expect(end > 0, "expected HTTP response header")
+  let head = bytes_to_raw_string(buf.slice(0, end))
+  let status = if head.starts_with("HTTP/1.1 101 ") {
+    101
+  } else if head.starts_with("HTTP/1.1 403 ") {
+    403
+  } else if head.starts_with("HTTP/1.1 429 ") {
+    429
+  } else if head.starts_with("HTTP/1.1 400 ") {
+    400
+  } else {
+    -1
+  }
+  (status, fd)
+}
+
+fn ws_raw_pkt_upgrade_status(
+  w : World,
+  port : Int,
+  path : String,
+  ws_key : String,
+) -> Int {
+  let (status, fd) = ws_raw_pkt_upgrade_open(w, port, path, ws_key)
+  tcp_close(w, fd)
+  status
+}
+
+test "relay /v1/pkt enforces optional access_key via ?m= and stays open when None" (w : World) {
+  let key = Bytes::new(32)
+  for i in 0..<32 {
+    key[i] = ((i * 19 + 7) & 255).to_byte()
+  }
+  let key_imm = key.to_imm()
+
+  // 1. With access_key = Some(key): reject unauthenticated/bad, accept valid ?m=.
+  let (lfd1, waker1, relay1) = match relay_bind(w, "127.0.0.1", 0) {
+    Ok(v) => v
+    Err(e) => panic(e.to_string())
+  }
+  let port1 = relay1.port
+  scope(w, fn(s) {
+    let _ = spawn(s, fn() {
+      let core = match seep::RelayCore::new(Some(key_imm.to_bytes())) { Ok(c) => c; Err(_) => panic("RelayCore") }
+      serve_relay_loop_with_tls_and_access_key(w, lfd1, waker1, relay1, core, None, Some(key_imm.to_bytes()))
+    })
+    let ws_key = "dGhlIHNhbXBsZSBub25jZQ=="
+    expect(ws_raw_pkt_upgrade_status(w, port1, "/v1/pkt", ws_key) == 403, "no credentials -> 403")
+    let bad_m = base64::hex_encode(Bytes::new(16))
+    expect(ws_raw_pkt_upgrade_status(w, port1, "/v1/pkt?m=" + bad_m, ws_key) == 403, "wrong ?m= -> 403")
+
+    let valid_m = base64::hex_encode(seep::meet_access_mac(key, Bytes::new(32)))
+    expect(
+      ws_raw_pkt_upgrade_status(w, port1, "/v1/pkt?m=" + valid_m, ws_key) == 101,
+      "valid ?m= -> 101",
+    )
+    relay1.stop(w)
+  })
+
+  // 2. With access_key = None: unauthenticated /v1/pkt succeeds with 101.
+  let (lfd2, waker2, relay2) = match relay_bind(w, "127.0.0.1", 0) {
+    Ok(v) => v
+    Err(e) => panic(e.to_string())
+  }
+  let port2 = relay2.port
+  scope(w, fn(s) {
+    let _ = spawn(s, fn() {
+      let core = match seep::RelayCore::new(None) { Ok(c) => c; Err(_) => panic("RelayCore") }
+      serve_relay_loop_with_tls_and_access_key(w, lfd2, waker2, relay2, core, None, None)
+    })
+    let ws_key = "dGhlIHNhbXBsZSBub25jZQ=="
+    expect(ws_raw_pkt_upgrade_status(w, port2, "/v1/pkt", ws_key) == 101, "access_key=None -> 101")
+    relay2.stop(w)
+  })
+}
+
+test "relay /v1/pkt disconnects unread client flooding Ping past 1 MiB and releases IP quota" (w : World) {
+  let (lfd, waker, relay) = match relay_bind(w, "127.0.0.1", 0) {
+    Ok(v) => v
+    Err(e) => panic(e.to_string())
+  }
+  let port = relay.port
+  scope(w, fn(s) {
+    let _ = spawn(s, fn() {
+      let core = match seep::RelayCore::new(None) { Ok(c) => c; Err(_) => panic("RelayCore") }
+      serve_relay_loop(w, lfd, waker, relay, core)
+    })
+    let ws_key = "dGhlIHNhbXBsZSBub25jZQ=="
+    let (status, fd) = ws_raw_pkt_upgrade_open(w, port, "/v1/pkt", ws_key)
+    expect(status == 101, "initial /v1/pkt upgrade -> 101")
+
+    // Build a batch of 64 max-size (125-byte) masked WS Ping frames (~8.4 KiB per batch).
+    let ping_payload = Bytes::new(125)
+    for i in 0..<125 { ping_payload[i] = (i & 255).to_byte() }
+    let one_ping = websocket::encode_frame(websocket::Frame::ping(ping_payload, Some(0x12345678U)))
+    let batch_frames = 64
+    let batch = Bytes::new(one_ping.length() * batch_frames)
+    for f in 0..<batch_frames {
+      let off = f * one_ping.length()
+      for j in 0..<one_ping.length() {
+        batch[off + j] = one_ping[j]
+      }
+    }
+
+    // Flood Ping frames without reading Pong responses until server closes connection.
+    let mut server_closed = false
+    let mut batch_off = 0
+    let mut total_sent = 0
+    let deadline = monotonic_ms() + 8000L
+    while !server_closed && monotonic_ms() < deadline && total_sent < 32 * 1024 * 1024 {
+      match net::tcp_write_bytes_nb_result(w, fd, batch, batch_off) {
+        net::IoResult::Bytes(n) => {
+          if n <= 0 {
+            server_closed = true
+            break
+          }
+          total_sent = total_sent + n
+          batch_off = batch_off + n
+          if batch_off >= batch.length() { batch_off = 0 }
+        }
+        net::IoResult::WouldBlock => sleep_ms(w, 1)
+        net::IoResult::Eof | net::IoResult::Error => {
+          server_closed = true
+          break
+        }
+      }
+    }
+    tcp_close(w, fd)
+    expect(server_closed, "server must close /v1/pkt client that overflows Ping write queue past 1 MiB")
+
+    // Reconnect immediately and verify IP quota was released cleanly.
+    let (re_status, re_fd) = ws_raw_pkt_upgrade_open(w, port, "/v1/pkt", ws_key)
+    tcp_close(w, re_fd)
+    expect(re_status == 101, "reconnect after Ping flood disconnect -> 101")
+    relay.stop(w)
+  })
+}
+
+test "relay /v1/pkt enforces per-IP 64 connection cap with 429 and admits new conn after one closes" (w : World) {
+  let (lfd, waker, relay) = match relay_bind(w, "127.0.0.1", 0) {
+    Ok(v) => v
+    Err(e) => panic(e.to_string())
+  }
+  let port = relay.port
+  scope(w, fn(s) {
+    let _ = spawn(s, fn() {
+      let core = match seep::RelayCore::new(None) { Ok(c) => c; Err(_) => panic("RelayCore") }
+      serve_relay_loop(w, lfd, waker, relay, core)
+    })
+    let ws_key = "dGhlIHNhbXBsZSBub25jZQ=="
+    let fds : Array[Int] = []
+    for i in 0..<relay_pkt_max_conns_per_ip {
+      let (st, fd) = ws_raw_pkt_upgrade_open(w, port, "/v1/pkt", ws_key)
+      if st != 101 {
+        tcp_close(w, fd)
+        for prev in fds { tcp_close(w, prev) }
+        relay.stop(w)
+        panic("pkt conn #" + i.to_string() + " expected 101, got " + st.to_string())
+      }
+      fds.push(fd)
+    }
+
+    // 65th concurrent /v1/pkt connection from the same IP must be rejected with 429.
+    expect(ws_raw_pkt_upgrade_status(w, port, "/v1/pkt", ws_key) == 429, "65th /v1/pkt conn -> 429")
+
+    // Close one connection and wait briefly for server to observe EOF and release its IP slot.
+    let closed_fd = fds[0]
+    tcp_close(w, closed_fd)
+    let mut admitted = false
+    let deadline = monotonic_ms() + 3000L
+    while !admitted && monotonic_ms() < deadline {
+      let (st, fd) = ws_raw_pkt_upgrade_open(w, port, "/v1/pkt", ws_key)
+      tcp_close(w, fd)
+      if st == 101 {
+        admitted = true
+      } else {
+        expect(st == 429, "expected 429 while awaiting close propagation, got " + st.to_string())
+        sleep_ms(w, 10)
+      }
+    }
+    for i in 1..<fds.length() {
+      tcp_close(w, fds[i])
+    }
+    relay.stop(w)
+    expect(admitted, "new /v1/pkt conn admitted with 101 after closing one of 64")
+  })
+}

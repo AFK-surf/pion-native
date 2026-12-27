@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, link, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -146,8 +146,146 @@ async function ffmpegSeeks(path, seekTimes) {
   }
 }
 
-/** Generates a 12s 25fps H.264 BT.709 clip via browser VideoEncoder (exact 2s closed GOP = 50 frames). */
-async function makeBrowserH264(rawName, mp4Name, { filter, tone, seconds = 12, bt601 = false }) {
+const SHARED_WAIT_MS = 180_000;
+const BASE_FILES = [
+  'clip-a.mp4', 'clip-b.mp4', 'static-709.mp4', 'pip-small.mp4', 'bgm.m4a',
+  'clip-a.mkv', 'faststart.mp4', 'truncated.mp4', 'truncated.mkv', 'truncated-mdat.mp4',
+];
+
+async function pathExists(path) {
+  try {
+    await stat(path);
+    return true;
+  } catch (error) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
+async function acquireSharedLock(lock, pidTmp) {
+  await writeFile(pidTmp, `${process.pid}\n`);
+  try {
+    await link(pidTmp, lock);
+    return true;
+  } catch (error) {
+    if (error.code === 'EEXIST') return false;
+    throw error;
+  } finally {
+    await rm(pidTmp, { force: true }).catch(() => {});
+  }
+}
+
+function isProcessGone(pid) {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return error.code === 'ESRCH';
+  }
+}
+
+async function readLockPid(lock) {
+  try {
+    const text = (await readFile(lock, 'utf8')).trim();
+    if (!/^\d+$/.test(text)) return null;
+    const pid = Number(text);
+    return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+async function writeFailedOnce(failed, message) {
+  try {
+    await writeFile(failed, message.slice(0, 2000), { flag: 'wx' });
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+  }
+}
+
+/** Builds read-only fixtures once across concurrent workers when SHARED_DIR is set, then links them into dir. */
+async function ensureSharedFiles(tag, fileNames, buildFn) {
+  const sharedDir = process.env.SHARED_DIR;
+  if (!sharedDir) {
+    await buildFn(dir);
+    return;
+  }
+  const base = join(sharedDir, tag);
+  const ready = `${base}.ready`;
+  const failed = `${base}.failed`;
+  const lock = `${base}.lock`;
+  const pidTmp = `${base}.pid-${process.pid}`;
+  const tmp = `${base}.tmp-${process.pid}`;
+  const deadline = Date.now() + SHARED_WAIT_MS;
+  while (true) {
+    if (await pathExists(ready)) break;
+    if (await pathExists(failed)) {
+      const reason = await readFile(failed, 'utf8').catch(() => 'unknown error');
+      throw new Error(`shared fixture ${tag} failed: ${reason}`);
+    }
+    if (await acquireSharedLock(lock, pidTmp)) {
+      try {
+        if (await pathExists(ready)) break;
+        if (await pathExists(failed)) {
+          const reason = await readFile(failed, 'utf8').catch(() => 'unknown error');
+          throw new Error(`shared fixture ${tag} failed: ${reason}`);
+        }
+        await rm(tmp, { recursive: true, force: true });
+        await mkdir(tmp, { recursive: true });
+        await buildFn(tmp);
+        for (const name of fileNames) {
+          const st = await stat(join(tmp, name));
+          if (st.size === 0) throw new Error(`shared fixture ${tag}/${name} is empty`);
+        }
+        await rm(base, { recursive: true, force: true });
+        await rename(tmp, base);
+        await writeFile(ready, 'ok\n');
+        break;
+      } catch (error) {
+        await rm(tmp, { recursive: true, force: true }).catch(() => {});
+        await writeFailedOnce(failed, String(error?.stack ?? error)).catch(() => {});
+        throw error;
+      } finally {
+        await rm(lock, { force: true }).catch(() => {});
+      }
+    }
+    const ownerPid = await readLockPid(lock);
+    if (ownerPid !== null && isProcessGone(ownerPid)) {
+      if (await pathExists(ready)) break;
+      if (await pathExists(failed)) {
+        const reason = await readFile(failed, 'utf8').catch(() => 'unknown error');
+        throw new Error(`shared fixture ${tag} failed: ${reason}`);
+      }
+      if ((await readLockPid(lock)) === ownerPid) {
+        await writeFailedOnce(failed, `owner process ${ownerPid} exited before completing ${tag}`).catch(() => {});
+        await rm(`${base}.tmp-${ownerPid}`, { recursive: true, force: true }).catch(() => {});
+        await rm(lock, { force: true }).catch(() => {});
+        const reason = await readFile(failed, 'utf8').catch(() => `owner process ${ownerPid} exited`);
+        throw new Error(`shared fixture ${tag} failed: ${reason}`);
+      }
+    }
+    if (Date.now() >= deadline) throw new Error(`timed out waiting for shared fixture ${tag}`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  for (const name of fileNames) {
+    const src = join(base, name);
+    const dst = at(name);
+    try {
+      await link(src, dst);
+    } catch (error) {
+      if (error.code === 'EEXIST') continue;
+      if (error.code === 'EXDEV' || error.code === 'EPERM' || error.code === 'EMLINK') {
+        await copyFile(src, dst);
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
+/** Encodes a raw MPEG-4 + AAC clip into dir so /media/ can serve it to the browser encoder. */
+async function encodeRawClip(rawName, { filter, tone, seconds = 12, bt601 = false }) {
   const cs = bt601
     ? 'scale=out_color_matrix=bt601:out_range=tv,format=yuv420p,setparams=color_primaries=smpte170m:color_trc=smpte170m:colorspace=smpte170m'
     : 'scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709';
@@ -160,13 +298,17 @@ async function makeBrowserH264(rawName, mp4Name, { filter, tone, seconds = 12, b
     '-vf', cs, '-c:v', 'mpeg4', '-q:v', '2', '-g', '50', ...tags,
     '-c:a', 'aac', '-b:a', '128k', '-shortest', at(rawName),
   );
+}
+
+/** Generates a 12s 25fps H.264 clip via browser VideoEncoder (exact 2s closed GOP = 50 frames). */
+async function exportBrowserH264(rawName, dstPath, { bt601 = false } = {}) {
   const b64 = await page.run(async (rawName, canvas) => {
     const media = await engine.open(await bytes(rawName));
     const { file } = await media.export(canvas ? { canvas } : {}, { copy: 'never', videoBitRate: 4e6 });
     await media.close();
     return toBase64(file);
   }, rawName, bt601 ? null : { width: W, height: H, fps: FPS });
-  await writeFile(at(mp4Name), Buffer.from(b64, 'base64'));
+  await writeFile(dstPath, Buffer.from(b64, 'base64'));
 }
 
 before(async () => {
@@ -206,43 +348,57 @@ before(async () => {
     };
   });
 
-  // Main 12s BT.709 clip A (300 frames @ 25fps, 2s GOP = 50 frames), moving bars + frame counter pattern.
-  await makeBrowserH264('raw-a.mp4', 'clip-a.mp4', {
-    filter: `testsrc2=s=${W}x${H}:r=${FPS}:d=12`,
-    tone: 440,
-    seconds: 12,
+  await ensureSharedFiles('base', BASE_FILES, async (targetDir) => {
+    const out = (name) => join(targetDir, name);
+    await Promise.all([
+      // Main 12s BT.709 clip A (300 frames @ 25fps, 2s GOP = 50 frames), moving bars + frame counter pattern.
+      encodeRawClip('raw-a.mp4', {
+        filter: `testsrc2=s=${W}x${H}:r=${FPS}:d=12`,
+        tone: 440,
+        seconds: 12,
+      }),
+      // Second 12s BT.709 clip B for joins, dissolves, and PiP.
+      encodeRawClip('raw-b.mp4', {
+        filter: `smptehdbars=s=${W}x${H}:r=${FPS}:d=12,hue=h=t*25`,
+        tone: 660,
+        seconds: 12,
+      }),
+      // Static BT.709 clip for strict seam color/luma <= 1.0 level verification.
+      encodeRawClip('raw-static.mp4', {
+        filter: `smptehdbars=s=${W}x${H}:r=${FPS}:d=12`,
+        tone: 330,
+        seconds: 12,
+      }),
+      // Mismatched-size 160x90 clip for PiP source (different resolution from main clip).
+      ffmpeg(
+        '-f', 'lavfi', '-i', `testsrc=s=160x90:r=${FPS}:d=6`,
+        '-vf', 'scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709',
+        '-c:v', 'mpeg4', '-q:v', '2', '-g', '25', out('pip-small.mp4'),
+      ),
+      // External BGM audio track for #272 + PR #3 combined test.
+      ffmpeg('-f', 'lavfi', '-i', 'aevalsrc=0.25*sin(2*PI*t*880):s=48000:d=12', '-c:a', 'aac', '-b:a', '128k', out('bgm.m4a')),
+    ]);
+    await exportBrowserH264('raw-a.mp4', out('clip-a.mp4'));
+    await exportBrowserH264('raw-b.mp4', out('clip-b.mp4'));
+    await exportBrowserH264('raw-static.mp4', out('static-709.mp4'));
+    await Promise.all([
+      // MKV copy truncated mid-file so open() succeeds with missing.fromUs === null and patchExport() must fail closed.
+      ffmpeg('-i', out('clip-a.mp4'), '-c', 'copy', out('clip-a.mkv')),
+      // Faststart copy (moov at front) truncated mid-mdat so open() reports missing.fromUs and exports intact prefix cleanly.
+      ffmpeg('-i', out('clip-a.mp4'), '-c', 'copy', '-movflags', '+faststart', out('faststart.mp4')),
+    ]);
+    const [fullBuf, mkvBuf, fsBuf] = await Promise.all([
+      readFile(out('clip-a.mp4')),
+      readFile(out('clip-a.mkv')),
+      readFile(out('faststart.mp4')),
+    ]);
+    await Promise.all([
+      // Truncated copy of clip-a.mp4 (cut in half) for fail-closed test at open().
+      writeFile(out('truncated.mp4'), fullBuf.subarray(0, Math.floor(fullBuf.length * 0.55))),
+      writeFile(out('truncated.mkv'), mkvBuf.subarray(0, Math.floor(mkvBuf.length * 0.55))),
+      writeFile(out('truncated-mdat.mp4'), fsBuf.subarray(0, Math.floor(fsBuf.length * 0.55))),
+    ]);
   });
-  // Second 12s BT.709 clip B for joins, dissolves, and PiP.
-  await makeBrowserH264('raw-b.mp4', 'clip-b.mp4', {
-    filter: `smptehdbars=s=${W}x${H}:r=${FPS}:d=12,hue=h=t*25`,
-    tone: 660,
-    seconds: 12,
-  });
-  // Static BT.709 clip for strict seam color/luma <= 1.0 level verification.
-  await makeBrowserH264('raw-static.mp4', 'static-709.mp4', {
-    filter: `smptehdbars=s=${W}x${H}:r=${FPS}:d=12`,
-    tone: 330,
-    seconds: 12,
-  });
-  // Mismatched-size 160x90 clip for PiP source (different resolution from main clip).
-  await ffmpeg(
-    '-f', 'lavfi', '-i', `testsrc=s=160x90:r=${FPS}:d=6`,
-    '-vf', 'scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709',
-    '-c:v', 'mpeg4', '-q:v', '2', '-g', '25', at('pip-small.mp4'),
-  );
-  // External BGM audio track for #272 + PR #3 combined test.
-  await ffmpeg('-f', 'lavfi', '-i', 'aevalsrc=0.25*sin(2*PI*t*880):s=48000:d=12', '-c:a', 'aac', '-b:a', '128k', at('bgm.m4a'));
-  // Truncated copy of clip-a.mp4 (cut in half) for fail-closed test at open().
-  const fullBuf = await (await import('node:fs/promises')).readFile(at('clip-a.mp4'));
-  await writeFile(at('truncated.mp4'), fullBuf.subarray(0, Math.floor(fullBuf.length * 0.55)));
-  // MKV copy truncated mid-file so open() succeeds with missing.fromUs === null and patchExport() must fail closed.
-  await ffmpeg('-i', at('clip-a.mp4'), '-c', 'copy', at('clip-a.mkv'));
-  const mkvBuf = await (await import('node:fs/promises')).readFile(at('clip-a.mkv'));
-  await writeFile(at('truncated.mkv'), mkvBuf.subarray(0, Math.floor(mkvBuf.length * 0.55)));
-  // Faststart copy (moov at front) truncated mid-mdat so open() reports missing.fromUs and exports intact prefix cleanly.
-  await ffmpeg('-i', at('clip-a.mp4'), '-c', 'copy', '-movflags', '+faststart', at('faststart.mp4'));
-  const fsBuf = await (await import('node:fs/promises')).readFile(at('faststart.mp4'));
-  await writeFile(at('truncated-mdat.mp4'), fsBuf.subarray(0, Math.floor(fsBuf.length * 0.55)));
 });
 
 after(async () => {
@@ -1307,7 +1463,8 @@ test('split-without-delete (1): copy window ending at mid-GOP split with another
 
 let bframeReady = false;
 async function ensureBframeClip() {
-  if (!bframeReady) {
+  if (bframeReady) return;
+  await ensureSharedFiles('bframe', ['bframes-split-tail.mp4'], async (targetDir) => {
     await ffmpeg(
       '-f', 'lavfi', '-i', `testsrc2=s=${W}x${H}:r=${FPS}:d=12`,
       '-f', 'lavfi', '-i', 'aevalsrc=0.25*sin(2*PI*t*440):s=48000:d=12',
@@ -1315,10 +1472,10 @@ async function ensureBframeClip() {
       '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '22', '-g', '50', '-keyint_min', '50', '-sc_threshold', '0',
       '-bf', '2', '-b_strategy', '0',
       '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
-      '-c:a', 'aac', '-b:a', '128k', '-shortest', at('bframes-split-tail.mp4'),
+      '-c:a', 'aac', '-b:a', '128k', '-shortest', join(targetDir, 'bframes-split-tail.mp4'),
     );
-    bframeReady = true;
-  }
+  });
+  bframeReady = true;
 }
 
 test('split-without-delete (2): last copy window ending in previous part (tail_patch_signaled) with another part after patches without fallback', async () => {
@@ -1410,17 +1567,19 @@ test('patch export keeps partial re-encode when volume is raised up to 12 with o
 let shortAudioReady = false;
 async function ensureShortAudioClip() {
   if (shortAudioReady) return;
-  // 40 s 720p25 low-bitrate H.264 (~400 kbps, 2 s closed GOP) whose AAC track ends 6 s early (34 s).
-  await ffmpeg(
-    '-f', 'lavfi', '-i', 'testsrc2=s=1280x720:r=25:d=40',
-    '-f', 'lavfi', '-i', 'aevalsrc=0.25*sin(2*PI*440*t):s=48000:c=stereo:d=34',
-    '-vf', 'format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709',
-    '-c:v', 'libx264', '-preset', 'ultrafast', '-b:v', '400k', '-maxrate', '450k', '-bufsize', '800k',
-    '-g', '50', '-keyint_min', '50', '-sc_threshold', '0', '-bf', '0',
-    '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
-    '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart',
-    at('short-audio-6s.mp4'),
-  );
+  await ensureSharedFiles('short-audio', ['short-audio-6s.mp4'], async (targetDir) => {
+    // 40 s 720p25 low-bitrate H.264 (~400 kbps, 2 s closed GOP) whose AAC track ends 6 s early (34 s).
+    await ffmpeg(
+      '-f', 'lavfi', '-i', 'testsrc2=s=1280x720:r=25:d=40',
+      '-f', 'lavfi', '-i', 'aevalsrc=0.25*sin(2*PI*440*t):s=48000:c=stereo:d=34',
+      '-vf', 'format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-b:v', '400k', '-maxrate', '450k', '-bufsize', '800k',
+      '-g', '50', '-keyint_min', '50', '-sc_threshold', '0', '-bf', '0',
+      '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
+      '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart',
+      join(targetDir, 'short-audio-6s.mp4'),
+    );
+  });
   shortAudioReady = true;
 }
 

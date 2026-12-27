@@ -1,7 +1,7 @@
-// Lets several processes share the tests of one file: each has its own Chrome and takes the next test that nobody has. They are
-// taken in their order, so what one needs of an earlier one it has to ask for itself.
+// Lets several processes share the tests of one file: each has its own Chrome and takes the next test that nobody has. Workers
+// default to forward order; SHARE_ORDER=reverse registers tests in reverse order once the module's top-level statements finish.
 //
-//   CLAIMS=<directory> RESULTS=<file> [ONLY=3,8] node --import ./share.mjs engine.test.mjs
+//   CLAIMS=<directory> RESULTS=<file> [ONLY=3,8] [SHARE_ORDER=reverse] node --import ./share.mjs engine.test.mjs
 //
 // Stands in for `node:test` in the test file. Writes a line of JSON for each test it ran, and how many the file has.
 
@@ -13,7 +13,10 @@ import { inspect } from 'node:util';
 
 const LIMIT_MS = 240_000;
 const only = process.env.ONLY?.split(',').map(Number);
+const reverse = process.env.SHARE_ORDER === 'reverse' && !only;
 let count = 0;
+const pending = [];
+let flushed = false;
 
 const write = (line) => appendFileSync(process.env.RESULTS, `${JSON.stringify(line)}\n`);
 const short = (value) => {
@@ -43,10 +46,7 @@ function claimed(n) {
   }
 }
 
-function shared(name, options, body) {
-  if (typeof options === 'function') [options, body] = [{}, options];
-  if (options.skip) return shared.skip(name);
-  const n = count++;
+function register(n, name, options, body) {
   return real.test(name, options, async (t) => {
     if (!claimed(n)) return t.skip('another process has it');
     const from = performance.now();
@@ -63,7 +63,8 @@ function shared(name, options, body) {
     });
     try {
       await Promise.race([body(t), late]);
-      done({ is: skipped ? 'skipped' : 'passed' });
+      if (t.signal?.aborted) done({ is: 'failed', ...why(t.signal.reason ?? new Error('test aborted')) });
+      else done({ is: skipped ? 'skipped' : 'passed' });
     } catch (error) {
       done({ is: 'failed', ...why(error) });
       throw error;
@@ -71,6 +72,25 @@ function shared(name, options, body) {
       clearTimeout(timer);
     }
   });
+}
+
+function flush() {
+  if (flushed) return;
+  flushed = true;
+  for (let i = pending.length - 1; i >= 0; i--) register(...pending[i]);
+  pending.length = 0;
+}
+
+function shared(name, options, body) {
+  if (typeof options === 'function') [options, body] = [{}, options];
+  if (options?.skip) return shared.skip(name);
+  const n = count++;
+  if (reverse && !flushed) {
+    pending.push([n, name, options, body]);
+    if (pending.length === 1) queueMicrotask(flush);
+    return;
+  }
+  return register(n, name, options, body);
 }
 
 const unknown = (name) => () => {

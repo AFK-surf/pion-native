@@ -284,7 +284,7 @@ jobs:
           echo "ci-apt ffmpeg done in $(( $(date +%s) - APT_T0 ))s"
           tar xzf got/ffmpeg-web-*.tgz -C packages/ffmpeg/web --strip-components=1 package/dist
           mkdir -p "$RUNNER_TEMP/run"
-          CHROME=google-chrome node scripts/web-check/run.mjs "$(git rev-parse --short HEAD)" "$JOB_START_EPOCH" packages/ffmpeg/web "$RUNNER_TEMP/run" patch:3 colours skip
+          CHROME=google-chrome node scripts/web-check/run.mjs "$(git rev-parse --short HEAD)" "$JOB_START_EPOCH" packages/ffmpeg/web "$RUNNER_TEMP/run" patch:4 colours skip
 
       - name: Diagnose timeout or failure
         if: failure() || cancelled()

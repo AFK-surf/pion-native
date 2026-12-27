@@ -246,28 +246,41 @@ OF_PION pion_pkg_test_fn_early(fjob *j) {
   pion_pkg_test_fn_takes(j);
   j->got++;
 }
+OF_PION pion_pkg_test_fn_both(fjob *j) {
+  pion_pkg_test_fn_early(j);
+  pion_pkg_test_fn_naps(j);
+  j->got++;
+}
 static void change_task(const void *from, size_t n) {
   if ((uintptr_t)from > g_replaced.at || g_replaced.at - (uintptr_t)from >= n) return;
   pion_aio_test_on_piece(NULL, 0);
   __wrap_pion_chan_close(g_replaced.old.in);
-  pion_aio_task_wait(g_replaced.old.id);
-  fgo(&g_replaced.next);
+  if (g_replaced.old.f == pion_pkg_test_fn_early) {
+    pion_aio_task_wait(g_replaced.old.id);
+    fgo(&g_replaced.next);
+  }
   IS(pion_aio_sleep(g_replaced.old.io, 0), 0);
   g_replaced.changed = 1;
 }
-static void test_told_gone(int64_t io) {
-  g_replaced.old = (fjob){.f = pion_pkg_test_fn_early, .io = io, .in = CHAN(1)};
+static void test_told_gone(int64_t io, int same) {
+  g_replaced.old = (fjob){.f = same ? pion_pkg_test_fn_both : pion_pkg_test_fn_early, .io = io, .in = CHAN(1)};
   g_replaced.next = (fjob){.f = pion_pkg_test_fn_naps, .io = io};
   g_replaced.changed = 0;
   IS(pion_aio_group_enter(io), 0);
   fgo(&g_replaced.old);
   IS(pion_aio_sleep(io, 0), 0);
-  TOLD("1 task waits, 0 run\n\n    1  Channel::recv\n       test::takes\n       test::early\n");
+  if (same) TOLD("1 task waits, 0 run\n\n    1  Channel::recv\n       test::takes\n       test::early\n       test::both\n");
+  else TOLD("1 task waits, 0 run\n\n    1  Channel::recv\n       test::takes\n       test::early\n");
   pion_aio_test_on_piece(change_task, 64);
-  TOLD("0 tasks wait, 0 run\n");
+  if (same) { /* Same task and stack, but it went on in the middle of the copy. Only the new call may show up. */
+    TOLD("1 task waits, 0 run\n\n    1  aio::Io::sleep\n       test::naps\n       test::both\n");
+    pion_aio_task_cancel(g_replaced.old.id);
+  } else {
+    TOLD("0 tasks wait, 0 run\n");
+    TOLD("1 task waits, 0 run\n\n    1  aio::Io::sleep\n       test::naps\n");
+    pion_aio_task_cancel(g_replaced.next.id);
+  }
   IS(g_replaced.changed, 1);
-  TOLD("1 task waits, 0 run\n\n    1  aio::Io::sleep\n       test::naps\n");
-  pion_aio_task_cancel(g_replaced.next.id);
   pion_aio_group_exit();
   pion_rc_dec(g_replaced.old.in);
 }
@@ -376,6 +389,31 @@ static void asks_again(void) {
   close(p[1]);
 #endif
 }
+/* Keep the reader on its own pipe while we fill a second one. This way the signal always finds a full pipe,
+ * whatever its size and however quickly the other thread answers. */
+int32_t pion_aio_test_bell(int32_t fd);
+static void full_bell(void) {
+  int p[2];
+  CHECK(!pipe(p));
+  int bell = pion_aio_test_bell(p[1]);
+  int flags = fcntl(bell, F_GETFL);
+  CHECK(flags >= 0 && (flags & O_NONBLOCK));
+  no_wait(p[1]);
+  char bytes[4096] = {0};
+  while (write(p[1], bytes, sizeof bytes) > 0) {}
+  while (write(p[1], bytes, 1) > 0) {}
+  IS(errno, EAGAIN);
+#ifdef __APPLE__
+  OWN_ERRNO = EDOM;
+#else
+  errno = EDOM;
+#endif
+  CHECK(!raise(SIGUSR1));
+  IS(errno, EDOM);
+  IS(pion_aio_test_bell(bell), p[1]);
+  close(p[0]);
+  close(p[1]);
+}
 static void test_told_signal(void) {
   struct sigaction had, now, uses = {.sa_sigaction = heard_it, .sa_flags = SA_SIGINFO};
   sigset_t one, old;
@@ -400,9 +438,21 @@ static void test_told_signal(void) {
   IS(pion_aio_test_prints_to(p[1]), 2);
   IS(pion_aio_print_tasks_on(SIGUSR1), 0);
   IS(pion_aio_print_tasks_on(SIGUSR1), 0);
+  CHECK(!sigaction(SIGUSR1, NULL, &now) && (now.sa_flags & SA_RESTART) && (now.sa_flags & SA_ONSTACK));
+  full_bell();
   ask_by_signal(p[0], "0 tasks wait, 0 run\n\n");
   child_does(forks(), asks_again);
-  int64_t io = pion_aio_open(PION_AIO_FIBERS, 100);
+  int64_t io = pion_aio_open(PION_AIO_THREADS, 2);
+  CHECK(io > 0);
+  fjob thread = {.f = pion_pkg_test_fn_naps, .io = io};
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&thread);
+  ask_by_signal(p[0], "0 tasks wait, 0 run\n\n    1  a thread of its own: a debugger shows where it is\n\n");
+  pion_aio_task_cancel(thread.id);
+  pion_aio_group_exit();
+  IS(pion_aio_shutdown(io), 0);
+  ask_by_signal(p[0], "0 tasks wait, 0 run\n\n");
+  io = pion_aio_open(PION_AIO_FIBERS, 100);
   CHECK(io > 0);
   fjob j = {.f = pion_pkg_test_fn_naps, .io = io};
   IS(pion_aio_group_enter(io), 0);
@@ -447,7 +497,8 @@ static void test_tasks_all(void) {
     if (g_cores == 1) {
       RUN(test_told_many(io));
       RUN(test_told_between(io));
-      RUN(test_told_gone(io));
+      RUN(test_told_gone(io, 0));
+      RUN(test_told_gone(io, 1));
     }
     IS(pion_aio_shutdown(io), 0);
   }

@@ -1260,6 +1260,7 @@ int32_t pion_aio_test_backs(void) {
 #endif
 }
 #ifndef _WIN32
+int32_t pion_aio_test_bell(int32_t fd) { return atomic_exchange(&g_bell, fd); }
 int32_t pion_aio_test_prints_to(int32_t fd) { return atomic_exchange(&g_prints_to, fd); }
 /* Takes away the thread that prints, and what it has. The signal is the test's own affair. */
 void pion_aio_test_printer_end(void) {

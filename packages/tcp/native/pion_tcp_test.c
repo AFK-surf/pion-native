@@ -574,8 +574,9 @@ static void test_strerror(void) {
 // Dials & lookups
 // ---------------------------------------------------------------------------------------------
 
-// A loopback address whose connections stay undecided: a listener whose queue is full drops them
-// (Windows refuses them, but its own connect then goes on trying for about 2 s).
+// Keep a connection pending on loopback. On macOS a bound port gives no answer until listen,
+// whereas a full queue can reset the connection (Darwin 27). On Windows connect keeps trying
+// a refused port for about 2 s. On Linux a full queue drops the attempts.
 typedef struct hole {
     fd_t listener;
     int32_t port;
@@ -585,7 +586,7 @@ typedef struct hole {
 
 static void dig(hole_t *h) {
     h->filled = 0;
-#if defined(_WIN32)
+#if defined(_WIN32) || defined(__APPLE__)
     h->listener = server(4, 0, &h->port);
 #else
     h->listener = server(4, 1, &h->port);
@@ -670,10 +671,14 @@ static void test_dial_first_wins(void) {
 
 // Lets in whoever still tries to connect, which nobody does for long on Windows.
 static void open_up(hole_t *h) {
+#if defined(__APPLE__)
+    CHECK(listen(h->listener, 1) == 0, "listen");
+#else
     close_sock(h->fill[--h->filled]); // (the one that never got in)
     for (int i = 0; i < h->filled; i++) {
         close_sock(accept_one(h->listener));
     }
+#endif
 }
 
 // These belong to the thread of the dial while it runs.

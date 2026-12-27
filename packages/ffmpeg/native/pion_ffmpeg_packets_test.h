@@ -172,6 +172,155 @@ static void make_inspect_b_mp4(const char *mp4) {
     EQ(pion_ffmpeg_writer_close(w), 0);
 }
 
+// Count samples as FrameReader does, also where a seek starts decoding at a packet
+// other than the first one. Compare the first four sound frames in the range.
+static void inspect_sound_from(const char *path, int sound, int64_t from) {
+    char names[5 * PION_FFMPEG_NAME_CAP];
+    int64_t want[4][11];
+    for (int pass = 0; pass < 3; pass++) {
+        int64_t h = pion_ffmpeg_inspect_open(path, (int64_t)strlen(path), NULL, 0, 1, pass == 2 ? sound : -1,
+                                              pass == 0 ? PION_FFMPEG_UNKNOWN : from, PION_FFMPEG_UNKNOWN, 1);
+        CHECK(h > 0);
+        for (int k = 0; k < 4; k++) {
+            int64_t info[11];
+            do {
+                EQ(pion_ffmpeg_inspect_next_frame(h, info, names), 1);
+            } while (info[0] != sound || (pass == 0 && info[3] < from));
+            EQ(info[1], PION_FFMPEG_KIND_AUDIO);
+            CHECK(info[3] >= from && info[7] > 0);
+            if (pass == 0) {
+                memcpy(want[k], info, sizeof(info));
+            } else {
+                EQ(info[7], want[k][7]); // samples
+                EQ(info[2], want[k][2]); // time and best estimate of it
+                EQ(info[3], want[k][3]);
+                EQ(info[4], want[k][4]); // duration
+            }
+        }
+        EQ(pion_ffmpeg_inspect_close(h), 0);
+    }
+}
+
+static void test_inspect_delay(void) {
+    if (avcodec_find_encoder_by_name("opus") == NULL) {
+        printf("skipped: inspecting Opus, no encoder\n");
+        return;
+    }
+    char path[512], late[512], both[512];
+    sound_alone(at(path, "inspect.mka"), NAMES("\0\0\0\0\0opus\0strict=-2"), RATE);
+    inspect_sound_from(path, 0, 240000);
+    // 312 samples at 48 kHz, as with libopus. The delay can also fill a whole packet.
+    moved(path, at(late, "inspect.webm"), (const int64_t[]){0}, NULL, 0, 312);
+    inspect_sound_from(late, 0, 1);
+    inspect_sound_from(late, 0, 41000);
+    inspect_sound_from(late, 0, 41001);
+    inspect_sound_from(late, 0, 501000);
+    EQ(remove(late), 0);
+    EQ(remove(path), 0);
+    make(at(path, "opus.mkv"), NAMES("\0\0mpeg4\0\0\0opus\0strict=-2\nopus_delay=2.5"), 4000000);
+    joined(at(both, "both.mkv"), path, (const char *const[]){path, path}, (const int64_t[]){0, 500000}, 2);
+    inspect_sound_from(both, 1, 400000);
+    inspect_sound_from(both, 2, 400000);
+    inspect_sound_from(both, 2, 700000);
+    EQ(remove(both), 0);
+    EQ(remove(path), 0);
+    // A second track first heard after probing the file. Keep its own first
+    // packet at the boundary, yet do not shorten one in the middle of it,
+    // including right after a long pause where `go_back` must reach across it.
+    make_frames(at(path, "longer.mkv"), NAMES("\0\0mpeg4\0\0g=3\0opus\0strict=-2"), 400000, 17 * FPS);
+    joined(at(both, "later.mkv"), path, (const char *const[]){path, path}, (const int64_t[]){0, 5400000}, 2);
+    moved(both, at(late, "later.mka"), (const int64_t[]){-1, 0, 0}, NULL, 1, 312);
+    inspect_sound_from(late, 1, 5200000);
+    inspect_sound_from(late, 1, 5407000);
+    inspect_sound_from(late, 1, 6121000);
+    EQ(remove(late), 0);
+    {
+        // Rewrite `later.mkv` keeping video + both audio tracks, shifting track 1 by +8 ms so a seek to
+        // the 15.600 s cluster sees track 1 slightly late on try 0 (resetting `go_back`'s step), while
+        // track 2 has a 10.5 s pause (5.60 s -> 16.081 s) that only `go_back`'s last-try `LOOK_FAR_US` crosses.
+        AVFormatContext *in = NULL, *out = NULL;
+        AVPacket *pkt = av_packet_alloc();
+        AVDictionary *opts = NULL;
+        int64_t gap2 = PION_FFMPEG_UNKNOWN;
+        CHECK(pkt != NULL && avformat_open_input(&in, both, NULL, NULL) >= 0 && avformat_find_stream_info(in, NULL) >= 0);
+        CHECK(avformat_alloc_output_context2(&out, NULL, "matroska", at(late, "pause.mkv")) >= 0);
+        for (unsigned i = 0; i < in->nb_streams; i++) {
+            AVStream *st = avformat_new_stream(out, NULL);
+            CHECK(st != NULL && avcodec_parameters_copy(st->codecpar, in->streams[i]->codecpar) >= 0);
+            st->codecpar->codec_tag = 0;
+            if (st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+                st->codecpar->initial_padding = 312;
+                AV_WL16(st->codecpar->extradata + 10, 312);
+            }
+            st->time_base = in->streams[i]->time_base;
+        }
+        CHECK(av_dict_set_int(&opts, "cluster_time_limit", 400, 0) >= 0);
+        CHECK(avio_open(&out->pb, late, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, &opts) >= 0);
+        EQ(av_dict_count(opts), 0);
+        while (av_read_frame(in, pkt) >= 0) {
+            int o = pkt->stream_index;
+            const AVStream *ist = in->streams[o];
+            av_packet_rescale_ts(pkt, ist->time_base, out->streams[o]->time_base);
+            int64_t t_us = av_rescale_q(pkt->pts, out->streams[o]->time_base, (AVRational){1, 1000000});
+            if (o == 1) {
+                int64_t d1 = av_rescale_q(8000, (AVRational){1, 1000000}, out->streams[o]->time_base);
+                pkt->pts += d1;
+                pkt->dts += d1;
+            } else if (o == 2 && t_us >= 5600000) {
+                if (gap2 == PION_FFMPEG_UNKNOWN) {
+                    gap2 = av_rescale_q(16081000, (AVRational){1, 1000000}, out->streams[o]->time_base) - pkt->pts;
+                }
+                pkt->pts += gap2;
+                pkt->dts += gap2;
+                if (av_rescale_q(pkt->pts, out->streams[o]->time_base, (AVRational){1, 1000000}) > 17000000) {
+                    av_packet_unref(pkt);
+                    continue;
+                }
+            }
+            pkt->pos = -1;
+            CHECK(av_interleaved_write_frame(out, pkt) >= 0);
+        }
+        CHECK(av_write_trailer(out) >= 0);
+        avio_closep(&out->pb);
+        avformat_free_context(out);
+        avformat_close_input(&in);
+        av_packet_free(&pkt);
+        av_dict_free(&opts);
+        CHECK(gap2 != PION_FFMPEG_UNKNOWN);
+        inspect_sound_from(late, 2, 16080000);
+        EQ(remove(late), 0);
+    }
+    EQ(remove(both), 0);
+    EQ(remove(path), 0);
+    // Video + two AC-3 tracks where stream 2 starts after probing (~6.2 s): seeking just past an
+    // 8 s keyframe must lead far enough back to bring an earlier audio packet into the index.
+    if (avcodec_find_encoder(AV_CODEC_ID_AC3) != NULL) {
+        make_frames(at(path, "long.mkv"), NAMES("\0\0mpeg4\0\0g=50\nsc_threshold=1000000000\0ac3\0"), 400000, 11 * FPS);
+        joined(at(both, "beside.mkv"), path, (const char *const[]){path, path}, (const int64_t[]){0, 6200000}, 2);
+        inspect_sound_from(both, 2, 8006500);
+        EQ(remove(both), 0);
+        EQ(remove(path), 0);
+    }
+    // HLS with fMP4 segments and Opus: `before_seek` must record the first packet and `inspect_delay`
+    // must honor `first->met`, or a mid-playlist seek strips the encoder delay a second time.
+    if (LIBAVFORMAT_VERSION_MAJOR >= 62 && av_guess_format("hls", NULL, NULL) != NULL &&
+        av_find_input_format("hls") != NULL) {
+        char names[1400];
+        int n = snprintf(names, sizeof(names),
+                         "hls%chls_time=0.25\nhls_segment_type=fmp4\nhls_fmp4_init_filename=insp_init.mp4\nhls_list_size=0\nhls_segment_filename=%s%c%c%c%copus%cstrict=-2\nopus_delay=2.5",
+                         0, at(path, "insp_hls%d.m4s"), 0, 0, 0, 0, 0);
+        sound_alone(at(path, "insp_hls.m3u8"), names, n + 1, RATE);
+        inspect_sound_from(path, 0, 500000);
+        EQ(remove(path), 0);
+        EQ(remove(at(path, "insp_init.mp4")), 0);
+        for (int i = 0; i < 6; i++) {
+            char seg[32];
+            snprintf(seg, sizeof(seg), "insp_hls%d.m4s", i);
+            remove(at(path, seg));
+        }
+    }
+}
+
 static void test_inspect_packets_and_frames(void) {
     char mp4[512], disc[512];
     at(mp4, "insp_b.mp4");

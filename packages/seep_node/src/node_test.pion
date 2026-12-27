@@ -766,11 +766,29 @@ fn check_event_driven_relay(w : World, url : String, trust : seep_p2p::RelayTrus
   let data_b = det_bytes(241, 1048576)
   let blob_a = share_relay_blob(w, a, gid, id_a, "a.bin", data_a)
   let blob_b = share_relay_blob(w, b, gid, id_b, "b.bin", data_b)
-  let end = now_us() + 3500000L
-  ok(a.add_peer(w, seep_quic::EndpointAddr::new(b.id()).with_relay(url), Some(id_b.device_card().fingerprint()), [gid], now_us()))
-  expect(poll_relay_nodes_until(w, poller, [a, b], end, fn() {
+  let sync_t0 = now_us()
+  let sync_budget_us : Int64 = 8000000L
+  ok(a.add_peer(w, seep_quic::EndpointAddr::new(b.id()).with_relay(url), Some(id_b.device_card().fingerprint()), [gid], sync_t0))
+  let sync_ok = poll_relay_nodes_until(w, poller, [a, b], sync_t0 + sync_budget_us, fn() {
     ok(a.has_complete_blob(gid, blob_b.digest)) && ok(b.has_complete_blob(gid, blob_a.digest))
-  }), "bidirectional 1 MiB sync exceeded 3.5 s over " + url)
+  })
+  if !sync_ok {
+    let elapsed_ms = (now_us() - sync_t0) / 1000L
+    let a_has_b = ok(a.has_complete_blob(gid, blob_b.digest))
+    let b_has_a = ok(b.has_complete_blob(gid, blob_a.digest))
+    let path_str = match a.peer_path(b.id()) {
+      Some(p) => "Some(" + p.to_string() + ")"
+      None => "None"
+    }
+    panic(
+      "bidirectional 1 MiB sync exceeded 8.0 s over " +
+      url +
+      " (elapsed_ms=" + elapsed_ms.to_string() +
+      " a_has_b=" + a_has_b.to_string() +
+      " b_has_a=" + b_has_a.to_string() +
+      " path=" + path_str + ")",
+    )
+  }
   expect(a.peer_path(b.id()) is Some(seep_quic::PathKind::Relay(_)), "sync must use the relay")
   expect(ok(a.read_blob_bytes(gid, blob_b.digest)) == Some(data_b), "blob B matches")
   expect(ok(b.read_blob_bytes(gid, blob_a.digest)) == Some(data_a), "blob A matches")

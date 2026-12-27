@@ -322,7 +322,7 @@ static void test_led_again(int64_t io) {
   pion_aio_close(io, l);
 }
 /* With one core each thread keeps its tasks. So `NEXT` waits while its thread computes, and those behind it, which are at this
- * one, do too: that is how it is on Windows. */
+ * one, do too. */
 static void *led_guest(void *p) {
   led *x = p;
   int64_t io = x->w.io;

@@ -41,7 +41,7 @@ int32_t foreign_gcc(void) {
   return 0;
 #endif
 }
-/* 0: memory in KB, 1: address space in MB, 2: mappings, 3: descriptors, 4: threads, 5: cores for tasks, 0 for any number */
+/* 0: memory in KB, 1: address space in MB, 2: mappings, 3: descriptors, 4: threads, 5: threads that the system keeps, once there was a socket */
 #ifdef _WIN32
 /* The Windows thread pool can grow between counts. Its workers enter through
    ntdll. Ours enter through the C runtime or the program itself. */
@@ -75,12 +75,12 @@ int64_t foreign_use(int32_t what) {
   if (what == 1 || what == 2) {
     MEMORY_BASIC_INFORMATION r;
     for (char *at = NULL; VirtualQuery(at, &r, sizeof r); at = (char *)r.BaseAddress + r.RegionSize)
-      if (r.State != MEM_FREE) n += what == 1 ? (int64_t)r.RegionSize : 1;
-    /* Each pool stack has the default reservation, with separate reserved,
-       guard and committed regions. Count all other mappings as before. */
+      if (r.State != MEM_FREE) n += what == 1 ? (int64_t)r.RegionSize : r.BaseAddress == r.AllocationBase;
+    /* A mapping is what was reserved in one go: inside of that the system's heap takes and gives back pages as it likes, some
+       twenty parts more or less each time. Each pool thread has a stack of the default size. */
     int64_t pool = threads(1);
     if (pool < 0) return -1;
-    if (what == 2) return n - 3 * pool;
+    if (what == 2) return n - pool;
     ULONG_PTR lo, hi;
     GetCurrentThreadStackLimits(&lo, &hi);
     return (n - (int64_t)(hi - lo) * pool) >> 20;

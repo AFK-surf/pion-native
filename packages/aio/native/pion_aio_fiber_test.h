@@ -1611,16 +1611,18 @@ static void test_fiber_same(int64_t io) {
  * thread's cycles, they tell more. */
 static int64_t worked_us(void) {
 #ifdef _WIN32
-  static double in_us; /* so many cycles */
+  static _Atomic uint64_t in_ms; /* so many cycles, the same for all threads */
   ULONG64 mine = 0;
   if (QueryThreadCycleTime(GetCurrentThread(), &mine) && mine) {
-    if (in_us == 0) {
+    uint64_t n = atomic_load(&in_ms);
+    if (!n) {
       int64_t us = now_us();
       uint64_t from = __builtin_ia32_rdtsc();
       Sleep(20);
-      in_us = (double)(__builtin_ia32_rdtsc() - from) / (double)(now_us() - us);
+      uint64_t found = (__builtin_ia32_rdtsc() - from) * 1000 / (uint64_t)(now_us() - us);
+      if (atomic_compare_exchange_strong(&in_ms, &n, found)) n = found;
     }
-    return (int64_t)((double)mine / in_us);
+    return (int64_t)((double)mine * 1000 / (double)n);
   }
 #endif
   struct timespec t;
@@ -2532,10 +2534,11 @@ static bounds on_it(void) { /* and this very call is there */
   CHECK(b.low < b.limit && b.limit <= &here && &here < b.high);
   return b;
 }
-static __attribute__((noinline)) int deep(int n) { /* 64 KB each */
+static __attribute__((noinline)) int deep(int n, volatile char *above) { /* 64 KB each: clang makes a loop of it unless the next one writes there */
   volatile char some[64 << 10];
   some[0] = some[sizeof some - 1] = (char)n;
-  return n ? deep(n - 1) + some[0] - (char)n + 1 : 1;
+  if (above) above[1] = 0;
+  return n ? deep(n - 1, some) + some[0] - (char)n + 1 : 1;
 }
 static _Atomic int g_raised;
 static LONG CALLBACK sees_raised(EXCEPTION_POINTERS *e) {
@@ -2566,7 +2569,7 @@ static void goes_along(fjob *j) {
     bounds now = on_it();
     CHECK(now.high == at.high && now.low == at.low && now.limit <= at.limit);
     if (round == 5 && j->nth % 3 == 0) {
-      IS(deep(60), 61); /* 4 MB more, which the system makes as they are used */
+      IS(deep(60, NULL), 61); /* 4 MB more, which the system makes as they are used */
       CHECK(my_bounds().limit < at.high - (3 << 20));
     }
     at = my_bounds();
@@ -3544,6 +3547,44 @@ static void test_fiber_hands(void) {
   IS(pion_aio_test_open_handles(), handles);
 }
 
+/* What a thread has for itself, behind a wait, is that of the thread where the task goes on: where its stack lies, `errno`, its
+ * variables. Each is asked for by a function of its own. A compiler takes the address of such a thing for the same one all
+ * through a function: one that uses `errno` before a wait and behind it has that of the thread it left with glibc, and one
+ * that does so with a variable has that with MinGW. */
+#if defined(__has_attribute)
+#if __has_attribute(noipa)
+#define OF_ITS_OWN __attribute__((noinline, noipa))
+#endif
+#endif
+#ifndef OF_ITS_OWN
+#define OF_ITS_OWN __attribute__((noinline))
+#endif
+static _Thread_local int64_t t_whose; /* written once, by the first task that looks there */
+static OF_ITS_OWN int64_t whose_here(int64_t id) { ASKED_ANEW; return t_whose ? t_whose : (t_whose = id); }
+static OF_ITS_OWN void errno_be(int e) { ASKED_ANEW; OWN_ERRNO = e; }
+static OF_ITS_OWN int errno_here(void) { ASKED_ANEW; return OWN_ERRNO; }
+static int64_t system_thread(void) {
+#ifdef _WIN32
+  return GetCurrentThreadId();
+#elif defined(__APPLE__)
+  uint64_t id = 0;
+  pthread_threadid_np(NULL, &id);
+  return (int64_t)id;
+#else
+  return syscall(SYS_gettid);
+#endif
+}
+static void at_home(void) {
+  static _Atomic int n;
+  int64_t id = system_thread();
+  int e = atomic_fetch_add(&n, 1) % 30 + 1;
+  IS(whose_here(id), id);
+  errno_be(e);
+  IS(errno_here(), e);
+#ifdef _WIN32
+  on_it();
+#endif
+}
 /* Two that wake each other all the time let the others at their thread go on: between two turns of one of those, no more
  * steps than `IN_FRONT` for each pair. `steps`: those of pairs that are both at its thread, since one whose other half is
  * elsewhere may always find something. */
@@ -4242,7 +4283,7 @@ static void test_cores_begins_first(int64_t io) {
 static void meets(fjob *j) {
   _Atomic int *n = (_Atomic int *)(uintptr_t)j->a;
   atomic_fetch_add(n, 1);
-  while (atomic_load(n) < j->limit) {}
+  for (int64_t end = now_us() + 5000000; atomic_load(n) < j->limit;) CHECK(now_us() < end); /* on one thread they never meet */
 }
 static void meet(fjob *j) {
   _Atomic int n = 0;
@@ -4918,6 +4959,7 @@ static void echoes(fjob *j) {
     if (kind == 3) pion_aio_batch_close(b);
     if (kind == 4) pion_aio_group_exit();
     if (this_thread() != at) atomic_fetch_add(&j->got, 1);
+    at_home();
     IS(this_tid(), tid);
     for (int k = 0; k < 12; k++) IS(__wrap_pion_tl_get(&keys[k], own_plain, 0), was[k]);
     if (n <= 0) { j->limit = n; return; }
@@ -5097,6 +5139,15 @@ static void test_cores_left_behind(int64_t io) {
   pion_aio_close(io, l);
 }
 #endif
+#ifdef __x86_64__
+static void test_cores_goes_along(int64_t io) {
+  int64_t before = pion_aio_test_moved();
+  pion_aio_test_move_all(1);
+  test_fiber_goes_along(io);
+  pion_aio_test_move_all(0);
+  CHECK(pion_aio_test_moved() - before > 100);
+}
+#endif
 /* Two that wait for each other all the time come to one thread, wherever they began: whoever wakes one takes it along. What
  * is theirs goes along here too, and one that has something of its thread's stays. */
 int64_t pion_aio_test_pulled(void);
@@ -5130,6 +5181,7 @@ static void takes_turns(fjob *j) {
     if (group) pion_aio_group_exit();
     if (stays) __wrap_pion_mutex_unlock(&own);
     if (this_thread() != at) j->got++;
+    at_home();
     IS(this_tid(), tid);
     if (j->m && i % 3 == 0) {
       __wrap_pion_mutex_lock(j->m);
@@ -5774,6 +5826,7 @@ static void test_cores_all(int64_t io) {
   RUN(test_cores_cancel_one(io));
   RUN(test_cores_shutdown());
   RUN(test_cores_close(io));
+  RUN(test_fiber_both_ways(io));
   RUN(test_cores_move(io));
   RUN(test_cores_move_out(io));
 #ifdef __linux__
@@ -5781,6 +5834,9 @@ static void test_cores_all(int64_t io) {
 #endif
 #ifndef _WIN32
   RUN(test_cores_quiet());
+#endif
+#ifdef __x86_64__
+  RUN(test_cores_goes_along(io));
 #endif
   RUN(test_cores_pull(io));
   if (g_cores > 2) RUN(test_cores_pull_canceled(io));
@@ -5836,9 +5892,6 @@ static void test_cores_all(int64_t io) {
   ALWAYS(test_chan_answers(io));
   RUN(test_cores_stacks(io));
 }
-#ifdef _WIN32
-__attribute__((unused)) /* one core there so far */
-#endif
 /* With a sanitizer what two cores do as four do runs with four alone: there are more threads that share it. */
 static void test_cores(int32_t cores) {
   g_cores = cores;
@@ -5854,7 +5907,9 @@ static void test_cores(int32_t cores) {
   IS(pion_aio_shutdown(io), 0);
   RUN(test_woken_no_stack());
   RUN(test_cores_no_stack());
-  IS(count_fds(), fds);
+  int still_open;
+  for (int i = 0; (still_open = count_fds()) > fds && i < 2000; i++) nap(1); /* as in `test_fiber_gives_back` */
+  IS(still_open, fds);
   IS(pion_aio_test_missed(), 0);
   g_cores = 1;
 }

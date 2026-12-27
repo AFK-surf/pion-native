@@ -46,6 +46,9 @@
 #include <sys/resource.h>
 #include "pion_aio_mac.h"
 #endif
+#ifndef OWN_ERRNO
+#define OWN_ERRNO errno
+#endif
 #include "pion_aio_sanitize.h"
 
 /* So many rounds, or so few with a sanitizer. The plain build has to meet a rare moment, so its rounds are many. A sanitizer tells of
@@ -87,6 +90,7 @@ static int g_ringless; /* `PION_AIO_FIBERS` has an epoll set here, since io_urin
 
 #ifdef _WIN32
 static void nap(int ms) { Sleep((DWORD)ms); }
+#define usleep(us) pion_aio_test_pause(us)
 #else
 static void nap(int ms) {
   struct timespec t = {ms / 1000, (ms % 1000) * 1000000L};
@@ -3627,6 +3631,13 @@ static void test_system_opens(int mode) {
   g_mode = mode;
   int64_t io = io_open(4), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
   test_direct(io, l);
+#ifdef _WIN32 /* mswsock.dll three more at the first `connect` that does not wait, which is how the tasks of `Fibers` connect */
+  struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((uint16_t)pion_aio_port(io, l)), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  int c = (int)socket(AF_INET, SOCK_STREAM, 0);
+  no_wait(c);
+  CHECK(!connect((SOCKET)c, (struct sockaddr *)&a, sizeof a) || would_block());
+  hang_up(c);
+#endif
   IS(pion_aio_shutdown(io), 0);
 }
 #else
@@ -4203,6 +4214,8 @@ int main(int argc, char **argv) {
 #ifdef FIBERS
   SECTION(PION_AIO_IOCP, "channels", test_chan_alone());
   SECTION(PION_AIO_IOCP, "fibers", ALWAYS(test_fibers()));
+  SECTION(PION_AIO_IOCP, "2 cores", ALWAYS(test_cores(2)));
+  SECTION(PION_AIO_IOCP, "4 cores", ALWAYS(test_cores(4)));
   SECTION(PION_AIO_FIBERS, "fibers", test_backend());
   SECTION(PION_AIO_FIBERS, "tasks", ALWAYS(test_tasks_all()));
 #endif

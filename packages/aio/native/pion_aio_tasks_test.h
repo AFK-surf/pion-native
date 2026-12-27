@@ -478,11 +478,7 @@ static void full_bell(void) {
   while (write(p[1], bytes, sizeof bytes) > 0) {}
   while (write(p[1], bytes, 1) > 0) {}
   IS(errno, EAGAIN);
-#ifdef __APPLE__
   OWN_ERRNO = EDOM;
-#else
-  errno = EDOM;
-#endif
   CHECK(!raise(SIGUSR1));
   IS(errno, EDOM);
   IS(pion_aio_test_bell(bell), p[1]);

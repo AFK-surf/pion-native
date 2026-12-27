@@ -3846,6 +3846,9 @@ test('the reserve for each fresh encode covers both its first pictures and a sus
   const plain = { encoder: { ...encoder, width: 1280, height: 720 }, encBitRate: 859_364, keyBytes: 3703, srcSpanBytes: 68_028 };
   assert.deepEqual(estimateEncodedSpanBytes({ ...plain, spanUs: 0 }), { bytes: 0, reserveBytes: 0 });
   assert.equal(estimateEncodedSpanBytes({ ...plain, spanUs: 6_000_000 }).bytes, 813_453, 'keep the old budget for a still scene');
+  // Without an index, a quarter of a second at a low bitrate may not cover one key picture.
+  const low = { encoder, spanUs: 200_000, encBitRate: 300_000 };
+  assert.deepEqual(estimateEncodedSpanBytes({ ...low, keyBytes: 0 }), estimateEncodedSpanBytes({ ...low, keyBytes: 16_384 }));
   // Even a sliver can need one picture.
   const sliver = (spanUs) => estimateEncodedSpanBytes({ ...plain, spanUs }).reserveBytes;
   assert.equal(sliver(1000), sliver(33_333));
@@ -4437,10 +4440,15 @@ test('planPatch respects the 60% dirty cap, reports encodedUs, and refuses rotat
         bytes: (_idx, a, b) => Math.round(((b - a) * 320_000) / S),
       }),
     };
-    const clipped = await planCopy(indexed, makeGiven({}, { parts: [{ startUs: S, endUs: 19 * S }] }));
+    const cut = { parts: [{ startUs: S, endUs: 19 * S }] };
+    const clipped = await planCopy(indexed, makeGiven({}, cut));
+    const hd = { width: 1920, height: 1080 };
+    const wide = makeGiven(hd, cut);
+    const fullHD = await planCopy(indexed, { ...wide, size: { ...wide.size, ...hd } });
+    assert.equal(fullHD.smartEncoder.width, hd.width);
     const titled = await planPatch(indexed, makeGiven({}, {}, [0, 19].map((t) =>
       completeOverlay({ fromUs: t * S, untilUs: (t + 1) * S, width: 0.4, height: 0.2 }, 0))));
-    for (const [plan, seconds] of [[clipped, 1], [titled, 2]]) {
+    for (const [plan, seconds] of [[clipped, 1], [fullHD, 1], [titled, 2]]) {
       assert.equal(plan.possible, true);
       assert.equal(plan.encodedUs, 2 * seconds * S);
       const { bytes, reserveBytes } = estimateEncodedSpanBytes({

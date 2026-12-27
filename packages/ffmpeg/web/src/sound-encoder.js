@@ -35,7 +35,8 @@ const FIRST_PACKET_TIMEOUT_MS = 4000;
 const STALL_TIMEOUT_MS = 4000;
 const FLUSH_TIMEOUT_MS = 6000;
 
-const calibrationCache = new Map();
+const calibrationCache = new Map(); // key -> Promise<entry | null>
+const settledCalibration = new Map(); // key -> entry | null (settled results only; never cancelled/in-flight)
 
 /** Creates a browser audio-encode failure tagged so export loops fall back to FFmpeg AAC. */
 export function soundEncodeError(cause) {
@@ -332,7 +333,12 @@ export function warmSoundEncoder({
     pending = calibrate({
       bitRate: snapped, sampleRate, channels, probeTimeoutMs, AudioEncoderCtor, AudioDecoderCtor, AudioDataCtor, EncodedAudioChunkCtor,
     });
-    if (useCache) calibrationCache.set(key, pending);
+    if (useCache) {
+      calibrationCache.set(key, pending);
+      pending.then((value) => {
+        if (calibrationCache.get(key) === pending) settledCalibration.set(key, value ?? null);
+      }, () => {});
+    }
   }
   if (!signal) return pending;
   if (signal.aborted) return Promise.reject(signal.reason);
@@ -355,6 +361,37 @@ export function warmSoundEncoder({
 /** Clears the per-worker calibration cache (for tests). */
 export function resetSoundEncoderCache() {
   calibrationCache.clear();
+  settledCalibration.clear();
+}
+
+/** Seeds the per-worker calibration cache (including confirmed unavailable `null` results) across exporter restarts. */
+export function seedSoundCalibration(entries) {
+  if (!entries || typeof entries !== 'object') return;
+  for (const [key, value] of Object.entries(entries)) {
+    if (calibrationCache.has(key)) continue;
+    if (value === null) {
+      settledCalibration.set(key, null);
+      calibrationCache.set(key, Promise.resolve(null));
+    } else if (value && typeof value === 'object') {
+      const normalized = {
+        ...value,
+        asc: value.asc instanceof Uint8Array ? value.asc : new Uint8Array(value.asc),
+      };
+      settledCalibration.set(key, normalized);
+      calibrationCache.set(key, Promise.resolve(normalized));
+    }
+  }
+}
+
+/** Returns settled calibration entries (both calibrated configs and confirmed unavailable `null` entries) for cloning back. */
+export async function readSoundCalibration() {
+  const out = {};
+  for (const [key, value] of settledCalibration) {
+    out[key] = value === null
+      ? null
+      : { ...value, asc: value.asc instanceof Uint8Array ? value.asc : new Uint8Array(value.asc) };
+  }
+  return Object.keys(out).length > 0 ? out : null;
 }
 
 /**

@@ -148,13 +148,21 @@ const kindOf = (stream) => `${stream.codec} ${stream.hdr ? 'HDR' : matrixOf(stre
  */
 export function cardFor(stream, { draw } = {}) {
   if ((!stream.wide && SPACES[stream.primaries ?? 2] === undefined) || typeof OffscreenCanvas === 'undefined' || losses > 1 || misnamed.has(kindOf(stream))) return null;
-  if (shared?.gl.isContextLost()) shared = null;
+  if (shared?.released || shared?.gl.isContextLost()) shared = null;
   try {
     shared ??= new Card(draw === 'card');
   } catch {
     return null;
   }
   return Math.max(stream.width, stream.height) <= shared.largest ? shared : null;
+}
+
+/** Whether this worker currently holds a live shared WebGL 2 context. */
+export const hasSharedCard = () => Boolean(shared && !shared.released && !shared.gl.isContextLost());
+
+/** Releases the worker's shared WebGL 2 context while idle, without counting as a context loss. */
+export function releaseSharedCard() {
+  shared?.release();
 }
 
 class Card {
@@ -244,6 +252,7 @@ class Card {
 
   looking = null;
   asked = []; // a fence behind each picture that the card may not have drawn yet
+  released = false;
 
   /** Notes that a picture was asked for. */
   ask() {
@@ -255,7 +264,7 @@ class Card {
   /** Whether the card has so much to do that nothing more is to be asked for. The answer changes only between two tasks. */
   get isBusy() {
     const { gl, asked } = this;
-    while (asked.length > 0 && (gl.isContextLost() || gl.getSyncParameter(asked[0], gl.SYNC_STATUS) === gl.SIGNALED)) gl.deleteSync(asked.shift());
+    while (asked.length > 0 && (this.released || gl.isContextLost() || gl.getSyncParameter(asked[0], gl.SYNC_STATUS) === gl.SIGNALED)) gl.deleteSync(asked.shift());
     return asked.length >= MOST_ASKED;
   }
 
@@ -270,8 +279,23 @@ class Card {
     }));
   }
 
+  /**
+   * Intentionally releases the WebGL 2 context and backing canvas while idle so the GPU process frees driver
+   * allocations without counting as a hardware context loss (`losses` stays unchanged).
+   */
+  release() {
+    if (this.released) return;
+    this.released = true;
+    const { gl, asked } = this;
+    while (asked.length > 0) gl.deleteSync(asked.shift());
+    this.canvas.width = this.canvas.height = 0;
+    if (shared === this) shared = null;
+    if (!gl.isContextLost()) gl.getExtension('WEBGL_lose_context')?.loseContext();
+  }
+
   /** Throws when the card has gone: what was drawn since may be black. */
   check() {
+    if (this.released) throw cardError('the graphics card was released');
     if (!this.gl.isContextLost()) return;
     if (shared === this) {
       shared = null;
@@ -479,11 +503,25 @@ export class Painter {
     this.tableKey = key;
   }
 
+  /** Zeroes and drops the HDR staging canvas while keeping the uploaded WebGL texture for slider tweaks. */
+  releaseLight() {
+    if (this.light?.canvas) this.light.canvas.width = this.light.canvas.height = 0;
+    this.light = null;
+  }
+
+  /** Releases GPU textures and staging canvases while idle; recreated lazily on the next `load`. */
+  rest() {
+    if (!this.card.released && !this.card.gl.isContextLost()) {
+      this.card.gl.deleteTexture(this.tableTexture);
+      this.card.gl.deleteTexture(this.texture);
+      for (const { texture } of this.small?.steps ?? []) this.card.gl.deleteTexture(texture);
+      this.hider?.close();
+    }
+    this.releaseLight();
+    this.tableTexture = this.tableKey = this.texture = this.picture = this.small = this.hider = null;
+  }
+
   close() {
-    this.card.gl.deleteTexture(this.tableTexture);
-    this.card.gl.deleteTexture(this.texture);
-    for (const { texture } of this.small?.steps ?? []) this.card.gl.deleteTexture(texture);
-    this.hider?.close();
-    this.tableTexture = this.tableKey = this.texture = this.picture = this.light = this.small = this.hider = null;
+    this.rest();
   }
 }

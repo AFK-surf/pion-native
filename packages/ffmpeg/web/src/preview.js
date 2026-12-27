@@ -5,7 +5,7 @@ import { cardFor, Painter } from './card.js';
 import { STEP } from './ffmpeg.js';
 import { browserError, Decoder } from './codecs.js';
 import { colourFilter, coversAt, coversOf, fadedTo, fading, fitInside, jobCovers, outputRate, shapeFilters, uprightSize, videoFilters, viewsOf } from './edit.js';
-import { Bell, breathe, inputsOf, packed, pictureOf, push } from './transcode.js';
+import { Bell, breathe, clearScratch, inputsOf, packed, pictureOf, push } from './transcode.js';
 
 const REST_MS = 1000; // after the last picture somebody has stopped looking for one, and the browser's decoder is let go
 const CONTINUE_MAX_US = 1_000_000; // forward scrub within this window continues decoding instead of restarting from the keyframe
@@ -41,7 +41,7 @@ export class Preview {
     const withoutBrowser = () => this.start(ff, source, joined, { ...prefer, decode: 'ffmpeg' });
     const card = decoder === null || prefer.draw === 'ffmpeg' ? null : cardFor(stream, prefer);
     const painter = card && new Painter(card);
-    return Object.assign(this, { ff, job, stream, like, info, blob: source.blob, decoder, painter, dec: null, openColours, withoutBrowser });
+    return Object.assign(this, { ff, job, stream, like, info, blob: source.blob, decoder, painter, prefer, dec: null, openColours, withoutBrowser });
   }
 
   /** One picture, as an ImageBitmap: `edit` is complete, `size` that of the picture, and `shown` as `shownAt` gives it. */
@@ -79,10 +79,18 @@ export class Preview {
     this.dec?.close();
     this.reader?.close();
     this.dec = this.reader = null;
+    clearScratch(this.scratch);
     this.scratch = {};
-    if (this.painter) this.painter.light = null; // the canvas for HDR
+    if (this.painter) this.painter.releaseLight(); // the canvas for HDR
     this.isResting = true;
     this.onRest();
+  }
+
+  /** Releases GPU textures held by `painter` during deep idle or before playback/export; re-decoded on next use. */
+  releaseGpu() {
+    if (this.asked > 0 || this.job === null || !this.painter) return;
+    this.painter.rest();
+    this.kept = null;
   }
 
   /** From when until when the picture is on screen in the file that is there `atUs`, see `Reader.stayAt`. */
@@ -95,7 +103,13 @@ export class Preview {
     const { edit: all, size, shown: { number, part, us }, near = false, signal } = what;
     const { ff, job, stream, like } = this;
     const view = viewsOf(all, size)(number);
-    const painter = this.painter;
+    let painter = this.painter;
+    if (painter?.card.released) {
+      const card = cardFor(this.stream, this.prefer);
+      painter = this.painter = card && new Painter(card);
+      this.kept = null;
+      this.resetCursor();
+    }
     if (!painter) this.resetCursor();
     if (painter) {
       const draw = async () => {
@@ -122,6 +136,7 @@ export class Preview {
         return this.make(what);
       }
       signal?.throwIfAborted();
+      if (what.compact) painter.releaseLight();
       this.kept = { us };
       return draw();
     }
@@ -400,7 +415,8 @@ export class Preview {
     this.colours?.close();
     this.reader?.close();
     this.painter?.close();
-    this.job = this.colours = this.reader = this.kept = this.painter = null;
+    clearScratch(this.scratch);
+    this.dec = this.job = this.colours = this.reader = this.kept = this.painter = null;
     this.scratch = {};
   }
 }

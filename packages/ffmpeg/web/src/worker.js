@@ -1,7 +1,7 @@
 // Runs FFmpeg away from the page. Messages in: { id, op, ... }; out: { id, result } or { id, error },
 // and { id, progress } on the way. One worker answers what the page shows, one plays and one exports.
 
-import { cardFor } from './card.js';
+import { cardFor, hasSharedCard, releaseSharedCard } from './card.js';
 import { isWholeFile, planCopy } from './copy.js';
 import { streamDenoise } from './denoise.js';
 import { patchExport, planPatch } from './patch.js';
@@ -10,13 +10,13 @@ import { loadFfmpeg } from './load.js';
 import { LOUDNESS_RATE, LoudnessMeter } from './loudness.js';
 import { openOutput } from './files.js';
 import { besideAt, besideEdit, canvasOf, complete, editedSize, fadedTo, fitInside, joinOf, outputRate, overAt, shownAt } from './edit.js';
-import { decoderFor, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder } from './codecs.js';
+import { decoderFor, nextEncoder, readEncoderMemory, rememberBrokenEncoder, rememberGoodEncoder, seedEncoderMemory } from './codecs.js';
 import { makeGif } from './gif.js';
 import { canvasSpace, Joiner } from './join.js';
 import { play } from './play.js';
 import { Preview } from './preview.js';
 import { samplesOf } from './samples.js';
-import { warmSoundEncoder } from './sound-encoder.js';
+import { readSoundCalibration, seedSoundCalibration, warmSoundEncoder } from './sound-encoder.js';
 import { breathe, copyPictures, inputsOf, madeBy, outsideEncoder, transcode } from './transcode.js';
 import { isCutShort, isIndexCutOff } from './whole.js';
 
@@ -33,6 +33,47 @@ const laid = new Map(); // media, joined ones too -> `Laid`, while the last sing
 const firsts = new Map(); // media -> a promise of when its first picture begins, once something of it is covered
 const running = new Map(); // id -> { abort, medias }
 const playheads = new Map(); // playback -> { us, moving, bell }
+const GPU_IDLE_MS = 4000; // extra idle wait after REST_MS (1 s) before releasing the WebGL 2 context
+const PLAY_GPU_IDLE_MS = 1000; // after playback stops, release player's WebGL 2 context once idle
+let openingPreviews = 0;
+const livePreviews = new Set();
+let cardReleaseTimer = null;
+let compactMode = false;
+
+function cancelCardRelease() {
+  if (cardReleaseTimer !== null) {
+    clearTimeout(cardReleaseTimer);
+    cardReleaseTimer = null;
+  }
+}
+
+function allPreviewsResting() {
+  if (openingPreviews > 0 || running.size > 0 || playheads.size > 0) return false;
+  for (const p of livePreviews) {
+    if (!p.isResting || p.asked > 0) return false;
+  }
+  return true;
+}
+
+function releaseIdleGpu({ clearLaid = false } = {}) {
+  if (!allPreviewsResting()) return false;
+  cancelCardRelease();
+  if (clearLaid) {
+    for (const media of [...laid.keys()]) layOn({ media }, null);
+  }
+  for (const p of livePreviews) p.releaseGpu();
+  releaseSharedCard();
+  return true;
+}
+
+function scheduleCardRelease(ms) {
+  cancelCardRelease();
+  if (!compactMode || !allPreviewsResting() || !hasSharedCard()) return;
+  cardReleaseTimer = setTimeout(() => {
+    cardReleaseTimer = null;
+    releaseIdleGpu({ clearLaid: true });
+  }, ms);
+}
 
 /** FFmpeg; another one when it could not be loaded or has crashed. */
 async function ffmpeg() {
@@ -195,7 +236,10 @@ async function allOf(pictures) {
   throw failed.reason;
 }
 
-const letGo = (opening) => opening?.then((p) => p.close(), () => {});
+const letGo = (opening) => opening?.then((p) => {
+  livePreviews.delete(p);
+  return p.close();
+}, () => {});
 
 /** Notes that a file is in use by those joined as `reel`, and lets go of the one that was not for longest. */
 function noteJoined(media, use, reel) {
@@ -248,6 +292,7 @@ class Laid {
       this[which]?.bitmap.close();
       this[which] = null;
     }
+    this.joiner?.close();
     this.joiner = null;
   }
 }
@@ -372,14 +417,24 @@ function single(file, { use, edit, size, shown, near, signal }) {
       }
       letGo(opening);
     };
-    const opening = (m[use] ??= ffmpeg().then(async (ff) => {
+    cancelCardRelease();
+    const opening = (m[use] ??= (openingPreviews++, ffmpeg().then(async (ff) => {
       const preview = await Preview.open(ff, source, { joined, prefer: file.prefer });
+      livePreviews.add(preview);
       // Once nobody looks at a transition all that was for it goes, and so does what lies on a picture once none is shown
       // with it: until then somebody may make it smaller or larger, for which its picture is there.
-      return Object.assign(preview, { onRest: isBeside ? letGoOf : isOver ? () => closeResting({ media, use }) : () => closeAlone(media) });
-    }));
+      const ownRest = isBeside ? letGoOf : isOver ? () => closeResting({ media, use }) : () => closeAlone(media);
+      return Object.assign(preview, {
+        onRest: () => {
+          ownRest();
+          scheduleCardRelease(GPU_IDLE_MS);
+        },
+      });
+    }).finally(() => {
+      openingPreviews--;
+    })));
     try {
-      return await (await opening).picture({ edit, size, shown, near, signal });
+      return await (await opening).picture({ edit, size, shown, near, signal, compact: compactMode });
     } catch (error) {
       if (error === signal.reason) throw error;
       error.number ??= source.number;
@@ -439,20 +494,53 @@ const ops = {
       if (of) of[use] = undefined;
       await letGo(opening);
     }
-    for (const p of Object.values(m ?? {})) await (await p?.catch(() => null))?.close();
+    for (const p of Object.values(m ?? {})) {
+      const preview = await p?.catch(() => null);
+      if (preview) {
+        livePreviews.delete(preview);
+        await preview.close();
+      }
+    }
   },
 
   async frame({ file, ...what }) {
+    if (compactMode && !file.files) {
+      for (const [media, m] of open) {
+        if (media === file.media) continue;
+        const opening = m.frames;
+        if (!opening) continue;
+        const other = await opening.catch(() => null);
+        if (other && other.asked === 0 && !other.isResting && m.frames === opening) {
+          other.rest();
+          other.releaseGpu();
+        }
+      }
+    }
     const bitmap = await picture(file, 'frames', what);
     if (bitmap === null) throw new FfmpegError(NO_PICTURE, 'no picture could be decoded');
     return bitmap;
   },
 
   async thumbnails({ file, times, edit, maxWidth, maxHeight, signal, tell }) {
-    for (const [index, atUs] of times.entries()) {
-      signal.throwIfAborted();
-      const bitmap = await picture(file, 'thumbs', { atUs, edit, maxWidth, maxHeight, near: true, signal });
-      tell({ index, atUs, bitmap }, bitmap ? [bitmap] : []);
+    try {
+      for (const [index, atUs] of times.entries()) {
+        signal.throwIfAborted();
+        const bitmap = await picture(file, 'thumbs', { atUs, edit, maxWidth, maxHeight, near: true, signal });
+        tell({ index, atUs, bitmap }, bitmap ? [bitmap] : []);
+      }
+    } finally {
+      for (const { media } of sourcesOf(file)) {
+        const m = open.get(media);
+        for (const use of ['thumbs', 'thumbs joined']) {
+          const opening = m?.[use];
+          if (!opening) continue;
+          const p = await opening.catch(() => null);
+          if (p && p.asked === 0 && m[use] === opening) {
+            p.rest();
+            p.releaseGpu();
+          }
+        }
+      }
     }
   },
 
@@ -518,7 +606,8 @@ const ops = {
     return outliving(async () => samplesOf(await ffmpeg(), { blob, cutShort }, { startUs, endUs, signal, breathe }));
   },
 
-  async plan({ file, edit, size, format, sound = true, sounds = [], overlays = [], copy: wanted, probeCache = null, signal }) {
+  async plan({ file, edit, size, format, sound = true, sounds = [], overlays = [], copy: wanted, probeCache = null, encoderMemory = null, signal }) {
+    seedEncoderMemory(encoderMemory);
     const { inputs } = await inputsFor(file, edit);
     const hasOutSound = format !== 'gif' && (sounds.length > 0 || (sound && sourcesOf(file).some((s) => s.info.audio !== null)));
     const all = await completed(file, edit);
@@ -534,16 +623,16 @@ const ops = {
         return finalPlan;
       });
     const { runs, inputs: copyInputs, smartDecoders, smartEncoder, smartBridgeDecode, cleanWindows, dirtySpans, patchColorSpace, ...copy } = raw;
-    return { ...madeBy(inputs, format === 'gif' ? null : await outsideEncoder(size, file.prefer)), copy, _probeCache: outCache };
+    return { ...madeBy(inputs, format === 'gif' ? null : await outsideEncoder(size, file.prefer)), copy, _probeCache: outCache, _encoderMemory: readEncoderMemory() };
   },
 
-  async play({ playback, file, prefer, edit, ...what }) {
+  async play({ playback, file, prefer, edit, compact = compactMode, ...what }) {
     const playhead = { us: 0, moving: false };
     playheads.set(playback, playhead);
     try {
       const all = await completed(file, edit);
       const inputs = await inputsOf(sourcesOf(file), all, prefer);
-      await naming(inputs, async () => play(await ffmpeg(), { ...what, ...inputs, prefer, edit: all, playhead }));
+      await naming(inputs, async () => play(await ffmpeg(), { ...what, ...inputs, prefer, edit: all, playhead, compact }));
     } finally {
       playheads.delete(playback);
     }
@@ -558,9 +647,11 @@ const ops = {
   },
 };
 
-async function exported({ file, edit: given, size, format, copy, sound, sounds = [], overlays = [], handle, name, sink, probeCache = null, signal, tell }) {
+async function exported({ file, edit: given, size, format, copy, sound, sounds = [], overlays = [], handle, name, sink, compact = false, probeCache = null, soundCalibration = null, encoderMemory = null, signal, tell }) {
   const ff = await ffmpeg();
   seedProbeCache(ff, probeCache);
+  seedSoundCalibration(soundCalibration);
+  seedEncoderMemory(encoderMemory);
   const started = performance.now();
   const edit = await completed(file, given);
   let fellBack = null;
@@ -605,7 +696,7 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
             onProgress: (progress) => tell({ progress, bytes: output.size, decodedBy: null, encodedBy: null }),
           });
         const made = await output.close();
-        return { ...done, copied: true, patch: Boolean(copyPlan.patch), because: null, encodedUs: copyPlan.encodedUs, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file: made, fellBack, _probeCache: readProbeCache(ff) };
+        return { ...done, copied: true, patch: Boolean(copyPlan.patch), because: null, encodedUs: copyPlan.encodedUs, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file: made, fellBack, _probeCache: readProbeCache(ff), _soundCalibration: await readSoundCalibration(), _encoderMemory: readEncoderMemory() };
       } catch (error) {
         await output.abort();
         signal.throwIfAborted();
@@ -632,12 +723,12 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
     const output = await openOutput(handle, name, sink, format);
     try {
       const done = await naming(how, () => (isGif ? makeGif : transcode)(ff, {
-        ...how, output, edit, size, sound, sounds, soundEncoder: useSoundEnc, overlays, encoder, signal,
+        ...how, output, edit, size, sound, sounds, soundEncoder: useSoundEnc, overlays, encoder, compact, signal,
         onProgress: (progress) => tell({ progress, bytes: output.size, ...madeBy(inputs, encoder) }),
       }));
       const made = await output.close();
       if (firstBroken !== null && encoder !== null) rememberGoodEncoder(firstBroken, encoder);
-      return { ...done, copied: false, patch: false, because: copyReason ?? (fellBack ? 'fallback' : null), encodedUs: done.lengthUs, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file: made, fellBack, _probeCache: readProbeCache(ff) };
+      return { ...done, copied: false, patch: false, because: copyReason ?? (fellBack ? 'fallback' : null), encodedUs: done.lengthUs, ms: performance.now() - started, bytes: output.size, storedIn: output.kind, file: made, fellBack, _probeCache: readProbeCache(ff), _soundCalibration: await readSoundCalibration(), _encoderMemory: readEncoderMemory() };
     } catch (error) {
       await output.abort();
       signal.throwIfAborted();
@@ -722,6 +813,7 @@ function reason(error) {
 }
 
 onmessage = async ({ data: { id, op, ...message } }) => {
+  if (message.compact !== undefined) compactMode = Boolean(message.compact);
   if (op === 'cancel') {
     running.get(message.target)?.abort.abort(new DOMException('Cancelled.', 'AbortError'));
     return;
@@ -734,9 +826,12 @@ onmessage = async ({ data: { id, op, ...message } }) => {
   }
   if (op === 'rest') {
     for (const media of [...laid.keys()]) layOn({ media }, null);
-    for (const m of open.values()) for (const opening of Object.values(m)) opening?.then((p) => p.rest(), () => {});
+    for (const p of livePreviews) p.rest();
+    for (const m of open.values()) for (const opening of Object.values(m)) opening?.then((p) => { if (!p.isResting) p.rest(); }, () => {});
+    if (!message.keepGpu) releaseIdleGpu({ clearLaid: true });
     return;
   }
+  if (op === 'frame' || op === 'play' || (op === 'thumbnails' && (message.times?.length ?? 0) > 0)) cancelCardRelease();
   const abort = new AbortController();
   if (op !== 'close') running.set(id, { abort, medias: message.file ? [message.file, ...takenBy(message)].map((one) => one.media) : [message.media] });
   try {
@@ -749,8 +844,16 @@ onmessage = async ({ data: { id, op, ...message } }) => {
     postMessage({ id, result }, move);
   } catch (error) {
     const { number: file, atUs = null } = error; // `file`: of joined ones, the one that it is about
-    postMessage({ id, error: { reason: reason(error), code: error.code, outside: error.outside, file, atUs, sound: error.sound, message: `${file === undefined ? '' : `file ${file}: `}${error.message}${atUs === null ? '' : `, ${(atUs / 1e6).toFixed(1)} s into it`}${error.cause ? ` (${error.cause.message})` : ''}` } });
+    const cache = op === 'export' || op === 'plan' ? {
+      probeCache: readProbeCache(await loading?.catch(() => null)),
+      soundCalibration: await readSoundCalibration(),
+      encoderMemory: readEncoderMemory(),
+    } : undefined;
+    postMessage({ id, error: { reason: reason(error), code: error.code, outside: error.outside, file, atUs, sound: error.sound, message: `${file === undefined ? '' : `file ${file}: `}${error.message}${atUs === null ? '' : `, ${(atUs / 1e6).toFixed(1)} s into it`}${error.cause ? ` (${error.cause.message})` : ''}` }, cache });
   } finally {
     running.delete(id);
+    if (op === 'play' && playheads.size === 0) scheduleCardRelease(PLAY_GPU_IDLE_MS);
+    else if (op === 'close' && livePreviews.size === 0 && openingPreviews === 0) releaseIdleGpu({ clearLaid: true });
+    else if (allPreviewsResting() && cardReleaseTimer === null && (livePreviews.size > 0 || hasSharedCard())) scheduleCardRelease(GPU_IDLE_MS);
   }
 };

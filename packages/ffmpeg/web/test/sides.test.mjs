@@ -655,6 +655,7 @@ test('what a transition, a picture in the picture or a zoom needed is closed beh
       out[by] = {};
       for (const [what, edit, times] of [['plain', plain, 1], ['joint', film, 1], ['again', film, 3], ['over', { ...film, over }, 1], ['overAgain', { ...film, over }, 3], ['near', near, 1], ['nearAgain', near, 3]]) {
         const engine = new Engine({ prefer: by === 'ffmpeg' ? { decode: 'ffmpeg', encode: 'ffmpeg' } : { encode: 'ffmpeg', draw: 'ffmpeg' } });
+        engine.exporter.start();
         const medias = await Promise.all(names.map(async (name) => engine.open(await bytes(name))));
         const reel = engine.join({ 1: medias[0], 2: medias[1] });
         for (let i = 0; i < times; i++) {

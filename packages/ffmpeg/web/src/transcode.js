@@ -4,7 +4,7 @@
 import { COPY, CUT_SHORT, FfmpegError, FRAME_COUNT, NO_MEMORY, NO_PICTURE, NO_SOUND, STEP } from './ffmpeg.js';
 import { bridgeRangeMatches, browserError, colorSpaceOf, isMadeRgb, normalizeBridgeChunk, RGB, videoSpsInfo, Decoder, decoderFor, encoderFor, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder, simplerEncoder } from './codecs.js';
 import { STALL_QUEUE, STALL_TICK_MS, StallWatch } from './stall.js';
-import { AUDIO_BIT_RATE, audioFilters, framesUntil, jobCovers, jobParts, jobViews, layered, lengthUs, mpeg4Rate, OTHER_PRIMARIES, outputRate, overlayLayout, SOUND_RATE, videoBitRate, videoFilters } from './edit.js';
+import { AUDIO_BIT_RATE, audioFilters, framesUntil, jobCovers, jobParts, jobViews, layered, lengthUs, mpeg4Rate, OTHER_PRIMARIES, outputRate, overlayLayout, SOUND_RATE, surfaceReadSize, videoBitRate, videoFilters } from './edit.js';
 import { AHEAD_US } from './pace.js';
 import { framesOf } from './timeline.js';
 import { mixFor, openDenoisedSound, pullOwnSound } from './mix.js';
@@ -61,36 +61,482 @@ export class Bell {
   }
 }
 
-/** Reads a format-less hardware surface (e.g. 10-bit HLG CVPixelBuffer) via GPU 2D canvas instead of slow CPU copyTo. */
-function readViaCanvas(ff, [plane], picture, scratch) {
-  if (!scratch || typeof OffscreenCanvas !== 'function') return false;
-  const { width, height } = picture.visibleRect;
+const READ_STRIP_ROWS = 256;
+
+/** Zeroes and releases a GPU 2D/WebGL scratch object so its backing textures and context are freed immediately. */
+export function clearScratch(scratch) {
+  if (!scratch) return;
+  if (scratch.gl) {
+    const { gl } = scratch;
+    if (!gl.isContextLost()) {
+      if (scratch.glFbo) gl.deleteFramebuffer(scratch.glFbo);
+      if (scratch.glMidTex) gl.deleteTexture(scratch.glMidTex);
+      if (scratch.glTex) gl.deleteTexture(scratch.glTex);
+      if (scratch.glProg) gl.deleteProgram(scratch.glProg);
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
+    }
+  }
+  if (scratch.glCanvas) scratch.glCanvas.width = scratch.glCanvas.height = 0;
+  if (scratch.canvas) scratch.canvas.width = scratch.canvas.height = 0;
+  scratch.ctx = null;
+  scratch.canvas = null;
+  scratch.gl = null;
+  scratch.glCanvas = null;
+  scratch.glTex = null;
+  scratch.glTexW = 0;
+  scratch.glTexH = 0;
+  scratch.glMidTex = null;
+  scratch.glMidW = 0;
+  scratch.glMidH = 0;
+  scratch.glFbo = null;
+  scratch.glProg = null;
+  scratch.glLoc = null;
+  scratch.glLimits = null;
+  scratch.readBuf = null;
+  scratch.hBuf = null;
+  scratch.xPlan = null;
+}
+
+const SCALE_VERT = `#version 300 es
+void main() {
+  const vec2 p[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+  gl_Position = vec4(p[gl_VertexID], 0.0, 1.0);
+}`;
+
+// 1D separable bicubic pass (B=0, C=0.6, identical to FFmpeg swscale bicubic and shaders.js BICUBIC).
+// Supports both full-frame and sub-strip scaling via uTotalDim / uOutOffset / uSrcOffset / uStripRows.
+const SCALE_FRAG = `#version 300 es
+precision highp float;
+precision highp int;
+uniform sampler2D uTex;
+uniform vec2 uTotalDim; // (totalSrcDim, totalOutDim) along the active axis
+uniform int uVertical;
+uniform int uOutOffset;
+uniform int uSrcOffset;
+uniform int uStripRows;
+out vec4 outColor;
+float bicubic(float x) {
+  x = abs(x);
+  if (x < 1.0) return 1.0 + x * x * (1.4 * x - 2.4);
+  return x < 2.0 ? 2.4 + x * (-4.8 + x * (3.0 - 0.6 * x)) : 0.0;
+}
+void main() {
+  float srcDim = uTotalDim.x;
+  float outDim = uTotalDim.y;
+  float coord = (uVertical == 0 ? gl_FragCoord.x : gl_FragCoord.y) + float(uOutOffset);
+  int fixedCoord = int(floor(uVertical == 0 ? gl_FragCoord.y : gl_FragCoord.x));
+  float scale = max(1.0, srcDim / outDim);
+  float centre = (coord / outDim) * srcDim - 0.5;
+  float reach = scale * 2.0;
+  int first = int(floor(centre - reach)) + 1;
+  int last = int(ceil(centre + reach)) - 1;
+  int maxGlobal = int(srcDim) - 1;
+  int maxLocal = (uVertical == 0 ? int(srcDim) : uStripRows) - 1;
+  vec3 sum = vec3(0.0);
+  float all = 0.0;
+  for (int i = first; i <= last; i++) {
+    float w = bicubic((float(i) - centre) / scale);
+    if (w == 0.0) continue;
+    int clamped = clamp(clamp(i, 0, maxGlobal) - uSrcOffset, 0, maxLocal);
+    ivec2 tc = uVertical == 0 ? ivec2(clamped, fixedCoord) : ivec2(fixedCoord, clamped);
+    sum += w * texelFetch(uTex, tc, 0).rgb;
+    all += w;
+  }
+  outColor = vec4(clamp(sum / all, 0.0, 1.0), 1.0);
+}`;
+
+function ensureScaleGl(scratch, canvasW, canvasH) {
+  if (scratch.glFailed) return false;
+  if (scratch.gl && !scratch.gl.isContextLost()) return true;
+  if (scratch.glCanvas) scratch.glCanvas.width = scratch.glCanvas.height = 0;
+  scratch.glCanvas = new OffscreenCanvas(Math.min(canvasW, 256), Math.min(canvasH, 256));
+  const gl = scratch.glCanvas.getContext('webgl2', { antialias: false, depth: false, stencil: false, alpha: true, preserveDrawingBuffer: false });
+  if (!gl) {
+    scratch.glFailed = true;
+    return false;
+  }
+  const compile = (type, src) => {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, src);
+    gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+      gl.deleteShader(sh);
+      return null;
+    }
+    return sh;
+  };
+  const vs = compile(gl.VERTEX_SHADER, SCALE_VERT);
+  const fs = compile(gl.FRAGMENT_SHADER, SCALE_FRAG);
+  const prog = vs && fs ? gl.createProgram() : null;
+  if (!prog) {
+    if (vs) gl.deleteShader(vs);
+    if (fs) gl.deleteShader(fs);
+    scratch.glFailed = true;
+    return false;
+  }
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.linkProgram(prog);
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+    gl.deleteProgram(prog);
+    scratch.glFailed = true;
+    return false;
+  }
+  const mkTex = () => {
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return t;
+  };
+  const tex = mkTex();
+  const midTex = mkTex();
+  const fbo = gl.createFramebuffer();
+  const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096;
+  const maxVp = gl.getParameter(gl.MAX_VIEWPORT_DIMS) || [maxTex, maxTex];
+  const maxRb = gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) || maxTex;
+  gl.pixelStorei(gl.PACK_ALIGNMENT, 1);
+  gl.useProgram(prog);
+  gl.uniform1i(gl.getUniformLocation(prog, 'uTex'), 0);
+  scratch.gl = gl;
+  scratch.glProg = prog;
+  scratch.glTex = tex;
+  scratch.glTexW = 0;
+  scratch.glTexH = 0;
+  scratch.glMidTex = midTex;
+  scratch.glMidW = 0;
+  scratch.glMidH = 0;
+  scratch.glFbo = fbo;
+  scratch.glLimits = { maxTex, maxVpW: maxVp[0] || maxTex, maxVpH: maxVp[1] || maxTex, maxRb };
+  scratch.glLoc = {
+    uTotalDim: gl.getUniformLocation(prog, 'uTotalDim'),
+    uVertical: gl.getUniformLocation(prog, 'uVertical'),
+    uOutOffset: gl.getUniformLocation(prog, 'uOutOffset'),
+    uSrcOffset: gl.getUniformLocation(prog, 'uSrcOffset'),
+    uStripRows: gl.getUniformLocation(prog, 'uStripRows'),
+  };
+  return !gl.isContextLost();
+}
+
+/**
+ * Downscales one strip (`srcW x texH`, valid rows `sRows` covering source `[sy0, sy0 + sRows)`) of the tone-mapped
+ * sRGB `scratch.canvas` to output rows `[oy0, oy1)` of `dstW x dstH` on the GPU using 2-pass separable `BICUBIC`
+ * (`B=0, C=0.6`, matching FFmpeg `swscale`), checking device limits and `gl.getError()` before committing any cache
+ * dimensions or reporting success.
+ */
+function downscaleStripViaWebGL(ff, plane, scratch, srcW, srcH, sy0, sRows, texH, dstW, dstH, oy0, oy1, canvasH) {
+  if (!ensureScaleGl(scratch, dstW, canvasH)) return false;
   try {
-    if (!scratch.ctx || scratch.ctx.isContextLost?.() || scratch.canvas.width !== width || scratch.canvas.height !== height) {
-      scratch.canvas = new OffscreenCanvas(width, height);
+    const { gl, glCanvas, glProg, glTex, glMidTex, glFbo, glLoc, glLimits } = scratch;
+    const { maxTex, maxVpW, maxVpH, maxRb } = glLimits;
+    const outRows = oy1 - oy0;
+    if (
+      srcW > maxTex || texH > maxTex || dstW > maxTex || canvasH > maxTex
+      || dstW > maxRb || canvasH > maxRb
+      || dstW > maxVpW || texH > maxVpH || canvasH > maxVpH
+    ) {
+      return false;
+    }
+    while (gl.getError() !== gl.NO_ERROR) {}
+    if (glCanvas.width !== dstW || glCanvas.height !== canvasH) {
+      glCanvas.width = dstW;
+      glCanvas.height = canvasH;
+    }
+    if (gl.drawingBufferWidth !== dstW || gl.drawingBufferHeight !== canvasH) return false;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, glTex);
+    if (scratch.glTexW === srcW && scratch.glTexH === texH) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, scratch.canvas);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, scratch.canvas);
+    }
+    if (gl.getError() !== gl.NO_ERROR || gl.isContextLost()) {
+      scratch.glTexW = scratch.glTexH = 0;
+      return false;
+    }
+    scratch.glTexW = srcW;
+    scratch.glTexH = texH;
+    if (scratch.glMidW !== dstW || scratch.glMidH !== texH) {
+      gl.bindTexture(gl.TEXTURE_2D, glMidTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, dstW, texH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, glFbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, glMidTex, 0);
+      const ok = gl.getError() === gl.NO_ERROR && gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      if (!ok || gl.isContextLost()) {
+        scratch.glMidW = scratch.glMidH = 0;
+        return false;
+      }
+      scratch.glMidW = dstW;
+      scratch.glMidH = texH;
+    }
+    gl.useProgram(glProg);
+    // Pass 1: horizontal bicubic (srcW x sRows -> dstW x sRows).
+    gl.bindFramebuffer(gl.FRAMEBUFFER, glFbo);
+    gl.viewport(0, 0, dstW, sRows);
+    gl.bindTexture(gl.TEXTURE_2D, glTex);
+    gl.uniform2f(glLoc.uTotalDim, srcW, dstW);
+    gl.uniform1i(glLoc.uVertical, 0);
+    gl.uniform1i(glLoc.uOutOffset, 0);
+    gl.uniform1i(glLoc.uSrcOffset, 0);
+    gl.uniform1i(glLoc.uStripRows, sRows);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    // Pass 2: vertical bicubic (dstW x sRows -> dstW x outRows).
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, dstW, outRows);
+    gl.bindTexture(gl.TEXTURE_2D, glMidTex);
+    gl.uniform2f(glLoc.uTotalDim, srcH, dstH);
+    gl.uniform1i(glLoc.uVertical, 1);
+    gl.uniform1i(glLoc.uOutOffset, oy0);
+    gl.uniform1i(glLoc.uSrcOffset, sy0);
+    gl.uniform1i(glLoc.uStripRows, sRows);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (gl.getError() !== gl.NO_ERROR || gl.isContextLost()) return false;
+    const rowBytes = dstW * 4;
+    if (plane.stride === rowBytes) {
+      for (let r0 = 0; r0 < outRows; r0 += READ_STRIP_ROWS) {
+        const rows = Math.min(READ_STRIP_ROWS, outRows - r0);
+        const start = plane.offset + (oy0 + r0) * plane.stride;
+        gl.readPixels(0, r0, dstW, rows, gl.RGBA, gl.UNSIGNED_BYTE, ff.heap.subarray(start, start + rows * rowBytes));
+      }
+    } else {
+      const need = Math.min(READ_STRIP_ROWS, outRows) * rowBytes;
+      if (!scratch.readBuf || scratch.readBuf.length < need) scratch.readBuf = new Uint8Array(need);
+      const buf = scratch.readBuf;
+      for (let r0 = 0; r0 < outRows; r0 += READ_STRIP_ROWS) {
+        const rows = Math.min(READ_STRIP_ROWS, outRows - r0);
+        gl.readPixels(0, r0, dstW, rows, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+        for (let r = 0; r < rows; r++) {
+          ff.heap.set(buf.subarray(r * rowBytes, (r + 1) * rowBytes), plane.offset + (oy0 + r0 + r) * plane.stride);
+        }
+      }
+    }
+    return gl.getError() === gl.NO_ERROR && !gl.isContextLost();
+  } catch {
+    return false;
+  }
+}
+
+/** Bicubic kernel matching FFmpeg `swscale` `bicubic` (`B=0, C=0.6`) and `shaders.js` `BICUBIC`. */
+function bicubicWeight(x) {
+  x = Math.abs(x);
+  if (x < 1) return 1 + x * x * (1.4 * x - 2.4);
+  return x < 2 ? 2.4 + x * (-4.8 + x * (3 - 0.6 * x)) : 0;
+}
+
+/** Precomputes normalized horizontal bicubic tap spans and weights for `srcW` -> `dstW`. */
+function horizontalBicubicPlan(scratch, srcW, dstW) {
+  if (scratch.xPlan?.srcW === srcW && scratch.xPlan?.dstW === dstW) return scratch.xPlan;
+  const scale = Math.max(1, srcW / dstW);
+  const reach = scale * 2;
+  const offsets = new Int32Array(dstW + 1);
+  const idxs = [];
+  const weights = [];
+  for (let ox = 0; ox < dstW; ox++) {
+    offsets[ox] = idxs.length;
+    const centre = ((ox + 0.5) / dstW) * srcW - 0.5;
+    const first = Math.floor(centre - reach) + 1;
+    const last = Math.ceil(centre + reach) - 1;
+    const start = idxs.length;
+    let sum = 0;
+    for (let i = first; i <= last; i++) {
+      const w = bicubicWeight((i - centre) / scale);
+      if (w === 0) continue;
+      idxs.push(i < 0 ? 0 : i >= srcW ? srcW - 1 : i);
+      weights.push(w);
+      sum += w;
+    }
+    const inv = 1 / (sum || 1);
+    for (let k = start; k < weights.length; k++) weights[k] *= inv;
+  }
+  offsets[dstW] = idxs.length;
+  scratch.xPlan = { srcW, dstW, offsets, idx: Int32Array.from(idxs), w: Float32Array.from(weights) };
+  return scratch.xPlan;
+}
+
+/** Source row range `[sy0, sy1)` needed by the vertical bicubic filter for output rows `[oy0, oy1)`. */
+function bicubicSourceSpan(srcH, dstH, oy0, oy1) {
+  const scale = Math.max(1, srcH / dstH);
+  const reach = scale * 2;
+  const first = Math.floor(((oy0 + 0.5) / dstH) * srcH - 0.5 - reach) + 1;
+  const last = Math.ceil(((oy1 - 0.5) / dstH) * srcH - 0.5 + reach) - 1;
+  return [Math.max(0, first), Math.min(srcH, last + 1)];
+}
+
+/**
+ * Downscales one RGBA strip (`srcW x sRows`, covering source rows `[sy0, sy0 + sRows)`) directly into
+ * `heap` output rows `[oy0, oy1)` (`dstW` wide) using a 2-pass separable `BICUBIC` (`B=0, C=0.6`) low-pass
+ * filter matching FFmpeg `swscale` and the WebGL 2 shader, eliminating aliasing/flicker across all frequencies.
+ */
+export function bicubicDownscaleStrip(data, srcW, srcH, sy0, sRows, heap, plane, dstW, dstH, oy0, oy1, scratch) {
+  const srcStride = srcW * 4;
+  const { offsets, idx, w: xw } = horizontalBicubicPlan(scratch, srcW, dstW);
+  const need = sRows * dstW * 4;
+  if (!scratch.hBuf || scratch.hBuf.length < need) scratch.hBuf = new Float32Array(need);
+  const hBuf = scratch.hBuf;
+  for (let sr = 0; sr < sRows; sr++) {
+    const rowIn = sr * srcStride;
+    const rowOut = sr * dstW * 4;
+    for (let ox = 0; ox < dstW; ox++) {
+      let r = 0, g = 0, b = 0, a = 0;
+      for (let k = offsets[ox], end = offsets[ox + 1]; k < end; k++) {
+        const p = rowIn + idx[k] * 4;
+        const wk = xw[k];
+        r += data[p] * wk;
+        g += data[p + 1] * wk;
+        b += data[p + 2] * wk;
+        a += data[p + 3] * wk;
+      }
+      const d = rowOut + ox * 4;
+      hBuf[d] = r <= 0 ? 0 : r >= 255 ? 255 : r;
+      hBuf[d + 1] = g <= 0 ? 0 : g >= 255 ? 255 : g;
+      hBuf[d + 2] = b <= 0 ? 0 : b >= 255 ? 255 : b;
+      hBuf[d + 3] = a <= 0 ? 0 : a >= 255 ? 255 : a;
+    }
+  }
+  const scaleY = Math.max(1, srcH / dstH);
+  const reachY = scaleY * 2;
+  const hStride = dstW * 4;
+  const maxLocal = sRows - 1;
+  const yRows = [];
+  const yWeights = [];
+  for (let oy = oy0; oy < oy1; oy++) {
+    const centre = ((oy + 0.5) / dstH) * srcH - 0.5;
+    const first = Math.floor(centre - reachY) + 1;
+    const last = Math.ceil(centre + reachY) - 1;
+    yRows.length = 0;
+    yWeights.length = 0;
+    let sum = 0;
+    for (let i = first; i <= last; i++) {
+      const wy = bicubicWeight((i - centre) / scaleY);
+      if (wy === 0) continue;
+      const gi = i < 0 ? 0 : i >= srcH ? srcH - 1 : i;
+      const li = gi - sy0;
+      yRows.push((li < 0 ? 0 : li > maxLocal ? maxLocal : li) * hStride);
+      yWeights.push(wy);
+      sum += wy;
+    }
+    const inv = 1 / (sum || 1);
+    for (let k = 0; k < yWeights.length; k++) yWeights[k] *= inv;
+    let dst = plane.offset + oy * plane.stride;
+    const nTaps = yRows.length;
+    for (let ox = 0; ox < dstW; ox++, dst += 4) {
+      const o = ox * 4;
+      let r = 0, g = 0, b = 0, a = 0;
+      for (let k = 0; k < nTaps; k++) {
+        const p = yRows[k] + o;
+        const wy = yWeights[k];
+        r += hBuf[p] * wy;
+        g += hBuf[p + 1] * wy;
+        b += hBuf[p + 2] * wy;
+        a += hBuf[p + 3] * wy;
+      }
+      heap[dst] = r <= 0 ? 0 : r >= 255 ? 255 : Math.round(r);
+      heap[dst + 1] = g <= 0 ? 0 : g >= 255 ? 255 : Math.round(g);
+      heap[dst + 2] = b <= 0 ? 0 : b >= 255 ? 255 : Math.round(b);
+      heap[dst + 3] = a <= 0 ? 0 : a >= 255 ? 255 : Math.round(a);
+    }
+  }
+}
+
+const CPU_SCALE_STRIP_ROWS = 64;
+
+/**
+ * Reads a format-less hardware surface (e.g. 10-bit HLG/PQ CVPixelBuffer) via GPU 2D canvas instead of slow CPU copyTo.
+ * Tone-maps 1:1 unscaled onto `scratch.canvas` (avoiding Canvas 2D GPU downscale aliasing and PQ-space bilinear
+ * shifts), then when downscaling uses a 2-pass separable WebGL 2 bicubic low-pass shader (matching FFmpeg `swscale`,
+ * zero V8 GC churn, direct `readPixels` into `ff.heap`; split into 2 halves in compact 4K mode to halve GPU scratch)
+ * with an identical 2-pass CPU `bicubicDownscaleStrip` fallback whenever WebGL 2 is unavailable or hits a GL error.
+ */
+function readViaCanvas(ff, [plane], picture, scratch, target = null) {
+  if (!scratch || typeof OffscreenCanvas !== 'function') return false;
+  const { width: srcW, height: srcH } = picture.visibleRect;
+  const dstW = target?.width ?? srcW;
+  const dstH = target?.height ?? srcH;
+  const isScaled = dstW !== srcW || dstH !== srcH;
+  const ensure2d = (w, h) => {
+    if (!scratch.ctx || scratch.ctx.isContextLost?.() || scratch.canvas.width !== w || scratch.canvas.height !== h) {
+      if (scratch.canvas) scratch.canvas.width = scratch.canvas.height = 0;
+      scratch.canvas = new OffscreenCanvas(w, h);
       scratch.ctx = scratch.canvas.getContext('2d', { willReadFrequently: false });
       if (scratch.ctx) scratch.ctx.globalCompositeOperation = 'copy';
     }
-    if (!scratch.ctx || scratch.ctx.isContextLost?.()) {
-      scratch.ctx = null;
-      scratch.canvas = null;
+    return Boolean(scratch.ctx && !scratch.ctx.isContextLost?.());
+  };
+  try {
+    const canSubRect = (picture.displayWidth ?? srcW) === srcW && (picture.displayHeight ?? srcH) === srcH;
+    // In compact mobile mode on 4K+ surfaces, split WebGL bicubic downscaling into 4 horizontal strips with full
+    // bicubic apron so GPU 2D canvas + GL texture + FBO memory drops ~75% while producing identical pixels.
+    if (isScaled && !scratch.glFailed) {
+      const numStrips = scratch.compact && canSubRect && srcW * srcH >= 2_000_000 && dstH >= 128 ? 4 : 1;
+      const strips = [];
+      let maxSRows = 0;
+      let maxOutRows = 0;
+      for (let s = 0; s < numStrips; s++) {
+        const oy0 = Math.floor((s * dstH) / numStrips);
+        const oy1 = Math.floor(((s + 1) * dstH) / numStrips);
+        const [sy0, sy1] = numStrips === 1 ? [0, srcH] : bicubicSourceSpan(srcH, dstH, oy0, oy1);
+        const sRows = sy1 - sy0;
+        const outRows = oy1 - oy0;
+        if (sRows > maxSRows) maxSRows = sRows;
+        if (outRows > maxOutRows) maxOutRows = outRows;
+        strips.push({ oy0, oy1, sy0, sRows });
+      }
+      if (ensure2d(srcW, maxSRows)) {
+        let glOk = true;
+        for (const { oy0, oy1, sy0, sRows } of strips) {
+          if (numStrips === 1) scratch.ctx.drawImage(picture, 0, 0, srcW, srcH);
+          else scratch.ctx.drawImage(picture, 0, sy0, srcW, sRows, 0, 0, srcW, sRows);
+          if (!downscaleStripViaWebGL(ff, plane, scratch, srcW, srcH, sy0, sRows, maxSRows, dstW, dstH, oy0, oy1, maxOutRows) || scratch.ctx.isContextLost?.()) {
+            glOk = false;
+            break;
+          }
+        }
+        if (glOk) return true;
+        if (scratch.ctx.isContextLost?.()) {
+          clearScratch(scratch);
+          return false;
+        }
+      } else {
+        clearScratch(scratch);
+        return false;
+      }
+    }
+    // Full-frame 1:1 draw + strip CPU readback (with 2-pass separable bicubic downscale when scaled).
+    if (!ensure2d(srcW, srcH)) {
+      clearScratch(scratch);
       return false;
     }
-    // Canvas 2D draws a VideoFrame's visibleRect onto (0, 0, width, height); passing visibleRect.x/y would double-offset.
-    scratch.ctx.drawImage(picture, 0, 0, width, height);
-    const { data } = scratch.ctx.getImageData(0, 0, width, height);
-    if (scratch.ctx.isContextLost?.()) {
-      scratch.ctx = null;
-      scratch.canvas = null;
-      return false;
+    // Canvas 2D maps VideoFrame's visibleRect to (0, 0, srcW, srcH); passing visibleRect.x/y would double-offset.
+    scratch.ctx.drawImage(picture, 0, 0, srcW, srcH);
+    const outStripRows = isScaled ? Math.min(dstH, CPU_SCALE_STRIP_ROWS) : Math.min(srcH, READ_STRIP_ROWS);
+    const rowBytes = srcW * 4;
+    for (let oy0 = 0; oy0 < dstH; oy0 += outStripRows) {
+      const oy1 = Math.min(dstH, oy0 + outStripRows);
+      const [sy0, sy1] = isScaled ? bicubicSourceSpan(srcH, dstH, oy0, oy1) : [oy0, oy1];
+      const sRows = sy1 - sy0;
+      const { data } = scratch.ctx.getImageData(0, sy0, srcW, sRows);
+      if (scratch.ctx.isContextLost?.()) {
+        clearScratch(scratch);
+        return false;
+      }
+      if (isScaled) {
+        bicubicDownscaleStrip(data, srcW, srcH, sy0, sRows, ff.heap, plane, dstW, dstH, oy0, oy1, scratch);
+      } else if (plane.stride === rowBytes) {
+        ff.heap.set(data, plane.offset + oy0 * plane.stride);
+      } else {
+        for (let r = 0; r < sRows; r++) {
+          ff.heap.set(data.subarray(r * rowBytes, (r + 1) * rowBytes), plane.offset + (oy0 + r) * plane.stride);
+        }
+      }
     }
-    const rowBytes = width * 4;
-    if (plane.stride === rowBytes) ff.heap.set(data, plane.offset);
-    else for (let r = 0; r < height; r++) ff.heap.set(data.subarray(r * rowBytes, (r + 1) * rowBytes), plane.offset + r * plane.stride);
     return true;
   } catch {
-    scratch.ctx = null;
-    scratch.canvas = null;
+    clearScratch(scratch);
     return false;
   }
 }
@@ -124,12 +570,19 @@ export const isSurface = ({ format }) => !FORMATS[format];
  * Gives a picture of the browser's decoder to the filters of `job`; `hdr`, `matrix`, `onlyBrowser` and `isSquashed` (`decoderFor`) are those of its
  * stream, `wide` its primaries where they are to be changed.
  */
-export async function push(ff, job, picture, ptsUs, durationUs, { hdr, matrix, onlyBrowser, isSquashed = false, wide }, scratch = null) {
-  const { width, height } = picture.visibleRect;
+export async function push(ff, job, picture, ptsUs, durationUs, { hdr, matrix, onlyBrowser, isSquashed = false, wide }, scratch = null, target = null) {
+  const { width: srcW, height: srcH } = picture.visibleRect;
   const isRgb = isMadeRgb(picture, { hdr, matrix, onlyBrowser }); // throws where FFmpeg is to decode
-  const format = isSurface(picture) ? 'RGBA' : picture.format;
-  const layout = job.frame(FORMATS[format], width, height);
-  if (format === picture.format || !readViaCanvas(ff, layout, picture, scratch)) {
+  const surface = isSurface(picture);
+  const format = surface ? 'RGBA' : picture.format;
+  const scaled = surface && target !== null && target.width > 0 && target.height > 0 && target.width <= srcW && target.height <= srcH && (target.width < srcW || target.height < srcH) ? target : null;
+  let layout = job.frame(FORMATS[format], scaled ? scaled.width : srcW, scaled ? scaled.height : srcH);
+  let wasScaled = scaled !== null;
+  if (!surface || !readViaCanvas(ff, layout, picture, scratch, scaled)) {
+    if (scaled) {
+      layout = job.frame(FORMATS[format], srcW, srcH);
+      wasScaled = false;
+    }
     const options = { layout, rect: picture.visibleRect };
     if (format !== picture.format) options.format = format;
     // Another job may make the memory grow meanwhile, which leaves the copy in the old one.
@@ -145,7 +598,10 @@ export async function push(ff, job, picture, ptsUs, durationUs, { hdr, matrix, o
   const { primaries, transfer } = format === 'RGBA' && (hdr || wide) ? SRGB : (hdr ?? wide ?? UNKNOWN);
   // Browsers guess where a file does not say it, each in its way, and Safari says BT.709 even where the file names another
   // one. So it is as the file has it, as when FFmpeg decodes; the browser is asked only where that is not known.
-  const said = matrix < 1 || (named === 'rgb' && !isRgb) ? (MATRICES[named] ?? 2) : matrix;
+  let said = matrix < 1 || (named === 'rgb' && !isRgb) ? (MATRICES[named] ?? 2) : matrix;
+  // Pre-scaling a surface below 720 px tall would make `yuv_of` switch an unspecified/BT.2020 matrix from BT.709 to BT.601;
+  // preserve the source-height matrix choice so scaled and unscaled paths match identically.
+  if (wasScaled && ![1, 5, 6].includes(said)) said = srcH >= 720 ? 1 : 6;
   // RGB is full range whatever the browser says of the film, unless its decoder squashed it.
   const isFull = RGB.test(format) ? !(isRgb && isSquashed) : (fullRange ?? false);
   job.push(ptsUs, durationUs, said, isFull, primaries, transfer);
@@ -286,8 +742,9 @@ export class Pump {
   early = null; // of the next part
   known = []; // the times of packets of the part that its decoder already has
 
-  constructor(ff, job, { inputs, fps, signal, move, pace = null, timeline = null, card = null, parts, frameOf = null, giveWay = null }) {
-    Object.assign(this, { ff, job, inputs, fps, signal, move, pace, timeline, card, parts, frameOf, giveWay });
+  constructor(ff, job, { inputs, fps, signal, move, pace = null, timeline = null, card = null, parts, targets = null, frameOf = null, giveWay = null, compact = false }) {
+    Object.assign(this, { ff, job, inputs, fps, signal, move, pace, timeline, card, parts, targets, frameOf, giveWay, compact });
+    this.scratch = compact ? { compact: true } : {};
     signal?.addEventListener('abort', this.bell.ring);
   }
 
@@ -457,7 +914,7 @@ export class Pump {
         if (this.timeline) this.timeline.push(picture);
         else {
           try {
-            await push(this.ff, this.job, picture, picture.timestamp, picture.duration ?? 1e6 / this.fps, this.inputs[this.input].stream, this.scratch);
+            await push(this.ff, this.job, picture, picture.timestamp, picture.duration ?? 1e6 / this.fps, this.inputs[this.input].stream, this.scratch, this.targets?.[this.part] ?? null);
           } finally {
             picture.close();
           }
@@ -474,7 +931,7 @@ export class Pump {
       if (isFull && !this.timeline && !this.job.isFull) continue; // nothing else rings for the pictures that had to wait
       // A decoder that has nothing left to do gives no more by itself.
       if (!room && (this.dec?.waiting ?? 0) === 0) room = pace?.lacksPictures() ?? false;
-      if (room && this.pictures.length <= (rest === 'one' ? 0 : (pace ?? this).kept) && (this.dec?.waiting ?? 0) < 12) return;
+      if (room && this.pictures.length <= (rest === 'one' ? 0 : (pace ?? this).kept) && (this.dec?.waiting ?? 0) < (this.compact ? (pace ? 4 : 3) : 12)) return;
       await this.bell.wait();
     }
   }
@@ -564,8 +1021,7 @@ export class Pump {
     this.early?.close();
     this.timeline?.close();
     for (const dec of this.decs.values()) dec.close();
-    this.scratch.ctx = null;
-    this.scratch.canvas = null;
+    clearScratch(this.scratch);
   }
 }
 
@@ -1466,8 +1922,10 @@ export function openExport(ff, { inputs, ofPart, joined, stream, edit, size }, o
   return { job, parts };
 }
 
-export const pumpOf = (ff, job, { inputs, parts, size, signal, move }) =>
-  new Pump(ff, job, { inputs, fps: size.fpsNum / size.fpsDen, signal, move, parts, frameOf: framesOf(parts, size) });
+export const pumpOf = (ff, job, { inputs, parts, edit = null, size, signal, move, compact = false }) => {
+  const targets = edit === null ? null : parts.map((part) => surfaceReadSize(inputs[part.input].stream, edit, part.of, size));
+  return new Pump(ff, job, { inputs, fps: size.fpsNum / size.fpsDen, signal, move, parts, targets, frameOf: framesOf(parts, size), compact });
+};
 
 /**
  * What the transitions and pictures in the picture of an export need beside what its `pump` goes through, or null where it
@@ -1498,7 +1956,7 @@ export async function runExport(pump, { tick, isDone, flush, hasPictures }) {
  * Runs the export into `output`: `inputs`, `ofPart`, `joined` and `stream` are as `inputsOf` gives them. Returns what was
  * done; throws the signal's reason when it is aborted.
  */
-export async function transcode(ff, { inputs, ofPart, joined, stream, output, edit, size: wanted, encoder, sound = true, sounds = [], soundEncoder = null, overlays = [], signal, onProgress, stall: stallOpts = null }) {
+export async function transcode(ff, { inputs, ofPart, joined, stream, output, edit, size: wanted, encoder, sound = true, sounds = [], soundEncoder = null, overlays = [], compact = false, signal, onProgress, stall: stallOpts = null }) {
   const size = encoder === null ? { ...wanted, ...mpeg4Rate(wanted) } : wanted;
   const total = lengthUs(edit);
   const fps = size.fpsNum / size.fpsDen;
@@ -1583,7 +2041,7 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
     return (enc?.encodeQueueSize ?? 0) < STALL_QUEUE && !(sides !== null && job.waits);
   };
   const { aborted, letGo } = abortOf(signal);
-  const pump = pumpOf(ff, job, { inputs, parts, size, signal, move });
+  const pump = pumpOf(ff, job, { inputs, parts, edit, size, signal, move, compact });
   const sides = sidesOf(ff, pump, { inputs, ofPart, joined, stream, edit, size, signal });
 
   try {

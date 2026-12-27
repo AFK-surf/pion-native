@@ -219,6 +219,26 @@ export function resetBrokenEncoders() {
   preferredEncoders.clear();
 }
 
+/** Snapshot of learned broken/preferred WebCodecs encoder profiles for carrying across worker restarts. */
+export function readEncoderMemory() {
+  if (brokenEncoders.size === 0 && preferredEncoders.size === 0) return null;
+  return {
+    broken: [...brokenEncoders],
+    preferred: Object.fromEntries(preferredEncoders),
+  };
+}
+
+/** Seeds learned broken/preferred WebCodecs encoder profiles into a freshly spawned worker. */
+export function seedEncoderMemory(memory) {
+  if (!memory) return;
+  if (Array.isArray(memory.broken)) for (const key of memory.broken) brokenEncoders.add(key);
+  if (memory.preferred && typeof memory.preferred === 'object') {
+    for (const [key, value] of Object.entries(memory.preferred)) {
+      if (value && typeof value === 'object') preferredEncoders.set(key, value);
+    }
+  }
+}
+
 /** `config` in the Baseline profile, whose pictures are encoded in the order they are shown; null when it is, or cannot be. */
 export async function simplerEncoder(config) {
   const simpler = { ...config, codec: config.codec.replace(/^avc1\...../, 'avc1.42e0') };

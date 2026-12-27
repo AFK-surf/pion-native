@@ -86,6 +86,11 @@ export class Joiner {
       return lay(over, opacity * light);
     });
   }
+
+  close() {
+    if (this.ctx?.canvas) this.ctx.canvas.width = this.ctx.canvas.height = 0;
+    this.ctx = null;
+  }
 }
 
 /** The whole pixels between `from` and `to`, `[first, end, share]` of those that have as much of what lies there. */

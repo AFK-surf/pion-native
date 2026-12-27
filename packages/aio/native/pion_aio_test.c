@@ -672,13 +672,15 @@ static int g_mode;
  * there, one for the whole program, and never closes it, and one for each thread that comes there, until that ends. Windows
  * does the same: the lock that `closesocket` takes in WS2_32.dll makes one event the first time a thread has to wait there,
  * and keeps it. None is a leak of ours, so the events that are open and came from `CreateEventA`, or from WS2_32.dll, do
- * not count. The library itself calls `CreateEventW` alone, and nothing of WS2_32 that hands out an event. */
+ * not count. The library itself calls `CreateEventW` alone, and nothing of WS2_32 that hands out an event. Nor do the timers
+ * count that come from `CreateWaitableTimerExA`, which only `pion_aio_test_pause` calls: `pion_aio_test_post_gap` holds up every
+ * thread that comes by, one of another Io too, and nobody waits until that one goes on. */
 static HANDLE g_theirs[4096];
 static int g_ntheirs;
 static SRWLOCK g_theirs_lock = SRWLOCK_INIT;
+static void makes_theirs(void) { AcquireSRWLockExclusive(&g_theirs_lock); } /* until it is in the list, or `count_fds` finds it before that */
 static HANDLE is_theirs(HANDLE h) {
   DWORD err = GetLastError();
-  AcquireSRWLockExclusive(&g_theirs_lock);
   if (h) { CHECK(g_ntheirs < 4096); g_theirs[g_ntheirs++] = h; }
   ReleaseSRWLockExclusive(&g_theirs_lock);
   SetLastError(err);
@@ -686,10 +688,17 @@ static HANDLE is_theirs(HANDLE h) {
 }
 static DWORD event_flags(BOOL manual, BOOL set) { return (manual ? CREATE_EVENT_MANUAL_RESET : 0) | (set ? CREATE_EVENT_INITIAL_SET : 0); }
 static HANDLE WINAPI their_event(LPSECURITY_ATTRIBUTES a, BOOL manual, BOOL set, LPCSTR name) {
+  makes_theirs();
   return is_theirs(CreateEventExA(a, name, event_flags(manual, set), EVENT_ALL_ACCESS));
 }
 static HANDLE WINAPI their_event_w(LPSECURITY_ATTRIBUTES a, BOOL manual, BOOL set, LPCWSTR name) {
+  makes_theirs();
   return is_theirs(CreateEventExW(a, name, event_flags(manual, set), EVENT_ALL_ACCESS));
+}
+static HANDLE WINAPI their_timer(LPSECURITY_ATTRIBUTES a, LPCSTR none, DWORD flags, DWORD access) {
+  (void)none;
+  makes_theirs();
+  return is_theirs(CreateWaitableTimerExW(a, NULL, flags, access));
 }
 static BOOL WINAPI any_close(HANDLE h) {
   BOOL(WINAPI *real)(HANDLE) = (BOOL(WINAPI *)(HANDLE))(void (*)(void))GetProcAddress(GetModuleHandleW(L"kernel32"), "CloseHandle");
@@ -700,7 +709,7 @@ static BOOL WINAPI any_close(HANDLE h) {
   ReleaseSRWLockExclusive(&g_theirs_lock);
   return ok;
 }
-void *__imp_CreateEventA = (void *)their_event, *__imp_CloseHandle = (void *)any_close; /* where calls of a DLL go through */
+void *__imp_CreateEventA = (void *)their_event, *__imp_CreateWaitableTimerExA = (void *)their_timer, *__imp_CloseHandle = (void *)any_close; /* where calls of a DLL go through */
 /* Leads what WS2_32.dll calls by the name `name` to `to`, in the table of what it imports. */
 static int lead_ws2(const char *name, void *to) {
   uint8_t *at = (uint8_t *)GetModuleHandleW(L"ws2_32.dll");

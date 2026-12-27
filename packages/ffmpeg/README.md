@@ -1255,7 +1255,11 @@ What a program written for an older version may notice, and what to do about it.
 
 ## Installing and licence
 
-On Linux, macOS and Windows there is nothing to install, but for one thing: the smallest images of Debian and Ubuntu have no `xz`, which unpacks the archive for Linux, so run `apt install xz-utils` there first. `pionc build` downloads FFmpeg 9.0.3 once from this repository's releases, compares it with the SHA-256 in this package, and puts its six libraries beside your program, with its licences in `licenses/ffmpeg/`. Ship them together. On Windows, if your GCC of MinGW is an older one (14.2, for example), ship its `libwinpthread-1.dll` too, which lies beside `gcc.exe`: without it the program does not start on a computer that has no such compiler. With GCC 16, which MSYS2 installs today, it needs none. `pionc diag deps app.exe` lists the libraries that a program asks for.
+You do not need to install FFmpeg on Linux, macOS or Windows. The first time you run `pionc build`, it downloads FFmpeg 9.0.3 from this repository's releases and checks the SHA-256 against the one in this package. It puts six libraries beside your program and their licences in `licenses/ffmpeg/`. Ship them together.
+
+Pion 0.2.0 and later unpack `.tar.xz` files without an external `xz` command. With an older Pion on a minimal Debian or Ubuntu image, run `apt install xz-utils` first.
+
+On Windows, a program built with Pion 0.2.1 or later and the default MinGW settings no longer needs a separate `libwinpthread-1.dll`. Older builds may need it if you used MinGW GCC before 16 with POSIX threads. Run `pionc diag deps app.exe` to check. If it lists that DLL, ship the matching DLL beside the program or rebuild with Pion 0.2.1 or later.
 
 ### Which FFmpeg comes along
 

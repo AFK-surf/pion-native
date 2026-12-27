@@ -14,7 +14,7 @@ sh fetch.sh <target> whisper-libs
 | `macos-arm64` | `libwhisper_engine.dylib`, for macOS 11 and later | A Mac |
 | `ios-arm64` | `libwhisper_engine.framework`, for iOS 16 and later: embed and sign it. `libwhisper_engine.dylib` is for the linker | A Mac with Xcode |
 
-`sh build.sh <target> <out-dir>` builds one of them. `licenses/` of each archive goes along with the program. The one for Windows is a `.tar.gz`: `pionc` unpacks with the `tar` of the system, and that of Windows Server 2022 reads no xz.
+`sh build.sh <target> <out-dir>` builds one of them. Ship the archive's `licenses/` directory with the program. The Windows archive uses `.tar.gz` for compatibility with Pion before 0.2.0. Older versions of `pionc` used the system's `tar`, which cannot read xz on Windows Server 2022.
 
 ## What it changes in whisper.cpp
 

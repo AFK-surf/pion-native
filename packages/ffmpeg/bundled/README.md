@@ -10,7 +10,9 @@ Builds of FFmpeg 9.0.3 that a program ships, so that its users install nothing. 
 | --- | --- | --- | --- | --- |
 | Linux x86_64, arm64 (glibc 2.31 or later); macOS arm64, x86_64 (11 or later); Windows x86_64 | `full` | `full-text` | `full-gpl` | `slim` |
 
-`pionc` downloads the archive, compares it with the SHA-256 in [`pion.toml`](../pion.toml), and puts the libraries beside the program and the licences into `licenses/ffmpeg/`. `prebuilt.tsv` lists the same archives, with the commit and the compiler they were built with. Those for Windows are `.tar.gz`, about 25% larger than the `.tar.xz` that all others are: `pionc` unpacks with the `tar` of the system, and that of Windows Server 2022 reads gzip and no xz.
+`pionc` downloads the archive, checks its SHA-256 against the one in [`pion.toml`](../pion.toml) and puts the libraries beside the program and the licences in `licenses/ffmpeg/`. `prebuilt.tsv` lists the same archives, with the commit and the compiler used to build each one.
+
+The Windows archives use `.tar.gz` for compatibility with Pion before 0.2.0. They are about 25% larger than they would be with `.tar.xz`. Older versions of `pionc` used the system's `tar`, which cannot read xz on Windows Server 2022.
 
 For iOS, Android and the other flavours below, or a build of your own, build it as [described](#build) and unpack it with `FFMPEG_ARCHIVE=<archive> sh bundled/fetch.sh <target> <flavour> ffmpeg-libs`. Then in the program's own `pion.toml` (a whole one: [`e2e/bundled/pion.toml`](../e2e/bundled/pion.toml)):
 

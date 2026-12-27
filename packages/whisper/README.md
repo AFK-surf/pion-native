@@ -32,7 +32,7 @@ First, once for each computer:
 
 | System | Install |
 | --- | --- |
-| Linux (Debian, Ubuntu) | `sudo apt update && sudo apt install git curl python3 build-essential procps xz-utils` |
+| Linux (Debian, Ubuntu) | `sudo apt update && sudo apt install git curl python3 build-essential procps` |
 | macOS, arm64 | `xcode-select --install` |
 | Windows, x86-64 | [MSYS2](https://www.msys2.org), and in its UCRT64 window `pacman -S git python mingw-w64-ucrt-x86_64-gcc` |
 
@@ -378,7 +378,7 @@ And these are the errors of `download_model`:
 | Linux, x86-64 | The steps of [Start](#start), from an empty Debian 13 to the printed sentence. CI hears with `tiny-q5_1`, and makes the film with subtitles | A graphics card: it is not used there |
 | Linux, arm64 | CI hears with `tiny-q5_1`, from C | From Pion |
 | macOS, arm64 | The same steps with an empty home folder: on a real Mac (M5 Pro, macOS 27), and on GitHub's macOS 15, a virtual machine. CI hears there too | |
-| Windows, x86-64 | CI hears with `tiny-q5_1`, from Pion | The steps of Start from an empty system |
+| Windows, x86-64 | The steps in [Start](#start) from an empty directory on Windows Server 2022 with MSYS2 (GCC 16.2). CI runs the Pion example with `tiny-q5_1` | |
 | iOS, Android | The library was built | Hearing anything, on a real device or a simulated one |
 
 CI hears one English recording of 11 seconds. Loading a model down is tried there on Linux, macOS and Windows with a server of its own that breaks off, refuses and gives wrong files.

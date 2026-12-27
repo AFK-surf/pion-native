@@ -1,2 +1,0 @@
-| `pionc run --profile` showed of a task only the function that it was in just then, not who had called it, and did not name the functions that allocated memory in tasks | With a Pion newer than 0.2.0 it shows as much of a task as of a thread ([more](#tasks-in-a-profiler)) | Nothing |
-| 用 `pionc run --profile` 看任务，只看得到正在跑的那个函数，看不到是谁调用的；任务里是哪些函数申请了内存，也看不到 | 用 0.2.0 之后的 Pion，任务里看得到的和线程里一样多（[细说](#用性能分析工具看任务)） | 不用改 |

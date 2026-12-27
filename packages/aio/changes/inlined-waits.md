@@ -1,2 +1,0 @@
-| With `io.take` or `io.put` inlined, task reports could show `aio::Io::chan_recv` or `aio::Io::chan_send` | Both the program and the debugger show `aio::Io::take` or `aio::Io::put` | Rebuild and load the [updated script](#from-gdb-or-lldb) |
-| 编译器内联 `io.take` 或 `io.put` 后，任务列表里可能写着 `aio::Io::chan_recv` 或 `aio::Io::chan_send` | 程序和调试器都显示 `aio::Io::take` 或 `aio::Io::put` | 重新编译并加载[新脚本](#在-gdb-或-lldb-里看) |

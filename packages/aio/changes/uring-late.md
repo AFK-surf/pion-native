@@ -1,2 +1,0 @@
-| On Linux aio tries io_uring before it opens an `Io`. If the program stood still for a second just then, because the machine had far too much to do, that counted as no answer: `Auto` and `Fibers` went on with epoll, and `Uring` could not be opened (`Connection timed out`) | An answer that is there counts, however late the program looks | Nothing |
-| 在 Linux 上，打开 `Io` 前会先试一下 io_uring 能不能用。如果机器太忙，程序恰好在这时停了一秒，就会当成没有回音：`Auto` 和 `Fibers` 改用 epoll，指定 `Uring` 则打不开（`Connection timed out`） | 只要回音已经到了就算数，程序看得再晚也一样 | 不用改 |

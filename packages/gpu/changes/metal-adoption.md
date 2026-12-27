@@ -1,0 +1,1 @@
+| Adopting a Metal device could stall or crash the host while opening a damaged binary archive | Adopted Metal devices keep their library cache in memory and leave disk archives untouched | No changes needed. Standalone Metal devices keep their disk cache |

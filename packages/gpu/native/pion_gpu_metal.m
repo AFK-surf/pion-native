@@ -116,6 +116,15 @@ int pion_gpu_test_metal_archive_supported(void) {
   }
   return 0;
 }
+#ifndef PION_GPU_HOST_ONLY
+int64_t pion_gpu_test_metal_adopt(char **err) {
+  @autoreleasepool {
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    pion_gpu_host_device host = {sizeof host, PION_GPU_HOST_METAL, (__bridge void *)dev, NULL};
+    return pion_gpu_device_adopt(&host, err);
+  }
+}
+#endif
 void pion_gpu_test_set_lib_cache_max(int n) {
   atomic_store(&g_test_cache_max, n > 0 && n <= PG_LIB_CACHE_MAX ? n : PG_LIB_CACHE_MAX);
 }
@@ -289,6 +298,7 @@ static void fill_caps(id<MTLDevice> dev, pgb_caps *caps, BOOL adopted) {
   caps->bgra8_targets = adopted ? 1 : 0;
 }
 
+#ifndef PION_GPU_HOST_ONLY
 static uint64_t pg_fnv1a64(const char *s) {
   uint64_t h = 14695981039346656037ULL;
   if (!s) {
@@ -360,6 +370,7 @@ static void init_binary_archive(PGDevice *d) {
     d->rw_archive = [d->dev newBinaryArchiveWithDescriptor:empty error:&ae];
   }
 }
+#endif
 
 static void archive_record_pipeline(PGDevice *d, MTLRenderPipelineDescriptor *rd) {
   if (@available(macOS 13.0, iOS 16.0, *)) {
@@ -464,7 +475,8 @@ int pgb_device_adopt(int backend, void *device, void *context, void **out, pgb_c
     d->libs = [NSMutableDictionary new];
     d->lib_order = [NSMutableArray new];
     d->lib_lock = OS_UNFAIR_LOCK_INIT;
-    init_binary_archive(d);
+    /* Adoption can run on the host's render thread. Keep disk I/O and loading
+     * unverified binary archives off that thread. */
     d->adopted = YES;
     fill_caps(dev, caps, YES);
     *out = (__bridge_retained void *)d;

@@ -123,6 +123,9 @@ def types(s):
 
 def pretty(name, parents, depth=0):
     if name.startswith("pion_clo_"):
+        shared = re.fullmatch(r"pion_clo_(h[0-9a-f]{8})[0-9a-f]{24}", name)
+        if shared:
+            return "a closure " + shared[1]
         m = re.fullmatch(r"pion_clo_([0-9a-f]{8})_(\d{1,9})", name)
         parent = m and parents.get(m[1])
         if not parent or depth >= 8:

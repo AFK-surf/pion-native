@@ -221,6 +221,15 @@ class Tasks(unittest.TestCase):
         with self.assertRaises(ValueError):
             Listing(c)
 
+    def test_closures(self):
+        name = "pion_clo_h6cfac7d882c3af4f99c2b100d4b68a5b"
+        self.assertEqual(pretty(name, {}), "a closure h6cfac7d8")
+        self.assertEqual(pretty(name[:-1] + "g", {}), "a closure")
+        self.assertEqual(pretty("pion_clo_h6cfac7d8", {}), "a closure")
+        self.assertEqual(pretty("pion_clo_1000abcd_0", {}), "a closure")
+        parents = {"1000abcd": "pion_pkg_test_fn_run", "2000abcd": "pion_clo_1000abcd_0"}
+        self.assertEqual(pretty("pion_clo_2000abcd_2", parents), "test::run, closure 1.3")
+
     def test_names(self):
         self.assertEqual(pretty("pion_pkg_0L12__xe8_xaf_xbb_fn_read", {}), "读::read")
         self.assertEqual(pretty("pion_pkg_aio_m_Io__take__mono_Int", {}), "aio::Io::take[Int]")

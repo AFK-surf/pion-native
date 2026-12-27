@@ -847,6 +847,9 @@ fn works(io : aio::Io) -> Unit {
 fn profile(world : World) -> Unit {
   for cores in [1, 2] {
     let io = open(world, cores~)
+    if cores == 1 {
+      places(io) // --profile also builds with --release
+    }
     io.group(fn(g) {
       for _ in 0..<4 {
         must(io.start(g, fn() { works(io) }), "start")

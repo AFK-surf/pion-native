@@ -268,16 +268,20 @@ Here two workers wait for work on a channel. The third task went to sleep holdin
        demo::run, closure 1.2 +0x14
 
     1  aio::Io::sleep
-       a closure +0x1e
+       a closure hbfab23bf +0x1e
        aio::Io::lock[Int, Unit] +0xa9
        demo::keeps_the_lock +0x37
        demo::run, closure 1.4 +0x14
 ```
 
 Read each group from the top down. The number counts tasks with the same call stack. Next to it is what they wait
-for, then the functions that called it. `+0x5e` is a byte offset in the function. A closure is numbered within the
-function that made it. There are no line numbers or elapsed times. A program built with `--strip` has addresses
-in place of names. Keep a copy with the names to look them up.
+for, then the functions that called it. `+0x5e` is a byte offset in the function. There are no line numbers or
+elapsed times. A program built with `--strip` has addresses in place of names. Keep a copy with the names to look them up.
+
+A closure is usually numbered within the function that made it. When the compiler shares code between closures,
+the symbol can lose the name of that function. In that case, look up `a closure hbfab23bf` in the output of `nm`
+by searching for `pion_clo_hbfab23bf`. The prefix helps tell different functions apart. It cannot distinguish
+two places that use the very same code.
 
 To ask from outside a program on Linux or macOS, import `os` and add this once at startup.
 
@@ -287,7 +291,8 @@ io.print_tasks_on(os::sigusr1())?
 
 Send `kill -USR1` followed by the process ID. A separate thread writes the same report to standard error, even
 when one task keeps all others from running. Several requests can produce one report. If the signal already has
-a handler or is ignored, the call returns `Os(16)` and leaves it alone. A child of `fork` must register again.
+a handler or is ignored, the call returns `Os(16)` and leaves it alone. As with other signals, delivery can make
+C calls such as `sleep` or `poll` return early. A child of `fork` must register again.
 On Windows use `io.tasks()` or a debugger. Windows has no `SIGUSR1`.
 
 The report covers all `Io`s in the process. It shows call stacks for `Fibers`. Tasks with a thread each are counted

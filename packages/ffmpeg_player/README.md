@@ -230,6 +230,7 @@ What a program written for an older version may notice, and what to do about it.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.3.0 | While a slider was dragged, mostly no picture came until it rested: one that was ready only after the program had called `seek` again was thrown away. A film in memory gave no other than the exact one | A file or a film in memory gives pictures on the way, each nearer to the target than the one shown, and the exact one comes last ([more](#in-a-window)). A `seek` to the place that the last `seek` is still going to changes nothing | Nothing. A program that takes the first `New` after a `seek` for the exact picture should look at its `pts_us` |
 
 ## Licence
 

@@ -894,14 +894,15 @@ static void put_where(text *t, const program *g, uint32_t at) { /* one of the fu
 #define NAME_MOST 448
 _Static_assert((DEEP + 1) * (NAME_MOST + 32) * SPOTS_TOLD + 16384 < TEXT_MOST, "room for all the lines");
 static void put_function(text *t, const program *g, uint32_t at, int what) {
-  text line = {t->at, t->at + NAME_MOST, 0};
+  char *start = t->at;
+  text line = {start, start + NAME_MOST, 0};
   if (what) put_what(&line, g, at);
   else put_where(&line, g, at);
   t->at = line.at;
   t->bare |= line.bare;
   if (line.at == line.end) {
     t->at -= 3;
-    while (((uint8_t)*t->at & 0xc0) == 0x80) t->at--;
+    while (t->at > start && ((uint8_t)*t->at & 0xc0) == 0x80) t->at--;
     put(t, "...");
   }
 }
@@ -1187,6 +1188,31 @@ int32_t pion_aio_print_tasks_on(int32_t sig) {
 #endif
 
 #ifdef PION_AIO_TESTING
+/* A name made of continuation bytes must not take a byte off the preceding line. */
+int32_t pion_aio_test_places(void) {
+  char raw[NAME_MOST + 1], out[NAME_MOST + 1];
+  memset(raw, 0x80, NAME_MOST);
+  raw[NAME_MOST] = 0;
+  uint64_t at = 0;
+  program g = {.names = raw, .starts = &at, .n = 1, .end = 16};
+  text t = {out + 1, out + sizeof out, 0};
+  out[0] = ' ';
+  put_function(&t, &g, 4, 1);
+  if (t.at != out + 4 || memcmp(out, " ...", 4)) return 1;
+#ifdef FIBERS
+  /* BLR x1 (TLS), BLR x9 (the task), B (fiber_done), BLR x0 in the next function. */
+  uint32_t code[] = {0xd63f0020, 0xd63f0120, 0x14000000, 0xd63f0000};
+  g = (program){.text = (uintptr_t)code};
+  if (last_blr(&g, 0, sizeof code) != 8 || last_blr(&g, 4, sizeof code) != 8) return 2;
+  code[2] = 0xd65f03c0; /* ret */
+  if (last_blr(&g, 0, sizeof code) != 8) return 3;
+  at = UINT64_C(4) << 32;
+  g.starts = &at;
+  g.n = 1;
+  if (last_blr(&g, 0, sizeof code) != 4) return 4;
+#endif
+  return 0;
+}
 /* What a function is called in the text, up to `room` bytes: so many. */
 int32_t pion_aio_test_name(const char *raw, char *to, int32_t room) {
   const program *g = program_get();

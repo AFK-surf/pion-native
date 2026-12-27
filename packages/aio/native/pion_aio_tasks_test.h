@@ -2,7 +2,7 @@
  * `pion_aio_fiber_test.h`. The text tells the functions that Pion made, which it knows by their names: here some of C are called like
  * that. */
 int32_t pion_aio_test_name(const char *raw, char *to, int32_t room), pion_aio_test_code(const void *code, int32_t size, int32_t start, int32_t at);
-int32_t pion_aio_test_numbers(void), pion_aio_test_backs(void), pion_aio_test_news(void);
+int32_t pion_aio_test_places(void), pion_aio_test_numbers(void), pion_aio_test_backs(void), pion_aio_test_news(void);
 void pion_aio_test_on_piece(void (*f)(const void *, size_t), int32_t bytes), pion_aio_test_on_switch(void (*f)(void)), pion_aio_test_on_over(void (*f)(void));
 /* Without how far into each function that is. */
 static char *without_offsets(char *text, int32_t n) {
@@ -310,6 +310,7 @@ static void test_told_code(void) {
 }
 
 static void test_told_tables(void) {
+  IS(pion_aio_test_places(), 0);
   IS(pion_aio_test_numbers(), 0);
   IS(pion_aio_test_backs(), 0);
   static const struct { const char *name, *want; } cases[] = {

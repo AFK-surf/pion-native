@@ -793,8 +793,9 @@ test('the plan counts the copied pictures even when they are decoded before they
           const room = copy.reserveBytes - rest;
           assert.ok(encoded > 0 && encoded <= room, `${of}, ${room} reserved for new pictures, ${encoded} written`);
         }
-        assert.ok(bytes - encoded <= rest, `${of}, ${rest} for the rest of the file, ${bytes - encoded} written`);
-        if (sound !== 'encode' && !copy.smart) assert.ok(copy.bytes - bytes < key / 2, `a picture too many was counted: ${of}, a key picture has ${key}`);
+        const written = bytes - encoded;
+        assert.ok(written <= rest, `${of}, ${rest} for the rest of the file, ${written} written`);
+        if (sound !== 'encode') assert.ok(rest - written < key / 2, `a picture too many was counted: ${of}, ${rest - written} spare for the rest, a key picture has ${key}`);
       }
     }
   }

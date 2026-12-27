@@ -117,11 +117,11 @@ static int may_change(const AVFilterContext *ctx, int offset) {
 
 // The filter that `target` names: one of the graph's description, by its own name ("volume"), by the one it got there
 // ("music" of "volume@music"), or by both. NULL when there is none, or more than one.
-static AVFilterContext *find_target(const AVFilterGraph *graph, const char *target) {
+static AVFilterContext *find_target(const filter_t *f, const char *target) {
     AVFilterContext *found = NULL;
     const char *at = strchr(target, '@');
-    for (unsigned i = 0; i < graph->nb_filters; i++) {
-        AVFilterContext *ctx = graph->filters[i];
+    for (unsigned i = 0; i < f->described; i++) {
+        AVFilterContext *ctx = f->graph->filters[i];
         const char *kind = ctx->filter->name, *name = ctx->name != NULL ? ctx->name : "";
         int is = at != NULL ? strlen(kind) == (size_t)(at - target) && strncmp(kind, target, (size_t)(at - target)) == 0 &&
                                   strcmp(name, at + 1) == 0
@@ -232,7 +232,7 @@ static int is_same_link(const AVFilterLink *a, const AVFilterLink *b) {
 }
 
 // What a filter needs beyond what FFmpeg checks.
-static int check_change(AVFilterContext *ctx, const AVOption *o, const char *value) {
+static int check_change(const filter_t *filter, AVFilterContext *ctx, const AVOption *o, const char *value) {
     const char *name = ctx->filter->name;
     double to = 0;
     int rc = read_number(ctx, o, value, &to);
@@ -273,6 +273,16 @@ static int check_change(AVFilterContext *ctx, const AVOption *o, const char *val
         return check_points(ctx, value);
     } else if (strcmp(name, "gblur") == 0) {
         return to >= 0 ? 0 : AVERROR(ERANGE); // -1 stands for the other one, but only at the start
+    } else if (strcmp(name, "crop") == 0) {
+        if (crop_was_spread(ctx, filter->described) && uses_subsampling(value)) {
+            why_says(PION_FFMPEG_E_COMMAND_VALUE,
+                     "crop cannot take `hsub` or `vsub` in a command once its format was widened for an odd `x`");
+            return AVERROR(ERANGE);
+        }
+        if (strcmp(o->name, "x") == 0 && crop_fails(ctx, value)) {
+            crop_says(ctx, PION_FFMPEG_E_COMMAND_VALUE);
+            return AVERROR(ERANGE);
+        }
     }
     return 0;
 }
@@ -323,7 +333,7 @@ static int32_t change_option(filter_t *f, AVFilterContext *ctx, const char *opti
         return why_says(PION_FFMPEG_E_FILTER_REFUSED, "the option %s of the filter %s cannot be changed while it runs", o->name,
                         ctx->filter->name);
     }
-    int rc = check_change(ctx, o, value);
+    int rc = check_change(f, ctx, o, value);
     if (rc < 0) {
         return rc == AVERROR(ENOMEM) ? PION_FFMPEG_E_NOMEM : PION_FFMPEG_E_COMMAND_VALUE;
     }
@@ -384,7 +394,7 @@ int32_t pion_ffmpeg_filter_command(int64_t h, const char *target, int64_t target
         release(s);
         return failed;
     }
-    AVFilterContext *ctx = find_target(f->graph, target);
+    AVFilterContext *ctx = find_target(f, target);
     int32_t st = ctx == NULL                      ? PION_FFMPEG_E_COMMAND_TARGET
                  : strcmp(option, "enable") == 0 ? change_enable(ctx, value)
                                                  : change_option(f, ctx, option, value);

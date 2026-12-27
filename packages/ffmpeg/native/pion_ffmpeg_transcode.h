@@ -1205,9 +1205,9 @@ static int put_turn(AVFilterGraph *g, const int32_t *m, AVFilterContext **last, 
     if (fabs(angle - 270) < 1) {
         return put_filter(g, "transpose", m[3] < 0 ? "clock_flip" : "cclock", last, pad);
     }
-    if (fabs(angle - 180) < 1) {
-        int rc = m[0] < 0 ? put_filter(g, "hflip", NULL, last, pad) : 0;
-        return rc >= 0 && m[4] < 0 ? put_filter(g, "vflip", NULL, last, pad) : rc;
+    if (fabs(angle - 180) < 1) { // `hflip` last, since that draws a picture, and `vflip` hands one on that lies upside down
+        int rc = m[4] < 0 ? put_filter(g, "vflip", NULL, last, pad) : 0;
+        return rc >= 0 && m[0] < 0 ? put_filter(g, "hflip", NULL, last, pad) : rc;
     }
     if (fabs(angle) > 1) {
         char args[64];
@@ -1754,6 +1754,30 @@ static int is_like(const tc_end_t *in, const AVFrame *f) {
            (own == NULL || own->size < sizeof(in->matrix) || (in->has_matrix && memcmp(own->data, in->matrix, sizeof(in->matrix)) == 0));
 }
 
+// A copy of `f` in its place, where it lies upside down, as some decoders and `vflip` give it: for what goes wrong with one like
+// that.
+static int set_right(AVFrame *f) {
+    if (f->hw_frames_ctx != NULL || f->linesize[0] >= 0) {
+        return 0;
+    }
+    AVFrame *copy = av_frame_alloc();
+    if (copy == NULL) {
+        return AVERROR(ENOMEM);
+    }
+    copy->format = f->format;
+    copy->width = f->width;
+    copy->height = f->height;
+    int rc = av_frame_get_buffer(copy, 0);
+    rc = rc < 0 ? rc : av_frame_copy(copy, f);
+    rc = rc < 0 ? rc : av_frame_copy_props(copy, f);
+    if (rc >= 0) {
+        av_frame_unref(f);
+        av_frame_move_ref(f, copy);
+    }
+    av_frame_free(&copy);
+    return rc;
+}
+
 static int give_source(transcode_t *t, tc_end_t *in, AVFrame *f) {
     if (in->turned) {
         av_frame_remove_side_data(f, AV_FRAME_DATA_DISPLAYMATRIX);
@@ -1763,7 +1787,8 @@ static int give_source(transcode_t *t, tc_end_t *in, AVFrame *f) {
     f->pts = av_rescale_q(f->pts, f->time_base, in->like->time_base);
     *frame_ticks(f) = av_rescale_q(*frame_ticks(f), f->time_base, in->like->time_base);
     f->time_base = in->like->time_base;
-    return HEAR(&t->text, av_buffersrc_add_frame_flags(in->src, f, AV_BUFFERSRC_FLAG_PUSH));
+    int rc = set_right(f);
+    return rc < 0 ? rc : HEAR(&t->text, av_buffersrc_add_frame_flags(in->src, f, AV_BUFFERSRC_FLAG_PUSH));
 }
 
 static void fix_lane(tc_lane_t *l, AVFilterContext *sink, int fallback_sw_fmt) {
@@ -2445,6 +2470,12 @@ static int32_t tc_encode(tc_lane_t *l, AVFrame *f) {
         }
         if (f->sample_aspect_ratio.num != 0) {
             c->sample_aspect_ratio = f->sample_aspect_ratio;
+        }
+        if (is_svt(c->codec)) {
+            int rc = set_right(f);
+            if (rc < 0) {
+                return status_of(rc);
+            }
         }
         if (f->hw_frames_ctx == NULL && c->hw_frames_ctx != NULL) {
             if (l->surface == NULL && (l->surface = av_frame_alloc()) == NULL) {

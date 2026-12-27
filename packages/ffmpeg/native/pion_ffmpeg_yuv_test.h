@@ -200,9 +200,12 @@ static void test_yuv_twice(void) {
                 {TWO("yuv420p") "xstack=grid=1x2", 33},
                 {TWO("yuv420p") "xstack=grid=1x2,vflip", 33},
                 {TWO("yuv420p") "framepack=lines", 33},
-                {TWO("yuv420p") "framepack=lines,vflip", 33}};
+                {TWO("yuv420p") "framepack=lines,vflip", 33},
+                {TWO("yuva420p") "framepack", H},
+                {TWO("yuva420p") "framepack=tab,vflip", H},
+                {"format=yuv420p,datascope=size=8x8:axis=1", H}};
 #undef TWO
-    int drawn = 0, refused = 0;
+    int drawn = 0, refused = 0, lacking = 0;
     for (size_t i = 0; i < FF_ARRAY_ELEMS(rows); i++) {
         const char *text = rows[i].text;
         const int h = rows[i].h;
@@ -229,12 +232,13 @@ static void test_yuv_twice(void) {
             expect_near(text, out[0], out[1], (int)(shown[0][1] * shown[0][2]), 8, 0.6);
             drawn++;
         }
-        refused += f[0] == PION_FFMPEG_E_BAD_GRAPH;
+        refused += f[0] == PION_FFMPEG_E_BAD_GRAPH || f[0] == PION_FFMPEG_E_LIMIT;
+        lacking += f[0] == PION_FFMPEG_E_NO_FILTER; // in a slim build
         pion_ffmpeg_free(out[0]);
         pion_ffmpeg_free(out[1]);
         free(rgba);
     }
-    CHECK(drawn >= 1 && refused >= 3); // a slim build has no more
+    CHECK(drawn >= 9 && refused + lacking >= 3);
     printf("ok yuv twice: %d drawn, %d refused\n", drawn, refused);
 }
 

@@ -356,7 +356,7 @@ static void test_scopes_together(void) {
         {"format=yuv444p,scale=256:256," FOUR, 1},
         {"scale=256:256," FOUR, 1},
         {"split[a][b];[a]waveform[c];[b]scale=64:256[d];[c][d]hstack", 1},
-        {"split[a][b];[a]drawbox,waveform[c];[b]negate,vectorscope[d];[c][d]hstack", 1},
+        {"split[a][b];[a]drawbox,waveform[c];[b]negate,vectorscope[d];[c][d]hstack", 2},
         {"waveform,histogram", 1},
         {"drawbox,waveform,negate,histogram", 1},
         {"drawbox,histogram,negate,waveform=filter=flat", 0}, // who takes no RGB goes by YUV, and that was right
@@ -384,7 +384,7 @@ static void test_scopes_together(void) {
         {"format=yuv420p,negate,waveform,tile=2x1", 1},
         {"format=yuv420p,negate,histogram,tile=2x1", 1},
         {"format=yuv420p10,thistogram,extractplanes=y,datascope=s=160x120", 1},
-        {"format=yuv444p,waveform,vectorscope,split[a][b];[a]null[c];[c][b]streamselect=map=1", 1},
+        {"format=yuv444p,waveform,vectorscope,split[a][b];[a]null[c];[c][b]streamselect=map=1", 2},
         {"format=yuv444p,histogram,waveform,tile=2x1", 1},
         {"extractplanes=r,vectorscope=m=color3,split[a][b];[a]null[c];[b]extractplanes=r[d];[c][d]concat", 1},
         {"extractplanes=g,histogram,tile=2x1", 0},
@@ -475,7 +475,7 @@ static void test_scopes_together(void) {
         {"[in]nullsink;sine=d=1,showwaves=s=64x48,scale,histogram",
          "[in]nullsink;sine=d=1,showwaves=s=64x48,format=rgba,scale,histogram"},
     };
-    for (size_t i = 0; i < FF_ARRAY_ELEMS(SPELT) && LIBAVFILTER_VERSION_MAJOR >= 10; i++) {
+    for (size_t i = LIBAVFILTER_VERSION_MAJOR >= 10 ? 0 : 2; i < FF_ARRAY_ELEMS(SPELT); i++) {
         scoped_t a, b;
         see_scope(SPELT[i][0], &a);
         see_scope(SPELT[i][1], &b);

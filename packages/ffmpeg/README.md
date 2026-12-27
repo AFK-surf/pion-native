@@ -933,6 +933,7 @@ f.command("drawtext", "text", "0:01")? // not escaped
 - **`streamselect`, `astreamselect`**: only between inputs of the same size and format.
 - **`curves`**: the points of a colour, not `preset` or a file.
 - **`gblur`**: while `sigma` and `sigmaV` are the same, a change of `sigma` changes both, even if the graph gave both. Set `sigmaV` again after it to keep another one.
+- **`crop`**: with `exact=1` in formats with half the columns of colour and two bytes or more per colour (`nv12`, `yuv420p10`), changing `x` to an odd number or an expression that varies per picture is `Other(COMMAND_VALUE)` unless the graph already opened with one.
 
 <details>
 <summary>What can be changed</summary>
@@ -1146,13 +1147,16 @@ fr.close()?
 - A graph must not have a loop, where something comes back to a filter it went through (`BadGraph`): with `amix` and `acrossfade`, for two, FFmpeg would hang or take all memory. That leaves out `feedback`, which needs one. At most 1024 filters (`Limit`).
 - A graph may still take any time and memory it likes. Put numbers of strangers into one, never their text.
 - Pictures above 2^28 pixels or 65,535 on a side are refused (`Limit`).
-- `gblur` refuses a very small picture on x86-64 (`Limit`), which FFmpeg 5.1 to 9.1 would draw wrong: one with a plane of a single row or of few columns (in `yuv420p` the planes of colour have half the size). From 68x8 on every picture works: make a smaller one larger with `scale` or `pad` first.
-- Some filters crash or draw wrong in FFmpeg 5.1 to 9.1 with a size or an option that looks like any other. Such a graph is refused, and `message()` says what to write instead:
+- `gblur` draws very small pictures on x86-64 right for a single step in integer formats, and refuses them (`Limit`) with more steps, floating point, or an FFmpeg build lacking `tile` or `fillborders`: from 68x8 on every picture works.
+- Filters that crash or draw wrong in FFmpeg 5.1 to 9.1 beside `vflip` or `vectorscope`, behind `crop` or `untile` in floating point (`lut3d`, `haldclut`), with odd sizes in subsampled or packed colour formats (`vstack`, `hstack`, `xstack`, `framepack=lines`, `colormatrix`, `tinterlace`, `kerndeint`, `waveform` with `lowpass`), with `crop=exact=1` at an odd `x`, or with opacity of `ya8`/`ya16` (`alphaextract`, `extractplanes`) are worked around where the picture comes out right, and refused with what to write instead where the FFmpeg build lacks the helper filters.
+- Where a graph cannot be worked around, it is refused and `message()` says what to write instead:
 
   | Filter | Refused | What works |
   | --- | --- | --- |
-  | `vstack`, `xstack`, `framepack=lines` | Several odd heights in `yuv420p`, `nv12` and other formats with half the rows of colour, where this FFmpeg gets it wrong (`BadGraph`) | `scale=640:-2`, which makes them even, or `format=yuv444p` before each input |
+  | `crop` | `exact=1` at an odd or varying `x` in `nv12`/`yuv420p10` when any expression uses `hsub`/`vsub` (`BadGraph`) | `format=yuv444p` (or `yuv444p10`) before it with numbers instead of `hsub`/`vsub` |
   | `framepack` | Pictures with opacity, except with `frameseq` and `columns` (`BadGraph`) | `format=yuv420p` or `format=gbrp` before each input |
+  | `kerndeint` | Fewer than 4 rows of colour (`Limit`) | At least 7 rows in `yuv420p`, or more |
+  | `waveform` | `lowpass` with `display=parade` and more than one component at an odd subsampled width or height (`BadGraph`) | `scale=W:H` as `message()` names |
   | `minterpolate` | `mc_mode=aobmc` where the size is no multiple of its blocks (16), as with 1920x1080, before FFmpeg 5.1.11, 6.1.7, 7.1.6, 8.0.4, 8.1.4 and 9.0.3 (`BadGraph`) | `mc_mode=obmc`, or `me_mode=bidir` |
   | `ahistogram` | `hmode=sign` with an even width, as its own size has, unless with `ascale=lin`; `dmode=separate` with `rheight=1` or a single row (`BadGraph`) | `size=1281x720,scale=1280:720`; `rheight=0.9` |
   | `datascope` | `axis=1` in a picture without room for the numbers (`Limit`) | The size that `message()` names |

@@ -1,0 +1,2 @@
+| On Windows with `Fibers`, when one task waited to receive and another one to send at the same connection, only the one that began to wait first was told of anything. The other one could wait until its time was over, or for ever: a long `send` did not end, though the peer read all of it | Each goes on once there is what it waits for | Nothing |
+| 在 Windows 上用 `Fibers` 时，一个任务在等着收、另一个任务在等着发，用的是同一条连接：只有先开始等的那个会被叫醒，另一个可能一直等到超时，没设时限就永远等下去，比如一次很长的 `send`，对方全读走了它也不结束 | 等的东西一到，各自都会接着跑 | 不用改 |

@@ -79,11 +79,12 @@ before(async () => {
   server = await serve(0, { '/media/': `${dir}/` });
   chrome = await launch({ args: ['--disable-gpu', '--autoplay-policy=no-user-gesture-required'] });
   page = await enginePage(chrome);
-  await onceIn('fixtures-base', ['box.mkv', 'round.mkv', 'wide.mkv', 'deep.mkv', 'box.mp4', 'round.mp4', 'turned.mp4'], async () => {
+  await onceIn('fixtures-base', ['box.mkv', 'round.mkv', 'wide.mkv', 'deep.mkv', 'small.mkv', 'box.mp4', 'round.mp4', 'small.mp4', 'turned.mp4'], async () => {
     await Promise.all([
+      ffmpeg('-f', 'lavfi', '-i', 'color=c=gray:s=320x192:r=25:d=0.2', '-c:v', 'ffv1', join(dir, 'small.mkv')),
       film('box.mkv'), film('round.mkv', { shape: 'round' }), film('wide.mkv', { pixels: 'yuv422p' }), film('deep.mkv', { shape: 'round', pixels: 'yuv420p10le' }),
     ]);
-    for (const name of ['box', 'round']) await exported(`${name}.mkv`, {}, `${name}.mp4`, { copy: 'never', videoBitRate: 12e6 }, 'browser');
+    for (const name of ['box', 'round', 'small']) await exported(`${name}.mkv`, {}, `${name}.mp4`, { copy: 'never', videoBitRate: 12e6 }, 'browser');
     await ffmpeg('-display_rotation', '90', '-i', join(dir, 'box.mp4'), '-c', 'copy', join(dir, 'turned.mp4'));
   });
 });
@@ -138,19 +139,23 @@ async function enginePage(chrome) {
 const cardPage = async () => {
   withCard ??= launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', '--autoplay-policy=no-user-gesture-required'] }).then(async (chrome) => {
     const page = await enginePage(chrome);
-    // Linux Chrome <=158 on SwiftShader tints the bottom row (y = H - 1) of 4:2:0 VideoFrame textures green on
-    // gl.texImage2D (zero-chroma border read, fixed in Chrome 159), even on secret-free frames. Detect that exact
-    // 1-row green tint on a bare secret-free frame; when present, measure only the magenta half of the checkerboard
-    // on this page (every covered block is 50% pure magenta), keeping the 0.15 threshold unchanged.
+    // Chrome <=158 on SwiftShader tints the bottom row (y = H - 1) of 4:2:0 VideoFrame textures green on gl.texImage2D
+    // (zero-chroma border read, fixed in Chrome 159), even on secret-free frames: those that Chrome decoded itself, which
+    // have two more rows than are shown. On Linux that is every film; on a Mac only a small one, and the system decodes one
+    // as large as box.mp4. So look at a bare secret-free frame of each. When one has that exact 1-row green tint, measure
+    // only the magenta half of the checkerboard on this page (every covered block is 50% pure magenta), keeping the 0.15
+    // threshold unchanged.
     const tintedBottomRow = await page.run(async (threshold) => {
-      const bare = pixels(await (await open('card', 'box.mp4')).frame(0, { edit: {}, maxWidth: 640, maxHeight: 640 }));
       let [greenBot, greenBody, magentaAll] = [0, 0, 0];
-      const last = (bare.height - 1) * bare.width * 4;
-      for (let i = 0; i < bare.data.length; i += 4) {
-        const diff = (bare.data[i] + bare.data[i + 2]) / 2 - bare.data[i + 1];
-        if (diff > magentaAll) magentaAll = diff;
-        if (i >= last) greenBot = Math.max(greenBot, -diff);
-        else greenBody = Math.max(greenBody, -diff);
+      for (const name of ['box.mp4', 'small.mp4']) {
+        const bare = pixels(await (await open('card', name)).frame(0, { edit: {}, maxWidth: 640, maxHeight: 640 }));
+        const last = (bare.height - 1) * bare.width * 4;
+        for (let i = 0; i < bare.data.length; i += 4) {
+          const diff = (bare.data[i] + bare.data[i + 2]) / 2 - bare.data[i + 1];
+          if (diff > magentaAll) magentaAll = diff;
+          if (i >= last) greenBot = Math.max(greenBot, -diff);
+          else greenBody = Math.max(greenBody, -diff);
+        }
       }
       if (greenBot / 255 > threshold && greenBody / 255 <= 0.05 && magentaAll / 255 <= 0.05) {
         window.left = ({ data, width }) => {

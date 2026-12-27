@@ -15,8 +15,26 @@
 
 #include <libavutil/csp.h>
 
+// Four numbers at once, in a form that GCC and clang turn into whatever the target has.
+typedef float four_t __attribute__((vector_size(16)));
+typedef int32_t which_t __attribute__((vector_size(16)));
+
+static inline four_t four(float x) {
+    return (four_t){x, x, x, x};
+}
+
+static inline four_t either(which_t is, four_t a, four_t b) {
+    return (four_t)((is & (which_t)a) | (~is & (which_t)b));
+}
+
+static inline four_t between(four_t x, float least, float most) {
+    x = either(x > four(least), x, four(least));
+    return either(x < four(most), x, four(most));
+}
+
 #include "pion_ffmpeg_web_view.h"
 #include "pion_ffmpeg_web_behind.h"
+#include "pion_ffmpeg_web_overlay.h"
 
 // No other kind of the bridge may have this number: its handles would pass for jobs. 4 is that of its remuxers.
 #define PION_FFMPEG_SLOT_JOB 8u
@@ -459,38 +477,11 @@ typedef struct copied {
     smart_audio_t smart;
 } copied_t;
 
-// An image that lies on the pictures of the output for a while, made ready to be laid on yuv420p: of each pixel, and of
-// the colours of each four, how much of what is below stays, and what comes on top of that, times 255.
-typedef struct overlay {
-    int64_t from_us, until_us; // in the output
-    int x, y, width, height;   // all even
-    uint8_t *stays[2];         // of the light and of the colours; NULL until the first picture it lies on
-    uint16_t *adds[3];
-    uint8_t *packed; // the image as it was given, by `pack`, until then
-    int left, top;   // of the pixels at its left and above it, 1 where it begins between those that share colours
-    int given_width, given_height;
-    int nth;              // of all that were given: it lies on those before it
-    struct overlay *next; // in the list that it is in
-} overlay_t;
-
-static void overlay_free(overlay_t *o) {
-    free(o->adds[0]); // and what the others point to
-    free(o->packed);
-    free(o);
-}
-
-static void overlays_free(overlay_t *o) {
-    while (o != NULL) {
-        overlay_t *next = o->next;
-        overlay_free(o);
-        o = next;
-    }
-}
-
-// A piece of the frame, which alone is seen in the frames from `first` to `end`, see pion_ffmpeg_web_job_views.
+// A piece of the frame, which alone is seen in the frames from `first` to `end`, see pion_ffmpeg_web_job_views: only `x`, `y` and
+// `width` of `at`; or, with `on`, what they are of a picture in the picture that is on its way (`from` and `on` of `view`).
 typedef struct piece {
     int64_t first, end;
-    double x, y, width;
+    rect_t at, on;
 } piece_t;
 
 // A picture that waits, since what is made of it depends on the frames in which it is shown.
@@ -591,7 +582,7 @@ typedef struct job {
     int64_t cover[PION_FFMPEG_COVER_CELLS];
     int is_covered;             // by the next job_join
     uint8_t *mask;              // how much there is of `above`: of the brightness, and behind it of the colours
-    int64_t mask_of[4];         // the width, height, radius and opacity that `mask` was made for
+    int64_t mask_of[8];         // the width, height, radius and opacity that `mask` was made for, and the part of it that is shown
     AVFrame *sound;             // and the caller of a preview the sound here
     int64_t sound_at;           // the samples that the filters got, at first_sound's rate
     int64_t part_sound_at;      // and those of the current part that the filters for its speed got
@@ -838,115 +829,6 @@ static void moved(job_t *j, int64_t frames, AVRational tick) {
     }
 }
 
-// `below` with what lies on it. The sum, at most 65535, is divided by 255 and rounded without a division.
-static void lay_row(uint8_t *below, const uint8_t *stays, const uint16_t *adds, int n) {
-    for (int i = 0; i < n; i++) {
-        const uint16_t v = (uint16_t)(below[i] * stays[i] + adds[i] + 128);
-        below[i] = (uint8_t)((uint16_t)(v + (v >> 8)) >> 8);
-    }
-}
-
-// `n` pixels, those that are alike one after the other as one. An image of words is nearly all of them, and a video can
-// have thousands: each piece is a number and that many pixels, or, with the highest bit set, one that is there so many times.
-static uint8_t *pack(const uint8_t *rgba, size_t n) {
-    size_t size = 0;
-    uint8_t *out = NULL;
-    for (int writes = 0; writes < 2; writes++) {
-        size_t to = 0;
-        for (size_t i = 0; i < n;) {
-            size_t same = 1;
-            while (i + same < n && same < 128 && memcmp(rgba + i * 4, rgba + (i + same) * 4, 4) == 0) {
-                same++;
-            }
-            size_t others = 0;
-            while (same < 2 && i + others < n && others < 128 &&
-                   (i + others + 1 == n || memcmp(rgba + (i + others) * 4, rgba + (i + others + 1) * 4, 4) != 0)) {
-                others++;
-            }
-            const size_t bytes = same < 2 ? others * 4 : 4;
-            if (writes) {
-                out[to] = (uint8_t)(same < 2 ? others - 1 : 128 + same - 1);
-                memcpy(out + to + 1, rgba + i * 4, bytes);
-            }
-            to += 1 + bytes;
-            i += same < 2 ? others : same;
-        }
-        size = to;
-        if (!writes && (out = malloc(size)) == NULL) {
-            return NULL;
-        }
-    }
-    return out;
-}
-
-static void unpack(const uint8_t *packed, uint8_t *rgba, size_t n) {
-    for (size_t i = 0; i < n;) {
-        const size_t many = (size_t)(*packed & 127) + 1;
-        if (*packed++ & 128) {
-            for (size_t k = 0; k < many; k++) {
-                memcpy(rgba + (i + k) * 4, packed, 4);
-            }
-            packed += 4;
-        } else {
-            memcpy(rgba + i * 4, packed, many * 4);
-            packed += many * 4;
-        }
-        i += many;
-    }
-}
-
-// Makes what is laid on the pictures of the image `o` was given.
-static int overlay_ready(const job_t *j, overlay_t *o) {
-    const size_t w = (size_t)o->width, tall = (size_t)o->height, n = w * tall;
-    const size_t left = (size_t)o->left, top = (size_t)o->top, width = (size_t)o->given_width, height = (size_t)o->given_height;
-    uint8_t *rgba = malloc(width * height * 4);
-    uint16_t *adds = calloc(1, n * 2 + n / 4 * 2 * 2 + n + n / 4);
-    if (rgba == NULL || adds == NULL) {
-        free(rgba);
-        free(adds);
-        return AVERROR(ENOMEM);
-    }
-    unpack(o->packed, rgba, width * height);
-    free(o->packed);
-    o->packed = NULL;
-    o->adds[0] = adds;
-    o->adds[1] = o->adds[0] + n;
-    o->adds[2] = o->adds[1] + n / 4;
-    o->stays[0] = (uint8_t *)(o->adds[2] + n / 4);
-    o->stays[1] = o->stays[0] + n;
-    // Light and colours in studio range, in the matrix of the output.
-    const AVLumaCoefficients *of = av_csp_luma_coeffs_from_avcsp(j->bt709 ? AVCOL_SPC_BT709 : AVCOL_SPC_SMPTE170M);
-    const double kr = av_q2d(of->cr), kg = av_q2d(of->cg), kb = av_q2d(of->cb);
-    memset(o->stays[0], 255, n);
-    for (size_t row = 0; row < tall; row += 2) {
-        for (size_t col = 0; col < w; col += 2) {
-            int alpha = 0;
-            double u = 0, v = 0; // of the four, each times its alpha
-            for (size_t i = 0; i < 4; i++) {
-                const size_t to_x = col + (i & 1), to_y = row + (i >> 1);
-                if (to_x < left || to_y < top || to_x >= left + width || to_y >= top + height) {
-                    continue;
-                }
-                const uint8_t *p = rgba + ((to_y - top) * width + to_x - left) * 4;
-                const double light = kr * p[0] + kg * p[1] + kb * p[2];
-                o->stays[0][to_y * w + to_x] = (uint8_t)(255 - p[3]);
-                o->adds[0][to_y * w + to_x] = (uint16_t)lrint((16 + light * 219 / 255) * p[3]);
-                alpha += p[3];
-                u += (128 + (p[2] - light) / (2 * (1 - kb)) * 224 / 255) * p[3];
-                v += (128 + (p[0] - light) / (2 * (1 - kr)) * 224 / 255) * p[3];
-            }
-            const size_t to = row / 2 * (w / 2) + col / 2;
-            const int mean = (alpha + 2) / 4;
-            o->stays[1][to] = (uint8_t)(255 - mean);
-            // As much as goes away comes back, else what is below would get a tint.
-            o->adds[1][to] = (uint16_t)(alpha == 0 ? 0 : lrint(u / alpha * mean));
-            o->adds[2][to] = (uint16_t)(alpha == 0 ? 0 : lrint(v / alpha * mean));
-        }
-    }
-    free(rgba);
-    return 0;
-}
-
 static int shape_next(job_t *j);
 
 // Which frame of the output a picture of the filters is.
@@ -1080,17 +962,33 @@ static void dim_row(uint8_t *row, int light, int black, int n) {
     }
 }
 
-// How much of a pixel lies within the corners of a plane whose pixels are `1 << sub` of the picture's: by how far its middle is
-// from the round edge.
-static void make_mask(uint8_t *to, int width, int height, int sub, double radius, int opacity) {
-    const double r = radius / (1 << sub);
-    for (int y = 0; y < height; y++) {
-        const double down = FFMAX(0, r - FFMIN(y + 0.5, height - y - 0.5));
-        for (int x = 0; x < width; x++) {
-            const double across = FFMAX(0, r - FFMIN(x + 0.5, width - x - 0.5));
-            const double is_in = down > 0 && across > 0 ? av_clipd(r - sqrt(down * down + across * across) + 0.5, 0, 1) : 1;
-            to[(size_t)y * width + x] = (uint8_t)lrint(opacity * is_in);
+// How much of a pixel lies within `at`, given in those of the picture, and its corners, in a plane whose pixels are `1 << sub` of the
+// picture's: by how far its middle is from the edge.
+static void make_mask(uint8_t *to, int width, int height, int sub, rect_t at, double radius, int opacity) {
+    const double unit = 1 << sub, r = radius / unit;
+    const double left = at.x / unit, top = at.y / unit, right = (at.x + at.width) / unit, bottom = (at.y + at.height) / unit;
+    // All beyond these is nothing or as far within as the row is.
+    const double inner = FFMAX(0, r - 0.5), outer = r + 0.5;
+    const uint8_t *plain = NULL; // a row without a corner of which all is there from the top to the bottom
+    for (int y = 0; y < height; y++, to += width) {
+        const double in_y = FFMIN(y + 0.5 - top, bottom - y - 0.5), down = FFMAX(0, r - in_y);
+        const int is_plain = down == 0 && in_y >= 0.5;
+        if (is_plain && plain != NULL) {
+            memcpy(to, plain, (size_t)width);
+            continue;
         }
+        const double of_row = av_clipd(in_y + 0.5, 0, 1);
+        for (int x = 0; x < width; x++) {
+            const double in_x = FFMIN(x + 0.5 - left, right - x - 0.5), across = FFMAX(0, r - in_x);
+            double is_in = of_row * av_clipd(in_x + 0.5, 0, 1);
+            if (down > 0 && across > 0) {
+                const double far = down * down + across * across;
+                // (never more than without a corner, as it would be with hardly any)
+                is_in = FFMIN(is_in, far <= inner * inner ? 1 : far >= outer * outer ? 0 : av_clipd(r - sqrt(far) + 0.5, 0, 1));
+            }
+            to[x] = (uint8_t)lrint(opacity * is_in);
+        }
+        plain = is_plain ? to : plain;
     }
 }
 
@@ -1101,21 +999,27 @@ static int cover_held(job_t *j) {
     const int width = (int)cells[PION_FFMPEG_COVER_WIDTH], height = (int)cells[PION_FFMPEG_COVER_HEIGHT];
     const int radius = (int)cells[PION_FFMPEG_COVER_RADIUS], opacity = (int)cells[PION_FFMPEG_COVER_OPACITY];
     const int light = (int)cells[PION_FFMPEG_COVER_LIGHT];
+    const int64_t *place = cells + PION_FFMPEG_COVER_PLACE_X;
+    const int is_whole = place[2] == 0;
+    const rect_t at = is_whole ? (rect_t){0, 0, width, height}
+                               : (rect_t){(double)place[0] / 65536, (double)place[1] / 65536, (double)place[2] / 65536, (double)place[3] / 65536};
     AVFrame *f = j->held, *over = j->above;
     if (over->width != width || over->height != height || over->format != AV_PIX_FMT_YUV420P || f->format != AV_PIX_FMT_YUV420P ||
         x + width > f->width || y + height > f->height) {
         return PION_FFMPEG_E_BAD_ARG;
     }
     const size_t luma = (size_t)width * (size_t)height;
-    const int64_t of[4] = {width, height, radius, opacity};
+    const int64_t of[8] = {width, height, radius, opacity, place[0], place[1], place[2], place[3]};
     if (j->mask == NULL || memcmp(j->mask_of, of, sizeof(of)) != 0) {
-        av_freep(&j->mask);
-        j->mask = av_malloc(luma + luma / 4);
+        if (j->mask == NULL || j->mask_of[0] != width || j->mask_of[1] != height) {
+            av_freep(&j->mask);
+            j->mask = av_malloc(luma + luma / 4);
+        }
         if (j->mask == NULL) {
             return AVERROR(ENOMEM);
         }
-        make_mask(j->mask, width, height, 0, radius / 256.0, opacity);
-        make_mask(j->mask + luma, width / 2, height / 2, 1, radius / 256.0, opacity);
+        make_mask(j->mask, width, height, 0, at, radius / 256.0, opacity);
+        make_mask(j->mask + luma, width / 2, height / 2, 1, at, radius / 256.0, opacity);
         memcpy(j->mask_of, of, sizeof(of));
     }
     int rc = to_matrix(over, f->colorspace);
@@ -1131,18 +1035,22 @@ static int cover_held(job_t *j) {
         const int half = plane > 0, w = width >> half, h = height >> half;
         const uint8_t *mask = half ? j->mask + luma : j->mask;
         const int round = (radius + (256 << half) - 1) / (256 << half); // the rows that have a corner
-        for (int i = 0; i < h; i++) {
-            uint8_t *to = f->data[plane] + (ptrdiff_t)((y >> half) + i) * f->linesize[plane] + (x >> half);
-            const uint8_t *from = over->data[plane] + (ptrdiff_t)i * over->linesize[plane];
+        // The rows and columns that have anything of it.
+        const double unit = 1 << half;
+        const int top = av_clip((int)floor(at.y / unit), 0, h), bottom = av_clip((int)ceil((at.y + at.height) / unit), top, h);
+        const int left = av_clip((int)floor(at.x / unit), 0, w), n = av_clip((int)ceil((at.x + at.width) / unit), left, w) - left;
+        for (int i = top; i < bottom; i++) {
+            uint8_t *to = f->data[plane] + (ptrdiff_t)((y >> half) + i) * f->linesize[plane] + (x >> half) + left;
+            const uint8_t *from = over->data[plane] + (ptrdiff_t)i * over->linesize[plane] + left;
             if (dimmed != NULL) {
-                memcpy(dimmed, from, (size_t)w);
-                dim_row(dimmed, light, half ? 128 : 16, w);
+                memcpy(dimmed, from, (size_t)n);
+                dim_row(dimmed, light, half ? 128 : 16, n);
                 from = dimmed;
             }
-            if (opacity == 255 && i >= round && i < h - round) {
-                memcpy(to, from, (size_t)w);
+            if (is_whole && opacity == 255 && i >= round && i < h - round) {
+                memcpy(to, from, (size_t)n);
             } else {
-                cover_row(to, from, mask + (size_t)i * w, w);
+                cover_row(to, from, mask + (size_t)i * w + left, n);
             }
         }
     }
@@ -1200,28 +1108,23 @@ static int pull_video(job_t *j) {
             continue;
         }
         at = &o->next;
-        if (f->format != AV_PIX_FMT_YUV420P || o->x + o->width > f->width || o->y + o->height > f->height) {
+        if (f->format != AV_PIX_FMT_YUV420P || f->width < j->width || f->height < j->height) {
             return PION_FFMPEG_E_BAD_ARG; // the filters do not end in the pictures of the output
         }
-        if (!is_mine) {
+        const int64_t number = number_shown(j, f);
+        const int share = overlay_share(o, number);
+        if (share == 0) {
+            continue;
+        }
+        rc = overlay_ready(o, number, j->width, j->height, j->bt709);
+        if (rc >= 0 && !is_mine) {
             rc = av_frame_make_writable(f);
-            if (rc < 0) {
-                return rc;
-            }
             is_mine = 1;
         }
-        if (o->adds[0] == NULL && (rc = overlay_ready(j, o)) < 0) {
+        if (rc < 0) {
             return rc;
         }
-        for (int plane = 0; plane < 3; plane++) {
-            const int half = plane > 0;
-            const int w = o->width >> half, h = o->height >> half;
-            for (int y = 0; y < h; y++) {
-                const size_t row = (size_t)y * (size_t)w;
-                lay_row(f->data[plane] + (ptrdiff_t)((o->y >> half) + y) * f->linesize[plane] + (o->x >> half), o->stays[half] + row,
-                        o->adds[plane] + row, w);
-            }
-        }
+        overlay_lay(o, f, share);
     }
     return 1;
 }
@@ -1368,21 +1271,8 @@ static int to_matrix(AVFrame *f, enum AVColorSpace to) {
     return rc < 0 ? rc : 0;
 }
 
-// Four numbers at once, in a form that GCC and clang turn into whatever the target has.
-typedef float four_t __attribute__((vector_size(16)));
-typedef int32_t which_t __attribute__((vector_size(16)));
-
-static inline four_t four(float x) {
-    return (four_t){x, x, x, x};
-}
-
-static inline four_t either(which_t is, four_t a, four_t b) {
-    return (four_t)((is & (which_t)a) | (~is & (which_t)b));
-}
-
 static inline four_t within(four_t x) {
-    x = either(x > four(0), x, four(0));
-    return either(x < four(1), x, four(1));
+    return between(x, 0, 1);
 }
 
 static inline four_t root_of(four_t x) {
@@ -1768,18 +1658,25 @@ static const piece_t *piece_from(const job_t *j, int64_t number) {
 }
 
 // Tells the filters of our own in `c` which piece of the frame they make.
-static void tell_piece(const chain_t *c, const piece_t *p) {
+static int tell_piece(const chain_t *c, const piece_t *p) {
     for (unsigned i = 0; i < c->graph->nb_filters; i++) {
         AVFilterContext *f = c->graph->filters[i];
-        seen_t *seen = strcmp(f->filter->name, "view") == 0     ? &((view_t *)f->priv)->seen
-                       : strcmp(f->filter->name, "behind") == 0 ? &((behind_t *)f->priv)->seen
-                                                                : NULL;
+        view_t *view = strcmp(f->filter->name, "view") == 0 ? f->priv : NULL;
+        behind_t *behind = strcmp(f->filter->name, "behind") == 0 ? f->priv : NULL;
+        if (view != NULL && (view->on.width > 0) == (p->on.width > 0)) {
+            view->from = p->at;
+            view->on = p->on;
+        } else if (view != NULL || (behind != NULL && p->on.width > 0)) {
+            return PION_FFMPEG_E_BAD_ARG; // it was made for the other kind
+        }
+        seen_t *seen = p->on.width > 0 ? NULL : view != NULL ? &view->seen : behind != NULL ? &behind->seen : NULL;
         if (seen != NULL) {
-            seen->x = p->x;
-            seen->y = p->y;
-            seen->width = p->width;
+            seen->x = p->at.x;
+            seen->y = p->at.y;
+            seen->width = p->at.width;
         }
     }
+    return 0;
 }
 
 // The picture that came last is seen up to frame `end`, if that was not known.
@@ -1828,7 +1725,7 @@ static int shape_next(job_t *j) {
     use_part(j, s->part);
     chain_t *c = is_near ? &j->part_view : &j->part_video;
     if (rc >= 0 && is_near && (rc = chain_ready(c, f)) >= 0) {
-        tell_piece(c, p);
+        rc = tell_piece(c, p);
     }
     if (rc >= 0) {
         j->is_shaping = 1;
@@ -8250,14 +8147,26 @@ int32_t pion_ffmpeg_web_job_views(int64_t h, const double *views, int32_t n, int
     }
     double at = 0;
     for (int i = 0; i < n; i++) {
-        const double *v = views + (size_t)i * 5;
+        const double *v = views + (size_t)i * PION_FFMPEG_VIEW_CELLS;
         const double most = 1 + 1e-9; // as sums of shares are
         const int counts = v[0] >= at && v[1] > v[0] && v[1] <= 1e12 && v[0] == floor(v[0]) && v[1] == floor(v[1]);
-        if (!(counts && v[2] >= 0 && v[3] >= 0 && v[4] >= VIEW_LEAST && v[2] + v[4] <= most && v[3] + v[4] <= most)) { // nor what is no number
+        const piece_t p = {.at = {v[2], v[3], v[4], v[5]}, .on = {v[6], v[7], v[8], v[9]}};
+        int is_good = counts;
+        if (p.on.width == 0) {
+            is_good = is_good && p.at.x >= 0 && p.at.y >= 0 && p.at.width >= VIEW_LEAST && p.at.x + p.at.width <= most && p.at.y + p.at.width <= most;
+        } else {
+            is_good = is_good && p.at.width > 0 && p.at.height > 0 && p.on.width > 0 && p.on.height > 0;
+            for (int k = 2; k < PION_FFMPEG_VIEW_CELLS; k++) {
+                is_good = is_good && fabs(v[k]) <= 1e9;
+            }
+        }
+        if (!is_good) { // nor what is no number
             free(pieces);
             return leave(s, PION_FFMPEG_E_BAD_ARG);
         }
-        pieces[i] = (piece_t){.first = (int64_t)v[0], .end = (int64_t)v[1], .x = v[2], .y = v[3], .width = v[4]};
+        pieces[i] = p;
+        pieces[i].first = (int64_t)v[0];
+        pieces[i].end = (int64_t)v[1];
         at = v[1];
     }
     j->pieces = pieces;
@@ -8498,26 +8407,17 @@ int32_t pion_ffmpeg_web_job_push_end(int64_t h) {
     return leave(s, rc < 0 ? rc : 0);
 }
 
-int32_t pion_ffmpeg_web_job_overlay(int64_t h, const uint8_t *rgba, int32_t width, int32_t height, int32_t x, int32_t y,
+int32_t pion_ffmpeg_web_job_overlay(int64_t h, const uint8_t *rgba, int32_t width, int32_t height, const double *poses, int32_t n,
                                     int64_t from_us, int64_t until_us) {
     ENTER_JOB(j)
     // The pictures of a preview keep the matrix of their file, which is known too late for this, but for joined ones.
     const int can = j->video_index >= 0 && j->copy.mode == 0 && (!j->preview || j->joined || j->force_matrix);
-    if (rgba == NULL || width <= 0 || height <= 0 || x < 0 || y < 0 || !can || (int64_t)x + width > j->width ||
-        (int64_t)y + height > j->height || from_us < 0 || until_us <= from_us) {
-        return leave(s, PION_FFMPEG_E_BAD_ARG);
+    overlay_t *o = NULL;
+    const int rc = can ? overlay_new(&o, rgba, width, height, poses, n, from_us, until_us) : PION_FFMPEG_E_BAD_ARG;
+    if (rc < 0) {
+        return leave(s, rc);
     }
-    overlay_t *o = calloc(1, sizeof(*o));
-    uint8_t *packed = o == NULL ? NULL : pack(rgba, (size_t)width * (size_t)height);
-    if (packed == NULL) {
-        free(o);
-        return leave(s, PION_FFMPEG_E_NOMEM);
-    }
-    // Colours belong to four pixels, so the image gets an empty line where it begins or ends between them.
-    const int left = x & 1, top = y & 1;
-    *o = (overlay_t){.from_us = from_us, .until_us = until_us, .x = x - left, .y = y - top, .width = (left + width + 1) & ~1,
-                     .height = (top + height + 1) & ~1, .packed = packed, .left = left, .top = top, .given_width = width, .given_height = height,
-                     .nth = j->n_overlays++};
+    o->nth = j->n_overlays++;
     overlay_wait(j, o);
     return leave(s, 0);
 }
@@ -8885,10 +8785,17 @@ int32_t pion_ffmpeg_web_job_cover(int64_t h, int64_t side, const int64_t *cells)
     take_over(j->above, &other);
     int rc = 0;
     if (cells != NULL) {
+        const int64_t *place = cells + PION_FFMPEG_COVER_PLACE_X;
+        const int is_whole = (place[0] | place[1] | place[2] | place[3]) == 0;
         const int64_t shorter = FFMIN(cells[PION_FFMPEG_COVER_WIDTH], cells[PION_FFMPEG_COVER_HEIGHT]);
-        const int64_t max[PION_FFMPEG_COVER_CELLS] = {65535, 65535, 65535, 65535, shorter * 128, 255, 65536};
-        for (int i = 0; i < PION_FFMPEG_COVER_CELLS; i++) {
+        const int64_t round = is_whole ? shorter * 128 : FFMIN(place[2], place[3]) / 512 + 1; // both numbers are rounded there
+        const int64_t max[PION_FFMPEG_COVER_PLACE_X] = {65535, 65535, 65535, 65535, round, 255, 65536};
+        for (int i = 0; i < PION_FFMPEG_COVER_PLACE_X; i++) {
             rc = cells[i] < 0 || cells[i] > max[i] || (i <= PION_FFMPEG_COVER_HEIGHT && (cells[i] & 1) != 0) ? PION_FFMPEG_E_BAD_ARG : rc;
+        }
+        for (int i = 0; i < 4 && !is_whole; i++) {
+            const int64_t most = (int64_t)1 << 40;
+            rc = place[i] > most || place[i] < (i < 2 ? -most : 1) ? PION_FFMPEG_E_BAD_ARG : rc;
         }
         if (shorter == 0 || j->above->buf[0] == NULL || j->held->buf[0] == NULL || j->is_ready) {
             rc = PION_FFMPEG_E_BAD_ARG;

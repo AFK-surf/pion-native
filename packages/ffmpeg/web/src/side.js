@@ -19,6 +19,7 @@ class Side {
   isFed = false;
   isClosed = false;
   isKept = false; // there is a picture for whoever cannot wait for the next one
+  keptNumber = -1; // the frame that FFmpeg made it for
   error = null;
 
   /** `keep`: takes on what the job gave last. With a `card` the pictures never go through the filters, and `paint` gives them. */
@@ -29,7 +30,7 @@ class Side {
     this.job = ff.openJob(jobInputs([{ ...input, sound: false }]), null, {
       parts: this.parts, joined, video: true, audio: false, encodeOutside: true,
       width: size.width, height: size.height, fpsNum: size.fpsNum, fpsDen: size.fpsDen, videoBitRate: 0, audioBitRate: 0,
-      videoFilters: videoFilters(edit, size, { fromNumber: first }), audioFilters: '', views: card === null ? jobViews(edit, size, first, end) : [],
+      videoFilters: videoFilters(edit, size, { fromNumber: first }), audioFilters: '', views: card === null ? jobViews(edit, size, first, end, input.stream) : [],
       covers: card === null ? jobCovers(input.stream, edit, this.parts) : [],
     });
     this.timeline = card && new Timeline({ parts: this.parts, edit, size, fromNumber: first });
@@ -60,9 +61,9 @@ class Side {
       if (f === false) throw new FfmpegError(NO_PICTURE, 'no picture could be decoded');
       this.number = f.number;
       if (this.number >= this.wanted) this.bell.ring();
-      else if (this.keep) {
+      else if (this.keep && !f.isLeftOut) { // which is that of another frame once more
         this.keep(this.job);
-        this.isKept = true;
+        Object.assign(this, { isKept: true, keptNumber: f.number });
       }
     }
     return true;
@@ -234,7 +235,10 @@ export class Sides {
     const isThere = this.at(stretch, number);
     if (!isThere && !stretch.isLost && (this.played === null || this.played.isPatient(number))) return undefined;
     const side = this.open.get(stretch) ?? null;
-    return isThere || side?.isKept ? Object.assign(side, { isThere, how: stretch.how }) : null;
+    if (!isThere && !side?.isKept) return null;
+    // On its way each picture is made for one frame alone, and one that is kept has to lie where it did. The card makes the last one anew.
+    const isMade = this.played?.card || isThere;
+    return Object.assign(side, { isThere, how: stretch.how(isMade ? number : side.keptNumber) });
   }
 
   find(number) {
@@ -269,7 +273,11 @@ export class Sides {
     if (over !== null) job.cover(over.isThere ? over.job : null, { ...over.how, light });
     // The job keeps those before for as long as the frames follow each other.
     job.join(side?.isThere ? side.job : null, how, next);
-    for (const one of [side, over]) if (one !== null) one.isKept = this.played !== null;
+    for (const one of [side, over]) {
+      if (one === null) continue;
+      one.isKept = this.played !== null;
+      if (one.isThere) one.keptNumber = one.number;
+    }
     this.number = next;
     this.goOn(number);
     return true;

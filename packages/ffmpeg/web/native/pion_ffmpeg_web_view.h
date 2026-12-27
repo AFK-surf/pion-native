@@ -1,7 +1,8 @@
 // A frame of which only a piece is seen, as large as all of it: a filter of our own, `view`, included once by
 // pion_ffmpeg_web.c. It makes that piece straight from the picture of the file, whose pixels it takes where they fall.
 // FFmpeg's `crop` and `pad` cut and place by whole pixels, two at once where there are colours, so that a slow zoom goes in
-// steps; its `perspective` knows what lies between them, and takes thirty times as long.
+// steps; its `perspective` knows what lies between them, and takes thirty times as long. For the same reason it makes the frames
+// of a picture in the picture that is on its way, which lies wherever it has to in them (`on`).
 //
 // What `w` to `tent` are, says `shapeFilters` in web/src/edit.js; web/src/card.js does the same on the graphics card.
 
@@ -16,6 +17,7 @@
 
 #define VIEW_ONE (1 << 14) // what the weights of a pixel come to
 #define VIEW_LEAST 0.05    // of the frame, at the least
+#define VIEW_AROUND 8      // pixels: see `view_way`
 
 // The piece of the frame, as `viewAt` in web/src/zoom.js says it. A tilted part is made as a larger box, which `rotate` turns
 // by `angle` afterwards, and out of whose middle it cuts the frame of `framew` x `frameh`.
@@ -34,6 +36,12 @@ typedef struct seen {
         OWN_OPTION(of, "angle", seen.angle, AV_OPT_TYPE_DOUBLE, dbl, 0, -7, 7),                                                 \
         OWN_OPTION(of, "framew", seen.framew, AV_OPT_TYPE_INT, i64, 0, 0, 65536),                                               \
         OWN_OPTION(of, "frameh", seen.frameh, AV_OPT_TYPE_INT, i64, 0, 0, 65536)
+
+#define RECT_OPTIONS(of, name, field)                                                                                           \
+    OWN_OPTION(of, name "x", field.x, AV_OPT_TYPE_DOUBLE, dbl, 0, -1e9, 1e9),                                                   \
+        OWN_OPTION(of, name "y", field.y, AV_OPT_TYPE_DOUBLE, dbl, 0, -1e9, 1e9),                                               \
+        OWN_OPTION(of, name "w", field.width, AV_OPT_TYPE_DOUBLE, dbl, 0, 0, 1e9),                                              \
+        OWN_OPTION(of, name "h", field.height, AV_OPT_TYPE_DOUBLE, dbl, 0, 0, 1e9)
 
 // Where in the box of `w` x `h` pixels the piece begins, in shares of that; so it is as wide and as high in there.
 static void seen_from(const seen_t *s, int w, int h, double *x, double *y) {
@@ -54,6 +62,10 @@ static void seen_cover(int16_t *much, int count, double from, double until) {
     }
 }
 
+typedef struct rect {
+    double x, y, width, height;
+} rect_t;
+
 // What the pixels of the result are made of along one of its sides: each out of `taps` of the picture from `first` on, some of
 // which may lie outside, by its `weight`s; and `much` of it is the picture, of 256.
 typedef struct line {
@@ -62,7 +74,7 @@ typedef struct line {
     int *first;
     int16_t *weight;
     int16_t *much;
-    int from, until; // those that have anything of the picture
+    int from, until; // those that have anything of the picture; of the others nothing is known
 } line_t;
 
 typedef struct view {
@@ -71,6 +83,8 @@ typedef struct view {
     int left, top, across, down; // where the picture is in the frame when all of that is seen
     int tent;
     seen_t seen;
+    rect_t on;   // if not empty: the frame is that of a picture in the picture, and only these pixels of it are needed
+    rect_t from; // and all of it shows this of the picture, in shares of that, of which `across` x `down` is then the least size
     int depth, into;          // bits
     line_t lines[2][2];       // of the light and of the colours, across and down
     const uint8_t **rows;     // of the picture, that go into one of the result
@@ -97,37 +111,57 @@ static int view_taps(double wide, int tent, int is_across) {
     return !is_across ? FFALIGN(n, 2) : n <= 4 ? 4 : FFALIGN(n, 8); // as they are taken at once
 }
 
+// The pixels of `l` that have anything of the picture, as `much` says, from those of its `size` that lie around `at`, for each one
+// further `step` more. `cubic`: see `view_curve`.
+static void view_weigh(line_t *l, const double *cubic, int is_across, int size, double at, double step) {
+    const int reach = cubic == NULL ? 1 : 2; // how far the curve goes, to either side
+    // No further than there is memory for, should a piece be larger than what was said before.
+    const double wide = av_clipd(step, 1, l->most / (2. * reach)), beyond = reach * wide + 1;
+    for (l->from = 0; l->from < l->count && l->much[l->from] == 0; l->from++) {
+    }
+    for (l->until = l->count; l->until > l->from && l->much[l->until - 1] == 0; l->until--) {
+    }
+    l->taps = view_taps(wide, cubic == NULL, is_across);
+    for (int i = l->from; i < l->until; i++) {
+        const double middle = av_clipd(at + step * i, -beyond, size + beyond); // further out all are the outermost one
+        int16_t *weight = l->weight + (ptrdiff_t)i * l->taps;
+        const int first = (int)floor(middle - reach * wide) + 1;
+        double all = 0;
+        for (int k = 0; k < l->taps; k++) {
+            all += view_curve(cubic, (first + k - middle) / wide);
+        }
+        int rest = VIEW_ONE, largest = 0;
+        for (int k = 0; k < l->taps; k++) {
+            weight[k] = (int16_t)lrint(view_curve(cubic, (first + k - middle) / wide) / all * VIEW_ONE);
+            rest -= weight[k];
+            largest = weight[k] > weight[largest] ? k : largest;
+        }
+        weight[largest] = (int16_t)(weight[largest] + rest); // together they are one, or a plain colour would change
+        l->first[i] = av_clip(first, -l->taps, size);
+    }
+}
+
 // `size` pixels of the picture lie on `across` of the `l->count` of the frame, from `left` on, all in those of one plane;
 // `begins`: the piece, in shares of the frame. `site`: how far into its pixel the middle of a value is.
 static void view_line(line_t *l, const view_t *s, const double *cubic, int is_across, double begins, int size, double left, double across,
                       double site) {
     const double seen = s->seen.width;
-    const double each = size / across, step = each * seen, wide = FFMAX(1, step);
+    const double each = size / across;
+    seen_cover(l->much, l->count, (left - begins * l->count) / seen, (left + across - begins * l->count) / seen);
     // FFmpeg's scaler takes each value for the middle of its pixel. For the colours, which lie further left, that is a little
     // off, and stays as little here, or they would be off by as many times more as all is larger.
-    const double at = (begins * l->count - left) * each + seen * (each / 2 - 0.5 + site) - site;
-    l->taps = FFMIN(l->most, view_taps(step, s->tent, is_across));
+    view_weigh(l, cubic, is_across, size, (begins * l->count - left) * each + seen * (each / 2 - 0.5 + site) - site, each * seen);
+}
+
+// The same for a picture in the picture: the frame shows `width` of the `size` pixels, all in shares of these, from `x` on. Of its own
+// pixels, `sub` of the output each, those from `on` up to `until` are needed, and some around them that nobody sees: what changes
+// the colours of HDR and of other primaries behind this looks that far around each pixel, and black there would stain the edge.
+static void view_way(line_t *l, const double *cubic, int is_across, int size, double x, double width, double on, double until, int sub) {
     for (int i = 0; i < l->count; i++) {
-        const double middle = at + step * i;
-        int16_t *weight = l->weight + (ptrdiff_t)i * l->taps;
-        l->first[i] = (int)floor(middle - (s->tent ? 1 : 2) * wide) + 1;
-        double all = 0;
-        for (int k = 0; k < l->taps; k++) {
-            all += view_curve(cubic, (l->first[i] + k - middle) / wide);
-        }
-        int rest = VIEW_ONE, largest = 0;
-        for (int k = 0; k < l->taps; k++) {
-            weight[k] = (int16_t)lrint(view_curve(cubic, (l->first[i] + k - middle) / wide) / all * VIEW_ONE);
-            rest -= weight[k];
-            largest = weight[k] > weight[largest] ? k : largest;
-        }
-        weight[largest] = (int16_t)(weight[largest] + rest); // together they are one, or a plain colour would change
+        l->much[i] = (i + 1) * sub > on - VIEW_AROUND && i * sub < until + VIEW_AROUND ? 256 : 0;
     }
-    seen_cover(l->much, l->count, (left - begins * l->count) / seen, (left + across - begins * l->count) / seen);
-    for (l->from = 0; l->from < l->count && l->much[l->from] == 0; l->from++) {
-    }
-    for (l->until = l->count; l->until > l->from && l->much[l->until - 1] == 0; l->until--) {
-    }
+    const double step = width * size / l->count;
+    view_weigh(l, cubic, is_across, size, x * size + step / 2 - 0.5, step); // the middle of each value as in FFmpeg's scaler
 }
 
 // Values `from` to `until` of a row in 14 bits, out of `taps` rows of the picture.
@@ -250,6 +284,16 @@ static void view_black(uint8_t *out, const int16_t *much, int of_row, int from, 
     }
 }
 
+static void view_blank(uint8_t *out, int from, int until, int into, int black) {
+    if (into == 8) {
+        memset(out + from, black, (size_t)(until - from));
+        return;
+    }
+    for (int i = from; i < until; i++) {
+        ((uint16_t *)(void *)out)[i] = (uint16_t)black;
+    }
+}
+
 static void view_paint(view_t *s, AVFrame *out, const AVFrame *in, int colours) {
     const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(in->format);
     const line_t *across = &s->lines[colours][0], *down = &s->lines[colours][1];
@@ -264,32 +308,33 @@ static void view_paint(view_t *s, AVFrame *out, const AVFrame *in, int colours) 
         const int of_row = is_any ? down->much[y] : 0;
         for (int p = colours; p <= 2 * colours; p++) {
             uint8_t *row = out->data[p] + (ptrdiff_t)y * out->linesize[p];
-            if (of_row > 0) {
-                if (!mixed || p == 1) {
-                    for (int k = 0; k < down->taps; k++) {
-                        s->rows[k] = in->data[p] + (ptrdiff_t)av_clip(down->first[y] + k, 0, height - 1) * in->linesize[p];
-                    }
-                    view_down(s->tmp[mixed ? 0 : p], s->rows, down->weight + (ptrdiff_t)y * down->taps, down->taps, from << mixed, until << mixed, s->depth);
-                }
-                int16_t *tmp = s->tmp[p];
-                for (int x = from; mixed && x < until; x++) {
-                    tmp[x] = s->tmp[0][2 * x + p - 1];
-                }
-                for (int x = least; x < from; x++) {
-                    tmp[x] = tmp[from];
-                }
-                for (int x = until; x < most; x++) {
-                    tmp[x] = tmp[until - 1];
-                }
-                view_across(row, across, tmp, s->into);
+            if (of_row == 0) {
+                view_blank(row, 0, across->count, s->into, black);
+                continue;
             }
-            if (of_row == 256) {
-                // Of the pixels between, only the first and the last can be less than whole.
-                view_black(row, across->much, 256, 0, across->from + 1, s->into, black);
-                view_black(row, across->much, 256, FFMAX(across->until - 1, across->from + 1), across->count, s->into, black);
-            } else {
-                view_black(row, across->much, of_row, 0, across->count, s->into, black);
+            if (!mixed || p == 1) {
+                for (int k = 0; k < down->taps; k++) {
+                    s->rows[k] = in->data[p] + (ptrdiff_t)av_clip(down->first[y] + k, 0, height - 1) * in->linesize[p];
+                }
+                view_down(s->tmp[mixed ? 0 : p], s->rows, down->weight + (ptrdiff_t)y * down->taps, down->taps, from << mixed, until << mixed, s->depth);
             }
+            int16_t *tmp = s->tmp[p];
+            for (int x = from; mixed && x < until; x++) {
+                tmp[x] = s->tmp[0][2 * x + p - 1];
+            }
+            for (int x = least; x < from; x++) {
+                tmp[x] = tmp[from];
+            }
+            for (int x = until; x < most; x++) {
+                tmp[x] = tmp[until - 1];
+            }
+            view_across(row, across, tmp, s->into);
+            view_blank(row, 0, across->from, s->into, black);
+            view_blank(row, across->until, across->count, s->into, black);
+            // Of the pixels between, only the first and the last can be less than whole, unless the row is.
+            const int last = FFMAX(across->until - 1, across->from + 1);
+            view_black(row, across->much, of_row, across->from, of_row == 256 ? across->from + 1 : across->until, s->into, black);
+            view_black(row, across->much, of_row, of_row == 256 ? last : across->until, across->until, s->into, black);
         }
     }
 }
@@ -306,20 +351,28 @@ static int view_frame(AVFilterLink *link, AVFrame *in) {
         return rc;
     }
     out->sample_aspect_ratio = (AVRational){1, 1};
+    const int is_way = s->on.width > 0;
     double x, y;
     seen_from(&s->seen, s->w, s->h, &x, &y);
     // Its edges show where bars lie beside it, and the light seam that the curve of `bicubic` leaves along each with them, once
     // that is some pixels wide: see `cubicOf` in edit.js.
-    const double pixels = sqrt((double)in->width / s->across * in->height / s->down);
-    const double soft = av_clipd(-log2(s->seen.width * FFMAX(1, pixels)), 0, 1);
+    const double pixels = is_way ? sqrt(s->from.width * in->width / s->w * s->from.height * in->height / s->h)
+                                 : s->seen.width * FFMAX(1, sqrt((double)in->width / s->across * in->height / s->down));
+    const double soft = av_clipd(-log2(pixels), 0, 1);
     const double cubic[2] = {soft / 3, 0.6 + soft * (1. / 3 - 0.6)};
     const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(in->format);
     for (int c = 0; c < 2; c++) {
         const int halved = c && desc->log2_chroma_w > 0;
         const int width = c ? AV_CEIL_RSHIFT(in->width, desc->log2_chroma_w) : in->width;
         const int height = c ? AV_CEIL_RSHIFT(in->height, desc->log2_chroma_h) : in->height;
-        view_line(&s->lines[c][0], s, s->tent ? NULL : cubic, 1, x, width, s->left >> c, s->across >> c, halved ? 0.25 : 0.5);
-        view_line(&s->lines[c][1], s, s->tent ? NULL : cubic, 0, y, height, s->top >> c, s->down >> c, 0.5);
+        const double *curve = s->tent ? NULL : cubic;
+        if (is_way) {
+            view_way(&s->lines[c][0], curve, 1, width, s->from.x, s->from.width, s->on.x, s->on.x + s->on.width, 1 + c);
+            view_way(&s->lines[c][1], curve, 0, height, s->from.y, s->from.height, s->on.y, s->on.y + s->on.height, 1 + c);
+        } else {
+            view_line(&s->lines[c][0], s, curve, 1, x, width, s->left >> c, s->across >> c, halved ? 0.25 : 0.5);
+            view_line(&s->lines[c][1], s, curve, 0, y, height, s->top >> c, s->down >> c, 0.5);
+        }
         view_paint(s, out, in, c);
     }
     av_frame_free(&in);
@@ -330,7 +383,8 @@ static int view_config(AVFilterLink *out) {
     AVFilterContext *ctx = out->src;
     view_t *s = ctx->priv;
     const AVFilterLink *in = ctx->inputs[0];
-    if ((s->w | s->h | s->left | s->top | s->across | s->down) % 2 != 0 || s->across > s->w - s->left || s->down > s->h - s->top) {
+    const int is_way = s->on.width > 0, is_within = s->across <= s->w - s->left && s->down <= s->h - s->top;
+    if ((s->w | s->h) % 2 != 0 || (!is_way && ((s->left | s->top | s->across | s->down) % 2 != 0 || !is_within))) {
         return AVERROR(EINVAL);
     }
     out->w = s->w;
@@ -346,8 +400,9 @@ static int view_config(AVFilterLink *out) {
             const double each = (c + 1) * (i == 0 ? (double)in->w / s->across : (double)in->h / s->down);
             l->count = (i == 0 ? s->w : s->h) >> c;
             l->most = view_taps(each, s->tent, i == 0);
+            size_t weights = 0; // may be more than a size_t counts here, which has 32 bits
             l->first = av_malloc_array((size_t)l->count, sizeof(*l->first));
-            l->weight = av_malloc_array((size_t)l->count * (size_t)l->most, sizeof(*l->weight));
+            l->weight = av_size_mult((size_t)l->count, (size_t)l->most, &weights) < 0 ? NULL : av_malloc_array(weights, sizeof(*l->weight));
             l->much = av_malloc_array((size_t)l->count, sizeof(*l->much));
             if (l->first == NULL || l->weight == NULL || l->much == NULL) {
                 return AVERROR(ENOMEM);
@@ -393,10 +448,12 @@ static const AVOption VIEW_OPTIONS[] = {
     OWN_OPTION(view_t, "h", h, AV_OPT_TYPE_INT, i64, 2, 2, 65536),
     OWN_OPTION(view_t, "left", left, AV_OPT_TYPE_INT, i64, 0, 0, 65536),
     OWN_OPTION(view_t, "top", top, AV_OPT_TYPE_INT, i64, 0, 0, 65536),
-    OWN_OPTION(view_t, "across", across, AV_OPT_TYPE_INT, i64, 2, 2, 65536),
-    OWN_OPTION(view_t, "down", down, AV_OPT_TYPE_INT, i64, 2, 2, 65536),
+    OWN_OPTION(view_t, "across", across, AV_OPT_TYPE_INT, i64, 2, 1, 65536),
+    OWN_OPTION(view_t, "down", down, AV_OPT_TYPE_INT, i64, 2, 1, 65536),
     OWN_OPTION(view_t, "tent", tent, AV_OPT_TYPE_BOOL, i64, 0, 0, 1),
     SEEN_OPTIONS(view_t),
+    RECT_OPTIONS(view_t, "from", from),
+    RECT_OPTIONS(view_t, "on", on),
     {0},
 };
 

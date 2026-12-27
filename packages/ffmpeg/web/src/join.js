@@ -64,21 +64,63 @@ export class Joiner {
   }
 
   /** `played` with `over` on it, as `cover` of a job says. With `keep` neither is closed: they are to be put together again. */
-  cover(played, over, { box: { left, top, width, height }, radius, opacity, light }, { keep = false } = {}) {
+  cover(played, over, { box: { left, top, width, height }, place = null, radius, opacity, light }, { keep = false } = {}) {
     return this.made(keep ? [] : [played, over], (ctx) => {
       ctx.drawImage(played, 0, 0, this.width, this.height);
-      ctx.beginPath();
-      ctx.roundRect(left, top, width, height, radius);
-      ctx.clip();
-      ctx.globalAlpha = opacity;
-      if (light < 1) {
-        // What lies below goes by all of it, and then it is added with the light that it has.
-        ctx.fillStyle = 'black';
-        ctx.fillRect(left, top, width, height);
-        ctx.globalCompositeOperation = 'lighter';
-        ctx.globalAlpha = opacity * light;
+      ctx.translate(left, top);
+      let lay = (picture, much) => layAt(ctx, picture, place, radius, much);
+      if (place === null) {
+        ctx.beginPath();
+        ctx.roundRect(0, 0, width, height, radius);
+        ctx.clip();
+        lay = (picture, much) => {
+          ctx.globalAlpha = much;
+          if (picture === null) ctx.fillRect(0, 0, width, height);
+          else ctx.drawImage(picture, 0, 0, width, height);
+        };
       }
-      ctx.drawImage(over, left, top, width, height);
+      if (light === 1) return lay(over, opacity);
+      // What lies below goes by all of it, and then it is added with the light that it has.
+      lay(null, opacity);
+      ctx.globalCompositeOperation = 'lighter';
+      return lay(over, opacity * light);
     });
   }
+}
+
+/** The whole pixels between `from` and `to`, `[first, end, share]` of those that have as much of what lies there. */
+const shares = (from, to) => [
+  [Math.floor(from), Math.ceil(from), Math.ceil(from) - from], [Math.ceil(from), Math.floor(to), 1], [Math.floor(to), Math.ceil(to), to - Math.floor(to)],
+].filter(([first, end]) => end > first);
+
+/**
+ * Lays as `much` of what `picture` has on `place` there, or of black without one, with round corners of `radius`. The edges may lie
+ * between two pixels. No two browsers cut or fill there alike, some go by quarters of a pixel, on which nothing moves evenly: so all is
+ * laid on whole pixels, each with its share, and only the corners are filled by the browser.
+ */
+function layAt(ctx, picture, { x, y, width, height }, radius, much) {
+  const [columns, rows] = [shares(x, x + width), shares(y, y + height)];
+  const put = ([left, right, across], [top, bottom, down]) => {
+    if (right <= left || bottom <= top) return;
+    ctx.globalAlpha = much * across * down;
+    const at = [left, top, right - left, bottom - top];
+    if (picture === null) ctx.fillRect(...at);
+    else ctx.drawImage(picture, ...at, ...at);
+  };
+  if (radius === 0) return rows.forEach((row) => columns.forEach((column) => put(column, row)));
+  // From where to where no corner is.
+  const [[left, right], [top, bottom]] = [[x, width], [y, height]].map(([from, long]) => [Math.ceil(from + radius), Math.max(Math.ceil(from + radius), Math.floor(from + long - radius))]);
+  for (const row of rows) put([left, right, 1], row);
+  for (const [first, end, share] of columns) for (const column of [[first, Math.min(end, left), share], [Math.max(first, right), end, share]]) put(column, [top, bottom, 1]);
+  ctx.save();
+  ctx.beginPath();
+  const all = [Math.floor(x), Math.floor(y), Math.ceil(x + width), Math.ceil(y + height)];
+  for (const [from, to] of [[all[0], left], [right, all[2]]]) for (const [above, below] of [[all[1], top], [bottom, all[3]]]) ctx.rect(from, above, to - from, below - above);
+  ctx.clip();
+  ctx.beginPath();
+  ctx.roundRect(x, y, width, height, radius);
+  ctx.globalAlpha = much;
+  ctx.fillStyle = picture === null ? 'black' : ctx.createPattern(picture, 'no-repeat');
+  ctx.fill();
+  ctx.restore();
 }

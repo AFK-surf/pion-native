@@ -148,7 +148,7 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 
 **太响的地方**会压到 -3 dB：在它到来前 5 毫秒压下来，过后再慢慢恢复，而不是直接削掉。只在有 `sounds`，或者有大于 1 的 `volume` 时才这样做。这时导出的声音是双声道、48 kHz，未改动的画面仍原样复制（`plan` 返回 `copy.possible: true, sound: 'encode'`）。两样都没有，声音就保持原来的响度。
 
-**在视频上叠图片**，比如标题：`overlays` 是 `[{ image, x, y, width, height, fromUs, untilUs }]`，最多 10,000 个，用于 `plan` 和 `export`。`image` 是一个 `ImageBitmap`，仍然归网页所有；也可以是图片文件（PNG）的 `Blob`，像字幕那样有几百个时，占的内存少得多；位置按画面的比例写（0 到 1，可以伸出边缘，超出的部分剪掉）；时间是剪辑后视频的时间，不包含 `untilUs` 那一刻。都不写，就是从头到尾盖住整个画面。后面的叠在前面的上面。图片的像素数和它盖住的区域正好一样时，会原样放上去，所以网页应该按 `plan` 给的 `width` 和 `height` 来画标题，边缘对齐整数像素；不一样的会放大或缩小。**网页要自己显示同样的图片**，放在 `frame` 和 `play` 的画面上方：这样拖动图片时，不用每一步都重新取画面。视频的淡入淡出不影响它们。完全看不到的图片（在画面外，或者在视频结束后才开始）会略过。
+**在视频上叠图片**，比如标题：`overlays` 是 `[{ image, x, y, width, height, fromUs, untilUs }]`，最多 10,000 个，用于 `plan` 和 `export`。`image` 是一个 `ImageBitmap`，仍然归网页所有；也可以是图片文件（PNG）的 `Blob`，像字幕那样有几百个时，占的内存少得多；位置按画面的比例写（0 到 1，可以伸出边缘，超出的部分剪掉）；时间是剪辑后视频的时间，不包含 `untilUs` 那一刻。都不写，就是从头到尾盖住整个画面。后面的叠在前面的上面。图片的像素数和它盖住的区域正好一样时，会原样放上去，所以网页应该按 `plan` 给的 `width` 和 `height` 来画标题，边缘对齐整数像素；不一样的会放大或缩小。**网页要自己显示同样的图片**，放在 `frame` 和 `play` 的画面上方：这样拖动图片时，不用每一步都重新取画面。视频的淡入淡出不影响它们。完全看不到的图片（在画面外，或者在视频结束后才开始）会略过。`enter`、`leave`、`move` 说它怎么进来、离开和移动，见下面的**动效**。
 
 `ffmpeg-web/edit.js` 里的 `turned(edit, quarters)` 和 `flipped(edit)` 返回一个新的剪辑，画面按用户看到的样子旋转或翻转，各段的设置也一起处理，可以直接给旋转、翻转按钮用。
 
@@ -184,12 +184,27 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 | `box` | `{ x, y, width, height }`，放在哪里，按成片宽高的比例写，不能超出画面。片段会以中间为准裁成这个形状 |
 | `radius` | 圆角，按框短边的比例写：0（不写就是它）到 0.5 |
 | `opacity` | 0 到 1（不写就是 1） |
+| `enter`、`leave`、`move` | 怎么进来、离开、移到另一处，见下面的**动效** |
 | `look`、`zoom`、`center`、`tilt` 等段里能写的设置 | 只管这个片段。没写的就是不变，不跟随整个剪辑 |
 
 - **视频的总长不变，声音也不变**：超出结尾的部分会被剪掉，盖上去的片段没有声音。两个片段时间重叠会报 `bad-edit`。
 - 它盖在转场上面，导出时加的图片（`overlays`）又盖在它上面。整个视频淡入淡出时它也跟着变暗；整个视频的 `rotate` 和 `flip` 不会转动它。
 - `frame`、`play` 和 `export` 都有它，`thumbnails` 没有。设备太慢、来不及同时做两个画面时，播放会用稍早的一张，或者先不显示，声音不停；导出则每一张都等。有画中画的导出在兼容的 8 位有限范围 H.264/HEVC 视频中改动占比不超过 60% 时，只重编画中画段落、未改 GOP 原样复制（`plan.copy` 为 `possible: true, patch: true`）；否则不会原样复制（`plan` 会说 `over`）。
 - 它实际盖住成片的哪些像素，用 `ffmpeg-web/edit.js` 里的 `overBox(box, { width, height })` 算。
+
+**动效**：加的图片（`overlays`）和画中画都可以写怎么进来、怎么离开、怎么移到另一处。两边写法一样，都是下面三个字段；写 null 或者不写就是没有：
+
+| 字段 | 取值 |
+| --- | --- |
+| `enter` | 怎么进来，`{ kind, durUs }`。`fade`：慢慢显出来；`slide`：一边显出来，一边从稍低一点的地方升到位；`pop`：从 0.6 倍大弹出来，中间会冲到大 3.4%，再落回原大。`durUs` 是用多久，不写就是 350,000 |
+| `leave` | 怎么离开：和进来相反，只有 `pop` 不会先变大，就是越来越小。不写 `durUs` 就是 `enter` 所用时间的 0.7 倍（没写怎么进来，就按 350,000 算） |
+| `move` | `{ x, y, width, height, easeUs, go, back }`，另一处位置：进来以后移过去，停在那里，离开之前再移回来。去和回各用 `easeUs`，不写就是 600,000。`go: false` 是一开始就在那一处，`back: false` 是最后停在那一处 |
+
+- **这些时间都算在它出现的那一段里面**，那一段太短就各自缩短：`ffmpeg-web` 里的 `motionDurs(item)` 会说出最后各用多久，`{ dur, enterUs, leaveUs, easeUs }`。
+- **看起来是匀的**：路上的位置和大小都不按整像素跳；停着的时候落在整像素上，就是没有动效时盖住的那些像素。
+- **会动的图片只给一张**，按停着时的大小画：`ffmpeg-web` 里的 `wholeBox(box, { width, height })` 会说出一个框盖住哪些像素，`{ left, top, width, height }`。有 `move` 的，宽取两处里较宽的，高取两处里较高的。伸出画面边缘的部分也要画上，因为它可能会移进来。路上的其他大小都从这一张算出来。只有淡入淡出的，和以前一样给。
+- **停着的时候可以切成两半**，比如视频在那里切了一刀，每一张画面都不会变：前一半写 `leave: null` 和 `back: false`，后一半写 `enter: null` 和 `go: false`，时间都用切之前 `motionDurs` 给的。画中画的某一半要是什么动效都不剩了，给它写 `enter: { kind: 'pop', durUs: 0 }`，画面就和另一半对得严丝合缝。
+- 某个时间它在哪里，用 `ffmpeg-web` 里的 `motionAt(item, atUs, { width, height })` 算，得到它在这么大的画面上的 `{ visible, opacity, x, y, width, height, scale, reveal }`，单位是像素：和出画面用的是同一份数，网页在播放时自己显示这些图片就用它。`item` 就是 `overlays` 里的一项，`fromUs` 和 `untilUs` 都要写上；画中画写成 `{ ...box, fromUs, untilUs, enter, leave, move }`，它停着时以 `overBox` 为准，两边最多差一个像素。网页自己逐字显示的文字，在这里写 `enter: { kind: 'type', durUs }`，`reveal` 会说出现了多少，0 到 1；导出时写这一种会报 `bad-edit`。
 
 **放大局部**：剪辑里的 `zooms` 是一个列表，说哪几段时间里把画面的哪一块放大来看，比如录屏里点的那个按钮：
 
@@ -226,7 +241,7 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 
 **错误**都是带 `reason` 的 `EngineError`：`cancelled`、`closed`（文件或引擎已经关闭）、`busy`（上一个导出还没完成）、`not-a-video`、`no-decoder`、`no-picture`（文件里没有画面，或者没有一张完整的）、`no-sound`（声音同理）、`bad-edit`、`no-space`、`file-gone`、`incomplete`（见下文）、`out-of-memory`、`failed`。剪辑里如果有表格中没有的字段、数值或类型，就是 `bad-edit`；引擎不会去猜。
 
-**GIF 动图**里的画面和导出成 MP4 时一样，转场、画中画、放大局部和打码也在，只是没有声音（给了 `sounds` 也不报错，直接不用），放完自动从头再放，一直循环。`longSide` 是长边的像素数，16 到 1080，不写就是 480，不会比剪辑后的视频更大；`fps` 是每秒几张，1 到 50，不写就是 12。`shortSide`、`videoBitRate` 和 `copy` 只用于 MP4，写在这里会报 `bad-edit`；反过来，MP4 也不接受 `longSide` 和 `fps`。这个引擎能做哪些格式，看 `ffmpeg-web` 里的 `FORMATS`。`encodedBy` 总是 `ffmpeg`，`copied` 总是 false。GIF 有多大，要看画面里动的东西有多少，事先算不准，所以 `plan` 给的 `bytes` 是 null；导出时 `onProgress({ progress, bytes })` 会告诉你已经写了多少。前面将近一半的时间里它是 0：所有画面共用 256 种颜色，FFmpeg 要先看完整个视频选好颜色，才开始写第一张。GIF 的时间以百分之一秒为单位，所以每秒 12 张时，每张停 8 或 9 个单位；误差不会越积越多，总长度最多差百分之一秒。视频短得不够一张画面时，也会有一张。不管视频多长，内存里同时只有一张画面，另外记着每种颜色出现过多少次：前 65,536 种颜色逐一记，之后再出现的，和已有颜色只差最后一位的就算作同一种，所以这份记录再大也就约 120 MB，那得是满屏噪点的视频。画面中途和导出 MP4 时一样要过一道 4:2:0，所以大片纯色的视频，做出来可能比直接用 `ffmpeg` 命令大一成左右。文件写到哪里，和 MP4 一样。
+**GIF 动图**里的画面和导出成 MP4 时一样，转场、画中画、动效、放大局部和打码也在，只是没有声音（给了 `sounds` 也不报错，直接不用），放完自动从头再放，一直循环。`longSide` 是长边的像素数，16 到 1080，不写就是 480，不会比剪辑后的视频更大；`fps` 是每秒几张，1 到 50，不写就是 12。`shortSide`、`videoBitRate` 和 `copy` 只用于 MP4，写在这里会报 `bad-edit`；反过来，MP4 也不接受 `longSide` 和 `fps`。这个引擎能做哪些格式，看 `ffmpeg-web` 里的 `FORMATS`。`encodedBy` 总是 `ffmpeg`，`copied` 总是 false。GIF 有多大，要看画面里动的东西有多少，事先算不准，所以 `plan` 给的 `bytes` 是 null；导出时 `onProgress({ progress, bytes })` 会告诉你已经写了多少。前面将近一半的时间里它是 0：所有画面共用 256 种颜色，FFmpeg 要先看完整个视频选好颜色，才开始写第一张。GIF 的时间以百分之一秒为单位，所以每秒 12 张时，每张停 8 或 9 个单位；误差不会越积越多，总长度最多差百分之一秒。视频短得不够一张画面时，也会有一张。不管视频多长，内存里同时只有一张画面，另外记着每种颜色出现过多少次：前 65,536 种颜色逐一记，之后再出现的，和已有颜色只差最后一位的就算作同一种，所以这份记录再大也就约 120 MB，那得是满屏噪点的视频。画面中途和导出 MP4 时一样要过一道 4:2:0，所以大片纯色的视频，做出来可能比直接用 `ffmpeg` 命令大一成左右。文件写到哪里，和 MP4 一样。
 
 **后面缺了一截的文件**，比如没下载完的：文件完整时 `media.missing` 是 null，否则是 `{ fromUs, lengthUs }`。
 

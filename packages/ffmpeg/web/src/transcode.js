@@ -4,7 +4,7 @@
 import { COPY, CUT_SHORT, FfmpegError, FRAME_COUNT, NO_MEMORY, NO_PICTURE, NO_SOUND, STEP } from './ffmpeg.js';
 import { bridgeRangeMatches, browserError, colorSpaceOf, isMadeRgb, normalizeBridgeChunk, videoSpsInfo, Decoder, decoderFor, encoderFor, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder, simplerEncoder } from './codecs.js';
 import { STALL_QUEUE, STALL_TICK_MS, StallWatch } from './stall.js';
-import { AUDIO_BIT_RATE, audioFilters, jobCovers, jobParts, jobViews, layered, lengthUs, mpeg4Rate, OTHER_PRIMARIES, outputRate, overlayBox, SOUND_RATE, videoBitRate, videoFilters } from './edit.js';
+import { AUDIO_BIT_RATE, audioFilters, framesUntil, jobCovers, jobParts, jobViews, layered, lengthUs, mpeg4Rate, OTHER_PRIMARIES, outputRate, overlayLayout, SOUND_RATE, videoBitRate, videoFilters } from './edit.js';
 import { AHEAD_US } from './pace.js';
 import { framesOf } from './timeline.js';
 import { mixFor, openDenoisedSound, pullOwnSound } from './mix.js';
@@ -1390,33 +1390,32 @@ export async function copyPictures(ff, {
   }
 }
 
-/**
- * What is seen of an overlay, which something is (`isSeen`), in pictures of `size`, for `Job.overlay`:
- * `{ data, width, height, x, y, fromUs, untilUs }`.
- */
-async function overlayPixels({ image: given, fromUs, untilUs, ...place }, size) {
+/** The `data` of an image that is drawn as `overlayLayout` says. */
+async function overlayPixels(given, { width, height, image: box }) {
   const image = given instanceof Blob ? await createImageBitmap(given) : given;
   try {
-    const box = overlayBox(place, size);
-    const [x, y] = [Math.max(0, box.left), Math.max(0, box.top)];
-    const [width, height] = [Math.min(size.width, box.left + box.width) - x, Math.min(size.height, box.top + box.height) - y];
     const ctx = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
     ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(image, box.left - x, box.top - y, box.width, box.height);
-    return { data: ctx.getImageData(0, 0, width, height).data, width, height, x, y, fromUs, untilUs };
+    ctx.drawImage(image, box.left, box.top, box.width, box.height);
+    return ctx.getImageData(0, 0, width, height).data;
   } finally {
     if (image !== given) image.close();
   }
 }
 
-/** Has `job` lay `overlays` on its pictures: one after the other, since there can be thousands, and the job keeps them small until they are seen. */
-export async function layOver(job, overlays, size, signal) {
-  for (const overlay of overlays) {
-    const pixels = await overlayPixels(overlay, size).catch((error) => {
+/**
+ * Has `job` lay `overlays`, of which something is seen (`isSeen`), on its pictures, which are frames `first` to `end` of the
+ * result: one after the other, since there can be thousands, and the job keeps them small until they are seen.
+ */
+export async function layOver(job, overlays, { size, first = 0, end }, signal) {
+  for (const { image, ...overlay } of overlays) {
+    const layout = overlayLayout(overlay, size, first, end);
+    if (layout.poses.length === 0) continue; // it comes and goes between two frames
+    const data = await overlayPixels(image, layout).catch((error) => {
       throw new RangeError(`edit.overlays has an image that cannot be read: ${error.message}`);
     });
     signal?.throwIfAborted();
-    job.overlay(pixels);
+    job.overlay({ data, width: layout.width, height: layout.height, poses: layout.poses, fromUs: overlay.fromUs, untilUs: overlay.untilUs });
   }
 }
 
@@ -1562,7 +1561,7 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
   const sides = sidesOf(ff, pump, { inputs, ofPart, joined, stream, edit, size, signal });
 
   try {
-    await layOver(job, overlays, size, signal);
+    await layOver(job, overlays, { size, end: framesUntil(size, total) }, signal);
     if (mix !== null || audioInfo !== null) {
       audioPipe = openAudioPipe(job, {
         mix, ownSoundJob, soundEncoderInfo: audioInfo, total, hasOwnSound, signal,

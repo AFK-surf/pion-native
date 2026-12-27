@@ -404,10 +404,11 @@ class Job {
         this.check(ff.core._pion_ffmpeg_web_job_restart(this.handle, t, n, p, parts.length, Number(near)))));
   }
 
-  /** Of the frames that `views` tells of only a piece is seen, see `jobViews`. */
+  /** Of the frames that `views` tells of only a piece is seen, or they are those of a picture in the picture on its way, see `jobViews`. */
   see(views) {
     const { ff } = this;
-    const numbers = new Float64Array(views.flatMap(({ first, end, x, y, width }) => [first, end, x, y, width]));
+    const nowhere = { x: 0, y: 0, width: 0, height: 0 };
+    const numbers = new Float64Array(views.flatMap(({ first, end, x, y, width, height = 0, on = nowhere }) => [first, end, x, y, width, height, on.x, on.y, on.width, on.height]));
     ff.withBytes(new Uint8Array(numbers.buffer), (p) => this.check(ff.core._pion_ffmpeg_web_job_views(this.handle, p, views.length, BigInt(LATER_US))));
     this.sees = true;
   }
@@ -519,10 +520,12 @@ class Job {
     ff.withBytes(new Uint8Array(both.buffer), (p) => this.check(ff.core._pion_ffmpeg_web_job_push_sound(this.handle, p, left.length)));
   }
 
-  /** Lays an image on the pictures, whose `data` are RGBA as those of an `ImageData`, with its first pixel at `x`, `y`. */
-  overlay({ data, width, height, x, y, fromUs, untilUs }) {
+  /** Lays an image on the pictures, whose `data` are RGBA as those of an `ImageData`, where its `poses` say (see `overlayLayout`). */
+  overlay({ data, width, height, poses, fromUs, untilUs }) {
     const { ff } = this;
-    ff.withBytes(data, (p) => this.check(ff.core._pion_ffmpeg_web_job_overlay(this.handle, p, width, height, x, y, BigInt(fromUs), BigInt(untilUs))));
+    const numbers = new Uint8Array(Float64Array.from(poses).buffer);
+    ff.withBytes(data, (p) => ff.withBytes(numbers, (q) =>
+      this.check(ff.core._pion_ffmpeg_web_job_overlay(this.handle, p, width, height, q, poses.length / 6, BigInt(fromUs), BigInt(untilUs)))));
   }
 
   /**
@@ -546,11 +549,12 @@ class Job {
 
   /**
    * Has the next `join` lay the picture that `side`, another job, gave last (null: the one before) on what it makes: on `box` of
-   * it, with corners of `radius` pixels, `opacity` of it and as light as `light` says, both 0..1.
+   * it, or only the part of that which is `place`, with corners of `radius` pixels, `opacity` of it and as light as `light` says, both 0..1.
    */
-  cover(side, { box: { left, top, width, height }, radius, opacity, light }) {
+  cover(side, { box: { left, top, width, height }, place = null, radius, opacity, light }) {
     const { ff } = this;
-    const cells = [left, top, width, height, Math.round(radius * 256), Math.round(opacity * 255), Math.round(light * 65536)];
+    const at = place === null ? [0, 0, 0, 0] : [place.x, place.y, place.width, place.height].map((value) => Math.round(value * 65536));
+    const cells = [left, top, width, height, Math.round(radius * 256), Math.round(opacity * 255), Math.round(light * 65536), ...at];
     this.check(ff.withNumbers(cells, (p) => ff.core._pion_ffmpeg_web_job_cover(this.handle, side === null ? 0n : side.handle, p)));
   }
 

@@ -526,11 +526,88 @@ lint_web() {
   return "$status"
 }
 
+# macOS only runs the 4 OS/loopback/file checks from unit.test.mjs in one Node process; Linux runs all of it.
+# Verify each exact leaf test passed with no skip/todo/fail/cancel/suite spoofing, because Node 22 exits 0 on zero matches.
+run_web_host_tests() {
+  pattern='^(a blurred picture lies behind one of another shape, in the same place for the card and the filters|an address that is none is refused, and the server goes on|build\.sh check-patches validates version and headers and fails on mismatch|both READMEs show the example as it is, and the version that package\.json names)$'
+  out=$(node --test --test-reporter=tap --test-name-pattern="$pattern" packages/ffmpeg/web/test/unit.test.mjs 2>&1) || {
+    printf '%s\n' "$out"
+    return 1
+  }
+  printf '%s\n' "$out"
+  printf '%s\n' "$out" | awk '
+    BEGIN { last_child_plan_indent = -1 }
+    function indent_of(line,    s) {
+      s = line
+      sub(/[^ \t].*$/, "", s)
+      return length(s)
+    }
+    function flush() {
+      if (pending_valid && !pending_parent) {
+        seen[pending_name] = 1
+      }
+      pending_valid = 0
+      pending_name = ""
+      pending_parent = 0
+      in_yaml = 0
+    }
+    /^[[:space:]]*not ok / { flush(); last_child_plan_indent = -1; bad = 1; next }
+    in_yaml {
+      if (/^[[:space:]]*\.\.\.[[:space:]]*$/) { flush(); next }
+      if (/^[[:space:]]*type:[[:space:]]*["'\'']?suite["'\'']?[[:space:]]*$/) { pending_parent = 1 }
+      next
+    }
+    pending_valid && /^[[:space:]]*---[[:space:]]*$/ { in_yaml = 1; next }
+    /^[[:space:]]*ok [0-9]+ - / {
+      flush()
+      cur_indent = indent_of($0)
+      is_parent = (last_child_plan_indent > cur_indent)
+      last_child_plan_indent = -1
+      if (tolower($0) ~ /# (skip|todo)/) { bad = 1; next }
+      name = $0
+      sub(/^[[:space:]]*ok [0-9]+ - /, "", name)
+      pending_valid = 1
+      pending_name = name
+      pending_parent = is_parent
+      next
+    }
+    /^[[:space:]]+1\.\.[0-9]+[[:space:]]*$/ { flush(); last_child_plan_indent = indent_of($0); next }
+    /^1\.\.0[[:space:]]*$/ { flush(); last_child_plan_indent = -1; zero_plan = 1; next }
+    /^1\.\.[0-9]+[[:space:]]*$/ { flush(); last_child_plan_indent = -1; next }
+    /^[[:space:]]*# Subtest:/ { flush(); last_child_plan_indent = -1; next }
+    /^# tests [0-9]+$/ { flush(); last_child_plan_indent = -1; has_tests = 1; tests_n = $3 + 0; next }
+    /^# pass [0-9]+$/ { flush(); last_child_plan_indent = -1; has_pass = 1; pass_n = $3 + 0; next }
+    /^# fail [0-9]+$/ { flush(); last_child_plan_indent = -1; has_fail = 1; if ($3 + 0 != 0) bad = 1; next }
+    /^# cancelled [0-9]+$/ { flush(); last_child_plan_indent = -1; has_cancel = 1; if ($3 + 0 != 0) bad = 1; next }
+    /^# skipped [0-9]+$/ { flush(); last_child_plan_indent = -1; has_skip = 1; if ($3 + 0 != 0) bad = 1; next }
+    /^# todo [0-9]+$/ { flush(); last_child_plan_indent = -1; has_todo = 1; if ($3 + 0 != 0) bad = 1; next }
+    END {
+      flush()
+      if (bad || zero_plan || !has_tests || !has_pass || !has_fail || !has_cancel || !has_skip || !has_todo) {
+        exit 1
+      }
+      if (tests_n < 1 || pass_n < 4 || tests_n != pass_n) {
+        exit 1
+      }
+      if (!seen["a blurred picture lies behind one of another shape, in the same place for the card and the filters"]) exit 1
+      if (!seen["an address that is none is refused, and the server goes on"]) exit 1
+      if (!seen["build.sh check-patches validates version and headers and fails on mismatch"]) exit 1
+      if (!seen["both READMEs show the example as it is, and the version that package.json names"]) exit 1
+    }
+  ' || {
+    printf '%s\n' "run_web_host_tests: expected all 4 unit.test.mjs host checks to pass as leaf tests with 0 fail, cancel, skip, and todo" >&2
+    return 1
+  }
+}
+
 run_web() {
-  node --test packages/ffmpeg/web/test/unit.test.mjs || return 1 # the rest needs what build.sh makes, and Chrome
-  node --test scripts/web-check/share.test.mjs || return 1
-  if [ "$(uname)" = Linux ]; then
+  if [ "$(uname -s)" = Linux ]; then
+    node --test packages/ffmpeg/web/test/unit.test.mjs || return 1 # the rest needs what build.sh makes, and Chrome
+    node --test scripts/web-check/share.test.mjs || return 1
     lint_web || return 1
+  else
+    run_web_host_tests || return 1
+    node --test scripts/web-check/share.test.mjs || return 1
   fi
   if [ "${CI_WEBGL2:-0}" = 1 ]; then
     run_webgl2 || return 1
@@ -562,8 +639,10 @@ fi
 start fmt check_fmt
 start check check
 start docs run_docs
-start release_tags check_release_tags
-start changes check_changes
+if [ "$(uname -s)" = Linux ]; then
+  start release_tags check_release_tags
+  start changes check_changes
+fi
 start main_reuse python3 -B scripts/test_main_reuse.py
 start c_passes python3 -B scripts/test_c_passes.py
 start web run_web

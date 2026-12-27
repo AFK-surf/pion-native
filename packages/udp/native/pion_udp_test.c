@@ -1263,7 +1263,9 @@ static void test_poller_events(void) {
 
     // READ -> 0 -> READ | WRITE -> WRITE on the readable socket.
     CHECK(pion_udp_poller_modify(p, s[1], 0) == 0, "silence");
+    int32_t before = os_polls();
     CHECK(pion_udp_poller_wait(p, ev, POLL_ALL, 20) == 0, "silenced socket is not reported");
+    CHECK(os_polls() - before <= 4, "nor does it end the OS poll, %d times", os_polls() - before); // the word of `modify` may come late
     CHECK(pion_udp_poller_modify(p, s[1], 3) == 0, "read and write");
     n = pion_udp_poller_wait(p, ev, POLL_ALL, 5000);
     CHECK(n == 1 && ev[0].token == 11 && ev[0].events == 3, "both: n=%d events=%d", n, ev[0].events);

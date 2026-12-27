@@ -1396,7 +1396,9 @@ static void test_poller_events(void) {
 
     // READ -> 0 -> READ | WRITE -> WRITE on the readable stream.
     CHECK(pion_tcpio_poller_modify(p, s[1], 0) == 0, "silence");
+    int32_t before = os_polls();
     CHECK(pion_tcpio_poller_wait(p, ev, POLL_ALL, 20) == 0, "silenced stream is not reported");
+    CHECK(os_polls() - before <= 4, "nor does it end the OS poll, %d times", os_polls() - before); // the word of `modify` may come late
     CHECK(pion_tcpio_poller_modify(p, s[1], 3) == 0, "read and write");
     n = pion_tcpio_poller_wait(p, ev, POLL_ALL, 5000);
     CHECK(n == 1 && ev[0].token == 11 && ev[0].events == 3, "both: n=%d events=%d", n, ev[0].events);
@@ -2334,6 +2336,37 @@ static void test_poller_silent(void) {
     }
 }
 
+// Once the other side sends no more, a stream is ready for all that was asked about it on Apple's systems, as `poll` says there:
+// for sending too, though there is no room. Elsewhere it is ready to be read.
+static void test_poller_other_side_ended(void) {
+    int64_t p = open_poller();
+    int64_t s = open_stream();
+    static uint8_t out[1 << 16];
+    pion_tcpio_event_t ev[2];
+    CHECK(pion_tcpio_poller_add(p, s, 1, PION_TCP_EVENT_WRITE) == 0, "add");
+    int32_t n;
+    while ((n = pion_tcpio_poller_wait(p, ev, 2, 20)) == 1) { // (the system may still move bytes to the other side after it refused some)
+        int64_t w;
+        while ((w = pion_tcpio_write(s, out, sizeof(out), 0, (int64_t)sizeof(out))) > 0) {
+        }
+        CHECK(w == PION_TCP_E_WOULD_BLOCK, "no room: %lld", (long long)w);
+    }
+    CHECK(n == 0, "full: %d", n);
+    CHECK(shutdown(peer_of(s), 1) == 0, "the other side sends no more");
+    await_readable(s);
+    CHECK(pion_tcpio_poller_modify(p, s, 3) == 0, "read and write");
+    for (int64_t us = 5000; us <= 50000; us *= 10) {
+        n = pion_tcpio_poller_wait_us(p, ev, 2, us);
+#if defined(__APPLE__)
+        CHECK(n == 1 && ev[0].events == 3, "limit %lld us: n=%d events=%d", (long long)us, n, ev[0].events);
+#else
+        CHECK(n == 1 && (ev[0].events & 1) != 0, "limit %lld us: n=%d events=%d", (long long)us, n, ev[0].events);
+#endif
+    }
+    pion_tcpio_poller_close(p);
+    close_stream(s);
+}
+
 // Urgent data, which nothing here can read, is no event: it would be one again and again.
 static void test_poller_urgent_data(void) {
     int64_t p = open_poller();
@@ -2489,6 +2522,7 @@ int main(int argc, char **argv) {
         {"last_port", test_last_port},
 #endif
         {"poller_silent", test_poller_silent},
+        {"poller_other_side_ended", test_poller_other_side_ended},
         {"poller_urgent_data", test_poller_urgent_data},
         {"poller_cross_wake", test_poller_cross_wake},
     };

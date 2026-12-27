@@ -312,7 +312,7 @@ With `PION_AIO_TASKS` unset, keep `Auto` on a thread per task until all five che
 - Reads with `direct` go to the port; everything else on files goes to the pool, since Windows may block in the call that starts it.
 - Never `SO_REUSEADDR` there (it lets two listen on one port).
 - wine runs the suite and the e2e well enough to work on it; the word that counts is the Windows CI job's.
-- The test counts every handle of the process, so it uses no lock or thread of winpthreads (each lock opens an event at the first contention and never closes it), and leaves out what comes from `CreateEventA`, which is libgcc's and winpthreads' (one for each thread that comes into the library, until that thread ends), and what WS2_32.dll makes for itself (`leave_out_ws2`): the lock inside `closesocket` makes one event for the whole program the first time a thread waits there, and keeps it. So the library itself must call `CreateEventW` alone, and never `WSACreateEvent`.
+- The test counts every handle of the process, so it uses no lock or thread of winpthreads (each lock opens an event at the first contention and never closes it), and leaves out what comes from `CreateEventA`, which is libgcc's and winpthreads' (one for each thread that comes into the library, until that thread ends), and what WS2_32.dll makes for itself (`leave_out_ws2`): the lock inside `closesocket` makes one event for the whole program the first time a thread waits there, and keeps it. So the library itself must call `CreateEventW` alone, and never `WSACreateEvent`. Nor does it count the timer in which `pion_aio_test_pause` sleeps: `pion_aio_test_post_gap` holds up every thread that comes by, also one of another `Io`, whose end the test does not wait for.
 
 ## aio on macOS and iOS
 

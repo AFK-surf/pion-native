@@ -2845,12 +2845,12 @@ static void destroy(slot *s) {
 }
 
 #if defined(_WIN32) && defined(PION_AIO_TESTING)
-/* `Sleep` goes on to a tick of the clock, up to 15.6 ms, and below a millisecond MinGW's `usleep` does not sleep at all. No
- * handle stays, since the tests count them. */
+/* `Sleep` goes on to a tick of the clock, up to 15.6 ms, and below a millisecond MinGW's `usleep` does not sleep at all. The tests
+ * count the handles, but none that comes from here, since another thread may just be sleeping in one: that is what the `A` says. */
 void pion_aio_test_pause(int64_t us) {
-  HANDLE t = CreateWaitableTimerExW(NULL, NULL, 2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+  HANDLE t = CreateWaitableTimerExA(NULL, NULL, 2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
   LARGE_INTEGER due = {.QuadPart = -us * 10};
-  if (!t) t = CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS); /* before Windows 10 1803 */
+  if (!t) t = CreateWaitableTimerExA(NULL, NULL, 0, TIMER_ALL_ACCESS); /* before Windows 10 1803 */
   if (!t || !SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE) || WaitForSingleObject(t, INFINITE)) abort();
   CloseHandle(t);
 }

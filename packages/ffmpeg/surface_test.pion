@@ -1,6 +1,8 @@
 // Tests for `Surface`. Only VideoToolbox gives any, and only of films it can decode, so elsewhere these see all come as
 // `Frame`. `native/pion_ffmpeg_surface_test.h` has a device that it makes up, for every system.
 
+import "os"
+
 // H.264 where the system has an encoder for it, and then VideoToolbox decodes it too.
 fn film_for_surfaces() -> Bytes {
   let config = WriterConfig::{
@@ -76,7 +78,9 @@ test "surfaces: what the reader gives is the same, in the same order, wherever i
     expect(ok_or_panic(r.surfaces_held(), "surfaces_held") == held.length(), "how many are held")
   }
   expect(pictures == FRAMES, "all of them")
-  expect(surfaces == (if r.uses_hardware() { FRAMES } else { 0 }), "where they are: " + surfaces.to_string())
+  // CUDA decodes on the card too, but the reader brings those pictures back as RGBA.
+  let vt = (os::os_name() == "macos" || os::os_name() == "ios") && r.uses_hardware()
+  expect(surfaces == (if vt { FRAMES } else { 0 }), "where they are: " + surfaces.to_string())
   ok_or_panic(plain.close(), "close")
   // They outlive their reader, and what `with_pixel_buffer` gives outlives them.
   if held.length() > 0 {

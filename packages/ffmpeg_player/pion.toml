@@ -9,6 +9,9 @@ audio_out = { path = "../audio_out" }
 ffmpeg = { path = "../ffmpeg" }
 ffmpeg_stream = { path = "../ffmpeg_stream" }
 
+[dev-dependencies]
+os = { std = true }
+
 [link.linux]
 c_sources = ["native/pion_ffmpeg_player.c"]
 libs = ["pthread"]

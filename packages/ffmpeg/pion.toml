@@ -6,6 +6,9 @@ description = "Audio and video files for Pion over the FFmpeg libraries, which c
 
 [dependencies]
 
+[dev-dependencies]
+os = { std = true }
+
 # A program gets the FFmpeg of `[prebuilt.default.*]` below, unless its pion.toml says `prebuilt = "none"` in
 # `[link.dep.ffmpeg]`: then the system's, 5.1 or later (its own licence, LGPL or GPL, comes with the copy that is linked;
 # see README), or its own. The system's directories are searched after those of both (`-isystem`, and `flags` rather

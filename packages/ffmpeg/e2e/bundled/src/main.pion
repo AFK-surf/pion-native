@@ -73,6 +73,12 @@ pub fn main(world : World) -> Unit {
   if license != env_get(world, "PION_FFMPEG_TEST_LICENSE").unwrap_or("LGPL version 2.1 or later") {
     panic("not the bundled FFmpeg: " + license)
   }
+  if !ffmpeg::has_protocol("rtmp") || !ffmpeg::muxers().contains("flv") || !ffmpeg::demuxers().contains("flv") {
+    panic("RTMP needs FLV in both directions")
+  }
+  if ffmpeg::has_protocol("rtmps") != ffmpeg::has_protocol("tls") {
+    panic("RTMPS should be available wherever this build has TLS")
+  }
   let video = first_encoder(["libx264", "h264_videotoolbox", "h264_mf", "h264_mediacodec", "libvpx-vp9", "mpeg2video"])
   let audio = first_encoder(["libopus", "flac"])
   make("in.mp4")

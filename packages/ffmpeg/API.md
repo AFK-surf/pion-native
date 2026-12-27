@@ -699,7 +699,7 @@ Whether this FFmpeg build has the decoder of that name (`h264`, `libdav1d`).
 pub fn has_protocol(name : String) -> Bool
 ```
 
-Whether this FFmpeg build speaks that protocol, by the name an address begins with (`srt`, `rtmps`, `rtsp`, `https`). `false` as well for those that no list may hold; see `Network.protocols`.
+Whether this FFmpeg build can read or write with that protocol (`srt`, `rtmps`, `rtsp`, `https`). Either direction is enough. For instance, RTMP needs an FLV demuxer to read or an FLV muxer to write. Opening an address in a direction the build lacks gives `NET_NO_PROTOCOL`. A protocol that may never be listed gives `false` (see `Network.protocols`).
 
 ### `load_openh264`
 

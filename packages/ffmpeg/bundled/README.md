@@ -32,14 +32,14 @@ and copy the libraries next to the program, into the directory that `rpaths` nam
 
 | | `full` | `slim` |
 | --- | --- | --- |
-| Decoders | all of FFmpeg's, and AV1 through dav1d | H.264, H.265, AV1, VP8, VP9, MPEG-2, MPEG-4, AAC, MP3, Opus, Vorbis, FLAC, ALAC, AC-3, PCM, common images, raw pictures, subtitles as text and as pictures (PGS, DVD, DVB), closed captions |
-| Encoders without hardware | FFmpeg's own, AV1 (SVT-AV1), VP8 / VP9 (libvpx), Opus (libopus), MP3 (LAME) | MPEG-4, MPEG-2, FFV1, raw pictures, AAC, MP2, FLAC, PCM, images, subtitles |
-| Files | all | mp4, m4a, mov, 3gp, mkv, mka, webm, ts, mp3, aac, wav, flac, ogg, gif, avi, images, subtitles (srt, ass, vtt, sup, idx), raw H.264, H.265, pictures and PCM; written only: DASH, segments |
+| Decoders | all of FFmpeg's, and AV1 through dav1d | H.264, H.265, AV1, VP8, VP9, MPEG-2, MPEG-4, FLV1, AAC, MP3, Opus, Vorbis, FLAC, ALAC, AC-3, PCM, common images, raw pictures, subtitles as text and as pictures (PGS, DVD, DVB), closed captions |
+| Encoders without hardware | FFmpeg's own, AV1 (SVT-AV1), VP8 / VP9 (libvpx), Opus (libopus), MP3 (LAME) | MPEG-4, MPEG-2, FLV1, FFV1, raw pictures, AAC, MP2, FLAC, PCM, images, subtitles |
+| Files | all | mp4, m4a, mov, 3gp, mkv, mka, webm, ts, flv, mp3, aac, wav, flac, ogg, gif, avi, images, subtitles (srt, ass, vtt, sup, idx), raw H.264, H.265, pictures and PCM; written only: DASH, segments |
 | Filters | all that LGPL allows | about 110 common ones |
-| Addresses (`open_url`) | `http`, `rtmp`, `rtsp`, `tcp`, `udp` and what FFmpeg has built in; with TLS (`https`, `rtmps`) on macOS, iOS and Windows, by the system's own; not on Linux and Android. No SRT, no RIST | `http`, `tcp`, `udp`, and `https` where `full` has it. No RTSP, no RTMP (which needs FLV) and no `tee` |
+| Addresses (`open_url`) | `http`, `rtmp`, `rtsp`, `tcp`, `udp` and others. With system TLS on macOS, iOS and Windows, also `https`, `rtmps` and `rtsps`. No TLS on Linux or Android. No SRT or RIST | `http`, `rtmp`, `tcp`, `udp` and, where `full` has TLS, `https` and `rtmps`. No RTSP or `tee` |
 | [Cards of NVIDIA](#nvidia), on Linux and Windows | decode, encode and scale | the same, but for MPEG-1 |
 
-`slim-av1` is `slim` with the AV1 encoder of `full`; see [AV1](#av1). All of them decode AV1.
+All of these builds decode AV1. On Linux and Windows even `slim` can encode it with `av1_nvenc` on a card that supports it. `slim-av1` adds the software encoder of `full` (see [AV1](#av1)).
 
 Neither can write text into pictures. `full-text` and `slim-text` can, and are the same otherwise; see [Text and subtitles](#text-and-subtitles). `full-gpl` is `full-text` with x264, x265 and the filters of FFmpeg that are GPL; see [x264 and x265](#x264-and-x265).
 
@@ -246,7 +246,7 @@ The builds for Linux and Windows decode, encode and scale on [cards of NVIDIA](.
 - **The oldest driver that encodes** is 520.56.06 on Linux and 522.25 on Windows, as the headers say. Newer headers would ask for a newer driver, those of version 13.0 for 570, and have nothing that is used here.
 - **Of FFmpeg's `scale_cuda`** only what the package asks for is in here: `bicubic`, to the format of the pictures or to NV12. The driver compiles the whole of it when the first film is scaled. With all of FFmpeg's 624 parts that took it 10 s beside a Tesla T4, with the 66 that are left about 1 s.
 
-What it adds, in KB (1024 bytes):
+What NVIDIA added from the seventh build to the eighth, in KB (1024 bytes)
 
 | | The six libraries before | With NVIDIA | More | The packed archive |
 | --- | ---: | ---: | ---: | ---: |

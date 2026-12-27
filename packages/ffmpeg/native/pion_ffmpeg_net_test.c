@@ -742,6 +742,16 @@ static void test_named(void) {
     EQ(HAS("http"), 1);
     EQ(HAS("tcp"), 1);
     EQ(HAS("rtsp"), HAS_RTSP);
+    EQ(HAS("rtsps"), HAS_RTSP && HAS("tls"));
+    if (!HAS("tls")) {
+        EQ(HAS("rtmps"), 0);
+        refuse(open_url("rtsps://127.0.0.1:1/x", "", "", 1000, 0), PION_FFMPEG_E_NET_NO_PROTOCOL, "TLS");
+    }
+    if (av_find_input_format("flv") == NULL && av_guess_format("flv", NULL, NULL) == NULL) {
+        EQ(HAS("rtmp"), 0);
+        EQ(HAS("rtmps"), 0);
+        refuse(open_url("rtmp://127.0.0.1:1/x", "", "", 1000, 0), PION_FFMPEG_E_NET_NO_PROTOCOL, "FLV");
+    }
     EQ(HAS("file"), 1);
     EQ(HAS("pipe"), 0); // none of these can be allowed
     EQ(HAS("nothing"), 0);
@@ -1097,8 +1107,9 @@ static void test_secrets(void) {
     static const char *const secrets[] = {"hun", "ter2", "s3cr", "3tkey", "5pace", "t0ken"};
     char u[256], both[600], text[8192];
     int dead = free_port();
+    int ways = HAS_TEE ? 2 : 1; // slim sends RTMP directly but has no tee muxer.
     for (size_t i = 0; i < FF_ARRAY_ELEMS(odd) && g_flv != NULL; i++) {
-        for (int k = 0; k < 2; k++) {
+        for (int k = 0; k < ways; k++) {
             snprintf(u, sizeof(u), "rtmp://%s@127.0.0.1:%d/live/s3cr'3tkey 5pace?k=t0ken", odd[i], dead);
             char *b = both + snprintf(both, sizeof(both), "[f=flv]");
             for (const char *p = u; *p != 0; p++) { // for `tee`
@@ -1393,7 +1404,11 @@ static void test_pushes(void) {
     EQ(atomic_load(&g_came), before);
     unlink(p);
 
-    EQ(write_url("rtmp://127.0.0.1:1/x", "", "no_such=1\n", 1000, 0, NAMES(FLV)), g_flv != NULL ? AVERROR(ECONNREFUSED) : AVERROR(EINVAL));
+    if (!HAS("rtmp") || av_guess_format("flv", NULL, NULL) == NULL) {
+        refuse(write_url("rtmp://127.0.0.1:1/x", "", "", 1000, 0, NAMES(FLV)), PION_FFMPEG_E_NET_NO_PROTOCOL, "no protocol \"rtmp\"");
+    } else if (g_flv != NULL) {
+        EQ(write_url("rtmp://127.0.0.1:1/x", "", "no_such=1\n", 1000, 0, NAMES(FLV)), AVERROR(ECONNREFUSED));
+    }
     EQ(write_url("http://127.0.0.1:1/x.ts", "", "protocol_whitelist=file\n", 1000, 0, NAMES(TS)), PION_FFMPEG_E_BAD_ARG);
 }
 
@@ -1591,7 +1606,7 @@ static void test_tls(void) {
     snprintf(with, sizeof(with), "ca_file=%s\nseekable=0\n", ca);
     secure_t s = {.key = key};
     const char *built = avformat_configuration();
-    if (avformat_version() < AV_VERSION_INT(62, 0, 100)) {
+    if (HAS_RTSP && avformat_version() < AV_VERSION_INT(62, 0, 100)) {
         refuse(open_url("rtsps://localhost:1/x", "", "", 1000, 0), PION_FFMPEG_E_NET_UNVERIFIED, "rtsps");
     }
     EQ(open_url("https://localhost:1/x", "", "tls_verify=no\n", 1000, 0), PION_FFMPEG_E_BAD_ARG);

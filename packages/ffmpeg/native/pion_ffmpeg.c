@@ -2046,20 +2046,34 @@ static int left_out(const net_t *n) {
     return DASH_ASKS || all ? 0 : WITHOUT_DASH;
 }
 
-static int knows_protocol(const char *name) {
-    if (strcmp(name, "rtsp") == 0 || strcmp(name, "rtsps") == 0) { // a format to FFmpeg
-        return av_find_input_format("rtsp") != NULL || av_guess_format("rtsp", NULL, NULL) != NULL;
-    }
-    for (int writes = 0; writes < 2; writes++) {
-        void *at = NULL;
-        for (const char *p; (p = avio_enum_protocols(&at, writes)) != NULL;) {
-            if (strcmp(p, name) == 0) {
-                return 1;
-            }
+static int has_transport(const char *name, int writes) {
+    void *at = NULL;
+    for (const char *p; (p = avio_enum_protocols(&at, writes)) != NULL;) {
+        if (strcmp(p, name) == 0) {
+            return 1;
         }
     }
     return 0;
 }
+
+// RTSP is a format to FFmpeg. RTMP is a protocol, but what passes over it is always FLV.
+// A small build may have the protocol alone, or only one way to use it.
+static int speaks(const char *name, int writes) {
+    if ((strcmp(name, "rtsps") == 0 || strcmp(name, "rtmps") == 0) && !has_transport("tls", writes)) {
+        return 0;
+    }
+    if (strcmp(name, "rtsp") == 0 || strcmp(name, "rtsps") == 0) {
+        return writes ? av_guess_format("rtsp", NULL, NULL) != NULL : av_find_input_format("rtsp") != NULL;
+    }
+    if (strcmp(name, "rtmp") == 0 || strcmp(name, "rtmps") == 0) {
+        if (writes ? av_guess_format("flv", NULL, NULL) == NULL : av_find_input_format("flv") == NULL) {
+            return 0;
+        }
+    }
+    return has_transport(name, writes);
+}
+
+static int knows_protocol(const char *name) { return speaks(name, 0) || speaks(name, 1); }
 
 int32_t pion_ffmpeg_has_protocol(const char *name, int64_t len) {
     if (!is_text(name, len)) {
@@ -2150,6 +2164,9 @@ static int32_t check_outputs(net_t *n, const char *url, char **told) {
             if (!may_open(n, id)) {
                 net_fail(n, id, PION_FFMPEG_E_NET_NOT_ALLOWED);
                 st = PION_FFMPEG_E_NET_NOT_ALLOWED;
+            } else if (!speaks(SCHEMES[id].name, 1)) {
+                net_fail(n, id, PION_FFMPEG_E_NET_NO_PROTOCOL);
+                st = PION_FFMPEG_E_NET_NO_PROTOCOL;
             } else if ((of != NULL && !opens_by_asking(of)) || av_dict_get(opts, "use_fifo", NULL, 0) != NULL ||
                        av_dict_get(opts, "fifo_options", NULL, 0) != NULL) {
                 st = PION_FFMPEG_E_BAD_ARG;
@@ -2238,12 +2255,14 @@ static int32_t settle_tls(net_t *n) {
 }
 
 // `protocols` has commas between the names; empty: what the address needs. Touches no network.
-static int32_t settle_protocols(net_t *n, const char *url, const char *protocols, int tee) {
+static int32_t settle_protocols(net_t *n, const char *url, const char *protocols, const char *output) {
+    int tee = output != NULL && strcmp(output, "tee") == 0;
+    uint32_t address = tee ? 0 : scheme_of(url);
     AVBPrint b;
     av_bprint_init(&b, 0, INT32_MAX);
     int32_t st = 0;
     if (protocols[0] == 0 && !tee) {
-        st = add_needs(&b, scheme_of(url));
+        st = add_needs(&b, address);
     }
     for (int32_t more = 1; protocols[0] == 0 && tee && more == 1 && st == 0;) {
         char *one = NULL, *file = NULL;
@@ -2263,10 +2282,12 @@ static int32_t settle_protocols(net_t *n, const char *url, const char *protocols
         size_t len = strcspn(p, ",");
         uint32_t id = scheme_named(p, len);
         // Files are for what the program itself names, or a server could have them read.
-        int stray = strcmp(SCHEMES[id].name, "file") == 0 && !tee && scheme_of(url) != id;
+        const char *name = SCHEMES[id].name;
+        int stray = strcmp(name, "file") == 0 && !tee && address != id;
         if (id == 0 || !may_be_listed(id) || stray) {
             st = PION_FFMPEG_E_BAD_ARG;
-        } else if (!knows_protocol(SCHEMES[id].name)) {
+        } else if (!(id == address ? speaks(name, output != NULL) : knows_protocol(name))) {
+            // A list may also name a protocol that is never used. For tee, check each actual address in check_outputs.
             t_told = id;
             st = PION_FFMPEG_E_NET_NO_PROTOCOL;
         }
@@ -2275,9 +2296,8 @@ static int32_t settle_protocols(net_t *n, const char *url, const char *protocols
             break;
         }
     }
-    uint32_t id = scheme_of(url);
-    if (st == 0 && !tee && !may_open(n, id)) {
-        t_told = id;
+    if (st == 0 && !tee && !may_open(n, address)) {
+        t_told = address;
         st = PION_FFMPEG_E_NET_NOT_ALLOWED;
     }
     return st;
@@ -2303,7 +2323,13 @@ static void describe_refusal(int32_t code, char *buf, size_t cap) {
                    "tls_verify=0, or play it with ffmpeg_stream",
                    cap);
     } else if (code == PION_FFMPEG_E_NET_NO_PROTOCOL) {
-        snprintf(buf, cap, "this FFmpeg build has no protocol \"%s\"%s", name, PION_FFMPEG_ELSEWHERE);
+        const char *need = "";
+        if (strcmp(name, "rtmp") == 0 || strcmp(name, "rtmps") == 0) {
+            need = strcmp(name, "rtmp") == 0 ? " (RTMP needs FLV)" : " (RTMPS needs FLV and TLS)";
+        } else if (strcmp(name, "rtsps") == 0) {
+            need = " (RTSPS needs RTSP and TLS)";
+        }
+        snprintf(buf, cap, "this FFmpeg build has no protocol \"%s\" for this request%s%s", name, need, PION_FFMPEG_ELSEWHERE);
     } else {
         int has = t_told == 0 || knows_protocol(name);
         snprintf(buf, cap, "the protocol \"%s\" is not on the list of those allowed%s%s", name,
@@ -2311,9 +2337,9 @@ static void describe_refusal(int32_t code, char *buf, size_t cap) {
     }
 }
 
-// `text` holds two strings: the protocols and the options.
+// `text` holds two strings: the protocols and the options. `output` names the format (possibly ""), NULL for input.
 static int32_t net_new(const char *url, int64_t url_len, const char *text, int64_t text_len, int32_t timeout_ms,
-                       int64_t cancel, int tee, net_t **out) {
+                       int64_t cancel, const char *output, net_t **out) {
     if (!is_text(url, url_len) || url_len == 0 || text == NULL || text_len < 2 || text[text_len - 1] != 0 ||
         timeout_ms < 0 || cancel < 0) {
         return PION_FFMPEG_E_BAD_ARG;
@@ -2345,7 +2371,7 @@ static int32_t net_new(const char *url, int64_t url_len, const char *text, int64
             st = PION_FFMPEG_E_BAD_ARG; // the list is given in one place
         }
     }
-    st = st == 0 ? settle_protocols(n, url, text, tee) : st;
+    st = st == 0 ? settle_protocols(n, url, text, output) : st;
     st = st == 0 ? settle_tls(n) : st;
     if (st == 0) {
         listen_to_log(0);
@@ -3729,7 +3755,7 @@ int64_t pion_ffmpeg_reader_open_url(const char *url, int64_t url_len, const char
         return st;
     }
     net_t *n = NULL;
-    st = net_new(url, url_len, text, text_len, timeout_ms, cancel, 0, &n);
+    st = net_new(url, url_len, text, text_len, timeout_ms, cancel, NULL, &n);
     reader_t *r = st == 0 ? calloc(1, sizeof(*r)) : NULL;
     if (r == NULL) {
         net_free(n);

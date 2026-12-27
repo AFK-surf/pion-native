@@ -621,7 +621,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
   - 服务器让跳转到别的地址时，只在名单允许的协议内跟过去。FFmpeg 8.1 之前，从 `https` 跳到 `http` 虽然会被拒绝，但那时已经向 `http` 地址发过请求了。
   - 写到 `tee` 时，只要有一路输出失败，不管是一开始还是中途，整个 `Writer` 就以 `OUTPUT_FAILED` 失败，错误信息里写明是哪一路、为什么。允许某一路失败，就在它前面写 `[onfail=ignore]`：其他几路会继续；它只是卡住时也一样，等过了 `timeout_ms` 就继续。全部失败时，`Writer` 也会失败。
   - 错误信息，以及 FFmpeg 在这些调用期间写的日志，提到地址时只写主机名：没有密码，也没有推流密钥。
-  - 能用哪些协议，取决于你链接的那份 FFmpeg 是怎么构建的：用 `has_protocol("srt")` 查。自带的那份在 macOS 和 Windows 上有 `https`、`rtmps` 等；在 Linux 上没有加密的协议，只有 `http`、`rtmp`、`rtsp`、`tcp`、`udp`。SRT 和 RIST 哪里都没有。缺哪一种、在 `pion.toml` 里写什么能换成系统的，`NET_NO_PROTOCOL` 的错误信息会说明。
+  - 可以用 `has_protocol("srt")` 这样的写法查能用哪些协议。自带的四份都能用 RTMP 推流和拉流，除 `slim` 外都有 RTSP。macOS 和 Windows 上还带 TLS，能用 `https`、`rtmps`，有 RTSP 的也能用 `rtsps`。Linux 上不带 TLS。四份都没有 SRT、RIST。自己编的 FFmpeg 可能只支持读或写，能用其中一种，`has_protocol` 就返回 `true`。比如 RTMP 拉流要能解封装 FLV，推流要能封装 FLV。缺了所需的那一种，`open_url` 会在连接前报 `NET_NO_PROTOCOL`。
   - 浏览器里没有这个功能。
 - **按需取数据（`Feed`）**：这时 FFmpeg 不连接任何人，所以向谁要数据只由你的程序决定。放在 `Feed` 里的播放列表会被拒绝，和从内存打开时一样：[`ffmpeg_stream`](../ffmpeg_stream/README.zh.md) 用同样的方式播放 HLS 和 DASH。总大小必须事先知道。`Reader::open_feed`、`read_frame` 和 `seek` 会等取数据的线程：绝不要在那个线程上调用它们，也不要在不能等待的线程上调用。如果那个线程没了或卡住了，等到 `timeout_ms`（默认 30 秒）内没有来任何需要的数据，它们就返回 `FEED_TIMEOUT`；只要来了一个需要的字节，就重新计时。调用 `Feed::fail` 之后，会立即返回 `FEED_FAILED`。这类失败绝不会被当成影片结束，而且这个 `Reader` 从此一直是失败状态。浏览器里没有这个功能。
 - **按顺序送数据（`Parts`）**：用于从第一个字节到最后一个字节依次到来、谁也不知道总大小的输入，例如网络流里一段接一段的分片：用 `Parts::give` 送进去，用 `Reader::open_parts` 读（支持 MPEG-TS、分段 MP4、ADTS、MP3，写了 `input` 时还有没有文件头的裸数据）。`give` 从不等待，所以要看着 `Parts::waiting`，别让内存无限增长；每用完一段，`Bell`（用来叫醒等待线程的铃）会响一次。在这种输入上，`seek` 只能往后跳，`info` 也不知道总时长。`ffmpeg_stream` 就是用它做的。
@@ -675,7 +675,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 | `h264_mf` | 92.6, 1.8 倍 | 99.6, 2.7 倍 | 99.9, 1.8 倍 |
 | `h264_nvenc` | 96.2, 1.4 倍 | 91.9, 0.9 倍 | 99.9, 0.9 倍 |
 
-也就是说，文件是 x264 的 1.2～2.8 倍大，用 `h264_nvenc` 是 0.9～1.4 倍；画质最多比它低 4 分，有时更好。`h264_nvenc` 是在 Tesla T4 上测的。`h264_videotoolbox` 是在 Apple 芯片的 Mac 上测的；Intel 的 Mac 不能按画质来编，会按尺寸和帧率给码率，这种情况没有测过。想自己定码率，就写 `VideoConfig.bit_rate`。想要文件最小，用 [AV1](bundled/README.md#av1)（英文）：`encoder: "libsvtav1"`，除了 `slim`，每一份里都有；你的程序可以是 GPL 的话，也可以用 x264。
+也就是说，文件是 x264 的 1.2～2.8 倍大，用 `h264_nvenc` 是 0.9～1.4 倍；画质最多比它低 4 分，有时更好。在 Tesla T4 上测 `h264_nvenc` 时，用 x264 重编了一次动画作对照，得了 96.1 分。`h264_videotoolbox` 是在 Apple 芯片的 Mac 上测的；Intel 的 Mac 不能按画质来编，会按尺寸和帧率给码率，这种情况没有测过。想自己定码率，就写 `VideoConfig.bit_rate`。想要文件最小，用 [AV1](bundled/README.md#av1)（英文）：`encoder: "libsvtav1"`，除了 `slim`，每一份里都有；你的程序可以是 GPL 的话，也可以用 x264。
 
 **画面最大能多大**：在 Mac 上，宽或高超过 4096 时，编码的不再是芯片，而是苹果的软件编码器，按码率来编，慢一些（试到 7680x4320）。编成 HEVC 时，芯片收得下这么大的画面，写 `encoder: "hevc_videotoolbox"`：3 秒 5120x2880、每秒 60 张的画面，这样编用了 4 秒；用苹果的软件编成 H.264，用了 22 秒和 27 秒；用 x264 的默认设置，用了 15 秒和 14 秒（在一台同时忙着别的事的 M5 Pro 上各试两次）。在 Windows 上最大 8192x4320，竖着也行（在 Windows 11、Windows Server 2022 和 2025 上量的，更老的可能小一些）。在 Linux 上，还有系统不带编码器的 Windows 上，像素总数最多和 4096x2304 一样多，竖着也行。更大的，例如 Linux 上的 5K 录屏、8K 影片，会报错，并告诉你怎么办：先缩小，`filter="scale=3840:-2"`；或者改用 AV1，`encoder: "libsvtav1"`（`slim` 里没有）；或者用 x264，它没有这个限制，写 [`prebuilt = "gpl"`](#带哪一份-ffmpeg) 或者用[系统里的 FFmpeg](#用系统里的-ffmpeg)。太小的也不行：`libopenh264` 至少要 16x16；`h264_mf` 的宽和高都要超过 32，不够时，报错会叫你改用 `libopenh264`。
 
@@ -1308,10 +1308,10 @@ prebuilt = "text"
 
 | 写什么 | 你的程序可以是什么许可 | 里面有什么 | 谁该用 |
 | --- | --- | --- | --- |
-| 不写 | 什么许可都行，不开源也行（这份 FFmpeg 是 LGPL 2.1 或更高版本） | FFmpeg 自己的解码器和滤镜，只缺属于 GPL 的滤镜。能编 H.264（[不是 x264](#没有-x264-时的-h264)）、H.265（macOS 和 Windows）、AV1、VP8、VP9、Opus、MP3、AAC 等。不能往画面上画字 | 大多数程序 |
+| 不写 | 什么许可都行，不开源也行（这份 FFmpeg 是 LGPL 2.1 或更高版本） | FFmpeg 自己的解码器和滤镜，只缺属于 GPL 的滤镜。能编 H.264（[不是 x264](#没有-x264-时的-h264)）、H.265（macOS 和 Windows 上都能编，Linux 上用 NVIDIA 显卡或 VAAPI）、AV1、VP8、VP9、Opus、MP3、AAC 等。不能往画面上画字 | 大多数程序 |
 | `prebuilt = "text"` | 什么许可都行，不开源也行（这份是 LGPL 3） | 和上面一样，再加 `subtitles`、`ass`、`drawtext` 三个滤镜 | 要把字幕、标题或文字水印画到画面上的 |
 | `prebuilt = "gpl"` | **带着它发布的程序自己也得是 GPL，要公开源码。**只在自己的机器上跑、不给别人的，不受影响 | 和 `text` 一样，再加 x264、x265，和 FFmpeg 里属于 GPL 的滤镜，例如 `eq`、`boxblur`、`hqdn3d`、`delogo`、`cropdetect` | 本来就是 GPL 的程序，还有只跑在自己服务器上的服务 |
-| `prebuilt = "slim"` | 什么许可都行，不开源也行（和第一份一样，LGPL 2.1 或更高版本） | 只有常见影片用得到的（[清单，英文](bundled/README.md#what-is-in-it)），没有 RTMP、RTSP 和 AV1 编码器。不能往画面上画字 | 体积要小的程序 |
+| `prebuilt = "slim"` | 什么许可都行，不开源也行（和第一份一样，LGPL 2.1 或更高版本） | 只有常见影片用得到的（[清单，英文](bundled/README.md#what-is-in-it)），包括 FLV 和 RTMP。没有 RTSP 和软件 AV1 编码器，不能往画面上画字。Linux 和 Windows 上带了 `av1_nvenc`，显卡支持时能编 AV1 | 体积要小的程序 |
 | `prebuilt = "none"` | 看[系统里的 FFmpeg](#用系统里的-ffmpeg) 是什么许可，Debian 和 Homebrew 的都是 GPL | 看系统里那份编进了什么 | 要在 Linux 上打开 `https` 地址、用 SRT 的，还有在 Linux 和 Windows 上用 `ffmpeg_devices` 录制的 |
 
 要下载多少，放在程序旁边占多少（连许可证），单位都是 MB：
@@ -1334,11 +1334,11 @@ export PION_PREBUILT_MIRROR=https://gh-proxy.com/
 
 2026 年 12 月 26 日从大陆各试了 46 次，GitHub 通了 35 次，这个镜像通了 45 次。它不是我们的，说不定哪天就没了；但它没法把文件换掉，下载完照样核对 SHA-256。PowerShell 里写成 `$env:PION_PREBUILT_MIRROR = "https://gh-proxy.com/"`。
 
-都不行的话，用别的办法从[发布页](https://github.com/AFK-surf/pion-native/releases/tag/ffmpeg-bundled-9.0.3-8)把你的系统对应的压缩包拿过来，按完整地址放进一个文件夹。名字里是 `-full` 的，就是不写那一行时用的；`-full-text` 是 `text`，`-full-gpl` 是 `gpl`。比如文件夹是 `/srv/mirror`：
+都不行的话，用别的办法从[发布页](https://github.com/AFK-surf/pion-native/releases/tag/ffmpeg-bundled-9.0.3-9)把你的系统对应的压缩包拿过来，按完整地址放进一个文件夹。名字里是 `-full` 的，就是不写那一行时用的；`-full-text` 是 `text`，`-full-gpl` 是 `gpl`，`-slim` 是 `slim`。比如文件夹是 `/srv/mirror`：
 
 ```sh
-mkdir -p /srv/mirror/github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-8
-cp ffmpeg-linux-x86_64-full.tar.xz /srv/mirror/github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-8/
+mkdir -p /srv/mirror/github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-9
+cp ffmpeg-linux-x86_64-full.tar.xz /srv/mirror/github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-9/
 export PION_PREBUILT_MIRROR=file:///srv/mirror/
 ```
 

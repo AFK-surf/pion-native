@@ -153,7 +153,7 @@ int32_t pion_ffmpeg_remux_add_url(int64_t h, const char *url, int64_t url_len, c
     net_t *n = NULL;
     int32_t st = m->over || m->header ? PION_FFMPEG_E_STATE : m->n_clips != 0 ? PION_FFMPEG_E_BAD_ARG : 0;
     if (st == 0) {
-        st = net_new(url, url_len, text, text_len, timeout_ms, cancel, 0, &n);
+        st = net_new(url, url_len, text, text_len, timeout_ms, cancel, NULL, &n);
         m->clips = calloc(1, sizeof(*m->clips));
         m->in = calloc(1, sizeof(*m->in));
         if (st == 0 && (m->clips == NULL || m->in == NULL)) {

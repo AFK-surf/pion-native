@@ -303,8 +303,9 @@ pub fn has_decoder(name : String) -> Bool {
   rc == 1
 }
 
-/// Whether this FFmpeg build speaks that protocol, by the name an address begins with (`srt`, `rtmps`, `rtsp`, `https`).
-/// `false` as well for those that no list may hold; see `Network.protocols`.
+/// Whether this FFmpeg build can read or write with that protocol (`srt`, `rtmps`, `rtsp`, `https`). Either direction
+/// is enough. For instance, RTMP needs an FLV demuxer to read or an FLV muxer to write. Opening an address in a
+/// direction the build lacks gives `NET_NO_PROTOCOL`. A protocol that may never be listed gives `false` (see `Network.protocols`).
 pub fn has_protocol(name : String) -> Bool {
   let rc = unsafe { pion_ffmpeg_has_protocol(str_data_ptr(name), name.length().to_int64()) }
   let _ = name.length()

@@ -4396,7 +4396,7 @@ static int32_t add_address(transcode_t *t, const char *url, const char *text, in
     tc_source_t *c = calloc(1, sizeof(*c));
     reader_t *r = calloc(1, sizeof(*r));
     int32_t st = c == NULL || r == NULL ? PION_FFMPEG_E_NOMEM : input_len > 0 ? input_learn(input, input_len, &r->input) : 0;
-    st = st == 0 ? net_new(url, (int64_t)strlen(url), text, text_len, timeout_ms, cancel, 0, &r->net) : st;
+    st = st == 0 ? net_new(url, (int64_t)strlen(url), text, text_len, timeout_ms, cancel, NULL, &r->net) : st;
     if (st == 0) {
         net_t *n = r->net;
         r->by_command = r->uncut = 1;

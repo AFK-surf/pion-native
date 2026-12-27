@@ -4588,7 +4588,7 @@ test('dirtyIntervalsOf marks overlays, PiP, transitions, zooms, fades, per-part 
 });
 
 test('picture times keep every entry, even far out of order', () => {
-  for (const times of [[-3, 5, 0, 0, 1, 6], [15, 14, 13, 12, 11, 10, 0, 0, -1, -2], []]) {
+  for (const times of [[40, 0, 80, 120], [-3, 5, 0, 0, 1, 6], [15, 14, 13, 12, 11, 10, 0, 0, -1, -2], []]) {
     const reader = new Reader({
       core: { _pion_ffmpeg_web_reader_times: () => times.length },
       check: (n) => n,

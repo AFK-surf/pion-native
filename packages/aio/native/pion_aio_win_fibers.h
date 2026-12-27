@@ -20,7 +20,7 @@ static __attribute__((noinline)) void **far_word(char *teb, DWORD at) {
 }
 static inline __attribute__((always_inline)) char *my_block(void) {
   char *teb;
-  __asm__("movq %%gs:0x30, %0" : "=r"(teb));
+  __asm__ volatile("movq %%gs:0x30, %0" : "=r"(teb)); /* each time anew: behind a wait it may be another thread's (`pion_aio_move.h`) */
   return teb;
 }
 static inline __attribute__((always_inline)) void **my_word(int which) {

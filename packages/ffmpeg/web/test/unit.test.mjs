@@ -6483,6 +6483,37 @@ test('of pictures that were on before their time by the clock none comes twice, 
   }
 });
 
+test('a shorter edit ready during the last fade lets it end without raising the sound again', async () => {
+  for (const endUs of [5_928_340, 5_932_340]) {
+    await onStage({ latencyS: 0.02 }, async ({ play, run, heard, shown }) => {
+      const before = play(without(), { fromUs: 5 * S });
+      await run(960); // the first sound of the new edit could start 3 or 7 ms before the cut
+      const on = play({ parts: [{ startUs: 0, endUs }] }, { takesOver: before, sameUntilUs: endUs });
+      await run(600);
+      assert.deepEqual([before.state, on.state, on.positionUs], ['stopped', 'ended', endUs]);
+      assert.equal(shown.at(-1).fileUs, 5_920_000);
+      const { last, loud } = heard();
+      const end = loud.findLastIndex((gain) => gain > 0);
+      assert.ok(near((last[end] + 1) / 0.048, endUs));
+      assert.ok(loud[end - 383] > 0.99 && loud[end] < 0.003);
+      for (let i = end - 383; i <= end; i++) assert.ok(loud[i] >= loud[i + 1], 'the last 8 ms get quieter');
+    })();
+  }
+});
+
+test('even the last few ms must play from the new edit if they differ', onStage({ latencyS: 0.02 }, async ({ play, run, heard }) => {
+  const before = play(without(), { fromUs: 5 * S });
+  await run(960);
+  const cutUs = 5_928_340;
+  const edit = { parts: [{ startUs: 0, endUs: cutUs }, { startUs: 13 * S, endUs: 13 * S + 4000 }] };
+  const on = play(edit, { takesOver: before, sameUntilUs: cutUs });
+  await run(600);
+  assert.equal(on.state, 'ended');
+  const { last, loud } = heard();
+  const end = loud.findLastIndex((gain) => gain > 0);
+  assert.ok(near((last[end] + 1) / 0.048, 13 * S + 4000));
+}));
+
 test('where the new edit ends just as the new one is ready, what plays shows all pictures up to there', async () => {
   const edit = { parts: [{ startUs: 0, endUs: S }, { startUs: 2_234_567, endUs: 7 * S }] };
   let times = 0;

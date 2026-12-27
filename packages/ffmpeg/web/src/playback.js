@@ -345,8 +345,12 @@ export class Playback {
         const T = Math.ceil(Math.max(now + this.lead, prior.loudAt, prior.timeAt(this.fromUs - this.shiftUs)) * SOUND_RATE) / SOUND_RATE;
         // From where that one is then, or from where it has ended by then: nothing is left out.
         const atUs = Math.max(this.fromUs, Math.min(prior.fromUs + (T - prior.origin) * 1e6, prior.untilUs) + this.shiftUs);
-        if (atUs >= this.lengthUs) {
-          prior.handOff(T, this.lengthUs - this.shiftUs);
+        // If the old edit can play to the new end and is already fading there, let it finish.
+        // Starting the new sound in that fade would raise it again and cut it off mid-rise.
+        const endUs = this.lengthUs - this.shiftUs;
+        const endsAt = prior.timeAt(endUs);
+        if (atUs >= this.lengthUs || (prior.untilUs >= endUs && endsAt <= T + FADE_S)) {
+          prior.handOff(Math.max(T, endsAt), endUs);
           this.finish('ended');
           return false;
         }

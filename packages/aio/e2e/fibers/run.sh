@@ -5,8 +5,10 @@ f=$1
 PION_AIO_FIBERS_DO=stall "$f" >"$f.stall" 2>&1 & # takes 8 s, asleep
 stall=$!
 "$f" && PION_AIO_FIBERS_DO=fits "$f" || exit 1
-if (ulimit -c 0; PION_AIO_FIBERS_DO=deep "$f" >"$f.deep" 2>&1); then echo "deep: did not end"; exit 1; fi
-grep "needs more stack" "$f.deep" || { cat "$f.deep"; exit 1; }
+for what in deep wide; do
+  if (ulimit -c 0; PION_AIO_FIBERS_DO=$what "$f" >"$f.$what" 2>&1); then echo "$what: did not end"; exit 1; fi
+  grep "needs more stack" "$f.$what" || { cat "$f.$what"; exit 1; }
+done
 if (ulimit -c 0; PION_AIO_FIBERS_DO=panic "$f" >"$f.panic" 2>&1); then echo "panic: did not end"; exit 1; fi
 grep "on purpose" "$f.panic" || { cat "$f.panic"; exit 1; }
 wait "$stall" && grep "held up its thread" "$f.stall" || { cat "$f.stall"; exit 1; }

@@ -364,7 +364,10 @@ aio_fibers() {
   "$PIONC" run packages/aio/e2e/least && "$PIONC" build -o "$f" packages/aio/e2e/fibers &&
     sh packages/aio/e2e/fibers/linked.sh "$PIONC" "$DIR" || return 1
   if [ "$(uname -s)" = Linux ]; then aio_fibers_boxed "$f" >"$f.boxed" 2>&1 & boxed=$!; else boxed=; fi
+  sh packages/aio/e2e/fibers/profile.sh "$PIONC" "$f.prof.json" >"$f.profile" 2>&1 & profile=$! # `run.sh` sleeps for 8 s
   PION_AIO_REQUIRE_URING=1 sh packages/aio/e2e/fibers/run.sh "$f" || return 1
+  wait "$profile" || { cat "$f.profile"; return 1; }
+  cat "$f.profile"
   [ -z "$boxed" ] || { wait "$boxed" && r=0 || r=1; echo "in a container:"; cat "$f.boxed"; return "$r"; }
 }
 

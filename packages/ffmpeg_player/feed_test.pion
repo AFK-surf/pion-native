@@ -536,3 +536,264 @@ test "a feed shows every picture of the recording behind a short one" {
     quiet = 290,
   )
 }
+
+extern "C" fn fopen(path : Ptr, mode : Ptr) -> Ptr
+extern "C" fn fwrite(buf : Ptr, size : Int64, count : Int64, fp : Ptr) -> Int64
+extern "C" fn fclose(fp : Ptr) -> Int
+
+fn write_bytes_file(path : String, data : Bytes) -> Unit {
+  let mode = "wb"
+  let fp = unsafe { fopen(str_data_ptr(path), str_data_ptr(mode)) }
+  let _ = path.length()
+  let _ = mode.length()
+  assert_msg(!ptr_is_null(fp), "fopen failed for \{path}")
+  let n = data.length().to_int64()
+  let wrote = unsafe { fwrite(bytes_data_ptr(data), 1L, n, fp) }
+  let _ = data.length()
+  let rc = unsafe { fclose(fp) }
+  assert_eq_i64(wrote, n, "fwrite \{path}")
+  assert_eq(rc, 0, "fclose \{path}")
+}
+
+fn concat_recordings(parts : ImmArray[ImmBytes]) -> Bytes {
+  let mut size = 0
+  for part in parts {
+    size += part.length()
+  }
+  let film = Bytes::new(size)
+  let mut at = 0
+  for part in parts {
+    part.blit_to(film, 0, at, part.length())
+    at += part.length()
+  }
+  film
+}
+
+fn open_local_ts(mode : Int, film : Bytes, sink : FakeAudioOut, tag : String) -> (Player, Option[String]) {
+  let options = PlayerOptions::{ ..player_options(), hardware: ffmpeg::Hardware::Off, audio_sink: Some(sink) }
+  match mode {
+    0 => {
+      let path = "/tmp/pion_ffp_join_\{tag}_\{mono_us()}.ts"
+      write_bytes_file(path, film)
+      (ok_pl(Player::open(path, options), "open \{tag}"), Some(path))
+    }
+    1 => (ok_pl(Player::open_bytes(film, options), "open_bytes \{tag}"), None)
+    _ => (ok_pl(Player::open_imm(film.to_imm(), options), "open_imm \{tag}"), None)
+  }
+}
+
+fn play_local_two(mode : Int, a : ImmBytes, first : Int, pictures : Int, sound : Int, speed : Float, buffer_ms : Int) -> Unit {
+  let b = feed_recording(pictures, sound).to_imm()
+  let film = concat_recordings([a, b])
+  let sink = FakeAudioOut::new(buffer_ms=buffer_ms, latency_ms=if buffer_ms == 40 { 20 } else { 0 }, virtual_clock=true)
+  let (p, path_opt) = open_local_ts(mode, film, sink, "two_\{mode}")
+  ok_pl(p.set_rate(speed), "speed")
+  let what = "local mode=\{mode} two recordings at \{speed}x buf=\{buffer_ms}"
+  let mut seen = 0
+  let (st, _) = play_through(p, sink, fn(got) {
+    if let Rgba(pic) = got {
+      let index = if seen < first { seen } else { seen - first }
+      assert_eq_i64(pic.pts_us / 40000L, index.to_int64(), "picture \{seen}, \{what}")
+      seen += 1
+    }
+  })
+  assert_status(st, PlaybackStatus::Ended, "\{what}: saw \{seen}, dropped \{st.dropped_frames}")
+  assert_eq(seen, first + pictures, "pictures, \{what}")
+  assert_eq_i64(st.dropped_frames, 0L, "dropped, \{what}")
+  let mut heard = false
+  let second = (11.0 * 48000.0 / speed.to_double()).to_int64()
+  for r in sink.records() {
+    if r.start_frame > second && (r.first_sample > 0.01 || r.first_sample < -0.01) {
+      heard = true
+    }
+  }
+  assert_msg(heard == (sound > 0), "unexpected sound or silence in second recording, \{what}")
+  p.close()
+  assert_true(wait_workers_zero(2000))
+  if let Some(path) = path_opt {
+    remove_file(path)
+  }
+}
+
+fn play_local_three(mode : Int, parts : ImmArray[ImmBytes], middle : Int, speed : Float, buffer_ms : Int, quiet : Int = 250) -> Unit {
+  let film = concat_recordings(parts)
+  let sink = FakeAudioOut::new(buffer_ms=buffer_ms, latency_ms=0, virtual_clock=true)
+  let (p, path_opt) = open_local_ts(mode, film, sink, "three_\{mode}")
+  ok_pl(p.set_rate(speed), "speed")
+  let what = "local mode=\{mode} \{middle} pictures in second at \{speed}x buf=\{buffer_ms}"
+  let mut seen = 0
+  let shown : Array[Int64] = []
+  let (st, _) = play_through(p, sink, fn(got) {
+    if let Rgba(pic) = got {
+      let index = if seen < 250 { seen } else if seen < 250 + middle { seen - 250 } else { seen - 250 - middle }
+      assert_eq_i64(pic.pts_us / 40000L, index.to_int64(), "picture \{seen}, \{what}")
+      shown.push(ok_str(sink.clock(), "clock").position_frames)
+      seen += 1
+    }
+  })
+  assert_status(st, PlaybackStatus::Ended, "\{what}: saw \{seen}, dropped \{st.dropped_frames}")
+  assert_eq(seen, 375 + middle, "pictures seen, \{what}")
+  assert_eq_i64(st.dropped_frames, 0L, "pictures left out, \{what}")
+  let start = shown[250 + middle]
+  let from = shown[(quiet + 3).min(248 + middle)]
+  let mut first = 1000000L
+  let mut last = -1000000L
+  for r in sink.records() {
+    if r.start_frame > from && r.peak > 0.04 {
+      let ms = ((r.start_frame - start).to_double() * speed.to_double() / 48.0).to_int64()
+      first = first.min(ms)
+      last = last.max(ms)
+    }
+  }
+  assert_msg(first >= -100L && first <= 100L, "the third sound begins \{first} ms after its first picture, \{what}")
+  assert_msg(last >= 4800L && last <= 5100L, "the last of the third sound comes \{last} ms after its first picture, \{what}")
+  p.close()
+  assert_true(wait_workers_zero(2000))
+  if let Some(path) = path_opt {
+    remove_file(path)
+  }
+}
+
+test "a local MPEG-TS file or buffer plays joined recordings with silent tails and clock restarts" {
+  let whole = feed_recording(250, 250).to_imm()
+  let short = feed_recording(250, 150).to_imm()
+  for mode in [0, 1, 2] {
+    play_local_two(mode, whole, 250, 125, 125, 1.0f, 40)
+    play_local_two(mode, short, 250, 125, 125, 1.0f, 1000)
+  }
+  play_local_two(0, short, 250, 125, 125, 0.25f, 1000)
+  play_local_two(1, short, 250, 125, 125, 4.0f, 1000)
+  play_local_two(0, short, 250, 125, 0, 1.0f, 1000)
+  play_local_two(1, short, 250, 0, 125, 1.0f, 1000)
+}
+
+test "a local MPEG-TS file or buffer keeps a silent middle recording silent and aligns the third" {
+  let whole = feed_recording(250, 250).to_imm()
+  let short = feed_recording(250, 150).to_imm()
+  let third = feed_recording(125, 125).to_imm()
+  let five = feed_recording(125, 0).to_imm()
+  for mode in [0, 1] {
+    play_local_three(mode, [whole, five, third], 125, 1.0f, 1000)
+    play_local_three(mode, [short, five, third], 125, 1.0f, 1000, quiet = 150)
+  }
+  play_local_three(1, [whole, five, third], 125, 4.0f, 1000)
+  play_local_three(1, [whole, five, third], 125, 0.25f, 1000)
+  play_local_three(0, [whole, five, third], 125, 1.0f, 40)
+  play_local_three(1, [short, feed_recording(300, 0).to_imm(), third], 300, 1.0f, 1000, quiet = 150)
+  play_local_three(0, [whole, feed_recording(40, 40).to_imm(), third], 40, 1.0f, 40, quiet = 290)
+}
+
+test "a local MPEG-TS file supports seek, replay from ended, and select_audio on the combined reader" {
+  // 1. Seek and replay from Ended on a local MPEG-TS.
+  let clip = feed_recording(100, 100)
+  let sink = FakeAudioOut::new(buffer_ms=1000, latency_ms=0, virtual_clock=true)
+  let (p, path_opt) = open_local_ts(0, clip, sink, "seek_replay")
+  assert_true(wait_first_picture(p, 2000) is Some(_))
+  ok_pl(p.seek(2000000L), "seek 2s")
+  let mut first_pts = -1L
+  let mut seen = 0
+  let (st1, _) = play_through(p, sink, fn(got) {
+    if let Rgba(pic) = got {
+      if seen == 0 {
+        first_pts = pic.pts_us
+      }
+      seen += 1
+    }
+  })
+  assert_status(st1, PlaybackStatus::Ended, "first play after seek")
+  assert_msg(first_pts >= 1960000L && first_pts <= 2040000L, "seek landed at \{first_pts}")
+  assert_msg(seen >= 48 && seen <= 51, "expected ~50 pictures after 2s seek, got \{seen}")
+  // Replay from Ended via play().
+  ok_pl(p.play(), "replay from ended")
+  let mut replayed = 0
+  let (st2, _) = play_through(p, sink, fn(got) {
+    if let Rgba(pic) = got {
+      assert_eq_i64(pic.pts_us / 40000L, replayed.to_int64(), "replay picture \{replayed}")
+      replayed += 1
+    }
+  })
+  assert_status(st2, PlaybackStatus::Ended, "replay from ended")
+  assert_eq(replayed, 100, "replayed all 100 pictures")
+  assert_eq_i64(st2.dropped_frames, 0L, "replay dropped")
+  p.close()
+  assert_true(wait_workers_zero(2000))
+  if let Some(path) = path_opt {
+    remove_file(path)
+  }
+
+  // 2. Multi-audio-track MPEG-TS: select_audio switches to the second track cleanly.
+  let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(64, 48, 25), encoder: "mpeg2video", options: [("g", "12"), ("bf", "0")] }
+  let a0 = ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(48000, 2), encoder: "mp2" }
+  let a1 = ffmpeg::AudioConfig::{ ..ffmpeg::audio_config(48000, 2), encoder: "mp2" }
+  let cfg = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), format: "mpegts", video: Some(video), audio: [a0, a1] }
+  let path = "/tmp/pion_ffp_join_tracks_\{mono_us()}.ts"
+  let w = ok_ff(ffmpeg::Writer::open(path, cfg), "open multi-audio ts")
+  let pic = Bytes::new(64 * 48 * 4)
+  let quiet_pcm = Bytes::new(1920 * 4) // silent track 0
+  let loud_pcm = Bytes::new(1920 * 4) // 1 kHz square wave on track 1
+  for n in 0..<1920 {
+    let sample = if n % 48 < 24 { 42.to_byte() } else { 214.to_byte() }
+    loud_pcm[n * 4 + 1] = sample
+    loud_pcm[n * 4 + 3] = sample
+  }
+  for n in 0..<50 {
+    pic[0] = n.to_byte()
+    ok_ff(w.write_video(pic), "write_video")
+    ok_ff(w.write_audio(quiet_pcm, track = 0), "write_audio 0")
+    ok_ff(w.write_audio(loud_pcm, track = 1), "write_audio 1")
+  }
+  ok_ff(w.finish(), "finish multi-audio ts")
+  ok_ff(w.close(), "close multi-audio ts")
+
+  let sink2 = FakeAudioOut::new(buffer_ms=1000, latency_ms=0, virtual_clock=true)
+  let opts2 = PlayerOptions::{ ..player_options(), hardware: ffmpeg::Hardware::Off, audio_sink: Some(sink2) }
+  let p2 = ok_pl(Player::open(path, opts2), "Player::open multi-audio ts")
+  assert_true(wait_first_picture(p2, 2000) is Some(_))
+  let tracks = p2.core.with_lock(fn(c) { c.audio_stream_ids })
+  assert_msg(tracks.length() == 2, "expected 2 audio tracks, got \{tracks.length()}")
+  ok_pl(p2.select_audio(tracks[1]), "select_audio second track")
+  assert_eq(p2.state().audio_track, Some(tracks[1]))
+  let mut heard_loud = false
+  let (st3, _) = play_through(p2, sink2, fn(_) { () })
+  assert_status(st3, PlaybackStatus::Ended, "multi-audio ts ended")
+  for r in sink2.records() {
+    if r.peak > 0.04 {
+      heard_loud = true
+    }
+  }
+  assert_msg(heard_loud, "expected loud audio from second track after select_audio")
+  p2.close()
+  assert_true(wait_workers_zero(2000))
+  remove_file(path)
+}
+
+test "local joined recordings clear video_skip_before at segment boundary" {
+  let first = feed_recording(250, 250).to_imm() // 10 s
+  let second = feed_recording(125, 125).to_imm() // 5 s, clock resets to 0
+  let joined = concat_recordings([first, second]).to_imm()
+  let opts = ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), video: true, audio: true, hardware: ffmpeg::Hardware::Off }
+  let r = ok_ff(ffmpeg::Reader::open_imm(joined, opts), "open_imm joined")
+  // Simulate catching up near the end of segment 1: skip through 9.5 s.
+  ok_ff(r.set_video_skip_before(Some(9500000L)), "set_video_skip_before")
+  let mut seg0 = 0
+  let mut seg1 = 0
+  while true {
+    match ok_ff(r.read_frame(), "read_frame") {
+      Some(ffmpeg::Frame::Video(_)) => {
+        let rec = ok_ff(r.recording(), "recording")
+        if rec == 0L {
+          seg0 += 1
+        } else if rec == 1L {
+          seg1 += 1
+        }
+      }
+      Some(_) => ()
+      None => break
+    }
+  }
+  let skipped = ok_ff(r.take_skipped_video(), "take_skipped_video")
+  ok_ff(r.close(), "close joined reader")
+  assert_msg(skipped >= 230L && skipped <= 242L, "expected ~237 frames skipped in seg0, got \{skipped}")
+  assert_msg(seg0 >= 8 && seg0 <= 20, "expected tail of seg0 (~13 frames), got \{seg0}")
+  assert_eq(seg1, 125, "segment 2 must not be skipped by segment 1's video_skip_before threshold")
+}

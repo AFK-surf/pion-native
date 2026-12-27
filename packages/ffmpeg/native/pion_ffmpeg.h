@@ -432,8 +432,8 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us);
 
 // Drops decoded video frames whose end (`pts_us + duration_us`) is at or before `min_pts_us`
 // before GPU download, colour conversion, and RGBA allocation; `PION_FFMPEG_UNKNOWN` clears it.
-// Audio is unaffected. A seek clears it, as does a picture on a feed that starts more
-// than one second before the previous picture ends.
+// Audio is unaffected. A seek clears it, as does a picture on a feed or in joined
+// recordings that starts more than one second before the previous picture ends.
 int32_t pion_ffmpeg_reader_skip_video(int64_t h, int64_t min_pts_us);
 
 // Returns and resets the number of video frames skipped by `pion_ffmpeg_reader_skip_video`

@@ -4008,8 +4008,8 @@ static void gives(int32_t asked, int32_t mode, const char *why) {
     IS(pion_aio_group_enter(io), 0);
     CHECK(pion_aio_task_start(io, (void *)(uintptr_t)where_run, &at, NULL, 0) > 0);
     pion_aio_group_exit();
-    /* `Fibers` by name runs them right here. Where `Auto` took that, whoever opens the group only waits (`strict`) on Linux. */
-#if defined(__linux__) && defined(FIBERS)
+    /* `Fibers` by name runs them right here. Where `Auto` took that, whoever opens the group only waits (`strict`) on Linux and macOS. */
+#if (defined(__linux__) || defined(__APPLE__)) && defined(FIBERS)
     IS(at == this_thread(), mode == PION_AIO_FIBERS && asked != PION_AIO_AUTO);
 #else
     IS(at == this_thread(), mode == PION_AIO_FIBERS);
@@ -4072,7 +4072,7 @@ static void test_tasks_said(void) {
     IS(pion_aio_open(PION_AIO_FIBERS, 1), PION_AIO_E_UNSUPPORTED);
   }
   pion_aio_test_no_fibers(0);
-#if defined(__linux__) && defined(FIBERS)
+#if (defined(__linux__) || defined(__APPLE__)) && defined(FIBERS)
   if (!*lacks) { /* nobody could go on with what a task holds up: who asks for `Fibers` by name has them all the same */
     pion_aio_test_takes(-1);
     snprintf(why, sizeof why, "PION_AIO_TASKS=fibers, but a test has it so%s%s", and, no);
@@ -4193,7 +4193,7 @@ static void test_tasks_said_to_nobody(void) {
 #else
 #define test_tasks_said_to_nobody() ((void)0) /* it has no such signal */
 #endif
-#if defined(__linux__) && defined(FIBERS)
+#if (defined(__linux__) || defined(__APPLE__)) && defined(FIBERS)
 #include "pion_aio_held_test.h"
 #endif
 /* PION_AIO_ONLY=fibers, for whoever works on them: the sections of that name alone. */
@@ -4344,9 +4344,10 @@ int main(int argc, char **argv) {
   SECTION(PION_AIO_KQUEUE, "channels", g_in_words = pion_aio_test_words(1); test_chan_alone());
   SECTION(PION_AIO_KQUEUE, "channels in beds", test_chan_in_beds());
   SECTION(PION_AIO_KQUEUE, "fibers", ALWAYS(test_fibers()));
-  SECTION(PION_AIO_KQUEUE, "2 cores", ALWAYS(test_cores(2)));
-  SECTION(PION_AIO_KQUEUE, "4 cores", ALWAYS(test_cores(4)));
+  SECTION(PION_AIO_KQUEUE, "2 cores", where_it_is(ALWAYS(test_cores(2))));
+  SECTION(PION_AIO_KQUEUE, "4 cores", where_it_is(ALWAYS(test_cores(4))));
   SECTION(PION_AIO_FIBERS, "fibers", test_backend());
+  SECTION(PION_AIO_FIBERS, "held", test_held());
 #endif
   SECTION(PION_AIO_KQUEUE, "kqueue", test_backend());
 #endif

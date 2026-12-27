@@ -145,7 +145,7 @@ struct fiber {
   fiber *posted;  /* woken by another thread */
   fiber *before, *behind; /* `here`: those that run a task on this thread, once `waited` */
   int32_t res, in_ring; /* in_ring: 1 the kernel tells when it goes on, ONLY_TIME it waits for `lim` alone, IN_SET it is in the list of an `in_set` */
-#ifdef HELD
+#if defined(HELD) && defined(__linux__)
   slot *ring_slot; /* socket slot while `in_ring == 1` in io_uring, so `ring_drain_taken` can mark it */
 #endif
   limit lim;
@@ -315,8 +315,12 @@ struct sched {
 static _Atomic uint64_t g_parties = PARTIES; /* the bits that no thread has */
 #ifdef __linux__
 #define RINGLESS(s) ((s)->r.fd < 0) /* it has an epoll set */
+#define RING_TIED(s) (!RINGLESS(s)) /* io_uring belongs to the thread that made it */
+#define RING_CAN_TAKE(s) (RINGLESS(s) || (s)->r.shown != NULL)
 #else
 #define RINGLESS(s) 0
+#define RING_TIED(s) 0 /* kqueue can be polled by any thread */
+#define RING_CAN_TAKE(s) 1
 #endif
 static saved_tasks *g_saved; /* under the table's lock */
 static void slots_back(saved_tasks *a, int n) {
@@ -586,7 +590,7 @@ static inline __attribute__((always_inline)) int is_bound(const sched *s) {
 /* The others could: none of them has to stay here itself, nor has the running one opened a group that does. */
 static int may_part(const sched *s) {
   const fiber *f = s->cur;
-  return f->as && !s->tied && s->nstays == f->counted && !f->inside && (RINGLESS(s) || s->r.shown != NULL);
+  return f->as && !s->tied && s->nstays == f->counted && !f->inside && RING_CAN_TAKE(s);
 }
 #endif
 /* From here on Pion counts for this one. */

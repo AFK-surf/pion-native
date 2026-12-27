@@ -168,7 +168,7 @@ void pion_aio_test_lose_port(int32_t lost);
  * `wait` found nothing: no standing receive is parked that has a reason to go on. */
 int32_t pion_aio_test_batch(int64_t b, int32_t idle);
 void pion_aio_test_no_fibers(int32_t yes); /* this program can have no `Fibers`, "a test has it so" */
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
 void pion_aio_test_takes(int32_t yes);    /* 0: nobody takes over what another thread had; -1: nor could anybody, "a test has it so"; 2: whoever is
                                            * outside is taken over from at once, and looked for every 0.1 ms */
 int32_t pion_aio_test_alone(void);        /* whether this task goes on without the others of its thread, which are at another one */

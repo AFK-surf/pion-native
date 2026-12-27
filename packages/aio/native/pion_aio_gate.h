@@ -9,8 +9,9 @@
  * and is told by the same instruction whether that is below 0. Whoever wants the tasks writes GATE_SHUT where a 0 is, which says
  * outside, and has the system stop that thread for a moment (`membarrier`). That stops it before an instruction or behind one,
  * never within: so either it finds the gate shut when it comes in, or it was in already and wrote over that, and then nobody
- * takes anything. Elsewhere these are two words: the thread writes the first and then reads the second, the other one writes the
- * second, has it stopped, and then reads the first.
+ * takes anything. Elsewhere on Linux these are two words: the thread writes the first and then reads the second, the other one
+ * writes the second, has it stopped, and then reads the first. On macOS (and under ThreadSanitizer) it is one word with an atomic
+ * add (`GATE_LOCKED`), so nobody ever suspends another thread (avoiding long-syscall stalls and Rosetta instruction splits).
  *
  * No call that may wait is made within another one: whoever goes out says that nobody is in here any more, and so does each task
  * that goes on behind its wait, whatever others did at this thread in between. Only one that never waits may be a part of another one
@@ -54,6 +55,10 @@ static __attribute__((constructor)) void own_ask(void) { g_own_ok = !syscall(SYS
 static int all_halt(void) { return !syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0); }
 #define HALTS g_own_ok
 #define HELD 1 /* a thread can lose its tasks to another one on Linux (epoll, or io_uring with DEFER_TASKRUN) */
+#elif defined(__APPLE__)
+static int all_halt(void) { return 0; }
+#define HALTS 0
+#define HELD 1 /* a thread can lose its tasks to another one on macOS (kqueue), with an atomic gate */
 #elif defined(_WIN32)
 static int all_halt(void) { FlushProcessWriteBuffers(); return 1; }
 #define HALTS 1
@@ -81,17 +86,29 @@ typedef struct helm {
   void *shadow;   /* what the sanitizers have for it, */
   uint64_t fp;    /* its floating-point controls, */
   void *alt;      /* and its stack for `out_of_stack` */
+#ifdef __APPLE__
+  struct aside *aside; /* `t_aside`: here too, so checking `t_sched`, `t_aside`, and the gate needs one TLS call on macOS */
+#endif
+#ifdef __linux__
   ring old_ring;  /* abandoned io_uring of this thread, to cancel and keep once it returns (fd < 0 if none) */
   int32_t old_ops; /* so many tasks waited in it whose operations the kernel still has */
   struct helm *old_next; /* list `g_old_rings`, under `g_watch_lock`, so `fork` closes every thread's abandoned ring */
+#endif
 } helm;
 #define GATE_SHUT INT32_MIN
+#ifdef __linux__
 static _Thread_local helm t_helm = {.in = GATE_SHUT, .shut = 1, .old_ring = {.fd = -1}};
 static _Atomic int32_t g_rings_left; /* how many threads currently hold an abandoned `old_ring` */
 static helm *g_old_rings; /* under `g_watch_lock`: every `helm` with `old_ring.fd >= 0` */
+#else
+static _Thread_local helm t_helm = {.in = GATE_SHUT, .shut = 1};
+#endif
 #define t_sched t_helm.sched
-#if defined(__SANITIZE_THREAD__)
-#define GATE_LOCKED 1 /* with one locked instruction instead: that sanitizer knows nothing of `membarrier` */
+#ifdef __APPLE__
+#define t_aside t_helm.aside
+#endif
+#if defined(__SANITIZE_THREAD__) || defined(__APPLE__)
+#define GATE_LOCKED 1 /* with one locked instruction instead: TSan knows nothing of `membarrier`, and macOS avoids `thread_suspend` stalls and Rosetta splits */
 #endif
 #if defined(GATE_LOCKED) || (defined(__x86_64__) && !defined(__SANITIZE_ADDRESS__)) /* so that one runs what arm64 has, too */
 #define ONE_WORD 1

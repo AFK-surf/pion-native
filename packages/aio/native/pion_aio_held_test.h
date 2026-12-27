@@ -782,7 +782,7 @@ static void test_held_rounding(void) {
 static void sees_signals(void *p) {
   sigset_t now;
   IS(pthread_sigmask(SIG_SETMASK, NULL, &now), 0);
-  ((seen *)p)->at = sigismember(&now, SIGUSR2) && !sigismember(&now, SIGUSR1) && !sigismember(&now, SIGSEGV);
+  ((seen *)p)->at = sigismember(&now, SIGUSR2) && !sigismember(&now, SIGUSR1) && !sigismember(&now, SIGSEGV) && !sigismember(&now, SIGBUS);
 }
 static void blocks_the_same(fjob *j) {
   seen s[2] = {{.at = 0}};
@@ -1266,12 +1266,7 @@ static void test_held_checked(void) {
   IS(pion_aio_shutdown(io), 0);
 }
 
-/* ---- Linux io_uring takeover tests ---- */
-int64_t pion_aio_test_direct_aio(void);
-int32_t pion_aio_test_has_iowq(void);
-void pion_aio_test_no_ring_relief(int32_t yes);
-void pion_aio_test_rings_back(void);
-
+/* ---- Direct I/O and tasks sentinel under takeover ---- */
 static void direct_io_worker(fjob *j) {
   int64_t f = j->a;
   char *w = aligned(4096), *r = aligned(4096);
@@ -1337,6 +1332,86 @@ static void test_held_tasks_sentinel(void) {
   IS(pion_aio_shutdown(io), 0);
 }
 
+/* Echo peer + workers that keep transferring until BOTH >= 128 KiB transferred AND `g_held_data_need` takeovers happened:
+ * verifies socket data integrity and pending registrations (epoll / kqueue / io_uring) across relentless takeovers. */
+enum { RING_DATA_BYTES = 128 << 10, RING_DATA_TAKEN = 100 };
+static _Atomic int64_t g_ring_data_took0, g_ring_data_need;
+static void *ring_echo_peer(void *p) {
+  int fd = *(int *)p;
+  uint8_t buf[2048];
+  for (;;) {
+    int n = get(fd, (char *)buf, sizeof buf);
+    if (n <= 0) break;
+    if (put(fd, (char *)buf, (size_t)n) != n) break;
+  }
+  return NULL;
+}
+static void ring_io_task(fjob *j) {
+  uint8_t wbuf[2048], rbuf[2048];
+  int total = 0;
+  int64_t need = atomic_load(&g_ring_data_took0) + atomic_load(&g_ring_data_need);
+  while (total < RING_DATA_BYTES || pion_aio_test_took(0) < need) {
+    int n = (int)sizeof wbuf;
+    for (int i = 0; i < n; i++) wbuf[i] = (uint8_t)(j->nth * 37 + (total + i) * 13 + 7);
+    IS(pion_aio_send(j->io, j->a, wbuf, n, 20000), 0);
+    int got = 0;
+    while (got < n) {
+      int32_t r = pion_aio_recv(j->io, j->a, rbuf + got, n - got, 20000);
+      CHECK(r > 0);
+      got += r;
+    }
+    CHECK(!memcmp(wbuf, rbuf, (size_t)n));
+    total += n;
+  }
+  if (atomic_fetch_add(&g_alone.begun, 1) + 1 == 4) atomic_store(&g_alone.set, 1);
+}
+static void ring_data_spin(fjob *j) {
+  while (!atomic_load(&g_alone.set)) {
+    if (this_thread() != g_alone.opener) works(2000);
+    IS(pion_aio_sleep(j->io, 0), 0);
+  }
+}
+static void ring_data_body(int64_t io, void *arg) {
+  int64_t need = arg ? *(int64_t *)arg : RING_DATA_TAKEN;
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), c[4];
+  int raw[4];
+  pthread_t th[4];
+  fjob ioj[4], sp[2];
+  for (int i = 0; i < 4; i++) {
+    c[i] = pair(io, l, &raw[i]);
+    CHECK(!pthread_create(&th[i], NULL, ring_echo_peer, &raw[i]));
+  }
+  atomic_store(&g_ring_data_took0, pion_aio_test_took(0));
+  atomic_store(&g_ring_data_need, need);
+  atomic_store(&g_alone.begun, 0);
+  atomic_store(&g_alone.set, 0);
+  pion_aio_test_takes(2);
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 4; i++) { ioj[i] = (fjob){.f = ring_io_task, .io = io, .a = c[i], .nth = i}; fgo(&ioj[i]); }
+  for (int i = 0; i < 2; i++) { sp[i] = (fjob){.f = ring_data_spin, .io = io}; fgo(&sp[i]); }
+  pion_aio_group_exit();
+  pion_aio_test_takes(1);
+  for (int i = 0; i < 4; i++) {
+    pion_aio_close(io, c[i]);
+    shutdown(raw[i], SHUT_RDWR);
+    CHECK(!pthread_join(th[i], NULL));
+    hang_up(raw[i]);
+  }
+  pion_aio_close(io, l);
+}
+static void test_held_data(void) {
+  int64_t io = held_open(2), need = TIMES(50, 20);
+  ring_data_body(io, &need);
+  IS(pion_aio_shutdown(io), 0);
+}
+
+#ifdef __linux__
+/* ---- Linux io_uring takeover tests ---- */
+int64_t pion_aio_test_direct_aio(void);
+int32_t pion_aio_test_has_iowq(void);
+void pion_aio_test_no_ring_relief(int32_t yes);
+void pion_aio_test_rings_back(void);
+
 /* Run `body(io, arg)` inside a hired worker thread of an explicit `Backend::Fibers` `Io` using io_uring (since `Auto` uses epoll).
  * Tasks that land on the opener stay pinned there with normal `pion_aio_sleep` (never blocking the opener's loop) so the opener stays
  * responsive if any task is shared onto it, while `body` runs on a hired thread whose `io_uring` supports takeover. */
@@ -1363,6 +1438,7 @@ static void hired_ring_entry(fjob *j) {
 static void run_on_hired_io(int64_t io, void (*body)(int64_t io, void *arg), void *arg) {
   int64_t opener = this_thread();
   atomic_store(&g_hired_opener, opener);
+  g_alone.opener = opener;
   hired_ring_ctx ctx = {.io = io, .opener = opener, .body = body, .arg = arg};
   fjob j[16];
   IS(pion_aio_group_enter(io), 0);
@@ -1381,73 +1457,6 @@ static void run_on_hired_ring(int32_t hired_cores, void (*body)(int64_t io, void
   IS(pion_aio_shutdown(io), 0);
 }
 
-/* Echo peer + workers that keep transferring until BOTH >= 128 KiB transferred AND so many takeovers happened that rings lost before are in use again:
- * what one of them still has to do for a task would take the data of the next one. */
-enum { RING_DATA_BYTES = 128 << 10, RING_DATA_TAKEN = 100 };
-static _Atomic int64_t g_ring_data_took0;
-static void *ring_echo_peer(void *p) {
-  int fd = *(int *)p;
-  uint8_t buf[2048];
-  for (;;) {
-    int n = get(fd, (char *)buf, sizeof buf);
-    if (n <= 0) break;
-    if (put(fd, (char *)buf, (size_t)n) != n) break;
-  }
-  return NULL;
-}
-static void ring_io_task(fjob *j) {
-  uint8_t wbuf[2048], rbuf[2048];
-  int total = 0;
-  int64_t took0 = atomic_load(&g_ring_data_took0);
-  while (total < RING_DATA_BYTES || pion_aio_test_took(0) < took0 + RING_DATA_TAKEN) {
-    int n = (int)sizeof wbuf;
-    for (int i = 0; i < n; i++) wbuf[i] = (uint8_t)(j->nth * 37 + (total + i) * 13 + 7);
-    IS(pion_aio_send(j->io, j->a, wbuf, n, 20000), 0);
-    int got = 0;
-    while (got < n) {
-      int32_t r = pion_aio_recv(j->io, j->a, rbuf + got, n - got, 20000);
-      CHECK(r > 0);
-      got += r;
-    }
-    CHECK(!memcmp(wbuf, rbuf, (size_t)n));
-    total += n;
-  }
-  if (atomic_fetch_add(&g_alone.begun, 1) + 1 == 4) atomic_store(&g_alone.set, 1);
-}
-static void ring_data_spin(fjob *j) {
-  while (!atomic_load(&g_alone.set)) {
-    if (this_thread() != atomic_load(&g_hired_opener)) works(2000);
-    IS(pion_aio_sleep(j->io, 0), 0);
-  }
-}
-static void ring_data_body(int64_t io, void *arg) {
-  (void)arg;
-  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), c[4];
-  int raw[4];
-  pthread_t th[4];
-  fjob ioj[4], sp[2];
-  for (int i = 0; i < 4; i++) {
-    c[i] = pair(io, l, &raw[i]);
-    CHECK(!pthread_create(&th[i], NULL, ring_echo_peer, &raw[i]));
-  }
-  int64_t took0 = pion_aio_test_took(0);
-  atomic_store(&g_ring_data_took0, took0);
-  atomic_store(&g_alone.begun, 0);
-  atomic_store(&g_alone.set, 0);
-  pion_aio_test_takes(2);
-  IS(pion_aio_group_enter(io), 0);
-  for (int i = 0; i < 4; i++) { ioj[i] = (fjob){.f = ring_io_task, .io = io, .a = c[i], .nth = i}; fgo(&ioj[i]); }
-  for (int i = 0; i < 2; i++) { sp[i] = (fjob){.f = ring_data_spin, .io = io}; fgo(&sp[i]); }
-  pion_aio_group_exit();
-  pion_aio_test_takes(1);
-  for (int i = 0; i < 4; i++) {
-    pion_aio_close(io, c[i]);
-    shutdown(raw[i], SHUT_RDWR);
-    CHECK(!pthread_join(th[i], NULL));
-    hang_up(raw[i]);
-  }
-  pion_aio_close(io, l);
-}
 static void test_held_ring_data(void) { run_on_hired_ring(2, ring_data_body, NULL); }
 
 static void waits_close_recv(fjob *j) {
@@ -1945,6 +1954,7 @@ static void test_held_ring(void) {
   RUN(test_held_auto_epoll());
   RUN(test_held_ring_iowq()); /* last: spawns an in-process iou-wrk under sanitizers */
 }
+#endif
 
 static void test_held(void) {
 /* One core, and one goes round for another; then more of them than cores. */
@@ -2001,6 +2011,7 @@ static void test_held(void) {
   RUN(test_held_told_by_chance(1));
   RUN(test_held_told_by_chance(3));
   RUN(test_held_fork());
+  RUN(test_held_data());
   RUN(test_held_direct_io());
   RUN(test_held_tasks_sentinel());
 #if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)

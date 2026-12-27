@@ -2679,15 +2679,19 @@ static void test_turn_broken_off(void) {
     at(to, "to.mkv");
     for (int k = 0; k < 32; k++) {
         int i = k / 16, part = k / 8 % 2 ? 8 : 5, copied = k / 2 % 4, is_kept = k % 2, is_told = part < 8 && i == 0;
-        if (k % 8 == 0) {
+        if (k % 16 == 0) {
             int64_t w = write_file(at(p, all[i].name), all[i].names, all[i].len);
             OPEN(w);
             put_film(w);
             EQ(pion_ffmpeg_writer_close(w), 0);
+        }
+        if (k % 8 == 0) {
             give_file(p, part);
+        }
+        if (k % 16 == 15) {
             EQ(unlink(p), 0);
         }
-        if (!takes(ASAN, k, 5)) {
+        if ((!is_told && is_kept) || !takes(ASAN, k, 5)) {
             continue;
         }
         int64_t info[4], t = turn_to(to, 0, copied);
@@ -2746,11 +2750,14 @@ static void test_index_last(void) {
     at(to, "to.mkv");
     for (int k = 0; k < 6; k++) {
         int is_there = k / 2 > 0, has_ranges = k % 2, want = is_there || has_ranges ? 0 : PION_FFMPEG_E_INDEX_LAST;
-        int64_t end = 0, info[15], w = write_file(p, all[k / 2].names, all[k / 2].len);
+        int64_t end = 0, info[15];
         char format[PION_FFMPEG_NAME_CAP];
-        OPEN(w);
-        put_film(w);
-        EQ(pion_ffmpeg_writer_close(w), 0);
+        if (k % 2 == 0) {
+            int64_t w = write_file(p, all[k / 2].names, all[k / 2].len);
+            OPEN(w);
+            put_film(w);
+            EQ(pion_ffmpeg_writer_close(w), 0);
+        }
         give_file(p, 8);
         CHECK(k / 2 == 2 ? g_file.len < 1 << 15 : g_file.len > 1 << 19);
         const char *path = has_ranges ? "broken.any" : "file.any";
@@ -2788,6 +2795,9 @@ static void test_index_last(void) {
         at(to, "to.mkv");
 
         for (int copied = NONE; copied <= (PICTURES | SOUND); copied++) {
+            if (!takes(PLAIN, k * 4 + copied, 5)) {
+                continue;
+            }
             int64_t t = turn_to(to, 0, copied);
             const char *from = url("http", path);
             pair_t o = pair("", "");
@@ -2799,36 +2809,38 @@ static void test_index_last(void) {
             unlink(to);
         }
 
-        piped_t f = {at(to, "pipe"), g_file.data, g_file.len};
-        CHECK(mkfifo(to, 0600) == 0);
-        for (int is_look = 0; is_look < 2; is_look++) {
-            pthread_t th;
-            int64_t got[9], n = 0;
-            CHECK(pthread_create(&th, NULL, pipe_it, &f) == 0);
-            r = is_look ? pion_ffmpeg_inspect_open(to, (int64_t)strlen(to), NULL, 0, 0, 0, PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, 0)
-                        : open_file(to);
-            OPEN(r);
-            while (is_look && (end = pion_ffmpeg_inspect_next_packet(r, got)) == 1) {
-                n++;
+        if (k % 2 == 0 && takes(PLAIN, k / 2, 3)) { // neither pipes nor parts depend on HTTP range support
+            piped_t f = {at(to, "pipe"), g_file.data, g_file.len};
+            CHECK(mkfifo(to, 0600) == 0);
+            for (int is_look = 0; is_look < 2; is_look++) {
+                pthread_t th;
+                int64_t got[9], n = 0;
+                CHECK(pthread_create(&th, NULL, pipe_it, &f) == 0);
+                r = is_look ? pion_ffmpeg_inspect_open(to, (int64_t)strlen(to), NULL, 0, 0, 0, PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, 0)
+                            : open_file(to);
+                OPEN(r);
+                while (is_look && (end = pion_ffmpeg_inspect_next_packet(r, got)) == 1) {
+                    n++;
+                }
+                EQ(is_look ? n : read_all(r, &end), is_there ? FRAMES : 0);
+                EQ(end, is_there ? 0 : PION_FFMPEG_E_INDEX_LAST);
+                EQ(is_look ? pion_ffmpeg_inspect_close(r) : pion_ffmpeg_reader_close(r), 0);
+                pthread_join(th, NULL);
             }
-            EQ(is_look ? n : read_all(r, &end), is_there ? FRAMES : 0);
-            EQ(end, is_there ? 0 : PION_FFMPEG_E_INDEX_LAST);
-            EQ(is_look ? pion_ffmpeg_inspect_close(r) : pion_ffmpeg_reader_close(r), 0);
-            pthread_join(th, NULL);
-        }
-        EQ(unlink(to), 0);
-        at(to, "to.mkv");
+            EQ(unlink(to), 0);
+            at(to, "to.mkv");
 
-        int64_t bell = pion_ffmpeg_bell_new(), parts = pion_ffmpeg_parts_new(bell, "mov", 3, 10000);
-        EQ(pion_ffmpeg_parts_give(parts, g_file.data, g_file.len), 1);
-        EQ(pion_ffmpeg_parts_end(parts), 0);
-        r = pion_ffmpeg_reader_open_parts(parts, (int64_t[PION_FFMPEG_RCFG_CELLS]){1, 1, 0, 0, 0, 0, 1});
-        OPEN(r);
-        EQ(read_all(r, &end), is_there ? FRAMES : 0);
-        EQ(end, is_there ? 0 : PION_FFMPEG_E_INDEX_LAST);
-        EQ(pion_ffmpeg_reader_close(r), 0);
-        EQ(pion_ffmpeg_parts_close(parts), 0);
-        EQ(pion_ffmpeg_bell_close(bell), 0);
+            int64_t bell = pion_ffmpeg_bell_new(), parts = pion_ffmpeg_parts_new(bell, "mov", 3, 10000);
+            EQ(pion_ffmpeg_parts_give(parts, g_file.data, g_file.len), 1);
+            EQ(pion_ffmpeg_parts_end(parts), 0);
+            r = pion_ffmpeg_reader_open_parts(parts, (int64_t[PION_FFMPEG_RCFG_CELLS]){1, 1, 0, 0, 0, 0, 1});
+            OPEN(r);
+            EQ(read_all(r, &end), is_there ? FRAMES : 0);
+            EQ(end, is_there ? 0 : PION_FFMPEG_E_INDEX_LAST);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+            EQ(pion_ffmpeg_parts_close(parts), 0);
+            EQ(pion_ffmpeg_bell_close(bell), 0);
+        }
         if (k > 0 && k < 4) { // the connection breaks, but not before the index came
             give_file(p, 4);
             r = open_url(url("http", has_ranges ? "half.any" : "ends.any"), "", "", 10000, 0);
@@ -2838,7 +2850,9 @@ static void test_index_last(void) {
             EQ(end, AVERROR(EIO));
             EQ(pion_ffmpeg_reader_close(r), 0);
         }
-        EQ(unlink(p), 0);
+        if (k % 2 == 1) {
+            EQ(unlink(p), 0);
+        }
     }
 }
 

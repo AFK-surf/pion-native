@@ -458,7 +458,7 @@ ffmpeg_compile() { # unit flags...
   shift
   # What nobody set then holds a pattern: as an index of a table it leads out of it, which ASan sees.
   unset_is=-ftrivial-auto-var-init=pattern # GCC 12, Clang 8
-  if [ "$variant" = asan ] && $CC $unset_is -x c -fsyntax-only /dev/null 2>/dev/null; then
+  if [ "$variant" = asan ] && [ "$unit" = pion_ffmpeg ] && $CC $unset_is -x c -fsyntax-only /dev/null 2>/dev/null; then
     set -- "$@" "$unset_is"
   fi
   # shellcheck disable=SC2046,SC2086 # word-split flag lists on purpose
@@ -467,7 +467,8 @@ ffmpeg_compile() { # unit flags...
 }
 
 # The files of tests are not optimized: that takes the compiler three to five times as long and makes the tests no faster,
-# since the time goes into FFmpeg. Nor does UBSan look at them, which takes it as long again: only at the bridge.
+# since the time goes into FFmpeg; only `device` is in the plain build, whose clocks are work of its own. Nor does UBSan look
+# at them, which takes it as long again: only at the bridge.
 ffmpeg_test_flags="-O0 -fno-sanitize=undefined"
 
 # `net`: reading and writing over the network, with servers of its own on the loopback interface (TCP only).
@@ -476,8 +477,12 @@ ffmpeg_beside() { # net|device "1 2 3" flags...
   beside=$1
   parts=$2
   shift 2
+  beside_flags=$ffmpeg_test_flags
+  if [ "$variant" = o2 ] && [ "$beside" = device ]; then
+    beside_flags="-O2 -fno-sanitize=undefined"
+  fi
   # shellcheck disable=SC2086 # word-split flag lists on purpose
-  if ! ffmpeg_compile "pion_ffmpeg_${beside}_test" "$@" $ffmpeg_test_flags; then
+  if ! ffmpeg_compile "pion_ffmpeg_${beside}_test" "$@" $beside_flags; then
     cat "$bin.pion_ffmpeg_${beside}_test.log"
     return 1
   fi
@@ -494,9 +499,12 @@ ffmpeg_one() { # flags... (`variant`, `bin` and `log` are those of `run_one`)
   case "$variant" in
     asan)
       parts="1 2 3 4" # which has as much to do as the others together
-      # GCC then calls a function for each check: it is done in two thirds of the time, and the tests take no longer.
+      # GCC then calls a function for each check: it is done in less time, and the tests take no longer.
       case "$($CC --version)" in
-        *"Free Software Foundation"*) ffmpeg_test_flags="$ffmpeg_test_flags --param asan-instrumentation-with-call-threshold=0" ;;
+        *"Free Software Foundation"*)
+          set -- "$@" --param asan-instrumentation-with-call-threshold=0
+          ffmpeg_test_flags="$ffmpeg_test_flags --param asan-instrumentation-with-call-threshold=0"
+          ;;
       esac
       ;;
     tsan) runner=$TSAN_RUN ;;

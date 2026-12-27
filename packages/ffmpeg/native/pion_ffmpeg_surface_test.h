@@ -75,11 +75,13 @@ static void is_in_film(const given_t *film, int i, const int64_t *info, uint32_t
     EQ(sum, film->is[sound][i].sum);
 }
 
+#if !WITH_TSAN
 static void is_picture(int64_t surface, const given_t *film, int i) {
     int64_t info[9];
     uint32_t sum = sum_surface(surface, info);
     is_in_film(film, i, info, sum);
 }
+#endif
 
 // Goes on to the next picture: its surface, 1 where it came as RGBA, or what the call answers in its place. That picture and
 // the sound on the way have to be what comes next in the film.
@@ -140,6 +142,7 @@ static void close_surface(int64_t reader, int64_t surface, int left) {
     EQ(pion_ffmpeg_reader_surfaces(reader), left);
 }
 
+#if !WITH_TSAN
 // Reads all of a film: nothing is missing, and as RGBA a surface is what the reader itself would have made of it. Answers how
 // many came as surfaces, all of them first; -1 on a machine whose device cannot give any.
 static int all_as_surfaces(const char *path, const int64_t *how, int threads) {
@@ -322,7 +325,6 @@ static void test_surface_seek(void) {
     CHECK(unlink(path) == 0);
     printf("ok surfaces and seeks\n");
 }
-
 // The first that ends behind `at`: what a seek there gives.
 static int first_behind(const given_t *film, int sound, int64_t at) {
     int i = 0;
@@ -393,6 +395,9 @@ static void jump_about(const char *path, const int64_t *how, int surfaces, int t
     int64_t info[11], s = 0;
     uint8_t *out = NULL;
     for (int i = 0; i < 3 * film.n[0]; i++) {
+        if (!takes(PLAIN, i, 5)) {
+            continue;
+        }
         int to = i * 19 % (film.n[0] + 1), last = -1, took = 0; // behind the last one, too
         int64_t at = to < film.n[0] ? film.is[0][to].at + film.is[0][to].lasts / 2 : film.is[0][to - 1].at + 3 * film.is[0][to - 1].lasts;
         EQ(pion_ffmpeg_reader_seek(x.h, at), 0);
@@ -554,6 +559,7 @@ static void test_surface_alone(void) {
     CHECK(unlink(path) == 0);
     printf("ok surfaces without their reader\n");
 }
+#endif // !WITH_TSAN
 
 // What the thread that reads hands to two others, each of which makes RGBA of it and closes it.
 typedef struct {
@@ -631,6 +637,7 @@ static void test_surface_threads(void) {
 }
 
 // Films that become another size on the way, that no device gets, or that lose theirs.
+#if !WITH_TSAN
 static void test_surface_change(void) {
     static const int whole[4] = {0, 0, 0, 0}, smaller[4] = {0, 4, 0, 14}, inside[4] = {6, 10, 4, 8};
     char tiny[512], a[512], b[512], joined[512];
@@ -842,6 +849,7 @@ static void test_surface_refusals(void) {
     CHECK(unlink(path) == 0);
     printf("ok refusals of surfaces\n");
 }
+#endif // !WITH_TSAN
 
 #if defined(__APPLE__)
 static void has_label(CVPixelBufferRef p, CFStringRef key, CFTypeRef want) {

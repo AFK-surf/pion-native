@@ -13,6 +13,7 @@ static int rest_film(char path[512], int ac3) {
     return 1;
 }
 
+#if !WITH_TSAN
 // What comes behind a jump is the sound heard there when the film plays from its beginning. The first frame lacks what
 // the decoder would have kept of the last one. Compare from the third on, allowing for rounding by the decoder.
 static void rest_plays(const char *path) {
@@ -482,18 +483,26 @@ static void other_rate(void) {
 static void test_split_sound(void) {
     char src[512], path[512];
     static const char *const names[] = {"piece.ts", "piece.avi"};
+    int made = 0;
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
         if (!can_lay(names[i], "mpeg2video", "mp2")) {
             continue;
         }
-        make_frames(at(src, "whole.mkv"), NAMES("\0\0mpeg2video\0\0g=12\0mp2\0"), 1000000, AHEAD_FRAMES);
+        if (!made) {
+            make_frames(at(src, "whole.mkv"), NAMES("\0\0mpeg2video\0\0g=12\0mp2\0"), 1000000, AHEAD_FRAMES);
+            made = 1;
+        }
         try_pieces(src, at(path, names[i]), SPLIT_SOUND);
         if (i == 0) {
             other_rate();
             try_pieces(src, path, SMALLER_FRAME);
-            try_pieces(src, path, OTHER_RATE);
-            try_pieces(src, path, MONO_FRAME);
+            if (has_all(PLAIN)) {
+                try_pieces(src, path, OTHER_RATE);
+                try_pieces(src, path, MONO_FRAME);
+            }
         }
+    }
+    if (made) {
         EQ(remove(src), 0);
     }
 }
@@ -593,6 +602,7 @@ static void test_torn_sound(void) {
         EQ(remove(src), 0);
     }
 }
+#endif // !WITH_TSAN
 
 static void test_transcode_rest(void) {
     char path[512], to[512];

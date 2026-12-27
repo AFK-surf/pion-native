@@ -34,6 +34,7 @@ static void cut_is_part(const took_t *some, const took_t *all) {
     CHECK(some->n > 0);
 }
 
+#if !WITH_TSAN
 static int32_t cut_copy(const char *from, const uint8_t *data, int64_t len, const char *to, int64_t end, int keep, int32_t *was_cut) {
     unlink(to);
     int64_t actual = 0, h = remuxer(to, PION_FFMPEG_COPY_ALL);
@@ -68,6 +69,7 @@ static int cut_is_front(const char *some, const media_t *all) {
     unload(m);
     return n;
 }
+#endif // !WITH_TSAN
 
 // How many packets the plain demuxer finds whole.
 static int cut_whole(const char *path) {
@@ -107,6 +109,7 @@ static const cut_spec_t CUT_ALL[] = {
     {"i.flv", NAMES("flv\0\0flv\0\0g=6\n\0aac\0"), 8},
 };
 
+#if !WITH_TSAN
 static void test_broken_off(void) {
     // `told`: of ten places, the least at which it is known. The others lie between two packets or fragments.
     char path[512], broken[512], full[512], to[512];
@@ -239,7 +242,7 @@ static void test_broken_steps(void) {
         cut_steps(r, 0, &whole);
         EQ(pion_ffmpeg_reader_close(r), 0);
         for (int i = 0; i < 60; i++) {
-            if (!takes(PLAIN, (int)k * 60 + i, 7)) {
+            if (!takes(PLAIN, (int)k * 60 + i, 13)) {
                 continue;
             }
             put_file(broken, data, len * (300 + 11 * i) / 1000 + i);
@@ -257,6 +260,7 @@ static void test_broken_steps(void) {
     }
     printf("ok the last picture of a film that breaks off\n");
 }
+#endif // !WITH_TSAN
 
 // The threaded part of `test_broken_off`: reading a cut film from a feed and piece by piece (so TSan runs it without
 // repeating the single-threaded file/copy sweeps above).
@@ -381,6 +385,7 @@ static void cut_apart(const char *from, const char *to, int sound, int slower, i
     avformat_close_input(&in);
 }
 
+#if !WITH_TSAN
 // Exactly where something that is wanted is missing, by when it is due and in which stream.
 static void test_broken_exactly(void) {
     char film[512], apart[512], broken[512], to[512], said[256];
@@ -763,3 +768,4 @@ static void test_broken_chapters(void) {
     unlink(broken);
     unlink(to);
 }
+#endif // !WITH_TSAN

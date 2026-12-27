@@ -9,7 +9,7 @@
 // each, in which a number stands for its pictures. Two of them, built of two states of the bridge with the same FFmpeg, show by a
 // `diff` of these lines what a change did to graphs where nobody looked.
 
-#if defined(PION_FFMPEG_TESTING) && !defined(_WIN32)
+#if defined(PION_FFMPEG_TESTING) && !defined(_WIN32) && !WITH_TSAN
 static const char *const ANY_FILTER[] = {
     "atadenoise", "avgblur=3", "bilateral", "blurdetect", "bwdif", "cas=0.5", "chromakey=green:0.2:0.1", "chromanr",
     "chromashift=cbh=2", "colorbalance=rs=0.3", "colorchannelmixer=.3:.4:.3:0:.3:.4:.3:0:.3:.4:.3", "colorcontrast=rc=0.4",
@@ -162,7 +162,8 @@ static void run_random(uint32_t number, random_t *to) {
     int w, h;
     random_graph(number, text, sizeof(text), &w, &h);
     random_t it = {.same = 1, .is_right = 1};
-    for (int turn = 0; turn < 2; turn++) {
+    const int turns = has_all(PLAIN) ? 2 : 1;
+    for (int turn = 0; turn < turns; turn++) {
 #if defined(__GLIBC__)
         mallopt(M_PERTURB, turn == 0 ? 0x5a : 0x3c);
 #endif
@@ -273,11 +274,12 @@ static void show_random(const char *which) {
 
 // How many of `n` graphs draw, how many say why not, and how many were held against what FFmpeg draws.
 static void hold_random(uint32_t first, int n, int counts[3]) {
-    random_t *all = see_random(first, n, 0), *theirs = see_random(first, n, 1);
+    const int check_theirs = has_all(PLAIN);
+    random_t *all = see_random(first, n, 0), *theirs = check_theirs ? see_random(first, n, 1) : NULL;
     for (int i = 0; i < n; i++) {
         const random_t *a = &all[i];
-        const int unlike = is_unlike(a, &theirs[i]);
-        if (!a->over || (a->said != 1 && a->why[0] == 0) || unlike) {
+        const int unlike = theirs != NULL && is_unlike(a, &theirs[i]);
+        if (!a->over || (a->said != 1 && a->why[0] == 0) || (a->said == 1 && !a->is_right) || unlike) {
             char text[2048];
             int w, h;
             random_graph(first + (uint32_t)i, text, sizeof(text), &w, &h);
@@ -285,15 +287,18 @@ static void hold_random(uint32_t first, int n, int counts[3]) {
                     !a->over                ? "ended the process"
                     : a->over == TOO_LONG ? "takes more than a minute"
                     : unlike                ? "FFmpeg by itself draws something else"
+                    : a->said == 1          ? "a scope gives another kind of picture than it gets"
                                             : "says no and not why");
             exit(1);
         }
         counts[0] += a->said == 1;
         counts[1] += a->said != 1;
-        counts[2] += theirs[i].said == 1 && theirs[i].is_right && theirs[i].same;
+        counts[2] += theirs != NULL && theirs[i].said == 1 && theirs[i].is_right && theirs[i].same;
     }
     drop_another(all, n, sizeof(*all));
-    drop_another(theirs, n, sizeof(*theirs));
+    if (theirs != NULL) {
+        drop_another(theirs, n, sizeof(*theirs));
+    }
 }
 
 static void test_random_graphs(void) {

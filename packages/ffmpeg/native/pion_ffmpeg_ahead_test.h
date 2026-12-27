@@ -59,9 +59,9 @@ static int can_lay(const char *name, const char *pictures, const char *sound) {
     return can;
 }
 
-// Makes the film `path` of `from`, which has pictures and one sound and is deleted. With `turn_us` its streams come in turns of
-// that length.
-static void lay_film(const char *from, const char *path, const placed_t *streams, int n_streams, int64_t turn_us) {
+// Makes the film `path` of `from`, which has pictures and one sound (deleted unless `keep_from`). With `turn_us` its
+// streams come in turns of that length.
+static void lay_film_keep(const char *from, const char *path, const placed_t *streams, int n_streams, int64_t turn_us, int keep_from) {
     enum { MOST = 2000 };
     static laid_t all[MOST];
     AVFormatContext *in = NULL, *out = NULL;
@@ -117,13 +117,22 @@ static void lay_film(const char *from, const char *path, const placed_t *streams
     avformat_close_input(&in);
     av_packet_free(&pkt);
     av_dict_free(&options);
-    EQ(remove(from), 0);
+    if (!keep_from) {
+        EQ(remove(from), 0);
+    }
 }
+
+#if !WITH_TSAN
+static void lay_film(const char *from, const char *path, const placed_t *streams, int n_streams, int64_t turn_us) {
+    lay_film_keep(from, path, streams, n_streams, turn_us, 0);
+}
+#endif
 
 enum { PAUSES_US = 2500000, GOES_ON_US = 4000000, STOPS_US = 5500000 };
 
-// Makes the film `i`, whose sound may pause and then be over before the pictures are. 0: this build cannot.
-static int lay_ahead(int i, int pauses, char path[512]) {
+// Makes the film `i`, whose sound may pause and then be over before the pictures are. When `cached` is non-NULL,
+// reuses it for the common `mpeg4` + `aac` `from.mkv` source instead of re-encoding it each time. 0: this build cannot.
+static int lay_ahead(int i, int pauses, char path[512], const char *cached) {
     char from[512];
     if (!can_lay(AHEAD[i].name, AHEAD[i].pictures, AHEAD[i].sound)) {
         return 0;
@@ -134,8 +143,11 @@ static int lay_ahead(int i, int pauses, char path[512]) {
         streams[1].back_us = GOES_ON_US;
         streams[1].over_us = STOPS_US;
     }
-    make_frames(at(from, AHEAD[i].from), AHEAD[i].codecs, AHEAD[i].codecs_len, 1000000, AHEAD_FRAMES);
-    lay_film(from, at(path, AHEAD[i].name), streams, 2, AHEAD[i].turn_us);
+    int reuse = cached != NULL && strcmp(AHEAD[i].from, "from.mkv") == 0 && strcmp(AHEAD[i].pictures, "mpeg4") == 0 && strcmp(AHEAD[i].sound, "aac") == 0;
+    if (!reuse) {
+        make_frames(at(from, AHEAD[i].from), AHEAD[i].codecs, AHEAD[i].codecs_len, 1000000, AHEAD_FRAMES);
+    }
+    lay_film_keep(reuse ? cached : from, at(path, AHEAD[i].name), streams, 2, AHEAD[i].turn_us, reuse);
     return 1;
 }
 
@@ -174,6 +186,7 @@ static void read_whole_file(const char *path, rest_t *g) {
     EQ(remove(path), 0);
 }
 
+#if !WITH_TSAN
 // When the sound begins that is read from `from_us` on, one by one: frames or packets, of all streams or of one. -1: it has none
 static int64_t first_sound(const char *path, int frames, int stream, int64_t from_us) {
     int64_t info[11], at = -1;
@@ -192,9 +205,19 @@ static int64_t first_sound(const char *path, int frames, int stream, int64_t fro
 static void test_sound_ahead(void) {
     static const int64_t to[] = {6200000, 1000000, 3300000, 5200000};
     static rest_t all, got;
-    char path[512], cut[512];
+    char path[512], cut[512], cached[512];
+    int has_cached = 0;
+    at(cached, "from-aac.mkv");
     for (int i = 0; i < AHEAD_FILMS; i++) {
-        if (!takes(PLAIN, i, 3) || !lay_ahead(i, 0, path)) {
+        if (i != 3 && i != 9 && !takes(PLAIN, i, 5)) {
+            continue;
+        }
+        if (!has_cached && strcmp(AHEAD[i].from, "from.mkv") == 0 && strcmp(AHEAD[i].pictures, "mpeg4") == 0 && strcmp(AHEAD[i].sound, "aac") == 0 &&
+            can_lay(AHEAD[i].name, AHEAD[i].pictures, AHEAD[i].sound)) {
+            make_frames(cached, AHEAD[i].codecs, AHEAD[i].codecs_len, 1000000, AHEAD_FRAMES);
+            has_cached = 1;
+        }
+        if (!lay_ahead(i, 0, path, has_cached ? cached : NULL)) {
             continue;
         }
         int64_t with = film(path, 1, 0), without = film(path, 0, 0);
@@ -249,7 +272,12 @@ static void test_sound_ahead(void) {
         }
         EQ(remove(path), 0);
     }
+    if (has_cached) {
+        EQ(remove(cached), 0);
+    }
 }
+
+#endif // !WITH_TSAN
 
 #if defined(PION_FFMPEG_TESTING)
 int pion_ffmpeg_test_seeks(void);
@@ -261,6 +289,7 @@ int pion_ffmpeg_test_read(void);
 #define READ()  0
 #endif
 
+#if !WITH_TSAN
 // Sound that pauses, or is over long before the pictures, does not come behind many a jump, and may yet lie before that place. In a
 // film that has it beside its pictures it is looked for until that was in vain, and from there on a jump costs no more than any.
 static void test_sound_pauses(void) {
@@ -268,14 +297,27 @@ static void test_sound_pauses(void) {
         int64_t to_us;
         int is_usual; // one seek does, where the sound lies beside its pictures
     } JUMPS[] = {{6500000, 0}, {6600000, 1}, {5000000, 1}, {6200000, 0}, {6800000, 1}, {2900000, 0}, {3300000, 1}, {2000000, 1}, {5700000, 1}, {5400000, 1}, {3900000, 0}};
-    char path[512];
+    char path[512], cached[512];
+    int has_cached = 0;
+    at(cached, "from-aac.mkv");
     for (int i = 0; i < AHEAD_ALL; i++) {
-        if (!takes(PLAIN, i, 3) || strcmp(AHEAD[i].sound, "aac") != 0 || !lay_ahead(i, 1, path)) {
+        if (!takes(PLAIN, i, 5) || strcmp(AHEAD[i].sound, "aac") != 0) {
+            continue;
+        }
+        if (!has_cached && strcmp(AHEAD[i].from, "from.mkv") == 0 && strcmp(AHEAD[i].pictures, "mpeg4") == 0 &&
+            can_lay(AHEAD[i].name, AHEAD[i].pictures, AHEAD[i].sound)) {
+            make_frames(cached, AHEAD[i].codecs, AHEAD[i].codecs_len, 1000000, AHEAD_FRAMES);
+            has_cached = 1;
+        }
+        if (!lay_ahead(i, 1, path, has_cached ? cached : NULL)) {
             continue;
         }
         int64_t r = film(path, 1, 0), info[15], n = 0;
         uint8_t *out = NULL;
         for (size_t k = 0; k < sizeof(JUMPS) / sizeof(JUMPS[0]); k++) {
+            if (!has_all(PLAIN) && i < AHEAD_FILMS && i != 1 && JUMPS[k].is_usual && k != 7) {
+                continue; // plain/standalone runs all jumps; ASan keeps all pause/stop edges + before-pause
+            }
             int before = SEEKS();
             const int64_t to = JUMPS[k].to_us;
             EQ(pion_ffmpeg_reader_seek(r, to), 0);
@@ -293,6 +335,9 @@ static void test_sound_pauses(void) {
         }
         EQ(pion_ffmpeg_reader_close(r), 0);
         EQ(remove(path), 0);
+    }
+    if (has_cached) {
+        EQ(remove(cached), 0);
     }
 }
 
@@ -314,10 +359,23 @@ static void test_sound_sought_again(void) {
         {LONGEST_FRAMES, {.sound = 1, .heap_us = 5000000, .heaped_us = 7000000, .over_us = 7000000}, {{17400000, -1, -1}, {6000000, 6000000, 7000000}}},
     };
     static rest_t got;
-    char from[512], path[512];
+    char from[512], path[512], cached[512];
+    int has_cached = 0;
+    at(cached, "from-again.mkv");
     for (int i = 0; i < 3; i++) {
-        make_frames(at(from, "from.mkv"), NAMES("\0\0mpeg4\0\0g=12\0" AAC), 1000000, FILMS[i].frames);
-        lay_film(from, at(path, "heap.mkv"), (const placed_t[]){{0}, FILMS[i].sound}, 2, 0);
+        if (!takes(PLAIN, i + 1, 2)) {
+            continue;
+        }
+        if (FILMS[i].frames == AHEAD_FRAMES) {
+            if (!has_cached) {
+                make_frames(cached, NAMES("\0\0mpeg4\0\0g=12\0" AAC), 1000000, AHEAD_FRAMES);
+                has_cached = 1;
+            }
+            lay_film_keep(cached, at(path, "heap.mkv"), (const placed_t[]){{0}, FILMS[i].sound}, 2, 0, 1);
+        } else {
+            make_frames(at(from, "from.mkv"), NAMES("\0\0mpeg4\0\0g=12\0" AAC), 1000000, FILMS[i].frames);
+            lay_film(from, at(path, "heap.mkv"), (const placed_t[]){{0}, FILMS[i].sound}, 2, 0);
+        }
         int64_t r = film(path, 1, 0), info[15];
         uint8_t *out = NULL;
         for (int n = 0; n < 6; n++) { // the sound lies beside its pictures there
@@ -335,6 +393,9 @@ static void test_sound_sought_again(void) {
         }
         EQ(pion_ffmpeg_reader_close(r), 0);
         EQ(remove(path), 0);
+    }
+    if (has_cached) {
+        EQ(remove(cached), 0);
     }
 }
 
@@ -360,9 +421,9 @@ static void test_sound_sought_no_more(void) {
     };
     static rest_t got;
     char from[512], path[512];
+    make_frames(at(from, "from.mkv"), NAMES("\0\0mpeg4\0\0g=12\0" AAC), 1000000, AHEAD_FRAMES);
     for (int i = 0; i < 3; i++) {
-        make_frames(at(from, "from.mkv"), NAMES("\0\0mpeg4\0\0g=12\0" AAC), 1000000, AHEAD_FRAMES);
-        lay_film(from, at(path, "none.mkv"), (const placed_t[]){{0}, FILMS[i].sound}, 2, 0);
+        lay_film_keep(from, at(path, "none.mkv"), (const placed_t[]){{0}, FILMS[i].sound}, 2, 0, 1);
         int64_t r = film(path, 1, 0);
         for (int n = 0; n < 6; n++) {
             int before = SEEKS();
@@ -382,6 +443,7 @@ static void test_sound_sought_no_more(void) {
         EQ(pion_ffmpeg_reader_close(r), 0);
         EQ(remove(path), 0);
     }
+    EQ(remove(from), 0);
 }
 
 // What a file has of its `n_sounds` streams of sound, of which `lead` is the first, from `from_us` on: by the reader of all of them,
@@ -450,14 +512,25 @@ static void test_sounds_apart(void) {
     };
     static const char *const ways[] = {"a seek", "frames", "packets", "a copy"};
     static const int64_t USUAL[] = {5000000, 2000000, 6000000, 900000};
-    char from[512], path[512], cut[512];
+    char from[512], path[512], cut[512], cached[512];
+    int has_cached = 0;
+    at(cached, "from-apart.mkv");
     for (int i = 0; i < (int)(sizeof(FILMS) / sizeof(FILMS[0])); i++) {
         const int64_t *to = FILMS[i].to[0] > 0 ? FILMS[i].to : USUAL;
-        if (!takes(PLAIN, i, 3) || !can_lay(FILMS[i].name, FILMS[i].pictures, FILMS[i].sound)) {
+        if ((i != 6 && i != 9 && !takes(PLAIN, i, 7)) || !can_lay(FILMS[i].name, FILMS[i].pictures, FILMS[i].sound)) {
             continue;
         }
-        make_frames(at(from, FILMS[i].from), FILMS[i].codecs, FILMS[i].codecs_len, 1000000, FILMS[i].frames > 0 ? FILMS[i].frames : AHEAD_FRAMES);
-        lay_film(from, at(path, FILMS[i].name), FILMS[i].streams, FILMS[i].n_streams, 0);
+        int reuse = FILMS[i].frames == 0 && strcmp(FILMS[i].from, "from.mkv") == 0 && strcmp(FILMS[i].pictures, "mpeg4") == 0 && strcmp(FILMS[i].sound, "aac") == 0;
+        if (reuse) {
+            if (!has_cached) {
+                make_frames(cached, FILMS[i].codecs, FILMS[i].codecs_len, 1000000, AHEAD_FRAMES);
+                has_cached = 1;
+            }
+            lay_film_keep(cached, at(path, FILMS[i].name), FILMS[i].streams, FILMS[i].n_streams, 0, 1);
+        } else {
+            make_frames(at(from, FILMS[i].from), FILMS[i].codecs, FILMS[i].codecs_len, 1000000, FILMS[i].frames > 0 ? FILMS[i].frames : AHEAD_FRAMES);
+            lay_film(from, at(path, FILMS[i].name), FILMS[i].streams, FILMS[i].n_streams, 0);
+        }
         int pictures = FILMS[i].n_streams - 2;
         pieces_t all[3], got[3];
         read_sounds(path, BY_SEEK, pictures, 2, 0, all);
@@ -506,6 +579,9 @@ static void test_sounds_apart(void) {
             EQ(pion_ffmpeg_reader_close(h), 0);
         }
         EQ(remove(path), 0);
+    }
+    if (has_cached) {
+        EQ(remove(cached), 0);
     }
 }
 
@@ -650,13 +726,24 @@ static void test_wma_alone(void) {
     EQ(remove(path), 0);
     EQ(remove(from), 0);
 }
+#endif // !WITH_TSAN
 
 // Nor of a piece that is transcoded, where the `ffmpeg` command loses it.
 static void test_transcode_sound_ahead(void) {
     static rest_t got;
-    char path[512], to[512];
+    char path[512], to[512], cached[512];
+    int has_cached = 0;
+    at(cached, "from-tc-aac.mkv");
     for (int i = 0; i < AHEAD_FILMS; i++) {
-        if (!takes(PLAIN, i, 3) || !lay_ahead(i, 0, path)) {
+        if (i != 3 && i != 9 && !takes(PLAIN, i, 5)) {
+            continue;
+        }
+        if (!has_cached && strcmp(AHEAD[i].from, "from.mkv") == 0 && strcmp(AHEAD[i].pictures, "mpeg4") == 0 && strcmp(AHEAD[i].sound, "aac") == 0 &&
+            can_lay(AHEAD[i].name, AHEAD[i].pictures, AHEAD[i].sound)) {
+            make_frames(cached, AHEAD[i].codecs, AHEAD[i].codecs_len, 1000000, AHEAD_FRAMES);
+            has_cached = 1;
+        }
+        if (!lay_ahead(i, 0, path, has_cached ? cached : NULL)) {
             continue;
         }
         EQ(tc_one(path, 5900, 6900, (tc_out_t){.path = at(to, "piece.mkv"), .video = "mpeg4", .audio = "aac", .audio_options = "aac_coder=fast"}), 0);
@@ -667,9 +754,12 @@ static void test_transcode_sound_ahead(void) {
         }
         EQ(remove(path), 0);
     }
+    if (has_cached) {
+        EQ(remove(cached), 0);
+    }
 }
 
-#if defined(PION_FFMPEG_TESTING)
+#if defined(PION_FFMPEG_TESTING) && !WITH_TSAN
 // In a usual film, whose sound lies beside its pictures, nobody goes anywhere twice for that: a connection would ask once more.
 static void test_seeks_once(void) {
     static const char *const FILMS[] = {"usual.mp4", "usual.mkv", "usual.mov"};

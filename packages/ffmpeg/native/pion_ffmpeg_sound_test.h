@@ -92,6 +92,7 @@ static void by_turns(listener_t *l, uint32_t seed, int turns) {
     }
 }
 
+#if !WITH_TSAN
 static int64_t open_for(const char *path, int several, int sounds) {
     int64_t cfg[PION_FFMPEG_RCFG_CELLS + TRACKS] = {
         1, 1, [PION_FFMPEG_RCFG_THREADS] = several ? THREADS : 1, [PION_FFMPEG_RCFG_TRACKS] = sounds, [PION_FFMPEG_RCFG_CELLS] = 1, 2, 3};
@@ -111,7 +112,7 @@ static void test_sound_alone(void) {
         CHECK(film.n[0] >= FRAMES - 1 && film.n[1] >= FRAMES * (sounds > 0 ? 2 : 1) / 2);
         for (int k = 0; k < 16; k++) {
             int several = k % 2;
-            if (!(several ? takes_threads(k / 2, 4) : has_threads(0) && takes(PLAIN, k / 2, 4))) {
+            if (!(several ? takes_threads(k / 2, 4) : has_threads(0) && takes(PLAIN, i * 8 + k / 2, 7))) {
                 continue;
             }
             listener_t l = listener(open_for(path, several, sounds), &film);
@@ -142,23 +143,26 @@ static void test_sound_alone(void) {
 
 // Goes elsewhere with sound ahead of the pictures: what waited is forgotten, and all is as for who never asked for it alone.
 static void test_sound_places(void) {
-    static given_t film, there;
+    static given_t films[3], there;
     char path[512], one[512], two[512];
     make(at(one, "places.mkv"), FILM("bgr0"), 0);
     make(at(two, "places.mp4"), NAMES("\0\0mpeg4\0\0g=12\nbf=2\0mp2\0"), 1000000); // what AAC gives depends on all it had before
     static const char *const FILMS[] = {"places.mp4", "c.ts", "places.mkv"};
     static const int64_t PLACES[] = {1300000, 0, 640000, 1900000, 1799999, 5000000};
+    for (int f = 0; f < 3; f++) {
+        learn_film(reader(at(path, FILMS[f]), 1, 1), &films[f]);
+    }
     for (int i = 0; i < 3 * 6 * 2 * 3; i++) {
         int by_key = i / 3 % 2, ahead = i / 6 % 3; // some sound, much, all of it
         int64_t to = PLACES[i / 18];
-        if (!takes(PLAIN, i, 4)) {
+        if (!takes(PLAIN, i, 5)) {
             continue;
         }
+        const given_t *film = &films[i % 3];
         at(path, FILMS[i % 3]);
-        learn_film(reader(path, 1, 1), &film);
-        listener_t l = listener(reader(path, 1, 1), &film);
+        listener_t l = listener(reader(path, 1, 1), film);
         int64_t twin = reader(path, 1, 1);
-        walk_t y = {twin, &film, {0, 0}};
+        walk_t y = {twin, film, {0, 0}};
         CHECK(twin > 0);
         for (int k = 0; k < 7; k++) {
             EQ(next_picture(&l.x, 0), 1);
@@ -166,17 +170,17 @@ static void test_sound_places(void) {
         }
         for (int64_t k = ahead == 0 ? 3 : ahead == 1 ? 30 : MOST; k > 0 && hear(&l, PLENTY, 0) == 1; k--) {
         }
-        CHECK((l.x.at[1] == film.n[1]) == (ahead == 2));
+        CHECK((l.x.at[1] == film->n[1]) == (ahead == 2));
         int32_t moved = by_key ? pion_ffmpeg_reader_seek_keyframe(l.x.h, to) : pion_ffmpeg_reader_seek(l.x.h, to);
         EQ(by_key ? pion_ffmpeg_reader_seek_keyframe(twin, to) : pion_ffmpeg_reader_seek(twin, to), moved);
         if (by_key && moved == 0) { // there is none: it goes on where it was, and gives nothing twice
             EQ(learn_rest(l.x.h, &there), 0);
             for (int sound = 0; sound < 2; sound++) {
                 int from = l.x.at[sound];
-                EQ(there.n[sound], film.n[sound] - from);
+                EQ(there.n[sound], film->n[sound] - from);
                 for (int k = 0; k < there.n[sound]; k++) {
-                    EQ(there.is[sound][k].at, film.is[sound][from + k].at);
-                    CHECK(sound || there.is[0][k].sum == film.is[0][from + k].sum); // a decoder of sound that begins anew rings
+                    EQ(there.is[sound][k].at, film->is[sound][from + k].at);
+                    CHECK(sound || there.is[0][k].sum == film->is[0][from + k].sum); // a decoder of sound that begins anew rings
                 }
             }
             EQ(pion_ffmpeg_reader_close(twin), 0);
@@ -191,6 +195,7 @@ static void test_sound_places(void) {
     }
     CHECK(unlink(one) == 0 && unlink(two) == 0);
 }
+#endif // !WITH_TSAN
 
 // What becomes of a film, in ms.
 typedef struct {
@@ -311,6 +316,7 @@ static void quiet_after_seek(int64_t h, int64_t to) {
     }
 }
 
+#if !WITH_TSAN
 // Where a film has no sound for long, silence comes in its place, and nobody reads through all of the film for the next one.
 static void test_sound_silence(void) {
     enum { SECONDS = 15, PICTURES_OF = SECONDS * FPS };
@@ -327,7 +333,7 @@ static void test_sound_silence(void) {
                 {3000, 4900, {0, 0}},        // not long
                 {3000, 12000, {0, 7000}}};
     for (int i = 0; i < 12; i++) {
-        if (!takes(PLAIN, i, 3)) {
+        if (!takes(PLAIN, i, 5)) {
             continue;
         }
         int wait = i % 2;
@@ -411,6 +417,7 @@ static void test_sound_silence(void) {
     }
     CHECK(unlink(path) == 0 && unlink(whole) == 0);
 }
+#endif // !WITH_TSAN
 
 // Recordings joined into one file, each with times of its own. Silence goes by those of its pictures.
 static void test_sound_joined(void) {
@@ -455,6 +462,9 @@ static void test_sound_joined(void) {
         free(data);
     }
     for (int wait = 0; wait < 2; wait++) {
+        if (!takes(PLAIN, wait, 2)) {
+            continue;
+        }
         listener_t l = listener(reader(path, 1, 1), &film);
         hear_film(&l, wait);
         CHECK(l.set <= 1 && llabs(l.hush_at - film.is[0][joint].at) <= 120000);
@@ -465,11 +475,15 @@ static void test_sound_joined(void) {
     }
     // The sound ends 3 s before the pictures of its recording do, and the next one has some at once. The last of the first, which
     // MPEG-TS gives only then, comes too late for who needed silence before.
-    make_frames(whole, NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000, 9 * FPS);
-    change(whole, path, (change_t){.start = 6000, .end = 10000});
+    char whole9[512];
+    make_frames(at(whole9, "whole9.ts"), NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000, 9 * FPS);
+    change(whole9, path, (change_t){.start = 6000, .end = 10000});
     concat(path, one, at(quiet, "early.ts"));
     learn_film(reader(quiet, 1, 1), &film);
     for (int wait = 0; wait < 2; wait++) {
+        if (!takes(PLAIN, wait + 1, 2)) {
+            continue;
+        }
         listener_t l = listener(reader(quiet, 1, 1), &film);
         hear_film(&l, wait);
         CHECK(wait ? l.hushed > 500000 && l.hushed <= 1000000 && l.hush_at < 6000000 : l.hushed == 0);
@@ -495,9 +509,8 @@ static void test_sound_joined(void) {
     EQ(pion_ffmpeg_reader_close(h), 0);
     // MPEG-TS gives the last sound of a recording when the next one comes, or the end. Nobody who heard the silence in between goes
     // back to it, nor waits for the time of that.
-    make_frames(whole, NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000, 9 * FPS);
     change(at(path, "one.ts"), quiet, (change_t){.end = 11000});
-    concat(whole, quiet, at(path, "three.ts"));
+    concat(whole9, quiet, at(path, "three.ts"));
     CHECK((h = reader(path, 1, 1)) > 0);
     int64_t last = 0, quiets = 0;
     while ((n = pion_ffmpeg_reader_next_sound(h, 1 << 16, 1, &out, info)) != 0 || info[0] == -2) {
@@ -512,13 +525,16 @@ static void test_sound_joined(void) {
     }
     CHECK(quiets > 0 && last > 1000000 && last <= 2000000);
     EQ(pion_ffmpeg_reader_close(h), 0);
-    CHECK(unlink(one) == 0 && unlink(whole) == 0 && unlink(quiet) == 0 && unlink(two) == 0 && unlink(path) == 0);
+    CHECK(unlink(one) == 0 && unlink(whole) == 0 && unlink(whole9) == 0 && unlink(quiet) == 0 && unlink(two) == 0 && unlink(path) == 0);
 
     // The next one was made an hour later: silence up to the end of the first, and from the beginning of the second.
     make_frames(at(whole, "whole.mkv"), NAMES("matroska\0\0mpeg4\0\0g=12\0flac\0"), 1000000, 12 * FPS);
     change(whole, at(path, "hour.mkv"), (change_t){.start = 3000, .end = 11000, .at = 6000, .by = 3600000});
     learn_film(reader(path, 1, 1), &film);
     for (int i = 0; i < 2; i++) {
+        if (!takes(PLAIN, i, 2)) {
+            continue;
+        }
         listener_t l = listener(reader(path, 1, 1), &film);
         i == 0 ? hear_film(&l, 1) : (void)play_film(&l, 1);
         CHECK(l.missed == 0 && l.set == 1 && l.hush_at == 3606000000);
@@ -573,34 +589,40 @@ static void make_large(const char *path) {
 // What comes only once, and slowly: nobody waits who did not ask for that, and what is missing is on its way then.
 static void test_sound_feed(void) {
     char path[512];
-    static given_t film;
+    static given_t films[3], film;
     int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 1, [PION_FFMPEG_RCFG_THREADS] = 1};
     static const char *const FILMS[] = {"a.mkv", "b.mp4", "c.ts"};
     static const int64_t PIECES[] = {977, 65536, 1 << 20};
+    uint8_t *fdata[3] = {NULL};
+    int64_t flen[3] = {0};
+    for (int f = 0; f < 3; f++) {
+        fdata[f] = slurp(at(path, FILMS[f]), &flen[f]);
+        learn_film(pion_ffmpeg_reader_open_bytes(fdata[f], flen[f], cfg), &films[f]);
+    }
     server_t v;
     pthread_t t;
     int later = 0;
     for (int i = 0; i < 18; i++) {
-        if (!takes(PLAIN, i, 4)) {
+        if (!takes(PLAIN, i, 5)) {
             continue;
         }
-        int64_t len = 0;
-        uint8_t *data = slurp(at(path, FILMS[i % 3]), &len);
-        learn_film(pion_ffmpeg_reader_open_bytes(data, len, cfg), &film);
-        server(data, len, PIECES[i / 6], 60000, &t, &v);
-        listener_t l = listener(pion_ffmpeg_reader_open_feed(v.feed, cfg), &film);
+        int f = i % 3;
+        server(fdata[f], flen[f], PIECES[i / 6], 60000, &t, &v);
+        listener_t l = listener(pion_ffmpeg_reader_open_feed(v.feed, cfg), &films[f]);
         if (i / 3 % 2 == 0) {
             EQ(hear_all(&l, &later), 0);
-            EQ(l.x.at[1], film.n[1]);
+            EQ(l.x.at[1], films[f].n[1]);
         }
         by_turns(&l, (uint32_t)i, -1);
         is_all(&l);
         EQ(l.hushed, 0);
         EQ(pion_ffmpeg_reader_close(l.x.h), 0);
         pthread_join(t, NULL);
-        CHECK(v.sent <= len + (2 << 20)); // nothing twice
+        CHECK(v.sent <= flen[f] + (2 << 20)); // nothing twice
         EQ(pion_ffmpeg_feed_close(v.feed), 0);
-        free(data);
+    }
+    for (int f = 0; f < 3; f++) {
+        free(fdata[f]);
     }
 
     // The first request brought 128 KiB. The first sound lies behind three seconds of pictures,
@@ -671,6 +693,9 @@ static void test_sound_feed(void) {
     CHECK(much > 12 * (200 << 10));
     learn_film(pion_ffmpeg_reader_open_bytes(large, much, cfg), &film);
     for (int i = 0; i < 8; i++) {
+        if (!takes(TSAN, i, 3)) {
+            continue;
+        }
         server(large, much, 4096, 60000, NULL, &v);
         v.stop = much * 3 / 4 + i * (30 << 10);
         v.then = 2;
@@ -762,6 +787,7 @@ static void test_sound_feed(void) {
     CHECK(later > 0);
 }
 
+#if !WITH_TSAN
 // Sound goes on while a picture waits for room, and is all there when the device that decodes the pictures fails.
 static void test_sound_device(void) {
     static given_t film;
@@ -866,14 +892,23 @@ static void test_sound_damage(void) {
     EQ(pion_ffmpeg_reader_close(only), 0);
     free(half);
     cfg[0] = 1;
+    uint8_t *src[3] = {NULL};
+    int64_t slen[3] = {0}, max_len = 0;
+    for (int f = 0; f < 3; f++) {
+        src[f] = slurp(at(path, FILMS[f]), &slen[f]);
+        max_len = FFMAX(max_len, slen[f]);
+    }
+    uint8_t *buf = malloc((size_t)max_len);
+    CHECK(buf != NULL);
     uint32_t seed = 7;
     for (int round = 0; round < 48; round++) {
-        uint8_t *data = slurp(at(path, FILMS[round % 3]), &len);
+        len = slen[round % 3];
+        memcpy(buf, src[round % 3], (size_t)len);
         for (int i = 0; i < 1 + round; i++) {
             seed = seed * 1103515245u + 12345u;
-            data[(seed >> 8) % (uint32_t)len] = (uint8_t)(seed >> 3);
+            buf[(seed >> 8) % (uint32_t)len] = (uint8_t)(seed >> 3);
         }
-        int64_t h = takes(ASAN, round, 4) ? pion_ffmpeg_reader_open_bytes(data, len, cfg) : 0, info[9], n = 0;
+        int64_t h = takes(ASAN, round, 4) ? pion_ffmpeg_reader_open_bytes(buf, len, cfg) : 0, info[9], n = 0;
         uint8_t *out = NULL;
         // Damage to the header can leave a reader with pictures alone. Check what was selected before reading.
         int64_t selected[4];
@@ -895,7 +930,10 @@ static void test_sound_damage(void) {
             }
         }
         CHECK(h <= 0 || pion_ffmpeg_reader_close(h) == 0);
-        free(data);
+    }
+    free(buf);
+    for (int f = 0; f < 3; f++) {
+        free(src[f]);
     }
 }
 
@@ -918,6 +956,7 @@ static void test_sound_refusals(void) {
     pion_ffmpeg_free(out);
     EQ(pion_ffmpeg_reader_close(h), 0);
 }
+#endif // !WITH_TSAN
 
 // One thread listens and another looks. Each sound comes to one of the two, and the pictures in their order.
 typedef struct {

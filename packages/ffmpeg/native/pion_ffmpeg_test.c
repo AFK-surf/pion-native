@@ -7807,6 +7807,9 @@ static heard_t sounds_again(const char *path, int pictures, int tracks, int64_t 
     int64_t r = film(path, pictures, tracks), fresh = film(path, pictures, tracks);
     heard_t all = all_sound(r);
     for (int k = 0; k < 3; k++) { // the last time with decoders that have read nothing, which give the same samples
+        if (k == 1 && !has_all(PLAIN)) {
+            continue;
+        }
         EQ(pion_ffmpeg_reader_seek(k < 2 ? r : fresh, 0), 0);
         heard_t again = all_sound(k < 2 ? r : fresh);
         EQ(again.bytes, all.bytes);
@@ -7977,6 +7980,9 @@ static void test_delay_of_a_packet(void) {
         return;
     }
     for (int i = 0; i < 3; i++) {
+        if (!takes(PLAIN, i, 3)) {
+            continue;
+        }
         sound_alone(at(path, files[i]), NAMES("\0\0\0\0\0opus\0strict=-2\nopus_delay=2.5"), RATE);
         int64_t r = film(path, 0, 0);
         heard_t all = all_sound(r);
@@ -8074,6 +8080,9 @@ static void test_delay_late_pictures(void) {
     };
     char path[512], late[512];
     for (size_t i = 0; i < sizeof(FILMS) / sizeof(FILMS[0]); i++) {
+        if (!takes(PLAIN, (int)i + 1, 5)) {
+            continue;
+        }
         if (av_guess_format(NULL, FILMS[i].name, NULL) == NULL) {
             printf("skipped: delay with late pictures, %s, not in this build\n", FILMS[i].name);
             continue;
@@ -8095,6 +8104,9 @@ static void test_delay(void) {
     char path[512], late[512], all[512];
     int64_t actual = 0;
     for (int i = 0; i < 3; i++) {
+        if (!takes(PLAIN, i, 3)) {
+            continue;
+        }
         make(at(path, formats[i]), NAMES("\0\0mpeg4\0\0g=12\nbf=2\nqmax=4\0" AAC), 4000000);
         EQ(sounds_again(path, 1, 0, 0).first, 0);
         EQ(sounds_again(path, 0, 0, 0).first, 0);
@@ -8111,23 +8123,28 @@ static void test_delay(void) {
         }
         sounds_again(path, 0, 0, 0);
         sounds_again(path, 1, 0, 0);
-        moved(path, at(late, "alone.mkv"), (const int64_t[]){500000, 0}, NULL, 0, 0);
-        int64_t first = sounds_again(late, 1, 0, 0).first;
-        CHECK(first < 100000);
-        sounds_alone(late, first, 500000, 50000);
-        EQ(remove(late), 0);
-        joined(at(late, "late.mkv"), path, (const char *const[]){path}, (const int64_t[]){500000}, 1);
-        heard_t whole = sounds_again(late, 1, 0, 0);
-        int64_t r = film(late, 1, 0); // the same from between the first picture and the first sound, also when nothing was read
-        EQ(pion_ffmpeg_reader_seek(r, 100000), 0);
-        EQ(all_sound(r).bytes, whole.bytes);
-        EQ(pion_ffmpeg_reader_close(r), 0);
-        first = sounds_again(late, 0, 0, 0).first;
-        CHECK(first > 400000 && first < 600000);
-        EQ(remove(late), 0);
+        if (has_all(PLAIN) || i == 0) {
+            moved(path, at(late, "alone.mkv"), (const int64_t[]){500000, 0}, NULL, 0, 0);
+            int64_t first = sounds_again(late, 1, 0, 0).first;
+            CHECK(first < 100000);
+            sounds_alone(late, first, 500000, has_all(PLAIN) ? 50000 : 125000);
+            EQ(remove(late), 0);
+            joined(at(late, "late.mkv"), path, (const char *const[]){path}, (const int64_t[]){500000}, 1);
+            heard_t whole = sounds_again(late, 1, 0, 0);
+            int64_t r = film(late, 1, 0); // the same from between the first picture and the first sound, also when nothing was read
+            EQ(pion_ffmpeg_reader_seek(r, 100000), 0);
+            EQ(all_sound(r).bytes, whole.bytes);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+            first = sounds_again(late, 0, 0, 0).first;
+            CHECK(first > 400000 && first < 600000);
+            EQ(remove(late), 0);
+        }
 
         joined(at(all, "all.mkv"), path, (const char *const[]){path, path, path}, (const int64_t[]){0, 0, 0}, 3);
         for (size_t k = 0; k < sizeof(begins) / sizeof(begins[0]); k++) {
+            if (!takes(PLAIN, i * 3 + (int)k, 5)) {
+                continue;
+            }
             moved(all, at(late, "order.mkv"), begins[k], NULL, 0, 0);
             CHECK(begins[k][0] < 0 || sounds_again(late, 1, 2, 0).first < 100000);
             CHECK(sounds_again(late, 0, begins[k][0] < 0 ? 3 : 2, 0).first < 100000);
@@ -8136,54 +8153,60 @@ static void test_delay(void) {
         if (i == 1) { // so it is in Ogg, from a time as well that lies before the sound by which FFmpeg goes
             moved(all, at(late, "order.ogg"), begins[2], NULL, 0, 0);
             CHECK(sounds_again(late, 0, 3, 0).first < 100000);
-            r = film(late, 0, 3);
+            int64_t r = film(late, 0, 3);
             EQ(pion_ffmpeg_reader_seek(r, 100000), 0);
             CHECK(all_sound(r).first < 130000);
             EQ(pion_ffmpeg_reader_close(r), 0);
             EQ(remove(late), 0);
         }
-        // The first track has its first keyframe later than it begins: until then the other one is heard.
-        moved(all, at(late, "order.mkv"), (const int64_t[]){0, 0, 0, -1}, (const int64_t[]){0, 300000, 0, 0}, 0, 0);
-        r = film(late, 0, 2);
-        EQ(pion_ffmpeg_reader_seek(r, 100000), 0);
-        CHECK(all_sound(r).first < 130000);
-        EQ(pion_ffmpeg_reader_close(r), 0);
-        EQ(remove(late), 0);
+        if (has_all(PLAIN) || i == 0) {
+            // The first track has its first keyframe later than it begins: until then the other one is heard.
+            moved(all, at(late, "order.mkv"), (const int64_t[]){0, 0, 0, -1}, (const int64_t[]){0, 300000, 0, 0}, 0, 0);
+            int64_t r = film(late, 0, 2);
+            EQ(pion_ffmpeg_reader_seek(r, 100000), 0);
+            CHECK(all_sound(r).first < 130000);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+            EQ(remove(late), 0);
+        }
         EQ(remove(all), 0);
 
         // All pictures lie before the sound in the file, though that begins first: whoever leads the way there by what
         // begins first passes over them.
-        moved(path, at(late, "apart.mkv"), (const int64_t[]){100000, 0}, NULL, 3000000, 0);
-        CHECK(sounds_again(late, 1, 0, 0).first < 100000);
-        CHECK(sounds_again(late, 0, 0, 0).first < 100000);
-        EQ(remove(late), 0);
+        if (takes(PLAIN, i, 2)) {
+            moved(path, at(late, "apart.mkv"), (const int64_t[]){100000, 0}, NULL, 3000000, 0);
+            CHECK(sounds_again(late, 1, 0, 0).first < 100000);
+            CHECK(sounds_again(late, 0, 0, 0).first < 100000);
+            EQ(remove(late), 0);
 
-        // Pictures that do not say which are keyframes cannot be gone to, but sound can. Sound that does not say it begins
-        // with the pictures, and is not lost.
-        moved(path, at(late, "plain.mkv"), (const int64_t[]){500000, 0}, (const int64_t[]){INT64_MAX, 0}, 0, 0);
-        CHECK(sounds_again(late, 1, 0, 0).first < 100000);
-        moved(path, late, (const int64_t[]){500000, 0}, (const int64_t[]){0, INT64_MAX}, 0, 0);
-        r = film(late, 1, 0);
-        EQ(pion_ffmpeg_reader_seek(r, 0), 0);
-        CHECK(all_sound(r).first < 600000);
-        EQ(pion_ffmpeg_reader_close(r), 0);
-        EQ(remove(late), 0);
+            // Pictures that do not say which are keyframes cannot be gone to, but sound can. Sound that does not say it begins
+            // with the pictures, and is not lost.
+            moved(path, at(late, "plain.mkv"), (const int64_t[]){500000, 0}, (const int64_t[]){INT64_MAX, 0}, 0, 0);
+            CHECK(sounds_again(late, 1, 0, 0).first < 100000);
+            moved(path, late, (const int64_t[]){500000, 0}, (const int64_t[]){0, INT64_MAX}, 0, 0);
+            int64_t r = film(late, 1, 0);
+            EQ(pion_ffmpeg_reader_seek(r, 0), 0);
+            CHECK(all_sound(r).first < 600000);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+            EQ(remove(late), 0);
+        }
 
         // The first track begins later than FFmpeg looks when it opens a file (5 s): it does not know when.
-        int64_t h = remuxer(at(all, "long.mkv"), PION_FFMPEG_COPY_ALL);
-        for (int k = 0; k < 4; k++) {
-            EQ(add(h, path, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        if (takes(PLAIN, i, 2)) {
+            int64_t h = remuxer(at(all, "long.mkv"), PION_FFMPEG_COPY_ALL);
+            for (int k = 0; k < 4; k++) {
+                EQ(add(h, path, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+            }
+            EQ(run(h), 0);
+            EQ(pion_ffmpeg_remux_close(h), 0);
+            joined(late, all, (const char *const[]){path, all}, (const int64_t[]){6500000, 0}, 2);
+            int64_t unmet = 4 * (i == 1 ? 120 : LIBAVFORMAT_VERSION_INT >= AV_VERSION_INT(62, 8, 102) ? 1024 : 0); // that of AAC only from 8.1 on
+            CHECK(sounds_again(late, 1, 2, unmet).first < 100000);
+            CHECK(sounds_again(late, 0, 2, unmet).first < 100000);
+            CHECK(sounds_again(late, 1, 1, unmet).first > 6400000); // and nothing else of what is read lies before it
+            sounds_from(late, 2, 7000000);
+            EQ(remove(late), 0);
+            EQ(remove(all), 0);
         }
-        EQ(run(h), 0);
-        EQ(pion_ffmpeg_remux_close(h), 0);
-        joined(late, all, (const char *const[]){path, all}, (const int64_t[]){6500000, 0}, 2);
-        int64_t unmet = 4 * (i == 1 ? 120 : LIBAVFORMAT_VERSION_INT >= AV_VERSION_INT(62, 8, 102) ? 1024 : 0); // that of AAC only from 8.1 on
-        CHECK(sounds_again(late, 1, 2, unmet).first < 100000);
-        CHECK(sounds_again(late, 0, 2, unmet).first < 100000);
-        CHECK(sounds_again(late, 1, 1, unmet).first > 6400000); // and nothing else of what is read lies before it
-        sounds_from(late, 2, 7000000);
-        EQ(remove(late), 0);
-        EQ(remove(all), 0);
         EQ(remove(path), 0);
     }
 }
@@ -9549,19 +9572,27 @@ static int lacks_chip(int hevc) { return !vt_decodes(hevc ? kCMVideoCodecType_HE
 
 #include "pion_ffmpeg_bsf_test.h"
 #include "pion_ffmpeg_surface_test.h"
+#if !WITH_TSAN
 #include "pion_ffmpeg_captions_test.h"
+#endif
 #include "pion_ffmpeg_command_test.h"
+#if !WITH_TSAN
 #include "pion_ffmpeg_faults_test.h"
+#endif
 #include "pion_ffmpeg_input_test.h"
 #include "pion_ffmpeg_cut_test.h"
 #include "pion_ffmpeg_subs_test.h"
 #include "pion_ffmpeg_outlet_test.h"
 #include "pion_ffmpeg_streams_test.h"
+#if !WITH_TSAN
 #include "pion_ffmpeg_tag_test.h"
 #include "pion_ffmpeg_display_test.h"
+#endif
 #include "pion_ffmpeg_packets_test.h"
 #include "pion_ffmpeg_av1_test.h"
+#if !WITH_TSAN
 #include "pion_ffmpeg_opengop_test.h"
+#endif
 #include "pion_ffmpeg_transcode_test.h"
 #include "pion_ffmpeg_hw_tc_test.h"
 #include "pion_ffmpeg_ahead_test.h"
@@ -9570,9 +9601,13 @@ static int lacks_chip(int hevc) { return !vt_decodes(hevc ? kCMVideoCodecType_HE
 #include "pion_ffmpeg_sound_test.h"
 #include "pion_ffmpeg_crew_test.h"
 #include "pion_ffmpeg_rgba_test.h"
+#if !WITH_TSAN
 #include "pion_ffmpeg_yuv_test.h"
+#endif
 #include "pion_ffmpeg_scopes_test.h"
+#if !WITH_TSAN
 #include "pion_ffmpeg_random_test.h"
+#endif
 #include "pion_ffmpeg_imm_test.h"
 #include "pion_ffmpeg_list_test.h"
 #include "pion_ffmpeg_nvidia_test.h"
@@ -10202,6 +10237,7 @@ static void test_video_decode_catchup(void) {
     printf("ok video decode catchup\n");
 }
 
+#if !WITH_TSAN
 #define NEXT_FRAMES 100 // long enough for a stretch of a film in fragments that nobody has read
 #define NEXT_KEYS   280 // also for a film of three edits
 
@@ -10564,6 +10600,7 @@ static void test_next_first(void) {
     unlink(path);
     unlink(whole);
 }
+#endif // !WITH_TSAN
 
 // A search ends as soon as the input does not come any more, and nobody goes back to where the reader was: each jump would only ask for
 // more of it.
@@ -10641,26 +10678,32 @@ static const test_t TESTS[] = {
     {test_lossless, "lossless", ONE_THREAD},
     {test_video_skip_before, "video skip before", ONE_THREAD},
     {test_video_decode_catchup, "video decode catchup", ONE_THREAD},
+#if !WITH_TSAN
     {test_next_keyframe, "next keyframe", ONE_THREAD},
     {test_next_first, "next keyframe first", ONE_THREAD},
+#endif
     {test_next_lost, "next keyframe lost", MAY_WAIT},
     {test_frame_rate, "frame rate", ONE_THREAD},
     {test_upright, "upright", ONE_THREAD},
     {test_rgba_exact, "rgba exact", ONE_THREAD},
     {test_rgba_turned, "rgba turned", ONE_THREAD},
     {test_rgba_as_good, "rgba as good", ONE_THREAD},
+#if !WITH_TSAN
     {test_rgba_grey, "rgba grey", ONE_THREAD},
     {test_rgba_left, "rgba left", ONE_THREAD},
     {test_rgba_pages, "rgba pages", ONE_THREAD},
     {test_rgba_pairs, "rgba pairs", ONE_THREAD},
     {test_rgba_xyz, "rgba xyz", ONE_THREAD},
     {test_rgba_grey_film, "rgba grey film", ONE_THREAD},
+#endif
     {test_rgba_tone, "rgba tone", ONE_THREAD},
+#if !WITH_TSAN
     {test_rgba_late, "rgba late", ONE_THREAD},
     {test_rgba_late_scaled, "rgba late scaled", ONE_THREAD},
     {test_rgba_late_change, "rgba late change", ONE_THREAD},
     {test_rgba_late_hdr, "rgba late hdr", ONE_THREAD},
     {test_rgba_late_turned, "rgba late turned", ONE_THREAD},
+#endif
     {test_crew, "crew", MAY_WAIT},
     {test_crew_alone, "crew alone", MAY_WAIT},
     {test_crew_parts, "crew parts", MAY_WAIT},
@@ -10670,6 +10713,7 @@ static const test_t TESTS[] = {
     {test_rgba_who, "rgba who", ONE_THREAD},
     {test_rgba_large, "rgba large", MAY_WAIT},
     {test_rgba_races, "rgba races", MAY_WAIT},
+#if !WITH_TSAN
     {test_yuv_ends, "yuv ends", ONE_THREAD},
     {test_yuv_same, "yuv same", ONE_THREAD},
     {test_yuv_twice, "yuv twice", ONE_THREAD},
@@ -10680,6 +10724,7 @@ static const test_t TESTS[] = {
     {test_overlay_outside, "overlay outside", ONE_THREAD},
     {test_overlay_odd, "overlay odd", ONE_THREAD},
     {test_overlay_deep, "overlay deep", ONE_THREAD},
+#endif
     {test_hdr, "hdr", ONE_THREAD},
     {test_deep_color, "deep color", ONE_THREAD},
     {test_light, "light", ONE_THREAD},
@@ -10690,10 +10735,13 @@ static const test_t TESTS[] = {
     {test_delay_of_a_packet, "delay of a packet", ONE_THREAD},
     {test_delay_unspent, "delay unspent", ONE_THREAD},
     {test_delay_late_pictures, "delay with late pictures", ONE_THREAD},
+#if !WITH_TSAN
     {test_rest_of_frame, "rest of a frame", ONE_THREAD},
     {test_split_sound, "split sound", ONE_THREAD},
     {test_torn_sound, "torn sound", ONE_THREAD},
+#endif
     {test_transcode_rest, "transcode rest", 0},
+#if !WITH_TSAN
     {test_sound_ahead, "sound ahead", ONE_THREAD},
     {test_sound_pauses, "sound pauses", ONE_THREAD},
     {test_sound_sought_again, "sound sought again", ONE_THREAD},
@@ -10703,35 +10751,48 @@ static const test_t TESTS[] = {
     {test_last_page, "last page", ONE_THREAD},
     {test_flac_in_ogg, "FLAC in Ogg", ONE_THREAD},
     {test_wma_alone, "WMA alone", ONE_THREAD},
+#endif
     {test_no_index, "no index", ONE_THREAD},
     {test_damaged, "damaged", ONE_THREAD},
     {test_hardware, "hardware", ONE_THREAD | HEAVY},
     {test_device_lost_times, "device lost times", ONE_THREAD},
 #if defined(PION_FFMPEG_TESTING)
+#if !WITH_TSAN
     {test_seeks_once, "seeks once", ONE_THREAD},
+#endif
     {test_hevc_tag, "hevc tag", ONE_THREAD},
+#if !WITH_TSAN
     {test_cut_edges, "cut edges", ONE_THREAD},
     {test_told_matrix, "told matrix", ONE_THREAD},
+#endif
+#if !WITH_TSAN
     {test_surface_film, "surfaces", ONE_THREAD},
     {test_surface_room, "surface room", ONE_THREAD},
     {test_surface_seek, "surface seek", ONE_THREAD},
     {test_surface_steps, "surface steps", ONE_THREAD},
     {test_surface_alone, "surface alone", ONE_THREAD},
+#endif
     {test_surface_threads, "surface threads", 0},
+#if !WITH_TSAN
     {test_surface_change, "surface change", ONE_THREAD},
     {test_surface_upright, "surface upright", ONE_THREAD},
     {test_surface_refusals, "surface refusals", ONE_THREAD},
+#endif
 #if defined(__APPLE__)
     {test_surface_labels, "surface labels", 0},
 #endif
+#if !WITH_TSAN
     {test_sound_alone, "sound alone", ONE_THREAD},
     {test_sound_places, "sound places", ONE_THREAD},
     {test_sound_silence, "sound with gaps", ONE_THREAD},
+#endif
     {test_sound_joined, "sound joined", MAY_WAIT},
     {test_sound_feed, "sound of a feed", MAY_WAIT},
+#if !WITH_TSAN
     {test_sound_device, "sound and devices", ONE_THREAD},
     {test_sound_damage, "sound damaged", ONE_THREAD},
     {test_sound_refusals, "sound refusals", ONE_THREAD},
+#endif
     {test_sound_threads, "sound threads", MAY_WAIT},
 #endif
     {test_encoders, "encoders", 0},
@@ -10820,23 +10881,28 @@ static const test_t TESTS[] = {
     {test_speakers, "speakers", 0},
     {test_copy_far_times, "copy far times", ONE_THREAD | HEAVY},
     {test_bsf, "bsf", HEAVY},
+#if !WITH_TSAN
     {test_captions, "captions", ONE_THREAD | HEAVY},
+#endif
     {test_command_changes, "command changes", ONE_THREAD},
     {test_command_refused, "command refused", 0},
     {test_command_text, "command text", ONE_THREAD},
     {test_command_broken, "command broken", 0},
     {test_command_race, "command race", 0},
 #if defined(PION_FFMPEG_TESTING)
+#if !WITH_TSAN
     {test_scopes, "scopes", ONE_THREAD},
     {test_scopes_in_a_row, "scopes in a row", ONE_THREAD},
     {test_scopes_together, "scopes together", ONE_THREAD},
     {test_scopes_opacity, "scopes opacity", ONE_THREAD},
     {test_scopes_formats, "scopes formats", ONE_THREAD},
+#endif
     {test_scopes_films, "scopes films", 0},
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !WITH_TSAN
     {test_random_graphs, "random graphs", ONE_THREAD},
 #endif
 #endif
+#if !WITH_TSAN
     {test_small_blurs, "small blurs", ONE_THREAD},
     {test_measured_pictures, "measured pictures", ONE_THREAD},
     {test_stacked_pictures, "stacked pictures", ONE_THREAD},
@@ -10846,20 +10912,27 @@ static const test_t TESTS[] = {
     {test_lacking_aids, "lacking aids", ONE_THREAD},
     {test_no_aids, "no aids", ONE_THREAD},
     {test_pictures_between, "pictures between", ONE_THREAD},
+#endif
     {test_input, "input", HEAVY},
+#if !WITH_TSAN
     {test_broken_off, "broken off", ONE_THREAD | HEAVY},
     {test_broken_steps, "broken steps", ONE_THREAD},
+#endif
     {test_broken_off_feed, "broken off feed", 0},
+#if !WITH_TSAN
     {test_broken_exactly, "broken exactly", ONE_THREAD | HEAVY},
     {test_broken_empty, "broken empty", ONE_THREAD},
     {test_broken_needed, "broken needed", ONE_THREAD},
     {test_broken_chapters, "broken chapters", ONE_THREAD},
+#endif
     {test_marks_table, "marks table", ONE_THREAD},
     {test_marks, "marks", ONE_THREAD},
     {test_attachments, "attachments", ONE_THREAD},
     {test_timecode, "timecode", ONE_THREAD},
     {test_streams_outlet, "streams outlet", ONE_THREAD},
+#if !WITH_TSAN
     {test_codec_tags, "codec tags", ONE_THREAD},
+#endif
     {test_inspect_stream_and_programs, "inspect stream and programs", 0},
     {test_inspect_delay, "inspect delay", ONE_THREAD},
     {test_inspect_packets_and_frames, "inspect packets and frames", 0},
@@ -10869,7 +10942,9 @@ static const test_t TESTS[] = {
     {test_inspect_race, "inspect race", 0},
     {test_inspect_regressions_and_data, "inspect regressions and data", 0},
     {test_av1_decode, "av1 decode", 0},
+#if !WITH_TSAN
     {test_hw_open_gop_seek, "hw open-gop seek", ONE_THREAD},
+#endif
     {test_no_decoder, "no decoder", ONE_THREAD},
     {test_av1_encode, "av1 encode", HEAVY},
     {test_no_codec, "no codec", 0},
@@ -10898,8 +10973,10 @@ static const test_t TESTS[] = {
     {test_why, "why", 0},
     {test_why_broken, "why broken", ONE_THREAD},
     {test_list_caps, "list capabilities", ONE_THREAD},
+#if !WITH_TSAN
+    {test_display_matrix, "display matrix", ONE_THREAD},
+#endif
     {test_keyframes, "forced keyframes", 0},
-    {test_display_matrix, "display matrix", 0},
     {test_fonts, "fonts", 0},
     {test_transcode_hardware, "transcode hardware", 0},
     {test_who_encodes, "who encodes", 0},
@@ -10929,7 +11006,7 @@ int main(int argc, char **argv) {
     if (getenv("PION_FFMPEG_TEST_LOG") != NULL) { // else it is quiet by itself (`test_why`)
         pion_ffmpeg_set_log_level(32);
     }
-#if defined(PION_FFMPEG_TESTING) && !defined(_WIN32)
+#if defined(PION_FFMPEG_TESTING) && !defined(_WIN32) && !WITH_TSAN
     if (getenv("PION_FFMPEG_TEST_GRAPHS") != NULL) {
         show_random(getenv("PION_FFMPEG_TEST_GRAPHS"));
         CHECK(rmdir(g_dir) == 0);

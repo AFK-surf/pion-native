@@ -91,7 +91,11 @@ struct Group {
 }
 
 ///| Devices that keep one folder in step over a virtual network and a virtual clock.
+// The seed here sets the order of events. Map iteration also depends on the seed of the process.
+// To repeat a run in CI with the same toolchain, on the same system, take that number from the log:
+// PION_HASH_SEED=... pionc test --no-test-cache --package seep_fs_host .
 struct Net {
+  seed : Int
   dir : String
   open_flags : Int
   on_disk : Bool
@@ -165,7 +169,7 @@ fn Net::create(count : Int, seed : Int, on_disk : Bool) -> Net {
   let tag = if on_disk { "" } else { hex(must(fs_result(fs_ops::random_bytes(12)))) }
   let open_flags = if on_disk { sqlite::default_open_flags() } else { sqlite::default_open_flags() | sqlite::OPEN_URI }
   let net = Net::{
-    dir, open_flags, on_disk, group: group_of(count), nodes: [], links: Map::new(), wire: Map::new(), chunk_bytes: 0L, wire_bytes: 0L, burst: 6,
+    seed, dir, open_flags, on_disk, group: group_of(count), nodes: [], links: Map::new(), wire: Map::new(), chunk_bytes: 0L, wire_bytes: 0L, burst: 6,
     now: start_ms, next_stream: 1, redial: [], random: Random::new(seed),
   }
   for i in 0..<count {
@@ -399,7 +403,7 @@ fn Net::run_until(self : Net, done : () -> Bool) -> Bool {
   let mut rounds = 0
   while quiet < 14 {
     rounds = rounds + 1
-    if rounds > 200000 { panic("the folders never came to rest") }
+    if rounds > 200000 { panic("the folders never came to rest, seed " + self.seed.to_string()) }
     if done() { return true }
     if self.any_dead() { return false }
     let mut busy = false
@@ -431,9 +435,11 @@ fn Net::pass(self : Net, ms : Int64) -> Unit {
 
 fn show(lines : Array[String]) -> String { "\n  " + lines.join("\n  ") }
 
+fn Net::where(self : Net, i : Int) -> String { "seed " + self.seed.to_string() + ", node " + i.to_string() }
+
 fn Net::describe(self : Net, i : Int) -> String {
   let node = self.nodes[i]
-  let out = ["node " + i.to_string() + ":" + show(node.fs.tree())]
+  let out = [self.where(i) + ":" + show(node.fs.tree())]
   if node.host is Some(host) {
     for issue in must(host.issues()) { out.push("issue " + issue.path + ": " + issue.detail) }
     let status = must(host.status())
@@ -474,12 +480,12 @@ fn Net::expect_stored(self : Net, i : Int) -> Unit {
   let live = self.engine(i).snapshot()
   let kept = must(self.host(i).restore())
   let ctx = kept.causal_context()
-  check(ctx.equals(live.causal_context()), "the stored context differs")
+  if !ctx.equals(live.causal_context()) { panic("the stored context differs at " + self.where(i)) }
   for range in ctx.ranges() {
     let (_, first, _) = range
-    check(first == 1L, "the context has a hole before " + first.to_string())
+    if first != 1L { panic("the context has a hole before " + first.to_string() + " at " + self.where(i)) }
   }
-  check(kept.live_state_digest() == live.live_state_digest(), "the stored versions differ")
+  if kept.live_state_digest() != live.live_state_digest() { panic("the stored versions differ at " + self.where(i)) }
 }
 
 fn Net::expect_tree(self : Net, i : Int, expected : Array[String]) -> Unit {

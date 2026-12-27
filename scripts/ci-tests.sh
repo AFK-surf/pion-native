@@ -474,6 +474,9 @@ clocked() {
 LIB_PKGS="gpu audio_loopback audio_out"
 test_rest() {
   packages_ready libsqlite3-dev libzstd-dev || return 1
+  # Keep varying Map iteration order, but let a failed seep_fs_host simulation be run again.
+  export PION_HASH_SEED="${PION_HASH_SEED:-${GITHUB_RUN_ID:-$(date +%s)}}"
+  echo "PION_HASH_SEED=$PION_HASH_SEED"
   # shellcheck disable=SC2046,SC2086 # word-split package lists on purpose
   no_failed "$PIONC" test --json $(flags --exclude $UDP_PKGS $LIB_PKGS) .
 }

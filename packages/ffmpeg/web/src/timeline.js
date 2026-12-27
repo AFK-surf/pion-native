@@ -72,6 +72,15 @@ export class Timeline {
     this.show(before, this.atUs);
   }
 
+  /** Pictures were given up. `leadUs`: when the one begins that is on screen as the part begins; none from before it is shown in its place. */
+  dropBefore(leadUs) {
+    if (this.before !== null && this.before.times.fromUs < leadUs) {
+      this.before.picture.close();
+      this.before = null;
+    }
+    this.begun = true;
+  }
+
   // Of those that begin in one frame the last is shown.
   show(one, us) {
     const last = this.shown.at(-1);

@@ -549,6 +549,7 @@ typedef struct job {
     int usual;                  // a picture came that is not that large
     AVFrame *in;                // the caller's decoder writes here
     AVFrame *before;            // what may be on screen where the part begins, see push_video
+    int64_t before_us;          // its time in its file, to drop cut-away pre-roll if skipping
     AVFrame *late;              // a picture that is left out if the next one is due as well, see offer_video
     int64_t late_pts, late_dur;
     hider_t hider;              // the covers of its files
@@ -572,7 +573,9 @@ typedef struct job {
     int64_t left_from;          // of those that `shape_next` left out for `due` the last ones, counted alike
     int64_t left_until;
     int64_t close_us;           // where the pictures end, for the filters once none waits; INT64_MAX: nobody said so yet
-    int skip;                   // the pictures up to the next key packet are not decoded
+    int skip;                   // 1: the pictures up to the next key packet are not decoded; 2: and some of them were there
+    int64_t missed_us;          // of those that are not decoded the last that begins no later than the part does; INT64_MIN: none
+    int64_t anew_us;            // the decoder went on with the key picture of then: those shown before it may need what it did not get; INT64_MIN: it did not
     AVFrame *out;               // the caller's encoder reads here
     AVFrame *held;              // a picture of the output that waits, see job_join
     AVFrame *beside;            // and what the last one was joined with
@@ -1816,6 +1819,28 @@ static int show_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
     return shape_video(j, f);
 }
 
+// When the picture of a packet begins, in its file.
+static int64_t shown_from(const job_t *j, const AVPacket *p) {
+    int64_t ts = p->pts != AV_NOPTS_VALUE ? p->pts : p->dts;
+    return ts == AV_NOPTS_VALUE ? j->from_us : clamp_us(rel_us(j->r, j->r->fmt->streams[p->stream_index], ts));
+}
+
+// The picture that begins at `us` may never come. Of those that lead up to the part only the last is on screen where it begins: what
+// is kept is not that one if it began before this one, and is not shown in its place.
+static void miss_video(job_t *j, int64_t us) {
+    if (us <= j->from_us) {
+        j->missed_us = FFMAX(j->missed_us, us);
+    }
+    if (j->before->buf[0] != NULL && j->before_us < j->missed_us) {
+        av_frame_unref(j->before);
+    }
+    if (j->newest != NULL && j->newest->buf[0] != NULL && j->newest_us < j->missed_us) {
+        av_frame_unref(j->newest);
+    }
+    j->begun = 1;
+    j->pushed = 1;
+}
+
 // The picture that `push_video` keeps becomes the first of the part, if there is one.
 static int show_before(job_t *j) {
     if (j->before->buf[0] == NULL) {
@@ -1871,12 +1896,16 @@ static int push_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
         j->video_over = 1;
         return show_video(j, f, j->start_us, 1);
     }
+    if (pts < j->missed_us) {
+        return 0;
+    }
     if (j->pushed && pts >= j->until_us) {
         return show_before(j);
     }
     if (pts < j->from_us || !j->pushed || (pts == j->from_us && j->from_us > j->start_us)) {
         j->begun = 1;
         j->pushed = 1;
+        j->before_us = pts;
         av_frame_unref(j->before);
         av_frame_move_ref(j->before, f);
         return 0;
@@ -1919,6 +1948,9 @@ static int come_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
         f->best_effort_timestamp = pts > j->start_us ? 0 : pts; // see `show_before`
         f->pkt_dts = FFMAX(FFMAX(pts, j->start_us) + HIDE_LONG_US, j->until_us);
         return push_video(j, f, pts, dur);
+    }
+    if (pts < j->missed_us) {
+        return 0;
     }
     int rc = pass_video(j, pts);
     if (rc >= 0) {
@@ -7196,6 +7228,13 @@ static int enter_part(job_t *j) {
     j->part_audio.text = j->part_texts[p[5]];
     j->begun = 0;
     j->pushed = 0;
+    j->skip = 0;
+    j->missed_us = INT64_MIN;
+    j->anew_us = INT64_MIN;
+    av_frame_unref(j->before);
+    if (j->newest != NULL) {
+        av_frame_unref(j->newest);
+    }
     j->undated = 0;
     j->after_us[0] = j->after_us[1] = INT64_MAX;
     j->read_us[0] = j->read_us[1] = -1;
@@ -7469,12 +7508,24 @@ static int job_step(job_t *j, int64_t *info) {
             return p->size > 0 ? PION_FFMPEG_JOB_PACKET : PION_FFMPEG_JOB_MORE;
         }
         if (j->skip && (p->flags & AV_PKT_FLAG_KEY) == 0) {
+            j->skip |= 2;
+            miss_video(j, shown_from(j, p));
             return PION_FFMPEG_JOB_MORE;
         }
-        if (j->skip) {
-            j->skip = 0;
+        if (j->skip & 2) {
+            rc = send(j, &r->video, NULL); // those that it still has are not lost
             avcodec_flush_buffers(r->video.ctx);
+            r->video.done = 0;
+            if (rc < 0) {
+                return rc;
+            }
+            j->anew_us = shown_from(j, p);
+        } else if ((p->flags & AV_PKT_FLAG_KEY) != 0) {
+            j->anew_us = INT64_MIN;
+        } else if (shown_from(j, p) < j->anew_us) {
+            miss_video(j, shown_from(j, p));
         }
+        j->skip = 0;
         rc = send(j, &r->video, p);
     } else if (p->stream_index == r->audio[0].index && !j->audio_over) {
         if (j->copy.smart_video && j->copy.patch_audio_limit_us != AV_NOPTS_VALUE && !past && ts != AV_NOPTS_VALUE) {
@@ -8257,7 +8308,11 @@ int64_t pion_ffmpeg_web_job_hurry(int64_t h, int64_t late_us, int32_t skip) {
     int64_t left_us = j->left_us;
     j->left_us = 0;
     j->late_us = late_us;
-    j->skip |= skip != 0;
+    if (skip && j->decode) {
+        j->pushed = 1; // the first that comes from the caller's decoder is not the first of all
+    } else {
+        j->skip |= skip != 0;
+    }
     leave(s, 0);
     return left_us;
 }

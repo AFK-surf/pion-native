@@ -36,6 +36,30 @@ const IN_ANOTHER_ORDER = [
   'uLO2GMPdSUaCPyLPtIAj/v+/ng1sT0kId6AhWsHQcK9hEXJwdIClLgCmyiuedgkAAA==',
 ];
 
+// 225 pictures (9 s at 25 fps, 64x36) in open-GOP H.264 (-g 50 -bf 2): frames 0..74 (0..2.96 s) are magenta, frames 75..224 (3.00..8.96 s) are green.
+const OPEN_GOP_CUT = [
+  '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',
+  'tyO4I4Rvzh/XHwvgHGV5pw//B9AriwEmHAAA',
+];
+
 // 18 pictures, 2.2 s apart and each lighter than the one before, in H.264 with B pictures as well.
 const FAR_APART = [
   'H4sIAAAAAAACA2NgYFBIK6ksyCzOz2VgYGIA0UBslFiWbJhbYGLIwMDAkVaUmsrAwJiTm5JYAuQrpXa0MIj///f9yvYzm95W1G3jXvF90Zyexnc8koGLahr3VrudBarid5ylnPygjkmQ9f+/W8sWOwCF',
@@ -2367,6 +2391,138 @@ test('a part that begins long after its key picture does not stop the sound', as
     return all;
   });
   assert.deepEqual(states, ['playing', 'ended']);
+});
+
+test('skipping pre-roll under load never shows a cut-away picture during playback', async () => {
+  const raw = join(dir, 'opengop-v.mp4');
+  const clip = join(dir, 'opengop-cut.mp4');
+  const heldClip = join(dir, 'held-cut.mp4');
+  const triClip = join(dir, 'tricolor-cut.mp4');
+  await writeFile(raw, gunzipSync(Buffer.from(OPEN_GOP_CUT.join(''), 'base64')));
+  await Promise.all([
+    ffmpeg('-i', raw, '-f', 'lavfi', '-i', 'aevalsrc=0.35*sin(2*PI*t*440):s=48000:d=9', '-map', '0:v', '-map', '1:a', '-c:v', 'copy', '-c:a', 'aac', '-b:a', '96k', '-shortest', clip),
+    // Screen-recording style: one blue frame at 0 s held for 3 s, then one green frame at 3 s held for 3 s.
+    ffmpeg(
+      '-f', 'lavfi', '-i', 'color=blue:s=64x36:r=1:d=3',
+      '-f', 'lavfi', '-i', 'color=lime:s=64x36:r=1:d=3',
+      '-f', 'lavfi', '-i', 'aevalsrc=0.35*sin(2*PI*t*440):s=48000:d=6',
+      '-filter_complex', '[0:v][1:v]concat=n=2:v=1:a=0,settb=1/1000,select=eq(n\\,0)+eq(n\\,3)[v]',
+      '-map', '[v]', '-map', '2:a', '-fps_mode', 'passthrough', '-enc_time_base', '1/1000',
+      '-c:v', 'mpeg4', '-q:v', '2', '-g', '1', '-c:a', 'aac', '-b:a', '96k', '-shortest', heldClip,
+    ),
+    // Distinct part-0 (blue) vs part-1 (green) vs cut-away pre-roll (magenta) with B-frames, to prove part 1 shows its own frames at exact cut boundaries.
+    ffmpeg(
+      '-f', 'lavfi', '-i', 'color=magenta:s=64x36:r=25:d=3',
+      '-f', 'lavfi', '-i', 'color=lime:s=64x36:r=25:d=2',
+      '-f', 'lavfi', '-i', 'color=blue:s=64x36:r=25:d=2',
+      '-f', 'lavfi', '-i', 'aevalsrc=0.35*sin(2*PI*t*440):s=48000:d=7',
+      '-filter_complex', '[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]',
+      '-map', '[v]', '-map', '3:a', '-c:v', 'mpeg4', '-q:v', '2', '-g', '50', '-bf', '2',
+      '-c:a', 'aac', '-b:a', '96k', '-shortest', triClip,
+    ),
+  ]);
+  await exported('opengop-cut.mp4', 'closedgop-cut.mp4', {});
+  const plainEdit = {
+    parts: [
+      { startUs: 4 * S, endUs: 6 * S, speed: 4 },
+      { startUs: 3 * S, endUs: 5 * S, speed: 4 },
+    ],
+  };
+  const dissolveEdit = {
+    parts: [
+      { startUs: 4 * S, endUs: 6 * S, speed: 4 },
+      { startUs: 3 * S, endUs: 5 * S, speed: 4, enter: { kind: 'dissolve', lengthUs: 0.2 * S } },
+    ],
+  };
+  const heldEdit = {
+    parts: [
+      { startUs: 3.5 * S, endUs: 4.5 * S, speed: 2 },
+      { startUs: 1.0 * S, endUs: 2.5 * S, speed: 2 },
+    ],
+  };
+  const exactCutEdit = {
+    parts: [
+      { startUs: 5 * S, endUs: 6 * S, speed: 4 },
+      { startUs: 3 * S, endUs: 3.24 * S, speed: 2 },
+    ],
+  };
+  const res = await page.run(async (plainEdit, dissolveEdit, heldEdit, exactCutEdit) => {
+    const blob = await bytes('opengop-cut.mp4');
+    const closedBlob = await bytes('closedgop-cut.mp4');
+    const heldBlob = await bytes('held-cut.mp4');
+    const triBlob = await bytes('tricolor-cut.mp4');
+    const sampleColor = (picture) => {
+      const c = new OffscreenCanvas(1, 1).getContext('2d', { willReadFrequently: true });
+      c.drawImage(picture, 0, 0, 1, 1);
+      const [r, g, b] = c.getImageData(0, 0, 1, 1).data;
+      picture.close();
+      return {
+        r, g, b,
+        bad: r > 120 && b > 120 && r - g > 60,
+        green: g > 120 && g - r > 50 && g - b > 50,
+        blue: b > 120 && b - r > 50 && b - g > 50,
+      };
+    };
+    const runPlay = async (srcBlob, prefer, fault, edit, fromUs = 0) => {
+      const engine = faulty(prefer);
+      const media = await engine.open(srcBlob);
+      if (fault) engine.fail('player', fault);
+      const shown = [];
+      await media.play(edit, { fromUs, onPicture: (picture, us) => shown.push({ us, ...sampleColor(picture) }) }).done;
+      engine.close();
+      return {
+        total: shown.length,
+        bad: shown.filter((x) => x.bad),
+        green: shown.filter((x) => x.green).length,
+        blue: shown.filter((x) => x.blue).length,
+      };
+    };
+    const results = {};
+    // FFmpeg software decode skipping pre-roll under load: plain cut and dissolve transition on open-GOP H.264.
+    results.ffmpegPlain = await runPlay(blob, { decode: 'ffmpeg', draw: 'ffmpeg' }, { fault: 'slow-step', ms: 20, fromPart: 1, count: 40 }, plainEdit);
+    results.ffmpegDissolve = await runPlay(blob, { decode: 'ffmpeg', draw: 'ffmpeg' }, { fault: 'slow-step', ms: 20, fromPart: 1, count: 40 }, dissolveEdit);
+    // Browser VideoDecoder skipping pre-roll under load on closed-GOP H.264 (same magenta/green split).
+    results.browserFilters = await runPlay(closedBlob, { draw: 'ffmpeg' }, { fault: 'slowly', ms: 30 }, plainEdit);
+    results.browserDefault = await runPlay(closedBlob, {}, { fault: 'slowly', ms: 30 }, plainEdit);
+    // Long-held frame (screen-recording style) whose only picture started before the cut must still show when skip arrives near part end.
+    results.heldEndSkip = await runPlay(heldBlob, { decode: 'ffmpeg', draw: 'ffmpeg' }, { fault: 'slow-step', ms: 40, fromPart: 1, count: 20 }, heldEdit);
+    // Cut landing right on a picture (within CUT_NEAR_US of fromUs) must still show part 1's own green picture and zero cut-away magenta.
+    results.exactCutFrame = await runPlay(triBlob, { decode: 'ffmpeg', draw: 'ffmpeg' }, { fault: 'slow-step', ms: 20, fromPart: 1, count: 40 }, exactCutEdit);
+    // Seek mid-cut, single frame(), export, and GIF must also show zero cut-away pixels.
+    results.seekPlay = await runPlay(blob, { decode: 'ffmpeg', draw: 'ffmpeg' }, null, plainEdit, 500_000);
+    const engine = new Engine({ prefer: { decode: 'ffmpeg', draw: 'ffmpeg' } });
+    const media = await engine.open(blob);
+    results.frameAtCut = sampleColor(await media.frame(500_000, { edit: plainEdit }));
+    const mp4 = await media.export(dissolveEdit, { copy: 'never', videoBitRate: 1e6 });
+    const mp4Data = await base64(mp4.file);
+    const gif = await media.export(dissolveEdit, { format: 'gif', longSide: 64, fps: 12, copy: undefined });
+    const gifData = await base64(gif.file);
+    await media.close();
+    engine.close();
+    return { ...results, mp4: mp4Data, gif: gifData };
+  }, plainEdit, dissolveEdit, heldEdit, exactCutEdit);
+
+  for (const key of ['ffmpegPlain', 'ffmpegDissolve', 'browserFilters', 'browserDefault', 'seekPlay']) {
+    assert.ok(res[key].total >= 3, `${key}: too few frames (${res[key].total})`);
+    assert.deepEqual(res[key].bad, [], `${key}: cut-away magenta frames leaked: ${JSON.stringify(res[key].bad.slice(0, 5))}`);
+  }
+  assert.ok(res.heldEndSkip.blue >= 1, `heldEndSkip: part 1 long-held blue frame was dropped (${JSON.stringify(res.heldEndSkip)})`);
+  assert.deepEqual(res.heldEndSkip.bad, [], `heldEndSkip: unexpected magenta: ${JSON.stringify(res.heldEndSkip.bad.slice(0, 5))}`);
+  assert.ok(res.exactCutFrame.blue >= 1 && res.exactCutFrame.green >= 1, `exactCutFrame: part 1 green frame at exact cut was dropped (${JSON.stringify(res.exactCutFrame)})`);
+  assert.deepEqual(res.exactCutFrame.bad, [], `exactCutFrame: cut-away magenta frames leaked: ${JSON.stringify(res.exactCutFrame.bad.slice(0, 5))}`);
+  assert.equal(res.frameAtCut.bad, false, `frameAtCut leaked magenta: ${JSON.stringify(res.frameAtCut)}`);
+
+  // Verify every frame in exported MP4 and GIF is green (zero magenta).
+  for (const [label, b64] of [['mp4', res.mp4], ['gif', res.gif]]) {
+    const out = join(dir, `opengop-out.${label}`);
+    await writeFile(out, Buffer.from(b64, 'base64'));
+    const { stdout } = await ffmpeg('-i', out, '-an', '-fps_mode', 'passthrough', '-vf', 'crop=2:2:31:17', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-');
+    assert.ok(stdout.length >= 12 * 10, `${label}: too few frames`);
+    for (let i = 0; i < stdout.length; i += 12) {
+      const [r, g, b] = [stdout[i], stdout[i + 1], stdout[i + 2]];
+      assert.ok(!(r > 120 && b > 120 && r - g > 60), `${label} frame ${i / 12} leaked magenta rgb=(${r},${g},${b})`);
+    }
+  }
 });
 
 test('pictures that are shown for long all come in time, though the decoder keeps some to itself', async () => {

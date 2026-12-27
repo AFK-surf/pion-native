@@ -1,6 +1,6 @@
 // What goes wrong in browsers but not when a test wants it to. Most faults happen once, then all is well.
 
-import { Ffmpeg } from '../src/ffmpeg.js';
+import { Ffmpeg, STEP } from '../src/ffmpeg.js';
 
 const armed = new Map();
 const take = (name) => {
@@ -215,6 +215,27 @@ if (typeof VideoEncoder !== 'undefined') {
     return encode.call(this, picture, options);
   };
 }
+
+// `slow-step`: each `job.step()` keeps the worker busy for `ms` (optionally once `part >= fromPart`, for `count` steps), as under heavy CPU load.
+const { openJob } = Ffmpeg.prototype;
+Ffmpeg.prototype.openJob = function (...args) {
+  const job = openJob.call(this, ...args);
+  if (!armed.has('slow-step')) return job;
+  const { step } = job;
+  let part = 0;
+  let slowed = 0;
+  job.step = () => {
+    const fault = armed.get('slow-step');
+    if (fault && part >= (fault.fromPart ?? 0) && slowed < (fault.count ?? Infinity)) {
+      slowed++;
+      for (const until = performance.now() + fault.ms; performance.now() < until; );
+    }
+    const r = step.call(job);
+    if (r === STEP.PART) part++;
+    return r;
+  };
+  return job;
+};
 
 // `gif`, for as long as the worker lives: the page is sent each picture that is written into a GIF, as `{ fault: 'written' }`.
 const { openGif } = Ffmpeg.prototype;

@@ -16,7 +16,7 @@ import { sweepPrivate } from '../src/files.js';
 import { dirtyIntervalsOf, patchExport, planPatch } from '../src/patch.js';
 import { COPY, CUT, FfmpegError, STEP } from '../src/ffmpeg.js';
 import { StallWatch } from '../src/stall.js';
-import { copyPictures, transcode } from '../src/transcode.js';
+import { copyPictures, Pump, transcode } from '../src/transcode.js';
 import { BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, coversAt, cubicOf, editedSize, entersOf, fadedTo, flipped, frameStartUs, framesUntil, gifSize, isSeen, jobParts, jobViews, joinOf, LOOKS, overAt, overBox, overlayBox, overlayLayout, oversOf, paintFor, picturesStay, placeBehind, placeOf, shapeFilters, shownAt, soundFilters, turned, uprightSize, videoFilters, viewsOf, withPicture } from '../src/edit.js';
 import { openOutput } from '../src/files.js';
 import { Duck, DUCK_WARMUP_SPANS_US, heard, Mix, mixFor } from '../src/mix.js';
@@ -1336,6 +1336,79 @@ test('each picture is on screen from its own time to that of the next', () => {
   assert.equal(t.isFull, true);
   t.end();
   assert.deepEqual(taken(t), [[0, 0, 1, 0], [40, 1, 3, 0], [40, 3, 4, 0], [40, 4, 5, 0], [40, 5, 8, 0], [320, 8, 10, 0]]);
+});
+
+test('of the pictures given up before a part none is shown in the place of another, and one that is still due stays', async () => {
+  const closed = [];
+  const picture = (ms) => ({ timestamp: ms * 1000, duration: 40_000, close: () => closed.push(ms) });
+  const size = { fpsNum: 25, fpsDen: 1 };
+  const all = complete({ parts: [{ startUs: 6 * S, endUs: 7 * S, speed: 4 }, { startUs: 3.96 * S, endUs: 6 * S, speed: 4 }] }, 10 * S);
+  const taken = (t) => {
+    const out = [];
+    for (let next; (next = t.take()) !== null; ) out.push([next.picture.timestamp / 1000, next.number, next.until, next.part]);
+    return out;
+  };
+  // The part begins at 3960. The decoder gave the picture of 3360, and went on with that of 4000.
+  const shown = (leadMs) => {
+    const t = new Timeline({ parts: all.parts, edit: all, size, fromNumber: 0 });
+    t.push(picture(6000));
+    t.push(picture(6960));
+    t.endPart();
+    t.push(picture(3360));
+    t.dropBefore(leadMs * 1000);
+    t.push(picture(4000));
+    t.end();
+    return taken(t);
+  };
+  // The file has one of 3920, so that of 3360 was cut out: until 4000 the last picture of the part before stays.
+  assert.deepEqual(shown(3920), [[6000, 0, 6, 0], [6960, 6, 7, 0], [4000, 7, 19, 1]]);
+  assert.deepEqual(closed.splice(0), [3360, 6000, 6960, 4000]); // each once
+  // It has none in between, as where a screen was recorded: that of 3360 is on screen at 3960.
+  assert.deepEqual(shown(3360), [[6000, 0, 6, 0], [3360, 6, 7, 1], [4000, 7, 19, 1]]);
+
+  // The same with a decoder that is late, or is given up at the end of the part. `early`: another file, which was read ahead of its part.
+  const one = complete({ parts: [{ startUs: 3.96 * S, endUs: 5 * S, speed: 4 }] }, 10 * S);
+  const played = async (mode, times, early) => {
+    const made = { pictures: { untilUs: 0 }, sound: { untilUs: 0 }, soundUntil: () => 0 };
+    const timeline = new Timeline({ parts: one.parts, edit: one, size, fromNumber: 0 });
+    const parts = one.parts.map((part) => ({ ...part, input: 0 }));
+    const pace = new Pace({ job: null, parts, fromUs: 0, playhead: { us: 2 * S, moving: true }, made, hasRoom: () => true, lacksPictures: () => false, isOutside: true });
+    const packets = times.map((ms) => ({ ptsUs: ms * 1000, durationUs: 40_000, key: ms === 3360 || ms === 4000, clean: ms === 4000, data: new Uint8Array(4) }));
+    const job = { step: () => (packets.length > 0 ? STEP.PACKET : STEP.DONE), packet: () => packets.shift(), after: () => 5 * S, pushEnd() {}, pass() {}, isFull: false };
+    const pump = new Pump(null, job, { inputs: [{ decoder: {} }], fps: 25, move: async () => true, pace, timeline, parts });
+    let restarts = 0;
+    const dec = { // which gives the first picture at once, and keeps the others to itself
+      waiting: 0,
+      decode({ ptsUs }) {
+        if (ptsUs === 3.36 * S) pump.pictures.push(picture(3360));
+        dec.waiting++;
+        return true;
+      },
+      restart() {
+        restarts++;
+        dec.waiting = 0;
+      },
+      flush: () => new Promise((resolve) => setTimeout(resolve, 20)),
+      close() {},
+    };
+    pump.decs.set(0, dec);
+    if (early) {
+      pump.early = { read: packets.map(({ ptsUs }) => ptsUs), pictures: [picture(3360)], leave() {}, close() {} };
+      dec.waiting = packets.length - 1;
+    }
+    pump.enterPart();
+    await pump.run();
+    assert.ok(restarts >= 1, `${mode}: went on without it`);
+    const out = taken(timeline).map(([ms]) => ms);
+    pump.close();
+    return out;
+  };
+  for (const early of [false, true]) {
+    assert.deepEqual(await played('lost', [3360, 3920], early), [], `given up at the end, ${early}`);
+    assert.deepEqual(await played('lost', [3360, 4000], early), [3360], `still due at the end, ${early}`);
+  }
+  assert.deepEqual(await played('behind', [3360, 3920, 4000]), [], 'late');
+  assert.deepEqual(await played('behind', [3360, 4000]), [3360], 'late, and still due');
 });
 
 const JOINED = { fpsNum: 25, fpsDen: 1, width: 320, height: 180 };

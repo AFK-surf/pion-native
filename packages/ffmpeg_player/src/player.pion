@@ -427,8 +427,7 @@ struct PlayerCore {
   mut dropped_frames : Int64
   mut repeated_frames : Int64
   mut preview_frames_queued : Int
-  mut refine_aborted : Int
-  mut tail_seek_frames : Int
+  mut passed_frames : Int
   /// What the video worker knows of how long a picture takes (`Work`).
   mut work_us : Int64
 
@@ -587,6 +586,32 @@ fn PlayerCore::drop_pictures(self : PlayerCore) -> Unit {
   }
   self.video_q.clear()
   self.video_q_bytes = 0L
+}
+
+/// Whether a picture at `pts_us` lies nearer to where the last jump goes than the one that is seen, or that the program takes
+/// next. Any is better than none.
+fn PlayerCore::is_nearer(self : PlayerCore, pts_us : Int64) -> Bool {
+  guard self.pending_seek_us is Some(to) else { return true }
+  if !self.video_q.is_empty() {
+    (pts_us - to).abs() < (self.video_q[0].pts_us - to).abs()
+  } else {
+    !self.shown_any || (pts_us - to).abs() < (self.last_shown_pts_us - to).abs()
+  }
+}
+
+/// Shows a picture on the way of a jump, before the exact one: that of the keyframe, or one that is done when the program has
+/// asked for another place already. A pointer that is dragged along a film asks for a new place every few milliseconds: if
+/// each picture was thrown away for the next, none would be seen before the pointer rests. One that lies no nearer than what
+/// is seen is left out, or the film would jump to and fro.
+fn PlayerCore::show_early(self : PlayerCore, q : QueuedVideo) -> Unit {
+  if self.closed || !self.is_nearer(q.pts_us) {
+    q.discard()
+    return
+  }
+  self.drop_pictures()
+  self.queue_picture(QueuedVideo::{ ..q, seek_gen: self.seek_gen, is_preview: true })
+  self.video_need_show = true
+  self.preview_frames_queued = self.preview_frames_queued + 1
 }
 
 /// Where in the queue the last picture lies that is on the card.
@@ -1291,21 +1316,6 @@ fn write_timed_audio_frame(
   (ok, ns)
 }
 
-/// Look up the last keyframe at or before `pos_us` for File or Bytes sources.
-fn keyframe_before_source(src : PlayerSource, pos_us : Int64) -> Option[Int64] {
-  match src {
-    File(path) => match ffmpeg::keyframe_before(ffmpeg::Source::File(path), pos_us) {
-      Ok(k) => k
-      Err(_) => None
-    }
-    Bytes(ib) => match ffmpeg::keyframe_before(ffmpeg::Source::Data(ib.to_bytes()), pos_us) {
-      Ok(k) => k
-      Err(_) => None
-    }
-    _ => None
-  }
-}
-
 /// How long a picture takes from the call that reads it until it is there: the middle of the last ones.
 struct Work {
   /// In microseconds. 0 = none is known yet.
@@ -1334,7 +1344,6 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
   let mut r = reader
   let mut heard = 0L
   let mut my_seek_gen = 0L
-  let mut cached_last_kf_us : Option[Int64] = None
   let work = Work::new()
   let mut est_decode_us = 0L
   let mut last_frame_dur_us = 33333L
@@ -1367,193 +1376,10 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
       skip_active = false
       discard_mode = ffmpeg::VideoDiscard::Default
       jump_from_pts = None
-      // Keyframe-first preview for GOP > 2s on File sources, followed by fast native `r.seek(target_us)`
-      // (avoids RGBA conversion on discarded intermediate frames: 5-7x faster on 1080p GOP-250).
-      let src = core.with_lock(fn(c) { c.source })
-      let mut previewed = false
-      if let File(path) = src {
-        if let Ok(Some(kf_us)) = ffmpeg::keyframe_before(ffmpeg::Source::File(path), target_us) {
-          if target_us - kf_us > 2000000L {
-            if r.seek(kf_us) is Ok(()) {
-              if let Ok(Some(Next::Picture(kf))) = next_frame(r, gen) {
-                let still_same = core.with_lock(fn(c) {
-                  if c.closed || c.seek_gen != gen {
-                    if !c.closed {
-                      c.refine_aborted = c.refine_aborted + 1
-                    }
-                    kf.discard()
-                    return false
-                  }
-                  c.drop_pictures()
-                  c.queue_picture(QueuedVideo::{ ..kf, is_preview: true })
-                  c.video_need_show = true
-                  c.preview_frames_queued = c.preview_frames_queued + 1
-                  true
-                })
-                if !still_same {
-                  continue
-                }
-                previewed = true
-              }
-            }
-          }
-        }
-      }
-      let check_abort = core.with_lock(fn(c) {
-        if c.closed || c.seek_gen != gen {
-          if !c.closed && previewed {
-            c.refine_aborted = c.refine_aborted + 1
-          }
-          true
-        } else {
-          false
-        }
-      })
-      if check_abort {
-        continue
-      }
-      match r.seek(target_us) {
-        Ok(()) => {
-          // Read the first frame right away; if target_us is at/past the last frame's PTS
-          // (e.g. seek(duration_us)), fall back to the final frame before EOF so the screen updates.
-          let mut first_frame : Option[QueuedVideo] = None
-          let mut hit_eof = false
-          let mut read_err : Option[ffmpeg::FfmpegError] = None
-          let mut tail_aborted = false
-          let mut tail_frames = 0
-          match next_for_jump(core, r, gen) {
-            Ok(Some(Next::Picture(qvf))) => first_frame = Some(qvf)
-            Ok(Some(_)) => ()
-            Ok(None) => {
-              hit_eof = true
-              // Commit video_seek_gen and video_eof immediately so audio playback does not stall
-              // waiting for the final-frame lookup when seeking past the end of a shorter video track.
-              let now_eof = sink.now_us()
-              let woke_eof = core.with_lock(fn(c) {
-                if !c.closed && c.seek_gen == gen {
-                  let was_seeking = c.is_seeking()
-                  c.drop_pictures()
-                  c.video_seek_gen = gen
-                  c.video_eof = true
-                  c.video_need_show = true
-                  if was_seeking && !c.is_seeking() {
-                    if c.user_playing && !c.buffering && !c.ended {
-                      c.sync_sink_paused(sink)
-                      if !c.has_audio {
-                        c.resume_sys_clock(now_eof)
-                      }
-                    }
-                  }
-                  true
-                } else {
-                  false
-                }
-              })
-              if woke_eof {
-                let _ = bell.ring()
-              }
-              // Target is at/past the last video frame: jump directly to the last keyframe
-              // via cached keyframe or `keyframe_before` (at most 1 GOP for both File and Bytes),
-              // checking `closed || seek_gen != gen` before every frame read. Fall back to stepped
-              // backoffs only when the format has no index (`keyframe_before` returns None).
-              let kf_opt = match cached_last_kf_us {
-                Some(k) => Some(k)
-                None => {
-                  let k = keyframe_before_source(src, target_us)
-                  if k is Some(_) {
-                    cached_last_kf_us = k
-                  }
-                  k
-                }
-              }
-              if let Some(kf_us) = kf_opt {
-                if !core.with_lock(fn(c) { c.closed || c.seek_gen != gen }) && r.seek(kf_us) is Ok(()) {
-                  let tail = read_tail(core, r, gen)
-                  first_frame = tail.last
-                  tail_frames = tail.read
-                  tail_aborted = tail.aborted
-                  read_err = tail.full
-                } else if core.with_lock(fn(c) { c.closed || c.seek_gen != gen }) {
-                  tail_aborted = true
-                }
-              }
-              if !tail_aborted && first_frame is None && read_err is None {
-                let backoffs : Array[Int64] = [1000000L, 5000000L, 30000000L, target_us]
-                for bo in backoffs {
-                  if core.with_lock(fn(c) { c.closed || c.seek_gen != gen }) {
-                    tail_aborted = true
-                    break
-                  }
-                  let try_us = (target_us - bo).max(0L)
-                  if r.seek(try_us) is Ok(()) {
-                    let tail = read_tail(core, r, gen)
-                    first_frame = tail.last
-                    tail_frames = tail_frames + tail.read
-                    tail_aborted = tail.aborted
-                    read_err = tail.full
-                    if tail_aborted || first_frame is Some(_) || read_err is Some(_) {
-                      break
-                    }
-                  }
-                  if try_us == 0L {
-                    break
-                  }
-                }
-              }
-            }
-            Err(e) => read_err = Some(e)
-          }
-          if tail_aborted {
-            core.with_lock(fn(c) {
-              c.tail_seek_frames = c.tail_seek_frames + tail_frames
-            })
-            if let Some(qvf) = first_frame {
-              qvf.discard()
-            }
-            continue
-          }
-          let now = sink.now_us()
-          let woke = core.with_lock(fn(c) {
-            c.tail_seek_frames = c.tail_seek_frames + tail_frames
-            if !c.closed && c.seek_gen == gen {
-              let was_seeking = c.is_seeking()
-              c.drop_pictures()
-              c.video_seek_gen = gen
-              c.video_eof = hit_eof
-              c.video_need_show = true
-              if let Some(qvf) = first_frame {
-                if c.video_start_us is None {
-                  c.video_start_us = Some(qvf.pts_us)
-                }
-                c.queue_picture(qvf)
-                c.video_last_pts_us = qvf.pts_us
-                c.video_last_end_us = qvf.pts_us + qvf.duration_us.max(0L)
-              } else if let Some(e) = read_err {
-                c.failed = Some(read_failed(target_us, e))
-              }
-              if was_seeking && !c.is_seeking() {
-                if c.user_playing && !c.buffering && !c.ended {
-                  c.resume_sys_clock(now)
-                }
-                c.sync_sink_paused(sink)
-                return true
-              }
-            } else if let Some(qvf) = first_frame {
-              qvf.discard()
-            }
-            false
-          })
-          if woke {
-            let _ = bell.ring()
-          }
-        }
-        Err(e) => {
-          core.with_lock(fn(c) {
-            if !c.closed && c.seek_gen == gen {
-              c.failed = Some(PlayerError::Corrupt(target_us, e.message()))
-            }
-          })
-        }
+      let landed = jump(core, r, gen, target_us)
+      let now = sink.now_us()
+      if core.with_lock(fn(c) { c.land(gen, target_us, landed, now, sink) }) {
+        let _ = bell.ring()
       }
       continue
     }
@@ -1801,13 +1627,18 @@ enum Next {
   Sound(ffmpeg::AudioFrame)
 }
 
+fn Next::of(decoded : ffmpeg::Decoded, seek_gen : Int64) -> Next {
+  match decoded {
+    ffmpeg::Decoded::Surface(s) => Next::Picture(QueuedVideo::from_surface(s, seek_gen, false))
+    ffmpeg::Decoded::Frame(ffmpeg::Frame::Video(vf)) => Next::Picture(QueuedVideo::from_frame(vf, seek_gen, false))
+    ffmpeg::Decoded::Frame(ffmpeg::Frame::Audio(af)) => Next::Sound(af)
+  }
+}
+
 // The next picture or sound. A film that breaks off (`INPUT_CUT`) plays as far as it goes and ends there.
 fn next_frame(r : ffmpeg::Reader, seek_gen : Int64) -> Result[Option[Next], ffmpeg::FfmpegError] {
   match r.read_decoded() {
-    Ok(Some(ffmpeg::Decoded::Surface(s))) => Ok(Some(Next::Picture(QueuedVideo::from_surface(s, seek_gen, false))))
-    Ok(Some(ffmpeg::Decoded::Frame(ffmpeg::Frame::Video(vf)))) =>
-    Ok(Some(Next::Picture(QueuedVideo::from_frame(vf, seek_gen, false))))
-    Ok(Some(ffmpeg::Decoded::Frame(ffmpeg::Frame::Audio(af)))) => Ok(Some(Next::Sound(af)))
+    Ok(Some(decoded)) => Ok(Some(Next::of(decoded, seek_gen)))
     Ok(None) => Ok(None)
     Err(ffmpeg::FfmpegError::Other(code)) if code == ffmpeg::INPUT_CUT => Ok(None)
     Err(e) => Err(e)
@@ -1823,57 +1654,110 @@ fn is_card_full(e : ffmpeg::FfmpegError) -> Bool {
   }
 }
 
-/// `next_frame` on the way of a jump: when the card is full, the preview goes that the program has not taken yet, since the
-/// exact picture takes its place anyway.
-fn next_for_jump(core : Mutex[PlayerCore], r : ffmpeg::Reader, seek_gen : Int64) -> Result[Option[Next], ffmpeg::FfmpegError] {
-  match next_frame(r, seek_gen) {
+/// The picture that is shown at `to_us`, for the reader of a file or a film in memory: behind the end the last one, also where
+/// the film breaks off (`INPUT_CUT`). `None`: the film has none, or the jump was given up. Every picture from the keyframe on has
+/// to be decoded for that, which takes up to a second and more. So behind each of them it looks whether the program wants to be
+/// somewhere else by now, and then gives up: the last jump of many never waits for more than one picture of those before it.
+///
+/// The keyframe's own picture is there long before the exact one, and is shown where it lies far before the place: 2 s, or a
+/// quarter of one while a pointer is dragged along the film, which is when the jump before this one did not come to its end.
+fn jump(
+  core : Mutex[PlayerCore],
+  r : ffmpeg::Reader,
+  seek_gen : Int64,
+  to_us : Int64,
+) -> Result[Option[QueuedVideo], ffmpeg::FfmpegError] {
+  let far_us = if core.with_lock(fn(c) { seek_gen - c.video_seek_gen > 1L }) { 250000L } else { 2000000L }
+  let passed = fn() -> Result[Option[QueuedVideo], ffmpeg::FfmpegError] {
+    match when_card_has_room(core, fn() { r.read_passed() })? {
+      Some(decoded) => match Next::of(decoded, seek_gen) {
+        Next::Picture(q) => Ok(Some(q))
+        Next::Sound(_) => Ok(None)
+      }
+      None => Ok(None)
+    }
+  }
+  r.seek(to_us)?
+  let mut first = true
+  while core.with_lock(fn(c) { !c.closed && c.seek_gen == seek_gen }) {
+    match when_card_has_room(core, fn() { r.read_step() }) {
+      Ok(Some(ffmpeg::Step::Passed(pts_us, _))) => {
+        let shows = core.with_lock(fn(c) {
+          c.passed_frames = c.passed_frames + 1
+          first && to_us - pts_us > far_us && c.is_nearer(pts_us)
+        })
+        first = false
+        if shows {
+          if let Ok(Some(q)) = passed() {
+            core.with_lock(fn(c) { c.show_early(q) })
+          }
+        }
+      }
+      Ok(Some(ffmpeg::Step::Here(decoded))) =>
+      if let Next::Picture(q) = Next::of(decoded, seek_gen) {
+        return Ok(Some(q))
+      }
+      Ok(None) => return passed()
+      Err(ffmpeg::FfmpegError::Other(code)) if code == ffmpeg::INPUT_CUT => return passed()
+      Err(e) => return Err(e)
+    }
+  }
+  Ok(None)
+}
+
+/// The jump `seek_gen`, which went to `to_us`, came to its end. True when the player is not seeking any more with that, which
+/// others wait for.
+fn PlayerCore::land(
+  self : PlayerCore,
+  seek_gen : Int64,
+  to_us : Int64,
+  landed : Result[Option[QueuedVideo], ffmpeg::FfmpegError],
+  now_us : Int64,
+  sink : AudioSink,
+) -> Bool {
+  let picture = landed.unwrap_or(None)
+  if self.closed || self.seek_gen != seek_gen {
+    if let Some(q) = picture {
+      self.show_early(q)
+    }
+    return false
+  }
+  let was_seeking = self.is_seeking()
+  self.drop_pictures()
+  self.video_seek_gen = seek_gen
+  self.video_need_show = true
+  if let Some(q) = picture {
+    if self.video_start_us is None {
+      self.video_start_us = Some(q.pts_us)
+    }
+    self.queue_picture(q)
+    self.video_last_pts_us = q.pts_us
+    self.video_last_end_us = q.pts_us + q.duration_us.max(0L)
+  }
+  if let Err(e) = landed {
+    self.failed = Some(read_failed(to_us, e))
+  }
+  if !was_seeking || self.is_seeking() {
+    return false
+  }
+  if self.user_playing && !self.buffering && !self.ended {
+    self.resume_sys_clock(now_us)
+  }
+  self.sync_sink_paused(sink)
+  true
+}
+
+/// `read`, which gives a picture on the way of a jump. When the card is full, that one goes which the program has not taken yet,
+/// since the new one takes its place anyway.
+fn when_card_has_room[T](core : Mutex[PlayerCore], read : () -> Result[T, ffmpeg::FfmpegError]) -> Result[T, ffmpeg::FfmpegError] {
+  match read() {
     Err(e) if is_card_full(e) && core.with_lock(fn(c) {
       let one = c.surfaces_queued() > 0
       c.drop_pictures()
       one
-    }) => next_frame(r, seek_gen)
+    }) => read()
     got => got
   }
-}
-
-/// How a film ends, read for a jump to its end.
-val struct Tail {
-  /// The last picture.
-  last : Option[QueuedVideo]
-  /// How many were read.
-  read : Int
-  /// Another jump came, or the player was closed.
-  aborted : Bool
-  /// The program keeps so many pictures on the card that there is no room for a single one.
-  full : Option[ffmpeg::FfmpegError]
-}
-
-/// Reads on to the end of the film. Damage there ends it as well: the picture before that is the last one.
-fn read_tail(core : Mutex[PlayerCore], r : ffmpeg::Reader, seek_gen : Int64) -> Tail {
-  let mut last : Option[QueuedVideo] = None
-  let mut read = 0
-  while true {
-    if core.with_lock(fn(c) { c.closed || c.seek_gen != seek_gen }) {
-      return Tail::{ last: last, read: read, aborted: true, full: None }
-    }
-    match next_for_jump(core, r, seek_gen) {
-      Ok(Some(Next::Picture(qvf))) => {
-        read = read + 1
-        last = instead_of(last, qvf)
-      }
-      Ok(Some(_)) => ()
-      Err(e) if is_card_full(e) => match last {
-        // A later one waits for room, so this one was not the last.
-        Some(q) => {
-          q.discard()
-          last = None
-        }
-        None => return Tail::{ last: None, read: read, aborted: false, full: Some(e) }
-      }
-      _ => break
-    }
-  }
-  Tail::{ last: last, read: read, aborted: false, full: None }
 }
 
 /// What to do when the card is full (`is_card_full`).
@@ -1943,14 +1827,6 @@ fn make_room(core : Mutex[PlayerCore]) -> Unit {
       }
     }
   })
-}
-
-/// The later one of two pictures, of which only one is shown.
-fn instead_of(before : Option[QueuedVideo], now : QueuedVideo) -> Option[QueuedVideo] {
-  if let Some(q) = before {
-    q.discard()
-  }
-  Some(now)
 }
 
 /// Why reading ended there: damage, or a program that keeps every picture it is given.
@@ -2932,8 +2808,7 @@ fn open_dual_source(source : PlayerSource, options : PlayerOptions) -> Result[Pl
     dropped_frames: 0L,
     repeated_frames: 0L,
     preview_frames_queued: 0,
-    refine_aborted: 0,
-    tail_seek_frames: 0,
+    passed_frames: 0,
     work_us: 0L,
     video_reader: v_reader,
     audio_reader: a_reader,
@@ -3110,8 +2985,7 @@ pub fn Player::open_feed(feed : ffmpeg::Feed, options : PlayerOptions = player_o
     dropped_frames: 0L,
     repeated_frames: 0L,
     preview_frames_queued: 0,
-    refine_aborted: 0,
-    tail_seek_frames: 0,
+    passed_frames: 0,
     work_us: 0L,
     video_reader: Some(r),
     audio_reader: None,
@@ -3212,8 +3086,7 @@ pub fn Player::open_stream(
     dropped_frames: 0L,
     repeated_frames: 0L,
     preview_frames_queued: 0,
-    refine_aborted: 0,
-    tail_seek_frames: 0,
+    passed_frames: 0,
     work_us: 0L,
     video_reader: None,
     audio_reader: None,
@@ -3303,9 +3176,11 @@ pub fn Player::pause(self : Player) -> Result[Unit, PlayerError] {
   res
 }
 
-/// Seek to `pos_us` microseconds (clamped to `[0, duration_us]`). Rapid seeks coalesce so only
-/// the latest target is decoded. Seeking away from a `Corrupt` error clears the failure so
-/// playback can continue at the new position.
+/// Seek to `pos_us` microseconds (clamped to `[0, duration_us]`). Seeks that come faster than their pictures do not pile up: the
+/// latest is done next, so call this for every step of a pointer that drags along the film. Until the exact picture is there,
+/// a file or a film in memory may give others, each nearer to `pos_us` than the one before: those of the seeks before this
+/// one, and that of the keyframe where it lies far back. To the place that a seek goes to already, another one changes
+/// nothing. Seeking away from a `Corrupt` error clears the failure so playback can continue at the new position.
 pub fn Player::seek(self : Player, pos_us : Int64) -> Result[Unit, PlayerError] {
   let now = self.sink.now_us()
   let sink = self.sink
@@ -3318,8 +3193,18 @@ pub fn Player::seek(self : Player, pos_us : Int64) -> Result[Unit, PlayerError] 
       Some(dur) if dur >= 0L => clamped0.min(dur)
       _ => clamped0
     }
+    if c.failed is None && c.is_seeking() && c.pending_seek_us == Some(target) {
+      return Ok(())
+    }
     if c.failed is Some(PlayerError::Corrupt(_, _)) {
       c.failed = None
+    }
+    // What the last seek brought and nobody has taken yet may be nearer to this place as well. The first picture of the film is
+    // not kept: a player that is opened to go on in the middle would show it for a moment.
+    let brought = if c.is_local_source() && c.seek_gen > 0L && c.video_need_show && !c.video_q.is_empty() {
+      Some(c.take_picture())
+    } else {
+      None
     }
     c.seek_gen = c.seek_gen + 1L
     c.pending_seek_us = Some(target)
@@ -3337,6 +3222,9 @@ pub fn Player::seek(self : Player, pos_us : Int64) -> Result[Unit, PlayerError] 
     c.sys_base_mono_us = now
     c.last_position_us = target
     c.sys_running = false
+    if let Some(q) = brought {
+      c.show_early(q)
+    }
     c.sync_sink_paused(sink)
     Ok(())
   })

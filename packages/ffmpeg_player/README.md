@@ -163,7 +163,7 @@ Call `picture_imm` each time the window draws, and hand `f.rgba` (`ImmBytes`, ze
 
 - **What comes late is left out.** When video decoding or colour conversion is slower than real-time (or the window stopped calling `picture` while hidden), overdue frames are skipped before colour conversion, non-reference frames are discarded when lagging past 300 ms, and seekable inputs (`File` / `Bytes`) jump forward to the latest due keyframe when lagging past 600 ms (never jumping into the future, keeping audio uninterrupted and lag bounded to roughly one GOP; `Feed` uses non-reference discard and pre-conversion skip). Skipped frames are counted in `dropped_frames`, and the final video frame before EOF is always preserved.
 - **When data runs short**, `status` is `Buffering` and resumes once 150 ms are buffered (`buffer_high_ms`). When audio is present, `Buffering` is driven by the audio buffer alone so slow video never stalls sound; streaming video-only (`Feed` / `Stream`) still enters `Buffering` on video underrun.
-- **Jumps**: of many in a row only the last is carried out. Where the pictures that can be decoded alone lie more than 2 seconds apart, a file shows the one before the target at once, and the exact one as soon as it is decoded.
+- **Jumps**: of many in a row only the last is carried out, so a slider can call `seek` at each step. The exact picture comes last. Until it is decoded a file or a film in memory may give others, each nearer to the target than the one shown: the picture of an earlier jump, and the last one before the target that can be decoded alone. That one comes when it lies more than 2 seconds back, and while a slider is dragged from a quarter of a second on.
 - **At the end** `status` is `Ended` and the last picture stays. `play` then starts anew.
 - **Without a sound card**, or when it is pulled out, the film goes on in silence at the same speed, and `no_audio_device` is true.
 - **A damaged film** ends in `Failed`; `error` says at which time. `seek` goes on behind it.
@@ -223,6 +223,13 @@ A file and a film in memory are read by two threads, one for the pictures and on
 | Windows, x86-64 | | Everything |
 
 The tests keep sound and pictures within 40 ms of each other for ten minutes of film, in time that is only counted. They cover jumps, changes of speed, gaps in the sound, sound that begins late or ends early, HLS and damaged films. Not tried: hours of playing, and a stream from a real server.
+
+## Changed behaviour
+
+What a program written for an older version may notice, and what to do about it.
+
+| Version | Before | Now | What to change |
+| --- | --- | --- | --- |
 
 ## Licence
 

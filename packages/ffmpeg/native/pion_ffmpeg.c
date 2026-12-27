@@ -321,6 +321,8 @@ typedef struct why {
 
 static _Thread_local why_t t_why;
 
+static void forget_bsf(int32_t code); // pion_ffmpeg_bsf.h
+
 static void why_begin(void) {
     t_why.code = t_why.own = t_why.whole = 0;
     t_why.text[0] = 0;
@@ -332,6 +334,7 @@ static int why_end(int rc, int32_t code) {
     t_why.listens = 0;
     if (!t_why.own) {
         t_why.code = rc < 0 && t_why.text[0] != 0 ? code : 0;
+        forget_bsf(t_why.code);
     }
     return rc;
 }
@@ -352,12 +355,14 @@ static int32_t why_says(int32_t code, const char *format, ...) {
     va_end(args);
     t_why.code = code;
     t_why.own = 1;
+    forget_bsf(code);
     return code;
 }
 
 // The same reason for the status that the bridge gives in place of FFmpeg's.
 static int32_t why_is(int32_t code) {
     t_why.code = t_why.text[0] != 0 ? code : 0;
+    forget_bsf(t_why.code);
     return code;
 }
 
@@ -658,7 +663,7 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
     case PION_FFMPEG_E_NET_CANCELLED: own = "opening was cancelled"; break;
     default: break;
     }
-    if (bsf_why(code, buf, (size_t)cap) || why(code, own, buf, (size_t)cap)) {
+    if (why(code, own, buf, (size_t)cap) || bsf_why(code, buf, (size_t)cap)) {
         return;
     }
 #if !defined(__EMSCRIPTEN__)

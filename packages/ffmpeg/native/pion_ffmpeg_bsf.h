@@ -48,12 +48,22 @@ typedef struct bsf_why {
 } bsf_why_t;
 static _Thread_local bsf_why_t t_bsf;
 
+// A newer error of the same code is told in its own words. The words of any other stay, as `message()` promises.
+static void forget_bsf(int32_t code) {
+    if (t_bsf.code == code) {
+        t_bsf.code = 0;
+    }
+}
+
 static int32_t bsf_says(int32_t code, const char *format, ...) {
     va_list args;
     va_start(args, format);
     vsnprintf(t_bsf.text, sizeof(t_bsf.text), format, args);
     va_end(args);
     t_bsf.code = code;
+    if (t_why.code == code) {
+        t_why.code = 0;
+    }
     return code;
 }
 

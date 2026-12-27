@@ -172,13 +172,77 @@ static void test_why(void) {
     make(other, NAMES("mp4\0\0mpeg4\0\0g=12\n\0" AAC), 0);
     uint8_t *data = slurp(other, &len);
     put_file(other, data, len / 2); // its index was at the end
+    int64_t bad = open_path(path, "|0|v|mjpeg"), of[9]; // one of the same code that is remembered longer
+    uint8_t *none = NULL;
+    WHY_HAS(bad > 0 ? pion_ffmpeg_reader_next(bad, &none, of) : bad, AVERROR_INVALIDDATA, "decoder 'mjpeg' failed");
+    if (bad > 0) {
+        EQ(pion_ffmpeg_reader_close(bad), 0);
+    }
     WHY_HAS(reader(other, 1, 1), AVERROR_INVALIDDATA, "moov atom not found");
-    int64_t r = reader(path, 1, 1); // that is forgotten by then
+    int64_t r = reader(path, 1, 1); // both are forgotten by then
     CHECK(r > 0);
     EQ(pion_ffmpeg_reader_close(r), 0);
     pion_ffmpeg_strerror(AVERROR_INVALIDDATA, said, sizeof(said));
-    CHECK(strstr(said, "moov") == NULL);
+    CHECK(strstr(said, "moov") == NULL && strstr(said, "mjpeg") == NULL);
     free(data);
+    // A `bsf_says` message (e.g. display matrix BAD_ARG) must not shadow a newer `why_says` of the same code, and vice versa.
+#if defined(PION_FFMPEG_TESTING)
+    {
+        extern void pion_ffmpeg_test_kf_ignore(int on);
+        pion_ffmpeg_test_kf_ignore(1);
+        void *xw = pion_ffmpeg_extras_new();
+        CHECK(xw != NULL);
+        EQ(pion_ffmpeg_extras_keyframes(xw, PION_FFMPEG_KF_EVERY, 1000000, NULL, 0), 0);
+        const char wnames[] = "mp4\0\0mpeg4\0\0g=250\nsc_threshold=1000000000\n";
+        int64_t wcfg[PION_FFMPEG_WCFG_CELLS] = {1, 128, 96, 25, 1, 0, 1, 0, 0, 0};
+        static const int64_t wcells[PION_FFMPEG_MCFG_CELLS];
+        int64_t wh = pion_ffmpeg_writer_open_with(xw, other, (int64_t)strlen(other), NULL, 0, 0, 0, wnames, (int64_t)sizeof(wnames),
+                                                  wcfg, NULL, 0, wcells, NULL, 0);
+        CHECK(wh > 0);
+        // 1) `bsf_says(BAD_ARG)` then `why_says(BAD_ARG)` must return the newer `why_says` message.
+        void *x = pion_ffmpeg_extras_new();
+        CHECK(x != NULL);
+        EQ(pion_ffmpeg_extras_display(x, 45, -1), PION_FFMPEG_E_BAD_ARG);
+        pion_ffmpeg_extras_free(x);
+        uint8_t *rgba = calloc(128u * 96u * 4u, 1);
+        CHECK(rgba != NULL);
+        int32_t wr = 0;
+        for (int i = 0; i < 75 && wr >= 0; i++) {
+            wr = pion_ffmpeg_writer_video(wh, rgba, 128 * 96 * 4, -1);
+        }
+        if (wr >= 0) {
+            wr = pion_ffmpeg_writer_finish(wh);
+        }
+        pion_ffmpeg_test_kf_ignore(0);
+        EQ(wr, PION_FFMPEG_E_BAD_ARG);
+        pion_ffmpeg_strerror(wr, said, sizeof(said));
+        CHECK(strstr(said, "mpeg4") != NULL && strstr(said, "1.000s") != NULL);
+        // 2) `why_says(BAD_ARG)` then `bsf_says(BAD_ARG)` must return the newer `bsf_says` message.
+        x = pion_ffmpeg_extras_new();
+        CHECK(x != NULL);
+        EQ(pion_ffmpeg_extras_display(x, 45, -1), PION_FFMPEG_E_BAD_ARG);
+        pion_ffmpeg_extras_free(x);
+        pion_ffmpeg_strerror(PION_FFMPEG_E_BAD_ARG, said, sizeof(said));
+        CHECK(strstr(said, "rotation") != NULL && strstr(said, "45") != NULL);
+        // 3) The next call forgets the newer one, and the older one must not come back for it.
+        xw = pion_ffmpeg_extras_new();
+        CHECK(xw != NULL);
+        EQ(pion_ffmpeg_extras_keyframes(xw, PION_FFMPEG_KF_SOURCE, 0, NULL, 0), 0);
+        WHY_HAS(pion_ffmpeg_writer_open_with(xw, other, (int64_t)strlen(other), NULL, 0, 0, 0, wnames, (int64_t)sizeof(wnames), wcfg, NULL,
+                                             0, wcells, NULL, 0),
+                PION_FFMPEG_E_BAD_ARG, "Keyframes::Source");
+        EQ(pion_ffmpeg_writer_finish(wh), PION_FFMPEG_E_STATE);
+        pion_ffmpeg_strerror(PION_FFMPEG_E_BAD_ARG, said, sizeof(said));
+        CHECK(strstr(said, "Keyframes") == NULL && strstr(said, "rotation") == NULL);
+        EQ(pion_ffmpeg_writer_close(wh), 0);
+        free(rgba);
+        unlink(other);
+    }
+#endif
+    // One of another code leaves the words of an older `bsf_says` alone: `message()` promises those until a newer such error.
+    EQ(only_filters("v", "nope"), PION_FFMPEG_E_BSF_REFUSED);
+    WHY_HAS(graph1("crop=6400:10"), AVERROR(EINVAL), "crop: ");
+    WHY_HAS(PION_FFMPEG_E_BSF_REFUSED, PION_FFMPEG_E_BSF_REFUSED, "'nope'");
     // The transcoder builds its graphs in another thread.
     int64_t h = pion_ffmpeg_transcode_open(1), info[4];
     tc_out_t o = {.path = other, .video = "mpeg4", .maps = {"0:v"}, .vf = "crop=6400:10"};

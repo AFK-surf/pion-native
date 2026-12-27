@@ -1268,6 +1268,28 @@ test('joined H.264 files via engine.join smart-cut non-keyframe boundaries and f
   assert.equal(d2Err.toString(), '');
 });
 
+test('just before the first copied key picture, the shorter piece of a cut picture stays out', async () => {
+  const name = 'closed264-silent.mp4';
+  const grey = async (path) => {
+    const { stdout } = await ffmpeg('-i', path, '-fps_mode', 'passthrough', '-pix_fmt', 'gray', '-f', 'rawvideo', '-');
+    return (i) => stdout.subarray(i * 64 * 64, (i + 1) * 64 * 64);
+  };
+  const original = await grey(at(name));
+  // Picture 11 lasts from 440 to 480 ms. Key picture 12 begins the unmodified part of the copy.
+  for (const decode of ['browser', 'ffmpeg']) {
+    for (const [startUs, expected] of [[466_000, 12], [454_000, 11]]) {
+      const out = await exported(name, edit([[startUs, 1_440_000]]), {}, { decode });
+      assert.deepEqual([out.copied, out.plan.copy.encodedUs], [true, 480_000 - startUs]);
+      const frame = await grey(out.path);
+      const first = frame(0);
+      const distance = (ref) => first.reduce((sum, v, i) => sum + Math.abs(v - ref[i]), 0);
+      assert.ok(distance(original(expected)) < distance(original(expected === 11 ? 12 : 11)), `${decode}, cut at ${startUs}`);
+      for (let i = 12; i < 36; i++) assert.deepEqual(frame(i - 11), original(i));
+      assert.equal(frame(25).length, 0);
+    }
+  }
+});
+
 test('non-keyframe smart-cut at sub-frame timestamps produces strictly monotonic frame ticks with zero flash frames', async () => {
   // Cuts landing 14 ms after a frame (tail) and 1 ms before the next frame (head) must never emit two frames on the
   // same 1/r_frame_rate tick (which causes `ffmpeg -xerror -f null -` non-monotonic DTS errors).

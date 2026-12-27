@@ -4,7 +4,7 @@
 import { COPY, CUT_SHORT, FfmpegError, FRAME_COUNT, NO_MEMORY, NO_PICTURE, NO_SOUND, STEP } from './ffmpeg.js';
 import { bridgeRangeMatches, browserError, colorSpaceOf, isMadeRgb, normalizeBridgeChunk, RGB, videoSpsInfo, Decoder, decoderFor, encoderFor, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder, simplerEncoder } from './codecs.js';
 import { STALL_QUEUE, STALL_TICK_MS, StallWatch } from './stall.js';
-import { AUDIO_BIT_RATE, audioFilters, framesUntil, jobCovers, jobParts, jobViews, layered, lengthUs, mpeg4Rate, OTHER_PRIMARIES, outputRate, overlayLayout, SOUND_RATE, surfaceReadSize, videoBitRate, videoFilters } from './edit.js';
+import { AUDIO_BIT_RATE, audioFilters, CUT_NEAR_US, cutWindow, framesUntil, jobCovers, jobParts, jobViews, layered, lengthUs, mpeg4Rate, OTHER_PRIMARIES, outputRate, overlayLayout, SOUND_RATE, surfaceReadSize, videoBitRate, videoFilters } from './edit.js';
 import { AHEAD_US, ENOUGH } from './pace.js';
 import { framesOf } from './timeline.js';
 import { mixFor, openDenoisedSound, pullOwnSound } from './mix.js';
@@ -1029,8 +1029,6 @@ export class Pump {
   }
 }
 
-const BRIDGE_CUT_NEAR_US = 1000;
-
 /** Whether an Annex B H.264 or HEVC access unit carries inline parameter sets and a keyframe slice. */
 function annexbHasKeyHeaders(codec, bytes) {
   let vps = codec !== 'hevc', sps = false, pps = false, irap = false;
@@ -1164,13 +1162,16 @@ class BridgeCoder {
     this.encDesc = null;
   }
 
-  async prepare({ inputKey, blob, info, stream, decoderCfg, startUs, endUs, outStartUs, isHeadBridge, hasCopy, isLastRun = true, label = 'bridge', signal, aborted, onProgress = null }) {
+  async prepare({ inputKey, blob, info, stream, decoderCfg, startUs, endUs, outStartUs, isHeadBridge, hasCopy, runEndUs, isLastRun = true, label = 'bridge', signal, aborted, onProgress = null }) {
     const codec = stream.codec;
     const rate = outputRate(stream);
     const frameTick = (us) => Math.round((us * rate.fpsNum) / (1e6 * rate.fpsDen));
     const halfFrameUs = Math.floor((0.5e6 * rate.fpsDen) / rate.fpsNum);
     const bridgeLenUs = endUs - startUs;
-    if (bridgeLenUs <= 0 || (hasCopy && bridgeLenUs <= BRIDGE_CUT_NEAR_US)) return [];
+    if (bridgeLenUs <= 0 || (hasCopy && bridgeLenUs <= CUT_NEAR_US)) return [];
+    // When the first copied picture is also the first one the edit shows, use it for the
+    // short gap before its own packet. Leave that packet and its time alone.
+    const readKey = isHeadBridge && hasCopy && startUs > 0 && bridgeLenUs < cutWindow(stream, runEndUs - startUs);
     const outStartRounded = Math.round(outStartUs);
     const outEndRounded = Math.round(outStartUs + bridgeLenUs);
     const readEndUs = Math.min(info.durationUs, endUs + 500_000);
@@ -1245,12 +1246,18 @@ class BridgeCoder {
       const handleDecoded = (f) => {
         if (failure || signal?.aborted) return f.close();
         const t = f.timestamp;
-        if (t >= endUs - BRIDGE_CUT_NEAR_US) {
-          f.close();
+        if (t >= endUs - CUT_NEAR_US) {
+          // If another picture began in the gap, it has already taken the place of beforeFrame.
+          if (readKey && t === endUs && beforeFrame !== null && bridgeLenUs < startUs - beforeFrame.timestamp) {
+            beforeFrame.close();
+            beforeFrame = f;
+          } else {
+            f.close();
+          }
           bell.ring();
           return;
         }
-        if (t < startUs - BRIDGE_CUT_NEAR_US) {
+        if (t < startUs - CUT_NEAR_US) {
           if (isHeadBridge) {
             beforeFrame?.close();
             beforeFrame = f;
@@ -1270,7 +1277,7 @@ class BridgeCoder {
           if (beforeFrame !== null) {
             // Keep the frame active at startUs iff it spans at least half a frame AND lands on a strictly earlier
             // CFR tick than the first in-range frame, preventing both <0.5f flash slivers and same-tick collisions.
-            if (t > startUs + BRIDGE_CUT_NEAR_US && rawOutPts - outStartRounded >= halfFrameUs && frameTick(rawOutPts) > frameTick(outStartRounded)) {
+            if (t > startUs + CUT_NEAR_US && rawOutPts - outStartRounded >= halfFrameUs && frameTick(rawOutPts) > frameTick(outStartRounded)) {
               emitFrame(beforeFrame, outStartRounded, rawOutPts - outStartRounded);
             }
             beforeFrame.close();
@@ -1368,6 +1375,8 @@ class BridgeCoder {
         if (useFfmpegDecode) {
           const reader = this.ensureReader(inputKey, blob);
           reader.seekVideo(startUs);
+          // readVideo stops just before a clean key picture at or within CUT_NEAR_US of the cut.
+          const stopUs = readKey ? endUs + CUT_NEAR_US + 1 : endUs;
           const defaultDur = Math.max(1, Math.round((1e6 * rate.fpsDen) / rate.fpsNum));
           let preBytes = null;
           let preMeta = null;
@@ -1388,13 +1397,13 @@ class BridgeCoder {
               check();
               await bell.wait();
             }
-            const raw = reader.readVideo(endUs, readEndUs);
+            const raw = reader.readVideo(stopUs, readEndUs);
             if (raw === null) break;
-            if (raw.ptsUs >= endUs - BRIDGE_CUT_NEAR_US) {
+            if (raw.ptsUs >= endUs - CUT_NEAR_US && !(readKey && raw.ptsUs === endUs)) {
               await breathe();
               continue;
             }
-            if (raw.ptsUs < startUs - BRIDGE_CUT_NEAR_US) {
+            if (raw.ptsUs < startUs - CUT_NEAR_US) {
               if (preFirstPts === null) preFirstPts = raw.ptsUs;
               const preSpan = startUs - preFirstPts;
               if (onProgress !== null && preSpan > 0) {
@@ -1428,6 +1437,7 @@ class BridgeCoder {
               colorSpace: frameColorSpace,
             });
             handleDecoded(vf);
+            if (raw.ptsUs === endUs) break;
             await breathe();
           }
           flushPre();
@@ -1443,7 +1453,10 @@ class BridgeCoder {
             if (step === STEP.PACKET) {
               const pkt = demux.packet();
               // A clean IDR at or past endUs is a strict decode/display barrier: nothing after it can precede endUs.
-              if (pkt.clean && pkt.ptsUs >= endUs - BRIDGE_CUT_NEAR_US) break;
+              if (pkt.clean && pkt.ptsUs >= endUs - CUT_NEAR_US) {
+                if (readKey && pkt.ptsUs === endUs) dec.decode(pkt);
+                break;
+              }
               dec.decode(pkt);
             }
           }
@@ -1772,7 +1785,7 @@ export async function copyPictures(ff, {
     const promise = coder.prepare({
       inputKey, blob: src.blob, info: src.info, stream: srcStream, decoderCfg,
       startUs: item.bridge.startUs, endUs: item.bridge.endUs, outStartUs: item.bridge.outStartUs,
-      isHeadBridge: item.kind === 'head', hasCopy: item.run.copyEndUs > item.run.copyStartUs,
+      runEndUs: item.run.endUs, isHeadBridge: item.kind === 'head', hasCopy: item.run.copyEndUs > item.run.copyStartUs,
       isLastRun: item.runIdx === smartRuns.length - 1, label,
       signal: bridgeAbort.signal, aborted: bridgeAborted,
       onProgress: (doneUs) => {

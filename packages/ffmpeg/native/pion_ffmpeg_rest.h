@@ -1,9 +1,5 @@
 // The first packet of sound from a recording. Part of pion_ffmpeg.c, shared with the frame reader.
 
-static int program_stream(const reader_t *r) {
-    return r->fmt->iformat != NULL && r->fmt->iformat->name != NULL && !strcmp(r->fmt->iformat->name, "mpeg");
-}
-
 // A seek in these files can land in a frame of sound. Only for MP2 and AC-3 do we check the size of a frame:
 // a bad packet of some other codec can be the whole of what is left even if its duration says otherwise.
 static int may_split_sound(const reader_t *r, enum AVCodecID id) {

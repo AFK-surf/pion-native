@@ -105,6 +105,14 @@ int32_t pion_aio_test_late_sleeps(void) { return t_late_sleeps; }
 #else
 int32_t pion_aio_test_late_sleeps(void) { return 0; }
 #endif
+#ifdef __linux__
+static _Atomic int32_t g_deaf; /* see `is_deaf` */
+void pion_aio_test_deaf(int32_t yes) { atomic_store(&g_deaf, yes); }
+#define AS_DEAF() atomic_load(&g_deaf)
+#endif
+#endif
+#ifndef AS_DEAF
+#define AS_DEAF() 0
 #endif
 
 /* So many locks are shared by the lines of all connections (`pion_aio_send.h`), and as many by all that tasks wait for
@@ -130,9 +138,6 @@ enum { K_IO = 1, K_TASK, K_LISTENER, K_CONN, K_FILE, K_BATCH, K_UDP };
 #define GEN_AT (SLOT_BITS + 1)
 #define CHUNK 65536 /* tables with a place for each slot grow by so many */
 #define CHUNKS (SLOTS / CHUNK)
-#if defined(__APPLE__) || defined(_WIN32)
-#define HAS_BELLS
-#endif
 #if defined(_WIN32) && defined(FIBERS)
 #define SLOT_SIZE 128 /* the second line is for tasks that wait there */
 #else
@@ -153,11 +158,10 @@ typedef struct {
   void *p; /* an io, task, batch or fake object */
   struct sending *first;     /* of a connection: those that wait to send, see `pion_aio_send.h` */
   _Atomic int32_t line;      /* and whether one does */
-#ifdef HAS_BELLS
   /* Rings when it closes, for those that the system does not wake then. macOS: of a listener or a socket for datagrams, since
-   * `shutdown` wakes nobody who waits there. Windows: of a connection, see `room_bell`. */
+   * `shutdown` wakes nobody who waits there. Linux: of a listener, where that is so too (`is_deaf`). Windows: of a connection,
+   * see `room_bell`. */
   _Atomic int32_t bell;
-#endif
 #if defined(_WIN32) && defined(FIBERS)
   _Alignas(64) mu mu;  /* of the next. A leaf */
   struct asked *asks;  /* what tasks have asked about this socket, for its close: see `asks_end` */
@@ -261,9 +265,7 @@ static int64_t slot_new(int32_t kind, int64_t owner, int fd, void *p, unsigned p
 #endif
     if (is_thing(kind)) atomic_fetch_add(&io->has, 1);
     atomic_store_explicit(&s->whole, 0, memory_order_relaxed);
-#ifdef HAS_BELLS
     atomic_store(&s->bell, -1);
-#endif
     atomic_store(&s->kind, kind);
     h = slot_publish(s, owner, pins);
   }
@@ -770,6 +772,7 @@ static int take_client(int listener) {
   return fd;
 }
 static int settle(int fd) { (void)fd; return 0; }
+static int is_deaf(void) { return 1; }
 #else
 #define SEND_FLAGS (MSG_DONTWAIT | MSG_NOSIGNAL)
 static int tcp_socket(int family) {
@@ -785,6 +788,21 @@ static int take_client(int listener) {
 }
 /* Connected, or opened: from here on it blocks. io_uring would take the other as an answer EAGAIN. */
 static int settle(int fd) { return fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK) ? -errno : 0; }
+/* Whether `shutdown` wakes nobody who waits at a listener. Linux wakes them, but gVisor, where many containers run, does not: whoever
+ * looks behind it finds nothing there either, so one thread can tell. Asked once, of a listener of its own. Without an answer a
+ * bell does no harm. */
+static int is_deaf(void) {
+  static _Atomic int32_t known; /* 1: it does, 2: it does not */
+  int32_t k = AS_DEAF() ? 2 : atomic_load_explicit(&known, memory_order_relaxed);
+  if (k) return k == 2;
+  struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  struct pollfd p = {.fd = tcp_socket(AF_INET), .events = POLLIN};
+  if (p.fd < 0) return 1;
+  if (!bind(p.fd, (struct sockaddr *)&a, sizeof a) && !listen(p.fd, 1) && !shutdown(p.fd, SHUT_RDWR))
+    atomic_store_explicit(&known, k = poll(&p, 1, 0) == 1 ? 1 : 2, memory_order_relaxed);
+  close(p.fd);
+  return k != 1;
+}
 #endif
 /* `poll` with a deadline. In a program that `launchd` started, as a service is, macOS lets whoever sleeps go on late, to save
  * power: a sleep of 20 ms may end some 150 ms late, and it changes nothing when the thread says that it is urgent. It is so for
@@ -819,9 +837,7 @@ static int32_t wait_fd(int fd, short events, slot *s, io_t *io, task *t, int64_t
   if (t_sched && deadline) return fiber_wait_fd(fd, events, s, io, t, deadline);
 #endif
   struct pollfd p[3] = {{.fd = fd, .events = events}, {.fd = -1, .events = POLLIN}, {.fd = -1, .events = POLLIN}};
-#ifdef __APPLE__
   if (s) p[2].fd = atomic_load(&s->bell);
-#endif
   if (t && (p[1].fd = wake_fd_of(t)) < 0) return p[1].fd;
   for (;;) {
     if (take_cancel(t)) return CANCELED;
@@ -1818,7 +1834,10 @@ static int32_t set_task(batch *b, int fd) {
 }
 static int32_t set_connect(batch *b, int fd, int32_t i) { return set_add(b, fd, EPOLLOUT | EPOLLONESHOT, EV_CONNECT | (uint64_t)i); }
 static int32_t set_socket(batch *b, slot *s, int64_t h) {
-  return set_add(b, s->fd, EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, (uint64_t)h);
+  int bell = atomic_load(&s->bell);
+  int32_t e = set_add(b, s->fd, EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, (uint64_t)h);
+  if (!e && bell >= 0 && (e = set_add(b, bell, EPOLLIN | EPOLLET, (uint64_t)h))) epoll_ctl(b->ep, EPOLL_CTL_DEL, s->fd, NULL);
+  return e;
 }
 #endif
 
@@ -2703,9 +2722,7 @@ static void destroy(slot *s) {
 #else
       close(s->fd);
 #endif
-#ifdef HAS_BELLS
       wake_free(atomic_load(&s->bell));
-#endif
   }
 }
 
@@ -2925,10 +2942,8 @@ static void close_handle(int64_t h) {
   int32_t k = atomic_load(&s->kind);
   if (k == K_CONN) tell_parked(s);
 #ifndef _WIN32
-  if ((k == K_CONN || k == K_LISTENER || k == K_UDP) && s->fd >= 0 && (atomic_load(&s->state) & PINS) > 1) shutdown(s->fd, SHUT_RDWR);
-#ifdef __APPLE__
+  if ((k == K_CONN || (k == K_LISTENER && !AS_DEAF()) || k == K_UDP) && s->fd >= 0 && (atomic_load(&s->state) & PINS) > 1) shutdown(s->fd, SHUT_RDWR);
   if (k == K_LISTENER || k == K_UDP) poke(atomic_load(&s->bell)); /* it stays rung */
-#endif
 #else
   /* Who starts something after this sees the close itself. */
   if ((k == K_CONN || k == K_LISTENER || k == K_UDP) && s->fd >= 0 && (atomic_load(&s->state) & PINS) > 1) {
@@ -3593,6 +3608,9 @@ int64_t pion_aio_listen(int64_t io, const void *host, int32_t len, int32_t port)
   if (e) return e;
   slot *si = pin(io, K_IO);
   int six = 0, fd = si ? -EHOSTUNREACH : CLOSED;
+#ifndef _WIN32
+  int deaf = is_deaf(); /* that takes a descriptor for a moment, so not behind the one that may be the last */
+#endif
   /* A name may have an address of a kind that this system does not use, before one that works. */
   for (const struct addrinfo *x = a; si && x && fd < 0; x = x->ai_next) {
     int32_t was = fd;
@@ -3607,9 +3625,11 @@ int64_t pion_aio_listen(int64_t io, const void *host, int32_t len, int32_t port)
   if (h < 0) { sock_close(fd); return h; }
   slot *s = slot_at(h);
   s->six = (uint8_t)six;
-#ifdef __APPLE__
-  atomic_store(&s->bell, e = wake_new()); /* nobody knows the handle yet but `shutdown`, and that ends it as well */
-  if (e < 0) close_handle(h);
+#ifndef _WIN32
+  if (deaf) {
+    atomic_store(&s->bell, e = wake_new()); /* nobody knows the handle yet but `shutdown`, and that ends it as well */
+    if (e < 0) close_handle(h);
+  }
 #endif
   unpin(s);
   return e < 0 ? e : h;

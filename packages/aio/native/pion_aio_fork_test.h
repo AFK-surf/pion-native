@@ -307,6 +307,21 @@ static void test_fork_batch(void) {
   waits_end();
 }
 
+#ifdef __linux__
+/* The bell of a listener (`is_deaf`) is the parent's: the child would ring it with its own `close`, and it stays rung. */
+static int g_had;
+static void has_no_bell(void) { IS(count_fds(), g_had - 1); }
+static void test_fork_bell(void) {
+  pion_aio_test_deaf(1);
+  int64_t io = pion_aio_open(PION_AIO_EPOLL, 1);
+  CHECK(pion_aio_listen(io, "127.0.0.1", 9, 0) > 0);
+  g_had = count_fds();
+  child_does(forks(), has_no_bell);
+  IS(pion_aio_shutdown(io), 0);
+  pion_aio_test_deaf(0);
+}
+#endif
+
 /* ---- At any time ---- */
 #if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) /* not every version of these lets go of its own locks */
 static struct { int64_t io; _Atomic int32_t over; } g_any;
@@ -333,6 +348,9 @@ static void test_fork_any_time(void) {
 #endif
 static void test_forks(void) {
   RUN(test_fork_locks());
+#ifdef __linux__
+  RUN(test_fork_bell());
+#endif
 #if !defined(__SANITIZE_THREAD__)
   RUN(test_fork_mutex());
   RUN(test_fork_unlisted());

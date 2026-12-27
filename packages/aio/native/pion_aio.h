@@ -129,6 +129,8 @@ int32_t pion_aio_is_open(int64_t handle);
  * receive is (before Linux 5.19); 4: such a receive is (before 6.0); 5: nothing is, but a batch works as on a kernel
  * that reads far ahead (before 6.14). */
 void pion_aio_test_refuse_uring(int32_t stage);
+/* Whether the end of a listener wakes nobody who waits there, as in gVisor. */
+void pion_aio_test_deaf(int32_t yes);
 /* The next completion of an operation of a batch says `res`, whatever the kernel said. */
 void pion_aio_test_uring_answer(int32_t res);
 /* `wait` finds the ring failed, once: the kernel itself is fine again at once. */

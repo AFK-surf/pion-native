@@ -421,7 +421,7 @@ change or go. What to know before you try it:
   after it is closed, with no program charged for it: one thread that opened a group after the other without a pause took 0.8 to
   5 GB of the machine's memory within two seconds. Up to 0.9.1 a task that waited for a `Channel` with `recv_timeout` could run twice,
   and the program's memory was damaged, when another thread sent to it just as some 255 operations of its thread had not gone to the system yet.
-- **By default `Fibers` uses the cores available to the process** (`cores=0`). On Linux it takes account of CPU affinity and the container's CPU quota, rounded up. On macOS it uses the machine's logical cores, on Windows those that the program may run on (after 0.14.0; before, one thread for each group). Threads start as needed and stay until `shutdown`. Use `cores=4` to allow up to four or `cores=1` to keep the tasks on the thread that opened the group, as in the example above (on Linux, where `Auto` took `Fibers`, on [one beside it](#a-task-that-keeps-its-thread)). One core can be faster for [small tasks](#more-than-one-core) that do little work between waits.
+- **By default `Fibers` uses the cores available to the process** (`cores=0`). On Linux it takes account of CPU affinity and the container's CPU quota, rounded up. On macOS it uses the machine's logical cores, on Windows those that the program may run on (after 0.14.0; before, one thread for each group). Threads start as needed and stay until `shutdown`. Use `cores=4` to allow up to four or `cores=1` to keep the tasks on the thread that opened the group, as in the example above (on Linux and macOS, where `Auto` took `Fibers`, on [one beside it](#a-task-that-keeps-its-thread)). One core can be faster for [small tasks](#more-than-one-core) that do little work between waits.
 - **On one core, tasks go on in groups when very many are busy** (since 0.13.0). Once 700 others have a turn before a task has its next one,
   most of what it needs is no longer in the processor's cache. So 64 of them go on again and again for 1 to 4 ms, then the next ones. Where the next turn comes
   sooner, all take turns in order. With 1000 to 5000 busy connections groups give 17 to 42% more answers a second, and [some come later](#many-busy-connections-on-one-core).
@@ -437,7 +437,7 @@ change or go. What to know before you try it:
   thread between two calls, as OpenGL does, puts both, with the wait in between, into `aio::on_one_thread`.
 - **Whoever does not wait holds up the others on its thread**: a long computation (`io.check()` in it lets them go on), and a C library
   that sleeps, SQLite for instance. Put that into `io.blocking`, which gives it a thread meanwhile. When one task has kept its thread for 5 seconds, a line on stderr says so.
-  On Linux (with epoll, or io_uring on Linux 6.1 and later) [another thread goes on with them](#a-task-that-keeps-its-thread) after some 40 ms (after 0.14.0).
+  On Linux (with epoll, or io_uring on Linux 6.1 and later) and on macOS [another thread goes on with them](#a-task-that-keeps-its-thread) after some 40 ms (after 0.14.0).
   With more than one core this also holds up a task that waited there and is woken by an ordinary thread, or by a task on a thread that opened another group:
   it goes on only where it waited.
 - **Each task has its own `#thread_local` values**, even with `cores=1`, just as with `Threads`. A task keeps them when it
@@ -507,10 +507,10 @@ change or go. What to know before you try it:
 ### A task that keeps its thread
 
 Threads get their turns from the system, whatever one of them does. A task has to give up its thread by itself, and one that
-computes for long, or sleeps in a C library, does not. On Linux (with epoll, or io_uring on Linux 6.1 and later) another thread
-then goes on with the others (after 0.14.0); on macOS, on Windows, and with io_uring before Linux 6.1 not yet:
+computes for long, or sleeps in a C library, does not. On Linux (with epoll, or io_uring on Linux 6.1 and later) and on macOS
+another thread then goes on with the others (after 0.14.0); on Windows, and with io_uring before Linux 6.1, not yet:
 
-| One task keeps its thread | Linux (epoll, or io_uring on 6.1+) | Elsewhere |
+| One task keeps its thread | Linux (epoll, or io_uring on 6.1+) and macOS | Elsewhere |
 | --- | --- | --- |
 | The others there | wait for some 40 ms at most | wait until it waits itself |
 | It goes round until another task there has done something | It comes to its end, as with `Threads` | It goes round for ever |
@@ -983,8 +983,8 @@ PION_AIO_TASKS=fibers ./server
 
 - Only `Auto` looks at it, each time that a program opens an `Io`. One that names its backend gets that.
 - It says what a task is and nothing else: whether io_uring or epoll serves the network is found out as ever.
-- On Linux it is `Fibers` only where another thread can go on with the others when one task
-  [keeps its thread](#a-task-that-keeps-its-thread). That needs the call `membarrier`, of Linux 4.14, which a container may refuse;
+- On Linux and macOS it is `Fibers` only where another thread can go on with the others when one task
+  [keeps its thread](#a-task-that-keeps-its-thread). On Linux that needs the call `membarrier`, of Linux 4.14, which a container may refuse;
   and `Auto` uses epoll for `Fibers` on Linux so handing a thread over costs one descriptor rather than every waiting task.
 - `open` never fails for it. In the second and the last case one line on stderr tells what runs instead, once in a process:
 

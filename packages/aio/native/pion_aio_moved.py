@@ -8,13 +8,13 @@ and a test does only if a task moves at just that wait. So this compiles the lib
 each system, follows every such address on every way through the functions, and tells where one is used behind such a wait.
 
   pion_aio_moved.py [gcc-linux ...]     with all of COMPILERS, or only with these. Ends with 1 if there is a use that is not in KNOWN
-  pion_aio_moved.py -e [...]            as if all systems were like Linux, where another thread may take over the tasks of one that is held up
+  pion_aio_moved.py -e [...]            as if all systems were like Linux and macOS, where another thread may take over the tasks of one that is held up
                                         (`pion_aio_held.h`): behind each switch a task may be at another thread, and so may what switches
 
 `ZIG` (0.17), `MINGW_CC` and `ARM64_CC` say where those compilers are if they are not in PATH. It takes up to a minute on four
 processors. Run it before a review of whatever switches tasks or waits, and before each release of the package.
 
-Behind which calls a task may be at another thread: on Linux all that lead to `fiber_jump`, but for those in STAY. Elsewhere those that do
+Behind which calls a task may be at another thread: on Linux and macOS all that lead to `fiber_jump`, but for those in STAY. Elsewhere those that do
 in a function that sets `roams` of a `fiber`, and further down in what does the switch for it. And those that may run the program's own
 code, which may wait (THEIRS), but for those in STILL; and those of whoever calls such a function.
 

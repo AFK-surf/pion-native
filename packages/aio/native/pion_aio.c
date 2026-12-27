@@ -221,7 +221,9 @@ typedef struct {
   union {
     _Atomic int32_t has;     /* an Io: so many things open that its `shutdown` closes, so 0 in the end; changed under the table's lock */
     _Atomic int32_t whole;   /* a connection on macOS: see `whole_of` */
+#ifdef __linux__
     _Atomic int32_t held_in_ring; /* Linux io_uring: set while an abandoned ring may still hold an op on this socket */
+#endif
   };
   _Atomic uint8_t kind;
   uint8_t direct, six, over; /* six: an IPv6 listener; over: an Io that takes no new handles, under the table's lock */
@@ -527,12 +529,7 @@ typedef struct asked asked;
 static _Thread_local task *t_task;
 static _Thread_local group *t_group;
 #ifdef FIBERS
-#ifdef __APPLE__
-/* On macOS a thread that checks both needs just one call to find them. */
-static _Thread_local struct { sched *sched; struct aside *aside; } t_mine;
-#define t_sched t_mine.sched
-#define t_aside t_mine.aside
-#else /* `t_sched` is a part of what `pion_aio_gate.h` has for a thread */
+#ifndef __APPLE__ /* on macOS `t_aside` is in `t_helm` too, so one TLS call finds both `t_sched` and `t_aside` */
 static _Thread_local struct aside *t_aside;
 #endif
 #endif
@@ -3202,9 +3199,6 @@ int64_t pion_aio_open(int32_t backend, int32_t tasks, int32_t cores) {
     size_t n = strlen(why);
     if (no_ring) snprintf(why + n, sizeof why - n, "%s%s%s", n ? "; " : "", backend == PION_AIO_FIBERS ? "epoll, since " : "", no); /* that is no backend of its own */
     if (backend == PION_AIO_AUTO) backend = no_ring ? PION_AIO_EPOLL : PION_AIO_URING;
-#ifdef HELD
-    strict = by_auto && backend == PION_AIO_FIBERS;
-#endif
   }
 #else
   if ((e = net_init())) return e;
@@ -3213,6 +3207,9 @@ int64_t pion_aio_open(int32_t backend, int32_t tasks, int32_t cores) {
 #else
   if (backend == PION_AIO_AUTO) backend = PION_AIO_KQUEUE;
 #endif
+#endif
+#ifdef HELD
+  strict = by_auto && backend == PION_AIO_FIBERS;
 #endif
 #ifdef FIBERS
   cores = backend != PION_AIO_FIBERS ? 1 : cores ? cores : usable_cores();
@@ -3283,7 +3280,7 @@ static void close_handle(int64_t h) {
   if (k == K_CONN) tell_parked(s);
 #ifndef _WIN32
   int used = (k == K_CONN || k == K_LISTENER || k == K_UDP) && s->fd >= 0 && (atomic_load(&s->state) & PINS) > 1, held = 0;
-#ifdef HELD
+#if defined(HELD) && defined(__linux__)
   held = (k == K_CONN || k == K_LISTENER) && s->fd >= 0 && atomic_load_explicit(&s->held_in_ring, memory_order_acquire) &&
          atomic_load_explicit(&g_rings_left, memory_order_acquire) > 0;
 #endif

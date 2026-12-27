@@ -2,7 +2,7 @@
 ///| argument it does something wrong on purpose: `deep`, `wide`, `panic`, `stall`. `run.sh` looks at how that ends, and at what
 ///| PION_AIO_TASKS does to a program that leaves the choice to the library: `auto`. `profile.sh` looks at what
 ///| `pionc run --profile` tells of `profile`. `print.py` asks `serve` what each task waits for while clients come and go.
-///| `held` wants PION_AIO_TASKS=fibers on Linux (Auto on epoll, plus explicit Fibers on io_uring).
+///| `held` wants PION_AIO_TASKS=fibers on Linux (Auto on epoll, plus explicit Fibers on io_uring) and macOS (Auto and explicit Fibers on kqueue).
 ///| `debug.sh` stops `places` to see what the debugger says of its tasks.
 ///| PION_AIO_REQUIRE_URING=1 and PION_AIO_REQUIRE_EPOLL=1 say what the tasks have to wait with, where that is known, and
 ///| PION_AIO_REQUIRE_GCC=11 which GCC has to have compiled the C part. PION_AIO_FIBERS_CORES picks one of the rounds with 1, 2
@@ -812,7 +812,7 @@ fn auto(world : World) -> Unit {
     io.group(fn(g) {
       let there = must(io.concurrent(g, fn() { unsafe { foreign_thread() } }), "task")
       let same = io.wait(there) == here
-      let apart = info.reason.contains("epoll, since ") // whoever opens a group runs none of its tasks there
+      let apart = fibers && used(5) == 0L // whoever opens a group runs none of its tasks there (Linux and macOS)
       if !fibers || apart || i == 1 {
         expect(same == (fibers && !apart), "where a task is")
       }
@@ -831,12 +831,15 @@ fn until(done : AtomicInt) -> Unit {
 
 fn begin(io : aio::Io, g : Option[Scope], move f : () -> Unit) -> Unit { must(io.start(g, f), "start") }
 
-/// Tasks that keep their thread until another one of it has done something, where `Auto` took `Fibers` that wait with epoll. Nobody but
+/// Tasks that keep their thread until another one of it has done something, where `Auto` took `Fibers` (epoll on Linux, kqueue on macOS). Nobody but
 /// another thread can go on with that one: without it this program never ends.
 fn held(world : World, cores : Int) -> Unit {
   let io = must(aio::Io::open(world, cores~), "open")
   let info = io.info()
-  expect(info.backend == aio::Backend::Fibers && info.reason.contains("epoll, since "), "tasks that wait with epoll: " + info.reason)
+  expect(
+    info.backend == aio::Backend::Fibers && (info.reason == "PION_AIO_TASKS=fibers" || info.reason.contains("epoll, since ")),
+    "Auto took Fibers: " + info.reason,
+  )
   let here = unsafe { foreign_thread() }
   let many = 4 * cores
   io.group(fn(g) {
@@ -927,8 +930,8 @@ fn held(world : World, cores : Int) -> Unit {
   must(io.shutdown(), "shutdown")
 }
 
-/// Explicit `Backend::Fibers` with `cores=2` uses io_uring on Linux 6.1+, where hired threads take over held tasks.
-fn held_uring(world : World) -> Unit {
+/// Explicit `Backend::Fibers` with `cores=2` uses io_uring on Linux 6.1+ and kqueue on macOS, where hired threads take over held tasks.
+fn held_hired(world : World) -> Unit {
   let io = open(world, cores=2)
   let info = io.info()
   expect(info.reason == "" || env_get(world, "PION_AIO_REQUIRE_URING") != Some("1"), "io_uring is refused here: " + info.reason)
@@ -969,7 +972,7 @@ fn held_uring(world : World) -> Unit {
       })
     }
   })
-  expect(done.load() == 1, "held_uring finished")
+  expect(done.load() == 1, "held_hired finished")
   must(io.shutdown(), "shutdown")
 }
 
@@ -1041,8 +1044,8 @@ pub fn main(world : World) -> Int {
     }
     if env_get(world, "PION_AIO_REQUIRE_EPOLL") != Some("1") {
       let t = clock_monotonic_us()
-      held_uring(world)
-      io_println(world, "held, io_uring: ok, " + ((clock_monotonic_us() - t) / 1000L).to_string() + " ms")
+      held_hired(world)
+      io_println(world, "held, hired: ok, " + ((clock_monotonic_us() - t) / 1000L).to_string() + " ms")
     }
     return 0
   }

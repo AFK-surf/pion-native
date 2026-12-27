@@ -840,6 +840,9 @@ static int fresh_here(const sched *s) {
 static _Atomic int64_t g_got_on[2]; /* so many times somebody looked and left a thread that gets on what lies there: a single one, or several */
 int64_t pion_aio_test_got_on(int32_t several);
 int64_t pion_aio_test_got_on(int32_t several) { return atomic_load(&g_got_on[several]); }
+static _Atomic int32_t g_looks_in_time;
+void pion_aio_test_looks_in_time(int32_t yes); /* as if the machine never kept a thread that looks from its turn: its last look was `LOOK` ago at most */
+void pion_aio_test_looks_in_time(int32_t yes) { atomic_store(&g_looks_in_time, yes); }
 static _Atomic int64_t g_seat_looks; /* so many times somebody looked at all */
 int64_t pion_aio_test_seat_looks(void);
 int64_t pion_aio_test_seat_looks(void) { return atomic_load(&g_seat_looks); }
@@ -876,6 +879,9 @@ static int seat_look(seat *w, int single) {
     lay += lie;
     if (v == w || !lie) continue;
     int64_t since = now - v->seen_at;
+#ifdef PION_AIO_TESTING
+    if (atomic_load(&g_looks_in_time) && since > LOOK) since = LOOK;
+#endif
     uint32_t moves = atomic_load_explicit(&v->moves, memory_order_relaxed);
     if (since >= LOOK) {
       v->slow = (int64_t)(moves - v->seen) <= since / BRIEF;

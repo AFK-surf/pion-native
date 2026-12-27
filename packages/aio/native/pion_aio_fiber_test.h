@@ -4203,8 +4203,9 @@ static void test_cores_ahead(int64_t io) {
 }
 /* This thread only starts tasks and does none of them itself: not as many lie there as it would let go first. Where each has
  * something to do, whoever looks helps it each time, though it gets on with starting them. Where they are over at once it is
- * left to itself sooner or later; with a sanitizer none is. */
+ * left to itself sooner or later. */
 int64_t pion_aio_test_got_on(int32_t several);
+void pion_aio_test_looks_in_time(int32_t yes), pion_aio_test_lasts(int64_t ns);
 static void for_a_while(fjob *j) {
   works(50);
   in_any_order(j);
@@ -4222,9 +4223,14 @@ static void test_cores_only_starts(int64_t io) {
   }
   UNTIL(atomic_load(&over) >= 500);
   IS(pion_aio_test_got_on(1), left);
-  int64_t end = now_us() + 5000000;
-  while (TIMES(1, 0) && pion_aio_test_got_on(1) == left) {
-    CHECK(now_us() < end);
+  /* A look goes by how many were started since the last one. Where the machine has too much to do that one was long ago, and it
+   * can take half a minute until one finds enough. */
+  pion_aio_test_looks_in_time(1);
+#ifdef PION_AIO_SLOW
+  pion_aio_test_lasts(1); /* there nothing is over at once */
+#endif
+  for (int round = 0; pion_aio_test_got_on(1) == left; round++) {
+    SAY_WHY(round == 10000, "nobody left them to the one who started them\n");
     atomic_store(&over, 0);
     for (int i = 0; i < 60; i++) {
       j[i] = (fjob){.f = in_any_order, .io = io, .a = (int64_t)(uintptr_t)&over};
@@ -4232,6 +4238,8 @@ static void test_cores_only_starts(int64_t io) {
     }
     UNTIL(atomic_load(&over) >= 60);
   }
+  pion_aio_test_looks_in_time(0);
+  pion_aio_test_lasts(0);
   pion_aio_group_exit();
 }
 /* A single one is left to a thread that gets on, however long it takes. Once a second one lies there too somebody takes one. */

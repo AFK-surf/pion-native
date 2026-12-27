@@ -104,9 +104,9 @@ function ownStep() {
 }
 
 /** The colour of each frame if the engine is told to skip ahead of step `at` of the second part, and `lasts`: ahead of each one after it as well. */
-function played(at, lasts = false) {
-  const job = open(false);
-  const frames = Array(FIRST + SECOND).fill('none');
+function played(at, lasts = false, what = edit, second = SECOND) {
+  const job = open(false, blob, what);
+  const frames = Array(FIRST + second).fill('none');
   const take = () => {
     for (let frame; (frame = job.pull()); ) {
       const [blue, red] = frame.planes.slice(1).map(({ offset, stride }) => ff.heap[offset + 9 * stride + 16] > 128);
@@ -144,6 +144,21 @@ function check(lasts) {
 
 test('skipping ahead of any step shows nothing that was cut out, and loses no part of which a picture was read', () => check(false));
 test('nor does it where the engine goes on skipping from then on', () => check(true));
+
+test('a part begins with the first picture of its own that comes, where what leads up to it was skipped', () => {
+  // Magenta; then green, before which there is magenta that was cut out, and from the next key picture on blue.
+  const keyed = complete({ parts: [{ startUs: 0, endUs: 0.4 * S }, { startUs: 3 * S, endUs: 4.6 * S }] }, 6 * S);
+  const { second, steps } = played(-1, false, keyed, 40);
+  assert.deepEqual(second, [...Array(25).fill('green'), ...Array(15).fill('blue')]);
+  const late = [];
+  for (const lasts of [false, true]) {
+    for (let at = 0; at < steps; at++) {
+      const own = played(at, lasts, keyed, 40).second.findIndex((colour) => colour !== 'magenta');
+      if (own !== 0) late.push(`ahead of step ${at}${lasts ? ' and all after it' : ''}: from frame ${own} on`);
+    }
+  }
+  assert.deepEqual(late, []);
+});
 
 test('a cut at a picture ends the part before it at once, however far away the next picture is', () => {
   for (const at of [2, 4]) { // the one of 2 s is decoded from the one before, that of 4 s is a key picture

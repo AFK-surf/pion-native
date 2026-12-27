@@ -1355,20 +1355,23 @@ test('of the pictures given up before a part none is shown in the place of anoth
     return out;
   };
   // The part begins at 3960. The decoder gave the picture of 3360, and went on with that of 4000.
-  const shown = (leadMs) => {
+  const shown = (leadMs, nextMs = 4000) => {
     const t = new Timeline({ parts: all.parts, edit: all, size, fromNumber: 0 });
     t.push(picture(6000));
     t.push(picture(6960));
     t.endPart();
     t.push(picture(3360));
     t.dropBefore(leadMs * 1000);
-    t.push(picture(4000));
+    t.push(picture(nextMs));
     t.end();
     return taken(t);
   };
-  // The file has one of 3920, so that of 3360 was cut out: until 4000 the last picture of the part before stays.
-  assert.deepEqual(shown(3920), [[6000, 0, 6, 0], [6960, 6, 7, 0], [4000, 7, 19, 1]]);
-  assert.deepEqual(closed.splice(0), [3360, 6000, 6960, 4000]); // each once
+  // The file has one of 3920, so that of 3360 was cut out: that of 4000, which is the part's own, stands in for the one of 3920.
+  assert.deepEqual(shown(3920), [[6000, 0, 6, 0], [4000, 6, 19, 1]]);
+  assert.deepEqual(closed.splice(0), [3360, 6960, 6000, 4000]); // each once
+  // One behind the end of the part was cut out as well: the last picture of the part before stays.
+  assert.deepEqual(shown(3920, 6040), [[6000, 0, 6, 0], [6960, 6, 19, 0]]);
+  assert.deepEqual(closed.splice(0), [3360, 6040, 6000, 6960]);
   // It has none in between, as where a screen was recorded: that of 3360 is on screen at 3960.
   assert.deepEqual(shown(3360), [[6000, 0, 6, 0], [3360, 6, 7, 1], [4000, 7, 19, 1]]);
 

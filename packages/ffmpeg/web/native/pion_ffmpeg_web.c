@@ -540,6 +540,7 @@ typedef struct job {
     int video_over, audio_over; // the input is past the end of the part for this stream
     int begun;                  // the part has a picture: one was decoded, or the caller got a key packet of it
     int pushed;                 // push_video received at least one decoded picture for this part
+    int shows;                  // and gave the filters one of them, or keeps it in `late`
     int undated;                // packets of pictures after the part that did not say when they are decoded
     int moved_on;               // the demuxer is no longer where it was opened
     int ended;                  // the part is over, the next one not entered
@@ -1849,6 +1850,7 @@ static int show_before(job_t *j) {
     if (j->before->best_effort_timestamp > j->from_us) {
         j->before->best_effort_timestamp = 0; // the first of all, which is on screen from the start of its file on
     }
+    j->shows = 1;
     int rc = show_video(j, j->before, j->start_us, 1);
     av_frame_unref(j->before);
     return rc;
@@ -1883,7 +1885,7 @@ static int offer_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
 // Takes on a decoded picture, in the order they are shown. Those outside the part are dropped, but for the one
 // on screen at its start: the last that begins by then, or where the pictures of a file begin later than its sound,
 // the first of all. Which one that is shows only once the next one comes, or none: a file need not say how long a
-// picture stays, and what it says can be wrong.
+// picture stays, and what it says can be wrong. Where it was missed, the first one of the part stands in for it.
 static int push_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
     forget_light(f);
     if (j->video.closed || j->close_us != INT64_MAX) {
@@ -1893,6 +1895,7 @@ static int push_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
         j->near_ok = 0;
         j->begun = 1;
         j->pushed = 1;
+        j->shows = 1;
         j->video_over = 1;
         return show_video(j, f, j->start_us, 1);
     }
@@ -1914,7 +1917,12 @@ static int push_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
         av_frame_unref(j->before);
     }
     int rc = show_before(j);
-    return rc < 0 ? rc : offer_video(j, f, pts, dur);
+    if (rc < 0) {
+        return rc;
+    }
+    const int stands_in = !j->shows && pts > j->from_us;
+    j->shows = 1;
+    return stands_in ? show_video(j, f, j->start_us, 1) : offer_video(j, f, pts, dur);
 }
 
 // The picture that came last goes on: the next one of its file begins at `next_us`. From when until when it is on screen there it
@@ -7228,6 +7236,7 @@ static int enter_part(job_t *j) {
     j->part_audio.text = j->part_texts[p[5]];
     j->begun = 0;
     j->pushed = 0;
+    j->shows = 0;
     j->skip = 0;
     j->missed_us = INT64_MIN;
     j->anew_us = INT64_MIN;

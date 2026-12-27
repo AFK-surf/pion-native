@@ -7033,6 +7033,46 @@ test('a phone lends the screen worker, gives playback priority and still closes 
   }
 });
 
+test('a phone can use the player for a still after the film ends, but not after a cancelled start', async () => {
+  await browserFile();
+  const result = await page.run(async () => {
+    const engine = new Engine();
+    engine.compact = true;
+    const Real = Worker;
+    try {
+      window.Worker = class extends Real {
+        constructor(url, options) { super('/test/borrow.js', options); }
+      };
+      engine.player.spawn();
+    } finally {
+      window.Worker = Real;
+    }
+    try {
+      const media = await engine.open(await bytes('h264.mp4'));
+      const play = () => media.play({ parts: [{ startUs: 0, endUs: 200_000 }] }, { onPicture: (image) => image.close() });
+      const { worker } = engine.player;
+      let offers = 0;
+      worker.addEventListener('message', ({ data }) => {
+        if (data.id === undefined && data.canShare) offers++;
+      });
+      // Interrupt play in the worker before it has chosen a decoder, then wait for its reply.
+      worker.postMessage({ op: 'interrupt' });
+      const reason = await play().done.catch((error) => error.reason);
+      const cancelled = offers;
+
+      const ended = await play().done;
+      (await media.frame(0)).close();
+      const back = engine.screen.worker === worker && !engine.player.worker;
+      const again = play();
+      const lent = engine.player.worker === worker;
+      return { reason, cancelled, ended, back, lent, again: await again.done, offers };
+    } finally {
+      engine.close();
+    }
+  });
+  assert.deepEqual(result, { reason: 'cancelled', cancelled: 0, ended: 'ended', back: true, lent: true, again: 'ended', offers: 1 });
+});
+
 test('a phone can go from a still to playing and back on the same worker, and take a still while playing', async () => {
   await browserFile();
   const got = await page.run(async () => {

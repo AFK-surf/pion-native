@@ -22,14 +22,20 @@ Preview.prototype.releaseGpu = function () {
   if (this.isResting && !this.painter?.texture) released = true;
 };
 
+let interrupt = false;
 const dispatch = onmessage;
 onmessage = async (event) => {
   const { op, moving } = event.data;
+  if (op === 'interrupt') { interrupt = true; return; }
   if (op === 'check') return postMessage({ checked: true, resumed, released, closed: preview.job === null });
   if (op === 'cancel') phase = 'stopping';
   if (op === 'play') {
     phase = 'starting';
     const done = dispatch(event);
+    if (interrupt) {
+      interrupt = false;
+      dispatch({ data: { op: 'cancel', target: event.data.id } });
+    }
     release?.(); // the previous still has finished, the film is about to start
     await done;
     phase = 'over';

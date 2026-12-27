@@ -1,1 +1,0 @@
-| When the system held its thread up, a dial began to connect to the next address although the first had answered, and of two answers at once it took the later one | The attempts under way are asked before another one begins, the 250 ms count from when the last one began, and of several answers the one of the first address tried wins | No changes needed |

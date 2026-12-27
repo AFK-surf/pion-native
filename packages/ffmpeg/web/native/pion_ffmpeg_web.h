@@ -141,7 +141,7 @@ int32_t pion_ffmpeg_web_reader_video(int64_t reader, int64_t cut_end_us, int64_t
 #define PION_FFMPEG_JOB_SOUND_RATE 48000 // of what the caller pulls and pushes
 
 // `texts` holds NUL-terminated strings one after another: input path, output path (MP4), video filters,
-// sound filters, and then those that parts name. `parts` holds `n_parts` times eight numbers: start and end
+// sound filters, and then those that parts name. `parts` holds `n_parts` times PION_FFMPEG_PART_CELLS numbers: start and end
 // (us, from the start of the input), speed (millionths) and whether the sound keeps its pitch (0 / 1) of the
 // pieces to take, in the order to put them together; and which strings, counted from the fifth, have the
 // filters that only the pictures and only the sound of this part go through (they may be empty). Those of the
@@ -154,6 +154,8 @@ int32_t pion_ffmpeg_web_reader_video(int64_t reader, int64_t cut_end_us, int64_t
 // its height) with 48 kHz stereo sound, of which PION_FFMPEG_JCFG_AUDIO says whether there is any; parts without are silent.
 // The eighth number is a string like the fifth: what the pictures of the part go through after those filters. Those of joined
 // files are BT.709 from there on, so what changes colours belongs there.
+// The ninth and tenth say which pictures the part has, by when they begin in the input: the first is the last one that has begun by
+// the ninth, which is no less than the start, and none begins at the tenth or later.
 // The eleventh number is one more like the fifth, for the frames of which only a piece is seen, see pion_ffmpeg_web_job_views.
 // An empty output path makes a preview: the caller pulls the pictures and the sound, and there is
 // nothing to finish. It needs PION_FFMPEG_JCFG_ENCODE.

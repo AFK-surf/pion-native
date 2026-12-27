@@ -487,7 +487,7 @@ function sliceSpanParts(inputs, ofPart, edit, size, spanStartUs, spanEndUs) {
       remaining -= len;
     } else {
       const endUs = Math.min(p.endUs, Math.max(p.startUs + 1, Math.round(p.startUs + remaining * p.speed)));
-      out.push({ ...p, endUs, ...(p.untilUs !== undefined ? { untilUs: Math.min(p.untilUs, endUs) } : {}) });
+      out.push({ ...p, endUs, untilUs: Math.min(p.untilUs, endUs) });
       remaining = 0;
     }
   }

@@ -3,8 +3,8 @@
 
 import { bridgeEncoderFor, bridgeRangeMatches, colorSpaceOf, decoderFor, encoderFor, encoderKey, nextEncoder, normalizeBridgeChunk, rememberBrokenEncoder, rememberGoodEncoder, RGB, videoSpsInfo, videoSpsInterlaced } from './codecs.js';
 import { heldBy } from './cover.js';
-import { AUDIO_BIT_RATE, coversOf, editedSize, entering, lengthUs, OTHER_PRIMARIES, outputRate, picturesStay } from './edit.js';
-import { CUT, CUT_NEAR_US, FfmpegError, NO_MEMORY } from './ffmpeg.js';
+import { AUDIO_BIT_RATE, coversOf, CUT_NEAR_US, editedSize, entering, lengthUs, OTHER_PRIMARIES, outputRate, picturesStay } from './edit.js';
+import { CUT, FfmpegError, NO_MEMORY } from './ffmpeg.js';
 import { STALL_TICK_MS, StallWatch } from './stall.js';
 import { breathe } from './transcode.js';
 

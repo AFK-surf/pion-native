@@ -4,7 +4,7 @@
 import { COPY, CUT_SHORT, FfmpegError, FRAME_COUNT, NO_MEMORY, NO_PICTURE, NO_SOUND, STEP } from './ffmpeg.js';
 import { bridgeRangeMatches, browserError, colorSpaceOf, isMadeRgb, normalizeBridgeChunk, videoSpsInfo, Decoder, decoderFor, encoderFor, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder, simplerEncoder } from './codecs.js';
 import { STALL_QUEUE, STALL_TICK_MS, StallWatch } from './stall.js';
-import { AUDIO_BIT_RATE, audioFilters, jobCovers, jobParts, jobViews, layered, lengthUs, OTHER_PRIMARIES, outputRate, overlayBox, SOUND_RATE, videoBitRate, videoFilters } from './edit.js';
+import { AUDIO_BIT_RATE, audioFilters, jobCovers, jobParts, jobViews, layered, lengthUs, mpeg4Rate, OTHER_PRIMARIES, outputRate, overlayBox, SOUND_RATE, videoBitRate, videoFilters } from './edit.js';
 import { AHEAD_US } from './pace.js';
 import { framesOf } from './timeline.js';
 import { mixFor, openDenoisedSound, pullOwnSound } from './mix.js';
@@ -1184,7 +1184,7 @@ export async function copyPictures(ff, {
   const hasOutSound = copy === COPY.PICTURES ? (hasOwnSound || mix !== null) : hasOwnSound;
   const audioInfo = copy === COPY.PICTURES && hasOutSound ? soundEncoder : null;
   const parts = jobParts(streamOf, edit, size, { input: (part) => inputOf.get(joined ? part.file : undefined) });
-  const copyParts = copy === COPY.ALL ? [{ ...parts[0], endUs: parts.at(-1).endUs }] : parts;
+  const copyParts = copy === COPY.ALL ? [{ ...parts[0], endUs: parts.at(-1).endUs, untilUs: parts.at(-1).untilUs }] : parts;
   const copyFlags = smartRuns !== null || sources.length > 1 ? copy | COPY.SMART_VIDEO : copy;
   const from = sources.length > 1
     ? sources.map((s) => ({ blob: s.blob, decodeOutside: true, sound: sound && s.info.audio !== null, cutShort: mayBreakOff(s.info) }))
@@ -1472,7 +1472,8 @@ export async function runExport(pump, { tick, isDone, flush, hasPictures }) {
  * Runs the export into `output`: `inputs`, `ofPart`, `joined` and `stream` are as `inputsOf` gives them. Returns what was
  * done; throws the signal's reason when it is aborted.
  */
-export async function transcode(ff, { inputs, ofPart, joined, stream, output, edit, size, encoder, sound = true, sounds = [], soundEncoder = null, overlays = [], signal, onProgress, stall: stallOpts = null }) {
+export async function transcode(ff, { inputs, ofPart, joined, stream, output, edit, size: wanted, encoder, sound = true, sounds = [], soundEncoder = null, overlays = [], signal, onProgress, stall: stallOpts = null }) {
+  const size = encoder === null ? { ...wanted, ...mpeg4Rate(wanted) } : wanted;
   const total = lengthUs(edit);
   const fps = size.fpsNum / size.fpsDen;
   const hasOwnSound = sound && inputs.some((one) => one.info.audio !== null);

@@ -130,7 +130,7 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 
 | 字段 | 取值 |
 | --- | --- |
-| `parts` | `[{ startUs, endUs, speed, keepPitch }]`，按播放顺序排列，`speed` 从 1/16 到 16；`keepPitch: false` 时音调随速度变化。同一段可以出现多次 |
+| `parts` | `[{ startUs, endUs, speed, keepPitch }]`，按播放顺序排列，`speed` 从 1/16 到 16；`keepPitch: false` 时音调随速度变化。同一段可以出现多次。开始时间离剪口不到 1 毫秒的画面，当作正好从剪口开始，因为不少文件的时间只记到整毫秒 |
 | `rotate`、`flip` | 顺时针转几个 90 度；然后 `true` 表示左右翻转 |
 | `aspect` | 结果的宽 / 高，0.1 到 10；`null` 就是旋转后画面的比例。结果的尺寸只由它和 `rotate` 决定 |
 | `zoom`、`center` | 1 到 8；`{ x, y }`，是旋转翻转后画面里的位置，0 到 1，为了不超出边缘会自动移动 |
@@ -244,7 +244,7 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 
 ## 它怎么工作
 
-FFmpeg 负责读写封装格式和运行滤镜。只要浏览器做得到，就由 WebCodecs（浏览器自带的编解码接口）解码画面，再编码成 H.264；`src/codecs.js` 会拿这条流的具体参数去问浏览器。做不到，或者中途失败，就由 FFmpeg 接手。**它编码的 MPEG-4 Part 2 画面在桌面播放器里能放，在浏览器里放不了**：这份构建没有 H.264 编码器，因为 x264 是 GPL 许可。`encodedBy` 说明用的是哪一个。凡是需要重新编码声音的导出（包括只转了画面、调低音量，不仅限于配乐或放大音量），浏览器支持时优先用 WebCodecs `AudioEncoder`（`src/sound-encoder.js`）编成 48 kHz 双声道 AAC-LC（单声道或 44.1 kHz 源片会转为 48 kHz 双声道），否则自动回退到 FFmpeg 的 `aac`（`twoloop`）；`soundBy` 说明实际由谁编码，未动声音的原样复制仍逐字节不变。
+FFmpeg 负责读写封装格式和运行滤镜。只要浏览器做得到，就由 WebCodecs（浏览器自带的编解码接口）解码画面，再编码成 H.264；`src/codecs.js` 会拿这条流的具体参数去问浏览器。做不到，或者中途失败，就由 FFmpeg 接手。**它编码的 MPEG-4 Part 2 画面在桌面播放器里能放，在浏览器里放不了**：这份构建没有 H.264 编码器，因为 x264 是 GPL 许可。`encodedBy` 说明用的是哪一个。MPEG-4 Part 2 最多把一秒分成 65535 份，所以平均帧率是 3712500/148211 这种怪分数的片子，用的是放得下的最接近的帧率 19012/759；画面按时间填，不会因此越走越偏。凡是需要重新编码声音的导出（包括只转了画面、调低音量，不仅限于配乐或放大音量），浏览器支持时优先用 WebCodecs `AudioEncoder`（`src/sound-encoder.js`）编成 48 kHz 双声道 AAC-LC（单声道或 44.1 kHz 源片会转为 48 kHz 双声道），否则自动回退到 FFmpeg 的 `aac`（`twoloop`）；`soundBy` 说明实际由谁编码，未动声音的原样复制仍逐字节不变。
 
 **颜色**：输出的画面是 8 位的 BT.601 或 BT.709，基色按文件写明的来，没写就当作 BT.709。HDR（HLG 和 PQ）会转成 BT.709，屏幕显示和导出都一样。由 FFmpeg 转换时，亮度和浏览器在普通屏幕上显示这种影片时一样：SDR 的白色（203 cd/m²）变成最大亮度的一半，也就是 255 里的 187，剩下的留给更亮的内容，最高到 1000 cd/m²。超出屏幕色域的鲜艳颜色会比浏览器里淡一些（浏览器是直接截断），亮到超出的部分则会稍微暗一些。
 

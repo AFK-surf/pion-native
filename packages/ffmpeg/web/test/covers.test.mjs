@@ -11,7 +11,7 @@ import { after, before, test } from 'node:test';
 import { promisify } from 'node:util';
 import { launch } from './chrome.mjs';
 import { serve } from '../serve.mjs';
-import { ENTERS, entersOf, FROM } from '../src/edit.js';
+import { ENTERS, entersOf, framesUntil, FROM, LATER_US } from '../src/edit.js';
 
 const run = promisify(execFile);
 const ffmpeg = (...args) => run('ffmpeg', ['-v', 'error', '-y', ...args], { encoding: 'buffer', maxBuffer: 1 << 30 });
@@ -103,6 +103,7 @@ async function enginePage(chrome) {
     window.engines = Object.fromEntries(Object.entries(by).map(([name, prefer]) => [name, new Engine({ prefer })]));
     window.opened = {};
     window.open = (by, name) => (opened[`${by} ${name}`] ??= fetch(`/media/${name}`).then((r) => r.blob()).then((blob) => engines[by].open(blob)));
+    window.filmOf = async (by, names) => (names.length === 1 ? open(by, names[0]) : engines[by].join(Object.fromEntries(await Promise.all(names.map(async (name, i) => [i + 1, await open(by, name)])))));
     window.base64 = (blob) => new Promise((resolve) => {
       const reader = new FileReader();
       reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(',') + 1));
@@ -123,6 +124,10 @@ async function enginePage(chrome) {
         if (much > most) [most, at] = [much, i >> 2];
       }
       return { left: most / 255, x: at % width, y: Math.floor(at / width) };
+    };
+    window.numberOf = ({ data, width, height }, { x, y, width: w, height: h }) => {
+      const isLight = (bit) => data[(Math.floor((y + h / 12) * height) * width + Math.floor((x + ((bit + 0.5) * w) / 10) * width)) * 4 + 1] > 128;
+      return Array.from({ length: 10 }, (_, bit) => (isLight(bit) ? 2 ** bit : 0)).reduce((a, b) => a + b);
     };
     window.coloursOf = ({ data, width, height }, places) => places.map(([x, y]) => [...data.subarray((Math.floor(y * height) * width + Math.floor(x * width)) * 4).subarray(0, 3)]);
   });
@@ -212,6 +217,7 @@ const rotationOf = (name) => page.run(async (name) => {
   return info.streams[info.video].rotation;
 }, name);
 
+const range = (from, until) => Array.from({ length: until - from }, (_, i) => from + i);
 /** The same numbers from 0 to 1 for the same `seed`. */
 const randomFrom = (seed) => () => {
   seed = (seed + 0x6d2b79f5) | 0;
@@ -650,15 +656,16 @@ test('the first picture of all is covered for as long as it stays, also where a 
 
 // What is cut out of these films has a colour that nothing else in them has: the pictures 91 to 136 and 169 to 214 of 306, 30 a second. They
 // begin at whole milliseconds: so the first one that is cut out is there a third of one before the part ends, and the last one goes on
-// for as long when the next part has begun.
+// for as long when the next part has begun. The others say which one they are, by ten bars at their top: from 1 on, and in the second film from 513 on.
 const GONE = [[91, 136], [169, 214]];
 const momentOf = (n) => Math.round((n * S) / 30);
 const cutOut = () => (made.cutOut ??= onceIn('fixtures-cut-out', ['gone-1.mp4', 'gone-2.mp4'], async () => {
   await Promise.all([[0.01, 0.005], [-0.005, 0.02]].map(([across, down], i) => ffmpeg(
     '-f', 'lavfi', '-i', `nullsrc=s=320x192:r=30:d=0.03,format=gray,geq=lum='128+60*sin(2*PI*X/64)*cos(2*PI*Y/48)',loop=-1:1,setpts=N/30/TB,scroll=h=${across}:v=${down},trim=duration=10.2,format=gbrp`,
+    '-f', 'lavfi', '-i', `nullsrc=s=320x32:r=30:d=10.2,format=gray,geq=lum='if(mod(floor((N+${512 * i + 1})/pow(2,floor(X/32))),2),220,36)',format=gbrp`,
     '-f', 'lavfi', '-i', 'color=c=0xff00ff:s=320x192:r=30:d=10.2,format=gbrp', '-f', 'lavfi', '-i', 'sine=d=10.2',
-    '-filter_complex', `[0][1]overlay=format=gbrp:enable='${GONE.map(([first, last]) => `between(n,${first},${last})`).join('+')}',scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709[v]`,
-    '-map', '[v]', '-map', '2', '-c:v', 'ffv1', '-c:a', 'flac', join(dir, `gone-${i + 1}.mkv`))));
+    '-filter_complex', `[0][1]overlay=format=gbrp[said];[said][2]overlay=format=gbrp:enable='${GONE.map(([first, last]) => `between(n,${first},${last})`).join('+')}',scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709[v]`,
+    '-map', '[v]', '-map', '3', '-c:v', 'ffv1', '-c:a', 'flac', join(dir, `gone-${i + 1}.mkv`))));
   for (const name of ['gone-1', 'gone-2']) {
     await exported(`${name}.mkv`, {}, 'exact.mp4', { copy: 'never', videoBitRate: 4e6 });
     await ffmpeg('-i', join(dir, 'exact.mp4'), '-c', 'copy', '-video_track_timescale', '1000', join(dir, `${name}.mp4`));
@@ -704,9 +711,8 @@ test('a transition shows nothing of what was cut out, however long it is, howeve
     const isOne = names.length === 1;
     for (const by of ci ? [isOne ? 'browser' : 'inside'] : ['browser', 'inside']) {
       const data = await page.run(async (by, names, edit) => {
-        const medias = await Promise.all(names.map((name) => open(by, name)));
-        const all = medias.length === 1 ? medias[0] : engines[by].join({ 1: medias[0], 2: medias[1] });
-        return base64((await all.export(edit, { copy: 'never', videoBitRate: 6e6 })).file);
+        const film = await filmOf(by, names);
+        return base64((await film.export(edit, { copy: 'never', videoBitRate: 6e6 })).file);
       }, by, names, edit);
       await writeFile(join(dir, 'gone-out.mp4'), Buffer.from(data, 'base64'));
       look(`${what}, exported by ${by}`, (await leftIn('gone-out.mp4')).map((one, n) => ({ n, ...one })), 1500);
@@ -716,8 +722,7 @@ test('a transition shows nothing of what was cut out, however long it is, howeve
     for (const [by, on] of SEEN) {
       if (ci && isOne === (by === 'filters')) continue;
       const shown = await (await on()).run(async (by, names, edit, numbers, short) => {
-        const medias = await Promise.all(names.map((name) => open(by, name)));
-        const film = medias.length === 1 ? medias[0] : engines[by].join({ 1: medias[0], 2: medias[1] });
+        const film = await filmOf(by, names);
         const all = [];
         for (const n of numbers) all.push({ n, ...left(pixels(await film.frame(((n + 0.5) * 1e6) / 30, { edit, maxWidth: 320, maxHeight: 320 }))) });
         await film.play(short, { maxWidth: 320, maxHeight: 320, onPicture: (picture, us) => all.push({ played: us, ...left(pixels(picture)) }) }).done;
@@ -735,6 +740,115 @@ test('a transition shows nothing of what was cut out, however long it is, howeve
   look('partly copied', (await leftInAll('gone-out.mp4')).map((one, n) => ({ n, ...one })), 200);
   look('a GIF', (await leftIn('gone-out.gif')).map((one, n) => ({ n, ...one })), 100);
   assert.deepEqual(seen, {});
+});
+
+const WHOLE = { x: 0, y: 0, width: 1, height: 1 };
+const LAID = { x: 0.5, y: 0.5, width: 0.5, height: 0.5 };
+/** Which picture of those films each one of a file is, or the one that lies in its `box`; 0 is one that was cut out. */
+async function numbersIn(name, { x, y, width, height }) {
+  const bars = `format=gray,crop=iw*${width}:ih*${height}/6:iw*${x}:ih*${y},scale=10:1:flags=area`;
+  const { stdout } = await ffmpeg('-i', join(dir, name), '-an', '-vf', bars, '-fps_mode', 'passthrough', '-pix_fmt', 'gray', '-f', 'rawvideo', '-');
+  return Array.from({ length: stdout.length / 10 }, (_, n) => stdout.subarray(n * 10, n * 10 + 10).reduce((sum, light, bit) => sum + (light > 128 ? 2 ** bit : 0), 0));
+}
+
+/**
+ * An edit for a result with `fps` whose cuts all lie where one frame has the pictures from just before them, or those from just behind: 0.15 ms
+ * beside the last moment that still goes into that frame, first behind it and then before it. There the files have one that was cut out, for a third of
+ * a millisecond. `pieces` are what is to be seen, `{ first, end, startUs, endUs, file, box }` in frames, `close` the frames at the cuts, and from
+ * `entersAt` on the parts come with a transition, which mixes two pictures.
+ */
+function closeCuts(fps, files) {
+  const size = { fpsNum: fps, fpsDen: 1 };
+  const [parts, over, pieces, close] = [[], [], [], []];
+  const lastUs = (number) => ((number + 0.5) * S) / fps - LATER_US;
+  const frameNear = (us) => Math.ceil((us * fps) / S);
+  const BESIDE = 150;
+  let atUs = 0;
+  const add = (startUs, endUs, speed, more) => {
+    const part = { file: files === 1 ? undefined : 1 + (parts.length % 2), startUs, endUs, speed, ...more };
+    parts.push(part);
+    const untilUs = atUs + Math.round((endUs - startUs) / speed);
+    if (!more) pieces.push({ ...part, first: framesUntil(size, atUs), end: framesUntil(size, untilUs), box: WHOLE });
+    atUs = untilUs;
+  };
+  const [plain, enters] = [[], ['dissolve', 'wipe', 'push'].map((kind) => ({ kind, lengthUs: 0.2 * S, from: 'left' }))];
+  for (const more of [plain, enters]) for (const [i, [[last, first], speed, next]] of [[[91, 137], 1, 1], [BACK, 1.5, 0.5], [[91, 215], 0.5, 1.5]].entries()) for (const isBehind of [true, false]) {
+    const number = frameNear(atUs + 0.3 * S);
+    const cutUs = lastUs(number) + (isBehind ? BESIDE / speed : -BESIDE / next);
+    add(momentOf(last) - Math.round((cutUs - atUs) * speed), momentOf(last), speed, more[i] && { enter: null });
+    add(momentOf(first), momentOf(first + 10 * next) + 15_000, next, more[i] && { enter: more[i] });
+    close.push(number);
+  }
+  // Two that lie on it: the one begins with such a cut, the other ends with one.
+  for (const [i, [begin, end, speed]] of [[momentOf(137), null, 1.5], [null, momentOf(169), 0.5]].entries()) {
+    const number = frameNear((0.4 + i) * S);
+    const lengthUs = begin === null ? Math.round(lastUs(number + frameNear(0.3 * S)) + BESIDE / speed - (0.4 + i) * S) : 0.3 * S;
+    const from = begin === null ? (0.4 + i) * S : Math.round(lastUs(number) - BESIDE / speed);
+    const [startUs, endUs] = [begin ?? end - Math.round(lengthUs * speed), end ?? begin + Math.round(lengthUs * speed)];
+    const one = { file: files === 1 ? undefined : 2 - i, startUs, endUs, speed, atUs: from, box: LAID };
+    over.push(one);
+    pieces.push({ ...one, first: framesUntil(size, from), end: framesUntil(size, from + Math.round((endUs - startUs) / speed)) });
+    close.push(begin === null ? pieces.at(-1).end - 1 : number);
+  }
+  return { edit: { canvas: { width: 320, height: 192, fps }, parts, over }, pieces, close, frames: framesUntil(size, atUs) };
+}
+
+test('a cut shows nothing of what was cut out and misses nothing of what was kept, whatever rate the result has', async () => {
+  await cutOut();
+  const ci = Boolean(process.env.COVERS_CI);
+  const wrong = {};
+  // `longerThanUs`: pictures that a part keeps for longer than that have to be there.
+  const check = (what, pieces, shown, longerThanUs = Infinity) => {
+    const all = shown.filter(({ left }) => left > 0.03).map(({ n, left }) => `${n}: ${left.toFixed(2)} of it`);
+    for (const { first, end, startUs, endUs, speed, file = 1, box } of pieces) {
+      const kept = range(Math.floor(((startUs + 1000) * 30) / S), Math.ceil(((endUs - 1000) * 30) / S));
+      const numberOf = (picture) => picture + 512 * (file - 1) + 1;
+      const seen = shown.filter(({ n }) => n >= first && n < end).map(({ n, numbers }) => ({ n, number: numbers[box === LAID ? 1 : 0] }));
+      all.push(...seen.filter(({ number }) => !kept.some((picture) => numberOf(picture) === number)).map(({ n, number }) => `${n}: ${number}, not ${kept.map(numberOf).join(', ')}`));
+      const stays = (picture) => (Math.min(endUs, momentOf(picture + 1)) - Math.max(startUs, momentOf(picture))) / speed;
+      all.push(...kept.filter((picture) => stays(picture) > longerThanUs && !seen.some(({ number }) => number === numberOf(picture))).map((picture) => `${first} to ${end}: no ${numberOf(picture)}`));
+    }
+    if (process.env.LOOK) console.log(`${what}: ${shown.length} frames, ${all.length} wrong: ${all.slice(0, 12).join('; ')}`);
+    if (all.length > 0) wrong[what] = all;
+  };
+  const whichIn = async (name) => {
+    const [all, ...numbers] = await Promise.all([leftIn(name), numbersIn(name, WHOLE), numbersIn(name, LAID)]);
+    return all.map(({ left }, n) => ({ n, left, numbers: numbers.map((of) => of[n]) }));
+  };
+  for (const [i, fps] of (ci ? [24, 25] : [24, 25, 50, 60]).entries()) for (const names of [['gone-1.mp4'], ['gone-1.mp4', 'gone-2.mp4']]) {
+    if (ci && names.length !== i + 1) continue;
+    const { edit, pieces, close, frames } = closeCuts(fps, names.length);
+    const what = `${names.length} at ${fps}/s`;
+    for (const by of ci ? [['browser', 'inside'][i]] : ['browser', 'inside']) {
+      const data = await page.run(async (by, names, edit) => base64((await (await filmOf(by, names)).export(edit, { copy: 'never', videoBitRate: 6e6 })).file), by, names, edit);
+      await writeFile(join(dir, 'close-out.mp4'), Buffer.from(data, 'base64'));
+      const shown = await whichIn('close-out.mp4');
+      assert.equal(shown.length, frames, what);
+      check(`${what}, exported by ${by}`, pieces, shown, S / fps + 1000);
+    }
+    for (const [k, [by, on]] of SEEN.entries()) {
+      if (ci && k !== i) continue;
+      const shown = await (await on()).run(async (by, names, edit, close, fps, boxes, isPlayed) => {
+        const film = await filmOf(by, names);
+        const all = [];
+        const see = (n, picture) => {
+          const shown = pixels(picture);
+          all.push({ n, left: left(shown).left, numbers: boxes.map((box) => numberOf(shown, box)) });
+        };
+        for (const n of close) see(n, await film.frame(((n + 0.5) * 1e6) / fps, { edit, maxWidth: 320, maxHeight: 320 }));
+        if (isPlayed) await film.play(edit, { maxWidth: 320, maxHeight: 320, onPicture: (picture) => see(-1, picture) }).done;
+        return all;
+      }, by, names, edit, close, fps, [WHOLE, LAID], !ci && i === 0 && names.length === 1);
+      check(`${what}, single, ${by}`, pieces, shown.slice(0, close.length));
+      if (shown.length > close.length) check(`${what}, played, ${by}`, [], shown.slice(close.length));
+    }
+  }
+  if (!ci) {
+    const { edit, pieces } = closeCuts(20, 1);
+    await exported('gone-1.mp4', edit, 'close-out.gif', { format: 'gif', longSide: 320, fps: 20 });
+    check('a GIF', pieces, await whichIn('close-out.gif'));
+  }
+  assert.deepEqual(wrong, {});
 });
 
 test('the picture that stays in a transition is covered as it is in its part, however long the file has it on screen', async () => {

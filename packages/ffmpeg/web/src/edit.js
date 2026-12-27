@@ -369,6 +369,24 @@ export function outputRate(stream) {
   return fps >= 5 && fps <= 120 ? { fpsNum: stream.fpsNum, fpsDen: stream.fpsDen } : { fpsNum: 30, fpsDen: 1 };
 }
 
+const MOST_TICKS = 65535; // that MPEG-4 Part 2 can divide a second into
+
+/**
+ * The rate of `size` as FFmpeg's own encoder can write it, or the nearest that it can: the average of a film from a phone, whose pictures
+ * come at uneven times, may well be 3712500/148211. Nothing drifts by that where all that goes by a rate goes by this one, since the
+ * frames are filled by time.
+ */
+export function mpeg4Rate({ fpsNum, fpsDen }) {
+  const fps = fpsNum / fpsDen;
+  let best = { fpsNum, fpsDen, off: fpsNum <= MOST_TICKS ? 0 : Infinity };
+  for (let den = 1; best.off > 0 && Math.round(fps * den) <= MOST_TICKS; den++) {
+    const num = Math.round(fps * den);
+    const off = Math.abs(num / den - fps);
+    if (off < best.off) best = { fpsNum: num, fpsDen: den, off };
+  }
+  return { fpsNum: best.fpsNum, fpsDen: best.fpsDen };
+}
+
 /** The number of the frame that is on screen at `us`, and when a frame begins. */
 export const frameNumberAt = ({ fpsNum, fpsDen }, us) => Math.floor((Math.max(0, us) * fpsNum) / (1e6 * fpsDen) + 1e-3);
 export const frameStartUs = ({ fpsNum, fpsDen }, number) => Math.round((number * 1e6 * fpsDen) / fpsNum);
@@ -484,9 +502,24 @@ export function shownAt(edit, size, atUs) {
 /** The last moment of the edited video that is rounded to frame `number`. */
 const lastOf = (size, number) => Math.ceil(((number + 0.5) * 1e6 * size.fpsDen) / size.fpsNum) - 1 - LATER_US;
 
-/** Which moment of its file `part`, which begins at `fromUs`, shows in frame `number`: the last that is rounded to that once it has its speed. */
-const shownIn = (part, fromUs, size, number) =>
-  Math.max(part.startUs, Math.min(part.endUs - 1, Math.ceil(part.startUs + (lastOf(size, number) - fromUs + 0.5) * part.speed) - 1));
+export const CUT_NEAR_US = 1000; // a cut is meant for a picture that is this near, as in native/pion_ffmpeg_web.c
+
+/**
+ * Which pictures of its file a part shows, by when they begin there: the first is the last that has begun by `fromUs`, and none begins at
+ * `untilUs` or later. Files round the times of their pictures, many to whole milliseconds, so one that was cut out may begin just before
+ * the end of a part, and the first of a part just behind its start: a cut is meant for the picture that is near it, on both sides.
+ * Where a part is too short for that, its middle counts, so that each has a picture.
+ */
+function picturesOf({ startUs, endUs, fromUs, untilUs }) {
+  const nearUs = Math.min(CUT_NEAR_US, Math.floor((endUs - startUs) / 2));
+  return { fromUs: fromUs ?? startUs + nearUs, untilUs: untilUs ?? endUs - nearUs };
+}
+
+/** Which moment of its file `part`, which begins at `atUs`, shows in frame `number`: the last that is rounded to that once it has its speed. */
+function shownIn(part, atUs, size, number) {
+  const { fromUs, untilUs } = picturesOf(part);
+  return Math.min(untilUs - 1, Math.max(fromUs, Math.ceil(part.startUs + (lastOf(size, number) - atUs + 0.5) * part.speed) - 1));
+}
 
 /** Whether a part of `edit` takes over from the one before by anything but a cut. */
 export const entering = (edit) => edit.parts.some((part) => part.enter);
@@ -558,7 +591,7 @@ export function besideOf(edit, size, fromNumber = 0) {
     const begin = Math.max(first, fromNumber);
     if (begin >= end) return [];
     const endUs = us + frameStartUs(size, end) - frameStartUs(size, begin);
-    return [{ first: begin, end, part: { ...part, startUs: us, endUs, untilUs: us + 1, speed: 1 } }];
+    return [{ first: begin, end, part: { ...part, startUs: us, endUs, fromUs: us, untilUs: us + 1, speed: 1 } }];
   });
 }
 
@@ -609,8 +642,8 @@ export function oversOf(edit, size, fromNumber = 0) {
     const own = overEdit(edit, over, box);
     const [startUs, endUs] = [first, end].map((number) => Math.round(over.startUs + (frameStartUs(size, number) - over.atUs) * over.speed));
     // Rounded to frames, it may begin a little earlier or end later: there the first and the last picture stay.
-    const fromUs = Math.max(over.startUs, startUs);
-    const part = { ...own.parts[0], startUs, endUs: Math.max(startUs + 1, endUs), fromUs, untilUs: Math.max(fromUs + 1, Math.min(over.endUs, endUs)) };
+    const { fromUs, untilUs } = picturesOf(over);
+    const part = { ...own.parts[0], startUs, endUs: Math.max(startUs + 1, endUs), fromUs: Math.max(startUs, fromUs), untilUs: Math.min(untilUs, endUs) };
     const how = { box, radius: over.radius * Math.min(box.width, box.height), opacity: over.opacity };
     return [{ first, end, over, part, edit: own, size: { ...size, width: box.width, height: box.height }, how }];
   });
@@ -1064,9 +1097,10 @@ export function jobParts(stream, edit, size, { fromUs = 0, scaler, input = () =>
     const { endUs, speed, keepPitch } = part;
     const startUs = Math.round(part.startUs + skip * speed);
     if (startUs >= endUs) return [];
+    const own = picturesOf(part);
     const shift = skip > 0 && sound[i] !== '' ? n(skip / 1e6) : null;
     return [{
-      startUs, endUs, speed, keepPitch, fromUs: part.fromUs, untilUs: part.untilUs, input: input(part), ...(streamOf(part) === null ? { videoFilters: '' } : partVideoFilters(streamOf(part), edit, part, size, scaler)),
+      startUs, endUs, speed, keepPitch, fromUs: Math.max(startUs, own.fromUs), untilUs: own.untilUs, input: input(part), ...(streamOf(part) === null ? { videoFilters: '' } : partVideoFilters(streamOf(part), edit, part, size, scaler)),
       of: part,
       audioFilters: shift === null ? sound[i] : `asetpts=PTS+${shift}/TB,${sound[i]},asetpts=PTS-${shift}/TB`,
     }];

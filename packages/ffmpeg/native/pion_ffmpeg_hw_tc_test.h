@@ -20,8 +20,7 @@ static int32_t hw_tc_make_bars_clip(const char *path, const char *venc, int w, i
     cfg[PION_FFMPEG_WCFG_TRANSFER] = transfer;
     char names[256];
     int nlen = 0;
-    memcpy(names + nlen, strncmp(venc, "prores", 6) == 0 ? "mov" : "mp4", 4);
-    nlen += 4;
+    nlen += snprintf(names, sizeof(names), "%s", strncmp(venc, "prores", 6) == 0 ? "mov" : strcmp(venc, "ffv1") == 0 ? "matroska" : "mp4") + 1;
     names[nlen++] = 0; // container options
     memcpy(names + nlen, venc, strlen(venc) + 1);
     nlen += (int)strlen(venc) + 1;
@@ -74,14 +73,15 @@ static int32_t hw_tc_make_bars_clip(const char *path, const char *venc, int w, i
     return rc < 0 ? rc : fc != 0 ? fc : cc;
 }
 
-static char g_hw_tc_said[512]; // what the last error was in words, which the next call forgets
+static _Thread_local char t_hw_tc_said[512]; // what the last error was in words, which the next call forgets
 
-// `pixels`: the format of its pictures, "" = as it likes. `vopts`: options of the encoder, "" = none.
-static int32_t hw_tc_run_so(const char *in_path, const char *out_path, const char *venc, const char *pixels, const char *vopts,
-                            int w, int h, int hw_on, int threads, const char *vfilter, const char *graph, int64_t hw_out[4]) {
+// A transcoder that has yet to take its first step, or its status. `pixels`: the format of its pictures, "" = as it likes.
+// `vopts`: options of the encoder, "" = none.
+static int64_t hw_tc_begin(const char *in_path, const char *out_path, const char *venc, const char *pixels, const char *vopts,
+                           int w, int h, int hw_on, int threads, const char *vfilter, const char *graph) {
     int64_t t = pion_ffmpeg_transcode_open(threads);
     if (t <= 0) {
-        return (int32_t)t;
+        return t;
     }
     int32_t rc = pion_ffmpeg_transcode_input(t, in_path, (int64_t)strlen(in_path), NULL, 0, 0, PION_FFMPEG_UNKNOWN, 0, "", 0);
     if (rc == 0 && hw_on) {
@@ -125,17 +125,34 @@ static int32_t hw_tc_run_so(const char *in_path, const char *out_path, const cha
             rc = pion_ffmpeg_transcode_start(t, "", 1, 0);
         }
     }
+    if (rc != 0) {
+        pion_ffmpeg_strerror(rc, t_hw_tc_said, sizeof(t_hw_tc_said));
+        pion_ffmpeg_transcode_close(t);
+        return rc;
+    }
+    return t;
+}
+
+// Goes on to the end with what `hw_tc_begin` gave.
+static int32_t hw_tc_end(int64_t t, int64_t hw_out[4]) {
     int64_t info[4] = {0};
-    int32_t st = rc == 0 ? 1 : rc;
+    int32_t st = t > 0 ? 1 : (int32_t)t;
     while (st == 1) {
         st = pion_ffmpeg_transcode_step(t, 1000, info);
     }
-    pion_ffmpeg_strerror(st, g_hw_tc_said, sizeof(g_hw_tc_said));
+    if (t > 0) {
+        pion_ffmpeg_strerror(st, t_hw_tc_said, sizeof(t_hw_tc_said));
+    }
     if (hw_out != NULL) {
         pion_ffmpeg_transcode_hardware(t, hw_out);
     }
     pion_ffmpeg_transcode_close(t);
     return st;
+}
+
+static int32_t hw_tc_run_so(const char *in_path, const char *out_path, const char *venc, const char *pixels, const char *vopts,
+                            int w, int h, int hw_on, int threads, const char *vfilter, const char *graph, int64_t hw_out[4]) {
+    return hw_tc_end(hw_tc_begin(in_path, out_path, venc, pixels, vopts, w, h, hw_on, threads, vfilter, graph), hw_out);
 }
 
 static int32_t hw_tc_run_threads(const char *in_path, const char *out_path, const char *venc, int w, int h, int hw_on,
@@ -364,8 +381,8 @@ static void test_who_encodes(void) {
         if (st != 0) { // no such chip or card, or no library for it: a film without anybody to encode it says nothing
             char status[256];
             av_strerror(st, status, sizeof(status));
-            printf("%s %s %s %dx%d: none here (%s)\n", encoder, pixels, options, ROWS[i].w, ROWS[i].h, g_hw_tc_said);
-            CHECK(strcmp(encoder, "mpeg4") != 0 && says[2] == 0 && says[3] == 0 && strcmp(g_hw_tc_said, status) != 0);
+            printf("%s %s %s %dx%d: none here (%s)\n", encoder, pixels, options, ROWS[i].w, ROWS[i].h, t_hw_tc_said);
+            CHECK(strcmp(encoder, "mpeg4") != 0 && says[2] == 0 && says[3] == 0 && strcmp(t_hw_tc_said, status) != 0);
             continue;
         }
         printf("%s %s %s %dx%d: decode %d, encode %d, zero copy %d\n", encoder, pixels, options, ROWS[i].w, ROWS[i].h, (int)says[0],

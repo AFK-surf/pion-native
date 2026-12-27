@@ -73,6 +73,15 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -I"$L/include" "$PKG/native/pion_ffmpeg.c"
 echo "ok C tests"
 
 if [ "$OS" = Linux ]; then
+  # Cards and drivers of NVIDIA that will not do, each played by three libraries.
+  mkdir "$W/driver"
+  for lib in cuda nvcuvid nvidia-encode; do
+    cc -std=c11 -O2 -Wall -Wextra -Werror -shared -fPIC "-Wl,-soname,lib$lib.so.1" "$PKG/native/pion_ffmpeg_driver_fake.c" -o "$W/driver/lib$lib.so.1"
+  done
+  cc -std=c11 -O2 -Wall -Wextra -Werror -I"$L/include" "$PKG/native/pion_ffmpeg.c" "$PKG/native/pion_ffmpeg_driver_test.c" \
+    -L"$L/lib" -Wl,-rpath,"$L/lib" -lavfilter -lavformat -lavcodec -lswscale -lswresample -lavutil -lm -lpthread $SYSTEM -o "$W/nvidia"
+  "$W/nvidia" "$W/driver"
+
   # Pictures reach a VAAPI device through an old libva (before 2.21: no vaMapBuffer2) and a new one.
   cc -std=c11 -O2 -Wall -Wextra -Werror -I"$L/include" "$PKG/bundled/mock/vaapi_test.c" \
     -L"$L/lib" -Wl,-rpath,"$L/lib" -Wl,-rpath-link,"$L/lib" -lavutil -o "$W/vaapi_test"

@@ -55,7 +55,8 @@ pub fn channel_layouts() -> Array[String] {
   list_names(6)
 }
 
-/// Hardware acceleration kinds known to this FFmpeg build (`-hwaccels`), sorted by name.
+/// Hardware acceleration kinds known to this FFmpeg build (`-hwaccels`), sorted by name. Of the FFmpeg that comes along `cuda`
+/// is one only where this machine has a card of NVIDIA.
 pub fn hwaccels() -> Array[String] {
   list_names(7)
 }

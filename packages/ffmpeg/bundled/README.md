@@ -10,7 +10,7 @@ Builds of FFmpeg 9.0.3 that a program ships, so that its users install nothing. 
 | --- | --- | --- | --- | --- |
 | Linux x86_64, arm64 (glibc 2.31 or later); macOS arm64, x86_64 (11 or later); Windows x86_64 | `full` | `full-text` | `full-gpl` | `slim` |
 
-`pionc` downloads the archive, compares it with the SHA-256 in [`pion.toml`](../pion.toml), and puts the libraries beside the program and the licences into `licenses/ffmpeg/`. `prebuilt.tsv` lists the same archives, with the commit and the compiler they were built with. Those for Windows are `.tar.gz`, about 30% larger than the `.tar.xz` that all others are: `pionc` unpacks with the `tar` of the system, and that of Windows Server 2022 reads gzip and no xz.
+`pionc` downloads the archive, compares it with the SHA-256 in [`pion.toml`](../pion.toml), and puts the libraries beside the program and the licences into `licenses/ffmpeg/`. `prebuilt.tsv` lists the same archives, with the commit and the compiler they were built with. Those for Windows are `.tar.gz`, about 25% larger than the `.tar.xz` that all others are: `pionc` unpacks with the `tar` of the system, and that of Windows Server 2022 reads gzip and no xz.
 
 For iOS, Android and the other flavours below, or a build of your own, build it as [described](#build) and unpack it with `FFMPEG_ARCHIVE=<archive> sh bundled/fetch.sh <target> <flavour> ffmpeg-libs`. Then in the program's own `pion.toml` (a whole one: [`e2e/bundled/pion.toml`](../e2e/bundled/pion.toml)):
 
@@ -37,6 +37,7 @@ and copy the libraries next to the program, into the directory that `rpaths` nam
 | Files | all | mp4, m4a, mov, 3gp, mkv, mka, webm, ts, mp3, aac, wav, flac, ogg, gif, avi, images, subtitles (srt, ass, vtt, sup, idx), raw H.264, H.265, pictures and PCM; written only: DASH, segments |
 | Filters | all that LGPL allows | about 110 common ones |
 | Addresses (`open_url`) | `http`, `rtmp`, `rtsp`, `tcp`, `udp` and what FFmpeg has built in; with TLS (`https`, `rtmps`) on macOS, iOS and Windows, by the system's own; not on Linux and Android. No SRT, no RIST | `http`, `tcp`, `udp`, and `https` where `full` has it. No RTSP, no RTMP (which needs FLV) and no `tee` |
+| [Cards of NVIDIA](#nvidia), on Linux and Windows | decode, encode and scale | the same, but for MPEG-1 |
 
 `slim-av1` is `slim` with the AV1 encoder of `full`; see [AV1](#av1). All of them decode AV1.
 
@@ -47,11 +48,11 @@ FFmpeg has no H.264 or H.265 encoder of its own, and the usual ones, x264 and x2
 | System | Encoder |
 | --- | --- |
 | macOS, iOS | `h264_videotoolbox`, `hevc_videotoolbox` |
-| Windows | `h264_mf`, `hevc_mf`; `libopenh264` where Windows has no H.264 encoder, as on Windows Server without Media Foundation and the N editions |
+| Windows | `h264_mf`, `hevc_mf`; `libopenh264` where Windows has no H.264 encoder, as on Windows Server without Media Foundation and the N editions. By name also `h264_nvenc`, `hevc_nvenc` and `av1_nvenc`, on [a card of NVIDIA](#nvidia) |
 | Android | `h264_mediacodec`, `hevc_mediacodec` |
-| Linux | `libopenh264` (H.264 only). By name also `h264_vaapi`, `hevc_vaapi`, where the machine has libva, a driver and a device for it (not tried on one yet) |
+| Linux | `libopenh264` (H.264 only). By name also `h264_vaapi`, `hevc_vaapi`, where the machine has libva, a driver and a device for it (not tried on one yet), and `h264_nvenc`, `hevc_nvenc` and `av1_nvenc`, on [a card of NVIDIA](#nvidia) |
 
-`has_encoder` says whether a build contains an encoder, not whether this machine can run it: only `Writer::create` tells. On Android it can also fail on a machine that is too busy: the system gives a codec 1.5 s for each step of its start, and ends it after that.
+`has_encoder` says whether a build contains an encoder, not whether this machine can run it: only `Writer::create` tells. For those of NVIDIA it says whether they work here, since nearly every machine is without. On Android it can also fail on a machine that is too busy: the system gives a codec 1.5 s for each step of its start, and ends it after that.
 
 How far each target is proven:
 
@@ -69,6 +70,7 @@ How far each target is proven:
 | The system's own fonts, in the same two | two Chinese characters drawn without naming a font, and the pictures looked at. By CI: Ubuntu 26.04 with fontconfig, and a container without it; macOS 15 and 26; Windows Server 2022. By hand: Debian 12, Ubuntu 20.04 and 24.04, Fedora, macOS 27 |
 | `slim-text` | Linux x86_64: all of the tests above, and Chinese drawn by `subtitles` and `drawtext`. macOS arm64: the C tests, Chinese included. Windows x86_64: the same under wine, but for one refusal that wine words otherwise. iOS, Android, Linux arm64: built; not run, nor is `full-text` for iOS and Android |
 | AV1 encoding (`full`, `slim-av1`) | Linux x86_64, macOS arm64: the C tests with both. Windows x86_64: the same under wine. macOS x86_64: the same under Rosetta. Linux arm64: the C tests with `full`. iOS, Android: `full` built; not run |
+| Cards of NVIDIA | Linux x86_64, by hand on a Tesla T4 with the driver 580.82.07: the C tests; films of which every picture is known, encoded with `h264_nvenc` and `hevc_nvenc`, decoded, scaled, in 4K, in 10 bits, two at a time, and compared picture by picture; a card that fails in the middle. By CI: machines without a card and, with the system's FFmpeg, a driver that is played. Not tried: Windows and Linux arm64 with a card, and `av1_nvenc` |
 | VAAPI encoding | not verified on a device; copying pictures to one and back is tested with a mock libva, as before 2.21 (Debian 12, Ubuntu 24.04) and newer |
 
 libva is loaded when it is first used, so a Linux program starts without it. The Linux libraries need glibc 2.31 or later.
@@ -89,7 +91,7 @@ What it adds, in KB (1024 bytes), to the six libraries and to the packed archive
 | macOS arm64, `full` | 24,773 | 27,859 | +3,086 (+12%) | +978 |
 | Android arm64, `slim` | 11,177 | 14,459 | +3,282 (+29%) | +1,158 |
 
-That is why `slim` goes without. For Windows the packed archive is a `.tar.xz` here, and in the table [below](#text-and-subtitles) too; in the `.tar.gz` that it is now, the same takes about a third more.
+That is why `slim` goes without. For Windows the packed archive is a `.tar.xz` here, and in the table [below](#text-and-subtitles) too; in the `.tar.gz` that it is now, the same takes about a quarter more.
 
 How it compares, with one real clip (`tractor_1080p25`, 1920x1080, 690 pictures) on 12 threads of an Intel Xeon at 2.2 GHz under Linux. x264 and x265 are GPL and only in `full-gpl`; they are here to compare with. The quality is VMAF 95 for all, sizes and speeds there interpolated between four values of `crf`; one core and memory were measured at `crf` 35 for AV1, 23 for x264 and 26 for x265.
 
@@ -231,6 +233,31 @@ A program that would rather use Cisco's calls `ffmpeg::load_openh264("/absolute/
 4. reproduce the text of Cisco's licence, with these conditions, where it shows licences.
 
 Cisco's patent licence covers personal use and other unpaid use only.
+
+### NVIDIA
+
+The builds for Linux and Windows decode, encode and scale on [cards of NVIDIA](../README.md#graphics-cards-of-nvidia), with the driver that the machine has.
+
+**What is NVIDIA's in here, and on what terms**: four source files, the headers `dynlink_cuviddec.h`, `dynlink_nvcuvid.h` and `nvEncodeAPI.h` and FFmpeg's filter `vf_scale_cuda.c`, all under the MIT licence: anybody may use them, change them and pass them on, in closed programs too, as long as the text of the licence goes along, which is in `licenses/nvidia.txt`.
+
+- **The headers** come from [nv-codec-headers](https://github.com/FFmpeg/nv-codec-headers) 12.0.16.2, which FFmpeg's developers keep for this. Two more of its files go in, `dynlink_cuda.h` and `dynlink_loader.h`, under the same licence. All five only say how to call the driver; nothing of the driver is in them.
+- **Nothing here is nonfree**, and `build.sh` never says `--enable-nonfree`. FFmpeg's configure asks for that with NVIDIA's own compiler and its SDK (`--enable-cuda-nvcc`, `--enable-cuda-sdk`). Neither is used: clang compiles the scaling for the card (`--enable-cuda-llvm`), and the headers take the place of the SDK. So the licences of the builds are the same as before.
+- **The driver is not part of it.** It comes with the card, from NVIDIA, under NVIDIA's own terms. Nothing links to it: a program starts without it, and loads it out of the system when it is needed (`libcuda.so.1`, `libnvcuvid.so.1`, `libnvidia-encode.so.1`; `nvcuda.dll`, `nvcuvid.dll`, `nvEncodeAPI64.dll`).
+- **The oldest driver that encodes** is 520.56.06 on Linux and 522.25 on Windows, as the headers say. Newer headers would ask for a newer driver, those of version 13.0 for 570, and have nothing that is used here.
+- **Of FFmpeg's `scale_cuda`** only what the package asks for is in here: `bicubic`, to the format of the pictures or to NV12. The driver compiles the whole of it when the first film is scaled. With all of FFmpeg's 624 parts that took it 10 s beside a Tesla T4, with the 66 that are left about 1 s.
+
+What it adds, in KB (1024 bytes):
+
+| | The six libraries before | With NVIDIA | More | The packed archive |
+| --- | ---: | ---: | ---: | ---: |
+| Linux x86_64, `slim` | 15,697 | 15,913 | +216 (+1.4%) | +28 |
+| Linux x86_64, `full` | 35,047 | 35,260 | +213 (+0.6%) | -100 |
+| Linux arm64, `slim` | 12,124 | 12,328 | +204 (+1.7%) | +51 |
+| Linux arm64, `full` | 27,811 | 28,020 | +209 (+0.8%) | -51 |
+| Windows x86_64, `slim` | 15,155 | 15,350 | +195 (+1.3%) | -121 |
+| Windows x86_64, `full` | 34,755 | 34,954 | +199 (+0.6%) | -431 |
+
+With these builds the archives are packed harder too (`xz -9`, and `libdeflate-gzip -12` for Windows), which makes up for most of it.
 
 ## Build
 

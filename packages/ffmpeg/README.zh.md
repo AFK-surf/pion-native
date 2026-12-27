@@ -607,12 +607,12 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
   - MP4 同一时间只显示一条：几条重叠时，会合成一条，包含所有文字。文件开始之前就出现的字幕，从文件开头算起；那时已经结束的不会给出。文件里只有字幕时，至少要有一条能显示出文字，否则不会产生文件（`COPY_EMPTY`）。
   - ASS 的时间精确到 10 毫秒，SubRip 和 WebVTT 精确到 1 毫秒。文字必须是 UTF-8（或者带字节顺序标记的 UTF-16），否则是 `InvalidData`。藏在画面数据里的隐藏字幕（closed captions）用 [`read_captions`](#隐藏字幕read_captions) 读。
 - **ASS 脚本的颜色**：从 FFmpeg 8 开始，如果脚本的 `[Script Info]` 里没有 `YCbCr Matrix: None`，`subtitles` 和 `ass` 会按「有限范围」给文字上色，在 RGBA 画面上也一样：白色变成 235，黑色变成 16。解决办法是在滤镜前面加 `format=yuv444p,`，或者把那一行写进脚本。SRT 文件不受影响。
-- **硬件编码**：`h264_videotoolbox`、`h264_mf` 之类和普通编码器一样接收画面。在 Windows 上，不写名字时会先试着打开一次 `h264_mf`，打不开就换成 `libopenh264`。在 Mac 上，芯片编不了的 H.264 会自动改用苹果的软件编码器，写了 `h264_videotoolbox` 也一样：宽或高超过 4096 时；机器没有编码芯片时（例如虚拟机）；芯片没有空位时，它同时只编大约 30 部片子，所有程序加在一起算。它慢一些，不认画质，只认码率。不想用它，就写 `options: [("allow_sw", "0")]`，这样的画面就会报错。HEVC 要写 `options: [("allow_sw", "1")]` 才会改用它，不写就是这个报错。只接收显存里画面的编码器（`h264_vaapi`），会由这个包把画面复制到系统默认的设备上；没有这样的设备时，`Writer::create` 失败。`h264_nvenc` 和 `hevc_nvenc`（8 位和 10 位）在 Tesla T4 上测过。VAAPI 编码还没有在真实设备上试过。
+- **硬件编码**：`h264_videotoolbox`、`h264_mf` 之类和普通编码器一样接收画面。在 Windows 上，不写名字时会先试着打开一次 `h264_mf`，打不开就换成 `libopenh264`。在 Mac 上，芯片编不了的 H.264 会自动改用苹果的软件编码器，写了 `h264_videotoolbox` 也一样：宽或高超过 4096 时；机器没有编码芯片时（例如虚拟机）；芯片没有空位时，它同时只编大约 30 部片子，所有程序加在一起算。它慢一些，不认画质，只认码率。不想用它，就写 `options: [("allow_sw", "0")]`，这样的画面就会报错。HEVC 要写 `options: [("allow_sw", "1")]` 才会改用它，不写就是这个报错。只接收显存里画面的编码器（`h264_vaapi`），会由这个包把画面复制到系统默认的设备上；没有这样的设备时，`Writer::create` 失败。`h264_nvenc` 和 `hevc_nvenc` 用的是 [NVIDIA 显卡](#nvidia-显卡)。VAAPI 编码还没有在真实设备上试过。
 - **硬件解码**：在 `ReadOptions` 里写 `hardware: ffmpeg::Hardware::Auto`，如果有 VideoToolbox、VAAPI、Direct3D 11 或 CUDA 设备，而且 FFmpeg 能用它解这条流，就交给它，否则用 FFmpeg 自己的解码器；`Reader::uses_hardware` 说明是不是芯片或显卡在解：用 FFmpeg 自己的解码器时是 `false`；Mac 上没有芯片能解 HEVC 时（例如在虚拟机里），VideoToolbox 会改用苹果的软件来解，这时也是 `false`。
   - 少数 H.264 和 HEVC 影片的流里写明要裁掉画面的左边或上边。在苹果系统上，这种影片用 FFmpeg 自己的解码器，因为 VideoToolbox 给出的画面裁错了位置。
   - 在 Mac 上，开放 GOP 的 H.264 每次跳转都要重开 VideoToolbox 解码器，以免旧参考画面弄坏新画面。跳到任意位置、解出那张画面要多久，在一台 M4 的 Mac mini 上量过，片子是 3840 x 2160、每秒 60 张、40 Mbit/s、每秒一个关键帧（各跳 12 次，取中间值）：这种 H.264 用显卡 266 毫秒，软件解码 124 毫秒；10 位的 HEVC 反过来，显卡 76 毫秒，软件解码 205 毫秒。所以在 H.264 里拖动找画面时不要开 `hardware`。
   - 设备在影片中途出错时，FFmpeg 自己的解码器从上一个关键帧接手，一直用到影片结束：画面不缺也不重复，只是下一张要多等一会儿，相当于从那个关键帧重新解码过来。为此 `Reader` 会保留从上一个关键帧起的数据包，最多 64 MiB；两个关键帧之间超过这个量时，`Reader::read_frame` 会返回设备的错误。
-  - 用 VideoToolbox 和 CUDA 测过（Tesla T4，FFmpeg 6.1）。T4 解出的 H.264、VP9，以及 8 位和 10 位的 HEVC，和 FFmpeg 自己的解码器一个比特都不差；MPEG-2 和 Motion JPEG 有个别像素点最多差 11（满值 255）。T4 上测的是影片中途真实发生的故障，VideoToolbox 上是模拟的故障。VAAPI 和 Direct3D 11 还没有在真实设备上试过。
+  - 用 VideoToolbox 和 CUDA 测过（Tesla T4，用的是 FFmpeg 6.1 和自带的这一份）。T4 解出的 H.264、VP9，以及 8 位和 10 位的 HEVC，和 FFmpeg 自己的解码器一个比特都不差；MPEG-2 和 Motion JPEG 有个别像素点最多差 11（满值 255）。T4 上测的是影片中途真实发生的故障，VideoToolbox 上是模拟的故障。VAAPI 和 Direct3D 11 还没有在真实设备上试过。
   - 它默认关闭：它省的主要是 CPU 的工作量，不一定更快。在一台同时忙着别的事的 Apple M5 Max 上，把 10 秒 3840 x 2160、每秒 30 帧的视频解成 RGBA：H.264 的 CPU 时间从 8.0 秒降到 0.9 秒，10 位 HEVC 从 26.2 秒降到 12.9 秒，但 H.264 并没有更早完成。帧是 `Bytes`，所以画面最后都会回到普通内存；在苹果系统上也[可以留在显存里](#画面留在显存里surfaces)。在 Android 上没有变化：MediaCodec 不在这几种之内。
 - **网络**（`open_url`）：只有 `Reader`、`Writer`、`Remuxer` 和 `Transcoder` 的 `open_url` 会去连接别人。它们只用一份名单里的协议，播放列表、跳转或 `tee`（同时写到几个地方的格式）指向别处时也一样。不写名单，就由地址决定：比如 `https` 的地址绝不会转到 `http`。
   - 每个要等对方的调用，超过 `timeout_ms`（默认 10 秒，0 表示一直等）就放弃，返回 `NET_TIMEOUT`。还在打开时，别的线程可以用 `Cancel` 中止；打开之后用 `close`。
@@ -637,7 +637,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 - **不带过去的**：输入里的其他数据。一次写出很多文件的格式（`hls`、`dash`）是 `BadArg`，请用 `Writer`。
 - **硬件端到端转码**：在 `Clip` 上写 `hardware: ffmpeg::Hardware::Auto`（或在 `transcode` 上写 `hardware=ffmpeg::Hardware::Auto`），并在 `VideoConfig.encoder` 写明硬件编码器——例如：
   - Mac：`ffmpeg::transcode("in.mp4", "out.mp4", video=Some(ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "hevc_videotoolbox" }), hardware=ffmpeg::Hardware::Auto)`
-  - NVIDIA（Linux 上需用[系统里的 FFmpeg](#用系统里的-ffmpeg) `prebuilt = "none"`，自带的 Linux 包只含 VAAPI、不含 CUDA/NVENC）：`ffmpeg::transcode("in.mp4", "out.mp4", video=Some(ffmpeg::VideoConfig::{ ..ffmpeg::video_config(width=1920, height=1080), encoder: "h264_nvenc", pixel_format: "nv12" }), hardware=ffmpeg::Hardware::Auto)`
+  - [NVIDIA 显卡](#nvidia-显卡)（Linux 和 Windows）：`ffmpeg::transcode("in.mp4", "out.mp4", video=Some(ffmpeg::VideoConfig::{ ..ffmpeg::video_config(width=1920, height=1080), encoder: "h264_nvenc" }), hardware=ffmpeg::Hardware::Auto)`
   解码器和编码器在同一张卡上、且没有用户滤镜、旋转、裁剪或色彩转换时，画面直接留在显存里不经过内存来回拷贝（NVIDIA 的 `scale_cuda` 与 Linux 的 `scale_vaapi` 也在显存内缩放；Mac 改尺寸时会取回内存走软缩放，保证像素偏移 `< 0.1 px`）。在 Mac（M5 Max）上开启 `Hardware::Auto` 可省 66%–95% 处理器时间：同尺寸 4K H.264 → 4K HEVC 耗时基本持平（1.04 倍），4K 10 位 HEVC 缩到 1080p H.264 反而快 1.75 倍，但 1080p H.264 缩到 720p H.264 因需取回内存软缩放，用时会多 41%（802 → 570 fps），因此默认仍为 `Hardware::Off`。硬件解码中途出错时自动无缝退回软解，成片帧数、时间戳和画面不变。`Transcoder::hardware()` 返回 `{ decode, scale, encode, zero_copy }`。`decode` 和 `encode` 说的是实际由谁来做，和解码器、编码器叫什么名字无关：芯片做不了、改由苹果软件来做的，都是 `false`；Windows 上的 `h264_mf` 是微软的软件编码器，所以 `encode` 是 `false`。写 `options: [("hw_encoding", "1")]`，`h264_mf` 就用显卡来编，没有能用的显卡会报错；这一项还没有在有显卡的 Windows 上试过。
 - **选哪条流**：不写 `map` 时，和 `ffmpeg` 一样，选画面最大的视频和声道最多的声音。
 - **画质**：没写 `bit_rate`，也没写编码器的画质选项时，和 `ffmpeg` 一样用编码器自己的默认值。`mpeg4`、`libopenh264`，还有系统和显卡的编码器，默认值都是不管多大尺寸用同一个很小的码率；对它们，这里按尺寸和帧率给一个合适的码率，或者按画质来编（见 [H.264](#没有-x264-时的-h264)）。
@@ -660,7 +660,9 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 | --- | --- |
 | macOS | `h264_videotoolbox`，系统自带 |
 | Windows | `h264_mf`，系统自带（Media Foundation）；系统里没有时用 `libopenh264`，例如 Windows Server 和 N 版 |
-| Linux | `libopenh264`。要用显卡（`h264_vaapi`），得写明名字 |
+| Linux | `libopenh264` |
+
+要用显卡来编，得写明编码器的名字：Linux 上是 `h264_vaapi`，Linux 和 Windows 上都有 [`h264_nvenc`](#nvidia-显卡)。
 
 同样大小时，它们的画质不如 x264，所以默认多给一些码率。下面拿 `ffmpeg -i in out.mp4`（x264）的结果来比，用了三段 1920x1080 的影片，长 5 到 10 秒。VMAF 表示保留了多少原片的画质，满分 100：
 
@@ -674,6 +676,26 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
 也就是说，文件是 x264 的 1.2～2.8 倍大，画质最多比它低 4 分，有时更好。`h264_videotoolbox` 是在 Apple 芯片的 Mac 上测的；Intel 的 Mac 不能按画质来编，会按尺寸和帧率给码率，这种情况没有测过。想自己定码率，就写 `VideoConfig.bit_rate`。想要文件最小，用 [AV1](bundled/README.md#av1)（英文）：`encoder: "libsvtav1"`，除了 `slim`，每一份里都有；你的程序可以是 GPL 的话，也可以用 x264。
 
 **画面最大能多大**：在 Mac 上，宽或高超过 4096 时，编码的不再是芯片，而是苹果的软件编码器，按码率来编，慢一些（试到 7680x4320）。编成 HEVC 时，芯片收得下这么大的画面，写 `encoder: "hevc_videotoolbox"`：3 秒 5120x2880、每秒 60 张的画面，这样编用了 4 秒；用苹果的软件编成 H.264，用了 22 秒和 27 秒；用 x264 的默认设置，用了 15 秒和 14 秒（在一台同时忙着别的事的 M5 Pro 上各试两次）。在 Windows 上最大 8192x4320，竖着也行（在 Windows 11、Windows Server 2022 和 2025 上量的，更老的可能小一些）。在 Linux 上，还有系统不带编码器的 Windows 上，像素总数最多和 4096x2304 一样多，竖着也行。更大的，例如 Linux 上的 5K 录屏、8K 影片，会报错，并告诉你怎么办：先缩小，`filter="scale=3840:-2"`；或者改用 AV1，`encoder: "libsvtav1"`（`slim` 里没有）；或者用 x264，它没有这个限制，写 [`prebuilt = "gpl"`](#带哪一份-ffmpeg) 或者用[系统里的 FFmpeg](#用系统里的-ffmpeg)。太小的也不行：`libopenh264` 至少要 16x16；`h264_mf` 的宽和高都要超过 32，不够时，报错会叫你改用 `libopenh264`。
+
+### NVIDIA 显卡
+
+在 Linux 和 Windows 上，自带的 FFmpeg 也能用 NVIDIA 显卡解码、编码和缩放。除了 NVIDIA 自己的驱动，什么都不用装；要编码的话，驱动在 Linux 上要 520.56.06 或更新，在 Windows 上要 522.25 或更新。程序要用硬件，或者问到下面几个编码器时，才会去找它。没有显卡，或者显卡、驱动太旧，影片就和以前一样由处理器来解、来编，也不会打印任何东西。
+
+```pion
+// The card where there is one that encodes H.264, else what this system has
+let encoder = if ffmpeg::has_encoder("h264_nvenc") { "h264_nvenc" } else { "" }
+let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(width=1280, height=720), encoder }
+ffmpeg::transcode("in.mp4", "out.mp4", video=Some(video), hardware=ffmpeg::Hardware::Auto)?
+```
+
+- **编码**：写明编码器的名字才会用显卡：`h264_nvenc`、`hevc_nvenc`，较新的显卡还有 `av1_nvenc`。这台机器的显卡能不能编，问 `has_encoder`：它会试着打开一次，要半秒左右，能用就记住。用不了还写它的名字，就会报错并说明原因，不会换成别的编码器。
+- **画质和颜色**：没写 `bit_rate` 时按画质来编（[实测](#没有-x264-时的-h264)）。HDR 影片请写 `hevc_nvenc` 或 `av1_nvenc`，它们会保留 10 位；`h264_nvenc` 只编成 8 位。
+- **解码**：`Hardware::Auto` 会把机器上其他设备不解的影片交给它（先问 VAAPI 和 Direct3D 11）；写了它的编码器时，全都交给它。它能解 H.264、H.265、VP8、VP9、MPEG-2、MPEG-4、VC-1 和 Motion JPEG，具体看显卡。AV1 总是由处理器来解。
+- **解码和编码都用它**，最快：画面一直留在显存里，缩放也在那里做。1920x1080 缩到 1280x720，30 秒、每秒 30 张的影片，Tesla T4 用了 1.7 秒，那台机器自己的两个核用了 20.4 秒。在一台机器上第一次用显卡缩放，要多等 1 秒左右：驱动要先编译缩放用的程序，编好就留着，以后不用再等。只取一张画面，用显卡不划算：第一张要等 0.44 秒，不用显卡是 0.10 秒。
+- **同时编好几部**：很多显卡同时只能编几部，所有程序加在一起算。再多一部就会报错，并说明是这个原因。
+- **在容器里**，显卡的驱动要带上管视频的部分，Docker 里写 `NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`。没带的话，这几个编码器就算没有。
+- **许可**：里面有四个源码文件是 NVIDIA 的：头文件 `dynlink_cuviddec.h`、`dynlink_nvcuvid.h`、`nvEncodeAPI.h`，还有 FFmpeg 里的 `vf_scale_cuda.c`。四个都按 MIT 许可带着：谁都可以用、可以改、可以转发，闭源的程序也行，只要带上许可的原文。`pionc build` 会把原文放在你的程序旁边，就是 `licenses/ffmpeg/nvidia.txt`。显卡驱动不在里面。
+- 以上都在 Linux 上用 Tesla T4 测过。装了这种显卡的 Windows 没有试过；`av1_nvenc` 也没有试过，T4 没有这个功能。
 
 ### 不重新编码的复制（`Remuxer`、`remux`）
 
@@ -1287,11 +1309,11 @@ prebuilt = "text"
 
 | 系统 | 不写 | `text` | `gpl` | `slim` |
 | --- | ---: | ---: | ---: | ---: |
-| Linux x86-64 | 11.8, 34 | 12.6, 37 | 14.5, 52 | 4.9, 15 |
-| Linux arm64 | 10.1, 27 | 10.9, 30 | 13.0, 38 | 4.1, 12 |
+| Linux x86-64 | 11.7, 34 | 12.5, 37 | 14.5, 52 | 4.9, 16 |
+| Linux arm64 | 10.1, 27 | 10.9, 30 | 13.0, 38 | 4.2, 12 |
 | macOS arm64 | 9.4, 28 | 10.1, 30 | 11.6, 38 | 3.5, 11 |
 | macOS x86-64 | 12.1, 37 | 13.0, 39 | 14.8, 53 | 4.6, 15 |
-| Windows x86-64 | 14.8, 34 | 15.8, 37 | 19.0, 52 | 6.1, 15 |
+| Windows x86-64 | 14.3, 34 | 15.4, 37 | 18.4, 52 | 6.0, 15 |
 
 ### 下载不下来的时候
 
@@ -1303,11 +1325,11 @@ export PION_PREBUILT_MIRROR=https://gh-proxy.com/
 
 2026 年 12 月 26 日从大陆各试了 46 次，GitHub 通了 35 次，这个镜像通了 45 次。它不是我们的，说不定哪天就没了；但它没法把文件换掉，下载完照样核对 SHA-256。PowerShell 里写成 `$env:PION_PREBUILT_MIRROR = "https://gh-proxy.com/"`。
 
-都不行的话，用别的办法从[发布页](https://github.com/AFK-surf/pion-native/releases/tag/ffmpeg-bundled-9.0.3-7)把你的系统对应的压缩包拿过来，按完整地址放进一个文件夹。名字里是 `-full` 的，就是不写那一行时用的；`-full-text` 是 `text`，`-full-gpl` 是 `gpl`。比如文件夹是 `/srv/mirror`：
+都不行的话，用别的办法从[发布页](https://github.com/AFK-surf/pion-native/releases/tag/ffmpeg-bundled-9.0.3-8)把你的系统对应的压缩包拿过来，按完整地址放进一个文件夹。名字里是 `-full` 的，就是不写那一行时用的；`-full-text` 是 `text`，`-full-gpl` 是 `gpl`。比如文件夹是 `/srv/mirror`：
 
 ```sh
-mkdir -p /srv/mirror/github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-7
-cp ffmpeg-linux-x86_64-full.tar.xz /srv/mirror/github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-7/
+mkdir -p /srv/mirror/github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-8
+cp ffmpeg-linux-x86_64-full.tar.xz /srv/mirror/github.com/AFK-surf/pion-native/releases/download/ffmpeg-bundled-9.0.3-8/
 export PION_PREBUILT_MIRROR=file:///srv/mirror/
 ```
 

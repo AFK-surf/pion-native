@@ -683,7 +683,7 @@ Licence of the linked FFmpeg build (for example `GPL version 2 or later`), which
 pub fn has_encoder(name : String) -> Bool
 ```
 
-Whether this FFmpeg build has the encoder of that name (`libx264`, `h264_videotoolbox`, `aac`).
+Whether this FFmpeg build has the encoder of that name (`libx264`, `h264_videotoolbox`, `aac`). Of the FFmpeg that comes along, `h264_nvenc`, `hevc_nvenc` and `av1_nvenc` count only where this machine has a card of NVIDIA that encodes so.
 
 ### `has_decoder`
 
@@ -752,8 +752,8 @@ What becomes of HDR pictures (PQ and HLG: those of phones, films, game consoles)
 pub enum Hardware {
   /// FFmpeg's own decoders, on the processor.
   Off
-  /// The system's video hardware for every stream it takes, FFmpeg's own decoders for the others and for the rest of a
-  /// film in which the hardware fails.
+  /// The system's video hardware or a graphics card for every stream it takes, FFmpeg's own decoders for the others and for
+  /// the rest of a film in which the hardware fails.
   Auto
 }
 ```
@@ -3548,7 +3548,7 @@ Standard channel layout names known to this FFmpeg build (`-layouts`), sorted by
 pub fn hwaccels() -> Array[String]
 ```
 
-Hardware acceleration kinds known to this FFmpeg build (`-hwaccels`), sorted by name.
+Hardware acceleration kinds known to this FFmpeg build (`-hwaccels`), sorted by name. Of the FFmpeg that comes along `cuda` is one only where this machine has a card of NVIDIA.
 
 ## live
 

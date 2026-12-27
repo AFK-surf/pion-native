@@ -300,14 +300,15 @@ class Tasks(unittest.TestCase):
 
     def test_moving(self):
         c = Core(4)
-        # The first has stopped on this thread. The others have no number,
-        # stopped on another thread, or have no thread number to compare with.
+        # The first has stopped on this thread. The second keeps another one
+        # for itself. The others stopped on another thread, or have no thread
+        # number to compare with.
         for i, (nth, number) in enumerate([(35, 3), (0, 3), (35, 4), (32, 0)], 1):
             t = 0x4000 + 256 * i
             c.put(t + 32 + 56, "II", 1, nth)
             c.put(t + 96 + 64, "I", number)
         report = Listing(c).report()
-        self.assertIn("1 task waits, 0 run, 3 switching", report)
+        self.assertIn("1 task waits, 1 runs, 2 switching", report)
         self.assertIn("    1  aio::Io::sleep", report)
         self.assertNotIn("incomplete", report)
 

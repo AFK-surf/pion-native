@@ -1242,7 +1242,7 @@ static void one_by_chance(int64_t io, int plain, unsigned *x) {
   pion_rc_dec(gate);
 }
 static void test_chan_by_chance(int64_t io, int plain) {
-  unsigned x = (unsigned)now_us() | 1;
+  unsigned x = by_chance();
   for (int i = 0; i < BY_CHANCE; i++) one_by_chance(io, plain, &x);
 }
 /* The tasks of one thread get what comes in the order in which they waited, also those that came while the first one was on

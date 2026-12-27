@@ -4,16 +4,17 @@
  * some of them: so there the child does what needs neither. */
 int32_t pion_aio_test_hold(int32_t kind, _Atomic int32_t *has);
 void pion_aio_test_lock_unlisted(void), pion_aio_test_lock_backwards(void);
-/* The child ends well, or this test does not. One that stands still ends by its alarm. */
+/* The child ends well, or this test does not. One that stands still ends by its alarm, and one whose only thread ended somewhere else with 0. */
+enum { WENT_WELL = 17 };
 static void child_does(pid_t child, void (*f)(void)) {
   int how;
   if (!child) {
     alarm(20);
     f();
-    _exit(0);
+    _exit(WENT_WELL);
   }
   CHECK(waitpid(child, &how, 0) == child);
-  IS(how, 0);
+  IS(WIFEXITED(how) ? WEXITSTATUS(how) : -how, WENT_WELL);
 }
 /* The same in a child of the child, before that one does it: Pion's `std/proc` starts what is to outlive the program that way. */
 static void (*g_does)(void);

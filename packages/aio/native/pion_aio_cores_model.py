@@ -13,7 +13,11 @@ A thread that runs may at any time start a task, put one that it woke into its r
 (it makes no step), or wait, and a guest may be done and leave. One that sleeps may at any time go on because something came
 for one of its own tasks. One step is one access to what the threads share; what is under a seat's `mu` is one step, the Io's
 lock is a lock. All accesses that matter are seq_cst in C, so one order of all steps is right. That a task is taken out of
-a hand (`soon_rob`) is one step here, too: `test_woken_robbed` is for how.
+a hand (`soon_rob`) is one step here, too: `test_woken_robbed` is for how. And a thread here is whoever goes on with its tasks:
+that another one may take over from one that computes is what `pion_aio_held_model.py` is for.
+
+A thread without a seat (`X0`, `X1`), as who opened a group is where `Auto` took `Fibers`, only starts tasks (`group_home`). It puts
+them at the first thread that was hired, which may sleep just then, or hires that one.
 
   pion_aio_cores_model.py                 all setups, and each fix taken back in turn, which has to be found
   pion_aio_cores_model.py -s              without the biggest setups
@@ -31,7 +35,7 @@ import itertools, os, sys, time
 from collections import deque
 
 # setup: Ios as (hired at the start, most hired); guests as the Ios each has a group in; tasks that may be started; those that
-# may be woken; and the guests that may leave
+# may be woken; the guests that may leave; and how many threads without a seat start tasks, too
 SETUPS = {
     'one':   dict(ios=[(2, 2)], guests=[(0,), (0,)], tasks=3),
     'hire1': dict(ios=[(0, 1)], guests=[(0,), (0,)], tasks=3),
@@ -55,6 +59,10 @@ SETUPS = {
     # a hired one starts one for the second guest, which so looks on, and may not take what the other one keeps
     'held':  dict(ios=[(2, 2)], guests=[(0,), (0,)], tasks=[(0, 3)], wakes=1, acts=['keeps']),
     'leads': dict(ios=[(1, 1)], guests=[(0,)], tasks=0, wakes=1, acts=['leads']), # the one that sends for all others next
+    # and these without a guest, started from outside
+    'out1':  dict(ios=[(0, 1)], guests=[], tasks=4, out=1),
+    'out2':  dict(ios=[(0, 2)], guests=[], tasks=2, out=2),
+    'out3':  dict(ios=[(1, 2)], guests=[], tasks=2, wakes=1, out=1),
 }
 # each is one thing the code does; without it the model has to find a state that must not be: in the setup named here
 FIXES = {
@@ -87,12 +95,14 @@ FIXES = {
     'rests':    ('home',  'a woken one is left at its thread only if that has nothing to do'),
     'at once':  ('home',  'whoever leaves it there finds that out and does it in one go, with that thread\'s `mu`'),
     'after':    ('home',  'who has something to do again says so, and then looks what was left there'),
+    'own seat': ('out1',  'who sleeps is called for what lies at its own seat, too: a thread without one puts it there'),
+    'outside':  ('out2',  'who hires the first one calls again as well: its own task may be refused behind that'),
 }
 BIG = {'one', 'hire2', 'apart', 'mixed', 'may', 'held'}
 PARTS = {'one': list(itertools.combinations_with_replacement([(0, 2), (0, 3), (1, 2), (1, 3), (2, 2), (3, 3)], 3))}
 
 class Model:
-    def __init__(self, ios, guests, tasks, wakes=0, leaves=(), acts=(), off=()):
+    def __init__(self, ios, guests, tasks, wakes=0, leaves=(), acts=(), out=0, off=()):
         self.on = {k: k not in off for k in FIXES}
         self.stays = wakes > 0 # who looks in vain may do so again: only then, or there would be ten times as many states
         self.leaves = leaves   # these guests may
@@ -111,6 +121,8 @@ class Model:
             self.threads.append([])
             for k in g:
                 self.threads[-1].append(len(self.seats)); self.seats.append((k, len(self.threads) - 1, 0))
+        self.out = len(self.threads) # from here on they have no seat
+        self.threads += [[] for _ in range(out)]
         self.of_io = [[i for i, s in enumerate(self.seats) if s[0] == k] for k in range(self.nio)]
         # seat: idle, on the list, tuple of roots that lie there, how many in the ring, one in the hand, seen there by whoever
         # looks. io: lock, watched, nfresh, nidle, hiring, nhired, laid, guests
@@ -124,7 +136,7 @@ class Model:
                 there = left[k] > 0; left[k] -= there
             S.append((0, int(there), (), 0, 0, 0))
         for t, own in enumerate(self.threads):
-            there = S[own[0]][1]
+            there = not own or S[own[0]][1]
             T.append((('run',) if there else ('none',), 0, 0, 0, 0, 0, 0))
         I = tuple((-1, 0, 0, 0, 0, n, 0, sum(k in g for g in guests)) for k, (n, _) in enumerate(ios))
         # the watch: whether it has to look, pc, somebody runs, somebody keeps one, for each thread whether it had one at the last
@@ -142,7 +154,9 @@ class Model:
         k = self.seats[w][0]
         return I[k][6] and self.takes(I, w) and any(v != w and S[v][3] for v in self.of_io[k])
     def sees(self, S, I, w):
-        return self.rings(S, I, w) or any(v != w and S[v][1] and self.lies_for(S, v, w) for v in self.of_io[self.seats[w][0]])
+        return self.rings(S, I, w) or any((v != w or self.on['own seat']) and S[v][1] and self.lies_for(S, v, w) for v in self.of_io[self.seats[w][0]])
+    def outside(self): return self.out < len(self.threads)
+    def begins(self, S, t): return self.outside() and any(S[v][2] for v in self.threads[t]) # `fresh_here`
 
     def next(self, st):
         """(what happens, state) for each step any thread can do."""
@@ -184,7 +198,7 @@ class Model:
                 what, s = more[0]
             if what == 'locks': yield from self.step(s, t)
             else: yield what, s
-    def name(self, t): return ('H%d' % t) if t < self.nh else 'G%d' % (t - self.nh)
+    def name(self, t): return ('H%d' % t) if t < self.nh else 'G%d' % (t - self.nh) if t < self.out else 'X%d' % (t - self.out)
 
     def step(self, st, t):
         S, I, T, (left, wakes), W = st
@@ -217,6 +231,17 @@ class Model:
             T_[o] = (p, a, b, 1, *more) if o == t else (p, 1, 1, c, *more)
 
         if op == 'none': return []
+        if op == 'run' and t >= self.out: return [('wants to start one', go(('outside', 0), left=left - 1))] if left else []
+        if op == 'outside': # `group_home`, then `fresh_add`
+            k, v = 0, self.of_io[0][0]
+            if pc[1] == 0: return lock(k, ('outside', 1)) if I[k][NHIRED] or not I[k][HIRING] else []
+            if pc[1] == 1 and I[k][NHIRED]: io(k, LOCK, -1); return [('knows where to', go(('outside', 2)))]
+            if pc[1] == 1:
+                io(k, HIRING, 1); io(k, LOCK, -1); T_[0] = (('born', 0), 0, 0, 0, 0, 0, 0)
+                return [('hires H0', go(('hired', 0, k, 0, ('outside', 2))))]
+            no = ('is refused', go(('run',)))
+            S_, I_, T_ = list(S), list(I), list(T)
+            seat(v, LIE, S[v][LIE] + (v,)); return [no, (f'starts one at seat {v}', go(('add', v, 0, len(S[v][LIE]))))]
         if op == 'run':
             if W: # it is one switch further
                 for v in own: seat(v, NOTED, 0)
@@ -375,13 +400,14 @@ class Model:
                 if T[new][0][0] == 'born': return []
                 return lock(k, ('hired', new, k, 1, then))
             io(k, HIRING, 0); io(k, LOCK, -1)
-            if I[k][HIRING] == 2: return [('has hired, and somebody else asked', go(('call', 0, k, 1, then)))]
+            if I[k][HIRING] == 2 and (then[0] != 'outside' or self.on['outside']): return [('has hired, and somebody else asked', go(('call', 0, k, 1, then)))]
             return [('has hired', go(then))]
         if op == 'idle':
             i, a = pc[1], pc[2]
             some = pc[3] if len(pc) > 3 else 0 # 1: it looks again soon, 4: it was called to look, 8 and 16: see `spin`, 32: beside the one that looks
             if i == len(own): some &= 3
             if i == len(own) and some & 2: return [('goes on', go(('late', 0, some & 1)))]
+            if i == len(own) and self.begins(S, t): return [('sees that one was put at its seat', go(('begin', 0, 1)))]
             if i == len(own): return [('sleeps' + (' a little' if some else ''), go(('ask', some)))]
             v = own[i]; k = self.seats[v][0]
             nxt = ('idle', i + 1, 0, some)
@@ -547,7 +573,7 @@ class Model:
             elif poked: r.append(('wakes', go(('begin', len(own) if posted else 0, 1), poked=0, posted=0, ready=1 if posted else ready)))
             else:
                 r.append(('goes on with a task that waited', go(('busy', 0), ready=int(bool(W)))))
-                if pc[1]: r.append(('looks again', go(('idle', 0, 0))))
+                if pc[1]: r.append(('looks again', go(('begin', 0, 1) if self.outside() else ('idle', 0, 0))))
             return r
         if op == 'busy':
             i = pc[1]
@@ -591,8 +617,9 @@ class Model:
                 if not W[0] or not self.on['watch']: return f'{self.name(t)} computes and keeps one, and nobody looks'
                 if W[5] > 1: return f'{self.name(t)} computes and keeps one, and it was there at two looks'
         for v, (idle, listed, lie, ring, *_) in enumerate(S):
-            if T[self.seats[v][1]][0][0] != 'run': continue
             k = self.seats[v][0]
+            if lie and k not in lies and T[self.seats[v][1]][0] == ('ask', 0): return f'a task lies at seat {v}, whose thread sleeps'
+            if T[self.seats[v][1]][0][0] != 'run': continue
             for x in self.of_io[k] if ring and k not in rings else ():
                 if x != v and self.seats[x][1] in rest and S[x][1] and self.takes(I, x):
                     return f'one that was woken lies at seat {v}, whose thread computes, and {self.name(self.seats[x][1])}, which may run it, sleeps'

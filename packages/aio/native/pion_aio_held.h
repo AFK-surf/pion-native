@@ -1,0 +1,384 @@
+/* What becomes of the others while one task keeps their thread for itself. A part of `pion_aio.c`, behind `pion_aio_move.h`. On
+ * Linux, for the threads that an Io hires, and only where these have an epoll set (`RINGLESS`), which any thread may ask.
+ *
+ * With threads the system gives everybody a turn, whatever one of them does. Tasks have to give up their thread by themselves,
+ * and one that computes for long, or sleeps in something that the library knows nothing of, does not: all others of its thread
+ * would be late, or wait for ever where it waits for one of them. So `stall_watch` looks every `HELD_MOST` whether a thread is at the
+ * same task as before and outside (`pion_aio_gate.h`), and then another one takes over: all that the thread had, its scheduler
+ * with its set, its seat and all tasks but that one (`helm_takes`). That is for good. The held one goes on where it is, and
+ * knows nothing of it: its thread is from then on one that never had tasks (`t_sched` is NULL), so whatever it calls takes the way
+ * that it has there. Only with its next call that may wait it goes to where the others are (`held_back`), and is one of them again.
+ * Its thread then has nothing to do any more: it ends, or rests for the next one (`pion_aio_hands.h`).
+ *
+ * One that has to stay at its thread (`stays`) waits right there, as a thread does, until nothing binds it any more. When it is
+ * about to wait at a thread that it shares with others, it gives them away first (`helm_give`): with it among them nobody could take
+ * them over later, since it cannot leave. That is so where `strict` is set, for an Io that `Auto` opened. Where a program asks for
+ * `Fibers` by name a bound one waits among the others, as before, and as long as one does nobody takes them.
+ *
+ * `g_watch_lock` guards who has which: `sched.by` and `wants`, and what one thread writes into another one's `helm`, which has to be
+ * outside then with its gate shut. */
+#ifdef HELD
+#ifdef PION_AIO_TESTING
+static _Atomic int32_t g_takes = 1; /* 0: nobody takes over; -1: nor could anybody; 2: at any moment, see `pion_aio.h` */
+static _Atomic int64_t g_took[3];   /* so many times somebody took over; one that was held went back; one gave the others away */
+void pion_aio_test_takes(int32_t yes) {
+  pthread_mutex_lock(&g_watch_lock);
+  atomic_store(&g_takes, yes);
+  g_watch_next = 0; /* it looks at once */
+  pthread_cond_signal(&g_watch_call);
+  pthread_mutex_unlock(&g_watch_lock);
+}
+int64_t pion_aio_test_took(int32_t what) { return atomic_load(&g_took[what]); }
+int32_t pion_aio_test_alone(void) { /* this one is outside, so another thread may just be writing there */
+  pthread_mutex_lock(&g_watch_lock);
+  int32_t yes = t_helm.held != NULL;
+  pthread_mutex_unlock(&g_watch_lock);
+  return yes;
+}
+#define TAKES() atomic_load(&g_takes)
+#define TOOK(what) atomic_fetch_add(&g_took[what], 1)
+#else
+#define TAKES() 1
+#define TOOK(what) ((void)0)
+#endif
+/* Why no thread could go on with what another one had, or "": that one has to be stopped for a moment, and each task needs counts of
+ * its own, which not every runtime has. `Auto` does without `Fibers` then. */
+static const char *takeover_lacks(void) {
+  static const char *const why[] = {NULL, "", "the system has no `membarrier`, so one task could hold up others for good",
+                                    "Pion's runtime is too old, so one task could hold up others for good"};
+  static _Atomic int32_t known;
+  if (!atomic_load(&known)) {
+    uint32_t tid = tid_new();
+    if (tid) tid_back(tid);
+#ifdef GATE_LOCKED
+    atomic_store(&known, tid ? 1 : 3);
+#else
+    atomic_store(&known, !tid ? 3 : HALTS ? 1 : 2);
+#endif
+  }
+  return TAKES() < 0 ? "a test has it so" : why[atomic_load(&known)];
+}
+static atomic_flag g_relief_said = ATOMIC_FLAG_INIT;
+static void say_no_relief(void) {
+  if (!atomic_flag_test_and_set(&g_relief_said))
+    say("aio: one task holds up all others of its thread, and the system has no thread for them. They wait until it is through, or there is one.\n");
+}
+/* Of a thread that an Io hired, once it has all it needs: from here on another one may take over. */
+static void helm_begin(int strict) {
+  sched *s = t_sched;
+  if (!RINGLESS(s) || *takeover_lacks()) return;
+  s->strict = strict;
+  pthread_sigmask(SIG_SETMASK, NULL, &s->signals);
+  pthread_mutex_lock(&g_watch_lock);
+  s->by = &t_helm;
+  pthread_mutex_unlock(&g_watch_lock);
+  t_helm.may = 1;
+}
+
+/* ---- Who is held up ---- */
+/* `sched.wants`. Each call has a number of its own, so whoever called, and hears that the system has no thread, sees whether it is still up
+ * to that call: others may have gone on there meanwhile, who were called before, and may have given it all away as well. */
+#define NOT_CALLED (-1)
+static int64_t g_helm_calls; /* under `g_watch_lock` */
+/* By `stall_watch`, which counts what a thread did so far. 1: another one is to go on with these. When a task is bound to this thread
+ * and waits here, or has opened a group whose tasks have nothing of their own, they all stay. So they do when the held one is bound and
+ * has a group of an Io that this thread is a guest of: it has to give up that seat behind it, which goes with the others. So long as it has
+ * such a group a task is bound from inside alone (`fiber.inside`), and goes where the others are before that. Any other one may be bound at any moment,
+ * so nobody asks whether it is. */
+static int helm_seen(sched *s, int64_t beat) {
+  if (!s->by || s->wants) return 0;
+  if ((s->held_beat != beat && TAKES() < 2) || TAKES() <= 0) { s->held_beat = beat; return 0; }
+  if (!gate_shut(s->by)) return 0;
+  const fiber *f = s->cur;
+  if (!f->as || s->tied || s->nstays != f->counted || (f->inside && __atomic_load_n(&f->stays, __ATOMIC_RELAXED))) return 0;
+  s->wants = NOT_CALLED;
+  return 1;
+}
+/* How long until the next look, when `held` were just found. A crowd of tasks that all hold their thread (each sleeps in a library of its
+ * own, say) would get on one by one in two looks each. So while one comes after the other the looks come sooner, down to 1 ms, but
+ * never so that threads are busy with that alone: ten times what it took the last one to come. */
+#define HELD_LEAST 1000000 /* ns */
+#define HELD_CALM 4        /* so many looks without one, and it takes twice as long again */
+static int64_t g_held_wait = HELD_MOST, g_helm_called, g_helm_took; /* all under `g_watch_lock`, and `g_held_calm` */
+static int32_t g_held_calm;
+static int64_t held_wait(int held) {
+  if (TAKES() == 2) return 100000;
+  int64_t least = g_helm_took > HELD_LEAST / 10 ? g_helm_took * 10 : HELD_LEAST;
+  if (held) { g_held_wait /= 2; g_held_calm = 0; }
+  else if (++g_held_calm >= HELD_CALM) { g_held_wait *= 2; g_held_calm = 0; }
+  if (g_held_wait < least) g_held_wait = least;
+  if (g_held_wait > HELD_MOST) g_held_wait = HELD_MOST;
+  return g_held_wait;
+}
+/* A thread has to come for each that wants one. It takes no others: these would wait for one that never comes, once the system has none
+ * for them. With `g_watch_lock`, but not while it calls them. */
+static void helms_call(void) {
+  for (sched *s = g_watched; s;) {
+    if (s->wants != NOT_CALLED) { s = s->next; continue; }
+    int64_t call = s->wants = ++g_helm_calls;
+    g_helm_called = now_ns();
+    hands_call();
+    pthread_mutex_unlock(&g_watch_lock);
+    gap(19);
+    int bad = hand_take(&g_relief, s);
+    if (bad) gap(18);
+    pthread_mutex_lock(&g_watch_lock);
+    if (bad) { /* a later look tries again */
+      for (sched *t = g_watched; t; t = t->next)
+        if (t->wants == NOT_CALLED || t->wants == call) t->wants = 0;
+      g_held_wait = HELD_MOST;
+      say_no_relief();
+      return;
+    }
+    s = g_watched; /* that one may be gone by now */
+  }
+}
+/* The task that runs at `h` goes on without the others of `s`. With `g_watch_lock`. For these that is a switch, too, and from then on it is in no
+ * round of theirs (`nth`), until their thread goes on with it: so nobody takes what it left behind when it stopped last for where it waits
+ * (`look_judge`). */
+static void helm_parts(helm *h, sched *s) {
+  h->held = s->cur;
+  s->cur->nth = 0;
+  SWITCHED(s);
+  atomic_signal_fence(memory_order_seq_cst); /* both before another one is `cur` */
+  h->rest = s->first.at;
+  h->shadow = s->first.shadow;
+  h->fp = s->first.fp;
+  h->alt = s->alt;
+  s->alt = NULL;
+  s->nstays -= s->cur->counted;
+  s->cur->counted = 0;
+  s->by = NULL;
+}
+
+/* ---- The thread's own stack ---- */
+/* Behind the jump to it. 0: the tasks are at another thread. What had this one until now has left it, and only now somebody else may
+ * have that: it was still in use until the jump was over. */
+static AWAY int helm_lands(void) {
+  helm *h = &t_helm;
+  if (t_sched) {
+    fiber_landed();
+    return 1;
+  }
+#ifdef PROFILED
+  pion_prof_stack_switched();
+#endif
+#if defined(__SANITIZE_ADDRESS__)
+  __sanitizer_finish_switch_fiber(h->shadow, NULL, NULL);
+#endif
+  fiber *back = h->gives;
+  stack *k = h->drops;
+  h->gives = NULL;
+  h->drops = NULL;
+  h->may = 0;
+  t_task = NULL;
+  t_group = NULL;
+  pion_rc_set_tid(0);
+  fp_set(h->fp);
+  alt_drop(h->alt);
+  h->alt = NULL;
+  if (back) {
+    TOOK(1);
+    fiber_post(back->on, back);
+  } else stacks_leave(k, k, 1);
+  gate_closes(0);
+  return 0;
+}
+/* The thread goes on with its tasks, and comes back here when its Io is over (1), or once it has lost them (0). */
+static JUMP int helm_park(void) {
+  sched *s = t_sched;
+  fiber *f = soon_take(s);
+  if (f) fiber_front(s, f); /* the idler goes on from where it left off, and it leaves for one of the line alone */
+  s->idler.at = s->idler.stack->at; /* no task had an end here just now, so nobody is on that one */
+  fiber_stops(s, &s->first, &s->idler, 0, 1);
+  fiber_jump(&s->first.at, &s->idler.at);
+  return helm_lands();
+}
+/* The Io is over, and with it what this thread had last. `seats_dismiss` waits for that, and nothing of the Io is there behind it. */
+static void helm_over(void) {
+  seat *v = t_sched->seats;
+  io_t *io = v->io;
+  sched_exit();
+  gate_closes(0);
+  t_helm.may = 0;
+  mu_lock(&io->lock);
+  v->gone = 1;
+  cv_all(&io->cond);
+  mu_unlock(&io->lock);
+}
+/* What `hand_main` calls for `g_relief`: this thread goes on with those tasks, unless their own came back in time (0). Then they may be over by
+ * now, and what is at that place may belong to others: that is all the same, since it is known by `wants`. `stall_watch`, which began this thread as a rule,
+ * blocks all signals: so from here on this one blocks what theirs did, or a task could not tell that its stack is used up, and what it starts could not be ended. */
+static int helm_takes(const sched *whose) {
+  helm *h = &t_helm;
+  gap(17);
+  pthread_mutex_lock(&g_watch_lock);
+  sched *s = g_watched;
+  while (s && s != whose) s = s->next;
+  if (s && !s->wants) s = NULL;
+  if (s) {
+    if (s->by) { /* outside, and so it stays while this one has the lock */
+      gate_known_shut(s->by);
+      helm *was = s->by;
+      helm_parts(was, s);
+      __atomic_store_n(&was->sched, NULL, __ATOMIC_RELEASE);
+      g_helm_took = now_ns() - g_helm_called;
+    }
+    s->wants = 0;
+    s->by = h;
+    h->may = 1;
+    s->held_beat = -1;
+    s->first.t = NULL;
+    s->first.g = NULL;
+#if defined(__SANITIZE_THREAD__)
+    s->first.shadow = __tsan_get_current_fiber();
+#endif
+    s->fp = s->first.fp = fp_now(); /* the idler goes first and gives the thread its own tid, but it has no controls */
+    s->since = s->turns_from = s->row_from = s->lap.since = 0; /* what was measured was measured there */
+    s->alt = alt_new();
+    s->runs = &t_task;
+    s->cur = &s->first;
+    __atomic_store_n(&t_sched, s, __ATOMIC_RELAXED);
+    gate_opens();
+  }
+  pthread_mutex_unlock(&g_watch_lock);
+  if (!s) return 0;
+  pthread_sigmask(SIG_SETMASK, &s->signals, NULL);
+  TOOK(0);
+  if (helm_park()) helm_over();
+  return 1;
+}
+
+/* ---- The task that is held ---- */
+/* From its stack to the thread's own. `kept`: NULL, and what the sanitizer has for this stack goes. */
+PLAINLY void helm_leaves(helm *h, void **kept) {
+#if defined(__SANITIZE_ADDRESS__)
+  void *low;
+  size_t n;
+  own_stack(&low, &n);
+  __sanitizer_start_switch_fiber(kept, low, n);
+#elif defined(__SANITIZE_THREAD__)
+  __tsan_switch_to_fiber(h->shadow, 0);
+#endif
+#ifdef PROFILED
+  pion_prof_stack_switch(NULL, NULL, NULL, NULL);
+#endif
+  (void)h;
+  (void)kept;
+}
+/* It goes on where the others are. */
+static JUMP PLAIN void held_back(void) {
+  helm *h = &t_helm;
+  fiber *me = h->held;
+#ifdef PION_AIO_TESTING /* it runs, so all of this is so already, and the thread with the others reads it (`sched_heard`) */
+  if (me->in_ring || me->roams || atomic_load(&me->loose)) say_last("aio: one that is held waits for something\n");
+#endif
+  me->t = t_task;
+  me->g = t_group;
+  h->held = NULL;
+  h->gives = me;
+  helm_leaves(h, &me->shadow);
+  fiber_jump(&me->at, &h->rest);
+  fiber_landed();
+}
+/* Its task is over, and so is it: what `fiber_over` does, from a thread that has nothing else of the others. */
+static AWAY stack *held_ends(void) {
+  helm *h = &t_helm;
+  fiber *me = h->held;
+  if (me->waited) { /* as in `here_drop`, but which seats that one has is its own affair */
+    sched *s = atomic_load(&me->on);
+    pthread_mutex_lock(&s->mu);
+    here_left(s, me);
+    pthread_mutex_unlock(&s->mu);
+  }
+  if (me->from) taken_over(me);
+  group *g = me->leaves;
+  stack *k = me->stack;
+  h->held = NULL;
+  h->drops = k;
+  free(me);
+  if (g) task_gone(g); /* from here on the Io may be over, and all that it had */
+  return k;
+}
+static JUMP PLAIN void held_over(void) {
+  stack *k = held_ends();
+  helm_leaves(&t_helm, NULL);
+  fiber_jump(&k->at, &t_helm.rest);
+  fiber_landed(); /* as another task, which got this stack */
+}
+/* The running task is bound to this thread and about to wait. 0: the others are at another thread from here on, and it waits as a thread
+ * does. 1: they have to stay, and it waits among them. */
+static AWAY int helm_give(void) {
+  helm *h = &t_helm;
+  sched *s = t_sched;
+  fiber *me = s->cur;
+  int stay = !may_part(s); /* nearly as in `helm_seen` */
+  uint32_t nth = me->nth;
+  if (!stay) {
+    pthread_mutex_lock(&g_watch_lock);
+    helm_parts(h, s);
+    int64_t call = s->wants = ++g_helm_calls;
+    __atomic_store_n(&t_sched, NULL, __ATOMIC_RELAXED);
+    gate_closes(1);
+    hands_call();
+    pthread_mutex_unlock(&g_watch_lock);
+    if (!hand_take(&g_relief, s)) { TOOK(2); return 0; }
+    gap(18);
+    pthread_mutex_lock(&g_watch_lock);
+    stay = s->wants == call; /* else one has them that was called before, when this thread was held up, or had them */
+    if (stay) { /* all as it was */
+      me->nth = nth;
+      s->wants = 0;
+      s->by = h;
+      s->alt = h->alt;
+      h->alt = NULL;
+      h->held = NULL;
+      __atomic_store_n(&t_sched, s, __ATOMIC_RELAXED);
+      gate_opens();
+    }
+    pthread_mutex_unlock(&g_watch_lock);
+    if (stay) say_no_relief();
+  }
+  if (stay) me->stuck = (uint32_t)s->switches; /* it tries again before its next wait */
+  return stay;
+}
+
+/* ---- Coming in ---- */
+#ifdef PION_AIO_TESTING
+/* Asked before that: a call that may wait is no part of another one. */
+static AWAY void gate_known(void) {
+#ifdef ONE_WORD
+  int within = (__atomic_load_n(&t_helm.in, __ATOMIC_RELAXED) & ~GATE_SHUT) > 0;
+#else
+  int within = __atomic_load_n(&t_helm.in, __ATOMIC_RELAXED) > 0;
+#endif
+  if (within && (!t_sched || t_sched->by) && !HOOKED()) say_last("aio: a call that may wait, within another one\n");
+}
+#endif
+/* 1: it is inside; 3: it goes on without the others, which are at another thread. */
+static AWAY int or_gives(void) { return helm_give() ? 1 : 3; }
+/* The gate is shut, and the task goes on at this thread. 0: that one has no tasks, else as above. */
+static AWAY int stays_late(void) {
+  helm *h = &t_helm;
+  if (TASKS()) {
+    gate_waits(1);
+    pthread_mutex_lock(&g_watch_lock);
+    sched *s = t_sched;
+    if (s) {
+      gate_opens();
+      if (s->by == h) s->wants = 0; /* it came in time */
+    } else gate_waits(0);
+    pthread_mutex_unlock(&g_watch_lock);
+    if (s) return 1;
+  }
+  return h->held ? 3 : 0; /* that it has none it was told as the last thing, so all of `h` is there */
+}
+/* The same, but if the others are at another thread it goes there first. */
+static AWAY int comes_late(int how) {
+  int r = stays_late();
+  if (r == 1 && how == WAITS && is_bound(t_sched)) return or_gives();
+  if (r != 3 || how == NO_WAIT || t_helm.held->stays || t_helm.alone) return r;
+  held_back(); /* and nothing of this thread behind it */
+  return 1;
+}
+#endif

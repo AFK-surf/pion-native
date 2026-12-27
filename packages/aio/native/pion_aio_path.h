@@ -250,6 +250,7 @@ static int32_t path_start(int64_t io, path_job *j, const void *a, int32_t alen, 
   return path_run(j);
 }
 int32_t pion_aio_path(int64_t io, int32_t op, const void *a, int32_t alen, const void *b, int32_t blen, int32_t follow, void *out) {
+  CALL(WAITS);
   if (op < PION_AIO_DELETE_FILE || op > PION_AIO_STAT) return INVALID;
   int64_t what[7] = {0};
   path_job j;
@@ -261,6 +262,7 @@ int32_t pion_aio_path(int64_t io, int32_t op, const void *a, int32_t alen, const
   return e;
 }
 void *pion_aio_list_dir(int64_t io, const void *name, int32_t len, void *out) {
+  CALL(WAITS);
   path_job j;
   j.op = PION_AIO_LIST;
   j.list = NULL;

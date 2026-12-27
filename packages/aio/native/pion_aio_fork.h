@@ -79,7 +79,14 @@ static void fork_child(void) {
   if ((g_watched = t_sched)) {
     t_sched->next = NULL;
     atomic_store(&t_sched->posting, 0); /* whoever was about to wake it is not here */
+#ifdef HELD
+    t_sched->by = NULL; /* nobody looks here, and nobody could go on with these */
+    t_sched->wants = 0;
+#endif
   }
+#ifdef HELD
+  t_helm.alone = 1;
+#endif
   g_watching = 0; /* nobody looks once a second there */
   watch_call_begin();
   hands_forked();

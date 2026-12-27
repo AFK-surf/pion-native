@@ -2,6 +2,7 @@
 ///| argument it does something wrong on purpose: `deep`, `wide`, `panic`, `stall`. `run.sh` looks at how that ends, and at what
 ///| PION_AIO_TASKS does to a program that leaves the choice to the library: `auto`. `profile.sh` looks at what
 ///| `pionc run --profile` tells of `profile`. `print.py` asks `serve` what each task waits for while clients come and go.
+///| `held` wants PION_AIO_TASKS=fibers where io_uring is refused.
 ///| `debug.sh` stops `places` to see what the debugger says of its tasks.
 ///| PION_AIO_REQUIRE_URING=1 and PION_AIO_REQUIRE_EPOLL=1 say what the tasks have to wait with, where that is known, and
 ///| PION_AIO_REQUIRE_GCC=11 which GCC has to have compiled the C part.
@@ -798,8 +799,8 @@ fn unasked(world : World) -> Unit {
   must(io.shutdown(), "shutdown")
 }
 
-/// Only with `Fibers` can a task be on the thread that started it. With `cores=1` it has to be there.
-/// Each `open` asks what PION_AIO_TASKS says. On Linux `linked.sh` also checks which core limit each call passed.
+/// Only with `Fibers` can a task be on the thread that started it. With `cores=1` it has to be there, but where they wait with epoll it
+/// never is: `info` tells which it is. Each `open` asks what PION_AIO_TASKS says. On Linux `linked.sh` also checks which core limit each call passed.
 fn auto(world : World) -> Unit {
   // Before there is any other thread: with MinGW this address is made at the first call, and may be that of a thread that is gone.
   let here = unsafe { foreign_thread() }
@@ -810,13 +811,119 @@ fn auto(world : World) -> Unit {
     io.group(fn(g) {
       let there = must(io.concurrent(g, fn() { unsafe { foreign_thread() } }), "task")
       let same = io.wait(there) == here
-      if !fibers || i == 1 {
-        expect(same == fibers, "where a task is")
+      let apart = info.reason.contains("epoll, since ") // whoever opens a group runs none of its tasks there
+      if !fibers || apart || i == 1 {
+        expect(same == (fibers && !apart), "where a task is")
       }
     })
     io_println(world, (if fibers { "fibers: " } else { "threads: " }) + info.reason)
     must(io.shutdown(), "shutdown")
   }
+}
+
+/// It keeps its thread all the while.
+fn until(done : AtomicInt) -> Unit {
+  while done.load() == 0 {
+    ()
+  }
+}
+
+fn begin(io : aio::Io, g : Option[Scope], move f : () -> Unit) -> Unit { must(io.start(g, f), "start") }
+
+/// Tasks that keep their thread until another one of it has done something, where `Auto` took `Fibers` that wait with epoll. Nobody but
+/// another thread can go on with that one: without it this program never ends.
+fn held(world : World, cores : Int) -> Unit {
+  let io = must(aio::Io::open(world, cores~), "open")
+  let info = io.info()
+  expect(info.backend == aio::Backend::Fibers && info.reason.contains("epoll, since "), "tasks that wait with epoll: " + info.reason)
+  let here = unsafe { foreign_thread() }
+  let many = 4 * cores
+  io.group(fn(g) {
+    // The other one has not begun, sleeps, or waits for what this one sends to it.
+    for _ in 0..<many {
+      let begun = AtomicInt::new(0)
+      begin(io, g, fn() { until(begun) })
+      begin(io, g, fn() { begun.store(1) })
+      let slept = AtomicInt::new(0)
+      begin(io, g, fn() {
+        must(io.sleep(1L), "sleep")
+        slept.store(1)
+      })
+      begin(io, g, fn() { until(slept) })
+      let word : Channel[String] = Channel::new(1)
+      let heard = AtomicInt::new(0)
+      begin(io, g, fn() {
+        for i in 0..<3 {
+          expect(word.recv() == Some("word " + i.to_string()), "what was sent")
+        }
+        heard.store(1)
+      })
+      begin(io, g, fn() {
+        for i in 0..<3 {
+          expect(word.send("word " + i.to_string()), "send")
+        }
+        until(heard)
+      })
+      // A C library that sleeps, again and again.
+      let through = AtomicInt::new(0)
+      begin(io, g, fn() {
+        while through.load() == 0 {
+          let _ = nap_in_c(10)
+        }
+      })
+      begin(io, g, fn() {
+        for _ in 0..<20 {
+          must(io.sleep(1L), "sleep")
+        }
+        through.store(1)
+      })
+    }
+    // What such a one has it keeps, also behind its next wait, when it is among the others again. With one core, too, each has its own
+    // `#thread_local` value, and no task is at the thread that opened the group.
+    let all = []
+    for i in 1..<many {
+      let go = AtomicInt::new(0)
+      all.push(
+        must(
+          io.concurrent(
+            g,
+            fn() {
+              expect(MINE.fetch_add(i) == 0, "a value of its own")
+              expect(unsafe { foreign_thread() } != here, "at another thread than the group")
+              let mut names = "a"
+              until(go)
+              names = names + i.to_string()
+              must(io.sleep(1L), "sleep")
+              expect(MINE.load() == i, "still its own")
+              names + names
+            },
+          ),
+          "task",
+        ),
+      )
+      begin(io, g, fn() { go.store(1) })
+    }
+    for i in 1..<many {
+      expect(io.wait(all[i - 1]) == "a" + i.to_string() + "a" + i.to_string(), "what it returned")
+    }
+    // One that stays at its thread waits there, and the others go on elsewhere.
+    for _ in 0..<many {
+      let go = AtomicInt::new(0)
+      begin(io, g, fn() {
+        aio::on_one_thread(fn() {
+          let at = unsafe { foreign_thread() }
+          let n = count()
+          until(go)
+          for i in 1..<4 {
+            must(io.sleep(1L), "sleep")
+            expect(unsafe { foreign_thread() } == at && count() == n + i, "at one thread")
+          }
+        })
+      })
+      begin(io, g, fn() { go.store(1) })
+    }
+  })
+  must(io.shutdown(), "shutdown")
 }
 
 fn spin(from : Int64) -> Int64 {
@@ -877,6 +984,14 @@ pub fn main(world : World) -> Int {
   }
   if what == "profile" {
     profile(world)
+    return 0
+  }
+  if what == "held" {
+    for cores in [1, 4] {
+      let t = clock_monotonic_us()
+      held(world, cores)
+      io_println(world, "held, " + cores.to_string() + " cores: ok, " + ((clock_monotonic_us() - t) / 1000L).to_string() + " ms")
+    }
     return 0
   }
   let io = match aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000, cores=1) {

@@ -25,6 +25,7 @@ typedef struct aside { /* one call. Its task waits, and has this on its stack */
 struct hand {
   hand *next, *before; /* among those that rest: the last one to begin that goes first, so that the others may leave */
   aside *a;            /* what it has to do, itself guarded by nothing: the task waits for it */
+  const sched *whose;  /* and for `g_relief` whose tasks it was called for */
   int over;
   pthread_t th;
   cv cond;
@@ -32,6 +33,16 @@ struct hand {
 static mu g_hands_mu = MU_INIT; /* a leaf: nothing below here and nobody is waited for with it */
 static hand *g_hands, *g_hands_left; /* those that rest; those that left by themselves and are not joined yet */
 static int32_t g_hands_rest, g_hands_ios; /* so many rest; Ios that are not shut down */
+#ifdef HELD
+/* For one that is to go on with the tasks of a thread that is held up (`helm_takes`): no task waits for it. */
+static aside g_relief;
+static int32_t g_hands_away; /* so many are at that, or were called for it (`hands_call`) */
+static pthread_cond_t g_hands_back = PTHREAD_COND_INITIALIZER; /* none is */
+static int helm_takes(const sched *whose);
+#define IS_RELIEF(a) ((a) == &g_relief)
+#else
+#define IS_RELIEF(a) 0
+#endif
 #ifdef PION_AIO_TESTING
 static _Atomic int64_t g_hands_ns = HANDS_REST;
 static _Atomic int32_t g_hands_made;
@@ -72,6 +83,10 @@ static void hands_join(hand *h) {
 static void hands_forked(void) {
   g_hands = g_hands_left = NULL;
   g_hands_rest = 0;
+#ifdef HELD
+  g_hands_away = 0;
+  pthread_cond_init(&g_hands_back, NULL);
+#endif
 }
 #endif
 /* Until there is something to do again: 0, it has to leave. */
@@ -107,15 +122,22 @@ static void *hand_main(void *v) {
   h->th = pthread_self(); /* not by who began it: another Io's end may join it before `pthread_create` is back there */
   do {
     aside *a = h->a;
-    a->by = h;
-    if (fp_now() != a->fp) fp_set(a->fp);
-    t_aside = a;
-    if (a->as) pion_rc_set_tid(a->as);
-    aside_do(a);
-    if (a->as) pion_rc_set_tid(0);
-    t_aside = NULL;
+    int relief = IS_RELIEF(a), vain = 0;
+#ifdef HELD
+    if (relief) vain = !helm_takes(h->whose); /* it may block all signals, as who began it does: so it does not stay */
+    else
+#endif
+    {
+      a->by = h;
+      if (fp_now() != a->fp) fp_set(a->fp);
+      t_aside = a;
+      if (a->as) pion_rc_set_tid(a->as);
+      aside_do(a);
+      if (a->as) pion_rc_set_tid(0);
+      t_aside = NULL;
+    }
     mu_lock(&g_hands_mu);
-    int stays = g_hands_ios > 0 && g_hands_rest < HANDS_KEPT;
+    int stays = !vain && g_hands_ios > 0 && g_hands_rest < HANDS_KEPT;
     h->a = NULL;
     if (stays) { /* before the task goes on: whatever shuts the Io down after that finds it here */
       h->before = NULL;
@@ -123,15 +145,22 @@ static void *hand_main(void *v) {
       g_hands = h;
       g_hands_rest++;
     } else {
-      h->next = NULL; /* joined alone: it may have rested among others before */
+      h->next = relief ? g_hands_left : NULL; /* joined alone: it may have rested among others before */
+      if (relief) g_hands_left = h;
     }
+#ifdef HELD
+    if (relief && !--g_hands_away) cv_all(&g_hands_back);
+#endif
     mu_unlock(&g_hands_mu);
-    if (stays) a->by = NULL;
-    fiber_wake(a->who); /* and nothing of `a` from here on: who waits goes on */
+    if (!relief) {
+      if (stays) a->by = NULL;
+      fiber_wake(a->who); /* and nothing of `a` from here on: who waits goes on */
+    }
     if (!stays) return NULL;
   } while (hand_rest(h));
   return NULL;
 }
+static int hand_new(aside *a, const sched *whose);
 /* Of the thread that does `a`: something that only the task's own can do, which that one does while it waits. */
 static void aside_ask(aside *a, void (*f)(void *), void *v) {
   a->about = v;
@@ -152,21 +181,44 @@ static int aside_asked(aside *a) {
   mu_unlock(&g_hands_mu);
   return 1;
 }
+#ifdef HELD
+/* One is about to be called for `g_relief`. With `g_watch_lock`, by which the caller knows that there are still such tasks: later their Io might be
+ * shut down already, and nobody would wait for that thread. */
+static void hands_call(void) {
+  mu_lock(&g_hands_mu);
+  g_hands_away++;
+  mu_unlock(&g_hands_mu);
+}
+#endif
 /* Somebody does `a` and wakes its task then: 0, or nobody does. */
-static int hand_take(aside *a) {
+static int hand_take(aside *a, const sched *whose) {
   mu_lock(&g_hands_mu);
   hand *h = g_hands, *left = g_hands_left;
   g_hands_left = NULL;
   if (h) {
     hand_off(h);
     h->a = a;
+    h->whose = whose;
     cv_one(&h->cond);
   }
   mu_unlock(&g_hands_mu);
   hands_join(left); /* they do nothing any more */
   if (h) return 0;
-  if (!(h = calloc(1, sizeof *h))) return -ENOMEM;
+  int bad = hand_new(a, whose);
+#ifdef HELD
+  if (bad && IS_RELIEF(a)) {
+    mu_lock(&g_hands_mu);
+    if (!--g_hands_away) cv_all(&g_hands_back);
+    mu_unlock(&g_hands_mu);
+  }
+#endif
+  return bad;
+}
+static int hand_new(aside *a, const sched *whose) {
+  hand *h = calloc(1, sizeof *h);
+  if (!h) return -ENOMEM;
   h->a = a;
+  h->whose = whose;
   cv_init(&h->cond);
   pthread_attr_t how;
   pthread_t th;
@@ -197,6 +249,9 @@ static void hands_open(void) {
 static void hands_close(void) {
   mu_lock(&g_hands_mu);
   g_hands_ios--;
+#ifdef HELD
+  while (!g_hands_ios && g_hands_away) cv_wait(&g_hands_back, &g_hands_mu); /* they are on their way: no task is left anywhere */
+#endif
   hand *left = g_hands_left, *all = g_hands;
   g_hands_left = g_hands = NULL;
   g_hands_rest = 0;

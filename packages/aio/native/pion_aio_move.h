@@ -97,6 +97,7 @@ static int64_t lap_ns(const sched *s, int32_t tasks) {
  * so many `tasks`. */
 int64_t pion_aio_test_lap(int32_t begin, int32_t *tasks);
 int64_t pion_aio_test_lap(int32_t begin, int32_t *tasks) {
+  CALL(WAITS);
   sched *s = t_sched;
   if (begin) {
     lap_begin(s, INT64_MAX / 2);
@@ -110,6 +111,7 @@ int64_t pion_aio_test_lap(int32_t begin, int32_t *tasks) {
  * takes by all since it began. */
 int64_t pion_aio_test_lap_look(int64_t each);
 int64_t pion_aio_test_lap_look(int64_t each) {
+  CALL(WAITS);
   sched *s = t_sched;
   lap_look(s, s->lap.at + each * (s->lap.ran ? s->lap.ran : 1));
   return lap_ns(s, lap_tasks(s));

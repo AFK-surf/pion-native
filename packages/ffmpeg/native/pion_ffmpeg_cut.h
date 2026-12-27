@@ -179,6 +179,13 @@ static int read_any(reader_t *r, AVPacket *pkt) {
     return r->lost;
 }
 
+// Whether the end of the input cuts `pkt` short. Only where a container says how long each packet is: a WAV or MPEG-TS that is
+// whole may end like that too.
+static int is_half(const reader_t *r, const AVPacket *pkt) {
+    return (pkt->flags & AV_PKT_FLAG_CORRUPT) != 0 && r->fmt->pb != NULL && r->fmt->pb->eof_reached &&
+           (is_container(r, "mp4") || is_container(r, "matroska") || is_container(r, "avi") || is_container(r, "flv"));
+}
+
 // The same, but whole packets only: AVERROR_EOF comes where the input ends or breaks off, and `breaks_off` says which.
 static int read_whole(reader_t *r, AVPacket *pkt) {
     for (int64_t left = -1;;) { // so many packets are passed over at most
@@ -205,9 +212,7 @@ static int read_whole(reader_t *r, AVPacket *pkt) {
             }
             return r->lacks ? AVERROR_EOF : rc;
         }
-        // Only where a container says how long each packet is: a WAV or MPEG-TS that is whole may end like that too.
-        if (rc < 0 || (pkt->flags & AV_PKT_FLAG_CORRUPT) == 0 || r->fmt->pb == NULL || !r->fmt->pb->eof_reached ||
-            !(is_container(r, "mp4") || is_container(r, "matroska") || is_container(r, "avi") || is_container(r, "flv"))) {
+        if (rc < 0 || !is_half(r, pkt)) {
             if (rc >= 0 && pkt->stream_index < 64) {
                 r->given[pkt->stream_index] = (struct place){pkt->pos, pkt->size};
             }

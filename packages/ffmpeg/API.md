@@ -84,9 +84,9 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - `Transcoder`: [`open`](#transcoderopen), [`open_url`](#transcoderopen_url), [`measure`](#transcodermeasure), [`step`](#transcoderstep), [`stop`](#transcoderstop), [`missing_text`](#transcodermissing_text), [`fonts`](#transcoderfonts), [`hardware`](#transcoderhardware), [`close`](#transcoderclose), [`run`](#transcoderrun)
 
 - **[Pictures that stay in the video hardware's memory](#pictures-that-stay-in-the-video-hardwares-memory)**
-  - Types: [`Decoded`](#decoded), [`Surface`](#surface), [`PixelBuffer`](#pixelbuffer)
+  - Types: [`Decoded`](#decoded), [`Step`](#step), [`Surface`](#surface), [`PixelBuffer`](#pixelbuffer)
   - `PixelBuffer`: [`ptr`](#pixelbufferptr)
-  - `Reader`: [`read_decoded`](#readerread_decoded), [`surfaces_held`](#readersurfaces_held)
+  - `Reader`: [`read_decoded`](#readerread_decoded), [`read_step`](#readerread_step), [`read_passed`](#readerread_passed), [`surfaces_held`](#readersurfaces_held)
   - `Surface`: [`with_pixel_buffer`](#surfacewith_pixel_buffer), [`rgba`](#surfacergba), [`close`](#surfaceclose)
 
 - **[cut](#cut)**
@@ -3312,6 +3312,20 @@ pub enum Decoded {
 
 What `Reader::read_decoded` gives.
 
+### `Step`
+
+```pion
+pub enum Step {
+  /// What `Reader::read_decoded` gives.
+  Here(Decoded)
+  /// A picture before the place that `Reader::seek` was asked for: its `pts_us` and `duration_us`. It was only decoded, because
+  /// those behind it need it, and neither copied nor converted. `Reader::read_passed` gives it.
+  Passed(Int64, Int64)
+}
+```
+
+What `Reader::read_step` gives.
+
 ### `Surface`
 
 ```pion
@@ -3364,6 +3378,22 @@ pub fn Reader::read_decoded(self : Reader) -> Result[Option[Decoded], FfmpegErro
 So far VideoToolbox does that (macOS, iOS). As a `Frame`, in RGBA, come the pictures of all other systems, those that FFmpeg decodes itself and those of films cut off at the left or the top. That can change in the middle of a film, so be ready for either. `upright` and `hdr` are only about RGBA: a surface comes as the film has it and says how it is to be shown.
 
 With `surfaces` of them held it is `Other(SURFACES_HELD)`, and never RGBA in place of one: close one and call again, and nothing is lost. The sound behind that picture waits too, so let `surfaces` be one or two more than the program shows and keeps ready.
+
+### `Reader::read_step`
+
+```pion
+pub fn Reader::read_step(self : Reader) -> Result[Option[Step], FfmpegError]
+```
+
+`read_decoded`, but it comes back on the way to a place, too. Behind a `seek` every picture from the keyframe on has to be decoded, which can take more than a second in 4K, and `read_frame` and `read_decoded` come back only with the one that is shown there. This also says `Passed` for each picture before it, so a program that is to be somewhere else by then can `seek` at once: a player whose user drags a pointer along the film. And it can show one of them meanwhile (`read_passed`).
+
+### `Reader::read_passed`
+
+```pion
+pub fn Reader::read_passed(self : Reader) -> Result[Option[Decoded], FfmpegError]
+```
+
+The picture of the last `Step::Passed`, as `read_decoded` gives one. It is there until the next picture is given or `seek` is called, and `None` then. Behind a `seek` past the end of the film, once `read_step` has said `None`, it is the last one that the film has.
 
 ### `Reader::surfaces_held`
 

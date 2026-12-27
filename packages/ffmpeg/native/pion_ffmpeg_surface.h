@@ -176,7 +176,15 @@ static int64_t surface_out(uint8_t **out, int64_t *info) {
 }
 
 int64_t pion_ffmpeg_reader_next_decoded(int64_t h, uint8_t **out, int64_t *info) {
-    return reader_next_as(h, out, info, 1);
+    return reader_next_as(h, out, info, AS_IT_LIES);
+}
+
+int64_t pion_ffmpeg_reader_next_step(int64_t h, uint8_t **out, int64_t *info) {
+    return reader_next_as(h, out, info, IN_STEPS);
+}
+
+int64_t pion_ffmpeg_reader_passed(int64_t h, uint8_t **out, int64_t *info) {
+    return reader_next_as(h, out, info, THE_PASSED);
 }
 
 int32_t pion_ffmpeg_reader_surfaces(int64_t h) {

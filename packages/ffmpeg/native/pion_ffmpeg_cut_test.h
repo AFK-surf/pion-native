@@ -197,6 +197,57 @@ static void test_broken_off(void) {
     }
 }
 
+// Behind the end of a film that breaks off, wherever that is, the last picture there is was passed last: also when it breaks off
+// within a keyframe, where none begins that could be decoded.
+static void test_broken_steps(void) {
+    char path[512], broken[512];
+    static took_t whole, some;
+    for (size_t k = 0; k < sizeof(CUT_ALL) / sizeof(CUT_ALL[0]); k++) {
+        if (!cut_can_make(CUT_ALL[k].name)) {
+            continue;
+        }
+        make_frames(at(path, CUT_ALL[k].name), CUT_ALL[k].names, CUT_ALL[k].len, 0, 18);
+        snprintf(broken, sizeof(broken), "%s/cut-%s", g_dir, CUT_ALL[k].name);
+        int64_t len = 0;
+        uint8_t *data = slurp(path, &len);
+        int64_t r = reader(path, 1, 0);
+        EQ(cut_read(r, &whole), 0);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        for (int i = 0; i < 60; i++) {
+            if (!takes(PLAIN, (int)k * 60 + i, 7)) {
+                continue;
+            }
+            put_file(broken, data, len * (300 + 11 * i) / 1000 + i);
+            r = reader(broken, 1, 0);
+            if (r <= 0) {
+                continue; // `test_broken_off` says which, and why
+            }
+            int64_t rc = cut_read(r, &some), n = 0, info[15];
+            uint8_t *out = NULL;
+            EQ(pion_ffmpeg_reader_seek(r, 9000000), 0);
+            while ((n = pion_ffmpeg_reader_next_step(r, &out, info)) > 0) {
+                EQ(info[0], PION_FFMPEG_KIND_PASSED);
+            }
+            EQ(n, rc);
+            n = pion_ffmpeg_reader_passed(r, &out, info);
+            EQ(n > 0, some.n > 0);
+            if (n > 0) {
+                uint8_t *last = malloc((size_t)n);
+                CHECK(last != NULL);
+                EQ(pion_ffmpeg_reader_picture(r, out, last, n), 0);
+                EQ(info[1], some.f[some.n - 1].pts);
+                EQ(sum_of(last, (int)n), some.f[some.n - 1].sum);
+                free(last);
+            }
+            EQ(pion_ffmpeg_reader_close(r), 0);
+        }
+        free(data);
+        unlink(path);
+        unlink(broken);
+    }
+    printf("ok the last picture of a film that breaks off\n");
+}
+
 // The threaded part of `test_broken_off`: reading a cut film from a feed and piece by piece (so TSan runs it without
 // repeating the single-threaded file/copy sweeps above).
 static void test_broken_off_feed(void) {

@@ -316,6 +316,194 @@ static void test_surface_seek(void) {
     printf("ok surfaces and seeks\n");
 }
 
+// The first that ends behind `at`: what a seek there gives.
+static int first_behind(const given_t *film, int sound, int64_t at) {
+    int i = 0;
+    while (i < film->n[sound] && film->is[sound][i].at + film->is[sound][i].lasts <= at) {
+        i++;
+    }
+    return i;
+}
+
+// Goes on in steps, up to `most` pictures that are passed. Those have to come one after the other, from a keyframe on, before
+// the picture `x->at[0]`. `*last` is the last one of them, -1 before the first. 2 = as many were passed, else what
+// `next_picture` answers.
+static int64_t next_step(walk_t *x, int *last, int most, int64_t *surface) {
+    *surface = 0;
+    while (most > 0) {
+        int64_t info[11], again[9];
+        uint8_t *out = &(uint8_t){0};
+        int64_t n = pion_ffmpeg_reader_next_step(x->h, &out, info);
+        if (n <= 0) {
+            CHECK(out == NULL);
+            return n;
+        }
+        if (info[0] == PION_FFMPEG_KIND_PASSED) {
+            CHECK(n == 1 && out == NULL);
+            int i = first_behind(x->film, 0, info[1]);
+            CHECK(*last < 0 ? i < x->at[0] : i == *last + 1);
+            EQ(info[1], x->film->is[0][i].at);
+            EQ(info[2], x->film->is[0][i].lasts);
+            CHECK(i < x->at[0]);
+            *last = i;
+            most--;
+            continue;
+        }
+        int sound = info[0] == PION_FFMPEG_KIND_AUDIO, stays = !sound && info[5] == 1;
+        uint32_t sum = stays ? sum_surface(info[6], again) : sum_up(x->h, out, n, !sound);
+        is_in_film(x->film, x->at[sound]++, stays ? again : info, sum);
+        if (!sound) {
+            *surface = stays ? info[6] : 0;
+            return 1;
+        }
+    }
+    return 2;
+}
+
+// Takes the picture that was passed last, twice: it is there until the next one is given.
+static void take_passed(const walk_t *x, int i, int left) {
+    for (int k = 0; k < 2; k++) {
+        int64_t info[11], again[9];
+        uint8_t *out = &(uint8_t){0};
+        int64_t n = pion_ffmpeg_reader_passed(x->h, &out, info);
+        CHECK(n > 0);
+        if (info[5] == 1) {
+            CHECK(n == 1 && out == NULL);
+            is_in_film(x->film, i, again, sum_surface(info[6], again));
+            close_surface(x->h, info[6], left);
+        } else {
+            is_in_film(x->film, i, info, sum_up(x->h, out, n, 1));
+        }
+    }
+}
+
+// One jump after the other through a film. Some are given up on the way, `left[1]` of them with the picture passed last taken,
+// `left[0]` without.
+static void jump_about(const char *path, const int64_t *how, int surfaces, int threads, int *left) {
+    static given_t film;
+    learn_film(open_surfaces(path, how, 0, 1), &film);
+    walk_t x = {open_surfaces(path, how, surfaces, threads), &film, {0, 0}};
+    int64_t info[11], s = 0;
+    uint8_t *out = NULL;
+    for (int i = 0; i < 3 * film.n[0]; i++) {
+        int to = i * 19 % (film.n[0] + 1), last = -1, took = 0; // behind the last one, too
+        int64_t at = to < film.n[0] ? film.is[0][to].at + film.is[0][to].lasts / 2 : film.is[0][to - 1].at + 3 * film.is[0][to - 1].lasts;
+        EQ(pion_ffmpeg_reader_seek(x.h, at), 0);
+        EQ(pion_ffmpeg_reader_passed(x.h, &out, info), 0); // none of those before
+        x.at[0] = to;
+        x.at[1] = first_behind(&film, 1, at);
+        int64_t rc = 2;
+        for (int k = 0; rc == 2 && k < 1 + i % 3; k++) {
+            rc = next_step(&x, &last, 1 + i % 4, &s);
+            took = (i / 4 + k) % 2;
+            if (rc == 2 && took) {
+                take_passed(&x, last, 0);
+            }
+        }
+        if (rc == 2 && i % 2 == 0) {
+            left[took]++;
+            continue; // the program wants to be elsewhere by now
+        }
+        rc = rc == 2 ? next_step(&x, &last, MOST, &s) : rc;
+        EQ(rc, to < film.n[0]);
+        CHECK(to == 0 || last < 0 || last == to - 1);
+        if (rc == 0) { // the end: there the last one is the picture that a player stays with
+            EQ(last, film.n[0] - 1);
+            take_passed(&x, last, 0);
+            EQ(next_step(&x, &last, MOST, &s), 0);
+            EQ(x.at[1], film.n[1]);
+            continue;
+        }
+        EQ(pion_ffmpeg_reader_passed(x.h, &out, info), 0);
+        if (s != 0) {
+            close_surface(x.h, s, 0);
+        }
+        last = -1;
+        rc = next_step(&x, &last, MOST, &s); // from there on nothing is passed
+        CHECK(rc == (to + 1 < film.n[0]) && last == -1);
+        if (s != 0) {
+            close_surface(x.h, s, 0);
+        }
+    }
+    EQ(pion_ffmpeg_reader_close(x.h), 0);
+}
+
+// On the way to a place each picture that is passed can be had, and nothing else changes for that.
+static void test_surface_steps(void) {
+    char path[512];
+    int left[2] = {0, 0};
+    for (int several = 0; several < 2; several++) {
+        int threads = several ? THREADS : 1;
+        if (!has_threads(several)) {
+            continue;
+        }
+        make(at(path, "surface.mkv"), FILM("yuv420p"), 0);
+        jump_about(path, NULL, 1, threads, left);
+        jump_about(path, NULL, 0, threads, left);
+        make(path, NAMES("matroska\0\0mpeg4\0\0g=12\nbf=2\0pcm_s16le\0"), 4000000); // stored in another order
+        jump_about(path, NULL, 1, threads, left);
+        for (int hevc = 0; hevc < 2; hevc++) {
+            make_tiny(path, hevc, GROUPS, 0, 12800);
+            jump_about(path, PICTURES, 1, threads, left);
+        }
+    }
+    CHECK(left[0] > 0 && left[1] > 0);
+    static given_t film;
+    int64_t s, info[11];
+    int last = -1;
+    uint8_t *out = NULL;
+    make(path, FILM("yuv420p"), 0);
+    learn_film(open_surfaces(path, PICTURES, 0, 1), &film);
+    walk_t x = {open_surfaces(path, PICTURES, 1, 1), &film, {0, 0}};
+    // Without room one that was passed waits as well, and is not in the way of the next.
+    EQ(next_step(&x, &last, MOST, &s), 1);
+    CHECK(s > 1 && last == -1);
+    EQ(pion_ffmpeg_reader_seek(x.h, film.is[0][14].at), 0);
+    x.at[0] = 14;
+    int64_t none = 0;
+    EQ(next_step(&x, &last, 2, &none), 2);
+    EQ(last, 11);
+    EQ(pion_ffmpeg_reader_passed(x.h, &out, info), PION_FFMPEG_E_SURFACES_HELD);
+    EQ(pion_ffmpeg_reader_passed(x.h, &out, info), PION_FFMPEG_E_SURFACES_HELD);
+    close_surface(x.h, s, 0);
+    take_passed(&x, 11, 0);
+    // The other calls pass over them without a word, and what one of them has passed nobody can have.
+    EQ(next_step(&x, &last, 1, &none), 2);
+    EQ(last, 12); // 13 is still to come
+    s = next_picture(&x, 1);
+    CHECK(s > 1);
+    EQ(pion_ffmpeg_reader_passed(x.h, &out, info), 0);
+    close_surface(x.h, s, 0);
+    EQ(pion_ffmpeg_reader_seek(x.h, film.is[0][23].at), 0);
+    x.at[0] = 23;
+    EQ(next_picture(&x, 0), 1);
+    EQ(pion_ffmpeg_reader_passed(x.h, &out, info), 0);
+    EQ(pion_ffmpeg_reader_close(x.h), 0);
+    // A device that fails takes its pictures along. Those behind them come as if nothing had been.
+    for (int k = 0; k < 10; k++) { // at a picture, or at a packet
+        x = (walk_t){open_surfaces(path, PICTURES, 1, 1), &film, {14, 0}};
+        EQ(pion_ffmpeg_reader_seek(x.h, film.is[0][14].at), 0);
+        last = -1;
+        pion_ffmpeg_test_device_fails(k % 2 ? -1 : k / 2, k % 2 ? k / 2 : -1, 0);
+        for (int from = 10; from < 14; from++) {
+            EQ(next_step(&x, &last, 1, &s), 2);
+            EQ(last, from);
+            if (from % 2 == 0) {
+                take_passed(&x, from, 0);
+            }
+        }
+        EQ(next_step(&x, &last, 1, &s), 1);
+        pion_ffmpeg_test_device_fails(-1, -1, 0);
+        EQ(s, 0);
+        EQ(pion_ffmpeg_test_has_device(x.h), 0);
+        EQ(pion_ffmpeg_reader_close(x.h), 0);
+    }
+    EQ(pion_ffmpeg_reader_next_step(0, &out, info), PION_FFMPEG_E_BAD_HANDLE);
+    EQ(pion_ffmpeg_reader_passed(0, &out, info), PION_FFMPEG_E_BAD_HANDLE);
+    CHECK(unlink(path) == 0);
+    printf("ok steps on the way to a place\n");
+}
+
 // A surface needs nothing of its reader, and whoever borrowed its picture nothing of the surface.
 static void test_surface_alone(void) {
     static given_t film;
@@ -698,26 +886,35 @@ static void test_surface_labels(void) {
             EQ(copy_with(tiny, at(path, "surface-said.mp4"), PION_FFMPEG_COPY_ALL, "v", FILMS[i].stream[0] != 0 ? filter : "null"), 0);
             int64_t h = open_surfaces(path, PICTURES, 1, 1), info[11];
             uint8_t *out = NULL;
-            void *picture = NULL, *hold = NULL;
-            EQ(pion_ffmpeg_reader_next_decoded(h, &out, info), 1);
-            EQ(pion_ffmpeg_surface_borrow(info[6], &picture, &hold), 0);
-            CVPixelBufferRef p = picture;
-            if (CFGetTypeID(p) == CVPixelBufferGetTypeID()) {
-                EQ(CVPixelBufferGetWidth(p), info[3]);
-                EQ(CVPixelBufferGetHeight(p), info[4]);
-                has_label(p, kCVImageBufferColorPrimariesKey, FILMS[i].primaries);
-                has_label(p, kCVImageBufferTransferFunctionKey, FILMS[i].transfer);
-                has_label(p, kCVImageBufferYCbCrMatrixKey, FILMS[i].matrix);
-                has_space(p, FILMS[i].primaries, FILMS[i].transfer, FILMS[i].matrix);
-                CFDataRef a = CFDataCreate(NULL, display, sizeof(display)), b = CFDataCreate(NULL, level, sizeof(level));
-                has_label(p, kCVImageBufferMasteringDisplayColorVolumeKey, FILMS[i].bright ? a : NULL);
-                has_label(p, kCVImageBufferContentLightLevelInfoKey, FILMS[i].bright ? b : NULL);
-                CFRelease(a);
-                CFRelease(b);
-                seen++;
+            for (int passed = 0, where = 0; passed < 2; passed++) { // the first picture, and once more on the way to the last
+                if (passed) {
+                    EQ(pion_ffmpeg_reader_seek(h, 60000000), 0);
+                    EQ(pion_ffmpeg_reader_next_step(h, &out, info), 1);
+                    EQ(info[0], PION_FFMPEG_KIND_PASSED);
+                }
+                void *picture = NULL, *hold = NULL;
+                EQ(passed ? pion_ffmpeg_reader_passed(h, &out, info) : pion_ffmpeg_reader_next_decoded(h, &out, info), 1);
+                EQ(pion_ffmpeg_surface_borrow(info[6], &picture, &hold), 0);
+                where = passed ? where : ((const AVFrame *)hold)->format;
+                EQ(((const AVFrame *)hold)->format, where); // in the memory of the same device
+                CVPixelBufferRef p = picture;
+                if (CFGetTypeID(p) == CVPixelBufferGetTypeID()) {
+                    EQ(CVPixelBufferGetWidth(p), info[3]);
+                    EQ(CVPixelBufferGetHeight(p), info[4]);
+                    has_label(p, kCVImageBufferColorPrimariesKey, FILMS[i].primaries);
+                    has_label(p, kCVImageBufferTransferFunctionKey, FILMS[i].transfer);
+                    has_label(p, kCVImageBufferYCbCrMatrixKey, FILMS[i].matrix);
+                    has_space(p, FILMS[i].primaries, FILMS[i].transfer, FILMS[i].matrix);
+                    CFDataRef a = CFDataCreate(NULL, display, sizeof(display)), b = CFDataCreate(NULL, level, sizeof(level));
+                    has_label(p, kCVImageBufferMasteringDisplayColorVolumeKey, FILMS[i].bright ? a : NULL);
+                    has_label(p, kCVImageBufferContentLightLevelInfoKey, FILMS[i].bright ? b : NULL);
+                    CFRelease(a);
+                    CFRelease(b);
+                    seen += passed;
+                }
+                pion_ffmpeg_surface_return(hold);
+                close_surface(h, info[6], 0);
             }
-            pion_ffmpeg_surface_return(hold);
-            close_surface(h, info[6], 0);
             EQ(pion_ffmpeg_reader_close(h), 0);
             CHECK(unlink(path) == 0 && unlink(tiny) == 0);
         }

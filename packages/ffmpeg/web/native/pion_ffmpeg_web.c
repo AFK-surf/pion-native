@@ -502,6 +502,7 @@ typedef struct shown {
 } shown_t;
 
 #include "pion_ffmpeg_web_hide.h"
+#include "pion_ffmpeg_web_holes.h"
 
 typedef struct job {
     reader_t *r;
@@ -594,7 +595,7 @@ typedef struct job {
     AVFrame *sound;             // and the caller of a preview the sound here
     int64_t sound_at;           // the samples that the filters got, at first_sound's rate
     int64_t part_sound_at;      // and those of the current part that the filters for its speed got
-    int64_t sound_until_us;     // and up to where the current part gave some, by its file
+    holes_t holes;              // and what waits to be told from a hole
     AVFrame *first_sound;       // has the format, rate and channels that all sound is brought to
     AVFrame *other_sound;       // and this one those that `to_first` was made for
     SwrContext *to_first;       // while the sound of the input is another than at first
@@ -695,6 +696,7 @@ static void job_free(job_t *j) {
     av_frame_free(&j->first_sound);
     av_frame_free(&j->other_sound);
     swr_free(&j->to_first);
+    holes_free(&j->holes);
     tint_free(&j->tint);
     for (int i = 0; i < j->copy.n_undated; i++) {
         av_packet_free(&j->copy.undated[i]);
@@ -2274,6 +2276,33 @@ static int like_first(job_t *j, AVFrame *f, int64_t *pts, int64_t *dur) {
 
 static int take_audio(job_t *j, AVFrame *f, int64_t pts, int64_t dur);
 
+// The first `n` of the sound that waits go on, behind silence in the place of the hole that is before them if there is one.
+static int let_go(job_t *j, int n, int is_hole) {
+    holes_t *h = &j->holes;
+    int rc = 0;
+    if (n > 0 && is_hole) {
+        AVFrame *f = NULL;
+        rc = note_sound(&f, j->first_sound);
+        if (rc >= 0) {
+            f->nb_samples = (int)FFMAX(av_rescale(h->hole_us, f->sample_rate, 1000000), 1);
+            rc = av_frame_get_buffer(f, 0);
+        }
+        if (rc >= 0) {
+            av_samples_set_silence(f->extended_data, 0, f->nb_samples, f->ch_layout.nb_channels, f->format);
+            // By what is rounded it might begin a little before the part, and that much of it be cut off.
+            rc = take_audio(j, f, FFMAX(h->pts[0] - h->hole_us, j->start_us), h->hole_us);
+            h->late_us -= h->hole_us;
+        }
+        av_frame_free(&f);
+    }
+    for (int i = 0; i < n; i++) {
+        rc = rc < 0 ? rc : take_audio(j, h->waits[i], h->pts[i], h->dur[i]);
+        av_frame_unref(h->waits[i]);
+    }
+    holes_drop(h, n);
+    return rc;
+}
+
 static int push_audio(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
     if (pts >= j->sound_end_us || pts + dur <= j->start_us || j->audio.closed) {
         return 0;
@@ -2285,8 +2314,23 @@ static int push_audio(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
         av_channel_layout_default(&f->ch_layout, f->ch_layout.nb_channels);
     }
     int rc = like_first(j, f, &pts, &dur);
-    j->sound_until_us = pts + dur;
-    return rc < 0 ? rc : take_audio(j, f, pts, dur);
+    if (rc < 0) {
+        return rc;
+    }
+    holes_t *h = &j->holes;
+    const int may_be = holes_note(h, j->input, j->start_us, pts, dur);
+    if (h->n == 0 && !may_be) {
+        return take_audio(j, f, pts, dur);
+    }
+    rc = holes_keep(h, f, pts, dur); // also what goes on at once: the filters need the frame that `f` is
+    if (rc >= 0 && h->n > 1 && !holes_alike(h)) {
+        rc = let_go(j, h->n - 1, 0);
+    }
+    if (rc >= 0 && h->n == 1) {
+        h->hole_us = h->late_us;
+        return may_be ? 0 : let_go(j, 1, 0);
+    }
+    return rc >= 0 && holes_sure(h) ? let_go(j, h->n, 1) : rc;
 }
 
 // What the change to another rate still holds when a part ends.
@@ -2300,7 +2344,7 @@ static int push_last_audio(job_t *j) {
         rc = swr_convert_frame(j->to_first, f, NULL);
     }
     if (rc >= 0 && f->nb_samples > 0) {
-        rc = take_audio(j, f, j->sound_until_us, av_rescale(f->nb_samples, 1000000, f->sample_rate));
+        rc = take_audio(j, f, j->holes.until_us, av_rescale(f->nb_samples, 1000000, f->sample_rate));
     }
     av_frame_free(&f);
     swr_free(&j->to_first);
@@ -7263,6 +7307,10 @@ static int enter_part(job_t *j) {
     r->video.next_us = j->start_us;
     r->audio[0].next_us = j->start_us;
     swr_free(&j->to_first); // it may hold a rest of what was before
+    if (!sound_goes_on(j, j->part)) {
+        j->holes.until_us = AV_NOPTS_VALUE;
+        j->holes.late_us = 0;
+    }
     if (j->copy.mode != 0) {
         enter_copy(j);
         if (j->copy.smart_video && copied_all(j)) {
@@ -7303,6 +7351,9 @@ static int end_part(job_t *j) {
     }
     if (rc >= 0) {
         rc = show_late(j);
+    }
+    if (rc >= 0) {
+        rc = let_go(j, j->holes.n, 1); // none came that was not as late
     }
     if (rc >= 0) {
         rc = push_last_audio(j);
@@ -8071,7 +8122,11 @@ int64_t pion_ffmpeg_web_job_open(const char *texts, int64_t texts_len, const int
     }
     j->n_inputs = cfg[PION_FFMPEG_JCFG_INPUTS] > 0 ? (int)cfg[PION_FFMPEG_JCFG_INPUTS] : 1;
     j->inputs = calloc((size_t)j->n_inputs, sizeof(*j->inputs));
-    int32_t st = j->inputs == NULL ? PION_FFMPEG_E_NOMEM : set_work(j, texts, texts_len, 3 + j->n_inputs, parts, n_parts);
+    j->holes.calm_us = malloc((size_t)j->n_inputs * sizeof(*j->holes.calm_us));
+    for (int i = 0; j->holes.calm_us != NULL && i < j->n_inputs; i++) {
+        j->holes.calm_us[i] = HOLE_CALM_US; // nothing speaks against it yet
+    }
+    int32_t st = j->inputs == NULL || j->holes.calm_us == NULL ? PION_FFMPEG_E_NOMEM : set_work(j, texts, texts_len, 3 + j->n_inputs, parts, n_parts);
     if (st == 0 && j->texts[0][0] == 0) {
         st = PION_FFMPEG_E_BAD_ARG; // no input
     }

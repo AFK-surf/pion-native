@@ -493,10 +493,10 @@ test('sound that begins late, has holes or is twice in the file stays with the p
   const at = (name) => join(dir, name);
   const film = (name, ...sound) => ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=25:d=8', '-t', '8', '-i', at('beeps.wav'), ...sound, '-c:v', 'mpeg4', '-q:v', '5', at(name));
   await Promise.all([
-    // Nothing before 1 s, from the beep at 2.75 s to 5 s, and for a moment at 6.5 s: with samples as they are, where it begins within that
-    // beep, and with AAC of which packets are lost.
-    film('holes.mkv', '-af', "asetnsamples=480,aselect='gte(t,1)*not(between(t,2.78,5))*not(between(t,6.4,6.6))'", '-c:a', 'pcm_s16le'),
-    film('lost.mkv', '-c:a', 'aac', '-bsf:a', 'noise=drop=lt(pts*tb\\,1)+between(pts*tb\\,2.85\\,5)+between(pts*tb\\,6.4\\,6.6)'),
+    // Nothing before 1 s, from the beep at 2.75 s to 5 s, for 60 ms at 5.9 s and for a moment at 6.5 s: with samples as they are, where it
+    // begins within that beep, and with AAC of which packets are lost.
+    film('holes.mkv', '-af', "asetnsamples=480,aselect='gte(t,1)*not(between(t,2.78,5))*not(between(t,5.9,5.955))*not(between(t,6.4,6.6))'", '-c:a', 'pcm_s16le'),
+    film('lost.mkv', '-c:a', 'aac', '-bsf:a', 'noise=drop=lt(pts*tb\\,1)+between(pts*tb\\,2.85\\,5)+between(pts*tb\\,5.9\\,5.96)+between(pts*tb\\,6.4\\,6.6)'),
     // The second of these begins 0.3 s before the first one ends.
     ffmpeg('-t', '4', '-i', at('beeps.wav'), '-c:a', 'aac', at('first.ts')),
     ffmpeg('-ss', '3.7', '-t', '4.3', '-i', at('beeps.wav'), '-c:a', 'aac', '-output_ts_offset', '3.7', at('second.ts')),
@@ -527,8 +527,8 @@ test('sound that begins late, has holes or is twice in the file stays with the p
     for (const [how, more] of Object.entries({ alone: {}, 'with a mix': { volume: 1.2 }, 'as one of several': { canvas: { width: 160, height: 90, fps: 25 } } })) {
       compare(`${name} ${how}`, await waveOf((await exported(name, 'in-step.mp4', { ...more, parts })).path), parts, inHole);
     }
-    // While it plays, from before the first sound and from within a hole.
-    for (const [fromUs, part] of [[0.2 * S, { startUs: 0, endUs: 3 * S, speed: 2 }], [S, { startUs: 2.5 * S, endUs: 6.2 * S, speed: 1.5 }]]) {
+    // While it plays, from before the first sound, from within a hole and up to behind the short one.
+    for (const [fromUs, part] of [[0.2 * S, { startUs: 0, endUs: 3 * S, speed: 2 }], [S, { startUs: 2.5 * S, endUs: 6.2 * S, speed: 1.5 }], [0.3 * S, { startUs: 5.1 * S, endUs: 6.35 * S }]]) {
       const r = await played(name, { parts: [part] }, { fromUs });
       const bytes = Buffer.from(r.sound, 'base64');
       const samples = new Float32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length));
@@ -5652,6 +5652,100 @@ test('sound whose times lie beside its samples is not torn to pieces: every seco
     }
     assert.ok(all > 1 && apart < all / 100, `${what}: ${(10 * Math.log10(apart / all)).toFixed(1)} dB apart`);
   }
+});
+
+test('sound that is late once and stays so has a hole before it, however short, and what wavers or drifts has none', async () => {
+  const [RATE, WINDOW, WITHIN] = [8000, 240, 1040]; // what is compared: 30 ms, up to 0.13 s beside where they belong
+  const FRAME = 1024;
+  const at = (name) => join(dir, name);
+  const waveAt = async (path) => {
+    const { stdout } = await ffmpeg('-i', path, '-vn', '-ac', '1', '-ar', `${RATE}`, '-f', 'f32le', '-');
+    return new Float32Array(stdout.buffer.slice(stdout.byteOffset, stdout.byteOffset + stdout.length));
+  };
+  const loudOf = (wave) => Math.sqrt(wave.reduce((sum, x) => sum + x * x, 0));
+  /** How far beside `due` the piece of `source` from `from` on is heard in `wave`, in ms. */
+  const beside = (source, from, wave, due) => {
+    const piece = source.subarray(from, from + WINDOW);
+    let best = [-1, NaN];
+    for (let lag = -WITHIN; lag <= WITHIN; lag++) {
+      const there = wave.subarray(Math.max(0, due + lag), Math.max(0, due + lag) + WINDOW);
+      if (there.length < WINDOW) continue;
+      const alike = piece.reduce((sum, x, i) => sum + x * there[i], 0) / (loudOf(piece) * loudOf(there) + 1e-9);
+      if (alike > best[0]) best = [alike, lag];
+    }
+    return best[0] < 0.8 ? NaN : (best[1] * 1000) / RATE;
+  };
+  // Noise, of which each piece is found again wherever it is. `late` says in ms how late packet N of `frame` samples is.
+  const film = (name, rate, late, frame = FRAME) => ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=25:d=3', '-f', 'lavfi', '-i', `anoisesrc=color=pink:seed=7:r=${rate}:a=0.5:d=3`,
+    '-c:v', 'mpeg4', '-q:v', '5', '-af', `asetnsamples=${frame}`, '-c:a', 'pcm_s16le', '-bsf:a', `setts=ts=TS+(${late.replaceAll(',', '\\,')})/1000/TB`, '-shortest', at(name));
+  /**
+   * Says of each piece of the film's sound that is all in one of `parts` how far beside its place it is in an export of them, or in the one that is
+   * at `path` and has them from `beginsAt` seconds on; `lateOf(n)` is how late packet n is.
+   */
+  const heard = async (name, rate, parts, lateOf, { by = 'ffmpeg', path, beginsAt = 0, frame = FRAME } = {}) => {
+    const [source, wave] = await Promise.all([waveAt(at(name)), waveAt(path ?? (await exported(name, 'heard.mp4', { parts }, { copy: 'never' }, by)).path)]);
+    const found = [];
+    for (const { startUs, endUs } of parts) {
+      for (let s = 0.02; s < source.length / RATE - 0.05; s += 0.05) {
+        const lateMs = lateOf(Math.floor((s * rate) / frame));
+        if (lateMs !== lateOf(Math.floor(((s + WINDOW / RATE) * rate) / frame))) continue; // the hole is in there
+        const fileS = s + lateMs / 1000;
+        if (fileS * S < startUs || (fileS + WINDOW / RATE) * S > endUs) continue;
+        found.push({ s: +s.toFixed(2), off: beside(source, Math.round(s * RATE), wave, Math.round((beginsAt + fileS - startUs / S) * RATE)) });
+      }
+      beginsAt += (endUs - startUs) / S;
+    }
+    return found;
+  };
+  const wrong = [];
+  const check = (what, found, atMost, atLeast) => {
+    assert.ok(found.length >= atLeast, `${what}: ${found.length} pieces`);
+    const off = found.filter((one) => !(Math.abs(one.off) <= atMost));
+    if (process.env.LOOK) console.log(`${what}: ${found.length} pieces, ${off.length} off: ${JSON.stringify(off.slice(0, 6))}`);
+    if (off.length > 0) wrong.push(`${what}: ${off.length} of ${found.length}, ${JSON.stringify(off.slice(0, 4))}`);
+  };
+  const all = [{ startUs: 0, endUs: 3 * S }];
+  // Of holes up to 10 ms nobody asks more than that what is behind them is no further off.
+  for (const [rate, frame] of [[44100, 50], [22050, 25]]) for (const ms of [3, 8, 10, 11, 19, 24, 40, 77, 99, 101]) {
+    await film('hole.mkv', rate, `gte(N,${frame})*${ms}`);
+    check(`${ms} ms at ${rate} Hz`, await heard('hole.mkv', rate, all, (n) => (n >= frame ? ms : 0)), ms > 10 ? 3 : 11, 40);
+  }
+  // Right behind the first packet, as a phone has it, and two of them.
+  for (const [what, late, lateOf] of [
+    ['behind the first packet', 'gte(N,1)*77', (n) => (n >= 1 ? 77 : 0)],
+    ['two', 'gte(N,30)*40+gte(N,80)*77', (n) => (n >= 30 ? 40 : 0) + (n >= 80 ? 77 : 0)],
+  ]) {
+    await film('hole.mkv', 44100, late);
+    for (const by of ['ffmpeg', 'browser']) check(`${what}, ${by}`, await heard('hole.mkv', 44100, all, lateOf, { by }), 3, 40);
+  }
+  // In packets of 3 ms, of which more come in a tenth of a second than wait to be told from a hole.
+  await film('hole.mkv', 44100, 'gte(N,400)*77', 128);
+  check('in small packets', await heard('hole.mkv', 44100, all, (n) => (n >= 400 ? 77 : 0), { frame: 128 }), 3, 40);
+  // Cuts on both sides of it, near and within: it lies from 1.161 to 1.238 s.
+  await film('hole.mkv', 44100, 'gte(N,50)*77');
+  const holeUs = Math.round((50 * FRAME * S) / 44100);
+  for (const [what, parts] of Object.entries({
+    'the part ends 60 ms behind it': [[0.5 * S, holeUs + 137_000], [2 * S, 2.8 * S]],
+    'the part ends in it': [[0.5 * S, holeUs + 30_000], [2 * S, 2.8 * S]],
+    'the part begins 40 ms before it': [[2 * S, 2.8 * S], [holeUs - 40_000, 2 * S]],
+    'the part begins in it': [[2 * S, 2.8 * S], [holeUs + 30_000, 2 * S]],
+    'split before it': [[0.5 * S, S], [S, 2.8 * S]],
+    'split in it': [[0.5 * S, holeUs + 30_000], [holeUs + 30_000, 2.8 * S]],
+    'split 30 ms behind it': [[0.5 * S, holeUs + 107_000], [holeUs + 107_000, 2.8 * S]],
+    '60 ms before it are cut out': [[0.2 * S, S], [1.06 * S, 2.8 * S]],
+  })) check(what, await heard('hole.mkv', 44100, parts.map(([startUs, endUs]) => ({ startUs, endUs })), (n) => (n >= 50 ? 77 : 0)), 3, 20);
+  // Times that lie up to 15 ms beside the samples, now before and now behind them, for a packet or for 0.2 s, those of three packets that are
+  // late together, and those of a clock that is 5 ms a second slow: nothing is put in between.
+  for (const [what, late] of [['late for a moment', 'between(N,50,52)*20'], ['wavers', '15*sin(N*N)'], ['wavers for longer', '15*(1-mod(floor(N/8)+1,3))'], ['drifts', 'N*0.116']]) {
+    await film('wavers.mkv', 44100, late);
+    check(what, await heard('wavers.mkv', 44100, all, () => 0), 1, 50);
+    // What one file is like says nothing of another.
+    if (what !== 'wavers') continue;
+    const [before, behind] = [{ startUs: 0, endUs: 2 * S }, { startUs: 0.5 * S, endUs: 2.8 * S }];
+    const { path } = await exportedReel(['wavers.mkv', 'hole.mkv'], 'heard.mp4', { parts: [{ file: 1, ...before }, { file: 2, ...behind }] }, { by: 'ffmpeg', copy: 'never' });
+    check('behind a film that wavers', await heard('hole.mkv', 44100, [behind], (n) => (n >= 50 ? 77 : 0), { path, beginsAt: 2 }), 3, 30);
+  }
+  assert.deepEqual(wrong, []);
 });
 
 test('sounds with speech: true duck music alongside video speech and match mid-clip playback', async () => {

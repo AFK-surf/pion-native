@@ -5910,22 +5910,22 @@ test('sound that is late once and stays so has a hole before it, however short, 
   const all = [{ startUs: 0, endUs: 3 * S }];
   // Of holes up to 10 ms nobody asks more than that what is behind them is no further off.
   for (const [rate, frame] of [[44100, 50], [22050, 25]]) for (const ms of [3, 8, 10, 11, 19, 24, 40, 77, 99, 101]) {
-    await film('hole.mkv', rate, `gte(N,${frame})*${ms}`);
-    check(`${ms} ms at ${rate} Hz`, await heard('hole.mkv', rate, all, (n) => (n >= frame ? ms : 0)), ms > 10 ? 3 : 11, 40);
+    await film('short-gap.mkv', rate, `gte(N,${frame})*${ms}`);
+    check(`${ms} ms at ${rate} Hz`, await heard('short-gap.mkv', rate, all, (n) => (n >= frame ? ms : 0)), ms > 10 ? 3 : 11, 40);
   }
   // Right behind the first packet, as a phone has it, and two of them.
   for (const [what, late, lateOf] of [
     ['behind the first packet', 'gte(N,1)*77', (n) => (n >= 1 ? 77 : 0)],
     ['two', 'gte(N,30)*40+gte(N,80)*77', (n) => (n >= 30 ? 40 : 0) + (n >= 80 ? 77 : 0)],
   ]) {
-    await film('hole.mkv', 44100, late);
-    for (const by of ['ffmpeg', 'browser']) check(`${what}, ${by}`, await heard('hole.mkv', 44100, all, lateOf, { by }), 3, 40);
+    await film('short-gap.mkv', 44100, late);
+    for (const by of ['ffmpeg', 'browser']) check(`${what}, ${by}`, await heard('short-gap.mkv', 44100, all, lateOf, { by }), 3, 40);
   }
   // In packets of 3 ms, of which more come in a tenth of a second than wait to be told from a hole.
-  await film('hole.mkv', 44100, 'gte(N,400)*77', 128);
-  check('in small packets', await heard('hole.mkv', 44100, all, (n) => (n >= 400 ? 77 : 0), { frame: 128 }), 3, 40);
+  await film('short-gap.mkv', 44100, 'gte(N,400)*77', 128);
+  check('in small packets', await heard('short-gap.mkv', 44100, all, (n) => (n >= 400 ? 77 : 0), { frame: 128 }), 3, 40);
   // Cuts on both sides of it, near and within: it lies from 1.161 to 1.238 s.
-  await film('hole.mkv', 44100, 'gte(N,50)*77');
+  await film('short-gap.mkv', 44100, 'gte(N,50)*77');
   const holeUs = Math.round((50 * FRAME * S) / 44100);
   for (const [what, parts] of Object.entries({
     'the part ends 60 ms behind it': [[0.5 * S, holeUs + 137_000], [2 * S, 2.8 * S]],
@@ -5936,7 +5936,7 @@ test('sound that is late once and stays so has a hole before it, however short, 
     'split in it': [[0.5 * S, holeUs + 30_000], [holeUs + 30_000, 2.8 * S]],
     'split 30 ms behind it': [[0.5 * S, holeUs + 107_000], [holeUs + 107_000, 2.8 * S]],
     '60 ms before it are cut out': [[0.2 * S, S], [1.06 * S, 2.8 * S]],
-  })) check(what, await heard('hole.mkv', 44100, parts.map(([startUs, endUs]) => ({ startUs, endUs })), (n) => (n >= 50 ? 77 : 0)), 3, 20);
+  })) check(what, await heard('short-gap.mkv', 44100, parts.map(([startUs, endUs]) => ({ startUs, endUs })), (n) => (n >= 50 ? 77 : 0)), 3, 20);
   // Times that lie up to 15 ms beside the samples, now before and now behind them, for a packet or for 0.2 s, those of three packets that are
   // late together, and those of a clock that is 5 ms a second slow: nothing is put in between.
   for (const [what, late] of [['late for a moment', 'between(N,50,52)*20'], ['wavers', '15*sin(N*N)'], ['wavers for longer', '15*(1-mod(floor(N/8)+1,3))'], ['drifts', 'N*0.116']]) {
@@ -5945,8 +5945,8 @@ test('sound that is late once and stays so has a hole before it, however short, 
     // What one file is like says nothing of another.
     if (what !== 'wavers') continue;
     const [before, behind] = [{ startUs: 0, endUs: 2 * S }, { startUs: 0.5 * S, endUs: 2.8 * S }];
-    const { path } = await exportedReel(['wavers.mkv', 'hole.mkv'], 'heard.mp4', { parts: [{ file: 1, ...before }, { file: 2, ...behind }] }, { by: 'ffmpeg', copy: 'never' });
-    check('behind a film that wavers', await heard('hole.mkv', 44100, [behind], (n) => (n >= 50 ? 77 : 0), { path, beginsAt: 2 }), 3, 30);
+    const { path } = await exportedReel(['wavers.mkv', 'short-gap.mkv'], 'heard.mp4', { parts: [{ file: 1, ...before }, { file: 2, ...behind }] }, { by: 'ffmpeg', copy: 'never' });
+    check('behind a film that wavers', await heard('short-gap.mkv', 44100, [behind], (n) => (n >= 50 ? 77 : 0), { path, beginsAt: 2 }), 3, 30);
   }
   assert.deepEqual(wrong, []);
 });

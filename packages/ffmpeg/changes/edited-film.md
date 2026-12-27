@@ -1,2 +1,0 @@
-| In an MP4 or MOV of several pieces that an edit list puts together, as a phone or QuickTime leaves it when a film is cut without encoding it anew, a `seek` to a place shortly before the end of a piece could go into the next one: the picture of that time never came, only the first one of the next piece | It gives the picture that is shown at that time | Nothing |
-| 用编辑列表把几段拼成一部的 MP4 或 MOV（手机和 QuickTime 不重新编码地剪影片，留下的就是这种），`seek` 到一段快结束的位置，有时会落进后一段：那个时刻的画面不出来，出来的是后一段的第一张 | 给出的就是那个时刻显示的画面 | 不用改 |

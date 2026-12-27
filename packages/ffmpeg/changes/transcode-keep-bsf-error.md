@@ -1,2 +1,0 @@
-| Finishing a transcode (either cleanly or with a different error code) overwrote the calling thread's remembered `bsf_says` error message (`t_bsf`) with the worker thread's empty state | `Transcoder` now transfers worker-thread `t_why` / `t_bsf` messages only on failure and only clears matching-code entries on the calling thread, leaving unrelated remembered messages intact | Nothing |
-| 转码结束时（无论成功完成还是返回其它错误码）会用工作线程的空状态覆盖调用方线程上原有的 `bsf_says` 报错文字（`t_bsf`） | `Transcoder` 现在仅在失败时传递工作线程的 `t_why` / `t_bsf` 报错，且只清除调用方线程上同错误码的旧信息，保留其它错误码已记住的报错文字 | 不用改 |

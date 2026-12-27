@@ -112,7 +112,7 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 | `engine.join({ 1: media, 2: another })` | 把几个文件当成一个用，media 的调用除了 `peaks`、`denoise`、`loudness` 和 `samples` 都有；见下文 |
 | `media.close()`、`engine.close()` | 之后再用就会抛出 `closed` |
 
-**播放**：每张画面到该显示的时候，会交给 `onPicture(picture, atUs, { width, height })`。画面是 `ImageBitmap` 或 `VideoFrame`，用完**必须调用它的 `close()`**，否则存放画面的内存很快就会用光。两种都能画到 canvas 上。声音由引擎播放，画面跟着声音的时钟走。来不及做出画面时，声音继续，跳过一些画面，但大约每半秒仍会有一张（如果由 FFmpeg 解码，而且光解码就太慢，那就是每个关键帧一张）；结尾的最后一张会等，最多等两秒。这时画面可能会晚：一台处理起来要花视频时长九倍时间的设备，会晚 0.2 到 0.3 秒左右。
+**播放**：每张画面到该显示的时候，会交给 `onPicture(picture, atUs, { width, height })`。画面是 `ImageBitmap` 或 `VideoFrame`，用完**必须调用它的 `close()`**，否则存放画面的内存很快就会用光。两种都能画到 canvas 上。声音由引擎播放，画面跟着声音的时钟走。来不及做出画面时，声音继续，跳过一些画面，但大约每半秒仍会有一张；结尾的最后一张会等，最多等两秒。这时画面可能会晚：一台处理起来要花视频时长九倍时间的设备，会晚 0.2 到 0.3 秒左右。如果 FFmpeg 解码跟不上播放速度，引擎会跳到附近的关键帧。临近剪口时，引擎还会提前开始解下一段，减少声音已经切换、画面还停在上一段的时间。
 
 声音和画面一起停下来等，只有这几种情况：
 

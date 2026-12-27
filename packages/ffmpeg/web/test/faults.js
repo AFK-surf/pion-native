@@ -217,6 +217,7 @@ if (typeof VideoEncoder !== 'undefined') {
 }
 
 // `slow-step`: each `job.step()` keeps the worker busy for `ms` (optionally once `part >= fromPart`, for `count` steps), as under heavy CPU load.
+// With `decode` only steps that send a picture to FFmpeg's decoder take longer. Reading a packet ahead stays fast.
 const { openJob } = Ffmpeg.prototype;
 Ffmpeg.prototype.openJob = function (...args) {
   const job = openJob.call(this, ...args);
@@ -224,14 +225,15 @@ Ffmpeg.prototype.openJob = function (...args) {
   const { step } = job;
   let part = 0;
   let slowed = 0;
-  job.step = () => {
+  job.step = (...given) => {
     const fault = armed.get('slow-step');
-    if (fault && part >= (fault.fromPart ?? 0) && slowed < (fault.count ?? Infinity)) {
+    const isSlow = fault && part >= (fault.fromPart ?? 0) && slowed < (fault.count ?? Infinity);
+    const r = step.apply(job, given);
+    if (r === STEP.PART) part++;
+    if (isSlow && (!fault.decode || (r === STEP.MORE && this.cell(0) === 1))) {
       slowed++;
       for (const until = performance.now() + fault.ms; performance.now() < until; );
     }
-    const r = step.call(job);
-    if (r === STEP.PART) part++;
     return r;
   };
   return job;

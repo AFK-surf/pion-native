@@ -456,10 +456,13 @@ class Job {
     return this.sees && this.check(this.ff.core._pion_ffmpeg_web_job_waiting(this.handle)) > MOST_WAITING;
   }
 
-  /** An error has in `atUs` how far the file could be read, or null. */
-  step() {
+  /**
+   * An error has in `atUs` how far the file could be read, or null. `forSound`, for what plays: only sound is wanted, and the packets of
+   * the pictures that lie before it in the file come with later steps.
+   */
+  step(forSound = false) {
     const { ff } = this;
-    const value = ff.core._pion_ffmpeg_web_job_step(this.handle, ff.cells);
+    const value = ff.core._pion_ffmpeg_web_job_step(this.handle, Number(forSound), ff.cells);
     const atUs = ff.known(6);
     try {
       return this.check(value);
@@ -469,14 +472,16 @@ class Job {
   }
 
   /**
-   * For what plays, where FFmpeg decodes: a picture is left out ahead of the filters once the next one begins by
-   * `lateUs`, in the output (null: none is); `skip`: nothing is decoded up to the next key picture. Where the caller decodes: it
-   * gave up pictures of the part, so the next one is on screen only from when it begins.
-   * Gives up to where pictures were left out since the last call, or 0.
+   * During playback FFmpeg can leave pictures out before filtering when the next is due by `lateUs` (null disables this).
+   * If decoding at `costUs` per picture would miss the deadline `lostUs`, look for a keyframe by `nearUs`. Allow time
+   * to decode the next part before a cut and stop decoding overdue pictures at the end of the edit.
+   * With `skip`, give up pictures up to the next keyframe once the part's sound is ready. An external decoder uses
+   * it to report a skip, so the next picture stays at its own time. With `nearUs` it can ask for a queued keyframe.
+   * Returns its time, or for FFmpeg the end of the skipped interval, or 0.
    */
-  hurry(lateUs, skip) {
-    const late = lateUs === null ? -(2n ** 63n) : BigInt(Math.round(lateUs));
-    return this.check(Number(this.ff.core._pion_ffmpeg_web_job_hurry(this.handle, late, Number(skip))));
+  hurry(lateUs, { lostUs = null, nearUs = null, costUs = 0, skip = false } = {}) {
+    const [late, lost, near, cost] = [lateUs, lostUs, nearUs, costUs].map((us) => (us === null ? -(2n ** 63n) : BigInt(Math.round(us))));
+    return this.check(Number(this.ff.core._pion_ffmpeg_web_job_hurry(this.handle, late, lost, near, cost, Number(skip))));
   }
 
   /** The packet that `step` announced. */

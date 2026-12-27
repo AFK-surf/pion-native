@@ -4,12 +4,16 @@ import { cardFor, Painter } from './card.js';
 import { audioFilters, besideOf, coversAt, frameNumberAt, frameStartUs, isSameView, jobCovers, jobParts, jobViews, layered, oversOf, SOUND_RATE, videoFilters, viewsOf } from './edit.js';
 import { CrashError, STEP } from './ffmpeg.js';
 import { Duck, DUCK_WARMUP_SPANS_US, heard, mixFor, openDenoisedSound, pullOwnSound, Sound } from './mix.js';
-import { AHEAD_US, APART_US, Pace } from './pace.js';
+import { AHEAD_US, Pace } from './pace.js';
 import { toPicture } from './preview.js';
 import { Sides } from './side.js';
 import { Timeline } from './timeline.js';
 import { breathe, jobInputs, Pump } from './transcode.js';
 
+// Pictures can lie seconds apart, or end before the sound. Where they are so far behind it in their file they count as missing, else
+// the page would wait for them with ever more sound in its hands: phones write a second of the one and then a second of the other.
+// (Where the file has no sound, the job gives silence, see `read_for_job` in C.)
+const APART_US = 3_000_000;
 // The first picture is shown from the start on, however late it begins: it is waited for longer, with
 // some 12 MB of sound at most. So is any that is due.
 const FIRST_APART_US = 30_000_000;
@@ -63,7 +67,7 @@ function warmDuck(ff, { inputs, ofPart, joined, edit, size, hasSound, sounds, fr
           if (piece === false) break;
           if (piece === null) {
             if (ended) break;
-            if (warmJob.step() === STEP.DONE) ended = true;
+            if (warmJob.step(true) === STEP.DONE) ended = true; // or a hole in the sound had it read all pictures first
             continue;
           }
           const take = Math.min(piece[0].length, need - fed);
@@ -144,33 +148,33 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
     ownSoundJob?.close();
     throw error;
   }
-  const pictures = { untilUs: stream === null ? Infinity : fromUs, ended: stream === null, none: true, gap: false };
+  const pictures = { untilUs: stream === null ? Infinity : fromUs, ended: stream === null, none: true, areMissing: false };
   const mix = mixFor(ff, sounds.map((one) => ({ ...one, cutShort: false })), edit, hasSound, fromUs); // what is there of them, as of the video
   if (!hasSound) mix?.take(false);
-  const sound = { untilUs: hasSound || mix ? fromUs : Infinity, ended: mix ? mix.done : !hasSound, gap: false };
+  const sound = { untilUs: hasSound || mix ? fromUs : Infinity, ended: mix ? mix.done : !hasSound };
   // Nothing in the file is waited for: what is left are sounds laid under the video, which are there at any time.
   const isFree = () => sound.ended || (mix?.ended ?? false);
   let samples = 0; // told
   let waiting = [];
   let waitingFor = 0;
 
-  // Up to where nothing more is to come of `one`. Once there is a gap, no more than usual is made ahead of it.
-  const until = (one, other) => {
-    if (one.ended) return Infinity;
-    // Those that the clock waits for are late, not missing.
-    if (one === pictures && pace?.held) one.gap = false;
-    else if (!other.ended && !(other === sound && isFree()) && other.untilUs - one.untilUs > (one.none ? FIRST_APART_US : APART_US)) one.gap = true;
-    return one.gap ? Math.max(one.untilUs, other.untilUs) : one.untilUs;
+  // Up to where nothing more is to come of them. Once some are missing, no more sound than usual is made ahead of them.
+  const picturesUntil = () => {
+    if (pictures.ended) return Infinity;
+    if (pace?.held) pictures.areMissing = false; // those that the clock waits for are only late
+    else if (!isFree() && sound.untilUs - pictures.untilUs > (pictures.none ? FIRST_APART_US : APART_US / pace.speed)) pictures.areMissing = true;
+    return pictures.areMissing ? Math.max(pictures.untilUs, sound.untilUs) : pictures.untilUs;
   };
-  const soundUntil = () => (isFree() ? Infinity : until(sound, pictures));
+  const soundUntil = () => (isFree() ? Infinity : sound.untilUs);
   // While a picture waits for its second one, only sound is made.
   const needsSound = () => !isFree() && sound.untilUs < playhead.us + AHEAD_US;
-  const hasRoom = () => (sides?.isWaiting ? needsSound() : (pictures.ended && isFree()) || Math.min(until(pictures, sound), soundUntil()) < playhead.us + AHEAD_US);
-  // A gap may only look like one: a picture is made once the next one is there, and decoders give theirs later still. So
+  const hasRoom = () => (sides?.isWaiting ? needsSound() : (pictures.ended && isFree()) || Math.min(picturesUntil(), soundUntil()) < playhead.us + AHEAD_US);
+  const needsOnlySound = () => needsSound() && (sides?.isWaiting || picturesUntil() >= playhead.us + AHEAD_US);
+  // They may only seem to be missing: a picture is made once the next one is there, and decoders give theirs later still. So
   // where pictures are seconds apart, the one that is due needs what lies far behind it in the file.
   const lacksPictures = () => !pictures.ended && !sides?.isWaiting && pictures.untilUs < playhead.us + AHEAD_US && sound.untilUs < playhead.us + FIRST_APART_US;
-  const pace = stream === null ? null : new Pace({ job, parts, fromUs, playhead, made: { pictures, sound, soundUntil }, hasRoom, lacksPictures, isOutside, passed: (us) => (timeline ?? job).pass(us) });
-  const say = (what, move) => tell({ ...what, picturesUntilUs: until(pictures, sound), soundUntilUs: until(sound, pictures), held: (saidHeld = pace?.held ?? false) }, move);
+  const pace = stream === null ? null : new Pace({ job, parts, fromUs, playhead, made: { pictures, soundUntil }, hasRoom, lacksPictures, needsOnlySound, isOutside, passed: (us) => (timeline ?? job).pass(us) });
+  const say = (what, move) => tell({ ...what, picturesUntilUs: picturesUntil(), soundUntilUs: sound.ended ? Infinity : sound.untilUs, held: (saidHeld = pace?.held ?? false) }, move);
 
   const due = () => (playhead.moving ? frameNumberAt(size, playhead.us) : 0); // no frame before it is of use
   // The next picture, as `job.pull` gives those of the filters.
@@ -206,9 +210,8 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
     sides?.lookAhead(playhead.us);
     let shown = null; // the last frame that the page got from here
     for (let n = 0; !pictures.ended; n++) {
-      // One that stays or fades gives many. But a decoder has only so many pictures, and stops until some are drawn: where
-      // the sound lies behind them in the file, it would never come. And only pictures farther ahead tell that it has a gap.
-      const isEnough = Math.min(pictures.untilUs, soundUntil()) >= playhead.us + AHEAD_US && !(timeline?.shown.length > 2);
+      // One that stays or fades gives many. But a decoder has only so many pictures, and stops until some are drawn.
+      const isEnough = pictures.untilUs >= playhead.us + AHEAD_US && !(timeline?.shown.length > 2);
       const f = isEnough ? null : timeline ? draw() : pull();
       if (f === null) {
         if (n > 0) pace.skipped = false;
@@ -218,7 +221,7 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
         pictures.ended = true;
         break;
       }
-      Object.assign(pictures, { untilUs: Math.max(pictures.untilUs, frameStartUs(size, f.until ?? f.number + 1)), none: false, gap: false });
+      Object.assign(pictures, { untilUs: Math.max(pictures.untilUs, frameStartUs(size, f.until ?? f.number + 1)), none: false, areMissing: false });
       // In the place of pictures that were left out comes the one before again, and only a zoom shows another piece of it.
       if (f.isLeftOut || (shown !== null && pace.skipped && !timeline && isSameView(viewOf(shown), viewOf(f.number)))) continue;
       shown = f.number;
@@ -235,7 +238,6 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
       if (hasSound && ownSoundJob === null) {
         for (let own = null; (own = job.pullSound()) !== null; ) {
           queuedOwn.push(own);
-          sound.gap = false;
           if (own === false) break;
           queuedSamples += own[0].length;
         }
@@ -255,16 +257,11 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
         const need = Math.min(mix.total, mix.made + CHUNK + SOUND_RATE / 200);
         while (!mix.ended && mix.came < need) {
           mix.take(pullOwnSound(ownSoundJob));
-          sound.gap = false;
         }
       } else {
-        for (let own = null; !mix.ended && (own = job.pullSound()) !== null; ) {
-          mix.take(own);
-          sound.gap = false;
-        }
+        for (let own = null; !mix.ended && (own = job.pullSound()) !== null; ) mix.take(own);
       }
-      // In a hole of the video's own sound the others go on, as far as the pictures are.
-      const joined = mix.next(mix.ended ? playhead.us + AHEAD_US + 1e5 : until(sound, pictures));
+      const joined = mix.next(mix.ended ? playhead.us + AHEAD_US + 1e5 : 0);
       if (joined === null) break;
       Object.assign(sound, { untilUs: mix.untilUs, ended: mix.done });
       say({ sound: joined }, joined.map((c) => c.buffer));
@@ -290,7 +287,7 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
       samples += waitingFor;
       waiting = [];
       waitingFor = 0;
-      Object.assign(sound, { untilUs: fromUs + (samples * 1e6) / SOUND_RATE, gap: false });
+      sound.untilUs = fromUs + (samples * 1e6) / SOUND_RATE;
       say({ sound: joined }, joined.map((c) => c.buffer));
     }
     return hasRoom();

@@ -625,6 +625,52 @@ test('no sound is missing behind a cut where a file has it ahead of its pictures
   }
 });
 
+// The sound of a playback, each piece where it is heard: what was too late or never came is silent.
+const heardOf = (r) => {
+  const bytes = Buffer.from(r.sound, 'base64');
+  const samples = new Float32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length));
+  const wave = new Float32Array(Math.round((r.pieces.at(-1)[0] + 1) * 48000) + r.pieces.at(-1)[1]);
+  r.pieces.reduce((n, [when, length]) => (wave.set(samples.subarray(n, n + length), Math.round(when * 48000)), n + length), 0);
+  return wave;
+};
+
+/** Where in `wave` a sound that is 0.4 loud begins and ends, in seconds: by turns, to a hundredth. */
+const edgesOf = (wave) => {
+  const found = [];
+  for (let i = 0; i + 480 <= wave.length; i += 480) {
+    const isLoud = Math.sqrt(wave.subarray(i, i + 480).reduce((sum, x) => sum + x * x, 0) / 480) > 0.14;
+    if (isLoud !== (found.length % 2 === 1)) found.push(i / 48000);
+  }
+  if (found.length % 2 === 1) found.push(wave.length / 48000);
+  return found;
+};
+
+test('what plays is heard as far as the export of it, whatever the file lacks of its sound', async () => {
+  const at = (name) => join(dir, name);
+  // None from 1 to 1.5 s and from 3 to 4.6 s; and none before 3.6 s, which is later than anything is waited for.
+  const film = (name, gone, more = []) => ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=25:d=6', '-f', 'lavfi', '-i', 'aevalsrc=0.4*sin(2*PI*t*440):s=48000:d=6', ...more, '-af', `asetnsamples=480,aselect=not(${gone})`, '-c:v', 'mpeg4', '-q:v', '5', '-c:a', 'pcm_s16le', at(name));
+  await Promise.all([film('two-holes.mkv', 'between(t\\,0.995\\,1.495)+between(t\\,2.995\\,4.595)'), film('late.mkv', 'lt(t\\,3.595)')]);
+  const part = (from, until, more = {}) => ({ startUs: from * S, endUs: until * S, ...more });
+  for (const [what, name, edit] of [
+    ['a hole at a quarter of the speed', 'two-holes.mkv', { parts: [part(0.8, 1.6, { speed: 0.25 })] }],
+    ['a long hole', 'two-holes.mkv', { parts: [part(2.7, 4.9)] }],
+    ['a long hole, with a mix', 'two-holes.mkv', { volume: 1.2, parts: [part(2.7, 4.9)] }],
+    ['a cut in a hole', 'two-holes.mkv', { parts: [part(2.8, 3.7), part(3.7, 4.8)] }],
+    ['a part that ends in a hole', 'two-holes.mkv', { parts: [part(2.8, 3.5), part(0.3, 0.8)] }],
+    ['sound that begins late', 'late.mkv', { parts: [part(0.2, 4, { speed: 2 })] }],
+    ['sound that ends early', 'short-sound.mp4', { volume: 3.2, parts: [part(0.5, 2.5), part(0.2, 0.6)] }],
+    ['a film without sound among others', ['two-holes.mkv', 'silent.mp4'], { canvas: { width: 320, height: 180, fps: 25 }, parts: [part(0.2, 0.6, { file: 1 }), part(0, 0.8, { file: 2 }), part(0.2, 0.6, { file: 1 })] }],
+  ]) {
+    const file = await (Array.isArray(name) ? exportedReel(name, 'heard.mp4', edit, { copy: 'never' }) : exported(name, 'heard.mp4', edit));
+    const wanted = edgesOf(await waveOf(file.path));
+    const r = await played(name, edit);
+    const found = edgesOf(heardOf(r));
+    if (process.env.LOOK) console.log(`${what}: ${found}; in the file ${wanted}; ${r.states}, ${r.gaps} gaps, late: ${r.late}`);
+    assert.ok(wanted.length >= 2 && found.length === wanted.length && found.every((s, i) => Math.abs(s - wanted[i]) < 0.035), `${what}: heard between ${found}, not ${wanted}`);
+    assert.deepEqual([r.how, r.gaps, r.late, r.states], ['ended', 0, false, ['playing', 'ended']], what);
+  }
+});
+
 // Frames of the page as RGBA, one for each edit.
 const frames = (name, edits, atUs = 0) => page.run(async (name, edits, atUs) => {
   const media = await load(name);
@@ -830,9 +876,10 @@ test('thumbnails, peaks, plan, and a frame that is overtaken', async () => {
   assert.deepEqual(r.info[2], { codec: 'aac', sampleRate: 44100, channels: 1, decodable: true });
 });
 
-// Plays in the page; gives the pictures' times and the sound as the context got it.
+// Plays in the page a file, or several by their numbers; gives the pictures' times and the sound as the context got it.
 const played = (name, edit, options = {}, by = 'browser') => page.run(async (name, edit, options, by) => {
-  const media = await load(name, by);
+  const files = await Promise.all([name].flat().map((one) => load(one, by)));
+  const media = Array.isArray(name) ? engines[by].join(Object.fromEntries(files.map((file, i) => [i + 1, file]))) : files[0];
   if (options.claim) media.info.streams[media.info.video].codec = options.claim;
   const sounds = options.sounds && (await opened(options.sounds, by));
   const pieces = [];
@@ -840,7 +887,7 @@ const played = (name, edit, options = {}, by = 'browser') => page.run(async (nam
   AudioBufferSourceNode.prototype.start = function (when, offset) {
     const again = pieces.findIndex(({ buffer }) => buffer === this.buffer);
     if (again >= 0) pieces.length = again; // from here on the sound was still to come when the playing had to wait
-    pieces.push({ when: when - offset, late: offset > 0, buffer: this.buffer });
+    pieces.push({ when: when - offset, late: offset > 1e-4, buffer: this.buffer }); // less is only rounded
     return start.call(this, when, offset);
   };
   try {
@@ -863,6 +910,7 @@ const played = (name, edit, options = {}, by = 'browser') => page.run(async (nam
     const ms = performance.now() - started;
     const same = shown && (await media.frame(shown.us, { edit, ...options }));
     await media.close();
+    if (Array.isArray(name)) await Promise.all(files.map((file) => file.close()));
     const length = pieces.reduce((sum, { buffer }) => sum + buffer.length, 0);
     const [sound, right] = [new Float32Array(length), new Float32Array(length)];
     let gaps = 0;
@@ -2401,13 +2449,14 @@ test('the sound goes on where the pictures take too long, and those that come ar
   assert.ok(r.late.every((ms) => ms < 900), `${r.late}`);
 });
 
-test('a decoder slower than the video is waited for only where no key picture lets it go on', async () => {
+for (const compact of [false, true]) test(`a decoder slower than the video is waited for only where no key picture lets it go on${compact ? ' with room for four pictures' : ''}`, async () => {
   await browserFile();
   const { path } = await exported('mpeg4.mp4', 'onekey.mp4', {}, {}, { fault: 'onekey' });
   const { stdout } = await run('ffprobe', ['-v', 'error', '-select_streams', 'v', '-show_entries', 'packet=flags', '-of', 'csv=p=0', path]);
   assert.equal(stdout.match(/K/g).length, 1);
-  const [often, once] = await page.run(() => Promise.all(['h264.mp4', 'onekey.mp4'].map(async (name) => {
+  const [often, once] = await page.run((compact) => Promise.all(['h264.mp4', 'onekey.mp4'].map(async (name) => {
     const engine = faulty();
+    engine.compact = compact;
     const media = await engine.open(await bytes(name));
     engine.fail('player', { fault: 'slowly', ms: 70 }); // 40 are between two
     const [states, late, at] = [[], [], []];
@@ -2418,7 +2467,7 @@ test('a decoder slower than the video is waited for only where no key picture le
     await playback.done;
     engine.close();
     return { states, late, last: at.at(-1) };
-  })));
+  })), compact);
   assert.deepEqual(often.states, ['playing', 'ended']);
   assert.ok(once.states.length > 3 && once.states.every((state, i) => state === (i === once.states.length - 1 ? 'ended' : i % 2 ? 'waiting' : 'playing')), `${once.states}`);
   assert.ok(once.late.every((ms) => ms < 1500), `${once.late}`);
@@ -2663,23 +2712,222 @@ test('a decoder starts over only with a key picture that nothing behind refers p
   assert.deepEqual(open, whole.map((_, i) => i !== 1));
 });
 
-test('where FFmpeg decodes, late pictures are left out ahead of the filters, and it goes on with a key picture when told', async () => {
-  const [all, late, skipped] = await withFfmpeg('mpeg4.mp4', (ff, blob, config) => [[null, false], [500_000, false], [null, true]].map(([lateUs, skip]) => {
-    const job = ff.openJob(blob, null, { ...config, parts: [{ startUs: 0, endUs: 3e6, speed: 1 }] });
-    const at = [];
-    let left = 0;
-    job.hurry(lateUs, false);
-    for (let n = 0, over = false; !over; n++) {
-      over = job.step() === 0;
-      left = Math.max(left, job.hurry(lateUs, skip && n === 8));
-      for (let f; (f = job.pull()); ) at.push(ff.heap[f.planes[0].offset] === undefined ? -1 : f.number);
+test('where FFmpeg decodes, late pictures are left out ahead of the filters, and lost ones are not even decoded', async () => {
+  // Key pictures at 0, 0.4, 0.8 s and so on.
+  await ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=25:d=4', '-f', 'lavfi', '-i', 'sine=f=440:r=48000:d=4', '-c:v', 'mpeg4', '-q:v', '5', '-g', '10', '-c:a', 'aac', join(dir, 'keys.mp4'));
+  const r = await withFfmpeg('keys.mp4', (ff, blob, config) => {
+    const run = (parts, late, { forSound = false, ...lost } = {}) => {
+      const job = ff.openJob(blob, null, { ...config, audio: true, parts: parts.map(([from, until]) => ({ startUs: from * 1e6, endUs: until * 1e6, speed: 1 })) });
+      const [seen, left] = [[], []];
+      for (let isOver = false; !isOver; ) {
+        left.push(job.hurry(late, lost));
+        isOver = job.step(forSound) === 0;
+        for (let f; (f = job.pull()); ) seen.push(`${f.number}: ${ff.heap.subarray(f.planes[0].offset, f.planes[0].offset + 64 * 64).reduce((sum, x, k) => (sum * 31 + x + k) % 1e9, 0)}`);
+        while (job.pullSound());
+      }
+      job.close();
+      return { seen, left: Math.max(...left) };
+    };
+    const [whole, cut, lost] = [[[0, 3]], [[0, 1.4], [3, 4]], { lostUs: 1e6, nearUs: 1.5e6 }];
+    return {
+      all: run(whole, null), late: run(whole, 500_000),
+      slow: run(whole, null, { ...lost, costUs: 25_000 }), quick: run(whole, null, { ...lost, costUs: 15_000 }), far: run(whole, null, { lostUs: 1e6, nearUs: 1.1e6, costUs: 25_000 }),
+      slowBehindSound: run(whole, null, { ...lost, costUs: 25_000, forSound: true }), quickBehindSound: run(whole, null, { ...lost, costUs: 15_000, forSound: true }),
+      farBehindSound: run(whole, null, { lostUs: 1e6, nearUs: 1.1e6, costUs: 25_000, forSound: true }), slowestBehindSound: run(whole, null, { lostUs: 1e6, nearUs: 1.7e6, costUs: 70_000, forSound: true }),
+      both: run(cut, null), rest: run(cut, null, { skip: true }), restBehindSound: run(cut, null, { skip: true, forSound: true }),
+      begun: run([[0.7, 2]], null, { lostUs: 60_000, nearUs: 500_000, costUs: 50_000 }), begunSoon: run([[0.7, 2]], null, { lostUs: 60_000, nearUs: 500_000, costUs: 25_000 }),
+    };
+  });
+  const from = (all, n) => all.seen.filter((_, i) => i < 2 || i >= n); // the first two of a part are always there: the filters give the first once the second is in
+  assert.deepEqual([r.all.seen.length, r.all.left, r.both.seen.length], [75, 0, 60]);
+  assert.deepEqual([r.late.left, r.late.seen.slice(0, 2), r.late.seen.at(-1)], [480_000, r.all.seen.slice(0, 2), r.all.seen.at(-1)]);
+  // What is due before 1 s is lost. It goes on with the first key picture that is in time, the one of 1.2 s; but where the ten pictures from the
+  // last late one on are decoded by then, or it is not near, with that. So it does where all the packets are there already.
+  assert.deepEqual(r.slow, { seen: from(r.all, 30), left: 1.2e6 });
+  assert.deepEqual(r.quick, { seen: from(r.all, 20), left: 0.8e6 });
+  assert.deepEqual([r.far, r.slowBehindSound, r.quickBehindSound, r.farBehindSound], [r.quick, r.slow, r.quick, r.quick]);
+  assert.deepEqual(r.slowestBehindSound, r.slow, 'the first in time, though the next one is near as well');
+  // Where a part begins between key pictures, the one that it is decoded from was cut off: it does not stand in for those that are lost. The next one does,
+  // but only where the part's own first one would come more than 0.3 s late.
+  if (process.env.LOOK) console.log(r.begun.seen.slice(0, 3).map((one) => `${one} is ${r.all.seen.findIndex((x) => x.split(': ')[1] === one.split(': ')[1])}`).join(', '));
+  for (const [begun, first] of [[r.begun, 20], [r.begunSoon, 17]]) assert.deepEqual(begun.seen.map((one) => one.split(': ')[1]), r.all.seen.slice(first, 50).map((one) => one.split(': ')[1]));
+  // The rest of a part is given up only once all of its sound is there, but for its key pictures.
+  assert.deepEqual(r.restBehindSound.seen, r.both.seen.filter((_, i) => i >= 35 || i % 10 === 0));
+  assert.deepEqual(r.rest.seen, r.both.seen);
+});
+
+// As phones write it: nearly a second of pictures, then the sound of the same time, and so on.
+let phone;
+const phoneFile = () => (phone ??= browserFile().then(() => ffmpeg('-i', join(dir, 'h264.mp4'), '-c', 'copy', '-movflags', 'empty_moov+default_base_moof', '-frag_duration', '900000', join(dir, 'phone.mp4'))));
+
+test('what plays gets the same pictures and the same sound, whichever of the two is asked for', async () => {
+  const at = (name) => join(dir, name);
+  await phoneFile();
+  await ffmpeg(...SOURCE, '-c:v', 'mpeg4', '-q:v', '5', '-af', 'aselect=gte(t\\,3.6)', '-c:a', 'pcm_s16le', at('late.mkv')); // nothing is waited for that long
+  const [pictures, sound48] = [SOURCE.slice(0, 4), ['-f', 'lavfi', '-i', SOURCE.at(-1).replace('44100', '48000')]];
+  // The first packet of Opus begins with what its encoder put before the sound.
+  await ffmpeg(...pictures, ...sound48, '-c:v', 'mpeg4', '-q:v', '5', '-af', 'asetnsamples=960,aselect=gte(t\\,1.6)', '-c:a', 'opus', '-strict', '-2', at('opus.mkv'));
+  // The decoder keeps the last that it got until it gets more or hears that there is none: ahead of a hole, and where the sound ends.
+  await ffmpeg(...pictures, ...sound48, '-c:v', 'wmv2', '-q:v', '5', '-af', 'asetnsamples=2048,aselect=lt(t\\,2)+between(t\\,4.1\\,5.2)', '-c:a', 'wmav2', at('keeps.wmv'));
+  await ffmpeg(...pictures, '-itsoffset', '0.005', '-f', 'lavfi', '-i', 'sine=d=1:r=48000', '-c:v', 'mpeg4', '-c:a', 'pcm_s16le', at('lag.mkv')); // so little is no hole where a part begins
+  for (const [name, PARTS] of [
+    ['phone.mp4', [{ startUs: 0.3 * S, endUs: 2.4 * S }, { startUs: 2.4 * S, endUs: 3.1 * S }, { startUs: 0.9 * S, endUs: 1.6 * S, speed: 0.5 }]],
+    ['hole.mkv', [{ startUs: 0.5 * S, endUs: 3 * S }, { startUs: 3 * S, endUs: 5.5 * S }, { startUs: 1.5 * S, endUs: 4 * S }, { startUs: 0.5 * S, endUs: 5.5 * S, speed: 2 }]],
+    ['opus.mkv', [{ startUs: 0.5 * S, endUs: 4.5 * S }]],
+    ['keeps.wmv', [{ startUs: 3.9 * S, endUs: 6 * S }, { startUs: 0.5 * S, endUs: 3 * S }]],
+    ['short-sound.mp4', [{ startUs: 0.5 * S, endUs: 5 * S }, { startUs: 0.2 * S, endUs: 1.5 * S, speed: 0.5 }]],
+    ['late.mkv', [{ startUs: 0, endUs: 4 * S }, { startUs: 3 * S, endUs: 5 * S, speed: 0.5 }]],
+    ['lag.mkv', [{ startUs: 0.5 * S, endUs: 5 * S }, { startUs: 0, endUs: 1.2 * S }]],
+    ['apart.mp4', [{ startUs: 0, endUs: 9 * S, speed: 2 }]],
+  ]) {
+    const all = await withFfmpeg(name, async (ff, blob, config) => {
+      const { audioFilters, complete, jobParts, videoFilters } = await import(`${location.origin}/src/edit.js`);
+      const reader = ff.openReader(blob, { audio: false });
+      const stream = reader.info().streams.find(({ kind }) => kind === 'video');
+      reader.close();
+      const size = { width: 64, height: 64, fpsNum: 25, fpsDen: 1 };
+      const edit = complete({ parts: PARTS }, 1e9);
+      const { openOutput } = await import(`${location.origin}/src/files.js`);
+      const file = await openOutput(null, null, 'memory');
+      const run = (forSound, more = {}, output = null) => {
+        const job = ff.openJob(blob, output, { ...config, ...size, audio: true, videoFilters: videoFilters(edit, size), audioFilters: audioFilters(edit), parts: jobParts(stream, edit, size), ...more });
+        const [pictures, pieces, heard] = [[], [], []]; // and how much of the sound was there before each of the pictures
+        let [samples, most, isOver] = [0, 0, more.audio === false];
+        for (let [step, n] = [-1, 0]; step !== 0; n++) {
+          step = job.step(forSound(n));
+          for (let f; output === null && (f = job.pull()); ) {
+            const { offset } = f.planes[0];
+            pictures.push(ff.heap.subarray(offset, offset + 64).reduce((sum, x, i) => (sum * 31 + x * (i + 1)) % 1e9, f.number));
+            heard.push(isOver ? 1e12 : samples);
+          }
+          let once = 0;
+          for (let s; !isOver && (s = job.pullSound()) !== null; ) {
+            if (s === false) isOver = true;
+            else pieces.push(s[0]), (once += s[0].length);
+          }
+          samples += once;
+          most = Math.max(most, once);
+        }
+        job.close();
+        const sound = new Float32Array(samples);
+        pieces.reduce((n, s) => (sound.set(s, n), n + s.length), 0);
+        return { pictures, sound, heard, most };
+      };
+      // The pictures of a preview without sound, and the sound that an export mixes others into: neither reads ahead.
+      const [{ pictures }, { sound }] = [run(() => false, { audio: false }), run(() => false, { mix: true, encodeOutside: false, videoBitRate: 1e6, audioBitRate: 1e5 }, file)];
+      let seed = 7;
+      const ways = { never: () => false, always: () => true, 'by turns': (n) => n % 2 === 1, 'for a while': (n) => n % 60 >= 30, 'at first': (n) => n < 200, 'at random': () => (seed = (seed * 16807) % 2147483647) % 3 === 0 };
+      return { size: [pictures.length, sound.length], ways: Object.entries(ways).map(([how, forSound]) => {
+        const r = run(forSound);
+        const [off, offBy, more] = [r.pictures.findIndex((x, i) => x !== pictures[i]), sound.reduce((most, x, i) => Math.max(most, Math.abs(x - (r.sound[i] ?? 9))), 0), r.sound.subarray(sound.length).some((x) => x !== 0)];
+        return { how, got: [r.pictures.length, off, offBy, more], heard: r.heard, most: r.most }; // where the first other picture is, how far a sample is off, whether more than silence follows
+      }) };
+    }, { PARTS });
+    if (process.env.LOOK) console.log(name, all.size.join(), all.ways.map(({ how, got, most }) => `${how}: ${got}, ${most} at once`).join('; '));
+    assert.ok(all.size[0] > 40 && all.size[1] > 40000, `${name}: ${all.size}`);
+    for (const { how, got } of all.ways) assert.deepEqual(got, [all.size[0], -1, 0, false], `${name}, asked for sound ${how}`);
+    // Who asks for sound alone gets all of a part before the pictures of that, at the last part with its end, and silence bit by bit.
+    let endS = 0;
+    const wanted = PARTS.map(({ startUs, endUs, speed = 1 }, i) => [(endS += (endUs - startUs) / speed / S), i === PARTS.length - 1 ? 1e12 : endS * 48000 - 50]);
+    const { heard, most } = all.ways.find(({ how }) => how === 'always');
+    const early = heard.findIndex((n, i) => n < wanted.find(([endS]) => i / 25 < endS)[1]);
+    assert.deepEqual([early, most < 9600], [-1, true], `${name}: ${heard[early]} samples when picture ${early} came, up to ${most} at once`);
+  }
+});
+
+test('slow motion of what a phone wrote has all of its sound, and no decoder gets more pictures than others', async () => {
+  await phoneFile();
+  const { stdout } = await run('ffprobe', ['-v', 'error', '-show_entries', 'packet=codec_type,pts_time', '-of', 'csv=p=0', join(dir, 'phone.mp4')]);
+  // Where the sound of the file is not there yet though the pictures are: from when, and how much of them is read before it goes on.
+  const behind = [];
+  let heard = 0;
+  for (const [type, s] of stdout.trim().split('\n').map((line) => line.split(','))) {
+    if (type === 'audio') heard = Number(s);
+    else if (s - heard > 0.5) behind.at(-1)?.[0] === heard ? (behind.at(-1)[1] = s - heard) : behind.push([heard, s - heard]);
+  }
+  if (process.env.LOOK) console.log(`the sound lies behind: ${behind.map(([at, by]) => `${at} s by ${by.toFixed(2)} s`).join(', ')}`);
+  const [at] = behind.find(([at, by]) => at > 0.5 && by > 0.8);
+  // Each plays past such a place.
+  for (const [by, speed, seconds] of [['browser', 0.25, 3.6], ['browser', 0.5, 2.4], ['ffmpeg', 0.25, 3.6]]) {
+    const r = await played('phone.mp4', { parts: [{ startUs: (at - 1.2 * speed) * S, endUs: (at + (seconds - 1.2) * speed) * S, speed }] }, {}, by);
+    const edges = edgesOf(heardOf(r));
+    const what = `at ${speed} by ${by}, heard between ${edges}`;
+    if (process.env.LOOK) console.log(`${what}, ${r.states}, ${r.gaps} gaps, late: ${r.late}`);
+    assert.deepEqual([r.how, r.gaps, r.late, r.states], ['ended', 0, false, ['playing', 'ended']], what);
+    assert.ok(edges.length <= 2 && edges[0] < 0.05 && (edges[1] ?? seconds) > seconds - 0.1, what);
+  }
+  // Of the pictures only those of half a second are made ahead, and the decoder has a few more, though a whole chunk of them lies before the sound.
+  const more = await page.run((at) => Promise.all([[1, at - 0.8], [0.25, at - 0.2], [0.25, at + 0.03]].map(async ([speed, from]) => {
+    const engine = faulty();
+    const media = await engine.open(await bytes('phone.mp4'));
+    const playback = media.play({ parts: [{ startUs: from * 1e6, endUs: (from + 5 * speed) * 1e6, speed }] }, { onPicture: (picture) => picture.close() });
+    let most = 0;
+    while (playback.positionUs < 1.6e6) {
+      const { decoded } = await engine.counts('player');
+      most = Math.max(most, decoded - (from + (playback.positionUs / 1e6 + 0.5) * speed) * 25); // the first of the file is a key picture
+      await new Promise((resolve) => setTimeout(resolve, 20));
     }
-    job.close();
-    return { at, left };
-  }));
-  assert.deepEqual([all.at.length, all.left, late.left], [75, 0, 480_000]);
-  assert.deepEqual(late.at.at(-1), 74);
-  assert.ok(skipped.at.length > 0, `${skipped.at}`);
+    playback.stop();
+    engine.close();
+    return Math.ceil(most);
+  })), at);
+  if (process.env.LOOK) console.log(`up to ${more} pictures more than are made`);
+  assert.ok(more.every((n) => n > 0 && n <= 16), `${more}`);
+});
+
+test('pictures that lie behind the sound in the file are not said to be there before they are, in slow motion neither', async () => {
+  await browserFile();
+  await ffmpeg('-i', join(dir, 'h264.mp4'), '-c', 'copy', '-chunk_duration', '1000000', join(dir, 'sound-first.mp4')); // but for the first pictures
+  const [aheadUs, state] = await page.run(async () => {
+    const media = await load('sound-first.mp4');
+    const playback = media.play({ parts: [{ startUs: 0.7e6, endUs: 1.5e6, speed: 0.25 }] }, { onPicture: (picture) => picture.close() });
+    const { take } = playback;
+    let [lastUs, most] = [0, 0];
+    playback.take = (what) => {
+      lastUs = what.atUs ?? lastUs;
+      if (what.picturesUntilUs < Infinity) most = Math.max(most, what.picturesUntilUs - lastUs);
+      take.call(playback, what);
+    };
+    await playback.done;
+    await media.close();
+    return [most, playback.state];
+  });
+  if (process.env.LOOK) console.log(`up to ${aheadUs / S} s of pictures more than there were`);
+  assert.ok(state === 'ended' && aheadUs > 0 && aheadUs < 0.4 * S, `${state}, ${aheadUs}`); // each stays for 0.16 s
+});
+
+test('where FFmpeg is slower than the film, it goes on with a key picture that is near, and never stands still for long', async () => {
+  const film = (name, g) => ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=1280x720:r=25:d=4', '-f', 'lavfi', '-i', 'aevalsrc=0.4*sin(2*PI*t*440):s=48000:d=4', '-c:v', 'mpeg4', '-q:v', '5', '-g', String(g), '-c:a', 'pcm_s16le', join(dir, name));
+  await Promise.all([film('often.mkv', 10), film('once.mkv', 300)]);
+  const all = await page.run(async () => {
+    const out = [];
+    for (const name of ['often.mkv', 'once.mkv']) {
+      const engine = faulty({ decode: 'ffmpeg' });
+      const media = await engine.open(await bytes(name));
+      engine.fail('player', { fault: 'slow-step', ms: 70, decode: true }); // 40 are between two pictures
+      const c = new OffscreenCanvas(32, 18).getContext('2d', { willReadFrequently: true });
+      const [states, seen] = [[], []];
+      let last = '';
+      const playback = media.play({}, {
+        onState: (state) => states.push(state),
+        onPicture: (picture) => {
+          c.drawImage(picture, 0, 0, 32, 18);
+          picture.close();
+          const now = c.getImageData(0, 0, 32, 18).data.join();
+          if (now !== last) seen.push(performance.now());
+          last = now;
+        },
+      });
+      await playback.done;
+      out.push({ name, states, pictures: seen.length, longestMs: Math.max(...seen.map((at, i) => (seen[i + 1] ?? performance.now()) - at)) });
+      engine.close();
+    }
+    return out;
+  });
+  if (process.env.LOOK) console.log(JSON.stringify(all));
+  for (const { name, states, longestMs } of all) assert.ok(states.join() === 'playing,ended' && longestMs < 1500, `${name}: ${states}, ${longestMs}`);
+  const [often, once] = all.map(({ pictures }) => pictures);
+  assert.ok(often > 16 && often < 70 && once >= 5 && once < 70, `${often} and ${once} pictures in 4 s`); // two a second is what comes of those that are late
 });
 
 // Pictures that get lighter to the right and stay for half a second each: the first pixel says which piece of them is seen.
@@ -2833,21 +3081,24 @@ test('playing to the end of a video that ends between two frames, and from beyon
   assert.equal(all, 640);
 });
 
-test('where the sound has a hole or ends, no more pictures are made ahead than elsewhere', async () => {
-  const most = await page.run(async () => {
+test('where the sound has a hole or ends, no more pictures are made ahead than elsewhere, and where the pictures end not all sound', async () => {
+  await ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=25:d=1.4', '-f', 'lavfi', '-i', 'sine=d=50:r=48000', '-c:v', 'mpeg4', '-c:a', 'pcm_s16le', join(dir, 'short-pictures.mkv'));
+  const all = await page.run(async () => {
     const out = [];
-    for (const [name, fromUs] of [['mpeg4.mp4', 1.4e6], ['hole.mkv', 1.4e6], ['short-sound.mp4', 1.4e6]]) {
+    for (const [name, fromUs] of [['mpeg4.mp4', 1.4e6], ['hole.mkv', 1.4e6], ['short-sound.mp4', 1.4e6], ['short-pictures.mkv', 1e6]]) {
       const media = await load(name);
       const playback = media.play({}, { fromUs, onPicture: (picture) => picture.close() });
       playback.pause();
       await new Promise((resolve) => setTimeout(resolve, 1500));
-      out.push(playback.pictures.length);
+      out.push([name, playback.pictures.length, (playback.soundUntilUs - fromUs) / 1e6]);
       playback.stop();
       await media.close();
     }
     return out;
   });
-  assert.ok(most.every((n) => n > 5 && n <= 26), `${most}`); // a second, up to which it is not taken for a hole
+  if (process.env.LOOK) console.log(all.map(([name, pictures, sound]) => `${name}: ${pictures} pictures and ${sound} s of sound ahead`).join(', '));
+  // One that is due is waited for with half a minute of sound at most.
+  for (const [name, pictures, sound] of all) assert.ok(pictures > 5 && pictures <= 15 && sound > 0.4 && sound < (name === 'short-pictures.mkv' ? 32 : 1), `${name}: ${pictures} pictures, ${sound} s of sound`);
 });
 
 test('the clock does not stop where the sound has a hole or ends, whoever makes the pictures', async () => {
@@ -2855,26 +3106,26 @@ test('the clock does not stop where the sound has a hole or ends, whoever makes 
     const out = [];
     for (const [name, us] of [['hole.mkv', 1e6], ['short-sound.mp4', 1e6]]) {
       const media = await load(name, 'ffmpeg');
-      const playback = media.play({}, { fromUs: us - 5e5, onPicture: (picture) => picture.close() });
+      const playback = media.play({}, { fromUs: us - 3e5, onPicture: (picture) => picture.close() });
       playback.pause(); // so that nothing depends on how fast this machine is
       const start = performance.now();
-      // What lies behind the hole is read only if no hole is seen; where the sound is over, its end is.
-      while (playback.untilUs < us + 5e4 && performance.now() - start < 5000) await new Promise((resolve) => setTimeout(resolve, 20));
+      while (Math.min(playback.untilUs, playback.picturesUntilUs) < us + 1.5e5 && performance.now() - start < 5000) await new Promise((resolve) => setTimeout(resolve, 20));
       out.push([name, playback.untilUs / 1e6, playback.picturesUntilUs / 1e6]);
       playback.stop();
       await media.close();
     }
     return out;
   });
-  for (const [name, until, pictures] of all) assert.ok(until > 1.05 && until < 3 && pictures > 1.9, `${name}: the clock can go to ${until}, pictures to ${pictures}`);
+  // Half a second ahead of 0.7 s, and no further: a hole has silence for as long as is asked for.
+  for (const [name, until, pictures] of all) assert.ok([until, pictures].every((s) => s > 1.15 && s < 1.5), `${name}: the clock can go to ${until}, pictures to ${pictures}`);
 });
 
 /** What `work(ff, blob, config, code)` gives in a worker with nothing but FFmpeg, where `code` is what a bare call answers. */
-const withFfmpeg = (name, work, { START = 0, ZOOMS = null } = {}) => page.run(async (name, work, START, ZOOMS) => {
+const withFfmpeg = (name, work, { START = 0, ZOOMS = null, PARTS = null } = {}) => page.run(async (name, work, START, ZOOMS, PARTS) => {
   const code = `
     import { loadFfmpeg } from '${location.origin}/src/load.js';
     onunhandledrejection = ({ reason }) => { throw reason; };
-    const [START, ZOOMS] = [${START}, ${JSON.stringify(ZOOMS)}];
+    const [START, ZOOMS, PARTS] = [${START}, ${JSON.stringify(ZOOMS)}, ${JSON.stringify(PARTS)}];
     const config = {
       parts: [{ startUs: 0, endUs: 1e6, speed: 1 }], video: true, audio: false, decodeOutside: false, encodeOutside: true,
       width: 64, height: 64, fpsNum: 25, fpsDen: 1, videoBitRate: 0, audioBitRate: 0, videoFilters: 'scale=64:64', audioFilters: '',
@@ -2885,7 +3136,7 @@ const withFfmpeg = (name, work, { START = 0, ZOOMS = null } = {}) => page.run(as
   const done = new Promise((resolve, reject) => Object.assign(worker, { onmessage: ({ data }) => resolve(data), onerror: (event) => reject(new Error(event.message)) }));
   worker.postMessage(await bytes(name));
   return done.finally(() => worker.terminate());
-}, name, String(work), START, ZOOMS);
+}, name, String(work), START, ZOOMS, PARTS);
 
 // Stored size, shape of a pixel, size shown. The C tests hold the bridge against the same rows (`test_shapes`): change both.
 const SHAPES = [
@@ -2929,7 +3180,7 @@ test('handles of another kind are no jobs, nor jobs something else', async () =>
     const [c, h, p] = [ff.core, reader.handle, ff.cells];
     const gif = { handle: ff.withBytes(new TextEncoder().encode('/none.gif'), (p, n) => c._pion_ffmpeg_web_gif_open(p, n, 64, 64)) };
     const as = {
-      restart: () => c._pion_ffmpeg_web_job_restart(h, p, 1n, p, 1, 0), step: () => c._pion_ffmpeg_web_job_step(h, p),
+      restart: () => c._pion_ffmpeg_web_job_restart(h, p, 1n, p, 1, 0), step: () => c._pion_ffmpeg_web_job_step(h, 0, p),
       frame: () => { ff.heap.set([110, 118, 49, 50, 0], p); return c._pion_ffmpeg_web_job_frame(h, p, 4n, 2, 2, p); }, // nv12
       push: () => c._pion_ffmpeg_web_job_push(h, 0n, 0n, 1, 0, 2, 2),
       pushEnd: () => c._pion_ffmpeg_web_job_push_end(h), pull: () => c._pion_ffmpeg_web_job_pull(h, 0n, p),

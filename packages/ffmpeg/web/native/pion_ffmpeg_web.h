@@ -208,12 +208,17 @@ int64_t pion_ffmpeg_web_job_after(int64_t h, int64_t us);
 // before each step, so that no more than a few pictures wait. For PION_FFMPEG_JOB_PACKET, info[7]:
 // data pointer (until the next step), length, pts (us, as the frame has to be pushed), duration (us),
 // key (0 / 1), whether a decoder can start over with it (0 / 1; key pictures of an open GOP refer back).
+// For PION_FFMPEG_JOB_MORE outside of copying, info[0] says whether this step sent a picture to FFmpeg's decoder (0 / 1).
 // info[6], whatever it answers: up to when the current part was read, from the start of its input (us; PION_FFMPEG_UNKNOWN: nothing yet).
-int32_t pion_ffmpeg_web_job_step(int64_t h, int64_t *info);
-// For a preview that plays and has no time for every picture: from now on one is left out ahead of the filters once the
-// next begins by `late_us`, in the output (INT64_MIN: none is). With `skip` no picture is decoded up to the next key picture.
-// Gives where in the output the one behind the last left out begins, or 0 when none was since the last call.
-int64_t pion_ffmpeg_web_job_hurry(int64_t h, int64_t late_us, int32_t skip);
+// `for_sound`, of what plays: the caller lacks sound and has enough pictures to go on with. Those that lie before the next sound in the file are
+// kept, as packets, and come with the steps that are not.
+int32_t pion_ffmpeg_web_job_step(int64_t h, int32_t for_sound, int64_t *info);
+// During playback, omit pictures before filtering when the next is due by late_us (INT64_MIN disables this). If decoding
+// at cost_us per picture would miss lost_us, look for a keyframe by near_us. Allow time for the next part at a cut and
+// stop decoding overdue pictures at the end. With skip, give up pictures up to the next keyframe once the sound is ready.
+// An outside decoder can ask for a clean key picture already waiting by near_us (INT64_MIN disables this).
+// Returns its time, or for FFmpeg the end of the interval skipped since the last call, in the output, or 0.
+int64_t pion_ffmpeg_web_job_hurry(int64_t h, int64_t late_us, int64_t lost_us, int64_t near_us, int64_t cost_us, int32_t skip);
 
 // A picture of the caller's decoder: `frame` makes room and gives info[8]: pointer and stride of up
 // to four planes; `push` sends it to the filters. `format` is FFmpeg's name (`yuv420p`, `nv12`).

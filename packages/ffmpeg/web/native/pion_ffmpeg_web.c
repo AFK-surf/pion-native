@@ -7,6 +7,7 @@
 
 #include "pion_ffmpeg_web.h"
 
+#include <libavutil/fifo.h>
 #include <libavutil/opt.h>
 
 // Of FFmpeg's source.
@@ -495,6 +496,13 @@ typedef struct shown {
 
 #include "pion_ffmpeg_web_hide.h"
 #include "pion_ffmpeg_web_holes.h"
+#include "pion_ffmpeg_web_ahead.h"
+
+enum {
+    SKIP_TO_KEY = 1, // leave out packets up to the next key picture
+    SKIPPED_PACKET = 2, // the decoder must restart at that key picture
+    SKIP_TO_CUT = 4, // leave out key pictures as well, up to the next cut
+};
 
 typedef struct job {
     reader_t *r;
@@ -541,7 +549,7 @@ typedef struct job {
     int video_over, audio_over; // the input is past the end of the part for this stream
     int begun;                  // the part has a picture: one was decoded, or the caller got a key packet of it
     int pushed;                 // push_video received at least one decoded picture for this part
-    int shows;                  // and gave the filters one of them, or keeps it in `late`
+    int shows;                  // pictures offered to the filters, including `late`, capped at two
     int undated;                // packets of pictures after the part that did not say when they are decoded
     int moved_on;               // the demuxer is no longer where it was opened
     int ended;                  // the part is over, the next one not entered
@@ -564,6 +572,8 @@ typedef struct job {
     int n_overlays;             // that were given
     int64_t late_us;            // what begins by then in the output is late; INT64_MIN: nothing
     int64_t left_us;            // where the next one begins after one that was left out, or 0
+    int64_t lost_us, near_us;   // what is due before the first is too late, and what is by the second near, see catch_up; INT64_MIN: nothing
+    int64_t cost_us;            // what a picture takes
     piece_t *pieces;            // in the order of their frames
     int n_pieces;
     int64_t later_us;           // the filters take each picture for so much later than it is
@@ -575,7 +585,8 @@ typedef struct job {
     int64_t left_from;          // of those that `shape_next` left out for `due` the last ones, counted alike
     int64_t left_until;
     int64_t close_us;           // where the pictures end, for the filters once none waits; INT64_MAX: nobody said so yet
-    int skip;                   // 1: the pictures up to the next key packet are not decoded; 2: and some of them were there
+    int skip;                   // which pictures to skip and whether any were skipped
+    int64_t lead;               // pictures to decode before the next part can start, -1 if unknown
     int64_t missed_us;          // of those that are not decoded the last that begins no later than the part does; INT64_MIN: none
     int64_t anew_us;            // the decoder went on with the key picture of then: those shown before it may need what it did not get; INT64_MIN: it did not
     AVFrame *out;               // the caller's encoder reads here
@@ -592,6 +603,8 @@ typedef struct job {
     int64_t sound_at;           // the samples that the filters got, at first_sound's rate
     int64_t part_sound_at;      // and those of the current part that the filters for its speed got
     holes_t holes;              // and what waits to be told from a hole
+    int lacks;                  // silence takes the place of sound that the file does not have, and none came since
+    ahead_t ahead;              // of what plays
     AVFrame *first_sound;       // has the format, rate and channels that all sound is brought to
     AVFrame *other_sound;       // and this one those that `to_first` was made for
     SwrContext *to_first;       // while the sound of the input is another than at first
@@ -693,6 +706,7 @@ static void job_free(job_t *j) {
     av_frame_free(&j->other_sound);
     swr_free(&j->to_first);
     holes_free(&j->holes);
+    ahead_free(&j->ahead);
     tint_free(&j->tint);
     for (int i = 0; i < j->copy.n_undated; i++) {
         av_packet_free(&j->copy.undated[i]);
@@ -1855,6 +1869,12 @@ static void miss_video(job_t *j, int64_t us) {
     j->pushed = 1;
 }
 
+// Does not decode the picture of `p`: the decoder goes on with a key picture.
+static void skip_video(job_t *j, const AVPacket *p) {
+    j->skip |= SKIPPED_PACKET;
+    miss_video(j, shown_from(j, p));
+}
+
 // The picture that `push_video` keeps becomes the first of the part, if there is one.
 static int show_before(job_t *j) {
     if (j->before->buf[0] == NULL) {
@@ -1878,10 +1898,13 @@ static int show_late(job_t *j) {
     return rc;
 }
 
-// Leaves a picture out when the next one is late too: the filters take most of the time.
+// Leaves a picture out when the next one is late too: the filters take most of the time. But for the second one of a part, without which
+// they do not give the first.
 static int offer_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
     int64_t at = j->offset_us + sped(j, pts - j->start_us);
-    if (at <= j->late_us) {
+    const int is_second = j->shows == 1;
+    j->shows = 2;
+    if (at <= j->late_us && !is_second) {
         if (j->late->buf[0] != NULL) {
             j->left_us = at;
             av_frame_unref(j->late);
@@ -1933,9 +1956,11 @@ static int push_video(job_t *j, AVFrame *f, int64_t pts, int64_t dur) {
     if (rc < 0) {
         return rc;
     }
-    const int stands_in = !j->shows && pts > j->from_us;
+    if (j->shows) {
+        return offer_video(j, f, pts, dur);
+    }
     j->shows = 1;
-    return stands_in ? show_video(j, f, j->start_us, 1) : offer_video(j, f, pts, dur);
+    return pts > j->from_us ? show_video(j, f, j->start_us, 1) : show_video(j, f, pts, dur);
 }
 
 // The picture that came last goes on: the next one of its file begins at `next_us`. From when until when it is on screen there it
@@ -2059,6 +2084,12 @@ static int sound_goes_on(const job_t *j, int i) {
     return goes_on(j, i) && j->speed == 1000000;
 }
 
+// Whether the current part plays, with pictures and sound.
+static int plays(const job_t *j) { return j->preview && j->sounds && j->video_index >= 0; }
+
+// Whether what follows the sound of the current part is the sound of the next one.
+static int has_sound_after(const job_t *j) { return sound_goes_on(j, j->part + 1) && !j->lacks; }
+
 // Gives silence to the filters up to sample `until` of the output, but never beyond the part.
 static int feed_silence(job_t *j, int64_t until) {
     if (j->first_sound == NULL) {
@@ -2087,13 +2118,14 @@ static int feed_silence(job_t *j, int64_t until) {
 }
 
 // Gives sound of a part to the filters, sample after sample, for at most as long as the pictures: what is missing is
-// silent. It begins where the part does, to a hundredth of a second. From there on a tenth of a second is no gap yet: the times
-// in a file may lie that far beside its samples, now before and now behind them (those of WMA by up to 0.05 s, packet by packet),
-// and silence at each of them would tear the sound to pieces. In slow motion they lie further apart.
+// silent. It begins where the part does, to a hundredth of a second, and behind a hole that `lack_sound` saw right where it says. From
+// there on a tenth of a second is no gap yet: the times in a file may lie that far beside its samples, now before and now behind them
+// (those of WMA by up to 0.05 s, packet by packet), and silence at each of them would tear the sound to pieces. In slow motion they lie
+// further apart.
 static int place_audio(job_t *j, AVFrame *f) {
     const int rate = j->first_sound->sample_rate;
     const int begins = j->sound_at <= av_rescale(j->offset_us, rate, 1000000) && !sound_goes_on(j, j->part);
-    const int64_t near = begins ? rate / 100 : FFMAX(rate / 10, sped(j, rate / 10));
+    const int64_t near = j->lacks ? 0 : begins ? rate / 100 : FFMAX(rate / 10, sped(j, rate / 10));
     int64_t at = av_rescale(f->pts, rate, 1000000);
     int rc = at - j->sound_at > near ? feed_silence(j, at) : 0;
     int64_t skip = j->sound_at - at > near ? j->sound_at - at : 0;
@@ -2105,6 +2137,7 @@ static int place_audio(job_t *j, AVFrame *f) {
     cut_samples(f, (int)skip, (int)n);
     f->pts = av_rescale(j->sound_at, 1000000, rate);
     j->sound_at += n;
+    j->lacks = 0;
     return feed_audio(j, f);
 }
 
@@ -2130,11 +2163,12 @@ static int drain_part_audio(job_t *j) {
     return 0;
 }
 
-// What the part's own filters still have goes on, and they are ready for another beginning.
+// What the part's own filters still have goes on, and they are ready for another beginning. `end_us` is a time of the file, from where
+// the part begins; before_speed says what those of the filters are.
 static int end_part_audio(job_t *j, int64_t end_us) {
     int rc = 0;
     if (j->part_audio.graph != NULL) {
-        rc = chain_close(&j->part_audio, end_us);
+        rc = chain_close(&j->part_audio, j->keep_pitch ? sped(j, end_us) : end_us);
         rc = rc < 0 ? rc : drain_part_audio(j);
         chain_reset(&j->part_audio);
     }
@@ -7227,6 +7261,29 @@ static int32_t open_file(job_t *j, int i) {
     return st;
 }
 
+#define MOST_COST_US 1000000000
+
+// Estimate the picture count from the average rate. Ignore implausible counts so even the largest cost fits in a time.
+static int64_t pictures_in(const job_t *j, int64_t us) {
+    const AVRational rate = j->r->fmt->streams[j->video_index]->avg_frame_rate;
+    const int64_t n = us > 0 && rate.num > 0 && rate.den > 0 ? av_rescale(us, rate.num, (int64_t)rate.den * 1000000) : 0;
+    return n > 0 && n <= FAR_US / MOST_COST_US ? n : 0;
+}
+
+// Count from the key picture before the next cut. An index built as the demuxer reads may stop short of the cut.
+// In that case, if the next part is in another file, or if the rate is not known, there is no estimate.
+static int64_t lead_of_next(const job_t *j) {
+    const int64_t *p = j->parts + (size_t)(j->part + 1) * PION_FFMPEG_PART_CELLS;
+    if (j->part + 1 >= j->n_parts || p[6] != j->input) {
+        return -1;
+    }
+    AVStream *st = j->r->fmt->streams[j->video_index];
+    const int64_t from_us = p[8] + j->r->start_us, from = av_rescale_q(from_us, US, st->time_base);
+    const AVIndexEntry *key = avformat_index_get_entry_from_timestamp(st, from, AVSEEK_FLAG_BACKWARD);
+    const int is_known = key != NULL && st->avg_frame_rate.num > 0 && av_index_search_timestamp(st, from, AVSEEK_FLAG_ANY) >= 0;
+    return is_known ? pictures_in(j, from_us - near_us(key->timestamp, st->time_base)) : -1;
+}
+
 // Puts the demuxer at the current part.
 static int enter_part(job_t *j) {
     const int64_t *p = j->parts + (size_t)j->part * PION_FFMPEG_PART_CELLS;
@@ -7265,12 +7322,14 @@ static int enter_part(job_t *j) {
     j->read_us[0] = j->read_us[1] = -1;
     j->video_over = j->video_index < 0;
     j->audio_over = r->audio[0].index < 0;
+    ahead_drop(&j->ahead);
     r->video.next_us = j->start_us;
     r->audio[0].next_us = j->start_us;
     swr_free(&j->to_first); // it may hold a rest of what was before
     if (!sound_goes_on(j, j->part)) {
         j->holes.until_us = AV_NOPTS_VALUE;
         j->holes.late_us = 0;
+        j->lacks = 0;
     }
     if (j->copy.mode != 0) {
         enter_copy(j);
@@ -7280,6 +7339,7 @@ static int enter_part(job_t *j) {
     }
     // The picture that is on screen there comes first, and the sound begins no later: the first picture may come a little behind the start.
     int64_t to_us = FFMAX(FFMIN(FFMAX(j->from_us - CUT_NEAR_US, j->start_us), j->until_us - 1), 0);
+    j->lead = plays(j) && !j->decode ? lead_of_next(j) : -1;
     if (!j->moved_on && to_us == 0) {
         return 0;
     }
@@ -7290,6 +7350,13 @@ static int enter_part(job_t *j) {
     int rc = go_to(r, to_us + r->start_us, j->start_us + r->start_us);
     r->video.index = own;
     return rc;
+}
+
+// No more of the sound of a part comes, or none for a while after `end_us` of the file: what was kept of it goes on.
+static int end_sound(job_t *j, int64_t end_us) {
+    int rc = let_go(j, j->holes.n, 1); // none came that was not as late
+    rc = rc < 0 ? rc : push_last_audio(j);
+    return rc < 0 ? rc : end_part_audio(j, end_us - j->start_us);
 }
 
 // The last frames of the decoders, when a part has ended.
@@ -7314,18 +7381,290 @@ static int end_part(job_t *j) {
         rc = show_late(j);
     }
     if (rc >= 0) {
-        rc = let_go(j, j->holes.n, 1); // none came that was not as late
+        rc = end_sound(j, j->sound_end_us);
     }
-    if (rc >= 0) {
-        rc = push_last_audio(j);
-    }
-    if (rc >= 0) {
-        rc = end_part_audio(j, j->sound_end_us - j->start_us);
-    }
-    if (rc >= 0 && j->sounds && j->copy.audio == NULL && (j->joined || j->part + 1 < j->n_parts) && !sound_goes_on(j, j->part + 1)) {
+    if (rc >= 0 && j->sounds && j->copy.audio == NULL && (j->joined || j->part + 1 < j->n_parts) && !has_sound_after(j)) {
         rc = feed_silence(j, INT64_MAX);
     }
     return rc;
+}
+
+// The sound of what plays is over in the current part, though pictures may still come: what the decoder kept of it comes now. That of WMA
+// keeps the last there is.
+static int sound_over(job_t *j) {
+    decoder_t *d = &j->r->audio[0];
+    j->audio_over = 1;
+    int rc = send(j, d, NULL);
+    avcodec_flush_buffers(d->ctx);
+    d->done = 0;
+    return rc;
+}
+
+// When a packet is decoded, by the file: no picture is shown before that. AV_NOPTS_VALUE: it does not say.
+static int64_t read_at(const job_t *j, const AVPacket *p) {
+    const int64_t ts = p->dts != AV_NOPTS_VALUE ? p->dts : p->pts;
+    return ts == AV_NOPTS_VALUE ? ts : clamp_us(rel_us(j->r, j->r->fmt->streams[p->stream_index], ts));
+}
+
+// Files have their sound behind the pictures of the same time: phones by up to a second, broadcasts by nearly two. What has not come so
+// long after them is not there.
+#define SOUND_BEHIND_US 3000000
+
+// Up to when there is sound of the current part, by the file.
+static int64_t heard_until(const job_t *j) { return FFMAX(j->start_us, FFMAX(j->read_us[1], j->holes.until_us)); }
+
+// Up to when there is none behind that, or AV_NOPTS_VALUE where it goes on: as `next` says, the packet that follows, or, while there is
+// none, the pictures that were read.
+static int64_t hole_until(const job_t *j, const AVPacket *next) {
+    const int64_t us = next != NULL ? read_at(j, next) : j->ahead.seen_us - SOUND_BEHIND_US;
+    return us > heard_until(j) + (next != NULL ? HOLE_MOST_US : 0) ? us : AV_NOPTS_VALUE; // place_audio sees to the short ones
+}
+
+// Silence in the place of what the file lacks of the sound up to `us`, a tenth of a second at a time: that of a long hole takes
+// gigabytes. Gives 1, or 0 when all of it is there.
+static int lack_sound(job_t *j, int64_t us) {
+    int rc = end_sound(j, heard_until(j));
+    if (rc >= 0 && j->first_sound == NULL) { // the silence is as the sound is going to be, which else would be brought to this
+        const AVCodecContext *c = j->r->audio[0].ctx;
+        AVFrame *f = j->first_sound = av_frame_alloc();
+        if (f == NULL) {
+            return AVERROR(ENOMEM);
+        }
+        f->format = c->sample_fmt != AV_SAMPLE_FMT_NONE ? c->sample_fmt : AV_SAMPLE_FMT_FLTP;
+        f->sample_rate = c->sample_rate > 0 ? c->sample_rate : PION_FFMPEG_JOB_SOUND_RATE;
+        rc = av_channel_layout_copy(&f->ch_layout, &c->ch_layout);
+        if (rc >= 0 && f->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC) { // as `place_audio` has it
+            av_channel_layout_default(&f->ch_layout, f->ch_layout.nb_channels > 0 ? f->ch_layout.nb_channels : 2);
+        }
+    }
+    if (rc < 0) {
+        return rc;
+    }
+    j->lacks = 1;
+    const int rate = j->first_sound->sample_rate;
+    const int64_t until = av_rescale(FFMIN(j->offset_us + sped(j, us - j->start_us), part_end(j)), rate, 1000000);
+    if (j->sound_at >= until) {
+        return 0;
+    }
+    rc = feed_silence(j, FFMIN(until, j->sound_at + rate / 10));
+    return rc < 0 ? rc : 1;
+}
+
+// Where in the output a time of the file is, for the current part. What is before the part belongs to its first picture.
+static int64_t in_output(const job_t *j, int64_t us) { return j->offset_us + sped(j, FFMAX(us - j->start_us, 0)); }
+
+// When a picture is due in the output, by its packet; INT64_MAX: it does not say.
+static int64_t due_at(const job_t *j, const AVPacket *p) {
+    return p->pts == AV_NOPTS_VALUE && p->dts == AV_NOPTS_VALUE ? INT64_MAX : in_output(j, shown_from(j, p));
+}
+
+// Count a picture as it joins the queue and take it off when it leaves. Looking over the whole queue on each step can
+// keep the sound waiting for seconds where the key picture is a long way before the cut.
+static void count_picture(job_t *j, const AVPacket *p, int change) {
+    ahead_t *a = &j->ahead;
+    const int64_t us = shown_from(j, p);
+    a->before += us < j->from_us ? change : 0;
+    a->until += us < j->until_us ? change : 0;
+    if (change < 0) {
+        a->through_key = FFMAX(a->through_key - 1, 0);
+    } else if ((p->flags & (AV_PKT_FLAG_KEY | AV_PKT_FLAG_DISCARD)) == AV_PKT_FLAG_KEY && us < j->until_us) {
+        if (!j->decode || (p->size > 0 && is_no_leading_break(j->r->fmt->streams[p->stream_index]->codecpar, p))) {
+            a->through_key = 1 + (a->of[AHEAD_PICTURES] != NULL ? (int)av_fifo_can_read(a->of[AHEAD_PICTURES]) : 0);
+        }
+    }
+}
+
+static void take_picture(job_t *j) {
+    ahead_take(&j->ahead, AHEAD_PICTURES, j->r->pkt);
+    count_picture(j, j->r->pkt, -1);
+}
+
+static void skip_picture(job_t *j) {
+    take_picture(j);
+    skip_video(j, j->r->pkt);
+    av_packet_unref(j->r->pkt);
+}
+
+// On a phone the browser may have room for just four pictures. A key picture with which to start over can
+// already be waiting among the packets read for sound. Leave it at the front, for the usual restart in Pump.
+static int64_t queued_key(job_t *j, int64_t near_us) {
+    ahead_t *a = &j->ahead;
+    AVPacket *key = NULL;
+    if (j->ended || j->over || j->video_over || a->through_key == 0 ||
+        av_fifo_peek(a->of[AHEAD_PICTURES], &key, 1, a->through_key - 1) < 0) {
+        return 0;
+    }
+    const int64_t us = due_at(j, key);
+    if (us <= j->offset_us || us > near_us) {
+        return 0;
+    }
+    while (a->through_key > 1) {
+        AVPacket ignored = {0};
+        ahead_take(a, AHEAD_PICTURES, &ignored);
+        count_picture(j, &ignored, -1);
+        av_packet_unref(&ignored);
+    }
+    return us;
+}
+
+// Pictures to decode ahead of the first picture of the part, or of its last once the first is shown.
+static int64_t pictures_before(const job_t *j) {
+    const ahead_t *a = &j->ahead;
+    const int64_t us = j->shows ? j->until_us : j->from_us;
+    int64_t n = j->shows ? a->until : a->before;
+    if (a->end == 0 && a->seen_us < us) {
+        const int waiting = a->of[AHEAD_PICTURES] != NULL ? (int)av_fifo_can_read(a->of[AHEAD_PICTURES]) : 0;
+        n = waiting + pictures_in(j, us - a->seen_us);
+    }
+    return FFMAX(n - 1, 0);
+}
+
+#define FIRST_LATE_US 300000 // the first picture of a part may come so long after the cut
+#define MOST_LEAD_US 1000000 // and the part before it is left no earlier than that for it
+
+// Where FFmpeg takes longer for the pictures than they last, each is later than the one before. So once the next one is too late, it goes on
+// with a key picture that is near, without those in between: with the last of those that are late as well, or with the first that is in time,
+// unless it is so too when all from there on are decoded. The packets wait until it is known where they are. While none is near it goes on with
+// those that are late, for else a film with few of them stood still for as long.
+//
+// At a cut that would leave the last picture of one part on screen well into the next. So a part is over for FFmpeg before it is on screen: by as
+// long as it takes for what is decoded ahead of the first picture of the next one, or, where that is long or not known, for three pictures. If the
+// first one comes much too late all the same, a key picture behind it is there from the cut on, one up to three times as far away as it is late.
+// And a part that is over before any of its pictures can be there is given up as soon as it begins. So is what is left where the edit ends.
+//
+// Gives 1 while more has to be read to know.
+static int catch_up(job_t *j) {
+    ahead_t *a = &j->ahead;
+    AVPacket *p = ahead_next(a, AHEAD_PICTURES);
+    const int64_t due_us = p != NULL ? due_at(j, p) : in_output(j, j->read_us[0]);
+    // How late the first one will be is known as soon as the part begins, and it shows once the second is in.
+    if (j->video_over || j->read_us[0] < 0 || j->lost_us == INT64_MIN || j->shows == 1 || (j->shows && due_us >= j->lost_us) || (j->skip & SKIP_TO_CUT) != 0) {
+        return 0;
+    }
+    const int has_next = j->part + 1 < j->n_parts;
+    const int64_t end_us = part_end(j), next_us = j->lead * j->cost_us;
+    const int64_t lead_us = next_us >= 0 && next_us <= MOST_LEAD_US ? next_us : FFMIN(3 * j->cost_us, MOST_LEAD_US);
+    const int64_t leave_us = has_next ? end_us - lead_us : end_us;
+    int64_t reach_us = has_next ? FFMIN(j->near_us, leave_us - 3 * j->cost_us) : j->near_us;
+    if (!j->shows) {
+        const int64_t late_us = j->lost_us + pictures_before(j) * j->cost_us - j->offset_us;
+        if (late_us <= FIRST_LATE_US) {
+            return 0;
+        }
+        // The average is far off where pictures come unevenly, as in a recorded screen. Read all that lead up to the first one, and count them.
+        if (a->end == 0 && a->seen_us < j->from_us) {
+            return 1;
+        }
+        reach_us = FFMAX(j->near_us, j->offset_us + 3 * late_us);
+    }
+    int n = 0, is_known = 0;
+    for (int i = 1; !is_known && i < a->through_key && av_fifo_peek(a->of[AHEAD_PICTURES], &p, 1, i) >= 0; i++) {
+        const int flags = p->flags & (AV_PKT_FLAG_KEY | AV_PKT_FLAG_DISCARD);
+        // The key picture may be decoded before the cut but shown after it.
+        if (flags != AV_PKT_FLAG_KEY || shown_from(j, p) >= j->until_us) {
+            continue;
+        }
+        const int64_t key_us = due_at(j, p);
+        if (key_us <= reach_us) {
+            is_known = key_us >= j->lost_us;
+            if (!is_known || key_us - j->lost_us < (i - n) * j->cost_us) {
+                n = i;
+            }
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        skip_picture(j);
+    }
+    const int waits = !is_known && a->end == 0 && a->seen_us < j->until_us && in_output(j, a->seen_us) < reach_us;
+    const int64_t ready_us = j->lost_us + pictures_before(j) * j->cost_us;
+    const int is_left = !is_known && !waits && (!has_next ? j->lost_us >= end_us : ready_us > leave_us && (!j->shows || leave_us <= j->near_us));
+    if (is_left) {
+        while (ahead_next(a, AHEAD_PICTURES) != NULL) {
+            skip_picture(j);
+        }
+        j->skip |= SKIP_TO_CUT;
+        j->left_us = FFMAX(j->shows ? leave_us : j->offset_us, 1);
+    } else if (n > 0) {
+        j->left_us = j->shows ? due_at(j, ahead_next(a, AHEAD_PICTURES)) : FFMAX(j->offset_us, 1);
+    }
+    return waits;
+}
+
+// Reads on. Of what plays the caller may want only sound: it gets what comes next of that, and the packets of the pictures on the way
+// to it wait until it wants them. Gives 1 where there is no packet to go on with this time.
+static int read_for_job(job_t *j, int for_sound) {
+    ahead_t *a = &j->ahead;
+    AVPacket *p = j->r->pkt;
+    if (!plays(j)) {
+        return read_on(j->r, p);
+    }
+    int rc = 0;
+    if (!j->audio_over && (for_sound || j->video_over || (a->end != 0 && ahead_next(a, AHEAD_PICTURES) == NULL))) {
+        const AVPacket *next = ahead_next(a, AHEAD_SOUND);
+        const int64_t until_us = hole_until(j, next);
+        if (until_us != AV_NOPTS_VALUE && until_us < j->sound_end_us) {
+            rc = lack_sound(j, until_us);
+            if (rc != 0) {
+                return rc;
+            }
+        }
+        if (next != NULL) {
+            ahead_take(a, AHEAD_SOUND, p);
+            return 0;
+        }
+        if (a->end != 0 || until_us >= j->sound_end_us) {
+            rc = sound_over(j);
+            return rc < 0 ? rc : 1;
+        }
+    }
+    const int needs_sound = for_sound && !j->audio_over && !j->video_over;
+    const int room = a->bytes < AHEAD_BYTES;
+    // Even when the clock has stopped, never make the sound wait for FFmpeg to decode a full queue. Go on at
+    // the next key picture. At startup keep the first picture, and whenever a part has begun keep two for fps.
+    if (!room && needs_sound && !j->decode && (j->shows >= 2 || (!j->shows && j->part > 0))) {
+        j->skip |= SKIP_TO_KEY;
+    }
+    const int waits = room && (needs_sound || catch_up(j));
+    // Once all remaining pictures of a part have been skipped, none is left to pace its silence. Send a little at a time
+    // even where the next part goes on with the same silent file.
+    const int left = (j->skip & SKIP_TO_CUT) != 0;
+    if ((for_sound || left) && j->audio_over && !j->audio.closed && (j->r->audio[0].index < 0 || !has_sound_after(j))) {
+        rc = lack_sound(j, j->end_us);
+        if (rc == 0 && j->part + 1 >= j->n_parts) { // the sound ends even while the last pictures are being decoded
+            rc = chain_close(&j->audio, part_end(j));
+            rc = rc < 0 ? rc : 1;
+        }
+        if (rc != 0) {
+            return rc;
+        }
+    }
+    if (ahead_next(a, AHEAD_PICTURES) != NULL && !waits) {
+        take_picture(j);
+        return 0;
+    }
+    if (a->end != 0) {
+        return a->end;
+    }
+    rc = read_on(j->r, p);
+    if (rc < 0) {
+        a->end = rc;
+        return 1;
+    }
+    int which = -1;
+    if (p->stream_index == j->video_index) {
+        a->seen_us = FFMAX(a->seen_us, read_at(j, p));
+        which = waits ? AHEAD_PICTURES : -1;
+        if (waits) {
+            count_picture(j, p, 1);
+        }
+    } else if (p->stream_index == j->r->audio[0].index && !j->audio_over) {
+        which = ahead_next(a, AHEAD_SOUND) != NULL || hole_until(j, p) != AV_NOPTS_VALUE ? AHEAD_SOUND : -1;
+    }
+    if (which < 0) {
+        return 0;
+    }
+    rc = ahead_put(a, which, p);
+    return rc < 0 ? rc : 1;
 }
 
 // Whether the input, which is known to lack its end, ended before the part did. The streams of a whole one end at times that
@@ -7334,7 +7673,7 @@ static int is_cut_short(const job_t *j) {
     return (j->inputs[j->input] & PION_FFMPEG_INPUT_CUT_SHORT) != 0 && FFMAX(j->read_us[0], j->read_us[1]) + 100000 < j->end_us;
 }
 
-static int job_step(job_t *j, int64_t *info) {
+static int job_step(job_t *j, int for_sound, int64_t *info) {
     reader_t *r = j->r;
     int rc = AVERROR_EOF;
     av_packet_unref(r->pkt); // the one the caller's decoder had
@@ -7369,7 +7708,10 @@ static int job_step(job_t *j, int64_t *info) {
         j->copy.has_held_pkt = 0;
         rc = 0;
     } else if (!j->video_over || !j->audio_over) {
-        rc = read_on(r, r->pkt);
+        rc = read_for_job(j, for_sound);
+        if (rc == 1) {
+            return PION_FFMPEG_JOB_MORE;
+        }
     }
     if (rc == AVERROR_EOF && (!j->video_over || !j->audio_over) && is_cut_short(j)) {
         return PION_FFMPEG_E_CUT_SHORT;
@@ -7532,12 +7874,11 @@ static int job_step(job_t *j, int64_t *info) {
             j->begun |= info[4] != 0 && p->size > 0;
             return p->size > 0 ? PION_FFMPEG_JOB_PACKET : PION_FFMPEG_JOB_MORE;
         }
-        if (j->skip && (p->flags & AV_PKT_FLAG_KEY) == 0) {
-            j->skip |= 2;
-            miss_video(j, shown_from(j, p));
+        if (j->skip && ((p->flags & AV_PKT_FLAG_KEY) == 0 || (j->skip & SKIP_TO_CUT) != 0)) {
+            skip_video(j, p);
             return PION_FFMPEG_JOB_MORE;
         }
-        if (j->skip & 2) {
+        if (j->skip & SKIPPED_PACKET) {
             rc = send(j, &r->video, NULL); // those that it still has are not lost
             avcodec_flush_buffers(r->video.ctx);
             r->video.done = 0;
@@ -7551,6 +7892,7 @@ static int job_step(job_t *j, int64_t *info) {
             miss_video(j, shown_from(j, p));
         }
         j->skip = 0;
+        info[0] = 1;
         rc = send(j, &r->video, p);
     } else if (p->stream_index == r->audio[0].index && !j->audio_over) {
         if (j->copy.smart_video && j->copy.patch_audio_limit_us != AV_NOPTS_VALUE && !past && ts != AV_NOPTS_VALUE) {
@@ -7564,6 +7906,7 @@ static int job_step(job_t *j, int64_t *info) {
         j->audio_over = past;
         if (past) {
             is_first(r, &r->audio[0], p); // or a later part takes the next one for it
+            rc = plays(j) ? sound_over(j) : rc;
         } else {
             rc = j->copy.audio != NULL ? copy_audio(j, p) : send(j, &r->audio[0], p);
         }
@@ -7936,7 +8279,7 @@ static int32_t job_start(job_t *j, const int64_t *cfg) {
     j->in = av_frame_alloc();
     j->before = av_frame_alloc();
     j->late = av_frame_alloc();
-    j->late_us = INT64_MIN;
+    j->late_us = j->lost_us = j->near_us = INT64_MIN;
     j->out = av_frame_alloc();
     j->shaped = av_frame_alloc();
     j->close_us = INT64_MAX;
@@ -8290,12 +8633,13 @@ int32_t pion_ffmpeg_web_job_waiting(int64_t h) {
     return leave(s, n);
 }
 
-int32_t pion_ffmpeg_web_job_step(int64_t h, int64_t *info) {
+int32_t pion_ffmpeg_web_job_step(int64_t h, int32_t for_sound, int64_t *info) {
     web_clear_why();
     if (info == NULL) {
         return PION_FFMPEG_E_BAD_ARG;
     }
     ENTER_JOB(j)
+    info[0] = 0;
     int rc = PION_FFMPEG_JOB_MORE;
     if (j->copy.mode != 0) {
         int packets = 0;
@@ -8306,18 +8650,18 @@ int32_t pion_ffmpeg_web_job_step(int64_t h, int64_t *info) {
         const int64_t max_bytes = j->mix || j->encode_audio ? (INT64_C(1) << 20) : (INT64_C(4) << 20);
         while (rc == PION_FFMPEG_JOB_MORE && packets < max_packets && bytes < max_bytes) {
             j->copy.last_pkt_bytes = 0;
-            rc = job_step(j, info);
+            rc = job_step(j, 0, info);
             if (rc == PION_FFMPEG_JOB_PART) {
                 if (j->copy.smart_video && !goes_on(j, j->part + 1)) {
                     break;
                 }
-                rc = job_step(j, info);
+                rc = job_step(j, 0, info);
             }
             packets++;
             bytes += j->copy.last_pkt_bytes;
         }
     } else {
-        rc = job_step(j, info);
+        rc = job_step(j, for_sound, info);
     }
     // Where one of the two stopped earlier, that is how far there is all.
     int64_t a = j->read_us[0], b = j->read_us[1];
@@ -8325,18 +8669,26 @@ int32_t pion_ffmpeg_web_job_step(int64_t h, int64_t *info) {
     return leave(s, rc);
 }
 
-int64_t pion_ffmpeg_web_job_hurry(int64_t h, int64_t late_us, int32_t skip) {
+int64_t pion_ffmpeg_web_job_hurry(int64_t h, int64_t late_us, int64_t lost_us, int64_t near_us, int64_t cost_us, int32_t skip) {
     ENTER_JOB(j)
-    if (!j->preview) {
+    if (!j->preview || cost_us < 0 || cost_us > MOST_COST_US) {
         return leave(s, PION_FFMPEG_E_BAD_ARG);
+    }
+    if (j->decode && !skip && near_us != INT64_MIN) {
+        const int64_t us = queued_key(j, near_us);
+        leave(s, 0);
+        return us;
     }
     int64_t left_us = j->left_us;
     j->left_us = 0;
     j->late_us = late_us;
+    j->lost_us = FFMIN(lost_us, FAR_US);
+    j->near_us = near_us;
+    j->cost_us = cost_us;
     if (skip && j->decode) {
         j->pushed = 1; // the first that comes from the caller's decoder is not the first of all
-    } else {
-        j->skip |= skip != 0;
+    } else if (skip && j->audio_over && j->part + 1 < j->n_parts) {
+        j->skip |= SKIP_TO_KEY;
     }
     leave(s, 0);
     return left_us;

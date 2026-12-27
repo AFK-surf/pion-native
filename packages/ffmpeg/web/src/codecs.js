@@ -204,7 +204,21 @@ const LEVELS = [
   [0x3c, 4177920, 139264, 50_000_000], [0x3e, 16711680, 139264, 50_000_000],
 ];
 
-const encodes = async (config) => (await VideoEncoder.isConfigSupported(config).catch(() => null))?.supported ?? false;
+async function supported(config) {
+  try {
+    return (await VideoEncoder.isConfigSupported(config)).supported;
+  } catch {
+    return false;
+  }
+}
+
+// Asking Chrome about both kinds at once can allocate a software encoder just for
+// the question (over 1 GB at 4K). Ask about hardware first. The encoder itself
+// still gets the original configuration, as does any explicit software retry.
+async function encodes(config) {
+  if (config.hardwareAcceleration === undefined && await supported({ ...config, hardwareAcceleration: 'prefer-hardware' })) return true;
+  return supported(config);
+}
 
 const brokenEncoders = new Set();
 const preferredEncoders = new Map();

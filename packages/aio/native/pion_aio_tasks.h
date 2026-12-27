@@ -894,7 +894,7 @@ static void put_what(text *t, const program *g, uint32_t at) {
     {"chan_recv", "Channel::recv"}, {"chan_recv_timeout", "Channel::recv_timeout"}, {"chan_send", "Channel::send"},
     {"chan_try_send", "Channel::try_send"}, {"chan_try_drain", "Channel::try_drain"},
     {"mutex_lock", "Mutex::lock"}, {"scope_end", "scope"}, {"aio_task_wait", "aio::Io::wait"}, {"aio_group_exit", "aio::Io::group"},
-    {"aio_batch_wait", "aio::Batch::wait"},
+    {"aio_chan_recv", "aio::Io::take"}, {"aio_chan_send", "aio::Io::put"}, {"aio_batch_wait", "aio::Batch::wait"},
   };
   uintptr_t start;
   const char *raw = function_at(g, g->text + at, &start);

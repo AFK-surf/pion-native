@@ -152,6 +152,32 @@ static void test_told(int64_t io) {
   CHECK(!pthread_mutex_destroy(&m.mu));
 }
 
+/* When take and put are inlined, the caller goes directly to C. */
+OF_PION pion_pkg_test_fn_pass(fjob *j) {
+  int64_t v;
+  IS(pion_aio_chan_recv(j->io, j->in, &v), 0);
+  IS(pion_aio_chan_send(j->io, j->out, v), 0);
+}
+static void test_told_inlined(int64_t io) {
+  fjob j = {.f = pion_pkg_test_fn_pass, .io = io, .in = CHAN(1), .out = CHAN(1)};
+  int64_t v;
+  IS(__wrap_pion_chan_send(j.out, 1), 1);
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&j);
+  IS(pion_aio_sleep(io, 0), 0);
+  TOLD("1 task waits, 0 run\n\n    1  aio::Io::take\n       test::pass\n");
+  IS(__wrap_pion_chan_send(j.in, 2), 1);
+  IS(pion_aio_sleep(io, 0), 0);
+  TOLD("1 task waits, 0 run\n\n    1  aio::Io::put\n       test::pass\n");
+  IS(__wrap_pion_chan_recv(j.out, &v), 1);
+  IS(v, 1);
+  pion_aio_group_exit();
+  IS(__wrap_pion_chan_recv(j.out, &v), 1);
+  IS(v, 2);
+  pion_rc_dec(j.in);
+  pion_rc_dec(j.out);
+}
+
 /* Each of seven calls takes one way or the other. Keep all the calls on the stack. */
 OF_PION pion_pkg_test_fn_right(fjob *j);
 OF_PION pion_pkg_test_fn_left(fjob *j) {
@@ -498,6 +524,7 @@ static void test_tasks_all(void) {
     CHECK(io > 0);
     RUN(test_told(io));
     if (g_cores == 1) {
+      RUN(test_told_inlined(io));
       RUN(test_told_many(io));
       RUN(test_told_between(io));
       RUN(test_told_gone(io, 0));

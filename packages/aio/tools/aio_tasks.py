@@ -444,6 +444,7 @@ def wait_name(name):
     names = {"chan_recv": "Channel::recv", "chan_recv_timeout": "Channel::recv_timeout",
              "chan_send": "Channel::send", "chan_try_send": "Channel::try_send",
              "chan_try_drain": "Channel::try_drain", "mutex_lock": "Mutex::lock",
+             "aio_chan_recv": "aio::Io::take", "aio_chan_send": "aio::Io::put",
              "scope_end": "scope", "aio_task_wait": "aio::Io::wait",
              "aio_group_exit": "aio::Io::group", "aio_batch_wait": "aio::Batch::wait"}
     # As in put_what, drop the compiler's suffix on a copy of a function.

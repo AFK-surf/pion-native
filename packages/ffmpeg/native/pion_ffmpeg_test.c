@@ -10861,6 +10861,7 @@ static const test_t TESTS[] = {
     {test_streams_outlet, "streams outlet", ONE_THREAD},
     {test_codec_tags, "codec tags", ONE_THREAD},
     {test_inspect_stream_and_programs, "inspect stream and programs", 0},
+    {test_inspect_delay, "inspect delay", ONE_THREAD},
     {test_inspect_packets_and_frames, "inspect packets and frames", 0},
     {test_inspect_wide_and_sparse, "inspect wide and sparse", 0},
     {test_inspect_corrupt_and_long, "inspect corrupt and long", 0},

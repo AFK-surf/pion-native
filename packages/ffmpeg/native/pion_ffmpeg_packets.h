@@ -17,6 +17,7 @@ typedef struct inspect_dec {
     int got_frame;
     int32_t first_err;
     sound_rest_t rest; // of sound
+    first_sound_t first;
 } inspect_dec_t;
 
 typedef struct inspect {
@@ -159,6 +160,55 @@ static int32_t inspect_ensure_streams(inspect_t *in, unsigned need) {
     return 0;
 }
 
+// A Matroska packet may begin before the requested time, yet give a frame
+// at that time, once the samples put before the beginning have been taken
+// off. Seeking by sound to the time of the frame can miss that packet.
+static int64_t inspect_from(const inspect_t *in, int64_t target, int video) {
+    reader_t *r = in->r;
+    if (!is_container(r, "matroska")) {
+        return target;
+    }
+    int64_t from = target;
+    for (int i = 0; i < in->n_decs; i++) {
+        const inspect_dec_t *d = &in->decs[i];
+        AVStream *st = r->fmt->streams[d->index];
+        const AVCodecParameters *par = st->codecpar;
+        if (d->first.delay > 0 && par->sample_rate > 0 && st->time_base.num > 0 && st->time_base.den > 0) {
+            // Round up in the stream's ticks, as 312 samples at 48 kHz can be 7 ms here.
+            // With pictures the index can tell of those alone. Leave the sound
+            // its seek preroll where it is not yet known to have begun.
+            int samples = video ? FFMAX(d->first.delay, par->seek_preroll) : d->first.delay;
+            int64_t ticks = av_rescale_q_rnd(samples, (AVRational){1, par->sample_rate}, st->time_base, AV_ROUND_UP);
+            int64_t at = target - av_clip64(near_us(ticks, st->time_base), 0, LOOK_FAR_US);
+            const int64_t first = first_key_us(st);
+            // The index of the pictures does not tell whether a track that the opening did not reach has begun, only an
+            // earlier packet of it does: take one along, as the one over the keyframe may lie in the cluster before.
+            at -= video && first == INT64_MAX ? 200000 : 0;
+            if (at <= first) { // or the opening did not reach that track
+                from = FFMIN(from, at);
+            }
+        }
+    }
+    return FFMAX(from, r->start_us);
+}
+
+// FrameReader opens a decoder just once. If the sound began too late for the
+// opening to meet it, keep the decoder's usual delay unless the index shows
+// that an earlier packet went by. A time alone cannot identify a known one.
+static int inspect_delay(reader_t *r, first_sound_t *first, AVPacket *pkt) {
+    int delay = first->delay;
+    first->delay = 0;
+    if (first_packet(r, first, pkt)) {
+        return give_delay(pkt, delay);
+    }
+    AVStream *st = r->fmt->streams[pkt->stream_index];
+    const AVIndexEntry *earlier = avformat_index_get_entry(st, 0);
+    if (first->met || (earlier != NULL && earlier->timestamp != AV_NOPTS_VALUE && earlier->timestamp < pkt->pts)) {
+        return 0;
+    }
+    return give_delay(pkt, delay);
+}
+
 static int32_t inspect_add_decoder(inspect_t *in, int index) {
     if (in->n_decs >= in->dec_cap) {
         int ncap = in->dec_cap > 0 ? in->dec_cap * 2 : 4;
@@ -197,12 +247,15 @@ static int32_t inspect_add_decoder(inspect_t *in, int index) {
     if (!defer_explode && s->codecpar->codec_id != AV_CODEC_ID_H264) {
         ctx->err_recognition |= AV_EF_EXPLODE;
     }
+    // On a seek the first packet decoded may be well into the sound. Only the first
+    // packet of the stream has the samples that its encoder put before the beginning.
+    int delay = !is_video && in->start_us > 0 && in->packets_read == 0 ? take_delay(in->r, s, ctx) : 0;
     rc = avcodec_open2(ctx, codec, NULL);
     if (rc < 0) {
         avcodec_free_context(&ctx);
         return status_of(rc);
     }
-    in->decs[in->n_decs++] = (inspect_dec_t){.index = index, .ctx = ctx, .defer_explode = defer_explode};
+    in->decs[in->n_decs++] = (inspect_dec_t){.index = index, .ctx = ctx, .defer_explode = defer_explode, .first.delay = delay};
     s->discard = AVDISCARD_DEFAULT;
     return 0;
 }
@@ -364,6 +417,10 @@ int64_t pion_ffmpeg_inspect_open(const char *path, int64_t path_len, const uint8
         // and the target is still <= 0, stay at the beginning instead of jumping forward to timestamp 0.
         if (!(r->start_us < 0 && target <= 0)) {
             int s_rc;
+            if (decode && inspect_needs_first(in, UINT64_MAX)) {
+                r->inspecting = in;
+                target = inspect_from(in, target, vs >= 0);
+            }
             if (vs >= 0) {
                 r->video.index = vs;
                 s_rc = go_to(r, target, decode ? target : PION_FFMPEG_UNKNOWN);
@@ -379,6 +436,7 @@ int64_t pion_ffmpeg_inspect_open(const char *path, int64_t path_len, const uint8
             } else {
                 s_rc = demux_seek(r, target);
             }
+            r->inspecting = NULL;
             if (s_rc >= 0) {
                 if (vs >= 0) {
                     in->need_key_stream = vs;
@@ -905,6 +963,23 @@ static inspect_dec_t *inspect_decoder_of(inspect_t *in, int stream) {
     return NULL;
 }
 
+static int inspect_needs_first(const inspect_t *in, uint64_t sounds) {
+    for (int i = 0; i < in->n_decs; i++) {
+        const first_sound_t *first = &in->decs[i].first;
+        if (first->delay > 0 && !first->met && (sounds == UINT64_MAX || (sounds & stream_bit(in->decs[i].index)) != 0)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void inspect_meet_first(inspect_t *in, const AVPacket *pkt) {
+    inspect_dec_t *d = inspect_decoder_of(in, pkt->stream_index);
+    if (d != NULL && d->first.delay > 0) {
+        first_packet(in->r, &d->first, pkt);
+    }
+}
+
 static int32_t inspect_next_frame(inspect_t *in, int64_t *info, char *names, int64_t *light,
                                   uint8_t **out_side, int64_t *out_side_count) {
     if (!in->decode) {
@@ -1171,8 +1246,14 @@ static int32_t inspect_next_frame(inspect_t *in, int64_t *info, char *names, int
         if ((in->pkt->flags & AV_PKT_FLAG_KEY) != 0) {
             d->sent_key = 1;
         }
-        rc = d->ctx->codec_type == AVMEDIA_TYPE_AUDIO ? send_piece(in->r, d->ctx, in->pkt, &d->rest, in->start_us)
-                                                       : avcodec_send_packet(d->ctx, in->pkt);
+        if (d->ctx->codec_type == AVMEDIA_TYPE_AUDIO) {
+            rc = d->first.delay > 0 ? inspect_delay(in->r, &d->first, in->pkt) : 0;
+            if (rc == 0) {
+                rc = send_piece(in->r, d->ctx, in->pkt, &d->rest, in->start_us);
+            }
+        } else {
+            rc = avcodec_send_packet(d->ctx, in->pkt);
+        }
         av_packet_unref(in->pkt);
         if (rc > 0) {
             continue;

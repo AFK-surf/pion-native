@@ -878,13 +878,16 @@ typedef struct { // Rejected packets from the middle of a frame of sound, before
     int needed;    // some would have been heard: an error if no whole one follows
 } sound_rest_t;
 
+typedef struct {
+    int delay; // of sound: the samples that its encoder put before the beginning, which the first packet says (`send_sound`)
+    int met;   // that packet came by: `first_packet` knows it again by these two
+    int64_t pos, pts;
+} first_sound_t;
 typedef struct decoder {
     int index; // stream, -1 = not selected
     int done;  // every frame was given
     int gave;  // whether any frame has been given or skipped since open or seek
-    int delay; // of sound: the samples that its encoder put before the beginning, which the first packet says (`send_sound`)
-    int met;   // that packet came by: `is_first` knows it again by these two
-    int64_t first_pos, first_pts;
+    first_sound_t first;
     // Whether its decoder was told to leave samples out and has given none since, and if they lie where the reader was before.
     enum { OWES_NOTHING, OWES_HERE, OWES_ELSEWHERE } owes;
     sound_rest_t rest;
@@ -2619,6 +2622,7 @@ typedef struct reader {
     decoder_t video;
     decoder_t audio[PION_FFMPEG_MAX_TRACKS]; // the first is -1 when no sound is decoded
     int n_audio;
+    struct inspect *inspecting; // only during the first seek of a FrameReader: it has its own decoders
     int eof;          // the demuxer ended and the decoders were told
     int64_t start_us; // the container's start time: 0 in the caller's time
     int64_t skip_us;  // after a seek, frames that end by then are dropped; UNKNOWN = none
@@ -3488,7 +3492,7 @@ static int32_t open_decoder(reader_t *r, enum AVMediaType type, int64_t wanted, 
     if ((st->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0) {
         return wanted < 0 ? 0 : PION_FFMPEG_E_NO_STREAM; // a cover, the best only when there is no real video
     }
-    int32_t rc = new_decoder(r, st, r->hardware && type == AVMEDIA_TYPE_VIDEO, &d->ctx, &d->delay);
+    int32_t rc = new_decoder(r, st, r->hardware && type == AVMEDIA_TYPE_VIDEO, &d->ctx, &d->first.delay);
     d->index = rc == 0 ? index : d->index;
     return rc;
 }
@@ -5464,14 +5468,18 @@ static int32_t lost_in(reader_t *r, int rc) {
 // From then on it is known by its place in the file and its time together, both as the demuxer gives them: a page of Ogg is one
 // place for all its packets, and with HLS the places begin anew behind each seek. When it comes is not asked: a beginning may
 // be as long as a packet, and then the second one starts where the sound does.
-static int is_first(const reader_t *r, decoder_t *d, const AVPacket *pkt) {
+static int first_packet(const reader_t *r, first_sound_t *d, const AVPacket *pkt) {
     if (!d->met && r->went != WENT_ELSEWHERE) {
         d->met = 1;
-        d->first_pos = pkt->pos;
-        d->first_pts = pkt->pts;
+        d->pos = pkt->pos;
+        d->pts = pkt->pts;
         return 1;
     }
-    return d->met && pkt->pts != AV_NOPTS_VALUE && pkt->pts == d->first_pts && pkt->pos == d->first_pos;
+    return d->met && pkt->pts != AV_NOPTS_VALUE && pkt->pts == d->pts && pkt->pos == d->pos;
+}
+
+static int is_first(const reader_t *r, decoder_t *d, const AVPacket *pkt) {
+    return first_packet(r, &d->first, pkt);
 }
 
 #include "pion_ffmpeg_rest.h"
@@ -5480,7 +5488,7 @@ static int is_first(const reader_t *r, decoder_t *d, const AVPacket *pkt) {
 // no sound of the film: FFmpeg's demuxers mostly say it only when they read the file for the first time, or not at all.
 // Whoever reads by itself, as the browser's engine, has to come by here.
 static int send_sound(reader_t *r, decoder_t *d, AVPacket *pkt) {
-    int rc = is_first(r, d, pkt) ? give_delay(pkt, d->delay) : 0;
+    int rc = is_first(r, d, pkt) ? give_delay(pkt, d->first.delay) : 0;
     if (d->quiet.to_us != PION_FFMPEG_UNKNOWN && pkt->pos >= 0 && pkt->pos < r->jump_pos) {
         return 0; // MPEG-TS gives the last one before a silence only with the first behind it, which may go by another clock
     }
@@ -5491,7 +5499,7 @@ static int send_sound(reader_t *r, decoder_t *d, AVPacket *pkt) {
     } else if (d->owes == OWES_ELSEWHERE) {
         // It may be more than one packet holds, and what is left of it would go off the sound here: FFmpeg's flush keeps that.
         AVCodecContext *c = NULL;
-        if (new_decoder(r, r->fmt->streams[d->index], 0, &c, &d->delay) != 0) {
+        if (new_decoder(r, r->fmt->streams[d->index], 0, &c, &d->first.delay) != 0) {
             avcodec_free_context(&c);
             return AVERROR(ENOMEM); // it did open before
         }
@@ -5774,6 +5782,9 @@ static int is_mistimed(const reader_t *r) {
     return is;
 }
 
+static int inspect_needs_first(const struct inspect *in, uint64_t sounds);
+static void inspect_meet_first(struct inspect *in, const AVPacket *pkt);
+
 // Comes before every seek of a reader. That throws away what FFmpeg read when it opened the input, and with it the first
 // packets of the sound, which nobody would know again behind it: so they are looked for there, and no further. As long as
 // FFmpeg has some left, `pb` stays where it is; that of HLS always does. They tell as well how the file has its sound.
@@ -5783,14 +5794,21 @@ static void before_seek(reader_t *r) {
     for (int n = 0; r->went == WENT_NOWHERE && n < 1000; n++) {
         int unmet = r->fmt->pb != NULL && !is_container(r, "mov") && !is_mistimed(r);
         for (int i = 0; i < r->n_audio; i++) {
-            unmet |= r->audio[i].index >= 0 && r->audio[i].delay > 0 && !r->audio[i].met;
+            unmet |= r->audio[i].index >= 0 && r->audio[i].first.delay > 0 && !r->audio[i].first.met;
+        }
+        if (!unmet && r->inspecting != NULL) {
+            unmet = inspect_needs_first(r->inspecting, UINT64_MAX);
         }
         if (!unmet || (r->fmt->pb != NULL && avio_tell(r->fmt->pb) != at) || read_next(r, r->pkt) < 0) {
             break;
         }
-        decoder_t *d = decoder_of(r, r->pkt->stream_index);
-        if (d != NULL) {
-            is_first(r, d, r->pkt);
+        if (r->inspecting != NULL) {
+            inspect_meet_first(r->inspecting, r->pkt);
+        } else {
+            decoder_t *d = decoder_of(r, r->pkt->stream_index);
+            if (d != NULL) {
+                is_first(r, d, r->pkt);
+            }
         }
         av_packet_unref(r->pkt);
     }
@@ -6109,6 +6127,12 @@ static int go_back(reader_t *r, AVStream *base, const AVStream *st, int64_t to, 
     int64_t best = to, by = s.back_us;
     int first = 0, here = 1, last = 0; // `best` is the first place in the file; the demuxer is there; nothing lies farther back
     for (int n = 0; n < LOOK_TIMES && s.late_us > 0 && !last; n++) {
+        // An Opus track can begin too late to be known at open. A packet after
+        // a pause then looks like its first. Use the whole reach of the last
+        // try to let the Matroska index tell of an earlier one.
+        if (n + 1 == LOOK_TIMES && r->inspecting != NULL && is_container(r, "matroska") && inspect_needs_first(r->inspecting, s.sought)) {
+            by = LOOK_FAR_US;
+        }
         int64_t next = (s.at_us == PION_FFMPEG_UNKNOWN ? best : FFMIN(best, s.at_us)) - by;
         int start = next <= r->start_us || is_early(r, base, next);
         here = 0;

@@ -280,6 +280,7 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 
 - slot kind 9 (`PION_FFMPEG_SLOT_INSPECT`), included at the end of `pion_ffmpeg.c`; streaming `PacketReader` and `FrameReader` with constant memory, per-stream `end_us` DTS cutoff, `AV_EF_EXPLODE` set before `avcodec_open2` (deferred on mid-file seek and MPEG-TS), and the checks for a file that breaks off that all share (`lacks_packet`, `lacks_cluster` in `pion_ffmpeg_cut.h`).
 - `PacketReader` of all streams begins with the keyframe and passes over the sound that the file has before it, as `ffmpeg -ss` does (`need_key_stream`). `FrameReader` must not: it promises all frames from `start_us` on, and that sound may be of a later time.
+- On a seek (`start_us > 0`), `FrameReader` takes the audio encoder delay off its decoders (`take_delay`), records the first packet of each sound during `before_seek` (`r->inspecting`), adjusts the Matroska seek target by that delay / preroll (`inspect_from`), and re-attaches the delay only to the stream's real first packet (`inspect_delay`, using the index for late-starting tracks that opened after probing, and full `LOOK_FAR_US` on the last `go_back` step).
 
 ## FFmpeg remuxer (`packages/ffmpeg`)
 

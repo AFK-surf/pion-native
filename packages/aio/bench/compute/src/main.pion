@@ -1,0 +1,269 @@
+///| One program that computes, with `Threads` and with `Fibers`: what becomes of it when only the backend changes. `compute MS`
+///| goes through some ways to share out work by turns, for so many ms each, and prints a line for each way: the median of a round
+///| in µs, and how much longer it took than with `Threads` in the same round (the median of that, too). After a warm-up,
+///| each of the six possible orders runs as often as the others. The last number counts the rounds measured.
+
+import "aio"
+
+#thread_local
+let COUNT : AtomicInt = AtomicInt::new(0)
+
+#thread_local
+let WORDS : Array[String] = []
+
+fn work(seed : UInt64, times : Int) -> UInt64 {
+  let mut x = seed
+  let mut acc = 0UL
+  for _ in 0..<times {
+    x = x * 6364136223846793005UL + 1442695040888963407UL
+    acc = acc ^ (x >> 29)
+  }
+  acc
+}
+
+/// So many turns of `work` take a millisecond here.
+fn turns_of_ms() -> Int {
+  let mut best = 0
+  let mut sum = 0UL
+  for i in 0..<20 {
+    let from = clock_monotonic_us()
+    sum = sum ^ work(i.to_int64().to_uint64(), 2000000)
+    let n = 2000000 / (clock_monotonic_us() - from).to_int() * 1000
+    if n > best {
+      best = n
+    }
+  }
+  if sum == 1UL { 1 } else { best } // the work must not be left out
+}
+
+fn middle(all : Array[Int]) -> Int {
+  all.sort()
+  all[all.length() / 2]
+}
+
+/// `n` items for `all`, each takes so many turns.
+fn even(n : Int, turns : Int) -> Array[Int] {
+  let items = []
+  for _ in 0..<n {
+    items.push(turns)
+  }
+  items
+}
+
+/// Most are small, one in eight takes 15 times as long.
+fn uneven(n : Int, turns : Int) -> Array[Int] {
+  let items = []
+  let mut x = 1UL
+  for _ in 0..<n {
+    x = x * 6364136223846793005UL + 1442695040888963407UL
+    items.push(if x >> 61 == 0UL { turns * 15 } else { turns })
+  }
+  items
+}
+
+fn each(io : aio::Io, items : Array[Int]) -> Result[Unit, aio::IoError] {
+  io.group(fn(_) -> Result[Unit, aio::IoError] {
+    let _ = io.all(items, fn(turns) { Ok(work(turns.to_int64().to_uint64(), turns)) })?
+    Ok(())
+  })
+}
+
+/// Whoever starts the tasks computes as much as each of them, and then waits.
+fn starter_too(io : aio::Io, tasks : Int, turns : Int) -> Result[Unit, aio::IoError] {
+  let sum = io.group(fn(g) -> Result[UInt64, aio::IoError] {
+    let all = []
+    for _ in 0..<tasks {
+      all.push(io.concurrent(g, fn() { work(1UL, turns) })?)
+    }
+    let mut sum = work(2UL, turns)
+    for f in all {
+      sum = sum ^ io.wait(f)
+    }
+    Ok(sum)
+  })?
+  if sum == 1UL { Err(aio::IoError::Invalid) } else { Ok(()) }
+}
+
+fn one_by_one(io : aio::Io, tasks : Int, turns : Int) -> Result[Unit, aio::IoError] {
+  io.group(fn(g) -> Result[Unit, aio::IoError] {
+    for _ in 0..<tasks {
+      let _ = io.wait(io.concurrent(g, fn() { work(1UL, turns) })?)
+    }
+    Ok(())
+  })
+}
+
+fn groups(io : aio::Io, tasks : Int, turns : Int) -> Result[Unit, aio::IoError] {
+  io.group(fn(_) -> Result[Unit, aio::IoError] {
+    let _ = io.all(even(tasks, turns), fn(turns) { each(io, even(tasks, turns)) })?
+    Ok(())
+  })
+}
+
+/// A value of the task's own is asked for all the time.
+fn own_count(io : aio::Io, tasks : Int, times : Int) -> Result[Unit, aio::IoError] {
+  io.group(fn(_) -> Result[Unit, aio::IoError] {
+    let _ = io.all(
+      even(tasks, times),
+      fn(times) {
+        let from = COUNT.load()
+        for i in 0..<times {
+          let _ = COUNT.fetch_add(i)
+        }
+        Ok(COUNT.load() - from)
+      },
+    )?
+    Ok(())
+  })
+}
+
+/// Many small objects, some in a value of the task's own.
+fn objects(io : aio::Io, tasks : Int, times : Int) -> Result[Unit, aio::IoError] {
+  io.group(fn(_) -> Result[Unit, aio::IoError] {
+    let _ = io.all(
+      even(tasks, times),
+      fn(times) {
+        let mut n = 0
+        for i in 0..<times {
+          WORDS.push("word " + i.to_string())
+          if WORDS.length() == 1000 {
+            for w in WORDS {
+              n = n + w.length()
+            }
+            WORDS.clear()
+          }
+        }
+        Ok(n)
+      },
+    )?
+    Ok(())
+  })
+}
+
+/// The group's body hands out work through a `Channel`.
+fn workers(io : aio::Io, tasks : Int, items : Int, turns : Int) -> Result[Unit, aio::IoError] {
+  let todo : Channel[Int] = Channel::new(64)
+  io.group(fn(g) -> Result[Unit, aio::IoError] {
+    let all = []
+    for _ in 0..<tasks {
+      all.push(io.concurrent(
+        g,
+        fn() {
+          let mut sum = 0UL
+          while todo.recv() is Some(turns) {
+            sum = sum ^ work(1UL, turns)
+          }
+          sum
+        },
+      )?)
+    }
+    for _ in 0..<items {
+      let _ = todo.send(turns)
+    }
+    todo.close()
+    for f in all {
+      let _ = io.wait(f)
+    }
+    Ok(())
+  })
+}
+
+fn locked(io : aio::Io, tasks : Int, times : Int, turns : Int) -> Result[Unit, aio::IoError] {
+  let sum : Mutex[UInt64] = Mutex::new(0UL)
+  io.group(fn(_) -> Result[Unit, aio::IoError] {
+    let _ = io.all(
+      even(tasks, times),
+      fn(times) {
+        for i in 0..<times {
+          let more = work(i.to_int64().to_uint64(), turns)
+          sum.with_lock(fn(s) { (s ^ more, ()) })
+        }
+        Ok(())
+      },
+    )?
+    Ok(())
+  })
+}
+
+fn run(world : World, args : Array[String]) -> Result[Unit, aio::IoError] {
+  let ms = if args.length() > 0 { args[args.length() - 1].to_int().unwrap_or(300) } else { 300 }
+  let of_ms = turns_of_ms()
+  let us = fn(n : Int) { of_ms / 1000 * n }
+  let threads = aio::Io::open(world, backend=aio::Backend::Threads)?
+  let fibers = aio::Io::open(world, backend=aio::Backend::Fibers)?
+  let one = aio::Io::open(world, backend=aio::Backend::Fibers, cores=1)?
+  let backends = [threads, fibers, one]
+  for io in [fibers, one] {
+    if io.info().backend != aio::Backend::Fibers {
+      panic("Fibers unavailable: " + io.info().reason)
+    }
+  }
+  let orders = [[0, 1, 2], [2, 1, 0], [1, 2, 0], [0, 2, 1], [2, 0, 1], [1, 0, 2]]
+  let ways : Array[(String, (aio::Io) -> Result[Unit, aio::IoError])] = [
+    ("all: 4 of 10 ms", fn(io) { each(io, even(4, us(10000))) }),
+    ("all: 4 of 1 ms", fn(io) { each(io, even(4, us(1000))) }),
+    ("all: 16 of 1 ms", fn(io) { each(io, even(16, us(1000))) }),
+    ("all: 4 of 100 us", fn(io) { each(io, even(4, us(100))) }),
+    ("all: 64 of 100 us", fn(io) { each(io, even(64, us(100))) }),
+    ("all: 2 of 30 us", fn(io) { each(io, even(2, us(30))) }),
+    ("all: 4 of 10 us", fn(io) { each(io, even(4, us(10))) }),
+    ("all: 1000 of 10 us", fn(io) { each(io, even(1000, us(10))) }),
+    ("all: 64 of 100 us, some 1.5 ms", fn(io) { each(io, uneven(64, us(100))) }),
+    ("starts 3 of 1 ms, computes 1 ms", fn(io) { starter_too(io, 3, us(1000)) }),
+    ("starts 1 of 1 ms, computes 1 ms", fn(io) { starter_too(io, 1, us(1000)) }),
+    ("starts 3 of 100 us, computes 100 us", fn(io) { starter_too(io, 3, us(100)) }),
+    ("one by one: 50 of 20 us", fn(io) { one_by_one(io, 50, us(20)) }),
+    ("4 groups of 4 of 500 us", fn(io) { groups(io, 4, us(500)) }),
+    ("4 count in #thread_local", fn(io) { own_count(io, 4, 1000000) }),
+    ("4 make strings", fn(io) { objects(io, 4, 20000) }),
+    ("4 workers, 1000 items of 10 us", fn(io) { workers(io, 4, 1000, us(10)) }),
+    ("4 with a lock each us", fn(io) { locked(io, 4, 2000, us(1)) }),
+  ]
+  for way in ways {
+    let (name, f) = way
+    let took : Array[Array[Int]] = [[], [], []]
+    let more : Array[Array[Int]] = [[], []]
+    for io in backends {
+      f(io)?
+    }
+    let end = clock_monotonic_us() + ms.to_int64() * 1000L
+    let mut round = 0
+    while clock_monotonic_us() < end || round == 0 || round % orders.length() != 0 {
+      let now = [0, 0, 0]
+      for i in orders[round % orders.length()] {
+        let io = backends[i]
+        let from = clock_monotonic_us()
+        f(io)?
+        now[i] = (clock_monotonic_us() - from).to_int()
+        took[i].push(now[i])
+      }
+      for i in 0..<2 {
+        let base = now[0].max(1)
+        more[i].push((now[i + 1] - now[0]) * 1000 / base)
+      }
+      round = round + 1
+    }
+    let percent = fn(n : Int) { (if n < 0 { "-" } else { "+" }) + (abs(n) / 10).to_string() + "." + (abs(n) % 10).to_string() + "%" }
+    io_println(
+      world,
+      "\{name} | \{middle(took[0])} | \{middle(took[1])} | \{percent(middle(more[0]))} | \{middle(took[2])} | \{percent(middle(more[1]))} | \{round}",
+    )
+  }
+  threads.shutdown()?
+  fibers.shutdown()?
+  one.shutdown()
+}
+
+fn abs(n : Int) -> Int {
+  if n < 0 { 0 - n } else { n }
+}
+
+pub fn main(world : World) -> Int {
+  match run(world, args_get(world)) {
+    Ok(_) => 0
+    Err(e) => {
+      io_eprintln(world, "error: " + e.message())
+      1
+    }
+  }
+}

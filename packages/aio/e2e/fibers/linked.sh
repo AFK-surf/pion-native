@@ -30,6 +30,19 @@ flags=$(sed -n "/^\[link.$at\]/,/^]/s/.*\"\(.*\)\".*/\1/p" packages/aio/pion.tom
   linked "fibers: " $flags
   # Send this weak reference to a name that is absent, as with an older runtime.
   linked "threads: PION_AIO_TASKS=fibers, but the Pion runtime has no pion_mutex_try_lock" $flags -Wl,--wrap=pion_mutex_try_lock
+  # Check the default even in a container with one CPU, without relying on two tasks happening to run at once.
+  cat > "$f-open.c" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+int64_t __real_pion_aio_open(int32_t, int32_t, int32_t);
+int64_t __wrap_pion_aio_open(int32_t backend, int32_t tasks, int32_t cores) {
+  printf("cores=%d\n", cores);
+  return __real_pion_aio_open(backend, tasks, cores);
+}
+EOF
+  linked "fibers: " $flags -Wl,--wrap=pion_aio_open "$f-open.c"
+  [ "$(grep '^cores=' "$f.log")" = "cores=0
+cores=1" ] || { cat "$f.log"; exit 1; }
   linked "${no}out the"
   linked "$no only some" $(echo "$flags" | grep -v chan_)
   linked "$no only some" $(echo "$flags" | grep -v tl_get)

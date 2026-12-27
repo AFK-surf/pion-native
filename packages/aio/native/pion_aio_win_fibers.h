@@ -9,7 +9,7 @@
 /* ---- A thread's own words ----
  * GCC's `_Thread_local` is a call there that takes 20 ns, and each switch looks several times. Windows keeps 64 words in
  * the thread's own block, and 1024 more behind a pointer in there; `TlsAlloc` says which one is ours. */
-enum { MY_TASK, MY_GROUP, MY_SCHED, MY_FAR, MY_WORDS };
+enum { MY_TASK, MY_GROUP, MY_SCHED, MY_ASIDE, MY_FAR, MY_WORDS };
 static DWORD g_words[MY_WORDS]; /* written before `main` */
 #define TEB_WORDS 0x1480
 #define TEB_MORE_WORDS 0x1780

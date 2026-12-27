@@ -74,7 +74,7 @@ let scripted = aio::Fake::new().io() // or a test writes down what happens
 | `Iocp` | the I/O completion port of Windows for batches, and a thread pool for files |
 | `Threads` | a thread for every operation that waits |
 | `Single` | the calling thread alone; nothing runs in the background |
-| `Fibers` | an experiment on Linux, macOS and Windows: many tasks on one thread, or on several with `cores=` (not on Windows yet), and io_uring, epoll, a kqueue or a completion port for everything that waits |
+| `Fibers` | experimental. Tasks share the available cores on Linux and macOS or a single thread on Windows. They wait with io_uring, epoll, a kqueue or a completion port |
 | `Fake` | no kernel, no network, no disk: the test decides what arrives and what finishes first |
 
 Linux has `Uring`, `Epoll` and `Fibers` (x86-64 and arm64), macOS has `Kqueue` and `Fibers`, iOS has `Kqueue`, Windows (10 and later) has `Iocp` and,
@@ -317,7 +317,7 @@ aio::Event::Sent(c, buf, sent) => {
 ## Fibers, an experiment
 
 ```pion
-let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000)?
+let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000, cores=1)?
 ```
 
 With this line the server above, not a word of it changed, holds thousands of clients on one thread, and io_uring does all
@@ -340,15 +340,11 @@ change or go. What to know before you try it:
   after it is closed, with no program charged for it: one thread that opened a group after the other without a pause took 0.8 to
   5 GB of the machine's memory within two seconds. Up to 0.9.1 a task that waited for a `Channel` with `recv_timeout` could run twice,
   and the program's memory was damaged, when another thread sent to it just as some 255 operations of its thread had not gone to the system yet.
-- **By itself it uses one core**: every task runs on the thread that opened its group. `open(.., cores=4)` lets it use up to
-  four, `cores=0` as many as the process may use, by its affinity and by the limit of its container (`cpu.max`; on macOS all the machine has), and the
-  program stays the same. On Windows it is one for now, whatever `cores` says. The threads come when there is work for them and stay until `shutdown`. It is worth it for thousands
-  of connections, for several tasks at a time that compute for some 10 µs or more each, or for many of 5 µs (up to 0.13.1 from 10 to 20 µs on);
-  [smaller ones](#more-than-one-core) take longer than on one core.
+- **By default `Fibers` uses the cores available to the process** (`cores=0`). On Linux it takes account of CPU affinity and the container's CPU quota, rounded up. On macOS it uses the machine's logical cores. Windows still uses one thread per group. Threads start as needed and stay until `shutdown`. Use `cores=4` to allow up to four or `cores=1` to keep the tasks on the thread that opened the group, as in the example above. One core can be faster for [small tasks](#more-than-one-core) that do little work between waits.
 - **On one core, tasks go on in groups when very many are busy** (since 0.13.0). Once 700 others have a turn before a task has its next one,
   most of what it needs is no longer in the processor's cache. So 64 of them go on again and again for 1 to 4 ms, then the next ones. Where the next turn comes
   sooner, all take turns in order. With 1000 to 5000 busy connections groups give 17 to 42% more answers a second, and [some come later](#many-busy-connections-on-one-core).
-  Up to 0.13.1 there were groups from 112 busy tasks on. With `cores=` all take turns in order, as before.
+  Up to 0.13.1 there were groups from 112 busy tasks on. With more than one core all take turns in order, as before.
 - **With more than one core a task may change its thread** (since 0.12.0), but only while it waits: in `recv` or `send` for its connection
   (on macOS in a `send` only while it waits for others that send there, since 0.13.1), in `sleep`, for a `Channel` without a time limit, in `io.take` or `io.put`, or for a lock. When those who are busy happen to be on
   one core, some of them go on at another. One that another task wakes goes on at the thread of that task, if that one does little after each wake
@@ -362,8 +358,9 @@ change or go. What to know before you try it:
   that sleeps, SQLite for instance. Put that into `io.blocking`, which gives it a thread meanwhile. When one task has kept its thread for 5 seconds, a line on stderr says so.
   With more than one core this also holds up a task that waited there and is woken by an ordinary thread, or by a task on a thread that opened another group:
   it goes on only where it waited.
-- **With one core all tasks of a group share a `#thread_local` value; with more each task has its own**, as each has with
-  `Threads`. What a C library keeps for a thread is shared by the tasks that happen to be there.
+- **Each task has its own `#thread_local` values**, even with `cores=1`, just as with `Threads`. A task keeps them when it
+  changes threads and inside `io.blocking`. The body of a group keeps the caller's values. Tasks on the same thread still
+  share the thread-local state of C libraries.
 - **Tasks inherit the caller's floating-point controls**, even when they change threads or use `io.blocking`. If C code
   changes rounding, FTZ/DAZ, exception masks or x87 precision, it must restore them before calling any function in this
   library (including `io.check()`), waiting or returning. Otherwise another task on the thread may use the changed settings

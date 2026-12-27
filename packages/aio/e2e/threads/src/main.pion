@@ -15,6 +15,25 @@ let ROUNDS : Int = 20
 
 let FILE_SIZE : Int = 3000017
 
+let NUMBERS : AtomicInt = AtomicInt::new(0)
+
+let ANSWERS : Channel[Int] = Channel::new(4)
+
+#thread_local
+let NUMBER : Int = NUMBERS.fetch_add(1)
+
+#thread_local
+let COUNT : AtomicInt = AtomicInt::new(0)
+
+#thread_local
+let WORDS : Array[String] = []
+
+#thread_local
+let KEPT : Array[aio::Conn] = []
+
+#thread_local
+let ANSWER : Int = ANSWERS.recv().unwrap_or(-1)
+
 fn must[T](r : Result[T, aio::IoError], what : String) -> T {
   match r {
     Ok(v) => v
@@ -479,6 +498,105 @@ fn tasks(io : aio::Io, w : World) -> Unit {
   refused(stuck, aio::IoError::Stuck, "shutdown from a task")
   must(io.check(), "a refused shutdown changes nothing")
   io.close_listener(l)
+}
+
+/// When this returns nobody but the task has the other end, which it keeps in a value of its own.
+fn keeps(io : aio::Io, l : aio::Listener, port : Int, g : Option[Scope]) -> aio::Conn {
+  let (mine, there) = pair(io, l, port)
+  must(io.start(g, fn() { KEPT.push(mine) }), "start")
+  there
+}
+
+/// A task has `#thread_local` values of its own, whether it is a thread or not: each is made when the task first asks for it, is the
+/// same one behind every wait and inside of `blocking`, and goes when the task is over. Whoever opens a group keeps its own in there.
+fn own(io : aio::Io, w : World) -> Unit {
+  let mine = NUMBER
+  COUNT.store(-5)
+  let before = NUMBERS.load()
+  // Some begin where others have ended.
+  io.group(fn(g) {
+    for i in 0..<100 {
+      must(
+        io.start(
+          g,
+          fn() {
+            let number = NUMBER
+            expect(number != mine && COUNT.fetch_add(i) == 0 && WORDS.length() == 0, "a task has its own")
+            WORDS.push(i.to_string())
+            must(io.sleep((i % 3).to_int64()), "sleep")
+            expect(NUMBER == number && COUNT.load() == i && WORDS[0] == i.to_string(), "the same ones behind a wait")
+          },
+        ),
+        "start",
+      )
+      if i % 30 == 29 {
+        must(io.sleep(1L), "sleep")
+      }
+      expect(NUMBER == mine && COUNT.load() == -5, "the group's body has those of whoever opened it")
+    }
+  })
+  expect(NUMBERS.load() == before + 100, "each was made once: " + (NUMBERS.load() - before).to_string())
+  expect(must(io.all([1, 2, 3], fn(x) { Ok(COUNT.fetch_add(x)) }), "all") == [0, 0, 0], "each call of `all` has its own")
+
+  // `blocking` works with those of the task, and what is made in there stays with it.
+  io.group(fn(g) {
+    expect(must(io.blocking(fn() { NUMBER }), "blocking") == mine, "those of the group's body in `blocking`")
+    must(
+      io.start(
+        g,
+        fn() {
+          WORDS.push("here")
+          let there = must(
+            io.blocking(fn() {
+              WORDS.push("there")
+              NUMBER
+            }),
+            "blocking",
+          )
+          expect(there != mine && NUMBER == there && WORDS == ["here", "there"], "those of the task in `blocking`")
+        },
+      ),
+      "start",
+    )
+  })
+
+  // The body of a group inside a task has the task's own, and the tasks in there have others.
+  io.group(fn(g) {
+    must(
+      io.start(
+        g,
+        fn() {
+          COUNT.store(7)
+          io.group(fn(g) {
+            let inner = must(io.concurrent(g, fn() { COUNT.fetch_add(1) }), "inner task")
+            expect(COUNT.fetch_add(1) == 7 && io.wait(inner) == 0, "a group inside a task")
+          })
+          expect(COUNT.load() == 8, "behind a group inside a task")
+        },
+      ),
+      "start",
+    )
+  })
+
+  // What makes a value may wait, in several tasks at once: each gets one of the two answers, and keeps that.
+  let sum = io.group(fn(g) {
+    let one = must(io.concurrent(g, fn() { ANSWER + ANSWER }), "task")
+    let other = must(io.concurrent(g, fn() { ANSWER + ANSWER }), "task")
+    must(io.sleep(1L), "sleep")
+    let _ = ANSWERS.send(1)
+    let _ = ANSWERS.send(2)
+    io.wait(one) + io.wait(other)
+  })
+  expect(sum == 6, "a value that waits while it is made: " + sum.to_string())
+
+  // What such a value holds is let go of with the task.
+  let l = must(io.listen("127.0.0.1", 0), "listen")
+  let port = must(io.port(l), "port")
+  let there = io.group(fn(g) { keeps(io, l, port, g) })
+  expect(gone(io, there), "closed with the values of the task that kept it")
+
+  scope(w, fn(s) { spawn(s, fn() { expect(COUNT.load() == 0 && NUMBER != mine, "a thread has others") }) })
+  expect(NUMBER == mine && COUNT.load() == -5, "what whoever opened the groups has is as it was")
 }
 
 /// The task limit for `start`, `concurrent` and `all`, also where nothing runs side by side.
@@ -1092,8 +1210,8 @@ fn queues(io : aio::Io) -> Unit {
   })
 }
 
-fn run(w : World, backend : aio::Backend, name : String, dir : String) -> Bool {
-  let io = match aio::Io::open(w, backend~) {
+fn run(w : World, backend : aio::Backend, name : String, cores : Int, dir : String) -> Bool {
+  let io = match aio::Io::open(w, backend~, cores~) {
     Ok(io) => io
     Err(e) => {
       io_println(w, name + ": left out, " + e.message())
@@ -1124,6 +1242,7 @@ fn run(w : World, backend : aio::Backend, name : String, dir : String) -> Bool {
     io.group(fn(g) { refused(io.start(g, fn() { panic("ran") }), aio::IoError::NoConcurrency, "start") })
   } else {
     tasks(io, w)
+    own(io, w)
     together(io)
     network_waits(io)
     queues(io)
@@ -1133,6 +1252,7 @@ fn run(w : World, backend : aio::Backend, name : String, dir : String) -> Bool {
         io.wait(must(io.concurrent(g, fn() { network(io) }), "concurrent"))
         io.wait(must(io.concurrent(g, fn() { together(io) }), "concurrent"))
         io.wait(must(io.concurrent(g, fn() { queues(io) }), "concurrent"))
+        io.wait(must(io.concurrent(g, fn() { own(io, w) }), "concurrent"))
       })
     }
   }
@@ -1168,17 +1288,18 @@ pub fn main(world : World) -> Int {
   io_println(world, "fake: ok")
   let mut ok = true
   for b in [
-    (aio::Backend::Auto, "auto"),
-    (aio::Backend::Uring, "uring"),
-    (aio::Backend::Epoll, "epoll"),
-    (aio::Backend::Kqueue, "kqueue"),
-    (aio::Backend::Iocp, "iocp"),
-    (aio::Backend::Threads, "threads"),
-    (aio::Backend::Single, "single"),
-    (aio::Backend::Fibers, "fibers"),
+    (aio::Backend::Auto, "auto", 0),
+    (aio::Backend::Uring, "uring", 0),
+    (aio::Backend::Epoll, "epoll", 0),
+    (aio::Backend::Kqueue, "kqueue", 0),
+    (aio::Backend::Iocp, "iocp", 0),
+    (aio::Backend::Threads, "threads", 0),
+    (aio::Backend::Single, "single", 0),
+    (aio::Backend::Fibers, "fibers", 0),
+    (aio::Backend::Fibers, "fibers-on-one-core", 1),
   ] {
-    let (backend, name) = b
-    ok = run(world, backend, name, dir) && ok
+    let (backend, name, cores) = b
+    ok = run(world, backend, name, cores, dir) && ok
   }
   match fs_ops::remove(dir, recursive=true) {
     Ok(_) => ()

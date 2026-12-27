@@ -6,7 +6,7 @@ pub fn choose(world : World) -> Result[Array[aio::Io], aio::IoError] {
   let chosen = aio::Io::open(world)? // the library chooses
   let yours = aio::Io::open(world, backend=aio::Backend::Epoll)? // or you do
   let scripted = aio::Fake::new().io() // or a test writes down what happens
-  let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000)?
+  let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000, cores=1)?
   Ok([chosen, yours, scripted, many])
 }
 

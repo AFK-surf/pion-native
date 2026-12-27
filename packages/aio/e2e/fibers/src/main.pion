@@ -124,7 +124,7 @@ fn nested(io : aio::Io, w : World) -> Unit {
   must(one.shutdown(), "shutdown")
 }
 
-/// With one core all of them are on one thread, which is that of the group: Pion's thread-local values and those of C are the same for all.
+/// With one core all tasks stay on the group's thread. They share what C keeps there. Each has its own values in Pion.
 fn locals(io : aio::Io, w : World) -> Unit {
   let before = count()
   let was = MINE.load()
@@ -136,10 +136,10 @@ fn locals(io : aio::Io, w : World) -> Unit {
           g,
           fn() {
             let _ = count()
-            let _ = MINE.fetch_add(1)
+            expect(MINE.fetch_add(1) == 0, "a new task starts with its own value")
             must(io.sleep(1L), "sleep")
             let _ = count()
-            let _ = MINE.fetch_add(1)
+            expect(MINE.fetch_add(1) == 1, "a task keeps its value while others run")
           },
         ),
         "task",
@@ -150,7 +150,7 @@ fn locals(io : aio::Io, w : World) -> Unit {
     }
   })
   expect(count() == before + 101, "C's own for this thread")
-  expect(MINE.load() == was + 100, "Pion's own for this thread")
+  expect(MINE.load() == was, "the group keeps its own value")
   scope(w, fn(s) { spawn(s, fn() { expect(count() == 1 && MINE.load() == 0, "another thread has others") }) })
 }
 
@@ -772,7 +772,7 @@ fn all(io : aio::Io, world : World, cores : Int) -> Unit {
   }
 }
 
-/// Whoever asks for no more has one thread, on which all tasks run.
+/// With the default number of cores, wherever a task goes it has its own value.
 fn unasked(world : World) -> Unit {
   let io = must(aio::Io::open(world, backend=aio::Backend::Fibers), "open")
   MINE.store(77)
@@ -782,29 +782,34 @@ fn unasked(world : World) -> Unit {
         io.concurrent(
           g,
           fn() {
+            expect(MINE.fetch_add(1) == 0, "a task starts with its own value by default")
             must(io.sleep(1L), "sleep")
-            expect(MINE.load() == 77, "a task on another thread, and nobody asked for one")
+            expect(MINE.load() == 1, "a task keeps its own value by default")
           },
         ),
         "task",
       )
     }
   })
+  expect(MINE.load() == 77, "the tasks left the group's value alone")
   must(io.shutdown(), "shutdown")
 }
 
-/// Whatever the library took, a task is on the thread that started it with `Fibers` alone, and `info` tells which it is. Twice, since
-/// each `open` asks what PION_AIO_TASKS says.
+/// Only with `Fibers` can a task be on the thread that started it. With `cores=1` it has to be there.
+/// Each `open` asks what PION_AIO_TASKS says. On Linux `linked.sh` also checks which core limit each call passed.
 fn auto(world : World) -> Unit {
   // Before there is any other thread: with MinGW this address is made at the first call, and may be that of a thread that is gone.
   let here = unsafe { foreign_thread() }
-  for _ in 0..<2 {
-    let io = must(aio::Io::open(world), "open")
+  for i in 0..<2 {
+    let io = must(if i == 0 { aio::Io::open(world) } else { aio::Io::open(world, cores=1) }, "open")
     let info = io.info()
     let fibers = info.backend == aio::Backend::Fibers
     io.group(fn(g) {
       let there = must(io.concurrent(g, fn() { unsafe { foreign_thread() } }), "task")
-      expect((io.wait(there) == here) == fibers, "where a task is")
+      let same = io.wait(there) == here
+      if !fibers || i == 1 {
+        expect(same == fibers, "where a task is")
+      }
     })
     io_println(world, (if fibers { "fibers: " } else { "threads: " }) + info.reason)
     must(io.shutdown(), "shutdown")

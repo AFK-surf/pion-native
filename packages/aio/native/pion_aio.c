@@ -3522,6 +3522,7 @@ static void task_over(task *t, int holds) {
   slot *s = slot_at(t->self);
 #ifdef FIBERS
   if (t->fib) {
+    if (t_sched && __builtin_expect(t->fib->checked, 0)) fiber_uncheck(t_sched, t->fib);
     t->fib->of = NULL;
     t->fib->leaves = t->in;
     busy_less(t->fib);
@@ -3733,9 +3734,43 @@ static AWAY int32_t may_go_on(int64_t h) { /* behind a turn of others, so it may
   if (s) unpin(s);
   return r;
 }
+#ifdef FIBERS
+/* Separate from `check_cores_away`: after `fiber_turn_spin()` the task may be on another thread or held (`t_sched == NULL`). */
+static AWAY void check_after(void) {
+  sched *s = t_sched;
+  if (s && s->cur->checked == 2) s->cur->checked = 1;
+}
+static void check_cores_away(sched *s, seat *v) {
+  fiber *me = s->cur;
+  if (!me->checked) {
+    me->checked = 1;
+    seat_checks(v, 1);
+  }
+#ifdef __APPLE__
+  if (s->r.nchanges > 0) sched_ask(s, 0);
+#elif defined(__linux__)
+  /* Before Linux 6.1 the kernel does not show whether it has something to tell (`shown`): asking each time would be a system call for each check. */
+  if (!RINGLESS(s) && (s->r.tail != s->r.sent || ring_ready(&s->r) || (s->r.shown && !ring_quiet(&s->r)))) sched_ask(s, 0);
+#endif
+  me->checked = 2;
+  fiber_turn_spin();
+  check_after();
+}
+#endif
 static int32_t checks(int64_t h) {
 #ifdef FIBERS
-  if (t_sched) fiber_turn_spin();
+  sched *s = t_sched;
+  if (s) {
+#ifdef HELD
+    if (is_bound(s)) { fiber_turn_spin(); return may_go_on(h); }
+#endif
+    task *t = task_in(h);
+    if (s->seats && t && s->cur->of == t && atomic_load_explicit(&t->io->cores, memory_order_relaxed) > 1) {
+      seat *v = seat_in(s, t->io);
+      if (v) { check_cores_away(s, v); return may_go_on(h); }
+    }
+    fiber_turn_spin();
+  }
 #endif
   return may_go_on(h);
 }

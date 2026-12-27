@@ -1239,6 +1239,32 @@ static void test_held_told_by_chance(int32_t cores) {
   pion_rc_dec(c);
   IS(pion_aio_shutdown(io), 0);
 }
+typedef struct { _Atomic int held, release; } checked_st;
+static void held_checked_spin(fjob *j) {
+  checked_st *st = (checked_st *)(uintptr_t)j->a;
+  IS(pion_aio_check(j->io), 0);
+  until_alone();
+  atomic_store(&st->held, 1);
+  while (!atomic_load(&st->release)) usleep(100);
+}
+static void held_checked_obs(fjob *j) {
+  checked_st *st = (checked_st *)(uintptr_t)j->a;
+  while (!atomic_load(&st->held)) IS(pion_aio_sleep(j->io, 1), 0);
+  IS(pion_aio_test_checking(), 0);
+  atomic_store(&st->release, 1);
+}
+static void test_held_checked(void) {
+  checked_st st = {0};
+  int64_t io = held_open(2);
+  fjob spin = {.f = held_checked_spin, .io = io, .a = (int64_t)(uintptr_t)&st};
+  fjob obs = {.f = held_checked_obs, .io = io, .a = (int64_t)(uintptr_t)&st};
+  pion_aio_test_takes(1);
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&spin);
+  fgo(&obs);
+  pion_aio_group_exit();
+  IS(pion_aio_shutdown(io), 0);
+}
 static void test_held(void) {
 /* One core, and one goes round for another; then more of them than cores. */
 #define HELD_ROUNDS(way) do { RUN(test_held_round(1, 1, way)); RUN(test_held_round(4, 8, way)); } while (0)
@@ -1265,6 +1291,7 @@ static void test_held(void) {
   RUN(test_held_by_chance(1));
   RUN(test_held_by_chance(4));
   if (g_mode != PION_AIO_FIBERS) return;
+  RUN(test_held_checked());
   RUN(test_held_at_any_moment(1));
   RUN(test_held_at_any_moment(3));
   RUN(test_held_no_thread());

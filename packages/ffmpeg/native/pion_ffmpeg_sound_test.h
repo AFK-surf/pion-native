@@ -23,16 +23,8 @@ static listener_t listener(int64_t h, const given_t *film) {
     return (listener_t){.x = {h, film, {0, 0}}, .hush_end = INT64_MIN};
 }
 
-// The next sound alone: 1 = what comes next in the film, HUSHED = silence, right behind all that came before, 0 = there is no more,
-// LATER, or the error.
-static int64_t hear(listener_t *l, int64_t most, int wait) {
-    int64_t info[9];
-    uint8_t *out = &(uint8_t){0};
-    int64_t n = pion_ffmpeg_reader_next_sound(l->x.h, most, wait, &out, info);
-    if (n <= 0) {
-        CHECK(out == NULL && (info[0] == 0 || ((info[0] == -1 || info[0] == -2) && n == 0)));
-        return n == 0 && info[0] != 0 ? LATER : n;
-    }
+// A block of sound, which is what comes next in the film (1), or of silence, right behind all that came before (HUSHED).
+static int64_t heard(listener_t *l, uint8_t *out, int64_t n, const int64_t *info) {
     EQ(info[0], PION_FFMPEG_KIND_AUDIO);
     EQ(n, info[7] * info[6] * 2);
     CHECK(info[7] > 0 && llabs(info[2] - av_rescale(info[7], 1000000, info[5])) <= 1);
@@ -60,6 +52,29 @@ static int64_t hear(listener_t *l, int64_t most, int wait) {
     l->longest = FFMAX(l->longest, info[2]);
     l->hush_end = l->end = info[1] + info[2];
     return HUSHED;
+}
+
+// The next sound alone: as `heard`, 0 = there is no more, LATER, or the error.
+static int64_t hear(listener_t *l, int64_t most, int wait) {
+    int64_t info[9];
+    uint8_t *out = &(uint8_t){0};
+    int64_t n = pion_ffmpeg_reader_next_sound(l->x.h, most, wait, &out, info);
+    if (n <= 0) {
+        CHECK(out == NULL && (info[0] == 0 || ((info[0] == -1 || info[0] == -2) && n == 0)));
+        return n == 0 && info[0] != 0 ? LATER : n;
+    }
+    return heard(l, out, n, info);
+}
+
+// Goes on to the next picture, and hears what comes before it.
+static void see(listener_t *l) {
+    int64_t info[9], n;
+    uint8_t *out = NULL;
+    while ((n = pion_ffmpeg_reader_next(l->x.h, &out, info)) > 0 && info[0] == PION_FFMPEG_KIND_AUDIO) {
+        heard(l, out, n, info);
+    }
+    CHECK(n > 0);
+    is_in_film(l->x.film, l->x.at[0]++, info, sum_up(l->x.h, out, n, 0));
 }
 
 // All of the film came, and this is its end.
@@ -283,7 +298,7 @@ static int play_film(listener_t *l, int64_t most) {
         }
         CHECK(over || l->end > at - 20000 || at - was > 600000000); // so little is no silence, and that one begins another recording
         was = at;
-        EQ(next_picture(&l->x, 0), 1);
+        see(l);
     }
     return first;
 }
@@ -446,13 +461,16 @@ static void test_sound_joined(void) {
         int64_t h = pion_ffmpeg_reader_open_feed(v.feed, cfg);
         CHECK(h > 0);
         EQ(pion_ffmpeg_reader_skip_video(h, 20000000), 0);
-        int i = joint;
+        int i = joint, number = 1;
         while ((got = pion_ffmpeg_reader_next(h, &out, info)) > 0) {
             CHECK(i < film.n[0]);
             EQ(info[1], film.is[0][i].at);
+            number += i > joint && film.is[0][i].at < film.is[0][i - 1].at;
+            EQ(pion_ffmpeg_reader_recording(h), number);
             i++;
             pion_ffmpeg_free(out);
         }
+        EQ(number, 2);
         EQ(got, 0);
         EQ(i, film.n[0]);
         EQ(pion_ffmpeg_reader_take_skipped_video(h), joint);
@@ -468,13 +486,13 @@ static void test_sound_joined(void) {
         listener_t l = listener(reader(path, 1, 1), &film);
         hear_film(&l, wait);
         CHECK(l.set <= 1 && llabs(l.hush_at - film.is[0][joint].at) <= 120000);
-        CHECK(llabs(l.hushed - (wait ? 9000000 : 1000000)) <= 120000);
-        CHECK(l.missed <= 6); // the last sound before the silence, and the first behind it, which come before the pictures do
+        CHECK(llabs(l.hushed - 11000000) <= 60000);
+        CHECK(l.missed <= 3); // the last sound before the silence, which MPEG-TS gives only with the first behind it
         is_all(&l);
         EQ(pion_ffmpeg_reader_close(l.x.h), 0);
     }
-    // The sound ends 3 s before the pictures of its recording do, and the next one has some at once. The last of the first, which
-    // MPEG-TS gives only then, comes too late for who needed silence before.
+    // The sound ends 3 s before the pictures of its recording do, and the next one has some at once: before that comes silence. The
+    // last of the first, which MPEG-TS gives only then, comes too late for who needed some of the silence before.
     char whole9[512];
     make_frames(at(whole9, "whole9.ts"), NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000, 9 * FPS);
     change(whole9, path, (change_t){.start = 6000, .end = 10000});
@@ -486,8 +504,8 @@ static void test_sound_joined(void) {
         }
         listener_t l = listener(reader(quiet, 1, 1), &film);
         hear_film(&l, wait);
-        CHECK(wait ? l.hushed > 500000 && l.hushed <= 1000000 && l.hush_at < 6000000 : l.hushed == 0);
-        CHECK(l.set == 0 && (wait ? l.missed > 0 && l.missed <= 6 : l.missed == 0));
+        CHECK(llabs(l.hushed - 3000000) <= 60000 && llabs(l.hush_at - 6000000) <= 120000);
+        CHECK(l.set == 0 && (wait ? l.missed > 0 && l.missed <= 3 : l.missed == 0));
         is_all(&l);
         EQ(pion_ffmpeg_reader_close(l.x.h), 0);
     }
@@ -505,7 +523,7 @@ static void test_sound_joined(void) {
         pion_ffmpeg_free(out);
     }
     EQ(n, 0);
-    CHECK(llabs(hushed - 20000000) <= 200000);
+    CHECK(llabs(hushed - 22000000) <= 60000);
     EQ(pion_ffmpeg_reader_close(h), 0);
     // MPEG-TS gives the last sound of a recording when the next one comes, or the end. Nobody who heard the silence in between goes
     // back to it, nor waits for the time of that.
@@ -525,6 +543,27 @@ static void test_sound_joined(void) {
     }
     CHECK(quiets > 0 && last > 1000000 && last <= 2000000);
     EQ(pion_ffmpeg_reader_close(h), 0);
+    // Whoever has all sound first still learns of each picture which recording it is of, of however many.
+    concat(one, one, two);
+    concat(two, two, whole);
+    concat(whole, whole, quiet);
+    concat(quiet, quiet, path);
+    concat(path, whole, two);
+    CHECK((h = reader(two, 1, 1)) > 0);
+    for (int sound = 1; sound >= 0; sound--) {
+        int64_t number = 0;
+        last = 0;
+        while ((n = sound ? pion_ffmpeg_reader_next_sound(h, PLENTY, 1, &out, info) : pion_ffmpeg_reader_next(h, &out, info)) > 0) {
+            number += info[1] < last - 1000000;
+            EQ(pion_ffmpeg_reader_recording(h), number);
+            last = info[1];
+            pion_ffmpeg_free(out);
+        }
+        EQ(n, 0);
+        EQ(number, 19);
+    }
+    EQ(pion_ffmpeg_reader_close(h), 0);
+    EQ(pion_ffmpeg_reader_recording(h), PION_FFMPEG_E_BAD_HANDLE);
     CHECK(unlink(one) == 0 && unlink(whole) == 0 && unlink(whole9) == 0 && unlink(quiet) == 0 && unlink(two) == 0 && unlink(path) == 0);
 
     // The next one was made an hour later: silence up to the end of the first, and from the beginning of the second.
@@ -538,10 +577,338 @@ static void test_sound_joined(void) {
         listener_t l = listener(reader(path, 1, 1), &film);
         i == 0 ? hear_film(&l, 1) : (void)play_film(&l, 1);
         CHECK(l.missed == 0 && l.set == 1 && l.hush_at == 3606000000);
-        CHECK(l.hushed >= (i == 0 ? 5800000 : 7800000) && l.hushed <= 8000000);
+        CHECK(l.hushed >= 7900000 && l.hushed <= 8000000);
         EQ(pion_ffmpeg_reader_close(l.x.h), 0);
     }
     CHECK(unlink(whole) == 0 && unlink(path) == 0);
+}
+
+// Recordings joined into one film, each with a clock of its own, on the one line on which they are played.
+enum { RECORDINGS = 5, NEAR_US = 60000 };
+typedef struct {
+    const char *names; // of the recordings, a letter each
+    uint8_t *data;     // the film, ...
+    int64_t len;
+    int comes;                 // ... how it comes (`open_from`), ...
+    int64_t from;              // ... and what is sought in it first, 0 = nothing
+    given_t alone[RECORDINGS]; // what each recording gives by itself
+    given_t film;              // what the film gives, with the times it says
+    int n;                     // recordings that are in there
+    struct {
+        int64_t at, by; // its first picture: the place on the line, and the time by its own clock
+        int64_t number; // what the reader calls it, which goes by the clock of the pictures alone
+        int first[2];   // of its pictures and its sounds in `film`
+        int64_t quiet;  // so much of it has no sound
+    } is[RECORDINGS + 1]; // the last one is the end
+} line_t;
+
+static const char *recording(char *path, char name) {
+    char file[16];
+    snprintf(file, sizeof(file), "rec-%c.ts", name);
+    return at(path, file);
+}
+
+static void join(line_t *x, const char *names) {
+    char path[512];
+    x->names = names;
+    x->data = NULL;
+    x->len = 0;
+    for (int k = 0; names[k] != 0; k++) {
+        int64_t len = 0;
+        uint8_t *data = slurp(recording(path, names[k]), &len);
+        CHECK(k < RECORDINGS && (x->data = realloc(x->data, (size_t)(x->len + len))) != NULL);
+        memcpy(x->data + x->len, data, (size_t)len);
+        x->len += len;
+        free(data);
+        learn_film(reader(path, 1, 1), &x->alone[k]);
+    }
+}
+
+static int64_t open_line(const line_t *x, source_t *s) {
+    open_from(s, x->comes, x->data, x->len, "", "mpegts");
+    CHECK(s->r > 0);
+    EQ(x->from > 0 ? pion_ffmpeg_reader_seek(s->r, x->from) : 0, 0);
+    EQ(pion_ffmpeg_reader_recording(s->r), 0);
+    return s->r;
+}
+
+// What the film gives. The times of one recording come again in the next, so FFmpeg may take any of them for the one in which
+// something is sought: that one is the first here. Those behind it come whole, as they do alone.
+static void learn_line(line_t *x, int comes, int64_t from) {
+    source_t s;
+    x->comes = comes;
+    x->from = from;
+    EQ(learn_rest(open_line(x, &s), &x->film), 0);
+    close_from(&s);
+    int all = (int)strlen(x->names), led = all - 1;
+    for (int left = x->film.n[0]; led > 0 && left > x->alone[led].n[0]; led--) {
+        left -= x->alone[led].n[0];
+    }
+    CHECK(led == 0 || (from > 0 && comes != FROM_PARTS)); // which only go forward
+    x->n = all - led;
+    memcpy(x->is[x->n].first, x->film.n, sizeof(x->film.n));
+    for (int k = x->n - 1; k >= 0; k--) {
+        for (int i = 0; i < 2; i++) {
+            const given_t *alone = &x->alone[led + k];
+            int first = x->is[k].first[i] = k == 0 ? 0 : x->is[k + 1].first[i] - alone->n[i];
+            for (int n = 0; n < alone->n[i] && k > 0; n++) {
+                if (first < 0 || llabs(x->film.is[i][first + n].at - x->film.is[i][first].at - alone->is[i][n].at + alone->is[i][0].at) > 2) {
+                    fprintf(stderr, "%s from %lld, as it comes in way %d: recording %d is not whole, %s %d\n", x->names, (long long)from, comes, led + k,
+                            i == 0 ? "picture" : "sound", n);
+                    CHECK(0);
+                }
+            }
+        }
+        x->is[k].by = x->film.is[0][x->is[k].first[0]].at;
+    }
+    x->is[0].at = x->is[0].number = 0;
+    for (int k = 0; k < x->n; k++) {
+        int last = x->is[k + 1].first[0] - 1;
+        int64_t ends = x->film.is[0][last].at + x->film.is[0][last].lasts;
+        x->is[k + 1].at = x->is[k].at + ends - x->is[k].by;
+        x->is[k + 1].number = x->is[k].number + (x->is[k + 1].by < x->film.is[0][last].at - 1000000);
+        x->is[k].quiet = ends - (k == 0 && from > 0 ? from : x->is[k].by);
+        for (int i = x->is[k].first[1]; i < x->is[k + 1].first[1]; i++) {
+            x->is[k].quiet -= x->film.is[1][i].lasts;
+        }
+    }
+}
+
+static int64_t place(const line_t *x, int k, int64_t us) { return x->is[k].at + us - x->is[k].by; }
+
+// The recording that a picture or a sound of the film is of.
+static int recording_in(const line_t *x, int sound, int i) {
+    int k = 0;
+    while (k + 1 < x->n && i >= x->is[k + 1].first[sound]) {
+        k++;
+    }
+    return k;
+}
+
+static int64_t place_in(const line_t *x, int sound, int i) {
+    return place(x, recording_in(x, sound, i), x->film.is[sound][FFMIN(i, x->film.n[sound] - 1)].at);
+}
+
+// Who hears it all: each piece begins where the one before it ended.
+typedef struct {
+    const line_t *line;
+    int64_t h;
+    int at[2];                  // what comes next in the film
+    int of;                     // the recording of the last piece, ...
+    int64_t end;                // ... and where that ended
+    int64_t apart;              // the most that lies between two, or under both
+    int64_t hushed[RECORDINGS]; // silence in each
+    int missed;                 // sounds that came too late
+    int astray;                 // pictures, sounds and silence that the reader says to be of another recording
+} follower_t;
+
+static void follow(follower_t *l, uint8_t *out, int64_t n, const int64_t *info) {
+    const line_t *x = l->line;
+    const given_t *film = &x->film;
+    int64_t number = pion_ffmpeg_reader_recording(l->h);
+    if (info[0] == PION_FFMPEG_KIND_VIDEO) {
+        l->astray += number != x->is[recording_in(x, 0, l->at[0])].number;
+        is_in_film(film, l->at[0]++, info, sum_up(l->h, out, n, 0));
+        return;
+    }
+    int k = l->of;
+    if (info[3] == 1) { // of the recording in which it goes on
+        for (int i = k + 1; i < x->n; i++) {
+            k = llabs(place(x, i, info[1]) - l->end) < llabs(place(x, k, info[1]) - l->end) ? i : k;
+        }
+        l->hushed[k] += info[2];
+        pion_ffmpeg_free(out);
+    } else {
+        for (; l->at[1] < film->n[1] && film->is[1][l->at[1]].at != info[1]; l->at[1]++) {
+            l->missed++;
+        }
+        for (; k + 1 < x->n && l->at[1] >= x->is[k + 1].first[1]; k++) {
+        }
+        is_in_film(film, l->at[1]++, info, sum_up(l->h, out, n, 0));
+    }
+    int64_t from = place(x, k, info[1]);
+    l->apart = FFMAX(l->apart, llabs(from - l->end));
+    l->astray += number != x->is[k].number;
+    l->of = k;
+    l->end = from + info[2];
+}
+
+// All sound at once and then the pictures, for who has time and who needs it now; by turns, as a program plays it; with one
+// call for both, once it asked for sound alone.
+enum { AT_ONCE, NEEDED, PLAYED, MIXED, WAYS };
+
+static void follow_line(const line_t *x, int way) {
+    source_t s;
+    follower_t l = {.line = x, .h = open_line(x, &s)};
+    l.end = x->from > 0 ? place(x, 0, x->from) : 0;
+    int64_t most = 0; // sound ahead of the next picture
+    for (int over = 0, sound = 1; !over || sound;) {
+        int64_t info[9], ahead = l.end - place_in(x, 0, l.at[0]);
+        most = FFMAX(most, ahead);
+        uint8_t *out = NULL;
+        sound = !over && (way == PLAYED ? ahead < 300000 : way != MIXED || l.at[1] == 0);
+        int wait = way == NEEDED || (way == PLAYED && ahead < 100000);
+        CHECK(way != PLAYED || sound || over || ahead > -NEAR_US); // nobody sees a picture without its sound
+        int64_t n = sound ? pion_ffmpeg_reader_next_sound(l.h, PLENTY, wait, &out, info) : pion_ffmpeg_reader_next(l.h, &out, info);
+        CHECK(n >= 0);
+        if (n > 0) {
+            follow(&l, out, n, info);
+            sound = 1; // there may be more
+        } else if (sound && info[0] != 0) {
+            CHECK(info[0] == -1 && x->comes != FROM_FILE && !wait);
+            sleep_us(200);
+        } else {
+            over = 1;
+        }
+    }
+    int bad = l.apart > NEAR_US || l.astray > 0 || l.at[0] != x->film.n[0] || l.at[1] != x->film.n[1] || l.missed > 3 * (x->n - 1);
+    // Who asks for a second of sound gets no more than that before the next picture: all the silence of a recording may be ten.
+    bad |= way == PLAYED && most > 1300000 + NEAR_US;
+    for (int k = 0; k < x->n; k++) {
+        bad |= llabs(l.hushed[k] - x->is[k].quiet) > NEAR_US + 24000 * l.missed;
+    }
+    if (bad) {
+        fprintf(stderr, "%s from %lld, as it comes in way %d, asked in way %d: %lld us apart, %d of %d pictures, %d of %d sounds, %d too late, ",
+                x->names, (long long)x->from, x->comes, way, (long long)l.apart, l.at[0], x->film.n[0], l.at[1], x->film.n[1], l.missed);
+        fprintf(stderr, "%d of another recording, %lld us ahead, silence", l.astray, (long long)most);
+        for (int k = 0; k < x->n; k++) {
+            fprintf(stderr, " %lld of %lld", (long long)l.hushed[k], (long long)x->is[k].quiet);
+        }
+        fprintf(stderr, "\n");
+    }
+    CHECK(!bad);
+    close_from(&s);
+}
+
+// Of recordings that were joined some have no sound. For these there is silence, as long as they are, before the sound of the next:
+// or a player would hear that with their pictures.
+static void test_sound_recordings(void) {
+    static line_t line;
+    char path[512], one[512], whole[512];
+    make(recording(one, 'a'), NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000);
+    make(recording(path, 'b'), NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=2\0mp2\0"), 1000000);
+    change(one, recording(path, 'e'), (change_t){.late = -400}); // the sound lies before the pictures of its time, ...
+    change(one, recording(path, 'l'), (change_t){.late = 400});  // ... behind them, ...
+    change(one, recording(path, 'v'), (change_t){.late = 1500}); // ... and so far as it does on television
+    change(one, recording(path, 'q'), (change_t){.end = 11000}); // there is none
+    change(one, recording(path, 'h'), (change_t){.start = 1000, .end = 11000}); // none in the second half
+    change(one, recording(path, 't'), (change_t){.at = -1000, .by = 2000}); // it goes on where the first one ended
+    change(one, recording(path, 'd'), (change_t){.at = -1000, .by = 2000, .late = -400}); // goes on, sound early
+    make_frames(at(whole, "whole.ts"), NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000, 11 * FPS);
+    change(whole, recording(path, 'w'), (change_t){.end = 11000}); // none for longer than anybody waits for it
+    make_frames(whole, NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000, 4 * FPS);
+    change(whole, recording(path, 'm'), (change_t){.end = 11000}); // medium silent recording
+    change(whole, recording(path, 'c'), (change_t){.start = 2000, .end = 11000}); // 4 s video, 0..2 s sound
+    change(whole, recording(path, 'f'), (change_t){.start = 2000, .end = 11000, .late = 1500}); // positive lag, silent tail
+    change(whole, recording(path, 'g'), (change_t){.start = 2500, .end = 11000, .late = 800}); // moderate lag, silent tail
+    make_frames(whole, NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000, 30);
+    change(whole, recording(path, 's'), (change_t){.end = 11000}); // a short one
+    {
+        int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, W, H, FPS, 1, 1000000, 1};
+        static uint8_t rgba[W * H * 4];
+        int64_t w = writer(recording(path, 'n'), NAMES("mpegts\0\0mpeg2video\0\0g=20"), cfg); // not even a stream of it
+        CHECK(w > 0);
+        for (int i = 0; i < FRAMES; i++) {
+            paint(rgba, i);
+            EQ(pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), -1), 1);
+        }
+        EQ(pion_ffmpeg_writer_finish(w), 0);
+        EQ(pion_ffmpeg_writer_close(w), 0);
+    }
+    static const char *const ROWS[] = {
+        "aqa", "ana", "awa", "asa", "aqt", "aqqa", "anqa", "qa",   "aqaqa", "bqb", "aqe", "aql",
+        "aqv", "vqv", "eqe", "lql", "lqe", "eqv",  "aa",   "ate",  "ha",    "hqa", "haha", "aqha",
+        "awt", "amt", "cd",  "fqa", "fse", "gsa",
+    };
+    static const int COMES[] = {FROM_FILE, FROM_FEED, FROM_PARTS};
+    for (int i = 0; i < (int)(sizeof(ROWS) / sizeof(ROWS[0])); i++) {
+        int any = 0;
+        for (int k = 0; k < 6; k++) {
+            any |= takes(PLAIN, i * 6 + k, 8);
+        }
+        if (!any) {
+            continue;
+        }
+        join(&line, ROWS[i]);
+        for (int k = 0; k < 6; k++) { // for what is sought in one recording nothing goes by in those behind it
+            if (takes(PLAIN, i * 6 + k, 8)) {
+                learn_line(&line, COMES[k / 2], k % 2 * INT64_C(400000));
+                follow_line(&line, (i + k) % WAYS); // so each film is asked in every way
+            }
+        }
+        free(line.data);
+    }
+    // Reader::recording() via reader_next() alone (without read_sound or seek) must also name every recording accurately.
+    static const char *const NEXT_ROWS[] = {"aqa", "aqe", "vqa", "cd", "fsa"};
+    for (int i = 0; i < (int)(sizeof(NEXT_ROWS) / sizeof(NEXT_ROWS[0])); i++) {
+        int any = 0;
+        for (int c = 0; c < 3; c++) {
+            any |= takes(PLAIN, i * 3 + c, 6);
+        }
+        if (!any) {
+            continue;
+        }
+        join(&line, NEXT_ROWS[i]);
+        for (int c = 0; c < 3; c++) {
+            if (!takes(PLAIN, i * 3 + c, 6)) {
+                continue;
+            }
+            learn_line(&line, COMES[c], 0);
+            source_t s;
+            int64_t h = open_line(&line, &s), info[9], n;
+            uint8_t *out = NULL;
+            int at[2] = {0, 0}, astray = 0;
+            while ((n = pion_ffmpeg_reader_next(h, &out, info)) > 0) {
+                int kind = info[0] == PION_FFMPEG_KIND_AUDIO;
+                int rec = recording_in(&line, kind, at[kind]);
+                astray += pion_ffmpeg_reader_recording(h) != line.is[rec].number;
+                is_in_film(&line.film, at[kind]++, info, sum_up(h, out, n, 0));
+            }
+            EQ(n, 0);
+            EQ(at[0], line.film.n[0]);
+            EQ(at[1], line.film.n[1]);
+            EQ(astray, 0);
+            close_from(&s);
+        }
+        free(line.data);
+    }
+    // Parts: seeking to an earlier time after read_sound has pre-read into a later recording must not skip remaining silence
+    // of the current recording or drop sound of the later one.
+    {
+        join(&line, "aqa");
+        learn_line(&line, FROM_PARTS, 0);
+        source_t s;
+        int64_t h = open_line(&line, &s), info[9], n, hushed = 0;
+        uint8_t *out = NULL;
+        int sounds = 0, sought = 0, astray = 0;
+        while ((n = pion_ffmpeg_reader_next_sound(h, PLENTY, 1, &out, info)) > 0) {
+            if (info[3] == 1) {
+                hushed += info[2];
+                astray += pion_ffmpeg_reader_recording(h) != 1;
+                pion_ffmpeg_free(out);
+                if (!sought) {
+                    EQ(pion_ffmpeg_reader_seek(h, 400000), 0);
+                    sought = 1;
+                }
+            } else {
+                int rec = recording_in(&line, 1, sounds);
+                astray += pion_ffmpeg_reader_recording(h) != line.is[rec].number;
+                sounds++;
+                pion_ffmpeg_free(out);
+            }
+        }
+        EQ(n, 0);
+        EQ(sought, 1);
+        EQ(sounds, line.film.n[1]);
+        EQ(astray, 0);
+        CHECK(llabs(hushed - line.is[1].quiet) <= NEAR_US);
+        close_from(&s);
+        free(line.data);
+    }
+    CHECK(unlink(whole) == 0);
+    for (const char *k = "abelvqhtwsnmcdfg"; *k != 0; k++) {
+        CHECK(unlink(recording(path, *k)) == 0);
+    }
 }
 
 // All sound of a film that comes from elsewhere, asked for again and again as long as it says "later".

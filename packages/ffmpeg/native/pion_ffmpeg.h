@@ -370,6 +370,9 @@ int64_t pion_ffmpeg_reader_next(int64_t h, uint8_t **out, int64_t *info);
 //   Silence, with info[3] = 1, stands for sound that a film does not have, so that nobody reads through all of it for the next one:
 // after 10 s of pictures without sound, or 2 s with `wait` except on a feed. There it is 10 s however fast the pieces come.
 // Silence goes by the clock of the pictures. Sound that comes too late is left out.
+//   Of recordings that were joined one may have no sound. Silence for all of it comes before the sound of the next. Once this was
+// called reader_next gives it too, in step with the pictures. What lies behind a sound says to which of them that belongs, so up to
+// 1 s of it is read ahead.
 //   Without `wait` it takes what is here. When a feed or parts need more input it returns 0 with info[0] = -1. It still waits
 // where only the demuxer knows what it needs, e.g. for the rest of a packet larger than those before it.
 //   With `wait` it waits for the input. On reaching `most`, a reader other than a feed can give silence up to the pictures read.
@@ -377,6 +380,11 @@ int64_t pion_ffmpeg_reader_next(int64_t h, uint8_t **out, int64_t *info);
 //   0 with info[0] = 0 ends the sound. With video, reader_next reports a cut after the last picture. Without video the sound
 // itself reports it. E_BAD_ARG for devices, which have no sound to look for.
 int64_t pion_ffmpeg_reader_next_sound(int64_t h, int64_t most, int32_t wait, uint8_t **out, int64_t *info);
+
+// Which of the recordings that were joined into the input the last picture, sound or silence given is of: 0 = the first, and one
+// more each time the clock of the pictures goes back by more than 1 s or on by more than 10 minutes. After a seek the one in which
+// the time was found is 0; parts, which only go forward, count on. Always 0 without pictures and for devices.
+int64_t pion_ffmpeg_reader_recording(int64_t h);
 
 // The same, but a picture is still on its way: `*out` goes to pion_ffmpeg_reader_picture, exactly once, also after the reader
 // was closed. That spares a block of memory and a copy for each. Sound comes as ever.

@@ -40,6 +40,7 @@
 | 解码出的画面留在显存里直接显示，不拷贝也不转换（macOS、iOS） | [`ReadOptions.surfaces` 和 `Reader::read_decoded`](#画面留在显存里surfaces) |
 | 跳转的画面还没解出来就改去别处，或者先显示路上的一张：拖进度条用得着 | `Reader::read_step`、`Reader::read_passed` |
 | 等着显示的画面已经排满了，还要接着读声音 | `Reader::read_sound`、`NextSound` |
+| 几段录像首尾相接，要知道一张画面或一段声音是哪一段的 | `Reader::recording` |
 | 让文件大小接近指定的数 | 两遍编码：先 `measure`，再 `transcode`；用 `Writer` 时是 `Writer::measure` |
 | 放视频 | [`ffmpeg_player`](../ffmpeg_player/README.zh.md)；只把声音放出来：[`audio_out`](../audio_out/README.zh.md) |
 | 把说的话转成文字或字幕 | [`whisper`](../whisper/README.zh.md) |
@@ -627,7 +628,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
   - 可以用 `has_protocol("srt")` 这样的写法查能用哪些协议。自带的四份都能用 RTMP 推流和拉流，除 `slim` 外都有 RTSP。macOS 和 Windows 上还带 TLS，能用 `https`、`rtmps`，有 RTSP 的也能用 `rtsps`。Linux 上不带 TLS。四份都没有 SRT、RIST。自己编的 FFmpeg 可能只支持读或写，能用其中一种，`has_protocol` 就返回 `true`。比如 RTMP 拉流要能解封装 FLV，推流要能封装 FLV。缺了所需的那一种，`open_url` 会在连接前报 `NET_NO_PROTOCOL`。
   - 浏览器里没有这个功能。
 - **按需取数据（`Feed`）**：这时 FFmpeg 不连接任何人，所以向谁要数据只由你的程序决定。放在 `Feed` 里的播放列表会被拒绝，和从内存打开时一样：[`ffmpeg_stream`](../ffmpeg_stream/README.zh.md) 用同样的方式播放 HLS 和 DASH。总大小必须事先知道。`Reader::open_feed`、`read_frame` 和 `seek` 会等取数据的线程：绝不要在那个线程上调用它们，也不要在不能等待的线程上调用。如果那个线程没了或卡住了，等到 `timeout_ms`（默认 30 秒）内没有来任何需要的数据，它们就返回 `FEED_TIMEOUT`；只要来了一个需要的字节，就重新计时。调用 `Feed::fail` 之后，会立即返回 `FEED_FAILED`。这类失败绝不会被当成影片结束，而且这个 `Reader` 从此一直是失败状态。浏览器里没有这个功能。
-- **先读声音**。播放器只有一个读取器，手里已经有足够的画面时，可以调用 `read_sound(max_bytes, false)`。路过的画面先存成压缩包，等下次要画面时再解码。每包多算 1024 字节，最后一包可能使总量超过 `max_bytes`。拿到 `Later` 表示要等新数据，拿到 `Full` 要先取走一些画面。改传 `true` 会等新数据，除 `Feed` 外，压缩包存满时可以先给静音。只有画面没有声音，过了 10 秒（传 `true` 时是 2 秒，`Feed` 不论下载快慢都是 10 秒）也可能给静音。静音覆盖的那段声音再来就跳过。`Over` 只表示声音结束了。跳转会清掉暂存的包，只有往前走的 `Parts` 例外。浏览器里没有这个接口。
+- **先读声音**。播放器只有一个读取器，手里已经有足够的画面时，可以调用 `read_sound(max_bytes, false)`。路过的画面先存成压缩包，等下次要画面时再解码。每包多算 1024 字节，最后一包可能使总量超过 `max_bytes`。拿到 `Later` 表示要等新数据，拿到 `Full` 要先取走一些画面。改传 `true` 会等新数据，除 `Feed` 外，压缩包存满时可以先给静音。只有画面没有声音，过了 10 秒（传 `true` 时是 2 秒，`Feed` 不论下载快慢都是 10 秒）也可能给静音。静音覆盖的那段声音再来就跳过。几段录像首尾相接、其中一段没有声音时，会先给出这一段的静音，再给下一段的声音，每段声音都配着自己的画面。每段录像的时间都从头算，所以每拿到一张画面或一段声音，用 `Reader::recording` 问它是第几段的。`Over` 只表示声音结束了。跳转会清掉暂存的包，只有往前走的 `Parts` 例外。浏览器里没有这个接口。
 - **按顺序送数据（`Parts`）**：用于从第一个字节到最后一个字节依次到来、谁也不知道总大小的输入，例如网络流里一段接一段的分片：用 `Parts::give` 送进去，用 `Reader::open_parts` 读（支持 MPEG-TS、分段 MP4、ADTS、MP3，写了 `input` 时还有没有文件头的裸数据）。`give` 从不等待，所以要看着 `Parts::waiting`，别让内存无限增长；每用完一段，`Bell`（用来叫醒等待线程的铃）会响一次。在这种输入上，`seek` 只能往后跳，`info` 也不知道总时长。`ffmpeg_stream` 就是用它做的。
 - **去某个位置的路上**：`seek` 之后，要从前面的关键帧开始一张一张解过去，4K 影片可能要一秒多，`read_frame` 和 `read_decoded` 要等那个位置的画面出来才返回。`Reader::read_step` 每解一张就返回一次，路过的给 `Step::Passed(pts_us, duration_us)`，不拷贝也不转换。这样用户拖进度条时，播放器马上就能 `seek` 到下一处，也可以先显示刚路过的那一张：用 `Reader::read_passed` 拿。`seek` 到片尾后面时，等 `read_step` 返回 `None`，它给的就是影片的最后一张。
 - **转色前跳过过期画面**：`Reader::set_video_skip_before(Some(min_pts_us))` 会在 GPU 回读、色彩转换与 RGBA 分配之前丢弃结束时间（`pts_us + duration_us`）不晚于 `min_pts_us` 的视频帧，不影响音频，也不破坏参考帧（含 B 帧），并保留最近跳过的末帧以保证片尾仍能停在最后一张画面。传 `None` 或调用 `seek` 会清空门槛。用 `Feed` 拼接录像时，如果一帧的开始时间比上一帧的结束时间早了一秒以上，也会清空门槛，让下一段可以从零开始。`Reader::take_skipped_video()` 返回并清零已跳过的帧数。当解码本身慢于实时时，`Reader::set_video_discard(VideoDiscard::NonRef)` 可让解码器跳过非参考帧（VP9、AV1 几乎没有非参考帧，应直接跳关键帧；`seek` 会重置为 `Default`），`Reader::seek_keyframe_after(min_pts_us)` 则直接向前跳到不早于 `min_pts_us` 的首个关键帧而不做逐帧追赶（若无更晚关键帧或输入不可跳转，返回 `Ok(false)` 且不改变当前位置）。

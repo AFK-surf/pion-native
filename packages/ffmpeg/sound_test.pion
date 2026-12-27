@@ -116,6 +116,60 @@ test "sound alone: silence where a film has none" {
   }
 }
 
+// Where a time goes back the next recording begins.
+fn expect_recording(r : Reader, pts_us : Int64, last_us : Int64, number : Int64) -> Int64 {
+  let want = if pts_us < last_us { number + 1L } else { number }
+  let got = ok_or_panic(r.recording(), "recording")
+  expect(got == want, "recording \{got}, not \{want}, at \{pts_us}")
+  want
+}
+
+test "sound alone: which of two recordings each is of" {
+  let film = film_with_sound("mpegts", 2)
+  let two = Bytes::new(film.length() * 2)
+  for i in 0..<two.length() {
+    two[i] = film[i % film.length()]
+  }
+  let r = ok_or_panic(Reader::open_bytes(two, read_options()), "open")
+  let mut number = ok_or_panic(r.recording(), "recording")
+  let mut last_us = 0L
+  let mut silent = 0
+  while true {
+    let pts_us = match ok_or_panic(r.read_sound(PLENTY, true), "read_sound") {
+      Block(_, f) => f.pts_us
+      Silence(_, f) => {
+        silent += 1
+        f.pts_us
+      }
+      Over => break
+      _ => panic("all the bytes are here")
+    }
+    number = expect_recording(r, pts_us, last_us, number)
+    last_us = pts_us
+  }
+  expect(number == 1L && silent > 0, "sound up to recording \{number}, \{silent} times silence")
+  // The pictures come from the first one all the same.
+  number = 0L
+  last_us = 0L
+  let mut pictures = 0
+  while true {
+    match ok_or_panic(r.read_frame(), "read_frame") {
+      Some(Video(f)) => {
+        number = expect_recording(r, f.pts_us, last_us, number)
+        last_us = f.pts_us
+        pictures += 1
+      }
+      Some(Audio(_)) => panic("sound twice")
+      None => break
+    }
+  }
+  expect(number == 1L && pictures == 100, "\{pictures} pictures up to recording \{number}")
+  ok_or_panic(r.seek(1000000L), "seek")
+  expect(ok_or_panic(r.recording(), "recording") == 0L, "counted anew after a jump")
+  ok_or_panic(r.close(), "close")
+  expect_err(r.recording(), FfmpegError::BadHandle, "after close")
+}
+
 test "sound alone: a full queue, and refusals" {
   let film = film_with_sound("mpegts", 1)
   let bell = ok_or_panic(Bell::new(), "Bell::new")

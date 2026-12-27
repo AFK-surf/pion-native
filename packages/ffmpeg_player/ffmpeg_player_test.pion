@@ -161,6 +161,15 @@ fn wait_status(p : Player, want : PlaybackStatus, timeout_ms : Int) -> PlayerSta
   st
 }
 
+/// Whether the card would run dry with sound still to come.
+fn awaits_sound(p : Player, sink : FakeAudioOut, step_us : Int64) -> Bool {
+  guard sink.clock() is Ok(clk) else { return false }
+  (clk.written_frames - clk.position_frames) * 1000000L < step_us * clk.sample_rate.to_int64() &&
+  p.core.with_lock(fn(c) { c.has_audio && !(c.audio_eof && c.audio_end_frame >= 0L) })
+}
+
+/// Plays to the end. This clock goes far faster than that of a sound card, which would leave the player a few milliseconds for the
+/// next sound: too few on a busy machine. So it waits for that, though never as long as anyone would hear.
 fn advance_until_ended(
   p : Player,
   sink : FakeAudioOut,
@@ -171,12 +180,13 @@ fn advance_until_ended(
 ) -> Unit {
   let deadline = mono_us() + timeout_ms.to_int64() * 1000L
   let mut virtual_us = 0L
+  let mut moved_us = mono_us()
   while mono_us() < deadline {
     let st = p.state()
     if st.status == PlaybackStatus::Ended {
       return
     }
-    if st.status == PlaybackStatus::Playing {
+    if st.status == PlaybackStatus::Playing && (!awaits_sound(p, sink, step_us) || mono_us() - moved_us > 100000L) {
       if virtual_us + step_us > max_virtual_us {
         panic(
           "advance_until_ended(\{what}) exceeded virtual budget \{max_virtual_us}us (used \{virtual_us}us): status=\{status_name(st.status)}, pos_us=\{st.position_us}, buffered_us=\{st.buffered_us}",
@@ -184,6 +194,7 @@ fn advance_until_ended(
       }
       sink.advance_us(step_us)
       virtual_us = virtual_us + step_us
+      moved_us = mono_us()
     }
     unsafe { pion_ffmpeg_player_sleep_ms(2) }
     let _ = p.picture()
@@ -1552,14 +1563,12 @@ test "does not report Ended while audio remains buffered in sink" {
   let sink = FakeAudioOut::new(sample_rate = 48000, channels = 2, buffer_ms = 1500, latency_ms = 20, virtual_clock = true)
   let p = ok_pl(Player::open_bytes(data, PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }), "open audio-only")
   ok_pl(p.play(), "play audio-only")
-  // Wait for audio worker to decode and push all ~1s into sink and hit audio_eof.
+  // Wait for audio worker to decode and push all ~1s into sink and hit audio_eof. Nobody would play what came only later.
   let dl_wr = mono_us() + 5000000L
-  while mono_us() < dl_wr {
+  while mono_us() < dl_wr && !p.core.with_lock(fn(c) { c.audio_eof }) {
     unsafe { pion_ffmpeg_player_sleep_ms(5) }
-    if ok_str(sink.clock(), "clk").written_frames >= 44000L {
-      break
-    }
   }
+  assert_true(p.core.with_lock(fn(c) { c.audio_eof }))
   assert_true(ok_str(sink.clock(), "clk").written_frames >= 44000L)
   // Still ~1s buffered -> MUST NOT be Ended!
   assert_status(wait_status(p, PlaybackStatus::Playing, 5000), PlaybackStatus::Playing, "audio buffered in sink")
@@ -2394,7 +2403,7 @@ fn run_timed_audio_ranges(ranges_ms : Array[(Int, Int)], init_reset_us : Option[
       audio_q: [],
       audio_q_us: 0L,
       feed_full: false,
-      silence_from: None,
+      recordings: Recordings::new(),
       audio_eof: false,
       audio_end_frame: 0L, audio_last_pts_us: 0L,
       audio_written_any: false,
@@ -2557,7 +2566,7 @@ test "real playback audio-content alignment: continuous file, 3s hole, 2s late s
       audio_q: [],
       audio_q_us: 0L,
       feed_full: false,
-      silence_from: None,
+      recordings: Recordings::new(),
       audio_eof: false,
       audio_end_frame: 0L, audio_last_pts_us: 0L,
       audio_written_any: false,
@@ -2874,7 +2883,7 @@ test "audio sink stays paused while seek is in flight" {
     audio_q: [],
     audio_q_us: 0L,
     feed_full: false,
-    silence_from: None,
+    recordings: Recordings::new(),
     audio_eof: false,
     audio_end_frame: 0L, audio_last_pts_us: 0L,
     audio_written_any: false,
@@ -3070,7 +3079,7 @@ test "late video skip threshold rules, anti-freeze 250ms, and scoped Buffering" 
       audio_q: [],
       audio_q_us: 300000L,
       feed_full: false,
-      silence_from: None,
+      recordings: Recordings::new(),
       audio_eof: !has_a,
       audio_end_frame: 0L, audio_last_pts_us: 800000L,
       audio_written_any: has_a,

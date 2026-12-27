@@ -867,13 +867,15 @@ static int new_swr(SwrContext **swr, AVChannelLayout *out_layout, enum AVSampleF
 // Reader
 // ---------------------------------------------------------------------------------------------
 
-// Of sound that does not come (pion_ffmpeg_sound.h).
+// Of sound beside pictures (pion_ffmpeg_sound.h). All but `ends_us` and `lag_us` are places on the one line of the film.
 typedef struct quiet {
-    int64_t film_us;  // so much of the film went by with neither sound nor silence
-    int64_t since_us; // so much of it since sound last came, in time or late
-    int64_t jump_us;  // the film's clock was set on by this, 0 = it was not, ...
-    int64_t jump_at;  // ... behind so much of `film_us`
-    int64_t to_us;    // silence was given up to here; UNKNOWN = none since the last sound
+    int of;           // the recording of its last packet, one of `joined`
+    int hushed;       // silence was given since the last sound
+    int64_t ends_us;  // where that packet ends by its own clock; UNKNOWN = none came
+    int64_t lag_us;   // so far behind the pictures of its time the file had it
+    int64_t came_us;  // the film was here when sound last came, in time or late
+    int64_t heard_us; // up to here there was sound, or silence in its place
+    int64_t owed_us;  // silence up to here comes before anything else; 0 = none
 } quiet_t;
 
 typedef struct { // Rejected packets from the middle of a frame of sound, before the first whole one.
@@ -1073,6 +1075,8 @@ typedef struct decoder {
     AVCodecContext *ctx;
     int64_t next_us; // where the next frame starts if it does not say
     int64_t from_us; // frames that end by then were given before the demuxer had to go back; UNKNOWN = none
+    int came;        // a frame came since the last seek, ...
+    int past;        // ... and one of another recording, for which the time sought means nothing
     AVRational rate; // cached video frame rate for frames without a duration
     quiet_t quiet;
 
@@ -2703,6 +2707,7 @@ typedef struct hw_keep {
 } hw_keep_t;
 
 #define COPY_HELD_EACH 1024 // counted for each packet besides its data
+#define DECODES_MOST   2048 // more packets no decoder has at a time: one for each thread, of 1024, and those not shown yet
 
 typedef struct packets { // that wait
     AVPacket **at;
@@ -2728,6 +2733,19 @@ static int put_last(packets_t *q, AVPacket *pkt) {
     av_packet_move_ref(own, pkt);
     q->at[q->n++] = own;
     return 0;
+}
+
+// Takes the one at `*next` into `pkt`. 0 = none waits.
+static int take_first(packets_t *q, int *next, AVPacket *pkt) {
+    if (*next == q->n) {
+        return 0;
+    }
+    av_packet_move_ref(pkt, q->at[*next]);
+    av_packet_free(&q->at[(*next)++]);
+    if (*next == q->n) {
+        *next = q->n = 0;
+    }
+    return 1;
 }
 
 typedef struct input input_t; // pion_ffmpeg_input.h
@@ -2767,11 +2785,13 @@ typedef struct reader {
     uint64_t unread;      // a bit for each of the first 64 streams whose packets a copy passes over
     uint8_t head[256];    // the first bytes, as far as they were seen
     int n_head;
-    // What `go_to` saw behind the place it went to, or `find_key` found: `read_on` gives that first, so that nobody reads it twice.
+    // What `go_to` saw behind the place it went to, `find_key` found or `look_ahead` read: `read_on` gives that first, so that
+    // nobody reads it twice.
     packets_t seen;
     int seen_next;
     int seen_err;
     int32_t seen_lost;
+    int ahead;   // so many pictures among them `film_on` knows already
 #if !defined(__EMSCRIPTEN__)
     int no_wait; // 1 while `reader_next_sound(..., wait=0)` reads: `fix_vob_ac3` must not block on `feed`/`parts`
 #endif
@@ -2832,9 +2852,23 @@ typedef struct reader {
     packets_t aside;
     int aside_next;  // the first that is still there
     int ended;       // and behind them the input has no more
-    int64_t film_us; // so far the pictures have come, by the packets that were read; UNKNOWN = none since the last seek
-    int64_t jump_pos; // where in the file their clock was last set anew, of MPEG-TS and MPEG-PS
-    int64_t largest;  // bytes of the largest of their packets so far
+    int64_t largest; // bytes of the largest of their packets so far
+    int hushes;      // the caller asks for the sound alone, and so for silence where there is none
+    // The film on one line, whatever clock each of the recordings has that were joined into it: from the first picture since the
+    // last seek, which is place 0, by when the pictures are decoded.
+    struct {
+        int64_t at_us;   // the place of the first picture of a recording, ...
+        int64_t by_us;   // ... when that is shown by its own clock, ...
+        int64_t pos;     // ... where it lies in an MPEG-TS or MPEG-PS; -1 = in another file, ...
+        int64_t end_pos; // ... and the furthest picture of this recording so far
+    } joined[16];
+    int n_joined;
+    int64_t n_left;  // so many were there before these
+    int64_t film_us; // the last picture that was read, by its own clock, ...
+    int64_t gone_us; // ... its place, ...
+    int64_t last_us; // ... and how long it stays
+    int64_t recording; // of what was given last, counted from the last seek (`pion_ffmpeg_reader_recording`)
+    int32_t recordings[DECODES_MOST]; // of the packets that the decoder of the pictures has, by their numbers in `keep`
 
     int may_stay; // the caller of this call takes a surface too
     int in_steps; // and hears of each picture before `skip_us`
@@ -2998,10 +3032,13 @@ static void hw_keep_destroy(hw_keep_t *h) {
 }
 
 // pion_ffmpeg_sound.h
-static void film_on(reader_t *r, const AVPacket *pkt);
+static void film_on(reader_t *r, AVPacket *pkt);
+static int settle(reader_t *r, decoder_t *d, AVPacket *pkt, int wait);
 static int is_late(const reader_t *r, decoder_t *d, int64_t pts, int64_t dur);
 static int take_aside(reader_t *r, AVPacket *pkt);
 static void forget_aside(reader_t *r);
+static void pass_over(reader_t *r, int64_t to_us);
+static int64_t poll_sound(reader_t *r, decoder_t *d, uint8_t **out, int64_t *info);
 
 static void forget_seen(reader_t *r) {
     forget_aside(r);
@@ -3061,6 +3098,16 @@ static int read_next(reader_t *r, AVPacket *pkt) {
     int rc = av_read_frame(r->fmt, pkt);
     if (rc >= 0) {
         learn_ahead(r, pkt);
+    }
+    return rc;
+}
+
+// The demuxer's next one that is wanted.
+static int read_wanted(reader_t *r, AVPacket *pkt) {
+    int rc = read_next(r, pkt);
+    while (rc >= 0 && is_left_out(r, pkt)) {
+        av_packet_unref(pkt);
+        rc = read_next(r, pkt);
     }
     return rc;
 }
@@ -3135,7 +3182,7 @@ static int64_t vob_ac3_dur(const reader_t *r, const AVPacket *pkt) {
 #if !defined(__EMSCRIPTEN__)
 // Whether popping `r->seen.at[r->seen_next]` still needs `fix_vob_ac3` to read more from the demuxer.
 static int seen_needs_peek(const reader_t *r) {
-    if (r->seen_next >= r->seen.n || r->seen_err < 0) {
+    if (r->seen_next >= r->seen.n || r->seen_err < 0 || r->seen_lost != 0) {
         return 0;
     }
     const AVPacket *pkt = r->seen.at[r->seen_next];
@@ -3247,11 +3294,7 @@ static int read_on(reader_t *r, AVPacket *pkt) {
         r->seen_lost = 0;
         return rc;
     } else {
-        rc = read_next(r, pkt);
-        while (rc >= 0 && is_left_out(r, pkt)) {
-            av_packet_unref(pkt);
-            rc = read_next(r, pkt);
-        }
+        rc = read_wanted(r, pkt);
         if (rc < 0) {
             return rc;
         }
@@ -3606,8 +3649,9 @@ static int32_t new_decoder_with(reader_t *r, const AVStream *st, int device, AVB
     }
     c->pkt_timebase = st->time_base;
     c->thread_count = r->threads;
-    if (r->capture != NULL) {
-        c->thread_type = FF_THREAD_SLICE; // each other thread would keep a picture back
+    // Each other thread would keep a picture back, or a packet of sound, of which `settle` has to know when it is heard.
+    if (r->capture != NULL || (r->video.index >= 0 && st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO)) {
+        c->thread_type = FF_THREAD_SLICE;
     }
     c->max_pixels = PION_FFMPEG_MAX_PIXELS;
     r->uncut |= UNCUT;
@@ -3644,13 +3688,18 @@ static int hw_keep_send(AVCodecContext *c, AVPacket *pkt, int64_t n) {
     return avcodec_send_packet(c, pkt);
 }
 
-// The kept packet that the picture `f` came with; NULL = it is not kept.
-static kept_t *hw_keep_packet_of(const hw_keep_t *h, const AVFrame *f) {
+// The number of the packet that the picture `f` came with; below 1 = its decoder does not say.
+static int64_t packet_of(const AVFrame *f) {
 #if LIBAVCODEC_VERSION_MAJOR >= 60
-    int64_t n = (intptr_t)f->opaque;
+    return (intptr_t)f->opaque;
 #else
-    int64_t n = f->reordered_opaque;
+    return f->reordered_opaque;
 #endif
+}
+
+// That packet, if it is kept; NULL = it is not.
+static kept_t *hw_keep_packet_of(const hw_keep_t *h, const AVFrame *f) {
+    int64_t n = packet_of(f);
     return n > 0 && n >= h->first && n - h->first < h->n ? &h->at[n - h->first] : NULL;
 }
 
@@ -3975,12 +4024,11 @@ static int32_t reader_setup(reader_t *r, const int64_t *cfg) {
     r->video.index = -1;
     r->audio[0].index = -1;
     r->skip_us = PION_FFMPEG_UNKNOWN;
-    r->film_us = PION_FFMPEG_UNKNOWN;
     r->video.from_us = PION_FFMPEG_UNKNOWN;
     r->video.gave = 0;
     for (size_t i = 0; i < sizeof(r->audio) / sizeof(*r->audio); i++) {
         r->audio[i].from_us = PION_FFMPEG_UNKNOWN;
-        r->audio[i].quiet.to_us = PION_FFMPEG_UNKNOWN;
+        r->audio[i].quiet.ends_us = PION_FFMPEG_UNKNOWN;
         r->audio[i].gave = 0;
     }
     r->video_skip_us = PION_FFMPEG_UNKNOWN;
@@ -5498,7 +5546,7 @@ static int64_t give_video(reader_t *r, int64_t pts, int64_t dur, uint8_t **out, 
 }
 
 // Converts `f` (NULL: what the resampler still holds). 0 = nothing came out yet.
-static int64_t give_audio(const reader_t *r, decoder_t *d, const AVFrame *f, int64_t pts, uint8_t **out, int64_t *info) {
+static int64_t give_audio(reader_t *r, decoder_t *d, const AVFrame *f, int64_t pts, uint8_t **out, int64_t *info) {
     if (f != NULL) {
         AVChannelLayout in = {0};
         int rc = 0;
@@ -5576,6 +5624,7 @@ static int64_t give_audio(const reader_t *r, decoder_t *d, const AVFrame *f, int
     info[5] = d->out_rate;
     info[6] = d->out_channels;
     info[7] = n;
+    r->recording = r->n_left + d->quiet.of;
 #if !defined(__EMSCRIPTEN__)
     d->given += n;
 #endif
@@ -5638,6 +5687,15 @@ static int32_t capture_next(reader_t *r) {
 }
 #endif
 
+// Gives the picture in `r->frame`, which `fetch` has had unless it stays where it is.
+static int64_t give_picture(reader_t *r, int stay, int64_t pts, int64_t dur, uint8_t **out, int64_t *info) {
+    int64_t packet = packet_of(r->frame);
+    int64_t recording = r->recordings[(packet > 0 ? packet : r->keep.sent) % DECODES_MOST];
+    int64_t n = stay ? give_surface(r, pts, dur, out, info) : give_video(r, pts, dur, out, info);
+    r->recording = n > 0 ? recording : r->recording;
+    return n;
+}
+
 // The picture in `r->frame` lies before the place that was asked for, and the caller wants to hear of it. It is kept, so that he
 // can have it.
 static int64_t pass(reader_t *r, int64_t pts, int64_t dur, int64_t *info) {
@@ -5671,9 +5729,9 @@ static int64_t give_passed(reader_t *r, uint8_t **out, int64_t *info) {
     }
     info[8] = r->video.index;
     rc = stay ? 0 : fetch(r);
-    int64_t n = rc < 0 ? (leave_device(r) ? 0 : status_of(rc))
-                : stay ? give_surface(r, r->passed_pts, r->passed_dur, out, info)
-                       : give_video(r, r->passed_pts, r->passed_dur, out, info);
+    int64_t n = rc >= 0           ? give_picture(r, stay, r->passed_pts, r->passed_dur, out, info)
+                : leave_device(r) ? 0
+                                  : status_of(rc);
     av_frame_unref(r->frame);
     return n;
 }
@@ -5728,9 +5786,7 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
                 av_frame_move_ref(r->frame, r->last_skipped);
                 int stay = stays(r, r->frame);
                 int f_rc = stay ? 0 : fetch(r);
-                int64_t n = f_rc != 0 ? 0
-                            : stay    ? give_surface(r, r->last_skipped_pts, r->last_skipped_dur, out, info)
-                                      : give_video(r, r->last_skipped_pts, r->last_skipped_dur, out, info);
+                int64_t n = f_rc != 0 ? 0 : give_picture(r, stay, r->last_skipped_pts, r->last_skipped_dur, out, info);
                 av_frame_unref(r->frame);
                 if (n > 0) {
                     if (r->video_skipped > 0) {
@@ -5763,7 +5819,10 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
         int64_t n = 0;
         int64_t next_us = d->next_us;
         frame_times(r, d, &pts, &dur);
-        int skip_seek = (r->skip_us != PION_FFMPEG_UNKNOWN && pts < r->skip_us && pts + dur <= r->skip_us);
+        // Of sound beside pictures `settle` knows it.
+        d->past |= d->came && pts < next_us - 1000000 && (d == &r->video ? r->n_joined > 1 : r->video.index < 0);
+        d->came = 1;
+        int skip_seek = !d->past && r->skip_us != PION_FFMPEG_UNKNOWN && pts < r->skip_us && pts + dur <= r->skip_us;
         int is_step = skip_seek && r->in_steps && d == &r->video;
         if (d == &r->video && !is_step) {
             av_frame_free(&r->passed);
@@ -5819,8 +5878,7 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
             }
             n = rc < 0             ? status_of(rc)
                 : d != &r->video ? give_audio(r, d, r->frame, pts, out, info)
-                : stay             ? give_surface(r, pts, dur, out, info)
-                                   : give_video(r, pts, dur, out, info);
+                                   : give_picture(r, stay, pts, dur, out, info);
             if (n > 0) {
                 d->gave = 1;
             }
@@ -5880,9 +5938,6 @@ static int is_first(const reader_t *r, decoder_t *d, const AVPacket *pkt) {
 // Whoever reads by itself, as the browser's engine, has to come by here.
 static int send_sound(reader_t *r, decoder_t *d, AVPacket *pkt) {
     int rc = is_first(r, d, pkt) ? give_delay(pkt, d->first.delay) : 0;
-    if (d->quiet.to_us != PION_FFMPEG_UNKNOWN && pkt->pos >= 0 && pkt->pos < r->jump_pos) {
-        return 0; // MPEG-TS gives the last one before a silence only with the first behind it, which may go by another clock
-    }
     size_t size = 0;
     const uint8_t *skip = av_packet_get_side_data(pkt, AV_PKT_DATA_SKIP_SAMPLES, &size);
     if (skip != NULL && size >= 10 && AV_RL32(skip) != 0) {
@@ -5903,7 +5958,7 @@ static int send_sound(reader_t *r, decoder_t *d, AVPacket *pkt) {
         return rc;
     }
     shift_piece(pkt, &d->rest);
-    rc = send_piece(r, d->ctx, pkt, &d->rest, r->skip_us);
+    rc = send_piece(r, d->ctx, pkt, &d->rest, d->past ? PION_FFMPEG_UNKNOWN : r->skip_us);
     return rc > 0 ? 0 : rc;
 }
 
@@ -5915,7 +5970,7 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
         int64_t n = poll_decoder(r, &r->video, out, info);
         int over = r->video.index < 0 || r->video.done;
         for (int i = 0; i < r->n_audio && n == 0; i++) {
-            n = poll_decoder(r, &r->audio[i], out, info);
+            n = poll_sound(r, &r->audio[i], out, info);
             over = over && (r->audio[i].index < 0 || r->audio[i].done);
         }
         if (n != 0) {
@@ -6014,12 +6069,14 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
         }
         if (d == &r->video) {
             r->keep.sent++;
+            r->recordings[r->keep.sent % DECODES_MOST] = (int32_t)(intptr_t)r->pkt->opaque;
             r->vt_dirty = 1;
             r->unfit = r->unfit || (r->from_corner && begins_inside(r->fmt->streams[d->index]->codecpar, r->pkt));
             kept = r->fetched != NULL ? hw_keep_add(&r->keep, r->pkt, r->keep.sent) : 0;
             rc = kept == 0 && r->unfit && leave_device(r) ? 0 : hw_keep_send(r->video.ctx, r->pkt, r->keep.sent);
-        } else {
-            rc = d == NULL ? 0 : send_sound(r, d, r->pkt);
+        } else if (d != NULL) {
+            rc = settle(r, d, r->pkt, 1);
+            rc = rc < 0 ? rc : send_sound(r, d, r->pkt);
         }
         av_packet_unref(r->pkt);
         if (d == &r->video && FAILS_AT_PACKET(r)) {
@@ -6696,12 +6753,7 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us) {
         return PION_FFMPEG_E_BAD_ARG;
     }
     if (r->parts != NULL) { // these only go on
-        // Keep the packets already read. Only the part of a gap beyond the target may still need silence.
-        int64_t left = r->film_us > pos_us ? r->film_us - pos_us : 0;
-        for (int i = 0; i < r->n_audio; i++) {
-            quiet_t *q = &r->audio[i].quiet;
-            *q = (quiet_t){.film_us = FFMIN(q->film_us, left), .since_us = FFMIN(q->since_us, left), .to_us = PION_FFMPEG_UNKNOWN};
-        }
+        pass_over(r, pos_us); // and the packets already read are kept
         r->skip_us = pos_us;
         r->video_skip_us = PION_FFMPEG_UNKNOWN;
         int32_t lost = r->lost;
@@ -6717,7 +6769,7 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us) {
             undated_reset(&d->undated);
             swr_free(&d->swr); // drops the samples it holds
             d->done = 0;
-            d->gave = 0;
+            d->gave = d->came = d->past = 0;
             d->from_us = PION_FFMPEG_UNKNOWN;
             d->next_us = pos_us;
         }
@@ -7022,7 +7074,7 @@ int32_t pion_ffmpeg_reader_seek_keyframe(int64_t h, int64_t min_pts_us) {
             undated_reset(&d->undated);
             swr_free(&d->swr);
             d->done = 0;
-            d->gave = 0;
+            d->gave = d->came = d->past = 0;
             d->from_us = PION_FFMPEG_UNKNOWN;
             d->next_us = min_pts_us;
         }

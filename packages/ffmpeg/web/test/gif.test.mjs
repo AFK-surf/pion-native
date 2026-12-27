@@ -256,7 +256,7 @@ const CASES = [
   ]],
 ];
 for (const [how, what, edit, overlays = null] of CASES) {
-  test(`each picture of a GIF is the one shown at its time: ${how}`, async () => {
+  test(`a GIF shows the edit at the chosen frame rate: ${how}`, async () => {
     const r = await gif(what, edit, { overlays });
     const got = await pictures(r.path, r);
     assert.equal(got.length, Math.round((r.lengthUs * 12) / S));
@@ -304,10 +304,33 @@ for (const [how, what, edit, overlays = null] of CASES) {
   });
 }
 
+test('a single green picture at the cut survives at 20 fps but gives way to blue at 8 and 12 fps', async () => {
+  // Red ends at the cut. Green starts there and blue starts 1/30 s later. At 12 fps both starts round to frame 0.
+  const source = "color=blue:s=96x64:r=30:d=2,drawbox=c=red:t=fill:enable='lt(n,30)',drawbox=c=lime:t=fill:enable='eq(n,30)'";
+  await ffmpeg('-f', 'lavfi', '-i', source, '-c:v', 'mpeg4', '-q:v', '2', at('marker.mp4'));
+  const edit = { parts: [{ startUs: S, endUs: 1.4 * S }] };
+  const still = await page.run(async (edit) => {
+    const media = await load('marker.mp4', 'ffmpeg');
+    const bitmap = await media.frame(0, { edit });
+    const c = new OffscreenCanvas(1, 1).getContext('2d');
+    c.drawImage(bitmap, 0, 0, 1, 1);
+    bitmap.close();
+    await media.close();
+    return [...c.getImageData(0, 0, 1, 1).data];
+  }, edit);
+  const only = (rgb, channel) => [0, 1, 2].every((i) => i === channel ? rgb[i] > 200 : rgb[i] < 50);
+  assert.ok(only(still, 1), `green at the cut: ${still}`);
+  for (const [fps, channel] of [[8, 2], [12, 2], [20, 1]]) {
+    const r = await gif('marker.mp4', edit, { fps }, 'ffmpeg');
+    const [first] = await pictures(r.path, r);
+    assert.ok(only(first, channel), `${fps} fps: ${first.subarray(0, 3).join()}`);
+  }
+});
+
 for (const film of ['wide.mp4', 'noise.mp4', 'flat.mp4']) {
-  test(`a GIF of ${film} is as large and as good as the one the ffmpeg command makes`, async () => {
-    // Of the very pictures that are written into ours: each version of FFmpeg scales in its own way, and that alone changes the
-    // size of a file of a few flat colours by more than is asked here.
+  test(`a GIF of ${film} matches ffmpeg in size and quality given the same scaled pictures`, async () => {
+    // Compare the two encoders on the same YUV 4:2:0 pictures. This excludes scaling and chroma subsampling,
+    // which alone can change the size and quality of a GIF of flat colours.
     const r = await page.run(async (film) => {
       const own = faulty();
       const written = [];
@@ -334,9 +357,13 @@ for (const film of ['wide.mp4', 'noise.mp4', 'flat.mp4']) {
     // Without these flags the command takes a quicker way to RGB, in blocks of four pixels.
     const rgb = 'scale=in_color_matrix=bt709:flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp,format=bgra';
     await ffmpeg(...written, '-lavfi', `${rgb},${COLOURED}`, at('native.gif'));
+    // Pair by picture number. setpts alone truncates 1/12 s to 8 hundredths on the GIF clock,
+    // so psnr can compare a picture with its neighbour on the raw video's 1/12 s clock.
+    const byNumber = 'settb=1/12,setpts=N';
     const [native, ours] = await Promise.all(['native.gif', 'ours.gif'].map(async (name) => {
-      const { stderr } = await run('ffmpeg', ['-hide_banner', '-i', at(name), ...written, '-lavfi',
-        `[0:v]setpts=N/12/TB,format=rgb24[a];[1:v]${rgb},format=rgb24,setpts=N/12/TB[b];[a][b]psnr`, '-f', 'null', '-']);
+      const { stdout, stderr } = await run('ffmpeg', ['-hide_banner', '-i', at(name), ...written, '-lavfi',
+        `[0:v]${byNumber},format=rgb24[a];[1:v]${rgb},format=rgb24,${byNumber}[b];[a][b]psnr=stats_file=-`, '-f', 'null', '-']);
+      assert.equal(stdout.trim().split('\n').length, r.pictures.length, name);
       return { psnr: Number(/average:([\d.]+)/.exec(stderr)[1]), bytes: (await stat(at(name))).size };
     }));
     console.log(`# ${JSON.stringify({ native, ours })}`);

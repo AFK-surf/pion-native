@@ -1,7 +1,8 @@
 #!/bin/sh
 # Takes the C suite passes that a pull request already made, so that they are not made again: on main those of the pull
-# request that brought this commit, in a pull request those of its earlier runs. ci.yml runs it before
-# scripts/c-suite.sh. (Pull requests write no cache, and main could not read it; each run keeps its passes as an artifact.)
+# request that brought this commit, in a pull request those of its earlier runs, plus recently merged main pull requests
+# whose actions/cache save has not landed yet. ci.yml runs it before scripts/c-suite.sh. (Pull requests write no cache,
+# and main could not read it; each run keeps its passes as an artifact.)
 #
 #   C_SUITE_PASSED=<dir> sh scripts/c-passes.sh
 #
@@ -12,7 +13,7 @@
 # The artifact carries the number of its pull request, so a branch name used again reaches no other one's passes, and it
 # must come from a run of a branch of this repository, never of a fork.
 #
-# All of it gets 20 seconds. Whatever is missing, fails or is late, the suites run here.
+# All of it gets 20 seconds (C_PASSES_SECONDS). Whatever is missing, fails or is late, the suites run here.
 set -eu
 
 pass_name='^[a-z0-9_]+-[0-9a-f]{64}$'
@@ -25,11 +26,45 @@ if command -v cygpath >/dev/null 2>&1 && [ -x /usr/bin/tar ]; then
 fi
 into=$(mktemp -d "${TMPDIR:-/tmp}/pion-native-c-passes.XXXXXX")
 trap 'rm -rf "$into"' EXIT
-end=$(($(date +%s) + ${C_PASSES_SECONDS:-20}))
+
+is_pos_int() {
+  case "$1" in
+    ''|0*|*[!0-9]*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+is_nonneg_int() {
+  case "$1" in
+    ''|*[!0-9]*) return 1 ;;
+    0) return 0 ;;
+    0*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+budget_seconds=${C_PASSES_SECONDS:-20}
+is_nonneg_int "$budget_seconds" || budget_seconds=20
+end=$(($(date +%s) + budget_seconds))
+
+recent_seconds=${C_PASSES_RECENT_SECONDS:-600}
+is_nonneg_int "$recent_seconds" || recent_seconds=0
+recent_limit=${C_PASSES_RECENT_LIMIT:-3}
+is_nonneg_int "$recent_limit" || recent_limit=0
+now=${C_PASSES_NOW:-}
+if [ -n "$now" ]; then
+  is_pos_int "$now" || now=$(date +%s)
+else
+  now=$(date +%s)
+fi
+
+budget_left() {
+  echo $((end - $(date +%s)))
+}
 
 # gh, killed when the time is up. Its parent keeps the time, since Go programs ignore SIGALRM. macOS has no `timeout`.
 ask() {
-  left=$((end - $(date +%s)))
+  left=$(budget_left)
   [ "$left" -gt 0 ] || return 1
   if command -v timeout >/dev/null 2>&1; then
     timeout -k 2 "$left" gh "$@"
@@ -46,43 +81,148 @@ ask() {
   fi
 }
 
-none() {
-  echo "C passes: none taken ($1)"
-  exit 0
+total_taken=0
+seen_prs=" "
+budget_hit=0
+
+take_pr_passes() {
+  target_pr=$1
+  is_pos_int "$target_pr" || return 0
+  case "$seen_prs" in
+    *" $target_pr "*) return 0 ;;
+  esac
+  if [ "$(budget_left)" -le 0 ]; then
+    budget_hit=1
+    return 0
+  fi
+  seen_prs="$seen_prs$target_pr "
+
+  # Pick the newest by timestamp (GitHub sorts the artifacts list by descending ID, which is not monotonic with time).
+  # A run keeps what it took itself too, so the newest has them all.
+  name="c-suite-passed-pr$target_pr-$RUNNER_OS"
+  run=$(ask api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts" -f name="$name" -f per_page=30 --jq \
+    '[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id)] | sort_by(.updated_at // .created_at) | last | .workflow_run.id // empty') || {
+    if [ "$(budget_left)" -le 0 ]; then budget_hit=1; fi
+    return 0
+  }
+  run=$(printf '%s' "$run" | tr -d '\r')
+  is_pos_int "$run" || return 0
+  if [ "$(budget_left)" -le 0 ]; then
+    budget_hit=1
+    return 0
+  fi
+
+  pr_into="$into/pr-$target_pr"
+  mkdir -p "$pr_into" || return 0
+  dl_into=$pr_into
+  if command -v cygpath >/dev/null 2>&1; then
+    dl_into=$(cygpath -w "$pr_into")
+  fi
+  ask run download "$run" --repo "$GITHUB_REPOSITORY" --name "$name" --dir "$dl_into" || {
+    if [ "$(budget_left)" -le 0 ]; then budget_hit=1; fi
+    return 0
+  }
+  [ -f "$pr_into/passed.tar" ] || return 0
+  mkdir "$pr_into/passed" || return 0
+  "$TAR" -xf "$pr_into/passed.tar" -C "$pr_into/passed" || return 0
+
+  mkdir -p "$C_SUITE_PASSED"
+  taken=0
+  for file in "$pr_into/passed"/*; do
+    key=${file##*/}
+    case "$key" in
+      ''|*[!a-z0-9_-]*) continue ;;
+    esac
+    if [ -f "$file" ] && [ ! -L "$file" ] && [ ! -e "$C_SUITE_PASSED/$key" ] && printf '%s\n' "$key" | LC_ALL=C grep -qE "$pass_name"; then
+      cp "$file" "$C_SUITE_PASSED/$key"
+      taken=$((taken + 1))
+    fi
+  done
+  total_taken=$((total_taken + taken))
+  if [ "$taken" -gt 0 ]; then
+    echo "C passes: took $taken from run $run of pull request #$target_pr"
+  fi
+  return 0
 }
 
-case "$GITHUB_EVENT_NAME" in
+# Step 1: primary PR (matching existing push/pull_request rules).
+pr=""
+want_recent=0
+case "${GITHUB_EVENT_NAME:-}" in
   push)
-    pr=$(ask api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq \
-      '[.[] | select(.merge_commit_sha == env.GITHUB_SHA and .merged_at != null and .base.ref == "main" and .head.repo.full_name == env.GITHUB_REPOSITORY)][0].number // empty') ||
-      none "GitHub did not say which pull request brought this commit" ;;
-  pull_request) pr=${GITHUB_REF#refs/pull/}; pr=${pr%/merge} ;;
-  *) pr="" ;;
+    if [ "${GITHUB_REF:-}" = "refs/heads/main" ]; then
+      want_recent=1
+      if [ "$(budget_left)" -gt 0 ]; then
+        pr=$(ask api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq \
+          '[.[] | select(.merge_commit_sha == env.GITHUB_SHA and .merged_at != null and .base.ref == "main" and ((.head.repo.full_name // "") == env.GITHUB_REPOSITORY))][0].number // empty') || {
+          pr=""
+          if [ "$(budget_left)" -le 0 ]; then budget_hit=1; fi
+        }
+        pr=$(printf '%s' "$pr" | tr -d '\r')
+      else
+        budget_hit=1
+      fi
+    fi
+    ;;
+  pull_request)
+    want_recent=1
+    pr=${GITHUB_REF#refs/pull/}
+    pr=${pr%/merge}
+    ;;
+  *)
+    pr=""
+    ;;
 esac
-[ -n "$pr" ] || none "no pull request of this repository"
-
-# Pick the newest by timestamp (GitHub sorts the artifacts list by descending ID, which is not monotonic with time).
-# A run keeps what it took itself too, so the newest has them all.
-name="c-suite-passed-pr$pr-$RUNNER_OS"
-run=$(ask api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts" -f name="$name" -f per_page=30 --jq \
-  '[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id)] | sort_by(.updated_at // .created_at) | last | .workflow_run.id // empty') ||
-  none "GitHub did not list the artifacts"
-[ -n "$run" ] || none "pull request #$pr kept none"
-dl_into=$into
-if command -v cygpath >/dev/null 2>&1; then
-  dl_into=$(cygpath -w "$into")
+if [ -n "$pr" ] && ! is_pos_int "$pr"; then
+  pr=""
 fi
-ask run download "$run" --repo "$GITHUB_REPOSITORY" --name "$name" --dir "$dl_into" || none "run $run: no download"
-mkdir "$into/passed"
-"$TAR" -xf "$into/passed.tar" -C "$into/passed" || none "run $run: not a tar"
+if [ -n "$pr" ]; then
+  take_pr_passes "$pr"
+fi
 
-mkdir -p "$C_SUITE_PASSED"
-taken=0
-for file in "$into/passed"/*; do
-  key=${file##*/}
-  if [ -f "$file" ] && [ ! -L "$file" ] && [ ! -e "$C_SUITE_PASSED/$key" ] && echo "$key" | grep -qE "$pass_name"; then
-    cp "$file" "$C_SUITE_PASSED/$key"
-    taken=$((taken + 1))
+# Step 2: supplement with recently merged same-repo PRs to main whose actions/cache save may not have landed yet.
+if [ "$want_recent" = 1 ] && [ "$recent_seconds" -gt 0 ] && [ "$recent_limit" -gt 0 ]; then
+  if [ "$(budget_left)" -le 0 ]; then
+    budget_hit=1
+  else
+    if [ "$recent_seconds" -ge "$now" ]; then
+      cutoff=0
+    else
+      cutoff=$((now - recent_seconds))
+    fi
+    recent_prs=$(
+      C_PASSES_CUTOFF=$cutoff
+      C_PASSES_PRIMARY_PR=$pr
+      C_PASSES_RECENT_LIMIT=$recent_limit
+      export C_PASSES_CUTOFF C_PASSES_PRIMARY_PR C_PASSES_RECENT_LIMIT
+      ask api --method GET "repos/$GITHUB_REPOSITORY/pulls" \
+        -f state=closed -f base=main -f sort=updated -f direction=desc -f per_page=15 --jq \
+        '[.[] | select(.merged_at != null and .base.ref == "main" and ((.head.repo.full_name // "") == env.GITHUB_REPOSITORY) and ((.merged_at | fromdateiso8601) >= (env.C_PASSES_CUTOFF | tonumber)) and ((.number | tostring) != env.C_PASSES_PRIMARY_PR))] | sort_by(.merged_at) | reverse | .[:(env.C_PASSES_RECENT_LIMIT | tonumber)] | .[].number'
+    ) || {
+      recent_prs=""
+      if [ "$(budget_left)" -le 0 ]; then budget_hit=1; fi
+    }
+    recent_prs=$(printf '%s\n' "$recent_prs" | tr -d '\r')
+    while IFS= read -r recent_pr; do
+      [ -n "$recent_pr" ] || continue
+      if [ "$(budget_left)" -le 0 ]; then
+        budget_hit=1
+        break
+      fi
+      is_pos_int "$recent_pr" || continue
+      take_pr_passes "$recent_pr"
+    done <<EOF
+$recent_prs
+EOF
   fi
-done
-echo "C passes: took $taken from run $run of pull request #$pr"
+fi
+
+if [ "$total_taken" -eq 0 ]; then
+  if [ "$budget_hit" = 1 ]; then
+    echo "C passes: none taken (time budget exhausted)"
+  elif [ "$want_recent" = 0 ]; then
+    echo "C passes: none taken (no pull request of this repository)"
+  else
+    echo "C passes: none taken (no matching artifacts or new records)"
+  fi
+fi

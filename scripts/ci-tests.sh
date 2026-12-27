@@ -547,6 +547,7 @@ start docs "$PIONC" run packages/aio/e2e/docs # aio, audio_out, whisper and the 
 start release_tags check_release_tags
 start changes check_changes
 start main_reuse python3 -B scripts/test_main_reuse.py
+start c_passes python3 -B scripts/test_c_passes.py
 start web run_web
 start test test_rest
 start aio run_aio

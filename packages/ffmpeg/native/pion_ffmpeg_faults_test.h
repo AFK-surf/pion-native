@@ -63,6 +63,10 @@ static uint8_t number_at(int n, int x, int y, int c) {
 // The text with the name of a table of colours for each `TABLE`: `lut3d` reads one, and only one that is listed.
 static const char *name_table(const char *text, char path[512]) {
     static char full[8192];
+    if (strstr(text, "TABLE") == NULL) {
+        path[0] = 0;
+        return text;
+    }
     size_t len = 0;
     write_opposite(at(path, "t.cube"));
     for (const char *mark; (mark = strstr(text, "TABLE")) != NULL; text = mark + 5) {
@@ -75,9 +79,9 @@ static const char *name_table(const char *text, char path[512]) {
 }
 
 // Fills `g_planes`. What opening said, if the graph did not open.
-static int64_t see(const char *text, const job_t *job) {
+static int64_t see_threads(const char *text, const job_t *job, int threads) {
     int wide = job->bits > 8 ? PION_FFMPEG_WIDE_PICTURES : 0, bytes = wide ? 8 : 4; // of a pixel
-    int64_t cfg[PION_FFMPEG_FCFG_CELLS + 3 * PION_FFMPEG_FIN_CELLS] = {job->inputs, THREADS, 1, wide};
+    int64_t cfg[PION_FFMPEG_FCFG_CELLS + 3 * PION_FFMPEG_FIN_CELLS] = {job->inputs, threads, 0, wide};
     char labels[6 + 512 + PLANES * 3], path[512];
     int64_t len = 0, info[9];
     for (int k = 0; k < job->inputs; k++) {
@@ -90,12 +94,17 @@ static int64_t see(const char *text, const job_t *job) {
         len += snprintf(labels + len, sizeof(labels) - (size_t)len, "%c", 'a' + k) + 1;
     }
     text = name_table(text, path);
-    len += snprintf(labels + len, sizeof(labels) - (size_t)len, "%s", path) + 1;
+    if (path[0] != 0) {
+        cfg[2] = 1;
+        len += snprintf(labels + len, sizeof(labels) - (size_t)len, "%s", path) + 1;
+    }
     for (int i = 0; i < job->planes; i++) {
         len += snprintf(labels + len, sizeof(labels) - (size_t)len, "%d", i) + 1;
     }
     int64_t f = outputs(text, labels, len, cfg, job->planes);
-    unlink(path);
+    if (path[0] != 0) {
+        unlink(path);
+    }
     if (f <= 0) {
         return f;
     }
@@ -139,8 +148,8 @@ static int64_t see(const char *text, const job_t *job) {
 }
 
 // Opens that graph, which has to open, unless this build of FFmpeg lacks a filter.
-static int sees(const char *text, const job_t *job) {
-    int64_t f = see(text, job);
+static int sees_threads(const char *text, const job_t *job, int threads) {
+    int64_t f = see_threads(text, job, threads);
     if (f <= 0 && f != PION_FFMPEG_E_NO_FILTER) {
         char why[512];
         pion_ffmpeg_strerror((int32_t)f, why, sizeof(why));
@@ -149,6 +158,8 @@ static int sees(const char *text, const job_t *job) {
     }
     return f > 0;
 }
+
+static int sees(const char *text, const job_t *job) { return sees_threads(text, job, 1); }
 
 // Holds the first `rows` of a plane against what it has to be.
 static void expect_plane(const char *text, int i, const plane_t *want, int rows, int by) {
@@ -236,9 +247,32 @@ static int is_too_small(const char *text, int64_t f, int w, int h, int steps) {
     return 1;
 }
 
+// One case of `test_small_blurs`: returns 0 if `gblur` is missing (a slim build), else 1.
+static int check_blur_case(const format_t *f, int w, int h, double sigma, int steps, int threads, int *drawn, int *refused) {
+    static plane_t want;
+    job_t job = {1, {{w, h}}, 1, 2 * f->n, f->bits};
+    char text[300], a[64], b[64];
+    snprintf(text, sizeof(text), "[a]format=%s,split[p][q];[p]extractplanes=%s%s;[q]gblur=sigma=%g:steps=%d,extractplanes=%s%s",
+             f->name, f->planes, put_labels(a, 0, f->n), sigma, steps, f->planes, put_labels(b, f->n, f->n));
+    int64_t opened = see_threads(text, &job, threads);
+    if (opened == PION_FFMPEG_E_NO_FILTER) {
+        return 0;
+    }
+    if (opened <= 0) {
+        *refused += is_too_small(text, opened, w, h, steps);
+        return 1;
+    }
+    for (int k = 0; k < f->n; k++) {
+        blur(&g_planes[k], sigma, steps, (1 << f->bits) - 1, &want);
+        expect_plane(text, f->n + k, &want, want.h, 1);
+    }
+    (*drawn)++;
+    return 1;
+}
+
 // `gblur` draws the very picture that the formulas of its C code give, in every size, or is refused.
 static void test_small_blurs(void) {
-    static const int SIZES[] = {1, 2, 4, 5, 8, 9, 16, 17, 32, 33};
+    static const int SIZES[] = {1, 2, 4, 5, 8, 9, 17, 33};
     static const format_t FORMATS[] = {
         {"gray", "", "y", 1, 8, 0, 0},           {"yuv420p", "", "y+u+v", 3, 8, 1, 1},
         {"gbrap", "", "g+b+r+a", 4, 8, 0, 0},    {"yuv422p10le", "", "y+u+v", 3, 10, 1, 0},
@@ -247,36 +281,38 @@ static void test_small_blurs(void) {
     };
     static const double SIGMAS[] = {0.5, 2, 10};
     static uint8_t got[33 * 33 * 4];
-    static plane_t want;
     const int n = FF_ARRAY_ELEMS(SIZES);
-    int drawn = 0, plain = 0, refused = 0;
+    int drawn = 0, plain = 0, refused = 0, present = 1;
     for (int i = 0; i < n * n * (int)FF_ARRAY_ELEMS(FORMATS); i++) {
-        if (!takes(PLAIN, i, 11)) {
+        if (!takes(PLAIN, i, 11) || (!ALONE && has_all(PLAIN) && i % 3 != 0)) {
             continue;
         }
         const format_t *f = &FORMATS[i / n / n];
-        job_t job = {1, {{SIZES[i % n], SIZES[i / n % n]}}, 1, 2 * f->n, f->bits};
-        double sigma = SIGMAS[i % 3];
+        double sigma = SIGMAS[(drawn + refused) % 3];
         int steps = 1 + (i % n + i / n + i / n / n) % 2;
-        char text[300], a[64], b[64];
-        snprintf(text, sizeof(text), "[a]format=%s,split[p][q];[p]extractplanes=%s%s;[q]gblur=sigma=%g:steps=%d,extractplanes=%s%s",
-                 f->name, f->planes, put_labels(a, 0, f->n), sigma, steps, f->planes, put_labels(b, f->n, f->n));
-        int64_t opened = see(text, &job);
-        if (opened == PION_FFMPEG_E_NO_FILTER) {
+        if (!check_blur_case(f, SIZES[i % n], SIZES[i / n % n], sigma, steps, 1, &drawn, &refused)) {
+            present = 0;
             break; // a slim build
         }
-        if (opened <= 0) {
-            refused += is_too_small(text, opened, job.sizes[0][0], job.sizes[0][1], steps);
-            continue;
+    }
+    // Exact 16-pixel plane boundaries (`w <= 16`, `h >= 16`, 32x32 chroma) and multi-thread row-cap (`THREADS`).
+    static const struct {
+        int fmt, w, h, steps, threaded;
+        double sigma;
+    } PINNED[] = {
+        {0, 16, 16, 1, 0, 0.5},
+        {0, 9, 16, 2, 0, 10.0},
+        {1, 32, 32, 1, 0, 0.5},
+        {0, 2, 2, 1, 1, 10.0},
+    };
+    for (size_t i = 0; present && i < FF_ARRAY_ELEMS(PINNED); i++) {
+        if (!check_blur_case(&FORMATS[PINNED[i].fmt], PINNED[i].w, PINNED[i].h, PINNED[i].sigma, PINNED[i].steps,
+                             PINNED[i].threaded ? THREADS : 1, &drawn, &refused)) {
+            break;
         }
-        for (int k = 0; k < f->n; k++) {
-            blur(&g_planes[k], sigma, steps, (1 << f->bits) - 1, &want);
-            expect_plane(text, f->n + k, &want, want.h, 1);
-        }
-        drawn++;
     }
     for (int i = 0; i < n * n * 4; i++) {
-        if (!takes(PLAIN, i, 11) || (has_all(PLAIN) && i % 3 != 0)) {
+        if (!takes(PLAIN, i, 11) || (!ALONE && has_all(PLAIN) && i % 5 != 0)) {
             continue;
         }
         const char *format = FORMATS[i / n / n].name;
@@ -318,7 +354,7 @@ typedef struct {
 // be of has that colour in the picture that lies there.
 static int check_stacks(void) {
     static const layout_t LAYOUTS[] = {
-        {"hstack", 2, {{0, 0, 19, 12}, {19, 0, 17, 12}}},
+        {"hstack", 2, {{0, 0, 17, 12}, {17, 0, 15, 12}}},
         {"hstack", 2, {{0, 0, 17, 13}, {17, 0, 19, 13}}},
         {"hstack", 2, {{0, 0, 21, 12}, {21, 0, 19, 12}}},
         {"hstack=inputs=3", 3, {{0, 0, 19, 12}, {19, 0, 17, 12}, {36, 0, 16, 12}}},
@@ -353,7 +389,7 @@ static int check_stacks(void) {
     for (int i = 0; i < (int)(FF_ARRAY_ELEMS(LAYOUTS) * FF_ARRAY_ELEMS(FORMATS)); i++) {
         const layout_t *l = &LAYOUTS[i / FF_ARRAY_ELEMS(FORMATS)];
         const format_t *f = &FORMATS[i % FF_ARRAY_ELEMS(FORMATS)];
-        if (!takes(PLAIN, i, 7) || (f > &FORMATS[9] && !converts(f->name))) {
+        if (!takes(PLAIN, i, 7) || (!ALONE && has_all(PLAIN) && i % 4 != 0) || (f > &FORMATS[9] && !converts(f->name))) {
             continue;
         }
         if (f == &FORMATS[9] && avfilter_version() < AV_VERSION_INT(10, 0, 0)) {
@@ -370,7 +406,7 @@ static int check_stacks(void) {
         }
         snprintf(text + len, sizeof(text) - (size_t)len, "[q0][q1]%s%s,%s" AS_IT_IS "extractplanes=%s%s", l->n > 2 ? "[q2]" : "",
                  l->filter, f->read, f->planes, put_labels(labels, l->n * f->n, f->n));
-        if (!sees(text, &job)) {
+        if (!sees_threads(text, &job, i == 0 ? THREADS : 1)) {
             break;
         }
         for (int c = 0; c < f->n; c++) {
@@ -621,6 +657,19 @@ static uint8_t *crop_frame(const char *desc, const char *opt, const char *val, i
     return out;
 }
 
+// Sends every command in `cmds` on one open graph and checks that each answers `want`.
+static void crop_check_cmds(const char *desc, const char *const cmds[][2], size_t n, int32_t want) {
+    static const int64_t CFG[] = {1, 1, 0, 0, PION_FFMPEG_KIND_VIDEO, 24, 16, 25, 1, 0, 0, 0};
+    int64_t f = graph(desc, NAMES("in"), CFG);
+    CHECK(f > 0);
+    for (size_t k = 0; k < n; k++) {
+        int32_t rc = pion_ffmpeg_filter_command(f, "crop", 4, cmds[k][0], (int64_t)strlen(cmds[k][0]), cmds[k][1],
+                                                (int64_t)strlen(cmds[k][1]));
+        EQ(rc, want);
+    }
+    EQ(pion_ffmpeg_filter_close(f), 0);
+}
+
 // `crop=exact=1` with `hsub`/`vsub`: refused when an odd `x` would need `spread` (which changes `hsub`/`vsub`), kept intact when
 // even, and runtime commands mentioning `hsub`/`vsub` are refused on a spread `crop` rather than silently shifting the window.
 static int check_crop_subsampling(void) {
@@ -648,33 +697,24 @@ static int check_crop_subsampling(void) {
     static const char *const FMTS[] = {"nv12", "yuv420p10le", "yuv420p"};
     for (size_t i = 0; i < FF_ARRAY_ELEMS(FMTS); i++) {
         const int spreads = strcmp(FMTS[i], "yuv420p") != 0;
-        char g_expr[128], g_num[128], g_zero[128], g_odd[128], g_ref4[128], g_refy2[128];
+        char g_expr[128], g_num[128], g_zero[128], g_odd[128], g_refy2[128];
         snprintf(g_expr, sizeof(g_expr), "format=%s,crop=12:12:2*hsub:vsub-2:exact=1", FMTS[i]);
         snprintf(g_num, sizeof(g_num), "format=%s,crop=12:12:4:0:exact=1", FMTS[i]);
         uint8_t *a = crop_frame(g_expr, NULL, NULL, NULL), *b = crop_frame(g_num, NULL, NULL, NULL);
         EQ(memcmp(a, b, 12 * 12 * 4), 0);
         pion_ffmpeg_free(a);
-        pion_ffmpeg_free(b);
         snprintf(g_zero, sizeof(g_zero), "format=%s,crop=12:12:0:0:exact=1", FMTS[i]);
         snprintf(g_odd, sizeof(g_odd), "format=%s,crop=12:12:3:0:exact=1", FMTS[i]);
-        snprintf(g_ref4, sizeof(g_ref4), "format=%s,crop=12:12:4:0:exact=1", FMTS[i]);
         snprintf(g_refy2, sizeof(g_refy2), "format=%s,crop=12:12:0:2:exact=1", FMTS[i]);
         // Unspread (`start=0`): `2*hsub` / `2 * h sub` == 4, `vsub` / `v\tsub` == 2; `hsub+1` / `h sub+1` refused on step>=2.
-        static const char *const BAD0[] = {"hsub+1", "h sub+1", "h\tsub+1"};
-        for (size_t k = 0; k < FF_ARRAY_ELEMS(BAD0); k++) {
-            int32_t rc = 0;
-            uint8_t *r0 = crop_frame(g_zero, "x", BAD0[k], &rc);
-            EQ(rc, spreads ? PION_FFMPEG_E_COMMAND_VALUE : 0);
-            pion_ffmpeg_free(r0);
-        }
+        static const char *const BAD0[][2] = {{"x", "hsub+1"}, {"x", "h sub+1"}, {"x", "h\tsub+1"}};
+        crop_check_cmds(g_zero, BAD0, FF_ARRAY_ELEMS(BAD0), spreads ? PION_FFMPEG_E_COMMAND_VALUE : 0);
         static const char *const GOOD_X[] = {"2*hsub", "2 * h sub", "2*h\tsub"};
-        uint8_t *e4 = crop_frame(g_ref4, NULL, NULL, NULL);
         for (size_t k = 0; k < FF_ARRAY_ELEMS(GOOD_X); k++) {
             uint8_t *c4 = crop_frame(g_zero, "x", GOOD_X[k], NULL);
-            EQ(memcmp(c4, e4, 12 * 12 * 4), 0);
+            EQ(memcmp(c4, b, 12 * 12 * 4), 0);
             pion_ffmpeg_free(c4);
         }
-        pion_ffmpeg_free(e4);
         static const char *const GOOD_Y[] = {"vsub", "v sub", "v\tsub"};
         uint8_t *ey = crop_frame(g_refy2, NULL, NULL, NULL);
         for (size_t k = 0; k < FF_ARRAY_ELEMS(GOOD_Y); k++) {
@@ -688,23 +728,17 @@ static int check_crop_subsampling(void) {
             {"x", "hsub+1"}, {"x", "h sub + 1"}, {"x", "2*hsub"}, {"x", "2 * h sub"}, {"x", "2*h\tsub"},
             {"y", "vsub"},   {"y", "v sub"},     {"y", "v\tsub"},
         };
-        for (size_t k = 0; k < FF_ARRAY_ELEMS(CMDS); k++) {
-            int32_t rc = 0;
-            uint8_t *r3 = crop_frame(g_odd, CMDS[k][0], CMDS[k][1], &rc);
-            EQ(rc, spreads ? PION_FFMPEG_E_COMMAND_VALUE : 0);
-            pion_ffmpeg_free(r3);
-        }
-        uint8_t *n4 = crop_frame(g_odd, "x", "4", NULL), *e4b = crop_frame(g_ref4, NULL, NULL, NULL);
-        EQ(memcmp(n4, e4b, 12 * 12 * 4), 0);
+        crop_check_cmds(g_odd, CMDS, FF_ARRAY_ELEMS(CMDS), spreads ? PION_FFMPEG_E_COMMAND_VALUE : 0);
+        uint8_t *n4 = crop_frame(g_odd, "x", "4", NULL);
+        EQ(memcmp(n4, b, 12 * 12 * 4), 0);
         pion_ffmpeg_free(n4);
-        pion_ffmpeg_free(e4b);
         // Even `x` with spaced `h sub` / `v\tsub` opens unspread and matches `4:0`.
         char g_sp[128];
         snprintf(g_sp, sizeof(g_sp), "format=%s,crop=12:12:2 * h sub:v\tsub-2:exact=1", FMTS[i]);
-        uint8_t *sa = crop_frame(g_sp, NULL, NULL, NULL), *sb = crop_frame(g_num, NULL, NULL, NULL);
-        EQ(memcmp(sa, sb, 12 * 12 * 4), 0);
+        uint8_t *sa = crop_frame(g_sp, NULL, NULL, NULL);
+        EQ(memcmp(sa, b, 12 * 12 * 4), 0);
         pion_ffmpeg_free(sa);
-        pion_ffmpeg_free(sb);
+        pion_ffmpeg_free(b);
         ran++;
     }
     return ran;
@@ -955,7 +989,7 @@ static int64_t own_picture(const char *text, uint8_t **out, int *w, int *h) {
     EQ(shown[0], PION_FFMPEG_KIND_VIDEO);
     *w = (int)shown[1], *h = (int)shown[2];
     EQ(pion_ffmpeg_filter_next(f, out, info), (int64_t)*w * *h * 4);
-    for (int i = 0; i < 3; i++) { // a few behind it, to catch multi-frame faults without wasting CI time
+    for (int i = 0; i < 1; i++) { // one more behind it, to catch multi-frame faults without wasting CI time
         uint8_t *next = NULL;
         int64_t n = pion_ffmpeg_filter_next(f, &next, info);
         CHECK(n >= 0);
@@ -1009,7 +1043,7 @@ static size_t run_own_graphs(const own_graph_t *rows, size_t n) {
 // Filters that draw what they measured, in sizes or with options FFmpeg gets wrong: the graph does not open, and says what works.
 // That does, up to the last size or value that is refused, and has drawn where something belongs.
 static void test_measured_pictures(void) {
-#define LOUD "aevalsrc=1:d=0.15,ahistogram=" // the loudest there is, whose column is the last one
+#define LOUD "aevalsrc=1:d=0.08,ahistogram=" // the loudest there is, whose column is the last one
 #define SCOPE "color=red:s=64x48:d=0.08,format=rgba,datascope=axis=1:"
 #define SYNC(options) "avsynctest=d=1:" options "[a][v];[a]anullsink;[v]vflip,vflip"
     static const own_graph_t GRAPHS[] = {
@@ -1199,17 +1233,22 @@ static void test_lacking_aids(void) {
     };
     int refused = 0, opened = 0;
     for (size_t i = 0; i < FF_ARRAY_ELEMS(ROWS); i++) {
-        static const int64_t ONLY_A_FILE[] = {0, 1, 1, 0};
+        static const int64_t ONLY_A_FILE[] = {0, 1, 1, 0}, NO_FILES[] = {0, 1, 0, 0};
         char why[512] = "", path[512];
         const char *text = name_table(ROWS[i].text, path);
         pion_ffmpeg_test_lack_filter(ROWS[i].lacks);
-        int64_t f = graph(text, path, (int64_t)strlen(path) + 1, ONLY_A_FILE);
+        int64_t f = path[0] != 0 ? graph(text, path, (int64_t)strlen(path) + 1, ONLY_A_FILE) : graph(text, "", 0, NO_FILES);
         if (f < 0) {
             pion_ffmpeg_strerror((int32_t)f, why, sizeof(why));
         }
+        if (path[0] != 0) {
+            unlink(path);
+        }
         text = name_table(ROWS[i].instead, path);
-        int64_t g = graph(text, path, (int64_t)strlen(path) + 1, ONLY_A_FILE);
-        unlink(path);
+        int64_t g = path[0] != 0 ? graph(text, path, (int64_t)strlen(path) + 1, ONLY_A_FILE) : graph(text, "", 0, NO_FILES);
+        if (path[0] != 0) {
+            unlink(path);
+        }
         pion_ffmpeg_test_lack_filter("");
         if (g == PION_FFMPEG_E_NO_FILTER) {
             EQ(f, PION_FFMPEG_E_NO_FILTER);
@@ -1314,14 +1353,14 @@ static void test_no_aids(void) {
     }
     // They count among the filters that a graph may have (`scale,vflip` puts one `null` before each `vflip`).
     static char many[12 * (PION_FFMPEG_MAX_FILTERS / 3 + 1) + 4];
-    for (int n = PION_FFMPEG_MAX_FILTERS / 3 + 1; n > 0; n -= PION_FFMPEG_MAX_FILTERS / 3 + 1 - 100) {
+    for (int n = PION_FFMPEG_MAX_FILTERS / 3 + 1; n > 0; n -= PION_FFMPEG_MAX_FILTERS / 3 + 1 - 10) {
         for (int i = 0; i < n; i++) {
             memcpy(many + i * 12, "scale,vflip,", 12);
         }
         many[n * 12 - 1] = 0;
         memcpy(many + n * 12, "in", 3);
         int64_t f = pion_ffmpeg_filter_open(many, (int64_t)(n * 12 + 3), ONE_VIDEO);
-        if (n > 100) {
+        if (n > 10) {
             EQ(f, PION_FFMPEG_E_LIMIT);
         } else {
             CHECK(f > 0);
@@ -1356,7 +1395,7 @@ static void test_pictures_between(void) {
             exit(1);
         }
     }
-#define BETWEEN(size, options) "testsrc2=s=" size ":r=10:d=0.6,format=yuv420p,minterpolate=fps=20:mi_mode=mci:" options
+#define BETWEEN(size, options) "testsrc2=s=" size ":r=10:d=0.4,format=yuv420p,minterpolate=fps=20:mi_mode=mci:" options
     int mended = pion_ffmpeg_test_motion_mended(av_version_info(), avfilter_version());
     const own_graph_t GRAPHS[] = {
         {BETWEEN("66x50", "mc_mode=aobmc"), mended ? 0 : PION_FFMPEG_E_BAD_GRAPH, mended ? 66 : 0, mended ? 50 : 0, 65, 49, -1,

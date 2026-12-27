@@ -15,7 +15,7 @@ concurrency:
 
 env:
   # Pinned AFK-surf/pion compiler revision used to build and test packages.
-  PION_REV: 924997c0ce5a013dd70c4ade44af41bcb9ac74bf
+  PION_REV: 49b75114aec9155552b093c830811c117c3ef217
 
 jobs:
   main-reuse:
@@ -161,8 +161,8 @@ jobs:
           toolchain-dir: ${{ runner.temp }}/pion-out
           self-test: version
           toolchain-sha256: |
-            linux-x86_64 46e43b369ed476dbb10767de7bba553f09d599badf2f6f7f275f34e30f6d30ee
-            darwin-arm64 cf076f369e49b6e4754683744cc06bccda8478cde0f62bfe85a64c5e278586b8
+            linux-x86_64 2c56732f3872ae3a0f5eab0f82efe09788476a7257fd5533267f1ddee2750108
+            darwin-arm64 34392c5a0591038584e0aaeca136302b364bdffc6dfd6ef08abd908d06da56eb
 
       - name: Check out AFK-surf/pion
         if: steps.toolchain.outputs.cache-hit != 'true' && steps.fetch.outputs.toolchain-hit != 'true'
@@ -415,8 +415,8 @@ jobs:
           toolchain-dir: ${{ runner.temp }}/pion-out
           self-test: version
           toolchain-sha256: |
-            linux-x86_64 46e43b369ed476dbb10767de7bba553f09d599badf2f6f7f275f34e30f6d30ee
-            darwin-arm64 cf076f369e49b6e4754683744cc06bccda8478cde0f62bfe85a64c5e278586b8
+            linux-x86_64 2c56732f3872ae3a0f5eab0f82efe09788476a7257fd5533267f1ddee2750108
+            darwin-arm64 34392c5a0591038584e0aaeca136302b364bdffc6dfd6ef08abd908d06da56eb
 
       - name: Check out AFK-surf/pion
         if: steps.toolchain.outputs.cache-hit != 'true' && steps.fetch.outputs.toolchain-hit != 'true'
@@ -613,7 +613,7 @@ jobs:
           pion-rev: ${{ env.PION_REV }}
           self-test: version
           toolchain-sha256: |
-            windows-x86_64 15b06b65d27113e171373970161a6eb69d49eb783d2f75138c7f87eaa46d7826
+            windows-x86_64 63f11f120038d497cc80e6265aa0028a3e8f441da6312da41e3f5fac9f0c3364
 
       # gpu (Direct3D 11 on WARP, and built with MSVC), sqlite, opus (MinGW, MSVC), keyring, udp, tcp, aio, netwatch, fs_ops
       # and audio_out, side by side; a log for each, with its time.

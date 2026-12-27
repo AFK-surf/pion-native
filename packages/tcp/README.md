@@ -82,6 +82,14 @@ apart, and after that ends the wait by closing the channel.
 
 A silent stream costs nothing: a wait on it is a single system call until something happens.
 
+## Changed behaviour
+
+What a program written for an older version may notice, and what to do about it.
+
+| Version | Before | Now | What to change |
+| --- | --- | --- | --- |
+| 0.1.4 | When the system held its thread up, a dial began to connect to the next address although the first had answered, and of two answers at once it took the later one | The attempts under way are asked before another one begins, the 250 ms count from when the last one began, and of several answers the one of the first address tried wins | No changes needed |
+
 ## Tests
 
 ```sh

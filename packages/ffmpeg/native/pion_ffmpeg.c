@@ -5263,6 +5263,11 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
         if (!skip_seek && d != &r->video && is_late(r, d, pts, dur)) {
             skip_seek = 1;
         }
+        // A feed can join recordings whose clocks each start at zero. The old threshold
+        // expires here, before a single read can pass over the entire next recording.
+        if (r->feed != NULL && d == &r->video && d->gave && pts < next_us - 1000000) {
+            r->video_skip_us = PION_FFMPEG_UNKNOWN;
+        }
         int skip_late = (!skip_seek && d == &r->video && r->video_skip_us != PION_FFMPEG_UNKNOWN &&
                          pts < r->video_skip_us && pts + dur <= r->video_skip_us);
         if (skip_late) {

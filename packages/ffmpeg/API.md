@@ -1526,7 +1526,7 @@ Moves to `pos_us` from the start. The next picture is the one shown at that time
 pub fn Reader::set_video_skip_before(self : Reader, min_pts_us : Option[Int64]) -> Result[Unit, FfmpegError]
 ```
 
-Drops decoded video frames whose end (`pts_us + duration_us`) is at or before `min_pts_us` before GPU download and colour conversion; `None` clears the threshold. If the final video frame before EOF was skipped, it is still converted and returned at EOF so playback ends on the last picture. Audio frames are unaffected, and `seek` clears the threshold.
+Drops decoded video frames whose end (`pts_us + duration_us`) is at or before `min_pts_us` before GPU download and colour conversion; `None` clears the threshold. If the final video frame before EOF was skipped, it is still converted and returned at EOF so playback ends on the last picture. Audio frames are unaffected. A seek clears the threshold. On a feed, so does a picture that starts more than a second before the previous picture ends.
 
 ### `Reader::take_skipped_video`
 

@@ -1,2 +1,0 @@
-| A `Feed` could queue decoded pictures for the rest of the film while looking for more sound | The player respects the [picture budget](#memory) for feeds and keeps compressed packets separately. If the sound comes very late it can play silence in its place. The next recording can restart at zero even if the first still has sound playing | Nothing. The budget covers the queue of decoded pictures only |
-| 用 `Feed` 放影片时，为了找下一段声音，可能把剩下的画面全解码了放在内存里 | 现在也按[内存上限](#内存)排队，另存一些压缩包。声音来得太晚时可能用静音代替。即使前一段声音还没放完，下一段录像也可以从零开始计时 | 不用改。上限只算等着显示的画面 |

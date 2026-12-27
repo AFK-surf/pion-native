@@ -1213,6 +1213,7 @@ fr.close()?
 
 | 版本 | 以前 | 现在 | 要改什么 |
 | --- | --- | --- | --- |
+| 0.39.2 | 用 `Feed` 拼接录像时，跳过迟到的画面可能把下一段也跳过去 | 如果一帧比上一帧的结束时间早了超过一秒，读取器会清除 `Reader::set_video_skip_before` 设的门槛 | 不用改 |
 | 0.39.1 | 写 WMV、WMA 或 ASF 时，`audio_preload` 大于零可能让程序直接退出 | `Writer`、`Remuxer` 和 `Transcoder` 在打开文件前就报 `BadOption`。`Writer` 还会检查 `tee` 和 `segment` 写出的 ASF | 去掉 `audio_preload` 或设为 `0` |
 | 0.39.0 | 要读到下一段声音，读取器得先解码路上的每张画面 | `Reader::read_sound` 把这些画面存成压缩包，等程序再要画面时解码 | 不用改。画面和声音共用一个读取器时，画面排满了可以用这个新接口接着读声音 |
 | 0.38.4 | MPEG-4 Part 2 视频跳过片尾后，`read_step` 可能重复报告末张画面，第二次给出的时间还更早（FFmpeg 6.1 和 7.1） | `read_passed` 给出的末张画面时间与从头播放时一致 | 无需改动 |

@@ -238,6 +238,7 @@ What a program written for an older version may notice, and what to do about it.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.3.3 | A `Feed` could queue decoded pictures for the rest of the film while looking for more sound | The player respects the [picture budget](#memory) for feeds and keeps compressed packets separately. If the sound comes very late it can play silence in its place. The next recording can restart at zero even if the first still has sound playing | Nothing. The budget covers the queue of decoded pictures only |
 | 0.3.0 | While a slider was dragged, mostly no picture came until it rested: one that was ready only after the program had called `seek` again was thrown away. A film in memory gave no other than the exact one | A file or a film in memory gives pictures on the way, each nearer to the target than the one shown, and the exact one comes last ([more](#in-a-window)). A `seek` to the place that the last `seek` is still going to changes nothing | Nothing. A program that takes the first `New` after a `seek` for the exact picture should look at its `pts_us` |
 
 ## Licence

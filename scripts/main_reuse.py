@@ -18,9 +18,6 @@ HEX64 = re.compile("[0-9a-f]{64}")
 CC_KEY = re.compile("cc-v1-Linux-[0-9a-f]{16}")
 
 CI_LINUX_EXCLUDED_WORKFLOWS = frozenset({
-    ".github/workflows/ffmpeg-oldest.yml",
-    ".github/workflows/ffmpeg-text.yml",
-    ".github/workflows/whisper.yml",
     ".github/workflows/tag.yml",
     ".github/workflows/prune-tmp-branches.yml",
 })
@@ -29,7 +26,15 @@ FFMPEG_WORKFLOWS = frozenset({
     ".github/workflows/ffmpeg-devices-macos.yml",
     ".github/workflows/ffmpeg-web.yml",
     ".github/workflows/ffmpeg-windows.yml",
+    ".github/workflows/ffmpeg-oldest.yml",
+    ".github/workflows/ffmpeg-text.yml",
+    ".github/workflows/whisper.yml",
 }) | CI_LINUX_EXCLUDED_WORKFLOWS
+FFMPEG_WINDOWS_EXCLUDED_NATIVE = frozenset({
+    "packages/ffmpeg/native/pion_ffmpeg_cuda_test.c",
+    "packages/ffmpeg/native/pion_ffmpeg_net_test.c",
+    "packages/ffmpeg/native/pion_ffmpeg_version_test.c",
+})
 MACOS_EXCLUDED_PREFIXES = (
     "packages/ffmpeg/",
     "packages/ffmpeg_player/",
@@ -74,6 +79,14 @@ def _is_ffmpeg_prod_header(path):
         and path.endswith(".h")
         and not path.endswith("_test.h")
         and path != "packages/ffmpeg/native/pion_ffmpeg_fake.h"
+    )
+
+
+def _in_ffmpeg_text_pkg(path):
+    return (
+        path.startswith("packages/ffmpeg/")
+        and not path.startswith(("packages/ffmpeg/web/", "packages/ffmpeg/bench/"))
+        and not path.endswith(".md")
     )
 
 
@@ -140,6 +153,69 @@ def in_scope(scope, path):
         ):
             return True
         return _is_ffmpeg_prod_header(path)
+    if scope == "ffmpeg-text":
+        if path in (
+            ".github/workflows/ffmpeg-text.yml",
+            "scripts/main_reuse.py",
+            "pion.lock",
+            "pion.toml",
+        ):
+            return True
+        return _in_ffmpeg_text_pkg(path)
+    if scope == "ffmpeg-windows":
+        if path in (".github/workflows/ffmpeg-windows.yml", "scripts/main_reuse.py"):
+            return True
+        if path.startswith("packages/ffmpeg/bundled/"):
+            return True
+        if path.startswith("packages/ffmpeg/native/"):
+            if path in FFMPEG_WINDOWS_EXCLUDED_NATIVE:
+                return False
+            if (
+                path.count("/") == 3
+                and path.startswith("packages/ffmpeg/native/pion_ffmpeg_driver_")
+                and path.endswith(".c")
+            ):
+                return False
+            return True
+        if path.startswith("packages/ffmpeg_devices/native/"):
+            if path.count("/") == 3 and "_mac." in path.rsplit("/", 1)[1]:
+                return False
+            return True
+        return False
+    if scope == "ffmpeg-oldest":
+        return (
+            path in (".github/workflows/ffmpeg-oldest.yml", "scripts/main_reuse.py")
+            or path.startswith("packages/ffmpeg/native/")
+        )
+    if scope == "whisper":
+        return (
+            path in (
+                ".github/workflows/whisper.yml",
+                "scripts/main_reuse.py",
+                "pion.lock",
+                "pion.toml",
+            )
+            or path.startswith("packages/whisper/")
+            or _in_ffmpeg_text_pkg(path)
+        )
+    if scope == "seep-blind-interop":
+        if path in (
+            ".github/workflows/seep-blind-interop.yml",
+            "scripts/main_reuse.py",
+            "pion.lock",
+            "pion.toml",
+        ):
+            return True
+        if path.startswith("scripts/seep-blind-interop") and path.count("/") == 1:
+            return True
+        return path.startswith((
+            "packages/seep_blind_host/",
+            "packages/seep_runtime/",
+            "packages/sqlite/",
+            "packages/fs_ops/",
+            "packages/netwatch/",
+            "packages/udp/",
+        ))
     raise ValueError(f"unknown scope: {scope}")
 
 
@@ -586,6 +662,120 @@ def decide_workflow_reuse(env, workflow_file, job_name, artifact_fmt, scope, fet
     return True
 
 
+def decide_multi_job_workflow_reuse(env, workflow_file, jobs_and_artifacts, scope, fetch,
+                                    scope_fn=scope_tree_hash):
+    """Return True if a main push can reuse every job of a merged PR's verified run."""
+    if env["GITHUB_EVENT_NAME"] != "push" or env["GITHUB_REF"] != MAIN:
+        print("not a main push")
+        return False
+    if env.get("GITHUB_RUN_ATTEMPT", "1") != "1":
+        print("not a first attempt")
+        return False
+    if not HEX40.fullmatch(env["GITHUB_SHA"]):
+        print("invalid revision")
+        return False
+    if not jobs_and_artifacts:
+        print(scope, "no jobs configured")
+        return False
+    pr, run = _find_merged_pr_run(env, workflow_file, fetch)
+    if pr is None:
+        return False
+    head = pr["head"]["sha"]
+    base = f"actions/runs/{run['id']}"
+    jobs = listing(fetch(base + "/attempts/1/jobs"), "jobs")
+    artifacts = listing(fetch(base + "/artifacts"), "artifacts")
+    expected = scope_fn(scope, "HEAD")
+    if not HEX64.fullmatch(expected):
+        print(scope, "invalid expected scope hash")
+        return False
+    for job_name, artifact_fmt in jobs_and_artifacts:
+        matches = [j for j in jobs if j["name"] == job_name]
+        if len(matches) != 1 or not first_success(matches[0], head):
+            print(scope, job_name, "no unique successful first-attempt job")
+            return False
+        label = artifact_fmt.format(number=pr["number"])
+        proof = _read_artifact_proof(artifacts, label, fetch)
+        if proof is None:
+            print(scope, job_name, "missing or invalid PR artifact")
+            return False
+        lines = proof.splitlines()
+        if len(lines) != 1 or not HEX64.fullmatch(lines[0]):
+            print(scope, job_name, "invalid reuse.txt")
+            return False
+        if lines[0] != expected:
+            print(scope, job_name, "tested scope differs from main")
+            return False
+    final_run = json.loads(fetch(base))
+    if not (final_run["event"] == "pull_request"
+            and final_run["path"] == f".github/workflows/{workflow_file}"
+            and first_success(final_run, head)
+            and final_run["head_repository"]["full_name"] == env["GITHUB_REPOSITORY"]
+            and final_run["head_commit"]["id"] == head):
+        print(scope, "PR workflow run changed during verification")
+        return False
+    return True
+
+
+def decide_ffmpeg_oldest_reuse(env, fetch, scope_fn=scope_tree_hash):
+    """Return True if a main push can reuse ffmpeg-oldest (debian:12 oldest + ubuntu between)."""
+    if env["GITHUB_EVENT_NAME"] != "push" or env["GITHUB_REF"] != MAIN:
+        print("not a main push")
+        return False
+    if env.get("GITHUB_RUN_ATTEMPT", "1") != "1":
+        print("not a first attempt")
+        return False
+    if not HEX40.fullmatch(env["GITHUB_SHA"]):
+        print("invalid revision")
+        return False
+    pr, run = _find_merged_pr_run(env, "ffmpeg-oldest.yml", fetch)
+    if pr is None:
+        return False
+    head = pr["head"]["sha"]
+    base = f"actions/runs/{run['id']}"
+    jobs = listing(fetch(base + "/attempts/1/jobs"), "jobs")
+    artifacts = listing(fetch(base + "/artifacts"), "artifacts")
+    for job_name in ("FFmpeg 5.1", "FFmpeg 6.0 to 9.1, compiled only"):
+        matches = [j for j in jobs if j["name"] == job_name]
+        if len(matches) != 1 or not first_success(matches[0], head):
+            print("ffmpeg-oldest", job_name, "no unique successful first-attempt job")
+            return False
+    oldest_proof = _read_artifact_proof(
+        artifacts, f"reuse-ffmpeg-oldest-pr{pr['number']}-oldest", fetch,
+    )
+    between_proof = _read_artifact_proof(
+        artifacts, f"reuse-ffmpeg-oldest-pr{pr['number']}-between", fetch,
+    )
+    if oldest_proof is None or between_proof is None:
+        print("ffmpeg-oldest missing or invalid PR artifact")
+        return False
+    oldest_lines = oldest_proof.splitlines()
+    between_lines = between_proof.splitlines()
+    if len(oldest_lines) != 1 or not HEX40.fullmatch(oldest_lines[0]):
+        print("ffmpeg-oldest invalid oldest reuse.txt")
+        return False
+    if (len(between_lines) != 2
+            or not HEX40.fullmatch(between_lines[0])
+            or not HEX64.fullmatch(between_lines[1])):
+        print("ffmpeg-oldest invalid between reuse.txt")
+        return False
+    if oldest_lines[0] != between_lines[0]:
+        print("ffmpeg-oldest oldest and between tested different commits")
+        return False
+    expected = scope_fn("ffmpeg-oldest", "HEAD")
+    if not HEX64.fullmatch(expected) or between_lines[1] != expected:
+        print("ffmpeg-oldest tested scope differs from main")
+        return False
+    final_run = json.loads(fetch(base))
+    if not (final_run["event"] == "pull_request"
+            and final_run["path"] == ".github/workflows/ffmpeg-oldest.yml"
+            and first_success(final_run, head)
+            and final_run["head_repository"]["full_name"] == env["GITHUB_REPOSITORY"]
+            and final_run["head_commit"]["id"] == head):
+        print("ffmpeg-oldest PR workflow run changed during verification")
+        return False
+    return True
+
+
 def decide_ffmpeg_web(env, fetch, now, resolve_base=_resolve_pr_base,
                       scope_fn=scope_tree_hash, diff_fn=_diff_names,
                       version_fn=_read_web_version):
@@ -678,6 +868,66 @@ def workflow_output(name, env, fetch=api, now=None):
             print(f"Run safari: incomplete reuse evidence ({type(error).__name__})")
             run_safari = True
         return [("run_safari", run_safari)]
+    if name == "ffmpeg-text":
+        try:
+            skip = decide_multi_job_workflow_reuse(
+                env, "ffmpeg-text.yml",
+                [
+                    (f"Subtitles on {os_name}", f"reuse-ffmpeg-text-pr{{number}}-{os_name}")
+                    for os_name in ("ubuntu-latest", "macos-15", "macos-26", "windows-2022")
+                ],
+                "ffmpeg-text", fetch,
+            )
+        except Exception as error:
+            print(f"Run ffmpeg-text: incomplete reuse evidence ({type(error).__name__})")
+            skip = False
+        return [("skip", skip)]
+    if name == "ffmpeg-windows":
+        try:
+            skip = decide_multi_job_workflow_reuse(
+                env, "ffmpeg-windows.yml",
+                [
+                    ("H.264 through Media Foundation", "reuse-ffmpeg-windows-pr{number}-h264"),
+                    ("Screen through gdigrab", "reuse-ffmpeg-windows-pr{number}-devices"),
+                ],
+                "ffmpeg-windows", fetch,
+            )
+        except Exception as error:
+            print(f"Run ffmpeg-windows: incomplete reuse evidence ({type(error).__name__})")
+            skip = False
+        return [("skip", skip)]
+    if name == "ffmpeg-oldest":
+        try:
+            skip = decide_ffmpeg_oldest_reuse(env, fetch)
+        except Exception as error:
+            print(f"Run ffmpeg-oldest: incomplete reuse evidence ({type(error).__name__})")
+            skip = False
+        return [("skip", skip)]
+    if name == "whisper":
+        try:
+            skip = decide_multi_job_workflow_reuse(
+                env, "whisper.yml",
+                [
+                    (f"Hear on {target}", f"reuse-whisper-pr{{number}}-{target}")
+                    for target in ("linux-x86_64", "linux-arm64", "macos-arm64", "windows-x86_64")
+                ],
+                "whisper", fetch,
+            )
+        except Exception as error:
+            print(f"Run whisper: incomplete reuse evidence ({type(error).__name__})")
+            skip = False
+        return [("skip", skip)]
+    if name == "seep-blind-interop":
+        try:
+            skip = decide_multi_job_workflow_reuse(
+                env, "seep-blind-interop.yml",
+                [("interop", "reuse-seep-blind-interop-pr{number}")],
+                "seep-blind-interop", fetch,
+            )
+        except Exception as error:
+            print(f"Run seep-blind-interop: incomplete reuse evidence ({type(error).__name__})")
+            skip = False
+        return [("skip", skip)]
     raise ValueError(f"unknown workflow: {name}")
 
 

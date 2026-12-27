@@ -6432,9 +6432,9 @@ static uint8_t *find_box(uint8_t *data, int64_t len, const char *type) {
     return NULL;
 }
 
-// Turns the wait and the one edit of an MP4 with a single stream into two edits: its first `first_ms`, then
-// `second_ms` of it from `from_ms` on.
-static void two_edits(const char *path, int first_ms, int from_ms, int second_ms) {
+// Turns the wait and the one edit of an MP4 with a single stream into two edits: `first_ms` of it from `at_ms` on, then
+// `second_ms` from `from_ms` on.
+static void two_edits(const char *path, int at_ms, int first_ms, int from_ms, int second_ms) {
     int64_t len = 0;
     uint8_t *data = slurp(path, &len);
     uint8_t *list = find_box(data, len, "elst");
@@ -6442,7 +6442,7 @@ static void two_edits(const char *path, int first_ms, int from_ms, int second_ms
     CHECK(list[0] == 0 && list[7] == 2 && film[0] == 0 && track[0] == 0); // 32 bits; two entries of 12 bytes
     int64_t begin = read_be32(list + 24);
     write_be32(list + 8, first_ms * read_be32(film + 12) / 1000); // how long, in ticks of the film
-    write_be32(list + 12, begin);                                 // from where, in ticks of the track
+    write_be32(list + 12, begin + at_ms * read_be32(track + 12) / 1000); // from where, in ticks of the track
     write_be32(list + 20, second_ms * read_be32(film + 12) / 1000);
     write_be32(list + 24, begin + from_ms * read_be32(track + 12) / 1000);
     FILE *f = fopen(path, "wb");
@@ -6451,18 +6451,25 @@ static void two_edits(const char *path, int first_ms, int from_ms, int second_ms
     free(data);
 }
 
+// Two pieces of the pictures of `whole` as an MP4 that still has what lies around them.
+static void make_edits(const char *whole, const char *path, int at_ms, int first_ms, int from_ms, int second_ms) {
+    char alone[512];
+    int64_t actual = 0, h = remuxer(at(alone, "alone.ts"), PION_FFMPEG_COPY_VIDEO);
+    EQ(add(h, whole, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    EQ(run(h), 0);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    dress(alone, path, "mp4", 0, 1000000);
+    two_edits(path, at_ms, first_ms, from_ms, second_ms);
+    unlink(alone);
+}
+
 // Where one edit of a MOV file follows another, the decode times go back, and no clock was set back: what lies
 // before the clip stays out.
 static void test_edits(void) {
-    char v[512], one[512], edits[512], out[512];
+    char v[512], edits[512], out[512];
     int64_t actual = 0;
     make(at(v, "both.ts"), NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=2\nqmax=4\n\0mp2\0"), 4000000);
-    int64_t h = remuxer(at(one, "one.ts"), PION_FFMPEG_COPY_VIDEO);
-    EQ(add(h, v, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
-    EQ(run(h), 0);
-    EQ(pion_ffmpeg_remux_close(h), 0);
-    dress(one, at(edits, "edits.mp4"), "mp4", 0, 1000000);
-    two_edits(edits, 1200, 700, 1300);
+    make_edits(v, at(edits, "edits.mp4"), 0, 1200, 700, 1300);
     media_t *m = load(edits);
     for (int64_t start = 0; start < 2000000; start += 100000) {
         EQ(copy(edits, at(out, "edits.mkv"), start, PION_FFMPEG_UNKNOWN, &actual), 0);
@@ -6492,7 +6499,6 @@ static void test_edits(void) {
     }
     unload(m);
     unlink(v);
-    unlink(one);
     unlink(edits);
 }
 
@@ -9606,8 +9612,9 @@ static void probe_fps_file(const char *path, int64_t *num, int64_t *den, AVRatio
     EQ(pion_ffmpeg_reader_close(r), 0);
 }
 
-static void write_timed_video(const char *path, const char *format, const char *movflags, int tb_den,
-                              const int64_t *pts, int n) {
+// A film whose picture `i` is shown at `pts[i]`, and of which the `i`th to be decoded has `dts[i]`.
+static void timed_video(const char *path, const char *format, const char *options, int tb_den,
+                        const int64_t *pts, const int64_t *dts, int n, int gop, int bf) {
     const AVCodec *enc = avcodec_find_encoder(AV_CODEC_ID_MPEG4);
     CHECK(enc != NULL);
     AVFormatContext *out = NULL;
@@ -9620,22 +9627,24 @@ static void write_timed_video(const char *path, const char *format, const char *
     cc->height = 64;
     cc->pix_fmt = AV_PIX_FMT_YUV420P;
     cc->time_base = (AVRational){1, 30}; // MPEG-4 ASP caps vop_time_increment_resolution at 65535
-    cc->gop_size = 30;
-    cc->max_b_frames = 0;
+    cc->gop_size = gop;
+    cc->max_b_frames = bf;
     cc->qmin = cc->qmax = 8;
     if ((out->oformat->flags & AVFMT_GLOBALHEADER) != 0) {
         cc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
     }
-    EQ(avcodec_open2(cc, enc, NULL), 0);
+    AVDictionary *config = NULL;
+    EQ(av_dict_set(&config, "sc_threshold", "1000000000", 0), 0);
+    EQ(avcodec_open2(cc, enc, &config), 0);
+    av_dict_free(&config);
     EQ(avcodec_parameters_from_context(st->codecpar, cc), 0);
     AVRational src_tb = {1, tb_den};
     st->time_base = src_tb;
     CHECK(avio_open(&out->pb, path, AVIO_FLAG_WRITE) >= 0);
     AVDictionary *opts = NULL;
-    if (movflags != NULL && *movflags != 0) {
-        av_dict_set(&opts, "movflags", movflags, 0);
-    }
+    EQ(av_dict_parse_string(&opts, options, "=", " ", 0), 0);
     CHECK(avformat_write_header(out, &opts) >= 0);
+    EQ(av_dict_count(opts), 0);
     av_dict_free(&opts);
 
     AVFrame *f = av_frame_alloc();
@@ -9645,34 +9654,24 @@ static void write_timed_video(const char *path, const char *format, const char *
     f->width = cc->width;
     f->height = cc->height;
     EQ(av_frame_get_buffer(f, 0), 0);
-    for (int i = 0; i < n; i++) {
-        EQ(av_frame_make_writable(f), 0);
-        memset(f->data[0], 64 + (i % 64), (size_t)f->linesize[0] * (size_t)f->height);
-        memset(f->data[1], 128, (size_t)f->linesize[1] * (size_t)(f->height / 2));
-        memset(f->data[2], 128, (size_t)f->linesize[2] * (size_t)(f->height / 2));
-        f->pts = i;
-        EQ(avcodec_send_frame(cc, f), 0);
+    for (int i = 0, order = 0; i <= n; i++) {
+        if (i < n) {
+            EQ(av_frame_make_writable(f), 0);
+            memset(f->data[0], 64 + (i % 64), (size_t)f->linesize[0] * (size_t)f->height);
+            memset(f->data[1], 128, (size_t)f->linesize[1] * (size_t)(f->height / 2));
+            memset(f->data[2], 128, (size_t)f->linesize[2] * (size_t)(f->height / 2));
+            f->pts = i;
+        }
+        EQ(avcodec_send_frame(cc, i < n ? f : NULL), 0);
         while (avcodec_receive_packet(cc, pkt) == 0) {
-            CHECK(pkt->pts >= 0 && pkt->pts < n);
-            int64_t t = pts[pkt->pts];
-            pkt->pts = t;
-            pkt->dts = t;
+            CHECK(pkt->pts >= 0 && pkt->pts < n && order < n);
+            pkt->pts = pts[pkt->pts];
+            pkt->dts = dts[order++];
             pkt->stream_index = 0;
             av_packet_rescale_ts(pkt, src_tb, st->time_base);
             EQ(av_interleaved_write_frame(out, pkt), 0);
             av_packet_unref(pkt);
         }
-    }
-    EQ(avcodec_send_frame(cc, NULL), 0);
-    while (avcodec_receive_packet(cc, pkt) == 0) {
-        CHECK(pkt->pts >= 0 && pkt->pts < n);
-        int64_t t = pts[pkt->pts];
-        pkt->pts = t;
-        pkt->dts = t;
-        pkt->stream_index = 0;
-        av_packet_rescale_ts(pkt, src_tb, st->time_base);
-        EQ(av_interleaved_write_frame(out, pkt), 0);
-        av_packet_unref(pkt);
     }
     CHECK(av_write_trailer(out) >= 0);
     av_packet_free(&pkt);
@@ -9680,6 +9679,11 @@ static void write_timed_video(const char *path, const char *format, const char *
     avcodec_free_context(&cc);
     avio_closep(&out->pb);
     avformat_free_context(out);
+}
+
+static void write_timed_video(const char *path, const char *format, const char *options, int tb_den,
+                              const int64_t *pts, int n) {
+    timed_video(path, format, options, tb_den, pts, pts, n, 30, 0);
 }
 
 static void test_frame_rate(void) {
@@ -9765,7 +9769,7 @@ static void test_frame_rate(void) {
         int64_t dt = i == 25 ? 128 : i == 26 ? 384 : 512;
         pts[i] = pts[i - 1] + dt;
     }
-    write_timed_video(at(path, "fps_frag.mp4"), "mp4", "frag_keyframe+empty_moov", 15360, pts, 120);
+    write_timed_video(at(path, "fps_frag.mp4"), "mp4", "movflags=frag_keyframe+empty_moov", 15360, pts, 120);
     probe_fps_file(path, &num, &den, &raw);
     EQ(num, raw.num);
     EQ(den, raw.den);
@@ -10198,6 +10202,425 @@ static void test_video_decode_catchup(void) {
     printf("ok video decode catchup\n");
 }
 
+#define NEXT_FRAMES 100 // long enough for a stretch of a film in fragments that nobody has read
+#define NEXT_KEYS   280 // also for a film of three edits
+
+// Repeat the first of two edits. The sample table sits behind the pictures, so their offsets do not change.
+static void repeat_first(const char *path) {
+    int64_t len = 0;
+    uint8_t *data = slurp(path, &len);
+    data = realloc(data, (size_t)len + 12);
+    CHECK(data != NULL);
+    const char *boxes[] = {"moov", "trak", "edts", "elst"};
+    for (int i = 0; i < 4; i++) {
+        uint8_t *size = find_box(data, len, boxes[i]) - 8;
+        write_be32(size, read_be32(size) + 12);
+    }
+    uint8_t *list = find_box(data, len, "elst");
+    CHECK(list[0] == 0 && read_be32(list + 4) == 2 && list + 32 <= data + len);
+    write_be32(list + 4, 3);
+    memmove(list + 20, list + 8, (size_t)(data + len - list - 8));
+    put_file(path, data, len + 12);
+    free(data);
+}
+
+// Takes all but every `step`th entry out of the Cues, which are the last thing in the file.
+static void few_cues(const char *path, int step) {
+    int64_t len = 0;
+    uint8_t *data = slurp(path, &len), *p = data + len - 4, *end = data + len;
+    while (p > data && read_be32(p) != 0x1c53bb6b) {
+        p--;
+    }
+    CHECK(p > data);
+    p += 4;
+    int more = 0; // bytes of its size behind the first one
+    while (more < 7 && (p[0] & 128 >> more) == 0) {
+        more++;
+    }
+    p += 1 + more;
+    for (int i = 0; p < end; i++, p += 2 + (p[1] & 127)) {
+        CHECK(p + 1 < end && p[0] == 0xbb && p[1] >= 128);
+        p[0] = i % step == 0 ? 0xbb : 0xec; // an element without a meaning
+    }
+    put_file(path, data, len);
+    free(data);
+}
+
+// Read the visible keyframes and the presentation order of all pictures straight from the packets, without the bridge.
+// Leave out incomplete packets. `cut` is the middle of the last keyframe in the file.
+static int keys_of(const char *path, int64_t *keys, pkt_t *all, int *count, int64_t *cut) {
+    AVFormatContext *f = NULL;
+    EQ(avformat_open_input(&f, path, NULL, NULL), 0);
+    CHECK(avformat_find_stream_info(f, NULL) >= 0);
+    const AVStream *st = f->streams[av_find_best_stream(f, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0)];
+    int n = 0, n_keys = 0;
+    for (AVPacket *pkt = av_packet_alloc(); pkt != NULL; av_packet_unref(pkt)) {
+        if (av_read_frame(f, pkt) < 0) {
+            av_packet_free(&pkt);
+            break;
+        }
+        if (pkt->stream_index == st->index && (pkt->flags & (AV_PKT_FLAG_DISCARD | AV_PKT_FLAG_CORRUPT)) == 0) {
+            CHECK(n < NEXT_KEYS && n_keys < NEXT_KEYS);
+            all[n].pts = av_rescale_q(pkt->pts, st->time_base, AV_TIME_BASE_Q) - f->start_time;
+            all[n].dts = av_rescale_q(pkt->dts, st->time_base, AV_TIME_BASE_Q) - f->start_time;
+            if ((pkt->flags & AV_PKT_FLAG_KEY) != 0 && all[n].pts >= 0) {
+                *cut = pkt->pos + pkt->size / 2;
+                keys[n_keys++] = all[n].pts;
+            }
+            n++;
+        }
+    }
+    // In two edits FFmpeg may put the last picture of one and the first of the next at the same time. Expect both.
+    qsort(all, (size_t)n, sizeof(*all), by_pts);
+    *count = n;
+    avformat_close_input(&f);
+    return n_keys;
+}
+
+// `seek_keyframe` goes to the very next keyframe, by when it is shown: asked for the time of one, for a little before and a
+// little after. FFmpeg goes by when it is decoded, and that is earlier in a film whose pictures come in another order. All
+// that is shown from there on comes, and only that; and where an index says where the keyframes are, nothing is read to find
+// one but the pictures that may be it.
+static void test_next_keyframe(void) {
+    enum { NEXT_SEEKS = 10 }; // so many jumps at most, wherever the keyframe lies: a search that goes back one by one needs more
+    enum { MADE, CUT, EDITS, TWICE, REVERSE, SEAM, BACK, START, LONGER, OVERLAP, THREE, OPEN_THREE,
+           LATE, BROKEN, IN_ORDER, FLV, AFTER, TINY, FEW, HUSHED, TIMED, SHIFT, SHIFT_CUT, PIECES, STEPS, BETWEEN, BRIEF, FRAG, TS, TS_ALONE, TS_SHIFT };
+#define NEXT(container, encoder, gop, sound) NAMES("\0" container "\0" encoder "\0\0" gop "\nsc_threshold=1000000000\0" sound)
+    static const struct {
+        const char *name, *how;
+        int64_t len; // bytes of how, or ticks per second from TIMED to FRAG
+        int kind, read; // so many packets are read at most on the way to one; 0: more, since no index says where they are
+    } films[] = {
+        {"next.mp4", NEXT("", "mpeg4", "g=27\nbf=2", AAC), MADE, 6}, // behind its last keyframe come more than 16 pictures
+        {"next_cut.mp4", NULL, 0, CUT, 6},   // the first one from between two keyframes on, whose beginning is hidden
+        // Two pieces of a film: what lies around them is still in the file, and no keyframe there is an answer.
+        {"next_edits.mp4", NEXT("", "mpeg2video", "g=6\nbf=2", "mp2\0"), EDITS, 0},
+        {"next_twice.mp4", NEXT("", "mpeg2video", "g=6\nbf=2", "mp2\0"), TWICE, 0}, // and here some comes in both
+        {"next_again.mp4", NEXT("", "mpeg2video", "g=3\nbf=2", "mp2\0"), TWICE, 0},
+        {"next_back.mp4", NEXT("", "mpeg2video", "g=3\nbf=2", "mp2\0"), REVERSE, 0},
+        // The second edit has hidden keyframes with times before the last visible keyframe of the first edit.
+        {"next_seam.mp4", NEXT("", "mpeg2video", "g=6\nbf=2", "mp2\0"), SEAM, 0},
+        {"next_reverse.mp4", NEXT("", "mpeg2video", "g=6\nbf=2", "mp2\0"), BACK, 0},
+        {"next_one.mp4", NEXT("", "mpeg2video", "g=6\nbf=2", "mp2\0"), START, 0}, // the first edit shows one picture
+        {"next_longer.mp4", NEXT("", "mpeg2video", "g=6\nbf=2", "mp2\0"), LONGER, 0}, // the edits outlast the original film
+        // The overlap can hide a keyframe even in a film whose pictures are decoded in order.
+        {"next_overlap.mp4", NEXT("", "mpeg2video", "g=12\nbf=2", "mp2\0"), OVERLAP, 0},
+        {"next_overlap_plain.mp4", NEXT("", "mpeg4", "g=12\nbf=0", "mp2\0"), OVERLAP, 0},
+        // The third edit starts near the end of a long GOP. It hides a keyframe more than a second before the join.
+        {"next_three.mp4", NEXT("", "mpeg4", "g=60\nbf=0", "mp2\0"), THREE, 0},
+        {"next_three_b.mp4", NEXT("", "mpeg2video", "g=60\nbf=2", "mp2\0"), THREE, 0},
+        {"next_open.mp4", NEXT("", "mpeg2video", "g=60\nbf=2", "mp2\0"), OPEN_THREE, 0},
+        {"next_late.mp4", NULL, 0, LATE, 0}, // the first one, each picture decoded a second earlier: FFmpeg begins so much too early
+        {"next_broken.mp4", NEXT("movflags=+faststart", "mpeg4", "g=6\nbf=2", AAC), BROKEN, 6}, // within its last keyframe
+        {"next_plain.mp4", NEXT("", "mpeg4", "g=6\nbf=0", AAC), IN_ORDER, 3}, // once seen, the last keyframe is known
+        // A keyframe that rounds up to a whole microsecond, and clocks of a microsecond and less.
+        {"next_30.mp4", NULL, 30000, TIMED, 3},
+        {"next_us.mp4", NULL, 1000000, TIMED, 2},
+        {"next_fine.mp4", NULL, 9000000, TIMED, 3},
+        {"next_shift.mp4", NULL, 90000, SHIFT, 8}, // decode and presentation times start together, then differ
+        {"next_shift_cut.mp4", "movflags=faststart", 90000, SHIFT_CUT, 0}, // the last one is shown long after another, that is not there any more, is decoded
+        {"next_frag_shift.mp4", "movflags=frag_keyframe+empty_moov+default_base_moof", 90000, SHIFT, 0},
+        {"next_sidx_shift.mp4", "movflags=dash+frag_keyframe+global_sidx", 90000, SHIFT, 0},
+        {"next_pieces.mp4", "movflags=dash+global_sidx frag_duration=2000000", 90000, PIECES, 0}, // the same with four keyframes in each fragment
+        // With an index of its fragments at the beginning FFmpeg reads each only as it is needed. That may move the times of what it
+        // has found by then, and here those of each keyframe differ from the last one's. Or it passes over a keyframe that ends a
+        // fragment, or over a whole fragment that begins with what is shown before the end of the last one.
+        {"next_steps.mp4", "movflags=dash+frag_keyframe+global_sidx", 90000, STEPS, 0},
+        {"next_between.mp4", "movflags=dash+global_sidx frag_duration=600000", 90000, BETWEEN, 0},
+        {"next_split.mp4", "movflags=dash+global_sidx frag_duration=133000", 90000, BETWEEN, 0},
+        {"next_early.mp4", "movflags=dash+frag_keyframe+global_sidx+negative_cts_offsets", 90000, BETWEEN, 0}, // some are shown before they are decoded
+        {"next_brief.mp4", "movflags=frag_keyframe+default_base_moof+global_sidx", 90000, BRIEF, 0}, // so short that its sample table seems to have all of it
+        {"next_ahead.mp4", "movflags=frag_keyframe+empty_moov+default_base_moof", 90000, FRAG, 0}, // decoded a second early
+        {"next_last.mkv", NULL, 1000, TIMED, 0}, // the duration may be the time of the last keyframe itself
+        {"next_last.flv", NULL, 0, TINY, 0}, // a tag at the end has the time of the last keyframe, but no picture
+        {"next_ahead.ts", NEXT("", "mpeg2video", "g=6\nbf=2", "mp2\0"), TS, 0},
+        {"next_alone.ts", NEXT("", "mpeg2video", "g=6\nbf=2", "mp2\0"), TS_ALONE, 0}, // first decode time before the file's start
+        {"next_shift.ts", NEXT("", "mpeg2video", "g=10\nbf=0", "mp2\0"), TS_SHIFT, 0},
+        {"next_shift_b.ts", NEXT("", "mpeg2video", "g=10\nbf=2", "mp2\0"), TS_SHIFT, 0},
+        {"next.flv", NEXT("", "flv", "g=6\nbf=0", AAC), FLV, 0}, // no keyframe at or before zero
+        {"next.asf", NEXT("", "mpeg4", "g=6\nbf=0", AAC), MADE, 0}, // several pictures share an offset
+        {"next_after.asf", NEXT("", "mpeg4", "g=6\nbf=0", AAC), AFTER, 0}, // the pictures begin after the sound, which FFmpeg does not say
+        {"next_dense.mp4", NEXT("", "mpeg4", "g=3\nbf=2", AAC), MADE, 10},
+        {"next_frag.mp4", NEXT("movflags=+frag_keyframe+empty_moov+default_base_moof", "mpeg4", "g=6\nbf=2", AAC), MADE, 0},
+        {"next_sidx.mp4", NEXT("movflags=+dash+frag_keyframe+global_sidx", "mpeg4", "g=6\nbf=2", AAC), MADE, 0},
+#if LIBAVFORMAT_VERSION_MAJOR >= 60 // FFmpeg 5.1 passes over pictures there, whatever one asks: it takes the times in that index,
+                                    // which has the pictures alone, for those of the sound
+        // Its sample table has the first pictures alone: who takes that for all of them reads on from there.
+        {"next_half.mp4", NEXT("movflags=+frag_keyframe+default_base_moof+global_sidx", "mpeg4", "g=6\nbf=2", AAC), MADE, 50},
+        // Just one picture in the sample table. No sound comes here, whoever asks for it: FFmpeg 9 has all of it thrown away that
+        // comes behind the sound of the sample table.
+        {"next_single.mp4", NEXT("movflags=+frag_keyframe+default_base_moof+global_sidx", "mpeg4", "g=3\nbf=2", AAC), HUSHED, 50},
+        {"next_pair.mp4", NEXT("movflags=+frag_keyframe+default_base_moof+global_sidx", "mpeg4", "g=2\nbf=0", AAC), MADE, 20},
+#endif
+        {"next.mkv", NEXT("", "mpeg4", "g=6\nbf=2", AAC), MADE, 0},
+        {"next_dense.mkv", NEXT("", "mpeg4", "g=3\nbf=2", AAC), MADE, 0},
+        {"next_few.mkv", NEXT("write_crc32=0", "mpeg4", "g=6\nbf=2", AAC), FEW, 0}, // its Cues name every fifth keyframe
+        {"next.ts", NEXT("", "mpeg2video", "g=6\nbf=2", "mp2\0"), MADE, 0},
+    };
+#undef NEXT
+    static const int64_t off[] = {0, 1, 2, 2000, -1000, -20000, -60000};
+    char path[512], first[512], whole[512];
+    at(first, films[0].name);
+    for (size_t f = 0; f < sizeof(films) / sizeof(films[0]); f++) {
+        if (f > 0 && !takes(PLAIN, (int)f, 3)) { // (two others are made of the first)
+            continue;
+        }
+        if (av_guess_format(NULL, films[f].name, NULL) == NULL ||
+            (films[f].kind == FLV && avcodec_find_encoder_by_name("flv") == NULL)) {
+            printf("skipped: next keyframe, %s, not in this build\n", films[f].name);
+            continue;
+        }
+        int64_t keys[NEXT_KEYS], info[16], actual = 0, cut = 0;
+        pkt_t pictures[NEXT_KEYS] = {0};
+        int count, none = 0, most = 0;
+        uint8_t *out = NULL;
+        at(path, films[f].name);
+        if (films[f].kind == CUT) {
+            int64_t h = add_hidden(path, PION_FFMPEG_COPY_ALL, 0, first, 300000, PION_FFMPEG_UNKNOWN, &actual);
+            EQ(run(h), 0);
+            EQ(pion_ffmpeg_remux_close(h), 0);
+        } else if (films[f].kind >= TIMED && films[f].kind <= FRAG) {
+            int rate = (int)films[f].len, kind = films[f].kind;
+            int frames = kind == PIECES || kind == STEPS || kind == BETWEEN ? 180 : kind == BRIEF ? 23 : 91; // the last: through the keyframe at three seconds
+            int64_t pts[180], dts[180];
+            for (int i = 0; i < 180; i++) {
+                dts[i] = (int64_t)i * rate / 30;
+                pts[i] = dts[i] + (kind == FRAG ? rate : (kind == SHIFT || kind == SHIFT_CUT) && i >= 10 ? 2 * rate : kind == PIECES && i >= 60 ? 2 * rate :
+                                   kind == STEPS ? 2 * rate + i / 10 * rate / 10 : kind == BETWEEN || kind == BRIEF ? rate / 30 : 0);
+            }
+            timed_video(path, NULL, films[f].how, rate, pts, dts, frames, kind == PIECES ? 15 : kind == BETWEEN ? 9 : kind == BRIEF ? 3 : 10, kind == BETWEEN ? 2 : 0);
+        } else if (films[f].kind >= TS || (films[f].kind >= EDITS && films[f].kind <= OPEN_THREE)) {
+            int frames = films[f].kind == THREE || films[f].kind == TS_SHIFT ? 180 : films[f].kind == OPEN_THREE ? 210 : NEXT_FRAMES;
+            make_frames(at(whole, "next_whole.ts"), films[f].how, films[f].len, 4000000, frames);
+            if (films[f].kind >= TS) {
+                int streams = films[f].kind == TS_ALONE ? PION_FFMPEG_COPY_VIDEO : PION_FFMPEG_COPY_ALL;
+                // After 60 pictures in display order, beyond what FFmpeg reads when it opens the file.
+                const char *shift = "setts=pts=PTS+gte(PTS-STARTPTS\\,2.4/TB)*2/TB:dts=DTS";
+                EQ(copy_with(whole, path, streams, "v", films[f].kind == TS_SHIFT ? shift : "setts=pts=PTS+2/TB:dts=DTS"), 0);
+            } else if (films[f].kind == REVERSE) {
+                make_edits(whole, path, 2000, 1040, 400, 1040);
+            } else if (films[f].kind == SEAM) {
+                make_edits(whole, path, 800, 960, 2560, 960);
+            } else if (films[f].kind == BACK) {
+                make_edits(whole, path, 2000, 960, 400, 960);
+            } else if (films[f].kind == START) {
+                make_edits(whole, path, 0, 40, 160, 1560);
+            } else if (films[f].kind == LONGER) {
+                make_edits(whole, path, 0, 2240, 0, 2240);
+            } else if (films[f].kind == OVERLAP) {
+                make_edits(whole, path, 0, 520, 320, 520);
+            } else if (films[f].kind == THREE) {
+                make_edits(whole, path, 0, 2800, 2360, 4800);
+                repeat_first(path);
+            } else if (films[f].kind == OPEN_THREE) {
+                make_edits(whole, path, 0, 3360, 1200, 3600);
+                repeat_first(path);
+            } else if (films[f].kind == TWICE) {
+                make_edits(whole, path, 800, 2000, 1400, 2000);
+            } else {
+                make_edits(whole, path, 800, 1040, 2480, 1040);
+            }
+            unlink(whole);
+        } else if (films[f].kind == LATE) {
+            EQ(copy_with(first, path, PION_FFMPEG_COPY_ALL, "v", "setts=pts=PTS:dts=DTS-1/TB"), 0);
+        } else if (films[f].kind == AFTER) {
+            make_frames(at(whole, "next_whole.asf"), films[f].how, films[f].len, 4000000, NEXT_FRAMES);
+            EQ(copy_with(whole, path, PION_FFMPEG_COPY_ALL, "v", "setts=ts=TS+0.01/TB"), 0);
+            unlink(whole);
+        } else if (films[f].kind == TINY) {
+            make_tiny_of(path, 0, NEXT_FRAMES, 0, 1000);
+        } else {
+            make_frames(path, films[f].how, films[f].len, 4000000, NEXT_FRAMES);
+            if (films[f].kind == FEW) {
+                few_cues(path, 5);
+            }
+        }
+        int n = keys_of(path, keys, pictures, &count, &cut), end = 0;
+        if (films[f].kind == BROKEN || films[f].kind == SHIFT_CUT) {
+            int64_t len = 0;
+            uint8_t *data = slurp(path, &len);
+            CHECK(cut > 0 && cut < len);
+            put_file(path, data, cut);
+            free(data);
+            CHECK(keys_of(path, keys, pictures, &count, &cut) == n - 1);
+            n--;
+            end = PION_FFMPEG_E_INPUT_CUT;
+        }
+        CHECK(n >= 3);
+        // Each one with a fresh reader too: what another jump has read of the file may help, or mislead. Its sound comes with it. The
+        // last of these readers has seen the beginning and the end of the film, but nothing between them.
+        int silent = films[f].kind == TINY || films[f].kind == HUSHED || films[f].kind == TS_ALONE || (films[f].kind >= EDITS && films[f].kind <= OPEN_THREE) ||
+                     (films[f].kind >= TIMED && films[f].kind <= FRAG);
+        for (int i = 0; i <= n; i++) {
+            int k = i < n ? i : n / 2, at = 0;
+            while (pictures[at].pts < keys[k]) {
+                at++;
+            }
+            int64_t fresh = reader(path, 1, 1), begins[3] = {0, PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN}; // by PION_FFMPEG_KIND_*
+            CHECK(fresh > 0);
+            if (i == n) {
+                EQ(pion_ffmpeg_reader_seek_keyframe(fresh, 0), 1);
+                EQ(pion_ffmpeg_reader_seek(fresh, keys[n - 1]), 0);
+            }
+            int seeks = SEEKS();
+            EQ(pion_ffmpeg_reader_seek_keyframe(fresh, keys[k]), 1);
+            CHECK(SEEKS() - seeks <= NEXT_SEEKS);
+            while (begins[1] == PION_FFMPEG_UNKNOWN || (!silent && begins[2] == PION_FFMPEG_UNKNOWN)) {
+                CHECK(pion_ffmpeg_reader_next(fresh, &out, info) > 0);
+                pion_ffmpeg_free(out);
+                if (begins[info[0]] == PION_FFMPEG_UNKNOWN) {
+                    begins[info[0]] = info[1];
+                }
+            }
+            CHECK(llabs(begins[1] - keys[k]) <= 1);
+            CHECK(silent || (begins[2] > pictures[at].dts - 50000 && begins[2] < keys[k] + 50000));
+            EQ(pion_ffmpeg_reader_close(fresh), 0);
+        }
+        int64_t r = reader(path, 1, 0);
+        CHECK(r > 0);
+        // Even the first picture can be decoded before the file's start time. In ASF the way back to it is one of its own.
+        if (films[f].kind == FRAG || films[f].kind == TS_ALONE || films[f].kind == AFTER) {
+            EQ(films[f].kind == AFTER ? 1 - pion_ffmpeg_reader_seek(r, 0) : pion_ffmpeg_reader_seek_keyframe(r, 0), 1);
+            CHECK(pion_ffmpeg_reader_next(r, &out, info) > 0);
+            pion_ffmpeg_free(out);
+            EQ(info[1], keys[0]);
+        }
+        for (int i = -2; i < n; i++) {
+            int k = i == -2 ? n - 1 : i == -1 ? n / 2 : i; // first two before which FFmpeg may know nothing yet
+            for (size_t o = 0; o < sizeof(off) / sizeof(off[0]); o++) {
+                int64_t asked = keys[k] + off[o];
+                if (asked < 0) {
+                    continue;
+                }
+                int to = 0, read = READ(), seeks = SEEKS();
+                while (to < n && keys[to] < asked - 1) {
+                    to++;
+                }
+                EQ(pion_ffmpeg_reader_seek_keyframe(r, asked), to < n);
+                CHECK(SEEKS() - seeks <= NEXT_SEEKS);
+                CHECK(to < n || none == 0 || films[f].kind != IN_ORDER || SEEKS() == seeks);
+                none += to == n;
+                if (to < n) {
+                    most = FFMAX(most, READ() - read);
+                    CHECK(pion_ffmpeg_reader_next(r, &out, info) > 0);
+                    pion_ffmpeg_free(out);
+                    CHECK(llabs(info[1] - keys[to]) <= 1);
+                }
+            }
+        }
+        EQ(none, 4); // two offsets behind the last one, both times
+        CHECK(films[f].read == 0 || most <= films[f].read);
+        for (int k = 0; k < n; k++) {
+            int at = 0;
+            while (at < count && pictures[at].pts < keys[k]) {
+                at++;
+            }
+            EQ(pion_ffmpeg_reader_seek_keyframe(r, keys[k]), 1);
+            int got;
+            while ((got = pion_ffmpeg_reader_next(r, &out, info)) > 0) {
+                pion_ffmpeg_free(out);
+                CHECK(at < count);
+                CHECK(llabs(info[1] - pictures[at].pts) <= 1);
+                at++;
+            }
+            EQ(got, end);
+            EQ(at, count);
+        }
+        EQ(pion_ffmpeg_reader_seek_keyframe(r, keys[n - 1] + 2), 0); // none comes any more, and that changes nothing
+        EQ(pion_ffmpeg_reader_next(r, &out, info), end);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        if (f > 0) {
+            unlink(path);
+        }
+    }
+    unlink(first);
+}
+
+// In ASF the way back to the beginning is one of its own, whether sound is read or not: behind a jump to a byte FFmpeg goes on as if it
+// were still within the packet where it was, and the first keyframe does not come. FFmpeg writes there only when each picture is decoded,
+// so this looks at the picture.
+static void test_next_first(void) {
+    char whole[512], path[512];
+    if (av_guess_format(NULL, at(path, "next_first.asf"), NULL) == NULL) {
+        printf("skipped: next keyframe first, not in this build\n");
+        return;
+    }
+    make_frames(at(whole, "next_first.mkv"), NAMES("\0\0mpeg4\0\0g=6\nbf=2\nsc_threshold=1000000000\0" AAC), 4000000, FRAMES);
+    EQ(copy_with(whole, path, PION_FFMPEG_COPY_ALL, "v", "setts=ts=TS+0.04/TB"), 0); // the pictures begin after the sound
+    int64_t warm = reader(path, 1, 0), info[16];
+    CHECK(warm > 0);
+    for (int i = 0; i < 4; i++) {
+        int64_t r = i < 2 ? reader(path, 1, 0) : warm;
+        int grey = 0;
+        uint8_t red[4];
+        CHECK(r > 0);
+        EQ(pion_ffmpeg_reader_seek_keyframe(r, i % 2 * 10000), 1);
+        CHECK(picture(r, info, &grey, red) && near(grey, 20, 6));
+        if (r != warm) {
+            EQ(pion_ffmpeg_reader_close(r), 0);
+        }
+    }
+    EQ(pion_ffmpeg_reader_close(warm), 0);
+    unlink(path);
+    unlink(whole);
+}
+
+// A search ends as soon as the input does not come any more, and nobody goes back to where the reader was: each jump would only ask for
+// more of it.
+static void test_next_lost(void) {
+    static const int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1};
+    static const struct {
+        const char *name, *how;
+        int64_t first, then; // asked for in the half that comes (-1: nothing is), and in the one that does not
+    } films[] = {
+        {"next_lost.mp4", "movflags=faststart", 1000000, 5000000}, // with an index in order
+        {"next_lost_twice.mp4", "movflags=faststart", 1000000, 7000000}, // and with one that goes back
+        {"next_lost.mkv", NULL, -1, 5000000}, // its index is the last thing in the file, and the first that a search needs
+        {"next_lost.flv", NULL, -1, 5000000}, // without one FFmpeg reads on, then jumps back to its only keyframe, too far for its buffer
+    };
+    char path[512];
+    int64_t times[180], info[16];
+    uint8_t *out = NULL;
+    for (int i = 0; i < 180; i++) {
+        times[i] = (30 + i) * 3000; // from a second on, for which an MP4 has an edit of its own
+    }
+    for (int f = 0; f < 4; f++) {
+        at(path, films[f].name);
+        if (f < 3) {
+            timed_video(path, NULL, films[f].how, 90000, times, times, 180, 10, 0);
+        } else if (avcodec_find_encoder_by_name("flv") != NULL) {
+            make_frames(path, NAMES("flv\0\0flv\0\0g=200\nsc_threshold=1000000000\0" AAC), 4000000, 180);
+        } else {
+            printf("skipped: next keyframe lost, flv, not in this build\n");
+            break;
+        }
+        if (f == 1) {
+            two_edits(path, 0, 4000, 2000, 4000);
+        }
+        int64_t len = 0;
+        uint8_t *data = slurp(path, &len);
+        int64_t from = f < 2 ? find_box(data, len, "mdat") - data : 0; // of the pictures
+        server_t v;
+        pthread_t t;
+        server(data, len, 977, 60000, NULL, &v);
+        v.stop = from + (len - from) / 2;
+        v.then = 1;
+        CHECK(pthread_create(&t, NULL, serve, &v) == 0);
+        int64_t r = pion_ffmpeg_reader_open_feed(v.feed, cfg);
+        CHECK(r > 0);
+        CHECK(films[f].first < 0 || pion_ffmpeg_reader_seek_keyframe(r, films[f].first) == 1);
+        int seeks = SEEKS();
+        EQ(pion_ffmpeg_reader_seek_keyframe(r, films[f].then), PION_FFMPEG_E_FEED_FAILED);
+        CHECK(SEEKS() - seeks <= 1);
+        EQ(pion_ffmpeg_reader_next(r, &out, info), PION_FFMPEG_E_FEED_FAILED);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        pthread_join(t, NULL);
+        EQ(pion_ffmpeg_feed_close(v.feed), 0);
+        free(data);
+        unlink(path);
+    }
+}
+
 // The films that more than one test reads.
 static void make_films(void) {
     char from[512], to[512];
@@ -10218,6 +10641,9 @@ static const test_t TESTS[] = {
     {test_lossless, "lossless", ONE_THREAD},
     {test_video_skip_before, "video skip before", ONE_THREAD},
     {test_video_decode_catchup, "video decode catchup", ONE_THREAD},
+    {test_next_keyframe, "next keyframe", ONE_THREAD},
+    {test_next_first, "next keyframe first", ONE_THREAD},
+    {test_next_lost, "next keyframe lost", MAY_WAIT},
     {test_frame_rate, "frame rate", ONE_THREAD},
     {test_upright, "upright", ONE_THREAD},
     {test_rgba_exact, "rgba exact", ONE_THREAD},

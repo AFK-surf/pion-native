@@ -204,10 +204,7 @@ static int read_whole(reader_t *r, AVPacket *pkt) {
                 return AVERROR_EOF;
             }
             if (left < 0) {
-                left = 0;
-                for (unsigned i = 0; i < r->fmt->nb_streams && r->lacks; i++) {
-                    left += avformat_index_get_entries_count(r->fmt->streams[i]);
-                }
+                left = r->lacks ? count_indexed(r) : 0;
             }
             if (left-- > 0) {
                 continue;

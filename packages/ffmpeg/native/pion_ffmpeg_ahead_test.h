@@ -253,9 +253,12 @@ static void test_sound_ahead(void) {
 
 #if defined(PION_FFMPEG_TESTING)
 int pion_ffmpeg_test_seeks(void);
+int pion_ffmpeg_test_read(void);
 #define SEEKS() pion_ffmpeg_test_seeks()
+#define READ()  pion_ffmpeg_test_read()
 #else
 #define SEEKS() 0
+#define READ()  0
 #endif
 
 // Sound that pauses, or is over long before the pictures, does not come behind many a jump, and may yet lie before that place. In a

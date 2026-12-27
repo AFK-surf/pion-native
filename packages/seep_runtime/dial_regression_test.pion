@@ -35,15 +35,16 @@ fn test_wss_family_fallback(w : World, silent : Bool) -> Unit {
     io_println(w, "skip WSS family fallback: localhost needs IPv4 and IPv6")
     return
   }
-  let prefer_v6 = addresses[0].contains(":")
+  // std/dial's pion_dial_interleave (POSIX and Windows) always tries AF_INET6
+  // before AF_INET regardless of getaddrinfo order.
   let v4 = tcp_listen(w, "127.0.0.1", 0)
   expect(v4 >= 0, "bind IPv4 test listener")
   let port = tcp_local_port(w, v4)
   let v6 = unsafe { test_listen_ipv6(port) }
   if v6 < 0 { tcp_close(w, v4); panic("bind IPv6 test listener") }
   expect(unsafe { test_ipv6_port(v6) } == port, "both listeners use the same test port")
-  let bad = if prefer_v6 { v6 } else { v4 }
-  let good = if prefer_v6 { v4 } else { v6 }
+  let bad = v6
+  let good = v4
   guard net::tcp_set_nonblock_result(w, good, true).is_ok() &&
   net::waker_new(w) is Ok(waker) &&
   base64::hex_decode(test_wss_leaf_der_hex) is Ok(leaf) &&
@@ -53,17 +54,33 @@ fn test_wss_family_fallback(w : World, silent : Bool) -> Unit {
   let leaf_imm = leaf.to_imm()
   let seed_imm = seed.to_imm()
   let rejected = AtomicInt::new(0)
+  let bad_ready : Channel[Bool] = Channel::new(1)
   let primary_done : Channel[Bool] = Channel::new(1)
   scope(w, fn(s) {
     spawn(s, fn() {
       guard net::tcp_set_nonblock_result(w, bad, true).is_ok() &&
       net::poller_new(w) is Ok(poller) && net::poller_add(w, poller, bad, net::EV_READ)
       else { panic("prepare primary listener") }
-      if net::poller_wait_result(w, poller, 2200) is net::WaitResult::Ready(_) &&
-      net::tcp_accept_nb_result(w, bad) is net::AcceptResult::Accepted(sock) {
-        rejected.store(1)
-        if silent { let _ = primary_done.recv_timeout(4200L) }
-        tcp_close(w, sock)
+      let _ = bad_ready.send(true)
+      let wait_deadline = monotonic_ms() + 2200L
+      while true {
+        let remaining = wait_deadline - monotonic_ms()
+        if remaining <= 0L { break }
+        match net::poller_wait_result(w, poller, remaining.to_int()) {
+          net::WaitResult::Ready(_) =>
+          match net::tcp_accept_nb_result(w, bad) {
+            net::AcceptResult::Accepted(sock) => {
+              rejected.store(1)
+              if silent { let _ = primary_done.recv_timeout(4200L) }
+              tcp_close(w, sock)
+              break
+            }
+            net::AcceptResult::WouldBlock => continue
+            net::AcceptResult::Error => break
+          }
+          net::WaitResult::Timeout => break
+          net::WaitResult::Error => break
+        }
       }
       net::poller_close(w, poller)
       tcp_close(w, bad)
@@ -76,6 +93,14 @@ fn test_wss_family_fallback(w : World, silent : Bool) -> Unit {
       let tls = tls13::ServerConfig::{..tls13::ServerConfig::new([cert]), alpn: ["http/1.1"]}
       serve_relay_loop_with_tls(w, good, waker, relay, core, Some(tls))
     })
+    match bad_ready.recv_timeout(2000L) {
+      Ok(Some(true)) => ()
+      _ => {
+        let _ = primary_done.send(true)
+        relay.stop(w)
+        panic("primary listener did not become ready")
+      }
+    }
     let req = seep::MeetRequest::{role: .Listen, slot: rand_bytes(32), mac: None}
     let trust = WssTrustMode::PinnedLeafSha256(crypto::sha256(leaf), Some("example.com"))
     let endpoint = "wss://localhost:" + port.to_string()
@@ -83,11 +108,14 @@ fn test_wss_family_fallback(w : World, silent : Bool) -> Unit {
     let _ = primary_done.send(true)
     match result {
       Ok(stream) => stream.close(w)
-      Err(err) => panic("alternate family WSS dial: " + err.to_string())
+      Err(err) => {
+        relay.stop(w)
+        panic("alternate family WSS dial: " + err.to_string())
+      }
     }
     relay.stop(w)
-    expect(rejected.load() == 1, "first family established TCP before TLS failed")
   })
+  expect(rejected.load() == 1, "first family established TCP before TLS failed")
 }
 
 test "WSS dials the other address family after primary TLS fails" (w : World) {

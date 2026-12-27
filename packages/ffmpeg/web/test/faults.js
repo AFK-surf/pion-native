@@ -678,12 +678,13 @@ const SAYS_REORDER = Uint8Array.from('6764001eac2cac0a02ff9610000003001000000303
 
 // `encoder`: it cannot be configured (`after` 0), or gives up after that many pictures. With `of` only the one of that number.
 // `drop`: silently swallows the `at`-th encoded chunk without raising an error (simulates realtime VBV frame drops).
+// For `drop` and `badts` give `width` to spoil the film without spending a fault on the small test pictures.
 // `badts`: alters the `at`-th encoded chunk's timestamp (simulates timestamp mismatch).
 // `range`: rewrites the `at`-th keyframe's Annex B SPS `video_full_range_flag` (simulates Safari full-range encoding).
 // `onekey`: it makes no key picture but the first.
 // `reorder`: an encoder that gives every other picture before the one ahead of it, as one with B pictures
 // does. With `always` it does so in the Baseline profile too, which has none. With `says` its headers say so, as Firefox's do
-// on Windows and Linux, and with `alone` the browser has no Baseline.
+// on Windows and Linux, and with `alone` the browser has no Baseline. With `width` only swaps at that width count.
 if (typeof VideoEncoder !== 'undefined') {
   const Real = VideoEncoder;
   self.VideoEncoder = class extends Real {
@@ -707,7 +708,7 @@ if (typeof VideoEncoder !== 'undefined') {
           }
           if (this.state === 'closed') return;
           const drop = armed.get('drop');
-          if (drop !== undefined && given === drop.at) {
+          if (drop !== undefined && (drop.width ?? this.width) === this.width && given === drop.at) {
             if (!drop.always) take('drop');
             return;
           }
@@ -725,7 +726,7 @@ if (typeof VideoEncoder !== 'undefined') {
             }
           }
           const badts = armed.get('badts');
-          if (badts !== undefined && (badts.every || given === badts.at)) {
+          if (badts !== undefined && (badts.width ?? this.width) === this.width && (badts.every || given === badts.at)) {
             if (!badts.every && !badts.always) take('badts');
             const copy = new Uint8Array(chunk.byteLength);
             chunk.copyTo(copy);
@@ -742,7 +743,7 @@ if (typeof VideoEncoder !== 'undefined') {
           }
           if (!this.reorders || chunk.type === 'key') return output(chunk, meta);
           if (held === null) return void (held = chunk);
-          counts.swapped++;
+          if ((armed.get('reorder')?.width ?? this.width) === this.width) counts.swapped++;
           output(chunk);
           output(held);
           held = null;
@@ -774,6 +775,7 @@ if (typeof VideoEncoder !== 'undefined') {
         if (!encFault.always) take('encoder');
         throw new DOMException('Not now.', 'NotSupportedError');
       }
+      this.width = config.width;
       const fault = armed.get('reorder');
       this.reorders = fault !== undefined && (fault.always || !config.codec.startsWith('avc1.42'));
       return super.configure(config);

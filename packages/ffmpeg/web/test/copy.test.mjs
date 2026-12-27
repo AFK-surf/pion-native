@@ -2075,7 +2075,7 @@ test('always-on frame-count and timestamp integrity gates catch silent encoder d
     const r = await page.run(async ({ name, editSpec, options, fault }) => {
       const own = faulty();
       try {
-        own.fail('exporter', fault);
+        own.fail('exporter', { ...fault, width: 640 });
         const media = await own.open(await bytes(name));
         try {
           const { file, ...done } = await media.export(editSpec, { sink: 'memory', ...options });

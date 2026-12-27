@@ -222,7 +222,9 @@ async function encodes(config) {
 
 const brokenEncoders = new Set();
 const preferredEncoders = new Map();
-const reorders = new Map(); // how many pictures an encoder says that it puts ahead of others, null where it does not say
+const ORDER_WAIT_MS = 500; // time with only the fifth test picture left in the queue
+// The header's reorder count, null where it says nothing, or 'waiting' when the last test picture never got in.
+const reorders = new Map();
 
 /** Key identifying an H.264/HEVC encoder profile, acceleration, and latency configuration within this page. */
 export function encoderKey(config) {
@@ -312,9 +314,11 @@ export const triedSize = ({ width = 256, height = 256 }) => [width, height].map(
 
 /**
  * The key picture that the browser's encoder makes of `frame`, as `{ raw, desc, annexb }`, or null where it fails.
- * Rejects where nothing comes, with `stalled`, and with the reason of `signal`.
+ * The order test submits the same small picture five times. Only the first key picture is used.
+ * Rejects with `waiting` when the encoder takes four but leaves the fifth queued with no output, with `stalled`
+ * when the ordinary stall watch expires, or with the reason of `signal`.
  */
-export async function encodeOne(codec, config, frame, signal) {
+export async function encodeOne(codec, config, frame, signal, probeOrder = false) {
   let raw = null;
   let desc = null;
   let failed = false;
@@ -335,8 +339,14 @@ export async function encodeOne(codec, config, frame, signal) {
   const over = new Promise((_, reject) => {
     onAbort = () => reject(signal.reason);
     timer = setInterval(() => {
-      if (watch.tick(encoder.encodeQueueSize, performance.now())) reject(Object.assign(new Error('the encoder gives nothing'), { stalled: true }));
-    }, STALL_TICK_MS);
+      const queued = encoder.encodeQueueSize;
+      if (watch.tick(queued, performance.now())) reject(Object.assign(new Error('the encoder gives nothing'), { stalled: true }));
+      // Some encoders take four pictures but give none until flush. With the fifth still waiting,
+      // flush cannot start either. Prefer Baseline in that case without marking this encoder broken.
+      if (probeOrder && watch.outCount === 0 && queued === 1 && watch.stalledMs >= ORDER_WAIT_MS) {
+        reject(Object.assign(new Error('the last test picture is waiting'), { waiting: true }));
+      }
+    }, probeOrder ? ORDER_WAIT_MS / 5 : STALL_TICK_MS);
   });
   over.catch(() => {});
   signal?.addEventListener('abort', onAbort);
@@ -345,6 +355,15 @@ export async function encodeOne(codec, config, frame, signal) {
     encoder.configure(config);
     encoder.encode(frame, { keyFrame: true });
     watch.fed(encoder.encodeQueueSize, performance.now());
+    for (let i = 1; probeOrder && i < 5; i++) {
+      const next = new VideoFrame(frame, { timestamp: Math.round((i * 1e6) / (config.framerate ?? 30)) });
+      try {
+        encoder.encode(next);
+        watch.fed(encoder.encodeQueueSize, performance.now());
+      } finally {
+        next.close();
+      }
+    }
     watch.flushing(encoder.encodeQueueSize, performance.now());
     await Promise.race([encoder.flush(), over]);
     return failed || raw === null ? null : { raw, desc, annexb: normalizeBridgeChunk(codec, raw, true, desc) };
@@ -357,9 +376,9 @@ export async function encodeOne(codec, config, frame, signal) {
 
 /**
  * The encoder for what is written as it comes: `config`, or what comes next where its headers say that it puts pictures
- * ahead of others, as Firefox's does on Windows and Linux in all profiles but Baseline. A small picture tells that before
- * the first real one, once for each kind of encoder. Where the browser has nothing else it stays `config`, and the first
- * picture that comes too late ends it as ever.
+ * ahead of others, as Firefox's does on Windows and Linux in all profiles but Baseline. A short run of small pictures also
+ * checks that it can keep accepting pictures until the flush. Where the browser has nothing else it stays `config`,
+ * and the first late picture ends it as ever.
  */
 export async function inOrder(config, signal) {
   if (!/^avc1\.(?!42)/i.test(config?.codec)) return config;
@@ -369,17 +388,19 @@ export async function inOrder(config, signal) {
     let frame = null;
     try {
       frame = new VideoFrame(new Uint8Array((width * height * 3) >> 1).fill(128), { format: 'I420', codedWidth: width, codedHeight: height, timestamp: 0 });
-      const made = await encodeOne('h264', { ...config, width, height, bitrate: Math.min(config.bitrate, 500_000) }, frame, signal);
+      const made = await encodeOne('h264', { ...config, width, height, bitrate: Math.min(config.bitrate, 500_000) }, frame, signal, true);
       if (made !== null) reorders.set(key, h264SpsInfo(made.annexb)?.reorder ?? null);
     } catch (error) {
       if (signal?.aborted) throw signal.reason;
-      if (error.stalled) rememberBrokenEncoder(config);
+      if (error?.waiting) reorders.set(key, 'waiting');
+      if (error?.stalled) rememberBrokenEncoder(config);
     } finally {
       frame?.close();
     }
   }
   const isBroken = isBrokenEncoder(config);
-  if (!isBroken && !(reorders.get(key) > 0)) return config;
+  const count = reorders.get(key);
+  if (!isBroken && count !== 'waiting' && !(count > 0)) return config;
   const next = await nextEncoder(config);
   // A second High encoder can reorder too. When Baseline is unavailable, leave the usual fallback in place.
   if (!isBroken && !/^avc1\.42/i.test(next?.codec)) return config;

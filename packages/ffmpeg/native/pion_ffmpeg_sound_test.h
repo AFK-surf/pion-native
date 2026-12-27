@@ -848,6 +848,10 @@ static void test_sound_damage(void) {
         }
         int64_t h = takes(ASAN, round, 4) ? pion_ffmpeg_reader_open_bytes(data, len, cfg) : 0, info[9], n = 0;
         uint8_t *out = NULL;
+        // Damage to the header can leave a reader with pictures alone. Check what was selected before reading.
+        int64_t selected[4];
+        char format[PION_FFMPEG_NAME_CAP];
+        CHECK(h <= 0 || pion_ffmpeg_reader_info(h, selected, format) > 0);
         for (int i = 0, errors = 0; h > 0 && i < 3000 && errors < 50; i++) {
             seed = seed * 1103515245u + 12345u;
             int sound = (seed >> 16) % 50 < 40, wait = seed >> 24 & 1;
@@ -857,7 +861,9 @@ static void test_sound_damage(void) {
             errors += n < 0;
             pion_ffmpeg_free(out);
             if (n == 0 && !sound) {
-                EQ(pion_ffmpeg_reader_next_sound(h, 1, 1, &out, info), 0);
+                EQ(pion_ffmpeg_reader_next_sound(h, 1, 1, &out, info), selected[3] < 0 ? PION_FFMPEG_E_NO_STREAM : 0);
+                CHECK(out == NULL);
+                EQ(info[0], 0);
                 break;
             }
         }

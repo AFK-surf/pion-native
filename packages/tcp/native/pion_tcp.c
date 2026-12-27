@@ -143,7 +143,16 @@ void pion_tcpio_test_set_fault(int32_t site, int32_t error, int32_t skip);
 void pion_tcpio_test_set_fault(int32_t site, int32_t error, int32_t skip) {
     a_store64(&g_test_fault, (uint64_t)(uint32_t)site << 56 | (uint64_t)(uint32_t)skip << 32 | (uint32_t)error);
 }
+// Whoever comes to a site calls this first, and only then sees whether it fails there.
+typedef void (*pion_tcpio_test_visitor_t)(int32_t site);
+static pion_tcpio_test_visitor_t g_test_visitor = NULL;
+void pion_tcpio_test_set_visitor(pion_tcpio_test_visitor_t fn);
+void pion_tcpio_test_set_visitor(pion_tcpio_test_visitor_t fn) { __atomic_store_n(&g_test_visitor, fn, __ATOMIC_SEQ_CST); }
 static int fault_at(pion_tcpio_fault_t site) {
+    pion_tcpio_test_visitor_t visit = __atomic_load_n(&g_test_visitor, __ATOMIC_SEQ_CST);
+    if (visit != NULL) {
+        visit((int32_t)site);
+    }
     uint64_t w = a_load64(&g_test_fault);
     do {
         if (w >> 56 != (uint64_t)site) {
@@ -1991,7 +2000,7 @@ void pion_tcpio_test_interleave(pion_tcpio_addr_t *a, int32_t n) { interleave(a,
 #endif
 
 // Waits up to `ms` for any of `n` (> 0) attempts to be decided and marks those that are. Returns 0 or
-// an OS error.
+// an OS error: an interruption too, after which nothing is known of them.
 static int wait_connects(const pion_tcpio_fd_t *fds, uint8_t *decided, int32_t n, int ms) {
     memset(decided, 0, (size_t)n);
     int fault = fault_at(FAULT_WAIT);
@@ -2023,11 +2032,13 @@ static int wait_connects(const pion_tcpio_fd_t *fds, uint8_t *decided, int32_t n
         decided[i] = p[i].revents != 0;
     }
 #endif
-    int e = rc < 0 ? last_error() : 0;
-    return is_interrupted(e) ? 0 : e;
+    return rc < 0 ? last_error() : 0;
 }
 
 // The first of the addresses to connect, in `*won`. Returns 0 or a status: the last attempt's error.
+// The system may hold this thread up at any point, for longer than the delay between two attempts. So that
+// delay counts from the first look at the clock after an attempt began, and those under way are asked before
+// another one begins: the clock alone would open a second connection although the first one is there.
 static int32_t connect_any(pion_tcpio_job_t *j, const pion_tcpio_addr_t *addrs, int32_t count, pion_tcpio_item_t *won) {
     const int64_t ms = 1000000LL;
     pion_tcpio_fd_t fds[PION_TCP_MAX_ADDRS];  // attempts under way
@@ -2036,6 +2047,7 @@ static int32_t connect_any(pion_tcpio_job_t *j, const pion_tcpio_addr_t *addrs, 
     int32_t n = 0;
     int32_t next = 0;
     int64_t next_at = 0;                    // when to start `next`, attempts under way or not
+    int begun = 0;                          // an attempt, since the last look at the clock
     int32_t status = PION_TCP_E_TIMED_OUT;
     while (n > 0 || next < count) {
         int64_t now = 0;
@@ -2044,48 +2056,55 @@ static int32_t connect_any(pion_tcpio_job_t *j, const pion_tcpio_addr_t *addrs, 
             status = unread != 0 ? unread : PION_TCP_E_TIMED_OUT;
             break;
         }
-        if (next < count && now >= next_at) {
-            int e = start_connect(&addrs[next], &fds[n]);
-            if (e != 0) {
-                status = os_error(e);
-            } else {
-                to[n++] = next;
-                next_at = now + PION_TCP_STAGGER_MS * ms;
-            }
-            next++;
-            continue;
+        if (begun) {
+            next_at = now + PION_TCP_STAGGER_MS * ms;
+            begun = 0;
         }
+        int due = next < count && now >= next_at; // (always, when none is under way)
         int64_t until = now + PION_TCP_CANCEL_MS * ms;
         until = until < j->deadline ? until : j->deadline;
         until = next < count && next_at < until ? next_at : until;
-        int e = wait_connects(fds, decided, n, (int)((until - now + ms - 1) / ms));
+        int e = n > 0 ? wait_connects(fds, decided, n, due ? 0 : (int)((until - now + ms - 1) / ms)) : 0;
+        if (is_interrupted(e)) {
+            continue;
+        }
         if (e != 0) {
             status = os_error(e);
             break;
         }
-        for (int32_t i = n - 1; i >= 0; i--) {
+        int32_t left = 0; // attempts still under way
+        for (int32_t i = 0; i < n; i++) { // (of several that connected meanwhile, the one that began first wins)
             if (!decided[i]) {
+                fds[left] = fds[i];
+                to[left++] = to[i];
                 continue;
             }
-            pion_tcpio_fd_t fd = fds[i];
             const pion_tcpio_addr_t *peer = &addrs[to[i]];
-            n--;
-            memmove(&fds[i], &fds[i + 1], (size_t)(n - i) * sizeof(fds[0]));
-            memmove(&to[i], &to[i + 1], (size_t)(n - i) * sizeof(to[0]));
-            e = won->fd == PION_TCP_BAD_FD ? finish_connect(fd, peer, &won->local) : PION_TCP_SYS_REFUSED;
+            e = won->fd == PION_TCP_BAD_FD ? finish_connect(fds[i], peer, &won->local) : PION_TCP_SYS_REFUSED;
             if (e == 0) {
                 won->kind = KIND_STREAM;
-                won->fd = fd;
+                won->fd = fds[i];
                 won->peer = *peer;
                 continue;
             }
-            close_fd(fd);
+            close_fd(fds[i]);
             status = os_error(e);
             next_at = 0;
         }
+        n = left;
         if (won->fd != PION_TCP_BAD_FD) {
             status = 0;
             break;
+        }
+        if (due) {
+            e = start_connect(&addrs[next], &fds[n]);
+            if (e != 0) {
+                status = os_error(e);
+            } else {
+                to[n++] = next;
+                begun = 1;
+            }
+            next++;
         }
     }
     for (int32_t i = 0; i < n; i++) {

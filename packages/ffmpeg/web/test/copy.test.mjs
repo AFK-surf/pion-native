@@ -284,6 +284,29 @@ test('parts that start and end at closed groups are joined without a new picture
   }
 });
 
+test('a copy lacks no sound that the file has ahead of its pictures', async () => {
+  // As films are sent live: each second of sound comes 1.5 s before the pictures that it belongs to.
+  for (const ext of ['mkv', 'ts']) {
+    const file = `ahead.${ext}`;
+    // Without the run-in of the sound both begin at once in MPEG-TS too, or no cut would lie at a picture.
+    await ffmpeg('-stream_loop', '3', '-i', at('closed264-silent.mp4'), '-stream_loop', '3', '-i', at('beeps.wav'), '-map', '0:v', '-map', '1:a',
+      '-c:v', 'copy', '-c:a', 'aac', ...(ext === 'ts' ? ['-bsf:a', 'noise=drop=lt(pts\\,0)'] : []), '-audio_preload', '1500000', '-max_interleave_delta', '0', at(file));
+    // From one key picture to another; then between them, where the pictures up to the next one are encoded.
+    for (const [parts, meant] of [
+      [[[2_400_000, 2_880_000], [5_760_000, 6_720_000]], [100, 580, 1060]],
+      [[[2_600_000, 3_640_000], [5_960_000, 6_520_000]], [380, 860, 1420]],
+    ]) {
+      const out = await exported(file, edit(parts));
+      assert.deepEqual([out.copied, out.fellBack], [true, null], file);
+      // The plan has to look for the sound as the export does, or it says that it cannot be copied, as it always does of AAC in MPEG-TS.
+      if (ext === 'mkv') assert.deepEqual([out.plan.copy.sound, out.sound], ['copy', 'copy'], JSON.stringify(out.plan.copy));
+      const heard = await beeps(out.path);
+      // Copied packets go in as they are, which puts the sound of a part up to half of one beside its pictures.
+      assert.ok(heard.length === meant.length && heard.every((ms, i) => Math.abs(ms - meant[i]) <= 13), `${file}: beeps at ${heard} instead of ${meant}`);
+    }
+  }
+});
+
 test('smart-cut audio leaks zero deleted sound across a cut boundary', async () => {
   // Keep [0, 480ms] (silent) and [1440ms, 1920ms] (silent), cut out [480ms, 1440ms] (loud 1.5 kHz tone).
   await ffmpeg('-f', 'lavfi', '-i', "aevalsrc='if(between(t,0.48,1.44),0.8*sin(2*PI*1500*t),0)':s=48000:d=1.92", at('middle-loud.wav'));

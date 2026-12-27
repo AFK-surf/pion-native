@@ -357,6 +357,7 @@ int64_t pion_ffmpeg_inspect_open(const char *path, int64_t path_len, const uint8
                 }
             }
         }
+        int hears = stream < 0 || r->fmt->streams[stream]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
         int64_t target = start_us + r->start_us;
         // Containers like Matroska cannot seek to negative timestamps; when the stream starts below 0
         // and the target is still <= 0, stay at the beginning instead of jumping forward to timestamp 0.
@@ -364,9 +365,11 @@ int64_t pion_ffmpeg_inspect_open(const char *path, int64_t path_len, const uint8
             int s_rc;
             if (vs >= 0) {
                 r->video.index = vs;
-                s_rc = go_to(r, target);
+                s_rc = go_to(r, target, decode ? target : PION_FFMPEG_UNKNOWN);
                 r->video.index = -1;
-            } else if (stream >= 0 && r->fmt->streams[stream]->time_base.num > 0) {
+            } else if (hears) {
+                s_rc = go_to(r, target, target);
+            } else if (r->fmt->streams[stream]->time_base.num > 0) {
                 // Seek directly on the requested non-video stream so containers like FLV do not
                 // seek on an earlier-ending default video stream (works across FFmpeg 5.1..9.1).
                 forget_end(r);
@@ -1098,7 +1101,7 @@ static int32_t inspect_next_frame(inspect_t *in, int64_t *info, char *names, int
             in->max_dts_us = dts_us;
             in->has_max_dts = 1;
         }
-        if (in->need_key_stream >= 0) {
+        if (in->need_key_stream >= 0 && st->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) { // sound of that time may lie before it
             if (si == in->need_key_stream && (in->pkt->flags & AV_PKT_FLAG_KEY) != 0) {
                 in->need_key_stream = -1;
             } else {

@@ -114,6 +114,8 @@ static void forget_end(reader_t *r) {
     r->cut = r->half = r->lacks = 0;
     r->last_size = 0;
     memset(r->given, 0, sizeof(r->given));
+    r->base_us = r->sound_us = r->lead_us = PION_FFMPEG_UNKNOWN;
+    forget_seen(r);
 }
 
 // Whether each stream that is read gave the last whole packet that the index knows of, or has none. Then all that is left

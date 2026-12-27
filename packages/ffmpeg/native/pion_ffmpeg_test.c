@@ -4336,8 +4336,8 @@ typedef struct server {
     int64_t piece;     // bytes at a time
     int64_t stop;      // after that many bytes it does `then`; -1 = never
     int then;          // 0: it leaves without a word, 1: `feed_fail`, 2: it stays, but gives no more
-    int64_t sent, last_offset;
-    int ranges, over;
+    int64_t sent, last_offset, longest; // `longest`: of the ranges that it was asked for
+    int over;
 } server_t;
 
 // It has 32 bits for each sample: of a WAV with 16 FFmpeg reads 32 packets, whenever one is opened, to see whether they
@@ -4376,8 +4376,8 @@ static void *serve(void *arg) {
     int rc = 0;
     while ((rc = pion_ffmpeg_feed_next(v->feed, range)) == 1) {
         CHECK(range[0] >= 0 && range[1] > 0 && range[1] <= 2 << 20 && range[0] + range[1] <= v->len);
-        v->ranges++;
         v->last_offset = range[0];
+        v->longest = FFMAX(v->longest, range[1]);
         for (int64_t from = range[0]; from < range[0] + range[1];) {
             // Up to the end of the input, as a server does that was asked without an end.
             int64_t n = v->len - from < v->piece ? v->len - from : v->piece;
@@ -4523,9 +4523,12 @@ static void test_feed(void) {
         EQ(WAVE_HEAD + 2 * pos, LONG);
         EQ(pion_ffmpeg_reader_seek(r, 0), 0);
     }
-    CHECK(v.ranges < 40); // long ones, once it goes on and on
     EQ(pion_ffmpeg_reader_close(r), 0);
     pthread_join(t, NULL);
+    // Long ones, once it goes on and on, and each piece about once a round. How many they are depends on who is faster: from
+    // the second round on they end where a piece is still here.
+    EQ(v.longest, 2 << 20);
+    CHECK(v.sent <= 3 * LONG);
     EQ(pion_ffmpeg_feed_close(v.feed), 0);
     server(NULL, LONG, 4096, 60000, &t, &v);
     r = pion_ffmpeg_reader_open_feed(v.feed, sound_only);
@@ -8119,6 +8122,15 @@ static void test_delay(void) {
             CHECK(sounds_again(late, 0, begins[k][0] < 0 ? 3 : 2, 0).first < 100000);
             EQ(remove(late), 0);
         }
+        if (i == 1) { // so it is in Ogg, from a time as well that lies before the sound by which FFmpeg goes
+            moved(all, at(late, "order.ogg"), begins[2], NULL, 0, 0);
+            CHECK(sounds_again(late, 0, 3, 0).first < 100000);
+            r = film(late, 0, 3);
+            EQ(pion_ffmpeg_reader_seek(r, 100000), 0);
+            CHECK(all_sound(r).first < 130000);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+            EQ(remove(late), 0);
+        }
         // The first track has its first keyframe later than it begins: until then the other one is heard.
         moved(all, at(late, "order.mkv"), (const int64_t[]){0, 0, 0, -1}, (const int64_t[]){0, 300000, 0, 0}, 0, 0);
         r = film(late, 0, 2);
@@ -9541,6 +9553,7 @@ static int lacks_chip(int hevc) { return !vt_decodes(hevc ? kCMVideoCodecType_HE
 #include "pion_ffmpeg_opengop_test.h"
 #include "pion_ffmpeg_transcode_test.h"
 #include "pion_ffmpeg_hw_tc_test.h"
+#include "pion_ffmpeg_ahead_test.h"
 #include "pion_ffmpeg_why_test.h"
 #include "pion_ffmpeg_crew_test.h"
 #include "pion_ffmpeg_rgba_test.h"
@@ -10244,11 +10257,21 @@ static const test_t TESTS[] = {
     {test_delay_of_a_packet, "delay of a packet", ONE_THREAD},
     {test_delay_unspent, "delay unspent", ONE_THREAD},
     {test_delay_late_pictures, "delay with late pictures", ONE_THREAD},
+    {test_sound_ahead, "sound ahead", ONE_THREAD},
+    {test_sound_pauses, "sound pauses", ONE_THREAD},
+    {test_sound_sought_again, "sound sought again", ONE_THREAD},
+    {test_sound_sought_no_more, "sound sought no more", ONE_THREAD},
+    {test_sounds_apart, "sounds apart", ONE_THREAD},
+    {test_pause_in_page, "pause in a page", ONE_THREAD},
+    {test_last_page, "last page", ONE_THREAD},
+    {test_flac_in_ogg, "FLAC in Ogg", ONE_THREAD},
+    {test_wma_alone, "WMA alone", ONE_THREAD},
     {test_no_index, "no index", ONE_THREAD},
     {test_damaged, "damaged", ONE_THREAD},
     {test_hardware, "hardware", ONE_THREAD | HEAVY},
     {test_device_lost_times, "device lost times", ONE_THREAD},
 #if defined(PION_FFMPEG_TESTING)
+    {test_seeks_once, "seeks once", ONE_THREAD},
     {test_hevc_tag, "hevc tag", ONE_THREAD},
     {test_cut_edges, "cut edges", ONE_THREAD},
     {test_told_matrix, "told matrix", ONE_THREAD},
@@ -10417,6 +10440,7 @@ static const test_t TESTS[] = {
     {test_transcode_copied, "transcode copied", HEAVY},
     {test_transcode_cut_off, "transcode cut off", HEAVY},
     {test_transcode_ahead, "transcode ahead", 0},
+    {test_transcode_sound_ahead, "transcode sound ahead", 0},
     {test_transcode_along, "transcode along", 0},
     {test_copied_shape, "transcode shape", 0},
     {test_why, "why", 0},

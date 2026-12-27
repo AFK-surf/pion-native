@@ -416,9 +416,9 @@ for (const by of ['browser', 'ffmpeg']) {
   });
 }
 
-// The first channel of a file, at its rate.
+// The first channel of a file at 48 kHz: where the browser has no encoder for sound, FFmpeg's keeps to the rate of the source.
 const waveOf = async (path) => {
-  const { stdout } = await ffmpeg('-i', path, '-ac', '1', '-f', 'f32le', '-');
+  const { stdout } = await ffmpeg('-i', path, '-ac', '1', '-ar', '48000', '-f', 'f32le', '-');
   return new Float32Array(stdout.buffer.slice(stdout.byteOffset, stdout.byteOffset + stdout.length));
 };
 
@@ -578,6 +578,51 @@ test('a part has its sound from the cut on where its file says a little later of
   const wave = await waveOf(path);
   const loud = Array.from({ length: 100 }, (_, i) => Math.sqrt(wave.subarray((30 + i) * 480, (31 + i) * 480).reduce((sum, x) => sum + x * x, 0) / 480));
   assert.ok(Math.min(...loud) > 0.7 * Math.max(...loud), `each 10 ms from 0.3 s on: ${loud.map((x) => x.toFixed(3))}`);
+});
+
+/** That the tone of `samples`, at 48 kHz, is there without a gap: `[from, to, hz]` for each stretch, in seconds. */
+function hasTones(samples, tones, what) {
+  for (const [from, to, hz] of tones) {
+    for (let at = Math.round(from * 48000); at + 4800 <= Math.round(to * 48000); at += 4800) {
+      let [waves, below] = [0, false];
+      for (const x of samples.subarray(at, at + 4800)) {
+        if (x < -0.05) below = true;
+        else if (x > 0.05 && below) [waves, below] = [waves + 1, false];
+      }
+      assert.ok(Math.abs(waves * 10 - hz) <= 30, `${what}: ${waves * 10} Hz at ${at / 48000} s instead of ${hz}`);
+    }
+  }
+}
+
+test('no sound is missing behind a cut where a file has it ahead of its pictures', async () => {
+  // Much of WMV is like this, and what was sent live: here by 1.5 s. FFmpeg seeks by the pictures, so it comes out behind all that.
+  const at = (name) => join(dir, name);
+  const ahead = ['-audio_preload', '1500000', '-max_interleave_delta', '0'];
+  const films = {
+    'ahead.mkv': ['-c:v', 'mpeg4', '-c:a', 'aac'],
+    'ahead.ts': ['-c:v', 'mpeg2video', '-c:a', 'mp2'],
+    'ahead.flv': ['-c:v', 'flv', '-c:a', 'aac'],
+    'ahead.wmv': ['-c:v', 'wmv2', '-c:a', 'wmav2', '-b:a', '128k', '-packet_size', '769'], // one of sound in each, else FFmpeg stops
+  };
+  await browserFile();
+  await Promise.all([
+    ...Object.entries(films).map(([name, codecs]) => ffmpeg(...SOURCE, ...codecs, '-q:v', '2', '-g', '25', ...ahead, at(name))),
+    ffmpeg('-i', at('h264.mp4'), '-c', 'copy', ...ahead, at('ahead-h264.mkv')),
+  ]);
+  // The tone of second s is (300 + 100 s) Hz, and none of the parts begins with a key picture.
+  const parts = [{ startUs: 3.32 * S, endUs: 4.02 * S }, { startUs: 1.2 * S, endUs: 2 * S }, { startUs: 4.6 * S, endUs: 5 * S }];
+  const tones = [[0, 0.6, 600], [0.7, 1.5, 400], [1.5, 1.9, 700]];
+  for (const name of [...Object.keys(films), 'ahead-h264.mkv']) {
+    const made = await exported(name, `from-${name}.mp4`, { parts });
+    assert.equal(made.decodedBy, name === 'ahead-h264.mkv' ? 'browser' : 'ffmpeg', name);
+    assert.ok(Math.abs(made.seconds - 1.9) < 0.06, `${name}: ${made.seconds} s`);
+    hasTones(await waveOf(made.path), tones, `${name}, exported`);
+    const { how, sound } = await played(name, { parts }, { fromUs: 0.2 * S });
+    assert.equal(how, 'ended', name); // a busy machine may have to wait on the way, which is no gap in the sound
+    const bytes = Buffer.from(sound, 'base64');
+    const samples = new Float32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length));
+    hasTones(samples, [[0, 0.4, 600], [0.5, 1.3, 400], [1.3, 1.7, 700]], `${name}, played from inside a part`);
+  }
 });
 
 // Frames of the page as RGBA, one for each edit.
@@ -793,6 +838,8 @@ const played = (name, edit, options = {}, by = 'browser') => page.run(async (nam
   const pieces = [];
   const { start } = AudioBufferSourceNode.prototype;
   AudioBufferSourceNode.prototype.start = function (when, offset) {
+    const again = pieces.findIndex(({ buffer }) => buffer === this.buffer);
+    if (again >= 0) pieces.length = again; // from here on the sound was still to come when the playing had to wait
     pieces.push({ when: when - offset, late: offset > 0, buffer: this.buffer });
     return start.call(this, when, offset);
   };

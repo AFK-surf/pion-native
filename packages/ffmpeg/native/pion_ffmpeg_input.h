@@ -633,15 +633,15 @@ static int32_t input_opened(reader_t *r, const AVDictionary *left) {
     return 0;
 }
 
-// `av_read_frame`, but data without a header that ends within a picture is an error, behind all the whole ones.
+// `read_on`, but data without a header that ends within a picture is an error, behind all the whole ones.
 static int input_read(reader_t *r, AVPacket *pkt) {
     if (r->unit <= 0) {
-        return av_read_frame(r->fmt, pkt);
+        return read_on(r, pkt);
     }
     if (r->cut != 0) {
         return input_cut(r, r->cut);
     }
-    int rc = av_read_frame(r->fmt, pkt);
+    int rc = read_on(r, pkt);
     if (r->lost != 0) {
         return rc; // that is the reason, and the caller's to tell
     }

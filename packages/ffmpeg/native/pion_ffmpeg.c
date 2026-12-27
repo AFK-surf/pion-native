@@ -2424,6 +2424,34 @@ typedef struct hw_keep {
     int64_t first; // that of `at[0]`; the others follow without a gap
 } hw_keep_t;
 
+#define COPY_HELD_EACH 1024 // counted for each packet besides its data
+
+typedef struct packets { // that wait
+    AVPacket **at;
+    int n, cap;
+    int64_t bytes;
+} packets_t;
+
+// Puts `pkt` behind the others, who have it from then on. 0, or no memory.
+static int put_last(packets_t *q, AVPacket *pkt) {
+    if (q->n == q->cap) {
+        int cap = q->cap == 0 ? 16 : q->cap * 2;
+        AVPacket **at = realloc(q->at, (size_t)cap * sizeof(*at));
+        if (at == NULL) {
+            return AVERROR(ENOMEM);
+        }
+        q->at = at;
+        q->cap = cap;
+    }
+    AVPacket *own = av_packet_alloc();
+    if (own == NULL) {
+        return AVERROR(ENOMEM);
+    }
+    av_packet_move_ref(own, pkt);
+    q->at[q->n++] = own;
+    return 0;
+}
+
 typedef struct input input_t; // pion_ffmpeg_input.h
 struct reader;
 struct bitmaps;
@@ -2461,6 +2489,25 @@ typedef struct reader {
     uint64_t unread;      // a bit for each of the first 64 streams whose packets a copy passes over
     uint8_t head[256];    // the first bytes, as far as they were seen
     int n_head;
+    // What `go_to` saw behind the place it went to: `read_on` gives that first, so that nobody reads it twice.
+    packets_t seen;
+    int seen_next;
+    // Where it went back for the sound the pictures of the stream `key_of` are left out until the keyframe that it chose:
+    int passes;
+    int key_of;
+    int64_t key_ts, key_pos;
+    // FFmpeg seeks by one stream: how far ahead of that this file has its other sounds (`learn_ahead`), and so whether some may
+    // have gone by where none comes:
+    int goes_by;      // that stream, the pictures or else a sound; -1 = there is none, NOT_ASKED
+    int64_t base_us;  // its last packet since the last jump is of this time, ...
+    int64_t sound_us; // ... and the last of the others of this one; UNKNOWN = none came
+    int64_t lead_us;  // so long before a packet of its time in `goes_by` some came since then, at most; UNKNOWN = none came before one
+    int64_t ahead_us; // the same of all that was read since the file was opened
+    // Of each of the first 64 streams: heard from here on none came, nor was there any farther back. INT64_MAX = nowhere,
+    // INT64_MIN = it is announced and has no packet (`is_empty`):
+    int64_t vain_us[64];
+    int64_t soon_us;     // the same of one that begins only so much later than it is heard from, or later still
+    uint8_t vains[64];   // so often each was looked for in vain
     AVPacket *pkt;
     AVFrame *frame;
     AVFrame *fetched; // a picture out of a device's memory; NULL = decoded in software only
@@ -2526,6 +2573,8 @@ static int read_any(reader_t *r, AVPacket *pkt);
 static int read_whole(reader_t *r, AVPacket *pkt);
 static int is_half(const reader_t *r, const AVPacket *pkt);
 static void forget_end(reader_t *r);
+static int is_unread(const reader_t *r, int index);
+static uint64_t stream_bit(int index) { return index < 64 ? UINT64_C(1) << index : 0; }
 static void learn_reach(reader_t *r);
 static int went_by(const reader_t *r);
 #if !defined(__EMSCRIPTEN__) // where the end of the bytes is still the end of the film
@@ -2653,6 +2702,70 @@ static void hw_keep_destroy(hw_keep_t *h) {
     h->cap = 0;
 }
 
+static void forget_seen(reader_t *r) {
+    for (int i = 0; i < r->seen.n; i++) {
+        av_packet_free(&r->seen.at[i]);
+    }
+    r->seen.n = r->seen_next = 0;
+    r->seen.bytes = 0;
+    r->passes = 0;
+}
+
+// Whether this is a picture before the keyframe that `go_to` chose, which only comes because the sound lies before that.
+static int is_left_out(reader_t *r, const AVPacket *pkt) {
+    if (!r->passes || pkt->stream_index != r->key_of) {
+        return 0;
+    }
+    int64_t ts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
+    int there = (ts != AV_NOPTS_VALUE && ts >= r->key_ts) || (r->key_pos >= 0 && pkt->pos >= r->key_pos);
+    r->passes = !there || (pkt->flags & AV_PKT_FLAG_KEY) == 0;
+    return r->passes;
+}
+
+#define LOOK_FAR_US 10000000 // the streams of a file lie at most this far apart (FFmpeg's own limit)
+#define NOT_ASKED   (-2)
+
+// Takes down how much sound lies before that by which FFmpeg goes, of the same time, from the packets as the file has them.
+static void learn_ahead(reader_t *r, const AVPacket *pkt) {
+    const AVStream *st = r->fmt->streams[pkt->stream_index];
+    int64_t ts = pkt->dts != AV_NOPTS_VALUE ? pkt->dts : pkt->pts;
+    int64_t now = ts == AV_NOPTS_VALUE ? PION_FFMPEG_UNKNOWN : near_us(ts, st->time_base);
+    if (now == PION_FFMPEG_UNKNOWN) {
+        return;
+    }
+    r->goes_by = r->goes_by == NOT_ASKED ? av_find_default_stream_index(r->fmt) : r->goes_by;
+    if (pkt->stream_index == r->goes_by) {
+        r->lead_us = r->sound_us == PION_FFMPEG_UNKNOWN || r->sound_us > now + LOOK_FAR_US ? r->lead_us : FFMAX(r->lead_us, r->sound_us - now);
+        r->ahead_us = FFMAX(r->ahead_us, r->lead_us);
+        r->base_us = now;
+    } else if (st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+        r->sound_us = r->sound_us > now + LOOK_FAR_US ? now : FFMAX(r->sound_us, now); // the clock may be set back
+    }
+}
+
+// The demuxer's next packet.
+static int read_next(reader_t *r, AVPacket *pkt) {
+    int rc = av_read_frame(r->fmt, pkt);
+    if (rc >= 0) {
+        learn_ahead(r, pkt);
+    }
+    return rc;
+}
+
+// The next packet, for all who read behind `go_to`: never `av_read_frame`, which knows nothing of those that it saw.
+static int read_on(reader_t *r, AVPacket *pkt) {
+    if (r->seen_next < r->seen.n) {
+        av_packet_move_ref(pkt, r->seen.at[r->seen_next++]);
+        return 0;
+    }
+    int rc = read_next(r, pkt);
+    while (rc >= 0 && is_left_out(r, pkt)) {
+        av_packet_unref(pkt);
+        rc = read_next(r, pkt);
+    }
+    return rc;
+}
+
 #if !defined(__EMSCRIPTEN__) // pion_ffmpeg_input.h
 static int32_t input_learn(const char *text, int64_t len, input_t **out);
 static input_t *input_keep(input_t *in);
@@ -2667,7 +2780,7 @@ static int32_t input_apply_decoders(reader_t *r, int final);
 static const AVCodec *input_decoder_for(const reader_t *r, const AVStream *st);
 static int32_t input_decode_err(const reader_t *r, const AVStream *st, const AVCodec *codec, int32_t status);
 #else
-static int input_read(reader_t *r, AVPacket *pkt) { return av_read_frame(r->fmt, pkt); }
+static int input_read(reader_t *r, AVPacket *pkt) { return read_on(r, pkt); }
 static void input_drop(input_t **in) { *in = NULL; }
 static int32_t input_cut(const reader_t *r, int64_t rest) { return (void)r, (void)rest, PION_FFMPEG_E_INPUT_CUT; }
 static void input_copied(input_t *in, int keep_cut) { (void)in, (void)keep_cut; }
@@ -2720,6 +2833,8 @@ static void reader_free(reader_t *r) {
 #if !defined(__EMSCRIPTEN__)
     net_free(r->net);
 #endif
+    forget_seen(r);
+    free(r->seen.at);
     av_packet_free(&r->pkt);
     av_frame_free(&r->frame);
     av_frame_free(&r->last_skipped);
@@ -2755,6 +2870,8 @@ static _Thread_local int t_no_scaler; // swscale cannot do what it is asked for
 void pion_ffmpeg_test_no_scaler(int fails) { t_no_scaler = fails; }
 static _Thread_local int t_uncut; // readers opened from now on leave the edge on, as the transcoder's do
 void pion_ffmpeg_test_uncut(int on) { t_uncut = on; }
+static _Thread_local int t_seeks; // so often a demuxer was sent elsewhere
+int pion_ffmpeg_test_seeks(void) { return t_seeks; }
 
 static int g_rgba_threads; // so many make each picture, however small; 0: as ever
 void pion_ffmpeg_test_rgba_threads(int n) { __atomic_store_n(&g_rgba_threads, n, __ATOMIC_RELEASE); }
@@ -2765,6 +2882,7 @@ void pion_ffmpeg_test_rgba_threads(int n) { __atomic_store_n(&g_rgba_threads, n,
 #define PRETEND_DEVICE (t_fail_picture >= 0 || t_fail_packet >= 0)
 #define ANY_DEVICE 1
 #define KEPT_MAX t_kept_bytes
+#define COUNT_SEEK() t_seeks++
 #else
 #define NO_SCALER 0
 #define UNCUT 0
@@ -2773,6 +2891,7 @@ void pion_ffmpeg_test_rgba_threads(int n) { __atomic_store_n(&g_rgba_threads, n,
 #define PRETEND_DEVICE 0
 #define ANY_DEVICE 0
 #define KEPT_MAX KEPT_BYTES
+#define COUNT_SEEK() (void)0
 #endif
 
 // Gives `c` the system's default device of the first kind that can decode for `codec`. FFmpeg then takes it for
@@ -3319,6 +3438,12 @@ static int32_t reader_setup(reader_t *r, const int64_t *cfg) {
     }
     r->video_skip_us = PION_FFMPEG_UNKNOWN;
     r->jumped_us = PION_FFMPEG_UNKNOWN;
+    r->goes_by = NOT_ASKED;
+    r->base_us = r->sound_us = r->lead_us = r->ahead_us = PION_FFMPEG_UNKNOWN;
+    r->soon_us = LOOK_FAR_US;
+    for (int i = 0; i < 64; i++) {
+        r->vain_us[i] = INT64_MAX;
+    }
     r->seek_fresh = 0;
     r->seek_dropped = 0;
     r->seek_key_pts = AV_NOPTS_VALUE;
@@ -5407,6 +5532,14 @@ int pion_ffmpeg_test_has_device(int64_t h) { // 2 = one that says where a pictur
 }
 #endif
 
+#define WMA_LOSES_US  150000              // for so long the decoders of WMA give nothing behind a jump: up to three frames
+#define LOOK_US       1000000             // sound is waited for until the pictures have gone on by this much, ...
+#define LOOK_LESS_US  400000              // ... or only by this, where it cannot have gone by: some have it in blocks as long
+#define LOOK_USUAL_US 300000              // so far ahead lies the sound of many a film, which has several of its packets in one block
+#define LOOK_TIMES    4                   // so often it is looked for farther back
+#define LOOK_VAINLY   3                   // and so often in vain, by one reader
+#define LOOK_BYTES    (INT64_C(32) << 20) // what is kept of the packets seen, all together
+
 // The reader goes elsewhere: what it kept for the place where it was is of no use any more.
 static void forget_place(reader_t *r) {
     hw_keep_reset(&r->keep);
@@ -5417,30 +5550,34 @@ static void forget_place(reader_t *r) {
     }
 }
 
-// Whether `st` from here on starts with a keyframe due by `limit`. Consumes packets. One that is cut short is none.
-static int starts_by(reader_t *r, const AVStream *st, int64_t limit) {
-    while (av_read_frame(r->fmt, r->pkt) >= 0) {
-        int key = r->pkt->stream_index == st->index && (r->pkt->flags & AV_PKT_FLAG_KEY) != 0 && !is_half(r, r->pkt);
-        int64_t t = r->pkt->pts != AV_NOPTS_VALUE ? r->pkt->pts : r->pkt->dts;
-        av_packet_unref(r->pkt);
-        if (key) {
-            return t == AV_NOPTS_VALUE || near_us(t, st->time_base) <= limit;
-        }
+// Whether sound of this stream is read, by a decoder or for a copy.
+static int reads_sound(const reader_t *r, int index) {
+    return r->fmt->streams[index]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && !is_unread(r, index);
+}
+
+// Whether FLAC is read out of an Ogg. Behind a jump FFmpeg gives all of its first page the time that it was asked for, and goes by
+// such times later on. So nothing can be told from what comes, and whatever else is read or tried leads the next jumps to other
+// places: there a jump goes as it always did.
+static int is_mistimed(const reader_t *r) {
+    int is = 0;
+    for (unsigned i = 0; is_container(r, "ogg") && i < r->fmt->nb_streams; i++) {
+        is |= r->fmt->streams[i]->codecpar->codec_id == AV_CODEC_ID_FLAC && reads_sound(r, (int)i);
     }
-    return 0;
+    return is;
 }
 
 // Comes before every seek of a reader. That throws away what FFmpeg read when it opened the input, and with it the first
 // packets of the sound, which nobody would know again behind it: so they are looked for there, and no further. As long as
-// FFmpeg has some left, `pb` stays where it is; that of HLS always does.
+// FFmpeg has some left, `pb` stays where it is; that of HLS always does. They tell as well how the file has its sound.
 static void before_seek(reader_t *r) {
+    forget_seen(r);
     int64_t at = r->fmt->pb != NULL ? avio_tell(r->fmt->pb) : 0;
     for (int n = 0; r->went == WENT_NOWHERE && n < 1000; n++) {
-        int unmet = 0;
+        int unmet = r->fmt->pb != NULL && !is_container(r, "mov") && !is_mistimed(r);
         for (int i = 0; i < r->n_audio; i++) {
             unmet |= r->audio[i].index >= 0 && r->audio[i].delay > 0 && !r->audio[i].met;
         }
-        if (!unmet || (r->fmt->pb != NULL && avio_tell(r->fmt->pb) != at) || av_read_frame(r->fmt, r->pkt) < 0) {
+        if (!unmet || (r->fmt->pb != NULL && avio_tell(r->fmt->pb) != at) || read_next(r, r->pkt) < 0) {
             break;
         }
         decoder_t *d = decoder_of(r, r->pkt->stream_index);
@@ -5449,15 +5586,22 @@ static void before_seek(reader_t *r) {
         }
         av_packet_unref(r->pkt);
     }
+    if (r->went == WENT_NOWHERE && r->ahead_us == PION_FFMPEG_UNKNOWN && r->sound_us > FFMAX(r->base_us, r->start_us) + LOOK_US) {
+        r->ahead_us = LOOK_FAR_US; // sound alone, for all that came of the file: who knows how much more
+    }
     for (int i = 0; i < r->n_audio; i++) {
         r->audio[i].owes = r->audio[i].owes == OWES_NOTHING ? OWES_NOTHING : OWES_ELSEWHERE;
     }
     r->went = WENT_ELSEWHERE;
 }
 
+// Goes by the stream that FFmpeg chooses for that, or by another one where `go_to` found that to be over.
 static int demux_seek(reader_t *r, int64_t ts) {
+    int own = r->goes_by < 0 || r->goes_by == av_find_default_stream_index(r->fmt);
+    ts = own ? ts : av_rescale_q(ts, AV_TIME_BASE_Q, r->fmt->streams[r->goes_by]->time_base);
     forget_end(r);
-    return avformat_seek_file(r->fmt, -1, INT64_MIN, ts, ts, 0);
+    COUNT_SEEK();
+    return avformat_seek_file(r->fmt, own ? -1 : r->goes_by, INT64_MIN, ts, ts, 0);
 }
 
 // Matroska seeks by one stream, `base` (that of the pictures, or else the first sound): for any time before its first
@@ -5465,9 +5609,9 @@ static int demux_seek(reader_t *r, int64_t ts) {
 // has to lead the way to the beginning, and of those in one cluster the one that begins first: then nothing is passed over.
 static AVStream *first_in_file(reader_t *r, AVStream *base) {
     AVStream *lead = base;
-    for (int i = 0; i < r->n_audio; i++) {
-        AVStream *st = r->fmt->streams[r->audio[i].index];
-        const AVIndexEntry *its = avformat_index_get_entry(st, 0), *best = avformat_index_get_entry(lead, 0);
+    for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
+        AVStream *st = r->fmt->streams[i];
+        const AVIndexEntry *its = reads_sound(r, (int)i) ? avformat_index_get_entry(st, 0) : NULL, *best = avformat_index_get_entry(lead, 0);
         if (its != NULL && (best == NULL || its->pos < best->pos || (its->pos == best->pos && first_key_us(st) < first_key_us(lead)))) {
             lead = st;
         }
@@ -5479,10 +5623,10 @@ static AVStream *first_in_file(reader_t *r, AVStream *base) {
 // before that is passed over. So here the stream leads whose index starts first, as the demuxer compares them.
 static AVStream *first_in_time(reader_t *r, AVStream *base) {
     AVStream *lead = base;
-    for (int i = 0; i < r->n_audio; i++) {
-        AVStream *st = r->fmt->streams[r->audio[i].index];
-        const AVIndexEntry *its = avformat_index_get_entry(st, 0), *best = avformat_index_get_entry(lead, 0);
-        if (its != NULL && (best == NULL || av_rescale_q(its->timestamp, st->time_base, lead->time_base) < best->timestamp)) {
+    for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
+        AVStream *st = r->fmt->streams[i];
+        const AVIndexEntry *its = reads_sound(r, (int)i) ? avformat_index_get_entry(st, 0) : NULL, *best = avformat_index_get_entry(lead, 0);
+        if (its != NULL && (best == NULL || av_compare_ts(its->timestamp, st->time_base, best->timestamp, lead->time_base) < 0)) {
             lead = st;
         }
     }
@@ -5491,10 +5635,13 @@ static AVStream *first_in_time(reader_t *r, AVStream *base) {
 
 // Goes back to where the reader was when it was opened, so that all comes again that came then: sound may begin long before
 // the pictures, by which most demuxers go. `base` is the stream that FFmpeg goes by. <0 = no way there is known, or nothing
-// is lost by the usual one, as no sound is decoded: a copy goes the way of the `ffmpeg` command.
+// is lost by the usual one, as no sound is read.
 static int to_beginning(reader_t *r, AVStream *base) {
-    int matroska = is_container(r, "matroska"), mov = is_container(r, "mov"), rc = -1;
-    if (base == NULL || r->n_audio == 0 || r->audio[0].index < 0) {
+    int matroska = is_container(r, "matroska"), mov = is_container(r, "mov"), rc = -1, any = 0;
+    for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
+        any |= reads_sound(r, (int)i);
+    }
+    if (base == NULL || !any) {
         return rc;
     }
     forget_end(r);
@@ -5503,7 +5650,7 @@ static int to_beginning(reader_t *r, AVStream *base) {
         rc = avformat_index_get_entry(lead, 0) == NULL ? -1 : avformat_seek_file(r->fmt, lead->index, INT64_MIN, INT64_MIN / 2, INT64_MIN / 2, 0);
     } else if (is_container(r, "asf")) { // its 0 is the first byte behind the header, whatever the stream
         rc = avformat_seek_file(r->fmt, base->index, INT64_MIN, 0, 0, 0);
-    } else if ((is_container(r, "mpeg") || is_container(r, "nut")) && r->fmt->pb != NULL &&
+    } else if ((is_container(r, "mpeg") || is_container(r, "nut") || (is_container(r, "ogg") && !is_mistimed(r))) && r->fmt->pb != NULL &&
                (r->fmt->pb->seekable & AVIO_SEEKABLE_NORMAL) != 0 && avio_size(r->fmt->pb) > 0) { // else FFmpeg stays, and says nothing
         rc = avformat_seek_file(r->fmt, -1, 0, 0, 0, AVSEEK_FLAG_BYTE);
     }
@@ -5518,24 +5665,352 @@ static int is_early(const reader_t *r, AVStream *base, int64_t ts) {
     return (base->start_time != AV_NOPTS_VALUE && ts <= near_us(base->start_time, base->time_base)) || (first != INT64_MAX && ts <= first);
 }
 
-// Puts the demuxer where all that is shown and heard at `ts` can be decoded: at the beginning if that is no later than where
-// the stream begins that FFmpeg goes by, else at a keyframe. The reader then drops what comes too early. Containers without
-// an index (MPEG-TS) seek to some packet near `ts`, often past the keyframe: look what comes, and go further back until it
-// fits, at last to the beginning. So it is with the sound of ASF, whose index leads to pictures alone, wanted or not.
-static int go_to(reader_t *r, int64_t ts) {
-    before_seek(r);
-    int index = av_find_default_stream_index(r->fmt), rc = -1;
-    AVStream *base = index < 0 ? NULL : r->fmt->streams[index];
-    if (base != NULL && is_container(r, "matroska") && first_key_us(base) == INT64_MAX) {
-        demux_seek(r, ts); // reads the file's index, or looks for what was not met yet
+typedef struct { // what there is from a place in the file on
+    int whole;       // `seen` has all of it that was read: nobody has to go there again
+    int64_t pos;     // where the first packet of all lies. <0 = none came, or none says so
+    int64_t at_us;   // when the first packet comes of the stream that FFmpeg goes by. UNKNOWN = none did
+    int64_t key_ts;  // the first keyframe of the pictures, in their ticks (AV_NOPTS_VALUE = none, or it has no time), ...
+    int64_t key_pos; // ... and its place in the file
+    uint64_t late;   // the sounds of which some is missing, ...
+    uint64_t left;   // ... those among them of which none came at all, or none that is heard, ...
+    uint64_t sought; // ... and those whose missing part may lie before this place:
+    int lacks;       // that is more than usual, so that it is worth to go back
+    int64_t late_us; // so much is it, of all together, ...
+    int64_t back_us; // ... and so far before this place lies the farthest
+} sight_t;
+
+static int is_wma(enum AVCodecID id) {
+    return id == AV_CODEC_ID_WMAV1 || id == AV_CODEC_ID_WMAV2 || id == AV_CODEC_ID_WMAPRO || id == AV_CODEC_ID_WMAVOICE || id == AV_CODEC_ID_WMALOSSLESS;
+}
+
+static int64_t lasts_us(const AVPacket *pkt, const AVStream *st) {
+    return pkt->duration > 0 ? near_us(pkt->duration, st->time_base) : 100000; // FLAC has the longest of the usual ones
+}
+
+// How much is missing before `pkt`, the first that comes of a stream of sound, of what is heard from `heard` on. Of WMA, where a
+// packet may last for most of a second, some has to come well before that (`WMA_LOSES_US`). `leads`: FFmpeg went by this one, to
+// there.
+static int64_t late_by(const reader_t *r, const AVPacket *pkt, int64_t heard, int leads) {
+    const AVStream *st = r->fmt->streams[pkt->stream_index];
+    int64_t ts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
+    int64_t begins = st->start_time == AV_NOPTS_VALUE ? INT64_MIN : near_us(st->start_time, st->time_base);
+    int64_t early = !is_wma(st->codecpar->codec_id) ? 0 : leads ? WMA_LOSES_US : FFMAX(lasts_us(pkt, st), WMA_LOSES_US);
+    return ts == AV_NOPTS_VALUE ? 0 : FFMAX(near_us(ts, st->time_base) - FFMAX(begins, heard - early), 0);
+}
+
+// How long after `heard` this sound begins: what FFmpeg knows of that from the opening. <= 0: it has begun, or nobody knows.
+static int64_t begins_in(const AVStream *st, int64_t heard) {
+    return st->start_time == AV_NOPTS_VALUE ? 0 : near_us(st->start_time, st->time_base) - heard;
+}
+
+// Whether the file was seen to have sound so far ahead that this one, heard from `heard` on, goes by before the pictures of `at_us`.
+static int is_ahead(const reader_t *r, const AVStream *st, int64_t at_us, int64_t heard) {
+    int64_t due = heard + FFMAX(begins_in(st, heard), is_wma(st->codecpar->codec_id) ? -WMA_LOSES_US : 0);
+    return at_us != PION_FFMPEG_UNKNOWN && r->ahead_us > due - at_us + 30000;
+}
+
+static int is_in_vain(const reader_t *r, int index, int64_t heard) { return index < 64 && heard >= r->vain_us[index]; }
+static int is_empty(const reader_t *r, int index) { return index < 64 && r->vain_us[index] == INT64_MIN; }
+
+// Whether it is worth to look farther back for this sound, of which none came. Not where that was in vain from an earlier time on,
+// or for one that begins as soon; and nowhere any more once it was in vain `LOOK_VAINLY` times, or whoever goes backwards through a
+// film whose sound ended early would pay for it at each jump.
+static int is_sought(const reader_t *r, int index, int64_t heard) {
+    int64_t in = begins_in(r->fmt->streams[index], heard);
+    return index < 64 && r->vains[index] < LOOK_VAINLY && (in <= 0 ? !is_in_vain(r, index, heard) : in < r->soon_us);
+}
+
+// Nobody looks farther back for these sounds any more where they are heard from here on: none is there. That one had not begun
+// yet says nothing of what comes behind its beginning, only that the file has its sound less far ahead.
+static void give_up(reader_t *r, uint64_t sounds, int64_t heard) {
+    for (unsigned i = 0; i < 64 && i < r->fmt->nb_streams; i++) {
+        if ((sounds & stream_bit((int)i)) == 0) {
+            continue;
+        }
+        int64_t in = begins_in(r->fmt->streams[i], heard);
+        if (in > 0) {
+            r->soon_us = FFMIN(r->soon_us, in);
+        } else {
+            r->vain_us[i] = FFMIN(r->vain_us[i], heard);
+        }
     }
-    if (base != NULL && is_early(r, base, ts) && (rc = to_beginning(r, base)) >= 0) {
+}
+
+// Which of these sounds, of which none came where the pictures begin at `at_us`, may have gone by there: those that the file was
+// seen to have so far ahead. But that may come to change on the way, so whatever was seen, what has begun by then, or is soon to
+// begin, is looked for until that was in vain; behind that place no more. A film whose sound ends early, or pauses, has none
+// behind many a jump, and to look for it behind each would cost several times the jump. That one is over is never taken from
+// FFmpeg: of a sound that it did not meet at the opening it gives the time at which the file ends, and in an MPEG-TS too early.
+static uint64_t may_lie_before(const reader_t *r, uint64_t missing, int64_t at_us, int64_t heard) {
+    uint64_t may = 0;
+    for (unsigned i = 0; missing != 0 && i < r->fmt->nb_streams; i++) {
+        const uint64_t bit = missing & stream_bit((int)i);
+        may |= bit != 0 && (is_sought(r, (int)i, heard) || is_ahead(r, r->fmt->streams[i], at_us, heard)) ? bit : 0;
+    }
+    return may;
+}
+
+// Reads from where the demuxer is, and keeps what comes, until `st` (if any) has given a keyframe and each sound that is read has
+// begun, if they are to be `heard` from some time on (UNKNOWN: they are not). A `base` of which none comes is over, since FFmpeg
+// went by its packets; not so in an FLV, whose index is that of the pictures for the sound too. 0 = that keyframe is not due by
+// `limit`. `before`: what was seen from a place farther on, whose missing sounds are looked for here, until it is known as well how
+// far before `base` they lie. Of one of which none came there some has to come that is heard, or this is only the last of it.
+static int look(reader_t *r, const AVStream *base, const AVStream *st, int64_t limit, int64_t heard, const sight_t *before, sight_t *s) {
+    *s = (sight_t){.whole = 1, .pos = -1, .at_us = PION_FFMPEG_UNKNOWN, .key_ts = AV_NOPTS_VALUE, .key_pos = -1};
+    uint64_t left = 0, met = 0; // MP4 and MOV find each stream its own place
+    int is_told = heard != PION_FFMPEG_UNKNOWN && !is_container(r, "mov") && !is_mistimed(r);
+    for (unsigned i = 0; is_told && i < r->fmt->nb_streams; i++) {
+        int is_read = reads_sound(r, (int)i) && !is_empty(r, (int)i);
+        left |= is_read ? (before == NULL ? UINT64_MAX : before->sought) & stream_bit((int)i) : 0;
+    }
+    int begun = st == NULL, over = 0, first = -1, by_sound = reads_sound(r, base->index);
+    int64_t from = PION_FFMPEG_UNKNOWN;     // the wait for the sound began here
+    int64_t first_us = PION_FFMPEG_UNKNOWN; // of `first`, the stream that came first of all
+    int64_t wait_us = before == NULL && is_in_vain(r, base->index, heard) ? LOOK_US : LOOK_FAR_US; // for `base`, if that is sound
+    const uint64_t own = stream_bit(base->index);
+    uint64_t odd = 0;                       // of these more is missing than usual
+    int64_t late[64] = {0}, back[64] = {0}; // so much of each, and so far before what came that lies
+    // That is known (`lead_us`) once `base` goes on behind some of them: what was looked for lies so far before it, and only then
+    // is it told whether as much as a packet is as usual.
+    for (int undated = 0; !over && (!begun || left != 0 || (r->lead_us == PION_FFMPEG_UNKNOWN && ((before == NULL ? s->late & ~odd : before->sought) & ~own) != 0));) {
+        AVPacket *pkt = r->pkt;
+        if (read_next(r, pkt) < 0) {
+            s->whole = 0;
+            break;
+        }
+        s->pos = s->pos < 0 ? pkt->pos : s->pos;
+        const AVStream *of = r->fmt->streams[pkt->stream_index];
+        int64_t ts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts, dts = pkt->dts != AV_NOPTS_VALUE ? pkt->dts : ts;
+        int64_t now = dts == AV_NOPTS_VALUE ? PION_FFMPEG_UNKNOWN : near_us(dts, of->time_base);
+        if (!begun && of == st && (pkt->flags & AV_PKT_FLAG_KEY) != 0 && !is_half(r, pkt)) { // one that is cut short is none
+            if (ts != AV_NOPTS_VALUE && near_us(ts, of->time_base) > limit) {
+                av_packet_unref(pkt);
+                return 0;
+            }
+            begun = 1;
+            s->key_ts = ts;
+            s->key_pos = pkt->pos;
+        }
+        if (of == base) {
+            s->at_us = s->at_us == PION_FFMPEG_UNKNOWN ? now : s->at_us;
+            from = begun && from == PION_FFMPEG_UNKNOWN ? now : from;
+        }
+        const uint64_t bit = left & stream_bit(pkt->stream_index);
+        const int64_t lasts = lasts_us(pkt, of);
+        if ((bit & ~met) != 0) { // the first of this one
+            const int64_t by = late_by(r, pkt, heard, of == base);
+            met |= bit;
+            late[pkt->stream_index] = by;
+            back[pkt->stream_index] = by + 2 * FFMAX(lasts, 100000);
+            s->late |= by > 0 ? bit : 0;
+            // As much as a packet is usual, as with the `ffmpeg` command: that one began before the keyframe. Not so of WMA.
+            odd |= by > (is_wma(of->codecpar->codec_id) ? 0 : av_clip64(lasts, 30000, 100000)) ? bit : 0;
+        }
+        int is_heard = before == NULL || (bit & before->left) == 0 || ts == AV_NOPTS_VALUE || near_us(ts, of->time_base) + lasts > heard;
+        left &= is_heard ? ~bit : UINT64_MAX;
+        if (first < 0 && now != PION_FFMPEG_UNKNOWN) {
+            first = pkt->stream_index;
+            first_us = now;
+        }
+        undated += begun && now == PION_FFMPEG_UNKNOWN;
+        if (by_sound && from == PION_FFMPEG_UNKNOWN) { // that comes with the first ones, if at all
+            over = begun && (undated > 1000 || (pkt->stream_index == first && now > first_us + wait_us));
+        } else {
+            int long_way = before != NULL || from == PION_FFMPEG_UNKNOWN || may_lie_before(r, left, s->at_us, heard) != 0;
+            int64_t behind = r->ahead_us == PION_FFMPEG_UNKNOWN ? 0 : av_clip64(-r->ahead_us, 0, LOOK_FAR_US); // all sound lies so far after `base`
+            int64_t until = (long_way ? FFMAX(from, heard) + LOOK_US : from + LOOK_LESS_US) + behind;
+            over = begun && (undated > 1000 || now > until + (of == base ? 0 : LOOK_FAR_US));
+        }
+        if (s->whole && !is_left_out(r, pkt)) {
+            r->seen.bytes += (int64_t)pkt->size + COPY_HELD_EACH;
+            s->whole = r->seen.bytes <= LOOK_BYTES && (pkt->flags & AV_PKT_FLAG_CORRUPT) == 0 && put_last(&r->seen, pkt) == 0;
+        }
+        av_packet_unref(pkt);
+    }
+    if (!begun) {
+        return 0;
+    }
+    const uint64_t gone = s->at_us == PION_FFMPEG_UNKNOWN && !is_container(r, "flv") ? own : 0;
+    give_up(r, by_sound && heard != PION_FFMPEG_UNKNOWN ? gone : 0, heard);
+    odd |= r->lead_us > LOOK_USUAL_US ? s->late & ~own : 0; // nor where the file has its sound farther ahead than the usual ones
+    s->left = left & ~gone;
+    s->late |= s->left;
+    s->sought = before != NULL ? s->late : (s->late & ~s->left) | may_lie_before(r, s->left, s->at_us, heard);
+    s->lacks = (s->sought & (odd | s->left)) != 0;
+    for (int i = 0; i < 64; i++) {
+        const uint64_t bit = s->sought & stream_bit(i);
+        if ((bit & s->left) != 0) { // nothing says how far: what was seen of the film so far is no measure for the rest of it
+            s->late_us += LOOK_FAR_US + 1; // whatever comes is better
+            s->back_us = LOOK_FAR_US;
+        } else if (bit != 0) {
+            s->late_us += FFMIN(late[i], LOOK_FAR_US);
+            s->back_us = FFMAX(s->back_us, FFMIN(back[i], LOOK_FAR_US));
+        }
+    }
+    return 1;
+}
+
+// The first place in the file, as near as there is a way. Each tag of an FLV says its time, so there the first byte will do.
+static int to_first(reader_t *r, AVStream *base) {
+    int rc = to_beginning(r, base);
+    if (rc < 0 && is_container(r, "flv")) {
+        forget_end(r);
+        rc = avformat_seek_file(r->fmt, -1, 0, 0, 0, AVSEEK_FLAG_BYTE);
+    }
+    return rc >= 0 ? rc : demux_seek(r, r->start_us);
+}
+
+// From here on the pictures of `st` are left out until the keyframe that was found first.
+static void pass_until(reader_t *r, const AVStream *st, const sight_t *key) {
+    r->passes = st != NULL && key->key_ts != AV_NOPTS_VALUE;
+    r->key_of = st != NULL ? st->index : -1;
+    r->key_ts = key->key_ts;
+    r->key_pos = key->key_pos;
+}
+
+// Goes to `to` once more, where `s` was seen from; the pictures of `st` (if any) are left out until `key`. In Ogg that time may lead
+// to a place farther on by now, since FFmpeg keeps where each packet lay that it has read, by its time, and goes by that. So a page
+// that begins before a pause and ends behind it stands there with a time before the pause; but whoever begins with that page gets
+// times from behind it, by which FFmpeg passes it over at first. To the time of the packet that `base` had first the way is the same
+// as ever. That is for where another packet comes first than did before: the last page of a sound gets the time that was asked for.
+static int seek_again(reader_t *r, int64_t to, const AVStream *st, const sight_t *key, const sight_t *s) {
+    int rc = demux_seek(r, to);
+    pass_until(r, st, key);
+    if (rc < 0 || (r->fmt->iformat->flags & AVFMT_GENERIC_INDEX) == 0 || s->at_us == PION_FFMPEG_UNKNOWN || read_next(r, r->pkt) < 0) {
         return rc;
     }
+    int same = r->pkt->pos == s->pos;
+    int kept = is_left_out(r, r->pkt) || ((r->pkt->flags & AV_PKT_FLAG_CORRUPT) == 0 && put_last(&r->seen, r->pkt) == 0);
+    av_packet_unref(r->pkt);
+    if (!same || !kept) {
+        rc = demux_seek(r, same ? to : FFMIN(to, s->at_us));
+        pass_until(r, st, key);
+    }
+    return rc;
+}
+
+// `go_to` found the pictures at `to`, but in the file some of the sound lies before them, in many a WMV by seconds: `s` says
+// how much. Goes back until all of that is there, or no more comes. The pictures begin where they did.
+static int go_back(reader_t *r, AVStream *base, const AVStream *st, int64_t to, int64_t heard, sight_t s) {
+    const sight_t key = s;
+    int64_t best = to, by = s.back_us;
+    int first = 0, here = 1, last = 0; // `best` is the first place in the file; the demuxer is there; nothing lies farther back
+    for (int n = 0; n < LOOK_TIMES && s.late_us > 0 && !last; n++) {
+        int64_t next = (s.at_us == PION_FFMPEG_UNKNOWN ? best : FFMIN(best, s.at_us)) - by;
+        int start = next <= r->start_us || is_early(r, base, next);
+        here = 0;
+        if (!start && demux_seek(r, next) < 0) { // as some do for a time before their first keyframe
+            if (next > r->start_us + LOOK_FAR_US) {
+                break;
+            }
+            start = 1;
+        }
+        if (start && to_first(r, base) < 0) {
+            break;
+        }
+        pass_until(r, st, &key);
+        sight_t now;
+        look(r, base, NULL, 0, heard, &s, &now);
+        last = start || by == LOOK_FAR_US;
+        if (now.late_us < s.late_us) {
+            s = now;
+            best = next;
+            by = s.back_us;
+            first = start;
+            here = 1;
+        } else {
+            by = FFMIN(by * 4, LOOK_FAR_US); // some files have the sound and the pictures in turns, seconds of each
+        }
+    }
+    const uint64_t none = key.sought & key.left & s.left; // a gap, or they are over
+    give_up(r, none, heard);
+    for (int i = 0; i < 64; i++) {
+        r->vains[i] += (none & stream_bit(i)) != 0 && r->vains[i] < LOOK_VAINLY;
+    }
+    int rc = 0;
+    if (!here || !s.whole) {
+        rc = first ? to_first(r, base) : seek_again(r, best, best != to ? st : NULL, &key, &s);
+        if (first) {
+            pass_until(r, st, &key);
+        }
+    }
+    r->went = first ? r->went : WENT_ELSEWHERE;
+    return rc;
+}
+
+// Whether `base`, by which FFmpeg went to `ts`, is over: then it went to the last packet of that, wherever the file has it. In an
+// MPEG-TS from FFmpeg that is at the end of the file, or else it may be an hour before `ts`.
+static int leads_astray(const sight_t *s, const AVStream *base, int64_t ts) {
+    return (s->left & stream_bit(base->index)) == 0 && (s->at_us == PION_FFMPEG_UNKNOWN || s->at_us < ts - LOOK_FAR_US);
+}
+
+// Goes to `ts` by one of `sounds`, if possible by none of `left`. NULL = there is no way by any. To learn that one has no packet
+// FFmpeg reads the whole file, so that is remembered, unless it only came to an error.
+static AVStream *go_by(reader_t *r, uint64_t sounds, uint64_t left, int64_t ts) {
+    for (int n = 0; n < 2; n++) {
+        const uint64_t these = n == 0 ? sounds & ~left : sounds & left;
+        for (int i = 0; i < 64 && i < (int)r->fmt->nb_streams; i++) {
+            AVStream *st = r->fmt->streams[i];
+            if ((these & stream_bit(i)) == 0) {
+                continue;
+            }
+            r->goes_by = i;
+            if (demux_seek(r, ts) >= 0) {
+                return st;
+            }
+            if (avformat_index_get_entries_count(st) == 0 && r->fmt->pb != NULL && r->fmt->pb->error == 0) {
+                r->vain_us[i] = INT64_MIN;
+            }
+        }
+    }
+    return NULL;
+}
+
+// Puts the demuxer where all that is shown at `ts` can be decoded, and all that is heard from `heard` on is still to come
+// (UNKNOWN: only pictures are wanted). That is the beginning if `ts` is no later than where the stream begins that FFmpeg goes
+// by, else a keyframe. The reader then drops what comes too early. Containers without an index (MPEG-TS) seek to some packet
+// near `ts`, often past the keyframe: look what comes, and go further back until it fits, at last to the beginning. So it is
+// with the sound of ASF, whose index leads to pictures alone, wanted or not. Whoever reads behind this does so by `read_on`.
+static int go_to(reader_t *r, int64_t ts, int64_t heard) {
+    r->goes_by = NOT_ASKED; // another one may have led the way before
+    before_seek(r);
+    int index = av_find_default_stream_index(r->fmt), hears = heard != PION_FFMPEG_UNKNOWN;
+    r->goes_by = index;
+    AVStream *base = index < 0 ? NULL : r->fmt->streams[index];
+    if (hears && base != NULL && reads_sound(r, index) && is_wma(base->codecpar->codec_id)) {
+        ts = FFMAX(ts - WMA_LOSES_US, FFMIN(ts, r->start_us));
+    }
+    int there = base != NULL && is_container(r, "matroska") && first_key_us(base) == INT64_MAX;
+    int rc = there ? demux_seek(r, ts) : -1; // reads the file's index, or looks for what was not met yet
+    if (hears && base != NULL && is_early(r, base, ts)) {
+        int first = to_beginning(r, base);
+        if (first >= 0) {
+            return first;
+        }
+        there = 0;
+    }
     const AVStream *st = r->video.index >= 0 ? r->fmt->streams[r->video.index] : is_container(r, "asf") ? base : NULL;
+    sight_t s;
     if (st == NULL) {
-        rc = demux_seek(r, ts);
-        return rc < 0 && to_beginning(r, base) >= 0 ? 0 : rc;
+        rc = there ? rc : demux_seek(r, ts); // never twice to one place: that may read the whole file
+        if (rc < 0) {
+            return hears && to_beginning(r, base) >= 0 ? 0 : rc;
+        }
+        if (!hears || base == NULL) {
+            return rc;
+        }
+        look(r, base, NULL, 0, heard, NULL, &s); // FFmpeg went by one sound, or by pictures that nobody wants
+        uint64_t others = leads_astray(&s, base, ts) ? s.late & ~stream_bit(index) : 0;
+        if (others != 0) {
+            give_up(r, stream_bit(index), heard);
+            base = go_by(r, others, s.left, ts);
+            if (base == NULL) {
+                r->goes_by = index;
+                return demux_seek(r, ts);
+            }
+            look(r, base, NULL, 0, heard, NULL, &s);
+        }
+        return s.lacks ? go_back(r, base, NULL, ts, heard, s) : s.whole ? rc : seek_again(r, ts, NULL, &s, &s);
     }
     int64_t limit = ts;
     if (st->start_time != AV_NOPTS_VALUE) {
@@ -5545,15 +6020,17 @@ static int go_to(reader_t *r, int64_t ts) {
     for (int64_t back = 0;; back = back == 0 ? 1000000 : back * 2) {
         int at_start = back >= ts - r->start_us;
         int64_t to = at_start ? r->start_us : ts - back;
-        if (demux_seek(r, to) >= 0 && starts_by(r, st, limit)) {
+        rc = there && to == ts ? rc : demux_seek(r, to);
+        there = 0;
+        if (rc >= 0 && look(r, base, st, limit, heard, NULL, &s)) {
             r->went = WENT_ELSEWHERE;
-            return demux_seek(r, to);
+            return s.lacks ? go_back(r, base, st, to, heard, s) : s.whole ? 0 : seek_again(r, to, NULL, &s, &s);
         }
         if (at_start) {
             break;
         }
     }
-    rc = to_beginning(r, base);
+    rc = hears ? to_beginning(r, base) : -1;
     if (rc < 0 && (r->fmt->iformat->flags & AVFMT_NO_BYTE_SEEK) == 0) {
         forget_end(r);
         rc = avformat_seek_file(r->fmt, -1, 0, 0, 0, AVSEEK_FLAG_BYTE);
@@ -5587,7 +6064,7 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us) {
         return lost;
     }
     NET_ENTER(r);
-    int rc = go_to(r, pos_us + r->start_us);
+    int rc = go_to(r, pos_us + r->start_us, pos_us + r->start_us);
     for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
         decoder_t *d = decoder_of(r, (int)i);
         if (d != NULL) {
@@ -5759,7 +6236,7 @@ int32_t pion_ffmpeg_reader_seek_keyframe(int64_t h, int64_t min_pts_us) {
             rc = avformat_seek_file(r->fmt, r->video.index, jmin_st, jmin_st, INT64_MAX, 0);
         } else {
             r->await_key = 0;
-            rc = go_to(r, from + r->start_us);
+            rc = go_to(r, from + r->start_us, from + r->start_us);
         }
         NET_LOOK(r);
         rc = (int)NET_LEAVE(r, r->lost != 0 ? r->lost : rc);
@@ -11260,23 +11737,17 @@ int64_t pion_ffmpeg_filter_next(int64_t h, uint8_t **out, int64_t *info) {
 #endif
 
 #define COPY_MARGIN_US  1000000  // read from this far before a start: audio may lie before its video
+#define COPY_WHOLE_US   200000   // and ask for the sound from this far before it, or a packet may be missing (`late_by`)
 #define COPY_STEP_US    40000    // at most this lies between two decode times made up here
 #define COPY_SLACK_US   10000000 // streams of a file lie at most this far apart (FFmpeg's own limit)
 #define COPY_JOIN_US    50000    // audio may outlast the video by this much without moving the next clip
 #define COPY_LONG_US    (INT64_C(1) << 50) // 35 years: no output is longer
 #define COPY_HELD_BYTES (INT64_C(64) << 20) // packets held back, all together
-#define COPY_HELD_EACH  1024     // counted for each packet besides its data
 #define COPY_MAX_STREAMS 256
 #define FLAC_INFO       34       // bytes of a FLAC STREAMINFO
 
 typedef struct bsf_chain bsf_chain_t;
 typedef struct bsf_rules bsf_rules_t;
-
-typedef struct packets {
-    AVPacket **at;
-    int n, cap;
-    int64_t bytes;
-} packets_t;
 
 // One output stream, and where the current clip is in it.
 typedef struct lane {
@@ -11482,24 +11953,12 @@ static int hold(remux_t *m, packets_t *q, AVPacket *pkt) {
     if (m->held_bytes + bytes > COPY_HELD_BYTES) {
         return PION_FFMPEG_E_LIMIT; // the file may be sound, its streams only lie far apart
     }
-    if (q->n == q->cap) {
-        int cap = q->cap == 0 ? 16 : q->cap * 2;
-        AVPacket **at = realloc(q->at, (size_t)cap * sizeof(AVPacket *));
-        if (at == NULL) {
-            return AVERROR(ENOMEM);
-        }
-        q->at = at;
-        q->cap = cap;
+    int rc = put_last(q, pkt);
+    if (rc >= 0) {
+        q->bytes += bytes;
+        m->held_bytes += bytes;
     }
-    AVPacket *own = av_packet_alloc();
-    if (own == NULL) {
-        return AVERROR(ENOMEM);
-    }
-    av_packet_move_ref(own, pkt);
-    q->at[q->n++] = own;
-    q->bytes += bytes;
-    m->held_bytes += bytes;
-    return 0;
+    return rc;
 }
 
 static void drop_held(remux_t *m, packets_t *q) {
@@ -11804,11 +12263,13 @@ static int is_clean_break(const AVCodecParameters *par, const AVPacket *pkt) {
     return par->codec_id != AV_CODEC_ID_H264 || slice_type(par, pkt) == 5;
 }
 
-// Goes to where `stream` can be read from `to_us` (rel) on, or from its beginning.
-static int go_near(reader_t *r, int stream, int64_t to_us) {
+// Goes to where `stream` can be read from `to_us` (rel) on, or from its beginning, and with it the sound that is heard from
+// `heard_us` on (UNKNOWN: nobody asks for any).
+static int go_near(reader_t *r, int stream, int64_t to_us, int64_t heard_us) {
     int video = r->fmt->streams[stream]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO;
     r->video.index = video ? stream : -1; // for go_to; no decoder is open
-    int rc = go_to(r, (to_us > 0 ? to_us : 0) + r->start_us);
+    int64_t heard = heard_us == PION_FFMPEG_UNKNOWN ? heard_us : (heard_us > 0 ? heard_us : 0) + r->start_us;
+    int rc = go_to(r, (to_us > 0 ? to_us : 0) + r->start_us, heard);
     r->video.index = -1;
     return rc;
 }
@@ -11821,7 +12282,7 @@ static int find_start(reader_t *r, AVPacket *pkt, int stream, int64_t at_us, int
     int video = st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO;
     int got = 0;
     st->discard = AVDISCARD_DEFAULT;
-    int rc = go_near(r, stream, video ? at_us : at_us - COPY_MARGIN_US);
+    int rc = video ? go_near(r, stream, at_us, PION_FFMPEG_UNKNOWN) : go_near(r, stream, at_us - COPY_MARGIN_US, at_us - COPY_WHOLE_US);
     if (rc < 0) {
         return rc;
     }
@@ -11892,7 +12353,7 @@ int64_t pion_ffmpeg_keyframes(const char *path, int64_t path_len, const uint8_t 
         }
     } else if (st == 0 && rc > 0) {
         const AVStream *s = r->fmt->streams[stream]; // discarding all but keyframes makes some of the times wrong
-        rc = go_near(r, stream, from_us);
+        rc = go_near(r, stream, from_us, PION_FFMPEG_UNKNOWN);
         while (rc >= 0 && (rc = next_packet(r, pkt)) >= 0) {
             int64_t ts = shown_at(pkt);
             int64_t t = ts == AV_NOPTS_VALUE ? -1 : rel_us(r, s, ts);
@@ -12488,8 +12949,6 @@ static int32_t check_join(const AVStream *a, const AVStream *b) {
 }
 
 // Points every lane at its stream of `r`, and leaves all others unread.
-static uint64_t stream_bit(int index) { return index < 64 ? UINT64_C(1) << index : 0; }
-
 static int32_t map_streams(remux_t *m, reader_t *r) {
     for (int i = 0; i < m->n_lanes; i++) {
         m->lanes[i].in = -1;
@@ -12582,7 +13041,7 @@ static int others_break(remux_t *m, reader_t *r, const clip_t *c) {
     if (left == 0) {
         return 1;
     }
-    int rc = go_near(r, m->lanes[m->primary].in, c->whole_start ? 0 : c->seek_us);
+    int rc = go_near(r, m->lanes[m->primary].in, c->whole_start ? 0 : c->seek_us, PION_FFMPEG_UNKNOWN);
     while (rc >= 0 && left > 0 && (rc = next_packet(r, m->pkt)) >= 0) {
         const AVStream *in = r->fmt->streams[m->pkt->stream_index];
         int64_t ts = shown_at(m->pkt);
@@ -12607,6 +13066,11 @@ static int others_break(remux_t *m, reader_t *r, const clip_t *c) {
         }
     }
     return rc < 0 && rc != AVERROR_EOF ? rc : 1;
+}
+
+// Goes to where all can be read that a clip has.
+static int go_to_clip(const remux_t *m, reader_t *r, const clip_t *c) {
+    return go_near(r, m->lanes[m->primary].in, c->seek_us, (c->hide ? c->zero_us : c->start_us) - COPY_WHOLE_US);
 }
 
 // Where the next clip starts: where the picture of this one ends, or its sound when that goes on much longer.
@@ -12693,10 +13157,11 @@ static int32_t find_stop(remux_t *m, clip_t *c, int beside) {
         int64_t until = c->end_us != PION_FFMPEG_UNKNOWN ? c->end_us : r->fmt->duration;
         int64_t stop = PION_FFMPEG_UNKNOWN;
         if (whole) {
-            found = c->whole_start ? 0 : go_near(r, m->lanes[m->primary].in, c->seek_us);
+            found = c->whole_start ? 0 : go_to_clip(m, r, c);
             found = found < 0 ? found : read_stop(m, r, c, &stop);
-        } else if (until > COPY_MARGIN_US && demux_seek(r, until - COPY_MARGIN_US + r->start_us) >= 0) {
-            found = read_stop(m, r, c, &stop);
+        } else if (until > COPY_MARGIN_US) { // not by `go_near`, which would look for a keyframe up to the end of the file
+            int64_t from = until - COPY_MARGIN_US + r->start_us;
+            found = go_to(r, from, from) < 0 ? 0 : read_stop(m, r, c, &stop);
         }
         close_source(&r);
         if (found > 0 || (whole && found == 0 && stop != PION_FFMPEG_UNKNOWN)) { // sound alone goes on without a picture
@@ -12913,7 +13378,8 @@ static int32_t track_open(remux_t *m, track_t *t, const char *url, int64_t mem_l
     lane_init(&t->lane, to, stream);
     t->lane.beside = 1;
     if (t->offset_us < 0 && type == AVMEDIA_TYPE_AUDIO) { // a subtitle that is on then may have begun any time before
-        rc = go_near(t->in, stream, -t->offset_us - COPY_MARGIN_US);
+        t->in->unread = ~stream_bit(stream);
+        rc = go_near(t->in, stream, -t->offset_us - COPY_MARGIN_US, -t->offset_us - COPY_WHOLE_US);
     }
     return rc < 0 ? status_of(rc) : files_from(m, t->in, 0);
 }
@@ -13146,11 +13612,7 @@ static int32_t begin_clip(remux_t *m) {
     if (st != 0) {
         return st;
     }
-    int primary = m->lanes[m->primary].in;
-    int rc = 0;
-    if (!c->whole_start) {
-        rc = go_near(m->in, primary, c->seek_us);
-    }
+    int rc = c->whole_start ? 0 : go_to_clip(m, m->in, c);
     rc = rc < 0 ? rc : place_lanes(m, c);
     return rc < 0 ? status_of(rc) : 0;
 }

@@ -571,6 +571,18 @@ class PrivateOutput {
     return privateFile(this.target);
   }
 
+  // Clearing site data can close the handle behind our back. InvalidStateError alone
+  // is not enough: it may also have come from a codec or a different file.
+  wasClosed(error) {
+    if (error.name !== 'InvalidStateError' || !this.access) return false;
+    try {
+      this.access.getSize();
+      return false;
+    } catch (e) {
+      return e.name === 'InvalidStateError';
+    }
+  }
+
   async abort() {
     this.held = null;
     this.heldSize = 0;

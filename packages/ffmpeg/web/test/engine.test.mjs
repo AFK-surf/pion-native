@@ -1876,6 +1876,46 @@ test('private exports are removed through the current directory, including when 
   assert.deepEqual(r, [[2, 2], [3, 3]]);
 });
 
+test('a refused WAV releases its FFmpeg job and a second attempt works', async () => {
+  const r = await page.run(async () => {
+    const engine = faulty();
+    try {
+      const media = await engine.open(await bytes('mpeg4.mp4'));
+      const seen = [];
+      engine.screen.worker.addEventListener('message', ({ data }) => {
+        if (data.fault) seen.push(data.fault);
+      });
+      engine.fail('screen', { fault: 'store', how: 'NotFoundError' });
+      const why = await media.denoise().then(() => 'none', (error) => [error.reason, error.outside]);
+      const again = await media.denoise();
+      return [why, seen, again.size > 44];
+    } finally {
+      engine.close();
+    }
+  });
+  assert.deepEqual(r, [['file-gone', 'storage'], ['met', 'closed-job'], true]);
+});
+
+test('closing the private handle mid-write loses that file alone', async () => {
+  const r = await page.run(async () => {
+    const engine = faulty();
+    try {
+      const media = await engine.open(await bytes('mpeg4.mp4'));
+      const edit = { parts: [{ startUs: 0, endUs: 1e6 }] };
+      const before = await media.export(edit);
+      engine.fail('exporter', { fault: 'lose-file' });
+      const why = await media.export(edit).then(() => 'none', (error) => [error.reason, error.outside]);
+      const kept = (await before.file.arrayBuffer()).byteLength === before.bytes;
+      const next = await media.export(edit);
+      await next.release();
+      return [why, kept, next.bytes > 0];
+    } finally {
+      engine.close();
+    }
+  });
+  assert.deepEqual(r, [['file-gone', 'storage'], true, true]);
+});
+
 test('an export that cannot be written says why, leaves nothing and keeps the one before', async () => {
   const r = await page.run(async () => {
     const root = await navigator.storage.getDirectory();

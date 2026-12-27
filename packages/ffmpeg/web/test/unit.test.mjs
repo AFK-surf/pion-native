@@ -2288,6 +2288,7 @@ test('copyPictures completes cleanly and closes its job in finally', async () =>
       return {
         enablePrefetch() {},
         step() { return STEP.DONE; },
+        positionUs() { return 0; }, // (asked for once the export has gone on for 100 ms, on a slow machine even here)
         settleInputs() { return null; },
         finish() { finished++; },
         videoFrames() { return { bridge: 0, copied: 30, muxed: 30 }; },

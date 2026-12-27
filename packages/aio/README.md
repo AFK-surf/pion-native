@@ -278,6 +278,10 @@ Read each group from the top down. The number counts tasks with the same call st
 for, then the functions that called it. `+0x5e` is a byte offset in the function. There are no line numbers or
 elapsed times. A program built with `--strip` has addresses in place of names. Keep a copy with the names to look them up.
 
+On Linux a Pion shared library gets the names from its own `.so` the first time you call `io.tasks()` or
+register a signal. Keep that file readable. If the library was replaced or the program cannot find it through
+`/proc/self/maps`, the report can still show addresses.
+
 A closure is usually numbered within the function that made it. When the compiler shares code between closures,
 the symbol can lose the name of that function. In that case, look up `a closure hbfab23bf` in the output of `nm`
 by searching for `pion_clo_hbfab23bf`. The prefix helps tell different functions apart. It cannot distinguish

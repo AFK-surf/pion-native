@@ -1223,6 +1223,21 @@ int32_t pion_aio_print_tasks_on(int32_t sig) {
 #endif
 
 #ifdef PION_AIO_TESTING
+#ifdef __linux__
+int32_t pion_aio_test_library(const void *at) { return elf_library((uintptr_t)at); }
+/* With a different main program this same file would be the library. 1: names, 0: none, -1: try again. */
+int32_t pion_aio_test_symbols(int fd, ssize_t (*reader)(int, void *, size_t, off_t)) {
+  program g = {0};
+  t_elf_pread = reader;
+  if (fd < 0) elf_read(&g, 0);
+  else elf_load(&g, fd, 1);
+  t_elf_pread = NULL;
+  if (!g.names) return g.untold ? -1 : 0;
+  room_gone(g.starts, g.table_size);
+  room_gone((void *)(uintptr_t)g.names, g.file_size);
+  return 1;
+}
+#endif
 /* A name made of continuation bytes must not take a byte off the preceding line. */
 int32_t pion_aio_test_places(void) {
   char raw[NAME_MOST + 1], out[NAME_MOST + 1];

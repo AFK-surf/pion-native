@@ -47,7 +47,7 @@ fn run(row : String) -> Result[Unit, ffmpeg::FfmpegError] {
       ffmpeg::transcode("in.mp4", "out.mp4", video=Some(ffmpeg::VideoConfig::{ ..ffmpeg::video_config(), encoder: "hevc_videotoolbox" }), hardware=ffmpeg::Hardware::Auto)
     }
     "nvidia" => {
-      ffmpeg::transcode("in.mp4", "out.mp4", video=Some(ffmpeg::VideoConfig::{ ..ffmpeg::video_config(width=1920, height=1080), encoder: "h264_nvenc", pixel_format: "nv12" }), hardware=ffmpeg::Hardware::Auto)
+      ffmpeg::transcode("in.mp4", "out.mp4", video=Some(ffmpeg::VideoConfig::{ ..ffmpeg::video_config(width=1920, height=1080), encoder: "h264_nvenc" }), hardware=ffmpeg::Hardware::Auto)
     }
     _ => Err(ffmpeg::FfmpegError::BadArg)
   }

@@ -79,6 +79,10 @@ static int32_t no_encoder(const char *name, enum AVCodecID id) {
     if (name[0] == 0 && id == AV_CODEC_ID_NONE) {
         return bsf_says(PION_FFMPEG_E_NO_CODEC, "the container has no usual encoder for this stream: name one");
     }
+    const AVCodec *named = name[0] != 0 ? avcodec_find_encoder_by_name(name) : NULL;
+    if (lacks_card(named)) {
+        return bsf_says(PION_FFMPEG_E_NO_CODEC, NO_CARD, named->name, or_else(named->id).s);
+    }
     const char *usual = id == AV_CODEC_ID_H264 ? "libx264" : id == AV_CODEC_ID_HEVC ? "libx265" : "";
     return bsf_says(PION_FFMPEG_E_NO_CODEC, "this FFmpeg build has no encoder %s%s%s", name[0] != 0 ? "" : "for ",
                     name[0] != 0 ? bsf_name(name).s : avcodec_get_name(id), elsewhere(name[0] != 0 ? name : usual));

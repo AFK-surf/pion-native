@@ -153,7 +153,7 @@ First, once for each computer. FFmpeg comes with the package:
    there is no sound card here: it played in silence, in the same time
    ```
 
-   The last times are by the player's own clock; nobody recorded the sound. FFmpeg may write `Cannot load libcuda.so.1` before it: it looked for a card of NVIDIA, found none, and decodes without one. On a Mac start it from a Terminal, and it shows every picture. What a background service starts, such as a CI job, may leave some out: macOS may then make its sleep of 5 ms longer than 40 ms. A window does not sleep, it asks at each refresh of the screen.
+   The last times are by the player's own clock; nobody recorded the sound. On a Mac start it from a Terminal, and it shows every picture. What a background service starts, such as a CI job, may leave some out: macOS may then make its sleep of 5 ms longer than 40 ms. A window does not sleep, it asks at each refresh of the screen.
 
 Your users install nothing either: FFmpeg lies beside the program that you build, and both have to be handed on together. How that is done, and how to use the system's FFmpeg instead: see [Installing and licence](../ffmpeg/README.md#installing-and-licence) of `ffmpeg`.
 

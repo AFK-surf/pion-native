@@ -60,6 +60,15 @@ pub fn cut_short() -> Result[Unit, ffmpeg::FfmpegError] {
   Ok(())
 }
 
+/// The card where there is one.
+pub fn on_a_card() -> Result[Unit, ffmpeg::FfmpegError] {
+  // The card where there is one that encodes H.264, else what this system has
+  let encoder = if ffmpeg::has_encoder("h264_nvenc") { "h264_nvenc" } else { "" }
+  let video = ffmpeg::VideoConfig::{ ..ffmpeg::video_config(width=1280, height=720), encoder }
+  ffmpeg::transcode("in.mp4", "out.mp4", video=Some(video), hardware=ffmpeg::Hardware::Auto)?
+  Ok(())
+}
+
 /// A camera, smaller.
 pub fn smaller() -> Result[Unit, ffmpeg::FfmpegError] {
   let t = ffmpeg::Transcoder::open_url("rtsp://192.168.1.20/stream", [ffmpeg::output("today.mp4", filter="scale=-2:480")])?

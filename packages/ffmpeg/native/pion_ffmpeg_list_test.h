@@ -211,7 +211,7 @@ static void test_list_caps(void) {
     for (enum AVHWDeviceType t = AV_HWDEVICE_TYPE_NONE;
          (t = av_hwdevice_iterate_types(t)) != AV_HWDEVICE_TYPE_NONE;) {
         const char *name = av_hwdevice_get_type_name(t);
-        if (name != NULL && name[0] != '\0') {
+        if (name != NULL && name[0] != '\0' && (!IS_OURS || t != AV_HWDEVICE_TYPE_CUDA || has_cuda())) {
             CHECK(n > 0 && list_has(buf, n, name));
             expected_hw++;
         }

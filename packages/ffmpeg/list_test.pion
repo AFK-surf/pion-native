@@ -60,3 +60,15 @@ test "capability lists: demuxers, muxers, filters, formats, layouts, hwaccels" {
   let h = hwaccels()
   assert(check_sorted_unique(h))
 }
+
+// The builds of this package for Linux and Windows encode on cards of NVIDIA, and say so only where there is one.
+test "without a card of NVIDIA its encoders count as missing" {
+  if !hwaccels().contains("cuda") {
+    for name in ["h264_nvenc", "hevc_nvenc", "av1_nvenc"] {
+      expect(!has_encoder(name), "no \{name}")
+      let video = VideoConfig::{ ..video_config(640, 480, 25), encoder: name }
+      expect_err(Writer::create("no.mp4", Some(video), None), FfmpegError::NoCodec, name)
+      expect(FfmpegError::NoCodec.message().contains(name), "the message names \{name}")
+    }
+  }
+}

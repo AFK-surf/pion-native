@@ -2905,6 +2905,9 @@ static void test_index_last_partly(void) {
     EQ(pion_ffmpeg_writer_close(w), 0);
     give_file(p, 8);
     EQ(unlink(p), 0);
+    if (g_flv_len == 0) {
+        return; // no FLV in this build, which is said at the start
+    }
     at(to, "to.flv");
     int64_t t = pion_ffmpeg_transcode_open(1);
     OPEN(t);

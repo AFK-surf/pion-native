@@ -3,6 +3,7 @@
 
 #include "pion_ffmpeg_threads.h"
 #undef near // an empty word in windows.h, and a function of these tests
+#undef far // one too, and a variable of some
 
 // Whether `what` is `least` or more within `ms`.
 static int comes_to(atomic_int *what, int least, int ms) {

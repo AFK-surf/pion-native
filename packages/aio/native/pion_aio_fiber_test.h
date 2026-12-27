@@ -2688,6 +2688,31 @@ static void test_fiber_ended(void) {
 }
 
 #ifdef _WIN32
+/* AFD may answer only one question. All the readers have to see the end of a stream, and where the peer sends one
+ * byte for each, they must all get theirs before it closes. More readers than fit behind one handle of AFD's. */
+static void test_fiber_readers(int64_t io) {
+  enum { N = 70 };
+  for (int data = 0; data <= 1; data++) {
+    int raw;
+    int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), c = pair(io, l, &raw);
+    fjob j[N];
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < 1000 && pion_aio_test_asked(); i++) IS(pion_aio_sleep(io, 1), 0);
+    IS(pion_aio_test_asked(), 0);
+    for (int i = 0; i < N; i++) { j[i] = (fjob){.f = hears_one, .io = io, .a = c}; fgo(&j[i]); }
+    for (int i = 0; i < 1000 && pion_aio_test_asked() < N; i++) IS(pion_aio_sleep(io, 1), 0);
+    IS(pion_aio_test_asked(), N);
+    if (data) {
+      char bytes[N] = {0};
+      IS(put(raw, bytes, N), N);
+    } else hang_up(raw);
+    pion_aio_group_exit();
+    for (int i = 0; i < N; i++) IS(j[i].got, data);
+    if (data) hang_up(raw);
+    pion_aio_close(io, c);
+    pion_aio_close(io, l);
+  }
+}
 /* A wait that is over early takes back what it asked the system, or each one on a quiet connection would leave something. */
 static void waits_short(fjob *j) {
   char x;
@@ -3709,6 +3734,7 @@ static void test_fibers(void) {
   RUN(test_fiber_ended());
 #ifdef _WIN32
   RUN(test_fiber_takes_back(io));
+  RUN(test_fiber_readers(io));
 #endif
   RUN(test_fiber_memory(io));
   RUN(test_fiber_stacks(io));

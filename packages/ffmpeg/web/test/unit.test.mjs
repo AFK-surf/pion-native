@@ -1343,15 +1343,85 @@ test('the clock waits for pictures that are ever later, and only for those', (t)
 test('one that only waits to take over gives no picture up, however little sound it has in hand', () => {
   for (const waits of [true, false]) {
     const asked = [];
-    const job = { hurry: (_, isLost) => (asked.push(isLost), null) };
+    const job = { hurry: (_, { lostUs, skip }) => (asked.push([lostUs, skip]), 0) };
     const made = { pictures: { untilUs: 0 }, sound: { untilUs: 0.05 * S }, soundUntil: () => 0.05 * S };
     const pace = new Pace({ job, parts: [{ startUs: 0, endUs: 9 * S, speed: 1 }], fromUs: 0, playhead: { us: 0, moving: true, waits }, made, hasRoom: () => true, lacksPictures: () => false, isOutside: false });
     pace.beforeStep();
-    assert.deepEqual(asked, [!waits], 'FFmpeg goes on with the next key picture only where the clock runs');
+    assert.deepEqual(asked, [waits ? [null, false] : [0, true]], 'FFmpeg goes on with a key picture that is near only where the clock runs');
     const pictures = [0, 0.04, 0.08].map((s) => ({ timestamp: s * S, close() {} }));
     pace.leaveOut(pictures, 'one');
     assert.deepEqual(pictures.map((p) => p.timestamp / S), waits ? [0, 0.04, 0.08] : [0.08]);
   }
+});
+
+test('while there is little sound it is read on for alone, but the decoder of the browser first gets enough to do', () => {
+  for (const [inHandS, needsIt, isOutside, waiting, wanted] of [
+    [0.3, false, true, 11, false], [0.3, false, true, 12, true], [0.3, false, false, 0, true], // FFmpeg decodes with the step itself
+    [0.45, false, true, 12, false], [0.45, true, true, 0, true], // pictures are far enough ahead
+  ]) {
+    const made = { pictures: { untilUs: 0 }, soundUntil: () => inHandS * S };
+    const pace = new Pace({ job: null, parts: [{ startUs: 0, endUs: 9 * S, speed: 1 }], fromUs: 0, playhead: { us: 0, moving: false }, made, hasRoom: () => true, lacksPictures: () => false, needsOnlySound: () => needsIt, isOutside });
+    assert.equal(pace.forSound(waiting), wanted, `${inHandS} s of sound in hand, ${waiting} pictures with the decoder`);
+  }
+});
+
+test('on a phone the browser gets at most four pictures for playback and three for an export', () => {
+  const playhead = { us: 0, moving: false };
+  const made = { pictures: { untilUs: 0 }, soundUntil: () => 0.1 * S };
+  const pace = new Pace({ parts: [{ startUs: 0, endUs: 9 * S, speed: 1 }], fromUs: 0, playhead, made, needsOnlySound: () => false, isOutside: true });
+  for (const [compact, watch, save] of [[true, 4, 3], [false, 12, 12]]) {
+    const pump = new Pump(null, null, { compact, pace });
+    assert.equal(pump.enough, watch);
+    assert.equal(new Pump(null, null, { compact }).enough, save);
+    assert.equal(pace.forSound(watch - 1, pump.enough), false);
+    assert.equal(pace.forSound(watch, pump.enough), true);
+  }
+});
+
+test('sound is read ahead even when FFmpeg owes the screen a picture', (t) => {
+  t.mock.method(performance, 'now', () => 5000);
+  const playhead = { us: 4.725 * S, moving: true };
+  const made = { soundUntil: () => 4.928 * S };
+  // A part lasts 5 s. The last 72 ms of sound have not reached the player. Waiting for a picture here can use up the 203 ms left.
+  const pace = new Pace({ parts: [{ startUs: 0, endUs: 5 * S, speed: 1 }], fromUs: 0, playhead, made, needsOnlySound: () => false, isOutside: false });
+  assert.equal(pace.forSound(0), true);
+  playhead.us = 4.4 * S;
+  assert.equal(pace.forSound(0), false);
+});
+
+test('reading on for sound still finds key pictures for a slow browser decoder, up to half a second ahead', (t) => {
+  let ms = 4000;
+  t.mock.method(performance, 'now', () => ms);
+  const playhead = { us: 1.5 * S, moving: true };
+  const made = { pictures: { untilUs: 0 }, soundUntil: () => playhead.us + 0.1 * S };
+  const pace = new Pace({ job: null, parts: [{ startUs: 0, endUs: 9 * S, speed: 1 }], fromUs: 0, playhead, made,
+    hasRoom: () => true, lacksPictures: () => false, needsOnlySound: () => false, isOutside: true });
+  for (let i = 0; i <= 32; i++) pace.read({ ptsUs: i * 40000, clean: i === 0 }, true);
+  pace.decoded({ timestamp: 0.8 * S }); // 12 packets in hand, but even the latest is already late
+  assert.equal(pace.forSound(12), false);
+  assert.equal(pace.forSound(4, 4), true); // even when late, keep the smaller queue on a phone
+  for (let i = 33; i < 50; i++) pace.read({ ptsUs: i * 40000, clean: false }, true);
+  assert.equal(pace.forSound(29), false);
+  pace.read({ ptsUs: 2 * S, clean: true }, true);
+  assert.equal(pace.forSound(30), true);
+  playhead.us += 0.2 * S;
+  assert.equal(pace.forSound(30), false);
+  ms += 2001; // no more work for a decoder that is stuck
+  assert.equal(pace.forSound(30), true);
+});
+
+test('a picture that takes long once is not taken for what all take', () => {
+  const asked = [];
+  const job = { hurry: (_, { lostUs, nearUs, costUs }) => (asked.push([lostUs, costUs]), assert.equal(nearUs - lostUs, 0.5 * S), 0) };
+  const made = { pictures: { untilUs: 0 }, soundUntil: () => S };
+  const pace = new Pace({ job, parts: [{ startUs: 0, endUs: 9 * S, speed: 1 }], fromUs: 0, playhead: { us: 0, moving: true, waits: false }, made, hasRoom: () => true, lacksPictures: () => false, isOutside: false });
+  for (const ms of [5, 5, 700, 5, 60, 60, 60, 900, 900, 900]) {
+    pace.stepMs = ms;
+    pace.gave();
+    pace.beforeStep();
+  }
+  // Twice what one takes is how long it is until it can be seen, 0.4 s at most.
+  assert.deepEqual(asked.map(([lostUs, costUs]) => [lostUs / 1000, costUs / 1000]), [[10, 5], [10, 5], [10, 5], [10, 5], [10, 5], [120, 60], [120, 60], [120, 60], [120, 60], [400, 400]]);
 });
 
 test('one that is to be taken over and has everything in hand plays on to its end', async () => {
@@ -1650,7 +1720,7 @@ test('of the pictures given up before a part none is shown in the place of anoth
     const made = { pictures: { untilUs: 0 }, sound: { untilUs: 0 }, soundUntil: () => 0 };
     const timeline = new Timeline({ parts: one.parts, edit: one, size, fromNumber: 0 });
     const parts = one.parts.map((part) => ({ ...part, input: 0 }));
-    const pace = new Pace({ job: null, parts, fromUs: 0, playhead: { us: 2 * S, moving: true }, made, hasRoom: () => true, lacksPictures: () => false, isOutside: true });
+    const pace = new Pace({ job: null, parts, fromUs: 0, playhead: { us: 2 * S, moving: true }, made, hasRoom: () => true, lacksPictures: () => false, needsOnlySound: () => false, isOutside: true });
     const packets = times.map((ms) => ({ ptsUs: ms * 1000, durationUs: 40_000, key: ms === 3360 || ms === 4000, clean: ms === 4000, data: new Uint8Array(4) }));
     const job = { step: () => (packets.length > 0 ? STEP.PACKET : STEP.DONE), packet: () => packets.shift(), after: () => 5 * S, pushEnd() {}, pass() {}, isFull: false };
     const pump = new Pump(null, job, { inputs: [{ decoder: {} }], fps: 25, move: async () => true, pace, timeline, parts });

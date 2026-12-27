@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict';
 import { before, test } from 'node:test';
-import { gunzipSync } from 'node:zlib';
+import { brotliDecompressSync, gunzipSync } from 'node:zlib';
 import { audioFilters, complete, jobParts, SOUND_RATE, videoFilters } from '../src/edit.js';
 import { STEP } from '../src/ffmpeg.js';
 import { engineInNode, Film } from './node.mjs';
@@ -45,6 +45,50 @@ const SCREEN = [
   'Tz1U+fRTbgbFjFYqldshjy0w7hveGyjvA0xsIQYrsRuPH/0JtYKkRNbSpYbZSBelVKsiSoVoEV1HC+nrubocg/ZsXW4P0aWl5ktSaJUeEquC+TegfhqmfwNFZmDtVp7zTemAebbdoGfwUnTyTM5HTU09wmA3vWgK',
   'mae7HSoa+ToQLh4UnBHft8MFbLOAIf8CAtvwH38OAAA=',
 ];
+// 6 s of the same size and silence, whose pictures come unevenly, as where a screen was recorded: 25 a second for 1.6 s, all magenta, and then one a second:
+// blue, green, magenta, blue. Its key pictures are at 0 and 3 s.
+const UNEVEN = [
+  'H4sIAAAAAAAC/71UXWwUVRS+u11b/lmg/EVqL1BpUNrO7JbarYwyaYASa0IwFI0m29mZu91JZ3amM7ftLiG0NibAgyGGRJsh8edB0EQihhB8wICISnwhxgd+NAGiYEmM9MEENKXjuTNDd4sdHp3Muf',
+  'fc737nu/eec2cQQjhLi6ZqGzpCUcR6sIQ0IPO62cwjVHFZN4wBhJCmD+QUNO2pGENoyQkUQewtPZHprEfHm9FjnyjorqOW1Av+G7TXW7Piv2qwLnr8OjOuy5o6b1hHFGpDv4poNi1FBLpebPR9XVEl',
+  'cLCuPHp2tBJs364Lnt+QUzTr4cSAqpByYheMjQ4pr2iEcaLbdTWfBad6QPdEy7dZp/hzqxSLZMuOMa/f0rDvR2fbNKOB/61NbaWMc4oVLSQV7OB1qAP6joeMeZ3Ax5qaKSRammcqxArXhfZ5YLVHFD',
+  'THvYlqeqD/rHPN2on7c3dgXM0KE2PNxU0do1sjqCo31h57ac25B/fvM4G4KdlmsBlm1RlqBZmekw4W4WzqVYE9IIXqy/hzg8qvLMNWwKHt0k3xsGdYwgCXyw7PbEPQX4C5PWUHAzzqQD8fbFFgiwNb',
+  'wvYZ2NLAlgW2nK3/P1l9cE+Zv5rtx6ayUTpfrAp6oV+h7HZu1InXs2d1+U2E22tJpqmVV3WW6l/3WVmLwDWtfEdXJBhHrconXDf/y5Y7X92+2nH63Q1X8NW1f95ldwM3YNmwCObBtZI814qTPOFT2R',
+  'RMdDQCoenlHVu2NTRjsasdmAqRYaLdMIsayVKc4LhkQ4JLJAHMUWq2NTUNDg42so/E0KR8o2H1NLFVGnNU14BjmFQ18nYblqWMJAs8hg9B4FuwQjKaIfcKfBvXxmEpL2lFmwhcIdnGFfhkEutE6Ndz',
+  '2O7PgMdz2LSLEAxt2lIEvpGDKGiwrhaIkvY0ISRtSfkeIiSasZyzDF1Ks1hMLaJpqi0kcGuhVZEpQHKfLnCwB0nZY+QhgN/A8zgr2TRt2r2qyRi+QJ+ZNrJZm1ChIYFpzoIIG2Y1w+iVcjBIlzBbU2',
+  'VSAjict7w1ZFWXKNuHmqfE0iQgAZ7R+i2pmJYN3ZQojGVIEvwl1TxIANGSGCdrSTphUoNE7clRE47QS4owLaRSqcBNw+9HSGzEtkzyRO5nWl48S4pF7ByMLTk9tWGhhY0F2cpiHb5fwjYGAyEJ6cR9',
+  'bDsC1wicPpPper1UEFpS4NiUmEIzVk1IMxQVqtAMleuDErJ6oGH2YyUHRiqHJo813dh5a9dS9OO1MSKPnNm5aKt2/NQgrkM3gTNbdGoO9Lj/qOzPPF90nh0XD69/KwnAFz6Q2hQvJkbjl3zGAtHZvj',
+  'e+r/NoZF5AAeS1M/Ghw+uHGYchC0VHnYgP/fZD9xQpLjqFQ7Hayc6jKJYsYQc+iNW6EInaX/TlF4nO6OeAQaxPDMBPzgL4d2IUeUwWvVh0vrwEIJMsUQG9eB1QT3RKdYnoXLnLUCZb2kC16Iy5DPaE',
+  'K6akAb83stB13XWvMDi6cop/pOpR/ISPLw/B60N0ngvhbwvBd4fo9ITwB0P4+0Pw90J0joXwT4fwvw/hXw7Bfw/RuTcz7lTNrOOE5N8Jyb8zLf9PlvjT8l/jThw66OO7Q/Bp+a91H9z62Men5X/20O',
+  'Tb3wC+VnT2j8zCMHFR/np8Wfe+qs17I8eqzr3useYOTX7604f+V/tm5Prk+aHbr5482PXH8b8O3llw/nDtr0e/e7rrWnf9z93+EqtkcXwghmuHuyITI2ch9iPAa0Rn/aa4WNn+1MLhkxXjbRU35re+',
+  'EL0S3+0y8X8BjVrWHJAKAAA=',
+];
+// 4 s of the same size, all magenta with silence as its sound. Only the first is a key picture, and each has a megabyte of filling
+// (-x264-params nal-hrd=cbr), as in a film of 210 Mbit/s: 100 MB, which Brotli makes this of.
+const HEAVY = [
+  'z///fyCeg03ZHvZi5eLGZKaVqarmwbS/fiv4///9aPvc/0ZEFNVkEgmRkMQ1pCHOIk1o4P/XZn6gpCeXWTPKZEWpqPE08hYizCTrfjlWRPzIDps9BSQvgB9m9S2rQGIMOBAZkCab5CDq1z4Bu+q/PVZA7pRD0JSw',
+  'MffmfXyp3QMCReACqM7mnAuwRxklT0XYKBmhVq6MkZFREcLFyxgsN47NKiK1udXXqN1AuosWnV23LMBgrfEDnUpYw1YgDQOhRpbfHwbYb4U9OkxPe0tA2AQIJgC3me8+a6UdoBof8gCfklxbyQdYpvnJPtmLUJK+',
+  'ogC0k601rzV0SgCSDZPQQLGo0cXidi3dqwCkW/re/4hKgM8w+wgAUOLRTXvW7YhXN0yLVpHeX0m8VWNpST5XUXTYqqZJsnVnyVcX3TZc+wjOyzbR5PUuPIeqJsBXkkuA7NPj7e773oz1mH5RYFJ8k4J8fwYWcLaA',
+  'RYxMr1rozEib7Iz/D2j3+IyRTCxU/R/EuLU/mzVbZP788K8EPDgHCUER+Dy6EdgeeVyhM/c1+DoCl7iZt+Hvjx8A4QGFBAAEIIBoldqU6WjmDK4NrGTVHXkIgHhCKQEAEMB2wACIJpQ4iZJItq6m3YZBzThTDPDv',
+  'ne2ARwEkgD8WgHC+C//DiiZycjU/AMB2ILQciGgFItaCP28MxPfZD/mD5kN99GfoT2yDeTEKdqfvhWO5c+F8+zYXepvh8rAcPJ54B5/nBsHaok14odLwwxPFMFpvkCCZyygWflRWeQtyrJVTIP0KJbb7ocKeTTUO',
+  '0WhgQkbXr7xBz28FoO+3PzI3HjagpecROjq4m2U8PoMJntk0xUs0a3hDhnX8v5cNnJ2JJS69tcKNBrZxL8IGjnfb9cvZ9oLYtB+BNPY7fBC7HLOTPe43xTGht7hQbAOnlBzBGeHdnJPBbC7I9DWeZF2HFzkO4mi3',
+  'F/igjw93I3CdexHegP/YLsX93vMMXz7kxR3T1+2YiusIocpBTqluJ2HUMpNw6lh3QX01RNKImCuafEbQ17yIwdur7sbDOuLFcwn348VO4ve7MWL584Y7PlfDM11J4YVuPuOV7nuRRk9WfZxW6vigrSSfpP0HPkWn',
+  'Y3wTbPBDVA15k1WMf8n1iP8ZN53/k/ycXMms4k/ikxzMKVsBv+VL37qsU4SgQeCAdvpF3fzZObAd05FddTAt3WaW4MeaG04e4CVvoe+v2s7c+KAVSFNmBeG53QZQa4SCPAOvsrJSDgOnnRZo7yE5PemLeMudJFfj',
+  'nHlwGMYQdmn5KHjTqJ6OVT4HNyywOSvHS8hqiTCKKYgAJQIxRIQSkRgiQYlEDJGhRCaGKFCiEENUKFGJIRqUaMQQHUp0YogBJQYxxIQSkxhiQYlFDLFFia1hp/PwGK9N/kb1AogBcPKsZq6x2UEStSxlANuZzmvq',
+  'GMRWprJMDWI8w4tVqujHE6bykhrEeIYbi1QhwhM8eEkNfdjMCItUIcJWpvKUCvqwmcksUkU/NjLEUyrow2Ym85wyevEAF+apQIhHOPGYMnqxkYnMUwEf93BiljIE2MgQ65QQwz2cmKWMOG7Qxzol8HGL8TymiKj3',
+  'r3UIp44FSCTugM4AlJiTseO6BCQT1fURqJH7QlZtCelUubXQeX76YxnXp8sHdK/d7ToA+wCKvZvT2Stphh8guSjpwuS9w0rYlYGFTAGLqQD+xc1Nh3D0uzR/T99jocjxlWCawzoC9pYi/3v6r2d577Nv/c/6VNck',
+  'b8q82yyMDKEU/j6BTdvsVCxmIXXTwNmubLfBcYKf5w2ePG302JQ0NHzOyPbZEhqkUx3DrQgxZFNIYDelhyNCMJhC77Sp+MgDScjwgG5KJ/PPzkGaoiqahJFtuDTDulGu7jMM5Ig7T0J969tmSGJhas7kHRinIsuQ',
+  'PEYhIiFV7naiACmSsGZCtvXZoCCG06pp2dDKkWrjsCEX6lcknIEG7jepyNZoAFEfi6bpJbMdWYVZukZtJ7WgZSO8hBAHuyQnTsa4HcUhOUDCiAzHMRMMyKSAnobJnQQZCb9geKFHZGvDTEWnkt6gz1Yjw1q1NCfR',
+  'YYwNmoo/vRF+6DylSO7NoB7FtcolnFBcVrVBvBlWRGIL8xGSs8l8o2htJUo/bByQLXVZShdxu5NDWihCE4k+YAz/opfztibnekjCVtslTbWRpfq0Ru4GVW8QSw8KK8YtxinqNw/pIRTMZd94UMgw2UBqZr2pFEoZ',
+  '2SMhhXZKaSishmXr26KR+bQacjF76Xt9iil7bD318DAxsae9AZllW5CwkFZvKkEJ50zfJ8I5IIACn+6vh+1nmnf7UQwH+I+/bb7RWEu9W/vf2ZfWtv3+fya3ffh+sW3xlXDi3qIHesc6NGW333U/96tAgqi9Eo0B',
+  'd7EQaDUkn3798n9W9fTj+Ifs/1TQP+iFPzaT9XL7xHN3PQGc4FD8bwb9g56E83nC59Y/wJ2fnAVwwkP1wVD/Qy/hRAdK/Q9XhRMfKPU/fBVOcuDT/7Agol8zC6DSfyn1PwxTXwAO6GXLQKn/QV44+YFS/4M9vGL4',
+  'S/0Pf2cWwCtHoNT/UC+can+p/wFePfyl/gd4zfCP+h+g2oOl/och4XXDX+p/gNcP3/DxAPz//wf+SMm6Me6xA5AgCIIgCIIgCIIgGAb+NjA0NgdjcEAPimPoi1MYynQraEku7l8ZQgCX+h+AXOp/AHGp/wEspf6H',
+  'HsoCrHjU/zDot5KB8ul/oGespf6HH74u9T8guNT/gJRS/4NtudT/gOZS/wNGPv0Pn2MBbmZb6n94cbjU/4BL95oD/P//h3/WnR0YT4fD4fsPhyAIgiAIgtYiimJ4QAWKwyPVx3AdAAACdLaLX4SQlvofYC31PyBa',
+  '6n9AnVL/w23jfPoffs/kV+p/cDjdgMpa6n+YqqX+B5qW+h/oTqn/AdvRUv8DU0v9Dywd9T+YfUv9D5ajpf4Hnqy4DfD//x/4x+mVLnnycW5wIt6owzAMwzAMwzAMdwAAAcI2MDQ2ByI7oG4BYjq8eeI0HMp0K2hJ',
+  'Lu4rRkIwl/ofIFzqf4Byqf8BJqX+hx7KAox71P8wxLeSgfLpf6DPyZb6HyhqXep/QHOp/wEjpf4Hm3Wp/wHHpf4HvHz6Hz7HAry5Sqn/Aa1Rqf/BOn0FDfD//x/+x+mxZkaWs+XdexAEQRAEQRAEwWAwWGlutoGh',
+  'sTlQ8YA2O6AegyXUYHEdAAACdFYjuYQColL/g4Cp1P8gECr1P3jQU+p/kLX69D/cN35K/Q853YDEXOp/GMml/gcUl/of0KrU/2A7LvU/YLnU/4DDo/4Hc7vU/yAel/of8GmSYoD////AHylZN8Y9dgASBEEQBEEQ',
+  'BEEQBMPA3waGxuZgDA7oQXEMfXEKQ5luBS3Jxf1eTgjgUv8DkEv9DyAu9T+ApdT/0ENZgBWP+h8G/VYyUD79D/SMtdT/8MPXpf4HBJf6H5BS6n+wLZf6H9Bc6n/AyKf/4XMswM1sS/0PLw6X+h9w6fhcIJ1mNPBP',
+  'MJYjhxUAAbwrUeCh/oc=',
+];
 const S = 1e6;
 const size = { width: 64, height: 36, fpsNum: 25, fpsDen: 1 };
 // Blue, then green: all that leads up to the green from the key picture before it is magenta, and was cut out.
@@ -52,16 +96,16 @@ const edit = complete({ parts: [{ startUs: 5 * S, endUs: 5.4 * S }, { startUs: 3
 const FIRST = 10; // frames of the first part, and of the second
 const SECOND = 22;
 
-let ff, blob, screen;
+let ff, blob, screen, uneven;
 
 before(async () => {
   ff = await engineInNode();
-  [blob, screen] = [FILM, SCREEN].map((film) => new Film(new Uint8Array(gunzipSync(Buffer.from(film.join(''), 'base64')))));
+  [blob, screen, uneven] = [FILM, SCREEN, UNEVEN].map((film) => new Film(new Uint8Array(gunzipSync(Buffer.from(film.join(''), 'base64')))));
 });
 
-const open = (decodeOutside, film = blob, what = edit, sound = false) =>
+const open = (decodeOutside, film = blob, what = edit, sound = false, joined = false) =>
   ff.openJob([{ blob: film, decodeOutside, sound }], null, {
-    ...size, parts: jobParts(null, what, size), joined: false, video: true, audio: sound, encodeOutside: true, videoBitRate: 0, audioBitRate: 0,
+    ...size, parts: jobParts(null, what, size), joined, video: true, audio: sound, encodeOutside: true, videoBitRate: 0, audioBitRate: 0,
     videoFilters: videoFilters(what, size), audioFilters: audioFilters(what),
   });
 
@@ -81,7 +125,8 @@ function ownStep() {
 
 /** The colour of each frame if the engine is told to skip ahead of step `at` of the second part, and `lasts`: ahead of each one after it as well. */
 function played(at, lasts = false, what = edit, second = SECOND) {
-  const job = open(false, blob, what);
+  // Put another cut after this one: skip alone leaves the last part playing until the clock catches up.
+  const job = open(false, blob, complete({ parts: [...what.parts, { startUs: 0, endUs: 0.4 * S }] }, 6 * S));
   const frames = Array(FIRST + second).fill('none');
   const take = () => {
     for (let frame; (frame = job.pull()); ) {
@@ -89,25 +134,27 @@ function played(at, lasts = false, what = edit, second = SECOND) {
       frames[frame.number] = blue ? (red ? 'magenta' : 'blue') : red ? 'red' : 'green';
     }
   };
-  let steps = 0;
+  let steps = 0, decoded = 0;
   for (let [part, step] = [0]; step !== STEP.DONE; ) {
     if (part === 1) {
-      if (steps === at || (lasts && at >= 0 && steps > at)) job.hurry(null, true);
+      if (steps === at || (lasts && at >= 0 && steps > at)) job.hurry(null, { skip: true });
       steps++;
     }
     step = job.step();
     if (step === STEP.PART) part++;
+    else if (part === 1 && step === STEP.MORE && ff.cell(0) === 1) decoded++;
     take();
   }
   take();
   job.close();
-  return { steps, second: frames.slice(FIRST), first: frames.slice(0, FIRST) };
+  return { steps, decoded, second: frames.slice(FIRST, FIRST + second), first: frames.slice(0, FIRST) };
 }
 
 function check(lasts) {
-  const { first, second, steps } = played(-1);
+  const { first, second, steps, decoded } = played(-1);
   assert.deepEqual([first, second], [Array(FIRST).fill('blue'), Array(SECOND).fill('green')]);
   const own = ownStep();
+  assert.ok(played(2, lasts).decoded < decoded, 'some pictures must actually go undecoded');
   assert.ok(own > 20 && steps - own > 20, `step ${own} of ${steps}`);
   const wrong = [];
   for (let at = 0; at < steps; at++) {
@@ -147,5 +194,138 @@ test('a cut at a picture ends the part before it at once, however far away the n
     }
     job.close();
     assert.ok(samples < 0.6 * SOUND_RATE, `at ${at} s: only after ${samples / SOUND_RATE} s of sound`); // 0.4 s of it are the first part's
+  }
+});
+
+/**
+ * Plays parts of a film, each `[from, until, file]` in seconds, where every picture that FFmpeg decodes takes `costUs`: when each frame came and
+ * what colour it has, how many pictures were decoded for each part, how much sound one step gave at most, and when all was done.
+ */
+function slowly(parts, costUs, film = blob) {
+  const what = complete({ parts: parts.map(([from, until, file = 0]) => ({ file, startUs: from * S, endUs: until * S })) }, { 0: 6 * S, 1: 6 * S });
+  const job = ff.openJob([film, film].map((file) => ({ blob: file, decodeOutside: false, sound: false })), null, {
+    ...size, parts: jobParts(null, what, size, { input: (part) => part.file }), joined: true, video: true, audio: true, encodeOutside: true, videoBitRate: 0, audioBitRate: 0,
+    videoFilters: videoFilters(what, size), audioFilters: audioFilters(what),
+  });
+  const [frames, decoded] = [[], parts.map(() => 0)];
+  let [now, part, samples, most] = [0, 0, 0, 0];
+  for (let step; step !== STEP.DONE; ) {
+    job.hurry(null, { lostUs: now + 2 * costUs, nearUs: now + 2 * costUs + 500_000, costUs });
+    step = job.step();
+    if (step === STEP.PART) part++;
+    if (step === STEP.MORE && ff.cell(0) === 1) {
+      now += costUs;
+      decoded[part]++;
+    }
+    let came = 0;
+    for (let sound; (sound = job.pullSound()); ) came += sound[0].length;
+    samples += came;
+    most = Math.max(most, came / SOUND_RATE);
+    for (let frame; (frame = job.pull()); ) {
+      const [blue, red] = frame.planes.slice(1).map(({ offset, stride }) => ff.heap[offset + 9 * stride + 16] > 128);
+      frames.push({ dueUs: (frame.number * S) / 25, cameUs: now, colour: blue ? (red ? 'magenta' : 'blue') : 'green' });
+    }
+  }
+  job.close();
+  assert.equal(samples, Math.round(parts.reduce((sum, [from, until]) => sum + until - from, 0) * SOUND_RATE));
+  return { frames, decoded, most, doneUs: now };
+}
+
+test('behind on pictures, FFmpeg decodes none that is over where the edit ends', () => {
+  // Neither has another key picture. 16 pictures of the one can be there by then, and none of the last part of the other: 30 lead up to it.
+  for (const [parts, endS, least] of [[[[0, 1.6]], 1.6, 10], [[[0, 0.4], [3.2, 3.6]], 0.8, 4]]) {
+    const { decoded, doneUs } = slowly(parts, 100_000);
+    const all = decoded.reduce((sum, n) => sum + n);
+    assert.ok(all >= least && doneUs <= endS * S, `${decoded} decoded, done at ${doneUs / S} s of ${endS}`);
+  }
+});
+
+test('FFmpeg skips a part whose first picture would arrive after it ends', () => {
+  // 25 pictures lead up to the green part, which lasts 0.9 s, and ten to the blue one, which has the time then.
+  const { frames, decoded } = slowly([[0, 1.6], [3, 3.9], [4.4, 5.4]], 100_000);
+  const blue = frames.find(({ colour }) => colour === 'blue');
+  assert.equal(decoded[1], 1);
+  assert.ok(blue.cameUs <= blue.dueUs && blue.dueUs === 2.52 * S, JSON.stringify(blue));
+});
+
+test('FFmpeg counts the pictures that lead up to a part, since they may come unevenly', () => {
+  // There are nine a second on average. But only two lead up to the blue one at 5 s, and 30 to 1.2 s.
+  const blue = slowly([[0, 0.4], [5, 5.8], [0, 0.4]], 100_000, uneven).frames.find(({ colour }) => colour === 'blue');
+  assert.ok(blue?.dueUs === 0.4 * S && blue.cameUs <= 0.7 * S, `shown: ${JSON.stringify(blue)}`);
+  assert.equal(slowly([[0, 0.4], [1.2, 2.6], [3, 3.8]], 80_000, uneven).decoded[1], 1);
+});
+
+test('the silence of a part that is given up comes a little at a time', () => {
+  // 22 pictures lead up to its first one, which takes longer than the part lasts. All at once an hour of silence would take 1.4 GB.
+  for (const from of [0, 1.9]) { // where a cut follows and where the silence goes on
+    const { decoded, most } = slowly([[0, 0.4], [0.9, 1.9], [from, from + 0.4]], 200_000);
+    assert.ok(decoded[1] <= 1 && most <= 0.25, `${decoded} decoded, ${most} s of sound at once`);
+  }
+});
+
+test('pictures that no more room is left for do not hold up the sound', () => {
+  // Each takes ten times as long as it lasts. So 64 MiB of them wait after 2.4 s, and there is no other key picture to go on with. The clock
+  // begins with the last part, whose first picture lies behind 85 MB where there are two.
+  const bytes = brotliDecompressSync(Buffer.from(HEAVY.join(''), 'base64'));
+  const heavy = new Film(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength));
+  const costUs = 400_000;
+  for (const parts of [[[0, 4]], [[0, 0.4], [3.4, 4]]]) {
+    const job = open(false, heavy, complete({ parts: parts.map(([from, until]) => ({ startUs: from * S, endUs: until * S })) }, 4 * S), true);
+    let [now, samples, late, left, seen] = [0, 0, 0, parts.length, 0];
+    for (let step; step !== STEP.DONE; ) {
+      const inHandUs = (samples * S) / SOUND_RATE - now;
+      late = Math.max(late, -inHandUs);
+      job.hurry(null, inHandUs > 0 ? { lostUs: now + 2 * costUs, nearUs: now + 2 * costUs + 500_000, costUs } : { costUs }); // else it stands
+      step = job.step(inHandUs < 400_000);
+      if (step === STEP.PART) left--;
+      if (step === STEP.MORE && ff.cell(0) === 1 && left === 1) now += costUs;
+      for (let sound; (sound = job.pullSound()); ) samples += sound[0].length;
+      while (job.pull()) seen++;
+    }
+    job.close();
+    assert.ok(seen > 0);
+    assert.equal(samples, Math.round(parts.reduce((sum, [from, until]) => sum + until - from, 0) * SOUND_RATE));
+    assert.ok(late <= costUs, `${JSON.stringify(parts)}: the sound was ${late / S} s late`);
+  }
+});
+
+test('a key picture outside a cut cannot replace pictures inside it', () => {
+  // That of 4 s is to be decoded before the last pictures ahead of it, so the file has it among those of the part. It is green from 3 s on.
+  const { frames } = slowly([[2, 4]], 60_000);
+  assert.equal(frames.at(-1).colour, 'green');
+  const last = slowly([[0, 0.4], [3, 4]], 25_000).frames.filter((f) => f.dueUs >= 0.4 * S);
+  assert.ok(last.length > 0 && last.every((f) => f.colour === 'green'));
+});
+
+test('FFmpeg leaves time to start the next file before the cut', () => {
+  const { frames } = slowly([[0, 1.6], [4, 5.4, 1]], 100_000);
+  const blue = frames.find(({ colour }) => colour === 'blue');
+  assert.ok(blue.cameUs <= blue.dueUs, JSON.stringify(blue));
+});
+
+test('behind on pictures, FFmpeg leaves time to decode the next part from its key picture before the cut', () => {
+  // The first part has no other key picture. The second starts on the blue key picture at 4 s, or six pictures behind it.
+  const cut = 1.6 * S;
+  for (const startUs of [4 * S, 4.24 * S]) {
+    const what = complete({ parts: [{ startUs: 0, endUs: cut }, { startUs, endUs: 5.4 * S }] }, 6 * S);
+    const job = open(false, blob, what, true, true); // the silent film gets a sound track as in a join
+    const costUs = 100_000;
+    let decoded = 0, now = 0, first = null, samples = 0;
+    for (let step; step !== STEP.DONE; ) {
+      if (now) job.hurry(null, { lostUs: now + 2 * costUs, nearUs: now + 2 * costUs + 500_000, costUs });
+      step = job.step();
+      if (step === STEP.MORE && ff.cell(0) === 1) {
+        if (++decoded === 8) now = 0.4 * S; // playback is under way, with the pictures already behind
+        else if (now) now += costUs;
+      }
+      for (let sound; (sound = job.pullSound()); ) samples += sound[0].length;
+      for (let frame; (frame = job.pull()); ) {
+        const [blue, red] = frame.planes.slice(1).map(({ offset, stride }) => ff.heap[offset + 9 * stride + 16] > 128);
+        if (blue && !red) first ??= now;
+      }
+    }
+    job.close();
+    assert.equal(samples, Math.round((cut + 5.4 * S - startUs) * SOUND_RATE / S));
+    assert.ok(first !== null && first <= cut + 500_000, `from ${startUs}, first blue picture at ${first}, cut at ${cut}`);
   }
 });

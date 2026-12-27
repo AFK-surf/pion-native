@@ -5,7 +5,7 @@ import { COPY, CUT_SHORT, FfmpegError, FRAME_COUNT, NO_MEMORY, NO_PICTURE, NO_SO
 import { bridgeRangeMatches, browserError, colorSpaceOf, isMadeRgb, normalizeBridgeChunk, RGB, videoSpsInfo, Decoder, decoderFor, encoderFor, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder, simplerEncoder } from './codecs.js';
 import { STALL_QUEUE, STALL_TICK_MS, StallWatch } from './stall.js';
 import { AUDIO_BIT_RATE, audioFilters, framesUntil, jobCovers, jobParts, jobViews, layered, lengthUs, mpeg4Rate, OTHER_PRIMARIES, outputRate, overlayLayout, SOUND_RATE, surfaceReadSize, videoBitRate, videoFilters } from './edit.js';
-import { AHEAD_US } from './pace.js';
+import { AHEAD_US, ENOUGH } from './pace.js';
 import { framesOf } from './timeline.js';
 import { mixFor, openDenoisedSound, pullOwnSound } from './mix.js';
 import { Sides } from './side.js';
@@ -745,6 +745,7 @@ export class Pump {
 
   constructor(ff, job, { inputs, fps, signal, move, pace = null, timeline = null, card = null, parts, targets = null, frameOf = null, giveWay = null, compact = false }) {
     Object.assign(this, { ff, job, inputs, fps, signal, move, pace, timeline, card, parts, targets, frameOf, giveWay, compact });
+    this.enough = compact ? (pace ? 4 : 3) : ENOUGH;
     this.scratch = compact ? { compact: true } : {};
     signal?.addEventListener('abort', this.bell.ring);
   }
@@ -852,7 +853,7 @@ export class Pump {
   dropPreroll() {
     while (this.pictures.length > 0 && this.pictures[0].timestamp < this.leadUs) this.pictures.shift().close();
     if (this.timeline) this.timeline.dropBefore(this.leadUs);
-    else this.job.hurry(null, true);
+    else this.job.hurry(null, { skip: true });
   }
 
   /**
@@ -892,7 +893,7 @@ export class Pump {
     const { pace } = this;
     for (;;) {
       this.check();
-      pace?.look(this.dec?.waiting ?? 0);
+      pace?.look(this.dec?.waiting ?? 0, this.compact);
       this.lookAhead();
       if (rest === null && pace?.soundFirst()) {
         await this.move();
@@ -932,7 +933,7 @@ export class Pump {
       if (isFull && !this.timeline && !this.job.isFull) continue; // nothing else rings for the pictures that had to wait
       // A decoder that has nothing left to do gives no more by itself.
       if (!room && (this.dec?.waiting ?? 0) === 0) room = pace?.lacksPictures() ?? false;
-      if (room && this.pictures.length <= (rest === 'one' ? 0 : (pace ?? this).kept) && (this.dec?.waiting ?? 0) < (this.compact ? (pace ? 4 : 3) : 12)) return;
+      if (room && this.pictures.length <= (rest === 'one' ? 0 : (pace ?? this).kept) && (this.dec?.waiting ?? 0) < this.enough) return;
       await this.bell.wait();
     }
   }
@@ -961,7 +962,7 @@ export class Pump {
       await this.settle();
       if (this.giveWay !== null) await this.giveWay();
       this.pace?.beforeStep();
-      step = this.job.step();
+      step = this.job.step(this.pace?.forSound((this.dec?.waiting ?? 0) + this.pictures.length, this.enough) ?? false);
       this.pace?.afterStep(step);
       if (step === STEP.PACKET) {
         const packet = this.job.packet();

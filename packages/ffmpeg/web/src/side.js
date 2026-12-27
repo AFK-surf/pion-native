@@ -99,7 +99,7 @@ class Side {
     if (number > this.wanted) {
       this.wanted = number;
       // Where FFmpeg decodes, it leaves out by itself what would come too late.
-      if (this.keep !== null && this.isInside) this.job.hurry(number > this.number + 1 ? frameStartUs(this.size, number) - frameStartUs(this.size, this.first) : null, false);
+      if (this.keep !== null && this.isInside) this.job.hurry(number > this.number + 1 ? frameStartUs(this.size, number) - frameStartUs(this.size, this.first) : null);
       this.pump.bell.ring();
     }
     return this.isFed || this.timeline !== null ? this.pull() : this.number >= number;

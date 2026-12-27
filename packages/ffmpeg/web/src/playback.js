@@ -374,9 +374,10 @@ export class Playback {
     const now = this.context.currentTime;
     // A cut during a crossfade can start this one afresh. Finish the fade before starting another.
     const at = Math.max(now + this.lead, this.loudAt);
-    this.goesAt = at;
     this.sinceUs = this.pausedAt ?? this.fromUs;
     this.setOrigin(at - (this.sinceUs - this.fromUs) / 1e6);
+    // Start on the same sample as the first buffer. Only a resume may start inside one.
+    this.goesAt = this.sinceUs === this.fromUs ? this.origin : at;
     Object.assign(this, { moving: true, pausedAt: null, slowSince: null, wokeAt: now, leads: { since: 0, last: -Infinity, now: -Infinity } });
     this.schedule();
     // Schedule the rise ramp AFTER all sources are queued so a slow page cannot eat through `lead`.

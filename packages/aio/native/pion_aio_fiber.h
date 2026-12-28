@@ -1468,9 +1468,11 @@ static int32_t aside_wait(aside *a, int32_t or_else) {
 }
 static int32_t fiber_aside_or(int32_t (*f)(void *), void *with, int32_t or_else) { return aside_wait(&(aside){.f = f, .with = with}, or_else); }
 static int32_t fiber_aside(int32_t (*f)(void *), void *with) { return fiber_aside_or(f, with, 0); }
-static void aside_run(aside *a) {
+static int aside_run(aside *a) { /* for the pool. 1: that task's thread slept, and `LOOKS_IN_TURN` asks for that */
   aside_do(a);
+  int slept = !IN_TURN() && atomic_load_explicit(&a->who->on->asleep, memory_order_relaxed);
   fiber_wake(a->who); /* and nothing of `a` from here on: who waits goes on */
+  return slept;
 }
 /* The same on one of the few threads that the `Io` has for the files of its batches, for what ends soon. */
 static int32_t fiber_pool(int64_t io, int32_t (*f)(void *), void *with) {
@@ -1486,6 +1488,18 @@ static int32_t fiber_pool(int64_t io, int32_t (*f)(void *), void *with) {
   unpin(s);
   return a.r;
 }
+#ifdef PION_AIO_TESTING
+static int32_t until_asleep(void *s) {
+  while (s && !atomic_load(&((sched *)s)->asleep)) pause_us(20);
+  return 0;
+}
+/* A task has a thread of the pool do nothing. `asleep`: that takes until its own thread sleeps. */
+int32_t pion_aio_test_in_pool(int64_t io, int32_t asleep);
+int32_t pion_aio_test_in_pool(int64_t io, int32_t asleep) {
+  CALL(WAITS);
+  return fiber_pool(io, until_asleep, asleep ? t_sched : NULL);
+}
+#endif
 typedef struct { int32_t kind, len; slot *s; uint8_t *p; int64_t at; } file_job;
 static int32_t file_run(void *v) {
   const file_job *j = v;

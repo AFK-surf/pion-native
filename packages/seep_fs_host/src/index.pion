@@ -33,6 +33,10 @@ let schema : String =
 "PRIMARY KEY(blob, page)) WITHOUT ROWID; " +
 "CREATE TABLE IF NOT EXISTS trash (seq INTEGER PRIMARY KEY, path TEXT NOT NULL, " +
 "archive TEXT NOT NULL, archived_ms INTEGER NOT NULL, state INTEGER NOT NULL, fresh BLOB); " +
+"CREATE TABLE IF NOT EXISTS receives (path TEXT PRIMARY KEY, digest BLOB NOT NULL, size INTEGER NOT NULL, " +
+"dev INTEGER NOT NULL, ino INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, stage_mtime_ns INTEGER NOT NULL) WITHOUT ROWID; " +
+"CREATE TABLE IF NOT EXISTS renames (path TEXT PRIMARY KEY, dest TEXT NOT NULL, key TEXT NOT NULL, " +
+"actor BLOB NOT NULL, seq INTEGER NOT NULL, mode INTEGER NOT NULL, mtime_ns INTEGER NOT NULL) WITHOUT ROWID; " +
 "CREATE TABLE IF NOT EXISTS issues (path TEXT PRIMARY KEY, kind INTEGER NOT NULL, " +
 "detail TEXT NOT NULL, attempts INTEGER NOT NULL, due_ms INTEGER NOT NULL) WITHOUT ROWID; " + location_schema
 
@@ -476,6 +480,15 @@ fn Index::put_file(self : Index, row : FileRow) -> Result[Unit, String] {
     None => p.push_null().push_int64(0L)
   }
   self.exec("INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", p.push_int(row.state))
+}
+
+fn Index::rename_file(self : Index, from : String, row : FileRow) -> Result[Unit, String] {
+  guard row.birth is Some(dot) else { return Err("renamed file has no version") }
+  let fold = self.fold(row.path)
+  self.exec("UPDATE files SET fold=?,path=?,parent=?,key=?,mtime_ns=?,mode=?,actor=?,seq=?,state=? WHERE fold=?",
+    params().push_text(fold).push_text(row.path).push_text(parent_of(fold)).push_text(row.key)
+    .push_int64(row.stat.mtime_ns).push_int(row.stat.mode).push_blob(dot.actor_id.as_view()).push_int64(dot.seq)
+    .push_int(row.state).push_text(self.fold(from)))
 }
 
 fn Index::drop_file(self : Index, path : String) -> Result[Unit, String] {

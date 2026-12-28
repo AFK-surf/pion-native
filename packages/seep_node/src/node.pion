@@ -103,6 +103,8 @@ struct GroupState {
   engine : seep::SeepEngine
   host : Option[GroupHost]
   mut host_busy : Bool
+  mut host_waker : Option[(Option[udp::UdpWaker]) -> Unit]
+  mut host_poll_delay : Option[() -> Option[Int64]]
   mut caught_up : Bool
   mut deltas_persisted : Int
   mut chunks_read : Int
@@ -162,6 +164,7 @@ fn peer_group_key(peer_hex : String, group_hex : String) -> String {
 ///| Multi-group Seep sync node owning `seep_p2p::NetDriver`, `NodeStore`, and per-group `SeepEngine`s.
 pub struct SeepNode {
   priv driver : seep_p2p::NetDriver
+  priv mut host_poller_waker : Option[udp::UdpWaker]
   priv store : NodeStore
   priv groups : Map[String, GroupState]
   priv peers : Map[String, PeerRecord]
@@ -222,6 +225,7 @@ pub fn SeepNode::start(
   }
   Ok(SeepNode::{
     driver,
+    host_poller_waker: None,
     store,
     groups: Map::new(),
     peers: Map::new(),
@@ -410,13 +414,18 @@ pub fn SeepNode::add_hosted_group(
   cfg : GroupConfig,
   state : dstate_sync::SyncStore,
   host : GroupHost,
+  set_waker~ : Option[(Option[udp::UdpWaker]) -> Unit] = None,
+  poll_delay_ms~ : Option[() -> Option[Int64]] = None,
 ) -> Result[Bytes, NodeError] {
   let group_id = cfg.roster.group_id()
   if self.groups.get(base64::hex_encode(group_id)).is_some() {
     return Err(NodeError::Invalid("group already registered"))
   }
   let roster = self.saved_roster(cfg, group_id)?
-  let _ = self.start_group(cfg, group_id, roster, state, Some(host))?
+  let group = self.start_group(cfg, group_id, roster, state, Some(host))?
+  group.host_waker = set_waker
+  group.host_poll_delay = poll_delay_ms
+  if set_waker is Some(bind) { bind(self.host_poller_waker) }
   Ok(group_id)
 }
 
@@ -450,6 +459,8 @@ fn SeepNode::start_group(
     engine,
     host,
     host_busy: host.is_some(),
+    host_waker: None,
+    host_poll_delay: None,
     caught_up: false,
     deltas_persisted: 0,
     chunks_read: 0,
@@ -760,15 +771,26 @@ pub fn SeepNode::poll(self : SeepNode, w : World, now_us : Int64) -> Result[Unit
 ///| Watch the node's QUIC socket for readiness.
 pub fn SeepNode::register_poller(self : SeepNode, poller : udp::UdpPoller, token : Int, events : Int) -> Result[Unit, NodeError] {
   match self.driver.register_poller(poller, token, events) {
-    Ok(()) => Ok(())
+    Ok(()) => {
+      self.bind_host_wakers(Some(poller.waker()))
+      Ok(())
+    }
     Err(e) => Err(NodeError::Net(e.to_string()))
   }
 }
 
 pub fn SeepNode::unregister_poller(self : SeepNode, poller : udp::UdpPoller) -> Result[Unit, NodeError] {
+  self.bind_host_wakers(None)
   match self.driver.unregister_poller(poller) {
     Ok(()) => Ok(())
     Err(e) => Err(NodeError::Net(e.to_string()))
+  }
+}
+
+fn SeepNode::bind_host_wakers(self : SeepNode, waker : Option[udp::UdpWaker]) -> Unit {
+  self.host_poller_waker = waker
+  for key in self.groups.keys() {
+    if self.groups.get(key) is Some(group) && group.host_waker is Some(bind) { bind(waker) }
   }
 }
 
@@ -786,6 +808,7 @@ pub fn SeepNode::next_timeout_us(self : SeepNode) -> Option[Int64] {
   for key in self.groups.keys() {
     guard self.groups.get(key) is Some(group) else { continue }
     if group.host_busy { include(0L) }
+    if group.host_poll_delay is Some(wait) && wait() is Some(delay) { include(self.last_now_us + delay * 1000L) }
     if group.engine.next_deadline_ms() is Some(due) { include(due * 1000L) }
   }
   for key in self.pending_inbound.keys() {

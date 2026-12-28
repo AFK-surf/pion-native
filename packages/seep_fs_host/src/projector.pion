@@ -1,3 +1,4 @@
+import "crypto_accel"
 import "dstate_sync"
 import "fs_ops"
 import "seep"
@@ -23,6 +24,8 @@ struct Plan {
   replaced : Array[(String, FileRow)]
   ///| Moves into the trash or a stage: path, destination and the digest a stage is for.
   moves : Array[(String, String, Option[Bytes])]
+  renames : Map[String, FileRow]
+  moving : Map[String, Bool]
   ///| Keys that wait for something else, whatever comes of the batch.
   waits : Map[String, Bool]
   ///| Keys that go into the next batch again.
@@ -43,16 +46,18 @@ let batch_keys : Int = 256
 
 fn Plan::new() -> Plan {
   Plan::{
-    keys: [], changes: [], rows: Map::new(), drops: Map::new(), replaced: [], moves: [], waits: Map::new(), again: Map::new(), leave: Map::new(), relabel: [], used: Map::new(),
+    keys: [], changes: [], rows: Map::new(), drops: Map::new(), replaced: [], moves: [], renames: Map::new(), moving: Map::new(), waits: Map::new(), again: Map::new(), leave: Map::new(), relabel: [], used: Map::new(),
     taken: Map::new(), asked: [],
   }
 }
 
 fn Host::project_step(self : Host) -> Result[Unit, String] {
-  if self.publishing || !self.scan.walked_once || self.index.commits == self.idle_commits { return Ok(()) }
+  if self.publishing || self.prepared.is_some() || !self.scan.walked_once || self.index.commits == self.idle_commits { return Ok(()) }
   if self.options.direction == Direction::SendOnly { return self.compare_step() }
   let keys : Array[String] = []
   let seen : Map[String, Bool] = Map::new()
+  let version_keys : Map[String, Bool] = Map::new()
+  let mut version_page_full = false
   let sources = [
     "SELECT DISTINCT key FROM versions WHERE settled=0 LIMIT ?",
     // An entry in trouble waits for its next try.
@@ -61,9 +66,15 @@ fn Host::project_step(self : Host) -> Result[Unit, String] {
   ]
   for sql in sources {
     let rows = self.index.query(sql, params().push_int(batch_keys))?
+    if sql == sources[0] { version_page_full = rows.rows() == batch_keys }
     for r in 0..<rows.rows() {
       let key = rows.string(r, 0).unwrap_or("")
-      if seen.get(key).is_none() && self.in_flight.get(key).is_none() && self.held.get(key).is_none() { seen.set(key, true); keys.push(key) }
+      if seen.get(key).is_none() && self.in_flight.get(key).is_none() && self.held.get(key).is_none() &&
+      (self.reuse_waits.get(key).is_none() || sql == sources[0]) {
+        seen.set(key, true)
+        keys.push(key)
+        if sql == sources[0] { version_keys.set(key, true) }
+      }
     }
   }
   if keys.length() == 0 {
@@ -74,7 +85,7 @@ fn Host::project_step(self : Host) -> Result[Unit, String] {
   let mut left = keys
   while left.length() > 0 {
     let held = self.held.length()
-    let plan = self.plan_batch(left)?
+    let plan = self.plan_batch(left, version_keys, version_page_full)?
     self.hold_read(plan)
     if self.held.length() == held {
       self.drop_unwanted(plan)?
@@ -95,13 +106,20 @@ fn Host::hold_read(self : Host, plan : Plan) -> Unit {
   for path in plan.drops.keys() {
     if self.reading.get(path).is_some() && plan.drops.get(path) is Some(row) { self.held.set(row.key, true) }
   }
+  for path in plan.renames.keys() {
+    if plan.renames.get(path) is Some(row) && self.reading.get(row.path).is_some() && plan.rows.get(path) is Some(target) {
+      self.held.set(target.key, true)
+    }
+  }
   for item in plan.replaced {
     let (key, row) = item
     if self.reading.get(row.path).is_some() { self.held.set(key, true) }
   }
 }
 
-fn Host::plan_batch(self : Host, keys : Array[String]) -> Result[Plan, String] {
+fn Host::plan_batch(
+  self : Host, keys : Array[String], version_keys : Map[String, Bool], version_page_full : Bool,
+) -> Result[Plan, String] {
   let plan = Plan::new()
   // What shares a name with a key of this batch is asked for once.
   let targets : Array[Target] = []
@@ -135,7 +153,41 @@ fn Host::plan_batch(self : Host, keys : Array[String]) -> Result[Plan, String] {
     let (_, row) = item
     self.plan_removal(row, plan)?
   }
-  for row in removals { self.plan_removal(row, plan)? }
+  let deferred_deletes : Map[String, Bool] = Map::new()
+  let mut advancing_page = false
+  if version_page_full {
+    for key in keys {
+      if version_keys.get(key).is_some() && plan.again.get(key).is_none() { advancing_page = true; break }
+    }
+  }
+  for row in removals {
+    if plan.drops.get(row.path).is_some() { continue }
+    // A standalone deletion can supply a destination that has yet to reach the projector.
+    if row.stat.kind == fs_ops::FileKind::File && row.state == stale && row.digest is Some(digest) &&
+    plan.moving.get(row.path).is_none() && plan.taken.get(hex(digest)) != Some(row.path) &&
+    (self.can_wait_for_rename() || advancing_page) &&
+    self.index.query("SELECT 1 FROM versions WHERE key=? LIMIT 1", params().push_text(row.key))?.rows() == 0 {
+      if self.can_wait_for_rename() {
+        self.reuse_waits.set(row.key, true)
+        deferred_deletes.set(row.key, true)
+        continue
+      }
+      let matching = self.index.query("SELECT DISTINCT key FROM versions WHERE digest=? AND settled=0",
+        params().push_blob(digest.as_view()))?
+      let mut later = false
+      for i in 0..<matching.rows() {
+        if matching.string(i, 0) is Some(key) && !keys.contains(key) &&
+        self.in_flight.get(key).is_none() && self.held.get(key).is_none() { later = true; break }
+      }
+      if later { deferred_deletes.set(row.key, true); continue }
+    }
+    self.plan_removal(row, plan)?
+  }
+  let mut at = plan.keys.length() - 1
+  while at >= 0 {
+    if deferred_deletes.get(plan.keys[at]).is_some() { plan.keys.remove(at) }
+    at = at - 1
+  }
   sort_changes(plan.changes, true)
   sort_changes(puts, false)
   for change in puts { plan.changes.push(change) }
@@ -301,6 +353,28 @@ fn Host::plan_target(
     File => {
       guard meta.blob_ref is Some(reference) else { return Ok(()) }
       let digest = reference.digest.to_bytes()
+      if row.is_none() && self.move_source(digest, path, plan)? is Some(source) {
+        plan.renames.set(path, source)
+        plan.moving.set(source.path, true)
+        plan.rows.set(path, FileRow::{ ..blank, digest: Some(digest) })
+        let mode = self.disk_mode(meta)
+        let metadata = if self.move_mode_bits(source.stat.mode) == self.move_mode_bits(mode) &&
+        (source.stat.mtime_ns == meta.mtime_ns || self.windows_fs && mtime_matches(source.stat.mtime_ns, meta.mtime_ns)) { None } else { Some((mode, meta.mtime_ns)) }
+        puts.push(MoveFile(source.path, source.stat, path, metadata))
+        return Ok(())
+      }
+      if row.is_none() && target.key == seep_fs_key(path) && self.can_wait_for_rename() &&
+      self.index.files("digest=? AND key<>? LIMIT 1", params().push_blob(digest.as_view()).push_text(target.key))?.length() > 0 {
+        self.reuse_waits.set(target.key, true)
+        plan.waits.set(target.key, true)
+        return Ok(())
+      }
+      // Replacements and alias paths need a durable stage before projection.
+      if (row.is_some() || target.key != seep_fs_key(path)) && self.unflushed.get(hex(digest)).is_some() {
+        self.want(target.key, reference)?
+        plan.waits.set(target.key, true)
+        return Ok(())
+      }
       if !self.have_stage(target, reference, plan, leaving)? {
         plan.waits.set(target.key, true)
         return Ok(())
@@ -315,6 +389,65 @@ fn Host::plan_target(
   plan.rows.set(path, blank)
   if row is Some(known) { replace(plan, target, known, leaving) }
   Ok(())
+}
+
+///| A remote rename may arrive as separate updates. Give the other path a short window to arrive.
+let rename_wait_ms : Int64 = 300L
+
+fn Host::can_wait_for_rename(self : Host) -> Bool {
+  self.reuse_due > self.now_ms && self.reuse_due - self.now_ms <= rename_wait_ms
+}
+
+fn Host::retry_reuse(self : Host) -> Result[Unit, String] {
+  if self.reuse_waits.length() == 0 { return Ok(()) }
+  let waiting = self.reuse_waits.keys()
+  if self.can_wait_for_rename() {
+    if self.index.commits == self.idle_commits { return Ok(()) }
+    let ready = self.index.query("SELECT DISTINCT v.key FROM versions v JOIN files f ON f.digest=v.digest " +
+      "WHERE v.settled=2 AND f.state=1 AND NOT EXISTS (SELECT 1 FROM versions live WHERE live.key=f.key)", params())?
+    let keys : Array[String] = []
+    for i in 0..<ready.rows() {
+      if ready.string(i, 0) is Some(key) && self.reuse_waits.get(key).is_some() { keys.push(key) }
+    }
+    if keys.length() == 0 { return Ok(()) }
+    return self.index.transaction(fn() {
+      for key in keys {
+        self.reuse_waits.remove(key)
+        self.index.settle(key, to_project)?
+      }
+      Ok(())
+    })
+  }
+  let unsettled : Array[String] = []
+  for key in waiting {
+    if self.index.query("SELECT 1 FROM versions WHERE key=? AND settled=2 LIMIT 1", params().push_text(key))?.rows() > 0 {
+      unsettled.push(key)
+    }
+  }
+  if unsettled.length() > 0 {
+    self.index.transaction(fn() {
+      for key in unsettled {
+        self.index.exec("UPDATE versions SET settled=0 WHERE key=? AND settled=2", params().push_text(key))?
+      }
+      Ok(())
+    })?
+  }
+  for key in waiting { self.reuse_waits.remove(key) }
+  self.idle_commits = -1
+  Ok(())
+}
+
+///| Only a source with no remaining versions may be moved, even if its key is on another page.
+fn Host::move_source(self : Host, digest : Bytes, path : String, plan : Plan) -> Result[Option[FileRow], String] {
+  if self.is_filled(hex(digest)) { return Ok(None) }
+  for row in self.index.files("state=1 AND digest=? AND NOT EXISTS (SELECT 1 FROM versions v WHERE v.key=files.key)",
+    params().push_blob(digest.as_view()))? {
+    if plan.moving.get(row.path).is_some() || plan.taken.get(hex(digest)) == Some(row.path) ||
+    self.index.fold(path) == self.index.fold(row.path) || self.in_flight.get(row.key).is_some() ||
+    self.held.get(row.key).is_some() { continue }
+    if self.fs.stat(row.path) is Ok(stat) && stat == row.stat { return Ok(Some(row)) }
+  }
+  Ok(None)
 }
 
 ///| Another version may want the bytes of what is replaced, first of all the copy that keeps them
@@ -332,8 +465,14 @@ fn Host::have_stage(
   let digest = reference.digest.to_bytes()
   let name = hex(digest)
   if reference.total_bytes == 0L { return Ok(true) }
-  if self.sealed.get(name).is_some() && plan.used.get(name).is_none() { return Ok(true) }
-  if leaving.get(name) is Some(row) && plan.taken.get(name).is_none() && plan.used.get(name).is_none() &&
+  if self.sealed.get(name).is_some() && plan.used.get(name).is_none() {
+    if self.reading.get(stage_name(digest)).is_some() {
+      self.held.set(target.key, true)
+      return Ok(false)
+    }
+    return Ok(true)
+  }
+  if leaving.get(name) is Some(row) && plan.moving.get(row.path).is_none() && plan.taken.get(name).is_none() && plan.used.get(name).is_none() &&
   self.index.stage_bits(digest)?.is_none() && !self.is_filled(name) {
     if self.fs.stat(row.path) is Ok(stat) && stat == row.stat {
       plan.taken.set(name, row.path)
@@ -382,14 +521,14 @@ fn Host::want(self : Host, key : String, reference : dstate_sync::BlobRef) -> Re
 
 ///| The tree has this content. The engine keeps only its reference and asks for the manifest again
 ///| when a peer wants it. Whoever here still waits for the content can copy it now.
-fn Host::offer(self : Host, manifest : dstate_sync::PackedBlobManifest) -> Result[Unit, String] {
+fn Host::offer(self : Host, manifest : dstate_sync::PackedBlobManifest, wake_waiters~ : Bool = true) -> Result[Unit, String] {
   if manifest.total_bytes == 0L { return Ok(()) }
   self.events.push(seep::SeepEvent::RegisterBlob(manifest, full_bits(manifest.chunk_count()), false))
   self.events.push(seep::SeepEvent::ForgetBlob(manifest.digest))
   guard self.wants.get(hex(manifest.digest)) is Some(want) else { return Ok(()) }
   want.asked = false
   self.active.remove(hex(manifest.digest))
-  self.wake(manifest.digest)
+  if wake_waiters { self.wake(manifest.digest) } else { Ok(()) }
 }
 
 fn Host::unwant(self : Host, key : String) -> Unit {
@@ -424,11 +563,12 @@ fn Host::drop_unwanted(self : Host, plan : Plan) -> Result[Unit, String] {
   while self.unwanted.pop().is_some() {}
   for name in names {
     guard self.wants.get(name) is Some(want) && want.keys.length() == 0 else { continue }
-    if self.filling.get(name).is_some() {
+    if self.filling.get(name).is_some() || self.unflushed.get(name).is_some() {
       self.unwanted.push(name)
       continue
     }
     self.wants.remove(name)
+    self.live_stages.remove(name)
     self.active.remove(name)
     if plan.used.get(name).is_some() { continue }
     self.sealed.remove(name)
@@ -442,7 +582,7 @@ fn Host::drop_unwanted(self : Host, plan : Plan) -> Result[Unit, String] {
 }
 
 fn Host::plan_removal(self : Host, row : FileRow, plan : Plan) -> Result[Unit, String] {
-  if plan.drops.get(row.path).is_some() { return Ok(()) }
+  if plan.drops.get(row.path).is_some() || plan.moving.get(row.path).is_some() { return Ok(()) }
   plan.drops.set(row.path, row)
   if is_gone(self.fs.stat(row.path)) { return Ok(()) }
   guard row.stat.kind == fs_ops::FileKind::File else {
@@ -463,6 +603,11 @@ fn Host::plan_removal(self : Host, row : FileRow, plan : Plan) -> Result[Unit, S
 fn Host::commit_plan(self : Host, plan : Plan) -> Result[Unit, String] {
   let moves = plan.moves.copy()
   let changes = plan.changes.copy()
+  if plan.keys.length() == 0 && changes.length() == 0 && moves.length() == 0 && plan.drops.length() == 0 &&
+  plan.relabel.length() == 0 {
+    self.idle_commits = self.index.commits
+    return Ok(())
+  }
   self.index.transaction(fn() {
     let mut seq = self.index.int_setting("trash")?
     for i in 0..<moves.length() {
@@ -491,7 +636,25 @@ fn Host::commit_plan(self : Host, plan : Plan) -> Result[Unit, String] {
       self.index.exec("INSERT OR REPLACE INTO trash VALUES (?,?,?,?,0,?)",
         push_opt(params().push_int64(seq).push_text(path).push_text(end).push_int64(self.now_ms), fresh))?
     }
-    self.index.set_int_setting("trash", seq)?
+    if moves.length() > 0 { self.index.set_int_setting("trash", seq)? }
+    for change in changes {
+      if change is PutFile(path, bytes, size, _, mtime_ns) {
+        let digest = bytes.to_bytes()
+        if self.unflushed.get(hex(digest)).is_some() {
+          let stat = fs_result(self.fs.stat(stage_name(digest)))?
+          self.index.exec("INSERT INTO receives VALUES (?,?,?,?,?,?,?)",
+            params().push_text(path).push_blob(digest.as_view()).push_int64(size)
+            .push_int64(stat.dev).push_int64(stat.ino).push_int64(mtime_ns).push_int64(stat.mtime_ns))?
+        }
+      }
+    }
+    for change in changes {
+      guard change is MoveFile(from, stat, to, metadata) && plan.rows.get(to) is Some(row) && row.birth is Some(dot) else { continue }
+      let (mode, mtime_ns) = metadata.unwrap_or((stat.mode, stat.mtime_ns))
+      self.index.exec("INSERT INTO renames VALUES (?,?,?,?,?,?,?)",
+        params().push_text(from).push_text(to).push_text(row.key).push_blob(dot.actor_id.as_view()).push_int64(dot.seq)
+        .push_int(mode).push_int64(mtime_ns))?
+    }
     for row in plan.relabel {
       self.index.put_file(row)?
       self.clear_issue(row.path)?
@@ -504,16 +667,24 @@ fn Host::commit_plan(self : Host, plan : Plan) -> Result[Unit, String] {
     }
     Ok(())
   })?
-  if changes.length() == 0 { return Ok(()) }
+  if changes.length() > 0 { self.prepared = Some((plan, changes)) }
+  Ok(())
+}
+
+fn Host::launch_plan(self : Host) -> Unit {
+  guard self.prepared is Some((plan, changes)) else { return }
+  self.prepared = None
   // A file leaves before its directory does, and everything leaves before something new comes.
   let first : Array[Change] = []
   let rest : Array[Change] = []
-  for change in changes { if change is Take(_, _, _) { first.push(change) } else { rest.push(change) } }
+  for change in changes {
+    if change is MoveFile(from, _, _, _) { self.busy.set(self.index.fold(from), true) }
+    if change is Take(_, _, _) || change is MoveFile(_, _, _, _) { first.push(change) } else { rest.push(change) }
+  }
   for change in rest { first.push(change) }
   for change in first { self.busy.set(self.index.fold(change.path()), true) }
   self.publishing = true
   self.start(Publish(first.to_imm(), self.swaps), PublishFor(plan))
-  Ok(())
 }
 
 ///| Send the file at `path` to the trash. If another one comes to the same path, the two trade places, and
@@ -540,6 +711,7 @@ fn Host::published(self : Host, plan : Plan, outcome : Outcome) -> Result[Unit, 
   for item in results { if item.removes { removed.set(item.path, item.result) } else { placed.set(item.path, item.result) } }
   let failed : Map[String, Bool] = Map::new()
   let retired : Array[Bytes] = []
+  let moved_from : Map[String, Bool] = Map::new()
   self.index.transaction(fn() {
     for path in plan.drops.keys() {
       guard plan.drops.get(path) is Some(row) else { continue }
@@ -568,10 +740,23 @@ fn Host::published(self : Host, plan : Plan, outcome : Outcome) -> Result[Unit, 
       guard plan.rows.get(path) is Some(row) else { continue }
       match placed.get(path) {
         Some(Ok(Some(stat))) => {
-          self.index.put_file(FileRow::{ ..row, stat, state: if self.is_live(row)? { normal } else { stale } })?
+          let next = FileRow::{ ..row, stat, state: if self.is_live(row)? { normal } else { stale } }
+          if plan.renames.get(path) is Some(source) {
+            self.index.rename_file(source.path, next)?
+            self.reuse_waits.remove(source.key)
+            self.reuse_waits.remove(row.key)
+            moved_from.set(parent_of(source.path), true)
+            self.index.exec("DELETE FROM renames WHERE path=?", params().push_text(source.path))?
+          } else {
+            self.index.put_file(next)?
+          }
           self.clear_issue(path)?
           if row.digest is Some(digest) && plan.used.get(hex(digest)).is_some() {
-            self.index.drop_stage(digest)?
+            if self.unflushed.get(hex(digest)).is_none() {
+              self.index.drop_stage(digest)?
+            } else {
+              self.index.exec("DELETE FROM receives WHERE path=?", params().push_text(path))?
+            }
             retired.push(digest)
           }
         }
@@ -590,6 +775,9 @@ fn Host::published(self : Host, plan : Plan, outcome : Outcome) -> Result[Unit, 
         self.index.put_file(FileRow::{ path, key: seep_fs_key(path), stat, digest: None, target: None, birth: None, state: normal })?
       }
     }
+    for dir in moved_from.keys() { self.free_parent(dir)? }
+    self.recover_renames()?
+    self.recover_receives()?
     // A delta that came meanwhile has set its keys back, and they stay so.
     for key in plan.keys {
       self.index.exec("UPDATE versions SET settled=? WHERE key=? AND settled=3",
@@ -602,8 +790,13 @@ fn Host::published(self : Host, plan : Plan, outcome : Outcome) -> Result[Unit, 
     Ok(())
   })?
   for digest in retired {
-    self.sealed.remove(hex(digest))
-    if self.index.manifest(digest)? is Some(manifest) { self.offer(manifest)? }
+    let name = hex(digest)
+    self.sealed.remove(name)
+    if self.unflushed.get(name) is Some(pending) {
+      self.unflushed.remove(name)
+      self.answer_chunks(pending, true)
+    }
+    if self.index.manifest(digest)? is Some(manifest) { self.offer(manifest, wake_waiters=false)? }
   }
   Ok(())
 }
@@ -614,6 +807,8 @@ fn Host::forget_plan(self : Host, plan : Plan, why : Trouble) -> Result[Unit, St
   self.index.transaction(fn() {
     for path in plan.drops.keys() { self.doubt_row(path)? }
     self.close_moves("state=0", params())?
+    self.recover_renames()?
+    self.recover_receives()?
     for name in plan.used.keys() {
       if plan.used.get(name) is Some(digest) && !(self.fs.stat(stage_name(digest)) is Ok(_)) {
         self.index.drop_stage(digest)?
@@ -621,9 +816,99 @@ fn Host::forget_plan(self : Host, plan : Plan, why : Trouble) -> Result[Unit, St
       }
     }
     for key in plan.keys { self.index.exec("UPDATE versions SET settled=2 WHERE key=? AND settled=3", params().push_text(key))? }
+    for name in plan.used.keys() {
+      if self.unflushed.get(name) is Some(pending) {
+        self.unflushed.remove(name)
+        self.sealed.remove(name)
+        self.answer_chunks(pending, false)
+      }
+    }
     self.scan.full_due = 0L
     self.note("", issue_of(why), why.text())
   })
+}
+
+///| File metadata can round a timestamp down, for example to a Windows FILETIME tick.
+fn mtime_matches(actual : Int64, expected : Int64) -> Bool {
+  actual == expected || actual % 100L == 0L && actual < expected && expected.to_uint64() - actual.to_uint64() < 100UL
+}
+
+fn Host::move_mode_bits(self : Host, mode : Int) -> Int {
+  if self.windows_fs { mode & 0x80 } else { self.mode_bits(mode) }
+}
+
+///| The name of an unacknowledged receive may outlast its data. Recover it before scanning the tree.
+fn Host::recover_receives(self : Host) -> Result[Unit, String] {
+  let rows = self.index.query("SELECT path,digest,size,dev,ino,mtime_ns,stage_mtime_ns FROM receives", params())?
+  let dirs : Map[String, Bool] = Map::new()
+  for i in 0..<rows.rows() {
+    guard rows.string(i, 0) is Some(path) && rows.bytes(i, 1) is Some(digest) && rows.int64(i, 2) is Some(size) else {
+      return Err("invalid pending receive")
+    }
+    match self.fs.stat(path) {
+      Ok(stat) if stat.kind == fs_ops::FileKind::File && rows.int64(i, 3) == Some(stat.dev) &&
+      rows.int64(i, 4) == Some(stat.ino) &&
+      (rows.int64(i, 5) is Some(expected) && mtime_matches(stat.mtime_ns, expected) ||
+        rows.int64(i, 6) == Some(stat.mtime_ns)) => {
+        let good = if stat.size != size { false } else {
+          let bytes = fs_result(self.fs.read(path, 0L, size.to_int()))?
+          crypto_accel::blake3(bytes) == digest
+        }
+        if self.fs.stat(path) is Ok(now) && now == stat {
+          if good { fs_result(self.fs.sync_file(path))? } else { fs_result(self.fs.unlink(path))? }
+          let mut dir = parent_of(path)
+          while dir != "" {
+            dirs.set(dir, true)
+            dir = parent_of(dir)
+          }
+          dirs.set("", true)
+        }
+      }
+      Ok(_) | Err(NotFound) | Err(NotDirectory) => ()
+      Err(e) => return Err(e.message())
+    }
+    self.index.exec("DELETE FROM receives WHERE path=?", params().push_text(path))?
+  }
+  for dir in dirs.keys() { fs_result(self.fs.sync_dir(dir))? }
+  if dirs.length() > 0 { fs_result(self.fs.flush_drive())? }
+  Ok(())
+}
+
+///| A crash or a metadata error can leave the rename applied with its row still at the old path.
+fn Host::recover_renames(self : Host) -> Result[Unit, String] {
+  let rows = self.index.query("SELECT path,dest,key,actor,seq,mode,mtime_ns FROM renames", params())?
+  let dirs : Map[String, Bool] = Map::new()
+  for i in 0..<rows.rows() {
+    guard rows.string(i, 0) is Some(from) && rows.string(i, 1) is Some(to) else { return Err("invalid rename") }
+    if self.index.file_at(from)? is Some(old) && self.fs.stat(to) is Ok(now) &&
+    is_gone(self.fs.stat(from)) && now.dev == old.stat.dev && now.ino == old.stat.ino && now.size == old.stat.size &&
+    (now == old.stat || rows.int64(i, 6) is Some(expected) && mtime_matches(now.mtime_ns, expected) &&
+      self.move_mode_bits(now.mode) == self.move_mode_bits(rows.int64(i, 5).unwrap_or(-1L).to_int())) &&
+    rows.bytes(i, 3) is Some(actor) && rows.int64(i, 4) is Some(seq) && self.fs.stat(to) == Ok(now) {
+      let key = rows.string(i, 2).unwrap_or("")
+      let next = FileRow::{ ..old, path: to, key, stat: now, birth: Some(dstate_sync::Dot::{ actor_id: actor, seq }), state: normal }
+      if now.mode != old.stat.mode || now.mtime_ns != old.stat.mtime_ns { fs_result(self.fs.sync_file(to))? }
+      let mut dir = parent_of(to)
+      while dir != "" {
+        dirs.set(dir, true)
+        dir = parent_of(dir)
+      }
+      dirs.set(parent_of(from), true)
+      dirs.set("", true)
+      self.index.rename_file(from, FileRow::{ ..next, state: if self.is_live(next)? { normal } else { stale } })?
+      self.free_parent(parent_of(from))?
+      self.index.settle(key, to_project)?
+    }
+    self.index.exec("DELETE FROM renames WHERE path=?", params().push_text(from))?
+  }
+  for dir in dirs.keys() {
+    match self.fs.sync_dir(dir) {
+      Ok(_) | Err(NotFound) => ()
+      Err(e) => return Err(e.message())
+    }
+  }
+  if dirs.length() > 0 { fs_result(self.fs.flush_drive())? }
+  Ok(())
 }
 
 ///| Moves that failed or may have: what lies in the trash is kept there.

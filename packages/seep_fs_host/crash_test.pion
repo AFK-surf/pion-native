@@ -184,3 +184,44 @@ test "a receiver may die at any step where files cannot trade places" {
   check(steps > 30, "no steps")
   check(honest_checks > 0, "no honest checks")
 }
+
+test "receive recovery removes a torn file with a truncated timestamp" {
+  let net = Net::new(1, 131)
+  net.start()
+  let host = net.host(0)
+  let fs = net.fs(0)
+  fs.text("torn", "")
+  fs.by_user(fn() { fs.set_meta("torn", 0x1A4, 1700000000000000100L) })
+  let stat = must(fs_result(fs.stat("torn")))
+  let digest = crypto_accel::blake3("complete".to_bytes())
+  must(host.index.exec("INSERT INTO receives VALUES (?,?,?,?,?,?,?)", params().push_text("torn")
+    .push_blob(digest.as_view()).push_int64(8L).push_int64(stat.dev).push_int64(stat.ino)
+    .push_int64(1700000000000000123L).push_int64(1700000000000000000L)))
+  net.reopen(0)
+  check(fs.content("torn").is_none(), "a torn receive survived recovery")
+  check(must(net.host(0).index.count("SELECT count(*) FROM receives")) == 0, "the journal was not cleared")
+  net.close()
+}
+
+test "rename recovery adopts the original inode with a truncated timestamp" {
+  let net = Net::new(1, 132)
+  let fs = net.fs(0)
+  fs.text("old", "keep these bytes")
+  net.start()
+  net.host(0).caught_up()
+  net.settle()
+  let host = net.host(0)
+  let prior = present(must(host.index.file_at("old")), "indexed source")
+  let dot = present(prior.birth, "source dot")
+  must(host.index.exec("INSERT INTO renames VALUES (?,?,?,?,?,?,?)", params().push_text("old").push_text("new").push_text("new")
+    .push_blob(dot.actor_id.as_view()).push_int64(dot.seq).push_int(prior.stat.mode).push_int64(1700000000000000123L)))
+  fs.move_to("old", "new")
+  fs.by_user(fn() { fs.set_meta("new", prior.stat.mode, 1700000000000000100L) })
+  net.reopen(0)
+  let index = net.host(0).index
+  check(must(index.file_at("old")).is_none(), "the file row stayed at the old path")
+  let moved = present(must(index.file_at("new")), "recovered target")
+  check(moved.stat.ino == prior.stat.ino && moved.digest == prior.digest, "recovery lost the source's identity")
+  check(must(index.count("SELECT count(*) FROM renames")) == 0, "the journal was not cleared")
+  net.close()
+}

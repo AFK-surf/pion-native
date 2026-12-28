@@ -418,6 +418,10 @@ static AWAY int mutex_busy(void *m, int32_t got, int64_t *v) {
 }
 QUICK int mutex_get(void *m, int64_t *v) { /* 0: the task has it already, and the runtime reports that */
   int32_t got = pion_mutex_try_lock(m, v);
+  if (got < 0) { /* with a `tid` of its own that is so, and there is nothing to come in for */
+    const fiber *f = runs_task();
+    if (f && f->as) return 0;
+  }
   return got == 1 || mutex_busy(m, got, v);
 }
 /* A task that counts as its thread, which it never leaves: to the runtime all of these are one owner. */

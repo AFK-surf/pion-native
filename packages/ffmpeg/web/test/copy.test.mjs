@@ -1399,6 +1399,85 @@ test('an open HEVC group can precede its references in the file', async () => {
   assert.deepEqual(await videoTimes(name), Array.from({ length: 48 }, (_, i) => i * 40_000));
 });
 
+test('a chunk out of file order within one of two HEVC edits keeps its references', async () => {
+  // Move the index in front of both data sections before editing in place.
+  // The packets, including the one at the end, are the same as in the test above.
+  // exiftool -QuickTime:Title=example -o two-ranges.mp4 out-of-order.mp4
+  // MP4Box -edits 1=re0/1000-920/1000,80/1000e920/1000-320/1000,80/1000 two-ranges.mp4
+  const name = 'two-ranges.mp4';
+  await writeFile(at(name), gunzipSync(Buffer.from([
+    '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',
+  ].join(''), 'base64')));
+  // The packet of picture 7 is after the key picture 12 in the file. Forgetting
+  // the references at 12 loses pictures 9..11, decoded after it but shown before.
+  const out = await exported(name, {}, { copy: 'never' }, { decode: 'ffmpeg' });
+  const frame = await grey(out.path);
+  const original = await grey(at('open265-silent.mp4'));
+  for (const i of [9, 10, 11]) {
+    const got = frame(i);
+    const distance = (ref) => got.reduce((sum, v, j) => sum + Math.abs(v - ref[j]), 0);
+    assert.ok(distance(original(i)) < distance(original(8)), 'picture ' + i);
+  }
+  const times = await videoTimes(name);
+  assert.deepEqual(times.slice(0, 23), Array.from({ length: 23 }, (_, i) => i * 40_000));
+  assert.equal(times.length, 23 + 8);
+});
+
 test('an open HEVC group after an empty edit keeps its first pictures', async () => {
   // Play 0..3 and then 60..74 of a repeated sample. The gap makes both DTS
   // and file position advance from the last hidden key to the new group.

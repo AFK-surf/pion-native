@@ -7356,6 +7356,46 @@ static int several_ranges(const reader_t *r, AVStream *st) {
     return 0;
 }
 
+// A new key picture can lie earlier in the file than the preceding
+// picture, even within one edit. Keep the references of an open group
+// only if the two packets are neighbours in the same range of samples.
+static int same_video_range(const reader_t *r, const AVPacket *p, const ahead_t *ahead) {
+    if (r->video_pkt_kd || p->dts == AV_NOPTS_VALUE || p->dts <= r->video_pkt_dts) {
+        return 0;
+    }
+    AVStream *st = r->fmt->streams[p->stream_index];
+    const MOVStreamContext *sc = st->priv_data;
+    if (!sc->current_index_range) {
+        return 0;
+    }
+    // The demuxer counts pictures when read. Some still wait for the
+    // decoder after a seek or when playback reads ahead for the sound.
+    int sample = sc->current_sample;
+    if (ahead && ahead->of[AHEAD_PICTURES]) {
+        sample -= (int)av_fifo_can_read(ahead->of[AHEAD_PICTURES]);
+    }
+    for (int i = r->seen_next; i < r->seen.n; i++) {
+        sample -= r->seen.at[i]->stream_index == p->stream_index;
+    }
+    if (sample < 2) {
+        return 0;
+    }
+    const AVIndexEntry *prev = avformat_index_get_entry(st, sample - 2);
+    const AVIndexEntry *cur = avformat_index_get_entry(st, sample - 1);
+    if (!cur || !prev || cur->pos != p->pos || cur->timestamp != p->dts ||
+        prev->pos != r->video_pkt_pos || prev->timestamp != r->video_pkt_dts) {
+        return 0;
+    }
+    // current_index points to the next sample, possibly in the next range.
+    const MOVIndexRange *span = sc->current_index_range;
+    int64_t offset = (int64_t)sc->current_index - span->start - (sc->current_sample - sample);
+    while (offset <= 0 && span > sc->index_ranges) {
+        span--;
+        offset += span->end - span->start;
+    }
+    return offset >= 2;
+}
+
 // Opens input `i`, in the place of the one before.
 static int32_t open_file(job_t *j, int i) {
     reader_free(j->r);
@@ -8111,7 +8151,7 @@ static int job_step(job_t *j, int for_sound, int64_t *info) {
         }
         // A forward edit after a gap can leave stale references too, even
         // when both file positions and decoding times keep increasing.
-        int again = j->several_ranges && is_video_edit_jump(r, p);
+        int again = j->several_ranges && is_video_edit_jump(r, p) && !same_video_range(r, p, &j->ahead);
         if (again || (j->skip & SKIPPED_PACKET)) {
             rc = send(j, &r->video, NULL); // those that it still has are not lost
             avcodec_flush_buffers(r->video.ctx);
@@ -11272,7 +11312,8 @@ int32_t pion_ffmpeg_web_reader_video(int64_t h, int64_t cut_end_us, int64_t stop
             avcodec_send_packet(d->ctx, NULL);
             continue;
         }
-        if (is_video_edit_jump(r, r->pkt) && several_ranges(r, r->fmt->streams[d->index])) {
+        if (is_video_edit_jump(r, r->pkt) && several_ranges(r, r->fmt->streams[d->index]) &&
+            !same_video_range(r, r->pkt, NULL)) {
             rc = avcodec_send_packet(d->ctx, NULL);
             if (rc < 0) {
                 av_packet_unref(r->pkt);

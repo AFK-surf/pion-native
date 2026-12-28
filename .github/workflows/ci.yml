@@ -617,7 +617,7 @@ jobs:
           toolchain-sha256: |
             windows-x86_64 8a9f219b732030903907f046814febd21591d86efff14feaad3faa55a2708c96
 
-      # gpu (Direct3D 11 on WARP, and built with MSVC), sqlite, opus (MinGW, MSVC), keyring, udp, tcp, aio, netwatch, fs_ops
+      # gpu (Direct3D 11 on WARP, and built with MSVC), sqlite, opus and aio (MinGW, MSVC), keyring, udp, tcp, netwatch, fs_ops
       # and audio_out, side by side; a log for each, with its time.
       - name: Build and run the C11 test suites, and aio from Pion
         run: |

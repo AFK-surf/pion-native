@@ -4,8 +4,9 @@
 #include <windows.h>
 #include <psapi.h>
 #include <processsnapshot.h>
-#endif
+#else
 #include <dirent.h>
+#endif
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -30,9 +31,11 @@ int32_t foreign_frames(void) {
   return n;
 }
 /* More variables than a task has stack, and fewer. Only the last one on the way down is used, so nothing of the guard is touched
-   unless the compiler has a function touch each page on its way. */
-int32_t foreign_too_wide(void) { volatile char room[10 << 20]; room[0] = 1; return room[0]; }
-int32_t foreign_wide(void) { volatile char room[3 << 20]; room[0] = 1; return room[0]; }
+   unless the compiler has a function touch each page on its way. Clang must not know which one that is: with `--release` it
+   would leave out all the others. */
+static volatile int last;
+int32_t foreign_too_wide(void) { volatile char room[10 << 20]; room[last] = 1; return room[last]; }
+int32_t foreign_wide(void) { volatile char room[3 << 20]; room[last] = 1; return room[last]; }
 /* Which GCC compiled this, and so the library's C part as well. 0 for any other compiler. */
 int32_t foreign_gcc(void) {
 #if defined(__GNUC__) && !defined(__clang__)

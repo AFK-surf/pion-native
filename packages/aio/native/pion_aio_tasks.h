@@ -922,11 +922,13 @@ static void put_where(text *t, const program *g, uint32_t at) { /* one of the fu
   put_number(t, g->text + at - start, 16, 0);
 }
 #ifdef __APPLE__
-#define NAMED_BY "`atos -o`"
-#elif defined(_WIN32)
-#define NAMED_BY "`info symbol` in gdb" /* `addr2line` finds nothing there without what is written down for debuggers */
+#define UNNAMED ", as after `strip`. `atos -o` finds it in a copy that has them."
+#elif defined(_MSC_VER)
+#define UNNAMED ": `lld-link` leaves names out, unless it is told `/DEBUG:SYMTAB`."
+#elif defined(_WIN32) /* `addr2line` finds nothing there without what is written down for debuggers */
+#define UNNAMED ", as after `strip`. `info symbol` in gdb finds it in a copy that has them."
 #else
-#define NAMED_BY "`addr2line -f -e`"
+#define UNNAMED ", as after `strip`. `addr2line -f -e` finds it in a copy that has them."
 #endif
 /* However long a generated name, leave room for the other places and the count at the end. */
 #define NAME_MOST 448
@@ -1024,7 +1026,7 @@ static void put_all(text *t, listing *l) {
   }
   int32_t told = put_places(t, l, IS_RUNNING, IS_UNBEGUN, SPOTS_TOLD);
   put_places(t, l, OUT_RUNNING, OUT_WAITING, SPOTS_TOLD - told);
-  if (t->bare) put(t, "\nAn address stands for a function that has no name in this program, as after `strip`. " NAMED_BY " finds it in a copy that has them.\n");
+  if (t->bare) put(t, "\nAn address stands for a function that has no name in this program" UNNAMED "\n");
 }
 
 /* ---- Entry points ---- */

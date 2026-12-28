@@ -24,7 +24,7 @@ pub enum Backend {
   Threads
   /// The calling thread alone: nothing runs in the background.
   Single
-  /// An experiment, on Linux and macOS (x86-64 and arm64) and on Windows (x86-64, built with MinGW): tasks that are no threads, and io_uring, epoll, a kqueue or a completion port for direct calls too. Read what the README says of it first.
+  /// An experiment, on Linux and macOS (x86-64 and arm64) and on Windows (x86-64, linked by MinGW or `lld-link`): tasks that are no threads, and io_uring, epoll, a kqueue or a completion port for direct calls too. Read what the README says of it first.
   /// Tasks inherit the caller's floating-point controls, even when they change threads or use `io.blocking`.
   /// If C code changes rounding, FTZ/DAZ, exception masks or x87 precision, it must restore them before calling any function in this library (including `io.check()`), waiting or returning. Otherwise another task on the thread may use the changed settings until the next check.
   Fibers
@@ -273,7 +273,7 @@ Waits for that long; on `Fake` it returns at once.
 pub fn Io::take[T : Send](self : Io, ch : Channel[T]) -> Result[Option[T], IoError]
 ```
 
-The next value of a Pion `Channel`, as its own `recv` gives it (`None`: closed, and nothing is left), but a cancel ends the wait. Nothing is lost then: the value stays in the channel. On iOS, and on Windows in a program built with MSVC, the task hears of a cancel up to 50 ms late.
+The next value of a Pion `Channel`, as its own `recv` gives it (`None`: closed, and nothing is left), but a cancel ends the wait. Nothing is lost then: the value stays in the channel. On iOS, and on Windows in a program that `link.exe` linked, the task hears of a cancel up to 50 ms late.
 
 - **Errors**: `Canceled`, `Closed` (the `Io` was shut down).
 
@@ -283,7 +283,7 @@ The next value of a Pion `Channel`, as its own `recv` gives it (`None`: closed, 
 pub fn Io::put[T : Send](self : Io, ch : Channel[T], v : T) -> Result[Bool, IoError]
 ```
 
-Puts a value into a Pion `Channel`, as its own `send` does (`false`: it is closed), but a cancel ends the wait for room. The value is not in the channel then. On iOS, and on Windows in a program built with MSVC, a task that waits looks for room every millisecond. In a program with this library a `Channel` holds up to 536,870,911 values; one more ends the program, as when its memory is used up.
+Puts a value into a Pion `Channel`, as its own `send` does (`false`: it is closed), but a cancel ends the wait for room. The value is not in the channel then. On iOS, and on Windows in a program that `link.exe` linked, a task that waits looks for room every millisecond. In a program with this library a `Channel` holds up to 536,870,911 values; one more ends the program, as when its memory is used up.
 
 - **Errors**: `Canceled`, `Closed` (the `Io` was shut down).
 

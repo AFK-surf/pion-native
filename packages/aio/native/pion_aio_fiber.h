@@ -712,7 +712,10 @@ PLAINLY void fiber_go(sched *s, fiber *to, int over, const int cores) {
 }
 /* From where the functions around this one are found: where the address lies to which it returns, or, where each has a frame, this one's.
  * See `pion_aio_tasks.h`. */
-#if defined(__x86_64__) && !defined(__APPLE__)
+#ifdef _MSC_VER
+void *_AddressOfReturnAddress(void); /* clang has it built in there, and makes nonsense of the one below on Windows */
+#define GOES_UP_FROM() ((uintptr_t)_AddressOfReturnAddress())
+#elif defined(__x86_64__) && !defined(__APPLE__)
 #define GOES_UP_FROM() ((uintptr_t)__builtin_dwarf_cfa() - 8)
 #else
 #define GOES_UP_FROM() ((uintptr_t)__builtin_frame_address(0))

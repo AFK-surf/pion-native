@@ -5,6 +5,7 @@
 #include <mach/mach.h>
 #endif
 #ifdef _WIN32
+#include <direct.h>
 #include <psapi.h>
 #include <tlhelp32.h>
 #define poll WSAPoll
@@ -1604,7 +1605,7 @@ static void test_fiber_same(int64_t io) {
   pion_aio_group_exit();
   pion_aio_close(io, l);
 }
-/* So long has this thread worked. On Windows `clock_gettime` tells it in steps of 15.6 ms; where the system counts the
+/* So long has this thread worked. On Windows `GetThreadTimes` tells it in steps of 15.6 ms; where the system counts the
  * thread's cycles, they tell more. */
 static int64_t worked_us(void) {
 #ifdef _WIN32
@@ -1621,10 +1622,16 @@ static int64_t worked_us(void) {
     }
     return (int64_t)((double)mine * 1000 / (double)n);
   }
-#endif
+  ULARGE_INTEGER in[2];
+  FILETIME since, ended, of[2];
+  CHECK(GetThreadTimes(GetCurrentThread(), &since, &ended, &of[0], &of[1]));
+  memcpy(in, of, sizeof in);
+  return (int64_t)((in[0].QuadPart + in[1].QuadPart) / 10);
+#else
   struct timespec t;
   CHECK(!clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t));
   return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+#endif
 }
 /* A little work. By the clock on the wall, which goes on evenly everywhere. */
 static void works(int us) { for (int64_t until = now_us() + us; now_us() < until;) {} }
@@ -1693,7 +1700,7 @@ static void nap_together(int64_t io, fjob *j, int all, int n, int late) {
     while (atomic_load(&g_asleep) < n) IS(pion_aio_check(io), 0);
     IS(pion_aio_check(io), 0); /* the first sleep of each begins with a turn for the others */
     soon = now_us() - since >= g_nap * 1000;
-    usleep((useconds_t)(g_nap + late) * 1000);
+    usleep((unsigned)(g_nap + late) * 1000);
     g_since = pion_aio_test_switches();
     pion_aio_group_exit();
   }
@@ -2634,7 +2641,8 @@ static void test_fiber_goes_along(int64_t io) {
 }
 /* ---- Who gets a trap of the x87 ----
  * What goes wrong there while its trap is off is only noted, in a word that stays with the thread. Once the controls ask for
- * that trap, the next x87 instruction gets it, whosever it is. SSE traps for what the instruction itself does, and no more. */
+ * that trap, the next x87 instruction gets it, whosever it is. SSE traps for what the instruction itself does, and no more.
+ * The instructions stand there themselves: with clang for MSVC a `long double` is a `double`, which SSE reckons with. */
 #define X87(bits) ((uint64_t)(bits) << 32) /* where `controls` has them */
 /* In the controls the first two keep their trap off. In what is noted they say that it came to that. */
 enum { BY_ZERO = 4, NOT_EXACT = 32, UPWARD = 0x800 };
@@ -2647,13 +2655,17 @@ static int noted_87(void) {
 }
 static void divides_87(void *p) {
   fjob *j = p;
-  volatile long double one = 1, zero = 0, inf = one / zero;
-  j->got = inf > one && noted_87() & BY_ZERO;
+  float zero = 0;
+  double inf;
+  __asm__ volatile("fld1\n\tfdivs %1\n\tfstpl %0" : "=m"(inf) : "m"(zero));
+  j->got = inf > 1 && noted_87() & BY_ZERO;
   t_divided = 1;
 }
 static void adds_87(void *p) {
   fjob *j = p;
-  volatile long double one = 1, two = one + one;
+  float one = 1;
+  double two;
+  __asm__ volatile("fld1\n\tfadds %1\n\tfstpl %0" : "=m"(two) : "m"(one));
   j->got = two == 2 && controls() == (uint64_t)j->a;
   if (t_divided) atomic_fetch_add(&g_divided_before, 1);
   t_divided = 0;
@@ -2978,7 +2990,7 @@ static void *cancels_some(void *p) {
 }
 static void *shuts(void *p) {
   fjob *of = p;
-  usleep(1000 + 500 * (useconds_t)of->a);
+  usleep(1000 + 500 * (unsigned)of->a);
   IS(pion_aio_shutdown(of->io), 0);
   of->got = g_held;
   return NULL;
@@ -3310,7 +3322,7 @@ static void test_fiber_door(int64_t io) {
     while (g_came <= i) IS(pion_aio_sleep(io, 1), 0);
   }
   while (g_came < 40) IS(pion_aio_sleep(io, 1), 0);
-  for (int i = 0; i < 40; i++) close(raw[i]);
+  for (int i = 0; i < 40; i++) hang_up(raw[i]);
   passed = pion_aio_test_passed() - passed;
   if (passed > 3 * 40) fprintf(stderr, "looked %lld times\n", (long long)passed);
   CHECK(passed <= 3 * 40);
@@ -4532,7 +4544,7 @@ static void test_cores_cancel_one(int64_t io) {
     pion_aio_group_exit();
   }
 }
-static void *ends_io(void *p) { usleep((useconds_t)(((fjob *)p)->a * 100)); IS(pion_aio_shutdown(((fjob *)p)->io), 0); return NULL; }
+static void *ends_io(void *p) { usleep((unsigned)(((fjob *)p)->a * 100)); IS(pion_aio_shutdown(((fjob *)p)->io), 0); return NULL; }
 static void test_cores_shutdown(void) {
   for (int round = 0; round < 30; round++) {
     pion_aio_test_post_gap(round % 2 ? 300 : 0); /* whoever was woken is over before its waker has done */
@@ -4565,7 +4577,7 @@ static void *has_two(void *p) {
   pion_aio_group_exit();
   return NULL;
 }
-static void *wakes(void *p) { usleep((useconds_t)((fjob *)p)->a); IS(__wrap_pion_chan_send(((fjob *)p)->in, 1), 1); return NULL; }
+static void *wakes(void *p) { usleep((unsigned)((fjob *)p)->a); IS(__wrap_pion_chan_send(((fjob *)p)->in, 1), 1); return NULL; }
 static void test_fiber_exit_wake(int64_t io) {
   pion_aio_test_post_gap(300);
   for (int round = 0; round < 30; round++) {
@@ -5404,7 +5416,7 @@ static void sends_all(fjob *j) {
 static void *cancels_takers(void *p) {
   fjob *j = p;
   for (int i = 0; i < 16; i += 2) {
-    if (j[i].nth) usleep((useconds_t)j[i].nth);
+    if (j[i].nth) usleep((unsigned)j[i].nth);
     pion_aio_task_cancel(j[i].id);
   }
   return NULL;

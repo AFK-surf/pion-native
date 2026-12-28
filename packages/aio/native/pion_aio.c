@@ -4,6 +4,7 @@
  * batches (common) | batches over epoll, kqueue and threads | batches over io_uring | entry points.
  * Windows' own part is pion_aio_iocp.h. */
 #define _GNU_SOURCE
+#define _CRT_SECURE_NO_WARNINGS /* Microsoft's headers warn of `strerror` */
 #include "pion_aio.h"
 #include <errno.h>
 #include <stdatomic.h>
@@ -64,11 +65,11 @@
 #define UNSUPPORTED PION_AIO_E_UNSUPPORTED
 #define HANGS (-6001) /* fake: this operation does not end by itself */
 #define FOREVER INT64_MAX
-/* Tasks that are no threads. On Windows only where MinGW's linker, or one with its rules, made the program: MSVC's cannot
- * lead what Pion itself waits with to this library (`pion_aio_waits.h`). */
+/* Tasks that are no threads. Whether the linker led what Pion itself waits with to this library, which MSVC's own cannot do,
+ * the program finds out once it runs (`pion_aio_waits.h`). */
 #if (defined(__linux__) || (defined(__APPLE__) && TARGET_OS_OSX)) && (defined(__x86_64__) || defined(__aarch64__))
 #define FIBERS 1
-#elif defined(_WIN32) && defined(__MINGW32__) && defined(__x86_64__)
+#elif defined(_WIN32) && defined(__x86_64__)
 #define FIBERS 1
 #include "pion_aio_win_fibers.h"
 #endif
@@ -948,8 +949,6 @@ static const char *backend_lacks(int32_t mode) {
 #endif
 #ifdef FIBERS
   return waits_lack();
-#elif defined(_MSC_VER)
-  return "linked as MSVC does it, a program cannot lead what Pion itself waits with to this library yet: build it with MinGW";
 #else
   return "there are none for this processor or system yet";
 #endif

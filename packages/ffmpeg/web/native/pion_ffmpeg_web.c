@@ -8062,7 +8062,7 @@ static int job_step(job_t *j, int for_sound, int64_t *info) {
             info[3] = dur;
             info[4] = (p->flags & AV_PKT_FLAG_KEY) != 0;
             info[5] = info[4] != 0 && is_no_leading_break(r->fmt->streams[p->stream_index]->codecpar, p);
-            info[7] = j->several_ranges && (p->flags & AV_PKT_FLAG_DISCARD);
+            info[7] = (p->flags & AV_PKT_FLAG_DISCARD) != 0;
             j->begun |= info[4] != 0 && p->size > 0;
             return p->size > 0 ? PION_FFMPEG_JOB_PACKET : PION_FFMPEG_JOB_MORE;
         }
@@ -11232,12 +11232,19 @@ int32_t pion_ffmpeg_web_reader_video(int64_t h, int64_t cut_end_us, int64_t stop
 
 // From when on the file no longer has all that its index names. Only the index of MP4 and MOV tells where each packet lies.
 // It goes by the times of decoding: no picture that is missing is shown before it would be decoded.
-static int64_t missing_from(const reader_t *r, AVStream *st) {
+static int64_t missing_from(const reader_t *r, AVStream *st, int64_t *hidden) {
+    const MOVContext *mov = strstr(r->fmt->iformat->name, "mp4") != NULL ? r->fmt->priv_data : NULL;
+    // With a full table of fragments FFmpeg reads their indexes on demand. A later one may overlap
+    // the one before it, so even where the index so far has no hidden pictures, allow for them.
+    *hidden = mov != NULL && mov->frag_index.complete;
     int64_t from = PION_FFMPEG_UNKNOWN;
-    int64_t size = r->fmt->pb != NULL && strstr(r->fmt->iformat->name, "mp4") != NULL ? avio_size(r->fmt->pb) : -1;
+    int64_t size = mov != NULL && r->fmt->pb != NULL ? avio_size(r->fmt->pb) : -1;
     int n = size >= 0 ? avformat_index_get_entries_count(st) : 0;
     for (int i = 0; i < n; i++) {
         const AVIndexEntry *e = avformat_index_get_entry(st, i);
+        if (e != NULL && (e->flags & AVINDEX_DISCARD_FRAME)) {
+            *hidden = 1;
+        }
         if (e != NULL && e->pos > size - e->size) {
             int64_t us = FFMAX(clamp_us(rel_us(r, st, e->timestamp)), 0);
             from = from == PION_FFMPEG_UNKNOWN ? us : FFMIN(from, us);
@@ -11289,7 +11296,7 @@ int64_t pion_ffmpeg_web_reader_config(int64_t h, int32_t index, uint8_t **out, i
             info[6] = -1;
         }
         info[7] = full_pixels(par);
-        info[8] = missing_from(r, r->fmt->streams[index]);
+        info[8] = missing_from(r, r->fmt->streams[index], &info[11]);
         info[9] = indexed_until(r, r->fmt->streams[index]);
         info[10] = par->codec_type == AVMEDIA_TYPE_VIDEO && several_ranges(r, r->fmt->streams[index]);
         n = par->extradata_size;

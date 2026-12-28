@@ -289,7 +289,7 @@ export class Reader {
     const at = ff.cells + 128;
     const n = Number(ff.check(ff.core._pion_ffmpeg_web_reader_config(this.handle, index, at, ff.cells)));
     const [profile, level, depth, primaries, transfer, guessed, matrix, full] = [0, 1, 2, 3, 4, 5, 6, 7].map((i) => ff.cell(i));
-    return { profile, level, depth, primaries, transfer, lengthGuessed: guessed === 1, matrix, fullRange: full === 1, missingFromUs: ff.known(8), indexedUntilUs: ff.known(9), severalRanges: ff.cell(10) === 1, description: n > 0 ? ff.take(at, n) : null };
+    return { profile, level, depth, primaries, transfer, lengthGuessed: guessed === 1, matrix, fullRange: full === 1, missingFromUs: ff.known(8), indexedUntilUs: ff.known(9), severalRanges: ff.cell(10) === 1, hidden: ff.cell(11) === 1, description: n > 0 ? ff.take(at, n) : null };
   }
 
   /**

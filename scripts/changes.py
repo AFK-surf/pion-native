@@ -4,8 +4,10 @@ packages/<package>/changes/<name>.md holds one row of the table "Changed behavio
 its version: in English on the first line and, where there is a README.zh.md, in Chinese on the second, links as the
 READMEs have them. So two changes never write at the same place, and none has to guess the version that it comes out with.
 
+Elsewhere a README marks what is in no version yet by the last one that is out: `(after 0.1.0)`, or `0.1.0 之后` in Chinese.
+
     python3 scripts/changes.py <package>          for a release, once its pion.toml has the new version: puts the rows into
-                                                  the READMEs and deletes the files
+                                                  the READMEs, deletes the files, and makes that version of each such mark
     python3 scripts/changes.py --check [<base>]   for a pull request, against the commit that it goes on top of
 """
 import re
@@ -17,6 +19,11 @@ from pathlib import Path
 HEADS = {
     "README.md": "| Version | Before | Now | What to change |",
     "README.zh.md": "| 版本 | 以前 | 现在 | 要改什么 |",
+}
+# Never what is said of something else, as "a `pionc` after 0.1.0" or "0.1.0 之后的 `pionc`".
+MARKS = {
+    "README.md": [(r"(?:(?<=\()|(?<=,\s))after(\s)(\d+\.\d+\.\d+)\b", r"since\g<1>{}")],
+    "README.zh.md": [(r"()(\d+\.\d+\.\d+) 之后的版本", "{} 及以后的版本"), (r"()(\d+\.\d+\.\d+) 之后(?!的)", "{} 起")],
 }
 SHAPE = ("`| Before | Now | What to change |` in English and, where there is a README.zh.md, the same in Chinese on the next "
          "line, without the version, which the release fills in")
@@ -31,6 +38,17 @@ def shown(commit, path):
 def version(toml):
     found = re.search(r'^version = "(.+?)"', toml, re.M)
     return found[1] if found else None
+
+
+def number(version):
+    return [int(part) for part in version.split(".")]
+
+
+def numbered(page, text, new):
+    """The text with this version in place of each mark by an older one."""
+    for mark, says in MARKS[page.name]:
+        text = re.sub(mark, lambda found: found.expand(says.format(new)) if number(found[2]) < number(new) else found[0], text)
+    return text
 
 
 def table(text, head):
@@ -71,6 +89,12 @@ def check(base):
         package = toml.parent
         yield from wrong_files(package)
         new = version(toml.read_text(encoding="utf-8"))
+        for page in readmes(package):
+            text = page.read_text(encoding="utf-8")
+            for line, (is_there, should) in enumerate(zip(text.split("\n"), numbered(page, text, new).split("\n")), 1):
+                if is_there != should:
+                    yield (f"file={page},line={line}::This marks something as in no version yet, but by one before {new}. A release "
+                           f"runs `python3 scripts/changes.py {package.name}`, any other change marks it by {new}")
         if new != version(shown(base, toml)):
             if files(package):
                 yield f"file={toml}::{new} leaves files in {package}/changes: run `python3 scripts/changes.py {package.name}`"
@@ -84,23 +108,24 @@ def check(base):
 
 def release(package):
     """Changes nothing when something is wrong, and returns what."""
-    if not files(package):
-        print(f"{package}: no changes")
-        return []
     toml = package / "pion.toml"
     new = version(toml.read_text(encoding="utf-8"))
-    texts = {page: page.read_text(encoding="utf-8") for page in readmes(package)}
+    before = {page: page.read_text(encoding="utf-8") for page in readmes(package)}
+    texts = {page: numbered(page, text, new) for page, text in before.items()}
+    if not files(package) and texts == before:
+        print(f"{package}: no changes")
+        return []
     wrong = list(wrong_files(package))
     if new == version(shown("origin/main", toml)):
         wrong.append(f"file={toml}::{new} is out already: raise the version first")
     wrong += [f"file={page}::It has no table yet: put `{head}` and `| --- | --- | --- | --- |` where it belongs"
-              for page, head in readmes(package).items() if table(texts[page], head)[0] is None]
+              for page, head in readmes(package).items() if files(package) and table(texts[page], head)[0] is None]
     if wrong:
         return wrong
     rows = [path.read_text(encoding="utf-8").splitlines() for path in files(package)]
     for language, (page, head) in enumerate(readmes(package).items()):
         lines = texts[page].split("\n")
-        start, _ = table(texts[page], head)
+        start = table(texts[page], head)[0] or 0
         lines[start:start] = [f"| {new} {row[language].strip()}" for row in rows]
         page.write_text("\n".join(lines), encoding="utf-8")
     for path in files(package):

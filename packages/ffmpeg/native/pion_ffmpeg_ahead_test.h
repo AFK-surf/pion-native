@@ -145,7 +145,7 @@ static int lay_ahead(int i, int pauses, char path[512], const char *cached) {
     }
     int reuse = cached != NULL && strcmp(AHEAD[i].from, "from.mkv") == 0 && strcmp(AHEAD[i].pictures, "mpeg4") == 0 && strcmp(AHEAD[i].sound, "aac") == 0;
     if (!reuse) {
-        make_frames(at(from, AHEAD[i].from), AHEAD[i].codecs, AHEAD[i].codecs_len, 1000000, AHEAD_FRAMES);
+        make_frames_wh(at(from, AHEAD[i].from), AHEAD[i].codecs, AHEAD[i].codecs_len, 1000000, AHEAD_FRAMES, 16, 16);
     }
     lay_film_keep(reuse ? cached : from, at(path, AHEAD[i].name), streams, 2, AHEAD[i].turn_us, reuse);
     return 1;
@@ -214,7 +214,7 @@ static void test_sound_ahead(void) {
         }
         if (!has_cached && strcmp(AHEAD[i].from, "from.mkv") == 0 && strcmp(AHEAD[i].pictures, "mpeg4") == 0 && strcmp(AHEAD[i].sound, "aac") == 0 &&
             can_lay(AHEAD[i].name, AHEAD[i].pictures, AHEAD[i].sound)) {
-            make_frames(cached, AHEAD[i].codecs, AHEAD[i].codecs_len, 1000000, AHEAD_FRAMES);
+            make_frames_wh(cached, AHEAD[i].codecs, AHEAD[i].codecs_len, 1000000, AHEAD_FRAMES, 16, 16);
             has_cached = 1;
         }
         if (!lay_ahead(i, 0, path, has_cached ? cached : NULL)) {
@@ -535,12 +535,12 @@ static void test_sounds_apart(void) {
         int reuse = FILMS[i].frames == 0 && strcmp(FILMS[i].from, "from.mkv") == 0 && strcmp(FILMS[i].pictures, "mpeg4") == 0 && strcmp(FILMS[i].sound, "aac") == 0;
         if (reuse) {
             if (!has_cached) {
-                make_frames(cached, FILMS[i].codecs, FILMS[i].codecs_len, 1000000, AHEAD_FRAMES);
+                make_frames_wh(cached, FILMS[i].codecs, FILMS[i].codecs_len, 1000000, AHEAD_FRAMES, 16, 16);
                 has_cached = 1;
             }
             lay_film_keep(cached, at(path, FILMS[i].name), FILMS[i].streams, FILMS[i].n_streams, 0, 1);
         } else {
-            make_frames(at(from, FILMS[i].from), FILMS[i].codecs, FILMS[i].codecs_len, 1000000, FILMS[i].frames > 0 ? FILMS[i].frames : AHEAD_FRAMES);
+            make_frames_wh(at(from, FILMS[i].from), FILMS[i].codecs, FILMS[i].codecs_len, 1000000, FILMS[i].frames > 0 ? FILMS[i].frames : AHEAD_FRAMES, 16, 16);
             lay_film(from, at(path, FILMS[i].name), FILMS[i].streams, FILMS[i].n_streams, 0);
         }
         int pictures = FILMS[i].n_streams - 2;
@@ -752,7 +752,7 @@ static void test_transcode_sound_ahead(void) {
         }
         if (!has_cached && strcmp(AHEAD[i].from, "from.mkv") == 0 && strcmp(AHEAD[i].pictures, "mpeg4") == 0 && strcmp(AHEAD[i].sound, "aac") == 0 &&
             can_lay(AHEAD[i].name, AHEAD[i].pictures, AHEAD[i].sound)) {
-            make_frames(cached, AHEAD[i].codecs, AHEAD[i].codecs_len, 1000000, AHEAD_FRAMES);
+            make_frames_wh(cached, AHEAD[i].codecs, AHEAD[i].codecs_len, 1000000, AHEAD_FRAMES, 16, 16);
             has_cached = 1;
         }
         if (!lay_ahead(i, 0, path, has_cached ? cached : NULL)) {

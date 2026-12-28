@@ -251,16 +251,18 @@ static int64_t reader(const char *path, int video, int audio) {
 }
 
 // A picture that says which frame it is (its grey), with a red corner.
-static void paint(uint8_t *p, int frame) {
-    for (int y = 0; y < H; y++) {
-        for (int x = 0; x < W; x++, p += 4) {
-            int corner = x < W / 4 && y < H / 4;
+static void paint_wh(uint8_t *p, int w, int h, int frame) {
+    for (int y = 0; y < h; y++) {
+        for (int x = 0; x < w; x++, p += 4) {
+            int corner = x < w / 4 && y < h / 4;
             p[0] = corner ? 200 : (uint8_t)(20 + frame * 4);
             p[1] = p[2] = corner ? 30 : (uint8_t)(20 + frame * 4);
             p[3] = 255;
         }
     }
 }
+
+static void paint(uint8_t *p, int frame) { paint_wh(p, W, H, frame); }
 
 static int16_t sample(int i, int ch) { return (int16_t)((i * (ch ? 37 : 91)) % 20000 - 10000); }
 
@@ -271,26 +273,33 @@ static void sound(int16_t *p, int first, int n) {
     }
 }
 
-static void make_frames(const char *path, const char *names, int64_t names_len, int64_t bit_rate, int frames) {
-    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, W, H, FPS, 1, bit_rate, 1, 0, 0, 1, 0, 0, 0, 0, [PION_FFMPEG_WCFG_CELLS] = RATE, 2, 0};
-    static uint8_t rgba[W * H * 4];
+static void make_frames_wh(const char *path, const char *names, int64_t names_len, int64_t bit_rate, int frames, int w, int h) {
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {1, w, h, FPS, 1, bit_rate, 1, 0, 0, 1, 0, 0, 0, 0, [PION_FFMPEG_WCFG_CELLS] = RATE, 2, 0};
+    int64_t rgba_len = (int64_t)w * h * 4;
+    uint8_t *rgba = malloc((size_t)rgba_len);
     static int16_t pcm[PER * 2];
-    int64_t w = writer(path, names, names_len, cfg);
-    if (w <= 0) {
-        EQ(w, 1);
+    CHECK(rgba != NULL);
+    int64_t w_h = writer(path, names, names_len, cfg);
+    if (w_h <= 0) {
+        EQ(w_h, 1);
     }
     for (int i = 0; i < frames; i++) {
-        paint(rgba, i);
+        paint_wh(rgba, w, h, i);
         sound(pcm, i * PER, PER);
-        EQ(pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), -1), 1);
-        EQ(pion_ffmpeg_writer_audio(w, 0, (uint8_t *)pcm, sizeof(pcm)), 0);
+        EQ(pion_ffmpeg_writer_video(w_h, rgba, rgba_len, -1), 1);
+        EQ(pion_ffmpeg_writer_audio(w_h, 0, (uint8_t *)pcm, sizeof(pcm)), 0);
     }
-    EQ(pion_ffmpeg_writer_finish(w), 0);
-    EQ(pion_ffmpeg_writer_finish(w), PION_FFMPEG_E_STATE);
-    EQ(pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), -1), PION_FFMPEG_E_STATE);
-    EQ(pion_ffmpeg_writer_audio(w, 0, (uint8_t *)pcm, sizeof(pcm)), PION_FFMPEG_E_STATE);
-    EQ(pion_ffmpeg_writer_close(w), 0);
-    EQ(pion_ffmpeg_writer_close(w), PION_FFMPEG_E_BAD_HANDLE);
+    EQ(pion_ffmpeg_writer_finish(w_h), 0);
+    EQ(pion_ffmpeg_writer_finish(w_h), PION_FFMPEG_E_STATE);
+    EQ(pion_ffmpeg_writer_video(w_h, rgba, rgba_len, -1), PION_FFMPEG_E_STATE);
+    EQ(pion_ffmpeg_writer_audio(w_h, 0, (uint8_t *)pcm, sizeof(pcm)), PION_FFMPEG_E_STATE);
+    EQ(pion_ffmpeg_writer_close(w_h), 0);
+    EQ(pion_ffmpeg_writer_close(w_h), PION_FFMPEG_E_BAD_HANDLE);
+    free(rgba);
+}
+
+static void make_frames(const char *path, const char *names, int64_t names_len, int64_t bit_rate, int frames) {
+    make_frames_wh(path, names, names_len, bit_rate, frames, W, H);
 }
 
 static void make(const char *path, const char *names, int64_t names_len, int64_t bit_rate) {
@@ -8628,19 +8637,19 @@ static void test_delay(void) {
         if (!takes(PLAIN, i, 3)) {
             continue;
         }
-        make(at(path, formats[i]), NAMES("\0\0mpeg4\0\0g=12\nbf=2\nqmax=4\0" AAC), 4000000);
+        make_frames_wh(at(path, formats[i]), NAMES("\0\0mpeg4\0\0g=12\nbf=2\nqmax=4\0" AAC), 4000000, FRAMES, 16, 16);
         EQ(sounds_again(path, 1, 0, 0).first, 0);
         EQ(sounds_again(path, 0, 0, 0).first, 0);
         EQ(remove(path), 0);
     }
     for (int i = 0; i < 2; i++) { // Opus' decoder leaves the beginning out by itself, but only once
         if (i == 0) {
-            make(at(path, "d.mkv"), NAMES("\0\0mpeg4\0\0\0" AAC), 4000000);
+            make_frames_wh(at(path, "d.mkv"), NAMES("\0\0mpeg4\0\0\0" AAC), 4000000, FRAMES, 16, 16);
         } else if (avcodec_find_encoder_by_name("opus") == NULL) {
             printf("skipped: delay of Opus, no encoder\n");
             break;
         } else {
-            make(at(path, "d.mkv"), NAMES("\0\0mpeg4\0\0\0opus\0strict=-2"), 4000000);
+            make_frames_wh(at(path, "d.mkv"), NAMES("\0\0mpeg4\0\0\0opus\0strict=-2"), 4000000, FRAMES, 16, 16);
         }
         sounds_again(path, 0, 0, 0);
         sounds_again(path, 1, 0, 0);
@@ -10948,7 +10957,7 @@ static void test_next_keyframe(void) {
             timed_video(path, NULL, films[f].how, rate, pts, dts, frames, kind == PIECES ? 15 : kind == BETWEEN ? 9 : kind == BRIEF ? 3 : 10, kind == BETWEEN ? 2 : 0);
         } else if (films[f].kind >= TS || (films[f].kind >= EDITS && films[f].kind <= OPEN_THREE)) {
             int frames = films[f].kind == THREE || films[f].kind == TS_SHIFT ? 180 : films[f].kind == OPEN_THREE ? 210 : NEXT_FRAMES;
-            make_frames(at(whole, "next_whole.ts"), films[f].how, films[f].len, 4000000, frames);
+            make_frames_wh(at(whole, "next_whole.ts"), films[f].how, films[f].len, 4000000, frames, 16, 16);
             if (films[f].kind >= TS) {
                 int streams = films[f].kind == TS_ALONE ? PION_FFMPEG_COPY_VIDEO : PION_FFMPEG_COPY_ALL;
                 // After 60 pictures in display order, beyond what FFmpeg reads when it opens the file.
@@ -10981,13 +10990,13 @@ static void test_next_keyframe(void) {
         } else if (films[f].kind == LATE) {
             EQ(copy_with(first, path, PION_FFMPEG_COPY_ALL, "v", "setts=pts=PTS:dts=DTS-1/TB"), 0);
         } else if (films[f].kind == AFTER) {
-            make_frames(at(whole, "next_whole.asf"), films[f].how, films[f].len, 4000000, NEXT_FRAMES);
+            make_frames_wh(at(whole, "next_whole.asf"), films[f].how, films[f].len, 4000000, NEXT_FRAMES, 16, 16);
             EQ(copy_with(whole, path, PION_FFMPEG_COPY_ALL, "v", "setts=ts=TS+0.01/TB"), 0);
             unlink(whole);
         } else if (films[f].kind == TINY) {
             make_tiny_of(path, 0, NEXT_FRAMES, 0, 1000);
         } else {
-            make_frames(path, films[f].how, films[f].len, 4000000, NEXT_FRAMES);
+            make_frames_wh(path, films[f].how, films[f].len, 4000000, NEXT_FRAMES, 16, 16);
             if (films[f].kind == FEW) {
                 few_cues(path, 5);
             }

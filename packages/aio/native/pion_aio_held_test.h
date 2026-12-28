@@ -2018,14 +2018,13 @@ static void ring_direct_body(int64_t io, void *arg) {
 }
 static void test_held_ring_direct_io(void) { run_on_hired_ring(1, ring_direct_body, NULL); }
 
-/* Two tasks receive from one connection while a third spins once the kernel spawns an `iou-wrk` worker (after 128 empty poll
- * wakes). In a PID namespace `iou-wrk-<host_tid>` does not match `gettid()`: `has_iowq()` must still detect `PF_IO_WORKER`,
- * and `ring_cancel_all()` must wait for every in-flight task op. */
+/* Two tasks receive from one connection while a third holds their thread. In a PID namespace `iou-wrk-<host_tid>` does
+ * not match `gettid()`: `has_iowq()` must still detect `PF_IO_WORKER` and each message must arrive exactly once. */
 enum { IOWQ_ENOUGH = 600, IOWQ_AFTER = 3 };
 typedef struct {
   int64_t io, c;
   int raw;
-  _Atomic int n, row, who, compute;
+  _Atomic int n, who, compute;
   _Atomic int got[IOWQ_ENOUGH + IOWQ_AFTER + 8];
   int32_t buf[2][4];
 } iowq_round;
@@ -2050,8 +2049,8 @@ static void iowq_spin(fjob *j) {
 }
 static void *iowq_peer(void *p) {
   iowq_round *r = p;
-  int one = 1, winner = -1, row = 0;
-  setsockopt(r->raw, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+  int on = 1, winner = -1, row = 0;
+  setsockopt(r->raw, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
   usleep(10000);
   int32_t i = 0;
   for (; i < IOWQ_ENOUGH && row < 130; i++) {
@@ -2065,8 +2064,13 @@ static void *iowq_peer(void *p) {
     else { winner = w; row = 1; }
     usleep(50);
   }
-  atomic_store(&r->row, row);
-  if (row >= 130) CHECK(pion_aio_test_has_iowq());
+  /* A run of wins need not mean the other receive woke empty each time. Give io-wq work of its own:
+   * Linux sends a batch's IORING_OP_FSYNC there, and a worker of any ring in the process counts. */
+  int64_t b = pion_aio_batch_open(r->io, 1, 1), f = pion_aio_open_file(r->io, g_path, (int32_t)strlen(g_path), 0, 1);
+  CHECK(b > 0 && f > 0);
+  sub(b, PION_AIO_SYNC, f, 0);
+  IS(one(b).res, 0);
+  CHECK(pion_aio_test_has_iowq());
   atomic_store(&r->compute, 1);
   usleep(60000);
   for (int k = 0; k < IOWQ_AFTER; k++, i++) {
@@ -2079,6 +2083,8 @@ static void *iowq_peer(void *p) {
   }
   for (int k = 0; k < i; k++) IS(atomic_load(&r->got[k]), 1);
   shutdown(r->raw, SHUT_RDWR);
+  pion_aio_batch_close(b);
+  pion_aio_close(r->io, f);
   return NULL;
 }
 static void ring_iowq_body(int64_t io, void *arg) {

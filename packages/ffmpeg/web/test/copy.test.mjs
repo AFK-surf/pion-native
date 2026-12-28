@@ -404,6 +404,21 @@ test('a few milliseconds inside an AAC packet give sound even with a leading edi
   }
 });
 
+test('a later part jumping into the first AAC frame keeps the sound after the join', async () => {
+  const name = 'again.mp4';
+  await ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=96x64:r=25:d=1.92', '-f', 'lavfi', '-i', 'sine=f=500:r=8000:d=1.92',
+    '-c:v', 'mpeg4', '-bf', '0', '-g', '12', '-c:a', 'aac', at(name));
+  const parts = edit([[480_000, 960_000], [5_000, 305_000]]);
+  const out = await exported(name, parts, {}, NO_NEW_ONES);
+  const { stdout } = await ffmpeg('-i', out.path, '-vn', '-ac', '1', '-ar', '8000', '-f', 'f32le', '-');
+  const pcm = new Float32Array(stdout.buffer, stdout.byteOffset, stdout.byteLength / 4);
+  // At 8 kHz the first frame lasts 128 ms. Listen 10 to 50 ms past the join, after the fade.
+  const after = pcm.subarray(3920, 4240);
+  assert.equal(after.length, 320);
+  const rms = Math.sqrt(after.reduce((sum, v) => sum + v * v, 0) / after.length);
+  assert.ok(rms > 0.05, String(rms));
+});
+
 test('the last AAC packets of a short cut can be all there is to write', async () => {
   // Remove the priming packet. There may be no packet at all to copy before the tail.
   await ffmpeg('-i', at('closed264-silent.mp4'), '-f', 'lavfi', '-i', 'sine=f=500:r=48000:d=1.92',

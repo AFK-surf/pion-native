@@ -7469,7 +7469,7 @@ static int64_t lead_of_next(const job_t *j) {
 }
 
 // A seek by the picture at zero can skip the packet that primes the first AAC frame.
-// On a fresh reader keep that packet for a cut anywhere within the frame.
+// Start at zero for a cut within that frame, including a return to this file.
 static int starts_with_aac(const reader_t *r, int ai, int64_t us) {
     if (ai < 0 || !is_container(r, "mov")) {
         return 0;
@@ -7540,7 +7540,10 @@ static int enter_part(job_t *j) {
     const int64_t shows_us = j->sounds && r->audio[0].index >= 0 ? j->start_us : FFMAX(j->from_us - CUT_NEAR_US, j->start_us);
     int64_t to_us = FFMAX(FFMIN(shows_us, j->until_us - 1), 0);
     j->lead = plays(j) && !j->decode ? lead_of_next(j) : -1;
-    if (!j->moved_on && (to_us == 0 || (j->sounds && starts_with_aac(r, r->audio[0].index, to_us)))) {
+    if (j->sounds && starts_with_aac(r, r->audio[0].index, to_us)) {
+        to_us = 0;
+    }
+    if (!j->moved_on && to_us == 0) {
         return 0;
     }
     j->moved_on = 1;
@@ -10507,7 +10510,8 @@ static int plan_seek_run(reader_t *r, int ai, int vi, int64_t start_us, int fres
     r->audio[0].index = ai;
     r->n_audio = 1;
     r->video.index = vi;
-    return go_to(r, start_us + r->start_us, start_us + r->start_us); // with the sound that lies before the pictures, as `enter_part`
+    const int64_t to_us = starts_with_aac(r, ai, start_us) ? 0 : start_us;
+    return go_to(r, to_us + r->start_us, start_us + r->start_us); // as in `enter_part`
 }
 
 int32_t pion_ffmpeg_web_sound_plan(const int64_t *readers, int32_t n_readers, const int64_t *runs, int32_t n_runs,

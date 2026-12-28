@@ -697,12 +697,13 @@ ffmpeg::transcode("in.mp4", "out.mp4", video=Some(video), hardware=ffmpeg::Hardw
 
 - **编码**：写明编码器的名字才会用显卡：`h264_nvenc`、`hevc_nvenc`，较新的显卡还有 `av1_nvenc`。这台机器的显卡能不能编，问 `has_encoder`：它会试着打开一次，要半秒左右，能用就记住。用不了还写它的名字，就会报错并说明原因，不会换成别的编码器。
 - **画质和颜色**：没写 `bit_rate` 时按画质来编。`h264_nvenc` 的实测[在这张表里](#没有-x264-时的-h264)。`hevc_nvenc` 用同样三段影片测，是 95.5、86.9、99.5，文件是 x264 的 0.9、0.7、0.7 倍：最多比 x264 低 7 分；比 `ffmpeg -c:v libx265` 默认编出来的高 3～4 分，文件是后者的 1.2～2.3 倍。想要更好的画质，就写 `bit_rate`，或者写 `options: [("cq", "24")]`，数字越小画质越好。HDR 影片请写 `hevc_nvenc` 或 `av1_nvenc`，它们会保留 10 位；`h264_nvenc` 只编成 8 位。
+- 在 NVIDIA L4 上，**`av1_nvenc`** 按默认画质（`cq=32`）编同样三段影片，VMAF 分别为 96.6、89.8 和 99.9，文件大小分别是 x264 的 99%、73% 和 71%。其中奔跑的人群那段，文件小了 27%，画质低了 3.6 分。
 - **解码**：`Hardware::Auto` 会把机器上其他设备不解的影片交给它（先问 VAAPI 和 Direct3D 11）；写了它的编码器时，全都交给它。它能解 H.264、H.265、VP8、VP9、MPEG-2、MPEG-4、VC-1 和 Motion JPEG，具体看显卡。AV1 总是由处理器来解。
 - **解码和编码都用它**，最快：画面一直留在显存里，缩放也在那里做。1920x1080 缩到 1280x720，30 秒、每秒 30 张的影片，Tesla T4 用了 1.7 秒，那台机器自己的两个核用了 20.4 秒。在一台机器上第一次用显卡缩放，要多等 1 秒左右：驱动要先编译缩放用的程序，编好就留着，以后不用再等。只取一张画面，用显卡不划算：第一张要等 0.44 秒，不用显卡是 0.10 秒。
 - **同时编好几部**：很多显卡同时只能编几部，所有程序加在一起算。再多一部就会报错，并说明是这个原因。
 - **在容器里**，显卡的驱动要带上管视频的部分，Docker 里写 `NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`。没带的话，这几个编码器就算没有。
 - **许可**：里面有四个源码文件是 NVIDIA 的：头文件 `dynlink_cuviddec.h`、`dynlink_nvcuvid.h`、`nvEncodeAPI.h`，还有 FFmpeg 里的 `vf_scale_cuda.c`。四个都按 MIT 许可带着：谁都可以用、可以改、可以转发，闭源的程序也行，只要带上许可的原文。`pionc build` 会把原文放在你的程序旁边，就是 `licenses/ffmpeg/nvidia.txt`。显卡驱动不在里面。
-- 以上都在 Linux 上用 Tesla T4 测过。装了这种显卡的 Windows 没有试过；`av1_nvenc` 也没有试过，T4 没有这个功能。
+- 在 Linux 上用 Tesla T4 和 L4 都测过 H.264 和 HEVC。两张卡里只有 L4 能编 AV1，`full` 和 `slim` 都在它上面编过，也测过 10 位的 PQ 和 HLG。装了 NVIDIA 显卡的 Windows 还没有试过。
 
 ### 不重新编码的复制（`Remuxer`、`remux`）
 

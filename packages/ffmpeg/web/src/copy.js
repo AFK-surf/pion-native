@@ -5,6 +5,7 @@ import { bridgeEncoderFor, bridgeRangeMatches, colorSpaceOf, correctRangeOf, dec
 import { heldBy } from './cover.js';
 import { AUDIO_BIT_RATE, coversOf, CUT_NEAR_US, editedSize, entering, lengthUs, OTHER_PRIMARIES, outputRate, picturesStay, REAL_RATE, SOUND_RATE } from './edit.js';
 import { CUT, FfmpegError, NO_MEMORY } from './ffmpeg.js';
+import { soundsToMix } from './mix.js';
 import { AAC_FRAME_SAMPLES, ALLOWED_PRIMING_SAMPLES } from './sound-encoder.js';
 import { STALL_TICK_MS, StallWatch } from './stall.js';
 import { breathe } from './transcode.js';
@@ -470,13 +471,28 @@ export function copiedPictures({ joined, used, byFile }, readers, spans, withHea
   return { bytes, places };
 }
 
-/** How much space to allow for a file: with `pictures` bytes of these, and `sound` (`'copy' | 'encode' | 'none'`) of `lengthUs`, `soundBytes` of it if copied. */
-export function largestSize({ pictures, sound, soundBytes, lengthUs: us }) {
-  // A short run still takes whole AAC packets, including the encoder's delay.
+// A single unmixed input can keep its sample rate when FFmpeg encodes the
+// sound. Joined files, mixes and the browser encoder always use SOUND_RATE.
+function encodedSoundBytes(us, inputs, edit, sounds) {
   const samples = us * SOUND_RATE / 1e6;
   const packets = Math.ceil((samples + Math.max(...ALLOWED_PRIMING_SAMPLES)) / AAC_FRAME_SAMPLES);
-  const encoded = Math.ceil(AUDIO_BIT_RATE / (8 * SOUND_RATE) * Math.max(samples * ENCODED_AUDIO_HEADROOM, packets * AAC_FRAME_SAMPLES));
-  return pictures + (sound === 'copy' ? soundBytes : sound === 'encode' ? encoded : 0) + MP4_HEAD;
+  const bytes = AUDIO_BIT_RATE / (8 * SOUND_RATE) * Math.max(samples * ENCODED_AUDIO_HEADROOM, packets * AAC_FRAME_SAMPLES);
+  const info = inputs?.length === 1 ? inputs[0].info : null;
+  const audio = info?.streams[info.audio];
+  const rate = audio?.sampleRate;
+  if (!(rate > 0 && rate < SOUND_RATE) || soundsToMix(sounds, edit, true) !== null) return Math.ceil(bytes);
+
+  // Count complete packets at that rate, plus one for FFmpeg's encoder delay.
+  // Like aacenc, cap a packet at 6144 bits per channel, with at most stereo.
+  const count = 1 + Math.ceil(us * rate / 1e6 / AAC_FRAME_SAMPLES);
+  const perPacket = Math.min(AUDIO_BIT_RATE * AAC_FRAME_SAMPLES / rate, 6144 * Math.min(audio.channels, 2));
+  return Math.ceil(Math.max(bytes, count * perPacket / 8));
+}
+
+/** How much space to allow for a file: with `pictures` bytes of these, and `sound` (`'copy' | 'encode' | 'none'`) of `lengthUs`, `soundBytes` of it if copied. */
+export function largestSize({ pictures, sound, soundBytes, lengthUs: us, inputs, edit, sounds }) {
+  const audio = sound === 'copy' ? soundBytes : sound === 'encode' ? encodedSoundBytes(us, inputs, edit, sounds) : 0;
+  return pictures + audio + MP4_HEAD;
 }
 
 /**
@@ -837,7 +853,9 @@ export async function planCopy(ff, given) {
         }
       }
     }
-    const bytes = largestSize({ pictures: copied.bytes + encVideoBytes, sound: copySound, soundBytes, lengthUs: lengthUs(edit) });
+    const bytes = largestSize({
+      pictures: copied.bytes + encVideoBytes, sound: copySound, soundBytes, lengthUs: lengthUs(edit), inputs: used, edit, sounds,
+    });
     const out = { possible: true, sound: copySound, bytes, reserveBytes: bytes + extraBytes, encodedUs, encodedBytes: encVideoBytes, inputs: used };
     if (smartRuns !== null) {
       Object.assign(out, { smart: true, runs: smartRuns, smartDecoders, smartEncoder, smartBridgeDecode });

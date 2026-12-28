@@ -269,6 +269,90 @@ test "a new path cannot move a live file with the same digest" {
   net.close()
 }
 
+fn manifest_writes(manifest : dstate_sync::PackedBlobManifest, bytes : Bytes) -> Array[ChunkWrite] {
+  let chunks : Array[ChunkWrite] = []
+  for i in 0..<manifest.chunk_count() {
+    let at = must(sync_result(manifest.chunk_offset(i)))
+    let len = must(sync_result(manifest.chunk_len(i)))
+    chunks.push(ChunkWrite::{ token: i, index: i, offset: at, data: bytes.slice(at.to_int(), at.to_int() + len).to_imm() })
+  }
+  chunks
+}
+
+fn store_test_batch(host : Host, digest : Bytes, chunks : Array[ChunkWrite]) -> Unit {
+  host.writes.set(hex(digest), Pending::{ digest, chunks, defer_sync: false })
+  must(host.flush_writes())
+  host.finish_jobs()
+}
+
+fn reordered_download(overflow : Bool) -> Unit {
+  let seed = if overflow { 655 } else { 654 }
+  let net = Net::new(2, seed)
+  let bytes = noise((if overflow { 16 } else { 2 }) * 1048576, seed)
+  let path = "reordered.bin"
+  let manifest = manifest_of(bytes)
+  let digest = manifest.digest
+  let chunks = manifest_writes(manifest, bytes)
+  net.fs(0).put(path, bytes)
+  net.start()
+  net.host(0).caught_up()
+  net.settle()
+  let host = net.host(1)
+  must(host.persist(must(net.host(0).index.key_batch(path)), [path]))
+  host.caught_up()
+  net.settle()
+  let _ = must(host.index.save_manifest(manifest))
+  must(host.want(path, must(sync_result(manifest.blob_ref()))))
+  net.settle()
+
+  let name = hex(digest)
+  let sent : Map[Int, Bool] = Map::new()
+  if overflow {
+    // Use the smallest 33 chunks beyond the gap, so only the entry-count limit is exceeded.
+    let rank : Array[Int64] = []
+    let width = chunks.length().to_int64()
+    for i in 1..<chunks.length() { rank.push(chunks[i].data.length().to_int64() * width + i.to_int64()) }
+    rank.sort()
+    check(rank.length() >= 33, "the overflow fixture has too few chunks")
+    let ahead : Array[ChunkWrite] = []
+    let mut size = 0L
+    for i in 0..<33 {
+      let chunk = chunks[(rank[i] % width).to_int()]
+      size = size + chunk.data.length().to_int64()
+      sent.set(chunk.index, true)
+      ahead.push(chunk)
+    }
+    check(size <= 8388608L, "the overflow fixture would hit the byte limit")
+    store_test_batch(host, digest, ahead)
+    check(host.live_stages.get(name).is_none(), "the count limit did not drop the live stage")
+  } else {
+    check(chunks.length() >= 3, "the reordered fixture has too few chunks")
+    store_test_batch(host, digest, [chunks[1]])
+    sent.set(1, true)
+    check(host.live_stages.get(name) is Some(live) && live.bytes == 0L && live.ahead.length() == 1,
+      "the write ahead of the gap was lost")
+  }
+  let tail : Array[ChunkWrite] = []
+  let mut i = chunks.length()
+  while i > 0 {
+    i = i - 1
+    if sent.get(i).is_none() { tail.push(chunks[i]) }
+  }
+  store_test_batch(host, digest, tail)
+  net.settle()
+  check(host.work().checked == (if overflow { 1 } else { 0 }), "unexpected number of Seal jobs")
+  check(net.fs(1).content(path) == Some(bytes), "the file was not published correctly")
+  net.close()
+}
+
+test "a stage hashes writes reordered within and across batches without Seal" {
+  reordered_download(false)
+}
+
+test "a stage beyond the reordering window publishes after Seal" {
+  reordered_download(true)
+}
+
 test "a new stage refuses matching chunks with a different whole digest" {
   let net = Net::new(1, 642)
   net.start()
@@ -280,14 +364,14 @@ test "a new stage refuses matching chunks with a different whole digest" {
   let _ = must(host.index.save_manifest(wrong))
   let name = hex(wrong.digest)
   must(host.want("bad.bin", must(sync_result(wrong.blob_ref()))))
-  let chunks : Array[ChunkWrite] = []
-  for i in 0..<wrong.chunk_count() {
-    let at = must(sync_result(wrong.chunk_offset(i)))
-    let len = must(sync_result(wrong.chunk_len(i)))
-    chunks.push(ChunkWrite::{ token: i, index: i, offset: at, data: bytes.slice(at.to_int(), at.to_int() + len).to_imm() })
-  }
-  host.writes.set(name, Pending::{ digest: wrong.digest, chunks, defer_sync: false })
+  let chunks = manifest_writes(wrong, bytes)
+  check(chunks.length() > 1, "the fixture must have more than one chunk")
+  store_test_batch(host, wrong.digest, [chunks[1]])
+  let rest : Array[ChunkWrite] = [chunks[0]]
+  for i in 2..<chunks.length() { rest.push(chunks[i]) }
+  store_test_batch(host, wrong.digest, rest)
   for _ in 0..<4 { let _ = host.tick(start_ms) }
+  check(host.work().checked == 1, "the wrong digest did not go through Seal")
   check(host.sealed.get(name).is_none(), "wrong whole digest was sealed")
   check(must(host.index.stage_bits(wrong.digest)).is_none(), "wrong whole digest was retained")
   check(must(host.issues()).length() == 1, "wrong whole digest was not reported")
@@ -400,7 +484,8 @@ test "a broken host returns every pending chunk lease exactly once" {
     Pending::{ digest: noise(32, token), defer_sync: false,
       chunks: [ChunkWrite::{ token, index: 0, offset: 0L, data: Bytes::new(1).to_imm() }] }
   }
-  host.awaiting_flush.push(pending(101))
+  let queued = pending(101)
+  host.writes.set(hex(queued.digest), queued)
   let unpublished = pending(102)
   host.unflushed.set(hex(unpublished.digest), unpublished)
   host.prepared = Some((Plan::new(), []))
@@ -476,19 +561,25 @@ test "a broken host polls an unwakeable worker until the last chunk lease is ret
   let workers = Workers::new()
   let host = must(Host::open(root, dir + "/index.db", noise(16, 651), Options::default(), start_ms, workers=Some(workers)))
   let digest = noise(32, 652)
-  let pending = Pending::{ digest, chunks: [ChunkWrite::{ token: 109, index: 0, offset: 0L, data: Bytes::new(1).to_imm() }], defer_sync: true }
-  host.unflushed.set(hex(digest), pending)
-  host.flushing_stores = true
-  let id = host.next_job
-  host.start(FlushStores, FlushFor([]))
+  let name = hex(digest)
+  let pending = Pending::{ digest, chunks: [ChunkWrite::{ token: 109, index: 0, offset: 0L, data: Bytes::new(1).to_imm() }], defer_sync: false }
+  host.writes.set(name, pending)
+  must(host.flush_writes())
   host.fail("index fault")
   let _ = host.tick(start_ms)
-  check(host.poll_delay_ms() == Some(2L) && host.take_events().length() == 0, "the worker was abandoned or the lease was returned early")
-  check(host.replies.send((id, StoresFlushed)), "worker reply could not be delivered")
+  check(host.poll_delay_ms() == Some(2L) && host.take_events().length() == 0 &&
+    host.storing.get(name).is_some(), "the worker was abandoned or the lease was returned early")
+  let request = present(workers.requests.recv(), "the queued store job is missing")
+  let outcome = run_job(host.fs, request.job)
+  check(outcome is Stored(items) && items.length() == 1 && items[0].is_none(), "the queued store failed")
+  check(request.reply.send((request.id, outcome)), "worker reply could not be delivered")
   let _ = host.tick(start_ms)
   let events = host.take_events()
   check(events.length() == 1 && events[0] is DurableAck(109, false), "the last chunk lease was lost")
+  check(host.storing.get(name).is_none(), "the completed store kept its lease")
   check(host.poll_delay_ms().is_none(), "the broken host kept polling")
+  let _ = host.tick(start_ms)
+  check(host.take_events().length() == 0, "the last lease was returned twice")
   workers.close()
   must(host.close())
   must(fs_result(fs_ops::remove(dir, true)))

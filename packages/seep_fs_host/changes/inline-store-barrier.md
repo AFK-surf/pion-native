@@ -1,0 +1,1 @@
+| Multi-chunk downloads waited for a second disk job and read the stage back if chunks arrived slightly out of order. | The write job flushes its own batch, and a bounded reordering window lets the host verify and publish stages without reading them back. | Nothing. |

@@ -1570,12 +1570,16 @@ static AWAY void stays_add(int32_t n) {
 /* ---- A task that needs more stack than it has ---- */
 #define OUT_OF_STACK "aio: a task needs more stack than the 8 MiB it has (recursion without an end, or C with very large variables?)\n"
 #ifdef _WIN32
-#define STACK_LEFT (64 << 10) /* what stays to say so */
+#define STACK_LEFT (64 << 10) /* what stays to say so. Without it that goes well now and then */
+#define HARDLY_ROOM "aio: there was hardly room to say so\n"
 /* The program ends then as it would when a thread has no more, but Windows would do it without a word. */
 static LONG CALLBACK out_of_stack(EXCEPTION_POINTERS *e) {
   DWORD n;
-  if (e->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW && t_sched && t_sched->cur->stack)
-    WriteFile(GetStdHandle(STD_ERROR_HANDLE), OUT_OF_STACK, sizeof OUT_OF_STACK - 1, &n, NULL);
+  const fiber *f = e->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW ? runs_here(TASKS()) : NULL; /* not `running`, which may take a lock */
+  if (f && f->stack) WriteFile(GetStdHandle(STD_ERROR_HANDLE), OUT_OF_STACK, sizeof OUT_OF_STACK - 1, &n, NULL);
+#ifdef PION_AIO_TESTING
+  if (f && f->stack && (char *)__builtin_frame_address(0) - f->stack->low < STACK_LEFT / 2) WriteFile(GetStdHandle(STD_ERROR_HANDLE), HARDLY_ROOM, sizeof HARDLY_ROOM - 1, &n, NULL);
+#endif
   return EXCEPTION_CONTINUE_SEARCH;
 }
 static void watch_stacks(void) { AddVectoredExceptionHandler(0, out_of_stack); }
@@ -1588,7 +1592,7 @@ static void watch_stacks(void) { AddVectoredExceptionHandler(0, out_of_stack); }
 static struct sigaction g_hit_before;
 static void out_of_stack(int sig, siginfo_t *what, void *context) {
   (void)context;
-  const fiber *f = runs_here(TASKS()); /* not `running`, which may take a lock */
+  const fiber *f = runs_here(TASKS()); /* as there */
   uintptr_t at = (uintptr_t)what->si_addr, low = f && f->stack ? (uintptr_t)f->stack->low : 0;
   if (low && at >= low && at < low + FIBER_GUARD) {
     signal(SIGPIPE, SIG_IGN); /* else that would end it where nobody reads this. `say` may not be called here */
@@ -1687,6 +1691,8 @@ int64_t pion_aio_test_watch_calls(void) { return atomic_load(&g_watch_calls); }
 /* It looks at an `Io`, which may be over before it lets go of it (`seat_kept`). Whoever counts what is open waits for that. */
 static _Atomic int g_has_an_io;
 #define HAS_AN_IO(is) atomic_store(&g_has_an_io, is)
+static _Thread_local int32_t t_watches; /* this thread is that of `stall_watch` */
+#define WATCHES() (t_watches = 1)
 /* From here on that thread sleeps for so long, instead of a second, while nobody has anything to do. */
 static _Atomic int64_t g_second = 1000000000;
 #define SECOND() atomic_load(&g_second)
@@ -1740,16 +1746,32 @@ int32_t pion_aio_test_look_told(void) {
 #define LOOK_NOW() 0
 #define LOOKS_NOW() ((void)0)
 #define HAS_AN_IO(is) ((void)0)
+#define WATCHES() ((void)0)
 #define SECOND() 1000000000
 #endif
-/* With `g_watch_lock`: until then, or until something changed. `soon`: only until its next look, which on macOS it does not
- * sleep past (`poll_until`). There nobody can call it meanwhile, and nobody needs to: that it has to look so often is what it would
+/* With `g_watch_lock`: until then, or until something changed. `soon`: only until its next look, which on macOS and Windows it does not
+ * sleep past (`poll_until`, `timer_new`). There nobody can call it meanwhile, and nobody needs to: that it has to look so often is what it would
  * be called for, and a test waits for those 20 ms. When it goes on too early it asks for the time again before it looks. */
+#ifdef _WIN32
+static HANDLE g_watch_timer; /* of the one thread of `stall_watch`. It stays, for the next one */
+#ifdef PION_AIO_TESTING
+void pion_aio_test_watch_timer(void) {
+  pthread_mutex_lock(&g_watch_lock);
+  if (!g_watch_timer) g_watch_timer = timer_new();
+  pthread_mutex_unlock(&g_watch_lock);
+}
+#endif
+#endif
 static void watch_until(int64_t at, int soon) {
   (void)soon;
 #ifdef _WIN32
   int64_t left = at - now_ns();
-  if (left > 0) cv_wait_ms(&g_watch_call, &g_watch_lock, (DWORD)(left / 1000000) + 1);
+  if (left <= 0) left = 100; /* It is late. Without any sleep it would have the lock back before anybody who waits for that is awake */
+  if (soon && (g_watch_timer || (g_watch_timer = timer_new())) && timer_set(g_watch_timer, left)) {
+    pthread_mutex_unlock(&g_watch_lock);
+    WaitForSingleObject(g_watch_timer, INFINITE);
+    pthread_mutex_lock(&g_watch_lock);
+  } else cv_wait_ms(&g_watch_call, &g_watch_lock, (DWORD)(left / 1000000) + 1);
 #elif defined(__APPLE__)
   int64_t left = at - now_ns();
   if (soon) {
@@ -1785,6 +1807,9 @@ static void seat_kept(int64_t io);
  * threads are held up, and others have to go on with their tasks. */
 static int soon_seen(void) {
   int kept = 0, runs = 0, held = 0;
+#if defined(_WIN32) && defined(PION_AIO_TESTING)
+  if (GetThreadPriority(GetCurrentThread()) != THREAD_PRIORITY_TIME_CRITICAL) say_last("aio: who looks for held threads does not go first\n");
+#endif
   atomic_store(&g_brisk, 0); /* first: whoever goes on then looks at it */
   for (sched *s = g_watched; s; s = s->next) {
     s->keeps = 0;
@@ -1837,6 +1862,7 @@ static void keepers_call(void) {
 }
 static void *stall_watch(void *v) {
   (void)v;
+  WATCHES();
   for (int more = 1; more;) {
     pthread_mutex_lock(&g_watch_lock);
     for (int64_t end = now_ns() + SECOND(), now; !LOOK_NOW() && (now = now_ns()) < end;) {
@@ -1880,7 +1906,13 @@ static void *stall_watch(void *v) {
     rings_look();
     more = g_watching = g_watched || g_stacks.n || rings_left();
     pthread_mutex_unlock(&g_watch_lock);
+#ifdef _WIN32
+    if (rest) runs_first(GetCurrentThread(), 0); /* they may be many, and that is not urgent */
+#endif
     stacks_free(rest);
+#ifdef _WIN32
+    if (rest) runs_first(GetCurrentThread(), 1);
+#endif
   }
   return NULL;
 }
@@ -1907,6 +1939,7 @@ static int watch_begin(void) {
   if (pthread_attr_init(&a)) return 0;
   pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
   pthread_attr_setstacksize(&a, 128 << 10);
+  a.first = 1;
   g_watching = !pthread_create(&th, &a, stall_watch, NULL);
   pthread_attr_destroy(&a);
 #else
@@ -2207,6 +2240,9 @@ static void stack_free(stack *k) {
   MAPPED(-1);
 }
 static void stacks_free(stack *k) {
+#if defined(_WIN32) && defined(PION_AIO_TESTING)
+  if (k && GetThreadPriority(GetCurrentThread()) != THREAD_PRIORITY_NORMAL) say_last("aio: who gives stacks back goes first\n");
+#endif
   for (stack *next; k; k = next) { next = k->next; stack_free(k); }
 }
 static stack *stacks_take(stack **from, int32_t n, stack **last) { /* the first `n`, of at least as many */
@@ -2596,17 +2632,27 @@ static int fiber_start(fiber *f, void *run, void *closure, int waits) { /* 1: it
   fiber_turn_amid();
   return 1;
 }
-#ifndef _WIN32
-static void *alt_new(void) { /* where a thread is once its task has no stack left */
+/* A thread that is about to run tasks, on whichever stack it is: where it is once one has no stack left (`out_of_stack`), and on Windows where its own
+ * one lies, for `fiber_jump`. */
+#ifdef _WIN32
+static void stack_begins(sched *s) {
+  ULONG left = STACK_LEFT;
+  SetThreadStackGuarantee(&left);
+  __asm__("movq %%gs:0x08, %0\n\tmovq %%gs:0x1478, %1" : "=r"(s->first.at.high), "=r"(s->first.at.low));
+}
+static void stack_ends(void *alt) { (void)alt; }
+#else
+static void *alt_new(void) {
   stack_t had;
   void *at = NULL;
   if (!sigaltstack(NULL, &had) && (had.ss_flags & SS_DISABLE) && (at = malloc(ALT_STACK)))
     sigaltstack(&(stack_t){.ss_sp = at, .ss_size = ALT_STACK}, NULL);
   return at;
 }
-static void alt_drop(void *at) {
-  if (at) sigaltstack(&(stack_t){.ss_flags = SS_DISABLE}, NULL);
-  free(at);
+static void stack_begins(sched *s) { s->alt = alt_new(); }
+static void stack_ends(void *alt) {
+  if (alt) sigaltstack(&(stack_t){.ss_flags = SS_DISABLE}, NULL);
+  free(alt);
 }
 #endif
 /* With `g_watch_lock`: a number that no other thread has, nor had until so many others came. 0: all of them have one. By that a copy of what
@@ -2668,13 +2714,7 @@ static int32_t sched_enter(int no_ring) {
     }
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, watch_stacks);
-#ifdef _WIN32
-    ULONG left = STACK_LEFT;
-    SetThreadStackGuarantee(&left); /* of whichever stack the thread is on */
-    __asm__("movq %%gs:0x08, %0\n\tmovq %%gs:0x1478, %1" : "=r"(s->first.at.high), "=r"(s->first.at.low));
-#else
-    s->alt = alt_new();
-#endif
+    stack_begins(s);
 #ifdef HELD
     if (t_helm.held) s->first.stack = t_helm.held->stack; /* for the sanitizers: what the thread does is done there */
     s->base = t_helm.held ? t_helm.held->as : t_aside ? t_aside->as : 0;
@@ -2716,9 +2756,7 @@ static void sched_exit(void) {
   stacks_leave(s->idle, s->idle_last, s->nidle); /* the next one to open a group may want them; else `stall_watch` gives them back */
   room_back(s);
   while (atomic_load(&s->posting)) sched_yield(); /* `fiber_post` */
-#ifndef _WIN32
-  alt_drop(s->alt);
-#endif
+  stack_ends(s->alt);
 #ifdef __linux__
   aio_close(s);
 #endif

@@ -170,14 +170,17 @@ void pion_aio_test_lose_port(int32_t lost);
  * `wait` found nothing: no standing receive is parked that has a reason to go on. */
 int32_t pion_aio_test_batch(int64_t b, int32_t idle);
 void pion_aio_test_no_fibers(int32_t yes); /* this program can have no `Fibers`, "a test has it so" */
-#if defined(__linux__) || defined(__APPLE__)
 void pion_aio_test_takes(int32_t yes);    /* 0: nobody takes over what another thread had; -1: nor could anybody, "a test has it so"; 2: whoever is
                                            * outside is taken over from at once, and looked for every 0.1 ms */
 int32_t pion_aio_test_alone(void);        /* whether this task goes on without the others of its thread, which are at another one */
 int64_t pion_aio_test_took(int32_t what); /* so often somebody did; (1) one that was held went back; (2) one gave the others away */
-int32_t pion_aio_test_lates(void);        /* so often this thread asked what became of its tasks */
+int32_t pion_aio_test_lates(void);        /* so often this thread asked what became of its tasks, */
+int32_t pion_aio_test_calls(void);        /* and so often it came to its gate at all */
+#ifdef _WIN32
+int32_t pion_aio_test_helm(void);         /* whether this thread has a `helm`, and may lose its tasks */
+void pion_aio_test_watch_timer(void);     /* opens the timer of the thread that watches the others, which stays then */
 #endif
-#if defined(__linux__) && defined(__x86_64__)
+#if (defined(__linux__) || defined(_WIN32)) && defined(__x86_64__)
 int32_t pion_aio_test_translator(const char *hypervisor, const char *cpu); /* whether these are the names of an emulator. Not with ThreadSanitizer */
 #endif
 #ifdef __linux__

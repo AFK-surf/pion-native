@@ -811,8 +811,61 @@ static void is_run_there(fjob *j) {
   sigset_t now;
   IS(pthread_sigmask(SIG_SETMASK, NULL, &now), 0);
   CHECK(sigismember(&now, SIGUSR2) && !sigismember(&now, SIGUSR1) && !sigismember(&now, SIGSEGV));
+#else
+  IS(GetThreadPriority(GetCurrentThread()), THREAD_PRIORITY_NORMAL); /* until it was there it went before all others */
 #endif
   atomic_store(&w->run, 1);
+}
+/* While `stall_watch` waits for the one that it hires, somebody else is refused a thread and relies on it: so it hires one more, and waits for that one in
+ * the same way. The first one could take both tasks, or hire that one itself. So it stays where it begins until the other one is there. */
+int32_t pion_aio_test_by_watch(void);
+static struct { _Atomic int come, refused; } g_hires;
+static void one_at_a_time(int32_t at) {
+  if (at == 29 && !atomic_fetch_add(&g_hires.come, 1)) UNTIL(atomic_load(&g_hires.refused));
+  if (at == 30) UNTIL(atomic_load(&g_hires.come) == 2);
+}
+static void needs_one_more(fjob *j) {
+  several *w = (several *)(uintptr_t)j->a;
+  pion_aio_test_quick(1);
+  pion_aio_test_gap(one_at_a_time);
+  IS(__wrap_pion_chan_send(w->rest, 1), 1);
+  IS(HERE(HAND), 1);
+  UNTIL(atomic_load(&g_hires.come));
+  IS(pion_aio_group_enter(j->io), 0);
+  fgo(j + 1);
+  atomic_store(&g_hires.refused, 1);
+  UNTIL(atomic_load(&w->run) == 2);
+  pion_aio_group_exit();
+}
+static void is_one_of_two(fjob *j) {
+  several *w = (several *)(uintptr_t)j->a;
+  int64_t v;
+  if (j->waits) {
+    atomic_store(&w->wait, 1);
+    IS(__wrap_pion_chan_recv(w->rest, &v), 1);
+  }
+  IS(pion_aio_test_by_watch(), 1);
+#ifdef _WIN32
+  IS(GetThreadPriority(GetCurrentThread()), THREAD_PRIORITY_NORMAL);
+#endif
+  atomic_fetch_add(&w->run, 1);
+  UNTIL(atomic_load(&w->run) == 2);
+}
+static void test_woken_hires_two(void) {
+  int64_t io = (pion_aio_open)(PION_AIO_FIBERS, 10, 3);
+  several w = {.rest = CHAN(1)};
+  fjob j[3];
+  atomic_store(&g_hires.come, 0);
+  atomic_store(&g_hires.refused, 0);
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 3; i++) j[i] = (fjob){.f = i == 1 ? needs_one_more : is_one_of_two, .io = io, .a = (int64_t)(uintptr_t)&w, .waits = i < 2}; /* nobody is called for the first two: this thread runs them */
+  fgo(&j[0]);
+  while (!atomic_load(&w.wait)) IS(pion_aio_sleep(io, 1), 0);
+  fgo(&j[1]);
+  pion_aio_group_exit();
+  pion_aio_test_gap(NULL);
+  pion_rc_dec(w.rest);
+  IS(pion_aio_shutdown(io), 0);
 }
 /* `stall_watch` hires one for what lies in a hand, also while another guest sleeps, which may not take it. That thread blocks what the
  * first one does, or as the first one of all (`hired` is 0) what the guest does, as if one of the program's had hired it: not all signals, as whoever began it. */
@@ -982,6 +1035,7 @@ static void test_woken(int64_t io) {
   if (g_cores > 2) RUN(test_woken_hires_late(1, 1, 1));
   if (g_cores > 2) RUN(test_woken_hires_late(0, 0, 0));
   if (g_cores > 2) RUN(test_woken_hires_late(1, 0, 0));
+  if (g_cores > 2) RUN(test_woken_hires_two());
   /* and where the system has no thread for a second core, so that everything stays here */
   int64_t own = pion_aio_open(PION_AIO_FIBERS, 200);
   int32_t cores = g_cores;

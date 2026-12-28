@@ -9,9 +9,10 @@
  * and is told by the same instruction whether that is below 0. Whoever wants the tasks writes GATE_SHUT where a 0 is, which says
  * outside, and has the system stop that thread for a moment (`membarrier`). That stops it before an instruction or behind one,
  * never within: so either it finds the gate shut when it comes in, or it was in already and wrote over that, and then nobody
- * takes anything. Elsewhere on Linux these are two words: the thread writes the first and then reads the second, the other one
- * writes the second, has it stopped, and then reads the first. On macOS (and under ThreadSanitizer) it is one word with an atomic
- * add (`GATE_LOCKED`), so nobody ever suspends another thread (avoiding long-syscall stalls and Rosetta instruction splits).
+ * takes anything. Windows does the same with `FlushProcessWriteBuffers`. Elsewhere on Linux these are two words: the thread writes the
+ * first and then reads the second, the other one writes the second, has it stopped, and then reads the first. On macOS (and under
+ * ThreadSanitizer) it is one word with an atomic add (`GATE_LOCKED`), so nobody ever suspends another thread (avoiding long-syscall
+ * stalls and Rosetta instruction splits).
  *
  * No call that may wait is made within another one: whoever goes out says that nobody is in here any more, and so does each task
  * that goes on behind its wait, whatever others did at this thread in between. Only one that never waits may be a part of another one
@@ -62,6 +63,7 @@ static int all_halt(void) { return 0; }
 #elif defined(_WIN32)
 static int all_halt(void) { FlushProcessWriteBuffers(); return 1; }
 #define HALTS 1
+#define HELD 1 /* and on Windows: a completion port belongs to no thread */
 #else
 static int all_halt(void) { return 0; }
 #define HALTS 0
@@ -73,10 +75,15 @@ enum { NO_WAIT, WAITS, BINDS };
 #ifdef HELD
 /* What a thread has of its own for that, whether it has tasks or not. */
 typedef struct helm {
+#ifdef _WIN32
+  sched **sched;  /* where `t_sched` and the gate are, for whoever takes over from this thread: words of its block, and there as long as it is */
+  int32_t *in;
+#else
   sched *sched;   /* `t_sched`: here, so that an arm64 has to work out one address for both. First: GCC on x86-64 needs no address for that */
   int32_t in;     /* 0: outside; above 0: inside. Below 0 it is shut: GATE_SHUT, or a little more, once this thread came in and found out. Where
                    * there are two words: this thread is about to wait for the lock */
   int32_t shut;   /* where there are two words, that one */
+#endif
   int32_t may;    /* another thread may take the tasks from here, or did so, and one still goes on here */
   int32_t alone;  /* in the child of a `fork`: the others of `held` are nowhere */
   fiber *held;    /* the task that goes on here, though its others are at another thread, or NULL */
@@ -95,7 +102,40 @@ typedef struct helm {
   struct helm *old_next; /* list `g_old_rings`, under `g_watch_lock`, so `fork` closes every thread's abandoned ring */
 #endif
 } helm;
+#ifdef _WIN32
+/* The gate is a word of the thread's own block there (`my_word`). It begins as 0 at every thread, which has to mean that it is shut and has no
+ * tasks: so below 0 it is open, and 0 or more says that it is shut. */
+#define GATE_SHUT 0
+#define GATE_OPEN INT32_MIN
+#define IS_SHUT(in) ((in) >= 0)
+#define IF_SHUT "jns"
+#define MY_IN (*(int32_t *)(void *)my_word(MY_GATE))
+#define GATE_WORD "%%gs:%0"
+#define THE_GATE (*(int32_t *)(void *)my_place(MY_GATE)) /* for `GATE_WORD` alone: that is no address without its `gs` */
+#define IN_OF(h) (*(h)->in)
+#define SCHED_OF(h) (*(h)->sched)
+/* And only a thread whose tasks another one may take has a `helm`, on its stack. A `_Thread_local` would be a call each time, and GCC's opens an event
+ * for each thread that asks for one. The others all have this one, where nobody ever writes. */
+static const helm g_no_helm = {0};
+static inline __attribute__((always_inline)) helm *my_helm(void) {
+  helm *h = *my_word(MY_HELM);
+  return h ? h : (helm *)(uintptr_t)&g_no_helm;
+}
+static void helm_gone(const helm *h) { (void)h; *my_word(MY_HELM) = NULL; }
+/* At the beginning of such a thread. */
+#define HELM_HERE() helm helm_ __attribute__((cleanup(helm_gone))) = {.sched = &t_sched, .in = &MY_IN}; *my_word(MY_HELM) = &helm_
+#define t_helm (*my_helm())
+#else
 #define GATE_SHUT INT32_MIN
+#define GATE_OPEN 0
+#define IS_SHUT(in) ((in) < 0)
+#define IF_SHUT "js"
+#define MY_IN t_helm.in
+#define GATE_WORD "%0" /* the gate as an instruction has it, and what this is there */
+#define THE_GATE t_helm.in
+#define IN_OF(h) (h)->in
+#define SCHED_OF(h) (h)->sched
+#define HELM_HERE() ((void)0)
 #ifdef __linux__
 static _Thread_local helm t_helm = {.in = GATE_SHUT, .shut = 1, .old_ring = {.fd = -1}};
 static _Atomic int32_t g_rings_left; /* how many threads currently hold an abandoned `old_ring` */
@@ -104,13 +144,14 @@ static helm *g_old_rings; /* under `g_watch_lock`: every `helm` with `old_ring.f
 static _Thread_local helm t_helm = {.in = GATE_SHUT, .shut = 1};
 #endif
 #define t_sched t_helm.sched
+#endif
 #ifdef __APPLE__
 #define t_aside t_helm.aside
 #endif
 #if defined(__SANITIZE_THREAD__) || defined(__APPLE__)
 #define GATE_LOCKED 1 /* with one locked instruction instead: TSan knows nothing of `membarrier`, and macOS avoids `thread_suspend` stalls and Rosetta splits */
 #endif
-#if defined(GATE_LOCKED) || (defined(__x86_64__) && !defined(__SANITIZE_ADDRESS__)) /* so that one runs what arm64 has, too */
+#if defined(GATE_LOCKED) || defined(_WIN32) || (defined(__x86_64__) && !defined(__SANITIZE_ADDRESS__)) /* so that one runs what arm64 has, too */
 #define ONE_WORD 1
 #endif
 #ifdef PION_AIO_TESTING
@@ -124,9 +165,9 @@ static AWAY void gate_known(void);
 #endif
 static inline __attribute__((always_inline)) int gate_in(void) { /* 1: it is shut */
 #ifdef GATE_LOCKED
-  return __atomic_fetch_add(&t_helm.in, 1, __ATOMIC_SEQ_CST) < 0;
+  return IS_SHUT(__atomic_fetch_add(&t_helm.in, 1, __ATOMIC_SEQ_CST));
 #elif defined(ONE_WORD)
-  __asm__ goto("addl $1, %0\n\tjs %l1" : : "m"(t_helm.in) : "cc", "memory" : shut);
+  __asm__ goto("addl $1, " GATE_WORD "\n\t" IF_SHUT " %l1" : : "m"(THE_GATE) : "cc", "memory" : shut);
   return 0;
 shut:
   return 1;
@@ -146,18 +187,18 @@ static inline __attribute__((always_inline)) void gate_out(void) {
 #ifdef GATE_LOCKED
   __atomic_store_n(&t_helm.in, 0, __ATOMIC_RELEASE);
 #elif defined(ONE_WORD)
-  __asm__ volatile("movl $0, %0" : "=m"(t_helm.in) : : "memory"); /* the same, but GCC works out an address first for that */
+  __asm__ volatile("movl %1, " GATE_WORD : "=m"(THE_GATE) : "i"(GATE_OPEN) : "memory"); /* the same, but GCC works out an address first for that */
 #else
   atomic_signal_fence(memory_order_seq_cst);
   __atomic_store_n(&t_helm.in, 0, __ATOMIC_RELAXED); /* what it wrote before may be seen later than this: `gate_shut` sees to that */
 #endif
 }
-/* The same at any thread: where it is shut it stays so. */
+/* The same at any thread: where it is shut it stays so. Either way only what tells the two apart is left (INT32_MIN), which one of them is. */
 static inline __attribute__((always_inline)) void gate_leaves(void) {
 #ifdef GATE_LOCKED
-  __atomic_store_n(&t_helm.in, __atomic_load_n(&t_helm.in, __ATOMIC_RELAXED) & GATE_SHUT, __ATOMIC_RELEASE);
+  __atomic_store_n(&t_helm.in, __atomic_load_n(&t_helm.in, __ATOMIC_RELAXED) & INT32_MIN, __ATOMIC_RELEASE);
 #elif defined(ONE_WORD)
-  __asm__ volatile("andl %1, %0" : "+m"(t_helm.in) : "i"(GATE_SHUT) : "cc", "memory");
+  __asm__ volatile("andl %1, " GATE_WORD : "+m"(THE_GATE) : "i"(INT32_MIN) : "cc", "memory");
 #else
   gate_out();
 #endif
@@ -173,13 +214,15 @@ static inline void gate_waits(int yes) {
 }
 /* This thread has tasks, and is inside. With `g_watch_lock` where another one may know of them. */
 static AWAY void gate_opens(void) {
-  __atomic_store_n(&t_helm.in, 1, __ATOMIC_RELAXED);
+  __atomic_store_n(&MY_IN, GATE_OPEN + 1, __ATOMIC_RELAXED);
+#ifndef _WIN32
   __atomic_store_n(&t_helm.shut, 0, __ATOMIC_RELAXED);
+#endif
 }
 /* It has none any more. `in`: it is in a call. */
 static AWAY void gate_closes(int in) {
 #ifdef ONE_WORD
-  __atomic_store_n(&t_helm.in, GATE_SHUT + in, __ATOMIC_RELAXED);
+  __atomic_store_n(&MY_IN, GATE_SHUT + in, __ATOMIC_RELAXED);
 #else
   __atomic_store_n(&t_helm.in, in, __ATOMIC_RELAXED);
   __atomic_store_n(&t_helm.shut, 1, __ATOMIC_RELAXED);
@@ -190,15 +233,15 @@ static AWAY void gate_closes(int in) {
 static int gate_shut(helm *h) {
 #ifdef ONE_WORD
   for (int i = 0; i < 100; i++) {
-    int32_t at = 0;
-    if (__atomic_compare_exchange_n(&h->in, &at, GATE_SHUT, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+    int32_t at = GATE_OPEN;
+    if (__atomic_compare_exchange_n(&IN_OF(h), &at, GATE_SHUT, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
 #ifdef GATE_LOCKED
       return 1;
 #else
-      return all_halt() && __atomic_load_n(&h->in, __ATOMIC_ACQUIRE) < 0; /* else it came in just then and wrote over it */
+      return all_halt() && IS_SHUT(__atomic_load_n(&IN_OF(h), __ATOMIC_ACQUIRE)); /* else it came in just then and wrote over it */
 #endif
     }
-    if (at < 0) return 1; /* since an earlier look */
+    if (IS_SHUT(at)) return 1; /* since an earlier look */
     relax();
   }
 #else
@@ -214,7 +257,7 @@ static int gate_shut(helm *h) {
 /* With `g_watch_lock`: somebody is about to take the tasks of that thread. */
 static void gate_known_shut(const helm *h) {
 #ifdef ONE_WORD
-  if (__atomic_load_n(&h->in, __ATOMIC_RELAXED) < 0) return;
+  if (IS_SHUT(__atomic_load_n(&IN_OF(h), __ATOMIC_RELAXED))) return;
 #else
   if (__atomic_load_n(&h->shut, __ATOMIC_RELAXED)) return;
 #endif
@@ -264,7 +307,7 @@ static inline __attribute__((always_inline)) void goes_out_briefly(const int32_t
 #ifdef GATE_LOCKED
   __atomic_fetch_sub(&t_helm.in, *was, __ATOMIC_SEQ_CST);
 #elif defined(ONE_WORD)
-  __asm__ volatile("subl %1, %0" : "+m"(t_helm.in) : "er"(*was) : "cc", "memory");
+  __asm__ volatile("subl %1, " GATE_WORD : "+m"(THE_GATE) : "er"(*was) : "cc", "memory");
 #else
   atomic_signal_fence(memory_order_seq_cst);
   __atomic_store_n(&t_helm.in, *was, __ATOMIC_RELAXED);

@@ -57,6 +57,9 @@ struct seat {
   pthread_t thread;
   pthread_cond_t begun;
   int32_t failed;
+#ifdef PION_AIO_TESTING
+  int32_t by_watch; /* `stall_watch` hired it, whatever `hired` says */
+#endif
   int32_t gone; /* whoever had the tasks last is through with all of it, under the Io's lock */
   pthread_mutex_t mu;
   fiber *fresh, *fresh_last;
@@ -288,10 +291,17 @@ static void helm_begin(int strict), helm_over(void);
 static int helm_park(void);
 #endif
 static void *hired_main(void *p) {
+#ifdef HELD
+  HELM_HERE();
+#endif
   seat *v = p;
   io_t *io = v->io;
 #ifdef PION_AIO_TESTING
   if (atomic_load(&g_post_gap)) pause_us(atomic_load(&g_post_gap)); /* it comes late */
+  gap(29);
+#ifdef _WIN32
+  if (v->by_watch && GetThreadPriority(GetCurrentThread()) != THREAD_PRIORITY_TIME_CRITICAL) say_last("aio: who is hired by `stall_watch`, which waits for it, does not go first\n");
+#endif
 #endif
   int32_t e = sched_enter(io->no_ring);
   mu_lock(&io->lock);
@@ -318,6 +328,10 @@ static void *hired_main(void *p) {
   pthread_cond_signal(&v->begun);
   mu_unlock(&io->lock);
   if (e) return NULL;
+#ifdef _WIN32
+  if (v->hired == 2) runs_first(GetCurrentThread(), 0);
+#endif
+  gap(30);
 #ifdef HELD
   helm_begin(io->strict);
 #endif
@@ -356,12 +370,18 @@ static seat *seat_hire_by(io_t *io, int *again, int watch) {
   if (!v) return NULL;
   io->hiring = 1;
   v->hired = watch ? 2 : 1;
+  const pthread_attr_t *how = NULL;
+#ifdef _WIN32
+  const pthread_attr_t first = {.first = 1};
+  if (watch) how = &first; /* until it is there nobody looks who is held up, see `runs_first` */
+#endif
 #ifdef PION_AIO_TESTING
+  v->by_watch = t_watches;
   int32_t left = atomic_load(&g_threads_left);
   if (left > 0) atomic_store(&g_threads_left, left - 1);
-  int e = left ? pthread_create(&v->thread, NULL, hired_main, v) : EAGAIN;
+  int e = left ? pthread_create(&v->thread, how, hired_main, v) : EAGAIN;
 #else
-  int e = pthread_create(&v->thread, NULL, hired_main, v);
+  int e = pthread_create(&v->thread, how, hired_main, v);
 #endif
   while (!e && !v->on && !v->failed) pthread_cond_wait(&v->begun, &io->lock);
   *again = io->hiring == 2;
@@ -705,7 +725,7 @@ static int woken_lies(const io_t *io) {
 }
 /* Makes an idle thread that may run what lies there the one that looks, unless there is one, or hires another one, which
  * looks by itself. Only one that was found is said to look: whoever starts a task meanwhile believes it. */
-static void seat_call(io_t *io) {
+static inline __attribute__((always_inline)) void seat_call_by(io_t *io, const int watch) { /* `watch`: see `seat_hire_by` */
   sched *told = NULL;
   not_inside();
   mu_lock(&io->lock);
@@ -720,7 +740,7 @@ static void seat_call(io_t *io) {
       for (v = io->seats; v && (atomic_load(&v->idle) != 1 || !seat_sees(v));) v = v->next;
     again = 0;
     if (!v) {
-      if (atomic_load(&io->nfresh) || woken_lies(io)) seat_hire(io, &again);
+      if (atomic_load(&io->nfresh) || woken_lies(io)) seat_hire_by(io, &again, watch);
       continue;
     }
     atomic_store(&io->watched, 1); /* first: it may stop at once */
@@ -733,6 +753,7 @@ static void seat_call(io_t *io) {
   mu_unlock(&io->lock);
   if (told) fiber_told(told);
 }
+static void seat_call(io_t *io) { seat_call_by(io, 0); }
 /* By `stall_watch`, without its lock: a thread of that Io keeps in its hand what another one could do. Whoever sleeps was told to
  * look there. If none of them may take it one more is hired: the others may all have been busy since it was put there, or one
  * that slept then came to something else. */
@@ -747,7 +768,11 @@ static void seat_kept(int64_t of) {
   while (v && !(atomic_load(&v->idle) && takes_woken(v))) v = v->next;
   if (!v) seat_hire_by(io, &again, 1);
   mu_unlock(&io->lock);
+#ifdef _WIN32
+  if (again) seat_call_by(io, 1); /* it waits for that one as well */
+#else
   if (again) seat_call(io); /* it hires none that could be the first one */
+#endif
   HANDS(io, -1);
   unpin(s);
 }
@@ -1295,6 +1320,12 @@ int32_t pion_aio_test_here(int32_t what) {
     mu_unlock(&io->lock);
     return n;
   }
+}
+/* Whether it was `stall_watch` that hired this thread. */
+int32_t pion_aio_test_by_watch(void);
+int32_t pion_aio_test_by_watch(void) {
+  CALL(NO_WAIT);
+  return t_sched->seats->by_watch;
 }
 /* For who has no tasks: whether all that run some of this Io sleep by now, and nobody looks. */
 int32_t pion_aio_test_all_asleep(int64_t h);

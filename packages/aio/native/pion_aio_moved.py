@@ -8,15 +8,14 @@ and a test does only if a task moves at just that wait. So this compiles the lib
 each system, follows every such address on every way through the functions, and tells where one is used behind such a wait.
 
   pion_aio_moved.py [gcc-linux ...]     with all of COMPILERS, or only with these. Ends with 1 if there is a use that is not in KNOWN
-  pion_aio_moved.py -e [...]            as if all systems were like Linux and macOS, where another thread may take over the tasks of one that is held up
-                                        (`pion_aio_held.h`): behind each switch a task may be at another thread, and so may what switches
 
 `ZIG` (0.17), `MINGW_CC` and `ARM64_CC` say where those compilers are if they are not in PATH. It takes up to a minute on four
 processors. Run it before a review of whatever switches tasks or waits, and before each release of the package.
 
-Behind which calls a task may be at another thread: on Linux and macOS all that lead to `fiber_jump`, but for those in STAY. Elsewhere those that do
-in a function that sets `roams` of a `fiber`, and further down in what does the switch for it. And those that may run the program's own
-code, which may wait (THEIRS), but for those in STILL; and those of whoever calls such a function.
+Behind which calls a task may be at another thread: all that lead to `fiber_jump`, but for those in STAY, since another thread may take over the
+tasks of one that is held up (`pion_aio_held.h`). In a source without that only those that do in a function that sets `roams` of a `fiber`, and
+further down in what does the switch for it. And those that may run the program's own code, which may wait (THEIRS), but for those in STILL; and
+those of whoever calls such a function.
 
 What is told as a use: behind the wait, to read or write at such an address, to compare it or to work something out of it, to put it
 anywhere, to give it to a function, in memory too, or to answer with it. And before the wait too, to put it into other memory than
@@ -734,12 +733,11 @@ def those_that_wait(code, offset, size, told, every):
     return {f: calls[f] & (moved | behind.get(f, set()) | (THEIRS if f in theirs else set())) for f in calls}
 
 
-def look_through(text, source, every):
+def look_through(text, source):
     """All uses in what a compiler wrote, each as (function, line in the source, whose address it is, what is wrong), and how many functions wait. `source`: what it was made of."""
     code, told = Code(text), told_by(source)
-    every = every or "helm_takes(" in source
     offset, size = map(int, re.search(r"pion_aio_roams\"?:\s*\.(?:long|word)\s+(\d+).*\s+\.(?:long|word)\s+(\d+)", text).groups())
-    waits = those_that_wait(code, offset, size, told, every)
+    waits = those_that_wait(code, offset, size, told, "helm_takes(" in source)
     known = Known(waits, {(f, code.outs[0]) for f in ANSWERS}, set(), {(f, code.given[0], w, code.outs[0]) for f in SAME for w in (False, True)}, told.answers)
     walks, todo = {}, [(f, None, False) for f in code.funcs if code.asks(f, ANSWERS)]
     while todo:
@@ -759,24 +757,24 @@ def look_through(text, source, every):
     return [(f, code.source[line], whose, what) for f, given, _ in sorted(walks, key=str) if not given for (line, _, whose), what in sorted(walks[f, None, False].found.items())], sum(bool(w) for f, w in waits.items() if plain(f) not in ITS_OWN)
 
 
-def look_at(compiler, out, every):
+def look_at(compiler, out):
     """`look_through` what this compiler makes of the library."""
     source, asm = os.path.join(out, compiler + ".c"), os.path.join(out, compiler + ".s")
     with open(source, "w") as c: c.write(START + BROKEN)
     for more in (["-S", "-o", asm], ["-E", "-o", asm + ".c"]):
         r = subprocess.run([*COMPILERS[compiler], *FLAGS, "-I", HERE, *more, source], capture_output=True, text=True)
         if r.returncode: sys.exit(f"{compiler} does not compile it:\n{r.stderr[-2000:]}")
-    return look_through(*(open(name, encoding="utf-8", errors="replace").read() for name in (asm, asm + ".c")), every)
+    return look_through(*(open(name, encoding="utf-8", errors="replace").read() for name in (asm, asm + ".c")))
 
 
 def main(args):
-    names = [a for a in args if a != "-e"] or list(COMPILERS)
+    names = args or list(COMPILERS)
     missing = [n for n in names if n not in COMPILERS or not shutil.which(COMPILERS[n][0])]
     if missing: sys.exit(f"no such compiler here: {', '.join(missing)}")
     if bare := [n for n, why in (*KNOWN.items(), *STAY.items(), *STILL.items()) if len(why.split()) < 4]: sys.exit(f"without a reason: {', '.join(bare)}")
     broken, failed = {f for f in ITS_OWN if f.startswith("broken_")}, False
     with tempfile.TemporaryDirectory() as out, concurrent.futures.ProcessPoolExecutor(os.cpu_count()) as pool:
-        for n, job in [(n, pool.submit(look_at, n, out, "-e" in args)) for n in names]:
+        for n, job in [(n, pool.submit(look_at, n, out)) for n in names]:
             try: uses, many = job.result()
             except SystemExit as e: sys.exit(f"{n}: {e}")
             known = collections.Counter(plain(f) for f, _, whose, _ in uses if plain(f) in KNOWN and whose not in ERRNO)

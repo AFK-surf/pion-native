@@ -3307,23 +3307,24 @@ static void test_soft(int64_t io) {
   IS(j.got, 0);
   pion_rc_dec(c);
 }
-#ifndef _WIN32
 /* A thread without tasks has none to lose, so it never asks what became of them. With each message of a `Channel` between two threads it did so
- * twice, on its way through a dozen calls, and that took a third longer. */
+ * twice, on its way through a dozen calls, and that took a third longer. What it says to one through `io` does not even come to the gate. */
 static void passes_by(fjob *j) {
   int raw;
   int64_t v = 0, c = pair(j->io, j->a, &raw);
   char p[1];
   int32_t asked = pion_aio_test_lates();
   for (int64_t i = 1; i < 10; i++) {
+    int32_t calls = pion_aio_test_calls();
     IS(pion_aio_chan_send(j->io, j->in, i), 0);
     IS(pion_aio_chan_recv(j->io, j->in, &v), 0); IS(v, i);
+    IS(pion_aio_test_calls(), calls);
     IS(__wrap_pion_chan_send(j->in, i), 1);
     IS(__wrap_pion_chan_recv(j->in, &v), 1);
     IS(__wrap_pion_chan_try_send(j->in, i), 1);
     IS(__wrap_pion_chan_recv_timeout(j->in, 0, &v), 1);
     IS(pion_aio_send(j->io, c, "a", 1, -1), 0);
-    IS(write(raw, "b", 1), 1);
+    IS(put(raw, "b", 1), 1);
     IS(pion_aio_recv(j->io, c, p, 1, -1), 1);
   }
   IS(pion_aio_test_lates(), asked);
@@ -3337,7 +3338,6 @@ static void test_passes_by(int64_t io, int64_t l) {
   pion_aio_group_exit();
   pion_rc_dec(j.in);
 }
-#endif
 
 /* Many wait for the same: the one that waits longest gets it, whoever left before, and nobody has to go past the others. */
 #define CROWD 300

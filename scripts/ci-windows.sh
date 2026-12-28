@@ -549,6 +549,7 @@ fi
 # {{{ aio
 aio_msvc() { # what another compiler may do wrong: tasks that go from thread to thread, and where each one waits
   PION_AIO_ONLY="2 cores" "$DIR/aio-msvc.exe"
+  PION_AIO_ONLY=held "$DIR/aio-msvc.exe"
   PION_AIO_ONLY=tasks "$DIR/aio-msvc.exe"
 }
 if has aio; then

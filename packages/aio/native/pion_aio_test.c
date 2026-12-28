@@ -789,6 +789,7 @@ static void no_wait(int fd) {
   CHECK(!ioctlsocket((SOCKET)fd, FIONBIO, &on));
 }
 #define SHUT_WR SD_SEND
+#define SHUT_RDWR SD_BOTH
 #else
 static int count_fds(void) {
   pion_aio_test_rings_back();
@@ -3681,9 +3682,7 @@ static void test_backend(void) {
     RUN(test_gives_up(io, l));
 #ifdef FIBERS
     RUN(test_soft(io));
-#ifndef _WIN32
     if (mode == PION_AIO_THREADS) RUN(test_passes_by(io, l)); /* the others that have threads do the same */
-#endif
 #endif
   }
   RUN(test_names_and_datagrams(io));
@@ -3741,6 +3740,9 @@ static void test_system_opens(int mode) {
   no_wait(c);
   CHECK(!connect((SOCKET)c, (struct sockaddr *)&a, sizeof a) || would_block());
   hang_up(c);
+#ifdef FIBERS
+  pion_aio_test_watch_timer(); /* and one that the library keeps */
+#endif
 #endif
   IS(pion_aio_shutdown(io), 0);
 }
@@ -4126,12 +4128,7 @@ static void gives(int32_t asked, int32_t mode, const char *why) {
     IS(pion_aio_group_enter(io), 0);
     CHECK(pion_aio_task_start(io, (void *)(uintptr_t)where_run, &at, NULL, 0) > 0);
     pion_aio_group_exit();
-    /* `Fibers` by name runs them right here. Where `Auto` took that, whoever opens the group only waits (`strict`) on Linux and macOS. */
-#if (defined(__linux__) || defined(__APPLE__)) && defined(FIBERS)
-    IS(at == this_thread(), mode == PION_AIO_FIBERS && asked != PION_AIO_AUTO);
-#else
-    IS(at == this_thread(), mode == PION_AIO_FIBERS);
-#endif
+    IS(at == this_thread(), mode == PION_AIO_FIBERS && asked != PION_AIO_AUTO); /* `Fibers` by name runs them right here. Where `Auto` took that, whoever opens the group only waits (`strict`) */
   }
   IS(pion_aio_shutdown(io), 0);
 }
@@ -4190,7 +4187,7 @@ static void test_tasks_said(void) {
     IS(pion_aio_open(PION_AIO_FIBERS, 1), PION_AIO_E_UNSUPPORTED);
   }
   pion_aio_test_no_fibers(0);
-#if (defined(__linux__) || defined(__APPLE__)) && defined(FIBERS)
+#ifdef FIBERS
   if (!*lacks) { /* nobody could go on with what a task holds up: who asks for `Fibers` by name has them all the same */
     pion_aio_test_takes(-1);
     snprintf(why, sizeof why, "PION_AIO_TASKS=fibers, but a test has it so%s%s", and, no);
@@ -4311,7 +4308,7 @@ static void test_tasks_said_to_nobody(void) {
 #else
 #define test_tasks_said_to_nobody() ((void)0) /* it has no such signal */
 #endif
-#if (defined(__linux__) || defined(__APPLE__)) && defined(FIBERS)
+#ifdef FIBERS
 #include "pion_aio_held_test.h"
 #ifdef __linux__
 #include "pion_aio_known_test.h"
@@ -4343,6 +4340,13 @@ int main(int argc, char **argv) {
   pthread_t watcher;
   CHECK(!pthread_create(&watcher, NULL, watch_over, NULL));
 #ifdef _WIN32
+#if defined(FIBERS) && !defined(__SANITIZE_ADDRESS__)
+  if (argc > 1 && !strncmp(argv[1], TOLD_OF_IT, sizeof TOLD_OF_IT - 1)) {
+    g_mode = PION_AIO_FIBERS;
+    told_of_it(argv[1][sizeof TOLD_OF_IT - 1] == '1');
+    return 0; /* nobody told */
+  }
+#endif
   if (argc > 1 && !strcmp(argv[1], "last_port")) { /* needs the ports of the machine for itself: PION_SKIP_LAST_PORT leaves it out below */
     SECTION(PION_AIO_IOCP, "last port", ALWAYS(test_last_ports()));
     printf("last port ok\n");
@@ -4438,10 +4442,11 @@ int main(int argc, char **argv) {
 #ifdef FIBERS
   SECTION(PION_AIO_IOCP, "channels", test_chan_alone());
   SECTION(PION_AIO_IOCP, "fibers", ALWAYS(test_fibers()));
-  SECTION(PION_AIO_IOCP, "2 cores", RUN(test_cores_usable()); BY_AFD(ALWAYS(test_cores(2)))); /* all but these hear of a socket by itself, where the system can */
-  SECTION(PION_AIO_IOCP, "4 cores", ALWAYS(test_cores(4)));
+  SECTION(PION_AIO_IOCP, "2 cores", RUN(test_cores_usable()); BY_AFD(where_it_is(ALWAYS(test_cores(2))))); /* all but these hear of a socket by itself, where the system can */
+  SECTION(PION_AIO_IOCP, "4 cores", where_it_is(ALWAYS(test_cores(4))));
   SECTION(PION_AIO_FIBERS, "fibers", test_backend());
   SECTION(PION_AIO_FIBERS, "tasks", ALWAYS(test_tasks_all()));
+  SECTION(PION_AIO_FIBERS, "held", test_held());
 #endif
   SECTION(PION_AIO_IOCP, "iocp", test_backend());
   SECTION(PION_AIO_IOCP, "aborted", RUN(test_aborted_late()); RUN(test_port_for_all()));

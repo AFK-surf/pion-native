@@ -624,6 +624,9 @@ static int32_t port_wait(batch *b, task *t, int64_t until, int last, int *came) 
     ULONG n = 0;
     io->leader = b;
     mu_unlock(&io->lock);
+#ifdef PION_AIO_TESTING
+    if (atomic_load(&g_lost_port)) ms = 0; /* nobody waits at one that is lost */
+#endif
     DWORD err = GetQueuedCompletionStatusEx(io->port, got, 64, &n, ms, FALSE) ? 0 : GetLastError();
 #ifdef PION_AIO_TESTING
     if (atomic_load(&g_lost_port)) err = ERROR_INVALID_HANDLE;

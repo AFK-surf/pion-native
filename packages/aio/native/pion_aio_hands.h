@@ -120,6 +120,9 @@ static int hand_rest(hand *h) {
   return !over;
 }
 static void *hand_main(void *v) {
+#ifdef HELD
+  HELM_HERE();
+#endif
   hand *h = v;
   h->th = pthread_self(); /* not by who began it: another Io's end may join it before `pthread_create` is back there */
   do {
@@ -203,6 +206,9 @@ static int hand_take_ex(aside *a, const sched *whose, int64_t call, int needs_ri
     h->whose = whose;
     h->call = call;
     h->needs_ring = needs_ring;
+#ifdef _WIN32
+    if (IS_RELIEF(a)) runs_first(h->th->h, 1); /* until it has them (`helm_takes`) */
+#endif
     cv_one(&h->cond);
   }
   mu_unlock(&g_hands_mu);
@@ -231,6 +237,9 @@ static int hand_new(aside *a, const sched *whose, int64_t call, int needs_ring) 
   pthread_t th;
   int bad = pthread_attr_init(&how);
   if (!bad) {
+#ifdef _WIN32
+    how.first = IS_RELIEF(a);
+#endif
     bad = pthread_attr_setstacksize(&how, WORKER_STACK);
 #ifdef PION_AIO_TESTING
     if (!bad && atomic_exchange(&g_no_thread, 0)) bad = EAGAIN;

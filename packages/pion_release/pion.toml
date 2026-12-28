@@ -8,12 +8,12 @@ description = "Publish signed desktop update feeds to static storage"
 allow_deps = ["crypto_accel"]
 
 [dependencies]
-updater = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "54d106c302080b613f141baa24fc182a939bd25b", subdir = "packages/updater" }
-seep_s3 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "54d106c302080b613f141baa24fc182a939bd25b", subdir = "packages/seep_s3" }
-crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "54d106c302080b613f141baa24fc182a939bd25b", subdir = "packages/crypto" }
-base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "54d106c302080b613f141baa24fc182a939bd25b", subdir = "packages/base64" }
+updater = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0", subdir = "packages/updater" }
+seep_s3 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0", subdir = "packages/seep_s3" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0", subdir = "packages/crypto" }
+base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0", subdir = "packages/base64" }
 fetch = { std = true }
 fs = { std = true }
 json = { std = true }
-time = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "54d106c302080b613f141baa24fc182a939bd25b", subdir = "packages/time" }
+time = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0", subdir = "packages/time" }
 fs_ops = { path = "../fs_ops" }

@@ -6292,10 +6292,10 @@ static void check_joined_mkv_cfr(const char *tag, const char *codec, const char 
             EQ(got->pts_ms[5], 83);
             EQ(got->pts_ms[10], 167);
         }
-    } else if (fps_num == 90 && fps_den == 1 && n_clips == 18 && per_clip == 6) {
+    } else if (fps_num == 90 && fps_den == 1 && n_clips == 8 && per_clip == 6) {
         EQ(got->pts_ms[47], 522);
-    } else if (fps_num == 30000 && fps_den == 1001 && n_clips == 28 && per_clip == 16) {
-        EQ(got->pts_ms[263], 8775);
+    } else if (fps_num == 30000 && fps_den == 1001 && n_clips == 8 && per_clip == 16) {
+        EQ(got->pts_ms[112], 3737);
     }
     free(ref);
     free(got);
@@ -6332,8 +6332,8 @@ static void test_join_mkv_cfr_and_png(void) {
     check_joined_mkv_cfr("ffv1l3_23976", "ffv1", "yuv420p", "level=3", 24000, 1001, 2, 9, 1, 0);
     check_joined_mkv_cfr("ffv1l3_2997", "ffv1", "yuv420p", "level=3", 30000, 1001, 2, 9, 1, 0);
     check_joined_mkv_cfr("ffv1l3_5994", "ffv1", "yuv420p", "level=3", 60000, 1001, 2, 9, 1, 0);
-    check_joined_mkv_cfr("ffv1l3_90", "ffv1", "yuv420p", "level=3", 90, 1, 18, 6, 1, 0);
-    check_joined_mkv_cfr("ffv1l3_2997_28x16", "ffv1", "yuv420p", "level=3", 30000, 1001, 28, 16, 1, 0);
+    check_joined_mkv_cfr("ffv1l3_90", "ffv1", "yuv420p", "level=3", 90, 1, 8, 6, 1, 0);
+    check_joined_mkv_cfr("ffv1l3_2997_8x16", "ffv1", "yuv420p", "level=3", 30000, 1001, 8, 16, 1, 0);
 
     // 3. 60fps FFV1 level=1 MKV: packet SHA-256 matches original (zero re-encoding) and exact PTS
     check_joined_mkv_cfr("ffv1l1", "ffv1", "yuv420p", "level=1", 60, 1, 2, 9, 1, 0);

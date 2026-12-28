@@ -103,4 +103,5 @@ at most 256 downloads at a time.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.2.11 | Pinned `seep` 0.5.4 and the previous `pion-packages` revision | Requires `seep` >= 0.5.5 and aligns `pion-packages` pins to `fb7a8d73` | Update dependencies together |
 | 0.2.10 | The file host used `dstate_sync` 0.3 and the previous `seep_fs` pin | The file host requires `dstate_sync` 0.4.0 and `seep_fs` 0.1.1 | Update the dependencies together |

@@ -1,1 +1,0 @@
-| On Windows `UdpPoller::new` failed now and then with `Os(10048)`, when the machine had given out some 16,000 TCP ports within two minutes | It opens its two sockets once more, which get other ports | Nothing |

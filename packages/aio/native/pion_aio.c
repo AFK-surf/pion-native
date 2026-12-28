@@ -1526,6 +1526,7 @@ struct op {
 #ifdef _WIN32
   OVERLAPPED ov;
   int32_t flying; /* the kernel has it: only its packet ends it */
+  int32_t again;  /* a connect: it has its second socket, see `is_port_refused` */
 #endif
 };
 typedef struct {
@@ -1837,7 +1838,7 @@ static _Atomic int32_t g_threads_left = -1; /* for tasks; -1: no limit */
 #define NO_THREAD EAGAIN
 #endif
 #ifdef _WIN32
-static _Atomic int32_t g_lost_port, g_abort_next;
+static _Atomic int32_t g_lost_port, g_abort_next, g_ports_refused;
 #endif
 #endif
 #ifdef _WIN32
@@ -4475,6 +4476,9 @@ static int64_t submit(batch *b, int32_t kind, int64_t target, int64_t buf, int32
   o->kind = kind;
   o->all = all;
   o->resting = o->single = 0;
+#ifdef _WIN32
+  o->again = 0;
+#endif
   o->pause = 1;
   o->state = QUEUED;
   o->buf = bi;
@@ -4779,6 +4783,13 @@ void pion_aio_test_on_ready(void (*f)(void)) { atomic_store(&g_on_ready, f); }
 void pion_aio_test_abort_next(void) {
 #ifdef _WIN32
   atomic_store(&g_abort_next, 1);
+#endif
+}
+int32_t pion_aio_test_ports_refused(void) {
+#ifdef _WIN32
+  return atomic_load(&g_ports_refused);
+#else
+  return 0;
 #endif
 }
 void pion_aio_test_lose_port(int32_t lost) {

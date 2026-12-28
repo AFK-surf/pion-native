@@ -49,6 +49,7 @@ extern int32_t pion_udp_test_wake_faults_met(void);
 extern void pion_udp_test_cut_channel(int64_t poller);
 #if defined(_WIN32)
 extern int32_t pion_udp_test_last_ports(void);
+extern int32_t pion_udp_test_ports_refused(void);
 #endif
 #endif
 
@@ -2181,11 +2182,67 @@ static void bind_multicast_once(void) {
 
 static void poller_once(void) { CHECK(pion_udp_poller_close(open_poller()) == 0, "close poller"); }
 
+// A connection from this port to the listener that has just ended: Windows keeps it for two minutes. Returns 0
+// when somebody has the port.
+static int just_ended(int port, SOCKET listener) {
+    struct sockaddr_in from;
+    struct sockaddr_in to;
+    int len = (int)sizeof(to);
+    char c;
+    memset(&from, 0, sizeof(from));
+    from.sin_family = AF_INET;
+    from.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    from.sin_port = htons((uint16_t)port);
+    CHECK(getsockname(listener, (struct sockaddr *)&to, &len) == 0, "getsockname");
+    SOCKET near_end = socket(AF_INET, SOCK_STREAM, 0);
+    int is_there = bind(near_end, (struct sockaddr *)&from, sizeof(from)) == 0;
+    if (is_there && connect(near_end, (struct sockaddr *)&to, len) == 0) {
+        SOCKET far_end = accept(listener, NULL, NULL);
+        CHECK(shutdown(near_end, SD_SEND) == 0 && recv(far_end, &c, 1, 0) == 0 && shutdown(far_end, SD_SEND) == 0 &&
+                  recv(near_end, &c, 1, 0) == 0,
+              "end: %d", WSAGetLastError());
+        closesocket(far_end);
+    } else if (is_there) { // that very one is there from before
+        CHECK(WSAGetLastError() == WSAEADDRINUSE, "connect from %d: %d", port, WSAGetLastError());
+    }
+    closesocket(near_end);
+    return is_there;
+}
+
+// Now no socket has 65534 but such a connection, and another one has the first port, both to 65533. Windows gives
+// that first one to the connect that comes to 65534, and refuses it when it goes to 65533, too. The poller whose
+// listener has 65533 meets that, and must not show it.
+static void poller_past_ended_port(void) {
+    struct sockaddr_in in;
+    memset(&in, 0, sizeof(in));
+    in.sin_family = AF_INET;
+    in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    in.sin_port = htons(65533);
+    SOCKET listener = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(bind(listener, (struct sockaddr *)&in, sizeof(in)) == 0 && listen(listener, 8) == 0, "65533: %d", WSAGetLastError());
+    int first = 49152;
+    while (!just_ended(first, listener)) {
+        first++;
+    }
+    CHECK(just_ended(65534, listener), "bind 65534: %d", WSAGetLastError());
+    closesocket(listener);
+    int32_t met = pion_udp_test_ports_refused();
+    int looked = 0;
+    while (pion_udp_test_ports_refused() == met) { // (another program may take one of these ports before us)
+        do {
+            CHECK(looked++ < 100000, "never refused: does Windows keep these ports back?");
+        } while (next_port(SOCK_STREAM) != 65532);
+        poller_once();
+    }
+    printf("note last_port poller: refused after %d ports\n", looked);
+}
+
 static void test_poller_last_port(void) {
     poller_once(); // starts Winsock
     past_last_port("bind", SOCK_DGRAM, 1, bind_once);
     past_last_port("bind_multicast", SOCK_DGRAM, 1, bind_multicast_once);
     past_last_port("poller", SOCK_STREAM, 2, poller_once);
+    poller_past_ended_port();
 }
 #endif
 

@@ -449,11 +449,19 @@ static int32_t os_status(int e) { return is_would_block(e) ? PION_TCP_E_WOULD_BL
 // taken as the counter comes to it, the call fails with WSAENOBUFS, however many ports are free. That
 // call has moved the counter back to the first port, so the same call made once more gets one. When
 // ports or memory did run out, it fails again, and that error stands.
+//
+// When no socket has 65534 but a connection that ended less than two minutes ago (TIME_WAIT), Windows begins
+// anew by itself. It then gives the first port even if another such connection has that one, which it never does
+// elsewhere. If that one went to the same address, `connect` fails with WSAEADDRINUSE, however often it is tried:
+// the socket keeps its port. A new socket gets the next port that is good, see `is_port_refused`.
 #if defined(_WIN32)
 #if defined(PION_TCP_TESTING)
 static volatile int32_t g_test_last_ports = 0;
 int32_t pion_tcpio_test_last_ports(void);
 int32_t pion_tcpio_test_last_ports(void) { return __atomic_load_n(&g_test_last_ports, __ATOMIC_SEQ_CST); }
+static volatile int32_t g_test_ports_refused = 0;
+int32_t pion_tcpio_test_ports_refused(void);
+int32_t pion_tcpio_test_ports_refused(void) { return __atomic_load_n(&g_test_ports_refused, __ATOMIC_SEQ_CST); }
 #endif
 
 static int is_past_last_port(void) {
@@ -488,6 +496,22 @@ static int connect_unbound(pion_tcpio_fd_t fd, const struct sockaddr *addr, sock
     }
 #endif
     return rc;
+}
+
+// Whether this error means that a new socket connects, since only the port that Windows had chosen was wrong.
+static int is_port_refused(int e) {
+#if defined(_WIN32)
+    if (e != WSAEADDRINUSE) {
+        return 0;
+    }
+#if defined(PION_TCP_TESTING)
+    (void)__atomic_fetch_add(&g_test_ports_refused, 1, __ATOMIC_SEQ_CST);
+#endif
+    return 1;
+#else
+    (void)e;
+    return 0;
+#endif
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -992,19 +1016,13 @@ static int wake_configure(SOCKET fd) {
     }
     return SetHandleInformation((HANDLE)fd, HANDLE_FLAG_INHERIT, 0) ? 0 : (int)GetLastError();
 }
-#endif
 
-// Opens the non-blocking, non-inherited wake channel. Returns 0 or a negative status.
-static int32_t wake_open(pion_tcpio_fd_t *rx, pion_tcpio_fd_t *tx) {
-    int32_t started = net_init();
-    if (started != 0) {
-        return started;
-    }
-#if defined(_WIN32)
+// Two connected sockets. Returns 0 or an OS error.
+static int wake_pair(SOCKET *rx, SOCKET *tx) {
     const DWORD flags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT;
     SOCKET listener = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, flags);
     if (listener == INVALID_SOCKET) {
-        return os_error(last_error());
+        return last_error();
     }
     SOCKET in = INVALID_SOCKET;
     SOCKET out = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0, flags);
@@ -1018,11 +1036,26 @@ static int32_t wake_open(pion_tcpio_fd_t *rx, pion_tcpio_fd_t *tx) {
     }
     if (e != 0) {
         wake_close(in, out);
-        return os_error(e);
+        return e;
     }
     *rx = in;
     *tx = out;
     return 0;
+}
+#endif
+
+// Opens the non-blocking, non-inherited wake channel. Returns 0 or a negative status.
+static int32_t wake_open(pion_tcpio_fd_t *rx, pion_tcpio_fd_t *tx) {
+    int32_t started = net_init();
+    if (started != 0) {
+        return started;
+    }
+#if defined(_WIN32)
+    int e = wake_pair(rx, tx);
+    if (is_port_refused(e)) {
+        e = wake_pair(rx, tx);
+    }
+    return e == 0 ? 0 : os_error(e);
 #else
     int fds[2];
 #if defined(PION_TCP_LINUX)
@@ -2187,6 +2220,7 @@ static int32_t connect_any(pion_tcpio_job_t *j, const pion_tcpio_addr_t *addrs, 
     pion_tcpio_fd_t fds[PION_TCP_MAX_ADDRS];  // attempts under way
     int32_t to[PION_TCP_MAX_ADDRS];         // and their addresses
     uint8_t decided[PION_TCP_MAX_ADDRS];
+    uint8_t again[PION_TCP_MAX_ADDRS] = {0}; // which address has its second attempt: see `is_port_refused`
     int32_t n = 0;
     int32_t next = 0;
     int64_t next_at = 0;                    // when to start `next`, attempts under way or not
@@ -2231,6 +2265,15 @@ static int32_t connect_any(pion_tcpio_job_t *j, const pion_tcpio_addr_t *addrs, 
                 continue;
             }
             close_fd(fds[i]);
+            if (is_port_refused(e) && !again[to[i]]) {
+                again[to[i]] = 1;
+                e = start_connect(peer, &fds[left]);
+                if (e == 0) {
+                    to[left++] = to[i];
+                    begun = 1;
+                    continue;
+                }
+            }
             status = os_error(e);
             next_at = 0;
         }
@@ -2241,6 +2284,10 @@ static int32_t connect_any(pion_tcpio_job_t *j, const pion_tcpio_addr_t *addrs, 
         }
         if (due) {
             e = start_connect(&addrs[next], &fds[n]);
+            if (is_port_refused(e)) {
+                again[next] = 1;
+                e = start_connect(&addrs[next], &fds[n]);
+            }
             if (e != 0) {
                 status = os_error(e);
             } else {

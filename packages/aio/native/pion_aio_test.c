@@ -864,6 +864,7 @@ static int raw_with(int port, int room) {
   int rc = connect(fd, (struct sockaddr *)&a, sizeof a);
 #ifdef _WIN32
   if (rc && WSAGetLastError() == WSAENOBUFS) rc = connect(fd, (struct sockaddr *)&a, sizeof a); /* see `bind_port` */
+  if (rc && WSAGetLastError() == WSAEADDRINUSE) { closesocket((SOCKET)fd); return raw_with(port, room); } /* see `is_port_refused` */
 #endif
   if (rc) perror("connect");
   CHECK(fd >= 0 && !rc);
@@ -3952,6 +3953,69 @@ static void test_last_port(void) {
   closesocket(held);
   IS(pion_aio_shutdown(io), 0);
 }
+/* A connection from this port to the listener that has just ended: Windows keeps it for two minutes. 0: somebody has the port. */
+static int just_ended(int port, SOCKET l) {
+  struct sockaddr_in to, from = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  int len = sizeof to;
+  char c;
+  SOCKET a = socket(AF_INET, SOCK_STREAM, 0);
+  IS(getsockname(l, (struct sockaddr *)&to, &len), 0);
+  int is_there = !bind(a, (struct sockaddr *)&from, sizeof from);
+  if (is_there && !connect(a, (struct sockaddr *)&to, len)) {
+    SOCKET b = accept(l, NULL, NULL);
+    CHECK(!shutdown(a, SD_SEND) && !recv(b, &c, 1, 0) && !shutdown(b, SD_SEND) && !recv(a, &c, 1, 0));
+    closesocket(b);
+  } else if (is_there) IS(WSAGetLastError(), WSAEADDRINUSE); /* that very one is there from before */
+  closesocket(a);
+  return is_there;
+}
+/* No socket has 65534, but such a connection, and another one the first port. Windows gives that one to the connect that comes to
+ * 65534, and refuses it then: no way to connect may show that. */
+static int64_t connect_by(int64_t io, int32_t port) { return pion_aio_connect(io, "127.0.0.1", 9, port, 5000); }
+static int64_t connect_by_batch(int64_t io, int32_t port) {
+  int64_t b = pion_aio_batch_open(io, 1, 64);
+  CHECK(pion_aio_batch_connect(b, "127.0.0.1", 9, port, 0) > 0);
+  int64_t h = one(b).made;
+  pion_aio_batch_close(b);
+  return h;
+}
+#ifdef FIBERS
+static void connects(fjob *j) { j->got = connect_by(j->io, (int32_t)j->a); }
+static int64_t connect_in_task(int64_t io, int32_t port) {
+  fjob j = {.f = connects, .io = io, .a = port};
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&j);
+  pion_aio_group_exit();
+  return j.got;
+}
+#endif
+static void test_first_port(int64_t (*connect_it)(int64_t, int32_t)) {
+  struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  int len = sizeof a, first = 49152, before = pion_aio_test_ports_refused();
+  SOCKET l = socket(AF_INET, SOCK_STREAM, 0);
+  CHECK(!bind(l, (struct sockaddr *)&a, len) && !listen(l, 16) && !getsockname(l, (struct sockaddr *)&a, &len));
+  int64_t io = io_open(4);
+  while (!just_ended(first, l)) first++;
+  CHECK(just_ended(65534, l));
+  for (int i = 0; pion_aio_test_ports_refused() == before;) { /* another program may take that port before us */
+    do CHECK(i++ < 100000); while (next_port() != 65533);
+    int64_t h = connect_it(io, ntohs(a.sin_port));
+    CHECK(h > 0);
+    closesocket(accept(l, NULL, NULL));
+    pion_aio_close(io, h);
+  }
+  closesocket(l);
+  IS(pion_aio_shutdown(io), 0);
+}
+static void test_last_ports(void) {
+  RUN(test_last_port());
+  RUN(test_first_port(connect_by));
+  RUN(test_first_port(connect_by_batch));
+#ifdef FIBERS
+  g_mode = PION_AIO_FIBERS;
+  RUN(test_first_port(connect_in_task));
+#endif
+}
 #endif
 
 /* Skipping slots must drop freed slots below `to` while keeping those at or above `to`, even once `g_used == SLOTS`. */
@@ -4274,7 +4338,7 @@ int main(int argc, char **argv) {
   CHECK(!pthread_create(&watcher, NULL, watch_over, NULL));
 #ifdef _WIN32
   if (argc > 1 && !strcmp(argv[1], "last_port")) { /* needs the ports of the machine for itself: PION_SKIP_LAST_PORT leaves it out below */
-    SECTION(PION_AIO_IOCP, "last port", RUN(test_last_port()));
+    SECTION(PION_AIO_IOCP, "last port", ALWAYS(test_last_ports()));
     printf("last port ok\n");
     return 0;
   }
@@ -4376,7 +4440,7 @@ int main(int argc, char **argv) {
   SECTION(PION_AIO_IOCP, "iocp", test_backend());
   SECTION(PION_AIO_IOCP, "aborted", RUN(test_aborted_late()); RUN(test_port_for_all()));
   SECTION(PION_AIO_IOCP, "lost port", RUN(test_lost_port()));
-  if (!getenv("PION_SKIP_LAST_PORT")) SECTION(PION_AIO_IOCP, "last port", RUN(test_last_port()));
+  if (!getenv("PION_SKIP_LAST_PORT")) SECTION(PION_AIO_IOCP, "last port", ALWAYS(test_last_ports()));
 #else
   g_name = "kqueue";
   IS(linux_error(11), 35); /* EDEADLK, which Linux numbers like EAGAIN here */

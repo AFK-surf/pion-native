@@ -1,0 +1,28 @@
+FFmpeg-Version: 8.1.4
+Modified-Files: libavformat/movenc.c
+Modified-Date: 2026-12-28
+License: LGPL-2.1-or-later
+Reason: Round the end of a newly encoded AAC track once, as for the
+  track header. The difference of two rounded lengths
+  can lose the last fraction of a millisecond or leave no sound at all.
+
+--- a/libavformat/movenc.c
++++ b/libavformat/movenc.c
+@@ -4187,7 +4187,16 @@
+         /* Note, this delay is calculated from the pts of the first sample,
+          * ensuring that we don't reduce the duration for cases with
+          * dts<0 pts=0. */
+-        duration += delay;
++        /* AAC priming precedes zero. Rounding the priming and the
++         * complete run separately can lose a movie tick, even the
++         * only tick. Use the same end as the track header. */
++        if (delay < 0 && track->par->codec_id == AV_CODEC_ID_AAC &&
++            track->par->initial_padding > 0)
++            duration = av_rescale_rnd(calc_pts_duration(mov, track),
++                                      mov->movie_timescale, track->timescale,
++                                      AV_ROUND_UP);
++        else
++            duration += delay;
+     }
+
+     /* For fragmented files, we don't know the full length yet. Setting

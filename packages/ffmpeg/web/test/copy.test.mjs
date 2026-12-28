@@ -390,6 +390,23 @@ test('a cut within the first AAC frame keeps its sound when the pictures are cop
   }
 });
 
+test('AAC priming does not round the end of a short MP4 edit down to zero', async () => {
+  // At 48 kHz, 1024 samples of encoder delay and 1024 + 5 samples both
+  // round up to 22 ms. The difference must be taken before rounding.
+  const name = 'very-short.mp4';
+  await ffmpeg('-i', at('closed264-silent.mp4'), '-f', 'lavfi', '-i', 'sine=f=500:r=48000:d=1.92',
+    '-c:v', 'copy', '-c:a', 'aac', at(name));
+  for (const length of [100, 133_333, 166_666, 333_333]) {
+    const out = await exported(name, edit([[0, length]], { volume: 0.8 }), {}, NO_NEW_ONES);
+    assert.equal(out.soundBy, 'ffmpeg');
+    const { audio } = await streams(out.path);
+    assert.equal(audio.time_base, '1/48000');
+    assert.ok(audio.duration_ts >= Math.round(length * 48000 / 1e6), JSON.stringify(audio));
+    const { stdout } = await ffmpeg('-i', out.path, '-map', '0:a:0', '-ac', '1', '-f', 's16le', '-');
+    assert.ok(stdout.length >= 2 * Math.round(length * 48000 / 1e6));
+  }
+});
+
 test('a few milliseconds inside an AAC packet give sound even with a leading edit', async () => {
   await ffmpeg('-f', 'lavfi', '-i', 'sine=f=500:r=48000:d=2.2', '-c:a', 'aac', at('early.m4a'));
   await ffmpeg('-i', at('closed264-silent.mp4'), '-itsoffset', '-0.1', '-i', at('early.m4a'), '-c', 'copy', at('early.mp4'));

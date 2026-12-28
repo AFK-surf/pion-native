@@ -6979,7 +6979,10 @@ static int look(reader_t *r, const AVStream *base, const AVStream *st, int64_t l
         int64_t ts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts, dts = pkt->dts != AV_NOPTS_VALUE ? pkt->dts : ts;
         int64_t now = dts == AV_NOPTS_VALUE ? PION_FFMPEG_UNKNOWN : near_us(dts, of->time_base);
         if (hidden && of == st) { // that keyframe is the right one only if a picture is shown behind it by then
-            begun = (pkt->flags & AV_PKT_FLAG_DISCARD) == 0 && ts != AV_NOPTS_VALUE && near_us(ts, of->time_base) <= limit;
+            // An earlier B picture may need the previous group. Keep looking for
+            // a picture this group can show before giving up on the hidden key.
+            begun = (pkt->flags & AV_PKT_FLAG_DISCARD) == 0 && ts != AV_NOPTS_VALUE && ts >= s->key_ts &&
+                    near_us(ts, of->time_base) <= limit;
             if (!begun && now > limit) {
                 av_packet_unref(pkt);
                 return 0;

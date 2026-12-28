@@ -2890,6 +2890,7 @@ typedef struct reader {
     int vt_dirty; // at least one video packet has been sent since the decoder was opened/reopened
     int64_t seek_key_pts; // pts of that keyframe when open-GOP; leading packets with pts < seek_key_pts are dropped
     int video_draining; // 1 while draining `video.ctx` before flushing for `edit_pkt`
+    int mov_rewind; // 0: usual seek, -1: note the first packet, >0: its stream index plus one
     int video_multi_edit; // 1 = MOV/MP4 video track has >=2 non-empty `elst` entries, 0 = single-piece, -1 = unknown
     int64_t video_pkt_dts; // dts of the last video packet sent to `video.ctx`; AV_NOPTS_VALUE = none
     int64_t video_pkt_pos; // byte pos of the last video packet sent to `video.ctx`; -1 = none
@@ -3152,6 +3153,9 @@ static int read_next(reader_t *r, AVPacket *pkt) {
     COUNT_READ();
     int rc = av_read_frame(r->fmt, pkt);
     if (rc >= 0) {
+        if (r->mov_rewind < 0 && r->went == WENT_NOWHERE) {
+            r->mov_rewind = pkt->stream_index + 1;
+        }
         learn_ahead(r, pkt);
     }
     return rc;
@@ -4407,6 +4411,7 @@ static int32_t reader_setup(reader_t *r, const int64_t *cfg) {
     r->seek_dropped = 0;
     r->seek_key_pts = AV_NOPTS_VALUE;
     r->video_draining = 0;
+    r->mov_rewind = 0;
     r->video_multi_edit = -1;
     reset_video_edit_jump(r);
     if (r->has_last_skipped) {
@@ -4437,6 +4442,24 @@ static int32_t reader_setup(reader_t *r, const int64_t *cfg) {
     return 0;
 }
 
+#if !defined(__EMSCRIPTEN__)
+static AVStream *first_in_time(reader_t *r, AVStream *base);
+
+// MOV sends the pictures to the time of the first sound packet. At a later edit the
+// hidden packets needed to decode it may date even earlier, so this can skip an edit.
+static int skips_first_edit(reader_t *r, AVStream *video) {
+    if (r->n_audio == 0 || r->video_multi_edit == 0 || !is_container(r, "mov") || has_order(r, video)) {
+        return 0;
+    }
+    AVStream *lead = first_in_time(r, video);
+    if (lead == video) {
+        return 0;
+    }
+    int64_t at = av_rescale_q(avformat_index_get_entry(lead, 0)->timestamp, lead->time_base, video->time_base);
+    return av_index_search_timestamp(video, at, AVSEEK_FLAG_BACKWARD) > 0;
+}
+#endif
+
 // Opens the decoders of the streams that `cfg` chooses from `r->fmt`.
 static int32_t reader_choose(reader_t *r, const int64_t *cfg) {
     int want_video = cfg[PION_FFMPEG_RCFG_VIDEO] != 0;
@@ -4462,7 +4485,9 @@ static int32_t reader_choose(reader_t *r, const int64_t *cfg) {
     }
 #if !defined(__EMSCRIPTEN__)
     if (r->video.index >= 0) {
-        r->video_multi_edit = mov_has_multi_edit(r, r->fmt->streams[r->video.index]);
+        AVStream *video = r->fmt->streams[r->video.index];
+        r->video_multi_edit = mov_has_multi_edit(r, video);
+        r->mov_rewind = skips_first_edit(r, video) ? -1 : 0;
     }
 #endif
     return 0;
@@ -6299,6 +6324,14 @@ static int32_t lost_in(reader_t *r, int rc) {
 static int first_packet(const reader_t *r, first_sound_t *d, const AVPacket *pkt) {
     if (!d->met && r->went != WENT_ELSEWHERE) {
         d->met = 1;
+        if (r->mov_rewind && r->went == WENT_NOWHERE) {
+            // MOV reports this delay only on a seek by the individual tracks.
+            size_t n = 0;
+            const uint8_t *skip = av_packet_get_side_data(pkt, AV_PKT_DATA_SKIP_SAMPLES, &n);
+            if (skip != NULL && n >= 10 && AV_RL32(skip) > 0 && AV_RL32(skip) <= INT_MAX) {
+                d->delay = (int)AV_RL32(skip);
+            }
+        }
         d->pos = pkt->pos;
         d->pts = pkt->pts;
         return 1;
@@ -6697,7 +6730,7 @@ static void before_seek(reader_t *r) {
     for (int n = 0; r->went == WENT_NOWHERE && n < 1000; n++) {
         int unmet = r->fmt->pb != NULL && !is_container(r, "mov") && !is_mistimed(r);
         for (int i = 0; i < r->n_audio; i++) {
-            unmet |= r->audio[i].index >= 0 && r->audio[i].first.delay > 0 && !r->audio[i].first.met;
+            unmet |= r->audio[i].index >= 0 && (r->audio[i].first.delay > 0 || r->mov_rewind) && !r->audio[i].first.met;
         }
         if (!unmet && r->inspecting != NULL) {
             unmet = inspect_needs_first(r->inspecting, UINT64_MAX);
@@ -6813,6 +6846,27 @@ static int matroska_before(reader_t *r, AVStream *lead) {
     return best_s < 0 ? -1 : avformat_seek_file(r->fmt, best_s, INT64_MIN, best_ts, best_ts, AVSEEK_FLAG_ANY);
 }
 
+#if !defined(__EMSCRIPTEN__)
+// The ordinary seek set the sound clocks. Reset the picture clock too, then go
+// to the first packet in demux order. MOV can move all packet cursors together
+// there without searching each track for a possibly ambiguous timestamp.
+static int rewind_edits(reader_t *r, int video) {
+    void *opts = r->fmt->priv_data;
+    int64_t saved;
+    if (opts == NULL || av_opt_get_int(opts, "seek_streams_individually", 0, &saved) < 0 ||
+        av_opt_set_int(opts, "seek_streams_individually", 0, 0) < 0) {
+        return 0;
+    }
+    int first = r->mov_rewind - 1;
+    int rc = avformat_seek_file(r->fmt, video, INT64_MIN, INT64_MIN / 2, INT64_MIN / 2, 0);
+    if (rc >= 0 && first != video) {
+        rc = avformat_seek_file(r->fmt, first, INT64_MIN, INT64_MIN / 2, INT64_MIN / 2, 0);
+    }
+    av_opt_set_int(opts, "seek_streams_individually", saved, 0);
+    return rc;
+}
+#endif
+
 // Goes back to where the reader was when it was opened, so that all comes again that came then: sound may begin long before
 // the pictures, by which most demuxers go. `base` is the stream that FFmpeg goes by. <0 = no way there is known, or nothing
 // is lost by the usual one, as no sound is read. In ASF no other way is right even then: behind a jump to a byte its demuxer
@@ -6831,6 +6885,11 @@ static int to_beginning(reader_t *r, AVStream *base) {
         rc = matroska ? matroska_before(r, lead) : -1;
         if (rc < 0 && avformat_index_get_entry(lead, 0) != NULL) {
             rc = avformat_seek_file(r->fmt, lead->index, INT64_MIN, INT64_MIN / 2, INT64_MIN / 2, 0);
+#if !defined(__EMSCRIPTEN__)
+            if (rc >= 0 && r->mov_rewind > 0 && base->index == r->video.index && lead != base) {
+                rc = rewind_edits(r, base->index);
+            }
+#endif
         }
     } else if (asf) { // its 0 is the first byte behind the header, whatever the stream
         rc = avformat_seek_file(r->fmt, base->index, INT64_MIN, 0, 0, 0);

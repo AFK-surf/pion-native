@@ -15,6 +15,7 @@
 #include <libavfilter/buffersink.h>
 #include <libavformat/avformat.h>
 #include <libavutil/avstring.h>
+#include <libavutil/base64.h>
 #include <libavutil/crc.h>
 #include <libavutil/display.h>
 #include <libavutil/imgutils.h>
@@ -10728,6 +10729,83 @@ static void check_every(const char *film, int most) {
     EQ(pion_ffmpeg_reader_close(r), 0);
 }
 
+// A film made with FFmpeg 7.1.6 and MP4Box 26.07. The four pictures from 200 to 320 ms come before an edit
+// whose hidden keyframe dates from -40 ms. Going to the first sound packet can start the video at that edit.
+// ffmpeg -f lavfi -i 'nullsrc=s=16x16:r=25:d=1.28,geq=lum=24+6*N:cb=128:cr=128' -f lavfi -i anullsrc=r=48000:cl=mono:d=0.22
+//   -c:v mpeg4 -g 16 -bf 0 -q:v 2 -sc_threshold 1000000000 -threads 1 -c:a aac -b:a 16k -video_track_timescale 1000 plain.mp4
+// MP4Box -edits 1=re0-200/1000e200/1000-160/1000,0e360/1000-120/1000,1040/1000 -out edits.mp4 plain.mp4
+static void test_rewind_edits(void) {
+    static const char film[] =
+        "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"
+        "swAQBwAAAbYQYFGCXbfvAAABtlDwIhjBOtv3AAABtlFgIhjBRtv3AAABtlHwIhjBUtv3AAABtlJgIhjBXtv3AAABtlLwIhjBatv3AAABtlNgIhjB"
+        "dtv3AAABtlPwIhjCC2/fAAABtlRgIhjCO2/fAAABtlTwIhjCa2/fAAABtlVgIhjCm2/fAAABtlXwIhjCy2/f3gIATGF2YzYxLjE5LjEwMQACMEAO"
+        "ARggBwEYIAcBGCAHARggBwEYIAcBGCAHARggBwEYIAcBGCAHARggBwEYIAcAAAG2VmAiGML7b98AAAG2VvAiGMStv38AAAG2V2AiGMVtv38AAAG2"
+        "V/AiGMi2/QAAAbMAEAcAAAG2GGBRl237AAABtljwIhjlt+8AAAG2WWAiGNRt+wAAAbZZ8CIYzTb9AAABtlpgIhjGDb9/AAABtlrwIhjGzb9/AAAB"
+        "tltgIhjHjb9/AAABtlvwIhjDE2/fAAABtlxgIhjDQ2/fAAABtmg4EQxhubfvAAABtlDgIhjDo2/fAAABtlFwIhjD02/fAAABtlHgIhjBgNv3AAAB"
+        "tlJwIhjBjNv3AAABtlLgIhjBmNv3AAABtlNwIhjBpNv3AAAAOmZyZWVJc29NZWRpYSBGaWxlIFByb2R1Y2VkIHdpdGggR1BBQyAyNi4wNy1yZXZy"
+        "ZWxlYXNlAA==";
+    uint8_t file[sizeof(film)], first[16 * 16 * 4];
+    int len = av_base64_decode(file, film, sizeof(file));
+    EQ(len, 2191);
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 1, 0, 0, 0, 0, 1};
+    int64_t h = pion_ffmpeg_reader_open_bytes(file, len, cfg);
+    CHECK(h > 0);
+    const int64_t times[] = {-1, 100000, 199999, 0};
+    for (int i = 0; i < 4; i++) {
+        int64_t at_us = times[i];
+        if (i == 1) { // also seek on a reader that has not returned a packet
+            EQ(pion_ffmpeg_reader_close(h), 0);
+            h = pion_ffmpeg_reader_open_bytes(file, len, cfg);
+            CHECK(h > 0);
+        }
+        if (at_us >= 0) {
+            EQ(pion_ffmpeg_reader_seek(h, at_us), 0);
+        }
+        int audio = 0, video = 0;
+        while (!audio || !video) {
+            uint8_t *data = NULL;
+            int64_t info[16];
+            int64_t n = pion_ffmpeg_reader_next(h, &data, info);
+            CHECK(n > 0);
+            if (info[0] == PION_FFMPEG_KIND_AUDIO && !audio) {
+                int64_t want = FFMAX(at_us, 0);
+                CHECK(info[1] <= want && want < info[1] + info[2]);
+                audio = 1;
+            } else if (info[0] == PION_FFMPEG_KIND_VIDEO && !video) {
+                EQ(info[1], 200000);
+                EQ(n, (int64_t)sizeof(first));
+                if (i == 0) {
+                    memcpy(first, data, sizeof(first));
+                } else {
+                    EQ(memcmp(first, data, sizeof(first)), 0);
+                }
+                video = 1;
+            }
+            pion_ffmpeg_free(data);
+        }
+    }
+    EQ(pion_ffmpeg_reader_close(h), 0);
+}
+
 // A seek in an MP4 takes no more pictures than from the last keyframe on, wherever it goes: just before a keyframe that pictures
 // shown before it refer to, and just behind one in a film that was trimmed without encoding it anew. For both FFmpeg guesses
 // wrong when the keyframe is shown, since an index only says when it is decoded.
@@ -12190,6 +12268,7 @@ static const test_t TESTS[] = {
 #if !WITH_TSAN
     {test_next_keyframe, "next keyframe", ONE_THREAD},
     {test_next_first, "next keyframe first", ONE_THREAD},
+    {test_rewind_edits, "rewind edits", ONE_THREAD},
     {test_seek_nearest, "seek nearest", ONE_THREAD},
 #endif
     {test_edit_list_flush, "edit list flush", 0},

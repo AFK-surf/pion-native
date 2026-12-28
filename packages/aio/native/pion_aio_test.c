@@ -69,7 +69,9 @@
  * - `if (!TSAN)`: a single thread does all of it, so there is nothing for ThreadSanitizer to compare, and each switch between two tasks
  *   takes twenty times as long there;
  * - `if (!g_again)`: tasks do it among themselves, however their thread asks the kernel, and here that is an epoll set where there is
- *   io_uring too. On macOS AddressSanitizer only has what is made for that system: Linux runs the rest of the same C with it. */
+ *   io_uring too. On macOS AddressSanitizer only has what is made for that system: Linux runs the rest of the same C with it;
+ * - `if (!LINUX_HAS_IT)`: it is the same C on every system, and says who goes on, when and how often. Neither sanitizer finds anything
+ *   there on a Mac that it did not find on Linux. */
 #ifdef __SANITIZE_THREAD__
 #define TSAN 1
 #else
@@ -82,11 +84,12 @@ static int g_again;
 #else
 #define g_again 0
 #endif
-#if defined(__APPLE__) && TIMES(0, 1)
-#define LINUX_HAS_IT 1 /* the very same C with the same sanitizer */
+#ifdef __APPLE__
+#define ON_MAC 1
 #else
-#define LINUX_HAS_IT 0
+#define ON_MAC 0
 #endif
+#define LINUX_HAS_IT (ON_MAC && TIMES(0, 1)) /* the very same C with the same sanitizer */
 static const char *g_name = "";
 static int32_t g_cores = 1; /* of `PION_AIO_FIBERS` */
 /* Collect only the warning under test. Sanitizers and other threads still have stderr. */
@@ -4474,8 +4477,8 @@ int main(int argc, char **argv) {
   SECTION(PION_AIO_FIBERS, "fork", test_forks());
   SECTION(PION_AIO_FIBERS, "fork", test_forked());
   SECTION(PION_AIO_KQUEUE, "fork", test_forked());
-  SECTION(PION_AIO_THREADS, "fork", test_forked());
-  SECTION(PION_AIO_SINGLE, "fork", test_forked());
+  if (!LINUX_HAS_IT) SECTION(PION_AIO_THREADS, "fork", test_forked());
+  if (!LINUX_HAS_IT) SECTION(PION_AIO_SINGLE, "fork", test_forked());
   SECTION(PION_AIO_FIBERS, "tasks", ALWAYS(test_tasks_all()));
   SECTION(PION_AIO_KQUEUE, "channels", g_in_words = pion_aio_test_words(1); test_chan_alone());
   SECTION(PION_AIO_KQUEUE, "channels in beds", test_chan_in_beds());
@@ -4500,7 +4503,7 @@ int main(int argc, char **argv) {
 #endif
     if (!LINUX_HAS_IT) SECTION(PION_AIO_FIBERS, "taken slots", RUN(test_fiber_slots_taken()));
 #endif
-  SECTION(PION_AIO_FAKE, "skip slots", RUN(test_skip_slots_keeps_free())); /* these last ones leave hardly any */
+  if (!LINUX_HAS_IT) SECTION(PION_AIO_FAKE, "skip slots", RUN(test_skip_slots_keeps_free())); /* these last ones leave hardly any */
 #ifdef FIBERS
 #ifdef __linux__
   SECTION(PION_AIO_FIBERS, "task slots on epoll", without_ring(RUN(test_fiber_slots())));

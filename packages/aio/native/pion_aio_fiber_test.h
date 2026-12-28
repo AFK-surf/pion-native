@@ -4192,6 +4192,8 @@ static void test_fibers_alone(int64_t io) {
 /* One thread does all of these too, and they are about its tasks alone. */
 static void test_fibers_by_turns(int64_t io) {
   RUN(test_fiber_stacks(io));
+  RUN(test_own_ends());
+  if (ON_MAC) return; /* the rest takes the same steps there as on Linux */
   RUN(test_fiber_crews(io, TIMES(0, 100000), 0, COMPUTES)); /* 0, as it is by itself, makes ten times as many turns */
 #if TIMES(1, 0) /* a sanitizer has seen each kind now */
   RUN(test_fiber_crews(io, 100000, 0, EATS));
@@ -4212,7 +4214,6 @@ static void test_fibers_by_turns(int64_t io) {
   RUN(test_fiber_begins(io, 64, 2000));
   RUN(test_fiber_among_pairs(io, 2, 0));
   RUN(test_fiber_among_pairs(io, 16, 0));
-  RUN(test_own_ends());
 }
 static void test_fibers(void) {
   RUN(test_fiber_held_before(0)); /* even before the first Io */
@@ -4262,10 +4263,10 @@ static void test_fibers(void) {
   RUN(test_fiber_fair(io, 300));
   RUN(test_fiber_fair_times(io));
   RUN(test_fiber_fair_late(io));
-  if (!TSAN) test_fibers_alone(io);
+  if (!TSAN && !LINUX_HAS_IT) test_fibers_alone(io);
   if (!TSAN && !g_again) test_fibers_by_turns(io);
   RUN(test_fiber_channels(io));
-  if (!g_again) ALWAYS(test_chan(io));
+  if (!g_again && !LINUX_HAS_IT) ALWAYS(test_chan(io));
   RUN(test_fiber_door(io));
 #ifdef __linux__
   if (g_ringless) RUN(test_fiber_deaf(io));
@@ -4304,7 +4305,7 @@ static void test_fibers(void) {
 #endif
   IS(pion_aio_shutdown(io), 0);
   RUN(test_fiber_hands());
-  RUN(test_fiber_gives_back());
+  if (!LINUX_HAS_IT) RUN(test_fiber_gives_back());
 #ifdef _WIN32
   RUN(test_notes_over());
 #endif
@@ -6629,7 +6630,7 @@ static void test_cores_of_two(int64_t io) {
   RUN(test_woken_many(io)); /* with four a ring that loses one shows only now and then */
 #endif
   RUN(test_cores_two_looks());
-  RUN(test_cores_two_even());
+  if (!LINUX_HAS_IT) RUN(test_cores_two_even());
   RUN(test_cores_round());
   RUN(test_cores_use(io));
   RUN(test_cores_handed_on());
@@ -6657,20 +6658,20 @@ static void test_cores_all(int64_t io) {
   RUN(test_cores_quiet());
 #endif
   RUN(test_cores_pull(io));
-  if (g_cores > 2) RUN(test_cores_pull_canceled(io));
+  if (g_cores > 2 && !LINUX_HAS_IT) RUN(test_cores_pull_canceled(io));
   RUN(test_cores_set(io));
   RUN(test_cores_apart(io));
   RUN(test_cores_apart_sending(io));
   RUN(test_woken_alone());
-  RUN(test_cores_crowd(io));
+  if (!LINUX_HAS_IT) RUN(test_cores_crowd(io));
   RUN(test_cores_one_each());
-  RUN(test_cores_one_line(io));
+  if (!LINUX_HAS_IT) RUN(test_cores_one_line(io));
   RUN(test_cores_two(io));
   RUN(test_fiber_cancel_late(io));
   RUN(test_fiber_exit_wake(io));
   RUN(test_fiber_sleep(io));
   RUN(test_fiber_full_ring(io));
-  RUN(test_fiber_times(io));
+  if (!LINUX_HAS_IT) RUN(test_fiber_times(io));
   RUN(test_fiber_time_among_busy(io));
   RUN(test_fiber_channels(io));
   RUN(test_fiber_cancels(io));
@@ -6707,7 +6708,7 @@ static void test_cores_all(int64_t io) {
   test_fresh(io);
   test_woken(io);
   RUN(test_fiber_among_pairs(io, 2, 0));
-  RUN(test_fiber_among_pairs(io, 16, 1));
+  if (!LINUX_HAS_IT) RUN(test_fiber_among_pairs(io, 16, 1));
   if (g_cores > 2) RUN(test_cores_hired_late());
   if (g_cores > 2) RUN(test_cores_idle_helps());
   if (g_cores > 2) RUN(test_cores_no_thread());

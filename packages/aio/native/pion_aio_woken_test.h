@@ -1022,7 +1022,7 @@ static void test_woken(int64_t io) {
   RUN(test_woken_calm(io, 1));
   RUN(test_woken_slower(io, 0));
   RUN(test_woken_slower(io, 400));
-  RUN(test_woken_slow_turns(io, 1));
+  if (!LINUX_HAS_IT) RUN(test_woken_slow_turns(io, 1));
   RUN(test_woken_watch(io));
   RUN(test_woken_watch_in_time(io));
   RUN(test_woken_robbed());
@@ -1046,7 +1046,7 @@ static void test_woken(int64_t io) {
   RUN(test_woken_two_rings());
   RUN(test_woken_circle(own));
   RUN(test_woken_calm(own, 0));
-  RUN(test_woken_slow_turns(own, 0));
+  if (!LINUX_HAS_IT) RUN(test_woken_slow_turns(own, 0));
   RUN(test_woken_second_seat(own));
   g_cores = 1; /* what this asks for it can rightly ask here, too */
   RUN(test_fiber_among_pairs(own, 2, 0));

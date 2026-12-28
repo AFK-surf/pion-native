@@ -553,7 +553,7 @@ static void test_tasks_all(void) {
   g_cores = 1;
   RUN(test_told_threads());
   RUN(test_told_signal());
-  RUN(test_told_tables());
+  if (!LINUX_HAS_IT) RUN(test_told_tables());
 #ifdef __linux__
   RUN(test_told_library());
 #endif

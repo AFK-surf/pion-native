@@ -314,4 +314,5 @@ does not pay. Segmentation-offload bursts are at parity, and `send_batch` (`send
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.1.13 | On Windows `UdpPoller::new` failed now and then with `Os(10048)`, when the machine had given out some 16,000 TCP ports within two minutes | It opens its two sockets once more, which get other ports | Nothing |
 | 0.1.12 | `UdpPoller` could only watch `UdpSocket` handles | `UdpPoller` supports C-level foreign socket attachment (`pion_udp_foreign_ops_t`) and `UdpWaker` wake callbacks via `pub unsafe fn` interop | Nothing for existing callers; native socket packages such as `tcp` can attach streams to a shared `UdpPoller` |

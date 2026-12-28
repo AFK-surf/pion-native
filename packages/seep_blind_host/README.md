@@ -26,4 +26,5 @@ Native passive-storage host for [Seep](https://github.com/AFK-surf/pion-packages
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.2.11 | Pinned `seep_runtime` 0.4.10, `seep` 0.5.4, and the previous `pion-packages` revision | Requires `seep_runtime` >= 0.4.11, `seep` >= 0.5.5, and aligns `pion-packages` pins to `fb7a8d73` | Update dependencies together |
 | 0.2.10 | Each WebDAV page rescanned the tree | `WebDavBlindStore` reuses a bounded snapshot for a matching continuation cursor; listings above 65,536 keys still page normally and are rescanned | Use the same API |

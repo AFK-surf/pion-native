@@ -550,7 +550,7 @@ static void turns_over(sched *s, int64_t now) {
   int64_t turns = s->switches - s->turns_at, took = s->turns_from ? now - s->turns_from - s->slept : 0;
   if (turns <= 0) return;
   s->slow = s->seats->beside || are_slow(s->slow, turns, took);
-  s->share_at = s->switches + (turns < 32 ? 2 * turns : 64); /* soon, at first */
+  SHARE_AT(s, s->switches + (turns < 32 ? 2 * turns : 64)); /* soon, at first */
   s->turns_at = s->switches;
   s->turns_from = now;
   s->slept = 0;
@@ -562,7 +562,7 @@ static void looked_on(int64_t from) {
   int64_t now = now_ns();
   s->slept += now - from;
   same_turn(s);
-  if (s->switches >= s->share_at) turns_over(s, now);
+  if (s->switches >= SHARED_AT(s)) turns_over(s, now);
 }
 /* The running task woke somebody, with several cores: see `pace_of`. */
 static void pace_from(sched *s) {
@@ -1241,6 +1241,17 @@ void pion_aio_test_quick(int32_t yes) {
   s->since = 0;
   s->cur->pace = yes ? QUICK_ONE : LONG_ONE;
   s->cur->due = s->cur->step = yes ? PACE_MOST : 0;
+}
+/* It was just measured that turns are short here: so the thread does not look again before 64 more are over, see `turns_over`. */
+void pion_aio_test_measured(void);
+void pion_aio_test_measured(void) {
+  CALL(WAITS);
+  sched *s = t_sched;
+  s->slow = 0;
+  s->slept = 0;
+  s->turns_at = s->switches;
+  s->turns_from = now_ns();
+  SHARE_AT(s, s->switches + 64);
 }
 /* One task in line and two pairs that wake each other, one pair at each seat. In how many turns does the one in line
  * go on? There is always one in each ring again when the next turn of the rings comes. */

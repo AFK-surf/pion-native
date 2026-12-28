@@ -222,13 +222,13 @@ struct sched {
   int64_t seen;
   int32_t still;
   int64_t held_at;              /* the `switches` when it was seen with something in its hand (`soon_seen`), else -1 */
+  int64_t held_beat;            /* the `switches` when it was looked at last, else -1 */
   void *alt;                    /* the stack for `out_of_stack` */
 #ifdef HELD
-  /* `pion_aio_held.h`. The first three under `g_watch_lock`, */
+  /* `pion_aio_held.h`. The first two under `g_watch_lock`, */
   helm *by;                     /* the thread that has it, if another one may take it from there */
   int64_t wants;                /* another thread has to go on here, since that one is held up, or gave it away (then `by` is NULL):
                                  * NOT_CALLED, or the number of the call for one, which comes for this scheduler alone; 0: none has to */
-  int64_t held_beat;            /* the `switches` when it was looked at last, else -1 */
   /* and these are its thread's */
   int32_t strict;               /* no task waits among the others here while it is bound to this thread, see `is_bound` */
   uint32_t spun_at;             /* the lower half of `switches` when the running one, which is bound, kept its turn for the first time, */
@@ -277,7 +277,7 @@ struct sched {
   int32_t calls;
   int32_t slow;                 /* turns took long here of late, on average, see `are_slow` */
   int64_t turns_at, turns_from, slept; /* where those are counted from, when that was, and how long since then no task ran */
-  int64_t share_at;             /* `sched_share` is due once so many `switches` are over */
+  int64_t share_at;             /* `sched_share` is due once so many `switches` are over, or sooner where `soon_seen` says so */
   int64_t door;                 /* `let_in` clients were taken since this one of the `switches` */
   int32_t let_in;
   uint32_t as, base;            /* whose counts are this thread's now, see `fiber.as`; what 0 stands for there: 0, its own, or the `tid` lent to it (`aside.as`), or that of a task which goes on here without its others */
@@ -322,6 +322,9 @@ struct sched {
 #else
 #define SWITCHED(s) ((void)(s)->switches++)
 #endif
+/* `soon_seen` writes that, too. When both do just then, one of the two counts, and there is another look. */
+#define SHARED_AT(s) __atomic_load_n(&(s)->share_at, __ATOMIC_RELAXED)
+#define SHARE_AT(s, n) __atomic_store_n(&(s)->share_at, (n), __ATOMIC_RELAXED)
 #define PARTIES ((UINT64_C(1) << 62) - 2)
 static _Atomic uint64_t g_parties = PARTIES; /* the bits that no thread has */
 #ifdef __linux__
@@ -668,7 +671,7 @@ static __attribute__((noinline)) void pace_of(sched *s) {
 /* The running task waited and goes on, with no switch in between: for what turns take (`turns_over`) that is one too. */
 static void same_turn(sched *s) {
   s->turns_at--;
-  s->share_at--;
+  SHARE_AT(s, SHARED_AT(s) - 1);
 }
 #ifdef PION_AIO_TESTING
 static void (*_Atomic g_on_switch)(void);
@@ -840,7 +843,7 @@ static int fiber_along(fiber *f, io_t **call, int calm);
 static void sched_rests(sched *s, int yes);
 static void fiber_arrived(sched *s, fiber *f);
 /* Every so often, and while it gives some away each time that the ring was asked: only then are there many to choose from. */
-#define SHARES(s) ((s)->switches >= (s)->share_at || ((s)->lap.give > 0 && (s)->unasked <= 1) || MOVE_ALL())
+#define SHARES(s) ((s)->switches >= SHARED_AT(s) || ((s)->lap.give > 0 && (s)->unasked <= 1) || MOVE_ALL())
 /* What follows is the thread's own as long as it has no `seats`: no other one gives it a task or takes one from it. */
 static void busy_add(sched *s, int32_t n) {
   if (s->seats) atomic_fetch_add_explicit(&s->busy, n, memory_order_relaxed);
@@ -989,7 +992,7 @@ static PLAIN void fiber_next(sched *s, int over) {
     else fiber_alone(s);
     return;
   }
-  if (!soon_of(s) || over || s->since || !s->cur->waited || s->nled >= IN_A_ROW || s->unasked + 1 >= TURN || s->switches >= s->share_at || s->lap.give > 0 || MOVE_ALL() ||
+  if (!soon_of(s) || over || s->since || !s->cur->waited || s->nled >= IN_A_ROW || s->unasked + 1 >= TURN || s->switches >= SHARED_AT(s) || s->lap.give > 0 || MOVE_ALL() ||
       !(f = soon_take(s))) {
     fiber_other(s, over);
     return;
@@ -1661,7 +1664,7 @@ static void watch_until(int64_t at, int soon) {
 #endif
 }
 #ifdef HELD
-static int helm_seen(sched *s, int64_t beat);
+static int helm_seen(sched *s, int same);
 static int64_t held_wait(int held);
 static void helms_call(void);
 #endif
@@ -1672,15 +1675,15 @@ static int soon_seen(void) {
   atomic_store(&g_brisk, 0); /* first: whoever goes on then looks at it */
   for (sched *s = g_watched; s; s = s->next) {
     if (!atomic_load(&s->seated) || atomic_load(&s->rests)) {
-      s->held_at = -1;
-#ifdef HELD
-      s->held_beat = -1;
-#endif
+      s->held_at = s->held_beat = -1;
       continue;
     }
-    int64_t beat = SWITCHES(s);
+    int64_t beat = SWITCHES(s), had = s->held_beat;
+    s->held_beat = beat;
+    /* Turns take long there: its thread sees that at the next one, not only once 64 are over (`turns_over`). */
+    if (had != -1 && beat - had < 64) SHARE_AT(s, 0);
 #ifdef HELD
-    held += helm_seen(s, beat);
+    held += helm_seen(s, beat == had);
 #endif
     int has = atomic_load(&s->soon) && !atomic_load(&s->robbed);
     runs = 1;
@@ -2535,12 +2538,11 @@ static int32_t sched_enter(int no_ring) {
 #ifdef HELD
     if (t_helm.held) s->first.stack = t_helm.held->stack; /* for the sanitizers: what the thread does is done there */
     s->base = t_helm.held ? t_helm.held->as : t_aside ? t_aside->as : 0;
-    s->held_beat = -1;
 #else
     s->base = t_aside ? t_aside->as : 0;
 #endif
     s->cur = &s->first;
-    s->held_at = -1;
+    s->held_at = s->held_beat = -1;
     pthread_mutex_init(&s->mu, NULL);
     atomic_store(&s->first.on, s);
     s->runs = &t_task;

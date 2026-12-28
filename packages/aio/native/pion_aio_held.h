@@ -159,14 +159,15 @@ static inline void old_ring_clean(helm *h) { (void)h; }
  * to that call: others may have gone on there meanwhile, who were called before, and may have given it all away as well. */
 #define NOT_CALLED (-1)
 static int64_t g_helm_calls; /* under `g_watch_lock` */
-/* By `stall_watch`, which counts what a thread did so far. 1: another one is to go on with these. When a task is bound to this thread
+/* By `stall_watch`. `same`: the thread has not changed tasks since the last look.
+ * 1: another one is to go on with these. When a task is bound to this thread
  * and waits here, or has opened a group whose tasks have nothing of their own, they all stay. So they do when the held one is bound and
  * has a group of an Io that this thread is a guest of: it has to give up that seat behind it, which goes with the others. So long as it has
  * such a group a task is bound from inside alone (`fiber.inside`), and goes where the others are before that. Any other one may be bound at any moment,
  * so nobody asks whether it is. */
-static int helm_seen(sched *s, int64_t beat) {
+static int helm_seen(sched *s, int same) {
   if (!s->by || s->wants) return 0;
-  if ((s->held_beat != beat && TAKES() < 2) || TAKES() <= 0) { s->held_beat = beat; return 0; }
+  if ((!same && TAKES() < 2) || TAKES() <= 0) return 0;
   if (!gate_shut(s->by)) return 0;
   const fiber *f = s->cur;
   if (!f->as || s->tied || s->nstays != f->counted || (f->inside && __atomic_load_n(&f->stays, __ATOMIC_RELAXED))) return 0;

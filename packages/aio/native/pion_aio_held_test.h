@@ -2058,6 +2058,68 @@ static void test_held_long_turns(void) {
   }
   IS(pion_aio_shutdown(io), 0);
 }
+/* The same where it begins all of a sudden, and where another thread has just taken over. A thread measures how long turns take only once 64 of them
+ * are over, and behind a take-over it has to begin anew. `stall_watch` has it do that as soon as it sees that they take long: at its second look, 20 ms
+ * behind the first. So the thread knows it after a few turns, and without that not within these 48. It looks at the thread that opened the group as well,
+ * where that runs tasks (`AT_OPENER`), though nobody ever takes over from that one. */
+enum { ALL_AT_ONCE, TAKEN_OVER, AT_OPENER };
+void pion_aio_test_measured(void);
+static struct { chan *none; _Atomic int here, begins, turns, known, left; } g_sudden;
+static void sudden_turns(fjob *j) {
+  int64_t v;
+  atomic_fetch_add(&g_sudden.here, 1);
+  while (!j->nth && !atomic_load(&g_sudden.begins)) gives_way(g_sudden.none);
+  for (int i = 0; i < 24; i++) {
+    if (i || j->nth) IS(__wrap_pion_chan_recv(j->in, &v), 1);
+    computes_for(5000);
+    if (HERE(SLOW) && (j->a != AT_OPENER || this_thread() == g_alone.opener)) atomic_store(&g_sudden.known, 1);
+    if (!atomic_load(&g_sudden.known)) atomic_fetch_add(&g_sudden.turns, 1);
+    IS(__wrap_pion_chan_send(j->out, 1), 1);
+  }
+  atomic_fetch_sub(&g_sudden.left, 1);
+}
+static void sudden_begins(fjob *j) {
+  while (atomic_load(&g_sudden.here) < 2) gives_way(g_sudden.none);
+  pion_aio_test_measured();
+  atomic_store(&g_sudden.begins, 1);
+  if (j->a == TAKEN_OVER) until_alone();
+}
+static void sudden_beside(fjob *j) { /* so the other thread always has something to do, and takes neither of the two */
+  (void)j;
+  atomic_store(&g_sudden.left, 2);
+  while (atomic_load(&g_sudden.left)) gives_way(g_sudden.none);
+}
+static void test_held_turns_seen(int way) {
+  int64_t io = way == AT_OPENER ? (pion_aio_open)(PION_AIO_FIBERS, 1000, 2) : held_open(1);
+  CHECK(io > 0);
+  g_alone.opener = this_thread();
+  for (int round = 0, turns = 48; turns > 24; round++) { /* the system may hold up `stall_watch` */
+    SAY_WHY(round == 40, "way %d: the thread did not know for %d turns that they take long\n", way, turns);
+    chan *c[2] = {CHAN(2), CHAN(2)};
+    fjob j[3], beside = {.f = sudden_beside, .io = io};
+    g_sudden.none = CHAN(1);
+    atomic_store(&g_sudden.here, 0);
+    atomic_store(&g_sudden.begins, 0);
+    atomic_store(&g_sudden.turns, 0);
+    atomic_store(&g_sudden.known, 0);
+    atomic_store(&g_sudden.left, 0);
+    for (int i = 0; i < 3; i++) j[i] = (fjob){.f = i < 2 ? sudden_turns : sudden_begins, .io = io, .a = way, .nth = i, .in = c[i & 1], .out = c[~i & 1]};
+    IS(pion_aio_group_enter(io), 0);
+    if (way == AT_OPENER) {
+      fgo(&beside);
+      UNTIL(atomic_load(&g_sudden.left)); /* this thread runs none so far, so it is at the other one */
+      pion_aio_test_get_on(1); /* what begins from here on does so at this thread */
+    }
+    for (int i = 0; i < 3; i++) fgo(&j[i]);
+    pion_aio_group_exit();
+    pion_aio_test_get_on(0);
+    turns = atomic_load(&g_sudden.turns);
+    if (getenv("SHOW")) fprintf(stderr, "way %d: the thread did not know for %d turns that they take long\n", way, turns);
+    for (int i = 0; i < 2; i++) pion_rc_dec(c[i]);
+    pion_rc_dec(g_sudden.none);
+  }
+  IS(pion_aio_shutdown(io), 0);
+}
 static void test_held(void) {
 #if defined(__linux__) && defined(__x86_64__) && !TSAN
   RUN(test_held_translated());
@@ -2121,6 +2183,9 @@ static void test_held(void) {
   RUN(test_held_tasks_sentinel());
   RUN(test_held_single_core_spawn());
   RUN(test_held_long_turns());
+  RUN(test_held_turns_seen(ALL_AT_ONCE));
+  RUN(test_held_turns_seen(TAKEN_OVER));
+  RUN(test_held_turns_seen(AT_OPENER));
 #if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
   RUN(test_held_stack());
 #endif

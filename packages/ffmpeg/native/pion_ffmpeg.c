@@ -15550,6 +15550,61 @@ static int take(remux_t *m, clip_t *c, lane_t *lane, AVPacket *pkt) {
     return give(m, m->in, lane, pkt);
 }
 
+static int64_t stream_tag_duration_us(const AVStream *st) {
+    const AVDictionaryEntry *e = av_dict_get(st->metadata, "DURATION", NULL, 0);
+    if (e == NULL) {
+        for (const AVDictionaryEntry *d = NULL;
+             (d = av_dict_get(st->metadata, "DURATION", d, AV_DICT_IGNORE_SUFFIX)) != NULL;) {
+            if (d->key[8] == '-') {
+                e = d;
+                break;
+            }
+        }
+    }
+    if (e == NULL || e->value == NULL) {
+        return 0;
+    }
+    const char *p = e->value;
+    int64_t parts[3] = {0, 0, 0};
+    for (int i = 0; i < 3; i++) {
+        int digits = 0;
+        while (*p >= '0' && *p <= '9') {
+            int d = *p++ - '0';
+            if ((i == 0 && parts[0] > (FAR_US / INT64_C(3600000000) - d) / 10) || (i > 0 && digits >= 2)) {
+                return 0;
+            }
+            parts[i] = parts[i] * 10 + d;
+            digits++;
+        }
+        if (digits == 0 || (i > 0 && (digits != 2 || parts[i] >= 60)) || (i < 2 && *p++ != ':')) {
+            return 0;
+        }
+    }
+    int64_t frac_ns = 0;
+    if (*p == '.') {
+        p++;
+        int ndig = 0;
+        int64_t scale = 100000000;
+        while (*p >= '0' && *p <= '9') {
+            if (ndig >= 9) {
+                return 0;
+            }
+            frac_ns += (int64_t)(*p++ - '0') * scale;
+            scale /= 10;
+            ndig++;
+        }
+        if (ndig == 0) {
+            return 0;
+        }
+    }
+    int64_t sec = parts[0] * 3600 + parts[1] * 60 + parts[2];
+    if (*p != '\0' || sec >= FAR_US / 1000000) {
+        return 0;
+    }
+    int64_t us = sec * 1000000 + (frac_ns + 500) / 1000;
+    return us > 0 && !is_far(us) ? us : 0;
+}
+
 static int end_clip(remux_t *m, clip_t *c) {
     int rc = 0;
     for (int i = 0; i < m->n_lanes && rc >= 0; i++) {
@@ -15586,8 +15641,12 @@ static int end_clip(remux_t *m, clip_t *c) {
             int64_t clip_dur_us = 0;
             if (in->duration != AV_NOPTS_VALUE && in->duration > 0) {
                 clip_dur_us = near_us(in->duration, in->time_base);
-            } else if (m->in->fmt->duration != AV_NOPTS_VALUE && m->in->fmt->duration > 0) {
-                clip_dur_us = clamp_us(m->in->fmt->duration);
+            } else {
+                clip_dur_us = stream_tag_duration_us(in);
+                if (clip_dur_us == 0 && m->in->fmt->nb_streams == 1 &&
+                    m->in->fmt->duration != AV_NOPTS_VALUE && m->in->fmt->duration > 0) {
+                    clip_dur_us = clamp_us(m->in->fmt->duration);
+                }
             }
             int64_t new_end_us = PION_FFMPEG_UNKNOWN;
             if (clip_dur_us > 0 && !is_far(clip_dur_us)) {

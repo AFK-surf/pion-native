@@ -6146,19 +6146,60 @@ static void write_mkv_cfr_clip(const char *path, const char *codec, const char *
     EQ(pion_ffmpeg_writer_close(w), 0);
 }
 
-static void write_mkv_vfr_clip(const char *path, const int64_t *times_us, int start_frame, int n_frames) {
-    int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, CFR_W, CFR_H, 60, 1, 0, 1};
+static void write_mkv_vfr_side_clip(const char *path, const int64_t *times_us, int start_frame, int n_frames,
+                                    int64_t sub_end_us, int64_t audio_us) {
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS + PION_FFMPEG_SCFG_CELLS + 2] = {
+        1, CFR_W, CFR_H, 60, 1, 0, 1
+    };
     cfg[PION_FFMPEG_WCFG_VARIABLE] = 1;
-    const char names[] = "matroska\0\0ffv1\0bgr0\0level=3";
-    int64_t w = writer(path, names, (int64_t)sizeof(names), cfg);
+    char names[512];
+    int64_t len = 0;
+    len += snprintf(names + len, sizeof(names) - (size_t)len, "matroska") + 1;
+    len += snprintf(names + len, sizeof(names) - (size_t)len, "%s", "") + 1;
+    len += snprintf(names + len, sizeof(names) - (size_t)len, "ffv1") + 1;
+    len += snprintf(names + len, sizeof(names) - (size_t)len, "bgr0") + 1;
+    len += snprintf(names + len, sizeof(names) - (size_t)len, "level=3") + 1;
+    int64_t off = PION_FFMPEG_WCFG_CELLS;
+    if (audio_us > 0) {
+        cfg[PION_FFMPEG_WCFG_TRACKS] = 1;
+        cfg[off + PION_FFMPEG_ACFG_RATE] = 8000;
+        cfg[off + PION_FFMPEG_ACFG_CHANNELS] = 1;
+        off += PION_FFMPEG_ACFG_CELLS;
+        len += snprintf(names + len, sizeof(names) - (size_t)len, "pcm_s16le") + 1;
+        len += snprintf(names + len, sizeof(names) - (size_t)len, "%s", "") + 1;
+    }
+    if (sub_end_us > 0) {
+        cfg[PION_FFMPEG_WCFG_SUBTITLES] = 1;
+        cfg[off + PION_FFMPEG_SCFG_TAGS] = 0;
+        cfg[off + PION_FFMPEG_SCFG_CUES] = 1;
+        cfg[off + PION_FFMPEG_SCFG_CELLS] = 0;
+        cfg[off + PION_FFMPEG_SCFG_CELLS + 1] = sub_end_us;
+        len += snprintf(names + len, sizeof(names) - (size_t)len, "srt") + 1;
+        len += snprintf(names + len, sizeof(names) - (size_t)len, "hello %d", start_frame) + 1;
+        len += snprintf(names + len, sizeof(names) - (size_t)len, "%s", "") + 1;
+    }
+    int64_t w = writer(path, names, len, cfg);
     CHECK(w > 0);
     uint8_t rgba[CFR_W * CFR_H * 4];
     for (int i = 0; i < n_frames; i++) {
         fill_pattern(rgba, CFR_W, CFR_H, start_frame + i);
         EQ(pion_ffmpeg_writer_video(w, rgba, (int64_t)sizeof(rgba), times_us[i]), 1);
     }
+    if (audio_us > 0) {
+        int64_t total_samples = (audio_us * 8000) / 1000000;
+        int16_t pcm[800] = {0};
+        for (int64_t done = 0; done < total_samples;) {
+            int64_t chunk = total_samples - done > 800 ? 800 : total_samples - done;
+            EQ(pion_ffmpeg_writer_audio(w, 0, (const uint8_t *)pcm, chunk * 2), 0);
+            done += chunk;
+        }
+    }
     EQ(pion_ffmpeg_writer_finish(w), 0);
     EQ(pion_ffmpeg_writer_close(w), 0);
+}
+
+static void write_mkv_vfr_clip(const char *path, const int64_t *times_us, int start_frame, int n_frames) {
+    write_mkv_vfr_side_clip(path, times_us, start_frame, n_frames, 0, 0);
 }
 
 #define MAX_CFR_PKTS 512
@@ -6343,6 +6384,84 @@ static void test_join_mkv_cfr_and_png(void) {
     unlink(vfr_a);
     unlink(vfr_b);
     unlink(vfr_out);
+
+    // 5a. VFR + 3s SubRip subtitle MKV (COPY_ALL): long subtitle must not push seam to 3000 ms
+    if (pion_ffmpeg_has_codec("srt", 3, 1) == 1) {
+        char vs_a[512], vs_b[512], vs_out[512];
+        at(vs_a, "vfr_sub_a.mkv");
+        at(vs_b, "vfr_sub_b.mkv");
+        at(vs_out, "vfr_sub_out.mkv");
+        write_mkv_vfr_side_clip(vs_a, vfr_us, 0, 12, 3000000, 0);
+        write_mkv_vfr_side_clip(vs_b, vfr_us, 12, 12, 3000000, 0);
+        int64_t hvs = remuxer(vs_out, PION_FFMPEG_COPY_ALL);
+        EQ(add(hvs, vs_a, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        EQ(add(hvs, vs_b, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        EQ(run(hvs), 0);
+        EQ(pion_ffmpeg_remux_close(hvs), 0);
+        raw_pkts_t *vsgot = calloc(1, sizeof(*vsgot));
+        CHECK(vsgot != NULL);
+        int nb_streams = 0, sub_pkts = 0;
+        read_video_pkts(vs_out, vsgot, &nb_streams, &sub_pkts);
+        EQ(nb_streams, 2);
+        EQ(sub_pkts, 2);
+        EQ(vsgot->n, 24);
+        for (int i = 1; i < 24; i++) {
+            CHECK(vsgot->pts_ms[i] > vsgot->pts_ms[i - 1]);
+        }
+        CHECK(vsgot->pts_ms[12] > vsgot->pts_ms[11] && vsgot->pts_ms[12] <= 1300);
+        free(vsgot);
+        unlink(vs_a);
+        unlink(vs_b);
+        unlink(vs_out);
+    } else {
+        printf("skipped: vfr+srt mkv remux, srt encoder not in this build\n");
+    }
+
+    // 5b/5c. VFR + 3s audio MKV: dropped audio must not push seam; kept audio must advance to >= 3000 ms
+    {
+        char va_a[512], va_b[512], va_only_out[512], va_all_out[512];
+        at(va_a, "vfr_aud_a.mkv");
+        at(va_b, "vfr_aud_b.mkv");
+        at(va_only_out, "vfr_aud_only.mkv");
+        at(va_all_out, "vfr_aud_all.mkv");
+        write_mkv_vfr_side_clip(va_a, vfr_us, 0, 12, 0, 3000000);
+        write_mkv_vfr_side_clip(va_b, vfr_us, 12, 12, 0, 3000000);
+        static const int64_t only_video[] = {0};
+        int64_t hva_only = pion_ffmpeg_remux_open(va_only_out, (int64_t)strlen(va_only_out), "", 0,
+                                                  PION_FFMPEG_COPY_ONLY, only_video, 1, 0);
+        CHECK(hva_only > 0);
+        EQ(add(hva_only, va_a, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        EQ(add(hva_only, va_b, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        EQ(run(hva_only), 0);
+        EQ(pion_ffmpeg_remux_close(hva_only), 0);
+        int64_t hva_all = remuxer(va_all_out, PION_FFMPEG_COPY_ALL);
+        EQ(add(hva_all, va_a, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        EQ(add(hva_all, va_b, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        EQ(run(hva_all), 0);
+        EQ(pion_ffmpeg_remux_close(hva_all), 0);
+        raw_pkts_t *vagot = calloc(1, sizeof(*vagot));
+        CHECK(vagot != NULL);
+        int nb_streams = 0;
+        read_video_pkts(va_only_out, vagot, &nb_streams, NULL);
+        EQ(nb_streams, 1);
+        EQ(vagot->n, 24);
+        for (int i = 1; i < 24; i++) {
+            CHECK(vagot->pts_ms[i] > vagot->pts_ms[i - 1]);
+        }
+        CHECK(vagot->pts_ms[12] > vagot->pts_ms[11] && vagot->pts_ms[12] <= 1300);
+        read_video_pkts(va_all_out, vagot, &nb_streams, NULL);
+        EQ(nb_streams, 2);
+        EQ(vagot->n, 24);
+        for (int i = 1; i < 24; i++) {
+            CHECK(vagot->pts_ms[i] > vagot->pts_ms[i - 1]);
+        }
+        CHECK(vagot->pts_ms[12] >= 3000);
+        free(vagot);
+        unlink(va_a);
+        unlink(va_b);
+        unlink(va_only_out);
+        unlink(va_all_out);
+    }
 
     // 6. 60fps FFV1 + SubRip subtitle MKV (2 clips x 9 frames + 1 subtitle packet, COPY_ALL)
     if (pion_ffmpeg_has_codec("srt", 3, 1) == 1) {

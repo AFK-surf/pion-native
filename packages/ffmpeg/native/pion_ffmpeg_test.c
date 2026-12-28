@@ -6111,9 +6111,12 @@ static void fill_pattern(uint8_t *rgba, int w, int h, int frame) {
     }
 }
 
+#define CFR_W 16
+#define CFR_H 16
+
 static void write_mkv_cfr_clip(const char *path, const char *codec, const char *pix_fmt, const char *opts,
                                int start_frame, int n_frames, int with_sub) {
-    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_SCFG_CELLS + 2] = {1, W, H, 60, 1, 0, 1};
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_SCFG_CELLS + 2] = {1, CFR_W, CFR_H, 60, 1, 0, 1};
     char names[512];
     int64_t len = 0;
     len += snprintf(names + len, sizeof(names) - (size_t)len, "matroska") + 1;
@@ -6134,9 +6137,9 @@ static void write_mkv_cfr_clip(const char *path, const char *codec, const char *
     }
     int64_t w = writer(path, names, len, cfg);
     CHECK(w > 0);
-    uint8_t rgba[W * H * 4];
+    uint8_t rgba[CFR_W * CFR_H * 4];
     for (int i = 0; i < n_frames; i++) {
-        fill_pattern(rgba, W, H, start_frame + i);
+        fill_pattern(rgba, CFR_W, CFR_H, start_frame + i);
         EQ(pion_ffmpeg_writer_video(w, rgba, (int64_t)sizeof(rgba), -1), 1);
     }
     EQ(pion_ffmpeg_writer_finish(w), 0);
@@ -6144,14 +6147,14 @@ static void write_mkv_cfr_clip(const char *path, const char *codec, const char *
 }
 
 static void write_mkv_vfr_clip(const char *path, const int64_t *times_us, int start_frame, int n_frames) {
-    int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, W, H, 60, 1, 0, 1};
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, CFR_W, CFR_H, 60, 1, 0, 1};
     cfg[PION_FFMPEG_WCFG_VARIABLE] = 1;
     const char names[] = "matroska\0\0ffv1\0bgr0\0level=3";
     int64_t w = writer(path, names, (int64_t)sizeof(names), cfg);
     CHECK(w > 0);
-    uint8_t rgba[W * H * 4];
+    uint8_t rgba[CFR_W * CFR_H * 4];
     for (int i = 0; i < n_frames; i++) {
-        fill_pattern(rgba, W, H, start_frame + i);
+        fill_pattern(rgba, CFR_W, CFR_H, start_frame + i);
         EQ(pion_ffmpeg_writer_video(w, rgba, (int64_t)sizeof(rgba), times_us[i]), 1);
     }
     EQ(pion_ffmpeg_writer_finish(w), 0);
@@ -6242,11 +6245,11 @@ static void check_joined_mkv_cfr(const char *tag, const char *codec, const char 
     if (check_pixels) {
         int64_t r = reader(out_path, 1, 0), info[9];
         CHECK(r > 0);
-        uint8_t want[W * H * 4], *rgba = NULL;
+        uint8_t want[CFR_W * CFR_H * 4], *rgba = NULL;
         for (int i = 0; i < total; i++) {
             int64_t got_n = pion_ffmpeg_reader_next(r, &rgba, info);
             EQ(got_n, (int64_t)sizeof(want));
-            fill_pattern(want, W, H, i);
+            fill_pattern(want, CFR_W, CFR_H, i);
             CHECK(memcmp(rgba, want, sizeof(want)) == 0);
             pion_ffmpeg_free(rgba);
         }

@@ -13270,6 +13270,9 @@ typedef struct lane {
     int64_t key_pts;  // clip, video: the keyframe it started with, input ticks; UNKNOWN = not yet
     int64_t reach;    // clip, video: when the last picture given so far is shown, rel
     int64_t clip_dts; // clip: the latest dts so far as the input has it, ticks of the output; UNKNOWN = none yet
+    int64_t clip_max_pts; // clip, video: highest pts written so far, ticks of the output; UNKNOWN = none yet
+    int64_t clip_max_dur; // clip, video: duration of clip_max_pts packet, ticks of the output
+    int64_t last_step_us; // clip, video: latest positive packet duration or step, microseconds
     int started, done;
     packets_t held;    // past the end, so far
     packets_t undated; // no dts yet
@@ -15111,7 +15114,9 @@ static int place_lanes(remux_t *m, const clip_t *c) {
         AVRational tb = out->time_base;
         lane->started = 0;
         lane->done = lane->cover;
-        lane->key_pts = lane->reach = lane->clip_dts = PION_FFMPEG_UNKNOWN;
+        lane->key_pts = lane->reach = lane->clip_dts = lane->clip_max_pts = PION_FFMPEG_UNKNOWN;
+        lane->clip_max_dur = 0;
+        lane->last_step_us = 0;
         int64_t tick_us = tb.num > 0 && tb.den > 0 ? near_us(1, tb) : 0;
         if (!lane->cover && out->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && tick_us >= 500 &&
             tick_us <= COPY_LONG_US / 4 && c->whole_start && c->end_us == PION_FFMPEG_UNKNOWN &&
@@ -15239,8 +15244,9 @@ static int put(remux_t *m, lane_t *lane, AVPacket *pkt) {
         lane->clip_dts = pkt->dts; // before it is moved below
     }
     int first = lane->last_dts == PION_FFMPEG_UNKNOWN;
+    int64_t in_pts = pkt->pts, in_dts = pkt->dts;
+    int64_t least = first ? 0 : lane->last_dts + ((m->fmt->oformat->flags & AVFMT_TS_NONSTRICT) == 0);
     if (!first) {
-        int64_t least = lane->last_dts + ((m->fmt->oformat->flags & AVFMT_TS_NONSTRICT) == 0);
         if (pkt->dts < least) {
             // Behind the last clip only the time shown tells: the first pictures of a clip are decoded as many
             // pictures early as are reordered, and those may be seconds apart.
@@ -15253,41 +15259,71 @@ static int put(remux_t *m, lane_t *lane, AVPacket *pkt) {
             pkt->pts = pkt->dts;
         }
     }
-    lane->last_dts = pkt->dts;
     int64_t dur = pkt->duration;
     if (type == AVMEDIA_TYPE_AUDIO && out->codecpar->frame_size > 0 && out->codecpar->sample_rate > 0) {
         // A file's last packet may count as shorter than what it decodes to.
         int64_t full = av_rescale_q(out->codecpar->frame_size, (AVRational){1, out->codecpar->sample_rate}, out->time_base);
         dur = full > dur ? full : dur;
     }
+    int cfr_set = 0;
+    int64_t tick_us = 0;
+    int64_t cfr_end_us = PION_FFMPEG_UNKNOWN;
+    if (type == AVMEDIA_TYPE_VIDEO && lane->cfr_ok) {
+        tick_us = near_us(1, out->time_base);
+        AVRational inv = {lane->cfr_rate.den, lane->cfr_rate.num};
+        int64_t frame_us = near_us(1, inv);
+        int64_t off_us = near_us(lane->cfr_frames, inv);
+        int64_t exp_us = clamp_us(lane->cfr_origin_us + off_us);
+        int64_t exp_pts = lane->cfr_origin_us == 0
+                              ? av_rescale_q_rnd(lane->cfr_frames, inv, out->time_base,
+                                                 AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX)
+                              : av_rescale_q_rnd(exp_us, US, out->time_base,
+                                                 AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
+        int64_t dur_us = dur > 0 ? near_us(dur, out->time_base) : 0;
+        if (in_pts != in_dts || pkt->pts != pkt->dts || is_far(exp_pts) || tick_us <= 0 ||
+            tick_us > COPY_LONG_US / 4 || frame_us <= 0 || is_far(off_us) ||
+            llabs(pkt->pts - exp_pts) > 2 ||
+            (dur > 0 && llabs(dur_us - frame_us) > tick_us * 2) || (!first && exp_pts < least)) {
+            lane->cfr_ok = 0;
+        } else {
+            pkt->pts = exp_pts;
+            pkt->dts = exp_pts;
+            lane->cfr_frames++;
+            int64_t next_off_us = near_us(lane->cfr_frames, inv);
+            if (!is_far(next_off_us)) {
+                cfr_end_us = clamp_us(lane->cfr_origin_us + next_off_us);
+            }
+            cfr_set = 1;
+        }
+    }
+    lane->last_dts = pkt->dts;
     if (first || pkt->pts + dur > lane->end) {
         lane->end = pkt->pts + dur;
     }
     int64_t pkt_end_us = near_us(lane->end, out->time_base);
     int64_t end_us = pkt_end_us;
-    if (type == AVMEDIA_TYPE_VIDEO && lane->cfr_ok) {
-        int64_t tick_us = near_us(1, out->time_base);
-        AVRational inv = {lane->cfr_rate.den, lane->cfr_rate.num};
-        int64_t frame_us = near_us(1, inv);
-        int64_t off_us = near_us(lane->cfr_frames, inv);
-        int64_t exp_us = clamp_us(lane->cfr_origin_us + off_us);
-        int64_t exp_pts = av_rescale_q_rnd(exp_us, US, out->time_base, AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
+    if (cfr_set && cfr_end_us != PION_FFMPEG_UNKNOWN && llabs(cfr_end_us - pkt_end_us) <= tick_us * 2) {
+        end_us = cfr_end_us;
+    }
+    if (cfr_set || first || end_us > lane->end_us) {
+        lane->end_us = end_us;
+    }
+    if (type == AVMEDIA_TYPE_VIDEO) {
         int64_t dur_us = dur > 0 ? near_us(dur, out->time_base) : 0;
-        if (pkt->pts != pkt->dts || is_far(exp_pts) || tick_us <= 0 || tick_us > COPY_LONG_US / 4 ||
-            frame_us <= 0 || is_far(off_us) || llabs(pkt->pts - exp_pts) > 2 ||
-            (dur > 0 && llabs(dur_us - frame_us) > tick_us * 2)) {
-            lane->cfr_ok = 0;
-        } else {
-            lane->cfr_frames++;
-            int64_t next_off_us = near_us(lane->cfr_frames, inv);
-            int64_t cfr_end_us = clamp_us(lane->cfr_origin_us + next_off_us);
-            if (!is_far(next_off_us) && cfr_end_us > pkt_end_us && cfr_end_us - pkt_end_us <= tick_us * 2) {
-                end_us = cfr_end_us;
+        if (dur_us > 0) {
+            lane->last_step_us = dur_us;
+        } else if (lane->clip_max_pts != PION_FFMPEG_UNKNOWN && pkt->pts > lane->clip_max_pts) {
+            int64_t step_us = near_us(pkt->pts - lane->clip_max_pts, out->time_base);
+            if (step_us > 0) {
+                lane->last_step_us = step_us;
             }
         }
-    }
-    if (first || end_us > lane->end_us) {
-        lane->end_us = end_us;
+        if (lane->clip_max_pts == PION_FFMPEG_UNKNOWN || pkt->pts > lane->clip_max_pts) {
+            lane->clip_max_pts = pkt->pts;
+            lane->clip_max_dur = dur;
+        } else if (pkt->pts == lane->clip_max_pts && dur > lane->clip_max_dur) {
+            lane->clip_max_dur = dur;
+        }
     }
     int64_t shown = lane->end_us;
     if (shown > m->shown_us && !lane->beside && !rides(m, lane)) {
@@ -15531,6 +15567,65 @@ static int end_clip(remux_t *m, clip_t *c) {
     }
     if (rc >= 0 && m->wrote == 0) {
         return PION_FFMPEG_E_EMPTY;
+    }
+    if (rc >= 0 && c->whole_start && c->end_us == PION_FFMPEG_UNKNOWN && c->zero_us == 0 && m->in->start_us == 0) {
+        for (int i = 0; i < m->n_lanes; i++) {
+            lane_t *lane = &m->lanes[i];
+            const AVStream *out = m->fmt->streams[lane->out];
+            if (lane->cover || lane->cfr_ok || lane->in < 0 ||
+                out->codecpar->codec_type != AVMEDIA_TYPE_VIDEO ||
+                lane->clip_max_pts == PION_FFMPEG_UNKNOWN || lane->clip_max_dur > 0) {
+                continue;
+            }
+            int64_t max_pts_us = near_us(lane->clip_max_pts, out->time_base);
+            if (lane->end_us > max_pts_us) {
+                continue;
+            }
+            int64_t tick_us = near_us(1, out->time_base);
+            const AVStream *in = m->in->fmt->streams[lane->in];
+            int64_t clip_dur_us = 0;
+            if (in->duration != AV_NOPTS_VALUE && in->duration > 0) {
+                clip_dur_us = near_us(in->duration, in->time_base);
+            } else if (m->in->fmt->duration != AV_NOPTS_VALUE && m->in->fmt->duration > 0) {
+                clip_dur_us = clamp_us(m->in->fmt->duration);
+            }
+            int64_t new_end_us = PION_FFMPEG_UNKNOWN;
+            if (clip_dur_us > 0 && !is_far(clip_dur_us)) {
+                int64_t decl_end_us = clamp_us(m->base_us + clip_dur_us);
+                if (decl_end_us > lane->end_us && decl_end_us - lane->end_us <= 10000000 &&
+                    (tick_us <= 0 || decl_end_us - lane->end_us >= tick_us)) {
+                    new_end_us = decl_end_us;
+                }
+            }
+            if (new_end_us == PION_FFMPEG_UNKNOWN) {
+                int64_t step_us = 0;
+                if (lane->last_step_us > 0 && lane->last_step_us <= 10000000) {
+                    step_us = lane->last_step_us;
+                } else {
+                    AVRational rate = remux_cfr_rate(in);
+                    if (rate.num > 0 && rate.den > 0) {
+                        step_us = near_us(1, (AVRational){rate.den, rate.num});
+                    }
+                }
+                if (step_us <= 0 || step_us > 10000000) {
+                    step_us = tick_us > 0 ? tick_us : 1;
+                } else if (tick_us > 0 && step_us < tick_us) {
+                    step_us = tick_us;
+                }
+                new_end_us = clamp_us(lane->end_us + step_us);
+            }
+            if (new_end_us > lane->end_us) {
+                lane->end_us = new_end_us;
+                int64_t new_end = av_rescale_q_rnd(new_end_us, US, out->time_base,
+                                                   AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
+                if (!is_far(new_end) && new_end > lane->end) {
+                    lane->end = new_end;
+                }
+                if (new_end_us > m->shown_us && !lane->beside && !rides(m, lane)) {
+                    m->shown_us = new_end_us;
+                }
+            }
+        }
     }
     m->base_us = next_start(m->lanes[m->primary].end_us, m->shown_us);
     close_input(m);

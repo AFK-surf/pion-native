@@ -2593,8 +2593,8 @@ fn cfr_picture(frame : Int) -> Bytes {
   out
 }
 
-fn write_mkv_cfr(path : String, codec : String, pix : String, opts : Array[(String, String)], start : Int, n : Int, with_sub : Bool) -> Unit {
-  let v = VideoConfig::{ ..video_config(CFR_W, CFR_H, 60), encoder: codec, pixel_format: pix, options: opts }
+fn write_mkv_cfr(path : String, codec : String, pix : String, opts : Array[(String, String)], fps_num : Int, fps_den : Int, start : Int, n : Int, with_sub : Bool) -> Unit {
+  let v = VideoConfig::{ ..video_config(CFR_W, CFR_H, 0), fps_num, fps_den, encoder: codec, pixel_format: pix, options: opts }
   let subs = if with_sub {
     [SubtitlesConfig::{ ..subtitles_config([cue(0L, 100000L, "hello")]), encoder: "srt" }]
   } else {
@@ -2608,11 +2608,11 @@ fn write_mkv_cfr(path : String, codec : String, pix : String, opts : Array[(Stri
   ok_or_panic(w.close(), "close")
 }
 
-fn check_mkv_cfr_join(dir : String, tag : String, codec : String, pix : String, opts : Array[(String, String)], n_clips : Int, per_clip : Int, check_pixels : Bool) -> Unit {
+fn check_mkv_cfr_join(dir : String, tag : String, codec : String, pix : String, opts : Array[(String, String)], fps_num : Int, fps_den : Int, n_clips : Int, per_clip : Int, check_pixels : Bool) -> Unit {
   let total = n_clips * per_clip
   let one = dir + "/" + tag + "_one.mkv"
   let out = dir + "/" + tag + "_out.mkv"
-  write_mkv_cfr(one, codec, pix, opts, 0, total, false)
+  write_mkv_cfr(one, codec, pix, opts, fps_num, fps_den, 0, total, false)
   let ref_pics = shown_pictures(one)
   let ref_pkts = packets(one, 0)
   let clips : Array[Clip] = []
@@ -2621,7 +2621,7 @@ fn check_mkv_cfr_join(dir : String, tag : String, codec : String, pix : String, 
   for i in 0..<n_clips {
     let name = tag + "_" + n_clips.to_string() + "_" + i.to_string() + ".mkv"
     let p = dir + "/" + name
-    write_mkv_cfr(p, codec, pix, opts, i * per_clip, per_clip, false)
+    write_mkv_cfr(p, codec, pix, opts, fps_num, fps_den, i * per_clip, per_clip, false)
     clips.push(clip(p))
     names.push(name)
     src_pkts.push(packets(p, 0))
@@ -2638,25 +2638,41 @@ fn check_mkv_cfr_join(dir : String, tag : String, codec : String, pix : String, 
       expect(got_pics[i].rgba == cfr_picture(i), tag + ": pixel " + i.to_string())
     }
   }
-  if n_clips == 2 && per_clip == 9 {
-    expect(near(got_pics[9].pts_us, 150000L, 500L), tag + ": 9+9 frame 9 at 150ms")
-  } else if n_clips == 12 && per_clip == 1 {
-    expect(near(got_pics[11].pts_us, 183000L, 500L), tag + ": 12x1 frame 11 at 183ms")
+  if fps_num == 60 && fps_den == 1 {
+    if n_clips == 2 && per_clip == 9 {
+      expect(near(got_pics[9].pts_us, 150000L, 500L), tag + ": 9+9 frame 9 at 150ms")
+    } else if n_clips == 12 && per_clip == 1 {
+      expect(near(got_pics[11].pts_us, 183000L, 500L), tag + ": 12x1 frame 11 at 183ms")
+    } else if n_clips == 3 && per_clip == 4 {
+      expect(near(got_pics[5].pts_us, 83000L, 500L) && near(got_pics[10].pts_us, 167000L, 500L), tag + ": 3x4 frame 5=83ms 10=167ms")
+    }
+  } else if fps_num == 90 && fps_den == 1 && n_clips == 18 && per_clip == 6 {
+    expect(near(got_pics[47].pts_us, 522000L, 500L), tag + ": 90fps 18x6 frame 47 at 522ms")
+  } else if fps_num == 30000 && fps_den == 1001 && n_clips == 28 && per_clip == 16 {
+    expect(near(got_pics[263].pts_us, 8775000L, 500L), tag + ": 29.97fps 28x16 frame 263 at 8775ms")
   }
   clean(dir, names)
 }
 
-test "copy: Matroska 60fps CFR join, PNG video, VFR, and SubRip" {
-  // 1. FFV1 level=3 (9+9 and 12x1)
-  check_mkv_cfr_join(tmp_dir(), "ffv1l3", "ffv1", "yuv420p", [("level", "3")], 2, 9, false)
-  check_mkv_cfr_join(tmp_dir(), "ffv1l3_12", "ffv1", "yuv420p", [("level", "3")], 12, 1, false)
-  // 2. FFV1 level=1 (9+9 and 12x1, packet hashes match source)
-  check_mkv_cfr_join(tmp_dir(), "ffv1l1", "ffv1", "yuv420p", [("level", "1")], 2, 9, false)
-  check_mkv_cfr_join(tmp_dir(), "ffv1l1_12", "ffv1", "yuv420p", [("level", "1")], 12, 1, false)
-  // 3. PNG/rgb24 (9+9 and 12x1, pixels match)
+test "copy: Matroska CFR join, PNG video, VFR, and SubRip" {
+  // 1. FFV1 level=3 (60fps 9+9, 12x1, 3x4, 6x2)
+  check_mkv_cfr_join(tmp_dir(), "ffv1l3", "ffv1", "yuv420p", [("level", "3")], 60, 1, 2, 9, false)
+  check_mkv_cfr_join(tmp_dir(), "ffv1l3_12", "ffv1", "yuv420p", [("level", "3")], 60, 1, 12, 1, false)
+  check_mkv_cfr_join(tmp_dir(), "ffv1l3_3x4", "ffv1", "yuv420p", [("level", "3")], 60, 1, 3, 4, false)
+  check_mkv_cfr_join(tmp_dir(), "ffv1l3_6x2", "ffv1", "yuv420p", [("level", "3")], 60, 1, 6, 2, false)
+  // 2. NTSC and 90fps FFV1 level=3 (single rounding and bidirectional end_us)
+  check_mkv_cfr_join(tmp_dir(), "ffv1l3_23976", "ffv1", "yuv420p", [("level", "3")], 24000, 1001, 2, 9, false)
+  check_mkv_cfr_join(tmp_dir(), "ffv1l3_2997", "ffv1", "yuv420p", [("level", "3")], 30000, 1001, 2, 9, false)
+  check_mkv_cfr_join(tmp_dir(), "ffv1l3_5994", "ffv1", "yuv420p", [("level", "3")], 60000, 1001, 2, 9, false)
+  check_mkv_cfr_join(tmp_dir(), "ffv1l3_90", "ffv1", "yuv420p", [("level", "3")], 90, 1, 18, 6, false)
+  check_mkv_cfr_join(tmp_dir(), "ffv1l3_2997_28x16", "ffv1", "yuv420p", [("level", "3")], 30000, 1001, 28, 16, false)
+  // 3. FFV1 level=1 (9+9 and 12x1, packet hashes match source)
+  check_mkv_cfr_join(tmp_dir(), "ffv1l1", "ffv1", "yuv420p", [("level", "1")], 60, 1, 2, 9, false)
+  check_mkv_cfr_join(tmp_dir(), "ffv1l1_12", "ffv1", "yuv420p", [("level", "1")], 60, 1, 12, 1, false)
+  // 4. PNG/rgb24 (9+9 and 12x1, pixels match)
   if has_encoder("png") {
-    check_mkv_cfr_join(tmp_dir(), "png", "png", "rgb24", [], 2, 9, true)
-    check_mkv_cfr_join(tmp_dir(), "png_12", "png", "rgb24", [], 12, 1, true)
+    check_mkv_cfr_join(tmp_dir(), "png", "png", "rgb24", [], 60, 1, 2, 9, true)
+    check_mkv_cfr_join(tmp_dir(), "png_12", "png", "rgb24", [], 60, 1, 12, 1, true)
   }
   // 4. VFR FFV1 MKV preserves timing
   let dir = tmp_dir()
@@ -2676,7 +2692,10 @@ test "copy: Matroska 60fps CFR join, PNG video, VFR, and SubRip" {
   }
   ok_or_panic(remux(vo, [clip(va), clip(vb)]), "remux vfr")
   let vp = shown_pictures(vo)
-  expect(vp.length() == 24 && vp[23].pts_us >= 2330000L, "vfr kept pacing")
+  expect(vp.length() == 24 && vp[23].pts_us > 2330000L, "vfr kept pacing")
+  for i in 1..<24 {
+    expect(vp[i].pts_us > vp[i - 1].pts_us, "vfr strictly increasing " + i.to_string())
+  }
   clean(dir, ["vfr_a.mkv", "vfr_b.mkv", "vfr_out.mkv"])
 
   // 5. FFV1 + SubRip MKV (2 clips x 9 frames + 1 subtitle packet)
@@ -2686,9 +2705,9 @@ test "copy: Matroska 60fps CFR join, PNG video, VFR, and SubRip" {
     let sb = sd + "/sb.mkv"
     let sr = sd + "/sr.mkv"
     let so = sd + "/so.mkv"
-    write_mkv_cfr(sa, "ffv1", "yuv420p", [("level", "3")], 0, 9, true)
-    write_mkv_cfr(sb, "ffv1", "yuv420p", [("level", "3")], 9, 9, true)
-    write_mkv_cfr(sr, "ffv1", "yuv420p", [("level", "3")], 0, 18, false)
+    write_mkv_cfr(sa, "ffv1", "yuv420p", [("level", "3")], 60, 1, 0, 9, true)
+    write_mkv_cfr(sb, "ffv1", "yuv420p", [("level", "3")], 60, 1, 9, 9, true)
+    write_mkv_cfr(sr, "ffv1", "yuv420p", [("level", "3")], 60, 1, 0, 18, false)
     ok_or_panic(remux(so, [clip(sa), clip(sb)], streams=Streams::All), "remux sub")
     let info = ok_or_panic(probe(so), "probe sub")
     expect(info.streams.length() == 2, "2 streams kept")

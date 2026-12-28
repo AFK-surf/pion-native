@@ -98,7 +98,8 @@ test "a lane keeps every message whole and lets only pieces wait" {
     let lane = Lane::outgoing(0L)
     let bucket = Bucket::new()
     bucket.set_rate(3000000L)
-    let mut out = Bytes::new(0)
+    let out = Bytes::new(wire.length())
+    let mut sent = 0
     let mut from = 0
     let mut now = 0L
     while from < wire.length() || lane.size > 0 {
@@ -109,7 +110,8 @@ test "a lane keeps every message whole and lets only pieces wait" {
         from = from + data.length()
         if lane.size == 0 && below(2) == 0 {
           lane.feed(data, false)
-          out = out.concat(data)
+          data.blit_to(out, 0, sent, data.length())
+          sent = sent + data.length()
         } else {
           lane.feed(data, true)
         }
@@ -119,12 +121,14 @@ test "a lane keeps every message whole and lets only pieces wait" {
         let ready = lane.ready(bucket, share, now)
         if ready.length() == 0 { break }
         let taken = 1 + below(ready.length())
-        out = out.concat(ready.slice(0, taken))
+        ready.blit_to(out, 0, sent, taken)
+        sent = sent + taken
         lane.moved(bucket, taken, now)
         share = if share > taken { share - taken } else { 0 }
       }
       expect(lane.urgent.first() is None || lane.begun is Some(_), "something urgent waits for nothing")
     }
+    expect(sent == out.length(), "bytes are missing")
     // Take the messages out again: each is whole, and those of a kind are in their order.
     let mut at = 0
     let mut last_piece = -1

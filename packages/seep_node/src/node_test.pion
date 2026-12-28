@@ -163,10 +163,11 @@ fn bind_node(
   }
 }
 
-fn poll_pair_until(w : World, a : SeepNode, b : SeepNode, timeout_ms : Int64, pred : () -> Bool) -> Bool {
+///| `ahead` is by how many µs the clock of the two is ahead of the real one (`live_through`).
+fn poll_pair_until(w : World, a : SeepNode, b : SeepNode, timeout_ms : Int64, pred : () -> Bool, ahead : Int64 = 0L) -> Bool {
   let dl = now_ms() + timeout_ms
   while now_ms() < dl {
-    let t = now_us()
+    let t = now_us() + ahead
     expect(a.poll(w, t).is_ok(), "poll A")
     expect(b.poll(w, t).is_ok(), "poll B")
     if pred() { return true }
@@ -533,7 +534,43 @@ test "multi-group multiplexing over single QUIC connection and SQLite recovery" 
 // ---------------------------------------------------------------------------------------------
 // Long idle keep-alive and immediate post-idle sync
 // ---------------------------------------------------------------------------------------------
-test "idle past 10 seconds keeps connection alive and syncs immediately" (w : World) {
+
+///| How many of the bytes that either of the two sent on their connection have not come to the other one.
+fn on_the_way(a : SeepNode, a_conn : UInt64, b : SeepNode, b_conn : UInt64) -> (Int64, Int64) {
+  guard a.driver.connection_stats(a_conn) is Some(sa) && b.driver.connection_stats(b_conn) is Some(sb) else {
+    panic("the connection is gone")
+  }
+  ((sa.bytes_sent - sb.bytes_received).to_int64(), (sb.bytes_sent - sa.bytes_received).to_int64())
+}
+
+///| Both nodes live through `span_ms` by a clock of their own. It runs ahead of the real one, 25 ms at a time, but only once
+///| all that either sent has come to the other: so nothing is late on a slow machine. What the system lost on the way
+///| holds it up for 100 ms. Returns by how many µs it is ahead in the end.
+fn live_through(w : World, a : SeepNode, b : SeepNode, span_ms : Int64) -> Int64 {
+  guard a.active_conn_of(b.id()) is Some(a_conn) && b.active_conn_of(a.id()) is Some(b_conn) else { panic("not connected") }
+  let mut ahead = 0L
+  let mut lost = (0L, 0L)
+  let mut since = now_ms()
+  while ahead < span_ms * 1000L {
+    let t = now_us() + ahead
+    expect(a.poll(w, t).is_ok(), "poll A after " + (ahead / 1000L).to_string() + " ms")
+    expect(b.poll(w, t).is_ok(), "poll B after " + (ahead / 1000L).to_string() + " ms")
+    expect(a.active_conn_of(b.id()) == Some(a_conn) && b.active_conn_of(a.id()) == Some(b_conn),
+      "the connection ended after " + (ahead / 1000L).to_string() + " ms")
+    let left = on_the_way(a, a_conn, b, b_conn)
+    if left == lost {
+      ahead = ahead + 25000L
+      since = now_ms()
+    } else if now_ms() - since >= 100L {
+      lost = left
+    } else {
+      sleep_ms(w, 1)
+    }
+  }
+  ahead
+}
+
+test "a connection outlives its limit of 30 s without a word and syncs at once" (w : World) {
   let domain = test_domain()
   let id_a = make_identity(domain, 1500)
   let id_b = make_identity(domain, 1600)
@@ -560,22 +597,16 @@ test "idle past 10 seconds keeps connection alive and syncs immediately" (w : Wo
         _ => false
       }
     }),
-    "initial sync before 10s idle",
+    "the first sync",
   )
 
-  // Stay completely idle for 10.5 seconds while driving keep-alive polls.
-  let idle_until = now_ms() + 10500L
-  while now_ms() < idle_until {
-    let t = now_us()
-    expect(node_a.poll(w, t).is_ok(), "idle poll A")
-    expect(node_b.poll(w, t).is_ok(), "idle poll B")
-    expect(node_a.is_peer_connected(node_b.id()), "connection stayed alive during 10s idle")
-    sleep_ms(w, 25)
-  }
+  // Nobody writes anything for 45 s: without its keep-alives the connection ends after 30.
+  let ahead = live_through(w, node_a, node_b, 45000L)
 
-  // Write Delta 2 after > 10s idle and verify immediate sync (< 1000 ms).
+  // What is written then goes over the same connection, and at once.
+  let t = now_us() + ahead
   expect(
-    node_a.apply_local_delta(w, gid, make_text_delta(id_a.device_card().actor_id(), 2L, "t6/2", "v", "after-10s-idle"), now_us()).is_ok(),
+    node_a.apply_local_delta(w, gid, make_text_delta(id_a.device_card().actor_id(), 2L, "t6/2", "v", "after-idle"), t).is_ok(),
     "delta 2 after idle",
   )
   expect(
@@ -584,12 +615,12 @@ test "idle past 10 seconds keeps connection alive and syncs immediately" (w : Wo
         (Ok(pa), Ok(pb)) => pa == pb
         _ => false
       }
-    }),
-    "immediate sync succeeded after > 10s idle",
+    }, ahead=ahead),
+    "synced at once",
   )
 
-  node_a.close(w, now_us())
-  node_b.close(w, now_us())
+  node_a.close(w, now_us() + ahead)
+  node_b.close(w, now_us() + ahead)
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -417,7 +417,7 @@ aio_none() {
     "$DIR/aio_none"
 }
 
-# `--isolate` gives each test a process, and they then run side by side: one of seep_node's is idle for 10 s.
+# `--isolate` gives each test a process, and they then run side by side: most of seep_node's do little but wait.
 run_udp_pkg() { # pkg
   if [ "$(uname -s)" = Linux ]; then set -- "$1" --isolate; fi
   no_failed "$PIONC" test --json --package "$@" .

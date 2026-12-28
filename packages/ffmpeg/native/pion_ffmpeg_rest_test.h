@@ -139,6 +139,22 @@ static void test_rest_of_frame(void) {
         EQ(pion_ffmpeg_reader_close(r), 0);
         EQ(remove(path), 0);
     }
+    if (can_lay("piece.mpg", "mpeg2video", "mp2")) {
+        // A seek into a pack can give the decoder the end of one MP2 frame and only
+        // the beginning of the next. The packet can be larger than a whole frame.
+        make_frames(at(path, "piece.mpg"), NAMES("\0\0mpeg2video\0\0g=12\0mp2\0b=384000\n"), 1000000, AHEAD_FRAMES);
+        const int64_t to = 1947617;
+        int64_t r = reader(path, 0, 1), info[16];
+        CHECK(r > 0);
+        EQ(pion_ffmpeg_reader_seek(r, to), 0);
+        uint8_t *out = NULL;
+        CHECK(pion_ffmpeg_reader_next(r, &out, info) > 0);
+        EQ(info[0], PION_FFMPEG_KIND_AUDIO);
+        CHECK(info[1] <= to && info[1] + info[2] > to);
+        pion_ffmpeg_free(out);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        EQ(remove(path), 0);
+    }
     if (can_lay("piece.vob", "mpeg2video", "ac3")) {
         // At this rate nine frames fit in a pack. The first sound after the jump used to be a frame
         // late until the next pack, giving two at 5.760 s. At 48 kHz a frame is exactly 32 ms.

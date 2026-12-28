@@ -24,7 +24,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 CC=${CC:-cc}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/pion-native-c-suite.XXXXXX")
-ALL_PKGS="sqlite udp tcp aio netwatch fs_ops opus keyring audio_loopback audio_out zstd win_ops gpu sysproxy whisper ffmpeg"
+ALL_PKGS="sqlite udp tcp aio netwatch fs_ops opus keyring audio_loopback audio_out zstd win_ops gpu sysproxy whisper ffmpeg updater_sys"
 PKGS=${*:-$ALL_PKGS}
 
 trap 'wait; rm -rf "$WORK"' EXIT
@@ -281,6 +281,7 @@ libs_for() {
     audio_loopback) echo "$(on_darwin "-framework CoreAudio -framework CoreFoundation -lobjc" -ldl) -lm -lpthread" ;;
     audio_out) echo "$(on_darwin "-framework AudioToolbox -framework CoreAudio -framework CoreFoundation" -ldl) -lm -lpthread" ;;
     gpu) echo "$GPU_FLAGS -lpthread" ;;
+    updater_sys) echo "$(on_darwin "-framework AppKit -framework Foundation -framework Security -lobjc" -ldl) -lm -lpthread" ;;
     *) echo "-lpthread" ;;
   esac
 }
@@ -297,6 +298,7 @@ defs_for() {
     opus) echo "-DPION_OPUS_BUNDLED" ;;
     tcp) echo "-DPION_TCP_TESTING" ;;
     udp) echo "-DPION_UDP_TESTING" ;;
+    updater_sys) echo "-DPION_UPDATER_SYS_TESTING $(on_darwin -fobjc-arc "")" ;;
     win_ops) echo "-DPION_WIN_OPS_TESTING" ;;
     whisper) echo "-DPION_WHISPER_TESTING" ;;
   esac
@@ -306,6 +308,7 @@ defs_for() {
 srcs_for() {
   case "$1" in
     gpu) echo "$GPU_SRCS" ;;
+    updater_sys) echo "pion_updater_sys_posix.c $(on_darwin pion_updater_sys_mac.m "")" ;;
     whisper) echo "pion_whisper_fake.c" ;;
   esac
 }
@@ -782,6 +785,7 @@ ios_package() { # pkg
     aio) ios_source aio aio "$ROOT/packages/aio/native/pion_aio.c" -std=c11 -fsyntax-only ;; # no assembly there: it has no `Fibers`
     zstd) ;; # its library is not in the iOS SDK
     ffmpeg) ;; # nor is FFmpeg
+    updater_sys) ;; # an app of iOS is updated by its store alone
     *)
       ios_source "$1" "$1" "$ROOT/packages/$1/native/pion_$1.c" -std=c11 ;;
   esac

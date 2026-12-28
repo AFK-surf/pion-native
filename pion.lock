@@ -9,10 +9,24 @@ rev = "54d106c302080b613f141baa24fc182a939bd25b"
 subdir = "packages/base64"
 
 [[package]]
+name = "base64"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:updater-v0.3.9"
+rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0"
+subdir = "packages/base64"
+
+[[package]]
 name = "crypto"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:54d106c302080b613f141baa24fc182a939bd25b"
 rev = "54d106c302080b613f141baa24fc182a939bd25b"
+subdir = "packages/crypto"
+
+[[package]]
+name = "crypto"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:updater-v0.3.9"
+rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0"
 subdir = "packages/crypto"
 
 [[package]]
@@ -28,6 +42,13 @@ git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:54d106c302080b613f141baa24fc182a939bd25b"
 rev = "54d106c302080b613f141baa24fc182a939bd25b"
 subdir = "packages/dstate_sync"
+
+[[package]]
+name = "flate"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:updater-v0.3.9"
+rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0"
+subdir = "packages/flate"
 
 [[package]]
 name = "gpu"
@@ -125,6 +146,13 @@ name = "updater"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:54d106c302080b613f141baa24fc182a939bd25b"
 rev = "54d106c302080b613f141baa24fc182a939bd25b"
+subdir = "packages/updater"
+
+[[package]]
+name = "updater"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:updater-v0.3.9"
+rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0"
 subdir = "packages/updater"
 
 [[package]]

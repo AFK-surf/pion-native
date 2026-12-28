@@ -1,0 +1,37 @@
+[package]
+name = "updater_sys"
+version = "0.1.0"
+license = "MIT"
+description = "What a program needs of the system to update itself: swaps a macOS app bundle in one step (RENAME_SWAP) and replaces directories on Windows by renames, checks code signatures, starts programs and tells whether they still run, hashes files, fetches a file over HTTPS, locks its state, writes files that survive a crash, and tells whether a package manager, a store or a container manages the install"
+
+[dependencies]
+
+[link.macos]
+c_sources = [
+  "native/pion_updater_sys.c",
+  "native/pion_updater_sys_posix.c",
+  "native/pion_updater_sys_mac.m",
+]
+cc_flags = ["-fobjc-arc", "-O2", "-Inative"]
+frameworks = [
+  "AppKit",
+  "Foundation",
+  "Security",
+]
+libs = ["objc"]
+
+[link.linux]
+c_sources = [
+  "native/pion_updater_sys.c",
+  "native/pion_updater_sys_posix.c",
+]
+cc_flags = ["-O2", "-Inative", "-pthread"]
+libs = ["pthread", "m", "dl"]
+
+[link.windows]
+c_sources = [
+  "native/pion_updater_sys.c",
+  "native/pion_updater_sys_win.c",
+]
+cc_flags = ["-O2", "-Inative", "-D_CRT_SECURE_NO_WARNINGS"]
+libs = ["winhttp", "bcrypt", "userenv", "advapi32", "shell32", "kernel32"]

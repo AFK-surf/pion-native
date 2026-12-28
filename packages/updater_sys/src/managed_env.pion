@@ -1,0 +1,228 @@
+// What an install is managed by. An updater must leave alone what a container image, a package manager or a store put
+// there, and must not itself start again what a service manager starts again.
+
+#derive(Eq)
+pub enum StoreKind {
+  MacAppStore
+  MicrosoftStore
+  Snap
+  Flatpak
+}
+
+#derive(Eq)
+pub enum ManagedEnv {
+  /// Nobody else's: the updater may replace it and start it again.
+  SelfManaged
+  /// Any container (Docker, Podman, Compose): updated by a new image.
+  Docker
+  Kubernetes
+  /// In a Homebrew Cellar or Caskroom.
+  Homebrew
+  /// A service of systemd, which starts it again.
+  Systemd
+  /// A job of launchd (an agent or a daemon, not an app a person opened), which starts it again.
+  Launchd
+  Store(StoreKind)
+}
+
+/// What `classify_env` decides from.
+pub struct EnvFacts {
+  /// `os_name()`: "darwin", "linux" or "windows".
+  os : String
+  /// The program's own file, with its symbolic links resolved.
+  exe_path : String
+  /// `<env_prefix>_MANAGED_BY`, "" where it is not set.
+  told : String
+  /// `/.dockerenv` or `/run/.containerenv` is there.
+  container_file : Bool
+  /// `KUBERNETES_SERVICE_HOST` is set.
+  kubernetes_host : Bool
+  /// `/.flatpak-info` is there.
+  flatpak_file : Bool
+  /// The app's bundle holds a receipt of the Mac App Store.
+  store_receipt : Bool
+  pid : Int64
+  ppid : Int64
+  /// The name of the parent process (Linux), "" where it cannot be told.
+  parent_name : String
+  /// `SYSTEMD_EXEC_PID`, "" where it is not set.
+  systemd_exec_pid : String
+  /// `INVOCATION_ID` is set.
+  invocation_id : Bool
+  /// `XPC_SERVICE_NAME`, "" where it is not set.
+  xpc_service : String
+}
+
+/// "self", "docker", "kubernetes", "homebrew", "systemd", "launchd", "mac-app-store", "microsoft-store", "snap" or
+/// "flatpak".
+pub fn ManagedEnv::name(self : ManagedEnv) -> String {
+  match self {
+    ManagedEnv::SelfManaged => "self"
+    ManagedEnv::Docker => "docker"
+    ManagedEnv::Kubernetes => "kubernetes"
+    ManagedEnv::Homebrew => "homebrew"
+    ManagedEnv::Systemd => "systemd"
+    ManagedEnv::Launchd => "launchd"
+    ManagedEnv::Store(StoreKind::MacAppStore) => "mac-app-store"
+    ManagedEnv::Store(StoreKind::MicrosoftStore) => "microsoft-store"
+    ManagedEnv::Store(StoreKind::Snap) => "snap"
+    ManagedEnv::Store(StoreKind::Flatpak) => "flatpak"
+  }
+}
+
+/// Whether the updater may put another build in place. Where not, it can only tell the person how to update.
+pub fn ManagedEnv::allows_self_update(self : ManagedEnv) -> Bool {
+  match self {
+    ManagedEnv::SelfManaged | ManagedEnv::Systemd | ManagedEnv::Launchd => true
+    _ => false
+  }
+}
+
+/// Whether someone else starts the program again once it ended: a second start would run it twice.
+pub fn ManagedEnv::is_supervised(self : ManagedEnv) -> Bool {
+  match self {
+    ManagedEnv::Systemd | ManagedEnv::Launchd | ManagedEnv::Docker | ManagedEnv::Kubernetes => true
+    _ => false
+  }
+}
+
+fn env_told(name : String) -> Option[ManagedEnv] {
+  if name == "self" || name == "standalone" {
+    Some(ManagedEnv::SelfManaged)
+  } else if name == "docker" || name == "compose" {
+    Some(ManagedEnv::Docker)
+  } else if name == "kubernetes" || name == "k8s" {
+    Some(ManagedEnv::Kubernetes)
+  } else if name == "homebrew" || name == "brew" {
+    Some(ManagedEnv::Homebrew)
+  } else if name == "systemd" {
+    Some(ManagedEnv::Systemd)
+  } else if name == "launchd" {
+    Some(ManagedEnv::Launchd)
+  } else {
+    None
+  }
+}
+
+/// `path` as Windows compares it: `\\` between its parts, ASCII letters small.
+fn windows_name(path : String) -> String {
+  let sb = StringBuilder::new()
+  let raw = path.to_bytes()
+  for i in 0..<raw.length() {
+    let b = raw[i].to_int()
+    sb.write_byte((if b == 47 { 92 } else if b >= 65 && b <= 90 { b + 32 } else { b }).to_byte())
+  }
+  sb.to_string()
+}
+
+/// The package manager or store whose place `path` lies in, by its name alone; none for any other. `path` with its
+/// symbolic links resolved: `/opt/homebrew/bin/x` says nothing, the file in the Cellar it leads to does. An app that a
+/// Homebrew cask put in `/Applications` is not told from any other there.
+pub fn path_owner(path : String, os : String) -> Option[ManagedEnv] {
+  if os == "windows" {
+    if windows_name(path).contains("\\windowsapps\\") {
+      return Some(ManagedEnv::Store(StoreKind::MicrosoftStore))
+    }
+    return None
+  }
+  if path.contains("/Cellar/") || path.contains("/Caskroom/") { return Some(ManagedEnv::Homebrew) }
+  if os == "linux" && (path.starts_with("/snap/") || path.starts_with("/var/lib/snapd/snap/")) {
+    return Some(ManagedEnv::Store(StoreKind::Snap))
+  }
+  None
+}
+
+/// The outermost bundle (`….app`) that `path` is or lies in.
+fn bundle_of(path : String) -> Option[String] {
+  let raw = (path + "/").to_bytes()
+  let dot_app = ".app/".to_bytes()
+  for i in 1..=(raw.length() - dot_app.length()) {
+    let mut same = true
+    for j in 0..<dot_app.length() {
+      if raw[i + j] != dot_app[j] {
+        same = false
+        break
+      }
+    }
+    if same { return Some(raw.slice(0, i + dot_app.length() - 1).to_string()) }
+  }
+  None
+}
+
+/// Pure. What was told comes first, then what holds the whole program (a container, a store, a package manager), and
+/// only then who started it. What a service manager leaves in the environment is handed down to every descendant, so it
+/// counts only where this very process is the one that was started.
+pub fn classify_env(f : EnvFacts) -> ManagedEnv {
+  match env_told(f.told) {
+    Some(e) => return e
+    None => ()
+  }
+  if f.kubernetes_host { return ManagedEnv::Kubernetes }
+  if f.container_file { return ManagedEnv::Docker }
+  if f.flatpak_file { return ManagedEnv::Store(StoreKind::Flatpak) }
+  if f.store_receipt { return ManagedEnv::Store(StoreKind::MacAppStore) }
+  match path_owner(f.exe_path, f.os) {
+    Some(e) => return e
+    None => ()
+  }
+  if f.os == "linux" {
+    let started = if f.systemd_exec_pid != "" {
+      f.systemd_exec_pid == f.pid.to_string()
+    } else {
+      f.invocation_id && f.parent_name == "systemd"
+    }
+    if started { return ManagedEnv::Systemd }
+  }
+  let by_launchd = f.xpc_service != "" && f.xpc_service != "0" && !f.xpc_service.starts_with("application.")
+  if f.os == "darwin" && f.ppid == 1L && by_launchd { return ManagedEnv::Launchd }
+  ManagedEnv::SelfManaged
+}
+
+/// Whether the app at `path`, or the one it lies in, came from the Mac App Store.
+fn has_store_receipt(path : String) -> Bool {
+  match bundle_of(path) {
+    Some(app) => exists(app + "/Contents/_MASReceipt/receipt")
+    None => false
+  }
+}
+
+/// What this process is managed by. `<env_prefix>_MANAGED_BY` says it outright, for an image or a formula that knows:
+/// `self`, `docker`, `kubernetes`, `homebrew`, `systemd` or `launchd`; anything else there is as if it were not set.
+pub fn detect_managed_env(env_prefix : String = DEFAULT_ENV_PREFIX) -> ManagedEnv {
+  let os = os_name()
+  let exe = pid_exe_path(pid()).unwrap_or("")
+  let prefix = if env_prefix == "" { DEFAULT_ENV_PREFIX } else { env_prefix }
+  let parent = if os == "linux" {
+    match read_file_prefix("/proc/" + ppid().to_string() + "/comm", 64) {
+      Some(b) => b.to_string().trim()
+      None => ""
+    }
+  } else {
+    ""
+  }
+  classify_env(EnvFacts::{
+    os,
+    exe_path: exe,
+    told: getenv(prefix + "_MANAGED_BY").unwrap_or(""),
+    container_file: os == "linux" && (exists("/.dockerenv") || exists("/run/.containerenv")),
+    kubernetes_host: getenv("KUBERNETES_SERVICE_HOST").unwrap_or("") != "",
+    flatpak_file: os == "linux" && exists("/.flatpak-info"),
+    store_receipt: os == "darwin" && has_store_receipt(exe),
+    pid: pid(),
+    ppid: ppid(),
+    parent_name: parent,
+    systemd_exec_pid: getenv("SYSTEMD_EXEC_PID").unwrap_or(""),
+    invocation_id: getenv("INVOCATION_ID").unwrap_or("") != "",
+    xpc_service: getenv("XPC_SERVICE_NAME").unwrap_or(""),
+  })
+}
+
+/// Who else the install at `path` belongs to, whoever runs this: an updater must not write there. None where nobody is
+/// known to.
+pub fn install_owner(path : String) -> Option[ManagedEnv] {
+  let os = os_name()
+  match path_owner(path, os) {
+    Some(e) => Some(e)
+    None => if os == "darwin" && has_store_receipt(path) { Some(ManagedEnv::Store(StoreKind::MacAppStore)) } else { None }
+  }
+}

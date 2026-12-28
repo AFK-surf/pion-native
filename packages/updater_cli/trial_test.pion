@@ -1,0 +1,600 @@
+// The health rules of `trial.pion`, end to end through the fixed Windows layout (`apply_fixed.pion`, which is plain
+// renames and so runs anywhere), and that layout itself. The programs are shell scripts.
+
+import "updater_pkg"
+import "updater_sys"
+
+/// `<root>/app` with build 200 in `current`, and the archive of build 201 beside it.
+fn fixed_root(tag : String) -> String {
+  let root = make_temp_root(tag)
+  let current = join_path(root, "app/current")
+  let _ = updater_sys::mkdir_p(current)
+  let _ = updater_sys::write_text_atomic(join_path(current, "App.exe"), "v200")
+  let _ = updater_sys::write_text_atomic(join_path(current, "app-updater.exe"), "helper")
+  write_build_id_marker(current, 200L)
+  write_app_zip(root, "201", "2.0.1")
+  root
+}
+
+fn write_app_zip(root : String, build : String, version : String) -> Unit {
+  let top = "App-" + build
+  let zip = make_test_zip([
+    (top + "/App.exe", ("#!/bin/sh\necho App " + version + "\n").to_bytes(), 0x81ED, None),
+    (top + "/app-updater.exe", "helper".to_bytes(), 0x81ED, None),
+    (top + "/lib/new.dll", "new".to_bytes(), 0x81A4, None),
+  ])
+  debug_assert(updater_sys::write_file_atomic(join_path(root, build + ".zip"), zip), "write the archive of " + build)
+}
+
+let SAY_WELL : String = "printf '{\"build\":%s,\"pid\":%s,\"nonce\":\"%s\",\"recordedAt\":1000}\\n' \"$INVAR_UPDATER_BUILD\" \"$$\" \"$INVAR_UPDATER_NONCE\" > \"$INVAR_UPDATER_STATE_DIR/health.json\"\n"
+
+/// What `migration-barrier` writes for build 201 once it is granted.
+let RAISE_BARRIER : String = "cp \"$INVAR_UPDATER_STATE_DIR/barrier-201\" \"$INVAR_UPDATER_STATE_DIR/migration_barrier.json\"\n"
+
+/// `apply-win --root` of build 201 (or `build`), whose program is `trial`; every opening is written to `opened.log` first.
+fn apply_fixed(root : String, trial : String, more : Array[String], build : String = "201") -> Int {
+  let app = join_path(root, "app")
+  let state_dir = join_path(app, "state")
+  let _ = updater_sys::mkdir_p(state_dir)
+  let zip = join_path(root, build + ".zip")
+  let barrier = updater_pkg::lkg_to_json_string(updater_pkg::LkgRecord::{ build: 201L, updated_at: 1000L }).unwrap_or("")
+  debug_assert(updater_sys::write_text_atomic(join_path(state_dir, "barrier-201"), barrier), "write barrier-201")
+  let launcher = join_path(root, "launch.sh")
+  let script = "#!/bin/sh\necho \"$3\" >> '" + join_path(root, "opened.log") + "'\n[ \"$3\" = " + build + " ] || exit 0\n" + trial
+  debug_assert(updater_sys::write_text_atomic(launcher, script) && updater_sys::set_exec(launcher), "write launcher")
+  let args = [
+    "--root", app,
+    "--exe-name", "App.exe",
+    "--archive", zip,
+    "--sha256", updater_sys::file_sha256(zip).unwrap_or(""),
+    "--build", build,
+    "--launch-cmd", launcher,
+  ]
+  for a in more { args.push(a) }
+  cmd_apply_win(args)
+}
+
+fn fixed_state(root : String) -> updater_pkg::UpdateMachine {
+  match load_state_strict(join_path(root, "app/state")) {
+    StateLoad::Loaded(st) => st
+    _ => {
+      debug_assert(false, "state.json loads")
+      fresh_machine(0L)
+    }
+  }
+}
+
+fn build_in(root : String, dir : String) -> Int64 {
+  read_build_id_marker(join_path(root, "app/" + dir)).unwrap_or(0L)
+}
+
+/// The openings, once there are `n`.
+fn openings(root : String, n : Int) -> String {
+  let log = join_path(root, "opened.log")
+  for _ in 0..<400 {
+    if updater_sys::file_size(log) >= (n * 4).to_int64() { break }
+    updater_sys::sleep_ms(5L)
+  }
+  updater_sys::read_file_text(log).unwrap_or("")
+}
+
+fn with_health_timeout(ms : String, run : () -> Int) -> Int {
+  let _ = updater_sys::setenv(ENV_TEST_HEALTH_TIMEOUT, ms)
+  let rc = run()
+  let _ = updater_sys::setenv(ENV_TEST_HEALTH_TIMEOUT, "")
+  rc
+}
+
+/// No directory of an update under way is left.
+fn is_tidy(root : String) -> Bool {
+  for name in updater_sys::list_dir(join_path(root, "app")) {
+    if name.starts_with(STAGE_PREFIX) || name == FIXED_STAGED { return false }
+  }
+  true
+}
+
+test "the fixed layout: the new build at the same path, the one before it kept in lkg" {
+  let root = fixed_root("fixed-ok")
+  debug_assert(apply_fixed(root, SAY_WELL + "sleep 0.2\n", ["--preflight-version", "2.0.1"]) == 0, "switched")
+  debug_assert(build_in(root, "current") == 201L && build_in(root, "lkg") == 200L, "201 is current, 200 lkg")
+  debug_assert(updater_sys::exists(join_path(root, "app/current/lib/new.dll")), "whole")
+  debug_assert(is_tidy(root), "nothing else is left")
+  let st = fixed_state(root)
+  debug_assert(st.phase == updater_pkg::UpdatePhase::Committed && st.current_build == 201L, "committed")
+  debug_assert(load_lkg(join_path(root, "app/state")) == Some(201L), "last known good")
+  debug_assert(cmd_recover(["--state-dir", join_path(root, "app/state")]) == 0 && build_in(root, "lkg") == 200L, "recover leaves lkg")
+  let _ = updater_sys::rm_rf(root)
+}
+
+test "a build that crashes is rolled back at once, and quarantined the second time only" {
+  let root = fixed_root("fixed-crash")
+  let t0 = updater_sys::mono_ms()
+  debug_assert(apply_fixed(root, "exit 1\n", []) == 1, "reported")
+  debug_assert(updater_sys::mono_ms() - t0 < 20000L, "not waited for: the limit is minutes")
+  debug_assert(build_in(root, "current") == 200L && is_tidy(root), "200 is back")
+  debug_assert(!updater_sys::exists(join_path(root, "app/current/lib")), "and nothing of 201")
+  let opened = openings(root, 2)
+  debug_assert(opened == "201\n200\n", "and opened: " + opened)
+  let st = fixed_state(root)
+  debug_assert(st.phase == updater_pkg::UpdatePhase::Idle && st.current_build == 200L, "settled")
+  debug_assert(st.bad_builds.length() == 0 && st.quarantined_versions.length() == 0, "one failure quarantines nothing")
+  debug_assert(apply_fixed(root, "exit 1\n", []) == 1, "tried again")
+  debug_assert(build_in(root, "current") == 200L, "200 is back again")
+  debug_assert(updater_pkg::is_bad_build(fixed_state(root), 201L), "quarantined")
+  let accept = join_path(root, "accept")
+  debug_assert(apply_fixed(root, SAY_WELL, ["--accept-file", accept]) == 1 && !updater_sys::exists(accept), "refused before the app quits")
+  let _ = updater_sys::rm_rf(root)
+}
+
+test "a build that got well has a clean record" {
+  let root = fixed_root("fixed-mend")
+  let state_dir = join_path(root, "app/state")
+  debug_assert(apply_fixed(root, "exit 1\n", []) == 1, "failed once")
+  debug_assert(load_failures(state_dir).length() == 1, "written down")
+  debug_assert(apply_fixed(root, SAY_WELL + "sleep 0.2\n", []) == 0, "well the second time")
+  debug_assert(load_failures(state_dir).length() == 0, "forgotten")
+  let _ = updater_sys::rm_rf(root)
+}
+
+test "failures are counted once a trial, by build, and one that cannot be written down counts as the last" {
+  let dir = make_temp_root("ledger")
+  debug_assert(note_failure(dir, 7L, "a") == 1 && note_failure(dir, 7L, "a") == 1, "the same trial")
+  debug_assert(note_failure(dir, 8L, "b") == 1 && note_failure(dir, 7L, "c") == 2, "each build has its own")
+  forget_failures(dir, 7L)
+  debug_assert(note_failure(dir, 7L, "d") == 1 && note_failure(dir, 8L, "e") == 2, "forgotten alone")
+  for i in 0..<100 { let _ = note_failure(dir, (100 + i).to_int64(), "n") }
+  debug_assert(load_failures(dir).length() == MAX_FAILED_BUILDS, "bounded")
+  debug_assert(note_failure(dir, 199L, "m") == 2, "the newest are kept")
+  let _ = updater_sys::write_text_atomic(failures_path(dir), "x y z\n5 1\n-3 1 q\n9 1 r\n")
+  debug_assert(note_failure(dir, 9L, "s") == 2 && load_failures(dir).length() == 1, "lines that say nothing are skipped")
+  let file = join_path(dir, "file")
+  let _ = updater_sys::write_text_atomic(file, "")
+  debug_assert(note_failure(file, 7L, "a") == TRIAL_FAILURE_LIMIT, "no place to write")
+  let _ = updater_sys::rm_rf(dir)
+}
+
+test "a silent build has five minutes, whatever the host asks for" {
+  debug_assert(HEALTH_TIMEOUT_MS == 300000L && health_timeout_ms() == 300000L, "five minutes")
+  let root = fixed_root("fixed-slow")
+  // Well only after the 200 ms the host allows.
+  debug_assert(apply_fixed(root, "sleep 1\n" + SAY_WELL + "sleep 0.2\n", ["--health-timeout-ms", "200"]) == 0, "waited for")
+  let _ = updater_sys::rm_rf(root)
+}
+
+test "a build silent past the limit is ended and rolled back" {
+  let root = fixed_root("fixed-silent")
+  let pid_file = join_path(root, "pid")
+  let rc = with_health_timeout("400", fn() { apply_fixed(root, "echo $$ > '" + pid_file + "'\nexec sleep 60\n", []) })
+  debug_assert(rc == 1 && build_in(root, "current") == 200L, "rolled back")
+  let pid = parse_nonneg_i64(updater_sys::read_file_text(pid_file).unwrap_or("")).unwrap_or(0L)
+  debug_assert(pid > 0L && !updater_sys::pid_alive(pid), "ended")
+  let _ = updater_sys::rm_rf(root)
+}
+
+test "a receipt of another trial, build or process is none" {
+  let root = fixed_root("fixed-receipt")
+  let receipt = fn(build : String, pid : String, nonce : String) -> String {
+    "printf '{\"build\":%s,\"pid\":%s,\"nonce\":\"%s\",\"recordedAt\":1000}\\n' " + build + " " + pid + " \"" + nonce +
+    "\" > \"$INVAR_UPDATER_STATE_DIR/health.json\"\nsleep 0.15\n"
+  }
+  let wrong = receipt("200", "$$", "$INVAR_UPDATER_NONCE") + receipt("201", "$PPID", "$INVAR_UPDATER_NONCE") + receipt("201", "$$", "stale")
+  debug_assert(apply_fixed(root, wrong, []) == 1 && build_in(root, "current") == 200L, "rolled back")
+  let _ = updater_sys::rm_rf(root)
+}
+
+test "past the migration barrier a failed build stays, marked bad, and nothing puts an older one back" {
+  let root = fixed_root("fixed-barrier")
+  let state_dir = join_path(root, "app/state")
+  debug_assert(apply_fixed(root, RAISE_BARRIER + "exit 1\n", []) == 1, "reported")
+  debug_assert(build_in(root, "current") == 201L && build_in(root, "lkg") == 200L, "201 stays")
+  let st = fixed_state(root)
+  debug_assert(st.phase == updater_pkg::UpdatePhase::Idle && st.current_build == 201L, "as the current build")
+  debug_assert(updater_pkg::is_bad_build(st, 201L), "marked bad")
+  debug_assert(load_lkg(state_dir) != Some(201L), "and no last known good one")
+  updater_sys::sleep_ms(100L)
+  debug_assert(openings(root, 1) == "201\n", "nothing else was opened")
+  // The same trial, its watcher ended before it: `recover`, even forced.
+  let trial = updater_pkg::UpdateMachine::{
+    ..st,
+    phase: updater_pkg::UpdatePhase::Trial,
+    trial_build: 201L,
+    trial_nonce: "n",
+    trial_pid: 999999L,
+    current_build: 200L,
+    previous_build: 200L,
+    bad_builds: [],
+    target_path: join_path(root, "app/current"),
+    backup_path: join_path(root, "app/lkg"),
+  }
+  debug_assert(save_state(state_dir, trial), "on trial")
+  debug_assert(cmd_recover(["--state-dir", state_dir, "--force-rollback-trial"]) == 0, "recovered")
+  debug_assert(build_in(root, "current") == 201L, "201 stays")
+  debug_assert(fixed_state(root).current_build == 201L && updater_pkg::is_bad_build(fixed_state(root), 201L), "settled the same")
+  let _ = updater_sys::rm_rf(root)
+}
+
+test "a build past the migration barrier is not ended when its time is over, and does not hold up the next update" {
+  let root = fixed_root("fixed-migrating")
+  let state_dir = join_path(root, "app/state")
+  let pid_file = join_path(root, "pid")
+  let slow = RAISE_BARRIER + "echo \"$INVAR_UPDATER_NONCE\" > '" + join_path(root, "nonce") + "'\necho $$ > '" + pid_file + "'\nexec sleep 60\n"
+  let t0 = updater_sys::mono_ms()
+  let rc = with_health_timeout("400", fn() { apply_fixed(root, slow, []) })
+  debug_assert(rc == 1 && updater_sys::mono_ms() - t0 < 20000L, "reported, and in time")
+  let pid = parse_nonneg_i64(updater_sys::read_file_text(pid_file).unwrap_or("").replace("\n", "")).unwrap_or(0L)
+  debug_assert(pid > 0L && updater_sys::pid_alive(pid), "it runs on")
+  debug_assert(build_in(root, "current") == 201L && build_in(root, "lkg") == 200L, "201 stays")
+  let st = fixed_state(root)
+  debug_assert(st.phase == updater_pkg::UpdatePhase::Idle && st.current_build == 201L, "the trial is over")
+  debug_assert(updater_pkg::is_bad_build(st, 201L) && st.last_error.contains("no health receipt"), "marked bad, and why")
+  // What it says later changes nothing.
+  let nonce = updater_sys::read_file_text(join_path(root, "nonce")).unwrap_or("").replace("\n", "")
+  let late = cmd_commit_health(["--state-dir", state_dir, "--build", "201", "--pid", pid.to_string(), "--nonce", nonce])
+  debug_assert(late == 0 && cmd_recover(["--state-dir", state_dir]) == 0, "late")
+  debug_assert(fixed_state(root).phase == updater_pkg::UpdatePhase::Idle && build_in(root, "current") == 201L, "as it was")
+  let _ = updater_sys::terminate_pid(pid, 500L)
+  write_app_zip(root, "202", "2.0.2")
+  debug_assert(apply_fixed(root, SAY_WELL + "sleep 0.2\n", [], build="202") == 0, "the next update is taken")
+  debug_assert(build_in(root, "current") == 202L && fixed_state(root).current_build == 202L, "202 runs")
+  let _ = updater_sys::rm_rf(root)
+}
+
+test "migration-barrier is granted to the build on trial or the current one only, and never lowered" {
+  let root = make_temp_root("barrier")
+  let state_dir = join_path(root, "state")
+  let _ = updater_sys::mkdir_p(state_dir)
+  let ask = fn(build : Int64, nonce : String, pid : Int64) -> Int {
+    cmd_migration_barrier(["--state-dir", state_dir, "--build", build.to_string(), "--nonce", nonce, "--pid", pid.to_string()])
+  }
+  save_cut_update(state_dir, join_path(root, "t"), join_path(root, "s"), join_path(root, "b"), trial=true, trial_pid=4242L)
+  debug_assert(ask(801L, "other", 4242L) == 1, "another trial")
+  debug_assert(ask(800L, "trial-nonce", 4242L) == 1, "another build")
+  debug_assert(ask(801L, "trial-nonce", 4243L) == 1, "another process")
+  debug_assert(ask(801L, "", 4242L) == 1, "no nonce")
+  debug_assert(barrier_build(state_dir) == 0L, "nothing raised")
+  debug_assert(ask(801L, "trial-nonce", 4242L) == 0 && barrier_build(state_dir) == 801L, "the one on trial")
+  debug_assert(is_past_barrier(state_dir, fresh_machine(800L)) && !is_past_barrier(state_dir, fresh_machine(801L)), "past it")
+  let lock = match acquire_lock_wait(state_dir, 1000L) {
+    updater_sys::LockResult::Acquired(l) => Some(l)
+    _ => None
+  }
+  match (load_state_strict(state_dir), lock) {
+    (StateLoad::Loaded(st), Some(l)) => {
+      debug_assert(save_state(state_dir, rolling_back(st, "x", false)), "rolling back")
+      let _ = updater_sys::lock_release(l)
+    }
+    _ => debug_assert(false, "the trial loads")
+  }
+  debug_assert(ask(801L, "trial-nonce", 4242L) == 1, "too late: a rollback is under way")
+  debug_assert(save_state(state_dir, fresh_machine(790L)), "no update")
+  debug_assert(ask(790L, "", 4242L) == 0 && barrier_build(state_dir) == 801L, "never lowered")
+  let _ = updater_sys::write_text_atomic(barrier_path(state_dir), "torn")
+  debug_assert(is_past_barrier(state_dir, fresh_machine(900L)), "one that cannot be read lets nothing pass")
+  debug_assert(ask(790L, "", 4242L) == 0 && barrier_build(state_dir) == 790L, "the build that runs can read the data")
+  let _ = updater_sys::rm_rf(root)
+}
+
+test "launch-slot opens no slot older than the migration barrier" {
+  let root = slots_100_101("slot-barrier")
+  let state_dir = join_path(root, "state")
+  let exe = join_path(root, "releases/101/app")
+  let barrier = updater_pkg::lkg_to_json_string(updater_pkg::LkgRecord::{ build: 101L, updated_at: 1000L }).unwrap_or("")
+  let script = "#!/bin/sh\necho 101 >> '" + join_path(root, "opened.log") + "'\necho '" + barrier + "' > \"$INVAR_UPDATER_STATE_DIR/migration_barrier.json\"\nexit 1\n"
+  debug_assert(updater_sys::write_text_atomic(exe, script) && updater_sys::set_exec(exe), "101 migrates, then crashes")
+  debug_assert(launched(root) == "101", "101 opened, and nothing after it")
+  let st = slot_state(root)
+  debug_assert(st.current_build == 101L && updater_pkg::is_bad_build(st, 101L), "it stays, marked bad")
+  debug_assert(last_usable_build(root, state_dir, st, "app", []) == 101L, "the only one that may be opened")
+  debug_assert(last_usable_build(root, state_dir, st, "app", [101L]) == 0L, "never 100")
+  debug_assert(launched(root) == "101", "opened again at the next start")
+  put_slot(root, "102", "102", true)
+  debug_assert(cmd_stage_slot(slot_cmd(root, ["--build", "102"])) == 0 && launched(root) == "102", "a newer one replaces it")
+  let _ = updater_sys::rm_rf(root)
+}
+
+fn write_barrier(state_dir : String, build : Int64) -> Unit {
+  let text = updater_pkg::lkg_to_json_string(updater_pkg::LkgRecord::{ build, updated_at: 1000L }).unwrap_or("")
+  debug_assert(updater_sys::write_text_atomic(barrier_path(state_dir), text), "write the barrier")
+}
+
+test "launch-slot opens no build older than the migration barrier though the journal names it as the current one" {
+  let root = slots_100_101("slot-journal-old")
+  let state_dir = join_path(root, "state")
+  let journal = fresh_machine(100L)
+  write_barrier(state_dir, 101L)
+  // 100 the current one and 101 staged beside it, then 101 there with no word of it, then 100 alone.
+  debug_assert(launched(root) == "101", "the staged one is new enough")
+  debug_assert(save_state(state_dir, journal), "the journal names 100")
+  debug_assert(launched(root) == "101" && slot_state(root).current_build == 101L, "101 opened, and the current one again")
+  debug_assert(save_state(state_dir, journal), "the journal names 100")
+  let _ = updater_sys::rm_rf(join_path(root, "releases/101"))
+  let log = join_path(root, "opened.log")
+  let _ = updater_sys::rm_rf(log)
+  debug_assert(cmd_launch_slot(slot_cmd(root, [])) == 1, "said so")
+  updater_sys::sleep_ms(100L)
+  debug_assert(!updater_sys::exists(log), "nothing was opened")
+  let _ = updater_sys::rm_rf(root)
+}
+
+test "a staged build older than the migration barrier is not tried, nor one whose trial was cut off" {
+  let root = slots_100_101("slot-staged-old")
+  let state_dir = join_path(root, "state")
+  let staged = slot_state(root)
+  put_slot(root, "102", "102", true)
+  write_barrier(state_dir, 102L)
+  debug_assert(launched(root) == "102", "the only one that can read the data")
+  debug_assert(slot_state(root).current_build == 102L && slot_state(root).phase == updater_pkg::UpdatePhase::Idle, "settled on it")
+  debug_assert(load_failures(state_dir).length() == 0, "101 was not even tried, so nothing is held against it")
+  let cut_off = updater_pkg::enter_trial(staged, "n1", updater_sys::wall_unix()).unwrap_or(staged)
+  debug_assert(cut_off.phase == updater_pkg::UpdatePhase::Trial && save_state(state_dir, cut_off), "101 on trial")
+  debug_assert(launched(root) == "102" && slot_state(root).current_build == 102L, "not tried again")
+  let _ = updater_sys::rm_rf(root)
+}
+
+test "a trial that fails goes back to no build older than the migration barrier" {
+  let root = slots_100_101("slot-back-old")
+  let state_dir = join_path(root, "state")
+  let st = updater_pkg::set_trial_pid(updater_pkg::enter_trial(slot_state(root), "n1", updater_sys::wall_unix()).unwrap_or(slot_state(root)), 999999L)
+  debug_assert(st.phase == updater_pkg::UpdatePhase::Trial && save_state(state_dir, st), "101 on trial, its process gone")
+  write_barrier(state_dir, 101L)
+  let _ = updater_sys::write_text_atomic(join_path(root, "releases/101/app"), "#!/bin/sh\nexit 1\n")
+  let log = join_path(root, "opened.log")
+  let _ = updater_sys::rm_rf(log)
+  let _ = cmd_launch_slot(slot_cmd(root, []))
+  updater_sys::sleep_ms(100L)
+  debug_assert(!updater_sys::exists(log) && slot_state(root).current_build == 101L, "never 100")
+  let _ = updater_sys::rm_rf(root)
+}
+
+test "a migration barrier that cannot be read lets the newest build be opened and newer ones be staged, no older ones" {
+  let root = slots_100_101("slot-torn-barrier")
+  let state_dir = join_path(root, "state")
+  debug_assert(launched(root) == "101", "101 committed")
+  debug_assert(updater_sys::write_text_atomic(barrier_path(state_dir), "torn"), "torn")
+  put_slot(root, "105", "105", true)
+  debug_assert(launched(root) == "101", "the app still opens, and no slot that was never tried")
+  let _ = updater_sys::rm_rf(join_path(root, "releases/105"))
+  debug_assert(save_state(state_dir, fresh_machine(100L)), "the journal names 100")
+  debug_assert(launched(root) == "101", "not 100")
+  debug_assert(cmd_stage_slot(slot_cmd(root, ["--build", "100", "--allow-downgrade"])) == 1, "nor staged")
+  put_slot(root, "102", "102", true)
+  debug_assert(cmd_stage_slot(slot_cmd(root, ["--build", "102"])) == 0 && launched(root) == "102", "the next update is taken")
+  let _ = updater_sys::rm_rf(root)
+}
+
+test "no command puts a build older than the migration barrier in place, whatever it is told" {
+  let root = slots_100_101("slot-stage-old")
+  let state_dir = join_path(root, "state")
+  debug_assert(launched(root) == "101", "101 committed")
+  write_barrier(state_dir, 101L)
+  let before = updater_sys::read_file_text(state_path(state_dir))
+  let source = join_path(root, "releases/new")
+  put_slot(root, "new", "new", true)
+  let args = slot_cmd(root, ["--build", "100", "--allow-downgrade", "--clear-quarantine", "--promote-from", source])
+  debug_assert(cmd_stage_slot(args) == 1, "refused")
+  debug_assert(updater_sys::exists(source) && slot_says(root, "100").contains("echo 100"), "nothing moved")
+  debug_assert(updater_sys::read_file_text(state_path(state_dir)) == before, "nor written down")
+  let _ = updater_sys::rm_rf(state_path(state_dir))
+  debug_assert(cmd_stage_slot(args) == 1 && !updater_sys::exists(state_path(state_dir)), "with no journal either")
+  let _ = updater_sys::rm_rf(root)
+  let fixed = fixed_root("fixed-old")
+  let fixed_state_dir = join_path(fixed, "app/state")
+  let _ = updater_sys::mkdir_p(fixed_state_dir)
+  write_barrier(fixed_state_dir, 202L)
+  let accept = join_path(fixed, "accept")
+  debug_assert(apply_fixed(fixed, SAY_WELL, ["--accept-file", accept]) == 1 && !updater_sys::exists(accept), "apply-win too")
+  debug_assert(build_in(fixed, "current") == 200L && is_tidy(fixed), "nothing moved")
+  let _ = updater_sys::rm_rf(fixed)
+}
+
+fn slot_says(root : String, dir : String) -> String {
+  updater_sys::read_file_text(join_path(root, "releases/" + dir + "/app")).unwrap_or("")
+}
+
+test "stage-slot changes nothing on the disk for a build it refuses" {
+  let root = slots_100_101("slot-refused")
+  let state_dir = join_path(root, "state")
+  debug_assert(launched(root) == "101", "101 committed")
+  let before = updater_sys::read_file_text(state_path(state_dir))
+  put_slot(root, "new", "other", true)
+  let _ = note_failure(state_dir, 101L, "x")
+  let args = slot_cmd(root, ["--build", "101", "--clear-quarantine", "--promote-from", join_path(root, "releases/new")])
+  debug_assert(cmd_stage_slot(args) == 1, "the current build is not staged again")
+  debug_assert(slot_says(root, "101").contains("echo 101") && slot_says(root, "new").contains("echo other"), "both where they were")
+  debug_assert(updater_sys::read_file_text(state_path(state_dir)) == before && load_failures(state_dir).length() == 1, "nothing written down")
+  debug_assert(launched(root) == "101", "and it opens")
+  let _ = updater_sys::rm_rf(root)
+}
+
+test "a slot that is replaced comes back when the change cannot be finished" {
+  let root = slots_100_101("slot-unfinished")
+  let releases = join_path(root, "releases")
+  let source = join_path(releases, "new")
+  let as_it_was = fn(why : String) {
+    debug_assert(slot_says(root, "101").contains("echo 101") && slot_says(root, "new").contains("echo other"), why)
+    for name in updater_sys::list_dir(releases) { debug_assert(!name.contains(".replaced-"), "no copy is left") }
+  }
+  put_slot(root, "new", "other", true)
+  // The journal cannot be written; the old slot is still aside then.
+  let seen = fn() {
+    let mut kept = false
+    for name in updater_sys::list_dir(releases) { if name.starts_with("101.replaced-") { kept = true } }
+    debug_assert(kept && slot_says(root, "101").contains("echo other"), "replaced, the old one kept")
+    false
+  }
+  debug_assert(put_slot_in_place(root, 101L, source, "m", seen) is Err(_), "said so")
+  as_it_was("both back")
+  // The marker cannot be written: a directory has its name.
+  let _ = updater_sys::mkdir_p(join_path(source, ".updater-slot-verified/x"))
+  let before = updater_sys::read_file_text(state_path(join_path(root, "state")))
+  debug_assert(cmd_stage_slot(slot_cmd(root, ["--build", "101", "--promote-from", source])) == 1, "refused")
+  as_it_was("both back again")
+  debug_assert(updater_sys::read_file_text(state_path(join_path(root, "state"))) == before, "the journal as it was")
+  debug_assert(launched(root) == "101", "and the old one opens")
+  let _ = updater_sys::rm_rf(root)
+}
+
+/// Build 101 of `slots_100_101` on trial, no PID written down, its program one that sleeps: started, its PID.
+fn unknown_trial(root : String) -> Int64 {
+  let state_dir = join_path(root, "state")
+  let staged = slot_state(root)
+  let st = updater_pkg::enter_trial(staged, "n1", updater_sys::wall_unix()).unwrap_or(staged)
+  debug_assert(st.phase == updater_pkg::UpdatePhase::Trial && st.trial_pid == 0L && save_state(state_dir, st), "on trial, no PID")
+  run_sleeper(join_path(root, "releases/101/app"), root)
+}
+
+fn write_receipt(state_dir : String, pid : Int64) -> Unit {
+  let r = updater_pkg::HealthReceipt::{ build: 101L, pid, nonce: "n1", recorded_at: 1000L }
+  debug_assert(updater_sys::write_text_atomic(health_path(state_dir), updater_pkg::health_to_json_string(r).unwrap_or("")), "write the receipt")
+}
+
+test "with the PID of a trial not told, only a process of its program is taken for it" {
+  let root = slots_100_101("trial-no-pid")
+  let state_dir = join_path(root, "state")
+  let trial = unknown_trial(root)
+  let st = slot_state(root)
+  // This process knows the nonce, and is not the trial's.
+  let me = updater_sys::pid()
+  let ask = fn(run : (Array[String]) -> Int, pid : Int64) -> Int {
+    run(["--state-dir", state_dir, "--build", "101", "--nonce", "n1", "--pid", pid.to_string()])
+  }
+  debug_assert(ask(cmd_migration_barrier, me) == 1 && barrier_build(state_dir) == 0L, "no barrier for it")
+  debug_assert(ask(cmd_commit_health, me) == 1 && !updater_sys::exists(health_path(state_dir)), "nor a receipt")
+  write_receipt(state_dir, me)
+  debug_assert(trial_receipt(state_dir, st) is None, "one it writes itself is none")
+  let r = updater_pkg::HealthReceipt::{ build: 101L, pid: me, nonce: "n1", recorded_at: 1000L }
+  debug_assert(commit_trial(state_dir, st, r) is None && slot_state(root).phase == updater_pkg::UpdatePhase::Trial, "and commits nothing")
+  debug_assert(read_matching_health(state_dir, 101L, "n1", 0L) is None, "no PID matches none")
+  let ended = with_health_timeout("300", fn() {
+    match await_trial(state_dir, st) {
+      TrialEnd::Failed(_, _, lock) => {
+        let _ = updater_sys::lock_release(lock)
+        1
+      }
+      _ => 0
+    }
+  })
+  debug_assert(ended == 1, "nor does whoever watches the trial take it")
+  // The trial's own: its PID is written down first, and from then on no other one passes.
+  debug_assert(ask(cmd_migration_barrier, trial) == 0 && barrier_build(state_dir) == 101L, "granted")
+  debug_assert(slot_state(root).trial_pid == trial, "its PID is known now")
+  debug_assert(ask(cmd_migration_barrier, me) == 1 && ask(cmd_commit_health, me) == 1, "no other one")
+  write_receipt(state_dir, trial)
+  let healthy = match await_trial(state_dir, st) {
+    TrialEnd::Healthy(lock) => updater_sys::lock_release(lock)
+    _ => false
+  }
+  let _ = updater_sys::terminate_pid(trial, 500L)
+  debug_assert(healthy && slot_state(root).phase == updater_pkg::UpdatePhase::Committed, "healthy by its own receipt")
+  let _ = updater_sys::rm_rf(root)
+}
+
+test "a trial whose PID was not told is committed by its own process, and by none once that is gone" {
+  let root = slots_100_101("trial-no-pid-well")
+  let state_dir = join_path(root, "state")
+  let trial = unknown_trial(root)
+  let st = slot_state(root)
+  let well = ["--state-dir", state_dir, "--build", "101", "--nonce", "n1", "--pid", trial.to_string()]
+  debug_assert(cmd_commit_health(well) == 0, "taken")
+  debug_assert(slot_state(root).phase == updater_pkg::UpdatePhase::Committed && slot_state(root).current_build == 101L, "committed")
+  debug_assert(save_state(state_dir, st), "on trial again")
+  let _ = updater_sys::terminate_pid(trial, 500L)
+  debug_assert(updater_sys::wait_pid_gone(trial, 5000L), "gone")
+  debug_assert(trial_receipt(state_dir, st) is None, "nobody can tell whose it was")
+  let _ = updater_sys::rm_rf(root)
+}
+
+/// The journal and directories of a fixed switch that stopped: which build each of the three holds (0: none).
+fn stopped_switch(tag : String, current : Int64, lkg : Int64, staged : Int64, rolling : Bool) -> String {
+  let root = make_temp_root(tag)
+  let app = join_path(root, "app")
+  let state_dir = join_path(app, "state")
+  let _ = updater_sys::mkdir_p(state_dir)
+  for held in [("current", current), ("lkg", lkg), ("staged", staged)] {
+    let (dir, build) = held
+    if build > 0L {
+      let _ = updater_sys::mkdir_p(join_path(app, dir))
+      write_build_id_marker(join_path(app, dir), build)
+    }
+  }
+  save_cut_update(state_dir, join_path(app, "current"), join_path(app, "staged"), join_path(app, "lkg"))
+  if rolling {
+    match load_state_strict(state_dir) {
+      StateLoad::Loaded(st) => debug_assert(save_state(state_dir, rolling_back(st, "x", false)), "rolling back")
+      _ => debug_assert(false, "the journal loads")
+    }
+  }
+  root
+}
+
+test "a fixed switch is undone from wherever it stopped, twice as well as once" {
+  for rolling in [false, true] {
+    // (current, lkg, staged): before anything moved, the old lkg gone, between the two renames, after both, and a
+    // rollback that stopped with the failed build aside
+    for held in [(800L, 790L, 801L), (800L, 0L, 801L), (0L, 800L, 801L), (801L, 800L, 0L)] {
+      let (current, lkg, staged) = held
+      let root = stopped_switch("fixed-cut", current, lkg, staged, rolling)
+      for _ in 0..<2 {
+        debug_assert(cmd_recover(["--state-dir", join_path(root, "app/state")]) == 0, "recovered")
+        debug_assert(build_in(root, "current") == 800L && is_tidy(root), "800 in its place")
+      }
+      debug_assert(lkg != 790L || build_in(root, "lkg") == 790L, "an lkg that was not touched stays")
+      let st = fixed_state(root)
+      debug_assert(!updater_pkg::is_in_flight(st.phase) && st.current_build == 800L && st.bad_builds.length() == 0, "settled, no build blamed")
+      let _ = updater_sys::rm_rf(root)
+    }
+  }
+}
+
+test "a fixed switch with no good build left settles on what is there, or says so" {
+  let root = stopped_switch("fixed-none", 801L, 0L, 0L, true)
+  debug_assert(cmd_recover(["--state-dir", join_path(root, "app/state")]) == 0, "recovered")
+  debug_assert(fixed_state(root).current_build == 801L && !updater_pkg::is_in_flight(fixed_state(root).phase), "801 it is")
+  let _ = updater_sys::rm_rf(root)
+  let bare = stopped_switch("fixed-bare", 0L, 0L, 801L, true)
+  debug_assert(cmd_recover(["--state-dir", join_path(bare, "app/state")]) == 1, "nothing to open")
+  let _ = updater_sys::rm_rf(bare)
+}
+
+test "the second rename failing puts current back" {
+  let root = stopped_switch("fixed-second", 800L, 790L, 0L, false)
+  let st = fixed_state(root)
+  debug_assert(swap_fixed_layout(st) is Err(_), "there is no staged")
+  debug_assert(build_in(root, "current") == 0L && build_in(root, "lkg") == 800L, "stopped between the two")
+  debug_assert(undo_win_update(join_path(root, "app/state"), st, "x").unwrap_or((0L, false)) == (800L, true), "undone")
+  debug_assert(build_in(root, "current") == 800L, "800 in its place")
+  let _ = updater_sys::rm_rf(root)
+}
+
+test "the two Windows layouts are told apart by their paths" {
+  let st = fn(target : String, backup : String) -> updater_pkg::UpdateMachine {
+    updater_pkg::UpdateMachine::{ ..fresh_machine(1L), target_path: target, backup_path: backup }
+  }
+  debug_assert(is_fixed_layout(st("C:\\Apps\\Tool\\current", "c:/apps/tool/lkg")), "either separator, any case")
+  debug_assert(!is_fixed_layout(st("C:/Apps/current", "C:/Apps/state/backups/backup-1-2")), "a portable one that is named so")
+  debug_assert(!is_fixed_layout(st("C:/Apps/Tool", "C:/Apps/lkg")) && !is_fixed_layout(st("", "")), "no fixed one")
+}
+
+test "a build that fails its preflight is not switched to, nor does the app quit for it" {
+  let root = fixed_root("fixed-preflight")
+  let accept = join_path(root, "accept")
+  debug_assert(apply_fixed(root, SAY_WELL, ["--preflight-version", "2.0.2", "--accept-file", accept]) == 1, "another version")
+  debug_assert(!updater_sys::exists(accept) && !updater_sys::exists(accept + ".alive"), "not accepted")
+  debug_assert(build_in(root, "current") == 200L && is_tidy(root) && !updater_sys::exists(join_path(root, "app/lkg")), "nothing moved")
+  debug_assert(!updater_sys::exists(join_path(root, "app/state/state.json")), "no journal")
+  let _ = updater_sys::rm_rf(root)
+  let slots = slots_100_101("slot-preflight")
+  debug_assert(cmd_stage_slot(slot_cmd(slots, ["--build", "101", "--preflight-version", "9"])) == 1, "stage-slot too")
+  let _ = updater_sys::rm_rf(slots)
+}
+
+test "an install that others manage is not touched" {
+  debug_assert(managed_by_other("/opt/homebrew/Caskroom/tool/1.0/Tool.app") is Some(_) || updater_sys::os_name() == "windows", "a cask")
+  debug_assert(managed_by_other("/Users/lin/Applications/Tool.app") is None, "a person's own")
+  let root = fixed_root("fixed-managed")
+  let _ = updater_sys::setenv("INVAR_UPDATER_MANAGED_BY", "docker")
+  let rc = apply_fixed(root, SAY_WELL, [])
+  let _ = updater_sys::setenv("INVAR_UPDATER_MANAGED_BY", "")
+  debug_assert(rc == 1 && build_in(root, "current") == 200L, "refused")
+  let _ = updater_sys::rm_rf(root)
+}

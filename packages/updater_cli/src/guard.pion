@@ -1,0 +1,54 @@
+// What is asked before an update touches anything: whether the install is the updater's to change, and whether the new
+// build runs at all.
+
+import "json"
+import "updater_pkg"
+import "updater_sys"
+
+/// Who else the install at `path` belongs to: the store or package manager it lies with, or whom
+/// `INVAR_UPDATER_MANAGED_BY` names.
+fn managed_by_other(path : String) -> Option[updater_sys::ManagedEnv] {
+  let told = if updater_sys::getenv(updater_sys::DEFAULT_ENV_PREFIX + "_MANAGED_BY").unwrap_or("").length() > 0 {
+    updater_sys::detect_managed_env()
+  } else {
+    updater_sys::ManagedEnv::SelfManaged
+  }
+  if !told.allows_self_update() { return Some(told) }
+  match updater_sys::install_owner(path) {
+    Some(owner) => if owner.allows_self_update() { None } else { Some(owner) }
+    None => None
+  }
+}
+
+fn refuse_managed(cmd : String, owner : updater_sys::ManagedEnv) -> Int {
+  updater_sys::write_stderr(cmd + ": the install is managed by " + owner.name() + "; update it there\n")
+  1
+}
+
+/// With `--preflight-version <v>`: `exe --version` has to end well and name `v`, else nothing is switched. Only where it
+/// is asked for: a program that does not know `--version` would open its window instead.
+fn preflight(args : Array[String], exe : String) -> Result[Unit, String] {
+  match parse_flag(args, "--preflight-version") {
+    None => Ok(())
+    Some(version) => match updater_sys::probe_version(exe, version) {
+      Ok(_) => Ok(())
+      Err(e) => Err("preflight failed, not switched: " + e)
+    }
+  }
+}
+
+// ---- Command: managed-env ----
+
+/// Prints who manages this program, or with `--path` the install there.
+pub fn cmd_managed_env(args : Array[String]) -> Int {
+  let env = match parse_flag(args, "--path") {
+    Some(path) => managed_by_other(path).unwrap_or(updater_sys::ManagedEnv::SelfManaged)
+    None => updater_sys::detect_managed_env()
+  }
+  emit_json(updater_pkg::json_obj([
+    ("managedBy", json::JStr(env.name())),
+    ("selfUpdate", json::JBool(env.allows_self_update())),
+    ("supervised", json::JBool(env.is_supervised())),
+  ]))
+  0
+}

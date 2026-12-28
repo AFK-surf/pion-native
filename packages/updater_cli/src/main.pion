@@ -1,0 +1,64 @@
+// Standalone native CLI entrypoint for `invar-updater`:
+// - `verify-manifest`: Ed25519 signature, 64-bit monotonic build, min_os, revocation & quarantine check
+// - `stage`: verify manifest + download/verify artifact SHA-256 & size + persist `Staged` WAL
+// - `stage-slot`: register immutable versioned slot `<root>/releases/<build>/<exe>` in WAL
+// - `apply-mac`: APFS single-syscall `RENAME_SWAP` atomic bundle swap + pre-swap verify + health-gated auto-rollback
+// - `apply-win`: Windows: the fixed layout `<root>/current` + `lkg` + `staged` (`--root`), or a portable directory file by
+//   file (`--install-dir`), from a `.zip` + preflight handshake + health-gated auto-rollback
+// - `launch-slot`: Linux (and Windows installs of before the fixed layout) immutable versioned slots + thin stub launcher with trial health-gate & auto-rollback
+// - `commit-health`: writes atomic health receipt `{build, pid, nonce}` and commits healthy trial
+// - `migration-barrier`: the app asks before a change to its data that older builds cannot read: no rollback any more
+// - `managed-env`: prints whether a package manager, a store or a container manages the install, as JSON
+// - `recover`: idempotent, identity-verified crash recovery from interrupted WAL transaction state
+// - `make-delta`: `SFDELTA1` delta from an installed tree (or one old file) to a release's raw package, applied back
+//   before it is written
+// - `sign-manifest`: Ed25519-signs a release payload into the feed `verify-manifest` accepts (`--print-pubkey`)
+
+import "updater_sys"
+
+fn main(world : World) -> Unit {
+  let args = updater_sys::argv()
+  if args.length() < 2 {
+    updater_sys::write_stderr(usage_line() + "\n")
+    updater_sys::exit_process(2)
+  }
+  let cmd = args[1]
+  let sub : Array[String] = []
+  for i in 2..<args.length() {
+    sub.push(args[i])
+  }
+  let rc = if cmd == "--version" || cmd == "version" {
+    updater_sys::write_stdout(version_line() + "\n")
+    0
+  } else if cmd == "verify-manifest" {
+    cmd_verify_manifest(sub)
+  } else if cmd == "stage" {
+    cmd_stage(sub)
+  } else if cmd == "stage-slot" {
+    cmd_stage_slot(sub)
+  } else if cmd == "apply-mac" {
+    cmd_apply_mac(sub)
+  } else if cmd == "apply-win" {
+    cmd_apply_win(sub)
+  } else if cmd == "launch-slot" {
+    cmd_launch_slot(sub)
+  } else if cmd == "commit-health" {
+    cmd_commit_health(sub)
+  } else if cmd == "migration-barrier" {
+    cmd_migration_barrier(sub)
+  } else if cmd == "managed-env" {
+    cmd_managed_env(sub)
+  } else if cmd == "recover" {
+    cmd_recover(sub)
+  } else if cmd == "make-delta" {
+    cmd_make_delta(world, sub)
+  } else if cmd == "sign-manifest" {
+    cmd_sign_manifest(sub)
+  } else {
+    updater_sys::write_stderr("unknown command: " + cmd + "\n" + usage_line() + "\n")
+    2
+  }
+  if rc != 0 {
+    updater_sys::exit_process(rc)
+  }
+}

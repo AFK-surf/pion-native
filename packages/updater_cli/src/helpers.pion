@@ -1,0 +1,366 @@
+// Shared CLI helpers, WAL state persistence, lock management, and health receipt matching
+// for `invar-updater`.
+
+import "updater_pkg"
+import "updater_sys"
+
+pub let ENV_NONCE : String = "INVAR_UPDATER_NONCE"
+pub let ENV_BUILD : String = "INVAR_UPDATER_BUILD"
+pub let ENV_STATE_DIR : String = "INVAR_UPDATER_STATE_DIR"
+pub let ENV_RELEASE_KEYS : String = "INVAR_RELEASE_KEYS"
+pub let BUILD_ID_FILE : String = ".invar-build-id"
+
+pub fn version_line() -> String {
+  "invar-updater 0.1.0 commands:verify-manifest,stage,stage-slot,apply-mac,apply-win,launch-slot,commit-health,migration-barrier,managed-env,recover,make-delta,sign-manifest caps:non-app-bundles,fixed-layout,preflight-version"
+}
+
+pub fn usage_line() -> String {
+  "usage: invar-updater --version | verify-manifest ... | stage ... | stage-slot ... | apply-mac ... | apply-win ... | launch-slot ... | commit-health ... | migration-barrier ... | managed-env ... | recover ... | make-delta ... | sign-manifest ..."
+}
+
+pub fn join_path(a : String, b : String) -> String {
+  if a.length() == 0 {
+    return b
+  }
+  if b.length() == 0 {
+    return a
+  }
+  if a.ends_with("/") || a.ends_with("\\") {
+    a + b
+  } else {
+    a + "/" + b
+  }
+}
+
+pub fn parent_dir(path : String) -> String {
+  let mut last = -1
+  for i in 0..<path.length() {
+    let c = path.code_unit_at(i) & 0xFF
+    if c == 47 || c == 92 {
+      last = i
+    }
+  }
+  if last <= 0 {
+    "/"
+  } else {
+    path.slice(0, last)
+  }
+}
+
+pub fn parse_flag(args : Array[String], name : String) -> Option[String] {
+  let mut i = 0
+  while i < args.length() {
+    if args[i] == "--" {
+      break
+    }
+    if args[i] == name && i + 1 < args.length() {
+      return Some(args[i + 1])
+    }
+    i = i + 1
+  }
+  None
+}
+
+pub fn has_flag(args : Array[String], name : String) -> Bool {
+  for i in 0..<args.length() {
+    if args[i] == "--" {
+      break
+    }
+    if args[i] == name {
+      return true
+    }
+  }
+  false
+}
+
+pub fn passthrough_args(args : Array[String]) -> Array[String] {
+  let out : Array[String] = []
+  let mut after = false
+  for i in 0..<args.length() {
+    if after {
+      out.push(args[i])
+    } else if args[i] == "--" {
+      after = true
+    }
+  }
+  out
+}
+
+pub fn parse_nonneg_i64(s : String) -> Option[Int64] {
+  let t = updater_pkg::trim_ascii(s)
+  if t.length() == 0 || t.length() > 18 {
+    return None
+  }
+  let mut acc = 0L
+  for i in 0..<t.length() {
+    let c = t.code_unit_at(i) & 0xFF
+    if c < 48 || c > 57 {
+      return None
+    }
+    acc = acc * 10L + (c - 48).to_int64()
+  }
+  Some(acc)
+}
+
+pub fn parse_i64_flag(args : Array[String], name : String, fallback : Int64) -> Int64 {
+  match parse_flag(args, name) {
+    Some(s) => parse_nonneg_i64(s).unwrap_or(fallback)
+    None => fallback
+  }
+}
+
+pub fn is_valid_run_dir_name(name : String) -> Bool {
+  if name.length() == 0 || name.length() > 64 {
+    return false
+  }
+  let first = name.code_unit_at(0) & 0xFF
+  let is_alpha = (first >= 65 && first <= 90) || (first >= 97 && first <= 122)
+  let is_digit = first >= 48 && first <= 57
+  if !is_alpha && !is_digit {
+    return false
+  }
+  let mut has_alpha = is_alpha
+  for i in 1..<name.length() {
+    let c = name.code_unit_at(i) & 0xFF
+    let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95
+    if !ok {
+      return false
+    }
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) {
+      has_alpha = true
+    }
+  }
+  if !has_alpha {
+    return false
+  }
+  let low = updater_pkg::ascii_lower(name)
+  if low == "con" || low == "prn" || low == "aux" || low == "nul" {
+    return false
+  }
+  if low.length() == 4 {
+    let pref = low.slice(0, 3)
+    let last = low.code_unit_at(3) & 0xFF
+    if (pref == "com" || pref == "lpt") && last >= 49 && last <= 57 {
+      return false
+    }
+  }
+  true
+}
+
+pub fn is_legacy_flat_marker(text : String) -> Bool {
+  text.contains("source=legacy-flat")
+}
+
+pub fn log_msg(state_dir : String, msg : String) -> Unit {
+  if state_dir.length() > 0 {
+    updater_sys::log_append(join_path(state_dir, "updater.log"), msg)
+  }
+}
+
+pub fn state_path(state_dir : String) -> String {
+  join_path(state_dir, "state.json")
+}
+
+pub fn health_path(state_dir : String) -> String {
+  join_path(state_dir, "health.json")
+}
+
+pub fn lkg_path(state_dir : String) -> String {
+  join_path(state_dir, "lkg.json")
+}
+
+pub fn lock_path(state_dir : String) -> String {
+  join_path(state_dir, "updater.lock")
+}
+
+pub enum StateLoad {
+  Loaded(updater_pkg::UpdateMachine)
+  Missing
+  Corrupt(String)
+}
+
+pub fn fresh_machine(current_build : Int64, now_unix : Int64 = 0L) -> updater_pkg::UpdateMachine {
+  let cb = if current_build >= 0L { current_build } else { 0L }
+  match updater_pkg::UpdateMachine::new("invar-desktop", "0.1." + cb.to_string(), current_build=cb, now_unix=now_unix) {
+    Ok(m) => m
+    Err(_) => updater_pkg::UpdateMachine::{
+      schema_version: updater_pkg::STATE_SCHEMA_VERSION,
+      phase: updater_pkg::UpdatePhase::Idle,
+      kind: "invar-desktop",
+      channel: "",
+      target: "",
+      current_version: "0.1.0",
+      current_build: 0L,
+      previous_version: "",
+      previous_build: 0L,
+      pending_build: 0L,
+      trial_build: 0L,
+      trial_nonce: "",
+      trial_pid: 0L,
+      trial_attempts: 0,
+      max_trial_attempts: updater_pkg::DEFAULT_MAX_TRIAL_ATTEMPTS,
+      candidate: None,
+      downloaded_bytes: 0L,
+      total_bytes: 0L,
+      staged_version: "",
+      staged_build: 0L,
+      staged_sha256: "",
+      staged_path: "",
+      backup_path: "",
+      target_path: "",
+      highest_seen_published_at: 0L,
+      highest_seen_build: 0L,
+      quarantined_versions: [],
+      bad_builds: [],
+      retry_count: 0,
+      max_retries: updater_pkg::DEFAULT_MAX_RETRIES,
+      last_error: "",
+      updated_at: now_unix,
+    }
+  }
+}
+
+pub fn load_state_strict(state_dir : String) -> StateLoad {
+  let p = state_path(state_dir)
+  if !updater_sys::exists(p) {
+    return StateLoad::Missing
+  }
+  match updater_sys::read_file_text(p) {
+    Some(text) => match updater_pkg::machine_from_json_string(text) {
+      Ok(st) => StateLoad::Loaded(st)
+      Err(e) => StateLoad::Corrupt(e.to_string())
+    }
+    None => StateLoad::Corrupt("failed to read state.json")
+  }
+}
+
+pub fn save_state(state_dir : String, st : updater_pkg::UpdateMachine) -> Bool {
+  match updater_pkg::machine_to_json_string(st) {
+    Ok(payload) => updater_sys::write_text_atomic(state_path(state_dir), payload)
+    Err(_) => false
+  }
+}
+
+pub fn save_lkg(state_dir : String, build : Int64) -> Bool {
+  if build <= 0L {
+    return false
+  }
+  let rec = updater_pkg::LkgRecord::{ build: build, updated_at: updater_sys::wall_unix() }
+  match updater_pkg::lkg_to_json_string(rec) {
+    Ok(payload) => updater_sys::write_text_atomic(lkg_path(state_dir), payload)
+    Err(_) => false
+  }
+}
+
+pub fn load_lkg(state_dir : String) -> Option[Int64] {
+  let text = updater_sys::read_file_text(lkg_path(state_dir))?
+  match updater_pkg::lkg_from_json_string(text) {
+    Ok(r) => Some(r.build)
+    Err(_) => None
+  }
+}
+
+pub fn acquire_lock_wait(state_dir : String, timeout_ms : Int64) -> updater_sys::LockResult {
+  let deadline = updater_sys::mono_ms() + timeout_ms
+  while true {
+    match updater_sys::lock_try(lock_path(state_dir)) {
+      updater_sys::LockResult::Acquired(h) => return updater_sys::LockResult::Acquired(h)
+      updater_sys::LockResult::Busy => {
+        if updater_sys::mono_ms() >= deadline {
+          return updater_sys::LockResult::Busy
+        }
+        updater_sys::sleep_ms(25L)
+      }
+      updater_sys::LockResult::Error(e) => return updater_sys::LockResult::Error(e)
+    }
+  }
+  updater_sys::LockResult::Busy
+}
+
+/// Pure check on a health receipt written by a trial that has already exited.
+pub fn exited_trial_receipt(
+  text : String,
+  want_build : Int64,
+  want_nonce : String,
+  want_pid : Int64,
+) -> Option[updater_pkg::HealthReceipt] {
+  if want_build <= 0L || want_nonce.length() == 0 || want_pid <= 0L {
+    return None
+  }
+  match updater_pkg::health_from_json_string(text) {
+    Ok(r) => if r.build == want_build && r.nonce == want_nonce && r.pid == want_pid { Some(r) } else { None }
+    Err(_) => None
+  }
+}
+
+/// What the last receipt says, whoever wrote it.
+fn read_health(state_dir : String) -> Option[updater_pkg::HealthReceipt] {
+  let text = updater_sys::read_file_text(health_path(state_dir))?
+  match updater_pkg::health_from_json_string(text) {
+    Ok(r) => Some(r)
+    Err(_) => None
+  }
+}
+
+/// The receipt of the process `want_pid`, which has to be known, while it runs.
+pub fn read_matching_health(
+  state_dir : String,
+  want_build : Int64,
+  want_nonce : String,
+  want_pid : Int64,
+) -> Option[updater_pkg::HealthReceipt] {
+  let text = updater_sys::read_file_text(health_path(state_dir))?
+  match updater_pkg::health_from_json_string(text) {
+    Ok(r) => {
+      if r.build != want_build || r.nonce != want_nonce || r.nonce.length() == 0 {
+        return None
+      }
+      if want_pid <= 0L || r.pid != want_pid || !updater_sys::pid_alive(r.pid) {
+        return None
+      }
+      Some(r)
+    }
+    Err(_) => None
+  }
+}
+
+pub fn read_exited_trial_health(
+  state_dir : String,
+  want_build : Int64,
+  want_nonce : String,
+  want_pid : Int64,
+) -> Option[updater_pkg::HealthReceipt] {
+  let text = updater_sys::read_file_text(health_path(state_dir))?
+  exited_trial_receipt(text, want_build, want_nonce, want_pid)
+}
+
+pub fn write_build_id_marker(dir : String, build : Int64) -> Unit {
+  if build > 0L && updater_sys::is_dir(dir) {
+    let _ = updater_sys::write_text_atomic(join_path(dir, BUILD_ID_FILE), build.to_string() + "\n")
+  }
+}
+
+pub fn read_build_id_marker(dir : String) -> Option[Int64] {
+  let text = updater_sys::read_file_text(join_path(dir, BUILD_ID_FILE))?
+  parse_nonneg_i64(text)
+}
+
+/// The build a directory holds: a macOS bundle's `CFBundleVersion` (`Contents/Info.plist`, whatever the directory is
+/// named: the updater keeps bundles as `next.bundle` and `prev.bundle`, and older ones as `*.app`), else its
+/// `BUILD_ID_FILE` marker.
+pub fn read_dir_build_identity(dir : String) -> Option[Int64] {
+  if updater_sys::exists(join_path(dir, "Contents/Info.plist")) {
+    match updater_sys::mac_bundle_build(dir) {
+      Some(b) => return Some(b)
+      None => ()
+    }
+  }
+  read_build_id_marker(dir)
+}
+
+pub fn fallback_sha256_for_path(path : String) -> String {
+  match updater_sys::file_sha256(path) {
+    Some(h) => updater_pkg::ascii_lower(h)
+    None => "0000000000000000000000000000000000000000000000000000000000000000"
+  }
+}

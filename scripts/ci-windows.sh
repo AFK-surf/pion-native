@@ -27,7 +27,7 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 DIR=$(cygpath -u "$1")
 T0=$(date +%s)
 STRICT="-std=c11 -O2 -Wall -Wextra -Werror"
-ALL_PKGS="gpu keyring sqlite opus aio tcp udp netwatch fs_ops audio_out"
+ALL_PKGS="gpu keyring sqlite opus aio tcp udp netwatch fs_ops audio_out updater_sys"
 PKGS=$ALL_PKGS
 
 CC=""
@@ -380,6 +380,22 @@ seep_check() {
     --package seep_runtime .
 }
 
+# {{{ updater_sys
+updater_sys_build() {
+  local n=packages/updater_sys/native d="$DIR/updater_sys" unit opt pids=""
+  mkdir "$d"
+  for unit in pion_updater_sys pion_updater_sys_win pion_updater_sys_test; do
+    # (the test itself is not optimised: that would take longer than all the rest of it, see `build`)
+    case $unit in *_test) opt=-Og ;; *) opt="" ;; esac
+    "$CC" $STRICT $opt -DPION_UPDATER_SYS_TESTING -c "$n/$unit.c" -o "$d/$unit.o" &
+    pids="$pids $!"
+  done
+  all $pids
+  "$CC" -static "$d/pion_updater_sys.o" "$d/pion_updater_sys_win.o" "$d/pion_updater_sys_test.o" \
+    -lwinhttp -lbcrypt -luserenv -ladvapi32 -lshell32 -lpthread -o "$DIR/updater_sys.exe"
+}
+# }}}
+
 short_needed=0
 last_needed=0
 # {{{ gpu
@@ -429,6 +445,11 @@ fi
 if has audio_out; then
   short_needed=1
   start_for audio_out audio-out-build build audio_out pion_audio_out_test audio_out -DPION_AUDIO_OUT_TESTING -lole32
+fi
+# }}}
+# {{{ updater_sys
+if has updater_sys; then
+  start_for updater_sys updater_sys-build updater_sys_build
 fi
 # }}}
 # {{{ keyring
@@ -517,6 +538,12 @@ short() {
 # {{{ tcp
 if has tcp; then
   start_for tcp tcp "$DIR/tcp.exe"
+fi
+# }}}
+# {{{ updater_sys
+if has updater_sys; then
+  start_for updater_sys updater_sys "$DIR/updater_sys.exe"
+  package_submitted updater_sys
 fi
 # }}}
 # {{{ aio

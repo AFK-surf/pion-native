@@ -1,0 +1,50 @@
+// Whether a program that is about to be put in place runs at all, asked before anything is switched.
+
+/// Whether `output` names `version` as a word of its own ("tool 1.2.3", "v1.2.3 (stable)"), never as a part of another
+/// one ("11.2.3", "1.2.3-rc1").
+pub fn output_names_version(output : String, version : String) -> Bool {
+  let want = version.to_bytes()
+  if want.length() == 0 { return false }
+  let raw = output.to_bytes()
+  let mut start = 0
+  for i in 0..=raw.length() {
+    if i < raw.length() && !is_word_end(raw[i].to_int()) { continue }
+    if i > start && word_is(raw, start, i, want) { return true }
+    start = i + 1
+  }
+  false
+}
+
+fn is_word_end(b : Int) -> Bool {
+  // Blanks and other control characters, and what a version is put in or followed by: ( ) , ; [ ] " '
+  b <= 32 || b == 40 || b == 41 || b == 44 || b == 59 || b == 91 || b == 93 || b == 34 || b == 39
+}
+
+fn word_is(raw : Bytes, start : Int, end : Int, want : Bytes) -> Bool {
+  let n = end - start
+  let skip = if n == want.length() + 1 && raw[start].to_int() == 118 { 1 } else { 0 }
+  if n - skip != want.length() { return false }
+  for i in 0..<want.length() {
+    if raw[start + skip + i] != want[i] { return false }
+  }
+  true
+}
+
+/// Runs `exe --version`: Ok where it ends in time with status 0 and its output names `version`, else why not. Whoever
+/// is told Err must not switch to `exe`.
+pub fn probe_version(exe : String, version : String, timeout_ms : Int64 = 10000L) -> Result[Unit, String] {
+  if version.length() == 0 { return Err("no version to look for") }
+  match run_capture(exe, [exe, "--version"], timeout_ms) {
+    Err(CaptureError::NotStarted(why)) => Err("--version could not be run: " + why)
+    Err(CaptureError::TimedOut) => Err("--version did not end within " + timeout_ms.to_string() + " ms")
+    Ok(c) => {
+      if c.exit_code != 0 {
+        Err("--version ended with status " + c.exit_code.to_string())
+      } else if !output_names_version(c.output.to_string(), version) {
+        Err("--version does not name " + version)
+      } else {
+        Ok(())
+      }
+    }
+  }
+}

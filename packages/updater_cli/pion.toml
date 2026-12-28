@@ -1,0 +1,17 @@
+[package]
+name = "updater_cli"
+version = "0.1.0"
+license = "MIT"
+description = "The helper program that updates an app beside it: verifies a signed manifest, stages the new build, puts it in the old one's place (app bundle on macOS, fixed directories or a portable folder on Windows, versioned slots on Linux), watches the first start, and goes back to the last good build when that fails"
+
+[dependencies]
+# From the same commit as `updater_pkg`, which has them too: one copy of each in the program.
+base64 = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "updater-v0.3.9", subdir = "packages/base64" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "updater-v0.3.9", subdir = "packages/crypto" }
+flate = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "updater-v0.3.9", subdir = "packages/flate" }
+updater_sys = { path = "../updater_sys" }
+updater_pkg = { package = "updater", git = "https://github.com/AFK-surf/pion-packages.git", tag = "updater-v0.3.9", subdir = "packages/updater" }
+# The standard-library JSON `updater_pkg` is built with: `sign_canonical_payload` takes its `JsonValue`.
+json = { std = true }
+# `os::cpu_count` sizes the make-delta deflate workers.
+os = { std = true }

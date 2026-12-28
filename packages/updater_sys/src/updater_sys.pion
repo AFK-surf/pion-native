@@ -1,0 +1,1055 @@
+// What an application updater needs of the system, on macOS, Linux and Windows: an exclusive lock between processes,
+// durable file writes, processes started, watched and ended, the exchange of an installed app, resumable downloads
+// (`native/pion_updater_sys.h`). `probe.pion` asks a program for its version, `managed_env.pion` tells what an install
+// is managed by.
+//
+// A `FileLock` and a `FileWriter` are checked on every use: one that was released or closed is refused. Everything else
+// here keeps no state. A path, name or argument with a NUL in it is refused, never cut short.
+
+/// The names a program takes from this package where it passes none of its own: `<env_prefix>_NONCE`, `_BUILD`,
+/// `_STATE_DIR` and `_TEST_IN_USE_PATH`, the Windows lock's mutex, and the Windows download's user agent.
+pub let DEFAULT_ENV_PREFIX : String = "INVAR_UPDATER"
+pub let DEFAULT_MUTEX_PREFIX : String = "invar-updater"
+pub let DEFAULT_USER_AGENT : String = "invar-updater/1"
+
+extern "C" fn pion_updater_sys_pid() -> Int64
+extern "C" fn pion_updater_sys_ppid() -> Int64
+extern "C" fn pion_updater_sys_wall_unix() -> Int64
+extern "C" fn pion_updater_sys_mono_ms() -> Int64
+extern "C" fn pion_updater_sys_sleep_ms(ms : Int64) -> Unit
+extern "C" fn pion_updater_sys_exit(code : Int) -> Unit
+extern "C" fn pion_updater_sys_write_stdout(data : Ptr, len : Int64) -> Int
+extern "C" fn pion_updater_sys_write_stderr(data : Ptr, len : Int64) -> Int
+extern "C" fn pion_updater_sys_args(out_len : Ptr) -> Ptr
+extern "C" fn pion_updater_sys_getenv(name : Ptr, out_len : Ptr) -> Ptr
+extern "C" fn pion_updater_sys_setenv(name : Ptr, value : Ptr) -> Int
+extern "C" fn pion_updater_sys_os_name(out_len : Ptr) -> Ptr
+extern "C" fn pion_updater_sys_os_version(out_len : Ptr) -> Ptr
+extern "C" fn pion_updater_sys_random_hex(nbytes : Int, out_len : Ptr) -> Ptr
+extern "C" fn pion_updater_sys_free(ptr : Ptr) -> Unit
+
+extern "C" fn pion_updater_sys_lock_try(lock_path : Ptr, mutex_prefix : Ptr) -> Int64
+extern "C" fn pion_updater_sys_lock_release(handle : Int64) -> Int
+
+extern "C" fn pion_updater_sys_exists(path : Ptr) -> Int
+extern "C" fn pion_updater_sys_is_dir(path : Ptr) -> Int
+extern "C" fn pion_updater_sys_path_kind(path : Ptr) -> Int
+extern "C" fn pion_updater_sys_is_exec(path : Ptr) -> Int
+extern "C" fn pion_updater_sys_set_exec(path : Ptr) -> Int
+extern "C" fn pion_updater_sys_is_writable_dir(dir_path : Ptr) -> Int
+extern "C" fn pion_updater_sys_file_size(path : Ptr) -> Int64
+extern "C" fn pion_updater_sys_mkdir_p(path : Ptr) -> Int
+extern "C" fn pion_updater_sys_set_cwd(path : Ptr) -> Int
+extern "C" fn pion_updater_sys_rm_rf(path : Ptr) -> Int
+extern "C" fn pion_updater_sys_rename(src : Ptr, dst : Ptr) -> Int
+extern "C" fn pion_updater_sys_rename_retry(src : Ptr, dst : Ptr, timeout_ms : Int64) -> Int
+extern "C" fn pion_updater_sys_link_or_copy(src : Ptr, dst : Ptr) -> Int
+extern "C" fn pion_updater_sys_symlink(target : Ptr, link_path : Ptr) -> Int
+extern "C" fn pion_updater_sys_exe_in_use(path : Ptr, env_prefix : Ptr) -> Int
+extern "C" fn pion_updater_sys_read_file(path : Ptr, out_len : Ptr) -> Ptr
+extern "C" fn pion_updater_sys_read_file_prefix(path : Ptr, max_bytes : Int64, out_len : Ptr) -> Ptr
+extern "C" fn pion_updater_sys_read_file_range(path : Ptr, offset : Int64, len : Int64, out_len : Ptr) -> Ptr
+extern "C" fn pion_updater_sys_file_write_open(path : Ptr, exec_mode : Int) -> Int64
+extern "C" fn pion_updater_sys_file_write_chunk(handle : Int64, data : Ptr, len : Int64) -> Int
+extern "C" fn pion_updater_sys_file_write_close(handle : Int64) -> Int
+extern "C" fn pion_updater_sys_write_file_atomic(path : Ptr, data : Ptr, len : Int64, retry_ms : Int64) -> Int
+extern "C" fn pion_updater_sys_file_sha256(path : Ptr, out_len : Ptr) -> Ptr
+extern "C" fn pion_updater_sys_list_dir(dir_path : Ptr, out_len : Ptr) -> Ptr
+extern "C" fn pion_updater_sys_list_entries(dir_path : Ptr, out_len : Ptr) -> Ptr
+extern "C" fn pion_updater_sys_log_append(log_path : Ptr, line : Ptr, len : Int64) -> Int
+
+extern "C" fn pion_updater_sys_pid_alive(pid : Int64) -> Int
+extern "C" fn pion_updater_sys_pid_exe_path(pid : Int64, out_len : Ptr) -> Ptr
+extern "C" fn pion_updater_sys_signal_usr2(pid : Int64) -> Int
+extern "C" fn pion_updater_sys_win_named_pipe_write(
+  pipe_name : Ptr,
+  data : Ptr,
+  len : Int64,
+  timeout_ms : Int64,
+  err_buf : Ptr,
+  err_cap : Int64,
+) -> Int
+extern "C" fn pion_updater_sys_wait_pid_gone(pid : Int64, timeout_ms : Int64) -> Int
+extern "C" fn pion_updater_sys_terminate_pid(pid : Int64, grace_ms : Int64) -> Int
+extern "C" fn pion_updater_sys_spawn_detached(
+  program : Ptr,
+  argv_nul : Ptr,
+  argv_len : Int64,
+  cwd : Ptr,
+  err_buf : Ptr,
+  err_cap : Int64,
+) -> Int64
+extern "C" fn pion_updater_sys_spawn_wait(
+  program : Ptr,
+  argv_nul : Ptr,
+  argv_len : Int64,
+  cwd : Ptr,
+  timeout_ms : Int64,
+  out_exit_code : Ptr,
+  err_buf : Ptr,
+  err_cap : Int64,
+) -> Int
+
+extern "C" fn pion_updater_sys_run_capture(
+  program : Ptr,
+  argv_nul : Ptr,
+  argv_len : Int64,
+  timeout_ms : Int64,
+  out : Ptr,
+  out_cap : Int64,
+  out_len : Ptr,
+  out_exit_code : Ptr,
+  err_buf : Ptr,
+  err_cap : Int64,
+) -> Int
+
+extern "C" fn pion_updater_sys_http_download(
+  url : Ptr,
+  dest_path : Ptr,
+  expected_size : Int64,
+  user_agent : Ptr,
+  err_buf : Ptr,
+  err_cap : Int64,
+) -> Int
+
+extern "C" fn pion_updater_sys_same_volume(path_a : Ptr, path_b : Ptr) -> Int
+extern "C" fn pion_updater_sys_atomic_swap(path_a : Ptr, path_b : Ptr, err_buf : Ptr, err_cap : Int64) -> Int
+extern "C" fn pion_updater_sys_strip_quarantine(path : Ptr) -> Int
+extern "C" fn pion_updater_sys_resolve_translocated(bundle_path : Ptr, out_len : Ptr) -> Ptr
+extern "C" fn pion_updater_sys_mac_verify_bundle(
+  staged_app : Ptr,
+  target_app : Ptr,
+  expected_build : Int64,
+  prev_build : Int64,
+  require_signed : Int,
+  err_buf : Ptr,
+  err_cap : Int64,
+) -> Int
+extern "C" fn pion_updater_sys_mac_open_app(
+  app_path : Ptr,
+  nonce : Ptr,
+  build : Int64,
+  state_dir : Ptr,
+  env_prefix : Ptr,
+  timeout_ms : Int64,
+  out_end : Ptr,
+  err_buf : Ptr,
+  err_cap : Int64,
+) -> Int64
+extern "C" fn pion_updater_sys_mac_terminate_bundle(app_path : Ptr, grace_ms : Int64) -> Int
+extern "C" fn pion_updater_sys_mac_pid_in_bundle(pid : Int64, app_path : Ptr) -> Int
+extern "C" fn pion_updater_sys_mac_bundle_build(app_path : Ptr) -> Int64
+extern "C" fn pion_updater_sys_mac_bundle_running_count(app_path : Ptr) -> Int
+extern "C" fn pion_updater_sys_mac_ls_unregister(path : Ptr) -> Int
+extern "C" fn pion_updater_sys_mac_pid_image_in_bundle(pid : Int64, app_path : Ptr) -> Int
+extern "C" fn pion_updater_sys_mac_bundle_supports_non_app_names(app_path : Ptr) -> Int
+
+unsafe fn take_owned_bytes(p : Ptr, n : Int64) -> Option[Bytes] {
+  if ptr_is_null(p) {
+    return None
+  }
+  if n <= 0L {
+    pion_updater_sys_free(p)
+    return Some(Bytes::new(0))
+  }
+  let raw = bytes_from_ptr(p, n.to_int())
+  pion_updater_sys_free(p)
+  Some(raw)
+}
+
+unsafe fn take_owned_string(p : Ptr, n : Int64) -> Option[String] {
+  match take_owned_bytes(p, n) {
+    Some(b) => Some(b.to_string())
+    None => None
+  }
+}
+
+unsafe fn read_cstr(p : Ptr, cap : Int) -> String {
+  let raw = bytes_from_ptr(p, cap)
+  let sb = StringBuilder::new()
+  for i in 0..<raw.length() {
+    if raw[i].to_int() == 0 {
+      break
+    }
+    sb.write_byte(raw[i])
+  }
+  sb.to_string()
+}
+
+pub fn encode_nul_list(items : Array[String]) -> Bytes {
+  let mut total = 0
+  let parts : Array[Bytes] = []
+  for i in 0..<items.length() {
+    let raw = items[i].to_bytes()
+    parts.push(raw)
+    total = total + raw.length() + 1
+  }
+  let out = Bytes::new(total)
+  let mut pos = 0
+  for i in 0..<parts.length() {
+    let raw = parts[i]
+    for j in 0..<raw.length() {
+      out[pos] = raw[j]
+      pos = pos + 1
+    }
+    out[pos] = 0 as Byte
+    pos = pos + 1
+  }
+  out
+}
+
+pub fn split_nul_bytes(raw : Bytes) -> Array[String] {
+  let out : Array[String] = []
+  let mut start = 0
+  for i in 0..<raw.length() {
+    if raw[i].to_int() == 0 {
+      out.push(raw.slice(start, i).to_string())
+      start = i + 1
+    }
+  }
+  out
+}
+
+pub fn pid() -> Int64 { unsafe { pion_updater_sys_pid() } }
+pub fn ppid() -> Int64 { unsafe { pion_updater_sys_ppid() } }
+pub fn wall_unix() -> Int64 { unsafe { pion_updater_sys_wall_unix() } }
+pub fn mono_ms() -> Int64 { unsafe { pion_updater_sys_mono_ms() } }
+pub fn sleep_ms(ms : Int64) -> Unit { unsafe { pion_updater_sys_sleep_ms(ms) } }
+pub fn exit_process(code : Int) -> Unit { unsafe { pion_updater_sys_exit(code) } }
+
+pub fn write_stdout(s : String) -> Unit {
+  let b = s.to_bytes()
+  let _ = unsafe { pion_updater_sys_write_stdout(bytes_data_ptr(b), b.length().to_int64()) }
+  let _ = b.length()
+}
+
+pub fn write_stderr(s : String) -> Unit {
+  let b = s.to_bytes()
+  let _ = unsafe { pion_updater_sys_write_stderr(bytes_data_ptr(b), b.length().to_int64()) }
+  let _ = b.length()
+}
+
+pub fn argv() -> Array[String] {
+  let out_len = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(out_len, 0L, 0L) }
+  let p = unsafe { pion_updater_sys_args(out_len) }
+  let n = unsafe { ptr_read_i64(out_len, 0L) }
+  unsafe { ptr_free(out_len) }
+  match (unsafe { take_owned_bytes(p, n) }) {
+    Some(b) => split_nul_bytes(b)
+    None => []
+  }
+}
+
+pub fn getenv(name : String) -> Option[String] {
+  let name = c_text(name)
+  let out_len = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(out_len, 0L, 0L) }
+  let p = unsafe { pion_updater_sys_getenv(name.as_cstr(), out_len) }
+  let _ = name.length()
+  let n = unsafe { ptr_read_i64(out_len, 0L) }
+  unsafe { ptr_free(out_len) }
+  unsafe { take_owned_string(p, n) }
+}
+
+pub fn os_name() -> String {
+  let out_len = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(out_len, 0L, 0L) }
+  let p = unsafe { pion_updater_sys_os_name(out_len) }
+  let n = unsafe { ptr_read_i64(out_len, 0L) }
+  unsafe { ptr_free(out_len) }
+  unsafe { take_owned_string(p, n) }.unwrap_or("unknown")
+}
+
+pub fn os_version() -> String {
+  let out_len = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(out_len, 0L, 0L) }
+  let p = unsafe { pion_updater_sys_os_version(out_len) }
+  let n = unsafe { ptr_read_i64(out_len, 0L) }
+  unsafe { ptr_free(out_len) }
+  unsafe { take_owned_string(p, n) }.unwrap_or("0.0")
+}
+
+pub fn random_hex(nbytes : Int) -> String {
+  let out_len = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(out_len, 0L, 0L) }
+  let p = unsafe { pion_updater_sys_random_hex(nbytes, out_len) }
+  let n = unsafe { ptr_read_i64(out_len, 0L) }
+  unsafe { ptr_free(out_len) }
+  unsafe { take_owned_string(p, n) }.unwrap_or("")
+}
+
+pub enum LockResult {
+  Acquired(FileLock)
+  Busy
+  Error(Int64)
+}
+
+/// A lock this process holds, until `lock_release` or its end. On Windows only the thread that took it can release it.
+pub struct FileLock {
+  priv handle : Int64
+}
+
+/// A file being written, from `file_write_open` to `file_write_close`.
+pub struct FileWriter {
+  priv handle : Int64
+}
+
+/// Whether `s` holds a NUL: C would read it only up to there, a prefix cut short (or empty, so the default).
+fn holds_nul(s : String) -> Bool {
+  let b = s.to_bytes()
+  for i in 0..<b.length() {
+    if b[i] == 0.to_byte() { return true }
+  }
+  false
+}
+
+/// `s` for C, "" where it holds a NUL: no path or name is empty, so the call is refused as for any that is not there.
+fn c_text(s : String) -> String { if holds_nul(s) { "" } else { s } }
+
+fn any_nul(items : Array[String]) -> Bool {
+  for s in items {
+    if holds_nul(s) { return true }
+  }
+  false
+}
+
+/// Every program that must be kept out by this lock has to pass the same `mutex_prefix` (on Windows it names the mutex).
+/// "" is the default; Error where it is anything else than 1..64 ASCII letters, digits, `_`, `-` and `.`.
+pub fn lock_try(path : String, mutex_prefix : String = DEFAULT_MUTEX_PREFIX) -> LockResult {
+  let path = c_text(path)
+  if holds_nul(mutex_prefix) { return LockResult::Error(-1L) }
+  let h = unsafe { pion_updater_sys_lock_try(path.as_cstr(), mutex_prefix.as_cstr()) }
+  let _ = path.length()
+  let _ = mutex_prefix.length()
+  if h > 0L {
+    LockResult::Acquired(FileLock::{ handle: h })
+  } else if h == 0L {
+    LockResult::Busy
+  } else {
+    LockResult::Error(h)
+  }
+}
+
+/// False where it was released before, or (Windows) another thread took it.
+pub fn lock_release(lock : FileLock) -> Bool {
+  unsafe { pion_updater_sys_lock_release(lock.handle) } == 0
+}
+
+pub fn exists(path : String) -> Bool {
+  let path = c_text(path)
+  let r = unsafe { pion_updater_sys_exists(path.as_cstr()) }
+  let _ = path.length()
+  r != 0
+}
+
+pub fn is_dir(path : String) -> Bool {
+  let path = c_text(path)
+  let r = unsafe { pion_updater_sys_is_dir(path.as_cstr()) }
+  let _ = path.length()
+  r != 0
+}
+
+/// What `path` itself is, never following a final symlink (or, on Windows, reparse point).
+#derive(Eq)
+pub enum PathKind {
+  Missing
+  File
+  Dir
+  Link
+  Other
+}
+
+pub fn path_kind(path : String) -> PathKind {
+  let path = c_text(path)
+  let r = unsafe { pion_updater_sys_path_kind(path.as_cstr()) }
+  let _ = path.length()
+  if r == 1 {
+    PathKind::File
+  } else if r == 2 {
+    PathKind::Dir
+  } else if r == 3 {
+    PathKind::Link
+  } else if r == 4 {
+    PathKind::Other
+  } else {
+    PathKind::Missing
+  }
+}
+
+pub fn is_exec(path : String) -> Bool {
+  let path = c_text(path)
+  let r = unsafe { pion_updater_sys_is_exec(path.as_cstr()) }
+  let _ = path.length()
+  r != 0
+}
+
+pub fn set_exec(path : String) -> Bool {
+  let path = c_text(path)
+  let r = unsafe { pion_updater_sys_set_exec(path.as_cstr()) }
+  let _ = path.length()
+  r == 0
+}
+
+pub fn is_writable_dir(path : String) -> Bool {
+  let path = c_text(path)
+  let r = unsafe { pion_updater_sys_is_writable_dir(path.as_cstr()) }
+  let _ = path.length()
+  r != 0
+}
+
+pub fn file_size(path : String) -> Int64 {
+  let path = c_text(path)
+  let r = unsafe { pion_updater_sys_file_size(path.as_cstr()) }
+  let _ = path.length()
+  r
+}
+
+pub fn mkdir_p(path : String) -> Bool {
+  let path = c_text(path)
+  let r = unsafe { pion_updater_sys_mkdir_p(path.as_cstr()) }
+  let _ = path.length()
+  r == 0
+}
+
+/// The directory this process stands in from now on. Windows renames no directory that a process stands in.
+pub fn set_cwd(path : String) -> Bool {
+  let path = c_text(path)
+  let r = unsafe { pion_updater_sys_set_cwd(path.as_cstr()) }
+  let _ = path.length()
+  r == 0
+}
+
+pub fn rm_rf(path : String) -> Bool {
+  let path = c_text(path)
+  let r = unsafe { pion_updater_sys_rm_rf(path.as_cstr()) }
+  let _ = path.length()
+  r == 0
+}
+
+pub fn rename(src : String, dst : String) -> Bool {
+  let src = c_text(src)
+  let dst = c_text(dst)
+  let r = unsafe { pion_updater_sys_rename(src.as_cstr(), dst.as_cstr()) }
+  let _ = src.length()
+  let _ = dst.length()
+  r == 0
+}
+
+pub fn rename_retry(src : String, dst : String, timeout_ms : Int64 = 1500L) -> Bool {
+  let src = c_text(src)
+  let dst = c_text(dst)
+  let r = unsafe { pion_updater_sys_rename_retry(src.as_cstr(), dst.as_cstr(), timeout_ms) }
+  let _ = src.length()
+  let _ = dst.length()
+  r == 0
+}
+
+pub fn link_or_copy(src : String, dst : String) -> Bool {
+  let src = c_text(src)
+  let dst = c_text(dst)
+  let r = unsafe { pion_updater_sys_link_or_copy(src.as_cstr(), dst.as_cstr()) }
+  let _ = src.length()
+  let _ = dst.length()
+  r == 0
+}
+
+/// Create a symbolic link at `link_path` pointing to `target`. Returns false on failure (and always on Windows).
+pub fn symlink(target : String, link_path : String) -> Bool {
+  let target = c_text(target)
+  let link_path = c_text(link_path)
+  let r = unsafe { pion_updater_sys_symlink(target.as_cstr(), link_path.as_cstr()) }
+  let _ = target.length()
+  let _ = link_path.length()
+  r == 0
+}
+
+/// 1 in use, 0 free or missing, -1 unknown (or `env_prefix` malformed; "" is the default).
+/// `<env_prefix>_TEST_IN_USE_PATH` names a path told in use on POSIX (tests).
+pub fn exe_in_use_status(path : String, env_prefix : String = DEFAULT_ENV_PREFIX) -> Int {
+  let path = c_text(path)
+  if holds_nul(env_prefix) { return -1 }
+  let r = unsafe { pion_updater_sys_exe_in_use(path.as_cstr(), env_prefix.as_cstr()) }
+  let _ = path.length()
+  let _ = env_prefix.length()
+  r
+}
+
+pub fn read_file_bytes(path : String) -> Option[Bytes] {
+  let path = c_text(path)
+  let out_len = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(out_len, 0L, 0L) }
+  let p = unsafe { pion_updater_sys_read_file(path.as_cstr(), out_len) }
+  let _ = path.length()
+  let n = unsafe { ptr_read_i64(out_len, 0L) }
+  unsafe { ptr_free(out_len) }
+  unsafe { take_owned_bytes(p, n) }
+}
+
+pub fn read_file_text(path : String) -> Option[String] {
+  match read_file_bytes(path) {
+    Some(b) => Some(b.to_string())
+    None => None
+  }
+}
+
+/// Read up to `max_bytes` bytes from the start of `path`. Returns `None` on invalid args, open error, or I/O error.
+pub fn read_file_prefix(path : String, max_bytes : Int) -> Option[Bytes] {
+  let path = c_text(path)
+  let out_len = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(out_len, 0L, 0L) }
+  let p = unsafe { pion_updater_sys_read_file_prefix(path.as_cstr(), max_bytes.to_int64(), out_len) }
+  let _ = path.length()
+  let n = unsafe { ptr_read_i64(out_len, 0L) }
+  unsafe { ptr_free(out_len) }
+  unsafe { take_owned_bytes(p, n) }
+}
+
+/// Read up to `len` bytes starting at `offset` from `path`. An `offset` past EOF returns `Some(empty bytes)`.
+pub fn read_file_range(path : String, offset : Int64, len : Int) -> Option[Bytes] {
+  let path = c_text(path)
+  let out_len = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(out_len, 0L, 0L) }
+  let p = unsafe { pion_updater_sys_read_file_range(path.as_cstr(), offset, len.to_int64(), out_len) }
+  let _ = path.length()
+  let n = unsafe { ptr_read_i64(out_len, 0L) }
+  unsafe { ptr_free(out_len) }
+  unsafe { take_owned_bytes(p, n) }
+}
+
+/// Open `path` for streaming writes (creating or truncating it); none where that failed.
+pub fn file_write_open(path : String, exec~ : Bool = false) -> Option[FileWriter] {
+  let path = c_text(path)
+  let h = unsafe { pion_updater_sys_file_write_open(path.as_cstr(), if exec { 1 } else { 0 }) }
+  let _ = path.length()
+  if h > 0L { Some(FileWriter::{ handle: h }) } else { None }
+}
+
+/// Write a full chunk of bytes to an open streaming writer.
+pub fn file_write_chunk(writer : FileWriter, data : Bytes) -> Bool {
+  let r = unsafe { pion_updater_sys_file_write_chunk(writer.handle, bytes_data_ptr(data), data.length().to_int64()) }
+  let _ = data.length()
+  r == 0
+}
+
+/// Close a streaming writer and return whether closing succeeded.
+pub fn file_write_close(writer : FileWriter) -> Bool {
+  unsafe { pion_updater_sys_file_write_close(writer.handle) } == 0
+}
+
+/// `retry_ms`: how long Windows retries the rename while another process holds `path` open and does not share it for
+/// deleting (0: tried once). A scanner or a script that reads a file for a moment is no reason for a write to fail.
+pub fn write_file_atomic(path : String, data : Bytes, retry_ms : Int64 = 5000L) -> Bool {
+  let path = c_text(path)
+  let r = unsafe { pion_updater_sys_write_file_atomic(path.as_cstr(), bytes_data_ptr(data), data.length().to_int64(), retry_ms) }
+  let _ = path.length()
+  let _ = data.length()
+  r == 0
+}
+
+pub fn write_text_atomic(path : String, text : String, retry_ms : Int64 = 5000L) -> Bool {
+  write_file_atomic(path, text.to_bytes(), retry_ms=retry_ms)
+}
+
+pub fn file_sha256(path : String) -> Option[String] {
+  let path = c_text(path)
+  let out_len = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(out_len, 0L, 0L) }
+  let p = unsafe { pion_updater_sys_file_sha256(path.as_cstr(), out_len) }
+  let _ = path.length()
+  let n = unsafe { ptr_read_i64(out_len, 0L) }
+  unsafe { ptr_free(out_len) }
+  unsafe { take_owned_string(p, n) }
+}
+
+pub fn list_dir(path : String) -> Array[String] {
+  let path = c_text(path)
+  let out_len = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(out_len, 0L, 0L) }
+  let p = unsafe { pion_updater_sys_list_dir(path.as_cstr(), out_len) }
+  let _ = path.length()
+  let n = unsafe { ptr_read_i64(out_len, 0L) }
+  unsafe { ptr_free(out_len) }
+  match (unsafe { take_owned_bytes(p, n) }) {
+    Some(b) => split_nul_bytes(b)
+    None => []
+  }
+}
+
+/// List all direct child entry names under `dir_path` except "." and "..".
+pub fn list_entries(dir_path : String) -> Array[String] {
+  let dir_path = c_text(dir_path)
+  let out_len = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(out_len, 0L, 0L) }
+  let p = unsafe { pion_updater_sys_list_entries(dir_path.as_cstr(), out_len) }
+  let _ = dir_path.length()
+  let n = unsafe { ptr_read_i64(out_len, 0L) }
+  unsafe { ptr_free(out_len) }
+  match (unsafe { take_owned_bytes(p, n) }) {
+    Some(b) => split_nul_bytes(b)
+    None => []
+  }
+}
+
+pub fn log_append(log_path : String, line : String) -> Unit {
+  let log_path = c_text(log_path)
+  let b = line.to_bytes()
+  let _ = unsafe { pion_updater_sys_log_append(log_path.as_cstr(), bytes_data_ptr(b), b.length().to_int64()) }
+  let _ = log_path.length()
+  let _ = b.length()
+}
+
+pub fn pid_alive(p : Int64) -> Bool { unsafe { pion_updater_sys_pid_alive(p) } != 0 }
+
+/// Resolve the executable image path for `pid` (> 0). Returns `None` on failure or invalid PID.
+pub fn pid_exe_path(pid : Int64) -> Option[String] {
+  let out_len = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(out_len, 0L, 0L) }
+  let p = unsafe { pion_updater_sys_pid_exe_path(pid, out_len) }
+  let n = unsafe { ptr_read_i64(out_len, 0L) }
+  unsafe { ptr_free(out_len) }
+  unsafe { take_owned_string(p, n) }
+}
+
+/// Send SIGUSR2 to `pid` (> 0). Returns false on failure (and always on Windows).
+pub fn signal_usr2(pid : Int64) -> Bool {
+  unsafe { pion_updater_sys_signal_usr2(pid) } == 0
+}
+
+/// Write `payload` to a Windows named pipe (`\\.\pipe\...`), waiting up to `timeout_ms` if busy.
+/// Returns `Err` off Windows or on invalid/failed write.
+pub fn win_named_pipe_write(
+  pipe_name : String,
+  payload : Bytes,
+  timeout_ms~ : Int64 = 5000L,
+) -> Result[Unit, String] {
+  let pipe_name = c_text(pipe_name)
+  let err_cap = 256
+  let err_buf = unsafe { ptr_alloc(err_cap.to_int64()) }
+  unsafe { ptr_write_i64(err_buf, 0L, 0L) }
+  let rc = unsafe { pion_updater_sys_win_named_pipe_write(
+    pipe_name.as_cstr(),
+    bytes_data_ptr(payload),
+    payload.length().to_int64(),
+    timeout_ms,
+    err_buf,
+    err_cap.to_int64(),
+  ) }
+  let _ = pipe_name.length()
+  let _ = payload.length()
+  if rc != 0 {
+    let msg = unsafe { read_cstr(err_buf, err_cap) }
+    unsafe { ptr_free(err_buf) }
+    Err(if msg.length() > 0 { msg } else { "win_named_pipe_write failed" })
+  } else {
+    unsafe { ptr_free(err_buf) }
+    Ok(())
+  }
+}
+pub fn wait_pid_gone(p : Int64, timeout_ms : Int64) -> Bool { unsafe { pion_updater_sys_wait_pid_gone(p, timeout_ms) } != 0 }
+
+pub fn spawn_detached(program : String, args : Array[String], cwd : String = "") -> Result[Int64, String] {
+  if holds_nul(program) || holds_nul(cwd) || any_nul(args) { return Err("a NUL in the command") }
+  let nul = encode_nul_list(args)
+  let err_cap = 256
+  let err_buf = unsafe { ptr_alloc(err_cap.to_int64()) }
+  unsafe { ptr_write_i64(err_buf, 0L, 0L) }
+  let cpid = unsafe { pion_updater_sys_spawn_detached(
+    program.as_cstr(),
+    bytes_data_ptr(nul),
+    nul.length().to_int64(),
+    cwd.as_cstr(),
+    err_buf,
+    err_cap.to_int64(),
+  ) }
+  let _ = program.length()
+  let _ = nul.length()
+  let _ = cwd.length()
+  if cpid <= 0L {
+    let msg = unsafe { read_cstr(err_buf, err_cap) }
+    unsafe { ptr_free(err_buf) }
+    Err(if msg.length() > 0 { msg } else { "spawn_detached failed" })
+  } else {
+    unsafe { ptr_free(err_buf) }
+    Ok(cpid)
+  }
+}
+
+pub fn spawn_wait(program : String, args : Array[String], cwd : String = "", timeout_ms : Int64 = -1L) -> Result[Int, String] {
+  if holds_nul(program) || holds_nul(cwd) || any_nul(args) { return Err("a NUL in the command") }
+  let nul = encode_nul_list(args)
+  let err_cap = 256
+  let err_buf = unsafe { ptr_alloc(err_cap.to_int64()) }
+  unsafe { ptr_write_i64(err_buf, 0L, 0L) }
+  let out_code = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(out_code, 0L, -1L) }
+  let rc = unsafe { pion_updater_sys_spawn_wait(
+    program.as_cstr(),
+    bytes_data_ptr(nul),
+    nul.length().to_int64(),
+    cwd.as_cstr(),
+    timeout_ms,
+    out_code,
+    err_buf,
+    err_cap.to_int64(),
+  ) }
+  let _ = program.length()
+  let _ = nul.length()
+  let _ = cwd.length()
+  let code = (unsafe { ptr_read_i64(out_code, 0L) } & 0xFFFFFFFFL).to_int()
+  unsafe { ptr_free(out_code) }
+  if rc != 0 {
+    let msg = unsafe { read_cstr(err_buf, err_cap) }
+    unsafe { ptr_free(err_buf) }
+    Err(if msg.length() > 0 { msg } else { "spawn_wait failed" })
+  } else {
+    unsafe { ptr_free(err_buf) }
+    Ok(code)
+  }
+}
+
+/// A program that ended by itself (`run_capture`).
+pub struct Captured {
+  /// Its exit status; on POSIX 128 + the signal that ended it.
+  exit_code : Int
+  /// The start of its standard output, at most `max_output` bytes.
+  output : Bytes
+}
+
+pub enum CaptureError {
+  NotStarted(String)
+  /// It did not end in time, and was ended.
+  TimedOut
+}
+
+/// Runs `program` (a path; never searched for) with `args` (`args[0]` is its name), no input and its standard error
+/// dropped, for at most `timeout_ms`, however much it writes. It and whatever it started are ended before this returns.
+pub fn run_capture(
+  program : String,
+  args : Array[String],
+  timeout_ms : Int64,
+  max_output : Int = 65536,
+) -> Result[Captured, CaptureError] {
+  if holds_nul(program) || any_nul(args) { return Err(CaptureError::NotStarted("a NUL in the command")) }
+  if max_output < 0 { return Err(CaptureError::NotStarted("max_output is negative")) }
+  let nul = encode_nul_list(args)
+  let out = Bytes::new(max_output)
+  let err_cap = 256
+  let err_buf = unsafe { ptr_alloc(err_cap.to_int64()) }
+  let out_vals = unsafe { ptr_alloc(16L) }
+  unsafe {
+    ptr_write_i64(err_buf, 0L, 0L)
+    ptr_write_i64(out_vals, 0L, 0L)
+    ptr_write_i64(out_vals, 8L, 0L)
+  }
+  let rc = unsafe { pion_updater_sys_run_capture(
+    program.as_cstr(),
+    bytes_data_ptr(nul),
+    nul.length().to_int64(),
+    timeout_ms,
+    bytes_data_ptr(out),
+    max_output.to_int64(),
+    out_vals,
+    ptr_offset(out_vals, 8L),
+    err_buf,
+    err_cap.to_int64(),
+  ) }
+  let _ = program.length()
+  let _ = nul.length()
+  let _ = out.length()
+  let n = unsafe { ptr_read_i64(out_vals, 0L) }.to_int()
+  let code = (unsafe { ptr_read_i64(out_vals, 8L) } & 0xFFFFFFFFL).to_int()
+  let msg = unsafe { read_cstr(err_buf, err_cap) }
+  unsafe { ptr_free(out_vals) }
+  unsafe { ptr_free(err_buf) }
+  if rc == 0 {
+    Ok(Captured::{ exit_code: code, output: out.slice(0, n) })
+  } else if rc == 1 {
+    Err(CaptureError::TimedOut)
+  } else {
+    Err(CaptureError::NotStarted(if msg.length() > 0 { msg } else { "it could not be started" }))
+  }
+}
+
+/// `user_agent` is sent on Windows only (macOS sends CFNetwork's own, Linux curl's).
+pub fn http_download(
+  url : String,
+  dest_path : String,
+  expected_size : Int64 = -1L,
+  user_agent : String = DEFAULT_USER_AGENT,
+) -> Result[Unit, String] {
+  let url = c_text(url)
+  let dest_path = c_text(dest_path)
+  let user_agent = c_text(user_agent)
+  let err_cap = 256
+  let err_buf = unsafe { ptr_alloc(err_cap.to_int64()) }
+  unsafe { ptr_write_i64(err_buf, 0L, 0L) }
+  let rc = unsafe { pion_updater_sys_http_download(
+    url.as_cstr(),
+    dest_path.as_cstr(),
+    expected_size,
+    user_agent.as_cstr(),
+    err_buf,
+    err_cap.to_int64(),
+  ) }
+  let _ = url.length()
+  let _ = user_agent.length()
+  let _ = dest_path.length()
+  if rc != 0 {
+    let msg = unsafe { read_cstr(err_buf, err_cap) }
+    unsafe { ptr_free(err_buf) }
+    Err(if msg.length() > 0 { msg } else { "http_download failed" })
+  } else {
+    unsafe { ptr_free(err_buf) }
+    Ok(())
+  }
+}
+
+pub fn same_volume(a : String, b : String) -> Bool {
+  let a = c_text(a)
+  let b = c_text(b)
+  let r = unsafe { pion_updater_sys_same_volume(a.as_cstr(), b.as_cstr()) }
+  let _ = a.length()
+  let _ = b.length()
+  r != 0
+}
+
+pub fn atomic_swap(a : String, b : String) -> Result[Unit, String] {
+  let a = c_text(a)
+  let b = c_text(b)
+  let err_cap = 256
+  let err_buf = unsafe { ptr_alloc(err_cap.to_int64()) }
+  unsafe { ptr_write_i64(err_buf, 0L, 0L) }
+  let rc = unsafe { pion_updater_sys_atomic_swap(a.as_cstr(), b.as_cstr(), err_buf, err_cap.to_int64()) }
+  let _ = a.length()
+  let _ = b.length()
+  if rc != 0 {
+    let msg = unsafe { read_cstr(err_buf, err_cap) }
+    unsafe { ptr_free(err_buf) }
+    Err(if msg.length() > 0 { msg } else { "atomic_swap failed" })
+  } else {
+    unsafe { ptr_free(err_buf) }
+    Ok(())
+  }
+}
+
+/// Takes macOS's quarantine mark off every file of the app at `path`. Err (its errno) where one still has it, or it
+/// cannot be told: macOS would stop such an app with a question instead of opening it, so it must not be put in place.
+pub fn strip_quarantine(path : String) -> Result[Unit, String] {
+  let path = c_text(path)
+  let r = unsafe { pion_updater_sys_strip_quarantine(path.as_cstr()) }
+  let _ = path.length()
+  if r == 0 { Ok(()) } else { Err("errno=" + (0 - r).to_string()) }
+}
+
+pub fn resolve_translocated(bundle_path : String) -> String {
+  let bundle_path = c_text(bundle_path)
+  let out_len = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(out_len, 0L, 0L) }
+  let p = unsafe { pion_updater_sys_resolve_translocated(bundle_path.as_cstr(), out_len) }
+  let _ = bundle_path.length()
+  let n = unsafe { ptr_read_i64(out_len, 0L) }
+  unsafe { ptr_free(out_len) }
+  unsafe { take_owned_string(p, n) }.unwrap_or(bundle_path)
+}
+
+pub fn mac_verify_bundle(
+  staged_app : String,
+  target_app : String,
+  expected_build : Int64,
+  prev_build : Int64,
+  require_signed : Bool,
+) -> Result[Unit, String] {
+  let staged_app = c_text(staged_app)
+  let target_app = c_text(target_app)
+  let err_cap = 256
+  let err_buf = unsafe { ptr_alloc(err_cap.to_int64()) }
+  unsafe { ptr_write_i64(err_buf, 0L, 0L) }
+  let rc = unsafe { pion_updater_sys_mac_verify_bundle(
+    staged_app.as_cstr(),
+    target_app.as_cstr(),
+    expected_build,
+    prev_build,
+    if require_signed { 1 } else { 0 },
+    err_buf,
+    err_cap.to_int64(),
+  ) }
+  let _ = staged_app.length()
+  let _ = target_app.length()
+  if rc != 0 {
+    let msg = unsafe { read_cstr(err_buf, err_cap) }
+    unsafe { ptr_free(err_buf) }
+    Err(if msg.length() > 0 { msg } else { "mac_verify_bundle failed" })
+  } else {
+    unsafe { ptr_free(err_buf) }
+    Ok(())
+  }
+}
+
+/// How opening a macOS app went (`mac_open`).
+pub enum MacOpen {
+  /// The app runs, as this process.
+  Running(Int64)
+  /// Asked for, and not answered in time: it may still come up, or run already.
+  Pending
+  /// The system did not get it to run, for this reason (the errors' domains and codes, or the signal the kernel ended
+  /// it with). It says nothing of the app itself: asking again may well open it.
+  Refused(String)
+  /// It ran, and ended by itself before it was up (a crash as it starts): how.
+  Ended(String)
+}
+
+/// How a process that ended with the wait status `end` ended by itself, none where it did not. SIGKILL is the kernel's
+/// (Gatekeeper, code signing, memory) or another process's, never a crash.
+fn ended_by_itself(end : Int64) -> Option[String] {
+  let signal = end & 0x7FL
+  if end < 0L || signal == 9L {
+    None
+  } else if signal == 0L {
+    Some("exit " + ((end >> 8) & 0xFFL).to_string())
+  } else {
+    Some("signal " + signal.to_string())
+  }
+}
+
+/// What an answer of `pion_updater_sys_mac_open_app` says: its result, the wait status it saw, and the words it left.
+fn mac_open_said(pid : Int64, end : Int64, why : String) -> MacOpen {
+  if pid > 0L {
+    MacOpen::Running(pid)
+  } else if pid == 0L {
+    MacOpen::Pending
+  } else {
+    match ended_by_itself(end) {
+      Some(how) => MacOpen::Ended(how)
+      None => MacOpen::Refused(if end >= 0L { why + "; killed as it started" } else { why })
+    }
+  }
+}
+
+/// The app is opened with `<env_prefix>_NONCE`, `<env_prefix>_BUILD` and `<env_prefix>_STATE_DIR` set ("" is the
+/// default prefix; Refused where it is malformed).
+pub fn mac_open(
+  app_path : String,
+  nonce : String = "",
+  build : Int64 = 0L,
+  state_dir : String = "",
+  timeout_ms : Int64 = 8000L,
+  env_prefix : String = DEFAULT_ENV_PREFIX,
+) -> MacOpen {
+  if any_nul([app_path, nonce, state_dir]) { return MacOpen::Refused("a NUL in an argument") }
+  if holds_nul(env_prefix) { return MacOpen::Refused("invalid env prefix") }
+  let err_cap = 256
+  let err_buf = unsafe { ptr_alloc(err_cap.to_int64()) }
+  unsafe { ptr_write_i64(err_buf, 0L, 0L) }
+  let end_buf = unsafe { ptr_alloc(8L) }
+  unsafe { ptr_write_i64(end_buf, 0L, -1L) }
+  let cpid = unsafe { pion_updater_sys_mac_open_app(
+    app_path.as_cstr(),
+    nonce.as_cstr(),
+    build,
+    state_dir.as_cstr(),
+    env_prefix.as_cstr(),
+    timeout_ms,
+    end_buf,
+    err_buf,
+    err_cap.to_int64(),
+  ) }
+  let _ = app_path.length()
+  let _ = nonce.length()
+  let _ = state_dir.length()
+  let _ = env_prefix.length()
+  let end = unsafe { ptr_read_i64(end_buf, 0L) }
+  let msg = unsafe { read_cstr(err_buf, err_cap) }
+  unsafe { ptr_free(end_buf) }
+  unsafe { ptr_free(err_buf) }
+  mac_open_said(cpid, end, if msg.length() > 0 { msg } else { "mac_open failed" })
+}
+
+/// `mac_open`, for a caller that tells only an app that runs (its process, 0 where not answered in time) from one that
+/// does not.
+pub fn mac_open_app(
+  app_path : String,
+  nonce : String = "",
+  build : Int64 = 0L,
+  state_dir : String = "",
+  timeout_ms : Int64 = 8000L,
+  env_prefix : String = DEFAULT_ENV_PREFIX,
+) -> Result[Int64, String] {
+  match mac_open(app_path, nonce=nonce, build=build, state_dir=state_dir, timeout_ms=timeout_ms, env_prefix=env_prefix) {
+    MacOpen::Running(pid) => Ok(pid)
+    MacOpen::Pending => Ok(0L)
+    MacOpen::Refused(why) => Err(why)
+    MacOpen::Ended(how) => Err("ended as it started: " + how)
+  }
+}
+
+pub fn mac_terminate_bundle(app_path : String, grace_ms : Int64 = 1500L) -> Int {
+  let app_path = c_text(app_path)
+  let r = unsafe { pion_updater_sys_mac_terminate_bundle(app_path.as_cstr(), grace_ms) }
+  let _ = app_path.length()
+  r
+}
+
+pub fn mac_pid_in_bundle(pid : Int64, app_path : String) -> Bool {
+  let app_path = c_text(app_path)
+  let r = unsafe { pion_updater_sys_mac_pid_in_bundle(pid, app_path.as_cstr()) }
+  let _ = app_path.length()
+  r != 0
+}
+
+pub fn mac_bundle_build(app_path : String) -> Option[Int64] {
+  let app_path = c_text(app_path)
+  let v = unsafe { pion_updater_sys_mac_bundle_build(app_path.as_cstr()) }
+  let _ = app_path.length()
+  if v > 0L { Some(v) } else { None }
+}
+
+pub fn mac_bundle_running_count(app_path : String) -> Int {
+  let app_path = c_text(app_path)
+  let r = unsafe { pion_updater_sys_mac_bundle_running_count(app_path.as_cstr()) }
+  let _ = app_path.length()
+  r
+}
+
+/// Whether process `pid` runs an image inside the bundle at `app_path`, by the kernel's path of its executable alone
+/// (it follows the file a swap moved elsewhere; never the bundle URL recorded at its launch). False off macOS.
+pub fn mac_pid_image_in_bundle(pid : Int64, app_path : String) -> Bool {
+  let app_path = c_text(app_path)
+  let r = unsafe { pion_updater_sys_mac_pid_image_in_bundle(pid, app_path.as_cstr()) }
+  let _ = app_path.length()
+  r != 0
+}
+
+/// LaunchServices' record of the bundle at `path` dropped (`lsregister -u`): a copy the updater kept beside the app
+/// (a staged build, the one it replaced) is then never offered as an app of its own. False where nothing was done
+/// (not macOS, no lsregister, or it failed).
+pub fn mac_ls_unregister(path : String) -> Bool {
+  let path = c_text(path)
+  let r = unsafe { pion_updater_sys_mac_ls_unregister(path.as_cstr()) }
+  let _ = path.length()
+  r != 0
+}
+
+/// Whether the staged macOS bundle at `app_path` bundles a configured updater helper (`InvarUpdaterHelper`, defaulting
+/// to the host's default helper path) that lists `caps:non-app-bundles`, meaning it can recover non-`.app` staged and
+/// backup bundle paths (`next.bundle` / `prev.bundle`). The words are looked for in the helper's file, which is not run:
+/// a helper must hold them in one piece, as a string it prints does. False off macOS.
+pub fn mac_bundle_supports_non_app_names(app_path : String) -> Bool {
+  let app_path = c_text(app_path)
+  let r = unsafe { pion_updater_sys_mac_bundle_supports_non_app_names(app_path.as_cstr()) }
+  let _ = app_path.length()
+  r != 0
+}
+
+pub fn setenv(name : String, value : String) -> Bool {
+  let name = c_text(name)
+  let value = c_text(value)
+  let rc = unsafe { pion_updater_sys_setenv(name.as_cstr(), value.as_cstr()) }
+  let _ = name.length()
+  let _ = value.length()
+  rc == 0
+}
+
+pub fn terminate_pid(pid : Int64, grace_ms : Int64) -> Bool {
+  unsafe { pion_updater_sys_terminate_pid(pid, grace_ms) } == 1
+}

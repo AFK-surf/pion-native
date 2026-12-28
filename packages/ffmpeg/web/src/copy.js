@@ -580,6 +580,7 @@ export async function planCopy(ff, given) {
   for (const src of used) {
     const stream = src.info.video === null ? null : src.info.streams[src.info.video];
     if (stream === null) return noCopy('codec');
+    if (src.config?.severalRanges) return noCopy('times');
     const own = editedSize(stream, edit);
     const bitRate = stream.bitRate > 0 ? stream.bitRate : (src.blob.size * 8e6) / src.info.durationUs;
     if (size.width < own.width || size.height < own.height || size.bitRate < bitRate) return noCopy('changed');

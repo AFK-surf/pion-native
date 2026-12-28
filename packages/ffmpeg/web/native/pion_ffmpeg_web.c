@@ -533,6 +533,8 @@ typedef struct job {
     uint8_t old_sps[128]; // the header to replace where old WebKit repeated its wrong range
     int old_sps_len;
     int video_index; // input stream, -1 = none
+    int several_ranges; // the file has an edit list that joins parts of the video track
+    int64_t last_dts, last_pos; // video packet before this one, to see when the next edit goes back
     int decode;      // the caller decodes
     int encode;      // the caller encodes
     int encode_audio; // the caller encodes the output sound as raw 48 kHz stereo AAC-LC packets
@@ -2430,6 +2432,11 @@ static int take_frames(job_t *j, decoder_t *d) {
         }
         int64_t pts = 0;
         int64_t dur = 0;
+        // The next edit may start at an earlier timestamp. FFmpeg can then
+        // prefer the decode time even for pictures after the next seek.
+        if (j->several_ranges && d == &r->video && r->frame->pts != AV_NOPTS_VALUE) {
+            r->frame->best_effort_timestamp = r->frame->pts;
+        }
         frame_times(r, d, &pts, &dur);
         const enum AVColorPrimaries named = r->fmt->streams[d->index]->codecpar->color_primaries;
         if (d == &r->video && named != AVCOL_PRI_UNSPECIFIED) {
@@ -7301,6 +7308,41 @@ static int end_copy(job_t *j) {
     return rc;
 }
 
+// An MP4 can play several ranges of one track. The packets between them must be decoded
+// without showing them, even if their timestamps fall inside a later range.
+static int several_ranges(const reader_t *r, AVStream *st) {
+    if (!is_container(r, "mov")) {
+        return 0;
+    }
+    const MOVStreamContext *sc = st->priv_data;
+    if (!sc || sc->elst_count < 2 || !sc->index_ranges || !sc->index_ranges[0].end) {
+        return 0;
+    }
+    if (sc->index_ranges[1].end) {
+        return 1;
+    }
+    // mov_fix_index sets start_time to the length of the leading empty
+    // edits. With just one range left, a hidden reference before visible
+    // B pictures in decoding order need not be a gap in presentation.
+    if (sc->elst_count == 2 && st->start_time > 0) {
+        return 0;
+    }
+    // The demuxer joins adjacent index ranges, even if a picture between
+    // them is needed for decoding only.
+    int visible = 0, gap = 0;
+    int n = avformat_index_get_entries_count(st);
+    for (int i = 0; i < n; i++) {
+        if (avformat_index_get_entry(st, i)->flags & AVINDEX_DISCARD_FRAME) {
+            gap = visible;
+        } else if (gap) {
+            return 1;
+        } else {
+            visible = 1;
+        }
+    }
+    return 0;
+}
+
 // Opens input `i`, in the place of the one before.
 static int32_t open_file(job_t *j, int i) {
     reader_free(j->r);
@@ -7337,6 +7379,7 @@ static int32_t open_file(job_t *j, int i) {
             }
         }
     }
+    j->several_ranges = st == 0 && j->video_index >= 0 && several_ranges(j->r, j->r->fmt->streams[j->video_index]);
     j->old_sps_len = 0;
     if (st == 0 && j->video_index >= 0) {
         AVCodecParameters *par = j->r->fmt->streams[j->video_index]->codecpar;
@@ -7449,6 +7492,8 @@ static int enter_part(job_t *j) {
     j->after_us[0] = j->after_us[1] = INT64_MAX;
     j->read_us[0] = j->read_us[1] = -1;
     j->video_over = j->video_index < 0;
+    j->last_dts = AV_NOPTS_VALUE;
+    j->last_pos = -1;
     j->audio_over = r->audio[0].index < 0;
     j->past_audio = 0;
     ahead_drop(&j->ahead);
@@ -7910,6 +7955,10 @@ static int job_step(job_t *j, int for_sound, int64_t *info) {
                                 ? j->copy.copy_end_us
                                 : j->until_us);
     int past = ts != AV_NOPTS_VALUE && near_us(ts, tb) - r->start_us >= end_us && j->copy.mode != PION_FFMPEG_JOB_COPY_ALL;
+    // The hidden tail of an edit can run past the cut before the next edit begins.
+    if (j->several_ranges && which == 0 && (p->flags & AV_PKT_FLAG_DISCARD)) {
+        past = 0;
+    }
     if (j->joined && j->sounds && j->copy.audio == NULL && r->audio[0].index < 0 && ts != AV_NOPTS_VALUE) {
         // Silence keeps up with the pictures, else that of a long part came all at once.
         int64_t us = clamp_us(near_us(ts, tb) - r->start_us);
@@ -8013,6 +8062,7 @@ static int job_step(job_t *j, int for_sound, int64_t *info) {
             info[3] = dur;
             info[4] = (p->flags & AV_PKT_FLAG_KEY) != 0;
             info[5] = info[4] != 0 && is_no_leading_break(r->fmt->streams[p->stream_index]->codecpar, p);
+            info[7] = j->several_ranges && (p->flags & AV_PKT_FLAG_DISCARD);
             j->begun |= info[4] != 0 && p->size > 0;
             return p->size > 0 ? PION_FFMPEG_JOB_PACKET : PION_FFMPEG_JOB_MORE;
         }
@@ -8020,14 +8070,23 @@ static int job_step(job_t *j, int for_sound, int64_t *info) {
             skip_video(j, p);
             return PION_FFMPEG_JOB_MORE;
         }
-        if (j->skip & SKIPPED_PACKET) {
+        // At a splice the same group may start again. Keep its earlier output but
+        // forget its references before decoding that group in the new edit.
+        int again = 0;
+        if (j->several_ranges) {
+            again = (p->flags & AV_PKT_FLAG_KEY) &&
+                    ((p->dts != AV_NOPTS_VALUE && p->dts <= j->last_dts) || (p->pos >= 0 && p->pos <= j->last_pos));
+            j->last_dts = p->dts;
+            j->last_pos = p->pos;
+        }
+        if (again || (j->skip & SKIPPED_PACKET)) {
             rc = send(j, &r->video, NULL); // those that it still has are not lost
             avcodec_flush_buffers(r->video.ctx);
             r->video.done = 0;
             if (rc < 0) {
                 return rc;
             }
-            j->anew_us = shown_from(j, p);
+            j->anew_us = again ? INT64_MIN : shown_from(j, p);
         } else if ((p->flags & AV_PKT_FLAG_KEY) != 0) {
             j->anew_us = INT64_MIN;
         } else if (shown_from(j, p) < j->anew_us) {
@@ -11232,6 +11291,7 @@ int64_t pion_ffmpeg_web_reader_config(int64_t h, int32_t index, uint8_t **out, i
         info[7] = full_pixels(par);
         info[8] = missing_from(r, r->fmt->streams[index]);
         info[9] = indexed_until(r, r->fmt->streams[index]);
+        info[10] = par->codec_type == AVMEDIA_TYPE_VIDEO && several_ranges(r, r->fmt->streams[index]);
         n = par->extradata_size;
         if (n > 0) {
             *out = malloc((size_t)n);

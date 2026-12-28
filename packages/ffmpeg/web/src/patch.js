@@ -174,6 +174,7 @@ export async function planPatch(ff, given, baseRefusal = null) {
   for (const src of used) {
     const stream = src.info.video === null ? null : src.info.streams[src.info.video];
     if (stream === null) return no('codec');
+    if (src.config?.severalRanges) return no('times');
     if (stream.hdr) return no('hdr');
     if (stream.rotation !== 0 || stream.mirrored) return no('rotated'); // (what is laid on would be turned with it)
     if ((stream.codec !== 'h264' && stream.codec !== 'hevc') || stream.pixelFormat !== 'yuv420p') return no('codec');

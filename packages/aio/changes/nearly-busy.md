@@ -1,2 +1,0 @@
-| With `Fibers` on three or more cores, tasks that waited in line at one thread were at times not shared out for a second and longer, though others had room: one that used some 60 to 90 % of its time stood in the way | Such a thread is passed over, and the others get them within about a tenth of a second | Nothing |
-| 用 `Fibers` 跑三个核以上时，一个线程上排着队的任务有时过了一秒还没分给更空的线程：只要有一个线程用掉了六到九成的时间，它就挡在前面 | 这样的线程会被跳过，任务大约 0.1 秒内就分到有空的线程上 | 不用改 |

@@ -1,2 +1,0 @@
-| With `PION_AIO_TASKS=fibers`, `Auto` took `Fibers` under an emulator as well, as QEMU or Rosetta run a container for amd64 on an arm64 machine | `Auto` gives each task a thread there, since no other thread could go on with the tasks of one that is held up, and says so on stderr and in `io.info().reason` | Nothing. An image for arm64 has `Fibers`, and is faster |
-| 设了 `PION_AIO_TASKS=fibers` 时，在模拟器里（比如 QEMU 或 Rosetta 在 arm64 机器上跑 amd64 的容器）`Auto` 也用 `Fibers` | `Auto` 在那里给每个任务一个线程，因为一个线程被占住时，别的线程没法接手它的任务；stderr 和 `io.info().reason` 里会说明 | 不用改。arm64 的镜像有 `Fibers`，也更快 |

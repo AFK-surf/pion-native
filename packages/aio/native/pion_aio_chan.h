@@ -8,14 +8,14 @@
  * once, and one that was woken not again. As long as only the tasks of one thread use it, that takes no lock (`enter`).
  *
  * Not everybody is woken at once. While one is on its way (`coming`), what comes next stays in the channel: it will go on
- * with that by itself, and a switch to somebody else for each value would cost more than all the rest. Once it runs it looks
- * whether something was left for others, and then wakes the next (`arrive`). Whatever ended its wait, it does so: else values
- * would lie there and everybody sleep. That goes by the thread at which each of them waits: one that is busy for long must not
- * keep others from what they could do now. So the tasks of one thread are a party, all plain threads are one, the parties
- * are a ring, and whether there is anybody to wake is one look at two words, however many wait. A word has bits for 61 threads
- * with tasks; how it goes with more is told at `bare_at`. For what somebody waits to send no thread has to run: so whoever
- * comes to take something and finds nothing lets in the next one that sends itself (`take_next`), and whoever looks does it
- * for those that wait to take (`bring_in`). */
+ * with that by itself, and a switch to somebody else for each value would cost more than all the rest. (Not where turns take
+ * long, see `long_way`.) Once it runs it looks whether something was left for others, and then wakes the next (`arrive`).
+ * Whatever ended its wait, it does so: else values would lie there and everybody sleep. That goes by the thread at which
+ * each of them waits: one that is busy for long must not keep others from what they could do now. So the tasks of one thread
+ * are a party, all plain threads are one, the parties are a ring, and whether there is anybody to wake is one look at two
+ * words, however many wait. A word has bits for 61 threads with tasks; how it goes with more is told at `bare_at`. For what
+ * somebody waits to send no thread has to run: so whoever comes to take something and finds nothing lets in the next one
+ * that sends itself (`take_next`), and whoever looks does it for those that wait to take (`bring_in`). */
 #ifdef __APPLE__
 #include <dlfcn.h>
 #include <os/lock.h>
@@ -518,7 +518,7 @@ QUICK void wake(waiter *w, int32_t got, bell *b, const int tasks) {
   b->woke = 1;
   if (!f || f->on != s) wake_far(w, got, b);
   else if (!atomic_load_explicit(&f->loose, memory_order_relaxed)) wake_here(w, got);
-  else if (b->calm || !soon_quick(s)) wake_far(w, got, b);
+  else if (b->calm || f->is_long || !soon_quick(s)) wake_far(w, got, b);
   else {
     soon_quickly(s, f);
     w->far = 0;
@@ -673,22 +673,28 @@ static void give_up(channel *c, waiter *w, int side) {
   leave(c, w, side);
   if (one) bare_next(c, w, side);
 }
+/* Once turns take long at this thread, one that is on its way stands in line for as long as all others there compute. So nothing is left for it then,
+ * and what comes goes to whoever waits next. Else the task that brought it takes it again at once, as often as it likes, and of many that share a few
+ * tokens most get none (`test_woken_tokens`). */
+QUICK int is_long_way(const sched *me) { return me && me->seats && ARE_LONG(me); }
+QUICK int long_way(void) { return is_long_way(t_sched); }
 /* Who is to be woken next, or NULL: nobody waits, or of each party that does one is on its way, and will look. */
 static waiter *next_of(channel *c, int side) {
   uint64_t there = c->there[side], coming = atomic_load_explicit(&c->coming[side], memory_order_relaxed);
   gap(14);
   if (!there) return NULL;
   if (!(there & ~coming)) {
+    if (long_way()) return c->first[side];
     if (coming & MORE) return NULL;
     coming = atomic_fetch_or(&c->coming[side], MORE); /* unless it has just looked */
     if (!(there & ~coming)) return NULL;
   }
   return party_in(c, side, there & ~coming);
 }
-/* That nobody is to be woken, as `next_of` finds it, for the most frequent cases. */
-QUICK int all_told(const channel *c, int side) {
+/* That nobody is to be woken, as `next_of` finds it, for the most frequent cases. `near`: behind `is_far`, so that on Windows, too, no call is in it. */
+QUICK int all_told(const channel *c, int side, const int near) {
   uint64_t there = c->there[side], coming;
-  return !there || ((coming = atomic_load_explicit(&c->coming[side], memory_order_relaxed)) & MORE && !(there & ~coming));
+  return !there || ((coming = atomic_load_explicit(&c->coming[side], memory_order_relaxed)) & MORE && !(there & ~coming) && !is_long_way(near ? NEAR_SCHED : t_sched));
 }
 static void take_leave(channel *c, waiter *w, int side) { /* it is woken for what it waits for */
   waiter *right = w->right;
@@ -1033,7 +1039,7 @@ QUICK int32_t chan_sends(channel *c, int64_t v, int64_t until, task *soft, const
     wake(one, 1, &b, tasks);
   } else if (r > 0) {
     put_in(c, v);
-    if (!all_told(c, RECV)) even_out(c, &b);
+    if (!all_told(c, RECV, 0)) even_out(c, &b);
   }
   if (r != WAITING || until == NOT_AT_ALL || (soft && soft_over(soft))) {
     unlock_and_ring(c, &b);
@@ -1058,7 +1064,7 @@ QUICK int32_t chan_sends(channel *c, int64_t v, int64_t until, task *soft, const
 }
 QUICK int32_t takes(channel *c, int64_t *out, bell *b, const int own, const int tasks) { /* what lies there, and lets go of the channel */
   int64_t v = take_out(c);
-  if (!all_told(c, SEND)) even_out(c, b);
+  if (!all_told(c, SEND, 0)) even_out(c, b);
   unlock_and_ring(c, b);
   goes_on(c, b, own, tasks);
   if (out) *out = v;
@@ -1071,10 +1077,11 @@ static int one_comes(channel *c, const sched *s) {
   return coming & s->party && (coming & MORE || atomic_fetch_or(&c->coming[SEND], MORE) & s->party);
 }
 /* Whoever finds nothing takes what somebody waits to send. Not so if one is on its way at this thread: then it goes on as soon
- * as this task waits, and brings in much at once, which costs less than to call them one by one. */
+ * as this task waits, and brings in much at once, which costs less than to call them one by one. (Where turns take long it does
+ * not go on soon.) */
 static __attribute__((noinline)) int32_t take_next(channel *c, int64_t *out) { /* a function of its own, or what lies there costs more to take */
   bell b = {0};
-  if (t_sched && one_comes(c, t_sched)) return 0;
+  if (t_sched && !long_way() && one_comes(c, t_sched)) return 0;
   next_in(c, &b);
   return c->count ? takes(c, out, &b, 0, -1) : 0;
 }
@@ -1137,7 +1144,7 @@ static __attribute__((noinline)) int32_t chan_send_own(channel *c, int64_t v, ta
 }
 static __attribute__((noinline)) int32_t chan_recv_own(channel *c, int64_t *out, task *soft) {
   if (is_far(MY_SCHED) || !enter_called(c)) return chan_recv_first(c, out, soft);
-  if (__builtin_expect(!c->count || !all_told(c, SEND), 0)) return chan_recv_inside(c, out, soft);
+  if (__builtin_expect(!c->count || !all_told(c, SEND, 1), 0)) return chan_recv_inside(c, out, soft);
   int64_t v = take_out(c);
   leave_it(c, 1);
   gate_out_near();
@@ -1273,7 +1280,7 @@ QUICK int32_t recv_here(void *ch, int64_t *out, task *soft) {
   channel *c = known(ch);
   if (is_far(MY_SCHED)) return chan_recv(c, out, soft);
   int own = enter_own(c);
-  if (__builtin_expect(own && c->count && all_told(c, SEND), 1)) {
+  if (__builtin_expect(own && c->count && all_told(c, SEND, 1), 1)) {
     int64_t v = take_out(c);
     leave_it(c, 1);
     if (out) *out = v;
@@ -1366,3 +1373,22 @@ void __wrap_pion_chan_close(void *ch) {
   shut(c, &b);
   unlock_and_ring(c, &b);
 }
+#ifdef PION_AIO_TESTING
+/* The tasks of one thread that wait here took long the last time, or (0) did not: on a machine where all takes long they may have. How many had, until now. */
+int32_t pion_aio_test_took_long(void *ch, int32_t yes);
+int32_t pion_aio_test_took_long(void *ch, int32_t yes) {
+  CALL(NO_WAIT);
+  channel *c = known(ch);
+  bell b = {0};
+  int32_t had = 0;
+  b.own = enter(c, -1);
+  waiter *first = c->first[SEND] ? c->first[SEND] : c->first[RECV], *w = first;
+  while (w) {
+    had += w->f->is_long;
+    w->f->is_long = yes != 0;
+    w = w->next == first ? NULL : w->next;
+  }
+  unlock_and_ring(c, &b);
+  return had;
+}
+#endif

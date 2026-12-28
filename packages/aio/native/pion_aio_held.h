@@ -326,7 +326,7 @@ static AWAY int helm_lands(void) {
 static JUMP int helm_park(void) {
   sched *s = t_sched;
   fiber *f = soon_take(s);
-  if (f) fiber_front(s, f); /* the idler goes on from where it left off, and it leaves for one of the line alone */
+  if (f) seats_told(woken_lay(s, f, 0)); /* the idler goes on from where it left off, and it does not leave for one in the hand */
   s->idler.at = s->idler.stack->at; /* no task had an end here just now, so nobody is on that one */
   fiber_stops(s, &s->first, &s->idler, 0, 1);
   fiber_jump(&s->first.at, &s->idler.at);

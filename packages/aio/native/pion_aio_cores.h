@@ -47,6 +47,7 @@
 
 #define WOKEN 256 /* what finds no room there waits behind the others of its thread */
 #define APART 128 /* bytes, or two threads get in each other's way */
+typedef struct { uint32_t place, nth; } place_at; /* in the line of its thread (`sched.place`); and it was the `nth` that was laid into a ring there */
 struct seat {
   seat *next;   /* of the Io, under its lock */
   seat *beside; /* of the thread, whose business that is */
@@ -80,11 +81,13 @@ struct seat {
   int64_t seen_at, moved_at;
   fiber *kept; /* see `soon_note` */
   int64_t kept_beat;
-  /* What was woken here and would have to wait, for whoever comes first. Only this thread puts one in, at `tail`; it and all
-   * others take them out, at `head`. */
-  _Alignas(APART) _Atomic uint32_t head;
-  _Alignas(APART) _Atomic uint32_t tail;
-  _Atomic(fiber *) woken[WOKEN];
+  /* What was woken here and would have to wait, for whoever comes first. Who took long the last time lies in a ring of its own, the
+   * second one, since the others may go in front of it (`woken_next`). Only this thread puts one in, at `tail`; it and all others
+   * take them out, at `head`. */
+  _Alignas(APART) _Atomic uint32_t head[2];
+  _Alignas(APART) _Atomic uint32_t tail[2];
+  _Atomic(fiber *) woken[2][WOKEN];
+  place_at stood[2][WOKEN]; /* for each of these; its thread's own */
 };
 #define LOOK 50000 /* ns between two looks */
 #define STAYS_FOR 3 /* so many looks for nothing before who took something that was woken stops looking for more */
@@ -473,9 +476,9 @@ static AWAY int seat_leave(group *g) { /* behind the group's wait */
  * whoever has nothing to do takes half. It goes into the ring
  *
  * - at once, if the task that woke it goes on for long after that, by what it showed so far (`pace_of`), if turns take long at
- *   this thread (`are_slow`), see `soon_over`, or if it has time (`calm`);
+ *   this thread (`are_slow`), see `soon_over`, if it took long itself the last time (`is_long`), or if it has time (`calm`);
  * - when that one wakes one more, or uses a `Channel` again and does not have to wait: so it goes on (`soon_on`);
- * - when so many went before all others (`IN_A_ROW`) that these have their turn (`sched_next`).
+ * - when so many went before all others (`IN_A_ROW`) that these have their turn, or while turns take long (`sched_next`).
  *
  * What is left is a task that is quick as a rule, and this time goes on for long without any such call. Then whoever looks
  * takes the woken one out of the hand after `QUICK_NS` (`soon_left`), and when nobody looks `stall_watch` sees to that, within
@@ -514,8 +517,8 @@ static AWAY void not_inside(void) {
 #define INSIDE(n) ((void)0)
 #define not_inside() ((void)0)
 #endif
-static int woken_room(const seat *v) { /* at this thread's own */
-  return atomic_load_explicit(&v->tail, memory_order_relaxed) - atomic_load_explicit(&v->head, memory_order_acquire) < WOKEN;
+static int woken_room(const seat *v, int k) { /* at this thread's own */
+  return atomic_load_explicit(&v->tail[k], memory_order_relaxed) - atomic_load_explicit(&v->head[k], memory_order_acquire) < WOKEN;
 }
 static seat *seat_in(const sched *s, const io_t *io) {
   seat *v = s->seats;
@@ -523,51 +526,56 @@ static seat *seat_in(const sched *s, const io_t *io) {
   return v;
 }
 static int woken_put(seat *v, fiber *f) { /* its thread does. 0: there is no room */
-  uint32_t t = atomic_load_explicit(&v->tail, memory_order_relaxed);
-  if (!woken_room(v)) return 0;
-  atomic_store_explicit(&v->woken[t % WOKEN], f, memory_order_relaxed);
-  atomic_store(&v->tail, t + 1); /* then look who sleeps; they do it the other way round */
+  sched *s = v->on;
+  const int k = f->is_long != 0;
+  uint32_t t = atomic_load_explicit(&v->tail[k], memory_order_relaxed);
+  if (!woken_room(v, k)) return 0;
+  v->stood[k][t % WOKEN] = (place_at){s->place + (uint32_t)s->nready, s->laid++};
+  atomic_store_explicit(&v->woken[k][t % WOKEN], f, memory_order_relaxed);
+  atomic_store(&v->tail[k], t + 1); /* then look who sleeps; they do it the other way round */
   if (!atomic_load(&v->io->laid)) atomic_store(&v->io->laid, 1);
   return 1;
 }
-static fiber *woken_get(seat *v) { /* its thread does, too */
-  uint32_t t = atomic_load_explicit(&v->tail, memory_order_relaxed), h = atomic_load_explicit(&v->head, memory_order_relaxed);
-  if (h == t) return NULL;
-  h = atomic_load_explicit(&v->head, memory_order_acquire);
-  while (h != t) {
-    fiber *f = atomic_load_explicit(&v->woken[h % WOKEN], memory_order_relaxed);
-    gap(20);
-    if (atomic_compare_exchange_weak(&v->head, &h, h + 1)) return f;
-  }
-  return NULL;
+/* Who stood at `place` in the line went to another thread: whatever lies in a ring here and comes behind that is one place further. */
+static void woken_closer(const sched *s, uint32_t place) {
+  for (seat *v = s->seats; v; v = v->beside)
+    for (int k = 0; k < 2; k++)
+      for (uint32_t h = atomic_load_explicit(&v->head[k], memory_order_relaxed), t = atomic_load_explicit(&v->tail[k], memory_order_relaxed); h != t; h++) {
+        place_at *at = &v->stood[k][h % WOKEN];
+        if ((int32_t)(at->place - place) > 0) at->place--;
+      }
 }
-static int32_t woken_half(seat *v, fiber **out) { /* another one does */
-  for (;;) {
-    uint32_t h = atomic_load(&v->head), n = atomic_load(&v->tail) - h;
+static int32_t woken_half(seat *v, fiber **out) { /* another one does, first of those that take long: they gain most by a thread of their own */
+  for (int k = 1; k >= 0;) {
+    uint32_t h = atomic_load(&v->head[k]), n = atomic_load(&v->tail[k]) - h;
     n -= n / 2;
     if (n > WOKEN / 2) continue; /* these two do not belong together */
-    for (uint32_t i = 0; i < n; i++) out[i] = atomic_load_explicit(&v->woken[(h + i) % WOKEN], memory_order_relaxed);
+    for (uint32_t i = 0; i < n; i++) out[i] = atomic_load_explicit(&v->woken[k][(h + i) % WOKEN], memory_order_relaxed);
     if (n) gap(21);
-    if (!n || atomic_compare_exchange_strong(&v->head, &h, h + n)) return (int32_t)n;
+    if (!n) k--;
+    else if (atomic_compare_exchange_strong(&v->head[k], &h, h + n)) return (int32_t)n;
   }
+  return 0;
 }
 static int32_t woken_here(const sched *s) {
   uint32_t n = 0;
   for (const seat *v = s->seats; v; v = v->beside)
-    n += atomic_load_explicit(&v->tail, memory_order_relaxed) - atomic_load_explicit(&v->head, memory_order_relaxed);
+    for (int k = 0; k < 2; k++)
+      n += atomic_load_explicit(&v->tail[k], memory_order_relaxed) - atomic_load_explicit(&v->head[k], memory_order_relaxed);
   return (int32_t)n;
 }
 /* So many there are, with those that could still be hired: as many as `nidle` can count. */
 static int32_t threads_of(const io_t *io) {
   return atomic_load_explicit(&io->cores, memory_order_relaxed) - 1 + atomic_load_explicit(&io->guests, memory_order_relaxed);
 }
+static int woken_any(const seat *v) { return atomic_load(&v->tail[0]) != atomic_load(&v->head[0]) || atomic_load(&v->tail[1]) != atomic_load(&v->head[1]); }
 /* All that lies in a ring belongs to one guest or another, so a guest takes some only while it is the only one. */
 static int takes_woken(const seat *w) { return w->hired || atomic_load(&w->io->guests) == 1; }
 /* With the Io's lock: whether something lies in the ring of another seat that `w` may run. */
 static int woken_sees(const seat *w) {
   if (!atomic_load(&w->io->laid) || !takes_woken(w)) return 0;
   for (const seat *v = w->io->seats; v; v = v->next)
-    if (v != w && atomic_load(&v->tail) != atomic_load(&v->head)) return 1;
+    if (v != w && woken_any(v)) return 1;
   return 0;
 }
 /* The one thread of `Auto` with one core has nobody to share with. */
@@ -600,6 +608,7 @@ static void turns_over(sched *s, int64_t now) {
   int64_t turns = s->switches - s->turns_at, took = s->turns_from ? now - s->turns_from - s->slept : 0;
   if (turns <= 0) return;
   s->slow = s->seats->beside || are_slow(s->slow, turns, took);
+  row_look(s);
   SHARE_AT(s, s->switches + (turns < 32 ? 2 * turns : 64)); /* soon, at first */
   s->turns_at = s->switches;
   s->turns_from = now;
@@ -638,7 +647,7 @@ static io_t *soon_put(sched *s, fiber *f) {
  * sleeps who could do that and a thread could be hired: that takes until `stall_watch` sees it (`seat_kept`), and the ring hires
  * one at once. In `fiber_fetch` it does not either, since there it would take one along that may have a thread for itself. */
 static __attribute__((noinline)) io_t *soon_over(sched *s, fiber *f, int calm) {
-  int lay = calm || s->slow || s->cur->pace == LONG_ONE || (s->cur->pace == UNKNOWN && all_busy(f->of->io));
+  int lay = calm || f->is_long || s->slow || s->cur->pace == LONG_ONE || (s->cur->pace == UNKNOWN && all_busy(f->of->io));
   pace_from(s);
   return lay ? woken_lay(s, f, !calm) : soon_put(s, f);
 }
@@ -669,20 +678,87 @@ static inline __attribute__((always_inline)) void went_on(const int tasks) {
   sched *s = MINE(tasks);
   if (s && __builtin_expect(soon_of(s) || s->since, 0)) soon_on(s);
 }
-/* What goes on next, but for one in the hand, see `fiber_next`: that one comes here only when so many went before the others.
- * What lies in the ring stays there, for everybody, until its turn has come: that is each other time, or when there is nothing
- * else. 0: there is nothing. */
-static int sched_next(sched *s) {
+/* Of those that lie in a ring here, whoever was laid there first; with `rings` 1 of those that were quick the last time. No `v`: there
+ * is none. */
+typedef struct { seat *v; int k; uint32_t at; } lies;
+#define STOOD(x) (&(x).v->stood[(x).k][(x).at % WOKEN])
+static lies woken_first(const sched *s, int rings) {
+  lies x = {NULL, 0, 0};
+  for (seat *v = s->seats; v; v = v->beside)
+    for (int k = 0; k < rings; k++) {
+      lies y = {v, k, atomic_load_explicit(&v->head[k], memory_order_acquire)};
+      if (y.at != atomic_load_explicit(&v->tail[k], memory_order_relaxed) && (!x.v || (int32_t)(STOOD(y)->nth - STOOD(x)->nth) < 0)) x = y;
+    }
+  return x;
+}
+/* It leaves the ring, unless others took some just now. */
+static fiber *woken_out(lies x) {
+  fiber *f = atomic_load_explicit(&x.v->woken[x.k][x.at % WOKEN], memory_order_relaxed);
+  gap(20);
+  return atomic_compare_exchange_strong(&x.v->head[x.k], &x.at, x.at + 1) ? f : NULL;
+}
+/* It leaves the ring only here, in the very switch that has it go on, or in `line_begins`: until then all others get at it. Whoever was
+ * laid there first is next once its place in the line has come. One that was quick the last time may go before that, and is `led`: in
+ * `front` of the line, or, if it `may`, of one that took long and whose place has come. */
+static fiber *woken_next(sched *s, int front, int may) {
+  for (;;) {
+    lies first = woken_first(s, 2), quick = first.k ? woken_first(s, 1) : first;
+    if (!first.v) return NULL;
+    int due = (int32_t)(s->place - STOOD(first)->place) >= 0, goes = quick.v && (front || (due && may));
+    if (!due && !goes) return NULL;
+    fiber *f = woken_out(goes ? quick : first);
+    if (!f) continue;
+    f->led = goes && (first.k || !due);
+    if (f->is_long) turn_begins(s); /* or it would give way for ever, though it is quick by now */
+    return f;
+  }
+}
+/* The running task gives its turn while nobody stands in line. It would have its place behind all that lie in a ring then. But so whoever
+ * gave work to many went on only after all of these, and each of them lay in the ring until its very turn: a thread with nothing to do
+ * found one there nearly each time that it looked, and took it for the few hundred ns that it had to do (`fan_out` of `bench/zio` took 7
+ * to 20 % longer on four cores). So it has its place before all of them, and the first of them stands in line before it. With one out of a
+ * ring in front each other time it goes on after three of them at most, and each time the first one had its turn, so none waits for ever.
+ *
+ * Nobody else gets at that first one for as long as the turn before its own takes. So all this is only while turns are very short: not on
+ * a thread that is `slow`, nor where one of the last turns took long, nor for one that did the last time. And while one lies in the hand
+ * nobody is taken out, since that one goes on first, and nobody knows for how long: the running task only has its place before the rings. */
+static void line_begins(sched *s) {
+  if (s->ready || s->slow || ARE_LONG(s) || s->fewer >= IN_A_ROW) return;
+  for (lies x; (x = woken_first(s, 2)).v && !x.k;) {
+    if (soon_of(s)) { s->place--; return; }
+    fiber *f = woken_out(x);
+    if (!f) continue;
+    fiber_ready(f);
+    s->place -= 2; /* of this one, and of the running task */
+    s->odd = 1;    /* now it is the next one's turn, and then this one's */
+    return;
+  }
+}
+/* Who goes on now, but for one in the hand, see `fiber_next`: that one comes here only when so many went before the others, or while
+ * turns take long. What comes back lay in a ring until now and goes on at once; NULL: whoever is `ready` does, if anybody is.
+ *
+ * Whoever lies in a ring has a place in the line all the same, behind all who stood there then. Some go in front of it, those that
+ * were quick the last time. While turns are short that is each other time. While they take long it is as on a thread without `seats`,
+ * so many for each turn of the line (`nled`), and nobody while the line has something due (`owes`). In front of one that took long
+ * it is so many as well, whatever the turns take: else two that only talk to each other would have one turn for each of its. Where all
+ * who can go on would wait too long for that (`fewer`) nobody goes in front, but for one behind each turn of the line that took long
+ * (`turn_ends`). Nor does anybody as long as one that did is `ready`. */
+static fiber *sched_next(sched *s, const int are_long) {
   fiber *f = soon_take(s);
   if (f) {
-    if (s->ready || woken_here(s)) seats_told(woken_lay(s, f, 0));
+    if (can_go(s)) seats_told(woken_lay(s, f, 0));
     else fiber_ready(f);
   }
   fresh_begin(s);
-  if (s->ready && (s->odd = !s->odd)) return 1;
-  for (seat *v = s->seats; v; v = v->beside)
-    if ((f = woken_get(v))) fiber_front(s, f);
-  return s->ready != NULL;
+  if (are_long) line_first(s);
+  if (s->ready && s->ready->led) return NULL;
+  int may = s->nled < IN_A_ROW && !(are_long && s->owes);
+  f = woken_next(s, are_long ? may : s->fewer < IN_A_ROW && s->ready && !(s->odd = !s->odd), may);
+  if (f) s->nled = f->led ? s->nled + 1 : s->fewer; /* else that was a turn of the line, as in `ready_take` */
+#ifdef PION_AIO_TESTING
+  if (!f && !s->ready && woken_here(s)) { fprintf(stderr, "aio: one that was woken waits for its place though nobody stands in line\n"); abort(); }
+#endif
+  return f;
 }
 /* A task that another thread woke, and that thread here had something to do by then. */
 static void posted_lay(sched *s, fiber *f) {
@@ -725,7 +801,7 @@ static sched *to_tell(seat *v) {
 /* With the Io's lock: whether something that was woken lies there. A thread that is not there yet may run each. */
 static int woken_lies(const io_t *io) {
   for (const seat *v = io->seats; v && atomic_load(&io->laid); v = v->next)
-    if (atomic_load(&v->tail) != atomic_load(&v->head)) return 1;
+    if (woken_any(v)) return 1;
   return 0;
 }
 /* Makes an idle thread that may run what lies there the one that looks, unless there is one, or hires another one, which
@@ -1087,7 +1163,7 @@ static int32_t rings_half(const seat *w, fiber **got) {
   for (seat *v = io->seats; v && !n; v = v->next)
     if (v != w) n = woken_half(v, got);
   for (const seat *v = io->seats; v; v = v->next)
-    if (atomic_load(&v->tail) != atomic_load(&v->head)) { atomic_store(&io->laid, 1); break; }
+    if (woken_any(v)) { atomic_store(&io->laid, 1); break; }
   return n;
 }
 /* Takes what was woken at one of the others. 1: something can go on here now. */
@@ -1212,6 +1288,7 @@ static int lingers(sched *s, seat *v, int bet) { /* 1: it has one */
  * since more of it is likely to come, and whoever puts it there then need not call anybody. */
 static void sched_idle(sched *s) {
   int64_t wait = FOREVER;
+  s->turn_at = 0; /* what passes from here on is no part of the next turn */
   if (atomic_load(&s->find) && atomic_exchange(&s->find, 0))
     for (seat *v = s->seats; v; v = v->beside) atomic_store_explicit(&v->vain, 0, memory_order_relaxed);
   for (seat *v = s->seats; v; v = v->beside) {
@@ -1394,17 +1471,17 @@ int32_t pion_aio_test_two_rings(void) {
   memset(at, 0, sizeof at);
   m.s->seats = at;
   at[0].beside = &at[1];
+  fiber_ready(&m.f[4]);
   for (int i = 0; i < 2; i++) {
     at[i].io = &io[i];
     at[i].on = m.s;
     if (!woken_put(&at[i], &m.f[2 * i])) abort();
   }
   m.s->odd = 1; /* the rings go first */
-  fiber_ready(&m.f[4]);
   int32_t turn;
   for (turn = 1; turn <= 10; turn++) {
-    if (!sched_next(m.s)) abort();
-    fiber *f = ready_take(m.s, 1);
+    fiber *f = sched_next(m.s, 0);
+    if (!f) f = ready_take(m.s, 1);
     if (f == &m.f[4]) break;
     int i = (int)(f - m.f);
     if (!woken_put(&at[i / 2], &m.f[i ^ 1])) abort();
@@ -1412,10 +1489,190 @@ int32_t pion_aio_test_two_rings(void) {
   model_over(m);
   return turn;
 }
-/* The next turn here is that of a task which is ready, not of a woken one (`sched_next`). */
+/* One in line, and 40 that lie in the ring again behind each turn of theirs, where they took long if `slow`. So many of these go on between the tenth turn of the one in
+ * line and its next one since their place has come, and `front` of them before that. */
+int32_t pion_aio_test_ring_rows(int32_t are_long, int32_t slow, int32_t fewer, int32_t *front);
+int32_t pion_aio_test_ring_rows(int32_t are_long, int32_t slow, int32_t fewer, int32_t *front) {
+  model m = model_new(41);
+  io_t io = {0};
+  static seat at;
+  memset(&at, 0, sizeof at);
+  at.io = &io;
+  at.on = m.s;
+  m.s->seats = &at;
+  m.s->fewer = m.s->nled = fewer;
+  for (int i = 0; i < 40; i++) {
+    m.f[i].is_long = slow != 0;
+    if (!woken_put(&at, &m.f[i])) abort();
+  }
+  fiber_ready(&m.f[40]);
+  int32_t between = 0;
+  for (int32_t row = 0; row < 11;) {
+    fiber *f = sched_next(m.s, are_long);
+    if (!f) f = ready_take(m.s, 1);
+    if (f == &m.f[40]) {
+      if (++row <= 10) between = *front = 0;
+      fiber_ready(f);
+    } else {
+      if (f->led) ++*front;
+      else between++;
+      f->is_long = slow != 0;
+      if (!woken_put(&at, f)) abort();
+    }
+  }
+  model_over(m);
+  return between;
+}
+/* One that takes long each time and two that wake each other, all through the ring. So many turns these two have for each of its. */
+int32_t pion_aio_test_gives_way(int32_t are_long, int32_t fewer);
+int32_t pion_aio_test_gives_way(int32_t are_long, int32_t fewer) {
+  model m = model_new(3);
+  io_t io = {0};
+  static seat at;
+  memset(&at, 0, sizeof at);
+  at.io = &io;
+  at.on = m.s;
+  m.s->seats = &at;
+  m.s->fewer = m.s->nled = fewer;
+  int32_t between = 0;
+  for (int32_t i = 0, had = 0; had < 11;) { /* 2: the one that takes long */
+    if (i == 2) m.f[2].is_long = 1;
+    if (!woken_put(&at, &m.f[i == 2 ? 2 : i ^ 1]) || (!had && !i && !woken_put(&at, &m.f[2]))) abort();
+    fiber *f = sched_next(m.s, are_long);
+    if (!f) abort();
+    i = (int32_t)(f - m.f);
+    if (i < 2) between++;
+    else if (++had < 11) between = 0;
+  }
+  model_over(m);
+  return between;
+}
+static fiber *line_leave(sched *s, int32_t n);
+/* `steps` at random of a thread with a line and with seats in two Ios. Tasks come into the line or in front of it, into the hand or
+ * into a ring, and some took long the last time. Others go to another thread, out of the line or out of a ring, or the running task
+ * gives its turn. In between somebody has a turn, and that has to be whoever is due by when each of them came: 0, or the line of what
+ * was wrong. */
+int32_t pion_aio_test_ring_places(uint64_t seed, int32_t steps);
+int32_t pion_aio_test_ring_places(uint64_t seed, int32_t steps) {
+  enum { ALL = 1000, GONE = 0, HAND, LINE, FRONT, RING }; /* more than a ring has room for */
+  typedef struct { int32_t in, slow; int64_t came; } place_of;
+  model m = model_new(ALL);
+  sched *s = m.s;
+  fiber *f = m.f;
+  place_of *at = calloc(ALL, sizeof *at);
+  io_t io[2] = {0};
+  static seat v[2];
+  group g = {.root = &v[0]};
+  task t[2] = {{.io = &io[0], .in = &g}, {.io = &io[1], .in = &g}};
+  int64_t came = 0;
+  int32_t bad = 0, are_long = 0, busy = 8, often = 0, gives = 0, begun[2] = {0};
+  if (!at) abort();
+  memset(v, 0, sizeof v);
+  s->seats = v;
+  v[0].beside = &v[1];
+  s->lap.io = &io[0];
+  s->lap.to = &v[0];
+  for (int k = 0; k < 2; k++) { v[k].io = &io[k]; v[k].on = s; }
+  for (int32_t i = 0; i < ALL; i++) { f[i].of = &t[i & 1]; f[i].as = 1; f[i].roams = i % 3 != 0; }
+  const uint32_t from = (uint32_t)(-steps / 64); /* all that is counted goes past the last number soon, and is 0 again */
+  s->place = s->laid = from;
+  for (int k = 0; k < 4; k++) { atomic_store(&v[k / 2].head[k & 1], from); atomic_store(&v[k / 2].tail[k & 1], from); }
+#define HOLDS(what) do { if (!(what)) { bad = __LINE__; goto out; } } while (0)
+#define NEXT(k) ((int32_t)(((seed = seed * UINT64_C(6364136223846793005) + UINT64_C(1442695040888963407)) >> 33) % (uint64_t)(k)))
+  for (int32_t step = 0; step < steps; step++) {
+    int32_t what = NEXT(16), i = NEXT(ALL), how = NEXT(8);
+    if (NEXT(500) == 0) { busy = 2 + NEXT(12); often = NEXT(4) == 0; }
+    if (NEXT(40) == 0) are_long = NEXT(2);
+    if (NEXT(20) == 0) s->fewer = (int32_t[]){0, 0, 20, IN_A_ROW - 1, IN_A_ROW}[NEXT(5)];
+    if (NEXT(10) == 0) s->owes = NEXT(3) == 0;
+    if (NEXT(20) == 0) s->slow = NEXT(3) == 0;
+    if (often && NEXT(50) == 0) gives = 1; /* nobody comes until nobody stands in line, then some into the rings or the hand, and the running task gives its turn */
+    if (gives && !s->ready && NEXT(4) != 0) { what = busy; how = 4 + how % 4; }
+    else if (gives) what = s->ready ? -1 : -2;
+    if (what >= busy) { /* one more can go on */
+      for (int32_t k = 0; at[i].in != GONE && k < ALL; k++) i = i + 1 < ALL ? i + 1 : 0;
+      if (at[i].in != GONE) continue;
+      at[i] = (place_of){.in = HAND, .slow = NEXT(3) == 0, .came = came += 2};
+      f[i].is_long = (int8_t)at[i].slow;
+      if (how == 0) fiber_first(s, &f[i]);
+      else if (how < 3) fiber_ready(&f[i]);
+      else if (how < 5 && !soon_of(s)) { atomic_store(&s->soon, &f[i]); continue; }
+      else seats_told(woken_lay(s, &f[i], 0));
+      at[i].in = !f[i].queued ? RING : f[i].led ? FRONT : LINE;
+      continue;
+    }
+    if (what == 0 && NEXT(4) == 0) { /* another thread takes half of a ring, of those that take long if there are any */
+      fiber *half[WOKEN];
+      int32_t n = woken_half(&v[i & 1], half), slow = n && at[half[0] - f].slow;
+      while (n-- > 0) { HOLDS(at[half[n] - f].in == RING && !at[half[n] - f].slow == !slow); at[half[n] - f].in = GONE; }
+      for (int32_t k = i & 1; k < ALL; k += 2) HOLDS(slow || at[k].in != RING || !at[k].slow);
+      continue;
+    }
+    if (what == 1 && NEXT(4) == 0) { /* some of the line go to another thread */
+      for (fiber *x = line_leave(s, 1 + NEXT(5)); x; x = x->next) { HOLDS(at[x - f].in == LINE || at[x - f].in == FRONT); at[x - f].in = GONE; }
+      continue;
+    }
+    if (what == -2 || (what == 2 && NEXT(4) == 0)) { /* with nobody in line all in the rings come behind the running task, but for the first one if nobody lies in the hand */
+      gives = 0;
+      for (int32_t k = 0; at[i].in != GONE && k < ALL; k++) i = i + 1 < ALL ? i + 1 : 0;
+      if (at[i].in != GONE) continue;
+      place_of *first = NULL;
+      for (int32_t k = 0; k < ALL; k++) if (at[k].in == RING && (!first || at[k].came < first->came)) first = &at[k];
+      if (s->ready || s->slow || are_long || s->fewer >= IN_A_ROW || (first && first->slow)) first = NULL;
+      const fiber *had = s->ready, *held = soon_of(s);
+      UNASK(s, are_long ? LONG_TURNS : 0);
+      line_begins(s);
+      HOLDS(s->ready == (first && !held ? &f[first - at] : had) && soon_of(s) == held && (!first || held || s->odd));
+      at[i] = (place_of){.in = LINE, .came = first ? first->came + (held ? -1 : 1) : (came += 2)};
+      f[i].is_long = 0;
+      if (first) begun[held != NULL]++;
+      if (first && !held) first->in = LINE;
+      fiber_ready(&f[i]);
+      continue;
+    }
+    /* Somebody has a turn. */
+    int32_t nled = s->nled, odd = s->odd;
+    int64_t owes = s->owes;
+    UNASK(s, 0);
+    SWITCHED(s);
+    fiber *held = soon_of(s), *x = sched_next(s, are_long);
+    if (held) { at[held - f].in = held->queued ? LINE : RING; at[held - f].came = came += 2; }
+    for (const fiber *y = s->ready; y; y = y->next) /* who had a place in front may stand at the end by now */
+      if (at[y - f].in == FRONT && !y->led) { at[y - f].in = LINE; at[y - f].came = came += 2; }
+    int64_t line = INT64_MAX;
+    const fiber *first = NULL, *quick = NULL; /* of those in the rings */
+    for (int32_t k = 0; k < ALL; k++) {
+      if (at[k].in == LINE && at[k].came < line) line = at[k].came;
+      if (at[k].in == RING && (!first || at[k].came < at[first - f].came)) first = &f[k];
+      if (at[k].in == RING && !at[k].slow && (!quick || at[k].came < at[quick - f].came)) quick = &f[k];
+    }
+    int may = nled < IN_A_ROW && !(are_long && owes), front = are_long ? may : s->fewer < IN_A_ROW && s->ready && odd;
+    int due = first && at[first - f].came < line, goes = quick && (front || (due && may));
+    HOLDS(x == (s->ready && s->ready->led ? NULL : goes ? quick : due ? first : NULL));
+    if (x) {
+      HOLDS(x->led == (goes && (x != first || !due)) && s->nled == (x->led ? nled + 1 : s->fewer));
+      HOLDS(x->is_long == at[x - f].slow && (!x->is_long || (s->turn_at == s->switches + 1 && ARE_LONG(s)))); /* so it is measured */
+    } else if (s->ready) {
+      x = ready_take(s, 1);
+      HOLDS(at[x - f].in == FRONT || at[x - f].came == line);
+    } else HOLDS(!first);
+    if (x) at[x - f].in = GONE;
+  }
+  if (getenv("SHOW")) fprintf(stderr, "places: %d turns were given with nobody in line, %d more with one in the hand\n", begun[0], begun[1]);
+  HOLDS(s->place < from && s->laid < from);
+  for (int k = 0; k < 4; k++) HOLDS(atomic_load(&v[k / 2].head[k & 1]) < from);
+out:
+#undef NEXT
+#undef HOLDS
+  free(at);
+  model_over(m);
+  return bad;
+}
+/* One that has not begun stands in line from now on, and the next turn here is the line's: so it comes before whoever is woken from now on. */
 void pion_aio_test_ready_next(void);
 void pion_aio_test_ready_next(void) {
   CALL(WAITS);
+  fresh_begin(t_sched);
   t_sched->odd = 0;
 }
 /* From here on the one that looks sleeps for so long until its next look (0: as usual). Whoever has nothing to do looks now. */

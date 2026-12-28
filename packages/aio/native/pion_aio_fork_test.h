@@ -342,6 +342,35 @@ static void test_fork_long(void) {
   pion_rc_dec(g_rung.c);
   IS(pion_aio_shutdown(j.io), 0);
 }
+/* Nor is one measured there that took long the last time and goes on out of a ring (`turn_begins`), since its thread asks the kernel for that as well: `asks` times. */
+static void one_goes_on(int32_t asks) {
+  pion_aio_test_long(0);
+  IS(__wrap_pion_chan_send(g_rung.c, 7), 1);
+  for (int i = 0; i < 3; i++) IS(pion_aio_check(g_rung.io), 0); /* it has its turn, and there are two more looks */
+  int32_t asked = pion_aio_test_long(0);
+  CHECK(asks ? asked >= asks : !asked); /* `stall_watch` may tell it so in between */
+  pion_aio_group_exit();
+}
+static void one_goes_on_unasked(void) { one_goes_on(0); }
+static void test_fork_took_long(void) {
+  fjob j = {.f = gets_seven, .io = g_rung.io = (pion_aio_open)(PION_AIO_FIBERS, 10, 2)};
+  CHECK(j.io > 0);
+  g_rung.c = CHAN(1);
+  pion_aio_test_threads_left(0); /* nobody else is there to take it */
+  IS(pion_aio_group_enter(j.io), 0);
+  pion_aio_test_quick(0); /* whom somebody wakes lies in the ring */
+  fgo(&j);
+  pion_aio_test_tick(1000000); /* for each turn */
+  pion_aio_test_long(1);
+  for (int i = 0; i < 3; i++) IS(pion_aio_check(j.io), 0); /* until it waits */
+  pion_aio_test_tick(0);
+  fork_does(NULL, one_goes_on_unasked);
+  one_goes_on(1);
+  IS(j.got, 7);
+  pion_aio_test_threads_left(-1);
+  pion_rc_dec(g_rung.c);
+  IS(pion_aio_shutdown(j.io), 0);
+}
 /* Nor does a thread with several cores ask there where it looks whom it could give away (`sched_share`). Here that is with its next turn, since the last round took 100 ms
  * (`LAP_MOST`), and without a ring it would ask then, as somebody waits for a byte (`ask_rests`). None can be hired, so all stay at it. */
 static void answers_seven(fjob *j) {
@@ -952,6 +981,7 @@ static void test_forks(void) {
   RUN(test_told_nobody());
   RUN(test_fork_told());
   RUN(test_fork_long());
+  RUN(test_fork_took_long());
 #ifdef __linux__
   if (g_ringless)
 #endif

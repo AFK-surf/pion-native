@@ -5785,6 +5785,7 @@ typedef struct {
     AVFrame *frame; // sound or RGBA; with `rgba` a picture as it was decoded, or as a graph gives it
     rgba_t *rgba;   // lent by the reader; of a graph's picture its own
     turn_t turn;
+    int playback_threads; // for this picture alone, zero for the usual conversion
     int64_t size;  // of what the caller gets
     int64_t owner; // the handle of the reader
     int64_t made;
@@ -5821,13 +5822,17 @@ static int late_give(const late_t *l, uint8_t *to, int64_t len) {
     if (to == NULL || len != l->size) {
         return PION_FFMPEG_E_BAD_ARG;
     }
-    ask_for_large_pages(to, (size_t)len);
+    // Asking for large pages on every recycled playback buffer can stall a frame under memory pressure.
+    if (l->playback_threads == 0) {
+        ask_for_large_pages(to, (size_t)len);
+    }
     if (l->rgba != NULL && (av_pix_fmt_desc_get(f->format)->flags & AV_PIX_FMT_FLAG_ALPHA) != 0) {
         yuva_convert(l->rgba, f, to);
         return 0;
     }
     if (l->rgba != NULL) {
-        return rgba_convert(l->rgba, (const uint8_t *const *)f->data, f->linesize, f->height, l->turn, to);
+        const int threads = l->playback_threads ? l->playback_threads : l->rgba->threads;
+        return rgba_convert(l->rgba, (const uint8_t *const *)f->data, f->linesize, f->height, l->turn, to, threads);
     }
     int deep = f->format == AV_PIX_FMT_RGBA64, row = f->width * pixel_of(deep);
     if (row == 0) {
@@ -5910,6 +5915,9 @@ static int64_t give_video(reader_t *r, int64_t pts, int64_t dur, uint8_t **out, 
         return st;
     }
     FFSWAP(rgba_t *, l->rgba, r->rgba);
+#if defined(__linux__) && defined(__x86_64__)
+    l->playback_threads = rgba_playback_threads(l->rgba, pts, dur, r->video_skip_us);
+#endif
     l->turn = r->turn;
     l->made = r->rgba_made;
     *out = (uint8_t *)l;

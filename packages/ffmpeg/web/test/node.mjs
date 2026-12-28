@@ -51,6 +51,20 @@ export function withEdits(bytes, edits) {
   return Buffer.concat([isLast ? file.subarray(0, at) : file, index.subarray(0, list + 16), ...entries, index.subarray(list + 28)]);
 }
 
+/** An MP4 file of `withEdits` whose first track has other contents in one of its tables: `make` gets those that it has. One that is missing is added. */
+export function withTable(bytes, type, make) {
+  const file = Buffer.from(bytes);
+  const movie = file.lastIndexOf('moov');
+  const box = (name) => file.indexOf(name, movie) - 4;
+  const [tables, found] = [box('stbl'), box(type)];
+  const last = tables + file.readUInt32BE(tables);
+  const [at, end] = found > tables && found < last ? [found, found + file.readUInt32BE(found)] : [last, last];
+  const table = Buffer.concat([Buffer.alloc(4), Buffer.from(type), make(file.subarray(at + 8, end))]);
+  table.writeUInt32BE(table.length);
+  for (const name of ['moov', 'trak', 'mdia', 'minf', 'stbl']) file.writeUInt32BE(file.readUInt32BE(box(name)) + table.length - (end - at), box(name));
+  return Buffer.concat([file.subarray(0, at), table, file.subarray(end)]);
+}
+
 export async function engineInNode() {
   globalThis.FileReaderSync = class {
     readAsArrayBuffer(film) {

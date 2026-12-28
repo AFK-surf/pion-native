@@ -4413,10 +4413,14 @@ int main(int argc, char **argv) {
 #endif
 #ifdef FIBERS
 #ifdef __linux__
-  SECTION(PION_AIO_FIBERS, "taken slots on epoll", without_ring(RUN(test_fiber_slots_taken())));
+  SECTION(PION_AIO_FIBERS, "taken slots on epoll", without_ring(RUN(test_held_apart_full()); RUN(test_fiber_slots_taken())));
   if (io > 0)
 #endif
-    if (!LINUX_HAS_IT) SECTION(PION_AIO_FIBERS, "taken slots", RUN(test_fiber_slots_taken()));
+    if (!LINUX_HAS_IT) SECTION(PION_AIO_FIBERS, "taken slots",
+#ifdef __APPLE__
+                               RUN(test_held_apart_full());
+#endif
+                               RUN(test_fiber_slots_taken()));
 #endif
   SECTION(PION_AIO_FAKE, "skip slots", RUN(test_skip_slots_keeps_free())); /* these last ones leave hardly any */
 #ifdef FIBERS

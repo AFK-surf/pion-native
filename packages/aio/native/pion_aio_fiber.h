@@ -163,6 +163,7 @@ struct fiber {
   int8_t brought; /* it counts in `nnew` */
   int8_t ahead;   /* it counts in `nahead` */
   uint8_t checked; /* `pion_aio_check` state: 0 none, 1 active, 2 yielding inside check */
+  uint8_t in_pool; /* counted in `group.pool->pending` */
   _Atomic int32_t loose; /* with 2: its stack is at rest, so whoever wakes it may take it along, see `fiber_along` */
   seat *from;     /* another thread took it from there, and it counts in `taken` */
   /* `bare_at` of `pion_aio_chan.h`, for one that waits at a thread without a bit. Not on its stack, which in the child of a
@@ -184,6 +185,21 @@ typedef struct saved_tasks {
   int n, listed;
   slot *_Atomic kept[AHEAD];
 } saved_tasks;
+#define APART_BUCKETS 4
+#define APART_CAP (APART_BUCKETS * AHEAD)
+struct apart_pool {
+  mu mu;
+  int32_t paced;
+  _Atomic int32_t pending;
+  _Atomic int32_t waiting;
+  _Atomic int32_t nsaved;
+  _Atomic int32_t nret;
+  int32_t pause_at;
+  saved_tasks saved[APART_BUCKETS];
+  saved_tasks loc[APART_BUCKETS];
+  fiber *ret;
+  fiber *loc_fibs;
+};
 
 typedef struct { fiber *first, *last; int32_t n; } line;
 #define MARKS 16
@@ -246,6 +262,7 @@ struct sched {
   fiber *spare;                 /* of tasks that are over */
   fiber *starved, *starved_last; /* they would begin, but the system has no memory for a stack */
   int32_t nspare;
+  uint32_t fresh_at;            /* the lower half of `switches` when one from `fresh` came into the line last */
   stack *idle, *idle_last;
   int32_t nidle, unused;        /* so many of them nobody needed since `tidied` */
   int64_t tidied;
@@ -595,6 +612,10 @@ static __attribute__((noinline)) void own_stack(void **low, size_t *n) {
 #define PLAINLY static inline __attribute__((always_inline))
 #endif
 static _Atomic int32_t g_starved; /* tasks that would begin, but have no stack, see `sched.starved` */
+#ifdef PION_AIO_TESTING
+int32_t pion_aio_test_starved(void);
+int32_t pion_aio_test_starved(void) { return atomic_load(&g_starved); }
+#endif
 static stack *stack_get(sched *s);
 static void stack_put(sched *s, stack *k);
 static uint32_t tid_new(void);
@@ -762,6 +783,11 @@ static void sched_ask(sched *s, int64_t wait) {
 static unsigned ring_ready(const ring *r);
 #endif
 static int fresh_begin(sched *s);
+static int fresh_here(const sched *s);
+static int sole_strict(const sched *s);
+static void apart_slots_push(apart_pool *p, saved_tasks *a, int all);
+static void apart_fibers_push(apart_pool *p, sched *s, int all);
+static __attribute__((noinline)) void apart_pause(group *g);
 static void taken_over(fiber *f);
 static int32_t woken_here(const sched *s);
 static int sched_next(sched *s);
@@ -826,6 +852,7 @@ static _Atomic int32_t g_move_all;
 #define REST 10000 /* ns */
 static int ask_rests(sched *s, int64_t wait, int32_t waits, int64_t asked, int64_t *now) {
   int32_t others = can_go(s); /* wherever they lie: with several cores the next one is in the thread's hand */
+  if (!others && s->seats && fresh_here(s)) others = 1;
   return !wait && others && (!waits || (others >= TURN && s->owed > 0) || ((uint64_t)((*now = turns_now()) - asked) < REST && !MOVE_ALL()));
 }
 #endif
@@ -973,6 +1000,8 @@ PLAINLY void fiber_some(sched *s, int over, const int cores) { /* `cores`: the t
     else s->starved = f;
     s->starved_last = f;
     if (!atomic_fetch_add(&g_starved, 1)) stacks_lack();
+    apart_pool *p = atomic_load_explicit(&f->of->in->pool, memory_order_acquire);
+    if (p && atomic_load_explicit(&p->waiting, memory_order_seq_cst)) apart_wake(p);
     if (f->ahead) s->nahead++;
     else if (cores) s->nnew += f->brought;
     /* A woken task already has a stack. If we wait only for the ready queue, we can keep
@@ -2179,8 +2208,8 @@ static stack *stack_map(sched *s) {
   int32_t n = s->nmade < 1 ? 1 : s->nmade < STACKS_AT_ONCE ? s->nmade : STACKS_AT_ONCE;
 #ifdef __linux__
   area *a = NULL;
-  /* An idler and the first few tasks need no batch of 64. */
-  int together = s->seats && s->nmade >= 4;
+  /* An idler and the first few tasks need no batch of 64; nor does a sole strict seat (`Auto`, `cores=1`). */
+  int together = s->seats && s->nmade >= 4 && !sole_strict(s);
   char *m = area_stack(&a, together ? STACKS_AT_ONCE : n, together);
   if (!m) m = protected_stack(s, n);
 #else
@@ -2354,10 +2383,20 @@ static AWAY sched *fiber_over(fiber *me) {
   if (me->from) taken_over(me); /* before its group may be over, and with that who has the seat */
   group *g = me->leaves;
   me->leaves = NULL;
-  if (g) task_gone(g); /* from here on the group may be over, on another thread too */
   s->none.stack = me->stack;
   s->cur = &s->none;
   fiber_free(s, me);
+  apart_pool *p = g ? atomic_load_explicit(&g->pool, memory_order_acquire) : NULL;
+  if (p) {
+    if (s->nspare >= AHEAD) apart_fibers_push(p, s, 0);
+    if (p->paced && atomic_load_explicit(&p->waiting, memory_order_relaxed) &&
+        atomic_load_explicit(&p->pending, memory_order_relaxed) == 0) {
+      if (s->saved.n) apart_slots_push(p, &s->saved, 1);
+      if (s->nspare) apart_fibers_push(p, s, 1);
+      apart_wake(p);
+    }
+  }
+  if (g) task_gone(g); /* from here on the group and its pool may be over, on another thread too */
   return s;
 }
 #ifdef HELD
@@ -2422,6 +2461,7 @@ static void fiber_give(fiber *f, task *t) {
   f->pace = f->due = f->step = 0;
   f->brought = f->ahead = 0;
   f->checked = 0;
+  f->in_pool = 0;
   f->seen = 0;
   t->fib = f;
 }
@@ -2448,7 +2488,8 @@ static int fiber_start(fiber *f, void *run, void *closure, int waits) { /* 1: it
       fiber_turn_amid();
       return 1;
     }
-    if (fresh_add(g->at, f, waits) < AHEAD || !t_sched) return 0;
+    if (fresh_add(g->at, f, waits) < AHEAD) return 0;
+    if (!t_sched) { apart_pause(g); return 0; }
     fiber_turn_amid();
     return 1;
   }

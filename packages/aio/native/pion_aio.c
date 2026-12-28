@@ -423,6 +423,7 @@ typedef struct fobj fobj;
 typedef struct fiber fiber;
 typedef struct sched sched;
 typedef struct seat seat;
+typedef struct apart_pool apart_pool;
 #define REASON 224 /* as `Io::info` has room for. It was 96: two lines of the cache more, so what stands behind it lies as it did */
 typedef struct {
   _Atomic int32_t refs, closing;
@@ -452,6 +453,9 @@ typedef struct {
   /* fibers, see `pion_aio_cores.h` */
   _Atomic int32_t cores; /* so many threads may run its tasks */
   uint32_t waits; /* of the pool, in us: since when the `jobs` wait, as whoever brought more of them saw it. 0: nobody did since the last was taken */
+#ifdef FIBERS
+  apart_pool *_Atomic kept; /* the pool of its last `apart` group, for the next one */
+#endif
   seat *seats;     /* one for each that does */
   seat *_Atomic *hired; /* those of its own, `cores` - 1 places */
   _Atomic int32_t nhired, nfresh, nidle, watched;
@@ -469,6 +473,10 @@ typedef struct {
   int32_t *order, order_len;
   int64_t submitted;
 } io_t;
+#ifdef FIBERS
+static apart_pool *apart_pool_new(io_t *io);
+static __attribute__((noinline)) void apart_wake(apart_pool *p);
+#endif
 #ifndef _WIN32
 /* Whether its batches have a ring each. */
 static int on_ring(const io_t *io) {
@@ -507,6 +515,10 @@ struct group {
   seat *at, *root; /* and, with more than one core: whose tasks it starts, and the thread that waits for all of them in the end */
   int32_t entered; /* the thread has tasks for it (`sched_enter`) */
   int32_t apart;   /* it has no part in them (`group_home`): `at` is a hired thread's, and gone once the Io is over, which this group may outlive */
+#ifdef FIBERS
+  int32_t apart_n;            /* tasks started in this `apart` group before lazily creating `pool` */
+  apart_pool *_Atomic pool;   /* batched slot/fiber recycling and single-core pacing when the opener has no tasks (`apart`) */
+#endif
 };
 typedef struct waiting { /* on the stack of the one that waits, under the Io's lock */
   struct waiting *next;
@@ -625,8 +637,14 @@ static int32_t checks(int64_t io); /* `pion_aio_check` for one that came in alre
 
 static void io_ref(io_t *io) { atomic_fetch_add(&io->refs, 1); }
 static void fakes_free(io_t *io);
+#ifdef FIBERS
+static void apart_pool_free(struct apart_pool *p);
+#endif
 static void io_unref(io_t *io) {
   if (atomic_fetch_sub(&io->refs, 1) != 1) return;
+#ifdef FIBERS
+  if (atomic_load(&io->kept)) apart_pool_free(atomic_load(&io->kept));
+#endif
   fakes_free(io);
   free(io->order);
   free(io->hired);
@@ -3539,6 +3557,199 @@ void pion_aio_stay(int32_t more) {
   (void)more;
 #endif
 }
+#ifdef FIBERS
+#ifdef PION_AIO_TESTING
+static _Atomic int64_t g_apart_pauses, g_apart_wakes, g_apart_backoffs, g_apart_slots, g_apart_fibs;
+int64_t pion_aio_test_apart_pauses(void);
+int64_t pion_aio_test_apart_pauses(void) { return atomic_load_explicit(&g_apart_pauses, memory_order_relaxed); }
+void pion_aio_test_apart_stats(int64_t *pauses, int64_t *wakes, int64_t *backoffs, int64_t *slots, int64_t *fibs);
+void pion_aio_test_apart_stats(int64_t *pauses, int64_t *wakes, int64_t *backoffs, int64_t *slots, int64_t *fibs) {
+  int64_t a = atomic_exchange(&g_apart_pauses, 0), b = atomic_exchange(&g_apart_wakes, 0);
+  int64_t c = atomic_exchange(&g_apart_backoffs, 0), d = atomic_exchange(&g_apart_slots, 0), e = atomic_exchange(&g_apart_fibs, 0);
+  if (pauses) *pauses = a;
+  if (wakes) *wakes = b;
+  if (backoffs) *backoffs = c;
+  if (slots) *slots = d;
+  if (fibs) *fibs = e;
+}
+#define APART_COUNT(x) atomic_fetch_add_explicit(&g_apart_##x, 1, memory_order_relaxed)
+#else
+#define APART_COUNT(x) ((void)0)
+#endif
+/* Batched slot/fiber recycling and single-core pacing for an `apart` group: created lazily once `AHEAD / 2` (32) tasks have
+ * been started so small groups pay nothing, and left to the next group of that `Io` (`io->kept`): with a new one for each,
+ * groups of 32 to 1000 tasks one after the other took up to 85% longer. Hired threads accumulate finished slots/fibers in
+ * their own caches (`saved`, `spare`) and hand off half in one lock hold; the opener takes from its private local caches
+ * (`loc`, `loc_fibs`) without taking `mu`. Both `saved[]` and `loc[]` are registered in `g_saved` so `slots_find` reclaims
+ * them if the handle table fills up. With one core (`paced`), `apart_pause` bounds how many unstarted tasks pile up before
+ * the hired thread runs them, waking on `pending == 0` or `g_starved`, and backing off exponentially if tasks do not drain. */
+static __attribute__((noinline)) void apart_wake(apart_pool *p) {
+#ifdef __APPLE__
+  if (!HAS_WORDS()) return;
+#endif
+  if (atomic_exchange_explicit(&p->waiting, 0, memory_order_seq_cst)) {
+    APART_COUNT(wakes);
+    word_call(&p->waiting);
+  }
+}
+static __attribute__((noinline)) void apart_pause(group *g) {
+  apart_pool *p = atomic_load_explicit(&g->pool, memory_order_relaxed);
+  if (!p || !p->paced || atomic_load_explicit(&g_starved, memory_order_relaxed)) return;
+#ifdef __APPLE__
+  if (!HAS_WORDS()) return;
+#endif
+  int32_t before = atomic_load_explicit(&p->pending, memory_order_relaxed);
+  if (before < p->pause_at) return;
+  atomic_store_explicit(&p->waiting, 1, memory_order_seq_cst);
+  int32_t now_p = atomic_load_explicit(&p->pending, memory_order_seq_cst);
+  if (now_p > 0 && !atomic_load_explicit(&g_starved, memory_order_seq_cst)) {
+    APART_COUNT(pauses);
+    word_wait(&p->waiting, 1, now_ns() + 1000000);
+  }
+  atomic_store_explicit(&p->waiting, 0, memory_order_relaxed);
+  int32_t after = atomic_load_explicit(&p->pending, memory_order_relaxed);
+  if (after <= before / 2) p->pause_at = APART_CAP;
+  else if (p->pause_at < (1 << 20)) { p->pause_at *= 2; APART_COUNT(backoffs); }
+}
+static apart_pool *apart_pool_new(io_t *io) {
+  void *at;
+  if (posix_memalign(&at, APART, sizeof(apart_pool))) return NULL;
+  apart_pool *p = memset(at, 0, sizeof *p);
+  p->paced = io->strict && atomic_load_explicit(&io->cores, memory_order_relaxed) == 2;
+  p->pause_at = APART_CAP;
+  mu_init(&p->mu);
+  return p;
+}
+static apart_pool *apart_pool_get(group *g) {
+  apart_pool *p = atomic_load_explicit(&g->pool, memory_order_relaxed);
+  if (p || !g->apart) return p;
+  if (g->apart_n < AHEAD / 2) {
+    p = !g->apart_n && atomic_load_explicit(&g->io->kept, memory_order_relaxed) ? atomic_exchange(&g->io->kept, NULL) : NULL;
+    if (p) { /* as a new one, but for the slots and fibers in it */
+      g->apart_n = AHEAD / 2;
+      p->pause_at = APART_CAP;
+      atomic_store_explicit(&p->pending, 0, memory_order_relaxed);
+    } else if (++g->apart_n < AHEAD / 2) {
+      return NULL;
+    } else {
+      p = apart_pool_new(g->io);
+    }
+    if (p) atomic_store_explicit(&g->pool, p, memory_order_release);
+  }
+  return p;
+}
+static void apart_pool_free(apart_pool *p) {
+  for (int32_t b = 0; b < APART_BUCKETS; b++) {
+    tasks_back(&p->saved[b]);
+    tasks_back(&p->loc[b]);
+  }
+  for (fiber *f = p->loc_fibs, *next; f; f = next) { next = f->next; free(f); }
+  for (fiber *f = p->ret, *next; f; f = next) { next = f->next; free(f); }
+  mu_destroy(&p->mu);
+  memalign_free(p);
+}
+static slot *apart_slot_take(apart_pool *p) {
+  for (int32_t b = 0; b < APART_BUCKETS; b++)
+    if (p->loc[b].n) {
+      slot *s = task_take(&p->loc[b]);
+      if (s) { APART_COUNT(slots); return s; }
+    }
+  if (!atomic_load_explicit(&p->nsaved, memory_order_relaxed)) return NULL;
+  mu_lock(&p->mu);
+  int32_t rem = 0;
+  for (int32_t b = 0; b < APART_BUCKETS; b++) {
+    while (p->saved[b].n && p->loc[b].n < AHEAD) {
+      slot *s = task_take(&p->saved[b]);
+      if (s) task_keep(&p->loc[b], s);
+    }
+    rem += p->saved[b].n;
+  }
+  atomic_store_explicit(&p->nsaved, rem, memory_order_relaxed);
+  mu_unlock(&p->mu);
+  for (int32_t b = 0; b < APART_BUCKETS; b++)
+    if (p->loc[b].n) {
+      slot *s = task_take(&p->loc[b]);
+      if (s) { APART_COUNT(slots); return s; }
+    }
+  return NULL;
+}
+static void apart_slot_put_local(apart_pool *p, slot *s) {
+  for (int32_t b = 0; b < APART_BUCKETS; b++)
+    if (p->loc[b].n < AHEAD) { task_keep(&p->loc[b], s); return; }
+  free(s->p);
+  s->p = NULL;
+  atomic_store(&s->owner, 0);
+  mu_lock(&g_table_lock);
+  s->next_free = g_free;
+  g_free = s->at;
+  FREED(1);
+  mu_unlock(&g_table_lock);
+}
+static void apart_slots_push(apart_pool *p, saved_tasks *a, int all) {
+  if (atomic_load_explicit(&p->nsaved, memory_order_relaxed) >= APART_CAP) return;
+  mu_lock(&p->mu);
+  int32_t give = all ? a->n : a->n / 2;
+  for (int32_t b = 0; b < APART_BUCKETS && give > 0 && a->n > 0; b++) {
+    while (give > 0 && p->saved[b].n < AHEAD && a->n > 0) {
+      slot *s = task_take(a);
+      if (s) { task_keep(&p->saved[b], s); give--; }
+    }
+  }
+  int32_t tot = 0;
+  for (int32_t b = 0; b < APART_BUCKETS; b++) tot += p->saved[b].n;
+  atomic_store_explicit(&p->nsaved, tot, memory_order_relaxed);
+  mu_unlock(&p->mu);
+}
+static fiber *apart_fiber_new(apart_pool *p) {
+  fiber *f = p->loc_fibs;
+  if (!f && atomic_load_explicit(&p->nret, memory_order_relaxed)) {
+    mu_lock(&p->mu);
+    f = p->ret;
+    p->ret = NULL;
+    atomic_store_explicit(&p->nret, 0, memory_order_relaxed);
+    mu_unlock(&p->mu);
+  }
+  if (f) {
+    APART_COUNT(fibs);
+    p->loc_fibs = f->next;
+    f->next = NULL;
+    f->stack = NULL;
+    f->shadow = NULL;
+  } else {
+    if (!(f = calloc(1, sizeof *f))) return NULL;
+    f->owns = &g_owns_none;
+  }
+  atomic_store_explicit(&f->on, NULL, memory_order_relaxed);
+  f->fp = fp_now();
+  return f;
+}
+static void apart_fibers_push(apart_pool *p, sched *s, int all) {
+  if (atomic_load_explicit(&p->nret, memory_order_relaxed) >= 2 * APART_CAP) return;
+  fiber *head = NULL, *tail = NULL;
+  int32_t want = all ? s->nspare : AHEAD / 2, moved = 0;
+  while (moved < want && s->spare) {
+    fiber *f = s->spare;
+    s->spare = f->next;
+    s->nspare--;
+    f->next = head;
+    head = f;
+    if (!tail) tail = f;
+    moved++;
+  }
+  if (!moved) return;
+  mu_lock(&p->mu);
+  int32_t cur = atomic_load_explicit(&p->nret, memory_order_relaxed);
+  if (cur < 2 * APART_CAP) {
+    tail->next = p->ret;
+    p->ret = head;
+    atomic_store_explicit(&p->nret, cur + moved, memory_order_relaxed);
+    head = NULL;
+  }
+  mu_unlock(&p->mu);
+  for (fiber *f = head, *next; f; f = next) { next = f->next; free(f); }
+}
+#endif
+
 int32_t pion_aio_group_enter(int64_t h) {
   CALL(WAITS);
   slot *s = pin(h, K_IO);
@@ -3661,6 +3872,11 @@ void pion_aio_group_exit(void) {
 #endif
   group_reap(g, 1);
   group_ends(g);
+#ifdef FIBERS
+  apart_pool *pool = atomic_load_explicit(&g->pool, memory_order_relaxed);
+  apart_pool *none = NULL;
+  if (pool && !atomic_compare_exchange_strong(&io->kept, &none, pool)) apart_pool_free(pool);
+#endif
   io_unref(io);
   free(g);
 }
@@ -3702,7 +3918,11 @@ static int64_t task_new(int64_t h, fiber *fib, unsigned pins, task **out) {
   if (io->mode == PION_AIO_SINGLE) return PION_AIO_E_NO_CONCURRENCY;
   slot *used = NULL;
 #ifdef FIBERS
-  if (fib && t_sched) used = task_take(&t_sched->saved);
+  apart_pool *ap = NULL;
+  if (fib) {
+    if (t_sched) used = task_take(&t_sched->saved);
+    else if ((ap = atomic_load_explicit(&g->pool, memory_order_relaxed))) used = apart_slot_take(ap);
+  }
 #endif
   task *t = used ? used->p : malloc(sizeof *t);
   if (!t) return -ENOMEM;
@@ -3747,7 +3967,8 @@ static int64_t task_new(int64_t h, fiber *fib, unsigned pins, task **out) {
   if (r > 0) *out = t;
   else if (!used) free(t);
 #ifdef FIBERS
-  else task_keep(&t_sched->saved, used);
+  else if (t_sched) task_keep(&t_sched->saved, used);
+  else if (ap) apart_slot_put_local(ap, used);
 #endif
   return r;
 }
@@ -3835,6 +4056,8 @@ static void task_over(task *t, int holds) {
 #ifdef FIBERS
   if (fib) {
     saved_tasks *a = t_sched ? &t_sched->saved : NULL;
+    apart_pool *p = atomic_load_explicit(&t->in->pool, memory_order_acquire);
+    if (a && a->n >= AHEAD / 2 && p) apart_slots_push(p, a, 0);
     uint64_t gen = (uint64_t)t->self >> SLOT_BITS, mine = (gen << GEN_AT) | 1;
     if (a && a->n < AHEAD && gen < (uint64_t)MAX_GEN &&
         atomic_compare_exchange_strong(&s->state, &mine, (gen << GEN_AT) | CLOSING)) {
@@ -3940,11 +4163,16 @@ int64_t pion_aio_task_start(int64_t h, void *run, void *closure, void *place, in
     if (e) return e;
     seat *v = t_group->at;
     int here = !v || (!t_group->apart && v->on == t_sched); /* else others run it, and this thread has no part in that */
-    fiber *f = fiber_new(here ? t_sched : NULL);
+    apart_pool *pool = !here ? apart_pool_get(t_group) : NULL;
+    fiber *f = pool ? apart_fiber_new(pool) : fiber_new(here ? t_sched : NULL);
     if (!f) return -ENOMEM;
     if (!here) waits = 0;
     int64_t r = task_new(h, f, 1, &t);
-    if (r < 0) { fiber_free(here ? t_sched : NULL, f); return r; }
+    if (r < 0) {
+      if (pool) { f->next = pool->loc_fibs; pool->loc_fibs = f; }
+      else fiber_free(here ? t_sched : NULL, f);
+      return r;
+    }
     if (places) {
       t->is = future_new(r, places, t->in->at != NULL || t_sched->as);
       t->made = places + 1;

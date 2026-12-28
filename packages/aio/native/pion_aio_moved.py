@@ -61,6 +61,8 @@ RUNS = {"fiber_once"} # calls the task's own code, and behind that another task 
 THEIRS = {"*", "pion_rc_dec"}
 STILL = {
     "__wrap_pion_chan_try_drain": "it lets go of a box, and what lies in that was counted once more just before: so nothing else goes",
+    "apart_pause": "it waits for a word, with a function that older systems do not have",
+    "apart_wake": "it wakes whoever waits for a word, with a function that older systems do not have",
     "fiber_jump": "that is the switch itself",
     "fiber_pool": "it calls what the library does with a file, where no thread is left for that",
     "grow": "it lets go of plain memory, with nothing to be called at its end",

@@ -2158,6 +2158,318 @@ static void test_held_turns_seen(int way) {
   }
   IS(pion_aio_shutdown(io), 0);
 }
+/* ---- Pacing, recycling and fair admission for tasks started from an outside (`apart`) thread.
+ * 1. Liveness: fast-draining tasks pause and wake the opener on `pending == 0` (`pauses > 0 && wakes > 0`); blocked tasks
+ *    waiting on a flag set after the spawn loop never deadlock (bounded 1 ms timeout).
+ * 2. Backoff: while task 0 holds the hired thread, spawning > APART_CAP tasks backs off exponentially (2 pauses, 2 backoffs,
+ *    and finishes well below a 16 ms-per-wait timeout).
+ * 3. Stack starvation: capping stacks via `pion_aio_test_stacks_left(4)` proves (a) `apart_pause` skips waiting once
+ *    `g_starved > 0` and (b) `fiber_some` wakes an already-paused opener via `apart_wake` when stacks run out.
+ * 4. Recycling & table pressure: spawning 900 tasks on 1 and 4 cores reuses both slots and fibers (`slots > 0 && fibs > 0`)
+ *    and leaves no leaked handles.
+ * 5. Busy queue admission: when already-started tasks keep `ready` busy on one core, newly started outside tasks are still
+ *    admitted promptly (turn-counting, clock-free). */
+int32_t pion_aio_test_starved(void);
+int64_t pion_aio_test_apart_pauses(void);
+void pion_aio_test_apart_stats(int64_t *pauses, int64_t *wakes, int64_t *backoffs, int64_t *slots, int64_t *fibs);
+static struct {
+  _Atomic int32_t go, entered, done, busy_ready, busy_turns, new_started, all_queued;
+} g_apart;
+static void apart_spin(fjob *j) {
+  while (!atomic_load(&g_apart.go)) IS(pion_aio_check(j->io), 0);
+  atomic_fetch_add(&g_apart.done, 1);
+}
+static void apart_noop(fjob *j) {
+  (void)j;
+  atomic_fetch_add(&g_apart.done, 1);
+}
+static void apart_hold_go(fjob *j) {
+  (void)j;
+  atomic_store(&g_apart.entered, 1);
+  UNTIL(atomic_load(&g_apart.go));
+  atomic_fetch_add(&g_apart.done, 1);
+}
+static void test_held_apart_liveness(void) {
+  int64_t io = held_open(1);
+  /* Phase 1: prove `apart_pause` pauses and `apart_wake` wakes on `pending == 0`.
+   * Hold task 0 until `pending` is just below `APART_CAP`, then release it before spawning the rest so the hired thread
+   * drains at full speed rather than sleeping in `UNTIL` while `apart_pause` waits. */
+  int64_t pauses = 0, wakes = 0;
+  for (int round = 0; !(pauses > 0 && wakes > 0); round++) {
+    SAY_WHY(round == 30, "apart_pause did not pause and wake on drain (pauses=%lld wakes=%lld)\n",
+            (long long)pauses, (long long)wakes);
+    enum { PRE = 240, N = 900 };
+    fjob *j = calloc(N, sizeof *j);
+    CHECK(j != NULL);
+    pion_aio_test_apart_stats(NULL, NULL, NULL, NULL, NULL);
+    atomic_store(&g_apart.go, 0);
+    atomic_store(&g_apart.entered, 0);
+    atomic_store(&g_apart.done, 0);
+    IS(pion_aio_group_enter(io), 0);
+    j[0] = (fjob){.f = apart_hold_go, .io = io};
+    fgo(&j[0]);
+    UNTIL(atomic_load(&g_apart.entered));
+    for (int i = 1; i < PRE; i++) { j[i] = (fjob){.f = apart_noop, .io = io}; fgo(&j[i]); }
+    atomic_store(&g_apart.go, 1);
+    for (int i = PRE; i < N; i++) { j[i] = (fjob){.f = apart_noop, .io = io}; fgo(&j[i]); }
+    pion_aio_group_exit();
+    IS(atomic_load(&g_apart.done), N);
+    pion_aio_test_apart_stats(&pauses, &wakes, NULL, NULL, NULL);
+    free(j);
+  }
+  /* Phase 2: blocked tasks waiting on a flag set after the spawn loop never deadlock. */
+  int n = TIMES(640, 448);
+  fjob *j = calloc((size_t)n, sizeof *j);
+  CHECK(j != NULL);
+  atomic_store(&g_apart.go, 0);
+  atomic_store(&g_apart.done, 0);
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < n; i++) { j[i] = (fjob){.f = apart_spin, .io = io}; fgo(&j[i]); }
+  atomic_store(&g_apart.go, 1);
+  pion_aio_group_exit();
+  IS(atomic_load(&g_apart.done), n);
+  free(j);
+  IS(pion_aio_shutdown(io), 0);
+}
+static void test_held_apart_backoff(void) {
+  enum { N = 800 };
+  int64_t io = held_open(1);
+  int64_t pauses = 0, backoffs = 0, dt_us = INT64_MAX;
+  for (int round = 0;; round++) {
+    SAY_WHY(round == 30, "apart_pause backoff failed (pauses=%lld backoffs=%lld dt_us=%lld)\n",
+            (long long)pauses, (long long)backoffs, (long long)dt_us);
+    fjob *j = calloc(N, sizeof *j);
+    CHECK(j != NULL);
+    pion_aio_test_apart_stats(NULL, NULL, NULL, NULL, NULL);
+    atomic_store(&g_apart.go, 0);
+    atomic_store(&g_apart.entered, 0);
+    atomic_store(&g_apart.done, 0);
+    IS(pion_aio_group_enter(io), 0);
+    j[0] = (fjob){.f = apart_hold_go, .io = io};
+    fgo(&j[0]);
+    UNTIL(atomic_load(&g_apart.entered));
+    int64_t t0 = now_us();
+    for (int i = 1; i < N; i++) { j[i] = (fjob){.f = apart_noop, .io = io}; fgo(&j[i]); }
+    dt_us = now_us() - t0;
+    atomic_store(&g_apart.go, 1);
+    pion_aio_group_exit();
+    IS(atomic_load(&g_apart.done), N);
+    pion_aio_test_apart_stats(&pauses, NULL, &backoffs, NULL, NULL);
+    free(j);
+    /* 769 pooled tasks while task 0 holds the thread: 2 pauses (at 256, 512), 2 backoffs, ~2 ms total.
+     * Catches: no pause, no backoff doubling (pauses > 500), 16 ms wait (dt >= 32 ms), 1 h wait (hangs). */
+    int time_ok = 1;
+#ifndef PION_AIO_SLOW
+    time_ok = dt_us < 20000;
+#endif
+    if (pauses >= 2 && pauses <= 4 && backoffs >= 2 && time_ok) break;
+  }
+  IS(pion_aio_shutdown(io), 0);
+}
+static void apart_wait_chan(fjob *j) {
+  int64_t v = 0;
+  IS(__wrap_pion_chan_recv(j->in, &v), 1);
+  atomic_fetch_add(&g_apart.done, 1);
+}
+static void apart_hold_then_chan(fjob *j) {
+  atomic_store(&g_apart.entered, 1);
+  UNTIL(pion_aio_test_apart_pauses() > 0 || atomic_load(&g_apart.go));
+  apart_wait_chan(j);
+}
+static void test_held_apart_starved(void) {
+  no_stacks();
+  pion_aio_test_stacks_left(4);
+  int64_t io = held_open(1);
+  /* Phase A: already starved before APART_CAP -> `apart_pause` must skip waiting (`pauses == 0`).
+   * Retry if `starved_next` momentarily dipped `g_starved` to 0 on a slow machine; without the check every round pauses. */
+  int64_t pauses = 1;
+  for (int round = 0; pauses; round++) {
+    SAY_WHY(round == 30, "apart_pause did not skip when g_starved > 0 (pauses=%lld)\n", (long long)pauses);
+    enum { PRE = 40, MORE = 320, N = PRE + MORE };
+    chan *c = CHAN(N);
+    fjob *j = calloc(N, sizeof *j);
+    CHECK(j != NULL);
+    atomic_store(&g_apart.done, 0);
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < PRE; i++) { j[i] = (fjob){.f = apart_wait_chan, .io = io, .in = c}; fgo(&j[i]); }
+    UNTIL(pion_aio_test_starved() > 0);
+    pion_aio_test_apart_stats(NULL, NULL, NULL, NULL, NULL);
+    for (int i = PRE; i < N; i++) { j[i] = (fjob){.f = apart_wait_chan, .io = io, .in = c}; fgo(&j[i]); }
+    pion_aio_test_apart_stats(&pauses, NULL, NULL, NULL, NULL);
+    for (int i = 0; i < N; i++) IS(__wrap_pion_chan_send(c, 1), 1);
+    pion_aio_group_exit();
+    IS(atomic_load(&g_apart.done), N);
+    pion_rc_dec(c);
+    free(j);
+  }
+  /* Phase B: opener pauses first while `pending == APART_CAP`; then stack exhaustion in `fiber_some` wakes it. */
+  int64_t wakes = 0;
+  for (int round = 0; !wakes; round++) {
+    SAY_WHY(round == 30, "fiber_some did not wake paused opener on stack starvation\n");
+    enum { N = 340 };
+    chan *c = CHAN(N);
+    fjob *j = calloc(N, sizeof *j);
+    CHECK(j != NULL);
+    pion_aio_test_apart_stats(NULL, NULL, NULL, NULL, NULL);
+    atomic_store(&g_apart.go, 0);
+    atomic_store(&g_apart.entered, 0);
+    atomic_store(&g_apart.done, 0);
+    IS(pion_aio_group_enter(io), 0);
+    j[0] = (fjob){.f = apart_hold_then_chan, .io = io, .in = c};
+    fgo(&j[0]);
+    UNTIL(atomic_load(&g_apart.entered));
+    for (int i = 1; i < N; i++) { j[i] = (fjob){.f = apart_wait_chan, .io = io, .in = c}; fgo(&j[i]); }
+    atomic_store(&g_apart.go, 1);
+    for (int i = 0; i < N; i++) IS(__wrap_pion_chan_send(c, 1), 1);
+    pion_aio_group_exit();
+    IS(atomic_load(&g_apart.done), N);
+    pion_aio_test_apart_stats(NULL, &wakes, NULL, NULL, NULL);
+    pion_rc_dec(c);
+    free(j);
+  }
+  pion_aio_test_stacks_left(-1);
+  IS(pion_aio_shutdown(io), 0);
+}
+static void test_held_apart_recycle(int32_t cores) {
+  enum { N = 900 };
+  int open0 = pion_aio_test_open_handles();
+  int64_t io = held_open(cores);
+  int64_t slots = 0, fibs = 0;
+  for (int round = 0; !(slots > 0 && fibs > 0); round++) {
+    SAY_WHY(round == 20, "apart_pool did not recycle on %d cores (slots=%lld fibs=%lld)\n",
+            cores, (long long)slots, (long long)fibs);
+    fjob *j = calloc(N, sizeof *j);
+    CHECK(j != NULL);
+    pion_aio_test_apart_stats(NULL, NULL, NULL, NULL, NULL);
+    atomic_store(&g_apart.done, 0);
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < N; i++) { j[i] = (fjob){.f = apart_noop, .io = io}; fgo(&j[i]); }
+    pion_aio_group_exit();
+    IS(atomic_load(&g_apart.done), N);
+    pion_aio_test_apart_stats(NULL, NULL, NULL, &slots, &fibs);
+    free(j);
+  }
+  IS(pion_aio_shutdown(io), 0);
+  IS(pion_aio_test_open_handles(), open0);
+}
+static void apart_group(int64_t io, int n) {
+  fjob *j = calloc((size_t)n, sizeof *j);
+  CHECK(j != NULL);
+  atomic_store(&g_apart.done, 0);
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < n; i++) { j[i] = (fjob){.f = apart_noop, .io = io}; fgo(&j[i]); }
+  pion_aio_group_exit();
+  IS(atomic_load(&g_apart.done), n);
+  free(j);
+}
+/* What one group leaves in its pool the next one of that `Io` takes, also one that is too small to get a pool of its own. */
+static void test_held_apart_in_a_row(void) {
+  int open0 = pion_aio_test_open_handles();
+  int64_t io = held_open(1), slots = 0, fibs = 0;
+  for (int round = 0; !(slots > 0 && fibs > 0); round++) {
+    SAY_WHY(round == 20, "a group took nothing from the pool of the one before it (slots=%lld fibs=%lld)\n", (long long)slots, (long long)fibs);
+    apart_group(io, 900);
+    pion_aio_test_apart_stats(NULL, NULL, NULL, NULL, NULL);
+    apart_group(io, 20);
+    pion_aio_test_apart_stats(NULL, NULL, NULL, &slots, &fibs);
+  }
+  IS(pion_aio_shutdown(io), 0);
+  IS(pion_aio_test_open_handles(), open0);
+}
+/* Two threads have a group of that `Io` open at the same time. So two pools come back: one is kept, the other one goes. */
+enum { APART_EACH = 40 };
+static struct { int64_t io; _Atomic int32_t full; int32_t rounds; } g_apart_two;
+static void *apart_opener(void *arg) {
+  fjob j[APART_EACH];
+  for (int round = 1; round <= g_apart_two.rounds; round++) {
+    IS(pion_aio_group_enter(g_apart_two.io), 0);
+    for (int i = 0; i < APART_EACH; i++) { j[i] = (fjob){.f = apart_noop, .io = g_apart_two.io}; fgo(&j[i]); }
+    atomic_fetch_add(&g_apart_two.full, 1);
+    UNTIL(atomic_load(&g_apart_two.full) >= 2 * round);
+    pion_aio_group_exit();
+  }
+  return arg;
+}
+static void test_held_apart_two(int32_t cores) {
+  int open0 = pion_aio_test_open_handles();
+  pthread_t th;
+  g_apart_two.io = held_open(cores);
+  g_apart_two.rounds = TIMES(100, 20);
+  atomic_store(&g_apart_two.full, 0);
+  atomic_store(&g_apart.done, 0);
+  CHECK(!pthread_create(&th, NULL, apart_opener, NULL));
+  apart_opener(NULL);
+  CHECK(!pthread_join(th, NULL));
+  IS(atomic_load(&g_apart.done), 2 * g_apart_two.rounds * APART_EACH);
+  IS(pion_aio_shutdown(g_apart_two.io), 0);
+  IS(pion_aio_test_open_handles(), open0);
+}
+/* And what lies there goes to whoever finds the table full. */
+static void test_held_apart_full(void) {
+  enum { LEFT = 1000 };
+  pion_aio_test_skip_slots((1 << 20) - LEFT);
+  int64_t io = held_open(1), other = pion_aio_fake_open(NULL, 0, 1), slots = 0, c;
+  CHECK(other > 0);
+  for (int round = 0; !slots; round++) {
+    SAY_WHY(round == 20, "a group took no slot from the pool of the one before it\n");
+    apart_group(io, 300);
+    pion_aio_test_apart_stats(NULL, NULL, NULL, NULL, NULL);
+    apart_group(io, 1);
+    pion_aio_test_apart_stats(NULL, NULL, NULL, &slots, NULL);
+  }
+  int n = 0;
+  while ((c = pion_aio_fake_conn(other, -1)) > 0) n++;
+  IS(c, -ENFILE);
+  IS(n, LEFT - 2); /* all but those of the two `Io`s */
+  IS(pion_aio_shutdown(other), 0);
+  apart_group(io, 300);
+  IS(pion_aio_shutdown(io), 0);
+}
+static void apart_busy_worker(fjob *j) {
+  /* Hold the hired thread on the last busy task until `main` has queued all NEW tasks, so busy tasks do not spin while `main` spawns. */
+  if (atomic_fetch_add(&g_apart.busy_ready, 1) == 99) {
+    atomic_store(&g_apart.entered, 1);
+    UNTIL(atomic_load(&g_apart.all_queued));
+  }
+  while (!atomic_load(&g_apart.go)) {
+    if (atomic_load(&g_apart.all_queued)) atomic_fetch_add(&g_apart.busy_turns, 1);
+    IS(pion_aio_check(j->io), 0);
+  }
+  atomic_fetch_add(&g_apart.done, 1);
+}
+static void apart_new_one(fjob *j) {
+  (void)j;
+  atomic_fetch_add(&g_apart.new_started, 1);
+}
+static void test_held_apart_busy(void) {
+  enum { BUSY = 100, NEW = 200 };
+  int64_t io = held_open(1);
+  int32_t turns = INT32_MAX;
+  for (int round = 0; turns > 1700; round++) {
+    SAY_WHY(round == 20, "new outside tasks waited for %d busy turns\n", turns);
+    fjob *j = calloc(BUSY + NEW, sizeof *j);
+    CHECK(j != NULL);
+    atomic_store(&g_apart.go, 0);
+    atomic_store(&g_apart.entered, 0);
+    atomic_store(&g_apart.done, 0);
+    atomic_store(&g_apart.busy_ready, 0);
+    atomic_store(&g_apart.busy_turns, 0);
+    atomic_store(&g_apart.new_started, 0);
+    atomic_store(&g_apart.all_queued, 0);
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < BUSY; i++) { j[i] = (fjob){.f = apart_busy_worker, .io = io}; fgo(&j[i]); }
+    UNTIL(atomic_load(&g_apart.entered));
+    for (int i = 0; i < NEW; i++) { j[BUSY + i] = (fjob){.f = apart_new_one, .io = io}; fgo(&j[BUSY + i]); }
+    atomic_store(&g_apart.all_queued, 1);
+    UNTIL(atomic_load(&g_apart.new_started) == NEW);
+    turns = atomic_load(&g_apart.busy_turns);
+    atomic_store(&g_apart.go, 1);
+    pion_aio_group_exit();
+    IS(atomic_load(&g_apart.done), BUSY);
+    free(j);
+  }
+  IS(pion_aio_shutdown(io), 0);
+}
 static void test_held(void) {
 #if defined(__linux__) && defined(__x86_64__) && !TSAN
   RUN(test_held_translated());
@@ -2221,6 +2533,15 @@ static void test_held(void) {
   RUN(test_held_direct_io());
   RUN(test_held_tasks_sentinel());
   RUN(test_held_single_core_spawn());
+  RUN(test_held_apart_liveness());
+  RUN(test_held_apart_backoff());
+  RUN(test_held_apart_starved());
+  RUN(test_held_apart_recycle(1));
+  RUN(test_held_apart_recycle(4));
+  RUN(test_held_apart_in_a_row());
+  RUN(test_held_apart_two(1));
+  RUN(test_held_apart_two(4));
+  RUN(test_held_apart_busy());
   RUN(test_held_long_turns());
   RUN(test_held_turns_seen(ALL_AT_ONCE));
   RUN(test_held_turns_seen(TAKEN_OVER));

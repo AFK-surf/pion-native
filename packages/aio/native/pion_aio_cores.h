@@ -219,6 +219,11 @@ void pion_aio_test_lies(int64_t ns) { atomic_store(&g_lies, ns); }
 #define LIES() LIES_FOR
 #define LASTS(io) atomic_load_explicit(&(io)->lasts, memory_order_relaxed)
 #endif
+/* `Auto` with `cores=1`: this hired thread is the sole runner of its Io (`cores == 2` includes the outside opener). */
+static int sole_strict(const sched *s) {
+  return s->seats && !s->seats->beside && s->seats->io->strict &&
+         atomic_load_explicit(&s->seats->io->cores, memory_order_relaxed) == 2;
+}
 static int may_run(const seat *v, const fiber *f) { return v->hired || f->of->in->root == v; }
 /* With the seat's `mu`: where the oldest one hangs that `by` may run. What lies at a guest is all for that guest, and a hired
  * thread may run each: so this goes past others only for a guest that has one `away`. */
@@ -241,6 +246,7 @@ static void taken_over(fiber *f) {
 }
 static fiber *fresh_take(seat *v, const seat *by) {
   fiber *before;
+  apart_pool *wake_p = NULL;
   pthread_mutex_lock(&v->mu);
   fiber **at = fresh_for(v, by, &before), *f = *at;
   if (f) {
@@ -250,6 +256,13 @@ static fiber *fresh_take(seat *v, const seat *by) {
     if (root != v) atomic_fetch_sub(&root->away, 1);
     atomic_fetch_sub(&v->nfresh, 1);
     atomic_fetch_sub(&v->io->nfresh, 1);
+    if (f->in_pool) {
+      f->in_pool = 0;
+      apart_pool *p = atomic_load_explicit(&f->of->in->pool, memory_order_acquire);
+      if (p && p->paced && atomic_fetch_sub_explicit(&p->pending, 1, memory_order_seq_cst) == 1 &&
+          atomic_load_explicit(&p->waiting, memory_order_seq_cst))
+        wake_p = p;
+    }
     if (by == v) atomic_fetch_add_explicit(&v->moves, 1, memory_order_relaxed);
     else { f->from = v; atomic_fetch_add_explicit(&v->taken, 1, memory_order_relaxed); }
 #ifdef PION_AIO_TESTING
@@ -257,6 +270,7 @@ static fiber *fresh_take(seat *v, const seat *by) {
 #endif
   }
   pthread_mutex_unlock(&v->mu);
+  if (wake_p) apart_wake(wake_p);
   return f;
 }
 /* It is going to run there. That thread has a group or is hired, so it is there until the task is over. */
@@ -759,6 +773,11 @@ static int32_t fresh_add(seat *v, fiber *f, int waits) {
   v->fresh_last = f;
   if (f->of->in->root != v) atomic_fetch_add(&f->of->in->root->away, 1);
   int32_t n = atomic_fetch_add(&v->nfresh, 1) + 1;
+  apart_pool *p = atomic_load_explicit(&f->of->in->pool, memory_order_relaxed);
+  if (p && p->paced) {
+    f->in_pool = 1;
+    atomic_fetch_add_explicit(&p->pending, 1, memory_order_seq_cst);
+  }
   if (own) atomic_fetch_add_explicit(&v->moves, 1, memory_order_relaxed);
   atomic_fetch_add(&io->nfresh, 1); /* then look who sleeps; they do it the other way round */
   pthread_mutex_unlock(&v->mu);
@@ -826,6 +845,8 @@ static void fiber_uncheck(sched *s, fiber *me) {
  * do, as where `io.all` waits for its tasks, leaves the next ones to whoever comes for them. With more to do than that it takes
  * them along, one with each switch: what it left there would lie for long, and each that another thread takes costs a wake. */
 static int fresh_begin(sched *s) {
+  if (!fresh_here(s)) return 0;
+  if (s->nnew && (uint32_t)s->switches - s->fresh_at < 4 && sole_strict(s)) return 0;
   for (seat *v = s->seats; v; v = v->beside)
     while (atomic_load_explicit(&v->nfresh, memory_order_relaxed)) {
       if (s->nnew && s->nready <= 2 && LASTS(v->io) >= BRIEF && others_up(v)) break;
@@ -836,6 +857,7 @@ static int fresh_begin(sched *s) {
       if (to == v) {
         f->brought = 1;
         s->nnew++;
+        s->fresh_at = (uint32_t)s->switches;
         return 1;
       }
 #ifdef PION_AIO_TESTING

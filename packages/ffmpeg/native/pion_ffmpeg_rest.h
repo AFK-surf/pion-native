@@ -25,7 +25,7 @@ static int mp2_frame_size(const uint8_t *h, int rate) {
 
 // At most three whole frames may follow the piece. Check the frame sizes through to the end of the packet,
 // and refuse packets that already begin with a whole frame header.
-static int has_header_inside(const AVPacket *pkt, int rate, int lo, int hi, int ac3) {
+static int has_header_inside(const AVPacket *pkt, int rate, int lo, int hi, int ac3, int split_end) {
     const uint8_t *p = pkt->data;
     int len = pkt->size;
     if (len >= 4 * hi) {
@@ -52,12 +52,19 @@ static int has_header_inside(const AVPacket *pkt, int rate, int lo, int hi, int 
         if (size >= lo && size <= hi) {
             return 0;
         }
-        for (int i = 1; i < hi && i + lo <= len; i++) {
+        // In a program stream a false sync after a seek can cut both ends of a packet.
+        // Before the wanted sound, allow a short last frame too. Keep whole packets,
+        // even ones with a bad header, and check every intervening frame boundary.
+        split_end = split_end && size == 0 && (len < 2 * lo || len > 2 * hi) && (len < 3 * lo || len > 3 * hi);
+        for (int i = 1; i < hi && i + (split_end ? 3 : lo) <= len; i++) {
             int j = i;
             while (j + 3 <= len) {
                 size = mp2_frame_size(p + j, rate);
-                if (size < lo || size > hi || j + size > len) {
+                if (size < lo || size > hi) {
                     break;
+                }
+                if (split_end && j + size > len) {
+                    return 1;
                 }
                 j += size;
             }
@@ -70,7 +77,7 @@ static int has_header_inside(const AVPacket *pkt, int rate, int lo, int hi, int 
 }
 
 // A short packet alone is no reason to throw it away. Both sample rate and channels can change.
-static int begins_in_frame(const reader_t *r, const AVCodecContext *ctx, const AVPacket *pkt, int rate, int *false_header) {
+static int begins_in_frame(const reader_t *r, const AVCodecContext *ctx, const AVPacket *pkt, int rate, int before, int *false_header) {
     AVStream *st = r->fmt->streams[pkt->stream_index];
     enum AVCodecID id = ctx->codec_id;
     if (!may_split_sound(r, id) || (r->went != WENT_ELSEWHERE && !program_stream(r))) {
@@ -93,8 +100,9 @@ static int begins_in_frame(const reader_t *r, const AVCodecContext *ctx, const A
     if (lo < 4 || hi < lo || hi > (ac3 ? 1920 : 1729)) {
         return 0;
     }
+    int split_end = !ac3 && before && r->went == WENT_ELSEWHERE && program_stream(r);
     if (pkt->size >= lo * unit &&
-        (pkt->size <= hi * unit || !has_header_inside(pkt, rate, (int)lo * unit, (int)hi * unit, ac3))) {
+        (pkt->size <= hi * unit || !has_header_inside(pkt, rate, (int)lo * unit, (int)hi * unit, ac3, split_end))) {
         return 0;
     }
     // A few bytes in the middle of an AC-3 frame can look like a change of channels to the
@@ -132,16 +140,16 @@ static int send_piece(const reader_t *r, AVCodecContext *ctx, AVPacket *pkt, sou
     if (rest->rate == 0) {
         rest->rate = ctx->sample_rate;
     }
+    const AVStream *st = r->fmt->streams[pkt->stream_index];
+    int before = r->went != WENT_NOWHERE && from_us != PION_FFMPEG_UNKNOWN && pkt->pts != AV_NOPTS_VALUE &&
+                 pkt->duration > 0 && near_us(pkt->pts, st->time_base) + near_us(pkt->duration, st->time_base) <= r->start_us + from_us;
     int false_header = 0;
-    int piece = rest->count < RESTS_MOST && begins_in_frame(r, ctx, pkt, rest->rate, &false_header);
+    int piece = rest->count < RESTS_MOST && begins_in_frame(r, ctx, pkt, rest->rate, before, &false_header);
     int rc = false_header ? AVERROR_INVALIDDATA : avcodec_send_packet(ctx, pkt);
     if (!piece || (rc != AVERROR_INVALIDDATA && rc != 0)) {
         rest->count = -1;
         return rc;
     }
-    const AVStream *st = r->fmt->streams[pkt->stream_index];
-    int before = r->went != WENT_NOWHERE && from_us != PION_FFMPEG_UNKNOWN && pkt->pts != AV_NOPTS_VALUE &&
-                 pkt->duration > 0 && near_us(pkt->pts, st->time_base) + near_us(pkt->duration, st->time_base) <= r->start_us + from_us;
     rest->count++;
     if (rc == 0) {
         // A few bytes in the piece may pass as a smaller frame. Before the requested time let that

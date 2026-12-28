@@ -92,7 +92,7 @@ It prints a line for each cell, number of cores and kind of processor:
 
 On 27 December 2026 [we ran](https://github.com/AFK-surf/pion-native/actions/runs/52123198132) zio 0.20.1 (Zig 0.17.1) and `aio` 0.14.0
 (Pion 0.2.1) on the same GitHub x86-64 machines, with Linux 6.8 and 7.0. The `aio` package at `12a5ce5c` was identical
-to the release. We chose `Backend::Fibers` explicitly. The default, `Backend::Auto`, still gives each task a thread of its own.
+to the release. We chose `Backend::Fibers` explicitly (at 0.14.0 `Backend::Auto` still gave each task a thread of its own; Linux and macOS now default `Auto` to `Fibers`).
 
 ```sh
 python3 compare.py zio 12a5ce5cc1332e14f6846154b97602afec7f329f all --github --machines 24 --at-once 9

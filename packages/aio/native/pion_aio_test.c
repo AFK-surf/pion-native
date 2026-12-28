@@ -3835,8 +3835,19 @@ static void expect_backend(int asked, int got, const char *first, const char *wh
   (void)use;
   IS(pion_aio_shutdown(io), 0);
 }
+static void say_tasks(const char *is);
 static void expect_fallback(const char *why, int32_t error, int use) {
+#if defined(__linux__) && defined(FIBERS)
+  char lacks[200];
+  lacks[pion_aio_why_not(PION_AIO_FIBERS, lacks, sizeof lacks - 1)] = 0;
+  if (!*lacks) expect_backend(PION_AIO_AUTO, PION_AIO_FIBERS, "epoll, since ", why, 0);
+  else expect_backend(PION_AIO_AUTO, PION_AIO_EPOLL, "", why, 0);
+  say_tasks("threads");
+  expect_backend(PION_AIO_AUTO, PION_AIO_EPOLL, "PION_AIO_TASKS=threads; ", why, 0);
+  say_tasks(NULL);
+#else
   expect_backend(PION_AIO_AUTO, PION_AIO_EPOLL, "", why, 0);
+#endif
 #ifdef FIBERS
   expect_backend(PION_AIO_FIBERS, PION_AIO_FIBERS, "epoll, since ", why, use);
 #endif
@@ -4240,7 +4251,38 @@ static void test_tasks_said(void) {
   CHECK(out);
   pion_aio_test_log = out;
   pion_aio_test_unmet_unsaid(); /* this may run here a second time */
-  for (int i = 0; i < 2; i++) { say_tasks(i ? "" : NULL); gives(PION_AIO_AUTO, threads, no); }
+  for (int i = 0; i < 2; i++) {
+    say_tasks(i ? "" : NULL);
+#if (defined(__linux__) || defined(__APPLE__)) && defined(FIBERS)
+    if (!*lacks) {
+#ifdef __linux__
+      snprintf(why, sizeof why, "epoll, since %s", *no ? no : "io_uring cannot hand its ring over");
+#else
+      why[0] = 0;
+#endif
+      gives(PION_AIO_AUTO, PION_AIO_FIBERS, why);
+    } else {
+      snprintf(why, sizeof why, "%s%s%s", lacks, and, no);
+      gives(PION_AIO_AUTO, threads, why);
+    }
+#else
+    gives(PION_AIO_AUTO, threads, no);
+#endif
+  }
+#if (defined(__linux__) || defined(__APPLE__)) && defined(FIBERS)
+  /* Unset fallback (when Fibers or takeover is unavailable) records the reason in `info()` silently without stderr noise. */
+  if (!*lacks) {
+    say_tasks(NULL);
+    pion_aio_test_no_fibers(1);
+    snprintf(why, sizeof why, "a test has it so%s%s", and, no);
+    gives(PION_AIO_AUTO, threads, why);
+    pion_aio_test_no_fibers(0);
+    pion_aio_test_takes(-1);
+    gives(PION_AIO_AUTO, threads, why);
+    pion_aio_test_takes(1);
+  }
+#endif
+  IS(ftell(out), 0); /* unset/default never writes an unmet warning to stderr */
   say_tasks("threads");
   snprintf(why, sizeof why, "PION_AIO_TASKS=threads%s%s", and, no);
   gives(PION_AIO_AUTO, threads, why);
@@ -4538,7 +4580,11 @@ int main(int argc, char **argv) {
   IS(pion_aio_open(PION_AIO_EPOLL, 1), PION_AIO_E_UNSUPPORTED);
   int64_t io = pion_aio_open(PION_AIO_AUTO, 1);
   CHECK(io > 0);
+#ifdef FIBERS
+  IS(pion_aio_backend(io), PION_AIO_FIBERS);
+#else
   IS(pion_aio_backend(io), PION_AIO_KQUEUE);
+#endif
   IS(pion_aio_shutdown(io), 0);
   ALWAYS(test_system_opens(PION_AIO_KQUEUE));
 #ifdef FIBERS

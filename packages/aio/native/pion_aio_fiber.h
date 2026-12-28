@@ -1,5 +1,5 @@
 /* Tasks that are no threads: a stack of their own each, on the thread that opened the group or on one of those that the Io
- * has for its other cores (`seat`). A part of `pion_aio.c`, included once. EXPERIMENT, Linux and macOS on x86-64 and arm64,
+ * has for its other cores (`seat`). A part of `pion_aio.c`, included once. Linux and macOS on x86-64 and arm64,
  * Windows on x86-64 where MinGW's linker or a like one made the program.
  *
  * With one core a task never leaves its thread. So the thread's own state (Pion's owner of a count, `#thread_local`, what C

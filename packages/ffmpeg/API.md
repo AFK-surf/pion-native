@@ -2704,7 +2704,7 @@ loop {
 
 A call of the writer that finds `max_bytes` or more in it waits first, until less is there, and fails with `OUTLET_FULL` once nobody took anything for `timeout_ms`: whoever takes is gone or far too slow. So the most that ever waits is that and what one call makes. A program that must not wait, as with a live picture, asks `waiting` first and leaves pictures out. One thread can do both: after each call of the writer it takes all there is (`next(timeout_ms=Some(0L))`), and never waits for itself, whatever `max_bytes` is.
 
-Do not write in a task of `aio` with `Fibers`: a writer that waits stops every task of its thread, the one that takes among them. Copies share one native outlet.
+In a task of `aio` write in `io.blocking`: a writer waits in C, and in the task itself it would hold up the others of its thread, the one that takes among them. Copies share one native outlet.
 
 ### `PieceKind`
 

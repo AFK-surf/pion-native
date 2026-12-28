@@ -1,2 +1,0 @@
-| Where `PION_AIO_TASKS` had `Auto` take `Fibers`, on more than one core: when a thread without tasks started ten thousand tasks that were over at once, one time in 15 that took 40 to 230 ms, and in the middle 10 (four CPUs of a Xeon 8581C) | It takes some 9 ms, and the slowest of 2,400 took 34 | Nothing |
-| `Auto` 按 `PION_AIO_TASKS` 选了 `Fibers`，并且用多个核时：不跑任务的线程一次起 1 万个马上就完的任务，15 次里有一次要 40 到 230 毫秒，中间那次 10 毫秒（Xeon 8581C，4 个 CPU） | 9 毫秒左右，2400 次里最慢的一次 34 毫秒 | 不用改 |

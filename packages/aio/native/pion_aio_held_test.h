@@ -1809,7 +1809,9 @@ static void test_held_from_rest(int from, int by_name) {
 #ifdef __linux__
 /* ---- Linux io_uring takeover tests ---- */
 int64_t pion_aio_test_direct_aio(void);
-int32_t pion_aio_test_has_iowq(void);
+/* So many operations of the ring of this thread wait, by what the kernel lists, `of` so many that it was handed and has not told of; -1: that cannot be read.
+ * And so many by what comes from this descriptor. */
+int32_t pion_aio_test_ring_waits(uint32_t *of), pion_aio_test_waits_listed(int32_t fd);
 void pion_aio_test_no_ring_relief(int32_t yes);
 void pion_aio_test_rings_back(void);
 
@@ -2199,144 +2201,188 @@ static void ring_direct_body(int64_t io, void *arg) {
 }
 static void test_held_ring_direct_io(void) { run_on_hired_ring(1, ring_direct_body, NULL); }
 
-/* Two tasks receive from one connection while a third holds their thread. In a PID namespace `iou-wrk-<host_tid>` does
- * not match `gettid()`: `has_iowq()` must still detect `PF_IO_WORKER` and each message must arrive exactly once. */
-enum { IOWQ_ENOUGH = 600, IOWQ_AFTER = 3 };
-typedef struct {
-  int64_t io, c;
-  int raw;
-  _Atomic int n, who, compute;
-  _Atomic int got[IOWQ_ENOUGH + IOWQ_AFTER + 8];
-  int32_t buf[2][4];
-} iowq_round;
-static void iowq_recv(fjob *j) {
-  iowq_round *r = (iowq_round *)(uintptr_t)j->a;
-  int me = j->nth;
-  int32_t *x = r->buf[me];
-  for (;;) {
-    x[0] = -1;
-    int32_t n = pion_aio_recv(r->io, r->c, x, 4, 5000);
-    if (n <= 0) return;
-    if (n == 4 && x[0] >= 0 && x[0] < IOWQ_ENOUGH + IOWQ_AFTER) atomic_fetch_add(&r->got[x[0]], 1);
-    atomic_store(&r->who, me);
-    atomic_fetch_add(&r->n, 1);
-  }
-}
-static void iowq_spin(fjob *j) {
-  iowq_round *r = (iowq_round *)(uintptr_t)j->a;
-  while (!atomic_load(&r->compute)) IS(pion_aio_sleep(r->io, 1), 0);
-  works(100000);
-  IS(pion_aio_sleep(r->io, 1), 0);
-}
-static void *iowq_peer(void *p) {
-  iowq_round *r = p;
-  int on = 1, winner = -1, row = 0;
-  setsockopt(r->raw, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
-  usleep(10000);
-  int32_t i = 0;
-  for (; i < IOWQ_ENOUGH && row < 130; i++) {
-    CHECK(put(r->raw, (const char *)&i, 4) == 4);
-    for (int64_t to = now_us() + 2000000LL; atomic_load(&r->n) < i + 1;) {
-      CHECK(now_us() < to);
-      usleep(20);
+/* What the kernel says of a ring, as the library reads it: in pieces of `k` bytes, of which each `read` gives one, or for 0 from a file. */
+static int32_t waits_by(const char *text, int n, int k) {
+  int fd[2];
+  if (!k) {
+    CHECK((fd[0] = memfd_create("fdinfo", MFD_CLOEXEC)) >= 0);
+    IS(write(fd[0], text, (size_t)n), n);
+    IS(lseek(fd[0], 0, SEEK_SET), 0);
+  } else {
+    CHECK(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fd));
+    for (int at = 0, is; at < n; at += is) {
+      is = n - at < k ? n - at : k;
+      IS(write(fd[1], text + at, (size_t)is), is);
     }
-    int w = atomic_load(&r->who);
-    if (w == winner) row++;
-    else { winner = w; row = 1; }
-    usleep(50);
+    close(fd[1]);
   }
-  /* A run of wins need not mean the other receive woke empty each time. Give io-wq work of its own:
-   * Linux sends a batch's IORING_OP_FSYNC there, and a worker of any ring in the process counts. */
-  int64_t b = pion_aio_batch_open(r->io, 1, 1), f = pion_aio_open_file(r->io, g_path, (int32_t)strlen(g_path), 0, 1);
-  CHECK(b > 0 && f > 0);
-  sub(b, PION_AIO_SYNC, f, 0);
-  IS(one(b).res, 0);
-  CHECK(pion_aio_test_has_iowq());
-  atomic_store(&r->compute, 1);
-  usleep(60000);
-  for (int k = 0; k < IOWQ_AFTER; k++, i++) {
-    CHECK(put(r->raw, (const char *)&i, 4) == 4);
-    usleep(10000);
-  }
-  for (int64_t to = now_us() + 2000000LL; atomic_load(&r->n) < i;) {
-    CHECK(now_us() < to);
-    usleep(50);
-  }
-  for (int k = 0; k < i; k++) IS(atomic_load(&r->got[k]), 1);
-  shutdown(r->raw, SHUT_RDWR);
-  pion_aio_batch_close(b);
-  pion_aio_close(r->io, f);
-  return NULL;
+  int32_t waits = pion_aio_test_waits_listed(fd[0]);
+  close(fd[0]);
+  return waits;
 }
-static void ring_iowq_body(int64_t io, void *arg) {
-  int rounds = *(int *)arg;
-  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
-  for (int k = 0; k < rounds; k++) {
-    iowq_round *r = calloc(1, sizeof *r);
-    CHECK(r != NULL);
-    r->io = io;
-    r->c = pair(io, l, &r->raw);
-    pthread_t th;
-    CHECK(!pthread_create(&th, NULL, iowq_peer, r));
-    fjob j[3] = {
-      {.f = iowq_recv, .io = io, .a = (int64_t)(uintptr_t)r, .nth = 0},
-      {.f = iowq_recv, .io = io, .a = (int64_t)(uintptr_t)r, .nth = 1},
-      {.f = iowq_spin, .io = io, .a = (int64_t)(uintptr_t)r},
-    };
-    IS(pion_aio_group_enter(io), 0);
-    for (int i = 0; i < 3; i++) fgo(&j[i]);
-    pion_aio_group_exit();
-    CHECK(!pthread_join(th, NULL));
-    pion_aio_close(io, r->c);
-    hang_up(r->raw);
-    free(r);
+static void test_held_ring_listed(void) {
+  static const struct { int32_t waits; const char *text; } all[] = {
+      {0, ""},
+      {0, "UserBufs:\t0\nPollList:\nCqOverflowList:\n"},
+      {2, "UserBufs:\t0\nPollList:\n  op=22, task_works=0\n  op=6, task_works=1\nCqOverflowList:\n  op=22\n"},
+      {1, "  op=22, task_works=0\nPollList:\n  op=27, task_works=0\n  user_data=1, res=0\n  op=27\n"},
+      {0, "PollList: 1\n  op=22, task_works=0\nPoll\n  op=22\n\n  op=22\n"},
+      {1, "PollList:\n  op=22, task_works=0\n  op=22, task_wor"}, /* a line without its end is none */
+  };
+  for (int i = 0; i < (int)(sizeof all / sizeof *all); i++)
+    for (int k = 0, n = (int)strlen(all[i].text); k <= n; k++) IS(waits_by(all[i].text, n, k), all[i].waits);
+  static char more[9000]; /* than is read at once: each place of these lines comes to lie at the end of that */
+  for (int i = 0; i < 40; i++) {
+    int n = 4070 + i;
+    memset(more, 'x', (size_t)n);
+    n += sprintf(more + n, "\nPollList:\n");
+    for (int line = 0; line < 200; line++) n += sprintf(more + n, "  op=22, task_works=0\n");
+    IS(waits_by(more, n, 0), 200);
   }
+  /* If it cannot be read to its end nobody knows how many there are, whatever came before. */
+  int fd[2], n = (int)strlen(all[2].text), dir = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  CHECK(dir >= 0 && !pipe2(fd, O_CLOEXEC | O_NONBLOCK));
+  IS(write(fd[1], all[2].text, (size_t)n), n);
+  IS(pion_aio_test_waits_listed(fd[0]), -1);
+  IS(pion_aio_test_waits_listed(dir), -1);
+  for (int i = 0; i < 2; i++) close(fd[i]);
+  close(dir);
+}
+
+typedef struct {
+  int64_t c;
+  volatile char b; /* written by the kernel */
+  char all[4];
+  _Atomic int n;
+} ring_hears;
+static void ring_recv(fjob *j) {
+  ring_hears *h = (ring_hears *)(uintptr_t)j->a;
+  int64_t me = this_thread();
+  atomic_store(&j->got, me);
+  if (me != j->nth) return;
+  for (; pion_aio_recv(j->io, h->c, (char *)&h->b, 1, 3600000) == 1; atomic_fetch_add(&h->n, 1)) h->all[atomic_load(&h->n) & 3] = h->b;
+}
+/* Has so many receive at the thread of whoever calls, who has a group open and so goes to no other one by itself. The thread that opened the first group begins some of them,
+ * too, and nobody takes that one over: so each is started again until it is here. */
+static void receive_here(int64_t io, fjob *j, ring_hears *h, int n) {
+  for (int i = 0; i < n; i++) j[i] = (fjob){.f = ring_recv, .io = io, .a = (int64_t)(uintptr_t)&h[i], .got = -1, .nth = (int32_t)this_thread()};
+  for (int here = 0; here < n;) {
+    here = 0;
+    for (int i = 0; i < n; i++) {
+      int64_t at = atomic_load(&j[i].got);
+      here += at == j[i].nth;
+      if (!at || at == j[i].nth) continue;
+      if (at > 0) pion_aio_task_wait(j[i].id);
+      atomic_store(&j[i].got, 0);
+      fgo(&j[i]);
+    }
+    IS(pion_aio_sleep(io, 1), 0);
+  }
+}
+/* Until so many wait in the ring of this thread, beside what tells it of others, and the kernel lists each. */
+static void all_listed(int64_t io, int many) {
+  uint32_t of;
+  int32_t waits;
+  for (int i = 1; (waits = pion_aio_test_ring_waits(&of)) != (int32_t)of || waits != many + 1; i++) {
+    SAY_WHY(i == 1000, "of %u that the ring was handed the kernel lists %d, and there should be %d\n", of, waits, many + 1);
+    IS(pion_aio_sleep(io, 1), 0);
+  }
+}
+/* Three times somebody looks whether another thread can go on with what this one has, and nobody is called for it. */
+static void nobody_comes(void) {
+  int64_t called = pion_aio_test_took(4), left = pion_aio_test_took(3);
+  pion_aio_test_takes(2);
+  UNTIL(pion_aio_test_took(3) >= left + 3 || pion_aio_test_took(4) != called);
+  pion_aio_test_takes(0);
+  IS(pion_aio_test_took(4), called);
+}
+/* The kernel gives a receive that was woken 128 times for nothing to a thread of its own: here somebody takes each byte right before the ring is
+ * asked. What comes then lies with the task before the ring was told, so nobody may go on with it, or it receives over that. And that
+ * thread stays once it has nothing to do any more: then somebody has to go on again. All the while `others` wait in the same ring, so many that their list is
+ * longer than what is read of it at once. Nobody comes but where one is looked for, since the system may hold this thread up at any moment. */
+static void ring_iowq_body(int64_t io, void *arg) {
+  int others = *(int *)arg, raw[2];
+  char b;
+  uint32_t of;
+  struct rlimit had;
+  pion_aio_test_takes(0);
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), c[2];
+  for (int i = 0; i < 2; i++) c[i] = pair(io, l, &raw[i]);
+  ring_hears *h = calloc((size_t)others + 1, sizeof *h);
+  fjob *j = calloc((size_t)others + 1, sizeof *j);
+  CHECK(h && j);
+  for (int i = 0; i <= others; i++) h[i].c = c[i > 0];
+  IS(pion_aio_group_enter(io), 0);
+  receive_here(io, j, h, others + 1);
+  all_listed(io, others + 1);
+  /* Whoever cannot read the list knows nothing of them. */
+  CHECK(!getrlimit(RLIMIT_NOFILE, &had) && !setrlimit(RLIMIT_NOFILE, &(struct rlimit){0, had.rlim_max}));
+  nobody_comes();
+  CHECK(!setrlimit(RLIMIT_NOFILE, &had));
+  for (int n = 1, gone = 0; gone < 2; n++) { /* twice, with a look at the ring in between: else it may just have been told of something */
+    SAY_WHY(n == 1000, "it was woken for nothing %d times and still waits in the ring\n", n);
+    if (!gone) {
+      put_there(&raw[0], &c[0], 1, "x", 1);
+      IS(recv(pion_aio_test_fd(c[0]), &b, 1, MSG_DONTWAIT), 1);
+    }
+    IS(pion_aio_sleep(io, 1), 0);
+    int32_t waits = pion_aio_test_ring_waits(&of);
+    gone = waits >= 0 && (uint32_t)waits + 1 == of ? gone + 1 : 0;
+  }
+  IS(put(raw[0], "a", 1), 1);
+  UNTIL(h->b == 'a');
+  IS(atomic_load(&h->n), 0);
+  nobody_comes();
+  IS(put(raw[0], "b", 1), 1);
+  while (atomic_load(&h->n) < 2) IS(pion_aio_sleep(io, 1), 0);
+  all_listed(io, others + 1);
+  pion_aio_test_takes(1);
+  until_alone();
+  IS(put(raw[0], "c", 1), 1);
+  UNTIL(atomic_load(&h->n) == 3); /* while this one still keeps its thread */
+  IS(memcmp(h->all, "abc", 3), 0);
+  for (int i = 0; i < 2; i++) hang_up(raw[i]);
+  pion_aio_group_exit();
+  for (int i = 0; i < 2; i++) pion_aio_close(io, c[i]);
+  pion_aio_close(io, l);
+  free(h);
+  free(j);
+}
+static void test_held_ring_iowq(int others) { run_on_hired_ring(1, ring_iowq_body, &others); }
+
+/* A task may be held up in the middle of `fflush(NULL)`. It has the lock of the list of all streams then, which `fopen` wants, too, and here it waits for a task of
+ * the same thread: so whoever looks at its ring has to do without. */
+typedef struct { ring_hears h; int raw; } flushes;
+static ssize_t flushed_late(void *of, const char *p, size_t n) {
+  flushes *w = of;
+  (void)p;
+  int64_t took = pion_aio_test_took(0);
+  pion_aio_test_takes(1);
+  IS(put(w->raw, "a", 1), 1);
+  UNTIL(atomic_load(&w->h.n) == 1);
+  CHECK(pion_aio_test_took(0) > took);
+  return (ssize_t)n;
+}
+static void ring_fflush_body(int64_t io, void *arg) {
+  (void)arg;
+  fjob j;
+  flushes w = {0};
+  pion_aio_test_takes(0);
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  w.h.c = pair(io, l, &w.raw);
+  FILE *f = fopencookie(&w, "w", (cookie_io_functions_t){.write = flushed_late});
+  CHECK(f && fputc('x', f) == 'x');
+  IS(pion_aio_group_enter(io), 0);
+  receive_here(io, &j, &w.h, 1);
+  all_listed(io, 1);
+  IS(fflush(NULL), 0);
+  hang_up(w.raw);
+  pion_aio_group_exit();
+  IS(fclose(f), 0);
+  pion_aio_close(io, w.h.c);
   pion_aio_close(io, l);
 }
-static void test_held_ring_iowq_run(int rounds) { run_on_hired_ring(1, ring_iowq_body, &rounds); }
-#if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
-static int write_text(const char *path, const char *s) {
-  int fd = open(path, O_WRONLY);
-  if (fd < 0) return -1;
-  ssize_t n = write(fd, s, strlen(s));
-  close(fd);
-  return n == (ssize_t)strlen(s) ? 0 : -1;
-}
-#endif
-static void test_held_ring_iowq(void) {
-#if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
-  /* Run inside a fresh PID namespace with its own /proc (where gettid() != host tid) when userns is allowed. */
-  pid_t p = fork();
-  CHECK(p >= 0);
-  if (p == 0) {
-    uid_t u = getuid();
-    gid_t g = getgid();
-    if (unshare(CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNS) != 0) _exit(77);
-    char umap[64], gmap[64];
-    snprintf(umap, sizeof umap, "0 %u 1\n", (unsigned)u);
-    snprintf(gmap, sizeof gmap, "0 %u 1\n", (unsigned)g);
-    if (write_text("/proc/self/setgroups", "deny") != 0 ||
-        write_text("/proc/self/uid_map", umap) != 0 ||
-        write_text("/proc/self/gid_map", gmap) != 0) _exit(77);
-    pid_t gc = fork();
-    if (gc < 0) _exit(77);
-    if (gc == 0) {
-      if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0 && errno != EINVAL) _exit(77);
-      if (mount("proc", "/proc", "proc", 0, NULL) != 0) _exit(77);
-      test_held_ring_iowq_run(4);
-      _exit(0);
-    }
-    int st = 0;
-    while (waitpid(gc, &st, 0) < 0 && errno == EINTR) {}
-    _exit(WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st));
-  }
-  int st = 0;
-  while (waitpid(p, &st, 0) < 0 && errno == EINTR) {}
-  if (WIFEXITED(st) && WEXITSTATUS(st) == 0) return;
-  if (!(WIFEXITED(st) && WEXITSTATUS(st) == 77)) CHECK(0);
-#endif
-  test_held_ring_iowq_run(TIMES(4, 2));
-}
+static void test_held_ring_fflush(void) { run_on_hired_ring(1, ring_fflush_body, NULL); }
 
 static void test_held_ring(void) {
   pion_aio_test_rings_back();
@@ -2357,7 +2403,10 @@ static void test_held_ring(void) {
   RUN(test_held_asked(HEARS, 1));
   RUN(test_held_asked(STANDS_IN_LINE, 1));
   for (int from = FROM_THE_START; from <= ONCE_OFF; from++) RUN(test_held_from_rest(from, 1));
-  RUN(test_held_ring_iowq()); /* last: spawns an in-process iou-wrk under sanitizers */
+  RUN(test_held_ring_listed());
+  RUN(test_held_ring_iowq(0));
+  RUN(test_held_ring_iowq(TIMES(300, 20)));
+  RUN(test_held_ring_fflush());
 }
 #endif
 

@@ -171,7 +171,12 @@ static AWAY void lock_left(const void *m) {
   for (; i < t_nhas; i++) t_has[i - 1] = t_has[i];
   t_nhas--;
 }
-void pion_aio_test_lock_unlisted(void), pion_aio_test_lock_backwards(void);
+static void lock_none(void) {
+  if (!t_nhas) return;
+  fprintf(stderr, "aio: something is said by a thread that has `%s`, and whoever writes to stderr just then may wait for that one\n", t_has[t_nhas - 1].name);
+  abort();
+}
+void pion_aio_test_lock_unlisted(void), pion_aio_test_lock_backwards(void), pion_aio_test_lock_says(void);
 void pion_aio_test_lock_unlisted(void) {
   static mu forgotten = MU_INIT;
   mu_lock(&forgotten);
@@ -180,6 +185,10 @@ void pion_aio_test_lock_unlisted(void) {
 void pion_aio_test_lock_backwards(void) {
   mu_lock(&g_lines[0]);
   mu_lock(&g_table_lock);
+}
+void pion_aio_test_lock_says(void) {
+  mu_lock(&g_table_lock);
+  say("aio: a line\n");
 }
 /* Another thread has a lock while this program forks: it takes all of a kind, says so, and lets go once whoever forks wants the
  * first of them, or has forked without. 0: there are none of that kind here; with `has` NULL that is all it tells. The kinds stand

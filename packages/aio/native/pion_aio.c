@@ -81,9 +81,14 @@ extern _Thread_local FILE *pion_aio_test_log;
 #else
 #define SAY_TO stderr
 #endif
+#if defined(PION_AIO_TESTING) && !defined(_WIN32)
+static void lock_none(void);
+#else
+#define lock_none() ((void)0)
+#endif
 /* A line of it. Where nobody reads stderr any more, writing there brings a `SIGPIPE`, which would end the program over a hint. So
  * this one is taken back, and no other. */
-static void say(const char *line) {
+static void say_line(const char *line) {
 #ifdef _WIN32
   fputs(line, SAY_TO);
 #elif defined(__APPLE__) /* there any thread may get it, whatever this one keeps out */
@@ -103,13 +108,19 @@ static void say(const char *line) {
   pthread_sigmask(SIG_SETMASK, &had, NULL);
 #endif
 }
+/* It waits for whoever writes there just then, which may be a task that holds up all others of its thread. So never with a lock that whoever takes over
+ * needs, or both wait for ever: in a test nobody may have one that threads share. */
+static void say(const char *line) {
+  lock_none();
+  say_line(line);
+}
 #ifdef PION_AIO_TESTING
 void pion_aio_test_say(const char *line) { say(line); }
 #endif
 #ifdef FIBERS
 /* Where it cannot go on. Also with nobody to read that line the program ends as `abort` has it end. */
 static _Noreturn void say_last(const char *line) {
-  say(line);
+  say_line(line);
   abort();
 }
 #endif

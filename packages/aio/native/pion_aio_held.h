@@ -23,7 +23,8 @@
 #ifdef HELD
 #ifdef PION_AIO_TESTING
 static _Atomic int32_t g_takes = 1; /* 0: nobody takes over; -1: nor could anybody; 2: at any moment, see `pion_aio.h` */
-static _Atomic int64_t g_took[3];   /* so many times somebody took over; one that was held went back; one gave the others away */
+static _Atomic int64_t g_took[5];   /* so many times somebody took over; one that was held went back; one gave the others away; nobody
+                                     * was called, since not all waited that a ring was handed; somebody was called */
 void pion_aio_test_takes(int32_t yes) {
   pthread_mutex_lock(&g_watch_lock);
   atomic_store(&g_takes, yes);
@@ -98,6 +99,7 @@ static const char *takeover_lacks(void) {
 }
 static atomic_flag g_relief_said = ATOMIC_FLAG_INIT;
 static void say_no_relief(void) {
+  lock_none(); /* each time, though only the first one says it */
   if (!atomic_flag_test_and_set(&g_relief_said))
     say("aio: one task holds up all others of its thread, and the system has no thread for them. They wait until it is through, or there is one.\n");
 }
@@ -112,35 +114,55 @@ static void helm_begin(int strict) {
   t_helm.may = 1;
 }
 #ifdef __linux__
-/* Whether the kernel has a worker thread for some ring of this program (after 128 polls that found nothing, or without memory): it may be in
- * the middle of a receive, into the buffer of a task that waits. Any one counts. Its name does not tell whose it is: in a container that is
- * the thread's number outside. Nor does it have that name from the start, but it has the flag. If /proc cannot be read, wait. */
-#define IS_IO_WORKER 0x10 /* PF_IO_WORKER */
-static int has_iowq(void) {
-  DIR *d = opendir("/proc/self/task");
-  if (!d) return 1;
-  int found = 0;
-  struct dirent *de;
-  while (!found && (de = readdir(d))) {
-    if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
-    char path[300], stat[256];
-    snprintf(path, sizeof path, "/proc/self/task/%.64s/stat", de->d_name);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) { found = errno != ENOENT && errno != ESRCH; continue; }
-    ssize_t n = read(fd, stat, sizeof stat - 1);
-    close(fd);
-    if (n <= 0) continue; /* it just ended */
-    stat[n] = 0;
-    const char *at = strrchr(stat, ')'); /* behind the name: state ppid pgrp session tty_nr tpgid flags */
-    unsigned long flags;
-    found = !at || sscanf(at + 1, " %*c %*d %*d %*d %*d %*d %lu", &flags) != 1 || (flags & IS_IO_WORKER);
-  }
-  closedir(d);
-  return found;
+/* So many operations wait by what the `fdinfo` of a ring says, from `fd` to its end; -1: not all of that could be read. It comes in parts, and a
+ * line that begins in one may go on in the next. Never by stdio: this happens with `g_watch_lock`, and `fopen` waits for the lock of the list of all
+ * streams, which a held task has that is in the middle of `fflush(NULL)`. */
+static int32_t waits_listed(int fd) {
+  char part[4096], line[9]; /* how that line begins, as much as is asked for */
+  size_t at = 0;
+  int32_t n = 0;
+  ssize_t got;
+  for (int in = 0; (got = read(fd, part, sizeof part)) > 0;)
+    for (ssize_t i = 0; i < got; i++) {
+      if (part[i] != '\n') {
+        if (at < sizeof line) line[at] = part[i];
+        at++;
+        continue;
+      }
+      if (at > 5 && !memcmp(line, "  op=", 5)) n += in;
+      else in = at == 9 && !memcmp(line, "PollList:", 9);
+      at = 0;
+    }
+  return got ? -1 : n;
+}
+static int32_t ring_waits(const ring *r) {
+  char path[48];
+  snprintf(path, sizeof path, "/proc/thread-self/fdinfo/%d", r->fd);
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return -1;
+  int32_t n = waits_listed(fd);
+  close(fd);
+  return n;
+}
+static uint32_t ring_has(const ring *r) { return r->sent - atomic_load_explicit((_Atomic unsigned *)r->cq_tail, memory_order_acquire); }
+/* Whether all that `r` was handed and has not told of waits for its socket. If not, some of it may be with a thread of the kernel: a receive goes
+ * there once it was woken 128 times for nothing, or when there is no memory to wait with. That thread may be in the middle of it, or
+ * through and the ring was not told yet: then the message lies with a task that would receive over it. The kernel lists what waits in the ring's
+ * own `fdinfo`, and none of it goes on but by the thread that has the ring, which is outside. What found something at once is not listed either
+ * until that thread asks the ring, nor is any of it before Linux 6.1.7. So nobody takes over then, nor when the list cannot be read. Whether
+ * the program has such a thread at all tells less: a walk through /proc/self/task may leave one out just as another thread ends,
+ * and one that was there once stays, with nothing to do. */
+static int ring_all_wait(const ring *r) {
+  int32_t n = ring_waits(r);
+  return n >= 0 && (uint32_t)n == ring_has(r);
 }
 #ifdef PION_AIO_TESTING
-int32_t pion_aio_test_has_iowq(void);
-int32_t pion_aio_test_has_iowq(void) { return has_iowq(); }
+int32_t pion_aio_test_ring_waits(uint32_t *of), pion_aio_test_waits_listed(int32_t fd);
+int32_t pion_aio_test_ring_waits(uint32_t *of) {
+  *of = ring_has(&t_sched->r);
+  return ring_waits(&t_sched->r);
+}
+int32_t pion_aio_test_waits_listed(int32_t fd) { return waits_listed(fd); }
 #endif
 /* Thread A came back after losing its ring: cancel all in-flight operations, drain CQEs, and keep the clean ring for reuse. */
 static void old_ring_clean(helm *h) {
@@ -186,7 +208,7 @@ static int helm_seen(sched *s, int same) {
 #ifdef __linux__
   if (RING_TIED(s)) {
     if (!s->r.shown || (atomic_load_explicit((_Atomic unsigned *)s->r.shown, memory_order_relaxed) & IORING_SQ_CQ_OVERFLOW)) return 0;
-    if (s->ring_ops > 0 && has_iowq()) return 0;
+    if (s->ring_ops > 0 && !ring_all_wait(&s->r)) { TOOK(3); return 0; }
   }
 #endif
   s->wants = NOT_CALLED;
@@ -215,18 +237,18 @@ static void helms_call(void) {
     if (s->wants != NOT_CALLED) { s = s->next; continue; }
     int64_t call = s->wants = ++g_helm_calls;
     int needs_ring = RING_TIED(s);
+    TOOK(4);
     g_helm_called = now_ns();
     hands_call();
     pthread_mutex_unlock(&g_watch_lock);
     gap(19);
     int bad = hand_take_ex(&g_relief, s, call, needs_ring);
-    if (bad) gap(18);
+    if (bad) { gap(18); say_no_relief(); }
     pthread_mutex_lock(&g_watch_lock);
     if (bad) { /* a later look tries again */
       for (sched *t = g_watched; t; t = t->next)
         if (t->wants == NOT_CALLED || t->wants == call) t->wants = 0;
       g_held_wait = HELD_MOST;
-      say_no_relief();
       return;
     }
     s = g_watched; /* that one may be gone by now */

@@ -438,7 +438,7 @@ change or go. What to know before you try it:
   thread between two calls, as OpenGL does, puts both, with the wait in between, into `aio::on_one_thread`.
 - **Whoever does not wait holds up the others on its thread**: a long computation (`io.check()` in it lets them go on), and a C library
   that sleeps, SQLite for instance. Put that into `io.blocking`, which gives it a thread meanwhile. When one task has kept its thread for 5 seconds, a line on stderr says so.
-  [Another thread goes on with them](#a-task-that-keeps-its-thread) after some 40 ms: on Linux (with epoll, or io_uring on Linux 6.1 and later) and on macOS since 0.14.1, and on Windows since 0.14.2.
+  [Another thread goes on with them](#a-task-that-keeps-its-thread) after some 40 ms: on Linux (with epoll, or io_uring on Linux 6.1.7 and later) and on macOS since 0.14.1, and on Windows since 0.14.2.
   With more than one core this also holds up a task that waited there and is woken by an ordinary thread, or by a task on a thread that opened another group:
   it goes on only where it waited.
 - **Each task has its own `#thread_local` values**, even with `cores=1`, just as with `Threads`. A task keeps them when it
@@ -518,9 +518,9 @@ change or go. What to know before you try it:
 
 Threads get their turns from the system, whatever one of them does. A task has to give up its thread by itself, and one that
 computes for long, or sleeps in a C library, does not. Another thread then goes on with the others: on Linux (with epoll, or
-io_uring on Linux 6.1 and later) and on macOS since 0.14.1, and on Windows since 0.14.2. With io_uring before Linux 6.1 not yet:
+io_uring on Linux 6.1.7 and later) and on macOS since 0.14.1, and on Windows since 0.14.2. With io_uring on an older Linux not yet:
 
-| One task keeps its thread | Linux (epoll, or io_uring on 6.1+), macOS and Windows | io_uring before Linux 6.1 |
+| One task keeps its thread | Linux (epoll, or io_uring on 6.1.7+), macOS and Windows | io_uring before Linux 6.1.7 |
 | --- | --- | --- |
 | The others there | wait for some 40 ms at most | wait until it waits itself |
 | It goes round until another task there has done something | It comes to its end, as with `Threads` | It goes round for ever |
@@ -545,10 +545,12 @@ io_uring on Linux 6.1 and later) and on macOS since 0.14.1, and on Windows since
   an open `Batch` or `aio::on_one_thread`, since that one cannot leave.
 - With io_uring, the held thread keeps its old ring until it comes back to the library or ends. A TCP connection closed meanwhile
   that had an operation in that ring still shuts down at once so its peer sees EOF, while a closed UDP socket's port stays in use
-  until that thread comes back. Taking over a thread with 10,000 waiting connections costs some 20 to 25 ms of processor time with
+  until that thread comes back. Taking over a thread with 10,000 waiting connections costs some 25 to 30 ms of processor time with
   io_uring (against about 1 ms with epoll), since each waiting operation is re-submitted on the new ring and canceled on the old one.
-  Once the kernel has started an `iou-wrk` worker thread for the process (for example after 128 empty poll wakes or out of memory),
-  takeover pauses until that worker exits (typically up to 5 seconds).
+  The kernel has a receive or send done by a thread of its own (`iou-wrk`) once it was woken 128 times for nothing, or when there is
+  no memory to wait with. While one of the held thread's is there nobody takes over, and the others wait until that thread comes
+  back (after 0.14.2). To see that, the other thread reads in `/proc` what still waits in that ring. When it cannot, since `/proc` is
+  not there or the program has no descriptor left, nobody takes over either.
 - Meanwhile such a task has a thread for itself, as with `Threads`. If the system has none left the others go on waiting, and a line on
   stderr says so. For those who wait 40 ms are a long time all the same: what may take that long still belongs into `io.blocking`.
 
@@ -944,8 +946,8 @@ takes `Fibers` via `PION_AIO_TASKS`. `info()` tells: then the reason is `epoll, 
 or `epoll, since io_uring cannot hand its ring over`. Tasks do the same with both, except:
 
 - With epoll, while other tasks keep a thread busy, what comes from the network is seen up to 10 µs later.
-- Before Linux 6.1, a task that keeps its thread holds up the others there until it waits when io_uring is used directly,
-  whereas with epoll (and with io_uring from Linux 6.1 on) another thread takes over after some 40 ms ([above](#a-task-that-keeps-its-thread)).
+- Before Linux 6.1.7, a task that keeps its thread holds up the others there until it waits when io_uring is used directly,
+  whereas with epoll (and with io_uring from Linux 6.1.7 on) another thread takes over after some 40 ms ([above](#a-task-that-keeps-its-thread)).
 
 `io.take` and `io.put` hear of a cancel at once where the `Channel` is this library's own. Where it is Pion's they hear of it up to
 50 ms late, and a `put` that waits for room looks once a millisecond. That is so on iOS, on Linux with another processor than x86-64

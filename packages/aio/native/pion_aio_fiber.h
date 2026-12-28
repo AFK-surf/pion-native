@@ -1860,6 +1860,15 @@ static void keepers_call(void) {
     s = g_watched; /* that one may be gone by now */
   }
 }
+static void say_stall(int32_t others) {
+  char line[240];
+  snprintf(line, sizeof line, "aio: for %d s one task has held up its thread, with %d more on it. It sleeps in something that is not of "
+           "this library, or computes without `io.check()`. Put that into `io.blocking`.\n", FIBER_STALL, others);
+  say(line);
+#ifdef PION_AIO_TESTING
+  atomic_fetch_add(&g_stalls, 1);
+#endif
+}
 static void *stall_watch(void *v) {
   (void)v;
   WATCHES();
@@ -1888,24 +1897,21 @@ static void *stall_watch(void *v) {
 #endif
     }
     LOOKS_NOW();
+    int32_t others[8], stalls = 0; /* what is to be said */
     for (sched *s = g_watched; s; s = s->next) {
       int64_t beat = SWITCHES(s);
       int32_t busy = atomic_load_explicit(&s->busy, memory_order_relaxed);
       s->still = busy && !atomic_load_explicit(&s->asleep, memory_order_relaxed) && beat == s->seen ? s->still + 1 : 0;
       s->seen = beat;
       if (s->still != FIBER_STALL) continue;
-      char line[240];
-      snprintf(line, sizeof line, "aio: for %d s one task has held up its thread, with %d more on it. It sleeps in something that is not of "
-               "this library, or computes without `io.check()`. Put that into `io.blocking`.\n", FIBER_STALL, busy - 1);
-      say(line);
-#ifdef PION_AIO_TESTING
-      atomic_fetch_add(&g_stalls, 1);
-#endif
+      if (stalls < 8) others[stalls++] = busy - 1;
+      else s->still--; /* the next time */
     }
     stack *rest = stacks_unused();
     rings_look();
     more = g_watching = g_watched || g_stacks.n || rings_left();
     pthread_mutex_unlock(&g_watch_lock);
+    for (int32_t i = 0; i < stalls; i++) say_stall(others[i]);
 #ifdef _WIN32
     if (rest) runs_first(GetCurrentThread(), 0); /* they may be many, and that is not urgent */
 #endif

@@ -222,7 +222,7 @@ def run(setup, off=(), show=False):
 
 if __name__ == '__main__':
     import multiprocessing as mp, resource
-    resource.setrlimit(resource.RLIMIT_AS, (3 << 30,) * 2)
+    if sys.platform == 'linux': resource.setrlimit(resource.RLIMIT_AS, (3 << 30,) * 2) # a Mac refuses it
     a = sys.argv[1:]
     if a: sys.exit(bool(run(a[0], tuple(a[1:2]), True)))
     jobs = [('three', ()), ('more', ()), ('two', ())] + [('two', (r,)) for r in RULES]

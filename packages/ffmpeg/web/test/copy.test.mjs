@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import { launch } from './chrome.mjs';
+import { engineInNode, Film } from './node.mjs';
 import { serve } from '../serve.mjs';
 import { h264SpsInfo } from '../src/codecs.js';
 
@@ -1268,28 +1269,95 @@ test('joined H.264 files via engine.join smart-cut non-keyframe boundaries and f
   assert.equal(d2Err.toString(), '');
 });
 
+async function grey(path) {
+  const { stdout } = await ffmpeg('-i', path, '-fps_mode', 'passthrough', '-pix_fmt', 'gray', '-f', 'rawvideo', '-');
+  return (i) => stdout.subarray(i * 64 * 64, (i + 1) * 64 * 64);
+}
+
 async function twoEdits(name, { gop, bf, first, length, second, sound = false }) {
   // Make a video track with one edit, in milliseconds, with its index after the pictures.
   await makeNumberedH264(at('all.mp4'), { fileId: 1, frames: 200, fps: 25, gop, bf, width: 320, height: 192 });
   const audio = sound ? ['-f', 'lavfi', '-i', 'sine=f=440:r=48000:d=4', '-c:a', 'aac'] : ['-an'];
   await ffmpeg('-i', at('all.mp4'), ...audio, '-c:v', 'copy', '-video_track_timescale', '1000', '-movie_timescale', '1000', at(name));
+  await setEdits(name, [[length, first], [4000 - length, second]]);
+}
+
+async function setEdits(name, edits) {
   const bytes = await readFile(at(name));
   const box = (type) => bytes.indexOf(type, bytes.lastIndexOf('moov')) - 4;
   const list = box('elst');
   assert.equal(bytes.readUInt32BE(list), 28);
   const shift = bytes.readUInt32BE(list + 20);
 
-  for (const type of ['moov', 'trak', 'edts', 'elst']) bytes.writeUInt32BE(bytes.readUInt32BE(box(type)) + 12, box(type));
-  bytes.writeUInt32BE(4000, box('mvhd') + 24);
-  bytes.writeUInt32BE(4000, box('tkhd') + 28);
-  bytes.writeUInt32BE(2, list + 12);
-  bytes.writeUInt32BE(length, list + 16);
-  bytes.writeInt32BE(first === null ? -1 : first + shift, list + 20);
-  const next = Buffer.from(bytes.subarray(list + 16, list + 28));
-  next.writeUInt32BE(4000 - length, 0);
-  next.writeUInt32BE(second + shift, 4);
-  await writeFile(at(name), Buffer.concat([bytes.subarray(0, list + 28), next, bytes.subarray(list + 28)]));
+  const duration = edits.reduce((sum, [length]) => sum + length, 0);
+  const entries = edits.map(([length, start]) => {
+    const entry = Buffer.from(bytes.subarray(list + 16, list + 28));
+    entry.writeUInt32BE(length, 0);
+    entry.writeInt32BE(start === null ? -1 : start + shift, 4);
+    return entry;
+  });
+  for (const type of ['moov', 'trak', 'edts', 'elst']) {
+    const pos = box(type);
+    bytes.writeUInt32BE(bytes.readUInt32BE(pos) + 12 * (edits.length - 1), pos);
+  }
+  bytes.writeUInt32BE(duration, box('mvhd') + 24);
+  bytes.writeUInt32BE(duration, box('tkhd') + 28);
+  bytes.writeUInt32BE(edits.length, list + 12);
+  await writeFile(at(name), Buffer.concat([bytes.subarray(0, list + 16), ...entries, bytes.subarray(list + 28)]));
 }
+
+async function videoTimes(name) {
+  const ff = await engineInNode();
+  const reader = ff.openReader(new Film(new Uint8Array(await readFile(at(name)))), { audio: false });
+  try {
+    const times = [];
+    for (let picture; (picture = reader.readVideo());) times.push(picture.ptsUs);
+    return times;
+  } finally {
+    reader.close();
+  }
+}
+
+test('an open HEVC group can precede its references in the file', async () => {
+  // Both groups belong to the same edit. Put the chunk before the
+  // second key picture at the end of the file, leaving the times alone.
+  const path = at('open265.mp4');
+  const bytes = await readFile(path);
+  const { stdout } = await run('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=pos,flags', '-of', 'json', path]);
+  const key = JSON.parse(stdout).packets.filter((p) => p.flags.includes('K'))[1];
+  const stco = bytes.indexOf('stco');
+  const chunks = Array.from({ length: bytes.readUInt32BE(stco + 8) }, (_, i) => bytes.readUInt32BE(stco + 12 + 4 * i));
+  const i = chunks.indexOf(Number(key.pos)) - 1;
+  assert.ok(i >= 0);
+  const data = bytes.subarray(chunks[i], chunks[i + 1]);
+  const header = Buffer.from('0000mdat');
+  header.writeUInt32BE(data.length + 8);
+  bytes.writeUInt32BE(bytes.length + 8, stco + 12 + 4 * i);
+  const name = 'out-of-order.mp4';
+  await writeFile(at(name), Buffer.concat([bytes, header, data]));
+  assert.deepEqual(await videoTimes(name), Array.from({ length: 48 }, (_, i) => i * 40_000));
+});
+
+test('an open HEVC group after an empty edit keeps its first pictures', async () => {
+  // Play 0..3 and then 60..74 of a repeated sample. The gap makes both DTS
+  // and file position advance from the last hidden key to the new group.
+  const name = 'forward-hevc.mp4';
+  await ffmpeg('-stream_loop', '1', '-i', at('open265-silent.mp4'), '-c', 'copy',
+    '-video_track_timescale', '1000', '-movie_timescale', '1000', at(name));
+  await setEdits(name, [[160, 0], [1000, null], [600, 2400]]);
+  const out = await exported(name, {}, {}, { decode: 'ffmpeg' });
+  const frame = await grey(out.path);
+  const original = await grey(at('open265-silent.mp4'));
+  // The demuxer places picture 60 at 1.28 s. The next four pictures
+  // must advance past 60 before the next key picture.
+  for (let i = 1; i <= 4; i++) {
+    const got = frame(32 + i);
+    const distance = (ref) => got.reduce((sum, v, j) => sum + Math.abs(v - ref[j]), 0);
+    assert.ok(distance(original(12 + i)) < distance(original(12)), 'picture ' + (60 + i));
+  }
+
+  assert.deepEqual(await videoTimes(name), [0, 40_000, 80_000, 120_000, ...Array.from({ length: 15 }, (_, i) => 1_280_000 + i * 40_000)]);
+});
 
 test('a cut across two edits of one MP4 keeps only visible pictures and can go back', async () => {
   // Play pictures 27..79 and 129..175. Before 129 the decoder sees the hidden tail
@@ -1417,10 +1485,6 @@ test('an AV1 fragment can hide pictures after the first index has been read', as
 
 test('just before the first copied key picture, the shorter piece of a cut picture stays out', async () => {
   const name = 'closed264-silent.mp4';
-  const grey = async (path) => {
-    const { stdout } = await ffmpeg('-i', path, '-fps_mode', 'passthrough', '-pix_fmt', 'gray', '-f', 'rawvideo', '-');
-    return (i) => stdout.subarray(i * 64 * 64, (i + 1) * 64 * 64);
-  };
   const original = await grey(at(name));
   // Picture 11 lasts from 440 to 480 ms. Move its start to 455 ms without touching the key picture.
   // At 466 ms there are still 14 ms before the key, but that is now more than half of picture 11.

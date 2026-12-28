@@ -396,7 +396,9 @@ export async function planPatch(ff, given, baseRefusal = null) {
       encVideoBytes += estimate.bytes;
       extraBytes += estimate.reserveBytes - estimate.bytes;
     }
-    const bytes = largestSize({ pictures: copied.bytes + encVideoBytes, sound: copySound, soundBytes, lengthUs: totalOutUs });
+    const bytes = largestSize({
+      pictures: copied.bytes + encVideoBytes, sound: copySound, soundBytes, lengthUs: totalOutUs, inputs: used, edit, sounds,
+    });
 
     const srcCs = colorSpaceOf(s0);
     return {

@@ -370,6 +370,19 @@ test('a film that breaks off is not taken for a whole one because a subtitle goe
   assert.deepEqual(copied, { whole: true, said: 'incomplete', unsaid: false, empty: false });
 });
 
+test('the space for a short copy includes whole AAC packets at the input rate', async () => {
+  const name = 'low-rate.mp4';
+  await ffmpeg('-i', at('closed264-silent.mp4'), '-f', 'lavfi', '-i', 'anoisesrc=r=16000:d=1.92:seed=37:amplitude=0.8',
+    '-c:v', 'copy', '-c:a', 'aac', '-ac', '2', '-b:a', '64k', at(name));
+  const out = await exported(name, edit([[0, 20_000]], { volume: 0.8 }), {}, NO_NEW_ONES);
+  assert.ok(out.copied);
+  assert.equal(out.sound, 'encode');
+  assert.equal(out.soundBy, 'ffmpeg');
+  assert.equal((await streams(out.path)).audio.sample_rate, '16000');
+  const silent = await plan('closed264-silent.mp4', edit([[0, 20_000]]), {}, NO_NEW_ONES);
+  assert.ok(out.plan.copy.reserveBytes >= silent.reserveBytes + 2 * 1280);
+});
+
 test('a cut within the first AAC frame keeps its sound when the pictures are copied', async () => {
   // At 8 kHz the first 300 ms fit within the packets held back to make a join.
   // The first microsecond still rounds to sample 0. After 63 µs one sample is gone.

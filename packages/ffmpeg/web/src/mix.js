@@ -292,13 +292,19 @@ export class Mix {
   }
 }
 
+/** Which extra sounds to mix. An empty list mixes just the film, null needs no mixer. */
+export function soundsToMix(sounds, edit, hasSound, fromUs = 0) {
+  const others = heard(sounds, edit, fromUs);
+  return others.length > 0 || (hasSound && (isRaised(edit) || edit.denoise)) ? others : null;
+}
+
 /**
  * The mix that the sound of `edit` has to go through from `fromUs` on, or null: with nothing laid under it, no denoise,
  * and no volume above 1 it cannot get too loud, and FFmpeg does it alone. `hasSound`: whether the video has some of its own.
  */
 export function mixFor(ff, sounds, edit, hasSound, fromUs = 0) {
-  const others = heard(sounds, edit, fromUs);
-  return others.length > 0 || (hasSound && (isRaised(edit) || edit.denoise)) ? new Mix(ff, others, edit, fromUs) : null;
+  const others = soundsToMix(sounds, edit, hasSound, fromUs);
+  return others === null ? null : new Mix(ff, others, edit, fromUs);
 }
 
 /**

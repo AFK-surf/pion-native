@@ -4785,6 +4785,15 @@ test('copied pictures come to what the index of their file says, or else to all 
   assert.deepEqual(['none', 'copy', 'encode'].map((sound) => largestSize({ pictures: 5000, sound, soundBytes: 300, lengthUs: 2 * S })), [6536, 6836, 6536 + 42_000]);
   // 40 ms of 48 kHz AAC can take four packets with the encoder delay.
   assert.ok(largestSize({ pictures: 5000, sound: 'encode', lengthUs: 40_000 }) >= 6536 + 4 * 1024 * 160_000 / (48_000 * 8));
+  const short = { pictures: 5000, sound: 'encode', lengthUs: 20_000, edit: { parts: [{ volume: 1 }] }, sounds: [] };
+  const input = (sampleRate, channels) => [{ info: { audio: 0, streams: [{ sampleRate, channels }] } }];
+  const stereo = input(16_000, 2);
+  // One packet of sound and one of delay, at most 768 bytes per channel in each.
+  assert.equal(largestSize({ ...short, inputs: stereo }), 6536 + 2 * 1280);
+  assert.equal(largestSize({ ...short, inputs: input(8000, 1) }), 6536 + 2 * 768);
+  assert.equal(largestSize({ ...short, inputs: [...stereo, ...stereo] }), largestSize(short));
+  assert.equal(largestSize({ ...short, inputs: stereo, edit: { ...short.edit, denoise: true } }), largestSize(short));
+  assert.equal(largestSize({ ...short, inputs: stereo, edit: { parts: [{ volume: 2 }] } }), largestSize(short));
 });
 
 test('planPatch respects the 60% dirty cap, reports encodedUs, and refuses rotated/hdr/bad-codec streams', async () => {

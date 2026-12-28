@@ -534,7 +534,6 @@ typedef struct job {
     int old_sps_len;
     int video_index; // input stream, -1 = none
     int several_ranges; // the file has an edit list that joins parts of the video track
-    int64_t last_dts, last_pos; // video packet before this one, to see when the next edit goes back
     int decode;      // the caller decodes
     int encode;      // the caller encodes
     int encode_audio; // the caller encodes the output sound as raw 48 kHz stereo AAC-LC packets
@@ -7492,8 +7491,7 @@ static int enter_part(job_t *j) {
     j->after_us[0] = j->after_us[1] = INT64_MAX;
     j->read_us[0] = j->read_us[1] = -1;
     j->video_over = j->video_index < 0;
-    j->last_dts = AV_NOPTS_VALUE;
-    j->last_pos = -1;
+    reset_video_edit_jump(r);
     j->audio_over = r->audio[0].index < 0;
     j->past_audio = 0;
     ahead_drop(&j->ahead);
@@ -8070,15 +8068,9 @@ static int job_step(job_t *j, int for_sound, int64_t *info) {
             skip_video(j, p);
             return PION_FFMPEG_JOB_MORE;
         }
-        // At a splice the same group may start again. Keep its earlier output but
-        // forget its references before decoding that group in the new edit.
-        int again = 0;
-        if (j->several_ranges) {
-            again = (p->flags & AV_PKT_FLAG_KEY) &&
-                    ((p->dts != AV_NOPTS_VALUE && p->dts <= j->last_dts) || (p->pos >= 0 && p->pos <= j->last_pos));
-            j->last_dts = p->dts;
-            j->last_pos = p->pos;
-        }
+        // A forward edit after a gap can leave stale references too, even
+        // when both file positions and decoding times keep increasing.
+        int again = j->several_ranges && is_video_edit_jump(r, p);
         if (again || (j->skip & SKIPPED_PACKET)) {
             rc = send(j, &r->video, NULL); // those that it still has are not lost
             avcodec_flush_buffers(r->video.ctx);
@@ -8094,6 +8086,9 @@ static int job_step(job_t *j, int for_sound, int64_t *info) {
         }
         j->skip = 0;
         info[0] = 1;
+        if (j->several_ranges) {
+            note_video_edit_pkt(r, p);
+        }
         rc = send(j, &r->video, p);
     } else if (p->stream_index == r->audio[0].index && !j->audio_over) {
         if (j->copy.smart_video && j->copy.patch_audio_limit_us != AV_NOPTS_VALUE && !past && ts != AV_NOPTS_VALUE) {
@@ -11117,6 +11112,7 @@ int32_t pion_ffmpeg_web_reader_seek_video(int64_t h, int64_t at_us) {
         av_frame_unref(r->frame);
         av_packet_unref(r->pkt);
         avcodec_flush_buffers(r->video.ctx);
+        forget_place(r);
         r->video.done = 0;
         r->video.next_us = at_us;
         r->eof = 0;
@@ -11125,6 +11121,15 @@ int32_t pion_ffmpeg_web_reader_seek_video(int64_t h, int64_t at_us) {
     }
     release(s);
     return rc < 0 ? status_of(rc) : 0;
+}
+
+// A raw read returns just one picture. Keep the key packet of the next
+// edit until all delayed pictures from the previous one have been returned.
+static int raw_video_packet(reader_t *r, AVPacket *p) {
+    note_video_edit_pkt(r, p);
+    int rc = avcodec_send_packet(r->video.ctx, p);
+    av_packet_unref(p);
+    return rc < 0 && rc != AVERROR_EOF && !damaged(rc) ? status_of(rc) : 0;
 }
 
 int32_t pion_ffmpeg_web_reader_video(int64_t h, int64_t cut_end_us, int64_t stop_us, int64_t *info) {
@@ -11169,6 +11174,16 @@ int32_t pion_ffmpeg_web_reader_video(int64_t h, int64_t cut_end_us, int64_t stop
             break;
         }
         if (rc == AVERROR_EOF) {
+            if (r->video_draining) {
+                avcodec_flush_buffers(d->ctx);
+                reset_video_edit_jump(r);
+                r->video_draining = 0;
+                out = raw_video_packet(r, r->edit_pkt);
+                if (out < 0) {
+                    break;
+                }
+                continue;
+            }
             d->done = 1;
             out = 0;
             break;
@@ -11219,11 +11234,20 @@ int32_t pion_ffmpeg_web_reader_video(int64_t h, int64_t cut_end_us, int64_t stop
             avcodec_send_packet(d->ctx, NULL);
             continue;
         }
-        rc = avcodec_send_packet(d->ctx, r->pkt);
-        av_packet_unref(r->pkt);
-        if (rc < 0 && rc != AVERROR_EOF && !damaged(rc)) {
-            out = status_of(rc);
-            break;
+        if (is_video_edit_jump(r, r->pkt) && several_ranges(r, r->fmt->streams[d->index])) {
+            rc = avcodec_send_packet(d->ctx, NULL);
+            if (rc < 0) {
+                av_packet_unref(r->pkt);
+                out = status_of(rc);
+                break;
+            }
+            av_packet_move_ref(r->edit_pkt, r->pkt);
+            r->video_draining = 1;
+        } else {
+            out = raw_video_packet(r, r->pkt);
+            if (out < 0) {
+                break;
+            }
         }
     }
     release(s);

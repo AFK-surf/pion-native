@@ -1032,6 +1032,25 @@ static int soon_rob(sched *from, fiber *f) {
   pthread_mutex_unlock(&from->mu);
   return mine;
 }
+#ifdef PION_AIO_TESTING
+int32_t pion_aio_test_hand(int32_t taken) {
+  static sched *there;
+  static fiber f;
+  if (taken) {
+    int sees = atomic_load(&there->robbed) == &f;
+    atomic_store(&there->soon, NULL);
+    return sees;
+  }
+  if (!(there = calloc(1, sizeof *there))) return -1;
+  pthread_mutex_init(&there->mu, NULL);
+  atomic_store(&there->soon, &f);
+  int got = soon_rob(there, &f);
+  got += 2 * (atomic_load(&there->robbed) != NULL);
+  pthread_mutex_destroy(&there->mu);
+  free(there);
+  return got;
+}
+#endif
 /* What a thread has in its hand lies there for too long once the task that woke it goes on for longer than a quick one does.
  * Two that only talk to each other stop long before that. So whoever looks writes down what the others have there, and
  * `QUICK_NS` later it takes one that is still there. Both with the Io's lock, but not in between. */

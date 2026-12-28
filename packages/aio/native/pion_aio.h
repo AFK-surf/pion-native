@@ -176,6 +176,15 @@ int32_t pion_aio_test_alone(void);        /* whether this task goes on without t
 int64_t pion_aio_test_took(int32_t what); /* so often somebody did; (1) one that was held went back; (2) one gave the others away */
 int32_t pion_aio_test_lates(void);        /* so often this thread asked what became of its tasks, */
 int32_t pion_aio_test_calls(void);        /* and so often it came to its gate at all */
+int32_t pion_aio_test_halts(void);        /* whether the system can stop the other threads for a moment, and the library counts on that (`all_halt`) */
+/* What the library does with a thread that it has stopped, by itself and with one that there is not. Its gate says 0: outside, 1: inside, 2: about to
+ * wait for the lock, and 8 more where it is shut. It has so many words, 0: one with locked instructions, and nobody is stopped. */
+void pion_aio_test_gate_set(int32_t is);
+int32_t pion_aio_test_gate_is(void), pion_aio_test_gate_words(void);
+int32_t pion_aio_test_gate_shut(void);      /* whether another one may have its tasks */
+int32_t pion_aio_test_hand(int32_t taken);  /* 1: another one got what it had in its hand, and 2 more: it is still to see that. Or it takes that itself, and 1: it sees that somebody wants it */
+int32_t pion_aio_test_lock_waits(int32_t to); /* 0: no task has waited for a `Mutex` yet, 1: others are being told, 2: it is known. What it was; -1: only that */
+int32_t pion_aio_test_inside(void *chan, int32_t yes); /* the thread that has this `Channel` for itself is at it. 1: and still has it for itself */
 #ifdef _WIN32
 int32_t pion_aio_test_helm(void);         /* whether this thread has a `helm`, and may lose its tasks */
 void pion_aio_test_watch_timer(void);     /* opens the timer of the thread that watches the others, which stays then */

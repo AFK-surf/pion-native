@@ -1648,14 +1648,20 @@ static void test_chan_forked(int64_t io, int which) {
   pion_rc_dec(c);
 }
 #endif
-#ifdef __linux__
+#ifndef __APPLE__
 /* A channel that one thread has for itself, and another one comes: right before the first says that it is at it, which it then
- * must not be without the lock, and while it is, when the other one has to wait. */
-static struct { chan *c; int at, waited, alone; pthread_t by; } g_owned;
+ * must not be without the lock, and while it is, when the other one has to wait. Or it said so a moment before, and that shows
+ * no sooner than when the system has stopped it (31): then the other one waits as well, until it is through (7), and whoever
+ * goes on from there has to see that it is no longer its own. */
+static struct { chan *c; int at, alone; pthread_t by; } g_owned;
 static void *comes_too(void *p) { IS(__wrap_pion_chan_send(g_owned.c, 2), 1); return p; }
-static _Atomic int g_other_waits;
+static _Atomic int g_other_waits, g_shows_late, g_still_its;
 static void owned(int32_t at) {
-  if (at == 7) g_other_waits = 1;
+  if (at == 31 && atomic_load(&g_shows_late)) g_still_its = pion_aio_test_inside(g_owned.c, 1);
+  if (at == 7) {
+    g_other_waits = 1;
+    if (atomic_exchange(&g_shows_late, 0)) pion_aio_test_inside(g_owned.c, 0);
+  }
   if (at == 8) g_owned.alone++;
   if (at != g_owned.at) return;
   g_owned.at = 0;
@@ -1680,14 +1686,17 @@ static void has_it(fjob *j) {
   j->got = 1;
 }
 static void test_chan_owned(int64_t io) {
-  for (int at = 6; at <= 8; at += 2) {
+  for (int way = 0; way < 3; way++) {
     g_other_waits = 0;
+    g_shows_late = way == 2;
     g_owned.c = CHAN(8);
-    fjob j = {.f = has_it, .io = io, .in = g_owned.c, .a = at};
+    fjob j = {.f = has_it, .io = io, .in = g_owned.c, .a = way == 1 ? 8 : 6};
     IS(pion_aio_group_enter(io), 0);
     fgo(&j);
     pion_aio_group_exit();
     IS(j.got, 1);
+    IS(g_other_waits, way > 0);
+    IS(g_still_its, 0);
     pion_rc_dec(g_owned.c);
   }
 }
@@ -1994,7 +2003,7 @@ static void test_chan(int64_t io) {
 #if defined(__linux__) && !defined(__SANITIZE_THREAD__)
   for (int i = WITH_BIT; i <= ITSELF; i++) RUN(test_chan_forked(io, i));
 #endif
-#ifdef __linux__
+#ifndef __APPLE__
   RUN(test_chan_owned(io));
   RUN(test_chan_breaks(io));
 #endif

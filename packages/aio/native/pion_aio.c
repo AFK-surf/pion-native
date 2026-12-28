@@ -578,7 +578,8 @@ static _Thread_local group *t_holds; /* of a task's thread: the group that waits
  * yet, 23: or to ask for an address; 24: a thread has just looked whom others woke; 25: on Windows a task is about to wait for a
  * socket, and nobody has heard of it yet; 26: one for which nobody waits any more is about to be closed there, 27: or just was;
  * 28: a task is in the middle of asking what the system knows of a name; 29: a thread that was hired begins, 30: and is there, but has
- * not looked for anything yet. What others do right then is what the tests are after. */
+ * not looked for anything yet; 31: the system is about to stop all other threads for a moment. What others do right then is what the tests
+ * are after. */
 static void (*_Atomic g_gap)(int32_t);
 void pion_aio_test_gap(void (*f)(int32_t));
 void pion_aio_test_gap(void (*f)(int32_t)) { atomic_store(&g_gap, f); }

@@ -182,6 +182,13 @@ static __attribute__((noinline)) void own_sort(channel *c, sched *me) { /* with 
   }
 }
 #endif
+#ifdef PION_AIO_TESTING
+int32_t pion_aio_test_inside(void *chan, int32_t yes) {
+  channel *c = known(chan);
+  atomic_store(&c->inside, yes);
+  return atomic_load(&c->whose) > EVERYBODY;
+}
+#endif
 QUICK int enter_own(channel *c) { /* also from outside (`CALL`): one that another thread may take tasks from has no channel for itself */
 #ifndef __APPLE__
   sched *me = __atomic_load_n(&t_sched, __ATOMIC_RELAXED);

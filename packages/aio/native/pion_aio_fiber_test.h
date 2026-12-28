@@ -941,30 +941,40 @@ static void test_fiber_held_before(int64_t io) {
   pion_rc_dec(c);
   if (early) IS(pion_aio_shutdown(io), 0);
 }
-/* The owner lets go right after the first try. Its wake finds nobody yet. */
+/* The owner lets go right after the first try. Its wake finds nobody yet. Or it has let go without one, since no task had ever waited for a
+ * `Mutex`, and that shows no sooner than when the system has stopped it (`lock_waits`). */
 static sema g_tried = SEMA, g_released = SEMA;
+static _Atomic int g_lets_go_at;
 static void just_tried(int32_t at) {
-  if (at != 0) return;
+  if (at != atomic_load(&g_lets_go_at)) return;
+  if (at) IS(pion_aio_test_lock_waits(-1), 1); /* so whoever lets go from now on looks for them */
+  atomic_store(&g_lets_go_at, -1);
   sema_post(&g_tried);
   sema_wait(&g_released);
 }
 static void *lets_go_between(void *m) {
+  int unasked = atomic_load(&g_lets_go_at) == 31;
   IS(__wrap_pion_mutex_lock(m), 0);
   sema_post(&g_released);
   sema_wait(&g_tried);
-  __wrap_pion_mutex_set_and_unlock(m, 41);
+  if (unasked) __real_pion_mutex_set_and_unlock(m, 41);
+  else __wrap_pion_mutex_set_and_unlock(m, 41);
   sema_post(&g_released);
   return NULL;
 }
-static void test_fiber_lock_again(int64_t io) {
+static void test_fiber_lock_again(int64_t io, int at) {
   lock m = {.mu = PTHREAD_MUTEX_INITIALIZER};
   pthread_t t;
+  if (at && !pion_aio_test_halts()) return;
+  atomic_store(&g_lets_go_at, at);
   CHECK(!pthread_create(&t, NULL, lets_go_between, &m));
   sema_wait(&g_released);
   IS(pion_aio_group_enter(io), 0);
+  if (at) pion_aio_test_lock_waits(0);
   pion_aio_test_gap(just_tried);
   IS(__wrap_pion_mutex_lock(&m), 41);
   pion_aio_test_gap(NULL);
+  if (pion_aio_test_halts()) IS(pion_aio_test_lock_waits(-1), 2);
   __wrap_pion_mutex_unlock(&m);
   pion_aio_group_exit();
   CHECK(!pthread_join(t, NULL));
@@ -4232,7 +4242,8 @@ static void test_fibers(void) {
   RUN(test_fiber_cancel_late(io));
   RUN(test_fiber_held_before(io));
   RUN(test_fiber_held_across(io));
-  RUN(test_fiber_lock_again(io));
+  RUN(test_fiber_lock_again(io, 0));
+  RUN(test_fiber_lock_again(io, 31));
   RUN(test_fiber_sleep(io));
 #ifdef __APPLE__
   RUN(test_in_time(io));
@@ -6702,7 +6713,8 @@ static void test_cores_all(int64_t io) {
   if (g_cores > 2) RUN(test_cores_no_thread());
   RUN(test_fiber_held_before(io));
   RUN(test_fiber_held_across(io));
-  RUN(test_fiber_lock_again(io));
+  RUN(test_fiber_lock_again(io, 0));
+  RUN(test_fiber_lock_again(io, 31));
   RUN(test_fiber_rounding(io));
   RUN(test_cores_slot_rounding(io));
 #ifdef __x86_64__

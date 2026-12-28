@@ -376,6 +376,9 @@ static void lock_waits(void) {
   if (!all_halt()) say_last("aio: membarrier failed\n");
   atomic_store_explicit(&g_lock_waits, 2, memory_order_release);
 }
+#ifdef PION_AIO_TESTING
+int32_t pion_aio_test_lock_waits(int32_t to) { return to < 0 ? atomic_load(&g_lock_waits) : atomic_exchange(&g_lock_waits, to); }
+#endif
 static AWAY int mutex_wait(void *m, fiber *f, int64_t *v) { /* 0: it goes on without the others of its thread, and does not have it */
   shard *h = shard_of(m);
   lock_waits();

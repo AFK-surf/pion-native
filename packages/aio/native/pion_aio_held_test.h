@@ -124,6 +124,69 @@ static void test_held_late(int32_t cores) {
   }
   IS(pion_aio_shutdown(io), 0);
 }
+/* ---- What a thread does until the system has stopped it ---- */
+/* Whoever has the others stopped (`all_halt`) has said before what it is about, and looks behind that for what they did meanwhile. A processor seldom
+ * keeps that back for so long. So here one that there is not does it at that very moment (`gap(31)`), and it goes wrong each time that nobody is
+ * stopped, or too early, or that somebody looked before. */
+static struct { _Atomic int64_t by; int does, was, halts; } g_halt;
+static void as_it_halts(int32_t at) {
+  if (at != 31 || this_thread() != atomic_load(&g_halt.by)) return; /* the thread that looks after the others stops them, too */
+  if (g_halt.halts++) return;
+  g_halt.was = pion_aio_test_gate_is();
+  if (g_halt.does >= 0) pion_aio_test_gate_set(g_halt.does);
+}
+static void test_held_gate(void) {
+  enum { OUTSIDE, INSIDE, LATE /* it has found out, and is about to wait for the lock */, SHUT = 8, NOTHING = -1 };
+  static const struct { int8_t words, is, does, yes, then, halts; } t[] = {
+      {1, OUTSIDE, NOTHING, 1, SHUT, 1},
+      {1, OUTSIDE, INSIDE, 0, INSIDE, 1},   /* it came in without having seen that, and wrote over it, */
+      {1, OUTSIDE, OUTSIDE, 0, OUTSIDE, 1}, /* and may be outside again by now */
+      {1, OUTSIDE, SHUT + LATE, 1, SHUT + LATE, 1},
+      {1, INSIDE, NOTHING, 0, INSIDE, 0},
+      {1, SHUT, NOTHING, 1, SHUT, 0}, /* since an earlier look */
+      {1, SHUT + LATE, NOTHING, 1, SHUT + LATE, 0},
+      {2, OUTSIDE, NOTHING, 1, SHUT, 2},
+      {2, OUTSIDE, SHUT + INSIDE, 0, SHUT + INSIDE, 1},
+      {2, OUTSIDE, SHUT + LATE, 1, SHUT + LATE, 2},
+      {2, INSIDE, NOTHING, 0, SHUT + INSIDE, 1}, /* it finds out when it comes the next time */
+      {2, INSIDE, SHUT, 1, SHUT, 2},
+      {2, SHUT, NOTHING, 1, SHUT, 1},
+      {2, SHUT + LATE, NOTHING, 1, SHUT + LATE, 1},
+      {2, SHUT + INSIDE, NOTHING, 0, SHUT + INSIDE, 0},
+      {0, OUTSIDE, NOTHING, 1, SHUT, 0},
+      {0, INSIDE, NOTHING, 0, INSIDE, 0},
+      {0, SHUT, NOTHING, 1, SHUT, 0},
+      {0, SHUT + LATE, NOTHING, 1, SHUT + LATE, 0},
+  };
+  int words = pion_aio_test_gate_words();
+  if (words && !pion_aio_test_halts()) return; /* nobody takes over there */
+  atomic_store(&g_halt.by, this_thread());
+  pion_aio_test_gap(as_it_halts);
+  for (size_t i = 0; i < sizeof t / sizeof *t; i++) {
+    if (t[i].words != words) continue;
+    pion_aio_test_gate_set(t[i].is);
+    g_halt.does = t[i].does;
+    g_halt.halts = 0;
+    g_halt.was = SHUT;
+    IS(pion_aio_test_gate_shut(), t[i].yes);
+    IS(pion_aio_test_gate_is(), t[i].then);
+    IS(g_halt.halts, t[i].halts);
+    CHECK(g_halt.was & SHUT);
+  }
+  pion_aio_test_gap(NULL);
+}
+/* One is about to take what another thread has in its hand, and that one goes on with it itself. Behind that it looks whether somebody wants it, so that has to stand there. */
+static void takes_it_itself(int32_t at) {
+  if (at == 31 && this_thread() == atomic_load(&g_halt.by)) CHECK(pion_aio_test_hand(1));
+}
+static void test_held_hand(void) {
+  if (!pion_aio_test_halts()) return;
+  IS(pion_aio_test_hand(0), 1 + 2);
+  atomic_store(&g_halt.by, this_thread());
+  pion_aio_test_gap(takes_it_itself);
+  IS(pion_aio_test_hand(0), 0);
+  pion_aio_test_gap(NULL);
+}
 /* ---- A crowd: each waits in C until all of them have begun ---- */
 /* So a thread has to come for each, one after the other. Looked for as seldom as one alone is, that would take 40 ms each. */
 enum { HELD_CROWD = 60 };
@@ -1216,6 +1279,12 @@ static void strays_at(const void *from, size_t n) {
   pion_aio_test_on_piece(NULL, 0);
   strays_now();
 }
+/* On Windows each round of these two takes longer than elsewhere, and all are gone through twice, for GCC and for MSVC: as few as with a sanitizer */
+#ifdef _WIN32
+#define TOLD_TIMES(all, some) (some)
+#else
+#define TOLD_TIMES TIMES
+#endif
 static void test_held_told(void) {
 #define AT_NAPS(n) "\n    " n "  aio::Io::sleep\n       test::naps\n"
   int32_t made;
@@ -1223,7 +1292,7 @@ static void test_held_told(void) {
   chan *c = CHAN(1), *goes = CHAN(1);
   pion_aio_test_hands(0, &made); /* nobody rests, so that the system is asked for each */
   for (int i = 0; i < STRAYS; i++)
-    for (int at = TIMES(0, i), more = 1; more; at += TIMES(1, TSAN ? 2 * STRAYS : STRAYS)) { /* with a sanitizer each fourth or eighth piece, and others for each of these */
+    for (int at = TOLD_TIMES(0, i), more = 1; more; at += TOLD_TIMES(1, TSAN ? 2 * STRAYS : STRAYS)) { /* there each fourth or eighth piece, and others for each of these */
       fjob beside = {.f = lets_go_on, .io = io, .out = goes}, last = {.f = pion_pkg_test_fn_naps, .io = io}, j = {.f = strays, .io = io, .in = c, .out = goes};
       pion_aio_test_takes(0);
       g_strays.way = i;
@@ -1336,8 +1405,8 @@ static void test_held_told_by_chance(int32_t cores) {
     char *text = told();
     all += paths_told(text);
     free(text);
-    more = all < TIMES(200, 40);
-    for (int i = 0; i < 3; i++) more |= pion_aio_test_took(i) - was[i] < TIMES(20, 10);
+    more = all < TOLD_TIMES(200, 40);
+    for (int i = 0; i < 3; i++) more |= pion_aio_test_took(i) - was[i] < TOLD_TIMES(20, 10);
   }
   pion_aio_test_takes(1);
   atomic_store(&g_alone.set, 1);
@@ -2417,6 +2486,8 @@ static void test_held_ways(void) {
   RUN(test_held_by_chance(1));
   RUN(test_held_by_chance(4));
   if (g_mode != PION_AIO_FIBERS) return;
+  RUN(test_held_gate());
+  RUN(test_held_hand());
   RUN(test_held_started_outside(1));
   RUN(test_held_started_outside(0));
   RUN(test_held_checked());

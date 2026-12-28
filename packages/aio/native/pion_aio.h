@@ -185,7 +185,9 @@ int32_t pion_aio_test_gate_is(void), pion_aio_test_gate_words(void);
 int32_t pion_aio_test_gate_shut(void);      /* whether another one may have its tasks */
 int32_t pion_aio_test_hand(int32_t taken);  /* 1: another one got what it had in its hand, and 2 more: it is still to see that. Or it takes that itself, and 1: it sees that somebody wants it */
 int32_t pion_aio_test_lock_waits(int32_t to); /* 0: no task has waited for a `Mutex` yet, 1: others are being told, 2: it is known. What it was; -1: only that */
-int32_t pion_aio_test_inside(void *chan, int32_t yes); /* the thread that has this `Channel` for itself is at it. 1: and still has it for itself */
+int32_t pion_aio_test_inside(void *chan, int32_t yes); /* the thread that has this `Channel` for itself is at it, or not (0). What comes back: whether one still has it, and with -1 that is all */
+int32_t pion_aio_test_its_from(int32_t n); /* one core of `Auto` has a `Channel` for itself once its tasks took so many values out of it. Returns what it was */
+int32_t pion_aio_test_owner_left(void *chan); /* that thread is gone, and its `sched` waits for the next one that opens a group */
 #ifdef _WIN32
 int32_t pion_aio_test_helm(void);         /* whether this thread has a `helm`, and may lose its tasks */
 void pion_aio_test_watch_timer(void);     /* opens the timer of the thread that watches the others, which stays then */

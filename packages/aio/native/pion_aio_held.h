@@ -541,16 +541,24 @@ static AWAY int helm_give(void) {
 
 /* ---- Coming in ---- */
 #ifdef PION_AIO_TESTING
+static int is_within(void) {
+#ifdef ONE_WORD
+  return (__atomic_load_n(&MY_IN, __ATOMIC_RELAXED) & INT32_MAX) > 0;
+#else
+  return __atomic_load_n(&t_helm.in, __ATOMIC_RELAXED) > 0;
+#endif
+}
 /* Asked before that: a call that may wait is no part of another one. */
 static AWAY void gate_known(void) {
   t_calls++;
-#ifdef ONE_WORD
-  int within = (__atomic_load_n(&MY_IN, __ATOMIC_RELAXED) & INT32_MAX) > 0;
-#else
-  int within = __atomic_load_n(&t_helm.in, __ATOMIC_RELAXED) > 0;
-#endif
-  if (within && (!t_sched || t_sched->by) && !HOOKED()) say_last("aio: a call that may wait, within another one\n");
+  if (is_within() && (!t_sched || t_sched->by) && !HOOKED()) say_last("aio: a call that may wait, within another one\n");
 }
+#ifndef __APPLE__ /* nobody has a channel for itself there */
+/* And what a thread has for itself in a call alone (`enter_inside`) is used in one. Who could lose its tasks has nothing for itself outside of that. */
+static AWAY void gate_known_its(int in_a_call) {
+  if (in_a_call ? !is_within() : t_sched->by != NULL) say_last("aio: a thread has a channel for itself where another one could take that over\n");
+}
+#endif
 #endif
 /* 1: it is inside; 3: it goes on without the others, which are at another thread. */
 static AWAY int or_gives(void) { return helm_give() ? 1 : 3; }

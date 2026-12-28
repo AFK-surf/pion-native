@@ -303,7 +303,7 @@ static void *hired_main(void *p) {
   if (v->by_watch && GetThreadPriority(GetCurrentThread()) != THREAD_PRIORITY_TIME_CRITICAL) say_last("aio: who is hired by `stall_watch`, which waits for it, does not go first\n");
 #endif
 #endif
-  int32_t e = sched_enter(io->no_ring);
+  int32_t e = sched_enter(io->no_ring, 1);
   mu_lock(&io->lock);
 #ifndef _WIN32
   /* Each blocks what the first one does, and that one what the thread of the program did that hired it. But `stall_watch` blocks all signals: so where
@@ -569,6 +569,11 @@ static int woken_sees(const seat *w) {
   for (const seat *v = w->io->seats; v; v = v->next)
     if (v != w && atomic_load(&v->tail) != atomic_load(&v->head)) return 1;
   return 0;
+}
+/* The one thread of `Auto` with one core has nobody to share with. */
+static int is_alone(const sched *s) {
+  const io_t *io = s->seats->io;
+  return io->strict && !s->seats->beside && atomic_load_explicit(&io->cores, memory_order_relaxed) == 2 && !MOVE_ALL();
 }
 /* A task of this thread's that can go on, for whoever comes first. What comes back is for `seats_told`. `now`: the running task
  * goes on for long, so the one that looks is not to sleep until its next look (`dozes`). */

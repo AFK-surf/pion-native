@@ -369,9 +369,7 @@ static void sched_even(sched *s, int64_t now, int64_t lap) {
 static void sched_share(sched *s) {
   int64_t now = now_ns();
   if (s->switches >= SHARED_AT(s)) turns_over(s, now);
-  const io_t *io = s->seats->io;
-  if (io->strict && !s->seats->beside && atomic_load_explicit(&io->cores, memory_order_relaxed) == 2 && !MOVE_ALL()) {
-    /* The one thread of `Auto` with one core has nobody to share with. But how long turns take counts there, too: see `soon_over`. */
+  if (is_alone(s)) { /* but how long turns take counts there, too: see `soon_over` */
     s->lap.give = 0; /* it may just have been another Io's guest */
     return;
   }

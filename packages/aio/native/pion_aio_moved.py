@@ -177,7 +177,7 @@ NEVER = {"abort", "exit", "_exit", "__stack_chk_fail", "__assert_fail", "__chk_f
 LIST = "the thread's list of its variables" # Windows: one for each library, and what stands there is an address of the thread's as well
 # The ways to what is a thread's, and those of them that are followed here. One that is not ends this, or it would find nothing.
 WAYS = re.compile(r"tpidr|%[fg]s:|@tls|:tls|tp(?:off|rel)|dtp|secrel|_tls_|emutls|(?<![a-z])_errno(?:_location)?\b|__error\b|pthread_self", re.I)
-FOLLOWED = re.compile(r"\btpidr_el0\b|%fs:(?=0$|(?:\d+)?\(%r|(?:\d+\+)?[\w.$]+(?:[+-]\d+)?@tpoff)|%fs:(?:40|0x28)$|%gs:(?=\(%r|0x[\da-f]+$|\d+$)"
+FOLLOWED = re.compile(r"\btpidr_el0\b|%fs:(?=0$|(?:\d+)?\(%r|(?:\d+\+)?[\w.$]+(?:[+-]\d+)?@tpoff)|%fs:(?:40|0x28)$|%gs:(?=\(%[re]|0x[\da-f]+$|\d+$)"
                       r"|@(?:tls[lg]d|gottpoff|tpoff|dtpoff|TLVP(?:PAGE|PAGEOFF)?|SECREL32)\b|:(?:tlsdesc|gottprel|tprel)\w*:|_tls_index|__emutls_v\."
                       r"|^\*?(?:__imp_)?_?(?:" + "|".join(ANSWERS) + r")\b(?=$|@PLT$|(?:@GOTPCREL)?\(%rip\)$)", re.I)
 X86 = {n: "r" + n for n in ("ax", "bx", "cx", "dx", "si", "di", "bp", "sp")}

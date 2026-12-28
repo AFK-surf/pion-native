@@ -30,6 +30,10 @@ static inline __attribute__((always_inline)) int64_t my_place(int which) {
   DWORD at = g_words[which];
   return __builtin_expect(at < TEB_WORDS + 64 * 8, 1) ? at : far_word(at);
 }
+/* Whether that one is among the 1024, and takes a call. A function with that call in it saves registers for it each time, whether it is made or not. So what
+ * only passes a message on asks this first, and leaves the rest to another function then. */
+static inline __attribute__((always_inline)) int is_far(int which) { return __builtin_expect(g_words[which] >= TEB_WORDS + 64 * 8, 0); }
+static inline __attribute__((always_inline)) void **near_word(int which) { return (void **)(void *)(my_block() + g_words[which]); } /* once that said no: without the call */
 static inline __attribute__((always_inline)) void **my_word(int which) {
   int64_t at = my_place(which);
   return (void **)(void *)(my_block() + at);

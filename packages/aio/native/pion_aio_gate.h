@@ -117,7 +117,8 @@ typedef struct helm {
 #define IF_SHUT "jns"
 #define MY_IN (*(int32_t *)(void *)my_word(MY_GATE))
 #define GATE_WORD "%%gs:%0"
-#define THE_GATE (*(int32_t *)(void *)my_place(MY_GATE)) /* for `GATE_WORD` alone: that is no address without its `gs` */
+#define GATE_AT(place) (*(int32_t *)(void *)(int64_t)(place)) /* for `GATE_WORD` alone: that is no address without its `gs` */
+#define THE_GATE GATE_AT(my_place(MY_GATE))
 #define IN_OF(h) (*(h)->in)
 #define SCHED_OF(h) (*(h)->sched)
 /* And only a thread whose tasks another one may take has a `helm`, on its stack. A `_Thread_local` would be a call each time, and GCC's opens an event
@@ -165,9 +166,13 @@ static _Thread_local int32_t t_hooked; /* it does what a test wants done in the 
 static AWAY void hooked(int32_t n) { t_hooked += n; }
 #define HOOKED() (t_hooked > 0)
 static AWAY void gate_known(void);
+#ifndef __APPLE__
+static AWAY void gate_known_its(int in_a_call);
+#endif
 #else
 #define HOOKED() 0
 #define gate_known() ((void)0)
+#define gate_known_its(in_a_call) ((void)0)
 #endif
 static inline __attribute__((always_inline)) int gate_in(void) { /* 1: it is shut */
 #ifdef GATE_LOCKED
@@ -199,6 +204,11 @@ static inline __attribute__((always_inline)) void gate_out(void) {
   __atomic_store_n(&t_helm.in, 0, __ATOMIC_RELAXED); /* what it wrote before may be seen later than this: `gate_shut` sees to that */
 #endif
 }
+#ifdef _WIN32 /* the same once `is_far` has said no */
+static inline __attribute__((always_inline)) void gate_out_near(void) { __asm__ volatile("movl %1, " GATE_WORD : "=m"(GATE_AT(g_words[MY_GATE])) : "i"(GATE_OPEN) : "memory"); }
+#else
+#define gate_out_near gate_out
+#endif
 /* The same at any thread: where it is shut it stays so. Either way only what tells the two apart is left (INT32_MIN), which one of them is. */
 static inline __attribute__((always_inline)) void gate_leaves(void) {
 #ifdef GATE_LOCKED
@@ -360,6 +370,7 @@ static inline __attribute__((always_inline)) void goes_out_briefly(const int32_t
 #ifdef PION_AIO_TESTING
 #define hooked(n) ((void)0)
 #endif
+#define gate_known_its(in_a_call) ((void)0)
 #define TASKS() t_sched
 #define HAS_TASKS() (t_sched != NULL)
 #define GOES_OUT(away) char away_ __attribute__((unused)) = away

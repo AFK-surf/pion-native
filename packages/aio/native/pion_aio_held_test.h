@@ -461,21 +461,23 @@ static void anything(fjob *j) {
     }
   }
 }
+static void brings_tokens(fjob *j) { for (int i = 0; i < TOKENS; i++) IS(__wrap_pion_chan_send(j->in, i), 1); }
 static void test_held_by_chance(int32_t cores) {
-  static fjob j[ANY], sleeps_on[4];
+  static fjob j[ANY], sleeps_on[4], brings;
   int64_t io = held_open(cores), l = pion_aio_listen(io, "127.0.0.1", 9, 0), was[3];
   int fd[ANY];
   unsigned x = by_chance();
   CHECK((g_whatever.other = (pion_aio_open)(g_mode, 1000, 2)) > 0);
-  g_whatever.tokens = CHAN(TOKENS);
-  for (int i = 0; i < TOKENS; i++) IS(__wrap_pion_chan_send(g_whatever.tokens, i), 1);
+  int32_t from = pion_aio_test_its_from(1);
   for (int i = 0; i < 2; i++) g_whatever.m[i] = (lock){.mu = PTHREAD_MUTEX_INITIALIZER};
   atomic_store(&g_whatever.locked, 0);
   for (int i = 0; i < ANY; i++) j[i].in = (chan *)(uintptr_t)pair(io, l, &fd[i]);
   for (int i = 0; i < 3; i++) was[i] = pion_aio_test_took(i);
   pion_aio_test_takes(2);
   for (int more = 1; more;) {
+    brings = (fjob){.f = brings_tokens, .io = io, .in = g_whatever.tokens = CHAN(TOKENS)}; /* so with one core the thread has it for itself, until one of another Io comes */
     IS(pion_aio_group_enter(io), 0);
+    fgo(&brings);
     for (int i = 0; i < 4; i++) { sleeps_on[i] = (fjob){.f = sleeps_an_hour, .io = io}; fgo(&sleeps_on[i]); }
     for (int i = 0; i < ANY; i++) {
       j[i] = (fjob){.f = anything, .io = io, .a = any(&x, 1 << 20), .limit = 20, .in = j[i].in, .waits = fd[i]};
@@ -484,13 +486,14 @@ static void test_held_by_chance(int32_t cores) {
     for (int i = 0; i < 4; i++) { works((int)any(&x, 2000)); pion_aio_task_cancel(sleeps_on[i].id); }
     pion_aio_group_exit();
     for (int i = 0; i < 4; i++) IS(sleeps_on[i].got, PION_AIO_E_CANCELED);
+    IS(chan_holds(g_whatever.tokens), TOKENS);
+    pion_rc_dec(g_whatever.tokens);
     more = 0;
     for (int i = 0; i < 3 && g_mode == PION_AIO_FIBERS; i++) more |= pion_aio_test_took(i) - was[i] < 100;
   }
   pion_aio_test_takes(1);
-  IS(chan_holds(g_whatever.tokens), TOKENS);
+  pion_aio_test_its_from(from);
   IS(g_whatever.m[0].v + g_whatever.m[1].v, g_whatever.locked);
-  pion_rc_dec(g_whatever.tokens);
   for (int i = 0; i < ANY; i++) { pion_aio_close(io, (int64_t)(uintptr_t)j[i].in); hang_up(fd[i]); }
   pion_aio_close(io, l);
   IS(pion_aio_shutdown(g_whatever.other), 0);
@@ -499,11 +502,13 @@ static void test_held_by_chance(int32_t cores) {
 /* The same with what other tests do, which look at more. */
 static void test_held_at_any_moment(int32_t cores) {
   int64_t io = held_open(cores);
+  int32_t from = pion_aio_test_its_from(1); /* with one core a channel is the thread's own at once */
   pion_aio_test_takes(2);
   test_fiber_channels(io);
   test_fiber_cancels(io);
   test_chan_by_chance(io, 1);
   pion_aio_test_takes(1);
+  pion_aio_test_its_from(from);
   IS(pion_aio_shutdown(io), 0);
 }
 /* ---- What only `Fibers` have ---- */
@@ -846,6 +851,290 @@ static void test_held_own(int32_t cores) {
   pion_rc_dec(c);
   IS(pion_aio_shutdown(io), 0);
 }
+#ifndef __APPLE__
+/* ---- The channel that one core of `Auto` has for itself ---- */
+/* As with `Fibers` on one core it needs no lock there, but only in a call: as long as the thread is at it nobody takes the others from there,
+ * however long the system keeps it just then. Whoever takes them over has the channel, too. The one that was left alone finds it theirs once it
+ * is back among them. If it is bound to its thread it comes as any other one does, and from then on they all need the lock. */
+enum { HAS_ALL = 1000 };
+static struct { _Atomic int64_t by; _Atomic int kept, rounds; } g_in_it;
+static void kept_in_it(int32_t at) {
+  int64_t me = this_thread(), seen[SOON], took = pion_aio_test_took(0);
+  if (at != 8 || me != atomic_load(&g_in_it.by)) return;
+  atomic_store(&g_in_it.by, 0);
+  pion_aio_test_takes(2);
+  pion_aio_test_soon(NULL);
+  UNTIL((pion_aio_test_soon(seen), seen[NAPS]) > 4); /* so often somebody looked whether it is outside */
+  IS(pion_aio_test_took(0), took);
+  atomic_store(&g_in_it.kept, 1);
+}
+static void has_it_here(fjob *j) {
+  int64_t n = 0;
+  IS(__wrap_pion_chan_send(j->in, ++n), 1);
+  IS(pion_aio_test_inside(j->in, -1), 1);
+  atomic_store(&g_in_it.by, this_thread());
+  pion_aio_test_gap(kept_in_it);
+  IS(__wrap_pion_chan_send(j->in, ++n), 1);
+  pion_aio_test_gap(NULL);
+  CHECK(atomic_load(&g_in_it.kept));
+  until_alone();
+  pion_aio_test_takes(0);
+  if (j->m) __wrap_pion_mutex_lock(j->m); /* that binds it, and it takes it right there */
+  atomic_store(&g_in_it.rounds, 0);
+  UNTIL(atomic_load(&g_in_it.rounds) > 3);
+  IS(pion_aio_test_inside(j->in, -1), 1);
+  while (n < HAS_ALL) IS(__wrap_pion_chan_send(j->in, ++n), 1);
+  IS(pion_aio_test_inside(j->in, -1), !j->m);
+  if (j->m) __wrap_pion_mutex_unlock(j->m);
+}
+static void has_it_there(fjob *j) {
+  for (int64_t n = 0, v; n < HAS_ALL;) {
+    IS(__wrap_pion_chan_send(j->in, 0), 1);
+    for (;;) {
+      IS(__wrap_pion_chan_recv(j->in, &v), 1);
+      if (!v) break;
+      IS(v, ++n);
+    }
+    atomic_fetch_add(&g_in_it.rounds, 1);
+    IS(pion_aio_check(j->io), 0);
+  }
+}
+static void test_held_channel(int bound) {
+  int64_t io = held_open(1);
+  lock m = {.mu = PTHREAD_MUTEX_INITIALIZER};
+  fjob one = {.f = has_it_here, .io = io, .in = CHAN(0), .m = bound ? &m : NULL}, other = {.f = has_it_there, .io = io, .in = one.in};
+  atomic_store(&g_in_it.kept, 0);
+  pion_aio_test_takes(0);
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&one);
+  fgo(&other);
+  pion_aio_group_exit();
+  pion_aio_test_takes(1);
+  pion_rc_dec(one.in);
+  IS(pion_aio_shutdown(io), 0);
+}
+/* And when a thread without tasks comes, which it would seldom do just then. With more cores no thread has a channel for itself (`a`): it would hardly
+ * keep it, and each time that costs the others as much as some hundred messages. */
+static void may_have_it(fjob *j) {
+  int64_t v;
+  IS(__wrap_pion_chan_send(j->in, 1), 1);
+  IS(__wrap_pion_chan_recv(j->in, &v), 1);
+  IS(pion_aio_test_inside(j->in, -1), j->a);
+  IS(pion_aio_test_owner_left(j->in), 0);
+}
+static void has_it_closed(fjob *j) {
+  int64_t v;
+  may_have_it(j);
+  IS(__wrap_pion_chan_send(j->in, 2), 1);
+  __wrap_pion_chan_close(j->in);
+  IS(__wrap_pion_chan_recv(j->in, &v), 1);
+  IS(__wrap_pion_chan_send(j->in, 3), 0);
+  IS(__wrap_pion_chan_recv(j->in, &v), 0);
+}
+static void *in_a_group(void *p) {
+  fjob *j = p;
+  IS(pion_aio_group_enter(j->io), 0);
+  fgo(j);
+  pion_aio_group_exit();
+  return NULL;
+}
+/* Nor does a thread with tasks of its own take it for its own, with a call that does not wait. */
+static fjob g_tries;
+static void tries_it(fjob *j) {
+  int64_t v;
+  IS(__wrap_pion_chan_try_send(j->in, 2), 1);
+  IS(pion_aio_test_inside(j->in, -1), 0);
+  IS(__wrap_pion_chan_recv_timeout(j->in, 0, &v), 1);
+  IS(v, 2);
+}
+static void has_it_tried(fjob *j) {
+  pthread_t t;
+  may_have_it(j);
+  CHECK(!pthread_create(&t, NULL, in_a_group, &g_tries));
+  CHECK(!pthread_join(t, NULL));
+}
+static void test_held_channel_others(void) {
+  int64_t io = held_open(1);
+  test_chan_owned(io);
+  test_chan_breaks(io);
+  fjob j = {.f = has_it_closed, .io = io, .in = CHAN(1), .a = 1};
+  in_a_group(&j);
+  pion_rc_dec(j.in);
+  j = (fjob){.f = has_it_tried, .io = io, .in = CHAN(1), .a = 1};
+  g_tries = (fjob){.f = tries_it, .io = held_open(1), .in = j.in};
+  in_a_group(&j);
+  pion_rc_dec(j.in);
+  IS(pion_aio_shutdown(g_tries.io), 0);
+  IS(pion_aio_shutdown(io), 0);
+  j = (fjob){.f = may_have_it, .io = io = held_open(2), .in = CHAN(1)};
+  in_a_group(&j);
+  pion_rc_dec(j.in);
+  IS(pion_aio_shutdown(io), 0);
+}
+/* Two of its tasks wait for each other there in turn, one for a value and one for room. So the short way has to see that somebody waits, and each way has to
+ * end outside of the library. */
+static void by_turns_there(fjob *j) {
+  for (int64_t i = 1, v; i <= 50; i++) {
+    if (j->nth) { IS(__wrap_pion_chan_send(j->in, i), 1); continue; }
+    IS(__wrap_pion_chan_recv(j->in, &v), 1);
+    IS(v, i);
+  }
+  IS(pion_aio_test_inside(j->in, -1), 1);
+}
+static void test_held_channel_waits(void) {
+  int64_t io = held_open(1);
+  for (int sends = 0; sends < 2; sends++) { /* which of the two begins */
+    fjob j[2];
+    chan *c = CHAN(1);
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < 2; i++) { j[i] = (fjob){.f = by_turns_there, .io = io, .in = c, .nth = i == sends}; fgo(&j[i]); }
+    pion_aio_group_exit();
+    pion_rc_dec(c);
+  }
+  IS(pion_aio_shutdown(io), 0);
+}
+/* It has one only once its tasks took so much out of it (`OFTEN` here with the first value that went in, and in the tests above from the first time on). A
+ * channel for a single answer may be made for each task, and whoever opened the group waits for that: to take it away there each time has the system stop all
+ * threads (31), which takes as long as the rest. Once another thread was at it, it is everybody's for good. */
+enum { OFTEN = 8, THEIRS_AT = 2 * OFTEN - 2 };
+static struct { _Atomic int64_t by; _Atomic int n; } g_stops;
+static void counts_stops(int32_t at) {
+  if (at == 31 && this_thread() == atomic_load(&g_stops.by)) atomic_fetch_add(&g_stops.n, 1);
+}
+static void uses_it(fjob *j) { /* `a` times, and it is this thread's from the `nth` time on, or never (0). `limit`: by the calls that need not wait */
+  int64_t v;
+  for (int32_t i = 1; i <= j->a; i++) {
+    if (j->limit) IS(i & 1 ? __wrap_pion_chan_try_send(j->in, i) : __wrap_pion_chan_recv_timeout(j->in, 0, &v), 1);
+    else IS(i & 1 ? __wrap_pion_chan_send(j->in, i) : __wrap_pion_chan_recv(j->in, &v), 1);
+    IS(pion_aio_test_inside(j->in, -1), j->nth && i >= j->nth);
+  }
+}
+static struct { _Atomic int64_t by; _Atomic int stands, goes; } g_so_far;
+static void stands_there(int32_t at) {
+  if (at != 32 || this_thread() != atomic_load(&g_so_far.by)) return;
+  atomic_store(&g_so_far.stands, 1);
+  UNTIL(atomic_load(&g_so_far.goes));
+}
+static void sends_late(fjob *j) {
+  atomic_store(&g_so_far.by, this_thread());
+  IS(__wrap_pion_chan_send(j->in, 5), 1);
+  atomic_store(&g_so_far.by, 0);
+}
+static void test_held_channel_soon(void) {
+  int64_t io = held_open(1), other = held_open(1), v;
+  int32_t from = pion_aio_test_its_from(OFTEN);
+  CHECK(from >= 64);
+  for (int k = 0; k < 4; k++) {
+    int uses = k & 1 ? THEIRS_AT : THEIRS_AT - 2;
+    fjob j = {.f = uses_it, .io = io, .in = CHAN(1), .a = uses, .nth = THEIRS_AT, .limit = k & 2};
+    in_a_group(&j);
+    atomic_store(&g_stops.n, 0);
+    atomic_store(&g_stops.by, this_thread());
+    pion_aio_test_gap(counts_stops);
+    IS(__wrap_pion_chan_send(j.in, 1), 1);
+    IS(__wrap_pion_chan_recv(j.in, &v), 1);
+    pion_aio_test_gap(NULL);
+    IS(atomic_load(&g_stops.n), uses == THEIRS_AT);
+    j.a = 4 * OFTEN;
+    j.nth = 0;
+    in_a_group(&j);
+    pion_rc_dec(j.in);
+  }
+  fjob j = {.f = uses_it, .io = io, .in = CHAN(1), .a = OFTEN, .nth = THEIRS_AT};
+  in_a_group(&j);
+  j = (fjob){.f = uses_it, .io = other, .in = j.in, .a = 2}; /* another one has tasks, too, but was not the first. So nobody's uses count any more */
+  in_a_group(&j);
+  j.io = io;
+  j.a = 4 * OFTEN;
+  in_a_group(&j);
+  pion_rc_dec(j.in);
+  /* A task of the other one sends while each still takes the lock, and before it has that the first ones have the channel for themselves (32). */
+  j = (fjob){.f = uses_it, .io = io, .in = CHAN(1), .a = OFTEN, .nth = THEIRS_AT};
+  in_a_group(&j);
+  fjob late = {.f = sends_late, .io = other, .in = j.in};
+  pthread_t t;
+  atomic_store(&g_so_far.stands, 0);
+  atomic_store(&g_so_far.goes, 0);
+  pion_aio_test_gap(stands_there);
+  CHECK(!pthread_create(&t, NULL, in_a_group, &late));
+  UNTIL(atomic_load(&g_so_far.stands));
+  j.a = OFTEN;
+  j.nth = THEIRS_AT - OFTEN;
+  in_a_group(&j);
+  atomic_store(&g_so_far.goes, 1);
+  CHECK(!pthread_join(t, NULL));
+  pion_aio_test_gap(NULL);
+  IS(pion_aio_test_inside(j.in, -1), 0);
+  IS(__wrap_pion_chan_recv(j.in, &v), 1);
+  IS(v, 5);
+  pion_rc_dec(j.in);
+  pion_aio_test_its_from(from);
+  IS(pion_aio_shutdown(other), 0);
+  IS(pion_aio_shutdown(io), 0);
+}
+/* Some wait there to send by the time it would be theirs. When these are of another thread it stays everybody's: whoever has a channel for itself looks for none that
+ * wait to send, since its own come once it has nothing else to do. The other thread may compute for long, and what its tasks brought comes all the same. `bare`: that one
+ * has no bit, so one of its tasks is in the ring, and once that is on its way the others only stand behind it. `here`: they are of the same thread, which changes nothing. */
+static void takes_all_of(fjob *j) {
+  int64_t v;
+  while (g_waits < SENDERS) IS(pion_aio_check(j->io), 0);
+  for (int i = 0; i <= SENDERS; i++) {
+    IS(__wrap_pion_chan_recv(j->in, &v), 1);
+    IS(v, i ? i : j->a);
+  }
+  IS(pion_aio_test_inside(j->in, -1), j->nth);
+}
+static void test_held_channel_behind(int bare, int here) {
+  int64_t io = held_open(1), other = (pion_aio_open)(PION_AIO_FIBERS, SENDERS + 1, 1);
+  int32_t from = pion_aio_test_its_from(OFTEN);
+  uint64_t all = bare ? pion_aio_test_parties(0) : 0;
+  pion_aio_test_takes(0); /* or what is of one thread could become two */
+  for (int uses = 1; uses < THEIRS_AT; uses += 2) { /* so many before they come. The last one is a value that stays there */
+    fjob j[SENDERS], to = {.f = uses_it, .io = io, .in = CHAN(1), .a = uses, .nth = THEIRS_AT}, of = {.io = other, .in = to.in, .a = SENDERS};
+    pthread_t t;
+    in_a_group(&to);
+    to.f = takes_all_of;
+    to.nth = here;
+    g_second = g_computes = 0;
+    watch_waits();
+    if (here) {
+      IS(pion_aio_group_enter(io), 0);
+      for (int i = 0; i < SENDERS; i++) { j[i] = (fjob){.f = sends_its, .io = io, .in = to.in, .nth = i + 1}; fgo(&j[i]); }
+      fgo(&to);
+      pion_aio_group_exit();
+    } else {
+      CHECK(!pthread_create(&t, NULL, all_send, &of));
+      UNTIL(g_computes);
+      in_a_group(&to);
+      g_second = 1; /* so long the other one computes */
+      CHECK(!pthread_join(t, NULL));
+      IS(of.got, SENDERS);
+    }
+    pion_aio_test_gap(NULL);
+    pion_rc_dec(to.in);
+  }
+  pion_aio_test_takes(1);
+  IS(!bare || pion_aio_test_parties(all) == 0, 1);
+  pion_aio_test_its_from(from);
+  IS(pion_aio_shutdown(other), 0);
+  IS(pion_aio_shutdown(io), 0);
+}
+/* `Fibers` by name with one core has it outside of its calls, too, and it knows such a thread by where that has its things. These go to the next one that
+ * opens a group, and the channel with them, but never to one that may lose its tasks. */
+static void test_held_channel_left(void) {
+  int64_t io[2] = {(pion_aio_open)(PION_AIO_FIBERS, 10, 1), held_open(1)};
+  chan *c = CHAN(1);
+  for (int i = 0; i < 3; i++) {
+    fjob j = {.f = may_have_it, .io = io[i / 2], .in = c, .a = i < 2};
+    pthread_t t;
+    CHECK(!pthread_create(&t, NULL, in_a_group, &j));
+    CHECK(!pthread_join(t, NULL));
+    IS(pion_aio_test_owner_left(c), i < 2);
+  }
+  pion_rc_dec(c);
+  for (int i = 0; i < 2; i++) IS(pion_aio_shutdown(io[i]), 0);
+}
+#endif
 /* Its floating-point controls, too. Another one with the same goes on at the next thread, right after its turn there, and has them there as well. The thread
  * that they leave has its own again, as what ends with it sees. */
 #ifdef _WIN32 /* a thread there is told by what it has for its only fiber. By then nothing leads to its `helm`, which was on the stack of what is over */
@@ -2629,6 +2918,21 @@ static void test_held_ways(void) {
   RUN(test_held_beside());
   RUN(test_held_own(1));
   RUN(test_held_own(3));
+#ifndef __APPLE__
+  if (pion_aio_test_halts()) {
+    int32_t from = pion_aio_test_its_from(1);
+    RUN(test_held_channel(0));
+    RUN(test_held_channel(1));
+    RUN(test_held_channel_others());
+    RUN(test_held_channel_left());
+    RUN(test_held_channel_waits());
+    pion_aio_test_its_from(from);
+    RUN(test_held_channel_soon());
+    RUN(test_held_channel_behind(0, 0));
+    RUN(test_held_channel_behind(1, 0));
+    RUN(test_held_channel_behind(0, 1));
+  }
+#endif
   RUN(test_held_rounding());
 #ifndef _WIN32
   RUN(test_held_signals());
@@ -2680,6 +2984,7 @@ int pion_aio_test_far_words(int on);
 static void test_held_far(void) {
   CHECK(pion_aio_test_far_words(1));
   test_held_round(4, 8, AT_A_CHANNEL);
+  test_held_channel_soon(); /* there it takes the lock for what it has for itself, too, and keeps it */
   CHECK(pion_aio_test_far_words(0));
 }
 #endif

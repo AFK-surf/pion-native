@@ -4,6 +4,15 @@
 /** The colours that a canvas for pictures of `stream` is to have; `joined` files are all brought to those of BT.709. */
 export const canvasSpace = (stream, joined) => (!joined && stream?.primaries === 12 ? 'display-p3' : 'srgb');
 
+/** What all of them give; where one fails, the pictures of the others are closed. */
+export async function allOf(pictures) {
+  const made = await Promise.allSettled(pictures);
+  const failed = made.find(({ status }) => status === 'rejected');
+  if (failed === undefined) return made.map(({ value }) => value);
+  for (const { value } of made) value?.close();
+  throw failed.reason;
+}
+
 export class Joiner {
   ctx = null;
 

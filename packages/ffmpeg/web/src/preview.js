@@ -1,7 +1,7 @@
 // Single pictures of a file as an edit shows them. They go through the very filters of an export, in two steps: the
 // picture as it is before its colours change is kept, for whoever drags a slider asks for it again and again.
 
-import { cardFor, Painter } from './card.js';
+import { cardFor, isFirefox, Painter } from './card.js';
 import { STEP } from './ffmpeg.js';
 import { browserError, Decoder } from './codecs.js';
 import { colourFilter, coversAt, coversOf, fadedTo, fading, fitInside, jobCovers, outputRate, shapeFilters, uprightSize, videoFilters, viewsOf } from './edit.js';
@@ -182,9 +182,9 @@ export class Preview {
   }
 
   /** What `draw` gives; what the graphics card cannot do is left to FFmpeg from then on. */
-  drawn(draw, what) {
+  async drawn(draw, what) {
     try {
-      return draw();
+      return await draw();
     } catch (error) {
       if (error.outside !== 'draw') throw error;
       this.resetCursor();
@@ -438,10 +438,17 @@ async function toBitmap(ff, f, size, stream) {
 }
 
 /** A VideoFrame, or an ImageBitmap where the browser has none. */
-export async function toPicture(ff, f, size, stream) {
+async function toPicture(ff, f, size, stream) {
   if (typeof VideoFrame !== 'undefined') return pictureOf(ff, f, size, stream, 0, 1);
   return createImageBitmap(new ImageData(rgbaOf(ff.heap, f, size), size.width, size.height));
 }
+
+/**
+ * What plays: a VideoFrame, which takes nothing to make. But Firefox (162) refuses to put one on the card with WebGPU
+ * (`copyExternalImageToTexture`), and in a page that shows its pictures that way they would stand still while the sound
+ * goes on. There it is an ImageBitmap, like all that the card draws; 1920 x 1080 takes 2 ms more.
+ */
+export const toPlayed = (...given) => (isFirefox() ? toBitmap(...given) : toPicture(...given));
 
 /** Studio range YUV as RGBA, for browsers that have no VideoFrame. */
 export function rgbaOf(heap, { planes, matrix }, { width, height }) {

@@ -4983,11 +4983,15 @@ test('what the graphics card draws looks as FFmpeg makes it, and is never copied
   assert.ok(ff.copied > 0);
 });
 
-/** What plays, picture by picture, drawn as `draw` says; `gone`: the graphics card goes away after so many. */
-const drawn = (name, edit, draw, gone = null) => runWithCard(async (name, edit, draw, gone) => {
+// There the worker reads back what the graphics card has drawn.
+const MAC_FIREFOX = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:162.0) Gecko/20100101 Firefox/162.0';
+
+/** What plays, picture by picture, drawn as `draw` says; `fault`: what goes wrong on the way; `as`: what the browser calls itself. */
+const drawn = (name, edit, draw, fault = null, as = null) => runWithCard(async (name, edit, draw, fault, as) => {
   const engine = faulty({ draw });
+  if (as !== null) engine.fail('player', { fault: 'named', as });
   const media = await engine.open(await bytes(name));
-  if (gone !== null) engine.fail('player', { fault: 'gone', after: gone });
+  if (fault !== null) engine.fail('player', fault);
   const [at, lights] = [[], []];
   const c = new OffscreenCanvas(16, 9).getContext('2d', { willReadFrequently: true });
   c.imageSmoothingQuality = 'high'; // all of the picture counts
@@ -5001,10 +5005,10 @@ const drawn = (name, edit, draw, gone = null) => runWithCard(async (name, edit, 
     },
   });
   const how = await playback.done;
-  const { decoded, copied, drawn } = await engine.counts('player');
+  const { decoded, copied, drawn, readBack } = await engine.counts('player');
   engine.close();
-  return { how, at, lights, decoded, copied, drawn };
-}, name, edit, draw, gone);
+  return { how, at, lights, decoded, copied, drawn, readBack };
+}, name, edit, draw, fault, as);
 
 test('what plays is drawn on the graphics card, as light as FFmpeg makes it', async () => {
   await browserFile();
@@ -5062,27 +5066,119 @@ test('a page can hand what the graphics card draws to WebGPU, and none of it is 
   assert.ok(r.drawn > 0 && r.all.length > 2 && r.all.every((off) => off < 1), `${r.drawn} ${r.all}`);
 });
 
-test('a graphics card that goes away is replaced by FFmpeg, and nothing is black', async () => {
-  await browserFile();
-  const r = await drawn('h264.mp4', { parts: [{ startUs: 0, endUs: 2 * S }] }, 'card', 12);
-  assert.equal(r.how, 'ended');
-  assert.ok(r.copied > 0 && r.drawn === 12, `${r.copied} ${r.drawn}`);
-  // FFmpeg starts from the clock, so what is on screen just then may come once more.
-  assert.ok(r.at.at(-1) > 1.5 * S && r.at.every((us, i) => i === 0 || us >= r.at[i - 1]), `${r.at}`);
-  assert.ok(r.lights.every((light) => light > 10), `${r.lights}`);
-  const still = await runWithCard(async () => {
-    const engine = faulty({ draw: 'card' });
-    const media = await engine.open(await bytes('h264.mp4'));
-    await media.frame(0);
-    engine.fail('screen', { fault: 'gone', after: 0 });
-    const data = new Uint8Array(await pixels(await media.frame(1e6)).arrayBuffer());
-    const again = await media.frame(2e6, { edit: { look: 'film' } });
-    const { copied, drawn } = await engine.counts('screen');
-    engine.close();
-    return { light: data.reduce((sum, v, i) => (i % 4 === 3 ? sum : sum + v), 0) / (data.length * 0.75), width: again.width, copied, drawn };
+for (const [what, fault, as] of [
+  ['a graphics card that goes away', 'gone', null],
+  ['a graphics card that goes away where it is read back', 'gone', MAC_FIREFOX],
+  ['a canvas that takes no more of what is read back', 'refuses', MAC_FIREFOX],
+]) {
+  const last = fault === 'gone' ? 0 : 1; // has the card drawn the picture with which it goes wrong?
+  test(`${what} is replaced by FFmpeg, and nothing is black`, async () => {
+    await browserFile();
+    const r = await drawn('h264.mp4', { parts: [{ startUs: 0, endUs: 2 * S }] }, 'card', { fault, after: 12 }, as);
+    assert.equal(r.how, 'ended');
+    assert.ok(r.copied > 0 && r.drawn === 12 + last, `${r.copied} ${r.drawn}`);
+    assert.equal(r.readBack, as === null ? 0 : r.drawn);
+    // FFmpeg starts from the clock, so what is on screen just then may come once more.
+    assert.ok(r.at.at(-1) > 1.5 * S && r.at.every((us, i) => i === 0 || us >= r.at[i - 1]), `${r.at}`);
+    assert.ok(r.lights.every((light) => light > 10), `${r.lights}`);
+    const still = await runWithCard(async (fault, as) => {
+      const engine = faulty({ draw: 'card' });
+      if (as !== null) engine.fail('screen', { fault: 'named', as });
+      const media = await engine.open(await bytes('h264.mp4'));
+      await media.frame(0);
+      engine.fail('screen', { fault, after: 0 });
+      const data = new Uint8Array(await pixels(await media.frame(1e6)).arrayBuffer());
+      const again = await media.frame(2e6, { edit: { look: 'film' } });
+      const { copied, drawn, readBack } = await engine.counts('screen');
+      engine.close();
+      return { light: data.reduce((sum, v, i) => (i % 4 === 3 ? sum : sum + v), 0) / (data.length * 0.75), width: again.width, copied, drawn, readBack };
+    }, fault, as);
+    assert.ok(still.light > 40, `${still.light}`);
+    assert.deepEqual([still.width, still.copied, still.drawn, still.readBack], [640, 2, 1 + last, as === null ? 0 : 1 + last]);
   });
-  assert.ok(still.light > 40, `${still.light}`);
-  assert.deepEqual([still.width, still.copied, still.drawn], [640, 2, 1]);
+}
+
+test('what is read back from the graphics card is the picture that others hand over, single and played', async () => {
+  await browserFile();
+  const lies = { startUs: 3 * S, endUs: 4 * S, atUs: 0, box: { x: 0.55, y: 0.45, width: 0.4, height: 0.5 } };
+  const parts = [{ startUs: 0, endUs: 0.6 * S }, { startUs: 3 * S, endUs: 3.6 * S }];
+  const blurred = { aspect: 1, parts: [{ startUs: 0, endUs: 2 * S, fit: 'blur' }] };
+  const cases = Object.entries({
+    'as it is': {},
+    'turned and flipped': { rotate: 1, flip: true },
+    'a piece, askew': { aspect: 9 / 16, zoom: 1.5, center: { x: 0.2, y: 0.9 }, tilt: 12 },
+    'blurred beside itself': blurred,
+    'on its way nearer': { ...blurred, zooms: [{ fromUs: 0, untilUs: 2 * S, x: 0.45, y: 0.1, width: 0.35, easeUs: 0.8 * S }] },
+    'in other colours, from black': { look: 'warm', contrast: 1.2, fadeInUs: 0.8 * S },
+    'covered': { covers: [{ startUs: 0, endUs: 2 * S, x: 0.1, y: 0.1, width: 0.3, height: 0.4, look: 'blur' }, { startUs: 0, endUs: 2 * S, x: 0.6, y: 0.5, width: 0.3, height: 0.4, look: 'blocks' }] },
+    'one part becomes the other': { parts: [parts[0], { ...parts[1], enter: { kind: 'dissolve', lengthUs: 0.4 * S } }] },
+    'one part pushes the other out': { parts: [parts[0], { ...parts[1], enter: { kind: 'push', from: 'bottom', lengthUs: 0.4 * S } }] },
+    'one lies on the other': { over: [{ ...lies, radius: 0.2 }] },
+    'one comes in over the other, all turned': { rotate: 1, over: [{ ...lies, radius: 0.2, enter: { kind: 'pop', durUs: 0.8 * S } }] },
+  });
+  const r = await runWithCard(async (cases, as) => {
+    const engines = [faulty({ draw: 'card' }), faulty({ draw: 'card' })];
+    for (const who of ['screen', 'player']) engines[1].fail(who, { fault: 'named', as });
+    const medias = await Promise.all(engines.map(async (engine) => engine.open(await bytes('h264.mp4'))));
+    const [box, S] = [{ maxWidth: 640, maxHeight: 640 }, 1e6];
+    const numbers = async (picture) => new Uint8Array(await pixels(picture).arrayBuffer());
+    /** How far two pictures are apart at most, in how many numbers by more than a step, and how much light there is in them. */
+    const apart = async (...pictures) => {
+      const [a, b] = await Promise.all(pictures);
+      let [most, many, light] = [a.length === b.length ? 0 : Infinity, 0, 0];
+      for (let i = 0; i < a.length; i++) {
+        const off = Math.abs(a[i] - b[i]);
+        most = Math.max(most, off);
+        if (off > 1) many++;
+        if (i % 4 < 3) light += a[i];
+      }
+      return { most, many: many / a.length, light: light / (a.length * 0.75) };
+    };
+    const [out, times] = [[], []];
+    for (const [what, edit] of cases) {
+      for (const us of [0.3 * S, 0.7 * S]) out.push([`${what}, at ${us}`, await apart(...medias.map((media) => media.frame(us, { edit, ...box }).then(numbers)))]);
+      // Paused, it makes those of half a second and leaves none out, however busy the machine is.
+      const played = await Promise.all(medias.map(async (media) => {
+        const all = new Map();
+        const playback = media.play(edit, { ...box, fromUs: 0.2 * S, onPicture: (picture, us) => all.set(us, numbers(picture)) });
+        playback.pause();
+        while (playback.picturesUntilUs < 0.7 * S && !playback.finished) await new Promise((resolve) => setTimeout(resolve, 10));
+        for (const { picture, atUs } of playback.pictures.splice(0, 12)) all.set(atUs, numbers(picture));
+        playback.stop();
+        await playback.done;
+        return all;
+      }));
+      times.push(played.map((all) => [...all.keys()].join()));
+      for (const [us, picture] of played[0]) out.push([`${what}, played at ${us}`, await apart(picture, played[1].get(us) ?? [])]);
+    }
+    // What was on its way when it stops is closed too, also a picture made of two.
+    const [, engine] = engines;
+    engine.fail('player', { fault: 'slow-card', ms: 60 });
+    const stopped = {};
+    for (const what of ['as it is', 'one part becomes the other', 'one lies on the other']) {
+      let first;
+      const isThere = new Promise((resolve) => (first = resolve));
+      const playback = medias[1].play(Object.fromEntries(cases)[what], { ...box, fromUs: 0.3 * S, onPicture: (picture) => (picture.close(), first()) });
+      await isThere;
+      playback.stop();
+      const how = await playback.done;
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      const { bitmaps, held } = await engine.counts('player');
+      stopped[what] = { how, bitmaps, held };
+    }
+    const counts = await Promise.all(engines.flatMap((engine) => ['screen', 'player'].map((who) => engine.counts(who))));
+    for (const engine of engines) engine.close();
+    return { out, times, stopped, counts: counts.map(({ copied, drawn, readBack, bitmaps, held }) => ({ copied, isDrawn: drawn > 0, readBack, bitmaps, held })) };
+  }, cases, MAC_FIREFOX);
+  if (process.env.LOOK) for (const [what, { most, many, light }] of r.out) console.log(what, most, many, light.toFixed(1));
+  // The card draws it from the other end, and rounds some numbers the other way there.
+  for (const [what, { most, many, light }] of r.out) assert.ok(most <= 8 && many < 1e-4 && light > 5, `${what}: up to ${most} apart, ${many} of all by more than 1, light ${light}`);
+  const half = Array.from({ length: 13 }, (_, i) => 0.2 * S + i * 40_000).join();
+  for (const [i, times] of r.times.entries()) assert.deepEqual(times, [half, half], cases[i][0]);
+  for (const [what, one] of Object.entries(r.stopped)) assert.deepEqual(one, { how: 'stopped', bitmaps: 0, held: 0 }, what);
+  const [screen, player, readScreen, readPlayer] = r.counts;
+  for (const usual of [screen, player]) assert.deepEqual(usual, { copied: 0, isDrawn: true, readBack: 0, bitmaps: 0, held: 0 });
+  for (const { readBack, ...read } of [readScreen, readPlayer]) assert.deepEqual([read, readBack > 2 * cases.length], [{ copied: 0, isDrawn: true, bitmaps: 0, held: 0 }, true]);
 });
 
 test('the graphics card is left alone where it is slow, and with what it cannot show', async () => {

@@ -5,7 +5,7 @@ import { isMadeRgb, matrixOf } from './codecs.js';
 import { BEFORE_SMALL, BEHIND, colourTables, cubicOf, placeBehind, placeOf } from './edit.js';
 import { Hider } from './hider.js';
 import { AREA, BICUBIC, cardError, CUBIC, SCALED, SPLINE, TENT } from './shaders.js';
-import { isSurface, spaceOf } from './transcode.js';
+import { breathe, isSurface, spaceOf } from './transcode.js';
 
 // What red and blue are of the light, by the name that a picture of the browser gives its matrix, and FFmpeg's number.
 const [HD, SD, WIDE] = [[0.2126, 0.0722], [0.299, 0.114], [0.2627, 0.0593]];
@@ -157,6 +157,16 @@ export function cardFor(stream, { draw } = {}) {
   return Math.max(stream.width, stream.height) <= shared.largest ? shared : null;
 }
 
+/** Which of its ways are Firefox's own no page can ask, only for the name. The one on an iPhone is Safari and does not say this. */
+export const isFirefox = () => /\bGecko\/\d/.test(globalThis.navigator?.userAgent);
+
+/**
+ * Whether a worker had better not ask for what WebGL has drawn by `transferToImageBitmap`. Firefox (162) reads all of it back while the
+ * worker waits. With little else to do that takes 40 ms on a Mac for 1280 x 720 and 60 to 80 for 1920 x 1080, on a busy one several
+ * times as much, and of 30 pictures a second some 20 came, or 4. On Linux it takes 5 and 9. `Card.readBack` goes another way.
+ */
+const isSlowToGive = () => isFirefox() && /\bMacintosh\b/.test(navigator.userAgent);
+
 /** Whether this worker currently holds a live shared WebGL 2 context. */
 export const hasSharedCard = () => Boolean(shared && !shared.released && !shared.gl.isContextLost());
 
@@ -251,21 +261,77 @@ class Card {
   }
 
   looking = null;
+  flat = null; // the canvas for what is read back, and its `pixels`
+  pixels = null;
   asked = []; // a fence behind each picture that the card may not have drawn yet
   released = false;
 
   /** Notes that a picture was asked for. */
   ask() {
     const { gl } = this;
-    this.asked.push(gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0));
+    const fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (fence !== null) this.asked.push(fence); // else nobody could say when it is done
     gl.flush();
   }
 
   /** Whether the card has so much to do that nothing more is to be asked for. The answer changes only between two tasks. */
   get isBusy() {
     const { gl, asked } = this;
-    while (asked.length > 0 && (this.released || gl.isContextLost() || gl.getSyncParameter(asked[0], gl.SYNC_STATUS) === gl.SIGNALED)) gl.deleteSync(asked.shift());
+    while (asked.length > 0 && (this.released || gl.isContextLost() || gl.getSyncParameter(asked[0], gl.SYNC_STATUS) !== gl.UNSIGNALED)) gl.deleteSync(asked.shift());
     return asked.length >= MOST_ASKED;
+  }
+
+  /**
+   * The picture that was just drawn, standing on its head, as an ImageBitmap, once the card has copied it into a buffer. Meanwhile the
+   * worker is free: only 2 to 5 ms of it are its own.
+   */
+  async readBack({ width, height }) {
+    const { gl } = this;
+    let [buffer, fence] = [null, null];
+    try {
+      buffer = gl.createBuffer();
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buffer);
+      gl.bufferData(gl.PIXEL_PACK_BUFFER, width * height * 4, gl.STREAM_READ);
+      gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      this.ask();
+      let state;
+      do {
+        await breathe(); // a timer that is set in another's turn waits for 4 ms, and here one would follow the other as long as it plays
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        this.check();
+        state = fence && gl.getSyncParameter(fence, gl.SYNC_STATUS);
+      } while (state === gl.UNSIGNALED);
+      if (state !== gl.SIGNALED) throw cardError('nothing says when it is read back');
+      if (this.flat?.canvas.width !== width || this.flat.canvas.height !== height) {
+        this.dropFlat();
+        this.flat = new OffscreenCanvas(width, height).getContext('2d', { alpha: false, willReadFrequently: true });
+        if (this.flat === null) throw cardError('no canvas');
+        this.pixels = new ImageData(width, height);
+      }
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, buffer);
+      gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, this.pixels.data);
+      const error = gl.getError(); // else the picture before would come once more
+      this.check();
+      if (error !== gl.NO_ERROR) throw cardError(`WebGL ${error}`);
+      // Not `createImageBitmap`, which has the page itself copy what a worker gives it, and waits for that.
+      this.flat.putImageData(this.pixels, 0, 0);
+      if (this.flat.isContextLost?.()) throw cardError('the canvas has gone');
+      return this.flat.canvas.transferToImageBitmap();
+    } catch (error) {
+      this.dropFlat(); // in whatever state it is
+      this.check();
+      throw error.outside ? error : cardError(error.message);
+    } finally {
+      gl.deleteSync(fence);
+      gl.deleteBuffer(buffer);
+    }
+  }
+
+  dropFlat() {
+    if (this.flat !== null) this.flat.canvas.width = this.flat.canvas.height = 0;
+    this.flat = this.pixels = null;
   }
 
   /** Until it is no longer busy. */
@@ -289,6 +355,7 @@ class Card {
     const { gl, asked } = this;
     while (asked.length > 0) gl.deleteSync(asked.shift());
     this.canvas.width = this.canvas.height = 0;
+    this.dropFlat();
     if (shared === this) shared = null;
     if (!gl.isContextLost()) gl.getExtension('WEBGL_lose_context')?.loseContext();
   }
@@ -382,8 +449,8 @@ export class Painter {
   }
 
   /**
-   * The picture as `part` of `edit` shows it, with that much `light`, as an ImageBitmap; `fine`: scaled as in an export. `view`: the
-   * piece of that which alone is seen (see `viewsOf`), or null. `covers`: those that lie on it (see `coversAt`).
+   * The picture as `part` of `edit` shows it, with that much `light`, as an ImageBitmap or the promise of one; `fine`: scaled as in an
+   * export. `view`: the piece of that which alone is seen (see `viewsOf`), or null. `covers`: those that lie on it (see `coversAt`).
    */
   paint(edit, part, size, light, { fine = false, view = null, covers = [] } = {}) {
     const { card, picture } = this;
@@ -404,14 +471,17 @@ export class Painter {
       gl.drawingBufferColorSpace = space;
       if (gl.drawingBufferColorSpace !== space) throw cardError(`no canvas in ${space}`);
     }
+    // Rows are read from the bottom up, so there the first one is drawn at the bottom.
+    const isRead = isSlowToGive() && space === 'srgb';
+    const across = (x, y, from) => (isRead ? [x, -y, y + from] : [x, y, from]);
     gl.viewport(0, 0, size.width, size.height);
     const key = colourKey(part);
     if (key !== null) this.useTables(key, part);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, texture);
     const { ax, bx, cx, ay, by, cy, piece } = placeOf(stream, edit, part, size, picture, view);
-    gl.uniform3f(at.placeX, ax, bx, cx);
-    gl.uniform3f(at.placeY, ay, by, cy);
+    gl.uniform3f(at.placeX, ...across(ax, bx, cx));
+    gl.uniform3f(at.placeY, ...across(ay, by, cy));
     gl.uniform4f(at.piece, ...piece);
     const pixels = [Math.hypot(ax / size.width, bx / size.height) * picture.width, Math.hypot(ay / size.width, by / size.height) * picture.height];
     gl.uniform2f(at.pixels, Math.max(1, pixels[0]), Math.max(1, pixels[1]));
@@ -423,8 +493,8 @@ export class Painter {
     gl.uniform1i(at.isBlurred, behind !== null);
     if (behind !== null) {
       const { place } = behind;
-      gl.uniform3f(at.behindX, place.ax, place.bx, place.cx);
-      gl.uniform3f(at.behindY, place.ay, place.by, place.cy);
+      gl.uniform3f(at.behindX, ...across(place.ax, place.bx, place.cx));
+      gl.uniform3f(at.behindY, ...across(place.ay, place.by, place.cy));
     }
     gl.uniform1i(at.tabled, key !== null);
     gl.uniformMatrix3fv(at.toYuv, false, toYuv(matrix));
@@ -436,11 +506,13 @@ export class Painter {
     if (edit.way) { // nobody sees more of it, and it may be small in there
       const [left, right] = [Math.floor(view.x) - 1, Math.ceil(view.x + view.width) + 1];
       const [top, bottom] = [Math.floor(view.y) - 1, Math.ceil(view.y + view.height) + 1];
+      if (isRead) gl.clear(gl.COLOR_BUFFER_BIT); // of the picture before, which a bitmap would have taken along
       gl.enable(gl.SCISSOR_TEST);
-      gl.scissor(left, size.height - bottom, right - left, bottom - top);
+      gl.scissor(left, isRead ? top : size.height - bottom, right - left, bottom - top);
     }
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.disable(gl.SCISSOR_TEST);
+    if (isRead) return card.readBack(size);
     let bitmap = null;
     try {
       bitmap = canvas.transferToImageBitmap();

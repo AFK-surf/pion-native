@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { cardFor, Painter, releaseSharedCard } from '../src/card.js';
 import { bridgeEncoderFor, bridgeRangeMatches, Decoder, decoderFor, encoderFor, h264SpsInfo, hevcSpsInfo, inOrder, isBrokenEncoder, nextEncoder, normalizeBridgeChunk, readEncoderMemory, rememberBrokenEncoder, rememberGoodEncoder, resetBrokenEncoders, seedEncoderMemory } from '../src/codecs.js';
 import { copiedPictures, estimateEncodedSpanBytes, isHevcBridgeWorthwhile, largestSize, packetsOf, planCopy, probeBridgeFullRange, soundStays } from '../src/copy.js';
 import { cellsOf, coverContains, coverGrid, coverRect, coverStrength, heldBy } from '../src/cover.js';
@@ -24,9 +25,11 @@ import { Duck, DUCK_WARMUP_SPANS_US, heard, Mix, mixFor } from '../src/mix.js';
 import { boxAround, easePopEnter, isMoving, motionAt, motionDurs, poseAt, restOf } from '../src/motion.js';
 import { biquadCoeffs, LOUDNESS_RATE, LoudnessMeter } from '../src/loudness.js';
 import { Pace } from '../src/pace.js';
+import { play } from '../src/play.js';
 import { Playback } from '../src/playback.js';
 import { Preview } from '../src/preview.js';
 import { samplesOf, Thinner } from '../src/samples.js';
+import { Sides } from '../src/side.js';
 import { AAC_FRAME_SAMPLES, extractAudioSpecificConfig, readSoundCalibration, resetSoundEncoderCache, seedSoundCalibration, snapAudioBitRate, SoundEncoder, warmSoundEncoder } from '../src/sound-encoder.js';
 import { Timeline } from '../src/timeline.js';
 import { isCutShort, isIndexCutOff } from '../src/whole.js';
@@ -7153,4 +7156,279 @@ test('isConstrainedMemory ignores desktop viewports and scaled CSS screens while
     matchMedia: (q) => ({ matches: q === '(pointer: coarse)' }),
     screen: { width: 1024, height: 1366 },
   })), true);
+});
+
+// How browsers call themselves. The Firefox on an iPhone or an iPad is Safari.
+const LIKE = 'AppleWebKit/605.1.15 (KHTML, like Gecko)';
+const MAC_FIREFOX = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:162.0) Gecko/20100101 Firefox/162.0';
+const FIREFOXES = [
+  MAC_FIREFOX,
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:162.0) Gecko/20100101 Firefox/162.0',
+  'Mozilla/5.0 (X11; Linux x86_64; rv:162.0) Gecko/20100101 Firefox/162.0',
+  'Mozilla/5.0 (Android 16; Mobile; rv:162.0) Gecko/162.0 Firefox/162.0',
+];
+const OTHERS = [
+  `Mozilla/5.0 (iPhone; CPU iPhone OS 26_2 like Mac OS X) ${LIKE} FxiOS/162.0 Mobile/15E148 Safari/605.1.15`,
+  `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) ${LIKE} FxiOS/162.0 Safari/605.1.15`, // on an iPad
+  `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) ${LIKE} Version/27.0 Safari/605.1.15`,
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36',
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0',
+  undefined,
+];
+const SHOWN = { codec: 'avc1.64001f', width: 1280, height: 720, sarNum: 1, sarDen: 1, rotation: 0, matrix: 1, primaries: 1, fullRange: false, hdr: false, fpsNum: 30, fpsDen: 1 };
+
+/**
+ * Runs `f(called, made)` as if in a worker of a browser with a graphics card, which only answers: what `does` says, and else what a card
+ * says that has done all. `called` changes the name of the browser, and `made` are the pictures that were made and not closed yet, each
+ * with its `source`.
+ */
+async function inBrowser(does, f) {
+  const made = new Set();
+  class ImageBitmap {
+    constructor(source) {
+      Object.assign(this, { source });
+      made.add(this);
+    }
+
+    close() {
+      made.delete(this);
+    }
+  }
+  const gl = new Proxy({
+    drawingBufferColorSpace: 'srgb', isContextLost: () => false, getExtension: () => null, getError: () => 'NO_ERROR',
+    getParameter: (what) => (what === 'RENDERER' ? 'Apple M5 Pro' : 16_384), getSyncParameter: () => 'SIGNALED', ...does,
+  }, { get: (own, name) => (name in own ? own[name] : /^[A-Z]/.test(name) ? name : () => ({})) });
+  const own = {
+    ImageBitmap,
+    createImageBitmap: async (source) => new ImageBitmap(source.constructor.name),
+    ImageData: class {
+      constructor(width, height) {
+        this.data = new Uint8ClampedArray(width * height * 4);
+      }
+    },
+    VideoFrame: class VideoFrame {
+      close() {}
+    },
+    OffscreenCanvas: class {
+      constructor(width, height) {
+        Object.assign(this, { width, height, source: 'the canvas of the card' });
+      }
+
+      getContext(kind) {
+        if (kind === 'webgl2') return gl;
+        return {
+          canvas: this, drawImage() {}, getImageData: (x, y, width, height) => ({ data: new Uint8ClampedArray(width * height * 4) }),
+          putImageData: ({ data }) => (this.source = `a canvas with ${data.at(-1)}`),
+        };
+      }
+
+      transferToImageBitmap() {
+        return new ImageBitmap(this.source);
+      }
+    },
+  };
+  const before = ['navigator', ...Object.keys(own)].map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)]);
+  const put = (name, value) => Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+  try {
+    for (const [name, value] of Object.entries(own)) put(name, value);
+    return await f((userAgent) => put('navigator', userAgent === null ? undefined : { userAgent }), made);
+  } finally {
+    releaseSharedCard();
+    for (const [name, one] of before) {
+      if (one) Object.defineProperty(globalThis, name, one);
+      else delete globalThis[name];
+    }
+  }
+}
+
+/** What the page gets of `count` pictures that FFmpeg makes: `onPicture` hears of each, as `what`. */
+async function playedByFilters(count, onPicture, signal) {
+  const pictures = Array.from({ length: count }, (_, number) => ({ number, matrix: 1, planes: [{ offset: 0, stride: 16 }, { offset: 256, stride: 8 }, { offset: 320, stride: 8 }] }));
+  const job = { pull: () => pictures.shift() ?? false, step: () => STEP.DONE, hurry: () => 0, close() {} };
+  await play({ openJob: () => job, heap: new Uint8Array(384) }, {
+    inputs: [{ blob: null, stream: SHOWN, decoder: null, sound: null }], ofPart: () => 0, joined: false, stream: SHOWN, edit: complete({}, 2 * S),
+    size: { width: 16, height: 16, fpsNum: 30, fpsDen: 1 }, hasSound: false, fromNumber: 0, playhead: { us: 0 }, signal, tell: ({ picture }) => picture && onPicture(picture),
+  });
+}
+
+test('what FFmpeg makes plays as ImageBitmaps in Firefox, where WebGPU takes no VideoFrame, and elsewhere as VideoFrames', () => inBrowser({}, async (called) => {
+  for (const userAgent of [...FIREFOXES, ...OTHERS, null]) {
+    called(userAgent);
+    const got = [];
+    await playedByFilters(2, (picture) => got.push(picture.constructor.name));
+    assert.deepEqual(got, Array(2).fill(FIREFOXES.includes(userAgent) ? 'ImageBitmap' : 'VideoFrame'), userAgent);
+  }
+}));
+
+test('after a stop no more pictures are made for a page that wants none', () => inBrowser({}, async (called) => {
+  for (const userAgent of [MAC_FIREFOX, null]) {
+    called(userAgent);
+    const [stop, got] = [new AbortController(), []];
+    await assert.rejects(playedByFilters(9, (picture) => {
+      got.push(picture);
+      if (got.length === 3) stop.abort(new Error('enough'));
+    }, stop.signal), { message: 'enough' });
+    assert.equal(got.length, 3);
+  }
+}));
+
+test('a picture that is made as the stop comes is closed, and the page does not get it', () => inBrowser({}, async (called, made) => {
+  called(MAC_FIREFOX);
+  const [stop, got] = [new AbortController(), []];
+  const make = createImageBitmap;
+  globalThis.createImageBitmap = async (source) => {
+    const picture = await make(source);
+    if (made.size === 3) stop.abort(new Error('enough'));
+    return picture;
+  };
+  await assert.rejects(playedByFilters(9, (picture) => got.push(picture), stop.signal), { message: 'enough' });
+  assert.deepEqual([got.length, [...made]], [2, got]);
+}));
+
+test('only in Firefox on a Mac is a picture read back from the card, by a buffer and while the worker goes on', async () => {
+  // What the card keeps until it is told not to, and the reads that it was asked for, each into the buffer that was bound then.
+  const [kept, reads] = [new Set(), []];
+  let [bound, isLost, error, fences] = [null, false, 'NO_ERROR', 'there'];
+  const make = () => {
+    const one = {};
+    kept.add(one);
+    return one;
+  };
+  const drop = (one) => kept.delete(one);
+  const does = {
+    createBuffer: make, deleteBuffer: drop, deleteSync: drop, isContextLost: () => isLost, getError: () => error,
+    fenceSync: () => (fences === 'none' ? null : make()),
+    getSyncParameter(fence) {
+      if (fence === null) throw new TypeError('no fence');
+      return fences === 'dumb' ? null : reads.every(({ isDone }) => isDone) ? 'SIGNALED' : 'UNSIGNALED';
+    },
+    bindBuffer: (_, buffer) => (bound = buffer),
+    readPixels: (...args) => reads.push({ args, buffer: bound, isDone: false }),
+    getBufferSubData: (_, from, data) => error === 'NO_ERROR' && data.fill(reads.findIndex(({ buffer }) => buffer === bound)),
+  };
+  await inBrowser(does, async (called, made) => {
+    const edit = complete({}, S);
+    const size = { width: 64, height: 36 };
+    const open = (stream = SHOWN) => {
+      const painter = new Painter(cardFor(stream));
+      painter.load({ visibleRect: { width: 1280, height: 720 }, colorSpace: { matrix: 'bt709' }, format: null }, stream);
+      kept.clear(); // what it has for good
+      return { card: painter.card, paint: (as = size) => painter.paint(edit, edit.parts[0], as, 1) };
+    };
+    for (const userAgent of [...FIREFOXES.slice(1), ...OTHERS, null]) {
+      called(userAgent);
+      assert.equal(open().paint().source, 'the canvas of the card', userAgent);
+    }
+    called(MAC_FIREFOX);
+    // The canvas for what is read back has not the colours of these.
+    assert.equal(open({ ...SHOWN, primaries: 12 }).paint().source, 'the canvas of the card');
+    assert.equal(reads.length, 0);
+    made.clear();
+
+    const { card, paint } = open();
+    assert.equal(card.isBusy, false);
+    const pictures = [paint(), paint(), paint()]; // each while the card still has the ones before to do
+    assert.deepEqual(reads.map(({ args }) => args), Array(3).fill([0, 0, 64, 36, 'RGBA', 'UNSIGNED_BYTE', 0]));
+    assert.equal(card.isBusy, true);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(made.size, 0, 'a picture that the card has not drawn yet');
+    for (const read of reads) read.isDone = true;
+    assert.deepEqual((await Promise.all(pictures)).map(({ source }) => source), ['a canvas with 0', 'a canvas with 1', 'a canvas with 2']);
+    assert.deepEqual([card.isBusy, kept.size], [false, 0]);
+    for (const { width, height } of [{ width: 64, height: 20 }, { width: 30, height: 20 }]) {
+      const picture = paint({ width, height });
+      reads.at(-1).isDone = true;
+      await picture;
+      assert.deepEqual([card.flat.canvas.width, card.flat.canvas.height, card.pixels.data.length], [width, height, width * height * 4]);
+    }
+    card.release();
+    assert.deepEqual([card.flat, card.pixels], [null, null]);
+
+    const [Numbers, { getContext, transferToImageBitmap }] = [ImageData, OffscreenCanvas.prototype];
+    const fails = () => {
+      throw new RangeError('no room');
+    };
+    // The next canvas for what is read back does as `does` says.
+    const flat = (does) => (OffscreenCanvas.prototype.getContext = function (kind) {
+      return does && { ...getContext.call(this, kind), ...does };
+    });
+    for (const [what, goesWrong, isBefore = false] of [
+      ['no memory', () => (error = 'OUT_OF_MEMORY')],
+      ['released', () => releaseSharedCard()],
+      ['gone', () => (isLost = true)],
+      ['no fence', () => (fences = 'none'), true],
+      ['a fence that says nothing', () => (fences = 'dumb')],
+      ['no canvas', () => flat(null)],
+      ['no room for the numbers', () => (globalThis.ImageData = fails)],
+      ['a canvas that takes none', () => flat({ putImageData: fails })],
+      ['a canvas that has gone', () => flat({ isContextLost: () => true })],
+      ['a canvas that gives none', () => (OffscreenCanvas.prototype.transferToImageBitmap = fails)],
+    ]) {
+      const { card, paint } = open();
+      const isRight = async (picture) => {
+        reads.at(-1).isDone = true;
+        assert.equal((await picture).source, `a canvas with ${reads.length - 1}`, what);
+      };
+      await isRight(paint());
+      made.clear();
+      if (isBefore) goesWrong();
+      const picture = paint({ width: 64, height: 20 });
+      if (!isBefore) goesWrong();
+      reads.at(-1).isDone = true;
+      await assert.rejects(picture, { outside: 'draw' }, what); // so FFmpeg goes on in its place
+      assert.deepEqual([card.isBusy, made.size, kept.size, card.flat, card.pixels], [false, 0, 0, null, null], what);
+      [isLost, error, fences] = [false, 'NO_ERROR', 'there'];
+      globalThis.ImageData = Numbers;
+      Object.assign(OffscreenCanvas.prototype, { getContext, transferToImageBitmap });
+      await isRight(open().paint()); // and once all is well the card is of use again
+    }
+  });
+});
+
+test('all pictures of a frame are asked of the card before one is waited for, and none stays open where one fails', async () => {
+  const names = ['played', 'beside', 'above'];
+  const run = async (failing, { how = { kind: 'dissolve' }, over = true } = {}) => {
+    const [asked, open, said, hows] = [[], new Set(), [], []];
+    let give;
+    const all = new Promise((resolve) => (give = resolve));
+    const picture = (name) => {
+      open.add(name);
+      return { name, close: () => open.delete(name) };
+    };
+    const paint = (name) => () => {
+      asked.push(name);
+      return all.then(() => {
+        if (name === failing) throw new Error(name);
+        return picture(name);
+      });
+    };
+    const joined = (what) => (one, other, how) => {
+      one.close();
+      other.close();
+      if (what === failing) throw new Error(what);
+      hows.push(how);
+      return picture(`${what} ${one.name} and ${other.name}`);
+    };
+    const [played, beside, above] = names.map(paint);
+    const drawn = Sides.prototype.draw.call({
+      pass() {}, take: () => ({ how, side: how && { paint: beside }, over: over ? { paint: above, how: { radius: 2 } } : null, light: 0.5 }), drawn: Sides.prototype.drawn,
+      joiner: { join: joined('join'), cover: joined('cover') },
+      goOn(number) {
+        if (failing === 'next') throw new Error(failing); // the one after it cannot be had, or a stop came
+        said.push(number);
+      },
+    }, 7, played);
+    const askedAtOnce = [...asked];
+    give();
+    const { name } = await drawn.catch((error) => ({ name: error }));
+    return { askedAtOnce, name: name.message ?? name, open: [...open], said, hows };
+  };
+  const whole = 'cover join played and beside and above';
+  assert.deepEqual(await run(null), { askedAtOnce: names, name: whole, open: [whole], said: [7], hows: [{ kind: 'dissolve' }, { radius: 2, light: 0.5 }] });
+  assert.deepEqual((await run(null, { how: null })).open, ['cover played and above']);
+  assert.deepEqual((await run(null, { over: false })).open, ['join played and beside']);
+  for (const failing of [...names, 'join', 'cover', 'next']) {
+    const { hows, ...left } = await run(failing);
+    assert.deepEqual(left, { askedAtOnce: names, name: failing, open: [], said: [] }, failing);
+  }
 });

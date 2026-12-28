@@ -12,7 +12,7 @@ import { openOutput } from './files.js';
 import { atCut, besideAt, besideEdit, canvasOf, complete, editedSize, fadedTo, fitInside, joinOf, outputRate, overAt, picturesAsNeeded, shownAt, withPictures } from './edit.js';
 import { decoderFor, inOrder, nextEncoder, readEncoderMemory, rememberBrokenEncoder, rememberGoodEncoder, seedEncoderMemory } from './codecs.js';
 import { makeGif } from './gif.js';
-import { canvasSpace, Joiner } from './join.js';
+import { allOf, canvasSpace, Joiner } from './join.js';
 import { play } from './play.js';
 import { Preview } from './preview.js';
 import { samplesOf } from './samples.js';
@@ -329,15 +329,6 @@ async function completed(file, given) {
 const sourceOf = (file, shown) => sourcesOf(file).find((one) => file.files === undefined || one.number === shown.part.file);
 /** The Preview for that use: among joined files a picture is another one than alone. */
 const useOf = (use, edit) => (edit.canvas === null ? use : `${use} joined`);
-
-/** What all of them give; where one fails, the pictures of the others are closed. */
-async function allOf(pictures) {
-  const made = await Promise.allSettled(pictures);
-  const failed = made.find(({ status }) => status === 'rejected');
-  if (failed === undefined) return made.map(({ value }) => value);
-  for (const { value } of made) value?.close();
-  throw failed.reason;
-}
 
 const letGo = (opening) => opening?.then((p) => {
   livePreviews.delete(p);

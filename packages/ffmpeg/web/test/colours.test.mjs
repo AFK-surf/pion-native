@@ -417,3 +417,61 @@ test('it keeps them where the browser squashes full range too, as Firefox does o
     await page.run(() => unsquash());
   }
 });
+
+const MAC_FIREFOX = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:162.0) Gecko/20100101 Firefox/162.0';
+
+test('what is read back from the graphics card, as in Firefox on a Mac, has the colours of the film and lies the right way up', async () => {
+  await film('four.mkv', LARGE, 1);
+  await exported('four.mkv', 'four.mp4');
+  // The film is turned, which puts its first colour at the top, and all of it lies on itself, upright and small, at the right.
+  const box = { x: 0.55, y: 0.05, width: 0.4, height: 0.4 * (9 / 16) ** 2 };
+  const edit = { rotate: 1, over: [{ startUs: 0, endUs: S, atUs: 0, box }] };
+  const places = [...PATCHES.map((_, i) => [0.25, (i + 0.5) / PATCHES.length]), ...PATCHES.map((_, i) => [box.x + (box.width * (i + 0.5)) / PATCHES.length, box.y + box.height / 2])];
+  const withCard = await launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
+  try {
+    const page = await withCard.page(`http://localhost:${server.address().port}/test/engine.html`);
+    await page.until(() => window.ready);
+    const [usual, read] = await page.run(async (edit, places, names) => {
+      const Real = Worker;
+      window.Worker = class extends Real {
+        constructor(url, options) {
+          super(String(url).replace('/src/worker.js', '/test/worker.js'), options);
+        }
+      };
+      const engines = names.map(() => new Engine({ prefer: { draw: 'card' } }));
+      for (const engine of engines) for (const who of ['screen', 'player']) engine[who].start();
+      window.Worker = Real;
+      return Promise.all(engines.map(async (engine, i) => {
+        const workers = ['screen', 'player'].map((who) => engine[who].worker);
+        if (names[i]) for (const worker of workers) worker.postMessage({ fault: 'named', as: names[i] });
+        const media = await engine.open(await (await fetch('/media/four.mp4')).blob());
+        const coloursOf = (picture) => {
+          const [width, height] = [picture.displayWidth ?? picture.width, picture.displayHeight ?? picture.height];
+          const c = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
+          c.drawImage(picture, 0, 0);
+          picture.close();
+          return places.map(([x, y]) => [...c.getImageData(x * width, y * height, 1, 1).data.slice(0, 3)]);
+        };
+        const box = { maxWidth: 640, maxHeight: 640 };
+        const still = coloursOf(await media.frame(500_000, { edit, ...box }));
+        let playing;
+        await media.play(edit, { ...box, onPicture: (picture) => (playing = coloursOf(picture)) }).done;
+        const counts = await Promise.all(workers.map((worker) => new Promise((resolve) => {
+          worker.addEventListener('message', ({ data }) => data.fault === 'counts' && resolve(data));
+          worker.postMessage({ fault: 'counts' });
+        })));
+        engine.close();
+        return { still, playing, drawn: counts.map(({ drawn }) => drawn), readBack: counts.map(({ readBack }) => readBack) };
+      }));
+    }, edit, places, [null, MAC_FIREFOX]);
+    if (process.env.LOOK) console.log(JSON.stringify({ usual, read }));
+    assert.deepEqual([usual.readBack, read.readBack], [[0, 0], read.drawn]);
+    assert.ok([...usual.drawn, ...read.drawn].every((drawn) => drawn > 0), JSON.stringify([usual.drawn, read.drawn]));
+    for (const how of ['still', 'playing']) {
+      assert.ok(isNear(read[how], [PATCHES, PATCHES], 7), `${how}: ${JSON.stringify(read[how])}`);
+      assert.ok(isNear(read[how], usual[how], 2), `${how}: ${JSON.stringify([read[how], usual[how]])}`);
+    }
+  } finally {
+    await withCard.close();
+  }
+});

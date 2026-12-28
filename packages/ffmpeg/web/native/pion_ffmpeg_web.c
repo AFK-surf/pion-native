@@ -1681,6 +1681,12 @@ static int64_t frame_at(const job_t *j, int64_t us) {
     return av_rescale_q_rnd(us + j->later_us, US, av_inv_q(j->fps), AV_ROUND_NEAR_INF);
 }
 
+// Like eof_action=pass in videoFilters, keep frame zero at the end of a very short edit.
+static int64_t frames_through_part(const job_t *j, int64_t us) {
+    const int64_t end = frame_at(j, us);
+    return j->part + 1 == j->n_parts ? FFMAX(end, 1) : end;
+}
+
 // The first piece that is seen in frame `number` or behind it, or NULL.
 static const piece_t *piece_from(const job_t *j, int64_t number) {
     int from = 0, until = j->n_pieces;
@@ -1782,7 +1788,7 @@ static int shape_video(job_t *j, AVFrame *f) {
     if (j->n_pieces > 0) {
         first = frame_at(j, f->pts);
         const piece_t *p = piece_from(j, first);
-        is_near = p != NULL && p->first < frame_at(j, part_end(j));
+        is_near = p != NULL && p->first < frames_through_part(j, part_end(j));
         end_shown(j, first);
     }
     if (!is_near && j->shown == NULL) {
@@ -1811,7 +1817,7 @@ static int end_video(job_t *j, int64_t us) {
     if (j->shown == NULL) {
         return chain_close(&j->video, us);
     }
-    end_shown(j, frame_at(j, us));
+    end_shown(j, frames_through_part(j, us));
     j->close_us = us;
     return 0;
 }

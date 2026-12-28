@@ -474,6 +474,18 @@ test('a zoom that cannot be is refused, and what it leaves out is filled in', ()
   assert.equal(picturesStay(stream, complete({ zooms: [zoom] }, 10 * S)), false);
 });
 
+test('a lone picture has the zoom at zero even when the whole edit rounds to zero frames', () => {
+  const size = { fpsNum: 30, fpsDen: 1 };
+  const box = { x: 0.5, y: 0.25, width: 0.5 };
+  for (const fromUs of [0, 1]) {
+    const zooms = [{ fromUs, untilUs: 7333, easeUs: 0, ...box }];
+    const edit = complete({ zooms }, 7333);
+    assert.deepEqual(jobViews(edit, size), fromUs === 0 ? [{ first: 0, end: 1, ...box }] : []);
+    assert.equal(viewsOf(edit, size)(0) !== null, fromUs === 0);
+    assert.deepEqual(jobViews(complete({ zooms }, S), size), []); // an ordinary edit still rounds
+  }
+});
+
 test('a zoom begins and ends with the frames that a part with its times has, and moves by the time of each', () => {
   for (const size of [{ fpsNum: 30, fpsDen: 1 }, { fpsNum: 30000, fpsDen: 1001 }, { fpsNum: 60, fpsDen: 1 }, { fpsNum: 12, fpsDen: 1 }]) {
     for (const [fromUs, untilUs] of [[S, 2 * S], [1_016_066, 1_983_400], [1_016_067, 1_983_401], [0, 40_000], [S, S + 1]]) {

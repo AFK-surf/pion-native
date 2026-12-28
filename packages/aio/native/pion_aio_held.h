@@ -101,7 +101,7 @@ static atomic_flag g_relief_said = ATOMIC_FLAG_INIT;
 static void say_no_relief(void) {
   lock_none(); /* each time, though only the first one says it */
   if (!atomic_flag_test_and_set(&g_relief_said))
-    say("aio: one task holds up all others of its thread, and the system has no thread for them. They wait until it is through, or there is one.\n");
+    say("aio: one task holds up all others of its thread, and the system has no thread or no descriptor for them. They wait until it is through, or there is one.\n");
 }
 /* Of a thread that an Io hired, once it has all it needs: from here on another one may take over. */
 static void helm_begin(int strict) {
@@ -230,6 +230,17 @@ static int64_t held_wait(int held) {
   if (g_held_wait > HELD_MOST) g_held_wait = HELD_MOST;
   return g_held_wait;
 }
+#ifdef PION_AIO_TESTING
+/* In ns, and from here on as if whoever is called were there at once: else a slow machine alone makes it long. */
+int64_t pion_aio_test_held_wait(void);
+int64_t pion_aio_test_held_wait(void) {
+  pthread_mutex_lock(&g_watch_lock);
+  g_helm_took = 0;
+  int64_t wait = g_held_wait;
+  pthread_mutex_unlock(&g_watch_lock);
+  return wait;
+}
+#endif
 /* A thread has to come for each that wants one. It takes no others: these would wait for one that never comes, once the system has none
  * for them. With `g_watch_lock`, but not while it calls them. */
 static void helms_call(void) {
@@ -354,7 +365,8 @@ static int helm_takes(const sched *whose, int64_t call, int needs_ring) {
   if (s && !s->wants) s = NULL;
 #ifdef __linux__
   if (s && needs_ring && new_r.fd < 0) {
-    if (s->wants == call) s->wants = 0;
+    if (s->wants == call) s->wants = 0; /* a later look tries again, and none comes sooner for that */
+    g_held_wait = HELD_MOST;
     pthread_mutex_unlock(&g_watch_lock);
     say_no_relief();
     return 0;

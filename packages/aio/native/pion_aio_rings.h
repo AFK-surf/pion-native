@@ -296,19 +296,10 @@ static void ring_cancel_all(ring *r, int32_t ops) { /* `ops`: of so many tasks. 
     }
   }
 }
-#ifdef PION_AIO_TESTING
-static _Atomic int32_t g_no_ring_relief;
-void pion_aio_test_no_ring_relief(int32_t yes);
-void pion_aio_test_no_ring_relief(int32_t yes) { atomic_store(&g_no_ring_relief, yes); }
-#define NO_RING_RELIEF() atomic_load(&g_no_ring_relief)
-#else
-#define NO_RING_RELIEF() 0
-#endif
 /* A clean `OF_TASKS` ring with DEFER_TASKRUN for a relief thread, with no wake_fd armed in it. */
 static int32_t ring_for_relief(ring *out) {
   memset(out, 0, sizeof *out);
   out->fd = -1;
-  if (NO_RING_RELIEF()) return -EMFILE;
   kept *x = ring_take(OF_TASKS, ROOM(256), ROOM(8192));
   if (x) {
     if (x->armed) ring_cancel_all(&x->r, 0);

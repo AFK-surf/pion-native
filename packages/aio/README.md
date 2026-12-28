@@ -551,8 +551,9 @@ io_uring on Linux 6.1.7 and later) and on macOS since 0.14.1, and on Windows sin
   no memory to wait with. While one of the held thread's is there nobody takes over, and the others wait until that thread comes
   back (after 0.14.2). To see that, the other thread reads in `/proc` what still waits in that ring. When it cannot, since `/proc` is
   not there or the program has no descriptor left, nobody takes over either.
-- Meanwhile such a task has a thread for itself, as with `Threads`. If the system has none left the others go on waiting, and a line on
-  stderr says so. For those who wait 40 ms are a long time all the same: what may take that long still belongs into `io.blocking`.
+- Meanwhile such a task has a thread for itself, as with `Threads`. If the system has none left, or with io_uring no descriptor for the
+  ring of that thread, the others go on waiting, and a line on stderr says so. For those who wait 40 ms are a long time all the same: what
+  may take that long still belongs into `io.blocking`.
 
 ### `Fibers` on Windows
 

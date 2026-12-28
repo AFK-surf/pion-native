@@ -68,7 +68,7 @@ export class Playback {
 
   /**
    * `make({ signal, onProgress, fromUs, without })` starts what is in play.js, at a time that `align` gave, `without` what
-   * the browser failed at: 'decode' or 'draw';
+   * the browser failed at: 'draw', 'decode', or the number of a file it could not decode.
    * `tellPlayhead(us, moving)` keeps it going. `hasSound(fromUs)` says whether anything is heard from there on.
    */
   constructor({ context, fromUs, align, lengthUs, hasSound, make, tellPlayhead, onPicture, onState, takesOver = null, shiftUs = 0, loudAt = 0, onReady = null }) {
@@ -95,8 +95,9 @@ export class Playback {
       (error) => {
         if (this.finished || this.yielding || signal !== this.abort.signal) return;
         const { outside } = error;
-        if ((outside !== 'decode' && outside !== 'draw') || without.includes(outside)) return this.finish('stopped', error);
-        // The browser said it can do this and then could not: FFmpeg goes on from here.
+        // FFmpeg can take over for this file alone. Another file (AV1) may need the browser.
+        const failed = outside === 'decode' ? error.file ?? outside : outside;
+        if ((outside !== 'decode' && outside !== 'draw') || without.includes(failed)) return this.finish('stopped', error);
         const at = this.positionUs;
         this.halt();
         this.drop();
@@ -104,7 +105,7 @@ export class Playback {
         // page has by now. Only one drawn on a card that was lost may be gone, and is given again.
         this.leastUs = outside === 'draw' ? Math.max(this.leastUs, this.shownUs) : this.unseenUs;
         if (!this.paused) this.say('waiting');
-        this.start(at, [...without, outside]);
+        this.start(at, [...without, failed]);
       },
     );
     this.watch();

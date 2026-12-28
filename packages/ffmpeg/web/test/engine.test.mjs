@@ -2819,6 +2819,28 @@ test('an encoder of the browser that fails tries other H.264 configs before fall
   }
 });
 
+test('a decoder failing in one file does not leave another without its only decoder', async () => {
+  await browserFile();
+  const result = await page.run(async () => {
+    const engine = faulty();
+    try {
+      const first = await engine.open(await bytes('h264.mp4'));
+      const last = await engine.open(await bytes('av1-bt709.mp4'));
+      const reel = engine.join({ 7: first, 0: last });
+      engine.fail('player', { fault: 'dies', after: 3, of: 1 });
+      const parts = [{ file: 7, startUs: 0, endUs: 800_000 }, { file: 0, startUs: 0, endUs: last.durationUs }];
+      const at = [];
+      const how = await reel.play({ parts }, { onPicture: (picture, us) => (picture.close(), at.push(us)) }).done;
+      return { how, at };
+    } finally {
+      engine.close();
+    }
+  });
+  assert.equal(result.how, 'ended');
+  assert.ok(result.at.at(-1) >= 800_000, result.at.join(', '));
+  assert.ok(result.at.every((us, i) => !i || result.at[i - 1] < us));
+});
+
 test('a decoder of the browser that fails on the way is replaced', async () => {
   await browserFile();
   const r = await exported('h264.mp4', 'decoder-died.mp4', { parts: [{ startUs: 0, endUs: 3 * S }] }, {}, { fault: 'dies', after: 20 });

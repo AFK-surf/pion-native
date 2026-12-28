@@ -1146,6 +1146,21 @@ function playing(options = {}) {
   return { context, gains, started, stopped, asked, makes, shown, playback, give, soon };
 }
 
+test('playback retries decoding once per file and drawing once for the whole edit', async () => {
+  const { makes, playback, soon } = playing();
+  const fail = (file, outside = 'decode') => makes.at(-1).reject(Object.assign(new Error('failed'), { outside, file }));
+  fail(0);
+  await soon();
+  fail(3, 'draw');
+  await soon();
+  fail(3);
+  await soon();
+  assert.deepEqual(makes.map((one) => one.without), [[], [0], [0, 'draw'], [0, 'draw', 3]]);
+  fail(0);
+  await assert.rejects(playback.done, /failed/);
+  assert.equal(makes.length, 4);
+});
+
 test('sound on the first sample starts whole, sound one sample late skips just that sample', async () => {
   const { context, started, playback, give, soon } = playing();
   context.currentTime = 10240 / 48000;

@@ -7993,20 +7993,20 @@ static void sound_alone(const char *path, const char *names, int64_t names_len, 
 
 // The first half of an AAC frame needs the preceding one. Compare the first 10 ms after a seek with
 // the same samples decoded from the beginning, even when the seek lands right on a packet boundary.
-static void test_sound_overlap(void) {
-    char path[512];
-    sound_alone(at(path, "overlap.m4a"), NAMES("\0\0\0\0\0" AAC), RATE);
+static void check_sound_overlap(const char *path, int track) {
     const int64_t at_us = 512000; // 24 frames of 1024 samples at 48 kHz
     int16_t want[2 * (RATE / 100)];
     for (int jump = 0; jump < 2; jump++) {
-        int64_t r = reader(path, 0, 1), info[16], bytes;
+        int64_t cfg[PION_FFMPEG_RCFG_CELLS + 2] = {
+            0, 1, [PION_FFMPEG_RCFG_TRACKS] = track + 1, [PION_FFMPEG_RCFG_CELLS] = 0, 1};
+        int64_t r = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg), info[16], bytes;
         CHECK(r > 0);
         if (jump) {
             EQ(pion_ffmpeg_reader_seek(r, at_us), 0);
         }
         uint8_t *out = NULL;
-        while ((bytes = pion_ffmpeg_reader_next(r, &out, info)) > 0 && info[1] < at_us) {
-            CHECK(!jump);
+        while ((bytes = pion_ffmpeg_reader_next(r, &out, info)) > 0 && (info[8] != track || info[1] < at_us)) {
+            CHECK(!jump || info[8] != track);
             pion_ffmpeg_free(out);
         }
         CHECK(bytes >= (int64_t)sizeof(want));
@@ -8024,6 +8024,30 @@ static void test_sound_overlap(void) {
         pion_ffmpeg_free(out);
         EQ(pion_ffmpeg_reader_close(r), 0);
     }
+}
+
+static void test_sound_overlap(void) {
+    char path[512];
+    sound_alone(at(path, "overlap.m4a"), NAMES("\0\0\0\0\0" AAC), RATE);
+    check_sound_overlap(path, 0);
+    EQ(remove(path), 0);
+
+    // Seek by PCM, which needs no earlier samples, and listen to the AAC track beside it.
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + 2 * PION_FFMPEG_ACFG_CELLS] = {
+        [PION_FFMPEG_WCFG_THREADS] = 1, [PION_FFMPEG_WCFG_TRACKS] = 2,
+        [PION_FFMPEG_WCFG_CELLS] = RATE, 2, [PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = RATE, 2};
+    int64_t w = writer(at(path, "beside.mov"), NAMES("\0\0\0\0\0pcm_s16le\0\0" AAC), cfg);
+    CHECK(w > 0);
+    int16_t pcm[2048];
+    for (int i = 0; i < RATE - 1024; i += 1024) {
+        sound(pcm, i, 1024);
+        for (int k = 0; k < 2; k++) {
+            EQ(pion_ffmpeg_writer_audio(w, k, (uint8_t *)pcm, sizeof(pcm)), 0);
+        }
+    }
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    check_sound_overlap(path, 1);
     EQ(remove(path), 0);
 }
 

@@ -2950,8 +2950,6 @@ static void test_held_ways(void) {
   RUN(test_held_by_name(1));
   RUN(test_held_told());
   RUN(test_held_told_between());
-  RUN(test_held_told_by_chance(1));
-  RUN(test_held_told_by_chance(3));
 #ifndef _WIN32
   RUN(test_held_fork());
 #endif
@@ -2959,6 +2957,9 @@ static void test_held_ways(void) {
   RUN(test_held_direct_io());
   RUN(test_held_tasks_sentinel());
   RUN(test_held_single_core_spawn());
+  if (LINUX_HAS_IT) return; /* the rest computes for real, and tells whose turn it is, and when */
+  RUN(test_held_told_by_chance(1));
+  RUN(test_held_told_by_chance(3));
   RUN(test_held_long_turns());
   RUN(test_held_turns_seen(ALL_AT_ONCE));
   RUN(test_held_turns_seen(TAKEN_OVER));

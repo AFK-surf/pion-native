@@ -41,9 +41,7 @@ done
 "$CC" --version | sed -n 1p
 # LLVM's clang targets the MSVC ABI, headers and libraries (no VLAs, no pthreads there).
 CLANG="/c/Program Files/LLVM/bin/clang.exe"
-# {{{ gpu
 VSWHERE="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
-# }}}
 
 # This script as package $1 sees it: without what belongs to other packages (see the top). A marker that is not
 # closed, not opened or names no package is an error.
@@ -67,11 +65,15 @@ suite_env() {
   "$CC" -dumpmachine
 }
 
+# Whose headers and C runtime a program for MSVC has, whichever compiler makes it.
+msvc_version() { "$VSWHERE" -latest -products '*' -property catalog_productDisplayVersion 2>/dev/null | tr -d '\r' || true; }
+clang_version() { "$CLANG" --version 2>/dev/null || echo no-clang; "$CLANG" -print-target-triple 2>/dev/null || true; }
+
 pkg_env() {
   case "$1" in
-    gpu) cat "$ROOT/scripts/ci-windows-msvc.cmd"; "$VSWHERE" -latest -products '*' -property catalog_productDisplayVersion 2>/dev/null | tr -d '\r' || true ;;
-    opus) "$CLANG" --version 2>/dev/null || echo no-clang; "$CLANG" -print-target-triple 2>/dev/null || true ;;
-    aio) "$CLANG" --version 2>/dev/null || echo no-clang; "$CLANG" -print-target-triple 2>/dev/null || true ;;
+    gpu) cat "$ROOT/scripts/ci-windows-msvc.cmd"; msvc_version ;;
+    opus) clang_version; msvc_version ;;
+    aio) clang_version; msvc_version ;;
   esac
 }
 

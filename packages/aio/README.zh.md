@@ -355,7 +355,7 @@ let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000, cores
 - 内核没有这个调用，或者拒绝了它（比如程序用 `mlockall` 锁住了自己的内存）时，保护区由 `mprotect` 一个一个封，每个栈占两段内存映射。`vm.max_map_count` 为 65530 时，扣掉进程里其他映射，大约能同时用 32000 个栈。如果 `start` 或 `concurrent` 返回 `Os(12)`，请检查可用内存和映射上限。可以减少并发任务，按需调高映射上限，或改用支持新调用的内核。已经接下来的任务会等空栈。macOS 上试过同时开 2 万个，Windows 上 1 万个。
 - 任务被取消时，正在进行的文件读写仍会做完，和用线程时一样。
 - 如果 io_uring 本身坏了，或者代替它的 epoll、kqueue、完成端口坏了，程序会退出：io_uring 坏了时，任务交出去的内存，内核可能还在写；另外几个坏了时，没有办法再叫任务继续。
-- AddressSanitizer 和 ThreadSanitizer 需要有人告诉它们栈换了。用 GCC 的 `-fsanitize=address` 或 `thread` 编译 C 部分时，这件事已经做好；别的同类工具没有试过。
+- AddressSanitizer 和 ThreadSanitizer 需要有人告诉它们栈换了。用 GCC 或 clang 的 `-fsanitize=address` 或 `thread` 编译 C 部分时，这件事已经做好；别的同类工具没有试过。
 - **链接程序时，要带上这个包 `pion.toml` 里的参数**（`--wrap`，macOS 上是 `-interposable`）：Pion 自己的那些等待，就是靠它们转到这个库的。由 `pionc` 链接时不用管，它自己会带。由别的工具链接（比如 `cc`、Xcode）时，那里给你的处理器写了哪些，就要全带上。一个都不带，`open` 会返回 `Unsupported`；只带一部分也一样（0.14.0 起；以前这样的程序可能卡死）。有两种漏法 `open` 看不出来：`Channel` 的那几个（`pion_chan_...`）千万不要只漏掉其中几个，那样不用 `Fibers` 时它也是坏的；`pion_sleep_ms` 也别漏，漏了的话，任务里用 Pion 的 `sleep_ms` 会让整条线程一起睡。有三种程序，由 `pionc` 链接也会得到 `Unsupported`：给 Windows 编译、用 MSVC 自带的 `link.exe` 链接的，因为它没有这个参数（`lld-link` 有，只要程序的 `flags` 没有指定别的链接器，`pionc` 用的就是它；要 0.14.0 之后的版本，加上 0.2.2 之后的 `pionc`，以前给 MSVC 编译的程序都没有 `Fibers`）；给 Windows 编译、用 Zig 链接的，因为它会悄悄丢掉这些参数（0.17.1 和 2026 年 12 月的 0.18 开发版都是这样），设上 `CC=x86_64-w64-mingw32-gcc`，`pionc` 就改用 MinGW；要在 macOS 12 之前的系统上运行的（`MACOSX_DEPLOYMENT_TARGET`），除非程序自己的 `pion.toml` 在 `[link.macos]` 的 `flags` 里加上 `-Wl,-bind_at_load`。带上了这些参数的程序，在 Linux（x86-64 和 arm64）、macOS 和 Windows（x86-64）上用的 `Channel` 都是这个库自己的，不用 `Fibers` 也一样；它做的事和 Pion 的相同，线程之间传一个值的时间比 Pion 的少 13% 到 37%（Linux，GitHub 的四台机器）。`Mutex` 的每次调用都会先经过这个库，在 Linux 上多花 2 到 4 纳秒。这两样在 macOS 和 Windows 上都没有量过。
 - **不能和「影子栈」一起用**：有些处理器能另记一份「每次调用该返回到哪里」，两份对不上就让程序退出。那样任务没法有自己的栈，所以在开着它的程序里，`open` 返回 `Unsupported`。Windows 上由系统按设置给程序打开，叫「硬件强制实施的堆栈保护」；Linux 上由 C 库或者程序自己打开（0.14.0 起；以前这样的程序，第一个任务一跑就崩）。
 
@@ -411,7 +411,7 @@ let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000, cores
   在 Windows 上叫醒一个线程要 15 到 24 微秒，Linux 上是 5 到 12。所以算不到 5 微秒左右的活最好别拆开；用四个核时，2 个任务每个 5 微秒或 12 微秒，也都比用一个核慢。一千个 20 微秒的任务，两个核少用 48% 的时间，四个核少用 73%。
 - **Windows 拴在线程上的东西，不会跟着任务走。** 任务等待之后可能到另一个线程上接着跑，但 `CreateMutex` 的锁属于拿到它的那个线程，COM 要每个线程各自打开，窗口的消息只发给建窗口的线程。把前后相关的几次调用，连同中间的等待，一起包进 `aio::on_one_thread`，或者打开时写 `cores=1`。
 - 测试每次都跑在 Windows Server 2025 上，Windows Server 2022 也整套跑过（2026 年 12 月 27 日）。**Windows 10 和 11 都没有试过**，arm64 也没有，在那里 `open` 返回 `Unsupported`。
-- **MinGW 和 MSVC 都行**（0.14.0 之后；以前只能用 MinGW）。用 clang 给 MSVC 编译、由 `lld-link` 链接的程序，也有 `Fibers` 和这个库自己的 `Channel`；[用 `link.exe` 链接](#fibers试验)的两样都没有。这里的数字都是用 MinGW 编译的程序量的，用 MSVC 的没有量过。`lld-link` 不把函数名写进程序，所以 `io.tasks()` 在那里显示的是地址。想要名字，编译时设上环境变量 `LINK=/DEBUG:SYMTAB`。代码不变，但名字要占地方：`e2e/fibers` 里的那个程序，带名字 0.89 MB，不带 0.56 MB。
+- **MinGW 和 MSVC 都行**（0.14.0 之后；以前只能用 MinGW）。用 clang 给 MSVC 编译、由 `lld-link` 链接的程序，也有 `Fibers` 和这个库自己的 `Channel`；[用 `link.exe` 链接](#fibers试验)的两样都没有。这里的数字都是用 MinGW 编译的程序量的，用 MSVC 的没有量过。`lld-link` 不把函数名写进程序，所以 `io.tasks()` 在那里显示的是地址。想要名字，编译时设上环境变量 `LINK=-DEBUG:SYMTAB`。代码不变，但名字要占地方：`e2e/fibers` 里的那个程序，带名字 0.89 MB，不带 0.56 MB。
 - 处理器多于 64 个时，Windows 11 和 Server 2022 起默认（`cores=0`）全部都用；更早的系统只用程序所在那一组的，最多 64 个，因为系统本来就只让程序在那一组上跑。这是照微软的文档做的，没有在这样的机器上试过。
 - 任务等自己开的 `Batch` 时，会一直占着一个线程；别的任务照常跑。系统开不出线程时，`wait` 返回 `NoConcurrency`，已经开始的操作照常进行。
 - 一秒以内的时限和 `sleep`，在那里最多晚了 0.6 毫秒；更长的最多晚一个时钟周期（16 毫秒），不用 `Fibers` 时都是这样。

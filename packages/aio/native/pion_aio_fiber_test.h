@@ -2517,6 +2517,9 @@ static __attribute__((noinline)) void call_with(regs *r, void (*f)(void *), void
       "movq 0(%%rdx), %%rax\n\tmovq %%rax, 80(%%rsp)\n\tmovq 8(%%rdx), %%r10\n\t"
 #ifdef _WIN32
       "movq 16(%%rdx), %%rcx\n\tmovq 48(%%rax), %%rdi\n\tmovq 56(%%rax), %%rsi\n\t"
+#ifdef __SANITIZE_ADDRESS__
+      "movq %%rbp, 8(%%rax)\n\t" /* its own: that tool has Windows walk the stack at each `free`, and this frame is found by it */
+#endif
       "movups 64(%%rax), %%xmm6\n\tmovups 80(%%rax), %%xmm7\n\tmovups 96(%%rax), %%xmm8\n\tmovups 112(%%rax), %%xmm9\n\t"
       "movups 128(%%rax), %%xmm10\n\tmovups 144(%%rax), %%xmm11\n\tmovups 160(%%rax), %%xmm12\n\tmovups 176(%%rax), %%xmm13\n\t"
       "movups 192(%%rax), %%xmm14\n\tmovups 208(%%rax), %%xmm15\n\t"
@@ -2617,7 +2620,7 @@ static void test_fiber_goes_along(int64_t io) {
   fjob j[2 * SOME];
 #ifdef _WIN32
   bounds before = on_it();
-  void *h = AddVectoredExceptionHandler(1, sees_raised);
+  void *h = AddVectoredExceptionHandler(0, sees_raised); /* behind that of AddressSanitizer, whose own memory comes in by such exceptions */
   g_raised = 0;
 #endif
   set_controls(other);

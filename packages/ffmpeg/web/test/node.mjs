@@ -1,5 +1,6 @@
 // The engine without a browser: in Node, on the bytes of a film.
 
+import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { Ffmpeg } from '../src/ffmpeg.js';
 
@@ -17,6 +18,37 @@ export class Film extends Blob {
   slice(from, to) {
     return new Film(this.bytes.subarray(from, to));
   }
+}
+
+/** An MP4 file whose first track, the pictures, has other edits than its one: each `[lengthMs, startMs]`, with null for the start of a gap. */
+export function withEdits(bytes, edits) {
+  const file = Buffer.from(bytes);
+  const at = file.lastIndexOf('moov') - 4;
+  const index = Buffer.from(file.subarray(at, at + file.readUInt32BE(at)));
+  const box = (type) => index.indexOf(type) - 4;
+  const list = box('elst');
+  assert.equal(index.readUInt32BE(list), 28);
+  const shift = index.readUInt32BE(list + 20);
+  const [movie, track] = ['mvhd', 'mdhd'].map((type) => index.readUInt32BE(box(type) + 20) / 1000); // units in a millisecond
+
+  const entries = edits.map(([length, start]) => {
+    const entry = Buffer.from(index.subarray(list + 16, list + 28));
+    entry.writeUInt32BE(Math.round(length * movie), 0);
+    entry.writeInt32BE(start === null ? -1 : Math.round(start * track) + shift, 4);
+    return entry;
+  });
+  const duration = entries.reduce((sum, entry) => sum + entry.readUInt32BE(0), 0);
+  for (const type of ['moov', 'trak', 'edts', 'elst']) {
+    const pos = box(type);
+    index.writeUInt32BE(index.readUInt32BE(pos) + 12 * (edits.length - 1), pos);
+  }
+  index.writeUInt32BE(duration, box('mvhd') + 24);
+  index.writeUInt32BE(duration, box('tkhd') + 28);
+  index.writeUInt32BE(edits.length, list + 12);
+  // It has grown. Behind all else it moves no picture away from where it says.
+  const isLast = at + index.length === file.length;
+  if (!isLast) file.write('free', at + 4);
+  return Buffer.concat([isLast ? file.subarray(0, at) : file, index.subarray(0, list + 16), ...entries, index.subarray(list + 28)]);
 }
 
 export async function engineInNode() {

@@ -820,6 +820,19 @@ test('of RGB from the browser FFmpeg is told whether it was squashed, whatever t
   assert.equal((await told(null, false, { isSquashed: true }))[3], true);
 });
 
+test('the browser decodes a film of several ranges where it can decode each of them by itself', async () => {
+  globalThis.VideoDecoder = class { static async isConfigSupported() { return { supported: true }; } };
+  try {
+    const by = async (rangesStandAlone, more) => {
+      const config = await decoderFor({ codec: 'vp9', width: 288, height: 64, ...more }, { profile: 0, depth: 8, severalRanges: true, hidden: true, rangesStandAlone });
+      return config === null ? 'FFmpeg' : config.hidden && 'browser';
+    };
+    assert.deepEqual([await by(true), await by(false), await by(false, { onlyBrowser: true })], ['browser', 'FFmpeg', 'browser']);
+  } finally {
+    delete globalThis.VideoDecoder;
+  }
+});
+
 test('only an open H.264 GOP needs a fresh decoder after a flush', async () => {
   const calls = [];
   Object.assign(globalThis, {
@@ -850,6 +863,13 @@ test('only an open H.264 GOP needs a fresh decoder after a flush', async () => {
       decoder.restart(); // preview has already thrown away the old references
       decoder.decode(key);
       assert.deepEqual(calls.splice(0), ['flush', 'reset', codec, 'key']);
+      // Nobody waits for the flush where an edit list goes on elsewhere in the file. H.264 has to do so with an IDR picture.
+      decoder.decode({ ...key, clean: true, anew: true });
+      assert.deepEqual(calls.splice(0), ['flush', 'key']);
+      const open = () => decoder.decode({ ...key, anew: true });
+      if (codec.startsWith('avc')) assert.throws(open, { outside: 'decode' });
+      else assert.equal(open(), true);
+      assert.deepEqual(calls.splice(0), codec.startsWith('avc') ? [] : ['flush', 'key']);
       decoder.close();
     }
   } finally {
@@ -884,6 +904,7 @@ test('a decoder that starts in the middle does not get the pictures that need wh
       assert.deepEqual(from(hevc(prefix), film), [40, 60, 50, 100, 80, 70, 90, 110]); // those of the second it can decode
       assert.deepEqual(from(hevc(prefix), [...film.slice(0, 6), 'flush', ...film.slice(6)]), [40, 60, 50, 100, 110]);
       assert.deepEqual(from(hevc(prefix), [...film.slice(0, 6), 'restart', ...film.slice(5)]), [40, 60, 50, 100, 110]);
+      assert.deepEqual(from(hevc(prefix), [...film.slice(0, 6), { ...cra(100), anew: true }, ...film.slice(7)]), [40, 60, 50, 100, 110]);
       assert.deepEqual(from(hevc(prefix), [idr(40), radl(20), radl(30), next(50)]), [40, 20, 30, 50]); // which need only that one
     }
     assert.deepEqual(from(hevc(4), [packet(21, 40, 4), { ...packet(8, 20, 4), data: new Uint8Array([0, 0, 0]) }]), [40, 20]); // cut short: for it to tell
@@ -958,6 +979,19 @@ test('pictures come in the order they are shown in, also from a decoder that giv
     assert.deepEqual((await run(phone, cut, filed(1))).given, inOrder(cut));
     // Where it was cut at a key picture, what is stored behind that and shown before it cannot be decoded.
     for (const config of [phone, avc]) assert.deepEqual((await run(config, [0, -20, -10, 40, 20, 10, 30], shown(2))).given, [0, 10, 20, 30, 40]);
+
+    // An edit list that shows 0 to 80 and then 40 to 120: what it hides never comes, and none that was shown before the jump is lost.
+    const list = [0, 50].flatMap((later) => film.slice(0, 13).map((us, i) => ({ ptsUs: us + later, key: i === 0, anew: later > 0 && i === 0, hidden: later > 0 ? us < 40 : us > 80 })));
+    for (const by of [filed(0), filed(1), filed(3), shown(2), shown(4)]) {
+      next = by;
+      closed.length = 0;
+      const given = [];
+      const decoder = new Decoder({ ...phone, hidden: true }, { onPicture: ({ timestamp }) => given.push(timestamp) });
+      for (const packet of list) assert.ok(decoder.decode({ ...packet, durationUs: 10, data: new Uint8Array(8) }));
+      await decoder.flush();
+      decoder.close();
+      assert.deepEqual([given, closed.length], [Array.from({ length: 18 }, (_, n) => n * 10), list.length]);
+    }
 
     // The bridge needs the original frames, still in presentation order, and their file times.
     next = filed(1);

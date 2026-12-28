@@ -2075,7 +2075,7 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
   const sides = sidesOf(ff, pump, { inputs, ofPart, joined, stream, edit, size, signal });
 
   try {
-    await layOver(job, overlays, { size, end: framesUntil(size, total) }, signal);
+    await layOver(job, overlays, { size, end: Math.max(1, framesUntil(size, total)) }, signal);
     if (mix !== null || audioInfo !== null) {
       audioPipe = openAudioPipe(job, {
         mix, ownSoundJob, soundEncoderInfo: audioInfo, total, hasOwnSound, signal,

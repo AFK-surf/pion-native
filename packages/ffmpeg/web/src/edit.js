@@ -803,8 +803,10 @@ export function oversOf(edit, size, fromNumber = 0, pictures = null) {
   if (edit.over === null) return [];
   const last = framesUntil(size, lengthUs(edit));
   return edit.over.flatMap((over) => {
+    // With just the one picture kept at EOF, show what is over it at time zero.
+    if (last === 0 && over.atUs > 0) return [];
     const first = Math.max(fromNumber, framesUntil(size, over.atUs));
-    const end = Math.min(last, framesUntil(size, over.atUs + partLengthUs(over)));
+    const end = last === 0 ? 1 : Math.min(last, framesUntil(size, over.atUs + partLengthUs(over)));
     if (first >= end) return [];
     const way = isMoving(over) ? wayOf(over, size) : null;
     const box = way?.patch ?? overBox(over.box, size);
@@ -1173,7 +1175,9 @@ export const fading = (edit) => [edit, ...edit.parts].some(({ fadeInUs, fadeOutU
  */
 export function videoFilters(edit, size, { still = null, fromNumber = 0 } = {}) {
   const { fpsNum, fpsDen } = size;
-  const f = [still === null ? `setpts=PTS+${LATER_US},fps=fps=${fpsNum}/${fpsDen}:start_time=0` : `setpts=PTS+${n(frameStartUs(size, still) / 1e6)}/TB`];
+  // Keep the last picture if even the end of the whole edit rounds to frame zero.
+  const eof = still === null && framesUntil(size, lengthUs(edit)) === 0 ? ':eof_action=pass' : '';
+  const f = [still === null ? `setpts=PTS+${LATER_US},fps=fps=${fpsNum}/${fpsDen}:start_time=0${eof}` : `setpts=PTS+${n(frameStartUs(size, still) / 1e6)}/TB`];
   if (fromNumber > 0) f.push(`setpts=PTS+${fromNumber}`);
   const seconds = (number) => n(((number - 0.5) * fpsDen) / fpsNum);
   // In whole frames, whatever the clock: that of an export goes in frames, that of a still is finer.

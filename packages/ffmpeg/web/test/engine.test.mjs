@@ -3801,6 +3801,43 @@ const music = async () => {
   ]);
 };
 
+test('an MP4 shorter than half a frame keeps a picture and the overlay on it', async () => {
+  const name = 'short-cut.mp4';
+  await ffmpeg('-f', 'lavfi', '-i', 'color=black:s=160x96:r=30:d=1', '-f', 'lavfi', '-i', 'sine=r=48000:d=1',
+    '-vf', 'drawbox=color=white:t=fill:enable=eq(n\\,15)', '-c:v', 'mpeg4', '-c:a', 'aac', join(dir, 'short-source.mp4'));
+  await exported('short-source.mp4', name, {}, { copy: 'never' });
+  const light = async (path) => {
+    const { stdout } = await ffmpeg('-i', path, '-vf', 'scale=1:1,format=gray', '-fps_mode', 'passthrough', '-f', 'rawvideo', '-');
+    return stdout[0];
+  };
+  const over = { pixels: [80, 48], colour: 'white', x: 0, y: 0, width: 1, height: 1, move: { x: 0.1, y: 0, width: 0.9, height: 1 } };
+  for (const by of ['browser', 'ffmpeg']) {
+    // At 30 fps the filter rounds the length up to two frames at 49,400 µs.
+    for (const [us, count] of [[1, 1], [7333, 1], [16_066, 1], [16_067, 1], [49_399, 1], [49_400, 2]]) {
+      const parts = [{ startUs: 166_667, endUs: 166_667 + us }];
+      const r = await exported(name, 'short-' + by + us + '.mp4', { parts }, { copy: 'never', overlays: [over] }, by);
+      assert.equal(Number(r.video.nb_read_frames), count, by + ' ' + us);
+      if (us === 7333) assert.equal(r.audio.codec_name, 'aac');
+      assert.ok(await light(r.path) > 200, 'the moving overlay is missing from the first picture');
+    }
+    const white = { startUs: 500_000, endUs: 507_333 };
+    const black = { startUs: 166_667, endUs: 174_000 };
+    const inFront = { ...white, atUs: 0, box: { x: 0, y: 0, width: 1, height: 1 } };
+    for (const [what, edit, bright] of [
+      ['one', { parts: [white] }, true],
+      ['two', { parts: [white, black] }, false],
+      ['back', { parts: [black, white] }, true],
+      ['over', { parts: [black], over: [inFront] }, true],
+      ['after', { parts: [black], over: [{ ...inFront, atUs: 8000 }] }, false],
+    ]) {
+      const r = await exported(name, 'short-' + by + what + '.mp4', edit, { copy: 'never' }, by);
+      assert.equal(Number(r.video.nb_read_frames), 1);
+      const level = await light(r.path);
+      assert.ok(bright ? level > 200 : level < 20, by + ' ' + what + ' ' + level);
+    }
+  }
+});
+
 test('a video without sound plays from behind the end of its music as it does without any', async () => {
   await music();
   const r = await page.run(async () => {

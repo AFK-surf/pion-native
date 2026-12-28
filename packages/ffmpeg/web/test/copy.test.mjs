@@ -1268,10 +1268,11 @@ test('joined H.264 files via engine.join smart-cut non-keyframe boundaries and f
   assert.equal(d2Err.toString(), '');
 });
 
-async function twoEdits(name, { gop, bf, first, length, second }) {
+async function twoEdits(name, { gop, bf, first, length, second, sound = false }) {
   // Make a video track with one edit, in milliseconds, with its index after the pictures.
   await makeNumberedH264(at('all.mp4'), { fileId: 1, frames: 200, fps: 25, gop, bf, width: 320, height: 192 });
-  await ffmpeg('-i', at('all.mp4'), '-an', '-c:v', 'copy', '-video_track_timescale', '1000', '-movie_timescale', '1000', at(name));
+  const audio = sound ? ['-f', 'lavfi', '-i', 'sine=f=440:r=48000:d=4', '-c:a', 'aac'] : ['-an'];
+  await ffmpeg('-i', at('all.mp4'), ...audio, '-c:v', 'copy', '-video_track_timescale', '1000', '-movie_timescale', '1000', at(name));
   const bytes = await readFile(at(name));
   const box = (type) => bytes.indexOf(type, bytes.lastIndexOf('moov')) - 4;
   const list = box('elst');
@@ -1321,12 +1322,26 @@ test('a leading empty edit and one range ending on a B picture still allow copyi
   await twoEdits(name, { gop: 25, bf: 3, first: null, length: 500, second: 1100 });
   const out = await exported(name, edit([[900_000, 3_300_000]]));
   assert.equal(out.copied, true);
+  // The visible range is [1100, 4600) ms, pictures 28..114. To decode
+  // the last B picture the browser also needs a later reference.
+  const whole = await exported(name, {}, { copy: 'never' }, { decode: 'browser' });
+  assert.equal(whole.decodedBy, 'browser');
+  const pictures = (await decodeNumbered(whole.path)).map((p) => p.frameIdx);
+  assert.deepEqual([...new Set(pictures)], Array.from({ length: 87 }, (_, i) => 28 + i));
 });
 
-test('AV1 references hidden by an edit list stay out even where the next edit repeats their times', async () => {
-  // libaom-av1, 32 numbered pictures at 25 fps, a key picture every 8. Two edits
-  // play [0, 200) and [840, 1200) ms. Picture 5 (hidden) and 21 (visible) both start at 200 ms.
-  const name = 'two-edits-av1.mp4';
+test('sound that starts before a single MP4 edit reveals neither its run-in nor its tail', async () => {
+  const name = 'empty-edit-with-sound.mp4';
+  await twoEdits(name, { gop: 25, bf: 3, first: null, length: 500, second: 1100, sound: true });
+  const whole = await exported(name, {}, {}, { decode: 'browser' });
+  assert.equal(whole.decodedBy, 'browser');
+  const pictures = (await decodeNumbered(whole.path)).map((p) => p.frameIdx);
+  assert.deepEqual([...new Set(pictures)], Array.from({ length: 87 }, (_, i) => 28 + i));
+});
+
+// libaom-av1, 32 numbered pictures at 25 fps, a key picture every 8. Two edits
+// play [0, 200) and [840, 1200) ms. Picture 5 (hidden) and 21 (visible) both start at 200 ms.
+async function av1Edits(name) {
   await writeFile(at(name), gunzipSync(Buffer.from([
     'H4sIAAAAAAACA8VWa1QTVxC+S4AGiJgq4VUsoWAFDoGwIIWqbUBBVMqxBeQUOUJgA0QSE0iMYBWWVCsPAXn54KWIgK+iYgtqrSCgpVihikqpRcAW',
     'lfagNAKigundkIQA6t/ek8nMzty7M/PN3EkAAPQocaKQKxLwAdACBGdLmM6Qo3yhqzMAgBwVz+EAoBvKx9hifX2oIX0rf9DZooXOpYJiABA61LSZ',
@@ -1349,9 +1364,33 @@ test('AV1 references hidden by an edit list stay out even where the next edit re
     'L6FfAKkdkomygQhuTMSklJ0grYGUq7SbK/3QiBgJTCHFKnWq86bK8xaQaiH5a5w30ThPyEYicaRAI16iYZdtxsREEy3mcxScWFaaDQObLJ4tFPI0',
     'wSdzYYf+BxakrK8OCgAA',
   ].join(''), 'base64')));
+}
+
+test('AV1 references hidden by an edit list stay out even where the next edit repeats their times', async () => {
+  const name = 'two-edits-av1.mp4';
+  await av1Edits(name);
   const out = await exported(name);
   assert.equal(out.decodedBy, 'browser');
   assert.deepEqual((await decodeNumbered(out.path)).map((p) => p.frameIdx), [0, 1, 2, 3, 4, 21, 22, 23, 24, 25, 26, 27, 28, 29]);
+});
+
+test('an AV1 fragment can hide pictures after the first index has been read', async () => {
+  await av1Edits('av1.mp4');
+  const name = 'fragments-av1.mp4';
+  await ffmpeg('-stream_loop', '7', '-ignore_editlist', '1', '-i', at('av1.mp4'), '-c', 'copy', '-video_track_timescale', '1000',
+    '-movflags', '+frag_keyframe+empty_moov+default_base_moof+global_sidx', at(name));
+  // A table of fragments (sidx) lets the reader leave later ones until needed.
+  // Start the last one two pictures early. Decode 24 and 25 but do not show them.
+  const bytes = await readFile(at(name));
+  const last = bytes.lastIndexOf('tfdt');
+  assert.ok(bytes.indexOf('sidx') > 0);
+  assert.equal(bytes.readBigUInt64BE(last + 8), 9920n);
+  bytes.writeBigUInt64BE(9840n, last + 8);
+  await writeFile(at(name), bytes);
+  const out = await exported(name, edit([[9_760_000, 10_160_000]]));
+  assert.equal(out.decodedBy, 'browser');
+  assert.deepEqual((await decodeNumbered(out.path)).map((p) => p.frameIdx),
+    [20, 21, 22, 23, 26, 27, 28, 29, 30, 31]);
 });
 
 test('just before the first copied key picture, the shorter piece of a cut picture stays out', async () => {

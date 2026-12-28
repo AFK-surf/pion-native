@@ -35,13 +35,13 @@ int32_t pion_ffmpeg_web_ran_out(void);
 int32_t pion_ffmpeg_web_last_why(char *out, int32_t cap);
 
 // The configuration record of stream `index` (`avcC`, `hvcC`, ...) into `*out`, freed with
-// pion_ffmpeg_free. info[11]: profile, level, bits per sample (each -1 = unknown), AVColorPrimaries and
+// pion_ffmpeg_free. info[12]: profile, level, bits per sample (each -1 = unknown), AVColorPrimaries and
 // AVColorTransferCharacteristic (2 = unknown), 1 when the duration of the input is only a guess from its size
 // and bit rate, the AVColorSpace that the file or its pictures name (2 = neither does, -1 = FFmpeg cannot tell, as it
 // has no decoder for them), 1 when they say that they use the full range of numbers, from when on (us, from the start
 // of the input) the file has no longer all that the index of an MP4 or MOV file names (PION_FFMPEG_UNKNOWN: it has), and
 // when the last packet ends that FFmpeg's index of the stream has (us, likewise; PION_FFMPEG_UNKNOWN: it has none),
-// and 1 if an edit list plays several ranges of a video track.
+// 1 if an edit list plays several ranges of a video track, and 1 if the index has or may still add packets for decoding only.
 // Returns the length of the record; 0 = the stream has none.
 int64_t pion_ffmpeg_web_reader_config(int64_t reader, int32_t index, uint8_t **out, int64_t *info);
 

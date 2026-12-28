@@ -166,7 +166,7 @@ export async function decoderFor(stream, config) {
   const name = named(stream, config);
   if (name === null) return null;
   const full = { ...name, codedWidth: stream.width, codedHeight: stream.height };
-  if (config?.severalRanges) full.severalRanges = true;
+  if (config?.severalRanges || config?.hidden) full.hidden = true;
   const colorSpace = colorSpaceOf(stream);
   if (colorSpace !== undefined) full.colorSpace = colorSpace;
   const isSupported = async (one) => (await VideoDecoder.isConfigSupported(one).catch(() => null))?.supported ?? false;
@@ -1198,10 +1198,11 @@ export class Decoder {
     if (this.wantsKey) {
       if (!key) return false;
       this.begin(ptsUs);
-    } else if (ptsUs < this.startUs && (ptsUs + this.aheadUs < 0 || needsEarlier(this.config, data))) return false;
+    } else if (ptsUs < this.startUs && (ptsUs + this.aheadUs < (this.aheadUs ? 1 : 0) || needsEarlier(this.config, data))) return false;
     if (this.avcc) data = normalizeBridgeChunk('h264', data, key, this.avcc);
     // The same time may be both visible and hidden on either side of an edit.
     // Reserve zero for references the browser must decode but never show.
+    if (hidden && !this.aheadUs) throw browserError('decode', new Error('hidden picture missing from the index'));
     if (!hidden) this.order?.sent.push(ptsUs);
     const timestamp = hidden ? 0 : ptsUs + this.aheadUs;
     this.ask(() => this.decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp, duration: durationUs, data })));
@@ -1215,15 +1216,15 @@ export class Decoder {
   begin(startUs) {
     this.wantsKey = false;
     this.startUs = startUs;
-    this.aheadUs = startUs < 0 ? LEAD_US - startUs : this.config.severalRanges ? LEAD_US : 0;
+    this.aheadUs = startUs < 0 ? LEAD_US - startUs : this.config.hidden ? LEAD_US : 0;
     this.order?.close();
     this.order = this.depth === null ? null : new InOrder(this.depth, this.onPicture);
   }
 
   came(picture) {
-    if (this.config.severalRanges && picture.timestamp === 0) return picture.close();
     let own = picture;
     if (this.aheadUs > 0) {
+      if (picture.timestamp === 0) return picture.close();
       own = new VideoFrame(picture, { timestamp: picture.timestamp - this.aheadUs });
       picture.close();
     }

@@ -205,6 +205,75 @@ before(async () => {
   page = await enginePage(chrome);
 });
 
+test('loading the core reports an HTTP error once and can retry without the Wasm content type', async () => {
+  const bytes = await readFile(new URL('../dist/ffmpeg-core.wasm', import.meta.url));
+  let requests = 0;
+  const web = createServer((req, res) => {
+    requests++;
+    res.setHeader('access-control-allow-origin', '*');
+    if (req.url === '/busy') return res.writeHead(429, { 'content-type': 'text/html' }).end('<p>Busy</p>');
+    res.writeHead(200, { 'content-type': 'application/octet-stream' }).end(bytes);
+  });
+  await new Promise((resolve) => web.listen(0, '127.0.0.1', resolve));
+  try {
+    const [message, version] = await page.run(async (base) => {
+      const { loadFfmpeg } = await import('/src/load.js');
+      const load = (path) => loadFfmpeg({ locateFile: () => base + path });
+      const message = await load('/busy').then(() => '', (error) => error.message);
+      return [message, (await load('/ready')).version()];
+    }, `http://127.0.0.1:${web.address().port}`);
+    assert.match(message, /ffmpeg-core\.wasm.*HTTP 429/);
+    assert.ok(version);
+    assert.equal(requests, 2);
+  } finally {
+    web.close();
+  }
+});
+
+async function interruptedCore(type, recover) {
+  const bytes = await readFile(new URL('../dist/ffmpeg-core.wasm', import.meta.url));
+  let requests = 0;
+  const web = createServer((req, res) => {
+    if (req.url !== '/dist/ffmpeg-core.wasm') return server.emit('request', req, res);
+    requests++;
+    res.writeHead(200, { 'content-type': type, 'content-length': bytes.length, 'cache-control': 'no-store' });
+    if (recover && requests > 1) return res.end(bytes);
+    res.write(bytes.subarray(0, bytes.length / 2), () => res.destroy());
+  });
+  await new Promise((resolve) => web.listen(0, '127.0.0.1', resolve));
+  let tab;
+  try {
+    tab = await chrome.page(`http://127.0.0.1:${web.address().port}/test/engine.html`);
+    const result = await tab.run(async () => {
+      const { Engine } = await import('/src/engine.js');
+      const engine = new Engine();
+      engine.compact = true; // only the opener fetches the core, even after a successful open
+      try {
+        const media = await engine.open(await (await fetch('/media/silent.mp4')).blob());
+        await media.close();
+        return 'opened';
+      } catch (error) {
+        return error.reason;
+      } finally {
+        engine.close();
+      }
+    });
+    assert.equal(requests, 2);
+    return result;
+  } finally {
+    web.close();
+    await tab?.send('Page.close');
+  }
+}
+
+test('loading the core recovers from an interrupted download within the first open', async () => {
+  assert.equal(await interruptedCore('application/octet-stream', true), 'opened');
+});
+
+test('loading the core reports a second interrupted stream as a failure', async () => {
+  assert.equal(await interruptedCore('application/wasm', false), 'failed');
+});
+
 /** The page of the tests in a Chrome of theirs. */
 async function enginePage(chrome) {
   const page = await chrome.page(`http://localhost:${server.address().port}/test/engine.html`);

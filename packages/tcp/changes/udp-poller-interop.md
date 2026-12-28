@@ -1,1 +1,0 @@
-| `TcpStream` and `TcpDial` could only integrate with `TcpPoller` / `TcpWaker` | Added `TcpStream::{register,modify,unregister}_udp_poller` and `TcpDial::start_with_udp_waker`, backed by a dependency on `udp` | Nothing for existing callers; event loops that already own a `udp::UdpPoller` can watch TCP streams on it directly |

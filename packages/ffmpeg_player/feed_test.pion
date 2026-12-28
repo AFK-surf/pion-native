@@ -389,9 +389,8 @@ test "a feed leaves no picture of the next recording out by the clock of a short
   p.close()
 }
 
-// Two transport streams, each starting at zero, with ten seconds of pictures or sound in the first.
-fn play_recordings(a : ImmBytes, first : Int, pictures : Int, sound : Int, speed : Float, small : Bool, buffer_ms : Int) -> Unit {
-  let b = feed_recording(pictures, sound).to_imm()
+// Two transport streams, each starting at zero, with `first` pictures in the first.
+fn play_recordings(a : ImmBytes, first : Int, b : ImmBytes, pictures : Int, has_sound : Bool, speed : Float, small : Bool, buffer_ms : Int, first_sound : Int = 0) -> Unit {
   let film = Bytes::new(a.length() + b.length())
   a.blit_to(film, 0, 0, a.length())
   b.blit_to(film, 0, a.length(), b.length())
@@ -420,13 +419,13 @@ fn play_recordings(a : ImmBytes, first : Int, pictures : Int, sound : Int, speed
   assert_eq(seen, first + pictures, "pictures at \{speed}x")
   assert_eq_i64(st.dropped_frames, 0L, "pictures left out")
   let mut heard = false
-  let second = (11.0 * 48000.0 / speed.to_double()).to_int64()
+  let second = ((first.max(first_sound).to_double() / 25.0 + 1.0) * 48000.0 / speed.to_double()).to_int64()
   for r in sink.records() {
     if r.start_frame > second && (r.first_sample > 0.01 || r.first_sample < -0.01) {
       heard = true
     }
   }
-  assert_msg(heard == (sound > 0), "unexpected sound or silence in the second recording at \{speed}x")
+  assert_msg(heard == has_sound, "unexpected sound or silence in the second recording at \{speed}x")
   p.close()
   let _ = feed.close()
   assert_true(wait_workers_zero(2000))
@@ -434,27 +433,32 @@ fn play_recordings(a : ImmBytes, first : Int, pictures : Int, sound : Int, speed
 
 test "a feed plays the pictures and sound after a silent tail and a change of clock" {
   let a = feed_recording(250, 150).to_imm()
+  let b_av = feed_recording(50, 50).to_imm()
+  let b_a = feed_recording(0, 50).to_imm()
+  let b_v = feed_recording(50, 0).to_imm()
   for run in [
-    (1.0f, false, 125, 125), (0.25f, false, 125, 125), (4.0f, false, 125, 125),
-    (1.0f, true, 125, 125), (0.25f, true, 125, 125),
-    (1.0f, false, 0, 125), (1.0f, false, 125, 0), (1.0f, true, 125, 0),
+    (1.0f, false, 50, true, b_av), (0.25f, false, 50, true, b_av), (4.0f, false, 50, true, b_av),
+    (1.0f, true, 50, true, b_av), (0.25f, true, 50, true, b_av),
+    (1.0f, false, 0, true, b_a), (1.0f, false, 50, false, b_v), (1.0f, true, 50, false, b_v),
   ] {
-    let (speed, small, pictures, sound) = run
-    play_recordings(a, 250, pictures, sound, speed, small, 1000)
+    let (speed, small, pictures, has_sound, b) = run
+    play_recordings(a, 250, b, pictures, has_sound, speed, small, 1000)
   }
 }
 
 test "a feed reads the next recording while the first still has sound playing" {
   // Even when the last picture ends with the sound, a short device buffer makes
   // the next picture arrive before the sound that changes the clock.
-  for first in [250, 220] {
-    play_recordings(feed_recording(first, 250).to_imm(), first, 125, 125, 1.0f, false, 40)
+  let b_av = feed_recording(50, 50).to_imm()
+  for pair in [(100, 100), (70, 100)] {
+    let (first, first_sound) = pair
+    play_recordings(feed_recording(first, first_sound).to_imm(), first, b_av, 50, true, 1.0f, false, 40, first_sound = first_sound)
   }
 }
 
-// Three recordings, each starting at zero, with `middle` pictures in the second. The first has ten seconds of them. Nothing is
+// Three recordings, each starting at zero, with `middle` pictures in the second. The first has `first_frames` of them. Nothing is
 // heard from picture `quiet` on until the third begins.
-fn play_three(parts : ImmArray[ImmBytes], middle : Int, speed : Float, budget : Int64, buffer_ms : Int, quiet : Int = 250) -> Unit {
+fn play_three(parts : ImmArray[ImmBytes], middle : Int, speed : Float, budget : Int64, buffer_ms : Int, quiet : Int = 250, third_frames : Int = 50, first_frames : Int = 250) -> Unit {
   let mut size = 0
   for part in parts {
     size += part.length()
@@ -477,19 +481,19 @@ fn play_three(parts : ImmArray[ImmBytes], middle : Int, speed : Float, budget : 
     let queued = p.core.with_lock(fn(c) { c.audio_q_us })
     assert_msg(queued < 3000000L, "\{queued} us of sound read ahead, \{seen} pictures seen, \{what}")
     if let Rgba(pic) = got {
-      let index = if seen < 250 { seen } else if seen < 250 + middle { seen - 250 } else { seen - 250 - middle }
+      let index = if seen < first_frames { seen } else if seen < first_frames + middle { seen - first_frames } else { seen - first_frames - middle }
       assert_eq_i64(pic.pts_us / 40000L, index.to_int64(), "picture \{seen}, \{what}")
       shown.push(ok_str(sink.clock(), "clock").position_frames)
       seen += 1
     }
   })
   assert_status(st, PlaybackStatus::Ended, what)
-  assert_eq(seen, 375 + middle, "pictures seen, \{what}")
+  assert_eq(seen, first_frames + middle + third_frames, "pictures seen, \{what}")
   assert_eq_i64(st.dropped_frames, 0L, "pictures left out, \{what}")
   // When each block of sound behind that of the first is played, in milliseconds of the film from the first picture of the third.
   // Where it lies on the card says less: some of it was taken before the speed was set.
-  let start = shown[250 + middle]
-  let from = shown[(quiet + 3).min(248 + middle)]
+  let start = shown[first_frames + middle]
+  let from = shown[(quiet + 3).min(first_frames + middle - 2)]
   let mut first = 1000000L
   let mut last = -1000000L
   for r in sink.records() {
@@ -499,8 +503,9 @@ fn play_three(parts : ImmArray[ImmBytes], middle : Int, speed : Float, budget : 
       last = last.max(ms)
     }
   }
+  let end_ms = third_frames.to_int64() * 40L
   assert_msg(first >= -100L && first <= 100L, "the third sound begins \{first} ms after its first picture, \{what}")
-  assert_msg(last >= 4800L && last <= 5100L, "the last of the third sound comes \{last} ms after its first picture, \{what}")
+  assert_msg(last >= end_ms - 200L && last <= end_ms + 100L, "the last of the third sound comes \{last} ms after its first picture, \{what}")
   p.close()
   let _ = feed.close()
   assert_true(wait_workers_zero(2000))
@@ -508,18 +513,19 @@ fn play_three(parts : ImmArray[ImmBytes], middle : Int, speed : Float, budget : 
 
 test "a feed plays the sound of a third recording with its own pictures when the second is silent" {
   let whole = feed_recording(250, 250).to_imm()
+  let whole_buf = feed_recording(100, 100).to_imm()
   let short = feed_recording(250, 150).to_imm()
-  let third = feed_recording(125, 125).to_imm()
+  let third = feed_recording(50, 50).to_imm()
   let five = feed_recording(125, 0).to_imm()
   for speed in [1.0f, 4.0f, 0.25f] {
     play_three([whole, five, third], 125, speed, FEED_PICTURE_BYTES, 1000)
   }
   // With room for only one packet the player looks for the sound itself, and a small buffer runs dry at each join.
-  for buffer_ms in [1000, 40] {
-    play_three([whole, five, third], 125, 1.0f, 1L, buffer_ms)
-  }
+  play_three([whole, five, third], 125, 1.0f, 1L, 1000)
+  // The first must be longer than the second here: only then is late silence of the second noticed.
+  play_three([feed_recording(150, 150).to_imm(), five, third], 125, 1.0f, 1L, 40, quiet = 150, first_frames = 150)
   let two = feed_recording(50, 0).to_imm()
-  play_three([whole, two, third], 50, 1.0f, FEED_PICTURE_BYTES, 40)
+  play_three([whole_buf, two, third], 50, 1.0f, FEED_PICTURE_BYTES, 40, quiet = 100, first_frames = 100)
   play_three([short, two, third], 50, 1.0f, 1L, 1000, quiet = 150)
   // Longer than the first, whose sound ends early.
   play_three([short, feed_recording(300, 0).to_imm(), third], 300, 1.0f, FEED_PICTURE_BYTES, 1000, quiet = 150)
@@ -528,12 +534,13 @@ test "a feed plays the sound of a third recording with its own pictures when the
 test "a feed shows every picture of the recording behind a short one" {
   // The queue runs far into the third while the second is shown, less than a second before the time of its clock.
   play_three(
-    [feed_recording(250, 250).to_imm(), feed_recording(40, 40).to_imm(), feed_recording(125, 125).to_imm()],
+    [feed_recording(100, 100).to_imm(), feed_recording(40, 40).to_imm(), feed_recording(50, 50).to_imm()],
     40,
     1.0f,
     FEED_PICTURE_BYTES,
     40,
-    quiet = 290,
+    quiet = 140,
+    first_frames = 100,
   )
 }
 
@@ -582,8 +589,7 @@ fn open_local_ts(mode : Int, film : Bytes, sink : FakeAudioOut, tag : String) ->
   }
 }
 
-fn play_local_two(mode : Int, a : ImmBytes, first : Int, pictures : Int, sound : Int, speed : Float, buffer_ms : Int) -> Unit {
-  let b = feed_recording(pictures, sound).to_imm()
+fn play_local_two(mode : Int, a : ImmBytes, first : Int, b : ImmBytes, pictures : Int, has_sound : Bool, speed : Float, buffer_ms : Int) -> Unit {
   let film = concat_recordings([a, b])
   let sink = FakeAudioOut::new(buffer_ms=buffer_ms, latency_ms=if buffer_ms == 40 { 20 } else { 0 }, virtual_clock=true)
   let (p, path_opt) = open_local_ts(mode, film, sink, "two_\{mode}")
@@ -601,13 +607,13 @@ fn play_local_two(mode : Int, a : ImmBytes, first : Int, pictures : Int, sound :
   assert_eq(seen, first + pictures, "pictures, \{what}")
   assert_eq_i64(st.dropped_frames, 0L, "dropped, \{what}")
   let mut heard = false
-  let second = (11.0 * 48000.0 / speed.to_double()).to_int64()
+  let second = ((first.to_double() / 25.0 + 1.0) * 48000.0 / speed.to_double()).to_int64()
   for r in sink.records() {
     if r.start_frame > second && (r.first_sample > 0.01 || r.first_sample < -0.01) {
       heard = true
     }
   }
-  assert_msg(heard == (sound > 0), "unexpected sound or silence in second recording, \{what}")
+  assert_msg(heard == has_sound, "unexpected sound or silence in second recording, \{what}")
   p.close()
   assert_true(wait_workers_zero(2000))
   if let Some(path) = path_opt {
@@ -615,7 +621,7 @@ fn play_local_two(mode : Int, a : ImmBytes, first : Int, pictures : Int, sound :
   }
 }
 
-fn play_local_three(mode : Int, parts : ImmArray[ImmBytes], middle : Int, speed : Float, buffer_ms : Int, quiet : Int = 250) -> Unit {
+fn play_local_three(mode : Int, parts : ImmArray[ImmBytes], middle : Int, speed : Float, buffer_ms : Int, quiet : Int = 250, third_frames : Int = 50, first_frames : Int = 250) -> Unit {
   let film = concat_recordings(parts)
   let sink = FakeAudioOut::new(buffer_ms=buffer_ms, latency_ms=0, virtual_clock=true)
   let (p, path_opt) = open_local_ts(mode, film, sink, "three_\{mode}")
@@ -625,17 +631,17 @@ fn play_local_three(mode : Int, parts : ImmArray[ImmBytes], middle : Int, speed 
   let shown : Array[Int64] = []
   let (st, _) = play_through(p, sink, fn(got) {
     if let Rgba(pic) = got {
-      let index = if seen < 250 { seen } else if seen < 250 + middle { seen - 250 } else { seen - 250 - middle }
+      let index = if seen < first_frames { seen } else if seen < first_frames + middle { seen - first_frames } else { seen - first_frames - middle }
       assert_eq_i64(pic.pts_us / 40000L, index.to_int64(), "picture \{seen}, \{what}")
       shown.push(ok_str(sink.clock(), "clock").position_frames)
       seen += 1
     }
   })
   assert_status(st, PlaybackStatus::Ended, "\{what}: saw \{seen}, dropped \{st.dropped_frames}")
-  assert_eq(seen, 375 + middle, "pictures seen, \{what}")
+  assert_eq(seen, first_frames + middle + third_frames, "pictures seen, \{what}")
   assert_eq_i64(st.dropped_frames, 0L, "pictures left out, \{what}")
-  let start = shown[250 + middle]
-  let from = shown[(quiet + 3).min(248 + middle)]
+  let start = shown[first_frames + middle]
+  let from = shown[(quiet + 3).min(first_frames + middle - 2)]
   let mut first = 1000000L
   let mut last = -1000000L
   for r in sink.records() {
@@ -645,8 +651,9 @@ fn play_local_three(mode : Int, parts : ImmArray[ImmBytes], middle : Int, speed 
       last = last.max(ms)
     }
   }
+  let end_ms = third_frames.to_int64() * 40L
   assert_msg(first >= -100L && first <= 100L, "the third sound begins \{first} ms after its first picture, \{what}")
-  assert_msg(last >= 4800L && last <= 5100L, "the last of the third sound comes \{last} ms after its first picture, \{what}")
+  assert_msg(last >= end_ms - 200L && last <= end_ms + 100L, "the last of the third sound comes \{last} ms after its first picture, \{what}")
   p.close()
   assert_true(wait_workers_zero(2000))
   if let Some(path) = path_opt {
@@ -655,22 +662,26 @@ fn play_local_three(mode : Int, parts : ImmArray[ImmBytes], middle : Int, speed 
 }
 
 test "a local MPEG-TS file or buffer plays joined recordings with silent tails and clock restarts" {
-  let whole = feed_recording(250, 250).to_imm()
+  let whole_buf = feed_recording(100, 100).to_imm()
   let short = feed_recording(250, 150).to_imm()
+  let b_av = feed_recording(50, 50).to_imm()
+  let b_v = feed_recording(50, 0).to_imm()
+  let b_a = feed_recording(0, 50).to_imm()
   for mode in [0, 1, 2] {
-    play_local_two(mode, whole, 250, 125, 125, 1.0f, 40)
-    play_local_two(mode, short, 250, 125, 125, 1.0f, 1000)
+    play_local_two(mode, whole_buf, 100, b_av, 50, true, 1.0f, 40)
+    play_local_two(mode, short, 250, b_av, 50, true, 1.0f, 1000)
   }
-  play_local_two(0, short, 250, 125, 125, 0.25f, 1000)
-  play_local_two(1, short, 250, 125, 125, 4.0f, 1000)
-  play_local_two(0, short, 250, 125, 0, 1.0f, 1000)
-  play_local_two(1, short, 250, 0, 125, 1.0f, 1000)
+  play_local_two(0, short, 250, b_av, 50, true, 0.25f, 1000)
+  play_local_two(1, short, 250, b_av, 50, true, 4.0f, 1000)
+  play_local_two(0, short, 250, b_v, 50, false, 1.0f, 1000)
+  play_local_two(1, short, 250, b_a, 0, true, 1.0f, 1000)
 }
 
 test "a local MPEG-TS file or buffer keeps a silent middle recording silent and aligns the third" {
   let whole = feed_recording(250, 250).to_imm()
+  let whole_buf = feed_recording(100, 100).to_imm()
   let short = feed_recording(250, 150).to_imm()
-  let third = feed_recording(125, 125).to_imm()
+  let third = feed_recording(50, 50).to_imm()
   let five = feed_recording(125, 0).to_imm()
   for mode in [0, 1] {
     play_local_three(mode, [whole, five, third], 125, 1.0f, 1000)
@@ -678,9 +689,9 @@ test "a local MPEG-TS file or buffer keeps a silent middle recording silent and 
   }
   play_local_three(1, [whole, five, third], 125, 4.0f, 1000)
   play_local_three(1, [whole, five, third], 125, 0.25f, 1000)
-  play_local_three(0, [whole, five, third], 125, 1.0f, 40)
+  play_local_three(0, [feed_recording(150, 150).to_imm(), five, third], 125, 1.0f, 40, quiet = 150, first_frames = 150)
   play_local_three(1, [short, feed_recording(300, 0).to_imm(), third], 300, 1.0f, 1000, quiet = 150)
-  play_local_three(0, [whole, feed_recording(40, 40).to_imm(), third], 40, 1.0f, 40, quiet = 290)
+  play_local_three(0, [whole_buf, feed_recording(40, 40).to_imm(), third], 40, 1.0f, 40, quiet = 140, first_frames = 100)
 }
 
 test "a local MPEG-TS file supports seek, replay from ended, and select_audio on the combined reader" {

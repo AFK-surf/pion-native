@@ -136,7 +136,7 @@ NAMED = {'three', 'new+', 'held+'} # these run only when they are named
 
 class Hashes:
     """Hashes of 64 bits, 11 to 21 bytes for each: a `set` takes several times that. The odds that
-    two states share one are 1 in 300,000 for 10 million states, and 1 in 250 for the 383 million of `one`."""
+    two states share one are 1 in 300,000 for 10 million states, and 1 in 220 for the 407 million of `one`."""
     def __init__(self): self.n, self.at = 0, array('q', [0]) * (1 << 16)
     def add(self, h): # whether it is a new one
         at = self.at; last = len(at) - 1
@@ -190,6 +190,8 @@ class Model:
             if hired:
                 there = left[k] > 0; left[k] -= there
             S.append((0, int(there), tuple(r for v, r in lies if v == i), 0, int(i in keeps), 0))
+        # the list of each Io, who came last in front: those that are hired later, the guests, and those that were hired before
+        self.line = [sorted(vs, key=lambda v: (1 if not self.seats[v][2] else 2 * S[v][1], -v)) for vs in self.of_io]
         for t, own in enumerate(self.threads):
             there = S[own[0]][1] if own else t < self.w
             T.append((('run',) if there else ('none',), 0, 0, 0, 0, 0, 0))
@@ -433,9 +435,9 @@ class Model:
                 if early: io(k, WATCHED, 1)
                 return [('will find one', go(('call', 2, k, then)))]
             j = i - 2
-            if j < len(self.of_io[k]):
-                v = self.of_io[k][j]
-                if S[v][LISTED] and S[v][IDLE] == 1 and self.sees(S, I, v):
+            if j <= len(self.of_io[k]): # first the one that was hired first, if some lie there, and then the list
+                v = self.line[k][j - 1] if j else self.of_io[k][0]
+                if S[v][LISTED] and S[v][IDLE] == 1 and (self.sees(S, I, v) if j else self.on['own seat'] and self.seats[v][2] and S[v][LIE]):
                     io(k, WATCHED, 1)
                     return [(f'finds seat {v}', go(('calls', v, k, then)))]
                 return [('.', go(('call', i + 1, k, then)))]

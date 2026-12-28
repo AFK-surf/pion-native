@@ -714,8 +714,10 @@ static void seat_call(io_t *io) {
       if (atomic_load(&v->idle) == 2) told = to_tell(v);
   for (int again = !told; again && (atomic_load(&io->nfresh) || atomic_load(&io->laid)) && !atomic_load(&io->watched);) {
     int32_t sleeps = 1;
-    seat *v = io->seats;
-    while (v && (atomic_load(&v->idle) != 1 || !seat_sees(v))) v = v->next;
+    /* First of all the one where a thread without tasks puts what it starts: that one goes on with all of it, any other takes a single one. */
+    seat *v = atomic_load(&io->nfresh) ? atomic_load(&io->hired[0]) : NULL;
+    if (!v || !atomic_load(&v->nfresh) || atomic_load(&v->idle) != 1)
+      for (v = io->seats; v && (atomic_load(&v->idle) != 1 || !seat_sees(v));) v = v->next;
     again = 0;
     if (!v) {
       if (atomic_load(&io->nfresh) || woken_lies(io)) seat_hire(io, &again);

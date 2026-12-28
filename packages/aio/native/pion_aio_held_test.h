@@ -256,7 +256,9 @@ static void test_held_opener(int32_t cores) {
 }
 /* So what it starts lies at the thread that was hired first. That one may sleep, with nothing to do, while all others have more: then it has to be given
  * these. As long as it was left out, whoever looked took one each 5 ms, and a thousand tasks waited for five seconds. In every other round that thread counts as
- * one that gets on with its own, as it does when it was quick until just now. */
+ * one that gets on with its own, as it does when it was quick until just now.
+ * And with nothing to do at any thread that one has to be called, since it goes on with all that lies there. As long as another one was, that took a single
+ * task and called the next, and so on for as long as the first one slept: ten thousand that were over at once took up to 230 ms instead of 10. */
 enum { OUTSIDE = 3 };
 int32_t pion_aio_test_all_asleep(int64_t io);
 static void meets_outside_start(fjob *j) {
@@ -267,7 +269,7 @@ static void meets_outside_start(fjob *j) {
   if (j->got > 1) IS(__wrap_pion_chan_recv(j->in, &v), 1);
 }
 static void begins_where(fjob *j) { j->got = 1 << HERE(NTH); }
-static void test_held_started_outside(void) {
+static void test_held_started_outside(int beside) { /* 0: the others have nothing to do either */
   int64_t io = held_open(OUTSIDE), at = 0;
   while (at != (1 << OUTSIDE) - 1) { /* each at a thread of its own; if one is held up another one goes on with what lies there */
     fjob j[OUTSIDE], one;
@@ -276,8 +278,9 @@ static void test_held_started_outside(void) {
     IS(pion_aio_group_enter(io), 0);
     for (int i = 0; i < OUTSIDE; i++) { j[i] = (fjob){.f = meets_outside_start, .io = io, .in = c}; fgo(&j[i]); }
     for (int i = 0; i < OUTSIDE; i++) { UNTIL(j[i].got); at |= j[i].got; }
+    if (!beside) for (int i = 0; i < OUTSIDE; i++) if (j[i].got > 1) IS(__wrap_pion_chan_send(c, 1), 1);
     for (int round = 0, there = 0; there < 20 && at == (1 << OUTSIDE) - 1; round++) {
-      SAY_WHY(round == 1000, "only %d of %d began at the thread that had nothing to do\n", there, round);
+      SAY_WHY(round == 1000, "beside %d: only %d of %d began at the thread that was hired first and had nothing to do\n", beside, there, round);
       UNTIL(pion_aio_test_all_asleep(io));
       pion_aio_test_get_on(round & 1 ? 2 : 0);
       one = (fjob){.f = begins_where, .io = io};
@@ -286,7 +289,7 @@ static void test_held_started_outside(void) {
       there += one.got == 1;
     }
     pion_aio_test_get_on(0);
-    for (int i = 0; i < OUTSIDE; i++) if (j[i].got > 1) IS(__wrap_pion_chan_send(c, 1), 1);
+    if (beside) for (int i = 0; i < OUTSIDE; i++) if (j[i].got > 1) IS(__wrap_pion_chan_send(c, 1), 1);
     pion_aio_group_exit();
     pion_rc_dec(c);
   }
@@ -2353,7 +2356,8 @@ static void test_held(void) {
   RUN(test_held_by_chance(1));
   RUN(test_held_by_chance(4));
   if (g_mode != PION_AIO_FIBERS) return;
-  RUN(test_held_started_outside());
+  RUN(test_held_started_outside(1));
+  RUN(test_held_started_outside(0));
   RUN(test_held_checked());
   RUN(test_held_at_any_moment(1));
   RUN(test_held_at_any_moment(3));

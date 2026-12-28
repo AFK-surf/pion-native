@@ -1490,6 +1490,55 @@ async function firstPackets(name) {
   return packets;
 }
 
+test('an MP4 cut has sound before the first picture when a later edit decodes from an earlier time', async () => {
+  // The video starts at 600 ms. The second edit starts at 760 ms, but decodes from 360 ms.
+  // Seeking between 360 and 600 ms by that earlier timestamp can skip all the sound to 600 ms.
+  const name = 'sound-in-the-gap.mp4';
+  // ffmpeg -f lavfi -i 'nullsrc=s=64x64:r=25:d=1.28,geq=lum=24+6*N:cb=128:cr=128' -f lavfi -i sine=f=440:r=48000:d=0.57 \
+  //   -c:v libaom-av1 -cpu-used 8 -g 16 -lag-in-frames 0 -crf 14 -threads 1 -c:a aac -b:a 16k -video_track_timescale 1000 plain.mp4
+  // MP4Box -edits 1=re0-600/1000e600/1000-160/1000,0e760/1000-120/1000,1040/1000 -out clip.mp4 plain.mp4
+  await writeFile(at(name), gunzipSync(Buffer.from([
+    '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',
+    'Nc3B2cbOxZrHSuKx2CwGnwX+B/J+CoYXDwAA',
+  ].join(''), 'base64')));
+
+  const out = await exported(name, edit([[470_000, 590_000]]));
+  const { stdout } = await ffmpeg('-i', out.path, '-vf', 'scale=1:1,format=gray', '-fps_mode', 'passthrough', '-f', 'rawvideo', '-');
+  assert.equal(stdout.length, 3);
+  assert.ok(stdout.every((y) => y < 64), 'a picture came from the next edit');
+  const pcm = await pcmFloat48k(out.path);
+  assert.ok(pcm.length >= 2 * 48_000 * 0.09);
+  assert.ok(rmsDb(pcm, 0, 0.01) > -36 && rmsDb(pcm, 0.08, 0.09) > -36);
+});
+
 test('a short cut still gets its first visible packet after a hidden key picture', async () => {
   const name = 'av1-after-key.mp4';
   await av1Edits('numbered-av1.mp4');

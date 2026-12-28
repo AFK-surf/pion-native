@@ -4796,6 +4796,18 @@ test('copied pictures come to what the index of their file says, or else to all 
   assert.equal(largestSize({ ...short, inputs: stereo, edit: { parts: [{ volume: 2 }] } }), largestSize(short));
 });
 
+test('a burst of AAC can take more space than the whole packets at the average rate', () => {
+  const size = (pictures, sampleRate, lengthUs, edit) => largestSize({
+    pictures, sound: 'encode', lengthUs, edit, sounds: [],
+    inputs: [{ info: { audio: 0, streams: [{ sampleRate, channels: 2 }] } }],
+  });
+  // Measured sizes with a click across two cuts and a burst after denoising.
+  const two = { parts: [{ startUs: 1_000_000, endUs: 1_100_000 }, { startUs: 2_165_806, endUs: 2_293_806 }], volume: 0.5 };
+  assert.ok(size(3439, 44_100, 228_000, two) >= 11_426);
+  assert.ok(size(11_335, 24_000, 700_000, { parts: [{}], volume: 0.5, denoise: true }) >= 28_281);
+  assert.equal(size(0, 44_100, 2_000_000, { parts: [{}] }), 1536 + 42_000);
+});
+
 test('planPatch respects the 60% dirty cap, reports encodedUs, and refuses rotated/hdr/bad-codec streams', async () => {
   const prevVE = globalThis.VideoEncoder;
   const prevVF = globalThis.VideoFrame;

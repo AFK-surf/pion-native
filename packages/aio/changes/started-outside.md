@@ -1,0 +1,2 @@
+| Where `PION_AIO_TASKS` had `Auto` take `Fibers`, tasks that somebody started who is no task itself, as `main` in its `group`, could wait although a thread had nothing to do: one began each 5 ms, so a thousand of them took up to 5.6 s in a few of a hundred runs | They begin at once, at the thread with the least to do | Nothing |
+| `Auto` 按 `PION_AIO_TASKS` 选了 `Fibers` 时，由自己不是任务的线程启动的任务（比如 `main` 在它的 `group` 里启动的），可能在有线程闲着时也要等：每 5 毫秒才开始一个。一百次里有几次，一千个任务因此花了最多 5.6 秒 | 马上开始，交给手上任务最少的线程 | 不用改 |

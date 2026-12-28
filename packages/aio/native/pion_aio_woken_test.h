@@ -7,7 +7,7 @@ int64_t pion_aio_test_unstuck(void), pion_aio_test_woken_looks(void), pion_aio_t
 int64_t pion_aio_test_guest_looks(void);
 void pion_aio_test_doze(int64_t ns), pion_aio_test_rob(int32_t yes), pion_aio_test_quick(int32_t yes), pion_aio_test_get_on(int32_t yes);
 void pion_aio_test_second(int64_t ns), pion_aio_test_soon(int64_t *out), pion_aio_test_ready_next(void);
-enum { HERE_IDLE, HERE_LOOKS, HERE_DOZES, HERE_HAND, HERE_RING, HERE_PACE, HERE_SLOW, HERE_TALKS, HERE_GAVE_UP, HERE_LACKS, HERE_FRESH, HERE_TAKEN, HERE_ASLEEP, HERE_LASTS };
+enum { HERE_IDLE, HERE_LOOKS, HERE_DOZES, HERE_HAND, HERE_RING, HERE_PACE, HERE_SLOW, HERE_TALKS, HERE_GAVE_UP, HERE_LACKS, HERE_FRESH, HERE_TAKEN, HERE_ASLEEP, HERE_LASTS, HERE_NTH };
 #define HERE(what) pion_aio_test_here(HERE_##what) /* threads of this Io with nothing to do, and so on; of this thread; of this task */
 enum { IS_QUICK = 1, IS_LONG };
 static void computes_for(int64_t us) { for (int64_t end = now_us() + us; now_us() < end;) {} }

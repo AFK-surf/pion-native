@@ -63,6 +63,8 @@ SETUPS = {
     'out1':  dict(ios=[(0, 1)], guests=[], tasks=4, out=1),
     'out2':  dict(ios=[(0, 2)], guests=[], tasks=2, out=2),
     'out3':  dict(ios=[(1, 2)], guests=[], tasks=2, wakes=1, out=1),
+    # and here all others have more to do than one that sleeps, so none of them takes what lies at its seat
+    'more':  dict(ios=[(2, 2)], guests=[], tasks=2, out=1, more=1),
 }
 # each is one thing the code does; without it the model has to find a state that must not be: in the setup named here
 FIXES = {
@@ -97,16 +99,18 @@ FIXES = {
     'after':    ('home',  'who has something to do again says so, and then looks what was left there'),
     'own seat': ('out1',  'who sleeps is called for what lies at its own seat, too: a thread without one puts it there'),
     'outside':  ('out2',  'who hires the first one calls again as well: its own task may be refused behind that'),
+    'itself':   ('more',  'whoever looks may give a task to the very thread at whose seat it lies: that one may sleep, with less to do than any other'),
 }
 BIG = {'one', 'hire2', 'apart', 'mixed', 'may', 'held'}
 PARTS = {'one': list(itertools.combinations_with_replacement([(0, 2), (0, 3), (1, 2), (1, 3), (2, 2), (3, 3)], 3))}
 
 class Model:
-    def __init__(self, ios, guests, tasks, wakes=0, leaves=(), acts=(), out=0, off=()):
+    def __init__(self, ios, guests, tasks, wakes=0, leaves=(), acts=(), out=0, more=0, off=()):
         self.on = {k: k not in off for k in FIXES}
         self.stays = wakes > 0 # who looks in vain may do so again: only then, or there would be ten times as many states
         self.leaves = leaves   # these guests may
         self.acts = acts       # with these there is a watch
+        self.more = more       # whoever sleeps has less to do than all others
         self.only = tasks if isinstance(tasks, list) else None # then `left` has a bit for each
         if self.only: tasks = (1 << len(tasks)) - 1
         self.nio = len(ios)
@@ -155,6 +159,9 @@ class Model:
         return I[k][6] and self.takes(I, w) and any(v != w and S[v][3] for v in self.of_io[k])
     def sees(self, S, I, w):
         return self.rings(S, I, w) or any((v != w or self.on['own seat']) and S[v][1] and self.lies_for(S, v, w) for v in self.of_io[self.seats[w][0]])
+    def takers(self, S, v): # `seat_look`: who may be given what lies at seat `v`. That a thread with more to do takes one all the same after `STUCK_FOR` is left out
+        return [x for x in self.of_io[self.seats[v][0]] if S[x][0] and S[x][1] and self.lies_for(S, v, x) and
+                (self.on['itself'] if x == v else not (self.more and S[v][0]))]
     def outside(self): return self.out < len(self.threads)
     def begins(self, S, t): return self.outside() and any(S[v][2] for v in self.threads[t]) # `fresh_here`
 
@@ -553,7 +560,7 @@ class Model:
             on = go(('look', i, j + 1, some))
             if v == w or not S[v][LISTED] or not S[v][LIE]: return [('.', on)]
             r = [('leaves it there for now', on)]
-            if self.on['default']: xs = [x for x in vs if x != v and S[x][LISTED] and S[x][IDLE] and self.lies_for(S, v, x)]
+            if self.on['default']: xs = self.takers(S, v)
             else: xs = [w] # and whoever has less to do than that; here nobody has
             for x in xs: r.append((f'finds one at seat {v} for seat {x}', go(('give', i, v, x, j, some))))
             return r
@@ -642,7 +649,7 @@ class Model:
     def gets_fresh(self, S, w):
         for v in self.of_io[self.seats[w][0]]:
             if v == w or not S[v][2]: continue
-            if self.on['default']: found = any(x != v and S[x][0] and self.lies_for(S, v, x) for x in self.of_io[self.seats[w][0]])
+            if self.on['default']: found = bool(self.takers(S, v))
             else: found = self.lies_for(S, v, w)
             if found: return True
         return False

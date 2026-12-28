@@ -2028,6 +2028,36 @@ static void test_held_single_core_spawn(void) {
   IS(pion_aio_shutdown(io), 0);
 }
 
+/* Two that wake each other, and compute for long before each wake, take turns with those in line, as with more cores. The one thread shares its
+ * tasks with nobody, but has to see all the same that turns take long there: else the two go in front 32 times for each turn of another one. */
+static void among_long_turns(fjob *j) {
+  int64_t v;
+  for (int i = 0; i < j->limit; i++) {
+    if (i || !j->nth) IS(__wrap_pion_chan_recv(j->in, &v), 1);
+    computes_for(LONG_ENOUGH);
+    atomic_fetch_add(&g_among.steps, 1);
+    IS(__wrap_pion_chan_send(j->out, 1), 1);
+  }
+  atomic_fetch_sub(&g_among.left, 1);
+}
+static void test_held_long_turns(void) {
+  int64_t io = held_open(1), most = 0;
+  for (int round = 0; most < 300; round++) { /* the system may hold up the one in line, or the thread */
+    SAY_WHY(round == 30, "of 600 long turns another one went on behind %lld at best\n", (long long)most);
+    chan *c[2] = {CHAN(2), CHAN(2)};
+    fjob j[3] = {[2] = {.f = among_waits, .io = io}};
+    atomic_store(&g_among.steps, 0);
+    atomic_store(&g_among.left, 2);
+    for (int i = 0; i < 2; i++) j[i] = (fjob){.f = among_long_turns, .io = io, .in = c[i], .out = c[i ^ 1], .nth = i, .limit = 300};
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < 3; i++) fgo(&j[i]);
+    pion_aio_group_exit();
+    if (getenv("SHOW")) fprintf(stderr, "of 600 long turns another one went on behind %lld\n", (long long)j[2].got);
+    if (j[2].got > most) most = j[2].got;
+    for (int i = 0; i < 2; i++) pion_rc_dec(c[i]);
+  }
+  IS(pion_aio_shutdown(io), 0);
+}
 static void test_held(void) {
 #if defined(__linux__) && defined(__x86_64__) && !TSAN
   RUN(test_held_translated());
@@ -2090,6 +2120,7 @@ static void test_held(void) {
   RUN(test_held_direct_io());
   RUN(test_held_tasks_sentinel());
   RUN(test_held_single_core_spawn());
+  RUN(test_held_long_turns());
 #if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
   RUN(test_held_stack());
 #endif

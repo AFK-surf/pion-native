@@ -107,11 +107,25 @@ rev = "0c89251b0d4e7ff6e97d5ea12be26a5124bd3584"
 subdir = "packages/threep"
 
 [[package]]
+name = "time"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:54d106c302080b613f141baa24fc182a939bd25b"
+rev = "54d106c302080b613f141baa24fc182a939bd25b"
+subdir = "packages/time"
+
+[[package]]
 name = "tls13"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:54d106c302080b613f141baa24fc182a939bd25b"
 rev = "54d106c302080b613f141baa24fc182a939bd25b"
 subdir = "packages/tls13"
+
+[[package]]
+name = "updater"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:54d106c302080b613f141baa24fc182a939bd25b"
+rev = "54d106c302080b613f141baa24fc182a939bd25b"
+subdir = "packages/updater"
 
 [[package]]
 name = "url"

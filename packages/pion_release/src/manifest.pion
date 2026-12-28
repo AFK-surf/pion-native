@@ -1,0 +1,123 @@
+import "base64"
+import "crypto"
+import "json"
+import "updater"
+
+let MAX_BUILD : Int64 = 9007199254740991L
+
+struct Release {
+  version : String
+  build : Int64
+  file : String
+  sha256 : String
+  size : Int64
+  min_os : String
+  notes_url : String
+}
+
+struct Feed {
+  kind : String
+  channel : String
+  name : String
+  public_base : String
+  allow_http : Bool
+}
+
+fn required_text(obj : json::JsonValue, name : String) -> Result[String, String] {
+  let value = updater::json_get_str(obj, name).unwrap_or("")
+  if value == "" {
+    return Err("missing " + name)
+  }
+  Ok(value)
+}
+
+fn valid_basename(name : String) -> Bool {
+  updater::is_safe_filename(name) && updater::is_safe_rel_path(name)
+}
+
+fn platform_name(feed : Feed) -> String {
+  feed.name.slice(7, feed.name.length() - 5)
+}
+
+fn release_build(candidate : Int64, live : Int64) -> Result[Int64, String] {
+  if candidate <= live || candidate > MAX_BUILD {
+    return Err("build must be greater than live build " + live.to_string() + " and within JSON integer range")
+  }
+  Ok(candidate)
+}
+
+fn signing_ring(seed : Bytes, expected : Bytes) -> Result[updater::KeyRing, String] {
+  let derived = match crypto::ed25519_public_key(seed) {
+    Ok(key) => key
+    Err(_) => return Err("invalid Ed25519 seed")
+  }
+  if base64::encode(derived) != base64::encode(expected) {
+    return Err("Ed25519 seed does not match --expected-pubkey")
+  }
+  map_error(updater::KeyRing::from_raw_keys([expected]), fn(e) { e.to_string() })
+}
+
+fn manifest_bytes(feed : Feed, release : Release, seed : Bytes) -> Result[Bytes, String] {
+  let payload = updater::json_obj([
+    ("kind", json::JStr(feed.kind)),
+    ("channel", json::JStr(feed.channel)),
+    ("version", json::JStr(release.version)),
+    ("build", json::JInt(release.build)),
+    ("file", json::JStr(release.file)),
+    ("sha256", json::JStr(release.sha256)),
+    ("size", json::JInt(release.size)),
+    ("min_os", json::JStr(release.min_os)),
+    ("notes_url", json::JStr(release.notes_url)),
+  ])
+  let signed = map_error(updater::sign_canonical_payload(seed, payload), fn(e) { e.to_string() })?
+  let envelope = updater::json_obj([
+    ("key", json::JStr(signed.key_id)),
+    ("release", json::JStr(signed.release_b64)),
+    ("signature", json::JStr(signed.signature_b64)),
+  ])
+  let root = updater::json_obj([
+    ("version", json::JStr(release.version)),
+    ("versionCode", json::JInt(release.build)),
+    ("file", json::JStr(release.file)),
+    ("sha256", json::JStr(release.sha256)),
+    ("size", json::JInt(release.size)),
+    ("signed", envelope),
+  ])
+  Ok(updater::stringify_strict_json(root)?.to_bytes())
+}
+
+fn verify_manifest(feed : Feed, body : Bytes, ring : updater::KeyRing) -> Result[updater::DesktopManifest, String] {
+  let text = body.to_string()
+  let (manifest, path) = map_error(updater::verify_desktop_manifest(text, ring), fn(e) { e.to_string() })?
+  if manifest.kind != feed.kind || manifest.channel != feed.channel {
+    return Err("signed kind or channel differs from configured feed")
+  }
+  if !valid_basename(manifest.file) || !manifest.file.starts_with(platform_name(feed) + "-") ||
+  (path != "" && path != manifest.file) {
+    return Err("release archive must be a basename for the configured platform")
+  }
+  Ok(manifest)
+}
+
+fn new_release(feed : Feed, metadata : json::JsonValue, archive : Bytes) -> Result[Release, String] {
+  let build = match updater::json_get(metadata, "build") {
+    Some(value) => updater::json_as_i64(value).unwrap_or(0L)
+    None => 0L
+  }
+  let _ = release_build(build, 0L)?
+  let name = required_text(metadata, "file")?
+  let platform = platform_name(feed)
+  let file = platform + "-" + build.to_string() + "-" + name
+  if !valid_basename(name) || !valid_basename(file) || archive.length() == 0 {
+    return Err("invalid artifact name or empty archive")
+  }
+  Ok(Release::{
+    version: required_text(metadata, "version")?,
+    build: build,
+    file: file,
+    sha256: updater::artifact_sha256_hex(archive),
+    size: archive.length().to_int64(),
+    min_os: updater::json_get_str(metadata, "min_os").unwrap_or(""),
+    notes_url: updater::json_get_str(metadata, "notes_url").unwrap_or(""),
+  })
+}

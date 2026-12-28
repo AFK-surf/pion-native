@@ -1,0 +1,19 @@
+[package]
+name = "pion_release"
+version = "0.1.0"
+license = "MIT"
+description = "Publish signed desktop update feeds to static storage"
+
+[native]
+allow_deps = ["crypto_accel"]
+
+[dependencies]
+updater = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "54d106c302080b613f141baa24fc182a939bd25b", subdir = "packages/updater" }
+seep_s3 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "54d106c302080b613f141baa24fc182a939bd25b", subdir = "packages/seep_s3" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "54d106c302080b613f141baa24fc182a939bd25b", subdir = "packages/crypto" }
+base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "54d106c302080b613f141baa24fc182a939bd25b", subdir = "packages/base64" }
+fetch = { std = true }
+fs = { std = true }
+json = { std = true }
+time = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "54d106c302080b613f141baa24fc182a939bd25b", subdir = "packages/time" }
+fs_ops = { path = "../fs_ops" }

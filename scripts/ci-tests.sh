@@ -647,7 +647,13 @@ fi
 start main_reuse python3 -B scripts/test_main_reuse.py
 start c_passes python3 -B scripts/test_c_passes.py
 start web run_web
+run_release_publish() {
+  "$PIONC" build -o "$DIR/pion-release" packages/pion_release &&
+    python3 -B packages/pion_release/e2e/publish.py "$DIR/pion-release"
+}
+
 start test test_rest
+start test-release-publish run_release_publish
 start aio run_aio
 start aio_fibers behind_hello aio_fibers
 if [ -n "${CI_GCC11:-}" ]; then start aio_gcc11 aio_gcc11; fi

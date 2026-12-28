@@ -36,6 +36,7 @@ Official cross-platform native/FFI runtime bridge packages for [Pion](https://gi
 | [`seep_node`](packages/seep_node) | `0.1.2` | MIT | Multi-group Seep sync node multiplexing per-group `SeepEngine` instances over a shared `seep_p2p::NetDriver` with generic SQLite storage and pluggable `GroupHost` backends |
 | [`seep_fs_host`](packages/seep_fs_host) | `0.2.2` | MIT | Crash-safe, incremental native filesystem storage host for Seep synchronization over `fs_ops` and `sqlite` |
 | [`seep_blind_host`](packages/seep_blind_host) | `0.2.1` | MIT | Native passive-storage host for Seep: streaming S3 (`SigV4`), WebDAV (`PUT+MOVE`), and relay mailbox (`seep_mailbox`) adapters over `seep_runtime::HttpHop`, durable SQLite row persistence (`BlindStateDb`) with atomic epoch-isolated rotation, bounded concurrency, incremental batch publishing, two-step garbage collection, and retired layout cleanup |
+| [`pion_release`](packages/pion_release) | `0.1.0` | MIT | Publish and verify signed desktop update feeds from CI over S3-compatible storage or GitHub Releases |
 
 ## Quick Start
 

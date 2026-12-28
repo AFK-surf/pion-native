@@ -30,6 +30,12 @@ has to be small enough to be gone through. `three`, which is `one` with a third 
 and some of its parts 13 GB. So it runs only when it is named, in 56 parts: each has three given tasks (who starts it, and for
 which guest), and any three are one part.
 
+`new+` and `held+` run only when they are named as well: both have many 10^8 states, and nobody has gone through all of either.
+`new` and `held` are what is left of them. `new` has no guest. In `held` two threads compute from the beginning to the end, one of
+them keeps a woken one, and a task for the second guest lies there. So neither has a guest, a task that is started and a woken one
+that somebody begins to keep, all in one. `meet0` and `meet1` do, but with one other thread only: how these three meet where two or
+three others are there is looked at only in the two that have to be named.
+
 Where `wakes` is given so many are put into a ring; which guest they are for makes no difference, since a guest takes none
 while there is another one. Whoever looked in vain may look a few times more (`STAYS_FOR`), and does so only while somebody
 runs: here it may do so any number of times, and always. So may one that looks for tasks that have not begun, which in C is
@@ -44,7 +50,7 @@ from collections import deque
 # the beginning to the end; `keeps`: who has one in its hand by then; `lies`: what was started by then, as (at which seat, for which)
 SETUPS = {
     'one':   dict(ios=[(2, 2)], guests=[(0,), (0,)], tasks=2),
-    'three': dict(ios=[(2, 2)], guests=[(0,), (0,)], tasks=3), # only when it is named, and in parts
+    'three': dict(ios=[(2, 2)], guests=[(0,), (0,)], tasks=3), # in parts
     'hire1': dict(ios=[(0, 1)], guests=[(0,), (0,)], tasks=3),
     'hire2': dict(ios=[(0, 2)], guests=[(0,), (0,)], tasks=2),
     'grow':  dict(ios=[(1, 2)], guests=[(0,)], tasks=3),
@@ -73,6 +79,13 @@ SETUPS = {
     'out3':  dict(ios=[(1, 2)], guests=[], tasks=2, wakes=1, out=1),
     # and here all others have more to do than one that sleeps, so none of them takes what lies at its seat
     'more':  dict(ios=[(2, 2)], guests=[], tasks=2, out=1, more=1),
+    # with the thread that watches again: a guest, a task that is started and a woken one that is kept, all in one. In the first one the
+    # other thread has to be hired, in the second it is there
+    'meet0': dict(ios=[(0, 1)], guests=[(0,)], tasks=1, wakes=1, acts=['keeps']),
+    'meet1': dict(ios=[(1, 1)], guests=[(0,)], tasks=1, wakes=1, acts=['keeps']),
+    # and with more threads: what `new` and `held` are a part of
+    'new+':  dict(ios=[(1, 2)], guests=[(0,)], tasks=1, wakes=1, acts=['keeps']),
+    'held+': dict(ios=[(2, 2)], guests=[(0,), (0,)], tasks=[(0, 3)], wakes=1, acts=['keeps']),
 }
 # each is one thing the code does; without it the model has to find a state that must not be: in the setup named here
 FIXES = {
@@ -111,6 +124,7 @@ FIXES = {
 }
 BIG = {'one', 'hire2', 'apart', 'mixed', 'may', 'held', 'new'}
 PARTS = {'three': list(itertools.combinations_with_replacement([(0, 2), (0, 3), (1, 2), (1, 3), (2, 2), (3, 3)], 3))}
+NAMED = {'three', 'new+', 'held+'} # these run only when they are named
 
 class Hashes:
     """Hashes of 64 bits, 11 to 21 bytes for each: a `set` takes several times that. The odds that
@@ -748,7 +762,7 @@ if __name__ == '__main__':
     a = sys.argv[1:]
     if a and a[0] != '-s' and a[0] not in PARTS: sys.exit(one(a[0], tuple(a[1:2]), True))
     if a and a[0] in PARTS: jobs = [(a[0], (), False, list(x)) for x in PARTS[a[0]]]
-    else: jobs = [(FIXES[f][0], (f,)) for f in FIXES] + [(s, ()) for s in SETUPS if s not in PARTS and not (a and s in BIG)]
+    else: jobs = [(FIXES[f][0], (f,)) for f in FIXES] + [(s, ()) for s in SETUPS if s not in NAMED and not (a and s in BIG)]
     fail = [f'{j[0]} {"without " + j[1][0] if j[1] else "as it is"}{"" if end in (HOLDS, FOUND) else " (INCOMPLETE)"}'
             for j, end in zip(jobs, beside(jobs)) if end != (FOUND if j[1] else HOLDS)]
     print('NOT AS IT HAS TO BE: ' + ', '.join(fail) if fail else 'all as it has to be')

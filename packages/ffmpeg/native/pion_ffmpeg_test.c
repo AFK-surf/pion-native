@@ -11254,6 +11254,134 @@ static void test_rewind_edits(void) {
     EQ(pion_ffmpeg_reader_close(h), 0);
 }
 
+// AVI's index records decoding times. Compare what appears just after each jump with
+// a straight read, including the B pictures shown just before each keyframe.
+static void avi_jumps(const char *path) {
+    int64_t r = reader(path, 1, 0), info[16], times[FRAMES];
+    int grey[FRAMES], got = 0;
+    uint8_t red[4];
+    CHECK(r > 0);
+    for (int i = 0; i < FRAMES; i++) {
+        EQ(picture(r, info, &grey[i], red), 1);
+        times[i] = info[1];
+    }
+    // The first picture can start at zero even where the second comes at 80 ms.
+    // Jump within the 40 ms that each covers. The last one has no successor.
+    for (int i = FRAMES - 1; i >= 0; i--) {
+        EQ(pion_ffmpeg_reader_seek(r, times[i] + (i + 1 < FRAMES ? 39999 : 1000)), 0);
+        EQ(picture(r, info, &got, red), 1);
+        EQ(info[1], times[i]);
+        EQ(got, grey[i]);
+    }
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    CHECK(unlink(path) == 0);
+}
+
+static int avi_sound_at(int64_t r, int64_t at_us, int16_t *pcm) {
+    for (;;) {
+        uint8_t *out = NULL;
+        int64_t info[16];
+        int64_t n = pion_ffmpeg_reader_next(r, &out, info);
+        CHECK(n > 0);
+        if (info[0] == PION_FFMPEG_KIND_AUDIO && info[1] + info[2] > at_us) {
+            CHECK(info[1] <= at_us);
+            CHECK(n <= 1536 * 2 * (int)sizeof(*pcm));
+            memcpy(pcm, out, (size_t)n);
+            pion_ffmpeg_free(out);
+            return (int)(n / sizeof(*pcm));
+        }
+        pion_ffmpeg_free(out);
+    }
+}
+
+// At 80 ms the nearest AAC packet starts later. The 1.12 s key lands
+// halfway between two packets. Both need the preceding packet too.
+static void avi_overlap(const char *path, const char *names, int64_t len) {
+    make(path, names, len, 4000000);
+    int64_t r = reader(path, 1, 1), straight = reader(path, 1, 1);
+    CHECK(r > 0 && straight > 0);
+    int16_t first[1536 * 2], got[1536 * 2];
+    int size = avi_sound_at(straight, 0, first);
+    const int64_t cuts[] = {80000, 1143000};
+    for (int k = 0; k < 2; k++) {
+        int16_t want[1536 * 2];
+        int n = avi_sound_at(straight, cuts[k], want);
+        EQ(pion_ffmpeg_reader_seek(r, cuts[k]), 0);
+        EQ(avi_sound_at(r, cuts[k], got), n);
+        int error = 0;
+        for (int i = 0; i < n; i++) {
+            error += abs(got[i] - want[i]);
+        }
+        CHECK(error < n * 10);
+    }
+    // On a rewind the first packet must not carry sound from the middle.
+    EQ(pion_ffmpeg_reader_seek(r, 0), 0);
+    EQ(avi_sound_at(r, 0, got), size);
+    for (int i = 0; i < size; i++) {
+        CHECK(abs(got[i] - first[i]) <= 2);
+    }
+    EQ(pion_ffmpeg_reader_close(straight), 0);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    CHECK(unlink(path) == 0);
+}
+
+static void test_avi_jumps(void) {
+    char path[512];
+    make(at(path, "back.avi"), NAMES("avi\0\0mpeg4\0\0g=6\nbf=2\0pcm_s16le\0"), 4000000);
+    avi_jumps(path);
+    if (pion_ffmpeg_has_codec("mpeg1video", 10, 1)) {
+        make(at(path, "first.avi"), NAMES("avi\0\0mpeg1video\0\0g=6\nbf=2\0pcm_s16le\0"), 4000000);
+        avi_jumps(path);
+    } else {
+        printf("skipped: AVI jumps, mpeg1video encoder not in this build\n");
+    }
+
+    // Even before the first video reference is shown the sound has begun.
+    make(at(path, "early.avi"), NAMES("avi\0\0mpeg4\0\0g=6\nbf=2\0aac\0"), 4000000);
+    int64_t r = reader(path, 1, 1), info[16];
+    CHECK(r > 0);
+    EQ(pion_ffmpeg_reader_seek(r, 9000), 0);
+    do {
+        uint8_t *out = NULL;
+        CHECK(pion_ffmpeg_reader_next(r, &out, info) > 0);
+        pion_ffmpeg_free(out);
+    } while (info[0] != PION_FFMPEG_KIND_AUDIO);
+    EQ(info[1], 0);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    CHECK(unlink(path) == 0);
+
+    // Disable noise substitution so the same AAC packet is repeatable.
+    avi_overlap(at(path, "aac.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0" AAC "\naac_pns=0"));
+    avi_overlap(at(path, "mp2.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0mp2\0"));
+    if (pion_ffmpeg_has_codec("ac3", 3, 1)) {
+        // Give AC-3 enough bits to keep the decoder from filling in noise.
+        avi_overlap(at(path, "ac3.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0ac3\0b=640000"));
+    } else {
+        printf("skipped: AVI jumps, ac3 encoder not in this build\n");
+    }
+
+    // AVI fills each gap between pictures with empty chunks. Interleave sound
+    // so that a jump can start in that gap even when only video is requested.
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {
+        1, W, H, 600, 1, 4000000, 1, 0, 0, 1, [PION_FFMPEG_WCFG_CELLS] = RATE, 2, 0};
+    int64_t w = writer(at(path, "empty.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0pcm_s16le\0"), cfg);
+    CHECK(w > 0);
+    uint8_t rgba[W * H * 4];
+    int16_t pcm[1024 * 2];
+    for (int i = 0, j = 0; i < FRAMES; i++) {
+        paint(rgba, i);
+        EQ(pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), i * 40000), 1);
+        while (j < (i + 1) * PER) {
+            sound(pcm, j, 1024);
+            EQ(pion_ffmpeg_writer_audio(w, 0, (uint8_t *)pcm, sizeof(pcm)), 0);
+            j += 1024;
+        }
+    }
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    avi_jumps(path);
+}
+
 // A seek in an MP4 takes no more pictures than from the last keyframe on, wherever it goes: just before a keyframe that pictures
 // shown before it refer to, and just behind one in a film that was trimmed without encoding it anew. For both FFmpeg guesses
 // wrong when the keyframe is shown, since an index only says when it is decoded.
@@ -12717,6 +12845,7 @@ static const test_t TESTS[] = {
     {test_next_keyframe, "next keyframe", ONE_THREAD},
     {test_next_first, "next keyframe first", ONE_THREAD},
     {test_rewind_edits, "rewind edits", ONE_THREAD},
+    {test_avi_jumps, "AVI jumps", ONE_THREAD},
     {test_seek_nearest, "seek nearest", ONE_THREAD},
 #endif
     {test_edit_list_flush, "edit list flush", 0},

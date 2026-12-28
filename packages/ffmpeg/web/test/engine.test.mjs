@@ -3297,6 +3297,32 @@ test('a decoder starts over only with a key picture that nothing behind refers p
   assert.deepEqual(open, whole.map((_, i) => i !== 1));
 });
 
+test('an AVI cut shows the same pictures as a straight read, up to the last B picture', async () => {
+  // Each picture is lighter than the last. The AVI holds empty chunks between them.
+  await ffmpeg('-f', 'lavfi', '-i', 'nullsrc=s=64x64:r=25:d=3,geq=lum=32+2*N:cb=128:cr=128',
+    '-f', 'lavfi', '-i', 'sine=r=48000:d=3', '-c:v', 'mpeg4', '-bf', '2', '-g', '6', '-q:v', '2',
+    '-c:a', 'pcm_s16le', '-enc_time_base:v', '1:600', '-fps_mode:v', 'passthrough', join(dir, 'jump.avi'));
+  const { all, head, middle } = await withFfmpeg('jump.avi', (ff, blob, config) => {
+    const read = (startUs, endUs) => {
+      const job = ff.openJob(blob, null, { ...config, fpsNum: 50, parts: [{ startUs, endUs, speed: 1 }] });
+      const frames = [];
+      try {
+        for (let done = false; !done; ) {
+          done = job.step() === 0;
+          for (let f; (f = job.pull()); ) frames[f.number] = ff.heap[f.planes[0].offset];
+        }
+        // The player holds a picture until another replaces it.
+        for (let i = 1; i < (endUs - startUs) / 20_000; i++) frames[i] ??= frames[i - 1];
+        return frames;
+      } finally { job.close(); }
+    };
+    return { all: read(0, 2e6), head: read(0, 160_000), middle: read(520_000, 920_000) };
+  });
+  assert.ok(all[0] < all[7] && all[7] < all[45]);
+  assert.deepEqual(head, all.slice(0, 8));
+  assert.deepEqual(middle, all.slice(26, 46));
+});
+
 test('where FFmpeg decodes, late pictures are left out ahead of the filters, and lost ones are not even decoded', async () => {
   // Key pictures at 0, 0.4, 0.8 s and so on.
   await ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=25:d=4', '-f', 'lavfi', '-i', 'sine=f=440:r=48000:d=4', '-c:v', 'mpeg4', '-q:v', '5', '-g', '10', '-c:a', 'aac', join(dir, 'keys.mp4'));

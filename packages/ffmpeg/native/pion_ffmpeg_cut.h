@@ -112,6 +112,7 @@ static void cut_learn(reader_t *r, int64_t at, const uint8_t *p, int n) {
 // The demuxer was put elsewhere: what is known of the end counts no more.
 static void forget_end(reader_t *r) {
     r->cut = r->half = r->lacks = 0;
+    r->avi_gap = is_avi(r) ? AV_NOPTS_VALUE : 0;
     r->last_size = 0;
     memset(r->given, 0, sizeof(r->given));
     r->base_us = r->sound_us = r->lead_us = PION_FFMPEG_UNKNOWN;

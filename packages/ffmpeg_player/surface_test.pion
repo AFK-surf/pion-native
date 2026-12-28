@@ -254,6 +254,7 @@ fn play_through(p : Player, sink : FakeAudioOut, each : (PictureDecodedResult) -
   let deadline = mono_us() + 60000000L
   let mut began = false
   let mut on_card = false
+  let mut heard = 0L
   let mut st = p.state()
   while !(st.status is Ended || st.status is Failed) && mono_us() < deadline {
     let got = p.picture_decoded()
@@ -265,15 +266,35 @@ fn play_through(p : Player, sink : FakeAudioOut, each : (PictureDecodedResult) -
       began = true
       on_card = expect_surfaces(p)
       while !p.core.with_lock(fn(c) { c.failed is Some(_) || ready_to_advance(c) }) && mono_us() < deadline {
-        unsafe { pion_ffmpeg_player_sleep_ms(1) }
+        if let Some(n) = p.bell.wait(heard, Some(1L)) {
+          heard = n
+        } else {
+          break
+        }
       }
       ok_pl(p.play(), "play")
     }
     st = p.state()
-    if st.status is Playing && p.core.with_lock(fn(c) { ready_to_advance(c) || (keep && on_card && !c.video_q.is_empty()) }) {
+    let can_advance = st.status is Playing && p.core.with_lock(fn(c) {
+      let ready = ready_to_advance(c) || (keep && on_card && !c.video_q.is_empty())
+      ready
+    })
+    let sink_dry = if can_advance && p.core.with_lock(fn(c) { c.has_audio && !c.audio_eof && !c.audio_drained_to_sys }) {
+      match sink.clock() {
+        Ok(clk) => !clk.advancing
+        Err(_) => false
+      }
+    } else {
+      false
+    }
+    if can_advance && !sink_dry {
       sink.advance_us(5000L)
     } else {
-      unsafe { pion_ffmpeg_player_sleep_ms(1) }
+      if let Some(n) = p.bell.wait(heard, Some(1L)) {
+        heard = n
+      } else {
+        unsafe { pion_ffmpeg_player_sleep_ms(1) }
+      }
     }
   }
   (st, on_card)

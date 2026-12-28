@@ -7400,3 +7400,104 @@ test('idle GPU release does not trigger card loss recovery, fires after natural 
   });
   assert.deepEqual(hdrLight, { desktopReused: true, clearedOnRest: true, compactReleasedEach: true });
 });
+
+test('short, narrow, or scaled desktop viewports keep warm workers while mobile emulation uses compact mode', async () => {
+  await browserFile();
+  const cases = [
+    { label: 'desktop-1280x500', width: 1280, height: 500, scale: 1, mobile: false, wantCompact: false },
+    { label: 'desktop-1280x501', width: 1280, height: 501, scale: 1, mobile: false, wantCompact: false },
+    { label: 'desktop-480x800', width: 480, height: 800, scale: 1, mobile: false, wantCompact: false },
+    // High-DPI scaled desktop displays (e.g. 1366x768 @ 175% = 780x438, 1920x1080 @ 225% = 853x480)
+    // expose CSS screen.height <= 500 while remaining desktop browsers.
+    { label: 'desktop-scaled-175', width: 780, height: 438, scale: 1.75, mobile: false, screenWidth: 780, screenHeight: 438, wantCompact: false },
+    { label: 'desktop-scaled-225', width: 853, height: 480, scale: 2.25, mobile: false, screenWidth: 853, screenHeight: 480, wantCompact: false },
+    { label: 'mobile-412x915', width: 412, height: 915, scale: 3, mobile: true, wantCompact: true },
+  ];
+  try {
+    for (const c of cases) {
+      if (c.screenWidth) {
+        await page.send('Emulation.setDeviceMetricsOverride', {
+          width: c.width, height: c.height, deviceScaleFactor: c.scale, mobile: false,
+          screenWidth: c.screenWidth, screenHeight: c.screenHeight,
+        });
+        await page.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      } else {
+        await page.size(c.width, c.height, c.scale, c.mobile);
+      }
+      const got = await page.run(async () => {
+        const eng = new Engine();
+        const state = () => [eng.screen.worker !== undefined, eng.player.worker !== undefined, eng.exporter.worker !== undefined];
+        let media;
+        try {
+          media = await eng.open(await bytes('h264.mp4'));
+          const afterOpen = state();
+          const out = await media.export({ parts: [{ startUs: 0, endUs: 5e5 }], brightness: 0.05 }, { copy: 'never', sink: 'memory' });
+          await out.release();
+          return {
+            compact: eng.compact,
+            coarse: matchMedia('(pointer: coarse)').matches,
+            screen: [screen.width, screen.height],
+            inner: [innerWidth, innerHeight],
+            afterOpen,
+            afterExport: state(),
+          };
+        } finally {
+          await media?.close();
+          eng.close();
+        }
+      });
+      assert.equal(got.compact, c.wantCompact, `${c.label}: ${JSON.stringify(got)}`);
+      assert.deepEqual(got.afterOpen, c.wantCompact ? [true, false, false] : [true, true, true], `${c.label} afterOpen: ${JSON.stringify(got)}`);
+      assert.deepEqual(got.afterExport, c.wantCompact ? [false, false, false] : [true, true, true], `${c.label} afterExport: ${JSON.stringify(got)}`);
+    }
+  } finally {
+    await page.size(1280, 800, 1, false);
+  }
+});
+
+test('desktop back-to-back thumbnails keep decoder position and frame cache while compact mode releases immediately', async () => {
+  await browserFile();
+  const res = await runWithCard(async () => {
+    const engine = faulty({ draw: 'card' });
+    const opts = { maxWidth: 180, maxHeight: 120 };
+    let media;
+    try {
+      media = await engine.open(await bytes('h264.mp4'));
+      // Warm on desktop (`compact === false`) inside the first GOP (25 fps, 40 ms per frame).
+      await media.thumbnails([400_000], ({ bitmap }) => bitmap?.close(), opts);
+      const beforeAdj = await engine.counts('screen');
+      for (let i = 1; i <= 6; i++) {
+        await media.thumbnails([400_000 + i * 40_000], ({ bitmap }) => bitmap?.close(), opts);
+      }
+      const afterAdj = await engine.counts('screen');
+      for (let i = 0; i < 4; i++) {
+        await media.thumbnails([640_000], ({ bitmap }) => bitmap?.close(), opts);
+      }
+      const afterSame = await engine.counts('screen');
+
+      // In compact mode, thumbnails must still rest and close the decoder immediately when a call ends.
+      engine.compact = true;
+      await media.thumbnails([680_000], ({ bitmap }) => bitmap?.close(), opts);
+      const afterCompact = await engine.counts('screen');
+      return {
+        warmSubmitted: beforeAdj.submitted,
+        adjSubmitted: afterAdj.submitted - beforeAdj.submitted,
+        adjDrawn: afterAdj.drawn - beforeAdj.drawn,
+        adjDecoders: afterAdj.decoders,
+        sameSubmitted: afterSame.submitted - afterAdj.submitted,
+        sameDrawn: afterSame.drawn - afterAdj.drawn,
+        compactDecoders: afterCompact.decoders,
+      };
+    } finally {
+      await media?.close();
+      engine.close();
+    }
+  });
+  assert.ok(res.warmSubmitted > 0, `desktop thumbnails must use browser VideoDecoder: ${JSON.stringify(res)}`);
+  assert.ok(res.adjSubmitted <= 12, `desktop adjacent thumbnails must continue forward without re-decoding from keyframe: ${JSON.stringify(res)}`);
+  assert.ok(res.adjDrawn >= 6, `desktop adjacent thumbnails must draw all requested frames on GPU: ${JSON.stringify(res)}`);
+  assert.equal(res.adjDecoders, 1, `desktop thumbnails decoder must stay warm within REST_MS: ${JSON.stringify(res)}`);
+  assert.equal(res.sameSubmitted, 0, `desktop repeated same-timestamp thumbnails must reuse cached GPU frame: ${JSON.stringify(res)}`);
+  assert.ok(res.sameDrawn >= 4, `desktop repeated same-timestamp thumbnails must still draw via GPU: ${JSON.stringify(res)}`);
+  assert.equal(res.compactDecoders, 0, `compact mode thumbnails must still close decoder immediately on finish: ${JSON.stringify(res)}`);
+});

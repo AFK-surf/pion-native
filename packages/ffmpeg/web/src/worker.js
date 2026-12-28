@@ -643,15 +643,17 @@ const ops = {
         tell({ index, atUs, bitmap }, bitmap ? [bitmap] : []);
       }
     } finally {
-      for (const { media } of sourcesOf(file)) {
-        const m = open.get(media);
-        for (const use of ['thumbs', 'thumbs joined']) {
-          const opening = m?.[use];
-          if (!opening) continue;
-          const p = await opening.catch(() => null);
-          if (p && p.asked === 0 && m[use] === opening) {
-            p.rest();
-            p.releaseGpu();
+      if (compactMode) {
+        for (const { media } of sourcesOf(file)) {
+          const m = open.get(media);
+          for (const use of ['thumbs', 'thumbs joined']) {
+            const opening = m?.[use];
+            if (!opening) continue;
+            const p = await opening.catch(() => null);
+            if (p && p.asked === 0 && m[use] === opening) {
+              p.rest();
+              p.releaseGpu();
+            }
           }
         }
       }

@@ -14,7 +14,7 @@ let release;
 // the graphics card, the most of these that it still had to draw, decoders and pictures of theirs that nobody closed yet, the
 // most decoders at once, bytes read of files, pictures that an encoder gave ahead of others, the milliseconds spent in FFmpeg, and its
 // memory.
-const counts = { fault: 'counts', decoded: 0, copied: 0, drawn: 0, asked: 0, decoders: 0, mostDecoders: 0, held: 0, read: 0, swapped: 0, ffmpegMs: 0, memoryBytes: 0 };
+const counts = { fault: 'counts', decoded: 0, submitted: 0, copied: 0, drawn: 0, asked: 0, decoders: 0, mostDecoders: 0, held: 0, read: 0, swapped: 0, ffmpegMs: 0, memoryBytes: 0 };
 let memory = null;
 // And `bitmaps`: those that the worker made, and neither closed nor gave away.
 let bitmaps = [];
@@ -565,6 +565,7 @@ if (typeof VideoDecoder !== 'undefined') {
     }
 
     decode(chunk) {
+      counts.submitted++;
       if (armed.has('stuck')) {
         if (!armed.get('stuck').told) postMessage({ fault: 'stuck' });
         armed.get('stuck').told = true;

@@ -80,8 +80,10 @@ export async function launch({ args = [] } = {}) {
         logs: [],
         send: (method, params) => send(method, params, sessionId),
         on: (method, f) => listeners.add((m) => m.sessionId === sessionId && m.method === method && f(m.params)),
-        size: (w, h, deviceScaleFactor = scale, phone = mobile) =>
-          page.send('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor, mobile: phone }),
+        size: async (w, h, deviceScaleFactor = scale, phone = mobile) => {
+          await page.send('Emulation.setDeviceMetricsOverride', { width: w, height: h, deviceScaleFactor, mobile: phone });
+          await page.send('Emulation.setTouchEmulationEnabled', { enabled: phone });
+        },
         /** Runs `f(...values)` in the page and returns what it resolves to. */
         async run(f, ...values) {
           const expression = `(${f})(${values.map((v) => JSON.stringify(v)).join(',')})`;

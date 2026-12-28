@@ -875,7 +875,10 @@ static void took_over(seat *w) {
  * many gets on with that, whatever is to become of them. So where those that were taken last had each more to do than it costs
  * to take one, more are taken all the same, but not a single one: that thread comes to it before another one would be through
  * with it, and has to be woken then. Those that are over sooner are left to it: with each taken the moment it lies there, that
- * thread would never come to do any itself, and all of it took up to three times as long. */
+ * thread would never come to do any itself, and all of it took up to three times as long.
+ * But one that sleeps gets on with nothing, however quick it was until just now. A thread without tasks puts what it starts at the
+ * seat of such a one (`group_home`), and calls nobody while somebody looks. So that one may be given what lies at its own seat, too:
+ * else it slept on, with the least to do, and whoever had more to do took one each `STUCK_FOR`. */
 static int seat_look(seat *w, int single) {
   io_t *io = w->io;
   fiber *f = NULL;
@@ -905,7 +908,7 @@ static int seat_look(seat *w, int single) {
 #ifdef PION_AIO_TESTING
     if (atomic_load(&g_get_on)) v->slow = 0;
 #endif
-    if (!v->slow && !atomic_load_explicit(&v->checking, memory_order_relaxed) && (lie < 2 - single || LASTS(io) < BRIEF)) {
+    if (!v->slow && !atomic_load(&v->idle) && !atomic_load_explicit(&v->checking, memory_order_relaxed) && (lie < 2 - single || LASTS(io) < BRIEF)) {
 #ifdef PION_AIO_TESTING
       atomic_fetch_add(&g_got_on[lie > 1], 1);
 #endif
@@ -914,7 +917,7 @@ static int seat_look(seat *w, int single) {
     int32_t least = 0;
     to = NULL;
     for (seat *x = io->seats; x; x = x->next) {
-      if (x == v || !atomic_load(&x->idle) || !lies_for(v, x)) continue;
+      if (!atomic_load(&x->idle) || !lies_for(v, x)) continue;
       int32_t busy = atomic_load_explicit(&x->on->busy, memory_order_relaxed);
       if (!to || busy < least || (busy == least && x == w)) { least = busy; to = x; }
     }
@@ -1190,7 +1193,7 @@ static void sched_busy(sched *s) {
  * more, (12) how many of those with nothing to do sleep by now, and (10) how many tasks lie there that have not begun; and of
  * this thread: what lies in the hand and in the ring, what is known of the running task's pace, whether turns take long here,
  * whether its tasks talk to each other, (9) whether one that would begin here lacks a stack, and (11) how many tasks of its own
- * others took and still have. (13) How long tasks of that Io last, as measured, in ns. */
+ * others took and still have. (13) How long tasks of that Io last, as measured, in ns. (14) How many it had hired before this one. */
 int32_t pion_aio_test_here(int32_t what);
 int32_t pion_aio_test_checking(void); /* tasks of this Io that called pion_aio_check and have not waited since */
 int32_t pion_aio_test_checking(void) {
@@ -1222,6 +1225,7 @@ int32_t pion_aio_test_here(int32_t what) {
   case 10: return atomic_load(&io->nfresh);
   case 11: return atomic_load(&s->seats->taken);
   case 13: return (int32_t)atomic_load(&io->lasts);
+  case 14: while (atomic_load(&io->hired[n]) != (what < 16 ? s->seats : s->seats->beside)) n++; return n;
   default:
     mu_lock(&io->lock);
     for (const seat *v = io->seats; v; v = v->next)
@@ -1229,6 +1233,16 @@ int32_t pion_aio_test_here(int32_t what) {
     mu_unlock(&io->lock);
     return n;
   }
+}
+/* For who has no tasks: whether all that run some of this Io sleep by now, and nobody looks. */
+int32_t pion_aio_test_all_asleep(int64_t h);
+int32_t pion_aio_test_all_asleep(int64_t h) {
+  io_t *io = slot_at(h)->p;
+  int32_t yes = 1;
+  mu_lock(&io->lock);
+  for (const seat *v = io->seats; v; v = v->next) yes &= atomic_load(&v->idle) == 1 && atomic_load_explicit(&v->on->asleep, memory_order_relaxed);
+  mu_unlock(&io->lock);
+  return yes;
 }
 /* Turns are short here from now on, and the running task showed by now that it is quick, or (0) that it goes on for long; below 0
  * that stays as it is. On a machine where all takes long it might never come to that by itself. */

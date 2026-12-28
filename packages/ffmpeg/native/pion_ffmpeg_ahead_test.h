@@ -283,16 +283,22 @@ static void test_sound_ahead(void) {
 int pion_ffmpeg_test_seeks(void);
 int pion_ffmpeg_test_read(void);
 int64_t pion_ffmpeg_test_sent(int64_t h);
+int pion_ffmpeg_test_in_order(int64_t h);
+int pion_ffmpeg_test_edit_flushes(int64_t h);
 void pion_ffmpeg_test_look_bytes(int64_t n);
-#define SEEKS()      pion_ffmpeg_test_seeks()
-#define READ()       pion_ffmpeg_test_read()
-#define SENT(r)      pion_ffmpeg_test_sent(r)
-#define KEEP_SEEN(n) pion_ffmpeg_test_look_bytes(n)
+#define SEEKS()         pion_ffmpeg_test_seeks()
+#define READ()          pion_ffmpeg_test_read()
+#define SENT(r)         pion_ffmpeg_test_sent(r)
+#define IN_ORDER(r)     pion_ffmpeg_test_in_order(r)
+#define EDIT_FLUSHES(r) pion_ffmpeg_test_edit_flushes(r)
+#define KEEP_SEEN(n)    pion_ffmpeg_test_look_bytes(n)
 #else
-#define SEEKS()      0
-#define READ()       0
-#define SENT(r)      ((void)(r), INT64_C(0))
-#define KEEP_SEEN(n) (void)(n)
+#define SEEKS()         0
+#define READ()          0
+#define SENT(r)         ((void)(r), INT64_C(0))
+#define IN_ORDER(r)     ((void)(r), -1)
+#define EDIT_FLUSHES(r) ((void)(r), -1)
+#define KEEP_SEEN(n)    (void)(n)
 #endif
 
 #if !WITH_TSAN

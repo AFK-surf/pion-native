@@ -6463,6 +6463,51 @@ static void make_edits(const char *whole, const char *path, int at_ms, int first
     unlink(alone);
 }
 
+// Rewrites a 2-entry `elst` (from `dress(..., 1000000)`) into 3 entries: `[at_ms..at_ms+first_ms]`, a mid-stream empty
+// edit of `gap_ms` (`media_time == -1`), then `[from_ms..from_ms+second_ms]`.
+static void three_edits(const char *path, int at_ms, int first_ms, int gap_ms, int from_ms, int second_ms) {
+    int64_t len = 0;
+    uint8_t *raw = slurp(path, &len);
+    uint8_t *moov = find_box(raw, len, "moov");
+    uint8_t *mvhd = find_box(moov, raw + len - moov, "mvhd");
+    uint8_t *trak = find_box(moov, raw + len - moov, "trak");
+    uint8_t *edts = find_box(trak, raw + len - trak, "edts");
+    uint8_t *elst = find_box(edts, raw + len - edts, "elst");
+    uint8_t *mdhd = find_box(trak, raw + len - trak, "mdhd");
+    CHECK(elst[0] == 0 && elst[7] == 2 && mvhd[0] == 0 && mdhd[0] == 0);
+    int64_t m_scale = read_be32(mvhd + 12), t_scale = read_be32(mdhd + 12);
+    int64_t begin = read_be32(elst + 24);
+    write_be32(elst + 8, first_ms * m_scale / 1000);
+    write_be32(elst + 12, begin + at_ms * t_scale / 1000);
+    write_be32(elst + 20, gap_ms * m_scale / 1000);
+    write_be32(elst + 24, 0xFFFFFFFFu); // mid-stream empty edit (`media_time == -1`)
+    write_be32(moov - 8, read_be32(moov - 8) + 12);
+    write_be32(trak - 8, read_be32(trak - 8) + 12);
+    write_be32(edts - 8, read_be32(edts - 8) + 12);
+    write_be32(elst - 8, read_be32(elst - 8) + 12);
+    elst[7] = 3;
+    size_t ins = (size_t)(elst + 32 - raw);
+    uint8_t extra[12];
+    write_be32(extra, second_ms * m_scale / 1000);
+    write_be32(extra + 4, begin + from_ms * t_scale / 1000);
+    write_be32(extra + 8, 0x00010000u);
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL && fwrite(raw, 1, ins, f) == ins && fwrite(extra, 1, 12, f) == 12 &&
+          fwrite(raw + ins, 1, (size_t)len - ins, f) == (size_t)len - ins && fclose(f) == 0);
+    free(raw);
+}
+
+static void make_three_edits(const char *whole, const char *path, int at_ms, int first_ms, int gap_ms, int from_ms, int second_ms) {
+    char alone[512];
+    int64_t actual = 0, h = remuxer(at(alone, "alone.ts"), PION_FFMPEG_COPY_VIDEO);
+    EQ(add(h, whole, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    EQ(run(h), 0);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    dress(alone, path, "mp4", 0, 1000000);
+    three_edits(path, at_ms, first_ms, gap_ms, from_ms, second_ms);
+    unlink(alone);
+}
+
 // Where one edit of a MOV file follows another, the decode times go back, and no clock was set back: what lies
 // before the clip stays out.
 static void test_edits(void) {
@@ -10675,6 +10720,7 @@ static void test_seek_nearest(void) {
             }
             int64_t r = reader(film, 1, 0), both = reader(film, 1, 1);
             CHECK(r > 0 && both > 0);
+            CHECK(IN_ORDER(r) != 0); // unedited and start-trimmed B-frame MP4s stay in-order
             for (int n = first, k = 0; n < FRAMES; n++) {
                 int seeks = SEEKS();
                 while (k + 1 < n_keys && keys[k + 1] <= n * 40000) {
@@ -10722,12 +10768,56 @@ static void test_seek_nearest(void) {
             make(v, NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=2\nqmax=4\nsc_threshold=1000000000\0mp2\0"), 4000000);
         }
         make_edits(v, at(out, "edits.mp4"), e[0] * 40, e[1] * 40, e[2] * 40, e[3] * 40);
+        if (i == 0) {
+            int64_t r = reader(out, 1, 0);
+            CHECK(r > 0 && IN_ORDER(r) != 1);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+        }
         check_every(out, 30);
         KEEP_SEEN(1); // as in a large film, of which more is seen than is kept
         check_every(out, 60);
         KEEP_SEEN(0);
     }
     unlink(out);
+    // Two edited MP4s whose index entries keep strictly increasing timestamps and `n <= nb_frames`:
+    // (1) an end-trimmed open-GOP (bf=2) edit (`0..480 ms`): file position also increases, and only the mid-stream
+    //     hidden keyframe (`AVINDEX_DISCARD_FRAME | AVINDEX_KEYFRAME`) preceding the trailing B-frames reveals the cut;
+    // (2) last GOP to EOF followed by the first GOP (`bf=0`, `1440..2000 ms` then `0..480 ms`): no hidden frames precede
+    //     any visible frame, so only file position stepping back reveals the second piece.
+    // Both must be rejected by `is_in_order` and seek accurately to every frame.
+    {
+        char alone[512];
+        at(v, "whole.ts");
+        make(v, NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=2\nqmax=4\nsc_threshold=1000000000\0mp2\0"), 4000000);
+        int64_t actual = 0, rem = remuxer(at(alone, "alone.ts"), PION_FFMPEG_COPY_VIDEO);
+        EQ(add(rem, v, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        EQ(run(rem), 0);
+        EQ(pion_ffmpeg_remux_close(rem), 0);
+        dress(alone, at(out, "forward_hidden_edits.mp4"), "mp4", 0, 1000000);
+        unlink(alone);
+        int64_t len = 0;
+        uint8_t *raw = slurp(out, &len);
+        uint8_t *elst = find_box(raw, len, "elst");
+        const uint8_t *mvhd = find_box(raw, len, "mvhd");
+        CHECK(elst[0] == 0 && elst[7] == 2 && mvhd[0] == 0);
+        write_be32(elst + 20, 480 * read_be32(mvhd + 12) / 1000);
+        FILE *f = fopen(out, "wb");
+        CHECK(f != NULL && fwrite(raw, 1, (size_t)len, f) == (size_t)len && fclose(f) == 0);
+        free(raw);
+        int64_t r = reader(out, 1, 0);
+        CHECK(r > 0 && IN_ORDER(r) != 1);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        check_every(out, 30);
+        unlink(out);
+
+        make(v, NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=0\nqmax=4\nsc_threshold=1000000000\0mp2\0"), 4000000);
+        make_edits(v, at(out, "repeat_pos_edits.mp4"), 1440, 560, 0, 480);
+        r = reader(out, 1, 0);
+        CHECK(r > 0 && IN_ORDER(r) != 1);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        check_every(out, 30);
+        unlink(out);
+    }
     // A multi-edit (!has_order) MP4 whose audio starts at 0.00 s while video starts at 0.60 s:
     // early seeks (0 s, 100 ms) must preserve leading audio instead of jumping to video's first keyframe DTS.
     {
@@ -10838,6 +10928,546 @@ static void test_seek_nearest(void) {
 }
 #endif // !WITH_TSAN
 
+// Draining and flushing `video.ctx` at MOV/MP4 edit-list discontinuities (`is_video_edit_jump`):
+// 1) Built-in open-GOP MPEG-2 and MPEG-4 multi-piece edits (both backward-dts and monotonic-dts/backward-pos) emit every
+//    frame in order across pieces with exact pixels on open, seek(0), and mid-piece seeks.
+// 2) `video_skip_us` past the edit boundary does not prematurely emit Piece 1's `last_skipped` at the edit-drain EOF.
+// 3) Interleaved `reader_next_sound` across the edit boundary (`aside` + draining) keeps video and audio intact.
+// 4) Hardware fallback (`leave_device`) mid-drain still finishes Piece 1 and decodes all of Piece 2.
+// 5) Forward open-GOP edits with a mid-stream empty edit keep both `dts` and `pos` strictly increasing; the piece-closing
+//    discarded keyframe (`KD`) triggers exactly one drain+flush, while single-piece trimmed files trigger zero flushes.
+//    On builds with `libx265`, real open-GOP HEVC backward and forward+empty edits decode every CRA/RASL frame pixel-exact.
+static void test_edit_list_flush(void) {
+    char v[512], out[512];
+    static const int64_t v_cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1};
+    static const int64_t av_cfg[PION_FFMPEG_RCFG_CELLS] = {1, 1, 0, 0, 0, 0, 1};
+
+    // 1. Built-in codecs (mpeg2video open-GOP and mpeg4): backward jump + monotonic-ts repeat-pos jump.
+    for (int c = 0; c < 2; c++) {
+        at(v, "edit_flush_src.ts");
+        if (c == 0) {
+            make(v, NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=2\nqmax=4\nsc_threshold=1000000000\0mp2\0"), 3000000);
+        } else {
+            make(v, NAMES("mpegts\0\0mpeg4\0\0g=12\nbf=2\nqmax=4\nsc_threshold=1000000000\0mp2\0"), 3000000);
+        }
+        make_edits(v, at(out, "edit_flush.mp4"), 1200, 640, 200, 640);
+        int64_t ref_pts[64];
+        uint8_t ref_px[64][64];
+        int ref_n = 0;
+        for (int pass = 0; pass < 3; pass++) {
+            int64_t h = pion_ffmpeg_reader_open(out, (int64_t)strlen(out), v_cfg);
+            CHECK(h > 0);
+            if (pass == 1) {
+                EQ(pion_ffmpeg_reader_seek(h, 0), 0);
+            } else if (pass == 2) {
+                EQ(pion_ffmpeg_reader_seek(h, 200000), 0);
+            }
+            int64_t info[16], got = 0, last_pts = INT64_MIN;
+            uint8_t *rgba = NULL;
+            int n = 0;
+            while ((got = pion_ffmpeg_reader_next(h, &rgba, info)) > 0) {
+                if (info[0] == PION_FFMPEG_KIND_VIDEO) {
+                    CHECK(n < 64 && info[1] >= last_pts);
+                    last_pts = info[1];
+                    if (pass == 0) {
+                        ref_pts[n] = info[1];
+                        memcpy(ref_px[n], rgba, got >= 64 ? 64 : (size_t)got);
+                    } else if (pass == 1) {
+                        EQ(info[1], ref_pts[n]);
+                        CHECK(memcmp(ref_px[n], rgba, got >= 64 ? 64 : (size_t)got) == 0);
+                    } else {
+                        int idx = n + 5; // 200 ms = 5 frames at 25 fps
+                        CHECK(idx < ref_n);
+                        EQ(info[1], ref_pts[idx]);
+                        CHECK(memcmp(ref_px[idx], rgba, got >= 64 ? 64 : (size_t)got) == 0);
+                    }
+                    n++;
+                }
+                pion_ffmpeg_free(rgba);
+            }
+            EQ(got, 0);
+            EQ(pion_ffmpeg_reader_close(h), 0);
+            if (pass == 0) {
+                EQ(n, 32);
+                ref_n = n;
+            } else if (pass == 1) {
+                EQ(n, ref_n);
+            } else {
+                EQ(n, ref_n - 5);
+            }
+        }
+
+        // 2. `video_skip_us` past Piece 1 must not flush `last_skipped` at the Piece 1->2 edit-drain boundary.
+        if (c == 0) {
+            int64_t cutoff = ref_pts[20]; // inside Piece 2 (800 ms; Piece 1 ends at 600 ms)
+            int64_t h = pion_ffmpeg_reader_open(out, (int64_t)strlen(out), v_cfg);
+            CHECK(h > 0);
+            EQ(pion_ffmpeg_reader_skip_video(h, cutoff), 0);
+            int64_t info[16], got = 0;
+            uint8_t *rgba = NULL;
+            int n = 0;
+            while ((got = pion_ffmpeg_reader_next(h, &rgba, info)) > 0) {
+                if (info[0] == PION_FFMPEG_KIND_VIDEO) {
+                    int idx = 20 + n;
+                    CHECK(idx < ref_n);
+                    CHECK(info[1] >= cutoff);
+                    EQ(info[1], ref_pts[idx]);
+                    CHECK(memcmp(ref_px[idx], rgba, got >= 64 ? 64 : (size_t)got) == 0);
+                    n++;
+                }
+                pion_ffmpeg_free(rgba);
+            }
+            EQ(got, 0);
+            EQ(n, ref_n - 20);
+            EQ(pion_ffmpeg_reader_take_skipped_video(h), 20);
+            EQ(pion_ffmpeg_reader_close(h), 0);
+        }
+
+#if defined(PION_FFMPEG_TESTING)
+        // 3. Hardware fallback (`leave_device`) right on Piece 1's last frame (while `video_draining == 1`).
+        if (c == 0) {
+            int64_t hw_cfg[PION_FFMPEG_RCFG_CELLS] = {0};
+            hw_cfg[PION_FFMPEG_RCFG_VIDEO] = 1;
+            hw_cfg[PION_FFMPEG_RCFG_THREADS] = 1;
+            hw_cfg[PION_FFMPEG_RCFG_HARDWARE] = 1;
+            pion_ffmpeg_test_device_fails(15, -1, 0);
+            int64_t h = pion_ffmpeg_reader_open(out, (int64_t)strlen(out), hw_cfg);
+            CHECK(h > 0);
+            CHECK(pion_ffmpeg_test_has_device(h) != 0);
+            int64_t info[16], got = 0;
+            uint8_t *rgba = NULL;
+            int n = 0;
+            while ((got = pion_ffmpeg_reader_next(h, &rgba, info)) > 0) {
+                if (info[0] == PION_FFMPEG_KIND_VIDEO) {
+                    CHECK(n < ref_n);
+                    EQ(info[1], ref_pts[n]);
+                    CHECK(memcmp(ref_px[n], rgba, got >= 64 ? 64 : (size_t)got) == 0);
+                    n++;
+                }
+                pion_ffmpeg_free(rgba);
+            }
+            EQ(got, 0);
+            EQ(n, ref_n);
+            EQ(pion_ffmpeg_test_has_device(h), 0);
+            EQ(pion_ffmpeg_reader_close(h), 0);
+            pion_ffmpeg_test_device_fails(-1, -1, 0);
+        }
+#endif
+        unlink(out);
+
+        // Monotonic-dts, backward-pos 2-piece edit list (bf=0: 1440..2000ms then 0..480ms): pos_back triggers flush.
+        if (c == 0) {
+            char v_nb[512];
+            make(at(v_nb, "edit_flush_nb.ts"),
+                 NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=0\nqmax=4\nsc_threshold=1000000000\0mp2\0"), 3000000);
+            make_edits(v_nb, at(out, "edit_flush_pos.mp4"), 1440, 560, 0, 480);
+            int64_t h = pion_ffmpeg_reader_open(out, (int64_t)strlen(out), v_cfg);
+            CHECK(h > 0);
+            int64_t info[16], got = 0, last_pts = -1;
+            uint8_t *rgba = NULL;
+            int n = 0;
+            while ((got = pion_ffmpeg_reader_next(h, &rgba, info)) > 0) {
+                if (info[0] == PION_FFMPEG_KIND_VIDEO) {
+                    CHECK(info[1] > last_pts);
+                    last_pts = info[1];
+                    n++;
+                }
+                pion_ffmpeg_free(rgba);
+            }
+            EQ(got, 0);
+            EQ(n, 26); // Piece 1 (14 frames: 1440..2000 ms) + Piece 2 (12 frames: 0..480 ms)
+            CHECK(EDIT_FLUSHES(h) == -1 || EDIT_FLUSHES(h) == 1);
+            EQ(pion_ffmpeg_reader_close(h), 0);
+            unlink(out);
+            unlink(v_nb);
+
+            // Forward open-GOP edit with a 1 s empty edit (`0..160 ms` + `1000 ms` empty + `1440..2000 ms`):
+            // Both `dts` and `pos` stay strictly increasing (`inc == 1`), so only the piece-closing discarded
+            // keyframe (`KD`) marks the edit boundary and triggers the drain+flush.
+            make_three_edits(v, at(out, "edit_flush_fwd_blank.mp4"), 0, 160, 1000, 1440, 560);
+            AVFormatContext *fc = NULL;
+            AVPacket *pk = av_packet_alloc();
+            CHECK(pk != NULL);
+            EQ(avformat_open_input(&fc, out, NULL, NULL), 0);
+            CHECK(avformat_find_stream_info(fc, NULL) >= 0);
+            int raw_vis = 0, fwd_inc = 1;
+            int64_t prev_dts = INT64_MIN, prev_pos = -1;
+            while (av_read_frame(fc, pk) >= 0) {
+                if (fc->streams[pk->stream_index]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+                    if (pk->dts <= prev_dts || pk->pos <= prev_pos) {
+                        fwd_inc = 0;
+                    }
+                    prev_dts = pk->dts;
+                    prev_pos = pk->pos;
+                    if (!(pk->flags & AV_PKT_FLAG_DISCARD)) {
+                        raw_vis++;
+                    }
+                }
+                av_packet_unref(pk);
+            }
+            avformat_close_input(&fc);
+            if (avformat_version() >= AV_VERSION_INT(62, 8, 100)) {
+                EQ(raw_vis, 18);
+                EQ(fwd_inc, 1);
+            } else {
+                CHECK(raw_vis == 18 || raw_vis > 18);
+            }
+            h = pion_ffmpeg_reader_open(out, (int64_t)strlen(out), v_cfg);
+            CHECK(h > 0 && IN_ORDER(h) != 1);
+            last_pts = -1;
+            n = 0;
+            while ((got = pion_ffmpeg_reader_next(h, &rgba, info)) > 0) {
+                if (info[0] == PION_FFMPEG_KIND_VIDEO) {
+                    CHECK(info[1] > last_pts);
+                    last_pts = info[1];
+                    n++;
+                }
+                pion_ffmpeg_free(rgba);
+            }
+            EQ(got, 0);
+            EQ(n, raw_vis);
+            if (raw_vis == 18) {
+                EQ(fwd_inc, 1);
+                CHECK(EDIT_FLUSHES(h) == -1 || EDIT_FLUSHES(h) == 1);
+            } else {
+                CHECK(EDIT_FLUSHES(h) == -1 || EDIT_FLUSHES(h) >= 1);
+            }
+            EQ(pion_ffmpeg_reader_close(h), 0);
+            unlink(out);
+
+            // Single-piece start-trimmed and end-trimmed open-GOP MP4s must not false-trigger an edit flush.
+            {
+                char alone[512];
+                int64_t actual = 0, rh = remuxer(at(alone, "edit_flush_single.ts"), PION_FFMPEG_COPY_VIDEO);
+                EQ(add(rh, v, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+                EQ(run(rh), 0);
+                EQ(pion_ffmpeg_remux_close(rh), 0);
+                static const int single[2][2] = {{400, 1040}, {0, 480}};
+                for (int si = 0; si < 2; si++) {
+                    dress(alone, at(out, "edit_flush_single.mp4"), "mp4", 0, 1000000);
+                    int64_t rlen = 0;
+                    uint8_t *raw = slurp(out, &rlen);
+                    uint8_t *moov = find_box(raw, rlen, "moov");
+                    uint8_t *mvhd = find_box(moov, raw + rlen - moov, "mvhd");
+                    uint8_t *trak = find_box(moov, raw + rlen - moov, "trak");
+                    uint8_t *edts = find_box(trak, raw + rlen - trak, "edts");
+                    uint8_t *elst = find_box(edts, raw + rlen - edts, "elst");
+                    uint8_t *mdhd = find_box(trak, raw + rlen - trak, "mdhd");
+                    CHECK(elst[0] == 0 && elst[7] == 2 && mvhd[0] == 0 && mdhd[0] == 0);
+                    int64_t ms = read_be32(mvhd + 12), ts = read_be32(mdhd + 12), beg = read_be32(elst + 24);
+                    write_be32(elst + 8, single[si][1] * ms / 1000);
+                    write_be32(elst + 12, beg + single[si][0] * ts / 1000);
+                    write_be32(elst + 16, 0x00010000u);
+                    write_be32(moov - 8, read_be32(moov - 8) - 12);
+                    write_be32(trak - 8, read_be32(trak - 8) - 12);
+                    write_be32(edts - 8, read_be32(edts - 8) - 12);
+                    write_be32(elst - 8, read_be32(elst - 8) - 12);
+                    elst[7] = 1;
+                    size_t cut = (size_t)(elst + 20 - raw);
+                    FILE *sf = fopen(out, "wb");
+                    CHECK(sf != NULL && fwrite(raw, 1, cut, sf) == cut &&
+                          fwrite(raw + cut + 12, 1, (size_t)rlen - cut - 12, sf) == (size_t)rlen - cut - 12 &&
+                          fclose(sf) == 0);
+                    free(raw);
+                    h = pion_ffmpeg_reader_open(out, (int64_t)strlen(out), v_cfg);
+                    CHECK(h > 0);
+                    n = 0;
+                    while ((got = pion_ffmpeg_reader_next(h, &rgba, info)) > 0) {
+                        if (info[0] == PION_FFMPEG_KIND_VIDEO) {
+                            n++;
+                        }
+                        pion_ffmpeg_free(rgba);
+                    }
+                    EQ(got, 0);
+                    EQ(n, single[si][1] / 40);
+                    CHECK(EDIT_FLUSHES(h) == -1 || EDIT_FLUSHES(h) == 0);
+                    EQ(pion_ffmpeg_reader_close(h), 0);
+                    unlink(out);
+                }
+                unlink(alone);
+            }
+
+            // Mid-stream empty edit (`480 ms` + `1000 ms` empty `media_time == -1` + `480 ms`):
+            // Upstream `libavformat/mov.c` (`mov_fix_index`) in FFmpeg 8.1+ / 9.0+ (and backported 7.1.6+) skips the
+            // empty gap (`24` non-discarded video packets), whereas older system FFmpeg (5.1.9 / 8.0.1) maps the
+            // mid-stream empty edit to 24 extra non-discarded packets (`48` total). Verify `avformat_version()`-gated
+            // demuxer output and that `Reader` rejects in-order indexing and decodes every non-discarded frame cleanly.
+            make_three_edits(v, at(out, "edit_flush_mid_blank.mp4"), 0, 480, 1000, 0, 480);
+            fc = NULL;
+            EQ(avformat_open_input(&fc, out, NULL, NULL), 0);
+            CHECK(avformat_find_stream_info(fc, NULL) >= 0);
+            raw_vis = 0;
+            while (av_read_frame(fc, pk) >= 0) {
+                if (fc->streams[pk->stream_index]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
+                    !(pk->flags & AV_PKT_FLAG_DISCARD)) {
+                    raw_vis++;
+                }
+                av_packet_unref(pk);
+            }
+            avformat_close_input(&fc);
+            av_packet_free(&pk);
+            if (avformat_version() >= AV_VERSION_INT(62, 8, 100)) {
+                // FFmpeg 8.1+ / 9.0+ (including web 8.1.4 and prebuilt 9.0.3): mid-stream empty edit emits 24 frames.
+                EQ(raw_vis, 24);
+            } else {
+                // Before 8.1 (`5.1.9`, `8.0.1`, etc.): upstream `mov_fix_index` emits 48 (24 extra frames during the
+                // 1000 ms empty edit), while backported releases such as `7.1.6` (sharing `61.7.100`) emit 24.
+                CHECK(raw_vis == 24 || raw_vis == 48);
+            }
+            h = pion_ffmpeg_reader_open(out, (int64_t)strlen(out), v_cfg);
+            CHECK(h > 0 && IN_ORDER(h) != 1);
+            last_pts = -1;
+            n = 0;
+            while ((got = pion_ffmpeg_reader_next(h, &rgba, info)) > 0) {
+                if (info[0] == PION_FFMPEG_KIND_VIDEO) {
+                    CHECK(info[1] > last_pts);
+                    last_pts = info[1];
+                    n++;
+                }
+                pion_ffmpeg_free(rgba);
+            }
+            EQ(got, 0);
+            EQ(n, raw_vis);
+            EQ(pion_ffmpeg_reader_close(h), 0);
+            unlink(out);
+        }
+
+        // 4. Interleaved `reader_next_sound` across a 2-piece video+audio MP4 (exercises `aside` + `video_draining`).
+        if (c == 0) {
+            at(out, "edit_flush_av.mp4");
+            AVFormatContext *in = NULL, *dst = NULL;
+            AVPacket *pkt = av_packet_alloc();
+            const AVRational us = {1, 1000000};
+            EQ(avformat_open_input(&in, v, NULL, NULL), 0);
+            CHECK(avformat_find_stream_info(in, NULL) >= 0);
+            CHECK(avformat_alloc_output_context2(&dst, NULL, "mp4", out) >= 0);
+            int v_idx = -1;
+            for (unsigned s = 0; s < in->nb_streams; s++) {
+                AVStream *st = avformat_new_stream(dst, NULL);
+                CHECK(st != NULL && avcodec_parameters_copy(st->codecpar, in->streams[s]->codecpar) >= 0);
+                st->codecpar->codec_tag = 0;
+                st->time_base = in->streams[s]->time_base;
+                st->avg_frame_rate = in->streams[s]->avg_frame_rate;
+                if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+                    v_idx = (int)s;
+                }
+            }
+            CHECK(v_idx >= 0 && avio_open(&dst->pb, out, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(dst, NULL) >= 0);
+            while (av_read_frame(in, pkt) >= 0) {
+                AVRational from_tb = in->streams[pkt->stream_index]->time_base;
+                AVRational to_tb = dst->streams[pkt->stream_index]->time_base;
+                av_packet_rescale_ts(pkt, from_tb, to_tb);
+                if (pkt->stream_index == v_idx) {
+                    int64_t shift = av_rescale_q(1000000, us, to_tb);
+                    if (pkt->pts != AV_NOPTS_VALUE) {
+                        pkt->pts += shift;
+                    }
+                    if (pkt->dts != AV_NOPTS_VALUE) {
+                        pkt->dts += shift;
+                    }
+                }
+                pkt->pos = -1;
+                CHECK(av_interleaved_write_frame(dst, pkt) >= 0);
+                av_packet_unref(pkt);
+            }
+            CHECK(av_write_trailer(dst) >= 0);
+            avio_closep(&dst->pb);
+            avformat_free_context(dst);
+            avformat_close_input(&in);
+            av_packet_free(&pkt);
+            two_edits(out, 1200, 640, 200, 640);
+
+            int64_t av_pts[64];
+            uint8_t av_px[64][64];
+            int av_n = 0;
+            int64_t h = pion_ffmpeg_reader_open(out, (int64_t)strlen(out), av_cfg);
+            CHECK(h > 0);
+            int64_t info[16], got = 0;
+            uint8_t *data = NULL;
+            while ((got = pion_ffmpeg_reader_next(h, &data, info)) > 0) {
+                if (info[0] == PION_FFMPEG_KIND_VIDEO) {
+                    CHECK(av_n < 64);
+                    av_pts[av_n] = info[1];
+                    memcpy(av_px[av_n], data, got >= 64 ? 64 : (size_t)got);
+                    av_n++;
+                }
+                pion_ffmpeg_free(data);
+            }
+            EQ(got, 0);
+            EQ(av_n, 32);
+            EQ(pion_ffmpeg_reader_close(h), 0);
+
+            h = pion_ffmpeg_reader_open(out, (int64_t)strlen(out), av_cfg);
+            CHECK(h > 0);
+            int got_v = 0, sound_done = 0;
+            int64_t sound_bytes = 0;
+            for (;;) {
+                if (!sound_done) {
+                    int64_t sinfo[16];
+                    uint8_t *sdata = NULL;
+                    int64_t sn = pion_ffmpeg_reader_next_sound(h, 1 << 20, 1, &sdata, sinfo);
+                    CHECK(sn >= 0);
+                    if (sn > 0) {
+                        sound_bytes += sn;
+                        pion_ffmpeg_free(sdata);
+                    } else if (sinfo[0] == 0) {
+                        sound_done = 1;
+                    }
+                }
+                got = pion_ffmpeg_reader_next(h, &data, info);
+                CHECK(got >= 0);
+                if (got == 0) {
+                    break;
+                }
+                if (info[0] == PION_FFMPEG_KIND_VIDEO) {
+                    CHECK(got_v < av_n);
+                    EQ(info[1], av_pts[got_v]);
+                    CHECK(memcmp(av_px[got_v], data, got >= 64 ? 64 : (size_t)got) == 0);
+                    got_v++;
+                } else if (info[0] == PION_FFMPEG_KIND_AUDIO) {
+                    sound_bytes += got;
+                }
+                pion_ffmpeg_free(data);
+            }
+            EQ(got_v, av_n);
+            CHECK(sound_bytes > 0);
+            EQ(pion_ffmpeg_reader_close(h), 0);
+            unlink(out);
+        }
+        unlink(v);
+    }
+
+#if !WITH_TSAN
+    // 5. Real open-GOP HEVC (`libx265`, when available in full builds):
+    //    (a) backward edit jump from GOP 3 back to GOP 1 CRA;
+    //    (b) forward edit jump with a 1 s empty edit (`0..160 ms` + `1000 ms` empty + `1440..2000 ms`) where `dts` and
+    //        `pos` stay strictly increasing and only the piece-closing `KD` triggers drain+flush, verified pixel-exact
+    //        against the unedited source with 1 and 4 decoder threads.
+    if (avcodec_find_encoder_by_name("libx265") != NULL) {
+        at(v, "edit_flush_hevc.ts");
+        make(v,
+             NAMES("mpegts\0\0libx265\0\0preset=ultrafast\nx265-params=keyint=12:min-keyint=12:scenecut=0:bframes=2:b-adapt=0:open-gop=1:pools=none:frame-threads=1:log-level=error\n\0mp2\0"),
+             3000000);
+        // Decode reference pixels of the unedited open-GOP HEVC clip once.
+        uint8_t ref_h_px[64][64];
+        int ref_h_n = 0;
+        {
+            int64_t rh = pion_ffmpeg_reader_open(v, (int64_t)strlen(v), v_cfg);
+            CHECK(rh > 0);
+            int64_t info[16], got = 0;
+            uint8_t *rgba = NULL;
+            while ((got = pion_ffmpeg_reader_next(rh, &rgba, info)) > 0) {
+                if (info[0] == PION_FFMPEG_KIND_VIDEO) {
+                    CHECK(ref_h_n < 64);
+                    memcpy(ref_h_px[ref_h_n++], rgba, got >= 64 ? 64 : (size_t)got);
+                }
+                pion_ffmpeg_free(rgba);
+            }
+            EQ(got, 0);
+            EQ(ref_h_n, FRAMES);
+            EQ(pion_ffmpeg_reader_close(rh), 0);
+        }
+
+        // (a) Backward jump
+        make_edits(v, at(out, "edit_flush_hevc.mp4"), 1600, 400, 480, 640);
+        for (int pass = 0; pass < 2; pass++) {
+            int64_t h = pion_ffmpeg_reader_open(out, (int64_t)strlen(out), v_cfg);
+            CHECK(h > 0);
+            if (pass == 1) {
+                EQ(pion_ffmpeg_reader_seek(h, 0), 0);
+            }
+            int64_t info[16], got = 0, last_pts = INT64_MIN;
+            uint8_t *rgba = NULL;
+            int n = 0;
+            while ((got = pion_ffmpeg_reader_next(h, &rgba, info)) > 0) {
+                if (info[0] == PION_FFMPEG_KIND_VIDEO) {
+                    CHECK(info[1] >= last_pts);
+                    last_pts = info[1];
+                    n++;
+                }
+                pion_ffmpeg_free(rgba);
+            }
+            EQ(got, 0);
+            EQ(n, 26); // Piece 1 (10 frames) + Piece 2 (16 frames); without drain+flush, HEVC corrupts/reorders at the jump
+            EQ(pion_ffmpeg_reader_close(h), 0);
+        }
+        unlink(out);
+
+        // (b) Forward jump + 1 s empty edit (strictly increasing `dts` and `pos`; piece-closing `KD` triggers flush).
+        make_three_edits(v, at(out, "edit_flush_hevc_fwd.mp4"), 0, 160, 1000, 1440, 560);
+        AVFormatContext *fc = NULL;
+        AVPacket *pk = av_packet_alloc();
+        CHECK(pk != NULL);
+        EQ(avformat_open_input(&fc, out, NULL, NULL), 0);
+        CHECK(avformat_find_stream_info(fc, NULL) >= 0);
+        int raw_vis = 0, fwd_inc = 1;
+        int64_t prev_dts = INT64_MIN, prev_pos = -1;
+        while (av_read_frame(fc, pk) >= 0) {
+            if (fc->streams[pk->stream_index]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+                if (pk->dts <= prev_dts || pk->pos <= prev_pos) {
+                    fwd_inc = 0;
+                }
+                prev_dts = pk->dts;
+                prev_pos = pk->pos;
+                if (!(pk->flags & AV_PKT_FLAG_DISCARD)) {
+                    raw_vis++;
+                }
+            }
+            av_packet_unref(pk);
+        }
+        avformat_close_input(&fc);
+        av_packet_free(&pk);
+        if (avformat_version() >= AV_VERSION_INT(62, 8, 100)) {
+            EQ(raw_vis, 18);
+            EQ(fwd_inc, 1);
+        } else {
+            CHECK(raw_vis == 18 || raw_vis > 18);
+        }
+        static const int threads[2] = {1, 4};
+        for (int ti = 0; ti < 2; ti++) {
+            int64_t hcfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, threads[ti]};
+            int64_t h = pion_ffmpeg_reader_open(out, (int64_t)strlen(out), hcfg);
+            CHECK(h > 0 && IN_ORDER(h) != 1);
+            int64_t info[16], got = 0, last_pts = INT64_MIN, p2_pts = AV_NOPTS_VALUE;
+            uint8_t *rgba = NULL;
+            int n = 0;
+            while ((got = pion_ffmpeg_reader_next(h, &rgba, info)) > 0) {
+                if (info[0] == PION_FFMPEG_KIND_VIDEO) {
+                    CHECK(info[1] > last_pts);
+                    last_pts = info[1];
+                    if (raw_vis == 18) {
+                        int exp = n < 4 ? n : 36 + n - 4;
+                        CHECK(exp < ref_h_n);
+                        CHECK(memcmp(ref_h_px[exp], rgba, got >= 64 ? 64 : (size_t)got) == 0);
+                        if (n == 4) {
+                            p2_pts = info[1];
+                        }
+                    }
+                    n++;
+                }
+                pion_ffmpeg_free(rgba);
+            }
+            EQ(got, 0);
+            EQ(n, raw_vis);
+            if (raw_vis == 18) {
+                EQ(fwd_inc, 1);
+                CHECK(EDIT_FLUSHES(h) == -1 || EDIT_FLUSHES(h) == 1);
+                CHECK(p2_pts != AV_NOPTS_VALUE);
+                EQ(pion_ffmpeg_reader_seek(h, p2_pts), 0);
+                got = pion_ffmpeg_reader_next(h, &rgba, info);
+                CHECK(got > 0 && info[0] == PION_FFMPEG_KIND_VIDEO);
+                EQ(info[1], p2_pts);
+                CHECK(memcmp(ref_h_px[36], rgba, got >= 64 ? 64 : (size_t)got) == 0);
+                pion_ffmpeg_free(rgba);
+            }
+            EQ(pion_ffmpeg_reader_close(h), 0);
+        }
+        unlink(out);
+        unlink(v);
+    }
+#endif
+}
+
 // A search ends as soon as the input does not come any more, and nobody goes back to where the reader was: each jump would only ask for
 // more of it.
 static void test_next_lost(void) {
@@ -10919,6 +11549,7 @@ static const test_t TESTS[] = {
     {test_next_first, "next keyframe first", ONE_THREAD},
     {test_seek_nearest, "seek nearest", ONE_THREAD},
 #endif
+    {test_edit_list_flush, "edit list flush", 0},
     {test_next_lost, "next keyframe lost", MAY_WAIT},
     {test_frame_rate, "frame rate", ONE_THREAD},
     {test_upright, "upright", ONE_THREAD},

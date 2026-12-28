@@ -2858,6 +2858,7 @@ typedef struct reader {
     int64_t soon_us;     // the same of one that begins only so much later than it is heard from, or later still
     uint8_t vains[64];   // so often each was looked for in vain
     AVPacket *pkt;
+    AVPacket *edit_pkt; // video keyframe held while draining the decoder across a MOV edit-list jump
     AVFrame *frame;
     AVFrame *fetched; // a picture out of a device's memory; NULL = decoded in software only
     int from_corner;  // it begins at the corner of the coded picture, whatever the stream cuts off there
@@ -2888,6 +2889,13 @@ typedef struct reader {
     int seek_dropped; // video packets dropped while waiting for the first keyframe after a seek
     int vt_dirty; // at least one video packet has been sent since the decoder was opened/reopened
     int64_t seek_key_pts; // pts of that keyframe when open-GOP; leading packets with pts < seek_key_pts are dropped
+    int video_draining; // 1 while draining `video.ctx` before flushing for `edit_pkt`
+    int64_t video_pkt_dts; // dts of the last video packet sent to `video.ctx`; AV_NOPTS_VALUE = none
+    int64_t video_pkt_pos; // byte pos of the last video packet sent to `video.ctx`; -1 = none
+    int video_pkt_kd; // 1 when the last video packet sent to `video.ctx` was a discarded keyframe (`KD`)
+#if defined(PION_FFMPEG_TESTING)
+    int video_edit_flushes; // count of `is_video_edit_jump` drain+flushes triggered on this reader
+#endif
     enum AVDiscard video_discard; // active video decoder skip_frame mode
     AVFrame *last_skipped; // most recently skipped video frame, emitted at EOF so playback ends on the final frame
     int has_last_skipped;
@@ -3425,6 +3433,7 @@ static void reader_free(reader_t *r) {
     free(r->seen.at);
     free(r->aside.at);
     av_packet_free(&r->pkt);
+    av_packet_free(&r->edit_pkt);
     av_frame_free(&r->frame);
     av_frame_free(&r->last_skipped);
     av_frame_free(&r->passed);
@@ -3905,20 +3914,39 @@ static int64_t count_indexed(const reader_t *r) {
 
 // Whether the index of an MP4 or MOV has the whole of `st` in order, each picture decoded later than the one before. That of a
 // fragmented one has only what was read of it, maybe with a gap in between, and one that an edit list puts together may go back in
-// time. `nb_frames` is what the header has: the first fragment may be all of that, and then the film lasts longer than those.
+// time or in file position, or hide a later piece's preroll keyframe behind already-visible pictures. `nb_frames` is what the header
+// has: the first fragment may be all of that, and then the film lasts longer than those.
 static int is_in_order(const reader_t *r, AVStream *st) {
     int n = avformat_index_get_entries_count(st);
     if (!is_container(r, "mov") || n < 1 || st->nb_frames < n || st->duration == AV_NOPTS_VALUE) {
         return 0;
     }
-    int64_t first = avformat_index_get_entry(st, 0)->timestamp, last = first, longest = 0;
-    for (int i = 1; i < n; i++) {
-        int64_t ts = avformat_index_get_entry(st, i)->timestamp;
-        if (ts <= last) {
-            return 0;
+    int64_t first = avformat_index_get_entry(st, 0)->timestamp, last = first, longest = 0, last_pos = -1;
+    int saw_visible = 0, saw_hidden_key = 0;
+    for (int i = 0; i < n; i++) {
+        const AVIndexEntry *e = avformat_index_get_entry(st, i);
+        int64_t ts = e->timestamp;
+        if (i > 0) {
+            if (ts <= last) {
+                return 0;
+            }
+            longest = FFMAX(longest, av_sat_sub64(ts, last));
+            last = ts;
         }
-        longest = FFMAX(longest, av_sat_sub64(ts, last));
-        last = ts;
+        if (e->pos >= 0) {
+            if (last_pos >= 0 && (e->pos < last_pos || (e->pos == last_pos && e->size > 0))) {
+                return 0;
+            }
+            last_pos = e->pos;
+        }
+        if ((e->flags & AVINDEX_DISCARD_FRAME) == 0) {
+            if (saw_hidden_key) {
+                return 0;
+            }
+            saw_visible = 1;
+        } else if ((e->flags & AVINDEX_KEYFRAME) != 0 && saw_visible) {
+            saw_hidden_key = 1;
+        }
     }
     int64_t rest = av_sat_sub64(st->duration, av_sat_sub64(last, first)); // the last picture, which may last as long as any other
     return near_us(av_sat_sub64(rest, longest), st->time_base) <= 1000000; // that much more does no harm: `indexed_key` reads on to the end
@@ -3935,6 +3963,38 @@ static int has_order(reader_t *r, AVStream *st) {
         r->last_key_us = PION_FFMPEG_UNKNOWN;
     }
     return r->in_order;
+}
+
+static void reset_video_edit_jump(reader_t *r) {
+    r->video_pkt_dts = AV_NOPTS_VALUE;
+    r->video_pkt_pos = -1;
+    r->video_pkt_kd = 0;
+}
+
+static void note_video_edit_pkt(reader_t *r, const AVPacket *pkt) {
+    if (pkt->dts != AV_NOPTS_VALUE) {
+        r->video_pkt_dts = pkt->dts;
+    }
+    if (pkt->pos >= 0) {
+        r->video_pkt_pos = pkt->pos;
+    }
+    r->video_pkt_kd = (pkt->flags & (AV_PKT_FLAG_KEY | AV_PKT_FLAG_DISCARD)) ==
+                      (AV_PKT_FLAG_KEY | AV_PKT_FLAG_DISCARD);
+}
+
+// Whether `pkt` starts a new video edit piece in a MOV/MP4 after a discontinuity in decode time, file position, or a
+// piece-closing discarded keyframe (`mov_fix_index` closes each trimmed edit piece with a `KD` packet before starting
+// the next piece's keyframe, even when a forward jump with an empty edit keeps both `dts` and `pos` strictly increasing).
+// Draining and flushing `r->video.ctx` before feeding `pkt` clears stale DPB/POC state (e.g. open-GOP HEVC CRA across
+// edits) without discarding buffered frames from the preceding edit piece.
+static int is_video_edit_jump(const reader_t *r, const AVPacket *pkt) {
+    if (!is_container(r, "mov") || (pkt->flags & AV_PKT_FLAG_KEY) == 0) {
+        return 0;
+    }
+    int dts_back = r->video_pkt_dts != AV_NOPTS_VALUE && pkt->dts != AV_NOPTS_VALUE && pkt->dts <= r->video_pkt_dts;
+    int pos_back = r->video_pkt_pos >= 0 && pkt->pos >= 0 &&
+                   (pkt->pos < r->video_pkt_pos || (pkt->pos == r->video_pkt_pos && pkt->size > 0));
+    return dts_back || pos_back || r->video_pkt_kd;
 }
 
 // The next keyframe in the index from entry `i` on, forwards or backwards (`step`), -1 = none. Those that an edit list hides are none.
@@ -4103,6 +4163,8 @@ static int32_t reader_setup(reader_t *r, const int64_t *cfg) {
     r->seek_fresh = 0;
     r->seek_dropped = 0;
     r->seek_key_pts = AV_NOPTS_VALUE;
+    r->video_draining = 0;
+    reset_video_edit_jump(r);
     if (r->has_last_skipped) {
         av_frame_unref(r->last_skipped);
         r->has_last_skipped = 0;
@@ -4122,9 +4184,10 @@ static int32_t reader_setup(reader_t *r, const int64_t *cfg) {
     r->surfaces = (int)cfg[PION_FFMPEG_RCFG_SURFACES];
     r->held = r->surfaces > 0 ? av_buffer_allocz(1) : NULL;
     r->pkt = av_packet_alloc();
+    r->edit_pkt = av_packet_alloc();
     r->frame = av_frame_alloc();
     r->fmt = avformat_alloc_context();
-    if (r->pkt == NULL || r->frame == NULL || r->fmt == NULL || (r->surfaces > 0 && r->held == NULL)) {
+    if (r->pkt == NULL || r->edit_pkt == NULL || r->frame == NULL || r->fmt == NULL || (r->surfaces > 0 && r->held == NULL)) {
         return PION_FFMPEG_E_NOMEM;
     }
     return 0;
@@ -5828,7 +5891,7 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
             return 0;
         }
         if (rc == AVERROR_EOF) {
-            if (d == &r->video && r->has_last_skipped && stays(r, r->last_skipped) && is_full(r)) {
+            if (d == &r->video && !r->video_draining && r->has_last_skipped && stays(r, r->last_skipped) && is_full(r)) {
                 return PION_FFMPEG_E_SURFACES_HELD; // the decoder says once more that this is its end
             }
             d->done = 1;
@@ -5840,7 +5903,7 @@ static int64_t poll_decoder(reader_t *r, decoder_t *d, uint8_t **out, int64_t *i
                 }
                 return give_audio(r, d, NULL, d->next_us, out, info);
             }
-            if (r->has_last_skipped) {
+            if (!r->video_draining && r->has_last_skipped) {
                 r->has_last_skipped = 0;
                 av_frame_move_ref(r->frame, r->last_skipped);
                 int stay = stays(r, r->frame);
@@ -6043,7 +6106,7 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
                 rc = hw_keep_send(r->video.ctx, k->pkt, r->keep.first + r->keep.next++);
                 hw_keep_free_pkt(&r->keep, k); // but what it has shown is still to be left out
             } else {
-                rc = r->eof ? avcodec_send_packet(r->video.ctx, NULL) : 0;
+                rc = r->eof || r->video_draining ? avcodec_send_packet(r->video.ctx, NULL) : 0;
                 r->keep.catching = 0;
             }
             if (rc < 0) {
@@ -6051,48 +6114,78 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
             }
             continue;
         }
-        if (r->eof) {
-            // Told to drain, a decoder only ever has a frame or its end.
-#if !defined(__EMSCRIPTEN__)
-            if (over && breaks_off(r, PION_FFMPEG_UNKNOWN)) {
-                return cut_says(r, NULL);
+        int waited = 0, rc = 0;
+        if (r->video_draining) {
+            if (!r->video.done) {
+                return AVERROR_BUG;
             }
-#endif
-            return over ? 0 : AVERROR_BUG;
-        }
-        int waited = take_aside(r, r->pkt), rc = 0;
+            avcodec_flush_buffers(r->video.ctx);
+            hw_keep_reset(&r->keep);
+            r->video.done = 0;
+            r->video_draining = 0;
+            reset_video_edit_jump(r);
+            r->seek_fresh = 1;
+            r->seek_dropped = 0;
+            r->seek_key_pts = AV_NOPTS_VALUE;
+            av_packet_move_ref(r->pkt, r->edit_pkt);
+            waited = 1; // `film_on` already ran when this packet was first read
+        } else {
+            if (r->eof) {
+                // Told to drain, a decoder only ever has a frame or its end.
 #if !defined(__EMSCRIPTEN__)
-        if (r->capture != NULL) {
-            rc = r->lost == 0 ? capture_next(r) : 0;
-            if (rc != 0 && rc != AVERROR_EOF) { // which is that of `capture_end`
-                r->lost = rc;
-            }
-        } else
-#endif
-        if (!waited) {
-            rc = r->ended ? AVERROR_EOF : read_whole(r, r->pkt);
-        }
-        if (!waited && lost_in(r, rc) != 0) { // what waited came before that
-            av_packet_unref(r->pkt);
-            return r->lost;
-        }
-        if (rc == AVERROR_EOF) {
-            r->eof = 1;
-            for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
-                decoder_t *d = decoder_of(r, (int)i);
-                if (d != NULL && avcodec_send_packet(d->ctx, NULL) < 0 && d == &r->video) {
-                    leave_device(r); // else the decoder says itself what is wrong, once asked for a picture
+                if (over && breaks_off(r, PION_FFMPEG_UNKNOWN)) {
+                    return cut_says(r, NULL);
                 }
+#endif
+                return over ? 0 : AVERROR_BUG;
             }
-            continue;
-        }
-        if (rc < 0) {
-            return status_of(rc);
+            waited = take_aside(r, r->pkt);
+#if !defined(__EMSCRIPTEN__)
+            if (r->capture != NULL) {
+                rc = r->lost == 0 ? capture_next(r) : 0;
+                if (rc != 0 && rc != AVERROR_EOF) { // which is that of `capture_end`
+                    r->lost = rc;
+                }
+            } else
+#endif
+            if (!waited) {
+                rc = r->ended ? AVERROR_EOF : read_whole(r, r->pkt);
+            }
+            if (!waited && lost_in(r, rc) != 0) { // what waited came before that
+                av_packet_unref(r->pkt);
+                return r->lost;
+            }
+            if (rc == AVERROR_EOF) {
+                r->eof = 1;
+                for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
+                    decoder_t *d = decoder_of(r, (int)i);
+                    if (d != NULL && avcodec_send_packet(d->ctx, NULL) < 0 && d == &r->video) {
+                        leave_device(r); // else the decoder says itself what is wrong, once asked for a picture
+                    }
+                }
+                continue;
+            }
+            if (rc < 0) {
+                return status_of(rc);
+            }
         }
         decoder_t *d = decoder_of(r, r->pkt->stream_index);
         int32_t kept = 0;
         if (d == &r->video && !waited) {
             film_on(r, r->pkt);
+        }
+        if (d == &r->video && is_video_edit_jump(r, r->pkt)) {
+#if defined(PION_FFMPEG_TESTING)
+            r->video_edit_flushes++;
+#endif
+            rc = avcodec_send_packet(r->video.ctx, NULL);
+            if (rc < 0 && !leave_device(r)) {
+                av_packet_unref(r->pkt);
+                return input_decode_err(r, r->fmt->streams[d->index], d->ctx->codec, status_of(rc));
+            }
+            av_packet_move_ref(r->edit_pkt, r->pkt);
+            r->video_draining = 1;
+            continue;
         }
         if (d == &r->video && r->seek_fresh) {
             const AVCodecParameters *par = r->fmt->streams[r->video.index]->codecpar;
@@ -6127,6 +6220,7 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
             }
         }
         if (d == &r->video) {
+            note_video_edit_pkt(r, r->pkt);
             r->keep.sent++;
             r->recordings[r->keep.sent % DECODES_MOST] = (int32_t)(intptr_t)r->pkt->opaque;
             r->vt_dirty = 1;
@@ -6262,6 +6356,28 @@ int pion_ffmpeg_test_has_device(int64_t h) { // 2 = one that says where a pictur
     }
     return has;
 }
+
+int pion_ffmpeg_test_in_order(int64_t h) {
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
+    if (s == NULL) {
+        return -1;
+    }
+    reader_t *r = s->obj;
+    int in = r->video.index >= 0 ? has_order(r, r->fmt->streams[r->video.index]) : 0;
+    release(s);
+    return in;
+}
+
+int pion_ffmpeg_test_edit_flushes(int64_t h) {
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
+    if (s == NULL) {
+        return -1;
+    }
+    reader_t *r = s->obj;
+    int n = r->video_edit_flushes;
+    release(s);
+    return n;
+}
 #endif
 
 #define WMA_LOSES_US  150000              // for so long the decoders of WMA give nothing behind a jump: up to three frames
@@ -6284,6 +6400,11 @@ void pion_ffmpeg_test_look_bytes(int64_t n) { t_look_bytes = n > 0 ? n : LOOK_BY
 static void forget_place(reader_t *r) {
     hw_keep_reset(&r->keep);
     forget_aside(r);
+    if (r->edit_pkt != NULL) {
+        av_packet_unref(r->edit_pkt);
+    }
+    r->video_draining = 0;
+    reset_video_edit_jump(r);
     av_frame_free(&r->passed);
     if (r->waits) {
         av_frame_unref(r->frame);

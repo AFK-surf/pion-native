@@ -1,0 +1,1 @@
+| Where both sides had opened a stream for the same group, as after a peer had come back, `next_timeout_us` went on naming a time that had passed for as long as the connection lasted. A loop that waits until that time never slept and kept one core busy. | It names the time of the next thing that is due. | Nothing. |

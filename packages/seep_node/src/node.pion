@@ -849,6 +849,18 @@ fn SeepNode::schedule_stream_backoff(self : SeepNode, peer_hex : String, group_h
   self.stream_backoff_ms.set(rk, if doubled > self.reconnect_max_ms { self.reconnect_max_ms } else { doubled })
 }
 
+///| A stream of `group_hex` ended and its connection goes on: another one is opened after the backoff, but only where
+///| one is missing. If both sides opened one, the engine closes one of the two. And a peer may open one for a group
+///| that it is not registered for here. A time set for these would stay: once it has passed, `next_timeout_us` asks
+///| for the next poll at once, each time, and a loop that goes by it never sleeps again.
+fn SeepNode::reopen_later(self : SeepNode, conn_handle : UInt64, group_hex : String, now_us : Int64) -> Unit {
+  guard self.conn_peer.get(conn_handle) is Some(peer_id) &&
+  self.peers.get(peer_id.to_hex()) is Some(p) && p.active_conn == Some(conn_handle) else { return }
+  if p.groups.contains(group_hex) && !self.has_group_stream_on_conn(conn_handle, group_hex) {
+    self.schedule_stream_backoff(p.peer_hex, group_hex, now_us)
+  }
+}
+
 fn SeepNode::clear_stream_backoffs_for_peer(self : SeepNode, peer_hex : String) -> Unit {
   let prefix = peer_hex + ":"
   for k in self.stream_retry_us.keys() {
@@ -938,11 +950,7 @@ fn SeepNode::handle_net_event(self : SeepNode, w : World, ev : seep_p2p::NetEven
         self.streams_by_quic.remove(sk)
         if self.streams_by_id.get(sid) is Some(as_info) {
           self.untrack_stream(as_info)
-          if self.conn_peer.get(handle) is Some(peer_id) &&
-          self.peers.get(peer_id.to_hex()) is Some(p) &&
-          p.active_conn == Some(handle) {
-            self.schedule_stream_backoff(p.peer_hex, as_info.group_hex, now_us)
-          }
+          self.reopen_later(handle, as_info.group_hex, now_us)
           if self.groups.get(as_info.group_hex) is Some(gs) {
             let effs = gs.engine.step(seep::SeepEvent::StreamClosed(sid), now_us / 1000L)
             self.process_engine_effects(w, gs, effs, now_us)?
@@ -1541,11 +1549,7 @@ fn SeepNode::process_engine_effects(
       if self.streams_by_id.get(sid) is Some(st) {
         self.untrack_stream(st)
         self.streams_by_quic.remove(stream_key(st.conn_handle, st.quic_stream))
-        if self.conn_peer.get(st.conn_handle) is Some(peer_id) &&
-        self.peers.get(peer_id.to_hex()) is Some(p) &&
-        p.active_conn == Some(st.conn_handle) {
-          self.schedule_stream_backoff(p.peer_hex, st.group_hex, now_us)
-        }
+        self.reopen_later(st.conn_handle, st.group_hex, now_us)
         let _ = self.driver.apply(w, now_us, seep_p2p::NetCommand::ResetStream(st.conn_handle, st.quic_stream, 0UL))
         let _ = self.driver.apply(w, now_us, seep_p2p::NetCommand::StopSending(st.conn_handle, st.quic_stream, 0UL))
       }

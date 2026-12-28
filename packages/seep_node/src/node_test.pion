@@ -1541,6 +1541,64 @@ test "registering an inbound peer reuses its connection for another group" (w : 
   for node in [a, b] { node.close(w, now_us()) }
 }
 
+///| `node` ends its stream of `group`, and the connection goes on.
+fn end_group_stream(w : World, node : SeepNode, group : Bytes, at_us : Int64) -> Unit {
+  for sid in node.streams_by_id.keys() {
+    if node.streams_by_id.get(sid) is Some(st) && st.group_hex == base64::hex_encode(group) {
+      ok(node.apply_net(w, at_us, seep_p2p::NetCommand::ResetStream(st.conn_handle, st.quic_stream, 0UL)))
+      ok(node.apply_net(w, at_us, seep_p2p::NetCommand::StopSending(st.conn_handle, st.quic_stream, 0UL)))
+    }
+  }
+}
+
+test "a stream that ended is opened again only where it is missing, and nobody asks for polls because of others" (w : World) {
+  let domain = test_domain()
+  let (id_low, id_high) = make_ordered_identities(w, domain, 6900, 6910)
+  let (r1, k1) = make_group(domain, id_low, id_high, 6920)
+  let (r2, k2) = make_group(domain, id_low, id_high, 6950)
+  let g1 = r1.group_id()
+  let g2 = r2.group_id()
+  let low = bind_node(w, id_low, ok(NodeStore::open_in_memory()), [], KeepAliveProfile::Desktop, 6901)
+  let high = bind_node(w, id_high, ok(NodeStore::open_in_memory()), [], KeepAliveProfile::Desktop, 6911)
+  for item in [(low, id_low), (high, id_high)] {
+    let (node, identity) = item
+    let _ = ok(node.add_group(GroupConfig::{ domain, identity, roster: r1, keys: k1 }, now_us()))
+    let _ = ok(node.add_group(GroupConfig::{ domain, identity, roster: r2, keys: k2 }, now_us()))
+  }
+  // Only `high` knows an address, so it dials. For the first group both open a stream then: whoever dialed, and
+  // whoever has the lower ID. The second one `low` has too, but not for this peer.
+  ok(low.add_peer(w, seep_quic::EndpointAddr::new(high.id()), Some(id_high.device_card().fingerprint()), [g1], now_us()))
+  ok(high.add_peer(w, low.addr(), Some(id_low.device_card().fingerprint()), [g1, g2], now_us()))
+  let in_step = fn() -> Bool {
+    for group in [g1, g2] {
+      if !low.is_peer_synchronized(group, high.id()) || !high.is_peer_synchronized(group, low.id()) { return false }
+    }
+    low.streams_by_id.keys().length() == 2 && high.streams_by_id.keys().length() == 2
+  }
+  expect(poll_pair_until(w, low, high, 5000L, in_step), "both groups sync, each over one stream")
+  expect(low.next_stream_id == 4 && high.next_stream_id == 4, "one of two streams for the first group is closed again")
+
+  // The other one goes on, so nothing is to be opened for the first group. `high` opens one for the second.
+  end_group_stream(w, high, g2, now_us())
+  let mut ahead = live_through(w, low, high, 1500L)
+  expect(in_step() && low.next_stream_id == 5 && high.next_stream_id == 5, "a new stream for the second group alone")
+  for node in [low, high] {
+    let t = now_us() + ahead
+    ok(node.poll(w, t))
+    expect(node.next_timeout_us().unwrap_or(t + 1L) > t, "a node that is in step asks for the next poll at once")
+  }
+
+  // This time `high` says nothing more. `low` does not open one for a group that it does not have for this peer.
+  end_group_stream(w, high, g2, now_us() + ahead)
+  ok(high.poll(w, now_us() + ahead))
+  expect(poll_pair_until(w, low, low, 5000L, fn() { low.streams_by_id.keys().length() == 1 }, ahead=ahead), "the end of the stream comes")
+  ahead = ahead + 700000L
+  let t = now_us() + ahead
+  ok(low.poll(w, t))
+  expect(low.next_stream_id == 5 && low.next_timeout_us().unwrap_or(t + 1L) > t, "a group that is not this peer's asks for the next poll at once")
+  for node in [low, high] { node.close(w, now_us() + ahead) }
+}
+
 test "an idle hosted group wakes again when its tick budget runs out" (w : World) {
   let domain = test_domain()
   let id = make_identity(domain, 6800)

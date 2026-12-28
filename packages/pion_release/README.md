@@ -90,6 +90,15 @@ happens.
 For loopback tests, set `allow_http` to true and override `api_base`,
 `upload_base` and `download_base` with local `http://127.0.0.1:<port>` URLs.
 
+## Signing key rotation
+
+For the first publish with a new signing key on either backend, set
+`PION_RELEASE_ED25519_SEED` and `--expected-pubkey` to the new key pair.
+Pass the old base64-encoded public key as `--prev-pubkey` to authenticate the
+current manifest and preserve its build watermark. The newly signed manifest
+and its public readback are verified with the new key alone. Omit
+`--prev-pubkey` once the new key signs the live manifest.
+
 ## Verification
 
 ```sh
@@ -102,4 +111,5 @@ python3 -B packages/pion_release/e2e/publish.py /path/to/pion-release
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.1.1 | A signing-key change blocked publishing over an existing feed. | S3, R2 and GitHub Releases can publish with a new signing key over an authenticated previous manifest. | Pass the old public key as `--prev-pubkey` on the first publish with the new key. |
 | 0.1.0 | Integrators maintained their own static release scripts. | `pion_release` publishes signed desktop feeds and versioned archives. | Build the CLI and configure a storage backend, platform and signing key. |

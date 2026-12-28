@@ -127,7 +127,7 @@ fn rename_asset(w : World, github : GitHub, asset_id : Int64, name : String) -> 
 
 fn publish_github(
   w : World, config : json::JsonValue, os : String, arch : String, input : String,
-  archive_path : String, seed : Bytes, ring : updater::KeyRing, initial : Bool,
+  archive_path : String, seed : Bytes, ring : updater::KeyRing, live_keys : updater::KeyRing, initial : Bool,
 ) -> Result[Unit, String] {
   let owner = required_text(config, "owner")?
   let repo = required_text(config, "repo")?
@@ -154,7 +154,7 @@ fn publish_github(
   let release_id = github_id(tagged)?.to_string()
 
   let current = public_get(w, feed, feed.name, MANIFEST_LIMIT)?
-  let live = live_build(feed, current, ring, initial)?
+  let live = live_build(feed, current, live_keys, initial)?
   let (release, archive) = prepare(w, feed, input, archive_path, live)?
   let manifest = manifest_bytes(feed, release, seed)?
   let _ = verify_manifest(feed, manifest, ring)?

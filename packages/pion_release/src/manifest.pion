@@ -57,6 +57,22 @@ fn signing_ring(seed : Bytes, expected : Bytes) -> Result[updater::KeyRing, Stri
   map_error(updater::KeyRing::from_raw_keys([expected]), fn(e) { e.to_string() })
 }
 
+fn live_ring(expected : Bytes, prev : Option[Bytes]) -> Result[updater::KeyRing, String] {
+  let keys = match prev {
+    None => [expected]
+    Some(prev_key) => {
+      if prev_key.length() != 32 {
+        return Err("--prev-pubkey must decode to 32 bytes")
+      }
+      if base64::encode(prev_key) == base64::encode(expected) {
+        return Err("--prev-pubkey must differ from --expected-pubkey")
+      }
+      [expected, prev_key]
+    }
+  }
+  map_error(updater::KeyRing::from_raw_keys(keys), fn(e) { e.to_string() })
+}
+
 fn manifest_bytes(feed : Feed, release : Release, seed : Bytes) -> Result[Bytes, String] {
   let payload = updater::json_obj([
     ("kind", json::JStr(feed.kind)),

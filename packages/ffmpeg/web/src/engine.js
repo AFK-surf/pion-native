@@ -870,7 +870,7 @@ class Media {
         const readySounds = extra.length > 0 ? this.under(sounds ?? [], edit) : others;
         const releaseDenoised = this.holdDenoised(all, extra);
         try {
-          return await engine.player.call('play', { playback, file: this.fileFor(all), edit: this.given(edit), size, hasSound, sounds: readySounds, fromNumber: numberAt(fromUs), prefer, compact: engine.compact }, how);
+          return await engine.player.call('play', { playback, without, file: this.fileFor(all), edit: this.given(edit), size, hasSound, sounds: readySounds, fromNumber: numberAt(fromUs), prefer, compact: engine.compact }, how);
         } finally {
           releaseDenoised();
         }

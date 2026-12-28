@@ -741,13 +741,14 @@ const ops = {
     return { ...madeBy(inputs, format === 'gif' ? null : await outsideEncoder(size, file.prefer)), copy, _probeCache: outCache, _encoderMemory: readEncoderMemory() };
   },
 
-  async play({ playback, file, prefer, edit, compact = compactMode, ...what }) {
+  async play({ playback, without = [], file, prefer, edit, compact = compactMode, ...what }) {
     const playhead = { us: 0, moving: false };
     if (compact) startFirst(playhead);
     playheads.set(playback, playhead);
     try {
       const all = await completed(file, edit);
       const inputs = await inputsOf(sourcesOf(file), all, prefer);
+      for (const one of inputs.inputs) if (without.includes(one.number)) one.decoder = null;
       // Thumbnails can have kept the preview worker busy. A fresh player can lend
       // its worker back too. Say so before the first picture: stop and the request
       // for a still can arrive together, before the reply to the cancelled play.

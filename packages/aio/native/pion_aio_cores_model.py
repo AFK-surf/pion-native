@@ -21,23 +21,30 @@ them at the first thread that was hired, which may sleep just then, or hires tha
 
   pion_aio_cores_model.py                 all setups, and each fix taken back in turn, which has to be found
   pion_aio_cores_model.py -s              without the biggest setups
-  pion_aio_cores_model.py <setup> [fix]   one of them, with the shortest way there
+  pion_aio_cores_model.py <setup> [fix]   one of them, with the shortest way to what is wrong, and no limit for its memory
 
-PyPy is several times as fast as CPython here. The biggest setups have tens of millions of states, and take gigabytes and up
-to an hour each; with `MODEL_GB=4` none gets more than that. `one` has more, so it is gone through in 56 parts: each has three given tasks (who starts it, and for which
-guest), and any three are one part. Where `wakes` is given so many are put into a ring; which guest they are for makes no
-difference, since a guest takes none while there is another one. Whoever looked in vain may look a few times more
-(`STAYS_FOR`), and does so only while somebody runs: here it may do so any number of times, and always. So may one that
-looks for tasks that have not begun, which in C is only who just had such a one, or was called and came too late, for some us
-(`lingers`), and here anybody.
+With PyPy, which is several times as fast as CPython here, all of it takes about an hour, `-s` up to ten minutes. As many run at
+a time as there is memory for, four at most, and none gets more than `MODEL_GB` (8), but on a Mac, which knows no such limit. One
+that had too little is INCOMPLETE and counts as a failure, since nobody knows what is in the states that it has not seen. So a setup
+has to be small enough to be gone through. `three`, which is `one` with a third task, takes more than a day of processor time,
+and some of its parts 13 GB. So it runs only when it is named, in 56 parts: each has three given tasks (who starts it, and for
+which guest), and any three are one part.
+
+Where `wakes` is given so many are put into a ring; which guest they are for makes no difference, since a guest takes none
+while there is another one. Whoever looked in vain may look a few times more (`STAYS_FOR`), and does so only while somebody
+runs: here it may do so any number of times, and always. So may one that looks for tasks that have not begun, which in C is
+only who just had such a one, or was called and came too late, for some us (`lingers`), and here anybody.
 """
 import itertools, os, sys, time
+from array import array
 from collections import deque
 
 # setup: Ios as (hired at the start, most hired); guests as the Ios each has a group in; tasks that may be started; those that
-# may be woken; the guests that may leave; and how many threads without a seat start tasks, too
+# may be woken; the guests that may leave; and how many threads without a seat start tasks, too. `busy`: threads that compute from
+# the beginning to the end; `keeps`: who has one in its hand by then; `lies`: what was started by then, as (at which seat, for which)
 SETUPS = {
-    'one':   dict(ios=[(2, 2)], guests=[(0,), (0,)], tasks=3),
+    'one':   dict(ios=[(2, 2)], guests=[(0,), (0,)], tasks=2),
+    'three': dict(ios=[(2, 2)], guests=[(0,), (0,)], tasks=3), # only when it is named, and in parts
     'hire1': dict(ios=[(0, 1)], guests=[(0,), (0,)], tasks=3),
     'hire2': dict(ios=[(0, 2)], guests=[(0,), (0,)], tasks=2),
     'grow':  dict(ios=[(1, 2)], guests=[(0,)], tasks=3),
@@ -51,13 +58,14 @@ SETUPS = {
     'rings': dict(ios=[(2, 2)], guests=[(0,)], tasks=0, wakes=3),
     'mixed': dict(ios=[(2, 2)], guests=[(0,), (0,)], tasks=1, wakes=1), # a guest looks for its own, and may not take a woken one
     'left':  dict(ios=[(1, 1)], guests=[(0,), (0,)], tasks=0, wakes=1, leaves=[1]),
+    'again': dict(ios=[(1, 2)], guests=[(0,)], tasks=1, wakes=1), # who is called for a woken one is at something again, and has started one
     # and these with the thread that watches; `acts`: what becomes of a woken one
     'hand':  dict(ios=[(1, 1)], guests=[(0,)], tasks=0, wakes=2, acts=['keeps']),
-    'new':   dict(ios=[(1, 2)], guests=[(0,)], tasks=1, wakes=1, acts=['keeps']),
+    'new':   dict(ios=[(0, 2)], guests=[], tasks=1, wakes=1, acts=['keeps'], out=1), # started from outside, and nobody is hired yet
     'may':   dict(ios=[(1, 1)], guests=[(0,), (0,)], tasks=0, wakes=1, acts=['keeps']),
     'home':  dict(ios=[(1, 1)], guests=[(0,)], tasks=0, wakes=2, acts=['leaves']),
-    # a hired one starts one for the second guest, which so looks on, and may not take what the other one keeps
-    'held':  dict(ios=[(2, 2)], guests=[(0,), (0,)], tasks=[(0, 3)], wakes=1, acts=['keeps']),
+    # H0 keeps one, and one for the second guest lies at its seat: that one so looks on, and may not take what H0 keeps
+    'held':  dict(ios=[(2, 2)], guests=[(0,), (0,)], tasks=0, acts=['keeps'], busy=[0, 2], keeps=[0], lies=[(0, 3)]),
     'leads': dict(ios=[(1, 1)], guests=[(0,)], tasks=0, wakes=1, acts=['leads']), # the one that sends for all others next
     # and these without a guest, started from outside
     'out1':  dict(ios=[(0, 1)], guests=[], tasks=4, out=1),
@@ -80,7 +88,7 @@ FIXES = {
     'laid':     ('woken', 'whoever has nothing to do looks at once if one was put there'),
     'stops':    ('woken', 'who stops looking asks what was woken, too'),
     'leaves':   ('rings', 'the same, when it stops because it has something to do'),
-    'lost':     ('new',   'who calls one that has something to do again hires instead: what was started meanwhile was left to that one'),
+    'lost':     ('again', 'who calls one that has something to do again hires instead: what was started meanwhile was left to that one'),
     'first':    ('woken', 'that something lies there is forgotten before the rings are looked through, not after that'),
     'rest':     ('rings', 'and said again if anything is left'),
     'own':      ('mixed', 'only who may take it forgets it'),
@@ -101,16 +109,35 @@ FIXES = {
     'outside':  ('out2',  'who hires the first one calls again as well: its own task may be refused behind that'),
     'itself':   ('more',  'whoever looks may give a task to the very thread at whose seat it lies: that one may sleep, with less to do than any other'),
 }
-BIG = {'one', 'hire2', 'apart', 'mixed', 'may', 'held'}
-PARTS = {'one': list(itertools.combinations_with_replacement([(0, 2), (0, 3), (1, 2), (1, 3), (2, 2), (3, 3)], 3))}
+BIG = {'one', 'hire2', 'apart', 'mixed', 'may', 'held', 'new'}
+PARTS = {'three': list(itertools.combinations_with_replacement([(0, 2), (0, 3), (1, 2), (1, 3), (2, 2), (3, 3)], 3))}
+
+class Hashes:
+    """Hashes of 64 bits, 11 to 21 bytes for each: a `set` takes several times that. The odds that
+    two states share one are 1 in 300,000 for 10 million states, and 1 in 240 for the 390 million of `one`."""
+    def __init__(self): self.n, self.at = 0, array('q', [0]) * (1 << 16)
+    def add(self, h): # whether it is a new one
+        at = self.at; last = len(at) - 1
+        h = h or 1 # 0 is a free place
+        i = h & last
+        while at[i]:
+            if at[i] == h: return False
+            i = i + 1 & last
+        at[i] = h; self.n += 1
+        if self.n * 4 > last * 3:
+            self.n, self.at = 0, array('q', [0]) * (2 * len(at))
+            for h in at:
+                if h: self.add(h)
+        return True
 
 class Model:
-    def __init__(self, ios, guests, tasks, wakes=0, leaves=(), acts=(), out=0, more=0, off=()):
+    def __init__(self, ios, guests, tasks, wakes=0, leaves=(), acts=(), out=0, more=0, busy=(), keeps=(), lies=(), off=()):
         self.on = {k: k not in off for k in FIXES}
-        self.stays = wakes > 0 # who looks in vain may do so again: only then, or there would be ten times as many states
+        self.stays = wakes > 0 or bool(keeps) # who looks in vain may do so again: only then, or there would be ten times as many states
         self.leaves = leaves   # these guests may
         self.acts = acts       # with these there is a watch
         self.more = more       # whoever sleeps has less to do than all others
+        self.busy = busy
         self.only = tasks if isinstance(tasks, list) else None # then `left` has a bit for each
         if self.only: tasks = (1 << len(tasks)) - 1
         self.nio = len(ios)
@@ -138,11 +165,11 @@ class Model:
             there = 1
             if hired:
                 there = left[k] > 0; left[k] -= there
-            S.append((0, int(there), (), 0, 0, 0))
+            S.append((0, int(there), tuple(r for v, r in lies if v == i), 0, int(i in keeps), 0))
         for t, own in enumerate(self.threads):
             there = not own or S[own[0]][1]
             T.append((('run',) if there else ('none',), 0, 0, 0, 0, 0, 0))
-        I = tuple((-1, 0, 0, 0, 0, n, 0, sum(k in g for g in guests)) for k, (n, _) in enumerate(ios))
+        I = tuple((-1, 0, len(lies), 0, 0, n, 0, sum(k in g for g in guests)) for k, (n, _) in enumerate(ios))
         # the watch: whether it has to look, pc, somebody runs, somebody keeps one, for each thread whether it had one at the last
         # look and did not switch since then, and how many looks nobody else did anything
         self.first = (tuple(S), I, tuple(T), (tasks, wakes), (1, 0, 0, 0, (0,) * len(T), 0) if acts else ())
@@ -176,7 +203,7 @@ class Model:
         return all(x[0][0] in ('none', 'run') or (x[0][0] == 'ask' and not x[1] and not (x[0][1] and any(self.gets_held(S, I, w) for w in own))) for x, own in zip(T, self.threads))
     def watch(self, st): # `soon_seen`, by the thread that watches
         S, I, T, left, (brisk, pc, runs, kept, held, looks) = st
-        n = len(T)
+        n = self.out # the others have no seat
         def go(what, pc, T=T, brisk=brisk, runs=runs, kept=kept, held=held, looks=looks):
             return [('W ' + what, (S, I, T, left, (brisk, pc, runs, kept, held, looks)))]
         if pc == 0:
@@ -215,9 +242,11 @@ class Model:
         S_, I_, T_ = list(S), list(I), list(T)
         if W and (op == 'run' or (op == 'ask' and not poked)): W = W[:5] + (0,) # it does something by itself
         def go(pc, **kw):
-            _, a, b, c, d, e, f = T_[t]
+            _, a, b, c, d, e, f = was = T_[t]
             T_[t] = (pc, kw.get('poked', a), kw.get('posted', b), kw.get('ready', c), kw.get('rests', d), kw.get('find', e), kw.get('home', f))
-            return (tuple(S_), tuple(I_), tuple(T_), (kw.get('left', left), kw.get('wakes', wakes)), kw.get('W', W))
+            r = (tuple(S_), tuple(I_), tuple(T_), (kw.get('left', left), kw.get('wakes', wakes)), kw.get('W', W))
+            T_[t] = was # what it does instead begins there, too
+            return r
         def io(k, i, x): v = list(I_[k]); v[i] = x; I_[k] = tuple(v)
         def seat(v, i, x): z = list(S_[v]); z[i] = x; S_[v] = tuple(z)
         LOCK, WATCHED, NFRESH, NIDLE, HIRING, NHIRED, LAID, GUESTS = range(8)
@@ -237,7 +266,7 @@ class Model:
             p, a, b, c, *more = T_[o]
             T_[o] = (p, a, b, 1, *more) if o == t else (p, 1, 1, c, *more)
 
-        if op == 'none': return []
+        if op == 'none' or op == 'run' and t in self.busy: return []
         if op == 'run' and t >= self.out: return [('wants to start one', go(('outside', 0), left=left - 1))] if left else []
         if op == 'outside': # `group_home`, then `fresh_add`
             k, v = 0, self.of_io[0][0]
@@ -615,7 +644,7 @@ class Model:
                 rest.append(t); continue
             return None # it is on its way
         if W and not W[1]: # and the watch waits
-            for t, x in enumerate(T):
+            for t, x in enumerate(T[:self.out]):
                 if not soon and x[6] and x[0][0] == 'ask': return f'one was left at {self.name(t)}, which sleeps, and nobody tells it'
                 if x[0][0] != 'run' or not rest: continue
                 if not soon and (x[6] or x[3] == 1): return f'one that can go on lies where only {self.name(t)} gets at it, which computes'
@@ -654,50 +683,73 @@ class Model:
             if found: return True
         return False
 
-    def run(self, limit, way=False):
-        """Of the states seen only a hash of 64 bits is kept: for 10 million of them the odds that two share one are 1 in 300,000."""
-        seen = {self.first: None} if way else {hash(self.first)}
-        todo = deque([self.first])
-        while todo:
+    def run(self, deep):
+        """How many states there are, and what is wrong with the first bad one. None: there was no memory to see them all, and then nobody knows.
+        `deep` goes on from what it found last: then next to none wait. A fault is found sooner the other way."""
+        seen, todo = Hashes(), deque([self.first])
+        seen.add(hash(self.first))
+        try:
+            while todo:
+                st = todo.pop() if deep else todo.popleft()
+                why = self.bad(st)
+                if why: return seen.n, why
+                for _, s in self.next(st):
+                    if seen.add(hash(s)): todo.append(s)
+        except MemoryError: return seen.n, None
+        return seen.n, ''
+    def way(self):
+        """The shortest one to a bad state, and what is wrong there."""
+        seen, todo = {self.first: None}, deque([self.first])
+        while True:
             st = todo.popleft()
             why = self.bad(st)
-            if why: return len(seen), why, self.way(seen, st) if way else None
+            if why: break
             for what, s in self.next(st):
-                h = s if way else hash(s)
-                if h not in seen:
-                    if way: seen[s] = (st, what)
-                    else: seen.add(h)
-                    todo.append(s)
-            if len(seen) > limit: return len(seen), None, None
-        return len(seen), '', []
-    def way(self, seen, st):
-        w = []
+                if s not in seen: seen[s] = (st, what); todo.append(s)
+        w = [why]
         while seen[st]: st, what = seen[st]; w.append(what)
         return [x for x in reversed(w) if not x.endswith(' .')]
 
+HOLDS, FOUND, INCOMPLETE = 0, 3, 4 # what a process ends with; with 1 after an exception, and below 0 when the system ended it
+GB = int(os.environ.get('MODEL_GB', 8))
 def one(setup, off=(), show=False, tasks=None):
     t = time.time()
-    n, why, way = Model(**dict(SETUPS[setup], tasks=tasks or SETUPS[setup]['tasks']), off=off).run(10**9, show)
-    print(f'{setup:6} {"without " + off[0] if off else "as it is":18} {n:9} states {time.time() - t:6.0f} s  {why or "holds"}', *tasks or (), flush=True)
-    if show and why: print('\n'.join('    ' + x for x in way))
-    return why
+    m = Model(**dict(SETUPS[setup], tasks=tasks or SETUPS[setup]['tasks']), off=off)
+    n, why = m.run(not off)
+    print(f'{setup:6} {"without " + off[0] if off else "as it is":18} {n:9} states {time.time() - t:6.0f} s  {"INCOMPLETE, out of memory" if why is None else why or "holds"}', *tasks or (), flush=True)
+    if show and why: print('\n'.join('    ' + x for x in m.way()))
+    return INCOMPLETE if why is None else FOUND if why else HOLDS
 
-def alone():
-    """A worker gets at most so much memory, and ends with the one that started it: left behind it went on until the machine was full."""
-    import ctypes, resource, signal
-    most = int(os.environ.get('MODEL_GB', 12)) << 30
-    resource.setrlimit(resource.RLIMIT_AS, (most, most))
-    if sys.platform == 'linux': ctypes.CDLL(None).prctl(1, signal.SIGKILL) # PR_SET_PDEATHSIG
+def alone(job):
+    """In a process of its own, with at most so much memory. It ends with the one that began it: left behind it went on until the machine was full."""
+    if sys.platform == 'linux': # a Mac refuses such a limit
+        import ctypes, resource, signal
+        resource.setrlimit(resource.RLIMIT_AS, (GB << 30, GB << 30))
+        ctypes.CDLL(None).prctl(1, signal.SIGKILL) # PR_SET_PDEATHSIG
+    sys.exit(one(*job))
+def beside(jobs):
+    """What each of them ended with. As many run at a time as there is memory for. A `Pool` would wait for ever for one that the system ended."""
+    import multiprocessing as mp, multiprocessing.connection
+    most = max(1, min(4, os.cpu_count(), os.sysconf('SC_PHYS_PAGES') * os.sysconf('SC_PAGE_SIZE') // (GB << 30)))
+    todo, runs, ends = deque(enumerate(jobs)), {}, [None] * len(jobs)
+    while todo or runs:
+        while todo and len(runs) < most:
+            i, job = todo.popleft()
+            p = mp.get_context('fork').Process(target=alone, args=(job,))
+            p.start()
+            runs[p.sentinel] = i, p
+        for s in mp.connection.wait(list(runs)):
+            i, p = runs.pop(s)
+            p.join()
+            ends[i] = p.exitcode
+    return ends
 
 if __name__ == '__main__':
-    import multiprocessing as mp
     a = sys.argv[1:]
-    if a and a[0] != '-s' and a[0] not in PARTS: sys.exit(bool(one(a[0], tuple(a[1:2]), True)))
-    named = a[0] if a and a[0] in PARTS else None
-    jobs = [] if named else [(FIXES[f][0], (f,)) for f in FIXES]
-    for s in [named] if named else [s for s in SETUPS if not a or s not in BIG]:
-        jobs += [(s, (), False, list(x)) for x in PARTS[s]] if s in PARTS else [(s, ())]
-    with mp.get_context('fork').Pool(min(4, mp.cpu_count()), alone, maxtasksperchild=1) as p: r = p.starmap(one, jobs, chunksize=1)
-    fail = [f'{j[0]} {"without " + j[1][0] if j[1] else "as it is"}' for j, why in zip(jobs, r) if bool(why) != bool(j[1])]
+    if a and a[0] != '-s' and a[0] not in PARTS: sys.exit(one(a[0], tuple(a[1:2]), True))
+    if a and a[0] in PARTS: jobs = [(a[0], (), False, list(x)) for x in PARTS[a[0]]]
+    else: jobs = [(FIXES[f][0], (f,)) for f in FIXES] + [(s, ()) for s in SETUPS if s not in PARTS and not (a and s in BIG)]
+    fail = [f'{j[0]} {"without " + j[1][0] if j[1] else "as it is"}{"" if end in (HOLDS, FOUND) else " (INCOMPLETE)"}'
+            for j, end in zip(jobs, beside(jobs)) if end != (FOUND if j[1] else HOLDS)]
     print('NOT AS IT HAS TO BE: ' + ', '.join(fail) if fail else 'all as it has to be')
     sys.exit(bool(fail))

@@ -2698,6 +2698,74 @@ test "copy: Matroska CFR join, PNG video, VFR, and SubRip" {
   }
   clean(dir, ["vfr_a.mkv", "vfr_b.mkv", "vfr_out.mkv"])
 
+  // 4a. VFR + 3s SubRip MKV (Streams::All): long subtitle must not push seam to 3000 ms
+  if has_encoder("srt") {
+    let vsd = tmp_dir()
+    let vsa = vsd + "/vfr_sub_a.mkv"
+    let vsb = vsd + "/vfr_sub_b.mkv"
+    let vso = vsd + "/vfr_sub_out.mkv"
+    let vs_sub = [SubtitlesConfig::{ ..subtitles_config([cue(0L, 3000000L, "hello")]), encoder: "srt" }]
+    for k in 0..<2 {
+      let p = if k == 0 { vsa } else { vsb }
+      let w = ok_or_panic(Writer::open(p, WriterConfig::{ ..writer_config(), format: "matroska", video: Some(vv), subtitles: vs_sub }), "open vfr sub")
+      for i in 0..<12 {
+        ok_or_panic(w.write_video_at(cfr_picture(k * 12 + i), vfr_us[i]), "write_video_at")
+      }
+      ok_or_panic(w.finish(), "finish vfr sub")
+      ok_or_panic(w.close(), "close vfr sub")
+    }
+    ok_or_panic(remux(vso, [clip(vsa), clip(vsb)], streams=Streams::All), "remux vfr sub")
+    let vs_info = ok_or_panic(probe(vso), "probe vfr sub")
+    expect(vs_info.streams.length() == 2, "vfr sub 2 streams kept")
+    let vsp = shown_pictures(vso)
+    let vs_cues = ok_or_panic(read_subtitles(Source::File(vso), stream=Some(1)), "read vfr sub")
+    expect(vsp.length() == 24 && vs_cues.length() == 2, "vfr sub counts")
+    for i in 1..<24 {
+      expect(vsp[i].pts_us > vsp[i - 1].pts_us, "vfr sub strictly increasing " + i.to_string())
+    }
+    expect(vsp[12].pts_us > vsp[11].pts_us && vsp[12].pts_us <= 1300000L, "vfr sub seam near 1182ms")
+    clean(vsd, ["vfr_sub_a.mkv", "vfr_sub_b.mkv", "vfr_sub_out.mkv"])
+  }
+
+  // 4b/4c. VFR + 3s audio MKV: dropped audio must not push seam; kept audio must advance to >= 3000 ms
+  let vad = tmp_dir()
+  let vaa = vad + "/vfr_aud_a.mkv"
+  let vab = vad + "/vfr_aud_b.mkv"
+  let vao_only = vad + "/vfr_aud_only.mkv"
+  let vao_all = vad + "/vfr_aud_all.mkv"
+  let va_aud = [AudioConfig::{ ..audio_config(8000, 1), encoder: "pcm_s16le" }]
+  for k in 0..<2 {
+    let p = if k == 0 { vaa } else { vab }
+    let w = ok_or_panic(Writer::open(p, WriterConfig::{ ..writer_config(), format: "matroska", video: Some(vv), audio: va_aud }), "open vfr aud")
+    for i in 0..<12 {
+      ok_or_panic(w.write_video_at(cfr_picture(k * 12 + i), vfr_us[i]), "write_video_at")
+    }
+    for _ in 0..<30 {
+      ok_or_panic(w.write_audio(Bytes::new(1600)), "write_audio")
+    }
+    ok_or_panic(w.finish(), "finish vfr aud")
+    ok_or_panic(w.close(), "close vfr aud")
+  }
+  ok_or_panic(remux(vao_only, [clip(vaa), clip(vab)], streams=Streams::Only([0])), "remux vfr aud only")
+  let vao_only_info = ok_or_panic(probe(vao_only), "probe vfr aud only")
+  expect(vao_only_info.streams.length() == 1, "vfr aud only 1 stream")
+  let vop = shown_pictures(vao_only)
+  expect(vop.length() == 24, "vfr aud only frame count")
+  for i in 1..<24 {
+    expect(vop[i].pts_us > vop[i - 1].pts_us, "vfr aud only strictly increasing " + i.to_string())
+  }
+  expect(vop[12].pts_us > vop[11].pts_us && vop[12].pts_us <= 1300000L, "vfr aud only seam near 1182ms")
+  ok_or_panic(remux(vao_all, [clip(vaa), clip(vab)], streams=Streams::All), "remux vfr aud all")
+  let vao_all_info = ok_or_panic(probe(vao_all), "probe vfr aud all")
+  expect(vao_all_info.streams.length() == 2, "vfr aud all 2 streams")
+  let vap = shown_pictures(vao_all)
+  expect(vap.length() == 24, "vfr aud all frame count")
+  for i in 1..<24 {
+    expect(vap[i].pts_us > vap[i - 1].pts_us, "vfr aud all strictly increasing " + i.to_string())
+  }
+  expect(vap[12].pts_us >= 3000000L, "vfr aud all seam >= 3000ms")
+  clean(vad, ["vfr_aud_a.mkv", "vfr_aud_b.mkv", "vfr_aud_only.mkv", "vfr_aud_all.mkv"])
+
   // 5. FFV1 + SubRip MKV (2 clips x 9 frames + 1 subtitle packet)
   if has_encoder("srt") {
     let sd = tmp_dir()

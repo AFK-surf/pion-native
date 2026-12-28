@@ -1,0 +1,36 @@
+FFmpeg-Version: 8.1.4
+Modified-Files: libavformat/isom.h, libavformat/mov.c
+Modified-Date: 2026-12-28
+License: LGPL-2.1-or-later
+Reason: In a flat movie, allow a track to ask for the preceding AAC
+  packet to warm up the decoder at a video cut. Keep the existing
+  seek for fragments, where adjacent index entries may be far apart.
+
+--- a/libavformat/isom.h
++++ b/libavformat/isom.h
+@@ -284,6 +284,8 @@
+
+     struct IAMFDemuxContext *iamf;
+     int iamf_stream_offset;
++
++    int seek_with_overlap;
+ } MOVStreamContext;
+
+ typedef struct HEIFItemRef {
+--- a/libavformat/mov.c
++++ b/libavformat/mov.c
+@@ -11770,6 +11770,14 @@
+         timestamp = next_ts;
+     }
+
++    /* A flat movie has the whole sample table. With fragments, the
++     * previous entry may belong to a much earlier part of the file. */
++    if (sc->seek_with_overlap && sample > 0 && (flags & AVSEEK_FLAG_BACKWARD)) {
++        const MOVContext *mov = s->priv_data;
++        if (!mov->trex_count && !mov->frag_index.nb_items)
++            sample--;
++    }
++
+     mov_current_sample_set(sc, sample);
+     av_log(s, AV_LOG_TRACE, "stream %d, found sample %d\n", st->index, sc->current_sample);
+     /* adjust time to sample index */

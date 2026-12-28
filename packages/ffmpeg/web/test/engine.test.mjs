@@ -490,6 +490,42 @@ const waveOf = async (path) => {
   return new Float32Array(stdout.buffer.slice(stdout.byteOffset, stdout.byteOffset + stdout.length));
 };
 
+test('the first AAC frame at a video keyframe has the overlap of the preceding frame', async () => {
+  const name = 'key-and-sound.mp4';
+  // Picture 48 starts at the same instant as AAC frame 75.
+  await ffmpeg('-f', 'lavfi', '-i', 'color=s=160x96:r=30:d=2', '-f', 'lavfi', '-i', 'sine=f=1000:r=48000:d=2',
+    '-c:v', 'mpeg4', '-g', '48', '-bf', '0', '-c:a', 'aac', join(dir, name));
+  const check = (wave) => {
+    const power = (at) => wave.slice(at, at + 240).reduce((sum, v) => sum + v * v, 0);
+    const later = power(4800);
+    assert.ok(later > 0 && power(0) > 0.8 * later, `power of the first 5 ms ${power(0)}, later ${later}`);
+  };
+  for (const startUs of [1_600_000, 1_600_001]) {
+    const edit = { parts: [{ startUs, endUs: startUs + 300_000 }] };
+    const result = await exported(name, 'on-key-' + startUs + '.mp4', edit, { copy: 'never' });
+    check(await waveOf(result.path));
+    check((await sidesOf(await played(name, edit)))[0]);
+  }
+});
+
+test('a cut at a fragment boundary does not play the sound of a distant fragment', async () => {
+  const name = 'quiet-fragments.mp4';
+  // The first fragment is loud, the two at the cut are quiet. With a global index the reader
+  // can jump over the middle ones without adding their packets to the sample table.
+  // Offset the encoder delay so every group of 48 pictures starts with a new AAC packet.
+  await ffmpeg('-f', 'lavfi', '-i', 'color=s=160x96:r=30:d=10', '-f', 'lavfi', '-i', 'sine=f=1000:r=48000:d=10',
+    '-af', 'volume=0.01:enable=gte(t\\,4),asetpts=PTS+1024', '-c:v', 'mpeg4', '-g', '48', '-bf', '0', '-c:a', 'aac',
+    '-movflags', '+frag_keyframe+empty_moov+default_base_moof+global_sidx', join(dir, name));
+  const check = (wave) => {
+    assert.ok(wave.length >= 4800);
+    const peak = wave.slice(0, 960).reduce((high, v) => Math.max(high, Math.abs(v)), 0);
+    assert.ok(peak > 0.0002 && peak < 0.01, 'expected the quiet tone at the cut, peak ' + peak);
+  };
+  const edit = { parts: [{ startUs: 6_400_000, endUs: 6_700_000 }] };
+  check(await waveOf((await exported(name, 'after-quiet.mp4', edit, { copy: 'never' })).path));
+  check((await sidesOf(await played(name, edit)))[0]);
+});
+
 test('volumes change where the parts meet, and are not heard to', async () => {
   const parts = [
     { startUs: 0, endUs: S }, { startUs: S, endUs: 2 * S, volume: 0.25 }, { startUs: 2 * S, endUs: 3 * S, volume: 1.5 },

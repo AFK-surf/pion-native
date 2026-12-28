@@ -1674,6 +1674,73 @@ async function firstPackets(name) {
   return packets;
 }
 
+async function fragmentTimes(name, startUs, endUs) {
+  const ff = await engineInNode();
+  const film = new Film(new Uint8Array(await readFile(at(name))));
+  const job = ff.openJob(film, null, {
+    parts: [{ startUs, endUs, fromUs: startUs, untilUs: endUs - 16_667, speed: 1 }],
+    video: true, audio: true, decodeOutside: true, encodeOutside: true,
+    width: 160, height: 96, fpsNum: 30, fpsDen: 1, videoBitRate: 0, audioBitRate: 0,
+    videoFilters: '', audioFilters: '',
+  });
+  const times = [];
+  try {
+    for (let step; (step = job.step()) !== STEP.DONE; ) {
+      if (step === STEP.PACKET) times.push(job.packet().ptsUs);
+      while (job.pullSound()) {
+        // Drain the decoded sound as we collect the video packets.
+      }
+    }
+  } finally {
+    job.close();
+  }
+  return times;
+}
+
+test('an MP4 with one index entry for four fragments starts at the requested key picture', async () => {
+  // ffmpeg -f lavfi -i color=s=160x96:r=30:d=6 -f lavfi -i anullsrc=r=48000:cl=mono:d=6 \
+  //   -af asetpts=PTS+1024 -c:v mpeg4 -g 60 -bf 0 -c:a aac source.mp4
+  // MP4Box -dash 2000 -frag 500 -single-file -profile onDemand -out local.mpd source.mp4
+  const name = 'four-fragments.mp4';
+  await writeFile(at(name), gunzipSync(Buffer.from([
+    'H4sIAAAAAAAC/+1aTWzcRBR+9u4m/GTpRmxCBDmY0AqElLBBEAQqKKioBCmgtNls0zSN1sl4u6Z2vPI424CQQBwgHBAcekCIAwcORXBAoC5/lbhE',
+    'HDjljkQvRSCERJAAVahqeDOxs+7G68m23Ra142Q888aTb57nfe89PcUAoJW8lyomdUYAQGE9oTb+mMtEp2Wce6LkGsZz1HneIKau7TctQ5twHbK0',
+    'YBDthOmVtWcnnt6nPTwylHts0DWqrmEZOjXwD5MXbcep4sCyq2WCPfwynRhnDSDxK5NB4b/16xJhuzwKsVcC27RdNZaxz9jG5p4Ad72BN81z+XyA',
+    'ik0N7xF+rm7OJrcEvO/yXP04Dma94xw3EbxPhNatvc+H2Ir84Sc2njDTxSaB7sEee/l4apV3g2ViucHzqkmMMGYBZWdMXySWwdYoBdtcLOEgW7U5',
+    'aFiF3WTzWT9xjVJIxa4l19J88/RSb97C8Q/UoyS05hu78ki1yWuylyrCGPZjTVc0Xn0bG3jPG5RQbsv9jEFPad1cSONJDbyXegiBPmNKnX7rTt+M',
+    'Gqy+vQJ/p5Jd2X0ofj6uVxdGhoeGHx8azg13KMx6mYpOK3WzQ4Z6Hg3tjDJdCMlZlF9u0A7XLDghO34dQwc1ighKy/RWpprT4dvXmtGBOkuLYZRJ',
+    'lEmIDuDTIUPtOujOqACrPhXmGqjwAlJB3/ZKCmRYt6kqPLhl2H5m2OxoD1+TXgHoSKdS3SuFn8E315WbB+6mxyqEqeI6lhV4NCfYi0vEY7rO24YX',
+    '6Hxv+ADx0F29UrHC8I+aFvXYSX/sOWybPUTnf8xfloW/wYjw9wCLmyC+nqEmCUWmvQ0RLT0JsAzvcrHrt/o4/V19rIxjpOVWtUvlsGVeQZryeY/N',
+    'q1vzKBMvtE/ecxlt1BSOd+GSvM/hNWwDl9m+ithbjdi7n84fY+4Z2Irp1+f3nq+XP8cjMiNOsn0tscdG6+L2X0CmE7tapnjg9Se//LN29vsfX73H',
+    'vmA3DNEMJ3cX39n+IBj+AXBKtOCMaMGaaME50QKlNrF+3wbT9v6LqBG7nWG3NXY7x25K7UBRuEKIcVCIcVCIMSnEmBRi5IUYeSHGlBBjSohREGIU',
+    'hBiHYjF+UuGSrAdqbvQOpU/rbFdDRzkZEXCYc+d8p8/6Tp/xHXmAz3Fn5jIGGfgA23jEetV3xrjAEMbCOfV9bCXfcWuHhAc6LTTKtBDjsBDjsBBj',
+    'RogxI8Q4IsQ4IsSYFWLMCjGOCjGOCjHmhBhzsRjtZH0M8xP/F+aXc90bZ2PPTyaBGzMJXCfmJ68B83simN/jM39GxnwZ89vC9vUItqd2VlItR5RU',
+    'cP4qlFSzMZ5T31/xoLUckvgIW7Ze9rwpyx6Z8WTGi854HbLKkRnvpqxyOmWVI2P+TRnzb7kGzO+NYH6vz/w5GfNlzG8b46MqnVt3VumsX99KR/39',
+    'yiqdbvkPHpn1ZNZrkvVuk5WOzHo3fKUTlf1ub5H557GdavK5QwufN6j/tOmzhtAnE+oJWUXJfHL1PSn2IwSk3l8RbtbVoptdwPbpZSYY39WUwNX+',
+    'betHRHxLmcBkAmt3AvsPL4xYuMAtAAA=',
+  ].join(''), 'base64')));
+  // At a seek the demuxer may only know the first fragment of each segment.
+  // An earlier entry for sound may be seconds away from the requested cut.
+  for (const start of [2_000_000, 4_000_000]) {
+    const times = await fragmentTimes(name, start, start + 400_000);
+    assert.equal(times[0], start);
+    assert.equal(times.length, 12);
+  }
+});
+
+test('seeking into a fragment without a key picture reads the intervening fragments', async () => {
+  // A key picture every two seconds, but a fragment every half-second. Going
+  // to the end of the first group needs the pictures in all four fragments.
+  // Offset the AAC encoder delay to leave the video timing intact.
+  const name = 'between-keys.mp4';
+  await ffmpeg('-f', 'lavfi', '-i', 'color=s=160x96:r=30:d=4', '-f', 'lavfi', '-i', 'sine=f=1000:r=48000:d=4',
+    '-af', 'asetpts=PTS+1024', '-c:v', 'mpeg4', '-g', '60', '-bf', '0', '-c:a', 'aac', '-frag_duration', '500000',
+    '-movflags', '+empty_moov+default_base_moof+global_sidx', at(name));
+  const times = await fragmentTimes(name, 1_980_000, 2_280_000);
+  assert.ok(times[0] < 40_000 && times.at(-1) >= 2_200_000);
+  for (let i = 1; i < times.length; i++) assert.ok(times[i] - times[i - 1] <= 33_334, 'missing pictures before ' + times[i]);
+});
+
 test('an MP4 cut has sound before the first picture when a later edit decodes from an earlier time', async () => {
   // The video starts at 600 ms. The second edit starts at 760 ms, but decodes from 360 ms.
   // Seeking between 360 and 600 ms by that earlier timestamp can skip all the sound to 600 ms.

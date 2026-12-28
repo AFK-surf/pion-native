@@ -7590,7 +7590,19 @@ static int enter_part(job_t *j) {
     // go_to looks for a keyframe of the stream that reader_start selected.
     int own = r->video.index;
     r->video.index = j->video_index;
+    // MOV finds the sound at the key picture. The first AAC frame there may itself be heard.
+    MOVStreamContext *sound = NULL;
+    if (j->video_index >= 0 && j->sounds && j->copy.audio == NULL && r->audio[0].index >= 0 && is_container(r, "mov")) {
+        AVStream *st = r->fmt->streams[r->audio[0].index];
+        sound = st->codecpar->codec_id == AV_CODEC_ID_AAC ? st->priv_data : NULL;
+    }
+    if (sound != NULL) {
+        sound->seek_with_overlap = 1;
+    }
     int rc = go_to(r, to_us + r->start_us, j->start_us + r->start_us);
+    if (sound != NULL) {
+        sound->seek_with_overlap = 0;
+    }
     r->video.index = own;
     return rc;
 }

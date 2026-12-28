@@ -18,7 +18,7 @@ import { COPY, CUT, FfmpegError, Reader, STEP } from '../src/ffmpeg.js';
 import { StallWatch } from '../src/stall.js';
 import { bicubicDownscaleStrip, copyPictures, Pump, push, transcode } from '../src/transcode.js';
 import { atCut, BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, coversAt, cubicOf, editedSize, entersOf, fadedTo, flipped, frameStartUs, framesUntil, gifSize, isSeen, jobParts, jobViews, joinOf, LOOKS, overAt, overBox, overlayBox, overlayLayout, oversOf, paintFor, picturesAsNeeded, picturesStay, placeBehind, placeOf, shapeFilters, shownAt, soundFilters, surfaceReadSize, turned, uprightSize, videoFilters, viewsOf, withPicture, withPictures } from '../src/edit.js';
-import { Engine, EngineError } from '../src/engine.js';
+import { Engine, EngineError, isConstrainedMemory } from '../src/engine.js';
 import { openOutput } from '../src/files.js';
 import { Duck, DUCK_WARMUP_SPANS_US, heard, Mix, mixFor } from '../src/mix.js';
 import { boxAround, easePopEnter, isMoving, motionAt, motionDurs, poseAt, restOf } from '../src/motion.js';
@@ -7000,4 +7000,88 @@ test('readEncoderMemory and seedEncoderMemory preserve broken/preferred encoder 
     globalThis.VideoEncoder = orig;
     resetBrokenEncoders();
   }
+});
+
+test('isConstrainedMemory ignores desktop viewports and scaled CSS screens while keeping mobile, low-RAM and coarse-pointer detection', () => {
+  const desktop = (overrides = {}) => ({
+    navigator: {
+      deviceMemory: 16,
+      maxTouchPoints: 0,
+      userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36',
+      userAgentData: { mobile: false },
+    },
+    matchMedia: (q) => ({ matches: q === '(pointer: fine)' || q === '(hover: hover)' }),
+    innerWidth: 1280,
+    innerHeight: 800,
+    screen: { width: 800, height: 600 },
+    ...overrides,
+  });
+
+  // Short or narrow desktop viewports (including the 500/501 boundary) must not trigger compact mode.
+  for (const [innerWidth, innerHeight] of [[1280, 500], [1280, 501], [500, 800], [501, 800], [480, 480], [412, 915]]) {
+    assert.equal(isConstrainedMemory(desktop({ innerWidth, innerHeight })), false, `desktop viewport ${innerWidth}x${innerHeight}`);
+    assert.equal(isConstrainedMemory(desktop({
+      innerWidth,
+      innerHeight,
+      navigator: { maxTouchPoints: 0, userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15' },
+      screen: { width: 1440, height: 900 },
+    })), false, `Safari/Firefox desktop without deviceMemory ${innerWidth}x${innerHeight}`);
+  }
+
+  // High-DPI scaled desktop screens (CSS screen short side <= 500, e.g. 1366x768 @ 175% = 780x438, 1920x1080 @ 225% = 853x480)
+  // must stay desktop when RAM, UA/Client Hint, and primary pointer are desktop.
+  for (const screen of [
+    { width: 780, height: 438 },
+    { width: 853, height: 480 },
+    { width: 500, height: 915 },
+    { width: 915, height: 500 },
+    { width: 412, height: 915 },
+    { width: 0, height: 0 },
+    null,
+  ]) {
+    assert.equal(isConstrainedMemory(desktop({ screen })), false, `scaled desktop screen ${JSON.stringify(screen)}`);
+    assert.equal(isConstrainedMemory(desktop({
+      navigator: { maxTouchPoints: 0, userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15' },
+      screen,
+    })), false, `scaled Safari/Firefox desktop without deviceMemory ${JSON.stringify(screen)}`);
+    assert.equal(isConstrainedMemory(desktop({
+      matchMedia: (q) => ({ matches: q === '(pointer: none)' }),
+      screen,
+    })), false, `headless Linux (pointer: none) desktop ${JSON.stringify(screen)}`);
+  }
+
+  // Low-RAM devices (<= 4 GB) stay compact; > 4 GB stays desktop.
+  assert.equal(isConstrainedMemory(desktop({ navigator: { deviceMemory: 4, maxTouchPoints: 0, userAgent: 'Mozilla/5.0' } })), true);
+  assert.equal(isConstrainedMemory(desktop({ navigator: { deviceMemory: 2, maxTouchPoints: 0, userAgent: 'Mozilla/5.0' } })), true);
+  assert.equal(isConstrainedMemory(desktop({ navigator: { deviceMemory: 8, maxTouchPoints: 0, userAgent: 'Mozilla/5.0' } })), false);
+
+  // Mobile Client Hint and mobile/tablet UAs stay compact even on large screens and high RAM.
+  assert.equal(isConstrainedMemory(desktop({
+    navigator: { deviceMemory: 8, maxTouchPoints: 5, userAgent: 'Mozilla/5.0', userAgentData: { mobile: true } },
+    screen: { width: 1024, height: 1366 },
+  })), true);
+  for (const ua of ['Android 15', 'iPhone OS 19', 'iPad', 'iPod', 'Mobile Safari']) {
+    assert.equal(isConstrainedMemory(desktop({
+      navigator: { deviceMemory: 8, maxTouchPoints: 5, userAgent: `Mozilla/5.0 (${ua})` },
+      screen: { width: 1024, height: 1366 },
+    })), true, `UA ${ua}`);
+  }
+
+  // iPadOS Safari defaults to a desktop Macintosh UA with multi-touch (> 1) and stays compact even with a fine pointer attached.
+  assert.equal(isConstrainedMemory(desktop({
+    navigator: { maxTouchPoints: 5, userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15' },
+    screen: { width: 1024, height: 1366 },
+  })), true);
+  // A Windows/Linux touchscreen laptop with a fine primary pointer (mouse/trackpad) and high RAM stays desktop.
+  assert.equal(isConstrainedMemory(desktop({
+    navigator: { deviceMemory: 16, maxTouchPoints: 10, userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/159.0.0.0 Safari/537.36', userAgentData: { mobile: false } },
+    screen: { width: 853, height: 480 },
+  })), false);
+
+  // Coarse primary pointer (phones, tablets, CDP touch emulation) stays compact.
+  assert.equal(isConstrainedMemory(desktop({
+    navigator: { maxTouchPoints: 1, userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/159.0.0.0 Safari/537.36' },
+    matchMedia: (q) => ({ matches: q === '(pointer: coarse)' }),
+    screen: { width: 1024, height: 1366 },
+  })), true);
 });

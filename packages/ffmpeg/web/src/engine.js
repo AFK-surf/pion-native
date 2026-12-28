@@ -159,22 +159,21 @@ class Remote {
 }
 
 /**
- * Whether this browser environment has constrained tab+GPU memory (phones/tablets, low-RAM devices, or compact
- * phone-sized viewports) and should keep only active workers resident instead of pre-warming all three workers.
+ * Whether this browser environment has constrained tab+GPU memory (phones/tablets, low-RAM devices, or
+ * coarse-pointer touch devices) and should keep only active workers resident instead of pre-warming all three workers.
+ * Ignores viewport and CSS `screen` dimensions so resized or high-DPI-scaled desktop browsers keep warm workers.
  */
-export function isConstrainedMemory() {
-  if (typeof navigator !== 'undefined') {
-    if (typeof navigator.deviceMemory === 'number' && navigator.deviceMemory <= 4) return true;
-    if (/Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent ?? '')) return true;
+export function isConstrainedMemory(env = globalThis) {
+  const nav = env?.navigator;
+  if (nav !== undefined && nav !== null) {
+    if (typeof nav.deviceMemory === 'number' && nav.deviceMemory <= 4) return true;
+    if (nav.userAgentData?.mobile === true) return true;
+    const ua = nav.userAgent ?? '';
+    if (/Mobi|Android|iPhone|iPad|iPod/i.test(ua)) return true;
+    // iPadOS Safari defaults to a desktop Macintosh UA; real Macs do not expose multi-touch.
+    if (/Macintosh/i.test(ua) && typeof nav.maxTouchPoints === 'number' && nav.maxTouchPoints > 1) return true;
   }
-  if (typeof globalThis.matchMedia === 'function' && globalThis.matchMedia('(pointer: coarse)').matches) return true;
-  if (typeof globalThis.innerWidth === 'number' && globalThis.innerWidth > 0
-    && typeof globalThis.innerHeight === 'number' && globalThis.innerHeight > 0
-    && Math.min(globalThis.innerWidth, globalThis.innerHeight) <= 500) return true;
-  if (typeof globalThis.screen === 'object' && globalThis.screen !== null
-    && typeof globalThis.screen.width === 'number' && globalThis.screen.width > 0
-    && typeof globalThis.screen.height === 'number' && globalThis.screen.height > 0
-    && Math.min(globalThis.screen.width, globalThis.screen.height) <= 500) return true;
+  if (typeof env?.matchMedia === 'function' && env.matchMedia('(pointer: coarse)').matches) return true;
   return false;
 }
 

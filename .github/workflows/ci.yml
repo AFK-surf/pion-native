@@ -609,6 +609,7 @@ jobs:
 
       # Only a build that is ready made: compiling pionc here would take longer than the job may.
       - name: Fetch pionc
+        id: pion
         uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
         with:
           mode: fetch
@@ -616,6 +617,19 @@ jobs:
           self-test: version
           toolchain-sha256: |
             windows-x86_64 8a9f219b732030903907f046814febd21591d86efff14feaad3faa55a2708c96
+
+      # Its git half matters most here: fetched over the network, the locked packages took from 25 to 100 s of the job's 180.
+      - name: Restore Pion CAS
+        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
+        with:
+          mode: restore
+          pionc: ${{ steps.pion.outputs.pionc }}
+          slot: windows
+          prefix: pion-native
+          refresh-hours: '4'
+          locks: pion.lock
+          cas-dir: ${{ runner.temp }}/pion-cas
+          git-dir: ${{ runner.temp }}/pion-git
 
       # gpu (Direct3D 11 on WARP, and built with MSVC), sqlite, opus and aio (MinGW, MSVC), keyring, udp, tcp, netwatch, fs_ops
       # and audio_out, side by side; a log for each, with its time.
@@ -682,6 +696,18 @@ jobs:
             printf '%s\n' "$DIRTY"
             exit 1
           fi
+
+      # Only default-branch runs write the CAS cache; PRs restore main's warm cache read-only.
+      - name: Save Pion CAS
+        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
+        with:
+          mode: save
+          pionc: ${{ steps.pion.outputs.pionc }}
+          default-branch: main
+          job-timeout-s: '180'
+          save-reserve-s: '25'
+          drop-bin: 'true'
+          working-set: 'true'
 
       - name: Check 60s duration target
         if: always()

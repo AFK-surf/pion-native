@@ -47,11 +47,17 @@ python3 compare.py zio main all --others go,tokio --machines 24 --github   # eve
 ```
 
 A version is a commit, a directory (another `packages/aio`), `zio` or `zio-main`, both with io_uring as they choose by
-themselves. `--others` puts further ones beside the two: `go`, `tokio`, or commits of ours. `--github` needs `gh`, signed in
-with the right to push here: it pushes a branch `tmp/zio-suite-...`, waits, fetches the results and deletes the branch. If
-you stop it (Ctrl-C, or a SIGTERM), it cancels the run and deletes the branch as well. No job there takes longer than 3
-minutes, and 12 of them run at a time (`--at-once`), since others need these machines too. Without `--github` everything
-runs on this machine, which is good for a first look if nothing else runs there. `--help` names the cells and the rest.
+themselves. `--others` puts further ones beside the two, such as `go`, `tokio` or commits of ours. Try just the affected
+cells locally first (omit `--github`). Use `--show DIR` to read a table again. Save `all` on GitHub for the final comparison.
+
+With `--github`, sign in to `gh` with the right to push here. The same sources, toolchains and commands share a run for
+24 hours, even across checkouts. Only the caller that pushes `tmp/zio-suite-...` deletes the branch and cancels the run
+on Ctrl-C or SIGTERM. Each group runs on separate machines, odd numbers on `ubuntu-22.04` and even ones on
+`ubuntu-latest` to cover both generations of system libraries. Each job has 3 minutes and up to 12 run at once (`--at-once`).
+
+To fill gaps after a partial run, repeat the command with `--dir DIR` pointing to its results. To add machines,
+raise `--machines` with that same directory. Only successful jobs count. For an independent set, use `--fresh` with a new
+directory. `--help` lists the cells and options.
 
 It prints a line for each cell, number of cores and kind of processor:
 

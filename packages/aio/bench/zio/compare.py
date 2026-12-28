@@ -11,6 +11,10 @@ the Pion toolchain for that one, a directory or a commit of Pion. The cells are 
     spawn  sleep  "1 pair"  "100 pairs"  fan_in  fan_out  fan_in-cpu  fan_out-cpu    tasks
     lat  many  pipe  send1  send8  recv1  recv8  c128  c512                          TCP, and HTTP (c128, c512), which needs wrk
 
+Try the cells that changed here first. With --github, identical requests share a run for 24 hours, even from different
+checkouts. Repeat the command after a partial run to fill just the gaps. Odd machines use ubuntu-22.04 and even ones
+ubuntu-latest, so that the programs run with both old and new system libraries.
+
 Where its functions happen to lie makes the same code up to a third slower, and every change moves them. So each side is
 linked --layouts times, with its functions shuffled each time. All these programs run by turns, and a side is as fast as the
 middle one of its layouts. What the same run gives for no change at all stands beside it: every other layout of a side against
@@ -49,48 +53,70 @@ def commit(name):
         name = "FETCH_HEAD"
     return git("rev-parse", name + "^{commit}")
 
-def tree_of(side):
+def tree_of(side, results):
     """That packages/aio, or whatever else the directory is, as Git keeps it."""
     if not os.path.isdir(side):
         return git("rev-parse", commit(side) + ":packages/aio")
     with tempfile.TemporaryDirectory() as t:
         env = dict(os.environ, GIT_INDEX_FILE=f"{t}/index", GIT_DIR=git("rev-parse", "--absolute-git-dir"), GIT_WORK_TREE=os.path.abspath(side))
-        git("add", "-A", ".", cwd=side, env=env)
+        # Keep a --dir inside the checkout out of the next snapshot.
+        src, dest = os.path.realpath(side), os.path.realpath(results)
+        if src == dest:
+            sys.exit("--dir must be separate from the sources")
+        omit = [":(exclude,literal)" + os.path.relpath(dest, src)] if os.path.commonpath([src, dest]) == src else []
+        git("add", "-A", "--", ".", *omit, cwd=side, env=env)
         return git("write-tree", cwd=side, env=env)
 
 def versions(args):
     """Those of ours among the others, by the names that their rows have."""
     return [o for o in args.others if o not in OTHERS]
 
-def all_of_it(a, b, args, workflow=None):
+def all_of_it(a, b, args, results):
     """a/, b/, other versions and zio/, which is this directory: what is built is the same here and on GitHub."""
     with tempfile.TemporaryDirectory() as t:
         env = dict(os.environ, GIT_INDEX_FILE=f"{t}/index")
         for name, side in (("a", a), ("b", b), *((v, v) for v in versions(args)), ("zio", HERE)):
             if side not in ZIO:
-                git("read-tree", f"--prefix={name}/", tree_of(side.split("@")[0]), env=env)
-        if workflow:
-            blob = git("hash-object", "-w", "--stdin", input=workflow)
-            git("update-index", "--add", "--cacheinfo", f"100644,{blob},.github/workflows/compare.yml", env=env)
+                git("read-tree", f"--prefix={name}/", tree_of(side.split("@")[0], results), env=env)
         return git("write-tree", env=env)
 
-def plan(a, b, cells, args):
-    """The commands: {name: one that builds}, {cells: one that runs them}."""
-    programs = list(dict.fromkeys(TASKS.get(c, "tcp_server") for c in cells))
+def with_workflow(source, workflow):
+    with tempfile.TemporaryDirectory() as t:
+        env = dict(os.environ, GIT_INDEX_FILE=f"{t}/index")
+        git("read-tree", source, env=env)
+        blob = git("hash-object", "-w", "--stdin", input=workflow)
+        git("update-index", "--add", "--cacheinfo", f"100644,{blob},.github/workflows/compare.yml", env=env)
+        return git("write-tree", env=env)
+
+def plan(a, b, cells, args, done=()):
+    """The builds still needed and one command per independent (group, machine)."""
+    rows = rf"^({'|'.join(['a', 'b', *ZIO, *versions(args)])})\.\d+-(?!epoll)" + "".join(rf"|^{o}(-|$)" for o in args.others if o in OTHERS)
+    runs, programs = {}, []
+    machines = range(1, (args.machines if args.github else 1) + 1)
+    for group in TOGETHER:
+        now = [c for c in group if c in cells]
+        if not now:
+            continue
+        name = "-".join(now).replace(" ", "")
+        line = shlex.join(["python3", "zio/suite.py", "tree", name + ".log", "--cells", ",".join(now), "--rows", rows, "--rounds", "9999",
+                           "--minutes", f"{args.minutes:g}", *(["--every", str(args.layouts)] if now[0] in NET else [])])
+        left = [(name, n) for n in machines if (name, n) not in done]
+        if left:
+            runs.update(dict.fromkeys(left, line))
+            program = TASKS.get(now[0], "tcp_server")
+            if program not in programs:
+                programs.append(program)
+    if not runs:
+        return {}, {}
     builds = {"rest": f'ONLY="{" ".join(programs)}" bash zio/build.sh tree {"base" if set(args.others) & set(OTHERS) else "runner"}'}
+    # Share a compiler download and checkout within a side. Leave room in the three minutes for extra links.
+    batch = 2 if args.github and args.layouts <= 16 else 1
     for i, (name, side) in enumerate((("a", a), ("b", b), *((v, v) for v in versions(args)))):
         part = side if side in ZIO else f"{name}={name}" + "".join("@" + x for x in side.split("@")[1:])
         layouts = " ".join(str(i * args.layouts + n if n else 0) for n in range(args.layouts + 1))   # 0 is the one that nobody shuffles
-        for p in programs:   # each by itself, since zio takes half a minute for one
-            builds[f"{name}-{p}"] = f'ONLY={p} LAYOUTS="{layouts}" bash zio/build.sh tree {part}'
-    rows = rf"^({'|'.join(['a', 'b', *ZIO, *versions(args)])})\.\d+-(?!epoll)" + "".join(rf"|^{o}(-|$)" for o in args.others if o in OTHERS)
-    runs = {}
-    for group in TOGETHER:
-        now = [c for c in group if c in cells]
-        if now:
-            name = "-".join(now).replace(" ", "")
-            runs[name] = shlex.join(["python3", "zio/suite.py", "tree", name + ".log", "--cells", ",".join(now), "--rows", rows, "--rounds", "9999",
-                                     "--minutes", f"{args.minutes:g}", *(["--every", str(args.layouts)] if now[0] in NET else [])])
+        for j in range(0, len(programs), batch):
+            group = programs[j:j + batch]
+            builds[f"{name}-{'-'.join(group)}"] = f'ONLY="{" ".join(group)}" LAYOUTS="{layouts}" bash zio/build.sh tree {part}'
     return builds, runs
 
 def differ(tree):
@@ -122,7 +148,7 @@ def differ(tree):
         if far < 4096 or near > len(names) / 4:   # the second one tells when only a part of them was shuffled
             sys.exit("the linker did not shuffle them")
 
-def workflow(builds, runs, machines, at_once):
+def workflow(builds, runs, at_once):
     def use(what, **kw):
         return {"uses": f"actions/{what}@{ACTIONS[what]}", "with": {k.replace("_", "-"): v for k, v in kw.items()}}
     def job(name, *steps, **kw):
@@ -136,8 +162,8 @@ def workflow(builds, runs, machines, at_once):
                                  use("upload-artifact", name=f"part-{n}", path="part.tar", retention_days=3),
                                  **{"runs-on": "ubuntu-latest" if "=" in line.split()[-1] else "ubuntu-22.04"})
     wrk = "command -v wrk || { sudo apt-get update -qq; sudo apt-get install -y -qq wrk; } > /dev/null\n"   # which now and then takes two minutes
-    each = [dict(cells=c, run=(wrk if c[0] == "c" else "") + line, n=i + 1, os=("ubuntu-22.04", "ubuntu-latest")[i % 2])
-            for c, line in runs.items() for i in range(machines)]
+    each = [dict(cells=c, run=(wrk if c[0] == "c" else "") + line, n=n, os="ubuntu-22.04" if n % 2 else "ubuntu-latest")
+            for (c, n), line in runs.items()]
     if len(each) > 256:
         sys.exit(f"GitHub runs 256 jobs at most, not {len(each)}: take fewer cells or --machines, and give another command the same --dir")
     jobs["run"] = job("${{ matrix.cells }} ${{ matrix.n }}", use("download-artifact", path="parts", pattern="part-*"),
@@ -148,40 +174,130 @@ def workflow(builds, runs, machines, at_once):
     return json.dumps({"name": "compare", "on": {"push": {"branches": ["tmp/zio-suite-*"]}}, "permissions": {"contents": "read"},
                        "defaults": {"run": {"shell": "bash"}}, "jobs": jobs}, indent=1)
 
-def on_github(tree, where):
-    branch, who = "tmp/zio-suite-" + secrets.token_hex(4), {"NAME": "compare.py", "EMAIL": "compare@example.com"}
+def gh(*argv):
+    for again in (20, 40, 80, 0):   # one call that got no answer must not end a run of half an hour
+        try:
+            return out("gh", *argv, cwd=top())
+        except subprocess.CalledProcessError:
+            if not again:
+                raise
+            time.sleep(again)
+
+def recent(branch, tree, head=None):
+    """GitHub keeps the run even after the branch is gone. Check what it actually built."""
+    since = time.strftime(">=%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 86400))
+    found = json.loads(gh("run", "list", "--branch", branch, "--event", "push", "--created", since, "--limit", "1",
+                          "--json", "databaseId,url,headSha,status,workflowName", *(["--commit", head] if head else [])))
+    if found:
+        run = found[0]
+        commit = "repos/{owner}/{repo}/git/commits/" + run["headSha"]
+        if run["workflowName"] != "compare" or gh("api", commit, "--jq", ".tree.sha").strip() != tree:
+            sys.exit(f"{run['url']} ran something else")
+        return run
+
+def logs(where):
+    path = glob.escape(where)
+    return glob.glob(f"{path}/*.log") + glob.glob(f"{path}/*/*/*.log")
+
+def check_log(path):
+    with open(path) as f:
+        rows = map(json.loads, f)
+        if "machine" not in next(rows, {}) or "cases" not in next(rows, {}) or not sum("engine" in row for row in rows):
+            sys.exit(f"no measurements in {path}")
+
+def collect(run, where, runs):
+    """A failed job uploads whatever it wrote, too. Keep those logs out of --show."""
+    number = str(run["databaseId"])
+    print(run["url"], flush=True)
+    while run["status"] != "completed":
+        time.sleep(30)
+        run = json.loads(gh("run", "view", number, "--json", "status"))
+    jobs = json.loads(gh("run", "view", number, "--json", "jobs"))["jobs"]
+    if not jobs:
+        sys.exit(f"no job records for {number}, use --fresh with a new directory to start over")
+    if bad := [j["name"] for j in jobs if j["conclusion"] != "success"]:
+        print("did not end well:", ", ".join(bad), file=sys.stderr)
+    good = {j["name"] for j in jobs if j["conclusion"] == "success"}
+    kept = {(c, n) for c, n in runs if f"{c} {n}" in good}
+    if not kept:
+        if not bad:
+            sys.exit(f"no matching jobs for {number}")
+        return kept
+    # Publish the whole download at once. An interrupted transfer must not add a machine.
+    with tempfile.TemporaryDirectory(dir=where) as t:
+        src = f"{t}/{number}"
+        gh("run", "download", number, "-p", "log-*", "-D", src)
+        expected = {f"{src}/log-{c}-{n}/{c}.log" for c, n in kept}
+        for path in glob.glob(f"{glob.escape(src)}/*/*.log"):
+            if path not in expected:
+                os.rename(path, path + ".partial")
+        for path in expected:
+            check_log(path)
+        os.rename(src, f"{where}/{number}")
+    return kept
+
+def on_github(tree, where, runs, fresh):
+    """Return the successful (group, machine) pairs and whether this was an already finished run."""
+    # The tree covers both versions, the toolchain pins in build.sh and every command in the workflow.
+    branch = "tmp/zio-suite-" + (secrets.token_hex(12) if fresh else tree)
+    if not fresh and (run := recent(branch, tree)):
+        print("reusing", end=" ")
+        finished = run["status"] == "completed"
+        kept = collect(run, where, runs)
+        if kept or not finished:
+            return kept, finished
+    who = {"NAME": "compare.py", "EMAIL": "compare@example.com"}
     env = dict(os.environ, **{f"GIT_{x}_{y}": v for x in ("AUTHOR", "COMMITTER") for y, v in who.items()})
-    def gh(*argv):
-        for again in (20, 40, 80, 0):   # one call that got no answer must not end a run of half an hour
-            try:
-                return out("gh", "run", *argv, cwd=top())
-            except subprocess.CalledProcessError:
-                if not again:
-                    raise
-                time.sleep(again)
-    besides = "true"
+    ref = "refs/heads/" + branch
+    mine = git("commit-tree", tree, "-m", "compare", "-m", secrets.token_hex(8), env=env)
+    head, besides = None, "true"
     try:
-        git("push", "-q", "origin", git("commit-tree", tree, "-m", "compare", env=env) + ":refs/heads/" + branch)
+        try:
+            git("push", "-q", "origin", mine + ":" + ref, stderr=subprocess.PIPE)
+            head = mine
+        except subprocess.CalledProcessError as e:
+            # Two callers saw no run yet. Only the one that created the branch may cancel or delete it.
+            other = git("ls-remote", "--heads", "origin", ref)
+            if not other:
+                sys.exit(e.stderr or str(e))
+            head = other.split()[0]
+            print("following", branch)
         for left in range(30, -1, -1):
-            if found := json.loads(gh("list", "--branch", branch, "--json", "databaseId,url")):
-                break
+            if run := recent(branch, tree, head):
+                return collect(run, where, runs), False
             if not left:
                 sys.exit("GitHub has started nothing for 5 minutes")
             time.sleep(10)
-        number = str(found[0]["databaseId"])
-        print(found[0]["url"], flush=True)
-        while json.loads(gh("view", number, "--json", "status"))["status"] != "completed":
-            time.sleep(30)
-        bad = [j["name"] for j in json.loads(gh("view", number, "--json", "jobs"))["jobs"] if j["conclusion"] != "success"]
-        if bad:
-            print("did not end well:", ", ".join(bad))
-        gh("download", number, "-p", "log-*", "-D", f"{where}/{number}")
     except KeyboardInterrupt:
-        besides = f"gh run list --branch {branch} --json databaseId -q '.[].databaseId' | xargs -n 1 gh run cancel"
+        if head is None:   # interrupted during the push
+            head = git("ls-remote", "--heads", "origin", ref).partition("\t")[0]
+        besides = f"gh run list --branch {branch} --commit {mine} --json databaseId -q '.[].databaseId' | xargs -n 1 gh run cancel"
         raise
     finally:
-        with subprocess.Popen(besides, shell=True, cwd=top()):   # at the same time: a job that is stopped may have 5 seconds for both
-            git("push", "-q", "origin", ":refs/heads/" + branch)
+        if head == mine:
+            with subprocess.Popen(besides, shell=True, cwd=top()):   # a job that is stopped may have 5 seconds for both
+                git("push", "-q", f"--force-with-lease={ref}:{head}", "origin", ":" + ref)
+
+def github(a, b, cells, args, source, where):
+    done = set()
+    for path in glob.glob(f"{glob.escape(where)}/*/log-*/*.log"):
+        group, n = os.path.basename(os.path.dirname(path))[4:].rsplit("-", 1)
+        check_log(path)
+        done.add((group, int(n)))
+    if done:
+        print("reusing", len(done), "measurements here")
+    while True:
+        builds, runs = plan(a, b, cells, args, done)
+        if not runs:
+            return True
+        tree = with_workflow(source, workflow(builds, runs, args.at_once))
+        kept, previous = on_github(tree, where, runs, args.fresh)
+        done.update(kept)
+        # Walk previous partial runs, but never launch more than one workflow for one command.
+        if not previous and (missing := runs.keys() - kept):
+            print("missing:", ", ".join(f"{c} {n}" for c, n in sorted(missing)), file=sys.stderr)
+            print(f"repeat with --dir {shlex.quote(where)} to fill the gaps", file=sys.stderr)
+            return False
 
 # --- what came out
 def faster(pairs, rate):
@@ -211,7 +327,7 @@ def show(where):
     about = json.load(open(f"{where}/about.json"))
     results = collections.defaultdict(lambda: collections.defaultdict(lambda: collections.defaultdict(lambda: collections.defaultdict(list))))
     cpu, linux, bad = {}, {}, collections.Counter()   # results[cell, "" or "-start", cores][machine][side][layout]
-    for path in sorted(glob.glob(f"{where}/*.log") + glob.glob(f"{where}/*/*/*.log")):
+    for path in sorted(logs(where)):
         name = {}
         for d in map(json.loads, open(path)):
             if "machine" in d:
@@ -300,13 +416,14 @@ def show(where):
 def main():
     ap = argparse.ArgumentParser(formatter_class=argparse.RawDescriptionHelpFormatter, description=__doc__)
     ap.add_argument("what", nargs="*", metavar="A B CELLS")
-    ap.add_argument("--github", action="store_true", help="push a branch tmp/zio-suite-.. to origin, wait for it, and delete it")
+    ap.add_argument("--github", action="store_true", help="use the same run for 24 hours, pushing tmp/zio-suite-.. to origin if needed")
+    ap.add_argument("--fresh", action="store_true", help="use new machines for any results missing from this directory")
     ap.add_argument("--machines", type=int, default=8, help="of GitHub, for each of: " + " | ".join(map(", ".join, TOGETHER)))
     ap.add_argument("--at-once", type=int, default=12, metavar="N", help="so many of GitHub's machines at a time, since others need them too")
     ap.add_argument("--minutes", type=float, default=2, help="on each machine")
     ap.add_argument("--layouts", type=int, default=16)
     ap.add_argument("--others", default="", help="further ones on the same machines: go, tokio, and commits of ours")
-    ap.add_argument("--dir", default="", help="for all that is made (default: compare/DATE-TIME beside this file)")
+    ap.add_argument("--dir", default="", help="keep results here and count them towards --machines (default: a new directory under compare/)")
     ap.add_argument("--show", metavar="DIR")
     ap.add_argument("--differ", metavar="TREE", help=argparse.SUPPRESS)
     args = ap.parse_args()
@@ -315,6 +432,10 @@ def main():
         return show(args.show) if args.show else differ(args.differ)
     if len(args.what) != 3 or args.layouts < 2:
         ap.error("A, B and the cells" if len(args.what) != 3 else "with a single layout there is nothing to tell")
+    if args.fresh and not args.github:
+        ap.error("--fresh needs --github")
+    if args.github and (args.machines < 1 or args.at_once < 1):
+        ap.error("--machines and --at-once must be positive")
     a, b, cells = *args.what[:2], CELLS if args.what[2] == "all" else args.what[2].split(",")
     if set(cells) - set(CELLS):
         ap.error("no such cell: " + ", ".join(sorted(set(cells) - set(CELLS))))
@@ -325,18 +446,33 @@ def main():
         short = commit(name)[:8]
         return short + side[len(name):] if name.startswith(short) else f"{side} ({short})"
     args.others = [o if o in OTHERS else commit(o)[:8] for o in filter(None, args.others.split(","))]
-    where = os.path.abspath(args.dir or HERE + time.strftime("/compare/%m%d-%H%M%S"))
+    where = os.path.abspath(args.dir or HERE + time.strftime("/compare/%m%d-%H%M%S-") + secrets.token_hex(3))
     about = {"A": called(a), "B": called(b), "layouts": args.layouts}
-    os.makedirs(where, exist_ok=True)
-    if os.path.exists(f"{where}/about.json") and json.load(open(f"{where}/about.json")) != about:
-        ap.error(f"{where} has the results of something else")
-    json.dump(about, open(f"{where}/about.json", "w"))
-    print("all of it goes to", where, flush=True)
-    builds, runs = plan(a, b, cells, args)
+    source = all_of_it(a, b, args, where)
     if args.github:
-        on_github(all_of_it(a, b, args, workflow(builds, runs, args.machines, args.at_once)), where)
-        return show(where)
-    out("tar", "x", "-C", where, input=out("git", "archive", all_of_it(a, b, args), cwd=top(), text=False), text=False)
+        about.update(source=source, minutes=args.minutes, others=args.others, fresh=args.fresh)
+    os.makedirs(where, exist_ok=True)
+    print("all of it goes to", where, flush=True)
+    with open(f"{where}/about.json", "a+") as f:
+        if args.github:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX)   # two calls may add to the same --dir
+        f.seek(0)
+        old = f.read()
+        if old:
+            if json.loads(old) != about:
+                ap.error(f"{where} has the results of something else")
+        else:
+            if args.github and logs(where):
+                ap.error(f"{where} has logs without their settings")
+            json.dump(about, f)
+            f.flush()
+        if args.github:
+            complete = github(a, b, cells, args, source, where)
+            show(where)
+            return 0 if complete else 1
+    builds, runs = plan(a, b, cells, args)
+    out("tar", "x", "-C", where, input=out("git", "archive", source, cwd=top(), text=False), text=False)
     for name, line in builds.items():
         print(line, flush=True)
         with open(f"{where}/build-{name}.txt", "w") as f:
@@ -348,4 +484,5 @@ def main():
         subprocess.run(["bash", "-c", line], cwd=where, check=True)
     show(where)
 
-main()
+if __name__ == "__main__":
+    sys.exit(main())

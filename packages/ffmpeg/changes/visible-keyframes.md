@@ -1,0 +1,2 @@
+| A cut could miss a keyframe shown before its decode time, expose a hidden picture or leave subtitles past the last picture | Queries and cuts use the keyframe the picture needs. A video-only cut ending before the first visible picture reports `COPY_EMPTY`. Hidden references no longer extend subtitles | No change needed |
+| 剪辑可能漏掉显示时间早于解码时间的关键帧、露出隐藏的画面或在画面结束后仍显示字幕 | 起点查询和剪辑都采用剪口画面需要的关键帧。只剪视频且区间内还没有可见画面时返回 `COPY_EMPTY`。隐藏的参考帧不再拖长字幕 | 不用改 |

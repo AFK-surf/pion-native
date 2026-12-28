@@ -130,7 +130,7 @@ typedef struct tc_lane {
     int n_blocks, cap_blocks, cut;
     int64_t samples;
     int64_t last_dts;
-    int gave; // the encoder gave something
+    int gave; // the encoder or stream copy gave something to play
     AVDictionary *late; // options of the caller's that only opening the encoder can judge
     int64_t at_us;   // how far the encoder is
     int64_t rescale; // `av_rescale_delta`'s
@@ -2472,7 +2472,6 @@ static int32_t tc_write(tc_output_t *o, tc_lane_t *l, AVPacket *pkt) {
 // Now, or once there is a header.
 static int32_t write_or_keep(tc_lane_t *l, AVPacket *pkt) {
     tc_output_t *o = l->out;
-    l->gave = 1;
     pkt->stream_index = l->e.st->index;
     return o->header ? tc_write(o, l, pkt) : keep_packet(&o->held_bytes, &o->held, pkt, TC_HELD);
 }
@@ -2879,6 +2878,16 @@ static int32_t tc_copied(transcode_t *t, tc_lane_t *l, AVPacket *pkt) {
         if (pkt->data == NULL) {
             return st;
         }
+    }
+    if (!l->gave && st == 0) {
+        // A cut in an empty edit can have packets but no picture. Even a picture beyond
+        // the end can already be here in decode order.
+        const tc_stream_t *s = &t->streams[l->from];
+        const tc_source_t *c = &t->sources[s->source];
+        l->gave = l->type != AVMEDIA_TYPE_VIDEO || c->end_us == PION_FFMPEG_UNKNOWN ||
+                  !before_video(c->r, s->st, c->start_us) ||
+                  (!(pkt->flags & AV_PKT_FLAG_DISCARD) &&
+                   near_us(shown_at(pkt), s->st->time_base) < c->end_us - FFMAX(c->start_us, 0));
     }
     return st == 0 ? write_or_keep(l, pkt) : st;
 }
@@ -4198,12 +4207,13 @@ static int32_t place_starts(transcode_t *t) {
         if (c->hide) {
             st = !copied ? PION_FFMPEG_E_BAD_ARG : !hides ? PION_FFMPEG_E_MP4_ONLY : 0;
         } else if (c->lead >= 0 && c->start_us > 0) {
-            int clean = 0;
             int64_t key = 0;
-            int rc = find_start(c->r, t->pkt, c->lead, c->start_us, 0, &key, &clean);
+            copy_key_t start = {0};
+            int rc = find_start(c->r, t->pkt, c->lead, c->start_us, 0, &key, &start);
             c->moved = 1;
             c->start_us = FFMAX(key, 0);
-            st = rc < 0 ? status_of(rc) : rc == 0 || (c->end_us != PION_FFMPEG_UNKNOWN && key >= c->end_us) ? PION_FFMPEG_E_EMPTY : 0;
+            int empty = c->end_us != PION_FFMPEG_UNKNOWN && FFMAX(key, start.picture_us) >= c->end_us;
+            st = rc < 0 ? status_of(rc) : rc == 0 || empty ? PION_FFMPEG_E_EMPTY : 0;
         }
     }
     return st;

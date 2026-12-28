@@ -4941,7 +4941,7 @@ static void test_parts(void) {
 
 // What FFmpeg itself reads from a file, to compare with.
 typedef struct pkt {
-    int stream, size, key;
+    int stream, size, key, hidden;
     int64_t pts, dts, dur; // us; UNKNOWN = none
     uint64_t sum;
 } pkt_t;
@@ -4986,6 +4986,7 @@ static media_t *load(const char *path) {
             o->size -= par->extradata_size;
         }
         o->key = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
+        o->hidden = (pkt->flags & AV_PKT_FLAG_DISCARD) != 0;
         o->pts = pkt->pts == AV_NOPTS_VALUE ? PION_FFMPEG_UNKNOWN : av_rescale_q(pkt->pts, tb, us);
         o->dts = pkt->dts == AV_NOPTS_VALUE ? PION_FFMPEG_UNKNOWN : av_rescale_q(pkt->dts, tb, us);
         o->dur = av_rescale_q(pkt->duration, tb, us);
@@ -5349,6 +5350,83 @@ static void cut(const char *from, const char *to, int start, int end) {
     }
     CHECK(i >= end);
     EQ(pion_ffmpeg_reader_close(r), 0);
+}
+
+// The first second twice, each dts half a second after its pts. FFmpeg 9.0.2 and MP4Box 26.07:
+// ffmpeg -f lavfi -i 'color=s=64x48:r=4:d=2,geq=lum=32+20*N:cb=128:cr=128' -c:v h264_videotoolbox -allow_sw 1
+//   -g 1 -bf 0 -video_track_timescale 1000 grey.mp4
+// seq 0 7 | awk 'BEGIN{print "#timescale=1000"}{print 250*$1,250*($1-2)}' > times.txt
+// MP4Box -add grey.mp4:times=times.txt:negctts -new timed.mp4
+// MP4Box -new -add timed.mp4:noedit:negctts plain.mp4
+// MP4Box -edits 1=re0-1000/1000,0e1000/1000-1000/1000,0 -out twice.mp4 plain.mp4
+static void test_early_keys(void) {
+    static const char film[] =
+        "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";
+    uint8_t file[sizeof(film)];
+    int len = av_base64_decode(file, film, sizeof(file));
+    EQ(len, 1678);
+    int64_t *keys = NULL;
+    EQ(pion_ffmpeg_keyframes(NULL, 0, file, len, 0, 250001, 0, &keys), 2);
+    EQ(keys[0], 0);
+    EQ(keys[1], 250000);
+    pion_ffmpeg_free(keys);
+    EQ(pion_ffmpeg_keyframes(NULL, 0, file, len, 250000, 500000, 0, &keys), 1);
+    EQ(keys[0], 250000);
+    pion_ffmpeg_free(keys);
+    EQ(pion_ffmpeg_keyframes(NULL, 0, file, len, 251000, PION_FFMPEG_UNKNOWN, 1, &keys), 1);
+    EQ(keys[0], 250000);
+    pion_ffmpeg_free(keys);
+    EQ(pion_ffmpeg_keyframes(NULL, 0, file, len, 0, PION_FFMPEG_UNKNOWN, 0, &keys), 6);
+    EQ(keys[5], 1250000); // the one at 1500 ms is hidden
+    pion_ffmpeg_free(keys);
+
+    // At 500 ms the two edits give different packets, the first hidden. Copy the one that is shown.
+    char src[512], path[512];
+    FILE *f = fopen(at(src, "twice.mp4"), "wb");
+    CHECK(f != NULL && fwrite(file, 1, (size_t)len, f) == (size_t)len && fclose(f) == 0);
+    int64_t actual = 0;
+    EQ(copy(src, at(path, "early.mp4"), 501000, 1000000, &actual), 0);
+    EQ(actual, 500000);
+    media_t *m = load(src), *o = load(path);
+    CHECK(m->n > 10 && o->n > 0);
+    EQ(m->p[6].pts, actual);
+    EQ(m->p[9].pts, actual);
+    CHECK(m->p[6].sum != m->p[9].sum);
+    EQ(o->p[0].sum, m->p[9].sum);
+    unload(o);
+
+    // Across the join, a new IDR needs none of the hidden pictures left by the first edit.
+    unlink(path);
+    EQ(copy(src, path, 251000, 1000000, &actual), 0);
+    EQ(actual, 250000);
+    o = load(path);
+    EQ(o->n, 3);
+    EQ(o->p[0].sum, m->p[5].sum);
+    EQ(o->p[1].sum, m->p[9].sum);
+    EQ(o->p[2].sum, m->p[10].sum);
+    unload(o);
+    unload(m);
+    unlink(path);
+    unlink(src);
 }
 
 static void test_cut(void) {
@@ -6857,7 +6935,7 @@ static uint8_t *find_box(uint8_t *data, int64_t len, const char *type) {
     return NULL;
 }
 
-// Turns the wait and the one edit of an MP4 with a single stream into two edits: `first_ms` of it from `at_ms` on, then
+// Give the first track of an MP4 two edits: `first_ms` from `at_ms` (-1 for a wait), then
 // `second_ms` from `from_ms` on.
 static void two_edits(const char *path, int at_ms, int first_ms, int from_ms, int second_ms) {
     int64_t len = 0;
@@ -6867,7 +6945,7 @@ static void two_edits(const char *path, int at_ms, int first_ms, int from_ms, in
     CHECK(list[0] == 0 && list[7] == 2 && film[0] == 0 && track[0] == 0); // 32 bits; two entries of 12 bytes
     int64_t begin = read_be32(list + 24);
     write_be32(list + 8, first_ms * read_be32(film + 12) / 1000); // how long, in ticks of the film
-    write_be32(list + 12, begin + at_ms * read_be32(track + 12) / 1000); // from where, in ticks of the track
+    write_be32(list + 12, at_ms < 0 ? UINT32_MAX : begin + at_ms * read_be32(track + 12) / 1000);
     write_be32(list + 20, second_ms * read_be32(film + 12) / 1000);
     write_be32(list + 24, begin + from_ms * read_be32(track + 12) / 1000);
     FILE *f = fopen(path, "wb");
@@ -6952,12 +7030,20 @@ static void test_edits(void) {
             }
             CHECK(last - m->f->start_time >= actual - 1000);
         }
-        int from = -1; // the keyframe it starts with: everything behind it is there
+        int from = -1; // the keyframe it starts with
         for (int k = 0; k < m->n; k++) {
             from = m->p[k].key && llabs(m->p[k].pts - m->f->start_time - actual) <= 1000 ? k : from;
         }
         CHECK(from >= 0);
+        // The leading B-pictures of the second edit have no preceding GOP in this piece.
+        int64_t key = PION_FFMPEG_UNKNOWN;
         for (int k = from; k < m->n; k++) {
+            if (k > from && m->p[k].key) {
+                key = m->p[k].dts < m->p[k - 1].dts ? m->p[k].pts : PION_FFMPEG_UNKNOWN;
+            }
+            if (m->p[k].hidden && !m->p[k].key && m->p[k].pts < key) {
+                continue;
+            }
             int there = m->p[k].pts < m->p[from].pts;
             for (int i = 0; i < o->n && !there; i++) {
                 there = o->p[i].sum == m->p[k].sum;
@@ -6968,6 +7054,30 @@ static void test_edits(void) {
         unlink(out);
     }
     unload(m);
+
+    // The last B-picture of the first edit comes after a hidden reference in decoding order.
+    // Its time is already past the cut, but a keyframe of the next edit still belongs in it.
+    unlink(edits);
+    make_edits(v, edits, 120, 360, 0, 940);
+    int64_t *keys = NULL;
+    EQ(pion_ffmpeg_keyframes(edits, (int64_t)strlen(edits), NULL, 0, 0, 280001, 0, &keys), 2);
+    EQ(keys[0], 240000);
+    EQ(keys[1], 280000);
+    pion_ffmpeg_free(keys);
+    EQ(pion_ffmpeg_keyframes(edits, (int64_t)strlen(edits), NULL, 0, 280000, PION_FFMPEG_UNKNOWN, 1, &keys), 1);
+    EQ(keys[0], 280000);
+    pion_ffmpeg_free(keys);
+
+    // The edit that starts at 280 ms hides the keyframe it needs at 240 ms. The last visible
+    // keyframe (at zero) belongs to the first edit. The query and the copy must agree.
+    unlink(edits);
+    make_edits(v, edits, 0, 280, 40, 940);
+    EQ(pion_ffmpeg_keyframes(edits, (int64_t)strlen(edits), NULL, 0, 280000, PION_FFMPEG_UNKNOWN, 1, &keys), 1);
+    EQ(keys[0], 240000);
+    EQ(copy(edits, at(out, "piece.mp4"), 280000, PION_FFMPEG_UNKNOWN, &actual), 0);
+    EQ(actual, keys[0]);
+    pion_ffmpeg_free(keys);
+    unlink(out);
     unlink(v);
     unlink(edits);
 }
@@ -8362,7 +8472,7 @@ static void moved(const char *from, const char *to, const int64_t *by_us, const 
             }
         }
     }
-    if (ahead_us != 0 && strcmp(out->oformat->name, "matroska") == 0) {
+    if (ahead_us > 0 && strcmp(out->oformat->name, "matroska") == 0) {
         CHECK(av_dict_set_int(&options, "cluster_size_limit", 1, 0) >= 0);
     }
     CHECK(avio_open(&out->pb, to, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, &options) >= 0);
@@ -8376,7 +8486,11 @@ static void moved(const char *from, const char *to, const int64_t *by_us, const 
         const AVStream *st = in->streams[i];
         int64_t by = av_rescale_q(by_us[i], (AVRational){1, 1000000}, st->time_base);
         pkt->pts += by;
-        pkt->dts = pkt->pts - (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO ? av_rescale_q(ahead_us, (AVRational){1, 1000000}, st->time_base) : 0);
+        if (ahead_us == PION_FFMPEG_UNKNOWN) { // keep the decode order of B-pictures
+            pkt->dts += by;
+        } else {
+            pkt->dts = pkt->pts - (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO ? av_rescale_q(ahead_us, (AVRational){1, 1000000}, st->time_base) : 0);
+        }
         av_packet_rescale_ts(pkt, st->time_base, out->streams[at[i]]->time_base);
         int64_t now_us = av_rescale_q(pkt->pts, out->streams[at[i]]->time_base, (AVRational){1, 1000000});
         pkt->flags &= keys_us != NULL && keys_us[i] > 0 && now_us < keys_us[i] ? ~AV_PKT_FLAG_KEY : ~0;
@@ -8801,6 +8915,71 @@ static void make_words(const char *path, const char *format, AVRational tb, int6
     avio_closep(&to->pb);
     avformat_free_context(to);
     av_packet_free(&pkt);
+}
+
+// Two edits from the same GOP. The second needs over a second of hidden pictures. When crossing
+// the join, keep its references without reporting a clock reset. A cut inside it starts at its own keyframe.
+static void test_edit_long_lead(void) {
+    enum { FIRST = 50, LEAD = 43, SECOND = 32 }; // pictures of 40 ms
+    char v[512], edits[512], out[512];
+    for (int i = 0; i < 2; i++) {
+        if (i == 0) {
+            make_frames(at(v, "both.ts"), NAMES("mpegts\0\0mpeg2video\0\0g=100\nqmax=4\nsc_threshold=1000000000\n\0mp2\0"), 4000000, 100);
+        } else {
+            make_frames(at(v, "both.ts"), NAMES("mpegts\0\0mpeg4\0\0g=360\nqmax=4\nsc_threshold=1000000000\n\0mp2\0"), 4000000, 360);
+        }
+        make_edits(v, at(edits, "edits.mp4"), 0, FIRST * 40, LEAD * 40, SECOND * 40);
+        media_t *m = load(edits);
+        int again = 1; // the same keyframe again, now hidden
+        while (again < m->n && m->p[again].sum != m->p[0].sum) {
+            again++;
+        }
+        CHECK(again + LEAD + SECOND <= m->n);
+        for (int behind = 0; behind <= 1; behind++) {
+            int first = behind ? 0 : FIRST;
+            int64_t start = behind ? FIRST * INT64_C(40000) + 300000 : 300000;
+            int64_t actual = -1;
+            EQ(copy(edits, at(out, "over.mp4"), start, PION_FFMPEG_UNKNOWN, &actual), 0);
+            EQ(actual, behind ? (FIRST - LEAD) * 40000 : 0);
+            media_t *o = load(out);
+            EQ(o->n, first + LEAD + SECOND);
+            for (int k = 0; k < o->n; k++) {
+                EQ(o->p[k].sum, m->p[k < first ? k : again + k - first].sum);
+            }
+            unload(o);
+            unlink(out);
+        }
+        // The demuxer can read more than ten seconds past the first edit, all discarded, before
+        // returning to the second. Stopping on that tail loses every picture at the cut.
+        int64_t actual = -1;
+        EQ(copy(edits, at(out, "bounded.mp4"), 2300000, 2600000, &actual), 0);
+        EQ(actual, (FIRST - LEAD) * 40000);
+        media_t *o = load(out);
+        EQ(o->n, LEAD + 15);
+        EQ(o->p[o->n - 1].sum, m->p[again + o->n - 1].sum);
+        unload(o);
+        unload(m);
+        unlink(out);
+
+        // Neither edit shows the rest of the GOP. A subtitle must not run on to its end.
+        static const int64_t cue[][2] = {{0, 30000000}};
+        char words[512];
+        make_words(at(words, "subedit.mkv"), "matroska", (AVRational){1, 1000}, 0, cue, 1);
+        int64_t h = remuxer(at(out, "worded.mkv"), PION_FFMPEG_COPY_VIDEO);
+        EQ(add(h, edits, 2300000, PION_FFMPEG_UNKNOWN, &actual), 0);
+        EQ(beside(h, words, 1, 0), 0);
+        EQ(run(h), 0);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        o = load(out);
+        EQ(count(o, 0), LEAD + SECOND);
+        EQ(count(o, 1), 1);
+        EQ(o->p[nth(o, 1, 0)].dur, (LEAD + SECOND) * 40000);
+        unload(o);
+        unlink(out);
+        unlink(words);
+        unlink(edits);
+        unlink(v);
+    }
 }
 
 // Subtitles of another file: they begin and end with the output, whatever either file says of its length.
@@ -10143,6 +10322,106 @@ static int lacks_chip(int hevc) { return !vt_decodes(hevc ? kCMVideoCodecType_HE
 #include "pion_ffmpeg_nvidia_test.h"
 #include "pion_ffmpeg_keyframes_test.h"
 #include "pion_ffmpeg_fonts_test.h"
+
+// After the jump the hidden keyframe at 960 ms is needed, but its leading B-pictures at
+// 880 and 920 ms need another GOP that is missing from the copy.
+static void test_edit_leading(void) {
+    char v[512], edits[512], out[512];
+    moved(at(v, "v.mp4"), at(edits, "lead.mp4"), (const int64_t[]){160000, 0}, NULL, PION_FFMPEG_UNKNOWN, 0);
+    two_edits(edits, 0, 720, 1160, 720);
+    int64_t actual = -1;
+    int64_t h = add_hidden(at(out, "cross.mp4"), PION_FFMPEG_COPY_VIDEO, 0, edits, 100000, 1100000, &actual);
+    EQ(run(h), 0);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    media_t *src = load(v), *got = load(out);
+    int k = nth(src, 0, 22);
+    CHECK(k >= 0 && src->p[k].key && src->p[k].pts == 960000);
+    int i = 0;
+    while (i < got->n && got->p[i].sum != src->p[k].sum) {
+        i++;
+    }
+    CHECK(i + 1 < got->n);
+    int next = nth(src, 0, 25);
+    CHECK(next >= 0 && src->p[next].pts > src->p[k].pts);
+    EQ(got->p[i + 1].sum, src->p[next].sum);
+    unload(src);
+    unload(got);
+    unlink(edits);
+    unlink(out);
+}
+
+// The sound begins at zero. The first picture is a B-picture at 160 ms. Its keyframe is hidden.
+static void test_empty_lead(void) {
+    char v[512], late[512], out[512];
+    int64_t actual = -1, info[16];
+    at(out, "before.mp4");
+    // The hidden key can lie on either side of the requested start.
+    for (int i = 0; i < 2; i++) {
+        moved(at(v, "v.mp4"), at(late, "wait.mp4"), (const int64_t[]){160000, 0}, NULL, PION_FFMPEG_UNKNOWN, 0);
+        two_edits(late, -1, 160, i == 0 ? 80 : 200, 1040);
+        // The next reference is read first. That must not bring back the B-picture just before the cut.
+        int64_t r = reader(late, 1, 0);
+        uint8_t *want = NULL, *got = NULL;
+        CHECK(r > 0);
+        int64_t n = pion_ffmpeg_reader_next(r, &want, info);
+        CHECK(n > 0);
+        EQ(info[1], 160000);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        for (int j = 0; j < 2; j++) {
+            int64_t h = add_hidden(out, PION_FFMPEG_COPY_VIDEO, 0, late, j == 0 ? 160000 : 40000, 160001, &actual);
+            EQ(actual, 160000);
+            EQ(run(h), 0);
+            EQ(pion_ffmpeg_remux_close(h), 0);
+            r = reader(out, 1, 0);
+            CHECK(r > 0);
+            EQ(pion_ffmpeg_reader_next(r, &got, info), n);
+            CHECK(memcmp(got, want, (size_t)n) == 0);
+            EQ(info[1], 0);
+            pion_ffmpeg_free(got);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+            unlink(out);
+        }
+        pion_ffmpeg_free(want);
+        if (i == 0) {
+            unlink(late);
+        }
+    }
+
+    // Without that last microsecond there is only sound before the end.
+    put_text_file(out, "before.mp4", "kept");
+    for (int hide = 0; hide <= 1; hide++) {
+        int64_t h = remuxer(out, PION_FFMPEG_COPY_VIDEO);
+        EQ(pion_ffmpeg_remux_add(h, late, (int64_t)strlen(late), NULL, 0, 40000, 160000,
+                                 hide ? PION_FFMPEG_CLIP_HIDE : 0, &actual), PION_FFMPEG_E_EMPTY);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+    }
+    int64_t h = remuxer(out, PION_FFMPEG_COPY_VIDEO);
+    EQ(add(h, late, 0, 160000, &actual), 0);
+    EQ(run(h), PION_FFMPEG_E_EMPTY);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    int64_t size = 0;
+    uint8_t *kept = slurp(out, &size);
+    CHECK(size == 4 && memcmp(kept, "kept", 4) == 0);
+    free(kept);
+    unlink(out);
+    for (int from = 0; from <= 40; from += 40) {
+        tc_out_t video = {.path = out, .video = "copy", .maps = {"0:v"}};
+        EQ(tc_one(late, from, 160, video), PION_FFMPEG_E_EMPTY);
+        no_trace("before.mp4");
+        EQ(tc_hiding(late, from, 160, video), PION_FFMPEG_E_EMPTY);
+        no_trace("before.mp4");
+        EQ(tc_hiding(late, from, 161, video), 0);
+        unlink(out);
+    }
+
+    EQ(copy(late, out, 0, 160000, &actual), 0);
+    media_t *m = load(out);
+    EQ(m->f->nb_streams, 1);
+    CHECK(m->f->streams[0]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && m->n > 1);
+    unload(m);
+    unlink(out);
+    unlink(late);
+}
 
 static void test_encoders(void) {
     test_encoder("h264_vaapi", ""); // through a device's memory, as the next one
@@ -12890,6 +13169,7 @@ static const test_t TESTS[] = {
     {test_output_race, "output race", 0},
     {test_copy_whole, "copy whole", ONE_THREAD},
     {test_cut, "cut", ONE_THREAD},
+    {test_early_keys, "early keys", ONE_THREAD},
     {test_wrap, "wrap", ONE_THREAD},
     {test_join, "join", ONE_THREAD},
     {test_join_mkv_cfr_and_png, "join mkv cfr and png", ONE_THREAD},
@@ -12922,6 +13202,9 @@ static const test_t TESTS[] = {
     {test_two_videos, "two videos", ONE_THREAD},
     {test_set_back, "set back", ONE_THREAD},
     {test_edits, "edits", ONE_THREAD},
+    {test_edit_leading, "edit leading", ONE_THREAD},
+    {test_empty_lead, "empty lead", 0},
+    {test_edit_long_lead, "edit long lead", ONE_THREAD},
     {test_flood, "flood", ONE_THREAD},
     {test_speakers, "speakers", 0},
     {test_copy_far_times, "copy far times", ONE_THREAD | HEAVY},

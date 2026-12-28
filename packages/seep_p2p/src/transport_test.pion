@@ -419,3 +419,39 @@ test "one poll takes every datagram that waits, not a few of them" (w : World) {
   let _ = sender.close()
   driver.close(w, now_us)
 }
+
+test "stream data runs preserve order, FIN and stream boundaries" {
+  let events : Array[NetEvent] = []
+  let run = StreamRun::{ parts: [], handle: 0UL, stream: 0UL, bytes: 0 }
+  let a = Bytes::new(1)
+  let b = Bytes::new(1)
+  let c = Bytes::new(1)
+  a[0] = 1.to_byte()
+  b[0] = 2.to_byte()
+  c[0] = 3.to_byte()
+  run.push(events, 1UL, 0UL, a, false)
+  run.push(events, 1UL, 0UL, b, false)
+  run.push(events, 1UL, 0UL, c, true)
+  run.push(events, 1UL, 0UL, b, false)
+  run.push(events, 1UL, 4UL, c, false)
+  run.push(events, 2UL, 4UL, a, false)
+  run.emit(events, false)
+  expect(events.length() == 4, "wrong number of stream runs")
+  expect(events[0] is StreamData(1UL, 0UL, data, true) && data == a.concat(b).concat(c), "FIN or payload order was lost")
+  expect(events[1] is StreamData(1UL, 0UL, data, false) && data == b, "merged across FIN")
+  expect(events[2] is StreamData(1UL, 4UL, data, false) && data == c, "merged different streams")
+  expect(events[3] is StreamData(2UL, 4UL, data, false) && data == a, "merged different connections")
+}
+
+test "a stream data run stops at 256 KiB" {
+  let events : Array[NetEvent] = []
+  let run = StreamRun::{ parts: [], handle: 0UL, stream: 0UL, bytes: 0 }
+  let almost = Bytes::new(262143)
+  let one = Bytes::new(1)
+  run.push(events, 1UL, 0UL, almost, false)
+  run.push(events, 1UL, 0UL, one, false)
+  run.push(events, 1UL, 0UL, one, true)
+  expect(events.length() == 2, "did not split at the byte limit")
+  expect(events[0] is StreamData(1UL, 0UL, data, false) && data.length() == 262144, "did not fill the first run")
+  expect(events[1] is StreamData(1UL, 0UL, data, true) && data == one, "lost overflow bytes or FIN")
+}

@@ -722,6 +722,45 @@ fn NetDriver::send_pending_udp(self : NetDriver, mut batch : udp::TxBatch) -> Un
   batch.clear()
 }
 
+let stream_data_limit : Int = 262144
+
+///| One run of adjacent stream data in the delivered event order.
+struct StreamRun {
+  parts : Array[Bytes]
+  mut handle : UInt64
+  mut stream : UInt64
+  mut bytes : Int
+}
+
+fn StreamRun::emit(self : StreamRun, events : Array[NetEvent], fin : Bool) -> Unit {
+  if self.parts.length() == 0 { return }
+  let data = if self.parts.length() == 1 { self.parts[0] } else {
+    let joined = Bytes::new(self.bytes)
+    let mut at = 0
+    for part in self.parts {
+      part.blit_to(joined, 0, at, part.length())
+      at = at + part.length()
+    }
+    joined
+  }
+  events.push(NetEvent::StreamData(self.handle, self.stream, data, fin))
+  self.parts.clear()
+  self.bytes = 0
+}
+
+fn StreamRun::push(
+  self : StreamRun, events : Array[NetEvent], handle : UInt64, stream : UInt64, data : Bytes, fin : Bool,
+) -> Unit {
+  if self.handle != handle || self.stream != stream || data.length() > stream_data_limit - self.bytes {
+    self.emit(events, false)
+  }
+  self.handle = handle
+  self.stream = stream
+  self.parts.push(data)
+  self.bytes = self.bytes + data.length()
+  if fin { self.emit(events, true) }
+}
+
 fn NetDriver::flush_outputs(
   self : NetDriver,
   w : World,
@@ -730,6 +769,7 @@ fn NetDriver::flush_outputs(
 ) -> Unit {
   let mut batch = self.tx_batch
   let mut offset = 0
+  let run = StreamRun::{ parts: [], handle: 0UL, stream: 0UL, bytes: 0 }
   while self.endpoint.poll_output() is Some(out) {
     match out {
       seep_quic::Output::Udp(dst, bits, payload) => {
@@ -770,57 +810,60 @@ fn NetDriver::flush_outputs(
           }
         }
       }
-      seep_quic::Output::Event(ev) =>
-      match ev {
-        seep_quic::Event::Connected(h, peer, alpn) => {
-          if self.endpoint.connection_path(h) is Some(p) {
-            self.conn_paths.set(h, p)
+      seep_quic::Output::Event(ev) => {
+        if !(ev is seep_quic::Event::StreamData(_, _, _, _)) { run.emit(events, false) }
+        match ev {
+          seep_quic::Event::Connected(h, peer, alpn) => {
+            if self.endpoint.connection_path(h) is Some(p) {
+              self.conn_paths.set(h, p)
+            }
+            events.push(NetEvent::Connected(h, peer, alpn))
           }
-          events.push(NetEvent::Connected(h, peer, alpn))
-        }
-        seep_quic::Event::ConnectFailed(h, reason) => {
-          self.close_conn_streams(h, events)
-          events.push(NetEvent::ConnectFailed(h, reason))
-        }
-        seep_quic::Event::StreamData(h, sid, data, fin) => {
-          self.track_stream(h, sid)
-          events.push(NetEvent::StreamData(h, sid, data, fin))
-          if fin {
+          seep_quic::Event::ConnectFailed(h, reason) => {
+            self.close_conn_streams(h, events)
+            events.push(NetEvent::ConnectFailed(h, reason))
+          }
+          seep_quic::Event::StreamData(h, sid, data, fin) => {
+            self.track_stream(h, sid)
+            run.push(events, h, sid, data, fin)
+            if fin {
+              self.untrack_stream(h, sid)
+              events.push(NetEvent::StreamClosed(h, sid))
+            }
+          }
+          seep_quic::Event::StreamReset(h, sid, code) => {
             self.untrack_stream(h, sid)
+            events.push(NetEvent::StreamReset(h, sid, code))
             events.push(NetEvent::StreamClosed(h, sid))
           }
-        }
-        seep_quic::Event::StreamReset(h, sid, code) => {
-          self.untrack_stream(h, sid)
-          events.push(NetEvent::StreamReset(h, sid, code))
-          events.push(NetEvent::StreamClosed(h, sid))
-        }
-        seep_quic::Event::StopSending(h, sid, code) => events.push(NetEvent::StopSending(h, sid, code))
-        seep_quic::Event::Writable(h) => events.push(NetEvent::Writable(h))
-        seep_quic::Event::Datagram(h, data) => events.push(NetEvent::Datagram(h, data))
-        seep_quic::Event::Closed(h, code, reason) => {
-          self.close_conn_streams(h, events)
-          events.push(NetEvent::ConnectionClosed(h, code, reason))
-        }
-        seep_quic::Event::Superseded(loser, winner) => {
-          self.close_conn_streams(loser, events)
-          events.push(NetEvent::Superseded(loser, winner))
-        }
-        seep_quic::Event::ConnectionPath(h, path) => {
-          let lost_direct = match self.conn_paths.get(h) {
-            Some(seep_quic::PathKind::Direct(_)) => path is seep_quic::PathKind::Relay(_)
-            _ => false
+          seep_quic::Event::StopSending(h, sid, code) => events.push(NetEvent::StopSending(h, sid, code))
+          seep_quic::Event::Writable(h) => events.push(NetEvent::Writable(h))
+          seep_quic::Event::Datagram(h, data) => events.push(NetEvent::Datagram(h, data))
+          seep_quic::Event::Closed(h, code, reason) => {
+            self.close_conn_streams(h, events)
+            events.push(NetEvent::ConnectionClosed(h, code, reason))
           }
-          self.conn_paths.set(h, path)
-          if lost_direct && self.probe_servers.length() > 0 {
-            self.endpoint.set_probe_servers(now_us, self.probe_servers)
-            self.last_probe_us = now_us
+          seep_quic::Event::Superseded(loser, winner) => {
+            self.close_conn_streams(loser, events)
+            events.push(NetEvent::Superseded(loser, winner))
           }
-          events.push(NetEvent::PathChanged(h, path))
+          seep_quic::Event::ConnectionPath(h, path) => {
+            let lost_direct = match self.conn_paths.get(h) {
+              Some(seep_quic::PathKind::Direct(_)) => path is seep_quic::PathKind::Relay(_)
+              _ => false
+            }
+            self.conn_paths.set(h, path)
+            if lost_direct && self.probe_servers.length() > 0 {
+              self.endpoint.set_probe_servers(now_us, self.probe_servers)
+              self.last_probe_us = now_us
+            }
+            events.push(NetEvent::PathChanged(h, path))
+          }
+          seep_quic::Event::LocalAddrs(addrs) => events.push(NetEvent::LocalAddrs(addrs))
         }
-        seep_quic::Event::LocalAddrs(addrs) => events.push(NetEvent::LocalAddrs(addrs))
       }
     }
   }
+  run.emit(events, false)
   self.send_pending_udp(mut batch)
 }

@@ -103,7 +103,6 @@ pub struct Status {
 enum Purpose {
   HashFor(Found)
   StoreFor(Array[Pending])
-  FlushFor(Array[Pending])
   CopyFor(Bytes, Option[Int], Array[String])
   SealFor(Bytes)
   ReadFor(Int, String, Bytes)
@@ -115,6 +114,35 @@ struct LiveStage {
   hash : crypto_accel::Blake3Hasher
   mut bytes : Int64
   mut stat : Option[Stat]
+  ahead : Map[Int64, ImmBytes]
+  mut ahead_bytes : Int64
+}
+
+///| Extend the verified prefix or retain a small number of writes that arrived ahead of it.
+fn LiveStage::record(self : LiveStage, offset : Int64, data : ImmBytes, size : Int64) -> Bool {
+  let len = data.length().to_int64()
+  if offset < self.bytes || len == 0L || offset > size - len { return false }
+  let end = offset + len
+  for start in self.ahead.keys() {
+    if self.ahead.get(start) is Some(next) && offset < start + next.length().to_int64() && start < end {
+      return false
+    }
+  }
+  if offset > self.bytes {
+    if self.ahead.length() >= 32 || self.ahead_bytes + len > 8388608L { return false }
+    self.ahead.set(offset, data)
+    self.ahead_bytes = self.ahead_bytes + len
+    return true
+  }
+  self.hash.update(data.to_bytes())
+  self.bytes = end
+  while self.ahead.get(self.bytes) is Some(next) {
+    self.ahead.remove(self.bytes)
+    self.ahead_bytes = self.ahead_bytes - next.length().to_int64()
+    self.hash.update(next.to_bytes())
+    self.bytes = self.bytes + next.length().to_int64()
+  }
+  true
 }
 
 ///| One synchronized folder. The owner of the engine hands it the storage effects (`handle`), gives
@@ -139,8 +167,6 @@ pub struct Host {
   priv scan : Scan
   priv writes : Map[String, Pending]
   priv storing : Map[String, Bool]
-  priv awaiting_flush : Array[Pending]
-  priv mut flushing_stores : Bool
   priv live_stages : Map[String, LiveStage]
   ///| Complete new files awaiting the publish barrier. No stage bitmap or positive ACK exists yet.
   priv unflushed : Map[String, Pending]
@@ -296,7 +322,7 @@ fn Host::open_on(
   }
   let host = Host::{
     fs, windows_fs, root, workers, waker: None, wake_changed_at: 0, replies: Channel::new(0), index, clock, actor, options, events: [], own_jobs: [], purposes: Map::new(),
-    scan: Scan::new(), writes: Map::new(), storing: Map::new(), awaiting_flush: [], flushing_stores: false, live_stages: Map::new(), unflushed: Map::new(), prepared: None, reuse_waits: Map::new(), reuse_due: 0L, arm_reuse_window: false, wants: Map::new(), want_of: Map::new(), unwanted: [], queue: [], active: Map::new(), rotate_due: 0L, sealed: Map::new(),
+    scan: Scan::new(), writes: Map::new(), storing: Map::new(), live_stages: Map::new(), unflushed: Map::new(), prepared: None, reuse_waits: Map::new(), reuse_due: 0L, arm_reuse_window: false, wants: Map::new(), want_of: Map::new(), unwanted: [], queue: [], active: Map::new(), rotate_due: 0L, sealed: Map::new(),
     filling: Map::new(), asked: [], loaded: [], loaded_chunks: 0, refused: Map::new(), refused_due: 0L, local: [], in_flight: Map::new(), busy: Map::new(), reading: Map::new(), deferred_reads: [], retries: Map::new(), held: Map::new(), next_job: 1, publishing: false,
     ready: !options.wait_for_peer, now_ms, root_ok, swaps: true, broken: None, selection: None, issues_due: 0L, purge_due: 0L,
     trash_blocked: false, root_due: 0L, idle_commits: -1, work: Work::{ listed: 0, hashed: 0, copied_bytes: 0L, checked: 0, projected: 0, batches: 0 },
@@ -760,22 +786,6 @@ fn Host::finish_jobs(self : Host) -> Unit {
             Failed(why) => Some(why)
             _ => Some(Trouble::Io("unexpected store result"))
           }
-          if stage.defer_sync || problem.is_some() {
-            stored.push(stage)
-            results.push(problem)
-          } else {
-            self.awaiting_flush.push(stage)
-          }
-        }
-      }
-      FlushFor(stages) => {
-        self.flushing_stores = false
-        let problem = match outcome {
-          StoresFlushed => None
-          Failed(why) => Some(why)
-          _ => Some(Trouble::Io("unexpected store barrier result"))
-        }
-        for stage in stages {
           stored.push(stage)
           results.push(problem)
         }
@@ -789,7 +799,7 @@ fn Host::finish_jobs(self : Host) -> Unit {
 fn Host::finish(self : Host, purpose : Purpose, outcome : Outcome) -> Result[Unit, String] {
   match purpose {
     HashFor(found) => self.hashed(found, outcome)
-    StoreFor(_) | FlushFor(_) => Err("unexpected storage completion")
+    StoreFor(_) => Err("unexpected storage completion")
     CopyFor(digest, token, sources) => {
       let taken = self.copied(digest, token, outcome)
       self.release(sources)
@@ -832,7 +842,18 @@ fn Host::flush_writes(self : Host) -> Result[Unit, String] {
         pending.defer_sync = chunk.index == 0 && chunk.offset == 0L && chunk.data.length().to_int64() == size &&
         crypto_accel::blake3(chunk.data.to_bytes()) == pending.digest
       }
-      if !pending.defer_sync { self.live_stages.set(name, LiveStage::{ hash: crypto_accel::Blake3Hasher::new(), bytes: 0L, stat: None }) }
+      if !pending.defer_sync { self.live_stages.set(name, LiveStage::{ hash: crypto_accel::Blake3Hasher::new(), bytes: 0L, stat: None, ahead: Map::new(), ahead_bytes: 0L }) }
+    }
+    // Sort once for both the disk writes and the hash. Chunks usually arrive in order.
+    let chunks = pending.chunks
+    for i in 1..<chunks.length() {
+      let chunk = chunks[i]
+      let mut at = i
+      while at > 0 && chunks[at - 1].offset > chunk.offset {
+        chunks[at] = chunks[at - 1]
+        at = at - 1
+      }
+      chunks[at] = chunk
     }
     self.writes.remove(name)
     self.storing.set(name, true)
@@ -872,16 +893,12 @@ fn Host::stored(self : Host, stages : Array[Pending], failed : Array[Option[Trou
         self.stage_sealed(digest)?
         continue
       }
-      guard self.index.blob_size(digest)? is Some((_, count)) else { return Err("chunk without a manifest") }
+      guard self.index.blob_size(digest)? is Some((size, count)) else { return Err("chunk without a manifest") }
       let bits = self.index.stage_bits(digest)?.unwrap_or(Bytes::new((count + 7) / 8))
       for chunk in stages[i].chunks {
-        if self.live_stages.get(name) is Some(live) {
-          if chunk.offset == live.bytes && !bit(bits, chunk.index) {
-            live.hash.update(chunk.data.to_bytes())
-            live.bytes = live.bytes + chunk.data.length().to_int64()
-          } else {
-            self.live_stages.remove(name)
-          }
+        if !bit(bits, chunk.index) && self.live_stages.get(name) is Some(live) &&
+        !live.record(chunk.offset, chunk.data, size) {
+          self.live_stages.remove(name)
         }
         set_bit(bits, chunk.index)
       }
@@ -945,7 +962,7 @@ fn Host::flush_unpublished(self : Host) -> Unit {
     pending.defer_sync = false
     stages.push(pending)
     writes.push(StageWrite::{ digest: pending.digest.to_imm(), create: false, defer_sync: false, chunks: [].to_imm() })
-    self.live_stages.set(name, LiveStage::{ hash: crypto_accel::Blake3Hasher::new(), bytes: 0L, stat: None })
+    self.live_stages.set(name, LiveStage::{ hash: crypto_accel::Blake3Hasher::new(), bytes: 0L, stat: None, ahead: Map::new(), ahead_bytes: 0L })
   }
   self.start(Store(writes.to_imm()), StoreFor(stages))
 }
@@ -958,7 +975,7 @@ fn Host::stage_full(self : Host, digest : Bytes) -> Result[Unit, String] {
   guard self.index.blob_size(digest)? is Some((size, _)) else { return Ok(()) }
   let live = self.live_stages.get(name)
   self.live_stages.remove(name)
-  if live is Some(prefix) && prefix.bytes == size && prefix.hash.finalize() == digest &&
+  if live is Some(prefix) && prefix.ahead.length() == 0 && prefix.bytes == size && prefix.hash.finalize() == digest &&
   self.fs.stat(stage_name(digest)) is Ok(stat) && prefix.stat == Some(stat) && stat.size == size {
     self.index.seal_stage(digest, stat.mtime_ns)?
     return self.stage_sealed(digest)
@@ -1483,12 +1500,7 @@ pub fn Host::tick(self : Host, now_ms : Int64) -> Bool {
       if self.writes.get(name) is Some(pending) { self.answer_chunks(pending, false) }
       self.writes.remove(name)
     }
-    for pending in self.awaiting_flush {
-      self.storing.remove(hex(pending.digest))
-      self.answer_chunks(pending, false)
-    }
-    while self.awaiting_flush.pop().is_some() {}
-    if !self.publishing && !self.flushing_stores {
+    if !self.publishing {
       for name in self.unflushed.keys() {
         if self.unflushed.get(name) is Some(pending) { self.answer_chunks(pending, false) }
         self.unflushed.remove(name)
@@ -1504,12 +1516,6 @@ pub fn Host::tick(self : Host, now_ms : Int64) -> Bool {
 fn Host::advance(self : Host) -> Result[Unit, String] {
   self.answer_asked()?
   self.flush_writes()?
-  if !self.flushing_stores && self.awaiting_flush.length() > 0 {
-    let stages = self.awaiting_flush.copy()
-    while self.awaiting_flush.pop().is_some() {}
-    self.flushing_stores = true
-    self.start(FlushStores, FlushFor(stages))
-  }
   if !self.root_ok {
     if self.now_ms < self.root_due && self.root_due - self.now_ms <= 1000L { return Ok(()) }
     self.root_due = self.now_ms + 1000L

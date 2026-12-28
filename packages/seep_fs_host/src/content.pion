@@ -9,7 +9,6 @@ enum Job {
   Hash(String, Stat)
   ///| Write the chunks and sync any stages that will not be published immediately.
   Store(ImmArray[StageWrite])
-  FlushStores
   ///| Fill the stage of a manifest: first with chunks whose place in a file is known, then from files
   ///| that may hold some of the rest.
   Copy(ImmBytes, ImmBytes, ImmBytes, ImmArray[Piece], ImmArray[String])
@@ -46,7 +45,6 @@ enum Outcome {
   Hashed(ImmBytes, ImmBytes)
   ///| What went wrong with each stage.
   Stored(ImmArray[Option[Trouble]])
-  StoresFlushed
   ///| Chunks now in the stage, how many bytes were read to find them, and the files that could not be
   ///| read though chunks are still missing.
   Copied(ImmBytes, Int64, ImmArray[String])
@@ -130,10 +128,6 @@ fn run_job(fs : dyn Vfs, job : Job) -> Outcome {
   let result = match job {
     Hash(path, stat) => hash_file(fs, path, stat)
     Store(stages) => store_chunks(fs, stages)
-    FlushStores => match fs.flush_drive() {
-      Ok(_) => Ok(StoresFlushed)
-      Err(e) => Err(e)
-    }
     Copy(digest, packed, bits, pieces, sources) => copy_chunks(fs, digest.to_bytes(), packed.to_bytes(), bits.to_bytes(), pieces, sources)
     Seal(digest, size, packed) => seal(fs, digest.to_bytes(), size, packed.to_bytes())
     Read(_, path, offset, len, expected) => read_chunk(fs, path, offset, len, expected)
@@ -225,16 +219,21 @@ fn flush_stage(fs : dyn Vfs, name : String, created : Bool) -> Result[Unit, fs_o
 fn store_chunks(fs : dyn Vfs, stages : ImmArray[StageWrite]) -> Result[Outcome, fs_ops::FsError] {
   let results : Array[Option[Trouble]] = []
   let mut created = false
+  let mut needs_flush = false
   for stage in stages {
     if !stage.defer_sync {
       if stage.create || stage.chunks.length() == 0 { created = true }
     }
     results.push(match store_stage(fs, stage) {
-      Ok(_) => None
+      Ok(_) => {
+        if !stage.defer_sync { needs_flush = true }
+        None
+      }
       Err(e) => Some(trouble(e))
     })
   }
   if created { fs.sync_dir("")? }
+  if needs_flush { fs.flush_drive()? }
   Ok(Stored(results.to_imm()))
 }
 

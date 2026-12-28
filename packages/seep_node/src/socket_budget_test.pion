@@ -4,6 +4,7 @@ import "base64"
 import "dstate_sync"
 import "fs_ops"
 import "netaddr"
+import "os"
 import "quic"
 import "seep"
 import "seep_p2p"
@@ -11,13 +12,15 @@ import "seep_quic"
 import "udp"
 
 ///| A transfer that brings nothing new for this long has stalled. The pauses that belong to it (the
-///| handshake, a page being merged and flushed to the disk) take a fraction of that on a busy machine.
+///| handshake, a page being merged) take a fraction of that. Like all budgets here it goes by an `OwnClock`.
 let stall_budget_ms : Int64 = 2500L
-///| Loopback throughput regression gate (4 MB/s). Measured medians reach ~59 MB/s on idle hosts
-///| and stay above 11.5 MB/s under moderate-to-heavy load; 4000 KB/s leaves headroom for
-///| Windows/Linux/macOS CI runner jitter while catching regressions such as an unopened window
-///| or single-datagram polling stalls.
+///| Loopback throughput regression gate (4 MB/s). Measured medians reach ~59 MB/s on idle hosts;
+///| 4000 KB/s leaves headroom for the slower processors of Windows/Linux/macOS CI runners, so only
+///| what makes a transfer take several times as long goes below it.
 let min_kb_per_s : Int64 = 4000L
+///| How much of the content a commit brings at least, on average. Each waits for the disk, and no budget
+///| of time sees that.
+let min_bytes_per_commit : Int64 = 262144L
 ///| The window a peer grants to one stream. A congestion window beyond it is no estimate of anything.
 let max_cwnd_bytes : Int64 = 4194304L
 ///| What has to arrive to count as progress: more than keep-alives, probes and acknowledgements bring
@@ -50,16 +53,55 @@ fn bulk_delta(actor : Bytes, n : Int, size : Int) -> dstate_sync::DeltaBatch {
   dstate_sync::extract_delta_ctx(st, dstate_sync::DotContext::new())
 }
 
-///| A node on a free port of `ip`.
-fn node_on(w : World, id : seep::DeviceIdentity, store : NodeStore, seed : Int, ip : udp::IpAddr) -> SeepNode {
+///| The time by which nodes live that all run on one thread: what that computes, and what it waits for their
+///| timers. The rest is up to the machine: a flush may last until the disk has what other programs wrote, too,
+///| and a processor may be somebody else's (in CI one `poll` took 1.8 s). By the clock on the wall that would
+///| use up a budget, and a node would take its peer for gone. Nor does it count how long a datagram took that
+///| ended a wait, since this very thread had sent it by then.
+struct OwnClock {
+  w : World
+  ///| What it says more than the thread has computed.
+  mut more_us : Int64
+}
+
+///| It begins at what the clock on the wall says.
+fn OwnClock::new(w : World) -> OwnClock {
+  let clock = OwnClock::{ w, more_us: 0L }
+  clock.more_us = now_us() - clock.now_us()
+  clock
+}
+
+fn OwnClock::now_us(self : OwnClock) -> Int64 {
+  match os::thread_cpu_ns(self.w) {
+    Ok(ns) => ns / 1000L + self.more_us
+    Err(e) => panic(e.to_string())
+  }
+}
+
+///| Wait for a datagram, for a timer of `nodes`, or until `limit`.
+fn OwnClock::wait(self : OwnClock, poller : udp::UdpPoller, events : Array[udp::UdpEvent], nodes : Array[SeepNode], limit : Int64) -> Unit {
+  let mut due = limit
+  for node in nodes { due = due.min(node.next_timeout_us().unwrap_or(due)) }
+  let pause = (due - self.now_us()).max(0L)
+  let from = now_us()
+  if udp_ok(poller.wait_into_us(events, pause)) == 0 {
+    // Of how late the system ends it no more than a millisecond.
+    self.more_us = self.more_us + (now_us() - from).min(pause + 1000L)
+  }
+}
+
+///| A node on a free port of `ip`, that begins at `now`.
+fn node_on(w : World, id : seep::DeviceIdentity, store : NodeStore, seed : Int, ip : udp::IpAddr, now : Int64) -> SeepNode {
   let entropy = NodeTestEntropy::{ state: (seed.to_int64().to_uint64() + 1UL) * 0x9e3779b97f4a7c15UL }
-  ok(SeepNode::start(w, NodeConfig::new(make_secret_for(id)), store, entropy, udp::SocketAddr::new(ip, 0), now_us()))
+  ok(SeepNode::start(w, NodeConfig::new(make_secret_for(id)), store, entropy, udp::SocketAddr::new(ip, 0), now))
 }
 
 ///| Two nodes with stores on the disk. `a` holds everything, `b` nothing.
 struct Transfer {
   a : SeepNode
   b : SeepNode
+  ///| Of both.
+  clock : OwnClock
   id_b : seep::DeviceIdentity
   group : Bytes
   dir : String
@@ -83,18 +125,19 @@ fn make_transfer(
   let id_b = make_identity(domain, seed + 100)
   let (roster, keys) = make_group(domain, id_a, id_b, seed + 200)
   let group = roster.group_id()
-  let a = node_on(w, id_a, ok(NodeStore::open(dir + "/a.db")), seed + 1, udp::IpAddr::localhost_v4())
-  let b = node_on(w, id_b, ok(NodeStore::open(dir + "/b.db")), seed + 2, b_ip)
-  let _ = ok(a.add_group(GroupConfig::{ domain, identity: id_a, roster, keys }, now_us()))
-  let _ = ok(b.add_group(GroupConfig::{ domain, identity: id_b, roster, keys }, now_us()))
+  let clock = OwnClock::new(w)
+  let a = node_on(w, id_a, ok(NodeStore::open(dir + "/a.db")), seed + 1, udp::IpAddr::localhost_v4(), clock.now_us())
+  let b = node_on(w, id_b, ok(NodeStore::open(dir + "/b.db")), seed + 2, b_ip, clock.now_us())
+  let _ = ok(a.add_group(GroupConfig::{ domain, identity: id_a, roster, keys }, clock.now_us()))
+  let _ = ok(b.add_group(GroupConfig::{ domain, identity: id_b, roster, keys }, clock.now_us()))
   let actor = id_a.device_card().actor_id()
-  ok(a.apply_local_delta(w, group, bulk_delta(actor, rows, row_size), now_us()))
+  ok(a.apply_local_delta(w, group, bulk_delta(actor, rows, row_size), clock.now_us()))
   let blob = det_bytes(seed + 3, blob_size)
-  let manifest = ok(a.put_local_blob(w, group, blob, now_us()))
+  let manifest = ok(a.put_local_blob(w, group, blob, clock.now_us()))
   guard manifest.blob_ref() is Ok(reference) else { panic("reference") }
-  ok(a.apply_local_delta(w, group, make_blob_delta(actor, rows.to_int64() + 1L, "file", "content", reference), now_us()))
+  ok(a.apply_local_delta(w, group, make_blob_delta(actor, rows.to_int64() + 1L, "file", "content", reference), clock.now_us()))
   Transfer::{
-    a, b, id_b, group, dir, blob,
+    a, b, clock, id_b, group, dir, blob,
     digest: manifest.digest,
     payload: rows.to_int64() * row_size.to_int64() + blob_size.to_int64(),
   }
@@ -105,8 +148,12 @@ struct Measured {
   mut synced : Bool
   mut elapsed_ms : Int64
   mut max_stall_ms : Int64
-  ///| The longest a single `poll` took: work and the disk, not the network.
+  ///| The same as `elapsed_ms` by the clock on the wall, and the longest a single `poll` took by that:
+  ///| work and the disk, not the network.
+  mut wall_ms : Int64
   mut max_poll_ms : Int64
+  ///| Of `b`.
+  mut commits : Int64
   ///| UDP payload that reached `b`.
   mut received : UInt64
   mut stream_resets : Int
@@ -135,10 +182,11 @@ fn mb_per_s(bytes : Int64, ms : Int64) -> String {
 fn Measured::line(self : Measured, name : String, payload : Int64) -> String {
   "seep_budget run=" + name + " synced=" + self.synced.to_string() + " payload_kb=" + (payload / 1000L).to_string() +
   " elapsed_ms=" + self.elapsed_ms.to_string() + " logical_mb_s=" + mb_per_s(if self.synced { payload } else { 0L }, self.elapsed_ms) +
-  " udp_mb_s=" + mb_per_s(self.received.to_int64(), self.elapsed_ms) + " max_stall_ms=" + self.max_stall_ms.to_string() + " max_poll_ms=" + self.max_poll_ms.to_string() +
+  " udp_mb_s=" + mb_per_s(self.received.to_int64(), self.elapsed_ms) + " max_stall_ms=" + self.max_stall_ms.to_string() +
+  " wall_ms=" + self.wall_ms.to_string() + " max_poll_ms=" + self.max_poll_ms.to_string() +
   " stream_resets=" + self.stream_resets.to_string() + " peak_cwnd_kb=" + (self.peak_cwnd / 1024L).to_string() +
   " packets_sent=" + self.packets_sent.to_string() + " packets_lost=" + self.packets_lost.to_string() +
-  " db_kb=" + self.db_kb.to_string() + " wal_kb=" + self.wal_kb.to_string()
+  " commits=" + self.commits.to_string() + " db_kb=" + self.db_kb.to_string() + " wal_kb=" + self.wal_kb.to_string()
 }
 
 fn udp_ok[T](result : Result[T, udp::UdpError]) -> T {
@@ -152,12 +200,6 @@ fn test_poller() -> udp::UdpPoller {
   udp_ok(udp::UdpPoller::new())
 }
 
-fn wait_for_nodes(poller : udp::UdpPoller, events : Array[udp::UdpEvent], nodes : Array[SeepNode], limit : Int64) -> Unit {
-  let mut due = limit
-  for node in nodes { due = due.min(node.next_timeout_us().unwrap_or(due)) }
-  let _ = udp_ok(poller.wait_into_us(events, (due - now_us()).max(0L)))
-}
-
 ///| Connect the pair, with `b` at `at`, and drive it until `b` has everything, it stalls or `limit_ms` is
 ///| over. `carry` runs after each poll and moves what a link between the nodes holds.
 fn Transfer::run(
@@ -168,10 +210,12 @@ fn Transfer::run(
   link : Option[ImpairedLink],
 ) -> Measured {
   let m = Measured::{
-    synced: false, elapsed_ms: 0L, max_stall_ms: 0L, max_poll_ms: 0L, received: 0UL, stream_resets: 0, connections: 0, peak_cwnd: 0L,
-    packets_sent: 0UL, packets_lost: 0UL, db_kb: 0L, wal_kb: 0L,
+    synced: false, elapsed_ms: 0L, max_stall_ms: 0L, wall_ms: 0L, max_poll_ms: 0L, commits: 0L, received: 0UL, stream_resets: 0,
+    connections: 0, peak_cwnd: 0L, packets_sent: 0UL, packets_lost: 0UL, db_kb: 0L, wal_kb: 0L,
   }
-  let start = now_us()
+  let _ = raw(self.b.store.db.drain_commits())
+  let begun = now_us()
+  let start = self.clock.now_us()
   let addr = seep_quic::EndpointAddr::new(self.b.id()).with_addrs([at])
   ok(self.a.add_peer(w, addr, Some(self.id_b.device_card().fingerprint()), [self.group], start))
   let mut progress_us = start
@@ -187,9 +231,9 @@ fn Transfer::run(
   while !m.synced && m.elapsed_ms < limit_ms && m.max_stall_ms < stall_budget_ms {
     for node in [self.a, self.b] {
       let from = now_us()
-      ok(node.poll(w, from))
+      ok(node.poll(w, self.clock.now_us()))
       m.max_poll_ms = max_of(m.max_poll_ms, (now_us() - from) / 1000L)
-      if link is Some(path) { path.carry() }
+      if link is Some(path) { path.carry(self.clock.now_us()) }
     }
 
     let mut sent = 0UL
@@ -214,7 +258,7 @@ fn Transfer::run(
     m.packets_lost = lost
     m.synced = self.b.is_peer_synchronized(self.group, self.a.id()) &&
     ok(self.b.has_complete_blob(self.group, self.digest))
-    let now = now_us()
+    let now = self.clock.now_us()
     m.max_stall_ms = max_of(m.max_stall_ms, (now - progress_us) / 1000L)
     if m.received >= received + progress_bytes {
       received = m.received
@@ -224,9 +268,11 @@ fn Transfer::run(
     if !m.synced {
       let end = (start + limit_ms * 1000L).min(progress_us + stall_budget_ms * 1000L)
       let due = match link { Some(path) => path.deadline(end); None => end }
-      wait_for_nodes(poller, events, [self.a, self.b], due)
+      self.clock.wait(poller, events, [self.a, self.b], due)
     }
   }
+  m.wall_ms = (now_us() - begun) / 1000L
+  m.commits = raw(self.b.store.db.drain_commits())
   ok(self.a.unregister_poller(poller))
   ok(self.b.unregister_poller(poller))
   poller.close()
@@ -250,6 +296,7 @@ fn Transfer::check(self : Transfer, m : Measured, line : String) -> Unit {
     "one stream of one connection carries everything: " + line,
   )
   expect(m.peak_cwnd <= max_cwnd_bytes, "the congestion window ran away: " + line)
+  expect(m.commits * min_bytes_per_commit <= self.payload, "too many commits, each of which waits for the disk: " + line)
   // The write-ahead log holds the largest commit and what came before the next checkpoint.
   let payload_kb = self.payload / 1024L
   expect(m.db_kb <= payload_kb * 2L, "the database outgrew its content: " + line)
@@ -257,8 +304,8 @@ fn Transfer::check(self : Transfer, m : Measured, line : String) -> Unit {
 }
 
 fn Transfer::close(self : Transfer, w : World) -> Unit {
-  self.a.close(w, now_us())
-  self.b.close(w, now_us())
+  self.a.close(w, self.clock.now_us())
+  self.b.close(w, self.clock.now_us())
 }
 
 fn net_addr(socket : udp::UdpSocket) -> netaddr::SocketAddr {
@@ -339,9 +386,8 @@ fn ImpairedLink::roll(self : ImpairedLink, permille : Int) -> Bool {
   ((self.state >> 33) % 1000UL).to_int() < permille
 }
 
-fn ImpairedLink::take(self : ImpairedLink, socket : udp::UdpSocket, to_b : Bool) -> Unit {
+fn ImpairedLink::take(self : ImpairedLink, socket : udp::UdpSocket, to_b : Bool, now : Int64) -> Unit {
   while socket.recv(self.recv) is Ok(count) && count > 0 {
-    let now = now_us()
     for i in 0..<count {
       let lost = self.roll(self.loss_permille)
       let overtaken = self.roll(self.reorder_permille)
@@ -358,9 +404,8 @@ fn ImpairedLink::take(self : ImpairedLink, socket : udp::UdpSocket, to_b : Bool)
 }
 
 ///| Send what is due, and return the rest.
-fn ImpairedLink::release(self : ImpairedLink, waiting : Array[Underway]) -> Array[Underway] {
+fn ImpairedLink::release(self : ImpairedLink, waiting : Array[Underway], now : Int64) -> Array[Underway] {
   let rest : Array[Underway] = []
-  let now = now_us()
   for d in waiting {
     if d.due_us > now {
       rest.push(d)
@@ -373,11 +418,11 @@ fn ImpairedLink::release(self : ImpairedLink, waiting : Array[Underway]) -> Arra
   rest
 }
 
-fn ImpairedLink::carry(self : ImpairedLink) -> Unit {
-  self.take(self.front, true)
-  self.take(self.back, false)
-  self.underway = self.release(self.underway)
-  self.late = self.release(self.late)
+fn ImpairedLink::carry(self : ImpairedLink, now : Int64) -> Unit {
+  self.take(self.front, true, now)
+  self.take(self.back, false, now)
+  self.underway = self.release(self.underway, now)
+  self.late = self.release(self.late, now)
 }
 
 fn ImpairedLink::deadline(self : ImpairedLink, limit : Int64) -> Int64 {
@@ -424,6 +469,8 @@ struct Restarts {
   stays : SeepNode
   mut moves : SeepNode
   mut round : Int
+  ///| One for all that run side by side.
+  clock : OwnClock
   mut begun_us : Int64
   ///| What each had stored once it wrote its own row of the round.
   mut stored : (Int, Int)
@@ -433,11 +480,11 @@ struct Restarts {
 
 ///| Restarts in a row, each while the peer still remembers the connection before.
 let restart_rounds : Int = 3
-///| How long a round may take when the peer was told of the end, and when it was not.
-let close_budget_ms : Int64 = 2500L
-let silent_budget_ms : Int64 = 3000L
+///| How long a round may take, whether the peer was told of the end or not. The longest takes 0.6 s, and 1 s
+///| more when a packet of the handshake gets lost. A pause of 3 s before the next dial is a mistake.
+let restart_budget_ms : Int64 = 2000L
 
-fn Restarts::new(w : World, dir : String, seed : Int, moves_first : Bool, is_silent : Bool) -> Restarts {
+fn Restarts::new(w : World, dir : String, clock : OwnClock, seed : Int, moves_first : Bool, is_silent : Bool) -> Restarts {
   let domain = test_domain()
   let (low, high) = make_ordered_identities(w, domain, seed, seed + 100)
   let (id_moves, id_stays) = if moves_first { (low, high) } else { (high, low) }
@@ -447,26 +494,28 @@ fn Restarts::new(w : World, dir : String, seed : Int, moves_first : Bool, is_sil
   on_disk(fs_ops::mkdir_exclusive(own))
   let group = roster.group_id()
   let ip = udp::IpAddr::localhost_v4()
-  let stays = node_on(w, id_stays, ok(NodeStore::open_in_memory()), seed + 1, ip)
-  let moves = node_on(w, id_moves, ok(NodeStore::open(own + "/moves.db")), seed + 2, ip)
-  let _ = ok(stays.add_group(GroupConfig::{ domain, identity: id_stays, roster, keys }, now_us()))
+  let stays = node_on(w, id_stays, ok(NodeStore::open_in_memory()), seed + 1, ip, clock.now_us())
+  let moves = node_on(w, id_moves, ok(NodeStore::open(own + "/moves.db")), seed + 2, ip, clock.now_us())
+  let _ = ok(stays.add_group(GroupConfig::{ domain, identity: id_stays, roster, keys }, clock.now_us()))
   let run = Restarts::{
-    name, domain, id_stays, id_moves, roster, keys, group, dir: own, seed, is_silent, stays, moves, round: 0, begun_us: now_us(), stored: (0, 0), took: [], max_poll_ms: 0L,
+    name, domain, id_stays, id_moves, roster, keys, group, dir: own, seed, is_silent, stays, moves, round: 0, clock, begun_us: clock.now_us(),
+    stored: (0, 0), took: [], max_poll_ms: 0L,
   }
   run.join(w)
   // The one that stays dials too, so later it keeps trying an address where nobody listens any more.
-  ok(stays.add_peer(w, moves.addr(), Some(id_moves.device_card().fingerprint()), [group], now_us()))
+  ok(stays.add_peer(w, moves.addr(), Some(id_moves.device_card().fingerprint()), [group], clock.now_us()))
   run
 }
 
 ///| The device that moves comes up, and both write something the other has never seen.
 fn Restarts::join(self : Restarts, w : World) -> Unit {
-  let _ = ok(self.moves.add_group(GroupConfig::{ domain: self.domain, identity: self.id_moves, roster: self.roster, keys: self.keys }, now_us()))
-  ok(self.moves.add_peer(w, self.stays.addr(), Some(self.id_stays.device_card().fingerprint()), [self.group], now_us()))
+  let now = self.clock.now_us()
+  let _ = ok(self.moves.add_group(GroupConfig::{ domain: self.domain, identity: self.id_moves, roster: self.roster, keys: self.keys }, now))
+  ok(self.moves.add_peer(w, self.stays.addr(), Some(self.id_stays.device_card().fingerprint()), [self.group], now))
   let n = self.round.to_string()
   let seq = self.round.to_int64() + 1L
-  ok(self.moves.apply_local_delta(w, self.group, make_text_delta(self.id_moves.device_card().actor_id(), seq, "moves/" + n, "v", "round " + n), now_us()))
-  ok(self.stays.apply_local_delta(w, self.group, make_text_delta(self.id_stays.device_card().actor_id(), seq, "stays/" + n, "v", "round " + n), now_us()))
+  ok(self.moves.apply_local_delta(w, self.group, make_text_delta(self.id_moves.device_card().actor_id(), seq, "moves/" + n, "v", "round " + n), now))
+  ok(self.stays.apply_local_delta(w, self.group, make_text_delta(self.id_stays.device_card().actor_id(), seq, "stays/" + n, "v", "round " + n), now))
   self.stored = self.deltas()
 }
 
@@ -478,13 +527,13 @@ fn Restarts::deltas(self : Restarts) -> (Int, Int) {
 fn Restarts::restart(self : Restarts, w : World, poller : udp::UdpPoller, token : Int) -> Unit {
   let old = self.moves.addr()
   self.round = self.round + 1
-  self.begun_us = now_us()
-  if self.is_silent { ok(self.moves.apply_net(w, now_us(), seep_p2p::NetCommand::SetUdpBlocked(true))) }
+  self.begun_us = self.clock.now_us()
+  if self.is_silent { ok(self.moves.apply_net(w, self.begun_us, seep_p2p::NetCommand::SetUdpBlocked(true))) }
   ok(self.moves.unregister_poller(poller))
-  self.moves.close(w, now_us())
+  self.moves.close(w, self.clock.now_us())
   // The last time it has lost its store, and gets back from the peer what it wrote itself.
   let store = if self.round == restart_rounds { NodeStore::open_in_memory() } else { NodeStore::open(self.dir + "/moves.db") }
-  self.moves = node_on(w, self.id_moves, ok(store), self.seed + 10 + self.round, udp::IpAddr::localhost_v4())
+  self.moves = node_on(w, self.id_moves, ok(store), self.seed + 10 + self.round, udp::IpAddr::localhost_v4(), self.clock.now_us())
   expect(self.moves.id() == old.id, "a restart keeps the identity")
   self.join(w)
   ok(self.moves.register_poller(poller, token, udp::EVENT_READ))
@@ -494,14 +543,14 @@ fn Restarts::restart(self : Restarts, w : World, poller : udp::UdpPoller, token 
 fn Restarts::step(self : Restarts, w : World, poller : udp::UdpPoller, token : Int) -> Unit {
   for node in [self.stays, self.moves] {
     let from = now_us()
-    ok(node.poll(w, from))
+    ok(node.poll(w, self.clock.now_us()))
     self.max_poll_ms = max_of(self.max_poll_ms, (now_us() - from) / 1000L)
   }
   if self.took.length() > self.round { return }
-  let ms = (now_us() - self.begun_us) / 1000L
+  let ms = (self.clock.now_us() - self.begun_us) / 1000L
   let (stays, moves) = self.deltas()
   expect(
-    ms < (if self.is_silent { silent_budget_ms } else { close_budget_ms }),
+    ms < restart_budget_ms,
     self.name + ": round " + self.round.to_string() + " took over " + ms.to_string() + " ms, the longest poll " + self.max_poll_ms.to_string() +
     " ms, deltas stored " + stays.to_string() + " and " + moves.to_string() + " after " + self.stored.0.to_string() + " and " + self.stored.1.to_string(),
   )
@@ -529,10 +578,11 @@ fn Restarts::shape(self : Restarts) -> String {
 
 test "three quick restarts in a row converge, closed or silent, for both orders of the keys" (w : World) {
   with_scratch(fn(dir) {
+    let clock = OwnClock::new(w)
     // Side by side, so the test takes as long as the slowest of them.
     let runs = [
-      Restarts::new(w, dir, 6600, true, false), Restarts::new(w, dir, 7000, true, true),
-      Restarts::new(w, dir, 7400, false, false), Restarts::new(w, dir, 7800, false, true),
+      Restarts::new(w, dir, clock, 6600, true, false), Restarts::new(w, dir, clock, 7000, true, true),
+      Restarts::new(w, dir, clock, 7400, false, false), Restarts::new(w, dir, clock, 7800, false, true),
     ]
     let poller = test_poller()
     let events : Array[udp::UdpEvent] = []
@@ -541,22 +591,22 @@ test "three quick restarts in a row converge, closed or silent, for both orders 
       ok(run.moves.register_poller(poller, 2 * i + 1, udp::EVENT_READ))
     }
     // Setting up is not a part of the first round.
-    for run in runs { run.begun_us = now_us() }
+    for run in runs { run.begun_us = clock.now_us() }
     let mut left = runs.length()
     while left > 0 {
       left = 0
       let nodes : Array[SeepNode] = []
-      let mut due = now_us() + silent_budget_ms * 1000L
+      let mut due = clock.now_us() + restart_budget_ms * 1000L
       for i, run in runs {
         run.step(w, poller, 2 * i + 1)
         if !run.is_done() {
           left = left + 1
-          due = due.min(run.begun_us + (if run.is_silent { silent_budget_ms } else { close_budget_ms }) * 1000L)
+          due = due.min(run.begun_us + restart_budget_ms * 1000L)
         }
         nodes.push(run.stays)
         nodes.push(run.moves)
       }
-      if left > 0 { wait_for_nodes(poller, events, nodes, due) }
+      if left > 0 { clock.wait(poller, events, nodes, due) }
     }
     let shapes : Array[String] = []
     for run in runs {
@@ -568,23 +618,28 @@ test "three quick restarts in a row converge, closed or silent, for both orders 
       )
       shapes.push(run.shape())
     }
-    // Neither side dials, drops or opens anything once they agree.
-    let end = now_us() + 1000000L
+    // Neither side dials, drops or opens anything once they agree, and the loop sleeps nearly all the time.
+    let end = clock.now_us() + 1000000L
     let nodes : Array[SeepNode] = []
     for run in runs {
       nodes.push(run.stays)
       nodes.push(run.moves)
     }
-    while now_us() < end {
+    let mut rounds = 0
+    while clock.now_us() < end {
       for i, run in runs { run.step(w, poller, 2 * i + 1) }
-      wait_for_nodes(poller, events, nodes, end)
+      clock.wait(poller, events, nodes, end)
+      rounds = rounds + 1
     }
     poller.close()
+    io_println(w, "seep_budget run=restart_settled rounds=" + rounds.to_string())
+    // It takes some ten rounds. One node that always asks for the next poll at once makes thousands of them.
+    expect(rounds <= 200, "nodes that agree were polled " + rounds.to_string() + " times in a second")
     for i, run in runs {
       expect(run.shape() == shapes[i], run.name + " did not settle: " + shapes[i] + " became " + run.shape())
       expect(run.stays.is_peer_connected(run.moves.id()) && run.moves.is_peer_connected(run.stays.id()), run.name + ": connected")
-      run.stays.close(w, now_us())
-      run.moves.close(w, now_us())
+      run.stays.close(w, clock.now_us())
+      run.moves.close(w, clock.now_us())
     }
   })
 }

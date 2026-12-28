@@ -160,8 +160,9 @@ async function fullRangeLevels(annex = false) {
  * range come squashed.
  */
 export async function decoderFor(stream, config) {
-  // Prefer a decoder that understands the edit list. AV1 can have only the browser's.
-  if (config?.severalRanges && !stream.onlyBrowser) return null;
+  // The browser would fail where an edit list goes on with a picture that it cannot start with, and an export would start
+  // again with FFmpeg after having made all before it.
+  if (config?.severalRanges && !config.rangesStandAlone && !stream.onlyBrowser) return null;
   if (typeof VideoDecoder === 'undefined') return null;
   const name = named(stream, config);
   if (name === null) return null;
@@ -1203,14 +1204,16 @@ export class Decoder {
     }
   }
 
-  /** Whether it takes the packet on. */
-  decode({ key, clean, ptsUs, durationUs, data, hidden = false }) {
+  /** Whether it takes the packet on. `anew`: an edit list goes on elsewhere in the file with this one. */
+  decode({ key, clean, ptsUs, durationUs, data, hidden = false, anew = false }) {
     if (this.wantsKey) {
       if (!key) return false;
       // Safari can keep old references through flush(). Starting again at a non-IDR picture of
       // H.264 can then pick a reference with the same frame number from a previous part of the edit.
       if (this.wasFlushed && !clean && this.config.codec.startsWith('avc')) this.restart();
       this.begin(ptsUs);
+    } else if (anew) {
+      this.goOn(ptsUs, clean);
     } else if (ptsUs < this.startUs && (ptsUs + this.aheadUs < (this.aheadUs ? 1 : 0) || needsEarlier(this.config, data))) return false;
     if (this.avcc) data = normalizeBridgeChunk('h264', data, key, this.avcc);
     // The same time may be both visible and hidden on either side of an edit.
@@ -1232,6 +1235,16 @@ export class Decoder {
     this.aheadUs = startUs < 0 ? LEAD_US - startUs : this.config.hidden ? LEAD_US : 0;
     this.order?.close();
     this.order = this.depth === null ? null : new InOrder(this.depth, this.onPicture);
+  }
+
+  /**
+   * All pictures of the range before come first, and none behind this one can take them for its references. Nobody has to wait
+   * for that. The times go on from one range to the next, and with them the order.
+   */
+  goOn(startUs, clean) {
+    if (!clean && this.config.codec.startsWith('avc')) throw browserError('decode', new Error('a range without an IDR picture'));
+    this.startUs = startUs;
+    this.decoder.flush().catch(() => {}); // `onError` gets what went wrong
   }
 
   came(picture) {

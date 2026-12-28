@@ -1,4 +1,4 @@
-// Cuts a film, puts a caption on it and makes it quieter in WebKit, exports two like those of phones, and looks at what comes out
+// Cuts a film, puts a caption on it and makes it quieter in WebKit, exports three small ones, and looks at what comes out
 // with FFmpeg: the length, the number of pictures, whether each is the one that belongs there, and whether the sound is there from
 // the first moment on. It is the WebKit of macOS in a window of its own, not the Safari app.
 
@@ -16,7 +16,7 @@ const here = fileURLToPath(new URL('.', import.meta.url));
 const [W, H, FPS] = [640, 360, 25];
 const LIMIT_MS = 60_000;
 
-// Two films whose pictures are stored in another order than they are shown, each lighter than the one before: what a decoder gives in
+// Films whose pictures are stored in another order than they are shown, each lighter than the one before: what a decoder gives in
 // a wrong place shows. FFmpeg has no encoder of its own that makes them.
 const FILMS = {
   // In HEVC (x265), with 60 pictures a second in two layers of time. As in a phone's, only for both layers together it says how far the
@@ -39,6 +39,20 @@ const FILMS = {
     'ScoBsq8XlxSnIKk5DsogOIIC5PEoBg8g7YFTBTqQ+P8fSFoBTXVmTGHg/v+QQTYdSK+56dT700BsgYKCBihiOIAE44OKhT4bGBnYMl4/6Nmk8/fHD5B+4eT8nKK85JwKoF2MEPsEChKLC6CWg7BIUk',
     'kRNOyFFCCYQaK4BBwvMEcKgZMEUC3Qu8jiILwgGaFWCCLGApXnYkDlw/Qx0UkeLC4DdHMympuh7mSIAcpVIQU3SNwY5E8g5kXCskDMTwJfBhJWyflI9oKKFNvSlBJQWjbNTQXTIKCInG6Bab0osaAg',
     'BzkNcGQCMwcAjk0j0pEFAAA=',
+  ],
+  // In HEVC (x265) again, 24 pictures with key pictures 0 and 12, and three edits: 13 to 17, 2 to 6 and 14 to 19. Pictures 9 to 11
+  // are stored behind 12 and need some before it. Safari's decoder fails with them where the third edit goes back to 12, and so does
+  // the command line of FFmpeg 9.0.
+  joined: [
+    'H4sIAAAAAAACA81VX2hTVxj/nXs7VkttY9vNVLvsVtrgBu006LYHC1knmIoDJ63dxtD8uTftxXuTmHMNnTC9oi8iG5s1glRHFM3D1PrS0k42zKQP6ouhsIljjCSDMtiLMoKyGWLOzb3NbXWyxx3ul3O+3/',
+    'ed3/n+nEMAdIS1z2IyjaoABzbLNOpRY5s2AhyvigENwJr15Fpfa+rPn3oPl+Xey+95X/esSM+l7/9Q8AJo4Ui2c6Bw0r995JL3r1OzkxcyAFZyJLc1OaYkz5R0spYBILmu0qET8/7x38kXJhCeLm3ryphA',
+    'G0ey3pNDn9/xOVvP3N65SNXMkdzN7qG9+68PWmRNILl08d5874BuYyv0DD/qGDeB9jfJlQ0f1x+f+9q9cGnPwcy721seXk03Te3wM8oWku/v3jX8ay2+JgfJu4v35t+qUTpIPtgz/MhlUbZyJHuEZfrRiD',
+    'v3T9+x3dODejW+/FxyLDKh/5b6xMt9ySCQ/MXSoRPjsdzd4zr3jQktTJe2uXOL0CscyaaqCa9uvz1bY3RwpNBvZBxZpHSAFIz4PsgsEjDMiHBCX0I6OzO0l+b8D89O6DVSV4X0Zveuw/uvuzM3hJnJ88Wj',
+    '3Vvu/3zu28yHxciNndUQC+li2ffdOxZbXUaNRhMAFDUxKmLJ4P+oXBkdBOyrDbLUa7nuxQsHB9Q1a/HAPgCfavuMM/ln2Tj9mZ3/5dwUAL+hbpFEjQLYJClUsxICcAtwWXtvAfXW+gEgmGs+qopyoMImqO',
+    'LymngAbMDQnKH0jIpK3LIkZFGye+6WRSnqC0RERWI+/BpVjoTZI0ioBqk9/C6xausQ41LYll7jgbgiVNfcL1QLKgBpoBoVbT5/jyZCG/+lRKwgfvgqqfosj8YdgURIUOTgmOftzc9rkLNcZtmMJkLvE8Jq',
+    '+ZUBux7gSenxY6CZT4HA6SWNpFxmDjzz4NnnSp5acR4Eb/QTssySahMCUvL0gOf7l1ICQ9gP33kBBC9vJT/Gp4Ksfw1hWVKMJByxAI2ZGTFpC2pxs42OI1akVDNabGXuNG6XgVNau26GrYFVmYoa44TgcD',
+    'idTARzNgVANlTjdFb31pn8DViqW+dy/xN7/fPsHVSjIVuNSC0vaFSjB+2dh/E28CqAVTZheCv7HzD115bpq03dknbWL5swfZ1pa6NaKGqLpwtA3wFRY89tsyoZMxud9qelinI8EIsp9mtaL1fe9VNMpIsY',
+    '3wYAAA==',
   ],
 };
 
@@ -120,7 +134,7 @@ export async function smoke(web, dir, open) {
       });
     });
     if (told.error) throw new Error(told.error);
-    const ms = Math.round((performance.now() - from) / 5);
+    const ms = Math.round((performance.now() - from) / 6);
     const [film, cut, captioned, quiet] = await Promise.all(['film', 'cut', 'captioned', 'quiet'].map((name) => pictures(join(dir, `${name}.mp4`))));
     const caption = await readFile(join(dir, 'caption.rgba'));
 
@@ -148,8 +162,9 @@ export async function smoke(web, dir, open) {
     const off = loud.slice(0, 297).map((is, i) => [i, is / (0.5 / 8 / Math.SQRT2)]).filter(([, is]) => is < 0.8 || is > 1.2);
     if (loud.length < 297 || off.length > 0) quieter.push(`its sound is not as loud as it has to be at ${off.slice(0, 5).map(([i, is]) => `${i * 10} ms (${is.toFixed(2)} of that)`).join(', ')}, ${off.length} times 10 ms of ${loud.length}`);
 
-    const [phone, trimmed] = await Promise.all(Object.keys(FILMS).map(async (name) => {
-      const [made, wanted] = await Promise.all([lights(join(dir, `${name}.mp4`)), lights(join(dir, `${name}-film.mp4`))]);
+    const joinedOf = [13, 14, 15, 16, 17, 2, 3, 4, 5, 6, 14, 15, 16, 17, 18, 19].map((n) => 5 + 10.5 * n);
+    const [phone, trimmed, joined] = await Promise.all(Object.keys(FILMS).map(async (name) => {
+      const [made, wanted] = await Promise.all([lights(join(dir, `${name}.mp4`)), name === 'joined' ? joinedOf : lights(join(dir, `${name}-film.mp4`))]);
       return made.length === wanted.length && made.every((light, i) => Math.abs(light - wanted[i]) <= 4) ? [] : [`its pictures are ${made.join(' ')} light, not ${wanted.join(' ')}`];
     }));
 
@@ -167,6 +182,7 @@ export async function smoke(web, dir, open) {
       ['quiet', 'a film made quieter', quieter],
       ['phone', 'a film with layers of time', phone],
       ['trimmed', 'a film whose beginning was cut off', trimmed],
+      ['joined', 'a film of several edits', joined],
     ].map(([key, name, wrong], n) => {
       const [how, bad] = byWhom(key);
       const all = [...bad, ...wrong];

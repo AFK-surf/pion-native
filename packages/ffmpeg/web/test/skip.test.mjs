@@ -7,7 +7,7 @@ import { before, test } from 'node:test';
 import { brotliDecompressSync, gunzipSync } from 'node:zlib';
 import { audioFilters, complete, jobParts, SOUND_RATE, videoFilters, withPictures } from '../src/edit.js';
 import { STEP } from '../src/ffmpeg.js';
-import { engineInNode, Film } from './node.mjs';
+import { engineInNode, Film, withEdits } from './node.mjs';
 
 // 6 s of 64 x 36 at 25 fps in open-GOP H.264 (-g 50 -bf 2): magenta up to 3 s, green up to 4 s, then blue. Its key pictures are at 0, 2 and 4 s.
 const FILM = [
@@ -268,6 +268,51 @@ test('an MP4 that breaks off keeps the index of just the whole pictures', () => 
       reader.close();
     }
   }
+});
+
+test('a decoder outside learns where an edit list goes on elsewhere, and whether it can start there', () => {
+  const read = (film, lengthUs) => {
+    const job = open(true, film, complete({ parts: [{ startUs: 0, endUs: lengthUs }] }, lengthUs));
+    const packets = [];
+    for (let step; step !== STEP.DONE; ) if ((step = job.step()) === STEP.PACKET) packets.push(job.packet());
+    job.close();
+    return packets;
+  };
+  // Of the key pictures at 0, 2 and 4 s only the first is an IDR picture.
+  const keys = read(blob, 6 * S).filter(({ key }) => key);
+  assert.deepEqual(keys.map(({ clean }) => clean), [true, false, false]);
+  const secondOf = ({ data }) => 2 * keys.findIndex((key) => Buffer.compare(key.data, data) === 0);
+  for (const [edits, standAlone, from] of [
+    [[[400, 0], [400, 1200]], true, [0]], // both from the same key picture
+    [[[400, 1200], [400, 0], [400, 1000]], true, [0, 0]],
+    [[[400, 0], [400, 3000]], false, [2]],
+    [[[400, 4400], [400, 0]], false, [0]],
+    [[[800, 1600]], false, []], // a single one, with a key picture in it
+  ]) {
+    const name = JSON.stringify(edits);
+    const film = new Film(new Uint8Array(withEdits(blob.bytes, edits)));
+    const reader = ff.openReader(film, { audio: false });
+    const { severalRanges, rangesStandAlone } = reader.config(0);
+    reader.close();
+    assert.deepEqual([severalRanges, rangesStandAlone], [edits.length > 1, standAlone], name);
+    const lengthUs = edits.reduce((sum, [ms]) => sum + ms * 1000, 0);
+    assert.deepEqual(read(film, lengthUs).filter(({ anew }) => anew).map(secondOf), from, name);
+  }
+
+  // Clips of two encoders, joined as they are, have a sample description each.
+  const one = withEdits(blob.bytes, [[400, 0], [400, 1200]]);
+  const list = one.lastIndexOf('stsd') - 4;
+  const entry = one.subarray(list + 16, list + one.readUInt32BE(list));
+  for (const type of ['moov', 'trak', 'mdia', 'minf', 'stbl', 'stsd']) {
+    const at = one.lastIndexOf(type, list + 4) - 4;
+    one.writeUInt32BE(one.readUInt32BE(at) + entry.length, at);
+  }
+  one.writeUInt32BE(2, list + 12);
+  const two = Buffer.concat([one.subarray(0, list + 16), entry, one.subarray(list + 16)]);
+  const reader = ff.openReader(new Film(new Uint8Array(two)), { audio: false });
+  const { severalRanges, rangesStandAlone } = reader.config(0);
+  reader.close();
+  assert.deepEqual([severalRanges, rangesStandAlone], [true, false]);
 });
 
 test('looking up cuts in one reader keeps the B pictures read past a cut, and can go back or jump ahead', () => {

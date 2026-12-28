@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import { launch } from './chrome.mjs';
-import { engineInNode, Film } from './node.mjs';
+import { engineInNode, Film, withEdits } from './node.mjs';
 import { serve } from '../serve.mjs';
 import { STEP } from '../src/ffmpeg.js';
 import { h264SpsInfo } from '../src/codecs.js';
@@ -1371,29 +1371,7 @@ async function twoEdits(name, { gop, bf, first, length, second, sound = false })
   await setEdits(name, [[length, first], [4000 - length, second]]);
 }
 
-async function setEdits(name, edits) {
-  const bytes = await readFile(at(name));
-  const box = (type) => bytes.indexOf(type, bytes.lastIndexOf('moov')) - 4;
-  const list = box('elst');
-  assert.equal(bytes.readUInt32BE(list), 28);
-  const shift = bytes.readUInt32BE(list + 20);
-
-  const duration = edits.reduce((sum, [length]) => sum + length, 0);
-  const entries = edits.map(([length, start]) => {
-    const entry = Buffer.from(bytes.subarray(list + 16, list + 28));
-    entry.writeUInt32BE(length, 0);
-    entry.writeInt32BE(start === null ? -1 : start + shift, 4);
-    return entry;
-  });
-  for (const type of ['moov', 'trak', 'edts', 'elst']) {
-    const pos = box(type);
-    bytes.writeUInt32BE(bytes.readUInt32BE(pos) + 12 * (edits.length - 1), pos);
-  }
-  bytes.writeUInt32BE(duration, box('mvhd') + 24);
-  bytes.writeUInt32BE(duration, box('tkhd') + 28);
-  bytes.writeUInt32BE(edits.length, list + 12);
-  await writeFile(at(name), Buffer.concat([bytes.subarray(0, list + 16), ...entries, bytes.subarray(list + 28)]));
-}
+const setEdits = async (name, edits) => writeFile(at(name), withEdits(await readFile(at(name)), edits));
 
 async function videoTimes(name) {
   const ff = await engineInNode();
@@ -1939,6 +1917,47 @@ test('seeking again across HEVC edits forgets the time of a buffered picture', a
       [316_667, 333_333, 1_169_350, 1_186_017]);
   } finally {
     reader.close();
+  }
+});
+
+test('the browser decodes a film of several MP4 edits, wherever in the file each goes on', async () => {
+  // Five pictures each. The first two edits begin with the same key picture, and the last shows some that an open group stores after the next one.
+  const far = [600, 520, 1560, 80, 1000, 880];
+  const hevc = (await exported('closed265.mp4', {}, { copy: 'never' })).decodedBy;
+  for (const [sample, starts, by] of [
+    ['closed264', far, 'browser'],
+    ['open264', [200, 40, 400], 'browser'],
+    ['open264', far, 'ffmpeg'], // most of its key pictures are no IDR pictures
+    ['closed265', far, hevc],
+    ['open265', far, hevc],
+  ]) {
+    const name = `${sample}-${starts.length}-edits.mp4`;
+    await writeFile(at(name), withEdits(await readFile(at(`${sample}-silent.mp4`)), starts.map((start) => [200, start])));
+    const wanted = starts.flatMap((start) => Array.from({ length: 5 }, (_, i) => start / 40 + i));
+    const original = await grey(at(`${sample}-silent.mp4`));
+    const off = (one, n) => original(n).reduce((sum, v, i) => sum + Math.abs(v - one[i]), 0);
+    const nearest = (one) => Array.from({ length: 48 }, (_, n) => off(one, n)).reduce((best, by, n, all) => (by < all[best] ? n : best), 0);
+
+    const out = await exported(name, {}, { copy: 'never' });
+    assert.deepEqual([out.decodedBy, out.fellBack], [by, null], name);
+    const made = await grey(out.path);
+    assert.deepEqual((await pictures(out.path)).map((_, i) => nearest(made(i))), wanted, name);
+    // The preview, asked for the first and the last one of each edit, but not in this order.
+    const order = wanted.map((_, i) => (i * 7) % wanted.length).filter((i) => i % 5 === 0 || i % 5 === 4);
+    const stills = await page.run(async (name, times) => {
+      const media = await load(name);
+      const canvas = new OffscreenCanvas(64, 64).getContext('2d', { willReadFrequently: true });
+      const stills = [];
+      for (const us of times) {
+        const bitmap = await media.frame(us);
+        canvas.drawImage(bitmap, 0, 0, 64, 64);
+        bitmap.close();
+        stills.push(Array.from(canvas.getImageData(0, 0, 64, 64).data.filter((_, i) => i % 4 === 1)));
+      }
+      await media.close();
+      return stills;
+    }, name, order.map((i) => i * 40_000 + 20_000));
+    assert.deepEqual(stills.map(nearest), order.map((i) => wanted[i]), `${name}: stills`);
   }
 });
 

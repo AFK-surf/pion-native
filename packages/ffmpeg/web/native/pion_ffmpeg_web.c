@@ -8198,6 +8198,10 @@ static int job_step(job_t *j, int for_sound, int64_t *info) {
             info[4] = (p->flags & AV_PKT_FLAG_KEY) != 0;
             info[5] = info[4] != 0 && is_no_leading_break(r->fmt->streams[p->stream_index]->codecpar, p);
             info[7] = (p->flags & AV_PKT_FLAG_DISCARD) != 0;
+            info[8] = j->several_ranges && is_video_edit_jump(r, p) && !same_video_range(r, p, &j->ahead);
+            if (j->several_ranges && p->size > 0) {
+                note_video_edit_pkt(r, p);
+            }
             // An edit can start between pictures. Its hidden key packet
             // supplies references, but the first visible picture is still
             // needed even when the cut ends before that picture's time.
@@ -11609,6 +11613,43 @@ static int64_t missing_from(const reader_t *r, AVStream *st, int64_t *hidden) {
     return from;
 }
 
+// The start of a packet, long enough for the headers and messages that go before its first slice.
+#define START_BYTES 4096
+// Each is read while the file is opened. No film that somebody cut has as many.
+#define MOST_STARTS 256
+
+// Whether a browser can decode each range of an edit list by itself. It refuses H.264 that does not begin with an IDR
+// picture, which the index does not tell from other key pictures. HEVC and the others start at each of theirs. It gets the
+// first configuration alone: clips of several encoders, joined as they are, have one each.
+static int starts_anew(const reader_t *r, AVStream *st) {
+    AVIOContext *io = r->fmt->pb;
+    if (((const MOVStreamContext *)st->priv_data)->stsd_count > 1) {
+        return 0;
+    }
+    if (st->codecpar->codec_id != AV_CODEC_ID_H264) {
+        return 1;
+    }
+    uint8_t *start = av_mallocz(START_BYTES + AV_INPUT_BUFFER_PADDING_SIZE);
+    const int64_t at = avio_tell(io);
+    const int n = avformat_index_get_entries_count(st), hidden_key = AVINDEX_KEYFRAME | AVINDEX_DISCARD_FRAME;
+    int all = start != NULL, starts = 0;
+    const AVIndexEntry *last = NULL;
+    for (int i = 0; all && i < n; i++) {
+        const AVIndexEntry *e = avformat_index_get_entry(st, i);
+        // See is_video_edit_jump. A chunk out of file order looks like a jump too: FFmpeg may get a film without need then.
+        int jumps = starts == 0 || (last->flags & hidden_key) == hidden_key || e->timestamp <= last->timestamp || e->pos <= last->pos;
+        if ((e->flags & AVINDEX_KEYFRAME) != 0 && jumps) {
+            AVPacket p = {.data = start, .size = FFMIN(e->size, START_BYTES)};
+            all = starts++ < MOST_STARTS && avio_seek(io, e->pos, SEEK_SET) == e->pos && avio_read(io, start, p.size) == p.size &&
+                  is_clean_break(st->codecpar, &p);
+        }
+        last = e;
+    }
+    avio_seek(io, at, SEEK_SET);
+    av_free(start);
+    return all;
+}
+
 // When the last packet ends that the index names, as if it were as long as the one before. The index of MP4 in fragments is
 // made of those that are there, whatever a list at the beginning of the file says of others.
 static int64_t indexed_until(const reader_t *r, AVStream *st) {
@@ -11655,6 +11696,7 @@ int64_t pion_ffmpeg_web_reader_config(int64_t h, int32_t index, uint8_t **out, i
         info[8] = missing_from(r, r->fmt->streams[index], &info[11]);
         info[9] = indexed_until(r, r->fmt->streams[index]);
         info[10] = par->codec_type == AVMEDIA_TYPE_VIDEO && several_ranges(r, r->fmt->streams[index]);
+        info[12] = info[10] && starts_anew(r, r->fmt->streams[index]);
         n = par->extradata_size;
         if (n > 0) {
             *out = malloc((size_t)n);

@@ -299,7 +299,6 @@ static void *hired_main(void *p) {
     int32_t n = atomic_load(&io->nhired);
     v->on = t_sched;
     v->on->seats = v;
-    if (io->strict && atomic_load_explicit(&io->cores, memory_order_relaxed) == 2) v->on->share_at = INT64_MAX;
     atomic_store(&v->on->seated, 1);
     v->next = io->seats; /* now, not by who hired it: it may sleep before that one goes on, and has to be found then */
     io->seats = v;
@@ -398,7 +397,6 @@ static void seat_take(group *g, seat *spare) {
     crews_over(t_sched); /* from here on they are not this thread's alone, */
     t_sched->nfar = t_sched->fewer = 0; /* and what it counted while they were is over */
     t_sched->seats = v;
-    t_sched->share_at = 0;
     atomic_store(&t_sched->seated, 1);
     v->next = io->seats;
     io->seats = v;

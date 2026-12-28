@@ -2484,6 +2484,23 @@ static int can_start(const AVCodecParameters *par, const AVPacket *p, int first)
            (is_clean_break(par, p) || (first && par->codec_id == AV_CODEC_ID_HEVC && slice_type(par, p) == 21));
 }
 
+// The first edit can begin between pictures. Its first visible
+// picture can fill that gap even after hidden references. Use the
+// minimum PTS of the whole edit: a key picture seen first in decode
+// order could have leading pictures that would be lost in a copy.
+static int first_edit_picture(const reader_t *r, const AVPacket *p, int64_t at_us) {
+    if (!is_container(r, "mov")) {
+        return 0;
+    }
+    const AVStream *st = r->fmt->streams[p->stream_index];
+    const MOVStreamContext *sc = st->priv_data;
+    if (!sc || sc->nb_video_edits < 2) {
+        return 0;
+    }
+    const MOVVideoEdit *edit = sc->video_edits;
+    return p->pts == edit->first && rel_us(r, st, edit->start) <= at_us + CUT_NEAR_US;
+}
+
 // Whether a keyframe has no leading pictures (neither RASL nor RADL) that follow it in decode order with pts < key.pts,
 // so a bridge decoder may stop early before feeding this packet without dropping leading frames.
 static int is_no_leading_break(const AVCodecParameters *par, const AVPacket *p) {
@@ -5366,13 +5383,18 @@ static int copy_video(job_t *j, AVPacket *p) {
         }
     }
     int hidden = (p->flags & AV_PKT_FLAG_DISCARD) != 0;
+    int64_t shown = t;
     if (!c->started) {
         if (hidden || t < want_start - CUT_NEAR_US) {
             c->earlier = 1;
             return 0;
         }
         int allow_first = j->part == 0 && !c->has_head_bridge;
-        if (t > want_start + (c->earlier || c->has_head_bridge ? CUT_NEAR_US : CUT_LATE_US) ||
+        // The cut may even end before that first picture's own timestamp.
+        if (!c->has_head_bridge && t > want_start && first_edit_picture(j->r, p, want_start)) {
+            shown = want_start;
+        }
+        if (shown > want_start + (c->earlier || c->has_head_bridge ? CUT_NEAR_US : CUT_LATE_US) ||
             !can_start(in->codecpar, p, allow_first)) {
             return web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: cut start does not land on a clean keyframe");
         }
@@ -5406,7 +5428,7 @@ static int copy_video(job_t *j, AVPacket *p) {
             }
         }
     }
-    if (hidden || (c->mode != PION_FFMPEG_JOB_COPY_ALL && t >= end_cut)) {
+    if (hidden || (c->mode != PION_FFMPEG_JOB_COPY_ALL && shown >= end_cut)) {
         if (hidden) {
             c->run_has_hidden = 1;
         }
@@ -9793,7 +9815,7 @@ static int cut_start(cut_t *c, int first) {
             }
             landed = landed == INT64_MAX && (p->flags & AV_PKT_FLAG_KEY) != 0 ? t : landed;
             shown |= t <= c->at_us + CUT_NEAR_US;
-            int is_first = !any && !hidden;
+            int is_first = !any;
             any = 1;
             if (t >= last) {
                 break; // from here on it was read before
@@ -9801,7 +9823,9 @@ static int cut_start(cut_t *c, int first) {
             if (!can_start(par, p, first)) {
                 continue;
             }
-            if (llabs(t - c->at_us) <= CUT_NEAR_US || (is_first && t > c->at_us && t <= c->at_us + CUT_LATE_US)) {
+            if (llabs(t - c->at_us) <= CUT_NEAR_US ||
+                (is_first && t > c->at_us && ((!hidden && t <= c->at_us + CUT_LATE_US) ||
+                                              first_edit_picture(c->r, p, c->at_us)))) {
                 c->decoded = dts;
                 c->place = c->reached;
                 return PION_FFMPEG_CUT_OK;
@@ -9934,9 +9958,11 @@ static int cut_next_to(cut_t *c, int n, int64_t *times) {
     int begun = resume;
     int rc = resume || (n == 0 && c->at_us <= AV_TIME_BASE) ? 0 : go_next_to(c);
     while (rc >= 0 && (rc = next_of_cut(c, &t, &dts)) > 0) {
-        if (!begun && (c->r->pkt->flags & AV_PKT_FLAG_KEY) != 0) {
+        // A short edit may leave only a hidden key picture, later than
+        // the next edit. Until a picture is shown, keep the earliest key.
+        if (!seen.n && (c->r->pkt->flags & AV_PKT_FLAG_KEY)) {
+            first = begun ? FFMIN(first, t) : t;
             begun = 1;
-            first = t;
         }
         if (begun && t >= first && !(c->r->pkt->flags & AV_PKT_FLAG_DISCARD)) {
             order_add(&seen, t);
@@ -10005,6 +10031,23 @@ static int has_sizes(const reader_t *r, AVStream *st) {
            !((const MOVContext *)r->fmt->priv_data)->frag_index.complete;
 }
 
+// As in mov_finalize_packet, composition offsets run over all samples,
+// even those hidden by the edit list.
+static int64_t indexed_pts(const MOVStreamContext *sc, const AVIndexEntry *e, unsigned *run, unsigned *sample) {
+    if (!e || e->timestamp == AV_NOPTS_VALUE || !sc->ctts_count) {
+        return e ? e->timestamp : AV_NOPTS_VALUE;
+    }
+    if (!sc->tts_data || *run >= sc->tts_count || !sc->tts_data[*run].count) {
+        return AV_NOPTS_VALUE;
+    }
+    int64_t pts = av_sat_add64(e->timestamp, av_sat_add64(sc->dts_shift, sc->tts_data[*run].offset));
+    if (++*sample == sc->tts_data[*run].count) {
+        ++*run;
+        *sample = 0;
+    }
+    return pts;
+}
+
 // The index is already in memory when the file is opened. Seeking to every cut instead may read an entire
 // group for each, even when the only key picture in the film is its first. Keep just the presentation times.
 static int indexed_pictures(const reader_t *r, AVStream *st, double **out) {
@@ -10027,6 +10070,8 @@ static int indexed_pictures(const reader_t *r, AVStream *st, double **out) {
     unsigned run = 0, sample = 0;
     int count = 0;
     int64_t first = AV_NOPTS_VALUE;
+    // Earlier edits that showed nothing can still have left key pictures in the index.
+    int begin = sc->nb_video_edits ? sc->video_edits[0].begin : 0;
     for (int i = 0; i < n; i++) {
         const AVIndexEntry *e = avformat_index_get_entry(st, i);
         if (!e || e->timestamp == AV_NOPTS_VALUE || e->pos < 0 || e->size <= 0) {
@@ -10038,21 +10083,12 @@ static int indexed_pictures(const reader_t *r, AVStream *st, double **out) {
         if (e->pos > size - e->size) {
             break;
         }
-        int64_t pts = e->timestamp;
-        // As in mov_finalize_packet, the index has decoding times. The composition offsets run over
-        // all samples, even those that an edit list tells us to discard.
-        if (sc->ctts_count) {
-            if (run >= sc->tts_count || !sc->tts_data[run].count) {
-                free(times);
-                return 0;
-            }
-            pts = av_sat_add64(pts, av_sat_add64(sc->dts_shift, sc->tts_data[run].offset));
-            if (++sample == sc->tts_data[run].count) {
-                run++;
-                sample = 0;
-            }
+        int64_t pts = indexed_pts(sc, e, &run, &sample);
+        if (pts == AV_NOPTS_VALUE) {
+            free(times);
+            return 0;
         }
-        if (first == AV_NOPTS_VALUE && (e->flags & AVINDEX_KEYFRAME)) {
+        if (i >= begin && first == AV_NOPTS_VALUE && (e->flags & AVINDEX_KEYFRAME)) {
             first = pts;
         }
         if (first != AV_NOPTS_VALUE && pts >= first && !(e->flags & AVINDEX_DISCARD_FRAME)) {
@@ -10065,6 +10101,177 @@ static int indexed_pictures(const reader_t *r, AVStream *st, double **out) {
     }
     *out = times;
     return count;
+}
+
+typedef struct {
+    int range;
+    int64_t until;
+} edit_end_t;
+
+// FFmpeg estimates a variable frame rate from the packet intervals. A
+// newly placed edit can change the guess and cost half the pictures in
+// an export. Use the original estimate when choosing the export rate.
+// With a leading gap, a long run of hidden pictures can also move the
+// first packet of a track without an edit list in or out of the probe.
+// Then the old origin matters even on a fixed-rate film.
+static int previous_clock(const reader_t *r, const AVStream *video, int64_t *origin, int64_t *rate) {
+    const AVFormatContext *fmt = r->fmt;
+    const MOVStreamContext *sc = video->priv_data;
+    *origin = r->start_us;
+    rate[0] = rate[1] = 0;
+    int need_origin = 0;
+    for (unsigned i = 0; i < fmt->nb_streams && video->start_time > 0; ++i) {
+        const AVStream *st = fmt->streams[i];
+        const MOVStreamContext *track = st->priv_data;
+        if (track && !track->elst_count && avformat_index_get_entries_count(st)) {
+            need_origin = 1;
+            break;
+        }
+    }
+    // One decoding interval throughout gives the rate directly.
+    if (!need_origin && sc->stts_count == 1) {
+        return 0;
+    }
+    AVFormatContext *old = NULL;
+    AVDictionary *opts = NULL;
+    int rc = only_files(fmt->url, &opts);
+    if (rc >= 0) {
+        rc = av_dict_set(&opts, "old_video_clock", "1", 0);
+    }
+    if (rc >= 0) {
+        rc = avformat_open_input(&old, fmt->url, fmt->iformat, &opts);
+    }
+    av_dict_free(&opts);
+    if (rc >= 0) {
+        rc = avformat_find_stream_info(old, NULL);
+    }
+    if (rc >= 0) {
+        if (need_origin) {
+            *origin = old->start_time == AV_NOPTS_VALUE ? 0 : old->start_time;
+        }
+        if ((unsigned)video->index < old->nb_streams) {
+            AVRational fps = stream_frame_rate(old, old->streams[video->index]);
+            if (fps.num > 0 && fps.den > 0) {
+                rate[0] = fps.num;
+                rate[1] = fps.den;
+            }
+        }
+    }
+    avformat_close_input(&old);
+    // A rate is a hint. Do not guess where to move a saved cover.
+    return rc < 0 && need_origin ? status_of(rc) : 0;
+}
+
+// A cover can end only when a subsequent range replaces the picture.
+// Walk the ranges in movie order. The last times still waiting for a
+// replacement are non-increasing, since a greater time settles all the
+// smaller ones before it. Equal times do not replace one another.
+static int previous_ends(int64_t origin, AVStream *st, double *times) {
+    const MOVStreamContext *sc = st->priv_data;
+    const MOVVideoEdit *edits = sc->video_edits;
+    int n = (int)sc->nb_video_edits, overlap = 0;
+    for (int i = 0; i < n; i++) {
+        overlap |= i && edits[i - 1].previous_last >= edits[i].previous_first;
+        times[4 * i + 3] = i + 1 < n ? (double)(near_us(edits[i + 1].previous_first, st->time_base) - origin) : NAN;
+    }
+    if (!overlap) {
+        return 0;
+    }
+    edit_end_t *pending = av_malloc_array(n, sizeof(*pending));
+    if (!pending) {
+        return PION_FFMPEG_E_NOMEM;
+    }
+    int used = 0, i = 0;
+    unsigned run = 0, sample = 0;
+    for (int j = 0; j < n; j++) {
+        times[4 * j + 3] = NAN;
+        int first = used;
+        while (first && edits[pending[first - 1].range].previous_last < edits[j].previous_last) {
+            first--;
+        }
+        // In this range a B picture can precede the picture decoded
+        // before it. Find the earliest replacement in presentation order.
+        for (; i < edits[j].end; i++) {
+            const AVIndexEntry *e = avformat_index_get_entry(st, i);
+            int64_t pts = indexed_pts(sc, e, &run, &sample);
+            if (pts == AV_NOPTS_VALUE) {
+                // A partial index is not enough to shorten a cover.
+                for (int k = 0; k < n; k++) {
+                    times[4 * k + 3] = NAN;
+                }
+                av_free(pending);
+                return 0;
+            }
+            if (first == used || i < edits[j].begin || (e->flags & AVINDEX_DISCARD_FRAME)) {
+                continue;
+            }
+            int64_t old = av_sat_add64(edits[j].previous_first, av_sat_sub64(pts, edits[j].first));
+            int lo = first, hi = used;
+            while (lo < hi) {
+                int mid = lo + (hi - lo) / 2;
+                if (edits[pending[mid].range].previous_last >= old) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            if (lo < used) {
+                pending[lo].until = FFMIN(pending[lo].until, old);
+            }
+        }
+        // A replacement for a later time also counts for every earlier one.
+        int64_t until = INT64_MAX;
+        for (int k = first; k < used; k++) {
+            until = FFMIN(until, pending[k].until);
+            if (until != INT64_MAX) {
+                times[4 * pending[k].range + 3] = (double)(near_us(until, st->time_base) - origin);
+            }
+        }
+        used = first;
+        pending[used++] = (edit_end_t){j, INT64_MAX};
+    }
+    av_free(pending);
+    return 0;
+}
+
+int32_t pion_ffmpeg_web_reader_edits(int64_t h, int32_t index, double **out, int64_t *rate) {
+    if (!out || !rate) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    *out = NULL;
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
+    if (!s) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    const reader_t *r = s->obj;
+    int n = 0;
+    if (index >= 0 && (unsigned)index < r->fmt->nb_streams && is_container(r, "mov")) {
+        AVStream *st = r->fmt->streams[index];
+        const MOVStreamContext *sc = st->priv_data;
+        if (sc && sc->nb_video_edits > 1) {
+            n = (int)sc->nb_video_edits;
+            double *times = calloc((size_t)n, 4 * sizeof(*times));
+            int64_t origin;
+            int err = times ? previous_clock(r, st, &origin, rate) : PION_FFMPEG_E_NOMEM;
+            if (!err) {
+                err = previous_ends(origin, st, times);
+            }
+            if (err < 0) {
+                free(times);
+                n = err;
+            } else {
+                for (int i = 0; i < n; i++) {
+                    const MOVVideoEdit *range = &sc->video_edits[i];
+                    times[i * 4] = (double)rel_us(r, st, range->start);
+                    times[i * 4 + 1] = (double)(near_us(range->previous_first, st->time_base) - origin);
+                    times[i * 4 + 2] = (double)rel_us(r, st, range->first);
+                }
+                *out = times;
+            }
+        }
+    }
+    release(s);
+    return n;
 }
 
 int32_t pion_ffmpeg_web_reader_times(int64_t h, int32_t index, double **out) {

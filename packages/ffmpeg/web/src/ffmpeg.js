@@ -280,7 +280,35 @@ export class Reader {
         attachedPicture: ff.cell(12) === 1, isDefault: ff.cell(13) === 1,
       });
     }
+    if (out.format.includes('mp4')) {
+      // As in probe(), a video only the browser can play may have no selected stream.
+      const video = out.streams[out.video] ?? out.streams.find(s => s.kind === 'video' && !s.attachedPicture);
+      const clock = video && this.videoClock(video.index);
+      if (clock?.fpsNum) Object.assign(video, { fpsNum: clock.fpsNum, fpsDen: clock.fpsDen });
+    }
     return out;
+  }
+
+  /** Video edits of an MP4, including where earlier releases placed them. */
+  videoEdits(index) {
+    return this.videoClock(index)?.ranges ?? [];
+  }
+
+  // The old origin and export rate come from the same probe, once per video.
+  videoClock(index) {
+    if (this.clock?.index === index) return this.clock;
+    const { ff } = this;
+    const n = ff.core._pion_ffmpeg_web_reader_edits(this.handle, index, ff.cells, ff.cells + 8);
+    const data = n > 0 && ff.take(ff.cells, n * 32);
+    ff.check(n, [this.file]);
+    if (!n) return null;
+    const t = new Float64Array(data.buffer);
+    const ranges = [];
+    for (let i = 0; i < t.length; i += 4) {
+      ranges.push({ startUs: t[i], previousFirstUs: t[i + 1], firstUs: t[i + 2], previousUntilUs: Number.isNaN(t[i + 3]) ? null : t[i + 3] });
+    }
+    this.clock = { index, ranges, fpsNum: ff.cell(1), fpsDen: ff.cell(2) };
+    return this.clock;
   }
 
   /** What a decoder outside FFmpeg has to know about a stream. */

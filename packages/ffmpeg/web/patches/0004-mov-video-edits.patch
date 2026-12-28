@@ -1,0 +1,163 @@
+FFmpeg-Version: 8.1.4
+Modified-Files: libavformat/isom.h, libavformat/mov.c
+Modified-Date: 2026-12-28
+License: LGPL-2.1-or-later
+Reason: Place each video range by its own presentation time. Keep both
+  times at the start of each range and its last picture for old projects.
+
+--- a/libavformat/isom.h
++++ b/libavformat/isom.h
+@@ -170,6 +170,11 @@
+     int64_t end;
+ } MOVIndexRange;
+
++typedef struct MOVVideoEdit {
++    int64_t start, first, previous_first, previous_last;
++    int begin, end; ///< entries of this edit in decoding order, including hidden references
++} MOVVideoEdit;
++
+ typedef struct MOVStreamContext {
+     AVIOContext *pb;
+     int refcount;
+@@ -214,6 +219,8 @@
+     int64_t current_index;
+     MOVIndexRange* index_ranges;
+     MOVIndexRange* current_index_range;
++    MOVVideoEdit *video_edits;
++    unsigned nb_video_edits;
+     unsigned int bytes_per_frame;
+     unsigned int samples_per_frame;
+     int dv_audio_container;
+@@ -389,6 +396,7 @@
+     int interleaved_read;
+     AVDictionary* decryption_keys;
+     unsigned heif_icc_profile_items;
++    int old_video_clock;
+ } MOVContext;
+
+ int ff_mp4_read_descr_len(AVIOContext *pb);
+--- a/libavformat/mov.c
++++ b/libavformat/mov.c
+@@ -4311,11 +4311,23 @@
+     MOVIndexRange *current_index_range = NULL;
+     int found_keyframe_after_edit = 0;
+     int found_non_empty_edit = 0;
++    unsigned video_ranges = 0;
++    int64_t key_offset = INT64_MAX;
+
+     if (!msc->elst_data || msc->elst_count <= 0 || nb_old <= 0) {
+         return;
+     }
+
++    // A single trim keeps the usual first-PTS adjustment. With several
++    // edits an offset derived from the first one cannot place the others:
++    // the first picture in decoding order can be a different number of
++    // pictures away from the first one presented in each range.
++    if (!mov->old_video_clock && st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
++        for (unsigned i = 0; i < msc->elst_count; i++)
++            if (msc->elst_data[i].time >= 0 && msc->elst_data[i].duration > 0)
++                video_ranges++;
++    }
++
+     int64_t max_entries = nb_old * 16LL + (1 << 16);
+
+     // allocate the index ranges array
+@@ -4325,6 +4337,14 @@
+         av_log(mov->fc, AV_LOG_ERROR, "Cannot allocate index ranges buffer\n");
+         return;
+     }
++    if (video_ranges > 1) {
++        msc->video_edits = av_malloc_array(msc->elst_count, sizeof(*msc->video_edits));
++        if (!msc->video_edits) {
++            av_freep(&msc->index_ranges);
++            av_log(mov->fc, AV_LOG_ERROR, "Cannot allocate video edit times\n");
++            return;
++        }
++    }
+     msc->current_index_range = msc->index_ranges;
+
+     // Clean AVStream from traces of old index
+@@ -4411,6 +4431,8 @@
+                 tts_sample_old = 0;
+             }
+         }
++        int begin = sti->nb_index_entries;
++        MOVVideoEdit *range = NULL;
+         current = e_old + index;
+         edit_list_start_tts_sample = tts_sample_old;
+
+@@ -4520,6 +4542,25 @@
+                 break;
+             }
+
++            if (msc->video_edits && !(flags & AVINDEX_DISCARD_FRAME)) {
++                int64_t pts = av_sat_add64(edit_list_dts_counter, curr_ctts + msc->dts_shift);
++                if (!range) {
++                    range = &msc->video_edits[msc->nb_video_edits++];
++                    range->begin = begin;
++                    range->start = av_sat_sub64(edit_list_dts_counter, start_dts);
++                    range->first = INT64_MAX;
++                    range->previous_first = range->previous_last = pts;
++                }
++                int64_t offset = av_sat_sub64(curr_cts, edit_list_media_time);
++                range->first = FFMIN(range->first, av_sat_add64(range->start, offset));
++                range->previous_first = FFMIN(range->previous_first, pts);
++                range->previous_last = FFMAX(range->previous_last, pts);
++                if (flags & AVINDEX_KEYFRAME)
++                    key_offset = FFMIN(key_offset, curr_ctts);
++            }
++            if (range)
++                range->end = sti->nb_index_entries;
++
+             // Update the index ranges array
+             if (!current_index_range || index != current_index_range->end) {
+                 current_index_range = current_index_range ? current_index_range + 1
+@@ -4565,9 +4606,28 @@
+     // intentionally. So we subtract the sum duration of empty edits here.
+     msc->min_corrected_pts -= empty_edits_sum_duration;
+
+-    // If the minimum pts turns out to be greater than zero after fixing the index, then we subtract the
+-    // dts by that amount to make the first pts zero.
+-    if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
++    // An edit can miss every picture. If only one shows any, keep the
++    // usual single trim, including the treatment of times before zero.
++    if (msc->nb_video_edits > 1) {
++        // Use the demuxer's own shift for old projects. A negative
++        // min_corrected_pts is replaced on the next visible sample.
++        int64_t shift = FFMAX(msc->min_corrected_pts, 0);
++        for (unsigned i = 0; i < msc->nb_video_edits; i++) {
++            MOVVideoEdit *range = &msc->video_edits[i];
++            int64_t delta = av_sat_sub64(range->first, range->previous_first);
++            for (int j = range->begin; j < range->end; j++) {
++                AVIndexEntry *entry = &sti->index_entries[j];
++                entry->timestamp = av_sat_add64(entry->timestamp, delta);
++            }
++            range->previous_first = av_sat_sub64(range->previous_first, shift);
++            range->previous_last = av_sat_sub64(range->previous_last, shift);
++        }
++        // mov_seek_stream looks up a presentation time in the decoding
++        // index. Subtract the offset common to all visible key pictures.
++        // A larger adjustment could miss a key right at the cut.
++        msc->min_corrected_pts = key_offset == INT64_MAX ? 0 : key_offset;
++    } else if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
++        // For a single trim subtract a positive minimum to make the first PTS zero.
+         if (msc->min_corrected_pts > 0) {
+             av_log(mov->fc, AV_LOG_DEBUG, "Offset DTS by %"PRId64" to make first pts zero.\n", msc->min_corrected_pts);
+             for (int i = 0; i < sti->nb_index_entries; ++i)
+@@ -10196,6 +10256,7 @@
+     av_freep(&sc->open_key_samples);
+     av_freep(&sc->display_matrix);
+     av_freep(&sc->index_ranges);
++    av_freep(&sc->video_edits);
+
+     if (sc->extradata)
+         for (int i = 0; i < sc->stsd_count; i++)
+@@ -11899,6 +11960,8 @@
+         0, 1, FLAGS},
+     {"ignore_editlist", "Ignore the edit list atom.", OFFSET(ignore_editlist), AV_OPT_TYPE_BOOL, {.i64 = 0},
+         0, 1, FLAGS},
++    {"old_video_clock", "Use the old placement of video edits when probing the start time of a saved project.",
++        OFFSET(old_video_clock), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, FLAGS},
+     {"advanced_editlist",
+         "Modify the AVIndex according to the editlists. Use this option to decode in the order specified by the edits.",
+         OFFSET(advanced_editlist), AV_OPT_TYPE_BOOL, {.i64 = 1},

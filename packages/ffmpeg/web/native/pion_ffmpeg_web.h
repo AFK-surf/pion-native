@@ -12,7 +12,7 @@
 // The exported functions, read by build.sh:
 // export: pion_ffmpeg_version pion_ffmpeg_license pion_ffmpeg_strerror pion_ffmpeg_free
 // export: pion_ffmpeg_set_log_level pion_ffmpeg_reader_open pion_ffmpeg_reader_close pion_ffmpeg_reader_info
-// export: pion_ffmpeg_reader_stream pion_ffmpeg_web_reader_sound pion_ffmpeg_web_reader_times
+// export: pion_ffmpeg_reader_stream pion_ffmpeg_web_reader_sound pion_ffmpeg_web_reader_times pion_ffmpeg_web_reader_edits
 // export: pion_ffmpeg_web_reader_seek_video pion_ffmpeg_web_reader_video
 // export: pion_ffmpeg_web_reader_cut pion_ffmpeg_web_reader_next_to pion_ffmpeg_web_reader_bytes pion_ffmpeg_web_reader_keyframe_bytes pion_ffmpeg_web_sound_plan
 // export: pion_ffmpeg_web_reader_config pion_ffmpeg_web_reader_scan pion_ffmpeg_web_job_open pion_ffmpeg_web_job_restart
@@ -66,6 +66,12 @@ int32_t pion_ffmpeg_web_reader_cut(int64_t reader, int32_t index, int64_t at_us,
 // The presentation times, in microseconds, in an MP4 index. Returns their count or zero without a complete table.
 // Free the array with pion_ffmpeg_free.
 int32_t pion_ffmpeg_web_reader_times(int64_t reader, int32_t index, double **out);
+
+// MP4 video ranges in presentation order, only for more than one range.
+// Per range: start, previous first, first, previous until (us, NaN if held to the end).
+// When there are ranges, rate[0..1] holds the old FPS numerator and denominator, or two zeros.
+// Free the table with pion_ffmpeg_free.
+int32_t pion_ffmpeg_web_reader_edits(int64_t reader, int32_t index, double **out, int64_t *rate);
 
 // The times of the last picture of video stream `index` before `at_us` and of the first one from then on into info[0..1]
 // (PION_FFMPEG_UNKNOWN: there is none). 1, or 0 where that cannot be told from what lies near. A film that begins in the middle of a group

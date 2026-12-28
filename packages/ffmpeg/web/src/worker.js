@@ -148,9 +148,10 @@ async function probe(ff, blob, signal) {
     info.missing = await missingOf(reader, blob, info, isLengthSaid);
     if (info.missing?.fromUs === 0) throw new FfmpegError(CUT_SHORT, 'the file breaks off before the first picture or sound');
     if (info.missing?.fromUs) Object.assign(info, { durationUs: info.missing.fromUs, bitRate: 0 }); // the rate was worked out by the length
+    const videoEdits = info.video === null ? [] : reader.videoEdits(info.video);
     // A Blob can go to each worker with the file without copying the table with every request.
     const times = info.video === null ? null : reader.pictureTimes(info.video);
-    return { info, decodable, config, times: times && new Blob([times]) };
+    return { info, decodable, config, videoEdits, times: times && new Blob([times]) };
   } finally {
     reader.close();
   }
@@ -583,11 +584,11 @@ const ops = {
   },
 
   async open({ blob, prefer, signal }) {
-    const { info, decodable, config, times } = await outliving(async () => probe(await ffmpeg(), blob, signal));
+    const { info, decodable, config, videoEdits, times } = await outliving(async () => probe(await ffmpeg(), blob, signal));
     if (info.video !== null && !decodable.video && prefer.decode !== 'ffmpeg') {
       decodable.video = (await decoderFor(info.streams[info.video], config)) !== null;
     }
-    return { info, decodable, config, times };
+    return { info, decodable, config, videoEdits, times };
   },
 
   async close({ media }) {

@@ -3978,8 +3978,15 @@ static void flush_decoder(AVCodecContext *ctx, AVFrame *scratch) {
         return;
     }
     av_frame_unref(scratch);
+    int drained = 0;
     while (avcodec_receive_frame(ctx, scratch) >= 0) {
         av_frame_unref(scratch);
+        drained = 1;
+    }
+    if (drained) {
+        // Receiving the old picture also sets the last timestamps used to
+        // choose between PTS and DTS. Begin the new edit without them.
+        avcodec_flush_buffers(ctx);
     }
 }
 

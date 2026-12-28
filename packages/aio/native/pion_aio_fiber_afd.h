@@ -130,7 +130,7 @@ static int32_t answer_of(const asked *q) {
 }
 
 /* ---- Asking the port ----
- * The port's own limit is as coarse as the system's clock tick, up to 15.6 ms. So for what ends sooner than in `FINE` a
+ * The port's own limit is as coarse as the system's clock (`timer_new`). So for what ends sooner than in `FINE` a
  * timer puts a packet there. It stays set when it goes off sooner than needed: that wakes the thread once in vain, and
  * to set it takes three calls. */
 #define FINE 1000000000 /* ns */
@@ -139,9 +139,7 @@ static int fine_begin(ring *r) {
   if (!r->timer) {
     if (r->coarse || !g_win.packet || !g_win.bind || !g_win.unbind) return 0;
     r->coarse = 1;
-    r->timer = CreateWaitableTimerExW(NULL, NULL, 2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
-    if (!r->timer) r->timer = CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS); /* before Windows 10 1803 */
-    if (!r->timer) return 0;
+    if (!(r->timer = timer_new())) return 0;
     if (g_win.packet(&r->packet, MAXIMUM_ALLOWED, NULL)) { CloseHandle(r->timer); r->timer = NULL; return 0; }
   }
   return 1;
@@ -150,11 +148,10 @@ static int fine_set(ring *r, int64_t wait) { /* 1: a packet comes by then */
   int64_t at = now_ns() + wait;
   if (r->goes_at && r->goes_at <= at) return 1;
   if (!fine_begin(r)) return 0;
-  LARGE_INTEGER due = {.QuadPart = -(wait + 99) / 100};
   BOOLEAN gone = 0;
   r->goes_at = 0;
   if (g_win.unbind(r->packet, TRUE) == STATUS_PENDING) return 0; /* it goes off right now */
-  if (!SetWaitableTimer(r->timer, &due, 0, NULL, NULL, FALSE) || g_win.bind(r->packet, r->port, r->timer, (void *)KEY_TIME, NULL, 0, 0, &gone)) return 0;
+  if (!timer_set(r->timer, wait) || g_win.bind(r->packet, r->port, r->timer, (void *)KEY_TIME, NULL, 0, 0, &gone)) return 0;
   r->goes_at = at;
   return 1;
 }

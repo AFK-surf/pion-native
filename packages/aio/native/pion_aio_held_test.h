@@ -56,6 +56,9 @@ static void sets_it(fjob *j) {
   if (at) pion_aio_batch_close(at);
   atomic_store(&g_alone.set, 1);
   IS(pion_aio_sleep(j->io, 1), 0); /* and goes on as ever */
+#ifdef _WIN32
+  IS(GetThreadPriority(GetCurrentThread()), THREAD_PRIORITY_NORMAL); /* whoever came for it went before all others until then */
+#endif
 }
 /* What the one waits for that the others go round for comes from outside, from a thread that has no tasks. */
 static void *comes_from_outside(void *p) {
@@ -782,11 +785,23 @@ static void test_held_own(int32_t cores) {
 }
 /* Its floating-point controls, too. Another one with the same goes on at the next thread, right after its turn there, and has them there as well. The thread
  * that they leave has its own again, as what ends with it sees. */
+#ifdef _WIN32 /* a thread there is told by what it has for its only fiber. By then nothing leads to its `helm`, which was on the stack of what is over */
+#define pthread_key_t DWORD
+#define pthread_key_create(key, f) ((*(key) = FlsAlloc(f)) == FLS_OUT_OF_INDEXES)
+#define pthread_setspecific(key, v) (!FlsSetValue(key, v))
+#define pthread_key_delete(key) (!FlsFree(key))
+#else
+#define WINAPI
+#endif
 static pthread_key_t g_at_its_end;
 static _Atomic int g_ended_as;
-static void ends_there(void *v) {
+static void WINAPI ends_there(void *v) {
   (void)v;
-  atomic_store(&g_ended_as, rounds_as(FE_TONEAREST) ? 1 : -1);
+  int as_ever = rounds_as(FE_TONEAREST);
+#ifdef _WIN32
+  as_ever &= !pion_aio_test_helm();
+#endif
+  atomic_store(&g_ended_as, as_ever ? 1 : -1);
 }
 static void rounds_down(fjob *j) {
   if (j->nth) {
@@ -823,6 +838,7 @@ static void test_held_rounding(void) {
   IS(atomic_load(&g_ended_as), 1);
   CHECK(!pthread_key_delete(g_at_its_end));
 }
+#ifndef _WIN32
 /* The next thread was begun by one that blocks all signals, but it blocks only those that the one before did. So does the thread of what blocks, also
  * right after somebody was called in vain. */
 static void sees_signals(void *p) {
@@ -865,6 +881,7 @@ static void test_held_signals(void) {
   IS(pion_aio_shutdown(io), 0);
   IS(pthread_sigmask(SIG_SETMASK, &had, NULL), 0);
 }
+#endif
 /* A thread that was left behind rests, and is next given something that blocks: whatever that calls there goes as at any thread. */
 static void calls_there(void *p) {
   seen *s = p;
@@ -1070,6 +1087,7 @@ static void test_held_by_name(int bound) {
   }
   IS(pion_aio_shutdown(io), 0);
 }
+#ifndef _WIN32
 /* In the child there are no others, so it goes on by itself, and may do whatever a thread does. */
 static void child_of_held(void) {
   CHECK(pion_aio_test_alone());
@@ -1092,25 +1110,59 @@ static void test_held_fork(void) {
   pion_aio_group_exit();
   IS(pion_aio_shutdown(io), 0);
 }
-/* The next thread, too, can tell of a task that has no stack left. */
+#endif
+/* The next thread, too, can tell of a task that has no stack left, and so can the one before, which has no other task by then. */
 #if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
+#define NO_STACK_LEFT "a task needs more stack than the 8 MiB it has"
+#ifdef _WIN32
+static void needs_more(fjob *j) { j->got = goes_deep(3999); }
+#endif
 static void needs_more_there(fjob *j) {
   if (j->nth) {
     IS(pion_aio_sleep(j->io, 1), 0);
     until_alone();
+    if (j->a) needs_more(j);
     return;
   }
   for (int64_t me = this_thread(); me == this_thread();) IS(pion_aio_sleep(j->io, 1), 0);
-  needs_more(j);
+  if (!j->a) needs_more(j);
 }
-static void told_of_it_there(void) {
+static void told_of_it(int alone) {
   int64_t io = held_open(1);
   fjob j[2];
   IS(pion_aio_group_enter(io), 0);
-  for (int i = 0; i < 2; i++) { j[i] = (fjob){.f = needs_more_there, .io = io, .nth = i}; fgo(&j[i]); }
+  for (int i = 0; i < 2; i++) { j[i] = (fjob){.f = needs_more_there, .io = io, .nth = i, .a = alone}; fgo(&j[i]); }
   pion_aio_group_exit();
 }
-static void test_held_stack(void) { ends_behind(NULL, told_of_it_there, GUARD_HIT, "a task needs more stack than the 8 MiB it has"); }
+#ifdef _WIN32
+/* There is no `fork`, so another process does it: this program once more, with that as its only word. */
+#define TOLD_OF_IT "--told-of-it-"
+static void test_held_stack(int alone) {
+  char self[500], line[600], said[2000] = "";
+  SECURITY_ATTRIBUTES passes_on = {.nLength = sizeof passes_on, .bInheritHandle = TRUE};
+  STARTUPINFOA as = {.cb = sizeof as, .dwFlags = STARTF_USESTDHANDLES};
+  PROCESS_INFORMATION other;
+  HANDLE out;
+  DWORD n = GetModuleFileNameA(NULL, self, sizeof self), how, all = 0;
+  CHECK(n && n < sizeof self);
+  snprintf(line, sizeof line, "\"%s\" " TOLD_OF_IT "%d", self, alone);
+  CHECK(CreatePipe(&out, &as.hStdError, &passes_on, 0));
+  CHECK(CreateProcessA(NULL, line, NULL, NULL, TRUE, 0, NULL, NULL, &as, &other));
+  CloseHandle(as.hStdError);
+  while (all < sizeof said - 1 && ReadFile(out, said + all, sizeof said - 1 - all, &n, NULL)) all += n; /* until it is over */
+  IS(WaitForSingleObject(other.hProcess, 20000), WAIT_OBJECT_0);
+  CHECK(GetExitCodeProcess(other.hProcess, &how));
+  if (!strstr(said, NO_STACK_LEFT) || strstr(said, "hardly room")) { fprintf(stderr, "it said: %s\n", said); test_failed(); } /* room for that belongs to a thread, see `stack_begins` */
+  IS(how, EXCEPTION_STACK_OVERFLOW);
+  CloseHandle(out);
+  CloseHandle(other.hThread);
+  CloseHandle(other.hProcess);
+}
+#else
+static void told_of_it_there(void) { told_of_it(0); }
+static void told_of_it_alone(void) { told_of_it(1); }
+static void test_held_stack(int alone) { ends_behind(NULL, alone ? told_of_it_alone : told_of_it_there, GUARD_HIT, NO_STACK_LEFT); }
+#endif
 #endif
 /* ---- What `io.tasks()` says meanwhile ---- */
 static void until_says(const char *what) {
@@ -2174,7 +2226,7 @@ static void test_held_ring(void) {
 }
 #endif
 
-#if defined(__linux__) && defined(__x86_64__) && !TSAN
+#if (defined(__linux__) || defined(_WIN32)) && defined(__x86_64__) && !TSAN
 static void test_held_translated(void) {
   static const struct { const char *hypervisor, *cpu; int32_t yes; } all[] = {
       {"", "AMD EPYC 7763 64-Core Processor", 0}, {"KVMKVMKVM", "Intel(R) Xeon(R) Platinum 8481C CPU @ 2.70GHz", 0},
@@ -2268,7 +2320,8 @@ static void test_held_long_turns(void) {
 /* The same where it begins all of a sudden, and where another thread has just taken over. A thread measures how long turns take only once 64 of them
  * are over, and behind a take-over it has to begin anew. `stall_watch` has it do that as soon as it sees that they take long: at its second look, 20 ms
  * behind the first. So the thread knows it after a few turns, and without that not within these 48. It looks at the thread that opened the group as well,
- * where that runs tasks (`AT_OPENER`), though nobody ever takes over from that one. */
+ * where that runs tasks (`AT_OPENER`), though nobody ever takes over from that one. Nobody does from the two either: where the system held them up a few times
+ * the looks come every 1 or 2 ms (`held_wait`), so each of these turns would seem to hold its thread, and one that is always new to them never knows. */
 enum { ALL_AT_ONCE, TAKEN_OVER, AT_OPENER };
 void pion_aio_test_measured(void);
 static struct { chan *none; _Atomic int here, begins, turns, known, left; } g_sudden;
@@ -2290,6 +2343,7 @@ static void sudden_begins(fjob *j) {
   pion_aio_test_measured();
   atomic_store(&g_sudden.begins, 1);
   if (j->a == TAKEN_OVER) until_alone();
+  pion_aio_test_takes(0);
 }
 static void sudden_beside(fjob *j) { /* so the other thread always has something to do, and takes neither of the two */
   (void)j;
@@ -2320,6 +2374,7 @@ static void test_held_turns_seen(int way) {
     for (int i = 0; i < 3; i++) fgo(&j[i]);
     pion_aio_group_exit();
     pion_aio_test_get_on(0);
+    pion_aio_test_takes(1);
     turns = atomic_load(&g_sudden.turns);
     if (getenv("SHOW")) fprintf(stderr, "way %d: the thread did not know for %d turns that they take long\n", way, turns);
     for (int i = 0; i < 2; i++) pion_rc_dec(c[i]);
@@ -2327,8 +2382,8 @@ static void test_held_turns_seen(int way) {
   }
   IS(pion_aio_shutdown(io), 0);
 }
-static void test_held(void) {
-#if defined(__linux__) && defined(__x86_64__) && !TSAN
+static void test_held_ways(void) {
+#if (defined(__linux__) || defined(_WIN32)) && defined(__x86_64__) && !TSAN
   RUN(test_held_translated());
 #endif
 /* One core, and one goes round for another; then more of them than cores. */
@@ -2371,7 +2426,9 @@ static void test_held(void) {
   RUN(test_held_own(1));
   RUN(test_held_own(3));
   RUN(test_held_rounding());
+#ifndef _WIN32
   RUN(test_held_signals());
+#endif
   RUN(test_held_left_behind());
   RUN(test_held_taken());
   RUN(test_held_guest(0));
@@ -2386,7 +2443,9 @@ static void test_held(void) {
   RUN(test_held_told_between());
   RUN(test_held_told_by_chance(1));
   RUN(test_held_told_by_chance(3));
+#ifndef _WIN32
   RUN(test_held_fork());
+#endif
   RUN(test_held_data());
   RUN(test_held_direct_io());
   RUN(test_held_tasks_sentinel());
@@ -2404,6 +2463,29 @@ static void test_held(void) {
   RUN(test_held_from_rest(BEHIND_A_NAP, 0));
   for (int from = FROM_THE_START; from <= ONCE_OFF; from++) RUN(test_held_from_rest(from, 1));
 #if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
-  RUN(test_held_stack());
+#ifndef _WIN32
+  RUN(test_held_stack(0));
 #endif
+  RUN(test_held_stack(1));
+#endif
+}
+#ifdef _WIN32
+/* ---- As where the libraries of a program have taken all words of a thread's own block ---- */
+int pion_aio_test_far_words(int on);
+static void test_held_far(void) {
+  CHECK(pion_aio_test_far_words(1));
+  test_held_round(4, 8, AT_A_CHANNEL);
+  CHECK(pion_aio_test_far_words(0));
+}
+#endif
+static void test_held(void) {
+#if defined(_WIN32) && !defined(__SANITIZE_ADDRESS__)
+  RUN(test_held_stack(0)); /* before the handles are counted: Windows itself keeps some from the first program on that this one starts */
+#endif
+  int fds = count_fds(), handles = pion_aio_test_open_handles();
+  test_held_ways();
+#ifdef _WIN32
+  RUN(test_held_far());
+#endif
+  left_nothing(handles, fds);
 }

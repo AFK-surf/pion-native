@@ -1,5 +1,5 @@
 /* What becomes of the others while one task keeps their thread for itself. A part of `pion_aio.c`, behind `pion_aio_move.h`. On
- * Linux (epoll, or io_uring with DEFER_TASKRUN) and macOS (kqueue), for the threads that an Io hires.
+ * Linux (epoll, or io_uring with DEFER_TASKRUN), macOS (kqueue) and Windows (a completion port), for the threads that an Io hires.
  *
  * With threads the system gives everybody a turn, whatever one of them does. Tasks have to give up their thread by themselves,
  * and one that computes for long, or sleeps in something that the library knows nothing of, does not: all others of its thread
@@ -29,8 +29,12 @@ void pion_aio_test_takes(int32_t yes) {
   pthread_mutex_unlock(&g_watch_lock);
 }
 int64_t pion_aio_test_took(int32_t what) { return atomic_load(&g_took[what]); }
-static _Thread_local int32_t t_lates;
+static _Thread_local int32_t t_lates, t_calls;
 int32_t pion_aio_test_lates(void) { return t_lates; }
+int32_t pion_aio_test_calls(void) { return t_calls; }
+#ifdef _WIN32
+int32_t pion_aio_test_helm(void) { return *my_word(MY_HELM) != NULL; }
+#endif
 int32_t pion_aio_test_alone(void) { /* this one is outside, so another thread may just be writing there */
   pthread_mutex_lock(&g_watch_lock);
   int32_t yes = t_helm.held != NULL;
@@ -43,17 +47,21 @@ int32_t pion_aio_test_alone(void) { /* this one is outside, so another thread ma
 #define TAKES() 1
 #define TOOK(what) ((void)0)
 #endif
-#if defined(__linux__) && defined(__x86_64__) && !defined(GATE_LOCKED)
+#if defined(__x86_64__) && !defined(__APPLE__) && !defined(GATE_LOCKED)
 #include <cpuid.h>
-/* Whether something translates these x86-64 instructions, as an arm64 does that runs a container for amd64. The one in `gate_in` is several there, and
- * `membarrier` may stop the thread between two of them: then it goes on with tasks that another one has by now. All else that rests on `membarrier`
- * writes one word and then reads another, and that stays right. QEMU and FEX give their names where a hypervisor gives its own, Rosetta and Box64 in
- * the name of the processor. KVM and the others run the instructions as they are. (A whole machine that QEMU translates says the same, though
- * nothing is stopped within an instruction there. It does without for nothing.) */
+/* Whether something translates these x86-64 instructions, as an arm64 does that runs a container for amd64, or Windows' programs for x64. The one in
+ * `gate_in` is several there, and `membarrier` may stop the thread between two of them: then it goes on with tasks that another one has by now. All else
+ * that rests on `membarrier` writes one word and then reads another, and that stays right. QEMU and FEX give their names where a hypervisor gives its own,
+ * Rosetta and Box64 in the name of the processor. KVM and the others run the instructions as they are. (A whole machine that QEMU translates says the same,
+ * though nothing is stopped within an instruction there. It does without for nothing.) Windows itself says what it runs on. */
 static int is_translator(const char *hypervisor, const char *cpu) {
   return !strcmp(hypervisor, "TCGTCGTCGTCG") || !strcmp(hypervisor, "FEXIFEXIEMU") || strstr(cpu, "VirtualApple") || strstr(cpu, "Box64");
 }
 static int is_translated(void) {
+#ifdef _WIN32
+  USHORT program, machine = 0;
+  if (g_win.machine && g_win.machine(GetCurrentProcess(), &program, &machine) && machine == IMAGE_FILE_MACHINE_ARM64) return 1;
+#endif
   unsigned a, b, c, d, hv[4] = {0}, cpu[13] = {0};
   __cpuid(1, a, b, c, d);
   if (c >> 31) __cpuid(0x40000000, a, hv[0], hv[1], hv[2]);
@@ -245,6 +253,11 @@ static void helm_parts(helm *h, sched *s) {
  * have that: it was still in use until the jump was over. */
 static AWAY int helm_lands(void) {
   helm *h = &t_helm;
+#if defined(PION_AIO_TESTING) && defined(_WIN32) /* else only what needs more of it would find out, and end without a word */
+  char *high, *low, *here = __builtin_frame_address(0);
+  __asm__("movq %%gs:0x08, %0\n\tmovq %%gs:0x1478, %1" : "=r"(high), "=r"(low));
+  if (here < low || here >= high) say_last("aio: a thread is back on its own stack, but Windows was told of another one\n");
+#endif
   if (t_sched) {
     fiber_landed();
     return 1;
@@ -264,7 +277,7 @@ static AWAY int helm_lands(void) {
   t_group = NULL;
   pion_rc_set_tid(0);
   fp_set(h->fp);
-  alt_drop(h->alt);
+  stack_ends(h->alt);
   h->alt = NULL;
   if (back) {
     TOOK(1);
@@ -306,6 +319,9 @@ static int helm_takes(const sched *whose, int64_t call, int needs_ring) {
 #else
   (void)needs_ring;
 #endif
+#if defined(_WIN32) && defined(PION_AIO_TESTING)
+  if (GetThreadPriority(GetCurrentThread()) != THREAD_PRIORITY_TIME_CRITICAL) say_last("aio: who was called for the tasks of a held thread does not go first\n");
+#endif
   gap(17);
   pthread_mutex_lock(&g_watch_lock);
   sched *s = g_watched;
@@ -344,7 +360,7 @@ static int helm_takes(const sched *whose, int64_t call, int needs_ring) {
       s->aio.armed = 0;
     }
 #endif
-    if (was) __atomic_store_n(&was->sched, NULL, __ATOMIC_RELEASE);
+    if (was) __atomic_store_n(&SCHED_OF(was), NULL, __ATOMIC_RELEASE);
     s->wants = 0;
     s->by = h;
     h->may = 1;
@@ -356,7 +372,7 @@ static int helm_takes(const sched *whose, int64_t call, int needs_ring) {
 #endif
     s->fp = s->first.fp = fp_now(); /* the idler goes first and gives the thread its own tid, but it has no controls */
     s->since = s->turns_from = s->row_from = s->lap.since = 0; /* what was measured was measured there */
-    s->alt = alt_new();
+    stack_begins(s);
     s->runs = &t_task;
     s->cur = &s->first;
     __atomic_store_n(&t_sched, s, __ATOMIC_RELAXED);
@@ -368,7 +384,11 @@ static int helm_takes(const sched *whose, int64_t call, int needs_ring) {
   if (new_r.fd >= 0) ring_keep(&new_r, -1, 0);
 #endif
   if (!s) return 0;
+#ifdef _WIN32
+  runs_first(GetCurrentThread(), 0); /* what the tasks do is worth no more than before */
+#else
   pthread_sigmask(SIG_SETMASK, &s->signals, NULL);
+#endif
 #ifdef __linux__
   if (s->bell_missed) { s->bell_missed = 0; sched_heard(s); }
   if (s->aio.inflight || s->aio_missed) { s->aio_missed = 0; aio_drain(s); }
@@ -383,7 +403,12 @@ PLAINLY void helm_leaves(helm *h, void **kept) {
 #if defined(__SANITIZE_ADDRESS__)
   void *low;
   size_t n;
+#ifdef _WIN32
+  low = h->rest.low;
+  n = (size_t)((char *)h->rest.high - (char *)h->rest.low);
+#else
   own_stack(&low, &n);
+#endif
   __sanitizer_start_switch_fiber(kept, low, n);
 #elif defined(__SANITIZE_THREAD__)
   __tsan_switch_to_fiber(h->shadow, 0);
@@ -440,7 +465,7 @@ static JUMP PLAIN void held_over(void) {
   fiber_landed(); /* as another task, which got this stack */
 }
 /* The running task is bound to this thread and about to wait. 0: the others are at another thread from here on, and it waits as a thread
- * does. 1: they have to stay, and it waits among them. Only `strict` (`Auto` + `Fibers`, always epoll on Linux or kqueue on macOS) calls this. */
+ * does. 1: they have to stay, and it waits among them. Only `strict` (`Auto` + `Fibers`, always epoll on Linux) calls this. */
 static AWAY int helm_give(void) {
   helm *h = &t_helm;
   sched *s = t_sched;
@@ -481,8 +506,9 @@ static AWAY int helm_give(void) {
 #ifdef PION_AIO_TESTING
 /* Asked before that: a call that may wait is no part of another one. */
 static AWAY void gate_known(void) {
+  t_calls++;
 #ifdef ONE_WORD
-  int within = (__atomic_load_n(&t_helm.in, __ATOMIC_RELAXED) & ~GATE_SHUT) > 0;
+  int within = (__atomic_load_n(&MY_IN, __ATOMIC_RELAXED) & INT32_MAX) > 0;
 #else
   int within = __atomic_load_n(&t_helm.in, __ATOMIC_RELAXED) > 0;
 #endif

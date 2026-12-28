@@ -9,7 +9,7 @@
 typedef SRWLOCK pthread_mutex_t;
 typedef CONDITION_VARIABLE pthread_cond_t;
 typedef INIT_ONCE pthread_once_t;
-typedef struct { unsigned stack, detached; } pthread_attr_t;
+typedef struct { unsigned stack, detached, first; } pthread_attr_t; /* `first`: see `runs_first` */
 typedef struct win_thread { HANDLE h; void *(*f)(void *), *p, *got; int detached; } *pthread_t;
 #define PTHREAD_MUTEX_INITIALIZER SRWLOCK_INIT
 #define PTHREAD_COND_INITIALIZER CONDITION_VARIABLE_INIT
@@ -35,7 +35,11 @@ static inline int pthread_once(pthread_once_t *once, void (*f)(void)) {
   return 0;
 }
 
-static inline int pthread_attr_init(pthread_attr_t *a) { a->stack = a->detached = 0; return 0; }
+/* Whoever goes on with the tasks of others, or looks whether somebody has to, goes before all that compute until that is done. A thread that a clock woke, or a
+ * new one, else stands behind each of those for as long as Windows lets one of them compute at a time. With eight of them on four processors (Windows Server
+ * 2025) whoever was called for the tasks of a held thread did not get to run for seconds. */
+static inline void runs_first(HANDLE thread, int yes) { SetThreadPriority(thread, yes ? THREAD_PRIORITY_TIME_CRITICAL : THREAD_PRIORITY_NORMAL); }
+static inline int pthread_attr_init(pthread_attr_t *a) { *a = (pthread_attr_t){0}; return 0; }
 static inline int pthread_attr_destroy(pthread_attr_t *a) { (void)a; return 0; }
 static inline int pthread_attr_setstacksize(pthread_attr_t *a, size_t n) { a->stack = (unsigned)n; return 0; }
 static inline int pthread_attr_setdetachstate(pthread_attr_t *a, int detached) { a->detached = (unsigned)detached; return 0; }
@@ -59,6 +63,7 @@ static __attribute__((noinline, unused)) int pthread_create(pthread_t *to, const
   if (!h) { free(t); return EAGAIN; }
   *to = t;
   t->h = h; /* before it runs: it may be over, and `t` gone, as soon as it does */
+  if (a && a->first) runs_first(h, 1);
   ResumeThread(h);
   if (alone) CloseHandle(h);
   return 0;

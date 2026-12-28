@@ -11,6 +11,7 @@
 #include <libavutil/opt.h>
 
 // Of FFmpeg's source.
+#include "libavcodec/mpeg4audio.h"
 #include "libavformat/isom.h"
 #include "libswscale/cms.h"
 #include "libswscale/swscale_internal.h"
@@ -7519,6 +7520,20 @@ static int starts_with_aac(const reader_t *r, int ai, int64_t us) {
            av_rescale_q(us, US, (AVRational){1, p->sample_rate}) < SMART_FRAME_SIZE;
 }
 
+// AAC-LC needs overlap at a key picture. In HE-AAC an SBR header can take
+// a second to recur. Parametric stereo then needs its own header, which can
+// be another second away. A trimmed v2 track can report plain HE-AAC, so
+// use the shorter lead only if the coded channels rule out parametric stereo.
+static int aac_preroll(const AVCodecParameters *p, int with_picture) {
+    if ((p->profile == AV_PROFILE_AAC_HE || p->profile == AV_PROFILE_AAC_HE_V2) && p->sample_rate > 0) {
+        MPEG4AudioConfig config = {0};
+        int known = avpriv_mpeg4audio_get_config2(&config, p->extradata, p->extradata_size, 0, NULL) >= 0;
+        int seconds = known && config.channels > 1 ? 1 : 2;
+        return (int)av_rescale_rnd(p->sample_rate, seconds, FFMAX(p->frame_size, SMART_FRAME_SIZE), AV_ROUND_UP);
+    }
+    return with_picture;
+}
+
 // Puts the demuxer at the current part.
 static int enter_part(job_t *j) {
     const int64_t *p = j->parts + (size_t)j->part * PION_FFMPEG_PART_CELLS;
@@ -7586,19 +7601,34 @@ static int enter_part(job_t *j) {
     if (!j->moved_on && to_us == 0) {
         return 0;
     }
+    MOVStreamContext *sound = NULL;
+    if (j->sounds && j->copy.audio == NULL && r->audio[0].index >= 0 && is_container(r, "mov")) {
+        decoder_t *d = &r->audio[0];
+        const AVStream *st = r->fmt->streams[d->index];
+        const MOVContext *mov = r->fmt->priv_data;
+        if (st->codecpar->codec_id == AV_CODEC_ID_AAC && st->priv_data && !mov->trex_count && !mov->frag_index.nb_items) {
+            int lead = aac_preroll(st->codecpar, j->video_index >= 0);
+            if (lead > 1 && j->moved_on) {
+                // The AAC flush keeps SBR and stereo state. At the start of a
+                // trimmed track there may be no header to replace it with.
+                AVCodecContext *c = NULL;
+                int rc = new_decoder(r, st, 0, &c, &d->first.delay);
+                if (rc != 0) {
+                    avcodec_free_context(&c);
+                    return rc;
+                }
+                avcodec_free_context(&d->ctx);
+                d->ctx = c;
+                d->owes = OWES_NOTHING;
+            }
+            sound = st->priv_data;
+            sound->seek_with_overlap = lead;
+        }
+    }
     j->moved_on = 1;
     // go_to looks for a keyframe of the stream that reader_start selected.
     int own = r->video.index;
     r->video.index = j->video_index;
-    // MOV finds the sound at the key picture. The first AAC frame there may itself be heard.
-    MOVStreamContext *sound = NULL;
-    if (j->video_index >= 0 && j->sounds && j->copy.audio == NULL && r->audio[0].index >= 0 && is_container(r, "mov")) {
-        AVStream *st = r->fmt->streams[r->audio[0].index];
-        sound = st->codecpar->codec_id == AV_CODEC_ID_AAC ? st->priv_data : NULL;
-    }
-    if (sound != NULL) {
-        sound->seek_with_overlap = 1;
-    }
     int rc = go_to(r, to_us + r->start_us, j->start_us + r->start_us);
     if (sound != NULL) {
         sound->seek_with_overlap = 0;

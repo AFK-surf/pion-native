@@ -2,8 +2,8 @@ FFmpeg-Version: 8.1.4
 Modified-Files: libavformat/isom.h, libavformat/mov.c
 Modified-Date: 2026-12-28
 License: LGPL-2.1-or-later
-Reason: In a flat movie, allow a track to ask for the preceding AAC
-  packet to warm up the decoder at a video cut. Keep the existing
+Reason: In a flat movie, allow a track to ask for preceding AAC
+  packets to warm up the decoder at a cut. Keep the existing
   seek for fragments, where adjacent index entries may be far apart.
 
 --- a/libavformat/isom.h
@@ -28,7 +28,7 @@ Reason: In a flat movie, allow a track to ask for the preceding AAC
 +    if (sc->seek_with_overlap && sample > 0 && (flags & AVSEEK_FLAG_BACKWARD)) {
 +        const MOVContext *mov = s->priv_data;
 +        if (!mov->trex_count && !mov->frag_index.nb_items)
-+            sample--;
++            sample -= FFMIN(sample, sc->seek_with_overlap);
 +    }
 +
      mov_current_sample_set(sc, sample);

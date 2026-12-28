@@ -843,7 +843,7 @@ fn held(world : World, cores : Int) -> Unit {
   let io = must(aio::Io::open(world, cores~), "open")
   let info = io.info()
   expect(
-    info.backend == aio::Backend::Fibers && (info.reason == "PION_AIO_TASKS=fibers" || info.reason.contains("epoll, since ")),
+    info.backend == aio::Backend::Fibers && (info.reason == "" || info.reason == "PION_AIO_TASKS=fibers" || info.reason.contains("epoll, since ")),
     "Auto took Fibers: " + info.reason,
   )
   let here = unsafe { foreign_thread() }

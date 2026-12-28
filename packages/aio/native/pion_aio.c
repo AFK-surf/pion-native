@@ -454,7 +454,7 @@ typedef struct {
   cv cond;  /* a task ended, a pool thread ended, something was canceled or closed */
   int32_t live, placed; /* tasks; places kept for operations of a threads batch. `max_tasks` holds for both */
   int32_t active; /* what the groups wait for, including closures still being let go of */
-  int32_t no_ring; /* fibers: the kernel gives it no io_uring, so whoever begins with it gets an epoll set; never changes */
+  int32_t no_ring; /* fibers: whoever begins with it gets an epoll set. 1: the kernel gives it no io_uring, 2: only its batches use one (`Auto`); never changes */
   int32_t strict; /* fibers: they run on hired threads alone, and nobody waits for long there who is bound to one, see `pion_aio_held.h` */
   group *groups;
   batch *batches;
@@ -499,7 +499,7 @@ typedef struct {
 /* Whether its batches have a ring each. */
 static int on_ring(const io_t *io) {
 #ifdef __linux__
-  return io->mode == PION_AIO_URING || (io->mode == PION_AIO_FIBERS && !io->no_ring);
+  return io->mode == PION_AIO_URING || (io->mode == PION_AIO_FIBERS && io->no_ring != 1);
 #else
   (void)io;
   return 0;
@@ -3331,7 +3331,15 @@ static void tasks_said(char said[40]) {
 static int fibers_said(char why[REASON], int *unmet) {
   char said[40];
   tasks_said(said);
-  if (!*said) return 0;
+  if (!*said) {
+#if defined(HELD) && !defined(_WIN32)
+    const char *lacks = backend_lacks(PION_AIO_FIBERS);
+    if (!*lacks) lacks = takeover_lacks();
+    if (!*lacks) return 1;
+    snprintf(why, REASON, "%s", lacks);
+#endif
+    return 0;
+  }
   int fibers = !strcmp(said, "fibers"), known = fibers || !strcmp(said, "threads");
   const char *lacks = fibers ? backend_lacks(PION_AIO_FIBERS) : "";
 #ifdef HELD
@@ -3372,7 +3380,7 @@ int64_t pion_aio_open(int32_t backend, int32_t tasks, int32_t cores) {
     no_ring = e < 0;
 #ifdef HELD
     if (!no_ring && by_auto && backend == PION_AIO_FIBERS) {
-      no_ring = 1;
+      no_ring = 2; /* its tasks alone: a batch never leaves its thread */
       snprintf(no, sizeof no, "io_uring cannot hand its ring over");
     }
 #endif

@@ -44,7 +44,7 @@ fn open_writer(
   )
 }
 
-/// On a thread of its own: the writer waits whenever the browser is slower.
+/// In `io.blocking`: the writer waits in C whenever the browser is slower.
 fn encode(r : ffmpeg::Reader, w : ffmpeg::Writer) -> Result[Unit, ffmpeg::FfmpegError] {
   while true {
     match r.read_frame()? {
@@ -112,11 +112,16 @@ fn send_encoded(
 ) -> Result[Unit, String] {
   io.group(fn(g) {
     let started = io.concurrent(g, fn() {
-      let done = encode(r, w)
+      let done = io.blocking(fn() {
+        match encode(r, w) {
+          Ok(_) => ""
+          Err(e) => e.message()
+        }
+      })
       // A writer that is closed before `finish` ends the outlet with an error, so no half film passes for a whole one.
       let _ = w.close()
       match done {
-        Ok(_) => ""
+        Ok(why) => why
         Err(e) => e.message()
       }
     })
@@ -239,8 +244,6 @@ pub fn main(world : World) -> Int {
   }
   let port = if args.length() > 2 { args[2].to_int().unwrap_or(8080) } else { 8080 }
   let encoder = if args.length() > 3 { args[3] } else { "" }
-  // Never `Fibers` here: there all tasks share one thread, and an encoder that waits in its outlet would stop the task
-  // that takes from it.
   let io = match aio::Io::open(world) {
     Ok(io) => io
     Err(e) => {

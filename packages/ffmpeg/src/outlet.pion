@@ -36,8 +36,8 @@ extern "C" fn pion_ffmpeg_writer_open_outlet_with(
 /// leaves pictures out. One thread can do both: after each call of the writer it takes all there is
 /// (`next(timeout_ms=Some(0L))`), and never waits for itself, whatever `max_bytes` is.
 ///
-/// Do not write in a task of `aio` with `Fibers`: a writer that waits stops every task of its thread, the one that takes
-/// among them. Copies share one native outlet.
+/// In a task of `aio` write in `io.blocking`: a writer waits in C, and in the task itself it would hold up the others of
+/// its thread, the one that takes among them. Copies share one native outlet.
 pub val struct Outlet {
   priv handle : Int64
 }

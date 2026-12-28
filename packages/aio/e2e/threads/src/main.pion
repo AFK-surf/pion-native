@@ -1226,7 +1226,8 @@ fn run(w : World, backend : aio::Backend, name : String, cores : Int, dir : Stri
   }
   if io.info().reason != "" {
     io_println(w, name + ": " + io.info().reason)
-    if env_get(w, "PION_AIO_REQUIRE_URING") == Some("1") {
+    if env_get(w, "PION_AIO_REQUIRE_URING") == Some("1") &&
+    !(backend == aio::Backend::Auto && io.info().backend == aio::Backend::Fibers && io.info().reason == "epoll, since io_uring cannot hand its ring over") {
       return false
     }
   }

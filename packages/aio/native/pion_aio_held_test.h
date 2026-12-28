@@ -9,13 +9,19 @@ enum { HELD_FOR = 800000, HELD_LATE = 400000 }; /* us */
 enum { HELD_FOR = 200000, HELD_LATE = 50000 };
 #endif
 static struct { _Atomic int set, over, begun; int64_t opener; } g_alone;
-/* As `Auto` has it once PION_AIO_TASKS says so, or with a thread for each task. */
+/* As `Auto` has it by default on Linux and macOS, or as PION_AIO_TASKS=fibers on Windows, or with a thread for each task. */
 static int64_t held_open(int32_t cores) {
   int32_t had = g_cores;
   g_cores = cores;
-  if (g_mode == PION_AIO_FIBERS) say_tasks("fibers");
-  int64_t io = pion_aio_open(g_mode == PION_AIO_FIBERS ? PION_AIO_AUTO : g_mode, 1000);
+#ifdef _WIN32
+  say_tasks(g_mode == PION_AIO_FIBERS ? "fibers" : NULL);
+#else
   say_tasks(NULL);
+#endif
+  int64_t io = pion_aio_open(g_mode == PION_AIO_FIBERS ? PION_AIO_AUTO : g_mode, 1000);
+#ifdef _WIN32
+  say_tasks(NULL);
+#endif
   g_cores = had;
   CHECK(io > 0);
   IS(pion_aio_backend(io), g_mode);
@@ -3286,16 +3292,20 @@ static void ring_no_fd_body(int64_t io, void *arg) {
 }
 static void test_held_ring_no_fd(void) { run_on_hired_ring(1, ring_no_fd_body, NULL); }
 
-/* `Auto` + `PION_AIO_TASKS=fibers` always picks epoll on Linux so `strict` handoffs stay O(1). */
+/* Default `Auto` always picks epoll for `Fibers` on Linux so `strict` handoffs stay O(1). A batch never leaves its thread, so it has io_uring all the same. */
 static void test_held_auto_epoll(void) {
-  say_tasks("fibers");
-  int64_t io = (pion_aio_open)(PION_AIO_AUTO, 1000, 1);
   say_tasks(NULL);
+  pion_aio_test_rings_back();
+  int64_t io = (pion_aio_open)(PION_AIO_AUTO, 1000, 1);
   CHECK(io > 0);
   IS(pion_aio_backend(io), PION_AIO_FIBERS);
   char why[200] = {0};
   pion_aio_reason(io, why, sizeof why);
   CHECK(strstr(why, "io_uring cannot hand its ring over") != NULL);
+  CHECK(!has_any("io_uring"));
+  int64_t b = pion_aio_batch_open(io, 4, 64);
+  CHECK(b > 0 && has_any("io_uring"));
+  pion_aio_batch_close(b);
   int64_t before = pion_aio_test_took(0);
   fjob j = {.f = reuse_once, .io = io};
   IS(pion_aio_group_enter(io), 0);

@@ -246,6 +246,11 @@ test "slow unread relay peer flooding WS Ping closes connection without exceedin
   tcp_close(w, listener)
 }
 
+///| A test that fills a connection sends until the client has to keep some, and no more than this if that never comes.
+///| How much the system takes before is its own affair: loopback on a Mac took between 640 and 5,700 KB, which is 4,761
+///| of these datagrams.
+let most_datagrams : Int = 40000
+
 test "send_datagram backpressures at high water without disconnecting and resumes after peer reads" (w : World) {
   let listener = tcp_listen(w, "127.0.0.1", 0)
   expect(listener >= 0 && net::tcp_set_nonblock_result(w, listener, true).is_ok(), "relay listener")
@@ -268,7 +273,7 @@ test "send_datagram backpressures at high water without disconnecting and resume
   let mut max_tx_seen = 0
   let mut sent_count = 0
   let deadline = now_ms() + 5000L
-  while now_ms() < deadline && sent_count < 4000 {
+  while now_ms() < deadline && sent_count < most_datagrams {
     let ok = conn.send_datagram(now_ms() * 1000L, dst, payload, entropy)
     expect(ok, "send_datagram must stay healthy under backpressure")
     sent_count = sent_count + 1
@@ -440,7 +445,7 @@ test "event-driven backpressure drains queued relay frames past high water with 
   let mut sent_frames = 0
   let mut extra_after_hw = 0
   let pump_t0 = netwatch::monotonic_ns() / 1000L
-  while sent_frames < 4000 && extra_after_hw < 128 {
+  while sent_frames < most_datagrams && extra_after_hw < 128 {
     let ok = conn.send_datagram(netwatch::monotonic_ns() / 1000L, dst, payload, entropy)
     expect(ok, "send_datagram must succeed under backpressure")
     sent_frames = sent_frames + 1

@@ -323,7 +323,7 @@ opus_external() {
 }
 # }}}
 
-build() { # package test program flags and libraries..
+build() { # package test program flags and libraries..: the test itself at `-Og`, in a third of the time that `-O2` takes
   local n=packages/$1/native test=$2 exe=$3 pids=""
   local bridge="$n/pion_$1.c" flags=() libs=()
   shift 3
@@ -332,17 +332,17 @@ build() { # package test program flags and libraries..
   done
   "$CC" $STRICT ${flags[@]+"${flags[@]}"} -c "$bridge" -o "$DIR/$exe.bridge.o" &
   pids="$!"
-  "$CC" $STRICT ${flags[@]+"${flags[@]}"} -c "$n/$test.c" -o "$DIR/$exe.test.o" &
+  "$CC" $STRICT -Og ${flags[@]+"${flags[@]}"} -c "$n/$test.c" -o "$DIR/$exe.test.o" &
   pids="$pids $!"
   all $pids
   "$CC" ${flags[@]+"${flags[@]}"} "$DIR/$exe.bridge.o" "$DIR/$exe.test.o" "${libs[@]}" -o "$DIR/$exe.exe"
 }
 
 # {{{ aio
-aio_msvc_build() {
+aio_msvc_build() { # its tasks go from thread to thread, which the optimizer may spoil in the test, too: `-O2` for both
   CC=$CLANG
   "$CC" -print-target-triple | grep msvc
-  build aio pion_aio_test aio-msvc -DPION_AIO_TESTING -fuse-ld=lld -Wl,-DEBUG:SYMTAB -lws2_32
+  build aio pion_aio_test aio-msvc -O2 -DPION_AIO_TESTING -fuse-ld=lld -Wl,-DEBUG:SYMTAB -lws2_32
 }
 # }}}
 
@@ -525,10 +525,9 @@ aio_msvc() { # what another compiler may do wrong: tasks that go from thread to 
   PION_AIO_ONLY=tasks "$DIR/aio-msvc.exe"
 }
 if has aio; then
-  # Its tests mostly wait, so two programs share them (`is_mine` in `pion_aio_test.c`).
+  # Its tests mostly wait, so three programs share them (`is_mine` in `pion_aio_test.c`).
   mkdir "$DIR/aio-shared"
-  start_for aio aio-1 "$DIR/aio.exe" "$(cygpath -m "$DIR/aio-shared")"
-  start_for aio aio-2 "$DIR/aio.exe" "$(cygpath -m "$DIR/aio-shared")"
+  for one in 1 2 3; do start_for aio "aio-$one" "$DIR/aio.exe" "$(cygpath -m "$DIR/aio-shared")"; done
   start_for aio aio-msvc aio_msvc
 fi
 # }}}

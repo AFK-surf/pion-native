@@ -139,7 +139,8 @@ static int64_t now_us(void) {
 /* Waits for what another thread is about to do. It turns for 0.2 ms, so that both go on at the same moment, and then makes room
  * for the other one, but for less than that, so that it is back while that one turns. Whoever turns for longer has a core that the
  * other one waits for, once the machine has too much to do. A loop around `sched_yield` costs up to 10 ms a time on macOS then. */
-#define UNTIL(what) for (int64_t since_ = now_us(); !(what);) if (now_us() - since_ > 200) { usleep(50); }
+static const char *_Atomic g_awaited; /* what this test waited for last, if that took a while */
+#define UNTIL(what) for (int64_t since_ = now_us(); !(what);) if (now_us() - since_ > 200) { atomic_store(&g_awaited, #what); usleep(50); }
 
 /* What a test begins with that goes by chance. It says so, or nobody could do the same again: with SEED=.. it does. */
 static unsigned by_chance(void) {
@@ -170,7 +171,11 @@ static _Atomic int g_seconds; /* so many are left to this test, 0: none has begu
 static const char *_Atomic g_test;
 static void *watch_over(void *p) {
   for (;; A_SECOND())
-    if (atomic_load(&g_seconds) && atomic_fetch_sub(&g_seconds, 1) == 1) { fprintf(stderr, "[%s] %s hangs\n", g_name, atomic_load(&g_test)); test_failed(); }
+    if (atomic_load(&g_seconds) && atomic_fetch_sub(&g_seconds, 1) == 1) {
+      const char *what = atomic_load(&g_awaited);
+      fprintf(stderr, "[%s] %s hangs%s%s\n", g_name, atomic_load(&g_test), what ? ", and waited last for " : "", what ? what : "");
+      test_failed();
+    }
   return p;
 }
 #ifdef _WIN32
@@ -183,6 +188,7 @@ static LONG WINAPI says_where(EXCEPTION_POINTERS *e) {
 #endif
 static void test_begins(const char *test) {
   atomic_store(&g_test, test);
+  atomic_store(&g_awaited, NULL);
   atomic_store(&g_seconds, 61);
   if (getenv("SHOW")) fprintf(stderr, "%8lld ms [%s] %s\n", (long long)(now_us() / 1000 % 10000000), g_name, test);
 }
@@ -4342,6 +4348,7 @@ int main(int argc, char **argv) {
 #endif
   pthread_t watcher;
   CHECK(!pthread_create(&watcher, NULL, watch_over, NULL));
+  pion_aio_test_beside(0); /* before any test counts what is open */
 #ifdef _WIN32
   if (argc > 1 && !strcmp(argv[1], "last_port")) { /* needs the ports of the machine for itself: PION_SKIP_LAST_PORT leaves it out below */
     SECTION(PION_AIO_IOCP, "last port", ALWAYS(test_last_ports()));

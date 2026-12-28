@@ -470,9 +470,10 @@ change or go. What to know before you try it:
 - `stat_file` on Linux: when the system has all of the path in memory, and the file lies on this machine (ext4, XFS, Btrfs, `tmpfs` from
   Linux 6.1 on, and what a container lays over one of them), it is answered at once. Else one of those threads asks, as for all other calls
   on a name: when something has to come from the disk first, on NFS, SMB, FUSE and FAT, in `/proc`, before Linux 5.12, and where a container
-  refuses `openat2` or `statx`. To ask at once takes a descriptor for a moment. Kernels without a fix of July 2024 (it is in Linux 6.10,
-  6.6.39, 6.1.98 and 5.15.163) tell whoever watches the file or its directory with inotify that it was opened and closed (`IN_OPEN`,
-  `IN_CLOSE_NOWRITE`). So a program that calls `stat_file` for a file each time it hears that goes round for ever there.
+  refuses `openat2` or `statx`. After eight such names in a row only one in 64 is still tried at once, until one is answered that way: the
+  others go to a thread even when they are in memory. To ask at once takes a descriptor for a moment. Kernels without a fix of July 2024
+  (it is in Linux 6.10, 6.6.39, 6.1.98 and 5.15.163) tell whoever watches the file or its directory with inotify that it was opened and
+  closed (`IN_OPEN`, `IN_CLOSE_NOWRITE`). So a program that calls `stat_file` for a file each time it hears that goes round for ever there.
 - A task has its stack from its first step to its last, so ten thousand that never wait need one, for all of them. Whoever
   starts a task may let others go first, once 64 it started have not begun.
   A thread keeps up to 64 idle stacks once others have gone unused for a while.
@@ -1207,4 +1208,5 @@ pionc run packages/aio/e2e/docs           # API.md and the examples here against
 
 The programs behind the numbers above are in [`bench`](bench/README.md).
 
-`PION_AIO_REQUIRE_URING=1` makes a kernel that refuses io_uring a failure instead of a note.
+`PION_AIO_REQUIRE_URING=1` makes three things a failure instead of a note: a kernel that refuses io_uring, one that does not answer
+`stat_file` from memory, and a machine where a user may not mount a file system.

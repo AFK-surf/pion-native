@@ -3608,6 +3608,7 @@ static void test_far(void) {
 #endif
 #define FIBERS 1
 #endif
+#include "pion_aio_pool_test.h"
 /* Slot zero is unused and the Io itself takes one. Opening it reserves no place in advance. */
 static void test_task_limit(void) {
   IS(pion_aio_open(g_mode, 0), PION_AIO_E_INVALID);
@@ -4405,6 +4406,7 @@ int main(int argc, char **argv) {
   SECTION(PION_AIO_KQUEUE, "kqueue", test_backend());
 #endif
   if (!LINUX_HAS_IT) SECTION(PION_AIO_THREADS, "threads", test_backend());
+  if (!LINUX_HAS_IT) SECTION(PION_AIO_THREADS, "pool", ALWAYS(test_pool()));
   if (!LINUX_HAS_IT) SECTION(PION_AIO_SINGLE, "single", test_backend());
 #ifdef __linux__
   SECTION(PION_AIO_EPOLL, "table", RUN(test_table()));

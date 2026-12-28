@@ -2575,3 +2575,129 @@ test "large pictures that are kept stay as they were" {
   expect(kept[9].length() > 16 * 1024 * 1024 && kept[9][0].to_int() == kept[9][4].to_int(), "also once the reader is closed")
   ok_or_panic(again.close(), "close")
 }
+
+fn cfr_picture(frame : Int) -> Bytes {
+  let out = Bytes::new(W * H * 4)
+  for y in 0..<H {
+    for x in 0..<W {
+      let i = (y * W + x) * 4
+      out[i] = ((frame * 17 + x * 5) & 255).to_byte()
+      out[i + 1] = ((frame * 29 + y * 7) & 255).to_byte()
+      out[i + 2] = ((frame * 41 + x + y) & 255).to_byte()
+      out[i + 3] = 255.to_byte()
+    }
+  }
+  out
+}
+
+fn write_mkv_cfr(path : String, codec : String, pix : String, opts : Array[(String, String)], start : Int, n : Int, with_sub : Bool) -> Unit {
+  let v = VideoConfig::{ ..video_config(W, H, 60), encoder: codec, pixel_format: pix, options: opts }
+  let subs = if with_sub {
+    [SubtitlesConfig::{ ..subtitles_config([cue(0L, 100000L, "hello")]), encoder: "srt" }]
+  } else {
+    []
+  }
+  let w = ok_or_panic(Writer::open(path, WriterConfig::{ ..writer_config(), format: "matroska", video: Some(v), subtitles: subs }), "open " + path)
+  for i in 0..<n {
+    ok_or_panic(w.write_video(cfr_picture(start + i)), "write_video")
+  }
+  ok_or_panic(w.finish(), "finish")
+  ok_or_panic(w.close(), "close")
+}
+
+fn check_mkv_cfr_join(dir : String, tag : String, codec : String, pix : String, opts : Array[(String, String)], n_clips : Int, per_clip : Int, check_pixels : Bool) -> Unit {
+  let total = n_clips * per_clip
+  let one = dir + "/" + tag + "_one.mkv"
+  let out = dir + "/" + tag + "_out.mkv"
+  write_mkv_cfr(one, codec, pix, opts, 0, total, false)
+  let ref_pics = shown_pictures(one)
+  let ref_pkts = packets(one, 0)
+  let clips : Array[Clip] = []
+  let names : Array[String] = [tag + "_one.mkv", tag + "_out.mkv"]
+  let src_pkts : Array[Array[String]] = []
+  for i in 0..<n_clips {
+    let name = tag + "_" + n_clips.to_string() + "_" + i.to_string() + ".mkv"
+    let p = dir + "/" + name
+    write_mkv_cfr(p, codec, pix, opts, i * per_clip, per_clip, false)
+    clips.push(clip(p))
+    names.push(name)
+    src_pkts.push(packets(p, 0))
+  }
+  ok_or_panic(remux(out, clips), "remux " + tag)
+  let got_pics = shown_pictures(out)
+  let got_pkts = packets(out, 0)
+  expect(got_pics.length() == total && got_pkts.length() == total, tag + ": frame count")
+  expect(got_pkts.length() == ref_pkts.length(), tag + ": packet count")
+  for i in 0..<total {
+    expect(near(got_pics[i].pts_us, ref_pics[i].pts_us, 500L), tag + ": pts " + i.to_string())
+    expect(got_pkts[i] == src_pkts[i / per_clip][i % per_clip], tag + ": packet bytes " + i.to_string())
+    if check_pixels {
+      expect(got_pics[i].rgba == cfr_picture(i), tag + ": pixel " + i.to_string())
+    }
+  }
+  if n_clips == 2 && per_clip == 9 {
+    expect(near(got_pics[9].pts_us, 150000L, 500L), tag + ": 9+9 frame 9 at 150ms")
+  } else if n_clips == 12 && per_clip == 1 {
+    expect(near(got_pics[11].pts_us, 183000L, 500L), tag + ": 12x1 frame 11 at 183ms")
+  }
+  clean(dir, names)
+}
+
+test "copy: Matroska 60fps CFR join, PNG video, VFR, and SubRip" {
+  // 1. FFV1 level=3 (9+9 and 12x1)
+  check_mkv_cfr_join(tmp_dir(), "ffv1l3", "ffv1", "yuv420p", [("level", "3")], 2, 9, false)
+  check_mkv_cfr_join(tmp_dir(), "ffv1l3_12", "ffv1", "yuv420p", [("level", "3")], 12, 1, false)
+  // 2. FFV1 level=1 (9+9 and 12x1, packet hashes match source)
+  check_mkv_cfr_join(tmp_dir(), "ffv1l1", "ffv1", "yuv420p", [("level", "1")], 2, 9, false)
+  check_mkv_cfr_join(tmp_dir(), "ffv1l1_12", "ffv1", "yuv420p", [("level", "1")], 12, 1, false)
+  // 3. PNG/rgb24 (9+9 and 12x1, pixels match)
+  if has_encoder("png") {
+    check_mkv_cfr_join(tmp_dir(), "png", "png", "rgb24", [], 2, 9, true)
+    check_mkv_cfr_join(tmp_dir(), "png_12", "png", "rgb24", [], 12, 1, true)
+  }
+  // 4. VFR FFV1 MKV preserves timing
+  let dir = tmp_dir()
+  let vfr_us : Array[Int64] = [0L, 165000L, 200000L, 365000L, 400000L, 565000L, 600000L, 765000L, 800000L, 965000L, 1000000L, 1165000L]
+  let va = dir + "/vfr_a.mkv"
+  let vb = dir + "/vfr_b.mkv"
+  let vo = dir + "/vfr_out.mkv"
+  let vv = VideoConfig::{ ..video_config(W, H, 60), encoder: "ffv1", pixel_format: "bgr0", options: [("level", "3")], variable_rate: true }
+  for k in 0..<2 {
+    let p = if k == 0 { va } else { vb }
+    let w = ok_or_panic(Writer::open(p, WriterConfig::{ ..writer_config(), format: "matroska", video: Some(vv) }), "open vfr")
+    for i in 0..<12 {
+      ok_or_panic(w.write_video_at(cfr_picture(k * 12 + i), vfr_us[i]), "write_video_at")
+    }
+    ok_or_panic(w.finish(), "finish vfr")
+    ok_or_panic(w.close(), "close vfr")
+  }
+  ok_or_panic(remux(vo, [clip(va), clip(vb)]), "remux vfr")
+  let vp = shown_pictures(vo)
+  expect(vp.length() == 24 && vp[23].pts_us >= 2330000L, "vfr kept pacing")
+  clean(dir, ["vfr_a.mkv", "vfr_b.mkv", "vfr_out.mkv"])
+
+  // 5. FFV1 + SubRip MKV (2 clips x 9 frames + 1 subtitle packet)
+  if has_encoder("srt") {
+    let sd = tmp_dir()
+    let sa = sd + "/sa.mkv"
+    let sb = sd + "/sb.mkv"
+    let sr = sd + "/sr.mkv"
+    let so = sd + "/so.mkv"
+    write_mkv_cfr(sa, "ffv1", "yuv420p", [("level", "3")], 0, 9, true)
+    write_mkv_cfr(sb, "ffv1", "yuv420p", [("level", "3")], 9, 9, true)
+    write_mkv_cfr(sr, "ffv1", "yuv420p", [("level", "3")], 0, 18, false)
+    ok_or_panic(remux(so, [clip(sa), clip(sb)], streams=Streams::All), "remux sub")
+    let info = ok_or_panic(probe(so), "probe sub")
+    expect(info.streams.length() == 2, "2 streams kept")
+    let sp = shown_pictures(so)
+    let rp = shown_pictures(sr)
+    let cues = ok_or_panic(read_subtitles(Source::File(so), stream=Some(1)), "read_subtitles")
+    expect(sp.length() == 18 && cues.length() == 2, "18 frames and 2 subtitles")
+    expect(cues[0].text == "hello" && cues[1].text == "hello", "subtitle text kept")
+    expect(near(cues[0].start_us, 0L, 500L) && near(cues[1].start_us, 150000L, 500L), "subtitle cue times")
+    for i in 0..<18 {
+      expect(near(sp[i].pts_us, rp[i].pts_us, 500L), "sub video pts " + i.to_string())
+    }
+    clean(sd, ["sa.mkv", "sb.mkv", "sr.mkv", "so.mkv"])
+  }
+}

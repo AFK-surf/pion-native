@@ -1161,6 +1161,7 @@ const LEAD_US = 60_000_000;
 /** The browser's decoder, for the packets of a job. It throws, and gives to `onError`, only errors marked by `browserError`. */
 export class Decoder {
   wantsKey = true; // it starts with a key picture, and seeking in some files does not
+  wasFlushed = false;
   startUs = 0; // when that is shown
   aheadUs = 0; // what is added to the times for the browser
   order = null;
@@ -1194,9 +1195,12 @@ export class Decoder {
   }
 
   /** Whether it takes the packet on. */
-  decode({ key, ptsUs, durationUs, data, hidden = false }) {
+  decode({ key, clean, ptsUs, durationUs, data, hidden = false }) {
     if (this.wantsKey) {
       if (!key) return false;
+      // Safari can keep old references through flush(). Starting again at a non-IDR picture of
+      // H.264 can then pick a reference with the same frame number from a previous part of the edit.
+      if (this.wasFlushed && !clean && this.config.codec.startsWith('avc')) this.restart();
       this.begin(ptsUs);
     } else if (ptsUs < this.startUs && (ptsUs + this.aheadUs < (this.aheadUs ? 1 : 0) || needsEarlier(this.config, data))) return false;
     if (this.avcc) data = normalizeBridgeChunk('h264', data, key, this.avcc);
@@ -1234,6 +1238,7 @@ export class Decoder {
 
   /** Until all its pictures have come. */
   async flush() {
+    if (!this.wantsKey) this.wasFlushed = true;
     this.wantsKey = true;
     const { order } = this;
     order?.end(false);
@@ -1245,6 +1250,7 @@ export class Decoder {
 
   /** Forgets everything; what waits for `flush` gets an error. */
   restart() {
+    this.wasFlushed = false;
     this.wantsKey = true;
     this.order?.close();
     this.ask(() => {

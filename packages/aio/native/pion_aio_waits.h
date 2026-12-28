@@ -70,9 +70,14 @@ FLAGS(REAL)
 #define HAS(type, name, ...) && __real_pion_##name
 #define ANY(type, name, ...) || __real_pion_##name
 static int waits_linked(void) { return 1 FLAGS(HAS); }
+#ifdef _MSC_VER /* `pionc` leaves them out for a linker that does not know them */
+#define KNOWN_BY ", which `lld-link` knows and `link.exe` does not"
+#else
+#define KNOWN_BY ""
+#endif
 static const char *waits_unlinked(void) {
-  return 0 FLAGS(ANY) ? "this program was linked with only some of the `--wrap` flags of aio's `pion.toml`"
-                      : "this program was linked without the `--wrap` flags of aio's `pion.toml`";
+  return 0 FLAGS(ANY) ? "this program was linked with only some of the `--wrap` flags of aio's `pion.toml`" KNOWN_BY
+                      : "this program was linked without the `--wrap` flags of aio's `pion.toml`" KNOWN_BY;
 }
 #else
 /* The linker of macOS has no `--wrap`. With `-interposable` (see `pion.toml`) it has each call from one file to another go

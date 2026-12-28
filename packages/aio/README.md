@@ -78,8 +78,8 @@ let scripted = aio::Fake::new().io() // or a test writes down what happens
 | `Fake` | no kernel, no network, no disk: the test decides what arrives and what finishes first |
 
 Linux has `Uring`, `Epoll` and `Fibers` (x86-64 and arm64), macOS has `Kqueue` and `Fibers`, iOS has `Kqueue`, Windows (10 and later) has `Iocp` and,
-in a program for x86-64 that MinGW builds, `Fibers`, and all of them have `Threads` and `Single`; asking for one of another system answers
-`Unsupported`, and `aio::Backend::Fibers.why_not()` says why in a sentence for a log. On Android the package builds and every
+in a program for x86-64 that MinGW or, after 0.14.0, `lld-link` links, `Fibers`, and all of them have `Threads` and `Single`; asking for one of
+another system answers `Unsupported`, and `aio::Backend::Fibers.why_not()` says why in a sentence for a log. On Android the package builds and every
 `Io::open` answers that; `Fake::new` panics there and says so. A program cannot plug in an implementation of its own yet.
 
 ## Direct calls and tasks
@@ -277,6 +277,7 @@ Here two workers wait for work on a channel. The third task went to sleep holdin
 Read each group from the top down. The number counts tasks with the same call stack. Next to it is what they wait
 for, then the functions that called it. `+0x5e` is a byte offset in the function. There are no line numbers or
 elapsed times. A program built with `--strip` has addresses in place of names. Keep a copy with the names to look them up.
+One for Windows that `lld-link` linked has no names either, [unless it is told to keep them](#fibers-on-windows).
 
 On Linux a Pion shared library gets the names from its own `.so` the first time you call `io.tasks()` or
 register a signal. Keep that file readable. If the library was replaced or the program cannot find it through
@@ -498,13 +499,15 @@ change or go. What to know before you try it:
   stand there for your processor. With none of them `open` answers `Unsupported`, and with only some as well (since 0.14.0; before,
   such a program could hang). `open` cannot see all of it. Never leave out only some of those for the `Channel` (`pion_chan_...`):
   it would not work without `Fibers` either. And without the one for `pion_sleep_ms`, a task that calls Pion's `sleep_ms` puts its
-  whole thread to sleep. Three kinds of programs get `Unsupported` although `pionc` links them. For Windows with MSVC, since that
-  linker has no such flag. For Windows with Zig, which drops the flags without a word (0.17.1 does, and the 0.18-dev of December
-  2026): `CC=x86_64-w64-mingw32-gcc` has `pionc` take MinGW instead. And for a macOS before 12 (`MACOSX_DEPLOYMENT_TARGET`), unless
-  the program's own `pion.toml` adds `-Wl,-bind_at_load` to the `flags` of `[link.macos]`. Because of these flags a `Channel` is this
-  library's own in every program with this package, also without `Fibers`: on Linux (x86-64 and arm64), macOS and Windows (with
-  MinGW). It does what Pion's does; between threads a value took 13 to 37% less time than with Pion's (Linux, four of GitHub's
-  machines). A call of a `Mutex` goes through this library: 2 to 4 ns more on Linux; on macOS and Windows neither was measured.
+  whole thread to sleep. Three kinds of programs get `Unsupported` although `pionc` links them. For Windows with `link.exe`, the
+  linker of MSVC, which has no such flag. `lld-link` has it, and `pionc` takes that one unless the program's `flags` name another
+  (after 0.14.0, with a `pionc` after 0.2.2; before, no program for MSVC had `Fibers`). For Windows with Zig, which drops the flags
+  without a word (0.17.1 does, and the 0.18-dev of December 2026): `CC=x86_64-w64-mingw32-gcc` has `pionc` take MinGW instead. And
+  for a macOS before 12 (`MACOSX_DEPLOYMENT_TARGET`), unless the program's own `pion.toml` adds `-Wl,-bind_at_load` to the `flags`
+  of `[link.macos]`. Because of these flags a `Channel` is this library's own in every program that has them, also without
+  `Fibers`: on Linux (x86-64 and arm64), macOS and Windows (x86-64). It does what Pion's does; between threads a value took 13 to
+  37% less time than with Pion's (Linux, four of GitHub's machines). A call of a `Mutex` goes through this library: 2 to 4 ns more
+  on Linux; on macOS and Windows neither was measured.
 - **Not with a shadow stack**: some processors can keep a second list of where a program's calls return to, and end the program where
   the two differ. No task could have a stack of its own then, so `open` answers `Unsupported` in a program that has this turned on.
   Windows does that for a program when it is told to, and calls it "hardware-enforced stack protection". On Linux the C library or the
@@ -592,6 +595,11 @@ The program stays the same there too, and `cores` means the same (after 0.14.0; 
   thread that took it, COM is opened for each thread, and the messages of a window come to the thread that made it. Put the calls that belong
   together, with the waits between them, into `aio::on_one_thread`, or open with `cores=1`.
 - Windows Server 2025 is what the tests run on; Windows Server 2022 passed them too, on 27 December 2026. **Nothing was tried on Windows 10 or 11**, nor on arm64, where `open` answers `Unsupported`.
+- **MinGW or MSVC** (after 0.14.0; before, MinGW alone). A program that clang compiles for MSVC and `lld-link` links has `Fibers` and this
+  library's own `Channel` as well, [with `link.exe`](#fibers-an-experiment) it has neither. Every number here is of programs by MinGW; with
+  MSVC nothing was measured. `lld-link` leaves out what the functions are called, so `io.tasks()` shows addresses there. Set
+  `LINK=/DEBUG:SYMTAB` in the environment while you build to have the names. The code stays the same, but the names take room: the
+  program in `e2e/fibers` has 0.89 MB with them and 0.56 without.
 - With more than 64 processors the default (`cores=0`) takes all of them from Windows 11 and Server 2022 on, and before that those of the
   program's own group, 64 at most, since the system itself lets a program run there and nowhere else. That follows Microsoft's documents and
   was tried on no such machine.
@@ -931,8 +939,8 @@ or `epoll, since io_uring cannot hand its ring over`. Tasks do the same with bot
 
 `io.take` and `io.put` hear of a cancel at once where the `Channel` is this library's own. Where it is Pion's they hear of it up to
 50 ms late, and a `put` that waits for room looks once a millisecond. That is so on iOS, on Linux with another processor than x86-64
-or arm64, in a program for Windows that is built with MSVC, and in one that was linked without
-[the flags of this package](#fibers-an-experiment).
+or arm64, on Windows with another one than x86-64, and in a program that was linked without
+[the flags of this package](#fibers-an-experiment), as `link.exe` links one for Windows.
 
 System errors carry Linux's numbers on every system (`Os(104)`: reset by the peer), so a program compares them once. What
 has no such number is 20000 plus the system's own.
@@ -1074,7 +1082,8 @@ On macOS only tasks that talk to each other were measured, in C: with `Fibers` o
 and a task that does nothing takes 0.05 to 0.06 µs with its start (an M4 with macOS 27.2, and GitHub's virtual M1 with macOS 15). On Windows nothing was measured but what [stands above](#fibers-on-windows). What was checked there is that it works: the test suite
 runs on GitHub's Windows Server 2025 and macOS 15 machines, for every change, the C part and a program in Pion on every
 implementation, and ran on a Mac with macOS 27.3. `Fibers` runs in the same tests, on macOS on
-arm64 alone (for a Mac with an Intel processor it was only compiled), on Windows on x86-64 with MinGW. For iOS the
+arm64 alone (for a Mac with an Intel processor it was only compiled), on Windows on x86-64 with MinGW. A part of them also runs
+there in a program that clang compiles for MSVC. For iOS the
 C part was compiled, for devices and for the simulator; nothing ever ran there, neither on a device nor in the simulator.
 
 ## Limits

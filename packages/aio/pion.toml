@@ -70,7 +70,7 @@ c_sources = ["native/pion_aio.c"]
 cc_flags = ["-O2"]
 libs = ["ws2_32"]
 
-# MSVC's own linker cannot do that, so a program that it links gets no `Fibers`.
+# For MSVC `pionc` hands them to `lld-link`. `link.exe` knows nothing like it, so a program that it links gets no `Fibers`.
 [link.amd64_win]
 flags = [
   "-Wl,--wrap=pion_chan_new",

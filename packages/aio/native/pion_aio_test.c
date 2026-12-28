@@ -1,5 +1,9 @@
 /* The same behaviour on every implementation, then what only one of them has. A wrong result aborts. */
 #define _GNU_SOURCE
+#ifdef _WIN32 /* Microsoft's headers warn of `getenv` and `fopen`, and of `unlink` for its name */
+#define _CRT_SECURE_NO_WARNINGS
+#define _CRT_NONSTDC_NO_WARNINGS
+#endif
 #include "pion_aio.h"
 #ifdef _WIN32
 #include "pion_aio_win.h" /* the same error numbers */
@@ -16,8 +20,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <unistd.h>
 #ifndef _WIN32
+#include <unistd.h>
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -124,9 +128,13 @@ static void nap(int ms) {
 #endif
 
 static int64_t now_us(void) {
+#ifdef _WIN32
+  return now_ns() / 1000;
+#else
   struct timespec t;
   clock_gettime(CLOCK_MONOTONIC, &t);
   return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+#endif
 }
 /* Waits for what another thread is about to do. It turns for 0.2 ms, so that both go on at the same moment, and then makes room
  * for the other one, but for less than that, so that it is back while that one turns. Whoever turns for longer has a core that the
@@ -3200,7 +3208,7 @@ static void *pass_on(void *p) {
 static void test_many_batches(int64_t io, int64_t l) {
   link_of k[RING];
   pthread_t t[RING];
-  struct timespec from, to;
+  int64_t from;
   for (int i = 0; i < RING; i++) {
     k[i].io = io;
     k[i].first = i == 0;
@@ -3208,11 +3216,10 @@ static void test_many_batches(int64_t io, int64_t l) {
     k[(i + 1) % RING].in = pion_aio_accept(io, l, 5000);
     CHECK(k[i].out > 0 && k[(i + 1) % RING].in > 0);
   }
-  clock_gettime(CLOCK_MONOTONIC, &from);
+  from = now_us();
   for (int i = 0; i < RING; i++) CHECK(!pthread_create(&t[i], NULL, pass_on, &k[i]));
   for (int i = 0; i < RING; i++) pthread_join(t[i], NULL);
-  clock_gettime(CLOCK_MONOTONIC, &to);
-  CHECK(to.tv_sec - from.tv_sec < 20); /* nothing is found only because somebody looks again now and then */
+  CHECK(now_us() - from < 20000000); /* nothing is found only because somebody looks again now and then */
   for (int i = 0; i < RING; i++) { pion_aio_close(io, k[i].in); pion_aio_close(io, k[i].out); }
 }
 
@@ -3590,7 +3597,7 @@ static void test_far(void) {
 
 #include "pion_aio_names_test.h"
 #include "pion_aio_send_test.h"
-#if ((defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))) || (defined(__MINGW32__) && defined(__x86_64__))
+#if ((defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))) || (defined(_WIN32) && defined(__x86_64__))
 #include "pion_aio_fiber_test.h"
 #include "pion_aio_tasks_test.h"
 #ifdef __linux__
@@ -4251,7 +4258,7 @@ static int no_test(void) {
   return 1;
 }
 int main(int argc, char **argv) {
-  setvbuf(stdout, NULL, _IOLBF, 0);
+  setvbuf(stdout, NULL, _IOLBF, BUFSIZ);
 #ifdef _WIN32
   SetUnhandledExceptionFilter(says_where);
   leave_out_ws2();

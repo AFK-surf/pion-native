@@ -39,12 +39,10 @@ for cand in /c/msys64/ucrt64/bin/gcc.exe /c/msys64/mingw64/bin/gcc.exe; do
 done
 [ -n "$CC" ] || CC=$(command -v gcc)
 "$CC" --version | sed -n 1p
-# {{{ gpu
-VSWHERE="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
-# }}}
-# {{{ opus
 # LLVM's clang targets the MSVC ABI, headers and libraries (no VLAs, no pthreads there).
 CLANG="/c/Program Files/LLVM/bin/clang.exe"
+# {{{ gpu
+VSWHERE="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
 # }}}
 
 # This script as package $1 sees it: without what belongs to other packages (see the top). A marker that is not
@@ -73,6 +71,7 @@ pkg_env() {
   case "$1" in
     gpu) cat "$ROOT/scripts/ci-windows-msvc.cmd"; "$VSWHERE" -latest -products '*' -property catalog_productDisplayVersion 2>/dev/null | tr -d '\r' || true ;;
     opus) "$CLANG" --version 2>/dev/null || echo no-clang; "$CLANG" -print-target-triple 2>/dev/null || true ;;
+    aio) "$CLANG" --version 2>/dev/null || echo no-clang; "$CLANG" -print-target-triple 2>/dev/null || true ;;
   esac
 }
 
@@ -327,7 +326,7 @@ build() { # package test program flags and libraries..
   local bridge="$n/pion_$1.c" flags=() libs=()
   shift 3
   for arg in "$@"; do
-    case "$arg" in -l*) libs+=("$arg") ;; *) flags+=("$arg") ;; esac
+    case "$arg" in -l*|-fuse-ld=*|-Wl,*) libs+=("$arg") ;; *) flags+=("$arg") ;; esac
   done
   "$CC" $STRICT ${flags[@]+"${flags[@]}"} -c "$bridge" -o "$DIR/$exe.bridge.o" &
   pids="$!"
@@ -336,6 +335,14 @@ build() { # package test program flags and libraries..
   all $pids
   "$CC" ${flags[@]+"${flags[@]}"} "$DIR/$exe.bridge.o" "$DIR/$exe.test.o" "${libs[@]}" -o "$DIR/$exe.exe"
 }
+
+# {{{ aio
+aio_msvc_build() {
+  CC=$CLANG
+  "$CC" -print-target-triple | grep msvc
+  build aio pion_aio_test aio-msvc -DPION_AIO_TESTING -fuse-ld=lld -Wl,-DEBUG:SYMTAB -lws2_32
+}
+# }}}
 
 aio_pion_build() {
   PATH="${CC%/*}:$PATH" # for pionc, which calls the C compiler by name
@@ -346,6 +353,18 @@ aio_pion_build() {
     pids="$pids $!"
   done
   all $pids
+}
+
+aio_msvc_pion_build() {
+  export PATH="${CLANG%/*}:$PATH" CC=clang
+  local one
+  for one in fibers least; do # `lld-link` reads `LINK`, and so leaves in what the functions are called: `fibers` asks for that
+    LINK=-DEBUG:SYMTAB pionc build -o "$DIR/aio-msvc-$one.exe" "packages/aio/e2e/$one"
+  done
+  cp -r packages/aio/e2e/least "$DIR/link-least"
+  sed -i "s|\"\.\./\.\.\"|\"$(cygpath -m "$ROOT/packages/aio")\"|" "$DIR/link-least/pion.toml"
+  printf '\n[link.amd64_win]\nflags = ["-fuse-ld=link"]\n' >>"$DIR/link-least/pion.toml"
+  pionc build -o "$DIR/aio-link-least.exe" "$DIR/link-least"
 }
 
 threep_gpu_pion_build() {
@@ -369,12 +388,14 @@ if has gpu; then
 fi
 # }}}
 start aio-pion-build aio_pion_build
+start aio-msvc-pion-build aio_msvc_pion_build
 start threep-gpu-pion-build threep_gpu_pion_build
 start seep-check seep_check
 # {{{ aio
 if has aio; then
   last_needed=1
   start_for aio aio-build build aio pion_aio_test aio -static -DPION_AIO_TESTING -lws2_32 -lpthread
+  start_for aio aio-msvc-build aio_msvc_build
 fi
 # }}}
 # {{{ tcp
@@ -444,6 +465,14 @@ aio_pion() {
   sh packages/aio/e2e/fibers/run.sh "$DIR/aio-fibers"
 }
 
+aio_msvc_pion() {
+  local status=0
+  "$DIR/aio-link-least.exe" || status=$?
+  [ "$status" = 2 ] # `link.exe` has no `--wrap`: there are no `Fibers`, and the program has to be told
+  "$DIR/aio-msvc-least.exe"
+  sh packages/aio/e2e/fibers/run.sh "$DIR/aio-msvc-fibers"
+}
+
 threep_gpu_pion() {
   local out
   PATH="${CC%/*}:$PATH"
@@ -489,14 +518,20 @@ if has tcp; then
 fi
 # }}}
 # {{{ aio
+aio_msvc() { # what another compiler may do wrong: tasks that go from thread to thread, and where each one waits
+  PION_AIO_ONLY="2 cores" "$DIR/aio-msvc.exe"
+  PION_AIO_ONLY=tasks "$DIR/aio-msvc.exe"
+}
 if has aio; then
   # Its tests mostly wait, so two programs share them (`is_mine` in `pion_aio_test.c`).
   mkdir "$DIR/aio-shared"
   start_for aio aio-1 "$DIR/aio.exe" "$(cygpath -m "$DIR/aio-shared")"
   start_for aio aio-2 "$DIR/aio.exe" "$(cygpath -m "$DIR/aio-shared")"
+  start_for aio aio-msvc aio_msvc
 fi
 # }}}
 start aio-pion aio_pion
+start aio-msvc-pion aio_msvc_pion
 start threep-gpu-pion threep_gpu_pion
 if [ "$short_needed" = 1 ]; then
   start udp-netwatch-audio_out-fs_ops short

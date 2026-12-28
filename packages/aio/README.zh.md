@@ -70,7 +70,7 @@ let scripted = aio::Fake::new().io() // or a test writes down what happens
 | `Fibers` | 试验中。默认用进程可用的核。等待时，Linux 上用 io_uring 或 epoll，macOS 上用 kqueue，Windows 上用完成端口 |
 | `Fake` | 没有内核、网络和磁盘：收到什么、谁先完成，都由测试决定 |
 
-Linux 有 `Uring`、`Epoll` 和 `Fibers`（x86-64 与 arm64），macOS 有 `Kqueue` 和 `Fibers`，iOS 有 `Kqueue`，Windows（10 及以后）有 `Iocp`，用 MinGW 编译的 x86-64 程序还有 `Fibers`；`Threads` 和 `Single` 这几个系统都有。指定了别的系统的实现，会得到 `Unsupported`，原因用 `aio::Backend::Fibers.why_not()` 取，是一句可以写进日志的英文。Android 上能编译，但每次 `Io::open` 都返回 `Unsupported`；`Fake::new` 在那里会 panic 并说明原因。目前程序还不能插入自己写的实现。
+Linux 有 `Uring`、`Epoll` 和 `Fibers`（x86-64 与 arm64），macOS 有 `Kqueue` 和 `Fibers`，iOS 有 `Kqueue`，Windows（10 及以后）有 `Iocp`，由 MinGW 链接的 x86-64 程序还有 `Fibers`，0.14.0 之后由 `lld-link` 链接的也有；`Threads` 和 `Single` 这几个系统都有。指定了别的系统的实现，会得到 `Unsupported`，原因用 `aio::Backend::Fibers.why_not()` 取，是一句可以写进日志的英文。Android 上能编译，但每次 `Io::open` 都返回 `Unsupported`；`Fake::new` 在那里会 panic 并说明原因。目前程序还不能插入自己写的实现。
 
 ## 直接调用和任务
 
@@ -237,7 +237,7 @@ io_print(world, io.tasks())
        demo::run, closure 1.4 +0x14
 ```
 
-调用栈相同的任务放在一组。每组从上往下读，先是任务数和在等什么，再往下是谁调用了它。`+0x5e` 是函数内的字节偏移。这里没有行号，也不记录等了多久。用 `--strip` 编译后，函数名的位置会显示地址。可以留一份带名字的程序来查。
+调用栈相同的任务放在一组。每组从上往下读，先是任务数和在等什么，再往下是谁调用了它。`+0x5e` 是函数内的字节偏移。这里没有行号，也不记录等了多久。用 `--strip` 编译后，函数名的位置会显示地址。可以留一份带名字的程序来查。在 Windows 上由 `lld-link` 链接的程序也没有函数名，[要它留下来才有](#windows-上的-fibers)。
 
 在 Linux 上，如果把 Pion 程序编成动态库，第一次调用 `io.tasks()` 或注册信号时，会从加载的 `.so` 文件里读函数名。请保留这份文件，让程序能读到它。文件已经换过，或者程序没法从 `/proc/self/maps` 找到它时，报告里仍能看到地址。
 
@@ -356,7 +356,7 @@ let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000, cores
 - 任务被取消时，正在进行的文件读写仍会做完，和用线程时一样。
 - 如果 io_uring 本身坏了，或者代替它的 epoll、kqueue、完成端口坏了，程序会退出：io_uring 坏了时，任务交出去的内存，内核可能还在写；另外几个坏了时，没有办法再叫任务继续。
 - AddressSanitizer 和 ThreadSanitizer 需要有人告诉它们栈换了。用 GCC 的 `-fsanitize=address` 或 `thread` 编译 C 部分时，这件事已经做好；别的同类工具没有试过。
-- **链接程序时，要带上这个包 `pion.toml` 里的参数**（`--wrap`，macOS 上是 `-interposable`）：Pion 自己的那些等待，就是靠它们转到这个库的。由 `pionc` 链接时不用管，它自己会带。由别的工具链接（比如 `cc`、Xcode）时，那里给你的处理器写了哪些，就要全带上。一个都不带，`open` 会返回 `Unsupported`；只带一部分也一样（0.14.0 起；以前这样的程序可能卡死）。有两种漏法 `open` 看不出来：`Channel` 的那几个（`pion_chan_...`）千万不要只漏掉其中几个，那样不用 `Fibers` 时它也是坏的；`pion_sleep_ms` 也别漏，漏了的话，任务里用 Pion 的 `sleep_ms` 会让整条线程一起睡。有三种程序，由 `pionc` 链接也会得到 `Unsupported`：给 Windows 编译、用 MSVC 链接的，因为它没有这个参数；给 Windows 编译、用 Zig 链接的，因为它会悄悄丢掉这些参数（0.17.1 和 2026 年 12 月的 0.18 开发版都是这样），设上 `CC=x86_64-w64-mingw32-gcc`，`pionc` 就改用 MinGW；要在 macOS 12 之前的系统上运行的（`MACOSX_DEPLOYMENT_TARGET`），除非程序自己的 `pion.toml` 在 `[link.macos]` 的 `flags` 里加上 `-Wl,-bind_at_load`。因为这些参数，凡是用了这个包的程序，在 Linux（x86-64 和 arm64）、macOS 和 Windows（MinGW）上用的 `Channel` 都是这个库自己的，不用 `Fibers` 也一样；它做的事和 Pion 的相同，线程之间传一个值的时间比 Pion 的少 13% 到 37%（Linux，GitHub 的四台机器）。`Mutex` 的每次调用都会先经过这个库，在 Linux 上多花 2 到 4 纳秒。这两样在 macOS 和 Windows 上都没有量过。
+- **链接程序时，要带上这个包 `pion.toml` 里的参数**（`--wrap`，macOS 上是 `-interposable`）：Pion 自己的那些等待，就是靠它们转到这个库的。由 `pionc` 链接时不用管，它自己会带。由别的工具链接（比如 `cc`、Xcode）时，那里给你的处理器写了哪些，就要全带上。一个都不带，`open` 会返回 `Unsupported`；只带一部分也一样（0.14.0 起；以前这样的程序可能卡死）。有两种漏法 `open` 看不出来：`Channel` 的那几个（`pion_chan_...`）千万不要只漏掉其中几个，那样不用 `Fibers` 时它也是坏的；`pion_sleep_ms` 也别漏，漏了的话，任务里用 Pion 的 `sleep_ms` 会让整条线程一起睡。有三种程序，由 `pionc` 链接也会得到 `Unsupported`：给 Windows 编译、用 MSVC 自带的 `link.exe` 链接的，因为它没有这个参数（`lld-link` 有，只要程序的 `flags` 没有指定别的链接器，`pionc` 用的就是它；要 0.14.0 之后的版本，加上 0.2.2 之后的 `pionc`，以前给 MSVC 编译的程序都没有 `Fibers`）；给 Windows 编译、用 Zig 链接的，因为它会悄悄丢掉这些参数（0.17.1 和 2026 年 12 月的 0.18 开发版都是这样），设上 `CC=x86_64-w64-mingw32-gcc`，`pionc` 就改用 MinGW；要在 macOS 12 之前的系统上运行的（`MACOSX_DEPLOYMENT_TARGET`），除非程序自己的 `pion.toml` 在 `[link.macos]` 的 `flags` 里加上 `-Wl,-bind_at_load`。带上了这些参数的程序，在 Linux（x86-64 和 arm64）、macOS 和 Windows（x86-64）上用的 `Channel` 都是这个库自己的，不用 `Fibers` 也一样；它做的事和 Pion 的相同，线程之间传一个值的时间比 Pion 的少 13% 到 37%（Linux，GitHub 的四台机器）。`Mutex` 的每次调用都会先经过这个库，在 Linux 上多花 2 到 4 纳秒。这两样在 macOS 和 Windows 上都没有量过。
 - **不能和「影子栈」一起用**：有些处理器能另记一份「每次调用该返回到哪里」，两份对不上就让程序退出。那样任务没法有自己的栈，所以在开着它的程序里，`open` 返回 `Unsupported`。Windows 上由系统按设置给程序打开，叫「硬件强制实施的堆栈保护」；Linux 上由 C 库或者程序自己打开（0.14.0 起；以前这样的程序，第一个任务一跑就崩）。
 
 ### 占着线程不放的任务
@@ -411,6 +411,7 @@ let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000, cores
   在 Windows 上叫醒一个线程要 15 到 24 微秒，Linux 上是 5 到 12。所以算不到 5 微秒左右的活最好别拆开；用四个核时，2 个任务每个 5 微秒或 12 微秒，也都比用一个核慢。一千个 20 微秒的任务，两个核少用 48% 的时间，四个核少用 73%。
 - **Windows 拴在线程上的东西，不会跟着任务走。** 任务等待之后可能到另一个线程上接着跑，但 `CreateMutex` 的锁属于拿到它的那个线程，COM 要每个线程各自打开，窗口的消息只发给建窗口的线程。把前后相关的几次调用，连同中间的等待，一起包进 `aio::on_one_thread`，或者打开时写 `cores=1`。
 - 测试每次都跑在 Windows Server 2025 上，Windows Server 2022 也整套跑过（2026 年 12 月 27 日）。**Windows 10 和 11 都没有试过**，arm64 也没有，在那里 `open` 返回 `Unsupported`。
+- **MinGW 和 MSVC 都行**（0.14.0 之后；以前只能用 MinGW）。用 clang 给 MSVC 编译、由 `lld-link` 链接的程序，也有 `Fibers` 和这个库自己的 `Channel`；[用 `link.exe` 链接](#fibers试验)的两样都没有。这里的数字都是用 MinGW 编译的程序量的，用 MSVC 的没有量过。`lld-link` 不把函数名写进程序，所以 `io.tasks()` 在那里显示的是地址。想要名字，编译时设上环境变量 `LINK=/DEBUG:SYMTAB`。代码不变，但名字要占地方：`e2e/fibers` 里的那个程序，带名字 0.89 MB，不带 0.56 MB。
 - 处理器多于 64 个时，Windows 11 和 Server 2022 起默认（`cores=0`）全部都用；更早的系统只用程序所在那一组的，最多 64 个，因为系统本来就只让程序在那一组上跑。这是照微软的文档做的，没有在这样的机器上试过。
 - 任务等自己开的 `Batch` 时，会一直占着一个线程；别的任务照常跑。系统开不出线程时，`wait` 返回 `NoConcurrency`，已经开始的操作照常进行。
 - 一秒以内的时限和 `sleep`，在那里最多晚了 0.6 毫秒；更长的最多晚一个时钟周期（16 毫秒），不用 `Fibers` 时都是这样。
@@ -676,7 +677,7 @@ Linux 上的 `Fibers`，这张表里看 `Uring` 那一列；内核或容器不�
 - 用 epoll 时，别的任务一直占着线程，网络上来的东西最多晚 10 微秒看到。
 - Linux 6.1 以前，直接用 io_uring 时一个任务占着线程不放要等到它自己开始等待为止；用 epoll 或者 6.1 及以上的 io_uring 时，最多被挡住 40 毫秒左右（[见上文](#占着线程不放的任务)）。
 
-`Channel` 是这个库自己的时，`io.take` 和 `io.put` 马上就知道被取消。是 Pion 自带的时，最多晚 50 毫秒才知道，`put` 在等空位时每毫秒看一次。用 Pion 自带的有这几种：iOS；Linux 上 x86-64 和 arm64 以外的处理器；Windows 上用 MSVC 编译的程序；链接时没有带上这个包的[那些参数](#fibers试验)的程序。
+`Channel` 是这个库自己的时，`io.take` 和 `io.put` 马上就知道被取消。是 Pion 自带的时，最多晚 50 毫秒才知道，`put` 在等空位时每毫秒看一次。用 Pion 自带的有这几种：iOS；Linux 上 x86-64 和 arm64 以外的处理器；Windows 上 x86-64 以外的处理器；链接时没有带上这个包的[那些参数](#fibers试验)的程序，在 Windows 上用 `link.exe` 链接的就是这样。
 
 系统错误在每个系统上都用 Linux 的编号（`Os(104)` 是被对方重置），所以程序只需比较一次。没有对应编号的，是 20000 加上系统自己的编号。
 
@@ -786,7 +787,7 @@ aio: PION_AIO_TASKS is "fibres", neither `fibers` nor `threads`. So `Auto` took 
 
 从头到尾顺序读一个文件，io_uring 并不更快。读文件的数字都来自 C 部分，Pion 这一层还会给每个操作加上一点。
 
-macOS 上只测过任务之间互发消息，用的是 C 部分：`Fibers` 只用一个核时，一个值从一个任务发给另一个再发回来要 0.13 到 0.16 微秒，一个什么都不做的任务从开始到结束要 0.05 到 0.06 微秒（一台装 macOS 27.2 的 M4，和 GitHub 上装 macOS 15 的 M1 虚拟机）。Windows 上只测过[前面](#windows-上的-fibers)写的那些。检查过的是能正确工作：每次改动都会在 GitHub 的 Windows Server 2025 和 macOS 15 机器上跑整套测试，既测 C 部分，也用 Pion 写的程序把每种实现跑一遍；也在一台 macOS 27.3 的 Mac 上跑过。`Fibers` 也跑同样的测试，macOS 上只在 arm64 上（Intel 的 Mac 只编译过），Windows 上是用 MinGW 编译的 x86-64 程序。iOS 只编译过 C 部分（真机和模拟器两种目标），从来没有在真机或模拟器上运行过。
+macOS 上只测过任务之间互发消息，用的是 C 部分：`Fibers` 只用一个核时，一个值从一个任务发给另一个再发回来要 0.13 到 0.16 微秒，一个什么都不做的任务从开始到结束要 0.05 到 0.06 微秒（一台装 macOS 27.2 的 M4，和 GitHub 上装 macOS 15 的 M1 虚拟机）。Windows 上只测过[前面](#windows-上的-fibers)写的那些。检查过的是能正确工作：每次改动都会在 GitHub 的 Windows Server 2025 和 macOS 15 机器上跑整套测试，既测 C 部分，也用 Pion 写的程序把每种实现跑一遍；也在一台 macOS 27.3 的 Mac 上跑过。`Fibers` 也跑同样的测试，macOS 上只在 arm64 上（Intel 的 Mac 只编译过），Windows 上是用 MinGW 编译的 x86-64 程序；其中一部分测试，还用 clang 给 MSVC 编译的程序再跑一遍。iOS 只编译过 C 部分（真机和模拟器两种目标），从来没有在真机或模拟器上运行过。
 
 ## 限制
 

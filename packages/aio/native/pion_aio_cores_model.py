@@ -10,11 +10,13 @@ may wait for a thread that computes, and do so without any of this, too: what th
 to a thread and has not begun there.
 
 A thread that runs may at any time start a task, put one that it woke into its ring or keep it in its hand, compute for ever
-(it makes no step), or wait, and a guest may be done and leave. One that sleeps may at any time go on because something came
-for one of its own tasks. One step is one access to what the threads share; what is under a seat's `mu` is one step, the Io's
-lock is a lock. All accesses that matter are seq_cst in C, so one order of all steps is right. That a task is taken out of
-a hand (`soon_rob`) is one step here, too: `test_woken_robbed` is for how. And a thread here is whoever goes on with its tasks:
-that another one may take over from one that computes is what `pion_aio_held_model.py` is for.
+(it makes no step), or wait, and a guest may be done and leave. Or its task gives its turn, and the first one of its ring stands in
+line before it from then on (`line_begins`). Nobody else gets at that one, so whoever goes on before it must not compute for ever.
+Nothing here knows how long a turn takes: that this is done only while turns are short is taken for granted. One that sleeps may at
+any time go on because something came for one of its own tasks. One step is one access to what the threads share; what is under a
+seat's `mu` is one step, the Io's lock is a lock. All accesses that matter are seq_cst in C, so one order of all steps is right.
+That a task is taken out of a hand (`soon_rob`) is one step here, too: `test_woken_robbed` is for how. And a thread here is whoever
+goes on with its tasks: that another one may take over from one that computes is what `pion_aio_held_model.py` is for.
 
 A thread without a seat (`X0`, `X1`), as who opened a group is where `Auto` took `Fibers`, only starts tasks (`group_home`). It puts
 them at the first thread that was hired, which may sleep just then, or hires that one.
@@ -123,6 +125,8 @@ FIXES = {
     'kept':     ('late',  'it hires one if nobody sleeps who may take it'),
     'for it':   ('late',  'a guest that may not does not count as such a one'),
     'may':      ('may',   'who may not take what was woken does not look for it: whoever may could not meanwhile'),
+    'turn':     ('hand',  'what lies in its ring stays there until its turn has come, while the thread goes on with others that stand in line'),
+    'short':    ('hand',  'one of these stands in line only while whoever goes on before it is soon through'),
     'rests':    ('home',  'a woken one is left at its thread only if that has nothing to do'),
     'at once':  ('home',  'whoever leaves it there finds that out and does it in one go, with that thread\'s `mu`'),
     'after':    ('home',  'who has something to do again says so, and then looks what was left there'),
@@ -135,7 +139,7 @@ PARTS = {'three': list(itertools.combinations_with_replacement([(0, 2), (0, 3), 
 NAMED = {'three', 'new+', 'held+'} # these run only when they are named
 
 class Hashes:
-    """Hashes of 64 bits, 11 to 21 bytes for each: a `set` takes several times that. The odds that
+    """Hashes of 64 bits, 10 to 20 bytes for each: a `set` takes several times that. The odds that
     two states share one are 1 in 300,000 for 10 million states, and 1 in 220 for the 407 million of `one`."""
     def __init__(self): self.n, self.at = 0, array('q', [0]) * (1 << 16)
     def add(self, h): # whether it is a new one
@@ -146,7 +150,7 @@ class Hashes:
             if at[i] == h: return False
             i = i + 1 & last
         at[i] = h; self.n += 1
-        if self.n * 4 > last * 3:
+        if self.n * 5 > last * 4: # `one` fills 76 % of 4 GB: at three in four it would go on in 8 GB, and need 12 to get there
             self.n, self.at = 0, array('q', [0]) * (2 * len(at))
             for h in at:
                 if h: self.add(h)
@@ -181,7 +185,7 @@ class Model:
         self.of_io = [[i for i, s in enumerate(self.seats) if s[0] == k] for k in range(self.nio)]
         # seat: idle, on the list, tuple of roots that lie there, how many in the ring, one in the hand, seen there by whoever
         # looks. io: lock, watched, nfresh, nidle, hiring, nhired, laid, guests
-        # thread: pc, poked, posted, ready, rests, find, how many were left there
+        # thread: pc, poked, posted, ready (2: it has not begun, 3: see `line_begins`), rests, find, how many were left there
         S = []
         T = []
         left = [n for n, _ in ios]
@@ -227,7 +231,7 @@ class Model:
         if self.acts: out += self.watch(st)
         return out
     def still(self, S, I, T): # nobody does anything any more, but compute, or look again and leave what lies in a hand there
-        return all(x[0][0] in ('none', 'run') or (x[0][0] == 'ask' and not x[1] and not (x[0][1] and any(self.gets_held(S, I, w) for w in own))) for x, own in zip(T, self.threads))
+        return all(x[0][0] == 'none' or (x[0][0] == 'run' and x[3] != 3) or (x[0][0] == 'ask' and not x[1] and not (x[0][1] and any(self.gets_held(S, I, w) for w in own))) for x, own in zip(T, self.threads))
     def watch(self, st): # `soon_seen`, by the thread that watches
         S, I, T, left, (brisk, pc, runs, kept, held, looks) = st
         n = self.out # a thread without a seat has nothing that it looks at
@@ -346,11 +350,16 @@ class Model:
                 S_, I_, T_ = list(S), list(I), list(T)
                 v = own[0]; seat(v, HAND, 0); seat(v, NOTED, 0); seat(v, RING, S[v][RING] + 1)
                 r.append(('goes on, and puts what it kept into its ring', go(('lay', v, 0))))
+            for v in own if not ready else (): # `line_begins`
+                if not S[v][RING]: continue
+                S_, I_, T_ = list(S), list(I), list(T)
+                seat(v, RING, S[v][RING] - 1)
+                r.append(('gives its turn, and one of its ring stands in line before it', go(('run',), ready=3 if self.on['short'] else 1)))
             for how in ('leaves', 'leads'): # `fiber_fetch`, of one that goes on for long; and `call_next` in `pion_aio_send.h`
                 for x in range(self.out) if wakes and how in self.acts else ():
                     S_, I_, T_ = list(S), list(I), list(T)
                     if x != t and T[x][0][0] != 'none': r.append((f'wakes one that waits at {self.name(x)}', go(('fetch', x, 0, how), wakes=wakes - 1)))
-            if t - self.nh in self.leaves and not any(S[v][RING] or S[v][LIE] for v in own):
+            if t - self.nh in self.leaves and ready != 3 and not any(S[v][RING] or S[v][LIE] for v in own):
                 S_, I_, T_ = list(S), list(I), list(T)
                 r.append(('is done', go(('leave', 0))))
             return r
@@ -374,9 +383,10 @@ class Model:
             return [('leaves it there', go(('run',) if q[6] else ('fetch', x, 2, how)))] # whoever was first tells it
         if op == 'heard': # `sched_posted`, of `n`
             n, then = pc[1:]
-            if n and not ready: return [('can go on with one of those that were left here', go(('heard', n - 1, then), ready=1))]
             if not n: return [('.', go(then))]
-            v = own[0]; seat(v, RING, S[v][RING] + n)
+            v = own[0]
+            if n == 1 and rests and not (ready or S[v][RING] or S[v][HAND]): return [('has nothing else to do, so it goes on with the one that was left here', go(then, ready=1))]
+            seat(v, RING, S[v][RING] + n)
             return [(f'puts {n} that were left here into its ring', go(('lay', v, 0, then)))]
         if op == 'back': # the end of `sched_rests`
             if pc[1] == 0: return [('rests no longer', go(('back', 1), rests=0))]
@@ -397,7 +407,16 @@ class Model:
             if i == 0 and posted and W: return [('has the one that was given to it', go(pc, posted=0, ready=ready or 2))] # 2: it has not begun
             if i == 0 and home: return [('looks what was left here', go(('heard', home, pc), home=0))]
             if S[v][HAND]: seat(v, HAND, 0); return [('goes on with the one it kept', go(('run',)))]
-            if S[v][RING]: seat(v, RING, S[v][RING] - 1); return [('goes on with one of its ring', go(('busy', 0) if idle else ('run',), ready=int(idle and bool(W))))]
+            if ready == 3:
+                r = [('goes on with the one that stands in line', go(('run',), ready=0))]
+                for v in own:
+                    if S[v][RING]: S_ = list(S); seat(v, RING, S[v][RING] - 1); r.append(('goes on with one of its ring before that', go(('run',))))
+                return r
+            if S[v][RING] and ready != 1: # `woken_next`: not before those that stood in line first. Of these there may be some, unless it had nothing to do
+                r = [] if idle else [('goes on with one that stands in line, and leaves those in its ring there', go(('run',)))]
+                if not idle and W and not self.on['turn']: seat(v, RING, 0); r = [('takes all of its ring into its line, and goes on with one of that', go(('run',), ready=1))]
+                S_ = list(S); seat(v, RING, S[v][RING] - 1)
+                return r + [('goes on with one of its ring', go(('busy', 0) if idle else ('run',), ready=int(idle and bool(W))))]
             if not S[v][LIE]: return [('.', go(('begin', i + 1, idle)))]
             k = self.seats[v][0]
             take(v, v); io(k, NFRESH, I[k][NFRESH] - 1)
@@ -571,8 +590,11 @@ class Model:
             if j <= len(vs):
                 v = vs[j - 1]; n = S[v][RING]
                 if v == w or not n: return [('.', go(('rings', i, j + 1, some)))]
-                seat(v, RING, n // 2); n -= n // 2
-                return [(f'takes {n} from the ring of seat {v}', go(('rest', i, 0, some, n)))]
+                r = [] # half of one of its two rings, for which there is one count here: so it may be any number up to half of all
+                for took in range(1, (n + 1) // 2 + 1):
+                    seat(v, RING, n - took)
+                    r.append((f'takes {took} of {n} from the rings of seat {v}', go(('rest', i, 0, some, took))))
+                return r
             return [('found none', go(('rest', i, 0, some, 0)))]
         if op == 'note': # `soon_note`, with the lock, and `woken_look` until it has that again
             i, some = pc[1:]
@@ -677,7 +699,8 @@ class Model:
         S, I, T, _, W = st
         rest = []; soon = set() # they sleep; and the Ios of those who look again soon
         rings = set(); lies = set(); hands = set() # and those where that will do for what was woken, for what has not begun, and for what lies in a hand
-        for t, (pc, poked, *_) in enumerate(T):
+        for t, (pc, poked, _, ready, *_) in enumerate(T):
+            if pc[0] == 'run' and ready == 3: return None # soon it goes on with the one that stands in line
             if pc[0] in ('none', 'run'): continue
             if pc[0] == 'ask' and not poked:
                 if not pc[1]: rest.append(t); continue

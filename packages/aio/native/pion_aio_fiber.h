@@ -258,7 +258,9 @@ struct sched {
   int64_t gone;                 /* so many turns were given from the long line, see `fiber_votes` */
   int32_t nfar;                 /* so much says that those who had them are far apart, up to `CREW` */
   int32_t fewer, quick;         /* without crews so many fewer than `IN_A_ROW` go in front; turns were short: both by `row_look` */
+  int32_t crowd;                /* with `seats`: so many could go on */
   int64_t row_at, row_from;     /* the `switches` and the time then; 0: the thread has slept since */
+  int64_t crowd_at;             /* and when it saw that */
   int64_t turn_at, turn_from;   /* while turns take long: the last one that was seen to begin, by `switches`, and when */
   int64_t owes;                 /* and so long one took that stood in front of the line: until that had as much time nobody goes there */
   /* All of this is empty while there are no crews. */
@@ -275,6 +277,8 @@ struct sched {
   _Atomic int64_t seated;       /* and for `stall_watch` the handle of the first one's, 0: it has none */
   int32_t nnew;                 /* so many of `ready` lay there and have not begun, see `fresh_begin` */
   int32_t odd;                  /* see `sched_next` */
+  uint32_t place;               /* that of `ready` in the line; whoever stands behind it has the next one, and what lies in a ring has one there too, see `woken_put` */
+  uint32_t laid;                /* so many were laid into a ring here */
   int16_t lock_pass, lock_vain; /* how many waits to let pass before looking on; how many next time */
   int32_t talks;                /* one of its tasks waited for another one, or woke one: see `sched_talks` */
   int64_t switches, enters;     /* others read the first, see `SWITCHES`; and from `NUMBER_AT` on in `enters`: its number */
@@ -339,7 +343,17 @@ struct sched {
 #define UNASKED(s) __atomic_load_n(&(s)->unasked, __ATOMIC_RELAXED)
 #define UNASK(s, n) __atomic_store_n(&(s)->unasked, (n), __ATOMIC_RELAXED)
 #define LONG_TURNS (1 << 30) /* there: turns take long, see `sched_turn` */
+#define ARE_LONG(s) (UNASKED(s) >= LONG_TURNS)
 #define JUST_ASKED(s) (UNASKED(s) <= 1 || UNASKED(s) > LONG_TURNS)
+/* Whoever says so has it ask the kernel. Not in the child of a `fork`, where its group was open before that (`rings_forked`): the first time that it asks ends the child. */
+static int may_ask(const sched *s) {
+#ifdef _WIN32
+  (void)s;
+  return 1;
+#else
+  return s->wake_fd >= 0;
+#endif
+}
 #define PARTIES ((UINT64_C(1) << 62) - 2)
 static _Atomic uint64_t g_parties = PARTIES; /* the bits that no thread has */
 #ifdef __linux__
@@ -779,7 +793,8 @@ static unsigned ring_ready(const ring *r);
 static int fresh_begin(sched *s);
 static void taken_over(fiber *f);
 static int32_t woken_here(const sched *s);
-static int sched_next(sched *s);
+static fiber *sched_next(sched *s, int are_long);
+static void line_begins(sched *s);
 static void sched_idle(sched *s);
 static void sched_busy(sched *s);
 /* As with a batch: the ring is asked each turn, but not while a turn's worth can go on already. What it tells of is read
@@ -847,11 +862,11 @@ static int ask_rests(sched *s, int64_t wait, int32_t waits, int64_t asked, int64
 static void sched_posted(sched *s, const fiber *but);
 /* The kernel is asked after `TURN` turns, which is soon enough while they are short. Where they take long, whoever waits for a time or for a client would
  * wait for that many of them, as long as others compute. `soon_seen` sees that, and then it is asked at each of the next `TURN`, whatever else there is to do, and
- * without `seats` each of these is measured (`turn_ends`). */
+ * each of these is measured (`turn_ends`). */
 static __attribute__((noinline)) void sched_turn(sched *s) {
   int32_t n = UNASKED(s);
   if (n > LONG_TURNS) {
-    if (!s->seats) turn_ends(s);
+    turn_ends(s);
     s->owed = 0;
 #ifdef PION_AIO_TESTING
     s->asks_told -= s->enters;
@@ -862,7 +877,7 @@ static __attribute__((noinline)) void sched_turn(sched *s) {
     s->looks_told++;
 #endif
     if (n < LONG_TURNS + TURN) UNASK(s, n);
-    if (!s->seats) line_first(s);
+    if (!s->seats) line_first(s); /* else see `sched_next` */
   } else if (round_goes_on(s)) {
     UNASK(s, s->round < TURN ? TURN - s->round : 0);
     s->round -= TURN;
@@ -943,14 +958,14 @@ static __attribute__((noinline)) void ready_await(sched *s) {
  * told of is still at hand, and a task that has begun gets done before the next one begins, which would only take its place in
  * the same queue and a stack for it. Those that wake each other would keep all others out like that, so at most so many go in
  * front for each turn that somebody has from the queue: of `n` that can go on each has its own within `n * (IN_A_ROW + 1)`
- * switches. With one core they are fewer where that would take long (`row_look`), with several it is one more for each: between two of
- * them one from the ring goes on (`sched_next`). */
+ * switches. They are fewer where that would take long (`row_look`). With `seats` most of them lie in a ring, and `sched_next` says
+ * which go in front. */
 #ifndef IN_A_ROW
 #define IN_A_ROW TURN
 #endif
 /* `f` goes on next, and for `sched_share` that is one more turn if it stood in the queue. Whoever goes in front of that has none: two
  * that only talk to each other do so thousands of times while everybody else waits for one, and a thread that has them would
- * seem to be through with all its tasks at once. Nor has one that goes in front out of the ring of a seat (`fiber_front`). */
+ * seem to be through with all its tasks at once. Nor has one that goes in front out of the ring of a seat (`woken_next`). */
 static inline __attribute__((always_inline)) void lap_turn(sched *s, fiber *f) {
   if (f->led) return;
   s->lap.ran++;
@@ -960,10 +975,12 @@ static inline __attribute__((always_inline)) void lap_turn(sched *s, fiber *f) {
 PLAINLY void fiber_some(sched *s, int over, const int cores) { /* `cores`: the thread has `seats` */
   if (cores && s->since) pace_of(s);
   if (!s->cur->waited && s->cur->of && !over) fiber_waits(s, s->cur); /* before the ring is asked: it may tell of a cancel */
+  const int are_long = cores && ARE_LONG(s); /* asked before the look, which may be the last one of these */
+  fiber *f = NULL;
   sched_look(s, cores);
   if (cores) {
     if (SHARES(s)) sched_share(s);
-    fiber *f = s->nled < IN_A_ROW ? soon_take(s) : NULL;
+    f = s->nled < IN_A_ROW && !are_long ? soon_take(s) : NULL; /* while turns take long `sched_next` looks at each */
     if (f) {
       s->nled++;
       if (s->owed > 0) s->owed--;
@@ -971,9 +988,9 @@ PLAINLY void fiber_some(sched *s, int over, const int cores) { /* `cores`: the t
       fiber_go(s, f, over, 1);
       return;
     }
-    sched_next(s);
+    f = sched_next(s, are_long);
   }
-  if (!s->ready) {
+  if (!f && !s->ready) {
     if (!cores) crew_take(s); /* with `seats` there are none */
     if (!s->ready && (over || (cores && may_loose(s->cur)))) {
       if (cores) sched_rests(s, 1); /* first: from there on whoever wakes the one that stops here may leave it to this thread */
@@ -985,16 +1002,15 @@ PLAINLY void fiber_some(sched *s, int over, const int cores) { /* `cores`: the t
     if (cores) {
       int64_t from = s->talks ? now_ns() : 0;
       if (!atomic_load_explicit(&s->rests, memory_order_relaxed)) sched_rests(s, 1);
-      do sched_idle(s); while (!s->ready && !sched_next(s));
+      do sched_idle(s); while (!s->ready && !(f = sched_next(s, ARE_LONG(s))) && !s->ready); /* what has not begun it puts into the line */
       sched_busy(s);
       if (from) s->slept += now_ns() - from;
     }
-    ready_await(s);
+    if (!f) ready_await(s);
   }
   if (cores && atomic_load_explicit(&s->rests, memory_order_relaxed)) sched_rests(s, 0);
-  fiber *f;
   for (;;) {
-    f = ready_take(s, cores);
+    if (!f) f = ready_take(s, cores);
     if (s->owed > 0) s->owed--;
     if (!f->run) break;
     if (f->ahead) s->nahead--;
@@ -1025,8 +1041,8 @@ PLAINLY void fiber_some(sched *s, int over, const int cores) { /* `cores`: the t
     /* A woken task already has a stack. If we wait only for the ready queue, we can keep
      * retrying the new tasks forever without running the one that could give a stack back.
      * There is none in the hand: `sched_next` took it out before this loop, and no task has run since. */
-    if (cores && woken_here(s)) sched_next(s);
-    ready_await(s);
+    f = cores && woken_here(s) ? sched_next(s, ARE_LONG(s)) : NULL;
+    if (!f) ready_await(s);
   }
   if (over) stack_put(s, s->cur->stack); /* still in use, but nobody takes it before `fiber_go` is through */
   if (cores) lap_turn(s, f);
@@ -1081,12 +1097,13 @@ static AWAY int keeps_turn(sched *s, int spins) {
 static void turn_for(int asked, int spins) {
   sched *s = t_sched;
   sched_look(s, s->seats != NULL);
-  if (!s->nready && !soon_of(s) && !(s->seats && sched_next(s))) return;
+  if (!can_go(s) && !(s->seats && fresh_begin(s))) return; /* who goes on next is asked once this one stops: what lies in the ring stays there until then, but for one in `line_begins` */
 #ifdef HELD
   if (is_bound(s) && keeps_turn(s, spins)) return;
 #else
   (void)spins;
 #endif
+  if (s->seats) line_begins(s);
   s->cur->asked = asked;
   fiber_ready(s->cur);
   fiber_park(s);
@@ -1128,16 +1145,6 @@ static void fiber_resume(fiber *f) {
   if (f->in_ring) op_cancel(f); /* it only waits for the time there */
   else fiber_ready(f);
 }
-/* A thread with two seats may take one from each ring. Only one of them goes in front: else two that wake two
- * others take both turns, including the one for those in line. */
-static void fiber_front(sched *s, fiber *f) {
-  if (s->ready && s->ready->led) { fiber_ready(f); return; }
-  f->queued = 1;
-  f->led = s->ready != NULL;
-  s->nready++;
-  if (!(f->next = s->ready)) s->ready_last = f;
-  s->ready = f;
-}
 static inline __attribute__((always_inline)) void fiber_first(sched *s, fiber *f) {
   fiber *last = s->ready ? s->ready_last : NULL;
   if (f->queued) return;
@@ -1150,6 +1157,7 @@ static inline __attribute__((always_inline)) void fiber_first(sched *s, fiber *f
   s->ready_last = last;
   f->next = s->ready;
   s->ready = f;
+  s->place--;
 }
 #ifdef _WIN32
 static void sched_poke(sched *s);
@@ -1202,8 +1210,9 @@ static void sched_posted(sched *s, const fiber *but) {
     next = f->posted;
     if (f->moves) fiber_arrived(s, f);
     if (f == but) continue;
-    if (s->ready && s->seats && atomic_load_explicit(&f->loose, memory_order_relaxed)) posted_lay(s, f);
-    else fiber_resume(f);
+    if (s->seats && atomic_load_explicit(&f->loose, memory_order_relaxed) && (next || can_go(s) || !atomic_load_explicit(&s->rests, memory_order_relaxed)))
+      posted_lay(s, f);
+    else fiber_resume(f); /* with nothing else to do its thread comes to it at once */
   }
 }
 /* Called by whoever cancels, with the Io's lock held. */
@@ -1283,7 +1292,7 @@ int32_t pion_aio_test_long(int32_t now) {
   CALL(WAITS);
   int32_t n = t_sched->looks_told;
   t_sched->looks_told = 0;
-  if (now) UNASK(t_sched, LONG_TURNS);
+  if (now) { SHARE_AT(t_sched, 0); UNASK(t_sched, LONG_TURNS); }
   return n;
 }
 /* How many since it was asked last. From now on a write sleeps for `slow` ms, or below 0 it is busy for 2, and that is all it
@@ -1794,15 +1803,6 @@ static int seems_idle(sched *s) {
   if (atomic_load(&s->seated)) return atomic_load(&s->rests);
   return atomic_load(&s->asleep) || !atomic_load_explicit(&s->busy, memory_order_relaxed);
 }
-/* Not in the child of a `fork`, where its group was open before that (`rings_forked`): the first time that it asks ends the child. */
-static int may_ask(const sched *s) {
-#ifdef _WIN32
-  (void)s;
-  return 1;
-#else
-  return s->wake_fd >= 0;
-#endif
-}
 static void seat_kept(int64_t io);
 /* With `g_watch_lock`. A thread that sleeps looks what the others keep, when one of them seems to do so. What comes back: so many
  * threads are held up, and others have to go on with their tasks. */
@@ -1823,7 +1823,7 @@ static int soon_seen(void) {
     s->held_beat = beat;
     /* Few turns since the last look. So it measures them from the next one on, and looks whom it could give away, not only once 64 are over
      * (`sched_share`). If it had something to do all the time they take long, and it asks the kernel at each of the next ones (`sched_turn`). */
-    if (had != -1 && beat - had < 64) {
+    if (had != -1 && beat - had < 64 && !TICKS()) {
       SHARE_AT(s, 0);
       if (!paused && may_ask(s)) UNASK(s, LONG_TURNS);
     }

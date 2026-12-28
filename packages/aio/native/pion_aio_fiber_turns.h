@@ -75,12 +75,26 @@
 #define LONG_TURN 300000 /* ns: a turn that long is a long one, see `turn_ends`; about where `soon_seen` finds them long */
 #ifdef PION_AIO_TESTING
 static _Thread_local int64_t t_clock, t_tick; /* the time there, in tests, and how long each turn takes */
+static _Atomic int g_ticks; /* so many threads have such a clock */
 #define turns_now() (t_clock ? t_clock : now_ns())
+#define TICKS() atomic_load(&g_ticks)
 void pion_aio_test_tick(int64_t ns);
 int64_t pion_aio_test_now(int64_t more);
 /* From now on this thread's time goes by its turns, `ns` for each, so that a test finds the same on every machine; with 0 it is
- * the system's again. Nobody may wait for a time meanwhile, which would never come if all did. */
-void pion_aio_test_tick(int64_t ns) { t_tick = ns; t_clock = ns ? now_ns() : 0; }
+ * the system's again. Nobody may wait for a time meanwhile, which would never come if all did. What was measured until then says
+ * nothing: the clock may go back by that. And `stall_watch`, which goes by the system's, says to nobody that turns take long. */
+static pthread_mutex_t g_watch_lock;
+void pion_aio_test_tick(int64_t ns) {
+  sched *s = t_sched;
+  pthread_mutex_lock(&g_watch_lock); /* `soon_seen` has it for as long as it looks: so what it saw before that comes no later than this */
+  atomic_fetch_add(&g_ticks, (ns != 0) - (t_tick != 0));
+  pthread_mutex_unlock(&g_watch_lock);
+  t_tick = ns;
+  t_clock = ns ? now_ns() : 0;
+  if (!s) return;
+  s->row_from = s->turns_from = s->turn_at = s->lap.since = s->fewer = s->crowd = 0;
+  UNASK(s, 0);
+}
 /* The time there, after `more` ns. */
 int64_t pion_aio_test_now(int64_t more) {
   if (t_clock) t_clock += more;
@@ -122,6 +136,7 @@ int32_t pion_aio_test_counted(void) {
 #define COUNTS(what) atomic_fetch_add_explicit(&g_##what, 1, memory_order_relaxed)
 #else
 #define turns_now now_ns
+#define TICKS() 0
 #define COUNTS(what) ((void)0)
 #endif
 
@@ -193,10 +208,23 @@ static void marks_add(sched *s, int64_t able, int64_t at) {
  * turns take long, all who stand there would wait too long for that. So as many fewer do that everybody has a turn within half a
  * `ROUND`, and none at all once the line alone takes that time: what is in the cache hardly matters then. The clock is read after
  * `TURN` turns, and after `TURNS` where they are short, since that takes as long as half of one that only wakes another task. With
- * two of those nobody stands in line, and it is not read. */
+ * two of those nobody stands in line, and it is not read.
+ *
+ * With `seats` those whom somebody woke lie in a ring and count as well. When that were many at once ever fewer are left of them, and the last
+ * have waited since then. If only those counted who can go on now, more and more others went in front of these, and the last of a hundred waited
+ * three times as long as all of them take. So it goes by the most who could go on (`crowd`), until twice as many turns are over, half a `ROUND` at
+ * least (`test_fiber_late`). */
+static int32_t can_go(const sched *s);
 static void row_look(sched *s) {
-  int64_t now = turns_now(), took = s->row_from ? now - s->row_from : 0, turns = s->switches - s->row_at;
-  int64_t lap = took / turns * s->nready, may = lap ? ROUND / 2 / lap - 1 : TURN;
+  int32_t n = can_go(s);
+  if ((n < 2 && !s->fewer) || s->switches - s->row_at < (s->quick && s->row_from ? TURNS : TURN)) return;
+  int64_t now = turns_now(), took = s->row_from ? now - s->row_from : 0, turns = s->switches - s->row_at, each = took / turns;
+  if (s->seats) {
+    int64_t lap = 2 * each * s->crowd;
+    if (n >= s->crowd || now - s->crowd_at >= (lap > ROUND / 2 ? lap : ROUND / 2)) { s->crowd = n; s->crowd_at = now; }
+    n = s->crowd;
+  }
+  int64_t lap = each * n, may = lap ? ROUND / 2 / lap - 1 : TURN;
   s->fewer = may >= TURN ? 0 : may > 0 ? TURN - (int32_t)may : TURN;
   s->quick = took && took < turns * 1000;
   s->row_from = now;
@@ -208,21 +236,38 @@ static void row_look(sched *s) {
  * - Whoever was quick goes in front as ever, `IN_A_ROW` times, also beside one that computes for long. To go by the average here, as was tried first, kept
  *   two that only talk to each other in line for as long as such a one was there: every other turn was its own then, and so the average stayed as it was.
  * - Nobody knows yet how long one takes that has its first turn, and a quick one may take long all of a sudden. A chain of these would keep the line waiting
- *   for `IN_A_ROW` long turns. So once one in front took long nobody else goes there until the line had as much time (`owes`). */
+ *   for `IN_A_ROW` long turns. So once one in front took long nobody else goes there until the line had as much time (`owes`).
+ * - Where all wait so long that nobody goes in front any more (`fewer`), one still does behind each turn of the line that took long, on a thread with `seats`.
+ *   Next to that turn it costs the line nothing, and two quick ones that only talk to each other get on as fast as the line does. Else each of them would have one
+ *   turn in a round of all (`test_woken_between`). */
 static void turn_ends(sched *s) {
   fiber *me = s->cur;
   int64_t now = turns_now(), took = now - s->turn_from;
   if (s->switches > s->turn_at) s->owes = 0; /* nobody saw it begin */
   else {
-    me->is_long = took >= LONG_TURN;
+    /* One that lets the others go first goes on in the same turn if none can (`turn_for`). Each part of such a turn counts by itself, since nobody
+     * would have waited for more than one, and what took long is not undone by the rest. */
+    me->is_long = took >= LONG_TURN || (me->is_long && s->switches < s->turn_at);
     if (me->led) s->owes += me->is_long ? took : 0;
-    else s->owes = s->owes > took ? s->owes - took : 0;
+    else {
+      s->owes = s->owes > took ? s->owes - took : 0;
+      if (s->seats && me->is_long && s->nled == TURN) s->nled--;
+    }
   }
   s->turn_at = s->switches + 1;
   s->turn_from = now;
 }
+/* The turn that begins now is measured in any case, though most may be short here: it is that of one which took long the last time. */
+static void turn_begins(sched *s) {
+  if (s->turn_at != s->switches + 1) {
+    s->turn_at = s->switches + 1;
+    s->turn_from = turns_now();
+    s->owes = 0;
+  }
+  if (!ARE_LONG(s) && may_ask(s)) UNASK(s, LONG_TURNS + TURN - 1); /* so only the next look does it, see `sched_turn` */
+}
 static void line_first(sched *s) { /* with crews there is one at most */
-  for (fiber *f; (f = s->ready) && f->next && f->led && (f->is_long || s->owes);) {
+  for (fiber *f; (f = s->ready) && f->next && f->led && (f->is_long || s->owes); s->place++) {
     s->ready = f->next;
     s->ready_last = s->ready_last->next = f;
     f->next = NULL;
@@ -232,7 +277,7 @@ static void line_first(sched *s) { /* with crews there is one at most */
 /* The kernel was asked and has told of something, or not (`fed`): there are crews from now on, or soon none. */
 static void crews_fed(sched *s, int fed) {
   if (!s->crewed) {
-    if ((s->nready > 1 || s->fewer) && s->switches - s->row_at >= (s->quick && s->row_from ? TURNS : TURN)) row_look(s);
+    row_look(s);
     if (!fed || !is_apart(s) || !is_crowd(s)) return;
     s->crewed = 1;
     s->news = (line){s->ready, s->ready_last, s->nready};
@@ -415,7 +460,8 @@ static inline __attribute__((always_inline)) fiber *ready_take(sched *s, const i
   if (__builtin_expect(!cores && f->asked, 0)) line_turn(s, f);
   f->asked = f->early = f->queued = 0;
   s->nready--;
-  if (!f->led && !s->crewed) s->nled = cores ? 0 : s->fewer; /* a turn from the line, and that counts once, however many this one wakes. With crews see `crew_first` */
+  if (cores) s->place++; /* the next one has that */
+  if (!f->led && !s->crewed) s->nled = s->fewer; /* a turn from the line, and that counts once, however many this one wakes. With crews see `crew_first` */
   return f;
 }
 #ifdef PION_AIO_TESTING
@@ -756,11 +802,15 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
       if (t_clock - p->from > *most) *most = t_clock - p->from;
       HOLDS(t_clock - p->from <= round + round / 6 + (5 * (int64_t)n + 12 * (CREW + TURN)) * TURN_MOST);
       g->run = NULL;
-      int64_t took = turn / 2 + NEXT(turn / 2);
-      t_clock += took;
+      int64_t took = turn / 2 + NEXT(turn / 2), rest = told > 0 && NEXT(4) == 0 ? NEXT(took) : 0;
+      t_clock += took - rest;
       p->is = NEXT(100) ? WAITS : GONE;
       s->cur = g;
       s->switches++;
+      if (rest) { /* `turn_for`: the thread looks in the middle of this turn, too */
+        turn_ends(s);
+        t_clock += rest;
+      }
       for (int32_t k = NEXT(100) >= wakes ? 0 : NEXT(20) ? 1 : NEXT(2 * crew), t = NEXT(2) && (i ^ 1) < n ? i ^ 1 : NEXT(n); k; k--, t = t + 1 < n ? t + 1 : 0)
         if (at[t].is == WAITS && t != i) { /* two that wake each other, or anybody */
           int32_t there = s->nready, may = !s->crewed || is_hot(s, g);
@@ -779,9 +829,12 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
         }
       if (told > 0) { /* it stops: how long that took is known if the thread looked as it began */
         turn_ends(s);
-        if (began < 0) debt = 0;
-        else if (p->slow = took >= TURN_MOST / 2, !g->led) debt = debt > took ? debt - took : 0;
-        else if (p->slow) debt += took;
+        for (int64_t part = took - rest, seen = began >= 0, more = 0;; part = rest, seen = more = 1) {
+          if (!seen) debt = 0;
+          else if (p->slow = part >= TURN_MOST / 2 || (more && p->slow), !g->led) debt = debt > part ? debt - part : 0;
+          else if (p->slow) debt += part;
+          if (more || !rest) break;
+        }
         HOLDS(began < 0 || t_clock - began == took);
       }
       began = told > 0 ? t_clock : -1;

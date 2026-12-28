@@ -326,7 +326,6 @@ static void test_held_opener(int32_t cores) {
  * And with nothing to do at any thread that one has to be called, since it goes on with all that lies there. As long as another one was, that took a single
  * task and called the next, and so on for as long as the first one slept: ten thousand that were over at once took up to 230 ms instead of 10. */
 enum { OUTSIDE = 3 };
-int32_t pion_aio_test_all_asleep(int64_t io);
 static void meets_outside_start(fjob *j) {
   int64_t v;
   atomic_fetch_add(&g_alone.begun, 1);
@@ -2002,6 +2001,7 @@ static void rests_between(fjob *j) {
   int64_t v;
   for (int i = 0, is; i < 6; i++) {
     IS(pion_aio_sleep(j->io, 1), 0);
+    pion_aio_test_took_long(j->out, 0); /* or the next look is told so by its own turn */
     IS(__wrap_pion_chan_send(j->out, 1), 1); /* so that it has had some turns since the last look */
     IS(__wrap_pion_chan_recv(j->in, &v), 1);
     UNTIL((is = pion_aio_test_look_told()) != 0);
@@ -2013,6 +2013,7 @@ static void answers_there(fjob *j) {
   for (int64_t v;;) {
     IS(__wrap_pion_chan_recv(j->in, &v), 1);
     if (!v) return;
+    pion_aio_test_took_long(j->out, 0);
     IS(__wrap_pion_chan_send(j->out, 1), 1);
   }
 }
@@ -2778,37 +2779,7 @@ static void test_held_single_core_spawn(void) {
   IS(pion_aio_shutdown(io), 0);
 }
 
-/* Two that wake each other, and compute for long before each wake, take turns with those in line, as with more cores. The one thread shares its
- * tasks with nobody, but has to see all the same that turns take long there: else the two go in front 32 times for each turn of another one. */
-static void among_long_turns(fjob *j) {
-  int64_t v;
-  for (int i = 0; i < j->limit; i++) {
-    if (i || !j->nth) IS(__wrap_pion_chan_recv(j->in, &v), 1);
-    computes_for(LONG_ENOUGH);
-    atomic_fetch_add(&g_among.steps, 1);
-    IS(__wrap_pion_chan_send(j->out, 1), 1);
-  }
-  atomic_fetch_sub(&g_among.left, 1);
-}
-static void test_held_long_turns(void) {
-  int64_t io = held_open(1), most = 0;
-  for (int round = 0; most < 300; round++) { /* the system may hold up the one in line, or the thread */
-    SAY_WHY(round == 30, "of 600 long turns another one went on behind %lld at best\n", (long long)most);
-    chan *c[2] = {CHAN(2), CHAN(2)};
-    fjob j[3] = {[2] = {.f = among_waits, .io = io}};
-    atomic_store(&g_among.steps, 0);
-    atomic_store(&g_among.left, 2);
-    for (int i = 0; i < 2; i++) j[i] = (fjob){.f = among_long_turns, .io = io, .in = c[i], .out = c[i ^ 1], .nth = i, .limit = 300};
-    IS(pion_aio_group_enter(io), 0);
-    for (int i = 0; i < 3; i++) fgo(&j[i]);
-    pion_aio_group_exit();
-    if (getenv("SHOW")) fprintf(stderr, "of 600 long turns another one went on behind %lld\n", (long long)j[2].got);
-    if (j[2].got > most) most = j[2].got;
-    for (int i = 0; i < 2; i++) pion_rc_dec(c[i]);
-  }
-  IS(pion_aio_shutdown(io), 0);
-}
-/* The same where it begins all of a sudden, and where another thread has just taken over. A thread measures how long turns take only once 64 of them
+/* Turns take long all of a sudden, or another thread has just taken over. A thread measures how long they take only once 64 of them
  * are over, and behind a take-over it has to begin anew. `stall_watch` has it do that as soon as it sees that they take long: at its second look, 20 ms
  * behind the first. So the thread knows it after a few turns, and without that not within these 48. It looks at the thread that opened the group as well,
  * where that runs tasks (`AT_OPENER`), though nobody ever takes over from that one. Nobody does from the two either: where the system held them up a few times
@@ -2871,6 +2842,27 @@ static void test_held_turns_seen(int way) {
     for (int i = 0; i < 2; i++) pion_rc_dec(c[i]);
     pion_rc_dec(g_sudden.none);
   }
+  IS(pion_aio_shutdown(io), 0);
+}
+/* With one core `Auto` has a thread that shares its tasks with nobody. Who goes on next goes there by the same rules as at one of several. */
+static void goes_as_of_several(fjob *j) {
+  RUN(test_fiber_late(j->io));
+  RUN(test_woken_marks(j->io));
+  RUN(test_woken_between(j->io, ALL_LONG, 0));
+  RUN(test_woken_between(j->io, 4, 1));
+  RUN(test_woken_first_time(j->io));
+  int32_t from = pion_aio_test_its_from(1); /* at once, since who waits next in turn is settled with the first few */
+  for (int sends = 0; sends < 2; sends++) RUN(test_woken_tokens(j->io, sends, pion_aio_test_halts()));
+  pion_aio_test_its_from(from);
+}
+static void test_held_alone(void) {
+  int64_t io = held_open(1);
+  fjob j = {.f = goes_as_of_several, .io = io};
+  pion_aio_test_takes(0); /* the clock of the test is that thread's */
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&j);
+  pion_aio_group_exit();
+  pion_aio_test_takes(1);
   IS(pion_aio_shutdown(io), 0);
 }
 static void test_held_ways(void) {
@@ -2960,7 +2952,6 @@ static void test_held_ways(void) {
   if (LINUX_HAS_IT) return; /* the rest computes for real, and tells whose turn it is, and when */
   RUN(test_held_told_by_chance(1));
   RUN(test_held_told_by_chance(3));
-  RUN(test_held_long_turns());
   RUN(test_held_turns_seen(ALL_AT_ONCE));
   RUN(test_held_turns_seen(TAKEN_OVER));
   RUN(test_held_turns_seen(AT_OPENER));
@@ -2971,6 +2962,7 @@ static void test_held_ways(void) {
   RUN(test_held_rested(0));
   RUN(test_held_rested(1));
   RUN(test_held_from_rest(BEHIND_A_NAP, 0));
+  if (!TSAN) RUN(test_held_alone());
   for (int from = FROM_THE_START; from <= ONCE_OFF; from++) RUN(test_held_from_rest(from, 1));
 #if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
 #ifndef _WIN32

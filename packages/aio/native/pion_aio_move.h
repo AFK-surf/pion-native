@@ -163,12 +163,11 @@ static __attribute__((noinline)) int fiber_fetch(sched *s, fiber *f, io_t **call
   if (!atomic_load_explicit(&f->loose, memory_order_acquire)) return NOT_ALONG; /* it may still run, or it has to stay */
   seat *v = seat_in(s, f->of->io);
   if (!v || !may_run(v, f)) return NOT_ALONG;
-  if (!woken_room(v)) return NOT_ALONG; /* it need not wait behind so many */
   POST_GAP();
   pthread_mutex_lock(&from->mu);
   if (!atomic_load_explicit(&f->loose, memory_order_relaxed)) {} /* a cancel was first, and it goes on there */
   else if (!quick && !calm && atomic_load(&from->rests)) how = left_there(from, f);
-  else {
+  else if (woken_room(v, f->is_long)) { /* else it need not wait here behind so many */
     here_left(from, f);
     atomic_store_explicit(&f->loose, 0, memory_order_relaxed);
     f->in_ring = 0;
@@ -184,7 +183,7 @@ static __attribute__((noinline)) int fiber_fetch(sched *s, fiber *f, io_t **call
 #ifdef PION_AIO_TESTING
   atomic_fetch_add(&g_pulled, 1);
 #endif
-  *call = quick && !calm ? soon_put(s, f) : woken_lay(s, f, !calm);
+  *call = quick && !calm && !f->is_long ? soon_put(s, f) : woken_lay(s, f, !calm);
   return ALONG;
 }
 /* The running task wakes `f`, which waits for another task (`roams`), here or at another thread. 1: it goes on here, and
@@ -228,16 +227,18 @@ static int may_move(const sched *s, const fiber *f) {
   while (n-- > 0) if (atomic_load(&f->of->io->hired[n]) == s->lap.to) return 1;
   return 0;
 }
-/* Every other one of those that can go on, up to `n`. */
-static void sched_give(sched *s, int32_t n) {
+/* Every other one of those that can go on, up to `n`, leaves the line. */
+static fiber *line_leave(sched *s, int32_t n) {
   fiber *kept = NULL, *last = NULL, *go = NULL;
   int odd = 0;
+  uint32_t place = s->place;
   for (fiber *f = s->ready, *next; f; f = next) {
     next = f->next;
     if (n > 0 && may_move(s, f) && (odd ^= 1)) {
       n--;
       s->lap.give--;
       s->nready--;
+      woken_closer(s, place);
       f->queued = 0;
       f->next = go;
       go = f;
@@ -247,10 +248,14 @@ static void sched_give(sched *s, int32_t n) {
     if (last) last->next = f;
     else kept = f;
     last = f;
+    place++;
   }
   s->ready = kept;
   s->ready_last = last;
-  for (fiber *f = go, *next; f; f = next) {
+  return go;
+}
+static void sched_give(sched *s, int32_t n) {
+  for (fiber *f = line_leave(s, n), *next; f; f = next) {
     next = f->next;
     here_drop(s, f);
     sched *to = s->lap.to->on;
@@ -367,7 +372,7 @@ static void sched_even(sched *s, int64_t now, int64_t lap) {
 }
 /* From time to time, between two tasks. */
 static void sched_share(sched *s) {
-  int64_t now = now_ns();
+  int64_t now = turns_now();
   if (s->switches >= SHARED_AT(s)) turns_over(s, now);
   if (is_alone(s)) { /* but how long turns take counts there, too: see `soon_over` */
     s->lap.give = 0; /* it may just have been another Io's guest */

@@ -1,0 +1,435 @@
+// How a build on trial comes to its end, the same for every layout (`apply-mac`, `apply-win`, `launch-slot`, `recover`):
+//
+// 1. One that ends before it said it is well is rolled back at once (it is looked at every 25 ms). The first time that
+//    may have been anything, so the build may be tried again; from the second time on it is quarantined.
+// 2. Once it asked for the `migration-barrier` it is never rolled back: the older build may not be able to read what it
+//    wrote. One that fails or runs out of time after that stays in place, is not ended, and is only marked bad, so that
+//    a newer build replaces it.
+// 3. One that runs and says nothing gets `HEALTH_TIMEOUT_MS`, whatever a host asks for: a slow disk, a virus scanner or
+//    a long first start is no reason to end it. No trial lasts longer, so none keeps the next update from being taken.
+// 4. Only a receipt with the trial's own nonce, build and process counts. Where the launch told no PID (macOS: slow to
+//    check in), the process has to run from the target, which has to hold the trial's build, and is then the trial's.
+
+import "updater_pkg"
+import "updater_sys"
+
+pub let HEALTH_TIMEOUT_MS : Int64 = 300000L
+
+/// A shorter limit, for tests alone.
+let ENV_TEST_HEALTH_TIMEOUT : String = "INVAR_UPDATER_TEST_HEALTH_TIMEOUT_MS"
+
+let POLL_MS : Int64 = 25L
+
+/// How often the app's processes are counted where the launch told no PID, and how long none may be seen at all.
+let COUNT_EVERY_MS : Int64 = 250L
+let NEVER_SEEN_MS : Int64 = 60000L
+
+/// How often a build may fail its trial before it is quarantined.
+let TRIAL_FAILURE_LIMIT : Int = 2
+
+/// How many builds the record of failures holds: the newest ones.
+let MAX_FAILED_BUILDS : Int = 32
+
+fn health_timeout_ms() -> Int64 {
+  match parse_nonneg_i64(updater_sys::getenv(ENV_TEST_HEALTH_TIMEOUT).unwrap_or("")) {
+    Some(ms) => ms
+    None => HEALTH_TIMEOUT_MS
+  }
+}
+
+// ---- Failures so far ----
+
+/// The trials of `build` that failed, and the nonce of the last of them.
+struct FailedBuild {
+  build : Int64
+  count : Int
+  nonce : String
+}
+
+pub fn failures_path(state_dir : String) -> String {
+  join_path(state_dir, "trial-failures")
+}
+
+/// A line that cannot be read is as none: at worst its build gets one more trial.
+fn load_failures(state_dir : String) -> Array[FailedBuild] {
+  let out : Array[FailedBuild] = []
+  for line in split_lines(updater_sys::read_file_text(failures_path(state_dir)).unwrap_or("")) {
+    let parts = line.split(" ")
+    if parts.length() != 3 { continue }
+    match (parse_nonneg_i64(parts[0].to_string()), parse_nonneg_i64(parts[1].to_string())) {
+      (Some(build), Some(count)) => if build > 0L && count > 0L && count < 1000L {
+        out.push(FailedBuild::{ build, count: count.to_int(), nonce: parts[2].to_string() })
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+fn save_failures(state_dir : String, failures : Array[FailedBuild]) -> Bool {
+  if failures.length() == 0 {
+    return !updater_sys::exists(failures_path(state_dir)) || updater_sys::rm_rf(failures_path(state_dir))
+  }
+  let sb = StringBuilder::new()
+  let from = if failures.length() > MAX_FAILED_BUILDS { failures.length() - MAX_FAILED_BUILDS } else { 0 }
+  for i in from..<failures.length() {
+    let f = failures[i]
+    sb.write_string(f.build.to_string() + " " + f.count.to_string() + " " + f.nonce + "\n")
+  }
+  updater_sys::write_text_atomic(failures_path(state_dir), sb.to_string())
+}
+
+/// Writes down that the trial `nonce` of `build` failed, and gives how many did, this one with them. The same trial
+/// counts once, however often it is settled. Where it cannot be written down it is as if the limit were reached: else a
+/// build that crashes would be tried for ever.
+fn note_failure(state_dir : String, build : Int64, nonce : String) -> Int {
+  let kept : Array[FailedBuild] = []
+  let mut count = 0
+  for f in load_failures(state_dir) {
+    if f.build != build {
+      kept.push(f)
+    } else if f.nonce == nonce {
+      return f.count
+    } else {
+      count = f.count
+    }
+  }
+  kept.push(FailedBuild::{ build, count: count + 1, nonce })
+  if save_failures(state_dir, kept) { count + 1 } else { TRIAL_FAILURE_LIMIT }
+}
+
+fn forget_failures(state_dir : String, build : Int64) -> Unit {
+  let kept : Array[FailedBuild] = []
+  for f in load_failures(state_dir) {
+    if f.build != build { kept.push(f) }
+  }
+  let _ = save_failures(state_dir, kept)
+}
+
+// ---- The migration barrier ----
+
+/// The oldest build that may still be opened over the app's data, once one asked for the `migration-barrier`.
+pub fn barrier_path(state_dir : String) -> String {
+  join_path(state_dir, "migration_barrier.json")
+}
+
+/// 0 where there is none. One that cannot be read lets no build pass.
+fn barrier_build(state_dir : String) -> Int64 {
+  let path = barrier_path(state_dir)
+  if updater_sys::path_kind(path) == updater_sys::PathKind::Missing { return 0L }
+  match updater_sys::read_file_text(path) {
+    Some(text) => match updater_pkg::lkg_from_json_string(text) {
+      Ok(r) => if r.build > 0L { r.build } else { UNREADABLE_BARRIER }
+      Err(_) => UNREADABLE_BARRIER
+    }
+    None => UNREADABLE_BARRIER
+  }
+}
+
+let UNREADABLE_BARRIER : Int64 = 9223372036854775807L
+
+/// Whether `build`, which is to be put in place, is older than the barrier. One that cannot be read says nothing here: the
+/// callers take no build but one newer than the current one.
+fn is_below_barrier(state_dir : String, build : Int64) -> Bool {
+  let floor = barrier_build(state_dir)
+  floor != UNREADABLE_BARRIER && build < floor
+}
+
+/// Never lowered. Over one that cannot be read `build` is written: it runs, so it can read the data.
+fn raise_barrier(state_dir : String, build : Int64) -> Bool {
+  let now = barrier_build(state_dir)
+  if now >= build && now != UNREADABLE_BARRIER { return true }
+  match updater_pkg::lkg_to_json_string(updater_pkg::LkgRecord::{ build, updated_at: updater_sys::wall_unix() }) {
+    Ok(payload) => updater_sys::write_text_atomic(barrier_path(state_dir), payload)
+    Err(_) => false
+  }
+}
+
+/// The build a rollback of `st` goes back to.
+fn build_before(st : updater_pkg::UpdateMachine) -> Int64 {
+  if st.previous_build > 0L { st.previous_build } else { st.current_build }
+}
+
+/// Whether the build before the one on trial may no longer be opened.
+fn is_past_barrier(state_dir : String, st : updater_pkg::UpdateMachine) -> Bool {
+  barrier_build(state_dir) > build_before(st)
+}
+
+// ---- Whose process it is ----
+
+/// Whether process `pid` runs a program of the target of `st`, and the target holds the build on trial. It is asked where
+/// the launch told no PID.
+fn is_trial_process(st : updater_pkg::UpdateMachine, pid : Int64) -> Bool {
+  let target = st.target_path
+  if pid <= 0L || target.length() == 0 || st.trial_build <= 0L { return false }
+  let inside = if updater_sys::os_name() == "darwin" {
+    // (by the image it runs, which follows the build's files where a swap moves them)
+    updater_sys::mac_pid_image_in_bundle(pid, target)
+  } else {
+    let exe = updater_sys::pid_exe_path(pid).unwrap_or("")
+    if updater_sys::os_name() == "windows" {
+      comparable_path(exe).starts_with(comparable_path(target) + "/")
+    } else {
+      exe.starts_with(target + "/")
+    }
+  }
+  inside && match read_dir_build_identity(target) {
+    Some(b) => b == st.trial_build
+    // (a slot is known by its name)
+    None => target.ends_with("/" + st.trial_build.to_string())
+  }
+}
+
+/// The trial `st` with `pid` as its process: the one the launch told, else one that `is_trial_process`. None for any other.
+fn with_trial_process(st : updater_pkg::UpdateMachine, pid : Int64) -> Option[updater_pkg::UpdateMachine] {
+  if pid <= 0L { return None }
+  if st.trial_pid > 0L { return if st.trial_pid == pid { Some(st) } else { None } }
+  if is_trial_process(st, pid) { Some(updater_pkg::set_trial_pid(st, pid)) } else { None }
+}
+
+// ---- What a trial came to ----
+
+/// The trial `st` is healthy: said so in the journal, the last known good build and the record of failures. None where
+/// `receipt` is not this trial's.
+fn commit_trial(
+  state_dir : String,
+  st : updater_pkg::UpdateMachine,
+  receipt : updater_pkg::HealthReceipt,
+) -> Option[updater_pkg::UpdateMachine] {
+  let known = with_trial_process(st, receipt.pid)?
+  match updater_pkg::confirm_health(known, receipt, updater_sys::wall_unix()) {
+    Ok(done) => {
+      let _ = save_state(state_dir, done)
+      let _ = save_lkg(state_dir, done.current_build)
+      forget_failures(state_dir, done.current_build)
+      Some(done)
+    }
+    Err(_) => None
+  }
+}
+
+/// `st` rolling back, its build quarantined only where `blamed`.
+fn rolling_back(st : updater_pkg::UpdateMachine, why : String, blamed : Bool) -> updater_pkg::UpdateMachine {
+  let rb = updater_pkg::begin_rollback(st, why, updater_sys::wall_unix())
+  if blamed {
+    rb
+  } else {
+    updater_pkg::UpdateMachine::{ ..rb, bad_builds: st.bad_builds, quarantined_versions: st.quarantined_versions }
+  }
+}
+
+/// The trial `st` failed: written down, and rolling back.
+fn failed_trial(state_dir : String, st : updater_pkg::UpdateMachine, why : String) -> updater_pkg::UpdateMachine {
+  let count = note_failure(state_dir, st.trial_build, st.trial_nonce)
+  let blamed = count >= TRIAL_FAILURE_LIMIT
+  log_msg(
+    state_dir,
+    "trial of build=" + st.trial_build.to_string() + " failed (" + why + "), time " + count.to_string() +
+    (if blamed { "; quarantined" } else { "; it may be tried again" }),
+  )
+  rolling_back(st, why, blamed)
+}
+
+/// The rollback `rb` is done. What `rb` says of the build stays as it was decided when it began.
+fn rolled_back(rb : updater_pkg::UpdateMachine, why : String) -> updater_pkg::UpdateMachine {
+  let done = updater_pkg::finish_rollback(rb, why, updater_sys::wall_unix())
+  updater_pkg::UpdateMachine::{ ..done, bad_builds: rb.bad_builds, quarantined_versions: rb.quarantined_versions }
+}
+
+/// The trial `st` failed past the migration barrier: its build stays, as the current one, marked bad. It becomes no
+/// last known good build.
+fn keep_migrated(state_dir : String, st : updater_pkg::UpdateMachine, why : String) -> updater_pkg::UpdateMachine {
+  let build = st.trial_build
+  let settled = rebase_machine_build(st, build, updater_sys::wall_unix(), last_error=why)
+  let done = updater_pkg::UpdateMachine::{ ..settled, bad_builds: updater_pkg::add_bad_build(settled.bad_builds, build) }
+  let _ = save_state(state_dir, done)
+  log_msg(state_dir, "build=" + build.to_string() + " failed past the migration barrier (" + why + "): it stays, marked bad")
+  done
+}
+
+/// How the watch over a trial ended. The updater's lock is held where one is given, and the caller's to release.
+enum TrialEnd {
+  /// Committed.
+  Healthy(updater_sys::FileLock)
+  /// To be rolled back, for this reason.
+  Failed(updater_pkg::UpdateMachine, String, updater_sys::FileLock)
+  /// It failed past the migration barrier, and stays; where it still runs, it is not ended.
+  Kept(String, updater_sys::FileLock)
+  /// Another run of the updater settled it, or has the lock: nothing of it is this one's to change any more. Whether it
+  /// was healthy.
+  Settled(Bool)
+}
+
+/// Whether the processes of a trial whose PID the launch never told have ended (macOS: slow to check in).
+struct UnknownPid {
+  target : String
+  began : Int64
+  mut next : Int64
+  mut seen : Bool
+  mut none_in_a_row : Int
+}
+
+fn UnknownPid::ended(self : UnknownPid) -> Option[String] {
+  let now = updater_sys::mono_ms()
+  if now < self.next { return None }
+  self.next = now + COUNT_EVERY_MS
+  let n = updater_sys::mac_bundle_running_count(self.target)
+  if n != 0 {
+    // (-1: it could not be counted, which says nothing)
+    self.none_in_a_row = 0
+    if n > 0 { self.seen = true }
+    return None
+  }
+  self.none_in_a_row = self.none_in_a_row + 1
+  if self.seen && self.none_in_a_row >= 2 {
+    Some(ENDED_EARLY)
+  } else if !self.seen && now - self.began >= NEVER_SEEN_MS {
+    Some("the trial never started")
+  } else {
+    None
+  }
+}
+
+let ENDED_EARLY : String = "trial process exited prematurely before health commit"
+
+fn trial_receipt(state_dir : String, st : updater_pkg::UpdateMachine) -> Option[updater_pkg::HealthReceipt] {
+  let pid = if st.trial_pid > 0L {
+    st.trial_pid
+  } else {
+    let said = read_health(state_dir)?
+    with_trial_process(st, said.pid)?.trial_pid
+  }
+  match read_matching_health(state_dir, st.trial_build, st.trial_nonce, pid) {
+    Some(r) => Some(r)
+    None => read_exited_trial_health(state_dir, st.trial_build, st.trial_nonce, pid)
+  }
+}
+
+/// Watches the trial `launched` (with its PID, 0 where the launch told none), the lock not held, until it is healthy, ended
+/// or out of time.
+fn await_trial(state_dir : String, launched : updater_pkg::UpdateMachine) -> TrialEnd {
+  let mut st = launched
+  let began = updater_sys::mono_ms()
+  let limit = health_timeout_ms()
+  let unknown = UnknownPid::{ target: st.target_path, began, next: 0L, seen: false, none_in_a_row: 0 }
+  while true {
+    if st.trial_pid <= 0L {
+      // (written down since by `migration-barrier` or `recover`)
+      match load_state_strict(state_dir) {
+        StateLoad::Loaded(s) => if s.trial_nonce == st.trial_nonce && s.trial_pid > 0L {
+          st = updater_pkg::set_trial_pid(st, s.trial_pid)
+        }
+        _ => ()
+      }
+    }
+    // (whether it ended is asked first: a receipt written just before it ended is then there to be read)
+    let ended = if st.trial_pid <= 0L {
+      unknown.ended()
+    } else if updater_sys::pid_alive(st.trial_pid) {
+      None
+    } else {
+      Some(ENDED_EARLY)
+    }
+    let healthy = trial_receipt(state_dir, st) is Some(_)
+    let late = updater_sys::mono_ms() - began >= limit
+    if !healthy && ended is None && !late {
+      updater_sys::sleep_ms(POLL_MS)
+      continue
+    }
+    let lock = match acquire_lock_wait(state_dir, 15000L) {
+      updater_sys::LockResult::Acquired(l) => l
+      _ => {
+        log_msg(state_dir, "the lock was not had after the trial; left for the next start")
+        return TrialEnd::Settled(healthy)
+      }
+    }
+    // Still `swapping` with this build: the trial could not be written down (a full disk), so it is known here alone.
+    let saved = match load_state_strict(state_dir) {
+      StateLoad::Loaded(s) => if s.phase == updater_pkg::UpdatePhase::Swapping && s.trial_build == st.trial_build { st } else { s }
+      _ => st
+    }
+    let fresh = if saved.trial_pid <= 0L && st.trial_pid > 0L { updater_pkg::set_trial_pid(saved, st.trial_pid) } else { saved }
+    if fresh.trial_nonce != st.trial_nonce || fresh.phase != updater_pkg::UpdatePhase::Trial {
+      // The app's own `commit-health`, or a `recover`: what runs now is not this trial's to end.
+      if fresh.phase == updater_pkg::UpdatePhase::Committed && fresh.current_build == st.trial_build {
+        return TrialEnd::Healthy(lock)
+      }
+      let _ = updater_sys::lock_release(lock)
+      return TrialEnd::Settled(false)
+    }
+    // Once more under the lock: a receipt or a barrier written since the last look counts.
+    match trial_receipt(state_dir, fresh) {
+      Some(receipt) => if commit_trial(state_dir, fresh, receipt) is Some(_) {
+        return TrialEnd::Healthy(lock)
+      }
+      None => ()
+    }
+    if ended is None && !late {
+      // (it was healthy, and ended before the lock was had, its PID not known: the next look tells)
+      let _ = updater_sys::lock_release(lock)
+      updater_sys::sleep_ms(POLL_MS)
+      continue
+    }
+    let why = ended.unwrap_or("no health receipt within " + (limit / 1000L).to_string() + " s")
+    if !is_past_barrier(state_dir, fresh) {
+      return TrialEnd::Failed(fresh, why, lock)
+    }
+    // One that still runs goes on: it may be at its data. The journal lets go of it all the same.
+    let _ = keep_migrated(state_dir, fresh, why)
+    return TrialEnd::Kept(why, lock)
+  }
+  TrialEnd::Settled(false)
+}
+
+// ---- Command: migration-barrier ----
+
+/// Asked by the app right before a change to its data that an older build cannot read. Status 0: no older build will be
+/// opened any more, go on. Any other: a rollback may be under way, so the app must not begin.
+pub fn cmd_migration_barrier(args : Array[String]) -> Int {
+  let state_dir = parse_flag(args, "--state-dir").unwrap_or(updater_sys::getenv(ENV_STATE_DIR).unwrap_or(""))
+  let build = parse_i64_flag(args, "--build", parse_nonneg_i64(updater_sys::getenv(ENV_BUILD).unwrap_or("")).unwrap_or(0L))
+  let pid = parse_i64_flag(args, "--pid", updater_sys::ppid())
+  let given_nonce = parse_flag(args, "--nonce").unwrap_or(updater_sys::getenv(ENV_NONCE).unwrap_or(""))
+  if state_dir.length() == 0 || build <= 0L || pid <= 0L {
+    updater_sys::write_stderr("migration-barrier: needs --state-dir, --build and --pid\n")
+    return 2
+  }
+  let _ = updater_sys::mkdir_p(state_dir)
+  let lock = match acquire_lock_wait(state_dir, 15000L) {
+    updater_sys::LockResult::Acquired(l) => l
+    _ => {
+      updater_sys::write_stderr("migration-barrier: updater lock busy\n")
+      return 2
+    }
+  }
+  let refused = match load_state_strict(state_dir) {
+    StateLoad::Missing => ""
+    StateLoad::Corrupt(e) => "corrupt state.json: " + e
+    StateLoad::Loaded(st) => if st.phase == updater_pkg::UpdatePhase::Trial {
+      let nonce = if given_nonce.length() > 0 {
+        given_nonce
+      } else {
+        adopted_trial_nonce(state_dir, build, pid, parse_flag(args, "--bundle-path"))
+      }
+      let known = if nonce.length() == 0 || nonce != st.trial_nonce || build != st.trial_build { None } else { with_trial_process(st, pid) }
+      match known {
+        None => "this is not the build on trial"
+        Some(k) => if k.trial_pid != st.trial_pid && !save_state(state_dir, k) { "its PID could not be written down" } else { "" }
+      }
+    } else if updater_pkg::is_in_flight(st.phase) {
+      "an update is " + st.phase.to_string()
+    } else if st.current_build > 0L && build != st.current_build {
+      "build " + build.to_string() + " is not the current one"
+    } else {
+      ""
+    }
+  }
+  let why = if refused.length() == 0 && !raise_barrier(state_dir, build) { "it could not be written" } else { refused }
+  if why.length() == 0 { log_msg(state_dir, "migration-barrier: build=" + build.to_string()) }
+  let _ = updater_sys::lock_release(lock)
+  if why.length() > 0 {
+    updater_sys::write_stderr("migration-barrier: refused: " + why + "\n")
+    return 1
+  }
+  0
+}

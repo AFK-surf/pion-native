@@ -1,0 +1,788 @@
+// `apply-win`, shared by both Windows layouts: the fixed one (`apply_fixed.pion`) and the portable one below.
+//
+// Crash-safe Windows portable `.zip` managed-file-level transactional updater (`apply-win`)
+// and idempotent file-level restore for `recover`.
+// Never renames or touches unrelated user files in `install_dir` (safe even when extracted into
+// shared folders like Downloads or Desktop); refuses filesystem/drive roots.
+
+import "updater_pkg"
+import "updater_sys"
+
+let INSTALLED_FILES_MANIFEST : String = ".invar-installed-files"
+let BACKUP_META_FILE : String = ".invar-backup-meta"
+
+fn launch_win_exe(
+  install_dir : String,
+  exe_name : String,
+  launch_cmd : Option[String],
+  state_dir : String,
+  nonce : String,
+  build : Int64,
+  fixed~ : Bool = false,
+) -> Result[Int64, String] {
+  // (a program that stands in `current` keeps it from being renamed, and so do those it starts)
+  let cwd = if fixed { parent_dir(install_dir) } else { install_dir }
+  let _ = updater_sys::setenv(ENV_NONCE, nonce)
+  let _ = updater_sys::setenv(ENV_BUILD, if build > 0L { build.to_string() } else { "" })
+  let _ = updater_sys::setenv(ENV_STATE_DIR, state_dir)
+  match launch_cmd {
+    Some(cmd) => updater_sys::spawn_detached(cmd, [cmd, install_dir, exe_name, build.to_string()], cwd)
+    None => {
+      let exe_path = join_path(install_dir, exe_name)
+      updater_sys::spawn_detached(exe_path, [exe_path], cwd)
+    }
+  }
+}
+
+/// Normalize `install_dir` by stripping trailing `/` and `\` characters.
+pub fn normalize_install_dir(raw : String) -> String {
+  let mut end = raw.length()
+  while end > 0 {
+    let c = raw.code_unit_at(end - 1)
+    if c == 47 || c == 92 {
+      end = end - 1
+    } else {
+      break
+    }
+  }
+  raw.slice(0, end)
+}
+
+/// Return true if `norm` (after stripping trailing slashes) is a filesystem root (`""`, `"/"`, `"C:"`, etc.).
+pub fn is_root_dir(norm : String) -> Bool {
+  if norm.length() == 0 {
+    return true
+  }
+  if norm.length() == 2 && norm.code_unit_at(1) == 58 {
+    let c0 = norm.code_unit_at(0)
+    if (c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122) {
+      return true
+    }
+  }
+  false
+}
+
+fn split_lines(text : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut start = 0
+  for i in 0..<(text.length() + 1) {
+    let at_end = i == text.length()
+    let c = if at_end { 10 } else { text.code_unit_at(i) }
+    if c == 10 || c == 13 {
+      if i > start {
+        let line = updater_pkg::trim_ascii(text.slice(start, i))
+        if line.length() > 0 {
+          out.push(line)
+        }
+      }
+      start = i + 1
+    }
+  }
+  out
+}
+
+fn collect_rel_files_rec(base_dir : String, prefix : String, out : Array[String]) -> Unit {
+  let cur_dir = if prefix.length() == 0 { base_dir } else { join_path(base_dir, prefix) }
+  let entries = updater_sys::list_dir(cur_dir)
+  for i in 0..<entries.length() {
+    let name = entries[i]
+    if name == "." || name == ".." {
+      continue
+    }
+    let rel = if prefix.length() == 0 { name } else { prefix + "/" + name }
+    let full = join_path(base_dir, rel)
+    if updater_sys::is_dir(full) {
+      collect_rel_files_rec(base_dir, rel, out)
+    } else {
+      out.push(rel)
+    }
+  }
+}
+
+fn has_updater_helper(dir : String) -> Bool {
+  let entries = updater_sys::list_dir(dir)
+  for i in 0..<entries.length() {
+    let low = updater_pkg::ascii_lower(entries[i])
+    if low.ends_with("-updater.exe") && !updater_sys::is_dir(join_path(dir, entries[i])) {
+      return true
+    }
+  }
+  false
+}
+
+/// Clean up orphaned directories (`stage-<build>-<pid>`, `<STAGE_PREFIX><build>-<pid>` or `backup-<build>-<pid>`)
+/// whose owning PID is no longer alive.
+fn cleanup_dead_stage_dirs(parent : String, prefix : String) -> Unit {
+  if !updater_sys::is_dir(parent) {
+    return
+  }
+  let entries = updater_sys::list_dir(parent)
+  for i in 0..<entries.length() {
+    let name = entries[i]
+    if !name.starts_with(prefix) {
+      continue
+    }
+    let mut last_dash = -1
+    for j in 0..<name.length() {
+      if name.code_unit_at(j) == 45 {
+        last_dash = j
+      }
+    }
+    if last_dash > 0 && last_dash + 1 < name.length() {
+      let pid_str = name.slice(last_dash + 1, name.length())
+      match parse_nonneg_i64(pid_str) {
+        Some(p) => if p > 0L && p != updater_sys::pid() && !updater_sys::pid_alive(p) {
+          let _ = updater_sys::rm_rf(join_path(parent, name))
+        }
+        None => ()
+      }
+    }
+  }
+}
+
+fn write_backup_meta(
+  backup_dir : String,
+  prev_build : Int64,
+  new_build : Int64,
+  new_files : Array[String],
+  backed_up_files : Array[String],
+) -> Bool {
+  let sb = StringBuilder::new()
+  sb.write_string("prev=" + prev_build.to_string() + "\n")
+  sb.write_string("new=" + new_build.to_string() + "\n")
+  for i in 0..<new_files.length() {
+    sb.write_string("N:" + new_files[i] + "\n")
+  }
+  for i in 0..<backed_up_files.length() {
+    sb.write_string("B:" + backed_up_files[i] + "\n")
+  }
+  updater_sys::write_text_atomic(join_path(backup_dir, BACKUP_META_FILE), sb.to_string())
+}
+
+fn write_installed_manifest(install_dir : String, files : Array[String]) -> Bool {
+  let sb = StringBuilder::new()
+  for i in 0..<files.length() {
+    sb.write_string(files[i] + "\n")
+  }
+  updater_sys::write_text_atomic(join_path(install_dir, INSTALLED_FILES_MANIFEST), sb.to_string())
+}
+
+/// Remove empty parent directories between `file_path` and `stop_dir` (exclusive).
+fn prune_empty_parents(file_path : String, stop_dir : String) -> Unit {
+  let mut cur = parent_dir(file_path)
+  while cur.length() > stop_dir.length() && cur.starts_with(stop_dir) {
+    let entries = updater_sys::list_dir(cur)
+    if entries.length() > 0 {
+      break
+    }
+    let _ = updater_sys::rm_rf(cur)
+    let next = parent_dir(cur)
+    if next == cur {
+      break
+    }
+    cur = next
+  }
+}
+
+/// Idempotent file-level restore for Windows portable updates (`Swapping` / `RollingBack` / `Trial`).
+/// Only removes files recorded as newly installed/overwritten in `.invar-backup-meta`, then restores
+/// every backed-up file from `<backup_dir>/files/` back into `install_dir`. Never touches unrelated user files.
+pub fn restore_win_dir_idempotent(
+  state_dir : String,
+  st : updater_pkg::UpdateMachine,
+  want_good_build : Int64,
+) -> Result[Unit, String] {
+  let target = normalize_install_dir(st.target_path)
+  let backup = st.backup_path
+  let staged = st.staged_path
+  if target.length() == 0 || is_root_dir(target) {
+    return Err("invalid target_path for restore")
+  }
+  let target_exists = updater_sys::is_dir(target)
+  let backup_exists = backup.length() > 0 && updater_sys::is_dir(backup)
+
+  // Case 1: Target already carries verified good build and no backup remains
+  if target_exists && !backup_exists && want_good_build > 0L {
+    match read_build_id_marker(target) {
+      Some(tid) => if tid == want_good_build {
+        if staged.length() > 0 && updater_sys::is_dir(staged) {
+          let _ = updater_sys::rm_rf(staged)
+        }
+        log_msg(state_dir, "restore-win: target already contains good build=" + want_good_build.to_string())
+        return Ok(())
+      }
+      None => ()
+    }
+  }
+
+  // Case 2: File-level backup metadata exists -> remove managed new files, restore backed-up files
+  if backup_exists {
+    let meta_path = join_path(backup, BACKUP_META_FILE)
+    let backup_files_root = join_path(backup, "files")
+    match updater_sys::read_file_text(meta_path) {
+      Some(meta_text) => {
+        if !updater_sys::mkdir_p(target) {
+          return Err("cannot ensure target directory exists: " + target)
+        }
+        let lines = split_lines(meta_text)
+        let new_files : Array[String] = []
+        let backed_up : Array[String] = []
+        let backed_map : Map[String, String] = Map::new()
+        for i in 0..<lines.length() {
+          let ln = lines[i]
+          if ln.starts_with("N:") && ln.length() > 2 {
+            let rel = ln.slice(2, ln.length())
+            if updater_pkg::is_safe_rel_path(rel) {
+              new_files.push(rel)
+            }
+          } else if ln.starts_with("B:") && ln.length() > 2 {
+            let rel = ln.slice(2, ln.length())
+            if updater_pkg::is_safe_rel_path(rel) {
+              backed_up.push(rel)
+              backed_map.set(updater_pkg::ascii_lower(rel), rel)
+            }
+          }
+        }
+        // Put every backed-up file back in its place: what stands there now is moved aside first, never deleted (Windows
+        // deletes no program or DLL that runs, but renames one), and moved back should the old one not come. A file
+        // named in `B:` but not in `backup/files/` was never moved there, or an earlier restore already moved it back:
+        // `target/<rel>` is left as it is.
+        let aside_root = join_path(backup, "aside")
+        let _ = updater_sys::mkdir_p(aside_root)
+        let aside_of = fn(i : Int) -> String {
+          join_path(aside_root, updater_sys::pid().to_string() + "-" + i.to_string())
+        }
+        let put_back : Array[Int] = []
+        let mut restore_err = ""
+        for i in 0..<backed_up.length() {
+          let rel = backed_up[i]
+          let src = join_path(backup_files_root, rel)
+          let dst = join_path(target, rel)
+          if !updater_sys::exists(src) {
+            continue
+          }
+          let _ = updater_sys::mkdir_p(parent_dir(dst))
+          let had = updater_sys::exists(dst)
+          if had && !updater_sys::rename_retry(dst, aside_of(i), 5000L) {
+            restore_err = "failed to move aside: " + rel
+            break
+          }
+          if !updater_sys::rename_retry(src, dst, 5000L) {
+            restore_err = "failed to restore backed-up file: " + rel
+            if had {
+              let _ = updater_sys::rename_retry(aside_of(i), dst, 5000L)
+            }
+            break
+          }
+          put_back.push(i)
+        }
+        if restore_err.length() > 0 {
+          // All or nothing: what stood there before again, never old and new files side by side, so that it can start and
+          // try once more.
+          for k in 0..<put_back.length() {
+            let i = put_back[put_back.length() - 1 - k]
+            let src = join_path(backup_files_root, backed_up[i])
+            let dst = join_path(target, backed_up[i])
+            if updater_sys::exists(aside_of(i)) && updater_sys::rename_retry(dst, src, 5000L) {
+              let _ = updater_sys::rename_retry(aside_of(i), dst, 5000L)
+            }
+          }
+          return Err(restore_err)
+        }
+        // Then the files only the new build has go (those of the old one's too stand restored by now).
+        for i in 0..<new_files.length() {
+          let rel = new_files[i]
+          let p = join_path(target, rel)
+          if backed_map.get(updater_pkg::ascii_lower(rel)).is_none() && updater_sys::exists(p) {
+            if !updater_sys::rm_rf(p) {
+              let _ = updater_sys::rename_retry(p, aside_of(backed_up.length() + i), 1000L)
+            }
+            prune_empty_parents(p, target)
+          }
+        }
+        // Restore previous .invar-installed-files manifest if backed up
+        let bak_manifest = join_path(backup, INSTALLED_FILES_MANIFEST)
+        let dst_manifest = join_path(target, INSTALLED_FILES_MANIFEST)
+        if updater_sys::exists(bak_manifest) {
+          let _ = updater_sys::rename_retry(bak_manifest, dst_manifest, 3000L)
+        }
+        if want_good_build > 0L {
+          write_build_id_marker(target, want_good_build)
+        }
+        let _ = updater_sys::rm_rf(backup)
+        if staged.length() > 0 && updater_sys::is_dir(staged) {
+          let _ = updater_sys::rm_rf(staged)
+        }
+        log_msg(state_dir, "restore-win: restored managed files from backup")
+        return Ok(())
+      }
+      None => {
+        // Backup dir exists without meta (crash before any file moved): safe to clean backup + stage
+        let _ = updater_sys::rm_rf(backup)
+        if staged.length() > 0 && updater_sys::is_dir(staged) {
+          let _ = updater_sys::rm_rf(staged)
+        }
+        log_msg(state_dir, "restore-win: cleaned empty pre-swap backup dir")
+        return Ok(())
+      }
+    }
+  }
+
+  // Case 3: Backup absent and target exists -> clean stale staged dir
+  if target_exists {
+    if staged.length() > 0 && updater_sys::is_dir(staged) {
+      let _ = updater_sys::rm_rf(staged)
+    }
+    log_msg(state_dir, "restore-win: backup absent and target intact; cleaned staged dir")
+    return Ok(())
+  }
+
+  Err("ambiguous recovery state: neither target nor backup exists")
+}
+
+/// Resolve the root directory containing `exe_name` inside an extracted ZIP directory.
+/// Supports both flat archives (`<stage>/<exe_name>`) and single-top-level-folder archives (`<stage>/<dir>/<exe_name>`).
+fn resolve_extracted_root(extract_dir : String, exe_name : String) -> Option[String] {
+  if updater_sys::exists(join_path(extract_dir, exe_name)) {
+    return Some(extract_dir)
+  }
+  let entries = updater_sys::list_dir(extract_dir)
+  let mut single_dir : Option[String] = None
+  for i in 0..<entries.length() {
+    let sub = join_path(extract_dir, entries[i])
+    if updater_sys::is_dir(sub) {
+      match single_dir {
+        None => single_dir = Some(sub)
+        Some(_) => return None
+      }
+    }
+  }
+  match single_dir {
+    Some(d) => if updater_sys::exists(join_path(d, exe_name)) { Some(d) } else { None }
+    None => None
+  }
+}
+
+/// The archive checked and unpacked in `stage_dir`: the directory in it that holds the program, marked as `build`.
+fn unpack_win_archive(
+  archive : String,
+  want_sha : String,
+  stage_dir : String,
+  exe_name : String,
+  build : Int64,
+  heartbeat_path : String,
+) -> Result[String, String] {
+  match updater_sys::file_sha256(archive) {
+    Some(h) => if updater_pkg::ascii_lower(h) != want_sha {
+      return Err("archive SHA-256 mismatch (got " + h + ", want " + want_sha + ")")
+    }
+    None => return Err("failed to hash archive")
+  }
+  beat(heartbeat_path)
+  let _ = updater_sys::rm_rf(stage_dir)
+  match extract_zip_safe(archive, stage_dir, heartbeat_path=heartbeat_path) {
+    Ok(_) => ()
+    Err(e) => return Err("zip extraction failed: " + e)
+  }
+  let stage_root = match resolve_extracted_root(stage_dir, exe_name) {
+    Some(r) => r
+    None => return Err("extracted archive missing " + exe_name)
+  }
+  // (without its helper the new build could neither say it is well nor be updated again)
+  if !has_updater_helper(stage_root) {
+    return Err("extracted archive missing *-updater.exe helper")
+  }
+  match read_build_id_marker(stage_root) {
+    Some(b) => if b != build {
+      return Err("archive build id mismatch (" + b.to_string() + ", not " + build.to_string() + ")")
+    }
+    None => write_build_id_marker(stage_root, build)
+  }
+  if read_build_id_marker(stage_root) != Some(build) {
+    return Err("failed to mark the unpacked build")
+  }
+  let _ = updater_sys::set_exec(join_path(stage_root, exe_name))
+  Ok(stage_root)
+}
+
+/// Tells the app that waits for the accept file that the helper is still at work.
+fn beat(heartbeat_path : String) -> Unit {
+  if heartbeat_path.length() > 0 {
+    let _ = updater_sys::write_text_atomic(heartbeat_path, updater_sys::mono_ms().to_string() + "\n")
+  }
+}
+
+/// The switch of a portable directory, file by file: what the update brings or an earlier one brought is moved to the
+/// backup, then the new files in. Never touches any other file in `install_dir`. On an error
+/// `restore_win_dir_idempotent` undoes what was done.
+fn swap_portable_files(st : updater_pkg::UpdateMachine) -> Result[Unit, String] {
+  let install_dir = st.target_path
+  let stage_root = st.staged_path
+  let backup_dir = st.backup_path
+  let staged_files : Array[String] = []
+  collect_rel_files_rec(stage_root, "", staged_files)
+  let new_files : Array[String] = []
+  for rel in staged_files {
+    if rel != BUILD_ID_FILE && rel != INSTALLED_FILES_MANIFEST {
+      new_files.push(rel)
+    }
+  }
+
+  let managed = new_files.copy()
+  for rel in split_lines(updater_sys::read_file_text(join_path(install_dir, INSTALLED_FILES_MANIFEST)).unwrap_or("")) {
+    if updater_pkg::is_safe_rel_path(rel) {
+      managed.push(rel)
+    }
+  }
+  let to_backup : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  for rel in managed {
+    let low = updater_pkg::ascii_lower(rel)
+    if !seen.get(low).unwrap_or(false) && updater_sys::exists(join_path(install_dir, rel)) {
+      seen.set(low, true)
+      to_backup.push(rel)
+    }
+  }
+
+  let _ = updater_sys::rm_rf(backup_dir)
+  let backup_files_root = join_path(backup_dir, "files")
+  if !updater_sys::mkdir_p(backup_files_root) ||
+  !write_backup_meta(backup_dir, st.previous_build, st.trial_build, new_files, to_backup) {
+    let _ = updater_sys::rm_rf(backup_dir)
+    return Err("failed to prepare backup metadata")
+  }
+  let cur_manifest_path = join_path(install_dir, INSTALLED_FILES_MANIFEST)
+  if updater_sys::exists(cur_manifest_path) {
+    let _ = updater_sys::link_or_copy(cur_manifest_path, join_path(backup_dir, INSTALLED_FILES_MANIFEST))
+  }
+
+  for rel in to_backup {
+    let dst = join_path(backup_files_root, rel)
+    let _ = updater_sys::mkdir_p(parent_dir(dst))
+    if !updater_sys::rename_retry(join_path(install_dir, rel), dst, 5000L) {
+      return Err("failed to back up managed file: " + rel)
+    }
+  }
+  for rel in new_files {
+    let dst = join_path(install_dir, rel)
+    let _ = updater_sys::mkdir_p(parent_dir(dst))
+    if !updater_sys::rename_retry(join_path(stage_root, rel), dst, 5000L) {
+      return Err("failed to install new file: " + rel)
+    }
+  }
+  let _ = write_installed_manifest(install_dir, new_files)
+  write_build_id_marker(install_dir, st.trial_build)
+  Ok(())
+}
+
+/// `apply-win`, of a portable directory (`--install-dir`, see `swap_portable_files`) or of the fixed layout (`--root`,
+/// see `swap_fixed_layout`): all but the switch itself is the same.
+pub fn cmd_apply_win(args : Array[String]) -> Int {
+  let bad_args = fn(why : String) -> Int {
+    updater_sys::write_stderr("apply-win: " + why + "\n")
+    2
+  }
+  let fixed = parse_flag(args, "--root") is Some(_)
+  let root = normalize_install_dir(parse_flag(args, "--root").unwrap_or(""))
+  let state_dir = match parse_flag(args, "--state-dir") {
+    Some(p) => p
+    None => if fixed && !is_root_dir(root) { join_path(root, "state") } else { return bad_args("missing --state-dir") }
+  }
+  let install_dir = match parse_flag(args, "--install-dir") {
+    Some(p) => if fixed {
+      return bad_args("--root and --install-dir are mutually exclusive")
+    } else {
+      normalize_install_dir(p)
+    }
+    None => if fixed { join_path(root, FIXED_CURRENT) } else { return bad_args("missing --install-dir") }
+  }
+  let exe_name = match parse_flag(args, "--exe-name") {
+    Some(e) => e
+    None => return bad_args("missing --exe-name")
+  }
+  let archive = match parse_flag(args, "--archive") {
+    Some(a) => a
+    None => return bad_args("missing --archive")
+  }
+  let build = parse_i64_flag(args, "--build", 0L)
+  let prev_build_flag = parse_i64_flag(args, "--prev-build", 0L)
+  let wait_pid = parse_i64_flag(args, "--wait-pid", 0L)
+  let reopen = parse_i64_flag(args, "--reopen", 1L) != 0L
+  let accept_file = parse_flag(args, "--accept-file")
+  let launch_cmd = parse_flag(args, "--launch-cmd")
+
+  if build <= 0L {
+    return bad_args("--build must be positive")
+  }
+  if is_root_dir(if fixed { root } else { install_dir }) {
+    return bad_args("refusing to update filesystem root directory")
+  }
+  if !updater_pkg::is_safe_rel_path(exe_name) {
+    return bad_args("unsafe --exe-name")
+  }
+  // (only an archive with its hash: a directory could not be verified)
+  if !updater_sys::exists(archive) || updater_sys::is_dir(archive) {
+    return bad_args("--archive must be an existing .zip file")
+  }
+  let want_sha = match parse_flag(args, "--sha256") {
+    Some(s) => updater_pkg::ascii_lower(updater_pkg::trim_ascii(s))
+    None => return bad_args("--sha256 is required")
+  }
+  if !updater_pkg::is_sha256_hex(want_sha) {
+    return bad_args("invalid --sha256")
+  }
+  match managed_by_other(install_dir) {
+    Some(owner) => return refuse_managed("apply-win", owner)
+    None => ()
+  }
+
+  let _ = updater_sys::mkdir_p(state_dir)
+  let lock_h = match acquire_lock_wait(state_dir, 3000L) {
+    updater_sys::LockResult::Acquired(h) => h
+    updater_sys::LockResult::Busy => {
+      log_msg(state_dir, "apply-win: updater lock busy")
+      return bad_args("updater lock busy")
+    }
+    updater_sys::LockResult::Error(e) => {
+      log_msg(state_dir, "apply-win: lock error " + e.to_string())
+      updater_sys::write_stderr("apply-win: lock error\n")
+      return 1
+    }
+  }
+
+  let heartbeat_path = match accept_file {
+    Some(ap) => ap + ".alive"
+    None => ""
+  }
+  let clear_heartbeat = fn() -> Unit {
+    if heartbeat_path.length() > 0 {
+      let _ = updater_sys::rm_rf(heartbeat_path)
+    }
+  }
+  beat(heartbeat_path)
+
+  // What earlier updates left whose helper is gone.
+  let own_pid = updater_sys::pid().to_string()
+  let state_stage_root = join_path(state_dir, "stage")
+  let install_parent = parent_dir(install_dir)
+  cleanup_dead_stage_dirs(state_stage_root, "stage-")
+  cleanup_dead_stage_dirs(install_parent, STAGE_PREFIX)
+  let on_same_vol = updater_sys::same_volume(state_dir, install_dir)
+  let stage_dir = if on_same_vol && !fixed {
+    join_path(state_stage_root, "stage-" + build.to_string() + "-" + own_pid)
+  } else {
+    join_path(install_parent, STAGE_PREFIX + build.to_string() + "-" + own_pid)
+  }
+  let staged_dir = join_path(root, FIXED_STAGED)
+
+  // Nothing changed so far: what was unpacked goes, and the app that runs goes on.
+  let refuse = fn(why : String) -> Int {
+    let _ = updater_sys::rm_rf(stage_dir)
+    clear_heartbeat()
+    log_msg(state_dir, "apply-win: " + why)
+    let _ = updater_sys::lock_release(lock_h)
+    updater_sys::write_stderr("apply-win: " + why + "\n")
+    1
+  }
+
+  let now = updater_sys::wall_unix()
+  let st = match load_state_strict(state_dir) {
+    StateLoad::Loaded(s) => s
+    StateLoad::Missing => fresh_machine(prev_build_flag, now_unix=now)
+    StateLoad::Corrupt(e) => return refuse("corrupt state.json: " + e)
+  }
+  let effective_prev = if prev_build_flag > 0L {
+    prev_build_flag
+  } else if st.current_build > 0L {
+    st.current_build
+  } else {
+    read_build_id_marker(install_dir).unwrap_or(0L)
+  }
+
+  if updater_pkg::is_in_flight(st.phase) {
+    return refuse("update already in flight (" + st.phase.to_string() + ")")
+  }
+  if effective_prev > 0L && build <= effective_prev {
+    return refuse("build " + build.to_string() + " is not newer than current build " + effective_prev.to_string())
+  }
+  if updater_pkg::is_bad_build(st, build) {
+    return refuse("build " + build.to_string() + " is quarantined")
+  }
+  if is_below_barrier(state_dir, build) {
+    return refuse("build " + build.to_string() + " is older than the migration barrier")
+  }
+  if !updater_sys::is_dir(install_dir) || !updater_sys::is_writable_dir(if fixed { root } else { install_dir }) {
+    return refuse("install-dir not writable: " + install_dir)
+  }
+  if fixed {
+    match stand_clear(root) {
+      Ok(_) => ()
+      Err(e) => return refuse(e)
+    }
+    if read_build_id_marker(install_dir) == Some(build) {
+      return refuse("build " + build.to_string() + " is in " + FIXED_CURRENT + " already")
+    }
+  }
+  // No update is under way: what earlier ones left behind can go (a program moved aside while it ran, above all).
+  cleanup_dead_stage_dirs(join_path(state_dir, "backups"), "backup-")
+
+  beat(heartbeat_path)
+  let unpacked = match unpack_win_archive(archive, want_sha, stage_dir, exe_name, build, heartbeat_path) {
+    Ok(d) => d
+    Err(e) => return refuse(e)
+  }
+  beat(heartbeat_path)
+  match preflight(args, join_path(unpacked, exe_name)) {
+    Ok(_) => ()
+    Err(e) => return refuse(e)
+  }
+  let stage_root = if !fixed {
+    unpacked
+  } else {
+    // Whole and checked: only now it is `staged`.
+    if !drop_fixed_dir(root, staged_dir) || !updater_sys::rename_retry(unpacked, staged_dir, 5000L) {
+      return refuse("failed to put the new build in " + FIXED_STAGED)
+    }
+    if effective_prev > 0L {
+      write_build_id_marker(install_dir, effective_prev)
+    }
+    staged_dir
+  }
+
+  let backup_dir = if fixed {
+    join_path(root, FIXED_LKG)
+  } else if on_same_vol {
+    join_path(join_path(state_dir, "backups"), "backup-" + effective_prev.to_string() + "-" + own_pid)
+  } else {
+    join_path(install_parent, ".invar-backup-" + effective_prev.to_string() + "-" + own_pid)
+  }
+  let st_base = if effective_prev > 0L && st.current_build != effective_prev {
+    rebase_machine_build(st, effective_prev, now)
+  } else {
+    st
+  }
+  let st_staged = match updater_pkg::mark_staged(
+    st_base,
+    build,
+    stage_root,
+    now,
+    staged_version="0.1." + build.to_string(),
+    staged_sha256=want_sha,
+  ) {
+    Ok(s) => s
+    Err(e) => return refuse(e.to_string())
+  }
+  let st_swapping = match updater_pkg::begin_swap(st_staged, install_dir, backup_dir, now) {
+    Ok(s) => s
+    Err(e) => return refuse(e.to_string())
+  }
+
+  // All checks passed: the app may quit.
+  match accept_file {
+    Some(ap) => if !updater_sys::write_text_atomic(ap, "accepted\n") {
+      return refuse("failed to write accept-file " + ap)
+    }
+    None => ()
+  }
+  clear_heartbeat()
+  if wait_pid > 0L && !updater_sys::wait_pid_gone(wait_pid, 15000L) {
+    return refuse("old process " + wait_pid.to_string() + " did not exit in time")
+  }
+
+  // `lock_h` or the one had after the trial is let go first: the app's own start may run `recover`.
+  let open = fn(b : Int64, lock : updater_sys::FileLock) -> Unit {
+    let _ = updater_sys::lock_release(lock)
+    if reopen {
+      match launch_win_exe(install_dir, exe_name, launch_cmd, state_dir, "", b, fixed=fixed) {
+        Ok(_) => ()
+        Err(e) => log_msg(state_dir, "apply-win: could not open build=" + b.to_string() + ": " + e)
+      }
+    }
+  }
+  // The journal goes first: whatever stops the switch from here on, `recover` can undo it.
+  if !save_state(state_dir, st_swapping) {
+    let _ = updater_sys::rm_rf(stage_dir)
+    log_msg(state_dir, "apply-win: failed to persist Swapping WAL")
+    open(effective_prev, lock_h)
+    return 1
+  }
+  // `rb` undone and the build that is there then opened, once.
+  let undo = fn(rb : updater_pkg::UpdateMachine, why : String, lock : updater_sys::FileLock) -> Int {
+    match undo_win_update(state_dir, rb, why) {
+      Ok((b, _)) => {
+        log_msg(state_dir, "apply-win: back to build=" + b.to_string() + " (" + why + ")")
+        open(b, lock)
+      }
+      Err(e) => {
+        log_msg(state_dir, "apply-win: rollback restore failed, left for the next start: " + e)
+        if rb.phase == updater_pkg::UpdatePhase::Swapping {
+          let _ = save_state(state_dir, rolling_back(rb, why, false))
+        }
+        let _ = updater_sys::lock_release(lock)
+      }
+    }
+    let _ = updater_sys::rm_rf(stage_dir)
+    updater_sys::write_stderr("apply-win: " + why + "\n")
+    1
+  }
+
+  match if fixed { swap_fixed_layout(st_swapping) } else { swap_portable_files(st_swapping) } {
+    Ok(_) => ()
+    Err(e) => return undo(st_swapping, e, lock_h)
+  }
+  let _ = updater_sys::rm_rf(stage_dir)
+
+  let nonce = updater_sys::random_hex(16)
+  let entered = match updater_pkg::enter_trial(st_swapping, nonce, updater_sys::wall_unix()) {
+    Ok(s) => s
+    Err(e) => return undo(st_swapping, "enter_trial failed: " + e.to_string(), lock_h)
+  }
+  let _ = updater_sys::rm_rf(health_path(state_dir))
+  if !save_state(state_dir, entered) {
+    return undo(rolling_back(entered, "failed to persist Trial WAL", false), "failed to persist Trial WAL", lock_h)
+  }
+  let child_pid = match launch_win_exe(install_dir, exe_name, launch_cmd, state_dir, nonce, build, fixed=fixed) {
+    Ok(p) => p
+    Err(e) => {
+      let why = "launch failed: " + e
+      let rb = failed_trial(state_dir, entered, why)
+      let _ = save_state(state_dir, rb)
+      return undo(rb, why, lock_h)
+    }
+  }
+  let st_trial = updater_pkg::set_trial_pid(entered, child_pid)
+  let _ = save_state(state_dir, st_trial)
+  // (let go, so that the trial's own `commit-health` can have it)
+  let _ = updater_sys::lock_release(lock_h)
+
+  // Past a trial the build before is no more needed, but for the fixed layout's `lkg`.
+  let forget_old = fn() -> Unit {
+    if !fixed {
+      let _ = updater_sys::rm_rf(backup_dir)
+    }
+  }
+  match await_trial(state_dir, st_trial) {
+    TrialEnd::Healthy(lock) => {
+      forget_old()
+      let _ = updater_sys::rm_rf(archive)
+      log_msg(state_dir, "apply-win: committed healthy build=" + build.to_string())
+      let _ = updater_sys::lock_release(lock)
+      0
+    }
+    TrialEnd::Kept(why, lock) => {
+      forget_old()
+      let _ = updater_sys::lock_release(lock)
+      updater_sys::write_stderr("apply-win: " + why + "; past the migration barrier, so not rolled back\n")
+      1
+    }
+    TrialEnd::Settled(healthy) => if healthy { 0 } else { 1 }
+    TrialEnd::Failed(fresh, why, lock) => {
+      if updater_sys::pid_alive(child_pid) {
+        let _ = updater_sys::terminate_pid(child_pid, 1500L)
+      }
+      let rb = failed_trial(state_dir, fresh, why)
+      let _ = save_state(state_dir, rb)
+      undo(rb, "trial failed (" + why + ")", lock)
+    }
+  }
+}

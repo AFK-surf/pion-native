@@ -1,0 +1,379 @@
+// Unit tests for `updater_sys` OS primitives.
+
+test "updater_sys basic filesystem, atomic write, sha256, lock, and env roundtrip" {
+  let base = if os_name() == "windows" { getenv("TEMP").unwrap_or(".") } else { "/tmp" }
+  let tmp = base + "/updater-sys-test-" + pid().to_string() + "-" + random_hex(4)
+  let _ = rm_rf(tmp)
+  debug_assert(mkdir_p(tmp), "mkdir_p succeeds")
+  debug_assert(is_dir(tmp), "is_dir true")
+  debug_assert(is_writable_dir(tmp), "is_writable_dir true")
+
+  let f = tmp + "/hello.txt"
+  debug_assert(write_text_atomic(f, "hello there"), "write_text_atomic succeeds")
+  debug_assert(exists(f), "file exists")
+  debug_assert(file_size(f) == 11L, "file_size matches")
+  debug_assert(read_file_text(f).unwrap_or("") == "hello there", "read_file_text matches")
+  debug_assert(path_kind(f) == PathKind::File, "path_kind file")
+  debug_assert(path_kind(tmp) == PathKind::Dir, "path_kind dir")
+  debug_assert(path_kind(tmp + "/no-such-entry") == PathKind::Missing, "path_kind missing")
+  if os_name() != "windows" {
+    let link = tmp + "/hello.link"
+    debug_assert(spawn_wait("/bin/ln", ["ln", "-s", f, link], timeout_ms=5000L) == Ok(0), "ln -s ran")
+    debug_assert(path_kind(link) == PathKind::Link, "path_kind does not follow a symlink")
+    debug_assert(is_dir(tmp), "is_dir still follows")
+  }
+
+  // SHA-256("hello there")
+  let sha = file_sha256(f).unwrap_or("")
+  debug_assert(sha.length() == 64, "file_sha256 returns 64-char hex")
+
+  // Lock acquire and release
+  let lp = tmp + "/updater.lock"
+  match lock_try(lp) {
+    LockResult::Acquired(h) => {
+      debug_assert(lock_release(h), "lock_release succeeds")
+      debug_assert(!lock_release(h), "a lock is released once")
+    }
+    _ => debug_assert(false, "lock_try should acquire fresh lock")
+  }
+  match lock_try(lp, mutex_prefix="example-updater") {
+    LockResult::Acquired(h) => debug_assert(lock_release(h), "lock_release of a lock with its own prefix")
+    _ => debug_assert(false, "lock_try should take a prefix of the caller's")
+  }
+  debug_assert(lock_try(lp, mutex_prefix="no spaces") is LockResult::Error(_), "a malformed mutex prefix is an error")
+
+  // Names of the caller's own, beside the defaults
+  if os_name() != "windows" {
+    debug_assert(setenv("EXAMPLE_TEST_IN_USE_PATH", f), "setenv busy path")
+    debug_assert(exe_in_use_status(f, env_prefix="EXAMPLE") == 1, "exe_in_use reads the caller's variable")
+    debug_assert(exe_in_use_status(f) == 0, "the default prefix does not")
+    debug_assert(setenv("EXAMPLE_TEST_IN_USE_PATH", ""), "clear busy path")
+  }
+  debug_assert(exe_in_use_status(f, env_prefix="A-B") == -1, "a malformed env prefix is an error")
+  debug_assert(mac_open_app(tmp + "/No.app", env_prefix="A-B").is_err(), "mac_open_app refuses a malformed env prefix")
+  // A NUL would end the prefix early in C: none is taken for the default ("") or for what comes before it ("FOO")
+  for bad in ["\0FOO", "FOO\0BAR", "FOO\0"] {
+    debug_assert(bad.length() > 3, "the NUL is in the string")
+    debug_assert(lock_try(lp, mutex_prefix=bad) is LockResult::Error(_), "lock_try refuses a NUL in the prefix")
+    debug_assert(exe_in_use_status(f, env_prefix=bad) == -1, "exe_in_use_status refuses a NUL in the prefix")
+    debug_assert(
+      mac_open_app(tmp + "/No.app", env_prefix=bad) is Err("invalid env prefix"),
+      "mac_open_app refuses a NUL in the prefix",
+    )
+  }
+  debug_assert(exe_in_use_status(f, env_prefix="") == 0, "an empty env prefix is the default")
+  match lock_try(lp, mutex_prefix="") {
+    LockResult::Acquired(h) => debug_assert(lock_release(h), "lock_release under the default prefix")
+    _ => debug_assert(false, "an empty mutex prefix is the default")
+  }
+  debug_assert(write_text_atomic(f, "hello again", retry_ms=100L), "write_text_atomic with retry_ms")
+  debug_assert(read_file_text(f).unwrap_or("") == "hello again", "rewritten")
+
+  // set_exec and is_exec
+  debug_assert(set_exec(f), "set_exec succeeds")
+  debug_assert(is_exec(f), "is_exec true after set_exec")
+
+  // setenv / getenv
+  debug_assert(setenv("UPDATER_SYS_TEST_KEY", "val-123"), "setenv succeeds")
+  debug_assert(getenv("UPDATER_SYS_TEST_KEY").unwrap_or("") == "val-123", "getenv reads value")
+  debug_assert(setenv("UPDATER_SYS_TEST_KEY", ""), "setenv clear succeeds")
+
+  // encode_nul_list / split_nul_bytes
+  let encoded = encode_nul_list(["a", "bc", "def"])
+  let decoded = split_nul_bytes(encoded)
+  debug_assert(decoded.length() == 3 && decoded[0] == "a" && decoded[1] == "bc" && decoded[2] == "def", "nul codec roundtrip")
+
+  debug_assert(rm_rf(tmp), "cleanup tmp dir")
+}
+
+test "an app the system did not let run is told from one that crashed as it started" {
+  // LaunchServices answers alike for both ("no error, no process"): the wait status says which.
+  let said = fn(end : Int64) -> String {
+    match mac_open_said(-5L, end, "no error, no process") {
+      MacOpen::Refused(why) => "refused: " + why
+      MacOpen::Ended(how) => "ended: " + how
+      _ => "runs"
+    }
+  }
+  debug_assert(said(-1L) == "refused: no error, no process", "refused: no error, no process")
+  debug_assert(said(9L) == "refused: no error, no process; killed as it started", "refused: no error, no process; killed as it started")
+  debug_assert(said(6L) == "ended: signal 6", "ended: signal 6")
+  debug_assert(said(0x86L) == "ended: signal 6", "ended: signal 6")
+  debug_assert(said(0x100L) == "ended: exit 1", "ended: exit 1")
+  debug_assert(said(0L) == "ended: exit 0", "ended: exit 0")
+  debug_assert(mac_open_said(42L, -1L, "") is MacOpen::Running(42L), "a process that runs is the app's")
+  debug_assert(mac_open_said(0L, -1L, "") is MacOpen::Pending, "no answer in time")
+}
+
+test "updater_sys symlink, signal, pipe, pid_exe_path, range read, streaming write, and list_entries" {
+  let base = if os_name() == "windows" { getenv("TEMP").unwrap_or(".") } else { "/tmp" }
+  let tmp = base + "/updater-sys-ext-test-" + pid().to_string() + "-" + random_hex(4)
+  let _ = rm_rf(tmp)
+  debug_assert(mkdir_p(tmp), "mkdir_p ext test dir")
+
+  // read_file_prefix / read_file_range
+  let sample = tmp + "/range.bin"
+  let opt_str = fn(v : Option[Bytes]) -> String {
+    match v {
+      Some(b) => b.to_string()
+      None => "<none>"
+    }
+  }
+  let opt_len = fn(v : Option[Bytes]) -> Int {
+    match v {
+      Some(b) => b.length()
+      None => -1
+    }
+  }
+  debug_assert(write_text_atomic(sample, "0123456789abcdef"), "write range.bin")
+  debug_assert(opt_str(read_file_prefix(sample, 5)) == "01234", "prefix 5")
+  debug_assert(opt_len(read_file_prefix(sample, 0)) == 0, "prefix 0")
+  debug_assert(opt_str(read_file_prefix(sample, 64)) == "0123456789abcdef", "prefix clamps at EOF")
+  debug_assert(read_file_prefix(sample, -1) is None, "prefix negative")
+  debug_assert(opt_str(read_file_range(sample, 0L, 4)) == "0123", "range 0..4")
+  debug_assert(opt_str(read_file_range(sample, 4L, 6)) == "456789", "range 4..10")
+  debug_assert(opt_str(read_file_range(sample, 12L, 10)) == "cdef", "range cross EOF")
+  debug_assert(opt_len(read_file_range(sample, 16L, 4)) == 0, "range at EOF empty")
+  debug_assert(opt_len(read_file_range(sample, 100L, 4)) == 0, "range past EOF empty")
+  debug_assert(read_file_range(tmp + "/missing.bin", 0L, 4) is None, "range missing None")
+  debug_assert(read_file_range(sample, -1L, 4) is None, "range negative offset None")
+  debug_assert(read_file_range(sample, 0L, -1) is None, "range negative len None")
+
+  // Streaming file writer
+  let stream = tmp + "/stream.bin"
+  debug_assert(file_write_open(tmp + "/no/such/dir") is None, "no writer where the file cannot be made")
+  let wh = open_writer(stream, true)
+  debug_assert(file_write_chunk(wh, "part1-".to_bytes()), "chunk 1")
+  debug_assert(file_write_chunk(wh, Bytes::new(0)), "empty chunk")
+  debug_assert(file_write_chunk(wh, "part2".to_bytes()), "chunk 2")
+  debug_assert(file_write_close(wh), "file_write_close succeeds")
+  debug_assert(!file_write_chunk(wh, "x".to_bytes()) && !file_write_close(wh), "a closed writer is refused")
+  debug_assert(read_file_text(stream).unwrap_or("") == "part1-part2", "streamed content matches")
+  if os_name() != "windows" {
+    debug_assert(is_exec(stream), "exec=true sets execute bit on POSIX")
+    // Reopening an existing non-executable file with exec=true must add execute bits
+    let ow = tmp + "/overwrite_exec.bin"
+    let oh1 = open_writer(ow, false)
+    debug_assert(file_write_chunk(oh1, "v1".to_bytes()) && file_write_close(oh1), "write non-exec file")
+    debug_assert(!is_exec(ow), "initial file is not executable")
+    let oh2 = open_writer(ow, true)
+    debug_assert(file_write_chunk(oh2, "v2".to_bytes()) && file_write_close(oh2), "overwrite with exec=true")
+    debug_assert(is_exec(ow), "overwriting existing non-exec file with exec=true sets execute bit")
+  }
+
+  // list_entries
+  let edir = tmp + "/entries"
+  debug_assert(mkdir_p(edir + "/beta"), "mkdir entries/beta")
+  debug_assert(write_text_atomic(edir + "/alpha.txt", "a"), "write alpha.txt")
+  debug_assert(write_text_atomic(edir + "/123", "b"), "write 123")
+  let entries = list_entries(edir)
+  let mut saw_alpha = false
+  let mut saw_num = false
+  let mut saw_beta = false
+  let mut saw_dot = false
+  for name in entries {
+    if name == "alpha.txt" { saw_alpha = true }
+    else if name == "123" { saw_num = true }
+    else if name == "beta" { saw_beta = true }
+    else if name == "." || name == ".." { saw_dot = true }
+  }
+  debug_assert(saw_alpha && saw_num && saw_beta && !saw_dot, "list_entries returns all non-dot entries")
+  debug_assert(list_entries(tmp + "/no-such-dir").length() == 0, "list_entries missing dir empty")
+
+  // pid_exe_path
+  debug_assert(pid_exe_path(pid()).unwrap_or("").length() > 0, "pid_exe_path(self) non-empty")
+  debug_assert(pid_exe_path(0L) is None, "pid_exe_path(0) None")
+  debug_assert(pid_exe_path(-1L) is None, "pid_exe_path(-1) None")
+
+  // Platform-specific symlink, SIGUSR2, and named pipe checks
+  if os_name() != "windows" {
+    let link = tmp + "/sample.link"
+    debug_assert(symlink(sample, link), "symlink succeeds on POSIX")
+    debug_assert(path_kind(link) == PathKind::Link, "path_kind detects symlink")
+    debug_assert(!symlink("", link), "symlink rejects empty target")
+
+    debug_assert(!signal_usr2(0L), "signal_usr2 refuses 0")
+    debug_assert(!signal_usr2(-1L), "signal_usr2 refuses -1")
+    debug_assert(!signal_usr2(4294967296L + pid()), "signal_usr2 refuses int32 overflow")
+    let ready = tmp + "/usr2.ready"
+    let spawned = spawn_detached(
+      "/bin/sh",
+      ["sh", "-c", "sleep 15 >/dev/null 2>&1 & p=$!; trap 'kill $p 2>/dev/null; exit 0' USR2; : > \"$1\"; wait $p", "sh", ready],
+      cwd=tmp,
+    )
+    match spawned {
+      Ok(cpid) => {
+        let mut ready_ok = false
+        for _ in 0..<100 {
+          if exists(ready) {
+            ready_ok = true
+            break
+          }
+          sleep_ms(10L)
+        }
+        let sent = ready_ok && signal_usr2(cpid)
+        let gone = sent && wait_pid_gone(cpid, 3000L)
+        if !gone { let _ = terminate_pid(cpid, 500L) }
+        debug_assert(ready_ok, "SIGUSR2 test child became ready")
+        debug_assert(sent, "signal_usr2(child) succeeded")
+        debug_assert(gone, "SIGUSR2 test child exited on signal")
+      }
+      Err(msg) => debug_assert(false, "failed to spawn SIGUSR2 test child: " + msg)
+    }
+
+    match win_named_pipe_write("\\\\.\\pipe\\test", "x".to_bytes(), timeout_ms=100L) {
+      Err(msg) => debug_assert(msg == "named pipes are only available on Windows", "POSIX pipe error message")
+      Ok(_) => debug_assert(false, "win_named_pipe_write must fail on POSIX")
+    }
+  } else {
+    debug_assert(!symlink(sample, tmp + "/win.link"), "symlink returns false on Windows")
+    debug_assert(!signal_usr2(pid()), "signal_usr2 returns false on Windows")
+    debug_assert(win_named_pipe_write("invalid-pipe", "x".to_bytes(), timeout_ms=100L).is_err(), "invalid pipe rejected")
+  }
+
+  debug_assert(rm_rf(tmp), "cleanup ext test dir")
+}
+
+test "a NUL is refused, never the end of a shorter path" {
+  let base = if os_name() == "windows" { getenv("TEMP").unwrap_or(".") } else { "/tmp" }
+  let tmp = base + "/updater-sys-nul-test-" + pid().to_string() + "-" + random_hex(4)
+  debug_assert(mkdir_p(tmp) && write_text_atomic(tmp + "/kept", "x"), "a file to keep")
+  let _ = rm_rf(tmp + "\0/other")
+  debug_assert(exists(tmp + "/kept"), "rm_rf took the part before the NUL")
+  debug_assert(!exists(tmp + "/kept\0.new") && read_file_text(tmp + "/kept\0.new") is None, "not another file's name")
+  debug_assert(!write_text_atomic(tmp + "/kept\0.new", "y"), "nor written to")
+  debug_assert(file_write_open(tmp + "/kept\0.new") is None, "nor opened")
+  debug_assert(!rename(tmp + "/kept\0.new", tmp + "/moved") && !mkdir_p(tmp + "/dir\0x"), "nor moved, nor made")
+  debug_assert(lock_try(tmp + "/lock\0x") is LockResult::Error(_), "nor locked")
+  debug_assert(spawn_wait("/bin/sh", ["sh", "-c", "exit 0\0; exit 1"]).is_err(), "an argument")
+  debug_assert(spawn_detached("/bin/sh\0x", ["sh"]).is_err(), "a program")
+  debug_assert(run_capture("/bin/sh", ["sh\0-c"], 1000L) is Err(CaptureError::NotStarted(_)), "an argument of a kept run")
+  debug_assert(read_file_text(tmp + "/kept").unwrap_or("") == "x", "the file is as it was")
+  debug_assert(rm_rf(tmp), "cleanup")
+}
+
+test "a version is named by a word of its own" {
+  for out in ["1.2.3", "tool 1.2.3\n", "tool v1.2.3 (stable)", "tool\n(1.2.3)\r\n", "a 1.2.30 b 1.2.3"] {
+    debug_assert(output_names_version(out, "1.2.3"), out)
+  }
+  for out in ["", "tool", "11.2.3", "1.2.30", "1.2.3-rc1", "1.2.3+4", "1.2.3.4", "vv1.2.3", "1.2"] {
+    debug_assert(!output_names_version(out, "1.2.3"), out)
+  }
+  debug_assert(!output_names_version("anything ", ""), "no version is no match")
+}
+
+test "probe_version runs the program and tells what is wrong with it" {
+  if os_name() == "windows" { return }
+  let tmp = "/tmp/updater-sys-probe-test-" + pid().to_string() + "-" + random_hex(4)
+  debug_assert(mkdir_p(tmp), "a directory")
+  let tool = fn(name : String, body : String) -> String {
+    let path = tmp + "/" + name
+    debug_assert(write_text_atomic(path, "#!/bin/sh\n" + body + "\n") && set_exec(path), "a tool")
+    path
+  }
+  let good = tool("good", "[ \"$1\" = --version ] && echo 'tool 1.2.3'")
+  debug_assert(probe_version(good, "1.2.3") is Ok(_), "the right one")
+  debug_assert(probe_version(good, "1.2.4") is Err("--version does not name 1.2.4"), "another version")
+  debug_assert(probe_version(good, "") is Err(_), "no version asked for")
+  let bad = tool("bad", "echo 'tool 1.2.3'; exit 7")
+  debug_assert(probe_version(bad, "1.2.3") is Err("--version ended with status 7"), "a failure that names it")
+  let hangs = tool("hangs", "echo 'tool 1.2.3'; sleep 60")
+  let began = mono_ms()
+  debug_assert(probe_version(hangs, "1.2.3", timeout_ms=300L) is Err("--version did not end within 300 ms"), "one that hangs")
+  debug_assert(mono_ms() - began < 20000L, "in time")
+  debug_assert(probe_version(tmp + "/none", "1.2.3") is Err(_), "one that is not there")
+  debug_assert(write_text_atomic(tmp + "/plain", "#!/bin/sh\necho 1.2.3\n"), "a file")
+  debug_assert(probe_version(tmp + "/plain", "1.2.3") is Err(_), "one that cannot be run")
+  debug_assert(rm_rf(tmp), "cleanup")
+}
+
+fn env_facts(os : String, exe_path : String) -> EnvFacts {
+  EnvFacts::{
+    os,
+    exe_path,
+    told: "",
+    container_file: false,
+    kubernetes_host: false,
+    flatpak_file: false,
+    store_receipt: false,
+    pid: 42L,
+    ppid: 1L,
+    parent_name: "",
+    systemd_exec_pid: "",
+    invocation_id: false,
+    xpc_service: "",
+  }
+}
+
+test "what an install is managed by" {
+  let linux = env_facts("linux", "/opt/tool/tool")
+  let mac = env_facts("darwin", "/Applications/Tool.app/Contents/MacOS/Tool")
+  let win = env_facts("windows", "C:\\Users\\lin\\AppData\\Local\\Tool\\current\\Tool.exe")
+  let expect_env = fn(f : EnvFacts, name : String) -> Unit {
+    let got = classify_env(f).name()
+    debug_assert(got == name, got + " is not " + name)
+  }
+  expect_env(linux, "self")
+  expect_env(mac, "self")
+  expect_env(win, "self")
+  expect_env(EnvFacts::{ ..linux, container_file: true }, "docker")
+  expect_env(EnvFacts::{ ..linux, container_file: true, kubernetes_host: true }, "kubernetes")
+  expect_env(EnvFacts::{ ..linux, flatpak_file: true }, "flatpak")
+  expect_env(EnvFacts::{ ..linux, exe_path: "/snap/tool/12/bin/tool" }, "snap")
+  expect_env(EnvFacts::{ ..linux, exe_path: "/home/linuxbrew/.linuxbrew/Cellar/tool/1.2.3/bin/tool" }, "homebrew")
+  expect_env(EnvFacts::{ ..mac, exe_path: "/opt/homebrew/Caskroom/tool/1.2.3/tool" }, "homebrew")
+  expect_env(EnvFacts::{ ..mac, store_receipt: true }, "mac-app-store")
+  expect_env(EnvFacts::{ ..win, exe_path: "C:\\Program Files\\WindowsApps\\Tool_1.0_x64\\Tool.exe" }, "microsoft-store")
+  expect_env(EnvFacts::{ ..win, exe_path: "C:/Program Files/windowsapps/Tool/Tool.exe" }, "microsoft-store")
+
+  // A service: only the process that the manager started, never one that has its variables from an ancestor
+  expect_env(EnvFacts::{ ..linux, systemd_exec_pid: "42", invocation_id: true }, "systemd")
+  expect_env(EnvFacts::{ ..linux, systemd_exec_pid: "41", invocation_id: true, parent_name: "systemd" }, "self")
+  expect_env(EnvFacts::{ ..linux, invocation_id: true, parent_name: "systemd" }, "systemd")
+  expect_env(EnvFacts::{ ..linux, invocation_id: true, parent_name: "bash" }, "self")
+  expect_env(EnvFacts::{ ..linux, parent_name: "systemd" }, "self")
+  expect_env(EnvFacts::{ ..mac, xpc_service: "com.example.tool" }, "launchd")
+  expect_env(EnvFacts::{ ..mac, xpc_service: "com.example.tool", ppid: 77L }, "self")
+  expect_env(EnvFacts::{ ..mac, xpc_service: "0" }, "self")
+  expect_env(EnvFacts::{ ..mac, xpc_service: "application.com.example.tool.1.2" }, "self")
+
+  // What was told outright comes first; a word that says nothing is as none
+  expect_env(EnvFacts::{ ..linux, container_file: true, told: "standalone" }, "self")
+  expect_env(EnvFacts::{ ..linux, told: "k8s" }, "kubernetes")
+  expect_env(EnvFacts::{ ..linux, container_file: true, told: "whatever" }, "docker")
+
+  for e in [ManagedEnv::Docker, ManagedEnv::Kubernetes, ManagedEnv::Homebrew, ManagedEnv::Store(StoreKind::Snap)] {
+    debug_assert(!e.allows_self_update(), e.name() + " updates it")
+  }
+  for e in [ManagedEnv::SelfManaged, ManagedEnv::Systemd, ManagedEnv::Launchd] {
+    debug_assert(e.allows_self_update(), e.name() + " leaves updates to it")
+  }
+  debug_assert(ManagedEnv::Systemd.is_supervised() && ManagedEnv::Launchd.is_supervised(), "started again by them")
+  debug_assert(!ManagedEnv::SelfManaged.is_supervised() && !ManagedEnv::Homebrew.is_supervised(), "by nobody")
+}
+
+test "the owner of an install" {
+  debug_assert(bundle_of("/Applications/Tool.app") == Some("/Applications/Tool.app"), "the bundle itself")
+  debug_assert(bundle_of("/A/T.app/Contents/Helpers/H.app/Contents/MacOS/H") == Some("/A/T.app"), "the outermost one")
+  debug_assert(bundle_of("/usr/bin/tool") is None && bundle_of("") is None && bundle_of("/x/tool.apps/y") is None, "none")
+  debug_assert(setenv("EXAMPLE_MANAGED_BY", "brew"), "setenv")
+  debug_assert(detect_managed_env(env_prefix="EXAMPLE") == ManagedEnv::Homebrew, "told by the caller's variable")
+  debug_assert(setenv("EXAMPLE_MANAGED_BY", ""), "setenv")
+  let _ = detect_managed_env()
+  if os_name() != "darwin" { return }
+  let tmp = "/tmp/updater-sys-owner-test-" + pid().to_string() + "-" + random_hex(4)
+  let app = tmp + "/Tool.app"
+  debug_assert(mkdir_p(app + "/Contents/_MASReceipt"), "a bundle")
+  debug_assert(install_owner(app) is None, "no receipt")
+  debug_assert(write_text_atomic(app + "/Contents/_MASReceipt/receipt", "x"), "a receipt")
+  debug_assert(install_owner(app) == Some(ManagedEnv::Store(StoreKind::MacAppStore)), "the store's")
+  debug_assert(install_owner(tmp + "/Cellar/tool/1/bin/tool") == Some(ManagedEnv::Homebrew), "Homebrew's")
+  debug_assert(rm_rf(tmp), "cleanup")
+}
+
+fn open_writer(path : String, exec : Bool) -> FileWriter {
+  match file_write_open(path, exec=exec) {
+    Some(w) => w
+    None => panic("no writer for " + path)
+  }
+}

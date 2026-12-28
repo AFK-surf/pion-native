@@ -1,0 +1,143 @@
+// The fixed Windows layout (`apply-win --root <root>`): the program is always `<root>/current/<App>.exe`, so shortcuts,
+// pinned icons, firewall rules and autostart entries hold from one build to the next.
+//
+//   <root>/current   the build that runs
+//   <root>/lkg       the build before it, kept
+//   <root>/staged    the next one, whole and checked, before the switch; the failed one for a moment after a rollback
+//
+// A switch is two renames of directories of one volume, `current` to `lkg` and `staged` to `current`; a rollback puts
+// `lkg` back. There is no link anywhere. What a directory holds is told by its build id, never by its name alone, so an
+// interrupted switch can be undone from wherever it stopped, any number of times.
+
+import "updater_pkg"
+import "updater_sys"
+
+let FIXED_CURRENT : String = "current"
+let FIXED_LKG : String = "lkg"
+let FIXED_STAGED : String = "staged"
+
+/// What is on its way out of a layout, and archives while they are unpacked: `<prefix><build>-<pid>`, let go by the next
+/// update once that process is gone.
+let STAGE_PREFIX : String = ".invar-stage-"
+
+/// `path` for comparisons: Windows takes both separators, and any case.
+fn comparable_path(path : String) -> String {
+  let sb = StringBuilder::new()
+  let raw = updater_pkg::ascii_lower(normalize_install_dir(path)).to_bytes()
+  for i in 0..<raw.length() {
+    sb.write_byte(if raw[i].to_int() == 92 { (47).to_byte() } else { raw[i] })
+  }
+  sb.to_string()
+}
+
+/// Whether `st` is an update of the fixed layout.
+fn is_fixed_layout(st : updater_pkg::UpdateMachine) -> Bool {
+  let target = comparable_path(st.target_path)
+  let suffix = "/" + FIXED_CURRENT
+  target.length() > suffix.length() && target.ends_with(suffix) &&
+  comparable_path(st.backup_path) == target.slice(0, target.length() - FIXED_CURRENT.length()) + FIXED_LKG
+}
+
+/// Windows renames no directory a program runs from, or stands in: so the helper has to be a copy outside of the three,
+/// and it steps out of whatever directory the app started it in.
+fn stand_clear(root : String) -> Result[Unit, String] {
+  let own = comparable_path(updater_sys::pid_exe_path(updater_sys::pid()).unwrap_or(""))
+  for name in [FIXED_CURRENT, FIXED_LKG, FIXED_STAGED] {
+    if own.starts_with(comparable_path(join_path(root, name)) + "/") {
+      return Err("the helper runs from inside " + name + "; run a copy of it from outside")
+    }
+  }
+  if updater_sys::os_name() == "windows" && !updater_sys::set_cwd(root) {
+    return Err("cannot enter " + root)
+  }
+  Ok(())
+}
+
+/// `dir` out of the way by one rename, then removed; what of it is still in use goes with the next update.
+fn drop_fixed_dir(root : String, dir : String) -> Bool {
+  if !updater_sys::exists(dir) { return true }
+  let aside = join_path(root, STAGE_PREFIX + "0-" + updater_sys::pid().to_string())
+  let _ = updater_sys::rm_rf(aside)
+  if !updater_sys::rename_retry(dir, aside, 5000L) { return false }
+  let _ = updater_sys::rm_rf(aside)
+  true
+}
+
+/// The switch of `st`, its journal on `swapping`. On an error `restore_fixed_layout` tells what is left to undo.
+fn swap_fixed_layout(st : updater_pkg::UpdateMachine) -> Result[Unit, String] {
+  let root = parent_dir(st.target_path)
+  if !drop_fixed_dir(root, st.backup_path) {
+    return Err("failed to let the old " + FIXED_LKG + " go")
+  }
+  if !updater_sys::rename_retry(st.target_path, st.backup_path, 5000L) {
+    return Err("failed to move " + FIXED_CURRENT + " to " + FIXED_LKG)
+  }
+  if !updater_sys::rename_retry(st.staged_path, st.target_path, 5000L) {
+    return Err("failed to move " + FIXED_STAGED + " to " + FIXED_CURRENT)
+  }
+  Ok(())
+}
+
+/// The good build back in `current`: whether it is there. `false` where the build on trial is all there is.
+fn restore_fixed_layout(state_dir : String, st : updater_pkg::UpdateMachine) -> Result[Bool, String] {
+  let target = st.target_path
+  let lkg = st.backup_path
+  let root = parent_dir(target)
+  let staged = join_path(root, FIXED_STAGED)
+  let has_target = updater_sys::is_dir(target)
+  // (every build is marked before it is switched to: one without a mark was there before)
+  if has_target && read_build_id_marker(target) != Some(st.trial_build) {
+    let _ = drop_fixed_dir(root, staged)
+    log_msg(state_dir, "restore-fixed: nothing to undo")
+    return Ok(true)
+  }
+  if !updater_sys::is_dir(lkg) || read_build_id_marker(lkg) == Some(st.trial_build) {
+    return if has_target { Ok(false) } else { Err("neither " + FIXED_CURRENT + " nor " + FIXED_LKG + " holds a build") }
+  }
+  match stand_clear(root) {
+    Ok(_) => ()
+    Err(e) => return Err(e)
+  }
+  if has_target {
+    if !drop_fixed_dir(root, staged) || !updater_sys::rename_retry(target, staged, 5000L) {
+      return Err("failed to move the failed build out of " + FIXED_CURRENT)
+    }
+  }
+  if !updater_sys::rename_retry(lkg, target, 5000L) {
+    if has_target {
+      let _ = updater_sys::rename_retry(staged, target, 5000L)
+    }
+    return Err("failed to move " + FIXED_LKG + " back to " + FIXED_CURRENT)
+  }
+  let _ = drop_fixed_dir(root, staged)
+  log_msg(state_dir, "restore-fixed: put " + FIXED_LKG + " back")
+  Ok(true)
+}
+
+/// The update `st` (its swap begun, or its rollback) undone in either Windows layout, and the journal settled: the build
+/// the app has now, and whether the journal says so.
+fn undo_win_update(state_dir : String, st : updater_pkg::UpdateMachine, why : String) -> Result[(Int64, Bool), String] {
+  let restored = if is_fixed_layout(st) {
+    restore_fixed_layout(state_dir, st)
+  } else {
+    match restore_win_dir_idempotent(state_dir, st, build_before(st)) {
+      Ok(_) => Ok(true)
+      Err(e) => Err(e)
+    }
+  }
+  match restored {
+    Ok(true) => {
+      let done = if st.phase == updater_pkg::UpdatePhase::Swapping {
+        updater_pkg::abort_swap_rollback(st, why, updater_sys::wall_unix())
+      } else {
+        rolled_back(st, why)
+      }
+      Ok((done.current_build, save_state(state_dir, done)))
+    }
+    Ok(false) => match settle_on_target(state_dir, st, why) {
+      Some(settled) => Ok(settled)
+      None => Err("no good copy is left")
+    }
+    Err(e) => Err(e)
+  }
+}

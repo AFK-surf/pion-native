@@ -1,0 +1,173 @@
+// `make_delta_bytes_with_world` deflates on worker threads: its patch must equal `make_delta_bytes`'s byte for byte at
+// every chunk size and level, on empty inputs and on the literal fallback; a failing worker ends with `Err`, never a
+// stall, however many chunks are still queued.
+
+import "flate"
+import "updater_pkg"
+import "updater_sys"
+
+fn par_fill(b : Bytes, seed : Int, modulo : Int) -> Unit {
+  let mut x = seed
+  for i in 0..<b.length() {
+    x = (x * 1103515245 + 12345) & 0x7FFFFFFF
+    b[i] = ((x >> 16) % modulo).to_byte()
+  }
+}
+
+// An old build and a new one that shifts it, inserts a run and edits a byte every 997.
+fn par_inputs() -> (Bytes, Bytes) {
+  let old = Bytes::new(70000)
+  par_fill(old, 12345, 23)
+  let made = Bytes::new(72000)
+  for i in 0..<made.length() {
+    let from = if i < 30000 { i } else if i < 32000 { -1 } else { i - 2000 }
+    made[i] = if from < 0 || from >= old.length() {
+      (i * 7 + 3).to_byte()
+    } else if i % 997 == 0 {
+      (old[from].to_int() + 1).to_byte()
+    } else {
+      old[from]
+    }
+  }
+  (old, made)
+}
+
+// `n` bytes of 16-byte blocks copied from pseudo-random places of 16 KiB of random bytes: one record per block, so the
+// record stream is over the applier's budget and the encoder falls back to one literal record.
+fn par_over_budget(n : Int) -> (Bytes, Bytes) {
+  let old = Bytes::new(16384)
+  par_fill(old, 4242, 256)
+  let made = Bytes::new(n)
+  let mut x = 77
+  let mut at = 0
+  while at < n {
+    x = (x * 1103515245 + 12345) & 0x7FFFFFFF
+    let from = (x >> 4) % (old.length() - 16)
+    for k in 0..<16 {
+      if at + k < n {
+        made[at + k] = old[from + k]
+      }
+    }
+    at = at + 16
+  }
+  (old, made)
+}
+
+// Both makers on the same input: the parallel delta file must be the serial one, byte for byte.
+fn par_same(
+  w : World,
+  root : String,
+  old : Bytes,
+  made : Bytes,
+  files : Array[String],
+  sizes : Array[Int64],
+  chunk : Int,
+  level : Int,
+  label : String,
+) -> Unit {
+  let serial = join_path(root, "serial.sfdelta")
+  let parallel = join_path(root, "parallel.sfdelta")
+  let a = make_delta_bytes(old, made, files, serial, file_sizes=sizes, chunk_size=chunk, level=level)
+  let b = make_delta_bytes_with_world(w, old, made, files, parallel, file_sizes=sizes, chunk_size=chunk, level=level)
+  match (a, b) {
+    (Ok(ma), Ok(mb)) => {
+      let da = updater_sys::read_file_bytes(serial).unwrap_or(Bytes::new(0))
+      let db = updater_sys::read_file_bytes(parallel).unwrap_or(Bytes::new(1))
+      debug_assert(da.length() > 0 && da == db, label + ": same patch")
+      debug_assert(ma.delta_sha256 == mb.delta_sha256 && ma.old_sha256 == mb.old_sha256, label + ": same digests")
+      debug_assert(ma.delta_size == mb.delta_size && ma.new_size == mb.new_size, label + ": same sizes")
+    }
+    (Err(e), _) => debug_assert(false, label + ": serial: " + e)
+    (_, Err(e)) => debug_assert(false, label + ": parallel: " + e)
+  }
+}
+
+test "parallel make-delta writes the serial patch byte for byte at every chunk size and level"(w : World) {
+  let root = make_temp_root("delta-par")
+  let (old, made) = par_inputs()
+  // Tiny chunks (1, 7) exercise the same shift+insert+edit structure on a 512/540-byte input (>500 / >75 chunks, well
+  // past jobs=4 and done=16) so CI does not repeat 70k single-byte serial deflate context allocations per level.
+  // Chunks >= 4 KiB keep the full 70/72 KiB input across every level.
+  let small_old = Bytes::new(512)
+  par_fill(small_old, 12345, 23)
+  let small_made = Bytes::new(540)
+  for i in 0..<small_made.length() {
+    let from = if i < 200 { i } else if i < 228 { -1 } else { i - 28 }
+    small_made[i] = if from < 0 || from >= small_old.length() {
+      (i * 7 + 3).to_byte()
+    } else if i % 97 == 0 {
+      (small_old[from].to_int() + 1).to_byte()
+    } else {
+      small_old[from]
+    }
+  }
+  let chunks = [1, 7, 4096, 65536, updater_pkg::DELTA_CHUNK]
+  for ci in 0..<chunks.length() {
+    let (co, cm) = if chunks[ci] < 4096 { (small_old, small_made) } else { (old, made) }
+    let levels = [0, 6, 9]
+    for li in 0..<levels.length() {
+      par_same(
+        w,
+        root,
+        co,
+        cm,
+        [],
+        [],
+        chunks[ci],
+        levels[li],
+        "chunk " + chunks[ci].to_string() + " level " + levels[li].to_string(),
+      )
+    }
+  }
+  par_same(w, root, old, made, ["a", "b"], [30000L, 40000L], 4096, 6, "files with sizes")
+  par_same(w, root, old, Bytes::new(0), ["a"], [], 4096, 6, "empty new")
+  par_same(w, root, Bytes::new(0), made, ["a"], [0L], 4096, 6, "empty old")
+  par_same(w, root, Bytes::new(0), Bytes::new(0), ["a"], [], 1, 6, "both empty")
+  updater_sys::rm_rf(root)
+}
+
+test "parallel make-delta keeps the literal fallback's patch"(w : World) {
+  let root = make_temp_root("delta-par-lit")
+  let (old, made) = par_over_budget(2621440)
+  par_same(w, root, old, made, ["a"], [], updater_pkg::DELTA_CHUNK, 6, "literal fallback")
+  par_same(w, root, old, made, ["a"], [], 65536, 1, "literal fallback, 64 KiB chunks")
+  updater_sys::rm_rf(root)
+}
+
+test "the deflate pipeline keeps stream order on any worker count and ends on a failing worker"(w : World) {
+  let raws : Array[Bytes] = []
+  for k in 0..<200 {
+    let b = Bytes::new(100 + k * 37)
+    par_fill(b, k + 1, if k % 2 == 0 { 7 } else { 256 })
+    raws.push(b)
+  }
+  let produce = fn(emit : (Bytes) -> Bool) -> Unit {
+    for k in 0..<raws.length() {
+      if !emit(raws[k].slice(0, raws[k].length())) {
+        return
+      }
+    }
+  }
+  let expected : Array[Bytes] = []
+  let ref_ctx = flate::DeflateContext::new()
+  for k in 0..<raws.length() {
+    expected.push(ref_ctx.deflate_compress(raws[k], 6).unwrap_or(Bytes::new(0)))
+  }
+  let workers = [-1, 0, 1, 2, 3, 8, 32]
+  for wi in 0..<workers.length() {
+    match compress_parallel(w, workers[wi], produce, 6) {
+      Ok(got) => {
+        debug_assert(got.length() == raws.length(), "every chunk back with " + workers[wi].to_string() + " workers")
+        for k in 0..<raws.length() {
+          let (n, packed) = got[k]
+          debug_assert(n == raws[k].length(), "raw length in order")
+          debug_assert(packed == expected[k], "chunk " + k.to_string() + " in order")
+        }
+      }
+      Err(e) => debug_assert(false, "pipeline: " + e.to_string())
+    }
+    // Level 10 fails every chunk: far more chunks than `jobs` and `done` hold are still to come.
+    debug_assert(compress_parallel(w, workers[wi], produce, 10).is_err(), "a failing worker ends the encode")
+  }
+  debug_assert(compress_parallel(w, 4, fn(emit : (Bytes) -> Bool) -> Unit { () }, 6).unwrap_or([(1, Bytes::new(0))]).length() == 0, "no chunks")
+}

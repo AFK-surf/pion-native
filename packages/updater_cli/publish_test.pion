@@ -1,0 +1,700 @@
+// Tests for `make-delta` and `sign-manifest`: deltas applied back with `updater_pkg::apply_delta_bytes`, refused trees
+// and paths, signed feeds read back by `verify-manifest`, and refused or tampered seeds and feeds. The fixture tree's
+// delta is pinned by SHA-256: `packages/host/tests/update_delta_test.c` builds the same tree and applies the committed
+// copy of that delta with `update_delta.h`, the desktop hosts' applier.
+
+import "base64"
+import "crypto"
+import "updater_pkg"
+import "updater_sys"
+
+// RFC 8032 section 7.1 TEST 1.
+let SEED_HEX : String = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+let PUB_HEX : String = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+
+// SHA-256 of `packages/host/tests/fixtures/update_delta_tree.sfdelta`: `make-delta` of the fixture tree below.
+let FIXTURE_DELTA_SHA256 : String = "23241b174049bfad5c0afffa2ed00de1197127d2c3c09998d9c9bf241918ee24"
+
+// The bytes `update_delta_test.c`'s `lcg_bytes` makes: x = x * 1103515245 + 12345 (mod 2^32), byte (x >> 16) & 0xFF.
+fn lcg_bytes(seed : Int64, n : Int) -> Bytes {
+  let out = Bytes::new(n)
+  let mut x = seed
+  for i in 0..<n {
+    x = (x * 1103515245L + 12345L) & 0xFFFFFFFFL
+    out[i] = ((x >> 16) & 0xFFL).to_int().to_byte()
+  }
+  out
+}
+
+fn cat(parts : Array[Bytes]) -> Bytes {
+  concat_bytes(parts)
+}
+
+fn alpha_text() -> Bytes {
+  let mut s = ""
+  for _ in 0..<40 {
+    s = s + "alpha\n"
+  }
+  s.to_bytes()
+}
+
+// The fixture: three files over two levels of directories, and the release made from them (an edit in place, an
+// insert and a cut).
+fn fixture_old_files() -> Array[(String, Bytes)] {
+  [("a.txt", alpha_text()), ("lib/b.bin", lcg_bytes(1L, 3000)), ("lib/sub/c.dat", lcg_bytes(2L, 1500))]
+}
+
+fn fixture_new() -> Bytes {
+  let b = lcg_bytes(1L, 3000)
+  for i in 1000..<1016 {
+    b[i] = ((b[i].to_int() & 0xFF) ^ 0x5A).to_byte()
+  }
+  let c = lcg_bytes(2L, 1500)
+  let c_cut = Bytes::new(1200)
+  for i in 0..<1200 {
+    c_cut[i] = c[i]
+  }
+  cat([alpha_text(), b, lcg_bytes(3L, 700), c_cut])
+}
+
+fn write_tree(root : String, files : Array[(String, Bytes)]) -> Unit {
+  for i in 0..<files.length() {
+    let (rel, data) = files[i]
+    let path = join_path(root, rel)
+    let _ = updater_sys::mkdir_p(parent_dir(path))
+    debug_assert(updater_sys::write_file_atomic(path, data), "wrote " + rel)
+  }
+}
+
+fn ln_s(target : String, link : String) -> Bool {
+  updater_sys::spawn_wait("/bin/ln", ["ln", "-s", target, link], timeout_ms=5000L) == Ok(0)
+}
+
+fn posix() -> Bool {
+  updater_sys::os_name() != "windows"
+}
+
+test "make-delta of a nested tree lists files in byte order and applies back"(w : World) {
+  let root = make_temp_root("delta-tree")
+  let old_dir = join_path(root, "old")
+  write_tree(old_dir, fixture_old_files())
+  let new_file = join_path(root, "new.bin")
+  let out = join_path(root, "tree.sfdelta")
+  debug_assert(updater_sys::write_file_atomic(new_file, fixture_new()), "wrote new")
+  debug_assert(cmd_make_delta(w, ["--old-dir", old_dir, "--new-file", new_file, "--out", out]) == 0, "make-delta exits 0")
+
+  let delta = updater_sys::read_file_bytes(out).unwrap_or(Bytes::new(0))
+  match updater_pkg::parse_delta_header(delta) {
+    Ok(h) => {
+      debug_assert(h.files == ["a.txt", "lib/b.bin", "lib/sub/c.dat"], "header names the tree in byte order")
+      debug_assert(h.inflate.length() == 0 && h.deflate.length() == 0, "a tree delta has no archive ranges")
+      debug_assert(h.made_size == fixture_new().length().to_int64(), "made_size is the new size")
+    }
+    Err(e) => debug_assert(false, "header parses: " + e.to_string())
+  }
+  let old_blob = cat([alpha_text(), lcg_bytes(1L, 3000), lcg_bytes(2L, 1500)])
+  match updater_pkg::apply_delta_bytes(old_blob, delta, expected_made_sha256=crypto::sha256_hex(fixture_new())) {
+    Ok(made) => debug_assert(made == fixture_new(), "applies back to the new file byte for byte")
+    Err(e) => debug_assert(false, "applies: " + e.to_string())
+  }
+  debug_assert(crypto::sha256_hex(delta) == FIXTURE_DELTA_SHA256, "delta is the committed C fixture: " + crypto::sha256_hex(delta))
+
+  // A listed subset, in the order given, is the blob's order.
+  let out2 = join_path(root, "subset.sfdelta")
+  debug_assert(
+    cmd_make_delta(w, ["--old-dir", old_dir, "--files", "lib/sub/c.dat, a.txt", "--new-file", new_file, "--out", out2]) == 0,
+    "make-delta --files exits 0",
+  )
+  let d2 = updater_sys::read_file_bytes(out2).unwrap_or(Bytes::new(0))
+  match updater_pkg::parse_delta_header(d2) {
+    Ok(h) => debug_assert(h.files == ["lib/sub/c.dat", "a.txt"], "listed order kept")
+    Err(e) => debug_assert(false, "subset header parses: " + e.to_string())
+  }
+  match updater_pkg::apply_delta_bytes(cat([lcg_bytes(2L, 1500), alpha_text()]), d2) {
+    Ok(made) => debug_assert(made == fixture_new(), "subset delta applies back")
+    Err(e) => debug_assert(false, "subset applies: " + e.to_string())
+  }
+
+  // --files-from: one path a line, blank lines and CR passed over.
+  let list = join_path(root, "list.txt")
+  let _ = updater_sys::write_text_atomic(list, "a.txt\r\n\nlib/b.bin\n")
+  let out3 = join_path(root, "from.sfdelta")
+  debug_assert(
+    cmd_make_delta(w, ["--old-dir", old_dir, "--files-from", list, "--new-file", new_file, "--out", out3, "--chunk-size", "4096", "--level", "9"]) ==
+    0,
+    "make-delta --files-from exits 0",
+  )
+  match updater_pkg::apply_delta_bytes(cat([alpha_text(), lcg_bytes(1L, 3000)]), updater_sys::read_file_bytes(out3).unwrap_or(Bytes::new(0))) {
+    Ok(made) => debug_assert(made == fixture_new(), "files-from delta applies back")
+    Err(e) => debug_assert(false, "files-from applies: " + e.to_string())
+  }
+  let _ = updater_sys::rm_rf(root)
+}
+
+// The applier's checks on a delta `make_delta_bytes` wrote: old size and digest (with no inflate ranges it covers the
+// raw input), made size, and every reconstructed byte.
+fn verify_made_delta(old : Bytes, new_data : Bytes, delta : Bytes) -> Result[String, String] {
+  match updater_pkg::apply_delta_bytes(old, delta, expected_made_size=new_data.length().to_int64()) {
+    Ok(made) => if made != new_data { return Err("the delta made reconstructs different bytes") }
+    Err(e) => return Err("the delta made does not apply back: " + e.to_string())
+  }
+  match updater_pkg::parse_delta_header(delta) {
+    Ok(h) => if h.inflate.length() == 0 { Ok(h.old_sha256) } else { Err("unexpected inflate ranges in generated delta") }
+    Err(e) => Err(e.to_string())
+  }
+}
+
+test "make-delta reports raw digests and rejects a changed base or a misplaced target byte" {
+  let root = make_temp_root("delta-digests")
+  let out = join_path(root, "checked.sfdelta")
+  let old = concat_bytes(["ab".to_bytes(), Bytes::new(0), "cde".to_bytes()])
+  debug_assert(old == "abcde".to_bytes(), "empty parts preserve offsets")
+  let target = "abcXY".to_bytes()
+  match make_delta_bytes(old, target, ["a", "b", "c"], out, file_sizes=[2L, 0L, 3L]) {
+    Ok(m) => {
+      let delta = updater_sys::read_file_bytes(out).unwrap_or(Bytes::new(0))
+      debug_assert(m.old_sha256 == crypto::sha256_hex(old), "raw old digest")
+      debug_assert(m.new_sha256 == crypto::sha256_hex(target), "artifact digest")
+      debug_assert(m.delta_sha256 == crypto::sha256_hex(delta), "written delta digest")
+      debug_assert(verify_made_delta(old, target, delta) == Ok(m.old_sha256), "delta applies back")
+      debug_assert(verify_made_delta("abcd!".to_bytes(), target, delta).is_err(), "changed old bytes")
+      debug_assert(verify_made_delta(old, "abcYX".to_bytes(), delta).is_err(), "same size, swapped bytes")
+      debug_assert(verify_made_delta(old, "abcX".to_bytes(), delta).is_err(), "wrong target size")
+      delta[delta.length() - 1] = (1).to_byte()
+      debug_assert(verify_made_delta(old, target, delta).is_err(), "damaged terminator")
+    }
+    Err(e) => debug_assert(false, "make-delta: " + e)
+  }
+  let _ = updater_sys::rm_rf(root)
+}
+
+test "make-delta single-file mode makes a delta of no files"(w : World) {
+  let root = make_temp_root("delta-one")
+  let old_file = join_path(root, "old.bin")
+  let new_file = join_path(root, "new.bin")
+  let out = join_path(root, "one.sfdelta")
+  let old = lcg_bytes(7L, 5000)
+  let _ = updater_sys::write_file_atomic(old_file, old)
+  let _ = updater_sys::write_file_atomic(new_file, fixture_new())
+  debug_assert(cmd_make_delta(w, ["--old-file", old_file, "--new-file", new_file, "--out", out]) == 0, "single-file exits 0")
+  let delta = updater_sys::read_file_bytes(out).unwrap_or(Bytes::new(0))
+  match updater_pkg::parse_delta_header(delta) {
+    Ok(h) => debug_assert(h.files.length() == 0, "no file table")
+    Err(e) => debug_assert(false, "parses: " + e.to_string())
+  }
+  match updater_pkg::apply_delta_bytes(old, delta) {
+    Ok(made) => debug_assert(made == fixture_new(), "applies back")
+    Err(e) => debug_assert(false, "applies: " + e.to_string())
+  }
+  let _ = updater_sys::rm_rf(root)
+}
+
+// The raw lengths of a delta's DEFLATE chunks, read past its header (68 bytes and a length-prefixed name per file).
+fn delta_chunk_raw_lens(delta : Bytes, files : Array[String]) -> Array[Int] {
+  let mut at = 68
+  for i in 0..<files.length() {
+    at = at + 2 + files[i].to_bytes().length()
+  }
+  let u32 = fn(p : Int) -> Int {
+    (delta[p].to_int() & 0xFF) | ((delta[p + 1].to_int() & 0xFF) << 8) | ((delta[p + 2].to_int() & 0xFF) << 16) |
+    ((delta[p + 3].to_int() & 0xFF) << 24)
+  }
+  let out : Array[Int] = []
+  while at + 8 <= delta.length() {
+    let raw = u32(at)
+    let packed = u32(at + 4)
+    if raw == 0 && packed == 0 {
+      break
+    }
+    out.push(raw)
+    at = at + 8 + packed
+  }
+  out
+}
+
+test "make-delta hands --old-dir file sizes to the encoder and cuts 1 MiB chunks by default"(w : World) {
+  let root = make_temp_root("delta-whole")
+  let old_dir = join_path(root, "old")
+  // A large file the release edits in one place, and small files it keeps byte for byte but lays out in the reverse
+  // order: no 256-byte block of the old blob is found again across their seams, so only the whole-file pass, which
+  // needs each file's size, finds them.
+  let big = lcg_bytes(11L, 1310720)
+  let files = ["big.bin"]
+  let tree : Array[(String, Bytes)] = [("big.bin", big)]
+  let parts : Array[Bytes] = [big]
+  let sizes = [big.length().to_int64()]
+  for k in 0..<24 {
+    let name = "s/" + (k + 10).to_string() + ".bin"
+    let b = lcg_bytes(100L + k.to_int64(), 300 + 7 * k)
+    files.push(name)
+    tree.push((name, b))
+    parts.push(b)
+    sizes.push(b.length().to_int64())
+  }
+  write_tree(old_dir, tree)
+  let big2 = lcg_bytes(11L, 1310720)
+  for i in 600000..<600064 {
+    big2[i] = ((big2[i].to_int() & 0xFF) ^ 0x3C).to_byte()
+  }
+  let new_parts : Array[Bytes] = [big2]
+  for k in 0..<24 {
+    new_parts.push(parts[24 - k])
+  }
+  let new_data = cat(new_parts)
+  let new_file = join_path(root, "new.bin")
+  debug_assert(updater_sys::write_file_atomic(new_file, new_data), "wrote new")
+  let old = cat(parts)
+  let encode = fn(file_sizes : Array[Int64], chunk : Int) -> Bytes {
+    match updater_pkg::encode_delta_bytes(old, new_data, files=files, file_sizes=file_sizes, chunk_size=chunk) {
+      Ok(d) => d
+      Err(e) => {
+        debug_assert(false, "encodes: " + e.to_string())
+        Bytes::new(0)
+      }
+    }
+  }
+
+  let out = join_path(root, "default.sfdelta")
+  debug_assert(cmd_make_delta(w, ["--old-dir", old_dir, "--new-file", new_file, "--out", out]) == 0, "make-delta exits 0")
+  let delta = updater_sys::read_file_bytes(out).unwrap_or(Bytes::new(0))
+  debug_assert(delta == encode(sizes, updater_pkg::DELTA_CHUNK), "the CLI passes each file's size and DELTA_CHUNK")
+  debug_assert(delta != encode([], updater_pkg::DELTA_CHUNK), "with the sizes the encoder matches whole files first")
+  let lens = delta_chunk_raw_lens(delta, files)
+  debug_assert(lens.length() >= 2 && lens[0] == updater_pkg::DELTA_CHUNK, "default chunks are 1 MiB: " + lens.length().to_string() + " chunks")
+  match updater_pkg::apply_delta_bytes(old, delta, expected_made_size=new_data.length().to_int64(), expected_made_sha256=crypto::sha256_hex(new_data)) {
+    Ok(made) => debug_assert(made == new_data, "applies back byte for byte")
+    Err(e) => debug_assert(false, "applies: " + e.to_string())
+  }
+
+  // An explicit --chunk-size still wins.
+  let out64 = join_path(root, "small.sfdelta")
+  debug_assert(
+    cmd_make_delta(w, ["--old-dir", old_dir, "--new-file", new_file, "--out", out64, "--chunk-size", "65536"]) == 0,
+    "make-delta --chunk-size 65536 exits 0",
+  )
+  let d64 = updater_sys::read_file_bytes(out64).unwrap_or(Bytes::new(0))
+  debug_assert(d64 == encode(sizes, updater_pkg::DEFAULT_DELTA_CHUNK), "explicit chunk size reaches the encoder")
+  let lens64 = delta_chunk_raw_lens(d64, files)
+  debug_assert(lens64.length() > lens.length() && lens64[0] == 65536, "64 KiB chunks: " + lens64.length().to_string() + " chunks")
+  match updater_pkg::apply_delta_bytes(old, d64, expected_made_sha256=crypto::sha256_hex(new_data)) {
+    Ok(made) => debug_assert(made == new_data, "64 KiB delta applies back")
+    Err(e) => debug_assert(false, "64 KiB applies: " + e.to_string())
+  }
+
+  // make_delta_bytes alone keeps the same defaults, and a single blob (as --old-file) passes no sizes.
+  let out_fn = join_path(root, "fn.sfdelta")
+  match make_delta_bytes(old, new_data, files, out_fn, file_sizes=sizes) {
+    Ok(m) => debug_assert(m.delta_size == delta.length().to_int64(), "make_delta_bytes defaults to DELTA_CHUNK")
+    Err(e) => debug_assert(false, "make_delta_bytes: " + e)
+  }
+  match make_delta_bytes(old, new_data, files, out_fn, file_sizes=[1L, 2L, 3L]) {
+    Ok(_) => debug_assert(false, "sizes that do not add up are refused")
+    Err(_) => ()
+  }
+  let _ = updater_sys::rm_rf(root)
+}
+
+test "make-delta refuses traversal, absolute, backslash, links, empty trees and bad flags"(w : World) {
+  let root = make_temp_root("delta-bad")
+  let old_dir = join_path(root, "old")
+  write_tree(old_dir, fixture_old_files())
+  let outside = join_path(root, "secret.txt")
+  let _ = updater_sys::write_text_atomic(outside, "outside the tree")
+  let new_file = join_path(root, "new.bin")
+  let _ = updater_sys::write_file_atomic(new_file, fixture_new())
+  let out = join_path(root, "bad.sfdelta")
+  let listed = fn(files : String) -> Int {
+    cmd_make_delta(w, ["--old-dir", old_dir, "--files", files, "--new-file", new_file, "--out", out])
+  }
+  debug_assert(listed("../secret.txt") == 1, "parent traversal refused")
+  debug_assert(listed("lib/../../secret.txt") == 1, "inner traversal refused")
+  debug_assert(listed(outside) == 1, "absolute path refused")
+  debug_assert(listed("lib\\b.bin") == 1, "backslash refused")
+  debug_assert(listed("C:/x") == 1, "drive letter refused")
+  debug_assert(listed("./a.txt") == 1, "dot segment refused")
+  debug_assert(listed("lib//b.bin") == 1, "empty segment refused")
+  debug_assert(listed("lib") == 1, "a directory is not a file")
+  debug_assert(listed("missing.txt") == 1, "missing file refused")
+  debug_assert(listed("a.txt,a.txt") == 1, "a file listed twice refused")
+  match delta_tree_files(old_dir, ["a\u{0}b"]) {
+    Ok(_) => debug_assert(false, "NUL refused")
+    Err(_) => ()
+  }
+  debug_assert(!updater_sys::exists(out), "nothing written by a refused delta")
+
+  if posix() {
+    // A symlink is passed over by the walk and refused when listed, as file or as directory on the way.
+    debug_assert(ln_s(outside, join_path(old_dir, "leak.txt")), "ln file")
+    debug_assert(ln_s(root, join_path(old_dir, "up")), "ln dir")
+    debug_assert(listed("leak.txt") == 1, "listed symlink file refused")
+    debug_assert(listed("up/secret.txt") == 1, "path through a symlinked directory refused")
+    match delta_tree_files(old_dir, []) {
+      Ok((files, skipped)) => {
+        debug_assert(files == ["a.txt", "lib/b.bin", "lib/sub/c.dat"], "walk keeps regular files only")
+        debug_assert(skipped == ["leak.txt", "up"], "walk reports the links it passed over")
+      }
+      Err(e) => debug_assert(false, "walk: " + e)
+    }
+    // A tree of nothing but links is empty.
+    let links_only = join_path(root, "links")
+    let _ = updater_sys::mkdir_p(links_only)
+    debug_assert(ln_s(outside, join_path(links_only, "x")), "ln x")
+    debug_assert(cmd_make_delta(w, ["--old-dir", links_only, "--new-file", new_file, "--out", out]) == 1, "links-only tree refused")
+    // A name no applier may read fails the walk rather than being dropped.
+    let odd = join_path(root, "odd")
+    let _ = updater_sys::mkdir_p(odd)
+    let _ = updater_sys::write_text_atomic(join_path(odd, "x\\y"), "z")
+    debug_assert(cmd_make_delta(w, ["--old-dir", odd, "--new-file", new_file, "--out", out]) == 1, "backslash name refused")
+  }
+
+  let empty = join_path(root, "empty")
+  let _ = updater_sys::mkdir_p(join_path(empty, "sub"))
+  debug_assert(cmd_make_delta(w, ["--old-dir", empty, "--new-file", new_file, "--out", out]) == 1, "empty tree refused")
+  debug_assert(cmd_make_delta(w, ["--old-dir", outside, "--new-file", new_file, "--out", out]) == 1, "old-dir must be a dir")
+
+  debug_assert(cmd_make_delta(w, ["--old-dir", old_dir, "--new-file", new_file]) == 2, "missing --out")
+  debug_assert(cmd_make_delta(w, ["--new-file", new_file, "--out", out]) == 2, "missing old")
+  debug_assert(
+    cmd_make_delta(w, ["--old-dir", old_dir, "--old-file", outside, "--new-file", new_file, "--out", out]) == 2,
+    "both old modes refused",
+  )
+  debug_assert(cmd_make_delta(w, ["--old-file", outside, "--files", "a.txt", "--new-file", new_file, "--out", out]) == 2, "--files needs --old-dir")
+  debug_assert(cmd_make_delta(w, ["--old-dir", old_dir, "--new-file", new_file, "--out", out, "--level", "10"]) == 2, "level 10")
+  debug_assert(cmd_make_delta(w, ["--old-dir", old_dir, "--new-file", new_file, "--out", out, "--chunk-size", "0"]) == 2, "chunk 0")
+  debug_assert(
+    cmd_make_delta(w, ["--old-dir", old_dir, "--new-file", new_file, "--out", out, "--chunk-size", "1048577"]) == 2,
+    "chunk over 1 MiB",
+  )
+  debug_assert(!updater_sys::exists(out), "nothing written")
+  let _ = updater_sys::rm_rf(root)
+}
+
+fn release_payload(build : Int) -> String {
+  "{\"kind\":\"invar-desktop-mac\",\"version\":\"1.2." +
+  build.to_string() +
+  "\",\"build\":" +
+  build.to_string() +
+  ",\"file\":\"App-1.2." +
+  build.to_string() +
+  ".zip\",\"sha256\":\"" +
+  rep("AB", 32) +
+  "\",\"size\":4096,\"published_at\":1700000000,\"expires\":2000000000,\"min_os\":\"13.0\"}"
+}
+
+fn verify(feed_path : String, keys : String, more : Array[String] = []) -> Int {
+  let args = [
+    "--manifest", feed_path,
+    "--kind", "invar-desktop-mac",
+    "--keys", keys,
+    "--current-build", "41",
+    "--os-ver", "14.5",
+    "--now", "1750000000",
+  ]
+  for a in more { args.push(a) }
+  cmd_verify_manifest(args)
+}
+
+test "a manifest is taken with an expiry that has passed, and with none" {
+  let root = make_temp_root("expiry")
+  let pub_b64 = base64::encode(from_hex(PUB_HEX))
+  let seed = join_path(root, "seed.raw")
+  let _ = updater_sys::write_file_atomic(seed, from_hex(SEED_HEX))
+  let payload = join_path(root, "release.json")
+  let feed = join_path(root, "feed.json")
+  for expires in ["", ",\"expires\":1700000001"] {
+    let text = release_payload(42).replace(",\"expires\":2000000000", expires)
+    debug_assert(updater_sys::write_text_atomic(payload, text), "write the payload")
+    debug_assert(cmd_sign_manifest(["--in", payload, "--seed-file", seed, "--out", feed]) == 0, "signed")
+    debug_assert(verify(feed, pub_b64) == 0 && verify(feed, pub_b64, more=["--no-require-expiry"]) == 0, "taken" + expires)
+  }
+  let _ = updater_sys::rm_rf(root)
+}
+
+fn rep(s : String, n : Int) -> String {
+  let mut out = ""
+  for _ in 0..<n {
+    out = out + s
+  }
+  out
+}
+
+fn find(hay : String, needle : String) -> Option[Int] {
+  for i in 0..<(hay.length() - needle.length() + 1) {
+    if hay.slice(i, i + needle.length()) == needle {
+      return Some(i)
+    }
+  }
+  None
+}
+
+fn flip_char(s : String, at : Int) -> String {
+  let c = s.code_unit_at(at) & 0xFF
+  let to = if c == 65 { "B" } else { "A" }
+  s.slice(0, at) + to + s.slice(at + 1, s.length())
+}
+
+test "sign-manifest seeds: raw, hex and base64 from file or variable all sign alike and verify" {
+  let root = make_temp_root("sign")
+  let seed = from_hex(SEED_HEX)
+  let pub_b64 = base64::encode(from_hex(PUB_HEX))
+  match seed_public_key(seed) {
+    Ok((kid, pk)) => {
+      debug_assert(pk == pub_b64, "public key is RFC 8032's")
+      debug_assert(kid == updater_pkg::key_id_from_base64(pub_b64).unwrap_or("?"), "key id matches updater_pkg")
+    }
+    Err(e) => debug_assert(false, "public key: " + e)
+  }
+  let payload_path = join_path(root, "release.json")
+  let _ = updater_sys::write_text_atomic(payload_path, release_payload(42))
+
+  let raw_seed = join_path(root, "seed.raw")
+  let hex_seed = join_path(root, "seed.hex")
+  let b64_seed = join_path(root, "seed.b64")
+  let _ = updater_sys::write_file_atomic(raw_seed, seed)
+  let _ = updater_sys::write_text_atomic(hex_seed, "  " + updater_pkg::ascii_lower(SEED_HEX).replace("d", "D").replace("f", "F") + "\n")
+  let _ = updater_sys::write_text_atomic(b64_seed, base64::encode(seed) + "\n")
+  let feeds : Array[String] = []
+  for src in [["--seed-file", raw_seed], ["--seed-file", hex_seed], ["--seed-file", b64_seed]] {
+    let out = join_path(root, "feed-" + feeds.length().to_string() + ".json")
+    debug_assert(cmd_sign_manifest(["--in", payload_path, src[0], src[1], "--out", out]) == 0, "signs with " + src[1])
+    feeds.push(updater_sys::read_file_text(out).unwrap_or(""))
+    debug_assert(verify(out, pub_b64) == 0, "verify-manifest accepts " + src[1])
+  }
+  let _ = updater_sys::setenv("INVAR_TEST_RELEASE_SEED", base64::encode(seed).slice(0, 43))
+  let env_out = join_path(root, "feed-env.json")
+  debug_assert(
+    cmd_sign_manifest(["--in", payload_path, "--seed-env", "INVAR_TEST_RELEASE_SEED", "--out", env_out]) == 0,
+    "signs with unpadded base64 from a variable",
+  )
+  let _ = updater_sys::setenv("INVAR_TEST_RELEASE_SEED", "")
+  feeds.push(updater_sys::read_file_text(env_out).unwrap_or(""))
+  for i in 1..<feeds.length() {
+    debug_assert(feeds[i] == feeds[0], "every seed form signs the same bytes")
+  }
+  debug_assert(feeds[0].length() > 0, "feed written")
+  debug_assert(!feeds[0].contains(SEED_HEX) && !feeds[0].contains(base64::encode(seed).slice(0, 40)), "no seed in feed")
+  debug_assert(feeds[0].contains("\"version\":\"1.2.42\"") && feeds[0].contains("\"size\":4096"), "outer fields mirrored")
+
+  // The platform verifier reads the same envelope.
+  match updater_pkg::KeyRing::from_csv(pub_b64) {
+    Ok(ring) => match updater_pkg::verify_desktop_manifest(feeds[0], ring) {
+      Ok((m, file)) => debug_assert(m.build == 42L && file == "App-1.2.42.zip" && m.sha256 == rep("ab", 32), "signed fields")
+      Err(e) => debug_assert(false, "desktop manifest: " + e.to_string())
+    }
+    Err(_) => debug_assert(false, "ring")
+  }
+
+  // Another key does not verify it.
+  let other = base64::encode(from_hex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"))
+  debug_assert(verify(join_path(root, "feed-0.json"), other) != 0, "untrusted key refused")
+  let _ = updater_sys::rm_rf(root)
+}
+
+test "sign-manifest feeds fail verification after any one-byte change" {
+  let root = make_temp_root("sign-tamper")
+  let pub_b64 = base64::encode(from_hex(PUB_HEX))
+  let feed = match sign_release_payload(from_hex(SEED_HEX), release_payload(42)) {
+    Ok((f, _)) => f
+    Err(e) => {
+      debug_assert(false, "signs: " + e)
+      ""
+    }
+  }
+  let path = join_path(root, "feed.json")
+  let _ = updater_sys::write_text_atomic(path, feed)
+  debug_assert(verify(path, pub_b64) == 0, "untouched feed verifies")
+  for field in ["\"release\":\"", "\"signature\":\""] {
+    let at = match find(feed, field) {
+      Some(i) => i + field.length() + 5
+      None => 0
+    }
+    debug_assert(at > 0, "found " + field)
+    let _ = updater_sys::write_text_atomic(path, flip_char(feed, at))
+    debug_assert(verify(path, pub_b64) == 1, "one changed byte in " + field + " refused")
+  }
+  // The outer fields are checked against the signed ones.
+  let _ = updater_sys::write_text_atomic(path, feed.replace("\"size\":4096", "\"size\":4097"))
+  debug_assert(verify(path, pub_b64) == 1, "outer size changed refused")
+  let _ = updater_sys::rm_rf(root)
+}
+
+test "sign-manifest refuses bad seeds without quoting them, and bad payloads" {
+  let root = make_temp_root("sign-bad")
+  let payload_path = join_path(root, "release.json")
+  let _ = updater_sys::write_text_atomic(payload_path, release_payload(42))
+  let bad : Array[String] = [
+    SEED_HEX.slice(0, 63),
+    SEED_HEX + "00",
+    "zz" + SEED_HEX.slice(2, 64),
+    base64::encode(from_hex(SEED_HEX + "01")),
+    base64::encode(from_hex(SEED_HEX)).slice(0, 42) + "B=",
+    "-" + base64::encode(from_hex(SEED_HEX)).slice(1, 44),
+    "",
+  ]
+  for i in 0..<bad.length() {
+    match decode_seed(bad[i].to_bytes()) {
+      Ok(_) => debug_assert(false, "bad seed " + i.to_string() + " refused")
+      Err(e) => debug_assert(bad[i].length() < 8 || !e.contains(bad[i].slice(0, 8)), "error does not quote the seed")
+    }
+    let p = join_path(root, "bad-" + i.to_string())
+    let _ = updater_sys::write_text_atomic(p, bad[i])
+    debug_assert(cmd_sign_manifest(["--in", payload_path, "--seed-file", p, "--out", join_path(root, "o.json")]) == 2, "bad seed file exits 2")
+  }
+  debug_assert(decode_seed(Bytes::new(31)).is_err() && decode_seed(Bytes::new(33)).is_err(), "raw seed must be 32 bytes")
+  let seed_file = join_path(root, "seed.hex")
+  let _ = updater_sys::write_text_atomic(seed_file, SEED_HEX)
+  debug_assert(cmd_sign_manifest(["--in", payload_path, "--out", join_path(root, "o.json")]) == 2, "no seed")
+  debug_assert(
+    cmd_sign_manifest(["--in", payload_path, "--seed-file", seed_file, "--seed-env", "X", "--out", join_path(root, "o.json")]) == 2,
+    "two seeds",
+  )
+  debug_assert(cmd_sign_manifest(["--in", payload_path, "--seed-env", "INVAR_TEST_UNSET_SEED_VAR"]) == 2, "unset variable")
+  debug_assert(cmd_sign_manifest(["--seed-file", seed_file]) == 2, "no --in")
+  debug_assert(cmd_sign_manifest(["--seed-file", seed_file, "--print-pubkey"]) == 0, "print-pubkey needs no --in")
+  debug_assert(cmd_sign_manifest(["--seed-file", seed_file, "--print-pubkey", "--in", payload_path]) == 2, "print-pubkey with --in")
+  debug_assert(
+    cmd_sign_manifest(["--seed-file", seed_file, "--print-pubkey", "--out", join_path(root, "o.json")]) == 2,
+    "print-pubkey with --out",
+  )
+  debug_assert(!updater_sys::exists(join_path(root, "o.json")), "nothing written")
+
+  let seed = from_hex(SEED_HEX)
+  for p in [
+    "[1,2]",
+    "{\"kind\":\"k\"}",
+    "{\"version\":\"1.0.0\"}",
+    "{\"kind\":\" \",\"version\":\"1.0.0\"}",
+    "{\"kind\":\"k\",\"version\":\"1.0.0\",\"kind\":\"j\"}",
+    "{\"kind\":\"k\",\"version\":\"1.0.0\",\"signed\":{}}",
+    "{\"kind\":\"k\",",
+  ] {
+    debug_assert(sign_release_payload(seed, p).is_err(), "payload refused: " + p)
+  }
+  let _ = updater_sys::rm_rf(root)
+}
+
+test "make-delta checks a listed path's segments as they are, spaces kept"(w : World) {
+  if posix() {
+    let root = make_temp_root("delta-space")
+    let old_dir = join_path(root, "old")
+    let outside = join_path(root, "outside")
+    let _ = updater_sys::mkdir_p(join_path(old_dir, "dir"))
+    let _ = updater_sys::write_text_atomic(join_path(outside, "secret.txt"), "outside the tree")
+    let _ = updater_sys::write_text_atomic(join_path(old_dir, "dir/secret.txt"), "inside")
+    let _ = updater_sys::write_file_atomic(join_path(old_dir, "real /a.txt"), alpha_text())
+    // "dir " links out of the tree; the plain "dir" beside it is a real directory.
+    debug_assert(ln_s(outside, join_path(old_dir, "dir ")), "ln dir-space")
+    let new_file = join_path(root, "new.bin")
+    let _ = updater_sys::write_file_atomic(new_file, fixture_new())
+    let out = join_path(root, "d.sfdelta")
+    let listed = fn(files : String) -> Int {
+      cmd_make_delta(w, ["--old-dir", old_dir, "--files", files, "--new-file", new_file, "--out", out])
+    }
+    debug_assert(listed("dir /secret.txt") == 1, "path through a symlinked \"dir \" refused")
+    debug_assert(!updater_sys::exists(out), "nothing written")
+    debug_assert(listed("real /a.txt") == 0, "a real directory named with a trailing space is read")
+    match updater_pkg::apply_delta_bytes(alpha_text(), updater_sys::read_file_bytes(out).unwrap_or(Bytes::new(0))) {
+      Ok(made) => debug_assert(made == fixture_new(), "applies back")
+      Err(e) => debug_assert(false, "applies: " + e.to_string())
+    }
+    match delta_tree_files(old_dir, []) {
+      Ok((files, skipped)) => {
+        debug_assert(files == ["dir/secret.txt", "real /a.txt"], "walk keeps the tree's own files")
+        debug_assert(skipped == ["dir "], "walk passes over the link")
+      }
+      Err(e) => debug_assert(false, "walk: " + e)
+    }
+    let _ = updater_sys::rm_rf(root)
+  }
+}
+
+test "sign-manifest feeds verify under their channel, and platform payloads with a null build" {
+  let root = make_temp_root("sign-chan")
+  let seed = from_hex(SEED_HEX)
+  let pub_b64 = base64::encode(from_hex(PUB_HEX))
+  let path = join_path(root, "feed.json")
+  let chan_payload = release_payload(42).replace("\"kind\":\"invar-desktop-mac\",", "\"kind\":\"invar-desktop-mac\",\"channel\":\"stable\",")
+  match sign_release_payload(seed, chan_payload) {
+    Ok((f, _)) => {
+      debug_assert(f.contains("\"channel\":\"stable\""), "channel mirrored")
+      let _ = updater_sys::write_text_atomic(path, f)
+    }
+    Err(e) => debug_assert(false, "signs: " + e)
+  }
+  let with_channel = fn(extra : Array[String]) -> Int {
+    let args = ["--manifest", path, "--kind", "invar-desktop-mac", "--keys", pub_b64, "--current-build", "41", "--os-ver", "14.5", "--now", "1750000000"]
+    for i in 0..<extra.length() {
+      args.push(extra[i])
+    }
+    cmd_verify_manifest(args)
+  }
+  debug_assert(with_channel(["--channel", "stable"]) == 0, "verifies on its channel")
+  debug_assert(with_channel([]) == 1, "no --channel refused")
+  debug_assert(with_channel(["--channel", "beta"]) == 1, "another channel refused")
+
+  // A platform payload: `build` null is no build, and is not mirrored where the outer feed must hold an integer.
+  let plat = "{\"kind\":\"invar-service\",\"version\":\"1.2.0\",\"build\":null,\"expires\":2000000000,\"builds\":{\"darwin-arm64\":{\"sha256\":\"" +
+  rep("cd", 32) +
+  "\",\"size\":100}}}"
+  match sign_release_payload(seed, plat) {
+    Ok((f, _)) => {
+      debug_assert(!f.contains("\"build\":null,\"signed\"") && !f.slice(0, 40).contains("build"), "null build not mirrored")
+      let _ = updater_sys::write_text_atomic(path, f)
+    }
+    Err(e) => debug_assert(false, "signs platform: " + e)
+  }
+  debug_assert(
+    cmd_verify_manifest([
+      "--manifest", path,
+      "--kind", "invar-service",
+      "--platform", "darwin-arm64",
+      "--keys", pub_b64,
+      "--current-version", "1.1.0",
+      "--now", "1750000000",
+    ]) ==
+    0,
+    "platform feed verifies",
+  )
+  let _ = updater_sys::rm_rf(root)
+}
+
+test "sign-manifest refuses integers it cannot sign exactly, and leaves numeric strings alone" {
+  let seed = from_hex(SEED_HEX)
+  let with_field = fn(v : String) -> String { "{\"kind\":\"k\",\"version\":\"1.0.0\",\"serial\":" + v + "}" }
+  // Outside Int64: `std/json` would read these as rounded binary64 numbers.
+  for v in ["18446744073709551615", "9223372036854775808", "-9223372036854775809", "[1,{\"a\":100000000000000000000}]"] {
+    match sign_release_payload(seed, with_field(v)) {
+      Ok(_) => debug_assert(false, "signed out-of-range integer: " + v)
+      Err(e) => debug_assert(e.contains("outside Int64 range"), "range error for " + v + ": " + e)
+    }
+  }
+  // Inside Int64 but past 2^53: the canonical form writes the nearest binary64, which reads back as another number.
+  for v in ["9007199254740993", "9223372036854775807", "-9223372036854775808"] {
+    match sign_release_payload(seed, with_field(v)) {
+      Ok(_) => debug_assert(false, "signed an integer it rounds: " + v)
+      Err(e) => debug_assert(e.contains("does not read back"), "read-back error for " + v + ": " + e)
+    }
+  }
+  // Exact integers, decimals and the same digits inside strings (escaped quotes included) sign.
+  for v in [
+    "9007199254740991",
+    "-9007199254740991",
+    "0",
+    "1.5",
+    "\"18446744073709551615\"",
+    "\"a\\\" 18446744073709551615 \\\\\"",
+    "{\"18446744073709551615\":1}",
+  ] {
+    match sign_release_payload(seed, with_field(v)) {
+      Ok(_) => ()
+      Err(e) => debug_assert(false, "refused " + v + ": " + e)
+    }
+  }
+}
+
+fn from_hex(s : String) -> Bytes {
+  match base64::hex_decode(s) {
+    Ok(b) => b
+    Err(_) => panic("bad hex in a test")
+  }
+}

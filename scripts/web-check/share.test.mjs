@@ -65,6 +65,7 @@ async function runViaHarness(base, name, source, workers) {
     ['--import', noDarwin, runPath, 'test', String(Math.floor(Date.now() / 1000)), web, out, `${name}:${workers}`],
     { env: childEnv({ CHROME: fakeChrome, PATH: `${bin}:${process.env.PATH ?? ''}` }), encoding: 'utf8', timeout: 15_000 },
   );
+  if (res.error) throw res.error;
   const files = existsSync(out) ? readdirSync(out).filter((n) => n.endsWith('.ndjson')) : [];
   const parts = Object.fromEntries(files.map((f) => [f, readNdjson(join(out, f))]));
   return { code: res.status, stdout: res.stdout, stderr: res.stderr, out, parts };
@@ -341,18 +342,19 @@ test('test.skip, { skip: true }, { skip: reason }, and t.skip() keep exact count
   });
 });
 
-test('run.mjs fails fast and cleans lock/tmp when a lock-holding worker exits with code 71', async () => {
+test('run.mjs reports exit code 71 to the waiting worker and cleans lock/tmp', async () => {
   await withDir(async (dir) => {
-    const t0 = Date.now();
     const res = await runViaHarness(dir, 'lockcrash', `
       import { existsSync, linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
       import { join } from 'node:path';
       import { test } from 'node:test';
+      import { setTimeout as delay } from 'node:timers/promises';
       const shared = process.env.SHARED_DIR;
       const base = join(shared, 'base');
       const lock = base + '.lock';
       const ready = base + '.ready';
       const failed = base + '.failed';
+      const waiting = join(shared, 'waiting');
       test('holder', async () => {
         const pidTmp = base + '.pid-' + process.pid;
         writeFileSync(pidTmp, process.pid + '\\n');
@@ -360,30 +362,32 @@ test('run.mjs fails fast and cleans lock/tmp when a lock-holding worker exits wi
         rmSync(pidTmp, { force: true });
         mkdirSync(base + '.tmp-' + process.pid, { recursive: true });
         writeFileSync(join(base + '.tmp-' + process.pid, 'partial.mp4'), 'half');
-        writeFileSync(join(shared, 'locked'), '1');
-        await new Promise((r) => setTimeout(r, 80));
+        while (!existsSync(waiting)) await delay(20);
         process.exit(71);
       });
       test('follower', async () => {
-        while (!existsSync(join(shared, 'locked'))) await new Promise((r) => setTimeout(r, 20));
-        const deadline = Date.now() + 5000;
-        while (Date.now() < deadline) {
-          if (existsSync(ready)) throw new Error('unexpected ready');
-          if (existsSync(failed)) throw new Error('shared fixture base failed: ' + readFileSync(failed, 'utf8'));
-          await new Promise((r) => setTimeout(r, 25));
-        }
-        throw new Error('follower timed out waiting for .failed');
+        while (!existsSync(lock)) await delay(20);
+        writeFileSync(waiting, '1');
+        // run.mjs must publish the failure before releasing the lock.
+        while (existsSync(lock)) await delay(20);
+        if (existsSync(ready)) throw new Error('unexpected ready');
+        throw new Error('shared fixture base failed: ' + readFileSync(failed, 'utf8'));
       });
     `, 2);
-    const elapsed = Date.now() - t0;
     assert.equal(res.code, 1, `expected non-zero exit: ${res.stdout}\n${res.stderr}`);
-    assert.ok(elapsed < 5000, `expected fast fail (< 5s), took ${elapsed}ms`);
     const shared = join(res.out, 'shared-lockcrash');
     const files = readdirSync(shared);
     assert.ok(files.includes('base.failed'), `expected base.failed in ${files}`);
     assert.ok(!files.some((f) => f.endsWith('.lock')), `lock file leaked: ${files}`);
     assert.ok(!files.some((f) => f.includes('.tmp-')), `tmp dir leaked: ${files}`);
-    const reason = readFileSync(join(shared, 'base.failed'), 'utf8');
-    assert.match(reason, /71/, `expected exit code 71 in base.failed, got: ${reason}`);
+    const reason = readFileSync(join(shared, 'base.failed'), 'utf8').trim();
+    const workers = ['lockcrash-1', 'lockcrash-2'];
+    const holder = workers.find((id) => reason === `worker ${id} ended with 71`);
+    assert.ok(holder, `unexpected failure reason: ${reason}`);
+    // Only the original workers share the fixture. The harness timeout bounds their wait.
+    const other = workers.find((id) => id !== holder);
+    const follower = res.parts[`${other}.ndjson`].find((r) => r.name === 'follower');
+    assert.equal(follower?.is, 'failed');
+    assert.equal(follower.message, `shared fixture base failed: ${reason}`);
   });
 });

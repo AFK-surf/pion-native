@@ -406,16 +406,244 @@ pub fn sign_s3_put_unsigned_payload(
   Ok(out_headers)
 }
 
+///| Store capable of executing batches of `BlindEffect` network operations concurrently
+///| over a bounded pool of independent per-worker Keep-Alive connections.
+pub trait ConcurrentBlindStore {
+  supports_delete(self : Self) -> Bool
+  ///| Run `body` while a bounded worker pool of at most `max_concurrent` independent
+  ///| Keep-Alive connections is active. All workers and their connections are joined
+  ///| and closed before `with_effect_pool` returns, even on error.
+  with_effect_pool(
+    self : Self,
+    max_concurrent : Int,
+    body : ((Array[seep::BlindEffect]) -> Result[(Array[seep::BlindEvent], Int), seep::SeepError]) -> Result[Unit, BlindHostError],
+  ) -> Result[Unit, BlindHostError]
+}
+
+enum NetWorkItem {
+  Get(Int, String)
+  Exists(Int, String)
+  Create(Int, String, ImmBytes)
+  Delete(Int, String)
+  Stop
+}
+
+enum NetWorkOutcome {
+  Got(Int, String, Result[Option[ImmBytes], StoreFailure])
+  Existed(Int, String, Result[Bool, StoreFailure])
+  Created(Int, String, Result[seep::BlindCreate, StoreFailure])
+  Deleted(Int, String, Result[Unit, StoreFailure])
+}
+
+fn exec_store_effects_seq[S : seep::BlindStore](
+  store : S,
+  effects : Array[seep::BlindEffect],
+) -> Result[(Array[seep::BlindEvent], Int), seep::SeepError] {
+  let events : Array[seep::BlindEvent] = []
+  let mut peak = 0
+  let mut i = 0
+  while i < effects.length() {
+    match effects[i] {
+      seep::BlindEffect::List(prefix, cursor, lim) => {
+        if peak < 1 { peak = 1 }
+        let page = store.list(prefix, cursor, lim)?
+        events.push(seep::BlindEvent::Listed(prefix, page))
+      }
+      seep::BlindEffect::Get(name) => {
+        if peak < 1 { peak = 1 }
+        let got = store.get(name)?
+        events.push(seep::BlindEvent::Got(name, got))
+      }
+      seep::BlindEffect::Exists(name) => {
+        if peak < 1 { peak = 1 }
+        let found = store.exists(name)?
+        events.push(seep::BlindEvent::Existed(name, found))
+      }
+      seep::BlindEffect::Create(name, data) => {
+        if peak < 1 { peak = 1 }
+        let created = store.create(name, data)?
+        events.push(seep::BlindEvent::Created(name, created))
+      }
+      seep::BlindEffect::Delete(name) => {
+        if peak < 1 { peak = 1 }
+        if store.can_delete() {
+          store.delete(name)?
+        }
+        events.push(seep::BlindEvent::Deleted(name))
+      }
+      _ => ()
+    }
+    i = i + 1
+  }
+  Ok((events, peak))
+}
+
+fn store_net_outcome(
+  ordered : Array[Option[Result[seep::BlindEvent, StoreFailure]]],
+  item : Option[NetWorkOutcome],
+) -> Result[Unit, StoreFailure] {
+  match item {
+    Some(NetWorkOutcome::Got(idx, name, Ok(Some(imm)))) => {
+      ordered[idx] = Some(Ok(seep::BlindEvent::Got(name, Some(imm.to_bytes()))))
+      Ok(())
+    }
+    Some(NetWorkOutcome::Got(idx, name, Ok(None))) => {
+      ordered[idx] = Some(Ok(seep::BlindEvent::Got(name, None)))
+      Ok(())
+    }
+    Some(NetWorkOutcome::Got(idx, _, Err(f))) => {
+      ordered[idx] = Some(Err(f))
+      Ok(())
+    }
+    Some(NetWorkOutcome::Existed(idx, name, Ok(found))) => {
+      ordered[idx] = Some(Ok(seep::BlindEvent::Existed(name, found)))
+      Ok(())
+    }
+    Some(NetWorkOutcome::Existed(idx, _, Err(f))) => {
+      ordered[idx] = Some(Err(f))
+      Ok(())
+    }
+    Some(NetWorkOutcome::Created(idx, name, Ok(res))) => {
+      ordered[idx] = Some(Ok(seep::BlindEvent::Created(name, res)))
+      Ok(())
+    }
+    Some(NetWorkOutcome::Created(idx, _, Err(f))) => {
+      ordered[idx] = Some(Err(f))
+      Ok(())
+    }
+    Some(NetWorkOutcome::Deleted(idx, name, Ok(_))) => {
+      ordered[idx] = Some(Ok(seep::BlindEvent::Deleted(name)))
+      Ok(())
+    }
+    Some(NetWorkOutcome::Deleted(idx, _, Err(f))) => {
+      ordered[idx] = Some(Err(f))
+      Ok(())
+    }
+    None => Err(storage_failure())
+  }
+}
+
+fn normalized_url_host(raw : String) -> Option[String] {
+  match url::Url::parse(raw) {
+    Ok(u) => {
+      let raw_host = ascii_lower_str(u.hostname())
+      if raw_host.length() == 0 {
+        None
+      } else if raw_host.starts_with("[") && raw_host.ends_with("]") && raw_host.length() >= 2 {
+        Some(raw_host.slice(1, raw_host.length() - 1))
+      } else {
+        Some(raw_host)
+      }
+    }
+    Err(_) => None
+  }
+}
+
+fn s3_effective_host(cfg : seep_s3::S3Config) -> Option[String] {
+  match normalized_url_host(cfg.endpoint) {
+    Some(base_host) =>
+    match cfg.addressing {
+      seep_s3::AddressingStyle::VirtualHostStyle =>
+      Some(ascii_lower_str(cfg.bucket) + "." + base_host)
+      seep_s3::AddressingStyle::PathStyle => Some(base_host)
+    }
+    None => None
+  }
+}
+
+fn preresolve_host(
+  host_opt : Option[String],
+  resolver : Option[(String) -> Result[Array[String], String]],
+) -> (Bool, String, Result[ImmArray[String], String]) {
+  match (resolver, host_opt) {
+    (Some(res_fn), Some(host)) =>
+    match res_fn(host) {
+      Ok(ips) => (true, host, Ok(ImmArray::from_array(ips)))
+      Err(e) => (true, host, Err(e))
+    }
+    _ => (false, "", Ok(ImmArray::from_array([])))
+  }
+}
+
+fn build_worker_hop(
+  allow_http : Bool,
+  allow_private : Bool,
+  allow_redirects : Bool,
+  max_redirects : Int,
+  connect_ms : Int,
+  read_ms : Int,
+  write_ms : Int,
+  max_body : Int64,
+  max_retries : Int,
+  max_retry_delay_ms : Int64,
+  verify_tls : Bool,
+  has_resolver : Bool,
+  resolved_host : String,
+  resolved_ips : Result[ImmArray[String], String],
+) -> seep_runtime::HttpHop {
+  let local_policy = seep_runtime::HttpHopPolicy::{
+    allow_http: allow_http,
+    allow_private_net: allow_private,
+    allow_redirects: allow_redirects,
+    max_redirects: max_redirects,
+    connect_timeout_ms: connect_ms,
+    read_timeout_ms: read_ms,
+    write_timeout_ms: write_ms,
+    max_response_bytes: max_body,
+    max_retries: max_retries,
+    max_retry_delay_ms: max_retry_delay_ms,
+    verify_tls: verify_tls,
+  }
+  let mut hop = seep_runtime::HttpHop::new(local_policy)
+  if has_resolver {
+    hop = hop.with_resolver(fn(host : String) -> Result[Array[String], String] {
+      if ascii_lower_str(host) == resolved_host {
+        match resolved_ips {
+          Ok(ips) => {
+            let out : Array[String] = []
+            for j in 0..<ips.length() {
+              out.push(ips[j])
+            }
+            Ok(out)
+          }
+          Err(e) => Err(e)
+        }
+      } else {
+        Err("host not pre-resolved: " + host)
+      }
+    })
+  }
+  hop
+}
+
+fn imm_extra_headers_to_array(extra : ImmArray[(String, String)]) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  for i in 0..<extra.length() {
+    out.push(extra[i])
+  }
+  out
+}
+
+struct BoolCell {
+  mut value : Bool
+}
+
+struct Int64Cell {
+  mut value : Int64
+}
+
 ///| S3 passive-storage adapter backed by `seep_runtime::HttpHop` and `seep_s3`.
 pub struct S3BlindStore {
   pub world : World
   pub cfg : seep_s3::S3Config
   pub hop : seep_runtime::HttpHop
+  priv policy : seep_runtime::HttpHopPolicy
+  priv resolver : Option[(String) -> Result[Array[String], String]]
   priv extra_headers : Array[(String, String)]
-  priv mut clock_skew_ms : Int64
+  priv clock_skew_mu : Mutex[Int64Cell]
   priv list_cursors : Map[String, S3ListCursor]
   priv mut next_cursor_id : Int64
-  priv mut prefer_precheck : Bool
+  priv prefer_precheck_mu : Mutex[BoolCell]
   priv traffic : Mutex[BlindTrafficCounters]
   priv last_err : Mutex[LastFailure]
 }
@@ -440,22 +668,24 @@ pub fn S3BlindStore::new(
     world: w,
     cfg: cfg,
     hop: hop,
+    policy: policy,
+    resolver: resolver,
     extra_headers: extra_headers,
-    clock_skew_ms: 0L,
+    clock_skew_mu: Mutex::new(Int64Cell::{ value: 0L }),
     list_cursors: Map::new(),
     next_cursor_id: 1L,
-    prefer_precheck: false,
+    prefer_precheck_mu: Mutex::new(BoolCell::{ value: false }),
     traffic: Mutex::new(blind_traffic_new()),
     last_err: last_failure_new(),
   })
 }
 
 pub fn S3BlindStore::prefer_precheck(self : S3BlindStore) -> Bool {
-  self.prefer_precheck
+  self.prefer_precheck_mu.with_lock(fn(c : BoolCell) -> Bool { c.value })
 }
 
 pub fn S3BlindStore::set_prefer_precheck(self : S3BlindStore, enabled : Bool) -> Unit {
-  self.prefer_precheck = enabled
+  self.prefer_precheck_mu.with_lock(fn(c : BoolCell) -> Unit { c.value = enabled })
 }
 
 pub fn S3BlindStore::traffic_stats(self : S3BlindStore) -> BlindTrafficStats {
@@ -483,24 +713,30 @@ pub fn S3BlindStore::close(self : S3BlindStore) -> Unit {
   self.hop.close(self.world)
 }
 
-fn S3BlindStore::current_amz_date(self : S3BlindStore) -> String {
-  let now_ms = clock_now_ms(self.world) + self.clock_skew_ms
-  seep_runtime::format_amz_date(now_ms)
+fn s3_current_amz_date(w : World, skew_mu : Mutex[Int64Cell]) -> (String, Int64) {
+  let skew = skew_mu.with_lock(fn(c : Int64Cell) -> Int64 { c.value })
+  (seep_runtime::format_amz_date(clock_now_ms(w) + skew), skew)
 }
 
-fn S3BlindStore::update_skew_from_headers(self : S3BlindStore, headers : Array[(String, String)]) -> Bool {
+fn s3_update_skew_from_headers(
+  w : World,
+  skew_mu : Mutex[Int64Cell],
+  headers : Array[(String, String)],
+  used_skew : Int64,
+) -> Bool {
   match find_header_ci(headers, "date") {
     Some(date_str) =>
     match seep_runtime::parse_http_date_unix_secs(date_str) {
       Some(server_secs) => {
-        let local_ms = clock_now_ms(self.world)
+        let local_ms = clock_now_ms(w)
         let server_ms = server_secs * 1000L
         let skew = server_ms - local_ms
-        if skew != self.clock_skew_ms {
-          self.clock_skew_ms = skew
-          return true
-        }
-        false
+        skew_mu.with_lock(fn(c : Int64Cell) -> Bool {
+          if skew != c.value {
+            c.value = skew
+          }
+          skew != used_skew
+        })
       }
       None => false
     }
@@ -508,30 +744,35 @@ fn S3BlindStore::update_skew_from_headers(self : S3BlindStore, headers : Array[(
   }
 }
 
-fn S3BlindStore::send_spec(
-  self : S3BlindStore,
+fn s3_send_spec_with_hop(
+  w : World,
+  hop : seep_runtime::HttpHop,
+  extra_headers : Array[(String, String)],
+  skew_mu : Mutex[Int64Cell],
+  traffic : Mutex[BlindTrafficCounters],
   build : (String) -> Result[seep_s3::HttpRequestSpec, seep_s3::S3Error],
 ) -> Result[seep_s3::HttpResponseView, StoreFailure] {
   let mut attempt = 0
   while attempt < 2 {
-    let spec = match build(self.current_amz_date()) {
+    let (amz_date, used_skew) = s3_current_amz_date(w, skew_mu)
+    let spec = match build(amz_date) {
       Ok(s) => s
       Err(e) => return Err(local_failure(BlindHostError::S3(e)))
     }
     let req = seep_runtime::HttpHopRequest::{
       method: spec.method,
       url: spec.url,
-      headers: merge_extra_headers(hop_headers_from_s3(spec.headers), self.extra_headers),
+      headers: merge_extra_headers(hop_headers_from_s3(spec.headers), extra_headers),
       body: spec.body,
       allow_redirects: false,
     }
-    let (res, attempts) = self.hop.send_with_attempts(self.world, req)
-    blind_traffic_record(self.traffic, attempts)
+    let (res, attempts) = hop.send_with_attempts(w, req)
+    blind_traffic_record(traffic, attempts)
     let resp = match res {
       Ok(r) => r
       Err(e) => return Err(local_failure(BlindHostError::Runtime(e)))
     }
-    if resp.status == 403 && attempt == 0 && self.update_skew_from_headers(resp.headers) {
+    if resp.status == 403 && attempt == 0 && s3_update_skew_from_headers(w, skew_mu, resp.headers, used_skew) {
       attempt = attempt + 1
       continue
     }
@@ -542,6 +783,17 @@ fn S3BlindStore::send_spec(
     })
   }
   Err(storage_failure())
+}
+
+fn S3BlindStore::current_amz_date(self : S3BlindStore) -> String {
+  s3_current_amz_date(self.world, self.clock_skew_mu).0
+}
+
+fn S3BlindStore::send_spec(
+  self : S3BlindStore,
+  build : (String) -> Result[seep_s3::HttpRequestSpec, seep_s3::S3Error],
+) -> Result[seep_s3::HttpResponseView, StoreFailure] {
+  s3_send_spec_with_hop(self.world, self.hop, self.extra_headers, self.clock_skew_mu, self.traffic, build)
 }
 
 ///| Fetch a byte range `[offset, offset + length)` from an S3 object.
@@ -851,8 +1103,48 @@ fn S3BlindStore::list_op(
   Ok(seep::BlindPage::{ names: names, next: next_cursor })
 }
 
-fn S3BlindStore::get_op(self : S3BlindStore, name : String) -> Result[Option[Bytes], StoreFailure] {
-  let view = self.send_spec(fn(d : String) { seep_s3::get_object_request(self.cfg, name, None, d) })?
+fn s3_verify_existing_with_hop(
+  w : World,
+  cfg : seep_s3::S3Config,
+  hop : seep_runtime::HttpHop,
+  extra_headers : Array[(String, String)],
+  skew_mu : Mutex[Int64Cell],
+  traffic : Mutex[BlindTrafficCounters],
+  name : String,
+  data : Bytes,
+) -> Result[Option[seep::BlindCreate], StoreFailure] {
+  let view = s3_send_spec_with_hop(
+    w,
+    hop,
+    extra_headers,
+    skew_mu,
+    traffic,
+    fn(d : String) { seep_s3::head_object_request(cfg, name, d) },
+  )?
+  match seep_s3::parse_head_object_response(view) {
+    Ok(Some(head)) => Ok(Some(s3_object_match_to_blind_create(seep_s3::verify_head_object(head, data))))
+    Ok(None) => Ok(None)
+    Err(e) => Err(s3_failure(e, view.status))
+  }
+}
+
+fn s3_get_with_hop(
+  w : World,
+  cfg : seep_s3::S3Config,
+  hop : seep_runtime::HttpHop,
+  extra_headers : Array[(String, String)],
+  skew_mu : Mutex[Int64Cell],
+  traffic : Mutex[BlindTrafficCounters],
+  name : String,
+) -> Result[Option[Bytes], StoreFailure] {
+  let view = s3_send_spec_with_hop(
+    w,
+    hop,
+    extra_headers,
+    skew_mu,
+    traffic,
+    fn(d : String) { seep_s3::get_object_request(cfg, name, None, d) },
+  )?
   if view.status == 404 {
     return Ok(None)
   }
@@ -862,30 +1154,44 @@ fn S3BlindStore::get_op(self : S3BlindStore, name : String) -> Result[Option[Byt
   }
 }
 
-fn S3BlindStore::create_op(
-  self : S3BlindStore,
+fn s3_create_with_hop(
+  w : World,
+  cfg : seep_s3::S3Config,
+  hop : seep_runtime::HttpHop,
+  extra_headers : Array[(String, String)],
+  skew_mu : Mutex[Int64Cell],
+  prefer_precheck_mu : Mutex[BoolCell],
+  traffic : Mutex[BlindTrafficCounters],
   name : String,
   data : Bytes,
 ) -> Result[seep::BlindCreate, StoreFailure] {
-  if seep::should_precheck_blind_create(name, data.length(), false, self.prefer_precheck) {
-    match self.verify_existing(name, data) {
+  let prefer = prefer_precheck_mu.with_lock(fn(c : BoolCell) -> Bool { c.value })
+  if seep::should_precheck_blind_create(name, data.length(), false, prefer) {
+    match s3_verify_existing_with_hop(w, cfg, hop, extra_headers, skew_mu, traffic, name, data) {
       Ok(Some(existing)) => return Ok(existing)
       Ok(None) =>
       if name.starts_with("v4/p/") {
-        self.prefer_precheck = false
+        prefer_precheck_mu.with_lock(fn(c : BoolCell) -> Unit { c.value = false })
       }
       Err(_) => ()
     }
   }
-  let view = self.send_spec(fn(d : String) { seep_s3::put_object_request(self.cfg, name, data, true, d) })?
+  let view = s3_send_spec_with_hop(
+    w,
+    hop,
+    extra_headers,
+    skew_mu,
+    traffic,
+    fn(d : String) { seep_s3::put_object_request(cfg, name, data, true, d) },
+  )?
   if view.status == 412 || view.status == 409 {
     if !is_content_addressed_blind_path(name) {
       return Ok(seep::BlindCreate::Exists)
     }
     if name.starts_with("v4/p/") {
-      self.prefer_precheck = true
+      prefer_precheck_mu.with_lock(fn(c : BoolCell) -> Unit { c.value = true })
     }
-    return match self.verify_existing(name, data) {
+    return match s3_verify_existing_with_hop(w, cfg, hop, extra_headers, skew_mu, traffic, name, data) {
       Ok(Some(existing)) => Ok(existing)
       Ok(None) | Err(_) => Ok(seep::BlindCreate::Exists)
     }
@@ -893,7 +1199,7 @@ fn S3BlindStore::create_op(
   match seep_s3::parse_put_object_response(view) {
     Ok(_) => {
       if name.starts_with("v4/p/") {
-        self.prefer_precheck = false
+        prefer_precheck_mu.with_lock(fn(c : BoolCell) -> Unit { c.value = false })
       }
       Ok(seep::BlindCreate::Created)
     }
@@ -902,9 +1208,9 @@ fn S3BlindStore::create_op(
         return Ok(seep::BlindCreate::Exists)
       }
       if name.starts_with("v4/p/") {
-        self.prefer_precheck = true
+        prefer_precheck_mu.with_lock(fn(c : BoolCell) -> Unit { c.value = true })
       }
-      match self.verify_existing(name, data) {
+      match s3_verify_existing_with_hop(w, cfg, hop, extra_headers, skew_mu, traffic, name, data) {
         Ok(Some(existing)) => Ok(existing)
         Ok(None) | Err(_) => Ok(seep::BlindCreate::Exists)
       }
@@ -913,17 +1219,77 @@ fn S3BlindStore::create_op(
   }
 }
 
-fn S3BlindStore::delete_op(self : S3BlindStore, name : String) -> Result[Unit, StoreFailure] {
-  let view = self.send_spec(fn(d : String) { seep_s3::delete_object_request(self.cfg, name, d) })?
+fn s3_delete_with_hop(
+  w : World,
+  cfg : seep_s3::S3Config,
+  hop : seep_runtime::HttpHop,
+  extra_headers : Array[(String, String)],
+  skew_mu : Mutex[Int64Cell],
+  traffic : Mutex[BlindTrafficCounters],
+  name : String,
+) -> Result[Unit, StoreFailure] {
+  let view = s3_send_spec_with_hop(
+    w,
+    hop,
+    extra_headers,
+    skew_mu,
+    traffic,
+    fn(d : String) { seep_s3::delete_object_request(cfg, name, d) },
+  )?
   s3_parse_delete_ok(view)
 }
 
-fn S3BlindStore::exists_op(self : S3BlindStore, name : String) -> Result[Bool, StoreFailure] {
-  let view = self.send_spec(fn(d : String) { seep_s3::object_exists_request(self.cfg, name, d) })?
+fn s3_exists_with_hop(
+  w : World,
+  cfg : seep_s3::S3Config,
+  hop : seep_runtime::HttpHop,
+  extra_headers : Array[(String, String)],
+  skew_mu : Mutex[Int64Cell],
+  traffic : Mutex[BlindTrafficCounters],
+  name : String,
+) -> Result[Bool, StoreFailure] {
+  let view = s3_send_spec_with_hop(
+    w,
+    hop,
+    extra_headers,
+    skew_mu,
+    traffic,
+    fn(d : String) { seep_s3::object_exists_request(cfg, name, d) },
+  )?
   match seep_s3::parse_object_exists_response(view) {
     Ok(found) => Ok(found)
     Err(e) => Err(s3_failure(e, view.status))
   }
+}
+
+fn S3BlindStore::get_op(self : S3BlindStore, name : String) -> Result[Option[Bytes], StoreFailure] {
+  s3_get_with_hop(self.world, self.cfg, self.hop, self.extra_headers, self.clock_skew_mu, self.traffic, name)
+}
+
+fn S3BlindStore::create_op(
+  self : S3BlindStore,
+  name : String,
+  data : Bytes,
+) -> Result[seep::BlindCreate, StoreFailure] {
+  s3_create_with_hop(
+    self.world,
+    self.cfg,
+    self.hop,
+    self.extra_headers,
+    self.clock_skew_mu,
+    self.prefer_precheck_mu,
+    self.traffic,
+    name,
+    data,
+  )
+}
+
+fn S3BlindStore::delete_op(self : S3BlindStore, name : String) -> Result[Unit, StoreFailure] {
+  s3_delete_with_hop(self.world, self.cfg, self.hop, self.extra_headers, self.clock_skew_mu, self.traffic, name)
+}
+
+fn S3BlindStore::exists_op(self : S3BlindStore, name : String) -> Result[Bool, StoreFailure] {
+  s3_exists_with_hop(self.world, self.cfg, self.hop, self.extra_headers, self.clock_skew_mu, self.traffic, name)
 }
 
 impl seep::BlindStore for S3BlindStore {
@@ -958,6 +1324,199 @@ impl seep::BlindStore for S3BlindStore {
 
   fn can_delete(self : S3BlindStore) -> Bool {
     true
+  }
+}
+
+impl ConcurrentBlindStore for S3BlindStore {
+  fn supports_delete(self : S3BlindStore) -> Bool {
+    true
+  }
+
+  fn with_effect_pool(
+    self : S3BlindStore,
+    max_concurrent : Int,
+    body : ((Array[seep::BlindEffect]) -> Result[(Array[seep::BlindEvent], Int), seep::SeepError]) -> Result[Unit, BlindHostError],
+  ) -> Result[Unit, BlindHostError] {
+    let limit = clamp_concurrency(max_concurrent)
+    if limit <= 1 {
+      return body(fn(effects : Array[seep::BlindEffect]) -> Result[(Array[seep::BlindEvent], Int), seep::SeepError] {
+        exec_store_effects_seq(self, effects)
+      })
+    }
+    let w = self.world
+    let cfg = self.cfg
+    let extra_imm = ImmArray::from_array(self.extra_headers)
+    let skew_mu = self.clock_skew_mu
+    let prefer_mu = self.prefer_precheck_mu
+    let traffic = self.traffic
+    let last_err = self.last_err
+    let (has_resolver, resolved_host, resolved_ips) = preresolve_host(s3_effective_host(cfg), self.resolver)
+    let allow_http = self.policy.allow_http
+    let allow_private = self.policy.allow_private_net
+    let allow_redirects = self.policy.allow_redirects
+    let max_redirects = self.policy.max_redirects
+    let connect_ms = self.policy.connect_timeout_ms
+    let read_ms = self.policy.read_timeout_ms
+    let write_ms = self.policy.write_timeout_ms
+    let max_body = self.policy.max_response_bytes
+    let max_retries = self.policy.max_retries
+    let max_retry_delay_ms = self.policy.max_retry_delay_ms
+    let verify_tls = self.policy.verify_tls
+
+    let chan_cap = if limit * 4 > 64 { limit * 4 } else { 64 }
+    let work_ch : Channel[NetWorkItem] = Channel::new(chan_cap)
+    let done_ch : Channel[NetWorkOutcome] = Channel::new(chan_cap)
+    let peak_mu : Mutex[ConcurrencyTracker] = Mutex::new(ConcurrencyTracker::{ cur: 0, peak: 0 })
+    let mut body_res : Result[Unit, BlindHostError] = Ok(())
+
+    scope(w, fn(s : Scope) -> Unit {
+      for _ in 0..<limit {
+        let _ = spawn(s, fn() -> Unit {
+          let hop = build_worker_hop(
+            allow_http,
+            allow_private,
+            allow_redirects,
+            max_redirects,
+            connect_ms,
+            read_ms,
+            write_ms,
+            max_body,
+            max_retries,
+            max_retry_delay_ms,
+            verify_tls,
+            has_resolver,
+            resolved_host,
+            resolved_ips,
+          )
+          let worker_extra = imm_extra_headers_to_array(extra_imm)
+          while true {
+            match work_ch.recv() {
+              None | Some(NetWorkItem::Stop) => break
+              Some(item) => {
+                peak_mu.with_lock(fn(st : ConcurrencyTracker) -> Unit {
+                  let cur = st.cur + 1
+                  if cur > st.peak { st.peak = cur }
+                  st.cur = cur
+                })
+                let out = match item {
+                  NetWorkItem::Get(idx, name) =>
+                  match s3_get_with_hop(w, cfg, hop, worker_extra, skew_mu, traffic, name) {
+                    Ok(Some(b)) => NetWorkOutcome::Got(idx, name, Ok(Some(b.to_imm())))
+                    Ok(None) => NetWorkOutcome::Got(idx, name, Ok(None))
+                    Err(f) => NetWorkOutcome::Got(idx, name, Err(f))
+                  }
+                  NetWorkItem::Exists(idx, name) =>
+                  NetWorkOutcome::Existed(idx, name, s3_exists_with_hop(w, cfg, hop, worker_extra, skew_mu, traffic, name))
+                  NetWorkItem::Create(idx, name, data_imm) =>
+                  NetWorkOutcome::Created(
+                    idx,
+                    name,
+                    s3_create_with_hop(w, cfg, hop, worker_extra, skew_mu, prefer_mu, traffic, name, data_imm.to_bytes()),
+                  )
+                  NetWorkItem::Delete(idx, name) =>
+                  NetWorkOutcome::Deleted(idx, name, s3_delete_with_hop(w, cfg, hop, worker_extra, skew_mu, traffic, name))
+                  NetWorkItem::Stop => break
+                }
+                peak_mu.with_lock(fn(st : ConcurrencyTracker) -> Unit {
+                  st.cur = st.cur - 1
+                })
+                let _ = done_ch.send(out)
+              }
+            }
+          }
+          hop.close(w)
+        })
+      }
+
+      body_res = body(fn(effects : Array[seep::BlindEffect]) -> Result[(Array[seep::BlindEvent], Int), seep::SeepError] {
+        let n = effects.length()
+        if n == 0 {
+          return Ok(([], 0))
+        }
+        if n == 1 {
+          return exec_store_effects_seq(self, effects)
+        }
+        set_last_failure(last_err, None)
+        peak_mu.with_lock(fn(st : ConcurrencyTracker) -> Unit { st.peak = 0 })
+        let ordered : Array[Option[Result[seep::BlindEvent, StoreFailure]]] = []
+        for _ in 0..<n {
+          ordered.push(None)
+        }
+        let mut dispatched = 0
+        let mut received = 0
+        let mut had_seq = false
+        let mut i = 0
+        while i < n {
+          // Bound in-flight count strictly below chan_cap so neither work_ch nor done_ch can ever deadlock.
+          while dispatched - received >= chan_cap {
+            match store_net_outcome(ordered, done_ch.recv()) {
+              Ok(_) => ()
+              Err(f) => {
+                set_last_failure(last_err, Some(f))
+                return Err(f.to_seep())
+              }
+            }
+            received = received + 1
+          }
+          match effects[i] {
+            seep::BlindEffect::List(prefix, cursor, lim) => {
+              had_seq = true
+              match self.list_op(prefix, cursor, lim) {
+                Ok(page) => ordered[i] = Some(Ok(seep::BlindEvent::Listed(prefix, page)))
+                Err(f) => ordered[i] = Some(Err(f))
+              }
+            }
+            seep::BlindEffect::Get(name) => {
+              let _ = work_ch.send(NetWorkItem::Get(i, name))
+              dispatched = dispatched + 1
+            }
+            seep::BlindEffect::Exists(name) => {
+              let _ = work_ch.send(NetWorkItem::Exists(i, name))
+              dispatched = dispatched + 1
+            }
+            seep::BlindEffect::Create(name, data) => {
+              let _ = work_ch.send(NetWorkItem::Create(i, name, data.to_imm()))
+              dispatched = dispatched + 1
+            }
+            seep::BlindEffect::Delete(name) => {
+              let _ = work_ch.send(NetWorkItem::Delete(i, name))
+              dispatched = dispatched + 1
+            }
+            _ => ()
+          }
+          i = i + 1
+        }
+        while received < dispatched {
+          match store_net_outcome(ordered, done_ch.recv()) {
+            Ok(_) => ()
+            Err(f) => {
+              set_last_failure(last_err, Some(f))
+              return Err(f.to_seep())
+            }
+          }
+          received = received + 1
+        }
+        let events : Array[seep::BlindEvent] = []
+        for slot in ordered {
+          match slot {
+            Some(Ok(ev)) => events.push(ev)
+            Some(Err(f)) => {
+              set_last_failure(last_err, Some(f))
+              return Err(f.to_seep())
+            }
+            None => ()
+          }
+        }
+        let mut wave_peak = peak_mu.with_lock(fn(st : ConcurrencyTracker) -> Int { st.peak })
+        if had_seq && wave_peak < 1 { wave_peak = 1 }
+        Ok((events, wave_peak))
+      })
+
+      for _ in 0..<limit {
+        let _ = work_ch.send(NetWorkItem::Stop)
+      }
+    })
+    body_res
   }
 }
 
@@ -1088,10 +1647,12 @@ pub struct WebDavBlindStore {
   pub world : World
   pub cfg : seep_webdav::WebDavConfig
   pub hop : seep_runtime::HttpHop
+  priv policy : seep_runtime::HttpHopPolicy
+  priv resolver : Option[(String) -> Result[Array[String], String]]
   priv extra_headers : Array[(String, String)]
   priv known_dirs : Map[String, Bool]
   priv mut list_cursor : Option[WebDavListCursor]
-  priv mut prefer_precheck : Bool
+  priv prefer_precheck_mu : Mutex[BoolCell]
   priv traffic : Mutex[BlindTrafficCounters]
   priv last_err : Mutex[LastFailure]
 }
@@ -1116,21 +1677,23 @@ pub fn WebDavBlindStore::new(
     world: w,
     cfg: cfg,
     hop: hop,
+    policy: policy,
+    resolver: resolver,
     extra_headers: extra_headers,
     known_dirs: Map::new(),
     list_cursor: None,
-    prefer_precheck: true,
+    prefer_precheck_mu: Mutex::new(BoolCell::{ value: false }),
     traffic: Mutex::new(blind_traffic_new()),
     last_err: last_failure_new(),
   })
 }
 
 pub fn WebDavBlindStore::prefer_precheck(self : WebDavBlindStore) -> Bool {
-  self.prefer_precheck
+  self.prefer_precheck_mu.with_lock(fn(c : BoolCell) -> Bool { c.value })
 }
 
 pub fn WebDavBlindStore::set_prefer_precheck(self : WebDavBlindStore, enabled : Bool) -> Unit {
-  self.prefer_precheck = enabled
+  self.prefer_precheck_mu.with_lock(fn(c : BoolCell) -> Unit { c.value = enabled })
 }
 
 pub fn WebDavBlindStore::traffic_stats(self : WebDavBlindStore) -> BlindTrafficStats {
@@ -1163,19 +1726,22 @@ pub fn WebDavBlindStore::close(self : WebDavBlindStore) -> Unit {
   self.hop.close(self.world)
 }
 
-fn WebDavBlindStore::send_spec(
-  self : WebDavBlindStore,
+fn webdav_send_spec_with_hop(
+  w : World,
+  hop : seep_runtime::HttpHop,
+  extra_headers : Array[(String, String)],
+  traffic : Mutex[BlindTrafficCounters],
   spec : seep_webdav::HttpRequestSpec,
 ) -> Result[seep_webdav::HttpResponseView, StoreFailure] {
   let req = seep_runtime::HttpHopRequest::{
     method: spec.method,
     url: spec.url,
-    headers: merge_extra_headers(hop_headers_from_webdav(spec.headers), self.extra_headers),
+    headers: merge_extra_headers(hop_headers_from_webdav(spec.headers), extra_headers),
     body: spec.body,
     allow_redirects: false,
   }
-  let (res, attempts) = self.hop.send_with_attempts(self.world, req)
-  blind_traffic_record(self.traffic, attempts)
+  let (res, attempts) = hop.send_with_attempts(w, req)
+  blind_traffic_record(traffic, attempts)
   let resp = match res {
     Ok(r) => r
     Err(e) => return Err(local_failure(BlindHostError::Runtime(e)))
@@ -1185,6 +1751,188 @@ fn WebDavBlindStore::send_spec(
     headers: webdav_headers_from_pairs(resp.headers),
     body: resp.body,
   })
+}
+
+fn webdav_verify_existing_len_with_hop(
+  w : World,
+  cfg : seep_webdav::WebDavConfig,
+  hop : seep_runtime::HttpHop,
+  extra_headers : Array[(String, String)],
+  traffic : Mutex[BlindTrafficCounters],
+  name : String,
+  expected_len : Int64,
+) -> Result[Option[seep::BlindCreate], StoreFailure] {
+  let req = match seep_webdav::stat_file_request(cfg, name) {
+    Ok(r) => r
+    Err(e) => return Err(local_failure(BlindHostError::WebDav(e)))
+  }
+  let view = webdav_send_spec_with_hop(w, hop, extra_headers, traffic, req)?
+  let limits = seep_webdav::PropfindLimits::default()
+  match seep_webdav::parse_stat_file_response(cfg, name, view, limits) {
+    Ok(Some(entry)) =>
+    Ok(Some(webdav_object_match_to_blind_create(seep_webdav::verify_stat_file(cfg, name, entry, expected_len))))
+    Ok(None) => Ok(None)
+    Err(e) => Err(webdav_failure(e, view.status))
+  }
+}
+
+fn webdav_delete_with_hop(
+  w : World,
+  cfg : seep_webdav::WebDavConfig,
+  hop : seep_runtime::HttpHop,
+  extra_headers : Array[(String, String)],
+  traffic : Mutex[BlindTrafficCounters],
+  name : String,
+) -> Result[Unit, StoreFailure] {
+  let req = match seep_webdav::delete_request(cfg, name) {
+    Ok(r) => r
+    Err(e) => return Err(local_failure(BlindHostError::WebDav(e)))
+  }
+  let view = webdav_send_spec_with_hop(w, hop, extra_headers, traffic, req)?
+  match seep_webdav::parse_delete_response(view) {
+    Ok(_) => Ok(())
+    Err(e) => Err(webdav_failure(e, view.status))
+  }
+}
+
+fn webdav_finish_atomic_publish_with_hop(
+  w : World,
+  cfg : seep_webdav::WebDavConfig,
+  hop : seep_runtime::HttpHop,
+  extra_headers : Array[(String, String)],
+  prefer_precheck_mu : Mutex[BoolCell],
+  traffic : Mutex[BlindTrafficCounters],
+  plan : seep_webdav::AtomicPublishPlan,
+  name : String,
+  expected_len : Int64,
+) -> Result[seep::BlindCreate, StoreFailure] {
+  let mut response = webdav_send_spec_with_hop(w, hop, extra_headers, traffic, plan.move_request)
+  for delay in [10, 25, 50] {
+    if response is Ok(view) && view.status == 423 {
+      sleep_ms(w, delay)
+      response = webdav_send_spec_with_hop(w, hop, extra_headers, traffic, plan.move_request)
+    } else {
+      break
+    }
+  }
+  let view = match response {
+    Ok(view) => view
+    Err(error) => {
+      let _ = webdav_delete_with_hop(w, cfg, hop, extra_headers, traffic, plan.temp_rel_path)
+      return Err(error)
+    }
+  }
+  match seep_webdav::parse_move_response(view) {
+    Ok(_) => {
+      if name.starts_with("v4/p/") {
+        prefer_precheck_mu.with_lock(fn(c : BoolCell) -> Unit { c.value = false })
+      }
+      Ok(seep::BlindCreate::Created)
+    }
+    Err(error) => {
+      let _ = webdav_delete_with_hop(w, cfg, hop, extra_headers, traffic, plan.temp_rel_path)
+      if view.status != 412 && !(error is seep_webdav::WebDavError::Conflict(_)) {
+        return Err(webdav_failure(error, view.status))
+      }
+      if !is_content_addressed_blind_path(name) {
+        return Ok(seep::BlindCreate::Exists)
+      }
+      if name.starts_with("v4/p/") {
+        prefer_precheck_mu.with_lock(fn(c : BoolCell) -> Unit { c.value = true })
+      }
+      match webdav_verify_existing_len_with_hop(w, cfg, hop, extra_headers, traffic, name, expected_len) {
+        Ok(Some(existing)) => Ok(existing)
+        Ok(None) | Err(_) => Ok(seep::BlindCreate::Exists)
+      }
+    }
+  }
+}
+
+fn webdav_get_with_hop(
+  w : World,
+  cfg : seep_webdav::WebDavConfig,
+  hop : seep_runtime::HttpHop,
+  extra_headers : Array[(String, String)],
+  traffic : Mutex[BlindTrafficCounters],
+  name : String,
+) -> Result[Option[Bytes], StoreFailure] {
+  let req = match seep_webdav::get_request(cfg, name, None) {
+    Ok(r) => r
+    Err(e) => return Err(local_failure(BlindHostError::WebDav(e)))
+  }
+  let view = webdav_send_spec_with_hop(w, hop, extra_headers, traffic, req)?
+  if view.status == 404 || view.status == 410 {
+    return Ok(None)
+  }
+  match seep_webdav::parse_get_response(view, None, 67108864L) {
+    Ok(got) => Ok(Some(got.body))
+    Err(e) => Err(webdav_failure(e, view.status))
+  }
+}
+
+fn webdav_exists_with_hop(
+  w : World,
+  cfg : seep_webdav::WebDavConfig,
+  hop : seep_runtime::HttpHop,
+  extra_headers : Array[(String, String)],
+  traffic : Mutex[BlindTrafficCounters],
+  name : String,
+) -> Result[Bool, StoreFailure] {
+  let req = match seep_webdav::exists_request(cfg, name) {
+    Ok(r) => r
+    Err(e) => return Err(local_failure(BlindHostError::WebDav(e)))
+  }
+  let view = webdav_send_spec_with_hop(w, hop, extra_headers, traffic, req)?
+  let limits = seep_webdav::PropfindLimits::default()
+  match seep_webdav::parse_exists_response(cfg, name, view, limits) {
+    Ok(found) => Ok(found)
+    Err(e) => Err(webdav_failure(e, view.status))
+  }
+}
+
+fn webdav_create_prepared_with_hop(
+  w : World,
+  cfg : seep_webdav::WebDavConfig,
+  hop : seep_runtime::HttpHop,
+  extra_headers : Array[(String, String)],
+  prefer_precheck_mu : Mutex[BoolCell],
+  traffic : Mutex[BlindTrafficCounters],
+  name : String,
+  data : Bytes,
+) -> Result[seep::BlindCreate, StoreFailure] {
+  let expected_len = data.length().to_int64()
+  let prefer = prefer_precheck_mu.with_lock(fn(c : BoolCell) -> Bool { c.value })
+  if seep::should_precheck_blind_create(name, data.length(), false, prefer) {
+    match webdav_verify_existing_len_with_hop(w, cfg, hop, extra_headers, traffic, name, expected_len) {
+      Ok(Some(existing)) => return Ok(existing)
+      Ok(None) =>
+      if name.starts_with("v4/p/") {
+        prefer_precheck_mu.with_lock(fn(c : BoolCell) -> Unit { c.value = false })
+      }
+      Err(_) => ()
+    }
+  }
+  let rnd = match fs_ops::random_bytes(8) {
+    Ok(b) => base64::hex_encode(b)
+    Err(_) => return Err(storage_failure())
+  }
+  let plan = match seep_webdav::plan_atomic_publish(cfg, ".tmp", "blind", rnd, name, data, false) {
+    Ok(p) => p
+    Err(e) => return Err(local_failure(BlindHostError::WebDav(e)))
+  }
+  let put_view = webdav_send_spec_with_hop(w, hop, extra_headers, traffic, plan.put_request)?
+  match seep_webdav::parse_put_response(put_view) {
+    Ok(_) => ()
+    Err(e) => return Err(webdav_failure(e, put_view.status))
+  }
+  webdav_finish_atomic_publish_with_hop(w, cfg, hop, extra_headers, prefer_precheck_mu, traffic, plan, name, expected_len)
+}
+
+fn WebDavBlindStore::send_spec(
+  self : WebDavBlindStore,
+  spec : seep_webdav::HttpRequestSpec,
+) -> Result[seep_webdav::HttpResponseView, StoreFailure] {
+  webdav_send_spec_with_hop(self.world, self.hop, self.extra_headers, self.traffic, spec)
 }
 
 fn WebDavBlindStore::ensure_parent_dirs(self : WebDavBlindStore, rel_path : String) -> Result[Unit, StoreFailure] {
@@ -1425,38 +2173,17 @@ fn WebDavBlindStore::finish_atomic_publish(
   name : String,
   expected_len : Int64,
 ) -> Result[seep::BlindCreate, StoreFailure] {
-  let mut response = self.send_spec(plan.move_request)
-  for delay in [10, 25, 50] {
-    if response is Ok(view) && view.status == 423 {
-      sleep_ms(self.world, delay)
-      response = self.send_spec(plan.move_request)
-    } else {
-      break
-    }
-  }
-  let view = match response {
-    Ok(view) => view
-    Err(error) => {
-      let _ = self.delete_raw(plan.temp_rel_path)
-      return Err(error)
-    }
-  }
-  match seep_webdav::parse_move_response(view) {
-    Ok(_) => Ok(seep::BlindCreate::Created)
-    Err(error) => {
-      let _ = self.delete_raw(plan.temp_rel_path)
-      if view.status != 412 && !(error is seep_webdav::WebDavError::Conflict(_)) {
-        return Err(webdav_failure(error, view.status))
-      }
-      if !is_content_addressed_blind_path(name) {
-        return Ok(seep::BlindCreate::Exists)
-      }
-      match self.verify_existing_len(name, expected_len) {
-        Ok(Some(existing)) => Ok(existing)
-        Ok(None) | Err(_) => Ok(seep::BlindCreate::Exists)
-      }
-    }
-  }
+  webdav_finish_atomic_publish_with_hop(
+    self.world,
+    self.cfg,
+    self.hop,
+    self.extra_headers,
+    self.prefer_precheck_mu,
+    self.traffic,
+    plan,
+    name,
+    expected_len,
+  )
 }
 
 fn WebDavBlindStore::verify_existing_len(
@@ -1464,18 +2191,15 @@ fn WebDavBlindStore::verify_existing_len(
   name : String,
   expected_len : Int64,
 ) -> Result[Option[seep::BlindCreate], StoreFailure] {
-  let req = match seep_webdav::stat_file_request(self.cfg, name) {
-    Ok(r) => r
-    Err(e) => return Err(local_failure(BlindHostError::WebDav(e)))
-  }
-  let view = self.send_spec(req)?
-  let limits = seep_webdav::PropfindLimits::default()
-  match seep_webdav::parse_stat_file_response(self.cfg, name, view, limits) {
-    Ok(Some(entry)) =>
-    Ok(Some(webdav_object_match_to_blind_create(seep_webdav::verify_stat_file(self.cfg, name, entry, expected_len))))
-    Ok(None) => Ok(None)
-    Err(e) => Err(webdav_failure(e, view.status))
-  }
+  webdav_verify_existing_len_with_hop(
+    self.world,
+    self.cfg,
+    self.hop,
+    self.extra_headers,
+    self.traffic,
+    name,
+    expected_len,
+  )
 }
 
 fn WebDavBlindStore::delete_raw(self : WebDavBlindStore, name : String) -> Result[Unit, StoreFailure] {
@@ -1579,9 +2303,14 @@ fn WebDavBlindStore::create_op(
 ) -> Result[seep::BlindCreate, StoreFailure] {
   self.invalidate_list_cache()
   let expected_len = data.length().to_int64()
-  if seep::should_precheck_blind_create(name, data.length(), false, self.prefer_precheck) {
-    if self.verify_existing_len(name, expected_len) is Ok(Some(existing)) {
-      return Ok(existing)
+  if seep::should_precheck_blind_create(name, data.length(), false, self.prefer_precheck()) {
+    match self.verify_existing_len(name, expected_len) {
+      Ok(Some(existing)) => return Ok(existing)
+      Ok(None) =>
+      if name.starts_with("v4/p/") {
+        self.set_prefer_precheck(false)
+      }
+      Err(_) => ()
     }
   }
   self.ensure_parent_dirs(name)?
@@ -1651,6 +2380,227 @@ impl seep::BlindStore for WebDavBlindStore {
 
   fn can_delete(self : WebDavBlindStore) -> Bool {
     true
+  }
+}
+
+impl ConcurrentBlindStore for WebDavBlindStore {
+  fn supports_delete(self : WebDavBlindStore) -> Bool {
+    true
+  }
+
+  fn with_effect_pool(
+    self : WebDavBlindStore,
+    max_concurrent : Int,
+    body : ((Array[seep::BlindEffect]) -> Result[(Array[seep::BlindEvent], Int), seep::SeepError]) -> Result[Unit, BlindHostError],
+  ) -> Result[Unit, BlindHostError] {
+    let limit = clamp_concurrency(max_concurrent)
+    if limit <= 1 {
+      return body(fn(effects : Array[seep::BlindEffect]) -> Result[(Array[seep::BlindEvent], Int), seep::SeepError] {
+        exec_store_effects_seq(self, effects)
+      })
+    }
+    let w = self.world
+    let cfg = self.cfg
+    let extra_imm = ImmArray::from_array(self.extra_headers)
+    let prefer_mu = self.prefer_precheck_mu
+    let traffic = self.traffic
+    let last_err = self.last_err
+    let (has_resolver, resolved_host, resolved_ips) = preresolve_host(normalized_url_host(cfg.endpoint), self.resolver)
+    let allow_http = self.policy.allow_http
+    let allow_private = self.policy.allow_private_net
+    let allow_redirects = self.policy.allow_redirects
+    let max_redirects = self.policy.max_redirects
+    let connect_ms = self.policy.connect_timeout_ms
+    let read_ms = self.policy.read_timeout_ms
+    let write_ms = self.policy.write_timeout_ms
+    let max_body = self.policy.max_response_bytes
+    let max_retries = self.policy.max_retries
+    let max_retry_delay_ms = self.policy.max_retry_delay_ms
+    let verify_tls = self.policy.verify_tls
+
+    let chan_cap = if limit * 4 > 64 { limit * 4 } else { 64 }
+    let work_ch : Channel[NetWorkItem] = Channel::new(chan_cap)
+    let done_ch : Channel[NetWorkOutcome] = Channel::new(chan_cap)
+    let peak_mu : Mutex[ConcurrencyTracker] = Mutex::new(ConcurrencyTracker::{ cur: 0, peak: 0 })
+    let mut body_res : Result[Unit, BlindHostError] = Ok(())
+
+    scope(w, fn(s : Scope) -> Unit {
+      for _ in 0..<limit {
+        let _ = spawn(s, fn() -> Unit {
+          let hop = build_worker_hop(
+            allow_http,
+            allow_private,
+            allow_redirects,
+            max_redirects,
+            connect_ms,
+            read_ms,
+            write_ms,
+            max_body,
+            max_retries,
+            max_retry_delay_ms,
+            verify_tls,
+            has_resolver,
+            resolved_host,
+            resolved_ips,
+          )
+          let worker_extra = imm_extra_headers_to_array(extra_imm)
+          while true {
+            match work_ch.recv() {
+              None | Some(NetWorkItem::Stop) => break
+              Some(item) => {
+                peak_mu.with_lock(fn(st : ConcurrencyTracker) -> Unit {
+                  let cur = st.cur + 1
+                  if cur > st.peak { st.peak = cur }
+                  st.cur = cur
+                })
+                let out = match item {
+                  NetWorkItem::Get(idx, name) =>
+                  match webdav_get_with_hop(w, cfg, hop, worker_extra, traffic, name) {
+                    Ok(Some(b)) => NetWorkOutcome::Got(idx, name, Ok(Some(b.to_imm())))
+                    Ok(None) => NetWorkOutcome::Got(idx, name, Ok(None))
+                    Err(f) => NetWorkOutcome::Got(idx, name, Err(f))
+                  }
+                  NetWorkItem::Exists(idx, name) =>
+                  NetWorkOutcome::Existed(idx, name, webdav_exists_with_hop(w, cfg, hop, worker_extra, traffic, name))
+                  NetWorkItem::Create(idx, name, data_imm) =>
+                  NetWorkOutcome::Created(
+                    idx,
+                    name,
+                    webdav_create_prepared_with_hop(w, cfg, hop, worker_extra, prefer_mu, traffic, name, data_imm.to_bytes()),
+                  )
+                  NetWorkItem::Delete(idx, name) =>
+                  NetWorkOutcome::Deleted(idx, name, webdav_delete_with_hop(w, cfg, hop, worker_extra, traffic, name))
+                  NetWorkItem::Stop => break
+                }
+                peak_mu.with_lock(fn(st : ConcurrencyTracker) -> Unit {
+                  st.cur = st.cur - 1
+                })
+                let _ = done_ch.send(out)
+              }
+            }
+          }
+          hop.close(w)
+        })
+      }
+
+      body_res = body(fn(effects : Array[seep::BlindEffect]) -> Result[(Array[seep::BlindEvent], Int), seep::SeepError] {
+        let n = effects.length()
+        if n == 0 {
+          return Ok(([], 0))
+        }
+        if n == 1 {
+          return exec_store_effects_seq(self, effects)
+        }
+        set_last_failure(last_err, None)
+        // Pre-ensure parent directories on the coordinator so workers never race on MKCOL.
+        let mut need_tmp_dir = false
+        let deleted_names : Array[String] = []
+        let mut pi = 0
+        while pi < n {
+          match effects[pi] {
+            seep::BlindEffect::Create(name, _) => {
+              self.invalidate_list_cache()
+              seep_result(recorded(last_err, fn() { self.ensure_parent_dirs(name) }))?
+              need_tmp_dir = true
+            }
+            seep::BlindEffect::Delete(name) => {
+              self.invalidate_list_cache()
+              deleted_names.push(name)
+            }
+            _ => ()
+          }
+          pi = pi + 1
+        }
+        if need_tmp_dir {
+          seep_result(recorded(last_err, fn() { self.ensure_parent_dirs(".tmp/blind.part") }))?
+        }
+
+        peak_mu.with_lock(fn(st : ConcurrencyTracker) -> Unit { st.peak = 0 })
+        let ordered : Array[Option[Result[seep::BlindEvent, StoreFailure]]] = []
+        for _ in 0..<n {
+          ordered.push(None)
+        }
+        let mut dispatched = 0
+        let mut received = 0
+        let mut had_seq = false
+        let mut i = 0
+        while i < n {
+          // Bound in-flight count strictly below chan_cap so neither work_ch nor done_ch can ever deadlock.
+          while dispatched - received >= chan_cap {
+            match store_net_outcome(ordered, done_ch.recv()) {
+              Ok(_) => ()
+              Err(f) => {
+                set_last_failure(last_err, Some(f))
+                return Err(f.to_seep())
+              }
+            }
+            received = received + 1
+          }
+          match effects[i] {
+            seep::BlindEffect::List(prefix, cursor, lim) => {
+              had_seq = true
+              match self.list_op(prefix, cursor, lim) {
+                Ok(page) => ordered[i] = Some(Ok(seep::BlindEvent::Listed(prefix, page)))
+                Err(f) => ordered[i] = Some(Err(f))
+              }
+            }
+            seep::BlindEffect::Get(name) => {
+              let _ = work_ch.send(NetWorkItem::Get(i, name))
+              dispatched = dispatched + 1
+            }
+            seep::BlindEffect::Exists(name) => {
+              let _ = work_ch.send(NetWorkItem::Exists(i, name))
+              dispatched = dispatched + 1
+            }
+            seep::BlindEffect::Create(name, data) => {
+              let _ = work_ch.send(NetWorkItem::Create(i, name, data.to_imm()))
+              dispatched = dispatched + 1
+            }
+            seep::BlindEffect::Delete(name) => {
+              let _ = work_ch.send(NetWorkItem::Delete(i, name))
+              dispatched = dispatched + 1
+            }
+            _ => ()
+          }
+          i = i + 1
+        }
+        while received < dispatched {
+          match store_net_outcome(ordered, done_ch.recv()) {
+            Ok(_) => ()
+            Err(f) => {
+              set_last_failure(last_err, Some(f))
+              return Err(f.to_seep())
+            }
+          }
+          received = received + 1
+        }
+        for dname in deleted_names {
+          forget_dir_tree(self.known_dirs, dname)
+        }
+        if had_seq && (need_tmp_dir || deleted_names.length() > 0) {
+          self.invalidate_list_cache()
+        }
+        let events : Array[seep::BlindEvent] = []
+        for slot in ordered {
+          match slot {
+            Some(Ok(ev)) => events.push(ev)
+            Some(Err(f)) => {
+              set_last_failure(last_err, Some(f))
+              return Err(f.to_seep())
+            }
+            None => ()
+          }
+        }
+        let mut wave_peak = peak_mu.with_lock(fn(st : ConcurrencyTracker) -> Int { st.peak })
+        if had_seq && wave_peak < 1 { wave_peak = 1 }
+        Ok((events, wave_peak))
+      })
+
+      for _ in 0..<limit {
+        let _ = work_ch.send(NetWorkItem::Stop)
+      }
+    })
+    body_res
   }
 }
 
@@ -1797,5 +2747,21 @@ impl seep::BlindStore for MailboxBlindStore {
 
   fn can_delete(self : MailboxBlindStore) -> Bool {
     self.inner.can_delete()
+  }
+}
+
+impl ConcurrentBlindStore for MailboxBlindStore {
+  fn supports_delete(self : MailboxBlindStore) -> Bool {
+    self.inner.can_delete()
+  }
+
+  fn with_effect_pool(
+    self : MailboxBlindStore,
+    _max_concurrent : Int,
+    body : ((Array[seep::BlindEffect]) -> Result[(Array[seep::BlindEvent], Int), seep::SeepError]) -> Result[Unit, BlindHostError],
+  ) -> Result[Unit, BlindHostError] {
+    body(fn(effects : Array[seep::BlindEffect]) -> Result[(Array[seep::BlindEvent], Int), seep::SeepError] {
+      exec_store_effects_seq(self, effects)
+    })
   }
 }

@@ -1320,8 +1320,30 @@ test('two edits with adjacent index ranges can still hide a key picture', async 
 test('a leading empty edit and one range ending on a B picture still allow copying', async () => {
   const name = 'empty-edit.mp4';
   await twoEdits(name, { gop: 25, bf: 3, first: null, length: 500, second: 1100 });
-  const out = await exported(name, edit([[900_000, 3_300_000]]));
+  const part = edit([[900_000, 3_300_000]]);
+  const out = await exported(name, part);
   assert.equal(out.copied, true);
+  const layers = await page.run(async (name, part) => {
+    const own = faulty({ decode: 'browser' });
+    try {
+      const seen = [];
+      own.exporter.worker.addEventListener('message', ({ data }) => {
+        if (data.fault === 'layers') seen.push(data.count);
+      });
+      own.fail('exporter', { fault: 'layers' });
+      const media = await own.open(await bytes(name));
+      try {
+        const result = await media.export(part, { sink: 'memory' });
+        await result.release();
+        return result.copied ? seen : [];
+      } finally {
+        await media.close();
+      }
+    } finally {
+      own.close();
+    }
+  }, name, part);
+  assert.deepEqual([...new Set(layers)], [1]);
   // The visible range is [1100, 4600) ms, pictures 28..114. To decode
   // the last B picture the browser also needs a later reference.
   const whole = await exported(name, {}, { copy: 'never' }, { decode: 'browser' });

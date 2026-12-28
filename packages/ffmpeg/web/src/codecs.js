@@ -1165,10 +1165,19 @@ export class Decoder {
   aheadUs = 0; // what is added to the times for the browser
   order = null;
 
-  constructor(config, { onPicture, onError, onMove }) {
+  constructor(config, { onPicture, onOriginal, onError, onMove }) {
     this.config = config;
     this.avcc = annexHeaders.get(config);
-    this.onPicture = onPicture;
+    // A bridge sets the output time itself. Give it the decoder's original frame:
+    // encoding a frame with two changes of timestamp can crash Safari.
+    this.onPicture = (picture) => {
+      const timestamp = picture.timestamp - this.aheadUs;
+      if (onOriginal) return onOriginal(picture, timestamp);
+      if (!this.aheadUs) return onPicture(picture);
+      const own = new VideoFrame(picture, { timestamp });
+      picture.close();
+      onPicture(own);
+    };
     this.onError = (error) => onError(browserError('decode', error));
     this.depth = config.codec.startsWith('hvc1') ? (hevcSpsInfo(config.description)?.maxReorder ?? 0) : null;
     this.decoder = this.ask(() => new VideoDecoder({ output: (picture) => this.came(picture), error: this.onError }));
@@ -1203,8 +1212,8 @@ export class Decoder {
     // The same time may be both visible and hidden on either side of an edit.
     // Reserve zero for references the browser must decode but never show.
     if (hidden && !this.aheadUs) throw browserError('decode', new Error('hidden picture missing from the index'));
-    if (!hidden) this.order?.sent.push(ptsUs);
     const timestamp = hidden ? 0 : ptsUs + this.aheadUs;
+    if (!hidden) this.order?.sent.push(timestamp);
     this.ask(() => this.decoder.decode(new EncodedVideoChunk({ type: key ? 'key' : 'delta', timestamp, duration: durationUs, data })));
     return true;
   }
@@ -1222,14 +1231,9 @@ export class Decoder {
   }
 
   came(picture) {
-    let own = picture;
-    if (this.aheadUs > 0) {
-      if (picture.timestamp === 0) return picture.close();
-      own = new VideoFrame(picture, { timestamp: picture.timestamp - this.aheadUs });
-      picture.close();
-    }
-    if (this.order === null) this.onPicture(own);
-    else this.order.add(own);
+    if (this.aheadUs && picture.timestamp === 0) return picture.close();
+    if (this.order === null) this.onPicture(picture);
+    else this.order.add(picture);
   }
 
   /** Until all its pictures have come. */

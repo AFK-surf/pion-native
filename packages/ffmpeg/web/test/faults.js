@@ -64,12 +64,18 @@ if (typeof VideoFrame !== 'undefined') {
   };
 }
 
+// Safari can crash when a decoder's picture gets two new timestamps before encoding.
+const layers = new WeakMap();
+
 // `slow-out`: each picture that the worker makes of FFmpeg's memory keeps it busy for `ms`.
 if (typeof VideoFrame !== 'undefined') {
   globalThis.VideoFrame = new Proxy(VideoFrame, {
     construct(...args) {
       for (const until = performance.now() + (armed.get('slow-out')?.ms ?? 0); performance.now() < until; );
-      return Reflect.construct(...args);
+      const picture = Reflect.construct(...args);
+      const source = args[1][0];
+      if (armed.has('layers') && source instanceof VideoFrame) layers.set(picture, (layers.get(source) ?? 0) + 1);
+      return picture;
     },
   });
 }
@@ -210,6 +216,7 @@ for (const name of ['instantiate', 'instantiateStreaming']) {
 if (typeof VideoEncoder !== 'undefined') {
   const { encode } = VideoEncoder.prototype;
   VideoEncoder.prototype.encode = function (picture, options) {
+    if (armed.has('layers') && layers.has(picture)) postMessage({ fault: 'layers', count: layers.get(picture) });
     if (armed.has('pictures')) {
       const copy = picture.clone();
       postMessage({ fault: 'encoded', picture: copy }, [copy]);

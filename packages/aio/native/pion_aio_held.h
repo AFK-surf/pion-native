@@ -95,7 +95,6 @@ static void helm_begin(int strict) {
   sched *s = t_sched;
   if (!RING_CAN_TAKE(s) || *takeover_lacks()) return;
   s->strict = strict;
-  pthread_sigmask(SIG_SETMASK, NULL, &s->signals);
   pthread_mutex_lock(&g_watch_lock);
   s->by = &t_helm;
   pthread_mutex_unlock(&g_watch_lock);

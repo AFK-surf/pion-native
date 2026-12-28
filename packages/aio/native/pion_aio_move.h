@@ -22,11 +22,19 @@
  * that has time left (`LAP_ROOM`), as many as make both the same. Only so many are ready at once, so that takes some looks, and
  * then both measure anew. Only one half as long again is too long, and only when it was so twice: moving costs, too. By the
  * time in use alone, a thread with thirty busy clients would look as full as one with three thousand. A thread with a seat in
- * several `Io`s tries them in turns. */
+ * several `Io`s tries them in turns.
+ *
+ * One that could be hired and is not there yet has all of its time left. So it is hired for that where nobody else has.
+ *
+ * As a rule somebody has to be left who can go on here. Two that wait for each other over the kernel, as both ends of a
+ * connection do, have a turn one after the other, and apart each would have to wake a thread for it. But where turns take long
+ * (`APART_TURN`) that is little, and two that compute have a core for each. There the kernel is asked before some are given away,
+ * since what it told of last is one that computed meanwhile. */
 #define LAP_LEAST 20000000  /* ns: no shorter than that is measured */
 #define LAP_MOST 100000000  /* and no longer */
 #define LAP_OLD (LAP_MOST + LAP_MOST / 2) /* so old a round says nothing any more */
 #define LAP_ROOM 640 /* of 1024: one that uses more of its time, but not all of it, takes no more tasks */
+#define APART_TURN 100000 /* ns: where turns last longer than that, a thread that has to be woken for each loses a tenth at most */
 
 #ifdef PION_AIO_TESTING
 /* `g_move_all`: the ring is asked in each turn, and each time one goes to anybody. */
@@ -201,10 +209,20 @@ static int fiber_leave(fiber *f) {
   pthread_mutex_unlock(&from->mu);
   return how;
 }
-/* The running one can go on already, but its stack is in use still.
- * The thread it goes to may be over by now, and its Io too: but not while a task of that Io is here which may go there. */
+/* The running one can go on already, but its stack is in use still. */
+static int may_leave(const sched *s, const fiber *f, const io_t *io) {
+  return f != s->cur && f->roams && !f->stays && f->as && f->of && !f->g && f->of->io == io;
+}
+/* Whether one of those that can go on here may go to `to`, or, if that is NULL, to a thread that is not there yet. Of several
+ * guests each may run its own tasks alone. */
+static int one_may_go(const sched *s, const io_t *io, const seat *to) {
+  const fiber *f = s->ready;
+  while (f && !(may_leave(s, f, io) && (!to || to->hired || f->of->in->root == to))) f = f->next;
+  return f != NULL;
+}
+/* The thread it goes to may be over by now, and its Io too: but not while a task of that Io is here which may go there. */
 static int may_move(const sched *s, const fiber *f) {
-  if (f == s->cur || !f->roams || f->stays || !f->as || !f->of || f->g || f->of->io != s->lap.io) return 0;
+  if (!may_leave(s, f, s->lap.io)) return 0;
   if (!s->lap.hired) return f->of->in->root == s->lap.to;
   int32_t n = atomic_load(&f->of->io->nhired);
   while (n-- > 0) if (atomic_load(&f->of->io->hired[n]) == s->lap.to) return 1;
@@ -252,11 +270,12 @@ static int even_in(sched *s, io_t *io, int64_t now, int64_t lap, int32_t *uneven
   const seat *best = NULL;
   int64_t least = 0, had = 0, n = 0;
   int32_t load = 0;
-  if (!atomic_load(&io->nhired)) return 0;
+  int again = 0;
+  HANDS(io, 1); /* who is refused a thread meanwhile relies on this one */
   mu_lock(&io->lock);
   /* While it closes, a thread it had hired may be over though its seat is there. */
   for (const seat *x = atomic_load(&io->closing) ? NULL : io->seats; x; x = x->next) {
-    if (x->on == s || !x->on) continue;
+    if (x->on == s || !x->on || (!takes_woken(x) && !one_may_go(s, io, x))) continue;
     int64_t at = atomic_load(&x->on->lap.told), given = atomic_load(&x->on->lap.given), one = atomic_load(&x->on->lap.ns);
     int32_t used = atomic_load(&x->on->lap.used);
     if (MOVE_ALL()) one = (now >> 4) % 7;
@@ -271,11 +290,17 @@ static int even_in(sched *s, io_t *io, int64_t now, int64_t lap, int32_t *uneven
     load = used;
     had = given;
   }
-  if (!best) n = 0;
+  int hire = !atomic_load(&io->closing) && atomic_load(&io->nhired) < atomic_load(&io->cores) - 1 && (!best || least || load);
+  if (hire) load = least = had = 0;
+  if (!best && !hire) n = 0;
   else if (MOVE_ALL()) n = 1;
   else if (!least) n = (int64_t)s->lap.tasks * (1024 - load) / (2048 - load);
   else if (lap > least + least / 2) n = s->lap.tasks * (lap - least) / (2 * lap);
   if (n > 0 && !MOVE_ALL() && !s->lap.uneven) { /* once may be an accident of the system's */
+    *uneven = 1;
+    n = 0;
+  }
+  if (n > 0 && hire && (!one_may_go(s, io, NULL) || !(best = seat_hire(io, &again)))) { /* the system may have none, or one is on its way */
     *uneven = 1;
     n = 0;
   }
@@ -286,12 +311,15 @@ static int even_in(sched *s, io_t *io, int64_t now, int64_t lap, int32_t *uneven
     s->lap.give = (int32_t)n;
   } else n = 0; /* or somebody else gives it some */
   mu_unlock(&io->lock);
+  if (again) seat_call(io);
+  HANDS(io, -1);
   return n > 0;
 }
 #ifdef PION_AIO_TESTING
 /* Of 100 tasks that each wait 10 ms for a turn so many would go from here, and to the how manieth (`to`) of the `n` other threads
- * of the Io in which this one took its last seat, if those had just told so (a round in us, so much of their time in use), and
- * (`again`) for the second time. -1: there are not so many. All of them sleep meanwhile, and nothing does go. */
+ * of the Io in which this one took its last seat, or to one that is hired for them (`n`), if those had just told so (a round in us,
+ * so much of their time in use), and (`again`) for the second time. -1: there are not so many. All of them sleep meanwhile, and
+ * nothing does go. */
 int32_t pion_aio_test_even(const int32_t (*told)[2], int32_t n, int32_t again, int32_t *to);
 int32_t pion_aio_test_even(const int32_t (*told)[2], int32_t n, int32_t again, int32_t *to) {
   CALL(WAITS);
@@ -312,8 +340,9 @@ int32_t pion_aio_test_even(const int32_t (*told)[2], int32_t n, int32_t again, i
   }
   s->lap.tasks = 100;
   s->lap.uneven = again;
+  if (!s->ready) sched_ask(s, 0); /* as `sched_share` does */
   if (even_in(s, io, now, 10000000, &uneven)) goes = s->lap.give;
-  *to = -1;
+  *to = goes ? n : -1;
   for (int32_t i = 0; i < n; i++) {
     if (goes && all[i] == s->lap.to->on) *to = i;
     atomic_store(&all[i]->lap.told, 0);
@@ -348,7 +377,7 @@ static void sched_share(sched *s) {
   }
   if (s->lap.give > 0) {
     if (now < s->lap.until && !MOVE_ALL()) {
-      if (s->nready >= 2) sched_give(s, s->lap.give);
+      if (s->nready >= (s->lap.apart ? 1 : 2)) sched_give(s, s->lap.give);
       if (s->lap.give > 0) return;
     }
     lap_begin(s, now);
@@ -367,6 +396,8 @@ static void sched_share(sched *s) {
   atomic_store(&s->lap.ns, lap);
   atomic_store(&s->lap.used, full ? 1024 : used < 0 ? 0 : (int32_t)used);
   atomic_store(&s->lap.told, now);
+  s->lap.apart = lap > (int64_t)tasks * APART_TURN;
+  if (s->lap.apart && !s->ready && may_ask(s)) sched_ask(s, 0);
   if (lap || (MOVE_ALL() && s->nready >= 2)) sched_even(s, now, lap);
   else s->lap.uneven = 0;
   if (s->lap.give > 0) {

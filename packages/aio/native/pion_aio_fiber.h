@@ -223,7 +223,7 @@ struct sched {
   _Atomic int32_t paused;       /* it had nothing to do for a while since `soon_seen` looked at it last */
   sched *next;                  /* all of them, for `stall_watch`, which owns the rest of this line and the next */
   int64_t seen;
-  int32_t still;
+  int32_t still, keeps;         /* `keeps`: at two looks it had the same in its hand, see `keepers_call` */
   int64_t held_at;              /* the `switches` when it was seen with something in its hand (`soon_seen`), else -1 */
   int64_t held_beat;            /* the `switches` when it was looked at last, else -1 */
   void *alt;                    /* the stack for `out_of_stack` */
@@ -272,7 +272,7 @@ struct sched {
   struct { int64_t at, able; } marks[MARKS];
   fiber *timers;                /* whose time is over first */
   seat *seats;                  /* one for each Io with more cores that has a group here */
-  _Atomic int32_t seated;       /* whether it has any, for `stall_watch` */
+  _Atomic int64_t seated;       /* and for `stall_watch` the handle of the first one's, 0: it has none */
   int32_t nnew;                 /* so many of `ready` lay there and have not begun, see `fresh_begin` */
   int32_t odd;                  /* see `sched_next` */
   int16_t lock_pass, lock_vain; /* how many waits to let pass before looking on; how many next time */
@@ -293,10 +293,11 @@ struct sched {
     int64_t at, ran;            /* its last look, and so many turns since, see `lap_turn` */
     int64_t took[2], turns[2];  /* the time from look to look and the turns in it: 1 where somebody waited for one, 0 where nobody did, see `lap_look` */
     int64_t until;
-    int32_t tasks, idle;        /* of so many tasks; so often there was nothing to do */
+    int32_t tasks, idle;        /* of so many tasks; so often it slept, since there was nothing to do */
     uint32_t nth;               /* so many rounds, times `NUMBERS`, and its number */
     int32_t give, hired;        /* so many are still to go to `to`, before `until` */
     int32_t uneven;             /* by the last measure it should have given some away */
+    int32_t apart;              /* turns take long here, so the only one that can go on is given away, too */
     int32_t waits;              /* since its last look somebody waited while another one had a turn */
     const seat *to;
     const io_t *io;
@@ -320,8 +321,8 @@ struct sched {
   int64_t asks_told;            /* so many of `enters` because `soon_seen` said so (`sched_turn`) */
   int32_t looks_told;           /* so many looks at which it did, see `pion_aio_test_long` */
 #endif
-#ifdef HELD
-  sigset_t signals;             /* what its thread blocked as it began, and so does whoever goes on with it */
+#ifndef _WIN32
+  sigset_t signals;             /* what its thread blocked as it began, and so does whoever goes on with it, or is hired later for the same Io */
 #endif
 };
 /* Only the thread itself counts there, so that is no locked instruction. Others look whether it gets on. */
@@ -743,7 +744,7 @@ void *_AddressOfReturnAddress(void); /* clang has it built in there, and makes n
 #define GOES_UP_FROM() ((uintptr_t)__builtin_frame_address(0))
 #endif
 /* Around the call in which a thread waits. It counts `enters` right behind that, and only then goes on. */
-#define falls_asleep(s) atomic_store_explicit(&(s)->asleep, GOES_UP_FROM(), memory_order_relaxed)
+#define falls_asleep(s) ((s)->lap.idle++, atomic_store_explicit(&(s)->asleep, GOES_UP_FROM(), memory_order_relaxed))
 #define wakes_up(s) (atomic_store_explicit(&(s)->asleep, 0, memory_order_relaxed), atomic_signal_fence(memory_order_seq_cst))
 static void ring_ask(sched *s, int64_t wait);
 static void stacks_tidy(sched *s);
@@ -982,7 +983,6 @@ PLAINLY void fiber_some(sched *s, int over, const int cores) { /* `cores`: the t
     }
     if (cores) {
       int64_t from = s->talks ? now_ns() : 0;
-      s->lap.idle++;
       if (!atomic_load_explicit(&s->rests, memory_order_relaxed)) sched_rests(s, 1);
       do sched_idle(s); while (!s->ready && !sched_next(s));
       sched_busy(s);
@@ -1684,6 +1684,9 @@ int64_t pion_aio_test_watch_calls(void);
 int64_t pion_aio_test_watch_calls(void) { return atomic_load(&g_watch_calls); }
 #define LOOK_NOW() atomic_load(&g_look_now)
 #define LOOKS_NOW() atomic_store(&g_look_now, 0)
+/* It looks at an `Io`, which may be over before it lets go of it (`seat_kept`). Whoever counts what is open waits for that. */
+static _Atomic int g_has_an_io;
+#define HAS_AN_IO(is) atomic_store(&g_has_an_io, is)
 /* From here on that thread sleeps for so long, instead of a second, while nobody has anything to do. */
 static _Atomic int64_t g_second = 1000000000;
 #define SECOND() atomic_load(&g_second)
@@ -1736,6 +1739,7 @@ int32_t pion_aio_test_look_told(void) {
 #else
 #define LOOK_NOW() 0
 #define LOOKS_NOW() ((void)0)
+#define HAS_AN_IO(is) ((void)0)
 #define SECOND() 1000000000
 #endif
 /* With `g_watch_lock`: until then, or until something changed. `soon`: only until its next look, which on macOS it does not
@@ -1776,12 +1780,14 @@ static int may_ask(const sched *s) {
   return s->wake_fd >= 0;
 #endif
 }
+static void seat_kept(int64_t io);
 /* With `g_watch_lock`. A thread that sleeps looks what the others keep, when one of them seems to do so. What comes back: so many
  * threads are held up, and others have to go on with their tasks. */
 static int soon_seen(void) {
   int kept = 0, runs = 0, held = 0;
   atomic_store(&g_brisk, 0); /* first: whoever goes on then looks at it */
   for (sched *s = g_watched; s; s = s->next) {
+    s->keeps = 0;
     if (seems_idle(s)) {
       s->held_at = s->held_beat = -1;
       continue;
@@ -1789,15 +1795,22 @@ static int soon_seen(void) {
     int paused = atomic_exchange(&s->paused, 0); /* first: what comes behind that counts at the next look */
     int64_t beat = SWITCHES(s), had = s->held_beat;
     s->held_beat = beat;
-    /* Few turns since the last look, and it had something to do all the time: so they take long there. Its thread asks the kernel at each of
-     * the next ones (`sched_turn`), and measures them from the next one on, not only once 64 are over (`turns_over`). */
-    if (had != -1 && beat - had < 64 && !paused && may_ask(s)) { SHARE_AT(s, 0); UNASK(s, LONG_TURNS); }
+    /* Few turns since the last look. So it measures them from the next one on, and looks whom it could give away, not only once 64 are over
+     * (`sched_share`). If it had something to do all the time they take long, and it asks the kernel at each of the next ones (`sched_turn`). */
+    if (had != -1 && beat - had < 64) {
+      SHARE_AT(s, 0);
+      if (!paused && may_ask(s)) UNASK(s, LONG_TURNS);
+    }
 #ifdef HELD
     held += helm_seen(s, beat == had);
 #endif
     int has = atomic_load(&s->soon) && !atomic_load(&s->robbed);
     runs = 1;
-    kept |= has && s->held_at == beat;
+    s->keeps = has && s->held_at == beat;
+    kept |= s->keeps;
+#ifdef HELD
+    if (s->wants) s->keeps = 0; /* whoever comes for that one goes on with what it has in its hand, too */
+#endif
     s->held_at = has ? beat : -1;
   }
   if (runs) atomic_store(&g_brisk, 1);
@@ -1807,6 +1820,20 @@ static int soon_seen(void) {
   for (sched *s = g_watched; kept && s; s = s->next)
     if (atomic_load(&s->rests)) { atomic_store(&s->find, 1); sched_poke(s); }
   return held;
+}
+/* With `g_watch_lock`, but not while it hires: for each of those another thread is needed, and maybe nobody sleeps who could be it. */
+static void keepers_call(void) {
+  for (sched *s = g_watched; s;) {
+    if (!s->keeps) { s = s->next; continue; }
+    int64_t io = atomic_load(&s->seated);
+    s->keeps = 0;
+    pthread_mutex_unlock(&g_watch_lock);
+    HAS_AN_IO(1);
+    seat_kept(io);
+    HAS_AN_IO(0);
+    pthread_mutex_lock(&g_watch_lock);
+    s = g_watched; /* that one may be gone by now */
+  }
 }
 static void *stall_watch(void *v) {
   (void)v;
@@ -1822,6 +1849,7 @@ static void *stall_watch(void *v) {
         g_watch_next = now + HELD_MOST;
         (void)held;
 #endif
+        keepers_call();
       }
       int soon = atomic_load(&g_brisk);
       int64_t at = soon && g_watch_next < end ? g_watch_next : end;

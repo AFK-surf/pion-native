@@ -2,13 +2,11 @@
  * of `pion_aio_fiber_test.h`. Each of these is red without the line that it is for. Where a time is measured it is the least of
  * several rounds: the system takes a thread its turn away now and then, but not each time. And how fast this machine is decides
  * about nothing: a test that needs a quick task says that it is one (`pion_aio_test_quick`). */
-int32_t pion_aio_test_here(int32_t what), pion_aio_test_brisk(void), pion_aio_test_slow(int32_t were, int64_t turns, int64_t took);
+int32_t pion_aio_test_brisk(void), pion_aio_test_slow(int32_t were, int64_t turns, int64_t took);
 int64_t pion_aio_test_unstuck(void), pion_aio_test_woken_looks(void), pion_aio_test_watch_calls(void), pion_aio_test_left(void);
 int64_t pion_aio_test_guest_looks(void);
 void pion_aio_test_doze(int64_t ns), pion_aio_test_rob(int32_t yes), pion_aio_test_quick(int32_t yes), pion_aio_test_get_on(int32_t yes);
 void pion_aio_test_second(int64_t ns), pion_aio_test_soon(int64_t *out), pion_aio_test_ready_next(void);
-enum { HERE_IDLE, HERE_LOOKS, HERE_DOZES, HERE_HAND, HERE_RING, HERE_PACE, HERE_SLOW, HERE_TALKS, HERE_GAVE_UP, HERE_LACKS, HERE_FRESH, HERE_TAKEN, HERE_ASLEEP, HERE_LASTS, HERE_NTH };
-#define HERE(what) pion_aio_test_here(HERE_##what) /* threads of this Io with nothing to do, and so on; of this thread; of this task */
 enum { IS_QUICK = 1, IS_LONG };
 static void computes_for(int64_t us) { for (int64_t end = now_us() + us; now_us() < end;) {} }
 static void gives_way(chan *none) { int64_t v; IS(__wrap_pion_chan_recv_timeout(none, 0, &v), -1); } /* the others go first */
@@ -456,27 +454,32 @@ static void test_woken_slower(int64_t io, int among) {
   if (getenv("SHOW")) fprintf(stderr, "slower: known after %lld, among %d\n", (long long)least, among);
 }
 /* Where each computes before it wakes the other one, and stops right after that, the tasks are quick, but turns take long at
- * their thread: whom one wakes is for whoever comes first, not in the hand. The limit is not the same in both directions. */
+ * their thread: whom one wakes is for whoever comes first, not in the hand. And one that waits at another thread stays there
+ * (`apart`). The limit is not the same in both directions. A thread that gets one of them for the first time, however late, does
+ * not know yet how long turns take there. */
 static void computes_first(fjob *j) {
   int64_t v;
   for (int i = 0; i < 300; i++) {
     if (i || !j->nth) IS(__wrap_pion_chan_recv(j->in, &v), 1);
     computes_for(LONG_ENOUGH);
     IS(__wrap_pion_chan_send(j->out, 1), 1);
-    if (i < 200) continue;
-    IS(HERE(SLOW), 1);
+    if (!HERE(SLOW) || HERE(PACE) != IS_QUICK) continue;
     IS(HERE(HAND), 0);
-    j->got += HERE(PACE) == IS_QUICK;
+    if (!j->limit || !HERE(RING)) j->got++;
+    else UNTIL(!HERE(RING)); /* somebody comes for it, and from then on each has a thread */
   }
 }
-static void test_woken_slow_turns(int64_t io) {
-  chan *c[2] = {CHAN(2), CHAN(2)};
-  fjob j[2];
-  IS(pion_aio_group_enter(io), 0);
-  for (int i = 0; i < 2; i++) { j[i] = (fjob){.f = computes_first, .io = io, .in = c[i], .out = c[i ^ 1], .nth = i}; fgo(&j[i]); }
-  pion_aio_group_exit();
-  CHECK(j[0].got + j[1].got > 0);
-  for (int i = 0; i < 2; i++) pion_rc_dec(c[i]);
+static void test_woken_slow_turns(int64_t io, int apart) {
+  for (int64_t seen = 0, round = 0; seen < 100; round++) {
+    SAY_WHY(round == 10, "a quick one woke another where turns take long only %lld times\n", (long long)seen);
+    chan *c[2] = {CHAN(2), CHAN(2)};
+    fjob j[2];
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < 2; i++) { j[i] = (fjob){.f = computes_first, .io = io, .in = c[i], .out = c[i ^ 1], .nth = i, .limit = apart}; fgo(&j[i]); }
+    pion_aio_group_exit();
+    for (int i = 0; i < 2; i++) { seen += j[i].got; pion_rc_dec(c[i]); }
+  }
+  if (apart) return;
   IS(pion_aio_test_slow(0, 100, 499), 0);
   IS(pion_aio_test_slow(0, 100, 500), 1);
   IS(pion_aio_test_slow(1, 100, 125), 1);
@@ -663,8 +666,8 @@ static void test_woken_last_guest(int64_t io) {
 }
 /* Of two guests one only waits, and looks, since a task of its own lies at a hired thread that gets on. A task of the other one's
  * wakes one, has it in its hand and computes. The guest that looks may not take that one, so a hired thread with nothing to do has
- * to look instead. Here it begins with all others busy: so it is that guest that looks. */
-typedef struct { chan *to; _Atomic int held, free, lies, waits, ran, over; } two_guests;
+ * to look instead. That task is started with all others busy and this guest asleep: so it is the one that is called to look. */
+typedef struct { chan *to; _Atomic int held, free, begun, lies, waits, ran, over; } two_guests;
 static void lies_there(fjob *j) { j->got = 1; }
 static void is_held(fjob *j) {
   two_guests *g = (two_guests *)(uintptr_t)j->a;
@@ -674,6 +677,8 @@ static void is_held(fjob *j) {
 static void has_one_there(fjob *j) {
   two_guests *g = (two_guests *)(uintptr_t)j->a;
   fjob k = {.f = lies_there, .io = j->io};
+  atomic_store(&g->begun, 1);
+  UNTIL(HERE(ASLEEP) == 1);
   IS(pion_aio_group_enter(j->io), 0);
   pion_aio_test_get_on(1);
   fgo(&k);
@@ -686,7 +691,7 @@ static void *only_looks(void *p) {
   fjob *of = p, j = {.f = has_one_there, .io = of->io, .a = of->a};
   IS(pion_aio_group_enter(of->io), 0);
   fgo(&j);
-  UNTIL(atomic_load(&((two_guests *)(uintptr_t)of->a)->lies)); /* so that begins at a hired thread */
+  UNTIL(atomic_load(&((two_guests *)(uintptr_t)of->a)->begun)); /* at a hired thread */
   pion_aio_group_exit();
   return NULL;
 }
@@ -716,22 +721,130 @@ static void has_it_in_hand(fjob *j) {
   atomic_store(&g->over, 1);
   pion_aio_stay(-1);
 }
-static void test_woken_two_guests(int64_t io) {
+static void with_two_guests(int64_t io, int n, void (*wakes)(fjob *)) { /* `n` hired ones have something to do */
   two_guests g = {.to = CHAN(1)};
   fjob j[8], of = {.io = io, .a = (int64_t)(uintptr_t)&g};
-  int n = g_cores - 2;
   pthread_t t;
-  meet(&(fjob){.io = io});
   IS(pion_aio_group_enter(io), 0);
   for (int i = 0; i < n; i++) { j[i] = (fjob){.f = is_held, .io = io, .a = of.a}; fgo(&j[i]); }
   UNTIL(atomic_load(&g.held) == n);
   CHECK(!pthread_create(&t, NULL, only_looks, &of));
   UNTIL(atomic_load(&g.lies));
-  for (int i = n; i < n + 2; i++) { j[i] = (fjob){.f = i == n ? has_it_in_hand : lies_in_hand, .io = io, .a = of.a}; fgo(&j[i]); }
+  for (int i = n; i < n + 2; i++) { j[i] = (fjob){.f = i == n ? wakes : lies_in_hand, .io = io, .a = of.a}; fgo(&j[i]); }
   pion_aio_group_exit();
   CHECK(!pthread_join(t, NULL));
   pion_aio_test_get_on(0);
   pion_rc_dec(g.to);
+}
+static void test_woken_two_guests(int64_t io) {
+  meet(&(fjob){.io = io});
+  with_two_guests(io, g_cores - 2, has_it_in_hand);
+}
+/* Here just one was hired, and is at something. So nobody sleeps who could look instead of that guest, but one more can be hired,
+ * and it is that guest which has to do it: all others see that somebody looks. */
+static void lays_it_there(fjob *j) {
+  two_guests *g = (two_guests *)(uintptr_t)j->a;
+  pion_aio_stay(1);
+  while (!atomic_load(&g->waits)) IS(pion_aio_sleep(j->io, 0), 0);
+  IS(HERE(IDLE), 1);
+  IS(HERE(LOOKS), 1);
+  pion_aio_test_quick(0);
+  IS(__wrap_pion_chan_send(g->to, 1), 1);
+  UNTIL(atomic_load(&g->ran));
+  atomic_store(&g->over, 1);
+  pion_aio_stay(-1);
+}
+static void test_woken_guest_hires(void) {
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 10);
+  with_two_guests(io, 0, lays_it_there);
+  IS(pion_aio_shutdown(io), 0);
+}
+/* A thread that could be hired counts as one that sleeps, for what was woken, too. At first there is one, which takes all of these
+ * tasks, since each waits before the next one begins. Then the first of them wakes the others, and none ends before all are at it:
+ * so each needs a thread of its own. */
+typedef struct { chan *first, *rest; int hired, guest; _Atomic int wait, run; } several;
+static void needs_a_core(fjob *j) {
+  several *w = (several *)(uintptr_t)j->a;
+  int64_t v;
+  atomic_fetch_add(&w->wait, 1);
+  IS(__wrap_pion_chan_recv(j->nth ? w->rest : w->first, &v), 1);
+  for (int i = 1; !j->nth && i < g_cores; i++) IS(__wrap_pion_chan_send(w->rest, 1), 1);
+  atomic_fetch_add(&w->run, 1);
+  UNTIL(atomic_load(&w->run) >= g_cores);
+}
+static void test_woken_hires(void) {
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 10);
+  several w = {.first = CHAN(1), .rest = CHAN(4)};
+  fjob j[4];
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < g_cores; i++) {
+    j[i] = (fjob){.f = needs_a_core, .io = io, .a = (int64_t)(uintptr_t)&w, .nth = i};
+    fgo(&j[i]);
+    UNTIL(atomic_load(&w.wait) > i && HERE(ASLEEP));
+  }
+  IS(__wrap_pion_chan_send(w.first, 1), 1);
+  pion_aio_group_exit();
+  pion_rc_dec(w.first);
+  pion_rc_dec(w.rest);
+  IS(pion_aio_shutdown(io), 0);
+}
+/* It wakes one and goes on for long. Where nobody knows that yet, and nobody sleeps, that one lies where a thread is hired for it at
+ * once. But where all that it did before was quick (`nth`) it lies in its hand, and shows nowhere. */
+static void goes_on_for_long(fjob *j) {
+  several *w = (several *)(uintptr_t)j->a;
+  pion_aio_test_quick(j->nth ? 1 : -1);
+  IS(HERE(PACE), j->nth);
+  UNTIL(HERE(IDLE) == w->guest);
+  IS(__wrap_pion_chan_send(w->rest, 1), 1);
+  IS(HERE(HAND), j->nth);
+  UNTIL(atomic_load(&w->run));
+}
+static void is_run_there(fjob *j) {
+  several *w = (several *)(uintptr_t)j->a;
+  int64_t v;
+  j->got = this_thread();
+  atomic_fetch_add(&w->wait, 1);
+  IS(__wrap_pion_chan_recv(w->rest, &v), 1);
+  CHECK(this_thread() != j->got);
+  IS(HERE(NTH), w->hired);
+#ifndef _WIN32
+  sigset_t now;
+  IS(pthread_sigmask(SIG_SETMASK, NULL, &now), 0);
+  CHECK(sigismember(&now, SIGUSR2) && !sigismember(&now, SIGUSR1) && !sigismember(&now, SIGSEGV));
+#endif
+  atomic_store(&w->run, 1);
+}
+/* `stall_watch` hires one for what lies in a hand, also while another guest sleeps, which may not take it. That thread blocks what the
+ * first one does, or as the first one of all (`hired` is 0) what the guest does, as if one of the program's had hired it: not all signals, as whoever began it. */
+static void test_woken_hires_late(int quick, int hired, int guest) {
+#ifndef _WIN32
+  sigset_t one, had;
+  sigemptyset(&one);
+  sigaddset(&one, SIGUSR2);
+  IS(pthread_sigmask(SIG_BLOCK, &one, &had), 0);
+#endif
+  int64_t io = (pion_aio_open)(PION_AIO_FIBERS, 10, hired + 2); /* room for that one and no other: should the system hold it up, the next look would hire one more, which may come first */
+  several w = {.rest = CHAN(1), .hired = hired, .guest = guest};
+  fjob j[2], of = {.io = io, .in = CHAN(1)};
+  pthread_t t;
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 2; i++) j[i] = (fjob){.f = i ? goes_on_for_long : is_run_there, .io = io, .a = (int64_t)(uintptr_t)&w, .waits = !hired, .nth = quick};
+  fgo(&j[0]);
+  while (!hired && !atomic_load(&w.wait)) IS(pion_aio_sleep(io, 1), 0); /* nobody was called for it: this thread runs both */
+  UNTIL(atomic_load(&w.wait) && HERE(ASLEEP) == hired);
+  if (guest) CHECK(!pthread_create(&t, NULL, only_waits, &of));
+  UNTIL(HERE(ASLEEP) == hired + guest);
+  fgo(&j[1]);
+  if (hired) UNTIL(atomic_load(&w.run)); /* this one does not take it */
+  pion_aio_group_exit();
+  if (guest) IS(__wrap_pion_chan_send(of.in, 1), 1);
+  if (guest) CHECK(!pthread_join(t, NULL));
+  pion_rc_dec(of.in);
+  pion_rc_dec(w.rest);
+  IS(pion_aio_shutdown(io), 0);
+#ifndef _WIN32
+  IS(pthread_sigmask(SIG_SETMASK, &had, NULL), 0);
+#endif
 }
 /* Once its thread has a seat in one more Io nothing lies in its hand any more (`soon_none`), not even what it put there before
  * that: nobody could tell whose it is. After it left there it is as before. */
@@ -856,11 +969,19 @@ static void test_woken(int64_t io) {
   RUN(test_woken_calm(io, 1));
   RUN(test_woken_slower(io, 0));
   RUN(test_woken_slower(io, 400));
+  RUN(test_woken_slow_turns(io, 1));
   RUN(test_woken_watch(io));
   RUN(test_woken_watch_in_time(io));
   RUN(test_woken_robbed());
   RUN(test_woken_once(io));
   if (g_cores > 2) RUN(test_woken_two_guests(io));
+  if (g_cores > 2) RUN(test_woken_guest_hires());
+  if (g_cores > 2) RUN(test_woken_hires());
+  if (g_cores > 2) RUN(test_woken_hires_late(0, 1, 0));
+  if (g_cores > 2) RUN(test_woken_hires_late(1, 1, 0));
+  if (g_cores > 2) RUN(test_woken_hires_late(1, 1, 1));
+  if (g_cores > 2) RUN(test_woken_hires_late(0, 0, 0));
+  if (g_cores > 2) RUN(test_woken_hires_late(1, 0, 0));
   /* and where the system has no thread for a second core, so that everything stays here */
   int64_t own = pion_aio_open(PION_AIO_FIBERS, 200);
   int32_t cores = g_cores;
@@ -871,7 +992,7 @@ static void test_woken(int64_t io) {
   RUN(test_woken_two_rings());
   RUN(test_woken_circle(own));
   RUN(test_woken_calm(own, 0));
-  RUN(test_woken_slow_turns(own));
+  RUN(test_woken_slow_turns(own, 0));
   RUN(test_woken_second_seat(own));
   g_cores = 1; /* what this asks for it can rightly ask here, too */
   RUN(test_fiber_among_pairs(own, 2, 0));

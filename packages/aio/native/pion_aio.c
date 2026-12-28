@@ -454,7 +454,8 @@ typedef struct {
   uint32_t waits; /* of the pool, in us: since when the `jobs` wait, as whoever brought more of them saw it. 0: nobody did since the last was taken */
   seat *seats;     /* one for each that does */
   seat *_Atomic *hired; /* those of its own, `cores` - 1 places */
-  _Atomic int32_t nhired, nfresh, nidle, watched;
+  _Atomic int32_t nhired, nfresh, watched;
+  _Atomic int32_t nidle; /* threads that have nothing to do, and those that could still be hired: whoever has something for one calls it all the same */
   _Atomic int32_t laid; /* 0: nothing lies in the ring of any seat, see `woken_sees` */
   _Atomic int32_t dozes; /* the one that looks sleeps until it is time to look again */
   _Atomic int32_t guests; /* so many of the seats are no hired thread's. Changes under the lock */
@@ -465,6 +466,9 @@ typedef struct {
   _Atomic int32_t brief; /* the last task that told was over without ever waiting, on whichever thread */
   int8_t alone; /* of the pool, and here since there was room: so many of those that were taken last came alone, about. See `pool_took` */
   _Atomic int64_t lasts; /* what idle threads take from others keeps them busy for so many ns, about; 0: they took nothing yet */
+#ifndef _WIN32
+  sigset_t signals; /* what the last guest blocked that came while nobody was hired. Under the lock */
+#endif
   /* fake */
   fobj *fakes;
   int32_t *order, order_len;
@@ -3246,6 +3250,7 @@ static int64_t io_new(int32_t mode, int32_t no_ring, int32_t strict, int32_t tas
   io->max_tasks = tasks;
   if (cores > 1) io->hired = calloc((size_t)cores - 1, sizeof *io->hired); /* else it uses one */
   atomic_store(&io->cores, cores);
+  atomic_store(&io->nidle, cores > 1 ? cores - 1 : 0);
   io->max_threads = mode == PION_AIO_THREADS ? tasks : tasks < 32 ? tasks : 32;
   io->order = order;
   io->order_len = order_len;
@@ -3679,7 +3684,7 @@ void pion_aio_group_exit(void) {
   mu_unlock(&io->lock);
 #ifdef FIBERS
   if (calls) {
-    seat_call(io, 0);
+    seat_call(io);
     HANDS(io, -1);
   }
 #endif
@@ -4925,6 +4930,9 @@ int32_t pion_aio_test_saved(void) {
 }
 #endif
 int32_t pion_aio_test_open_handles(void) {
+#ifdef FIBERS
+  while (atomic_load(&g_has_an_io)) pause_us(20);
+#endif
   mu_lock(&g_table_lock);
   int32_t n = g_used - 1 - g_nfree;
 #ifdef FIBERS

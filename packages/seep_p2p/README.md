@@ -25,6 +25,7 @@ Drive the network layer via `poll(w, now_us) -> Array[NetEvent]` and
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.2.11 | Each stream fragment produced a separate receive event. | Adjacent data on one stream can arrive in a single event of up to 256 KiB, with byte order and stream closure preserved. | Nothing. |
 | 0.2.10 | Pinned `udp` 0.1.12, `tcp` 0.1.5, `quic` 0.3.34, `tls13` 0.6.13, and `crypto` 0.8.10 | Requires `udp` >= 0.1.13, `tcp` >= 0.1.6, `quic` >= 0.3.35, `tls13` >= 0.6.14, and aligns `pion-packages` pins to `fb7a8d73` (including `crypto` 0.8.11) | Update dependencies together |
 | 0.2.9 | `NetDriver::register_poller` watched only the UDP socket and polled relay TCP on 5 ms / 50 ms timers | Relay TCP streams and dials attach to the host `UdpPoller` using the same token; idle relay connections avoid 200 Hz timer polling | Event loops sharing `UdpPoller` may now receive `udp::EVENT_WRITE` on the transport token and `udp::EVENT_WAKE` (`token = -1`) from relay dials, and should call `poll` whenever `wait` returns |
 | 0.2.9 | LAN probes used the default multicast route and shared the listener port for replies | `NetDriver` sends probes on joined IPv4 interfaces and sends unicast replies from the same exclusive ephemeral port, so same-host instances sharing UDP 41777 each receive their own replies and confirmations | Use the same API |

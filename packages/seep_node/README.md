@@ -88,6 +88,8 @@ change at any time, and a connection that moves to another path goes by the limi
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.1.13 | Where both sides had opened a stream for the same group, as after a peer had come back, `next_timeout_us` went on naming a time that had passed for as long as the connection lasted. A loop that waits until that time never slept and kept one core busy. | It names the time of the next thing that is due. | Nothing. |
+| 0.1.13 | Hosted groups depended on their caller to poll for worker completions. | Hosted groups can bind their workers to the node poller and provide a fallback deadline. | Supply the optional waker and polling callbacks when attaching a group. |
 | 0.1.12 | Pinned `seep_p2p` 0.2.9, `seep_runtime` 0.4.10, `udp` 0.1.12, `seep` 0.5.4, `quic` 0.3.34, and `tls13` 0.6.13 | Requires `seep_p2p` >= 0.2.10, `seep_runtime` >= 0.4.11, `udp` >= 0.1.13, `seep` >= 0.5.5, `quic` >= 0.3.35, `tls13` >= 0.6.14, and aligns `pion-packages` pins to `fb7a8d73` | Update dependencies together |
 | 0.1.11 | The loopback throughput test accepted 800 KB/s | The socket budget test requires 4,000 KB/s to catch loopback throughput regressions | No application changes |
 | 0.1.8 | The app could not tell when a newer session took over a packet relay connection. | `take_replaced_relays` drains the most recent 64 replaced relay URLs. | Read the queue after polling if the app needs to tell the user. |

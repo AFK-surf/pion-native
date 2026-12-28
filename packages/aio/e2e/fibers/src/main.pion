@@ -692,20 +692,29 @@ fn crowd(w : World, cores : Int) -> Unit {
   }
   burst(3)
   let was = measure()
-  burst(10)
-  let mut now = measure()
-  let fits = fn(a : Array[Int64]) {
-    a[0] < was[0] + 3000L && a[1] < was[1] + 100L && a[2] < was[2] + 20L && a[3] == was[3] && a[4] == was[4]
+  let others = fn(a : Array[Int64]) {
+    a[1] < was[1] + 100L && a[2] < was[2] + 20L && a[3] == was[3] && a[4] == was[4]
   }
-  // A slow kernel may still be unmapping the stacks.
-  let until = clock_monotonic_us() + 10000000L
-  while !fits(now) && clock_monotonic_us() < until {
-    sleep_ms(w, 100)
-    now = measure()
+  // What stays behind does so each time. The system's allocator, too, takes some memory for good when it first needs it (on macOS up to
+  // 3 MB, sooner or later), but that ends: so then once more from there.
+  for left in [2, 1, 0] {
+    burst(10)
+    let mut now = measure()
+    // A slow kernel may still be unmapping the stacks.
+    let until = clock_monotonic_us() + 10000000L
+    while !others(now) && clock_monotonic_us() < until {
+      sleep_ms(w, 100)
+      now = measure()
+    }
+    let said = "KB " + was[0].to_string() + " -> " + now[0].to_string() + ", MB of addresses " + was[1].to_string() + " -> " + now[1].to_string() + ", mappings " + was[2].to_string() + " -> " + now[2].to_string() + ", descriptors " + was[3].to_string() + " -> " + now[3].to_string() + ", threads " + was[4].to_string() + " -> " + now[4].to_string()
+    io_println(w, "crowd: " + said)
+    let fits = now[0] < was[0] + 3000L
+    expect(others(now) && (fits || left > 0), "something stayed: " + said)
+    if fits {
+      break
+    }
+    was[0] = now[0]
   }
-  let said = "KB " + was[0].to_string() + " -> " + now[0].to_string() + ", MB of addresses " + was[1].to_string() + " -> " + now[1].to_string() + ", mappings " + was[2].to_string() + " -> " + now[2].to_string() + ", descriptors " + was[3].to_string() + " -> " + now[3].to_string() + ", threads " + was[4].to_string() + " -> " + now[4].to_string()
-  io_println(w, "crowd: " + said)
-  expect(fits(now), "something stayed: " + said)
 }
 
 fn deep(n : Int) -> Int {

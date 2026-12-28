@@ -3997,12 +3997,18 @@ static void test_first_port(int64_t (*connect_it)(int64_t, int32_t)) {
   int64_t io = io_open(4);
   while (!just_ended(first, l)) first++;
   CHECK(just_ended(65534, l));
-  for (int i = 0; pion_aio_test_ports_refused() == before;) { /* another program may take that port before us */
-    do CHECK(i++ < 100000); while (next_port() != 65533);
-    int64_t h = connect_it(io, ntohs(a.sin_port));
-    CHECK(h > 0);
-    closesocket(accept(l, NULL, NULL));
-    pion_aio_close(io, h);
+  /* Each connect takes a port, so one of these comes to 65534, whichever ports before that Windows passes by: the tests before this leave some 1,400
+   * connections that just ended. When somebody else is the one that comes to it, they go round once more. */
+  for (int round = 1; pion_aio_test_ports_refused() == before; round++) {
+    SAY_WHY(round % 8 == 0, "went past 65534 %d times, but was never refused\n", round - 1);
+    int port = 0;
+    for (int i = 0; port < 65400; i++) { CHECK(i < 100000); port = next_port(); }
+    for (int i = 65535 - port; i > 0 && pion_aio_test_ports_refused() == before; i--) {
+      int64_t h = connect_it(io, ntohs(a.sin_port));
+      CHECK(h > 0);
+      closesocket(accept(l, NULL, NULL));
+      pion_aio_close(io, h);
+    }
   }
   closesocket(l);
   IS(pion_aio_shutdown(io), 0);

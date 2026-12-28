@@ -2578,7 +2578,14 @@ static int check_copied(const AVStream *in, AVPacket *p) {
     if (is_far_ts(p->pts, in) || is_far_ts(p->dts, in) || is_far_ts(p->duration, in)) {
         return AVERROR_INVALIDDATA;
     }
-    if (av_packet_get_side_data(p, AV_PKT_DATA_NEW_EXTRADATA, NULL) != NULL || av_packet_get_side_data(p, AV_PKT_DATA_PARAM_CHANGE, NULL) != NULL) {
+    size_t n = 0;
+    const uint8_t *headers = av_packet_get_side_data(p, AV_PKT_DATA_NEW_EXTRADATA, &n);
+    const AVCodecParameters *par = in->codecpar;
+    if (headers != NULL && n == (size_t)par->extradata_size && memcmp(headers, par->extradata, n) == 0) {
+        av_packet_side_data_remove(p->side_data, &p->side_data_elems, AV_PKT_DATA_NEW_EXTRADATA); // 0006-mov-edit-descriptions.patch
+        headers = NULL;
+    }
+    if (headers != NULL || av_packet_get_side_data(p, AV_PKT_DATA_PARAM_CHANGE, NULL) != NULL) {
         return AVERROR_PATCHWELCOME; // the file has room for the codec's headers once
     }
     return 0;

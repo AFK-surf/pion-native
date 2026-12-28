@@ -3,11 +3,16 @@
 // And how soon it tells what is on screen up to a cut, without which playback falls behind there.
 
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { before, test } from 'node:test';
 import { brotliDecompressSync, gunzipSync } from 'node:zlib';
 import { audioFilters, complete, jobParts, SOUND_RATE, videoFilters, withPictures } from '../src/edit.js';
-import { STEP } from '../src/ffmpeg.js';
-import { engineInNode, Film, withEdits } from './node.mjs';
+import { COPY, STEP } from '../src/ffmpeg.js';
+import { openOutput } from '../src/files.js';
+import { engineInNode, Film, withEdits, withTable } from './node.mjs';
 
 // 6 s of 64 x 36 at 25 fps in open-GOP H.264 (-g 50 -bf 2): magenta up to 3 s, green up to 4 s, then blue. Its key pictures are at 0, 2 and 4 s.
 const FILM = [
@@ -270,6 +275,142 @@ test('an MP4 that breaks off keeps the index of just the whole pictures', () => 
   }
 });
 
+const film = (bytes) => new Film(new Uint8Array(bytes));
+const cells = (...all) => all.reduce((to, n, i) => (to.writeUInt32BE(n, 4 * i), to), Buffer.alloc(4 * all.length));
+
+// The headers of an encoder that has another quantiser for the colours: +2 and not -2 in the PPS. A picture decoded by the wrong ones has other colours.
+function otherwise(entry) {
+  const to = Buffer.from(entry);
+  const at = to.indexOf(Buffer.from('2c8bfdf8f8', 'hex'));
+  assert.ok(at > 0);
+  to.set([0x24, 0x89], at);
+  return to;
+}
+
+/** What joining clips of two encoders as they are leaves: a chunk with the packets before `first`, here the key picture at 4 s, and one with the others, which go by a second sample description. */
+function twoClips(bytes, first = 99, change = otherwise) {
+  let [all, size] = [0, 0];
+  withTable(bytes, 'stsz', (table) => {
+    all = table.readUInt32BE(8);
+    for (let i = 0; i < first; i++) size += table.readUInt32BE(12 + 4 * i);
+    return table;
+  });
+  const described = withTable(bytes, 'stsd', (table) => Buffer.concat([cells(0, 2), table.subarray(8), change(table.subarray(8))]));
+  const chunks = withTable(described, 'stsc', () => cells(0, 2, 1, first, 1, 2, all - first, 2));
+  return withTable(chunks, 'stco', (table) => cells(0, 2, table.readUInt32BE(8), table.readUInt32BE(8) + size));
+}
+
+test('each clip of two encoders is decoded by its own headers, wherever an edit list or a cut begins and ends', () => {
+  // The colours in the middle of every frame, decoded by FFmpeg.
+  const seen = (bytes, lengthS, parts = [[0, lengthS]]) => {
+    const job = open(false, film(bytes), complete({ parts: parts.map(([from, until]) => ({ startUs: Math.round(from * S), endUs: Math.round(until * S) })) }, lengthS * S));
+    const colours = [];
+    for (let step; step !== STEP.DONE; ) {
+      step = job.step();
+      for (let frame; (frame = job.pull()); ) colours[frame.number] = frame.planes.slice(1).map(({ offset, stride }) => ff.heap[offset + 9 * stride + 16]).join();
+    }
+    job.close();
+    return colours;
+  };
+  const whole = withEdits(blob.bytes, [[6000, 0]]);
+  const [ones, others] = [whole, withTable(whole, 'stsd', (table) => Buffer.concat([table.subarray(0, 8), otherwise(table.subarray(8))]))].map((bytes) => seen(bytes, 6));
+  assert.equal(ones.length, 150);
+  assert.notEqual(ones[120], others[120]);
+  // The two pictures ahead of 4 s are decoded after the key picture there, so their references are of both.
+  const wanted = ([from, until]) => Array.from({ length: Math.round((until - from) * 25) }, (_, i) => Math.round(from * 25) + i).map((n) => (n < 98 ? ones[n] : n < 100 ? null : others[n]));
+  const wrong = [];
+  const compare = (name, got, parts) => {
+    const want = parts.flatMap(wanted);
+    const bad = want.filter((colour, i) => colour !== null && got[i] !== colour).length;
+    if (bad > 0 || got.length !== want.length) wrong.push(`${name}: ${bad} of ${want.length}`);
+  };
+  // Trimmed by an edit list, and put together of several pieces: in seconds of the film.
+  for (const parts of [[[0, 6]], [[3, 5.2]], [[4.4, 5.6]], [[0.4, 1.2], [4.4, 5.2]], [[4.8, 5.6], [0.4, 1.2]], [[4.8, 5.6], [4.4, 5.2], [2.4, 3.2], [4.4, 4.8]]]) {
+    const lengthS = parts.reduce((sum, [from, until]) => sum + until - from, 0);
+    compare(`edits ${JSON.stringify(parts)}`, seen(twoClips(withEdits(blob.bytes, parts.map(([from, until]) => [Math.round((until - from) * 1000), Math.round(from * 1000)]))), lengthS), parts);
+  }
+  // Cut here. The packet with which the second clip begins can be the one that ends the first part.
+  for (let end = 3.6; end < 3.93; end += 0.04) for (const parts of [[[3.2, end], [4.4, 5]], [[3.2, end], [2.4, 2.8], [4.8, 5.2]]]) compare(`parts ${JSON.stringify(parts)}`, seen(twoClips(whole), 6, parts), parts);
+  assert.deepEqual(wrong, []);
+});
+
+test('each clip of two encoders is heard at its own rate, wherever the part before it ends', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'skip-'));
+  let tone;
+  try {
+    execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'sine=1000:r=48000:d=5', '-c:a', 'aac', join(dir, 'tone.mp4')]);
+    tone = await readFile(join(dir, 'tone.mp4'));
+  } finally {
+    await rm(dir, { recursive: true });
+  }
+  // The second clip begins with packet 95, at 2.005 s behind the priming, and calls the 48 kHz 44.1 kHz. So its 1000 Hz are 919 Hz, and last longer.
+  const clips = twoClips(withTable(tone, 'stts', () => cells(0, 2, 95, 1024, 141, 1115)), 95, (entry) => {
+    const to = Buffer.from(entry);
+    const at = to.indexOf(Buffer.from('1188', 'hex'));
+    assert.ok(at > 0);
+    to.set([0x12, 0x08], at);
+    return to;
+  });
+  const wrong = [];
+  for (let end = 1.94; end < 2.06; end += 0.005) {
+    const job = ff.openJob(film(clips), null, {
+      parts: [[1, end], [3, 3.5]].map(([from, until]) => ({ startUs: Math.round(from * S), endUs: Math.round(until * S), speed: 1 })), video: false, audio: true, decodeOutside: false, encodeOutside: true,
+      width: 0, height: 0, fpsNum: 0, fpsDen: 1, videoBitRate: 0, audioBitRate: 0, videoFilters: '', audioFilters: '',
+    });
+    const sound = [];
+    for (let piece; (piece = job.pullSound()) !== false; ) {
+      if (piece === null) job.step();
+      else sound.push(...piece[0]);
+    }
+    job.close();
+    const second = sound.slice(-0.4 * SOUND_RATE);
+    const hz = second.filter((v, i) => i > 0 && v < 0 !== second[i - 1] < 0).length / 2 / 0.4;
+    if (Math.abs(hz - 919) > 10) wrong.push(`${end.toFixed(3)}: ${hz} Hz`);
+  }
+  assert.deepEqual(wrong, []);
+});
+
+/** The file that copying the pictures of an MP4 up to `endUs` makes. */
+async function copied(bytes, endUs) {
+  const output = await openOutput(null, null, 'memory');
+  const job = ff.openJob(film(bytes), output, {
+    parts: [{ startUs: 0, endUs, speed: 1 }], copy: COPY.PICTURES, video: true, audio: false, decodeOutside: false, encodeOutside: false,
+    width: 0, height: 0, fpsNum: 0, fpsDen: 0, videoBitRate: 0, audioBitRate: 0, videoFilters: '', audioFilters: '',
+  });
+  let file;
+  try {
+    while (job.step() !== STEP.DONE) { /* on */ }
+    job.finish();
+  } finally {
+    job.close();
+    file = await output.close();
+  }
+  return Buffer.from(await file.arrayBuffer());
+}
+
+test('pictures of the clip whose headers the file begins with can still be copied, others not', async () => {
+  const clips = twoClips(withEdits(blob.bytes, [[6000, 0]]));
+  await copied(clips, 3.6 * S);
+  await assert.rejects(copied(clips, 6 * S), /Not yet implemented/);
+});
+
+test('a copy of a trimmed film tells which of its own pictures no other needs', async () => {
+  // ffmpeg -f lavfi -i color=s=64x64:r=1:d=4 -c:v libx265 -pix_fmt yuv420p -x265-params keyint=2:min-keyint=2:scenecut=0:bframes=0:info=0 -tag:v hvc1 four.mp4
+  const four = gunzipSync(Buffer.from([
+    'H4sIAAAAAAACA41SPWgUQRT+5lbxPA7v0ENOWMIpJ/4XCYmFICxqESTYaSXi3s4sO2Qnu+xMFmNxJr1FSJH6FEshRbQ3oKmtrK2MpaJCEMOamdvzNhcjPmb27bz3vZn38wGwfbUQcxkJoAStuYwmRDw5DqDsJ4wB',
+    'uCOoqwDUz5O1E4ufuJ1lD7593Vl/A6BSIu+Pduub575fA3D8InlZ/vGut9XdeJK9eL20hY855lS3vnlWYywqoigFEIo0oNgj1meg1gOBXkMhe1GjZwf/lBJQWleJOwvgvpo1b1r7b6v19kX+z7vOnwTajCoJwGah',
+    'VMOI/F4TW7okKHcBtAQdrd0xmLtvzeFKQMNk4Ek5ZUXkPU5ZNO3O0ZBpDPkg+JwPoJEKc2kxzTbt+2yaML9QRnU+CVv9f7IqVScESEUqSQuYn0HqjR/QCp2vg2nAbIOozrip1wp559HE1am/DaKZZbqaIPVuEvJw',
+    'l0/Lxjz2Bb92treBmqVH33RIlWSZBlgaYek1trK4/AwEF24QMuLptZYOr95emVkjQVkb+h/nOQiO3CIbyaszejwVn7PQFFGPXRnnFend6KhkMK6ng0ylMqMcVH4on3FTKimHtDI+TSVbKukV8HmM0W2p5ONCF7S9',
+    'AeAYgJO5bkjlRYX4ywCuz1OlqTIlmNFaThdpIShP3DgOiy0u813u/QYLa5+61gMAAA==',
+  ].join(''), 'base64'));
+  // Of the four only the last is one, and the edit list shows the last two.
+  const trimmed = withTable(withEdits(four, [[2000, 2000]]), 'sdtp', () => cells(0, 0x00000008));
+  const made = await copied(trimmed, 2 * S);
+  const at = made.lastIndexOf('sdtp');
+  assert.ok(at > 0, 'it does not tell');
+  assert.deepEqual([...made.subarray(at + 8, at + 10)].map((mark) => (mark >> 2) & 3), [0, 2]);
+});
+
 test('a decoder outside learns where an edit list goes on elsewhere, and whether it can start there', () => {
   const read = (film, lengthUs) => {
     const job = open(true, film, complete({ parts: [{ startUs: 0, endUs: lengthUs }] }, lengthUs));
@@ -299,17 +440,7 @@ test('a decoder outside learns where an edit list goes on elsewhere, and whether
     assert.deepEqual(read(film, lengthUs).filter(({ anew }) => anew).map(secondOf), from, name);
   }
 
-  // Clips of two encoders, joined as they are, have a sample description each.
-  const one = withEdits(blob.bytes, [[400, 0], [400, 1200]]);
-  const list = one.lastIndexOf('stsd') - 4;
-  const entry = one.subarray(list + 16, list + one.readUInt32BE(list));
-  for (const type of ['moov', 'trak', 'mdia', 'minf', 'stbl', 'stsd']) {
-    const at = one.lastIndexOf(type, list + 4) - 4;
-    one.writeUInt32BE(one.readUInt32BE(at) + entry.length, at);
-  }
-  one.writeUInt32BE(2, list + 12);
-  const two = Buffer.concat([one.subarray(0, list + 16), entry, one.subarray(list + 16)]);
-  const reader = ff.openReader(new Film(new Uint8Array(two)), { audio: false });
+  const reader = ff.openReader(film(twoClips(withEdits(blob.bytes, [[400, 0], [400, 1200]]))), { audio: false });
   const { severalRanges, rangesStandAlone } = reader.config(0);
   reader.close();
   assert.deepEqual([severalRanges, rangesStandAlone], [true, false]);

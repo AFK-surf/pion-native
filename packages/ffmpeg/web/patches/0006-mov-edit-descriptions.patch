@@ -1,0 +1,115 @@
+FFmpeg-Version: 8.1.4
+Modified-Files: libavformat/mov.c
+Modified-Date: 2026-12-29
+License: LGPL-2.1-or-later
+Reason: Look up the sample description of a packet, and whether others need
+  it (sdtp), by its number in the file. FFmpeg went by the number of packets
+  read, which an edit list changes: clips joined without encoding them have a
+  description each, and once trimmed were decoded by that of another. Tell
+  the description again after a seek and with every key picture, since a
+  reader can drop the packet with the change.
+
+--- a/libavformat/mov.c
++++ b/libavformat/mov.c
+@@ -4271,6 +4271,23 @@
+     }
+ }
+
++/* The tables of the file count its own samples (current_index), not those
++ * that the edits leave in the index (current_sample). */
++static void mov_stsc_set(MOVStreamContext *sc, int64_t sample)
++{
++    int64_t first = 0;
++
++    for (unsigned int i = 0; i < sc->stsc_count; i++) {
++        int64_t next = first + mov_get_stsc_samples(sc, i);
++        if (next > sample || !mov_stsc_index_valid(i, sc->stsc_count)) {
++            sc->stsc_index  = i;
++            sc->stsc_sample = sample - first;
++            break;
++        }
++        first = next;
++    }
++}
++
+ /**
+  * Fix ffstream(st)->index_entries, so that it contains only the entries (and the entries
+  * which are needed to decode them) that fall in the edit list time ranges.
+@@ -4652,6 +4669,7 @@
+     current_index_range->start = 0;
+     current_index_range->end = 0;
+     msc->current_index = msc->index_ranges[0].start;
++    mov_stsc_set(msc, msc->current_index);
+ }
+
+ static uint32_t get_sgpd_sync_index(const MOVStreamContext *sc, int nal_unit_type)
+@@ -11163,8 +11181,8 @@
+
+         /* Set the primary extradata based on the first Sample if it doesn't reference the first stsd entry. */
+         if (sc->stsc_count && sc->extradata_size && !sc->iamf &&
+-            sc->stsc_data[0].id > 1 && sc->stsc_data[0].id <= sc->stsd_count) {
+-            sc->last_stsd_index = sc->stsc_data[0].id - 1;
++            sc->stsc_data[sc->stsc_index].id > 1 && sc->stsc_data[sc->stsc_index].id <= sc->stsd_count) {
++            sc->last_stsd_index = sc->stsc_data[sc->stsc_index].id - 1;
+             av_freep(&st->codecpar->extradata);
+             st->codecpar->extradata_size = sc->extradata_size[sc->last_stsd_index];
+             if (sc->extradata_size[sc->last_stsd_index]) {
+@@ -11514,8 +11532,8 @@
+         }
+     }
+
+-    if (sc->sdtp_data && sc->current_sample <= sc->sdtp_count) {
+-        uint8_t sample_flags = sc->sdtp_data[sc->current_sample - 1];
++    if (sc->sdtp_data && current_index < sc->sdtp_count) {
++        uint8_t sample_flags = sc->sdtp_data[current_index];
+         uint8_t sample_is_depended_on = (sample_flags >> 2) & 0x3;
+         pkt->flags |= sample_is_depended_on == MOV_SAMPLE_DEPENDENCY_NO ? AV_PKT_FLAG_DISPOSABLE : 0;
+     }
+@@ -11526,13 +11544,21 @@
+     if (sc->stsc_data) {
+         if (sc->stsc_data[sc->stsc_index].id > 0 &&
+             sc->stsc_data[sc->stsc_index].id - 1 < sc->stsd_count &&
+-            sc->stsc_data[sc->stsc_index].id - 1 != sc->last_stsd_index) {
++            (sc->stsc_data[sc->stsc_index].id - 1 != sc->last_stsd_index ||
++             /* A reader may skip the packet with the change. */
++             (sc->stsd_count > 1 && (pkt->flags & AV_PKT_FLAG_KEY) &&
++              st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO))) {
+             int ret = mov_change_extradata(st, pkt);
+             if (ret < 0)
+                 return ret;
+         }
+
+         /* Update the stsc index for the next sample */
++        if (sc->current_index != current_index + 1) {
++            /* The edit list goes on elsewhere in the file. */
++            mov_stsc_set(sc, sc->current_index);
++            return 0;
++        }
+         sc->stsc_sample++;
+         if (mov_stsc_index_valid(sc->stsc_index, sc->stsc_count) &&
+             mov_get_stsc_samples(sc, sc->stsc_index) == sc->stsc_sample) {
+@@ -11856,19 +11882,11 @@
+     }
+
+     /* adjust stsd index */
+-    if (sc->chunk_count) {
+-        time_sample = 0;
+-        for (i = 0; i < sc->stsc_count; i++) {
+-            int64_t next = time_sample + mov_get_stsc_samples(sc, i);
+-            if (next > sc->current_sample) {
+-                sc->stsc_index = i;
+-                sc->stsc_sample = sc->current_sample - time_sample;
+-                break;
+-            }
+-            av_assert0(next == (int)next);
+-            time_sample = next;
+-        }
+-    }
++    if (sc->chunk_count)
++        mov_stsc_set(sc, sc->current_index);
++    /* What was read last need not have reached a decoder. */
++    if (sc->stsd_count > 1)
++        sc->last_stsd_index = -1;
+
+     return sample;
+ }

@@ -2576,11 +2576,14 @@ test "large pictures that are kept stay as they were" {
   ok_or_panic(again.close(), "close")
 }
 
+let CFR_W : Int = 16
+let CFR_H : Int = 16
+
 fn cfr_picture(frame : Int) -> Bytes {
-  let out = Bytes::new(W * H * 4)
-  for y in 0..<H {
-    for x in 0..<W {
-      let i = (y * W + x) * 4
+  let out = Bytes::new(CFR_W * CFR_H * 4)
+  for y in 0..<CFR_H {
+    for x in 0..<CFR_W {
+      let i = (y * CFR_W + x) * 4
       out[i] = ((frame * 17 + x * 5) & 255).to_byte()
       out[i + 1] = ((frame * 29 + y * 7) & 255).to_byte()
       out[i + 2] = ((frame * 41 + x + y) & 255).to_byte()
@@ -2591,7 +2594,7 @@ fn cfr_picture(frame : Int) -> Bytes {
 }
 
 fn write_mkv_cfr(path : String, codec : String, pix : String, opts : Array[(String, String)], start : Int, n : Int, with_sub : Bool) -> Unit {
-  let v = VideoConfig::{ ..video_config(W, H, 60), encoder: codec, pixel_format: pix, options: opts }
+  let v = VideoConfig::{ ..video_config(CFR_W, CFR_H, 60), encoder: codec, pixel_format: pix, options: opts }
   let subs = if with_sub {
     [SubtitlesConfig::{ ..subtitles_config([cue(0L, 100000L, "hello")]), encoder: "srt" }]
   } else {
@@ -2661,7 +2664,7 @@ test "copy: Matroska 60fps CFR join, PNG video, VFR, and SubRip" {
   let va = dir + "/vfr_a.mkv"
   let vb = dir + "/vfr_b.mkv"
   let vo = dir + "/vfr_out.mkv"
-  let vv = VideoConfig::{ ..video_config(W, H, 60), encoder: "ffv1", pixel_format: "bgr0", options: [("level", "3")], variable_rate: true }
+  let vv = VideoConfig::{ ..video_config(CFR_W, CFR_H, 60), encoder: "ffv1", pixel_format: "bgr0", options: [("level", "3")], variable_rate: true }
   for k in 0..<2 {
     let p = if k == 0 { va } else { vb }
     let w = ok_or_panic(Writer::open(p, WriterConfig::{ ..writer_config(), format: "matroska", video: Some(vv) }), "open vfr")

@@ -967,6 +967,10 @@ export class Pump {
       this.pace?.afterStep(step);
       if (step === STEP.PACKET) {
         const packet = this.job.packet();
+        if (packet.hidden) {
+          if (!this.isKnown(packet)) this.dec.decode(packet);
+          continue;
+        }
         if (packet.ptsUs <= this.firstUs()) this.leadUs = Math.max(this.leadUs, packet.ptsUs);
         if (this.isKnown(packet)) {
           this.pace.read(packet, false);

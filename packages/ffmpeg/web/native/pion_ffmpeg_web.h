@@ -35,12 +35,13 @@ int32_t pion_ffmpeg_web_ran_out(void);
 int32_t pion_ffmpeg_web_last_why(char *out, int32_t cap);
 
 // The configuration record of stream `index` (`avcC`, `hvcC`, ...) into `*out`, freed with
-// pion_ffmpeg_free. info[10]: profile, level, bits per sample (each -1 = unknown), AVColorPrimaries and
+// pion_ffmpeg_free. info[11]: profile, level, bits per sample (each -1 = unknown), AVColorPrimaries and
 // AVColorTransferCharacteristic (2 = unknown), 1 when the duration of the input is only a guess from its size
 // and bit rate, the AVColorSpace that the file or its pictures name (2 = neither does, -1 = FFmpeg cannot tell, as it
 // has no decoder for them), 1 when they say that they use the full range of numbers, from when on (us, from the start
 // of the input) the file has no longer all that the index of an MP4 or MOV file names (PION_FFMPEG_UNKNOWN: it has), and
-// when the last packet ends that FFmpeg's index of the stream has (us, likewise; PION_FFMPEG_UNKNOWN: it has none).
+// when the last packet ends that FFmpeg's index of the stream has (us, likewise; PION_FFMPEG_UNKNOWN: it has none),
+// and 1 if an edit list plays several ranges of a video track.
 // Returns the length of the record; 0 = the stream has none.
 int64_t pion_ffmpeg_web_reader_config(int64_t reader, int32_t index, uint8_t **out, int64_t *info);
 
@@ -211,9 +212,10 @@ int32_t pion_ffmpeg_web_job_pass(int64_t h, int64_t next_us);
 int64_t pion_ffmpeg_web_job_after(int64_t h, int64_t us);
 
 // Reads one packet and does everything FFmpeg can do with it. The caller pulls (when it encodes)
-// before each step, so that no more than a few pictures wait. For PION_FFMPEG_JOB_PACKET, info[7]:
+// before each step, so that no more than a few pictures wait. For PION_FFMPEG_JOB_PACKET, info[8]:
 // data pointer (until the next step), length, pts (us, as the frame has to be pushed), duration (us),
 // key (0 / 1), whether a decoder can start over with it (0 / 1; key pictures of an open GOP refer back).
+// info[7] says the decoder needs this packet but the edit list hides its picture (0 / 1).
 // For PION_FFMPEG_JOB_MORE outside of copying, info[0] says whether this step sent a picture to FFmpeg's decoder (0 / 1).
 // info[6], whatever it answers: up to when the current part was read, from the start of its input (us; PION_FFMPEG_UNKNOWN: nothing yet).
 // `for_sound`, of what plays: the caller lacks sound and has enough pictures to go on with. Those that lie before the next sound in the file are

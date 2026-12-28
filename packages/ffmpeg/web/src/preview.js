@@ -293,7 +293,7 @@ export class Preview {
         const step = job.step();
         if (step === STEP.PACKET) {
           const pkt = job.packet();
-          if (this.dec.decode(pkt) && pkt.ptsUs > us) pastPackets++;
+          if (this.dec.decode(pkt) && !pkt.hidden && pkt.ptsUs > us) pastPackets++;
           if (pastPackets >= 32) {
             await finish();
             flushedEarly = true;

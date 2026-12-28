@@ -1268,6 +1268,92 @@ test('joined H.264 files via engine.join smart-cut non-keyframe boundaries and f
   assert.equal(d2Err.toString(), '');
 });
 
+async function twoEdits(name, { gop, bf, first, length, second }) {
+  // Make a video track with one edit, in milliseconds, with its index after the pictures.
+  await makeNumberedH264(at('all.mp4'), { fileId: 1, frames: 200, fps: 25, gop, bf, width: 320, height: 192 });
+  await ffmpeg('-i', at('all.mp4'), '-an', '-c:v', 'copy', '-video_track_timescale', '1000', '-movie_timescale', '1000', at(name));
+  const bytes = await readFile(at(name));
+  const box = (type) => bytes.indexOf(type, bytes.lastIndexOf('moov')) - 4;
+  const list = box('elst');
+  assert.equal(bytes.readUInt32BE(list), 28);
+  const shift = bytes.readUInt32BE(list + 20);
+
+  for (const type of ['moov', 'trak', 'edts', 'elst']) bytes.writeUInt32BE(bytes.readUInt32BE(box(type)) + 12, box(type));
+  bytes.writeUInt32BE(4000, box('mvhd') + 24);
+  bytes.writeUInt32BE(4000, box('tkhd') + 28);
+  bytes.writeUInt32BE(2, list + 12);
+  bytes.writeUInt32BE(length, list + 16);
+  bytes.writeInt32BE(first === null ? -1 : first + shift, list + 20);
+  const next = Buffer.from(bytes.subarray(list + 16, list + 28));
+  next.writeUInt32BE(4000 - length, 0);
+  next.writeUInt32BE(second + shift, 4);
+  await writeFile(at(name), Buffer.concat([bytes.subarray(0, list + 28), next, bytes.subarray(list + 28)]));
+}
+
+test('a cut across two edits of one MP4 keeps only visible pictures and can go back', async () => {
+  // Play pictures 27..79 and 129..175. Before 129 the decoder sees the hidden tail
+  // of the first edit, with times already beyond the end of the cut, then 125..128.
+  const name = 'two-edits.mp4';
+  await twoEdits(name, { gop: 25, bf: 3, first: 1080, length: 2120, second: 5160 });
+  // With the two frames of reorder delay the demuxer puts 129 at 2.2 s.
+  // Hold 79 until then. The next cut goes back to picture 37 at 0.4 s.
+  assert.deepEqual((await pictures(at(name))).slice(50, 56).map(([t]) => t), [2, 2.04, 2.08, 2.2, 2.24, 2.28]);
+  for (const decode of ['browser', 'ffmpeg']) {
+    for (const copy of ['auto', 'never']) {
+      const out = await exported(name, edit([[2_000_000, 2_400_000], [400_000, 720_000]]), { copy }, { decode });
+      const numbers = (await decodeNumbered(out.path)).map((p) => p.frameIdx);
+      assert.deepEqual(numbers, [77, 78, 79, 79, 79, 129, 130, 131, 132, 133, 37, 38, 39, 40, 41, 42, 43, 44], decode + ' ' + copy);
+    }
+  }
+});
+
+test('two edits with adjacent index ranges can still hide a key picture', async () => {
+  // The second edit starts 10 ms inside picture 25. The demuxer keeps
+  // that packet right after 24, for decoding only. It must not replace 24.
+  const name = 'adjacent-edits.mp4';
+  await twoEdits(name, { gop: 1, bf: 0, first: 0, length: 1000, second: 1010 });
+  const out = await exported(name, edit([[800_000, 1_200_000]]));
+  assert.deepEqual((await decodeNumbered(out.path)).map((p) => p.frameIdx), [20, 21, 22, 23, 24, 26, 27, 28, 29, 30]);
+});
+
+test('a leading empty edit and one range ending on a B picture still allow copying', async () => {
+  const name = 'empty-edit.mp4';
+  await twoEdits(name, { gop: 25, bf: 3, first: null, length: 500, second: 1100 });
+  const out = await exported(name, edit([[900_000, 3_300_000]]));
+  assert.equal(out.copied, true);
+});
+
+test('AV1 references hidden by an edit list stay out even where the next edit repeats their times', async () => {
+  // libaom-av1, 32 numbered pictures at 25 fps, a key picture every 8. Two edits
+  // play [0, 200) and [840, 1200) ms. Picture 5 (hidden) and 21 (visible) both start at 200 ms.
+  const name = 'two-edits-av1.mp4';
+  await writeFile(at(name), gunzipSync(Buffer.from([
+    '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',
+    'wSdzYYf+BxakrK8OCgAA',
+  ].join(''), 'base64')));
+  const out = await exported(name);
+  assert.equal(out.decodedBy, 'browser');
+  assert.deepEqual((await decodeNumbered(out.path)).map((p) => p.frameIdx), [0, 1, 2, 3, 4, 21, 22, 23, 24, 25, 26, 27, 28, 29]);
+});
+
 test('just before the first copied key picture, the shorter piece of a cut picture stays out', async () => {
   const name = 'closed264-silent.mp4';
   const grey = async (path) => {

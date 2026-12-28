@@ -1812,8 +1812,9 @@ int64_t pion_aio_test_direct_aio(void);
 /* So many operations of the ring of this thread wait, by what the kernel lists, `of` so many that it was handed and has not told of; -1: that cannot be read.
  * And so many by what comes from this descriptor. */
 int32_t pion_aio_test_ring_waits(uint32_t *of), pion_aio_test_waits_listed(int32_t fd);
-void pion_aio_test_no_ring_relief(int32_t yes);
 void pion_aio_test_rings_back(void);
+int32_t pion_aio_test_rings_asked(void); /* so many times the kernel was asked for a ring */
+int64_t pion_aio_test_held_wait(void);
 
 /* Run `body(io, arg)` inside a hired worker thread of an explicit `Backend::Fibers` `Io` using io_uring (since `Auto` uses epoll).
  * Tasks that land on the opener stay pinned there with normal `pion_aio_sleep` (never blocking the opener's loop) so the opener stays
@@ -2116,19 +2117,36 @@ static void test_held_ring_reuse(void) {
   IS(pion_aio_test_rings_kept(), 0);
 }
 
-/* This one computes itself, as in `ring_reuse_body`: a task that it starts may go to the thread that opened the first group, and nobody takes that one over. */
+/* With no descriptor left whoever is called gets no ring, and the tasks stay where they are. That is tried again and again, but no more often than where the
+ * system has no thread, and the kernel is not asked for a ring: it would make all of it for nothing. With one again they go on elsewhere. This one computes itself,
+ * as in `ring_reuse_body`: a task that it starts may go to the thread that opened the first group, and nobody takes that one over. */
 static void ring_no_fd_body(int64_t io, void *arg) {
   (void)arg;
-  int64_t before = pion_aio_test_took(0);
-  pion_aio_test_no_ring_relief(1);
+  struct rlimit had;
+  int64_t wait = 0;
+  int32_t asked = 0, alone = 1;
+  CHECK(!getrlimit(RLIMIT_NOFILE, &had));
   IS(pion_aio_group_enter(io), 0);
-  works(80000);
-  IS(pion_aio_test_took(0), before);
-  pion_aio_test_no_ring_relief(0);
+  for (int i = 1; alone; i++) { /* again where the one that was called had a ring of its own: it may have been on its way since before that */
+    SAY_WHY(i == 100, "somebody took over in each of %d rounds, though there was no descriptor for a ring\n", i);
+    pion_aio_test_takes(0);
+    IS(pion_aio_sleep(io, 1), 0);
+    pion_aio_test_rings_back();
+    CHECK(!setrlimit(RLIMIT_NOFILE, &(struct rlimit){0, had.rlim_max}));
+    asked = pion_aio_test_rings_asked();
+    int64_t called = pion_aio_test_took(4);
+    pion_aio_test_held_wait();
+    pion_aio_test_takes(1);
+    UNTIL((alone = pion_aio_test_alone()) || pion_aio_test_took(4) >= called + 3);
+    wait = pion_aio_test_held_wait();
+    asked = pion_aio_test_rings_asked() - asked;
+    CHECK(!setrlimit(RLIMIT_NOFILE, &had));
+  }
+  IS(asked, 0);
+  CHECK(wait >= 10000000); /* half of the longest: each one that is held makes it half as long, so without that it is 5 ms by now */
   until_alone();
   IS(pion_aio_sleep(io, 0), 0);
   pion_aio_group_exit();
-  CHECK(pion_aio_test_took(0) > before);
 }
 static void test_held_ring_no_fd(void) { run_on_hired_ring(1, ring_no_fd_body, NULL); }
 

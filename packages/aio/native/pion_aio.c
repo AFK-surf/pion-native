@@ -2412,8 +2412,10 @@ static _Atomic int32_t g_uring_answer, g_lose_ring, g_old_ring, g_small_ring;
 #define OLD_RING() atomic_load(&g_old_ring) /* as Linux 5.15 has it */
 #define ROOM(n) (atomic_load(&g_small_ring) ? (unsigned)atomic_load(&g_small_ring) : (n))
 static _Atomic int32_t g_rings;
-int32_t pion_aio_test_rings(void);
+static _Atomic int32_t g_rings_asked;
+int32_t pion_aio_test_rings(void), pion_aio_test_rings_asked(void);
 int32_t pion_aio_test_rings(void) { return atomic_load(&g_rings); } /* so many were opened */
+int32_t pion_aio_test_rings_asked(void) { return atomic_load(&g_rings_asked); } /* and so often the kernel was asked for one */
 #else
 #define OLD_RING() 0
 #define ROOM(n) (n)
@@ -2453,11 +2455,17 @@ static int32_t ring_try(ring *r, unsigned entries, unsigned completions, int use
   r->fd = -1;
   r->use = use;
   if (atomic_load(&g_refuse_uring) == 1) return -EPERM;
+  int fd = eventfd(0, EFD_CLOEXEC); /* the kernel makes all of a ring before it looks for a descriptor, and frees it late: so without one it is not asked */
+  if (fd < 0) return -errno;
+  close(fd);
   if (OLD_RING()) use = AS_BEFORE_5_19;
   for (; use <= AS_BEFORE_5_19 && r->fd < 0; use++) {
     memset(&p, 0, sizeof p);
     p.flags = flags[use] | IORING_SETUP_CLAMP | IORING_SETUP_CQSIZE;
     p.cq_entries = completions;
+#ifdef PION_AIO_TESTING
+    atomic_fetch_add(&g_rings_asked, 1);
+#endif
     r->fd = (int)syscall(__NR_io_uring_setup, entries, &p);
     if (r->fd < 0 && errno != EINVAL) return -errno;
     r->tells = flags[use] != 0; /* Linux 5.19, as the oldest of these flags */

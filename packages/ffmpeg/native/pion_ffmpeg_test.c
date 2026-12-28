@@ -10808,6 +10808,21 @@ static void test_seek_nearest(void) {
         CHECK(r > 0 && IN_ORDER(r) != 1);
         EQ(pion_ffmpeg_reader_close(r), 0);
         check_every(out, 30);
+
+        // Seek beyond the trim. The last visible B picture precedes the hidden
+        // keyframe in presentation order and still needs the previous group.
+        r = reader(out, 1, 0);
+        CHECK(r > 0);
+        EQ(pion_ffmpeg_reader_seek(r, 1500000), 0);
+        int64_t info[16], last = -1, got;
+        uint8_t *data = NULL;
+        while ((got = pion_ffmpeg_reader_next_step(r, &data, info)) > 0) {
+            EQ(info[0], PION_FFMPEG_KIND_PASSED);
+            last = info[1];
+        }
+        EQ(got, 0);
+        EQ(last, 440000);
+        EQ(pion_ffmpeg_reader_close(r), 0);
         unlink(out);
 
         make(v, NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=0\nqmax=4\nsc_threshold=1000000000\0mp2\0"), 4000000);

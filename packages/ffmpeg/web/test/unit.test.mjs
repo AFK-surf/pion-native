@@ -808,6 +808,44 @@ test('of RGB from the browser FFmpeg is told whether it was squashed, whatever t
   assert.equal((await told(null, false, { isSquashed: true }))[3], true);
 });
 
+test('only an open H.264 GOP needs a fresh decoder after a flush', async () => {
+  const calls = [];
+  Object.assign(globalThis, {
+    EncodedVideoChunk: class { constructor(init) { Object.assign(this, init); } },
+    VideoDecoder: class {
+      configure({ codec }) { calls.push(codec); }
+      decode({ type }) { calls.push(type); }
+      async flush() { calls.push('flush'); }
+      reset() { calls.push('reset'); }
+      close() {}
+    },
+  });
+  try {
+    for (const codec of ['avc1.640028', 'hvc1.2.4.L123.B0', 'vp09.00.10.08']) {
+      const decoder = new Decoder({ codec }, {});
+      const key = { key: true, clean: false, ptsUs: 0, durationUs: 1, data: new Uint8Array(8) };
+      decoder.decode(key);
+      decoder.decode(key); // another key picture in the same part
+      await decoder.flush();
+      assert.equal(decoder.decode({ ...key, key: false }), false);
+      decoder.decode(key);
+      const reset = codec.startsWith('avc') ? ['reset', codec] : [];
+      assert.deepEqual(calls.splice(0), [codec, 'key', 'key', 'flush', ...reset, 'key']);
+      await decoder.flush();
+      decoder.decode({ ...key, clean: true });
+      assert.deepEqual(calls.splice(0), ['flush', 'key']);
+      await decoder.flush();
+      decoder.restart(); // preview has already thrown away the old references
+      decoder.decode(key);
+      assert.deepEqual(calls.splice(0), ['flush', 'reset', codec, 'key']);
+      decoder.close();
+    }
+  } finally {
+    delete globalThis.VideoDecoder;
+    delete globalThis.EncodedVideoChunk;
+  }
+});
+
 test('a decoder that starts in the middle does not get the pictures that need what was before', async () => {
   let given = [];
   Object.assign(globalThis, {

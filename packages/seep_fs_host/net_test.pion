@@ -74,6 +74,7 @@ struct Node {
   ///| Digests it asked for, once for each time.
   asked_for : Array[String]
   mut announced : Int
+  mut blob_offers : Int
   ///| Jobs end in any order and take any time, as on threads.
   mut jumbled : Bool
   ///| How many turns a copy waits before it reads anything.
@@ -178,7 +179,7 @@ fn Net::create(count : Int, seed : Int, on_disk : Bool) -> Net {
     let db = if on_disk { net.dir + "/" + i.to_string() + ".db" } else { "file:/seep-fs-host-" + tag + "-" + i.to_string() + "?vfs=memdb" }
     net.nodes.push(Node::{
       fs, db, keeper: None, db_opened: false, options: Options::default(), skew: 0L, host: None, engine: None,
-      caught_up: false, faults: [], wanted: 0, asked_for: [], announced: 0,
+      caught_up: false, faults: [], wanted: 0, asked_for: [], announced: 0, blob_offers: 0,
       jumbled: false, copy_turns: 0, late: [],
     })
   }
@@ -366,7 +367,13 @@ fn Net::work(self : Net, i : Int) -> Bool {
   let late = self.delay_jobs(i, host)
   let busy = host.tick(self.now + node.skew) || late
   let events = host.take_events()
-  for event in events { self.give(i, event) }
+  for j in 0..<events.length() {
+    let event = events[j]
+    if j > 0 && event is ForgetBlob(digest) && events[j - 1] is RegisterBlob(manifest, _, _) && manifest.digest == digest {
+      node.blob_offers = node.blob_offers + 1
+    }
+    self.give(i, event)
+  }
   busy || events.length() > 0
 }
 

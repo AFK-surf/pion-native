@@ -149,7 +149,8 @@ test "both versions of a large file survive on hosts that share threads" (w : Wo
       let node = bind_node(w, ids[i], ok(NodeStore::open_in_memory()), [], KeepAliveProfile::Desktop, 2430 + i)
       let host = done(seep_fs_host::Host::open(root, root + ".db", ids[i].device_card().actor_id(), options, fs_ops::unix_time_ms(),
         workers=Some(workers)))
-      let _ = ok(node.add_hosted_group(GroupConfig::{ domain, identity: ids[i], roster, keys }, done(host.restore()), host_a_folder(host)))
+      let _ = ok(node.add_hosted_group(GroupConfig::{ domain, identity: ids[i], roster, keys }, done(host.restore()), host_a_folder(host),
+        set_waker=Some(fn(waker) { host.set_waker(waker) }), poll_delay_ms=Some(fn() { host.poll_delay_ms() })))
       // The empty file is announced last, so it wins.
       let before = ok(node.group_projection(group))
       expect(poll_all_until(w, [node], 20000L, fn() { ok(node.group_projection(group)) != before }), "the file was not announced")
@@ -206,7 +207,8 @@ test "a node keeps several folders in step over one connection" (w : World) {
         let host = done(seep_fs_host::Host::open(root, root + ".db", ids[i].device_card().actor_id(), seep_fs_host::Options::default(),
           fs_ops::unix_time_ms(), workers=Some(workers)))
         hosts.push(host)
-        let _ = ok(nodes[i].add_hosted_group(GroupConfig::{ domain, identity: ids[i], roster, keys }, done(host.restore()), host_a_folder(host)))
+        let _ = ok(nodes[i].add_hosted_group(GroupConfig::{ domain, identity: ids[i], roster, keys }, done(host.restore()), host_a_folder(host),
+          set_waker=Some(fn(waker) { host.set_waker(waker) }), poll_delay_ms=Some(fn() { host.poll_delay_ms() })))
       }
       groups.push(roster.group_id())
     }

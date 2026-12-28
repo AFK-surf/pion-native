@@ -1,6 +1,9 @@
+import "crypto_accel"
 import "dstate_sync"
 import "fs_ops"
+import "seep"
 import "sqlite"
+import "udp"
 
 fn locations(index : Index) -> Array[String] {
   let rows = must(index.query("SELECT hash8,blob,chunk FROM chunk_locations ORDER BY hash8,blob,chunk", params()))
@@ -207,5 +210,286 @@ test "names are filed by the old rule until the new one is committed" {
   must(index.set_case(true))
   check(index.case_insensitive && must(index.file_at("dir/file")).is_some(), "the new rule does not hold")
   must(index.close())
+  must(fs_result(fs_ops::remove(dir, true)))
+}
+
+test "a directory rename keeps all file inodes across projection pages" {
+  let net = Net::new(2, 640)
+  net.burst = 200
+  let (a, b) = (net.fs(0), net.fs(1))
+  for i in 0..<513 { a.text("aaa/f" + i.to_string(), "content " + i.to_string()) }
+  net.start()
+  let _ = net.link(0, 1)
+  net.settle()
+  net.expect_same()
+  let host = net.host(1)
+  let inodes : Array[Int64] = []
+  for i in 0..<513 {
+    inodes.push(must(fs_result(b.stat("aaa/f" + i.to_string()))).ino)
+  }
+  let bytes = b.written_bytes
+  let offers = net.nodes[1].blob_offers
+  must(host.index.exec("CREATE TEMP TRIGGER no_move_stage BEFORE INSERT ON stages BEGIN SELECT RAISE(ABORT,'move writes a stage'); END", params()))
+  must(host.index.exec("CREATE TEMP TRIGGER no_move_trash BEFORE INSERT ON trash BEGIN SELECT RAISE(ABORT,'move writes trash'); END", params()))
+  a.by_user(fn() { a.mkdir("zzz") })
+  a.move_to("aaa", "zzz/nested")
+  net.now = net.now + 1000L
+  let before_sleep = host.now_ms
+  while !host.arm_reuse_window && net.work(0) { while net.deliver() {} }
+  check(host.arm_reuse_window && host.now_ms == before_sleep, "the first delta did not arrive before the waking tick")
+  let _ = net.run_until(fn() { host.broken.is_some() })
+  check(host.broken.is_none(), host.broken.unwrap_or(""))
+  check(b.tree().length() == a.tree().length(), "receiver paths " + b.tree().length().to_string() + ", sender paths " + a.tree().length().to_string())
+  net.expect_same()
+  check(b.written_bytes == bytes, "the receiver copied content")
+  for i in 0..<513 {
+    let name = "f" + i.to_string()
+    let at = "zzz/nested/" + name
+    check(b.content("aaa/" + name).is_none(), "source is still present")
+    check(must(fs_result(b.stat(at))).ino == inodes[i], "the receiver changed the inode of " + at)
+    check(crypto_accel::sha256(present(b.content(at), at)) == crypto_accel::sha256(("content " + i.to_string()).to_bytes()), "wrong content at " + at)
+  }
+  check(net.nodes[1].blob_offers == offers, "the receiver re-offered " + (net.nodes[1].blob_offers - offers).to_string() + " unchanged blobs")
+  net.close()
+}
+
+test "a new path cannot move a live file with the same digest" {
+  let net = Net::new(2, 641)
+  let (a, b) = (net.fs(0), net.fs(1))
+  a.text("source", "same revision")
+  net.start()
+  let _ = net.link(0, 1)
+  net.settle()
+  let inode = must(fs_result(b.stat("source"))).ino
+  a.text("nested/copy", "same revision")
+  net.settle()
+  net.expect_same()
+  check(must(fs_result(b.stat("source"))).ino == inode, "the live source moved")
+  check(must(fs_result(b.stat("nested/copy"))).ino != inode, "the copy reused the source inode")
+  net.close()
+}
+
+test "a new stage refuses matching chunks with a different whole digest" {
+  let net = Net::new(1, 642)
+  net.start()
+  let host = net.host(0)
+  let bytes = noise(2 * dstate_sync::fastcdc_avg_size, 643)
+  let correct = manifest_of(bytes)
+  let wrong = must(sync_result(dstate_sync::PackedBlobManifest::new(noise(32, 644), correct.total_bytes,
+    dstate_sync::chunking_fastcdc_256k, correct.packed_entries_bytes())))
+  let _ = must(host.index.save_manifest(wrong))
+  let name = hex(wrong.digest)
+  must(host.want("bad.bin", must(sync_result(wrong.blob_ref()))))
+  let chunks : Array[ChunkWrite] = []
+  for i in 0..<wrong.chunk_count() {
+    let at = must(sync_result(wrong.chunk_offset(i)))
+    let len = must(sync_result(wrong.chunk_len(i)))
+    chunks.push(ChunkWrite::{ token: i, index: i, offset: at, data: bytes.slice(at.to_int(), at.to_int() + len).to_imm() })
+  }
+  host.writes.set(name, Pending::{ digest: wrong.digest, chunks, defer_sync: false })
+  for _ in 0..<4 { let _ = host.tick(start_ms) }
+  check(host.sealed.get(name).is_none(), "wrong whole digest was sealed")
+  check(must(host.index.stage_bits(wrong.digest)).is_none(), "wrong whole digest was retained")
+  check(must(host.issues()).length() == 1, "wrong whole digest was not reported")
+  net.close()
+}
+
+test "a disk worker wakes the host poller after delivering its reply" (w : World) {
+  let dir = scratch_dir()
+  let root = dir + "/root"
+  must(fs_result(fs_ops::mkdir_exclusive(root)))
+  must(fs_result(fs_ops::write_file_atomic(root + "/file", "payload".to_bytes())))
+  scope(w, fn(s) {
+    let workers = Workers::new()
+    workers.start(s, 2)
+    let host = must(Host::open(root, dir + "/index.db", noise(16, 645), Options::default(), start_ms, workers=Some(workers)))
+    let poller = must(convert_error(udp::UdpPoller::new(), fn(e) { e.message() }))
+    host.set_waker(Some(poller.waker()))
+    host.start(Read(1, "file", 0L, 7, None), ReadFor(1, "file", Bytes::new(0)))
+    check(!host.needs_worker_poll(), "a worker with a waker needs polling")
+    let events = must(convert_error(poller.wait(5000), fn(e) { e.message() }))
+    check(events == [udp::UdpEvent::{ token: -1, events: udp::EVENT_WAKE }], "the worker did not wake the poller")
+    host.finish_jobs()
+    let replies = host.take_events()
+    check(replies.length() == 1 && replies[0] is ChunkRead(1, bytes) && bytes == "payload".to_bytes(),
+      "the reply was not ready after the wake")
+    host.set_waker(None)
+    host.start(Read(2, "file", 0L, 7, None), ReadFor(2, "file", Bytes::new(0)))
+    check(host.poll_delay_ms() == Some(2L), "a worker without a poller has no fallback")
+    workers.close()
+    must(host.close())
+    poller.close()
+  })
+  must(fs_result(fs_ops::remove(dir, true)))
+}
+
+///| Make a pending copy of the source version that the projector cannot process yet.
+fn block_copy(host : Host) -> Unit {
+  must(host.index.exec("INSERT INTO versions SELECT 'copy','copy',actor,seq,digest,data,0 FROM versions WHERE key='old'", params()))
+  host.held.set("copy", true)
+}
+
+test "an unsettled copy cannot prevent replacement of its source path" {
+  let net = Net::new(2, 645)
+  let (a, b) = (net.fs(0), net.fs(1))
+  a.text("old", "original")
+  net.start()
+  let _ = net.link(0, 1)
+  net.settle()
+  let host = net.host(1)
+  block_copy(host)
+  a.erase("old")
+  a.text("old/child", "replacement")
+  net.settle()
+  check(b.content("old/child") == Some("replacement".to_bytes()), "a blocked copy prevented the replacement")
+  check(host.broken.is_none(), host.broken.unwrap_or(""))
+  net.close()
+}
+
+test "a blocked destination cannot keep a deletion spinning" {
+  let net = Net::new(1, 646)
+  let fs = net.fs(0)
+  fs.text("old", "original")
+  net.start()
+  net.host(0).caught_up()
+  net.settle()
+  let host = net.host(0)
+  block_copy(host)
+  must(host.index.transaction(fn() {
+    host.index.exec("DELETE FROM versions WHERE key='old'", params())?
+    host.index.exec("UPDATE files SET state=1 WHERE key='old'", params())
+  }))
+  host.reuse_due = host.now_ms + rename_wait_ms
+  let _ = host.tick(host.now_ms)
+  check(must(host.status()).unshown == 2, "the deferred deletion was missing from status")
+  check(fs.content("old").is_some(), "the deletion did not wait for a rename")
+  let commits = host.index.commits
+  host.now_ms = host.reuse_due
+  must(host.retry_reuse())
+  check(host.index.commits == commits, "the expiry wrote an empty transaction")
+  let _ = host.tick(host.now_ms)
+  let _ = host.tick(host.now_ms)
+  check(fs.content("old").is_none(), "the held copy prevented deletion")
+  let commits = host.index.commits
+  for _ in 0..<3 { let _ = host.tick(host.now_ms) }
+  check(host.index.commits == commits, "the blocked copy kept the projector committing")
+  net.close()
+}
+
+test "a missing or broken root does not poll an expired rename window" {
+  let net = Net::new(1, 647)
+  net.start()
+  let host = net.host(0)
+  host.reuse_waits.set("old", true)
+  host.reuse_due = host.now_ms
+  check(host.poll_delay_ms() == Some(0L), "an expired window should normally run now")
+  host.root_ok = false
+  check(host.poll_delay_ms().is_none(), "missing root would spin")
+  host.root_ok = true
+  host.fail("index fault")
+  check(host.poll_delay_ms().is_none(), "broken host would spin")
+  net.close()
+}
+
+test "a broken host returns every pending chunk lease exactly once" {
+  let net = Net::new(1, 648)
+  net.start()
+  net.settle()
+  let host = net.host(0)
+  let pending = fn(token : Int) -> Pending {
+    Pending::{ digest: noise(32, token), defer_sync: false,
+      chunks: [ChunkWrite::{ token, index: 0, offset: 0L, data: Bytes::new(1).to_imm() }] }
+  }
+  host.awaiting_flush.push(pending(101))
+  let unpublished = pending(102)
+  host.unflushed.set(hex(unpublished.digest), unpublished)
+  host.prepared = Some((Plan::new(), []))
+  let complete = pending(103)
+  host.storing.set(hex(complete.digest), true)
+  host.fail("index fault")
+  must(host.stored([complete], [None]))
+  let _ = host.tick(host.now_ms)
+  let _ = host.tick(host.now_ms)
+  let tokens : Array[Int] = []
+  for event in host.take_events() {
+    if event is DurableAck(token, saved) {
+      check(!saved, "a broken host acknowledged a chunk")
+      tokens.push(token)
+    }
+  }
+  tokens.sort()
+  check(tokens == [101, 102, 103], "a lease was missed or returned twice")
+  check(host.prepared.is_none(), "a broken host kept a prepared publication")
+  net.close()
+}
+
+test "an alias path waits for a durable stage before publication" {
+  let net = Net::new(1, 649)
+  net.fs(0).text("file", "alias content")
+  net.start()
+  let host = net.host(0)
+  host.caught_up()
+  net.settle()
+  let (_, versions) = versions_of(must(host.index.load_key("file")), "file")
+  check(versions.length() == 1, "the source version is missing")
+  let digest = present(versions[0].meta.blob_ref, "content reference").digest.to_bytes()
+  let name = hex(digest)
+  host.unflushed.set(name, Pending::{ digest, chunks: [], defer_sync: true })
+  host.sealed.set(name, true)
+  let plan = Plan::new()
+  let puts : Array[Change] = []
+  let leaving : Map[String, FileRow] = Map::new()
+  must(host.plan_target(Target::{ key: "file", path: "conflict", version: versions[0] }, plan, leaving, puts))
+  check(puts.length() == 0 && plan.waits.get("file").is_some(), "the alias would publish before its stage was durable")
+  net.close()
+}
+
+test "a direct rename sets or clears the executable bit when the filesystem keeps it" {
+  let net = Net::new(2, 650)
+  let (a, b) = (net.fs(0), net.fs(1))
+  a.text("old/add", "add the executable bit")
+  a.text("old/remove", "remove the executable bit")
+  let at = 1700000000000000123L
+  a.by_user(fn() { a.set_meta("old/add", 0x1A4, at) })
+  a.by_user(fn() { a.set_meta("old/remove", 0x1ED, at) })
+  net.start()
+  let _ = net.link(0, 1)
+  net.settle()
+  let added = must(fs_result(b.stat("old/add"))).ino
+  let removed = must(fs_result(b.stat("old/remove"))).ino
+  a.move_to("old", "new")
+  a.by_user(fn() { a.set_meta("new/add", 0x1ED, at) })
+  a.by_user(fn() { a.set_meta("new/remove", 0x1A4, at) })
+  net.settle()
+  net.expect_same()
+  let add = must(fs_result(b.stat("new/add")))
+  let remove = must(fs_result(b.stat("new/remove")))
+  check(add.ino == added && (add.mode & 0x40) != 0, "a move did not set the executable bit")
+  check(remove.ino == removed && (remove.mode & 0x40) == 0, "a move did not clear the executable bit")
+  net.close()
+}
+
+test "a broken host polls an unwakeable worker until the last chunk lease is returned" {
+  let dir = scratch_dir()
+  let root = dir + "/root"
+  must(fs_result(fs_ops::mkdir_exclusive(root)))
+  let workers = Workers::new()
+  let host = must(Host::open(root, dir + "/index.db", noise(16, 651), Options::default(), start_ms, workers=Some(workers)))
+  let digest = noise(32, 652)
+  let pending = Pending::{ digest, chunks: [ChunkWrite::{ token: 109, index: 0, offset: 0L, data: Bytes::new(1).to_imm() }], defer_sync: true }
+  host.unflushed.set(hex(digest), pending)
+  host.flushing_stores = true
+  let id = host.next_job
+  host.start(FlushStores, FlushFor([]))
+  host.fail("index fault")
+  let _ = host.tick(start_ms)
+  check(host.poll_delay_ms() == Some(2L) && host.take_events().length() == 0, "the worker was abandoned or the lease was returned early")
+  check(host.replies.send((id, StoresFlushed)), "worker reply could not be delivered")
+  let _ = host.tick(start_ms)
+  let events = host.take_events()
+  check(events.length() == 1 && events[0] is DurableAck(109, false), "the last chunk lease was lost")
+  check(host.poll_delay_ms().is_none(), "the broken host kept polling")
+  workers.close()
+  must(host.close())
   must(fs_result(fs_ops::remove(dir, true)))
 }

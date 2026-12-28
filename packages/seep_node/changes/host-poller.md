@@ -1,0 +1,1 @@
+| Hosted groups depended on their caller to poll for worker completions. | Hosted groups can bind their workers to the node poller and provide a fallback deadline. | Supply the optional waker and polling callbacks when attaching a group. |

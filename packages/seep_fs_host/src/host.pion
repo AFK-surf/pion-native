@@ -1,9 +1,11 @@
+import "crypto_accel"
 import "dstate_sync"
 import "fs_ops"
 import "os"
 import "seep"
 import "seep_fs"
 import "sqlite"
+import "udp"
 
 ///| What a folder does with changes of either side.
 #derive(Eq)
@@ -101,18 +103,30 @@ pub struct Status {
 enum Purpose {
   HashFor(Found)
   StoreFor(Array[Pending])
+  FlushFor(Array[Pending])
   CopyFor(Bytes, Option[Int], Array[String])
   SealFor(Bytes)
   ReadFor(Int, String, Bytes)
   PublishFor(Plan)
 }
 
+///| A contiguous prefix successfully written to a new stage by this process.
+struct LiveStage {
+  hash : crypto_accel::Blake3Hasher
+  mut bytes : Int64
+  mut stat : Option[Stat]
+}
+
 ///| One synchronized folder. The owner of the engine hands it the storage effects (`handle`), gives
 ///| it time (`tick`) and steps the engine with the events it returns (`take_events`).
 pub struct Host {
   priv fs : dyn Vfs
+  ///| The native Windows disk adapter reports a read-only bit and FILETIME timestamps.
+  priv windows_fs : Bool
   priv root : String
   priv workers : Option[Workers]
+  priv mut waker : Option[udp::UdpWaker]
+  priv mut wake_changed_at : Int
   priv replies : Channel[(Int, Outcome)]
   priv index : Index
   priv clock : dstate_sync::HlcClock
@@ -125,6 +139,15 @@ pub struct Host {
   priv scan : Scan
   priv writes : Map[String, Pending]
   priv storing : Map[String, Bool]
+  priv awaiting_flush : Array[Pending]
+  priv mut flushing_stores : Bool
+  priv live_stages : Map[String, LiveStage]
+  ///| Complete new files awaiting the publish barrier. No stage bitmap or positive ACK exists yet.
+  priv unflushed : Map[String, Pending]
+  priv mut prepared : Option[(Plan, Array[Change])]
+  priv reuse_waits : Map[String, Bool]
+  priv mut reuse_due : Int64
+  priv mut arm_reuse_window : Bool
   ///| Content asked for, by digest, and the keys that want it.
   priv wants : Map[String, Want]
   ///| Digests that may have lost the last key that wants them.
@@ -153,6 +176,8 @@ pub struct Host {
   priv busy : Map[String, Bool]
   ///| Files that copies read, and how many do.
   priv reading : Map[String, Int]
+  ///| Read effects waiting for the index to catch up with a publication.
+  priv deferred_reads : Array[(Int, Bytes, Int64, Int, Bytes)]
   ///| Copies that could not read a file, by digest.
   priv retries : Map[String, Retry]
   ///| Keys that wait for the end of a copy, since it reads what they would replace.
@@ -214,6 +239,7 @@ let copy_tries : Int = 6
 struct Pending {
   digest : Bytes
   chunks : Array[ChunkWrite]
+  mut defer_sync : Bool
 }
 
 ///| Tree entries that become true once the engine persists the delta that names them.
@@ -232,7 +258,7 @@ pub fn Host::open(
   root : String, index_path : String, actor : Bytes, options : Options, now_ms : Int64, workers~ : Option[Workers] = None,
 ) -> Result[Host, String] {
   let fs : dyn Vfs = DiskFs::new(root)
-  Host::open_on(fs, root, index_path, actor, options, now_ms, workers, fn() { true })
+  Host::open_on(fs, root, index_path, actor, options, now_ms, workers, fn() { true }, windows_fs=os::is_windows())
 }
 
 ///| `open` on a tree of the caller's own, whose work then runs inside `tick`.
@@ -244,7 +270,7 @@ pub fn Host::open_vfs(
 
 fn Host::open_on(
   fs : dyn Vfs, root : String, index_path : String, actor : Bytes, options : Options, now_ms : Int64,
-  workers : Option[Workers], allow_commit : () -> Bool, open_flags~ : Int = sqlite::default_open_flags(),
+  workers : Option[Workers], allow_commit : () -> Bool, open_flags~ : Int = sqlite::default_open_flags(), windows_fs~ : Bool = false,
 ) -> Result[Host, String] {
   if actor.length() != 16 { return Err("an actor id has 16 bytes") }
   let root_ok = fs.stat("") is Ok(stat) && stat.kind == fs_ops::FileKind::Dir
@@ -269,9 +295,9 @@ fn Host::open_on(
     }
   }
   let host = Host::{
-    fs, root, workers, replies: Channel::new(0), index, clock, actor, options, events: [], own_jobs: [], purposes: Map::new(),
-    scan: Scan::new(), writes: Map::new(), storing: Map::new(), wants: Map::new(), want_of: Map::new(), unwanted: [], queue: [], active: Map::new(), rotate_due: 0L, sealed: Map::new(),
-    filling: Map::new(), asked: [], loaded: [], loaded_chunks: 0, refused: Map::new(), refused_due: 0L, local: [], in_flight: Map::new(), busy: Map::new(), reading: Map::new(), retries: Map::new(), held: Map::new(), next_job: 1, publishing: false,
+    fs, windows_fs, root, workers, waker: None, wake_changed_at: 0, replies: Channel::new(0), index, clock, actor, options, events: [], own_jobs: [], purposes: Map::new(),
+    scan: Scan::new(), writes: Map::new(), storing: Map::new(), awaiting_flush: [], flushing_stores: false, live_stages: Map::new(), unflushed: Map::new(), prepared: None, reuse_waits: Map::new(), reuse_due: 0L, arm_reuse_window: false, wants: Map::new(), want_of: Map::new(), unwanted: [], queue: [], active: Map::new(), rotate_due: 0L, sealed: Map::new(),
+    filling: Map::new(), asked: [], loaded: [], loaded_chunks: 0, refused: Map::new(), refused_due: 0L, local: [], in_flight: Map::new(), busy: Map::new(), reading: Map::new(), deferred_reads: [], retries: Map::new(), held: Map::new(), next_job: 1, publishing: false,
     ready: !options.wait_for_peer, now_ms, root_ok, swaps: true, broken: None, selection: None, issues_due: 0L, purge_due: 0L,
     trash_blocked: false, root_due: 0L, idle_commits: -1, work: Work::{ listed: 0, hashed: 0, copied_bytes: 0L, checked: 0, projected: 0, batches: 0 },
   }
@@ -361,6 +387,8 @@ fn Host::recover(self : Host) -> Result[Unit, String] {
     // An entry whose move was planned may be at either end or both.
     let planned = index.query("SELECT seq,path,archive,fresh FROM trash WHERE state=0", params())?
     index.transaction(fn() {
+      self.recover_renames()?
+      self.recover_receives()?
       for r in 0..<planned.rows() {
         let path = planned.string(r, 1).unwrap_or("")
         let archive = planned.string(r, 2).unwrap_or("")
@@ -523,7 +551,7 @@ pub fn Host::handle(self : Host, effect : seep::SeepEffect) -> Bool {
       let write = ChunkWrite::{ token, index: request.index, offset, data: data.to_imm() }
       match self.writes.get(name) {
         Some(pending) => pending.chunks.push(write)
-        None => self.writes.set(name, Pending::{ digest: request.digest, chunks: [write] })
+        None => self.writes.set(name, Pending::{ digest: request.digest, chunks: [write], defer_sync: false })
       }
       true
     }
@@ -578,6 +606,7 @@ fn Host::persist(self : Host, batch : dstate_sync::DeltaBatch, keys : Array[Stri
     self.index.set_int_setting("sequence", self.index.own_floor(self.actor)?)
   })?
   self.clock.bump_seq_floor(self.index.own_floor(self.actor)?)
+  if group.is_none() && self.reuse_waits.length() == 0 { self.arm_reuse_window = true }
   if group is Some(own) {
     self.local.remove(0)
     for key in own.keys { self.in_flight.remove(key) }
@@ -598,11 +627,26 @@ fn Host::serve(
   self : Host, token : Int, digest : Bytes, offset : Int64, len : Int, expected : Bytes,
 ) -> Result[Unit, String] {
   match self.source_of(digest)? {
-    Some(path) => self.start(Read(token, path, offset, len, Some(expected.to_imm())), ReadFor(token, path, digest))
-    None => {
+    Some(path) if !self.publishing || self.busy.get(self.index.fold(path)).is_none() && !path.starts_with(stage_prefix) => {
+      self.pin([path])
+      self.start(Read(token, path, offset, len, Some(expected.to_imm())), ReadFor(token, path, digest))
+    }
+    _ if self.publishing => self.deferred_reads.push((token, digest, offset, len, expected))
+    _ => {
       self.refuse(digest)
       self.events.push(seep::SeepEvent::ChunkRead(token, Bytes::new(0)))
     }
+  }
+  Ok(())
+}
+
+fn Host::answer_reads(self : Host) -> Result[Unit, String] {
+  if self.publishing || self.deferred_reads.length() == 0 { return Ok(()) }
+  let deferred = self.deferred_reads.copy()
+  while self.deferred_reads.pop().is_some() {}
+  for item in deferred {
+    let (token, digest, offset, len, expected) = item
+    self.serve(token, digest, offset, len, expected)?
   }
   Ok(())
 }
@@ -686,7 +730,7 @@ fn Host::start(self : Host, job : Job, purpose : Purpose) -> Unit {
   self.purposes.set(id, purpose)
   match self.workers {
     Some(workers) => {
-      let _ = workers.requests.send(Request::{ root: self.root, id, job, reply: self.replies })
+      let _ = workers.requests.send(Request::{ root: self.root, id, job, reply: self.replies, waker: self.waker })
     }
     None => self.own_jobs.push((id, job))
   }
@@ -701,18 +745,51 @@ fn Host::finish_jobs(self : Host) -> Unit {
     done.push((id, run_job(self.fs, job)))
   }
   while self.replies.try_drain(done, 64) is Ok(n) && n > 0 {}
+  let stored : Array[Pending] = []
+  let results : Array[Option[Trouble]] = []
   for item in done {
     let (id, outcome) = item
     guard self.purposes.get(id) is Some(purpose) else { continue }
     self.purposes.remove(id)
-    self.attempt(self.finish(purpose, outcome))
+    match purpose {
+      StoreFor(stages) => {
+        for i in 0..<stages.length() {
+          let stage = stages[i]
+          let problem = match outcome {
+            Stored(items) => items[i]
+            Failed(why) => Some(why)
+            _ => Some(Trouble::Io("unexpected store result"))
+          }
+          if stage.defer_sync || problem.is_some() {
+            stored.push(stage)
+            results.push(problem)
+          } else {
+            self.awaiting_flush.push(stage)
+          }
+        }
+      }
+      FlushFor(stages) => {
+        self.flushing_stores = false
+        let problem = match outcome {
+          StoresFlushed => None
+          Failed(why) => Some(why)
+          _ => Some(Trouble::Io("unexpected store barrier result"))
+        }
+        for stage in stages {
+          stored.push(stage)
+          results.push(problem)
+        }
+      }
+      _ => self.attempt(self.finish(purpose, outcome))
+    }
   }
+  if stored.length() > 0 { self.attempt(self.stored(stored, results)) }
 }
 
 fn Host::finish(self : Host, purpose : Purpose, outcome : Outcome) -> Result[Unit, String] {
   match purpose {
     HashFor(found) => self.hashed(found, outcome)
-    StoreFor(stages) => self.stored(stages, outcome)
+    StoreFor(_) | FlushFor(_) => Err("unexpected storage completion")
     CopyFor(digest, token, sources) => {
       let taken = self.copied(digest, token, outcome)
       self.release(sources)
@@ -720,6 +797,7 @@ fn Host::finish(self : Host, purpose : Purpose, outcome : Outcome) -> Result[Uni
     }
     SealFor(digest) => self.sealed_stage(digest, outcome)
     ReadFor(token, path, digest) => {
+      self.release([path])
       match outcome {
         Bytes(data) => self.events.push(seep::SeepEvent::ChunkRead(token, data.to_bytes()))
         _ => {
@@ -730,22 +808,37 @@ fn Host::finish(self : Host, purpose : Purpose, outcome : Outcome) -> Result[Uni
       }
       Ok(())
     }
-    PublishFor(plan) => self.published(plan, outcome)
+    PublishFor(plan) => {
+      self.published(plan, outcome)?
+      self.answer_reads()
+    }
   }
 }
 
 ///| Hand every chunk that came since the last batch to one job, so that they share its flush.
 fn Host::flush_writes(self : Host) -> Result[Unit, String] {
-  if self.storing.length() > 0 { return Ok(()) }
   let stages : Array[Pending] = []
   let writes : Array[StageWrite] = []
   for name in self.writes.keys() {
-    guard self.writes.get(name) is Some(pending) && self.filling.get(name).is_none() else { continue }
+    guard self.writes.get(name) is Some(pending) && self.filling.get(name).is_none() && self.storing.get(name).is_none() && self.unflushed.get(name).is_none() else { continue }
+    let create = self.index.stage_bits(pending.digest)?.is_none()
+    let stage_stat = self.fs.stat(stage_name(pending.digest))
+    if self.live_stages.get(name) is Some(live) && !(stage_stat is Ok(stat) && live.stat == Some(stat)) {
+      self.live_stages.remove(name)
+    }
+    if create && is_gone(stage_stat) {
+      if self.index.blob_size(pending.digest)? is Some((size, count)) && count == 1 && pending.chunks.length() == 1 {
+        let chunk = pending.chunks[0]
+        pending.defer_sync = chunk.index == 0 && chunk.offset == 0L && chunk.data.length().to_int64() == size &&
+        crypto_accel::blake3(chunk.data.to_bytes()) == pending.digest
+      }
+      if !pending.defer_sync { self.live_stages.set(name, LiveStage::{ hash: crypto_accel::Blake3Hasher::new(), bytes: 0L, stat: None }) }
+    }
     self.writes.remove(name)
     self.storing.set(name, true)
     stages.push(pending)
     writes.push(StageWrite::{
-      digest: pending.digest.to_imm(), create: self.index.stage_bits(pending.digest)?.is_none(), chunks: pending.chunks.to_imm(),
+      digest: pending.digest.to_imm(), create, defer_sync: pending.defer_sync, chunks: pending.chunks.to_imm(),
     })
   }
   if stages.length() > 0 { self.start(Store(writes.to_imm()), StoreFor(stages)) }
@@ -756,48 +849,105 @@ fn Host::answer_chunks(self : Host, pending : Pending, saved : Bool) -> Unit {
   for chunk in pending.chunks { self.events.push(seep::SeepEvent::DurableAck(chunk.token, saved)) }
 }
 
-fn Host::stored(self : Host, stages : Array[Pending], outcome : Outcome) -> Result[Unit, String] {
-  let failed : Array[Option[Trouble]] = []
+fn Host::stored(self : Host, stages : Array[Pending], failed : Array[Option[Trouble]]) -> Result[Unit, String] {
   for i in 0..<stages.length() {
     self.storing.remove(hex(stages[i].digest))
-    failed.push(match outcome {
-      Stored(results) => results[i]
-      Failed(why) => Some(why)
-      _ => Some(Trouble::Io("unexpected result"))
-    })
+    if failed[i].is_some() || self.broken.is_some() { self.live_stages.remove(hex(stages[i].digest)) }
+  }
+  if self.broken.is_some() {
+    for stage in stages { self.answer_chunks(stage, false) }
+    return Ok(())
   }
   let full : Array[Bytes] = []
+  let kept : Map[String, Bool] = Map::new()
   let saved = self.index.transaction(fn() {
     for i in 0..<stages.length() {
       let digest = stages[i].digest
-      guard failed[i].is_none() && self.wants.get(hex(digest)).is_some() else { continue }
+      let name = hex(digest)
+      guard failed[i].is_none() && self.wants.get(name).is_some() else { continue }
+      kept.set(name, true)
+      if stages[i].defer_sync {
+        self.unflushed.set(hex(digest), stages[i])
+        self.active.remove(hex(digest))
+        self.stage_sealed(digest)?
+        continue
+      }
       guard self.index.blob_size(digest)? is Some((_, count)) else { return Err("chunk without a manifest") }
       let bits = self.index.stage_bits(digest)?.unwrap_or(Bytes::new((count + 7) / 8))
-      for chunk in stages[i].chunks { set_bit(bits, chunk.index) }
+      for chunk in stages[i].chunks {
+        if self.live_stages.get(name) is Some(live) {
+          if chunk.offset == live.bytes && !bit(bits, chunk.index) {
+            live.hash.update(chunk.data.to_bytes())
+            live.bytes = live.bytes + chunk.data.length().to_int64()
+          } else {
+            self.live_stages.remove(name)
+          }
+        }
+        set_bit(bits, chunk.index)
+      }
+      if self.live_stages.get(name) is Some(live) {
+        if self.fs.stat(stage_name(digest)) is Ok(stat) { live.stat = Some(stat) } else { self.live_stages.remove(name) }
+      }
       if is_full(bits, count) { full.push(digest) }
       if self.active.get(hex(digest)).is_some() { self.active.set(hex(digest), self.now_ms) }
       self.index.save_stage(digest, bits)?
+    }
+    for digest in full { self.stage_full(digest)? }
+    if self.unflushed.length() > 0 {
+      // The in-flight publication is dispatched only after this transaction commits.
+      self.idle_commits = -1
+      self.answer_asked()?
+      self.retry_copies()?
+      self.project_step()?
     }
     Ok(())
   })
   for i in 0..<stages.length() {
     let digest = stages[i].digest
-    let want = self.wants.get(hex(digest))
-    self.answer_chunks(stages[i], saved is Ok(_) && failed[i].is_none() && want.is_some())
-    if want.is_none() { let _ = self.fs.unlink(stage_name(digest)) }
-    if failed[i] is Some(why) && want is Some(keys) {
-      // Asking again at once would only fetch the same bytes for the same full disk.
-      for key in keys.keys.keys() { self.note(key, issue_of(why), why.text())? }
-      keys.asked = false
-      self.active.remove(hex(digest))
-      self.events.push(seep::SeepEvent::ForgetBlob(digest))
+    let name = hex(digest)
+    let want = self.wants.get(name)
+    let publishing = self.prepared is Some((plan, _)) && plan.used.get(name).is_some()
+    if !stages[i].defer_sync || self.unflushed.get(hex(digest)).is_none() || saved is Err(_) {
+      self.answer_chunks(stages[i], saved is Ok(_) && kept.get(name).is_some() && (want.is_some() || publishing) && !stages[i].defer_sync)
+    }
+    if saved is Err(_) && stages[i].defer_sync { self.unflushed.remove(name) }
+    if want.is_none() && !publishing {
+      self.live_stages.remove(name)
+      let _ = self.fs.unlink(stage_name(digest))
     }
   }
   saved?
-  self.index.transaction(fn() {
-    for digest in full { self.stage_full(digest)? }
-    Ok(())
-  })
+  for i in 0..<stages.length() {
+    let digest = stages[i].digest
+    let name = hex(digest)
+    if failed[i] is Some(why) && self.wants.get(name) is Some(keys) {
+      // Asking again at once would only fetch the same bytes for the same full disk.
+      for key in keys.keys.keys() { self.note(key, issue_of(why), why.text())? }
+      keys.asked = false
+      self.active.remove(name)
+      self.events.push(seep::SeepEvent::ForgetBlob(digest))
+    }
+  }
+  self.launch_plan()
+  Ok(())
+}
+
+///| Complete stages that cannot be published now still need a durability barrier before ACK.
+fn Host::flush_unpublished(self : Host) -> Unit {
+  if self.publishing || self.unflushed.length() == 0 { return }
+  let stages : Array[Pending] = []
+  let writes : Array[StageWrite] = []
+  for name in self.unflushed.keys() {
+    guard self.unflushed.get(name) is Some(pending) else { continue }
+    self.unflushed.remove(name)
+    self.sealed.remove(name)
+    self.storing.set(name, true)
+    pending.defer_sync = false
+    stages.push(pending)
+    writes.push(StageWrite::{ digest: pending.digest.to_imm(), create: false, defer_sync: false, chunks: [].to_imm() })
+    self.live_stages.set(name, LiveStage::{ hash: crypto_accel::Blake3Hasher::new(), bytes: 0L, stat: None })
+  }
+  self.start(Store(writes.to_imm()), StoreFor(stages))
 }
 
 ///| All chunks are here. Those of one-chunk files were checked against the digest of the file.
@@ -805,8 +955,14 @@ fn Host::stage_full(self : Host, digest : Bytes) -> Result[Unit, String] {
   let name = hex(digest)
   self.active.remove(name)
   if self.sealed.get(name).is_some() || self.filling.get(name).is_some() { return Ok(()) }
-  guard self.index.blob_size(digest)? is Some((size, count)) else { return Ok(()) }
-  if count == 1 { return self.stage_sealed(digest) }
+  guard self.index.blob_size(digest)? is Some((size, _)) else { return Ok(()) }
+  let live = self.live_stages.get(name)
+  self.live_stages.remove(name)
+  if live is Some(prefix) && prefix.bytes == size && prefix.hash.finalize() == digest &&
+  self.fs.stat(stage_name(digest)) is Ok(stat) && prefix.stat == Some(stat) && stat.size == size {
+    self.index.seal_stage(digest, stat.mtime_ns)?
+    return self.stage_sealed(digest)
+  }
   if self.index.sealed_at(digest)? is Some(at) && self.fs.stat(stage_name(digest)) is Ok(stat) && stat.size == size &&
   stat.mtime_ns == at {
     // Checked before a restart, and not touched since.
@@ -977,6 +1133,10 @@ fn Host::resolve(
   let digest = manifest.digest
   let name = hex(digest)
   let bits = self.index.stage_bits(digest)?.unwrap_or(Bytes::new((manifest.chunk_count() + 7) / 8))
+  if self.storing.get(name).is_some() || self.unflushed.get(name).is_some() {
+    self.answer_resolved(token, bits)
+    return Ok(())
+  }
   let search = Search::new(manifest.packed_entries_bytes(), bits)
   for row in self.index.files("digest=? LIMIT 4", params().push_blob(digest.as_view()))? { self.search_file(search, row, true)? }
   // One chunk is the whole file, so only the same content can have it.
@@ -1015,6 +1175,7 @@ fn Host::resolve(
     if token.is_none() && self.wants.get(name).is_some() { self.queue.push(name) }
     return Ok(())
   }
+  self.live_stages.remove(name)
   self.filling.set(name, true)
   self.pin(paths)
   self.start(Copy(digest.to_imm(), search.entries.to_imm(), bits.to_imm(), search.pieces.to_imm(), search.cut.to_imm()),
@@ -1292,9 +1453,15 @@ pub fn Host::status(self : Host) -> Result[Status, String] {
   else if !self.ready { FolderState::Waiting }
   else if self.scan.held.length() > 0 { FolderState::ConfirmDeletes(self.scan.held.length()) }
   else if self.scan.is_running() { FolderState::Scanning } else { FolderState::Idle }
+  let mut unshown = self.index.count("SELECT count(DISTINCT key) FROM versions WHERE settled<>1")?
+  for key in self.reuse_waits.keys() {
+    if self.index.query("SELECT 1 FROM versions WHERE key=? AND settled<>1 LIMIT 1", params().push_text(key))?.rows() == 0 {
+      unshown = unshown + 1
+    }
+  }
   Ok(Status::{
     state, issues: self.index.count("SELECT count(*) FROM issues")?,
-    unshown: self.index.count("SELECT count(DISTINCT key) FROM versions WHERE settled<>1")?,
+    unshown,
     watcher_degraded: self.scan.unwatched, trash_blocked: self.trash_blocked,
   })
 }
@@ -1305,21 +1472,44 @@ pub fn Host::status(self : Host) -> Result[Status, String] {
 ///| Call it often, and again at once while it returns `true`.
 pub fn Host::tick(self : Host, now_ms : Int64) -> Bool {
   self.now_ms = now_ms
+  if self.arm_reuse_window {
+    self.arm_reuse_window = false
+    self.reuse_due = now_ms + rename_wait_ms
+  }
   self.finish_jobs()
+  if self.broken.is_none() { self.attempt(self.advance()) }
   if self.broken.is_some() {
     for name in self.writes.keys() {
       if self.writes.get(name) is Some(pending) { self.answer_chunks(pending, false) }
       self.writes.remove(name)
     }
+    for pending in self.awaiting_flush {
+      self.storing.remove(hex(pending.digest))
+      self.answer_chunks(pending, false)
+    }
+    while self.awaiting_flush.pop().is_some() {}
+    if !self.publishing && !self.flushing_stores {
+      for name in self.unflushed.keys() {
+        if self.unflushed.get(name) is Some(pending) { self.answer_chunks(pending, false) }
+        self.unflushed.remove(name)
+        self.sealed.remove(name)
+      }
+    }
+    self.prepared = None
     return false
   }
-  self.attempt(self.advance())
   self.is_busy()
 }
 
 fn Host::advance(self : Host) -> Result[Unit, String] {
   self.answer_asked()?
   self.flush_writes()?
+  if !self.flushing_stores && self.awaiting_flush.length() > 0 {
+    let stages = self.awaiting_flush.copy()
+    while self.awaiting_flush.pop().is_some() {}
+    self.flushing_stores = true
+    self.start(FlushStores, FlushFor(stages))
+  }
   if !self.root_ok {
     if self.now_ms < self.root_due && self.root_due - self.now_ms <= 1000L { return Ok(()) }
     self.root_due = self.now_ms + 1000L
@@ -1327,11 +1517,14 @@ fn Host::advance(self : Host) -> Result[Unit, String] {
     learn_case(self.fs, self.index)?
   }
   self.retry_issues()?
+  self.retry_reuse()?
   self.retry_copies()?
   self.offer_refused()?
   self.scan_step()?
   if self.broken.is_none() && self.root_ok {
     self.project_step()?
+    self.launch_plan()
+    self.flush_unpublished()
     self.ask_engine()?
     self.purge_trash()?
     self.index.sweep_step()?
@@ -1339,10 +1532,38 @@ fn Host::advance(self : Host) -> Result[Unit, String] {
   Ok(())
 }
 
+///| Set the poller to wake after jobs started from now on. Set it before driving the host.
+pub fn Host::set_waker(self : Host, waker : Option[udp::UdpWaker]) -> Unit {
+  self.waker = waker
+  self.wake_changed_at = self.next_job
+}
+
+///| With no waker, call tick again after a short wait while a worker has work in flight.
+pub fn Host::needs_worker_poll(self : Host) -> Bool {
+  if self.workers.is_none() || self.purposes.length() == 0 { return false }
+  if self.waker.is_none() { return true }
+  for id in self.purposes.keys() {
+    if id < self.wake_changed_at { return true }
+  }
+  false
+}
+
+///| Delay before the host has work that cannot wake its poller.
+pub fn Host::poll_delay_ms(self : Host) -> Option[Int64] {
+  if self.needs_worker_poll() { return Some(2L) }
+  if self.broken.is_some() || !self.root_ok || self.reuse_waits.length() == 0 { return None }
+  Some(if self.reuse_due > self.now_ms { self.reuse_due - self.now_ms } else { 0L })
+}
+
 fn Host::is_busy(self : Host) -> Bool {
-  self.broken.is_none() && self.root_ok &&
-  (self.own_jobs.length() > 0 || self.events.length() > 0 || self.scan.is_running() || self.asked.length() > 0 || self.index.sweeping ||
-    self.writes.length() > 0 && self.storing.length() == 0)
+  if self.broken.is_some() || !self.root_ok { return false }
+  if self.own_jobs.length() > 0 || self.events.length() > 0 || self.scan.is_running() || self.asked.length() > 0 || self.index.sweeping {
+    return true
+  }
+  for name in self.writes.keys() {
+    if self.storing.get(name).is_none() && self.filling.get(name).is_none() && self.unflushed.get(name).is_none() { return true }
+  }
+  false
 }
 
 // ---- trash ----

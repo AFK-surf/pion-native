@@ -1,0 +1,1 @@
+| A new download flushed intermediate chunks separately and read the whole file back. | Workers share a barrier for partial writes, verified stages can publish directly, and remote moves can reuse existing files across projection batches. Recovery recognizes timestamps rounded down to Windows FILETIME precision. | Nothing. |

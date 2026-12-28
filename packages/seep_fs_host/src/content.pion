@@ -1,13 +1,15 @@
 import "crypto_accel"
 import "dstate_sync"
 import "fs_ops"
+import "udp"
 
 ///| Work that touches file content or waits for a flush. Everything in it can cross threads.
 enum Job {
   ///| Hash the file that looked like this.
   Hash(String, Stat)
-  ///| Write chunks into their stages and flush them all at once.
+  ///| Write the chunks and sync any stages that will not be published immediately.
   Store(ImmArray[StageWrite])
+  FlushStores
   ///| Fill the stage of a manifest: first with chunks whose place in a file is known, then from files
   ///| that may hold some of the rest.
   Copy(ImmBytes, ImmBytes, ImmBytes, ImmArray[Piece], ImmArray[String])
@@ -22,6 +24,7 @@ enum Job {
 struct StageWrite {
   digest : ImmBytes
   create : Bool
+  defer_sync : Bool
   chunks : ImmArray[ChunkWrite]
 }
 
@@ -43,6 +46,7 @@ enum Outcome {
   Hashed(ImmBytes, ImmBytes)
   ///| What went wrong with each stage.
   Stored(ImmArray[Option[Trouble]])
+  StoresFlushed
   ///| Chunks now in the stage, how many bytes were read to find them, and the files that could not be
   ///| read though chunks are still missing.
   Copied(ImmBytes, Int64, ImmArray[String])
@@ -90,6 +94,8 @@ enum Change {
   ///| `Take` and `PutFile` of one path in one step, during which the path always leads to a file: what is
   ///| there and how it looked, where it goes, then as in `PutFile`.
   Swap(String, Stat, String, ImmBytes, Int64, Int, Int64)
+  ///| Rename an already published file from its old path directly to its new path.
+  MoveFile(String, Stat, String, Option[(Int, Int64)])
   PutDir(String, Int)
   PutLink(String, String)
   SetMeta(String, Stat, Int, Int64)
@@ -124,6 +130,10 @@ fn run_job(fs : dyn Vfs, job : Job) -> Outcome {
   let result = match job {
     Hash(path, stat) => hash_file(fs, path, stat)
     Store(stages) => store_chunks(fs, stages)
+    FlushStores => match fs.flush_drive() {
+      Ok(_) => Ok(StoresFlushed)
+      Err(e) => Err(e)
+    }
     Copy(digest, packed, bits, pieces, sources) => copy_chunks(fs, digest.to_bytes(), packed.to_bytes(), bits.to_bytes(), pieces, sources)
     Seal(digest, size, packed) => seal(fs, digest.to_bytes(), size, packed.to_bytes())
     Read(_, path, offset, len, expected) => read_chunk(fs, path, offset, len, expected)
@@ -216,14 +226,15 @@ fn store_chunks(fs : dyn Vfs, stages : ImmArray[StageWrite]) -> Result[Outcome, 
   let results : Array[Option[Trouble]] = []
   let mut created = false
   for stage in stages {
-    if stage.create { created = true }
+    if !stage.defer_sync {
+      if stage.create || stage.chunks.length() == 0 { created = true }
+    }
     results.push(match store_stage(fs, stage) {
       Ok(_) => None
       Err(e) => Some(trouble(e))
     })
   }
   if created { fs.sync_dir("")? }
-  fs.flush_drive()?
   Ok(Stored(results.to_imm()))
 }
 
@@ -231,7 +242,7 @@ fn store_stage(fs : dyn Vfs, stage : StageWrite) -> Result[Unit, fs_ops::FsError
   let name = stage_name(stage.digest.to_bytes())
   if stage.create { open_stage(fs, name)? }
   for write in stage.chunks { fs.write(name, write.offset, write.data.to_bytes())? }
-  fs.sync_file(name)
+  if stage.defer_sync { Ok(()) } else { fs.sync_file(name) }
 }
 
 fn entry_hash(packed : Bytes, index : Int) -> Bytes {
@@ -453,6 +464,7 @@ fn Change::path(self : Change) -> String {
     Remove(path, _) => path
     PutFile(path, _, _, _, _) => path
     Swap(path, _, _, _, _, _, _) => path
+    MoveFile(_, _, path, _) => path
     PutDir(path, _) => path
     PutLink(path, _) => path
     SetMeta(path, _, _, _) => path
@@ -521,6 +533,18 @@ fn apply_change(fs : dyn Vfs, change : Change, touched : Touched) -> Result[Opti
       Ok(Some(fs.stat(path)?))
     }
     Swap(_, _, _, _, _, _, _) => Err(fs_ops::FsError::InvalidInput)
+    MoveFile(from, stat, path, metadata) => {
+      expect_stat(fs, from, stat)?
+      make_dirs(fs, parent_of(path), touched)?
+      fs.rename(from, path)?
+      touched.gained.set(parent_of(path), true)
+      touched.lost.set(parent_of(from), true)
+      if metadata is Some((mode, mtime_ns)) {
+        fs.set_meta(path, mode, mtime_ns)?
+        fs.sync_file(path)?
+      }
+      Ok(Some(fs.stat(path)?))
+    }
     PutDir(path, mode) => {
       let before = touched.made.length()
       make_dirs(fs, path, touched)?
@@ -551,6 +575,7 @@ struct Request {
   id : Int
   job : Job
   reply : Channel[(Int, Outcome)]
+  waker : Option[udp::UdpWaker]
 }
 
 ///| Threads that hash, copy and flush for any number of folders. Without one a host does that work
@@ -568,7 +593,9 @@ pub fn Workers::start(self : Workers, s : Scope, threads : Int) -> Unit {
     let _ = spawn(s, fn() {
       while requests.recv() is Some(request) {
         let fs : dyn Vfs = DiskFs::new(request.root)
-        let _ = request.reply.send((request.id, run_job(fs, request.job)))
+        if request.reply.send((request.id, run_job(fs, request.job))) && request.waker is Some(waker) {
+          let _ = waker.wake()
+        }
       }
     })
   }

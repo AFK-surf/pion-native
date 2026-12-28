@@ -2437,17 +2437,66 @@ static void first_and_last_ended(SOCKET listener) {
     CHECK(just_ended(65534, listener), "bind 65534: %d", WSAGetLastError());
 }
 
-// Makes `op` when `at` was given last, so that its connect is the one that comes to 65534: it must not show that.
-static void past_ended_port(const char *what, int at, void (*op)(void)) {
-    int32_t met = pion_tcpio_test_ports_refused();
-    int looked = 0;
-    while (pion_tcpio_test_ports_refused() == met) { // (another program may take one of these ports before us)
-        do {
-            CHECK(looked++ < 100000, "never refused: does Windows keep these ports back?");
-        } while (next_port(SOCK_STREAM) != at);
-        op();
+// The last port that Windows gives before it begins with the first one anew, and the one before that. It passes by those
+// that such connections keep, and the tests before this leave many of them: any port may be the last one.
+static int last_port(int *before) {
+    int last = 0;
+    int port;
+    for (*before = 0; (port = next_port(SOCK_STREAM)) > last; last = port) {
+        *before = last;
     }
-    printf("note last_port %s: refused after %d ports\n", what, looked);
+    return last;
+}
+
+// Goes on until Windows gives this port. Returns 0 when it begins anew before that: somebody has it.
+static int comes_to(int at) {
+    int last = 0;
+    int port;
+    while ((port = next_port(SOCK_STREAM)) > last && port != at) {
+        last = port;
+    }
+    return port == at;
+}
+
+static SOCKET listen_at(int port) {
+    struct sockaddr_in in;
+    memset(&in, 0, sizeof(in));
+    in.sin_family = AF_INET;
+    in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    in.sin_port = htons((uint16_t)port);
+    SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+    if (bind(s, (struct sockaddr *)&in, sizeof(in)) == 0 && listen(s, 8) == 0) {
+        return s;
+    }
+    closesocket(s);
+    return INVALID_SOCKET;
+}
+
+// Makes `op` when its connect is the one that comes to 65534: it must not show that. It goes to `g_last_listener`, or
+// (`own`) to a listener of `op`'s own, which has the last port before 65534 then.
+static void past_ended_port(const char *what, int own, void (*op)(void)) {
+    int32_t met = pion_tcpio_test_ports_refused();
+    int tries = 0;
+    int last = 0;
+    first_and_last_ended(g_last_listener);
+    just_ended(65533, g_last_listener); // else that is nearly always the last one, and nobody sees whether it is found
+    do { // Each time it looks anew: what was kept or taken then may be free now, and the connect gets that one.
+        CHECK(tries++ < 20, "never refused behind %d: does Windows keep these ports back?", last);
+        int before;
+        last = last_port(&before);
+        if (own) {
+            SOCKET listener = listen_at(last);
+            if (listener == INVALID_SOCKET) {
+                continue; // somebody has it now
+            }
+            first_and_last_ended(listener);
+            closesocket(listener);
+        }
+        if (comes_to(own ? before : last)) {
+            op();
+        }
+    } while (pion_tcpio_test_ports_refused() == met);
+    printf("note last_port %s: refused behind %d, tries %d\n", what, last, tries);
 }
 
 static void test_last_port(void) {
@@ -2455,20 +2504,9 @@ static void test_last_port(void) {
     CHECK(g_last_listener != BAD_FD, "listener");
     past_last_port("dial", SOCK_STREAM, 1, dial_once);
     past_last_port("poller", SOCK_STREAM, 2, poller_once);
-    first_and_last_ended(g_last_listener);
-    past_ended_port("dial", 65533, dial_once);
+    past_ended_port("dial", 0, dial_once);
+    past_ended_port("poller", 1, poller_once);
     close_sock(g_last_listener);
-
-    struct sockaddr_in in;
-    memset(&in, 0, sizeof(in));
-    in.sin_family = AF_INET;
-    in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    in.sin_port = htons(65533); // what a poller's own listener gets when its connect comes to 65534
-    SOCKET listener = socket(AF_INET, SOCK_STREAM, 0);
-    CHECK(bind(listener, (struct sockaddr *)&in, sizeof(in)) == 0 && listen(listener, 8) == 0, "65533: %d", WSAGetLastError());
-    first_and_last_ended(listener);
-    closesocket(listener);
-    past_ended_port("poller", 65532, poller_once);
 }
 
 // So many of the next attempts are refused for their port, as they begin or later.

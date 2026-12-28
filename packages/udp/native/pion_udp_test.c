@@ -2209,32 +2209,71 @@ static int just_ended(int port, SOCKET listener) {
     return is_there;
 }
 
-// Now no socket has 65534 but such a connection, and another one has the first port, both to 65533. Windows gives
-// that first one to the connect that comes to 65534, and refuses it when it goes to 65533, too. The poller whose
-// listener has 65533 meets that, and must not show it.
-static void poller_past_ended_port(void) {
+// The last port that Windows gives before it begins with the first one anew, and the one before that. It passes by those
+// that such connections keep, and the tests before this leave many of them: any port may be the last one.
+static int last_port(int *before) {
+    int last = 0;
+    int port;
+    for (*before = 0; (port = next_port(SOCK_STREAM)) > last; last = port) {
+        *before = last;
+    }
+    return last;
+}
+
+// Goes on until Windows gives this port. Returns 0 when it begins anew before that: somebody has it.
+static int comes_to(int at) {
+    int last = 0;
+    int port;
+    while ((port = next_port(SOCK_STREAM)) > last && port != at) {
+        last = port;
+    }
+    return port == at;
+}
+
+static SOCKET listen_at(int port) {
     struct sockaddr_in in;
     memset(&in, 0, sizeof(in));
     in.sin_family = AF_INET;
     in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    in.sin_port = htons(65533);
-    SOCKET listener = socket(AF_INET, SOCK_STREAM, 0);
-    CHECK(bind(listener, (struct sockaddr *)&in, sizeof(in)) == 0 && listen(listener, 8) == 0, "65533: %d", WSAGetLastError());
-    int first = 49152;
-    while (!just_ended(first, listener)) {
-        first++;
+    in.sin_port = htons((uint16_t)port);
+    SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+    if (bind(s, (struct sockaddr *)&in, sizeof(in)) == 0 && listen(s, 8) == 0) {
+        return s;
     }
-    CHECK(just_ended(65534, listener), "bind 65534: %d", WSAGetLastError());
-    closesocket(listener);
+    closesocket(s);
+    return INVALID_SOCKET;
+}
+
+// Now no socket has 65534 but such a connection, and another one has the first port, both to the last port before
+// 65534. Windows gives that first one to the connect that comes to 65534, and refuses it when it goes to the last port,
+// too. The poller whose listener has that one meets this, and must not show it.
+static void poller_past_ended_port(void) {
     int32_t met = pion_udp_test_ports_refused();
-    int looked = 0;
-    while (pion_udp_test_ports_refused() == met) { // (another program may take one of these ports before us)
-        do {
-            CHECK(looked++ < 100000, "never refused: does Windows keep these ports back?");
-        } while (next_port(SOCK_STREAM) != 65532);
-        poller_once();
-    }
-    printf("note last_port poller: refused after %d ports\n", looked);
+    int tries = 0;
+    int last = 0;
+    SOCKET listener = listen_at(0);
+    CHECK(listener != INVALID_SOCKET && just_ended(65534, listener), "65534: %d", WSAGetLastError());
+    just_ended(65533, listener); // else that is nearly always the last one, and nobody sees whether it is found
+    closesocket(listener);
+    do { // Each time it looks anew: what was kept or taken then may be free now, and the connect gets that one.
+        CHECK(tries++ < 20, "never refused behind %d: does Windows keep these ports back?", last);
+        int before;
+        last = last_port(&before);
+        listener = listen_at(last);
+        if (listener == INVALID_SOCKET) {
+            continue; // somebody has it now
+        }
+        int first = 49152;
+        while (!just_ended(first, listener)) {
+            first++;
+        }
+        CHECK(just_ended(65534, listener), "bind 65534: %d", WSAGetLastError());
+        closesocket(listener);
+        if (comes_to(before)) {
+            poller_once();
+        }
+    } while (pion_udp_test_ports_refused() == met);
+    printf("note last_port poller: refused behind %d, tries %d\n", last, tries);
 }
 
 static void test_poller_last_port(void) {

@@ -72,3 +72,9 @@ rename fails, `lkg` goes back to `current`.
 - `--preflight-version <v>` runs the new build with `--version` first, and nothing is switched unless it ends well and
   names `v`. `apply-mac` also takes `--preflight-exe <path in the bundle>`. It is off by default, because an app that
   does not know `--version` would open its window instead.
+
+## Changed behaviour
+
+| Version | Before | Now | What to change |
+| --- | --- | --- | --- |
+| 0.1.1 | Recovery from an unreadable migration barrier could use an older journal or last-known-good build. | When the migration barrier is unreadable and the journal supplies no build, the newest executable release slot also sets the minimum build that may be opened. | No action needed. |

@@ -1,6 +1,6 @@
 [package]
 name = "updater_cli"
-version = "0.1.0"
+version = "0.1.1"
 license = "MIT"
 description = "The helper program that updates an app beside it: verifies a signed manifest, stages the new build, puts it in the old one's place (app bundle on macOS, fixed directories or a portable folder on Windows, versioned slots on Linux), watches the first start, and goes back to the last good build when that fails"
 

@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <libproc.h>
+#include <objc/runtime.h>
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <signal.h>
@@ -26,12 +27,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/event.h>
 #include <sys/mount.h>
 #include <sys/param.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <crt_externs.h>
 #include <spawn.h>
 #include <unistd.h>
@@ -122,19 +125,81 @@ int32_t pion_updater_sys_same_volume(const char *path_a, const char *path_b) {
   return (a.f_fsid.val[0] == b.f_fsid.val[0] && a.f_fsid.val[1] == b.f_fsid.val[1]) ? 1 : 0;
 }
 
+static int mac_is_app_bundle_dir(const char *path, struct stat *st) {
+  size_t len = strlen(path);
+  if (len < 4 || strncasecmp(path + len - 4, ".app", 4) != 0) return 0;
+  if (lstat(path, st) != 0 || !S_ISDIR(st->st_mode)) return 0;
+  char plist[PATH_MAX];
+  int n = snprintf(plist, sizeof plist, "%s/Contents/Info.plist", path);
+  if (n <= 0 || (size_t)n >= sizeof plist) return 0;
+  struct stat pst;
+  return lstat(plist, &pst) == 0 && S_ISREG(pst.st_mode);
+}
+
+// LaunchServices validates its cached AppRecord (including the executable inode and Launch Constraint
+// on macOS 27.3+) by comparing the `.app` directory's mtime. Deterministic-timestamp archives (e.g.
+// DOS epoch 1980-01-01) or same-second swaps leave that mtime unchanged, causing subsequent launches
+// to fail with OS_REASON_CODESIGNING / Launch Constraint Violation. Advance the replaced `.app`
+// directory's mtime strictly away from both the previous and current mtime, and re-register it
+// with LaunchServices. Never touches non-`.app` paths (staged/backup `.bundle` copies stay unregistered).
+static int32_t mac_refresh_app_bundle(const char *path, int has_prev, time_t prev_sec) {
+  if (!path || !*path) return 0;
+  // A trailing slash would make lstat follow a symlink at the bundle path.
+  size_t len = strlen(path);
+  while (len > 1 && path[len - 1] == '/') len--;
+  char bundle[PATH_MAX];
+  if (len >= sizeof bundle) return 0;
+  memcpy(bundle, path, len);
+  bundle[len] = '\0';
+  path = bundle;
+  struct stat cur;
+  if (!mac_is_app_bundle_dir(path, &cur)) return 0;
+  time_t cur_sec = cur.st_mtimespec.tv_sec;
+  time_t now_sec = time(NULL);
+  if (now_sec <= 0) now_sec = 1;
+  time_t latest = has_prev && prev_sec > cur_sec ? prev_sec : cur_sec;
+  int touched = 0;
+  if (latest < INT64_MAX) {
+    time_t want = now_sec > latest ? now_sec : latest + 1;
+    struct timespec ts[2] = {{0, UTIME_OMIT}, {want, 0}};
+    touched = (utimensat(AT_FDCWD, path, ts, AT_SYMLINK_NOFOLLOW) == 0);
+  }
+  int registered = 0;
+  @autoreleasepool {
+    static OSStatus (*ls_register_url)(CFURLRef, Boolean);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+      void *cs = dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_LAZY | RTLD_LOCAL);
+      if (cs) ls_register_url = dlsym(cs, "LSRegisterURL");
+    });
+    if (ls_register_url) {
+      NSURL *url = [NSURL fileURLWithPath:@(path)];
+      if (url && ls_register_url((__bridge CFURLRef)url, true) == noErr) registered = 1;
+    }
+  }
+  return (touched || registered) ? 1 : 0;
+}
+
 int32_t pion_updater_sys_atomic_swap(const char *path_a, const char *path_b, char *err_buf, int64_t err_cap) {
   if (!path_a || !*path_a || !path_b || !*path_b) {
     mac_set_err(err_buf, err_cap, "empty path for atomic swap");
     return -EINVAL;
   }
+  struct stat prev_a;
+  int has_prev_a = (lstat(path_a, &prev_a) == 0 && S_ISDIR(prev_a.st_mode));
   if (renameatx_np(AT_FDCWD, path_a, AT_FDCWD, path_b, RENAME_SWAP) == 0) {
     mac_fsync_parent(path_a);
     mac_fsync_parent(path_b);
+    (void)mac_refresh_app_bundle(path_a, has_prev_a, has_prev_a ? prev_a.st_mtimespec.tv_sec : 0);
     return 0;
   }
   int e = errno;
   mac_set_err(err_buf, err_cap, strerror(e));
   return -e;
+}
+
+int32_t pion_updater_sys_mac_refresh_bundle(const char *path) {
+  return mac_refresh_app_bundle(path, 0, 0);
 }
 
 #define MAC_QUARANTINE "com.apple.quarantine"
@@ -520,6 +585,16 @@ static NSString *mac_error_chain(NSError *error) {
   return said.count ? [said componentsJoinedByString:@"; "] : @"no error, no process";
 }
 
+// Keep AppKit loaded after the first LaunchServices operation. Other entry points only need Foundation and Security.
+static Class mac_appkit_class(const char *name) {
+  static dispatch_once_t once;
+  static void *appkit;
+  dispatch_once(&once, ^{
+    appkit = dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", RTLD_LAZY | RTLD_LOCAL);
+  });
+  return appkit ? objc_lookUpClass(name) : Nil;
+}
+
 // How long LaunchServices is given to drop its record of a process that ended (6 to 16 ms on a quiet Mac, about 1 s seen
 // on a busy one).
 #define MAC_ENDED_RECORD_MS 2000
@@ -533,7 +608,7 @@ static void mac_wait_ended_dropped(NSURL *url, int64_t until) {
     NSDictionary *info = [NSDictionary dictionaryWithContentsOfURL:[url URLByAppendingPathComponent:@"Contents/Info.plist"]];
     NSString *bid = info[@"CFBundleIdentifier"];
     if (![bid isKindOfClass:NSString.class] || bid.length == 0) return;
-    for (NSRunningApplication *app in [NSRunningApplication runningApplicationsWithBundleIdentifier:bid]) {
+    for (NSRunningApplication *app in [mac_appkit_class("NSRunningApplication") runningApplicationsWithBundleIdentifier:bid]) {
       if (app.processIdentifier > 0) [pids addObject:@(app.processIdentifier)];
     }
   }
@@ -542,7 +617,7 @@ static void mac_wait_ended_dropped(NSURL *url, int64_t until) {
     // Every look leaves objects behind, some hundred of them in two seconds: let go look by look.
     for (BOOL listed = YES; listed && !pion_updater_sys_pid_alive(p) && pion_updater_sys_mono_ms() < until;) {
       @autoreleasepool {
-        listed = [NSRunningApplication runningApplicationWithProcessIdentifier:p] != nil;
+        listed = [mac_appkit_class("NSRunningApplication") runningApplicationWithProcessIdentifier:p] != nil;
       }
       if (listed) usleep(5 * 1000);
     }
@@ -559,7 +634,8 @@ static int64_t mac_open_once(
   dispatch_semaphore_t sem = dispatch_semaphore_create(0);
   __block int64_t pid = -EIO;
   __block NSString *why = nil;
-  [NSWorkspace.sharedWorkspace openApplicationAtURL:url
+  NSWorkspace *workspace = [mac_appkit_class("NSWorkspace") sharedWorkspace];
+  [workspace openApplicationAtURL:url
                                       configuration:cfg
                                   completionHandler:^(NSRunningApplication *app, NSError *error) {
     if (error || !app || app.processIdentifier <= 0) {
@@ -613,7 +689,11 @@ int64_t pion_updater_sys_mac_open_app(
   }
   @autoreleasepool {
     NSURL *appURL = [NSURL fileURLWithPath:@(app_path)];
-    NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
+    NSWorkspaceOpenConfiguration *cfg = [mac_appkit_class("NSWorkspaceOpenConfiguration") configuration];
+    if (!cfg) {
+      mac_set_err(err_buf, err_cap, "AppKit unavailable");
+      return -EIO;
+    }
     // LaunchServices' one run of the bundle is the only thing on the Mac that keeps the app single: an instance
     // already running in `app_path` (opened by the person between the swap and this call) is activated and its PID
     // answered, never a second one started beside it (two Dock and menu bar icons). That instance has none of the
@@ -748,7 +828,7 @@ int32_t pion_updater_sys_mac_terminate_bundle(const char *app_path, int64_t grac
     NSString *bid = [info isKindOfClass:NSDictionary.class] ? info[@"CFBundleIdentifier"] : nil;
     if ([bid isKindOfClass:NSString.class] && bid.length > 0) {
       NSString *targetStd = [@(base) stringByStandardizingPath];
-      for (NSRunningApplication *app in [NSRunningApplication runningApplicationsWithBundleIdentifier:bid]) {
+      for (NSRunningApplication *app in [mac_appkit_class("NSRunningApplication") runningApplicationsWithBundleIdentifier:bid]) {
         pid_t p = app.processIdentifier;
         if (p <= 1 || p == self_pid) continue;
         NSString *bpath = app.bundleURL.path.stringByStandardizingPath;
@@ -874,7 +954,7 @@ int32_t pion_updater_sys_mac_pid_in_bundle(int64_t pid, const char *app_path) {
     if (rlen > (int)blen && strncmp(pbuf, base, blen) == 0 && pbuf[blen] == '/') {
       return 1;
     }
-    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
+    NSRunningApplication *app = [mac_appkit_class("NSRunningApplication") runningApplicationWithProcessIdentifier:(pid_t)pid];
     if (app && app.bundleURL.path.length > 0) {
       NSString *targetStd = [@(base) stringByStandardizingPath];
       NSString *bpath = app.bundleURL.path.stringByStandardizingPath;
@@ -943,6 +1023,18 @@ int32_t pion_updater_sys_mac_bundle_running_count(const char *app_path) {
 
 @implementation PionUpdaterSysFetchDelegate
 - (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+        newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest *))completionHandler {
+  (void)session;
+  (void)response;
+  BOOL requireHTTPS = [task.originalRequest.URL.scheme.lowercaseString isEqualToString:@"https"];
+  completionHandler(requireHTTPS && ![request.URL.scheme.lowercaseString isEqualToString:@"https"]
+                        ? nil : request);
+}
+
+- (void)URLSession:(NSURLSession *)session
           dataTask:(NSURLSessionDataTask *)task
 didReceiveResponse:(NSURLResponse *)response
  completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
@@ -972,6 +1064,24 @@ didReceiveResponse:(NSURLResponse *)response
   dispatch_semaphore_signal(self.doneSem);
 }
 @end
+
+#ifdef PION_UPDATER_SYS_TESTING
+int pion_updater_sys_test_mac_redirect(const char *from, const char *to) {
+  @autoreleasepool {
+    PionUpdaterSysFetchDelegate *delegate = [PionUpdaterSysFetchDelegate new];
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:NSURLSessionConfiguration.ephemeralSessionConfiguration];
+    NSURLSessionTask *task = [session dataTaskWithURL:[NSURL URLWithString:@(from)]];
+    NSURLRequest *request = [NSURLRequest requestWithURL:[NSURL URLWithString:@(to)]];
+    __block BOOL allowed = NO;
+    NSHTTPURLResponse *redirect = [[NSHTTPURLResponse alloc] initWithURL:task.originalRequest.URL statusCode:302
+                                                            HTTPVersion:nil headerFields:nil];
+    [delegate URLSession:session task:task willPerformHTTPRedirection:redirect newRequest:request
+       completionHandler:^(NSURLRequest *next) { allowed = next == request; }];
+    [session invalidateAndCancel];
+    return allowed;
+  }
+}
+#endif
 
 static int mac_download_once(NSURL *url, NSString *partPath, int64_t expectedSize, BOOL *canRetry, char *err_buf, int64_t err_cap) {
   *canRetry = NO;

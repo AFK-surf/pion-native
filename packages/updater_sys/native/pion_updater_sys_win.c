@@ -1303,6 +1303,28 @@ out:
   return rc;
 }
 
+static BOOL win_set_redirect_policy(HINTERNET request) {
+  DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+  return WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof policy);
+}
+
+#ifdef PION_UPDATER_SYS_TESTING
+int pion_updater_sys_test_win_redirect_policy(void) {
+  HINTERNET session = WinHttpOpen(L"test", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, 0);
+  HINTERNET connection = session ? WinHttpConnect(session, L"localhost", INTERNET_DEFAULT_HTTPS_PORT, 0) : NULL;
+  HINTERNET request = connection ? WinHttpOpenRequest(connection, L"GET", L"/", NULL, NULL, NULL, WINHTTP_FLAG_SECURE) : NULL;
+  DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS, size = sizeof policy;
+  int ok = request && WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, size) &&
+           win_set_redirect_policy(request) &&
+           WinHttpQueryOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, &size) &&
+           policy == WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+  if (request) WinHttpCloseHandle(request);
+  if (connection) WinHttpCloseHandle(connection);
+  if (session) WinHttpCloseHandle(session);
+  return ok;
+}
+#endif
+
 static int win_download_once(const wchar_t *wurl, const wchar_t *wpart, int64_t expected_size, const wchar_t *wagent, int *can_retry, char *err_buf, int64_t err_cap) {
   *can_retry = 0;
   URL_COMPONENTS uc;
@@ -1338,7 +1360,7 @@ static int win_download_once(const wchar_t *wurl, const wchar_t *wpart, int64_t 
   wchar_t range[64] = L"";
   if (have > 0) _snwprintf(range, 64, L"Range: bytes=%lld-", (long long)have);
   DWORD status = 0, sn = sizeof status;
-  if (r &&
+  if (r && win_set_redirect_policy(r) &&
       WinHttpSendRequest(r, have > 0 ? range : WINHTTP_NO_ADDITIONAL_HEADERS,
                          have > 0 ? (DWORD)-1 : 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
       WinHttpReceiveResponse(r, NULL) &&
@@ -1509,6 +1531,11 @@ int32_t pion_updater_sys_mac_terminate_bundle(const char *app_path, int64_t grac
 int32_t pion_updater_sys_mac_pid_in_bundle(int64_t pid, const char *app_path) {
   (void)app_path;
   return pion_updater_sys_pid_alive(pid);
+}
+
+int32_t pion_updater_sys_mac_refresh_bundle(const char *path) {
+  (void)path;
+  return 0;
 }
 
 int32_t pion_updater_sys_mac_ls_unregister(const char *path) {

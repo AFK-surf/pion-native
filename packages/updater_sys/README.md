@@ -48,3 +48,9 @@ NUL in it is refused, never cut short.
 milliseconds can be missed: then the answer is that it did not open, without how it ended.
 
 There is no iOS or Android part: apps there are updated by their store.
+
+## Changed behaviour
+
+| Version | Before | Now | What to change |
+| --- | --- | --- | --- |
+| 0.1.1 | macOS linked AppKit at startup. HTTPS redirects depended on the platform. | AppKit loads on demand for LaunchServices calls. HTTPS downloads refuse redirects to HTTP. A swapped or restored .app gets a fresh mtime and LaunchServices registration. | Keep redirects on HTTPS. |

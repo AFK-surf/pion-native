@@ -17,6 +17,9 @@
 #include <signal.h>
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <time.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <sys/wait.h>
@@ -214,6 +217,125 @@ static void mac_open_case(const char *root, const char *name, const char *source
   pion_updater_sys_mac_ls_unregister(app);
 }
 
+static void mac_set_mtime_sec(const char *path, time_t sec) {
+  struct timespec ts[2] = {{sec, 0}, {sec, 0}};
+  check(utimensat(AT_FDCWD, path, ts, AT_SYMLINK_NOFOLLOW) == 0, "set mtime on test path");
+}
+
+static void mac_build_receipt_bundle(const char *bundle_path, const char *root, const char *tag, const char *receipt_path) {
+  char cmd[4096], src[1100], plist[1100], code[1024], text[1024];
+  snprintf(cmd, sizeof cmd, "mkdir -p '%s/Contents/MacOS'", bundle_path);
+  check(system(cmd) == 0, "swap-mtime: mkdir bundle");
+  snprintf(src, sizeof src, "%s/swap_mtime_%s.c", root, tag);
+  snprintf(code, sizeof code,
+           "#include <stdio.h>\n"
+           "int main(void) {\n"
+           "  FILE *f = fopen(\"%s\", \"w\");\n"
+           "  if (f) { fputs(\"%s\", f); fclose(f); }\n"
+           "  return 0;\n"
+           "}\n",
+           receipt_path, tag);
+  check(pion_updater_sys_write_file_atomic(src, code, (int64_t)strlen(code), 0) == 0, "swap-mtime: write source");
+  snprintf(plist, sizeof plist, "%s/Contents/Info.plist", bundle_path);
+  snprintf(text, sizeof text,
+           "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>"
+           "<key>CFBundleIdentifier</key><string>com.example.opencase.swapmtime</string>"
+           "<key>CFBundleVersion</key><string>%s</string>"
+           "<key>CFBundleExecutable</key><string>x</string>"
+           "<key>CFBundlePackageType</key><string>APPL</string></dict></plist>\n",
+           tag);
+  check(pion_updater_sys_write_file_atomic(plist, text, (int64_t)strlen(text), 0) == 0, "swap-mtime: write plist");
+  snprintf(cmd, sizeof cmd, "cc '%s' -o '%s/Contents/MacOS/x' && codesign -f -s - '%s' 2>/dev/null",
+           src, bundle_path, bundle_path);
+  check(system(cmd) == 0, "swap-mtime: build and sign bundle");
+}
+
+static void mac_launch_and_check_receipt(const char *app, const char *receipt_path, const char *want_tag) {
+  (void)unlink(receipt_path);
+  char err[256] = "";
+  int64_t end = -2;
+  int64_t pid = pion_updater_sys_mac_open_app(app, "", 0, "", NULL, 15000, &end, err, sizeof err);
+  if (pid > 0) (void)pion_updater_sys_wait_pid_gone(pid, 5000);
+  if (end > 0) end &= ~(int64_t)0x80;
+  int64_t rlen = 0;
+  char *got = NULL;
+  for (int i = 0; i < 40; i++) {
+    got = pion_updater_sys_read_file(receipt_path, &rlen);
+    if (got && rlen > 0) break;
+    pion_updater_sys_free(got);
+    got = NULL;
+    pion_updater_sys_sleep_ms(25);
+  }
+  int ok = (end != 9) && got != NULL && strcmp(got, want_tag) == 0;
+  if (!ok) {
+    fprintf(stderr, "swap-mtime launch want=%s got=%s pid=%lld end=%lld err=%s\n",
+            want_tag, got ? got : "<none>", (long long)pid, (long long)end, err);
+  }
+  pion_updater_sys_free(got);
+  check(ok, "swap-mtime: replaced app launches cleanly without Launch Constraint Violation");
+}
+
+// Reproduces LaunchServices stale AppRecord / Launch Constraint Violation when consecutive builds share
+// an identical deterministic archive timestamp (DOS epoch 1980-01-01 = 315532800) or swap within the same second.
+static void mac_swap_same_mtime_case(const char *root) {
+  const time_t dos_epoch = 315532800;
+  char target[1024], staged[1024], receipt[1024], non_app[1024], err[256] = "";
+  snprintf(target, sizeof target, "%s/SwapMtime.app", root);
+  snprintf(staged, sizeof staged, "%s/next.bundle", root);
+  snprintf(receipt, sizeof receipt, "%s/swap_mtime.receipt", root);
+  snprintf(non_app, sizeof non_app, "%s/plain.bundle", root);
+
+  mac_build_receipt_bundle(target, root, "100", receipt);
+  mac_build_receipt_bundle(staged, root, "101", receipt);
+  mac_set_mtime_sec(target, dos_epoch);
+  mac_set_mtime_sec(staged, dos_epoch);
+
+  // 1. Launch build 100 so LaunchServices caches SwapMtime.app with mtime=1980-01-01.
+  mac_launch_and_check_receipt(target, receipt, "100");
+
+  // 2. Forward swap build 101 into target: target mtime must advance while displaced `next.bundle` stays untouched.
+  check_err(pion_updater_sys_atomic_swap(target, staged, err, sizeof err) == 0, "swap-mtime: forward atomic_swap", err);
+  struct stat st_t, st_s;
+  check(lstat(target, &st_t) == 0 && st_t.st_mtime > dos_epoch,
+        "swap-mtime: target mtime advanced past 1980 epoch");
+  check(lstat(staged, &st_s) == 0 && st_s.st_mtime == dos_epoch,
+        "swap-mtime: displaced staged bundle mtime left untouched");
+  time_t mtime_after_forward = st_t.st_mtime;
+  mac_launch_and_check_receipt(target, receipt, "101");
+
+  // 3. Immediate same-second rollback back to build 100: target mtime must change strictly again.
+  err[0] = '\0';
+  check_err(pion_updater_sys_atomic_swap(target, staged, err, sizeof err) == 0, "swap-mtime: rollback atomic_swap", err);
+  check(lstat(target, &st_t) == 0 && st_t.st_mtime > mtime_after_forward,
+        "swap-mtime: rollback advances target mtime strictly past forward swap");
+  mac_launch_and_check_receipt(target, receipt, "100");
+
+  // 4. Missing-target rename restore + explicit pion_updater_sys_mac_refresh_bundle.
+  check(pion_updater_sys_rm_rf(target) == 0, "swap-mtime: remove target to simulate missing-target recovery");
+  mac_set_mtime_sec(staged, dos_epoch);
+  check(pion_updater_sys_rename(staged, target) == 0, "swap-mtime: rename staged into missing target");
+  check(pion_updater_sys_mac_refresh_bundle(target) == 1, "swap-mtime: pion_updater_sys_mac_refresh_bundle refreshes restored .app");
+  check(lstat(target, &st_t) == 0 && st_t.st_mtime > dos_epoch,
+        "swap-mtime: restored target mtime advanced past 1980 epoch");
+  mac_launch_and_check_receipt(target, receipt, "101");
+
+  // 5. Non-.app directory is never touched or registered.
+  check(pion_updater_sys_mkdir_p(non_app) == 0, "swap-mtime: mkdir non-app dir");
+  mac_set_mtime_sec(non_app, dos_epoch);
+  check(pion_updater_sys_mac_refresh_bundle(non_app) == 0, "swap-mtime: non-.app dir ignored by pion_updater_sys_mac_refresh_bundle");
+  check(lstat(non_app, &st_s) == 0 && st_s.st_mtime == dos_epoch,
+        "swap-mtime: non-.app dir mtime unchanged");
+
+  char alias[1024], alias_slash[1025];
+  snprintf(alias, sizeof alias, "%s/Alias.app", root);
+  snprintf(alias_slash, sizeof alias_slash, "%s/", alias);
+  check(lstat(target, &st_t) == 0 && symlink(target, alias) == 0, "swap-mtime: create bundle symlink");
+  check(pion_updater_sys_mac_refresh_bundle(alias_slash) == 0, "swap-mtime: refuse a bundle symlink with trailing slash");
+  check(lstat(target, &st_s) == 0 && st_s.st_mtime == st_t.st_mtime, "swap-mtime: symlink target left untouched");
+
+  pion_updater_sys_mac_ls_unregister(target);
+}
+
 // LaunchServices as `pion_updater_sys_mac_open_app` meets it, played: it lists one process of the app until it was asked for that
 // process `g_ls_left` times, and answers an open with "no error, no process", the first `g_ls_answers` with that process.
 static int g_ls_pid, g_ls_left, g_ls_looks, g_ls_opens, g_ls_open_while_listed, g_ls_prompts, g_ls_new_instance;
@@ -271,6 +393,8 @@ static void mac_open_after_end_case(const char *root) {
                      "<key>CFBundleIdentifier</key><string>com.example.opencase.ended</string></dict></plist>\n";
   check(pion_updater_sys_write_file_atomic(plist, text, (int64_t)strlen(text), 0) == 0, "played open: plist written");
 
+  check(dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", RTLD_LAZY | RTLD_LOCAL) != NULL,
+        "played open: AppKit loaded for method replacement");
   Class fake = objc_allocateClassPair(objc_getClass("NSObject"), "UpdaterSysTestApp", 0);
   class_addMethod(fake, sel_registerName("processIdentifier"), (IMP)ls_app_pid, "i@:");
   objc_registerClassPair(fake);
@@ -573,6 +697,41 @@ static void capture_case(void) {
 #endif
 }
 
+#ifdef PION_UPDATER_SYS_TESTING
+#ifdef __APPLE__
+extern int pion_updater_sys_test_mac_redirect(const char *from, const char *to);
+#elif defined(_WIN32)
+extern int pion_updater_sys_test_win_redirect_policy(void);
+#else
+static void curl_redirect_options(const char *root) {
+  char curl[1024], dest[1024], err[256] = "";
+  snprintf(curl, sizeof curl, "%s/curl", root);
+  snprintf(dest, sizeof dest, "%s/download", root);
+  const char *script =
+      "#!/bin/sh\n"
+      "case \"$*\" in\n"
+      "  *' --proto =https --proto-redir =https '*https://localhost) ;;\n"
+      "  *' --proto'*) exit 1 ;;\n"
+      "  *http://localhost) ;;\n"
+      "  *) exit 1 ;;\n"
+      "esac\n"
+      "while [ \"$1\" != -o ]; do shift; done\n"
+      "printf x > \"$2\"\n";
+  check(pion_updater_sys_write_file_atomic(curl, script, (int64_t)strlen(script), 0) == 0 &&
+        chmod(curl, 0700) == 0, "write curl fixture");
+  const char *path = getenv("PATH");
+  char *saved_path = path ? strdup(path) : NULL;
+  check((!path || saved_path) && setenv("PATH", root, 1) == 0, "use curl fixture");
+  check(pion_updater_sys_http_download("https://localhost", dest, 1, NULL, err, sizeof err) == 0,
+        "curl restricts HTTPS downloads and redirects to HTTPS");
+  check(pion_updater_sys_http_download("http://localhost", dest, 1, NULL, err, sizeof err) == 0,
+        "curl permits explicit HTTP downloads");
+  check((saved_path ? setenv("PATH", saved_path, 1) : unsetenv("PATH")) == 0, "restore PATH");
+  free(saved_path);
+}
+#endif
+#endif
+
 int main(int argc, char **argv) {
 #ifdef _WIN32
   if (argc == 2 && strcmp(argv[1], "--test-say") == 0) {
@@ -639,6 +798,18 @@ int main(int argc, char **argv) {
 #endif
   check(pion_updater_sys_rm_rf(root) == 0, "clean initial root");
   check(pion_updater_sys_mkdir_p(root) == 0, "mkdir_p root");
+#ifdef PION_UPDATER_SYS_TESTING
+#ifdef __APPLE__
+  check(!pion_updater_sys_test_mac_redirect("https://localhost", "http://localhost"), "refuse HTTPS downgrade");
+  check(pion_updater_sys_test_mac_redirect("https://localhost", "https://localhost"), "allow HTTPS redirect");
+  check(pion_updater_sys_test_mac_redirect("http://localhost", "http://localhost"), "allow explicit HTTP redirect");
+#elif defined(_WIN32)
+  check(pion_updater_sys_test_win_redirect_policy(), "WinHTTP request refuses HTTPS downgrade");
+#else
+  curl_redirect_options(root);
+#endif
+#endif
+
   check(pion_updater_sys_is_dir(root) == 1, "root is dir");
 
   handles_case(root);
@@ -1387,6 +1558,7 @@ int main(int argc, char **argv) {
   mac_open_case(root, "Abort", "#include <stdlib.h>\nint main(void){abort();}", 0, 6);
   mac_open_case(root, "Exit", "int main(void){return 3;}", 0, 3 << 8);
   mac_open_case(root, "Unsigned", "int main(void){return 0;}\nconst char mark[] = \"open-case-mark\";", 1, 9);
+  mac_swap_same_mtime_case(root);
 #endif
 
   check(pion_updater_sys_rm_rf(root) == 0, "cleanup root");

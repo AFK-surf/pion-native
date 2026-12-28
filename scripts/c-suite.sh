@@ -139,6 +139,15 @@ aio_one() { # flags... (`variant`, `bin` and `log` are those of `run_one`)
 }
 # }}}
 run_test() { # pkg command...
+  # {{{ updater_sys
+  if [ "$1" = updater_sys ] && [ "$OS" = Darwin ]; then
+    updater_links=$(otool -L "$2") || return 1
+    if printf '%s\n' "$updater_links" | grep -q '/AppKit.framework/'; then
+      echo "updater_sys has an AppKit load command"
+      return 1
+    fi
+  fi
+  # }}}
   if [ "$1" != udp ]; then
     shift
     "$@"
@@ -281,7 +290,7 @@ libs_for() {
     audio_loopback) echo "$(on_darwin "-framework CoreAudio -framework CoreFoundation -lobjc" -ldl) -lm -lpthread" ;;
     audio_out) echo "$(on_darwin "-framework AudioToolbox -framework CoreAudio -framework CoreFoundation" -ldl) -lm -lpthread" ;;
     gpu) echo "$GPU_FLAGS -lpthread" ;;
-    updater_sys) echo "$(on_darwin "-framework AppKit -framework Foundation -framework Security -lobjc" -ldl) -lm -lpthread" ;;
+    updater_sys) echo "$(on_darwin "-framework Foundation -framework Security -lobjc" -ldl) -lm -lpthread" ;;
     *) echo "-lpthread" ;;
   esac
 }

@@ -362,6 +362,20 @@ test "a migration barrier that cannot be read lets the newest build be opened an
   let _ = updater_sys::rm_rf(root)
 }
 
+test "an unreadable barrier and missing journal prevent opening an older last known good slot" {
+  let root = slots_100_101("slot-no-journal")
+  let state_dir = join_path(root, "state")
+  debug_assert(updater_sys::write_text_atomic(barrier_path(state_dir), "torn"), "torn barrier")
+  debug_assert(save_lkg(state_dir, 100L), "last known good is 100")
+  debug_assert(updater_sys::rm_rf(state_path(state_dir)), "journal lost")
+  put_slot(root, "102", "102", true)
+  debug_assert(cmd_stage_slot(slot_cmd(root, ["--build", "101"])) == 1, "the older build cannot be staged with only LKG")
+  debug_assert(updater_sys::rm_rf(join_path(root, "releases/102")), "remove newer slot")
+  debug_assert(launched(root) == "101", "the newest installed slot is opened")
+  debug_assert(updater_sys::read_file_text(join_path(root, "opened.log")).unwrap_or("") == "101\n", "100 was never opened")
+  let _ = updater_sys::rm_rf(root)
+}
+
 test "no command puts a build older than the migration barrier in place, whatever it is told" {
   let root = slots_100_101("slot-stage-old")
   let state_dir = join_path(root, "state")
@@ -425,9 +439,14 @@ test "a slot that is replaced comes back when the change cannot be finished" {
   debug_assert(put_slot_in_place(root, 101L, source, "m", seen) is Err(_), "said so")
   as_it_was("both back")
   // The marker cannot be written: a directory has its name.
-  let _ = updater_sys::mkdir_p(join_path(source, ".updater-slot-verified/x"))
+  let marker = join_path(source, ".updater-slot-verified")
+  debug_assert(updater_sys::rm_rf(marker) && updater_sys::mkdir_p(join_path(marker, "x")), "block the marker write")
   let before = updater_sys::read_file_text(state_path(join_path(root, "state")))
-  debug_assert(cmd_stage_slot(slot_cmd(root, ["--build", "101", "--promote-from", source])) == 1, "refused")
+  let save = fn() {
+    debug_assert(false, "the journal is never written after a failed marker write")
+    false
+  }
+  debug_assert(put_slot_in_place(root, 101L, source, "m", save) == Err("failed to write slot marker"), "marker write failed")
   as_it_was("both back again")
   debug_assert(updater_sys::read_file_text(state_path(join_path(root, "state"))) == before, "the journal as it was")
   debug_assert(launched(root) == "101", "and the old one opens")

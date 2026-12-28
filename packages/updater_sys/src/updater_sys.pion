@@ -141,6 +141,7 @@ extern "C" fn pion_updater_sys_mac_pid_in_bundle(pid : Int64, app_path : Ptr) ->
 extern "C" fn pion_updater_sys_mac_bundle_build(app_path : Ptr) -> Int64
 extern "C" fn pion_updater_sys_mac_bundle_running_count(app_path : Ptr) -> Int
 extern "C" fn pion_updater_sys_mac_ls_unregister(path : Ptr) -> Int
+extern "C" fn pion_updater_sys_mac_refresh_bundle(path : Ptr) -> Int
 extern "C" fn pion_updater_sys_mac_pid_image_in_bundle(pid : Int64, app_path : Ptr) -> Int
 extern "C" fn pion_updater_sys_mac_bundle_supports_non_app_names(app_path : Ptr) -> Int
 
@@ -814,6 +815,7 @@ pub fn same_volume(a : String, b : String) -> Bool {
   r != 0
 }
 
+/// On macOS the swap refreshes only the first path when it is a .app bundle. Pass the installed target first and the staged or backup path second.
 pub fn atomic_swap(a : String, b : String) -> Result[Unit, String] {
   let a = c_text(a)
   let b = c_text(b)
@@ -1026,6 +1028,14 @@ pub fn mac_pid_image_in_bundle(pid : Int64, app_path : String) -> Bool {
 pub fn mac_ls_unregister(path : String) -> Bool {
   let path = c_text(path)
   let r = unsafe { pion_updater_sys_mac_ls_unregister(path.as_cstr()) }
+  let _ = path.length()
+  r != 0
+}
+
+/// Bump a macOS .app bundle directory's mtime and register it with LaunchServices after a restore.
+pub fn mac_refresh_bundle(path : String) -> Bool {
+  let path = c_text(path)
+  let r = unsafe { pion_updater_sys_mac_refresh_bundle(path.as_cstr()) }
   let _ = path.length()
   r != 0
 }

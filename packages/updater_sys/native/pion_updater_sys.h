@@ -200,6 +200,7 @@ int32_t pion_updater_sys_http_download(
 int32_t pion_updater_sys_same_volume(const char *path_a, const char *path_b);
 
 // Single-syscall atomic exchange of two paths on the same volume (macOS APFS renameatx_np RENAME_SWAP).
+// On macOS only path_a is refreshed when it is a .app. Pass the installed target first and the staged or backup path second.
 // Returns 0 on success, negative errno on failure (e.g. -EXDEV if cross-volume).
 int32_t pion_updater_sys_atomic_swap(const char *path_a, const char *path_b, char *err_buf, int64_t err_cap);
 
@@ -275,6 +276,10 @@ int32_t pion_updater_sys_mac_bundle_running_count(const char *app_path);
 // (a staged build, the build it replaced) is never offered as an app of its own. Returns 1 when lsregister ran and
 // exited 0, 0 otherwise (always 0 on non-macOS).
 int32_t pion_updater_sys_mac_ls_unregister(const char *path);
+
+// Advance a real .app bundle directory's mtime and re-register it with LaunchServices after a restore.
+// Returns 1 if either operation succeeds, 0 otherwise. Always returns 0 off macOS.
+int32_t pion_updater_sys_mac_refresh_bundle(const char *path);
 
 // Whether process `pid` runs an image inside the bundle at `app_path`: the kernel's path of its executable only
 // (`proc_pidpath`, which follows the file a swap moved elsewhere), never the bundle URL LaunchServices recorded when it

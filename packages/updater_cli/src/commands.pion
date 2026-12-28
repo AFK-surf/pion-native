@@ -370,17 +370,19 @@ fn drop_replaced_slots(root : String) -> Unit {
   }
 }
 
-/// The oldest build that may be opened: the migration barrier. Where that cannot be read, the newest build that is known to
-/// have been opened here, since the one that asked for the barrier was; with no journal either, the newest installed. With
-/// no build at all the app could never repair it.
-fn oldest_openable(root : String, state_dir : String, st : updater_pkg::UpdateMachine, rel_exe : String) -> Int64 {
+/// The oldest build that may be opened: the migration barrier. When unreadable, use the highest build
+/// recorded in state or LKG. Include executable slots only when the journal supplies no build.
+fn oldest_openable(root : String, state_dir : String, st : updater_pkg::UpdateMachine, rel_exe : String, journal_missing : Bool = false) -> Int64 {
   let floor = barrier_build(state_dir)
   if floor != UNREADABLE_BARRIER { return floor }
   let mut newest = 0L
-  for b in [st.current_build, st.previous_build, st.trial_build, load_lkg(state_dir).unwrap_or(0L)] {
+  for b in [st.current_build, st.previous_build, st.trial_build] {
     if b > newest { newest = b }
   }
-  if newest > 0L { return newest }
+  let known = newest > 0L
+  let lkg = load_lkg(state_dir).unwrap_or(0L)
+  if lkg > newest { newest = lkg }
+  if known && !journal_missing { return newest }
   for name in updater_sys::list_dir(join_path(root, "releases")) {
     let b = parse_nonneg_i64(name).unwrap_or(0L)
     if b > newest && slot_usable(root, b, rel_exe) { newest = b }
@@ -508,7 +510,8 @@ pub fn cmd_stage_slot(args : Array[String]) -> Int {
   }
 
   let now = updater_sys::wall_unix()
-  let mut st = match load_state_strict(state_dir) {
+  let journal = load_state_strict(state_dir)
+  let mut st = match journal {
     StateLoad::Loaded(s) => s
     StateLoad::Missing => {
       let base_b = if prev_build > 0L && prev_build < build {
@@ -539,7 +542,7 @@ pub fn cmd_stage_slot(args : Array[String]) -> Int {
 
   // Whether the build may be staged at all comes first: until that is known nothing on the disk changes.
   let is_first = st.current_build == 0L
-  let floor = oldest_openable(root, state_dir, st, rel_exe)
+  let floor = oldest_openable(root, state_dir, st, rel_exe, journal_missing=journal is StateLoad::Missing)
   let next = if build < floor {
     Err("build " + build.to_string() + " is older than the migration barrier (" + floor.to_string() + ")")
   } else if is_first {
@@ -682,6 +685,7 @@ fn move_good_build_back(state_dir : String, st : updater_pkg::UpdateMachine) -> 
     if !updater_sys::rename(source, target) {
       return RestoreMove::Failed("rename restore from " + source + " failed")
     }
+    let _ = updater_sys::mac_refresh_bundle(target)
     log_msg(state_dir, "restore: moved good build to missing target from " + source)
     return RestoreMove::Moved(build, "")
   }

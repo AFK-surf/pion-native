@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -1213,6 +1214,11 @@ int32_t pion_updater_sys_mac_pid_in_bundle(int64_t pid, const char *app_path) {
   return pion_updater_sys_pid_alive(pid);
 }
 
+int32_t pion_updater_sys_mac_refresh_bundle(const char *path) {
+  (void)path;
+  return 0;
+}
+
 int32_t pion_updater_sys_mac_ls_unregister(const char *path) {
   (void)path;
   return 0;
@@ -1248,12 +1254,17 @@ int32_t pion_updater_sys_http_download(
     unlink(part);
   }
   // Pass strictly via argv array (zero shell interpolation).
+  int https_only = strncasecmp(url, "https://", 8) == 0;
   const char *args[] = {
       "curl", "-fsSL", "--retry", "5", "--retry-delay", "1",
       "--connect-timeout", "30", "-C", "-", "-H", "Cache-Control: no-cache",
+      https_only ? "--proto" : NULL, https_only ? "=https" : NULL,
+      https_only ? "--proto-redir" : NULL, https_only ? "=https" : NULL,
       "-o", part, "--", url};
   size_t total = 0;
-  for (size_t i = 0; i < sizeof(args) / sizeof(args[0]); i++) total += strlen(args[i]) + 1;
+  for (size_t i = 0; i < sizeof(args) / sizeof(args[0]); i++) {
+    if (args[i]) total += strlen(args[i]) + 1;
+  }
   char *nul = (char *)malloc(total);
   if (!nul) {
     free(part);
@@ -1262,6 +1273,7 @@ int32_t pion_updater_sys_http_download(
   }
   size_t pos = 0;
   for (size_t i = 0; i < sizeof(args) / sizeof(args[0]); i++) {
+    if (!args[i]) continue;
     size_t n = strlen(args[i]) + 1;
     memcpy(nul + pos, args[i], n);
     pos += n;

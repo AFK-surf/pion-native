@@ -40,13 +40,13 @@ enum { NOT_BEGUN, ASLEEP, AT_A_SOCKET, AT_A_CHANNEL, FREELY, SAID_SO, HAS_A_MUTE
 static void sets_it(fjob *j) {
   char b;
   int64_t v, at = 0;
-  int64_t me = this_thread();
+  if (j->nth == SAID_SO) pion_aio_stay(1);
+  if (j->nth == HAS_A_MUTEX) __wrap_pion_mutex_lock(j->m);
+  if (j->nth == HAS_A_BATCH) CHECK((at = pion_aio_batch_open(j->io, 4, 64)) > 0);
+  int64_t me = this_thread(); /* only now: should the system hold this thread up before that, the task goes on at another one */
   switch (j->nth) {
-    case ASLEEP: IS(pion_aio_sleep(j->io, 30), 0); break;
+    case ASLEEP: case SAID_SO: case HAS_A_MUTEX: case HAS_A_BATCH: IS(pion_aio_sleep(j->io, 30), 0); break;
     case AT_A_SOCKET: IS(pion_aio_recv(j->io, j->a, &b, 1, -1), 1); break;
-    case SAID_SO: pion_aio_stay(1); IS(pion_aio_sleep(j->io, 30), 0); break;
-    case HAS_A_MUTEX: __wrap_pion_mutex_lock(j->m); IS(pion_aio_sleep(j->io, 30), 0); break;
-    case HAS_A_BATCH: CHECK((at = pion_aio_batch_open(j->io, 4, 64)) > 0); IS(pion_aio_sleep(j->io, 30), 0); break;
     case AT_A_CHANNEL: case OPENER: IS(__wrap_pion_chan_recv(j->in, &v), 1); break;
     default: break;
   }
@@ -157,8 +157,8 @@ static void sleeps_an_hour(fjob *j) { j->got = pion_aio_sleep(j->io, 3600000); }
 static void is_canceled(fjob *j) {
   char b;
   int64_t v;
-  int64_t me = this_thread();
   if (j->nth != WHILE_HELD) pion_aio_stay(1);
+  int64_t me = this_thread();
   switch (j->nth) {
     case WHILE_HELD:
       UNTIL(atomic_load(&g_alone.set));
@@ -453,9 +453,11 @@ static void gives_none(fjob *j) {
 static void test_held_no_thread(void) {
   int64_t io = held_open(1);
   fjob none[2], round = {.f = keeps_round, .io = io}, sets = {.f = sets_it, .io = io};
+  pion_aio_test_takes(0); /* these are only given away: nobody comes for them when the system holds their thread up */
   IS(pion_aio_group_enter(io), 0);
   for (int i = 0; i < 2; i++) { none[i] = (fjob){.f = gives_none, .io = io, .nth = i}; fgo(&none[i]); }
   pion_aio_group_exit();
+  pion_aio_test_takes(1);
   pion_aio_test_no_thread();
   IS(pion_aio_group_enter(io), 0);
   fgo(&round);
@@ -1928,23 +1930,17 @@ static void test_held_ring_reuse(void) {
   IS(pion_aio_test_rings_kept(), 0);
 }
 
-static void no_fd_spin(fjob *j) {
-  if (j->limit) works(80000);
-  else if (this_thread() != atomic_load(&g_hired_opener)) until_alone();
-}
+/* This one computes itself, as in `ring_reuse_body`: a task that it starts may go to the thread that opened the first group, and nobody takes that one over. */
 static void ring_no_fd_body(int64_t io, void *arg) {
   (void)arg;
   int64_t before = pion_aio_test_took(0);
   pion_aio_test_no_ring_relief(1);
-  fjob j = {.f = no_fd_spin, .io = io, .limit = 1};
   IS(pion_aio_group_enter(io), 0);
-  fgo(&j);
-  pion_aio_group_exit();
+  works(80000);
   IS(pion_aio_test_took(0), before);
   pion_aio_test_no_ring_relief(0);
-  j.limit = 0;
-  IS(pion_aio_group_enter(io), 0);
-  fgo(&j);
+  until_alone();
+  IS(pion_aio_sleep(io, 0), 0);
   pion_aio_group_exit();
   CHECK(pion_aio_test_took(0) > before);
 }

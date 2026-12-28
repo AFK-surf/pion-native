@@ -242,7 +242,7 @@ static void waits_end(void) {
   IS(pion_aio_shutdown(g_both.io), 0);
 }
 #if !defined(__SANITIZE_THREAD__)
-static void gets_byte(fjob *j) { char x; j->got = pion_aio_recv(j->io, j->a, &x, 1, 10000); }
+static void gets_byte(fjob *j) { char x; j->got = pion_aio_recv(j->io, j->a, &x, 1, -1); } /* it comes once the children are over, whenever that is */
 static void one_waits(int i) {
   int32_t shown, asks = pion_aio_test_asks(&shown);
   g_both.j[i] = (fjob){.f = gets_byte, .io = g_both.io, .a = g_both.c[i]};
@@ -341,6 +341,45 @@ static void test_fork_long(void) {
   IS(j.got, 7);
   pion_rc_dec(g_rung.c);
   IS(pion_aio_shutdown(j.io), 0);
+}
+/* Nor does a thread with several cores ask there where it looks whom it could give away (`sched_share`). Here that is with its next turn, since the last round took 100 ms
+ * (`LAP_MOST`), and without a ring it would ask then, as somebody waits for a byte (`ask_rests`). None can be hired, so all stay at it. */
+static void answers_seven(fjob *j) {
+  for (int64_t v = 1; v;) {
+    IS(__wrap_pion_chan_recv(j->in, &v), 1);
+    IS(__wrap_pion_chan_send(j->out, 7), 1);
+  }
+}
+static void one_answer(int64_t v) {
+  IS(__wrap_pion_chan_send(g_talk[0], v), 1);
+  IS(__wrap_pion_chan_recv(g_talk[1], &v), 1);
+  IS(v, 7);
+}
+static void child_talks(void) { one_answer(1); }
+static void test_fork_apart(void) {
+  for (int i = 0; i < 2; i++) g_talk[i] = CHAN(1);
+  g_cores = 4;
+  waits_begin(PION_AIO_FIBERS);
+  g_cores = 1;
+  fjob j = {.f = answers_seven, .io = g_both.io, .in = g_talk[0], .out = g_talk[1]};
+  pion_aio_test_threads_left(0);
+  IS(pion_aio_group_enter(g_both.io), 0);
+  one_waits(0);
+  while (pion_aio_test_ready() > 0) IS(pion_aio_check(g_both.io), 0);
+  pion_aio_test_lap(-1, NULL); /* a round begins with the next turn */
+  UNTIL(pion_aio_test_look_told() == 2);
+  fgo(&j);
+  one_answer(1);
+  nap(100);
+  UNTIL(pion_aio_test_look_told() == 2);
+  fork_does(NULL, child_talks);
+  one_answer(0);
+  bytes_come();
+  pion_aio_group_exit();
+  pion_aio_test_threads_left(-1);
+  IS(g_both.j[0].got, 1);
+  for (int i = 0; i < 2; i++) pion_rc_dec(g_talk[i]);
+  waits_end();
 }
 static void test_fork_unlisted(void) { ends_with(pion_aio_test_lock_unlisted, "belongs into `g_shared`"); }
 static void test_fork_order(void) { ends_with(pion_aio_test_lock_backwards, "`&g_table_lock` is taken by a thread that has `&g_lines[0]`"); }
@@ -911,6 +950,10 @@ static void test_forks(void) {
   RUN(test_told_nobody());
   RUN(test_fork_told());
   RUN(test_fork_long());
+#ifdef __linux__
+  if (g_ringless)
+#endif
+    RUN(test_fork_apart());
 #endif
 #if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
   RUN(test_fork_any_time());

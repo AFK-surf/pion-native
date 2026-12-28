@@ -87,7 +87,8 @@ static void several_wait(int64_t io, int64_t l) {
     pion_aio_group_exit();
   }
   pion_aio_batch_close(j.a);
-  CHECK(waits_in_rings() <= pion_aio_test_rings_kept());
+  int32_t kept = pion_aio_test_rings_kept(); /* first, as in `test_rings_few` */
+  CHECK(waits_in_rings() <= kept);
 }
 /* One group or batch after the other needs one ring, not one each: the kernel frees those that are closed much later than a
  * program can open them, and that takes the memory of the whole machine. A thread that the system holds up for some 40 ms would
@@ -123,8 +124,9 @@ static void test_rings_few(int mode, int32_t cores) {
   fgo(&j);
   pion_aio_group_exit();
   few_rings(before, 3 + 1 + (cores > 1));
-  /* Nothing of a batch that is over is left in its ring. */
-  CHECK(waits_in_rings() <= pion_aio_test_rings_kept() + (cores > 1));
+  /* Nothing of a batch that is over is left in its ring. How many are kept is asked first: `stall_watch` may close some at any moment. */
+  int32_t kept = pion_aio_test_rings_kept();
+  CHECK(waits_in_rings() <= kept + (cores > 1));
   if (mode == PION_AIO_FIBERS && cores == 1) several_wait(io, l);
   IS(pion_aio_shutdown(io), 0);
   IS(pion_aio_test_rings_kept(), 0);
@@ -667,6 +669,7 @@ static void test_rings_two_kinds(void) {
 static void test_rings_mixed(void) {
   int64_t io[2];
   g_cores = 4;
+  pion_aio_test_takes(0); /* as in the sections with several cores: what is there has to stay there, whoever the system holds up */
   for (int i = 0; i < 2; i++) {
     pion_aio_test_refuse_uring(i);
     CHECK((io[i] = pion_aio_open(PION_AIO_FIBERS, 400)) > 0);
@@ -679,6 +682,7 @@ static void test_rings_mixed(void) {
     pion_aio_group_exit();
   }
   for (int i = 0; i < 2; i++) IS(pion_aio_shutdown(io[i]), 0);
+  pion_aio_test_takes(1);
   g_cores = 1;
 }
 /* An epoll set is one and the same in the child, which would take what its parent is told of. So the child closes it, and

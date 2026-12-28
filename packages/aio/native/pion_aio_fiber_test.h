@@ -4299,6 +4299,18 @@ static void test_fibers(void) {
 #endif
 }
 /* ---- More than one core ---- */
+int32_t pion_aio_test_here(int32_t what);
+enum { HERE_IDLE, HERE_LOOKS, HERE_DOZES, HERE_HAND, HERE_RING, HERE_PACE, HERE_SLOW, HERE_TALKS, HERE_GAVE_UP, HERE_LACKS, HERE_FRESH, HERE_TAKEN, HERE_ASLEEP, HERE_LASTS, HERE_NTH, HERE_USED };
+#define HERE(what) pion_aio_test_here(HERE_##what) /* threads of this Io with nothing to do, and so on; of this thread; of this task */
+static void *only_waits(void *p) { /* another guest, which sleeps all the time until it is told that all is over */
+  fjob *of = p;
+  int64_t v;
+  IS(pion_aio_group_enter(of->io), 0);
+  of->got = 1;
+  IS(__wrap_pion_chan_recv(of->in, &v), 1);
+  pion_aio_group_exit();
+  return NULL;
+}
 static void here(fjob *j) { j->got = this_thread(); }
 static void waits_here(fjob *j) { here(j); IS(pion_aio_sleep(j->io, 30), 0); here(j); }
 static int on_threads(const fjob *j, int n, int *most) { /* how many there are, and the tasks of the busiest one */
@@ -5140,6 +5152,10 @@ static void test_cores_no_thread(void) {
     threads = on_threads(j, 20, &most);
     CHECK(threads <= 2);
   }
+  IS(pion_aio_group_enter(io), 0);
+  UNTIL(HERE(ASLEEP) == 1);
+  IS(HERE(IDLE), 1); /* those that the system did not have do not count any more */
+  pion_aio_group_exit();
   pion_aio_test_threads_left(-1);
   IS(pion_aio_shutdown(io), 0);
 #ifndef _WIN32 /* it has no limit to try that with */
@@ -5152,6 +5168,7 @@ static void test_cores_no_thread(void) {
   few.rlim_cur = (rlim_t)next;
   CHECK(!setrlimit(RLIMIT_NOFILE, &few));
   for (int i = 0; i < 20; i++) { j[i] = (fjob){.f = waits_here, .io = io}; fgo(&j[i]); }
+  IS(HERE(IDLE), 0);
   pion_aio_group_exit();
   CHECK(!setrlimit(RLIMIT_NOFILE, &was));
   IS(on_threads(j, 20, &most), 1);
@@ -6465,7 +6482,133 @@ static void test_cores_even(int64_t io) {
       IS(pion_aio_test_even(told, 3, 1, &to), is[i].goes);
       IS(to, is[i].to < 0 ? -1 : first);
     }
+  /* Of two guests each may run its own tasks alone. So the other one is not the best though it sleeps, or nothing would go. */
+  fjob of = {.io = io, .in = CHAN(1)};
+  pthread_t t;
+  int chosen = 0;
+  CHECK(!pthread_create(&t, NULL, only_waits, &of));
+  for (int i = 0; i < g_cores; i++) {
+    int32_t told[4][2] = {{0}}, to;
+    for (int k = 0; k < g_cores; k++) told[k][1] = k == i ? 0 : 600;
+    UNTIL(of.got && HERE(ASLEEP) == g_cores);
+    IS(pion_aio_test_even(told, g_cores, 1, &to) > 0, 1);
+    chosen += to == i;
+  }
+  IS(chosen, g_cores - 1);
   pion_aio_group_exit();
+  IS(__wrap_pion_chan_send(of.in, 1), 1);
+  CHECK(!pthread_join(t, NULL));
+  pion_rc_dec(of.in);
+}
+/* All of these tasks are at the one thread that was hired, since each of them waits before the next one begins, and go on at once. */
+typedef struct { chan *go; _Atomic int64_t at[4]; _Atomic int wait, over; } at_one;
+static void at_one_begin(int64_t io, at_one *w, fjob *j, int n) {
+  w->go = CHAN(1);
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < n; i++) {
+    j[i].io = io;
+    j[i].a = (int64_t)(uintptr_t)w;
+    fgo(&j[i]);
+    UNTIL(atomic_load(&w->wait) > i && HERE(ASLEEP));
+  }
+  __wrap_pion_chan_close(w->go);
+  pion_aio_group_exit();
+  pion_rc_dec(w->go);
+}
+static at_one *at_one_waits(fjob *j) {
+  at_one *w = (at_one *)(uintptr_t)j->a;
+  int64_t v;
+  pion_aio_stay(1); /* or another thread could take it as it is woken */
+  atomic_fetch_add(&w->wait, 1);
+  IS(__wrap_pion_chan_recv(w->go, &v), 0);
+  pion_aio_stay(-1);
+  return w;
+}
+/* One that could be hired has all of its time left: so it comes behind one that sleeps, and before all others. But none is hired
+ * when that shows for the first time, nor where no task may go. */
+static void naps_at_one(fjob *j) {
+  at_one *w = at_one_waits(j);
+  if (j->nth) pion_aio_stay(1);
+  while (!atomic_load(&w->over)) IS(pion_aio_sleep(j->io, 1), 0);
+  if (j->nth) pion_aio_stay(-1);
+}
+static void tells_who_gets(fjob *j) {
+  at_one *w = at_one_waits(j);
+  int32_t told[4][2] = {{0}}, to;
+  IS(pion_aio_sleep(j->io, 1), 0); /* the others have begun with theirs */
+  computes_for(2000);
+  UNTIL(HERE(ASLEEP) == 1); /* the guest, which is the first of them here */
+  IS(pion_aio_test_even(told, 1, 1, &to), 50);
+  IS(to, 0);
+  for (int there = 1; there < g_cores; there++) {
+    int hires = there < g_cores - 1 && !j->nth;
+    for (int i = 0; i < there; i++) told[i][1] = 639 + i;
+    IS(pion_aio_test_even(told, there, 0, &to), 0);
+    IS(pion_aio_test_even(told, there, 1, &to), hires ? 50 : j->nth ? 0 : 27);
+    IS(to, hires ? there : j->nth ? -1 : 0);
+    if (j->nth) break;
+    UNTIL(HERE(ASLEEP) == there + hires);
+  }
+  if (j->nth) IS(HERE(ASLEEP), 1);
+  atomic_store(&w->over, 1);
+}
+static void test_cores_even_hires(int bound) {
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 10);
+  at_one w = {0};
+  fjob j[] = {{.f = naps_at_one, .nth = bound}, {.f = naps_at_one, .nth = bound}, {.f = tells_who_gets, .nth = bound}};
+  at_one_begin(io, &w, j, 3);
+  IS(pion_aio_shutdown(io), 0);
+}
+/* As many as there are cores sleep for a moment and then keep their thread for long, by turns, until each is at one of its own. None
+ * of them is new, nor woken by another one: so only their thread can see that they wait for their turns there. It has to hire for
+ * them, and to give away the only one that waits, and soon, though it has few turns in all that time. Another guest has nothing to
+ * do either, but may run none of them. How much of a processor their thread had says nothing: it has none, as where the machine has
+ * too much to do. */
+static void naps_and_computes(fjob *j) {
+  at_one *w = at_one_waits(j);
+  while (!atomic_load(&w->over)) {
+    int apart = 1;
+    IS(pion_aio_sleep(j->io, 1), 0);
+    atomic_store(&w->at[j->nth], this_thread());
+    usleep(2000);
+    j->got++;
+    for (int i = 0; i < g_cores; i++) for (int k = 0; k <= i; k++) apart &= atomic_load(&w->at[i]) != (k < i ? atomic_load(&w->at[k]) : 0);
+    if (apart) atomic_store(&w->over, 1);
+  }
+}
+static void test_cores_one_each(void) {
+  int64_t turns = 0;
+  for (int round = 0, good = 0; good < 2; round++) { /* in a row: one may go well by chance */
+    SAY_WHY(round == 20, "only after %lld turns of the first one\n", (long long)turns);
+    int64_t io = pion_aio_open(PION_AIO_FIBERS, 10);
+    at_one w = {0};
+    fjob j[4], of = {.io = io, .in = CHAN(1)};
+    pthread_t t;
+    CHECK(!pthread_create(&t, NULL, only_waits, &of));
+    UNTIL(of.got);
+    for (int i = 0; i < g_cores; i++) j[i] = (fjob){.f = naps_and_computes, .nth = i};
+    at_one_begin(io, &w, j, g_cores);
+    IS(__wrap_pion_chan_send(of.in, 1), 1);
+    CHECK(!pthread_join(t, NULL));
+    pion_rc_dec(of.in);
+    turns = j[0].got;
+    good = turns <= 10 + 5 * g_cores ? good + 1 : 0;
+    if (getenv("SHOW")) fprintf(stderr, "one each after %lld turns of the first one\n", (long long)turns);
+    IS(pion_aio_shutdown(io), 0);
+  }
+}
+/* A thread that had nothing to do in between tells the others how much of its time it used, not how long a round took: that is long
+ * where all of its tasks wait for something, and then nobody would give it any. */
+static void uses_little(fjob *j) {
+  for (int32_t used = -1; used < 0 || used == 1024; used = HERE(USED)) IS(pion_aio_sleep(j->io, 1), 0); /* -1: it did not tell yet */
+  j->got = 1;
+}
+static void test_cores_use(int64_t io) {
+  fjob j = {.f = uses_little, .io = io};
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&j);
+  pion_aio_group_exit();
+  IS(j.got, 1);
 }
 /* What needs just two cores. */
 static void test_cores_of_two(int64_t io) {
@@ -6477,6 +6620,7 @@ static void test_cores_of_two(int64_t io) {
   RUN(test_cores_two_looks());
   RUN(test_cores_two_even());
   RUN(test_cores_round());
+  RUN(test_cores_use(io));
   RUN(test_cores_handed_on());
   RUN(test_cores_behind());
   test_fresh_of_two(io);
@@ -6508,6 +6652,7 @@ static void test_cores_all(int64_t io) {
   RUN(test_cores_apart_sending(io));
   RUN(test_woken_alone());
   RUN(test_cores_crowd(io));
+  RUN(test_cores_one_each());
   RUN(test_cores_one_line(io));
   RUN(test_cores_two(io));
   RUN(test_fiber_cancel_late(io));
@@ -6540,6 +6685,8 @@ static void test_cores_all(int64_t io) {
   RUN(test_cores_compute(io));
   RUN(test_cores_half());
   if (g_cores > 2 && !TSAN) RUN(test_cores_even(io)); /* one thread alone chooses */
+  if (g_cores > 2 && !TSAN) RUN(test_cores_even_hires(0));
+  if (g_cores > 2 && !TSAN) RUN(test_cores_even_hires(1));
   RUN(test_cores_whose(io));
   RUN(test_cores_let_go(io));
   RUN(test_cores_check_away(io));

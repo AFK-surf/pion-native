@@ -100,6 +100,7 @@ static void fork_child(void) {
   t_helm.alone = 1;
 #endif
   g_watching = 0; /* nobody looks once a second there */
+  HAS_AN_IO(0);
   watch_call_begin();
   hands_forked();
   own_forked();

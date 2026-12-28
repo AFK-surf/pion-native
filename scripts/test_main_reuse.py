@@ -119,7 +119,7 @@ class ScopeHash(unittest.TestCase):
         ).strip()
 
     def test_scope_rules(self):
-        # ci-linux keeps the workflows checked by test_main_reuse.py and excludes only tag/prune-tmp-branches.
+        # ci-linux keeps the workflows checked by test_main_reuse.py and excludes release and scheduled maintenance workflows.
         self.assertTrue(m.in_scope("ci-linux", "brand_new_dir/file.txt"))
         for kept in (
             ".github/workflows/ci.yml",
@@ -135,6 +135,7 @@ class ScopeHash(unittest.TestCase):
         for excluded in (
             ".github/workflows/tag.yml",
             ".github/workflows/prune-tmp-branches.yml",
+            ".github/workflows/ci-cache-prune.yml",
         ):
             self.assertFalse(m.in_scope("ci-linux", excluded), excluded)
         for mac_win_excluded in (
@@ -142,6 +143,7 @@ class ScopeHash(unittest.TestCase):
             ".github/workflows/ffmpeg-text.yml",
             ".github/workflows/whisper.yml",
             ".github/workflows/prune-tmp-branches.yml",
+            ".github/workflows/ci-cache-prune.yml",
         ):
             self.assertFalse(m.in_scope("ci-macos", mac_win_excluded), mac_win_excluded)
             self.assertFalse(m.in_scope("ci-windows", mac_win_excluded), mac_win_excluded)
@@ -179,7 +181,12 @@ class ScopeHash(unittest.TestCase):
         self.assertFalse(m.in_scope("ci-macos", "scripts/release-tags-test.sh"))
         self.assertFalse(m.in_scope("ci-macos", "scripts/changes.py"))
         self.assertFalse(m.in_scope("ci-macos", "scripts/test_changes.py"))
-        for path in ("scripts/prune_tmp_branches.py", "scripts/test_prune_tmp_branches.py"):
+        for path in (
+            "scripts/prune_tmp_branches.py",
+            "scripts/test_prune_tmp_branches.py",
+            "scripts/prune_actions_cache.py",
+            "scripts/test_prune_actions_cache.py",
+        ):
             self.assertTrue(m.in_scope("ci-linux", path), path)
             self.assertFalse(m.in_scope("ci-macos", path), path)
             self.assertFalse(m.in_scope("ci-windows", path), path)

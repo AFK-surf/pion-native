@@ -20,6 +20,7 @@ CC_KEY = re.compile("cc-v1-Linux-[0-9a-f]{16}")
 CI_LINUX_EXCLUDED_WORKFLOWS = frozenset({
     ".github/workflows/tag.yml",
     ".github/workflows/prune-tmp-branches.yml",
+    ".github/workflows/ci-cache-prune.yml",
 })
 FFMPEG_WORKFLOWS = frozenset({
     ".github/workflows/ffmpeg-macos.yml",
@@ -63,6 +64,8 @@ MACOS_EXCLUDED_FILES = frozenset({
     "scripts/test_changes.py",
     "scripts/prune_tmp_branches.py",
     "scripts/test_prune_tmp_branches.py",
+    "scripts/prune_actions_cache.py",
+    "scripts/test_prune_actions_cache.py",
 }) | FFMPEG_WORKFLOWS
 CAS_MACOS_RE = re.compile(
     r"pion-native-cas-macos-darwin-arm64-[0-9a-f]{16}-[0-9a-f]{16}-"

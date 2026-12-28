@@ -1,0 +1,109 @@
+name: ci-cache-prune
+
+on:
+  schedule:
+    - cron: '37 */3 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview deletions
+        type: boolean
+        required: false
+        default: true
+      max_deletes:
+        description: Maximum cache entries to delete
+        type: number
+        required: false
+        default: 60
+      min_age_hours:
+        description: Protect caches created or accessed within this many hours
+        type: number
+        required: false
+        default: 24
+      keep_per_family:
+        description: Newest generations to keep per active cache family
+        type: number
+        required: false
+        default: 2
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-cache-prune
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    name: Prune stale Actions caches
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Verify main branch ref
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "Refusing to prune from non-main ref: $GITHUB_REF" >&2
+            exit 1
+          fi
+          if [ "$DEFAULT_BRANCH" != "main" ]; then
+            echo "Refusing to prune with unexpected default branch: $DEFAULT_BRANCH" >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            scripts/prune_actions_cache.py
+            scripts/test_prune_actions_cache.py
+          sparse-checkout-cone-mode: false
+
+      - name: Test cache pruning
+        run: python3 -B scripts/test_prune_actions_cache.py
+
+      - name: Prune Actions caches
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          MAX_DELETES: ${{ inputs.max_deletes }}
+          MIN_AGE_HOURS: ${{ inputs.min_age_hours }}
+          KEEP_PER_FAMILY: ${{ inputs.keep_per_family }}
+        shell: bash
+        run: |
+          args=(--default-branch "$DEFAULT_BRANCH")
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            args+=(--max-deletes "$MAX_DELETES"
+                   --min-age-hours "$MIN_AGE_HOURS"
+                   --keep-per-family "$KEEP_PER_FAMILY")
+            case "$DRY_RUN" in
+              true)
+                args+=(--dry-run)
+                ;;
+              false)
+                ;;
+              *)
+                echo "Invalid dry_run input: '$DRY_RUN' (expected true or false)" >&2
+                exit 1
+                ;;
+            esac
+          fi
+          python3 -B scripts/prune_actions_cache.py "${args[@]}"
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job prune duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::prune took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi

@@ -476,7 +476,11 @@ export function copiedPictures({ joined, used, byFile }, readers, spans, withHea
 function encodedSoundBytes(us, inputs, edit, sounds) {
   const samples = us * SOUND_RATE / 1e6;
   const packets = Math.ceil((samples + Math.max(...ALLOWED_PRIMING_SAMPLES)) / AAC_FRAME_SAMPLES);
-  const bytes = AUDIO_BIT_RATE / (8 * SOUND_RATE) * Math.max(samples * ENCODED_AUDIO_HEADROOM, packets * AAC_FRAME_SAMPLES);
+  // A sharp onset can spend more bits than the average for several AAC
+  // packets. Allow half as much again for the first 200 ms. On a longer
+  // cut the existing 5% allowance covers that burst.
+  const burst = samples + 0.5 * Math.min(samples, SOUND_RATE / 5);
+  const bytes = AUDIO_BIT_RATE / (8 * SOUND_RATE) * Math.max(samples * ENCODED_AUDIO_HEADROOM, packets * AAC_FRAME_SAMPLES, burst);
   const info = inputs?.length === 1 ? inputs[0].info : null;
   const audio = info?.streams[info.audio];
   const rate = audio?.sampleRate;

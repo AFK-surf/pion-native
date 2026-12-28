@@ -1116,9 +1116,9 @@ class BridgeCoder {
       return dec;
     }
     dec = new Decoder(decoderCfg, {
-      onPicture: (f) => {
+      onOriginal: (f, ptsUs) => {
         const h = this.decHandlers.get(inputKey);
-        if (h) h.onPicture(f);
+        if (h) h.onPicture(f, ptsUs);
         else f.close();
       },
       onError: (err) => {
@@ -1207,6 +1207,7 @@ class BridgeCoder {
       let emittedUs = 0;
       let preFirstPts = null;
       let beforeFrame = null;
+      let beforeUs = null;
       let prev = null;
       let dec = null;
       let enc = null;
@@ -1247,14 +1248,14 @@ class BridgeCoder {
         notifyProgress();
         return true;
       };
-      const handleDecoded = (f) => {
+      const handleDecoded = (f, t = f.timestamp) => {
         if (failure || signal?.aborted) return f.close();
-        const t = f.timestamp;
         if (t >= endUs - CUT_NEAR_US) {
           // If another picture began in the gap, it has already taken the place of beforeFrame.
-          if (readKey && t === endUs && beforeFrame !== null && bridgeLenUs < startUs - beforeFrame.timestamp) {
+          if (readKey && t === endUs && beforeFrame !== null && bridgeLenUs < startUs - beforeUs) {
             beforeFrame.close();
             beforeFrame = f;
+            beforeUs = t;
           } else {
             f.close();
           }
@@ -1265,6 +1266,7 @@ class BridgeCoder {
           if (isHeadBridge) {
             beforeFrame?.close();
             beforeFrame = f;
+            beforeUs = t;
           } else {
             f.close();
           }

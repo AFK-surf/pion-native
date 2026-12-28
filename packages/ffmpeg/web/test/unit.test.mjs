@@ -909,6 +909,25 @@ test('pictures come in the order they are shown in, also from a decoder that giv
     // Where it was cut at a key picture, what is stored behind that and shown before it cannot be decoded.
     for (const config of [phone, avc]) assert.deepEqual((await run(config, [0, -20, -10, 40, 20, 10, 30], shown(2))).given, [0, 10, 20, 30, 40]);
 
+    // The bridge needs the original frames, still in presentation order, and their file times.
+    next = filed(1);
+    closed.length = 0;
+    const originals = [];
+    const bridge = new Decoder({ ...phone, hidden: true }, {
+      onOriginal: (f, ptsUs) => {
+        assert.equal(f.old, undefined);
+        originals.push(ptsUs);
+        f.close();
+      },
+    });
+    for (const ptsUs of film) {
+      bridge.decode({ key: ptsUs === 0, ptsUs, durationUs: 10, data: new Uint8Array(8), hidden: ptsUs === 40 });
+    }
+    await bridge.flush();
+    bridge.close();
+    assert.deepEqual(originals, inOrder(film).filter((us) => us !== 40));
+    assert.equal(closed.length, film.length);
+
     // What waits is let go of with the rest, and the next part can be from anywhere.
     next = filed(0);
     closed.length = 0;

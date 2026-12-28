@@ -44,6 +44,15 @@ class Compare(unittest.TestCase):
             for line in runs.values():
                 self.assertEqual(line.startswith("env PION_AIO_TASKS=threads python3 "), self.args.auto == "threads")
 
+    def test_auto_said(self):
+        for words, auto in ([], None), (["--auto"], ""), (["--auto", "fibers"], "fibers"), (["--auto", "threads"], "threads"):
+            with self.subTest(words=words), patch("sys.argv", ["compare.py", "zio", "main", "lat", *words]), \
+                 patch.object(c, "commit", return_value="0" * 40), patch.object(c, "all_of_it", side_effect=KeyboardInterrupt) as go:
+                self.assertRaises(KeyboardInterrupt, c.main)
+                self.assertEqual(go.call_args.args[2].auto, auto)
+        with patch("sys.argv", ["compare.py", "zio", "main", "lat", "--auto", "fiber"]):
+            self.assertRaises(SystemExit, c.main)
+
     def test_gap(self):
         self.args.machines, self.args.layouts = 24, 16
         _, runs = c.plan("zio", "main", c.CELLS, self.args)

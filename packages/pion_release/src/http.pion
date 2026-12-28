@@ -1,0 +1,127 @@
+import "fetch"
+import "fs_ops"
+import "time"
+import "seep_s3"
+import "updater"
+
+let MANIFEST_LIMIT : Int64 = 1048576L
+let ARCHIVE_CACHE : String = "public, max-age=31536000, immutable"
+
+struct Bucket {
+  config : seep_s3::S3Config
+  prefix : String
+}
+
+fn send(
+  w : World,
+  method : String,
+  url : String,
+  headers : Array[(String, String)],
+  body : Bytes,
+  limit : Int64,
+  allow_http : Bool,
+  redirects : Bool,
+) -> Result[fetch::Response, String] {
+  let req = fetch::request(method, url)
+  if allow_http {
+    fetch::allow_http(req)
+  }
+  if redirects {
+    fetch::follow_redirects(req, 5)
+  } else {
+    fetch::no_redirects(req)
+  }
+  req.max_body_bytes = limit
+  req.connect_timeout_ms = 5000
+  req.timeout_ms = 120000
+  for header in headers {
+    map_error(fetch::set_header(req, header.0, header.1), fn(_) { "invalid HTTP request header" })?
+  }
+  fetch::set_body(req, body)
+  map_error(fetch::send(w, req), fn(e) { fetch::kind_name(e.kind) + " during " + method })
+}
+
+fn status_error(action : String, status : Int) -> String {
+  action + " returned HTTP " + status.to_string()
+}
+
+fn object_request(
+  w : World,
+  bucket : Bucket,
+  method : String,
+  name : String,
+  body : Bytes,
+  headers : Array[seep_s3::HttpHeader],
+  limit : Int64,
+) -> Result[fetch::Response, String] {
+  let now = map_error(time::Timestamp::from_second(fs_ops::unix_time_ms() / 1000L), fn(_) { "invalid system time" })?
+  let rfc = now.to_rfc3339()
+  let date = rfc.slice(0, 4) + rfc.slice(5, 7) + rfc.slice(8, 13) + rfc.slice(14, 16) + rfc.slice(17, 20)
+  let (url, wire) = signed_object_request(bucket, method, name, body, headers, date)?
+  send(w, method, url, wire, body, limit, bucket.config.policy.allow_http, false)
+}
+
+fn signed_object_request(
+  bucket : Bucket,
+  method : String,
+  name : String,
+  body : Bytes,
+  headers : Array[seep_s3::HttpHeader],
+  date : String,
+) -> Result[(String, Array[(String, String)]), String] {
+  let cfg = bucket.config
+  let key = bucket.prefix + name
+  // Use the S3 library's endpoint validation, addressing and URI encoding.
+  let spec = map_error(seep_s3::get_object_request(cfg, key, None, date), fn(e) { e.to_string() })?
+  headers.push(seep_s3::HttpHeader::new("host", spec.header("host").unwrap_or("")))
+  match cfg.session_token {
+    Some(token) => headers.push(seep_s3::HttpHeader::new("x-amz-security-token", token))
+    None => ()
+  }
+  let signed = map_error(seep_s3::sigv4_sign_raw(
+    method, spec.path, [], headers, body, cfg.access_key, cfg.secret_key, cfg.region, "s3", date, true,
+  ), fn(e) { e.to_string() })?
+  let wire : Array[(String, String)] = []
+  for h in signed.headers {
+    wire.push((h.name, h.value))
+  }
+  Ok((spec.url, wire))
+}
+
+fn public_get(w : World, feed : Feed, name : String, limit : Int64) -> Result[fetch::Response, String] {
+  send(w, "GET", feed.public_base + "/" + name, [("cache-control", "no-cache")], Bytes::new(0), limit, feed.allow_http, true)
+}
+
+fn archive_put(w : World, bucket : Bucket, release : Release, archive : Bytes) -> Result[Unit, String] {
+  let headers = [
+    seep_s3::HttpHeader::new("if-none-match", "*"),
+    seep_s3::HttpHeader::new("cache-control", ARCHIVE_CACHE),
+    seep_s3::HttpHeader::new("content-type", "application/octet-stream"),
+  ]
+  let res = object_request(w, bucket, "PUT", release.file, archive, headers, MANIFEST_LIMIT)?
+  if res.status == 200 {
+    return Ok(())
+  }
+  if res.status != 412 && res.status != 409 {
+    return Err(status_error("archive upload", res.status))
+  }
+  let existing = object_request(w, bucket, "GET", release.file, Bytes::new(0), [], release.size)?
+  if existing.status != 200 || existing.body.length().to_int64() != release.size ||
+  updater::artifact_sha256_hex(existing.body) != release.sha256 {
+    return Err("immutable archive already exists with different bytes, or could not be verified")
+  }
+  Ok(())
+}
+
+fn feed_put(w : World, bucket : Bucket, name : String, manifest : Bytes, condition : (String, String)) -> Result[Unit, String] {
+  let headers = [
+    seep_s3::HttpHeader::new(condition.0, condition.1),
+    seep_s3::HttpHeader::new("cache-control", "no-store"),
+    seep_s3::HttpHeader::new("content-type", "application/json"),
+  ]
+  let res = object_request(w, bucket, "PUT", name, manifest, headers, MANIFEST_LIMIT)?
+  if res.status != 200 {
+    return Err(status_error("conditional manifest upload", res.status))
+  }
+  Ok(())
+}

@@ -1,0 +1,55 @@
+import "crypto"
+import "seep_s3"
+
+fn expect_ok[T, E](result : Result[T, E]) -> T {
+  match result {
+    Ok(value) => value
+    Err(_) => panic("expected success")
+  }
+}
+
+test "private key must derive the expected public key" {
+  let seed = Bytes::new(32)
+  let pk = expect_ok(crypto::ed25519_public_key(seed))
+  let other = expect_ok(crypto::ed25519_public_key("12345678901234567890123456789012".to_bytes()))
+  assert(signing_ring(seed, pk).is_ok(), "expected the derived key to match")
+  assert(signing_ring(seed, other).is_err(), "accepted an unrelated Ed25519 public key")
+}
+
+test "build must advance the live watermark within JSON integer range" {
+  assert(release_build(10L, 11L).is_err(), "accepted a stale build")
+  assert(release_build(11L, 11L).is_err(), "accepted a duplicate build")
+  assert(expect_ok(release_build(12L, 11L)) == 12L, "new build must pass")
+  assert(release_build(9007199254740992L, 11L).is_err(), "accepted a build outside the safe integer range")
+}
+
+fn aws_vector(token : Option[String]) -> String {
+  let cfg = seep_s3::S3Config::new(
+    "https://s3.amazonaws.com",
+    "us-east-1",
+    "examplebucket",
+    "AKIAIOSFODNN7EXAMPLE",
+    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+  ).with_addressing(seep_s3::AddressingStyle::VirtualHostStyle).with_session_token(token)
+  let (_, headers) = expect_ok(signed_object_request(
+    Bucket::{ config: cfg, prefix: "" }, "GET", "test.txt", Bytes::new(0),
+    [seep_s3::HttpHeader::new("range", "bytes=0-9")], "20130524T000000Z",
+  ))
+  for header in headers {
+    if header.0 == "authorization" {
+      return header.1
+    }
+  }
+  panic("missing Authorization")
+}
+
+test "AWS S3 SigV4 GET vector" {
+  let signature = aws_vector(None)
+  assert(signature.ends_with("Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"), "SigV4 signature differs from the reference vector")
+}
+
+test "temporary credential token is part of the signature" {
+  let signature = aws_vector(Some("example-session-token"))
+  assert(signature.index_of("SignedHeaders=host;range;x-amz-content-sha256;x-amz-date;x-amz-security-token,") >= 0, "session token missing from the signed header list")
+  assert(signature.ends_with("Signature=ead293e461dd9b5d7fe67f192905b62ed37d6cafa8500e8e7e2f619682bbbeaf"), "SigV4 signature differs from the reference vector")
+}

@@ -1,0 +1,5 @@
+name = "pion_release"
+version = "0.1.0"
+git = "https://github.com/AFK-surf/pion-native.git"
+tag = "pion_release-v0.1.0"
+subdir = "packages/pion_release"

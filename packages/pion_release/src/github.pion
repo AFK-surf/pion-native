@@ -1,0 +1,188 @@
+import "fetch"
+import "json"
+import "seep_s3"
+import "updater"
+
+struct GitHub {
+  api : String
+  uploads : String
+  token : String
+  allow_http : Bool
+}
+
+fn github_base(config : json::JsonValue, field : String, fallback : String, allow_http : Bool) -> Result[String, String] {
+  match updater::json_get(config, field) {
+    None => Ok(fallback)
+    Some(value) => {
+      let base = updater::json_as_str(value).unwrap_or("")
+      let prefix = "http://127.0.0.1:"
+      if !allow_http || !base.starts_with(prefix) || base.ends_with("/") || base.index_of("?") >= 0 || base.index_of("#") >= 0 {
+        return Err(field + " overrides require allow_http and a loopback HTTP base")
+      }
+      let rest = base.slice(prefix.length(), base.length())
+      let slash = rest.index_of("/")
+      let port = if slash < 0 { rest } else { rest.slice(0, slash) }
+      if port.length() == 0 || port.length() > 5 {
+        return Err("invalid loopback port in " + field)
+      }
+      let mut i = 0
+      while i < port.length() {
+        let c = port.code_unit_at(i)
+        if c < 48 || c > 57 {
+          return Err("invalid loopback port in " + field)
+        }
+        i = i + 1
+      }
+      Ok(base)
+    }
+  }
+}
+
+fn github_request(
+  w : World, github : GitHub, method : String, url : String, body : Bytes, content_type : String,
+) -> Result[fetch::Response, String] {
+  let headers = [
+    ("authorization", "Bearer " + github.token),
+    ("accept", "application/vnd.github+json"),
+    ("content-type", content_type),
+  ]
+  send(w, method, url, headers, body, MANIFEST_LIMIT, github.allow_http, false)
+}
+
+fn github_json(response : fetch::Response, action : String, status : Int) -> Result[json::JsonValue, String] {
+  if response.status != status {
+    return Err(status_error(action, response.status))
+  }
+  updater::parse_strict_json_bytes(response.body)
+}
+
+fn github_id(value : json::JsonValue) -> Result[Int64, String] {
+  match updater::json_get(value, "id") {
+    Some(id) =>
+    match updater::json_as_i64(id) {
+      Some(n) => if n > 0L { Ok(n) } else { Err("invalid GitHub id") }
+      None => Err("invalid GitHub id")
+    }
+    None => Err("missing GitHub id")
+  }
+}
+
+fn find_asset(w : World, github : GitHub, release_id : String, name : String) -> Result[Option[Int64], String] {
+  let base = github.api + "/" + release_id + "/assets?per_page=100&page="
+  let mut page = 1
+  while true {
+    let response = github_request(w, github, "GET", base + page.to_string(), Bytes::new(0), "application/json")?
+    let value = github_json(response, "list GitHub assets", 200)?
+    let assets = match updater::json_as_array(value) {
+      Some(items) => items
+      None => return Err("GitHub asset list is not an array")
+    }
+    for asset in assets {
+      if updater::json_get_str(asset, "name").unwrap_or("") == name {
+        return Ok(Some(github_id(asset)?))
+      }
+    }
+    if assets.length() < 100 {
+      return Ok(None)
+    }
+    page = page + 1
+  }
+  Ok(None)
+}
+
+fn upload_asset(
+  w : World, github : GitHub, feed : Feed, release_id : String,
+  name : String, bytes : Bytes, content_type : String,
+) -> Result[Int64, String] {
+  let url = github.uploads + "/" + release_id + "/assets?name=" + seep_s3::sigv4_uri_encode(name, true)
+  let response = github_request(w, github, "POST", url, bytes, content_type)?
+  if response.status == 422 {
+    let existing = public_get(w, feed, name, bytes.length().to_int64())?
+    if existing.status != 200 || existing.body.length() != bytes.length() ||
+    updater::artifact_sha256_hex(existing.body) != updater::artifact_sha256_hex(bytes) {
+      return Err("GitHub asset name is occupied and its bytes could not be verified: " + name)
+    }
+    return match find_asset(w, github, release_id, name)? {
+      Some(id) => Ok(id)
+      None => Err("GitHub asset was not found after upload conflict: " + name)
+    }
+  }
+  let asset = github_json(response, "upload GitHub asset", 201)?
+  if required_text(asset, "name")? != name {
+    return Err("GitHub renamed uploaded asset: " + name)
+  }
+  github_id(asset)
+}
+
+fn rename_asset(w : World, github : GitHub, asset_id : Int64, name : String) -> Result[Unit, String] {
+  let body = updater::json_obj([("name", json::JStr(name))])
+  let url = github.api + "/assets/" + asset_id.to_string()
+  let response = github_request(w, github, "PATCH", url, updater::stringify_strict_json(body)?.to_bytes(), "application/json")?
+  let renamed = github_json(response, "rename GitHub asset", 200)?
+  if required_text(renamed, "name")? != name {
+    return Err("GitHub returned an unexpected asset name")
+  }
+  Ok(())
+}
+
+fn publish_github(
+  w : World, config : json::JsonValue, os : String, arch : String, input : String,
+  archive_path : String, seed : Bytes, ring : updater::KeyRing, initial : Bool,
+) -> Result[Unit, String] {
+  let owner = required_text(config, "owner")?
+  let repo = required_text(config, "repo")?
+  let channel = required_text(config, "channel")?
+  let tag = updater::json_get_str(config, "release_tag").unwrap_or("latest-" + channel)
+  if !valid_basename(owner) || !valid_basename(repo) || !valid_basename(tag) {
+    return Err("invalid GitHub owner, repository or release tag")
+  }
+  let repository = owner + "/" + repo
+  let plain = updater::json_as_bool(updater::json_get(config, "allow_http").unwrap_or(json::JBool(false))).unwrap_or(false)
+  let api = github_base(config, "api_base", "https://api.github.com", plain)?
+  let uploads = github_base(config, "upload_base", "https://uploads.github.com", plain)?
+  let downloads = github_base(config, "download_base", "https://github.com", plain)?
+  let encoded_tag = seep_s3::sigv4_uri_encode(tag, true)
+  let suffix = "/repos/" + repository + "/releases"
+  let github = GitHub::{ api: api + suffix, uploads: uploads + suffix, token: env(w, "GH_TOKEN")?, allow_http: plain }
+  let feed = parse_feed(config, os, arch, downloads + "/" + repository + "/releases/download/" + encoded_tag)?
+  let response = github_request(w, github, "GET", github.api + "/tags/" + encoded_tag, Bytes::new(0), "application/json")?
+  let tagged = github_json(response, "read GitHub release tag", 200)?
+  if updater::json_as_bool(updater::json_get(tagged, "draft").unwrap_or(json::JNull)).unwrap_or(false) ||
+  updater::json_as_bool(updater::json_get(tagged, "immutable").unwrap_or(json::JNull)).unwrap_or(false) {
+    return Err("the GitHub release tag must have a published, mutable release")
+  }
+  let release_id = github_id(tagged)?.to_string()
+
+  let current = public_get(w, feed, feed.name, MANIFEST_LIMIT)?
+  let live = live_build(feed, current, ring, initial)?
+  let (release, archive) = prepare(w, feed, input, archive_path, live)?
+  let manifest = manifest_bytes(feed, release, seed)?
+  let _ = verify_manifest(feed, manifest, ring)?
+  let _ = upload_asset(w, github, feed, release_id, release.file, archive, "application/octet-stream")?
+  if initial {
+    let _ = upload_asset(w, github, feed, release_id, feed.name, manifest, "application/json")?
+  } else {
+    let staged = feed.name + ".build-" + release.build.to_string()
+    let staged_id = upload_asset(w, github, feed, release_id, staged, manifest, "application/json")?
+    let old_id = match find_asset(w, github, release_id, feed.name)? {
+      Some(id) => id
+      None => return Err("live GitHub manifest asset is missing")
+    }
+    let reread = public_get(w, feed, feed.name, MANIFEST_LIMIT)?
+    if reread.status != 200 || reread.body.to_string() != current.body.to_string() {
+      return Err("GitHub live manifest changed while staging the next manifest")
+    }
+    rename_asset(w, github, old_id, feed.name + ".previous-" + live.to_string())?
+    match rename_asset(w, github, staged_id, feed.name) {
+      Ok(_) => ()
+      Err(error) => {
+        let restored = rename_asset(w, github, old_id, feed.name)
+        if restored.is_err() {
+          return Err(error + "; inspect the live GitHub manifest and the retained previous asset before retrying")
+        }
+        return Err(error + "; previous GitHub manifest restored")
+      }
+    }
+  }
+  verify_public(w, feed, manifest, ring)
+}

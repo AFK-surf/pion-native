@@ -1,0 +1,105 @@
+# pion_release
+
+Publish Ed25519-signed desktop update feeds from a build job. The publisher uses
+the updater's canonical signer and desktop manifest verifier and the S3 library's
+SigV4 signer. Build the executable with the following command.
+
+```sh
+pionc build -o pion-release packages/pion_release
+```
+
+Use one feed directory per product and channel. Its platform entry points are
+`latest-<os>-<arch>.json`. The installer is named `<os>-<arch>-<build>-<file>`
+within the same directory. Existing `latest.json` clients can keep their old URL
+during migration. Use a distinct `kind` per platform, such as
+`app-macos-arm64`, to prevent clients from accepting another platform's manifest.
+
+## S3 and R2
+
+Create `release.json` with the write endpoint and the public directory that
+serves the same objects. For R2 use region `auto`; for AWS S3 use the bucket's
+region and regional endpoint.
+
+```json
+{
+  "backend": "s3",
+  "endpoint": "https://s3.example.com",
+  "region": "us-east-1",
+  "bucket": "updates",
+  "prefix": "desktop/stable",
+  "public_base": "https://updates.example.com/desktop/stable",
+  "kind": "example-desktop",
+  "channel": "stable"
+}
+```
+
+Have the build job emit `build.json` alongside the final archive. The publisher
+takes the version and integer build from that metadata, computes size and SHA-256
+from the bytes it will send, and uses `file` as the basename suffix.
+
+```json
+{
+  "version": "1.2.3",
+  "build": 104,
+  "file": "desktop.zip",
+  "min_os": "10.15",
+  "notes_url": "https://example.com/releases/1.2.3"
+}
+```
+
+Inject `PION_RELEASE_ED25519_SEED` as a base64-encoded 32-byte Ed25519 seed.
+Pass the base64-encoded 32-byte public key embedded in the client as
+`--expected-pubkey`. Use `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and
+`AWS_SESSION_TOKEN` when the credentials are temporary.
+
+```sh
+./pion-release publish release.json macos arm64 build.json \
+  --archive desktop.zip --expected-pubkey "$UPDATE_PUBKEY"
+```
+
+Add `--initial` only to create an absent manifest. For a later publish the
+candidate build must exceed the authenticated live build. The archive is put
+with `If-None-Match: *`; a collision is reusable only when the stored bytes
+match. The manifest is the last write and carries the original live ETag in
+`If-Match`, or `If-None-Match: *` for initialization. A conflicting writer
+causes the command to fail. An uploaded archive can be reused on retry. The
+public manifest must read back byte-for-byte and pass the client verifier.
+
+If public readback verification fails after the manifest write, the manifest may
+already be live and the publisher exits 1. Check the public feed before retrying.
+To roll back, rebuild from the earlier source with a higher version and build in
+the archive's own metadata and run the regular `publish` command.
+
+## GitHub Releases
+
+Use `"backend": "github"` and set `owner`, `repo`, `kind` and `channel` in
+`release.json`. Set `GH_TOKEN` with contents write access. Create a public,
+mutable GitHub release for each channel in the same repository. The default
+release tag is `latest-<channel>`, and `release_tag` overrides it. A channel
+release holds every platform archive and `latest-<os>-<arch>.json` asset. The
+first publish of each platform uses `--initial`. Clients read their manifest
+from `/releases/download/<tag>/latest-<os>-<arch>.json`.
+
+Serialize publishes in CI for each release tag. For an update, the publisher
+uploads the archive and stages the new manifest before renaming the assets. It
+keeps the previous manifest under a build-specific name and attempts to restore
+it if the second rename fails. GitHub has no atomic asset swap, so the stable
+manifest URL can briefly return 404 between the renames. Fetch it again if that
+happens.
+
+For loopback tests, set `allow_http` to true and override `api_base`,
+`upload_base` and `download_base` with local `http://127.0.0.1:<port>` URLs.
+
+## Verification
+
+```sh
+pionc test packages/pion_release
+pionc build -o /path/to/pion-release packages/pion_release
+python3 -B packages/pion_release/e2e/publish.py /path/to/pion-release
+```
+
+## Changed behaviour
+
+| Version | Before | Now | What to change |
+| --- | --- | --- | --- |
+| 0.1.0 | Integrators maintained their own static release scripts. | `pion_release` publishes signed desktop feeds and versioned archives. | Build the CLI and configure a storage backend, platform and signing key. |

@@ -1,0 +1,187 @@
+import "base64"
+import "fetch"
+import "fs"
+import "json"
+import "seep_s3"
+import "updater"
+
+fn map_error[T, E](result : Result[T, E], message : (E) -> String) -> Result[T, String] {
+  match result {
+    Ok(value) => Ok(value)
+    Err(error) => Err(message(error))
+  }
+}
+
+fn read(w : World, path : String) -> Result[Bytes, String] {
+  map_error(fs::read_file(w, path), fn(e) { "cannot read " + path + ": " + e.to_string() })
+}
+
+fn read_json(w : World, path : String) -> Result[json::JsonValue, String] {
+  updater::parse_strict_json_bytes(read(w, path)?)
+}
+
+fn env(w : World, key : String) -> Result[String, String] {
+  let value = env_get(w, key).unwrap_or("")
+  if value == "" {
+    return Err("missing environment variable " + key)
+  }
+  Ok(value)
+}
+
+fn parse_feed(config : json::JsonValue, os : String, arch : String, public_base : String) -> Result[Feed, String] {
+  if !valid_basename(os) || !valid_basename(arch) {
+    return Err("invalid OS or architecture")
+  }
+  let allow_http = updater::json_get(config, "allow_http").unwrap_or(json::JBool(false))
+  let plain = updater::json_as_bool(allow_http).unwrap_or(false)
+  if !(public_base.starts_with("https://") || (plain && public_base.starts_with("http://127.0.0.1:"))) ||
+  public_base.ends_with("/") || public_base.index_of("?") >= 0 || public_base.index_of("#") >= 0 {
+    return Err("public base must be an HTTPS directory URL without a trailing slash")
+  }
+  Ok(Feed::{
+    kind: required_text(config, "kind")?,
+    channel: required_text(config, "channel")?,
+    name: "latest-" + os + "-" + arch + ".json",
+    public_base: public_base,
+    allow_http: plain,
+  })
+}
+
+fn parse_bucket(w : World, config : json::JsonValue, allow_http : Bool) -> Result[Bucket, String] {
+  let endpoint = required_text(config, "endpoint")?
+  if !endpoint.starts_with("https://") && !(allow_http && endpoint.starts_with("http://127.0.0.1:")) {
+    return Err("bucket endpoint must use HTTPS")
+  }
+  let cfg = seep_s3::S3Config::new(
+    endpoint, required_text(config, "region")?, required_text(config, "bucket")?,
+    env(w, "AWS_ACCESS_KEY_ID")?, env(w, "AWS_SECRET_ACCESS_KEY")?,
+  ).with_policy(seep_s3::EndpointPolicy::{ allow_http: allow_http, allow_private_net: true })
+  .with_session_token(env_get(w, "AWS_SESSION_TOKEN"))
+  let prefix = updater::json_get_str(config, "prefix").unwrap_or("")
+  if prefix != "" && !updater::is_safe_rel_path(prefix) {
+    return Err("invalid bucket prefix")
+  }
+  Ok(Bucket::{ config: cfg, prefix: if prefix == "" { "" } else { prefix + "/" } })
+}
+
+fn live_build(feed : Feed, response : fetch::Response, ring : updater::KeyRing, initial : Bool) -> Result[Int64, String] {
+  if response.status == 404 && initial {
+    return Ok(0L)
+  }
+  if response.status != 200 {
+    return Err(status_error("live manifest read (use --initial only for a new feed)", response.status))
+  }
+  if initial {
+    return Err("--initial requires a missing live manifest")
+  }
+  let manifest = verify_manifest(feed, response.body, ring)?
+  if manifest.build <= 0L {
+    return Err("live manifest is missing a positive build")
+  }
+  Ok(manifest.build)
+}
+
+fn prepare(
+  w : World, feed : Feed, input : String, archive_path : String, live : Int64,
+) -> Result[(Release, Bytes), String] {
+  let archive = read(w, archive_path)?
+  let release = new_release(feed, read_json(w, input)?, archive)?
+  let _ = release_build(release.build, live)?
+  Ok((release, archive))
+}
+
+fn verify_public(w : World, feed : Feed, body : Bytes, ring : updater::KeyRing) -> Result[Unit, String] {
+  let response = public_get(w, feed, feed.name, MANIFEST_LIMIT)?
+  if response.status != 200 {
+    return Err(status_error("public manifest verification", response.status))
+  }
+  let _ = verify_manifest(feed, response.body, ring)?
+  if response.body.to_string() != body.to_string() {
+    return Err("public manifest differs from the just-published manifest")
+  }
+  Ok(())
+}
+
+fn publish_bucket(
+  w : World, bucket : Bucket, feed : Feed, input : String, archive_path : String,
+  seed : Bytes, ring : updater::KeyRing, initial : Bool,
+) -> Result[Unit, String] {
+  let current = object_request(w, bucket, "GET", feed.name, Bytes::new(0), [], MANIFEST_LIMIT)?
+  let live = live_build(feed, current, ring, initial)?
+  let condition = if initial {
+    ("if-none-match", "*")
+  } else {
+    let etag = fetch::header(current, "etag").unwrap_or("")
+    if etag.length() < 3 || !etag.starts_with("\"") || !etag.ends_with("\"") ||
+    etag.slice(1, etag.length() - 1).index_of("\"") >= 0 {
+      return Err("live manifest requires a strong ETag")
+    }
+    ("if-match", etag)
+  }
+  let (release, archive) = prepare(w, feed, input, archive_path, live)?
+  let body = manifest_bytes(feed, release, seed)?
+  let _ = verify_manifest(feed, body, ring)?
+  archive_put(w, bucket, release, archive)?
+  feed_put(w, bucket, feed.name, body, condition)?
+  verify_public(w, feed, body, ring)
+}
+
+let USAGE : String = "pion-release publish <config.json> <os> <arch> <build.json> --expected-pubkey <base64> --archive <path> [--initial]"
+
+fn run(w : World, args : Array[String]) -> Result[Unit, String] {
+  if args.length() < 8 || args[1] != "publish" {
+    return Err(USAGE)
+  }
+  let mut initial = false
+  let mut archive = ""
+  let mut public_key = ""
+  let mut i = 6
+  while i < args.length() {
+    if args[i] == "--initial" && !initial {
+      initial = true
+    } else if args[i] == "--archive" && archive == "" && i + 1 < args.length() {
+      i = i + 1
+      archive = args[i]
+    } else if args[i] == "--expected-pubkey" && public_key == "" && i + 1 < args.length() {
+      i = i + 1
+      public_key = args[i]
+    } else {
+      return Err(USAGE)
+    }
+    i = i + 1
+  }
+  if public_key == "" || archive == "" {
+    return Err(USAGE)
+  }
+  let seed = map_error(base64::decode(env(w, "PION_RELEASE_ED25519_SEED")?), fn(_) { "invalid base64 Ed25519 seed" })?
+  let expected = map_error(base64::decode(public_key), fn(_) { "invalid base64 --expected-pubkey" })?
+  let ring = signing_ring(seed, expected)?
+  let config = read_json(w, args[2])?
+  match required_text(config, "backend")? {
+    "s3" => {
+      let feed = parse_feed(config, args[3], args[4], required_text(config, "public_base")?)?
+      let bucket = parse_bucket(w, config, feed.allow_http)?
+      publish_bucket(w, bucket, feed, args[5], archive, seed, ring, initial)
+    }
+    "github" => publish_github(w, config, args[3], args[4], args[5], archive, seed, ring, initial)
+    _ => Err("backend must be s3 or github")
+  }
+}
+
+pub fn main(w : World) -> Int {
+  let args = args_get(w)
+  if args.length() == 2 && args[1] == "--help" {
+    io_println(w, USAGE)
+    return 0
+  }
+  match run(w, args) {
+    Ok(_) => {
+      io_println(w, "Published and verified the public manifest.")
+      0
+    }
+    Err(error) => {
+      io_println(w, "pion-release: " + error)
+      1
+    }
+  }
+}

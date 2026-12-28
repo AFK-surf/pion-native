@@ -6836,23 +6836,16 @@ static int to_beginning(reader_t *r, AVStream *base) {
 
 // Whether `ts` is no later than the beginning of `base`. Of a stream that FFmpeg did not meet when it opened the file,
 // `start_time` is that of the file, and only an index tells: where the file has one, for elsewhere FFmpeg keeps what it came by.
-// In an MP4 or MOV whose edit list jumps back, entry 0 is not necessarily the earliest timestamp, so compare against the minimum
-// timestamp in `base`'s index (and only when another stream starts earlier and needs `to_beginning` to preserve leading audio).
+// In an MP4 or MOV with edits a later group can need references dated before the first one.
+// Seeking by video before its first packet can skip all the sound up to that packet.
 static int is_early(reader_t *r, AVStream *base, int64_t ts) {
     if (is_container(r, "mov") && !has_order(r, base)) {
         if (first_in_time(r, base) == base) {
             return 0;
         }
-        int n = avformat_index_get_entries_count(base);
-        int64_t earliest = INT64_MAX;
-        for (int i = 0; i < n; i++) {
-            const AVIndexEntry *e = avformat_index_get_entry(base, i);
-            if (e != NULL && e->timestamp != AV_NOPTS_VALUE && e->timestamp < earliest) {
-                earliest = e->timestamp;
-            }
-        }
-        if (earliest != INT64_MAX) {
-            return ts < near_us(earliest, base->time_base);
+        const AVIndexEntry *first = avformat_index_get_entry(base, 0);
+        if (first != NULL && first->timestamp != AV_NOPTS_VALUE) {
+            return ts < near_us(first->timestamp, base->time_base);
         }
         return base->start_time != AV_NOPTS_VALUE && ts < near_us(base->start_time, base->time_base);
     }

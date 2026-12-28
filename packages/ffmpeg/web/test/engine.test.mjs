@@ -3801,6 +3801,34 @@ const music = async () => {
   ]);
 };
 
+test('a zoom on the only picture of an MP4 shorter than half a frame is kept', async () => {
+  const name = 'short-zoom.mp4';
+  await ffmpeg('-f', 'lavfi', '-i', 'color=black:s=160x96:r=30:d=1', '-vf', 'drawbox=x=80:w=80:h=96:color=white:t=fill',
+    '-c:v', 'mpeg4', join(dir, 'halves.mp4'));
+  await exported('halves.mp4', name, {}, { copy: 'never' });
+  const parts = [{ startUs: 166_667, endUs: 174_000 }];
+  for (const by of ['browser', 'ffmpeg']) for (const untilUs of [7333, S]) {
+    const edit = { parts, zooms: [{ fromUs: 0, untilUs, easeUs: 0, x: 0.5, y: 0.25, width: 0.5 }] };
+    const r = await exported(name, 'near-' + by + untilUs + '.mp4', edit, { copy: 'never' }, by);
+    const { stdout } = await ffmpeg('-i', r.path, '-vf', 'scale=1:1,format=gray', '-fps_mode', 'passthrough', '-f', 'rawvideo', '-');
+    assert.ok(stdout.length === 1 && stdout[0] > 220, by + ' file: ' + [...stdout]);
+    const light = await page.run(async (name, by, edit) => {
+      const media = await load(name, by);
+      const c = new OffscreenCanvas(16, 10).getContext('2d');
+      const read = (picture) => {
+        c.drawImage(picture, 0, 0, 16, 10);
+        picture.close();
+        return c.getImageData(3, 5, 1, 1).data[0];
+      };
+      const seen = [read(await media.frame(0, { edit }))];
+      await media.play(edit, { onPicture: (picture) => seen.push(read(picture)) }).done;
+      await media.close();
+      return seen;
+    }, name, by, edit);
+    assert.ok(light.length === 2 && light.every((n) => n > 220), by + ' still and playback: ' + light);
+  }
+});
+
 test('an MP4 shorter than half a frame keeps a picture and the overlay on it', async () => {
   const name = 'short-cut.mp4';
   await ffmpeg('-f', 'lavfi', '-i', 'color=black:s=160x96:r=30:d=1', '-f', 'lavfi', '-i', 'sine=r=48000:d=1',

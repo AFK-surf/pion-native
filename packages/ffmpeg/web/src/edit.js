@@ -470,8 +470,12 @@ function posesIn(item, size, first, end) {
 }
 
 /** Each zoom of `edit` in frames of a result with the rate of `size`, `{ first, end }`: those that a part with its times would have. */
-const zoomFrames = ({ zooms }, size) => zooms.map((zoom, i) => (
-  { first: framesUntil(size, zoom.fromUs), end: framesUntil(size, meet(zoom, zooms[i + 1]) ? zooms[i + 1].fromUs : zoom.untilUs) }));
+function zoomFrames(edit, size) {
+  const { zooms } = edit;
+  // When the entire edit rounds to zero frames, its one picture shows the zoom at time zero.
+  const at = framesUntil(size, lengthUs(edit)) === 0 ? (us) => Number(us > 0) : (us) => framesUntil(size, us);
+  return zooms.map((zoom, i) => ({ first: at(zoom.fromUs), end: at(meet(zoom, zooms[i + 1]) ? zooms[i + 1].fromUs : zoom.untilUs) }));
+}
 
 /**
  * `viewsOf(edit, size)(number)`: what is seen of frame `number` of the edited video, a piece as `viewAt` gives it, or null for all of

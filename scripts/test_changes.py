@@ -112,6 +112,37 @@ class Changes(unittest.TestCase):
         self.expect(["a"])
         self.assertEqual(self.all()["packages/a/README.zh.md"].count("| 0.2.0 |"), 3)
 
+    def test_a_release_says_since_when(self):
+        marked = {
+            "packages/a/README.md": "`f` (after 0.1.0; before,\nnone) takes a `c` after 0.1.0, after\n0.1.0, and 0.1.0 after all.\n",
+            "packages/a/README.zh.md": "`f`（0.1.0 之后；以前没有）要 0.1.0 之后的 `c`。\n\n要 0.1.0 之后的版本。\n",
+        }
+        self.write(marked)
+        before = self.all()
+        self.expect(["--check"])
+        self.expect(["a"])
+        self.assertEqual(self.all(), before)
+
+        self.write({"packages/a/pion.toml": toml("0.2.0")})
+        wrong = "::This marks something .* before 0.2.0. .*`python3 scripts/changes.py a`"
+        self.expect(["--check"], *[f"file=packages/a/README{line}{wrong}" for line in
+                                   (".md,line=1", ".md,line=2", ".md,line=3", ".zh.md,line=1", ".zh.md,line=3")])
+        self.expect(["a"])
+        self.expect(["--check"])
+        after = self.all()
+        self.assertEqual(after["packages/a/README.md"],
+                         "`f` (since 0.2.0; before,\nnone) takes a `c` after 0.1.0, since\n0.2.0, and 0.1.0 after all.\n")
+        self.assertEqual(after["packages/a/README.zh.md"], "`f`（0.2.0 起；以前没有）要 0.1.0 之后的 `c`。\n\n要 0.2.0 及以后的版本。\n")
+
+        # Once it is out, what is new again is marked by it, and one that was made before that fails.
+        self.git("add", "-A")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "second")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.write({"packages/a/README.zh.md": "`g`（0.2.0 之后）\n"})
+        self.expect(["--check"])
+        self.write({"packages/a/README.zh.md": "`g`（0.1.0 之后）\n"})
+        self.expect(["--check"], f"file=packages/a/README.zh.md,line=1{wrong}")
+
     def test_a_release_changes_all_or_nothing(self):
         self.write({"packages/plain/pion.toml": toml("0.2.0")})
         before = self.all()

@@ -83,7 +83,7 @@ static void ring_drain_overflow(sched *s) {
 static void ring_ask(sched *s, int64_t wait) {
   if (RINGLESS(s)) { epoll_ask(s, wait); return; }
   ring *r = &s->r;
-  s->unasked = 0;
+  UNASK(s, 0);
   /* Arm bells and drain any deferred notifications until both bells are armed and no deferred notification remains. */
   while (s->bell_missed || s->aio_missed || !s->armed || (s->aio.inflight && !s->aio.armed)) {
     if (s->bell_missed) { s->bell_missed = 0; sched_heard(s); }

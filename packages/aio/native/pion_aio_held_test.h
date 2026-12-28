@@ -1454,6 +1454,172 @@ static void test_held_data(void) {
   IS(pion_aio_shutdown(io), 0);
 }
 
+/* The kernel is asked once in `TURN` turns, as long as there is something else to do. While they take long that would be late for whoever waits for it, so then it
+ * is asked at each (`sched_turn`), as `stall_watch` tells the thread. Beside two that wake each other and compute for 5 ms before each wake another one sleeps
+ * twelve times in a row for 1 ms, or gets twelve bytes that are there already, with a call for each. One more is always in line, or `Auto` would have nothing else to
+ * do now and then. Or one only stands in line, where the two went in front 32 times as long as they were quick, until all of a sudden they are not: then they go
+ * behind it (`line_first`). `by_name`: with one core and nobody who could take over (`fiber_alone`). */
+enum { SLEEPS, HEARS, STANDS_IN_LINE };
+static struct { _Atomic int us, turns, over; int64_t c; } g_long;
+static void long_beside(fjob *j) {
+  int64_t v;
+  for (int i = 0, over = 0; !over; i++) {
+    if (i || j->nth) IS(__wrap_pion_chan_recv(j->in, &v), 1);
+    over = atomic_load(&g_long.over);
+    if (!over) computes_for(atomic_load(&g_long.us));
+    atomic_fetch_add(&g_long.turns, 1);
+    IS(__wrap_pion_chan_send(j->out, 1), 1);
+  }
+}
+static void always_beside(fjob *j) {
+  chan *none = CHAN(1);
+  (void)j;
+  while (!atomic_load(&g_long.over)) gives_way(none);
+  pion_rc_dec(none);
+}
+static void one_beside(fjob *j) {
+  chan *none = CHAN(1);
+  char b;
+  if (j->a == STANDS_IN_LINE) { /* they are quick at first, and nobody else has more than one turn for 32 of theirs */
+    for (int i = 0; i < 200; i++) gives_way(none);
+    atomic_store(&g_long.us, 5000);
+  }
+  int had = atomic_load(&g_long.turns);
+  for (int i = 0; i < (j->a == STANDS_IN_LINE ? 1 : 12); i++) {
+    if (j->a == SLEEPS) IS(pion_aio_sleep(j->io, 1), 0);
+    else if (j->a == HEARS) IS(pion_aio_recv(j->io, g_long.c, &b, 1, 20000), 1);
+    else gives_way(none);
+  }
+  j->got = atomic_load(&g_long.turns) - had;
+  atomic_store(&g_long.over, 1);
+  pion_rc_dec(none);
+}
+static void test_held_asked(int way, int by_name) {
+  int64_t io = by_name ? (pion_aio_open)(PION_AIO_FIBERS, 1000, 1) : held_open(1), l = pion_aio_listen(io, "127.0.0.1", 9, 0), turns = INT64_MAX;
+  int raw;
+  CHECK(io > 0 && l > 0);
+  g_long.c = pair(io, l, &raw);
+  for (int round = 0; turns > (way == STANDS_IN_LINE ? 16 : 48); round++) { /* the system may hold up `stall_watch` */
+    SAY_WHY(round == 20, "it went on behind %lld turns of the two\n", (long long)turns);
+    chan *c[2] = {CHAN(2), CHAN(2)};
+    fjob j[4] = {[2] = {.f = one_beside, .io = io, .a = way}, {.f = always_beside, .io = io}};
+    atomic_store(&g_long.us, way == STANDS_IN_LINE ? 0 : 5000);
+    atomic_store(&g_long.turns, 0);
+    atomic_store(&g_long.over, 0);
+    if (way == HEARS) IS(put(raw, "abcdefghijkl", 12), 12);
+    for (int i = 0; i < 2; i++) j[i] = (fjob){.f = long_beside, .io = io, .in = c[i], .out = c[i ^ 1], .nth = i};
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < 3 + (way != STANDS_IN_LINE); i++) fgo(&j[i]);
+    pion_aio_group_exit();
+    turns = j[2].got;
+    if (getenv("SHOW")) fprintf(stderr, "way %d%s: it went on behind %lld turns of the two\n", way, by_name ? ", by name" : "", (long long)turns);
+    for (int i = 0; i < 2; i++) pion_rc_dec(c[i]);
+  }
+  pion_aio_close(io, g_long.c);
+  hang_up(raw);
+  pion_aio_close(io, l);
+  IS(pion_aio_shutdown(io), 0);
+}
+/* Few turns between two looks of `stall_watch` say nothing about how long each took where the thread had nothing to do meanwhile (`paused`). It is not told then that
+ * they take long, or one with little to do would ask the kernel at each. Here each look finds it busy, and in between it slept for a moment. */
+int32_t pion_aio_test_look_told(void);
+static void rests_between(fjob *j) {
+  int64_t v;
+  for (int i = 0, is; i < 6; i++) {
+    IS(pion_aio_sleep(j->io, 1), 0);
+    IS(__wrap_pion_chan_send(j->out, 1), 1); /* so that it has had some turns since the last look */
+    IS(__wrap_pion_chan_recv(j->in, &v), 1);
+    UNTIL((is = pion_aio_test_look_told()) != 0);
+    j->got += is == 2;
+  }
+  IS(__wrap_pion_chan_send(j->out, 0), 1);
+}
+static void answers_there(fjob *j) {
+  for (int64_t v;;) {
+    IS(__wrap_pion_chan_recv(j->in, &v), 1);
+    if (!v) return;
+    IS(__wrap_pion_chan_send(j->out, 1), 1);
+  }
+}
+static void test_held_rested(int by_name) {
+  int64_t io = by_name ? (pion_aio_open)(PION_AIO_FIBERS, 1000, 1) : held_open(1), told = 1;
+  CHECK(io > 0);
+  for (int round = 0; told; round++) { /* the system may hold it up for two looks, and then it is told rightly */
+    SAY_WHY(round == 40, "one that slept between two looks was told %lld of 6 times that its turns take long\n", (long long)told);
+    chan *c[2] = {CHAN(1), CHAN(1)};
+    fjob j[2];
+    for (int i = 0; i < 2; i++) j[i] = (fjob){.f = i ? answers_there : rests_between, .io = io, .in = c[i], .out = c[i ^ 1]};
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < 2; i++) fgo(&j[i]);
+    pion_aio_group_exit();
+    told = j[0].got;
+    if (getenv("SHOW")) fprintf(stderr, "rested%s: told %lld of 6 times\n", by_name ? ", by name" : "", (long long)told);
+    for (int i = 0; i < 2; i++) pion_rc_dec(c[i]);
+  }
+  IS(pion_aio_shutdown(io), 0);
+}
+/* `stall_watch` goes off once no thread has anything to do, so whoever goes on calls it. With one core by name (`tasks_go_on`) that is a thread that gets its first
+ * task, and one with tasks that has slept. Each round here begins when it has gone off. One task computes for 10 ms by turns: at once; behind a nap, and then the
+ * thread has made no switch since that, as it would without one (`paused`); or behind a byte that comes only once `stall_watch` has gone off again, while all sleep. Beside it
+ * another one, or with FROM_THE_START whoever opened the group, sleeps for 25 ms and gets a byte: behind a few of these turns, not behind 32. */
+enum { FROM_THE_START, BEHIND_A_NAP, ONCE_OFF };
+static struct { _Atomic int begun, turns, over; int64_t c[2]; int raw[2]; } g_off;
+static void computes_from_rest(fjob *j) {
+  char b;
+  atomic_fetch_add(&g_off.begun, 1);
+  if (j->a == BEHIND_A_NAP) IS(pion_aio_sleep(j->io, 2), 0);
+  if (j->a == ONCE_OFF) IS(pion_aio_recv(j->io, g_off.c[0], &b, 1, 20000), 1);
+  IS(put(g_off.raw[1], "!", 1), 1);
+  while (!atomic_load(&g_off.over)) {
+    computes_for(10000);
+    atomic_fetch_add(&g_off.turns, 1);
+    IS(pion_aio_check(j->io), 0);
+  }
+}
+static void waits_from_rest(fjob *j) {
+  char b;
+  atomic_fetch_add(&g_off.begun, 1);
+  if (j->a != ONCE_OFF) IS(pion_aio_sleep(j->io, 25), 0);
+  IS(pion_aio_recv(j->io, g_off.c[1], &b, 1, 20000), 1);
+  atomic_store(&g_off.over, 1);
+}
+static void *sends_once_off(void *v) {
+  UNTIL(atomic_load(&g_off.begun) == 2);
+  UNTIL(!pion_aio_test_brisk());
+  IS(put(g_off.raw[0], "!", 1), 1);
+  return v;
+}
+static void test_held_from_rest(int from, int by_name) {
+  int64_t io = by_name ? (pion_aio_open)(PION_AIO_FIBERS, 1000, 1) : held_open(1), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  CHECK(io > 0 && l > 0);
+  for (int i = 0; i < 2; i++) g_off.c[i] = pair(io, l, &g_off.raw[i]);
+  for (int round = 0, turns = INT32_MAX; turns > 16; round++) { /* the system may hold up `stall_watch` */
+    SAY_WHY(round == 10, "it went on behind %d turns of the other one\n", turns);
+    fjob j[2] = {{.f = waits_from_rest, .io = io, .a = from}, {.f = computes_from_rest, .io = io, .a = from}};
+    pthread_t t;
+    atomic_store(&g_off.begun, 0);
+    atomic_store(&g_off.turns, 0);
+    atomic_store(&g_off.over, 0);
+    UNTIL(!pion_aio_test_brisk());
+    if (from == ONCE_OFF) CHECK(!pthread_create(&t, NULL, sends_once_off, NULL));
+    IS(pion_aio_group_enter(io), 0);
+    if (from != FROM_THE_START) fgo(&j[0]);
+    else { /* one without tasks does not call it */
+      IS(pion_aio_sleep(io, 1), 0);
+      IS(pion_aio_test_brisk(), 0);
+    }
+    fgo(&j[1]);
+    if (from == FROM_THE_START) waits_from_rest(&j[0]);
+    pion_aio_group_exit();
+    if (from == ONCE_OFF) CHECK(!pthread_join(t, NULL));
+    turns = atomic_load(&g_off.turns);
+    if (getenv("SHOW")) fprintf(stderr, "from rest %d%s: it went on behind %d turns of the other one\n", from, by_name ? ", by name" : "", turns);
+  }
+  for (int i = 0; i < 2; i++) { pion_aio_close(io, g_off.c[i]); hang_up(g_off.raw[i]); }
+  pion_aio_close(io, l);
+  IS(pion_aio_shutdown(io), 0);
+}
+
 #ifdef __linux__
 /* ---- Linux io_uring takeover tests ---- */
 int64_t pion_aio_test_direct_aio(void);
@@ -2001,6 +2167,10 @@ static void test_held_ring(void) {
   RUN(test_held_ring_no_fd());
   RUN(test_held_ring_direct_io());
   RUN(test_held_auto_epoll());
+  RUN(test_held_asked(SLEEPS, 1));
+  RUN(test_held_asked(HEARS, 1));
+  RUN(test_held_asked(STANDS_IN_LINE, 1));
+  for (int from = FROM_THE_START; from <= ONCE_OFF; from++) RUN(test_held_from_rest(from, 1));
   RUN(test_held_ring_iowq()); /* last: spawns an in-process iou-wrk under sanitizers */
 }
 #endif
@@ -2225,6 +2395,14 @@ static void test_held(void) {
   RUN(test_held_turns_seen(ALL_AT_ONCE));
   RUN(test_held_turns_seen(TAKEN_OVER));
   RUN(test_held_turns_seen(AT_OPENER));
+  RUN(test_held_asked(SLEEPS, 0));
+  RUN(test_held_asked(SLEEPS, 1));
+  RUN(test_held_asked(HEARS, 1));
+  RUN(test_held_asked(STANDS_IN_LINE, 1));
+  RUN(test_held_rested(0));
+  RUN(test_held_rested(1));
+  RUN(test_held_from_rest(BEHIND_A_NAP, 0));
+  for (int from = FROM_THE_START; from <= ONCE_OFF; from++) RUN(test_held_from_rest(from, 1));
 #if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
   RUN(test_held_stack());
 #endif

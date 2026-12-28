@@ -166,7 +166,7 @@ static void ring_ask(sched *s, int64_t wait) {
   ring *r = &s->r;
   OVERLAPPED_ENTRY got[TURN];
   ULONG n = 0;
-  s->unasked = 0;
+  UNASK(s, 0);
   if (has_enough(s)) return;
   wait = timer_wait(s, wait);
   int64_t ms = wait >= LOOK_UP * INT64_C(1000000) || (wait && wait <= FINE && fine_set(r, wait)) ? LOOK_UP : (wait + 999999) / 1000000;

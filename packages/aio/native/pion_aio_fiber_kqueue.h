@@ -64,7 +64,7 @@ static void ring_ask(sched *s, int64_t wait) {
   event ev[TURN];
   int n = 0, e = 0;
   int64_t now = 0;
-  s->unasked = 0;
+  UNASK(s, 0);
   if (has_enough(s) && r->nchanges + 2 <= MOST_CHANGES) return;
   wait = timer_wait(s, wait);
   int rests = r->nchanges + 2 <= MOST_CHANGES && ask_rests(s, wait, r->waits, r->asked, &now);

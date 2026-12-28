@@ -308,7 +308,7 @@ static void *hired_main(void *p) {
   pthread_cond_signal(&v->begun);
   mu_unlock(&io->lock);
   if (e) return NULL;
-  if (!atomic_load(&g_brisk)) watch_briskly();
+  watch_anew();
 #ifdef HELD
   if (helm_park()) helm_over(); /* until `seats_dismiss`; or its tasks are at another thread, and that one does this */
 #else
@@ -638,7 +638,7 @@ static void posted_lay(sched *s, fiber *f) {
  * leaves it there in one go, with `mu`. */
 static void sched_rests(sched *s, int yes) {
   if (yes) { atomic_store_explicit(&s->rests, 1, memory_order_release); return; }
-  atomic_store_explicit(&s->rested, (uint32_t)s->switches, memory_order_relaxed);
+  rest_over(s);
   if (!s->talks) atomic_store(&s->rests, 0);
   else {
     pthread_mutex_lock(&s->mu);
@@ -646,7 +646,7 @@ static void sched_rests(sched *s, int yes) {
     pthread_mutex_unlock(&s->mu);
     if (atomic_load(&s->posted)) sched_posted(s, NULL); /* what came last */
   }
-  if (!atomic_load(&g_brisk)) watch_briskly();
+  watch_anew();
 }
 
 /* ---- Where a task begins ---- */

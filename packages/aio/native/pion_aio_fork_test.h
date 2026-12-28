@@ -2,7 +2,7 @@
  * macOS; what only a kept ring or an epoll set has is in `pion_aio_rings_test.h`. With ThreadSanitizer such a child may begin no
  * thread, as each group with tasks does and each batch that leaves its ring behind (`stall_watch`), nor change from one task to
  * another, since from there on it looks only at some of them: so there the child does what needs neither. */
-int32_t pion_aio_test_hold(int32_t kind, _Atomic int32_t *has);
+int32_t pion_aio_test_hold(int32_t kind, _Atomic int32_t *has), pion_aio_test_look_told(void);
 void pion_aio_test_lock_unlisted(void), pion_aio_test_lock_backwards(void);
 void pion_aio_test_as_child(int32_t yes);
 /* The child ends well, or this test does not. One that stands still ends by its alarm, and one whose only thread ended somewhere else with 0. */
@@ -268,7 +268,7 @@ static void test_fork_tasks(void) {
   waits_end();
 }
 /* Another thread has just woken a task here, and is not done with that yet: the child leaves its group all the same. */
-static struct { chan *c; _Atomic int32_t rang, forked; } g_rung;
+static struct { chan *c; int64_t io; _Atomic int32_t rang, forked; } g_rung;
 static void stays_at_it(int32_t at) {
   if (at != 15) return;
   g_rung.rang = 1;
@@ -301,6 +301,44 @@ static void test_fork_told(void) {
   pion_aio_group_exit();
   CHECK(!pthread_join(t, NULL));
   pion_aio_test_gap(NULL);
+  pion_rc_dec(g_rung.c);
+  IS(pion_aio_shutdown(j.io), 0);
+}
+/* A thread that was told that its turns take long asks the kernel at each look (`stall_watch`), and the first time that it asks ends the child (`test_fork_tasks`).
+ * So what it was told before the `fork` does not count there, nor does the child's own `stall_watch` tell it so, however long it is at one thing. */
+static void *begins_group(void *p) {
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 10);
+  IS(pion_aio_group_enter(io), 0);
+  pion_aio_group_exit();
+  IS(pion_aio_shutdown(io), 0);
+  return p;
+}
+static void says_seven_here(void) {
+  for (int i = 0; i < 8; i++) IS(pion_aio_check(g_rung.io), 0);
+  IS(__wrap_pion_chan_send(g_rung.c, 7), 1);
+  pion_aio_group_exit();
+}
+static void says_seven_late(void) {
+  int64_t seen[SOON] = {0};
+  pthread_t t;
+  for (int i = 0; i < 8; i++) IS(pion_aio_check(g_rung.io), 0);
+  CHECK(!pthread_create(&t, NULL, begins_group, NULL) && !pthread_join(t, NULL)); /* from here on somebody watches */
+  pion_aio_test_soon(NULL);
+  UNTIL((pion_aio_test_soon(seen), seen[NAPS]) > 4);
+  IS(pion_aio_test_look_told(), 1); /* it was looked at, and that is all */
+  says_seven_here();
+}
+static void test_fork_long(void) {
+  fjob j = {.f = gets_seven, .io = g_rung.io = pion_aio_open(PION_AIO_FIBERS, 10)};
+  CHECK(j.io > 0);
+  g_rung.c = CHAN(1);
+  IS(pion_aio_group_enter(j.io), 0);
+  fgo(&j);
+  while (pion_aio_test_ready() > 0) IS(pion_aio_check(j.io), 0); /* until it waits */
+  UNTIL(pion_aio_test_look_told() == 2);
+  fork_does(NULL, says_seven_late);
+  says_seven_here();
+  IS(j.got, 7);
   pion_rc_dec(g_rung.c);
   IS(pion_aio_shutdown(j.io), 0);
 }
@@ -872,6 +910,7 @@ static void test_forks(void) {
   RUN(test_fork_tasks());
   RUN(test_told_nobody());
   RUN(test_fork_told());
+  RUN(test_fork_long());
 #endif
 #if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
   RUN(test_fork_any_time());

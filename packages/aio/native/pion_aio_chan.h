@@ -753,8 +753,10 @@ static inline __attribute__((always_inline)) int may_look_on(const int tasks) {
 static _Atomic int32_t g_looked;
 int32_t pion_aio_test_looked(void);
 int32_t pion_aio_test_looked(void) { return atomic_load(&g_looked); }
-void pion_aio_test_beside(int32_t cores); /* 0: it is asked again */
-void pion_aio_test_beside(int32_t cores) { atomic_store(&g_beside, cores); }
+/* 0: as many as there are. Whoever asks for that has files open meanwhile, so it is asked here: the next thread that looks on may do so just when a test
+ * counts what is open. */
+void pion_aio_test_beside(int32_t cores);
+void pion_aio_test_beside(int32_t cores) { atomic_store(&g_beside, cores ? cores : usable_cores()); }
 #endif
 static void look_on(channel *c, waiter *w) {
 #ifdef PION_AIO_TESTING

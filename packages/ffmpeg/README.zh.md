@@ -611,7 +611,7 @@ fn each_picture(from : String, to : String) -> Result[Unit, ffmpeg::FfmpegError]
   - MP4 同一时间只显示一条：几条重叠时，会合成一条，包含所有文字。文件开始之前就出现的字幕，从文件开头算起；那时已经结束的不会给出。文件里只有字幕时，至少要有一条能显示出文字，否则不会产生文件（`COPY_EMPTY`）。
   - ASS 的时间精确到 10 毫秒，SubRip 和 WebVTT 精确到 1 毫秒。文字必须是 UTF-8（或者带字节顺序标记的 UTF-16），否则是 `InvalidData`。藏在画面数据里的隐藏字幕（closed captions）用 [`read_captions`](#隐藏字幕read_captions) 读。
 - **ASS 脚本的颜色**：从 FFmpeg 8 开始，如果脚本的 `[Script Info]` 里没有 `YCbCr Matrix: None`，`subtitles` 和 `ass` 会按「有限范围」给文字上色，在 RGBA 画面上也一样：白色变成 235，黑色变成 16。解决办法是在滤镜前面加 `format=yuv444p,`，或者把那一行写进脚本。SRT 文件不受影响。
-- **硬件编码**：`h264_videotoolbox`、`h264_mf` 之类和普通编码器一样接收画面。在 Windows 上，不写名字时会先试着打开一次 `h264_mf`，打不开就换成 `libopenh264`。在 Mac 上，芯片编不了的 H.264 会自动改用苹果的软件编码器，写了 `h264_videotoolbox` 也一样：宽或高超过 4096 时；机器没有编码芯片时（例如虚拟机）；芯片没有空位时，它同时只编大约 30 部片子，所有程序加在一起算。它慢一些，不认画质，只认码率。不想用它，就写 `options: [("allow_sw", "0")]`，这样的画面就会报错。HEVC 要写 `options: [("allow_sw", "1")]` 才会改用它，不写就是这个报错。只接收显存里画面的编码器（`h264_vaapi`），会由这个包把画面复制到系统默认的设备上；没有这样的设备时，`Writer::create` 失败。`h264_nvenc` 和 `hevc_nvenc` 用的是 [NVIDIA 显卡](#nvidia-显卡)。VAAPI 编码还没有在真实设备上试过。
+- **硬件编码**：`h264_videotoolbox`、`h264_mf` 之类和普通编码器一样接收画面。在 Windows 上，不写名字时会先试着打开一次 `h264_mf`，打不开就换成 `libopenh264`。在 Mac 上，芯片编不了的 H.264 会自动改用苹果的软件编码器，写了 `h264_videotoolbox` 也一样：宽或高超过 4096 时；机器没有编码芯片时（例如虚拟机）；芯片没有空位时，它同时只编大约 30 部片子，所有程序加在一起算。它慢一些，不认画质，只认码率。不想用它，就写 `options: [("allow_sw", "0")]`，这样的画面就会报错。HEVC 要写 `options: [("allow_sw", "1")]` 才会改用它，不写就是这个报错。只接收显存里画面的编码器（`h264_vaapi`），会由这个包把画面复制到系统默认的设备上；没有这样的设备时，`Writer::create` 失败。[NVIDIA 显卡](#nvidia-显卡)可用 `h264_nvenc` 和 `hevc_nvenc`，较新的卡还可用 `av1_nvenc`。VAAPI 编码还没有在真实设备上试过。
 - **硬件解码**：在 `ReadOptions` 里写 `hardware: ffmpeg::Hardware::Auto`，如果有 VideoToolbox、VAAPI、Direct3D 11 或 CUDA 设备，而且 FFmpeg 能用它解这条流，就交给它，否则用 FFmpeg 自己的解码器；`Reader::uses_hardware` 说明是不是芯片或显卡在解：用 FFmpeg 自己的解码器时是 `false`；Mac 上没有芯片能解 HEVC 时（例如在虚拟机里），VideoToolbox 会改用苹果的软件来解，这时也是 `false`。
   - 少数 H.264 和 HEVC 影片的流里写明要裁掉画面的左边或上边。在苹果系统上，这种影片用 FFmpeg 自己的解码器，因为 VideoToolbox 给出的画面裁错了位置。
   - 在 Mac 上，开放 GOP 的 H.264 每次跳转都要重开 VideoToolbox 解码器，以免旧参考画面弄坏新画面。跳到任意位置、解出那张画面要多久，在一台 M4 的 Mac mini 上量过，片子是 3840 x 2160、每秒 60 张、40 Mbit/s、每秒一个关键帧（各跳 12 次，取中间值）：这种 H.264 用显卡 266 毫秒，软件解码 124 毫秒；10 位的 HEVC 反过来，显卡 76 毫秒，软件解码 205 毫秒。所以在 H.264 里拖动找画面时不要开 `hardware`。
@@ -703,7 +703,7 @@ ffmpeg::transcode("in.mp4", "out.mp4", video=Some(video), hardware=ffmpeg::Hardw
 - **同时编好几部**：很多显卡同时只能编几部，所有程序加在一起算。再多一部就会报错，并说明是这个原因。
 - **在容器里**，显卡的驱动要带上管视频的部分，Docker 里写 `NVIDIA_DRIVER_CAPABILITIES=compute,video,utility`。没带的话，这几个编码器就算没有。
 - **许可**：里面有四个源码文件是 NVIDIA 的：头文件 `dynlink_cuviddec.h`、`dynlink_nvcuvid.h`、`nvEncodeAPI.h`，还有 FFmpeg 里的 `vf_scale_cuda.c`。四个都按 MIT 许可带着：谁都可以用、可以改、可以转发，闭源的程序也行，只要带上许可的原文。`pionc build` 会把原文放在你的程序旁边，就是 `licenses/ffmpeg/nvidia.txt`。显卡驱动不在里面。
-- 在 Linux 上用 Tesla T4 和 L4 都测过 H.264 和 HEVC。两张卡里只有 L4 能编 AV1，`full` 和 `slim` 都在它上面编过，也测过 10 位的 PQ 和 HLG。装了 NVIDIA 显卡的 Windows 还没有试过。
+- 在 Linux x86-64 上用 Tesla T4 和 L4 都测过 H.264 和 HEVC。T4 不能编 AV1。在 L4 上，`full` 和 `slim` 都能编 AV1，包括 10 位的 PQ 和 HLG。Windows 和 Linux arm64 上还没用 NVIDIA 显卡测过。
 
 ### 不重新编码的复制（`Remuxer`、`remux`）
 
@@ -1378,7 +1378,7 @@ cp ffmpeg-linux-x86_64-full.tar.xz /srv/mirror/github.com/AFK-surf/pion-native/r
 export PION_PREBUILT_MIRROR=file:///srv/mirror/
 ```
 
-要用 2026 年 12 月 26 日或更晚的 `pionc`。更早的每次都从头下载，也不认识这个变量。
+断点续传和 `PION_PREBUILT_MIRROR` 都需要 Pion 0.2.0 或更高版本。
 
 ### 用系统里的 FFmpeg
 

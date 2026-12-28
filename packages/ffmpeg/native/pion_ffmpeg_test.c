@@ -10960,8 +10960,9 @@ static int empty_edit_fixed(void) {
 // 4) Hardware fallback (`leave_device`) mid-drain still finishes Piece 1 and decodes all of Piece 2.
 // 5) Forward open-GOP edits with a mid-stream empty edit keep both `dts` and `pos` strictly increasing on fixed FFmpeg
 //    releases (`empty_edit_fixed()`); the piece-closing discarded keyframe (`KD`) triggers exactly one drain+flush,
-//    while single-piece trimmed files trigger zero flushes. On builds with `libx265`, real open-GOP HEVC backward and
-//    forward+empty edits decode every CRA/RASL frame pixel-exact (whole-frame CRC).
+//    while single-piece trimmed files trigger zero flushes. On builds with `libx265`, real open-GOP HEVC backward
+//    edits check frame count and monotonic timestamps, and forward+empty edits verify every CRA/RASL frame and seek
+//    pixel-exact by whole-frame CRC.
 static void test_edit_list_flush(void) {
     char v[512], out[512];
     static const int64_t v_cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1};
@@ -11496,6 +11497,569 @@ static void test_edit_list_flush(void) {
 #endif
 }
 
+typedef struct {
+    uint8_t *data;
+    size_t len;
+    size_t cap;
+} mp4_buf_t;
+
+static void mp4_buf_append(mp4_buf_t *b, const void *src, size_t n) {
+    if (b->len + n > b->cap) {
+        size_t cap = b->cap == 0 ? 4096 : b->cap;
+        while (cap < b->len + n) {
+            cap *= 2;
+        }
+        uint8_t *p = realloc(b->data, cap);
+        CHECK(p != NULL);
+        b->data = p;
+        b->cap = cap;
+    }
+    if (n > 0) {
+        memcpy(b->data + b->len, src, n);
+        b->len += n;
+    }
+}
+
+static int mp4_find_child(const uint8_t *raw, size_t start, size_t end, const char type[4], size_t *box_pos,
+                          size_t *body_pos, size_t *box_end) {
+    size_t p = start;
+    while (p + 8 <= end) {
+        int64_t sz = read_be32(raw + p);
+        CHECK(sz >= 8 && p + (size_t)sz <= end);
+        if (memcmp(raw + p + 4, type, 4) == 0) {
+            if (box_pos != NULL) {
+                *box_pos = p;
+            }
+            if (body_pos != NULL) {
+                *body_pos = p + 8;
+            }
+            if (box_end != NULL) {
+                *box_end = p + (size_t)sz;
+            }
+            return 1;
+        }
+        p += (size_t)sz;
+    }
+    return 0;
+}
+
+static void mp4_rebuild_container(const uint8_t *raw, size_t start, size_t end, const uint8_t *stco_body, size_t stco_len,
+                                  const uint8_t *stsc_body, size_t stsc_len, mp4_buf_t *out) {
+    size_t p = start;
+    while (p + 8 <= end) {
+        int64_t sz = read_be32(raw + p);
+        CHECK(sz >= 8 && p + (size_t)sz <= end);
+        const uint8_t *tag = raw + p + 4;
+        if (memcmp(tag, "stco", 4) == 0) {
+            uint8_t hdr[8];
+            write_be32(hdr, (int64_t)(8 + stco_len));
+            memcpy(hdr + 4, "stco", 4);
+            mp4_buf_append(out, hdr, 8);
+            mp4_buf_append(out, stco_body, stco_len);
+        } else if (memcmp(tag, "stsc", 4) == 0) {
+            uint8_t hdr[8];
+            write_be32(hdr, (int64_t)(8 + stsc_len));
+            memcpy(hdr + 4, "stsc", 4);
+            mp4_buf_append(out, hdr, 8);
+            mp4_buf_append(out, stsc_body, stsc_len);
+        } else if (memcmp(tag, "trak", 4) == 0 || memcmp(tag, "mdia", 4) == 0 || memcmp(tag, "minf", 4) == 0 ||
+                   memcmp(tag, "stbl", 4) == 0) {
+            size_t base = out->len;
+            uint8_t hdr[8] = {0};
+            memcpy(hdr + 4, tag, 4);
+            mp4_buf_append(out, hdr, 8);
+            mp4_rebuild_container(raw, p + 8, p + (size_t)sz, stco_body, stco_len, stsc_body, stsc_len, out);
+            write_be32(out->data + base, (int64_t)(out->len - base));
+        } else {
+            mp4_buf_append(out, raw + p, (size_t)sz);
+        }
+        p += (size_t)sz;
+    }
+}
+
+// Rewrites a single-video-track MP4 (with `moov` after `mdat`) so GOP `move_gop` lies at the end of `mdat`,
+// leaving `elst` untouched while causing chunk offsets (`stco`) to step backward in file position at the next GOP.
+static void reorder_mp4_gops(const char *path, int move_gop) {
+    int64_t rlen = 0;
+    uint8_t *raw = slurp(path, &rlen);
+    size_t len = (size_t)rlen;
+    size_t ma = 0, mh = 0, me = 0;
+    CHECK(mp4_find_child(raw, 0, len, "moov", &ma, &mh, &me));
+    size_t th = 0, te = 0, mdh = 0, mde = 0, mih = 0, mie = 0, sth = 0, ste = 0;
+    CHECK(mp4_find_child(raw, mh, me, "trak", NULL, &th, &te));
+    CHECK(mp4_find_child(raw, th, te, "mdia", NULL, &mdh, &mde));
+    CHECK(mp4_find_child(raw, mdh, mde, "minf", NULL, &mih, &mie));
+    CHECK(mp4_find_child(raw, mih, mie, "stbl", NULL, &sth, &ste));
+
+    size_t szh = 0, sze = 0, ssh = 0, sse = 0, coh = 0, coe = 0, sch = 0, sce = 0;
+    CHECK(mp4_find_child(raw, sth, ste, "stsz", NULL, &szh, &sze));
+    CHECK(mp4_find_child(raw, sth, ste, "stss", NULL, &ssh, &sse));
+    CHECK(mp4_find_child(raw, sth, ste, "stco", NULL, &coh, &coe));
+    CHECK(mp4_find_child(raw, sth, ste, "stsc", NULL, &sch, &sce));
+
+    int64_t same = read_be32(raw + szh + 4);
+    int n = (int)read_be32(raw + szh + 8);
+    CHECK(n > 0 && n < 4096);
+    int64_t *sizes = calloc((size_t)n, sizeof(*sizes));
+    int64_t *at_off = calloc((size_t)n, sizeof(*at_off));
+    CHECK(sizes != NULL && at_off != NULL);
+    for (int i = 0; i < n; i++) {
+        sizes[i] = same != 0 ? same : read_be32(raw + szh + 12 + (size_t)i * 4);
+    }
+
+    int ng = (int)read_be32(raw + ssh + 4);
+    CHECK(ng >= 3 && move_gop > 0 && move_gop < ng - 1);
+    int *keys = calloc((size_t)ng + 1, sizeof(*keys));
+    CHECK(keys != NULL);
+    for (int i = 0; i < ng; i++) {
+        keys[i] = (int)read_be32(raw + ssh + 8 + (size_t)i * 4) - 1;
+    }
+    keys[ng] = n;
+    CHECK(keys[0] == 0);
+
+    int nc = (int)read_be32(raw + coh + 4);
+    int nr = (int)read_be32(raw + sch + 4);
+    CHECK(nc > 0 && nr > 0);
+    int s = 0;
+    for (int c = 1; c <= nc; c++) {
+        int64_t off = read_be32(raw + coh + 8 + (size_t)(c - 1) * 4);
+        int per = 0;
+        for (int r = 0; r < nr; r++) {
+            int fc = (int)read_be32(raw + sch + 8 + (size_t)r * 12);
+            if (fc <= c) {
+                per = (int)read_be32(raw + sch + 8 + (size_t)r * 12 + 4);
+            }
+        }
+        for (int j = 0; j < per && s < n; j++) {
+            at_off[s] = off;
+            off += sizes[s];
+            s++;
+        }
+    }
+    EQ(s, n);
+
+    mp4_buf_t mdat = {0};
+    uint8_t mdat_hdr[8] = {0};
+    memcpy(mdat_hdr + 4, "mdat", 4);
+    mp4_buf_append(&mdat, mdat_hdr, 8);
+    int64_t *where = calloc((size_t)ng, sizeof(*where));
+    CHECK(where != NULL);
+    for (int step = 0; step < ng; step++) {
+        int g = step < ng - 1 ? (step < move_gop ? step : step + 1) : move_gop;
+        where[g] = (int64_t)ma + (int64_t)mdat.len;
+        for (int k = keys[g]; k < keys[g + 1]; k++) {
+            CHECK(at_off[k] >= 0 && at_off[k] + sizes[k] <= rlen);
+            mp4_buf_append(&mdat, raw + at_off[k], (size_t)sizes[k]);
+        }
+    }
+    write_be32(mdat.data, (int64_t)mdat.len);
+
+    size_t stco_len = 8 + (size_t)ng * 4;
+    size_t stsc_len = 8 + (size_t)ng * 12;
+    uint8_t *stco_body = calloc(1, stco_len);
+    uint8_t *stsc_body = calloc(1, stsc_len);
+    CHECK(stco_body != NULL && stsc_body != NULL);
+    write_be32(stco_body + 4, ng);
+    write_be32(stsc_body + 4, ng);
+    for (int g = 0; g < ng; g++) {
+        write_be32(stco_body + 8 + (size_t)g * 4, where[g]);
+        write_be32(stsc_body + 8 + (size_t)g * 12, g + 1);
+        write_be32(stsc_body + 8 + (size_t)g * 12 + 4, keys[g + 1] - keys[g]);
+        write_be32(stsc_body + 8 + (size_t)g * 12 + 8, 1);
+    }
+
+    mp4_buf_t moov = {0};
+    uint8_t moov_hdr[8] = {0};
+    memcpy(moov_hdr + 4, "moov", 4);
+    mp4_buf_append(&moov, moov_hdr, 8);
+    mp4_rebuild_container(raw, mh, me, stco_body, stco_len, stsc_body, stsc_len, &moov);
+    write_be32(moov.data, (int64_t)moov.len);
+
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL && fwrite(raw, 1, ma, f) == ma && fwrite(mdat.data, 1, mdat.len, f) == mdat.len &&
+          fwrite(moov.data, 1, moov.len, f) == moov.len && fclose(f) == 0);
+    free(moov.data);
+    free(stsc_body);
+    free(stco_body);
+    free(where);
+    free(mdat.data);
+    free(keys);
+    free(at_off);
+    free(sizes);
+    free(raw);
+}
+
+// Inserts `n_free` 8-byte `free` boxes inside `moov/trak` right before `edts` (`in_edts == 0`) or inside
+// `moov/trak/edts` right before `elst` (`in_edts == 1`), updating enclosing container sizes. Expects `moov` at EOF so
+// `mdat` chunk offsets (`stco`) stay valid unchanged.
+static void pad_mp4_free_boxes(const char *src, const char *dst, int in_edts, int n_free) {
+    int64_t rlen = 0;
+    uint8_t *raw = slurp(src, &rlen);
+    size_t len = (size_t)rlen;
+    size_t ma = 0, mh = 0, me = 0, ta = 0, th = 0, te = 0, ka = 0, kh = 0, ke = 0;
+    size_t ea = 0, eh = 0, ee = 0, la = 0, lh = 0, le = 0;
+    CHECK(mp4_find_child(raw, 0, len, "moov", &ma, &mh, &me) && me == len);
+    CHECK(mp4_find_child(raw, mh, me, "trak", &ta, &th, &te));
+    CHECK(mp4_find_child(raw, th, te, "tkhd", &ka, &kh, &ke));
+    CHECK(mp4_find_child(raw, th, te, "edts", &ea, &eh, &ee) && ke <= ea);
+    CHECK(mp4_find_child(raw, eh, ee, "elst", &la, &lh, &le));
+
+    size_t insert_at = in_edts ? la : ea;
+    size_t pad = (size_t)n_free * 8;
+    uint8_t *out = malloc(len + pad);
+    CHECK(out != NULL);
+    memcpy(out, raw, insert_at);
+    for (int i = 0; i < n_free; i++) {
+        uint8_t *b = out + insert_at + (size_t)i * 8;
+        write_be32(b, 8);
+        memcpy(b + 4, "free", 4);
+    }
+    memcpy(out + insert_at + pad, raw + insert_at, len - insert_at);
+    write_be32(out + ma, (int64_t)(me - ma + pad));
+    write_be32(out + ta, (int64_t)(te - ta + pad));
+    if (in_edts) {
+        write_be32(out + ea, (int64_t)(ee - ea + pad));
+    }
+    FILE *f = fopen(dst, "wb");
+    CHECK(f != NULL && fwrite(out, 1, len + pad, f) == len + pad && fclose(f) == 0);
+    free(out);
+    free(raw);
+}
+
+// Regression tests for:
+// 1) Single-piece MP4s (no `elst`, 1-entry priming `elst`, or `(empty, media)` 2-entry `elst`) whose `mdat` chunks
+//    step backward in file position must not trigger edit-list decoder flushes or drop open-GOP frames (both file and
+//    in-memory readers, built-in `mpeg2video` and optional `libx265`).
+// 2) Single-threaded HEVC (`threads = 1`) must not return a stale pre-seek picture after `Reader::seek` or
+//    `Reader::seek_keyframe_after`.
+static void test_seek_flush_and_elst(void) {
+    char v[512], alone[512], out[512];
+    static const int64_t v_cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1};
+
+    // 1. Built-in `mpeg2video`: (a) 1-entry priming elst (bf=2), (b) no elst (bf=0), (c) (empty, media) elst (bf=2).
+    for (int kind = 0; kind < 3; kind++) {
+        at(v, "elst_order_src.ts");
+        if (kind == 1) {
+            make(v, NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=0\nqmax=4\nsc_threshold=1000000000\0mp2\0"), 3000000);
+        } else {
+            make(v, NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=2\nqmax=4\nsc_threshold=1000000000\0mp2\0"), 3000000);
+        }
+        int64_t actual = 0, rh = remuxer(at(alone, "elst_order_alone.ts"), PION_FFMPEG_COPY_VIDEO);
+        EQ(add(rh, v, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        EQ(run(rh), 0);
+        EQ(pion_ffmpeg_remux_close(rh), 0);
+        dress(alone, at(out, "elst_order.mp4"), "mp4", 0, kind == 2 ? 1000000 : 0);
+
+        uint64_t ref_sum[64];
+        int ref_n = 0;
+        {
+            int64_t h = pion_ffmpeg_reader_open(out, (int64_t)strlen(out), v_cfg);
+            CHECK(h > 0);
+            int64_t info[16], got = 0;
+            uint8_t *rgba = NULL;
+            while ((got = pion_ffmpeg_reader_next(h, &rgba, info)) > 0) {
+                if (info[0] == PION_FFMPEG_KIND_VIDEO) {
+                    CHECK(ref_n < 64);
+                    ref_sum[ref_n++] = sum_of(rgba, (int)got);
+                }
+                pion_ffmpeg_free(rgba);
+            }
+            EQ(got, 0);
+            EQ(ref_n, FRAMES);
+            EQ(pion_ffmpeg_reader_close(h), 0);
+        }
+
+        reorder_mp4_gops(out, 1);
+
+        // Confirm the reordered MP4 genuinely steps backward in file position at a video keyframe.
+        {
+            AVFormatContext *fc = NULL;
+            AVPacket *pk = av_packet_alloc();
+            CHECK(pk != NULL);
+            EQ(avformat_open_input(&fc, out, NULL, NULL), 0);
+            CHECK(avformat_find_stream_info(fc, NULL) >= 0);
+            int64_t prev_pos = -1;
+            int saw_key_pos_back = 0;
+            while (av_read_frame(fc, pk) >= 0) {
+                if (fc->streams[pk->stream_index]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+                    if ((pk->flags & AV_PKT_FLAG_KEY) != 0 && prev_pos >= 0 && pk->pos >= 0 && pk->pos < prev_pos) {
+                        saw_key_pos_back = 1;
+                    }
+                    if (pk->pos >= 0) {
+                        prev_pos = pk->pos;
+                    }
+                }
+                av_packet_unref(pk);
+            }
+            avformat_close_input(&fc);
+            av_packet_free(&pk);
+            EQ(saw_key_pos_back, 1);
+        }
+
+        int64_t flen = 0;
+        uint8_t *fbytes = slurp(out, &flen);
+        for (int via_mem = 0; via_mem < 2; via_mem++) {
+            int64_t h = via_mem ? pion_ffmpeg_reader_open_bytes(fbytes, flen, v_cfg)
+                                : pion_ffmpeg_reader_open(out, (int64_t)strlen(out), v_cfg);
+            CHECK(h > 0);
+            int64_t info[16], got = 0;
+            uint8_t *rgba = NULL;
+            int n = 0;
+            while ((got = pion_ffmpeg_reader_next(h, &rgba, info)) > 0) {
+                if (info[0] == PION_FFMPEG_KIND_VIDEO) {
+                    CHECK(n < ref_n);
+                    EQ(sum_of(rgba, (int)got), ref_sum[n]);
+                    n++;
+                }
+                pion_ffmpeg_free(rgba);
+            }
+            EQ(got, 0);
+            EQ(n, ref_n);
+            CHECK(EDIT_FLUSHES(h) == -1 || EDIT_FLUSHES(h) == 0);
+            // Seeking must keep the file-level single-edit classification (`video_multi_edit`).
+            EQ(pion_ffmpeg_reader_seek(h, 0), 0);
+            n = 0;
+            while ((got = pion_ffmpeg_reader_next(h, &rgba, info)) > 0) {
+                if (info[0] == PION_FFMPEG_KIND_VIDEO) {
+                    CHECK(n < ref_n);
+                    EQ(sum_of(rgba, (int)got), ref_sum[n]);
+                    n++;
+                }
+                pion_ffmpeg_free(rgba);
+            }
+            EQ(got, 0);
+            EQ(n, ref_n);
+            CHECK(EDIT_FLUSHES(h) == -1 || EDIT_FLUSHES(h) == 0);
+            EQ(pion_ffmpeg_reader_close(h), 0);
+        }
+        free(fbytes);
+        unlink(out);
+        unlink(alone);
+        unlink(v);
+    }
+
+    // 1b. Incomplete `trak` / `edts` scan fallback (`mov_has_multi_edit` must fail open to `-1`, never `0`):
+    //     inserting 255 `free` boxes before `edts` (exceeding `trak`'s 256-box scan limit after `tkhd`) or 64 `free`
+    //     boxes before `elst` (exceeding `edts`'s 64-box scan limit) in a 2-piece MP4 must keep edit-list flushing
+    //     enabled on both local-file and in-memory readers.
+    {
+        char padded[512];
+        at(v, "elst_pad_src.ts");
+        make(v, NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=0\nqmax=4\nsc_threshold=1000000000\0mp2\0"), 3000000);
+        make_edits(v, at(out, "elst_pad_base.mp4"), 1440, 560, 0, 480);
+        static const struct {
+            int in_edts, n_free;
+        } cases[2] = {{0, 255}, {1, 64}};
+        for (int ci = 0; ci < 2; ci++) {
+            pad_mp4_free_boxes(out, at(padded, "elst_pad_case.mp4"), cases[ci].in_edts, cases[ci].n_free);
+            int64_t flen = 0;
+            uint8_t *fbytes = slurp(padded, &flen);
+            for (int via_mem = 0; via_mem < 2; via_mem++) {
+                int64_t h = via_mem ? pion_ffmpeg_reader_open_bytes(fbytes, flen, v_cfg)
+                                    : pion_ffmpeg_reader_open(padded, (int64_t)strlen(padded), v_cfg);
+                CHECK(h > 0);
+                int64_t info[16], got = 0;
+                uint8_t *rgba = NULL;
+                int n = 0;
+                while ((got = pion_ffmpeg_reader_next(h, &rgba, info)) > 0) {
+                    if (info[0] == PION_FFMPEG_KIND_VIDEO) {
+                        n++;
+                    }
+                    pion_ffmpeg_free(rgba);
+                }
+                EQ(got, 0);
+                CHECK(n >= 24);
+                CHECK(EDIT_FLUSHES(h) == -1 || EDIT_FLUSHES(h) >= 1);
+                EQ(pion_ffmpeg_reader_close(h), 0);
+            }
+            free(fbytes);
+            unlink(padded);
+        }
+        unlink(out);
+        unlink(v);
+    }
+
+#if !WITH_TSAN
+    if (avcodec_find_encoder_by_name("libx265") != NULL) {
+        // 2. Real open-GOP HEVC with reordered `stco` chunks (single-entry B-frame priming `elst`):
+        //    must keep all RASL frames with zero edit flushes on both file and memory readers.
+        at(v, "elst_order_hevc.ts");
+        make(v,
+             NAMES("mpegts\0\0libx265\0\0preset=ultrafast\nx265-params=keyint=12:min-keyint=12:scenecut=0:bframes=2:b-adapt=0:open-gop=1:pools=none:frame-threads=1:log-level=error\n\0mp2\0"),
+             3000000);
+        int64_t actual = 0, rh = remuxer(at(alone, "elst_order_hevc_alone.ts"), PION_FFMPEG_COPY_VIDEO);
+        EQ(add(rh, v, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        EQ(run(rh), 0);
+        EQ(pion_ffmpeg_remux_close(rh), 0);
+        dress(alone, at(out, "elst_order_hevc.mp4"), "mp4", 0, 0);
+
+        uint64_t ref_sum[64];
+        int ref_n = 0;
+        {
+            int64_t h = pion_ffmpeg_reader_open(out, (int64_t)strlen(out), v_cfg);
+            CHECK(h > 0);
+            int64_t info[16], got = 0;
+            uint8_t *rgba = NULL;
+            while ((got = pion_ffmpeg_reader_next(h, &rgba, info)) > 0) {
+                if (info[0] == PION_FFMPEG_KIND_VIDEO) {
+                    CHECK(ref_n < 64);
+                    ref_sum[ref_n++] = sum_of(rgba, (int)got);
+                }
+                pion_ffmpeg_free(rgba);
+            }
+            EQ(got, 0);
+            EQ(ref_n, FRAMES);
+            EQ(pion_ffmpeg_reader_close(h), 0);
+        }
+
+        reorder_mp4_gops(out, 1);
+        int64_t flen = 0;
+        uint8_t *fbytes = slurp(out, &flen);
+        static const int modes[3][2] = {{0, 1}, {0, 0}, {1, 1}}; // {via_mem, threads}
+        for (int mi = 0; mi < 3; mi++) {
+            int64_t hcfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, modes[mi][1]};
+            int64_t h = modes[mi][0] ? pion_ffmpeg_reader_open_bytes(fbytes, flen, hcfg)
+                                     : pion_ffmpeg_reader_open(out, (int64_t)strlen(out), hcfg);
+            CHECK(h > 0);
+            int64_t info[16], got = 0;
+            uint8_t *rgba = NULL;
+            int n = 0;
+            while ((got = pion_ffmpeg_reader_next(h, &rgba, info)) > 0) {
+                if (info[0] == PION_FFMPEG_KIND_VIDEO) {
+                    CHECK(n < ref_n);
+                    EQ(sum_of(rgba, (int)got), ref_sum[n]);
+                    n++;
+                }
+                pion_ffmpeg_free(rgba);
+            }
+            EQ(got, 0);
+            EQ(n, ref_n);
+            CHECK(EDIT_FLUSHES(h) == -1 || EDIT_FLUSHES(h) == 0);
+            // Seeking must keep `video_multi_edit == 0` so open-GOP RASL frames survive after a seek too.
+            EQ(pion_ffmpeg_reader_seek(h, 0), 0);
+            n = 0;
+            while ((got = pion_ffmpeg_reader_next(h, &rgba, info)) > 0) {
+                if (info[0] == PION_FFMPEG_KIND_VIDEO) {
+                    CHECK(n < ref_n);
+                    EQ(sum_of(rgba, (int)got), ref_sum[n]);
+                    n++;
+                }
+                pion_ffmpeg_free(rgba);
+            }
+            EQ(got, 0);
+            EQ(n, ref_n);
+            CHECK(EDIT_FLUSHES(h) == -1 || EDIT_FLUSHES(h) == 0);
+            EQ(pion_ffmpeg_reader_close(h), 0);
+        }
+        free(fbytes);
+        unlink(out);
+
+        // 2b. Open-GOP HEVC 2-piece edit with >256 `trak` boxes or >64 `edts` boxes before `elst`:
+        //     `mov_has_multi_edit` must fail open to `-1` so edit-list flushing keeps every frame intact
+        //     on both local-file and in-memory readers.
+        {
+            char padded[512];
+            dress(alone, at(out, "elst_pad_hevc.mp4"), "mp4", 0, 1000000);
+            two_edits(out, 1440, 560, 480, 520);
+            uint64_t pad_sum[64];
+            int pad_n = 0;
+            {
+                int64_t h = pion_ffmpeg_reader_open(out, (int64_t)strlen(out), v_cfg);
+                CHECK(h > 0);
+                int64_t info[16], got = 0;
+                uint8_t *rgba = NULL;
+                while ((got = pion_ffmpeg_reader_next(h, &rgba, info)) > 0) {
+                    if (info[0] == PION_FFMPEG_KIND_VIDEO) {
+                        CHECK(pad_n < 64);
+                        pad_sum[pad_n++] = sum_of(rgba, (int)got);
+                    }
+                    pion_ffmpeg_free(rgba);
+                }
+                EQ(got, 0);
+                CHECK(pad_n >= 24);
+                CHECK(EDIT_FLUSHES(h) == -1 || EDIT_FLUSHES(h) >= 1);
+                EQ(pion_ffmpeg_reader_close(h), 0);
+            }
+            static const struct {
+                int in_edts, n_free;
+            } cases[2] = {{0, 255}, {1, 64}};
+            for (int ci = 0; ci < 2; ci++) {
+                pad_mp4_free_boxes(out, at(padded, "elst_pad_hevc_case.mp4"), cases[ci].in_edts, cases[ci].n_free);
+                int64_t plen = 0;
+                uint8_t *pbytes = slurp(padded, &plen);
+                for (int via_mem = 0; via_mem < 2; via_mem++) {
+                    int64_t h = via_mem ? pion_ffmpeg_reader_open_bytes(pbytes, plen, v_cfg)
+                                        : pion_ffmpeg_reader_open(padded, (int64_t)strlen(padded), v_cfg);
+                    CHECK(h > 0);
+                    int64_t info[16], got = 0;
+                    uint8_t *rgba = NULL;
+                    int n = 0;
+                    while ((got = pion_ffmpeg_reader_next(h, &rgba, info)) > 0) {
+                        if (info[0] == PION_FFMPEG_KIND_VIDEO) {
+                            CHECK(n < pad_n);
+                            EQ(sum_of(rgba, (int)got), pad_sum[n]);
+                            n++;
+                        }
+                        pion_ffmpeg_free(rgba);
+                    }
+                    EQ(got, 0);
+                    EQ(n, pad_n);
+                    CHECK(EDIT_FLUSHES(h) == -1 || EDIT_FLUSHES(h) >= 1);
+                    EQ(pion_ffmpeg_reader_close(h), 0);
+                }
+                free(pbytes);
+                unlink(padded);
+            }
+            unlink(out);
+        }
+
+        unlink(alone);
+        unlink(v);
+
+        // 3. Single-threaded closed-GOP HEVC (`threads = 1`): neither `Reader::seek` nor
+        //    `Reader::seek_keyframe_after` may emit a stale picture from before the seek.
+        at(out, "hevc_stale_seek.mp4");
+        make_frames(out,
+                    NAMES("\0\0libx265\0\0preset=ultrafast\nx265-params=keyint=15:min-keyint=15:scenecut=0:bframes=2:b-adapt=0:open-gop=0:pools=none:frame-threads=1:log-level=error\n\0" AAC),
+                    3000000, 40);
+        int64_t h = pion_ffmpeg_reader_open(out, (int64_t)strlen(out), v_cfg);
+        CHECK(h > 0);
+        int64_t info[16], got = 0, want_pts = AV_NOPTS_VALUE;
+        uint64_t want_sum = 0;
+        uint8_t *rgba = NULL;
+        EQ(pion_ffmpeg_reader_seek(h, 0), 0);
+        got = pion_ffmpeg_reader_next(h, &rgba, info);
+        CHECK(got > 0 && info[0] == PION_FFMPEG_KIND_VIDEO);
+        want_pts = info[1];
+        want_sum = sum_of(rgba, (int)got);
+        pion_ffmpeg_free(rgba);
+
+        for (int use_kf = 0; use_kf < 2; use_kf++) {
+            for (int k = 1; k <= 32; k++) {
+                EQ(pion_ffmpeg_reader_seek(h, 0), 0);
+                for (int i = 0; i < k; i++) {
+                    got = pion_ffmpeg_reader_next(h, &rgba, info);
+                    CHECK(got > 0 && info[0] == PION_FFMPEG_KIND_VIDEO);
+                    pion_ffmpeg_free(rgba);
+                }
+                if (use_kf) {
+                    EQ(pion_ffmpeg_reader_seek_keyframe(h, 0), 1);
+                } else {
+                    EQ(pion_ffmpeg_reader_seek(h, 0), 0);
+                }
+                got = pion_ffmpeg_reader_next(h, &rgba, info);
+                CHECK(got > 0 && info[0] == PION_FFMPEG_KIND_VIDEO);
+                EQ(info[1], want_pts);
+                EQ(sum_of(rgba, (int)got), want_sum);
+                pion_ffmpeg_free(rgba);
+            }
+        }
+        EQ(pion_ffmpeg_reader_close(h), 0);
+        unlink(out);
+    }
+#endif
+}
+
 // A search ends as soon as the input does not come any more, and nobody goes back to where the reader was: each jump would only ask for
 // more of it.
 static void test_next_lost(void) {
@@ -11578,6 +12142,7 @@ static const test_t TESTS[] = {
     {test_seek_nearest, "seek nearest", ONE_THREAD},
 #endif
     {test_edit_list_flush, "edit list flush", 0},
+    {test_seek_flush_and_elst, "seek flush and elst", 0},
     {test_next_lost, "next keyframe lost", MAY_WAIT},
     {test_frame_rate, "frame rate", ONE_THREAD},
     {test_upright, "upright", ONE_THREAD},

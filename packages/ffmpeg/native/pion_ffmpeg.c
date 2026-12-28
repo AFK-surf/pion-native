@@ -2890,6 +2890,7 @@ typedef struct reader {
     int vt_dirty; // at least one video packet has been sent since the decoder was opened/reopened
     int64_t seek_key_pts; // pts of that keyframe when open-GOP; leading packets with pts < seek_key_pts are dropped
     int video_draining; // 1 while draining `video.ctx` before flushing for `edit_pkt`
+    int video_multi_edit; // 1 = MOV/MP4 video track has >=2 non-empty `elst` entries, 0 = single-piece, -1 = unknown
     int64_t video_pkt_dts; // dts of the last video packet sent to `video.ctx`; AV_NOPTS_VALUE = none
     int64_t video_pkt_pos; // byte pos of the last video packet sent to `video.ctx`; -1 = none
     int video_pkt_kd; // 1 when the last video packet sent to `video.ctx` was a discarded keyframe (`KD`)
@@ -3965,6 +3966,19 @@ static int has_order(reader_t *r, AVStream *st) {
     return r->in_order;
 }
 
+// Flushes `ctx` and drains any already-produced output frame that FFmpeg's single-threaded HEVC
+// decoder can retain across `avcodec_flush_buffers`.
+static void flush_decoder(AVCodecContext *ctx, AVFrame *scratch) {
+    avcodec_flush_buffers(ctx);
+    if (scratch == NULL) {
+        return;
+    }
+    av_frame_unref(scratch);
+    while (avcodec_receive_frame(ctx, scratch) >= 0) {
+        av_frame_unref(scratch);
+    }
+}
+
 static void reset_video_edit_jump(reader_t *r) {
     r->video_pkt_dts = AV_NOPTS_VALUE;
     r->video_pkt_pos = -1;
@@ -3982,13 +3996,244 @@ static void note_video_edit_pkt(reader_t *r, const AVPacket *pkt) {
                       (AV_PKT_FLAG_KEY | AV_PKT_FLAG_DISCARD);
 }
 
+#if !defined(__EMSCRIPTEN__)
+typedef struct {
+    const uint8_t *mem;
+    AVIOContext *pb;
+    int64_t size;
+} mp4_io_t;
+
+static int mp4_read_at(const mp4_io_t *io, int64_t pos, uint8_t *buf, int n) {
+    if (pos < 0 || n < 0 || pos > io->size - n) {
+        return 0;
+    }
+    if (io->mem != NULL) {
+        memcpy(buf, io->mem + pos, (size_t)n);
+        return 1;
+    }
+    if (avio_seek(io->pb, pos, SEEK_SET) != pos) {
+        return 0;
+    }
+    return avio_read(io->pb, buf, n) == n;
+}
+
+static int mp4_read_box(const mp4_io_t *io, int64_t pos, int64_t limit, uint32_t *type, int64_t *body, int64_t *end) {
+    if (pos < 0 || pos > limit - 8) {
+        return 0;
+    }
+    uint8_t hdr[16];
+    if (!mp4_read_at(io, pos, hdr, 8)) {
+        return 0;
+    }
+    uint64_t size = AV_RB32(hdr);
+    uint32_t tag = AV_RB32(hdr + 4);
+    int64_t hdr_len = 8;
+    if (size == 1) {
+        if (pos > limit - 16 || !mp4_read_at(io, pos + 8, hdr + 8, 8)) {
+            return 0;
+        }
+        size = AV_RB64(hdr + 8);
+        hdr_len = 16;
+        if (size < 16) {
+            return 0;
+        }
+    } else if (size == 0) {
+        size = (uint64_t)(limit - pos);
+    } else if (size < 8) {
+        return 0;
+    }
+    if (size > (uint64_t)(limit - pos)) {
+        return 0;
+    }
+    *type = tag;
+    *body = pos + hdr_len;
+    *end = pos + (int64_t)size;
+    return 1;
+}
+
+static int32_t check_file(const char *path, char *is_dir);
+
+// Inspects the MP4/MOV `moov -> trak (tkhd.track_id == st->id) -> edts -> elst` box using only
+// public AVIO / memory access so single-piece files with reordered chunks do not trigger edit-list
+// decoder flushes. Opens a separate read-only AVIO handle for local files so `r->fmt->pb`
+// (buffer, position, and `eof_reached`) stays untouched. Returns 1 when `elst` has at least two
+// non-empty (`media_time >= 0`) entries, 0 when the matching track has 0 or 1 non-empty entries,
+// and -1 when unknown (network/feed/parts, non-seekable, compressed `cmov`, or unreadable).
+static int mov_has_multi_edit(const reader_t *r, const AVStream *st) {
+    if (!is_container(r, "mov") || r->net != NULL || r->feed != NULL || r->parts != NULL || r->capture != NULL ||
+        st == NULL || st->id <= 0) {
+        return -1;
+    }
+    mp4_io_t io = {0};
+    AVIOContext *own = NULL;
+    if (r->mem != NULL) {
+        if (r->mem_len < 8) {
+            return -1;
+        }
+        io.mem = r->mem;
+        io.size = r->mem_len;
+    } else {
+        const char *url = r->fmt->url;
+        char is_dir = 0;
+        AVDictionary *opts = NULL;
+        if (r->io != NULL || r->fmt->pb == NULL || (r->fmt->pb->seekable & AVIO_SEEKABLE_NORMAL) == 0 ||
+            url == NULL || strncmp(url, "file:", 5) != 0 || check_file(url + 5, &is_dir) != 0 || is_dir) {
+            return -1;
+        }
+        if (av_dict_set(&opts, "protocol_whitelist", "file", 0) < 0 ||
+            avio_open2(&own, url, AVIO_FLAG_READ, NULL, &opts) < 0) {
+            av_dict_free(&opts);
+            return -1;
+        }
+        av_dict_free(&opts);
+        int64_t fsize = avio_size(own);
+        if (fsize < 8) {
+            avio_closep(&own);
+            return -1;
+        }
+        io.pb = own;
+        io.size = fsize;
+    }
+
+    int result = -1;
+    uint32_t want_id = (uint32_t)st->id;
+    int64_t pos = 0;
+    for (int top_n = 0; top_n < 4096 && pos < io.size; top_n++) {
+        uint32_t tag = 0;
+        int64_t body = 0, end = 0;
+        if (!mp4_read_box(&io, pos, io.size, &tag, &body, &end)) {
+            break;
+        }
+        pos = end;
+        if (tag != MKBETAG('m', 'o', 'o', 'v')) {
+            continue;
+        }
+        int64_t mpos = body;
+        for (int moov_n = 0; moov_n < 1024 && mpos < end; moov_n++) {
+            uint32_t mtag = 0;
+            int64_t mbody = 0, mend = 0;
+            if (!mp4_read_box(&io, mpos, end, &mtag, &mbody, &mend)) {
+                break;
+            }
+            mpos = mend;
+            if (mtag == MKBETAG('c', 'm', 'o', 'v')) {
+                result = -1;
+                goto done;
+            }
+            if (mtag != MKBETAG('t', 'r', 'a', 'k')) {
+                continue;
+            }
+            int has_tkhd = 0, edts_count = 0, trak_ok = 1;
+            uint32_t track_id = 0;
+            int64_t edts_body = 0, edts_end = 0;
+            int64_t tpos = mbody;
+            for (int trak_n = 0; trak_n < 256 && tpos < mend; trak_n++) {
+                uint32_t ttag = 0;
+                int64_t tbody = 0, tend = 0;
+                if (!mp4_read_box(&io, tpos, mend, &ttag, &tbody, &tend)) {
+                    trak_ok = 0;
+                    break;
+                }
+                tpos = tend;
+                if (ttag == MKBETAG('t', 'k', 'h', 'd')) {
+                    uint8_t tb[24];
+                    if (tend - tbody >= 16 && mp4_read_at(&io, tbody, tb, 16)) {
+                        if (tb[0] == 0) {
+                            track_id = AV_RB32(tb + 12);
+                            has_tkhd = 1;
+                        } else if (tb[0] == 1 && tend - tbody >= 24 && mp4_read_at(&io, tbody + 16, tb + 16, 8)) {
+                            track_id = AV_RB32(tb + 20);
+                            has_tkhd = 1;
+                        }
+                    }
+                } else if (ttag == MKBETAG('e', 'd', 't', 's')) {
+                    edts_count++;
+                    edts_body = tbody;
+                    edts_end = tend;
+                }
+            }
+            if (!has_tkhd || track_id != want_id) {
+                continue;
+            }
+            // Only conclude single-edit (`0`) when the entire `trak` was scanned without error or box-limit truncation.
+            if (!trak_ok || tpos != mend || edts_count > 1) {
+                result = -1;
+                goto done;
+            }
+            if (edts_count == 0) {
+                result = 0;
+                goto done;
+            }
+            int elst_count = 0, non_empty = 0, edts_ok = 1;
+            int64_t epos = edts_body;
+            for (int edts_n = 0; edts_n < 64 && epos < edts_end; edts_n++) {
+                uint32_t etag = 0;
+                int64_t ebody = 0, eend = 0;
+                if (!mp4_read_box(&io, epos, edts_end, &etag, &ebody, &eend)) {
+                    edts_ok = 0;
+                    break;
+                }
+                epos = eend;
+                if (etag != MKBETAG('e', 'l', 's', 't')) {
+                    continue;
+                }
+                if (++elst_count > 1) {
+                    result = -1;
+                    goto done;
+                }
+                uint8_t eh[8];
+                if (eend - ebody < 8 || !mp4_read_at(&io, ebody, eh, 8)) {
+                    result = -1;
+                    goto done;
+                }
+                uint8_t ver = eh[0];
+                if (ver != 0 && ver != 1) {
+                    result = -1;
+                    goto done;
+                }
+                int ent_size = ver == 0 ? 12 : 20;
+                uint32_t count = AV_RB32(eh + 4);
+                int64_t avail = (eend - (ebody + 8)) / ent_size;
+                if (count > 4096 || (uint64_t)count > (uint64_t)avail) {
+                    result = -1;
+                    goto done;
+                }
+                for (uint32_t i = 0; i < count; i++) {
+                    uint8_t ent[20];
+                    int64_t eoff = ebody + 8 + (int64_t)i * ent_size;
+                    if (!mp4_read_at(&io, eoff, ent, ent_size)) {
+                        result = -1;
+                        goto done;
+                    }
+                    int64_t media_time = ver == 0 ? (int64_t)(int32_t)AV_RB32(ent + 4) : (int64_t)AV_RB64(ent + 8);
+                    if (media_time >= 0 && ++non_empty >= 2) {
+                        result = 1;
+                        goto done;
+                    }
+                }
+            }
+            // Only conclude single-edit (`0`) when the entire `edts` box was scanned cleanly.
+            if (edts_ok && epos == edts_end) {
+                result = 0;
+            }
+            goto done;
+        }
+        break;
+    }
+
+done:
+    avio_closep(&own);
+    return result;
+}
+#endif
+
 // Whether `pkt` starts a new video edit piece in a MOV/MP4 after a discontinuity in decode time, file position, or a
 // piece-closing discarded keyframe (`mov_fix_index` closes each trimmed edit piece with a `KD` packet before starting
 // the next piece's keyframe, even when a forward jump with an empty edit keeps both `dts` and `pos` strictly increasing).
 // Draining and flushing `r->video.ctx` before feeding `pkt` clears stale DPB/POC state (e.g. open-GOP HEVC CRA across
 // edits) without discarding buffered frames from the preceding edit piece.
 static int is_video_edit_jump(const reader_t *r, const AVPacket *pkt) {
-    if (!is_container(r, "mov") || (pkt->flags & AV_PKT_FLAG_KEY) == 0) {
+    if (!is_container(r, "mov") || r->video_multi_edit == 0 || (pkt->flags & AV_PKT_FLAG_KEY) == 0) {
         return 0;
     }
     int dts_back = r->video_pkt_dts != AV_NOPTS_VALUE && pkt->dts != AV_NOPTS_VALUE && pkt->dts <= r->video_pkt_dts;
@@ -4089,8 +4334,6 @@ static int32_t check_reader_cfg(const int64_t *cfg) {
 }
 
 #if !defined(__EMSCRIPTEN__)
-static int32_t check_file(const char *path, char *is_dir);
-
 // What to say when FFmpeg answered EINVAL, as it does for a format that is not on the list and for much else: looks once
 // more what the input is.
 static int32_t explain_refusal(const reader_t *r, const char *url) {
@@ -4164,6 +4407,7 @@ static int32_t reader_setup(reader_t *r, const int64_t *cfg) {
     r->seek_dropped = 0;
     r->seek_key_pts = AV_NOPTS_VALUE;
     r->video_draining = 0;
+    r->video_multi_edit = -1;
     reset_video_edit_jump(r);
     if (r->has_last_skipped) {
         av_frame_unref(r->last_skipped);
@@ -4216,6 +4460,11 @@ static int32_t reader_choose(reader_t *r, const int64_t *cfg) {
             r->fmt->streams[i]->discard = decoder_of(r, (int)i) == NULL ? AVDISCARD_ALL : AVDISCARD_DEFAULT;
         }
     }
+#if !defined(__EMSCRIPTEN__)
+    if (r->video.index >= 0) {
+        r->video_multi_edit = mov_has_multi_edit(r, r->fmt->streams[r->video.index]);
+    }
+#endif
     return 0;
 }
 
@@ -6119,7 +6368,7 @@ static int64_t reader_next(reader_t *r, uint8_t **out, int64_t *info) {
             if (!r->video.done) {
                 return AVERROR_BUG;
             }
-            avcodec_flush_buffers(r->video.ctx);
+            flush_decoder(r->video.ctx, r->frame);
             hw_keep_reset(&r->keep);
             r->video.done = 0;
             r->video_draining = 0;
@@ -7083,7 +7332,7 @@ int32_t pion_ffmpeg_reader_seek(int64_t h, int64_t pos_us) {
     for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
         decoder_t *d = decoder_of(r, (int)i);
         if (d != NULL) {
-            avcodec_flush_buffers(d->ctx);
+            flush_decoder(d->ctx, r->frame);
             undated_reset(&d->undated);
             swr_free(&d->swr); // drops the samples it holds
             d->done = 0;
@@ -7362,7 +7611,7 @@ int32_t pion_ffmpeg_reader_seek_keyframe(int64_t h, int64_t min_pts_us) {
                     d->from_us = PION_FFMPEG_UNKNOWN;
                     any_not_gave = 1;
                 }
-                avcodec_flush_buffers(d->ctx);
+                flush_decoder(d->ctx, r->frame);
                 undated_reset(&d->undated);
                 swr_free(&d->swr);
                 d->done = 0;
@@ -7384,7 +7633,7 @@ int32_t pion_ffmpeg_reader_seek_keyframe(int64_t h, int64_t min_pts_us) {
     for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
         decoder_t *d = decoder_of(r, (int)i);
         if (d != NULL) {
-            avcodec_flush_buffers(d->ctx);
+            flush_decoder(d->ctx, r->frame);
             undated_reset(&d->undated);
             swr_free(&d->swr);
             d->done = 0;

@@ -10,7 +10,6 @@ import stat
 import subprocess
 import tarfile
 import tempfile
-import textwrap
 import time
 import unittest
 from datetime import datetime, timezone
@@ -49,124 +48,44 @@ def make_tar(path, entries):
                 tf.addfile(info, io.BytesIO(data))
 
 
-FAKE_GH = "#!/usr/bin/env python3\n" + textwrap.dedent(
-    r"""
-    import json
-    import os
-    import shutil
-    import subprocess
-    import sys
-    import time
-    from pathlib import Path
-
-    state_path = Path(os.environ["FAKE_GH_STATE"])
-    state = json.loads(state_path.read_text(encoding="utf-8"))
-    log_path = Path(os.environ["FAKE_GH_LOG"])
-
-    args = sys.argv[1:]
-    with log_path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps({
-            "args": args,
-            "env": {
-                "GITHUB_SHA": os.environ.get("GITHUB_SHA"),
-                "GITHUB_REPOSITORY": os.environ.get("GITHUB_REPOSITORY"),
-                "C_PASSES_CUTOFF": os.environ.get("C_PASSES_CUTOFF"),
-                "C_PASSES_PRIMARY_PR": os.environ.get("C_PASSES_PRIMARY_PR"),
-                "C_PASSES_RECENT_LIMIT": os.environ.get("C_PASSES_RECENT_LIMIT"),
-            },
-        }) + "\n")
-
-    sleep_s = float(state.get("sleep", 0))
-    if sleep_s > 0:
-        time.sleep(sleep_s)
-
-    def run_jq(expr, payload):
-        jq_bin = shutil.which("jq")
-        if jq_bin is None:
-            sys.stderr.write("jq is required by fake gh\n")
-            sys.exit(2)
-        proc = subprocess.run(
-            [jq_bin, "-r", expr],
-            input=json.dumps(payload),
-            text=True,
-            capture_output=True,
-        )
-        if proc.returncode != 0:
-            sys.stderr.write(proc.stderr)
-            sys.exit(proc.returncode)
-        sys.stdout.write(proc.stdout)
-
-    if len(args) >= 2 and args[0] == "api":
-        jq_expr = None
-        fields = {}
-        endpoint = None
-        i = 1
-        while i < len(args):
-            a = args[i]
-            if a == "--jq":
-                jq_expr = args[i + 1]
-                i += 2
-            elif a == "--method":
-                i += 2
-            elif a == "-f":
-                k, v = args[i + 1].split("=", 1)
-                fields[k] = v
-                i += 2
-            else:
-                endpoint = a
-                i += 1
-        if endpoint is None or jq_expr is None:
-            sys.stderr.write(f"unexpected gh api args: {args}\n")
-            sys.exit(2)
-        if endpoint.endswith("/pulls") and "/commits/" in endpoint:
-            if state.get("fail_commit_pulls"):
-                sys.exit(1)
-            payload = state.get("commit_pulls", [])
-        elif endpoint.endswith("/pulls"):
-            if state.get("fail_recent_pulls"):
-                sys.exit(1)
-            payload = state.get("recent_pulls", [])
-        elif endpoint.endswith("/actions/artifacts"):
-            name = fields.get("name", "")
-            if name in state.get("fail_artifact_names", []):
-                sys.exit(1)
-            payload = {"artifacts": state.get("artifacts", {}).get(name, [])}
-        else:
-            sys.stderr.write(f"unexpected endpoint: {endpoint}\n")
-            sys.exit(2)
-        run_jq(jq_expr, payload)
-        sys.exit(0)
-
-    if len(args) >= 3 and args[0] == "run" and args[1] == "download":
-        run_id = args[2]
-        name = None
-        target_dir = None
-        i = 3
-        while i < len(args):
-            if args[i] == "--name":
-                name = args[i + 1]
-                i += 2
-            elif args[i] == "--dir":
-                target_dir = args[i + 1]
-                i += 2
-            elif args[i] == "--repo":
-                i += 2
-            else:
-                i += 1
-        if run_id in state.get("fail_download_runs", []):
-            sys.exit(1)
-        src = state.get("tars", {}).get(f"{run_id}:{name}")
-        if not src:
-            sys.exit(1)
-        out = Path(target_dir) / "passed.tar"
-        out.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(src, out)
-        sys.exit(0)
-
-    sys.stderr.write(f"unexpected gh args: {args}\n")
-    sys.exit(2)
-    """
-)
+# Stands for gh: it answers out of the files that `run_script` wrote, and writes down what it was asked (0x1f behind each
+# word, 0x1e behind each call). It is sh and jq, since each call of one in Python took longer than all else that a test does.
+FAKE_GH = r"""#!/bin/sh
+no() { echo "unexpected: gh $asked" >&2; exit 2; }
+asked=$*
+{ printf '%s\037' "$@"; printf '\036'; } >>"$FAKE_GH/calls"
+[ ! -e "$FAKE_GH/hangs" ] || exec sleep 5 # as one process, like gh itself: whoever gives up kills that alone
+case "$1 $2" in
+"run download")
+  run=$3 name="" dir=""
+  shift 3
+  while [ $# -gt 0 ]; do
+    case "$1" in --name) name=$2 ;; --dir) dir=$2 ;; --repo) ;; *) no ;; esac
+    shift 2
+  done
+  exec cp "$FAKE_GH/$run:$name" "$dir/passed.tar" ;;
+"api "*)
+  shift
+  jq="" name="" at=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+    --jq) jq=$2; shift ;;
+    --method) shift ;;
+    -f) case "$2" in name=*) name=${2#name=} ;; esac; shift ;;
+    *) at=$1 ;;
+    esac
+    shift
+  done
+  case "$at" in
+  */commits/*/pulls) at=commit_pulls ;;
+  */pulls) at=recent_pulls ;;
+  */actions/artifacts) at=$name ;;
+  *) no ;;
+  esac
+  exec jq -r "$jq" "$FAKE_GH/$at" ;;
+esac
+no
+"""
 
 
 def extract_jq_expressions():
@@ -184,8 +103,7 @@ class CPassesTest(unittest.TestCase):
         self.bin_dir = self.root / "bin"
         self.bin_dir.mkdir()
         self.passed_dir = self.root / "passed"
-        self.state_path = self.root / "state.json"
-        self.log_path = self.root / "calls.jsonl"
+        self.fake_dir = self.root / "fake"
         self.tars_dir = self.root / "tars"
         self.tars_dir.mkdir()
 
@@ -228,9 +146,16 @@ class CPassesTest(unittest.TestCase):
         return entry
 
     def run_script(self, state, extra_env=None):
-        self.state_path.write_text(json.dumps(state), encoding="utf-8")
-        if self.log_path.exists():
-            self.log_path.unlink()
+        shutil.rmtree(self.fake_dir, ignore_errors=True)
+        self.fake_dir.mkdir()
+        for name in ("commit_pulls", "recent_pulls"):
+            (self.fake_dir / name).write_text(json.dumps(state.get(name, [])), encoding="utf-8")
+        for name, found in state["artifacts"].items():
+            (self.fake_dir / name).write_text(json.dumps({"artifacts": found}), encoding="utf-8")
+        for name, tar in state.get("tars", {}).items():
+            shutil.copyfile(tar, self.fake_dir / name)
+        if state.get("hangs"):
+            (self.fake_dir / "hangs").touch()
         env = {
             "PATH": f"{self.bin_dir}:{os.environ['PATH']}",
             "C_SUITE_PASSED": str(self.passed_dir),
@@ -240,8 +165,7 @@ class CPassesTest(unittest.TestCase):
             "GITHUB_EVENT_NAME": "pull_request",
             "GITHUB_REF": "refs/pull/615/merge",
             "GITHUB_SHA": "a" * 40,
-            "FAKE_GH_STATE": str(self.state_path),
-            "FAKE_GH_LOG": str(self.log_path),
+            "FAKE_GH": str(self.fake_dir),
         }
         if extra_env:
             env.update(extra_env)
@@ -252,11 +176,9 @@ class CPassesTest(unittest.TestCase):
             capture_output=True,
             timeout=15,
         )
-        calls = []
-        if self.log_path.exists():
-            for line in self.log_path.read_text(encoding="utf-8").splitlines():
-                calls.append(json.loads(line))
-        return proc, calls
+        log = self.fake_dir / "calls"
+        calls = log.read_text(encoding="utf-8").split("\x1e")[:-1] if log.exists() else []
+        return proc, [call.split("\x1f")[:-1] for call in calls]
 
     def passed_files(self):
         if not self.passed_dir.exists():
@@ -289,6 +211,7 @@ class CPassesTest(unittest.TestCase):
             (
                 commit_jq,
                 [
+                    self.pr_entry(613, iso(NOW - 20), head_repo=REPO, merge_commit_sha="b" * 40),
                     self.pr_entry(614, iso(NOW - 10), head_repo=None, merge_commit_sha="a" * 40),
                     self.pr_entry(615, iso(NOW - 5), head_repo=REPO, merge_commit_sha="a" * 40),
                 ],
@@ -334,7 +257,7 @@ class CPassesTest(unittest.TestCase):
         self.assertEqual(self.passed_files(), {ffmpeg_key: "ffmpeg-ok\n"})
         self.assertIn("C passes: took 1 from run 1003 of pull request #603", proc.stdout)
         self.assertNotIn("C passes: none taken", proc.stdout)
-        recent_calls = [c for c in calls if "repos/AFK-surf/pion-native/pulls" in c["args"]]
+        recent_calls = [c for c in calls if f"repos/{REPO}/pulls" in c]
         self.assertEqual(len(recent_calls), 1)
 
     def test_pr_merges_own_and_recent_without_overwriting_existing(self):
@@ -408,10 +331,7 @@ class CPassesTest(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.passed_files(), {k_614: "aio-614\n", k_613: "ffmpeg-613\n"})
-        art_calls = [
-            c["args"] for c in calls
-            if f"repos/{REPO}/actions/artifacts" in c["args"]
-        ]
+        art_calls = [c for c in calls if f"repos/{REPO}/actions/artifacts" in c]
         pr614_queries = [a for a in art_calls if f"name=c-suite-passed-pr614-{RUNNER_OS}" in a]
         pr613_queries = [a for a in art_calls if f"name=c-suite-passed-pr613-{RUNNER_OS}" in a]
         self.assertEqual(len(pr614_queries), 1)
@@ -454,25 +374,23 @@ class CPassesTest(unittest.TestCase):
                 f"c-suite-passed-pr709-{RUNNER_OS}": [self.artifact(4, 2009, iso(NOW - 10))],
             },
             "tars": {
+                f"2006:c-suite-passed-pr706-{RUNNER_OS}": self.write_tar("expired", {pass_key("udp", "7"): "expired\n"}),
+                f"2007:c-suite-passed-pr707-{RUNNER_OS}": self.write_tar("cross", {pass_key("udp", "8"): "cross-repo\n"}),
                 f"2008:c-suite-passed-pr708-{RUNNER_OS}": tar_traversal,
                 f"2009:c-suite-passed-pr709-{RUNNER_OS}": tar_good,
             },
         }
-        proc, calls = self.run_script(state)
+        proc, calls = self.run_script(state, extra_env={"C_PASSES_RECENT_LIMIT": "9"})  # more than there are
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.passed_files(), {k_good: "valid-record\n"})
-        queried_names = []
-        for c in calls:
-            for i, arg in enumerate(c["args"]):
-                if arg == "-f" and i + 1 < len(c["args"]) and c["args"][i + 1].startswith("name="):
-                    queried_names.append(c["args"][i + 1].split("=", 1)[1])
         self.assertEqual(
-            queried_names,
+            [word[len("name="):] for call in calls for word in call if word.startswith("name=")],
             [
                 f"c-suite-passed-pr615-{RUNNER_OS}",
                 f"c-suite-passed-pr708-{RUNNER_OS}",
                 f"c-suite-passed-pr709-{RUNNER_OS}",
                 f"c-suite-passed-pr707-{RUNNER_OS}",
+                f"c-suite-passed-pr706-{RUNNER_OS}",
             ],
         )
 
@@ -527,7 +445,7 @@ class CPassesTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.passed_files(), {})
         self.assertIn("C passes: none taken", proc.stdout)
-        self.assertFalse(any(f"repos/{REPO}/pulls" in c["args"] for c in calls))
+        self.assertFalse(any(f"repos/{REPO}/pulls" in c for c in calls))
 
         # Push to non-main branch makes no gh calls at all.
         proc, calls = self.run_script(
@@ -551,8 +469,7 @@ class CPassesTest(unittest.TestCase):
                 f"c-suite-passed-pr612-{RUNNER_OS}": [self.artifact(12, 5012, iso(NOW - 10))],
                 f"c-suite-passed-pr603-{RUNNER_OS}": [self.artifact(11, 5003, iso(NOW - 30))],
             },
-            "fail_download_runs": ["5012"],
-            "tars": {
+            "tars": { # none of run 5012, whose download fails
                 f"5003:c-suite-passed-pr603-{RUNNER_OS}": tar_603,
             },
         }
@@ -579,7 +496,7 @@ class CPassesTest(unittest.TestCase):
         self.assertIn("C passes: none taken (time budget exhausted)", proc.stdout)
 
         # Short budget kills a hanging gh call and returns 0 promptly.
-        hanging_state = dict(state, sleep=5)
+        hanging_state = dict(state, hangs=True)
         start = time.monotonic()
         proc, _ = self.run_script(hanging_state, extra_env={"C_PASSES_SECONDS": "1"})
         elapsed = time.monotonic() - start
@@ -627,13 +544,8 @@ class CPassesTest(unittest.TestCase):
             set(self.passed_files().keys()),
             {k_own, k_recent},
         )
-        queried_names = []
-        for c in calls:
-            for i, arg in enumerate(c["args"]):
-                if arg == "-f" and i + 1 < len(c["args"]) and c["args"][i + 1].startswith("name="):
-                    queried_names.append(c["args"][i + 1].split("=", 1)[1])
         self.assertEqual(
-            queried_names,
+            [word[len("name="):] for call in calls for word in call if word.startswith("name=")],
             [
                 f"{prefix}-pr615-macOS",
                 f"{prefix}-pr612-macOS",

@@ -12,8 +12,15 @@ from threading import Thread
 from urllib.parse import parse_qs, unquote, urlsplit
 
 
+# Ed25519 test keys from RFC 8032, section 7.1.
 SEED = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
 PUBLIC_KEY = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+NEW_SEED = bytes.fromhex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
+NEW_KEY = bytes.fromhex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c")
+THIRD_SEED = bytes.fromhex("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7")
+THIRD_KEY = bytes.fromhex("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025")
+PREV = ("--prev-pubkey", base64.b64encode(PUBLIC_KEY).decode())
+UNTRUSTED = "untrusted signing key id"
 LATEST = "latest-linux-x64.json"
 
 
@@ -87,13 +94,12 @@ def check_s3(binary, directory, server):
     archive = directory / "archive.zip"
     archive.write_bytes(b"example archive")
     environment = dict(os.environ, AWS_ACCESS_KEY_ID="test", AWS_SECRET_ACCESS_KEY="test",
-                       AWS_SESSION_TOKEN="example-session-token",
-                       PION_RELEASE_ED25519_SEED=base64.b64encode(SEED).decode())
+                       AWS_SESSION_TOKEN="example-session-token")
     objects = state["objects"]
 
-    def run(build, *flags, key=PUBLIC_KEY, error=None):
+    def run(build, *flags, key=PUBLIC_KEY, seed=SEED, error=None):
         state["events"].clear()
-        result = publish(binary, config, metadata, archive, environment, build, flags, key=key)
+        result = publish(binary, config, metadata, archive, environment, build, flags, key=key, seed=seed)
         output = result.stdout + result.stderr
         if error is None:
             assert result.returncode == 0, output
@@ -144,8 +150,38 @@ def check_s3(binary, directory, server):
     assert payload()["build"] == 4
     print("PASS S3: first publish, key/build checks, immutable collision, ETag conflict, retry, public verification failure")
 
+    state["bad_public"] = False
+    run(42)
+    old = objects[LATEST]
+    for flags, message in (
+        (("--prev-pubkey",), "requires a base64 value"),
+        (("--prev-pubkey", "???"), "invalid base64 --prev-pubkey"),
+        (("--prev-pubkey", "AA=="), "must decode to 32 bytes"),
+        (PREV + PREV, "duplicate --prev-pubkey"),
+        (("--prev-pubkey", base64.b64encode(NEW_KEY).decode()), "must differ from --expected-pubkey"),
+    ):
+        assert run(43, *flags, key=NEW_KEY, seed=NEW_SEED, error=message) == []
+    assert run(43, *PREV, key=NEW_KEY, error="does not match") == []
+    read_live = [("GET", "example", LATEST)]
+    assert run(43, key=NEW_KEY, seed=NEW_SEED, error=UNTRUSTED) == read_live
+    assert objects[LATEST] == old
 
-def publish(binary, config, metadata, archive, environment, build, flags, *, os_name="linux", arch="x64", key=PUBLIC_KEY):
+    del objects[LATEST]
+    run(42, "--initial", key=THIRD_KEY, seed=THIRD_SEED)
+    third = objects[LATEST]
+    assert run(43, *PREV, key=NEW_KEY, seed=NEW_SEED, error=UNTRUSTED) == read_live
+    assert objects[LATEST] == third
+
+    objects[LATEST] = old
+    run(43, *PREV, key=NEW_KEY, seed=NEW_SEED)
+    assert payload()["build"] == 43
+    assert run(43, key=NEW_KEY, seed=NEW_SEED, error="greater than live build 43") == read_live
+    state["bad_public"] = old[0]
+    run(44, *PREV, key=NEW_KEY, seed=NEW_SEED, error=UNTRUSTED)
+    print("PASS S3 rotation: 42 → 43, invalid flags and keys rejected, old-key readback rejected")
+
+
+def publish(binary, config, metadata, archive, environment, build, flags, *, os_name="linux", arch="x64", key=PUBLIC_KEY, seed=SEED):
     metadata.write_text(json.dumps({
         "version": f"1.0.{build}", "build": build, "file": "example.zip",
         "min_os": "10.15", "notes_url": "https://example.com/notes",
@@ -153,7 +189,8 @@ def publish(binary, config, metadata, archive, environment, build, flags, *, os_
     args = [binary, "publish", str(config), os_name, arch, str(metadata),
             "--expected-pubkey", base64.b64encode(key).decode(),
             "--archive", str(archive), *flags]
-    return subprocess.run(args, env=environment, capture_output=True, text=True, timeout=15)
+    return subprocess.run(args, env=dict(environment, PION_RELEASE_ED25519_SEED=base64.b64encode(seed).decode()),
+                          capture_output=True, text=True, timeout=15)
 
 
 def signed_payload(data):
@@ -243,8 +280,7 @@ def check_github(binary, directory, server):
     metadata = directory / "metadata.json"
     archive = directory / "archive.zip"
     archive.write_bytes(b"example archive")
-    environment = dict(os.environ, GH_TOKEN="example-github-token",
-                       PION_RELEASE_ED25519_SEED=base64.b64encode(SEED).decode())
+    environment = dict(os.environ, GH_TOKEN="example-github-token")
     options = {
         "backend": "github", "owner": "publisher", "repo": "updates",
         "kind": "example-linux-x64", "channel": "stable", "allow_http": True,
@@ -253,10 +289,10 @@ def check_github(binary, directory, server):
     }
     stable, beta = state["assets"][10], state["assets"][20]
 
-    def run(build, *flags, error=None, os_name="linux", arch="x64"):
+    def run(build, *flags, key=PUBLIC_KEY, seed=SEED, error=None, os_name="linux", arch="x64"):
         config.write_text(json.dumps(options))
         state["events"].clear()
-        result = publish(binary, config, metadata, archive, environment, build, flags, os_name=os_name, arch=arch)
+        result = publish(binary, config, metadata, archive, environment, build, flags, os_name=os_name, arch=arch, key=key, seed=seed)
         output = result.stdout + result.stderr
         if error is None:
             assert result.returncode == 0, output
@@ -303,6 +339,22 @@ def check_github(binary, directory, server):
     options["allow_http"] = False
     assert run(4, error="overrides require allow_http") == []
     print("PASS GitHub: shared platform tag, alternate channel tag, asset ordering, rename recovery, immutable collision, public verification failure")
+
+    options["allow_http"] = True
+    state["bad_public"] = False
+    run(42)
+    old = stable[LATEST]
+    read_live = [("download", "latest-stable", LATEST)]
+    assert run(43, key=NEW_KEY, seed=NEW_SEED, error=UNTRUSTED) == read_live
+    assert stable[LATEST] == old
+    events = run(43, *PREV, key=NEW_KEY, seed=NEW_SEED)
+    assert events[-2:] == [("rename", 10, LATEST + ".build-43", LATEST), *read_live]
+    assert stable[LATEST + ".previous-42"] == old
+    assert signed_payload(stable[LATEST][1])["build"] == 43
+    assert run(43, key=NEW_KEY, seed=NEW_SEED, error="greater than live build 43") == read_live
+    state["bad_public"] = old[1]
+    run(44, *PREV, key=NEW_KEY, seed=NEW_SEED, error=UNTRUSTED)
+    print("PASS GitHub rotation: 42 → 43, old-key readback rejected")
 
 
 def run_server(handler, state, check, binary, directory):

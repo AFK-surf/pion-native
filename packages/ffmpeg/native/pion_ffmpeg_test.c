@@ -6115,8 +6115,8 @@ static void fill_pattern(uint8_t *rgba, int w, int h, int frame) {
 #define CFR_H 16
 
 static void write_mkv_cfr_clip(const char *path, const char *codec, const char *pix_fmt, const char *opts,
-                               int start_frame, int n_frames, int with_sub) {
-    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_SCFG_CELLS + 2] = {1, CFR_W, CFR_H, 60, 1, 0, 1};
+                               int fps_num, int fps_den, int start_frame, int n_frames, int with_sub) {
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_SCFG_CELLS + 2] = {1, CFR_W, CFR_H, fps_num, fps_den, 0, 1};
     char names[512];
     int64_t len = 0;
     len += snprintf(names + len, sizeof(names) - (size_t)len, "matroska") + 1;
@@ -6161,10 +6161,13 @@ static void write_mkv_vfr_clip(const char *path, const int64_t *times_us, int st
     EQ(pion_ffmpeg_writer_close(w), 0);
 }
 
+#define MAX_CFR_PKTS 512
+#define MAX_CFR_CLIPS 32
+
 typedef struct raw_pkts {
     int n;
-    int64_t pts_ms[64];
-    uint8_t sha[64][32];
+    int64_t pts_ms[MAX_CFR_PKTS];
+    uint8_t sha[MAX_CFR_PKTS][32];
 } raw_pkts_t;
 
 static void read_video_pkts(const char *path, raw_pkts_t *out, int *nb_streams, int *sub_pkts) {
@@ -6183,7 +6186,7 @@ static void read_video_pkts(const char *path, raw_pkts_t *out, int *nb_streams, 
     while (av_read_frame(fc, pkt) >= 0) {
         AVStream *st = fc->streams[pkt->stream_index];
         if (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
-            CHECK(out->n < 64);
+            CHECK(out->n < MAX_CFR_PKTS);
             out->pts_ms[out->n] = av_rescale_q(pkt->pts, st->time_base, (AVRational){1, 1000});
             sha256_of(pkt->data, pkt->size, out->sha[out->n]);
             out->n++;
@@ -6197,24 +6200,27 @@ static void read_video_pkts(const char *path, raw_pkts_t *out, int *nb_streams, 
 }
 
 static void check_joined_mkv_cfr(const char *tag, const char *codec, const char *pix_fmt, const char *opts,
-                                 int n_clips, int per_clip, int check_sha, int check_pixels) {
-    char one_path[512], out_path[512], clip_paths[12][512];
+                                 int fps_num, int fps_den, int n_clips, int per_clip, int check_sha, int check_pixels) {
+    CHECK(n_clips <= MAX_CFR_CLIPS && n_clips * per_clip <= MAX_CFR_PKTS);
+    char one_path[512], out_path[512], clip_paths[MAX_CFR_CLIPS][512];
     int total = n_clips * per_clip;
     int64_t actual = 0;
     at(one_path, "cfr_one.mkv");
     at(out_path, "cfr_out.mkv");
-    write_mkv_cfr_clip(one_path, codec, pix_fmt, opts, 0, total, 0);
-    raw_pkts_t ref;
-    read_video_pkts(one_path, &ref, NULL, NULL);
-    EQ(ref.n, total);
+    write_mkv_cfr_clip(one_path, codec, pix_fmt, opts, fps_num, fps_den, 0, total, 0);
+    raw_pkts_t *ref = calloc(1, sizeof(*ref));
+    raw_pkts_t *got = calloc(1, sizeof(*got));
+    raw_pkts_t *srcs = check_sha ? calloc((size_t)n_clips, sizeof(*srcs)) : NULL;
+    CHECK(ref != NULL && got != NULL && (!check_sha || srcs != NULL));
+    read_video_pkts(one_path, ref, NULL, NULL);
+    EQ(ref->n, total);
 
-    raw_pkts_t srcs[12];
     int64_t h = remuxer(out_path, PION_FFMPEG_COPY_ALL);
     for (int i = 0; i < n_clips; i++) {
         char name[64];
         snprintf(name, sizeof(name), "cfr_%s_%d.mkv", tag, i);
         at(clip_paths[i], name);
-        write_mkv_cfr_clip(clip_paths[i], codec, pix_fmt, opts, i * per_clip, per_clip, 0);
+        write_mkv_cfr_clip(clip_paths[i], codec, pix_fmt, opts, fps_num, fps_den, i * per_clip, per_clip, 0);
         if (check_sha) {
             read_video_pkts(clip_paths[i], &srcs[i], NULL, NULL);
             EQ(srcs[i].n, per_clip);
@@ -6224,24 +6230,35 @@ static void check_joined_mkv_cfr(const char *tag, const char *codec, const char 
     EQ(run(h), 0);
     EQ(pion_ffmpeg_remux_close(h), 0);
 
-    raw_pkts_t got;
-    read_video_pkts(out_path, &got, NULL, NULL);
-    EQ(got.n, total);
+    read_video_pkts(out_path, got, NULL, NULL);
+    EQ(got->n, total);
     for (int i = 0; i < total; i++) {
-        if (got.pts_ms[i] != ref.pts_ms[i]) {
-            fprintf(stderr, "%s (%dx%d): frame %d pts %lld ms != ref %lld ms\n",
-                    tag, n_clips, per_clip, i, (long long)got.pts_ms[i], (long long)ref.pts_ms[i]);
+        if (got->pts_ms[i] != ref->pts_ms[i]) {
+            fprintf(stderr, "%s %d/%d (%dx%d): frame %d pts %lld ms != ref %lld ms\n",
+                    tag, fps_num, fps_den, n_clips, per_clip, i, (long long)got->pts_ms[i], (long long)ref->pts_ms[i]);
             exit(1);
         }
         if (check_sha) {
-            CHECK(memcmp(got.sha[i], srcs[i / per_clip].sha[i % per_clip], 32) == 0);
+            CHECK(memcmp(got->sha[i], srcs[i / per_clip].sha[i % per_clip], 32) == 0);
         }
     }
-    if (n_clips == 2 && per_clip == 9) {
-        EQ(got.pts_ms[9], 150);
-    } else if (n_clips == 12 && per_clip == 1) {
-        EQ(got.pts_ms[11], 183);
+    if (fps_num == 60 && fps_den == 1) {
+        if (n_clips == 2 && per_clip == 9) {
+            EQ(got->pts_ms[9], 150);
+        } else if (n_clips == 12 && per_clip == 1) {
+            EQ(got->pts_ms[11], 183);
+        } else if (n_clips == 3 && per_clip == 4) {
+            EQ(got->pts_ms[5], 83);
+            EQ(got->pts_ms[10], 167);
+        }
+    } else if (fps_num == 90 && fps_den == 1 && n_clips == 18 && per_clip == 6) {
+        EQ(got->pts_ms[47], 522);
+    } else if (fps_num == 30000 && fps_den == 1001 && n_clips == 28 && per_clip == 16) {
+        EQ(got->pts_ms[263], 8775);
     }
+    free(ref);
+    free(got);
+    free(srcs);
     if (check_pixels) {
         int64_t r = reader(out_path, 1, 0), info[9];
         CHECK(r > 0);
@@ -6264,23 +6281,32 @@ static void check_joined_mkv_cfr(const char *tag, const char *codec, const char 
 }
 
 static void test_join_mkv_cfr_and_png(void) {
-    // 1. 60fps FFV1 level=3 MKV: 9+9 (frame 9 at 150ms) and 12x1 (last frame at 183ms)
-    check_joined_mkv_cfr("ffv1l3", "ffv1", "yuv420p", "level=3", 2, 9, 1, 0);
-    check_joined_mkv_cfr("ffv1l3", "ffv1", "yuv420p", "level=3", 12, 1, 1, 0);
+    // 1. 60fps FFV1 level=3 MKV: 9+9, 12x1, 3x4 (f5=83ms, f10=167ms), 6x2
+    check_joined_mkv_cfr("ffv1l3", "ffv1", "yuv420p", "level=3", 60, 1, 2, 9, 1, 0);
+    check_joined_mkv_cfr("ffv1l3", "ffv1", "yuv420p", "level=3", 60, 1, 12, 1, 1, 0);
+    check_joined_mkv_cfr("ffv1l3_3x4", "ffv1", "yuv420p", "level=3", 60, 1, 3, 4, 1, 0);
+    check_joined_mkv_cfr("ffv1l3_6x2", "ffv1", "yuv420p", "level=3", 60, 1, 6, 2, 1, 0);
 
-    // 2. 60fps FFV1 level=1 MKV: packet SHA-256 matches original (zero re-encoding) and exact PTS
-    check_joined_mkv_cfr("ffv1l1", "ffv1", "yuv420p", "level=1", 2, 9, 1, 0);
-    check_joined_mkv_cfr("ffv1l1", "ffv1", "yuv420p", "level=1", 12, 1, 1, 0);
+    // 2. NTSC and high-rate FFV1 level=3 MKV: single rounding and bidirectional end_us correction
+    check_joined_mkv_cfr("ffv1l3_23976", "ffv1", "yuv420p", "level=3", 24000, 1001, 2, 9, 1, 0);
+    check_joined_mkv_cfr("ffv1l3_2997", "ffv1", "yuv420p", "level=3", 30000, 1001, 2, 9, 1, 0);
+    check_joined_mkv_cfr("ffv1l3_5994", "ffv1", "yuv420p", "level=3", 60000, 1001, 2, 9, 1, 0);
+    check_joined_mkv_cfr("ffv1l3_90", "ffv1", "yuv420p", "level=3", 90, 1, 18, 6, 1, 0);
+    check_joined_mkv_cfr("ffv1l3_2997_28x16", "ffv1", "yuv420p", "level=3", 30000, 1001, 28, 16, 1, 0);
 
-    // 3. 60fps PNG/rgb24 MKV: Matroska remux accepted, exact PTS, packet SHA-256 and pixels match
+    // 3. 60fps FFV1 level=1 MKV: packet SHA-256 matches original (zero re-encoding) and exact PTS
+    check_joined_mkv_cfr("ffv1l1", "ffv1", "yuv420p", "level=1", 60, 1, 2, 9, 1, 0);
+    check_joined_mkv_cfr("ffv1l1", "ffv1", "yuv420p", "level=1", 60, 1, 12, 1, 1, 0);
+
+    // 4. 60fps PNG/rgb24 MKV: Matroska remux accepted, exact PTS, packet SHA-256 and pixels match
     if (pion_ffmpeg_has_codec("png", 3, 1) == 1) {
-        check_joined_mkv_cfr("png", "png", "rgb24", "", 2, 9, 1, 1);
-        check_joined_mkv_cfr("png", "png", "rgb24", "", 12, 1, 1, 1);
+        check_joined_mkv_cfr("png", "png", "rgb24", "", 60, 1, 2, 9, 1, 1);
+        check_joined_mkv_cfr("png", "png", "rgb24", "", 60, 1, 12, 1, 1, 1);
     } else {
         printf("skipped: png mkv remux, png encoder not in this build\n");
     }
 
-    // 4. VFR FFV1 MKV: 2 clips of 12 frames (0, 165, 200, ..., 1165 ms) preserve VFR pacing
+    // 5. VFR FFV1 MKV: 2 clips of 12 frames (0, 165, 200, ..., 1165 ms) preserve VFR pacing
     static const int64_t vfr_us[12] = {
         0, 165000, 200000, 365000, 400000, 565000,
         600000, 765000, 800000, 965000, 1000000, 1165000
@@ -6297,48 +6323,57 @@ static void test_join_mkv_cfr_and_png(void) {
     EQ(add(hv, vfr_b, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
     EQ(run(hv), 0);
     EQ(pion_ffmpeg_remux_close(hv), 0);
-    raw_pkts_t vgot;
-    read_video_pkts(vfr_out, &vgot, NULL, NULL);
-    EQ(vgot.n, 24);
-    for (int i = 0; i < 12; i++) {
-        CHECK(llabs(vgot.pts_ms[i] - vfr_us[i] / 1000) <= 2);
+    raw_pkts_t *vgot = calloc(1, sizeof(*vgot));
+    CHECK(vgot != NULL);
+    read_video_pkts(vfr_out, vgot, NULL, NULL);
+    EQ(vgot->n, 24);
+    for (int i = 1; i < 24; i++) {
+        CHECK(vgot->pts_ms[i] > vgot->pts_ms[i - 1]);
     }
-    int64_t shift_ms = vgot.pts_ms[12];
-    CHECK(shift_ms >= 1165 && shift_ms <= 1350);
     for (int i = 0; i < 12; i++) {
-        CHECK(llabs(vgot.pts_ms[12 + i] - (shift_ms + vfr_us[i] / 1000)) <= 2);
+        CHECK(llabs(vgot->pts_ms[i] - vfr_us[i] / 1000) <= 2);
     }
-    CHECK(vgot.pts_ms[23] >= 2330);
+    int64_t shift_ms = vgot->pts_ms[12];
+    CHECK(shift_ms > vgot->pts_ms[11] && shift_ms <= 1350);
+    for (int i = 0; i < 12; i++) {
+        CHECK(llabs(vgot->pts_ms[12 + i] - (shift_ms + vfr_us[i] / 1000)) <= 2);
+    }
+    CHECK(vgot->pts_ms[23] > 2330);
+    free(vgot);
     unlink(vfr_a);
     unlink(vfr_b);
     unlink(vfr_out);
 
-    // 5. 60fps FFV1 + SubRip subtitle MKV (2 clips x 9 frames + 1 subtitle packet, COPY_ALL)
+    // 6. 60fps FFV1 + SubRip subtitle MKV (2 clips x 9 frames + 1 subtitle packet, COPY_ALL)
     if (pion_ffmpeg_has_codec("srt", 3, 1) == 1) {
         char s_a[512], s_b[512], s_out[512], s_ref[512];
         at(s_a, "cfr_sub_a.mkv");
         at(s_b, "cfr_sub_b.mkv");
         at(s_out, "cfr_sub_out.mkv");
         at(s_ref, "cfr_sub_ref.mkv");
-        write_mkv_cfr_clip(s_a, "ffv1", "yuv420p", "level=3", 0, 9, 1);
-        write_mkv_cfr_clip(s_b, "ffv1", "yuv420p", "level=3", 9, 9, 1);
-        write_mkv_cfr_clip(s_ref, "ffv1", "yuv420p", "level=3", 0, 18, 0);
+        write_mkv_cfr_clip(s_a, "ffv1", "yuv420p", "level=3", 60, 1, 0, 9, 1);
+        write_mkv_cfr_clip(s_b, "ffv1", "yuv420p", "level=3", 60, 1, 9, 9, 1);
+        write_mkv_cfr_clip(s_ref, "ffv1", "yuv420p", "level=3", 60, 1, 0, 18, 0);
         int64_t hs = remuxer(s_out, PION_FFMPEG_COPY_ALL);
         EQ(add(hs, s_a, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
         EQ(add(hs, s_b, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
         EQ(run(hs), 0);
         EQ(pion_ffmpeg_remux_close(hs), 0);
-        raw_pkts_t sref, sgot;
+        raw_pkts_t *sref = calloc(1, sizeof(*sref));
+        raw_pkts_t *sgot = calloc(1, sizeof(*sgot));
+        CHECK(sref != NULL && sgot != NULL);
         int nb_streams = 0, sub_pkts = 0;
-        read_video_pkts(s_ref, &sref, NULL, NULL);
-        read_video_pkts(s_out, &sgot, &nb_streams, &sub_pkts);
+        read_video_pkts(s_ref, sref, NULL, NULL);
+        read_video_pkts(s_out, sgot, &nb_streams, &sub_pkts);
         EQ(nb_streams, 2);
         EQ(sub_pkts, 2);
-        EQ(sgot.n, 18);
+        EQ(sgot->n, 18);
         for (int i = 0; i < 18; i++) {
-            EQ(sgot.pts_ms[i], sref.pts_ms[i]);
+            EQ(sgot->pts_ms[i], sref->pts_ms[i]);
         }
-        EQ(sgot.pts_ms[9], 150);
+        EQ(sgot->pts_ms[9], 150);
+        free(sref);
+        free(sgot);
         unlink(s_a);
         unlink(s_b);
         unlink(s_out);

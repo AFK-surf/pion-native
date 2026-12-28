@@ -173,6 +173,7 @@ void pion_aio_test_takes(int32_t yes);    /* 0: nobody takes over what another t
                                            * outside is taken over from at once, and looked for every 0.1 ms */
 int32_t pion_aio_test_alone(void);        /* whether this task goes on without the others of its thread, which are at another one */
 int64_t pion_aio_test_took(int32_t what); /* so often somebody did; (1) one that was held went back; (2) one gave the others away */
+int32_t pion_aio_test_lates(void);        /* so often this thread asked what became of its tasks */
 #endif
 #if defined(__linux__) && defined(__x86_64__)
 int32_t pion_aio_test_translator(const char *hypervisor, const char *cpu); /* whether these are the names of an emulator. Not with ThreadSanitizer */

@@ -3679,6 +3679,9 @@ static void test_backend(void) {
     RUN(test_gives_up(io, l));
 #ifdef FIBERS
     RUN(test_soft(io));
+#ifndef _WIN32
+    if (mode == PION_AIO_THREADS) RUN(test_passes_by(io, l)); /* the others that have threads do the same */
+#endif
 #endif
   }
   RUN(test_names_and_datagrams(io));

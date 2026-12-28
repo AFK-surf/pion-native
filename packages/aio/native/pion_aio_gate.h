@@ -235,8 +235,9 @@ static inline __attribute__((always_inline)) int is_late(void) {
   return __builtin_expect(gate_in(), 0);
 }
 static AWAY void comes_in(int how) {
-  if (is_late()) comes_late(how);
-  else if (how == WAITS && !HOOKED() && is_bound(t_sched)) or_gives();
+  if (is_late()) {
+    if (HAS_TASKS()) comes_late(how); /* else it is a thread like any other, and stays one */
+  } else if (how == WAITS && !HOOKED() && is_bound(t_sched)) or_gives();
 }
 static AWAY void goes_out_away(void) { if (!HOOKED()) gate_leaves(); }
 static inline __attribute__((always_inline)) void goes_out_of(const char *away) {

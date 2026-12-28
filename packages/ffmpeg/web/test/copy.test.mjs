@@ -1499,6 +1499,47 @@ test('a short cut still gets its first visible packet after a hidden key picture
   assert.deepEqual(packets.filter((p) => !p.hidden), [{ ptsUs: 0, key: false, hidden: false }]);
 });
 
+test('rewinding by sound keeps the first video edit and the sound before it', async () => {
+  // The first edit shows four dark pictures from 200 ms. The next shows three bright ones from
+  // 360 ms, but starts decoding at -40 ms, before even the first audio packet.
+  const name = 'rewind-with-sound.mp4';
+  // ffmpeg -f lavfi -i 'nullsrc=s=64x64:r=25:d=1.28,geq=lum=24+6*N:cb=128:cr=128' -f lavfi -i sine=f=440:r=48000:d=0.20 \
+  //   -c:v libaom-av1 -cpu-used 8 -g 16 -lag-in-frames 0 -crf 14 -threads 1 -c:a aac -b:a 16k -video_track_timescale 1000 plain.mp4
+  // MP4Box -edits 1=re0-200/1000e200/1000-160/1000,0e360/1000-120/1000,1040/1000 -out clip.mp4 plain.mp4
+  await writeFile(at(name), gunzipSync(Buffer.from([
+    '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',
+  ].join(''), 'base64')));
+
+  // The cut sits entirely before the first picture. Hold that picture and play the sound from the cut.
+  const out = await exported(name, edit([[33_333, 180_000]]));
+  assert.equal(out.decodedBy, 'browser');
+  const { stdout } = await ffmpeg('-i', out.path, '-vf', 'scale=1:1,format=gray', '-fps_mode', 'passthrough', '-f', 'rawvideo', '-');
+  assert.equal(stdout.length, 4);
+  assert.ok(stdout.every((y) => y < 64), 'a picture came from the next edit');
+  const pcm = await pcmFloat48k(out.path);
+  assert.ok(pcm.length >= 2 * 48_000 * 0.14);
+  assert.ok(rmsDb(pcm, 0, 0.01) > -36 && rmsDb(pcm, 0.12, 0.14) > -36);
+});
+
 test('a short cut waits for B pictures shown before the first visible packet', async () => {
   const name = 'leading-b.mp4';
   await ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=320x160:r=25:d=1',

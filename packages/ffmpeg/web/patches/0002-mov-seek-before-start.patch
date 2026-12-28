@@ -1,0 +1,58 @@
+FFmpeg-Version: 8.1.4
+Modified-Files: libavformat/mov.c
+Modified-Date: 2026-12-28
+License: LGPL-2.1-or-later
+Reason: When rewinding from before the first audio packet, keep video
+  at its first sample too. A later edit can have hidden preroll with
+  earlier timestamps. Keep ordinary seeks and audio priming intact.
+
+--- a/libavformat/mov.c
++++ b/libavformat/mov.c
+@@ -11724,7 +11724,7 @@
+     return 1;
+ }
+
+-static int mov_seek_stream(AVFormatContext *s, AVStream *st, int64_t timestamp, int flags)
++static int mov_seek_stream(AVFormatContext *s, AVStream *st, int64_t timestamp, int flags, int from_start)
+ {
+     MOVStreamContext *sc = st->priv_data;
+     FFStream *const sti = ffstream(st);
+@@ -11741,7 +11741,12 @@
+         return ret;
+
+     for (;;) {
+-        sample = av_index_search_timestamp(st, timestamp, flags);
++        /* A later edit may put its preroll before the first sample in
++         * time. Do not let that edit win a search on a full rewind. */
++        if (from_start && sti->nb_index_entries && timestamp <= sti->index_entries[0].timestamp)
++            sample = 0;
++        else
++            sample = av_index_search_timestamp(st, timestamp, flags);
+         av_log(s, AV_LOG_TRACE, "stream %d, timestamp %"PRId64", sample %d\n", st->index, timestamp, sample);
+         if (sample < 0 && sti->nb_index_entries && timestamp < sti->index_entries[0].timestamp)
+             sample = 0;
+@@ -11829,13 +11834,14 @@
+
+     st = s->streams[stream_index];
+     sti = ffstream(st);
+-    sample = mov_seek_stream(s, st, sample_time, flags);
++    sample = mov_seek_stream(s, st, sample_time, flags, 0);
+     if (sample < 0)
+         return sample;
+
+     if (mc->seek_individually) {
+         /* adjust seek timestamp to found sample timestamp */
+         int64_t seek_timestamp = sti->index_entries[sample].timestamp;
++        int from_start = !sample && sample_time < seek_timestamp && (flags & AVSEEK_FLAG_BACKWARD);
+         sti->skip_samples = mov_get_skip_samples(st, sample);
+
+         for (i = 0; i < s->nb_streams; i++) {
+@@ -11847,7 +11853,7 @@
+                 continue;
+
+             timestamp = av_rescale_q(seek_timestamp, s->streams[stream_index]->time_base, st->time_base);
+-            sample = mov_seek_stream(s, st, timestamp, flags);
++            sample = mov_seek_stream(s, st, timestamp, flags, from_start);
+             if (sample >= 0)
+                 sti->skip_samples = mov_get_skip_samples(st, sample);
+         }

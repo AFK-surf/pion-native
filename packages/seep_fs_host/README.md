@@ -103,5 +103,7 @@ at most 256 downloads at a time.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.2.12 | Multi-chunk downloads waited for a second disk job and read the stage back if chunks arrived slightly out of order. | The write job flushes its own batch, and a bounded reordering window lets the host verify and publish stages without reading them back. | Nothing. |
+| 0.2.12 | A new download flushed intermediate chunks separately and read the whole file back. | Workers share a barrier for partial writes, verified stages can publish directly, and remote moves can reuse existing files across projection batches. Recovery recognizes timestamps rounded down to Windows FILETIME precision. | Nothing. |
 | 0.2.11 | Pinned `seep` 0.5.4 and the previous `pion-packages` revision | Requires `seep` >= 0.5.5 and aligns `pion-packages` pins to `fb7a8d73` | Update dependencies together |
 | 0.2.10 | The file host used `dstate_sync` 0.3 and the previous `seep_fs` pin | The file host requires `dstate_sync` 0.4.0 and `seep_fs` 0.1.1 | Update the dependencies together |

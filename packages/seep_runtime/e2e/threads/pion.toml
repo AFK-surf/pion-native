@@ -6,14 +6,14 @@ version = "0.2.0"
 allow_deps = ["crypto_accel"]
 
 [dependencies]
-seep_runtime = { path = "../..", version = ">= 0.4.11" }
+seep_runtime = { path = "../..", version = ">= 0.4.12" }
 fs_ops = { path = "../../../fs_ops" }
-dstate_sync = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "b6469c20f44ab96f64b7b345fab3a5dc83e8f8d1", subdir = "packages/dstate_sync", version = ">= 0.4.0" }
-seep = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "b6469c20f44ab96f64b7b345fab3a5dc83e8f8d1", subdir = "packages/seep", version = ">= 0.5.5" }
-base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "b6469c20f44ab96f64b7b345fab3a5dc83e8f8d1", subdir = "packages/base64" }
-crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "b6469c20f44ab96f64b7b345fab3a5dc83e8f8d1", subdir = "packages/crypto" }
-tls13 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "b6469c20f44ab96f64b7b345fab3a5dc83e8f8d1", subdir = "packages/tls13", version = ">= 0.6.14" }
-websocket = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "b6469c20f44ab96f64b7b345fab3a5dc83e8f8d1", subdir = "packages/websocket" }
+dstate_sync = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed", subdir = "packages/dstate_sync", version = ">= 0.4.0" }
+seep = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed", subdir = "packages/seep", version = ">= 0.5.8" }
+base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed", subdir = "packages/base64" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed", subdir = "packages/crypto" }
+tls13 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed", subdir = "packages/tls13", version = ">= 0.6.14" }
+websocket = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed", subdir = "packages/websocket" }
 http = { std = true }
 dial = { std = true }
 net = { std = true }

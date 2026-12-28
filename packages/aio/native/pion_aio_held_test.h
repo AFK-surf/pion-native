@@ -512,6 +512,27 @@ static void test_held_at_any_moment(int32_t cores) {
   IS(pion_aio_shutdown(io), 0);
 }
 /* ---- What only `Fibers` have ---- */
+/* Whoever has a `Mutex` and sets what that guards waits for nothing, and gives nobody away for it. */
+static void sets_what_it_has(fjob *j) {
+  int64_t gave = pion_aio_test_took(2);
+  IS(__wrap_pion_mutex_lock(j->m), 1);
+  __wrap_pion_mutex_set(j->m, 2);
+  IS(pion_aio_test_took(2), gave);
+  CHECK(!pion_aio_test_alone());
+  __wrap_pion_mutex_unlock(j->m);
+}
+static void test_held_sets(void) {
+  int64_t io = held_open(1);
+  lock m = {.mu = PTHREAD_MUTEX_INITIALIZER, .v = 1};
+  fjob j[2] = {{.f = sets_what_it_has, .io = io, .m = &m}, {.f = sets_it, .io = io}};
+  pion_aio_test_takes(0);
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 2; i++) fgo(&j[i]);
+  pion_aio_group_exit();
+  IS(m.v, 2);
+  pion_aio_test_takes(1);
+  IS(pion_aio_shutdown(io), 0);
+}
 /* The system has no thread once: a later look tries again. And whoever is bound and wants to give the others away keeps them. So does the
  * next one of that kind, which finds the first one among them. */
 static void gives_none(fjob *j) {
@@ -2909,6 +2930,7 @@ static void test_held_ways(void) {
   RUN(test_held_checked());
   RUN(test_held_at_any_moment(1));
   RUN(test_held_at_any_moment(3));
+  RUN(test_held_sets());
   RUN(test_held_no_thread());
   RUN(test_held_called());
   RUN(test_held_called_twice());

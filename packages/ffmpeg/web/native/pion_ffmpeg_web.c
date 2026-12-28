@@ -11127,9 +11127,8 @@ int32_t pion_ffmpeg_web_reader_seek_video(int64_t h, int64_t at_us) {
     reader_t *r = s->obj;
     int rc = PION_FFMPEG_E_NO_STREAM;
     if (r->video.index >= 0 && r->video.ctx != NULL) {
-        av_frame_unref(r->frame);
         av_packet_unref(r->pkt);
-        avcodec_flush_buffers(r->video.ctx);
+        flush_decoder(r->video.ctx, r->frame);
         forget_place(r);
         r->video.done = 0;
         r->video.next_us = at_us;

@@ -1319,6 +1319,23 @@ async function videoTimes(name) {
   }
 }
 
+test('a seek to zero leaves no picture of the preceding HEVC group waiting in the decoder', async () => {
+  const ff = await engineInNode();
+  for (const [name, count] of [['closed265', 11], ['open265', 47]]) {
+    const reader = ff.openReader(new Film(new Uint8Array(await readFile(at(name + '-silent.mp4')))), { audio: false });
+    try {
+      // Stop one picture short of the end of a group. Its last picture
+      // can still be waiting in the single-threaded decoder after a flush.
+      for (let i = 0; i < count; i++) assert.equal(reader.readVideo().ptsUs, i * 40_000);
+      reader.seekVideo(0);
+      assert.equal(reader.readVideo().ptsUs, 0, name);
+      assert.equal(reader.readVideo().ptsUs, 40_000, name);
+    } finally {
+      reader.close();
+    }
+  }
+});
+
 test('an open HEVC group can precede its references in the file', async () => {
   // Both groups belong to the same edit. Put the chunk before the
   // second key picture at the end of the file, leaving the times alone.

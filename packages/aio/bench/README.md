@@ -1,10 +1,11 @@
 # Measuring `aio`
 
-The programs behind the numbers in the package's README. Linux only but for `small`, and everything stays on `127.0.0.1`.
+The programs behind the numbers in the package's README. Linux only but for `small` and `fair`, and everything stays on `127.0.0.1`.
 [`zio/`](zio/README.md) runs the benchmarks of another library, zio, with `aio` beside Go, Tokio, Asio and Photon.
 What tells which of two versions of `aio` is faster is there, too: `zio/compare.py`.
 [`http-arena/`](http-arena/README.md) runs HttpArena, a comparison of HTTP servers, with one on `aio` among them.
-[`small/`](#a-few-small-tasks) is for a few small tasks at a time, [`steady/`](#a-server-that-is-half-idle) for a server that is half idle.
+[`small/`](#a-few-small-tasks) is for a few small tasks at a time, [`steady/`](#a-server-that-is-half-idle) for a server that is half idle, and
+[`fair/`](#who-waits-for-how-long) tells who waits for how long.
 
 ```sh
 ./run.sh                 # builds all five programs, then one short round at 100 connections
@@ -71,4 +72,32 @@ cc -std=gnu11 -O2 load.c -lpthread -lm -o /tmp/load
 pionc build --release -o /tmp/old OLD/packages/aio/bench/steady
 pionc build --release -o /tmp/new NEW/packages/aio/bench/steady
 python3 steady/compare.py 300 /tmp/load old=/tmp/old new=/tmp/new again=/tmp/old   # 5 minutes, four CPUs
+```
+
+## Who waits for how long
+
+All of the above count what gets done, and that may stay as it is while one task waits for a second: when 8 tasks on one core only took values out of a queue, 1 µs of work for
+each, whoever slept for 1 ms beside them went on up to 0.3 s late, and with the rule that changed that 37 ms, with as many values a second. So `fair CORES WAY US TASKS MS BETWEEN`
+has TASKS tasks compute for US µs at a time and call the library in between, for MS ms. It prints how long somebody waited, and how many pieces the task with the fewest and the one with
+the most got done.
+
+| WAY | What each task does between two pieces | Whose wait it is |
+| --- | --- | --- |
+| `recv`, `try_recv`, `take`, `send`, `try_send`, `put` | that call, on a `Channel` where there is always a value, or room | One more task sleeps for 1 ms again and again: how late does it go on? |
+| `bound` | `recv`, inside `aio::on_one_thread` | the same |
+| `none` | nothing | the same |
+| `mutex`, `lock` | wants the one `Mutex` or `aio::Lock` that they all have, and computes while it has it | that of each, for the lock |
+| `pool` | wants one of a few values in a queue, computes and puts it back | that of each, for a value |
+| `room` | wants room in a queue for a few, computes and takes one out | that of each, for room |
+
+`compare.py` goes through pieces of 1 µs to 10 ms, 1, 2 and 4 cores and up to 32 tasks for each core, with each version, and with a thread for each task as well. In bold is where
+somebody waited for more than 0.1 s, and for more than twice as long as with threads. A row where a run failed says so and does not count for that version, and the exit code is 1 then. With
+`Fibers` more can get done than CORES do: a task that holds up others goes on beside them, on a thread of its own. It runs on Linux and macOS, and wants a machine that has nothing else to do.
+Take two rounds or more, and go by how many rows are in bold, beside how many that are for the same version a second time. The longest wait of a row was more than twice as long, or less than
+half as long, that second time in 55 of 360 rows of a single round, and in 5 of 84 by the middle of two.
+
+```sh
+pionc build --release -o /tmp/old OLD/packages/aio/bench/fair
+pionc build --release -o /tmp/new NEW/packages/aio/bench/fair
+python3 fair/compare.py 200 recv,mutex old=/tmp/old new=/tmp/new again=/tmp/old   # two rounds, some 4 minutes
 ```

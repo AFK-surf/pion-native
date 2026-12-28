@@ -1,0 +1,10 @@
+[package]
+name = "fair_tasks"
+version = "0.1.0"
+
+[dependencies]
+aio = { path = "../.." }
+os = { std = true }
+
+[native]
+allow_deps = ["aio"]

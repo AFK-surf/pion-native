@@ -58,6 +58,7 @@ FIXES = {
     'mine':  ('whose', 'and who hears that there is no thread ends its own call, not that of others'),
 }
 SHUT = -9 # of the gate; 0: open, 1: inside, SHUT + 1: it came in while that was shut
+IS_SHUT = SHUT, SHUT + 1
 
 class Search:
     """All states that `next` leads to. `bad` says what is wrong with one, and each of `goals` what there has to be a way to from everywhere:
@@ -122,10 +123,10 @@ class Model(Search):
         parked = any(w in ('line', 'post', 'waits') and b is not None for w, b in F0) # one that is bound, among the others
 
         # ---- the thread that watches ----
-        if W == 'looks' and lock is None and self.on['takes'] and by is not None and wants is None and T0[by][1] in (0, SHUT): # that is all it sees
-            go('the watch shuts the gate', T=th(by, T0[by][0], SHUT), L='w', w='shut')
+        if W == 'looks' and lock is None and self.on['takes'] and by is not None and wants is None and T0[by][1] in (0, *IS_SHUT): # that is all it sees
+            go('the watch shuts the gate', T=th(by, T0[by][0], T0[by][1] or SHUT), L='w', w='shut')
         elif W == 'shut' and not (T0[by][0][0] == 'enters' and self.on['halts']): # that one is stopped before the instruction or behind it
-            if T0[by][1] != SHUT and self.on['still']: go('the watch sees that it came in', L=None, w='looks')
+            if T0[by][1] not in IS_SHUT and self.on['still']: go('the watch sees that it came in', L=None, w='looks')
             elif not (line or post or told) or (spare is None and not self.calls) or (parked and self.on['bare']):
                 go('the watch leaves it', L=None, w='looks') # and the gate as it is
             elif self.calls: go('the watch is about to call for one', S=(by, cur, line, post, told, 'watch'), L=None, w='calls')

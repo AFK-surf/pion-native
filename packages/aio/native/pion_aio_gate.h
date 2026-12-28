@@ -48,12 +48,18 @@ typedef struct {
 #else
 #define relax() __asm__ volatile("yield")
 #endif
+#ifdef PION_AIO_TESTING /* what the others do until they are stopped a test does right there */
+static void gap(int32_t at);
+#define STOPS(call) (gap(31), (call))
+#else
+#define STOPS(call) (call)
+#endif
 #ifdef __linux__
 #include <linux/membarrier.h>
 static int g_own_ok; /* whether `membarrier` is there. Written before `main` */
 /* While the program has one thread this takes no time, later it would wait for all processors. */
 static __attribute__((constructor)) void own_ask(void) { g_own_ok = !syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0); }
-static int all_halt(void) { return !syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0); }
+static int all_halt(void) { return !STOPS(syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0)); }
 #define HALTS g_own_ok
 #define HELD 1 /* a thread can lose its tasks to another one on Linux (epoll, or io_uring with DEFER_TASKRUN) */
 #elif defined(__APPLE__)
@@ -61,7 +67,7 @@ static int all_halt(void) { return 0; }
 #define HALTS 0
 #define HELD 1 /* a thread can lose its tasks to another one on macOS (kqueue), with an atomic gate */
 #elif defined(_WIN32)
-static int all_halt(void) { FlushProcessWriteBuffers(); return 1; }
+static int all_halt(void) { STOPS(FlushProcessWriteBuffers()); return 1; }
 #define HALTS 1
 #define HELD 1 /* and on Windows: a completion port belongs to no thread */
 #else
@@ -262,6 +268,41 @@ static void gate_known_shut(const helm *h) {
   if (__atomic_load_n(&h->shut, __ATOMIC_RELAXED)) return;
 #endif
   say_last("aio: a thread loses its tasks, though its gate is open\n");
+}
+/* `gate_shut` by itself, at the gate of a thread that there is not (`test_held_gate`). What that one says: 0 outside, 1 inside, 2 about to wait for the lock,
+ * and 8 more where it is shut. */
+static helm g_lone_gate;
+void pion_aio_test_gate_set(int32_t is) {
+#ifdef _WIN32
+  static int32_t in;
+  g_lone_gate.in = &in;
+#endif
+#ifdef ONE_WORD
+  __atomic_store_n(&IN_OF(&g_lone_gate), is & 8 ? GATE_SHUT + (is != 8) : GATE_OPEN + is, __ATOMIC_RELEASE);
+#else
+  __atomic_store_n(&g_lone_gate.in, (is & 3) == 2 ? -1 : is & 3, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_lone_gate.shut, is >> 3, __ATOMIC_RELEASE);
+#endif
+}
+int32_t pion_aio_test_gate_is(void) {
+  int32_t in = __atomic_load_n(&IN_OF(&g_lone_gate), __ATOMIC_ACQUIRE);
+#ifdef ONE_WORD
+  return IS_SHUT(in) ? 8 + 2 * (in != GATE_SHUT) : in - GATE_OPEN;
+#else
+  return (in < 0 ? 2 : in) + 8 * g_lone_gate.shut;
+#endif
+}
+int32_t pion_aio_test_gate_shut(void) { return gate_shut(&g_lone_gate); }
+int32_t pion_aio_test_halts(void) { return HALTS; }
+/* How many words it is made of; 0: one with locked instructions, so nobody is stopped. */
+int32_t pion_aio_test_gate_words(void) {
+#ifdef GATE_LOCKED
+  return 0;
+#elif defined(ONE_WORD)
+  return 1;
+#else
+  return 2;
+#endif
 }
 #else
 #define gate_known_shut(h) ((void)0)

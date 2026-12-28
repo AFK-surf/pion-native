@@ -98,6 +98,9 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 | --- | --- |
 | `engine.load()` | `{ version, license }`；在打开第一个文件之前先把 FFmpeg 加载好 |
 | `engine.open(blob, { signal })` | 一个 media（打开的文件）：`durationUs`、`format`、`bitRate`（整个文件的）、`video`（`width`、`height`、`fps`、`codec`、`bitRate`（文件没写就是 0）、`decodable`）或 null、`audio`（`codec`、`sampleRate`、`channels`、`decodable`）或 null |
+| `src/engine.js` 导出的 `CLOCK` | 保存草稿时，和剪口一起记下这个数。没记过按 1 算。只有引擎改变画面或声音的时间时才会递增。`CLOCK = 2` 时，如果 MP4 里有至少两段能显示画面，视频逐段按剪辑表计时，声音时间不变。 |
+| `media.times` | 用 `Blob` 存放原片按当前时钟计的画面显示时刻，尚未应用你的剪辑。每个时刻都是以微秒为单位的 `Float64` 数值。用 `new Float64Array(await media.times.arrayBuffer())` 读取。时刻由早到晚，可以重复，不含段号。索引不足以给出这些时刻时为 `null`，此时仍可能有 `videoEdits`。文件截断时可能只有断处之前的画面时刻。 |
+| `media.videoEdits` | MP4 视频轨有至少两段能显示画面时，按播放顺序给每个有画面的段一个 `{ startUs, previousFirstUs, firstUs, previousUntilUs }`，重复的段也逐次列出。其他情况给 `[]`，沿用旧时间。单位是微秒。当前时刻和 `media.times` 共用零点，两个旧时刻沿用旧稿的零点。如果旧版打开文件时没读到第一张画面之前的声音，这两个零点可能不同。`startUs` 是留白之后该段的开始时刻，第一张可见画面可能更晚，在 `firstUs` 出现。`previousFirstUs` 是 0.3.11 及以前给这张画面的时刻。有负的合成偏移时，这个时刻可能为负。`previousUntilUs` 是按旧时间算，该段最后一张可见画面何时被替换（不含这一刻）。按影片中的段落顺序往后找。遇到有画面严格晚于它的第一段，取该段中满足条件的最早显示时刻。先按轨道原始刻度比较，再取整到微秒。`null` 表示遮挡要保留到片尾。打开按 1 保存的草稿时，可对照 `previousFirstUs` 和 `firstUs` 找到接缝移动处的剪口。按 2 存过以后，重开时不要再挪。 |
 | `media.frame(atUs, { edit, maxWidth, maxHeight, quick })` | 剪辑后的视频在那个时间的画面，是一个 `ImageBitmap`；如果后来又调用了一次，前一次就作废，得到 null。画中画只改位置、圆角、不透明度时不用再解码。拖动改大小的过程中传 `quick: true`：这时只把已有的画面拉伸，所以松手后要不带它再要一次 |
 | `media.play(edit, { fromUs, maxWidth, maxHeight, sounds, onPicture, onState, takesOver, shiftUs, sameUntilUs })` | 一个 `Playback`，见下文；它会结束上一个（传入正在播放的 `takesOver`，可以交叉淡化） |
 | `media.thumbnails(times, onPicture, { edit, maxWidth, maxHeight, signal })` | 对每个时间调用一次 `onPicture({ index, atUs, bitmap })`；如果要由 FFmpeg 解码，给的是那个时间之前的关键帧 |

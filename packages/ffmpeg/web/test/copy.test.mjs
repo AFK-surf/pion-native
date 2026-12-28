@@ -1533,15 +1533,413 @@ test('an open HEVC group after an empty edit keeps its first pictures', async ()
   const out = await exported(name, {}, {}, { decode: 'ffmpeg' });
   const frame = await grey(out.path);
   const original = await grey(at('open265-silent.mp4'));
-  // The demuxer places picture 60 at 1.28 s. The next four pictures
-  // must advance past 60 before the next key picture.
+  // At 1.16 s picture 60 follows the gap. Check the next four pictures
+  // before the next key picture.
   for (let i = 1; i <= 4; i++) {
-    const got = frame(32 + i);
+    const got = frame(29 + i);
     const distance = (ref) => got.reduce((sum, v, j) => sum + Math.abs(v - ref[j]), 0);
     assert.ok(distance(original(12 + i)) < distance(original(12)), 'picture ' + (60 + i));
   }
 
-  assert.deepEqual(await videoTimes(name), [0, 40_000, 80_000, 120_000, ...Array.from({ length: 15 }, (_, i) => 1_280_000 + i * 40_000)]);
+  const { clock, edits, index } = await page.run(async (name) => {
+    const { CLOCK } = await import('/src/engine.js');
+    const media = await load(name);
+    try {
+      const index = media.times instanceof Blob ? Array.from(new Float64Array(await media.times.arrayBuffer())) : null;
+      return { clock: CLOCK, edits: media.videoEdits, index };
+    } finally {
+      await media.close();
+    }
+  }, name);
+  assert.equal(clock, 2);
+  assert.deepEqual(edits, [
+    { startUs: 0, previousFirstUs: 0, firstUs: 0, previousUntilUs: 1_280_000 },
+    { startUs: 1_160_000, previousFirstUs: 1_280_000, firstUs: 1_160_000, previousUntilUs: null },
+  ]);
+  const times = await videoTimes(name);
+  assert.deepEqual(index, times);
+  assert.deepEqual(times, [0, 40_000, 80_000, 120_000, ...Array.from({ length: 15 }, (_, i) => 1_160_000 + i * 40_000)]);
+});
+
+test('an old cover lasts until a later MP4 range replaces the picture', async () => {
+  // ffmpeg -f lavfi -i color=s=64x48:r=25:d=4 -c:v mpeg4 -g 12 -bf 3 -movie_timescale 1000 -video_track_timescale 1000 source.mp4
+  // MP4Box -edits 1=re0/1000-800/1000,440/1000e800/1000-80/1000,520/1000e880/1000-80/1000,760/1000e960/1000-400/1000,40/1000 -out crossing.mp4 source.mp4
+  const bytes = gunzipSync(Buffer.from([
+    'H4sIAAAAAAAC/+1XTWjUQBR+qd22/nbVKmIrxD/wYMturYqCVBHaCgq1Wm1FdOPObHcxMSFJ159LwYsnoT9W+yPiwUO9iWL1pgd/TuJFTx7sRfSm',
+    'FUTBQ32TZNnkpZrdg3hx2JeZl/dm5n3zvXlhAaAhY180cpauAVSA6FGaNaMlCQA1GZNzgKpZTdfzqKtaPssg0BZ8Aoh1ggTiV2xS0Ivqe+GPrQL3',
+    'bLBN5SyOT9pnnT0XCMPHntqJ4mq4L/x5n3n3FY+Eo3ZwZlviDVct23OpxK1knPjYm4t7VNT4xj/csTSIjy3uOGZoLKfgQNbYfOdTe7v7maM0Zplq',
+    'Fiz5HON+z2Oo6x3KOaZy4ROr13LnMjioy2vOon4om5hra2Amz/igLuk3VdkdV76z7DMqjt9btsV8Pq+R3PxvjkscTgI6xNEUPFYeVPLpHcmm5K6m',
+    'ZCIpawbvawnMWDM3h89ubjHLAdwuDrFVXu4oS/Gwa9/E8Lile7P4eHh3pburJNe8uVoDryoqq+rirajfD+xTJWEOQNxQLMMLU0jdGdt0efIWFttb',
+    'tsNhAQ5zeAFpKl18v82zbfH624V8+q//E/2Ce8ed1oLpWeBpoWdfhLIaZQNKE8pulDaULpRTgkecky7WCjf1vX6he4edinQH/S75UpV5a8UjRPis',
+    '8Ml//7/nj/yn9SL/1evws7Mdh5sxDVYBLI6hfEN6PwAsfQuw7Dn6Kf3MFvW2V+NOL9p6f23FemwqhqH669TWnFvkN921dd2pnYoz2amBWHwyWHx2',
+    'Yu3BYlH9VUMjmh5AvBq76Xjq8OU9j2an3794N1Cv/cSMHgrqT4kuTXcZGz+j3y203RL64Ax7gl+QPoBUn9CHUkQn9qOp4PxhYh8h80eC9kLkq8uP',
+    '/NoMw75TH8ClxEOaHk2F3oR8egje6yTeGyTeG8R+guAdI/ZxMn98frwN5eOdCGGZDOGdDPlkfyz/7o93KtF82h/flEH0e0H9yAzhl+CL4BvxtovX',
+    'q2bK5zeErhTGj38h/JJ4o/juJXjHiD2C7wLe+vLxToSwlMJ49nGQ35sk3ii+j5B8pvc7gm/Ee8Xht/x8HgmhK4Xx4+T+jpJ4o/juJXjp/Y7gu4C3',
+    'vny84yEspTCevRDkd5LEG8V3F8nnqHo+HMrnl+J1Xfn5PBJCVwrjx8j9HSXxRvHdQ/BG1fOx+fGuLR/veAhLKYyfJPk8SeIN8g27xV/dA5Z+iONf',
+    'Obktp3K509RZf5oz+XzOzsrtnfv2y807mhI7G02eN7nKFYvDL6kl/15BDwAA',
+  ].join(''), 'base64'));
+  const ff = await engineInNode();
+  const reader = ff.openReader(new Film(new Uint8Array(bytes)), { audio: false, video: false });
+  try {
+    // Range 3 ends at 840 ms on the old clock. The picture at 880 ms
+    // already went by in range 2. Range 4 starts at 920 ms, replacing
+    // range 3 but tying range 2, whose cover lasts to 960 ms.
+    assert.deepEqual(reader.videoEdits(0), [
+      { startUs: 0, previousFirstUs: 0, firstUs: 0, previousUntilUs: 880_000 },
+      { startUs: 800_000, previousFirstUs: 880_000, firstUs: 800_000, previousUntilUs: 960_000 },
+      { startUs: 880_000, previousFirstUs: 800_000, firstUs: 880_000, previousUntilUs: 920_000 },
+      { startUs: 960_000, previousFirstUs: 920_000, firstUs: 960_000, previousUntilUs: null },
+    ]);
+  } finally {
+    reader.close();
+  }
+});
+
+test('seeking near the next MP4 key reads from the current group', async () => {
+  // ffmpeg -f lavfi -i color=s=64x48:r=25:d=7 -c:v mpeg4 -g 20 -bf 3 -movie_timescale 1000 -video_track_timescale 1000 key20.mp4
+  // MP4Box -edits 1=re0/1000-1920/1000,270/1000e1920/1000-2400/1000,510/1000 -out edits.mp4 key20.mp4
+  const bytes = gunzipSync(Buffer.from([
+    'H4sIAAAAAAAC/+1YTWgTQRSexJ+2amvSVhQVWVGkBy1JWyoWREWwFfyp1tZWC2abmTShu+6yu40/F8WLIIjW1v5YKaKXelIUozcVRE+iBw9CDwYU',
+    '9KbiQUH8ebO7IbtvtWsQCmKWzs+b7715M+9nXighZHnCOKamdEUmJEj4CK1OVhuihJDShMYYIWU7ZUVJAy3J6SQlrm/WO0JCWRIg/C//BdxcmN5M',
+    'pv2CoPqooYl9MO82+kydszjwtrNez+8Gesn0en6pl3cRk4wwavD9apikG3ndJSdBsMKSLYvB/Ls1L3kj05QIE0Gmv7LDss72RyaxLkklLYekU5Q5',
+    'OTuAVlrEw1RinKfknJw6nIBJdVo2N3UeeTW1sOVUYwnHlRb0a5JgzUt260aPBPNXuqFTB88zcGL6N2bhRoiQFhhbchxVO8R0vDFaG91QG41EBVll',
+    'vQ0uiSU/fkDfznSqmxduhm72JiFsEuVg1IrEHDBr4OZH6O5cr7K0BoTSF2dLydPg7LnVoU1A33LpmRsIckeqoq7ax+StusfQLH/YG3P1umH6Kned',
+    'G9xv4K6X8fx6l43V2OOVXNwU6SL9D9CtjlRtgHTOxXWZvV4JbQ20Jmi7oPXw5wXaGWgTPO5BJp5/x6ynwh4X8rfGmgefA99xR2rfsPcM/WVrss+Y',
+    'a8X9ivvNxH47dCOu2LEMcV52jJB5kAfz2yD8oQ6VQ46VQ1WquA3wNRABLAxY5RZCqgCr+gQlB7BFgBGxnxq8xnfJzBz5t9JZz+E3gCaqquSsjWtT',
+    '1g+I1dcNRTHrtWgKm8kMBS8BBW891Lt6ONBVGUCAbpMQ5GMgE4rtObXx7sfMq8dTJ5bJX+FVGHDTDxAdyOxVV70HPkj5BxOcPp+l9+H16CUk1svp',
+    'gRiiEb4v5pa/gPBBJD+I8A6kfwjhF5H8RYR3Iv3DCB9B8iNuPGe5pYVbbjRLYWxVTsBWvAtkxmKeFQ9PN7rvJXTecXTecYQnP4Q/O+UnI3WHnPik',
+    'iuibbrrtA/IX0ufnv/Ys8hfCffwH9m7my4uzBdt72GPdYY91Rzw8Xei+o+i8o+i8Ywg/iO57CeF+/kvec/vrMsL9/NeG4hvnn4//wN6n+fKiwuN7',
+    '0GPdIY91hzw8+1F843wdRufF+dqF7ovy1dd/B5H+MYT7+S+puv2F88/Hf2DvJ3y5svD4HvBYd8Bj3Qsenn0ovv3eW5yvHSi+/d5b7L9OpN/nvfX4',
+    '7wDSj/PPx385e9dEah6umPoypbyW75/NfPsTe497bDnusfdlD89/Xy/DxXo5o/UyXKyXM1ovw8V6WUi97Eb63flHmvi/fbfryk5GU6KwLSUxoVVT',
+    'aH+cUeFIykgKza1btgp1jbWR9es0ltaYxESdkZ9Ru9TGTRYAAA==',
+  ].join(''), 'base64'));
+  const ff = await engineInNode();
+  const reader = ff.openReader(new Film(new Uint8Array(bytes)), { audio: false });
+  try {
+    // A search on decoding times alone lands one group too late and
+    // retries from the previous edit, reading 40 pictures instead of 6.
+    reader.seekVideo(2_130_000);
+    assert.deepEqual(Array.from({ length: 6 }, () => reader.readVideo().ptsUs),
+      [1_930_000, 1_970_000, 2_010_000, 2_050_000, 2_090_000, 2_130_000]);
+  } finally {
+    reader.close();
+  }
+});
+
+test('an MP4 probe can find the first sound packet on only one clock', async () => {
+  // ffmpeg -f lavfi -i color=s=48x32:r=10:d=10 -f lavfi -i anullsrc=r=8000:cl=mono:d=12 \
+  //   -vf 'setpts=PTS+14*gte(N\,68)' -fps_mode vfr -c:v mpeg4 -g 150 -bf 0 -c:a aac -use_editlist 0 \
+  //   -movie_timescale 1000 -video_track_timescale 1000 slow68-1400.mp4
+  // MP4Box -edits 1=re0-1600/1000e1600/1000-1780/1000,6850/1000e3380/1000-480/1000,0/1000 -out edits.mp4 slow68-1400.mp4
+  const bytes = gunzipSync(Buffer.from([
+    'H4sIAAAAAAAC/+1YXWgcVRQ+sz+pJLuTidlgKNFObR6ktGk2Da1/1NVCG4uVNk1iKlo7ydxN1s5klrmTFS2IqEgqVPrkgy+CFqEiUpXmoT40lOKj',
+    'Dz74JGmprfqkIOKb6Hdn7jp3p7v5eSlFe8nHPffcc+49e/7uECLqKwevVivcc4lSJGZgyK0OF4nonrLPGFH7Ztfzalg7bm3WpoaR/oVox3HSSPzF',
+    'Q2uUSq5LtOJIE2WfCHzrBOgXghPhnWmx8fPkzrfi0zoLt2iu5d5BwAyXjzM74JiHmcOD+O620t8YkW7bH0QbL0e0di0+M/Oha1cscZJrN/PJtrPj',
+    'V8LF9lnb8es7tYrNVMkJrL0Ra852mJDJHHArc2UQhZobHqqa329He322z8rKz8vN+44Z0Zl2Hkw5oJd5wG1F5lsEtNbCRcIhJo1gHqlLdD9j1aZ3',
+    'FQeKjwwUB4umW2Uzww0avXAP0RjjNg9/8D5h/B6zK1zk4eX0ZHYHDjov8uLCqe7oVs2kK6cXaFx7O1PYi+WXDde0aSnIGFWLV6WVAoWpwI9CI88F',
+    '9TAPwrCJkZVyN4CnAOm17A+YN8XrcBTgFa54QeAz8KYlLy95aTmnlPMFLyPpjCKTVfgdCj+n8LsUfrdy933yDkH3KvL3K/IPxLR2Fra+pkRB/LZ+',
+    'eddd3BlY4MG0J+OD2LUfBD4BfkV6bAWeB94HvoO4DhwA3gEuA78jBQeAlwHo5K8T6ThDfxZ4HYCe/jnwDbCM9ofc6dwDICc6FwHoG9A3jiGV8iu0',
+    'z1RkHtq20ii1dbft9LnWLXBTibST1KwFcm9+TpU8grUdt8D0mGyBBncbDl1D+0v3yvbnJ9rfFNqfdctP0siQpoqx9d9m1idKsVDqCdlfvwHBbDbb',
+    'szBxk6IWFbckuStcoLQkIXMsqubQKjE/pLSZVKLNmDFPO5Mo8ZeAHtka7uL244xSzohT+ykAZdmBsuxAWXa8C6Acc4hfDqWYQ+xyKMXcTyjfBwHk',
+    'Qf4D4HuU7L0Anigdaa5DT/8IuAigFeh/onyHAJRG56cA9A3oG6PAm8B7AM6hjXymaouk8T3HqedN+Bj38akZ8XDWdzSZPWK25u1A5P9RlwX1Otis',
+    'FiUK2beqVUctzG2V6KOo/1zgeWHhWaFyWEB4uct4uXfj4d6Jj6QXXWxi6ysyNmBaNJY+zpz0fnQvnV78i+iLLcpCWzx8bf8lMB8T9OhSRC+nqOFj',
+    'gFKDJV3rNTcICMEjitLYUkyPK/wJhf+c5NfPqJ8zqcgcVXRnj2+5WqcPt9AdVXSb2ZOUX8021Z6k7mq2qfYkddfjq6RuM9ta2ZPUbWbbneCr9cZR',
+    'tSepu5ptqj1J3dXiqNqT1P2v5HxSPjjf9dtKOdzKD63uXUu8bqd//m+5tN6eoMo3A96aR8V/IZ7m3kGGz01zX8Vh5iHfs+enmW2+Uglmzf2Hntxr',
+    'Du0aGNy93Wc1nznM4oz+ASERBDTcEAAA',
+  ].join(''), 'base64'));
+  const ff = await engineInNode();
+  const reader = ff.openReader(new Film(new Uint8Array(bytes)), { audio: false });
+  try {
+    // On the old clock the long hidden run exhausted the probe before
+    // it saw sound. Its zero was the end of the empty 1.6 s edit.
+    const edits = reader.videoEdits(0);
+    assert.deepEqual(edits, [
+      { startUs: 1_600_000, previousFirstUs: 0, firstUs: 3_078_000, previousUntilUs: 1_780_000 },
+      { startUs: 3_380_000, previousFirstUs: 1_780_000, firstUs: 3_380_000, previousUntilUs: null },
+    ]);
+    assert.equal(reader.readVideo().ptsUs, 3_078_000);
+  } finally {
+    reader.close();
+  }
+});
+
+test('a hidden key picture in a short first edit cannot prolong a cover', async () => {
+  // The first 6 ms fall between pictures. The next edit starts with a
+  // picture at 6 ms, earlier than the hidden key of that first edit.
+  // ffmpeg -f lavfi -i color=s=64x48:r=25:d=4 -c:v mpeg4 -g 4 -bf 3 -threads 1 \
+  //   -movie_timescale 1000 -video_track_timescale 1000 black.mp4
+  // MP4Box -edits 1=re0/1000-6/1000,1631/1000e6/1000-800/1000,40/1000e806/1000-840/1000,421/1000 -out short.mp4 black.mp4
+  const bytes = gunzipSync(Buffer.from([
+    'H4sIAAAAAAAC/+2XS2jUQBjHZ/u2aq12bWtb2igiq2jZraVF8S20KlZUrKj4Sndm7WLShCRdq5eCCJ4EbdXW1oOgQnsrPupRFNGTePHWg4oHvQoe',
+    'BB/1m0m+fU2VuXkx7D/zfZnJbzb5z3zLEkIaEt55O+laJiEFhLegFtNujRFCyhIOY4SUrjYtKwW5YaZ6Kck5Cj8TUtJHQoR/Mkcod1R+vo389SgA',
+    '5iHP0c9CfNw7K+Ys5B2fjnQlMzSYl/x9njnn5aeoSDcx6rnQtjLD9fCBOBg+p/x7CzU4RYJ4FwDv+3HxI5MmdQg0k871Thbd6X4hknW91HCwJ5Wk',
+    'LHvkYcitXXofNRgfU3zKTPYlIAinTAHN/vorqd/XQB2WyHq8Bf2OoflxcZPr9RgQv3M9l2aNeQOGpv7wivgLiRJ4NCExomqvnoq3xZpjG5pj0Zhm',
+    '2uxMa84dtbOzcO5mLnXFA3fCqWirtlgkC+EFV3wthlccmvoCp8eTVf6sIa3s7ZUy8rqgqCRcuxXyBznzlITAd1Jp664dfE2ucI/n+N4EYD696wnf',
+    '8HGo8IiEJuKZ6+uDvkjQ3sE19D//J/mAv6/FMQDLE32qC/oL/H1HykEVoCWg6qC/EbQCtAq0BtQMagG1gTaCtoB2gDpAe0D7QAf59gIdA50E9fC1',
+    'APPGMzXG3z5BO48vYT8O3YNxF7KWOw0qRjQYh/qf/7u81fXiVuAP5KXd8HN1AkJYC+VNhMyHy/M/gL3PCVl4F5bUJbig91OP1+yjJhMtP5Zn12eo',
+    '6Y5u20Z2rVub9H8cVk56liXqry5uFnUUClgCClg71C8oOKUXTeiEroekshSa6crTBy5ufvJl+t3LmcF684c5V/g9a/wSxfHTV9/TWRFcO41BcAVR',
+    'YVXUEKKGETWch6pWRV1H1A1E3chD1aqibiJqBFEjeag6VdQoom4h6lYeqkEVNYaocUSNZ1CdPF/8XtVBJEhWIqpKFTWEKMlKRC1VRV1HlGQlompU',
+    'UTcRJVmJqGWqqFFESVYiql4VNYYoyUpERaYizxpnvs1YH82nV6Z/tc0V/uQDbyNqItoyKK5M2H4AqMvCQdV1hZtXthJRS1VRuHllKxFVo4rCzStb',
+    'iahlqijcvLKViKpXReHmla1EVMRWdBA3r2wloF6Jgqy6rqQ6nLYSUWFVlFSH01YiqloVJdXhtJWIqlVFSXU4bSWi6lRRUh1OW4ko5YKcX4fJRv6X',
+    'dbdrdTH4e6Z1JA2m7Xcs2h9nVDuX9Hq1zv3bd2otbc3R9nUOSznMYLrLyG8hobUOCQ8AAA==',
+  ].join(''), 'base64'));
+  const ff = await engineInNode();
+  const reader = ff.openReader(new Film(new Uint8Array(bytes)), { audio: false, video: false });
+  try {
+    const times = reader.pictureTimes(0);
+    assert.equal(times[0], 6_000);
+    assert.equal(reader.firstAt(0), times[0]);
+    assert.deepEqual(reader.stayAt(0, 0), { fromUs: 0, untilUs: 46_000 });
+    assert.deepEqual(reader.nextTo(0, 100_000), { before: 86_000, after: 126_000 });
+  } finally {
+    reader.close();
+  }
+
+  const name = 'hidden-first.mp4';
+  await writeFile(at(name), bytes);
+  const out = await exported(name, {
+    covers: [{ startUs: 0, endUs: 100_000, x: 0, y: 0, width: 1, height: 1, look: 'plain', colour: '#ffffff' }],
+  });
+  const { stdout } = await ffmpeg('-i', out.path, '-vf', 'scale=1:1,format=gray', '-fps_mode', 'passthrough', '-f', 'rawvideo', '-');
+  assert.ok(stdout[2] > 225 && stdout[3] < 32, 'the first picture past 100 ms should be black again');
+});
+
+test('uneven picture intervals keep the export rate across MP4 edits', async () => {
+  // ffmpeg -filter_threads 1 -f lavfi -i color=s=64x48:r=24 \
+  //   -vf 'geq=lum=16+2*N:cb=128:cr=128,settb=1/1200,setpts=PTS+24*floor(N/6)+1200*gte(N\,37)+600*gte(N\,60)' \
+  //   -frames:v 96 -fps_mode vfr -c:v mpeg4 -enc_time_base 1/1200 -g 12 -bf 0 \
+  //   -movie_timescale 1200 -video_track_timescale 1200 r24-jumps.mp4
+  // MP4Box -edits 1=re0/1200-149/1200,1/1200e149/1200-1800/1200,662/1200 -out edits.mp4 r24-jumps.mp4
+  const bytes = gunzipSync(Buffer.from([
+    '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',
+    'oObX3CFN/APH1HZzjRwAAA==',
+  ].join(''), 'base64'));
+  const ff = await engineInNode();
+  const reader = ff.openReader(new Film(new Uint8Array(bytes)), { audio: false, video: false });
+  try {
+    // Moving the second range changes the guess from 48 to 11520/691.
+    // Only 20 of the 26 pictures would survive an export at that rate.
+    const { fpsNum, fpsDen } = reader.info().streams[0];
+    assert.deepEqual([fpsNum, fpsDen], [48, 1]);
+    assert.deepEqual(reader.videoEdits(0).map(e => e.firstUs), [40_833, 154_167]);
+  } finally {
+    reader.close();
+  }
+});
+
+test('the first visible key picture of adjacent MP4 edits can fill a cut', async () => {
+  // ffmpeg -f lavfi -i 'color=s=64x48:r=2:d=5,geq=lum=16+20*N:cb=128:cr=128' \
+  //   -c:v libx264 -preset veryfast -g 1 -bf 0 -threads 1 \
+  //   -movie_timescale 1000 -video_track_timescale 1000 tiny.mp4
+  // MP4Box -edits 1=re0/1000-1975/1000,1025/1000e1975/1000-1500/1000,3000/1000 -out adjacent.mp4 tiny.mp4
+  const name = 'adjacent.mp4';
+  await writeFile(at(name), gunzipSync(Buffer.from([
+    'H4sIAAAAAAAC/31VXWgcVRS+m03SkAgGGtEHlWutpYVkM7MbtsnG0fw0NoLBgLS1oK53Z+5khp2/3Hv3r6itUiRvPtSfB6UvfZCCPqmkeZCqBATz',
+    'oChCAkpSqa1SbbEEjUo7nju7yW5i0mHPvefe853vnDnn7C5CCJuiEtjcdxFqQnIHSZKirrpBn4oQajMZpQjFuev7RTg7btEy0KYn/gtCHa+jGJKf',
+    '+hPbjNp6HkJ3fJrgc1Ywkgf9OZGPYsal4eqzh96ss0FcdOc428aVixIdFWoIDvt+6nBRj71rFqHmWNU3/jXEuVDVm9pdwyagYNfYrg67Z47MR4ce',
+    'y3DYuqVoG7QReRTO/jjxDIdKTOwT1/ZMULqKbkTamPJeo2q732DUbHiluwrMwVU9VuAi54A+xwU3GjDnZSN3KIssgoLGYR9fR9zzFODTakIdSKiK',
+    'ih07V06m+xo87gtDWHsBNRozOtvDS6hrCvYPLrzx4h7Znia5tLXFULN1/e6FW2tr0qkzIDyoJSClKydYrdKtB9aJuYi6sJ5oO2yrsivwQnq9Kxsc',
+    'NcyG/ijgTjQkCrYmORn7tsgjNWm86+dC9+t+8XPVvFqfBimAvAvyOcgVmIoOECjormOAJQVDyEk47tJol89DjV2HSWEkCJzGmnfb1THbe174ftRV',
+    'EjlH3YHym1D+g1D9FCTykwtGeJHnW1vC8PgPY79+emVpfPbt7kW89PD1G7I1uAfrPqNYBZWlVKUfp1SqDpgDYBhPAKB3YnLscE8fHj46CkiD6mAY',
+    '9YOKQ02Bk4qS6kkqyRRcWkIEmd7eUqmUkMPqO8RL+GyqV0ZJWMJ1AOMHwvY9nsE6yRFdUzEMJKwGzTm+ntfUjJJRMPGIU+FUU8qpjFJW1RR2qWbR',
+    'MuaFHGhJHPAKOMGaZYamJhRwggW7dpkaWckIOs0y4k1RTU1j3WK+S7LgqmLBqOPYHBD95X5DF3ClT7twNCgxTvge0KvdqopNwkU24Hk7kIgqwXSQ',
+    '9U2TUwFwYTFw4GB0fD9PLDhk63fcsXVav1Cwx6IQuu0SIdOwPUGZQwAE9zmnwEglq/tuQCS3DhWCny3bAwoAMiIxJiMulVQlak9ZIgAtTytgBraq',
+    'koVfABlbpx7VC0LrU3DkLSvCKLfAg+mazkzswteHUhmJmVoylVDwtAyuKYk0qIHkiXZS1tIDoHBBA60P2wHUFPoHJQduMg3tksVHp+TU0pnTzRcv',
+    'hy0rt1cHs6WPbv/75Sv2WyOFpdaPv/uj82Zu/ncA7aEzr8VO/hZ+cSRc/PPQg4+Hyy/NXauw+e9X0ge+emxucPWBtSrqdEtYQ418G4Yv37z64c8L',
+    'u4+dWnx//z+Xb3xTurSVa+izbVArW7kGz4S3/lo4O/tO98QL8dx7566duTi8/Go1+TrXvuX/p/V37Q03qDqmT24L2pTVwI/3bh9vU1ZDz4ztmHud',
+    'a4TugMrIP9cnuT9B4U8FP2E7FE8y3yjAaOGSLSx8eHJ4FCfTCeVgD6NFGH9KOEX/AdMoVVO3BwAA',
+  ].join(''), 'base64')));
+  const packets = async (path, ...options) => {
+    const { stdout } = await run('ffprobe', [
+      '-v', 'error', ...options, '-show_packets', '-show_data_hash', 'md5',
+      '-show_entries', 'packet=pts_time,data_hash', '-of', 'json', path,
+    ]);
+    return JSON.parse(stdout).packets;
+  };
+  // The edit begins 25 ms past picture 2. Picture 3 comes at 475 ms
+  // but fills the screen from the start until picture 4 at 975 ms.
+  const source = await packets(at(name), '-ignore_editlist', '1');
+  assert.equal(new Set(source.map(p => p.data_hash)).size, 10);
+  const five = [0, 975, 1475, 1975, 2475];
+  for (const [parts, times] of [
+    [[[0, 2_800_000]], five],
+    [[[0, 100_000]], [0]],
+    [[[42_000, 600_000]], [0]],
+    [[[0, 2_850_000], [0, 100_000]], [...five, 2850]],
+  ]) {
+    const out = await exported(name, edit(parts));
+    assert.deepEqual([out.plan.copy.possible, out.copied, out.fellBack], [true, true, null]);
+    const copied = await packets(out.path);
+    assert.deepEqual(copied.map(p => p.data_hash), times.map((_, i) => source[3 + i % five.length].data_hash));
+    assert.deepEqual(copied.map(p => Math.round(Number(p.pts_time) * 1000)), times);
+    assert.equal(out.lengthUs, parts.reduce((sum, [start, end]) => sum + end - start, 0));
+  }
+});
+
+test('a key picture with earlier visible HEVC pictures cannot fill the start', async () => {
+  // ffmpeg -f lavfi -i color=s=64x48:r=25:d=2.2 -c:v libx265 -preset veryfast -g 12 -bf 3 -threads 1 \
+  //   -x265-params pools=1:frame-threads=1:open-gop=1:b-adapt=0:scenecut=0:info=0 \
+  //   -tag:v hvc1 -movie_timescale 1000 -video_track_timescale 1000 open.mp4
+  // The key picture at 560 ms is decoded before the ones at 480 and 520 ms.
+  // MP4Box -edits 1=re0/1000-1060/1000,460/1000 -out leading.mp4 open.mp4
+  await writeFile(at('leading.mp4'), gunzipSync(Buffer.from([
+    'H4sIAAAAAAAC/+1WX0gcRxifuVN7Gq3X9Cr3YMKmnGJKlDtblZRSLiqJYgrSYKxQyO3d7nGLu+6xu15tSNKIIcTggwSFvMVICAQKJoG8tC9WJPiQ',
+    'h1wJ9DX3z+QhhPRBMBi5fDO7d7c7tdLHFrrctzPfn/lmfvP79uMQQs1x48ekpKsKQi5ERpBOJflFCCHkiWuiiFDNVUVVU6DLSiohIMfjfolQVQBh',
+    'RH6VBzujWD2M9n1cCFU/MDR+HObfG+N0TzdxvPjua6mSDfZF+++z577kFaRqQBQMHcZmUdaNygqSFz8x11YfVQSJhwmnCHth96yOrFOlPSHIWsmT',
+    'kgTRHnkWdHWAnxBkkcRUPVOkiThMfCmFJrUfMyCYvmZBE+M2GPWTmsxZB1zQjagM01rd0AVbzNtEKhb6m6sgwINoAMaBUsQnp/lUrDvUETreEQqG',
+    'OFmKTnV2d9lW+ItFeE9C1j6MIzCdp+bDb9C73e1thBrdS7CPP4zrcbFIAtwkwk1+hxcXam+D82gvxoxniZtpGhubOL2CEx5ioK+N8DJE1/Tj3/Sn',
+    's7BHXVwSZYrBm+T1pAWIiC9qaBZbDcnSQXWDMlkC3gPSBtONWMXeY/mGrXGD0Utr2/73/yv8UzY9AIVe4rHasteBNIF8CtJB4iAmVukg5kdjjWTN',
+    'B9b8DcSdtxU5qQsfqTOQRmskchDkI5v4Gf2/Eg93F1Mrd1fzEK7iCnSuMwjVwt3V/gn2Pl0w6LfEeb1+PxHOGv/RnByFnxQM0ijHFJGO5Dlib4rQ',
+    'SDU+mZTtLemYZHbewD1DVWnT4+liWg/QneLQnXqgOX0OLeIXBZwEWxteOXT5dctocfvWT+e65PuEZxd+emQwU8+9enuBxBxw4ef9i1Pc4NxXl2kZ',
+    '4OeB3UuzrpvXL5X0+KPd3mqvqX8Iy8M3Ri72B7m8maABEqy1jJwbnj5mpmiAJXe3/vg9UMeZa4gh2z665fGFTYPvM/xzcMwz+5h7Hfi4uOPqmtv5',
+    'tZkEHsSZ3pZvR5+VTtPgxZlWmipipQJDlKZatc4H55kmcPJlOJl1gDNUhpO5Q+BcK8PJbDJwllg42V4GTtZ5BjA4zkDgRAicyF/gZNconKEynKzz',
+    'ZsDguBkCJ+NkJ9fvgJNj2MlRdoJlOGlkwnlVhpNj2cmx7OSyLJz5vdnJs+zkWxk4eZad9AknnPy6o9jyd5xw8gw76QjLToFlp9DKwClE2WJb3Zud',
+    'whoDp3CXKbYCy076trPYNp3sbDLsbDLfTvr+4siWd3Vm3oIDEcv2C/uS/I8c1NVvRPgvxZ2UZJEb1lRhMiYK3A+SkeBODZ/o4zq7O4I97ZqY0kRZ',
+    '5HURvQdFzjP+ngoAAA==',
+  ].join(''), 'base64')));
+  assert.equal((await plan('leading.mp4')).because, 'hidden');
+  // MP4Box -edits 1=re0/1000-580/1000,460/1000e580/1000-480/1000,1040/1000 -out leading-two.mp4 open.mp4
+  await writeFile(at('leading-two.mp4'), gunzipSync(Buffer.from([
+    'H4sIAAAAAAAC/+1WTWgTWxS+N2lrWluNGiWLPhklLVVsSapteSIS26AtKhSh1oLQTDITMjjTCTPTWOX5h5vXh4siFt7OKiIIgm7c+FBqKdKFCyOC',
+    '2+avuhBxU6hoiefemSQz1youn+CQM/ecc8/9+c535hCEUHPCOJeSdFVByIXICNKppPaFEEKehCaKCNVdV1Q1DbaspJMCcjzudwjVBBBG5Fd9sDOK',
+    'tcPoh48LodonhsafAf20cYae6SYTb08dlKq7wbnox+eseS55BakZFAVDh7FNlHWjerYrAgtfmGvxIpzjNfXaXYog8aBwirBWHjyzQ/PUaE8Kslae',
+    'SUuCaI88Cbbaz48Jskhial4r0lgCFF9aoZvarxwQzLlmQRMTNkiN45rMmXrNDd2IyaDW64Yu2GI+JdPx0HfSQpIQRP0w9pcjth7j0/HuUEfoz45Q',
+    'MMTJUmyis7vLtsJfKsF7HHbtwzgK6hR1b/+IvqyurCC00T0D5/jDuBGXSiTATSLc5Ld9+kb9LZjc1YsxMzPDXd02MjJ27AFOeoiDvhbCtyG6LoKf',
+    '6S8n4YyGhCTKFIM3xespCxARX8zQLOaaUuWL6gZltQy8hzAM6kK86u+x5gatcYGxy2vbfs//L+YnbHYACr3MY63lbwDZBrITpIPEQUy8+kWbH401',
+    'kjXrLP0jxJ23FTmpCx+pM5CN1khkM8gmm/gZ+1eJh9zF1Wru6p5CKuBb9IwiVA95q18Ff58uGPRb4rxev58IZ40/pZOr8OOCQRrliCLSkTw77E0R',
+    'GqnGp1KyvSXtkcwuHLhnqCptejxdTOsBulMCulMPNKe90CIeKzBJsLXhB39c/tAyXFq5eWm0S35IeHbhlzsGso3c+09/kZj1LrwYmZ7gBq4duEzL',
+    'AC8GVi9Ouv7952LZTjxa7a31mvYGWB6+PnQhEuQK5gZNsMFcy9Do4JU95hZNsOTu8ptXgQbOXEMcufbhZY8vbDp8u/H94Ihn8jn3IbCl9NnVde3z',
+    'f80kcDPO9racGH5dvk2TF2db6VZRaytwxOhWs9b94D5XCJxCBU52HuAcrcDJ3iFw/q7AyS4xcGZYOLleBk7OeQdwOO5A4EQJnOg3cHJzFM7RCpyc',
+    'MzPgcGSGwMk62clHHHDyDDt5yk6wAieDTDjvK3DyLDt5lp18joUztTY7BZadQisDp8CykznkhFOYdxRb4Y4TToFhJxNl2Smy7BRbGTjFGFtss2uz',
+    'U5xj4BTvMsVWZNnJ3HIW25KTnSWGnSXm28k8nB5a9s5enbLgQMRte8L2k/+UA7p6XIT/UtxhSRa5QU0VxuOiwJ2VjCR3ZPBQH9fZ3RHsadfEtCbK',
+    'Iq+L6CvCTeFkqgoAAA==',
+  ].join(''), 'base64')));
+  assert.deepEqual((await videoTimes('leading-two.mp4')).slice(0, 3), [20_000, 60_000, 100_000]);
+  assert.equal((await plan('leading-two.mp4')).because, 'times');
+});
+
+test('an MP4 edit with no picture leaves the only visible range on its old clock', async () => {
+  // ffmpeg -f lavfi -i color=s=64x48:r=25:d=4 -c:v mpeg4 -g 12 -bf 3 -movie_timescale 1000 -video_track_timescale 1000 mp4.mp4
+  // MP4Box -edits 1=re0/1000-2/1000,821/1000e2/1000-800/1000,251/1000 -out edits.mp4 mp4.mp4
+  const bytes = gunzipSync(Buffer.from([
+    'H4sIAAAAAAAC/+1XTWgTQRSeNOmPP9WoVcRUWLWHHmxIalUUREWwFRRqtbWVqlkzkyZ01112t/HnInjxJGhjtT9SPHioB0EUoxfRg+hJvPQiRZqb',
+    'XkTrRUFE3+xuyO7b6CYH8eLQNzNv35uZ98335pUQQppTxnk1oysyITWEjyDtstoRJ4Q0pDTGCKl7KytKFnRJzqYpcbXgB5CNJED4X6kF3F5Y30P+',
+    '2GrgzJChicMwHzSGzTOD3PC+v+1EaTc4l/z5nLLn8i5mqjFGDR3GVibpRulsLsGt1tqgAN13a16ryjQjwkSQabl7WH6794WptKWppBUt2QxlTs8+',
+    '0JUu8QyVGPepjciZMymYNGVlc1NnyC3UsjVTjaUckJaOaJJgzUNzunFagvm8bujU4fMGSMz+5lr4JcRIF4xdRY9VB8Vscls8Gt8RjcfigqyyoQ7X',
+    'irU/f0Lfy3Sqm4A7oQvtFlaYSiNc6vLZWrjWwP0F6B7dXWWdGhAaZq80kNc1obqm8G7QH7jOqQvw+w6roq7aYXJpOm1oFh/2xvx43TC5KsLhUFth',
+    'OpMsfd9i21rt8XYxb/7r/0Q/Z78n3jogPYs8LbLti0HWgPB3HAXZCbIfpAfkJOcR1iQd79JMfXvke4SseeAO+F1wpCq19wr7CPdZ6ZD//n/PH/hP',
+    'KiX+62vh38t6mDaC/IBU+EjIkndA72tCGp8Ssuwe+Ikj1OD1dkBm5sjbBmdthXqsiaoqOevU5oxVzFvuGopi1k7RXGzWQCg+KSg+26H2QLGo/yKD',
+    'EUwPSbgehnw4cfjSrscL+fmXcxcj8nfI6Gtu/TnSA/keddMn8JsG2zTXrxboM0K6hwhJDHH9WgLpyH404V4/iuw5tD7nthcjX1N95NcLFMZu5SJs',
+    'xbtAfizh+eLx6Ud4b6B4b6J4byL7cYR3HNkn0PqJ8nibq8c76cEy5cE75fFJf1vx1RnvTKz9lDO+GRXp9936kQLiF+Hz4RvwdvLPqwvV8+tBVwnj',
+    'xz4jflG8fnwPILzjyO7DdxFvpHq8kx4slTCefuLm9xaK14/vIyif8fv24RvwXjb5rT6fcx50lTB+DL3fMRSvH98DCC9+3z58F/FGqsc74cFSCePp',
+    'c25+p1C8fnz3oHz2q+ejnnx+xT83VZ/POQ+6ShjvQ+93DMXrx3c/wutXz8fL411XPd4JD5ZKGB9E+TyF4nXzTXbyn7QHdOUQg59ywv6MxIRuTaEj',
+    'SUaFsxkjLXR2790ntG+Lxra3aSyrMYmJOiO/AMoUY7cpDwAA',
+  ].join(''), 'base64'));
+  const ff = await engineInNode();
+  const reader = ff.openReader(new Film(new Uint8Array(bytes)), { audio: false });
+  try {
+    // The first 2 ms contain no picture. Their hidden key still precedes
+    // the next edit in the index and would hide its first two pictures.
+    assert.deepEqual(reader.videoEdits(0), []);
+    const expected = Array.from({ length: 20 }, (_, i) => i * 40_000);
+    const read = [];
+    for (let p; (p = reader.readVideo());) read.push(p.ptsUs);
+    assert.deepEqual(read, expected);
+    assert.deepEqual(Array.from(reader.pictureTimes(0)), expected);
+  } finally {
+    reader.close();
+  }
+});
+
+test('the old MP4 clock can put a picture before zero with signed composition offsets', async () => {
+  // ffmpeg -f lavfi -i color=s=64x48:r=25:d=4 -c:v mpeg4 -g 12 -bf 3 -movie_timescale 1000 -video_track_timescale 1000 -movflags +negative_cts_offsets neg.mp4
+  // MP4Box -edits 1=re0/1000-40/1000,40/1000e40/1000-480/1000,1040/1000 -out edits.mp4 neg.mp4
+  const bytes = gunzipSync(Buffer.from([
+    'H4sIAAAAAAAC/+1XTUwTQRSexQIVRaogMcJhUQ4chLRIMJoYNCaAiSYIImBQu3amtGGX3ewu9edC4sWTiYDInyEcPMANNaI3NTF6MsaEg4YD9aQ3',
+    'fy6aeKhvtm3YfYtsezBe3PTNzJv3ZuZ98715SQkhYtS8psUNtYmQAsJ7EAWkUdGaQoQQf1RnjJCiD4qqJkCXlUSMEse35TOs9ROB8N/6Jzi9sH6M',
+    'bPoVwJk+U5cGYdxvDlpnbuGGT731F9Z3g3PJ5udseC5vgpYaZNQ0oK9jsmGun03qLLHWCklCfIH0uFBTaFyCgajQje6hbL77paXUx6isZy2JOGV2',
+    'z3Ogq+3SEJUZ9ymsUuJDURhUJBRrU3vItTRtq6Y6i9ogbR/WZTE99q0a5mUZxmuGaVCbz1sgMfGHa+GXECTt0LdnPcpPSYlIc6ghdLghFAyJisYG',
+    'mhwr9qRS0HYzgxoW4DZofC3iTksphUstWymEaxWWvkHzeLE8faog+ldu+cmbAl9RRaAF9IeOc4oEft8BTTK0TJhcKi6bepqPzMb8eMO0uMrCoWme',
+    'hIUIzGfwHbRB5f1VvkMqlXr/X/8negd/Txm9CdIzy9/WjL0EpBJkH0gDyBGQVpBOkIucX1gTsb1LK/UzPd/Dlx4L98Hvui1VaWavgIdwn102+e//',
+    '9/yB/4i6zn8xiL8GhlA/SoDDEqga2z4Cve8IKX1ByI4H4CcNU5PX2z6FWT3/auy1FeqxLmmabK9TB+LpYl67aKqqVTsla7FVGKD4RKH4HILaA8Wi',
+    '+LsCRjA9IoFi6JYD4TM3jj75trz2anWkSvlFyPyoU3+OdGG5U9v/BfzmwDbH9dtJ+gwyf4CQ8ADXR8NIR/azYef6MWQfR+vHnfZs5JX5R34nSaHv',
+    'UEdgK94IyxNh14zLpxfhvYvinUTxTiL7eYR3Ctmn0frpjfFW5493xoVl1oV31uUT+7nzhz3ehWDjJXt8CxrSl5x6VxLxi/B58A142/j07mT+/LrQ',
+    '5cJ4z1fEL4rXi+8+hHcK2T34zuKtyh/vjAtLLozHnjr5vYfi9eK7C+Uzft8efAPemxa/+efzuAtdLoz3oPc7geL14rsP4cXv24PvLN6q/PFOu7Dk',
+    'wnjsqpPfWRSvF9+dKJ+96vmYK59f8+mK/PN53IUuF8bPofc7geL14rsX4fWq51Mb492bP95pF5ZcGO9H+TyL4nXyTY7wv7QnDfU0g79yYmtcZmKH',
+    'rtLhCKPilbgZE9s6jp8QG5sbgofqdZbQmcwkg5Hf9eJQdi0PAAA=',
+  ].join(''), 'base64'));
+  const ff = await engineInNode();
+  const reader = ff.openReader(new Film(new Uint8Array(bytes)), { audio: false });
+  try {
+    // The old reader replaced the negative minimum at the next picture.
+    // A cover must follow the time it actually gave each picture.
+    assert.deepEqual(reader.videoEdits(0), [
+      { startUs: 0, previousFirstUs: -120_000, firstUs: 0, previousUntilUs: 0 },
+      { startUs: 40_000, previousFirstUs: 0, firstUs: 40_000, previousUntilUs: null },
+    ]);
+  } finally {
+    reader.close();
+  }
+});
+
+test('seeking again across HEVC edits forgets the time of a buffered picture', async () => {
+  // From the open265 sample above, with a long final frame.
+  // ffmpeg -i open265.mp4 -c copy -bsf:v 'setts=pts=(PTS/512)*1000+38812:dts=N*1000:duration=250000:time_base=1/60000' -video_track_timescale 60000 -movie_timescale 30000 short0.mp4
+  // MP4Box -edits 1=re0/60000-19000/60000,38812/60000e19000/60000-51000/60000,84812/60000e70000/60000-46524/60000,38651/60000 -out edits.mp4 short0.mp4
+  const bytes = gunzipSync(Buffer.from([
+    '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',
+    'oEj0D0uIpbwOCwAA',
+  ].join(''), 'base64'));
+  const ff = await engineInNode();
+  const reader = ff.openReader(new Film(new Uint8Array(bytes)), { audio: false });
+  try {
+    reader.seekVideo(316_666);
+    for (let i = 0; i < 20; i++) assert.ok(reader.readVideo());
+    // The second range keeps two pictures. The third goes back to the
+    // first key, 161 track ticks into the range. Its DTS is 555817 us.
+    reader.seekVideo(1_166_668);
+    assert.deepEqual(Array.from({ length: 4 }, () => reader.readVideo().ptsUs),
+      [316_667, 333_333, 1_169_350, 1_186_017]);
+  } finally {
+    reader.close();
+  }
 });
 
 test('a cut across two edits of one MP4 keeps only visible pictures and can go back', async () => {
@@ -1549,25 +1947,25 @@ test('a cut across two edits of one MP4 keeps only visible pictures and can go b
   // of the first edit, with times already beyond the end of the cut, then 125..128.
   const name = 'two-edits.mp4';
   await twoEdits(name, { gop: 25, bf: 3, first: 1080, length: 2120, second: 5160 });
-  // With the two frames of reorder delay the demuxer puts 129 at 2.2 s.
-  // Hold 79 until then. The next cut goes back to picture 37 at 0.4 s.
-  assert.deepEqual((await pictures(at(name))).slice(50, 56).map(([t]) => t), [2, 2.04, 2.08, 2.2, 2.24, 2.28]);
+  // Picture 129 belongs at 2.12 s, regardless of where it comes in
+  // decoding order. The next cut goes back to picture 37 at 0.4 s.
   for (const decode of ['browser', 'ffmpeg']) {
     for (const copy of ['auto', 'never']) {
       const out = await exported(name, edit([[2_000_000, 2_400_000], [400_000, 720_000]]), { copy }, { decode });
       const numbers = (await decodeNumbered(out.path)).map((p) => p.frameIdx);
-      assert.deepEqual(numbers, [77, 78, 79, 79, 79, 129, 130, 131, 132, 133, 37, 38, 39, 40, 41, 42, 43, 44], decode + ' ' + copy);
+      assert.deepEqual(numbers, [77, 78, 79, 129, 130, 131, 132, 133, 134, 135, 37, 38, 39, 40, 41, 42, 43, 44], decode + ' ' + copy);
     }
   }
 });
 
 test('two edits with adjacent index ranges can still hide a key picture', async () => {
   // The second edit starts 10 ms inside picture 25. The demuxer keeps
-  // that packet right after 24, for decoding only. It must not replace 24.
+  // that packet right after 24, for decoding only. The first visible picture,
+  // 26, starts at 1.030 s. Keep 24 at 1.000 s.
   const name = 'adjacent-edits.mp4';
   await twoEdits(name, { gop: 1, bf: 0, first: 0, length: 1000, second: 1010 });
   const out = await exported(name, edit([[800_000, 1_200_000]]));
-  assert.deepEqual((await decodeNumbered(out.path)).map((p) => p.frameIdx), [20, 21, 22, 23, 24, 26, 27, 28, 29, 30]);
+  assert.deepEqual((await decodeNumbered(out.path)).map((p) => p.frameIdx), [20, 21, 22, 23, 24, 24, 26, 27, 28, 29]);
 });
 
 test('a leading empty edit and one range ending on a B picture still allow copying', async () => {

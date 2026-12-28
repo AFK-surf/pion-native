@@ -250,14 +250,14 @@ export class Engine {
    */
   async open(blob, { signal } = {}) {
     if (this.closed) throw closed('engine');
-    const { info, decodable, config, times } = await this.screen.call('open', { blob, prefer: this.prefer, compact: this.compact }, { signal });
+    const { info, decodable, config, videoEdits, times } = await this.screen.call('open', { blob, prefer: this.prefer, compact: this.compact }, { signal });
     if (this.closed) throw closed('engine');
     if (!this.compact) {
       const draws = info.video === null ? null : { stream: info.streams[info.video], prefer: this.prefer };
       this.player.call('load', { draws, compact: this.compact }).catch(() => {}); // so that the first play starts at once; an error shows then
       if (this.prefer.encode !== 'ffmpeg') this.exporter.call('warmSound', { prefer: this.prefer, compact: this.compact }).catch(() => {});
     }
-    return new Media(this, ++this.last, blob, info, decodable, config, times);
+    return new Media(this, ++this.last, blob, info, decodable, config, times, videoEdits);
   }
 
   /**
@@ -284,6 +284,9 @@ export class Engine {
   }
 }
 
+/** Save this with the cuts. Change it only when video or audio times change. Before this export, it was 1. */
+export const CLOCK = 2;
+
 /** What an export can be. */
 export const FORMATS = ['mp4', 'gif'];
 
@@ -304,7 +307,7 @@ function formatOf(options) {
 }
 
 class Media {
-  constructor(engine, id, blob, info, decodable, config, times) {
+  constructor(engine, id, blob, info, decodable, config, times, videoEdits) {
     Object.assign(this, { engine, blob, info, config, times });
     this.id = id;
     this.closing = null;
@@ -320,6 +323,8 @@ class Media {
     const audio = info.audio === null ? null : info.streams[info.audio];
     this.stream = video;
     this.durationUs = info.durationUs;
+    /** Times of each MP4 video range on both clocks, including when its last picture left the old timeline. Empty for fewer than two ranges. */
+    this.videoEdits = videoEdits;
     /** What is not there of a file that breaks off, or null: `{ fromUs, lengthUs }`, see README.md. */
     this.missing = info.missing;
     this.format = info.format;

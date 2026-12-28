@@ -184,16 +184,14 @@ fn seal_pack_from_chunks(
   job : seep::BlindPackJob,
   chunks_by_digest : Map[String, Array[Bytes]],
 ) -> Result[seep::BlindPack, seep::SeepError] {
-  let dk = base64::hex_encode(job.digest())
-  guard chunks_by_digest.get(dk) is Some(chunks) else { return Err(seep::SeepError::InvalidFrame) }
-  let mut buf = Bytes::new(job.sealed_length())
-  for pos in 0..<job.chunk_count() {
-    let ci = job.chunk_index(pos)
-    let off = job.chunk_offset(pos)
-    let chunk = chunks[ci]
-    chunk.blit_to(buf, 0, off, chunk.length())
-  }
-  keys.seal_pack_buffer(job, mut buf)
+  seal_pack_job(keys, job, fn(digest : Bytes, chunk_idx : Int) -> Result[Bytes, seep::SeepError] {
+    let dk = base64::hex_encode(digest)
+    guard chunks_by_digest.get(dk) is Some(chunks) else { return Err(seep::SeepError::InvalidFrame) }
+    if chunk_idx < 0 || chunk_idx >= chunks.length() {
+      return Err(seep::SeepError::InvalidFrame)
+    }
+    Ok(chunks[chunk_idx])
+  })
 }
 
 fn build_blob_chunks(data : Bytes) -> (dstate_sync::PackedBlobManifest, Array[Bytes]) {
@@ -1831,7 +1829,8 @@ test "WebDAV adapter UploadCheck respects atomic_put, skips GET on v4/p/, guards
       let gets_d = state_mu.with_lock(fn(st : MockDavState) -> Int { st.get_count })
       expect(gets_d == 0, "dav length mismatch must enter ExistsDifferent with 0 GET, got " + gets_d.to_string())
 
-      // (e) Large pack (>= 64 KiB) precheck hit with atomic_put=true -> 0 PUT, 0 MOVE, 0 GET!
+      // (e) Large pack (>= 64 KiB) precheck hit with atomic_put=true and prefer_precheck=true -> 0 PUT, 0 MOVE, 0 GET!
+      dav_atomic.set_prefer_precheck(true)
       let large_dav = Bytes::new(66000)
       for i in 0..<large_dav.length() { large_dav[i] = ((i * 19 + 7) & 255).to_byte() }
       let large_dav_imm = large_dav.to_imm()
@@ -2778,5 +2777,1167 @@ test "WebDavBlindStore list cursor cache eliminates pagination PROPFIND amplific
 
     dav.close()
     stop_flag.store(1)
+  })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wave 2B Tests: S3 HEAD Keep-Alive, WebDAV default prefer_precheck=false,
+// Concurrent pooled BlindHost + BeginBlobBatch + Coalesced SQLite + LRU/Single-Flight Pull
+// ---------------------------------------------------------------------------------------------
+
+test "S3 HEAD exists with non-zero Content-Length empty body reuses Keep-Alive connection without hanging" (
+  w : World,
+) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "listen mock s3 head")
+  let port = tcp_local_port(w, lfd)
+  let stop_flag = AtomicInt::new(0)
+  let head_count = AtomicInt::new(0)
+  let get_count = AtomicInt::new(0)
+  let conn_count = AtomicInt::new(0)
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let _ = tcp_set_nonblock(w, lfd, true)
+      while stop_flag.load() == 0 {
+        let cfd = tcp_accept_nb(w, lfd)
+        if cfd < 0 {
+          sleep_ms(w, 2)
+          continue
+        }
+        let _ = conn_count.fetch_add(1)
+        let _ = spawn(s, fn() -> Unit {
+          let _ = tcp_set_nonblock(w, cfd, false)
+          let conn = http::new_conn(cfd)
+          while stop_flag.load() == 0 {
+            let req = match http::conn_read_request(w, conn) {
+              Ok(Some(r)) => r
+              _ => break
+            }
+            if req.method == "HEAD" {
+              let _ = head_count.fetch_add(1)
+              // Large non-zero Content-Length with empty body (RFC 9110 HEAD response).
+              let resp = "HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nETag: \"abc\"\r\nConnection: keep-alive\r\n\r\n"
+              let _ = tcp_write(w, cfd, resp)
+            } else if req.method == "GET" {
+              let _ = get_count.fetch_add(1)
+              let body = "ok-after-head".to_bytes()
+              let resp = "HTTP/1.1 200 OK\r\nContent-Length: " + body.length().to_string() + "\r\nConnection: keep-alive\r\n\r\n"
+              let _ = tcp_write(w, cfd, resp)
+              let _ = tcp_write(w, cfd, bytes_to_raw(body))
+            } else {
+              let _ = tcp_write(w, cfd, "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+              break
+            }
+          }
+          tcp_close(w, cfd)
+        })
+      }
+      tcp_close(w, lfd)
+    })
+
+    let _ = spawn(s, fn() -> Unit {
+      let endpoint = "http://127.0.0.1:" + port.to_string()
+      let cfg = seep_s3::S3Config::new(endpoint, "us-east-1", "test-bucket", "AKIA", "SECRET")
+      .with_policy(seep_s3::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+      let s3 = match S3BlindStore::new(w, cfg, seep_runtime::HttpHopPolicy::local_http()) {
+        Ok(st) => st
+        Err(e) => panic("S3BlindStore::new: " + e.to_string())
+      }
+      // 4 consecutive HEAD exists + 1 GET on the exact same Keep-Alive connection.
+      for i in 0..<4 {
+        let ex = seep::BlindStore::exists(s3, "v4/p/obj-" + i.to_string())
+        expect(ex == Ok(true), "HEAD exists " + i.to_string())
+      }
+      let got = seep::BlindStore::get(s3, "v4/p/obj-0")
+      expect(got == Ok(Some("ok-after-head".to_bytes())), "GET after HEAD on same Keep-Alive socket")
+      expect(head_count.load() == 4, "expected 4 HEAD requests, got " + head_count.load().to_string())
+      expect(get_count.load() == 1, "expected 1 GET request, got " + get_count.load().to_string())
+      expect(s3.hop.connections_opened() == 1, "expected single reused Keep-Alive connection, got " + s3.hop.connections_opened().to_string())
+      expect(conn_count.load() == 1, "server expected 1 TCP connection, got " + conn_count.load().to_string())
+      s3.close()
+      stop_flag.store(1)
+    })
+  })
+}
+
+test "WebDavBlindStore defaults prefer_precheck to false, flips true on 412, and resets false on 404/Created" (w : World) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "listen mock webdav precheck")
+  let port = tcp_local_port(w, lfd)
+  let stop_flag = AtomicInt::new(0)
+  let state_mu : Mutex[MockDavState] = Mutex::new(
+    MockDavState::{
+      objects: Map::new(),
+      fail_propfind_500: false,
+      put_count: 0,
+      move_count: 0,
+      propfind_count: 0,
+      get_count: 0,
+    },
+  )
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let _ = tcp_set_nonblock(w, lfd, true)
+      while stop_flag.load() == 0 {
+        let cfd = tcp_accept_nb(w, lfd)
+        if cfd < 0 {
+          sleep_ms(w, 2)
+          continue
+        }
+        let _ = spawn(s, fn() -> Unit {
+          let _ = tcp_set_nonblock(w, cfd, false)
+          let conn = http::new_conn(cfd)
+          while stop_flag.load() == 0 {
+            let req = match http::conn_read_request(w, conn) {
+              Ok(Some(r)) => r
+              _ => break
+            }
+            let rel = dav_rel_from_path(req.path)
+            let mut dest_hdr = ""
+            for hk in req.headers.keys() {
+              if ascii_lower_str(hk) == "destination" {
+                dest_hdr = match req.headers.get(hk) { Some(v) => v; None => "" }
+              }
+            }
+            if req.method == "MKCOL" {
+              let _ = tcp_write(w, cfd, "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+            } else if req.method == "PUT" {
+              let body_imm = req.body.to_bytes().to_imm()
+              state_mu.with_lock(fn(st : MockDavState) -> Unit {
+                st.put_count = st.put_count + 1
+                st.objects.set(rel, body_imm)
+              })
+              let _ = tcp_write(w, cfd, "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+            } else if req.method == "MOVE" {
+              let dst = dav_dest_rel(dest_hdr)
+              let moved = state_mu.with_lock(fn(st : MockDavState) -> Bool {
+                st.move_count = st.move_count + 1
+                if st.objects.get(dst).is_some() {
+                  false
+                } else {
+                  match st.objects.get(rel) {
+                    Some(v) => {
+                      st.objects.set(dst, v)
+                      st.objects.remove(rel)
+                      true
+                    }
+                    None => false
+                  }
+                }
+              })
+              if moved {
+                let _ = tcp_write(w, cfd, "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+              } else {
+                let _ = tcp_write(w, cfd, "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+              }
+            } else if req.method == "DELETE" {
+              state_mu.with_lock(fn(st : MockDavState) -> Unit { st.objects.remove(rel) })
+              let _ = tcp_write(w, cfd, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+            } else if req.method == "PROPFIND" {
+              let found_len = state_mu.with_lock(fn(st : MockDavState) -> Option[Int] {
+                st.propfind_count = st.propfind_count + 1
+                match st.objects.get(rel) {
+                  Some(v) => Some(v.to_bytes().length())
+                  None => None
+                }
+              })
+              match found_len {
+                None => {
+                  let _ = tcp_write(w, cfd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                }
+                Some(len) => {
+                  let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?><d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/dav/" +
+                  rel + "</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>" + len.to_string() +
+                  "</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"
+                  let xml_b = xml.to_bytes()
+                  let head = "HTTP/1.1 207 Multi-Status\r\nContent-Length: " + xml_b.length().to_string() + "\r\nConnection: keep-alive\r\n\r\n"
+                  let _ = tcp_write(w, cfd, head)
+                  let _ = tcp_write(w, cfd, xml)
+                }
+              }
+            } else {
+              let _ = tcp_write(w, cfd, "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+              break
+            }
+          }
+          tcp_close(w, cfd)
+        })
+      }
+      tcp_close(w, lfd)
+    })
+
+    let _ = spawn(s, fn() -> Unit {
+      let endpoint = "http://127.0.0.1:" + port.to_string() + "/dav"
+      let cfg = seep_webdav::WebDavConfig::new(endpoint, seep_webdav::WebDavAuth::NoAuth)
+      .with_policy(seep_webdav::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+      .with_atomic_put(true)
+      let dav = match WebDavBlindStore::new(w, cfg, seep_runtime::HttpHopPolicy::local_http()) {
+        Ok(d) => d
+        Err(e) => panic("dav: " + e.to_string())
+      }
+      expect(!dav.prefer_precheck(), "WebDavBlindStore must default prefer_precheck to false")
+
+      let payload = Bytes::new(66000)
+      for i in 0..<payload.length() { payload[i] = ((i * 11 + 3) & 255).to_byte() }
+      let r1 = seep::BlindStore::create(dav, "v4/p/fresh-pack-1", payload)
+      expect(r1 == Ok(seep::BlindCreate::Created), "first create succeeds")
+      let (p1, m1, pf1) = state_mu.with_lock(fn(st : MockDavState) -> (Int, Int, Int) {
+        (st.put_count, st.move_count, st.propfind_count)
+      })
+      expect(p1 == 1 && m1 == 1 && pf1 == 0, "fresh upload must do 0 PROPFIND, got pf=" + pf1.to_string())
+      expect(!dav.prefer_precheck(), "fresh upload keeps prefer_precheck=false")
+
+      // Colliding upload triggers MOVE 412 -> flips prefer_precheck to true (sticky).
+      let r2 = seep::BlindStore::create(dav, "v4/p/fresh-pack-1", payload)
+      expect(r2 == Ok(seep::BlindCreate::ExistsVerified), "colliding create returns ExistsVerified")
+      expect(dav.prefer_precheck(), "412 collision on v4/p/ must flip prefer_precheck to true")
+
+      // Subsequent fresh pack prechecks once (404) and resets prefer_precheck back to false.
+      state_mu.with_lock(fn(st : MockDavState) -> Unit { st.propfind_count = 0 })
+      let r3 = seep::BlindStore::create(dav, "v4/p/fresh-pack-2", payload)
+      expect(r3 == Ok(seep::BlindCreate::Created), "second fresh pack created")
+      let pf3 = state_mu.with_lock(fn(st : MockDavState) -> Int { st.propfind_count })
+      expect(pf3 == 1 && !dav.prefer_precheck(), "404 precheck miss + Created must reset prefer_precheck to false")
+
+      // Next fresh pack skips PROPFIND again.
+      state_mu.with_lock(fn(st : MockDavState) -> Unit { st.propfind_count = 0 })
+      let r4 = seep::BlindStore::create(dav, "v4/p/fresh-pack-3", payload)
+      expect(r4 == Ok(seep::BlindCreate::Created), "third fresh pack created")
+      let pf4 = state_mu.with_lock(fn(st : MockDavState) -> Int { st.propfind_count })
+      expect(pf4 == 0 && !dav.prefer_precheck(), "after reset, fresh pack must do 0 PROPFIND")
+
+      dav.close()
+      stop_flag.store(1)
+    })
+  })
+}
+
+struct MockWave2bS3State {
+  objects : Map[String, ImmBytes]
+  mut put_count : Int
+  mut head_count : Int
+  mut get_count : Int
+  mut cur_inflight : Int
+  mut max_inflight : Int
+}
+
+test "S3 concurrent publish_batch_concurrent shares v4/p/ packs, coalesces SQLite txns, and pulls via LRU + single-flight + cold reader" (
+  w : World,
+) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "listen mock wave2b s3")
+  let port = tcp_local_port(w, lfd)
+  let stop_flag = AtomicInt::new(0)
+  let st_mu : Mutex[MockWave2bS3State] = Mutex::new(
+    MockWave2bS3State::{
+      objects: Map::new(),
+      put_count: 0,
+      head_count: 0,
+      get_count: 0,
+      cur_inflight: 0,
+      max_inflight: 0,
+    },
+  )
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let _ = tcp_set_nonblock(w, lfd, true)
+      while stop_flag.load() == 0 {
+        let cfd = tcp_accept_nb(w, lfd)
+        if cfd < 0 {
+          sleep_ms(w, 2)
+          continue
+        }
+        let _ = spawn(s, fn() -> Unit {
+          let _ = tcp_set_nonblock(w, cfd, false)
+          let conn = http::new_conn(cfd)
+          while stop_flag.load() == 0 {
+            let req = match http::conn_read_request(w, conn) {
+              Ok(Some(r)) => r
+              _ => break
+            }
+            let qpos = req.path.index_of("?")
+            let path_only = if qpos >= 0 { req.path.slice(0, qpos) } else { req.path }
+            let key = if path_only.starts_with("/bkt/") {
+              path_only.slice(5, path_only.length())
+            } else {
+              path_only
+            }
+            st_mu.with_lock(fn(st : MockWave2bS3State) -> Unit {
+              st.cur_inflight = st.cur_inflight + 1
+              if st.cur_inflight > st.max_inflight { st.max_inflight = st.cur_inflight }
+            })
+            if req.method == "HEAD" || req.method == "GET" {
+              sleep_ms(w, 2)
+            }
+            if req.method == "PUT" {
+              let body_imm = req.body.to_bytes().to_imm()
+              let exists = st_mu.with_lock(fn(st : MockWave2bS3State) -> Bool {
+                st.put_count = st.put_count + 1
+                if st.objects.get(key).is_some() {
+                  true
+                } else {
+                  st.objects.set(key, body_imm)
+                  false
+                }
+              })
+              if exists {
+                let _ = tcp_write(w, cfd, "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+              } else {
+                let _ = tcp_write(w, cfd, "HTTP/1.1 200 OK\r\nETag: \"ok\"\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+              }
+            } else if req.method == "HEAD" {
+              let len_opt = st_mu.with_lock(fn(st : MockWave2bS3State) -> Option[Int] {
+                st.head_count = st.head_count + 1
+                match st.objects.get(key) {
+                  Some(v) => Some(v.to_bytes().length())
+                  None => None
+                }
+              })
+              match len_opt {
+                Some(len) => {
+                  let resp = "HTTP/1.1 200 OK\r\nContent-Length: " + len.to_string() + "\r\nConnection: keep-alive\r\n\r\n"
+                  let _ = tcp_write(w, cfd, resp)
+                }
+                None => {
+                  let _ = tcp_write(w, cfd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                }
+              }
+            } else if req.method == "GET" {
+              let found = st_mu.with_lock(fn(st : MockWave2bS3State) -> Option[ImmBytes] {
+                st.get_count = st.get_count + 1
+                st.objects.get(key)
+              })
+              match found {
+                Some(v) => {
+                  let data = v.to_bytes()
+                  let resp = "HTTP/1.1 200 OK\r\nContent-Length: " + data.length().to_string() + "\r\nConnection: keep-alive\r\n\r\n"
+                  let _ = tcp_write(w, cfd, resp)
+                  let _ = tcp_write(w, cfd, bytes_to_raw(data))
+                }
+                None => {
+                  let _ = tcp_write(w, cfd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                }
+              }
+            } else {
+              let _ = tcp_write(w, cfd, "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+              st_mu.with_lock(fn(st : MockWave2bS3State) -> Unit { st.cur_inflight = st.cur_inflight - 1 })
+              break
+            }
+            st_mu.with_lock(fn(st : MockWave2bS3State) -> Unit { st.cur_inflight = st.cur_inflight - 1 })
+          }
+          tcp_close(w, cfd)
+        })
+      }
+      tcp_close(w, lfd)
+    })
+
+    let _ = spawn(s, fn() -> Unit {
+      let endpoint = "http://127.0.0.1:" + port.to_string()
+      let cfg = seep_s3::S3Config::new(endpoint, "us-east-1", "bkt", "AKIA", "SECRET")
+      .with_policy(seep_s3::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+      let s3 = match S3BlindStore::new(w, cfg, seep_runtime::HttpHopPolicy::local_http()) {
+        Ok(st) => st
+        Err(e) => panic("s3: " + e.to_string())
+      }
+
+      let domain = test_domain()
+      let alice = make_identity(domain)
+      let ek = rand_bytes(32)
+      let roster = match seep::SignedRoster::create(domain, rand_bytes(32), alice, ek, rand_bytes(32), rand_bytes(32)) {
+        Ok(r) => r
+        Err(_) => panic("roster")
+      }
+      let keys = match seep::BlindKeys::new(domain, roster.epoch_id(), seep::EpochKeys::from_rw(roster.group_id(), ek)) {
+        Ok(k) => k
+        Err(_) => panic("keys")
+      }
+      let db = match BlindStateDb::open_in_memory() { Ok(d) => d; Err(e) => panic(e.to_string()) }
+      let host = match BlindHost::new(
+        keys,
+        roster,
+        alice,
+        db,
+        false,
+        1000L,
+        config=BlindHostConfig::{ max_concurrent_requests: 8, max_steps: 20000 },
+      ) {
+        Ok(h) => h
+        Err(e) => panic("host: " + e.to_string())
+      }
+
+      // 32 small files (4 KiB each) + 1 legacy single-BeginBlob file.
+      let manifests : Map[String, dstate_sync::PackedBlobManifest] = Map::new()
+      let chunks_map : Map[String, Array[Bytes]] = Map::new()
+      let expected_blobs : Array[Bytes] = []
+      let all_digests : Array[Bytes] = []
+      let sync_store = dstate_sync::SyncStore::new()
+      let actor = alice.device_card().actor_id()
+      for idx in 0..<32 {
+        let data = Bytes::new(4096)
+        for j in 0..<data.length() { data[j] = ((j * (idx + 3) + idx * 17) & 255).to_byte() }
+        let (man, chunks) = build_blob_chunks(data)
+        let hx = base64::hex_encode(man.digest)
+        manifests.set(hx, man)
+        chunks_map.set(hx, chunks)
+        expected_blobs.push(data)
+        all_digests.push(man.digest)
+        let seq = (idx + 1).to_int64()
+        let c1 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L + seq, seq * 2L - 1L, actor)
+        let c2 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L + seq, seq * 2L, actor)
+        let ent = "f/small-" + idx.to_string()
+        expect(sync_store.apply_local_entity(ent, dstate_sync::EntityLifecycle::live(c1)), "ent")
+        let bref = match man.blob_ref() { Ok(b) => b; Err(_) => panic("bref") }
+        expect(
+          sync_store.apply_local_cell(dstate_sync::Cell::new(ent, "blob", c1, c2, dstate_sync::CellValue::BlobRef(bref))),
+          "cell",
+        )
+      }
+      let batch32 = dstate_sync::extract_delta_ctx(sync_store, dstate_sync::DotContext::new())
+      let load_m = fn(d : Bytes) -> Result[dstate_sync::PackedBlobManifest, seep::SeepError] {
+        match manifests.get(base64::hex_encode(d)) {
+          Some(m) => Ok(m)
+          None => Err(seep::SeepError::InvalidFrame)
+        }
+      }
+      let seal = fn(job : seep::BlindPackJob) -> Result[seep::BlindPack, seep::SeepError] {
+        seal_pack_from_chunks(keys, job, chunks_map)
+      }
+
+      let out = match host.publish_batch_concurrent(s3, roster, batch32, rand_bytes(12), rand_bytes(32), 2000L, load_m, seal) {
+        Ok(o) => o
+        Err(e) => panic("publish_batch_concurrent: " + e.to_string())
+      }
+      expect(out.faults.length() == 0, "no faults")
+      expect(out.blobs_uploaded == 32, "32 blobs uploaded")
+      expect(out.peak_concurrency >= 2 && out.peak_concurrency <= 8, "concurrent audits peak=" + out.peak_concurrency.to_string())
+      expect(out.persisted_transactions <= 12, "coalesced SQLite txns <= 12, got " + out.persisted_transactions.to_string())
+
+      let (pack_count, head_c, get_c) = st_mu.with_lock(fn(st : MockWave2bS3State) -> (Int, Int, Int) {
+        let mut packs = 0
+        for k in st.objects.keys() {
+          if k.starts_with("v4/p/") { packs = packs + 1 }
+        }
+        (packs, st.head_count, st.get_count)
+      })
+      expect(pack_count == 2, "32 small files must share 2 v4/p/ packs, got " + pack_count.to_string())
+      // 32 manifests + 2 shared packs = 34 HEAD Exists checks (plus 34 tombstone GETs, NOT 68 GETs).
+      expect(head_c == 34 && get_c == 34, "S3 audits must use HEAD for Exists (34 HEAD, 34 tombstone GET), got head=" + head_c.to_string() + " get=" + get_c.to_string())
+
+      // Also upload 1 legacy single-BeginBlob object and publish it to prove 100% interop.
+      let legacy_data = Bytes::new(3000)
+      for j in 0..<legacy_data.length() { legacy_data[j] = ((j * 29 + 11) & 255).to_byte() }
+      let (leg_man, leg_chunks) = build_blob_chunks(legacy_data)
+      let leg_hx = base64::hex_encode(leg_man.digest)
+      manifests.set(leg_hx, leg_man)
+      chunks_map.set(leg_hx, leg_chunks)
+      let leg_up = host.drive_concurrent(s3, [seep::BlindEvent::BeginBlob(leg_man)], 2500L, load_m, seal)
+      expect(leg_up.is_ok(), "legacy BeginBlob ok")
+      let leg_batch = make_blob_delta(actor, 100L, "f/legacy", "blob", leg_man)
+      let leg_pub = host.publish_batch_concurrent(s3, roster, leg_batch, rand_bytes(12), rand_bytes(32), 2600L, load_m, seal)
+      expect(leg_pub.is_ok(), "legacy publish ok")
+      expected_blobs.push(legacy_data)
+      all_digests.push(leg_man.digest)
+
+      // 1. Cold uncached sequential pull (pack_cache disabled) -> 100% SHA-256 match.
+      let cold_bufs : Array[Bytes] = []
+      for _ in 0..<all_digests.length() { cold_bufs.push(Bytes::new(0)) }
+      let cold_cfg = BlindPullConfig::{
+        max_concurrent_requests: 1,
+        pack_cache_max_bytes: 0,
+        pack_cache_max_entries: 0,
+        max_active_readers: 1,
+      }
+      let cold_out = match host.pull_blobs(
+        s3,
+        all_digests,
+        fn(idx : Int, chunk : Bytes) -> Result[Unit, BlindHostError] {
+          cold_bufs[idx] = cold_bufs[idx].concat(chunk)
+          Ok(())
+        },
+        config=cold_cfg,
+      ) {
+        Ok(o) => o
+        Err(e) => panic("cold pull: " + e.to_string())
+      }
+      expect(cold_out.blobs_verified == 33, "cold pull verified 33 blobs")
+      expect(cold_out.cache_hits == 0, "cold pull has 0 cache hits")
+      for i in 0..<33 {
+        expect(crypto::sha256_hex(cold_bufs[i]) == crypto::sha256_hex(expected_blobs[i]), "cold SHA-256 mismatch at " + i.to_string())
+      }
+
+      // 2. Concurrent cached pull (LRU + single-flight) -> 100% SHA-256 match + minimal GETs!
+      st_mu.with_lock(fn(st : MockWave2bS3State) -> Unit {
+        st.get_count = 0
+        st.max_inflight = 0
+      })
+      let fast_bufs : Array[Bytes] = []
+      for _ in 0..<all_digests.length() { fast_bufs.push(Bytes::new(0)) }
+      let fast_out = match host.pull_blobs_concurrent(
+        s3,
+        all_digests,
+        fn(idx : Int, chunk : Bytes) -> Result[Unit, BlindHostError] {
+          fast_bufs[idx] = fast_bufs[idx].concat(chunk)
+          Ok(())
+        },
+        config=BlindPullConfig::default(),
+      ) {
+        Ok(o) => o
+        Err(e) => panic("concurrent pull: " + e.to_string())
+      }
+      expect(fast_out.blobs_verified == 33, "concurrent pull verified 33 blobs")
+      expect(fast_out.objects_fetched == 36, "expected 33 manifests + 3 packs = 36 GETs, got " + fast_out.objects_fetched.to_string())
+      expect(fast_out.cache_hits + fast_out.single_flight_dedups == 30, "expected 30 shared-pack dedups/hits")
+      expect(fast_out.peak_concurrency >= 2 && fast_out.peak_concurrency <= 8, "pull peak_concurrency=" + fast_out.peak_concurrency.to_string())
+      let pull_gets = st_mu.with_lock(fn(st : MockWave2bS3State) -> Int { st.get_count })
+      expect(pull_gets == 36, "wire GET count must match 36, got " + pull_gets.to_string())
+      for i in 0..<33 {
+        expect(crypto::sha256_hex(fast_bufs[i]) == crypto::sha256_hex(expected_blobs[i]), "concurrent SHA-256 mismatch at " + i.to_string())
+      }
+
+      expect(db.close().is_ok(), "close db")
+      s3.close()
+      stop_flag.store(1)
+    })
+  })
+}
+
+test "WebDAV concurrent publish_batch_concurrent and pull_blobs_concurrent share packs with zero precheck PROPFIND" (
+  w : World,
+) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "listen mock wave2b webdav")
+  let port = tcp_local_port(w, lfd)
+  let stop_flag = AtomicInt::new(0)
+  let state_mu : Mutex[MockDavState] = Mutex::new(
+    MockDavState::{
+      objects: Map::new(),
+      fail_propfind_500: false,
+      put_count: 0,
+      move_count: 0,
+      propfind_count: 0,
+      get_count: 0,
+    },
+  )
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let _ = tcp_set_nonblock(w, lfd, true)
+      while stop_flag.load() == 0 {
+        let cfd = tcp_accept_nb(w, lfd)
+        if cfd < 0 {
+          sleep_ms(w, 2)
+          continue
+        }
+        let _ = spawn(s, fn() -> Unit {
+          let _ = tcp_set_nonblock(w, cfd, false)
+          let conn = http::new_conn(cfd)
+          while stop_flag.load() == 0 {
+            let req = match http::conn_read_request(w, conn) {
+              Ok(Some(r)) => r
+              _ => break
+            }
+            let rel = dav_rel_from_path(req.path)
+            let mut dest_hdr = ""
+            for hk in req.headers.keys() {
+              if ascii_lower_str(hk) == "destination" {
+                dest_hdr = match req.headers.get(hk) { Some(v) => v; None => "" }
+              }
+            }
+            if req.method == "PROPFIND" || req.method == "GET" {
+              sleep_ms(w, 2)
+            }
+            if req.method == "MKCOL" {
+              let _ = tcp_write(w, cfd, "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+            } else if req.method == "PUT" {
+              let body_imm = req.body.to_bytes().to_imm()
+              state_mu.with_lock(fn(st : MockDavState) -> Unit {
+                st.put_count = st.put_count + 1
+                st.objects.set(rel, body_imm)
+              })
+              let _ = tcp_write(w, cfd, "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+            } else if req.method == "MOVE" {
+              let dst = dav_dest_rel(dest_hdr)
+              let moved = state_mu.with_lock(fn(st : MockDavState) -> Bool {
+                st.move_count = st.move_count + 1
+                if st.objects.get(dst).is_some() {
+                  false
+                } else {
+                  match st.objects.get(rel) {
+                    Some(v) => {
+                      st.objects.set(dst, v)
+                      st.objects.remove(rel)
+                      true
+                    }
+                    None => false
+                  }
+                }
+              })
+              if moved {
+                let _ = tcp_write(w, cfd, "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+              } else {
+                let _ = tcp_write(w, cfd, "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+              }
+            } else if req.method == "DELETE" {
+              state_mu.with_lock(fn(st : MockDavState) -> Unit { st.objects.remove(rel) })
+              let _ = tcp_write(w, cfd, "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+            } else if req.method == "PROPFIND" {
+              let found_len = state_mu.with_lock(fn(st : MockDavState) -> Option[Int] {
+                st.propfind_count = st.propfind_count + 1
+                match st.objects.get(rel) {
+                  Some(v) => Some(v.to_bytes().length())
+                  None => None
+                }
+              })
+              match found_len {
+                None => {
+                  let _ = tcp_write(w, cfd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                }
+                Some(len) => {
+                  let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?><d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>/dav/" +
+                  rel + "</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>" + len.to_string() +
+                  "</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"
+                  let xml_b = xml.to_bytes()
+                  let head = "HTTP/1.1 207 Multi-Status\r\nContent-Length: " + xml_b.length().to_string() + "\r\nConnection: keep-alive\r\n\r\n"
+                  let _ = tcp_write(w, cfd, head)
+                  let _ = tcp_write(w, cfd, xml)
+                }
+              }
+            } else if req.method == "GET" {
+              let found = state_mu.with_lock(fn(st : MockDavState) -> Option[ImmBytes] {
+                st.get_count = st.get_count + 1
+                st.objects.get(rel)
+              })
+              match found {
+                None => {
+                  let _ = tcp_write(w, cfd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                }
+                Some(v) => {
+                  let data = v.to_bytes()
+                  let head = "HTTP/1.1 200 OK\r\nContent-Length: " + data.length().to_string() + "\r\nConnection: keep-alive\r\n\r\n"
+                  let _ = tcp_write(w, cfd, head)
+                  let _ = tcp_write(w, cfd, bytes_to_raw(data))
+                }
+              }
+            } else {
+              let _ = tcp_write(w, cfd, "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+              break
+            }
+          }
+          tcp_close(w, cfd)
+        })
+      }
+      tcp_close(w, lfd)
+    })
+
+    let _ = spawn(s, fn() -> Unit {
+      let endpoint = "http://127.0.0.1:" + port.to_string() + "/dav"
+      let cfg = seep_webdav::WebDavConfig::new(endpoint, seep_webdav::WebDavAuth::NoAuth)
+      .with_policy(seep_webdav::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+      .with_atomic_put(true)
+      let dav = match WebDavBlindStore::new(w, cfg, seep_runtime::HttpHopPolicy::local_http()) {
+        Ok(d) => d
+        Err(e) => panic("dav: " + e.to_string())
+      }
+
+      let domain = test_domain()
+      let alice = make_identity(domain)
+      let ek = rand_bytes(32)
+      let roster = match seep::SignedRoster::create(domain, rand_bytes(32), alice, ek, rand_bytes(32), rand_bytes(32)) {
+        Ok(r) => r
+        Err(_) => panic("roster")
+      }
+      let keys = match seep::BlindKeys::new(domain, roster.epoch_id(), seep::EpochKeys::from_rw(roster.group_id(), ek)) {
+        Ok(k) => k
+        Err(_) => panic("keys")
+      }
+      let db = match BlindStateDb::open_in_memory() { Ok(d) => d; Err(e) => panic(e.to_string()) }
+      let host = match BlindHost::new(
+        keys,
+        roster,
+        alice,
+        db,
+        false,
+        1000L,
+        config=BlindHostConfig::{ max_concurrent_requests: 4, max_steps: 20000 },
+      ) {
+        Ok(h) => h
+        Err(e) => panic("host: " + e.to_string())
+      }
+
+      let manifests : Map[String, dstate_sync::PackedBlobManifest] = Map::new()
+      let chunks_map : Map[String, Array[Bytes]] = Map::new()
+      let expected_blobs : Array[Bytes] = []
+      let digests : Array[Bytes] = []
+      let sync_store = dstate_sync::SyncStore::new()
+      let actor = alice.device_card().actor_id()
+      for idx in 0..<16 {
+        let data = Bytes::new(4096)
+        for j in 0..<data.length() { data[j] = ((j * (idx + 5) + idx * 13) & 255).to_byte() }
+        let (man, chunks) = build_blob_chunks(data)
+        let hx = base64::hex_encode(man.digest)
+        manifests.set(hx, man)
+        chunks_map.set(hx, chunks)
+        expected_blobs.push(data)
+        digests.push(man.digest)
+        let seq = (idx + 1).to_int64()
+        let c1 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L + seq, seq * 2L - 1L, actor)
+        let c2 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L + seq, seq * 2L, actor)
+        let ent = "dav/small-" + idx.to_string()
+        expect(sync_store.apply_local_entity(ent, dstate_sync::EntityLifecycle::live(c1)), "ent")
+        let bref = match man.blob_ref() { Ok(b) => b; Err(_) => panic("bref") }
+        expect(
+          sync_store.apply_local_cell(dstate_sync::Cell::new(ent, "blob", c1, c2, dstate_sync::CellValue::BlobRef(bref))),
+          "cell",
+        )
+      }
+      let batch16 = dstate_sync::extract_delta_ctx(sync_store, dstate_sync::DotContext::new())
+      let load_m = fn(d : Bytes) -> Result[dstate_sync::PackedBlobManifest, seep::SeepError] {
+        match manifests.get(base64::hex_encode(d)) {
+          Some(m) => Ok(m)
+          None => Err(seep::SeepError::InvalidFrame)
+        }
+      }
+      let seal = fn(job : seep::BlindPackJob) -> Result[seep::BlindPack, seep::SeepError] {
+        seal_pack_from_chunks(keys, job, chunks_map)
+      }
+
+      let out = match host.publish_batch_concurrent(dav, roster, batch16, rand_bytes(12), rand_bytes(32), 2000L, load_m, seal) {
+        Ok(o) => o
+        Err(e) => panic("dav publish_batch_concurrent: " + e.to_string())
+      }
+      expect(out.faults.length() == 0 && out.blobs_uploaded == 16, "dav 16 blobs uploaded")
+      expect(out.peak_concurrency >= 2 && out.peak_concurrency <= 4, "dav concurrent peak=" + out.peak_concurrency.to_string())
+      expect(!dav.prefer_precheck(), "dav fresh upload keeps prefer_precheck=false")
+
+      let pack_count = state_mu.with_lock(fn(st : MockDavState) -> Int {
+        let mut packs = 0
+        for k in st.objects.keys() {
+          if k.starts_with("v4/p/") { packs = packs + 1 }
+        }
+        packs
+      })
+      expect(pack_count == 1, "dav 16 small files share 1 v4/p/ pack, got " + pack_count.to_string())
+
+      let out_bufs : Array[Bytes] = []
+      for _ in 0..<16 { out_bufs.push(Bytes::new(0)) }
+      let pull_out = match host.pull_blobs_concurrent(
+        dav,
+        digests,
+        fn(idx : Int, chunk : Bytes) -> Result[Unit, BlindHostError] {
+          out_bufs[idx] = out_bufs[idx].concat(chunk)
+          Ok(())
+        },
+        config=BlindPullConfig::{
+          max_concurrent_requests: 4,
+          pack_cache_max_bytes: 16777216,
+          pack_cache_max_entries: 4,
+          max_active_readers: 16,
+        },
+      ) {
+        Ok(o) => o
+        Err(e) => panic("dav pull_blobs_concurrent: " + e.to_string())
+      }
+      expect(pull_out.blobs_verified == 16 && pull_out.objects_fetched == 17, "dav pull fetched 16 manifests + 1 shared pack = 17")
+      for i in 0..<16 {
+        expect(crypto::sha256_hex(out_bufs[i]) == crypto::sha256_hex(expected_blobs[i]), "dav SHA-256 mismatch at " + i.to_string())
+      }
+
+      expect(db.close().is_ok(), "close db")
+      dav.close()
+      stop_flag.store(1)
+    })
+  })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wave 2B r2 Regression Tests: P0-1 legacy job.digest() sync compat, P1-1 VirtualHostStyle +
+// uppercase resolver, P1-2(a) concurrent last_err preservation, P1-2(b) concurrent S3 403 skew
+// ---------------------------------------------------------------------------------------------
+
+test "legacy job.digest()-only seal_pack callback works unchanged with sync BlindHost::publish_batch" {
+  let domain = test_domain()
+  let alice = make_identity(domain)
+  let ek = rand_bytes(32)
+  let roster = match seep::SignedRoster::create(domain, rand_bytes(32), alice, ek, rand_bytes(32), rand_bytes(32)) {
+    Ok(r) => r
+    Err(_) => panic("roster")
+  }
+  let keys = match seep::BlindKeys::new(domain, roster.epoch_id(), seep::EpochKeys::from_rw(roster.group_id(), ek)) {
+    Ok(k) => k
+    Err(_) => panic("keys")
+  }
+  let db = match BlindStateDb::open_in_memory() { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let host = match BlindHost::new(keys, roster, alice, db, false, 1000L) {
+    Ok(h) => h
+    Err(e) => panic(e.to_string())
+  }
+  let store = MemBlindStore::new(true)
+  let manifests : Map[String, dstate_sync::PackedBlobManifest] = Map::new()
+  let chunks_map : Map[String, Array[Bytes]] = Map::new()
+  let sync_store = dstate_sync::SyncStore::new()
+  let actor = alice.device_card().actor_id()
+  for idx in 0..<6 {
+    let data = Bytes::new(2048)
+    for j in 0..<data.length() { data[j] = ((j * (idx + 5) + idx * 19) & 255).to_byte() }
+    let (man, chunks) = build_blob_chunks(data)
+    let hx = base64::hex_encode(man.digest)
+    manifests.set(hx, man)
+    chunks_map.set(hx, chunks)
+    let seq = (idx + 1).to_int64()
+    let c1 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L + seq, seq * 2L - 1L, actor)
+    let c2 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L + seq, seq * 2L, actor)
+    let ent = "legacy/small-" + idx.to_string()
+    expect(sync_store.apply_local_entity(ent, dstate_sync::EntityLifecycle::live(c1)), "ent")
+    let bref = match man.blob_ref() { Ok(b) => b; Err(_) => panic("bref") }
+    expect(
+      sync_store.apply_local_cell(dstate_sync::Cell::new(ent, "blob", c1, c2, dstate_sync::CellValue::BlobRef(bref))),
+      "cell",
+    )
+  }
+  let batch6 = dstate_sync::extract_delta_ctx(sync_store, dstate_sync::DotContext::new())
+  let load_m = fn(d : Bytes) -> Result[dstate_sync::PackedBlobManifest, seep::SeepError] {
+    match manifests.get(base64::hex_encode(d)) {
+      Some(m) => Ok(m)
+      None => Err(seep::SeepError::InvalidFrame)
+    }
+  }
+  // Legacy callback: ONLY reads `job.digest()` (ignores `job.chunk_digest(pos)`).
+  let legacy_seal = fn(job : seep::BlindPackJob) -> Result[seep::BlindPack, seep::SeepError] {
+    let dk = base64::hex_encode(job.digest())
+    guard chunks_map.get(dk) is Some(chunks) else { return Err(seep::SeepError::InvalidFrame) }
+    let mut buf = Bytes::new(job.sealed_length())
+    for pos in 0..<job.chunk_count() {
+      let chunk = chunks[job.chunk_index(pos)]
+      chunk.blit_to(buf, 0, job.chunk_offset(pos), chunk.length())
+    }
+    keys.seal_pack_buffer(job, mut buf)
+  }
+  let out = match host.publish_batch(store, roster, batch6, rand_bytes(12), rand_bytes(32), 2000L, load_m, legacy_seal) {
+    Ok(o) => o
+    Err(e) => panic("legacy publish_batch failed: " + e.to_string())
+  }
+  expect(out.faults.length() == 0 && out.blobs_uploaded == 6, "legacy sync publish_batch uploaded all 6 blobs")
+  expect(db.close().is_ok(), "close db")
+}
+
+test "S3 VirtualHostStyle with custom resolver and uppercase hostname succeeds in concurrent upload and pull" (
+  w : World,
+) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "listen vhost s3")
+  let port = tcp_local_port(w, lfd)
+  let stop_flag = AtomicInt::new(0)
+  let st_mu : Mutex[MockWave2bS3State] = Mutex::new(
+    MockWave2bS3State::{
+      objects: Map::new(),
+      put_count: 0,
+      head_count: 0,
+      get_count: 0,
+      cur_inflight: 0,
+      max_inflight: 0,
+    },
+  )
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let _ = tcp_set_nonblock(w, lfd, true)
+      while stop_flag.load() == 0 {
+        let cfd = tcp_accept_nb(w, lfd)
+        if cfd < 0 { sleep_ms(w, 2); continue }
+        let _ = spawn(s, fn() -> Unit {
+          let _ = tcp_set_nonblock(w, cfd, false)
+          let conn = http::new_conn(cfd)
+          while stop_flag.load() == 0 {
+            let req = match http::conn_read_request(w, conn) { Ok(Some(r)) => r; _ => break }
+            let qpos = req.path.index_of("?")
+            let path_only = if qpos >= 0 { req.path.slice(0, qpos) } else { req.path }
+            let key = if path_only.starts_with("/") { path_only.slice(1, path_only.length()) } else { path_only }
+            if req.method == "PUT" {
+              let body_imm = req.body.to_bytes().to_imm()
+              st_mu.with_lock(fn(st : MockWave2bS3State) -> Unit {
+                st.put_count = st.put_count + 1
+                st.objects.set(key, body_imm)
+              })
+              let _ = tcp_write(w, cfd, "HTTP/1.1 200 OK\r\nETag: \"ok\"\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+            } else if req.method == "HEAD" {
+              let len_opt = st_mu.with_lock(fn(st : MockWave2bS3State) -> Option[Int] {
+                st.head_count = st.head_count + 1
+                match st.objects.get(key) { Some(v) => Some(v.to_bytes().length()); None => None }
+              })
+              match len_opt {
+                Some(len) => { let _ = tcp_write(w, cfd, "HTTP/1.1 200 OK\r\nContent-Length: " + len.to_string() + "\r\nConnection: keep-alive\r\n\r\n") }
+                None => { let _ = tcp_write(w, cfd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n") }
+              }
+            } else if req.method == "GET" {
+              let found = st_mu.with_lock(fn(st : MockWave2bS3State) -> Option[ImmBytes] {
+                st.get_count = st.get_count + 1
+                st.objects.get(key)
+              })
+              match found {
+                Some(v) => {
+                  let data = v.to_bytes()
+                  let _ = tcp_write(w, cfd, "HTTP/1.1 200 OK\r\nContent-Length: " + data.length().to_string() + "\r\nConnection: keep-alive\r\n\r\n")
+                  let _ = tcp_write(w, cfd, bytes_to_raw(data))
+                }
+                None => { let _ = tcp_write(w, cfd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n") }
+              }
+            } else { break }
+          }
+          tcp_close(w, cfd)
+        })
+      }
+      tcp_close(w, lfd)
+    })
+
+    let _ = spawn(s, fn() -> Unit {
+      // Uppercase hostname + VirtualHostStyle + custom resolver pinning to 127.0.0.1.
+      let endpoint = "http://S3.EXAMPLE.TEST:" + port.to_string()
+      let cfg = seep_s3::S3Config::new(endpoint, "us-east-1", "my-bucket", "AKIA", "SECRET")
+      .with_addressing(seep_s3::AddressingStyle::VirtualHostStyle)
+      .with_policy(seep_s3::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+      let resolver = fn(host : String) -> Result[Array[String], String] {
+        if host == "my-bucket.s3.example.test" {
+          Ok(["127.0.0.1"])
+        } else {
+          Err("unexpected host: " + host)
+        }
+      }
+      let s3 = match S3BlindStore::new(w, cfg, seep_runtime::HttpHopPolicy::local_http(), resolver=Some(resolver)) {
+        Ok(st) => st
+        Err(e) => panic("s3 vhost: " + e.to_string())
+      }
+      let domain = test_domain()
+      let alice = make_identity(domain)
+      let ek = rand_bytes(32)
+      let roster = match seep::SignedRoster::create(domain, rand_bytes(32), alice, ek, rand_bytes(32), rand_bytes(32)) {
+        Ok(r) => r
+        Err(_) => panic("roster")
+      }
+      let keys = match seep::BlindKeys::new(domain, roster.epoch_id(), seep::EpochKeys::from_rw(roster.group_id(), ek)) {
+        Ok(k) => k
+        Err(_) => panic("keys")
+      }
+      let db = match BlindStateDb::open_in_memory() { Ok(d) => d; Err(e) => panic(e.to_string()) }
+      let host = match BlindHost::new(
+        keys,
+        roster,
+        alice,
+        db,
+        false,
+        1000L,
+        config=BlindHostConfig::{ max_concurrent_requests: 4, max_steps: 20000 },
+      ) {
+        Ok(h) => h
+        Err(e) => panic(e.to_string())
+      }
+      let manifests : Map[String, dstate_sync::PackedBlobManifest] = Map::new()
+      let chunks_map : Map[String, Array[Bytes]] = Map::new()
+      let digests : Array[Bytes] = []
+      let expected : Array[Bytes] = []
+      let sync_store = dstate_sync::SyncStore::new()
+      let actor = alice.device_card().actor_id()
+      for idx in 0..<8 {
+        let data = Bytes::new(2048)
+        for j in 0..<data.length() { data[j] = ((j * (idx + 11) + idx * 7) & 255).to_byte() }
+        let (man, chunks) = build_blob_chunks(data)
+        let hx = base64::hex_encode(man.digest)
+        manifests.set(hx, man)
+        chunks_map.set(hx, chunks)
+        digests.push(man.digest)
+        expected.push(data)
+        let seq = (idx + 1).to_int64()
+        let c1 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L + seq, seq * 2L - 1L, actor)
+        let c2 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1000L + seq, seq * 2L, actor)
+        let ent = "vh/" + idx.to_string()
+        expect(sync_store.apply_local_entity(ent, dstate_sync::EntityLifecycle::live(c1)), "ent")
+        let bref = match man.blob_ref() { Ok(b) => b; Err(_) => panic("bref") }
+        expect(
+          sync_store.apply_local_cell(dstate_sync::Cell::new(ent, "blob", c1, c2, dstate_sync::CellValue::BlobRef(bref))),
+          "cell",
+        )
+      }
+      let batch8 = dstate_sync::extract_delta_ctx(sync_store, dstate_sync::DotContext::new())
+      let load_m = fn(d : Bytes) -> Result[dstate_sync::PackedBlobManifest, seep::SeepError] {
+        match manifests.get(base64::hex_encode(d)) { Some(m) => Ok(m); None => Err(seep::SeepError::InvalidFrame) }
+      }
+      let seal = fn(job : seep::BlindPackJob) -> Result[seep::BlindPack, seep::SeepError] {
+        seal_pack_from_chunks(keys, job, chunks_map)
+      }
+      let pub_out = match host.publish_batch_concurrent(s3, roster, batch8, rand_bytes(12), rand_bytes(32), 2000L, load_m, seal) {
+        Ok(o) => o
+        Err(e) => panic("vhost publish_batch_concurrent: " + e.to_string())
+      }
+      expect(pub_out.faults.length() == 0 && pub_out.blobs_uploaded == 8, "vhost uploaded 8 blobs")
+
+      let got_bufs : Array[Bytes] = []
+      for _ in 0..<8 { got_bufs.push(Bytes::new(0)) }
+      let pull_out = match host.pull_blobs_concurrent(
+        s3,
+        digests,
+        fn(idx : Int, chunk : Bytes) -> Result[Unit, BlindHostError] {
+          got_bufs[idx] = got_bufs[idx].concat(chunk)
+          Ok(())
+        },
+        config=BlindPullConfig::{ max_concurrent_requests: 4, pack_cache_max_bytes: 16777216, pack_cache_max_entries: 16, max_active_readers: 8 },
+      ) {
+        Ok(o) => o
+        Err(e) => panic("vhost pull_blobs_concurrent: " + e.to_string())
+      }
+      expect(pull_out.blobs_verified == 8, "vhost verified 8 blobs")
+      for i in 0..<8 {
+        expect(crypto::sha256_hex(got_bufs[i]) == crypto::sha256_hex(expected[i]), "vhost sha256 match " + i.to_string())
+      }
+      expect(db.close().is_ok(), "close db")
+      s3.close()
+      stop_flag.store(1)
+    })
+  })
+}
+
+test "concurrent worker pool preserves last_error and last_http_status when one item fails alongside succeeding siblings" (
+  w : World,
+) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "listen s3 err race")
+  let port = tcp_local_port(w, lfd)
+  let stop_flag = AtomicInt::new(0)
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let _ = tcp_set_nonblock(w, lfd, true)
+      while stop_flag.load() == 0 {
+        let cfd = tcp_accept_nb(w, lfd)
+        if cfd < 0 { sleep_ms(w, 2); continue }
+        let _ = spawn(s, fn() -> Unit {
+          let _ = tcp_set_nonblock(w, cfd, false)
+          let conn = http::new_conn(cfd)
+          while stop_flag.load() == 0 {
+            let req = match http::conn_read_request(w, conn) { Ok(Some(r)) => r; _ => break }
+            if req.path.contains("fail-me") {
+              let _ = tcp_write(w, cfd, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+            } else {
+              // Slight delay so siblings complete AFTER fail-me and would wipe last_err under the old bug.
+              sleep_ms(w, 15)
+              let _ = tcp_write(w, cfd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+            }
+          }
+          tcp_close(w, cfd)
+        })
+      }
+      tcp_close(w, lfd)
+    })
+
+    let _ = spawn(s, fn() -> Unit {
+      let endpoint = "http://127.0.0.1:" + port.to_string()
+      let cfg = seep_s3::S3Config::new(endpoint, "us-east-1", "bkt", "AKIA", "SECRET")
+      .with_policy(seep_s3::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+      let s3 = match S3BlindStore::new(w, cfg, seep_runtime::HttpHopPolicy::local_http()) {
+        Ok(st) => st
+        Err(e) => panic("s3: " + e.to_string())
+      }
+      let mut saw_err = false
+      let pool_res = s3.with_effect_pool(4, fn(exec_batch) -> Result[Unit, BlindHostError] {
+        let effs : Array[seep::BlindEffect] = [
+          seep::BlindEffect::Get("fail-me"),
+          seep::BlindEffect::Get("ok-1"),
+          seep::BlindEffect::Get("ok-2"),
+          seep::BlindEffect::Get("ok-3"),
+        ]
+        match exec_batch(effs) {
+          Ok(_) => panic("expected batch failure")
+          Err(_) => {
+            saw_err = true
+            Ok(())
+          }
+        }
+      })
+      expect(pool_res.is_ok() && saw_err, "batch returned Err")
+      expect(s3.last_error().is_some(), "last_error must be preserved, not wiped by sibling workers")
+      expect(s3.last_http_status() == Some(500), "last_http_status must be Some(500)")
+      s3.close()
+      stop_flag.store(1)
+    })
+  })
+}
+
+test "S3 concurrent worker pool retries 403 clock skew across all sibling workers in the same wave" (
+  w : World,
+) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "listen s3 skew")
+  let port = tcp_local_port(w, lfd)
+  let stop_flag = AtomicInt::new(0)
+  // Server clock is fixed to a known future IMF-fixdate (Sun, 01 Jan 2034 00:00:00 GMT -> 20340101T000000Z).
+  let server_date_hdr = "Sun, 01 Jan 2034 00:00:00 GMT"
+  let expected_prefix = "20340101T"
+  let rejected_403 = AtomicInt::new(0)
+  let accepted_200 = AtomicInt::new(0)
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let _ = tcp_set_nonblock(w, lfd, true)
+      while stop_flag.load() == 0 {
+        let cfd = tcp_accept_nb(w, lfd)
+        if cfd < 0 { sleep_ms(w, 2); continue }
+        let _ = spawn(s, fn() -> Unit {
+          let _ = tcp_set_nonblock(w, cfd, false)
+          let conn = http::new_conn(cfd)
+          while stop_flag.load() == 0 {
+            let req = match http::conn_read_request(w, conn) { Ok(Some(r)) => r; _ => break }
+            let mut amz_date = ""
+            for hk in req.headers.keys() {
+              if ascii_lower_str(hk) == "x-amz-date" {
+                amz_date = match req.headers.get(hk) { Some(v) => v; None => "" }
+              }
+            }
+            if !amz_date.starts_with(expected_prefix) {
+              // Small delay so multiple sibling workers all send attempt 0 with stale clock concurrently.
+              sleep_ms(w, 10)
+              let _ = rejected_403.fetch_add(1)
+              let resp = "HTTP/1.1 403 Forbidden\r\nDate: " + server_date_hdr + "\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+              let _ = tcp_write(w, cfd, resp)
+            } else {
+              let _ = accepted_200.fetch_add(1)
+              let _ = tcp_write(w, cfd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok")
+            }
+          }
+          tcp_close(w, cfd)
+        })
+      }
+      tcp_close(w, lfd)
+    })
+
+    let _ = spawn(s, fn() -> Unit {
+      let endpoint = "http://127.0.0.1:" + port.to_string()
+      let cfg = seep_s3::S3Config::new(endpoint, "us-east-1", "bkt", "AKIA", "SECRET")
+      .with_policy(seep_s3::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+      let s3 = match S3BlindStore::new(w, cfg, seep_runtime::HttpHopPolicy::local_http()) {
+        Ok(st) => st
+        Err(e) => panic("s3: " + e.to_string())
+      }
+      let pool_res = s3.with_effect_pool(4, fn(exec_batch) -> Result[Unit, BlindHostError] {
+        let effs : Array[seep::BlindEffect] = [
+          seep::BlindEffect::Get("skew-0"),
+          seep::BlindEffect::Get("skew-1"),
+          seep::BlindEffect::Get("skew-2"),
+          seep::BlindEffect::Get("skew-3"),
+        ]
+        match exec_batch(effs) {
+          Ok((events, _)) => {
+            expect(events.length() == 4, "all 4 sibling workers succeeded after skew retry")
+            Ok(())
+          }
+          Err(e) => panic("concurrent 403 skew retry failed: " + e.to_string())
+        }
+      })
+      expect(pool_res.is_ok(), "pool_res ok")
+      expect(rejected_403.load() >= 2, "expected multiple sibling 403s, got " + rejected_403.load().to_string())
+      expect(accepted_200.load() == 4, "all 4 requests retried and succeeded, got " + accepted_200.load().to_string())
+      s3.close()
+      stop_flag.store(1)
+    })
   })
 }

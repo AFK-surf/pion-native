@@ -967,17 +967,22 @@ static int next_waits_there(int64_t io, int called) {
 static void test_chan_next_waits(int64_t io, int called) {
   for (int round = 1; !next_waits_there(io, called); round++) SAY_WHY(round == 100, "its thread heard each time of the one that was called\n");
 }
-/* Nor does it need the next thread that was called to send, where the channel has room for one or two. */
+/* Nor does it need the next thread that was called to send, where the channel has room for one or two. With an `io` a task takes, the
+ * first one that uses this channel: its thread may not have it for itself, or nobody looks for those that waited there before. */
 static void held_up(int32_t at) {
   counts_waits(at);
   if (at == 3) UNTIL(g_second); /* somebody has called it, and the system does not let it go on */
 }
-static void test_chan_little_room(int room) {
+static void takes_in_order(fjob *j) {
+  int64_t v = 0;
+  for (int64_t i = 1; i <= j->a; i++) { IS(__wrap_pion_chan_recv_timeout(j->in, 0, &v), 1); IS(v, i); }
+}
+static void test_chan_little_room(int64_t io, int room) {
   enum { THEY = 4 };
   chan *c = CHAN(room);
   call a[THEY];
   pthread_t t[THEY];
-  int64_t v = 0;
+  fjob j = {.f = takes_in_order, .io = io, .in = c, .a = room + THEY};
   g_second = g_waits = g_parks = 0;
   pion_aio_test_gap(held_up);
   for (int i = 1; i <= room; i++) IS(__wrap_pion_chan_send(c, i), 1);
@@ -986,7 +991,11 @@ static void test_chan_little_room(int room) {
     CHECK(!pthread_create(&t[i], NULL, sends_one, &a[i]));
     until_parks(i + 1);
   }
-  for (int i = 1; i <= room + THEY; i++) { IS(__wrap_pion_chan_recv_timeout(c, 0, &v), 1); IS(v, i); }
+  if (io) {
+    IS(pion_aio_group_enter(io), 0);
+    fgo(&j);
+    pion_aio_group_exit();
+  } else takes_in_order(&j);
   g_second = 1;
   for (int i = 0; i < THEY; i++) { CHECK(!pthread_join(t[i], NULL)); IS(a[i].r, 1); }
   pion_aio_test_gap(NULL);
@@ -1914,8 +1923,7 @@ static void test_chan_alone(void) {
   RUN(test_chan_sleeps());
   RUN(test_chan_drain());
   RUN(test_chan_stack_gone());
-  RUN(test_chan_little_room(1));
-  RUN(test_chan_little_room(2));
+  for (int i = 1; i <= 2; i++) RUN(test_chan_little_room(0, i));
   RUN(test_chan_idle());
 #ifdef __linux__
   RUN(test_chan_signal());
@@ -1967,6 +1975,7 @@ static void test_chan(int64_t io) {
   RUN(test_chan_next_number(io));
   for (int i = 0; i < 12; i++) RUN(test_chan_brought_in(io, i & 3, i >> 2));
   for (int i = 0; i < 2; i++) RUN(test_chan_threads_come(io, i));
+  for (int i = 1; i <= 2; i++) RUN(test_chan_little_room(io, i));
   RUN(test_chan_by_chance(io, 2));
   for (int i = 0; i < 4; i++) RUN(test_chan_in_line(io, i & 1, i >> 1));
   RUN(test_chan_in_turn(io));

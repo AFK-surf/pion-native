@@ -2102,6 +2102,7 @@ static void test_fiber_long(int64_t io) {
     {2, {0, 0, 0, 0, 19000, 19000}, 2, 33, 33}, /* two that are quick have all their turns beside one that computes */
     {2, {0, 0, 0, 0, 19000, 200000}, 30, 33, 33}, /* and again once it took ten times as long, */
     {2, {0, 10000, 334, 1, 19000, 19000}, 30, 33, 33}, {2, {0, 100000, 344, 1, 19000, 19000}, 30, 33, 33}, /* or one of them did */
+    {2, {200, 0, 0, 0, 19000, 19000}, 30, 33, 33}, {2, {400, 0, 0, 0, 19000, 19000}, 2, 1, 1}, /* quick is what takes less than `LONG_TURN` */
     {2, {5000, 0, 0, 0, 0, 0}, 2, 1, 1}, /* two that compute have as many as whoever stands in line */
     {40, {0, 10000, 330, 100000, 0, 0}, 12, 0, 2}, /* and so have many, one after the other, that nobody has measured yet */
   };

@@ -170,8 +170,8 @@ enum { NOBODY, EVERYBODY };
 #ifndef __APPLE__
 static __attribute__((noinline)) void own_sort(channel *c, sched *me) { /* with the lock */
   uintptr_t was = atomic_load_explicit(&c->whose, memory_order_relaxed);
-  if (was == NOBODY) { /* with more cores it is not worth it */
-    atomic_store_explicit(&c->whose, HALTS && !me->seats ? (uintptr_t)me : EVERYBODY, memory_order_relaxed);
+  if (was == NOBODY) { /* with more cores it is not worth it. And a plain thread that waits there to send since before has left no other trace */
+    atomic_store_explicit(&c->whose, HALTS && !me->seats && !c->first[SEND] ? (uintptr_t)me : EVERYBODY, memory_order_relaxed);
     return;
   }
   atomic_store_explicit(&c->whose, EVERYBODY, memory_order_relaxed);
@@ -969,7 +969,7 @@ QUICK int32_t chan_recvs(channel *c, int64_t *out, int64_t until, task *soft, co
   bell b = {0};
   b.own = own || (until != FOREVER ? enter(c, tasks) : enter_locked(c, tasks));
   int32_t r = c->count ? 1 : c->closed ? 0 : WAITING;
-  /* With `own` they are all at this thread. */
+  /* With `own` they are all at this thread (`own_sort`), and come as soon as it has nothing else to do. */
   if (r > 0 ? takes(c, out, &b, tasks) : !b.own && c->there[SEND] | (uintptr_t)c->behind && r && take_next(c, out)) {
     LEAVES(tasks);
     return 1;

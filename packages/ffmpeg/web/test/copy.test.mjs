@@ -12,6 +12,7 @@ import { gunzipSync } from 'node:zlib';
 import { launch } from './chrome.mjs';
 import { engineInNode, Film } from './node.mjs';
 import { serve } from '../serve.mjs';
+import { STEP } from '../src/ffmpeg.js';
 import { h264SpsInfo } from '../src/codecs.js';
 
 const run = promisify(execFile);
@@ -1462,6 +1463,51 @@ test('AV1 references hidden by an edit list stay out even where the next edit re
   const out = await exported(name);
   assert.equal(out.decodedBy, 'browser');
   assert.deepEqual((await decodeNumbered(out.path)).map((p) => p.frameIdx), [0, 1, 2, 3, 4, 21, 22, 23, 24, 25, 26, 27, 28, 29]);
+});
+
+async function firstPackets(name) {
+  const ff = await engineInNode();
+  const film = new Film(new Uint8Array(await readFile(at(name))));
+  // Picture 5 is the first one shown, at time zero. End the search right
+  // there, as for a cut that ends in the gap before the first picture.
+  const job = ff.openJob(film, null, {
+    parts: [{ startUs: 0, endUs: 40_000, fromUs: 0, untilUs: 0, speed: 1 }],
+    video: true, audio: false, decodeOutside: true, encodeOutside: true,
+    width: 640, height: 360, fpsNum: 25, fpsDen: 1, videoBitRate: 0, audioBitRate: 0,
+    videoFilters: '', audioFilters: '',
+  });
+  const packets = [];
+  try {
+    for (let step; (step = job.step()) !== STEP.DONE; ) {
+      if (step === STEP.PACKET) {
+        const { ptsUs, key, hidden } = job.packet();
+        packets.push({ ptsUs, key, hidden });
+      }
+    }
+  } finally {
+    job.close();
+  }
+  return packets;
+}
+
+test('a short cut still gets its first visible packet after a hidden key picture', async () => {
+  const name = 'av1-after-key.mp4';
+  await av1Edits('numbered-av1.mp4');
+  await ffmpeg('-ignore_editlist', '1', '-ss', '0.2', '-i', at('numbered-av1.mp4'), '-c', 'copy', at(name));
+  const packets = await firstPackets(name);
+  assert.deepEqual(packets[0], { ptsUs: -200_000, key: true, hidden: true });
+  assert.deepEqual(packets.filter((p) => !p.hidden), [{ ptsUs: 0, key: false, hidden: false }]);
+});
+
+test('a short cut waits for B pictures shown before the first visible packet', async () => {
+  const name = 'leading-b.mp4';
+  await ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=320x160:r=25:d=1',
+    '-c:v', 'libx264', '-bf', '3', '-x264-params', 'scenecut=0:b-adapt=0:b-pyramid=none', at('b-source.mp4'));
+  await ffmpeg('-ss', '0.2', '-i', at('b-source.mp4'), '-c', 'copy', at(name));
+  // Pictures 0 through 4 are hidden. Picture 8 comes before 5 in the
+  // file, but the caller needs 5 to show at the start of the cut.
+  const packets = await firstPackets(name);
+  assert.deepEqual(packets.filter((p) => !p.hidden).map((p) => p.ptsUs), [120_000, 0]);
 });
 
 test('an AV1 fragment can hide pictures after the first index has been read', async () => {

@@ -364,6 +364,10 @@ not done yet), `not-a-video`, `no-decoder`, `no-picture` (the file has none, or 
 `no-space`, `file-gone`, `incomplete` (see below), `out-of-memory`, `failed`. An edit with a field, a number or a type that is not in the
 tables is a `bad-edit`; nothing is guessed.
 
+If the server returns an HTTP error when loading `ffmpeg-core.wasm`, the engine reports `failed` with the status in the message
+and leaves it to the page to try again. If the connection breaks during the download, the engine tries once more.
+A second interruption also gives `failed`.
+
 **A GIF** shows everything an MP4 of the edit would, transitions, pictures in the picture, motion, zooms and covers too, without the sound (`sounds` may be given and are left out), and begins
 anew for ever. `longSide` is that of the picture, 16 to 1080, 480 where it is left out; none gets larger than the edited video. `fps` is 1 to 50, or
 12. `shortSide`, `videoBitRate` and `copy` belong to an MP4 and are a `bad-edit` here, as `longSide` and `fps` are there; `FORMATS` in

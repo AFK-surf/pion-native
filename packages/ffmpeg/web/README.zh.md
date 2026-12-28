@@ -257,6 +257,8 @@ playback = media.play(shorter, { takesOver: playback, ...how, onPicture });
 
 **错误**都是带 `reason` 的 `EngineError`：`cancelled`、`closed`（文件或引擎已经关闭）、`busy`（上一个导出还没完成）、`not-a-video`、`no-decoder`、`no-picture`（文件里没有画面，或者没有一张完整的）、`no-sound`（声音同理）、`bad-edit`、`no-space`、`file-gone`、`incomplete`（见下文）、`out-of-memory`、`failed`。剪辑里如果有表格中没有的字段、数值或类型，就是 `bad-edit`；引擎不会去猜。
 
+加载 `ffmpeg-core.wasm` 时，服务器若返回 HTTP 错误，引擎会报 `failed`，在消息里给出状态码，由页面决定何时重试。如果下载途中断线，引擎会自动重试一次。再次断线也报 `failed`。
+
 **GIF 动图**里的画面和导出成 MP4 时一样，转场、画中画、动效、放大局部和打码也在，只是没有声音（给了 `sounds` 也不报错，直接不用），放完自动从头再放，一直循环。`longSide` 是长边的像素数，16 到 1080，不写就是 480，不会比剪辑后的视频更大；`fps` 是每秒几张，1 到 50，不写就是 12。`shortSide`、`videoBitRate` 和 `copy` 只用于 MP4，写在这里会报 `bad-edit`；反过来，MP4 也不接受 `longSide` 和 `fps`。这个引擎能做哪些格式，看 `ffmpeg-web` 里的 `FORMATS`。`encodedBy` 总是 `ffmpeg`，`copied` 总是 false。GIF 有多大，要看画面里动的东西有多少，事先算不准，所以 `plan` 给的 `bytes` 是 null；导出时 `onProgress({ progress, bytes })` 会告诉你已经写了多少。前面将近一半的时间里它是 0：所有画面共用 256 种颜色，FFmpeg 要先看完整个视频选好颜色，才开始写第一张。GIF 的时间以百分之一秒为单位，所以每秒 12 张时，每张停 8 或 9 个单位；误差不会越积越多，总长度最多差百分之一秒。视频短得不够一张画面时，也会有一张。不管视频多长，内存里同时只有一张画面，另外记着每种颜色出现过多少次：前 65,536 种颜色逐一记，之后再出现的，和已有颜色只差最后一位的就算作同一种，所以这份记录再大也就约 120 MB，那得是满屏噪点的视频。文件写到哪里，和 MP4 一样。
 
 降低帧率可能跳过一闪而过的画面，剪口也一样。比如把每秒 30 张的原片做成每秒 12 张的 GIF，原片前两张的开始时间离第 0 格都最近，这一格取后面那张。按原帧率调用 `media.frame(0)` 取静止图，看到的是第一张。

@@ -7217,6 +7217,25 @@ static int go_nearer(reader_t *r, AVStream *st, int64_t limit, int due, sight_t 
     return there && (now.whole || to_entry(r, st, i) >= 0);
 }
 
+// Some sound decoders need packets from before a jump even when the first packet has the right time.
+// MP3 may borrow bytes from a number of preceding frames at low bit rates. Leave time for Opus to
+// converge, and for the other codecs to have the overlap or filter history of the preceding frame.
+static int audio_preroll_us(enum AVCodecID id) {
+    switch (id) {
+    case AV_CODEC_ID_MP3:
+    case AV_CODEC_ID_OPUS:
+        return 400000;
+    case AV_CODEC_ID_AAC:
+    case AV_CODEC_ID_AAC_LATM:
+    case AV_CODEC_ID_MP2:
+    case AV_CODEC_ID_AC3:
+    case AV_CODEC_ID_EAC3:
+        return 150000;
+    default:
+        return 0;
+    }
+}
+
 // Puts the demuxer where all that is shown at `ts` can be decoded, and all that is heard from `heard` on is still to come
 // (UNKNOWN: only pictures are wanted). That is the beginning if `ts` is no later than where the stream begins that FFmpeg goes
 // by, else a keyframe. The reader then drops what comes too early. Containers without an index (MPEG-TS) seek to some packet
@@ -7233,8 +7252,11 @@ static int go_to(reader_t *r, int64_t ts, int64_t heard) {
     if (hears && base != NULL && reads_sound(r, index)) {
         const decoder_t *bd = decoder_of(r, index);
         enum AVCodecID cid = bd != NULL && bd->ctx != NULL ? bd->ctx->codec_id : base->codecpar->codec_id;
-        if (is_wma(cid) || may_split_sound(r, cid)) {
-            int lead = program_stream(r) ? LOOK_LESS_US : WMA_LOSES_US;
+        int lead = is_wma(cid) || may_split_sound(r, cid) ? (program_stream(r) ? LOOK_LESS_US : WMA_LOSES_US) : 0;
+        if (r->video.index < 0 && bd != NULL && bd->ctx != NULL && r->inspecting == NULL) {
+            lead = FFMAX(lead, audio_preroll_us(cid));
+        }
+        if (lead > 0) {
             ts = FFMAX(ts - lead, FFMIN(ts, r->start_us));
         }
     }

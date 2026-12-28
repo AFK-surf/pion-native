@@ -3814,6 +3814,17 @@ test('a video without sound plays from behind the end of its music as it does wi
   assert.deepEqual(r, [false, 'ended']);
 });
 
+test('an added AAC track starts at full volume even on a packet boundary', async () => {
+  const name = 'overlap.m4a';
+  await ffmpeg('-f', 'lavfi', '-i', 'sine=frequency=1000:sample_rate=48000:duration=1', '-c:a', 'aac', join(dir, name));
+  const sounds = [{ name, startUs: 512_000, endUs: 812_000, atUs: 0 }]; // 24 AAC frames
+  const edit = { parts: [{ startUs: 0, endUs: 300_000 }] };
+  const [left] = await sidesOf(await played('silent.mp4', edit, { sounds }));
+  const power = (at) => left.slice(at, at + 240).reduce((sum, v) => sum + v * v, 0);
+  const later = power(4800);
+  assert.ok(later > 0 && power(0) > 0.8 * later, 'the first 5 ms lost the overlap of the previous packet');
+});
+
 test('sounds laid under a video play as they are exported, whoever does the pictures', async () => {
   await music();
   const edit = { parts: [{ startUs: 0, endUs: S }, { startUs: S, endUs: 5 * S, speed: 2 }], volume: 0.5, fadeOutUs: 0.5 * S }; // 3 s

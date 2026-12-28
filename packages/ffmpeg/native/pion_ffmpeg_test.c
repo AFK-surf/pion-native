@@ -7991,6 +7991,42 @@ static void sound_alone(const char *path, const char *names, int64_t names_len, 
     EQ(pion_ffmpeg_writer_close(w), 0);
 }
 
+// The first half of an AAC frame needs the preceding one. Compare the first 10 ms after a seek with
+// the same samples decoded from the beginning, even when the seek lands right on a packet boundary.
+static void test_sound_overlap(void) {
+    char path[512];
+    sound_alone(at(path, "overlap.m4a"), NAMES("\0\0\0\0\0" AAC), RATE);
+    const int64_t at_us = 512000; // 24 frames of 1024 samples at 48 kHz
+    int16_t want[2 * (RATE / 100)];
+    for (int jump = 0; jump < 2; jump++) {
+        int64_t r = reader(path, 0, 1), info[16], bytes;
+        CHECK(r > 0);
+        if (jump) {
+            EQ(pion_ffmpeg_reader_seek(r, at_us), 0);
+        }
+        uint8_t *out = NULL;
+        while ((bytes = pion_ffmpeg_reader_next(r, &out, info)) > 0 && info[1] < at_us) {
+            CHECK(!jump);
+            pion_ffmpeg_free(out);
+        }
+        CHECK(bytes >= (int64_t)sizeof(want));
+        EQ(info[1], at_us);
+        if (!jump) {
+            memcpy(want, out, sizeof(want));
+        } else {
+            const int16_t *got = (const int16_t *)out;
+            int error = 0;
+            for (size_t i = 0; i < sizeof(want) / sizeof(*want); i++) {
+                error += abs(got[i] - want[i]);
+            }
+            CHECK(error < 300 * (int)(sizeof(want) / sizeof(*want)));
+        }
+        pion_ffmpeg_free(out);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+    }
+    EQ(remove(path), 0);
+}
+
 // 10 ms of Opus are one packet, the first and the last: what is to be left out at its end hides nothing of what lies before
 // the beginning.
 static void test_delay_of_one(void) {
@@ -12207,6 +12243,7 @@ static const test_t TESTS[] = {
     {test_passes, "passes", ONE_THREAD | HEAVY},
     {test_lossy, "lossy", ONE_THREAD},
     {test_delay, "delay", ONE_THREAD},
+    {test_sound_overlap, "sound overlap", ONE_THREAD},
     {test_delay_of_one, "delay of one", ONE_THREAD},
     {test_delay_of_a_packet, "delay of a packet", ONE_THREAD},
     {test_delay_unspent, "delay unspent", ONE_THREAD},

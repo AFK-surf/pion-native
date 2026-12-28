@@ -1,0 +1,1 @@
+| On Windows a `TcpDial` and `TcpPoller::new` failed now and then with `Os(10048)`, when the machine had given out some 16,000 TCP ports within two minutes | They try once more with a new socket, which gets another port | Nothing |

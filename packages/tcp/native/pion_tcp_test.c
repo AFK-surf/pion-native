@@ -79,6 +79,7 @@ extern int32_t pion_tcpio_test_wake_faults_met(void);
 extern void pion_tcpio_test_cut_channel(int64_t poller);
 #if defined(_WIN32)
 extern int32_t pion_tcpio_test_last_ports(void);
+extern int32_t pion_tcpio_test_ports_refused(void);
 #endif
 extern void pion_tcpio_test_set_fault(int32_t site, int32_t error, int32_t skip);
 extern void pion_tcpio_test_set_visitor(void (*fn)(int32_t site));
@@ -2399,12 +2400,106 @@ static void dial_once(void) {
 
 static void poller_once(void) { CHECK(pion_tcpio_poller_close(open_poller()) == 0, "close poller"); }
 
+// A connection from this port to the listener that has just ended: Windows keeps it for two minutes. Returns 0
+// when somebody has the port.
+static int just_ended(int port, SOCKET listener) {
+    struct sockaddr_in from;
+    struct sockaddr_in to;
+    int len = (int)sizeof(to);
+    char c;
+    memset(&from, 0, sizeof(from));
+    from.sin_family = AF_INET;
+    from.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    from.sin_port = htons((uint16_t)port);
+    CHECK(getsockname(listener, (struct sockaddr *)&to, &len) == 0, "getsockname");
+    SOCKET near_end = socket(AF_INET, SOCK_STREAM, 0);
+    int is_there = bind(near_end, (struct sockaddr *)&from, sizeof(from)) == 0;
+    if (is_there && connect(near_end, (struct sockaddr *)&to, len) == 0) {
+        SOCKET far_end = accept(listener, NULL, NULL);
+        CHECK(shutdown(near_end, SD_SEND) == 0 && recv(far_end, &c, 1, 0) == 0 && shutdown(far_end, SD_SEND) == 0 &&
+                  recv(near_end, &c, 1, 0) == 0,
+              "end: %d", WSAGetLastError());
+        closesocket(far_end);
+    } else if (is_there) { // that very one is there from before
+        CHECK(WSAGetLastError() == WSAEADDRINUSE, "connect from %d: %d", port, WSAGetLastError());
+    }
+    closesocket(near_end);
+    return is_there;
+}
+
+// Now no socket has 65534 but such a connection, and another one has the first port, both to the same listener.
+// Windows gives that first one to the connect that comes to 65534, and refuses it when it goes there, too.
+static void first_and_last_ended(SOCKET listener) {
+    int first = 49152;
+    while (!just_ended(first, listener)) {
+        first++;
+    }
+    CHECK(just_ended(65534, listener), "bind 65534: %d", WSAGetLastError());
+}
+
+// Makes `op` when `at` was given last, so that its connect is the one that comes to 65534: it must not show that.
+static void past_ended_port(const char *what, int at, void (*op)(void)) {
+    int32_t met = pion_tcpio_test_ports_refused();
+    int looked = 0;
+    while (pion_tcpio_test_ports_refused() == met) { // (another program may take one of these ports before us)
+        do {
+            CHECK(looked++ < 100000, "never refused: does Windows keep these ports back?");
+        } while (next_port(SOCK_STREAM) != at);
+        op();
+    }
+    printf("note last_port %s: refused after %d ports\n", what, looked);
+}
+
 static void test_last_port(void) {
     g_last_listener = server(4, 8, &g_last_port);
     CHECK(g_last_listener != BAD_FD, "listener");
     past_last_port("dial", SOCK_STREAM, 1, dial_once);
     past_last_port("poller", SOCK_STREAM, 2, poller_once);
+    first_and_last_ended(g_last_listener);
+    past_ended_port("dial", 65533, dial_once);
     close_sock(g_last_listener);
+
+    struct sockaddr_in in;
+    memset(&in, 0, sizeof(in));
+    in.sin_family = AF_INET;
+    in.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    in.sin_port = htons(65533); // what a poller's own listener gets when its connect comes to 65534
+    SOCKET listener = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(bind(listener, (struct sockaddr *)&in, sizeof(in)) == 0 && listen(listener, 8) == 0, "65533: %d", WSAGetLastError());
+    first_and_last_ended(listener);
+    closesocket(listener);
+    past_ended_port("poller", 65532, poller_once);
+}
+
+// So many of the next attempts are refused for their port, as they begin or later.
+static int g_refusals[2];
+static int g_attempts;
+
+static void refuses_port(int32_t site) {
+    if (site != FAIL_CONNECT && site != FAIL_FINISH) {
+        return;
+    }
+    g_attempts += site == FAIL_CONNECT;
+    pion_tcpio_test_set_fault(g_refusals[site == FAIL_FINISH]-- > 0 ? site : FAIL_NOTHING, WSAEADDRINUSE, 0);
+}
+
+// Refused for its port, an attempt is made once more, and only once.
+static void test_dial_port_refused(void) {
+    static const int cases[][2] = {{1, 0}, {0, 1}, {2, 0}, {0, 2}, {1, 1}}; // (the first two succeed then)
+    for (int i = 0; i < (int)(sizeof(cases) / sizeof(cases[0])); i++) {
+        int32_t port = 0;
+        fd_t l = server(4, 8, &port);
+        memcpy(g_refusals, cases[i], sizeof(g_refusals));
+        g_attempts = 0;
+        pion_tcpio_test_set_visitor(refuses_port);
+        int64_t s = finish_dial(dial("127.0.0.1", port, 10000, 0));
+        pion_tcpio_test_set_visitor(NULL);
+        pion_tcpio_test_set_fault(FAIL_NOTHING, 0, 0);
+        CHECK(i < 2 ? s > 0 : s == PION_TCP_E_OS_BASE - WSAEADDRINUSE, "case %d: %lld", i, (long long)s);
+        CHECK(g_attempts == 2, "case %d: %d attempts", i, g_attempts);
+        CHECK(s < 0 || pion_tcpio_close(s) == 0, "close");
+        close_sock(l);
+    }
 }
 #endif
 
@@ -2754,6 +2849,7 @@ int main(int argc, char **argv) {
         {"poller_stress", test_poller_stress},
 #if defined(_WIN32)
         {"last_port", test_last_port},
+        {"dial_port_refused", test_dial_port_refused},
 #endif
         {"poller_silent", test_poller_silent},
         {"poller_other_side_ended", test_poller_other_side_ended},

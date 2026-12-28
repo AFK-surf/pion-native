@@ -162,6 +162,8 @@ void pion_aio_test_on_sweep(void (*f)(void));
 int64_t pion_aio_test_passed(void);
 /* Windows: the next end of an operation of a batch says that it was aborted, however much it moved. */
 void pion_aio_test_abort_next(void);
+/* Windows: so many connects failed only for the port that it had chosen. */
+int32_t pion_aio_test_ports_refused(void);
 /* Windows: looking at the completion port fails from now on, or no longer. */
 void pion_aio_test_lose_port(int32_t lost);
 /* What has to hold for a batch between two calls: 0, or the line of the check that failed. `idle`: also what holds once

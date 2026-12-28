@@ -215,6 +215,16 @@ static int32_t connect_ready(int fd, const struct sockaddr_storage *to) {
   }
   return bind_port(sock_of(fd), (struct sockaddr *)&any, six ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr_in)) ? last_error() : 0;
 }
+/* Whether a connect failed only for the port that Windows had chosen, so that a new socket connects. It comes when no
+ * socket has 65534 but a connection that ended less than two minutes ago (TIME_WAIT): Windows begins anew by itself then,
+ * and gives the first port even if another such connection has that one, which it never does elsewhere. If that one went
+ * to the same address, the connect fails, and it would each time: the socket keeps its port. */
+static int is_port_refused(int32_t e) {
+#ifdef PION_AIO_TESTING
+  if (e == -EADDRINUSE) atomic_fetch_add(&g_ports_refused, 1);
+#endif
+  return e == -EADDRINUSE;
+}
 /* What ConnectEx and AcceptEx leave undone. */
 static int32_t connected(int fd) { return setsockopt(sock_of(fd), SOL_SOCKET, SO_UPDATE_CONNECT_CONTEXT, NULL, 0) ? last_error() : 0; }
 static int32_t accepted(int fd, int listener) {
@@ -403,7 +413,7 @@ static int32_t fiber_connect(slot *s, task *t, const struct sockaddr_storage *a,
   return err ? win_error((DWORD)err) : 0;
 }
 #endif
-static int64_t do_connect(int64_t io, task *t, const struct sockaddr_storage *a, int len, int64_t deadline) {
+static int64_t connect_once(int64_t io, task *t, const struct sockaddr_storage *a, int len, int64_t deadline) {
   if (take_cancel(t)) return CANCELED;
   slot *si = pin(io, K_IO);
   if (!si) return CLOSED;
@@ -431,6 +441,10 @@ static int64_t do_connect(int64_t io, task *t, const struct sockaddr_storage *a,
   if (e) close_handle(h);
   unpin(s);
   return e ? e : h;
+}
+static int64_t do_connect(int64_t io, task *t, const struct sockaddr_storage *a, int len, int64_t deadline) {
+  int64_t h = connect_once(io, t, a, len, deadline);
+  return h < 0 && is_port_refused((int32_t)h) ? connect_once(io, t, a, len, deadline) : h;
 }
 /* One call, or an error. */
 static int32_t file_now(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at) {
@@ -514,7 +528,12 @@ static void port_result(batch *b, int32_t i, DWORD e, DWORD n) {
     if (!r) r = o->kind == PION_AIO_CONNECT ? connected(fd) : accepted(fd, o->s->fd);
     if (!r) { finish(b, i, conn_new(b->io->self, fd)); return; }
     sock_close(fd);
-    if (o->kind == PION_AIO_ACCEPT && client_gone(r)) { o->state = QUEUED; start(b, i); return; }
+    if (o->kind == PION_AIO_ACCEPT ? client_gone(r) : is_port_refused(r) && !o->again) {
+      o->again = o->kind == PION_AIO_CONNECT;
+      o->state = QUEUED;
+      start(b, i);
+      return;
+    }
   }
   if (r) finish(b, i, r);
   else moved(b, i, n);

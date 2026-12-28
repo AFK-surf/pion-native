@@ -527,6 +527,9 @@ io_uring on Linux 6.1 and later) and on macOS since 0.14.1, and on Windows (afte
 
 - The one that keeps its thread goes on there, beside the others. With its next call that may let others go first it goes to where they
   are by then.
+- One that makes such calls again and again but never has to wait keeps its thread as well: it takes one value after the other out of a
+  `Channel` that holds thousands, and computes for some µs with each. After those 40 ms the others go first with its next one, and then
+  it goes on. Several such tasks there take turns of some ms each (after 0.14.1; before, the others could wait until all of them were through).
 - So behind any such call a task may be at another thread, also with a group of its own open, and also where it had nothing to wait
   for: `io.check()` is one, and so is a `recv` for which something is there. Only a `Mutex` that it holds, an open `Batch` and
   `aio::on_one_thread` keep it where it is. Where a C library keeps something for its thread from one call to the next, with such a call

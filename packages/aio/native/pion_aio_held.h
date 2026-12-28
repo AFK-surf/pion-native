@@ -15,6 +15,9 @@
  * them over later, since it cannot leave. That is so where `strict` is set, for an Io that `Auto` opened. Where a program asks for
  * `Fibers` by name a bound one waits among the others, as before, and as long as one does nobody takes them.
  *
+ * One that calls the library before the thread that was called for its others has come still has them. Then they go first (`comes_late`): one that
+ * never waits, and calls again and again, would else be back in time for ever.
+ *
  * `g_watch_lock` guards who has which: `sched.by` and `wants`, and what one thread writes into another one's `helm`, which has to be
  * outside then with its gate shut. */
 #ifdef HELD
@@ -539,10 +542,16 @@ static AWAY int stays_late(void) {
 #endif
   return h->held ? 3 : 0; /* that it has none it was told as the last thing, so all of `h` is there */
 }
-/* The same, but if the others are at another thread it goes there first. */
+/* The same, but if the others are at another thread it goes there first. And where it still has them they go first, whatever there is for it: it was at
+ * its thread at two looks (`helm_seen`), and is back before another one came for them. Whoever calls again sooner than a thread can come, and never
+ * waits, would else keep them for ever. */
 static AWAY int comes_late(int how) {
   int r = stays_late();
-  if (r == 1 && how == WAITS && is_bound(t_sched)) return or_gives();
+  if (r == 1) {
+    if (is_bound(t_sched) && !helm_give()) return 3;
+    fiber_turn(); /* one whose others could not leave goes among them, as in `keeps_turn` */
+    return 1;
+  }
   if (r != 3 || how == NO_WAIT || t_helm.held->stays || t_helm.alone) return r;
   held_back(); /* and nothing of this thread behind it */
   return 1;

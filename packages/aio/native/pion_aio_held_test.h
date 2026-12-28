@@ -545,10 +545,10 @@ static void fails_twice(int32_t at) {
 }
 static void gives_too(fjob *j) {
   int first = !atomic_fetch_add(&g_alone.begun, 1);
-  UNTIL(atomic_load(&g_called.came));
-  pion_aio_test_takes(0); /* nobody else comes */
   int64_t me = this_thread();
   pion_aio_stay(1);
+  UNTIL(atomic_load(&g_called.came));
+  pion_aio_test_takes(0); /* nobody else comes */
   pion_aio_test_no_thread();
   IS(pion_aio_sleep(j->io, 1), 0);
   CHECK(me == this_thread() && pion_aio_test_alone() == first);
@@ -1055,6 +1055,62 @@ static void test_held_spins(int where) {
   pion_rc_dec(g_spins.full);
   pion_rc_dec(g_spins.one);
 }
+/* One that computes for a moment and calls the library, again and again, and there is something for it each time: it never waits. At each look it is
+ * at its thread, and each time it is back before the thread that was called for the others: here that waits for two more of its calls. So with the
+ * first call that finds the gate shut the others go first (or leave, where it is bound), or nobody would ever go on with them. Meanwhile it stands in
+ * that call, and `io.tasks()` tells in which. */
+enum { TAKES_AND_PUTS, TRIES_BOTH, WITH_A_LIMIT, NEVER_WAITS };
+static struct { _Atomic int calls, turn; chan *c; } g_never_waits;
+static void called_in_vain(int32_t at) {
+  if (at != 17) return;
+  for (int had = atomic_load(&g_never_waits.calls); atomic_load(&g_never_waits.calls) < had + 2 && !atomic_load(&g_alone.set);) usleep(10);
+}
+OF_PION pion_pkg_test_fn_goes_round(fjob *j) {
+  chan *c = g_never_waits.c;
+  int64_t v;
+  j->got = j->nth == TAKES_AND_PUTS ? __wrap_pion_chan_recv(c, &v) : __wrap_pion_chan_recv_timeout(c, j->nth == TRIES_BOTH ? 0 : 1000, &v);
+  j->got += j->nth == TRIES_BOTH ? __wrap_pion_chan_try_send(c, v) : __wrap_pion_chan_send(c, v);
+  atomic_fetch_add(&g_never_waits.calls, 1);
+}
+static void never_waits(fjob *j) {
+  if (j->a) pion_aio_stay(1);
+  int32_t lates = pion_aio_test_lates();
+  for (int first = 1; first || !atomic_load(&g_alone.set);) {
+    pion_pkg_test_fn_goes_round(j);
+    IS(j->got, 2);
+    if (!first || pion_aio_test_lates() == lates) continue;
+    first = 0;
+    if (j->a) CHECK(pion_aio_test_alone());
+    else IS(atomic_load(&g_never_waits.turn), 1);
+  }
+  if (j->a) pion_aio_stay(-1);
+}
+static void has_its_turn(fjob *j) {
+  static const char by[] = "\n       test::goes_round\n";
+  atomic_store(&g_never_waits.turn, 1);
+  char *text = j->a ? NULL : told(), *at = text ? strstr(text, "\n    1  Channel::") : NULL;
+  if (text && (!at || strncmp(strchr(at + 1, '\n'), by, strlen(by)))) is_text(text, "in which call it stands", __LINE__);
+  free(text);
+  atomic_store(&g_alone.set, 1);
+}
+static void test_held_in_time(void) {
+  g_never_waits.c = CHAN(2);
+  IS(__wrap_pion_chan_send(g_never_waits.c, 1), 1);
+  pion_aio_test_gap(called_in_vain);
+  for (int way = 0; way < 2 * NEVER_WAITS; way++) {
+    int64_t io = held_open(1);
+    fjob j[2] = {{.f = never_waits, .io = io, .a = way & 1, .nth = way >> 1}, {.f = has_its_turn, .io = io, .a = way & 1}};
+    atomic_store(&g_never_waits.turn, 0);
+    IS(pion_aio_group_enter(io), 0);
+    pion_aio_test_takes(0); /* or the system may hold up this thread in between, and the first one finds its gate shut while nobody else is there */
+    for (int i = 0; i < 2; i++) fgo(&j[i]);
+    pion_aio_test_takes(1);
+    pion_aio_group_exit();
+    IS(pion_aio_shutdown(io), 0);
+  }
+  pion_aio_test_gap(NULL);
+  pion_rc_dec(g_never_waits.c);
+}
 /* A program that asks for them by name: whoever opens a group runs tasks, too, and is not taken over from. All others are. */
 static void is_held_if_hired(fjob *j) {
   IS(pion_aio_sleep(j->io, 1), 0);
@@ -1293,16 +1349,20 @@ static __attribute__((noinline)) void wipes(int us) { /* what lay there on the s
   for (size_t i = 0; i < sizeof deep; i += 8) deep[i] = 1;
   works(us);
 }
+/* `stay` and `send` come from a function of Pion, too, as in each program: a call that is late lets the others go first, so one may stand there as
+ * well, and `io.tasks()` tells a place by such functions alone. */
+OF_PION pion_pkg_test_fn_stays(fjob *j, int32_t by) { pion_aio_stay(by); j->got = by; }
 static void goes_down(fjob *j) {
   unsigned x = (unsigned)j->nth * 2654435761u | 1;
   while (!atomic_load(&g_alone.set)) {
     unsigned n = any(&x, 8), binds = !any(&x, 8);
-    pion_aio_stay((int32_t)binds);
+    pion_pkg_test_fn_stays(j, (int32_t)binds);
     j->a = 64 | n << 3 | n;
     pion_pkg_test_fn_left(j);
-    pion_aio_stay(-(int32_t)binds);
+    pion_pkg_test_fn_stays(j, -(int32_t)binds);
     wipes((int)any(&x, 50));
-    IS(__wrap_pion_chan_send(j->in, 1), 1);
+    pion_pkg_test_fn_sends(j);
+    IS(j->got, 2);
   }
 }
 static int paths_told(const char *text) {
@@ -1330,7 +1390,7 @@ static void test_held_told_by_chance(int32_t cores) {
   for (int i = 0; i < TOKENS; i++) IS(__wrap_pion_chan_send(c, 1), 1);
   for (int i = 0; i < 3; i++) was[i] = pion_aio_test_took(i);
   IS(pion_aio_group_enter(io), 0);
-  for (int i = 0; i < PATHS; i++) { j[i] = (fjob){.f = goes_down, .io = io, .in = c, .nth = (int32_t)any(&x, 1 << 20)}; fgo(&j[i]); }
+  for (int i = 0; i < PATHS; i++) { j[i] = (fjob){.f = goes_down, .io = io, .in = c, .out = c, .nth = (int32_t)any(&x, 1 << 20)}; fgo(&j[i]); }
   pion_aio_test_takes(2);
   for (int more = 1; more;) {
     char *text = told();
@@ -2443,6 +2503,7 @@ static void test_held_ways(void) {
   RUN(test_held_spins(NO_THREAD));
   RUN(test_held_spins(IN_ITS_GROUP));
   RUN(test_held_spins(BEHIND_A_GROUP));
+  RUN(test_held_in_time());
   RUN(test_held_by_name(0));
   RUN(test_held_by_name(1));
   RUN(test_held_told());

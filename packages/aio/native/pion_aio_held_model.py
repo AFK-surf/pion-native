@@ -5,7 +5,8 @@ A thread that has tasks runs one of them outside of the library: that one may co
 other one's gate, and hands all the others to a spare thread, for good. The one that computes goes on where it is, as if it were a
 thread of its own. Once it calls something that may wait it goes back to the others, and its thread is a spare one. But one that is
 bound to its thread (it has a `Mutex` or a `Batch`, or is in `on_one_thread`) waits right there. And so that nobody can keep it from
-that, it hands on all the others itself before it waits for the first time.
+that, it hands on all the others itself before it waits for the first time. One that never waits, and calls something again and again,
+may each time be back before the spare thread is there. So it lets the others go first with the next call that finds the gate shut.
 
 What is to hold:
 - The tasks are run by one thread at a time, and each task by one. One that is bound runs at one thread until it is free again.
@@ -27,7 +28,8 @@ from collections import deque
 
 # The tasks: `x`, `y`, `z` may go anywhere, `k` and `l` are bound now and then. `spares`: so many threads besides the first one.
 # `bare`: a bound task waits among the others, as with `Fibers` by name, and may be kept from going on. `calls`: a spare thread is called first,
-# comes later, and whoever calls may hear that there is none; else it is there at once.
+# comes later, and whoever calls may hear that there is none; else it is there at once. `quick`: this task only makes calls that never wait, and never
+# computes for so long that a thread that was called for its others is there in time.
 SETUPS = {
     'two':   dict(tasks='xy', spares=1, calls=True),
     'three': dict(tasks='xyz', spares=2),
@@ -37,6 +39,7 @@ SETUPS = {
     'few':   dict(tasks='xk', spares=0, calls=True, some=True), # no thread can be had: then it goes on as it is
     'calls': dict(tasks='kl', spares=2, calls=True, some=True),
     'bare':  dict(tasks='xk', spares=1, bare=True, some=True),
+    'quick': dict(tasks='xyz', spares=2, calls=True, quick='x'),
     'whose': None, # `Called`
 }
 # each is one thing the code does; without it the model has to find a state that must not be: in the setup named here
@@ -52,6 +55,7 @@ FIXES = {
     'alone': ('calls', 'who is bound hands on the others only when none of them is bound as well'),
     'aside': ('two',   'what blocks and finds no thread runs behind the call, not in the middle of it'),
     'came':  ('two',   'who comes in in time says so, and whoever was called finds nothing to do'),
+    'first': ('quick', 'and lets the others go first, or it would be in time for ever'),
     'giver': ('calls', 'who gave them away and hears that there is no thread takes them back only if nobody had them since'),
     'watch': ('calls', 'and the watch, that hears the same, leaves alone what was given away meanwhile'),
     'own':   ('whose', 'who comes takes only what it was called for'),
@@ -95,9 +99,9 @@ class Search:
         return w[::-1]
 
 class Model(Search):
-    def __init__(self, tasks, spares, bare=False, some=False, calls=False, off=()):
+    def __init__(self, tasks, spares, bare=False, some=False, calls=False, quick='', off=()):
         self.on = {k: k not in off for k in FIXES}
-        self.names, self.n, self.bare, self.calls = tasks, 1 + spares, bare, calls
+        self.names, self.n, self.bare, self.calls, self.quick = tasks, 1 + spares, bare, calls, quick
         # with `some` there may be too few threads, or one that is bound is kept from going on
         self.goals = () if some else (('something that can go on never does', lambda st: not any(w in ('line', 'post') for w, b in st[0]), True),)
         # a task: where it is ('line', 'post': another thread woke it, 'waits', 'at': a thread has it, 'alone': it waits at its own thread,
@@ -160,8 +164,8 @@ class Model(Search):
                 go(f'{t}: {name[f]} goes out', T=th(t, ('out', f), 0))
             elif op == 'out':
                 f = pc[1]
-                go(f'{t}: {name[f]} computes for ever', T=th(t, ('stuck', f)))
-                calls = ['short', 'waits', 'ends'] + (['binds', 'frees'] if name[f] in 'kl' else []) + ([] if self.on['aside'] else ['aside'])
+                if name[f] not in self.quick: go(f'{t}: {name[f]} computes for ever', T=th(t, ('stuck', f)))
+                calls = ['short'] if name[f] in self.quick else ['short', 'waits', 'ends'] + (['binds', 'frees'] if name[f] in 'kl' else []) + ([] if self.on['aside'] else ['aside'])
                 for call in calls:
                     if call in ('binds', 'frees') and (call == 'binds') != (F0[f][1] is None): continue
                     if call == 'ends' and F0[f][1] is not None: continue
@@ -174,7 +178,7 @@ class Model(Search):
                 if not self.on['asks']: go(f'{t}: {name[f]} goes on as if the others were there', T=th(t, ('inside', f, call), 1)); continue
                 if lock is not None: continue
                 if held is None:
-                    go(f'{t}: {name[f]} still has the others', T=th(t, ('inside', f, call), 1),
+                    go(f'{t}: {name[f]} still has the others', T=th(t, ('late' if self.on['first'] else 'inside', f, call), 1),
                        S=(by, cur, line, post, told, None if self.on['came'] else wants))
                 elif call in ('short', 'aside'): go(f'{t}: {name[f]} does that alone', T=th(t, ('out', f), SHUT))
                 elif call == 'binds': go(f'{t}: {name[f]} is bound', F=fi(f, 'at', t), T=th(t, ('out', f), SHUT))
@@ -215,8 +219,17 @@ class Model(Search):
                 else:
                     go(f'{t}: {name[f]} waits', F=fi(f, 'waits'), T=th(t, ('sched',)), S=rest)
                     go(f'{t}: {name[f]} lets others go first', F=fi(f, 'line'), T=th(t, ('sched',)), S=(by, None, line + (f,), post, told, wants))
+            elif op == 'late': # and goes round again as soon as it has its turn. One that is bound gives them away, and goes on
+                f, call = pc[1:]
+                if (F0[f][1] is None or self.bare or not (spare is not None or self.calls) or (parked and self.on['alone']) or not self.on['gives']):
+                    go(f'{t}: {name[f]} is late, and lets the others go first', F=fi(f, 'line'), T=th(t, ('sched',)), S=(by, None, line + (f,), post, told, wants))
+                elif lock is not None: continue
+                elif self.calls: go(f'{t}: {name[f]} is late, and gives the others away', T=th(t, ('calls', f, call), SHUT, f), S=(None, None, line, post, told, t))
+                else: go(f'{t}: {name[f]} is late, and gives the others to {spare}', T=th(spare, ('sched',), 1, None, th(t, ('asks', f, call), SHUT, f)),
+                         S=(spare, None, line, post, told, None))
             elif op == 'blocks': go(f'{t}: {name[f]} ends that call', T=th(t, ('out', pc[1]), 0))
             elif op == 'comes' and lock is None:
+                if wants is not None and by is not None and cur is not None and name[cur] in self.quick: continue # that one is back before this
                 if wants is None: go(f'{t}: finds nothing to do', T=th(t, ('spare',))); continue
                 T = T0
                 if by is not None:
@@ -239,7 +252,7 @@ class Model(Search):
         F, T, S, lock, W = st
         if any(pc[0] in ('sched', 'asleep') and S[0] != t for t, (pc, g, h) in enumerate(T)): return 'two threads have the tasks'
         if S[0] is None and not any(pc[0] in ('comes', 'calls', 'failed') for pc, g, h in T): return 'nobody goes on with the others'
-        runs = ('in', 'out', 'stuck', 'enters', 'asks', 'inside', 'gives', 'calls', 'failed', 'blocks')
+        runs = ('in', 'out', 'stuck', 'enters', 'asks', 'late', 'inside', 'gives', 'calls', 'failed', 'blocks')
         at = [(pc[1], t) for t, (pc, g, h) in enumerate(T) if pc[0] in runs]
         if len({f for f, t in at}) < len(at): return 'a task runs on two threads'
         for f, t in at:

@@ -604,11 +604,11 @@ run_web_host_tests() {
 run_web() {
   if [ "$(uname -s)" = Linux ]; then
     node --test packages/ffmpeg/web/test/unit.test.mjs || return 1 # the rest needs what build.sh makes, and Chrome
-    node --test scripts/web-check/share.test.mjs || return 1
+    node --test scripts/web-check/share.test.mjs packages/ffmpeg/web/test/own.test.mjs || return 1
     lint_web || return 1
   else
     run_web_host_tests || return 1
-    node --test scripts/web-check/share.test.mjs || return 1
+    node --test scripts/web-check/share.test.mjs packages/ffmpeg/web/test/own.test.mjs || return 1
   fi
   if [ "${CI_WEBGL2:-0}" = 1 ]; then
     run_webgl2 || return 1

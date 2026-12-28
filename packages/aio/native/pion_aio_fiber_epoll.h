@@ -131,7 +131,7 @@ static void epoll_ask(sched *s, int64_t wait) {
   int32_t told = 0;
   int64_t now = 0;
   e->tried = 0;
-  s->unasked = 0;
+  UNASK(s, 0);
   wait = timer_wait(s, wait);
   int rests = ask_rests(s, wait, e->waits + s->aio.inflight, e->asked, &now);
   if (rests && (atomic_load_explicit(&s->posted, memory_order_relaxed) || atomic_load_explicit(&s->told, memory_order_relaxed))) sched_heard(s);

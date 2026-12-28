@@ -2039,6 +2039,92 @@ static void test_fiber_order(void) {
     IS(line, 0);
   }
 }
+/* While turns take long each is measured by itself (`turn_ends`). Who goes in front then shows in the rows: so many turns `n` tasks in a ring, each of which wakes
+ * the next one, have before each turn of one more that stands in line. The clock goes by the turns, and `stall_watch` looks at it every 20 ms as ever. (The real
+ * one may tell the thread the same in between, when the system held it up. That changes no row but where turns are long.) */
+int32_t pion_aio_test_long(int32_t now), pion_aio_test_ready(void);
+enum { ROWS = 60, LOOK = 32 };
+static struct way { int ring, odd, from, odds, line, late; } g_way; /* us: a turn of the ring, but from that turn on so many take `odd`; one of the one in line, but `late` in row 20 */
+static struct { int turns, row, rows[ROWS], over, looks, told; int64_t looked, had; } g_rows;
+static void has_it_for(int us) {
+  int64_t now = pion_aio_test_now((int64_t)us * 1000), had = pion_aio_test_switches();
+  for (; !g_rows.told && now - g_rows.looked >= 20000000; g_rows.looked += 20000000, g_rows.had = had)
+    if (had - g_rows.had < 64) pion_aio_test_long(1);
+}
+static void in_a_ring(fjob *j) {
+  int64_t v;
+  for (int begins = !j->nth, over = 0; !over; begins = 0) {
+    if (!begins) IS(__wrap_pion_chan_recv(j->in, &v), 1);
+    if (!(over = g_rows.over)) {
+      int odd = g_rows.turns++ - g_way.from;
+      if (g_rows.told && (odd == -g_rows.told || odd == 330)) g_rows.looks += pion_aio_test_long(1);
+      has_it_for(odd >= 0 && odd < g_way.odds ? g_way.odd : g_way.ring);
+    }
+    IS(__wrap_pion_chan_send(j->out, 1), 1);
+  }
+}
+static void in_line(fjob *j) {
+  for (int before = 0; g_rows.row < ROWS; g_rows.row++) {
+    g_rows.rows[g_rows.row] = g_rows.turns - before;
+    before = g_rows.turns;
+    has_it_for(g_rows.row == 20 ? g_way.late : g_way.line);
+    IS(pion_aio_check(j->io), 0);
+  }
+  g_rows.looks += pion_aio_test_long(0);
+  g_rows.over = 1;
+}
+/* `told`: nobody looks at the clock. The thread is told that turns take long so many turns of the ring before `from`, and once more 330 behind it. */
+static void rows_of(int64_t io, int n, int told) {
+  static fjob j[41];
+  static chan *c[40];
+  memset(&g_rows, 0, sizeof g_rows);
+  g_rows.told = told;
+  for (int i = 0; i < n; i++) c[i] = CHAN(1);
+  pion_aio_test_tick(100);
+  IS(pion_aio_group_enter(io), 0);
+  pion_aio_test_long(0);
+  g_rows.looked = pion_aio_test_now(0);
+  g_rows.had = pion_aio_test_switches();
+  j[n] = (fjob){.f = in_line, .io = io};
+  fgo(&j[n]);
+  for (int i = 0; i < n; i++) { j[i] = (fjob){.f = in_a_ring, .io = io, .in = c[i], .out = c[(i + 1) % n], .nth = i}; fgo(&j[i]); }
+  pion_aio_group_exit();
+  pion_aio_test_tick(0);
+  for (int i = 0; i < n; i++) pion_rc_dec(c[i]);
+  if (getenv("SHOW")) {
+    fprintf(stderr, "%d in a ring, told %d before: %d looks, rows", n, told, g_rows.looks);
+    for (int i = 0; i < ROWS; i++) fprintf(stderr, " %d", g_rows.rows[i]);
+    fprintf(stderr, "\n");
+  }
+}
+static void test_fiber_long(int64_t io) {
+  static const struct { int n; struct way way; int after, least, most; } of[] = {
+    {2, {0, 0, 0, 0, 19000, 19000}, 2, 33, 33}, /* two that are quick have all their turns beside one that computes */
+    {2, {0, 0, 0, 0, 19000, 200000}, 30, 33, 33}, /* and again once it took ten times as long, */
+    {2, {0, 10000, 334, 1, 19000, 19000}, 30, 33, 33}, {2, {0, 100000, 344, 1, 19000, 19000}, 30, 33, 33}, /* or one of them did */
+    {2, {5000, 0, 0, 0, 0, 0}, 2, 1, 1}, /* two that compute have as many as whoever stands in line */
+    {40, {0, 10000, 330, 100000, 0, 0}, 12, 0, 2}, /* and so have many, one after the other, that nobody has measured yet */
+  };
+  for (int k = 0; k < (int)(sizeof of / sizeof *of); k++) {
+    g_way = of[k].way;
+    rows_of(io, of[k].n, 0);
+    for (int i = of[k].after; i < ROWS; i++) CHECK(g_rows.rows[i] >= of[k].least && g_rows.rows[i] <= of[k].most);
+  }
+  /* Of what was found out nothing counts behind the 32 looks that find it. One of the ring takes long, once, in row 11, so many turns after the thread was told that they
+   * do: early among these 32, as one of the last, or as they are over. When it is told again, in row 22, there is no debt any more, and only that one goes to
+   * the end of the line, once. */
+  static const int told[] = {1, 10, 27, 28, 29, 30, 31, 32, 33};
+  g_way = (struct way){.odd = 100000, .from = 340, .odds = 1};
+  for (int k = 0; k < (int)(sizeof told / sizeof *told); k++) {
+    for (int round = 1; round == 1 || g_rows.looks != 2 * LOOK; round++) { /* `stall_watch` itself may have told it, too */
+      SAY_WHY(round % 1000 == 0, "it looked %d times, not twice %d\n", g_rows.looks, LOOK);
+      rows_of(io, 2, told[k]);
+    }
+    IS(g_rows.rows[1], 34);
+    for (int i = 2; i < ROWS; i++)
+      if (told[k] >= 30 || (i != 11 && i != 22 && (told[k] >= 27 || i < 11 || i > 22))) IS(g_rows.rows[i], 33);
+  }
+}
 /* Tasks that never wait for anything new: files alone (0), answers that all go out at once (1) or never do (2). So there is
  * a time when all who can go on belong to a crew, and nobody is in line. They have no vote for crews themselves, so 16 who
  * are told of something all the time go on until there are some. */
@@ -2138,11 +2224,12 @@ static void test_fiber_own_work(int64_t io, int kind, int n) {
 /* A ring shows that something came. An epoll set does not: were it not asked, only whoever waits there would know. So some
  * hundred tasks never stop, and to a connection where one more waits a byte comes, each time a little later between two looks. How many
  * turns pass until the thread has heard of it: with crews the set is asked at every look, else at every other one, but not
- * within `REST` of the last time. The clock goes by turns, `tick` for each. */
+ * within `REST` of the last time. The clock goes by turns, `tick` for each. Once the thread is told that they take long (`LONG_TURNS`) that is one turn, and so each
+ * task here tells it. */
 int32_t pion_aio_test_set_waits(int64_t h);
 enum { NEVER_STOP = 300, SHORTEST = TIMES(100, 1000) }; /* of those that talk to each other half can go on, still more than a crew */
-enum { BYTES = 15, LOOK = 32 };
-static struct { int64_t c, peer; int kind, crews, begun, sent, over; int32_t since, there, late; } g_seen;
+enum { BYTES = 15 };
+static struct { int64_t c, peer; int kind, crews, told, begun, sent, over; int32_t since, there, late; } g_seen;
 static void heard_of(void) {
   int32_t took = pion_aio_test_switches() - g_seen.there;
   if (took > g_seen.late && !(g_seen.crews && g_seen.sent == 1)) g_seen.late = took; /* the first one may begin the crews */
@@ -2157,6 +2244,7 @@ static int does_more(fjob *j) {
 static void never_stops(fjob *j) {
   if (++g_seen.begun == NEVER_STOP && g_seen.crews) pion_aio_test_turns(0, 100, 0); /* with them it takes long until all have begun */
   while (!g_seen.over && does_more(j)) {
+    if (g_seen.told) pion_aio_test_long(1);
     int32_t now = pion_aio_test_switches();
     int waits = pion_aio_test_set_waits(g_seen.c);
     if (g_seen.there) {
@@ -2187,8 +2275,10 @@ static void test_set_seen(void) {
   int64_t c = pion_aio_connect(io, "127.0.0.1", 9, pion_aio_port(io, l), 5000), peer = pion_aio_accept(io, l, 5000);
   CHECK(c > 0 && peer > 0); /* one that it made: so with crews it goes on soon each time, and waits for the next byte */
   feed_on(io, 16);
-  for (int crews = 0; crews < 2; crews++) for (int kind = 0; kind < 3; kind++) for (int tick = SHORTEST; tick <= 1000; tick *= 10) {
+  enum { TOLD = 1000000 };
+  for (int crews = 0; crews < 2; crews++) for (int kind = 0; kind < 3; kind++) for (int tick = SHORTEST; tick <= (crews ? 1000 : TOLD); tick = tick == 1000 ? TOLD : tick * 10) {
     memset(&g_seen, 0, sizeof g_seen);
+    g_seen.told = tick == TOLD;
     g_seen.c = c, g_seen.peer = peer, g_seen.crews = crews, g_seen.kind = (int[]){EATS, COMPUTES, TALKS}[kind];
     for (int i = 0; i < NEVER_STOP; i++) { g_talk[i] = CHAN(1); j[i] = (fjob){.f = never_stops, .io = io, .nth = i}; }
     j[NEVER_STOP] = (fjob){.f = waits_often, .io = io};
@@ -2201,7 +2291,9 @@ static void test_set_seen(void) {
     pion_aio_test_tick(0);
     IS(pion_aio_test_stay() > 0, crews);
     for (int i = 0; i < NEVER_STOP; i++) pion_rc_dec(g_talk[i]);
-    int rest = (10000 / tick + LOOK - 1) / LOOK * LOOK, least = crews ? LOOK : 2 * LOOK, most = rest > least ? rest : least;
+    /* The first look once `REST` has passed. It need not lie a multiple of `LOOK` turns behind the last time that the set was asked: a thread that the machine
+     * holds up is told at any moment that its turns take long, and looks at each of the next ones. */
+    int look = tick == TOLD ? 1 : LOOK, rest = 10000 / tick + look - 1, least = crews || tick == TOLD ? look : 2 * look, most = rest > least ? rest : least;
     if (getenv("SHOW")) fprintf(stderr, "%d that %s, %s, %d ns a turn: heard of within %d turns, of %d\n", NEVER_STOP, (const char *[]){"receive", "compute", "talk"}[kind], crews ? "in crews" : "one by one", tick, g_seen.late, most);
     IS(g_seen.sent, BYTES);
     CHECK(g_seen.late <= most + 1);
@@ -2827,7 +2919,8 @@ static void test_fiber_ended(void) {
     fgo(&j);
     atomic_store(&g_end.task, j.id);
     if (at == 13) {
-      IS(pion_aio_sleep(io, 1), 0); /* it waits by now */
+      do IS(pion_aio_sleep(io, 1), 0);
+      while (pion_aio_test_ready() > 0); /* it waits by now: one sleep may be over before it got there, where the system holds this thread up */
       atomic_store(&g_end.at, 13);
       if (way == 0) raw = raw_to(pion_aio_port(io, l));
       if (way == 1) CHECK(put(raw, "abcd", 4) == 4);
@@ -4102,6 +4195,7 @@ static void test_fibers_by_turns(int64_t io) {
   RUN(test_fiber_votes());
   RUN(test_fiber_mix());
   RUN(test_fiber_order());
+  RUN(test_fiber_long(io));
   RUN(test_fiber_begins(io, 300, 2000));
   RUN(test_fiber_begins(io, 300, 22000));
   RUN(test_fiber_begins(io, 64, 2000));
@@ -6248,7 +6342,16 @@ typedef struct {
   int raw;
   chan *go;
   _Atomic int waiter_in, waiter_recv, waiter_got;
+  int32_t asks, told;
 } check_flush_st;
+/* The kernel was asked so many times since this was called last. A round in which the system held the thread up says nothing: then `stall_watch` tells it to ask
+ * at each look, and what was to be handed in by one of those that count is gone already. */
+static void cflush_asked(check_flush_st *st, int32_t want) {
+  int32_t shown, had = st->asks;
+  st->asks = pion_aio_test_asks(&shown);
+  st->told += pion_aio_test_long(0);
+  if (!st->told) IS(st->asks - had, want);
+}
 static void cflush_waiter(fjob *j) {
   check_flush_st *st = (check_flush_st *)(uintptr_t)j->a;
   int64_t v = 0;
@@ -6263,32 +6366,31 @@ static void cflush_waiter(fjob *j) {
 static void cflush_driver(fjob *j) {
   check_flush_st *st = (check_flush_st *)(uintptr_t)j->a;
   fjob w = {.f = cflush_waiter, .io = st->io, .a = (int64_t)(uintptr_t)st};
-  int32_t shown;
   pion_aio_stay(1);
   pion_aio_test_get_on(1);
   IS(pion_aio_group_enter(st->io), 0);
   fgo(&w);
   while (!atomic_load(&st->waiter_in)) IS(pion_aio_sleep(st->io, 1), 0);
   IS(pion_aio_sleep(st->io, 1), 0); /* reset s->unasked and empty the ring */
-  int32_t asks0 = pion_aio_test_asks(&shown);
+  st->told = 1; /* nothing counts yet */
+  cflush_asked(st, 0);
+  st->told = 0;
   pion_aio_test_quick(1);
   IS(__wrap_pion_chan_send(st->go, 1), 1);
   IS(pion_aio_check(st->io), 0); /* runs waiter via s->soon; waiter queues recv and parks */
   IS(atomic_load(&st->waiter_recv), 1);
   IS(atomic_load(&st->waiter_got), 0);
-  int32_t asks1 = pion_aio_test_asks(&shown);
-  IS(asks1, asks0);
+  cflush_asked(st, 0);
   IS(pion_aio_check(st->io), 0); /* must flush queued recv immediately */
-  int32_t asks2 = pion_aio_test_asks(&shown);
 #ifdef __APPLE__
-  IS(asks2, asks1 + 1);
+  cflush_asked(st, 1);
   IS(pion_aio_check(st->io), 0); /* quiet kqueue: no extra syscall */
-  IS(pion_aio_test_asks(&shown), asks2);
+  cflush_asked(st, 0);
 #elif defined(__linux__)
   if (!g_ringless) {
-    IS(asks2, asks1 + 1);
+    cflush_asked(st, 1);
     IS(pion_aio_check(st->io), 0); /* quiet ring (or unshown pre-6.1 ring): no extra syscall */
-    IS(pion_aio_test_asks(&shown), asks2);
+    cflush_asked(st, 0);
     /* What has come for another task is seen by the next check, not only once `TURN` of them went by. */
     CHECK(put(st->raw, "x", 1) == 1);
     for (int left = 1; left; usleep(100)) CHECK(!ioctl(st->raw, TIOCOUTQ, &left));
@@ -6297,9 +6399,9 @@ static void cflush_driver(fjob *j) {
   }
 #else
   if (has_notes()) { /* AFD has been asked at once */
-    IS(asks2, asks1 + 1);
+    cflush_asked(st, 1);
     IS(pion_aio_check(st->io), 0);
-    IS(pion_aio_test_asks(&shown), asks2);
+    cflush_asked(st, 0);
   }
 #endif
   if (!atomic_load(&st->waiter_got)) CHECK(put(st->raw, "x", 1) == 1);
@@ -6310,16 +6412,21 @@ static void test_cores_check_flush(int64_t io) {
   int raw;
   int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), c = pair(io, l, &raw);
   check_flush_st st = {.io = io, .c = c, .raw = raw, .go = CHAN(1)};
-  fjob drv = {.f = cflush_driver, .io = io, .a = (int64_t)(uintptr_t)&st};
   all_there(io, g_cores);
-  IS(pion_aio_group_enter(io), 0);
-  IS(pion_aio_group_enter(io), 0);
-  fgo(&drv);
-  pion_aio_group_exit();
-  IS(pion_aio_test_checking(), 0);
-  pion_aio_group_exit();
+  int round = 0;
+  do {
+    SAY_WHY(++round == 100, "the thread was told each time that its turns take long\n");
+    fjob drv = {.f = cflush_driver, .io = io, .a = (int64_t)(uintptr_t)&st};
+    st.waiter_in = st.waiter_recv = st.waiter_got = 0;
+    IS(pion_aio_group_enter(io), 0);
+    IS(pion_aio_group_enter(io), 0);
+    fgo(&drv);
+    pion_aio_group_exit();
+    IS(pion_aio_test_checking(), 0);
+    pion_aio_group_exit();
+    IS(atomic_load(&st.waiter_got), 1);
+  } while (st.told);
   as_usual();
-  IS(atomic_load(&st.waiter_got), 1);
   hang_up(raw);
   pion_aio_close(io, c);
   pion_aio_close(io, l);

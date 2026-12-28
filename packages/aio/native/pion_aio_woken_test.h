@@ -482,8 +482,8 @@ static void test_woken_slow_turns(int64_t io) {
   IS(pion_aio_test_slow(1, 100, 125), 1);
   IS(pion_aio_test_slow(1, 100, 124), 0);
 }
-/* `stall_watch` looks often only while some thread with several cores goes on. A group with one core is open meanwhile: once there is
- * nothing to look at that thread ends, and may leave it as it was. */
+/* `stall_watch` looks often only while some thread goes on with its tasks. A group with one core is open meanwhile, and has none: once there
+ * is nothing to look at that thread ends, and may leave it as it was. */
 static void test_woken_watch(int64_t io) {
   int64_t one = (pion_aio_open)(PION_AIO_FIBERS, 100, 1);
   CHECK(one > 0);

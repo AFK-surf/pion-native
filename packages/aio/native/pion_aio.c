@@ -3578,7 +3578,7 @@ int32_t pion_aio_group_enter(int64_t h) {
   g->canceled = atomic_load(&io->closing) || (g->owner && atomic_load(&g->owner->cancel) == 1);
   mu_unlock(&io->lock);
 #ifdef FIBERS
-  if (g->at && !atomic_load(&g_brisk)) watch_briskly();
+  if (g->at) watch_anew();
 #endif
   unpin(s);
   return 0;

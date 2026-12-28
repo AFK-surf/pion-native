@@ -163,6 +163,7 @@ struct fiber {
   int8_t brought; /* it counts in `nnew` */
   int8_t ahead;   /* it counts in `nahead` */
   uint8_t checked; /* `pion_aio_check` state: 0 none, 1 active, 2 yielding inside check */
+  int8_t is_long;  /* the last of its turns that was measured took long, see `turn_ends` */
   _Atomic int32_t loose; /* with 2: its stack is at rest, so whoever wakes it may take it along, see `fiber_along` */
   seat *from;     /* another thread took it from there, and it counts in `taken` */
   /* `bare_at` of `pion_aio_chan.h`, for one that waits at a thread without a bit. Not on its stack, which in the child of a
@@ -200,7 +201,8 @@ typedef struct {
 struct sched {
   ring r;
   int wake_fd, armed;
-  int32_t groups, unasked;
+  int32_t groups;
+  int32_t unasked;              /* so many turns since the kernel was asked last, or from `LONG_TURNS` on */
   int64_t asked;                /* the `switches` when the ring was asked last */
   int32_t round;                /* after the next look so many turns are left until all who could go on then have had one */
   int32_t batches; /* so many of its tasks wait for one: see `ring_ask` */
@@ -218,6 +220,7 @@ struct sched {
   _Atomic int32_t busy;         /* tasks that have begun here, or are about to, and are not over */
   _Atomic int32_t rests;        /* it has nothing to do, and takes what it is given at once, see `sched_rests` */
   _Atomic int32_t find;         /* `stall_watch`: somebody keeps what another thread could do */
+  _Atomic int32_t paused;       /* it had nothing to do for a while since `soon_seen` looked at it last */
   sched *next;                  /* all of them, for `stall_watch`, which owns the rest of this line and the next */
   int64_t seen;
   int32_t still;
@@ -256,6 +259,8 @@ struct sched {
   int32_t nfar;                 /* so much says that those who had them are far apart, up to `CREW` */
   int32_t fewer, quick;         /* without crews so many fewer than `IN_A_ROW` go in front; turns were short: both by `row_look` */
   int64_t row_at, row_from;     /* the `switches` and the time then; 0: the thread has slept since */
+  int64_t turn_at, turn_from;   /* while turns take long: the last one that was seen to begin, by `switches`, and when */
+  int64_t owes;                 /* and so long one took that stood in front of the line: until that had as much time nobody goes there */
   /* All of this is empty while there are no crews. */
   line news, crew, back, doors; /* the long line; those of the crew; the short line; those that take clients */
   int32_t backs, beside;        /* so many turns the short line still has in a row; so many the crew had since */
@@ -311,6 +316,10 @@ struct sched {
   _Atomic uintptr_t asleep;     /* it waits for the kernel, and from here on up its stack lies still. 0: it does not, see `falls_asleep` */
   task **runs;                  /* where the thread keeps which task it runs (`t_task`), for `pion_aio_tasks.h` */
   uint32_t number;              /* see `number_new` */
+#ifdef PION_AIO_TESTING
+  int64_t asks_told;            /* so many of `enters` because `soon_seen` said so (`sched_turn`) */
+  int32_t looks_told;           /* so many looks at which it did, see `pion_aio_test_long` */
+#endif
 #ifdef HELD
   sigset_t signals;             /* what its thread blocked as it began, and so does whoever goes on with it */
 #endif
@@ -322,9 +331,13 @@ struct sched {
 #else
 #define SWITCHED(s) ((void)(s)->switches++)
 #endif
-/* `soon_seen` writes that, too. When both do just then, one of the two counts, and there is another look. */
+/* `soon_seen` writes these two, too. When both do just then, one of them counts, and there is another look. */
 #define SHARED_AT(s) __atomic_load_n(&(s)->share_at, __ATOMIC_RELAXED)
 #define SHARE_AT(s, n) __atomic_store_n(&(s)->share_at, (n), __ATOMIC_RELAXED)
+#define UNASKED(s) __atomic_load_n(&(s)->unasked, __ATOMIC_RELAXED)
+#define UNASK(s, n) __atomic_store_n(&(s)->unasked, (n), __ATOMIC_RELAXED)
+#define LONG_TURNS (1 << 30) /* there: turns take long, see `sched_turn` */
+#define JUST_ASKED(s) (UNASKED(s) <= 1 || UNASKED(s) > LONG_TURNS)
 #define PARTIES ((UINT64_C(1) << 62) - 2)
 static _Atomic uint64_t g_parties = PARTIES; /* the bits that no thread has */
 #ifdef __linux__
@@ -830,15 +843,34 @@ static int ask_rests(sched *s, int64_t wait, int32_t waits, int64_t asked, int64
 }
 #endif
 static void sched_posted(sched *s, const fiber *but);
+/* The kernel is asked after `TURN` turns, which is soon enough while they are short. Where they take long, whoever waits for a time or for a client would
+ * wait for that many of them, as long as others compute. `soon_seen` sees that, and then it is asked at each of the next `TURN`, whatever else there is to do, and
+ * without `seats` each of these is measured (`turn_ends`). */
 static __attribute__((noinline)) void sched_turn(sched *s) {
-  if (round_goes_on(s)) {
-    s->unasked = s->round < TURN ? TURN - s->round : 0;
+  int32_t n = UNASKED(s);
+  if (n > LONG_TURNS) {
+    if (!s->seats) turn_ends(s);
+    s->owed = 0;
+#ifdef PION_AIO_TESTING
+    s->asks_told -= s->enters;
+#endif
+    sched_ask(s, 0);
+#ifdef PION_AIO_TESTING
+    s->asks_told += s->enters;
+    s->looks_told++;
+#endif
+    if (n < LONG_TURNS + TURN) UNASK(s, n);
+    if (!s->seats) line_first(s);
+  } else if (round_goes_on(s)) {
+    UNASK(s, s->round < TURN ? TURN - s->round : 0);
     s->round -= TURN;
   } else if (can_go(s) < turns_of(s) || s->owed <= 0 || MOVE_ALL()) sched_ask(s, 0);
 }
 static inline __attribute__((always_inline)) void sched_look(sched *s, const int cores) {
   if (cores && atomic_load_explicit(&s->posted, memory_order_relaxed)) sched_posted(s, NULL);
-  if (__builtin_expect(++s->unasked >= TURN, 0) || MOVE_ALL()) sched_turn(s);
+  int32_t n = UNASKED(s) + 1;
+  UNASK(s, n);
+  if (__builtin_expect(n >= TURN, 0) || MOVE_ALL()) sched_turn(s);
 }
 static void is_brief(io_t *io, int32_t yes) {
   if (atomic_load_explicit(&io->brief, memory_order_relaxed) != yes) atomic_store_explicit(&io->brief, yes, memory_order_relaxed);
@@ -849,7 +881,7 @@ static int fiber_along(fiber *f, io_t **call, int calm);
 static void sched_rests(sched *s, int yes);
 static void fiber_arrived(sched *s, fiber *f);
 /* Every so often, and while it gives some away each time that the ring was asked: only then are there many to choose from. */
-#define SHARES(s) ((s)->switches >= SHARED_AT(s) || ((s)->lap.give > 0 && (s)->unasked <= 1) || MOVE_ALL())
+#define SHARES(s) ((s)->switches >= SHARED_AT(s) || ((s)->lap.give > 0 && JUST_ASKED(s)) || MOVE_ALL())
 /* What follows is the thread's own as long as it has no `seats`: no other one gives it a task or takes one from it. */
 static void busy_add(sched *s, int32_t n) {
   if (s->seats) atomic_fetch_add_explicit(&s->busy, n, memory_order_relaxed);
@@ -863,6 +895,7 @@ static void busy_less(const fiber *f) {
   if (s->seats && f->lap == s->lap.nth) s->lap.tasks--;
   busy_add(s, -1);
 }
+static void watch_anew(void);
 static void here_add(sched *s, fiber *f) {
   if (s->seats) pthread_mutex_lock(&s->mu);
   f->before = NULL;
@@ -887,9 +920,22 @@ static __attribute__((noinline)) void fiber_waits(sched *s, fiber *f) {
   here_add(s, f);
   is_brief(f->of->io, 0);
 }
+/* A thread without `seats` calls `stall_watch` where its tasks begin to go on: with the first one that it gets, and behind each sleep. */
+static void tasks_go_on(sched *s) {
+  atomic_store(&s->asleep, 0); /* it is by now, but only so `soon_seen` sees that, and the tasks, or this thread that nobody looks */
+  watch_anew();
+}
+/* It has something to do again. */
+static void rest_over(sched *s) {
+  atomic_store_explicit(&s->rested, (uint32_t)s->switches, memory_order_relaxed);
+  atomic_store_explicit(&s->paused, 1, memory_order_relaxed);
+}
 static __attribute__((noinline)) void ready_await(sched *s) {
   for (; !s->ready; crew_take(s))
     if (!s->nready) sched_ask(s, FOREVER);
+  if (s->seats) return;
+  rest_over(s);
+  if (atomic_load_explicit(&s->busy, memory_order_relaxed)) tasks_go_on(s);
 }
 /* The same for one that the running task wakes, but it goes on as soon as that one stops, in front of all others: what it is
  * told of is still at hand, and a task that has begun gets done before the next one begins, which would only take its place in
@@ -998,13 +1044,13 @@ static PLAIN void fiber_next(sched *s, int over) {
     else fiber_alone(s);
     return;
   }
-  if (!soon_of(s) || over || s->since || !s->cur->waited || s->nled >= IN_A_ROW || s->unasked + 1 >= TURN || s->switches >= SHARED_AT(s) || s->lap.give > 0 || MOVE_ALL() ||
+  if (!soon_of(s) || over || s->since || !s->cur->waited || s->nled >= IN_A_ROW || UNASKED(s) + 1 >= TURN || s->switches >= SHARED_AT(s) || s->lap.give > 0 || MOVE_ALL() ||
       !(f = soon_take(s))) {
     fiber_other(s, over);
     return;
   }
   s->nled++;
-  s->unasked++;
+  UNASK(s, UNASKED(s) + 1);
   if (s->owed > 0) s->owed--;
   fiber_go(s, f, 0, 1);
 }
@@ -1218,7 +1264,9 @@ int32_t pion_aio_test_guest_fp(void) {
   fp_of(s, &s->idler);
   return s->fp == before && fp_now() == before;
 }
-int32_t pion_aio_test_asks(int32_t *shown); /* how often the kernel was asked, and whether it shows when that is worth it */
+/* How often the kernel was asked, and whether it shows when that is worth it. Without the times that `stall_watch` told the thread to: it does where the system
+ * let no thread run for a while, and so only the machine would be counted. */
+int32_t pion_aio_test_asks(int32_t *shown);
 int32_t pion_aio_test_asks(int32_t *shown) {
   CALL(WAITS);
 #ifdef __linux__
@@ -1226,7 +1274,16 @@ int32_t pion_aio_test_asks(int32_t *shown) {
 #else
   *shown = 0;
 #endif
-  return (int32_t)t_sched->enters; /* without its number */
+  return (int32_t)(t_sched->enters - t_sched->asks_told); /* without its number */
+}
+/* How often this thread looked because it was told that its turns take long, since this was called last. With `now` it is told so, as by `soon_seen`. */
+int32_t pion_aio_test_long(int32_t now);
+int32_t pion_aio_test_long(int32_t now) {
+  CALL(WAITS);
+  int32_t n = t_sched->looks_told;
+  t_sched->looks_told = 0;
+  if (now) UNASK(t_sched, LONG_TURNS);
+  return n;
 }
 /* How many since it was asked last. From now on a write sleeps for `slow` ms, or below 0 it is busy for 2, and that is all it
  * does: a real one may wait for the disk besides, however small, while others have theirs written there. Whether it waited is
@@ -1570,8 +1627,9 @@ static int rings_left(void) { return 0; }
 #else
 #include "pion_aio_rings.h"
 #endif
-/* Once a second, but every `HELD_MOST` while a thread with several cores runs tasks: what a task woke waits for it, and when
- * that one does not stop, and nobody looks for something to do, nobody but this thread is there to see it (`soon_seen`). */
+/* Once a second, but every `HELD_MOST` while a thread runs tasks. With several cores what a task woke waits for it, and when that one does not
+ * stop, and nobody looks for something to do, nobody but this thread is there to see it. And no thread knows by itself that its turns take long
+ * by now (`soon_seen`). */
 #define HELD_MOST 20000000 /* ns */
 static _Atomic int32_t g_brisk;
 static pthread_cond_t g_watch_call = PTHREAD_COND_INITIALIZER;
@@ -1588,6 +1646,7 @@ static void watch_briskly(void) { /* by a thread that has something to do again.
   pthread_cond_signal(&g_watch_call);
   pthread_mutex_unlock(&g_watch_lock);
 }
+static void watch_anew(void) { if (!atomic_load(&g_brisk)) watch_briskly(); }
 #ifdef PION_AIO_TESTING
 /* Whoever waits for what that thread does lets it look now. */
 static _Atomic int g_look_now;
@@ -1601,7 +1660,12 @@ void pion_aio_test_look(void) {
 int32_t pion_aio_test_look_pending(void);
 int32_t pion_aio_test_look_pending(void) { return atomic_load(&g_look_now); }
 int32_t pion_aio_test_brisk(void);
-int32_t pion_aio_test_brisk(void) { return atomic_load(&g_brisk); }
+int32_t pion_aio_test_brisk(void) {
+  pthread_mutex_lock(&g_watch_lock); /* `soon_seen` takes it back for as long as it looks */
+  int32_t is = atomic_load(&g_brisk);
+  pthread_mutex_unlock(&g_watch_lock);
+  return is;
+}
 int64_t pion_aio_test_watch_calls(void);
 int64_t pion_aio_test_watch_calls(void) { return atomic_load(&g_watch_calls); }
 #define LOOK_NOW() atomic_load(&g_look_now)
@@ -1645,6 +1709,16 @@ static void soon_slept(int64_t nap, int32_t late) {
   g_soon.naps++;
   g_soon.late += late;
 }
+/* 0: `soon_seen` has not looked at this thread since its last switch. Else 1, or 2 where it told it that its turns take long. */
+int32_t pion_aio_test_look_told(void);
+int32_t pion_aio_test_look_told(void) {
+  CALL(WAITS);
+  const sched *s = t_sched;
+  pthread_mutex_lock(&g_watch_lock);
+  int32_t is = s->held_beat != s->switches ? 0 : UNASKED(s) < LONG_TURNS ? 1 : 2;
+  pthread_mutex_unlock(&g_watch_lock);
+  return is;
+}
 #else
 #define LOOK_NOW() 0
 #define LOOKS_NOW() ((void)0)
@@ -1674,20 +1748,36 @@ static int helm_seen(sched *s, int same);
 static int64_t held_wait(int held);
 static void helms_call(void);
 #endif
+/* Nothing goes on there. One without `seats` does not say so by itself: it sleeps, or has no tasks. */
+static int seems_idle(sched *s) {
+  if (atomic_load(&s->seated)) return atomic_load(&s->rests);
+  return atomic_load(&s->asleep) || !atomic_load_explicit(&s->busy, memory_order_relaxed);
+}
+/* Not in the child of a `fork`, where its group was open before that (`rings_forked`): the first time that it asks ends the child. */
+static int may_ask(const sched *s) {
+#ifdef _WIN32
+  (void)s;
+  return 1;
+#else
+  return s->wake_fd >= 0;
+#endif
+}
 /* With `g_watch_lock`. A thread that sleeps looks what the others keep, when one of them seems to do so. What comes back: so many
  * threads are held up, and others have to go on with their tasks. */
 static int soon_seen(void) {
   int kept = 0, runs = 0, held = 0;
   atomic_store(&g_brisk, 0); /* first: whoever goes on then looks at it */
   for (sched *s = g_watched; s; s = s->next) {
-    if (!atomic_load(&s->seated) || atomic_load(&s->rests)) {
+    if (seems_idle(s)) {
       s->held_at = s->held_beat = -1;
       continue;
     }
+    int paused = atomic_exchange(&s->paused, 0); /* first: what comes behind that counts at the next look */
     int64_t beat = SWITCHES(s), had = s->held_beat;
     s->held_beat = beat;
-    /* Turns take long there: its thread sees that at the next one, not only once 64 are over (`turns_over`). */
-    if (had != -1 && beat - had < 64) SHARE_AT(s, 0);
+    /* Few turns since the last look, and it had something to do all the time: so they take long there. Its thread asks the kernel at each of
+     * the next ones (`sched_turn`), and measures them from the next one on, not only once 64 are over (`turns_over`). */
+    if (had != -1 && beat - had < 64 && !paused && may_ask(s)) { SHARE_AT(s, 0); UNASK(s, LONG_TURNS); }
 #ifdef HELD
     held += helm_seen(s, beat == had);
 #endif
@@ -2422,6 +2512,7 @@ static void fiber_give(fiber *f, task *t) {
   f->pace = f->due = f->step = 0;
   f->brought = f->ahead = 0;
   f->checked = 0;
+  f->is_long = 0;
   f->seen = 0;
   t->fib = f;
 }
@@ -2457,6 +2548,7 @@ static int fiber_start(fiber *f, void *run, void *closure, int waits) { /* 1: it
   f->ahead = 1;
   s->nahead++;
   busy_add(s, 1);
+  if (atomic_load_explicit(&s->busy, memory_order_relaxed) == 1) tasks_go_on(s);
   fiber_ready(f);
   if (s->nahead < AHEAD) return 0;
   fiber_turn_amid();

@@ -904,7 +904,9 @@ static void test_chan_bit_goes_on(int64_t io) {
   pion_rc_dec(first);
 }
 /* A thread without a bit is given one value and no more while it computes, though a second task of it waits: that one came once
- * a bit was free again, or (`called`) while the first one was on its way. Whoever has time gets the next value. */
+ * a bit was free again, or (`called`) while the first one was on its way. Whoever has time gets the next value. The first one has to be on its way until
+ * somebody else waits, too. But a thread that waits here for so long that its turns seem to take long asks at its next look and hears of it: then all may go,
+ * and it is done again. */
 static void *next_waits(void *p) {
   fjob *j = p, busy = {.f = keeps_busy, .io = j->io};
   IS(pion_aio_group_enter(j->io), 0);
@@ -915,6 +917,7 @@ static void *next_waits(void *p) {
     if (j->nth) { UNTIL(g_came); } /* nobody told this thread of it yet */
     else pion_aio_test_parties((uint64_t)j->a);
   }
+  if (j[0].got) g_came = 2;
   if (j->nth < 2) until_waits(3);
   fgo(&busy);
   pion_aio_group_exit();
@@ -925,7 +928,7 @@ static void takes_next(fjob *j) {
   IS(__wrap_pion_chan_recv(j->in, &v), 1);
   j->got = v;
 }
-static void test_chan_next_waits(int64_t io, int called) {
+static int next_waits_there(int64_t io, int called) {
   uint64_t all = pion_aio_test_parties(0), one = all & -all;
   chan *c = CHAN(4);
   fjob j[2] = {{.f = takes_next, .io = io, .in = c, .a = (int64_t)one, .nth = called}, {.f = takes_next, .io = io, .in = c}};
@@ -943,18 +946,26 @@ static void test_chan_next_waits(int64_t io, int called) {
   until_waits(2);
   CHECK(!pthread_create(&plain, NULL, takes_one, &a));
   UNTIL(g_second);
+  int heard = g_came == 2;
   for (int i = called; i < 2; i++) IS(__wrap_pion_chan_send(c, i + 1), 1);
-  CHECK(!pthread_join(plain, NULL)); /* so long the other thread computes */
-  IS(__wrap_pion_chan_recv_timeout(c, 0, &v), -1); /* one waits there, but not to send */
+  if (!heard) {
+    CHECK(!pthread_join(plain, NULL)); /* so long the other thread computes */
+    IS(__wrap_pion_chan_recv_timeout(c, 0, &v), -1); /* one waits there, but not to send */
+  }
   g_second = 2;
   IS(__wrap_pion_chan_send(c, 3), 1);
+  CHECK(!heard || !pthread_join(plain, NULL));
   CHECK(!pthread_join(t, NULL));
   pion_aio_test_gap(NULL);
   IS(j[0].got, 1);
-  IS(a.v, 2);
-  IS(j[1].got, 3);
+  IS(a.v + j[1].got, 5);
+  IS(heard || a.v == 2, 1);
   IS(pion_aio_test_parties(all), called ? 0 : one);
   pion_rc_dec(c);
+  return !heard;
+}
+static void test_chan_next_waits(int64_t io, int called) {
+  for (int round = 1; !next_waits_there(io, called); round++) SAY_WHY(round == 100, "its thread heard each time of the one that was called\n");
 }
 /* Nor does it need the next thread that was called to send, where the channel has room for one or two. */
 static void held_up(int32_t at) {
@@ -1464,7 +1475,6 @@ static void test_chan_canceled(int64_t io) {
   }
   pion_aio_test_gap(NULL);
 }
-int32_t pion_aio_test_ready(void);
 /* Two that wake each other go ahead of the rest, but not for ever; and so does one that never has to wait. */
 static _Atomic int g_enough;
 static void comes(fjob *j) { j->got = g_came++; }

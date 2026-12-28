@@ -2,19 +2,21 @@
 // CHROME names the browser.
 
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { rm } from 'node:fs/promises';
+import { own } from './own.mjs';
 
 export async function launch({ args = [] } = {}) {
-  const profile = await mkdtemp(join(tmpdir(), 'ffmpeg-web-'));
+  const profile = await own();
+  // (nothing is said over its pipe, the last two of `stdio`, which is there to break: Chrome ends once nobody is at the other
+  // end. So none goes on for days whose test was killed)
   const chrome = spawn(process.env.CHROME ?? 'google-chrome', [
-    '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check',
-    '--autoplay-policy=no-user-gesture-required', '--mute-audio', ...args, 'about:blank',
-  ], { stdio: ['ignore', 'ignore', 'pipe'] });
+    '--headless=new', '--remote-debugging-port=0', '--remote-debugging-pipe', `--user-data-dir=${profile}`, '--no-first-run',
+    '--no-default-browser-check', '--autoplay-policy=no-user-gesture-required', '--mute-audio', ...args, 'about:blank',
+  ], { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] });
   const ended = new Promise((resolve) => chrome.on('exit', resolve)); // (listened for from the start: it may end of itself)
   const clean = () => {
-    chrome.stderr.destroy(); // (what Chrome started of its own, its updater say, holds on to it, and would keep this from ending)
+    // (what Chrome started of its own, its updater say, holds on to them, and would keep this from ending)
+    for (const end of chrome.stdio) end?.destroy();
     return rm(profile, { recursive: true, force: true, maxRetries: 5 });
   };
   let slow;

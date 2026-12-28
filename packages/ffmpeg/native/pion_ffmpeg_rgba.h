@@ -135,7 +135,7 @@ typedef struct {
 static const int16_t RGBA_ALONG[4] = {-2765, 28570, 7885, -922}, RGBA_LOWER[4] = {-1728, 17856, 4928, -576},
                      RGBA_UPPER[4] = {-576, 4928, 17856, -1728}, RGBA_AS_IT_IS[4] = {20480, 0, 0, 0};
 
-// Pion's runtime keeps blocks of up to 16 MiB for the next one of that size; a larger one is new for every picture.
+// Above 16 MiB a picture may still get fresh pages. Pion can now reuse a pair of 4K buffers too.
 #define RGBA_KEPT ((size_t)16 << 20)
 
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
@@ -1042,6 +1042,20 @@ static int rgba_threads(int w, int h, int hdr, int wanted, int cores) {
     return (int64_t)w * h * (hdr ? RGBA_HDR : 1) < RGBA_LARGE ? 1 : FFMAX(most, 1);
 }
 
+// A player gives the time before which pictures may be skipped. When at least three pictures ahead of
+// that time we can save the cost of waking helpers. Near it we need all of them. Bound the frame length
+// as the player does. Zero leaves other readers, small pictures and tone mapping alone.
+static inline int rgba_playback_threads(const rgba_t *c, int64_t pts, int64_t dur, int64_t skip) {
+    if (c == NULL || skip == PION_FFMPEG_UNKNOWN || c->hdr || c->depth != 8 || c->threads <= 2) {
+        return 0;
+    }
+    const int64_t pixels = (int64_t)c->w * c->h;
+    if (pixels <= (int64_t)RGBA_KEPT / 4 || pixels > (INT64_C(8) << 20)) {
+        return 0;
+    }
+    return av_sat_sub64(pts, skip) >= 3 * av_clip64(dur, 16667, 100000) ? 1 : c->threads;
+}
+
 // A picture on its way. Each thread begins in a part of the memory of its own: new memory is cleared by the system page by
 // page, at the first write to each, and once more for every other thread that writes there meanwhile.
 typedef struct {
@@ -1099,18 +1113,18 @@ static void rgba_piece(void *of, int i, int who) {
 
 // A picture of the size that comes out, or gets turned then, to `to`, which has 4 bytes for each pixel and nothing between
 // the rows. 0: no memory.
-static int rgba_run(rgba_t *c, const uint8_t *const *data, const int *stride, turn_t turn, uint8_t *to) {
+static int rgba_run(rgba_t *c, const uint8_t *const *data, const int *stride, turn_t turn, uint8_t *to, int threads) {
     if (turn.swap && c->strips == NULL &&
         (c->strips = malloc((size_t)c->w * 4 * RGBA_STRIP * (size_t)c->threads)) == NULL) {
         return 0;
     }
     rgba_job_t j = {.c = c, .data = data, .stride = stride, .turn = turn, .to = to};
-    crew_share(c->crew, c->threads, rgba_plan, rgba_piece, &j);
+    crew_share(c->crew, threads, rgba_plan, rgba_piece, &j);
     return 1;
 }
 
 // `from_h` rows to `to`, turned. Negative: an error of FFmpeg's.
-static int rgba_convert(rgba_t *c, const uint8_t *const *data, const int *stride, int from_h, turn_t turn, uint8_t *to) {
+static int rgba_convert(rgba_t *c, const uint8_t *const *data, const int *stride, int from_h, turn_t turn, uint8_t *to, int threads) {
     if (c->sws != NULL) {
         int rc = apart_scale(&c->apart, c->sws, data, stride, from_h, c->sized, c->sized_stride);
         if (rc != c->h) {
@@ -1119,7 +1133,7 @@ static int rgba_convert(rgba_t *c, const uint8_t *const *data, const int *stride
         data = (const uint8_t *const *)c->sized;
         stride = c->sized_stride;
     }
-    return rgba_run(c, data, stride, turn, to) ? 0 : AVERROR(ENOMEM);
+    return rgba_run(c, data, stride, turn, to, threads) ? 0 : AVERROR(ENOMEM);
 }
 
 #endif

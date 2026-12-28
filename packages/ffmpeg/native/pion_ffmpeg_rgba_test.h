@@ -262,7 +262,7 @@ static uint8_t *toned_by_us(const raw_t *p, int w, int h, const rgba_loops_t *lo
     c->loops = loops != NULL ? loops : c->loops;
     memset(out, 1, (size_t)w * (size_t)h * 4);
     for (int i = 0; i < 2; i++) { // the second one with what the first left behind
-        EQ(rgba_convert(c, p->data, p->stride, p->h, (turn_t){0}, out), 0);
+        EQ(rgba_convert(c, p->data, p->stride, p->h, (turn_t){0}, out, c->threads), 0);
     }
     rgba_free(&c);
     CHECK(c == NULL);
@@ -435,7 +435,7 @@ static void test_rgba_turned(void) {
                 const turn_t turn = {way >> 2, way >> 1 & 1, way & 1};
                 uint8_t *got = malloc((size_t)w * (size_t)h * 4); // it ends with the picture
                 CHECK(got != NULL);
-                EQ(rgba_convert(c, p.data, p.stride, p.h, turn, got), 0);
+                EQ(rgba_convert(c, p.data, p.stride, p.h, turn, got, c->threads), 0);
                 if (way == 0) {
                     flat = got;
                     continue;
@@ -452,8 +452,37 @@ static void test_rgba_turned(void) {
     printf("ok rgba turned\n");
 }
 
+// How many threads to use at the boundary, and which pictures the change leaves alone.
+static void test_rgba_ahead(void) {
+    rgba_t movie = {.w = 3840, .h = 2160, .depth = 8, .threads = 4};
+    EQ(rgba_playback_threads(&movie, 900000, 33333, PION_FFMPEG_UNKNOWN), 0);
+    EQ(rgba_playback_threads(&movie, 900000, 33333, 800002), 4);
+    EQ(rgba_playback_threads(&movie, 900000, 33333, 800001), 1);
+    EQ(rgba_playback_threads(&movie, 900000, 33333, 900001), 4);
+    EQ(rgba_playback_threads(&movie, 900000, 0, 850000), 4);
+    EQ(rgba_playback_threads(&movie, 900000, 500000, 600000), 1);
+    EQ(rgba_playback_threads(NULL, 900000, 33333, 0), 0);
+    EQ(rgba_playback_threads(&movie, INT64_MIN + 1, 33333, 2), 4);
+    movie.w = 4096;
+    movie.h = 2049;
+    EQ(rgba_playback_threads(&movie, 900000, 33333, 0), 0);
+    movie.h = 1024;
+    EQ(rgba_playback_threads(&movie, 900000, 33333, 0), 0);
+    movie.h = 2048;
+    EQ(rgba_playback_threads(&movie, 900000, 33333, 0), 1);
+    movie.depth = 10;
+    EQ(rgba_playback_threads(&movie, 900000, 33333, 0), 0);
+    movie.depth = 8;
+    movie.hdr = 1;
+    EQ(rgba_playback_threads(&movie, 900000, 33333, 0), 0);
+    movie.hdr = 0;
+    movie.threads = 2;
+    EQ(rgba_playback_threads(&movie, 900000, 33333, 0), 0);
+}
+
 // A picture that several threads make is the one that a single thread makes, by all eight ways.
 static void test_rgba_threads(void) {
+    test_rgba_ahead();
     static const int sizes[][2] = {{1, RGBA_PIECE + 1}, {37, RGBA_PIECE * 2}, {64, RGBA_PIECE * 3 + 1}, {RGBA_BLOCK + 7, 200}};
     static const struct {
         enum AVPixelFormat format;
@@ -483,12 +512,18 @@ static void test_rgba_threads(void) {
                 uint8_t *got = malloc(bytes); // it ends with the picture
                 CHECK(got != NULL);
                 memset(got, 1, bytes);
-                EQ(rgba_convert(c, p.data, p.stride, p.h, (turn_t){way >> 2, way >> 1 & 1, way & 1}, got), 0);
+                const turn_t turn = {way >> 2, way >> 1 & 1, way & 1};
+                EQ(rgba_convert(c, p.data, p.stride, p.h, turn, got, c->threads), 0);
                 if (threads == 1) {
                     want[way] = got;
                     continue;
                 }
                 CHECK(memcmp(got, want[way], bytes) == 0);
+                if (threads == CREW_MOST) { // switch back to one on the same converter
+                    memset(got, 1, bytes);
+                    EQ(rgba_convert(c, p.data, p.stride, p.h, turn, got, 1), 0);
+                    CHECK(memcmp(got, want[way], bytes) == 0);
+                }
                 free(got);
             }
             rgba_free(&c);

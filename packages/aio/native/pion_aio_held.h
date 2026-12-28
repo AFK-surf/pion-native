@@ -29,6 +29,8 @@ void pion_aio_test_takes(int32_t yes) {
   pthread_mutex_unlock(&g_watch_lock);
 }
 int64_t pion_aio_test_took(int32_t what) { return atomic_load(&g_took[what]); }
+static _Thread_local int32_t t_lates;
+int32_t pion_aio_test_lates(void) { return t_lates; }
 int32_t pion_aio_test_alone(void) { /* this one is outside, so another thread may just be writing there */
   pthread_mutex_lock(&g_watch_lock);
   int32_t yes = t_helm.held != NULL;
@@ -493,6 +495,9 @@ static AWAY int or_gives(void) { return helm_give() ? 1 : 3; }
 /* The gate is shut, and the task goes on at this thread. 0: that one has no tasks, else as above. */
 static AWAY int stays_late(void) {
   helm *h = &t_helm;
+#ifdef PION_AIO_TESTING
+  t_lates++;
+#endif
   if (TASKS()) {
     gate_waits(1);
     pthread_mutex_lock(&g_watch_lock);

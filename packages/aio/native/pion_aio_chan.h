@@ -679,14 +679,23 @@ static void arrive(channel *c, waiter *w, int side) {
 #define STRAIGHT 128
 #endif
 QUICK int soft_over(task *t) { return atomic_load(&t->cancel) == 1 || atomic_load(&t->io->closing); }
-static AWAY int64_t soft_other(int64_t io, task *t) { /* 0: `t` may wait now, and is perhaps at another thread */
-  CALL(BINDS);
-  if (!t || t->io->self != io || (!t_sched && !waits_linked())) {
+/* The same on a thread without tasks: 0, `t` may wait now. */
+static int64_t soft_alone(int64_t io, task *t) {
+  if (!t || t->io->self != io || !waits_linked()) {
     int32_t r = checks(io);
     return r ? r : 50;
   }
-  if (!t_sched) wake_fd_of(t);
-  else if (t->straight >= STRAIGHT) {
+  wake_fd_of(t);
+  return !soft_over(t) ? 0 : take_cancel(t) ? CANCELED : CLOSED;
+}
+static AWAY int64_t soft_other(int64_t io, task *t) { /* 0: `t` may wait now, and is perhaps at another thread */
+  CALL(BINDS);
+  if (!t_sched) return soft_alone(io, t);
+  if (!t || t->io->self != io) {
+    int32_t r = checks(io);
+    return r ? r : 50;
+  }
+  if (t->straight >= STRAIGHT) {
     t_sched->turns_at -= t->straight; /* see `chan_wait` */
     t->straight = 0;
     fiber_turn_spin();
@@ -1003,10 +1012,13 @@ static AWAY int came_late(task *soft) {
 }
 static __attribute__((noinline)) int32_t chan_send(channel *c, int64_t v, task *soft);
 static __attribute__((noinline)) int32_t chan_recv(channel *c, int64_t *out, task *soft);
+/* A thread without tasks comes this way with each message, so it does nothing here but take back what it wrote. */
 static __attribute__((noinline)) int32_t chan_send_late(channel *c, int64_t v, task *soft) {
+  if (!HAS_TASKS()) { gate_leaves(); return chan_send_alone(c, v, soft); }
   return came_late(soft) ? chan_send(c, v, soft) : chan_send_alone(c, v, soft);
 }
 static __attribute__((noinline)) int32_t chan_recv_late(channel *c, int64_t *out, task *soft) {
+  if (!HAS_TASKS()) { gate_leaves(); return chan_recv_alone(c, out, soft); }
   return came_late(soft) ? chan_recv(c, out, soft) : chan_recv_alone(c, out, soft);
 }
 static __attribute__((noinline)) int32_t chan_send(channel *c, int64_t v, task *soft) {
@@ -1031,6 +1043,8 @@ static __attribute__((noinline)) int32_t bound_takes(channel *c, int64_t *out, t
 #else
 static __attribute__((noinline)) int32_t chan_send(channel *c, int64_t v, task *soft) { return chan_sends(c, v, FOREVER, soft, 0, -1); }
 static __attribute__((noinline)) int32_t chan_recv(channel *c, int64_t *out, task *soft) { return chan_recvs(c, out, FOREVER, soft, 0, -1); }
+#define chan_send_alone chan_send
+#define chan_recv_alone chan_recv
 #endif
 
 static void chan_drop(void *p) {
@@ -1097,9 +1111,23 @@ int32_t __wrap_pion_chan_recv(void *ch, int64_t *out) { return recv_here(ch, out
  * task may be at another thread: so what comes then is a function by itself. */
 static AWAY int32_t send_there(void *ch, int64_t v, task *t) { return send_here(ch, v, t); }
 static AWAY int32_t recv_there(void *ch, int64_t *out, task *t) { return recv_here(ch, out, t); }
+/* A thread without tasks stays one, whatever it waits for, and has no gate to pass: to go through the two above took it a third longer. */
+static __attribute__((noinline)) int64_t puts_alone(int64_t io, void *ch, int64_t v, task *t) {
+  int64_t r = soft_alone(io, t);
+  if (r) return r;
+  gap(16);
+  return chan_send_alone(known(ch), v, t) ? 0 : FOREVER;
+}
+static __attribute__((noinline)) int64_t takes_alone(int64_t io, void *ch, int64_t *out, task *t) {
+  int64_t r = soft_alone(io, t);
+  if (r) return r;
+  gap(16);
+  return chan_recv_alone(known(ch), out, t) ? 0 : FOREVER;
+}
 int64_t pion_aio_chan_send(int64_t io, void *ch, int64_t v) {
   task *t = t_task;
   if (soft_begin(io, t)) { gap(16); return send_here(ch, v, t) ? 0 : FOREVER; }
+  if (!HAS_TASKS()) return puts_alone(io, ch, v, t);
   int64_t r = soft_other(io, t);
   if (r) return r;
   gap(16);
@@ -1108,6 +1136,7 @@ int64_t pion_aio_chan_send(int64_t io, void *ch, int64_t v) {
 int64_t pion_aio_chan_recv(int64_t io, void *ch, int64_t *out) {
   task *t = t_task;
   if (soft_begin(io, t)) { gap(16); return recv_here(ch, out, t) ? 0 : FOREVER; }
+  if (!HAS_TASKS()) return takes_alone(io, ch, out, t);
   int64_t r = soft_other(io, t);
   if (r) return r;
   gap(16);

@@ -173,7 +173,8 @@ void pion_aio_test_no_fibers(int32_t yes); /* this program can have no `Fibers`,
 void pion_aio_test_takes(int32_t yes);    /* 0: nobody takes over what another thread had; -1: nor could anybody, "a test has it so"; 2: whoever is
                                            * outside is taken over from at once, and looked for every 0.1 ms */
 int32_t pion_aio_test_alone(void);        /* whether this task goes on without the others of its thread, which are at another one */
-int64_t pion_aio_test_took(int32_t what); /* so often somebody did; (1) one that was held went back; (2) one gave the others away */
+int64_t pion_aio_test_took(int32_t what); /* so often somebody did; (1) one that was held went back; (2) one gave the others away; (3) nobody was
+                                           * called, since not all waited that the ring was handed; (4) somebody was called */
 int32_t pion_aio_test_lates(void);        /* so often this thread asked what became of its tasks, */
 int32_t pion_aio_test_calls(void);        /* and so often it came to its gate at all */
 int32_t pion_aio_test_halts(void);        /* whether the system can stop the other threads for a moment, and the library counts on that (`all_halt`) */

@@ -3,7 +3,7 @@
  * thread, as each group with tasks does and each batch that leaves its ring behind (`stall_watch`), nor change from one task to
  * another, since from there on it looks only at some of them: so there the child does what needs neither. */
 int32_t pion_aio_test_hold(int32_t kind, _Atomic int32_t *has), pion_aio_test_look_told(void);
-void pion_aio_test_lock_unlisted(void), pion_aio_test_lock_backwards(void);
+void pion_aio_test_lock_unlisted(void), pion_aio_test_lock_backwards(void), pion_aio_test_lock_says(void);
 void pion_aio_test_as_child(int32_t yes);
 /* The child ends well, or this test does not. One that stands still ends by its alarm, and one whose only thread ended somewhere else with 0. */
 enum { WENT_WELL = 17 };
@@ -383,6 +383,7 @@ static void test_fork_apart(void) {
 }
 static void test_fork_unlisted(void) { ends_with(pion_aio_test_lock_unlisted, "belongs into `g_shared`"); }
 static void test_fork_order(void) { ends_with(pion_aio_test_lock_backwards, "`&g_table_lock` is taken by a thread that has `&g_lines[0]`"); }
+static void test_fork_says(void) { ends_with(pion_aio_test_lock_says, "something is said by a thread that has `&g_table_lock`"); }
 #endif
 static int64_t one_more(int i) { return pion_aio_batch_submit(g_both.b, PION_AIO_RECV, g_both.c[i], buf_of(g_both.b), 0, -1, 0, i); }
 static void parent_submits(void) { CHECK(one_more(1) > 0); }
@@ -946,6 +947,7 @@ static void test_forks(void) {
   RUN(test_fork_mutex());
   RUN(test_fork_unlisted());
   RUN(test_fork_order());
+  RUN(test_fork_says());
   RUN(test_fork_tasks());
   RUN(test_told_nobody());
   RUN(test_fork_told());

@@ -214,8 +214,8 @@ static int32_t path_run(void *with) {
 #define RESOLVE_CACHED 0x20 /* Linux 5.12 */
 #endif
 /* So many names in a row went to a thread. From the 8th on only one in 64 is looked at here first, until the system knows one. While many tasks ask, the
- * threads that do it for them go from one name to the next. But with a look in vain before each of these they are through too soon, and have to be woken
- * for every single one: names in `/proc` took 2.5 times the processor time, and only a quarter of what came on top was the look itself. */
+ * threads that do it for them go from one name to the next. But with a look in vain before each of these they are through too soon, and have to be called
+ * again and again: names in `/proc` took three times the processor time, and less than half of what came on top was the look itself. */
 static _Thread_local uint32_t t_unknown;
 #ifdef PION_AIO_TESTING
 static _Atomic int32_t g_refuse_names;

@@ -438,15 +438,20 @@ typedef struct {
   group *groups;
   batch *batches;
   _Atomic int32_t nparked; /* in all batches, see `park` */
+  uint8_t comes, looks; /* one was called for the `jobs` and has not had the lock since; one looks on for them. See `pool_comes` */
+  uint8_t pass, vain; /* so many more go to sleep without looking on, and how many that was the last time, see `pool_looks` */
   op *jobs, *jobs_end;
   cv work;
-  int32_t idle, queued, threads, max_threads;
+  int32_t idle;
+  _Atomic int32_t queued; /* changes under the lock, but one that looks on reads it without */
+  int32_t threads, max_threads;
 #ifdef _WIN32
   HANDLE port;   /* of every socket of this Io; none for threads and the fake */
   batch *leader; /* whose thread looks at the port right now */
 #endif
   /* fibers, see `pion_aio_cores.h` */
   _Atomic int32_t cores; /* so many threads may run its tasks */
+  uint32_t waits; /* of the pool, in us: since when the `jobs` wait, as whoever brought more of them saw it. 0: nobody did since the last was taken */
   seat *seats;     /* one for each that does */
   seat *_Atomic *hired; /* those of its own, `cores` - 1 places */
   _Atomic int32_t nhired, nfresh, nidle, watched;
@@ -1890,19 +1895,117 @@ static int64_t run_op(op *o) {
 #ifdef FIBERS
 static void aside_run(struct aside *a);
 #endif
+/* To put a thread of the pool to sleep and to call it again takes longer than most of what it does there. So one is called at a
+ * time, for all that lies there. That one takes the first of it, and calls two more if that much is left: a few short ones are done by
+ * the time that others would have come, and for many long ones all are there after a few steps.
+ *
+ * It is here after 5 to 12 us, as a rule. But where every processor has something to do, a task that computes or another program, it may
+ * take a hundred times as long, and all that lies there would wait for it. So when nobody took anything for `POOL_LATE_US`, whoever brings
+ * something calls one more, which another processor may have time for. With one core that is no use, since all wait for the same one.
+ *
+ * Two things have to hold. While something lies there and one sleeps, `pool_comes`: it was called, or it looks on. And whoever takes
+ * something calls the others before it begins with that, since it may never end (a receive, with `Threads`).
+ * `native/pion_aio_pool_model.py` goes through every order. */
+#ifdef PION_AIO_TESTING
+static _Atomic int64_t g_pool_called, g_pool_looked, g_pool_looking, g_pool_look, g_pool_clock; /* see `pion_aio_test_pool` */
+static _Atomic int32_t g_pool_lost;
+static int64_t pool_now(void) { int64_t now = atomic_load(&g_pool_clock); return now ? now : now_ns(); }
+#else
+#define pool_now() now_ns()
+#endif
+#ifndef POOL_LATE_US
+#define POOL_LATE_US 20
+#endif
+#ifdef FIBERS
+static int side_by_side(void), known_beside(void);
+#else
+#define known_beside() 1
+#endif
+static int pool_comes(const io_t *io) { return io->comes || io->looks; }
+static int pool_late(io_t *io, uint32_t now) { /* with the lock: whether the one that comes is late. `now` is 0 where nothing lay there */
+  if (!now || !known_beside()) return 0;
+  if (!io->waits) io->waits = now;
+  return (int32_t)(now - io->waits) >= POOL_LATE_US; /* less than 0 if somebody asked the clock later and had the lock first */
+}
+static int32_t pool_calls(io_t *io, int32_t most) { /* with the lock: so many are to be called, once it is let go of */
+  int32_t n = io->queued < io->idle ? io->queued : io->idle;
+  io->comes = n > 0;
+  io->waits = 0;
+  return n < most ? n : most;
+}
+static void pool_call(io_t *io, int32_t n) { /* without it, or the first thing they do is to wait for it */
+#ifdef PION_AIO_TESTING
+  has_none();
+  atomic_fetch_add(&g_pool_called, n);
+  if (n > 0) n -= atomic_exchange(&g_pool_lost, 0);
+#endif
+  while (n-- > 0) cv_one(&io->work);
+}
+/* What somebody asks for next often comes as soon as they have heard of the last. So one thread looks on for about as long as that
+ * takes before it sleeps, and then nobody has to be called. After one that did so in vain twice as many sleep at once as the time
+ * before: where something comes only now and then that costs next to nothing.
+ *
+ * On Linux and Windows 20 us bring no more than 10, and take more processor time where something comes at a fixed rate. On a Mac two
+ * threads that wake each other in turn are quick, and slower if one of them stays awake. So this is to be over there before a thread
+ * that had to be woken for its answer asks for the next: with 5 us one task that only asks lost up to a sixth of its answers. */
+#ifdef FIBERS
+#ifndef POOL_LOOK_NS
+#ifdef __APPLE__
+#define POOL_LOOK_NS 3000
+#else
+#define POOL_LOOK_NS 10000
+#endif
+#endif
+#ifdef PION_AIO_TESTING
+#define POOL_LOOK() (atomic_load(&g_pool_look) ? atomic_load(&g_pool_look) : POOL_LOOK_NS)
+#else
+#define POOL_LOOK() POOL_LOOK_NS
+#endif
+static int pool_looks(io_t *io) { /* with the lock, which it lets go of meanwhile. 0: it did not */
+  if (pool_comes(io)) return 0;
+  if (io->pass) { io->pass--; return 0; }
+  int64_t now = now_ns(), end = now + POOL_LOOK();
+  io->looks = 1;
+#ifdef PION_AIO_TESTING
+  atomic_fetch_add(&g_pool_looking, 1);
+#endif
+  mu_unlock(&io->lock);
+  if (!side_by_side()) end = 0; /* with one core whoever brings something needs that one */
+#ifdef PION_AIO_TESTING
+  atomic_fetch_add(&g_pool_looked, now < end);
+#endif
+  for (; now < end && !atomic_load_explicit(&io->queued, memory_order_relaxed); now = now_ns())
+    for (int i = 0; i < 32 && !atomic_load_explicit(&io->queued, memory_order_relaxed); i++) relax();
+  mu_lock(&io->lock);
+#ifdef PION_AIO_TESTING
+  atomic_fetch_sub(&g_pool_looking, 1);
+#endif
+  io->looks = 0;
+  io->pass = io->vain = io->jobs ? 0 : !io->vain ? 1 : io->vain < 64 ? 2 * io->vain : io->vain;
+  return 1;
+}
+#else
+#define pool_looks(io) 0
+#endif
 static void pool_run(io_t *io) {
   mu_lock(&io->lock);
   for (;;) {
     while (!io->jobs && !atomic_load(&io->closing)) {
+      if (pool_looks(io)) continue;
       io->idle++;
       cv_wait(&io->work, &io->lock);
       io->idle--;
+      io->comes = 0;
     }
     op *o = io->jobs;
     if (!o) break;
     io->jobs = o->job_next;
     io->queued--;
+    int32_t calls = 0;
+    if (pool_comes(io)) io->waits = 0; /* nobody is late as long as somebody takes what lies there */
+    else calls = pool_calls(io, 2);
     mu_unlock(&io->lock);
+    pool_call(io, calls);
 #ifdef FIBERS
     if (o->aside) { /* of a task, which goes on: `o` is over with it */
       aside_run(o->aside);
@@ -1969,10 +2072,12 @@ static int32_t pool_add(io_t *io, op *o) {
   atomic_fetch_add(&g_pool_ops, 1);
 #endif
   o->job_next = NULL;
-  int32_t err = 0;
+  int32_t err = 0, calls = 0;
+  /* Before the lock, or whoever wants that waits for the clock as well: a Mac lost up to a fifth of its answers that way. */
+  uint32_t now = atomic_load_explicit(&io->queued, memory_order_relaxed) ? (uint32_t)(pool_now() / 1000) : 0;
   mu_lock(&io->lock);
   /* One thread for each piece of work that waits: a thread already woken is no longer free (`queued`, not `idle`). */
-  if (io->queued + 1 > io->idle && io->threads < io->max_threads) {
+  if (io->queued + 1 > io->idle + io->looks && io->threads < io->max_threads) {
     err = pool_grow(io);
     if (!err) { io->threads++; io_ref(io); }
     /* Files wait for a thread that exists; an operation on a socket could wait behind one that never ends. */
@@ -1983,9 +2088,10 @@ static int32_t pool_add(io_t *io, op *o) {
     else io->jobs = o;
     io->jobs_end = o;
     io->queued++;
-    cv_one(&io->work);
+    if (!pool_comes(io) || pool_late(io, now)) calls = pool_calls(io, 1);
   }
   mu_unlock(&io->lock);
+  pool_call(io, calls);
   return err;
 }
 static void to_pool(batch *b, int32_t i) {
@@ -4710,6 +4816,26 @@ void pion_aio_test_skip_slots(int32_t to) {
 int32_t pion_aio_test_parked(int64_t io) { return atomic_load(&((io_t *)slot_at(io)->p)->nparked); }
 int64_t pion_aio_test_pool_ops(void) {
   return atomic_load(&g_pool_ops);
+}
+/* So long one looks on, and that is the time for whoever asks whether the one that comes is late; 0: as ever. And the next one that is called never
+ * comes. */
+void pion_aio_test_pool_look(int64_t ns), pion_aio_test_pool_clock(int64_t ns), pion_aio_test_pool_lost(void);
+void pion_aio_test_pool_look(int64_t ns) { atomic_store(&g_pool_look, ns); }
+void pion_aio_test_pool_clock(int64_t ns) { atomic_store(&g_pool_clock, ns); }
+void pion_aio_test_pool_lost(void) { atomic_store(&g_pool_lost, 1); }
+/* So many were called (0), looked on (1) or do so now (2), of all pools. This one has so many threads (3), and so many of them have nothing to do (4).
+ * And after so many ns the one that comes is late (5). */
+int64_t pion_aio_test_pool(int64_t h, int32_t what);
+int64_t pion_aio_test_pool(int64_t h, int32_t what) {
+  if (what == 5) return POOL_LATE_US * 1000;
+  if (what < 3) return atomic_load(what == 0 ? &g_pool_called : what == 1 ? &g_pool_looked : &g_pool_looking);
+  slot *s = pin(h, K_IO);
+  io_t *io = s->p;
+  mu_lock(&io->lock);
+  int32_t r = what == 3 ? io->threads : io->idle + io->looks;
+  mu_unlock(&io->lock);
+  unpin(s);
+  return r;
 }
 /* 0, or the line of what is not as it should be. */
 int32_t pion_aio_test_batch(int64_t h, int32_t idle) {

@@ -727,6 +727,7 @@ static int side_by_side(void) {
   if (!n) atomic_store_explicit(&g_beside, n = usable_cores(), memory_order_relaxed);
   return n > 1;
 }
+static int known_beside(void) { return atomic_load_explicit(&g_beside, memory_order_relaxed) > 1; } /* and does not ask any file, so 0 as well if nobody has */
 #ifdef PION_AIO_TESTING
 static _Atomic int32_t g_far_asks; /* so often a wait had to call this */
 int32_t pion_aio_test_far_asks(void);

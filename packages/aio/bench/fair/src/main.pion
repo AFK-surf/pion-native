@@ -1,0 +1,284 @@
+///| Does everybody get on? `fair CORES WAY US TASKS MS BETWEEN`: for MS ms TASKS tasks compute for US µs each time and call the library in
+///| between. The `Io` is opened with `Auto`, so `PION_AIO_TASKS` says what a task is.
+///|
+///| - `recv`, `try_recv`, `take`: each takes the next one of many that lie in a queue. `bound` is `recv` inside `aio::on_one_thread`.
+///| - `send`, `try_send`, `put`: each puts one into a queue without a limit, and one more task takes them out.
+///| - `none`: each only computes.
+///|
+///| None of these ever waits. One task beside them sleeps for 1 ms again and again: how much later than that does it go on?
+///|
+///| - `mutex`, `lock`: there is one lock for all of them, a `Mutex` or an `aio::Lock`, and each computes while it has it.
+///| - `pool`: a fourth as many values as tasks lie in a queue, and whoever takes one out computes and puts it back.
+///| - `room`: a queue has room for a fourth as many values as there are tasks, and whoever puts one in computes and takes one out.
+///|
+///| Behind that each computes for BETWEEN µs without it, and then wants it again: how long does each wait for it? The first time that counts
+///| from before the first of them was started, or one that never begins would not show.
+///|
+///| All of it is printed in one line, in µs: the middle one of those waits, the 99th percentile and the longest, how many there were, how
+///| many pieces were done, by the task with the fewest and by the one with the most, and how long that took from the first one on.
+
+import "aio"
+import "os"
+
+fn work(seed : UInt64, times : Int) -> UInt64 {
+  let mut x = seed
+  let mut acc = 0UL
+  for _ in 0..<times {
+    x = x * 6364136223846793005UL + 1442695040888963407UL
+    acc = acc ^ (x >> 29)
+  }
+  acc
+}
+
+/// So many turns of `work` take a microsecond here.
+fn turns_of_us() -> Int {
+  let mut best = 0
+  let mut sum = 0UL
+  for i in 0..<12 {
+    let from = clock_monotonic_us()
+    sum = sum ^ work(i.to_int64().to_uint64(), 1000000)
+    let us = (clock_monotonic_us() - from).to_int()
+    let n = 1000000 / us
+    if n > best {
+      best = n
+    }
+  }
+  if sum == 1UL { 1 } else { best } // the work must not be left out
+}
+
+/// What one task did between two moments, and how long it waited each time.
+struct Had {
+  pieces : Int
+  waits : ImmArray[Int]
+  from : Int64
+  to : Int64
+}
+
+/// Computes and calls until the time is over.
+fn never_waits(io : aio::Io, way : String, queue : Channel[Int], turns : Int, until : Int64) -> Had {
+  let call : () -> Bool = match way {
+    "try_recv" => fn() { queue.try_recv() is Ok(Some(_)) }
+    "take" => fn() { io.take(queue) is Ok(Some(_)) }
+    "send" => fn() { queue.send(1) }
+    "try_send" => fn() { queue.try_send(1) is Ok(true) }
+    "put" => fn() { io.put(queue, 1) is Ok(true) }
+    "none" => fn() { true }
+    _ => fn() { queue.recv() is Some(_) }
+  }
+  let from = clock_monotonic_us()
+  let mut pieces = 0
+  let mut sum = 0UL
+  while clock_monotonic_us() < until {
+    if !call() {
+      panic("nothing is left in the queue, and the time is not over")
+    }
+    sum = sum ^ work(pieces.to_int64().to_uint64(), turns)
+    pieces = pieces + 1
+  }
+  Had::{ pieces: if sum == 1UL { 0 } else { pieces }, waits: ImmArray::new(), from: from, to: clock_monotonic_us() }
+}
+
+/// The one that sleeps, as long as any of the others is there.
+fn sleeps(io : aio::Io, left : AtomicInt) -> Had {
+  let waits : Array[Int] = []
+  while left.load() > 0 {
+    let from = clock_monotonic_us()
+    if io.sleep(1L) is Err(_) {
+      break
+    }
+    let late = (clock_monotonic_us() - from).to_int() - 1000
+    waits.push(if late > 0 { late } else { 0 })
+  }
+  Had::{ pieces: 0, waits: ImmArray::from_array(waits), from: 0L, to: 0L }
+}
+
+/// What they all want.
+struct What {
+  mutex : Mutex[UInt64]
+  lock : aio::Lock[UInt64]
+  places : Channel[UInt64]
+}
+
+/// Waits until it has it, computes and gives it back. The result says when it had it. Once the time is over it computes no more.
+fn when_it_had(io : aio::Io, way : String, what : What, turns : Int, until : Int64) -> () -> Int64 {
+  let compute = fn(had : Int64, v : UInt64) { if had < until { work(v, turns) } else { v } }
+  match way {
+    "mutex" => fn() {
+      what.mutex.with_lock(fn(v) {
+        let had = clock_monotonic_us()
+        what.mutex.set(compute(had, v))
+        had
+      })
+    }
+    "lock" => fn() {
+      io.lock(what.lock, fn(v) {
+        let had = clock_monotonic_us()
+        (compute(had, v), had)
+      }).unwrap_or(until)
+    }
+    "pool" => fn() {
+      let v = what.places.recv().unwrap_or(0UL)
+      let had = clock_monotonic_us()
+      let _ = what.places.send(compute(had, v))
+      had
+    }
+    _ => fn() {
+      let _ = what.places.send(1UL)
+      let had = clock_monotonic_us()
+      let next = compute(had, had.to_uint64())
+      let _ = what.places.recv()
+      if next == 1UL { until } else { had }
+    }
+  }
+}
+
+/// Waits until it has it, computes, gives it back and does without it for a while, again and again. A wait that is not over with the time
+/// counts until then, and what comes behind it is no piece.
+fn waits_for(io : aio::Io, way : String, what : What, turns : Int, between : Int, from : Int64, until : Int64) -> Had {
+  let one = when_it_had(io, way, what, turns, until)
+  let waits : Array[Int] = []
+  let mut now = from
+  let mut pieces = 0
+  let mut sum = 0UL
+  while now < until {
+    let had = one()
+    if had < until {
+      waits.push((had - now).to_int())
+      pieces = pieces + 1
+      sum = sum ^ work(now.to_uint64(), between)
+    } else {
+      waits.push((until - now).to_int())
+    }
+    now = clock_monotonic_us()
+  }
+  Had::{ pieces: if sum == 1UL { 0 } else { pieces }, waits: ImmArray::from_array(waits), from: from, to: now }
+}
+
+fn beside(io : aio::Io, way : String, us : Int, turns : Int, tasks : Int, ms : Int, cpus : Int) -> Result[Array[Had], aio::IoError] {
+  let queue : Channel[Int] = Channel::new(0)
+  let brings = way == "send" || way == "try_send" || way == "put"
+  if !brings && way != "none" {
+    // More than all processors get done, since tasks that hold up others may have a thread each, more than there are cores for them.
+    let busy = if tasks < cpus { tasks } else { cpus }
+    for i in 0..<(ms * 1000 / us * busy / 4 * 5 + tasks) {
+      let _ = queue.send(i)
+    }
+    queue.close() // or whoever found nothing any more would wait
+  }
+  let left = AtomicInt::new(tasks)
+  io.group(fn(g) -> Result[Array[Had], aio::IoError] {
+    let sleeper = io.concurrent(g, fn() { sleeps(io, left) })?
+    if brings {
+      let _ = io.start(g, fn() {
+        while queue.recv() is Some(_) {}
+      })?
+    }
+    io.sleep(5L)?
+    let until = clock_monotonic_us() + (ms * 1000).to_int64()
+    let all : Array[aio::Future[Had]] = []
+    for _ in 0..<tasks {
+      all.push(io.concurrent(g, fn() {
+        let had = if way == "bound" {
+          aio::on_one_thread(fn() { never_waits(io, way, queue, turns, until) })
+        } else {
+          never_waits(io, way, queue, turns, until)
+        }
+        if left.fetch_add(-1) == 1 && brings {
+          queue.close()
+        }
+        had
+      })?)
+    }
+    let had : Array[Had] = []
+    for f in all {
+      had.push(io.wait(f))
+    }
+    had.push(io.wait(sleeper))
+    Ok(had)
+  })
+}
+
+fn shared(io : aio::Io, way : String, turns : Int, tasks : Int, ms : Int, between : Int) -> Result[Array[Had], aio::IoError] {
+  let places = if tasks < 4 { 1 } else { tasks / 4 }
+  let queue : Channel[UInt64] = Channel::new(places)
+  if way == "pool" {
+    for i in 0..<places {
+      let _ = queue.send(i.to_int64().to_uint64())
+    }
+  }
+  let what = What::{ mutex: Mutex::new(1UL), lock: aio::Lock::new(1UL), places: queue }
+  io.group(fn(g) -> Result[Array[Had], aio::IoError] {
+    let from = clock_monotonic_us()
+    let until = from + (ms * 1000).to_int64()
+    let all : Array[aio::Future[Had]] = []
+    for _ in 0..<tasks {
+      all.push(io.concurrent(g, fn() { waits_for(io, way, what, turns, between, from, until) })?)
+    }
+    let had : Array[Had] = []
+    for f in all {
+      had.push(io.wait(f))
+    }
+    Ok(had)
+  })
+}
+
+/// The last ones count: what started this program may stand in front of them.
+fn number(args : Array[String], from_end : Int) -> Int {
+  args[args.length() - from_end].to_int().unwrap_or(1)
+}
+
+fn run(world : World, args : Array[String]) -> Result[Unit, aio::IoError] {
+  let way = args[args.length() - 5]
+  let cores = number(args, 6)
+  let us = number(args, 4)
+  let tasks = number(args, 3)
+  let ms = number(args, 2)
+  let of_us = turns_of_us()
+  let io = aio::Io::open(world, cores=cores)?
+  let had = match way {
+    "mutex" | "lock" | "pool" | "room" => shared(io, way, of_us * us, tasks, ms, of_us * number(args, 1))?
+    _ => beside(io, way, us, of_us * us, tasks, ms, os::cpu_count(world))?
+  }
+  let waits : Array[Int] = []
+  let mut pieces = 0
+  let mut fewest = had[0].pieces
+  let mut most = 0
+  let mut from = had[0].from
+  let mut to = had[0].to
+  for i in 0..<had.length() {
+    for w in had[i].waits {
+      waits.push(w)
+    }
+    if i < tasks {
+      let n = had[i].pieces
+      pieces = pieces + n
+      if n < fewest {
+        fewest = n
+      }
+      if n > most {
+        most = n
+      }
+      if had[i].from < from {
+        from = had[i].from
+      }
+      if had[i].to > to {
+        to = had[i].to
+      }
+    }
+  }
+  waits.sort()
+  let n = waits.length()
+  let kind = if io.info().backend == aio::Backend::Fibers { "fibers" } else { "threads" }
+  io_println(world, "\{kind} middle \{waits[n / 2]} p99 \{waits[n - 1 - n / 100]} longest \{waits[n - 1]} waits \{n} pieces \{pieces} fewest \{fewest} most \{most} took \{to - from}")
+  io.shutdown()
+}
+
+pub fn main(world : World) -> Int {
+  match run(world, args_get(world)) {
+    Ok(_) => 0
+    Err(e) => {
+      io_eprintln(world, "error: " + e.message())
+      1
+    }
+  }
+}

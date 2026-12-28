@@ -551,7 +551,9 @@ typedef struct job {
     int64_t offset_us;               // where the current part starts in the output
     int video_over, audio_over; // the input is past the end of the part for this stream
     int past_audio;             // audio packets fed past sound_end_us to anchor initial undated frames
-    int begun;                  // the part has a picture: one was decoded, or the caller got a key packet of it
+    int sent_key;               // the caller can start decoding
+    int64_t first_pts;          // earliest visible packet sent to its decoder, in stream ticks
+    int begun;                  // the part has a picture, or the caller got a packet of a visible one
     int pushed;                 // push_video received at least one decoded picture for this part
     int shows;                  // pictures offered to the filters, including `late`, capped at two
     int undated;                // packets of pictures after the part that did not say when they are decoded
@@ -7477,6 +7479,8 @@ static int enter_part(job_t *j) {
     // what follows would come too early; drain_part_audio cuts it to the length of the part.
     j->sound_end_us = j->end_us + (j->speed == 1000000 ? 0 : j->speed > 1000000 ? j->speed / 10 : 100000);
     j->part_audio.text = j->part_texts[p[5]];
+    j->sent_key = 0;
+    j->first_pts = AV_NOPTS_VALUE;
     j->begun = 0;
     j->pushed = 0;
     j->shows = 0;
@@ -8001,7 +8005,10 @@ static int job_step(job_t *j, int for_sound, int64_t *info) {
             j->undated++; // as the first in Matroska after a seek: pictures of the part may follow
             past = 0;
         }
-        j->video_over = past && j->begun; // else its first picture is still to come, however late
+        // Even beyond the cut we need the first picture. A packet sent
+        // to the caller can be followed by B pictures shown before it,
+        // until decoding time catches up with the earliest visible one.
+        j->video_over = past && j->begun && ts >= j->first_pts;
         if (j->video_over) {
             AVStream *vin = r->fmt->streams[j->video_index];
             int64_t stop_us = p->pts != AV_NOPTS_VALUE
@@ -8061,7 +8068,18 @@ static int job_step(job_t *j, int for_sound, int64_t *info) {
             info[4] = (p->flags & AV_PKT_FLAG_KEY) != 0;
             info[5] = info[4] != 0 && is_no_leading_break(r->fmt->streams[p->stream_index]->codecpar, p);
             info[7] = (p->flags & AV_PKT_FLAG_DISCARD) != 0;
-            j->begun |= info[4] != 0 && p->size > 0;
+            // An edit can start between pictures. Its hidden key packet
+            // supplies references, but the first visible picture is still
+            // needed even when the cut ends before that picture's time.
+            if (p->size > 0) {
+                j->sent_key |= info[4] != 0;
+                if (j->sent_key && !info[7]) {
+                    j->begun = 1;
+                    if (p->pts != AV_NOPTS_VALUE && (j->first_pts == AV_NOPTS_VALUE || p->pts < j->first_pts)) {
+                        j->first_pts = p->pts;
+                    }
+                }
+            }
             return p->size > 0 ? PION_FFMPEG_JOB_PACKET : PION_FFMPEG_JOB_MORE;
         }
         if (j->skip && ((p->flags & AV_PKT_FLAG_KEY) == 0 || (j->skip & SKIP_TO_CUT) != 0)) {

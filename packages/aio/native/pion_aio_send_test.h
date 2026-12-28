@@ -225,8 +225,11 @@ static int64_t with_room(int32_t at, int64_t n) {
   other_side *o = atomic_load(&g_empties);
   if (at != 1 || !o) return n;
   while (o->bytes < HUGE_PART) nap(0);
-#ifndef _WIN32 /* there a call takes whatever it is given as long as there is any room */
-  IS(poll(&(struct pollfd){.fd = o->from, .events = POLLOUT}, 1, 5000), 1);
+  struct pollfd p = {.fd = o->from, .events = POLLOUT};
+#ifdef _WIN32 /* there a call takes whatever it is given as long as there is any room, and nothing if there is none */
+  IS(WSAPoll(&p, 1, 5000), 1);
+#else
+  IS(poll(&p, 1, 5000), 1);
 #endif
   return n;
 }

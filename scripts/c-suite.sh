@@ -503,8 +503,8 @@ ffmpeg_beside() { # net|device "1 2 3" flags...
     ffmpeg_parts "${bin}_$beside" $parts
 }
 
-# One build of the bridge, linked into its tests and into those of `ffmpeg_beside`. The bridge is optimized in the plain
-# build; the sanitizers see at least as much without, and it takes them half as long.
+# One build of the bridge, linked into its tests and into those of `ffmpeg_beside`. The bridge is compiled at -O1 for
+# sanitizers: keeping -O0 only saved ~4-6 s of compile time while inflating ASan/TSan runtime by ~92 CPU-s on Linux.
 ffmpeg_one() { # flags... (`variant`, `bin` and `log` are those of `run_one`)
   runner=""
   parts="1 2 3"
@@ -521,7 +521,7 @@ ffmpeg_one() { # flags... (`variant`, `bin` and `log` are those of `run_one`)
       ;;
     tsan) runner=$TSAN_RUN ;;
   esac
-  if [ "$variant" != o2 ]; then set -- "$@" -O0; fi
+  if [ "$variant" != o2 ]; then set -- "$@" -O1; fi
   ffmpeg_compile pion_ffmpeg "$@" &
   bridge=$!
   compiled=0

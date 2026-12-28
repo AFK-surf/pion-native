@@ -161,7 +161,7 @@ static void test_sound_places(void) {
     static given_t films[3], there;
     char path[512], one[512], two[512];
     make(at(one, "places.mkv"), FILM("bgr0"), 0);
-    make(at(two, "places.mp4"), NAMES("\0\0mpeg4\0\0g=12\nbf=2\0mp2\0"), 1000000); // what AAC gives depends on all it had before
+    make_frames_wh(at(two, "places.mp4"), NAMES("\0\0mpeg4\0\0g=12\nbf=2\0mp2\0"), 1000000, FRAMES, 16, 16); // what AAC gives depends on all it had before
     static const char *const FILMS[] = {"places.mp4", "c.ts", "places.mkv"};
     static const int64_t PLACES[] = {1300000, 0, 640000, 1900000, 1799999, 5000000};
     for (int f = 0; f < 3; f++) {
@@ -438,8 +438,8 @@ static void test_sound_silence(void) {
 static void test_sound_joined(void) {
     static given_t film;
     char one[512], whole[512], quiet[512], two[512], path[512];
-    make(at(one, "one.ts"), NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000);
-    make_frames(at(whole, "whole.ts"), NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000, 11 * FPS);
+    make_frames_wh(at(one, "one.ts"), NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000, FRAMES, 16, 16);
+    make_frames_wh(at(whole, "whole.ts"), NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000, 11 * FPS, 16, 16);
     change(whole, at(quiet, "quiet.ts"), (change_t){.end = 11000});
     concat(one, quiet, at(two, "two.ts"));
     concat(two, one, at(path, "three.ts"));
@@ -494,7 +494,7 @@ static void test_sound_joined(void) {
     // The sound ends 3 s before the pictures of its recording do, and the next one has some at once: before that comes silence. The
     // last of the first, which MPEG-TS gives only then, comes too late for who needed some of the silence before.
     char whole9[512];
-    make_frames(at(whole9, "whole9.ts"), NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000, 9 * FPS);
+    make_frames_wh(at(whole9, "whole9.ts"), NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000, 9 * FPS, 16, 16);
     change(whole9, path, (change_t){.start = 6000, .end = 10000});
     concat(path, one, at(quiet, "early.ts"));
     learn_film(reader(quiet, 1, 1), &film);
@@ -567,7 +567,7 @@ static void test_sound_joined(void) {
     CHECK(unlink(one) == 0 && unlink(whole) == 0 && unlink(whole9) == 0 && unlink(quiet) == 0 && unlink(two) == 0 && unlink(path) == 0);
 
     // The next one was made an hour later: silence up to the end of the first, and from the beginning of the second.
-    make_frames(at(whole, "whole.mkv"), NAMES("matroska\0\0mpeg4\0\0g=12\0flac\0"), 1000000, 12 * FPS);
+    make_frames_wh(at(whole, "whole.mkv"), NAMES("matroska\0\0mpeg4\0\0g=12\0flac\0"), 1000000, 12 * FPS, 16, 16);
     change(whole, at(path, "hour.mkv"), (change_t){.start = 3000, .end = 11000, .at = 6000, .by = 3600000});
     learn_film(reader(path, 1, 1), &film);
     for (int i = 0; i < 2; i++) {
@@ -608,6 +608,9 @@ static const char *recording(char *path, char name) {
     return at(path, file);
 }
 
+static given_t g_rec_cache[26];
+static uint8_t g_rec_cached[26];
+
 static void join(line_t *x, const char *names) {
     char path[512];
     x->names = names;
@@ -620,7 +623,16 @@ static void join(line_t *x, const char *names) {
         memcpy(x->data + x->len, data, (size_t)len);
         x->len += len;
         free(data);
-        learn_film(reader(path, 1, 1), &x->alone[k]);
+        int idx = names[k] - 'a';
+        if (idx >= 0 && idx < 26) {
+            if (!g_rec_cached[idx]) {
+                learn_film(reader(path, 1, 1), &g_rec_cache[idx]);
+                g_rec_cached[idx] = 1;
+            }
+            x->alone[k] = g_rec_cache[idx];
+        } else {
+            learn_film(reader(path, 1, 1), &x->alone[k]);
+        }
     }
 }
 
@@ -785,8 +797,9 @@ static void follow_line(const line_t *x, int way) {
 static void test_sound_recordings(void) {
     static line_t line;
     char path[512], one[512], whole[512];
-    make(recording(one, 'a'), NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000);
-    make(recording(path, 'b'), NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=2\0mp2\0"), 1000000);
+    memset(g_rec_cached, 0, sizeof(g_rec_cached));
+    make_frames_wh(recording(one, 'a'), NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000, FRAMES, 16, 16);
+    make_frames_wh(recording(path, 'b'), NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=2\0mp2\0"), 1000000, FRAMES, 16, 16);
     change(one, recording(path, 'e'), (change_t){.late = -400}); // the sound lies before the pictures of its time, ...
     change(one, recording(path, 'l'), (change_t){.late = 400});  // ... behind them, ...
     change(one, recording(path, 'v'), (change_t){.late = 1500}); // ... and so far as it does on television
@@ -794,22 +807,22 @@ static void test_sound_recordings(void) {
     change(one, recording(path, 'h'), (change_t){.start = 1000, .end = 11000}); // none in the second half
     change(one, recording(path, 't'), (change_t){.at = -1000, .by = 2000}); // it goes on where the first one ended
     change(one, recording(path, 'd'), (change_t){.at = -1000, .by = 2000, .late = -400}); // goes on, sound early
-    make_frames(at(whole, "whole.ts"), NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000, 11 * FPS);
+    make_frames_wh(at(whole, "whole.ts"), NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000, 11 * FPS, 16, 16);
     change(whole, recording(path, 'w'), (change_t){.end = 11000}); // none for longer than anybody waits for it
-    make_frames(whole, NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000, 4 * FPS);
+    make_frames_wh(whole, NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000, 4 * FPS, 16, 16);
     change(whole, recording(path, 'm'), (change_t){.end = 11000}); // medium silent recording
     change(whole, recording(path, 'c'), (change_t){.start = 2000, .end = 11000}); // 4 s video, 0..2 s sound
     change(whole, recording(path, 'f'), (change_t){.start = 2000, .end = 11000, .late = 1500}); // positive lag, silent tail
     change(whole, recording(path, 'g'), (change_t){.start = 2500, .end = 11000, .late = 800}); // moderate lag, silent tail
-    make_frames(whole, NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000, 30);
+    make_frames_wh(whole, NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000, 30, 16, 16);
     change(whole, recording(path, 's'), (change_t){.end = 11000}); // a short one
     {
-        int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, W, H, FPS, 1, 1000000, 1};
-        static uint8_t rgba[W * H * 4];
+        int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, 16, 16, FPS, 1, 1000000, 1};
+        static uint8_t rgba[16 * 16 * 4];
         int64_t w = writer(recording(path, 'n'), NAMES("mpegts\0\0mpeg2video\0\0g=20"), cfg); // not even a stream of it
         CHECK(w > 0);
         for (int i = 0; i < FRAMES; i++) {
-            paint(rgba, i);
+            paint_wh(rgba, 16, 16, i);
             EQ(pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), -1), 1);
         }
         EQ(pion_ffmpeg_writer_finish(w), 0);

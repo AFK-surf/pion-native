@@ -370,6 +370,49 @@ test('a film that breaks off is not taken for a whole one because a subtitle goe
   assert.deepEqual(copied, { whole: true, said: 'incomplete', unsaid: false, empty: false });
 });
 
+test('a cut within the first AAC frame keeps its sound when the pictures are copied', async () => {
+  // At 8 kHz the first 300 ms fit within the packets held back to make a join.
+  // The first microsecond still rounds to sample 0. After 63 µs one sample is gone.
+  for (const rate of [8000, 48000]) {
+    const name = `short-${rate}.mp4`;
+    await ffmpeg('-i', at('closed264-silent.mp4'), '-f', 'lavfi', '-i', `sine=f=500:r=${rate}:d=1.92`,
+      '-c:v', 'copy', '-c:a', 'aac', at(name));
+    const length = rate === 8000 ? 300_000 : 40_000;
+    for (const from of [1, 63]) {
+      const out = await exported(name, edit([[from, from + length]]));
+      assert.equal(out.copied, true);
+      assert.equal((await streams(out.path)).audio?.codec_name, 'aac');
+      const { stdout } = await ffmpeg('-i', out.path, '-map', '0:a:0', '-ar', '8000', '-ac', '1', '-f', 'f32le', '-');
+      const pcm = new Float32Array(stdout.buffer, stdout.byteOffset, stdout.byteLength / 4);
+      assert.ok(pcm.length >= 320);
+      assert.ok(pcm.slice(0, 320).reduce((sum, v) => sum + v * v, 0) > 320 * 0.05 ** 2);
+    }
+  }
+});
+
+test('a few milliseconds inside an AAC packet give sound even with a leading edit', async () => {
+  await ffmpeg('-f', 'lavfi', '-i', 'sine=f=500:r=48000:d=2.2', '-c:a', 'aac', at('early.m4a'));
+  await ffmpeg('-i', at('closed264-silent.mp4'), '-itsoffset', '-0.1', '-i', at('early.m4a'), '-c', 'copy', at('early.mp4'));
+  for (const start of [1, 0]) {
+    const out = await exported('early.mp4', edit([[start, start + 5_000]]));
+    assert.equal(out.copied, true);
+    assert.equal(out.plan.copy.sound, 'copy');
+    const { stdout } = await ffmpeg('-i', out.path, '-map', '0:a:0', '-f', 'f32le', '-');
+    const samples = new Float32Array(stdout.buffer, stdout.byteOffset, stdout.byteLength / 4);
+    assert.ok(samples.length >= 240);
+    assert.ok(samples.slice(0, 240).reduce((sum, v) => sum + v * v, 0) > 240 * 0.05 ** 2);
+  }
+});
+
+test('the last AAC packets of a short cut can be all there is to write', async () => {
+  // Remove the priming packet. There may be no packet at all to copy before the tail.
+  await ffmpeg('-i', at('closed264-silent.mp4'), '-f', 'lavfi', '-i', 'sine=f=500:r=48000:d=1.92',
+    '-c:v', 'copy', '-c:a', 'aac', '-bsf:a', 'noise=drop=lt(pts\\,0)', at('no-prime.mp4'));
+  const out = await exported('no-prime.mp4', edit([[0, 40_000]]));
+  assert.equal(out.copied, true);
+  assert.equal((await streams(out.path)).audio?.codec_name, 'aac');
+});
+
 test('smart-cut audio leaks zero deleted sound across a cut boundary', async () => {
   // Keep [0, 480ms] (silent) and [1440ms, 1920ms] (silent), cut out [480ms, 1440ms] (loud 1.5 kHz tone).
   await ffmpeg('-f', 'lavfi', '-i', "aevalsrc='if(between(t,0.48,1.44),0.8*sin(2*PI*1500*t),0)':s=48000:d=1.92", at('middle-loud.wav'));

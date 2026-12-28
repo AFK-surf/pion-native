@@ -3,8 +3,9 @@
 
 import { bridgeEncoderFor, bridgeRangeMatches, colorSpaceOf, correctRangeOf, decoderFor, encodeOne, encoderFor, encoderKey, inOrder, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder, RGB, triedSize, videoSpsInfo, videoSpsInterlaced } from './codecs.js';
 import { heldBy } from './cover.js';
-import { AUDIO_BIT_RATE, coversOf, CUT_NEAR_US, editedSize, entering, lengthUs, OTHER_PRIMARIES, outputRate, picturesStay, REAL_RATE } from './edit.js';
+import { AUDIO_BIT_RATE, coversOf, CUT_NEAR_US, editedSize, entering, lengthUs, OTHER_PRIMARIES, outputRate, picturesStay, REAL_RATE, SOUND_RATE } from './edit.js';
 import { CUT, FfmpegError, NO_MEMORY } from './ffmpeg.js';
+import { AAC_FRAME_SAMPLES, ALLOWED_PRIMING_SAMPLES } from './sound-encoder.js';
 import { STALL_TICK_MS, StallWatch } from './stall.js';
 import { breathe } from './transcode.js';
 
@@ -471,7 +472,10 @@ export function copiedPictures({ joined, used, byFile }, readers, spans, withHea
 
 /** How much space to allow for a file: with `pictures` bytes of these, and `sound` (`'copy' | 'encode' | 'none'`) of `lengthUs`, `soundBytes` of it if copied. */
 export function largestSize({ pictures, sound, soundBytes, lengthUs: us }) {
-  const encoded = Math.round((AUDIO_BIT_RATE * ENCODED_AUDIO_HEADROOM * us) / 8e6);
+  // A short run still takes whole AAC packets, including the encoder's delay.
+  const samples = us * SOUND_RATE / 1e6;
+  const packets = Math.ceil((samples + Math.max(...ALLOWED_PRIMING_SAMPLES)) / AAC_FRAME_SAMPLES);
+  const encoded = Math.ceil(AUDIO_BIT_RATE / (8 * SOUND_RATE) * Math.max(samples * ENCODED_AUDIO_HEADROOM, packets * AAC_FRAME_SAMPLES));
   return pictures + (sound === 'copy' ? soundBytes : sound === 'encode' ? encoded : 0) + MP4_HEAD;
 }
 

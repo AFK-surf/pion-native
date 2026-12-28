@@ -6812,7 +6812,8 @@ static int smart_finish_run(job_t *j, int is_final) {
         smart_clear_fixed(sa->tail_cand, &sa->n_tail_cand);
         smart_free_pkts(&sa->tail_pkts, &sa->n_tail_pkts, &sa->cap_tail_pkts);
         return rc;
-    } else if (sa->run_copied_any || sa->n_tail_cand > 0) {
+    } else if (sa->run_copied_any || sa->n_tail_cand > 0 || sa->n_tail_pkts > 0) {
+        // A short cut can fit wholly in the tail, without even one packet to copy.
         rc = smart_close_left_tail(j, sa->run_in_end_s, 0);
         if (rc < 0) {
             return rc;
@@ -6822,6 +6823,11 @@ static int smart_finish_run(job_t *j, int is_final) {
     if (is_final && sa->has_pending && sa->n_tail_pcm > 0) {
         int pre_frames = sa->n_pre_pcm / SMART_FRAME_SIZE;
         int k_frames = (sa->n_tail_pcm + SMART_FRAME_SIZE - 1) / SMART_FRAME_SIZE;
+        // FFmpeg uses the length of the whole edit as the duration of its last packet. If the only packet with
+        // audible samples straddles zero it can then end before zero and be discarded. Put a silent one after it.
+        if (sa->out_cursor_s + (int64_t)(k_frames - 1) * SMART_FRAME_SIZE < 0) {
+            k_frames++;
+        }
         int total_frames = pre_frames + k_frames + 1; // +1 zero post-frame so final frame's MDCT flushes cleanly
         float *enc_buf[SMART_MAX_CH] = {NULL, NULL};
         for (int ch = 0; ch < sa->channels; ch++) {
@@ -7079,7 +7085,7 @@ static int copy_audio(job_t *j, AVPacket *p) {
     }
 
     if (!sa->tail_active) {
-        if (sa->n_tail_cand == 0 && j->part == 0 && j->start_us == 0 && p_s < 0 &&
+        if (sa->n_tail_cand == 0 && j->part == 0 && sa->run_in_start_s == 0 && p_s < 0 &&
             (p_e <= 0 || sa->copy_to_eof || p_e <= sa->run_in_end_s - stop_margin)) {
             if (t < -200000) {
                 return web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: priming packet precedes start by more than 200 ms");
@@ -7456,6 +7462,17 @@ static int64_t lead_of_next(const job_t *j) {
     return is_known ? pictures_in(j, from_us - near_us(key->timestamp, st->time_base)) : -1;
 }
 
+// A seek by the picture at zero can skip the packet that primes the first AAC frame.
+// On a fresh reader keep that packet for a cut anywhere within the frame.
+static int starts_with_aac(const reader_t *r, int ai, int64_t us) {
+    if (ai < 0 || !is_container(r, "mov")) {
+        return 0;
+    }
+    const AVCodecParameters *p = r->fmt->streams[ai]->codecpar;
+    return p->codec_id == AV_CODEC_ID_AAC && p->sample_rate > 0 &&
+           av_rescale_q(us, US, (AVRational){1, p->sample_rate}) < SMART_FRAME_SIZE;
+}
+
 // Puts the demuxer at the current part.
 static int enter_part(job_t *j) {
     const int64_t *p = j->parts + (size_t)j->part * PION_FFMPEG_PART_CELLS;
@@ -7517,7 +7534,7 @@ static int enter_part(job_t *j) {
     const int64_t shows_us = j->sounds && r->audio[0].index >= 0 ? j->start_us : FFMAX(j->from_us - CUT_NEAR_US, j->start_us);
     int64_t to_us = FFMAX(FFMIN(shows_us, j->until_us - 1), 0);
     j->lead = plays(j) && !j->decode ? lead_of_next(j) : -1;
-    if (!j->moved_on && to_us == 0) {
+    if (!j->moved_on && (to_us == 0 || (j->sounds && starts_with_aac(r, r->audio[0].index, to_us)))) {
         return 0;
     }
     j->moved_on = 1;
@@ -10114,7 +10131,6 @@ typedef struct plan_sim {
     int64_t tick_tol;
     int ramp_samples;
     int is_first_run;
-    int64_t start_us;
     int64_t run_in_start_s;
     int64_t run_in_end_s;
     int64_t splice_in_start_s;
@@ -10361,7 +10377,7 @@ static int plan_sim_step(plan_sim_t *sim, const reader_t *r, const AVStream *in,
     }
 
     if (!sim->tail_active) {
-        if (sim->n_tail_cand == 0 && sim->is_first_run && sim->start_us == 0 && p_s < 0 &&
+        if (sim->n_tail_cand == 0 && sim->is_first_run && sim->run_in_start_s == 0 && p_s < 0 &&
             (p_e <= 0 || sim->copy_to_eof || p_e <= sim->run_in_end_s - sim->stop_margin)) {
             if (t < -PLAN_EARLY_US) {
                 return 0;
@@ -10408,7 +10424,7 @@ static int plan_finish_run(plan_sim_t *sim, int is_final) {
         sim->pending_left_shape = -1;
         return 1;
     }
-    if (sim->run_copied_any || sim->n_tail_cand > 0) {
+    if (sim->run_copied_any || sim->n_tail_cand > 0 || sim->tail_active) {
         if (!plan_close_left_tail(sim, sim->run_in_end_s, 0)) {
             return 0;
         }
@@ -10708,7 +10724,7 @@ int32_t pion_ffmpeg_web_sound_plan(const int64_t *readers, int32_t n_readers, co
                                   : (run_in_end_s - stop_margin - (SMART_MAX_SLIDE + 4) * SMART_FRAME_SIZE);
 
         // Packets from before the start come along only at the beginning of a file, as `plan_sim_step` lets them.
-        int64_t from_us = (start_us > 0 ? start_us : -PLAN_EARLY_US) - CUT_NEAR_US;
+        int64_t from_us = (run_in_start_s > 0 ? start_us : -PLAN_EARLY_US) - CUT_NEAR_US;
         int64_t until_us = copy_to_eof ? pkt_end_us : end_us;
         plan_sum_t sum = {.place = -1, .places = n_places > 0 ? &places[(size_t)next_place * 3] : NULL};
         while (next_place < n_places && places[(size_t)next_place * 3] == k) {
@@ -10738,7 +10754,7 @@ int32_t pion_ffmpeg_web_sound_plan(const int64_t *readers, int32_t n_readers, co
             }
         }
 
-        int fresh_at_zero = start_us == 0 && r_idx != last_r_idx;
+        int fresh_at_zero = r_idx != last_r_idx && (start_us == 0 || starts_with_aac(r, ai, start_us));
         last_r_idx = r_idx;
 
         plan_sim_t sim;
@@ -10748,7 +10764,6 @@ int32_t pion_ffmpeg_web_sound_plan(const int64_t *readers, int32_t n_readers, co
         sim.tick_tol = tick_tol;
         sim.ramp_samples = smart_ramp_samples(sr);
         sim.is_first_run = k == 0;
-        sim.start_us = start_us;
         sim.run_in_start_s = run_in_start_s;
         sim.run_in_end_s = run_in_end_s;
         sim.splice_in_start_s = run_in_start_s;

@@ -4771,6 +4771,8 @@ test('copied pictures come to what the index of their file says, or else to all 
     span(0, 'slow', known(null, 0), known(null, 1000)), span(1, 'told', known(0, 0), known(S, 90)), span(2, 'fast', known(null, 10), known(null, 20)),
   ]), { bytes: 1000 + 120 * 30 + 700 + 10 + 240 * 30, places: [{ run: 0, from: 0, until: 1000 }, { run: 2, from: 10, until: 20 }] });
   assert.deepEqual(['none', 'copy', 'encode'].map((sound) => largestSize({ pictures: 5000, sound, soundBytes: 300, lengthUs: 2 * S })), [6536, 6836, 6536 + 42_000]);
+  // 40 ms of 48 kHz AAC can take four packets with the encoder delay.
+  assert.ok(largestSize({ pictures: 5000, sound: 'encode', lengthUs: 40_000 }) >= 6536 + 4 * 1024 * 160_000 / (48_000 * 8));
 });
 
 test('planPatch respects the 60% dirty cap, reports encodedUs, and refuses rotated/hdr/bad-codec streams', async () => {

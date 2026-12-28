@@ -571,6 +571,7 @@ static JUMP void fiber_landed(void) {
 /* These run on while what the sanitizer has for this stack goes, so they must have nothing there. */
 #define PLAIN __attribute__((noinline, no_sanitize_address))
 #define PLAINLY static inline __attribute__((always_inline, no_sanitize_address))
+#ifndef _WIN32 /* there each has the bounds of its stack itself (`place`) */
 static __attribute__((noinline)) void own_stack(void **low, size_t *n) {
 #ifdef __APPLE__
   *n = pthread_get_stacksize_np(pthread_self());
@@ -588,6 +589,7 @@ static __attribute__((noinline)) void own_stack(void **low, size_t *n) {
   *n = room;
 #endif
 }
+#endif
 #else
 #define PLAIN
 #define PLAINLY static inline __attribute__((always_inline))
@@ -695,7 +697,11 @@ PLAINLY void fiber_stops(sched *s, fiber *me, fiber *to, int over, const int cor
   if (over) me->shadow = NULL;
   void *low = to->stack ? to->stack->low + FIBER_GUARD : NULL;
   size_t n = FIBER_ROOM;
+#ifdef _WIN32
+  if (!to->stack) low = to->at.low, n = (size_t)((char *)to->at.high - (char *)low);
+#else
   if (!to->stack) own_stack(&low, &n);
+#endif
   __sanitizer_start_switch_fiber(kept, low, n);
 #elif defined(__SANITIZE_THREAD__)
   __tsan_switch_to_fiber(to->stack ? to->stack->shadow : to->shadow, 0);

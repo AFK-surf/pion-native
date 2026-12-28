@@ -924,7 +924,7 @@ static void put_where(text *t, const program *g, uint32_t at) { /* one of the fu
 #ifdef __APPLE__
 #define UNNAMED ", as after `strip`. `atos -o` finds it in a copy that has them."
 #elif defined(_MSC_VER)
-#define UNNAMED ": `lld-link` leaves names out, unless it is told `/DEBUG:SYMTAB`."
+#define UNNAMED ": `lld-link` leaves names out, unless it is told `-DEBUG:SYMTAB`."
 #elif defined(_WIN32) /* `addr2line` finds nothing there without what is written down for debuggers */
 #define UNNAMED ", as after `strip`. `info symbol` in gdb finds it in a copy that has them."
 #else

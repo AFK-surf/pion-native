@@ -493,7 +493,7 @@ change or go. What to know before you try it:
 - If io_uring itself fails, or the epoll set, kqueue or completion port in its place, the program ends: with io_uring the kernel may still be
   writing to what the tasks gave it, and without the others no task could be told to go on.
 - AddressSanitizer and ThreadSanitizer have to be told of each change of the stack. That is done where the C part is built
-  with one of them (GCC's `-fsanitize=address` or `thread`), and nothing is known of other such tools.
+  with one of them (`-fsanitize=address` or `thread` of GCC or clang), and nothing is known of other such tools.
 - **The linker needs the flags in this package's `pion.toml`** (`--wrap`, on macOS `-interposable`): they lead Pion's own waits to
   this library. `pionc` gives them by itself. If something else links your program, `cc` or Xcode for instance, give it all that
   stand there for your processor. With none of them `open` answers `Unsupported`, and with only some as well (since 0.14.0; before,
@@ -598,7 +598,7 @@ The program stays the same there too, and `cores` means the same (after 0.14.0; 
 - **MinGW or MSVC** (after 0.14.0; before, MinGW alone). A program that clang compiles for MSVC and `lld-link` links has `Fibers` and this
   library's own `Channel` as well, [with `link.exe`](#fibers-an-experiment) it has neither. Every number here is of programs by MinGW; with
   MSVC nothing was measured. `lld-link` leaves out what the functions are called, so `io.tasks()` shows addresses there. Set
-  `LINK=/DEBUG:SYMTAB` in the environment while you build to have the names. The code stays the same, but the names take room: the
+  `LINK=-DEBUG:SYMTAB` in the environment while you build to have the names. The code stays the same, but the names take room: the
   program in `e2e/fibers` has 0.89 MB with them and 0.56 without.
 - With more than 64 processors the default (`cores=0`) takes all of them from Windows 11 and Server 2022 on, and before that those of the
   program's own group, 64 at most, since the system itself lets a program run there and nowhere else. That follows Microsoft's documents and

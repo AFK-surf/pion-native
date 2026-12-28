@@ -2328,6 +2328,184 @@ static void test_held_turns_seen(int way) {
   }
   IS(pion_aio_shutdown(io), 0);
 }
+#ifdef __linux__
+/* Single-core `Auto` (`chan_sole_strict`): the thread of the tasks has a channel for itself inside the gate (`(uintptr_t)me | 1`), once
+ * they used it `ALONE_FOR` times.
+ * 1. `test_held_chan_owned`: from then on neither a send nor a receive takes the lock, and another thread that comes at `gap(6)`
+ *    (before `inside = 1`) or `gap(8)` (while `inside = 1`) makes it EVERYBODY's (`gap(29)`, once), with no value lost or there twice.
+ * 2. `test_held_chan_answers`: what a task and whoever opened its group give each other takes no channel away from a thread.
+ * 3. `test_held_chan_takeover`: ping-pong beside a task that blocks its thread again and again, with `pion_aio_test_takes(2)` (another thread
+ *    takes over whenever it can). One that was held up finds its gate shut, and is never at a channel beside the new owner;
+ *    nor is `main()`, which comes to one in the middle of that. For ThreadSanitizer, too. */
+static struct { chan *c; _Atomic int at, waited, alone, taken_away; pthread_t by; } g_held_ch;
+static void *held_ch_other(void *p) { IS(__wrap_pion_chan_send(g_held_ch.c, 2), 1); return p; }
+static void held_ch_gap(int32_t at) {
+  if (at == 7) atomic_store(&g_held_ch.waited, 1);
+  if (at == 8) atomic_fetch_add(&g_held_ch.alone, 1);
+  if (at == 29) atomic_fetch_add(&g_held_ch.taken_away, 1);
+  int expected = at;
+  if (at != 6 && at != 8) return;
+  if (!atomic_compare_exchange_strong(&g_held_ch.at, &expected, 0)) return;
+  CHECK(!pthread_create(&g_held_ch.by, NULL, held_ch_other, NULL));
+  if (at == 6) CHECK(!pthread_join(g_held_ch.by, NULL));
+  else UNTIL(atomic_load(&g_held_ch.waited));
+}
+static void held_ch_begins(void) {
+  atomic_store(&g_held_ch.at, 0);
+  atomic_store(&g_held_ch.waited, 0);
+  atomic_store(&g_held_ch.alone, 0);
+  atomic_store(&g_held_ch.taken_away, 0);
+  pion_aio_test_gap(held_ch_gap);
+}
+/* A task uses a channel until its thread has it for itself. */
+static void held_ch_owns(chan *c) {
+  int64_t v;
+  atomic_store(&g_held_ch.alone, 0);
+  for (int i = 0; !atomic_load(&g_held_ch.alone); i++) {
+    CHECK(i < 1000);
+    IS(__wrap_pion_chan_send(c, 3), 1);
+    IS(__wrap_pion_chan_recv(c, &v), 1);
+    IS(v, 3);
+  }
+}
+static void held_ch_task(fjob *j) {
+  int64_t v, sum = 0;
+  held_ch_owns(j->in);
+  atomic_store(&g_held_ch.alone, 0);
+  IS(__wrap_pion_chan_send(j->in, 8), 1);
+  IS(__wrap_pion_chan_recv(j->in, &v), 1);
+  IS(v, 8);
+  IS(atomic_load(&g_held_ch.alone), 2); /* neither of them took the lock */
+  IS(__wrap_pion_chan_send(j->in, 1), 1);
+  atomic_store(&g_held_ch.alone, 0);
+  IS(atomic_load(&g_held_ch.taken_away), 0);
+  atomic_store(&g_held_ch.at, (int)j->a);
+  IS(__wrap_pion_chan_send(j->in, 4), 1);
+  int alone = atomic_load(&g_held_ch.alone);
+  if (j->a == 8) CHECK(!pthread_join(g_held_ch.by, NULL));
+  for (int i = 0; i < 3; i++) { IS(__wrap_pion_chan_recv(j->in, &v), 1); sum += v; }
+  IS(sum, 7);
+  IS(alone, j->a == 8);
+  IS(atomic_load(&g_held_ch.alone), alone); /* and never again */
+  IS(atomic_load(&g_held_ch.taken_away), 1);
+  j->got = 1;
+}
+static void test_held_chan_owned(void) {
+  for (int at = 6; at <= 8; at += 2) {
+    int64_t io = held_open(1);
+    g_held_ch.c = CHAN(8);
+    fjob j = {.f = held_ch_task, .io = io, .in = g_held_ch.c, .a = at};
+    held_ch_begins();
+    IS(pion_aio_group_enter(io), 0);
+    fgo(&j);
+    pion_aio_group_exit();
+    pion_aio_test_gap(NULL);
+    IS(j.got, 1);
+    pion_rc_dec(g_held_ch.c);
+    IS(pion_aio_shutdown(io), 0);
+  }
+}
+/* And a thread that comes while the hired one is at it, at no moment that the test chose: whoever has it for itself says that it is no
+ * longer at it, whatever it saw (`inside`), and hears that it lost it (`all_halt`). */
+static void test_held_chan_breaks(void) {
+  int64_t io = held_open(1);
+  test_chan_breaks(io);
+  IS(pion_aio_shutdown(io), 0);
+}
+/* To take a channel away stops every thread of the program that runs. When the first use was enough for a thread to have one for
+ * itself, that happened for each answer here. */
+static void held_ch_answers(fjob *j) { IS(__wrap_pion_chan_send(j->out, j->a), 1); }
+static void test_held_chan_answers(void) {
+  enum { ANSWERS = 50, AT_ONCE = 8 };
+  int64_t io = held_open(1), v;
+  held_ch_begins();
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 1; i <= ANSWERS; i++) { /* a channel for each */
+    chan *c = CHAN(1);
+    fjob j = {.f = held_ch_answers, .io = io, .out = c, .a = i};
+    fgo(&j);
+    pion_aio_task_wait(j.id); /* so the task was there first */
+    IS(__wrap_pion_chan_recv(c, &v), 1);
+    IS(v, i);
+    pion_rc_dec(c);
+  }
+  chan *c = CHAN(AT_ONCE); /* one for all of them, and both sides come to it by turns */
+  for (int i = 0; i < ANSWERS; i++) {
+    fjob j[2];
+    for (int k = 0; k < 2; k++) { j[k] = (fjob){.f = held_ch_answers, .io = io, .out = c, .a = k}; fgo(&j[k]); }
+    for (int k = 0; k < 2; k++) pion_aio_task_wait(j[k].id);
+    for (int k = 0; k < 2; k++) IS(__wrap_pion_chan_recv(c, &v), 1);
+  }
+  pion_aio_group_exit();
+  pion_aio_test_gap(NULL);
+  pion_rc_dec(c);
+  IS(atomic_load(&g_held_ch.taken_away), 0);
+  IS(atomic_load(&g_held_ch.alone), 0);
+  IS(pion_aio_shutdown(io), 0);
+}
+#endif
+static struct { _Atomic int32_t stop, held_sent; } g_held_pp;
+static void held_pp_a(fjob *j) {
+  int n = TIMES(200, 60);
+  for (int i = 0; i < n; i++) {
+    int64_t v = 0;
+    IS(pion_aio_chan_send(j->io, j->out, i + 1), 0);
+    IS(pion_aio_chan_recv(j->io, j->in, &v), 0);
+    IS(v, (int64_t)(i + 1) * 2);
+  }
+  atomic_store(&g_held_pp.stop, 1);
+  j->got = n;
+}
+static void held_pp_b(fjob *j) {
+  int n = TIMES(200, 60);
+  for (int i = 0; i < n; i++) {
+    int64_t v = 0;
+    IS(pion_aio_chan_recv(j->io, j->in, &v), 0);
+    IS(v, i + 1);
+    IS(pion_aio_chan_send(j->io, j->out, v * 2), 0);
+  }
+  j->got = n;
+}
+static void held_pp_blocker(fjob *j) {
+  while (!atomic_load(&g_held_pp.stop)) {
+    usleep(500); /* outside gate: invites takeover, then immediately touches an owned channel */
+    IS(__wrap_pion_chan_send(j->out, 7), 1);
+    int64_t v = 0;
+    IS(__wrap_pion_chan_recv(j->out, &v), 1);
+    IS(v, 7);
+    atomic_fetch_add(&g_held_pp.held_sent, 1);
+  }
+  j->got = 1;
+}
+static void test_held_chan_takeover(void) {
+  int64_t io = held_open(1);
+  chan *ab = CHAN(1), *ba = CHAN(1), *shared = CHAN(16);
+  fjob a = {.f = held_pp_a, .io = io, .in = ba, .out = ab};
+  fjob b = {.f = held_pp_b, .io = io, .in = ab, .out = ba};
+  fjob blk = {.f = held_pp_blocker, .io = io, .out = shared};
+  atomic_store(&g_held_pp.stop, 0);
+  atomic_store(&g_held_pp.held_sent, 0);
+  pion_aio_test_takes(2);
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&a);
+  fgo(&b);
+  fgo(&blk);
+  /* Once the thread of the tasks has `shared` for itself (`ALONE_FOR` is 4 here), `main()` comes to it, too. */
+  UNTIL(atomic_load(&g_held_pp.held_sent) >= 4 || atomic_load(&g_held_pp.stop));
+  IS(__wrap_pion_chan_send(shared, 7), 1);
+  int64_t v = 0;
+  IS(__wrap_pion_chan_recv(shared, &v), 1);
+  IS(v, 7);
+  pion_aio_group_exit();
+  pion_aio_test_takes(1);
+  IS(a.got, TIMES(200, 60));
+  IS(b.got, TIMES(200, 60));
+  IS(blk.got, 1);
+  pion_rc_dec(ab);
+  pion_rc_dec(ba);
+  pion_rc_dec(shared);
+  IS(pion_aio_shutdown(io), 0);
+}
 static void test_held(void) {
 #if defined(__linux__) && defined(__x86_64__) && !TSAN
   RUN(test_held_translated());
@@ -2391,6 +2569,12 @@ static void test_held(void) {
   RUN(test_held_direct_io());
   RUN(test_held_tasks_sentinel());
   RUN(test_held_single_core_spawn());
+#ifdef __linux__
+  RUN(test_held_chan_owned());
+  RUN(test_held_chan_breaks());
+  RUN(test_held_chan_answers());
+#endif
+  RUN(test_held_chan_takeover());
   RUN(test_held_long_turns());
   RUN(test_held_turns_seen(ALL_AT_ONCE));
   RUN(test_held_turns_seen(TAKEN_OVER));

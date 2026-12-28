@@ -1518,17 +1518,43 @@ fn WebDavBlindStore::list_op(
       self.list_all_under(prefix)?
     }
   }
-  let page = slice_list_page(keys, prefix, cursor, limit)
-  match page.next {
-    Some(next_cursor) =>
-    if keys.length() <= max_webdav_list_cache_keys {
-      self.list_cursor = Some(
-        WebDavListCursor::{ prefix: prefix, expected_cursor: next_cursor, keys: keys },
-      )
-    }
-    None => self.list_cursor = None
-  }
+  let (page, next_cache) = webdav_list_page(keys, prefix, cursor, limit)
+  self.list_cursor = next_cache
   Ok(page)
+}
+
+fn webdav_list_page(
+  keys : Array[String],
+  prefix : String,
+  cursor : Option[String],
+  limit : Int,
+) -> (seep::BlindPage, Option[WebDavListCursor]) {
+  let page = slice_list_page(keys, prefix, cursor, limit)
+  // Keep oversized listings pageable and rescan on the next request instead of retaining a snapshot.
+  let saved = if keys.length() <= max_webdav_list_cache_keys && page.next is Some(next_cursor) {
+    Some(WebDavListCursor::{ prefix: prefix, expected_cursor: next_cursor, keys: keys })
+  } else {
+    None
+  }
+  (page, saved)
+}
+
+test "WebDAV list cache limits the snapshot without limiting the listing" {
+  let keys : Array[String] = []
+  for i in 0..<max_webdav_list_cache_keys {
+    keys.push("objects/" + (100000 + i).to_string())
+  }
+  let (_, at_limit) = webdav_list_page(keys, "objects/", None, 1)
+  assert(at_limit.is_some(), "a snapshot at the limit should be retained")
+
+  let last = "objects/" + (100000 + max_webdav_list_cache_keys).to_string()
+  keys.push(last)
+  let (first, over_limit) = webdav_list_page(keys, "objects/", None, max_webdav_list_cache_keys)
+  assert(over_limit.is_none(), "the next request must rescan")
+  assert(first.names.length() == max_webdav_list_cache_keys)
+  guard first.next is Some(cursor) else { panic("oversized listing lost its continuation") }
+  let (second, final_cache) = webdav_list_page(keys, "objects/", Some(cursor), 1)
+  assert(second.names == [last] && second.next.is_none() && final_cache.is_none())
 }
 
 fn WebDavBlindStore::get_op(self : WebDavBlindStore, name : String) -> Result[Option[Bytes], StoreFailure] {

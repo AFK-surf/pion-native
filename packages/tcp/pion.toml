@@ -1,11 +1,11 @@
 [package]
 name = "tcp"
-version = "0.1.4"
+version = "0.1.5"
 license = "MIT"
 description = "Cross-platform non-blocking TCP client streams (staggered IPv4/IPv6 dials, cancellable lookups, poller) for Pion"
 
 [dependencies]
-udp = { path = "../udp" }
+udp = { path = "../udp", version = ">= 0.1.12" }
 
 [link.linux]
 c_sources = ["native/pion_tcp.c"]

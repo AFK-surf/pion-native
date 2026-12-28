@@ -98,3 +98,9 @@ at most 256 downloads at a time.
   `seep_fs` says.
 - An index of another version of the schema is refused and left as it is. Remove it to start anew. The
   folder is then compared with its peers, and equal files are not downloaded again.
+
+## Changed behaviour
+
+| Version | Before | Now | What to change |
+| --- | --- | --- | --- |
+| 0.2.10 | The file host used `dstate_sync` 0.3 and the previous `seep_fs` pin | The file host requires `dstate_sync` 0.4.0 and `seep_fs` 0.1.1 | Update the dependencies together |

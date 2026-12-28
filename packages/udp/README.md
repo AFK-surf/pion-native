@@ -309,3 +309,9 @@ handle table: every call validates and pins the generation-checked handle with o
 compare-and-swap and releases it with one atomic decrement, which `noq-udp` (borrowing a raw fd)
 does not pay. Segmentation-offload bursts are at parity, and `send_batch` (`sendmmsg`) moves
 1200 B datagrams 7 % faster than upstream's one-`sendmsg`-per-datagram path.
+
+## Changed behaviour
+
+| Version | Before | Now | What to change |
+| --- | --- | --- | --- |
+| 0.1.12 | `UdpPoller` could only watch `UdpSocket` handles | `UdpPoller` supports C-level foreign socket attachment (`pion_udp_foreign_ops_t`) and `UdpWaker` wake callbacks via `pub unsafe fn` interop | Nothing for existing callers; native socket packages such as `tcp` can attach streams to a shared `UdpPoller` |

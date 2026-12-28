@@ -1,5 +1,5 @@
 name = "seep_p2p"
-version = "0.2.8"
+version = "0.2.9"
 git = "https://github.com/AFK-surf/pion-native.git"
-tag = "seep_p2p-v0.2.8"
+tag = "seep_p2p-v0.2.9"
 subdir = "packages/seep_p2p"

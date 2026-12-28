@@ -424,7 +424,7 @@ def main():
     ap.add_argument("--at-once", type=int, default=12, metavar="N", help="so many of GitHub's machines at a time, since others need them too")
     ap.add_argument("--minutes", type=float, default=2, help="on each machine")
     ap.add_argument("--layouts", type=int, default=16)
-    ap.add_argument("--auto", nargs="?", const="", choices=("fibers", "threads"), help="our programs ask for no backend. With a word, that is PION_AIO_TASKS")
+    ap.add_argument("--auto", nargs="?", const="", choices=("", "fibers", "threads"), metavar="fibers|threads", help="our programs ask for no backend. With a word, that is PION_AIO_TASKS")
     ap.add_argument("--others", default="", help="further ones on the same machines: go, tokio, and commits of ours")
     ap.add_argument("--dir", default="", help="keep results here and count them towards --machines (default: a new directory under compare/)")
     ap.add_argument("--show", metavar="DIR")

@@ -15,7 +15,7 @@ from=$PWD here=$(cd "$(dirname "$0")" && pwd); mkdir -p "$1"; out=$(cd "$1" && p
 W=${WORK:-$here/work}; mkdir -p "$W"; W=$(cd "$W" && pwd)
 SUITE=26cd79f ZIO=v0.20.1 ZIO_MAIN=15801c16afac87810e3cecdcbf89214add5adacb XSYNC=f552fb0
 PHOTON=${PHOTON_REF:-8a6a878f6182f9ae0d1cab9a4497bb2ab3e32f9b} GO=${GO_VERSION:-1.27.5} ZIG=${ZIG_VERSION:-0.17.1}
-PION=49b75114aec9155552b093c830811c117c3ef217
+PION=33d99d1924cda9c407d76868a17832a4cfdd0929
 only=${ONLY:-sleep queue_ping_pong worker_pool tcp_server}
 CPU=${ZIG_CPU:-x86_64_v3}   # one build for all machines of a run
 

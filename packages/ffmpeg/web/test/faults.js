@@ -11,10 +11,10 @@ const take = (name) => {
 let release;
 
 // What a test may ask for by `{ fault: 'counts' }`: pictures the browser decoded, copied into FFmpeg's memory and drawn on
-// the graphics card, the most of these that it still had to draw, decoders and pictures of theirs that nobody closed yet, the
-// most decoders at once, bytes read of files, pictures that an encoder gave ahead of others, the milliseconds spent in FFmpeg, and its
-// memory.
-const counts = { fault: 'counts', decoded: 0, submitted: 0, copied: 0, drawn: 0, asked: 0, decoders: 0, mostDecoders: 0, held: 0, read: 0, swapped: 0, ffmpegMs: 0, memoryBytes: 0 };
+// the graphics card, those of them that the worker read back from it, the most of these that it still had to draw, decoders and pictures
+// of theirs that nobody closed yet, the most decoders at once, bytes read of files, pictures that an encoder gave ahead of others, the
+// milliseconds spent in FFmpeg, and its memory.
+const counts = { fault: 'counts', decoded: 0, submitted: 0, copied: 0, drawn: 0, readBack: 0, asked: 0, decoders: 0, mostDecoders: 0, held: 0, read: 0, swapped: 0, ffmpegMs: 0, memoryBytes: 0 };
 let memory = null;
 // And `bitmaps`: those that the worker made, and neither closed nor gave away.
 let bitmaps = [];
@@ -36,6 +36,8 @@ addEventListener('message', (event) => {
   if (event.data.fault === undefined) return;
   event.stopImmediatePropagation();
   if (event.data.fault === 'release') release();
+  // The browser calls itself `as` from now on, by which the worker knows Firefox.
+  else if (event.data.fault === 'named') Object.defineProperty(navigator, 'userAgent', { configurable: true, value: event.data.as });
   else if (event.data.fault === 'counts') postMessage({ ...counts, bitmaps: bitmaps.filter((one) => one.width > 0).length, memoryBytes: memory?.buffer.byteLength ?? 0 });
   else {
     if (event.data.fault === 'range') rangeKeys = 0;
@@ -117,6 +119,28 @@ if (typeof WebGL2RenderingContext !== 'undefined') {
       counts.drawn++;
     }
     return drawArrays.apply(this, args);
+  };
+}
+
+// `counts.readBack`.
+if (typeof WebGL2RenderingContext !== 'undefined') {
+  const { getBufferSubData } = WebGL2RenderingContext.prototype;
+  WebGL2RenderingContext.prototype.getBufferSubData = function (...args) {
+    counts.readBack++;
+    return getBufferSubData.apply(this, args);
+  };
+}
+
+// `refuses`: a canvas takes no picture made of numbers, once there were `after` others.
+if (typeof OffscreenCanvasRenderingContext2D !== 'undefined') {
+  const { putImageData } = OffscreenCanvasRenderingContext2D.prototype;
+  OffscreenCanvasRenderingContext2D.prototype.putImageData = function (...args) {
+    const fault = armed.get('refuses');
+    if (fault !== undefined && fault.after-- <= 0) {
+      take('refuses');
+      throw new RangeError('no room');
+    }
+    return putImageData.apply(this, args);
   };
 }
 

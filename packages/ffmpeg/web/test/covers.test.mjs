@@ -19,6 +19,9 @@ const S = 1e6;
 const [W, H] = [640, 384];
 const FRAME = S / 25;
 const SECRET = { left: 64, top: 96, right: 352, bottom: 336, first: 20, last: 54 }; // in the pictures as they are stored
+// What the card has drawn is seen in two ways: as the browser hands it over, and read back as in Firefox on a Mac, which CI leaves out.
+const ON_CARD = process.env.COVERS_CI ? ['card'] : ['card', 'read'];
+const MAC_FIREFOX = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:162.0) Gecko/20100101 Firefox/162.0';
 let dir, server, chrome, page, withCard;
 
 // Red and blue go up and down against each other over a green that is as much as their mean. They are weak, since a picture has its
@@ -139,6 +142,22 @@ async function enginePage(chrome) {
 const cardPage = async () => {
   withCard ??= launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist', '--autoplay-policy=no-user-gesture-required'] }).then(async (chrome) => {
     const page = await enginePage(chrome);
+    if (ON_CARD.includes('read')) {
+      await page.run((as) => {
+        const Real = Worker;
+        window.Worker = class extends Real {
+          constructor(url, options) {
+            super(String(url).replace('/src/worker.js', '/test/worker.js'), options);
+          }
+        };
+        engines.read = new Engine({ prefer: { draw: 'card' } });
+        for (const who of ['screen', 'player']) {
+          engines.read[who].start();
+          engines.read[who].worker.postMessage({ fault: 'named', as });
+        }
+        window.Worker = Real;
+      }, MAC_FIREFOX);
+    }
     // Chrome <=158 on SwiftShader tints the bottom row (y = H - 1) of 4:2:0 VideoFrame textures green on gl.texImage2D
     // (zero-chroma border read, fixed in Chrome 159), even on secret-free frames: those that Chrome decoded itself, which
     // have two more rows than are shown. On Linux that is every film; on a Mac only a small one, and the system decodes one
@@ -177,6 +196,7 @@ const cardPage = async () => {
   });
   return (await withCard).page;
 };
+const pageOf = (by) => (ON_CARD.includes(by) ? cardPage() : page);
 
 async function exported(name, edit, out, options = {}, by = 'browser') {
   const { data, ...done } = await page.run(async (name, edit, by, options) => {
@@ -286,8 +306,8 @@ for (const { name, shape = 'box' } of FILMS) test(`whatever is done to ${name}, 
     assert.deepEqual(made.map((one, n) => ({ n, ...one })).filter(({ left }) => left > NOTHING), [], what);
     const lengthUs = edit.parts.reduce((sum, { startUs, endUs, speed }) => sum + (endUs - startUs) / speed, 0);
     const moments = Array.from({ length: momentCount }, () => random() * (lengthUs - 1));
-    for (const by of isInside ? ['inside'] : ['card', 'filters', 'inside']) {
-      const shown = await (by === 'card' ? await cardPage() : page).run(async (by, name, edit, moments, maxBox) => {
+    for (const by of isInside ? ['inside'] : [...ON_CARD, 'filters', 'inside']) {
+      const shown = await (await pageOf(by)).run(async (by, name, edit, moments, maxBox) => {
         const media = await open(by, name);
         const all = [];
         for (const us of moments) for (const quick of [false, true]) all.push({ us, quick, ...left(pixels(await media.frame(us, { edit, maxWidth: maxBox, maxHeight: maxBox, quick }))) });
@@ -311,12 +331,12 @@ test('nothing is seen of it while it plays, on the card and without it', async (
     zooms: [{ fromUs: 0.6 * S, untilUs: 1.5 * S, x: 0.05, y: 0.2, width: 0.5, easeUs: 0.3 * S }], aspect: 1,
   };
   const ci = Boolean(process.env.COVERS_CI);
-  for (const [by, name] of [['card', 'round.mp4'], ['card', 'turned.mp4'], ['filters', 'round.mp4'], ['inside', 'deep.mkv']]) for (const isBare of ci && !(by === 'card' && name === 'round.mp4') ? [false] : [false, true]) {
+  for (const [by, name] of [...ON_CARD.flatMap((by) => [[by, 'round.mp4'], [by, 'turned.mp4']]), ['filters', 'round.mp4'], ['inside', 'deep.mkv']]) for (const isBare of ci && !(by === 'card' && name === 'round.mp4') ? [false] : [false, true]) {
     const quarters = (await rotationOf(name)) / 90;
     const covers = [coverOf(quarters, { shape: name === 'turned.mp4' ? 'box' : 'round', look: 'blur', strength: 1 })];
     const all = { ...edit, ...(quarters > 0 && { parts: edit.parts.map((part) => ({ ...part, fit: 'whole' })) }), ...(!isBare && { covers }) };
     const playBox = process.env.COVERS_CI ? 320 : 480;
-    const shown = await (by === 'card' ? await cardPage() : page).run(async (by, name, edit, playBox) => {
+    const shown = await (await pageOf(by)).run(async (by, name, edit, playBox) => {
       const media = await open(by, name);
       const all = [];
       const playing = media.play(edit, { maxWidth: playBox, maxHeight: playBox, onPicture: (picture, us) => all.push({ us, ...left(pixels(picture)) }) });
@@ -391,7 +411,7 @@ const isNear = (a, b, most) => a.every((value, i) => Math.abs(value - b[i]) <= m
 const greens = (spans) => spans.map(([startUs, endUs], i) => ({ startUs, endUs, x: 0.7 + (i % 2) * 0.15, y: (i >> 1) * 0.25, width: 0.1, height: 0.15, look: 'plain', colour: '#00ff00' }));
 const middleOf = ({ x, y, width, height }) => [x + width / 2, y + height / 2];
 const isGreen = ([r, g, b]) => g > 200 && r < 60 && b < 60;
-const SEEN = [['card', cardPage], ['filters', () => page], ['inside', () => page]]; // each way to a still
+const SEEN = [...ON_CARD, 'filters', 'inside'].map((by) => [by, () => pageOf(by)]); // each way to a still
 
 test('stripes at the edges and in the corners are gone, however near one looks', async () => {
   // Black and white by turns, two pixels each, down in the upper half of the film and across in the lower one.

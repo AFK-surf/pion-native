@@ -5,7 +5,7 @@ import { audioFilters, besideOf, coversAt, frameNumberAt, frameStartUs, isSameVi
 import { CrashError, STEP } from './ffmpeg.js';
 import { Duck, DUCK_WARMUP_SPANS_US, heard, mixFor, openDenoisedSound, pullOwnSound, Sound } from './mix.js';
 import { AHEAD_US, Pace } from './pace.js';
-import { toPicture } from './preview.js';
+import { toPlayed } from './preview.js';
 import { Sides } from './side.js';
 import { Timeline } from './timeline.js';
 import { breathe, jobInputs, Pump } from './transcode.js';
@@ -195,7 +195,7 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
   const say = (what, move) => tell({ ...what, picturesUntilUs: picturesUntil(), soundUntilUs: sound.ended ? Infinity : sound.untilUs, held: (saidHeld = pace?.held ?? false) }, move);
 
   const due = () => (playhead.moving ? frameNumberAt(size, playhead.us) : 0); // no frame before it is of use
-  // The next picture, as `job.pull` gives those of the filters.
+  // The next picture, as `job.pull` gives those of the filters, only that `picture` may be the promise of one.
   const draw = () => {
     if (card.isBusy) return null;
     const next = halfDone ?? timeline.take(due());
@@ -227,7 +227,7 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
   const move = async () => {
     sides?.lookAhead(playhead.us);
     let shown = null; // the last frame that the page got from here
-    for (let n = 0; !pictures.ended; n++) {
+    for (let n = 0; !pictures.ended && !signal?.aborted; n++) {
       // One that stays or fades gives many. But a decoder has only so many pictures, and stops until some are drawn.
       const isEnough = pictures.untilUs >= playhead.us + AHEAD_US && !(timeline?.shown.length > 2);
       const f = isEnough ? null : timeline ? draw() : pull();
@@ -243,7 +243,11 @@ export async function play(ff, { inputs, ofPart, joined, stream, edit, size, pre
       // In the place of pictures that were left out comes the one before again, and only a zoom shows another piece of it.
       if (f.isLeftOut || (shown !== null && pace.skipped && !timeline && isSameView(viewOf(shown), viewOf(f.number)))) continue;
       shown = f.number;
-      const picture = f.picture ?? (await toPicture(ff, f, size, stream));
+      const picture = await (f.picture ?? toPlayed(ff, f, size, stream));
+      if (signal?.aborted) {
+        picture.close(); // nobody wants it any more
+        throw signal.reason;
+      }
       say({ picture, atUs: frameStartUs(size, f.number) }, [picture]);
       saidUs = pictures.untilUs;
       pace.gave();

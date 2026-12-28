@@ -124,7 +124,8 @@ const { file: gif } = await media.export(edit, { format: 'gif', longSide: 480, o
 
 **Playing**: `onPicture(picture, atUs, { width, height })` gets each picture when it is due, an `ImageBitmap` or
 a `VideoFrame`, and **has to `close()` it**, else the memory for pictures soon runs out. Both can be drawn on a
-canvas. The engine makes the sound, whose clock the pictures follow. Where making them cannot keep up, the sound
+canvas. In Firefox it is always an `ImageBitmap`, since WebGPU there takes no `VideoFrame`.
+The engine makes the sound, whose clock the pictures follow. Where making them cannot keep up, the sound
 goes on and pictures are left out, but one still comes every half a second or so, and the last one is waited for at
 the end, for two seconds at most. They can then be late: by a fifth to a third of a second where a device needs nine
 times as long as the video has. If FFmpeg cannot decode fast enough, it can skip

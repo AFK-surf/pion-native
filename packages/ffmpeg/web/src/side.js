@@ -8,7 +8,7 @@
 import { Painter } from './card.js';
 import { FfmpegError, NO_PICTURE } from './ffmpeg.js';
 import { besideEdit, besideOf, coversAt, entersOf, fadedTo, framesUntil, frameStartUs, jobCovers, jobParts, jobViews, joinOf, oversOf, videoFilters } from './edit.js';
-import { canvasSpace, Joiner } from './join.js';
+import { allOf, canvasSpace, Joiner } from './join.js';
 import { framesOf, Timeline } from './timeline.js';
 import { jobInputs, Pump } from './transcode.js';
 
@@ -284,25 +284,25 @@ export class Sides {
     return true;
   }
 
-  /** Frame `number` by the graphics card, of which `paint` draws what is played; null while another picture of it is not there. */
+  /** The promise of frame `number` by the graphics card, of which `paint` draws what is played; null while another picture of it is not there. */
   draw(number, paint) {
     this.pass(number);
     const taken = this.take(number);
-    if (taken === null) return null;
-    const { how, side, over, light } = taken;
-    let picture = paint();
-    const besides = (one) => {
-      try {
-        return one?.paint(number) ?? null;
-      } catch (error) {
-        picture.close();
-        throw error;
-      }
-    };
-    if (how !== null) picture = this.joiner.join(picture, besides(side), how);
-    if (over !== null) picture = this.joiner.cover(picture, besides(over), { ...over.how, light });
-    this.goOn(number);
-    return picture;
+    return taken && this.drawn(number, paint, taken);
+  }
+
+  async drawn(number, paint, { how, side, over, light }) {
+    // All are drawn before any is waited for.
+    const [played, beside, above] = [paint, () => side?.paint(number) ?? null, () => over?.paint(number) ?? null].map(async (one) => one());
+    const joined = how === null ? played : allOf([played, beside]).then((both) => this.joiner.join(...both, how));
+    const picture = await (over === null ? joined : allOf([joined, above]).then((both) => this.joiner.cover(...both, { ...over.how, light })));
+    try {
+      this.goOn(number);
+      return picture;
+    } catch (error) {
+      picture.close(); // nobody else knows of it
+      throw error;
+    }
   }
 
   async close() {

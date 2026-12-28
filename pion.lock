@@ -30,6 +30,13 @@ rev = "b67a4fe4dbe692e28fa703abfd89d8e2cd88f810"
 subdir = "packages/dstate_sync"
 
 [[package]]
+name = "gpu"
+git = "https://github.com/AFK-surf/pion-native.git"
+ref = "tag:gpu-v0.10.0"
+rev = "c360fd810276742793fc3cf2a9b94b0ac4a674f6"
+subdir = "packages/gpu"
+
+[[package]]
 name = "netaddr"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:b67a4fe4dbe692e28fa703abfd89d8e2cd88f810"

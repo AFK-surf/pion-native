@@ -1727,7 +1727,7 @@ static void *breaks_in(void *p) {
 }
 static void has_it_at_first(fjob *j) {
   int64_t until = now_us() + BREAKS_FOR;
-  for (int n = 1; n <= BREAKS && now_us() < until; n++, j->got++) {
+  for (int n = 1; n <= BREAKS && (n == 1 || now_us() < until); n++, j->got++) { /* once, however long the system kept it from that */
     chan *c = g_breaks.c = CHAN(8);
     int64_t in = 0, out = 0, missing = ANOTHER, v; /* so many of its own */
     int others = 0, over;

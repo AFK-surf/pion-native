@@ -98,8 +98,8 @@ def plan(a, b, cells, args, done=()):
         if not now:
             continue
         name = "-".join(now).replace(" ", "")
-        line = shlex.join(["python3", "zio/suite.py", "tree", name + ".log", "--cells", ",".join(now), "--rows", rows, "--rounds", "9999",
-                           "--minutes", f"{args.minutes:g}", *(["--every", str(args.layouts)] if now[0] in NET else [])])
+        line = shlex.join([*(["env", "PION_AIO_TASKS=" + args.auto] if args.auto else []), "python3", "zio/suite.py", "tree", name + ".log",
+                           "--cells", ",".join(now), "--rows", rows, "--rounds", "9999", "--minutes", f"{args.minutes:g}", *(["--every", str(args.layouts)] if now[0] in NET else [])])
         left = [(name, n) for n in machines if (name, n) not in done]
         if left:
             runs.update(dict.fromkeys(left, line))
@@ -116,7 +116,7 @@ def plan(a, b, cells, args, done=()):
         layouts = " ".join(str(i * args.layouts + n if n else 0) for n in range(args.layouts + 1))   # 0 is the one that nobody shuffles
         for j in range(0, len(programs), batch):
             group = programs[j:j + batch]
-            builds[f"{name}-{'-'.join(group)}"] = f'ONLY="{" ".join(group)}" LAYOUTS="{layouts}" bash zio/build.sh tree {part}'
+            builds[f"{name}-{'-'.join(group)}"] = f'ONLY="{" ".join(group)}" LAYOUTS="{layouts}" {"AUTO=1 " if args.auto is not None else ""}bash zio/build.sh tree {part}'
     return builds, runs
 
 def differ(tree):
@@ -404,6 +404,8 @@ def show(where):
           "\nNot shuffled: the one program that everybody else gets, whose functions stand in the order in which they came. By itself it proves little."
           "\nThat of zio is built with a section for each function, too, as the shuffled ones: without, some of them lie elsewhere, and it is as fast."
           "\nBehind each difference: between what it lies nineteen times in twenty. Against itself: half of its layouts against the other half.")
+    if "auto" in about:
+        print("\nOur programs asked for no backend" + f", and ran with `PION_AIO_TASKS={about['auto']}`" * bool(about["auto"]) + ".")
     if few:
         print("\n† Only one or two machines, or less than six with one layout of each side. How much machines of one kind differ is hardly in the"
               "\nnumbers behind the difference then: a hint, no result.")
@@ -422,6 +424,7 @@ def main():
     ap.add_argument("--at-once", type=int, default=12, metavar="N", help="so many of GitHub's machines at a time, since others need them too")
     ap.add_argument("--minutes", type=float, default=2, help="on each machine")
     ap.add_argument("--layouts", type=int, default=16)
+    ap.add_argument("--auto", nargs="?", const="", choices=("fibers", "threads"), help="our programs ask for no backend. With a word, that is PION_AIO_TASKS")
     ap.add_argument("--others", default="", help="further ones on the same machines: go, tokio, and commits of ours")
     ap.add_argument("--dir", default="", help="keep results here and count them towards --machines (default: a new directory under compare/)")
     ap.add_argument("--show", metavar="DIR")
@@ -447,7 +450,7 @@ def main():
         return short + side[len(name):] if name.startswith(short) else f"{side} ({short})"
     args.others = [o if o in OTHERS else commit(o)[:8] for o in filter(None, args.others.split(","))]
     where = os.path.abspath(args.dir or HERE + time.strftime("/compare/%m%d-%H%M%S-") + secrets.token_hex(3))
-    about = {"A": called(a), "B": called(b), "layouts": args.layouts}
+    about = {"A": called(a), "B": called(b), "layouts": args.layouts, **({"auto": args.auto} if args.auto is not None else {})}
     source = all_of_it(a, b, args, where)
     if args.github:
         about.update(source=source, minutes=args.minutes, others=args.others, fresh=args.fresh)

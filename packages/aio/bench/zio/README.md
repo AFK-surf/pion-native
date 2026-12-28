@@ -50,6 +50,9 @@ A version is a commit, a directory (another `packages/aio`), `zio` or `zio-main`
 themselves. `--others` puts further ones beside the two, such as `go`, `tokio` or commits of ours. Try just the affected
 cells locally first (omit `--github`). Use `--show DIR` to read a table again. Save `all` on GitHub for the final comparison.
 
+Our programs ask for `Backend::Fibers`. With `--auto` they ask for none, as most programs do. `--auto fibers` sets `PION_AIO_TASKS`, too. With one core
+that is not the same as `Fibers` by name: another thread runs the tasks then, and one more may take them over.
+
 With `--github`, sign in to `gh` with the right to push here. The same sources, toolchains and commands share a run for
 24 hours, even across checkouts. Only the caller that pushes `tmp/zio-suite-...` deletes the branch and cancels the run
 on Ctrl-C or SIGTERM. Each group runs on separate machines, odd numbers on `ubuntu-22.04` and even ones on

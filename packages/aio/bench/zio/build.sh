@@ -10,6 +10,7 @@
 # as zio/zio.7, zio/zio.8 .. and pion/NAME.7, pion/NAME.8 .. The number is the seed: the same one gives the same program again. 0
 # leaves them in the order in which they came. See compare.py, which calls this.
 # ONLY="sleep worker_pool": of these only so many programs. The others are queue_ping_pong and tcp_server.
+# AUTO=1: NAME asks for no backend.
 set -euo pipefail
 from=$PWD here=$(cd "$(dirname "$0")" && pwd); mkdir -p "$1"; out=$(cd "$1" && pwd); shift
 W=${WORK:-$here/work}; mkdir -p "$W"; W=$(cd "$W" && pwd)
@@ -99,6 +100,7 @@ for part; do
     d=$(cd "$d" && pwd); p=$(cd "$p" && pwd); b="$W/b/$n"; rm -rf "$b"; mkdir -p "$b/aio" "$out"; cp -r "$here/pion" "$b/pion"
     tar c -C "$d" --exclude=./bench . | tar x -C "$b/aio"   # not `bench`, where all of this may lie
     sed -i 's#path = "../../../.."#path = "../../aio"#' "$b"/pion/*/pion.toml
+    if [ -n "${AUTO-}" ]; then sed -i 's/backend=aio::Backend::Fibers, //' "$b"/pion/*/src/main.pion; if grep Backend:: "$b"/pion/*/src/main.pion; then exit 1; fi; fi
     "$p/bin/pionc" --version | cut -c1-140
     [ -z "${LAYOUTS-}" ] || zig_get   # for its linker
     start=yes; grep -q '^pub fn Io::start(' "$b/aio/src/aio.pion" || start=   # versions before 0.13.0 have only `concurrent`

@@ -317,6 +317,7 @@ struct sched {
   _Atomic uintptr_t asleep;     /* it waits for the kernel, and from here on up its stack lies still. 0: it does not, see `falls_asleep` */
   task **runs;                  /* where the thread keeps which task it runs (`t_task`), for `pion_aio_tasks.h` */
   uint32_t number;              /* see `number_new` */
+  int32_t owns;                 /* a `Channel` is its own outside of its calls, too: see `sched_free` */
 #ifdef PION_AIO_TESTING
   int64_t asks_told;            /* so many of `enters` because `soon_seen` said so (`sched_turn`) */
   int32_t looks_told;           /* so many looks at which it did, see `pion_aio_test_long` */
@@ -2703,19 +2704,41 @@ int32_t pion_aio_test_numbers(void) {
   return wrong;
 }
 #endif
-static int32_t sched_enter(int no_ring) {
+/* A channel knows the thread that has it for itself by the address of its `sched`, for good (`own_sort`). One that has it outside of its calls, too, can lose
+ * no tasks to another thread, and nobody who can may ever get that address. So it is not freed, but goes to the next one that opens a group. */
+static _Atomic(sched *) g_owners; /* written with `g_watch_lock` */
+static sched *sched_new(int hired) {
+  sched *s = NULL;
+  if (HALTS && !hired && atomic_load_explicit(&g_owners, memory_order_relaxed)) {
+    pthread_mutex_lock(&g_watch_lock);
+    if ((s = atomic_load(&g_owners))) atomic_store(&g_owners, s->next);
+    pthread_mutex_unlock(&g_watch_lock);
+  }
+  if (!s) return calloc(1, sizeof *s);
+  memset(s, 0, sizeof *s);
+  s->owns = 1;
+  return s;
+}
+static void sched_free(sched *s) {
+  if (!HALTS || !s->owns) { free(s); return; }
+  pthread_mutex_lock(&g_watch_lock);
+  s->next = atomic_load(&g_owners);
+  atomic_store(&g_owners, s);
+  pthread_mutex_unlock(&g_watch_lock);
+}
+static int32_t sched_enter(int no_ring, int hired) {
   sched *s = t_sched;
   if (!s) {
-    if (!(s = calloc(1, sizeof *s))) return -ENOMEM;
+    if (!(s = sched_new(hired))) return -ENOMEM;
 #ifdef __linux__
     s->aio.fd = -1;
 #endif
     int32_t e = ring_begin(s, no_ring);
-    if (e < 0) { free(s); return e; }
+    if (e < 0) { sched_free(s); return e; }
     if (!idler_new(s)) {
       room_back(s);
       ring_end(s);
-      free(s);
+      sched_free(s);
       return -ENOMEM;
     }
     static pthread_once_t once = PTHREAD_ONCE_INIT;
@@ -2772,5 +2795,5 @@ static void sched_exit(void) {
   t_sched = NULL;
   gate_closes(1);
   pthread_mutex_destroy(&s->mu);
-  free(s);
+  sched_free(s);
 }

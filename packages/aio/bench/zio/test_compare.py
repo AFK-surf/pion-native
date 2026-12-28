@@ -9,7 +9,7 @@ import compare as c
 
 class Compare(unittest.TestCase):
     def setUp(self):
-        self.args = SimpleNamespace(others=[], machines=3, layouts=8, minutes=1.5, github=True, fresh=False, at_once=9)
+        self.args = SimpleNamespace(others=[], machines=3, layouts=8, minutes=1.5, github=True, fresh=False, at_once=9, auto=None)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.run_info = dict(databaseId=42, url="run/42", status="completed", workflowName="compare", headSha="head")
@@ -35,6 +35,14 @@ class Compare(unittest.TestCase):
             self.assertEqual(row["os"], "ubuntu-22.04" if row["n"] in (1, 3) else "ubuntu-latest")
         self.args.layouts = 32
         self.assertEqual(len(c.plan("zio", "main", c.CELLS, self.args)[0]), 9)
+
+    def test_auto(self):
+        for self.args.auto in (None, "", "threads"):
+            builds, runs = c.plan("main", "zio", c.CELLS, self.args)
+            for name, line in builds.items():
+                self.assertEqual("AUTO=1" in shlex.split(line), self.args.auto is not None and name != "rest")
+            for line in runs.values():
+                self.assertEqual(line.startswith("env PION_AIO_TASKS=threads python3 "), self.args.auto == "threads")
 
     def test_gap(self):
         self.args.machines, self.args.layouts = 24, 16

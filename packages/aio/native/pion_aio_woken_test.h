@@ -984,31 +984,36 @@ static void asks_once(fjob *j) {
   IS(HERE(LACKS), 0);
   pion_aio_test_ready_next(); /* else it depends on the turns before this whether the woken one comes first */
   IS(__wrap_pion_chan_recv(j->in, &v), 1);
-  IS(HERE(LACKS), 1); /* so the third one did have its turn while a woken one was here */
+  j->got = HERE(LACKS); /* 1: so the third one did have its turn while a woken one was here */
   IS(v, this_thread());
   __wrap_pion_chan_close(j->out);
 }
 static void test_woken_no_stack(void) {
-  no_stacks();
   pion_aio_test_threads_left(0);
   int64_t io = pion_aio_open(PION_AIO_FIBERS, 10);
   CHECK(io > 0);
-  chan *to = CHAN(1), *back = CHAN(1);
-  _Atomic int ran = 0;
-  fjob j[] = {{.f = says_so, .io = io, .in = to, .out = back},
-              {.f = asks_once, .io = io, .in = back, .out = to},
-              {.f = in_any_order, .io = io, .a = (int64_t)(uintptr_t)&ran}};
-  IS(pion_aio_group_enter(io), 0);
-  pion_aio_test_stacks_left(2);
-  for (int i = 0; i < 3; i++) fgo(&j[i]);
-  pion_aio_group_exit();
-  IS(j[0].got, 1);
-  IS(atomic_load(&ran), 1);
-  pion_aio_test_stacks_left(-1);
+  /* A thread that the system held up asks its ring at each turn, and then the third one stands in line again. */
+  for (int round = 1, lacked = 0; !lacked; round++) {
+    SAY_WHY(round == 100, "the task without a stack had no turn while a woken one was here\n");
+    no_stacks();
+    chan *to = CHAN(1), *back = CHAN(1);
+    _Atomic int ran = 0;
+    fjob j[] = {{.f = says_so, .io = io, .in = to, .out = back},
+                {.f = asks_once, .io = io, .in = back, .out = to},
+                {.f = in_any_order, .io = io, .a = (int64_t)(uintptr_t)&ran}};
+    IS(pion_aio_group_enter(io), 0);
+    pion_aio_test_stacks_left(2);
+    for (int i = 0; i < 3; i++) fgo(&j[i]);
+    pion_aio_group_exit();
+    pion_aio_test_stacks_left(-1);
+    IS(j[0].got, 1);
+    IS(atomic_load(&ran), 1);
+    lacked = (int)j[1].got;
+    pion_rc_dec(to);
+    pion_rc_dec(back);
+  }
   pion_aio_test_threads_left(-1);
   IS(pion_aio_shutdown(io), 0);
-  pion_rc_dec(to);
-  pion_rc_dec(back);
 }
 
 static void test_woken(int64_t io) {

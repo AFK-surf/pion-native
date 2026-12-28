@@ -10928,15 +10928,40 @@ static void test_seek_nearest(void) {
 }
 #endif // !WITH_TSAN
 
+// Upstream `libavformat/mov.c` (`mov_fix_index`) stopped replaying extra frames during a mid-stream empty edit
+// (`media_time == -1`) in FFmpeg 7.1.6 (`61.7.103`), 8.1.4, 9.0.3 (`63.1.103`) and 9.1+. Earlier point releases on
+// those branches (such as `9.0.2` at `63.1.102`, `8.0.1` at `62.3.100`, `6.1.1`, `5.1.9`) emit extra visible packets
+// during the gap, so only releases known to carry the fix require the exact post-fix packet count.
+static int empty_edit_fixed(void) {
+    unsigned v = avformat_version();
+    if (v >= AV_VERSION_INT(63, 1, 103)) {
+        return 1; // FFmpeg 9.0.3+, 9.1+, and later major series
+    }
+    int maj = 0, min = 0, pat = 0;
+    const char *s = pion_ffmpeg_version();
+    if (s != NULL) {
+        if (s[0] == 'n' || s[0] == 'N') {
+            s++;
+        }
+        if (sscanf(s, "%d.%d.%d", &maj, &min, &pat) == 3) {
+            if ((maj == 7 && min == 1 && pat >= 6) || (maj == 8 && (min > 1 || (min == 1 && pat >= 4)))) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 // Draining and flushing `video.ctx` at MOV/MP4 edit-list discontinuities (`is_video_edit_jump`):
 // 1) Built-in open-GOP MPEG-2 and MPEG-4 multi-piece edits (both backward-dts and monotonic-dts/backward-pos) emit every
 //    frame in order across pieces with exact pixels on open, seek(0), and mid-piece seeks.
 // 2) `video_skip_us` past the edit boundary does not prematurely emit Piece 1's `last_skipped` at the edit-drain EOF.
 // 3) Interleaved `reader_next_sound` across the edit boundary (`aside` + draining) keeps video and audio intact.
 // 4) Hardware fallback (`leave_device`) mid-drain still finishes Piece 1 and decodes all of Piece 2.
-// 5) Forward open-GOP edits with a mid-stream empty edit keep both `dts` and `pos` strictly increasing; the piece-closing
-//    discarded keyframe (`KD`) triggers exactly one drain+flush, while single-piece trimmed files trigger zero flushes.
-//    On builds with `libx265`, real open-GOP HEVC backward and forward+empty edits decode every CRA/RASL frame pixel-exact.
+// 5) Forward open-GOP edits with a mid-stream empty edit keep both `dts` and `pos` strictly increasing on fixed FFmpeg
+//    releases (`empty_edit_fixed()`); the piece-closing discarded keyframe (`KD`) triggers exactly one drain+flush,
+//    while single-piece trimmed files trigger zero flushes. On builds with `libx265`, real open-GOP HEVC backward and
+//    forward+empty edits decode every CRA/RASL frame pixel-exact (whole-frame CRC).
 static void test_edit_list_flush(void) {
     char v[512], out[512];
     static const int64_t v_cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1};
@@ -11082,8 +11107,10 @@ static void test_edit_list_flush(void) {
             unlink(v_nb);
 
             // Forward open-GOP edit with a 1 s empty edit (`0..160 ms` + `1000 ms` empty + `1440..2000 ms`):
-            // Both `dts` and `pos` stay strictly increasing (`inc == 1`), so only the piece-closing discarded
-            // keyframe (`KD`) marks the edit boundary and triggers the drain+flush.
+            // On fixed FFmpeg releases (`empty_edit_fixed()`), both `dts` and `pos` stay strictly increasing
+            // (`fwd_inc == 1`), so only the piece-closing discarded keyframe (`KD`) marks the edit boundary and
+            // triggers the drain+flush. On older releases (`5.1.9`, `8.0.1`, `9.0.2`), `mov_fix_index` emits extra
+            // frames during the empty edit and `Reader` must still decode all `raw_vis` frames monotonically.
             make_three_edits(v, at(out, "edit_flush_fwd_blank.mp4"), 0, 160, 1000, 1440, 560);
             AVFormatContext *fc = NULL;
             AVPacket *pk = av_packet_alloc();
@@ -11106,7 +11133,7 @@ static void test_edit_list_flush(void) {
                 av_packet_unref(pk);
             }
             avformat_close_input(&fc);
-            if (avformat_version() >= AV_VERSION_INT(62, 8, 100)) {
+            if (empty_edit_fixed()) {
                 EQ(raw_vis, 18);
                 EQ(fwd_inc, 1);
             } else {
@@ -11188,9 +11215,9 @@ static void test_edit_list_flush(void) {
             }
 
             // Mid-stream empty edit (`480 ms` + `1000 ms` empty `media_time == -1` + `480 ms`):
-            // Upstream `libavformat/mov.c` (`mov_fix_index`) in FFmpeg 8.1+ / 9.0+ (and backported 7.1.6+) skips the
-            // empty gap (`24` non-discarded video packets), whereas older system FFmpeg (5.1.9 / 8.0.1) maps the
-            // mid-stream empty edit to 24 extra non-discarded packets (`48` total). Verify `avformat_version()`-gated
+            // Upstream `libavformat/mov.c` (`mov_fix_index`) in FFmpeg 7.1.6 / 8.1.4 / 9.0.3 / 9.1+ skips the empty gap
+            // (`24` non-discarded video packets), whereas earlier releases (`5.1.9`, `6.1.1`, `8.0.1`, `9.0.2`) map the
+            // mid-stream empty edit to 24 extra non-discarded packets (`48` total). Verify `empty_edit_fixed()`-gated
             // demuxer output and that `Reader` rejects in-order indexing and decodes every non-discarded frame cleanly.
             make_three_edits(v, at(out, "edit_flush_mid_blank.mp4"), 0, 480, 1000, 0, 480);
             fc = NULL;
@@ -11206,12 +11233,12 @@ static void test_edit_list_flush(void) {
             }
             avformat_close_input(&fc);
             av_packet_free(&pk);
-            if (avformat_version() >= AV_VERSION_INT(62, 8, 100)) {
-                // FFmpeg 8.1+ / 9.0+ (including web 8.1.4 and prebuilt 9.0.3): mid-stream empty edit emits 24 frames.
+            if (empty_edit_fixed()) {
+                // FFmpeg 7.1.6 / 8.1.4 / 9.0.3 / 9.1+: mid-stream empty edit emits 24 frames.
                 EQ(raw_vis, 24);
             } else {
-                // Before 8.1 (`5.1.9`, `8.0.1`, etc.): upstream `mov_fix_index` emits 48 (24 extra frames during the
-                // 1000 ms empty edit), while backported releases such as `7.1.6` (sharing `61.7.100`) emit 24.
+                // Earlier point releases (`5.1.9`, `6.1.1`, `8.0.1`, `9.0.2`): upstream `mov_fix_index` emits 48 (24 extra
+                // frames during the 1000 ms empty edit), unless a distro backported the fix (24).
                 CHECK(raw_vis == 24 || raw_vis == 48);
             }
             h = pion_ffmpeg_reader_open(out, (int64_t)strlen(out), v_cfg);
@@ -11348,8 +11375,8 @@ static void test_edit_list_flush(void) {
         make(v,
              NAMES("mpegts\0\0libx265\0\0preset=ultrafast\nx265-params=keyint=12:min-keyint=12:scenecut=0:bframes=2:b-adapt=0:open-gop=1:pools=none:frame-threads=1:log-level=error\n\0mp2\0"),
              3000000);
-        // Decode reference pixels of the unedited open-GOP HEVC clip once.
-        uint8_t ref_h_px[64][64];
+        // Decode whole-frame reference checksums of the unedited open-GOP HEVC clip once.
+        uint64_t ref_h_sum[64];
         int ref_h_n = 0;
         {
             int64_t rh = pion_ffmpeg_reader_open(v, (int64_t)strlen(v), v_cfg);
@@ -11359,7 +11386,7 @@ static void test_edit_list_flush(void) {
             while ((got = pion_ffmpeg_reader_next(rh, &rgba, info)) > 0) {
                 if (info[0] == PION_FFMPEG_KIND_VIDEO) {
                     CHECK(ref_h_n < 64);
-                    memcpy(ref_h_px[ref_h_n++], rgba, got >= 64 ? 64 : (size_t)got);
+                    ref_h_sum[ref_h_n++] = sum_of(rgba, (int)got);
                 }
                 pion_ffmpeg_free(rgba);
             }
@@ -11393,7 +11420,8 @@ static void test_edit_list_flush(void) {
         }
         unlink(out);
 
-        // (b) Forward jump + 1 s empty edit (strictly increasing `dts` and `pos`; piece-closing `KD` triggers flush).
+        // (b) Forward jump + 1 s empty edit (strictly increasing `dts` and `pos` on `empty_edit_fixed()`;
+        //     piece-closing `KD` triggers drain+flush).
         make_three_edits(v, at(out, "edit_flush_hevc_fwd.mp4"), 0, 160, 1000, 1440, 560);
         AVFormatContext *fc = NULL;
         AVPacket *pk = av_packet_alloc();
@@ -11417,7 +11445,7 @@ static void test_edit_list_flush(void) {
         }
         avformat_close_input(&fc);
         av_packet_free(&pk);
-        if (avformat_version() >= AV_VERSION_INT(62, 8, 100)) {
+        if (empty_edit_fixed()) {
             EQ(raw_vis, 18);
             EQ(fwd_inc, 1);
         } else {
@@ -11438,7 +11466,7 @@ static void test_edit_list_flush(void) {
                     if (raw_vis == 18) {
                         int exp = n < 4 ? n : 36 + n - 4;
                         CHECK(exp < ref_h_n);
-                        CHECK(memcmp(ref_h_px[exp], rgba, got >= 64 ? 64 : (size_t)got) == 0);
+                        EQ(sum_of(rgba, (int)got), ref_h_sum[exp]);
                         if (n == 4) {
                             p2_pts = info[1];
                         }
@@ -11457,7 +11485,7 @@ static void test_edit_list_flush(void) {
                 got = pion_ffmpeg_reader_next(h, &rgba, info);
                 CHECK(got > 0 && info[0] == PION_FFMPEG_KIND_VIDEO);
                 EQ(info[1], p2_pts);
-                CHECK(memcmp(ref_h_px[36], rgba, got >= 64 ? 64 : (size_t)got) == 0);
+                EQ(sum_of(rgba, (int)got), ref_h_sum[36]);
                 pion_ffmpeg_free(rgba);
             }
             EQ(pion_ffmpeg_reader_close(h), 0);

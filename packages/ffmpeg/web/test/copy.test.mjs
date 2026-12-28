@@ -1796,6 +1796,42 @@ test('the first visible key picture of adjacent MP4 edits can fill a cut', async
   }
 });
 
+test('a cut keeps the last picture with a negative composition offset', async () => {
+  // ffmpeg -f lavfi -i 'color=s=64x48:r=4:d=3,geq=lum=20+18*N:cb=128:cr=128' -c:v libx264 -threads 1 \
+  //   -preset ultrafast -g 1 -bf 0 -video_track_timescale 1000 grey.mp4
+  // seq 0 11 | awk 'BEGIN { print "#timescale=1000" } { print 250*$1, 250*($1-1) }' > times.txt
+  // MP4Box -add grey.mp4:times=times.txt:negctts -new timed.mp4
+  // MP4Box -new -add timed.mp4:noedit:negctts earlier.mp4
+  // The second pass folds the twelve equal offsets into one entry in ctts.
+  const name = 'earlier.mp4';
+  await writeFile(at(name), gunzipSync(Buffer.from([
+    'H4sIAAAAAAAC/31UzW8bRRSfJSRtadXw0ZYcOIzERwKqN7u25TqWVqKEEBcRNUhthVDAGs/Melee3dnMjO24pwjl0L8AOAQJiQNXbuWCxIED4cC1',
+    'VOoBhFTgAudywLxZJ/IGnK73zbz3m9+8r5k1QmghNMMs1jJBCDl2BqkiNPNyImUfMJH0IwYz+u299z+xAmu/I3T2a+Qg+06eY8b/7dfRY58nQC7G',
+    'kmlrPH0KXR+NRv+MAN83inQB2zLdPJGZo2QmISAZ9PjgU5Oxg5fHricsJqDghI2LncQYF3vzuxwqRUyoo/V+zHjR5y2wZZOkTHDLcX5N4jQE5UI/',
+    'yZ0WU3iJjddeYIqHhRTP9ZTAY935Qpu2AP2uNpoVOF+SPvVPKNMW5aEmzM0jxsV3gF/zXX/F9T0fi7i9U65VCzsWRiNbGrBWnTe+fWr0C7rUgfnB',
+    '+lfP2G47djg9/+ziroOejH6c/96eT0Z0dhjeyoW2UQb6COk+D+mfWbJutTG6WBrI3xangDsFHA56zvaeatE5yukQQ4XzXYI20MJlcQrzXEF/E3i3',
+    'C+WdG+eFFqbIcyfgEIvKw/3ge2YNodkDkEdgvgpyA2QP8EHCiK373bnZ0Wjjwdof3zy837z78eWf8P0X//zL9hmXMJWKYx9UVfG9Oq743F8JV2Ch',
+    '6QJheWNzbb1UxVdvrQKTcQoLqzIbCh4aXPa8SqnslSsARsZkjeXlwWDg2psnBUldqTrLNoobmUQAR2YmlqluYErahAYehtsV+JjxtpC0G3gN+GGS',
+    'EjHU3Fo44QHcfKx7bdA8nOkh0GFsKRb4rgcUGHAS73DWsr7sjpYiaYcHfg3TSMmEtGCrj43iQsQaGPWdOqMGFLqdwMg4YbdlyoOyf9n3cUi0aWW6',
+    'G2ew6dDBdtaSYai53WQiBRs0LAopuyQCozXBtIgpnwAeTlUegsYJMTaNODVcCQIkwNuip8iwRWWSkTwh6A38m8QpuACiIpYTKpJw62rA405kMtC6',
+    'fAjL4G2stOBDtrEpTzntWUf5ZtsQxXVk20wDqkKcwGfAbR/BCMoV18PbNnbguTVQM+smn8lOUFsBRRueBVUcZ9BSODjoeBWOZzvw0K69nPzOXuOV',
+    'JXT60cHBwb0PevD+bL81fucj523Az2/9F9+bXfr0c1S9vri4mMP3dov8sz9M5792ajr/TP0Yfz7n7+/vf5ZTPzxOvTbd9exJqUznVzem889vHeM3',
+    'oO/8mpYb3F7et2LB8aaSrAenjgexifD65tVVXK653pWS4n24mZxojv4FHi5IxO4GAAA=',
+  ].join(''), 'base64')));
+
+  // The fifth and sixth pictures are shown at 1 and 1.25 s. The sixth
+  // has a decoding time of 1.5 s, right at the excluded end of the cut.
+  const part = edit([[500_000, 1_500_000]]);
+  const out = await exported(name, part);
+  assert.deepEqual([out.copied, out.fellBack], [true, null]);
+  const source = await packetHashes(at(name), '0:v:0');
+  assert.deepEqual(await packetHashes(out.path, '0:v:0'), source.slice(2, 6));
+
+  const encoded = await exported(name, part, { copy: 'never' }, { decode: 'ffmpeg' });
+  const { stdout } = await ffmpeg('-i', encoded.path, '-vf', 'extractplanes=y', '-fps_mode', 'passthrough', '-f', 'rawvideo', '-');
+  assert.ok(Math.abs(stdout.at(-1) - 110) < 6); // picture six has luma 110, picture five has 92
+});
+
 test('a key picture with earlier visible HEVC pictures cannot fill the start', async () => {
   // ffmpeg -f lavfi -i color=s=64x48:r=25:d=2.2 -c:v libx265 -preset veryfast -g 12 -bf 3 -threads 1 \
   //   -x265-params pools=1:frame-threads=1:open-gop=1:b-adapt=0:scenecut=0:info=0 \

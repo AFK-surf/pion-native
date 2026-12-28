@@ -8068,7 +8068,11 @@ static int job_step(job_t *j, int for_sound, int64_t *info) {
         return PION_FFMPEG_JOB_MORE; // half a packet, where an MP4 breaks off at EOF; other corruption falls back to re-encoding
     }
     AVRational tb = r->fmt->streams[p->stream_index]->time_base;
-    int64_t ts = p->dts != AV_NOPTS_VALUE ? p->dts : p->pts; // no picture is shown before it is decoded
+    int64_t ts = p->dts != AV_NOPTS_VALUE ? p->dts : p->pts;
+    // A single negative composition offset in an MP4 can put every picture before its decoding time.
+    if (p->stream_index == j->video_index && p->pts != AV_NOPTS_VALUE) {
+        ts = FFMIN(ts, p->pts);
+    }
     int which = p->stream_index == j->video_index ? 0 : p->stream_index == r->audio[0].index ? 1 : -1;
     if (which >= 0 && ts != AV_NOPTS_VALUE) {
         j->read_us[which] = FFMAX(j->read_us[which], clamp_us(near_us(ts, tb) - r->start_us) + clamp_us(near_us(p->duration, tb)));

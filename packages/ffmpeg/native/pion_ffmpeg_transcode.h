@@ -78,6 +78,12 @@ typedef struct tc_source {
     input_t *input;
     int64_t start_us, end_us; // UNKNOWN: to its end
     int hide;                 // the copied streams may begin earlier, for the player to skip
+    int hide_lead;            // source edit list hides opening keyframe; keep it hidden in MP4/MOV
+    int match_key;            // match exact opening keyframe when skipping an earlier edit's tail
+    int hidden_key;
+    int skip_video;           // cut falls wholly inside permanently-hidden leading pictures; keep sound only
+    int64_t copy_seek_us;     // where to seek when hide_lead is set
+    int64_t key_ts, key_dts;  // opening keyframe timestamps (input ticks) when match_key is set
     int hardware;             // 1: offer hardware decoding (and zero-copy GPU path when compatible)
     int lead;                 // the stream of pictures that is copied, or -1
     int moved;                // looking for its keyframe has read some
@@ -759,11 +765,15 @@ static int32_t copy_packet(transcode_t *t, tc_source_t *c, tc_stream_t *s, AVPac
     AVRational tb = s->st->time_base;
     int64_t pts = pkt->pts, dts = pkt->dts, duration = pkt->duration;
     int64_t length = c->end_us == PION_FFMPEG_UNKNOWN ? c->end_us : c->end_us - FFMAX(c->start_us, 0);
-    int exact = c->start_us > 0 && !c->hide, goes = 1;
+    int exact = c->start_us > 0 && !c->hide && !c->hide_lead, goes = 1;
     if (!s->copying) {
         return 0;
     }
-    if (length != PION_FFMPEG_UNKNOWN && s->dts >= length) {
+    if (type == AVMEDIA_TYPE_VIDEO && c->skip_video) {
+        return end_copy(t, s);
+    }
+    if (length != PION_FFMPEG_UNKNOWN && s->dts >= length &&
+        !(c->match_key && type == AVMEDIA_TYPE_VIDEO && !s->begun && (pkt->flags & AV_PKT_FLAG_DISCARD))) {
         return end_copy(t, s);
     }
     if (type == AVMEDIA_TYPE_SUBTITLE) {
@@ -772,7 +782,12 @@ static int32_t copy_packet(transcode_t *t, tc_source_t *c, tc_stream_t *s, AVPac
         int64_t at = pts == AV_NOPTS_VALUE ? s->dts : near_us(pts, tb);
         if (!s->begun) {
             goes = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
-            if (goes && exact && type == AVMEDIA_TYPE_VIDEO) {
+            if (goes && type == AVMEDIA_TYPE_VIDEO && c->match_key) {
+                int64_t by = av_sat_add64(av_rescale_q(c->offset_us, US, tb), av_rescale_q(c->jump_us, US, tb));
+                int hidden = (pkt->flags & AV_PKT_FLAG_DISCARD) != 0;
+                goes = hidden == c->hidden_key && shown_at(pkt) == av_sat_add64(c->key_ts, by) &&
+                       pkt->dts == av_sat_add64(c->key_dts, by);
+            } else if (goes && exact && type == AVMEDIA_TYPE_VIDEO) {
                 goes = at >= -1000; // its time is rounded
             } else if (goes && exact) {
                 fix_duration(s->st, pkt);
@@ -4195,15 +4210,117 @@ static int32_t place_starts(transcode_t *t) {
                 c->lead = c->lead < 0 && l->type == AVMEDIA_TYPE_VIDEO ? t->streams[l->from].st->index : c->lead;
             }
         }
+        int has_sound = 0;
+        for (unsigned k = 0; k < c->r->fmt->nb_streams; k++) {
+            if (c->r->fmt->streams[k]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && stream_at(t, i, (int)k) != NULL) {
+                has_sound = 1;
+                break;
+            }
+        }
         if (c->hide) {
             st = !copied ? PION_FFMPEG_E_BAD_ARG : !hides ? PION_FFMPEG_E_MP4_ONLY : 0;
+            if (st == 0 && c->lead >= 0 && is_container(c->r, "mov")) {
+                int64_t req_us = c->start_us;
+                clip_t tmp = {0};
+                tmp.whole_start = req_us <= 0;
+                tmp.start_us = req_us > 0 ? req_us : 0;
+                tmp.zero_us = req_us;
+                tmp.seek_us = req_us;
+                tmp.end_us = c->end_us;
+                tmp.hide = 1;
+                int fvis = hide_front_edit(c->r, t->pkt, c->lead, req_us, 2, has_sound, &tmp);
+                if (fvis < 0) {
+                    st = status_of(fvis);
+                } else if (tmp.skip_video) {
+                    c->moved = 1;
+                    if (has_sound) {
+                        c->skip_video = 1;
+                    } else {
+                        st = PION_FFMPEG_E_EMPTY;
+                    }
+                } else if (tmp.zero_us != req_us || tmp.match_key) {
+                    c->moved = 1;
+                    c->start_us = FFMAX(tmp.zero_us, 0);
+                    c->copy_seek_us = tmp.seek_us;
+                    c->hide_lead = 1;
+                    c->match_key = tmp.match_key;
+                    c->hidden_key = tmp.hidden_key;
+                    c->key_ts = tmp.key_ts;
+                    c->key_dts = tmp.key_dts;
+                } else if (req_us <= 0) {
+                    int rw = to_beginning(c->r, c->r->fmt->streams[c->lead]);
+                    if (rw < 0) {
+                        st = status_of(rw);
+                    }
+                } else {
+                    c->moved = 1;
+                }
+            }
         } else if (c->lead >= 0 && c->start_us > 0) {
             int clean = 0;
-            int64_t key = 0;
-            int rc = find_start(c->r, t->pkt, c->lead, c->start_us, 0, &key, &clean);
+            int64_t key = 0, req_us = c->start_us;
+            int rc = find_start(c->r, t->pkt, c->lead, req_us, 0, &key, &clean);
             c->moved = 1;
             c->start_us = FFMAX(key, 0);
             st = rc < 0 ? status_of(rc) : rc == 0 || (c->end_us != PION_FFMPEG_UNKNOWN && key >= c->end_us) ? PION_FFMPEG_E_EMPTY : 0;
+            if (st == 0 && rc > 0 && hides && is_container(c->r, "mov")) {
+                clip_t tmp = {0};
+                tmp.start_us = key;
+                tmp.zero_us = c->start_us;
+                tmp.seek_us = key - COPY_MARGIN_US;
+                tmp.end_us = c->end_us;
+                int fvis = hide_front_edit(c->r, t->pkt, c->lead, req_us, 1, has_sound, &tmp);
+                if (fvis < 0) {
+                    st = status_of(fvis);
+                } else if (tmp.skip_video) {
+                    if (has_sound) {
+                        c->skip_video = 1;
+                        c->start_us = req_us;
+                    } else {
+                        st = PION_FFMPEG_E_EMPTY;
+                    }
+                } else if (tmp.zero_us > c->start_us || tmp.match_key) {
+                    c->start_us = FFMAX(tmp.zero_us, 0);
+                    c->copy_seek_us = tmp.seek_us;
+                    c->hide_lead = 1;
+                    c->match_key = tmp.match_key;
+                    c->hidden_key = tmp.hidden_key;
+                    c->key_ts = tmp.key_ts;
+                    c->key_dts = tmp.key_dts;
+                }
+            }
+        } else if (c->lead >= 0 && c->start_us <= 0 && hides && is_container(c->r, "mov")) {
+            clip_t tmp = {0};
+            tmp.whole_start = 1;
+            tmp.start_us = 0;
+            tmp.zero_us = 0;
+            tmp.seek_us = -COPY_MARGIN_US;
+            tmp.end_us = c->end_us;
+            int fvis = hide_front_edit(c->r, t->pkt, c->lead, 0, 1, has_sound, &tmp);
+            if (fvis < 0) {
+                st = status_of(fvis);
+            } else if (tmp.skip_video) {
+                c->moved = 1;
+                if (has_sound) {
+                    c->skip_video = 1;
+                } else {
+                    st = PION_FFMPEG_E_EMPTY;
+                }
+            } else if (tmp.zero_us > 0 || tmp.match_key) {
+                c->moved = 1;
+                c->start_us = FFMAX(tmp.zero_us, 0);
+                c->copy_seek_us = tmp.seek_us;
+                c->hide_lead = 1;
+                c->match_key = tmp.match_key;
+                c->hidden_key = tmp.hidden_key;
+                c->key_ts = tmp.key_ts;
+                c->key_dts = tmp.key_dts;
+            } else {
+                int rw = to_beginning(c->r, c->r->fmt->streams[c->lead]);
+                if (rw < 0) {
+                    st = status_of(rw);
+                }
+            }
         }
     }
     return st;
@@ -4249,7 +4366,7 @@ static int32_t seek_sources(transcode_t *t) {
             c->lead = lead;
         }
         if (lead >= 0 && (c->start_us > 0 || c->moved)) {
-            int rc = go_near(c->r, lead, c->start_us, c->start_us);
+            int rc = go_near(c->r, lead, c->hide_lead ? c->copy_seek_us : c->start_us, c->start_us);
             if (rc < 0) {
                 return status_of(rc);
             }

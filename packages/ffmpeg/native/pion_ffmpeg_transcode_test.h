@@ -1852,7 +1852,23 @@ static void test_transcode_copied(void) {
     CHECK(s.n >= 22 && s.n <= 23 && s.level[0] == N_CUT - s.n && s.us[0] < 40000);
     CHECK(b.n == a.n - key && b.pts[0] < 0);
     tc_same_packets(&a, key, &b, b.n, b.pts[0] - a.pts[key], __LINE__);
-    unlink(out);
+    // Stream-copying that edit-list MP4 again into MP4 must keep the leading hidden pictures hidden
+    // in both plain and hide_before_start modes.
+    {
+        char hid_in[512];
+        at(hid_in, "t2_hid.mp4");
+        EQ(rename(out, hid_in), 0);
+        int expect_first = s.level[0];
+        for (int mode = 0; mode < 2; mode++) {
+            EQ(mode == 0 ? tc_one(hid_in, 0, 0, (tc_out_t){.path = out, .video = "copy"})
+                         : tc_hiding(hid_in, 0, 0, (tc_out_t){.path = out, .video = "copy"}),
+               0);
+            tc_see(out, &s);
+            CHECK(s.n >= 22 && s.n <= 23 && s.level[0] == expect_first && llabs(s.us[0]) <= 1000);
+            unlink(out);
+        }
+        unlink(hid_in);
+    }
 
     // Asked for what a copy cannot do.
     at(out, "t2.mkv");

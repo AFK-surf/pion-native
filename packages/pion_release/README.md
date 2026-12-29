@@ -111,5 +111,6 @@ python3 -B packages/pion_release/e2e/publish.py /path/to/pion-release
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.1.2 | It did not compile with Pion 0.3.0: what it takes from `pion-packages` still said `#verify`. | It takes a commit of `pion-packages` that does not. | No action needed. |
 | 0.1.1 | A signing-key change blocked publishing over an existing feed. | S3, R2 and GitHub Releases can publish with a new signing key over an authenticated previous manifest. | Pass the old public key as `--prev-pubkey` on the first publish with the new key. |
 | 0.1.0 | Integrators maintained their own static release scripts. | `pion_release` publishes signed desktop feeds and versioned archives. | Build the CLI and configure a storage backend, platform and signing key. |

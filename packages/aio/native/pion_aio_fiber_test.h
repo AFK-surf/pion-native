@@ -744,8 +744,14 @@ static void test_fiber_guards(int areas) {
   }
 }
 #endif
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+static void *tools_stack(void); /* what the sanitizer has for the stack of whoever asks, see `test_fiber_told` */
+#else
+static void *tools_stack(void) { return NULL; }
+#endif
 static void test_fiber_stacks(int64_t io) {
   static fjob j[1000];
+  void *own = tools_stack();
   IS(pion_aio_group_enter(io), 0);
   g_order = 0;
   int ahead = 0;
@@ -777,6 +783,7 @@ static void test_fiber_stacks(int64_t io) {
   CHECK(many >= 700);
   for (int i = 0; i < 400 && pion_aio_test_stacks(0) > 200; i++) IS(pion_aio_sleep(io, i & 1 ? 1 : 30), 0);
   CHECK(pion_aio_test_stacks(0) <= 200);
+  CHECK(own == tools_stack()); /* this thread gave them back, and with each what the sanitizer had for it, but not its own */
   pion_aio_group_exit();
 }
 /* The system has no more: whoever would begin waits for a stack that another one leaves, or for the system. */
@@ -2686,6 +2693,13 @@ static void is_told(fjob *j) {
   while (atomic_load(n) < 10) IS(pion_aio_sleep(j->io, 1), 0); /* all are there at once */
   CHECK(j->got == (int64_t)(uintptr_t)tools_stack());
 }
+#ifdef __SANITIZE_ADDRESS__
+static void has_one(fjob *j) {
+  volatile char one[64];
+  one[0] = 1;
+  j->got = (int64_t)(uintptr_t)one;
+}
+#endif
 static void test_fiber_told(int64_t io) {
   _Atomic int n = 0;
   fjob j[10];
@@ -2698,6 +2712,21 @@ static void test_fiber_told(int64_t io) {
     CHECK(j[i].got && j[i].got != (int64_t)(uintptr_t)own);
     for (int k = 0; k < i; k++) CHECK(j[i].got != j[k].got);
   }
+#ifdef __SANITIZE_ADDRESS__
+  /* The next task on a stack has the same memory, so this tool still knows a variable of one that is over. But not for ever, since that memory grows: for each
+   * stack one of `SHADOW_TASKS` is the last one. Mostly all have the same stack here. */
+  int over = 0, known = 0;
+  IS(pion_aio_group_enter(io), 0);
+  for (; over < 64 || (known == over && over < 10000); over++) {
+    j[0] = (fjob){.f = has_one, .io = io};
+    fgo(&j[0]);
+    pion_aio_task_wait(j[0].id);
+    known += __asan_address_is_poisoned((void *)(uintptr_t)j[0].got);
+  }
+  pion_aio_group_exit();
+  if (getenv("SHOW")) fprintf(stderr, "of %d tasks that are over a variable is known of %d\n", over, known);
+  CHECK(known >= over * 3 / 4 && known < over);
+#endif
 }
 #endif
 /* ---- What goes along when a thread turns to another task ----
@@ -5507,12 +5536,17 @@ static void test_cores_left_behind(int64_t io) {
 }
 #endif
 #ifdef __x86_64__
+/* Again until a hundred were given to another thread. One pass brings 40 to 400 of them, as the machine has it: one goes only where two
+ * stand in line, and while all four threads run side by side that is rare. */
 static void test_cores_goes_along(int64_t io) {
-  int64_t before = pion_aio_test_moved();
+  int64_t before = pion_aio_test_moved(), moved = 0;
   pion_aio_test_move_all(1);
-  test_fiber_goes_along(io);
+  for (int pass = 1; moved <= 100; pass++) {
+    test_fiber_goes_along(io);
+    moved = pion_aio_test_moved() - before;
+    SAY_WHY(pass == 100, "only %lld were given to another thread\n", (long long)moved);
+  }
   pion_aio_test_move_all(0);
-  CHECK(pion_aio_test_moved() - before > 100);
 }
 #endif
 /* Two that wait for each other all the time come to one thread, wherever they began: whoever wakes one takes it along. What

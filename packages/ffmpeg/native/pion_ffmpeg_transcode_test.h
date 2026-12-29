@@ -1853,9 +1853,9 @@ static void test_transcode_copied(void) {
     CHECK(b.n == a.n - key && b.pts[0] < 0);
     tc_same_packets(&a, key, &b, b.n, b.pts[0] - a.pts[key], __LINE__);
     // Stream-copying that edit-list MP4 again into MP4 must keep the leading hidden pictures hidden
-    // in both plain and hide_before_start modes.
+    // in both plain and hide_before_start modes; into MKV (no edit list) it is refused (`COPY_EDITS`).
     {
-        char hid_in[512];
+        char hid_in[512], multi[512];
         at(hid_in, "t2_hid.mp4");
         EQ(rename(out, hid_in), 0);
         int expect_first = s.level[0];
@@ -1867,7 +1867,23 @@ static void test_transcode_copied(void) {
             CHECK(s.n >= 22 && s.n <= 23 && s.level[0] == expect_first && llabs(s.us[0]) <= 1000);
             unlink(out);
         }
+        EQ(tc_one(hid_in, 0, 0, (tc_out_t){.path = at(out, "t2_hid.mkv"), .video = "copy"}), PION_FFMPEG_E_COPY_EDITS);
+        CHECK(fopen(out, "rb") == NULL);
         unlink(hid_in);
+
+        // Multi-edit MP4 with permanently hidden pictures between edits: crossing the seam is refused
+        // with `COPY_EDITS`, while a cut staying within the first edit still copies cleanly.
+        make_edits(small, at(multi, "t2_multi.mp4"), 200, 400, 700, 600);
+        at(out, "t2.mp4");
+        EQ(tc_one(multi, 0, 0, (tc_out_t){.path = out, .video = "copy"}), PION_FFMPEG_E_COPY_EDITS);
+        CHECK(fopen(out, "rb") == NULL);
+        EQ(tc_hiding(multi, 0, 0, (tc_out_t){.path = out, .video = "copy"}), PION_FFMPEG_E_COPY_EDITS);
+        CHECK(fopen(out, "rb") == NULL);
+        EQ(tc_one(multi, 0, 280, (tc_out_t){.path = out, .video = "copy"}), 0);
+        tc_see(out, &s);
+        CHECK(s.n >= 6 && s.level[0] == 5 && llabs(s.us[0]) <= 1000);
+        unlink(out);
+        unlink(multi);
     }
 
     // Asked for what a copy cannot do.

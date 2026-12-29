@@ -630,6 +630,7 @@ void pion_ffmpeg_strerror(int32_t code, char *buf, int64_t cap) {
     case PION_FFMPEG_E_SURFACES_HELD: own = "as many pictures are held in the video hardware's memory as `surfaces` allows: close one"; break;
     case PION_FFMPEG_E_MP4_ONLY: own = "only MP4 and MOV can hide a beginning or have their index first"; break;
     case PION_FFMPEG_E_HIDE_LATER: own = "only the first clip can hide its beginning"; break;
+    case PION_FFMPEG_E_COPY_EDITS: own = "the input's edit list hides pictures inside the copy that only re-encoding can leave out"; break;
     case PION_FFMPEG_E_BSF_REFUSED: own = "a bitstream filter that is not allowed"; break;
     case PION_FFMPEG_E_BSF_MISSING: own = "this FFmpeg build has no such bitstream filter"; break;
     case PION_FFMPEG_E_BSF_OPTION: own = "unknown option of a bitstream filter, or a value it cannot have"; break;
@@ -13485,6 +13486,14 @@ int64_t pion_ffmpeg_filter_next(int64_t h, uint8_t **out, int64_t *info) {
 typedef struct bsf_chain bsf_chain_t;
 typedef struct bsf_rules bsf_rules_t;
 
+// Sorted list of file positions visible in at least one edit of a MOV video stream,
+// built lazily on the first discarded packet so long multi-edit films stay O(n log n) once.
+typedef struct {
+    int64_t *pos;
+    int n;
+    int built; // 0 = not yet built, 1 = ready, -1 = OOM fallback
+} vis_pos_t;
+
 // One output stream, and where the current clip is in it.
 typedef struct lane {
     int out;         // stream of the output
@@ -13508,6 +13517,8 @@ typedef struct lane {
     int64_t clip_max_dur; // clip, video: duration of clip_max_pts packet, ticks of the output
     int64_t last_step_us; // clip, video: latest positive packet duration or step, microseconds
     int started, done;
+    int crossed;       // clip, video: crossed an edit boundary (non-increasing input dts)
+    vis_pos_t vis;     // clip, video: lazy visible-position table for MOV edit checks
     packets_t held;    // past the end, so far
     packets_t undated; // no dts yet
     bsf_chain_t *bsf;  // what its packets go through at the very end, or NULL
@@ -13768,6 +13779,7 @@ static void remux_free(remux_t *m) {
         drop_held(m, &m->lanes[i].undated);
         free(m->lanes[i].held.at);
         free(m->lanes[i].undated.at);
+        free(m->lanes[i].vis.pos);
         bsf_free(&m->lanes[i].bsf);
     }
     for (int i = 0; i < m->n_clips; i++) {
@@ -14864,14 +14876,6 @@ static int add_chapters(remux_t *m, const reader_t *r, const clip_t *c, int64_t 
     return 0;
 }
 
-// Sorted list of file positions visible in at least one edit of a MOV video stream,
-// built lazily on the first discarded packet so long multi-edit films stay O(n log n) once.
-typedef struct {
-    int64_t *pos;
-    int n;
-    int built; // 0 = not yet built, 1 = ready, -1 = OOM fallback
-} vis_pos_t;
-
 // Whether a discarded MOV video packet is hidden in every edit of the source (never shown anywhere).
 static int is_perm_hidden(AVStream *in, vis_pos_t *vis, const AVPacket *pkt) {
     if (!(pkt->flags & AV_PKT_FLAG_DISCARD)) {
@@ -15310,7 +15314,8 @@ static int hide_front_edit(reader_t *r, AVPacket *pkt, int stream, int64_t req_u
                 continue;
             }
         }
-        int clean_front = (!crossed || got_shown) && (!front_perm || (got_shown && min_shown_ts < min_perm_ts));
+        int clean_front = (!crossed || (got_shown && !(key_hidden && !got_vis))) &&
+                          (!front_perm || (got_shown && min_shown_ts < min_perm_ts));
         if (clean_front) {
             goto out;
         }
@@ -15937,6 +15942,9 @@ static int place_lanes(remux_t *m, const clip_t *c) {
         AVRational tb = out->time_base;
         lane->started = 0;
         lane->done = lane->cover;
+        lane->crossed = 0;
+        free(lane->vis.pos);
+        lane->vis = (vis_pos_t){0};
         lane->key_pts = lane->reach = lane->clip_dts = lane->clip_max_pts = PION_FFMPEG_UNKNOWN;
         lane->clip_max_dur = 0;
         lane->last_step_us = 0;
@@ -16063,6 +16071,9 @@ static int put(remux_t *m, lane_t *lane, AVPacket *pkt) {
         near_us(lane->clip_dts - pkt->dts, out->time_base) > 1000000) {
         return AVERROR_INVALIDDATA;
     }
+    if (lane->clip_dts != PION_FFMPEG_UNKNOWN && pkt->dts <= lane->clip_dts) {
+        lane->crossed = 1;
+    }
     if (lane->clip_dts == PION_FFMPEG_UNKNOWN || pkt->dts > lane->clip_dts) {
         lane->clip_dts = pkt->dts; // before it is moved below
     }
@@ -16080,6 +16091,21 @@ static int put(remux_t *m, lane_t *lane, AVPacket *pkt) {
         }
         if (pkt->pts < pkt->dts) {
             pkt->pts = pkt->dts;
+        }
+    }
+    if (type == AVMEDIA_TYPE_VIDEO && !lane->beside && !lane->cover && m->in != NULL && lane->in >= 0 &&
+        is_container(m->in, "mov")) {
+        int hidden_ok = m->clip == 0 && can_hide(m) && pkt->pts < 0;
+        if (lane->crossed && !first && pkt->pts > in_pts && !hidden_ok) {
+            return PION_FFMPEG_E_COPY_EDITS;
+        }
+        if ((pkt->flags & AV_PKT_FLAG_DISCARD) != 0 &&
+            is_perm_hidden(m->in->fmt->streams[lane->in], &lane->vis, pkt)) {
+            int unhidden_front = m->clip == 0 && !can_hide(m) && !lane->crossed && m->clips[0].zero_us < 0 &&
+                                 near_us(av_sat_add64(pkt->pts, lane->off), out->time_base) < m->in->start_us;
+            if (!hidden_ok && !unhidden_front) {
+                return PION_FFMPEG_E_COPY_EDITS;
+            }
         }
     }
     int64_t dur = pkt->duration;
@@ -16336,6 +16362,9 @@ static int take(remux_t *m, clip_t *c, lane_t *lane, AVPacket *pkt) {
         }
         if (ts < lane->key_pts) {
             int key = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
+            if (key && is_container(m->in, "mov")) {
+                return PION_FFMPEG_E_COPY_EDITS;
+            }
             // Right behind the keyframe it is a picture of the GOP before, even if the keyframe's own dts is late.
             if (!back || (!key && lane->reach <= rel_us(m->in, in, lane->key_pts))) {
                 return 0;

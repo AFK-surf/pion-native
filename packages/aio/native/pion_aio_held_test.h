@@ -1571,6 +1571,11 @@ static void comes_behind_it(int32_t at) { if (at == 17) UNTIL(g_beside.over); }
 static void looks_in_vain(int64_t io) { IS(pion_aio_accept(io, g_beside.door, 0), PION_AIO_E_TIMED_OUT); }
 static void clock_goes(int64_t us) { pion_aio_test_stretch(us * 1000); }
 static void held_up_there(int32_t at) { if (at == 34) clock_goes(100); }
+static _Atomic int64_t g_waiter; /* the thread whose next wait takes long. No `_Thread_local`: Clang keeps the address of one while its task goes elsewhere */
+static void waits_for_long(int32_t at) {
+  int64_t me = this_thread();
+  if (at == 3 && atomic_compare_exchange_strong(&g_waiter, &me, 0)) clock_goes(7000);
+}
 static void held_up_giving(int32_t at) { if (at == 35) clock_goes(1000); } /* whoever is called has this one's processor first */
 /* So many turns that begin without the others are left to this task, and to all that are bound at its thread. */
 static void counts_from(int own, int all) {
@@ -1612,8 +1617,11 @@ static void finds_no_thread(fjob *j) { /* the first of all, or one would be ther
   pion_aio_test_no_thread();
   looks_in_vain(j->io);
   IS(pion_aio_test_alone(), 0);
+  clock_goes(1000);
   IS(__wrap_pion_chan_recv_timeout(g_beside.here, 0, &v), 1); /* so that one had its turn right in there */
   unbinds(j, &b);
+  beside_does(SAYS_SO);
+  COUNTS_ARE(5, 5); /* what this one does behind that is its own */
 }
 static void looks_by_the_clock(fjob *j) {
   int64_t v;
@@ -1708,6 +1716,39 @@ static void looks_behind_itself(fjob *j) {
     beside_does(SAYS_SO);
     COUNTS_ARE(own, 0);
   }
+  for (int i = 0; i < 4;) { /* and for a value, without a limit and in a call that a cancel ends */
+    const int own = i & 1 ? 3 : 0;
+    counts_from(own, 0);
+    binds(j, &b);
+    looks_in_vain(j->io);
+    IS(__wrap_pion_chan_send(g_beside.go, SAYS_SO), 1);
+    atomic_store(&g_waiter, this_thread());
+    pion_aio_test_gap(waits_for_long);
+    if (i < 2) IS(__wrap_pion_chan_recv(g_beside.here, &v), 1);
+    else IS(pion_aio_chan_recv(j->io, g_beside.here, &v), 0);
+    pion_aio_test_gap(NULL);
+    const int waited = !atomic_exchange(&g_waiter, 0);
+    IS(pion_aio_test_alone(), 1);
+    looks_in_vain(j->io);
+    unbinds(j, &b);
+    beside_does(SAYS_SO);
+    if (!waited) continue; /* it was there already */
+    COUNTS_ARE(own, 0);
+    i++;
+  }
+  /* But what it computed before that is. */
+  for (int i = 0; i < 2; i++) {
+    counts_from(0, 0);
+    binds(j, &b);
+    looks_in_vain(j->io);
+    clock_goes(1000);
+    if (i) IS(pion_aio_sleep(j->io, 1), 0);
+    else IS(__wrap_pion_chan_recv_timeout(g_beside.here, 1, &v), -1);
+    IS(pion_aio_test_alone(), 1);
+    unbinds(j, &b);
+    beside_does(SAYS_SO);
+    COUNTS_ARE(5, 5);
+  }
   /* One whose gate is shut, but it is back before the thread that was called for the others: so it gives them away with this call, the first of its turn. */
   counts_from(0, 0);
   g_beside.over = 0;
@@ -1721,6 +1762,22 @@ static void looks_behind_itself(fjob *j) {
   pion_aio_test_takes(0);
   g_beside.over = 1;
   clock_goes(1000);
+  unbinds(j, &b);
+  beside_does(SAYS_SO);
+  COUNTS_ARE(5, 5);
+  /* The same behind such a stretch, with a call that has nothing to ask the system for. */
+  counts_from(0, 0);
+  g_beside.over = 0;
+  binds(j, &b);
+  looks_in_vain(j->io);
+  clock_goes(1000);
+  called = pion_aio_test_took(4);
+  pion_aio_test_takes(1);
+  UNTIL(pion_aio_test_took(4) > called);
+  IS(pion_aio_check(j->io), 0);
+  IS(pion_aio_test_alone(), 1);
+  pion_aio_test_takes(0);
+  g_beside.over = 1;
   unbinds(j, &b);
   beside_does(SAYS_SO);
   COUNTS_ARE(5, 5);

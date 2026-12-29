@@ -1405,6 +1405,7 @@ int64_t pion_aio_chan_recv(int64_t io, void *ch, int64_t *out) {
   return recv_there(ch, out, t) ? 0 : FOREVER;
 }
 int32_t __wrap_pion_chan_recv_timeout(void *ch, int64_t ms, int64_t *out) {
+  _Static_assert(NO_WAIT == 0 && WAITS == 1, "else GCC makes a branch of it (`NEW_BLOCK`)");
   CALL(ms > 0 ? WAITS : NO_WAIT);
   int64_t until = ms <= 0 ? NOT_AT_ALL : now_ns() + (ms > INT64_MAX / 2000000 ? INT64_MAX / 2 : ms * 1000000);
   return chan_recvs(known(ch), out, until, NULL, 0, -1);

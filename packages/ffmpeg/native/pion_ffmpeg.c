@@ -13973,6 +13973,77 @@ static int find_start(reader_t *r, AVPacket *pkt, int stream, int64_t at_us, int
     return rc == AVERROR_EOF ? got : rc;
 }
 
+// In an MP4 a negative composition offset can put a picture before its decode time. At an edit
+// neither a hidden reference nor the B-pictures shown before it rule out an earlier keyframe in
+// the next piece. Pass NULL when looking only for a picture in the current piece.
+static int64_t key_bound(const AVPacket *pkt, int64_t *discarded) {
+    int64_t t = shown_at(pkt);
+    if (discarded != NULL) {
+        if (pkt->flags & AV_PKT_FLAG_DISCARD) {
+            *discarded = t;
+            return AV_NOPTS_VALUE;
+        }
+        if (!(pkt->flags & AV_PKT_FLAG_KEY) && t < *discarded) {
+            return AV_NOPTS_VALUE;
+        }
+        *discarded = AV_NOPTS_VALUE;
+    }
+    return pkt->dts == AV_NOPTS_VALUE ? t : FFMIN(t, pkt->dts);
+}
+
+// Finds the keyframe needed to decode the picture at `at_us` (rel), or the first picture if
+// none is shown yet. Returns 1, 0 if there is none, or an error.
+static int find_keyframe_before(reader_t *r, AVPacket *pkt, int stream, int64_t at_us, int64_t *found) {
+    AVStream *st = r->fmt->streams[stream];
+    int got = 0;
+    int64_t discarded = AV_NOPTS_VALUE, on = INT64_MIN, next = INT64_MAX;
+    int64_t last = AV_NOPTS_VALUE, previous = AV_NOPTS_VALUE;
+    st->discard = AVDISCARD_DEFAULT;
+    int rc = go_near(r, stream, at_us, PION_FFMPEG_UNKNOWN);
+    if (rc < 0) {
+        return rc;
+    }
+    while ((rc = next_whole(r, pkt)) >= 0) {
+        int64_t ts = shown_at(pkt);
+        if (pkt->stream_index != stream || ts == AV_NOPTS_VALUE) {
+            av_packet_unref(pkt);
+            continue;
+        }
+        int64_t t = rel_us(r, st, ts);
+        int is_key = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
+        int64_t bound = key_bound(pkt, &discarded);
+        int64_t slack = pkt->dts == AV_NOPTS_VALUE ? COPY_SLACK_US : 0;
+        int hidden = (pkt->flags & AV_PKT_FLAG_DISCARD) != 0;
+        if (is_key) {
+            previous = last;
+            last = t;
+        }
+        av_packet_unref(pkt);
+        if (!hidden && last != AV_NOPTS_VALUE) {
+            // A leading B-picture of an open GOP still needs the keyframe before this one.
+            // Where two edits overlap, prefer the new key once the earlier edit is over.
+            int64_t start = t < last && previous != AV_NOPTS_VALUE ? previous : last;
+            int nearer = is_key && next == INT64_MAX && got && t > *found;
+            if (t <= at_us ? t >= on || nearer : on == INT64_MIN && t < next) {
+                *found = start;
+                got = 1;
+                if (t <= at_us) {
+                    on = t;
+                }
+            }
+            if (t > at_us && t < next) {
+                next = t;
+            }
+        }
+        // Before the first picture a B-picture read later may be shown first.
+        int64_t until = got && on == INT64_MIN ? next : at_us;
+        if (got && bound != AV_NOPTS_VALUE && rel_us(r, st, bound) > until + slack) {
+            return 1;
+        }
+    }
+    return rc == AVERROR_EOF ? got : rc;
+}
+
 int64_t pion_ffmpeg_keyframes(const char *path, int64_t path_len, const uint8_t *data, int64_t data_len,
                               int64_t from_us, int64_t to_us, int32_t before, int64_t **out) {
     if (out == NULL) {
@@ -14001,33 +14072,41 @@ int64_t pion_ffmpeg_keyframes(const char *path, int64_t path_len, const uint8_t 
     if (st == 0 && (stream < 0 || is_cover(r->fmt->streams[stream]))) {
         st = PION_FFMPEG_E_NO_STREAM;
     }
-    int64_t key = 0;
-    int clean = 0;
-    int rc = st == 0 ? find_start(r, pkt, stream, from_us, 0, &key, &clean) : 0;
-    if (st == 0 && rc > 0 && before != 0) {
-        list = malloc(sizeof(*list));
-        if (list == NULL) {
-            rc = AVERROR(ENOMEM);
-        } else {
-            list[n++] = key;
+    int rc = 0;
+    if (st == 0 && before != 0) {
+        int64_t key = 0;
+        rc = find_keyframe_before(r, pkt, stream, from_us, &key);
+        if (rc > 0) {
+            list = malloc(sizeof(*list));
+            if (list == NULL) {
+                rc = AVERROR(ENOMEM);
+            } else {
+                list[n++] = key;
+            }
         }
-    } else if (st == 0 && rc > 0) {
-        const AVStream *s = r->fmt->streams[stream]; // discarding all but keyframes makes some of the times wrong
-        rc = go_near(r, stream, from_us, PION_FFMPEG_UNKNOWN);
+    } else if (st == 0) {
+        AVStream *s = r->fmt->streams[stream];
+        int64_t discarded = AV_NOPTS_VALUE;
+        int unordered = 0;
+        // A repeated sample in the MOV index can put the seek in the preroll of a later edit.
+        // Leave the same margin as a cut. Read all pictures to get their times right.
+        int repeated = is_container(r, "mov") && avformat_index_get_entries_count(s) > s->nb_frames;
+        s->discard = AVDISCARD_DEFAULT;
+        rc = go_near(r, stream, repeated ? from_us - COPY_MARGIN_US : from_us, PION_FFMPEG_UNKNOWN);
         while (rc >= 0 && (rc = next_packet(r, pkt)) >= 0) {
-            int64_t ts = shown_at(pkt);
-            int64_t t = ts == AV_NOPTS_VALUE ? -1 : rel_us(r, s, ts);
-            int64_t dts = pkt->dts == AV_NOPTS_VALUE ? t : rel_us(r, s, pkt->dts);
-            int ours = pkt->stream_index == stream;
-            int is_key = (pkt->flags & AV_PKT_FLAG_KEY) != 0 && ts != AV_NOPTS_VALUE;
-            av_packet_unref(pkt);
-            if (!ours) {
+            if (pkt->stream_index != stream) {
+                av_packet_unref(pkt);
                 continue;
             }
-            if (to_us != PION_FFMPEG_UNKNOWN && dts >= to_us) {
+            int64_t ts = shown_at(pkt), bound = key_bound(pkt, &discarded);
+            int dated = pkt->dts != AV_NOPTS_VALUE;
+            int is_key = (pkt->flags & (AV_PKT_FLAG_KEY | AV_PKT_FLAG_DISCARD)) == AV_PKT_FLAG_KEY;
+            av_packet_unref(pkt);
+            if (to_us != PION_FFMPEG_UNKNOWN && dated && bound != AV_NOPTS_VALUE && rel_us(r, s, bound) >= to_us) {
                 break;
             }
-            if (!is_key || t < from_us || (to_us != PION_FFMPEG_UNKNOWN && t >= to_us) || (n > 0 && t <= list[n - 1])) {
+            int64_t t = ts == AV_NOPTS_VALUE ? -1 : rel_us(r, s, ts);
+            if (!is_key || t < from_us || (to_us != PION_FFMPEG_UNKNOWN && t >= to_us) || (n > 0 && t == list[n - 1])) {
                 continue;
             }
             if (n == cap) {
@@ -14039,7 +14118,19 @@ int64_t pion_ffmpeg_keyframes(const char *path, int64_t path_len, const uint8_t 
                 }
                 list = more;
             }
+            unordered |= n > 0 && t < list[n - 1];
             list[n++] = t;
+        }
+        // Edits can put a later keyframe before the one that ends the preceding range.
+        if (unordered) {
+            qsort(list, (size_t)n, sizeof(*list), cmp_i64);
+            int64_t count = 1;
+            for (int64_t i = 1; i < n; i++) {
+                if (list[i] != list[count - 1]) {
+                    list[count++] = list[i];
+                }
+            }
+            n = count;
         }
         rc = rc == AVERROR_EOF ? 0 : rc;
     }

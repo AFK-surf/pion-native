@@ -245,22 +245,6 @@ pub fn execute_bounded_http_gets(
   (out, peak)
 }
 
-fn extract_url_host(raw : String) -> Option[String] {
-  let scheme_end = raw.index_of("://")
-  if scheme_end < 0 { return None }
-  let after = raw.slice(scheme_end + 3, raw.length())
-  let slash = after.index_of("/")
-  let authority = if slash >= 0 { after.slice(0, slash) } else { after }
-  if authority.length() == 0 { return None }
-  if authority.starts_with("[") {
-    let close = authority.index_of("]")
-    if close > 1 { return Some(authority.slice(1, close)) }
-    return None
-  }
-  let colon = authority.index_of(":")
-  Some(if colon >= 0 { authority.slice(0, colon) } else { authority })
-}
-
 ///| Passive-storage host binding a `BlindReplica`, optional `BlindCollector`, and
 ///| durable `BlindStateDb`, retaining construction credentials so transient I/O
 ///| failures roll back in-memory state cleanly from the last committed SQLite snapshot.

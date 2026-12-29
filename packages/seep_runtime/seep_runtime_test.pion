@@ -1459,3 +1459,51 @@ test "http hop enforces 64 KiB header cap regardless of framing and counts parti
   )
   expect(status_chunk == 200 && recv_chunk == 5L && chunk_calls == 0, "must count 5 decoded bytes without on_chunk")
 }
+
+test "http hop captures bounded error bodies and drains them before reusing the connection" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  expect(listener >= 0, "listen")
+  let url = "http://127.0.0.1:" + tcp_local_port(w, listener).to_string()
+  let xml = "<Error><Code>NoSuchBucket</Code></Error>"
+  let block = "0123456789abcdef"
+  let padding = StringBuilder::with_capacity(32768)
+  for _ in 0..<2048 { padding.write_bytes(block.to_bytes()) }
+  let big = xml + padding.to_string()
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let fd = tcp_accept(w, listener)
+      tcp_close(w, listener)
+      expect(fd >= 0, "accept")
+      for body in [xml, big, "ok"] {
+        if read_full_http_head(w, fd).length() == 0 { break }
+        let status = if body == "ok" { "200 OK" } else { "404 Not Found" }
+        let _ = tcp_write(w, fd, "HTTP/1.1 " + status + "\r\nContent-Length: " + body.length().to_string() + "\r\n\r\n")
+        let _ = tcp_write(w, fd, body)
+      }
+      tcp_close(w, fd)
+    })
+    let hop = HttpHop::new(HttpHopPolicy::local_http())
+    let empty = fn() -> Result[Option[Bytes], RuntimeError] { Ok(None) }
+    let delivered = StringBuilder::with_capacity(2)
+    let sink = fn(chunk : Bytes) -> Result[Unit, RuntimeError] {
+      delivered.write_bytes(chunk)
+      Ok(())
+    }
+    for item in [(xml, xml.length()), (big, 16384)] {
+      let (body, limit) = item
+      let (result, _) = hop.send_stream_with_error_body(w, "GET", url, [], 0L, empty, sink)
+      match result {
+        Ok((response, captured)) => {
+          expect(response.status == 404 && response.body_bytes == body.length().to_int64(), "complete 404 drained")
+          expect(captured == body.to_bytes().slice(0, limit), "bounded 404 body")
+        }
+        Err(e) => panic(e.to_string())
+      }
+      expect(delivered.length() == 0, "error never reaches on_chunk")
+    }
+    let (result, _) = hop.send_stream_with_error_body(w, "GET", url, [], 0L, empty, sink)
+    expect(result is Ok((response, captured)) && response.status == 200 && captured.length() == 0, "success after draining")
+    expect(hop.connections_opened() == 1 && delivered.to_string() == "ok", "same connection delivers clean success data")
+    hop.close(w)
+  })
+}

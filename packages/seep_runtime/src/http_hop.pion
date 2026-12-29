@@ -1153,6 +1153,7 @@ fn read_http11_response_core(
   method : String,
   policy : HttpHopPolicy,
   only_2xx : Bool,
+  error_body : Option[StringBuilder],
   on_chunk : (Bytes) -> Result[Unit, RuntimeError],
 ) -> (Result[(HttpHopStreamResponse, Bool), RuntimeError], Int, Int64) {
   let mut buf = pc.leftover
@@ -1239,6 +1240,20 @@ fn read_http11_response_core(
       )
     }
     let deliver = !only_2xx || (parsed.status >= 200 && parsed.status < 300)
+    let consume_body = deliver || error_body.is_some()
+    let consume = if deliver {
+      on_chunk
+    } else {
+      fn(piece : Bytes) -> Result[Unit, RuntimeError] {
+        if error_body is Some(buf) {
+          let left = 16384 - buf.length()
+          if left > 0 {
+            buf.write_bytes(if piece.length() <= left { piece } else { piece.slice(0, left) })
+          }
+        }
+        Ok(())
+      }
+    }
     if is_chunked {
       let dec = http::chunked_decoder_new()
       let mut total = 0L
@@ -1264,8 +1279,8 @@ fn read_http11_response_core(
             if total > policy.max_response_bytes {
               return (Err(RuntimeError::Http("response body exceeded max_response_bytes")), parsed.status, total)
             }
-            if deliver {
-              match on_chunk(piece) {
+            if consume_body {
+              match consume(piece) {
                 Ok(_) => ()
                 Err(e) => return (Err(e), parsed.status, total)
               }
@@ -1304,8 +1319,8 @@ fn read_http11_response_core(
             let take = cl.to_int()
             let piece = rem.slice(0, take)
             pc.leftover = rem.slice(take, rem.length())
-            if deliver && piece.length() > 0 {
-              match on_chunk(piece) {
+            if consume_body && piece.length() > 0 {
+              match consume(piece) {
                 Ok(_) => ()
                 Err(e) => return (Err(e), parsed.status, cl)
               }
@@ -1317,8 +1332,8 @@ fn read_http11_response_core(
             )
           } else {
             have = rem.length().to_int64()
-            if deliver {
-              match on_chunk(rem) {
+            if consume_body {
+              match consume(rem) {
                 Ok(_) => ()
                 Err(e) => return (Err(e), parsed.status, have)
               }
@@ -1334,8 +1349,8 @@ fn read_http11_response_core(
             Ok(Some(chunk)) =>
             if have + chunk.length().to_int64() <= cl {
               have = have + chunk.length().to_int64()
-              if deliver {
-                match on_chunk(chunk) {
+              if consume_body {
+                match consume(chunk) {
                   Ok(_) => ()
                   Err(e) => return (Err(e), parsed.status, have)
                 }
@@ -1345,8 +1360,8 @@ fn read_http11_response_core(
               let piece = chunk.slice(0, take)
               pc.leftover = chunk.slice(take, chunk.length())
               have = cl
-              if deliver {
-                match on_chunk(piece) {
+              if consume_body {
+                match consume(piece) {
                   Ok(_) => ()
                   Err(e) => return (Err(e), parsed.status, have)
                 }
@@ -1367,8 +1382,8 @@ fn read_http11_response_core(
           if have > policy.max_response_bytes {
             return (Err(RuntimeError::Http("response body exceeded max_response_bytes")), parsed.status, have)
           }
-          if deliver {
-            match on_chunk(rem) {
+          if consume_body {
+            match consume(rem) {
               Ok(_) => ()
               Err(e) => return (Err(e), parsed.status, have)
             }
@@ -1383,8 +1398,8 @@ fn read_http11_response_core(
               if have > policy.max_response_bytes {
                 return (Err(RuntimeError::Http("response body exceeded max_response_bytes")), parsed.status, have)
               }
-              if deliver {
-                match on_chunk(chunk) {
+              if consume_body {
+                match consume(chunk) {
                   Ok(_) => ()
                   Err(e) => return (Err(e), parsed.status, have)
                 }
@@ -1418,6 +1433,7 @@ fn read_http11_response_counted_with_poller(
     method,
     policy,
     false,
+    None,
     fn(chunk : Bytes) -> Result[Unit, RuntimeError] {
       body_buf.write_bytes(chunk)
       Ok(())
@@ -1776,7 +1792,7 @@ fn read_http11_response_stream_counted(
   on_chunk : (Bytes) -> Result[Unit, RuntimeError],
 ) -> (Result[(HttpHopStreamResponse, Bool), RuntimeError], Int, Int64) {
   let fp = FdPoller::new()
-  let res = read_http11_response_core(w, pc, fp, method, policy, true, on_chunk)
+  let res = read_http11_response_core(w, pc, fp, method, policy, true, None, on_chunk)
   fp.close(w)
   res
 }
@@ -1792,6 +1808,40 @@ pub fn HttpHop::send_stream_with_attempts(
   headers : Array[(String, String)],
   body_len : Int64,
   read_body : () -> Result[Option[Bytes], RuntimeError],
+  on_chunk : (Bytes) -> Result[Unit, RuntimeError],
+) -> (Result[HttpHopStreamResponse, RuntimeError], Array[HttpAttemptTraffic]) {
+  self.send_stream_impl(w, method, url_str, headers, body_len, read_body, None, on_chunk)
+}
+
+///| Like `send_stream_with_attempts`, with up to 16 KiB of non-2xx response body.
+///| The rest of the body is drained under the usual response limits. Only 2xx data reaches `on_chunk`.
+pub fn HttpHop::send_stream_with_error_body(
+  self : HttpHop,
+  w : World,
+  method : String,
+  url_str : String,
+  headers : Array[(String, String)],
+  body_len : Int64,
+  read_body : () -> Result[Option[Bytes], RuntimeError],
+  on_chunk : (Bytes) -> Result[Unit, RuntimeError],
+) -> (Result[(HttpHopStreamResponse, Bytes), RuntimeError], Array[HttpAttemptTraffic]) {
+  let body = StringBuilder::with_capacity(0)
+  let (res, attempts) = self.send_stream_impl(w, method, url_str, headers, body_len, read_body, Some(body), on_chunk)
+  match res {
+    Ok(resp) => (Ok((resp, body.to_string().to_bytes())), attempts)
+    Err(e) => (Err(e), attempts)
+  }
+}
+
+fn HttpHop::send_stream_impl(
+  self : HttpHop,
+  w : World,
+  method : String,
+  url_str : String,
+  headers : Array[(String, String)],
+  body_len : Int64,
+  read_body : () -> Result[Option[Bytes], RuntimeError],
+  error_body : Option[StringBuilder],
   on_chunk : (Bytes) -> Result[Unit, RuntimeError],
 ) -> (Result[HttpHopStreamResponse, RuntimeError], Array[HttpAttemptTraffic]) {
   let attempts : Array[HttpAttemptTraffic] = []
@@ -1819,7 +1869,7 @@ pub fn HttpHop::send_stream_with_attempts(
     self.policy.write_timeout_ms,
   )
   let (res, parsed_status, body_recv) = match write_res {
-    Ok(_) => read_http11_response_core(w, pc, fp, method, self.policy, true, on_chunk)
+    Ok(_) => read_http11_response_core(w, pc, fp, method, self.policy, true, error_body, on_chunk)
     Err(e) => (Err(e), 0, 0L)
   }
   fp.close(w)
@@ -1847,7 +1897,7 @@ pub fn HttpHop::send_stream_with_attempts(
           self.policy.write_timeout_ms,
         )
         let (res2, parsed_status2, body_recv2) = match write_res2 {
-          Ok(_) => read_http11_response_core(w, fresh, fp2, method, self.policy, true, on_chunk)
+          Ok(_) => read_http11_response_core(w, fresh, fp2, method, self.policy, true, error_body, on_chunk)
           Err(e) => (Err(e), 0, 0L)
         }
         fp2.close(w)

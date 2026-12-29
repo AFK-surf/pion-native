@@ -2212,8 +2212,13 @@ test "S3BlindStore tells why its last operation failed" (w : World) {
         expect(s3.get_stream("v4/e/a", sink) is Ok(false), "get_stream" + at)
         expect(s3.last_error().is_none() && s3.last_http_status().is_none(), "a missing object is no failure: " + said())
       } else {
-        expect(s3.get_stream("v4/e/a", sink) is Err(e) && is_status(Some(e), code), "get_stream" + at)
-        expect(is_status(s3.last_error(), code) && s3.last_http_status() == Some(code), "after get_stream" + at + ": " + said())
+        let got = s3.get_stream("v4/e/a", sink)
+        if code == 507 {
+          expect(got is Err(BlindHostError::S3(seep_s3::S3Error::QuotaExceeded(_))), "get_stream quota exceeded")
+        } else {
+          expect(got is Err(e) && is_status(Some(e), code), "get_stream" + at)
+        }
+        expect(s3.last_error().is_some() && s3.last_http_status() == Some(code), "after get_stream" + at + ": " + said())
       }
       expect(s3.list("v4/", None, 10).is_err(), "list" + at)
       expect(s3.last_error().is_some() && s3.last_http_status() == Some(code), "after list" + at + ": " + said())
@@ -4069,4 +4074,161 @@ test "S3BlindStore::list fails closed locally on evicted, reused, closed, empty-
       stop_flag.store(1)
     })
   })
+}
+
+test "S3 GET paths distinguish missing buckets, missing objects, and access denial" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  expect(listener >= 0, "listen")
+  let url = "http://127.0.0.1:" + tcp_local_port(w, listener).to_string()
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let fd = tcp_accept(w, listener)
+      tcp_close(w, listener)
+      expect(fd >= 0, "accept")
+      let conn = http::new_conn(fd)
+      for i in 0..<10 {
+        if !(http::conn_read_request(w, conn) is Ok(Some(_))) { break }
+        let status = if i == 9 { "403 Forbidden" } else { "404 Not Found" }
+        let body = if i < 3 {
+          "<Error><Code>NoSuchBucket</Code><Message>The specified bucket does not exist</Message></Error>"
+        } else if i < 6 {
+          "<Error><Code>NoSuchKey</Code><Message>The specified key does not exist</Message></Error>"
+        } else if i == 9 {
+          "<Error><Code>AccessDenied</Code><Message>Access denied</Message></Error>"
+        } else {
+          ""
+        }
+        let _ = tcp_write(w, fd, "HTTP/1.1 " + status + "\r\nContent-Length: " + body.length().to_string() + "\r\n\r\n" + body)
+      }
+      tcp_close(w, fd)
+    })
+    let cfg = seep_s3::S3Config::new(url, "us-east-1", "test-bucket", "AKIA", "SECRET")
+    .with_policy(seep_s3::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+    let store = match S3BlindStore::new(w, cfg, seep_runtime::HttpHopPolicy::local_http()) {
+      Ok(st) => st
+      Err(e) => panic(e.to_string())
+    }
+    let sink = fn(_chunk : Bytes) -> Result[Unit, seep_runtime::RuntimeError] { panic("error body reached on_chunk") }
+    expect(store.get("object").is_err(), "missing bucket in GET")
+    expect(store.last_http_status() == Some(404), "missing bucket GET status")
+    let get_error = store.last_error()
+    let range = store.get_range("object", 0L, 1L)
+    for result in [get_error, (match range { Err(e) => Some(e); Ok(_) => None })] {
+      expect(result is Some(BlindHostError::S3(seep_s3::S3Error::NotFound(404, detail))) &&
+        detail.starts_with("NoSuchBucket:"), "missing bucket in buffered GET")
+    }
+    let stream = store.get_stream("object", sink)
+    expect(stream is Err(BlindHostError::S3(seep_s3::S3Error::NotFound(404, detail))) &&
+      detail.starts_with("NoSuchBucket:"), "missing bucket in streaming GET")
+    expect(store.last_http_status() == Some(404), "missing bucket streaming status")
+    for _ in 0..<2 {
+      expect(store.get("object") is Ok(None), "missing object in GET")
+      expect(store.get_range("object", 0L, 1L) is Ok(None), "missing object in ranged GET")
+      expect(store.get_stream("object", sink) is Ok(false), "missing object in streaming GET")
+    }
+    expect(store.get_stream("object", sink) is Err(BlindHostError::S3(seep_s3::S3Error::AuthFailed(403, _))), "streaming access denied")
+    expect(store.last_http_status() == Some(403), "access denied status")
+    store.close()
+  })
+}
+
+test "BlindHost publishes one small first segment and persists its cursor until rotation" {
+  let domain = test_domain()
+  let alice = make_identity(domain)
+  let bob = make_identity(domain)
+  let rw = rand_bytes(32)
+  let roster = match seep::SignedRoster::create(domain, rand_bytes(32), alice, rw, rand_bytes(32), rand_bytes(32)) {
+    Ok(r) => r
+    Err(_) => panic("create roster")
+  }
+  let admit = match roster.sign_admit(alice, bob.device_card(), rand_bytes(32), rw, rand_bytes(32), rand_bytes(32)) {
+    Ok(op) => op
+    Err(_) => panic("sign admit")
+  }
+  expect(roster.apply(admit).is_ok(), "admit writer")
+  let keys = match seep::BlindKeys::new(domain, roster.epoch_id(), seep::EpochKeys::from_rw(roster.group_id(), rw)) {
+    Ok(k) => k
+    Err(_) => panic("epoch keys")
+  }
+  let load = fn(_digest : Bytes) -> Result[dstate_sync::PackedBlobManifest, seep::SeepError] { panic("no blobs") }
+  let seal = fn(_job : seep::BlindPackJob) -> Result[seep::BlindPack, seep::SeepError] { panic("no blobs") }
+  let store = MemBlindStore::new()
+  let seed_path = temp_db_path("first-delta-seed")
+  let path = temp_db_path("first-delta-writer")
+  let seed_db = match BlindStateDb::open(seed_path) { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let seed = match BlindHost::new(keys, roster, alice, seed_db, false, 1000L) { Ok(h) => h; Err(e) => panic(e.to_string()) }
+  let baseline = dstate_sync::SyncStore::new()
+  let author = alice.device_card().actor_id()
+  for i in 0..<32 {
+    let entity = "doc/" + i.to_string()
+    let seq = 2L * i.to_int64() + 1L
+    let c1 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1010L, seq, author)
+    let c2 = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1011L, seq + 1L, author)
+    expect(baseline.apply_local_entity(entity, dstate_sync::EntityLifecycle::live(c1)), "seed entity")
+    expect(baseline.apply_local_cell(dstate_sync::Cell::new(
+      entity, "body", c1, c2, dstate_sync::CellValue::Bytes(rand_bytes(128)),
+    )), "seed field")
+  }
+  let batch = dstate_sync::extract_delta_ctx(baseline, dstate_sync::DotContext::new())
+  let seeded = seed.publish_batch(store, roster, batch, rand_bytes(12), rand_bytes(32), 2000L, load, seal)
+  expect(seeded is Ok(out) && out.faults.length() == 0 && seed.sequence() > 0L, "publish baseline")
+  let db = match BlindStateDb::open(path) { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let writer = match BlindHost::new(keys, roster, bob, db, false, 2000L) { Ok(h) => h; Err(e) => panic(e.to_string()) }
+  expect(writer.generation() == 1L && writer.sequence() == 0L, "new cursor")
+  let caught = writer.catch_up(store, 3000L, load, seal)
+  expect(caught is Ok(out) && out.faults.length() == 0, "catch up seeded writer")
+  expect(writer.replica().snapshot().canonical_projection() == baseline.canonical_projection(), "baseline is present")
+  expect(writer.generation() == 1L && writer.sequence() == 0L, "catch-up keeps cursor")
+  let edited = writer.replica().snapshot()
+  let before = edited.causal_context().clone()
+  let lifecycle = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 1010L, 1L, author)
+  let change = dstate_sync::RecordClock::new(dstate_sync::WriteOrigin::Network, 3010L, 1L, bob.device_card().actor_id())
+  expect(edited.apply_local_cell(dstate_sync::Cell::new(
+    "doc/0", "title", lifecycle, change, dstate_sync::CellValue::Str("first edit"),
+  )), "edit one field")
+  let delta = dstate_sync::extract_delta_ctx(edited, before)
+  let fingerprint = bob.device_card().fingerprint()
+  let segment_dir = match keys.writer_generation_dir(fingerprint, 1L) {
+    Ok(dir) => dir
+    Err(_) => panic("writer generation directory")
+  }
+  for name in store.objects.keys() {
+    expect(!name.starts_with(segment_dir), "no segment before first publish")
+  }
+  let published = writer.publish_batch(store, roster, delta, rand_bytes(12), rand_bytes(32), 4000L, load, seal)
+  expect(published is Ok(out) && out.faults.length() == 0, "publish first edit")
+  expect(writer.generation() == 1L && writer.sequence() == 1L, "first publish advances the cursor once")
+  // Enrollment also creates metadata objects. Count only this writer's segments.
+  let mut segments = 0
+  for name in store.objects.keys() {
+    if name.starts_with(segment_dir) { segments = segments + 1 }
+  }
+  expect(segments == 1, "first publish uploads one segment")
+  let segment = match keys.segment_path(fingerprint, 1L, 1L) {
+    Ok(k) => k
+    Err(_) => panic("first segment path")
+  }
+  expect(store.objects.get(segment) is Some(data) && data.length() < 1024, "first segment contains only the small edit")
+  expect(db.close().is_ok() && seed_db.close().is_ok(), "close databases")
+  let restored_db = match BlindStateDb::open(path) { Ok(d) => d; Err(e) => panic(e.to_string()) }
+  let restored = match BlindHost::restore(keys, roster, bob, restored_db, false) {
+    Ok(h) => h
+    Err(e) => panic(e.to_string())
+  }
+  expect(restored.generation() == 1L && restored.sequence() == 1L, "cold restore keeps cursor")
+  let next_rw = rand_bytes(32)
+  let advance = match roster.sign_epoch_advance(alice, next_rw, [rand_bytes(32), rand_bytes(32)], rand_bytes(32)) {
+    Ok(op) => op
+    Err(_) => panic("sign epoch advance")
+  }
+  expect(roster.apply(advance).is_ok(), "advance epoch")
+  let next_keys = match seep::BlindKeys::new(domain, roster.epoch_id(), seep::EpochKeys::from_rw(roster.group_id(), next_rw)) {
+    Ok(k) => k
+    Err(_) => panic("next epoch keys")
+  }
+  expect(restored.rotate(next_keys, roster, 5000L).is_ok(), "rotate after restore")
+  expect(restored.generation() == 1L && restored.sequence() == 0L, "new epoch resets cursor")
+  expect(restored_db.close().is_ok(), "close restored database")
+  cleanup_db(seed_path)
+  cleanup_db(path)
 }

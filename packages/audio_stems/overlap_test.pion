@@ -1,0 +1,252 @@
+fn expect(cond : Bool, what : String) -> Unit {
+  if !cond {
+    panic(what)
+  }
+}
+
+/// Samples that are all different, so that one in the wrong place shows. The right channel is not the left one.
+fn sample(i : Int, channel : Int) -> Float {
+  if channel == 0 { ((i * 37) % 101).to_float() / 50.0f - 1.0f } else { ((i * 53) % 97).to_float() / 48.0f - 1.0f }
+}
+
+fn sound(n : Int) -> Bytes {
+  let pcm = Bytes::new(n * 8)
+  for i in 0..<(n * 2) {
+    pcm.write_f32_le(i * 4, sample(i / 2, i % 2))
+  }
+  pcm
+}
+
+/// In place of a model: what comes out depends on the place in the block and on what lies beside it, so that a block with
+/// other sound, or one that starts elsewhere, gives something else. `stems` times, one louder than the other.
+fn pretend(input : Array[Float], frames : Int, stems : Int) -> Array[Float] {
+  let out : Array[Float] = []
+  for k in 0..<stems {
+    for c in 0..<2 {
+      for j in 0..<frames {
+        let next = input[c * frames + (j + 1) % frames]
+        out.push((input[c * frames + j] * (1.0f + j.to_float() / frames.to_float()) + next * 0.25f) * (k + 1).to_float())
+      }
+    }
+  }
+  out
+}
+
+/// What the official programs do, step by step and with all sound at once: `demix` of MSST, `separate` of SubRoformer.
+/// [stem * 2 + channel][sample]
+fn official(kind : Kind, pcm : Bytes, frames : Int, stems : Int) -> Array[Array[Float]] {
+  let n = pcm.length() / 8
+  let mut lead = 0
+  let step = if kind == Kind::Leap { frames / 2 } else { frames / 4 }
+  let border = frames - step
+  let sound : Array[Array[Float]] = []
+  if kind == Kind::Leap && n > 2 * border {
+    lead = border
+  }
+  for c in 0..<2 {
+    let x : Array[Float] = []
+    for i in 0..<lead {
+      x.push(pcm.read_f32_le((lead - i) * 8 + c * 4))
+    }
+    for i in 0..<n {
+      x.push(pcm.read_f32_le(i * 8 + c * 4))
+    }
+    for i in 0..<lead {
+      x.push(pcm.read_f32_le((n - 2 - i) * 8 + c * 4))
+    }
+    sound.push(x)
+  }
+  let whole = sound[0].length()
+  let starts : Array[Int] = []
+  if kind == Kind::Leap {
+    let mut i = 0
+    while i < whole {
+      starts.push(i)
+      i = i + step
+    }
+  } else {
+    let rest = if n > frames { n - frames } else { 0 }
+    for k in 0..<(1 + (rest + step - 1) / step) {
+      starts.push(k * step)
+    }
+  }
+  let sums : Array[Array[Float]] = []
+  for _ in 0..<(stems * 2) {
+    sums.push(Array::make(whole + frames, 0.0f))
+  }
+  let weights = Array::make(whole + frames, 0.0f)
+  let fade = frames / 10
+  for start in starts {
+    let len = if whole - start < frames { whole - start } else { frames }
+    let block : Array[Float] = []
+    for c in 0..<2 {
+      for j in 0..<frames {
+        block.push(
+          if j < len {
+            sound[c][start + j]
+          } else if kind == Kind::Leap && len > frames / 2 {
+            sound[c][start + len - 2 - (j - len)]
+          } else {
+            0.0f
+          },
+        )
+      }
+    }
+    let out = pretend(block, frames, stems)
+    for j in 0..<frames {
+      let mut w = 1.0f
+      if kind == Kind::SubRoformer {
+        w = (0.54 - 0.46 * (6.283185307179586 * j.to_double() / frames.to_double()).cos()).to_float()
+      } else if j < fade && start != 0 {
+        w = j.to_float() / (fade - 1).to_float()
+      } else if j >= frames - fade && start + step < whole {
+        w = (frames - 1 - j).to_float() / (fade - 1).to_float()
+      }
+      for c in 0..<(stems * 2) {
+        sums[c][start + j] = sums[c][start + j] + out[c * frames + j] * w
+      }
+      weights[start + j] = weights[start + j] + w
+    }
+  }
+  let all : Array[Array[Float]] = []
+  for c in 0..<(stems * 2) {
+    let x : Array[Float] = []
+    for i in 0..<n {
+      x.push(sums[c][lead + i] / weights[lead + i])
+    }
+    all.push(x)
+  }
+  all
+}
+
+/// The same through `Overlap`, with the sound in pieces of `piece` samples and a model that is `late` steps behind. The
+/// most samples that were kept come along.
+fn separated(kind : Kind, pcm : Bytes, frames : Int, stems : Int, piece : Int, is_patient : Bool) -> (Array[Bytes], Int) {
+  let mix = overlap(kind, frames, stems)
+  let input = zeros(frames * 2)
+  let parts : Array[StringBuilder] = []
+  let mut at = 0
+  let mut most = 0
+  let mut place = 0L
+  while !mix.is_over() {
+    while at < pcm.length() && (!is_patient || mix.is_hungry()) {
+      let to = if at + piece * 8 < pcm.length() { at + piece * 8 } else { pcm.length() }
+      expect(mix.push(pcm.slice(at, to)), "sound that is one")
+      at = to
+      if mix.left.length() > most {
+        most = mix.left.length()
+      }
+    }
+    if at == pcm.length() && !mix.ended {
+      mix.finish()
+    }
+    if mix.fill(input) {
+      mix.add(pretend(input, frames, stems))
+    }
+    match mix.pop() {
+      Some(p) => {
+        expect(p.start == place && p.samples > 0, "pieces without gaps")
+        place = place + p.samples.to_int64()
+        for k in 0..<p.stems.length() {
+          if parts.length() <= k {
+            parts.push(StringBuilder())
+          }
+          expect(p.stems[k].length() == p.samples * 8, "a stem as long as the piece")
+          parts[k].write_bytes(p.stems[k])
+        }
+      }
+      None => ()
+    }
+    expect(mix.pop() is None, "all at once")
+  }
+  expect(place == (pcm.length() / 8).to_int64(), "as long as the sound")
+  let stems : Array[Bytes] = []
+  for p in parts {
+    stems.push(p.to_bytes())
+  }
+  (stems, most)
+}
+
+fn differs(have : Bytes, c : Int, want : Array[Float]) -> Bool {
+  if have.length() != want.length() * 8 {
+    return true
+  }
+  for i in 0..<want.length() {
+    let d = have.read_f32_le(i * 8 + c * 4) - want[i]
+    if !(d.abs() < 0.00001f) {
+      return true
+    }
+  }
+  false
+}
+
+fn compare(kind : Kind, frames : Int, stems : Int, n : Int, piece : Int, is_patient : Bool) -> Int {
+  let pcm = sound(n)
+  let want = official(kind, pcm, frames, stems)
+  let (have, most) = separated(kind, pcm, frames, stems, piece, is_patient)
+  for c in 0..<want.length() {
+    expect(!differs(have[c / 2], c % 2, want[c]), "\{kind.number()}: \{n} samples in pieces of \{piece}, channel \{c}")
+  }
+  if kind == Kind::Leap {
+    expect(have.length() == 2, "the voice and the rest")
+    for i in 0..<(n * 2) {
+      let d = have[0].read_f32_le(i * 4) + have[1].read_f32_le(i * 4) - pcm.read_f32_le(i * 4)
+      expect(d.abs() < 0.00001f, "both together are the sound")
+    }
+  }
+  most
+}
+
+test "Leap's blocks are those of the official program, whatever the length" {
+  for frames in [41, 60] {
+    for n in 1..<(frames * 5) {
+      compare(Kind::Leap, frames, 1, n, 7, true)
+    }
+  }
+}
+
+test "SubRoformer's blocks are those of the official program, whatever the length" {
+  for n in 1..<150 {
+    compare(Kind::SubRoformer, 32, 4, n, 5, true)
+  }
+}
+
+test "it does not matter how the sound is cut, or that all of it comes at once" {
+  for piece in [1, 2, 19, 20, 21, 41, 42, 43, 1000] {
+    for n in [40, 41, 42, 43, 83, 200, 211] {
+      compare(Kind::Leap, 41, 1, n, piece, true)
+      compare(Kind::Leap, 41, 1, n, piece, false)
+      compare(Kind::SubRoformer, 40, 4, n, piece, true)
+      compare(Kind::SubRoformer, 40, 4, n, piece, false)
+    }
+  }
+}
+
+test "a long sound needs no more memory than a short one" {
+  expect(compare(Kind::Leap, 41, 1, 5000, 3, true) <= 41 * 3, "Leap")
+  expect(compare(Kind::SubRoformer, 40, 4, 5000, 3, true) <= 40 * 2, "SubRoformer")
+}
+
+test "no sound is over at once" {
+  for kind in [Kind::Leap, Kind::SubRoformer] {
+    let mix = overlap(kind, 40, 1)
+    expect(!mix.is_over() && mix.is_hungry(), "more may come")
+    mix.finish()
+    expect(mix.is_over() && !mix.is_hungry() && !mix.fill(zeros(80)) && mix.pop() is None, "nothing came")
+  }
+}
+
+test "only whole samples, and only numbers" {
+  let mix = overlap(Kind::SubRoformer, 40, 4)
+  let pcm = sound(3)
+  for n in [1, 4, 7, 9, 12, 23] {
+    expect(!mix.push(pcm.slice(0, n)), "half a sample")
+  }
+  for bad in [0x7F800000, 0x7FC00000] {
+    let other = sound(3)
+    other.write_f32_le(20, Float::from_bits(bad))
+    expect(!mix.push(other), "a sample that is no number")
+  }
+  expect(mix.came == 0L && mix.left.is_empty(), "all of it or nothing")
+  expect(mix.push(pcm.slice(0, 0)) && mix.push(pcm) && mix.came == 3L, "sound")
+}

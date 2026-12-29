@@ -1,0 +1,14 @@
+[package]
+name = "audio_stems_stems"
+version = "0.1.0"
+
+[dependencies]
+audio_stems = { path = "../.." }
+ffmpeg = { path = "../../../ffmpeg" }
+
+# The engine is for Apple's processors alone. Built for another system, the program says so.
+[link.dep.audio_stems]
+prebuilt = "none"
+
+[link.dep.audio_stems.arm64_apple]
+prebuilt = "default"

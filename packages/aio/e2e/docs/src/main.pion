@@ -1,5 +1,6 @@
-///| Holds the documents of `aio`, `ffmpeg`, `ffmpeg_stream`, `ffmpeg_devices`, `audio_out` and `whisper` against their code. API.md
-///| is written from what lies in src/: every public type, function and constant with its signature and the comment above it.
+///| Holds the documents of `aio`, `ffmpeg`, `ffmpeg_stream`, `ffmpeg_devices`, `audio_out`, `audio_stems` and `whisper` against
+///| their code. API.md is written from what lies in src/: every public type, function and constant with its signature and the
+///| comment above it.
 ///| For `aio` that comment has to say `Errors:` where a `Result` is returned, and `Buffer:` where a `Bytes` or `Buf` goes in
 ///| or out. Every Pion block in a README has to be a piece of a file that CI compiles. README.md and README.zh.md of each
 ///| package have to show the same headings, tables, examples and commands. Only text is read: FFmpeg need not be there.
@@ -106,6 +107,16 @@ fn packages() -> Array[Package] {
       errors: [],
       has_contents: true,
       compiled: ["e2e/docs/src/main.pion"],
+      folders: [],
+    },
+    Package::{
+      name: "audio_stems",
+      files: [("audio_stems.pion", "Errors")],
+      titles: [],
+      constants: "",
+      errors: [],
+      has_contents: true,
+      compiled: ["examples/stems/src/main.pion", "examples/stems/src/sound.pion"],
       folders: [],
     },
     Package::{

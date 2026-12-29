@@ -1,0 +1,236 @@
+// The two networks: which parts a model of each has. A file has to have all of them, each once and in its size, and no
+// other: then it is the network that the engine carries out, step by step, and not one that only resembles it.
+
+#derive(Eq)
+enum Kind {
+  Leap
+  SubRoformer
+}
+
+struct Shape {
+  name : String
+  sizes : Array[Int64]
+}
+
+fn Kind::number(self : Kind) -> Int {
+  match self {
+    Leap => 1
+    SubRoformer => 2
+  }
+}
+
+fn put(to : Array[Shape], name : String, sizes : Array[Int64]) -> Unit {
+  to.push(Shape::{ name, sizes })
+}
+
+/// Leap Xe: 90 bands of a spectrogram become vectors of 256 numbers, which go through 16 pairs of transformers.
+fn leap_shapes() -> Array[Shape] {
+  let all : Array[Shape] = []
+  for i in 0..<16 {
+    for k in 0..<2 {
+      let at = "layers.\{i}.\{k}.layers.0.0."
+      put(all, at + "rotary_embed.freqs", [32L])
+      put(all, at + "norm.gamma", [256L])
+      put(all, at + "to_qkv.weight", [1536L, 256L])
+      put(all, at + "to_gates.weight", [8L, 256L])
+      put(all, at + "to_gates.bias", [8L])
+      put(all, at + "to_out.0.weight", [256L, 512L])
+      let net = "layers.\{i}.\{k}.layers.0.1.net."
+      put(all, net + "0.gamma", [256L])
+      put(all, net + "1.weight", [1024L, 256L])
+      put(all, net + "1.bias", [1024L])
+      put(all, net + "4.weight", [256L, 1024L])
+      put(all, net + "4.bias", [256L])
+    }
+  }
+  put(all, "final_norm.gamma", [256L])
+  let widths = [(24, 2L), (36, 4L), (16, 12L), (8, 24L), (4, 48L), (1, 128L), (1, 129L)]
+  let mut band = 0
+  for w in widths {
+    let (bands, bins) = w
+    for _ in 0..<bands {
+      let n = bins * 4L // two channels, each with a real and an imaginary part
+      put(all, "band_split.to_features.\{band}.0.gamma", [n])
+      put(all, "band_split.to_features.\{band}.1.weight", [256L, n])
+      put(all, "band_split.to_features.\{band}.1.bias", [256L])
+      put(all, "mask_estimators.0.to_freqs.\{band}.0.0.weight", [1024L, 256L])
+      put(all, "mask_estimators.0.to_freqs.\{band}.0.0.bias", [1024L])
+      put(all, "mask_estimators.0.to_freqs.\{band}.0.2.weight", [n * 2L, 1024L])
+      put(all, "mask_estimators.0.to_freqs.\{band}.0.2.bias", [n * 2L])
+      band = band + 1
+    }
+  }
+  all
+}
+
+/// A transformer with vectors of `n` numbers, `wide` between its two gates.
+fn transformer_shapes(all : Array[Shape], at : String, n : Int64, wide : Int64) -> Unit {
+  put(all, at + "norm1.scale", [n])
+  put(all, at + "attn.qkv_linear.weight", [n * 3L, n])
+  put(all, at + "attn.qkv_linear.bias", [n * 3L])
+  put(all, at + "attn.norm_q.scale", [n])
+  put(all, at + "attn.norm_k.scale", [n])
+  put(all, at + "attn.proj.weight", [n, n])
+  put(all, at + "attn.proj.bias", [n])
+  put(all, at + "norm2.scale", [n])
+  for gate in ["ffn.gate_proj", "ffn.up_proj"] {
+    put(all, at + gate + ".weight", [wide, n])
+    put(all, at + gate + ".bias", [wide])
+  }
+  put(all, at + "ffn.down_proj.weight", [n, wide])
+  put(all, at + "ffn.down_proj.bias", [n])
+}
+
+/// SubRoformer Perceptual: 128 filters, 12 pairs of transformers on a grid that is four times coarser in time, and at both
+/// ends a pair on the fine one.
+fn subroformer_shapes() -> Array[Shape] {
+  let all : Array[Shape] = []
+  put(all, "sb_filter.f_center", [128L])
+  put(all, "sb_filter.w", [128L, 48000L])
+  put(all, "sb_filter.up", [12000L])
+  put(all, "rope.w", [8192L, 16L, 2L])
+  for end in ["pre_blocks.0.", "post_blocks.0."] {
+    let at = end + "time_block."
+    put(all, at + "pwconv.weight", [128L, 1L, 7L])
+    put(all, at + "pwconv.bias", [128L])
+    put(all, at + "norm.scale", [128L])
+    put(all, at + "proj.weight", [682L, 128L])
+    put(all, at + "proj.bias", [682L])
+    put(all, at + "grn.gamma", [1L, 1L, 341L])
+    put(all, at + "grn.beta", [1L, 1L, 341L])
+    put(all, at + "proj_out.weight", [128L, 341L])
+    put(all, at + "proj_out.bias", [128L])
+    transformer_shapes(all, end + "freq_block.", 128L, 341L)
+  }
+  for i in 0..<12 {
+    transformer_shapes(all, "blocks.\{i}.time_block.", 576L, 1536L)
+    transformer_shapes(all, "blocks.\{i}.freq_block.", 576L, 1536L)
+  }
+  put(all, "down.weight", [576L, 128L, 4L, 1L])
+  put(all, "down.bias", [576L])
+  put(all, "up.weight", [576L, 128L, 4L, 1L])
+  put(all, "up.bias", [128L])
+  put(all, "fusion.norm_dec.scale", [1L, 128L, 1L, 1L])
+  put(all, "fusion.norm_enc.scale", [1L, 128L, 1L, 1L])
+  put(all, "fusion.proj_in.weight", [512L, 256L, 1L, 1L])
+  put(all, "fusion.proj_in.bias", [512L])
+  put(all, "fusion.proj_out.weight", [128L, 256L, 1L, 1L])
+  put(all, "fusion.proj_out.bias", [128L])
+  for i in 0..<4 {
+    put(all, "stem_mask_heads.\{i}.weight", [128L, 128L, 1L, 1L])
+    put(all, "stem_mask_heads.\{i}.bias", [128L])
+  }
+  all
+}
+
+fn Kind::shapes(self : Kind) -> Array[Shape] {
+  match self {
+    Leap => leap_shapes()
+    SubRoformer => subroformer_shapes()
+  }
+}
+
+/// Which of the two these are the parts of. The first error says that it is none, the second one what is wrong with it.
+fn kind_of(parts : Array[Part]) -> Result[Kind, String] {
+  for p in parts {
+    if p.name == "band_split.to_features.0.1.weight" {
+      return Ok(Kind::Leap)
+    }
+    if p.name == "sb_filter.w" {
+      return Ok(Kind::SubRoformer)
+    }
+  }
+  Err("neither Leap Xe Vocal nor SubRoformer Perceptual")
+}
+
+/// The parts by their names, if they are those of this network.
+fn check_shapes(kind : Kind, parts : Array[Part]) -> Result[Map[String, Part], String] {
+  let have : Map[String, Part] = Map::new()
+  for p in parts {
+    if have.get(p.name) is Some(_) {
+      return Err(p.name + " is there twice")
+    }
+    have.set(p.name, p)
+  }
+  let want = kind.shapes()
+  for w in want {
+    match have.get(w.name) {
+      Some(p) if p.shape == w.sizes => ()
+      Some(_) => return Err(w.name + " has another size than in this network")
+      None => return Err(w.name + " is missing")
+    }
+  }
+  if want.length() != parts.length() {
+    return Err("there is more in it than in this network")
+  }
+  Ok(have)
+}
+
+/// Both files also have numbers that follow from the network alone, and that the engine works out itself. They have to be
+/// the same, or the model was made for something else.
+fn check_constants(kind : Kind, parts : Map[String, Part], s : Source) -> Result[Unit, String] {
+  match kind {
+    Leap => {
+      for i in 0..<32 {
+        let name = "layers.\{i / 2}.\{i % 2}.layers.0.0.rotary_embed.freqs"
+        let v = numbers_of(parts, name, 32, s)?
+        for j in 0..<32 {
+          if !is_near(v.read_f32_le(j * 4), turn(j, 32), 0.000001) {
+            return Err(name + " is not what this network has")
+          }
+        }
+      }
+    }
+    SubRoformer => {
+      let v = numbers_of(parts, "rope.w", 256 * 32, s)? // as many places as the network ever counts, and more
+      for t in 0..<256 {
+        for j in 0..<16 {
+          let angle = t.to_double() * turn(j, 16)
+          let at = (t * 16 + j) * 8
+          if !is_near(v.read_f32_le(at), angle.cos(), 0.0001) || !is_near(v.read_f32_le(at + 4), angle.sin(), 0.0001) {
+            return Err("rope.w is not what this network has")
+          }
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+/// By which angle the pair `j` of `n` turns from one place to the next.
+fn turn(j : Int, n : Int) -> Double {
+  (-(j.to_double() / n.to_double()) * (10000.0).ln()).exp()
+}
+
+fn is_near(have : Float, want : Double, most : Double) -> Bool {
+  (have.to_double() - want).abs() <= most
+}
+
+/// The first `n` numbers of a part.
+fn numbers_of(parts : Map[String, Part], name : String, n : Int, s : Source) -> Result[Bytes, String] {
+  match parts.get(name) {
+    Some(p) if p.size >= n.to_int64() * 4L => s.bytes(p.at, n.to_int64() * 4L, 1048576L)
+    _ => Err(name + " is missing")
+  }
+}
+
+/// What the engine is told: name, place and length of each part.
+fn table_of(parts : Map[String, Part], shapes : Array[Shape]) -> Bytes {
+  let sb = StringBuilder()
+  let head = Bytes::new(4)
+  let tail = Bytes::new(16)
+  for w in shapes {
+    match parts.get(w.name) {
+      Some(p) => {
+        head.write_u32_le(0, p.name.length().to_uint())
+        tail.write_i64_le(0, p.at)
+        tail.write_i64_le(8, p.size)
+        sb.write_bytes(head)
+        sb.write_string(p.name)
+        sb.write_bytes(tail)
+      }
+      None => ()
+    }
+  }
+  sb.to_bytes()
+}

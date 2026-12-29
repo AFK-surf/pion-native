@@ -1,0 +1,523 @@
+// The files that models come in: which parts there are, and where. A file is not trusted. What is here only reads it, by a
+// list of what may be in it, and refuses all else; nothing of a file is ever carried out or written anywhere.
+
+import "json"
+
+/// 32-bit floats of a file, `size` bytes from the byte `at` on.
+struct Part {
+  name : String
+  shape : Array[Int64]
+  at : Int64
+  size : Int64
+}
+
+/// A file of `size` bytes. `read(at, n)` gives `n` of them, or says why not.
+struct Source {
+  size : Int64
+  read : (Int64, Int) -> Result[Bytes, String]
+}
+
+fn Source::bytes(self : Source, at : Int64, n : Int64, most : Int64) -> Result[Bytes, String] {
+  if at < 0L || n < 0L || at > self.size || n > self.size - at {
+    return Err("the file ends before its content does")
+  }
+  if n > most {
+    return Err("a list of \{n} bytes, where \{most} are the most")
+  }
+  (self.read)(at, n.to_int())
+}
+
+/// The sizes multiplied, times 4 bytes. None when that is not between 4 bytes and `most`.
+fn bytes_of(shape : Array[Int64], most : Int64) -> Option[Int64] {
+  let mut n = 4L
+  for d in shape {
+    if d < 1L || n > most / d {
+      return None
+    }
+    n = n * d
+  }
+  if n > most { None } else { Some(n) }
+}
+
+/// The parts of a model's file, in whichever of the two formats it is.
+fn read_parts(s : Source) -> Result[Array[Part], String] {
+  let head = s.bytes(0L, 4L, 4L)?
+  if head.read_u32_le(0) == ZIP_LOCAL { read_checkpoint(s) } else { read_safetensors(s) }
+}
+
+// ---- .safetensors: a length, that much JSON, and the numbers ----
+
+let MOST_HEADER : Int64 = 4194304L
+
+fn read_safetensors(s : Source) -> Result[Array[Part], String] {
+  let head = s.bytes(0L, 9L, 9L)?
+  let n = head.read_i64_le(0)
+  if n < 2L || n > MOST_HEADER || head[8] != b'{' {
+    return Err("neither a .safetensors file nor a checkpoint of PyTorch")
+  }
+  let header = s.bytes(8L, n, MOST_HEADER)?
+  // Three deep: the parts, one of them, its sizes.
+  let r = json::reader_with_depth(header.to_string(), 3)
+  match json::finish(r, safetensors_list(r, 8L + n, s.size - 8L - n)) {
+    Ok(list) => list
+    Err(e) => Err("the list of parts: " + e.to_string())
+  }
+}
+
+/// The outer error is one of JSON, the inner one says what does not fit.
+fn safetensors_list(r : json::Reader, begin : Int64, size : Int64) -> Result[Result[Array[Part], String], json::DecodeError] {
+  let parts : Array[Part] = []
+  let mut wrong = ""
+  r.begin_object()?
+  while r.next_key()? {
+    let name = r.key()
+    if name == "__metadata__" {
+      r.skip_value()?
+      continue
+    }
+    let mut kind = ""
+    let mut shape : Option[Array[Int64]] = None
+    let mut from = -1L
+    let mut to = -1L
+    r.begin_object()?
+    while r.next_key()? {
+      let key = r.key()
+      if key == "dtype" && kind == "" {
+        kind = r.read_string()?
+      } else if key == "shape" && shape is None {
+        let sizes : Array[Int64] = []
+        r.begin_array()?
+        while r.next_element()? {
+          sizes.push(r.read_int_in(0L, 9223372036854775807L, "size")?)
+        }
+        shape = Some(sizes)
+      } else if key == "data_offsets" && from < 0L {
+        r.begin_array()?
+        if r.next_element()? {
+          from = r.read_int_in(0L, 9223372036854775807L, "offset")?
+        }
+        if r.next_element()? {
+          to = r.read_int_in(0L, 9223372036854775807L, "offset")?
+        }
+        r.end_array(2)?
+      } else {
+        return Err(r.duplicate_key())
+      }
+    }
+    match shape {
+      Some(shape) if kind == "F32" && to >= from && to <= size && bytes_of(shape, size) == Some(to - from) =>
+      parts.push(Part::{ name, shape, at: begin + from, size: to - from })
+      _ => if wrong == "" {
+        wrong = if kind != "F32" { "\{name} is \{kind}, only F32 is read" } else { "\{name} does not lie where it should" }
+      }
+    }
+  }
+  Ok(if wrong == "" { Ok(parts) } else { Err(wrong) })
+}
+
+// ---- A checkpoint of PyTorch: a ZIP file with a pickle, and an entry for each run of numbers ----
+
+let ZIP_LOCAL : UInt = 0x04034B50U
+let ZIP_LISTED : UInt = 0x02014B50U
+let ZIP_END : UInt = 0x06054B50U
+let MOST_LIST : Int64 = 4194304L
+let MOST_PICKLE : Int64 = 1048576L // five times that of Leap, and a byte in it can take up to 150 here
+
+struct Entry {
+  at : Int64 // of its content
+  size : Int64
+}
+
+/// What lies in the file, by the names behind the first `/`. Only what PyTorch writes: nothing compressed, one entry
+/// behind the other in the order of the list, and all in one folder.
+fn read_zip(s : Source) -> Result[Map[String, Entry], String] {
+  let end = s.bytes(s.size - 22L, 22L, 22L)?
+  let count = end.read_u16_le(10).to_int()
+  let size = end.read_u32_le(12).to_int64()
+  let at = end.read_u32_le(16).to_int64()
+  if end.read_u32_le(0) != ZIP_END || end.read_u32_le(4) != 0U || end.read_u16_le(8).to_int() != count || end.read_u16_le(20).to_int() != 0 {
+    return Err("the end of the ZIP file is missing, or something is behind it")
+  }
+  if at + size > s.size - 22L {
+    return Err("the list of the ZIP file lies outside of it")
+  }
+  let list = s.bytes(at, size, MOST_LIST)?
+  let entries : Map[String, Entry] = Map::new()
+  let mut root = ""
+  let mut p = 0
+  let mut free = 0L // no entry begins before
+  for _ in 0..<count {
+    if list.length() - p < 46 || list.read_u32_le(p) != ZIP_LISTED {
+      return Err("the list of the ZIP file is damaged")
+    }
+    let flags = list.read_u16_le(p + 8).to_int()
+    let packed = list.read_u32_le(p + 20)
+    let full = list.read_u32_le(p + 24)
+    let name_len = list.read_u16_le(p + 28).to_int()
+    let next = p + 46 + name_len + list.read_u16_le(p + 30).to_int() + list.read_u16_le(p + 32).to_int()
+    let start = list.read_u32_le(p + 42).to_int64()
+    // Bits 3 and 11: the sizes stand behind the content too, and names are UTF-8.
+    if (flags & 0xF7F7) != 0 || list.read_u16_le(p + 10).to_int() != 0 || packed != full || full == 0xFFFFFFFFU || list.read_u16_le(p + 34).to_int() != 0 {
+      return Err("an entry of the ZIP file is compressed, encrypted or too large")
+    }
+    if next > list.length() || start < free {
+      return Err("the list of the ZIP file is damaged")
+    }
+    let name = list.view(p + 46, p + 46 + name_len).to_string()
+    let slash = name.index_of("/")
+    if !is_plain_path(name) || slash < 1 || (root != "" && !name.starts_with(root)) {
+      return Err("a name in the ZIP file that PyTorch does not write")
+    }
+    root = name.slice(0, slash + 1)
+    let local = s.bytes(start, 30L + name_len.to_int64(), 66000L)?
+    if local.read_u32_le(0) != ZIP_LOCAL || local.read_u16_le(8).to_int() != 0 || local.view(30, local.length()).to_string() != name || local.read_u16_le(26).to_int() != name_len {
+      return Err("an entry of the ZIP file is not what the list says")
+    }
+    let content = start + 30L + (name_len + local.read_u16_le(28).to_int()).to_int64()
+    let key = name.slice(slash + 1, name.length())
+    free = content + full.to_int64()
+    if free > at || entries.get(key) is Some(_) {
+      return Err("two entries of the ZIP file share a place or a name")
+    }
+    entries.set(key, Entry::{ at: content, size: full.to_int64() })
+    p = next
+  }
+  if p != list.length() { Err("the list of the ZIP file is damaged") } else { Ok(entries) }
+}
+
+/// Names go nowhere, they are only compared. All the same no file that means well has one like these.
+fn is_plain_path(name : String) -> Bool {
+  if name.contains("\\") || name.contains("\0") {
+    return false
+  }
+  for part in name.split("/") {
+    if part == "" || part == "." || part == ".." {
+      return false
+    }
+  }
+  true
+}
+
+fn read_checkpoint(s : Source) -> Result[Array[Part], String] {
+  let entries = read_zip(s)?
+  match entries.get("byteorder") {
+    Some(e) => if s.bytes(e.at, e.size, 16L)?.to_string() != "little" {
+      return Err("the numbers have their highest byte first")
+    }
+    None => ()
+  }
+  let pickle = match entries.get("data.pkl") {
+    Some(e) => s.bytes(e.at, e.size, MOST_PICKLE)?
+    None => return Err("a ZIP file, but no checkpoint of PyTorch")
+  }
+  let parts : Array[Part] = []
+  for t in read_pickle(pickle)? {
+    let (name, tensor) = t
+    match entries.get("data/" + tensor.key) {
+      Some(e) if e.size == tensor.count * 4L => {
+        let size = match bytes_of(tensor.shape, e.size) {
+          Some(size) if tensor.offset <= tensor.count - size / 4L => size
+          _ => return Err(name + " is larger than its numbers")
+        }
+        parts.push(Part::{ name, shape: tensor.shape, at: e.at + tensor.offset * 4L, size })
+      }
+      _ => return Err("the numbers of \{name} are missing")
+    }
+  }
+  Ok(parts)
+}
+
+// ---- The pickle ----
+
+// A pickle is a program for a small machine, and what Python does with one can be anything. This machine knows the steps
+// that a list of tensors takes, no other, and all that comes out are names, sizes and places.
+
+struct Tensor {
+  key : String // of the entry with its numbers
+  count : Int64 // of all numbers there
+  offset : Int64 // of its first one
+  shape : Array[Int64]
+}
+
+/// The three things that a pickle may name.
+#derive(Eq)
+enum Known {
+  OrderedDict
+  RebuildTensor
+  FloatStorage
+}
+
+enum Value {
+  Flag
+  Number(Int64)
+  Text(String)
+  Name(Known)
+  /// With how many lie in one another here, itself included.
+  Tuple(Array[Value], Int)
+  Storage(String, Int64)
+  One(Tensor)
+  Dict(Dict)
+}
+
+/// A dictionary keeps the tensors that it has by a name. Of what else was put into it only that is known.
+struct Dict {
+  tensors : Array[(String, Tensor)]
+  mut others : Int
+}
+
+struct Machine {
+  code : Bytes
+  mut at : Int
+  stack : Array[Value]
+  marks : Array[Int]
+  memo : Array[Value]
+}
+
+let DEEPEST : Int = 4 // a tuple of tuples; a tensor takes three
+let MOST_SIZES : Int = 8 // of a tensor, which has up to four in these networks
+
+fn Machine::take(self : Machine, n : Int) -> Result[Int, String] {
+  if n < 0 || n > self.code.length() - self.at {
+    return Err("the pickle ends in the middle")
+  }
+  let at = self.at
+  self.at = at + n
+  Ok(at)
+}
+
+fn Machine::pop(self : Machine) -> Result[Value, String] {
+  let floor = if self.marks.is_empty() { 0 } else { self.marks[self.marks.length() - 1] }
+  match self.stack.pop() {
+    Some(v) if self.stack.length() >= floor => Ok(v)
+    _ => Err("the pickle takes what is not there")
+  }
+}
+
+/// All above the last mark, which goes too.
+fn Machine::pop_marked(self : Machine) -> Result[Array[Value], String] {
+  match self.marks.pop() {
+    Some(from) => {
+      let items : Array[Value] = []
+      for i in from..<self.stack.length() {
+        items.push(self.stack[i])
+      }
+      self.stack.truncate(from)
+      Ok(items)
+    }
+    None => Err("the pickle takes what is not there")
+  }
+}
+
+fn Machine::push_tuple(self : Machine, items : Array[Value]) -> Result[Unit, String] {
+  let mut deep = 1
+  for v in items {
+    match v {
+      Tuple(_, d) if d >= deep => deep = d + 1
+      _ => ()
+    }
+  }
+  if deep > DEEPEST {
+    return Err("the pickle has tuples in tuples in tuples")
+  }
+  self.stack.push(Value::Tuple(items, deep))
+  Ok(())
+}
+
+fn Machine::line(self : Machine) -> Result[String, String] {
+  let from = self.at
+  while self.code[self.take(1)?] != b'\n' {
+    if self.at - from > 64 {
+      return Err("the pickle names something else than tensors")
+    }
+  }
+  Ok(self.code.view(from, self.at - 1).to_string())
+}
+
+/// The dictionary that the last values are put into.
+fn Machine::put(self : Machine, items : Array[Value]) -> Result[Unit, String] {
+  let to = match self.pop()? {
+    Dict(d) => d
+    _ => return Err("the pickle puts something into what is no dictionary")
+  }
+  if items.length() % 2 != 0 {
+    return Err("the pickle has a name without a value")
+  }
+  let mut i = 0
+  while i < items.length() {
+    match (items[i], items[i + 1]) {
+      (Text(name), One(t)) => to.tensors.push((name, t))
+      _ => to.others = to.others + 1
+    }
+    i = i + 2
+  }
+  self.stack.push(Value::Dict(to))
+  Ok(())
+}
+
+/// The sizes of a tensor. One tuple can be used by every tensor of a pickle, for a few bytes each time, and here each has a
+/// list of its own: so without a limit for it a small file would fill the memory.
+fn numbers(v : Value) -> Option[Array[Int64]] {
+  match v {
+    Tuple(items, _) if items.length() <= MOST_SIZES => {
+      let all : Array[Int64] = []
+      for x in items {
+        match x {
+          Number(n) if n >= 0L => all.push(n)
+          _ => return None
+        }
+      }
+      Some(all)
+    }
+    _ => None
+  }
+}
+
+/// What `torch._utils._rebuild_tensor_v2` makes, if its numbers lie one behind the other.
+fn rebuild(args : Array[Value]) -> Result[Tensor, String] {
+  if args.length() == 6 {
+    match (args[0], args[1], numbers(args[2]), numbers(args[3]), args[4], args[5]) {
+      (Storage(key, count), Number(offset), Some(shape), Some(strides), Flag, Dict(hooks)) if offset >= 0L && hooks.others == 0 && hooks.tensors.is_empty() => {
+        let mut step = 1L
+        let mut is_whole = shape.length() == strides.length() && bytes_of(shape, 1099511627776L) is Some(_)
+        let mut i = shape.length()
+        while is_whole && i > 0 {
+          i = i - 1
+          is_whole = strides[i] == step
+          step = step * shape[i]
+        }
+        if is_whole {
+          return Ok(Tensor::{ key, count, offset, shape })
+        }
+      }
+      _ => ()
+    }
+  }
+  Err("the pickle has a tensor of another kind")
+}
+
+fn Machine::call(self : Machine) -> Result[Unit, String] {
+  let args = self.pop()?
+  let f = self.pop()?
+  match (f, args) {
+    (Name(OrderedDict), Tuple(args, _)) if args.is_empty() => self.stack.push(Value::Dict(Dict::{ tensors: [], others: 0 }))
+    (Name(RebuildTensor), Tuple(args, _)) => self.stack.push(Value::One(rebuild(args)?))
+    _ => return Err("the pickle calls something else than it may")
+  }
+  Ok(())
+}
+
+/// The name of a run of numbers: `("storage", torch.FloatStorage, key, device, count)`.
+fn storage(v : Value) -> Result[Value, String] {
+  match v {
+    Tuple(t, _) if t.length() == 5 => match (t[0], t[1], t[2], t[3], t[4]) {
+      (Text("storage"), Name(FloatStorage), Text(key), Text(_), Number(count)) if is_number(key) && count >= 0L =>
+      return Ok(Value::Storage(key, count))
+      _ => ()
+    }
+    _ => ()
+  }
+  Err("the pickle has numbers of another kind")
+}
+
+/// The name of an entry is a number, so that it leads nowhere else.
+fn is_number(key : String) -> Bool {
+  for i in 0..<key.length() {
+    if key.code_unit_at(i) < 48 || key.code_unit_at(i) > 57 {
+      return false
+    }
+  }
+  key.length() > 0 && key.length() < 10
+}
+
+/// The tensors by their names, as `torch.save(model.state_dict())` writes them.
+fn read_pickle(code : Bytes) -> Result[Array[(String, Tensor)], String] {
+  let m = Machine::{ code, at: 0, stack: [], marks: [], memo: [] }
+  if code.length() < 2 || code[0] != b'\x80' || code[1] != b'\x02' {
+    return Err("the pickle is of another version")
+  }
+  m.at = 2
+  while true {
+    match code[m.take(1)?].to_int() {
+      0x28 => m.marks.push(m.stack.length()) // (
+      0x29 => m.push_tuple([])? // )
+      0x74 => m.push_tuple(m.pop_marked()?)? // t
+      0x85 => m.push_tuple([m.pop()?])?
+      0x86 => {
+        let b = m.pop()?
+        m.push_tuple([m.pop()?, b])?
+      }
+      0x87 => {
+        let c = m.pop()?
+        let b = m.pop()?
+        m.push_tuple([m.pop()?, b, c])?
+      }
+      0x7D => m.stack.push(Value::Dict(Dict::{ tensors: [], others: 0 })) // }
+      0x73 => { // s
+        let v = m.pop()?
+        let k = m.pop()?
+        m.put([k, v])?
+      }
+      0x75 => { // u
+        let items = m.pop_marked()?
+        m.put(items)?
+      }
+      0x4B => m.stack.push(Value::Number(code[m.take(1)?].to_int().to_int64())) // K
+      0x4D => m.stack.push(Value::Number(code.read_u16_le(m.take(2)?).to_int64())) // M
+      0x4A => m.stack.push(Value::Number(code.read_i32_le(m.take(4)?).to_int64())) // J
+      0x88 | 0x89 => m.stack.push(Value::Flag)
+      0x58 => { // X
+        let n = code.read_u32_le(m.take(4)?)
+        let from = m.take(if n > 0x7FFFFFFFU { -1 } else { n.to_int() })?
+        m.stack.push(Value::Text(code.view(from, m.at).to_string()))
+      }
+      0x63 => { // c
+        let place = m.line()?
+        m.stack.push(
+          Value::Name(
+            match place + " " + m.line()? {
+              "collections OrderedDict" => Known::OrderedDict
+              "torch._utils _rebuild_tensor_v2" => Known::RebuildTensor
+              "torch FloatStorage" => Known::FloatStorage
+              _ => return Err("the pickle names something else than tensors")
+            },
+          ),
+        )
+      }
+      0x51 => m.stack.push(storage(m.pop()?)?) // Q
+      0x52 => m.call()? // R
+      0x62 => match m.pop()? { // b: what Python keeps beside the tensors; it goes nowhere
+        Dict(_) => m.put([])?
+        _ => return Err("the pickle builds something else than it may")
+      }
+      0x71 => m.keep(code[m.take(1)?].to_int().to_int64())? // q
+      0x72 => m.keep(code.read_u32_le(m.take(4)?).to_int64())? // r
+      0x68 => m.recall(code[m.take(1)?].to_int().to_int64())? // h
+      0x6A => m.recall(code.read_u32_le(m.take(4)?).to_int64())? // j
+      0x2E => break // .
+      op => return Err("the pickle takes a step that no list of tensors needs (\{op})")
+    }
+  }
+  match m.stack.pop() {
+    Some(Dict(d)) if m.stack.is_empty() && m.marks.is_empty() && m.at == code.length() && d.others == 0 => Ok(d.tensors)
+    _ => Err("the pickle is something else than a list of tensors")
+  }
+}
+
+/// Python numbers what it may need again in turn.
+fn Machine::keep(self : Machine, i : Int64) -> Result[Unit, String] {
+  let v = self.pop()?
+  if i != self.memo.length().to_int64() {
+    return Err("the pickle counts wrong")
+  }
+  self.memo.push(v)
+  self.stack.push(v)
+  Ok(())
+}
+
+fn Machine::recall(self : Machine, i : Int64) -> Result[Unit, String] {
+  if i >= self.memo.length().to_int64() {
+    return Err("the pickle takes what is not there")
+  }
+  self.stack.push(self.memo[i.to_int()])
+  Ok(())
+}

@@ -56,7 +56,7 @@ esac
 
 # Zero-apt, pure-libc candidates with zero pkg_env dpkg_vers/pkg-config dependencies.
 # (opus, keyring and sysproxy stay in WAVE2 alongside sqlite, zstd, audio_*, gpu and ffmpeg.)
-EARLY_CANDIDATES="aio udp tcp netwatch fs_ops win_ops whisper"
+EARLY_CANDIDATES="aio udp tcp netwatch fs_ops win_ops whisper audio_stems"
 WAVE1=""
 for cand in $EARLY_CANDIDATES; do
   case " $ALL_PKGS " in

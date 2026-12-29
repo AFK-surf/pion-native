@@ -43,7 +43,10 @@ MACOS_EXCLUDED_PREFIXES = (
     "packages/ffmpeg_devices/",
     "examples/player/",
 )
+# The macOS job runs their C tests, and nothing else of them.
+MACOS_NATIVE_ALONE = ("packages/whisper/", "packages/audio_stems/")
 MACOS_EXCLUDED_FILES = frozenset({
+    "index/audio_stems.toml",
     "index/ffmpeg.toml",
     "index/ffmpeg_player.toml",
     "index/ffmpeg_stream.toml",
@@ -103,8 +106,9 @@ def _in_ffmpeg_text_pkg(path):
 def _macos_excluded(path):
     if path.startswith(MACOS_EXCLUDED_PREFIXES) or path.startswith("scripts/web-check/"):
         return True
-    if path.startswith("packages/whisper/") and not path.startswith("packages/whisper/native/"):
-        return True
+    for package in MACOS_NATIVE_ALONE:
+        if path.startswith(package) and not path.startswith(package + "native/"):
+            return True
     return path in MACOS_EXCLUDED_FILES or path.endswith(".md")
 
 
@@ -119,7 +123,7 @@ def in_scope(scope, path):
             return True
         if _macos_excluded(path):
             return False
-        if path.startswith("packages/whisper/native/"):
+        if path.startswith(MACOS_NATIVE_ALONE):
             return False
         return path not in ("scripts/c-suite.sh", "scripts/ci-tests.sh")
     if scope == "ffmpeg-macos":

@@ -148,10 +148,15 @@ class ScopeHash(unittest.TestCase):
             self.assertFalse(m.in_scope("ci-macos", mac_win_excluded), mac_win_excluded)
             self.assertFalse(m.in_scope("ci-windows", mac_win_excluded), mac_win_excluded)
 
-        # ci-macos keeps whisper/native and unknown paths. Linux alone reads the documents.
+        # ci-macos keeps whisper/native, audio_stems/native and unknown paths. Linux alone reads the documents.
         self.assertTrue(m.in_scope("ci-macos", "future_pkg/src/main.pion"))
         self.assertTrue(m.in_scope("ci-macos", "packages/whisper/native/pion_whisper_test.c"))
         self.assertFalse(m.in_scope("ci-macos", "packages/whisper/src/whisper.pion"))
+        self.assertTrue(m.in_scope("ci-macos", "packages/audio_stems/native/pion_audio_stems_test.c"))
+        for path in ("src/audio_stems.pion", "engine/leap.cpp", "examples/stems/src/main.pion"):
+            self.assertTrue(m.in_scope("ci-linux", "packages/audio_stems/" + path), path)
+            self.assertFalse(m.in_scope("ci-macos", "packages/audio_stems/" + path), path)
+            self.assertFalse(m.in_scope("ci-windows", "packages/audio_stems/" + path), path)
         for path in ("packages/aio/README.md", "packages/audio_out/README.zh.md", "packages/aio/changes/a.md"):
             self.assertTrue(m.in_scope("ci-linux", path), path)
             self.assertFalse(m.in_scope("ci-macos", path), path)
@@ -164,6 +169,7 @@ class ScopeHash(unittest.TestCase):
         self.assertFalse(m.in_scope("ci-macos", "examples/player/src/main.pion"))
         self.assertFalse(m.in_scope("ci-macos", "index/ffmpeg.toml"))
         self.assertFalse(m.in_scope("ci-macos", "index/whisper.toml"))
+        self.assertFalse(m.in_scope("ci-macos", "index/audio_stems.toml"))
         self.assertFalse(m.in_scope("ci-macos", "scripts/ci-apt.sh"))
         self.assertTrue(m.in_scope("ci-linux", "scripts/ci-c-suite-linux.sh"))
         self.assertFalse(m.in_scope("ci-macos", "scripts/ci-c-suite-linux.sh"))
@@ -199,9 +205,10 @@ class ScopeHash(unittest.TestCase):
         self.assertTrue(m.in_scope("ci-macos", "scripts/c-passes.sh"))
         self.assertTrue(m.in_scope("ci-macos", "scripts/main_reuse.py"))
 
-        # ci-windows excludes whisper/native, c-suite.sh, ci-tests.sh, and all markdown.
+        # ci-windows excludes whisper/native, audio_stems/native, c-suite.sh, ci-tests.sh, and all markdown.
         self.assertTrue(m.in_scope("ci-windows", "future_pkg/src/main.pion"))
         self.assertFalse(m.in_scope("ci-windows", "packages/whisper/native/pion_whisper.c"))
+        self.assertFalse(m.in_scope("ci-windows", "packages/audio_stems/native/pion_audio_stems.c"))
         self.assertFalse(m.in_scope("ci-windows", "scripts/c-suite.sh"))
         self.assertFalse(m.in_scope("ci-windows", "scripts/ci-tests.sh"))
         self.assertFalse(m.in_scope("ci-windows", "packages/aio/README.md"))

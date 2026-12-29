@@ -71,6 +71,11 @@ CAS_MACOS_RE = re.compile(
     r"pion-native-cas-macos-darwin-arm64-[0-9a-f]{16}-[0-9a-f]{16}-"
     r"([0-9a-f]{16})-\d{4}-\d{2}-\d{2}-h\d{2}"
 )
+FFMPEG_MACOS_C_PASS_PREFIX = "ffmpeg-macos-c-passed-v1-macOS-"
+CAS_FFMPEG_MACOS_FMT = (
+    r"pion-native-cas-ffmpeg-macos-darwin-arm64-[0-9a-f]{{16}}-[0-9a-f]{{16}}-"
+    r"([0-9a-f]{{16}})-{bucket}"
+)
 CACHE_KEY_RE = re.compile(r"[A-Za-z0-9._-]+")
 VERSION_RE = re.compile(r"[0-9A-Za-z._-]+")
 
@@ -124,7 +129,13 @@ def in_scope(scope, path):
             return False
         return True
     if scope == "ffmpeg-macos":
-        if path in ("pion.lock", ".github/workflows/ffmpeg-macos.yml", "scripts/main_reuse.py"):
+        if path in (
+            "pion.lock",
+            ".github/workflows/ffmpeg-macos.yml",
+            "scripts/main_reuse.py",
+            "scripts/ffmpeg-macos-c-test.sh",
+            "scripts/c-passes.sh",
+        ):
             return True
         if path.endswith(".md"):
             return False
@@ -629,6 +640,130 @@ def decide(env, tree, fetch, now, resolve_base=_resolve_pr_base,
     return skip
 
 
+def _ffmpeg_macos_caches_warm(fetch, now, rev, passed, cas, git):
+    """Return True if main holds the matching C-pass cache and warm 24h CAS/git/toolchain caches."""
+    if not HEX40.fullmatch(rev):
+        print("ffmpeg-macos invalid PION_REV")
+        return False
+    if not re.fullmatch(FFMPEG_MACOS_C_PASS_PREFIX + "[0-9a-f]{16}", passed):
+        print("ffmpeg-macos invalid C pass key")
+        return False
+    bucket = now.strftime("%Y-%m-%d")
+    match = re.fullmatch(CAS_FFMPEG_MACOS_FMT.format(bucket=bucket), cas)
+    if not match or git != f"pion-native-git-darwin-arm64-{match[1]}":
+        print("ffmpeg-macos invalid or wrong-bucket CAS/git key")
+        return False
+
+    c_page = json.loads(fetch(
+        f"actions/caches?ref={MAIN}&key={FFMPEG_MACOS_C_PASS_PREFIX}"
+        "&sort=created_at&direction=desc&per_page=10"
+    ))
+    if type(c_page["total_count"]) is not int or min(10, c_page["total_count"]) != len(c_page["actions_caches"]):
+        print("ffmpeg-macos incomplete C pass cache page")
+        return False
+    c_entries = [c for c in c_page["actions_caches"] if c["key"].startswith(FFMPEG_MACOS_C_PASS_PREFIX)]
+    if not c_entries:
+        print("ffmpeg-macos newest C pass cache missing")
+        return False
+    newest = max(c_entries, key=lambda c: _parse_ts(c["created_at"]))
+    c_created = _parse_ts(newest["created_at"])
+    c_accessed = _parse_ts(newest["last_accessed_at"])
+    if (
+        newest["key"] != passed
+        or newest["ref"] != MAIN
+        or type(newest["size_in_bytes"]) is not int
+        or newest["size_in_bytes"] <= 0
+        or not (now - CACHE_SEEN < c_created <= now)
+        or not _fresh(c_accessed, now, CACHE_FRESH)
+    ):
+        print("ffmpeg-macos newest C pass cache missing, stale or different")
+        return False
+
+    cas_page = json.loads(fetch(
+        f"actions/caches?ref={MAIN}&key={cas}&sort=last_accessed_at&direction=desc&per_page=10"
+    ))
+    if type(cas_page["total_count"]) is not int or min(10, cas_page["total_count"]) != len(cas_page["actions_caches"]):
+        print("ffmpeg-macos incomplete CAS cache page")
+        return False
+    cas_warm = False
+    for c in cas_page["actions_caches"]:
+        if c["key"] != cas or c["ref"] != MAIN:
+            continue
+        if type(c["size_in_bytes"]) is not int or c["size_in_bytes"] <= 0:
+            continue
+        created = _parse_ts(c["created_at"])
+        accessed = _parse_ts(c["last_accessed_at"])
+        if timedelta() <= now - created < timedelta(hours=24) and _fresh(accessed, now, CACHE_SEEN):
+            cas_warm = True
+            break
+    if not cas_warm:
+        print("ffmpeg-macos current 24h CAS bucket missing or stale")
+        return False
+
+    prebuilt = f"pionc-prebuilt-macOS-ARM64-{rev}-v1"
+    if not _has_fresh_main_cache(fetch, now, git, window=CACHE_FRESH):
+        print("ffmpeg-macos git cache missing or stale")
+        return False
+    if not _has_fresh_main_cache(fetch, now, prebuilt, window=CACHE_FRESH):
+        print("ffmpeg-macos prebuilt toolchain cache missing or stale")
+        return False
+    return True
+
+
+def decide_ffmpeg_macos_reuse(env, fetch, now, scope_fn=scope_tree_hash):
+    """Return True if a main push can reuse ffmpeg-macos without missing any cache refresh."""
+    if env["GITHUB_EVENT_NAME"] != "push" or env["GITHUB_REF"] != MAIN:
+        print("not a main push")
+        return False
+    if env.get("GITHUB_RUN_ATTEMPT", "1") != "1":
+        print("not a first attempt")
+        return False
+    if not HEX40.fullmatch(env["GITHUB_SHA"]):
+        print("invalid revision")
+        return False
+    rev = env.get("PION_REV", "")
+    if not HEX40.fullmatch(rev):
+        print("invalid PION_REV")
+        return False
+    pr, run = _find_merged_pr_run(env, "ffmpeg-macos.yml", fetch)
+    if pr is None:
+        return False
+    head = pr["head"]["sha"]
+    base = f"actions/runs/{run['id']}"
+    jobs = listing(fetch(base + "/attempts/1/jobs"), "jobs")
+    matches = [j for j in jobs if j["name"] == "FFmpeg on macOS ARM64"]
+    if len(matches) != 1 or not first_success(matches[0], head):
+        print("ffmpeg-macos no unique successful first-attempt job")
+        return False
+    artifacts = listing(fetch(base + "/artifacts"), "artifacts")
+    proof = _read_artifact_proof(artifacts, f"reuse-ffmpeg-macos-pr{pr['number']}", fetch)
+    if proof is None:
+        print("ffmpeg-macos missing or invalid PR artifact")
+        return False
+    lines = proof.splitlines()
+    if len(lines) != 5:
+        print("ffmpeg-macos invalid reuse.txt line count")
+        return False
+    tested_tree, passed, cas, git, tested_scope = lines
+    if not HEX40.fullmatch(tested_tree) or not HEX64.fullmatch(tested_scope):
+        print("ffmpeg-macos invalid scoped reuse proof")
+        return False
+    if tested_scope != scope_fn("ffmpeg-macos", "HEAD"):
+        print("ffmpeg-macos tested scope differs from main")
+        return False
+    if not _ffmpeg_macos_caches_warm(fetch, now, rev, passed, cas, git):
+        return False
+    final_run = json.loads(fetch(base))
+    if not (final_run["event"] == "pull_request"
+            and final_run["path"] == ".github/workflows/ffmpeg-macos.yml"
+            and first_success(final_run, head)
+            and final_run["head_repository"]["full_name"] == env["GITHUB_REPOSITORY"]
+            and final_run["head_commit"]["id"] == head):
+        print("ffmpeg-macos PR workflow run changed during verification")
+        return False
+    return True
+
+
 def decide_workflow_reuse(env, workflow_file, job_name, artifact_fmt, scope, fetch,
                           scope_fn=scope_tree_hash):
     """Return True if a main push can reuse the merged PR's verified run."""
@@ -846,10 +981,7 @@ def workflow_output(name, env, fetch=api, now=None):
         now = datetime.now(timezone.utc)
     if name == "ffmpeg-macos":
         try:
-            skip = decide_workflow_reuse(
-                env, "ffmpeg-macos.yml", "FFmpeg on macOS ARM64",
-                "reuse-ffmpeg-macos-pr{number}", "ffmpeg-macos", fetch,
-            )
+            skip = decide_ffmpeg_macos_reuse(env, fetch, now)
         except Exception as error:
             print(f"Run macos: incomplete reuse evidence ({type(error).__name__})")
             skip = False

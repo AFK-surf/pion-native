@@ -587,6 +587,69 @@ class CPassesTest(unittest.TestCase):
         self.assertLess(elapsed, 4.0)
         self.assertIn("C passes: none taken (time budget exhausted)", proc.stdout)
 
+    def test_custom_artifact_prefix_fetches_same_repo_only_and_rejects_bad_prefix(self):
+        prefix = "ffmpeg-macos-c-passed"
+        k_own = pass_key("ffmpeg_macos_c", "a")
+        k_recent = pass_key("ffmpeg_macos_c", "b")
+        k_fork = pass_key("ffmpeg_macos_c", "c")
+        tar_own = self.write_tar("ff_own", {k_own: f"{k_own} {NOW} run 2015\n"})
+        tar_recent = self.write_tar("ff_recent", {k_recent: f"{k_recent} {NOW} run 2010\n"})
+        tar_fork = self.write_tar("ff_fork", {k_fork: f"{k_fork} {NOW} run 2099\n"})
+        state = {
+            "recent_pulls": [
+                self.pr_entry(610, iso(NOW - 30)),
+                self.pr_entry(611, iso(NOW - 20), head_repo="fork/x"),
+                self.pr_entry(612, iso(NOW - 10)),
+            ],
+            "artifacts": {
+                f"{prefix}-pr615-macOS": [self.artifact(1, 2015, iso(NOW - 5))],
+                f"{prefix}-pr610-macOS": [self.artifact(2, 2010, iso(NOW - 15))],
+                f"{prefix}-pr612-macOS": [
+                    self.artifact(3, 2099, iso(NOW - 8), head_repo_id=999, repo_id=100)
+                ],
+                f"c-suite-passed-pr615-macOS": [self.artifact(4, 3015, iso(NOW - 1))],
+            },
+            "tars": {
+                f"2015:{prefix}-pr615-macOS": tar_own,
+                f"2010:{prefix}-pr610-macOS": tar_recent,
+                f"2099:{prefix}-pr612-macOS": tar_fork,
+            },
+        }
+        proc, calls = self.run_script(
+            state,
+            extra_env={
+                "RUNNER_OS": "macOS",
+                "C_PASSES_ARTIFACT_PREFIX": prefix,
+            },
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            set(self.passed_files().keys()),
+            {k_own, k_recent},
+        )
+        queried_names = []
+        for c in calls:
+            for i, arg in enumerate(c["args"]):
+                if arg == "-f" and i + 1 < len(c["args"]) and c["args"][i + 1].startswith("name="):
+                    queried_names.append(c["args"][i + 1].split("=", 1)[1])
+        self.assertEqual(
+            queried_names,
+            [
+                f"{prefix}-pr615-macOS",
+                f"{prefix}-pr612-macOS",
+                f"{prefix}-pr610-macOS",
+            ],
+        )
+
+        for bad in ("../evil", "-bad", "bad/prefix", "bad prefix"):
+            with self.subTest(bad=bad):
+                proc, calls = self.run_script(
+                    {"artifacts": {}},
+                    extra_env={"C_PASSES_ARTIFACT_PREFIX": bad},
+                )
+                self.assertEqual(proc.returncode, 2)
+                self.assertEqual(calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

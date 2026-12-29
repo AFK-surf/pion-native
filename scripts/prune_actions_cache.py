@@ -67,6 +67,10 @@ WARM_FAMILY_SPECS = (
         lambda m: ((m.group(1),), True, f"{m.group(1)}-"),
     ),
     (
+        re.compile(rf"(ffmpeg-macos-c-passed-v1-{OS_NAME})-{HASH}"),
+        lambda m: ((m.group(1),), True, f"{m.group(1)}-"),
+    ),
+    (
         re.compile(rf"(apt-v1-[a-z0-9]+)-[^-]+-({HASH})"),
         lambda m: (
             (m.group(1), "ffmpeg" if m.group(2) == APT_FFMPEG_HASH else "ci"),

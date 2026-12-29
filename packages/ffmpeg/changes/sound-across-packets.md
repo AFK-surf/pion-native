@@ -1,0 +1,2 @@
+| In MPEG-TS and AVI files whose MP2 frames lie across the packets, a jump could fail with `InvalidData`; in such an AVI, with MP2 or AC-3, the sound behind a jump could also begin late or with a damaged first frame | `Reader` and `FrameReader` pass over the pieces of frames, and in an AVI they start far enough before the requested time | No change needed |
+| MPEG-TS 或 AVI 里的 MP2 帧跨包存放时，跳转可能报 `InvalidData`；这类 AVI（MP2 或 AC-3）跳转后还可能晚出声，或第一帧声音受损 | `Reader` 和 `FrameReader` 会跳过不完整的帧，在 AVI 里还会提前足够多开始解码 | 不用改 |

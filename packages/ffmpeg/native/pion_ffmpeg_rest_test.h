@@ -675,11 +675,25 @@ static void test_rest_of_frame_feed(void) {
     EQ(remove(vob640), 0);
 }
 
-enum { SPLIT_SOUND = -1, SMALLER_FRAME = -2, OTHER_RATE = -3, MONO_FRAME = -4 };
+enum { SPLIT_SOUND = -1, SMALLER_FRAME = -2, OTHER_RATE = -3, MONO_FRAME = -4, LATE_SOUND = -5 };
 enum { BREAK_TAIL = INT_MAX, BREAK_MP3 = INT_MAX - 1, BREAK_PRE_START = INT_MAX - 2, BREAK_BAD_BR = INT_MAX - 3 };
 
+// Says in an AVI when each of its three tracks starts, in ticks of its own. FFmpeg writes 0.
+static void avi_starts(const char *path, const int *late) {
+    int64_t size = 0;
+    uint8_t *film = slurp(path, &size), *p = film;
+    for (int t = 0; t < 3; t++, p += 48) {
+        for (; memcmp(p, "strh", 4) != 0; p++) {
+        }
+        AV_WL32(p + 36, late[t]);
+    }
+    rewrite(path, film, (size_t)size);
+    free(film);
+}
+
 // Cut the sound into pieces, each beginning inside a frame, as in old AVI and some broadcasts. Or leave the frames whole, with
-// damage to one frame or to the rest of the film. The pieces are of MP2 at a constant bit rate.
+// damage to one frame or to the rest of the film. The pieces are of MP2 at a constant bit rate. LATE_SOUND: an AVI with the first
+// sound in pieces, pictures that begin 120 ms later and a second sound that begins 3 s later, in whole frames.
 static void rest_pieces(const char *from, const char *path, int damage) {
     AVFormatContext *in = NULL, *out = NULL;
     AVPacket *p = av_packet_alloc();
@@ -700,6 +714,11 @@ static void rest_pieces(const char *from, const char *path, int damage) {
             }
         }
     }
+    if (damage == LATE_SOUND) {
+        AVStream *st = avformat_new_stream(out, NULL);
+        CHECK(avi && st != NULL && avcodec_parameters_copy(st->codecpar, out->streams[1]->codecpar) >= 0);
+        st->time_base = out->streams[1]->time_base;
+    }
     CHECK(avio_open(&out->pb, path, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
     int n = 0, index = -1;
     enum { TAIL = 500 };
@@ -707,10 +726,19 @@ static void rest_pieces(const char *from, const char *path, int damage) {
     while (av_read_frame(in, p) >= 0) {
         AVStream *st = out->streams[p->stream_index];
         if (st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+            if (damage == LATE_SOUND && n * 1152 >= 3 * RATE) {
+                AVPacket *whole = av_packet_clone(p);
+                CHECK(whole != NULL);
+                whole->stream_index = 2;
+                whole->pts = whole->dts = av_rescale_q(n * 1152, (AVRational){1, RATE}, out->streams[2]->time_base);
+                whole->pos = -1;
+                CHECK(av_interleaved_write_frame(out, whole) >= 0);
+                av_packet_free(&whole);
+            }
             CHECK(av_packet_make_writable(p) >= 0 && (damage >= 0 || p->size > TAIL));
             if (damage < 0) {
                 uint8_t next[TAIL];
-                if (damage != SPLIT_SOUND) {
+                if (damage != SPLIT_SOUND && damage != LATE_SOUND) {
                     // MP2 silence. The ancillary data behind the bit allocation table can look like
                     // a frame of a lower bit rate, one of another sample rate, or one in mono.
                     memset(p->data + 4, 0, (size_t)p->size - 4);
@@ -799,6 +827,9 @@ static void rest_pieces(const char *from, const char *path, int damage) {
     avformat_free_context(out);
     avformat_close_input(&in);
     av_packet_free(&p);
+    if (damage == LATE_SOUND) {
+        avi_starts(path, (int[]){3, 0, 3 * 48000}); // a tick of the sound is a byte
+    }
 }
 
 static void try_pieces(const char *src, const char *path, int damage) {

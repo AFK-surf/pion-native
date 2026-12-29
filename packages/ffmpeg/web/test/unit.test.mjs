@@ -1462,6 +1462,32 @@ test('a video without sound plays no further than there are pictures', async () 
   playback.stop();
 });
 
+test('what is missing is played even where the page was busy until after the end', async (t) => {
+  let ms = 5000;
+  t.mock.method(performance, 'now', () => ms);
+  for (const isHeard of [false, true]) {
+    const { context, makes, shown, playback, soon } = playing({ hasSound: () => isHeard });
+    const give = (atUs, fromS, untilS) => makes[0].onProgress({
+      picture: { close() {} }, atUs, picturesUntilUs: untilS * S, ...(isHeard ? { sound: [new Float32Array(Math.round((untilS - fromS) * 48000))], soundUntilUs: untilS * S } : { soundUntilUs: Infinity }),
+    });
+    give(0, 0, 0.4);
+    await soon();
+    assert.equal(playback.state, 'playing');
+    context.currentTime = 1.3;
+    playback.tick();
+    ms += 2001;
+    playback.tick();
+    assert.deepEqual([playback.state, Math.round(playback.positionUs / 1000)], ['waiting', 400]);
+    give(0.9 * S, 0.4, 1);
+    makes[0].resolve();
+    await soon();
+    assert.equal(playback.state, 'playing');
+    context.currentTime += 1;
+    playback.tick();
+    assert.deepEqual([playback.state, shown], ['ended', [0, 0.9 * S]]);
+  }
+});
+
 test('a picture is left out once the next one is late too, and never all of them', () => {
   const closed = [];
   const picture = (us) => ({ timestamp: us, close: () => closed.push(us) });

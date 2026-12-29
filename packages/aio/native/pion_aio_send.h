@@ -476,7 +476,7 @@ static AWAY int32_t send_behind(slot *s, task *t, const uint8_t *p, int32_t len,
   sending me = {.p = p, .len = len, .fd = -1};
   int thread = 1;
 #ifdef FIBERS
-  if (t_sched) {
+  if (deadline ? waits_among() : t_sched != NULL) {
     me.f = t_sched->cur;
     if (!deadline) fiber_turn_amid(); /* it may go round without waiting */
     thread = 0;

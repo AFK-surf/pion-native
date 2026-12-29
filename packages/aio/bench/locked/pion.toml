@@ -1,0 +1,9 @@
+[package]
+name = "locked_calls"
+version = "0.1.0"
+
+[dependencies]
+aio = { path = "../.." }
+
+[native]
+allow_deps = ["aio"]

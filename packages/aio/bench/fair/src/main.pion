@@ -4,6 +4,7 @@
 ///| - `recv`, `try_recv`, `take`: each takes the next one of many that lie in a queue. `bound` is `recv` inside `aio::on_one_thread`.
 ///| - `send`, `try_send`, `put`: each puts one into a queue without a limit, and one more task takes them out.
 ///| - `none`: each only computes.
+///| - `locked`: each has a `Mutex` of its own, and while it has it, it reads 100 bytes of a file that is in memory and computes.
 ///|
 ///| None of these ever waits. One task beside them sleeps for 1 ms again and again: how much later than that does it go on?
 ///|
@@ -54,8 +55,11 @@ struct Had {
   to : Int64
 }
 
-/// Computes and calls until the time is over.
-fn never_waits(io : aio::Io, way : String, queue : Channel[Int], turns : Int, until : Int64) -> Had {
+/// Computes and calls until the time is over. With a `file` it reads from that, and does both while it has a lock.
+fn never_waits(io : aio::Io, way : String, queue : Channel[Int], file : Option[aio::File], turns : Int, until : Int64) -> Had {
+  let compute = fn(i : Int) { work(i.to_int64().to_uint64(), turns) }
+  let mine = Mutex::new(0)
+  let into = Bytes::new(100)
   let call : () -> Bool = match way {
     "try_recv" => fn() { queue.try_recv() is Ok(Some(_)) }
     "take" => fn() { io.take(queue) is Ok(Some(_)) }
@@ -69,10 +73,15 @@ fn never_waits(io : aio::Io, way : String, queue : Channel[Int], turns : Int, un
   let mut pieces = 0
   let mut sum = 0UL
   while clock_monotonic_us() < until {
-    if !call() {
-      panic("nothing is left in the queue, and the time is not over")
+    let i = pieces
+    let did = match file {
+      Some(f) => mine.with_lock(fn(_) { if io.read_at(f, 0L, into) is Ok(_) { Some(compute(i)) } else { None } })
+      None => if call() { Some(compute(i)) } else { None }
     }
-    sum = sum ^ work(pieces.to_int64().to_uint64(), turns)
+    match did {
+      Some(x) => sum = sum ^ x
+      None => panic("the file cannot be read, or nothing is left in the queue and the time is not over")
+    }
     pieces = pieces + 1
   }
   Had::{ pieces: if sum == 1UL { 0 } else { pieces }, waits: ImmArray::new(), from: from, to: clock_monotonic_us() }
@@ -157,13 +166,22 @@ fn waits_for(io : aio::Io, way : String, what : What, turns : Int, between : Int
 fn beside(io : aio::Io, way : String, us : Int, turns : Int, tasks : Int, ms : Int, cpus : Int) -> Result[Array[Had], aio::IoError] {
   let queue : Channel[Int] = Channel::new(0)
   let brings = way == "send" || way == "try_send" || way == "put"
-  if !brings && way != "none" {
+  if !brings && way != "none" && way != "locked" {
     // More than all processors get done, since tasks that hold up others may have a thread each, more than there are cores for them.
     let busy = if tasks < cpus { tasks } else { cpus }
     for i in 0..<(ms * 1000 / us * busy / 4 * 5 + tasks) {
       let _ = queue.send(i)
     }
     queue.close() // or whoever found nothing any more would wait
+  }
+  let file = if way == "locked" {
+    // One of these is always there.
+    Some(match io.open_file("/bin/sh") {
+      Ok(f) => f
+      Err(_) => io.open_file("C:/Windows/System32/cmd.exe")?
+    })
+  } else {
+    None
   }
   let left = AtomicInt::new(tasks)
   io.group(fn(g) -> Result[Array[Had], aio::IoError] {
@@ -179,9 +197,9 @@ fn beside(io : aio::Io, way : String, us : Int, turns : Int, tasks : Int, ms : I
     for _ in 0..<tasks {
       all.push(io.concurrent(g, fn() {
         let had = if way == "bound" {
-          aio::on_one_thread(fn() { never_waits(io, way, queue, turns, until) })
+          aio::on_one_thread(fn() { never_waits(io, way, queue, file, turns, until) })
         } else {
-          never_waits(io, way, queue, turns, until)
+          never_waits(io, way, queue, file, turns, until)
         }
         if left.fetch_add(-1) == 1 && brings {
           queue.close()

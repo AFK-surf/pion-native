@@ -1,11 +1,11 @@
 # Measuring `aio`
 
-The programs behind the numbers in the package's README. Linux only but for `small` and `fair`, and everything stays on `127.0.0.1`.
+The programs behind the numbers in the package's README. Linux only but for `small`, `fair` and `locked`, and everything stays on `127.0.0.1`.
 [`zio/`](zio/README.md) runs the benchmarks of another library, zio, with `aio` beside Go, Tokio, Asio and Photon.
 What tells which of two versions of `aio` is faster is there, too: `zio/compare.py`.
 [`http-arena/`](http-arena/README.md) runs HttpArena, a comparison of HTTP servers, with one on `aio` among them.
 [`small/`](#a-few-small-tasks) is for a few small tasks at a time, [`steady/`](#a-server-that-is-half-idle) for a server that is half idle, and
-[`fair/`](#who-waits-for-how-long) tells who waits for how long.
+[`fair/`](#who-waits-for-how-long) tells who waits for how long, and [`locked/`](#a-call-made-with-a-lock) what a call costs that is made with a lock.
 
 ```sh
 ./run.sh                 # builds all five programs, then one short round at 100 connections
@@ -86,6 +86,7 @@ the most got done.
 | `recv`, `try_recv`, `take`, `send`, `try_send`, `put` | that call, on a `Channel` where there is always a value, or room | One more task sleeps for 1 ms again and again: how late does it go on? |
 | `bound` | `recv`, inside `aio::on_one_thread` | the same |
 | `none` | nothing | the same |
+| `locked` | `io.read_at`, 100 bytes of a file that is in memory: it has a `Mutex` of its own for that and for the piece | the same |
 | `mutex`, `lock` | wants the one `Mutex` or `aio::Lock` that they all have, and computes while it has it | that of each, for the lock |
 | `pool` | wants one of a few values in a queue, computes and puts it back | that of each, for a value |
 | `room` | wants room in a queue for a few, computes and takes one out | that of each, for room |
@@ -100,4 +101,17 @@ half as long, that second time in 55 of 360 rows of a single round, and in 5 of 
 pionc build --release -o /tmp/old OLD/packages/aio/bench/fair
 pionc build --release -o /tmp/new NEW/packages/aio/bench/fair
 python3 fair/compare.py 200 recv,mutex old=/tmp/old new=/tmp/new again=/tmp/old   # two rounds, some 4 minutes
+```
+
+## A call made with a lock
+
+What writes to a log has a `Mutex` while it does so, and what shares a connection has one too. Mostly nobody else wants it, and the call has its answer at once.
+`locked CORES MS FILE` prints what such a call takes, in ns, with that lock and without it: 100 bytes of a file in memory, read and written, and 100 bytes sent on a TCP
+connection, and sent and received. Three other tasks sleep for 1 ms again and again. It makes FILE and deletes it in the end. A task must not pay for the others there: with
+`PION_AIO_TASKS=fibers` a lock once made each of these calls up to 40 times slower. It runs on Linux, macOS and Windows.
+
+```sh
+pionc build --release -o /tmp/locked packages/aio/bench/locked
+PION_AIO_TASKS=fibers /tmp/locked 4 300 /tmp/locked.dat
+PION_AIO_TASKS=threads /tmp/locked 4 300 /tmp/locked.dat
 ```

@@ -361,7 +361,7 @@ static void aio_drain(sched *s) {
 }
 static AWAY int32_t aio_direct(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at) {
   sched *w = t_sched;
-  if (aio_open(w) || w->aio.inflight >= w->aio.room) return file_elsewhere(kind, s, p, len, at);
+  if (!may_ask(w) || aio_open(w) || w->aio.inflight >= w->aio.room) return file_elsewhere(kind, s, p, len, at);
   if (RINGLESS(w) && !w->aio.armed) {
     if (epoll_put(w->set.fd, w->aio.fd, EPOLLIN, UD_AIO)) return file_elsewhere(kind, s, p, len, at);
     w->aio.armed = 1;
@@ -397,7 +397,7 @@ static int32_t fiber_file(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_
   int32_t n;
   int done = 0;
   if (kind == PION_AIO_SYNC) return file_elsewhere(kind, s, p, len, at);
-  if (s->direct) return aio_direct(kind, s, p, len, at);
+  if (s->direct) return waits_among() ? aio_direct(kind, s, p, len, at) : file_now(kind, s, p, len, at);
   if (kind == PION_AIO_READ) done = read_at_once(s, p, len, at, &n);
   if (!done && (kind == PION_AIO_WRITE || errno == EOPNOTSUPP))
     done = file_watched(kind, s, p, len, at, kind == PION_AIO_READ ? READ_LONG : WRITE_LONG, &n);

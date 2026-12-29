@@ -45,6 +45,23 @@ int32_t pion_aio_test_alone(void) { /* this one is outside, so another thread ma
   pthread_mutex_unlock(&g_watch_lock);
   return yes;
 }
+/* `sched.gives_first` where the others of the running task are, and its own `gives`: how many that was. From here on it is `n`, or as before if that is below 0. */
+int32_t pion_aio_test_gives_first(int32_t n), pion_aio_test_gives(int32_t n);
+int32_t pion_aio_test_gives_first(int32_t n) {
+  CALL(NO_WAIT);
+  sched *s = t_sched ? t_sched : atomic_load(&t_helm.held->on);
+  return n < 0 ? atomic_load(&s->gives_first) : atomic_exchange(&s->gives_first, n);
+}
+int32_t pion_aio_test_gives(int32_t n) {
+  CALL(NO_WAIT);
+  fiber *me = t_sched ? t_sched->cur : t_helm.held;
+  const int32_t had = me->gives;
+  if (n >= 0) me->gives = (uint16_t)n;
+  return had;
+}
+/* The clock for the stretches (`keeps_turn`) stands from here on, and goes `ns` further each time; below 0: by itself again. */
+void pion_aio_test_stretch(int64_t ns);
+void pion_aio_test_stretch(int64_t ns) { atomic_store(&g_stretch_at, ns < 0 ? 0 : stretch_now() + ns); }
 #define TAKES() atomic_load(&g_takes)
 #define TOOK(what) atomic_fetch_add(&g_took[what], 1)
 #else
@@ -280,7 +297,7 @@ static void helm_parts(helm *h, sched *s) {
   s->alt = NULL;
   s->nstays -= s->cur->counted;
   s->cur->counted = 0;
-  if (__builtin_expect(s->cur->checked, 0)) fiber_uncheck(s, s->cur);
+  if (__builtin_expect(s->cur->checked & (CHECKED | CHECK_TURN), 0)) fiber_uncheck(s, s->cur);
   s->by = NULL;
 }
 
@@ -379,6 +396,7 @@ static int helm_takes(const sched *whose, int64_t call, int needs_ring) {
     if (was) { /* outside, and so it stays while this one has the lock */
       gate_known_shut(was);
       helm_parts(was, s);
+      if (was->held->checked & TIMED) atomic_store_explicit(&s->gives_first, TURN, memory_order_relaxed); /* its stretch is a long one, though it is not over */
       g_helm_took = now_ns() - g_helm_called;
     }
 #ifdef __linux__
@@ -463,6 +481,7 @@ static JUMP PLAIN void held_back(void) {
 #ifdef PION_AIO_TESTING /* it runs, so all of this is so already, and the thread with the others reads it (`sched_heard`) */
   if (me->in_ring || me->roams || atomic_load(&me->loose)) say_last("aio: one that is held waits for something\n");
   if (me->checked) say_last("aio: one that is held is still checked\n");
+  if (me->door) say_last("aio: one that is held still stands at the door\n");
 #endif
   me->t = t_task;
   me->g = t_group;
@@ -478,7 +497,8 @@ static AWAY stack *held_ends(void) {
   old_ring_clean(h);
   fiber *me = h->held;
 #ifdef PION_AIO_TESTING
-  if (me->checked) say_last("aio: one that is held is still checked\n");
+  if (me->checked & (CHECKED | CHECK_TURN)) say_last("aio: one that is held is still checked\n"); /* what its closure did behind it nobody asks for any more */
+  if (me->door) say_last("aio: one that is held still stands at the door\n");
 #endif
   if (me->waited) { /* as in `here_drop`, but which seats that one has is its own affair */
     sched *s = atomic_load(&me->on);
@@ -561,7 +581,7 @@ static AWAY void gate_known_its(int in_a_call) {
 #endif
 #endif
 /* 1: it is inside; 3: it goes on without the others, which are at another thread. */
-static AWAY int or_gives(void) { return helm_give() ? 1 : 3; }
+static AWAY int or_gives(void) { return gives_to_wait() ? 1 : 3; }
 /* The gate is shut, and the task goes on at this thread. 0: that one has no tasks, else as above. */
 static AWAY int stays_late(void) {
   helm *h = &t_helm;
@@ -591,11 +611,23 @@ static AWAY int comes_late(int how) {
   int r = stays_late();
   const int amid = r && in_release();
   if (r == 1) {
-    if ((amid ? t_sched->strict : is_bound(t_sched)) && !helm_give()) return 3;
+    fiber *me = t_sched->cur;
+    if (amid ? t_sched->strict : is_bound(t_sched)) {
+      const int64_t now = how == WAITS ? 0 : stretch_now();
+      if (how == TRIES && !amid) stretch_begins(me, now);
+      if (!(how == WAITS ? gives_to_wait() : gives_on(me, now))) return 3;
+    }
     if (!amid) fiber_turn(); /* one whose others could not leave goes among them, as in `keeps_turn` */
     return 1;
   }
-  if (r != 3 || amid || how == NO_WAIT || t_helm.held->stays || t_helm.alone) return r;
+  if (r != 3 || amid || how == NO_WAIT || t_helm.alone) return r;
+  fiber *me = t_helm.held;
+  if (me->stays) {
+    if (how == TRIES) stretch_begins(me, stretch_now());
+    else if (how == WAITS) gives_to_wait();
+    return r;
+  }
+  if (me->checked) turn_judged(me);
   held_back(); /* and nothing of this thread behind it */
   return 1;
 }

@@ -265,7 +265,7 @@ static int64_t do_accept(slot *s, task *t, int64_t deadline) {
   int64_t r = 0;
 #ifdef FIBERS
   int mine = 0; /* see `accept_next` in `pion_aio.c` */
-  if (t_sched) door_open();
+  fiber *me = AMONG() ? door_open() : NULL;
 #endif
   while (!r) {
     if (take_cancel(t)) { r = CANCELED; break; }
@@ -283,7 +283,7 @@ static int64_t do_accept(slot *s, task *t, int64_t deadline) {
       SetHandleInformation((HANDLE)got, HANDLE_FLAG_INHERIT, 0);
       e = sock_setup(si->p, got);
 #ifdef FIBERS
-    } else if (e == -EAGAIN && deadline != 0 && t_sched) {
+    } else if (e == -EAGAIN && deadline != 0 && waits_among()) {
       if (!mine) {
         r = turn_wait(s, t, deadline);
         mine = !r;
@@ -314,7 +314,7 @@ static int64_t do_accept(slot *s, task *t, int64_t deadline) {
   }
 #ifdef FIBERS
   if (mine) turn_over(s);
-  if (t_sched) door_shut();
+  if (me) door_shut(me);
 #endif
   unpin(si);
   return r;
@@ -333,8 +333,10 @@ static int32_t until_readable(slot *s, task *t) {
 }
 static int32_t do_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t deadline) {
 #ifdef FIBERS
-  if (t_sched && deadline) return fiber_recv(s, t, p, len, deadline);
-  if (t_sched) fiber_turn();
+  if (AMONG()) {
+    if (deadline) return fiber_recv(s, t, p, len, deadline);
+    fiber_turn();
+  }
 #endif
   for (;;) {
     if (take_cancel(t)) return CANCELED;
@@ -344,6 +346,12 @@ static int32_t do_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t deadli
     if (is_closing(s)) return CLOSED;
     if (e != -EAGAIN) return e;
     if (deadline == 0) return TIMED_OUT;
+#ifdef FIBERS
+    if (waits_among()) {
+      if ((e = fiber_wait_fd(s->fd, POLLIN, s, NULL, t, deadline))) return e;
+      continue;
+    }
+#endif
     single o;
     e = single_new(&o, 0);
     if (!e) e = single_end(&o, start_recv(s->fd, p, len, &o.ov), s, t, deadline);
@@ -373,7 +381,7 @@ static int32_t do_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t 
   HANDLE on[2];
   int ready = 0;
 #ifdef FIBERS
-  if (t_sched) fiber_turn_amid();
+  if (AMONG()) fiber_turn_amid();
 #endif
   for (*done = 0; *done < len;) {
     if (take_cancel(t)) return CANCELED;
@@ -383,7 +391,7 @@ static int32_t do_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t 
     if (is_closing(s)) return CLOSED;
     if (n != -EAGAIN) return n;
 #ifdef FIBERS
-    if (t_sched && deadline) {
+    if (deadline && waits_among()) {
       if ((n = fiber_wait_fd(s->fd, POLLOUT, s, NULL, t, deadline))) return n;
       continue;
     }

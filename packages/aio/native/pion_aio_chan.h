@@ -955,7 +955,7 @@ static AWAY int chan_vain(channel *c, waiter *w, int side, int64_t until, task *
 /* A thread sleeps, also under a task in the middle of a release: all that its call does with the channel is still a part of what the thread does with its
  * tasks, but for the wait itself. Whether there are tasks is asked in here, or a compiler keeps the address for that behind the other waits of `chan_waits`. */
 static __attribute__((noinline)) void whole_sleep(waiter *w, int64_t until) {
-  if (!TASKS()) { thread_sleep(w, until); return; }
+  if (!TASKS()) { waits_among(); thread_sleep(w, until); return; }
   waits_whole();
   thread_sleep(w, until);
   waited_whole();
@@ -978,6 +978,7 @@ QUICK int32_t chan_waits(channel *c, waiter *w, fiber *const f, int side, int64_
       fiber_sleep(until);
       f->firm = 0;
     } else if (soft) { /* no descriptor left: it looks now and then */
+      waits_among();
       if (w->fd < 0) gap(11);
 #ifdef _WIN32
       if (w->fd < 0) Sleep(20);
@@ -1293,7 +1294,7 @@ static __attribute__((noinline)) int32_t chan_recv(channel *c, int64_t *out, tas
 }
 /* It would wait among the others at a thread to which it is bound: see `helm_give`. */
 static AWAY int gives_first(task *soft) {
-  int stays = helm_give();
+  int stays = gives_to_wait();
   goes_out();
   if (!stays && soft) wake_fd_of(soft);
   return !stays;

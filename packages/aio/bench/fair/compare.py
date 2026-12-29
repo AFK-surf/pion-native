@@ -20,7 +20,8 @@ import os, platform, re, statistics as st, subprocess, sys, time
 
 ALONE = {"none": "each only computes", "recv": "each takes a value out of a queue and computes", "try_recv": "each takes a value out of a queue and computes",
          "take": "each takes a value out of a queue (`io.take`) and computes", "bound": "each takes a value out of a queue and computes, inside `aio::on_one_thread`",
-         "send": "each puts a value into a queue and computes", "try_send": "each puts a value into a queue and computes", "put": "each puts a value into a queue (`io.put`) and computes"}
+         "send": "each puts a value into a queue and computes", "try_send": "each puts a value into a queue and computes", "put": "each puts a value into a queue (`io.put`) and computes",
+         "locked": "each reads 100 bytes of a file and computes, both while it has a `Mutex` of its own"}
 SHARED = {"mutex": "each computes while it has the one `Mutex`", "lock": "each computes while it has the one `aio::Lock`",
           "pool": "each takes one of 6 values out of a queue, computes and puts it back", "room": "each puts a value into a queue with room for 6, computes and takes one out"}
 programs = {name: program for name, is_one, program in (a.partition("=") for a in sys.argv[3:]) if is_one and name != "threads"}

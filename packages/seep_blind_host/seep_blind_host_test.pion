@@ -3941,3 +3941,137 @@ test "S3 concurrent worker pool retries 403 clock skew across all sibling worker
     })
   })
 }
+
+test "S3BlindStore::list fails closed locally on evicted, reused, closed, empty-prefix, and wrong-prefix cursors" (
+  w : World,
+) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "listen s3 cursor")
+  let port = tcp_local_port(w, lfd)
+  let stop_flag = AtomicInt::new(0)
+  let server_reqs = AtomicInt::new(0)
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let _ = tcp_set_nonblock(w, lfd, true)
+      while stop_flag.load() == 0 {
+        let cfd = tcp_accept_nb(w, lfd)
+        if cfd < 0 { sleep_ms(w, 2); continue }
+        let _ = spawn(s, fn() -> Unit {
+          let _ = tcp_set_nonblock(w, cfd, false)
+          let conn = http::new_conn(cfd)
+          while stop_flag.load() == 0 {
+            let req = match http::conn_read_request(w, conn) { Ok(Some(r)) => r; _ => break }
+            let _ = server_reqs.fetch_add(1)
+            let p_idx = req.query.index_of("prefix=")
+            let mut pref = ""
+            if p_idx >= 0 {
+              let rest = req.query.slice(p_idx + 7, req.query.length())
+              let amp = rest.index_of("&")
+              pref = if amp >= 0 { rest.slice(0, amp) } else { rest }
+            }
+            let is_page2 = req.query.index_of("continuation-token=tok-") >= 0
+            let xml = if is_page2 {
+              "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>bkt</Name><Prefix>" +
+              pref +
+              "</Prefix><KeyCount>1</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated><Contents><Key>" +
+              pref +
+              "k2</Key><Size>1</Size></Contents></ListBucketResult>"
+            } else {
+              "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>bkt</Name><Prefix>" +
+              pref +
+              "</Prefix><KeyCount>1</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>true</IsTruncated><NextContinuationToken>tok-" +
+              pref +
+              "</NextContinuationToken><Contents><Key>" +
+              pref +
+              "k1</Key><Size>1</Size></Contents></ListBucketResult>"
+            }
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: " +
+            xml.length().to_string() +
+            "\r\nConnection: keep-alive\r\n\r\n" +
+            xml
+            let _ = tcp_write(w, cfd, resp)
+          }
+          tcp_close(w, cfd)
+        })
+      }
+      tcp_close(w, lfd)
+    })
+
+    let _ = spawn(s, fn() -> Unit {
+      let endpoint = "http://127.0.0.1:" + port.to_string()
+      let cfg = seep_s3::S3Config::new(endpoint, "us-east-1", "bkt", "AKIA", "SECRET")
+      .with_policy(seep_s3::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+      let s3 = match S3BlindStore::new(w, cfg, seep_runtime::HttpHopPolicy::local_http()) {
+        Ok(st) => st
+        Err(e) => panic("s3: " + e.to_string())
+      }
+
+      // 1. Create 65 unfinished list cursors; the 65th evicts cursor #0 ("p0").
+      let cursors : Array[String] = []
+      for i in 0..<65 {
+        let pref = "p" + i.to_string()
+        let page = match seep::BlindStore::list(s3, pref, None, 1) {
+          Ok(p) => p
+          Err(e) => panic("initial list failed at " + i.to_string() + ": " + e.to_string())
+        }
+        expect(page.names == [pref + "k1"], "page 1 key matches")
+        match page.next {
+          Some(cid) => cursors.push(cid)
+          None => panic("expected continuation cursor at " + i.to_string())
+        }
+      }
+      expect(server_reqs.load() == 65, "expected 65 S3 requests")
+
+      // 2. Evicted cursor fails locally without calling S3.
+      expect(
+        seep::BlindStore::list(s3, "p0", Some(cursors[0]), 1) is Err(seep::SeepError::Storage),
+        "evicted cursor must fail locally",
+      )
+      expect(server_reqs.load() == 65, "evicted cursor must not hit S3")
+
+      // 3. Empty prefix with evicted or mismatched local cursor fails locally without calling S3.
+      expect(
+        seep::BlindStore::list(s3, "", Some(cursors[0]), 1) is Err(seep::SeepError::Storage),
+        "empty prefix + evicted s3c cursor must fail locally",
+      )
+      expect(
+        seep::BlindStore::list(s3, "", Some(cursors[64]), 1) is Err(seep::SeepError::Storage),
+        "empty prefix + mismatched live s3c cursor must fail locally",
+      )
+      expect(server_reqs.load() == 65, "empty-prefix checks must not hit S3")
+
+      // 4. Wrong prefix on live cursor fails locally without calling S3 or destroying the cursor.
+      expect(
+        seep::BlindStore::list(s3, "other", Some(cursors[64]), 1) is Err(seep::SeepError::Storage),
+        "wrong prefix must fail locally",
+      )
+      expect(server_reqs.load() == 65, "wrong prefix must not hit S3")
+
+      // Original valid cursor must still complete pagination cleanly.
+      let page2 = match seep::BlindStore::list(s3, "p64", Some(cursors[64]), 1) {
+        Ok(p) => p
+        Err(e) => panic("live cursor after wrong-prefix error should still succeed: " + e.to_string())
+      }
+      expect(page2.names == ["p64k2"] && page2.next.is_none(), "page 2 completed after wrong-prefix error")
+      expect(server_reqs.load() == 66, "page 2 issued exactly 1 S3 request")
+
+      // 5. Reusing an already-consumed cursor fails locally without calling S3.
+      expect(
+        seep::BlindStore::list(s3, "p64", Some(cursors[64]), 1) is Err(seep::SeepError::Storage),
+        "reused cursor must fail locally",
+      )
+      expect(server_reqs.load() == 66, "reused cursor must not hit S3")
+
+      // 6. close() clears remaining live cursors; reusing them fails locally without calling S3.
+      s3.close()
+      expect(
+        seep::BlindStore::list(s3, "p63", Some(cursors[63]), 1) is Err(seep::SeepError::Storage),
+        "closed store cursor must fail locally",
+      )
+      expect(server_reqs.load() == 66, "closed store cursor must not hit S3")
+
+      stop_flag.store(1)
+    })
+  })
+}

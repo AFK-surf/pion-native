@@ -1,8 +1,14 @@
 """Exercise a built publisher against a loopback HTTP server."""
 import base64
+import gzip
 import hashlib
+import io
 import json
 import os
+import random
+import stat
+import struct
+import tarfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 import subprocess
@@ -10,7 +16,9 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 import time
+import zipfile
 from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.request import urlopen
 
 
 # Ed25519 test keys from RFC 8032, section 7.1.
@@ -45,6 +53,8 @@ class Storage(BaseHTTPRequestHandler):
         state["events"].append((self.command, namespace, name))
         if public:
             assert self.headers.get("User-Agent") == "pion-release/0.1", self.headers.get("User-Agent")
+        if public and name.endswith(".delta") and state.get("missing_delta"):
+            return self.reply(404)
         if public and state["public_script"]:
             status, body = state["public_script"].pop(0)
             return self.reply(status, body)
@@ -54,6 +64,13 @@ class Storage(BaseHTTPRequestHandler):
         if stored is None:
             return self.reply(404)
         data, etag = stored
+        if public and name == state.get("slow_baseline"):
+            time.sleep(1.5)
+            try:
+                self.reply(200, data, [("etag", etag)])
+            except ConnectionError:
+                pass
+            return
         self.reply(200, data, [("etag", etag)])
 
     def do_PUT(self):
@@ -117,6 +134,8 @@ def check_s3(binary, directory, server):
     def payload():
         return signed_payload(objects[LATEST][0])
 
+    assert run(1, "--delta-mode", "unknown", error="invalid --delta-mode") == []
+    assert run(1, "--delta-mode", "linux-tar-gz", error="--delta-installed-file is required") == []
     assert run(1, "--initial", key=bytes(32), error="does not match") == []
     assert run(1, error="use --initial only") == [("GET", "example", LATEST)]
     events = run(1, "--initial")
@@ -129,8 +148,13 @@ def check_s3(binary, directory, server):
         "file": "linux-x64-1-example.zip", "sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
         "size": len(archive.read_bytes()), "min_os": "10.15", "notes_url": "https://example.com/notes",
     }, payload()
+    portable = publish(binary, config, metadata, archive, environment, 2,
+                       ["--delta-mode", "binary"], os_name="windows")
+    assert portable.returncode != 0 and "Windows portable ZIP deltas are unsupported" in portable.stdout
     previous = objects[LATEST][0]
     check_summary(previous)
+    # Capture from v0.1.4 (643d027b190a) with this fixture and RFC 8032 test key.
+    assert hashlib.sha256(previous).hexdigest() == "59fcda257b638dd30bd068f3dd5e64aecaf09216d48f2bc128a7e2222de1bd31"
     assert run(1) == [("GET", "example", LATEST), ("GET", "public", LATEST)]
     archive.write_bytes(b"changed archive same build")
     assert run(1, error="already live with a different manifest") == [("GET", "example", LATEST)]
@@ -163,8 +187,9 @@ def check_s3(binary, directory, server):
     assert time.monotonic() - t0 < 5.0, "permanent 403 should fail without retrying"
     assert state["public_script"] == []
     assert payload()["build"] == 4
-    state["bad_public"] = previous
-    run(5, error="differs from the just-published manifest")
+    state["public_script"] = [(200, previous)]
+    run(5)
+    assert state["public_script"] == []
     assert payload()["build"] == 5
     state["bad_public"] = b'{"signed":{}}'
     run(6, error="signed envelope missing key")
@@ -202,9 +227,9 @@ def check_s3(binary, directory, server):
     print("PASS S3 rotation: 42 → 43, idempotent rerun, invalid flags and keys rejected, old-key readback rejected")
 
 
-def publish(binary, config, metadata, archive, environment, build, flags, *, os_name="linux", arch="x64", key=PUBLIC_KEY, seed=SEED):
+def publish(binary, config, metadata, archive, environment, build, flags, *, os_name="linux", arch="x64", key=PUBLIC_KEY, seed=SEED, filename="example.zip"):
     metadata.write_text(json.dumps({
-        "version": f"1.0.{build}", "build": build, "file": "example.zip",
+        "version": f"1.0.{build}", "build": build, "file": filename,
         "min_os": "10.15", "notes_url": "https://example.com/notes",
     }))
     args = [binary, "publish", str(config), os_name, arch, str(metadata),
@@ -242,6 +267,8 @@ class GitHub(Storage):
             assert self.headers.get("User-Agent") == "pion-release/0.1", self.headers.get("User-Agent")
             tag, name = unquote(url.path[len(self.DOWNLOAD) + 1:]).split("/")
             state["events"].append(("download", tag, name))
+            if name.endswith(".delta") and state.get("missing_delta"):
+                return self.reply(404)
             if name == LATEST and state["initial_verify_fails"] > 0 and len(state["events"]) > 1 and state["events"][-2][0] == "upload" and state["events"][-2][2] == LATEST:
                 state["initial_verify_fails"] -= 1
                 return self.reply(404)
@@ -262,12 +289,14 @@ class GitHub(Storage):
             tag = unquote(url.path[len(self.API + "/tags/"):])
             if tag not in state["tags"]:
                 return self.reply(404)
-            return self.json_reply(200, {"id": state["tags"][tag], "draft": False})
+            return self.json_reply(200, {
+                "id": state["tags"][tag], "draft": False, "assets": state.get("tag_assets", []),
+            })
         assert url.path.startswith(self.API + "/") and url.path.endswith("/assets")
         release_id = int(url.path.split("/")[-2])
-        return self.json_reply(200, [
-            {"name": name, "id": asset[0]} for name, asset in state["assets"][release_id].items()
-        ])
+        items = [{"name": name, "id": asset[0]} for name, asset in state["assets"][release_id].items()]
+        page = int(parse_qs(url.query).get("page", ["1"])[0])
+        return self.json_reply(200, items[(page - 1) * 100:page * 100])
 
     def do_POST(self):
         assert self.headers.get("Authorization") == "Bearer example-github-token"
@@ -376,8 +405,12 @@ def check_github(binary, directory, server):
     assert signed_payload(stable[LATEST][1])["build"] == 2
     assert stable["latest-macos-arm64.json"] == macos
     assert signed_payload(beta[LATEST][1])["build"] == 1
-    state["bad_public"] = original[1]
-    run(3, error="differs from the just-published manifest")
+    live = stable[LATEST][1]
+    # Initial lookup and the pre-swap recheck still see build 2. The first
+    # post-swap verification sees cached build 1, then the real build 3.
+    state["public_script"] = [(200, live), (200, live), (200, original[1])]
+    run(3)
+    assert state["public_script"] == []
     assert signed_payload(stable[LATEST][1])["build"] == 3
     options["allow_http"] = False
     assert run(4, error="overrides require allow_http") == []
@@ -403,6 +436,202 @@ def check_github(binary, directory, server):
     print("PASS GitHub rotation: 42 → 43, idempotent rerun, old-key readback rejected")
 
 
+def compile_replayer(directory):
+    header = directory / "update_delta.h"
+    invar_commit = "d09a02e29b81bb38a03c377c94ec2b076de1a20f"
+    header_url = f"https://raw.githubusercontent.com/AFK-surf/invar/{invar_commit}/packages/host/native/update_delta.h"
+    local_header = os.environ.get("PION_RELEASE_INVAR_DELTA_HEADER")
+    if local_header:
+        data = Path(local_header).read_bytes()
+    else:
+        with urlopen(header_url, timeout=10) as response:
+            data = response.read(65537)
+    assert hashlib.sha256(data).hexdigest() == "63a5328e56a5276407780d87848f0c59726fd2bd42c794ec68604c80c9b9b164"
+    header.write_bytes(data)
+    replay = directory / "replay"
+    subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
+                    "-I", str(directory), str(Path(__file__).with_name("replay.c")),
+                    "-o", str(replay)], check=True, timeout=15)
+    return replay
+
+
+class DescriptorZIP(io.BytesIO):
+    def seek(self, *_):
+        raise io.UnsupportedOperation("streaming ZIP fixture")
+
+
+MAC_RESOURCE = "Example.app/Contents/Resources/é and icon@2x.png"
+MAC_RESOURCE_DATA = bytes(32768)
+
+
+def delta_fixture(mode, entry, data, compression=zipfile.ZIP_DEFLATED):
+    output = DescriptorZIP() if mode == "mac-zip" and compression == zipfile.ZIP_DEFLATED else io.BytesIO()
+    if mode == "linux-tar-gz":
+        with tarfile.open(fileobj=output, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+            root = tarfile.TarInfo("example-app")
+            root.type = tarfile.DIRTYPE
+            tar.addfile(root)
+            info = tarfile.TarInfo(entry)
+            info.mode = 0o755
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+            # This artifact is not present next to the installed executable.
+            for name, content in [("install.sh", b"#!/bin/sh\nexit 0\n"), ("distribution-only", b"docs")]:
+                info = tarfile.TarInfo("example-app/" + name)
+                info.size = len(content)
+                tar.addfile(info, io.BytesIO(content))
+        return gzip.compress(output.getvalue(), mtime=0)
+    with zipfile.ZipFile(output, mode="w") as archive:
+        for name, content, mode_bits in [
+            (entry, data, stat.S_IFREG | 0o755),
+            (MAC_RESOURCE, MAC_RESOURCE_DATA, stat.S_IFREG | 0o644),
+            ("Example.app/Contents/MacOS/alias", b"program", stat.S_IFLNK | 0o777),
+        ]:
+            info = zipfile.ZipInfo(name)
+            info.create_system = 3
+            info.external_attr = mode_bits << 16
+            info.compress_type = compression
+            info.extra = struct.pack("<HH4s", 0xCAFE, 4, b"meta")
+            info.comment = b"entry comment"
+            archive.writestr(info, content)
+        archive.comment = b"archive comment"
+    return output.getvalue()
+
+
+def check_deltas(binary, directory, server, replay):
+    state = server.state
+    github = issubclass(server.RequestHandlerClass, GitHub)
+    origin = f"http://127.0.0.1:{server.server_port}"
+    config = directory / "delta-config.json"
+    metadata = directory / "delta-metadata.json"
+    archive = directory / "delta-archive"
+    common = {"kind": "example-desktop", "channel": "stable", "allow_http": True}
+    if github:
+        config.write_text(json.dumps(dict(common, backend="github", owner="publisher", repo="updates",
+                                          api_base=origin + "/api", upload_base=origin + "/upload",
+                                          download_base=origin + "/download")))
+        state["tag_assets"] = [{"id": i, "label": "asset" * 355} for i in range(624)]
+        assert 1048576 < len(json.dumps(state["tag_assets"])) < 4194304
+        assets = state["assets"][10]
+        objects = lambda name: assets[name][1]
+        corrupt = lambda name: assets.__setitem__(name, (assets[name][0], b"damaged"))
+        mode, os_name, filename = "mac-zip", "macos", "example.zip"
+        entry, relative = "Example.app/Contents/MacOS/program", "Contents/MacOS/program"
+    else:
+        config.write_text(json.dumps(dict(common, backend="s3", public_base=origin + "/public",
+                                          endpoint=origin, region="us-east-1", bucket="example")))
+        stored = state["objects"]
+        objects = lambda name: stored[name][0]
+        corrupt = lambda name: stored.__setitem__(name, (b"damaged", stored[name][1]))
+        mode, os_name, filename = "linux-tar-gz", "linux", "example-x64-linux.tar.gz"
+        entry, relative = "example-app/program", "program"
+    latest = f"latest-{os_name}-x64.json"
+    flags = ["--delta-mode", mode]
+    if mode == "linux-tar-gz":
+        flags += ["--delta-installed-file", relative]
+    old_data = random.Random(42).randbytes(64 * 1024)
+    new_data = old_data[:12000] + b"update!" + old_data[12007:]
+    old = delta_fixture(mode, entry, old_data)
+    new = delta_fixture(mode, entry, new_data)
+    if mode == "mac-zip":
+        with zipfile.ZipFile(io.BytesIO(new)) as zipped:
+            assert all(info.flag_bits & 8 for info in zipped.infolist())
+            icon = zipped.getinfo(MAC_RESOURCE)
+            assert icon.file_size > 100 * icon.compress_size
+
+    def run(build, data, args=flags, warning=None):
+        state["events"].clear()
+        archive.write_bytes(data)
+        result = publish(binary, config, metadata, archive,
+                         dict(os.environ, GH_TOKEN="example-github-token", AWS_ACCESS_KEY_ID="test",
+                              AWS_SECRET_ACCESS_KEY="test", AWS_SESSION_TOKEN="example-session-token"),
+                         build, args, os_name=os_name, filename=filename)
+        assert result.returncode == 0, result.stdout + result.stderr
+        if warning:
+            assert warning in result.stderr, result.stderr
+        else:
+            assert not result.stderr, result.stderr
+        return objects(latest)
+
+    first = run(1, old, ["--initial"])
+    assert "raw" not in signed_payload(first)
+    second = run(2, new)
+    summary, payload = json.loads(second), signed_payload(second)
+    assert summary["raw"] == payload["raw"]
+    assert summary["deltas"] == payload["deltas"]
+    delta, = payload["deltas"]
+    assert delta["from"] == 1 and delta["file"].endswith(delta["sha256"][:12] + ".delta")
+    patch = objects(delta["file"])
+    assert hashlib.sha256(patch).hexdigest() == delta["sha256"]
+    assert len(patch) == delta["size"] < len(new) * 0.8
+    events = state["events"]
+    writes = [i for i,e in enumerate(events) if e[0] in ("PUT", "upload") and e[2] in
+              (payload["file"], delta["file"])]
+    assert len(writes) == 2 and events[writes[0]][2] == payload["file"]
+    public = next(i for i,e in enumerate(events) if e[0] in ("GET", "download") and e[2] == delta["file"])
+    assert writes[1] < public
+    assert not any(e[0] in ("PUT", "upload", "rename") and
+                   (e[2] == latest or e[2].startswith(latest + ".build-"))
+                   for e in events[:public])
+    assert run(2, new, []) == second
+    assert all(e[0] in ("GET", "download") and e[2] == latest for e in state["events"])
+
+    installed = directory / mode / "installed"
+    installed_file = installed / relative
+    if mode == "mac-zip" and sys.platform == "darwin":
+        old_zip = installed.parent / "old.zip"
+        old_zip.parent.mkdir(parents=True)
+        old_zip.write_bytes(old)
+        subprocess.run(["ditto", "-x", "-k", str(old_zip), str(installed.parent)],
+                       check=True, timeout=15)
+        installed = installed.parent / "Example.app"
+        assert (installed / relative).read_bytes() == old_data
+    else:
+        installed_file.parent.mkdir(parents=True)
+        installed_file.write_bytes(old_data)
+        if mode == "mac-zip":
+            resource = installed / MAC_RESOURCE.removeprefix("Example.app/")
+            resource.parent.mkdir(parents=True)
+            resource.write_bytes(MAC_RESOURCE_DATA)
+    patch_path, made_path = installed.parent / "patch", installed.parent / "made"
+    patch_path.write_bytes(patch)
+    subprocess.run([str(replay), str(installed), str(patch_path), str(made_path),
+                    str(payload["raw"]["size"])], check=True, timeout=15)
+    made = made_path.read_bytes()
+    expected = gzip.decompress(new) if mode == "linux-tar-gz" else delta_fixture(mode, entry, new_data, zipfile.ZIP_STORED)
+    assert made == expected
+    if mode == "mac-zip":
+        with zipfile.ZipFile(io.BytesIO(made)) as zipped:
+            assert all(not (info.flag_bits & 8) for info in zipped.infolist())
+            assert zipped.read(MAC_RESOURCE) == MAC_RESOURCE_DATA
+    assert len(made) == payload["raw"]["size"]
+    assert hashlib.sha256(made).hexdigest() == payload["raw"]["sha256"]
+    if mode == "mac-zip" and sys.platform == "darwin":
+        extracted = installed.parent / "ditto"
+        subprocess.run(["ditto", "-x", "-k", str(made_path), str(extracted)], check=True, timeout=15)
+        assert (extracted / entry).read_bytes() == new_data
+        assert stat.S_IMODE((extracted / entry).stat().st_mode) == 0o755
+        assert os.readlink(extracted / "Example.app/Contents/MacOS/alias") == "program"
+        print("PASS ditto: STORE ZIP with data descriptors removed, executable permissions, and symlink target")
+
+    state["missing_delta"] = True
+    third = run(3, old, warning="delta public readback returned HTTP 404")
+    state["missing_delta"] = False
+    assert "raw" not in json.loads(third) and "deltas" not in signed_payload(third)
+    unrelated = delta_fixture(mode, entry, random.Random(43).randbytes(64 * 1024))
+    fourth = run(4, unrelated, [*flags, "--delta-max-ratio", "1"], warning="delta exceeds configured size ratio")
+    assert "raw" not in json.loads(fourth) and "deltas" not in signed_payload(fourth)
+    corrupt(signed_payload(fourth)["file"])
+    fifth = run(5, old, warning="baseline archive does not match its signed size and SHA-256")
+    assert "raw" not in json.loads(fifth) and "deltas" not in signed_payload(fifth)
+    if not github:
+        state["slow_baseline"] = signed_payload(fifth)["file"]
+        sixth = run(6, new, [*flags, "--delta-deadline-sec", "1"], warning="skipping delta: timeout during GET")
+        assert "raw" not in json.loads(sixth) and "deltas" not in signed_payload(sixth)
+        assert signed_payload(sixth)["build"] == 6 and state["events"][-1] == ("GET", "public", latest)
+        print("PASS S3: delta deadline expires and the full manifest still publishes and verifies")
+    print(f"PASS {mode}: published replay matches all {len(made)} raw bytes and SHA-256; same-build rerun, 404, ratio and corrupt baseline")
+
 def run_server(handler, state, check, binary, directory):
     with HTTPServer(("127.0.0.1", 0), handler) as server:
         server.state = state
@@ -424,3 +653,12 @@ if __name__ == "__main__":
                             "next_id": 100, "events": [], "fail_switch": False, "bad_public": False,
                             "public_script": [], "initial_verify_fails": 0, "reread_fails": 0},
                    check_github, binary, Path(directory))
+
+        directory = Path(directory)
+        replay = compile_replayer(directory)
+        run_server(Storage, {"objects": {}, "events": [], "conflict": False, "bad_public": False, "public_script": []},
+                   lambda b, d, s: check_deltas(b, d, s, replay), binary, directory)
+        run_server(GitHub, {"assets": {10: {}}, "tags": {"latest-stable": 10}, "next_id": 100,
+                            "events": [], "fail_switch": False, "bad_public": False, "public_script": [],
+                            "initial_verify_fails": 0, "reread_fails": 0},
+                   lambda b, d, s: check_deltas(b, d, s, replay), binary, directory)

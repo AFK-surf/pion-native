@@ -39,14 +39,14 @@ fn github_base(config : json::JsonValue, field : String, fallback : String, allo
 }
 
 fn github_request(
-  w : World, github : GitHub, method : String, url : String, body : Bytes, content_type : String,
+  w : World, github : GitHub, method : String, url : String, body : Bytes, content_type : String, timeout_ms~ : Int = 120000, limit~ : Int64 = MANIFEST_LIMIT,
 ) -> Result[fetch::Response, String] {
   let headers = [
     ("authorization", "Bearer " + github.token),
     ("accept", "application/vnd.github+json"),
     ("content-type", content_type),
   ]
-  send(w, method, url, headers, body, MANIFEST_LIMIT, github.allow_http, false)
+  send(w, method, url, headers, body, limit, github.allow_http, false, timeout_ms=timeout_ms)
 }
 
 fn github_json(response : fetch::Response, action : String, status : Int) -> Result[json::JsonValue, String] {
@@ -54,6 +54,26 @@ fn github_json(response : fetch::Response, action : String, status : Int) -> Res
     return Err(status_error(action, response.status))
   }
   updater::parse_strict_json_bytes(response.body)
+}
+
+// Tag metadata embeds assets that are irrelevant to release identity. Its
+// transport has a separate limit from the strict 1 MiB signed-feed parser.
+fn github_tag_json(response : fetch::Response) -> Result[json::JsonValue, String] {
+  if response.body.length().to_int64() <= MANIFEST_LIMIT || response.status != 200 {
+    return github_json(response, "read GitHub release tag", 200)
+  }
+  let value = json::parse(response.body.to_string())?
+  match value {
+    json::JObj(fields) => {
+      let names : Map[String, Bool] = Map::new()
+      for field in fields {
+        if names.contains(field.key) { return Err("duplicate field in GitHub release tag") }
+        names.set(field.key, true)
+      }
+      Ok(value)
+    }
+    _ => Err("GitHub release tag is not an object")
+  }
 }
 
 fn github_id(value : json::JsonValue) -> Result[Int64, String] {
@@ -93,9 +113,14 @@ fn find_asset(w : World, github : GitHub, release_id : String, name : String) ->
 fn upload_asset(
   w : World, github : GitHub, feed : Feed, release_id : String,
   name : String, bytes : Bytes, content_type : String,
+  timeout_ms~ : Int = 120000, verify_collision~ : Bool = true,
 ) -> Result[Int64, String] {
   let url = github.uploads + "/" + release_id + "/assets?name=" + seep_s3::sigv4_uri_encode(name, true)
-  let response = github_request(w, github, "POST", url, bytes, content_type)?
+  let response = github_request(w, github, "POST", url, bytes, content_type, timeout_ms=timeout_ms)?
+  if response.status == 422 && !verify_collision {
+    // The delta path verifies the occupied name with its bounded public readback.
+    return Ok(0L)
+  }
   if response.status == 422 {
     let existing = public_get_retry(w, feed, name, bytes.length().to_int64(), true)?
     if existing.status != 200 || existing.body.length() != bytes.length() ||
@@ -127,7 +152,7 @@ fn rename_asset(w : World, github : GitHub, asset_id : Int64, name : String) -> 
 
 fn publish_github(
   w : World, config : json::JsonValue, os : String, arch : String, input : String,
-  archive_path : String, seed : Bytes, ring : updater::KeyRing, live_keys : updater::KeyRing, initial : Bool,
+  archive_path : String, seed : Bytes, ring : updater::KeyRing, live_keys : updater::KeyRing, initial : Bool, options : DeltaOptions,
 ) -> Result[Unit, String] {
   let owner = required_text(config, "owner")?
   let repo = required_text(config, "repo")?
@@ -145,8 +170,8 @@ fn publish_github(
   let suffix = "/repos/" + repository + "/releases"
   let github = GitHub::{ api: api + suffix, uploads: uploads + suffix, token: env(w, "GH_TOKEN")?, allow_http: plain }
   let feed = parse_feed(config, os, arch, downloads + "/" + repository + "/releases/download/" + encoded_tag)?
-  let response = github_request(w, github, "GET", github.api + "/tags/" + encoded_tag, Bytes::new(0), "application/json")?
-  let tagged = github_json(response, "read GitHub release tag", 200)?
+  let response = github_request(w, github, "GET", github.api + "/tags/" + encoded_tag, Bytes::new(0), "application/json", limit=4194304L)?
+  let tagged = github_tag_json(response)?
   if updater::json_as_bool(updater::json_get(tagged, "draft").unwrap_or(json::JNull)).unwrap_or(false) ||
   updater::json_as_bool(updater::json_get(tagged, "immutable").unwrap_or(json::JNull)).unwrap_or(false) {
     return Err("the GitHub release tag must have a published, mutable release")
@@ -159,12 +184,25 @@ fn publish_github(
       let expected_build = verify_manifest(feed, body, ring)?.build
       verify_public(w, feed, body, expected_build, ring, None)
     }
-    PublishPlan::Upload(live, release, archive, manifest) => {
+    PublishPlan::Upload(live, release, archive, base) => {
       let _ = upload_asset(w, github, feed, release_id, release.file, archive, "application/octet-stream")?
+      let manifest = delta_manifest(w, feed, release, archive, current, base, seed, ring, live_keys, options,
+        fn(name, patch, deadline) {
+          github_delta_capacity(w, github, release_id, deadline)?
+          let _ = upload_asset(w, github, feed, release_id, name, patch, "application/octet-stream",
+            timeout_ms=delta_time_left(deadline)?, verify_collision=false)?
+          Ok(())
+        },
+      )
       if initial {
         let _ = upload_asset(w, github, feed, release_id, feed.name, manifest, "application/json")?
       } else {
-        let staged = feed.name + ".build-" + release.build.to_string()
+        let suffix = if options.mode == "" {
+          ""
+        } else {
+          "-" + updater::artifact_sha256_hex(manifest).slice(0, 12)
+        }
+        let staged = feed.name + ".build-" + release.build.to_string() + suffix
         let staged_id = upload_asset(w, github, feed, release_id, staged, manifest, "application/json")?
         let old_id = match find_asset(w, github, release_id, feed.name)? {
           Some(id) => id
@@ -190,4 +228,22 @@ fn publish_github(
       verify_public(w, feed, manifest, release.build, ring, previous_body)
     }
   }
+}
+
+fn github_delta_capacity(w : World, github : GitHub, release_id : String, deadline : Int64) -> Result[Unit, String] {
+  let base = github.api + "/" + release_id + "/assets?per_page=100&page="
+  let mut count = 0
+  for page in 1..<11 {
+    let response = github_request(w, github, "GET", base + page.to_string(), Bytes::new(0), "application/json",
+      timeout_ms=delta_time_left(deadline)?)?
+    let value = github_json(response, "count GitHub assets", 200)?
+    let assets = match updater::json_as_array(value) {
+      Some(items) => items
+      None => return Err("GitHub asset list is not an array")
+    }
+    count = count + assets.length()
+    if count >= 960 { return Err("GitHub release is near its asset limit") }
+    if assets.length() < 100 { return Ok(()) }
+  }
+  Err("could not determine GitHub release asset capacity")
 }

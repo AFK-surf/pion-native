@@ -99,7 +99,7 @@ fn plan_manifest(
     match verify_manifest(feed, current.body, live_keys) {
       Ok(existing) => {
         if existing.build > 0L && release.build == existing.build {
-          let body = manifest_bytes(feed, release, seed)?
+          let body = manifest_bytes(feed, release, seed, delta_fields=signed_delta_fields(current.body)?)?
           let _ = verify_manifest(feed, body, ring)?
           if bytes_equal(current.body, body) {
             return Ok(PublishPlan::AlreadyLive(body))
@@ -112,7 +112,7 @@ fn plan_manifest(
   }
   let live = live_build(feed, current, live_keys, initial)?
   if !initial && release.build == live {
-    let body = manifest_bytes(feed, release, seed)?
+    let body = manifest_bytes(feed, release, seed, delta_fields=signed_delta_fields(current.body)?)?
     let _ = verify_manifest(feed, body, ring)?
     if bytes_equal(current.body, body) {
       return Ok(PublishPlan::AlreadyLive(body))
@@ -197,7 +197,8 @@ fn verify_public_with(
                 return Ok(())
               }
               if seen.build < candidate_build || is_prev {
-                last_error = "public manifest differs from the just-published manifest"
+                last_error = "public manifest differs from the just-published manifest (saw build " +
+                seen.build.to_string() + ", expected " + candidate_build.to_string() + ")"
                 retryable = true
               } else {
                 last_error = "public manifest conflicts with candidate build " + candidate_build.to_string() + " (saw build " + seen.build.to_string() + ")"
@@ -229,13 +230,13 @@ fn verify_public(
     feed, body, candidate_build, ring, previous_body,
     fn() { public_get(w, feed, feed.name, MANIFEST_LIMIT) },
     fn(ms) { sleep_ms(w, ms) },
-    DEFAULT_RETRY_DELAYS_MS,
+    VERIFY_PUBLIC_RETRY_DELAYS_MS,
   )
 }
 
 fn publish_bucket(
   w : World, bucket : Bucket, feed : Feed, input : String, archive_path : String,
-  seed : Bytes, ring : updater::KeyRing, live_keys : updater::KeyRing, initial : Bool,
+  seed : Bytes, ring : updater::KeyRing, live_keys : updater::KeyRing, initial : Bool, options : DeltaOptions,
 ) -> Result[Unit, String] {
   let current = object_request(w, bucket, "GET", feed.name, Bytes::new(0), [], MANIFEST_LIMIT)?
   match prepare_publish(w, feed, current, input, archive_path, seed, ring, live_keys, initial)? {
@@ -243,7 +244,7 @@ fn publish_bucket(
       let expected_build = verify_manifest(feed, body, ring)?.build
       verify_public(w, feed, body, expected_build, ring, None)
     }
-    PublishPlan::Upload(_, release, archive, body) => {
+    PublishPlan::Upload(_, release, archive, base) => {
       let condition = if initial {
         ("if-none-match", "*")
       } else {
@@ -254,7 +255,12 @@ fn publish_bucket(
         }
         ("if-match", etag)
       }
-      archive_put(w, bucket, release, archive)?
+      archive_put(w, bucket, release.file, release.sha256, archive)?
+      let body = delta_manifest(w, feed, release, archive, current, base, seed, ring, live_keys, options,
+        fn(name, patch, deadline) {
+          archive_put(w, bucket, name, updater::artifact_sha256_hex(patch), patch, deadline_us=Some(deadline))
+        },
+      )
       feed_put(w, bucket, feed.name, body, condition)?
       let previous_body = if current.status == 200 { Some(current.body) } else { None }
       verify_public(w, feed, body, release.build, ring, previous_body)
@@ -262,7 +268,7 @@ fn publish_bucket(
   }
 }
 
-let USAGE : String = "pion-release publish <config.json> <os> <arch> <build.json> --expected-pubkey <base64> --archive <path> [--prev-pubkey <base64>] [--initial]"
+let USAGE : String = "pion-release publish <config.json> <os> <arch> <build.json> --expected-pubkey <base64> --archive <path> [--prev-pubkey <base64>] [--initial] [--delta-mode <binary|mac-zip|linux-tar-gz>] [--delta-installed-file <rel-path>]... [--delta-deadline-sec <N>] [--delta-max-ratio <percent>]"
 
 fn run(w : World, args : Array[String]) -> Result[Unit, String] {
   if args.length() < 8 || args[1] != "publish" {
@@ -272,6 +278,10 @@ fn run(w : World, args : Array[String]) -> Result[Unit, String] {
   let mut archive = ""
   let mut public_key = ""
   let mut prev : Option[Bytes] = None
+  let mut mode = ""
+  let installed : Array[String] = []
+  let mut deadline = 0
+  let mut ratio = 0
   let mut i = 6
   while i < args.length() {
     if args[i] == "--initial" && !initial {
@@ -291,6 +301,23 @@ fn run(w : World, args : Array[String]) -> Result[Unit, String] {
       }
       i = i + 1
       prev = Some(map_error(base64::decode(args[i]), fn(_) { "invalid base64 --prev-pubkey" })?)
+    } else if i + 1 < args.length() && args[i] == "--delta-mode" && mode == "" {
+      i = i + 1
+      mode = args[i]
+      if mode != "binary" && mode != "mac-zip" && mode != "linux-tar-gz" { return Err("invalid --delta-mode") }
+    } else if i + 1 < args.length() && args[i] == "--delta-installed-file" {
+      i = i + 1
+      let path = args[i]
+      if path.starts_with("--") || !delta_path(path) || installed.contains(path) {
+        return Err("invalid or duplicate --delta-installed-file")
+      }
+      installed.push(path)
+    } else if i + 1 < args.length() && args[i] == "--delta-deadline-sec" && deadline == 0 {
+      i = i + 1
+      deadline = delta_number(args[i], 2147483647)?
+    } else if i + 1 < args.length() && args[i] == "--delta-max-ratio" && ratio == 0 {
+      i = i + 1
+      ratio = delta_number(args[i], 100)?
     } else {
       return Err(USAGE)
     }
@@ -298,6 +325,25 @@ fn run(w : World, args : Array[String]) -> Result[Unit, String] {
   }
   if public_key == "" || archive == "" {
     return Err(USAGE)
+  }
+  if (mode == "linux-tar-gz") != (installed.length() > 0) {
+    return Err("--delta-installed-file is required for linux-tar-gz and only valid in that mode")
+  }
+  if mode == "" && (deadline != 0 || ratio != 0) {
+    return Err("delta deadline and ratio require --delta-mode")
+  }
+  let os = args[3]
+  if mode != "" && ((os.starts_with("win") && mode != "binary") ||
+    (mode == "mac-zip" && os != "macos") || (mode == "linux-tar-gz" && os != "linux")) {
+    return Err("delta mode is unsupported for this platform")
+  }
+  if os.starts_with("win") && mode == "binary" &&
+  (updater::ascii_lower(archive).ends_with(".zip") || updater::ascii_lower(required_text(read_json(w, args[5])?, "file")?).ends_with(".zip")) {
+    return Err("Windows portable ZIP deltas are unsupported")
+  }
+  let options = DeltaOptions::{
+    mode, installed, deadline_sec: if deadline == 0 { 30 } else { deadline },
+    ratio: if ratio == 0 { 80 } else { ratio },
   }
   let seed = map_error(base64::decode(env(w, "PION_RELEASE_ED25519_SEED")?), fn(_) { "invalid base64 Ed25519 seed" })?
   let expected = map_error(base64::decode(public_key), fn(_) { "invalid base64 --expected-pubkey" })?
@@ -308,9 +354,9 @@ fn run(w : World, args : Array[String]) -> Result[Unit, String] {
     "s3" => {
       let feed = parse_feed(config, args[3], args[4], required_text(config, "public_base")?)?
       let bucket = parse_bucket(w, config, feed.allow_http)?
-      publish_bucket(w, bucket, feed, args[5], archive, seed, ring, live_keys, initial)
+      publish_bucket(w, bucket, feed, args[5], archive, seed, ring, live_keys, initial, options)
     }
-    "github" => publish_github(w, config, args[3], args[4], args[5], archive, seed, ring, live_keys, initial)
+    "github" => publish_github(w, config, args[3], args[4], args[5], archive, seed, ring, live_keys, initial, options)
     _ => Err("backend must be s3 or github")
   }
 }

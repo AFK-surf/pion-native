@@ -64,6 +64,8 @@ match. The manifest is the last write and carries the original live ETag in
 `If-Match`, or `If-None-Match: *` for initialization. A conflicting writer
 causes the command to fail. An uploaded archive can be reused on retry. The
 public manifest must read back byte-for-byte and pass the client verifier.
+Final readback checks the same URL as clients and allows up to 95.5 seconds
+of backoff for stale responses and transient errors.
 
 If public readback verification fails after the manifest write, the manifest may
 already be live and the publisher exits 1. Check the public feed before retrying.
@@ -90,6 +92,42 @@ happens.
 For loopback tests, set `allow_http` to true and override `api_base`,
 `upload_base` and `download_base` with local `http://127.0.0.1:<port>` URLs.
 
+## Optional differential updates
+
+Add `--delta-mode binary` for a single binary, `--delta-mode mac-zip` for a ZIP
+containing a top-level macOS app bundle, or `--delta-mode linux-tar-gz` for Linux.
+In Linux mode, repeat `--delta-installed-file <rel-path>` for each ordinary
+file the updater can read relative to its installed executable directory.
+Give the tarball one top-level directory containing the application and its
+installer. The installed paths are relative to the contents of that directory.
+Use a Linux archive basename ending in `-<arch>-linux.tar.gz`, for example
+`example-x64-linux.tar.gz`.
+Windows portable ZIP archives are unsupported. Use binary mode only with a
+client that consumes SFDELTA1 single-binary patches.
+
+```sh
+./pion-release publish release.json linux x64 build.json \
+  --archive example-x64-linux.tar.gz --expected-pubkey "$UPDATE_PUBKEY" \
+  --delta-mode linux-tar-gz --delta-installed-file desktop
+```
+
+The publisher uses the current signed live release as its only baseline.
+It verifies the previous archive against the signed size and SHA-256 before
+reading it. The old download is capped at 128 MiB, and the old installed bytes
+and reconstructed output are each capped at 256 MiB. The reconstructed output
+is a STORE ZIP for macOS, the original uncompressed tar for Linux, and the
+new executable bytes for binary mode.
+
+The publisher uploads the full archive first and verifies the delta at its
+public URL before signing and mirroring its `raw` and `deltas` metadata.
+If any delta step fails, the publisher logs a warning to stderr and publishes
+the full archive alone. `--delta-deadline-sec` sets the soft phase budget
+(default 30 seconds). Network operations use the remaining budget. Encoding
+runs in the publisher process and checks the deadline between stages.
+`--delta-max-ratio` sets the exclusive size cutoff as
+a percentage of the full archive (default 80). Same-build reruns reuse the
+already signed delta selection and verify the live manifest.
+
 ## Signing key rotation
 
 For the first publish with a new signing key on either backend, set
@@ -102,7 +140,7 @@ and its public readback are verified with the new key alone. Omit
 ## Verification
 
 ```sh
-pionc test packages/pion_release
+pionc test --locked packages/pion_release
 pionc build -o /path/to/pion-release packages/pion_release
 python3 -B packages/pion_release/e2e/publish.py /path/to/pion-release
 ```
@@ -111,6 +149,7 @@ python3 -B packages/pion_release/e2e/publish.py /path/to/pion-release
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.2.0 | Feeds published only a full archive. | Optional SFDELTA1 patches use the authenticated live baseline and appear in the signed feed after public verification. | Pass `--delta-mode` to opt in. |
 | 0.1.4 | `verify_public` retried any valid signed manifest that differed byte-for-byte from the candidate, including a higher build from a concurrent publisher or a conflicting manifest with the same build. | `verify_public` only retries a differing valid signed manifest when its build is lower than the candidate build or it matches the exact authenticated pre-publish manifest; higher-build or same-build differing signed manifests fail immediately with no sleep. | No action needed. |
 | 0.1.3 | Public readback failed on a single transient 404, 5xx, transport error or stale CDN response, and rerunning the same build after upload failed. | Public GETs retry transient 404 (except `--initial` live lookup), 408, 429, 5xx and transport errors with bounded exponential backoff and send `User-Agent: pion-release/0.1`; `verify_public` also retries stale valid manifests while failing immediately on permanent 4xx or invalid signatures; rerunning a build whose live manifest is byte-for-byte identical (including `--initial`) skips uploads and re-verifies publicly. | No action needed; keep `--initial` for first publishes and serialize publishes per release tag. |
 | 0.1.2 | It did not compile with Pion 0.3.0: what it takes from `pion-packages` still said `#verify`. | It takes a commit of `pion-packages` that does not. | No action needed. |

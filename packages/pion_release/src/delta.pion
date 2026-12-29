@@ -1,0 +1,271 @@
+import "fetch"
+import "flate"
+import "json"
+import "tar"
+import "updater"
+import "zip"
+
+let DELTA_ARCHIVE_LIMIT : Int64 = 134217728L
+let DELTA_RAW_LIMIT : Int64 = 268435456L
+
+struct DeltaOptions {
+  mode : String
+  installed : Array[String]
+  deadline_sec : Int
+  ratio : Int
+}
+
+fn delta_path(path : String) -> Bool {
+  if updater::check_delta_path(path).is_err() { return false }
+  for i in 0..<path.length() {
+    let byte = path.code_unit_at(i)
+    if byte < 32 || byte == 127 { return false }
+  }
+  true
+}
+
+fn open_app_zip(data : Bytes, limit : Int64) -> Result[zip::ZipReader, String] {
+  let limits = zip::Limits::{ ..zip::Limits::default(), max_total_size: limit, max_entry_size: limit, max_compression_ratio: 0 }
+  let reader = map_error(zip::ZipReader::open_with_limits(data, limits), fn(e) { e.to_string() })?
+  let mut app = ""
+  for entry in reader.entries() {
+    let top = entry.name.split("/")[0]
+    if top != "__MACOSX" {
+      if !top.ends_with(".app") || (app != "" && app != top) ||
+      (entry.name == top && !entry.is_dir()) {
+        return Err("expected a single top-level .app in ZIP")
+      }
+      app = top
+    }
+  }
+  if app == "" { return Err("missing .app in ZIP") }
+  Ok(reader)
+}
+
+fn mac_old(data : Bytes, max_total_bytes~ : Int64 = DELTA_RAW_LIMIT) -> Result[Map[String, Bytes], String] {
+  let reader = open_app_zip(data, DELTA_RAW_LIMIT)?
+  let selected : Map[String, Bytes] = Map::new()
+  let entries = reader.entries()
+  let indices : Array[(String, Int)] = []
+  let mut declared = 0L
+  for i in 0..<entries.length() {
+    let entry = entries[i]
+    let slash = entry.name.index_of("/")
+    if slash >= 0 && entry.name.slice(0, slash).ends_with(".app") {
+      let rel = entry.name.slice(slash + 1, entry.name.length())
+      let kind = entry.unix_mode().unwrap_or(0U) & 0xf000U
+      if rel.starts_with("Contents/") && !entry.is_dir() && !entry.is_symlink() &&
+      (kind == 0U || kind == 0x8000U) && !rel.contains("/._") {
+        if !delta_path(rel) { return Err("invalid app-relative path") }
+        declared = declared + entry.uncompressed_size
+        if declared > max_total_bytes { return Err("installed baseline exceeds raw size limit") }
+        indices.push((rel, i))
+      }
+    }
+  }
+  let mut actual = 0L
+  for item in indices {
+    let (rel, index) = item
+    let body = map_error(reader.read_entry(index), fn(e) { e.to_string() })?
+    actual = actual + body.length().to_int64()
+    if actual > max_total_bytes { return Err("installed baseline exceeds raw size limit") }
+    selected.set(rel, body)
+  }
+  Ok(selected)
+}
+
+fn gunzip_delta(data : Bytes) -> Result[Bytes, String] {
+  map_error(flate::gzip_decompress_with_limit(data, DELTA_RAW_LIMIT.to_int()), fn(e) { e.to_string() })
+}
+
+fn linux_old(data : Bytes, installed : Array[String]) -> Result[Map[String, Bytes], String] {
+  let limits = tar::Limits::{ ..tar::Limits::default(), max_entries: 65535 }
+  let entries = map_error(tar::read_all_with_limits(gunzip_delta(data)?, limits), tar::error_message)?
+  let seen : Map[String, Byte] = Map::new()
+  let selected : Map[String, Bytes] = Map::new()
+  let mut root = ""
+  let mut explicit_root = false
+  let mut explicit_top = false
+  for entry in entries {
+    let header = entry.header
+    let mut path = header.name
+    if path.starts_with("./") { path = path.slice(2, path.length()) }
+    if header.typeflag == tar::type_dir() && path.ends_with("/") {
+      path = path.slice(0, path.length() - 1)
+    }
+    if (header.name == "." || header.name == "./") && header.typeflag == tar::type_dir() {
+      if explicit_root { return Err("duplicate root in baseline tar") }
+      explicit_root = true
+      continue
+    }
+    if !delta_path(path) { return Err("unsafe path in baseline tar: " + header.name) }
+    let slash = path.index_of("/")
+    let top = if slash < 0 { path } else { path.slice(0, slash) }
+    if root != "" && root != top { return Err("baseline tar must contain one top-level directory") }
+    root = top
+    if slash < 0 {
+      if header.typeflag != tar::type_dir() || explicit_top {
+        return Err("baseline tar must contain one top-level directory")
+      }
+      explicit_top = true
+      continue
+    }
+    path = path.slice(slash + 1, path.length())
+    if !delta_path(path) { return Err("unsafe installed path in baseline tar: " + header.name) }
+    if seen.contains(path) { return Err("duplicate path in baseline tar: " + path) }
+    seen.set(path, header.typeflag)
+    if (header.typeflag == tar::type_symlink() && !delta_path(header.linkname)) ||
+    (header.typeflag == tar::type_link() &&
+      (!delta_path(header.linkname) || !header.linkname.starts_with(root + "/"))) {
+      return Err("unsafe link target in baseline tar: " + path)
+    }
+    if installed.contains(path) {
+      if header.typeflag != tar::type_reg() && header.typeflag != tar::type_reg_a() {
+        return Err("installed path is not a regular tar entry: " + path)
+      }
+      selected.set(path, entry.data)
+    }
+  }
+  for path in installed {
+    if !selected.contains(path) { return Err("installed file missing from baseline tar: " + path) }
+    let parts = path.split("/")
+    let mut parent = parts[0]
+    for i in 1..<parts.length() {
+      if seen.get(parent).unwrap_or(tar::type_dir()) != tar::type_dir() {
+        return Err("installed path traverses a non-directory tar entry: " + path)
+      }
+      parent = parent + "/" + parts[i]
+    }
+  }
+  Ok(selected)
+}
+
+fn delta_inputs(old : Bytes, archive : Bytes, options : DeltaOptions) -> Result[(Bytes, Bytes, Array[String], Array[Int64]), String] {
+  if options.mode == "binary" {
+    if archive.length().to_int64() > DELTA_RAW_LIMIT { return Err("new binary exceeds raw size limit") }
+    return Ok((old, archive, [], []))
+  }
+  let (selected, made) = if options.mode == "mac-zip" {
+    (mac_old(old)?, stored_zip(archive, DELTA_RAW_LIMIT)?)
+  } else {
+    (linux_old(old, options.installed)?, gunzip_delta(archive)?)
+  }
+  let files = selected.keys()
+  files.sort()
+  if files.length() == 0 { return Err("no installed baseline files") }
+  let sizes : Array[Int64] = []
+  let mut total = 0L
+  for path in files {
+    let size = selected.get(path).unwrap_or(Bytes::new(0)).length().to_int64()
+    sizes.push(size)
+    total = total + size
+    if total > DELTA_RAW_LIMIT { return Err("installed baseline exceeds raw size limit") }
+  }
+  let blob = Bytes::new(total.to_int())
+  let mut at = 0
+  for path in files {
+    let data = selected.get(path).unwrap_or(Bytes::new(0))
+    data.blit_to(blob, 0, at, data.length())
+    at = at + data.length()
+  }
+  Ok((blob, made, files, sizes))
+}
+
+fn delta_time_left(deadline : Int64) -> Result[Int, String] {
+  let left = (deadline - clock_monotonic_us()) / 1000L
+  if left <= 0L { return Err("delta phase exceeded its deadline") }
+  Ok(if left < 20000L { left.to_int() } else { 20000 })
+}
+
+fn check_delta_baseline(build : Int64, size : Int64, target : Int64) -> Result[Unit, String] {
+  if build < 1L || build > 2147483647L || build >= target {
+    return Err("baseline build is outside the delta build range")
+  }
+  if size <= 0L || size > DELTA_ARCHIVE_LIMIT {
+    return Err("baseline size is outside the 128 MiB delta download limit")
+  }
+  Ok(())
+}
+
+fn publish_delta(
+  w : World, feed : Feed, release : Release, archive : Bytes, current : fetch::Response,
+  ring : updater::KeyRing, options : DeltaOptions,
+  upload : (String, Bytes, Int64) -> Result[Unit, String],
+) -> Result[Array[(String, json::JsonValue)], String] {
+  let deadline = clock_monotonic_us() + options.deadline_sec.to_int64() * 1000000L
+  let live = verify_manifest(feed, current.body, ring)?
+  check_delta_baseline(live.build, live.size, release.build)?
+  let prev = public_get(w, feed, live.file, live.size, timeout_ms=delta_time_left(deadline)?)?
+  if prev.status != 200 { return Err(status_error("baseline download", prev.status)) }
+  if prev.body.length().to_int64() != live.size || updater::artifact_sha256_hex(prev.body) != live.sha256 {
+    return Err("baseline archive does not match its signed size and SHA-256")
+  }
+  let (blob, made, files, sizes) = delta_inputs(prev.body, archive, options)?
+  let _ = delta_time_left(deadline)?
+  let patch = map_error(updater::encode_verified_delta_bytes(blob, made, files=files, file_sizes=sizes,
+    chunk_size=1048576, level=6), fn(e) { e.to_string() })?
+  let _ = delta_time_left(deadline)?
+  let size = patch.length().to_int64()
+  if size * 100L >= release.size * options.ratio.to_int64() { return Err("delta exceeds configured size ratio") }
+  let made_sha = updater::artifact_sha256_hex(made)
+  let made_size = made.length().to_int64()
+  let sha = updater::artifact_sha256_hex(patch)
+  let file = platform_name(feed) + "-" + release.build.to_string() + "-from-" + live.build.to_string() + "-" + sha.slice(0, 12) + ".delta"
+  if !valid_basename(file) { return Err("invalid delta filename") }
+  upload(file, patch, deadline)?
+  let readback = public_get_retry_with(
+    fn() { public_get(w, feed, file, size, timeout_ms=delta_time_left(deadline)?) },
+    fn(ms) { sleep_ms(w, ms) }, [250, 500], true,
+  )?
+  if readback.status != 200 { return Err(status_error("delta public readback", readback.status)) }
+  if !bytes_equal(readback.body, patch) || updater::artifact_sha256_hex(readback.body) != sha {
+    return Err("public delta does not match uploaded bytes")
+  }
+  let _ = delta_time_left(deadline)?
+  Ok([
+    ("raw", updater::json_obj([("sha256", json::JStr(made_sha)), ("size", json::JInt(made_size))])),
+    ("deltas", json::JArr([updater::json_obj([
+      ("from", json::JInt(live.build)), ("file", json::JStr(file)),
+      ("sha256", json::JStr(sha)), ("size", json::JInt(size)),
+    ])])),
+  ])
+}
+
+fn delta_manifest(
+  w : World, feed : Feed, release : Release, archive : Bytes, current : fetch::Response,
+  base : Bytes, seed : Bytes, ring : updater::KeyRing, live_keys : updater::KeyRing,
+  options : DeltaOptions, upload : (String, Bytes, Int64) -> Result[Unit, String],
+) -> Bytes {
+  if options.mode == "" || current.status == 404 { return base }
+  match delta_manifest_bytes(w, feed, release, archive, current, seed, ring, live_keys, options, upload) {
+    Ok(body) => body
+    Err(error) => {
+      io_eprintln(w, "pion-release: warning: skipping delta: " + error)
+      base
+    }
+  }
+}
+
+fn delta_number(text : String, max : Int) -> Result[Int, String] {
+  let mut value = 0L
+  for i in 0..<text.length() {
+    let digit = text.code_unit_at(i) - 48
+    if digit < 0 || digit > 9 { return Err("delta option must be a positive decimal integer") }
+    value = value * 10L + digit.to_int64()
+    if value > max.to_int64() { return Err("delta option exceeds its maximum") }
+  }
+  if value == 0L { return Err("delta option must be positive") }
+  Ok(value.to_int())
+}
+
+fn delta_manifest_bytes(
+  w : World, feed : Feed, release : Release, archive : Bytes, current : fetch::Response,
+  seed : Bytes, ring : updater::KeyRing, live_keys : updater::KeyRing,
+  options : DeltaOptions, upload : (String, Bytes, Int64) -> Result[Unit, String],
+) -> Result[Bytes, String] {
+  let fields = publish_delta(w, feed, release, archive, current, live_keys, options, upload)?
+  let body = manifest_bytes(feed, release, seed, delta_fields=fields)?
+  if body.length().to_int64() > MANIFEST_LIMIT { return Err("delta metadata exceeds the manifest size limit") }
+  let _ = verify_manifest(feed, body, ring)?
+  Ok(body)
+}

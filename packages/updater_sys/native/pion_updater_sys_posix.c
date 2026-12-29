@@ -31,6 +31,13 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined(__linux__)
+#include <sys/syscall.h>
+#ifndef RENAME_EXCHANGE
+#define RENAME_EXCHANGE (1U << 1)
+#endif
+#endif
+
 extern char **environ;
 
 static void set_err(char *buf, int64_t cap, const char *msg) {
@@ -1143,8 +1150,8 @@ int32_t pion_updater_sys_same_volume(const char *path_a, const char *path_b) {
 }
 
 int32_t pion_updater_sys_atomic_swap(const char *path_a, const char *path_b, char *err_buf, int64_t err_cap) {
-#if defined(__linux__) && defined(RENAME_EXCHANGE)
-  if (renameat2(AT_FDCWD, path_a, AT_FDCWD, path_b, RENAME_EXCHANGE) == 0) {
+#if defined(__linux__) && defined(SYS_renameat2)
+  if (syscall(SYS_renameat2, AT_FDCWD, path_a, AT_FDCWD, path_b, (unsigned int)RENAME_EXCHANGE) == 0) {
     fsync_parent_dir(path_a);
     fsync_parent_dir(path_b);
     return 0;

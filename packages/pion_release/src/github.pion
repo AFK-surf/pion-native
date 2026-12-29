@@ -155,7 +155,10 @@ fn publish_github(
 
   let current = public_get_retry(w, feed, feed.name, MANIFEST_LIMIT, !initial)?
   match prepare_publish(w, feed, current, input, archive_path, seed, ring, live_keys, initial)? {
-    PublishPlan::AlreadyLive(body) => verify_public(w, feed, body, ring, None)
+    PublishPlan::AlreadyLive(body) => {
+      let expected_build = verify_manifest(feed, body, ring)?.build
+      verify_public(w, feed, body, expected_build, ring, None)
+    }
     PublishPlan::Upload(live, release, archive, manifest) => {
       let _ = upload_asset(w, github, feed, release_id, release.file, archive, "application/octet-stream")?
       if initial {
@@ -184,7 +187,7 @@ fn publish_github(
         }
       }
       let previous_body = if current.status == 200 { Some(current.body) } else { None }
-      verify_public(w, feed, manifest, ring, previous_body)
+      verify_public(w, feed, manifest, release.build, ring, previous_body)
     }
   }
 }

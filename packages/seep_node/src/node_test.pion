@@ -158,6 +158,43 @@ fn bind_node(
   }
 }
 
+///| Tells a test whose clock is its own when that may go on: once what the nodes sent over loopback is there. For on a busy
+///| machine it is late, since a Mac for one carries it over in a thread that has to wait for its turn, and a datagram that
+///| comes a few milliseconds late would be late by seconds of a clock that does not wait.
+struct Loopback {
+  socket : udp::UdpSocket
+  at : udp::SocketAddr
+  got : udp::RecvBuffers
+  mut mark : Int
+}
+
+fn Loopback::new() -> Loopback {
+  let socket = socket_on(udp::IpAddr::localhost_v4())
+  Loopback::{ socket, at: udp_ok(socket.local_addr()), got: udp::RecvBuffers::new(1, 64), mark: 0 }
+}
+
+///| Wait for all that was sent before. Loopback keeps the order, so what a socket sends to itself then comes behind it.
+fn Loopback::settle(self : Loopback) -> Unit {
+  self.mark = (self.mark + 1) & 255
+  let mark = Bytes::new(1)
+  mark[0] = self.mark.to_byte()
+  // Sent anew after 100 ms, since the system may have lost it.
+  for _ in 0..<100 {
+    udp_ok(self.socket.send_to(self.at, mark, 0, 1))
+    let again = now_ms() + 100L
+    while udp_ok(self.socket.poll_readable((again - now_ms()).max(0L).to_int())) {
+      let _ = udp_ok(self.socket.recv(self.got))
+      let got = self.got.payload_bytes(0)
+      if got.length() > 0 && got[got.length() - 1] == mark[0] { return }
+    }
+  }
+  panic("loopback carries nothing over")
+}
+
+fn Loopback::close(self : Loopback) -> Unit {
+  let _ = self.socket.close()
+}
+
 ///| `ahead` is by how many µs the clock of the two is ahead of the real one (`live_through`).
 fn poll_pair_until(w : World, a : SeepNode, b : SeepNode, timeout_ms : Int64, pred : () -> Bool, ahead : Int64 = 0L) -> Bool {
   let dl = now_ms() + timeout_ms
@@ -1052,11 +1089,6 @@ fn make_rows_delta(actor : Bytes, n : Int, size : Int) -> dstate_sync::DeltaBatc
   dstate_sync::extract_delta_ctx(st, dstate_sync::DotContext::new())
 }
 
-fn spin_us(us : Int64) -> Unit {
-  let end = now_us() + us
-  while now_us() < end { let _ = 0 }
-}
-
 test "a first sync of several pages is quick for a host that polls every 33 ms" (w : World) {
   let domain = test_domain()
   let id_a = make_identity(domain, 5000)
@@ -1077,13 +1109,13 @@ test "a first sync of several pages is quick for a host that polls every 33 ms" 
   expect(a.add_peer(w, b.addr(), Some(id_b.device_card().fingerprint()), [gid], t).is_ok(), "peer")
   let mut synced = false
   let mut lost = 0
+  let loopback = Loopback::new()
   while !synced && t - t0 < 5000000L {
     t = t + 33000L
     expect(a.poll(w, t).is_ok(), "poll a")
-    // Loopback needs a moment to deliver.
-    spin_us(100L)
+    loopback.settle()
     expect(b.poll(w, t).is_ok(), "poll b")
-    spin_us(100L)
+    loopback.settle()
     // `next_stream_id` counts every stream a node ever had.
     if a.next_stream_id > 2 || b.next_stream_id > 2 { lost = lost + 1 }
     if b.group_stats(gid) is Some(s) && s.deltas_persisted >= 2 {
@@ -1093,6 +1125,7 @@ test "a first sync of several pages is quick for a host that polls every 33 ms" 
   let took = ((t - t0) / 1000L).to_string() + " ms"
   expect(synced, "synced within 5 s of the nodes' time, gave up after " + took)
   expect(lost == 0 && a.next_stream_id == 2 && b.next_stream_id == 2, "one stream carried it all")
+  loopback.close()
   a.close(w, t)
   b.close(w, t)
 }
@@ -1570,13 +1603,15 @@ test "a stream that ended is opened again only where it is missing, and nobody a
     }
     low.streams_by_id.keys().length() == 2 && high.streams_by_id.keys().length() == 2
   }
-  expect(poll_pair_until(w, low, high, 5000L, in_step), "both groups sync, each over one stream")
-  expect(low.next_stream_id == 4 && high.next_stream_id == 4, "one of two streams for the first group is closed again")
+  // `low` has had three then. `high` has not seen the third if `low` closed it before it was out, as it does when both
+  // come to it at once.
+  expect(poll_pair_until(w, low, high, 5000L, fn() { in_step() && low.next_stream_id == 4 }),
+    "both groups sync, each over one stream, and one of two streams for the first group is closed again")
 
   // The other one goes on, so nothing is to be opened for the first group. `high` opens one for the second.
   end_group_stream(w, high, g2, now_us())
   let mut ahead = live_through(w, low, high, 1500L)
-  expect(in_step() && low.next_stream_id == 5 && high.next_stream_id == 5, "a new stream for the second group alone")
+  expect(in_step() && low.next_stream_id == 5 && high.next_stream_id <= 5, "a new stream for the second group alone")
   for node in [low, high] {
     let t = now_us() + ahead
     ok(node.poll(w, t))

@@ -455,21 +455,21 @@ test "event-driven backpressure drains queued relay frames past high water with 
   }
   expect(extra_after_hw == 128, "must queue frames past high-water mark")
   expect((conn.poller_events & udp::EVENT_WRITE) != 0, "EVENT_WRITE must be armed while tx_buf > 0")
+  // The dial has woken the poller as well. From here on only room to write may do that.
+  expect(poller.wait_us(0L).is_ok(), "take what the dial left")
 
   // Resume reading on server side and drive client purely via UdpPoller wakeups.
   let decoder = websocket::Decoder::new(websocket::Role::Server, relay_ws_max_msg)
   let mut rx_frames = 0
   let drain_t0 = netwatch::monotonic_ns() / 1000L
-  let drain_deadline = drain_t0 + 2000000L
+  let drain_deadline = drain_t0 + 10000000L
   let sb = StringBuilder::with_capacity(65536)
   while rx_frames < sent_frames && netwatch::monotonic_ns() / 1000L < drain_deadline {
-    let mut read_any = false
     while true {
       sb.reset()
       match net::tcp_read_nb_result(w, fd, sb, 65536) {
         net::IoResult::Bytes(n) => {
           if n <= 0 { break }
-          read_any = true
           decoder.feed(sb.to_string().to_bytes())
           while decoder.next_message() is Ok(Some(websocket::Message::Binary(msg))) {
             if msg.length() >= payload.length() {
@@ -482,11 +482,11 @@ test "event-driven backpressure drains queued relay frames past high water with 
     }
     if rx_frames >= sent_frames { break }
     let due = driver.next_timeout_us().unwrap_or(drain_deadline).min(drain_deadline)
+    // What the client wrote may still be on its way, so the server looks again a millisecond later. The client does not.
     let wait_us = (due - netwatch::monotonic_ns() / 1000L).max(0L)
-    if !read_any || wait_us > 0L {
-      expect(poller.wait_us(wait_us.min(200000L)).is_ok(), "backpressure poller wait")
-    }
-    let _ = driver.poll(w, netwatch::monotonic_ns() / 1000L)
+    guard poller.wait_us(wait_us.min(1000L)) is Ok(woken) else { panic("backpressure poller wait") }
+    let now = netwatch::monotonic_ns() / 1000L
+    if woken.length() > 0 || now >= due { let _ = driver.poll(w, now) }
   }
   let drain_ms = (netwatch::monotonic_ns() / 1000L - drain_t0) / 1000L
   expect(

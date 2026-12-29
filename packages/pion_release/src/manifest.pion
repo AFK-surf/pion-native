@@ -73,8 +73,11 @@ fn live_ring(expected : Bytes, prev : Option[Bytes]) -> Result[updater::KeyRing,
   map_error(updater::KeyRing::from_raw_keys(keys), fn(e) { e.to_string() })
 }
 
-fn manifest_bytes(feed : Feed, release : Release, seed : Bytes) -> Result[Bytes, String] {
-  let payload = updater::json_obj([
+fn manifest_bytes(
+  feed : Feed, release : Release, seed : Bytes,
+  delta_fields~ : Array[(String, json::JsonValue)] = [],
+) -> Result[Bytes, String] {
+  let payload_fields = [
     ("kind", json::JStr(feed.kind)),
     ("channel", json::JStr(feed.channel)),
     ("version", json::JStr(release.version)),
@@ -84,22 +87,30 @@ fn manifest_bytes(feed : Feed, release : Release, seed : Bytes) -> Result[Bytes,
     ("size", json::JInt(release.size)),
     ("min_os", json::JStr(release.min_os)),
     ("notes_url", json::JStr(release.notes_url)),
-  ])
+  ]
+  for field in delta_fields { payload_fields.push(field) }
+  let payload = updater::json_obj(payload_fields)
   let signed = map_error(updater::sign_canonical_payload(seed, payload), fn(e) { e.to_string() })?
   let envelope = updater::json_obj([
     ("key", json::JStr(signed.key_id)),
     ("release", json::JStr(signed.release_b64)),
     ("signature", json::JStr(signed.signature_b64)),
   ])
-  let root = updater::json_obj([
+  let root_fields = [
     ("version", json::JStr(release.version)),
     ("versionCode", json::JInt(release.build)),
     ("file", json::JStr(release.file)),
     ("sha256", json::JStr(release.sha256)),
     ("size", json::JInt(release.size)),
     ("signed", envelope),
-  ])
-  Ok(updater::stringify_strict_json(root)?.to_bytes())
+  ]
+  for field in delta_fields {
+    // Mirror canonical field order so an AlreadyLive rerun can rebuild the exact
+    // same envelope from the authenticated payload alone.
+    let value = updater::parse_strict_json(updater::stringify_canonical_json(field.1)?)?
+    root_fields.push((field.0, value))
+  }
+  Ok(updater::stringify_strict_json(updater::json_obj(root_fields))?.to_bytes())
 }
 
 fn verify_manifest(feed : Feed, body : Bytes, ring : updater::KeyRing) -> Result[updater::DesktopManifest, String] {
@@ -112,7 +123,39 @@ fn verify_manifest(feed : Feed, body : Bytes, ring : updater::KeyRing) -> Result
   (path != "" && path != manifest.file) {
     return Err("release archive must be a basename for the configured platform")
   }
+  let fields = signed_delta_fields(body)?
+  if fields.length() != 0 && (fields.length() != 2 || manifest.raw.is_none() || manifest.deltas.length() == 0) {
+    return Err("signed delta metadata requires a raw artifact and at least one delta")
+  }
+  for delta in manifest.deltas {
+    if !valid_basename(delta.file) || delta.from_build < 1L ||
+    delta.from_build > 2147483647L || delta.from_build >= manifest.build {
+      return Err("invalid signed delta filename or source build")
+    }
+  }
   Ok(manifest)
+}
+
+// Call after signature verification. The outer values are only checked for equality.
+fn signed_delta_fields(body : Bytes) -> Result[Array[(String, json::JsonValue)], String] {
+  let root = updater::parse_strict_json_bytes(body)?
+  let signed = updater::json_get(root, "signed").unwrap_or(json::JNull)
+  let encoded = required_text(signed, "release")?
+  let payload = updater::parse_strict_json_bytes(map_error(base64::decode(encoded), fn(_) { "invalid signed payload encoding" })?)?
+  let fields : Array[(String, json::JsonValue)] = []
+  for name in ["raw", "deltas"] {
+    match (updater::json_get(payload, name), updater::json_get(root, name)) {
+      (None, None) => ()
+      (Some(inner), Some(outer)) => {
+        if updater::stringify_canonical_json(inner)? != updater::stringify_canonical_json(outer)? {
+          return Err("outer " + name + " differs from signed " + name)
+        }
+        fields.push((name, inner))
+      }
+      _ => return Err("outer and signed " + name + " must both be present or absent")
+    }
+  }
+  Ok(fields)
 }
 
 fn new_release(feed : Feed, metadata : json::JsonValue, archive : Bytes) -> Result[Release, String] {

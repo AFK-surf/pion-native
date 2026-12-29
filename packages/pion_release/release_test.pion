@@ -1,8 +1,12 @@
 import "base64"
 import "crypto"
 import "fetch"
+import "flate"
+import "json"
 import "seep_s3"
+import "tar"
 import "updater"
+import "zip"
 
 fn expect_ok[T, E](result : Result[T, E]) -> T {
   match result {
@@ -235,7 +239,7 @@ test "verify_public fails after exhausting retries on 404 and stale 200" {
     fn(ms) { sleeps_stale.push(ms) },
     [1, 2],
   ))
-  assert(err_stale == "public manifest differs from the just-published manifest", "unexpected stale error: " + err_stale)
+  assert(err_stale == "public manifest differs from the just-published manifest (saw build 1, expected 2)", "unexpected stale error: " + err_stale)
   assert(calls_stale == 3 && sleeps_stale.length() == 2, "expected 3 attempts and 2 sleeps on stale exhaustion")
 }
 
@@ -468,4 +472,94 @@ test "bytes_equal compares lengths and raw bytes" {
   let invalid_a = expect_ok(base64::decode("gAE="))
   let invalid_b = expect_ok(base64::decode("gAI="))
   assert(!bytes_equal(invalid_a, invalid_b), "distinct invalid UTF-8 sequences must differ")
+}
+
+test "binary delta round trips the complete new binary" {
+  let old = "binary baseline with some bytes".to_bytes()
+  let next = "binary baseline with new bytes".to_bytes()
+  let options = DeltaOptions::{ mode: "binary", installed: [], deadline_sec: 30, ratio: 80 }
+  let (blob, made, files, sizes) = expect_ok(delta_inputs(old, next, options))
+  assert(files.length() == 0 && sizes.length() == 0, "binary delta must have no installed paths")
+  assert(bytes_equal(blob, old) && bytes_equal(made, next), "binary inputs must be whole files")
+  let patch = expect_ok(updater::encode_verified_delta_bytes(blob, made, files=files, file_sizes=sizes))
+  assert(zip_le(patch, 8, 4) == 0L, "binary SFDELTA1 must encode n_files = 0")
+  let checksum = updater::artifact_sha256_hex(next)
+  let applied = expect_ok(updater::apply_delta_bytes(old, patch,
+    expected_made_size=next.length().to_int64(), expected_made_sha256=checksum))
+  assert(bytes_equal(applied, next), "replayed bytes must match the new binary")
+}
+
+test "stored app ZIP enforces the full output size limit" {
+  let writer = zip::ZipWriter::new()
+  let _ = expect_ok(writer.add_file("Example.app/Contents/MacOS/example", Bytes::new(256)))
+  let data = expect_ok(writer.finish())
+  let stored = expect_ok(stored_zip(data, 4096L))
+  let bytes = stored.length().to_int64()
+  assert(stored_zip(data, bytes - 1L).is_err(), "headers count toward the output cap")
+  assert(stored_zip(data, bytes).is_ok(), "an exact fit must be allowed")
+  let reader = expect_ok(zip::ZipReader::open(stored))
+  assert(reader.entries()[0].method == 0U, "the rewritten entry must be STORE")
+}
+
+test "signed and outer delta metadata must agree" {
+  let feed = test_feed()
+  let (seed, _, ring) = test_keys()
+  let release = test_release(2L, "1.0.2")
+  let digest = updater::artifact_sha256_hex("raw".to_bytes())
+  let fields = [
+    ("raw", updater::json_obj([("sha256", json::JStr(digest)), ("size", json::JInt(3L))])),
+    ("deltas", json::JArr([updater::json_obj([
+      ("from", json::JInt(1L)), ("file", json::JStr("delta.delta")),
+      ("sha256", json::JStr(digest)), ("size", json::JInt(3L)),
+    ])])),
+  ]
+  let body = expect_ok(manifest_bytes(feed, release, seed, delta_fields=fields))
+  assert(expect_ok(verify_manifest(feed, body, ring)).deltas.length() == 1, "valid delta must verify")
+  let text = body.to_string()
+  assert(verify_manifest(feed, text.replace("delta.delta", "other.delta").to_bytes(), ring).is_err(),
+    "outer-only delta changes must be rejected")
+  assert(verify_manifest(feed, text.replace("raw", "missing_raw").to_bytes(), ring).is_err(),
+    "missing outer raw must be rejected")
+  match expect_ok(plan_manifest(feed, test_response(200, body), release, seed, ring, ring, false)) {
+    PublishPlan::AlreadyLive(existing) => assert(bytes_equal(existing, body), "already live manifest bytes changed")
+    _ => panic("expected signed delta selection to stay frozen")
+  }
+}
+
+test "delta baseline rejects oversized downloads and invalid source builds" {
+  assert(check_delta_baseline(1L, 134217728L, 2L).is_ok(), "the exact 128 MiB limit is accepted")
+  assert(check_delta_baseline(1L, 134217729L, 2L).is_err(), "oversized baselines are refused")
+  assert(check_delta_baseline(2147483648L, 1L, 2147483649L).is_err(), "source build must fit the desktop protocol")
+  assert(check_delta_baseline(2L, 1L, 2L).is_err(), "source build must precede the target")
+}
+
+test "public manifest backoff spans cached release downloads" {
+  let mut delay = 0
+  for ms in VERIFY_PUBLIC_RETRY_DELAYS_MS { delay = delay + ms }
+  assert(delay >= 90000, "public verification needs at least 90 seconds of retry delays")
+}
+
+test "mac baseline checks the aggregate size before reading ZIP entries" {
+  let writer = zip::ZipWriter::new()
+  let _ = expect_ok(writer.add_file("Example.app/Contents/MacOS/a", Bytes::new(60)))
+  let _ = expect_ok(writer.add_file("Example.app/Contents/MacOS/b", Bytes::new(60)))
+  let data = expect_ok(writer.finish())
+  assert(expect_err(mac_old(data, max_total_bytes=100L)) == "installed baseline exceeds raw size limit",
+    "the sum of selected entries must be checked before decompression")
+  assert(mac_old(data, max_total_bytes=120L).is_ok(), "selected entries can fill the limit")
+}
+
+test "linux baseline strips the single archive root and rejects other layouts" {
+  let data = "installed".to_bytes()
+  let app = tar::Entry::new(tar::Header::new("example-app/program", data.length().to_int64()), data)
+  let extra = tar::Entry::new(tar::Header::new("other-app/program", data.length().to_int64()), data)
+  let flat = tar::Entry::new(tar::Header::new("program", data.length().to_int64()), data)
+  let root = tar::Entry::new(tar::Header::dir("."), Bytes::new(0))
+  let single = expect_ok(flate::gzip_compress(expect_ok(tar::write_all([root, app])), 6))
+  let trees = expect_ok(flate::gzip_compress(expect_ok(tar::write_all([app, extra])), 6))
+  let no_tree = expect_ok(flate::gzip_compress(expect_ok(tar::write_all([flat])), 6))
+  let selected = expect_ok(linux_old(single, ["program"]))
+  assert(bytes_equal(selected.get("program").unwrap_or(Bytes::new(0)), data), "selected path must omit the archive root")
+  assert(linux_old(trees, ["program"]).is_err(), "multiple archive roots must be rejected")
+  assert(linux_old(no_tree, ["program"]).is_err(), "flat archives must be rejected")
 }

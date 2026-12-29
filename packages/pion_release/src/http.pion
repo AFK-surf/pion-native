@@ -8,6 +8,8 @@ let MANIFEST_LIMIT : Int64 = 1048576L
 let ARCHIVE_CACHE : String = "public, max-age=31536000, immutable"
 let USER_AGENT : String = "pion-release/0.1"
 let DEFAULT_RETRY_DELAYS_MS : Array[Int] = [500, 1000, 2000, 4000, 8000]
+// A release download URL can still serve a stale redirect or cached 404 after publication.
+let VERIFY_PUBLIC_RETRY_DELAYS_MS : Array[Int] = [500, 1000, 2000, 4000, 8000, 10000, 10000, 15000, 15000, 15000, 15000]
 
 struct Bucket {
   config : seep_s3::S3Config
@@ -23,6 +25,7 @@ fn send(
   limit : Int64,
   allow_http : Bool,
   redirects : Bool,
+  timeout_ms~ : Int = 120000,
 ) -> Result[fetch::Response, String] {
   let req = fetch::request(method, url)
   if allow_http {
@@ -34,8 +37,8 @@ fn send(
     fetch::no_redirects(req)
   }
   req.max_body_bytes = limit
-  req.connect_timeout_ms = 5000
-  req.timeout_ms = 120000
+  req.connect_timeout_ms = if timeout_ms < 5000 { timeout_ms } else { 5000 }
+  req.timeout_ms = timeout_ms
   for header in headers {
     map_error(fetch::set_header(req, header.0, header.1), fn(_) { "invalid HTTP request header" })?
   }
@@ -73,12 +76,13 @@ fn object_request(
   body : Bytes,
   headers : Array[seep_s3::HttpHeader],
   limit : Int64,
+  timeout_ms~ : Int = 120000,
 ) -> Result[fetch::Response, String] {
   let now = map_error(time::Timestamp::from_second(fs_ops::unix_time_ms() / 1000L), fn(_) { "invalid system time" })?
   let rfc = now.to_rfc3339()
   let date = rfc.slice(0, 4) + rfc.slice(5, 7) + rfc.slice(8, 13) + rfc.slice(14, 16) + rfc.slice(17, 20)
   let (url, wire) = signed_object_request(bucket, method, name, body, headers, date)?
-  send(w, method, url, wire, body, limit, bucket.config.policy.allow_http, false)
+  send(w, method, url, wire, body, limit, bucket.config.policy.allow_http, false, timeout_ms=timeout_ms)
 }
 
 fn signed_object_request(
@@ -108,11 +112,11 @@ fn signed_object_request(
   Ok((spec.url, wire))
 }
 
-fn public_get(w : World, feed : Feed, name : String, limit : Int64) -> Result[fetch::Response, String] {
+fn public_get(w : World, feed : Feed, name : String, limit : Int64, timeout_ms~ : Int = 120000) -> Result[fetch::Response, String] {
   send(
     w, "GET", feed.public_base + "/" + name,
     [("cache-control", "no-cache"), ("user-agent", USER_AGENT)],
-    Bytes::new(0), limit, feed.allow_http, true,
+    Bytes::new(0), limit, feed.allow_http, true, timeout_ms=timeout_ms,
   )
 }
 
@@ -153,22 +157,31 @@ fn public_get_retry(
   )
 }
 
-fn archive_put(w : World, bucket : Bucket, release : Release, archive : Bytes) -> Result[Unit, String] {
+fn archive_put(w : World, bucket : Bucket, name : String, sha : String, archive : Bytes, deadline_us~ : Option[Int64] = None) -> Result[Unit, String] {
   let headers = [
     seep_s3::HttpHeader::new("if-none-match", "*"),
     seep_s3::HttpHeader::new("cache-control", ARCHIVE_CACHE),
     seep_s3::HttpHeader::new("content-type", "application/octet-stream"),
   ]
-  let res = object_request(w, bucket, "PUT", release.file, archive, headers, MANIFEST_LIMIT)?
+  let timeout = match deadline_us {
+    None => 120000
+    Some(deadline) => delta_time_left(deadline)?
+  }
+  let res = object_request(w, bucket, "PUT", name, archive, headers, MANIFEST_LIMIT, timeout_ms=timeout)?
   if res.status == 200 {
     return Ok(())
   }
   if res.status != 412 && res.status != 409 {
     return Err(status_error("archive upload", res.status))
   }
-  let existing = object_request(w, bucket, "GET", release.file, Bytes::new(0), [], release.size)?
-  if existing.status != 200 || existing.body.length().to_int64() != release.size ||
-  updater::artifact_sha256_hex(existing.body) != release.sha256 {
+  let size = archive.length().to_int64()
+  let remaining = match deadline_us {
+    None => 120000
+    Some(deadline) => delta_time_left(deadline)?
+  }
+  let existing = object_request(w, bucket, "GET", name, Bytes::new(0), [], size, timeout_ms=remaining)?
+  if existing.status != 200 || existing.body.length().to_int64() != size ||
+  updater::artifact_sha256_hex(existing.body) != sha {
     return Err("immutable archive already exists with different bytes, or could not be verified")
   }
   Ok(())

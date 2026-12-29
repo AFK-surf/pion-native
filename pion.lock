@@ -46,6 +46,13 @@ subdir = "packages/dstate_sync"
 [[package]]
 name = "flate"
 git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:3369b8c50889eb12bc3a1f9f206ef351fb81d9ed"
+rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed"
+subdir = "packages/flate"
+
+[[package]]
+name = "flate"
+git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:updater-v0.3.10"
 rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/flate"
@@ -121,6 +128,13 @@ rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed"
 subdir = "packages/seep_webdav"
 
 [[package]]
+name = "tar"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:3369b8c50889eb12bc3a1f9f206ef351fb81d9ed"
+rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed"
+subdir = "packages/tar"
+
+[[package]]
 name = "threep"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "tag:threep-v0.1.2"
@@ -175,3 +189,10 @@ git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:3369b8c50889eb12bc3a1f9f206ef351fb81d9ed"
 rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed"
 subdir = "packages/websocket"
+
+[[package]]
+name = "zip"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "rev:3369b8c50889eb12bc3a1f9f206ef351fb81d9ed"
+rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed"
+subdir = "packages/zip"

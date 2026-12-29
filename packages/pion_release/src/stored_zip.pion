@@ -1,0 +1,108 @@
+import "zip"
+
+fn zip_le(data : Bytes, offset : Int, width : Int) -> Int64 {
+  let mut value = 0L
+  for i in 0..<width {
+    value = value | (data[offset + i].to_int().to_int64() << (8 * i))
+  }
+  value
+}
+
+fn zip_write_le(data : Bytes, offset : Int, width : Int, value : Int64) -> Unit {
+  for i in 0..<width {
+    data[offset + i] = (value >> (8 * i)).to_int().to_byte()
+  }
+}
+
+fn zip_extras(data : Bytes, start : Int, size : Int) -> Result[Unit, String] {
+  let end = start + size
+  let mut at = start
+  while at < end {
+    if end - at < 4 || zip_le(data, at, 2) == 1L {
+      return Err("malformed or ZIP64 extra field")
+    }
+    at = at + 4 + zip_le(data, at + 2, 2).to_int()
+    if at > end { return Err("malformed ZIP extra field length") }
+  }
+  Ok(())
+}
+
+fn stored_zip(data : Bytes, max_total_bytes : Int64) -> Result[Bytes, String] {
+  let reader = open_app_zip(data, max_total_bytes)?
+  let mut end = data.length() - 22
+  while end >= 0 && !(zip_le(data, end, 4) == 0x06054b50L &&
+    zip_le(data, end + 20, 2) == (data.length() - end - 22).to_int64()) {
+    end = end - 1
+  }
+  if end < 0 || reader.is_zip64() || zip_le(data, end + 4, 4) != 0L ||
+  zip_le(data, end + 8, 2) != reader.len().to_int64() ||
+  zip_le(data, end + 10, 2) != reader.len().to_int64() {
+    return Err("expected a single-disk ZIP32 archive")
+  }
+  let cd_start = zip_le(data, end + 16, 4)
+  if cd_start + zip_le(data, end + 12, 4) != end.to_int64() {
+    return Err("invalid ZIP central directory bounds")
+  }
+  let entries = reader.entries()
+  let headers : Array[(Int, Int, Int, Int)] = []
+  let mut cd = cd_start.to_int()
+  let mut total = (data.length() - cd).to_int64()
+  for entry in entries {
+    if end - cd < 46 || zip_le(data, cd, 4) != 0x02014b50L ||
+    zip_le(data, cd + 34, 2) != 0L || entry.is_zip64 ||
+    (entry.flags & 0x41U) != 0U || (entry.method != 0U && entry.method != 8U) {
+      return Err("unsupported ZIP central entry")
+    }
+    let name = zip_le(data, cd + 28, 2).to_int()
+    let extra = zip_le(data, cd + 30, 2).to_int()
+    let cd_len = 46 + name + extra + zip_le(data, cd + 32, 2).to_int()
+    if cd_len > end - cd { return Err("truncated ZIP central header") }
+    zip_extras(data, cd + 46 + name, extra)?
+    let local = entry.local_header_offset.to_int()
+    if local < 0 || cd_start - entry.local_header_offset < 30L ||
+    zip_le(data, local, 4) != 0x04034b50L || (zip_le(data, local + 6, 2) & 0x41L) != 0L {
+      return Err("invalid ZIP local header")
+    }
+    let local_name = zip_le(data, local + 26, 2).to_int()
+    let local_extra = zip_le(data, local + 28, 2).to_int()
+    let local_len = 30 + local_name + local_extra
+    if entry.local_header_offset + local_len.to_int64() + entry.compressed_size > cd_start {
+      return Err("truncated ZIP local entry")
+    }
+    zip_extras(data, local + 30 + local_name, local_extra)?
+    total = total + local_len.to_int64() + entry.uncompressed_size
+    if total > max_total_bytes { return Err("stored ZIP exceeds output limit") }
+    headers.push((local, local_len, cd, cd_len))
+    cd = cd + cd_len
+  }
+  if cd != end { return Err("unrecognized ZIP central directory records") }
+  let out = Bytes::new(total.to_int())
+  let new_cd = out.length() - (data.length() - cd_start.to_int())
+  let mut at = 0
+  let mut cd_at = new_cd
+  for i in 0..<headers.length() {
+    let (local, local_len, central, central_len) = headers[i]
+    let entry = entries[i]
+    // The bounded ZIP reader inflates and checks the entry's CRC and size.
+    let body = map_error(reader.read_entry(i), fn(e) { e.to_string() })?
+    let size = body.length().to_int64()
+    data.blit_to(out, local, at, local_len)
+    zip_write_le(out, at + 6, 2, zip_le(data, local + 6, 2) & 0xfff1L)
+    zip_write_le(out, at + 8, 2, 0L)
+    zip_write_le(out, at + 14, 4, zip_le(data, central + 16, 4))
+    zip_write_le(out, at + 18, 4, size)
+    zip_write_le(out, at + 22, 4, size)
+    body.blit_to(out, 0, at + local_len, body.length())
+    data.blit_to(out, central, cd_at, central_len)
+    zip_write_le(out, cd_at + 8, 2, zip_le(data, central + 8, 2) & 0xfff1L)
+    zip_write_le(out, cd_at + 10, 2, 0L)
+    zip_write_le(out, cd_at + 20, 4, size)
+    zip_write_le(out, cd_at + 42, 4, at.to_int64())
+    at = at + local_len + body.length()
+    cd_at = cd_at + central_len
+  }
+  data.blit_to(out, end, cd_at, data.length() - end)
+  zip_write_le(out, cd_at + 12, 4, (cd_at - new_cd).to_int64())
+  zip_write_le(out, cd_at + 16, 4, new_cd.to_int64())
+  Ok(out)
+}

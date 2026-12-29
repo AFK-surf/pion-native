@@ -5351,6 +5351,54 @@ static void cut(const char *from, const char *to, int start, int end) {
     EQ(pion_ffmpeg_reader_close(r), 0);
 }
 
+// The first second twice, each dts half a second after its pts. FFmpeg 9.0.2 and MP4Box 26.07:
+// ffmpeg -f lavfi -i 'color=s=64x48:r=4:d=2,geq=lum=32+20*N:cb=128:cr=128' -c:v h264_videotoolbox -allow_sw 1
+//   -g 1 -bf 0 -video_track_timescale 1000 grey.mp4
+// seq 0 7 | awk 'BEGIN{print "#timescale=1000"}{print 250*$1,250*($1-2)}' > times.txt
+// MP4Box -add grey.mp4:times=times.txt:negctts -new timed.mp4
+// MP4Box -new -add timed.mp4:noedit:negctts plain.mp4
+// MP4Box -edits 1=re0-1000/1000,0e1000/1000-1000/1000,0 -out twice.mp4 plain.mp4
+static void test_early_keys(void) {
+    static const char film[] =
+        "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";
+    uint8_t file[sizeof(film)];
+    int len = av_base64_decode(file, film, sizeof(file));
+    EQ(len, 1678);
+    int64_t *keys = NULL;
+    EQ(pion_ffmpeg_keyframes(NULL, 0, file, len, 0, 250001, 0, &keys), 2);
+    EQ(keys[0], 0);
+    EQ(keys[1], 250000);
+    pion_ffmpeg_free(keys);
+    EQ(pion_ffmpeg_keyframes(NULL, 0, file, len, 250000, 500000, 0, &keys), 1);
+    EQ(keys[0], 250000);
+    pion_ffmpeg_free(keys);
+    EQ(pion_ffmpeg_keyframes(NULL, 0, file, len, 251000, PION_FFMPEG_UNKNOWN, 1, &keys), 1);
+    EQ(keys[0], 250000);
+    pion_ffmpeg_free(keys);
+    EQ(pion_ffmpeg_keyframes(NULL, 0, file, len, 0, PION_FFMPEG_UNKNOWN, 0, &keys), 6);
+    EQ(keys[5], 1250000); // the one at 1500 ms is hidden
+    pion_ffmpeg_free(keys);
+}
+
 static void test_cut(void) {
     char ts[512], mkv[512], mp4[512], v[512];
     int64_t actual = 0;
@@ -6968,6 +7016,27 @@ static void test_edits(void) {
         unlink(out);
     }
     unload(m);
+
+    // The last B-picture of the first edit comes after a hidden reference in decoding order.
+    // Its time is already past the cut, but a keyframe of the next edit still belongs in it.
+    unlink(edits);
+    make_edits(v, edits, 120, 360, 0, 940);
+    int64_t *keys = NULL;
+    EQ(pion_ffmpeg_keyframes(edits, (int64_t)strlen(edits), NULL, 0, 0, 280001, 0, &keys), 2);
+    EQ(keys[0], 240000);
+    EQ(keys[1], 280000);
+    pion_ffmpeg_free(keys);
+    EQ(pion_ffmpeg_keyframes(edits, (int64_t)strlen(edits), NULL, 0, 280000, PION_FFMPEG_UNKNOWN, 1, &keys), 1);
+    EQ(keys[0], 280000);
+    pion_ffmpeg_free(keys);
+
+    // The edit that starts at 280 ms hides the keyframe it needs at 240 ms. The last visible
+    // keyframe (at zero) belongs to the first edit.
+    unlink(edits);
+    make_edits(v, edits, 0, 280, 40, 940);
+    EQ(pion_ffmpeg_keyframes(edits, (int64_t)strlen(edits), NULL, 0, 280000, PION_FFMPEG_UNKNOWN, 1, &keys), 1);
+    EQ(keys[0], 240000);
+    pion_ffmpeg_free(keys);
     unlink(v);
     unlink(edits);
 }
@@ -13019,6 +13088,7 @@ static const test_t TESTS[] = {
     {test_output_race, "output race", 0},
     {test_copy_whole, "copy whole", ONE_THREAD},
     {test_cut, "cut", ONE_THREAD},
+    {test_early_keys, "early keys", ONE_THREAD},
     {test_wrap, "wrap", ONE_THREAD},
     {test_join, "join", ONE_THREAD},
     {test_join_mkv_cfr_and_png, "join mkv cfr and png", ONE_THREAD},

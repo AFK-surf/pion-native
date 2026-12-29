@@ -2458,7 +2458,7 @@ When the keyframes of the best video stream shown in [`from_us`, `to_us`) are sh
 pub fn keyframe_before(source : Source, pos_us : Int64) -> Result[Option[Int64], FfmpegError]
 ```
 
-The keyframe a clip that asks for `pos_us` starts with: the last one shown by then, or the first of all. `None` when the video has none.
+The keyframe needed to decode the picture at `pos_us`, or the first picture if none is shown yet. An MP4 or MOV edit can hide that keyframe, so it may be absent from `keyframes`. Returns `None` when the video has no keyframe.
 
 ## Saying what an input is
 

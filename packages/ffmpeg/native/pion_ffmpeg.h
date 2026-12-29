@@ -818,7 +818,8 @@ int32_t pion_ffmpeg_transcode_close(int64_t h);
 
 // Times (us) of the keyframes of the best video stream shown in [from_us, to_us), ascending, in `*out`
 // (free it with pion_ffmpeg_free; NULL for none). `to_us` = UNKNOWN is the end, any other must be above `from_us`. Returns how many.
-// `before` != 0: only the last one shown by `from_us`, or the first of all when none is.
+// With `before` != 0 return only the keyframe needed to decode the picture at `from_us` (or the first
+// picture if none is shown yet). An MP4 or MOV edit may hide that keyframe.
 int64_t pion_ffmpeg_keyframes(const char *path, int64_t path_len, const uint8_t *data, int64_t data_len,
                               int64_t from_us, int64_t to_us, int32_t before, int64_t **out);
 

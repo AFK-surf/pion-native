@@ -156,7 +156,7 @@ jobs:
       - name: Fetch prebuilt Pion toolchain
         id: fetch
         if: steps.toolchain.outputs.cache-hit != 'true'
-        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
+        uses: AFK-surf/pion/.github/actions/setup-pion@988c780fd60f28c3c0177ed43f79cc2f60c23067
         with:
           mode: fetch
           pion-rev: ${{ env.PION_REV }}
@@ -229,14 +229,14 @@ jobs:
 
       - name: Restore Pion CAS
         id: pion-cache
-        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
+        uses: AFK-surf/pion/.github/actions/setup-pion@988c780fd60f28c3c0177ed43f79cc2f60c23067
         with:
           mode: restore
           pionc: ${{ env.PIONC }}
           rt-lib: ${{ env.PION_RT_LIB }}
           slot: linux
           prefix: pion-native
-          refresh-hours: '4'
+          refresh-hours: '24'
           locks: pion.lock
           cas-dir: ${{ runner.temp }}/pion-cas
           git-dir: ${{ runner.temp }}/pion-git
@@ -326,7 +326,7 @@ jobs:
 
       # Only default-branch runs write the CAS cache; PRs restore main's warm cache read-only.
       - name: Save Pion CAS
-        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
+        uses: AFK-surf/pion/.github/actions/setup-pion@988c780fd60f28c3c0177ed43f79cc2f60c23067
         with:
           mode: save
           pionc: ${{ env.PIONC }}
@@ -368,8 +368,26 @@ jobs:
 
       - name: Ensure zstd is installed
         run: |
-          brew --prefix --installed zstd >/dev/null 2>&1 ||
+          set -eu
+          ZSTD_PREFIX=""
+          if command -v unzstd >/dev/null 2>&1; then
+            cand=$(cd "$(dirname "$(command -v unzstd)")/.." && pwd)
+            if [ -f "$cand/include/zstd.h" ] && [ -f "$cand/lib/libzstd.dylib" ]; then
+              ZSTD_PREFIX="$cand"
+            fi
+          fi
+          if [ -z "$ZSTD_PREFIX" ] && [ -f /opt/homebrew/opt/zstd/include/zstd.h ] && [ -f /opt/homebrew/opt/zstd/lib/libzstd.dylib ]; then
+            ZSTD_PREFIX="/opt/homebrew/opt/zstd"
+          fi
+          if [ -z "$ZSTD_PREFIX" ]; then
             HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install --quiet zstd
+            if [ -f /opt/homebrew/opt/zstd/include/zstd.h ] && [ -f /opt/homebrew/opt/zstd/lib/libzstd.dylib ]; then
+              ZSTD_PREFIX="/opt/homebrew/opt/zstd"
+            fi
+          fi
+          if [ -n "$ZSTD_PREFIX" ]; then
+            echo "ZSTD_PREFIX=$ZSTD_PREFIX" >> "$GITHUB_ENV"
+          fi
 
       # Which packages' C suites already passed on main, and on which inputs (see scripts/c-suite.sh).
       - name: Restore C suite passes
@@ -380,19 +398,17 @@ jobs:
           key: c-suite-passed-v1-${{ runner.os }}-${{ github.run_id }}
           restore-keys: c-suite-passed-v1-${{ runner.os }}-
 
-      - name: Take the C suite passes of the pull request
-        continue-on-error: true
-        timeout-minutes: 1
+      # Fetch prior PR passes and run the C sanitizer suite together in the background while the next steps set the
+      # toolchain up; scripts/ci-tests.sh waits for c-suite.rc.
+      - name: Start the C sanitizer suite
         env:
           GH_TOKEN: ${{ github.token }}
-        run: C_SUITE_PASSED="$RUNNER_TEMP/c-suite-passed" sh scripts/c-passes.sh
-
-      # It goes on in the background while the next steps set the toolchain up; scripts/ci-tests.sh waits for its end.
-      - name: Start the C sanitizer suite
         run: |
           mkdir "$RUNNER_TEMP/ci-tests"
           cd "$RUNNER_TEMP/ci-tests"
           (
+            C_SUITE_PASSED="$RUNNER_TEMP/c-suite-passed" \
+              sh "$GITHUB_WORKSPACE/scripts/c-passes.sh" || echo "c-passes failed (ignored)"
             rc=0
             PION_GPU_REQUIRE_DEVICE=1 C_SUITE_PASSED="$RUNNER_TEMP/c-suite-passed" \
               C_SUITE_UDP_DONE="$RUNNER_TEMP/ci-tests/c-suite-udp.done" \
@@ -411,7 +427,7 @@ jobs:
       - name: Fetch prebuilt Pion toolchain
         id: fetch
         if: steps.toolchain.outputs.cache-hit != 'true'
-        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
+        uses: AFK-surf/pion/.github/actions/setup-pion@988c780fd60f28c3c0177ed43f79cc2f60c23067
         with:
           mode: fetch
           pion-rev: ${{ env.PION_REV }}
@@ -482,14 +498,14 @@ jobs:
 
       - name: Restore Pion CAS
         id: pion-cache
-        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
+        uses: AFK-surf/pion/.github/actions/setup-pion@988c780fd60f28c3c0177ed43f79cc2f60c23067
         with:
           mode: restore
           pionc: ${{ env.PIONC }}
           rt-lib: ${{ env.PION_RT_LIB }}
           slot: macos
           prefix: pion-native
-          refresh-hours: '4'
+          refresh-hours: '24'
           locks: pion.lock
           cas-dir: ${{ runner.temp }}/pion-cas
           git-dir: ${{ runner.temp }}/pion-git
@@ -553,7 +569,7 @@ jobs:
 
       # Only default-branch runs write the CAS cache; PRs restore main's warm cache read-only.
       - name: Save Pion CAS
-        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
+        uses: AFK-surf/pion/.github/actions/setup-pion@988c780fd60f28c3c0177ed43f79cc2f60c23067
         with:
           mode: save
           pionc: ${{ env.PIONC }}
@@ -588,7 +604,9 @@ jobs:
         shell: bash
     steps:
       - name: Record job start
-        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+        run: |
+          echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+          echo "PION_OUT=$RUNNER_TEMP/pion-out" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -609,26 +627,52 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: C_SUITE_PASSED="$RUNNER_TEMP/c-suite-passed" sh scripts/c-passes.sh
 
+      - name: Restore Pion toolchain
+        id: toolchain
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/pion-out
+          key: pionc-prebuilt-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-v1
+
       # Only a build that is ready made: compiling pionc here would take longer than the job may.
       - name: Fetch pionc
         id: pion
-        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        uses: AFK-surf/pion/.github/actions/setup-pion@988c780fd60f28c3c0177ed43f79cc2f60c23067
         with:
           mode: fetch
           pion-rev: ${{ env.PION_REV }}
+          toolchain-dir: ${{ runner.temp }}/pion-out
           self-test: version
           toolchain-sha256: |
             windows-x86_64 7861ab01e3cec66fcbc549ac7f37a758afc9829db750dca3e08bf171f4964213
 
+      - name: Set up pionc
+        run: |
+          set -eu
+          PION_BIN_UNIX=$(cygpath -u "$PION_OUT/bin")
+          PIONC_UNIX="$PION_BIN_UNIX/pionc.exe"
+          test -f "$PIONC_UNIX" || { echo "FAIL: pionc not found at $PIONC_UNIX" >&2; exit 1; }
+          "$PIONC_UNIX" --version
+          cygpath -w "$PION_BIN_UNIX" >> "$GITHUB_PATH"
+          echo "PIONC=$(cygpath -w "$PIONC_UNIX")" >> "$GITHUB_ENV"
+
+      - name: Save Pion toolchain
+        if: github.ref == 'refs/heads/main' && steps.toolchain.outputs.cache-hit != 'true' && steps.pion.outputs.toolchain-hit == 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/pion-out
+          key: pionc-prebuilt-${{ runner.os }}-${{ runner.arch }}-${{ env.PION_REV }}-v1
+
       # Its git half matters most here: fetched over the network, the locked packages took from 25 to 100 s of the job's 180.
       - name: Restore Pion CAS
-        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
+        uses: AFK-surf/pion/.github/actions/setup-pion@988c780fd60f28c3c0177ed43f79cc2f60c23067
         with:
           mode: restore
-          pionc: ${{ steps.pion.outputs.pionc }}
+          pionc: ${{ env.PIONC }}
           slot: windows
           prefix: pion-native
-          refresh-hours: '4'
+          refresh-hours: '24'
           locks: pion.lock
           cas-dir: ${{ runner.temp }}/pion-cas
           git-dir: ${{ runner.temp }}/pion-git
@@ -701,10 +745,10 @@ jobs:
 
       # Only default-branch runs write the CAS cache; PRs restore main's warm cache read-only.
       - name: Save Pion CAS
-        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
+        uses: AFK-surf/pion/.github/actions/setup-pion@988c780fd60f28c3c0177ed43f79cc2f60c23067
         with:
           mode: save
-          pionc: ${{ steps.pion.outputs.pionc }}
+          pionc: ${{ env.PIONC }}
           default-branch: main
           job-timeout-s: '180'
           save-reserve-s: '25'

@@ -11610,6 +11610,40 @@ static void test_avi_jumps(void) {
     } else {
         printf("skipped: AVI jumps, ac3 encoder not in this build\n");
     }
+    if (pion_ffmpeg_has_codec("libmp3lame", 10, 1)) {
+        // At a low bit rate a packet holds on to what several before it have left.
+        avi_overlap(at(path, "mp3.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0libmp3lame\0b=32000"));
+    } else {
+        printf("skipped: AVI jumps, libmp3lame encoder not in this build\n");
+    }
+
+    // The sound begins before a keyframe, the pictures do not: none of the group before it is decoded.
+    make(at(path, "group.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0" AAC), 4000000);
+    int64_t times[FRAMES];
+    r = reader(path, 1, 0);
+    CHECK(r > 0);
+    for (int i = 0; i < FRAMES; i++) {
+        uint8_t red[4];
+        int grey = 0;
+        EQ(picture(r, info, &grey, red), 1);
+        times[i] = info[1];
+    }
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    r = reader(path, 1, 1);
+    CHECK(r > 0);
+    for (int i = 0; i < FRAMES; i++) {
+        int before = READ();
+        EQ(pion_ffmpeg_reader_seek(r, times[i]), 0);
+        do {
+            uint8_t *out = NULL;
+            CHECK(pion_ffmpeg_reader_next(r, &out, info) > 0);
+            pion_ffmpeg_free(out);
+        } while (info[0] != PION_FFMPEG_KIND_VIDEO);
+        EQ(info[1], times[i]);
+        CHECK(READ() - before <= (i % 12 + 1) * 4 + 12); // two or three packets of sound come with each picture
+    }
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    CHECK(unlink(path) == 0);
 
     // AVI fills each gap between pictures with empty chunks. Interleave sound
     // so that a jump can start in that gap even when only video is requested.

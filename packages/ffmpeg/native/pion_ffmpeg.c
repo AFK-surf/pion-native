@@ -3111,10 +3111,18 @@ static void forget_seen(reader_t *r) {
     r->passes = 0;
 }
 
+static int is_avi(const reader_t *r) {
+    return r->fmt->iformat != NULL && r->fmt->iformat->name != NULL && strcmp(r->fmt->iformat->name, "avi") == 0;
+}
+
 // Whether this is a picture before the keyframe that `go_to` chose, which only comes because the sound lies before that.
 static int is_left_out(reader_t *r, const AVPacket *pkt) {
     if (!r->passes || pkt->stream_index != r->key_of) {
         return 0;
+    }
+    if (r->key_pos >= 0 && is_avi(r)) { // behind empty chunks that keyframe may come without its flag this time
+        r->passes = pkt->pos < r->key_pos;
+        return r->passes;
     }
     int64_t ts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
     int there = (ts != AV_NOPTS_VALUE && ts >= r->key_ts) || (r->key_pos >= 0 && pkt->pos >= r->key_pos);
@@ -3150,10 +3158,6 @@ int pion_ffmpeg_test_read(void) { return t_read; }
 #else
 #define COUNT_READ() (void)0
 #endif
-
-static int is_avi(const reader_t *r) {
-    return r->fmt->iformat != NULL && r->fmt->iformat->name != NULL && strcmp(r->fmt->iformat->name, "avi") == 0;
-}
 
 // AVI dates MPEG streams with B pictures by when they are decoded. A reference
 // picture without a PTS is displayed at the DTS of the next reference picture.
@@ -7413,14 +7417,19 @@ static int audio_preroll_us(const reader_t *r, enum AVCodecID id) {
     }
 }
 
-// AVI picks the sound packet nearest the video key. Allow half a packet for
-// rounding and one before the cut for the overlap or filter history.
+// Where the sound of an AVI has to begin for what is `heard`. It picks the sound packet nearest the picture it
+// goes to. Allow half a packet for rounding and one before the cut for the overlap or filter history.
 static int64_t avi_seek_us(const reader_t *r, const AVStream *video, int64_t ts, int64_t heard) {
     int64_t before = ts;
     for (int i = 0; i < r->n_audio; i++) {
         AVCodecContext *ctx = r->audio[i].ctx;
         if (ctx == NULL || ctx->sample_rate <= 0 ||
-            (ctx->codec_id != AV_CODEC_ID_AAC && ctx->codec_id != AV_CODEC_ID_MP2 && ctx->codec_id != AV_CODEC_ID_AC3)) {
+            (ctx->codec_id != AV_CODEC_ID_AAC && ctx->codec_id != AV_CODEC_ID_MP2 && ctx->codec_id != AV_CODEC_ID_AC3 &&
+             ctx->codec_id != AV_CODEC_ID_MP3)) {
+            continue;
+        }
+        if (ctx->codec_id == AV_CODEC_ID_MP3) { // a packet can hold on to what up to nine before it have left
+            before = FFMIN(before, av_sat_sub64(heard, audio_preroll_us(r, ctx->codec_id)));
             continue;
         }
         int samples = ctx->frame_size;
@@ -7439,6 +7448,18 @@ static int64_t avi_seek_us(const reader_t *r, const AVStream *video, int64_t ts,
     // Otherwise rounding to the nearest video tick can use up the overlap.
     int64_t tick = av_rescale_q_rnd(before, AV_TIME_BASE_Q, video->time_base, AV_ROUND_DOWN);
     return FFMAX(r->start_us, near_us(tick, video->time_base));
+}
+
+// `go_to` found the keyframe `key` of the pictures `st`, but the sound has to begin at `sound`, before that. The index of an AVI
+// has every chunk: go to the picture there, keyframe or not. Those before `key` are left out, or a whole group would be
+// decoded for a cut that begins with a keyframe.
+static int avi_go_back(reader_t *r, const AVStream *st, int64_t sound, const sight_t *key) {
+    int64_t tick = av_rescale_q(sound, AV_TIME_BASE_Q, st->time_base);
+    forget_end(r);
+    COUNT_SEEK();
+    int rc = avformat_seek_file(r->fmt, st->index, INT64_MIN, tick, tick, AVSEEK_FLAG_ANY);
+    pass_until(r, st, key);
+    return rc;
 }
 
 // Puts the demuxer where all that is shown at `ts` can be decoded, and all that is heard from `heard` on is still to come
@@ -7471,9 +7492,9 @@ static int go_to(reader_t *r, int64_t ts, int64_t heard) {
             ts = FFMAX(ts - lead, FFMIN(ts, r->start_us));
         }
     }
-    int64_t limit = ts;
+    int64_t limit = ts, sound = ts;
     if (hears && base != NULL && index == r->video.index && is_avi(r)) {
-        ts = avi_seek_us(r, base, ts, heard);
+        sound = avi_seek_us(r, base, ts, heard);
     }
     int there = base != NULL && is_container(r, "matroska") && first_key_us(base) == INT64_MAX;
     int rc = there ? demux_seek(r, ts) : -1; // reads the file's index, or looks for what was not met yet
@@ -7532,6 +7553,9 @@ static int go_to(reader_t *r, int64_t ts, int64_t heard) {
         }
         if (due) {
             r->went = WENT_ELSEWHERE;
+            if (!s.lacks && sound < to && near_us(s.key_dts, st->time_base) > sound && avi_go_back(r, st, sound, &s) >= 0) {
+                return 0;
+            }
             return s.lacks ? go_back(r, base, st, to, heard, s) : s.whole ? 0 : seek_again(r, to, NULL, &s, &s);
         }
         if (at_start) {

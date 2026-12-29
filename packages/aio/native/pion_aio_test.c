@@ -224,7 +224,13 @@ void pion_rc_inc(void *o);
 void pion_rc_dec(void *o);
 static _Thread_local unsigned t_enters, t_freezes, t_at_freeze;
 static _Thread_local void *t_frozen;
-void pion_enter_mt(void) { t_enters++; }
+/* The runtime calls a drop function in the middle of what it does as the last count goes (`SPEC.md` of Pion, `pion_alloc`): so nothing is made in there, no other
+ * task goes on at that thread, and its own goes to no other one (`pion_prof_stack_switch`). It may hold up its thread. */
+static _Thread_local int32_t t_releases; /* so many this one is in the middle of */
+static _Atomic int g_says_release = 1; /* 0: an older runtime, which does not say */
+static _Atomic int g_held_up; /* so many times a thread began to wait there */
+static __attribute__((noinline)) void release_by(void (*f)(void *), void *o) { t_releases++; f(o); t_releases--; }
+void pion_enter_mt(void) { CHECK(!t_releases); t_enters++; }
 static void *_Atomic g_slowly; /* what is done with the counts of this closure takes long (`test_kept_first`) */
 static _Atomic int g_appeared; /* its task has begun */
 static void slowly(const void *o) {
@@ -235,6 +241,7 @@ static void slowly(const void *o) {
 void pion_rc_freeze(void *o) { slowly(o); t_frozen = o; t_freezes++; t_at_freeze = t_enters; }
 void *pion_alloc(uint32_t size, uint16_t tag, void (*drop)(void *)) { /* a handle, a `Future`, or a channel */
   made *m = calloc(1, sizeof *m + size);
+  CHECK(!t_releases);
   CHECK(m && (tag == 8 || ((size == 8 || size == 32) && tag == 4)));
   *m = (made){.drop = drop, .refs = 1};
   pthread_mutex_lock(&g_made_lock);
@@ -252,16 +259,16 @@ static void count_by(void *o, int by) {
   if (!m) g_held += by;
   pthread_mutex_unlock(&g_made_lock);
   if (left) return;
-  if (m->drop) m->drop(o);
+  if (m->drop) release_by(m->drop, o);
   free(m);
 }
 void *pion_alloc_uninit(uint32_t size, uint16_t tag, void (*drop)(void *));
 void *pion_alloc_uninit(uint32_t size, uint16_t tag, void (*drop)(void *)) { return memset(pion_alloc(size, tag, drop), 0xA5, size); }
 void pion_rc_inc(void *o) { slowly(o); count_by(o, 1); }
-static void (*_Atomic g_on_dec)(void); /* letting go of something may take its time */
+static void (*_Atomic g_on_dec)(void *); /* letting go of something may take its time */
 void pion_rc_dec(void *o) {
-  void (*f)(void) = atomic_load(&g_on_dec);
-  if (f) f();
+  void (*f)(void *) = atomic_load(&g_on_dec);
+  if (f) release_by(f, o);
   count_by(o, -1);
 }
 /* `pion_chan_try_drain` fills an array of Pion's. One of numbers or objects, or, with a `stride` of 16, of flat structures. */
@@ -3691,7 +3698,7 @@ static void test_backend(void) {
     RUN(test_gives_up(io, l));
 #ifdef FIBERS
     RUN(test_soft(io));
-    if (mode == PION_AIO_THREADS) RUN(test_passes_by(io, l)); /* the others that have threads do the same */
+    if (mode == PION_AIO_THREADS) { RUN(test_passes_by(io, l)); RUN(test_released_alone()); } /* the others that have threads do the same */
 #endif
   }
   RUN(test_names_and_datagrams(io));

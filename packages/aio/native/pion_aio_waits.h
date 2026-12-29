@@ -407,8 +407,12 @@ static AWAY int mutex_wait(void *m, fiber *f, int64_t *v) { /* 0: it goes on wit
 static AWAY int mutex_gets(void *m, int32_t got, int64_t *v) {
   sched *s = t_sched;
   if (got < 0 && mutex_ours(m, runs_here(s))) return 0;
-  if (s && mutex_wait(m, s->cur, v)) return 1;
-  int64_t was = __real_pion_mutex_lock(m); /* it has the thread for itself */
+  const int whole = s && in_release();
+  if (whole && got < 0) say_last("aio: a C function that is called as an object is let go of waits for a lock, but another task of this thread has it and cannot go on before that\n");
+  if (s && !whole && mutex_wait(m, s->cur, v)) return 1;
+  if (whole) waits_whole();
+  int64_t was = __real_pion_mutex_lock(m); /* it has the thread for itself, or holds it up */
+  if (whole) waited_whole();
   if (v) *v = was;
   return 1;
 }
@@ -527,17 +531,18 @@ void __wrap_pion_scope_spawn(void *scope, void (*fn)(void *), void *env) {
   __real_pion_scope_spawn(scope, fn, env);
 }
 static int32_t end_scope(void *scope) { __real_pion_scope_end(scope); return 0; }
-static AWAY int scope_aside(void *scope) { /* it joins threads, which may wait for a task here. 0: there is none, or no thread for that */
+static AWAY int scope_aside(void *scope) { /* it joins threads, which may wait for a task here. 0: there is none, or no thread for that, or it is in a release */
   CALL(WAITS);
-  return t_sched && !fiber_aside_or(end_scope, scope, 1);
+  return t_sched && !in_release() && !fiber_aside_or(end_scope, scope, 1);
 }
 void __wrap_pion_scope_end(void *scope) {
   if (!owned_drop(scope, NULL) || !scope_aside(scope)) __real_pion_scope_end(scope);
 }
-static AWAY int task_sleeps(int32_t ms) { /* 0: this is none */
+static AWAY int task_sleeps(int32_t ms) { /* 0: this is none, or in the middle of a release */
   CALL(WAITS);
-  if (!t_sched) return 0;
-  fiber *me = t_sched->cur;
+  const sched *s = t_sched;
+  if (!s || in_release()) return 0;
+  fiber *me = s->cur;
   int64_t end = now_ns() + (ms > 0 ? ms * INT64_C(1000000) : 0);
   if (ms <= 0) fiber_turn();
   me->firm = 1;

@@ -847,6 +847,7 @@ static void goes_alone(void *p) {
   IS(__wrap_pion_chan_send(o->in, 1), 1); /* there is room */
   __wrap_pion_mutex_unlock(o->m);
   __wrap_pion_sleep_ms(NULL, 1);
+  CHECK(pion_aio_test_alone() && me == this_thread()); /* and does not go where the others are before that is through */
 }
 static void test_held_own(int32_t cores) {
   int64_t io = held_open(cores);
@@ -871,6 +872,90 @@ static void test_held_own(int32_t cores) {
   pion_rc_dec(c);
   IS(pion_aio_shutdown(io), 0);
 }
+/* ---- What is called in the middle of a release (`pion_aio_release_test.h`) ---- */
+/* It holds up its thread for as long as it waits, and maybe before that. So another thread goes on with the others, as with those of any thread that is held up:
+ * they get on while it waits. But this one stays, whatever it calls. Behind it the next call that may wait goes to them. */
+static void left_alone(void) {
+  pion_aio_test_takes(2);
+  until_alone();
+  pion_aio_test_takes(0);
+}
+static int is_alone_there(void) { return pion_aio_test_alone(); }
+static void keeps_them_all(void) { /* another thread comes for the others of this one, which is inside just now */
+  int64_t seen[SOON], took = pion_aio_test_took(0);
+  pion_aio_test_takes(2);
+  pion_aio_test_soon(NULL);
+  UNTIL((pion_aio_test_soon(seen), seen[NAPS]) > 4); /* so often somebody looked whether it is outside */
+  IS(pion_aio_test_took(0), took);
+}
+static void test_held_released(int64_t io, int does, int who, int left) { release_there(io, does, who, left); }
+static void test_held_releases(int32_t cores) {
+  static const int8_t gives[] = {FINDS_IT_FULL, FINDS_NOTHING, IS_TOLD_THE_END};
+  int64_t io = held_open(cores);
+  pion_aio_test_takes(0);
+  ALWAYS(test_releases(io));
+  for (int who = 0; who < LETS_GO; who++) {
+    if (who == OPENS_IT) continue; /* that thread has no tasks here */
+    for (int does = 0; does < DOES_THERE; does++) {
+      if (cores == 1 && does > SLEEPS_THERE && does < JOINS_A_THREAD) RUN(test_held_released(io, does, who, KEPT_BEHIND));
+      if (cores == 1 && does < WAITS_THERE) RUN(test_held_released(io, does, who, LEFT_AS_IT_WAITS)); /* with more of them the others go on elsewhere anyway */
+      RUN(test_held_released(io, does, who, LEFT_BEFORE));
+    }
+  }
+  for (int i = 0; i < 3; i++) RUN(test_held_released(io, gives[i], AMID, BOUND_THERE)); /* where nobody comes for them by itself */
+  pion_aio_test_takes(1);
+  IS(pion_aio_shutdown(io), 0);
+}
+/* It calls the library before the thread that was called for its others has them. Elsewhere they would go first then. Here nobody can, so it gives them away: whoever
+ * only tries something, again and again, would else keep them for as long. Not so where a program asks for `Fibers` by name: there none gives them away. */
+static void tries_in_time(void *o) {
+  int64_t me = this_thread(), v;
+  pion_aio_test_takes(1);
+  UNTIL(atomic_load(&g_called.came));
+  pion_aio_test_takes(0);
+  IS(__wrap_pion_chan_recv_timeout(*(chan **)o, 0, &v), -1);
+  CHECK(pion_aio_test_alone() == !atomic_load(&g_alone.over) && me == this_thread());
+  atomic_store(&g_called.go, 1);
+}
+static void lets_go_in_time(fjob *j) {
+  IS(pion_aio_sleep(j->io, 1), 0);
+  if (g_alone.opener == this_thread() || atomic_exchange(&g_alone.set, 1)) return;
+  chan **o = pion_alloc(sizeof *o, 8, tries_in_time);
+  *o = j->in;
+  pion_rc_dec(o);
+  IS(pion_aio_sleep(j->io, 1), 0);
+  CHECK(!pion_aio_test_alone());
+}
+static void test_held_released_in_time(int by_name) {
+  int64_t io = by_name ? (pion_aio_open)(PION_AIO_FIBERS, 1000, 2) : held_open(1);
+  chan *c = CHAN(1);
+  CHECK(io > 0);
+  g_alone.opener = this_thread();
+  atomic_store(&g_alone.set, 0);
+  atomic_store(&g_alone.over, by_name);
+  atomic_store(&g_called.came, 0);
+  atomic_store(&g_called.go, 0);
+  g_called.took = -1;
+  pion_aio_test_takes(0);
+  pion_aio_test_gap(comes_late_for);
+  while (!atomic_load(&g_alone.set)) { /* until one of them is at a thread that was hired */
+    fjob j[4];
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < 4; i++) { j[i] = (fjob){.f = lets_go_in_time, .io = io, .in = c}; fgo(&j[i]); }
+    pion_aio_group_exit();
+  }
+  pion_aio_test_gap(NULL);
+  pion_aio_test_takes(1);
+  pion_rc_dec(c);
+  IS(pion_aio_shutdown(io), 0);
+}
+/* A task of a thread that may lose its tasks leaves such a wait another way than one of a thread that never does (`chan_woken_out`). */
+static void test_held_between(int quick) {
+  int64_t io = held_open(1), by = quick ? held_open(1) : 0;
+  test_chan_between_again(io, by);
+  if (quick) IS(pion_aio_shutdown(by), 0);
+  IS(pion_aio_shutdown(io), 0);
+}
 #ifndef __APPLE__
 /* ---- The channel that one core of `Auto` has for itself ---- */
 /* As with `Fibers` on one core it needs no lock there, but only in a call: as long as the thread is at it nobody takes the others from there,
@@ -879,13 +964,9 @@ static void test_held_own(int32_t cores) {
 enum { HAS_ALL = 1000 };
 static struct { _Atomic int64_t by; _Atomic int kept, rounds; } g_in_it;
 static void kept_in_it(int32_t at) {
-  int64_t me = this_thread(), seen[SOON], took = pion_aio_test_took(0);
-  if (at != 8 || me != atomic_load(&g_in_it.by)) return;
+  if (at != 8 || this_thread() != atomic_load(&g_in_it.by)) return;
   atomic_store(&g_in_it.by, 0);
-  pion_aio_test_takes(2);
-  pion_aio_test_soon(NULL);
-  UNTIL((pion_aio_test_soon(seen), seen[NAPS]) > 4); /* so often somebody looked whether it is outside */
-  IS(pion_aio_test_took(0), took);
+  keeps_them_all();
   atomic_store(&g_in_it.kept, 1);
 }
 static void has_it_here(fjob *j) {
@@ -1011,6 +1092,13 @@ static void test_held_channel_waits(void) {
     pion_aio_group_exit();
     pion_rc_dec(c);
   }
+  IS(pion_aio_shutdown(io), 0);
+}
+static void test_held_channel_straight(void) {
+  int64_t io = held_open(1);
+  pion_aio_test_takes(0); /* or the system holds this thread up just when it is asked what lies in its hand */
+  test_woken_straight(io, 0);
+  pion_aio_test_takes(1);
   IS(pion_aio_shutdown(io), 0);
 }
 /* It has one only once its tasks took so much out of it (`OFTEN` here with the first value that went in, and in the tests above from the first time on). A
@@ -1311,12 +1399,24 @@ static void test_held_taken(void) {
 }
 /* While its thread is a guest of another Io, whose group it has open, one that is bound and alone could not give up that seat. So it goes back before
  * it takes a lock, and as long as it has that, nobody takes over there. The other thread is held up again and again meanwhile. */
+static void locks_there(void *o) { /* in the middle of a release it cannot go back, and need not: it gives the lock back before the task comes to the end of its group */
+  int64_t me = this_thread();
+  __wrap_pion_mutex_lock(*(lock **)o);
+  CHECK(pion_aio_test_alone() && me == this_thread());
+  __wrap_pion_mutex_unlock(*(lock **)o);
+}
 static void locks_as_a_guest(fjob *j) {
   at_two_threads();
   pion_aio_test_takes(1);
   IS(pion_aio_group_enter(j->a), 0);
   for (int i = 0; i < 3; i++) {
     until_alone();
+    if (j->nth) {
+      lock **o = pion_alloc(sizeof *o, 8, locks_there);
+      *o = j->m;
+      pion_rc_dec(o);
+      CHECK(pion_aio_test_alone());
+    }
     __wrap_pion_mutex_lock(j->m);
     int64_t me = this_thread();
     int had = atomic_load(&g_alone.over);
@@ -1331,26 +1431,16 @@ static void locks_as_a_guest(fjob *j) {
   pion_aio_stay(-1);
   atomic_store(&g_alone.set, 1);
 }
-/* The same as the closure of a task goes that is over. */
-typedef struct { leaving at; fjob by; } leaving_guest;
-static void goes_as_a_guest(void *o) { locks_as_a_guest(&((leaving_guest *)o)->by); }
-static void test_held_guest(int over) {
+static void test_held_guest(int lets_go) {
   int64_t io = held_open(2), other = (pion_aio_open)(PION_AIO_FIBERS, 10, 2);
   CHECK(other > 0);
   lock m = {.mu = PTHREAD_MUTEX_INITIALIZER};
-  fjob j = {.f = is_held_again, .io = io}, by = {.f = locks_as_a_guest, .io = io, .a = other, .m = &m};
-  _Atomic int last = 0;
+  fjob j = {.f = is_held_again, .io = io}, by = {.f = locks_as_a_guest, .io = io, .a = other, .m = &m, .nth = lets_go};
   atomic_store(&g_alone.begun, 0);
   pion_aio_test_takes(0);
   IS(pion_aio_group_enter(io), 0);
   fgo(&j);
-  if (over) {
-    leaving_guest *o = pion_alloc(sizeof *o, 8, goes_as_a_guest);
-    *o = (leaving_guest){.at = {.last = &last}, .by = by};
-    CHECK(pion_aio_task_start(io, (void *)(uintptr_t)ends_as_last, o, NULL, 0) > 0);
-    pion_rc_dec(o);
-    atomic_store(&last, 1);
-  } else fgo(&by);
+  fgo(&by);
   pion_aio_group_exit();
   IS(pion_aio_shutdown(other), 0);
   IS(pion_aio_shutdown(io), 0);
@@ -2728,6 +2818,7 @@ static void test_held_ring(void) {
   RUN(test_held_ring_no_fd());
   RUN(test_held_ring_direct_io());
   RUN(test_held_auto_epoll());
+  RUN(test_held_released_in_time(1));
   RUN(test_held_asked(SLEEPS, 1));
   RUN(test_held_asked(HEARS, 1));
   RUN(test_held_asked(STANDS_IN_LINE, 1));
@@ -2932,6 +3023,12 @@ static void test_held_ways(void) {
   RUN(test_held_beside());
   RUN(test_held_own(1));
   RUN(test_held_own(3));
+  ALWAYS(test_held_releases(1));
+  ALWAYS(test_held_releases(3));
+  RUN(test_held_between(0));
+  RUN(test_held_between(1));
+  RUN(test_held_released_in_time(0));
+  RUN(test_held_released_in_time(1));
 #ifndef __APPLE__
   if (pion_aio_test_halts()) {
     int32_t from = pion_aio_test_its_from(1);
@@ -2940,6 +3037,7 @@ static void test_held_ways(void) {
     RUN(test_held_channel_others());
     RUN(test_held_channel_left());
     RUN(test_held_channel_waits());
+    RUN(test_held_channel_straight());
     pion_aio_test_its_from(from);
     RUN(test_held_channel_soon());
     RUN(test_held_channel_behind(0, 0));

@@ -444,6 +444,11 @@ change or go. What to know before you try it:
 - **Each task has its own `#thread_local` values**, even with `cores=1`, just as with `Threads`. A task keeps them when it
   changes threads and inside `io.blocking`. The body of a group keeps the caller's values. Tasks on the same thread still
   share the thread-local state of C libraries.
+- **An object of a C library that waits as Pion lets go of it holds up its thread**, as with `Threads` (after 0.14.2). That is about the function that
+  the library gave `pion_alloc` for it, and about what Pion itself waits with: `pion_sleep_ms`, `pion_chan_send`, `pion_chan_recv`, `pion_mutex_lock` and
+  `pion_scope_end`. [Another thread goes on with the other tasks](#a-task-that-keeps-its-thread) after some 40 ms. Up to 0.14.2 one of these went on at the same
+  thread meanwhile, and could write over the object. It takes `pionc` 0.3.0 or later as well: with an older one that still happens to an object that goes in the
+  middle of a task, though not to one that goes with its task. Such a function must not use this library (`io.…`), nor wait for what only a task of its own thread can do.
 - **Tasks inherit the caller's floating-point controls**, even when they change threads or use `io.blocking`. If C code
   changes rounding, FTZ/DAZ, exception masks or x87 precision, it must restore them before calling any function in this
   library (including `io.check()`), waiting or returning. Otherwise another task on the thread may use the changed settings

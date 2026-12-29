@@ -586,15 +586,16 @@ static AWAY int stays_late(void) {
 }
 /* The same, but if the others are at another thread it goes there first. And where it still has them they go first, whatever there is for it: it was at
  * its thread at two looks (`helm_seen`), and is back before another one came for them. Whoever calls again sooner than a thread can come, and never
- * waits, would else keep them for ever. */
+ * waits, would else keep them for ever. In the middle of a release neither may be (`in_release`): then it stays without them, and gives them away if need be. */
 static AWAY int comes_late(int how) {
   int r = stays_late();
+  const int amid = r && in_release();
   if (r == 1) {
-    if (is_bound(t_sched) && !helm_give()) return 3;
-    fiber_turn(); /* one whose others could not leave goes among them, as in `keeps_turn` */
+    if ((amid ? t_sched->strict : is_bound(t_sched)) && !helm_give()) return 3;
+    if (!amid) fiber_turn(); /* one whose others could not leave goes among them, as in `keeps_turn` */
     return 1;
   }
-  if (r != 3 || how == NO_WAIT || t_helm.held->stays || t_helm.alone) return r;
+  if (r != 3 || amid || how == NO_WAIT || t_helm.held->stays || t_helm.alone) return r;
   held_back(); /* and nothing of this thread behind it */
   return 1;
 }

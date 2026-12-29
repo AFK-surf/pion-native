@@ -932,20 +932,24 @@ static void test_woken_alone(void) {
   IS(pion_aio_shutdown(io), 0);
 }
 /* Those with nothing to do take out of each hand what they see there, at the very moment when its thread does so too: each task
- * goes on once for each time that it was woken, and at one thread. Once the two are at different ones, and one core does all of this,
+ * goes on once for each time that it was woken, and at one thread. One that has to stay at its own is none of them (`limit`). Once the two are at different ones, and one core does all of this,
  * each word takes a turn of the system. So all of this ends when its time is over and one was taken. */
 #define ROBBED TIMES(3000, 300)
 typedef struct { int64_t had, end; _Atomic int64_t most; } talk; /* taken before this, until when, and so many words at most */
 static void talks_on(fjob *j) {
   talk *of = (talk *)(uintptr_t)j->a;
+  if (j->limit) pion_aio_stay(1);
+  int64_t at = this_thread();
   if (!j->nth) IS(__wrap_pion_chan_send(j->out, 0), 1);
   for (int64_t i = j->nth ^ 1, v; i < atomic_load(&of->most); i += 2) {
     IS(__wrap_pion_chan_recv(j->in, &v), 1);
     IS(v, i);
+    if (j->limit) IS(this_thread(), at);
     IS(__wrap_pion_chan_send(j->out, v + 1), 1);
     /* Not among the last words, when the other one may be over. */
     if (!j->nth && i % 16 < 2 && atomic_load(&of->most) == ROBBED && i + 9 < ROBBED && pion_aio_test_unstuck() > of->had && now_us() > of->end) atomic_store(&of->most, i + 9);
   }
+  if (j->limit) pion_aio_stay(-1);
 }
 static void test_woken_robbed(void) {
   int64_t unstuck = pion_aio_test_unstuck(), end = now_us() + 250000;
@@ -959,7 +963,7 @@ static void test_woken_robbed(void) {
     int n = round & 1 ? 4 : 2;
     IS(pion_aio_group_enter(io), 0);
     for (int i = 0; i < n; i++) c[i] = CHAN(2);
-    for (int i = 0; i < n; i++) { j[i] = (fjob){.f = talks_on, .io = io, .in = c[i], .out = c[i ^ 1], .nth = i & 1, .a = (int64_t)(uintptr_t)&of[i / 2]}; fgo(&j[i]); }
+    for (int i = 0; i < n; i++) { j[i] = (fjob){.f = talks_on, .io = io, .in = c[i], .out = c[i ^ 1], .limit = i & round >> 1 & 1, .nth = i & 1, .a = (int64_t)(uintptr_t)&of[i / 2]}; fgo(&j[i]); }
     pion_aio_group_exit();
     for (int i = 0; i < n; i++) pion_rc_dec(c[i]);
     IS(pion_aio_shutdown(io), 0);
@@ -1422,6 +1426,77 @@ static void test_woken_no_stack(void) {
   IS(pion_aio_shutdown(io), 0);
 }
 
+/* ---- What goes straight to the only one that waits ----
+ * A value for one that waits at this thread does not go through the channel, and that one goes on next (`hands_over`). For all that an object has a count of its own for
+ * whoever gets it, what lies there already comes first, and one that has to stay at its thread never lies where another one may take it. `io` has a single thread here. With
+ * several cores the channel is everybody's, and with one core of `Auto` it is that thread's: each has such a way (`chan_send_shared`, `chan_send_own`). In the second case
+ * one that has to stay there waits among the others, `Auto` has these leave first (`helm_give`): so not with that. */
+static void gets_a_thing(fjob *j) {
+  int64_t v;
+  IS(__wrap_pion_chan_recv(j->in, &v), 1);
+  let_go(v);
+}
+static void hands_a_thing(fjob *j) {
+  int64_t v = thing();
+  unsigned told = t_freezes;
+  IS(g_waits, 1);
+  pion_aio_test_quick(1);
+  IS(__wrap_pion_chan_send(j->in, v), 1);
+  IS(HERE(HAND), 1);
+  CHECK(t_frozen == (void *)(uintptr_t)v && t_freezes == told + 1); /* another thread may take that task */
+  let_go(v);
+  IS(g_things, 1);
+}
+static void gets_it_there(fjob *j) {
+  int64_t v;
+  pion_aio_stay(1);
+  IS(__wrap_pion_chan_recv(j->in, &v), 1);
+  pion_aio_stay(-1);
+}
+static void hands_it_there(fjob *j) {
+  IS(g_waits, 1);
+  pion_aio_test_quick(1);
+  IS(__wrap_pion_chan_send(j->in, 1), 1);
+  IS(HERE(HAND) + HERE(RING), 0);
+}
+/* Three wait, and two values come. The first of them is on its way, and looks once it runs what else is there for the others. Before that the second one gives up, and sends
+ * one more: the third one waits alone by then, but the value that comes next is not this one. */
+static void waits_in_a_row(fjob *j) {
+  int64_t v = 3;
+  IS(pion_aio_chan_recv(j->io, j->in, &v), j->nth == 1 ? INT64_MAX : 0);
+  if (j->nth == 1) {
+    IS(j[-1].got, 0);
+    pion_aio_test_quick(1);
+    IS(__wrap_pion_chan_send(j->in, v), 1);
+  }
+  j->got = v;
+}
+static void sends_in_a_row(fjob *j) {
+  IS(g_waits, 3);
+  pion_aio_task_cancel(j[-2].id); /* so it stands in line, before the one that is woken now */
+  pion_aio_test_quick(0);
+  for (int i = 1; i <= 2; i++) IS(__wrap_pion_chan_send(j->in, i), 1);
+  pion_aio_test_ready_next();
+}
+static void test_woken_straight(int64_t io, int stays) {
+  static void (*const does[][2])(fjob *) = {{gets_a_thing, hands_a_thing}, {gets_it_there, hands_it_there}, {waits_in_a_row, sends_in_a_row}};
+  for (int k = 0; k < 3; k++) {
+    if (k == 1 && !stays) continue;
+    int n = k == 2 ? 3 : 1;
+    chan *c = __wrap_pion_chan_new(4, k == 0);
+    fjob j[4];
+    int64_t v;
+    watch_waits();
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i <= n; i++) { j[i] = (fjob){.f = does[k][i == n], .io = io, .in = c, .nth = i}; fgo(&j[i]); }
+    pion_aio_group_exit();
+    pion_aio_test_gap(NULL);
+    IS(g_things, 0);
+    if (k == 2) { IS(j[0].got, 1); IS(j[2].got, 2); IS(__wrap_pion_chan_recv(c, &v), 1); IS(v, 3); }
+    IS(__wrap_pion_chan_recv_timeout(c, 0, &v), -1);
+    pion_rc_dec(c);
+  }
+}
 /* Who goes on next at a thread that has nobody to share with: the same steps in every build. */
 static void test_woken_order(int64_t own) {
   RUN(test_woken_places());
@@ -1474,6 +1549,7 @@ static void test_woken(int64_t io) {
   if (!TSAN && !LINUX_HAS_IT) test_woken_order(own);
   RUN(test_woken_circle(own));
   RUN(test_woken_calm(own, 0));
+  RUN(test_woken_straight(own, 1));
   if (!LINUX_HAS_IT) RUN(test_woken_slow_turns(own, 0));
   RUN(test_woken_second_seat(own));
   g_cores = 1; /* what this asks for it can rightly ask here, too */

@@ -160,6 +160,7 @@ fn prepare_publish(
 fn verify_public_with(
   feed : Feed,
   body : Bytes,
+  candidate_build : Int64,
   ring : updater::KeyRing,
   previous_body : Option[Bytes],
   fetch_fn : () -> Result[fetch::Response, String],
@@ -191,12 +192,17 @@ fn verify_public_with(
               last_error = error
               retryable = is_prev
             }
-            Ok(_) => {
+            Ok(seen) => {
               if bytes_equal(response.body, body) {
                 return Ok(())
               }
-              last_error = "public manifest differs from the just-published manifest"
-              retryable = true
+              if seen.build < candidate_build || is_prev {
+                last_error = "public manifest differs from the just-published manifest"
+                retryable = true
+              } else {
+                last_error = "public manifest conflicts with candidate build " + candidate_build.to_string() + " (saw build " + seen.build.to_string() + ")"
+                retryable = false
+              }
             }
           }
         }
@@ -212,10 +218,15 @@ fn verify_public_with(
 }
 
 fn verify_public(
-  w : World, feed : Feed, body : Bytes, ring : updater::KeyRing, previous_body : Option[Bytes],
+  w : World,
+  feed : Feed,
+  body : Bytes,
+  candidate_build : Int64,
+  ring : updater::KeyRing,
+  previous_body : Option[Bytes],
 ) -> Result[Unit, String] {
   verify_public_with(
-    feed, body, ring, previous_body,
+    feed, body, candidate_build, ring, previous_body,
     fn() { public_get(w, feed, feed.name, MANIFEST_LIMIT) },
     fn(ms) { sleep_ms(w, ms) },
     DEFAULT_RETRY_DELAYS_MS,
@@ -228,7 +239,10 @@ fn publish_bucket(
 ) -> Result[Unit, String] {
   let current = object_request(w, bucket, "GET", feed.name, Bytes::new(0), [], MANIFEST_LIMIT)?
   match prepare_publish(w, feed, current, input, archive_path, seed, ring, live_keys, initial)? {
-    PublishPlan::AlreadyLive(body) => verify_public(w, feed, body, ring, None)
+    PublishPlan::AlreadyLive(body) => {
+      let expected_build = verify_manifest(feed, body, ring)?.build
+      verify_public(w, feed, body, expected_build, ring, None)
+    }
     PublishPlan::Upload(_, release, archive, body) => {
       let condition = if initial {
         ("if-none-match", "*")
@@ -243,7 +257,7 @@ fn publish_bucket(
       archive_put(w, bucket, release, archive)?
       feed_put(w, bucket, feed.name, body, condition)?
       let previous_body = if current.status == 200 { Some(current.body) } else { None }
-      verify_public(w, feed, body, ring, previous_body)
+      verify_public(w, feed, body, release.build, ring, previous_body)
     }
   }
 }

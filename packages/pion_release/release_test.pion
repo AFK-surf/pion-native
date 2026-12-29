@@ -120,7 +120,7 @@ test "verify_public succeeds on first 200 without sleeping" {
   let sleeps : Array[Int] = []
   let mut calls = 0
   let res = verify_public_with(
-    feed, body, ring, None,
+    feed, body, 2L, ring, None,
     fn() {
       calls = calls + 1
       Ok(test_response(200, body))
@@ -148,7 +148,7 @@ test "verify_public retries transient 404, 408, 429, 5xx and transport errors" {
   let sleeps : Array[Int] = []
   let mut idx = 0
   let res = verify_public_with(
-    feed, body, ring, None,
+    feed, body, 2L, ring, None,
     fn() {
       let item = responses[idx]
       idx = idx + 1
@@ -171,7 +171,7 @@ test "verify_public retries stale valid 200 manifest until new manifest appears"
   let sleeps : Array[Int] = []
   let mut idx = 0
   let res = verify_public_with(
-    feed, new_body, ring, Some(old_body),
+    feed, new_body, 2L, ring, Some(old_body),
     fn() {
       idx = idx + 1
       if idx <= 2 { Ok(test_response(200, old_body)) } else { Ok(test_response(200, new_body)) }
@@ -193,7 +193,7 @@ test "verify_public retries exact pre-rotation manifest during key rotation" {
   let sleeps : Array[Int] = []
   let mut idx = 0
   let res = verify_public_with(
-    feed, new_body, new_ring, Some(old_body),
+    feed, new_body, 43L, new_ring, Some(old_body),
     fn() {
       idx = idx + 1
       if idx == 1 { Ok(test_response(200, old_body)) } else { Ok(test_response(200, new_body)) }
@@ -213,7 +213,7 @@ test "verify_public fails after exhausting retries on 404 and stale 200" {
   let sleeps_404 : Array[Int] = []
   let mut calls_404 = 0
   let err_404 = expect_err(verify_public_with(
-    feed, new_body, ring, None,
+    feed, new_body, 2L, ring, None,
     fn() {
       calls_404 = calls_404 + 1
       Ok(test_response(404, Bytes::new(0)))
@@ -227,7 +227,7 @@ test "verify_public fails after exhausting retries on 404 and stale 200" {
   let sleeps_stale : Array[Int] = []
   let mut calls_stale = 0
   let err_stale = expect_err(verify_public_with(
-    feed, new_body, ring, Some(old_body),
+    feed, new_body, 2L, ring, Some(old_body),
     fn() {
       calls_stale = calls_stale + 1
       Ok(test_response(200, old_body))
@@ -249,7 +249,7 @@ test "verify_public fails immediately on permanent 403 and invalid signature" {
   let sleeps_403 : Array[Int] = []
   let mut calls_403 = 0
   let err_403 = expect_err(verify_public_with(
-    feed, body, ring, None,
+    feed, body, 2L, ring, None,
     fn() {
       calls_403 = calls_403 + 1
       Ok(test_response(403, Bytes::new(0)))
@@ -263,7 +263,7 @@ test "verify_public fails immediately on permanent 403 and invalid signature" {
   let sleeps_bad : Array[Int] = []
   let mut calls_bad = 0
   let err_bad = expect_err(verify_public_with(
-    feed, body, ring, None,
+    feed, body, 2L, ring, None,
     fn() {
       calls_bad = calls_bad + 1
       Ok(test_response(200, "{\"signed\":{}}".to_bytes()))
@@ -277,7 +277,7 @@ test "verify_public fails immediately on permanent 403 and invalid signature" {
   let sleeps_foreign : Array[Int] = []
   let mut calls_foreign = 0
   let err_foreign = expect_err(verify_public_with(
-    feed, body, ring, None,
+    feed, body, 2L, ring, None,
     fn() {
       calls_foreign = calls_foreign + 1
       Ok(test_response(200, foreign))
@@ -291,7 +291,7 @@ test "verify_public fails immediately on permanent 403 and invalid signature" {
   let sleeps_mix : Array[Int] = []
   let mut calls_mix = 0
   let err_mix = expect_err(verify_public_with(
-    feed, body, ring, None,
+    feed, body, 2L, ring, None,
     fn() {
       calls_mix = calls_mix + 1
       if calls_mix == 1 { Ok(test_response(404, Bytes::new(0))) } else { Ok(test_response(403, Bytes::new(0))) }
@@ -301,6 +301,78 @@ test "verify_public fails immediately on permanent 403 and invalid signature" {
   ))
   assert(err_mix == "public manifest verification returned HTTP 403", "unexpected mixed error: " + err_mix)
   assert(calls_mix == 2 && sleeps_mix.length() == 1, "must stop immediately when permanent 403 follows 404")
+}
+
+test "verify_public fails immediately when public manifest has a higher build" {
+  let feed = test_feed()
+  let (seed, _, ring) = test_keys()
+  let old_body = expect_ok(manifest_bytes(feed, test_release(1L, "1.0.1"), seed))
+  let candidate_body = expect_ok(manifest_bytes(feed, test_release(2L, "1.0.2"), seed))
+  let newer_body = expect_ok(manifest_bytes(feed, test_release(3L, "1.0.3"), seed))
+
+  let sleeps_none : Array[Int] = []
+  let mut calls_none = 0
+  let err_none = expect_err(verify_public_with(
+    feed, candidate_body, 2L, ring, None,
+    fn() {
+      calls_none = calls_none + 1
+      Ok(test_response(200, newer_body))
+    },
+    fn(ms) { sleeps_none.push(ms) },
+    [1, 2, 4],
+  ))
+  assert(err_none == "public manifest conflicts with candidate build 2 (saw build 3)", "unexpected higher-build error: " + err_none)
+  assert(calls_none == 1 && sleeps_none.length() == 0, "higher build must fail immediately without sleeping")
+
+  let sleeps_prev : Array[Int] = []
+  let mut calls_prev = 0
+  let err_prev = expect_err(verify_public_with(
+    feed, candidate_body, 2L, ring, Some(old_body),
+    fn() {
+      calls_prev = calls_prev + 1
+      Ok(test_response(200, newer_body))
+    },
+    fn(ms) { sleeps_prev.push(ms) },
+    [1, 2, 4],
+  ))
+  assert(err_prev == "public manifest conflicts with candidate build 2 (saw build 3)", "unexpected higher-build error with previous_body: " + err_prev)
+  assert(calls_prev == 1 && sleeps_prev.length() == 0, "higher build must fail immediately even with previous_body")
+}
+
+test "verify_public fails immediately when public manifest has same build with different bytes" {
+  let feed = test_feed()
+  let (seed, _, ring) = test_keys()
+  let old_body = expect_ok(manifest_bytes(feed, test_release(1L, "1.0.1"), seed))
+  let candidate_body = expect_ok(manifest_bytes(feed, test_release(2L, "1.0.2"), seed))
+  let alt_body = expect_ok(manifest_bytes(feed, test_release(2L, "1.0.2-rebuild"), seed))
+
+  let sleeps_none : Array[Int] = []
+  let mut calls_none = 0
+  let err_none = expect_err(verify_public_with(
+    feed, candidate_body, 2L, ring, None,
+    fn() {
+      calls_none = calls_none + 1
+      Ok(test_response(200, alt_body))
+    },
+    fn(ms) { sleeps_none.push(ms) },
+    [1, 2, 4],
+  ))
+  assert(err_none == "public manifest conflicts with candidate build 2 (saw build 2)", "unexpected same-build conflict error: " + err_none)
+  assert(calls_none == 1 && sleeps_none.length() == 0, "same build with different bytes must fail immediately without sleeping")
+
+  let sleeps_prev : Array[Int] = []
+  let mut calls_prev = 0
+  let err_prev = expect_err(verify_public_with(
+    feed, candidate_body, 2L, ring, Some(old_body),
+    fn() {
+      calls_prev = calls_prev + 1
+      Ok(test_response(200, alt_body))
+    },
+    fn(ms) { sleeps_prev.push(ms) },
+    [1, 2, 4],
+  ))
+  assert(err_prev == "public manifest conflicts with candidate build 2 (saw build 2)", "unexpected same-build conflict error with previous_body: " + err_prev)
+  assert(calls_prev == 1 && sleeps_prev.length() == 0, "same build with different bytes must fail immediately even with previous_body")
 }
 
 test "public_get_retry_with respects retry_404 flag and stops on permanent errors" {

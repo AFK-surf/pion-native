@@ -20,21 +20,23 @@ export class Film extends Blob {
   }
 }
 
-/** An MP4 file whose first track, the pictures, has other edits than its one: each `[lengthMs, startMs]`, with null for the start of a gap. */
-export function withEdits(bytes, edits) {
+/** An MP4 file whose track `track`, 0 for the pictures, has other edits than its one: each `[lengthMs, startMs]`, with null for the start of a gap. */
+export function withEdits(bytes, edits, track = 0) {
   const file = Buffer.from(bytes);
   const at = file.lastIndexOf('moov') - 4;
   const index = Buffer.from(file.subarray(at, at + file.readUInt32BE(at)));
-  const box = (type) => index.indexOf(type) - 4;
+  let from = 0;
+  for (let n = track; n >= 0; n--) from = index.indexOf('trak', from + 1);
+  const box = (type) => index.indexOf(type, type === 'moov' || type === 'mvhd' ? 0 : from) - 4;
   const list = box('elst');
   assert.equal(index.readUInt32BE(list), 28);
   const shift = index.readUInt32BE(list + 20);
-  const [movie, track] = ['mvhd', 'mdhd'].map((type) => index.readUInt32BE(box(type) + 20) / 1000); // units in a millisecond
+  const [movie, media] = ['mvhd', 'mdhd'].map((type) => index.readUInt32BE(box(type) + 20) / 1000); // units in a millisecond
 
   const entries = edits.map(([length, start]) => {
     const entry = Buffer.from(index.subarray(list + 16, list + 28));
     entry.writeUInt32BE(Math.round(length * movie), 0);
-    entry.writeInt32BE(start === null ? -1 : Math.round(start * track) + shift, 4);
+    entry.writeInt32BE(start === null ? -1 : Math.round(start * media) + shift, 4);
     return entry;
   });
   const duration = entries.reduce((sum, entry) => sum + entry.readUInt32BE(0), 0);

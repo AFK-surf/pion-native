@@ -370,11 +370,11 @@ test('each clip of two encoders is heard at its own rate, wherever the part befo
   assert.deepEqual(wrong, []);
 });
 
-/** The file that copying the pictures of an MP4 up to `endUs` makes. */
-async function copied(bytes, endUs) {
+/** The file that copying the pictures of an MP4 up to `endUs` makes, from the one at `startUs` on. */
+async function copied(bytes, endUs, startUs = 0) {
   const output = await openOutput(null, null, 'memory');
   const job = ff.openJob(film(bytes), output, {
-    parts: [{ startUs: 0, endUs, speed: 1 }], copy: COPY.PICTURES, video: true, audio: false, decodeOutside: false, encodeOutside: false,
+    parts: [{ startUs, endUs, speed: 1 }], copy: COPY.PICTURES, video: true, audio: false, decodeOutside: false, encodeOutside: false,
     width: 0, height: 0, fpsNum: 0, fpsDen: 0, videoBitRate: 0, audioBitRate: 0, videoFilters: '', audioFilters: '',
   });
   let file;
@@ -409,6 +409,92 @@ test('a copy of a trimmed film tells which of its own pictures no other needs', 
   const at = made.lastIndexOf('sdtp');
   assert.ok(at > 0, 'it does not tell');
   assert.deepEqual([...made.subarray(at + 8, at + 10)].map((mark) => (mark >> 2) & 3), [0, 2]);
+});
+
+// Edits of the pictures and of the sound of `SCREEN`, whose pictures last 2 s each: `[lengthMs, startMs]`, with null for a gap.
+const LISTS = {
+  'one piece': [[[8000, 0]], [[8000, 0]]],
+  'the pictures begin late': [[[2000, null], [4000, 4000]], [[4000, 0]]],
+  'the sound begins late': [[[4000, 4000]], [[2000, null], [4000, 0]]],
+  'both begin late': [[[2000, null], [4000, 4000]], [[1000, null], [2000, 0]]],
+  'both begin late, the sound ends last': [[[2000, null], [4000, 4000]], [[1000, null], [6000, 0]]],
+  'a pause': [[[4000, 0], [1000, null], [4000, 4000]], [[4000, 0]]],
+  'late, and a pause': [[[2000, null], [4000, 0], [1000, null], [4000, 4000]], [[4000, 0]]],
+  'all of it twice': [[[8000, 0], [8000, 0]], [[4000, 0]]],
+  'the end before the beginning': [[[4000, 4000], [4000, 0]], [[4000, 0]]],
+  'the end before all, and more of it than there is': [[[4000, 4000], [11000, 0]], [[4000, 0]]],
+  'more than there is': [[[6000, 4000]], [[4000, 0]]],
+  'far more than there is': [[[11000, 4000]], [[4000, 0]]],
+  'late, and more than there is': [[[2000, null], [6000, 4000]], [[4000, 0]]],
+  'more of the sound than there is': [[[4000, 4000]], [[6000, 4000]]],
+  'a gap behind one piece': [[[6000, 0], [3000, null]], [[4000, 0]]],
+  'a gap behind two pieces': [[[4000, 4000], [2000, 0], [3000, null]], [[4000, 0]]],
+  'late, and a gap at the end': [[[2000, null], [4000, 4000], [2000, 0], [3000, null]], [[1000, null], [4000, 0]]],
+};
+
+/** An MP4 with these edits, and what they say, counted from where the film begins: how long it is, how long its pictures go on, when each comes and which of the four it is. */
+function edited([pictures, sound]) {
+  const begins = Math.min(...[pictures, sound].map(([[ms, start]]) => (start === null ? ms : 0)));
+  const [endsUs, soundEndsUs] = [pictures, sound].map((edits) => {
+    const last = edits.findLastIndex(([, start]) => start !== null); // nothing is shown in a gap behind it
+    const [ms, start] = edits[last];
+    return (edits.slice(0, last).reduce((sum, [before]) => sum + before, Math.min(ms, 8000 - start)) - begins) * 1000;
+  });
+  const [timesUs, numbers] = [[], []];
+  let at = -begins;
+  for (const [ms, start] of pictures) {
+    for (let t = 0; start !== null && t < Math.min(ms, 8000 - start); t += 2000) {
+      timesUs.push((at + t) * 1000);
+      numbers.push((start + t) / 2000);
+    }
+    at += ms;
+  }
+  const bytes = withEdits(withEdits(screen.bytes, sound, 1), pictures);
+  return { bytes, lengthUs: Math.max(endsUs, soundEndsUs), picturesUs: endsUs, timesUs, numbers };
+}
+
+/** The same MP4, for one of whose pictures the file ends too soon. */
+const without = (bytes, number) =>
+  withTable(bytes, 'stco', (places) => {
+    const others = Buffer.from(places);
+    others.writeUInt32BE(bytes.length, 8 + 4 * number);
+    return others;
+  });
+
+function lengthAndTimes(bytes) {
+  const reader = ff.openReader(film(bytes));
+  try {
+    const { durationUs, video } = reader.info();
+    return { lengthUs: durationUs, timesUs: [...reader.pictureTimes(video)] };
+  } finally {
+    reader.close();
+  }
+}
+
+test('an MP4 lasts from where its edit lists begin to the end of their last pieces, whatever pauses or comes again', () => {
+  for (const [name, edits] of Object.entries(LISTS)) {
+    const { bytes, lengthUs, timesUs } = edited(edits);
+    assert.deepEqual(lengthAndTimes(bytes), { lengthUs, timesUs }, name);
+  }
+});
+
+test('one piece lasts as long as the MP4 says, unless it asks for more than the pictures can fill', () => {
+  const short = withEdits(screen.bytes, [[4000, 0]], 1); // so that the pictures end last
+  // Lengths are rounded to the clock of the film, which counts milliseconds here.
+  assert.deepEqual(lengthAndTimes(withEdits(short, [[4001, 4000]])), { lengthUs: 4001 * 1000, timesUs: [0, 2 * S] });
+  // Of the four the third in the file is shown last, from 3 s on. That it lasts until 8 s only the sum of all tells, since its own time ends as the fourth is decoded.
+  const swapped = withTable(withTable(withEdits(short, [[8000, 1000]]), 'stts', () => cells(0, 2, 3, 1000, 1, 5000)), 'ctts', () => cells(0, 3, 2, 1000, 1, 2000, 1, 0));
+  assert.deepEqual(lengthAndTimes(swapped), { lengthUs: 8 * S, timesUs: [0, S, 2 * S, 3 * S] });
+});
+
+test('the pictures of an MP4 are copied to where its edit list ends, unless one is missing there', async () => {
+  for (const [name, edits] of Object.entries(LISTS)) {
+    if (name.includes('a pause')) continue; // before which there is a picture that is not shown, and that ends a copy
+    const { bytes, lengthUs, picturesUs, timesUs: [first, ...others], numbers } = edited(edits);
+    const copy = await copied(bytes, lengthUs, first).catch((error) => assert.fail(`${name}: ${error.message}`));
+    assert.deepEqual(lengthAndTimes(copy), { lengthUs: picturesUs - first, timesUs: [0, ...others.map((us) => us - first)] }, name);
+    await assert.rejects(copied(without(bytes, numbers.at(-1)), lengthUs, first), /Invalid data/, name);
+  }
 });
 
 test('a decoder outside learns where an edit list goes on elsewhere, and whether it can start there', () => {

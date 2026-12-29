@@ -224,7 +224,8 @@ test "SSRF private/special host classification and Keep-Alive retry safety" {
   expect(is_private_or_special_host("[::1]"), "IPv6 loopback")
   expect(is_private_or_special_host("fe80::1"), "IPv6 link-local")
   expect(is_private_or_special_host("fd00::1"), "IPv6 ULA")
-  expect(!is_private_or_special_host("192.0.2.10"), "RFC 5737 public doc IP")
+  expect(is_private_or_special_host("192.0.2.10"), "RFC 5737 documentation IP blocked under strict Global scope")
+  expect(!is_private_or_special_host("93.184.216.34"), "global public IPv4")
   expect(!is_private_or_special_host("storage.example.com"), "public domain")
 
   expect(is_safe_keepalive_retry_method("GET"), "GET safe")
@@ -257,15 +258,16 @@ test "SSRF private/special host classification and Keep-Alive retry safety" {
 
   expect(is_private_or_special_host("0:0:0:0:0:ffff:192.0.2.128"), "expanded IPv4-mapped IPv6 blocked")
   expect(is_private_or_special_host("0000:0000:0000:0000:0000:0000:0000:0001"), "expanded IPv6 loopback blocked")
-  expect(!is_private_or_special_host("2001:db8::1"), "public IPv6 allowed")
+  expect(is_private_or_special_host("2001:db8::1"), "RFC 3849 documentation IPv6 blocked under strict Global scope")
+  expect(!is_private_or_special_host("2606:4700:4700::1111"), "global public IPv6 allowed")
 
   let strict = HttpHopPolicy::strict_public()
   match parse_and_check_target("https://storage.example/bucket/key", strict, None) {
     Err(RuntimeError::InvalidConfig(_)) => ()
     _ => panic("strict_public without resolver must fail closed with InvalidConfig for hostname")
   }
-  match parse_and_check_target("https://192.0.2.10/bucket/key", strict, None) {
-    Ok(t) => expect(t.connect_host == "192.0.2.10", "public numeric IP should pass without resolver")
+  match parse_and_check_target("https://93.184.216.34/bucket/key", strict, None) {
+    Ok(t) => expect(t.connect_host == "93.184.216.34", "public numeric IP should pass without resolver")
     Err(e) => panic("public numeric IP should pass strict_public: " + e.to_string())
   }
   let bad_resolver : Option[(String) -> Result[Array[String], String]] = Some(fn(_h : String) {
@@ -288,6 +290,51 @@ test "SSRF private/special host classification and Keep-Alive retry safety" {
   match parse_and_check_target("https://shortv6.example/bucket/key", strict, short_v6_resolver) {
     Err(RuntimeError::InvalidConfig(_)) => ()
     _ => panic("strict_public must reject malformed 1:2:3 resolver output")
+  }
+}
+
+test "SSRF strict_public allows ff/fc/fd/fe8-feb domains and blocks transition/special IPv6/IPv4" {
+  let strict = HttpHopPolicy::strict_public()
+  let pub_resolver : Option[(String) -> Result[Array[String], String]] = Some(fn(_h : String) {
+    Ok(["93.184.216.34"])
+  })
+  for domain in [
+    "https://ffmpeg.org/",
+    "https://fc2.com/",
+    "https://fdroid.org/",
+    "https://fe80-cdn.example.com/",
+    "https://fe99.example.com/",
+    "https://feature.example.com/",
+    "https://february.example.com/",
+  ] {
+    match parse_and_check_target(domain, strict, pub_resolver) {
+      Ok(t) => {
+        expect(t.connect_host == "93.184.216.34", "resolver-pinned connect_host for " + domain)
+        expect(t.pool_key == t.origin, "pool_key stays keyed by origin for " + domain)
+      }
+      Err(e) => panic("public domain must not be blocked: " + domain + " -> " + e.to_string())
+    }
+    match parse_and_check_target(domain, strict, None) {
+      Err(RuntimeError::InvalidConfig(_)) => ()
+      _ => panic("public domain without resolver must be InvalidConfig, not SsrfBlocked: " + domain)
+    }
+  }
+  for blocked in [
+    "https://[64:ff9b::7f00:1]/",
+    "https://[64:ff9b:1::7f00:1]/",
+    "https://[::ffff:0:127.0.0.1]/",
+    "https://[::127.0.0.1]/",
+    "https://[2002:7f00:0001::]/",
+    "https://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/",
+    "https://192.0.0.1/",
+    "https://198.18.0.1/",
+    "https://198.19.255.254/",
+  ] {
+    match parse_and_check_target(blocked, strict, None) {
+      Err(RuntimeError::SsrfBlocked(_)) => ()
+      Ok(_) => panic("special/transition IP must be SsrfBlocked: " + blocked)
+      Err(e) => panic("expected SsrfBlocked for " + blocked + ", got: " + e.to_string())
+    }
   }
 }
 
@@ -427,6 +474,7 @@ test "http hop zero-byte dead pooled fd does not inflate request_count or retry_
             pool_key,
             PooledConn::{
               conn: TransportConn::Plain(-1),
+              connect_host: "127.0.0.1",
               leftover: Bytes::new(0),
               peer_closed: false,
               last_used_ms: monotonic_ms(),
@@ -729,6 +777,7 @@ test "http hop process_pinned_tls13_outputs preserves PeerClosed, leftover, requ
   let key = "https://example.com:443"
   let pc = PooledConn::{
     conn: TransportConn::Plain(-1),
+    connect_host: "",
     leftover: Bytes::new(0),
     peer_closed: false,
     last_used_ms: monotonic_ms(),
@@ -748,6 +797,7 @@ test "http hop process_pinned_tls13_outputs preserves PeerClosed, leftover, requ
   // Leftover bytes must never be returned to pool.
   let pc_leftover = PooledConn::{
     conn: TransportConn::Plain(-1),
+    connect_host: "",
     leftover: "trailing".to_bytes(),
     peer_closed: false,
     last_used_ms: monotonic_ms(),
@@ -763,6 +813,7 @@ test "http hop process_pinned_tls13_outputs preserves PeerClosed, leftover, requ
   // 101 Switching Protocols must never return keep_alive = true.
   let pc_101 = PooledConn::{
     conn: TransportConn::Plain(-1),
+    connect_host: "",
     leftover: "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n".to_bytes(),
     peer_closed: false,
     last_used_ms: monotonic_ms(),
@@ -774,6 +825,7 @@ test "http hop process_pinned_tls13_outputs preserves PeerClosed, leftover, requ
   }
   let pc_101_s = PooledConn::{
     conn: TransportConn::Plain(-1),
+    connect_host: "",
     leftover: "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n".to_bytes(),
     peer_closed: false,
     last_used_ms: monotonic_ms(),
@@ -1254,4 +1306,161 @@ test "http hop does not pool connection when request explicitly sends Connection
     }
   )
   expect(ok_flag.load() == 1, "request Connection: close test did not complete")
+}
+
+test "http hop evicts pooled conn on same-origin IP rotation and keeps pool size 1" (w : World) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "listen ip-rotate server")
+  let port = tcp_local_port(w, lfd)
+  let old_closed = AtomicInt::new(0)
+  let ok_flag = AtomicInt::new(0)
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let cfd1 = tcp_accept(w, lfd)
+          if cfd1 >= 0 {
+            let _ = read_full_http_head(w, cfd1)
+            let _ = tcp_write(w, cfd1, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none")
+            // Second connection arrives when client rotates IP and evicts cfd1.
+            let cfd2 = tcp_accept(w, lfd)
+            if cfd2 >= 0 {
+              let _ = read_full_http_head(w, cfd2)
+              let _ = tcp_write(w, cfd2, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo")
+              // Verify old socket was closed by client on eviction.
+              let eof = tcp_read(w, cfd1, 16)
+              if eof.length() == 0 {
+                old_closed.store(1)
+              }
+              tcp_close(w, cfd2)
+            }
+            tcp_close(w, cfd1)
+          }
+          tcp_close(w, lfd)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let hop = HttpHop::new(HttpHopPolicy::local_http()).with_resolver(fn(_h : String) { Ok(["127.0.0.1"]) })
+          let origin = "http://rotate.local:" + port.to_string()
+          let r1 = match hop.send(
+            w,
+            HttpHopRequest::{
+              method: "GET",
+              url: origin + "/first",
+              headers: [],
+              body: Bytes::new(0),
+              allow_redirects: false,
+            },
+          ) {
+            Ok(v) => v
+            Err(e) => panic("first IP-rotation request failed: " + e.to_string())
+          }
+          expect(r1.status == 200 && r1.body == "one".to_bytes(), "first response mismatch")
+          expect(hop.connections_opened() == 1 && hop.pool.length() == 1, "one pooled conn after first request")
+          // Simulate prior connection having been bound to IP A while resolver now returns IP B ("127.0.0.1").
+          match hop.pool.get(origin) {
+            Some(pc) => pc.connect_host = "127.0.0.99"
+            None => panic("expected pooled conn for origin")
+          }
+          let r2 = match hop.send(
+            w,
+            HttpHopRequest::{
+              method: "GET",
+              url: origin + "/second",
+              headers: [],
+              body: Bytes::new(0),
+              allow_redirects: false,
+            },
+          ) {
+            Ok(v) => v
+            Err(e) => panic("second IP-rotation request failed: " + e.to_string())
+          }
+          expect(r2.status == 200 && r2.body == "two".to_bytes(), "second response mismatch")
+          expect(hop.connections_opened() == 2, "must redial when resolved IP changes")
+          expect(hop.pool.length() == 1, "pool must keep a single slot per origin")
+          match hop.pool.get(origin) {
+            Some(pc) => expect(pc.connect_host == "127.0.0.1", "pooled conn must record new IP")
+            None => panic("expected new pooled conn for origin")
+          }
+          hop.close(w)
+          ok_flag.store(1)
+        }
+      )
+    }
+  )
+  expect(ok_flag.load() == 1 && old_closed.load() == 1, "old socket must be closed on IP rotation")
+}
+
+test "http hop enforces 64 KiB header cap regardless of framing and counts partial chunked bytes on error" (w : World) {
+  let prefix = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Pad: "
+  let suffix = "\r\n\r\n"
+  let exact_pad_len = http_max_response_header_bytes - prefix.length() - suffix.length()
+  let pad_sb = StringBuilder::with_capacity(exact_pad_len + 1)
+  for _ in 0..<exact_pad_len {
+    pad_sb.write_byte(b'a')
+  }
+  let exact_head = prefix + pad_sb.to_string() + suffix
+  expect(exact_head.length() == http_max_response_header_bytes, "exact 64 KiB header length")
+
+  // Single-packet 65,536-byte header + body succeeds.
+  let pc_ok = PooledConn::{
+    conn: TransportConn::Plain(-1),
+    connect_host: "",
+    leftover: (exact_head + "ok").to_bytes(),
+    peer_closed: false,
+    last_used_ms: monotonic_ms(),
+  }
+  let (res_ok, status_ok, recv_ok) = read_http11_response_counted(w, pc_ok, "GET", HttpHopPolicy::local_http())
+  match res_ok {
+    Ok((resp, _)) => expect(status_ok == 200 && recv_ok == 2L && resp.body == "ok".to_bytes(), "exact 64 KiB head ok")
+    Err(e) => panic("exact 64 KiB header should pass: " + e.to_string())
+  }
+
+  // Single-packet 65,537-byte header fails even though CRLFCRLF arrived in one read.
+  pad_sb.write_byte(b'a')
+  let over_head = prefix + pad_sb.to_string() + suffix
+  expect(over_head.length() == http_max_response_header_bytes + 1, "64 KiB + 1 header length")
+  let pc_over = PooledConn::{
+    conn: TransportConn::Plain(-1),
+    connect_host: "",
+    leftover: (over_head + "ok").to_bytes(),
+    peer_closed: false,
+    last_used_ms: monotonic_ms(),
+  }
+  let (res_over, _, _) = read_http11_response_counted(w, pc_over, "GET", HttpHopPolicy::local_http())
+  expect(
+    res_over is Err(RuntimeError::Http("response headers exceeded 64 KiB")),
+    "single-packet >64 KiB header must be rejected",
+  )
+
+  // Chunked error after valid chunk in same batch counts decoded bytes without calling on_chunk;
+  // also checks Int64::MAX max_response_bytes does not overflow.
+  let pc_chunk = PooledConn::{
+    conn: TransportConn::Plain(-1),
+    connect_host: "",
+    leftover: "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\nZZZ\r\n".to_bytes(),
+    peer_closed: false,
+    last_used_ms: monotonic_ms(),
+  }
+  let mut chunk_calls = 0
+  let max_pol = HttpHopPolicy::{ ..HttpHopPolicy::local_http(), max_response_bytes: 9223372036854775807L }
+  let (res_chunk, status_chunk, recv_chunk) = read_http11_response_stream_counted(
+    w,
+    pc_chunk,
+    "GET",
+    max_pol,
+    fn(_b : Bytes) {
+      chunk_calls = chunk_calls + 1
+      Ok(())
+    },
+  )
+  expect(
+    res_chunk is Err(RuntimeError::Http("malformed chunked response body")),
+    "malformed trailing chunk must error",
+  )
+  expect(status_chunk == 200 && recv_chunk == 5L && chunk_calls == 0, "must count 5 decoded bytes without on_chunk")
 }

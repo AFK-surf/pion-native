@@ -1,7 +1,8 @@
 ///| Reusable `serve_relay` host shell wrapping `seep::RelayCore::step` (bare TCP `meet/1`
 ///| and HTTP/WebSocket `/v1/meet/<64hex>?r=l|d[&m=<32hex>]`, over plain TCP or `tls13::TlsServer`),
 ///| plus `meet/1` TCP and `ws://` / `wss://` relay client dialers using pure Pion `tls13` +
-///| `webpki_roots` + `websocket` on a single non-blocking `fd` / `Poller` (zero C, zero threads).
+///| `webpki_roots` + `websocket` on a single non-blocking `fd` / `Poller` (zero helper threads;
+///| socket family and peer IP queries use `native/pion_seep_relay_socket.c`).
 
 import "base64"
 import "crypto"
@@ -53,7 +54,7 @@ let relay_splice_high_water : Int = 24576
 let relay_read_chunk_bytes : Int = 16384
 
 // ---------------------------------------------------------------------------------------------
-// Pure Pion TLS 1.3 helpers for `wss://` (zero C, zero helper threads)
+// Pure Pion TLS 1.3 helpers for `wss://` (zero helper threads; socket queries use `native/pion_seep_relay_socket.c`)
 // ---------------------------------------------------------------------------------------------
 
 ///| Trust anchor policy for outer `wss://` TLS 1.3 connections to a blind relay.
@@ -2255,24 +2256,6 @@ fn relay_sleep_cancelable(w : World, total_ms : Int, cancel : Option[AtomicInt])
       relay_dial_cancelled(cancel)
     }
   }
-}
-
-fn relay_resolve_connect_cancel(
-  connect_ok : Bool,
-  diag : RelayDialDiag,
-  cancel : Option[AtomicInt],
-) -> Result[Unit, RuntimeError] {
-  if relay_dial_cancelled(cancel) {
-    return Err(
-      RuntimeError::Network("relay dial cancelled: " + diag.format_context(monotonic_ms())),
-    )
-  }
-  if !connect_ok {
-    return Err(
-      RuntimeError::Network("meet ws connect failed: " + diag.format_context(monotonic_ms())),
-    )
-  }
-  Ok(())
 }
 
 fn drain_trailing_ws_messages(

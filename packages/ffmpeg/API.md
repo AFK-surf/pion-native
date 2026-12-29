@@ -2208,7 +2208,7 @@ pub enum Source {
 ```pion
 pub struct Clip {
   pub source : Source
-  /// Video starts at the last keyframe shown by then: see `Remuxer::starts` and `keyframe_before`.
+  /// Video starts at a keyframe, as a rule the last one shown by then: `Remuxer::starts` says which.
   pub start_us : Int64
   /// `None` is the end of the input. Pictures shown from here on are left out, save the few that one
   /// before it is decoded from.
@@ -2458,7 +2458,7 @@ When the keyframes of the best video stream shown in [`from_us`, `to_us`) are sh
 pub fn keyframe_before(source : Source, pos_us : Int64) -> Result[Option[Int64], FfmpegError]
 ```
 
-The keyframe needed to decode the picture at `pos_us`, or the first picture if none is shown yet. An MP4 or MOV edit can hide that keyframe, so it may be absent from `keyframes`. Returns `None` when the video has no keyframe.
+The keyframe needed to decode the picture at `pos_us`, or the first picture if none is shown yet. An MP4 or MOV edit can hide that keyframe, so it may be absent from `keyframes`. Where a copy starts, `Remuxer::starts` says. Returns `None` when the video has no keyframe.
 
 ## Saying what an input is
 

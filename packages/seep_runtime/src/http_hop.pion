@@ -13,6 +13,7 @@
 import "dial"
 import "http"
 import "net"
+import "netaddr"
 import "tls"
 import "tls13"
 import "url"
@@ -100,6 +101,7 @@ enum TransportConn {
 
 struct PooledConn {
   conn : TransportConn
+  mut connect_host : String
   mut leftover : Bytes
   mut peer_closed : Bool
   mut last_used_ms : Int64
@@ -149,6 +151,7 @@ pub fn HttpHopStreamResponse::header(self : HttpHopStreamResponse, name : String
 
 let http_stream_chunk_bytes : Int = 65536
 let http_pool_idle_ttl_ms : Int64 = 30000L
+let http_max_response_header_bytes : Int = 65536
 
 struct HttpTrafficCounters {
   mut body_sent_bytes : Int64
@@ -456,7 +459,8 @@ pub fn parse_http_date_unix_secs(raw : String) -> Option[Int64] {
 }
 
 ///| Return true if `host` is a loopback, RFC 1918 private, link-local, CGNAT, ULA,
-///| multicast, reserved, or unspecified address that should be blocked when `allow_private_net == false`.
+///| multicast, transition/embedded-IPv4, reserved, documentation, benchmark, or unspecified
+///| address that should be blocked when `allow_private_net == false`.
 pub fn is_private_or_special_host(host : String) -> Bool {
   let h = ascii_lower(trim_ascii(host))
   if h.length() == 0 {
@@ -473,253 +477,27 @@ pub fn is_private_or_special_host(host : String) -> Bool {
   } else {
     h
   }
-  if bare == "::1" || bare == "::" || bare == "0:0:0:0:0:0:0:1" || bare == "0:0:0:0:0:0:0:0" {
-    return true
-  }
-  if bare.starts_with("fe80:") ||
-  bare.starts_with("fe8") ||
-  bare.starts_with("fe9") ||
-  bare.starts_with("fea") ||
-  bare.starts_with("feb") ||
-  bare.starts_with("fc") ||
-  bare.starts_with("fd") ||
-  bare.starts_with("ff") ||
-  bare.starts_with("::ffff:") {
-    return true
-  }
-  match parse_ipv6_hextets(bare) {
-    Some(h) => {
-      let all_zero_6 = h[0] == 0 && h[1] == 0 && h[2] == 0 && h[3] == 0 && h[4] == 0 && h[5] == 0
-      // Unspecified `::` and loopback `::1` in any compressed/expanded/zero-padded form
-      if all_zero_6 && h[6] == 0 && (h[7] == 0 || h[7] == 1) {
-        return true
-      }
-      // IPv4-mapped IPv6 `::ffff:0:0/96` (including expanded `0:0:0:0:0:ffff:...`)
-      if h[0] == 0 && h[1] == 0 && h[2] == 0 && h[3] == 0 && h[4] == 0 && h[5] == 65535 {
-        return true
-      }
-      // Link-local `fe80::/10`, ULA `fc00::/7`, multicast `ff00::/8`
-      if (h[0] & 65472) == 65152 || (h[0] & 65024) == 64512 || (h[0] & 65280) == 65280 {
-        return true
-      }
-      return false
-    }
-    None => ()
-  }
-  // Reject integer-encoded IPv4 literals (e.g. `2130706433` or `0x7f000001`).
-  if bare.starts_with("0x") {
-    return true
-  }
-  match parse_nonneg_i64(bare) {
-    Some(_) => return true
-    None => ()
-  }
-  match parse_ipv4_octets(bare) {
-    Some((a, b, _, _)) => {
-      if a == 0 || a == 10 || a == 127 || a >= 224 {
-        return true
-      }
-      if a == 169 && b == 254 {
-        return true
-      }
-      if a == 172 && b >= 16 && b <= 31 {
-        return true
-      }
-      if a == 192 && b == 168 {
-        return true
-      }
-      if a == 100 && b >= 64 && b <= 127 {
-        return true
-      }
-      false
-    }
-    None => false
-  }
-}
-
-fn parse_ipv4_octets(s : String) -> Option[(Int, Int, Int, Int)] {
-  let parts : Array[Int] = []
-  let mut start = 0
-  let mut i = 0
-  while i <= s.length() {
-    if i == s.length() || s.code_unit_at(i) == 46 {
-      if i == start || i - start > 3 {
-        return None
-      }
-      // Reject leading-zero octal-ambiguous segments such as `010`.
-      if i - start > 1 && s.code_unit_at(start) == 48 {
-        return None
-      }
-      let mut octet = 0
-      let mut j = start
-      while j < i {
-        let c = s.code_unit_at(j)
-        if c < 48 || c > 57 {
-          return None
-        }
-        octet = octet * 10 + (c - 48)
-        j = j + 1
-      }
-      if octet > 255 {
-        return None
-      }
-      parts.push(octet)
-      start = i + 1
-    }
-    i = i + 1
-  }
-  if parts.length() != 4 {
-    return None
-  }
-  Some((parts[0], parts[1], parts[2], parts[3]))
-}
-
-fn parse_ipv6_hextet(part : String) -> Option[Int] {
-  if part.length() == 0 || part.length() > 4 {
-    return None
-  }
-  let mut acc = 0
-  let mut i = 0
-  while i < part.length() {
-    let c = part.code_unit_at(i)
-    let d = if c >= 48 && c <= 57 {
-      c - 48
-    } else if c >= 65 && c <= 70 {
-      c - 55
-    } else if c >= 97 && c <= 102 {
-      c - 87
-    } else {
-      return None
-    }
-    acc = (acc << 4) | d
-    i = i + 1
-  }
-  Some(acc)
-}
-
-fn parse_ipv6_side(side : String, allow_trailing_ipv4 : Bool) -> Option[Array[Int]] {
-  let out : Array[Int] = []
-  if side.length() == 0 {
-    return Some(out)
-  }
-  let parts = side.split(":")
-  let mut i = 0
-  while i < parts.length() {
-    let p = parts[i]
-    if p.length() == 0 {
-      return None
-    }
-    if allow_trailing_ipv4 && i == parts.length() - 1 && p.contains(".") {
-      match parse_ipv4_octets(p) {
-        Some((a, b, c, d)) => {
-          out.push((a << 8) | b)
-          out.push((c << 8) | d)
-        }
-        None => return None
-      }
-    } else {
-      match parse_ipv6_hextet(p) {
-        Some(v) => out.push(v)
-        None => return None
-      }
-    }
-    i = i + 1
-  }
-  Some(out)
-}
-
-///| Strict RFC 3986 §3.2.2 / RFC 4291 unbracketed IPv6 literal parser returning 8 normalized 16-bit hextets.
-///| Rejects brackets, `%` zone IDs, leading/trailing single `:`, multiple `::`, >4-digit groups,
-///| embedded IPv4 outside the final segment, and invalid group counts.
-fn parse_ipv6_hextets(host : String) -> Option[Array[Int]] {
-  if host.length() < 2 {
-    return None
-  }
-  let mut dc_count = 0
-  let mut dc_pos = -1
-  let mut has_colon = false
-  let mut i = 0
-  while i < host.length() {
-    if host.code_unit_at(i) == 58 {
-      has_colon = true
-      if i + 1 < host.length() && host.code_unit_at(i + 1) == 58 {
-        dc_count = dc_count + 1
-        if dc_pos < 0 {
-          dc_pos = i
-        }
-      }
-    }
-    i = i + 1
-  }
-  if !has_colon || dc_count > 1 {
-    return None
-  }
-  let has_dc = dc_count == 1
-  if host.code_unit_at(0) == 58 && !(has_dc && dc_pos == 0) {
-    return None
-  }
-  if host.code_unit_at(host.length() - 1) == 58 && !(has_dc && dc_pos == host.length() - 2) {
-    return None
-  }
-  if has_dc {
-    let left_str = host.slice(0, dc_pos)
-    let right_str = host.slice(dc_pos + 2, host.length())
-    let left = match parse_ipv6_side(left_str, false) {
-      Some(v) => v
-      None => return None
-    }
-    let right = match parse_ipv6_side(right_str, true) {
-      Some(v) => v
-      None => return None
-    }
-    let total = left.length() + right.length()
-    if total >= 8 {
-      return None
-    }
-    let out : Array[Int] = []
-    let mut li = 0
-    while li < left.length() {
-      out.push(left[li])
-      li = li + 1
-    }
-    let mut zi = 0
-    while zi < 8 - total {
-      out.push(0)
-      zi = zi + 1
-    }
-    let mut ri = 0
-    while ri < right.length() {
-      out.push(right[ri])
-      ri = ri + 1
-    }
-    Some(out)
-  } else {
-    let all = match parse_ipv6_side(host, true) {
-      Some(v) => v
-      None => return None
-    }
-    if all.length() != 8 {
-      return None
-    }
-    Some(all)
+  match netaddr::IpAddr::parse(bare) {
+    Some(ip) => ip.ip_scope() != netaddr::IpScope::Global || ip.embedded_ipv4().is_some()
+    None =>
+    // Reject malformed/zoned IPv6 literals, unbalanced brackets, and single-label integer/hex IPv4 literals.
+    h.starts_with("[") ||
+    h.ends_with("]") ||
+    bare.contains(":") ||
+    (bare.starts_with("0x") && !bare.contains(".")) ||
+    parse_nonneg_i64(bare).is_some()
   }
 }
 
 ///| Return true if `host` is a strict RFC 3986 §3.2.2 / RFC 4291 unbracketed numeric IPv6 literal.
 pub fn is_ipv6_literal(host : String) -> Bool {
-  parse_ipv6_hextets(host).is_some()
+  netaddr::Ipv6Addr::parse(host).is_some()
 }
 
 ///| Return true if `host` is a strict numeric IPv4 literal (no leading-zero octal ambiguity)
 ///| or a strict RFC 3986 §3.2.2 / RFC 4291 unbracketed numeric IPv6 literal (no `%` zone id).
 pub fn is_ip_literal(host : String) -> Bool {
-  if host.length() == 0 {
-    return false
-  }
-  match parse_ipv4_octets(host) {
-    Some(_) => true
-    None => is_ipv6_literal(host)
-  }
+  netaddr::IpAddr::parse(host).is_some()
 }
 
 struct ParsedTarget {
@@ -822,7 +600,7 @@ fn parse_and_check_target(
     Some(q) => path_part + "?" + q
     None => path_part
   }
-  let pool_key = scheme + "://" + raw_host + ":" + port.to_string()
+  let origin = scheme + "://" + raw_host + ":" + port.to_string()
   Ok(
     ParsedTarget::{
       scheme: scheme,
@@ -831,8 +609,8 @@ fn parse_and_check_target(
       host_header: host_header,
       port: port,
       request_target: req_target,
-      pool_key: pool_key,
-      origin: pool_key,
+      pool_key: origin,
+      origin: origin,
     },
   )
 }
@@ -908,14 +686,89 @@ fn build_http11_head_bytes(
   Ok(sb.to_string().to_bytes())
 }
 
+struct FdPoller {
+  mut poller : Option[net::Poller]
+  mut fd : Int
+  mut interest : Int
+}
+
+fn FdPoller::new() -> FdPoller {
+  FdPoller::{ poller: None, fd: -1, interest: 0 }
+}
+
+fn FdPoller::close(self : FdPoller, w : World) -> Unit {
+  match self.poller {
+    Some(p) => {
+      net::poller_close(w, p)
+      self.poller = None
+      self.fd = -1
+      self.interest = 0
+    }
+    None => ()
+  }
+}
+
+fn FdPoller::wait(
+  self : FdPoller,
+  w : World,
+  fd : Int,
+  interest : Int,
+  timeout_ms : Int,
+  poll_err_msg : String,
+  timeout_err_msg : String,
+) -> Result[Unit, RuntimeError] {
+  let p = match self.poller {
+    Some(existing) => {
+      if self.fd != fd {
+        if self.fd >= 0 {
+          let _ = net::poller_del(w, existing, self.fd)
+        }
+        if !net::poller_add(w, existing, fd, interest) {
+          self.fd = -1
+          self.interest = 0
+          return Err(RuntimeError::Network(poll_err_msg))
+        }
+        self.fd = fd
+        self.interest = interest
+      } else if self.interest != interest {
+        if !net::poller_mod(w, existing, fd, interest) {
+          return Err(RuntimeError::Network(poll_err_msg))
+        }
+        self.interest = interest
+      }
+      existing
+    }
+    None => {
+      let created = match net::poller_new(w) {
+        Ok(v) => v
+        Err(e) => return Err(RuntimeError::Network(e))
+      }
+      if !net::poller_add(w, created, fd, interest) {
+        net::poller_close(w, created)
+        return Err(RuntimeError::Network(poll_err_msg))
+      }
+      self.poller = Some(created)
+      self.fd = fd
+      self.interest = interest
+      created
+    }
+  }
+  match net::poller_wait_result(w, p, timeout_ms) {
+    net::WaitResult::Timeout => Err(RuntimeError::Network(timeout_err_msg))
+    net::WaitResult::Error => Err(RuntimeError::Network(poll_err_msg))
+    net::WaitResult::Ready(_) => Ok(())
+  }
+}
+
 fn write_head_and_body_counted(
   w : World,
   conn : TransportConn,
+  fp : FdPoller,
   head : Bytes,
   body : Bytes,
   write_timeout_ms : Int,
 ) -> (Result[Unit, RuntimeError], Int, Int64) {
-  let (hres, hwritten) = write_all_transport_counted(w, conn, head, write_timeout_ms)
+  let (hres, hwritten) = write_all_transport_counted_with_poller(w, conn, fp, head, write_timeout_ms)
   match hres {
     Err(e) => return (Err(e), hwritten, 0L)
     Ok(_) => ()
@@ -932,7 +785,7 @@ fn write_head_and_body_counted(
       body.length()
     }
     let slice = if off == 0 && end == body.length() { body } else { body.slice(off, end) }
-    let (bres, bwritten) = write_all_transport_counted(w, conn, slice, write_timeout_ms)
+    let (bres, bwritten) = write_all_transport_counted_with_poller(w, conn, fp, slice, write_timeout_ms)
     total_body = total_body + bwritten.to_int64()
     match bres {
       Err(e) => return (Err(e), hwritten + total_body.to_int(), total_body)
@@ -946,12 +799,13 @@ fn write_head_and_body_counted(
 fn write_head_and_stream_counted(
   w : World,
   conn : TransportConn,
+  fp : FdPoller,
   head : Bytes,
   body_len : Int64,
   read_body : () -> Result[Option[Bytes], RuntimeError],
   write_timeout_ms : Int,
 ) -> (Result[Unit, RuntimeError], Int, Int64) {
-  let (hres, hwritten) = write_all_transport_counted(w, conn, head, write_timeout_ms)
+  let (hres, hwritten) = write_all_transport_counted_with_poller(w, conn, fp, head, write_timeout_ms)
   match hres {
     Err(e) => return (Err(e), hwritten, 0L)
     Ok(_) => ()
@@ -981,7 +835,7 @@ fn write_head_and_stream_counted(
         chunk.length()
       }
       let slice = if off == 0 && end == chunk.length() { chunk } else { chunk.slice(off, end) }
-      let (bres, bwritten) = write_all_transport_counted(w, conn, slice, write_timeout_ms)
+      let (bres, bwritten) = write_all_transport_counted_with_poller(w, conn, fp, slice, write_timeout_ms)
       total_body = total_body + bwritten.to_int64()
       match bres {
         Err(e) => return (Err(e), hwritten + total_body.to_int(), total_body)
@@ -1000,68 +854,35 @@ fn write_head_and_stream_counted(
   (Ok(()), hwritten + total_body.to_int(), total_body)
 }
 
-fn write_all_transport_counted(
+fn write_all_transport_counted_with_poller(
   w : World,
   conn : TransportConn,
+  fp : FdPoller,
   data : Bytes,
   write_timeout_ms : Int,
 ) -> (Result[Unit, RuntimeError], Int) {
   match conn {
     Plain(fd) => {
       let deadline = if write_timeout_ms > 0 { monotonic_ms() + write_timeout_ms.to_int64() } else { 0L }
-      let p_opt = if write_timeout_ms > 0 {
-        match net::poller_new(w) {
-          Ok(p) => {
-            // Registration failed: this poller would only wait out the whole timeout.
-            if !net::poller_add(w, p, fd, net::EV_WRITE) {
-              net::poller_close(w, p)
-              return (Err(RuntimeError::Network("http write poll error")), 0)
-            }
-            Some(p)
-          }
-          Err(e) => return (Err(RuntimeError::Network(e)), 0)
-        }
-      } else {
-        None
-      }
       let mut off = 0
       while off < data.length() {
-        match p_opt {
-          Some(p) => {
-            let rem = deadline - monotonic_ms()
-            if rem <= 0L {
-              net::poller_close(w, p)
-              return (Err(RuntimeError::Network("http write timeout")), off)
-            }
-            match net::poller_wait_result(w, p, rem.to_int()) {
-              net::WaitResult::Timeout => {
-                net::poller_close(w, p)
-                return (Err(RuntimeError::Network("http write timeout")), off)
-              }
-              net::WaitResult::Error => {
-                net::poller_close(w, p)
-                return (Err(RuntimeError::Network("http write poll error")), off)
-              }
-              net::WaitResult::Ready(_) => ()
-            }
+        if write_timeout_ms > 0 {
+          let rem = deadline - monotonic_ms()
+          if rem <= 0L {
+            return (Err(RuntimeError::Network("http write timeout")), off)
           }
-          None => ()
+          match fp.wait(w, fd, net::EV_WRITE, rem.to_int(), "http write poll error", "http write timeout") {
+            Ok(_) => ()
+            Err(e) => return (Err(e), off)
+          }
         }
         let slice = if off == 0 { data } else { data.slice(off, data.length()) }
         let s = bytes_to_raw_string(slice)
         let n = tcp_write(w, fd, s)
         if n <= 0 {
-          match p_opt {
-            Some(p) => net::poller_close(w, p)
-            None => ()
-          }
           return (Err(RuntimeError::Network("tcp_write failed")), off)
         }
         off = off + n
-      }
-      match p_opt {
-        Some(p) => net::poller_close(w, p)
-        None => ()
       }
       (Ok(()), off)
     }
@@ -1100,7 +921,7 @@ fn write_all_transport_counted(
           Ok(b) => b
           Err(fail) => return (Err(RuntimeError::Network("tls13 write: " + tls13::tls_error_message(fail.error))), off)
         }
-        let (res, _) = write_all_transport_counted(w, TransportConn::Plain(fd), enc, write_timeout_ms)
+        let (res, _) = write_all_transport_counted_with_poller(w, TransportConn::Plain(fd), fp, enc, write_timeout_ms)
         match res {
           Ok(_) => off = off + chunk.length()
           Err(e) => return (Err(e), off)
@@ -1111,40 +932,40 @@ fn write_all_transport_counted(
   }
 }
 
-fn write_all_transport(
+fn write_all_transport_counted(
   w : World,
   conn : TransportConn,
   data : Bytes,
   write_timeout_ms : Int,
-) -> Result[Unit, RuntimeError] {
-  let (res, _) = write_all_transport_counted(w, conn, data, write_timeout_ms)
+) -> (Result[Unit, RuntimeError], Int) {
+  let fp = FdPoller::new()
+  let res = write_all_transport_counted_with_poller(w, conn, fp, data, write_timeout_ms)
+  fp.close(w)
   res
 }
 
-fn read_chunk_transport(
+fn write_all_transport_with_poller(
   w : World,
   conn : TransportConn,
+  fp : FdPoller,
+  data : Bytes,
+  write_timeout_ms : Int,
+) -> Result[Unit, RuntimeError] {
+  let (res, _) = write_all_transport_counted_with_poller(w, conn, fp, data, write_timeout_ms)
+  res
+}
+
+fn read_chunk_transport_with_poller(
+  w : World,
+  conn : TransportConn,
+  fp : FdPoller,
   max_bytes : Int,
   read_timeout_ms : Int,
 ) -> Result[Option[Bytes], RuntimeError] {
   match conn {
     Plain(fd) => {
       if read_timeout_ms > 0 {
-        let p = match net::poller_new(w) {
-          Ok(v) => v
-          Err(e) => return Err(RuntimeError::Network(e))
-        }
-        if !net::poller_add(w, p, fd, net::EV_READ) {
-          net::poller_close(w, p)
-          return Err(RuntimeError::Network("http poll error"))
-        }
-        let wr = net::poller_wait_result(w, p, read_timeout_ms)
-        net::poller_close(w, p)
-        match wr {
-          net::WaitResult::Timeout => return Err(RuntimeError::Network("http read timeout"))
-          net::WaitResult::Error => return Err(RuntimeError::Network("http poll error"))
-          net::WaitResult::Ready(_) => ()
-        }
+        fp.wait(w, fd, net::EV_READ, read_timeout_ms, "http poll error", "http read timeout")?
       }
       let s = tcp_read(w, fd, max_bytes)
       if s.length() == 0 {
@@ -1163,18 +984,32 @@ fn read_chunk_transport(
       }
     }
     PinnedTls13(_, _) =>
-    read_chunk_pooled(
+    read_chunk_pooled_with_poller(
       w,
       PooledConn::{
         conn: conn,
+        connect_host: "",
         leftover: Bytes::new(0),
         peer_closed: false,
         last_used_ms: 0L,
       },
+      fp,
       max_bytes,
       read_timeout_ms,
     )
   }
+}
+
+fn read_chunk_transport(
+  w : World,
+  conn : TransportConn,
+  max_bytes : Int,
+  read_timeout_ms : Int,
+) -> Result[Option[Bytes], RuntimeError] {
+  let fp = FdPoller::new()
+  let res = read_chunk_transport_with_poller(w, conn, fp, max_bytes, read_timeout_ms)
+  fp.close(w)
+  res
 }
 
 fn process_pinned_tls13_outputs(
@@ -1221,9 +1056,10 @@ fn is_fd_idle_clean(w : World, fd : Int) -> Bool {
   }
 }
 
-fn read_chunk_pooled(
+fn read_chunk_pooled_with_poller(
   w : World,
   pc : PooledConn,
+  fp : FdPoller,
   max_bytes : Int,
   read_timeout_ms : Int,
 ) -> Result[Option[Bytes], RuntimeError] {
@@ -1233,7 +1069,7 @@ fn read_chunk_pooled(
   match pc.conn {
     PinnedTls13(fd, tc) => {
       while true {
-        match read_chunk_transport(w, TransportConn::Plain(fd), max_bytes, read_timeout_ms)? {
+        match read_chunk_transport_with_poller(w, TransportConn::Plain(fd), fp, max_bytes, read_timeout_ms)? {
           None => {
             pc.peer_closed = true
             match tc.transport_closed() {
@@ -1246,7 +1082,7 @@ fn read_chunk_pooled(
               Ok(o) => o
               Err(fail) => {
                 if fail.alert.length() > 0 {
-                  let _ = write_all_transport(w, TransportConn::Plain(fd), fail.alert, read_timeout_ms)
+                  let _ = write_all_transport_with_poller(w, TransportConn::Plain(fd), fp, fail.alert, read_timeout_ms)
                 }
                 return Err(RuntimeError::Network("tls13 read: " + tls13::tls_error_message(fail.error)))
               }
@@ -1254,7 +1090,7 @@ fn read_chunk_pooled(
             match process_pinned_tls13_outputs(
               outs,
               pc,
-              fn(rec : Bytes) { write_all_transport(w, TransportConn::Plain(fd), rec, read_timeout_ms) },
+              fn(rec : Bytes) { write_all_transport_with_poller(w, TransportConn::Plain(fd), fp, rec, read_timeout_ms) },
             )? {
               Some(acc) => return Ok(Some(acc))
               None =>
@@ -1268,7 +1104,7 @@ fn read_chunk_pooled(
       Ok(None)
     }
     _ =>
-    match read_chunk_transport(w, pc.conn, max_bytes, read_timeout_ms) {
+    match read_chunk_transport_with_poller(w, pc.conn, fp, max_bytes, read_timeout_ms) {
       Ok(None) => {
         pc.peer_closed = true
         Ok(None)
@@ -1276,6 +1112,18 @@ fn read_chunk_pooled(
       other => other
     }
   }
+}
+
+fn read_chunk_pooled(
+  w : World,
+  pc : PooledConn,
+  max_bytes : Int,
+  read_timeout_ms : Int,
+) -> Result[Option[Bytes], RuntimeError] {
+  let fp = FdPoller::new()
+  let res = read_chunk_pooled_with_poller(w, pc, fp, max_bytes, read_timeout_ms)
+  fp.close(w)
+  res
 }
 
 fn bytes_to_raw_string(b : Bytes) -> String {
@@ -1298,12 +1146,15 @@ fn find_header_end(buf : Bytes) -> Int {
   -1
 }
 
-fn read_http11_response_counted(
+fn read_http11_response_core(
   w : World,
   pc : PooledConn,
+  fp : FdPoller,
   method : String,
   policy : HttpHopPolicy,
-) -> (Result[(HttpHopResponse, Bool), RuntimeError], Int, Int64) {
+  only_2xx : Bool,
+  on_chunk : (Bytes) -> Result[Unit, RuntimeError],
+) -> (Result[(HttpHopStreamResponse, Bool), RuntimeError], Int, Int64) {
   let mut buf = pc.leftover
   pc.leftover = Bytes::new(0)
   // Loop past any interim 1xx responses (100 Continue, 102 Processing, 103 Early Hints, etc.)
@@ -1312,10 +1163,10 @@ fn read_http11_response_counted(
   while true {
     let mut head_end = find_header_end(buf)
     while head_end < 0 {
-      if buf.length() > 262144 {
-        return (Err(RuntimeError::Http("response header exceeded 256 KiB")), 0, 0L)
+      if buf.length() > http_max_response_header_bytes {
+        return (Err(RuntimeError::Http("response headers exceeded 64 KiB")), 0, 0L)
       }
-      match read_chunk_pooled(w, pc, 16384, policy.read_timeout_ms) {
+      match read_chunk_pooled_with_poller(w, pc, fp, 16384, policy.read_timeout_ms) {
         Err(e) => return (Err(e), 0, 0L)
         Ok(None) =>
         if buf.length() == 0 {
@@ -1329,6 +1180,9 @@ fn read_http11_response_counted(
         }
       }
     }
+    if head_end > http_max_response_header_bytes {
+      return (Err(RuntimeError::Http("response headers exceeded 64 KiB")), 0, 0L)
+    }
     let head_str = bytes_to_raw_string(buf.slice(0, head_end - 4))
     let parsed = match http::parse_response_head(head_str) {
       Ok(h) => h
@@ -1338,7 +1192,7 @@ fn read_http11_response_counted(
     if parsed.status >= 100 && parsed.status < 200 && parsed.status != 101 {
       interim_count = interim_count + 1
       if interim_count > 8 {
-        return (Err(RuntimeError::Http("too many interim 1xx responses")), 0, 0L)
+        return (Err(RuntimeError::Http("too many interim 1xx responses")), parsed.status, 0L)
       }
       buf = rem
       continue
@@ -1376,7 +1230,7 @@ fn read_http11_response_counted(
       return (
         Ok(
           (
-            HttpHopResponse::{ status: parsed.status, headers: headers, body: Bytes::new(0) },
+            HttpHopStreamResponse::{ status: parsed.status, headers: headers, body_bytes: 0L },
             !conn_close && !pc.peer_closed && parsed.status != 101,
           ),
         ),
@@ -1384,34 +1238,38 @@ fn read_http11_response_counted(
         0L,
       )
     }
+    let deliver = !only_2xx || (parsed.status >= 200 && parsed.status < 300)
     if is_chunked {
       let dec = http::chunked_decoder_new()
-      let out = StringBuilder::with_capacity(1024)
+      let mut total = 0L
       let mut done = false
       while !done {
         if rem.length() > 0 {
-          if rem.length().to_int64() > policy.max_response_bytes + 65536L {
-            return (
-              Err(RuntimeError::Http("chunked buffer exceeded max_response_bytes")),
-              parsed.status,
-              out.length().to_int64(),
-            )
+          if rem.length().to_int64() - 65536L > policy.max_response_bytes {
+            return (Err(RuntimeError::Http("chunked buffer exceeded max_response_bytes")), parsed.status, total)
           }
+          let out = StringBuilder::with_capacity(if rem.length() < 65536 { rem.length() } else { 65536 })
           let s = bytes_to_raw_string(rem)
           let (rc, consumed) = http::chunked_decoder_feed(dec, s, 0, out)
           if rc < 0 {
             return (
               Err(RuntimeError::Http("malformed chunked response body")),
               parsed.status,
-              out.length().to_int64(),
+              total + out.length().to_int64(),
             )
           }
-          if out.length().to_int64() > policy.max_response_bytes {
-            return (
-              Err(RuntimeError::Http("response body exceeded max_response_bytes")),
-              parsed.status,
-              out.length().to_int64(),
-            )
+          if out.length() > 0 {
+            let piece = out.to_string().to_bytes()
+            total = total + piece.length().to_int64()
+            if total > policy.max_response_bytes {
+              return (Err(RuntimeError::Http("response body exceeded max_response_bytes")), parsed.status, total)
+            }
+            if deliver {
+              match on_chunk(piece) {
+                Ok(_) => ()
+                Err(e) => return (Err(e), parsed.status, total)
+              }
+            }
           }
           rem = if consumed >= rem.length() { Bytes::new(0) } else { rem.slice(consumed, rem.length()) }
           if rc == 1 {
@@ -1420,20 +1278,18 @@ fn read_http11_response_counted(
           }
         }
         if !done {
-          match read_chunk_pooled(w, pc, 32768, policy.read_timeout_ms) {
-            Err(e) => return (Err(e), parsed.status, out.length().to_int64())
-            Ok(None) =>
-            return (Err(RuntimeError::Http("unexpected EOF in chunked body")), parsed.status, out.length().to_int64())
+          match read_chunk_pooled_with_poller(w, pc, fp, 32768, policy.read_timeout_ms) {
+            Err(e) => return (Err(e), parsed.status, total)
+            Ok(None) => return (Err(RuntimeError::Http("unexpected EOF in chunked body")), parsed.status, total)
             Ok(Some(chunk)) => rem = rem.concat(chunk)
           }
         }
       }
       pc.leftover = rem
-      let body = out.to_string().to_bytes()
       return (
-        Ok((HttpHopResponse::{ status: parsed.status, headers: headers, body: body }, !conn_close && !pc.peer_closed)),
+        Ok((HttpHopStreamResponse::{ status: parsed.status, headers: headers, body_bytes: total }, !conn_close && !pc.peer_closed)),
         parsed.status,
-        body.length().to_int64(),
+        total,
       )
     }
     match content_length {
@@ -1442,60 +1298,84 @@ fn read_http11_response_counted(
           let pre_read = if rem.length().to_int64() < cl { rem.length().to_int64() } else { cl }
           return (Err(RuntimeError::Http("Content-Length exceeded max_response_bytes")), parsed.status, pre_read)
         }
-        let want = cl.to_int()
-        let body_buf = StringBuilder::with_capacity(want)
-        if rem.length() >= want {
-          body_buf.write_bytes(rem.slice(0, want))
-          pc.leftover = rem.slice(want, rem.length())
-          let body = body_buf.to_string().to_bytes()
-          return (
-            Ok((HttpHopResponse::{ status: parsed.status, headers: headers, body: body }, !conn_close && !pc.peer_closed)),
-            parsed.status,
-            body.length().to_int64(),
-          )
-        } else {
-          body_buf.write_bytes(rem)
-          let mut have = rem.length()
-          while have < want {
-            let to_read = if want - have < 65536 { want - have } else { 65536 }
-            match read_chunk_pooled(w, pc, to_read, policy.read_timeout_ms) {
-              Err(e) => return (Err(e), parsed.status, have.to_int64())
-              Ok(None) => return (Err(RuntimeError::Http("truncated response body")), parsed.status, have.to_int64())
-              Ok(Some(chunk)) => {
-                if have + chunk.length() <= want {
-                  body_buf.write_bytes(chunk)
-                  have = have + chunk.length()
-                } else {
-                  let take = want - have
-                  body_buf.write_bytes(chunk.slice(0, take))
-                  pc.leftover = chunk.slice(take, chunk.length())
-                  have = want
+        let mut have = 0L
+        if rem.length() > 0 {
+          if rem.length().to_int64() >= cl {
+            let take = cl.to_int()
+            let piece = rem.slice(0, take)
+            pc.leftover = rem.slice(take, rem.length())
+            if deliver && piece.length() > 0 {
+              match on_chunk(piece) {
+                Ok(_) => ()
+                Err(e) => return (Err(e), parsed.status, cl)
+              }
+            }
+            return (
+              Ok((HttpHopStreamResponse::{ status: parsed.status, headers: headers, body_bytes: cl }, !conn_close && !pc.peer_closed)),
+              parsed.status,
+              cl,
+            )
+          } else {
+            have = rem.length().to_int64()
+            if deliver {
+              match on_chunk(rem) {
+                Ok(_) => ()
+                Err(e) => return (Err(e), parsed.status, have)
+              }
+            }
+          }
+        }
+        while have < cl {
+          let left = cl - have
+          let to_read = if left < 65536L { left.to_int() } else { 65536 }
+          match read_chunk_pooled_with_poller(w, pc, fp, to_read, policy.read_timeout_ms) {
+            Err(e) => return (Err(e), parsed.status, have)
+            Ok(None) => return (Err(RuntimeError::Http("truncated response body")), parsed.status, have)
+            Ok(Some(chunk)) =>
+            if have + chunk.length().to_int64() <= cl {
+              have = have + chunk.length().to_int64()
+              if deliver {
+                match on_chunk(chunk) {
+                  Ok(_) => ()
+                  Err(e) => return (Err(e), parsed.status, have)
+                }
+              }
+            } else {
+              let take = (cl - have).to_int()
+              let piece = chunk.slice(0, take)
+              pc.leftover = chunk.slice(take, chunk.length())
+              have = cl
+              if deliver {
+                match on_chunk(piece) {
+                  Ok(_) => ()
+                  Err(e) => return (Err(e), parsed.status, have)
                 }
               }
             }
           }
-          let body = body_buf.to_string().to_bytes()
-          return (
-            Ok((HttpHopResponse::{ status: parsed.status, headers: headers, body: body }, !conn_close && !pc.peer_closed)),
-            parsed.status,
-            body.length().to_int64(),
-          )
         }
+        return (
+          Ok((HttpHopStreamResponse::{ status: parsed.status, headers: headers, body_bytes: cl }, !conn_close && !pc.peer_closed)),
+          parsed.status,
+          cl,
+        )
       }
       None => {
-        // Read until EOF with incremental size cap; connection cannot be reused.
-        if rem.length().to_int64() > policy.max_response_bytes {
-          return (
-            Err(RuntimeError::Http("response body exceeded max_response_bytes")),
-            parsed.status,
-            rem.length().to_int64(),
-          )
+        let mut have = 0L
+        if rem.length() > 0 {
+          have = rem.length().to_int64()
+          if have > policy.max_response_bytes {
+            return (Err(RuntimeError::Http("response body exceeded max_response_bytes")), parsed.status, have)
+          }
+          if deliver {
+            match on_chunk(rem) {
+              Ok(_) => ()
+              Err(e) => return (Err(e), parsed.status, have)
+            }
+          }
         }
-        let body_buf = StringBuilder::with_capacity(rem.length())
-        body_buf.write_bytes(rem)
-        let mut have = rem.length().to_int64()
         while true {
-          match read_chunk_pooled(w, pc, 32768, policy.read_timeout_ms) {
+          match read_chunk_pooled_with_poller(w, pc, fp, 32768, policy.read_timeout_ms) {
             Err(e) => return (Err(e), parsed.status, have)
             Ok(None) => break
             Ok(Some(chunk)) => {
@@ -1503,16 +1383,72 @@ fn read_http11_response_counted(
               if have > policy.max_response_bytes {
                 return (Err(RuntimeError::Http("response body exceeded max_response_bytes")), parsed.status, have)
               }
-              body_buf.write_bytes(chunk)
+              if deliver {
+                match on_chunk(chunk) {
+                  Ok(_) => ()
+                  Err(e) => return (Err(e), parsed.status, have)
+                }
+              }
             }
           }
         }
-        let body = body_buf.to_string().to_bytes()
-        return (Ok((HttpHopResponse::{ status: parsed.status, headers: headers, body: body }, false)), parsed.status, have)
+        return (
+          Ok((HttpHopStreamResponse::{ status: parsed.status, headers: headers, body_bytes: have }, false)),
+          parsed.status,
+          have,
+        )
       }
     }
   }
   (Err(RuntimeError::Http("unreachable")), 0, 0L)
+}
+
+fn read_http11_response_counted_with_poller(
+  w : World,
+  pc : PooledConn,
+  fp : FdPoller,
+  method : String,
+  policy : HttpHopPolicy,
+) -> (Result[(HttpHopResponse, Bool), RuntimeError], Int, Int64) {
+  let body_buf = StringBuilder::with_capacity(1024)
+  let (res, status, recv) = read_http11_response_core(
+    w,
+    pc,
+    fp,
+    method,
+    policy,
+    false,
+    fn(chunk : Bytes) -> Result[Unit, RuntimeError] {
+      body_buf.write_bytes(chunk)
+      Ok(())
+    },
+  )
+  match res {
+    Ok((meta, keep_alive)) =>
+    (
+      Ok(
+        (
+          HttpHopResponse::{ status: meta.status, headers: meta.headers, body: body_buf.to_string().to_bytes() },
+          keep_alive,
+        ),
+      ),
+      status,
+      recv,
+    )
+    Err(e) => (Err(e), status, recv)
+  }
+}
+
+fn read_http11_response_counted(
+  w : World,
+  pc : PooledConn,
+  method : String,
+  policy : HttpHopPolicy,
+) -> (Result[(HttpHopResponse, Bool), RuntimeError], Int, Int64) {
+  let fp = FdPoller::new()
+  let res = read_http11_response_counted_with_poller(w, pc, fp, method, policy)
+  fp.close(w)
+  res
 }
 
 fn HttpHop::open_connection(
@@ -1544,13 +1480,15 @@ fn HttpHop::open_connection(
           return Err(RuntimeError::Network("tls13 start: " + tls13::tls_error_message(fail.error)))
         }
       }
+      let fp = FdPoller::new()
       let mut si = 0
       while si < start_outs.length() {
         match start_outs[si] {
           tls13::Output::Send(rec) =>
-          match write_all_transport(w, TransportConn::Plain(fd), rec, self.policy.write_timeout_ms) {
+          match write_all_transport_with_poller(w, TransportConn::Plain(fd), fp, rec, self.policy.write_timeout_ms) {
             Ok(_) => ()
             Err(e) => {
+              fp.close(w)
               let _ = tc.close()
               let _ = tc.transport_closed()
               tcp_close(w, fd)
@@ -1562,15 +1500,17 @@ fn HttpHop::open_connection(
         si = si + 1
       }
       while !tc.is_connected() {
-        let raw = match read_chunk_transport(w, TransportConn::Plain(fd), 16384, self.policy.read_timeout_ms) {
+        let raw = match read_chunk_transport_with_poller(w, TransportConn::Plain(fd), fp, 16384, self.policy.read_timeout_ms) {
           Ok(Some(b)) => b
           Ok(None) => {
+            fp.close(w)
             let _ = tc.close()
             let _ = tc.transport_closed()
             tcp_close(w, fd)
             return Err(RuntimeError::Closed)
           }
           Err(e) => {
+            fp.close(w)
             let _ = tc.close()
             let _ = tc.transport_closed()
             tcp_close(w, fd)
@@ -1581,8 +1521,9 @@ fn HttpHop::open_connection(
           Ok(o) => o
           Err(fail) => {
             if fail.alert.length() > 0 {
-              let _ = write_all_transport(w, TransportConn::Plain(fd), fail.alert, self.policy.write_timeout_ms)
+              let _ = write_all_transport_with_poller(w, TransportConn::Plain(fd), fp, fail.alert, self.policy.write_timeout_ms)
             }
+            fp.close(w)
             let _ = tc.close()
             let _ = tc.transport_closed()
             tcp_close(w, fd)
@@ -1593,9 +1534,10 @@ fn HttpHop::open_connection(
         while oi < outs.length() {
           match outs[oi] {
             tls13::Output::Send(rec) =>
-            match write_all_transport(w, TransportConn::Plain(fd), rec, self.policy.write_timeout_ms) {
+            match write_all_transport_with_poller(w, TransportConn::Plain(fd), fp, rec, self.policy.write_timeout_ms) {
               Ok(_) => ()
               Err(e) => {
+                fp.close(w)
                 let _ = tc.close()
                 let _ = tc.transport_closed()
                 tcp_close(w, fd)
@@ -1603,6 +1545,7 @@ fn HttpHop::open_connection(
               }
             }
             tls13::Output::PeerClosed => {
+              fp.close(w)
               let _ = tc.close()
               let _ = tc.transport_closed()
               tcp_close(w, fd)
@@ -1613,10 +1556,12 @@ fn HttpHop::open_connection(
           oi = oi + 1
         }
       }
+      fp.close(w)
       self.connections_opened = self.connections_opened + 1
       return Ok(
         PooledConn::{
           conn: TransportConn::PinnedTls13(fd, tc),
+          connect_host: target.connect_host,
           leftover: Bytes::new(0),
           peer_closed: false,
           last_used_ms: monotonic_ms(),
@@ -1636,6 +1581,7 @@ fn HttpHop::open_connection(
         Ok(
           PooledConn::{
             conn: TransportConn::Secure(tc),
+            connect_host: target.connect_host,
             leftover: Bytes::new(0),
             peer_closed: false,
             last_used_ms: monotonic_ms(),
@@ -1651,6 +1597,7 @@ fn HttpHop::open_connection(
         Ok(
           PooledConn::{
             conn: TransportConn::Plain(fd),
+            connect_host: target.connect_host,
             leftover: Bytes::new(0),
             peer_closed: false,
             last_used_ms: monotonic_ms(),
@@ -1683,7 +1630,10 @@ fn HttpHop::take_pooled_conn(
     Some(existing) => {
       self.pool.remove(target.pool_key)
       let idle_ms = monotonic_ms() - existing.last_used_ms
-      let stale = if existing.peer_closed || existing.leftover.length() > 0 || idle_ms > http_pool_idle_ttl_ms {
+      let stale = if existing.peer_closed ||
+      existing.leftover.length() > 0 ||
+      existing.connect_host != target.connect_host ||
+      idle_ms > http_pool_idle_ttl_ms {
         true
       } else {
         match existing.conn {
@@ -1753,17 +1703,20 @@ fn HttpHop::send_once(
   let head = build_http11_head_bytes(method, target, headers, body.length().to_int64())?
   let req_close = request_wants_close(headers)
   let (pc, reused) = self.take_pooled_conn(w, target)?
+  let fp = FdPoller::new()
   let (write_res, written_wire, body_sent) = write_head_and_body_counted(
     w,
     pc.conn,
+    fp,
     head,
     body,
     self.policy.write_timeout_ms,
   )
   let (res, parsed_status, body_recv) = match write_res {
-    Ok(_) => read_http11_response_counted(w, pc, method, self.policy)
+    Ok(_) => read_http11_response_counted_with_poller(w, pc, fp, method, self.policy)
     Err(e) => (Err(e), 0, 0L)
   }
+  fp.close(w)
   match res {
     Ok((resp, keep_alive)) => {
       self.requests_sent = self.requests_sent + 1
@@ -1780,17 +1733,20 @@ fn HttpHop::send_once(
         }
         let next_is_retry = if stale_zero_io { is_retry } else { true }
         let fresh = self.open_connection(w, target)?
+        let fp2 = FdPoller::new()
         let (write_res2, _written_wire2, body_sent2) = write_head_and_body_counted(
           w,
           fresh.conn,
+          fp2,
           head,
           body,
           self.policy.write_timeout_ms,
         )
         let (res2, parsed_status2, body_recv2) = match write_res2 {
-          Ok(_) => read_http11_response_counted(w, fresh, method, self.policy)
+          Ok(_) => read_http11_response_counted_with_poller(w, fresh, fp2, method, self.policy)
           Err(e) => (Err(e), 0, 0L)
         }
+        fp2.close(w)
         match res2 {
           Ok((resp, keep_alive)) => {
             self.requests_sent = self.requests_sent + 1
@@ -1819,236 +1775,10 @@ fn read_http11_response_stream_counted(
   policy : HttpHopPolicy,
   on_chunk : (Bytes) -> Result[Unit, RuntimeError],
 ) -> (Result[(HttpHopStreamResponse, Bool), RuntimeError], Int, Int64) {
-  let mut buf = pc.leftover
-  pc.leftover = Bytes::new(0)
-  let mut interim_count = 0
-  while true {
-    let mut header_end = -1
-    while true {
-      header_end = find_header_end(buf)
-      if header_end >= 0 {
-        break
-      }
-      if buf.length() > 65536 {
-        return (Err(RuntimeError::Http("response headers exceeded 64 KiB")), 0, 0L)
-      }
-      match read_chunk_pooled(w, pc, 16384, policy.read_timeout_ms) {
-        Err(e) => return (Err(e), 0, 0L)
-        Ok(None) => return (Err(RuntimeError::Http("unexpected EOF while reading response headers")), 0, 0L)
-        Ok(Some(chunk)) => buf = buf.concat(chunk)
-      }
-    }
-    let header_bytes = buf.slice(0, header_end - 4)
-    let mut rem = buf.slice(header_end, buf.length())
-    let parsed = match http::parse_response_head(bytes_to_raw_string(header_bytes)) {
-      Ok(p) => p
-      Err(_) => return (Err(RuntimeError::Http("malformed HTTP/1.1 response head")), 0, 0L)
-    }
-    if parsed.status >= 100 && parsed.status < 200 && parsed.status != 101 {
-      interim_count = interim_count + 1
-      if interim_count > 8 {
-        return (Err(RuntimeError::Http("too many 1xx interim responses")), parsed.status, 0L)
-      }
-      buf = rem
-      continue
-    }
-    let headers : Array[(String, String)] = []
-    let mut is_chunked = false
-    let mut content_length : Option[Int64] = None
-    let mut conn_close = false
-    let mut i = 0
-    while i < parsed.names.length() {
-      let k = parsed.names[i]
-      let v = parsed.values[i]
-      headers.push((k, v))
-      if ascii_eq_icase(k, "transfer-encoding") {
-        if ascii_lower(v).contains("chunked") {
-          is_chunked = true
-        }
-      } else if ascii_eq_icase(k, "content-length") {
-        match parse_nonneg_i64(v) {
-          Some(n) => content_length = Some(n)
-          None => return (Err(RuntimeError::Http("invalid Content-Length")), parsed.status, 0L)
-        }
-      } else if ascii_eq_icase(k, "connection") {
-        if ascii_lower(v).contains("close") {
-          conn_close = true
-        }
-      }
-      i = i + 1
-    }
-    if parsed.version == "HTTP/1.0" {
-      conn_close = true
-    }
-    if method == "HEAD" || parsed.status == 101 || parsed.status == 204 || parsed.status == 304 {
-      pc.leftover = rem
-      return (
-        Ok(
-          (
-            HttpHopStreamResponse::{ status: parsed.status, headers: headers, body_bytes: 0L },
-            !conn_close && !pc.peer_closed && parsed.status != 101,
-          ),
-        ),
-        parsed.status,
-        0L,
-      )
-    }
-    let deliver = parsed.status >= 200 && parsed.status < 300
-    if is_chunked {
-      let dec = http::chunked_decoder_new()
-      let mut total = 0L
-      let mut done = false
-      while !done {
-        if rem.length() > 0 {
-          let out = StringBuilder::with_capacity(if rem.length() < 65536 { rem.length() } else { 65536 })
-          let s = bytes_to_raw_string(rem)
-          let (rc, consumed) = http::chunked_decoder_feed(dec, s, 0, out)
-          if rc < 0 {
-            return (Err(RuntimeError::Http("malformed chunked response body")), parsed.status, total)
-          }
-          if out.length() > 0 {
-            let piece = out.to_string().to_bytes()
-            total = total + piece.length().to_int64()
-            if total > policy.max_response_bytes {
-              return (Err(RuntimeError::Http("response body exceeded max_response_bytes")), parsed.status, total)
-            }
-            if deliver {
-              match on_chunk(piece) {
-                Ok(_) => ()
-                Err(e) => return (Err(e), parsed.status, total)
-              }
-            }
-          }
-          rem = if consumed >= rem.length() { Bytes::new(0) } else { rem.slice(consumed, rem.length()) }
-          if rc == 1 {
-            done = true
-            break
-          }
-        }
-        if !done {
-          match read_chunk_pooled(w, pc, 32768, policy.read_timeout_ms) {
-            Err(e) => return (Err(e), parsed.status, total)
-            Ok(None) => return (Err(RuntimeError::Http("unexpected EOF in chunked body")), parsed.status, total)
-            Ok(Some(chunk)) => rem = rem.concat(chunk)
-          }
-        }
-      }
-      pc.leftover = rem
-      return (
-        Ok((HttpHopStreamResponse::{ status: parsed.status, headers: headers, body_bytes: total }, !conn_close && !pc.peer_closed)),
-        parsed.status,
-        total,
-      )
-    }
-    match content_length {
-      Some(cl) => {
-        if cl > policy.max_response_bytes {
-          let pre_read = if rem.length().to_int64() < cl { rem.length().to_int64() } else { cl }
-          return (Err(RuntimeError::Http("Content-Length exceeded max_response_bytes")), parsed.status, pre_read)
-        }
-        let mut have = 0L
-        if rem.length() > 0 {
-          if rem.length().to_int64() >= cl {
-            let take = cl.to_int()
-            let piece = rem.slice(0, take)
-            pc.leftover = rem.slice(take, rem.length())
-            if deliver && piece.length() > 0 {
-              match on_chunk(piece) {
-                Ok(_) => ()
-                Err(e) => return (Err(e), parsed.status, cl)
-              }
-            }
-            return (
-              Ok((HttpHopStreamResponse::{ status: parsed.status, headers: headers, body_bytes: cl }, !conn_close && !pc.peer_closed)),
-              parsed.status,
-              cl,
-            )
-          } else {
-            have = rem.length().to_int64()
-            if deliver {
-              match on_chunk(rem) {
-                Ok(_) => ()
-                Err(e) => return (Err(e), parsed.status, have)
-              }
-            }
-          }
-        }
-        while have < cl {
-          let left = cl - have
-          let to_read = if left < 65536L { left.to_int() } else { 65536 }
-          match read_chunk_pooled(w, pc, to_read, policy.read_timeout_ms) {
-            Err(e) => return (Err(e), parsed.status, have)
-            Ok(None) => return (Err(RuntimeError::Http("truncated response body")), parsed.status, have)
-            Ok(Some(chunk)) =>
-            if have + chunk.length().to_int64() <= cl {
-              have = have + chunk.length().to_int64()
-              if deliver {
-                match on_chunk(chunk) {
-                  Ok(_) => ()
-                  Err(e) => return (Err(e), parsed.status, have)
-                }
-              }
-            } else {
-              let take = (cl - have).to_int()
-              let piece = chunk.slice(0, take)
-              pc.leftover = chunk.slice(take, chunk.length())
-              have = cl
-              if deliver {
-                match on_chunk(piece) {
-                  Ok(_) => ()
-                  Err(e) => return (Err(e), parsed.status, have)
-                }
-              }
-            }
-          }
-        }
-        return (
-          Ok((HttpHopStreamResponse::{ status: parsed.status, headers: headers, body_bytes: cl }, !conn_close && !pc.peer_closed)),
-          parsed.status,
-          cl,
-        )
-      }
-      None => {
-        let mut have = 0L
-        if rem.length() > 0 {
-          have = rem.length().to_int64()
-          if have > policy.max_response_bytes {
-            return (Err(RuntimeError::Http("response body exceeded max_response_bytes")), parsed.status, have)
-          }
-          if deliver {
-            match on_chunk(rem) {
-              Ok(_) => ()
-              Err(e) => return (Err(e), parsed.status, have)
-            }
-          }
-        }
-        while true {
-          match read_chunk_pooled(w, pc, 32768, policy.read_timeout_ms) {
-            Err(e) => return (Err(e), parsed.status, have)
-            Ok(None) => break
-            Ok(Some(chunk)) => {
-              have = have + chunk.length().to_int64()
-              if have > policy.max_response_bytes {
-                return (Err(RuntimeError::Http("response body exceeded max_response_bytes")), parsed.status, have)
-              }
-              if deliver {
-                match on_chunk(chunk) {
-                  Ok(_) => ()
-                  Err(e) => return (Err(e), parsed.status, have)
-                }
-              }
-            }
-          }
-        }
-        return (
-          Ok((HttpHopStreamResponse::{ status: parsed.status, headers: headers, body_bytes: have }, false)),
-          parsed.status,
-          have,
-        )
-      }
-    }
-  }
-  (Err(RuntimeError::Http("unreachable")), 0, 0L)
+  let fp = FdPoller::new()
+  let res = read_http11_response_core(w, pc, fp, method, policy, true, on_chunk)
+  fp.close(w)
+  res
 }
 
 ///| Execute a streaming HTTP request/response without buffering full bodies in memory.
@@ -2078,18 +1808,21 @@ pub fn HttpHop::send_stream_with_attempts(
     Ok(pair) => pair
     Err(e) => return (Err(e), attempts)
   }
+  let fp = FdPoller::new()
   let (write_res, written_wire, body_sent) = write_head_and_stream_counted(
     w,
     pc.conn,
+    fp,
     head,
     body_len,
     read_body,
     self.policy.write_timeout_ms,
   )
   let (res, parsed_status, body_recv) = match write_res {
-    Ok(_) => read_http11_response_stream_counted(w, pc, method, self.policy, on_chunk)
+    Ok(_) => read_http11_response_core(w, pc, fp, method, self.policy, true, on_chunk)
     Err(e) => (Err(e), 0, 0L)
   }
+  fp.close(w)
   match res {
     Ok((resp, keep_alive)) => {
       self.requests_sent = self.requests_sent + 1
@@ -2104,17 +1837,20 @@ pub fn HttpHop::send_stream_with_attempts(
           Ok(c) => c
           Err(e) => return (Err(e), attempts)
         }
+        let fp2 = FdPoller::new()
         let (write_res2, _w2, body_sent2) = write_head_and_body_counted(
           w,
           fresh.conn,
+          fp2,
           head,
           Bytes::new(0),
           self.policy.write_timeout_ms,
         )
         let (res2, parsed_status2, body_recv2) = match write_res2 {
-          Ok(_) => read_http11_response_stream_counted(w, fresh, method, self.policy, on_chunk)
+          Ok(_) => read_http11_response_core(w, fresh, fp2, method, self.policy, true, on_chunk)
           Err(e) => (Err(e), 0, 0L)
         }
+        fp2.close(w)
         match res2 {
           Ok((resp, keep_alive)) => {
             self.requests_sent = self.requests_sent + 1
@@ -2231,12 +1967,12 @@ pub fn HttpHop::send_with_attempts(
   let mut cur_headers = req.headers
   let mut cur_body = req.body
   let allow_redir = req.allow_redirects && self.policy.allow_redirects
+  let mut target = match parse_and_check_target(cur_url, self.policy, self.resolver) {
+    Ok(t) => t
+    Err(e) => return (Err(e), attempts)
+  }
   let mut redirects = 0
   while true {
-    let target = match parse_and_check_target(cur_url, self.policy, self.resolver) {
-      Ok(t) => t
-      Err(e) => return (Err(e), attempts)
-    }
     let mut attempt = 0
     let mut resp : Option[HttpHopResponse] = None
     while true {
@@ -2305,6 +2041,7 @@ pub fn HttpHop::send_with_attempts(
         cur_headers = strip_body_headers(cur_headers)
       }
       cur_url = next_url
+      target = next_target
       redirects = redirects + 1
       continue
     }

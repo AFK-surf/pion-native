@@ -11364,6 +11364,103 @@ static void test_transcode_undated(void) {
     printf("ok transcode undated\n");
 }
 
+// An AVI has a chunk for each tick of its clock. So on a clock finer than the pictures there are empty ones between them, and the
+// sound of their time lies among those. A picture comes every 40 ms.
+static void make_sparse(const char *path, const char *names, int64_t len, int clock) {
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {
+        1, W, H, clock, 1, 4000000, 1, 0, 0, 1, [PION_FFMPEG_WCFG_CELLS] = RATE, 2, 0};
+    int64_t w = writer(path, names, len, cfg);
+    CHECK(w > 0);
+    uint8_t rgba[W * H * 4];
+    int16_t pcm[1024 * 2];
+    for (int i = 0, j = 0; i < FRAMES; i++) {
+        paint(rgba, i);
+        EQ(pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), i * 40000), 1);
+        while (j < (i + 1) * PER) {
+            sound(pcm, j, 1024);
+            EQ(pion_ffmpeg_writer_audio(w, 0, (uint8_t *)pcm, sizeof(pcm)), 0);
+            j += 1024;
+        }
+    }
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+}
+
+enum { READ_ON = 1000 };
+typedef struct { int64_t info[11]; uint32_t crc; } read_on_t;
+
+// What PacketReader or (`decode`) FrameReader gives of `film` from `from` to `to`.
+static int read_on_all(const char *film, int decode, int64_t from, int64_t to, read_on_t *all) {
+    int64_t h = pion_ffmpeg_inspect_open(film, (int64_t)strlen(film), NULL, 0, decode, -1, from, to, 1);
+    int n = 0;
+    CHECK(h > 0);
+    for (int32_t rc = 1; rc != 0; n += rc) {
+        char names[5 * PION_FFMPEG_NAME_CAP];
+        uint8_t *data = NULL;
+        CHECK(n < READ_ON);
+        rc = decode ? pion_ffmpeg_inspect_next_frame(h, all[n].info, names) : pion_ffmpeg_inspect_next_packet_data(h, all[n].info, &data, NULL, NULL);
+        CHECK(rc == 0 || rc == 1);
+        all[n].crc = data != NULL ? av_crc(av_crc_get_table(AV_CRC_32_IEEE), 0, data, (size_t)all[n].info[5]) : 0;
+        pion_ffmpeg_free(data);
+    }
+    EQ(pion_ffmpeg_inspect_close(h), 0);
+    return n;
+}
+
+// In a copy the pictures are as far from each other and from the sound as in the film (Matroska counts milliseconds), from the last
+// keyframe by `from` on, and the last one is the one shown at `to`.
+static void avi_copied(const char *film, const char *copied, int64_t from, int64_t to) {
+    static read_on_t all[READ_ON], some[READ_ON];
+    int n = read_on_all(film, 0, PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, all);
+    int m = read_on_all(copied, 0, PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, some), pictures = 0;
+    int64_t by = 0, first = from - from % 480000, last = 0;
+    for (int k = 0; k < m; k++) {
+        int i = 0;
+        while (i < n && all[i].crc != some[k].crc) {
+            i++;
+        }
+        CHECK(i < n);
+        by = k == 0 ? some[k].info[3] - all[i].info[3] : by;
+        CHECK(llabs(some[k].info[3] - all[i].info[3] - by) <= 1000);
+        if (some[k].info[1] == PION_FFMPEG_KIND_VIDEO) {
+            CHECK(pictures++ > 0 || all[i].info[3] == first);
+            last = all[i].info[3];
+        }
+    }
+    EQ(last, (to - 1) / 40000 * 40000);
+    EQ(pictures, (last - first) / 40000 + 1);
+}
+
+// The same for the transcoder, which makes pictures anew or copies them.
+static void test_transcode_read_on(void) {
+    static tc_seen_t film, cut;
+    char path[512], out[512];
+    at(out, "cut.mkv");
+    make_sparse(at(path, "sparse.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0pcm_s16le\0"), 600);
+    tc_see(path, &film);
+    EQ(film.n, FRAMES);
+    for (int i = 0; i < 15; i++) {
+        if (!takes(PLAIN, i, 4)) {
+            continue;
+        }
+        int from = 10 + i * 110;
+        EQ(tc_one(path, from, from + 330, (tc_out_t){.path = out, .video = "ffv1", .audio = "pcm_s16le", .variable = 1}), 0);
+        tc_see(out, &cut);
+        int first = (from + 39) / 40, n = (from + 330 + 39) / 40 - first;
+        CHECK(cut.n == n || cut.n == n + 1); // it lasts from its first picture on
+        for (int k = 0; k < cut.n; k++) {
+            CHECK(cut.crc[k] == film.crc[first + k]);
+            CHECK(llabs(cut.us[k] - cut.us[0] - 40000 * k) <= 1000);
+        }
+        free(cut.pcm);
+        EQ(tc_one(path, from, from + 330, (tc_out_t){.path = out, .video = "copy", .audio = "copy"}), 0);
+        avi_copied(path, out, from * 1000, (from + 330) * 1000);
+    }
+    free(film.pcm);
+    CHECK(unlink(path) == 0 && unlink(out) == 0);
+    printf("ok transcode read on\n");
+}
+
 #if !WITH_TSAN
 #define NEXT_FRAMES 100 // long enough for a stretch of a film in fragments that nobody has read
 #define NEXT_KEYS   280 // also for a film of three edits
@@ -12127,23 +12224,7 @@ static void test_avi_jumps(void) {
 
     // AVI fills each gap between pictures with empty chunks. Interleave sound
     // so that a jump can start in that gap even when only video is requested.
-    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {
-        1, W, H, 600, 1, 4000000, 1, 0, 0, 1, [PION_FFMPEG_WCFG_CELLS] = RATE, 2, 0};
-    int64_t w = writer(at(path, "empty.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0pcm_s16le\0"), cfg);
-    CHECK(w > 0);
-    uint8_t rgba[W * H * 4];
-    int16_t pcm[1024 * 2];
-    for (int i = 0, j = 0; i < FRAMES; i++) {
-        paint(rgba, i);
-        EQ(pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), i * 40000), 1);
-        while (j < (i + 1) * PER) {
-            sound(pcm, j, 1024);
-            EQ(pion_ffmpeg_writer_audio(w, 0, (uint8_t *)pcm, sizeof(pcm)), 0);
-            j += 1024;
-        }
-    }
-    EQ(pion_ffmpeg_writer_finish(w), 0);
-    EQ(pion_ffmpeg_writer_close(w), 0);
+    make_sparse(at(path, "empty.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0pcm_s16le\0"), 600);
     avi_jumps(path);
 }
 
@@ -12207,6 +12288,84 @@ static void test_avi_undated(void) {
         CHECK(unlink(path) == 0);
     }
     CHECK(unlink(beside) == 0);
+}
+
+// The pictures of `a` beside all that `b` has, in one AVI.
+static void make_pair(const char *path, const char *a, const char *b) {
+    AVFormatContext *in[2] = {NULL, NULL}, *out = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(pkt != NULL && avformat_alloc_output_context2(&out, NULL, "avi", path) >= 0);
+    for (int k = 0; k < 2; k++) {
+        CHECK(avformat_open_input(&in[k], k == 0 ? a : b, NULL, NULL) >= 0 && avformat_find_stream_info(in[k], NULL) >= 0);
+        for (int i = 0; i <= k; i++) {
+            AVStream *st = avformat_new_stream(out, NULL);
+            CHECK(st != NULL && avcodec_parameters_copy(st->codecpar, in[k]->streams[i]->codecpar) >= 0);
+            st->time_base = in[k]->streams[i]->time_base;
+        }
+    }
+    CHECK(avio_open(&out->pb, path, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
+    for (int k = 0; k < 2; k++) {
+        while (av_read_frame(in[k], pkt) >= 0) {
+            if (pkt->stream_index > k) {
+                av_packet_unref(pkt);
+                continue;
+            }
+            AVRational tick = in[k]->streams[pkt->stream_index]->time_base;
+            pkt->stream_index += k;
+            av_packet_rescale_ts(pkt, tick, out->streams[pkt->stream_index]->time_base);
+            CHECK(av_interleaved_write_frame(out, pkt) >= 0);
+        }
+        avformat_close_input(&in[k]);
+    }
+    CHECK(av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    av_packet_free(&pkt);
+}
+
+// FFmpeg counts the empty chunks between the sound where a jump ends and the picture that it leads to once more. All that is read
+// from there on has the time that it has in a straight read, each stream of pictures its own, and nothing is missing.
+static void avi_read_on(const char *film) {
+    static read_on_t all[READ_ON], some[READ_ON];
+    for (int decode = 0; decode < 2; decode++) {
+        int n = read_on_all(film, decode, PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, all);
+        for (int64_t from = 10000; from < 1700000; from += 70000) {
+            int m = read_on_all(film, decode, from, from + 200000, some);
+            for (int i = 0; i < n; i++) {
+                int found = all[i].info[3] < from || all[i].info[3] >= from + 200000 ||
+                            (!decode && all[i].info[1] == PION_FFMPEG_KIND_AUDIO); // PacketReader passes over what lies before the keyframe
+                for (int k = 0; k < m; k++) {
+                    found |= some[k].info[0] == all[i].info[0] && some[k].info[3] == all[i].info[3];
+                }
+                CHECK(found);
+            }
+            for (int k = 0; k < m; k++) {
+                int found = 0;
+                for (int i = 0; i < n; i++) {
+                    found |= some[k].info[0] == all[i].info[0] && some[k].info[3] == all[i].info[3] && some[k].crc == all[i].crc;
+                }
+                CHECK(found);
+            }
+        }
+    }
+}
+
+static void test_avi_read_on(void) {
+    char path[512], other[512], pair[512], out[512];
+    make_sparse(at(path, "sparse.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0pcm_s16le\0"), 600);
+    avi_read_on(path);
+    at(out, "copied.mkv");
+    for (int64_t from = 10000; from < 1600000; from += 110000) {
+        int64_t actual = 0, h = remuxer(out, 0);
+        EQ(add(h, path, from, from + 330000, &actual), 0);
+        EQ(run(h), 0);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        avi_copied(path, out, from, from + 330000);
+    }
+    make_sparse(at(other, "other.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0pcm_s16le\0"), 500);
+    make_pair(at(pair, "pair.avi"), path, other);
+    avi_read_on(pair);
+    CHECK(unlink(path) == 0 && unlink(other) == 0 && unlink(pair) == 0 && unlink(out) == 0);
 }
 
 // A seek in an MP4 takes no more pictures than from the last keyframe on, wherever it goes: just before a keyframe that pictures
@@ -13673,6 +13832,7 @@ static const test_t TESTS[] = {
     {test_next_first, "next keyframe first", ONE_THREAD},
     {test_rewind_edits, "rewind edits", ONE_THREAD},
     {test_avi_jumps, "AVI jumps", ONE_THREAD},
+    {test_avi_read_on, "AVI read on", ONE_THREAD},
     {test_avi_undated, "AVI undated", ONE_THREAD},
     {test_seek_nearest, "seek nearest", ONE_THREAD},
 #endif
@@ -13953,6 +14113,7 @@ static const test_t TESTS[] = {
     {test_no_codec, "no codec", 0},
     {test_transcode_as_is, "transcode as it is", 0},
     {test_transcode_cut, "transcode cut", 0},
+    {test_transcode_read_on, "transcode read on", 0},
     {test_transcode_undated, "transcode undated", 0},
     {test_transcode_changed, "transcode changed", HEAVY},
     {test_transcode_center, "transcode center", 0},

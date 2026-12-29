@@ -186,6 +186,8 @@ class ScopeHash(unittest.TestCase):
             "scripts/test_prune_tmp_branches.py",
             "scripts/prune_actions_cache.py",
             "scripts/test_prune_actions_cache.py",
+            "scripts/test_main_reuse.py",
+            "scripts/test_c_passes.py",
         ):
             self.assertTrue(m.in_scope("ci-linux", path), path)
             self.assertFalse(m.in_scope("ci-macos", path), path)
@@ -193,6 +195,7 @@ class ScopeHash(unittest.TestCase):
         self.assertFalse(m.in_scope("ci-macos", "packages/ffmpeg/changes/a.md"))
         self.assertTrue(m.in_scope("ci-macos", "scripts/c-suite.sh"))
         self.assertTrue(m.in_scope("ci-macos", "scripts/ci-tests.sh"))
+        self.assertTrue(m.in_scope("ci-macos", "scripts/c-passes.sh"))
         self.assertTrue(m.in_scope("ci-macos", "scripts/main_reuse.py"))
 
         # ci-windows excludes whisper/native, c-suite.sh, ci-tests.sh, and all markdown.

@@ -120,7 +120,7 @@ With `PION_AIO_TASKS` unset, keep `Auto` on a thread per task until all five che
 1. Each task keeps its own Pion `#thread_local` values. Check the compiled code for addresses of thread-local storage that survive a wait and get used after a task moves to another thread (#596).
 2. When one task computes for a long time or blocks its thread, another thread can take over the other tasks and their waits (#608).
 3. After `fork`, the child can use the library and close inherited handles without shutting down the parent's connections or listeners (#630).
-4. Saturate a server with four cores of its own and 16,384 connections. Time every request, including the first, until the client application has read the whole reply. Subtract any delay the request asked for. Require zero requests over 300 ms and a p99 at most 20% above the same run with batching off.
+4. Saturate a server with four cores of its own and 16,384 connections, by turns with the latest release as it comes (`Auto`, a thread per task) on the same machine, on every OS whose default changes. Two runs of the release itself must differ by less than 20%, and a connection on which TCP sent something again (`TCP_INFO`) is left out. Time every request, including the first, until the client application has read the whole reply. Subtract any delay the request asked for. Require zero requests over 300 ms and a p99 at most 20% above that release.
 5. CI passes on Linux, macOS and Windows. Run the full 34-cell comparison against zio on the latest `main` with `bench/zio/compare.py` and check that performance has not regressed overall.
 
 On Windows the first two hold, and it has no `fork`. The last two were not run there yet, so that `HELD` is defined there does not decide it (`test_tasks_said`).

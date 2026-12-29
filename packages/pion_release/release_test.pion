@@ -531,8 +531,40 @@ test "signed and outer delta metadata must agree" {
 test "delta baseline rejects oversized downloads and invalid source builds" {
   assert(check_delta_baseline(1L, 134217728L, 2L).is_ok(), "the exact 128 MiB limit is accepted")
   assert(check_delta_baseline(1L, 134217729L, 2L).is_err(), "oversized baselines are refused")
-  assert(check_delta_baseline(2147483648L, 1L, 2147483649L).is_err(), "source build must fit the desktop protocol")
+  assert(check_delta_baseline(10000000069L, 1L, 10000000070L).is_ok(), "53-bit JSON-safe source build must be accepted")
+  assert(check_delta_baseline(MAX_BUILD - 1L, 1L, MAX_BUILD).is_ok(), "MAX_BUILD - 1 source build must be accepted")
+  assert(check_delta_baseline(MAX_BUILD + 1L, 1L, MAX_BUILD + 2L).is_err(), "source build past MAX_BUILD must be rejected")
   assert(check_delta_baseline(2L, 1L, 2L).is_err(), "source build must precede the target")
+}
+
+test "verify_manifest accepts 53-bit JSON-safe delta source build and rejects past MAX_BUILD" {
+  let feed = test_feed()
+  let (seed, _, ring) = test_keys()
+  let digest = updater::artifact_sha256_hex("raw".to_bytes())
+  let ok_release = test_release(10000000070L, "1.0.70")
+  let ok_fields = [
+    ("raw", updater::json_obj([("sha256", json::JStr(digest)), ("size", json::JInt(3L))])),
+    ("deltas", json::JArr([updater::json_obj([
+      ("from", json::JInt(10000000069L)), ("file", json::JStr("delta.delta")),
+      ("sha256", json::JStr(digest)), ("size", json::JInt(3L)),
+    ])])),
+  ]
+  let ok_body = expect_ok(manifest_bytes(feed, ok_release, seed, delta_fields=ok_fields))
+  let verified = expect_ok(verify_manifest(feed, ok_body, ring))
+  assert(verified.deltas.length() == 1 && verified.deltas[0].from_build == 10000000069L,
+    "53-bit JSON-safe delta source build must verify")
+
+  let max_release = test_release(MAX_BUILD, "1.0.max")
+  let bad_fields = [
+    ("raw", updater::json_obj([("sha256", json::JStr(digest)), ("size", json::JInt(3L))])),
+    ("deltas", json::JArr([updater::json_obj([
+      ("from", json::JInt(MAX_BUILD + 1L)), ("file", json::JStr("delta.delta")),
+      ("sha256", json::JStr(digest)), ("size", json::JInt(3L)),
+    ])])),
+  ]
+  let bad_body = expect_ok(manifest_bytes(feed, max_release, seed, delta_fields=bad_fields))
+  assert(verify_manifest(feed, bad_body, ring).is_err(),
+    "delta source build past MAX_BUILD must be rejected")
 }
 
 test "public manifest backoff spans cached release downloads" {

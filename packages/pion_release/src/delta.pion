@@ -407,7 +407,7 @@ fn verify_apk_delta_with_applier(
 }
 
 fn check_delta_baseline(build : Int64, size : Int64, target : Int64) -> Result[Unit, String] {
-  if build < 1L || build > 2147483647L || build >= target {
+  if build < 1L || build > MAX_BUILD || build >= target {
     return Err("baseline build is outside the delta build range")
   }
   if size <= 0L || size > DELTA_ARCHIVE_LIMIT {

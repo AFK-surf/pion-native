@@ -129,7 +129,7 @@ fn verify_manifest(feed : Feed, body : Bytes, ring : updater::KeyRing) -> Result
   }
   for delta in manifest.deltas {
     if !valid_basename(delta.file) || delta.from_build < 1L ||
-    delta.from_build > 2147483647L || delta.from_build >= manifest.build {
+    delta.from_build > MAX_BUILD || delta.from_build >= manifest.build {
       return Err("invalid signed delta filename or source build")
     }
   }

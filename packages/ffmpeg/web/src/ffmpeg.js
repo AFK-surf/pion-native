@@ -568,9 +568,9 @@ class Job {
     return out;
   }
 
-  push(ptsUs, durationUs, matrix, full, primaries, transfer) {
+  push(ptsUs, durationUs, matrix, full, primaries, transfer, shortOfBlue = false) {
     const [pts, dur] = [BigInt(Math.round(ptsUs)), BigInt(Math.max(0, Math.round(durationUs)))];
-    this.check(this.ff.core._pion_ffmpeg_web_job_push(this.handle, pts, dur, matrix, Number(full), primaries, transfer));
+    this.check(this.ff.core._pion_ffmpeg_web_job_push(this.handle, pts, dur, matrix, Number(full), primaries, transfer, Number(shortOfBlue)));
   }
 
   pushEnd() {

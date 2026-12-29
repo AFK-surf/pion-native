@@ -75,22 +75,29 @@ const FULL_RANGE_PROBE = {
   avcc: 'AULACv/hABpnQsAK2QIJpuAgICgAAAMACAAAAwCgeJEyQAEABWjLgOyy',
   idr: 'AAAANmWIhAz///w9FAAFkXycmKAALIkn4f/4eigADLx5OTFAAFhKTrrrrrrrrrrrrrrrrrrrrrrrrw==',
 };
+// As large, in studio range: the bluest blue of BT.709 all over (32, 240, 118), which is (1, 0, 255) as RGB.
+const BLUE_PROBE = {
+  width: 128,
+  height: 64,
+  codec: 'avc1.42c02a',
+  avcc: 'AULAKv/hABhnQsAq3CCaagICAoAAAAMAgAAACgeMGcABAAVozgssgA==',
+  idr: 'AAAAKWWIhD8RigACMrHAAESSOAAbvvvvvvvrrrrrrrrrrrrrrrrrrrrrrrrw',
+};
 const PROBE_MS = 3000; // a decoder that is stuck must not hold up the film as well
 const fullRangeProbes = new WeakMap();
 const annexProbes = new WeakMap();
+const blueProbes = new WeakMap();
 const annexHeaders = new WeakMap();
 
 /**
- * How this browser's `VideoDecoder` hands out full range (0-255): `right`; `squashed`, as RGB that was made of studio range (16-235) as if
- * that were full, which Firefox on macOS does with what the hardware decodes; or `wrong` in another way. Null when it did not answer in time.
+ * What `read` makes of a picture of our own as this browser's `VideoDecoder` hands it out; `failed` where that takes no such picture
+ * or does not give it, and null when it did not answer in time.
  */
-async function probeFullRange(annex = false) {
-  const failed = annex ? 'wrong' : 'right';
+async function probed({ width, height, codec, avcc, idr }, failed, read, { fullRange, annex = false }) {
   if (typeof VideoDecoder !== 'function' || typeof EncodedVideoChunk === 'undefined') return failed;
-  const { width, height, codec, avcc, idr } = FULL_RANGE_PROBE;
   const config = {
     codec, description: fromBase64(avcc), codedWidth: width, codedHeight: height,
-    colorSpace: { matrix: 'bt709', primaries: 'bt709', transfer: 'bt709', fullRange: true },
+    colorSpace: { matrix: 'bt709', primaries: 'bt709', transfer: 'bt709', fullRange },
   };
   let data = fromBase64(idr);
   if (annex) {
@@ -117,22 +124,7 @@ async function probeFullRange(annex = false) {
       decoder.flush().then(resolve, reject);
     });
     if (frame === null) return isLate ? null : failed;
-    const xs = [1, 3, 5, 7].map((part) => (width * part) >> 3);
-    const y = height >> 1;
-    const full = [0, 32, 224, 255], studio = [16, 43, 208, 235];
-    const isNear = (levels, wanted) => levels.every((value, i) => Math.abs(value - wanted[i]) <= 7);
-    const isRgb = RGB.test(frame.format);
-    if (isRgb || /^(I420|NV12|I422|I444)/.test(frame.format)) {
-      const data = new Uint8Array(frame.allocationSize());
-      const [plane] = await frame.copyTo(data);
-      // Of RGB green, which is the second in RGBA, RGBX, BGRA and BGRX alike.
-      const levels = xs.map((x) => data[plane.offset + y * plane.stride + (isRgb ? x * 4 + 1 : x)]);
-      if (!isRgb && !frame.colorSpace?.fullRange) return isNear(levels, studio) ? 'right' : 'wrong';
-      return isNear(levels, full) ? 'right' : isRgb && isNear(levels, studio) ? 'squashed' : 'wrong';
-    }
-    const ctx = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
-    ctx.drawImage(frame, 0, 0);
-    return isNear(xs.map((x) => ctx.getImageData(x, y, 1, 1).data[1]), full) ? 'right' : 'wrong';
+    return await read(frame, width, height);
   } catch {
     return failed;
   } finally {
@@ -141,6 +133,29 @@ async function probeFullRange(annex = false) {
     if (decoder !== null && decoder.state !== 'closed') decoder.close();
   }
 }
+
+/**
+ * How this browser's `VideoDecoder` hands out full range (0-255): `right`; `squashed`, as RGB that was made of studio range (16-235) as if
+ * that were full, which Firefox on macOS does with what the hardware decodes; or `wrong` in another way. Null when it did not answer in time.
+ */
+const probeFullRange = (annex = false) => probed(FULL_RANGE_PROBE, annex ? 'wrong' : 'right', async (frame, width, height) => {
+  const xs = [1, 3, 5, 7].map((part) => (width * part) >> 3);
+  const y = height >> 1;
+  const full = [0, 32, 224, 255], studio = [16, 43, 208, 235];
+  const isNear = (levels, wanted) => levels.every((value, i) => Math.abs(value - wanted[i]) <= 7);
+  const isRgb = RGB.test(frame.format);
+  if (isRgb || /^(I420|NV12|I422|I444)/.test(frame.format)) {
+    const data = new Uint8Array(frame.allocationSize());
+    const [plane] = await frame.copyTo(data);
+    // Of RGB green, which is the second in RGBA, RGBX, BGRA and BGRX alike.
+    const levels = xs.map((x) => data[plane.offset + y * plane.stride + (isRgb ? x * 4 + 1 : x)]);
+    if (!isRgb && !frame.colorSpace?.fullRange) return isNear(levels, studio) ? 'right' : 'wrong';
+    return isNear(levels, full) ? 'right' : isRgb && isNear(levels, studio) ? 'squashed' : 'wrong';
+  }
+  const ctx = new OffscreenCanvas(width, height).getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(frame, 0, 0);
+  return isNear(xs.map((x) => ctx.getImageData(x, y, 1, 1).data[1]), full) ? 'right' : 'wrong';
+}, { fullRange: true, annex });
 
 /** What `probeFullRange` says, asked once for each `VideoDecoder` class. */
 async function fullRangeLevels(annex = false) {
@@ -153,6 +168,27 @@ async function fullRangeLevels(annex = false) {
   const levels = await probe;
   if (levels === null) probes.delete(VideoDecoder); // too late: the next film asks again
   return levels ?? (annex ? 'wrong' : 'right');
+}
+
+/**
+ * Whether the RGB that this browser's `VideoDecoder` hands out has too little blue, 243 where it should be 255. libyuv makes it so of BT.709,
+ * with 2 for 2.112, and Firefox (162) has all its RGB from there. Asked once for each `VideoDecoder` class, when the first RGB comes. One that
+ * does not answer in time is not asked again, or every picture would wait for it.
+ */
+export async function isShortOfBlue() {
+  if (typeof VideoDecoder !== 'function') return false;
+  if (!blueProbes.has(VideoDecoder)) {
+    blueProbes.set(VideoDecoder, probed(BLUE_PROBE, false, async (frame, width, height) => {
+      if (!RGB.test(frame.format)) return false;
+      const data = new Uint8Array(frame.allocationSize());
+      const [{ offset, stride }] = await frame.copyTo(data);
+      const at = offset + (height >> 1) * stride + (width >> 1) * 4;
+      const [first, green, third] = data.subarray(at, at + 3);
+      const [red, blue] = frame.format.startsWith('RGB') ? [first, third] : [third, first];
+      return Math.max(red, green) <= 8 && Math.abs(blue - 243) <= 5;
+    }, { fullRange: false }));
+  }
+  return (await blueProbes.get(VideoDecoder)) ?? false;
 }
 
 /**

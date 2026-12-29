@@ -2,7 +2,7 @@
 // the pictures are decoded and encoded by the browser where it can, else by FFmpeg.
 
 import { COPY, CUT_SHORT, FfmpegError, FRAME_COUNT, NO_MEMORY, NO_PICTURE, NO_SOUND, STEP } from './ffmpeg.js';
-import { bridgeRangeMatches, browserError, colorSpaceOf, isMadeRgb, normalizeBridgeChunk, RGB, videoSpsInfo, Decoder, decoderFor, encoderFor, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder, simplerEncoder } from './codecs.js';
+import { bridgeRangeMatches, browserError, colorSpaceOf, isMadeRgb, isShortOfBlue, normalizeBridgeChunk, RGB, videoSpsInfo, Decoder, decoderFor, encoderFor, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder, simplerEncoder } from './codecs.js';
 import { STALL_QUEUE, STALL_TICK_MS, StallWatch } from './stall.js';
 import { AUDIO_BIT_RATE, audioFilters, CUT_NEAR_US, cutWindow, framesUntil, jobCovers, jobParts, jobViews, layered, lengthUs, mpeg4Rate, OTHER_PRIMARIES, outputRate, overlayLayout, SOUND_RATE, surfaceReadSize, videoBitRate, videoFilters } from './edit.js';
 import { AHEAD_US, ENOUGH } from './pace.js';
@@ -568,10 +568,10 @@ class Mark {
 export const isSurface = ({ format }) => !FORMATS[format];
 
 /**
- * Gives a picture of the browser's decoder to the filters of `job`; `hdr`, `matrix`, `onlyBrowser` and `isSquashed` (`decoderFor`) are those of its
- * stream, `wide` its primaries where they are to be changed.
+ * Gives a picture of the browser's decoder to the filters of `job`; `hdr`, `matrix`, `fullRange`, `onlyBrowser` and `isSquashed` (`decoderFor`) are
+ * those of its stream, `wide` its primaries where they are to be changed.
  */
-export async function push(ff, job, picture, ptsUs, durationUs, { hdr, matrix, onlyBrowser, isSquashed = false, wide }, scratch = null, target = null) {
+export async function push(ff, job, picture, ptsUs, durationUs, { hdr, matrix, fullRange: isFullFilm, onlyBrowser, isSquashed = false, wide }, scratch = null, target = null) {
   const { width: srcW, height: srcH } = picture.visibleRect;
   const isRgb = isMadeRgb(picture, { hdr, matrix, onlyBrowser }); // throws where FFmpeg is to decode
   const surface = isSurface(picture);
@@ -605,7 +605,9 @@ export async function push(ff, job, picture, ptsUs, durationUs, { hdr, matrix, o
   if (wasScaled && ![1, 5, 6].includes(said)) said = srcH >= 720 ? 1 : 6;
   // RGB is full range whatever the browser says of the film, unless its decoder squashed it.
   const isFull = RGB.test(format) ? !(isRgb && isSquashed) : (fullRange ?? false);
-  job.push(ptsUs, durationUs, said, isFull, primaries, transfer);
+  // What is made of full range has all its blue.
+  const isShort = isRgb && !isFullFilm && (await isShortOfBlue());
+  job.push(ptsUs, durationUs, said, isFull, primaries, transfer, isShort);
 }
 
 /** The planes of a yuv420p picture in `heap`, one after the other with nothing between their rows. */

@@ -9112,7 +9112,8 @@ int32_t pion_ffmpeg_web_job_frame(int64_t h, const char *format, int64_t format_
 // the rest of a picture, so it is done here: `rgb`, whose red is the first or the third byte of four, into `*out` as
 // yuv420p in `matrix`, the file's, or where that is not known in the one that a file of this height has; a colour for
 // each four pixels. `is_studio`: black is 16 in there and white 235, since it was made of studio range as if that were full.
-static int yuv_of(const AVFrame *rgb, int red_first, enum AVColorSpace matrix, int is_studio, AVFrame **out) {
+// `is_short_of_blue`: it is as libyuv makes it, which takes 2 for the 2.112 of BT.709's blue (and for the 2.018 of BT.601's).
+static int yuv_of(const AVFrame *rgb, int red_first, enum AVColorSpace matrix, int is_studio, int is_short_of_blue, AVFrame **out) {
     AVFrame *f = av_frame_alloc();
     if (f == NULL) {
         return AVERROR(ENOMEM);
@@ -9131,23 +9132,29 @@ static int yuv_of(const AVFrame *rgb, int red_first, enum AVColorSpace matrix, i
     // What red and blue add to the light; green the rest.
     const double kr = f->colorspace == AVCOL_SPC_BT709 ? 0.2126 : 0.299;
     const double kb = f->colorspace == AVCOL_SPC_BT709 ? 0.0722 : 0.114;
+    // How many times as far from the light as it is here the blue was. Red and green are right, so the light is known all
+    // the same: `lr` and `lb` are what red and blue as they are here add to it.
+    const double far = is_short_of_blue ? (1 - kb) * 255 / 224 : 1;
+    const double lr = kr / (1 + kb * (far - 1));
+    const double lb = kb * far / (1 + kb * (far - 1));
     const double light = (is_studio ? 1 : 219.0 / 255) * 65536;
     const double colour = is_studio ? 32767 : 224.0 / 255 * 65536 / 2; // with half of 65536 the bluest blue would come to 256
     const int32_t black = is_studio ? 0 : 16 << 16;
-    const int32_t yr = (int32_t)lrint(kr * light);
-    const int32_t yb = (int32_t)lrint(kb * light);
+    const int32_t yr = (int32_t)lrint(lr * light);
+    const int32_t yb = (int32_t)lrint(lb * light);
     const int32_t yg = (int32_t)lrint(light) - yr - yb;
-    const int32_t most = (int32_t)lrint(colour);
-    const int32_t ur = (int32_t)lrint(-kr / (1 - kb) * colour);
-    const int32_t vb = (int32_t)lrint(-kb / (1 - kr) * colour);
+    const int32_t ub = (int32_t)lrint(far * (1 - lb) / (1 - kb) * colour);
+    const int32_t ur = (int32_t)lrint(-far * lr / (1 - kb) * colour);
+    const int32_t vr = (int32_t)lrint((1 - lr) / (1 - kr) * colour);
+    const int32_t vb = (int32_t)lrint(-lb / (1 - kr) * colour);
     const int32_t y0 = red_first ? yr : yb;
     const int32_t y2 = red_first ? yb : yr;
-    const int32_t u0 = red_first ? ur : most;
-    const int32_t u2 = red_first ? most : ur;
-    const int32_t v0 = red_first ? most : vb;
-    const int32_t v2 = red_first ? vb : most;
-    const int32_t c1 = -most - ur;
-    const int32_t d1 = -most - vb;
+    const int32_t u0 = red_first ? ur : ub;
+    const int32_t u2 = red_first ? ub : ur;
+    const int32_t v0 = red_first ? vr : vb;
+    const int32_t v2 = red_first ? vb : vr;
+    const int32_t c1 = -ub - ur;
+    const int32_t d1 = -vr - vb;
     const int w = f->width;
     for (int y = 0; y < f->height; y++) {
         const uint8_t *restrict in = rgb->data[0] + (ptrdiff_t)y * rgb->linesize[0];
@@ -9176,7 +9183,7 @@ static int yuv_of(const AVFrame *rgb, int red_first, enum AVColorSpace matrix, i
 }
 
 int32_t pion_ffmpeg_web_job_push(int64_t h, int64_t pts_us, int64_t dur_us, int32_t matrix, int32_t full,
-                                 int32_t primaries, int32_t transfer) {
+                                 int32_t primaries, int32_t transfer, int32_t short_of_blue) {
     if (matrix < 0 || matrix >= AVCOL_SPC_NB || primaries < 0 || primaries >= AVCOL_PRI_NB || transfer < 0 ||
         transfer >= AVCOL_TRC_NB || dur_us < 0) {
         return PION_FFMPEG_E_BAD_ARG;
@@ -9189,7 +9196,7 @@ int32_t pion_ffmpeg_web_job_push(int64_t h, int64_t pts_us, int64_t dur_us, int3
     int hdr = transfer == AVCOL_TRC_SMPTE2084 || transfer == AVCOL_TRC_ARIB_STD_B67; // stays as exact as it can be
     if (!hdr && (red_first || j->in->format == AV_PIX_FMT_BGR0 || j->in->format == AV_PIX_FMT_BGRA)) {
         AVFrame *yuv = NULL;
-        int made = yuv_of(j->in, red_first, matrix, !full, &yuv);
+        int made = yuv_of(j->in, red_first, matrix, !full, full && short_of_blue, &yuv);
         if (made < 0) {
             return leave(s, made);
         }

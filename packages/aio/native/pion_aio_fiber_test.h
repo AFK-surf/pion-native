@@ -1584,6 +1584,9 @@ static int at_once(int64_t io, int64_t f, int n, int32_t slow, int32_t waited) {
   for (int i = 0; i < n; i++) IS(pion_aio_write_at(io, f, 0, "12345678", 8), 0);
   return pion_aio_test_at_once(0, 0);
 }
+#ifdef __linux__
+extern _Atomic int32_t pion_aio_test_no_preadv2;
+#endif
 static void test_fiber_files(int64_t io) {
   static char big[1 << 20];
 #ifdef _WIN32
@@ -1607,6 +1610,12 @@ static void test_fiber_files(int64_t io) {
   for (int i = 0; i < 100; i++) { IS(pion_aio_read_at(io, f, i * 8, p, 8), 8); CHECK(!memcmp(p, "12345678", 8)); }
   IS(pion_aio_test_at_once(0, -1), 200);
   CHECK(atomic_load(&g_ticks) > 0);
+#ifdef __linux__ /* the same on a kernel that has no call to ask whether something lies in memory */
+  atomic_store(&pion_aio_test_no_preadv2, 1);
+  for (int i = 0; i < 100; i++) { IS(pion_aio_read_at(io, f, i * 8, p, 8), 8); CHECK(!memcmp(p, "12345678", 8)); }
+  atomic_store(&pion_aio_test_no_preadv2, 0);
+  IS(pion_aio_test_at_once(0, -1), 100);
+#endif
   IS(pion_aio_read_at(io, f, 796, p, 8), 4); /* the end of the file */
   IS(pion_aio_read_at(io, f, 900, p, 8), 0);
   IS(pion_aio_test_at_once(0, 0), 3); /* what was short is asked once more */

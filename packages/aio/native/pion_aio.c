@@ -45,9 +45,18 @@
 #ifndef RWF_NOWAIT
 #define RWF_NOWAIT 0x00000008
 #endif
-/* What the system has in memory, and no more. By the number of `preadv2`, which glibc has had since 2.26, and musl since 1.2.5. */
+#ifdef PION_AIO_TESTING
+_Atomic int32_t pion_aio_test_no_preadv2; /* as if the kernel had none */
+#define HAS_PREADV2() (!atomic_load(&pion_aio_test_no_preadv2) || (errno = ENOSYS, 0))
+#else
+#define HAS_PREADV2() 1
+#endif
+/* What the system has in memory, and no more. By the number of `preadv2`, which glibc has had since 2.26, and musl since 1.2.5. Where the
+ * kernel has no such call (before 4.6) that is as with a file that cannot say, so EOPNOTSUPP, as from glibc: then `fiber_file` just reads. */
 static ssize_t read_cached(int fd, void *p, size_t len, int64_t at) {
-  return syscall(SYS_preadv2, fd, &(struct iovec){p, len}, 1, (long)at, (long)(at >> 32), RWF_NOWAIT);
+  ssize_t n = HAS_PREADV2() ? syscall(__NR_preadv2, fd, &(struct iovec){p, len}, 1, (long)at, (long)(at >> 32), RWF_NOWAIT) : -1;
+  if (n < 0 && errno == ENOSYS) errno = EOPNOTSUPP;
+  return n;
 }
 #endif
 #include "pion_aio_sanitize.h"

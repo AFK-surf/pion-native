@@ -173,6 +173,8 @@ struct b_there { char before[ROAMS_AT]; __typeof__(((fiber *)0)->roams) b1; };
 struct b_wider { int64_t before[ROAMS_AT / 8]; int b1, b2, b3, b4; };
 void b_writes_there(struct b_there *s, long n) { s->b1 = n; }
 void b_writes_wider(struct b_wider *s) { s->b1 = s->b2 = 1, s->b3 = -1, s->b4 = 2; }
+/* And this has to be right, as the library: the same is asked in front of `comes_in` and behind it, so a compiler may make two ways with a `comes_in` on each (`NEW_BLOCK`). */
+int right_asked_twice(int64_t ms, int *q) { CALL(ms > 0 ? TRIES : NO_WAIT); if (ms > 0) return b_other(q) + (TASKS() != NULL); return *q + (t_group != NULL); }
 """
 
 ITS_OWN = set(re.findall(r"\w+(?=\((?:void|(?:int64_t|int|struct \w+) \*{0,2}\w+[^;()]*)\) \{)", BROKEN)) # its functions
@@ -787,7 +789,7 @@ def main(args):
             try: uses, many = job.result()
             except SystemExit as e: sys.exit(f"{n}: {e}")
             known = collections.Counter(plain(f) for f, _, whose, _ in uses if plain(f) in KNOWN and whose not in ERRNO)
-            bad = [f"  {f}, {what}" for f, _, whose, what in uses if plain(f) not in ITS_OWN and (whose in ERRNO or plain(f) not in known)]
+            bad = [f"  {f}, {what}" for f, _, whose, what in uses if (plain(f) not in ITS_OWN or plain(f).startswith("right_")) and (whose in ERRNO or plain(f) not in known)]
             missed = broken - {plain(f) for f, _, whose, _ in uses if whose in ERRNO or "errno" not in f} - (ATOMIC if n == TOLD else set())
             failed |= bool(bad or missed)
             print(f"{n}: {many} functions wait, {len(bad)} uses that must not be" + "".join(f"; known: {k} in {f}" for f, k in known.items()), *bad, sep="\n")

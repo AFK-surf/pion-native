@@ -56,7 +56,7 @@ check() {
 # fetch <url> <sha256> <file>
 fetch() {
   if [ ! -f "$3" ]; then
-    curl -fsSL --retry 3 "$1" -o "$3.part"
+    curl -fsSL --retry 5 --retry-all-errors "$1" -o "$3.part" # a broken connection too, which --retry alone gives up on
     mv "$3.part" "$3"
   fi
   check "$2" "$3"

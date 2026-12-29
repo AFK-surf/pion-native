@@ -11266,6 +11266,104 @@ static void test_video_decode_catchup(void) {
     printf("ok video decode catchup\n");
 }
 
+// Grey pictures of 32x32, each brighter than the one before, made with x264 and x265: FFmpeg itself has no encoder for these two. The
+// second keyframe of the H.264, and each but the first of the HEVC, has three pictures behind it that are shown before it.
+static const char UNDATED_H264[] =
+    "AAAAAWdkAAqs2UloQAAAAwBAAAAMg8SJZYAAAAABaOviyyLAAAABZYiEAP/+5UXmWRccwgrWJPEAAAABQZokbH/+UwlUn//Hn/8/Z7xpwAAAAAFBnkI4"
+    "r52BAAAAAQGeYTRJ/6KAAAAAAQGeY2pJ/6KBAAAAAUGaaEmoQWiZTA//qUH///qoxCq46beOl4JxfQAAAAFBnoYFES1/nYEAAAABAZ6lNEn/ooEAAAAB"
+    "AZ6nakn/ooAAAAABZ2QACqzZSWhAAAADAEAAAAyDxIllgAAAAAFo6+LLIsAAAAEGBgHEgAAAAUGIqwP//uVF5ljBywgrWJPAAAAAAUGeykUVLX+dgQAA"
+    "AAEBnuk0Sf+igAAAAAEBnutqSf+igAAAAAFBmvB6JlEX//7/aO///zy9w42X1NkAAAABQZ8OOK+dgQAAAAEBny00Sf+igQAAAAEBny9qSf+igAAAAAFB"
+    "mzRJqEFsmUwP//7+hH///OGnaq42X1NgAAAAAUGfUgUVLX+dgQAAAAEBn3E0Sf+igAAAAAEBn3NqSf+igAAAAAFBm3dJqEFsmUwP//7/aO////cONl9T"
+    "YQAAAAFBn5UFFS1/nYAAAAABAZ+2akn/ooEAAAABZ2QACqzZSWhAAAADAEAAAAyDxIllgAAAAAFo6+LLIsAAAAFliIQA//7lReZSgMIK1iTxAAAAAUGa"
+    "JGx//H5maVtFWLfAAAAAAUGeQjivnYEAAAABAZ5hNEn/ooAAAAABAZ5jakn/ooEAAAABQZpoSahBaJlMD//+/2jv//8jcONl9TcAAAABQZ6GBREtf52B"
+    "AAAAAQGepTRJ/6KBAAAAAQGep2pJ/6KAAAAAAUGaq0moQWyZTA///v6Ef//86KdqrjZfU2AAAAABQZ7JBRUtf52BAAAAAQGe6mpJ/6KAAAAAAWdkAAqs"
+    "2UloQAAAAwBAAAAMg8SJZYAAAAABaOviyyLAAAABZYiCAD/+5UXmWCaRCCtYk8AAAAABQZokbH/+/oR///z2KdqrjZfU2QAAAAFBnkI4r52BAAAAAQGe"
+    "YTRJ/6KBAAAAAQGeY2pJ/6KAAAAAAUGaaEmoQWiZTA///v9o7///PkNw42X1NgAAAAFBnoYFES1/nYEAAAABAZ6lNEn/ooAAAAABAZ6nakn/ooAAAAAB"
+    "QZqrSahBbJlMD//+UwlUn//Hif8/Z7xpwQAAAAFBnskFFS1/nYAAAAABAZ7qakn/ooE=";
+static const char UNDATED_HEVC[] =
+    "AAAAAUABDAH//wFgAAADAJAAAAMAAAMAHpWUCQAAAAFCAQEBYAAAAwCQAAADAAADAB6gQghZZWWrba5oCAAAAwAIAAADAMhAAAAAAUQBwXGxEgAAASgB"
+    "rxeA+TT/+c1ACYrr8AAAAAECAdAhSeEMl+A86jzOy72J4AAAAAECAeBElXgQwtCZd8AAAAABAAHgJP1+iIYHgJMcgAAAAAEAAeBmtf1BDA2THIAAAAAB"
+    "AgHQQJJVfcQwJUDgPOo8zsu9ieAAAAABAgHgwiVVX3BDALyZd8AAAAABAAHgpvXX0iIYBoCTHIAAAAABAAHg4i1X9wQwDZMcgAAAAAFAAQwB//8BYAAA"
+    "AwCQAAADAAADAB6VlAkAAAABQgEBAWAAAAMAkAAAAwAAAwAeoEIIWWVlq22uaAgAAAMACAAAAwDIQAAAAAFEAcFxsRIAAAEqAawwWQiJxaD5NP/1MAAJ"
+    "iuvwAAAAARIB4UIlUlfcEMAtmXfAAAAAARAB4Sb119IiGAeAkxyAAAAAARAB4WItV/cEMA+THIAAAAABAgHQgUnhDJXgPOo8zsu9ieAAAAABAgHhxJV4"
+    "EMLwmXfAAAAAAQAB4aT9foiGBoCTHIAAAAABAAHh5rX9QQwNkxyAAAAAAQIB0KCSVX3EMCVA4DzqPM7LvYngAAAAAQIB4kIlVV9wQwC8mXfAAAAAAQAB"
+    "4ib119IiGAeAkxyAAAAAAQAB4mItV/cEMA+THIAAAAABQAEMAf//AWAAAAMAkAAAAwAAAwAelZQJAAAAAUIBAQFgAAADAJAAAAMAAAMAHqBCCFllZatt"
+    "rmgIAAADAAgAAAMAyEAAAAABRAHBcbESAAABKgGsYFkIicXg+TT/u3ACYrr8AAAAARIB4sIlUlfcEMAvmXfAAAAAARAB4qb119IiGAaAkxyAAAAAARAB"
+    "4uItV/cEMA2THIAAAAABAgHQ4UnhDJfv7fKYKCgkTAAAAAECAeNElXgQwvCZd8AAAAABAAHjJP1+iIYHgJMcgAAAAAEAAeNmtf1BDA+THIAAAAABAgHR"
+    "AJJVfcQwJcDgPOo8zsu9ieAAAAABAgHjwiVVX3BDALyZd8AAAAABAAHjpvXX0iIYBoCTHIAAAAABAAHj4i1X9wQwD5McgAAAAAECAdEYt1VfcQwJcOA8"
+    "6Yg7LvYngAAAAAECAeRCJVJ/cEMAtBoakQn29fAAAAABAAHkJvX/SIhgGpMcgA==";
+enum { UNDATED = 48, UNDATED_HEVCS = 36 }; // so many pictures
+static const int UNDATED_APART[] = {1, 2, 24}; // so many chunks of the AVI from one to the next, all but the first of them empty
+
+// Such a stream as an AVI, which says of no picture when it is shown. `beside`: a film whose sound goes along, or NULL.
+static void make_undated(const char *path, int hevc, int apart, const char *beside) {
+    char raw[512];
+    uint8_t bytes[1024];
+    int size = av_base64_decode(bytes, hevc ? UNDATED_HEVC : UNDATED_H264, sizeof(bytes));
+    CHECK(size > 0);
+    rewrite(at(raw, hevc ? "undated.hevc" : "undated.h264"), bytes, (size_t)size);
+    AVFormatContext *in[2] = {NULL, NULL}, *out = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(pkt != NULL && avformat_alloc_output_context2(&out, NULL, "avi", path) >= 0);
+    for (int k = 0; k < (beside != NULL ? 2 : 1); k++) {
+        CHECK(avformat_open_input(&in[k], k == 0 ? raw : beside, NULL, NULL) >= 0 && avformat_find_stream_info(in[k], NULL) >= 0);
+        AVStream *st = avformat_new_stream(out, NULL);
+        CHECK(st != NULL && avcodec_parameters_copy(st->codecpar, in[k]->streams[k]->codecpar) >= 0);
+        st->codecpar->codec_tag = k == 1 ? 0 : hevc ? MKTAG('H', 'E', 'V', 'C') : MKTAG('H', '2', '6', '4');
+        st->time_base = k == 1 ? in[k]->streams[k]->time_base : (AVRational){1, FPS * apart};
+    }
+    CHECK(avio_open(&out->pb, path, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
+    for (int k = 0; k < 2 && in[k] != NULL; k++) {
+        for (int n = 0; av_read_frame(in[k], pkt) >= 0;) {
+            if (pkt->stream_index != k) {
+                av_packet_unref(pkt);
+                continue;
+            }
+            AVRational tick = in[k]->streams[k]->time_base;
+            if (k == 0) {
+                tick = (AVRational){1, FPS};
+                pkt->pts = pkt->dts = n++;
+                pkt->duration = 1;
+            }
+            av_packet_rescale_ts(pkt, tick, out->streams[k]->time_base);
+            CHECK(av_interleaved_write_frame(out, pkt) >= 0);
+        }
+        avformat_close_input(&in[k]);
+    }
+    CHECK(av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    av_packet_free(&pkt);
+    CHECK(unlink(raw) == 0);
+}
+
+// A cut has the pictures that a straight read has for its time, also where a keyframe is shown later than the `ffmpeg` command takes
+// it to be.
+static void test_transcode_undated(void) {
+    static tc_seen_t s;
+    char path[512], to[512];
+    at(to, "undated.mkv");
+    for (int i = 0; i < 6; i++) {
+        int count = i % 2 ? UNDATED_HEVCS : UNDATED;
+        make_undated(at(path, "undated.avi"), i % 2, UNDATED_APART[i / 2], NULL);
+        for (int from = i, n = 1; from + n + 2 <= count; from += 3, n = n % 7 + 2) {
+            if (!takes(PLAIN, from, 4)) {
+                continue;
+            }
+            EQ(tc_one(path, (from + 2) * 40, (from + n + 2) * 40, (tc_out_t){.path = to, .video = "ffv1", .variable = 1}), 0);
+            tc_see(to, &s);
+            EQ(s.n, n);
+            for (int k = 0; k < n; k++) {
+                EQ(s.level[k], from + k);
+                CHECK(llabs(s.us[k] - 40000 * k) <= 1000);
+            }
+        }
+        CHECK(unlink(path) == 0);
+    }
+    CHECK(unlink(to) == 0);
+    printf("ok transcode undated\n");
+}
+
 #if !WITH_TSAN
 #define NEXT_FRAMES 100 // long enough for a stretch of a film in fragments that nobody has read
 #define NEXT_KEYS   280 // also for a film of three edits
@@ -12047,6 +12145,68 @@ static void test_avi_jumps(void) {
     EQ(pion_ffmpeg_writer_finish(w), 0);
     EQ(pion_ffmpeg_writer_close(w), 0);
     avi_jumps(path);
+}
+
+// FFmpeg dates such a picture by the packet that brings it out of the decoder. So a keyframe comes later than the index says, and
+// later still where others are shown before it. Each picture is sought from elsewhere, at its beginning and just before its end, and
+// has to come as in a straight read, and the sound of its time with it.
+static void avi_undated(const char *path, int count, int sounds) {
+    int64_t alone = reader(path, 1, 0), info[16], times[UNDATED], lasts[UNDATED];
+    int grey[UNDATED], got = 0;
+    uint8_t red[4];
+    CHECK(alone > 0);
+    for (int i = 0; i < count; i++) {
+        EQ(picture(alone, info, &grey[i], red), 1);
+        times[i] = info[1];
+        lasts[i] = info[2];
+        CHECK(i == 0 || (times[i] > times[i - 1] && grey[i] > grey[i - 1]));
+        CHECK(i + 2 >= count || times[i] == (i + 2) * 40000); // two are still in the decoder when the first one comes
+    }
+    EQ(picture(alone, info, &got, red), 0);
+    for (int i = 0; i < 2 * count; i++) {
+        int k = i / 2;
+        EQ(pion_ffmpeg_reader_seek(alone, i < count ? 1200000 : 0), 0);
+        EQ(picture(alone, info, &got, red), 1);
+        EQ(pion_ffmpeg_reader_seek(alone, i % 2 != 0 && k + 1 < count ? times[k + 1] - 1000 : times[k]), 0);
+        EQ(picture(alone, info, &got, red), 1);
+        EQ(info[1], times[k]);
+        EQ(info[2], lasts[k]);
+        EQ(got, grey[k]);
+    }
+    EQ(pion_ffmpeg_reader_close(alone), 0);
+    int64_t straight = sounds ? reader(path, 1, 1) : 0, r = sounds ? reader(path, 1, 1) : 0;
+    CHECK(!sounds || (straight > 0 && r > 0));
+    for (int k = 0; sounds && k + 2 < count; k++) {
+        int16_t want[1536 * 2], sound[1536 * 2];
+        int n = avi_sound_at(straight, times[k], want), error = 0;
+        EQ(pion_ffmpeg_reader_seek(r, times[k]), 0);
+        EQ(avi_sound_at(r, times[k], sound), n);
+        for (int i = 0; i < n; i++) {
+            error += abs(sound[i] - want[i]);
+        }
+        CHECK(error < n * 10);
+        EQ(pion_ffmpeg_reader_seek(r, times[k]), 0);
+        do {
+            uint8_t *out = NULL;
+            CHECK(pion_ffmpeg_reader_next(r, &out, info) > 0);
+            got = info[0] == PION_FFMPEG_KIND_VIDEO ? out[(info[4] * 3 / 4 * info[3] + info[3] * 3 / 4) * 4 + 1] : got;
+            pion_ffmpeg_free(out);
+        } while (info[0] != PION_FFMPEG_KIND_VIDEO);
+        EQ(info[1], times[k]);
+        EQ(got, grey[k]);
+    }
+    CHECK(!sounds || (pion_ffmpeg_reader_close(straight) == 0 && pion_ffmpeg_reader_close(r) == 0));
+}
+
+static void test_avi_undated(void) {
+    char path[512], beside[512];
+    make(at(beside, "beside.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0mp2\0"), 4000000);
+    for (int i = 0; i < 12; i++) {
+        make_undated(at(path, "undated.avi"), i % 2, UNDATED_APART[i / 4], i / 2 % 2 ? beside : NULL);
+        avi_undated(path, i % 2 ? UNDATED_HEVCS : UNDATED, i / 2 % 2);
+        CHECK(unlink(path) == 0);
+    }
+    CHECK(unlink(beside) == 0);
 }
 
 // A seek in an MP4 takes no more pictures than from the last keyframe on, wherever it goes: just before a keyframe that pictures
@@ -13513,6 +13673,7 @@ static const test_t TESTS[] = {
     {test_next_first, "next keyframe first", ONE_THREAD},
     {test_rewind_edits, "rewind edits", ONE_THREAD},
     {test_avi_jumps, "AVI jumps", ONE_THREAD},
+    {test_avi_undated, "AVI undated", ONE_THREAD},
     {test_seek_nearest, "seek nearest", ONE_THREAD},
 #endif
     {test_edit_list_flush, "edit list flush", 0},
@@ -13792,6 +13953,7 @@ static const test_t TESTS[] = {
     {test_no_codec, "no codec", 0},
     {test_transcode_as_is, "transcode as it is", 0},
     {test_transcode_cut, "transcode cut", 0},
+    {test_transcode_undated, "transcode undated", 0},
     {test_transcode_changed, "transcode changed", HEAVY},
     {test_transcode_center, "transcode center", 0},
     {test_transcode_graph, "transcode graph", 0},

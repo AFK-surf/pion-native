@@ -3,7 +3,58 @@ import "udp"
 import "net"
 import "quic"
 import "seep_quic"
+import "tcp"
 import "websocket"
+
+test "packet relay rejects a mismatched WebSocket accept header" {
+  let entropy = TestEntropy::{state: 288UL}
+  guard seep_quic::SecretKey::from_seed(entropy.random_bytes(32)) is Ok(secret) &&
+  RelayWsConn::new("ws://127.0.0.1:3000", secret, RelayTrustMode::WebPki, 0L) is Some(conn)
+  else { panic("relay connection fixture") }
+  conn.state = RelayWsState::WsUpgrade
+  conn.upgrade_key = "dGhlIHNhbXBsZSBub25jZQ=="
+  guard websocket::try_build_server_handshake("MDEyMzQ1Njc4OWFiY2RlZg==", None) is Ok(response)
+  else { panic("relay response fixture") }
+  let events : Array[seep_quic::RelayClientEvent] = []
+  assert(!conn.handle_plain_bytes(0L, response.to_bytes(), entropy, events), "mismatched WebSocket accept must fail")
+  assert(conn.state is RelayWsState::WsUpgrade && conn.client.is_none(), "invalid upgrade must not start a relay session")
+}
+
+test "packet relay accepts a short upgrade followed by a large binary frame in one read" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  guard listener >= 0 else { panic("relay listener") }
+  let port = tcp_local_port(w, listener)
+  guard tcp::TcpDial::start("127.0.0.1", port, 5000) is Ok(dial) else { panic("relay dial") }
+  let deadline = now_ms() + 5000L
+  let mut connected : Option[tcp::TcpStream] = None
+  while now_ms() < deadline && connected.is_none() {
+    match dial.try_take() {
+      Ok(stream) => connected = Some(stream)
+      Err(e) => {
+        if !e.is_would_block() { panic("relay dial failed") }
+        sleep_ms(w, 1)
+      }
+    }
+  }
+  dial.close()
+  guard connected is Some(stream) else { panic("relay dial timed out") }
+  let entropy = TestEntropy::{state: 289UL}
+  guard seep_quic::SecretKey::from_seed(entropy.random_bytes(32)) is Ok(secret) &&
+  RelayWsConn::new("ws://127.0.0.1:" + port.to_string(), secret, RelayTrustMode::WebPki, 0L) is Some(conn)
+  else { panic("relay connection fixture") }
+  conn.stream = Some(stream)
+  conn.state = RelayWsState::WsUpgrade
+  conn.upgrade_key = "dGhlIHNhbXBsZSBub25jZQ=="
+  guard websocket::try_build_server_handshake(conn.upgrade_key, None) is Ok(response)
+  else { panic("relay response fixture") }
+  let frame = websocket::encode_frame(websocket::Frame::binary(Bytes::new(17000), None))
+  let events : Array[seep_quic::RelayClientEvent] = []
+  let accepted = conn.handle_plain_bytes(0L, response.to_bytes().concat(frame), entropy, events)
+  let active = conn.state is RelayWsState::Active && conn.client.is_some()
+  let _ = conn.close_socket(0L, false, entropy)
+  tcp_close(w, listener)
+  expect(accepted && active, "only the HTTP upgrade header counts toward 16 KiB")
+}
 
 fn test_relay_write(w : World, fd : Int, bytes : Bytes) -> Unit {
   guard net::tcp_write_bytes_nb_result(w, fd, bytes, 0) is net::IoResult::Bytes(n) &&

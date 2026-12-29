@@ -8,7 +8,6 @@ allow_deps = ["crypto_accel"]
 [dependencies]
 seep_runtime = { path = "../..", version = ">= 0.4.12" }
 fs_ops = { path = "../../../fs_ops" }
-dstate_sync = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed", subdir = "packages/dstate_sync", version = ">= 0.4.0" }
 seep = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed", subdir = "packages/seep", version = ">= 0.5.8" }
 base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed", subdir = "packages/base64" }
 crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed", subdir = "packages/crypto" }

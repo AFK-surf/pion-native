@@ -1,1 +1,0 @@
-| An idle share receive reused its polling timeout for reading the rest of the packet and writing the reply. | Once application bytes arrive during an idle receive, the connection deadline extends to at least 5 seconds for the packet and its reply. | Nothing. |

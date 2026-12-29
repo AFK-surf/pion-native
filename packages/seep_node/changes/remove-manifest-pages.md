@@ -1,0 +1,1 @@
+| The node wrote duplicate manifest pages to SQLite. | The node writes the manifest only to the blob row. | New databases use schema version 2 and require a version 2 reader. Version 1 databases open without migration. |

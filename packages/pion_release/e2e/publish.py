@@ -1,5 +1,6 @@
 """Exercise a built publisher against a loopback HTTP server."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import hashlib
 import io
@@ -644,21 +645,46 @@ def run_server(handler, state, check, binary, directory):
             thread.join()
 
 
+def _run_in_temp(handler, state, check, binary):
+    with TemporaryDirectory() as directory:
+        run_server(handler, state, check, binary, Path(directory))
+
+
 if __name__ == "__main__":
     binary = str(Path(sys.argv[1]).resolve())
-    with TemporaryDirectory() as directory:
-        run_server(Storage, {"objects": {}, "events": [], "conflict": False, "bad_public": False, "public_script": []},
-                   check_s3, binary, Path(directory))
-        run_server(GitHub, {"assets": {10: {}, 20: {}}, "tags": {"latest-stable": 10, "preview": 20},
-                            "next_id": 100, "events": [], "fail_switch": False, "bad_public": False,
-                            "public_script": [], "initial_verify_fails": 0, "reread_fails": 0},
-                   check_github, binary, Path(directory))
-
-        directory = Path(directory)
-        replay = compile_replayer(directory)
-        run_server(Storage, {"objects": {}, "events": [], "conflict": False, "bad_public": False, "public_script": []},
-                   lambda b, d, s: check_deltas(b, d, s, replay), binary, directory)
-        run_server(GitHub, {"assets": {10: {}}, "tags": {"latest-stable": 10}, "next_id": 100,
-                            "events": [], "fail_switch": False, "bad_public": False, "public_script": [],
-                            "initial_verify_fails": 0, "reread_fails": 0},
-                   lambda b, d, s: check_deltas(b, d, s, replay), binary, directory)
+    with TemporaryDirectory() as replay_dir, ThreadPoolExecutor(max_workers=3) as pool:
+        s3_future = pool.submit(
+            _run_in_temp,
+            Storage,
+            {"objects": {}, "events": [], "conflict": False, "bad_public": False, "public_script": []},
+            check_s3,
+            binary,
+        )
+        gh_future = pool.submit(
+            _run_in_temp,
+            GitHub,
+            {"assets": {10: {}, 20: {}}, "tags": {"latest-stable": 10, "preview": 20},
+             "next_id": 100, "events": [], "fail_switch": False, "bad_public": False,
+             "public_script": [], "initial_verify_fails": 0, "reread_fails": 0},
+            check_github,
+            binary,
+        )
+        replay = pool.submit(compile_replayer, Path(replay_dir)).result()
+        delta_s3_future = pool.submit(
+            _run_in_temp,
+            Storage,
+            {"objects": {}, "events": [], "conflict": False, "bad_public": False, "public_script": []},
+            lambda b, d, s: check_deltas(b, d, s, replay),
+            binary,
+        )
+        delta_gh_future = pool.submit(
+            _run_in_temp,
+            GitHub,
+            {"assets": {10: {}}, "tags": {"latest-stable": 10}, "next_id": 100,
+             "events": [], "fail_switch": False, "bad_public": False,
+             "public_script": [], "initial_verify_fails": 0, "reread_fails": 0},
+            lambda b, d, s: check_deltas(b, d, s, replay),
+            binary,
+        )
+        for future in (s3_future, gh_future, delta_s3_future, delta_gh_future):
+            future.result()

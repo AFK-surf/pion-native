@@ -334,6 +334,7 @@ jobs:
           job-timeout-s: '180'
           save-reserve-s: '25'
           drop-bin: 'true'
+          drop-testbin: 'true'
           working-set: 'true'
 
       - name: Check 60s duration target
@@ -560,6 +561,7 @@ jobs:
           job-timeout-s: '180'
           save-reserve-s: '25'
           drop-bin: 'true'
+          drop-testbin: 'true'
           working-set: 'true'
 
       - name: Check 60s duration target
@@ -707,6 +709,7 @@ jobs:
           job-timeout-s: '180'
           save-reserve-s: '25'
           drop-bin: 'true'
+          drop-testbin: 'true'
           working-set: 'true'
 
       - name: Check 60s duration target

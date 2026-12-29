@@ -686,6 +686,7 @@ fn run_share_partial_packet_timeout(w : World, partial_header : Bool) -> Unit {
       let host = share_result(ShareHost::new(store, cap, rand_bytes(32), seep::SharePeerRole::Guest))
       guard announcement.recv() is Some(packet) else { panic("announcement") }
       let peer = share_result(host.dial_lan(w, "127.0.0.1", packet.to_bytes()))
+      share_result(host.connection(peer, 100)).partial_packet_timeout_ms = 100L
       expect(sent.recv() == Some(true), "server wrote partial packet")
       expect(host.receive(w, peer, timeout_ms=100).is_err(), "partial packet timeout returns Err")
       expect(host.receive(w, peer, timeout_ms=100) is Err(Closed), "peer disconnected after partial packet timeout")

@@ -614,6 +614,7 @@ test "relay mesh 409 retry shares the call deadline" (w : World) {
   let listener = tcp_listen(w, "127.0.0.1", 0)
   expect(listener >= 0, "open loopback conflict server")
   let url = "ws://127.0.0.1:" + tcp_local_port(w, listener).to_string()
+  let done : Channel[Bool] = Channel::new(1)
   scope(w, fn(s) {
     spawn(s, fn() {
       let fd = tcp_accept(w, listener)
@@ -622,13 +623,14 @@ test "relay mesh 409 retry shares the call deadline" (w : World) {
         let _ = tcp_write(w, fd, "HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\n\r\n")
         tcp_close(w, fd)
       }
-      sleep_ms(w, 650)
+      let _ = done.recv_timeout(2000L)
       tcp_close(w, listener)
     })
     let req = seep::MeetRequest::{role: .Dial, slot: Bytes::new(32), mac: None}
     let start = monotonic_ms()
     let result = dial_meet_ws(w, url, req, .MeshInbox, 50)
     let elapsed = monotonic_ms() - start
+    let _ = done.send(true)
     expect(elapsed < 145L, "409 retry exceeded total deadline: " + elapsed.to_string())
     expect(result is Err(RuntimeError::Conflict(msg)) && msg.contains("http_status=409"), "retain conflict diagnosis")
   })

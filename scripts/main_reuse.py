@@ -66,6 +66,8 @@ MACOS_EXCLUDED_FILES = frozenset({
     "scripts/test_prune_tmp_branches.py",
     "scripts/prune_actions_cache.py",
     "scripts/test_prune_actions_cache.py",
+    "scripts/test_main_reuse.py",
+    "scripts/test_c_passes.py",
 }) | FFMPEG_WORKFLOWS
 CAS_MACOS_RE = re.compile(
     r"pion-native-cas-macos-darwin-arm64-[0-9a-f]{16}-[0-9a-f]{16}-"

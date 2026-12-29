@@ -1819,7 +1819,14 @@ test "a trial whose PID the launch never told is not rolled back for another cop
 
 /// `apply-mac` of 801 over 800, the new build opened by `launch_801` (shell; `$1` the target): its exit code, and what
 /// was opened after it. The bundles and the state stay under `root`. Without `can_launch`, no launch succeeds.
-fn apply_801(root : String, launch_801 : String, can_launch : Bool = true) -> (Int, String) {
+/// With `compile_sample`, replaces the placeholder shell executable with a compiled binary that sleeps.
+fn apply_801(
+  root : String,
+  launch_801 : String,
+  can_launch : Bool = true,
+  compile_sample : Bool = false,
+  health_timeout_ms : String = "",
+) -> (Int, String) {
   let state_dir = join_path(root, "state")
   let target = join_path(root, "Sample.app")
   let staged = join_path(root, "stage-1-1/next.bundle")
@@ -1828,15 +1835,17 @@ fn apply_801(root : String, launch_801 : String, can_launch : Bool = true) -> (I
   let _ = updater_sys::mkdir_p(state_dir)
   write_sample_bundle(target, 800L)
   write_sample_bundle(staged, 801L)
-  let src = join_path(root, "up.c")
-  debug_assert(
-    updater_sys::write_text_atomic(src, "#include <unistd.h>\nint main(void) { sleep(20); return 0; }\n"),
-    "write up.c",
-  )
-  debug_assert(
-    updater_sys::spawn_wait("/usr/bin/cc", ["/usr/bin/cc", "-o", join_path(staged, "Contents/MacOS/Sample"), src]).unwrap_or(1) == 0,
-    "compile the new build",
-  )
+  if compile_sample {
+    let src = join_path(root, "up.c")
+    debug_assert(
+      updater_sys::write_text_atomic(src, "#include <unistd.h>\nint main(void) { sleep(20); return 0; }\n"),
+      "write up.c",
+    )
+    debug_assert(
+      updater_sys::spawn_wait("/usr/bin/cc", ["/usr/bin/cc", "-o", join_path(staged, "Contents/MacOS/Sample"), src]).unwrap_or(1) == 0,
+      "compile the new build",
+    )
+  }
   debug_assert(
     updater_sys::write_text_atomic(
       launcher,
@@ -1845,16 +1854,23 @@ fn apply_801(root : String, launch_801 : String, can_launch : Bool = true) -> (I
     "write launcher",
   )
   let _ = updater_sys::set_exec(launcher)
-  let rc = cmd_apply_mac([
-    "--target", target,
-    "--staged", staged,
-    "--state-dir", state_dir,
-    "--build", "801",
-    "--prev-build", "800",
-    "--reopen", "1",
-    "--require-signed", "0",
-    "--launch-cmd", if can_launch { launcher } else { join_path(root, "no-such-launcher") },
-  ])
+  let run = fn() -> Int {
+    cmd_apply_mac([
+      "--target", target,
+      "--staged", staged,
+      "--state-dir", state_dir,
+      "--build", "801",
+      "--prev-build", "800",
+      "--reopen", "1",
+      "--require-signed", "0",
+      "--launch-cmd", if can_launch { launcher } else { join_path(root, "no-such-launcher") },
+    ])
+  }
+  let rc = if health_timeout_ms.length() > 0 {
+    with_health_timeout(health_timeout_ms, run)
+  } else {
+    run()
+  }
   (rc, log)
 }
 
@@ -1898,7 +1914,7 @@ test "a failed trial that cannot be moved back is opened once more, and rolled b
   for after in ["exec sleep 20", "exit 3"] {
     let root = make_temp_root("mac-rollback-locked")
     let target = join_path(root, "Sample.app")
-    let (rc, log) = apply_801(root, FIRST_OPENING + "/usr/bin/chflags uchg \"$1\"\n" + after)
+    let (rc, log) = apply_801(root, FIRST_OPENING + "/usr/bin/chflags uchg \"$1\"\n" + after, health_timeout_ms="500")
     debug_assert(rc == 1, "the failed trial is reported")
     debug_assert(openings_of_801(root) == "first\nfree\n", "opened once more, the lock let go before: " + openings_of_801(root))
     debug_assert(!start_tells_quit(root) && sample_build(target) == "801", "still locked: the app stays open")
@@ -1918,7 +1934,7 @@ test "a failed trial with no good copy left is opened again, and later updates g
   let root = make_temp_root("mac-rollback-no-copy")
   let state_dir = join_path(root, "state")
   let target = join_path(root, "Sample.app")
-  let (rc, _) = apply_801(root, FIRST_OPENING + "rm -rf \"$root\"/state/backup-*/prev.bundle\nexec sleep 20")
+  let (rc, _) = apply_801(root, FIRST_OPENING + "rm -rf \"$root\"/state/backup-*/prev.bundle\nexec sleep 20", health_timeout_ms="500")
   debug_assert(rc == 1, "the failed trial is reported")
   debug_assert(openings_of_801(root) == "first\nfree\n", "opened again: " + openings_of_801(root))
   debug_assert(saved_phase_and_build(state_dir) == (updater_pkg::UpdatePhase::Idle, 801L), "the journal is settled")
@@ -1967,7 +1983,11 @@ test "a failed trial ends every process of the new build before the good one ope
   }
   let root = make_temp_root("mac-trial-unknown-process")
   // The new build runs in a process the helper is not told of; the one it knows is gone.
-  let (rc, log) = apply_801(root, "\"$1/Contents/MacOS/Sample\" >/dev/null 2>&1 &\nprintf %s $! > \"$1/../new.pid\"\nsleep 1")
+  let (rc, log) = apply_801(
+    root,
+    "\"$1/Contents/MacOS/Sample\" >/dev/null 2>&1 &\nprintf %s $! > \"$1/../new.pid\"\nsleep 1",
+    compile_sample=true,
+  )
   debug_assert(rc == 1, "the failed trial is reported")
   let new_pid = parse_nonneg_i64(updater_sys::read_file_text(join_path(root, "new.pid")).unwrap_or("")).unwrap_or(0L)
   debug_assert(new_pid > 0L, "the new build was started")
@@ -2002,12 +2022,13 @@ test "a health receipt written after the last look, before the lock is had, coun
     return
   }
   let root = make_temp_root("mac-trial-late-receipt")
-  // The lock is kept from `apply-mac` over the end of its 3 s wait, and the receipt written under it.
+  // The lock is kept from `apply-mac` over the end of its 600 ms wait, and the receipt written under it.
   let (rc, log) = apply_801(
     root,
-    "export pid=$$ state=\"$1/../state\"\nsleep 1\n/usr/bin/lockf -k \"$state/updater.lock\" /bin/sh -c 'sleep 3; " +
+    "export pid=$$ state=\"$1/../state\"\nsleep 0.15\n/usr/bin/lockf -k \"$state/updater.lock\" /bin/sh -c 'sleep 0.7; " +
     "printf \"{\\\"build\\\":801,\\\"pid\\\":$pid,\\\"nonce\\\":\\\"$INVAR_UPDATER_NONCE\\\",\\\"recordedAt\\\":1}\" > \"$state/health.json\"'\n" +
     "exec sleep 5",
+    health_timeout_ms="600",
   )
   debug_assert(rc == 0, "the update is reported healthy")
   debug_assert(sample_build(join_path(root, "Sample.app")) == "801" && opened_builds(log, wait=false) == "", "not rolled back")

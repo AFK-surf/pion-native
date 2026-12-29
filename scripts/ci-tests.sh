@@ -143,13 +143,15 @@ check_changes() {
 check() {
   ok_json "$PIONC" check --json . &&
     ok_json "$PIONC" check --json packages/aio/examples/echo &&
-    ok_json "$PIONC" check --json packages/aio/examples/fetch &&
+    ok_json "$PIONC" check --json packages/aio/examples/fetch || return 1
+  if [ "$(uname -s)" = Linux ]; then
     ok_json "$PIONC" check --json packages/whisper &&
-    ok_json "$PIONC" check --json packages/whisper/e2e/hear &&
-    ok_json "$PIONC" check --json packages/whisper/e2e/download &&
-    ok_json "$PIONC" check --json packages/whisper/e2e/start &&
-    ok_json "$PIONC" check --target wasm32 --json packages/gpu &&
-    ok_json "$PIONC" check --target wasm32 --json packages/gpu/wasm_smoke
+      ok_json "$PIONC" check --json packages/whisper/e2e/hear &&
+      ok_json "$PIONC" check --json packages/whisper/e2e/download &&
+      ok_json "$PIONC" check --json packages/whisper/e2e/start &&
+      ok_json "$PIONC" check --target wasm32 --json packages/gpu &&
+      ok_json "$PIONC" check --target wasm32 --json packages/gpu/wasm_smoke
+  fi
 }
 
 # No C is compiled for a check, so FFmpeg need not be there yet.
@@ -637,15 +639,15 @@ if [ -n "${CI_CC:-}" ]; then
     CI_CC=""
   fi
 fi
-start fmt check_fmt
 start check check
-start docs behind_hello run_docs
 if [ "$(uname -s)" = Linux ]; then
+  start fmt check_fmt
+  start docs behind_hello run_docs
   start release_tags check_release_tags
   start changes check_changes
+  start main_reuse python3 -B scripts/test_main_reuse.py
+  start c_passes python3 -B scripts/test_c_passes.py
 fi
-start main_reuse python3 -B scripts/test_main_reuse.py
-start c_passes python3 -B scripts/test_c_passes.py
 start web run_web
 run_release_publish() {
   "$PIONC" build -o "$DIR/pion-release" packages/pion_release &&

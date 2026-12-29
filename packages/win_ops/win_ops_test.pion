@@ -877,3 +877,27 @@ test "services off Windows" {
     expect_err(ensure_managed_parent_dir("x"), u, "parent")
   }
 }
+
+test "grant_app_container_read_exec_validation" {
+  expect_err(grant_app_container_read_exec(""), invalid("path is empty"), "empty")
+  expect_err(grant_app_container_read_exec(with_bytes("C:\\", [0], "a")), invalid("path contains a NUL byte"), "nul")
+  expect_err(
+    grant_app_container_read_exec(with_bytes("C:\\", [0xC0, 0x80], "")),
+    invalid("path is not valid Unicode text"),
+    "overlong",
+  )
+  expect_err(grant_app_container_read_exec(repeat("p", 32768)), invalid("path " + TOO_LONG), "too long")
+  expect_err(
+    grant_app_container_read_exec(repeat("p", 32766) + "😀"),
+    invalid("path " + TOO_LONG),
+    "too long, surrogate pair",
+  )
+  expect(stage_name(47L) == "ConvertStringSidToSidW", "stage 47")
+  expect(stage_name(48L) == "SetEntriesInAclW", "stage 48")
+  expect(stage_name(49L) == "SetSecurityInfo", "stage 49")
+  expect(stage_name(50L) == "FindFirstFileW / FindNextFileW", "stage 50")
+  if !is_supported() {
+    expect_err(grant_app_container_read_exec("C:\\Program Files\\Example\\Application.staging"), WinOpsError::Unsupported, "unsupported")
+    expect_err(grant_app_container_read_exec(repeat("p", 32767)), WinOpsError::Unsupported, "at the limit")
+  }
+}

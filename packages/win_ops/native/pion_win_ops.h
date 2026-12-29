@@ -558,8 +558,25 @@ int32_t pion_win_ops_run_elevated_raw(const uint8_t *exe, int64_t exe_len, const
 #define PION_WIN_OPS_STAGE_SCM 44
 #define PION_WIN_OPS_STAGE_SERVICE_DISPATCH 45
 #define PION_WIN_OPS_STAGE_SERVICE_STATUS 46
+#define PION_WIN_OPS_STAGE_SID 47
+#define PION_WIN_OPS_STAGE_SET_ENTRIES_IN_ACL 48
+#define PION_WIN_OPS_STAGE_SET_SECURITY_INFO 49
+#define PION_WIN_OPS_STAGE_FIND_FILE 50
 
 int32_t pion_win_ops_ensure_managed_parent_dir(const uint8_t *path, int64_t path_len, int64_t *out);
+// Grants ALL APPLICATION PACKAGES (S-1-15-2-1) and ALL RESTRICTED APPLICATION PACKAGES
+// (S-1-15-2-2) FILE_GENERIC_READ | FILE_GENERIC_EXECUTE (with OBJECT_INHERIT_ACE |
+// CONTAINER_INHERIT_ACE on directories) on `path` and, if `path` is a directory, recursively on
+// every subdirectory and file below it. Runs a read-only pre-scan of the whole tree before writing
+// any DACL, opening every entry with FILE_FLAG_OPEN_REPARSE_POINT and verifying both
+// GetFileInformationByHandle and GetFinalPathNameByHandleW against the expected canonical path
+// (both during pre-scan and immediately before SetSecurityInfo): any symbolic link, junction,
+// mount point, or parent-directory redirection fails closed with PION_WIN_OPS_E_REPARSE_POINT, and
+// any NULL DACL fails closed with PION_WIN_OPS_E_UNSAFE_ACL (PION_WIN_OPS_ACL_NO_DACL). Existing
+// ACEs for other principals (such as SYSTEM and Administrators) and DACL protection are preserved
+// while merging RX grants for S-1-15-2-1 / S-1-15-2-2, keeping the result compatible with
+// `pion_win_ops_verify_path_security(..., PION_WIN_OPS_POLICY_NON_ADMIN_READ_EXEC)`.
+int32_t pion_win_ops_grant_app_container_read_exec(const uint8_t *path, int64_t path_len, int64_t *out);
 // Pure. Returns 0 or BAD_*.
 int32_t pion_win_ops_check_service_name(const uint8_t *name, int64_t len);
 int32_t pion_win_ops_service_install_or_update(const uint8_t *name, int64_t len, const uint8_t *display,

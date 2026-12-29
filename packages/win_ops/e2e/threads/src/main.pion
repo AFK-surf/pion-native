@@ -329,7 +329,9 @@ fn v4_check(windows : Bool) -> Bool {
   let e = invalid("name contains a path separator")
   if !expect_err(win_ops::ServiceSession::start("a/b"), e) ||
   !expect_err(win_ops::service_delete("a\\b", 0L), e) ||
-  !expect_err(win_ops::ensure_managed_parent_dir(""), invalid("path is empty")) {
+  !expect_err(win_ops::ensure_managed_parent_dir(""), invalid("path is empty")) ||
+  !expect_err(win_ops::grant_app_container_read_exec(""), invalid("path is empty")) ||
+  !expect_err(win_ops::grant_app_container_read_exec(with_byte("C:\\", 0)), invalid("path contains a NUL byte")) {
     return false
   }
   if windows {
@@ -342,7 +344,8 @@ fn v4_check(windows : Bool) -> Bool {
   expect_err(win_ops::service_start_and_wait("s", -1L), u) &&
   expect_err(win_ops::service_delete("s", 1L), u) &&
   expect_err(win_ops::ServiceSession::start("s"), u) &&
-  expect_err(win_ops::ensure_managed_parent_dir("x"), u)
+  expect_err(win_ops::ensure_managed_parent_dir("x"), u) &&
+  expect_err(win_ops::grant_app_container_read_exec("C:\\Program Files\\Example"), u)
 }
 
 pub fn main(world : World) -> Int {

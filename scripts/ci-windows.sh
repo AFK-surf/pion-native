@@ -27,7 +27,7 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 DIR=$(cygpath -u "$1")
 T0=$(date +%s)
 STRICT="-std=c11 -O2 -Wall -Wextra -Werror"
-ALL_PKGS="gpu keyring sqlite opus aio tcp udp netwatch fs_ops audio_out updater_sys"
+ALL_PKGS="gpu keyring sqlite opus aio tcp udp netwatch fs_ops audio_out updater_sys win_ops"
 PKGS=$ALL_PKGS
 
 CC=""
@@ -269,6 +269,13 @@ keyring() {
 }
 # }}}
 
+# {{{ win_ops
+win_ops() {
+  build win_ops pion_win_ops_win_test win_ops -lwintrust -lcrypt32 -lshell32 -ladvapi32 -lole32 -luser32
+  "$DIR/win_ops.exe"
+}
+# }}}
+
 # {{{ sqlite
 sqlite() {
   local n=packages/sqlite/native d="$DIR/sqlite" pids=""
@@ -456,6 +463,12 @@ fi
 if has keyring; then
   start_for keyring keyring keyring
   package_submitted keyring
+fi
+# }}}
+# {{{ win_ops
+if has win_ops; then
+  start_for win_ops win_ops win_ops
+  package_submitted win_ops
 fi
 # }}}
 # {{{ sqlite

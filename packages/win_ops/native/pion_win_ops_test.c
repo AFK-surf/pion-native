@@ -2177,6 +2177,16 @@ static void test_service_inputs(void) {
     CHECK_EQ(pion_win_ops_service_install_or_update(n, 3, NULL, 0, NULL, 0, NULL, 0, NULL, 0, 1, out),
              PION_WIN_OPS_E_INVALID_INPUT);
     CHECK_EQ(pion_win_ops_ensure_managed_parent_dir(NULL, 0, out), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_win_ops_grant_app_container_read_exec(NULL, 0, out), PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(out[0], PION_WIN_OPS_FIELD_PATH * 16 + PION_WIN_OPS_BAD_EMPTY);
+    const uint8_t nul_p[] = {'C', ':', '\\', 0, 'a'};
+    CHECK_EQ(pion_win_ops_grant_app_container_read_exec(nul_p, (int64_t)sizeof nul_p, out),
+             PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(out[0], PION_WIN_OPS_FIELD_PATH * 16 + PION_WIN_OPS_BAD_NUL);
+    const uint8_t bad_u8[] = {'C', ':', '\\', 0xFF};
+    CHECK_EQ(pion_win_ops_grant_app_container_read_exec(bad_u8, (int64_t)sizeof bad_u8, out),
+             PION_WIN_OPS_E_INVALID_INPUT);
+    CHECK_EQ(out[0], PION_WIN_OPS_FIELD_PATH * 16 + PION_WIN_OPS_BAD_UTF8);
 #if !defined(_WIN32)
     CHECK_EQ(pion_win_ops_service_delete(n, 3, -1, out), PION_WIN_OPS_E_UNSUPPORTED);
     CHECK_EQ(pion_win_ops_service_start_and_wait(n, 3, 0, out), PION_WIN_OPS_E_UNSUPPORTED);
@@ -2185,6 +2195,7 @@ static void test_service_inputs(void) {
     CHECK_EQ(pion_win_ops_service_install_or_update(n, 3, NULL, 0, NULL, 0, n, 3, NULL, 0, 1, out),
              PION_WIN_OPS_E_UNSUPPORTED);
     CHECK_EQ(pion_win_ops_ensure_managed_parent_dir(n, 3, out), PION_WIN_OPS_E_UNSUPPORTED);
+    CHECK_EQ(pion_win_ops_grant_app_container_read_exec(n, 3, out), PION_WIN_OPS_E_UNSUPPORTED);
 #endif
 }
 

@@ -3121,7 +3121,7 @@ static int is_left_out(reader_t *r, const AVPacket *pkt) {
         return 0;
     }
     if (r->key_pos >= 0 && is_avi(r)) { // behind empty chunks that keyframe may come without its flag this time
-        r->passes = pkt->pos < r->key_pos;
+        r->passes = pkt->pos >= 0 && pkt->pos < r->key_pos;
         return r->passes;
     }
     int64_t ts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
@@ -6971,36 +6971,47 @@ static int rewind_edits(reader_t *r, int video) {
 }
 #endif
 
-// Goes by the index of a sound to what an AVI has of it at `us`, and returns that stream. <0: none has begun by then. One without
-// a packet is not asked: FFmpeg would read the whole file for it.
+// Goes by the index of a sound to what an AVI has at `us`. <0: none has begun by then. One without a packet is not asked: FFmpeg
+// would read the whole file for it.
 static int avi_by_sound(reader_t *r, int64_t us) {
-    for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
+    int rc = -1;
+    for (unsigned i = 0; rc < 0 && r->lost == 0 && i < r->fmt->nb_streams; i++) {
         AVStream *st = r->fmt->streams[i];
-        int64_t tick = av_rescale_q_rnd(us, AV_TIME_BASE_Q, st->time_base, AV_ROUND_DOWN);
         if (!reads_sound(r, (int)i) || avformat_index_get_entry(st, 0) == NULL) {
             continue;
         }
+        int64_t tick = av_rescale_q_rnd(us, AV_TIME_BASE_Q, st->time_base, AV_ROUND_DOWN);
         COUNT_SEEK();
-        if (avformat_seek_file(r->fmt, (int)i, INT64_MIN, tick, tick, AVSEEK_FLAG_ANY) >= 0) {
-            return (int)i;
-        }
+        rc = avformat_seek_file(r->fmt, (int)i, INT64_MIN, tick, tick, AVSEEK_FLAG_ANY);
     }
-    return -1;
+    return rc;
+}
+
+// When the first chunk of a stream of an AVI comes. The index counts the bytes of a sound whose header says how large a sample is,
+// which is then the block of its codec, as in PCM.
+static int64_t avi_begins_us(AVStream *st) {
+    const AVIndexEntry *first = avformat_index_get_entry(st, 0), *next = avformat_index_get_entry(st, 1);
+    int block = next != NULL && next->timestamp - first->timestamp == first->size ? FFMAX(st->codecpar->block_align, 1) : 1;
+    return near_us(first->timestamp / block, st->time_base);
 }
 
 // The beginning of an AVI whose first picture comes later than that, or behind empty chunks, or is no keyframe. Its index of the
-// pictures leads to nothing before the first keyframe, and behind a jump to a byte the demuxer counts on from where it was. So go to
-// where the sound begins, or to the first picture if that is no later. <0: the usual way leads to the beginning.
+// pictures leads to nothing before the first keyframe, and behind a jump to a byte the demuxer counts on from where it was. So go by
+// whatever begins first, to its first chunk. <0: the usual way leads to the beginning.
 static int avi_beginning(reader_t *r, AVStream *pictures) {
     const AVIndexEntry *first = avformat_index_get_entry(pictures, 0);
-    int64_t tick = first != NULL ? first->timestamp : 0;
-    if (first == NULL || ((first->flags & AVINDEX_KEYFRAME) != 0 && near_us(tick, pictures->time_base) <= r->start_us)) {
+    if (first == NULL || ((first->flags & AVINDEX_KEYFRAME) != 0 && avi_begins_us(pictures) <= r->start_us)) {
         return -1;
     }
-    int by = avi_by_sound(r, near_us(tick, pictures->time_base));
+    AVStream *lead = pictures;
+    for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
+        AVStream *st = r->fmt->streams[i];
+        if (reads_sound(r, (int)i) && avformat_index_get_entry(st, 0) != NULL && avi_begins_us(st) < avi_begins_us(lead)) {
+            lead = st;
+        }
+    }
     COUNT_SEEK();
-    return by >= 0 ? avformat_seek_file(r->fmt, by, 0, 0, INT64_MAX, AVSEEK_FLAG_ANY)
-                   : avformat_seek_file(r->fmt, pictures->index, INT64_MIN, tick, tick, AVSEEK_FLAG_ANY);
+    return avformat_seek_file(r->fmt, lead->index, 0, 0, INT64_MAX, AVSEEK_FLAG_ANY);
 }
 
 // Goes back to where the reader was when it was opened, so that all comes again that came then: sound may begin long before
@@ -7309,9 +7320,32 @@ static int seek_again(reader_t *r, int64_t to, const AVStream *st, const sight_t
     return rc;
 }
 
+// Whether the sound of an AVI has to begin at `sound`, before the keyframe `key` of `st`, which a jump to `to` leads to.
+static int avi_is_short(const AVStream *st, int64_t sound, int64_t to, const sight_t *key) {
+    return sound < to && key->key_dts != AV_NOPTS_VALUE && near_us(key->key_dts, st->time_base) > sound;
+}
+
+// Then goes to `sound`. The index of an AVI has every chunk: go to the picture there, keyframe or not. Those before `key` are left
+// out, or a whole group would be decoded for a cut that begins with a keyframe. Before the first picture only the sound knows the
+// way. What `look` saw is gone behind the first jump: where none leads back, go to `to` once more.
+static int avi_go_back(reader_t *r, AVStream *st, int64_t sound, int64_t to, const sight_t *key) {
+    int64_t tick = av_rescale_q(sound, AV_TIME_BASE_Q, st->time_base);
+    forget_end(r);
+    COUNT_SEEK();
+    int rc = avformat_seek_file(r->fmt, st->index, INT64_MIN, tick, tick, AVSEEK_FLAG_ANY);
+    rc = rc < 0 && r->lost == 0 ? avi_by_sound(r, sound) : rc;
+    rc = rc < 0 && r->lost == 0 ? to_beginning(r, st) : rc;
+    rc = rc < 0 && r->lost == 0 ? demux_seek(r, to) : rc;
+    if (rc >= 0) {
+        pass_until(r, st, key);
+    }
+    return rc;
+}
+
 // `go_to` found the pictures at `to`, but in the file some of the sound lies before them, in many a WMV by seconds: `s` says
-// how much. Goes back until all of that is there, or no more comes. The pictures begin where they did.
-static int go_back(reader_t *r, AVStream *base, const AVStream *st, int64_t to, int64_t heard, sight_t s) {
+// how much. Goes back until all of that is there, or no more comes. The pictures begin where they did. In an AVI the sound that is
+// there may still have to begin at `sound`.
+static int go_back(reader_t *r, AVStream *base, AVStream *st, int64_t to, int64_t heard, int64_t sound, sight_t s) {
     const sight_t key = s;
     int64_t best = to, by = s.back_us;
     int first = 0, here = 1, last = 0; // `best` is the first place in the file; the demuxer is there; nothing lies farther back
@@ -7352,6 +7386,9 @@ static int go_back(reader_t *r, AVStream *base, const AVStream *st, int64_t to, 
     give_up(r, none, heard);
     for (int i = 0; i < 64; i++) {
         r->vains[i] += (none & stream_bit(i)) != 0 && r->vains[i] < LOOK_VAINLY;
+    }
+    if (!first && st != NULL && avi_is_short(st, sound, best, &key)) {
+        return avi_go_back(r, st, sound, best, &key);
     }
     int rc = 0;
     if (!here || !s.whole) {
@@ -7485,20 +7522,6 @@ static int64_t avi_seek_us(const reader_t *r, const AVStream *video, int64_t ts,
     return FFMAX(r->start_us, near_us(tick, video->time_base));
 }
 
-// `go_to` found the keyframe `key` of the pictures `st`, but the sound has to begin at `sound`, before that. The index of an AVI
-// has every chunk: go to the picture there, keyframe or not. Those before `key` are left out, or a whole group would be
-// decoded for a cut that begins with a keyframe. Before the first picture only the sound knows the way.
-static int avi_go_back(reader_t *r, AVStream *st, int64_t sound, const sight_t *key) {
-    int64_t tick = av_rescale_q(sound, AV_TIME_BASE_Q, st->time_base);
-    forget_end(r);
-    COUNT_SEEK();
-    int rc = avformat_seek_file(r->fmt, st->index, INT64_MIN, tick, tick, AVSEEK_FLAG_ANY);
-    rc = rc < 0 ? avi_by_sound(r, sound) : rc;
-    rc = rc < 0 ? to_beginning(r, st) : rc;
-    pass_until(r, st, key);
-    return rc;
-}
-
 // Puts the demuxer where all that is shown at `ts` can be decoded, and all that is heard from `heard` on is still to come
 // (UNKNOWN: only pictures are wanted). That is the beginning if `ts` is no later than where the stream begins that FFmpeg goes
 // by, else a keyframe. The reader then drops what comes too early. Containers without an index (MPEG-TS) seek to some packet
@@ -7529,7 +7552,7 @@ static int go_to(reader_t *r, int64_t ts, int64_t heard) {
             ts = FFMAX(ts - lead, FFMIN(ts, r->start_us));
         }
     }
-    int64_t limit = ts, sound = ts;
+    int64_t limit = ts, sound = INT64_MAX;
     if (hears && base != NULL && index == r->video.index && is_avi(r)) {
         sound = avi_seek_us(r, base, ts, heard);
     }
@@ -7563,7 +7586,7 @@ static int go_to(reader_t *r, int64_t ts, int64_t heard) {
             }
             look(r, base, NULL, 0, heard, NULL, &s);
         }
-        return s.lacks ? go_back(r, base, NULL, ts, heard, s) : s.whole ? rc : seek_again(r, ts, NULL, &s, &s);
+        return s.lacks ? go_back(r, base, NULL, ts, heard, sound, s) : s.whole ? rc : seek_again(r, ts, NULL, &s, &s);
     }
     if (st->start_time != AV_NOPTS_VALUE) {
         int64_t first = near_us(st->start_time, st->time_base);
@@ -7590,10 +7613,10 @@ static int go_to(reader_t *r, int64_t ts, int64_t heard) {
         }
         if (due) {
             r->went = WENT_ELSEWHERE;
-            if (!s.lacks && sound < to && near_us(s.key_dts, st->time_base) > sound) { // what `look` saw is gone by then
-                return avi_go_back(r, st, sound, &s) >= 0 ? 0 : seek_again(r, to, NULL, &s, &s);
+            if (s.lacks) {
+                return go_back(r, base, st, to, heard, sound, s);
             }
-            return s.lacks ? go_back(r, base, st, to, heard, s) : s.whole ? 0 : seek_again(r, to, NULL, &s, &s);
+            return avi_is_short(st, sound, to, &s) ? avi_go_back(r, st, sound, to, &s) : s.whole ? 0 : seek_again(r, to, NULL, &s, &s);
         }
         if (at_start) {
             break;

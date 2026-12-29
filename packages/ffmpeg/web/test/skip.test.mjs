@@ -428,7 +428,7 @@ test('a decoder outside learns where an edit list goes on elsewhere, and whether
     [[[400, 1200], [400, 0], [400, 1000]], true, [0, 0]],
     [[[400, 0], [400, 3000]], false, [2]],
     [[[400, 4400], [400, 0]], false, [0]],
-    [[[800, 1600]], false, []], // a single one, with a key picture in it
+    [[[800, 1600]], true, []], // a single one, with a key picture in it
   ]) {
     const name = JSON.stringify(edits);
     const film = new Film(new Uint8Array(withEdits(blob.bytes, edits)));
@@ -440,10 +440,13 @@ test('a decoder outside learns where an edit list goes on elsewhere, and whether
     assert.deepEqual(read(film, lengthUs).filter(({ anew }) => anew).map(secondOf), from, name);
   }
 
-  const reader = ff.openReader(film(twoClips(withEdits(blob.bytes, [[400, 0], [400, 1200]]))), { audio: false });
-  const { severalRanges, rangesStandAlone } = reader.config(0);
-  reader.close();
-  assert.deepEqual([severalRanges, rangesStandAlone], [true, false]);
+  // The browser gets the headers of the first clip alone, however many ranges there are; the second may have the same.
+  for (const [edits, change, standAlone] of [[[[400, 0], [400, 1200]], undefined, false], [[[6000, 0]], undefined, false], [[[6000, 0]], (entry) => entry, true]]) {
+    const reader = ff.openReader(film(twoClips(withEdits(blob.bytes, edits), undefined, change)), { audio: false });
+    const { severalRanges, rangesStandAlone } = reader.config(0);
+    reader.close();
+    assert.deepEqual([severalRanges, rangesStandAlone], [edits.length > 1, standAlone], `${JSON.stringify(edits)} of two clips`);
+  }
 });
 
 test('looking up cuts in one reader keeps the B pictures read past a cut, and can go back or jump ahead', () => {

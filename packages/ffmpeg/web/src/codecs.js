@@ -160,9 +160,9 @@ async function fullRangeLevels(annex = false) {
  * range come squashed.
  */
 export async function decoderFor(stream, config) {
-  // The browser would fail where an edit list goes on with a picture that it cannot start with, and an export would start
-  // again with FFmpeg after having made all before it.
-  if (config?.severalRanges && !config.rangesStandAlone && !stream.onlyBrowser) return null;
+  // The browser would fail where an edit list goes on with a picture that it cannot start with, or a clip that needs headers
+  // of its own begins, and an export would start again with FFmpeg after having made all before it.
+  if (config?.rangesStandAlone === false && !stream.onlyBrowser) return null;
   if (typeof VideoDecoder === 'undefined') return null;
   const name = named(stream, config);
   if (name === null) return null;

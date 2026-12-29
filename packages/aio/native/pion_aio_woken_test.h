@@ -1469,10 +1469,12 @@ static void waits_in_a_row(fjob *j) {
     pion_aio_test_quick(1);
     IS(__wrap_pion_chan_send(j->in, v), 1);
   }
+  if (j->nth == 2) pion_aio_test_tick(0); /* nobody goes on behind this one */
   j->got = v;
 }
 static void sends_in_a_row(fjob *j) {
   IS(g_waits, 3);
+  pion_aio_test_tick(1000); /* turns are short here, however long the machine takes for them: else the second value goes to the second one (`long_way`) */
   pion_aio_task_cancel(j[-2].id); /* so it stands in line, before the one that is woken now */
   pion_aio_test_quick(0);
   for (int i = 1; i <= 2; i++) IS(__wrap_pion_chan_send(j->in, i), 1);

@@ -1,0 +1,10 @@
+[package]
+name = "aio_e2e_mix"
+version = "0.1.0"
+
+[dependencies]
+aio = { path = "../.." }
+os = { std = true }
+
+[link]
+c_sources = ["../fibers/native/foreign.c"]

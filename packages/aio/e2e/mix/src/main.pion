@@ -1,0 +1,849 @@
+///| Everything at once, at random. Tasks take locks in several ways, pass values on, wait for each other, for plain threads and for the
+///| clock, open groups in groups, cancel each other, keep their thread until another task did something, let go of what waits as it goes, and
+///| talk through sockets. What has to hold all the same: whoever has a lock is alone with it, nothing is lost or comes twice or out of its order,
+///| each task keeps what is its own, and each round comes to its end. None of that asks for more than threads give, so the same program has
+///| to hold with a thread for each task too.
+///|
+///| It is run by hand, for some minutes, by whoever changes how tasks wait or who goes on next:
+///|
+///|     pionc build -o mix packages/aio/e2e/mix && PION_AIO_TASKS=fibers MIX_SECONDS=60 ./mix
+///|
+///| With `PION_AIO_TASKS=fibers` the tasks of Linux wait with epoll, and with `MIX_BACKEND=fibers` with io_uring where that is allowed. What fails
+///| says the seed of its round. That makes the same tasks again (`MIX_SEED`, `MIX_CORES`), but not the same moments: run it more than once.
+///|
+///| For AddressSanitizer in all that is C, let `CC` name a script with `exec cc -fsanitize=address,undefined -fno-sanitize-recover=undefined -g "$@"`
+///| as you build it, with a `PION_CACHE_DIR` of its own, and run it with `ASAN_OPTIONS=detect_stack_use_after_return=0`.
+///|
+///| - MIX_SECONDS, 10. MIX_SEED, 0: any. MIX_CORES, 0: 1, 2 and 4 by turns.
+///| - MIX_ROUND_MS, 30000: a round that takes longer has a task that waits for ever. The program ends with what each of them waits for.
+///| - MIX_TELL_MS, 1000: tells of a round in which one waited that long for a `Mutex`, or one was free for half of that though somebody wanted it.
+///| - MIX_WITHOUT: the letters of what is left out (`act`), to find out what a failure needs.
+
+import "aio"
+import "os"
+
+extern "C" fn foreign_count() -> Int
+extern "C" fn foreign_thread() -> Int64
+extern "C" fn foreign_nap(ms : Int) -> Int
+extern "C" fn foreign_thing(nr : Int64, out : Ptr) -> Unit
+extern "C" fn foreign_things(what : Int) -> Int64
+
+#thread_local
+let MINE : AtomicInt = AtomicInt::new(0)
+
+let SEED : AtomicInt = AtomicInt::new(0)
+
+let ROUND : AtomicInt = AtomicInt::new(0)
+
+let FILES : AtomicInt = AtomicInt::new(0)
+
+fn expect(ok : Bool, what : String) -> Unit {
+  if !ok {
+    panic(what + " (seed " + SEED.load().to_string() + ", round " + ROUND.load().to_string() + ")")
+  }
+}
+
+fn must[T](r : Result[T, aio::IoError], what : String) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(what + ": " + e.message() + " (seed " + SEED.load().to_string() + ", round " + ROUND.load().to_string() + ")")
+  }
+}
+
+fn thread() -> Int64 { unsafe { foreign_thread() } }
+
+fn nap_in_c(ms : Int) -> Unit {
+  let _ = unsafe { foreign_nap(ms) }
+}
+
+struct Thing {
+  priv nr : Int64
+  priv not_nr : Int64
+}
+
+/// An object of a C library: as it goes it sleeps for 1 ms, and nothing else may happen at its thread meanwhile.
+fn thing(nr : Int) -> Thing {
+  let out : Array[Option[Thing]] = [None]
+  unsafe { foreign_thing(nr.to_int64(), array_data_ptr(out)) }
+  match out[0] {
+    Some(t) => t
+    None => panic("no thing")
+  }
+}
+
+/// The same numbers again for the same seed.
+struct Dice {
+  mut x : UInt64
+}
+
+fn dice(seed : Int) -> Dice {
+  let d = Dice::{ x: seed.to_int64().to_uint64() * 0x9e3779b97f4a7c15UL + 88172645463325252UL }
+  for _ in 0..<4 {
+    let _ = below(d, 2)
+  }
+  d
+}
+
+fn below(d : Dice, n : Int) -> Int {
+  let mut x = d.x
+  x = x ^ (x << 13)
+  x = x ^ (x >> 7)
+  x = x ^ (x << 17)
+  d.x = x
+  ((x >> 11) % n.to_int64().to_uint64()).to_int64().to_int()
+}
+
+fn compute(us : Int) -> Unit {
+  let until = clock_monotonic_us() + us.to_int64()
+  while clock_monotonic_us() < until {
+    ()
+  }
+}
+
+struct Ask {
+  v : Int
+  back : Channel[Int]
+}
+
+/// What the tasks of one round share.
+struct All {
+  io : aio::Io
+  id : String // of this run, for the names of its files
+  keeps : Bool // whether others go on while one keeps its thread for good
+  without : String
+  locks : ImmArray[Mutex[Int]]
+  soft : ImmArray[aio::Lock[Int]]
+  inside : ImmArray[AtomicInt] // first those of `locks`, then those of `soft`
+  had : ImmArray[AtomicInt]
+  never : Channel[Int]
+  asks : Channel[Ask]
+  tasks : AtomicInt // so many may still begin
+  wanted : ImmArray[AtomicInt] // so many wait for each of `locks`
+  longest : AtomicInt // anybody waited for one of them, µs
+  others : AtomicInt // so often others had that one meanwhile
+  free : AtomicInt // so long one was free though somebody waited for it, µs
+  did : AtomicInt
+}
+
+/// Before a wait for the lock `i`: when that was, and how often somebody had it so far.
+fn wants(a : All, i : Int) -> (Int64, Int) {
+  let _ = a.wanted[i].fetch_add(1)
+  (clock_monotonic_us(), a.had[i].load())
+}
+
+fn waited(a : All, i : Int, since : (Int64, Int)) -> Unit {
+  let _ = a.wanted[i].fetch_add(-1)
+  let (from, had) = since
+  let us = (clock_monotonic_us() - from).to_int()
+  if us > a.longest.load() {
+    a.longest.store(us)
+    a.others.store(a.had[i].load() - had)
+  }
+}
+
+/// A plain thread that looks how long a lock is free while somebody waits for it: whoever was forgotten gets it all the same once the next
+/// one lets go of it, so nothing else would tell.
+fn sees(a : All, over : AtomicInt) -> Unit {
+  let n = a.locks.length()
+  let since = Array::make(n, 0L)
+  let had = Array::make(n, 0)
+  while over.load() == 0 {
+    nap_in_c(5)
+    let now = clock_monotonic_us()
+    for i in 0..<n {
+      let k = a.had[i].load()
+      if a.wanted[i].load() == 0 || a.inside[i].load() != 0 || k != had[i] || since[i] == 0L {
+        since[i] = now
+        had[i] = k
+      } else if (now - since[i]).to_int() > a.free.load() {
+        a.free.store((now - since[i]).to_int())
+      }
+    }
+  }
+}
+
+/// With the lock `i`, or the soft one behind all of those. What it does there takes only locks that come behind that one.
+fn within(a : All, d : Dice, i : Int, depth : Int) -> Unit {
+  expect(a.inside[i].fetch_add(1) == 0, "alone in there")
+  match below(d, 16) {
+    0 => must(a.io.sleep(below(d, 2).to_int64()), "sleep with a lock")
+    1 | 2 => if depth < 3 { act(a, d, i + 1, depth + 1) }
+    3 => compute(below(d, 300))
+    4 => nap_in_c(1)
+    _ => ()
+  }
+  expect(a.inside[i].fetch_add(-1) == 1, "still alone")
+  let _ = a.had[i].fetch_add(1)
+}
+
+fn locks(a : All, d : Dice, from : Int, depth : Int) -> Unit {
+  let n = a.locks.length()
+  if from >= n {
+    return
+  }
+  let i = from + below(d, n - from)
+  let m = a.locks[i]
+  let t = wants(a, i)
+  match below(d, 6) {
+    0 | 1 => {
+      let v = m.lock()
+      waited(a, i, t)
+      within(a, d, i, depth)
+      m.unlock(v + 1)
+    }
+    2 => {
+      let v = m.lock()
+      waited(a, i, t)
+      within(a, d, i, depth)
+      m.set(v + 1)
+      m.unlock()
+    }
+    3 => m.with_lock(fn(v) {
+      waited(a, i, t)
+      within(a, d, i, depth)
+      m.set(v + 1)
+    })
+    4 => m.update(fn(v) {
+      waited(a, i, t)
+      within(a, d, i, depth)
+      v + 1
+    })
+    _ => {
+      let _ = m.replace_with(fn(v) {
+        waited(a, i, t)
+        within(a, d, i, depth)
+        (v + 1, v)
+      })
+    }
+  }
+}
+
+fn soft(a : All, d : Dice, from : Int, depth : Int) -> Unit {
+  let n = a.locks.length()
+  let low = if from > n { from - n } else { 0 }
+  if low >= a.soft.length() {
+    return
+  }
+  let i = low + below(d, a.soft.length() - low)
+  must(a.io.lock(a.soft[i], fn(v) {
+    within(a, d, n + i, depth)
+    (v + 1, ())
+  }), "lock")
+}
+
+fn begins(a : All, g : Option[Scope], move f : () -> Unit) -> Bool {
+  if a.tasks.fetch_add(-1) <= 0 {
+    return false
+  }
+  must(a.io.start(g, f), "start")
+  true
+}
+
+/// Some of those that pass values on stay at one thread for that.
+fn at_one(bound : Bool, f : (() -> Unit) -> Unit) -> Unit {
+  if bound {
+    aio::on_one_thread(fn() {
+      let at = thread()
+      f(fn() { expect(thread() == at, "at one thread") })
+    })
+  } else {
+    f(fn() { () })
+  }
+}
+
+/// Some tasks send, and some take. Each value comes once, and those of one sender in their order.
+fn passes(a : All, d : Dice) -> Unit {
+  let ch : Channel[Int] = Channel::new([0, 1, 1, 2, 8, 100][below(d, 6)])
+  let each = [1, 5, 50, 300][below(d, 4)]
+  let senders = 1 + below(d, 3)
+  let takers = 1 + below(d, 3)
+  if a.tasks.load() < senders + takers + 20 {
+    return
+  }
+  let left = AtomicInt::new(senders)
+  let count = AtomicInt::new(0)
+  let sum = AtomicInt::new(0)
+  a.io.group(fn(g) {
+    for s in 0..<senders {
+      let way = below(d, 4)
+      let bound = below(d, 4) == 0
+      must(a.io.start(g, fn() { at_one(bound, fn(still) {
+        for i in 1..=each {
+          still()
+          let v = s * 1000000 + i
+          match way {
+            0 | 1 => expect(ch.send(v), "send")
+            2 => expect(must(a.io.put(ch, v), "put"), "put")
+            _ => {
+              while !(ch.try_send(v) is Ok(true)) {
+                must(a.io.sleep(0L), "let others go first")
+              }
+            }
+          }
+        }
+        still()
+        if left.fetch_add(-1) == 1 {
+          ch.close()
+        }
+      }) }), "sender")
+    }
+    for _ in 0..<takers {
+      let way = below(d, 4)
+      let bound = below(d, 4) == 0
+      must(a.io.start(g, fn() { at_one(bound, fn(still) {
+        let last = [0, 0, 0]
+        let mut on = true
+        while on {
+          let v = match way {
+            0 => ch.recv().unwrap_or(-1)
+            1 => must(a.io.take(ch), "take").unwrap_or(-1)
+            2 => match ch.recv_timeout(1L) {
+              Ok(Some(v)) => v
+              Ok(None) => -1
+              Err(_) => -2
+            }
+            _ => match ch.try_recv() {
+              Ok(Some(v)) => v
+              Ok(None) => -1
+              Err(_) => {
+                must(a.io.sleep(0L), "let others go first")
+                -2
+              }
+            }
+          }
+          still()
+          if v == -1 {
+            on = false
+          } else if v >= 0 {
+            let s = v / 1000000
+            let i = v % 1000000
+            expect(i > last[s], "in their order: " + i.to_string() + " behind " + last[s].to_string())
+            last[s] = i
+            let _ = count.fetch_add(1)
+            let _ = sum.fetch_add(i)
+          }
+        }
+      }) }), "taker")
+    }
+  })
+  expect(count.load() == senders * each && sum.load() == senders * each * (each + 1) / 2, "each comes once: " + count.load().to_string() + " of " + (senders * each).to_string())
+}
+
+fn asks(a : All, d : Dice) -> Unit {
+  let back : Channel[Int] = Channel::new(1)
+  let v = below(d, 1000)
+  expect(a.asks.send(Ask::{ v: v, back: back }), "ask")
+  expect(back.recv() == Some(v + 1), "the answer")
+}
+
+/// One keeps its thread until another one has done something. That one may sleep before, and take a lock.
+fn keeps(a : All, d : Dice, from : Int, depth : Int) -> Unit {
+  if !a.keeps {
+    return
+  }
+  let go = AtomicInt::new(0)
+  let sleeps = below(d, 3)
+  let blocks = below(d, 2) == 0
+  let seed = below(d, 1000000)
+  a.io.group(fn(g) {
+    let first = below(d, 2) == 0
+    let until = fn() {
+      while go.load() == 0 {
+        if blocks {
+          nap_in_c(1)
+        }
+      }
+    }
+    if first {
+      must(a.io.start(g, until), "one that keeps its thread")
+    }
+    must(a.io.start(g, fn() {
+      if sleeps > 0 {
+        must(a.io.sleep(sleeps.to_int64()), "sleep")
+      }
+      if depth < 2 {
+        locks(a, dice(seed), from, 3)
+      }
+      go.store(1)
+    }), "the other one")
+    if !first {
+      must(a.io.start(g, until), "one that keeps its thread")
+    }
+  })
+}
+
+fn group(a : All, d : Dice, from : Int, depth : Int) -> Unit {
+  if depth >= 3 {
+    return
+  }
+  a.io.group(fn(g) {
+    for _ in 0..<1 + below(d, 4) {
+      let seed = 1 + below(d, 1000000000)
+      let steps = 1 + below(d, 6)
+      if !begins(a, g, fn() { task(a, seed, from, depth + 1, steps) }) {
+        break
+      }
+    }
+    for _ in 0..<below(d, 3) {
+      act(a, d, from, depth + 1)
+    }
+  })
+}
+
+fn how_it_ended[T](r : Result[T, aio::IoError]) -> String {
+  match r {
+    Ok(_) => "went on"
+    Err(aio::IoError::Canceled) => "canceled"
+    Err(e) => e.message()
+  }
+}
+
+/// Something that never comes.
+fn waits_long(a : All, what : Int, full : Channel[Int], held : aio::Lock[Int]) -> String {
+  match what {
+    0 => how_it_ended(a.io.sleep(100000L))
+    1 => how_it_ended(a.io.take(a.never))
+    2 => how_it_ended(a.io.put(full, 2))
+    _ => how_it_ended(a.io.lock(held, fn(v) { (v + 1, ()) }))
+  }
+}
+
+fn stops(a : All, d : Dice) -> Unit {
+  let held : aio::Lock[Int] = aio::Lock::new(0)
+  must(a.io.lock(held, fn(v) {
+    stops_some(a, d, held)
+    (v, ())
+  }), "a lock of its own")
+  expect(must(a.io.lock(held, fn(v) { (v, v) }), "it again") == 0, "nobody else had that lock")
+}
+
+fn stops_some(a : All, d : Dice, held : aio::Lock[Int]) -> Unit {
+  let full : Channel[Int] = Channel::new(1)
+  let _ = full.send(1)
+  let what = below(d, 4)
+  let pause = below(d, 4)
+  if a.tasks.fetch_add(-1) <= 0 {
+    return
+  }
+  a.io.group(fn(g) {
+    let f = must(a.io.concurrent(g, fn() { waits_long(a, what, full, held) }), "one to cancel")
+    if pause > 0 {
+      must(a.io.sleep((pause - 1).to_int64()), "sleep")
+    }
+    let r = a.io.cancel(f)
+    expect(r == "canceled", "a cancel: " + r)
+  })
+  if below(d, 3) == 0 && a.tasks.fetch_add(-4) > 4 {
+    let n = AtomicInt::new(0)
+    a.io.group(fn(g) {
+      for i in 0..<4 {
+        must(a.io.start(g, fn() {
+          expect(waits_long(a, i, full, held) == "canceled", "a cancel of all")
+          let _ = n.fetch_add(1)
+        }), "one of some to cancel")
+      }
+      if pause > 1 {
+        must(a.io.sleep((pause - 2).to_int64()), "sleep")
+      }
+      a.io.cancel_group(g)
+    })
+    expect(n.load() == 4, "all of them")
+  }
+}
+
+fn stays(a : All, d : Dice, from : Int, depth : Int) -> Unit {
+  aio::on_one_thread(fn() {
+    let at = thread()
+    for _ in 0..<1 + below(d, 3) {
+      match below(d, 4) {
+        0 => must(a.io.sleep(1L), "sleep")
+        1 => must(a.io.sleep(0L), "sleep")
+        2 => locks(a, d, from, 3)
+        _ => act(a, d, from, depth + 1)
+      }
+      expect(thread() == at, "at one thread")
+    }
+  })
+}
+
+fn releases(a : All, d : Dice) -> Unit {
+  let nr = 100 + below(d, 100000)
+  let one = thing(nr)
+  if below(d, 2) == 0 {
+    must(a.io.sleep(0L), "sleep")
+  }
+  expect(one.nr == nr.to_int64() && one.not_nr == (-1 - nr).to_int64(), "what lies in it")
+}
+
+/// Another one sends back what comes, until nothing more does.
+fn echoes(a : All, l : aio::Listener) -> Unit {
+  let c = must(a.io.accept(l), "accept")
+  let b = Bytes::new(2000)
+  let mut on = true
+  while on {
+    let n = must(a.io.recv(c, b), "recv")
+    if n == 0 {
+      on = false
+    } else {
+      must(a.io.send(c, b, len=n), "send back")
+    }
+  }
+}
+
+fn talks(a : All, d : Dice) -> Unit {
+  if a.tasks.fetch_add(-1) <= 0 {
+    return
+  }
+  let l = must(a.io.listen("127.0.0.1", 0), "listen")
+  let port = must(a.io.port(l), "port")
+  a.io.group(fn(g) {
+    must(a.io.start(g, fn() { echoes(a, l) }), "echo")
+    let c = must(a.io.connect("127.0.0.1", port), "connect")
+    for _ in 0..<below(d, 6) {
+      let n = 1 + below(d, 5000)
+      let b = Bytes::new(n)
+      let first = below(d, 200)
+      for i in 0..<n {
+        b[i] = ((first + i * 7) % 251).to_byte()
+      }
+      must(a.io.send(c, b), "send")
+      let back = Bytes::new(n)
+      let mut at = 0
+      while at < n {
+        let got = must(a.io.recv(c, back, from=at), "recv what comes back")
+        expect(got > 0, "all of it")
+        at = at + got
+      }
+      expect(back == b, "what was sent")
+    }
+    must(a.io.shutdown_send(c), "shutdown_send")
+    expect(must(a.io.recv(c, Bytes::new(1)), "the end") == 0, "the end")
+  })
+}
+
+fn times(a : All, d : Dice) -> Unit {
+  let ms = below(d, 4)
+  let from = clock_monotonic_us()
+  expect(a.never.recv_timeout(ms.to_int64()) is Err(_), "nothing comes")
+  expect(clock_monotonic_us() - from >= (ms * 1000 - 1000).to_int64(), "not before its time")
+}
+
+fn blocks(a : All, d : Dice) -> Unit {
+  let ms = below(d, 3)
+  expect(must(a.io.blocking(fn() {
+    nap_in_c(ms)
+    ms + 1
+  }), "blocking") == ms + 1, "what it returned")
+}
+
+/// What others work out for this one.
+fn futures(a : All, d : Dice, from : Int, depth : Int) -> Unit {
+  if depth >= 3 || a.tasks.fetch_add(-2) <= 2 {
+    return
+  }
+  let x = below(d, 1000)
+  let seed = below(d, 1000000000)
+  let ms = below(d, 3)
+  a.io.group(fn(g) {
+    let one = must(a.io.concurrent(g, fn() {
+      act(a, dice(seed), from, depth + 1)
+      x + 1
+    }), "concurrent")
+    let two = a.io.async(g, fn() {
+      must(a.io.sleep(ms.to_int64()), "sleep")
+      x + 2
+    })
+    if below(d, 2) == 0 {
+      act(a, d, from, depth + 1)
+    }
+    expect(a.io.wait(two) == x + 2 && a.io.wait(one) == x + 1, "what they worked out")
+  })
+}
+
+fn files(a : All, d : Dice) -> Unit {
+  let path = "mix-" + a.id + "-" + FILES.fetch_add(1).to_string() + ".tmp"
+  let f = must(a.io.open_file(path, write=true, truncate=true), "open a file")
+  let n = 1 + below(d, 9000)
+  let b = Bytes::new(n)
+  let first = below(d, 200)
+  for i in 0..<n {
+    b[i] = ((first + i * 7) % 251).to_byte()
+  }
+  must(a.io.write_at(f, 3L, b), "write")
+  if below(d, 8) == 0 {
+    must(a.io.sync(f), "sync")
+  }
+  let back = Bytes::new(n)
+  expect(must(a.io.read_at(f, 3L, back), "read") == n && back == b, "what was written")
+  expect(must(a.io.read_at(f, (n + 3).to_int64(), back), "the end") == 0, "nothing behind it")
+  a.io.close_file(f)
+  must(a.io.delete_file(path), "delete")
+}
+
+/// Many timers in one batch. Some are canceled, and some are still under way when it closes.
+fn batch(a : All, d : Dice) -> Unit {
+  let b = must(a.io.batch(ops=8, buf_size=16), "batch")
+  let n = 1 + below(d, 8)
+  let seen : Array[Bool] = []
+  for i in 0..<n {
+    let op = must(b.timer(below(d, 4).to_int64(), tag=i.to_int64()), "timer")
+    seen.push(false)
+    if below(d, 4) == 0 {
+      b.cancel(op)
+    }
+  }
+  if below(d, 4) == 0 {
+    b.close()
+    return
+  }
+  while b.pending() > 0 {
+    for e in must(b.wait(), "wait") {
+      expect(!seen[e.tag.to_int()], "each ends once")
+      seen[e.tag.to_int()] = true
+      match e.event {
+        aio::Event::Elapsed(Ok(_)) | aio::Event::Elapsed(Err(aio::IoError::Canceled)) => ()
+        _ => expect(false, "how a timer ended")
+      }
+    }
+  }
+  for one in seen {
+    expect(one, "each ends")
+  }
+  b.close()
+}
+
+/// One thing. It takes no lock before `from`, since whoever waits for this one may have that.
+fn act(a : All, d : Dice, from : Int, depth : Int) -> Unit {
+  let _ = a.did.fetch_add(1)
+  let _ = unsafe { foreign_count() } // an object that is about to go at this thread would see that
+  let (what, letter) = match below(d, 34) {
+    0 | 1 | 2 | 3 | 4 | 5 => (0, "m")
+    6 | 7 => (1, "l")
+    8 | 9 => (2, "p")
+    10 | 11 => (3, "a")
+    12 => (4, "k")
+    13 | 14 => (5, "g")
+    15 | 16 => (6, "c")
+    17 => (7, "o")
+    18 | 19 => (8, "r")
+    20 => (9, "s")
+    21 => (10, "t")
+    22 => (11, "b")
+    23 | 24 => (12, "z")
+    25 => (13, "n")
+    26 => (14, "h")
+    27 | 28 => (16, "w")
+    29 => (17, "f")
+    30 => (18, "y")
+    _ => (15, "u")
+  }
+  if a.without.contains(letter) {
+    return
+  }
+  match what {
+    0 => locks(a, d, from, depth)
+    1 => soft(a, d, from, depth)
+    2 => passes(a, d)
+    3 => asks(a, d)
+    4 => keeps(a, d, from, depth)
+    5 => group(a, d, from, depth)
+    6 => stops(a, d)
+    7 => if depth < 3 { stays(a, d, from, depth) }
+    8 => releases(a, d)
+    9 => talks(a, d)
+    10 => times(a, d)
+    11 => blocks(a, d)
+    12 => must(a.io.sleep(below(d, 3).to_int64()), "sleep")
+    13 => nap_in_c(below(d, 3))
+    14 => if below(d, 4) == 0 { compute(1000 * below(d, 50)) }
+    16 => futures(a, d, from, depth)
+    17 => files(a, d)
+    18 => batch(a, d)
+    _ => compute(below(d, 60))
+  }
+}
+
+fn task(a : All, seed : Int, from : Int, depth : Int, steps : Int) -> Unit {
+  expect(MINE.fetch_add(seed) == 0, "it begins with a value of its own")
+  let d = dice(seed)
+  for _ in 0..<steps {
+    act(a, d, from, depth)
+    expect(MINE.load() == seed, "it keeps its own value")
+  }
+}
+
+/// A plain thread that answers.
+fn serves(a : All, seed : Int) -> Unit {
+  let d = dice(seed)
+  while a.asks.recv() is Some(q) {
+    match below(d, 8) {
+      0 => nap_in_c(1)
+      1 => compute(below(d, 200))
+      _ => ()
+    }
+    expect(q.back.send(q.v + 1), "answer")
+  }
+}
+
+/// A plain thread that wants the same locks.
+fn bothers(a : All, seed : Int, over : AtomicInt) -> Unit {
+  let d = dice(seed)
+  while over.load() == 0 {
+    let i = below(d, a.locks.length())
+    let t = wants(a, i)
+    a.locks[i].update(fn(v) {
+      waited(a, i, t)
+      expect(a.inside[i].fetch_add(1) == 0, "a plain thread is alone in there")
+      match below(d, 8) {
+        0 => nap_in_c(1)
+        1 => compute(below(d, 300))
+        _ => ()
+      }
+      expect(a.inside[i].fetch_add(-1) == 1, "a plain thread is still alone")
+      let _ = a.had[i].fetch_add(1)
+      v + 1
+    })
+    match below(d, 4) {
+      0 => nap_in_c(below(d, 4))
+      1 => compute(below(d, 200))
+      _ => ()
+    }
+  }
+}
+
+fn many[T](n : Int, f : () -> T) -> ImmArray[T] {
+  let all : Array[T] = []
+  for _ in 0..<n {
+    all.push(f())
+  }
+  ImmArray::from_array(all)
+}
+
+/// How much was done, the longest wait for a `Mutex`, how often others had it meanwhile, and how long one was free though somebody waited, µs.
+fn round(world : World, io : aio::Io, id : String, seed : Int, keeps : Bool, without : String) -> (Int, Int, Int, Int) {
+  let d = dice(seed)
+  let n = 1 + below(d, 4)
+  let m = 1 + below(d, 2)
+  let a = All::{
+    io: io,
+    id: id,
+    keeps: keeps,
+    without: without,
+    locks: many(n, fn() { Mutex::new(0) }),
+    soft: many(m, fn() { aio::Lock::new(0) }),
+    inside: many(n + m, fn() { AtomicInt::new(0) }),
+    had: many(n + m, fn() { AtomicInt::new(0) }),
+    never: Channel::new(1),
+    asks: Channel::new(below(d, 3)),
+    tasks: AtomicInt::new(300),
+    wanted: many(n, fn() { AtomicInt::new(0) }),
+    longest: AtomicInt::new(0),
+    others: AtomicInt::new(0),
+    free: AtomicInt::new(0),
+    did: AtomicInt::new(0),
+  }
+  let over = AtomicInt::new(0)
+  let tasks = [2, 8, 30, 80][below(d, 4)]
+  let steps = [3, 20, 60][below(d, 3)] * 8 / (tasks + 4) + 1
+  scope(world, fn(s) {
+    for _ in 0..<1 + below(d, 2) {
+      let seed = below(d, 1000000000)
+      spawn(s, fn() { serves(a, seed) })
+    }
+    for _ in 0..<below(d, 3) {
+      let seed = below(d, 1000000000)
+      spawn(s, fn() { bothers(a, seed, over) })
+    }
+    spawn(s, fn() { sees(a, over) })
+    io.group(fn(g) {
+      for _ in 0..<tasks {
+        let seed = 1 + below(d, 1000000000)
+        let _ = begins(a, g, fn() { task(a, seed, 0, 0, steps) })
+      }
+    })
+    over.store(1)
+    a.asks.close()
+  })
+  for i in 0..<n + m {
+    let v = if i < n { a.locks[i].with_lock(fn(v) { v }) } else { must(io.lock(a.soft[i - n], fn(v) { (v, v) }), "lock") }
+    expect(v == a.had[i].load(), "each counts once: " + v.to_string() + ", " + a.had[i].load().to_string())
+  }
+  expect(unsafe { foreign_things(1) } == 0L, "something else happened where an object was about to go")
+  (a.did.load(), a.longest.load(), a.others.load(), a.free.load())
+}
+
+fn watches(io : aio::Io, since : AtomicInt, over : AtomicInt, most : Int) -> Unit {
+  while over.load() == 0 {
+    nap_in_c(50)
+    let from = since.load()
+    let now = (clock_monotonic_us() / 1000L).to_int()
+    if from != 0 && now - from > most {
+      expect(false, "a round that does not end:\n" + io.tasks())
+    }
+  }
+}
+
+fn told(world : World, name : String, or : Int) -> Int { env_get(world, name).unwrap_or("").to_int().unwrap_or(or) }
+
+pub fn main(world : World) -> Int {
+  let seconds = told(world, "MIX_SECONDS", 10)
+  let first = told(world, "MIX_SEED", 0)
+  let only = told(world, "MIX_CORES", 0)
+  let most = told(world, "MIX_ROUND_MS", 30000)
+  let tell = 1000 * told(world, "MIX_TELL_MS", 1000)
+  let without = env_get(world, "MIX_WITHOUT").unwrap_or("")
+  let named = env_get(world, "MIX_BACKEND") == Some("fibers")
+  let begun = clock_monotonic_us()
+  let end = begun + seconds.to_int64() * 1000000L
+  let mut seed = if first != 0 { first } else { (begun % 1000000007L).to_int() + 1 }
+  let mut rounds = 0
+  let mut did = 0
+  let mut longest = 0
+  let mut unused = 0
+  let mut slowest = 0
+  let mut said = ""
+  io_println(world, "seed " + seed.to_string())
+  while clock_monotonic_us() < end {
+    let cores = if only != 0 { only } else { [1, 2, 4][rounds / 8 % 3] }
+    let io = must(if named { aio::Io::open(world, backend=aio::Backend::Fibers, cores~) } else { aio::Io::open(world, cores~) }, "open")
+    let info = io.info()
+    let fibers = info.backend == aio::Backend::Fibers
+    said = (if fibers { "fibers" } else { "threads" }) + (if info.reason == "" { "" } else { ", " + info.reason })
+    let since = AtomicInt::new(0)
+    let over = AtomicInt::new(0)
+    scope(world, fn(s) {
+      spawn(s, fn() { watches(io, since, over, most) })
+      for _ in 0..<8 {
+        if clock_monotonic_us() >= end {
+          break
+        }
+        SEED.store(seed)
+        ROUND.store(rounds)
+        let from = clock_monotonic_us()
+        since.store((from / 1000L).to_int())
+        let (n, l, others, free) = round(world, io, begun.to_string(), seed, !named, without)
+        since.store(0)
+        let took = (clock_monotonic_us() - from).to_int()
+        did = did + n
+        if l > longest {
+          longest = l
+        }
+        if free > unused {
+          unused = free
+        }
+        if l > tell || free > tell / 2 {
+          io_println(world, "seed " + seed.to_string() + ", " + cores.to_string() + " cores: one waited " + (l / 1000).to_string() + " ms for a Mutex that others had " + others.to_string() + " times meanwhile; one was free for " + (free / 1000).to_string() + " ms while somebody waited")
+        }
+        if took > slowest {
+          slowest = took
+        }
+        rounds = rounds + 1
+        seed = seed % 1000000000 + 7
+      }
+      over.store(1)
+    })
+    must(io.shutdown(), "shutdown")
+  }
+  io_println(world, said + ": " + rounds.to_string() + " rounds, " + did.to_string() + " things done; longest wait for a Mutex " + (longest / 1000).to_string() + " ms, one free but wanted " + (unused / 1000).to_string() + " ms, longest round " + (slowest / 1000).to_string() + " ms")
+  0
+}

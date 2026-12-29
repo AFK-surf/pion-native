@@ -369,6 +369,7 @@ run_aio() {
   hello && "$PIONC" build -o "$DIR/e2e-aio" packages/aio/e2e/threads &&
     PION_AIO_REQUIRE_URING=1 "$DIR/e2e-aio" &&
     "$PIONC" check --json packages/aio/e2e/other_package/app &&
+    "$PIONC" check --json packages/aio/e2e/mix &&
     aio_none || return 1
   # Where the system lets no thread start. Linux alone counts threads there.
   [ "$(uname -s)" != Linux ] || PION_AIO_NO_THREADS=1 prlimit --nproc=1 "$DIR/e2e-aio"

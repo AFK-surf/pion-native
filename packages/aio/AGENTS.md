@@ -246,6 +246,7 @@ On Windows the first two hold, and it has no `fork`. The last two were not run t
 - What came with Linux 5.19 is asked for only where `tells` is set; `test_fibers_old` runs on a ring that refuses it, as 5.15 does.
 - What blocks and is not ours goes to `fiber_aside`, on a thread with the stack every other one has (`io.blocking`, names): the closure is frozen before, since its counts are then touched on two threads. Those threads are kept (`pion_aio_hands.h`), but no call ever waits for one: it takes one that rests or begins a new one, since a call may wait for another call. Only how many rest is bounded, and for how long. One rests before its task goes on, so that the `shutdown` behind that finds it, and one that does not rest is joined by the task (`test_fiber_hands`).
 - `e2e/fibers` holds what must stay true for Pion programs.
+- `e2e/mix` does all of it at once, at random, for as long as it is told to. CI only type-checks it, so whoever changes how tasks wait, who goes on next or who gets a lock runs it for some minutes: on every system that the change touches, with epoll and with io_uring, and once with AddressSanitizer in the C part (`CC`; its head says how). What it finds becomes a C test that shows it every time.
 
 ### A task that keeps its thread (`pion_aio_gate.h`, `pion_aio_held.h`)
 

@@ -1,6 +1,8 @@
 import "fetch"
 import "flate"
+import "fs"
 import "json"
+import "proc"
 import "tar"
 import "updater"
 import "zip"
@@ -11,8 +13,20 @@ let DELTA_RAW_LIMIT : Int64 = 268435456L
 struct DeltaOptions {
   mode : String
   installed : Array[String]
+  verify_args : Array[String]
   deadline_sec : Int
   ratio : Int
+}
+
+struct DeltaInputs {
+  old_blob : Bytes
+  made_blob : Bytes
+  files : Array[String]
+  file_sizes : Array[Int64]
+  inflate_ranges : Array[updater::DeltaRange]
+  deflate_ranges : Array[updater::DeltaRange]
+  raw_sha256 : String
+  raw_size : Int64
 }
 
 fn delta_path(path : String) -> Bool {
@@ -140,10 +154,32 @@ fn linux_old(data : Bytes, installed : Array[String]) -> Result[Map[String, Byte
   Ok(selected)
 }
 
-fn delta_inputs(old : Bytes, archive : Bytes, options : DeltaOptions) -> Result[(Bytes, Bytes, Array[String], Array[Int64]), String] {
+fn delta_inputs(old : Bytes, archive : Bytes, options : DeltaOptions) -> Result[DeltaInputs, String] {
   if options.mode == "binary" {
     if archive.length().to_int64() > DELTA_RAW_LIMIT { return Err("new binary exceeds raw size limit") }
-    return Ok((old, archive, [], []))
+    return Ok(DeltaInputs::{
+      old_blob: old,
+      made_blob: archive,
+      files: [],
+      file_sizes: [],
+      inflate_ranges: [],
+      deflate_ranges: [],
+      raw_sha256: updater::artifact_sha256_hex(archive),
+      raw_size: archive.length().to_int64(),
+    })
+  }
+  if options.mode == "android-apk" {
+    let (old_expanded, made_expanded, inflate_ranges, deflate_ranges) = android_apk_inputs(old, archive)?
+    return Ok(DeltaInputs::{
+      old_blob: old_expanded,
+      made_blob: made_expanded,
+      files: [],
+      file_sizes: [],
+      inflate_ranges: inflate_ranges,
+      deflate_ranges: deflate_ranges,
+      raw_sha256: updater::artifact_sha256_hex(archive),
+      raw_size: archive.length().to_int64(),
+    })
   }
   let (selected, made) = if options.mode == "mac-zip" {
     (mac_old(old)?, stored_zip(archive, DELTA_RAW_LIMIT)?)
@@ -168,13 +204,206 @@ fn delta_inputs(old : Bytes, archive : Bytes, options : DeltaOptions) -> Result[
     data.blit_to(blob, 0, at, data.length())
     at = at + data.length()
   }
-  Ok((blob, made, files, sizes))
+  Ok(DeltaInputs::{
+    old_blob: blob,
+    made_blob: made,
+    files: files,
+    file_sizes: sizes,
+    inflate_ranges: [],
+    deflate_ranges: [],
+    raw_sha256: updater::artifact_sha256_hex(made),
+    raw_size: made.length().to_int64(),
+  })
+}
+
+fn encode_sfd1_delta(
+  old_blob : Bytes,
+  made_blob : Bytes,
+  files~ : Array[String] = [],
+  file_sizes~ : Array[Int64] = [],
+  inflate_ranges~ : Array[updater::DeltaRange] = [],
+  deflate_ranges~ : Array[updater::DeltaRange] = [],
+  old_raw_for_verify~ : Option[Bytes] = None,
+  chunk_size~ : Int = 1048576,
+  level~ : Int = 6,
+) -> Result[Bytes, String] {
+  if inflate_ranges.length() == 0 && deflate_ranges.length() == 0 {
+    return map_error(
+      updater::encode_verified_delta_bytes(
+        old_blob, made_blob, files=files, file_sizes=file_sizes, chunk_size=chunk_size, level=level,
+      ),
+      fn(e) { e.to_string() },
+    )
+  }
+  if files.length() > 0 || file_sizes.length() > 0 {
+    return Err("SFDELTA1 cannot combine file tables with archive ranges")
+  }
+  if inflate_ranges.length() > updater::MAX_DELTA_RANGES ||
+  deflate_ranges.length() > updater::MAX_DELTA_RANGES {
+    return Err("SFDELTA1 range table exceeds cap")
+  }
+  let base = map_error(
+    updater::encode_verified_delta_bytes(
+      old_blob, made_blob, files=[], file_sizes=[], chunk_size=chunk_size, level=level,
+    ),
+    fn(e) { e.to_string() },
+  )?
+  let base_h = map_error(updater::parse_delta_header(base), fn(e) { e.to_string() })?
+  if base_h.payload != 68 {
+    return Err("unexpected base SFDELTA1 header length")
+  }
+  let chunks_len = base.length() - 68
+  let total_len = 68L + inflate_ranges.length().to_int64() * 16L +
+  deflate_ranges.length().to_int64() * 16L + chunks_len.to_int64()
+  if total_len > updater::MAX_DELTA_OUTPUT {
+    return Err("encoded delta exceeds MAX_DELTA_OUTPUT")
+  }
+  let patch = Bytes::new(total_len.to_int())
+  base.blit_to(patch, 0, 0, 12)
+  zip_write_le(patch, 12, 4, inflate_ranges.length().to_int64())
+  let mut pos = 16
+  for r in inflate_ranges {
+    zip_write_le(patch, pos, 8, r.at)
+    zip_write_le(patch, pos + 8, 8, r.len)
+    pos = pos + 16
+  }
+  base.blit_to(patch, 16, pos, 40)
+  pos = pos + 40
+  zip_write_le(patch, pos, 4, deflate_ranges.length().to_int64())
+  pos = pos + 4
+  for r in deflate_ranges {
+    zip_write_le(patch, pos, 8, r.at)
+    zip_write_le(patch, pos + 8, 8, r.len)
+    pos = pos + 16
+  }
+  base.blit_to(patch, 60, pos, 8)
+  pos = pos + 8
+  base.blit_to(patch, 68, pos, chunks_len)
+  let h = map_error(updater::parse_delta_header(patch), fn(e) { e.to_string() })?
+  if h.files.length() != 0 || h.inflate != inflate_ranges || h.deflate != deflate_ranges ||
+  h.old_size != old_blob.length().to_int64() || h.made_size != made_blob.length().to_int64() {
+    return Err("encoded SFDELTA1 header mismatch")
+  }
+  match old_raw_for_verify {
+    Some(raw_old) => {
+      let verify_len = 68 + inflate_ranges.length() * 16 + chunks_len
+      let verify_patch = Bytes::new(verify_len)
+      let before_deflate = 56 + inflate_ranges.length() * 16
+      patch.blit_to(verify_patch, 0, 0, before_deflate)
+      zip_write_le(verify_patch, before_deflate, 4, 0L)
+      base.blit_to(verify_patch, 60, before_deflate + 4, 8)
+      base.blit_to(verify_patch, 68, before_deflate + 12, chunks_len)
+      let made_sha = updater::artifact_sha256_hex(made_blob)
+      let replayed = map_error(
+        updater::apply_delta_bytes(
+          raw_old, verify_patch,
+          expected_made_size=made_blob.length().to_int64(),
+          expected_made_sha256=made_sha,
+        ),
+        fn(e) { e.to_string() },
+      )?
+      if !bytes_equal(replayed, made_blob) {
+        return Err("encoded APK delta reconstructs different expanded bytes")
+      }
+    }
+    None => ()
+  }
+  Ok(patch)
 }
 
 fn delta_time_left(deadline : Int64) -> Result[Int, String] {
   let left = (deadline - clock_monotonic_us()) / 1000L
   if left <= 0L { return Err("delta phase exceeded its deadline") }
   Ok(if left < 20000L { left.to_int() } else { 20000 })
+}
+
+fn delta_proc_timeout_ms(deadline : Int64) -> Result[Int, String] {
+  let left = (deadline - clock_monotonic_us()) / 1000L
+  if left <= 0L { return Err("delta phase exceeded its deadline") }
+  Ok(if left > 2147483647L { 2147483647 } else { left.to_int() })
+}
+
+fn verify_apk_delta_output(expected_apk : Bytes, status_ok : Bool, reproduced : Option[Bytes]) -> Result[Unit, String] {
+  if !status_ok {
+    return Err("APK delta applier did not reproduce the signed APK")
+  }
+  match reproduced {
+    Some(out) => {
+      if out.length() == expected_apk.length() && bytes_equal(out, expected_apk) {
+        Ok(())
+      } else {
+        Err("APK delta applier did not reproduce the signed APK")
+      }
+    }
+    None => Err("APK delta applier did not reproduce the signed APK")
+  }
+}
+
+fn run_apk_verify_in_dir(
+  w : World,
+  dir : String,
+  verify_args : Array[String],
+  old_apk : Bytes,
+  patch : Bytes,
+  expected_apk : Bytes,
+  deadline : Int64,
+) -> Result[Unit, String] {
+  let old_path = fs::join(dir, "old.apk")
+  let patch_path = fs::join(dir, "patch.delta")
+  let out_path = fs::join(dir, "out.apk")
+  map_error(fs::write_file(w, old_path, old_apk), fn(e) { "cannot write APK verify baseline: " + e.to_string() })?
+  map_error(fs::write_file(w, patch_path, patch), fn(e) { "cannot write APK verify patch: " + e.to_string() })?
+  let argv : Array[String] = []
+  for arg in verify_args {
+    argv.push(arg)
+  }
+  argv.push(old_path)
+  argv.push(patch_path)
+  argv.push(out_path)
+  let timeout_ms = delta_proc_timeout_ms(deadline)?
+  let spawn_opts = proc::SpawnOptions::{
+    ..proc::spawn_options(),
+    env_unset: [
+      "PION_RELEASE_ED25519_SEED",
+      "AWS_ACCESS_KEY_ID",
+      "AWS_SECRET_ACCESS_KEY",
+      "AWS_SESSION_TOKEN",
+      "GITHUB_TOKEN",
+      "GH_TOKEN",
+    ],
+    new_process_group: true,
+    kill_group_on_reap: true,
+  }
+  let opts = proc::OutputOptions::{ ..proc::output_options(), timeout_ms: timeout_ms, max_bytes: 1048576 }
+  let res = map_error(
+    proc::output(w, argv, spawn_opts, opts),
+    fn(e) { "APK delta applier failed: " + e.to_string() },
+  )?
+  if !res.status.success() {
+    return verify_apk_delta_output(expected_apk, false, None)
+  }
+  match fs::read_file(w, out_path) {
+    Ok(reproduced) => verify_apk_delta_output(expected_apk, true, Some(reproduced))
+    Err(_) => verify_apk_delta_output(expected_apk, true, None)
+  }
+}
+
+fn verify_apk_delta_with_applier(
+  w : World,
+  verify_args : Array[String],
+  old_apk : Bytes,
+  patch : Bytes,
+  expected_apk : Bytes,
+  deadline : Int64,
+) -> Result[Unit, String] {
+  let _ = delta_proc_timeout_ms(deadline)?
+  let dir = map_error(
+    fs::create_temp_dir(w, fs::temp_dir(w), "pion-release-apk-*"),
+    fn(e) { "cannot create APK verify temp dir: " + e.to_string() },
+  )?
+  let result = run_apk_verify_in_dir(w, dir, verify_args, old_apk, patch, expected_apk, deadline)
+  let _ = fs::remove_all(w, dir)
+  result
 }
 
 fn check_delta_baseline(build : Int64, size : Int64, target : Int64) -> Result[Unit, String] {
@@ -200,15 +429,24 @@ fn publish_delta(
   if prev.body.length().to_int64() != live.size || updater::artifact_sha256_hex(prev.body) != live.sha256 {
     return Err("baseline archive does not match its signed size and SHA-256")
   }
-  let (blob, made, files, sizes) = delta_inputs(prev.body, archive, options)?
+  let inputs = delta_inputs(prev.body, archive, options)?
   let _ = delta_time_left(deadline)?
-  let patch = map_error(updater::encode_verified_delta_bytes(blob, made, files=files, file_sizes=sizes,
-    chunk_size=1048576, level=6), fn(e) { e.to_string() })?
+  let raw_verify = if options.mode == "android-apk" { Some(prev.body) } else { None }
+  let patch = encode_sfd1_delta(
+    inputs.old_blob, inputs.made_blob,
+    files=inputs.files, file_sizes=inputs.file_sizes,
+    inflate_ranges=inputs.inflate_ranges, deflate_ranges=inputs.deflate_ranges,
+    old_raw_for_verify=raw_verify, chunk_size=1048576, level=6,
+  )?
   let _ = delta_time_left(deadline)?
   let size = patch.length().to_int64()
   if size * 100L >= release.size * options.ratio.to_int64() { return Err("delta exceeds configured size ratio") }
-  let made_sha = updater::artifact_sha256_hex(made)
-  let made_size = made.length().to_int64()
+  if options.mode == "android-apk" {
+    verify_apk_delta_with_applier(w, options.verify_args, prev.body, patch, archive, deadline)?
+    let _ = delta_time_left(deadline)?
+  }
+  let made_sha = inputs.raw_sha256
+  let made_size = inputs.raw_size
   let sha = updater::artifact_sha256_hex(patch)
   let file = platform_name(feed) + "-" + release.build.to_string() + "-from-" + live.build.to_string() + "-" + sha.slice(0, 12) + ".delta"
   if !valid_basename(file) { return Err("invalid delta filename") }

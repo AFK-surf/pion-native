@@ -1,0 +1,347 @@
+import "crypto"
+import "flate"
+import "updater"
+
+struct ApkZipEntry {
+  name_key : String
+  method : Int
+  at : Int64
+  packed : Int64
+  raw : Int64
+}
+
+struct ApkExpandedEntry {
+  at : Int64
+  packed : Int64
+  raw : Int64
+  data : Bytes
+}
+
+fn parse_apk_entries(zip : Bytes) -> Result[Array[ApkZipEntry], String] {
+  let zip_len = zip.length()
+  if zip_len < 22 {
+    return Err("not a zip (no end of central directory)")
+  }
+  let min_e = if zip_len - 22 - 65535 > 0 { zip_len - 22 - 65535 } else { 0 }
+  let mut e = zip_len - 22
+  let mut found = -1
+  while e >= min_e {
+    if zip_le(zip, e, 4) == 0x06054b50L && e + 22 + zip_le(zip, e + 20, 2).to_int() == zip_len {
+      found = e
+      break
+    }
+    e = e - 1
+  }
+  if found < 0 {
+    return Err("not a zip (no end of central directory)")
+  }
+  if found >= 20 && zip_le(zip, found - 20, 4) == 0x07064b50L {
+    return Err("ZIP64 archive is unsupported")
+  }
+  let disk = zip_le(zip, found + 4, 2)
+  let cd_disk = zip_le(zip, found + 6, 2)
+  let disk_count = zip_le(zip, found + 8, 2)
+  let count = zip_le(zip, found + 10, 2)
+  let cd_size = zip_le(zip, found + 12, 4)
+  let cd_off = zip_le(zip, found + 16, 4)
+  if count == 0xffffL || cd_size == 0xffffffffL || cd_off == 0xffffffffL {
+    return Err("ZIP64 archive is unsupported")
+  }
+  if disk != 0L || cd_disk != 0L || disk_count != count {
+    return Err("multi-disk ZIP archive is unsupported")
+  }
+  if cd_off + cd_size > found.to_int64() {
+    return Err("ZIP central directory is out of bounds")
+  }
+  let cd_end = (cd_off + cd_size).to_int()
+  let entries : Array[ApkZipEntry] = []
+  let mut p = cd_off.to_int()
+  let total_entries = count.to_int()
+  for _ in 0..<total_entries {
+    if p + 46 > cd_end || zip_le(zip, p, 4) != 0x02014b50L {
+      return Err("invalid ZIP central directory")
+    }
+    let cd_flags = zip_le(zip, p + 8, 2)
+    let method = zip_le(zip, p + 10, 2).to_int()
+    let cd_crc = zip_le(zip, p + 16, 4)
+    let packed = zip_le(zip, p + 20, 4)
+    let raw = zip_le(zip, p + 24, 4)
+    let name_len = zip_le(zip, p + 28, 2).to_int()
+    let extra_len = zip_le(zip, p + 30, 2).to_int()
+    let comment_len = zip_le(zip, p + 32, 2).to_int()
+    let local = zip_le(zip, p + 42, 4)
+    if packed == 0xffffffffL || raw == 0xffffffffL || local == 0xffffffffL {
+      return Err("ZIP64 entry is unsupported")
+    }
+    let next_p = p + 46 + name_len + extra_len + comment_len
+    if next_p > cd_end {
+      return Err("truncated ZIP central entry")
+    }
+    if local + 30L > cd_off || zip_le(zip, local.to_int(), 4) != 0x04034b50L {
+      return Err("missing ZIP local header")
+    }
+    let local_i = local.to_int()
+    let lfh_flags = zip_le(zip, local_i + 6, 2)
+    let lfh_method = zip_le(zip, local_i + 8, 2).to_int()
+    let lfh_packed = zip_le(zip, local_i + 18, 4)
+    let lfh_raw = zip_le(zip, local_i + 22, 4)
+    let lfh_name_len = zip_le(zip, local_i + 26, 2).to_int()
+    let lfh_extra_len = zip_le(zip, local_i + 28, 2).to_int()
+    let at = local + 30L + lfh_name_len.to_int64() + lfh_extra_len.to_int64()
+    if at + packed > cd_off {
+      return Err("ZIP entry data goes past central directory")
+    }
+    if (lfh_flags & 8L) != (cd_flags & 8L) {
+      return Err("ZIP local header flags differ from central directory")
+    }
+    if lfh_method != method {
+      return Err("ZIP local header method differs from central directory")
+    }
+    if lfh_name_len != name_len || !bytes_range_equal(zip, local_i + 30, zip, p + 46, name_len) {
+      return Err("ZIP local header name differs from central directory")
+    }
+    if (lfh_flags & 8L) != 0L {
+      let dd_at = at + packed
+      let dd_ok = if dd_at + 16L <= cd_off && zip_le(zip, dd_at.to_int(), 4) == 0x08074b50L {
+        let dd_i = dd_at.to_int()
+        zip_le(zip, dd_i + 4, 4) == cd_crc && zip_le(zip, dd_i + 8, 4) == packed && zip_le(zip, dd_i + 12, 4) == raw
+      } else if dd_at + 12L <= cd_off {
+        let dd_i = dd_at.to_int()
+        zip_le(zip, dd_i, 4) == cd_crc && zip_le(zip, dd_i + 4, 4) == packed && zip_le(zip, dd_i + 8, 4) == raw
+      } else {
+        false
+      }
+      if !dd_ok {
+        return Err("invalid or truncated ZIP data descriptor")
+      }
+    } else if lfh_packed != packed || lfh_raw != raw {
+      return Err("ZIP local header sizes differ from central directory")
+    }
+    let name_key = crypto::bytes_to_hex(zip.slice(p + 46, p + 46 + name_len))
+    entries.push(ApkZipEntry::{ name_key, method, at, packed, raw })
+    p = next_p
+  }
+  if p != cd_end {
+    return Err("ZIP central directory size mismatch")
+  }
+  Ok(entries)
+}
+
+fn unique_apk_entries(entries : Array[ApkZipEntry]) -> Map[String, Option[ApkZipEntry]] {
+  let seen : Map[String, Option[ApkZipEntry]] = Map::new()
+  for entry in entries {
+    if seen.contains(entry.name_key) {
+      seen.set(entry.name_key, None)
+    } else {
+      seen.set(entry.name_key, Some(entry))
+    }
+  }
+  seen
+}
+
+fn bytes_range_equal(a : Bytes, a_at : Int, b : Bytes, b_at : Int, len : Int) -> Bool {
+  for i in 0..<len {
+    if a[a_at + i] != b[b_at + i] {
+      return false
+    }
+  }
+  true
+}
+
+fn inflate_apk_entry(
+  ctx : flate::InflateContext,
+  zip : Bytes,
+  entry : ApkZipEntry,
+  max_raw : Int64,
+) -> Option[Bytes] {
+  if entry.raw < 0L || entry.raw > max_raw {
+    return None
+  }
+  let limit = if entry.raw == 0L { 1 } else { entry.raw.to_int() }
+  match ctx.deflate_decompress_slice_with_limit_consumed(
+    zip, entry.at.to_int(), entry.packed.to_int(), limit, expected_bytes=entry.raw.to_int(),
+  ) {
+    Ok((data, consumed)) => {
+      if consumed == entry.packed.to_int() && data.length().to_int64() == entry.raw {
+        Some(data)
+      } else {
+        None
+      }
+    }
+    Err(_) => None
+  }
+}
+
+fn sort_apk_entries_by_at(items : Array[ApkZipEntry]) -> Unit {
+  let n = items.length()
+  let mut gap = n / 2
+  while gap > 0 {
+    let mut i = gap
+    while i < n {
+      let cur = items[i]
+      let mut j = i
+      while j >= gap && items[j - gap].at > cur.at {
+        items[j] = items[j - gap]
+        j = j - gap
+      }
+      items[j] = cur
+      i = i + 1
+    }
+    gap = gap / 2
+  }
+}
+
+fn sort_apk_expanded_by_at(items : Array[ApkExpandedEntry]) -> Unit {
+  let n = items.length()
+  let mut gap = n / 2
+  while gap > 0 {
+    let mut i = gap
+    while i < n {
+      let cur = items[i]
+      let mut j = i
+      while j >= gap && items[j - gap].at > cur.at {
+        items[j] = items[j - gap]
+        j = j - gap
+      }
+      items[j] = cur
+      i = i + 1
+    }
+    gap = gap / 2
+  }
+}
+
+fn precheck_apk_candidates(
+  zip_len : Int64,
+  entries : Array[ApkZipEntry],
+  max_total : Int64,
+) -> Result[Unit, String] {
+  let sorted : Array[ApkZipEntry] = []
+  for e in entries {
+    sorted.push(e)
+  }
+  sort_apk_entries_by_at(sorted)
+  let mut prev_end = 0L
+  let mut total = zip_len
+  for e in sorted {
+    if e.at < prev_end {
+      return Err("APK ZIP entries overlap")
+    }
+    prev_end = e.at + e.packed
+    total = total + (e.raw - e.packed)
+    if total > max_total {
+      return Err("expanded APK exceeds raw size limit")
+    }
+  }
+  if total > max_total {
+    return Err("expanded APK exceeds raw size limit")
+  }
+  Ok(())
+}
+
+fn expand_apk_entries(
+  zip : Bytes,
+  entries : Array[ApkExpandedEntry],
+  max_total : Int64,
+  record_expanded_ranges : Bool,
+) -> Result[(Bytes, Array[updater::DeltaRange]), String] {
+  sort_apk_expanded_by_at(entries)
+  let mut prev_end = 0L
+  let mut total = zip.length().to_int64()
+  for e in entries {
+    if e.at < prev_end {
+      return Err("APK ZIP entries overlap")
+    }
+    prev_end = e.at + e.packed
+    total = total + (e.data.length().to_int64() - e.packed)
+    if total > max_total {
+      return Err("expanded APK exceeds raw size limit")
+    }
+  }
+  if total > max_total {
+    return Err("expanded APK exceeds raw size limit")
+  }
+  let out = Bytes::new(total.to_int())
+  let ranges : Array[updater::DeltaRange] = []
+  let mut src_pos = 0
+  let mut dst_pos = 0
+  for e in entries {
+    let at_i = e.at.to_int()
+    let gap = at_i - src_pos
+    zip.blit_to(out, src_pos, dst_pos, gap)
+    dst_pos = dst_pos + gap
+    if record_expanded_ranges {
+      ranges.push(updater::DeltaRange::{ at: dst_pos.to_int64(), len: e.raw })
+    } else {
+      ranges.push(updater::DeltaRange::{ at: e.at, len: e.packed })
+    }
+    e.data.blit_to(out, 0, dst_pos, e.data.length())
+    dst_pos = dst_pos + e.data.length()
+    src_pos = at_i + e.packed.to_int()
+  }
+  zip.blit_to(out, src_pos, dst_pos, zip.length() - src_pos)
+  Ok((out, ranges))
+}
+
+fn android_apk_inputs(
+  old_apk : Bytes,
+  new_apk : Bytes,
+  max_total~ : Int64 = DELTA_RAW_LIMIT,
+) -> Result[(Bytes, Bytes, Array[updater::DeltaRange], Array[updater::DeltaRange]), String] {
+  let old_entries = parse_apk_entries(old_apk)?
+  let new_entries = parse_apk_entries(new_apk)?
+  let old_unique = unique_apk_entries(old_entries)
+  let new_unique = unique_apk_entries(new_entries)
+  let old_candidates : Array[ApkZipEntry] = []
+  let new_candidates : Array[ApkZipEntry] = []
+  for entry in old_entries {
+    let a = match old_unique.get(entry.name_key) {
+      Some(Some(v)) => v
+      _ => continue
+    }
+    let b = match new_unique.get(entry.name_key) {
+      Some(Some(v)) => v
+      _ => continue
+    }
+    if a.method != 8 || b.method != 8 {
+      continue
+    }
+    if a.packed == b.packed &&
+    bytes_range_equal(old_apk, a.at.to_int(), new_apk, b.at.to_int(), a.packed.to_int()) {
+      continue
+    }
+    if a.raw < 0L || a.raw > max_total || b.raw < 0L || b.raw > max_total {
+      continue
+    }
+    old_candidates.push(a)
+    new_candidates.push(b)
+  }
+  precheck_apk_candidates(old_apk.length().to_int64(), old_candidates, max_total)?
+  precheck_apk_candidates(new_apk.length().to_int64(), new_candidates, max_total)?
+  let ctx = flate::InflateContext::new()
+  let old_selected : Array[ApkExpandedEntry] = []
+  let new_selected : Array[ApkExpandedEntry] = []
+  let mut old_running = old_apk.length().to_int64()
+  let mut new_running = new_apk.length().to_int64()
+  for i in 0..<old_candidates.length() {
+    let a = old_candidates[i]
+    let b = new_candidates[i]
+    let da = match inflate_apk_entry(ctx, old_apk, a, max_total) {
+      Some(v) => v
+      None => continue
+    }
+    let db = match inflate_apk_entry(ctx, new_apk, b, max_total) {
+      Some(v) => v
+      None => continue
+    }
+    old_running = old_running + (a.raw - a.packed)
+    new_running = new_running + (b.raw - b.packed)
+    if old_running > max_total || new_running > max_total {
+      return Err("expanded APK exceeds raw size limit")
+    }
+    old_selected.push(ApkExpandedEntry::{ at: a.at, packed: a.packed, raw: a.raw, data: da })
+    new_selected.push(ApkExpandedEntry::{ at: b.at, packed: b.packed, raw: b.raw, data: db })
+  }
+  let (old_expanded, inflate_ranges) = expand_apk_entries(old_apk, old_selected, max_total, false)?
+  let (made_expanded, deflate_ranges) = expand_apk_entries(new_apk, new_selected, max_total, true)?
+  Ok((old_expanded, made_expanded, inflate_ranges, deflate_ranges))
+}

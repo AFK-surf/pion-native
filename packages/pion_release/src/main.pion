@@ -268,7 +268,35 @@ fn publish_bucket(
   }
 }
 
-let USAGE : String = "pion-release publish <config.json> <os> <arch> <build.json> --expected-pubkey <base64> --archive <path> [--prev-pubkey <base64>] [--initial] [--delta-mode <binary|mac-zip|linux-tar-gz>] [--delta-installed-file <rel-path>]... [--delta-deadline-sec <N>] [--delta-max-ratio <percent>]"
+let USAGE : String = "pion-release publish <config.json> <os> <arch> <build.json> --expected-pubkey <base64> --archive <path> [--prev-pubkey <base64>] [--initial] [--delta-mode <binary|mac-zip|linux-tar-gz|android-apk>] [--delta-installed-file <rel-path>]... [--delta-apk-verify-arg <arg>]... [--delta-deadline-sec <N>] [--delta-max-ratio <percent>]"
+
+fn validate_delta_cli(
+  os : String,
+  mode : String,
+  installed : Array[String],
+  verify_args : Array[String],
+  deadline : Int,
+  ratio : Int,
+) -> Result[DeltaOptions, String] {
+  if (mode == "linux-tar-gz") != (installed.length() > 0) {
+    return Err("--delta-installed-file is required for linux-tar-gz and only valid in that mode")
+  }
+  if (mode == "android-apk") != (verify_args.length() > 0) {
+    return Err("--delta-apk-verify-arg is required for android-apk and only valid in that mode")
+  }
+  if mode == "" && (deadline != 0 || ratio != 0) {
+    return Err("delta deadline and ratio require --delta-mode")
+  }
+  if mode != "" && ((os.starts_with("win") && mode != "binary") ||
+    (mode == "mac-zip" && os != "macos") || (mode == "linux-tar-gz" && os != "linux") ||
+    (mode == "android-apk" && os != "android")) {
+    return Err("delta mode is unsupported for this platform")
+  }
+  Ok(DeltaOptions::{
+    mode, installed, verify_args, deadline_sec: if deadline == 0 { 30 } else { deadline },
+    ratio: if ratio == 0 { 80 } else { ratio },
+  })
+}
 
 fn run(w : World, args : Array[String]) -> Result[Unit, String] {
   if args.length() < 8 || args[1] != "publish" {
@@ -280,6 +308,7 @@ fn run(w : World, args : Array[String]) -> Result[Unit, String] {
   let mut prev : Option[Bytes] = None
   let mut mode = ""
   let installed : Array[String] = []
+  let verify_args : Array[String] = []
   let mut deadline = 0
   let mut ratio = 0
   let mut i = 6
@@ -304,7 +333,7 @@ fn run(w : World, args : Array[String]) -> Result[Unit, String] {
     } else if i + 1 < args.length() && args[i] == "--delta-mode" && mode == "" {
       i = i + 1
       mode = args[i]
-      if mode != "binary" && mode != "mac-zip" && mode != "linux-tar-gz" { return Err("invalid --delta-mode") }
+      if mode != "binary" && mode != "mac-zip" && mode != "linux-tar-gz" && mode != "android-apk" { return Err("invalid --delta-mode") }
     } else if i + 1 < args.length() && args[i] == "--delta-installed-file" {
       i = i + 1
       let path = args[i]
@@ -312,6 +341,13 @@ fn run(w : World, args : Array[String]) -> Result[Unit, String] {
         return Err("invalid or duplicate --delta-installed-file")
       }
       installed.push(path)
+    } else if i + 1 < args.length() && args[i] == "--delta-apk-verify-arg" {
+      i = i + 1
+      let arg = args[i]
+      if arg == "" {
+        return Err("invalid empty --delta-apk-verify-arg")
+      }
+      verify_args.push(arg)
     } else if i + 1 < args.length() && args[i] == "--delta-deadline-sec" && deadline == 0 {
       i = i + 1
       deadline = delta_number(args[i], 2147483647)?
@@ -326,24 +362,11 @@ fn run(w : World, args : Array[String]) -> Result[Unit, String] {
   if public_key == "" || archive == "" {
     return Err(USAGE)
   }
-  if (mode == "linux-tar-gz") != (installed.length() > 0) {
-    return Err("--delta-installed-file is required for linux-tar-gz and only valid in that mode")
-  }
-  if mode == "" && (deadline != 0 || ratio != 0) {
-    return Err("delta deadline and ratio require --delta-mode")
-  }
   let os = args[3]
-  if mode != "" && ((os.starts_with("win") && mode != "binary") ||
-    (mode == "mac-zip" && os != "macos") || (mode == "linux-tar-gz" && os != "linux")) {
-    return Err("delta mode is unsupported for this platform")
-  }
+  let options = validate_delta_cli(os, mode, installed, verify_args, deadline, ratio)?
   if os.starts_with("win") && mode == "binary" &&
   (updater::ascii_lower(archive).ends_with(".zip") || updater::ascii_lower(required_text(read_json(w, args[5])?, "file")?).ends_with(".zip")) {
     return Err("Windows portable ZIP deltas are unsupported")
-  }
-  let options = DeltaOptions::{
-    mode, installed, deadline_sec: if deadline == 0 { 30 } else { deadline },
-    ratio: if ratio == 0 { 80 } else { ratio },
   }
   let seed = map_error(base64::decode(env(w, "PION_RELEASE_ED25519_SEED")?), fn(_) { "invalid base64 Ed25519 seed" })?
   let expected = map_error(base64::decode(public_key), fn(_) { "invalid base64 --expected-pubkey" })?

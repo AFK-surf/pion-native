@@ -83,7 +83,7 @@ class Storage(BaseHTTPRequestHandler):
         if self.headers.get("X-Amz-Security-Token") != "example-session-token" or "x-amz-security-token" not in auth:
             return self.reply(403)
         current = state["objects"].get(name)
-        if name == LATEST:
+        if name.startswith("latest-") and name.endswith(".json"):
             if self.headers.get("Cache-Control") != "no-store":
                 return self.reply(400)
             if current is None:
@@ -633,6 +633,114 @@ def check_deltas(binary, directory, server, replay):
         print("PASS S3: delta deadline expires and the full manifest still publishes and verifies")
     print(f"PASS {mode}: published replay matches all {len(made)} raw bytes and SHA-256; same-build rerun, 404, ratio and corrupt baseline")
 
+
+def check_android_apk_delta(binary, directory, server):
+    state = server.state
+    origin = f"http://127.0.0.1:{server.server_port}"
+    config = directory / "apk-config.json"
+    config.write_text(json.dumps({
+        "backend": "s3", "public_base": origin + "/public", "endpoint": origin,
+        "kind": "example-android-arm64", "channel": "stable", "region": "us-east-1",
+        "bucket": "example", "allow_http": True,
+    }))
+    metadata = directory / "apk-metadata.json"
+    archive = directory / "app.apk"
+    env = dict(os.environ, AWS_ACCESS_KEY_ID="test", AWS_SECRET_ACCESS_KEY="test",
+               AWS_SESSION_TOKEN="example-session-token")
+
+    rng = random.Random(99)
+    dex1 = rng.randbytes(48 * 1024)
+    dex2 = dex1[:12000] + b"ANDROID_APK_V2" + dex1[12014:]
+    dex3 = dex2[:18000] + b"ANDROID_APK_V3" + dex2[18014:]
+    unchanged = rng.randbytes(16 * 1024)
+
+    def make_apk(dex_bytes, stored_bytes):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zi_s = zipfile.ZipInfo("resources.arsc", date_time=(2026, 12, 29, 0, 0, 0))
+            zf.writestr(zi_s, stored_bytes, compress_type=zipfile.ZIP_STORED)
+            zi_u = zipfile.ZipInfo("assets/unchanged.bin", date_time=(2026, 12, 29, 0, 0, 0))
+            zf.writestr(zi_u, unchanged, compress_type=zipfile.ZIP_DEFLATED)
+            zi_d = zipfile.ZipInfo("classes.dex", date_time=(2026, 12, 29, 0, 0, 0))
+            zf.writestr(zi_d, dex_bytes, compress_type=zipfile.ZIP_DEFLATED)
+        return buf.getvalue()
+
+    apk1 = make_apk(dex1, b"arsc-v1")
+    apk2 = make_apk(dex2, b"arsc-v2")
+    apk3 = make_apk(dex3, b"arsc-v3")
+    expected_path = directory / "expected.apk"
+    helper = directory / "apk_verifier.py"
+    helper.write_text(
+        "import os, struct, sys\n"
+        "from pathlib import Path\n"
+        "for secret in ('PION_RELEASE_ED25519_SEED', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN', 'GITHUB_TOKEN', 'GH_TOKEN'):\n"
+        "    assert secret not in os.environ, f'leaked env {secret}'\n"
+        "mode, exp, old_p, patch_p, out_p = sys.argv[1:6]\n"
+        "patch = Path(patch_p).read_bytes()\n"
+        "assert patch[:8] == b'SFDELTA1'\n"
+        "n_files, n_inflate = struct.unpack_from('<II', patch, 8)\n"
+        "assert n_files == 0 and n_inflate == 1\n"
+        "n_deflate, = struct.unpack_from('<I', patch, 16 + n_inflate * 16 + 40)\n"
+        "assert n_deflate == 1\n"
+        "if mode == 'match':\n"
+        "    Path(out_p).write_bytes(Path(exp).read_bytes())\n"
+        "else:\n"
+        "    Path(out_p).write_bytes(Path(exp).read_bytes() + b'MISMATCH')\n"
+    )
+
+    def run_apk(build, data, extra, warning=None):
+        state["events"].clear()
+        archive.write_bytes(data)
+        result = publish(binary, config, metadata, archive, env, build, extra,
+                         os_name="android", arch="arm64", filename="app.apk")
+        assert result.returncode == 0, result.stdout + result.stderr
+        if warning:
+            assert warning in result.stderr, result.stderr
+        else:
+            assert not result.stderr, result.stderr
+        return state["objects"]["latest-android-arm64.json"][0]
+
+    # Missing --delta-apk-verify-arg is rejected by CLI.
+    archive.write_bytes(apk1)
+    bad = publish(binary, config, metadata, archive, env, 1,
+                  ["--initial", "--delta-mode", "android-apk"],
+                  os_name="android", arch="arm64", filename="app.apk")
+    assert bad.returncode != 0 and "--delta-apk-verify-arg" in bad.stdout + bad.stderr
+
+    # Initial publish (build 1).
+    first = run_apk(1, apk1, ["--initial"])
+    assert "raw" not in signed_payload(first)
+
+    # Matching verifier reproduces signed APK -> delta and raw (signed APK hash/size) published.
+    expected_path.write_bytes(apk2)
+    match_flags = [
+        "--delta-mode", "android-apk",
+        "--delta-apk-verify-arg", sys.executable,
+        "--delta-apk-verify-arg", str(helper),
+        "--delta-apk-verify-arg", "match",
+        "--delta-apk-verify-arg", str(expected_path),
+    ]
+    second = run_apk(2, apk2, match_flags)
+    summary2, payload2 = json.loads(second), signed_payload(second)
+    assert summary2["raw"] == payload2["raw"]
+    assert payload2["raw"]["size"] == len(apk2)
+    assert payload2["raw"]["sha256"] == hashlib.sha256(apk2).hexdigest()
+    assert len(payload2["deltas"]) == 1
+
+    # Mismatching verifier -> delta is NOT uploaded, full APK manifest still publishes with exit 0.
+    expected_path.write_bytes(apk3)
+    mismatch_flags = [
+        "--delta-mode", "android-apk",
+        "--delta-apk-verify-arg", sys.executable,
+        "--delta-apk-verify-arg", str(helper),
+        "--delta-apk-verify-arg", "mismatch",
+        "--delta-apk-verify-arg", str(expected_path),
+    ]
+    third = run_apk(3, apk3, mismatch_flags, warning="APK delta applier did not reproduce the signed APK")
+    assert "raw" not in json.loads(third) and "deltas" not in signed_payload(third)
+    assert not any(e[0] == "PUT" and e[2].endswith(".delta") for e in state["events"])
+    print("PASS android-apk: verified delta publishes signed APK raw metadata; mismatch falls back to full APK without uploading delta")
+
 def run_server(handler, state, check, binary, directory):
     with HTTPServer(("127.0.0.1", 0), handler) as server:
         server.state = state
@@ -686,5 +794,12 @@ if __name__ == "__main__":
             lambda b, d, s: check_deltas(b, d, s, replay),
             binary,
         )
-        for future in (s3_future, gh_future, delta_s3_future, delta_gh_future):
+        delta_apk_future = pool.submit(
+            _run_in_temp,
+            Storage,
+            {"objects": {}, "events": [], "conflict": False, "bad_public": False, "public_script": []},
+            check_android_apk_delta,
+            binary,
+        )
+        for future in (s3_future, gh_future, delta_s3_future, delta_gh_future, delta_apk_future):
             future.result()

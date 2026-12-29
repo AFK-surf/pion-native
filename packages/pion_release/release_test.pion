@@ -477,13 +477,15 @@ test "bytes_equal compares lengths and raw bytes" {
 test "binary delta round trips the complete new binary" {
   let old = "binary baseline with some bytes".to_bytes()
   let next = "binary baseline with new bytes".to_bytes()
-  let options = DeltaOptions::{ mode: "binary", installed: [], deadline_sec: 30, ratio: 80 }
-  let (blob, made, files, sizes) = expect_ok(delta_inputs(old, next, options))
-  assert(files.length() == 0 && sizes.length() == 0, "binary delta must have no installed paths")
-  assert(bytes_equal(blob, old) && bytes_equal(made, next), "binary inputs must be whole files")
-  let patch = expect_ok(updater::encode_verified_delta_bytes(blob, made, files=files, file_sizes=sizes))
+  let options = DeltaOptions::{ mode: "binary", installed: [], verify_args: [], deadline_sec: 30, ratio: 80 }
+  let inputs = expect_ok(delta_inputs(old, next, options))
+  assert(inputs.files.length() == 0 && inputs.file_sizes.length() == 0, "binary delta must have no installed paths")
+  assert(inputs.inflate_ranges.length() == 0 && inputs.deflate_ranges.length() == 0, "binary delta must have no archive ranges")
+  assert(bytes_equal(inputs.old_blob, old) && bytes_equal(inputs.made_blob, next), "binary inputs must be whole files")
+  let patch = expect_ok(encode_sfd1_delta(inputs.old_blob, inputs.made_blob, files=inputs.files, file_sizes=inputs.file_sizes))
   assert(zip_le(patch, 8, 4) == 0L, "binary SFDELTA1 must encode n_files = 0")
   let checksum = updater::artifact_sha256_hex(next)
+  assert(inputs.raw_sha256 == checksum && inputs.raw_size == next.length().to_int64(), "binary raw metadata must match new binary")
   let applied = expect_ok(updater::apply_delta_bytes(old, patch,
     expected_made_size=next.length().to_int64(), expected_made_sha256=checksum))
   assert(bytes_equal(applied, next), "replayed bytes must match the new binary")
@@ -562,4 +564,291 @@ test "linux baseline strips the single archive root and rejects other layouts" {
   assert(bytes_equal(selected.get("program").unwrap_or(Bytes::new(0)), data), "selected path must omit the archive root")
   assert(linux_old(trees, ["program"]).is_err(), "multiple archive roots must be rejected")
   assert(linux_old(no_tree, ["program"]).is_err(), "flat archives must be rejected")
+}
+
+fn repeat_bytes(seed : String, count : Int) -> Bytes {
+  let unit = seed.to_bytes()
+  let out = Bytes::new(unit.length() * count)
+  for i in 0..<count {
+    unit.blit_to(out, 0, i * unit.length(), unit.length())
+  }
+  out
+}
+
+test "android-apk delta expands only changed deflated entries and records signed APK raw metadata" {
+  let stored_v1 = "resources-arsc-v1".to_bytes()
+  let stored_v2 = "resources-arsc-v2-changed".to_bytes()
+  let same_deflated = repeat_bytes("unchanged-asset-payload-", 40)
+  let dex_v1 = repeat_bytes("classes-dex-version-1-block-", 80)
+  let dex_v2 = repeat_bytes("classes-dex-version-2-block-", 80)
+  let added_deflated = repeat_bytes("newly-added-entry-", 30)
+
+  let w1 = zip::ZipWriter::new()
+  let _ = expect_ok(w1.add_file_stored("resources.arsc", stored_v1))
+  let _ = expect_ok(w1.add_file("assets/unchanged.bin", same_deflated))
+  let _ = expect_ok(w1.add_file("classes.dex", dex_v1))
+  let old_apk = expect_ok(w1.finish())
+
+  let w2 = zip::ZipWriter::new()
+  let _ = expect_ok(w2.add_file_stored("resources.arsc", stored_v2))
+  let _ = expect_ok(w2.add_file("assets/unchanged.bin", same_deflated))
+  let _ = expect_ok(w2.add_file("classes.dex", dex_v2))
+  let _ = expect_ok(w2.add_file("assets/added.bin", added_deflated))
+  let new_apk = expect_ok(w2.finish())
+
+  let options = DeltaOptions::{ mode: "android-apk", installed: [], verify_args: ["verifier"], deadline_sec: 30, ratio: 80 }
+  let inputs = expect_ok(delta_inputs(old_apk, new_apk, options))
+  assert(inputs.files.length() == 0 && inputs.file_sizes.length() == 0, "android-apk must have n_files = 0")
+  assert(inputs.inflate_ranges.length() == 1, "only the changed deflated entry should be inflated")
+  assert(inputs.deflate_ranges.length() == 1, "only the changed deflated entry should be deflated")
+  assert(inputs.deflate_ranges[0].len == dex_v2.length().to_int64(), "deflate range len must match uncompressed dex_v2 size")
+  assert(inputs.raw_sha256 == updater::artifact_sha256_hex(new_apk), "manifest raw.sha256 must match new_apk, not made_expanded")
+  assert(inputs.raw_size == new_apk.length().to_int64(), "manifest raw.size must match new_apk, not made_expanded")
+  assert(inputs.made_blob.length().to_int64() > new_apk.length().to_int64(), "made_expanded should be larger than compressed new_apk")
+
+  let patch = expect_ok(encode_sfd1_delta(
+    inputs.old_blob, inputs.made_blob,
+    inflate_ranges=inputs.inflate_ranges,
+    deflate_ranges=inputs.deflate_ranges,
+    old_raw_for_verify=Some(old_apk),
+    chunk_size=1048576, level=6,
+  ))
+  let header = expect_ok(updater::parse_delta_header(patch))
+  assert(header.files.length() == 0, "SFDELTA1 n_files must be 0")
+  assert(header.inflate == inputs.inflate_ranges, "SFDELTA1 inflate ranges must match")
+  assert(header.deflate == inputs.deflate_ranges, "SFDELTA1 deflate ranges must match")
+  assert(header.old_size == inputs.old_blob.length().to_int64(), "SFDELTA1 old_size must match old_expanded")
+  assert(header.old_sha256 == updater::artifact_sha256_hex(inputs.old_blob), "SFDELTA1 old_sha256 must match old_expanded")
+  assert(header.made_size == inputs.made_blob.length().to_int64(), "SFDELTA1 made_size must match made_expanded")
+}
+
+test "android-apk skips duplicate names, unchanged deflated entries, and stored entries" {
+  let dup_v1 = repeat_bytes("dup-entry-v1-", 40)
+  let dup_v2 = repeat_bytes("dup-entry-v2-", 40)
+  let same_def = repeat_bytes("same-deflated-", 40)
+  let stored_a = repeat_bytes("stored-v1-", 20)
+  let stored_b = repeat_bytes("stored-v2-", 20)
+
+  let w1 = zip::ZipWriter::new()
+  let _ = expect_ok(w1.add_file("dup.bin", dup_v1))
+  let _ = expect_ok(w1.add_file("dup.bin", dup_v1))
+  let _ = expect_ok(w1.add_file("same.bin", same_def))
+  let _ = expect_ok(w1.add_file_stored("stored.bin", stored_a))
+  let old_apk = expect_ok(w1.finish())
+
+  let w2 = zip::ZipWriter::new()
+  let _ = expect_ok(w2.add_file("dup.bin", dup_v2))
+  let _ = expect_ok(w2.add_file("same.bin", same_def))
+  let _ = expect_ok(w2.add_file_stored("stored.bin", stored_b))
+  let new_apk = expect_ok(w2.finish())
+
+  let (old_exp, made_exp, inf, def) = expect_ok(android_apk_inputs(old_apk, new_apk))
+  assert(inf.length() == 0 && def.length() == 0, "duplicate, unchanged, and stored entries must not be expanded")
+  assert(bytes_equal(old_exp, old_apk) && bytes_equal(made_exp, new_apk), "unexpanded APKs must stay verbatim")
+}
+
+test "android-apk rejects ZIP64 archives and entries" {
+  let w = zip::ZipWriter::new()
+  let _ = expect_ok(w.add_file("classes.dex", repeat_bytes("dex-", 20)))
+  let base = expect_ok(w.finish())
+
+  // 1. EOCD count == 0xffff
+  let bad_count = base.slice(0, base.length())
+  zip_write_le(bad_count, bad_count.length() - 22 + 10, 2, 0xffffL)
+  assert(expect_err(parse_apk_entries(bad_count)).index_of("ZIP64") >= 0, "EOCD count=0xffff must be rejected as ZIP64")
+
+  // 2. ZIP64 EOCD locator signature 0x07064b50 right before EOCD
+  let bad_loc = Bytes::new(base.length() + 20)
+  let eocd_at = base.length() - 22
+  base.blit_to(bad_loc, 0, 0, eocd_at)
+  zip_write_le(bad_loc, eocd_at, 4, 0x07064b50L)
+  base.blit_to(bad_loc, eocd_at, eocd_at + 20, 22)
+  assert(expect_err(parse_apk_entries(bad_loc)).index_of("ZIP64") >= 0, "ZIP64 locator must be rejected")
+
+  // 3. Central directory entry packed == 0xffffffff
+  let bad_entry = base.slice(0, base.length())
+  let cd_off = zip_le(bad_entry, eocd_at + 16, 4).to_int()
+  zip_write_le(bad_entry, cd_off + 20, 4, 0xffffffffL)
+  assert(expect_err(parse_apk_entries(bad_entry)).index_of("ZIP64") >= 0, "ZIP64 entry sentinel must be rejected")
+}
+
+test "android-apk CLI rejects --delta-installed-file, missing/misplaced --delta-apk-verify-arg, and non-android platforms" {
+  assert(validate_delta_cli("android", "android-apk", [], ["java", "dev.invar.Delta", "apply"], 0, 0).is_ok(),
+    "android + android-apk with verify_args must pass")
+  assert(expect_err(validate_delta_cli("android", "android-apk", [], [], 0, 0)).index_of("--delta-apk-verify-arg") >= 0,
+    "android-apk must require --delta-apk-verify-arg")
+  assert(expect_err(validate_delta_cli("linux", "linux-tar-gz", ["app"], ["java"], 0, 0)).index_of("--delta-apk-verify-arg") >= 0,
+    "non-android-apk mode must reject --delta-apk-verify-arg")
+  assert(expect_err(validate_delta_cli("macos", "mac-zip", [], ["java"], 0, 0)).index_of("--delta-apk-verify-arg") >= 0,
+    "mac-zip mode must reject --delta-apk-verify-arg")
+  assert(expect_err(validate_delta_cli("android", "", [], ["java"], 0, 0)).index_of("--delta-apk-verify-arg") >= 0,
+    "empty delta mode must reject --delta-apk-verify-arg")
+  assert(expect_err(validate_delta_cli("android", "android-apk", ["classes.dex"], ["java"], 0, 0)).index_of("--delta-installed-file") >= 0,
+    "android-apk must reject --delta-installed-file")
+  assert(expect_err(validate_delta_cli("linux", "android-apk", [], ["java"], 0, 0)).index_of("unsupported for this platform") >= 0,
+    "android-apk must reject non-android platforms")
+}
+
+test "android-apk handles reordered multi-range deflated entries" {
+  let dex_v1 = repeat_bytes("dex-payload-v1-", 60)
+  let dex_v2 = repeat_bytes("dex-payload-v2-", 60)
+  let lib_v1 = repeat_bytes("native-lib-v1-", 50)
+  let lib_v2 = repeat_bytes("native-lib-v2-", 50)
+
+  let w1 = zip::ZipWriter::new()
+  let _ = expect_ok(w1.add_file("classes.dex", dex_v1))
+  let _ = expect_ok(w1.add_file("lib/arm64-v8a/libapp.so", lib_v1))
+  let old_apk = expect_ok(w1.finish())
+
+  // Reverse entry order in new_apk to exercise independent sorting of inflate and deflate ranges.
+  let w2 = zip::ZipWriter::new()
+  let _ = expect_ok(w2.add_file("lib/arm64-v8a/libapp.so", lib_v2))
+  let _ = expect_ok(w2.add_file("classes.dex", dex_v2))
+  let new_apk = expect_ok(w2.finish())
+
+  let (old_exp, made_exp, inf, def) = expect_ok(android_apk_inputs(old_apk, new_apk))
+  assert(inf.length() == 2 && def.length() == 2, "both reordered changed entries must be expanded")
+  assert(inf[0].at < inf[1].at, "inflate_ranges must be sorted ascending")
+  assert(def[0].at < def[1].at, "deflate_ranges must be sorted ascending")
+  assert(def[0].len == lib_v2.length().to_int64() && def[1].len == dex_v2.length().to_int64(),
+    "deflate_ranges must match new_apk order")
+  let patch = expect_ok(encode_sfd1_delta(
+    old_exp, made_exp,
+    inflate_ranges=inf, deflate_ranges=def,
+    old_raw_for_verify=Some(old_apk),
+    chunk_size=1048576, level=6,
+  ))
+  let header = expect_ok(updater::parse_delta_header(patch))
+  assert(header.inflate == inf && header.deflate == def, "multi-range SFDELTA1 header must round-trip")
+}
+
+fn build_single_entry_dd_apk(payload : Bytes, signed_dd : Bool) -> Bytes {
+  let w = zip::ZipWriter::new()
+  let _ = expect_ok(w.add_file("classes.dex", payload))
+  let base = expect_ok(w.finish())
+  let eocd_at = base.length() - 22
+  let cd_off = zip_le(base, eocd_at + 16, 4).to_int()
+  let cd_size = zip_le(base, eocd_at + 12, 4).to_int()
+  let crc = zip_le(base, cd_off + 16, 4)
+  let packed = zip_le(base, cd_off + 20, 4)
+  let raw = zip_le(base, cd_off + 24, 4)
+  let dd_len = if signed_dd { 16 } else { 12 }
+  let out = Bytes::new(base.length() + dd_len)
+  base.blit_to(out, 0, 0, cd_off)
+  zip_write_le(out, 6, 2, zip_le(out, 6, 2) | 8L)
+  zip_write_le(out, 14, 4, 0L)
+  zip_write_le(out, 18, 4, 0L)
+  zip_write_le(out, 22, 4, 0L)
+  if signed_dd {
+    zip_write_le(out, cd_off, 4, 0x08074b50L)
+    zip_write_le(out, cd_off + 4, 4, crc)
+    zip_write_le(out, cd_off + 8, 4, packed)
+    zip_write_le(out, cd_off + 12, 4, raw)
+  } else {
+    zip_write_le(out, cd_off, 4, crc)
+    zip_write_le(out, cd_off + 4, 4, packed)
+    zip_write_le(out, cd_off + 8, 4, raw)
+  }
+  base.blit_to(out, cd_off, cd_off + dd_len, cd_size)
+  zip_write_le(out, cd_off + dd_len + 8, 2, zip_le(out, cd_off + dd_len + 8, 2) | 8L)
+  base.blit_to(out, eocd_at, eocd_at + dd_len, 22)
+  zip_write_le(out, eocd_at + dd_len + 16, 4, (cd_off + dd_len).to_int64())
+  out
+}
+
+test "android-apk accepts valid data descriptors (16B signed and 12B unsigned) and rejects mismatches" {
+  let dex_v1 = repeat_bytes("dex-dd-v1-", 40)
+  let dex_v2 = repeat_bytes("dex-dd-v2-", 40)
+  let dd16_v1 = build_single_entry_dd_apk(dex_v1, true)
+  let dd16_v2 = build_single_entry_dd_apk(dex_v2, true)
+  let dd12_v1 = build_single_entry_dd_apk(dex_v1, false)
+  let dd12_v2 = build_single_entry_dd_apk(dex_v2, false)
+
+  assert(parse_apk_entries(dd16_v1).is_ok(), "16-byte signed data descriptor must be accepted")
+  assert(parse_apk_entries(dd12_v1).is_ok(), "12-byte unsigned data descriptor must be accepted")
+  let (_, _, inf16, def16) = expect_ok(android_apk_inputs(dd16_v1, dd16_v2))
+  assert(inf16.length() == 1 && def16.length() == 1, "16-byte data descriptor APK must expand changed entry")
+  let (_, _, inf12, def12) = expect_ok(android_apk_inputs(dd12_v1, dd12_v2))
+  assert(inf12.length() == 1 && def12.length() == 1, "12-byte data descriptor APK must expand changed entry")
+
+  // Corrupting descriptor CRC/size must be rejected.
+  let bad_dd = dd16_v1.slice(0, dd16_v1.length())
+  let bad_dd_cd_off = zip_le(bad_dd, bad_dd.length() - 22 + 16, 4).to_int()
+  zip_write_le(bad_dd, bad_dd_cd_off - 4, 4, 0L)
+  assert(expect_err(parse_apk_entries(bad_dd)).index_of("data descriptor") >= 0,
+    "corrupted data descriptor must be rejected")
+
+  let w = zip::ZipWriter::new()
+  let _ = expect_ok(w.add_file("classes.dex", dex_v1))
+  let base = expect_ok(w.finish())
+  let eocd_at = base.length() - 22
+  let cd_off = zip_le(base, eocd_at + 16, 4).to_int()
+  let cd_size = zip_le(base, eocd_at + 12, 4).to_int()
+
+  // LFH bit 3 set without CD bit 3 / descriptor -> rejected.
+  let lfh_only_dd = base.slice(0, base.length())
+  zip_write_le(lfh_only_dd, 6, 2, zip_le(lfh_only_dd, 6, 2) | 8L)
+  zip_write_le(lfh_only_dd, 18, 4, 0L)
+  zip_write_le(lfh_only_dd, 22, 4, 0L)
+  assert(expect_err(parse_apk_entries(lfh_only_dd)).index_of("local header flags") >= 0,
+    "LFH-only bit 3 without matching CD bit 3 must be rejected")
+
+  // Both LFH and CD bit 3 set, but missing data descriptor -> rejected.
+  let missing_dd = lfh_only_dd.slice(0, lfh_only_dd.length())
+  zip_write_le(missing_dd, cd_off + 8, 2, zip_le(missing_dd, cd_off + 8, 2) | 8L)
+  assert(expect_err(parse_apk_entries(missing_dd)).index_of("data descriptor") >= 0,
+    "bit-3 entry without data descriptor must be rejected")
+
+  // Without bit 3: LFH packed mismatch -> rejected.
+  let bad_lfh_size = base.slice(0, base.length())
+  zip_write_le(bad_lfh_size, 6, 2, zip_le(bad_lfh_size, 6, 2) & 0xfff7L)
+  zip_write_le(bad_lfh_size, 18, 4, 0L)
+  assert(expect_err(parse_apk_entries(bad_lfh_size)).index_of("local header sizes") >= 0,
+    "mismatched LFH sizes without bit 3 must be rejected")
+
+  // LFH method mismatch -> rejected.
+  let bad_method = base.slice(0, base.length())
+  zip_write_le(bad_method, 8, 2, 0L)
+  assert(expect_err(parse_apk_entries(bad_method)).index_of("local header method") >= 0,
+    "mismatched LFH method must be rejected")
+
+  // CD size mismatch (extra trailing bytes in cd_size) -> rejected.
+  let bad_cd_size = base.slice(0, base.length())
+  zip_write_le(bad_cd_size, eocd_at + 12, 4, (cd_size - 1).to_int64())
+  assert(parse_apk_entries(bad_cd_size).is_err(), "truncated CD size must be rejected")
+
+  // Data extending past cd_off -> rejected.
+  let bad_data_oob = base.slice(0, base.length())
+  zip_write_le(bad_data_oob, cd_off + 20, 4, (cd_off + 1).to_int64())
+  assert(expect_err(parse_apk_entries(bad_data_oob)).index_of("past central directory") >= 0,
+    "entry data extending into CD must be rejected")
+}
+
+test "android-apk precheck enforces aggregate expanded size limit before inflating" {
+  let w1 = zip::ZipWriter::new()
+  let _ = expect_ok(w1.add_file("a.dex", repeat_bytes("aaaaaaaa", 100)))
+  let _ = expect_ok(w1.add_file("b.dex", repeat_bytes("bbbbbbbb", 100)))
+  let old_apk = expect_ok(w1.finish())
+
+  let w2 = zip::ZipWriter::new()
+  let _ = expect_ok(w2.add_file("a.dex", repeat_bytes("cccccccc", 100)))
+  let _ = expect_ok(w2.add_file("b.dex", repeat_bytes("dddddddd", 100)))
+  let new_apk = expect_ok(w2.finish())
+
+  // Each single entry is 800 bytes (< 1500), but expanded APK total > 1600 bytes (> 1500).
+  assert(expect_err(android_apk_inputs(old_apk, new_apk, max_total=1500L)).index_of("raw size limit") >= 0,
+    "aggregate expanded APK exceeding max_total must be rejected")
+  assert(android_apk_inputs(old_apk, new_apk, max_total=4096L).is_ok(),
+    "expanded APK within max_total must succeed")
+}
+
+test "verify_apk_delta_output rejects non-zero exit, missing file, and byte mismatch" {
+  let signed = "signed-apk-bytes".to_bytes()
+  assert(verify_apk_delta_output(signed, true, Some(signed)).is_ok(), "exact match must pass")
+  assert(expect_err(verify_apk_delta_output(signed, false, Some(signed))) == "APK delta applier did not reproduce the signed APK",
+    "non-zero exit must fail")
+  assert(expect_err(verify_apk_delta_output(signed, true, None)) == "APK delta applier did not reproduce the signed APK",
+    "missing output file must fail")
+  assert(expect_err(verify_apk_delta_output(signed, true, Some("wrong-apk-bytes!".to_bytes()))) == "APK delta applier did not reproduce the signed APK",
+    "mismatched output bytes must fail")
 }

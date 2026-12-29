@@ -58,24 +58,55 @@ fn bulk_delta(actor : Bytes, n : Int, size : Int) -> dstate_sync::DeltaBatch {
 ///| and a processor may be somebody else's (in CI one `poll` took 1.8 s). By the clock on the wall that would
 ///| use up a budget, and a node would take its peer for gone. Nor does it count how long a datagram took that
 ///| ended a wait, since this very thread had sent it by then.
+///|
+///| From one look to the next it goes on with the clock on the wall, by no more than the thread has computed.
+///| Windows tells that only in steps of 15.6 ms, so one such step counts as well. Else a round trip would take
+///| either no time or 15.6 ms there, and a congestion window would be made for a way of that length.
 struct OwnClock {
-  w : World
-  ///| What it says more than the thread has computed.
-  mut more_us : Int64
+  ///| What the thread has computed, and the clock on the wall.
+  thread_us : () -> Int64
+  wall_us : () -> Int64
+  ///| How far the first one goes at once.
+  step_us : Int64
+  mut now : Int64
+  ///| What the two said at the last look.
+  mut thread : Int64
+  mut wall : Int64
 }
 
 ///| It begins at what the clock on the wall says.
 fn OwnClock::new(w : World) -> OwnClock {
-  let clock = OwnClock::{ w, more_us: 0L }
-  clock.more_us = now_us() - clock.now_us()
-  clock
+  OwnClock::of(
+    fn() {
+      match os::thread_cpu_ns(w) {
+        Ok(ns) => ns / 1000L
+        Err(e) => panic(e.to_string())
+      }
+    },
+    now_us,
+  )
+}
+
+fn OwnClock::of(thread_us : () -> Int64, wall_us : () -> Int64) -> OwnClock {
+  let from = thread_us()
+  let mut thread = from
+  while thread == from { thread = thread_us() } // to ask is computing, too
+  let wall = wall_us()
+  OwnClock::{ thread_us, wall_us, step_us: thread - from, now: wall, thread, wall }
 }
 
 fn OwnClock::now_us(self : OwnClock) -> Int64 {
-  match os::thread_cpu_ns(self.w) {
-    Ok(ns) => ns / 1000L + self.more_us
-    Err(e) => panic(e.to_string())
-  }
+  let thread = (self.thread_us)()
+  self.goes_on(thread - self.thread + self.step_us)
+  self.thread = thread
+  self.now
+}
+
+///| By what went by since the last look, and by no more than `most`.
+fn OwnClock::goes_on(self : OwnClock, most : Int64) -> Unit {
+  let wall = (self.wall_us)()
+  self.now = self.now + (wall - self.wall).min(most)
+  self.wall = wall
 }
 
 ///| Wait for a datagram, for a timer of `nodes`, or until `limit`.
@@ -83,10 +114,59 @@ fn OwnClock::wait(self : OwnClock, poller : udp::UdpPoller, events : Array[udp::
   let mut due = limit
   for node in nodes { due = due.min(node.next_timeout_us().unwrap_or(due)) }
   let pause = (due - self.now_us()).max(0L)
-  let from = now_us()
-  if udp_ok(poller.wait_into_us(events, pause)) == 0 {
-    // Of how late the system ends it no more than a millisecond.
-    self.more_us = self.more_us + (now_us() - from).min(pause + 1000L)
+  let came = udp_ok(poller.wait_into_us(events, pause))
+  // Of how late the system ends it no more than a millisecond.
+  self.goes_on(if came == 0 { pause + 1000L } else { 0L })
+}
+
+///| What such a clock goes by, made up: a thread, and a wall.
+struct MadeUp {
+  mut thread : Int64
+  mut wall : Int64
+}
+
+fn MadeUp::computes(self : MadeUp, us : Int64) -> Unit {
+  self.thread = self.thread + us
+  self.wall = self.wall + us
+}
+
+test "the clock of the nodes goes on between two steps of the thread's time, and leaves out the disk" {
+  for step in [1L, 15625L] {
+    let at = MadeUp::{ thread: 7000L, wall: 1000000L }
+    let clock = OwnClock::of(
+      fn() {
+        at.computes(1L)
+        at.thread / step * step
+      },
+      fn() { at.wall },
+    )
+    let mut last = clock.now_us()
+    // To look takes 1 us as well.
+    let counts = fn(least : Int64, most : Int64, what : String) {
+      let us = clock.now_us() - last
+      expect(us >= least && us <= most + 1L, what + " counts " + us.to_string() + " us, with steps of " + step.to_string())
+      last = last + us
+    }
+    // Twice, since each has to leave the clock in order for the next.
+    for _ in 0..<2 {
+      for _ in 0..<1000 {
+        at.computes(300L)
+        counts(300L, 300L, "computing for 300 us")
+      }
+      at.wall = at.wall + 1800000L
+      counts(0L, 2L * step, "1.8 s of the disk")
+      at.computes(300000L)
+      counts(300000L, 300000L, "computing for 300 ms")
+      at.wall = at.wall + 100000L
+      clock.goes_on(100700L)
+      counts(100000L, 100000L, "waiting 100 ms for a timer")
+      at.wall = at.wall + 100000L
+      clock.goes_on(700L)
+      counts(700L, 700L, "a timer that came 100 ms late")
+      at.wall = at.wall + 100000L
+      clock.goes_on(0L)
+      counts(0L, 0L, "waiting for a datagram")
+    }
   }
 }
 

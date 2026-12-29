@@ -1507,3 +1507,468 @@ test "http hop captures bounded error bodies and drains them before reusing the 
     hop.close(w)
   })
 }
+
+test "strict_public allows homogeneous Fake-IPv4 resolution for HTTPS hostnames and blocks adjacent non-public IPv4" {
+  let strict = HttpHopPolicy::strict_public()
+  for ip in ["198.18.0.0", "198.18.1.42", "198.19.255.255"] {
+    let resolver : Option[(String) -> Result[Array[String], String]] = Some(fn(_h : String) { Ok([ip]) })
+    match parse_and_check_target_with_trust("https://anothersky.space/dav/file", strict, resolver, WssTrustMode::WebPki) {
+      Ok(t) => {
+        expect(t.host == "anothersky.space", "host preserved for Fake-IPv4 " + ip)
+        expect(t.connect_host == ip, "connect_host pinned to Fake-IPv4 " + ip)
+        expect(t.host_header == "anothersky.space", "host_header preserved for Fake-IPv4 " + ip)
+      }
+      Err(e) => panic("expected Fake-IPv4 " + ip + " to pass strict_public, got: " + e.to_string())
+    }
+  }
+  for blocked in ["198.51.100.1", "192.0.2.1", "203.0.113.1", "100.64.0.1", "100.100.100.200"] {
+    let resolver : Option[(String) -> Result[Array[String], String]] = Some(fn(_h : String) { Ok([blocked]) })
+    match parse_and_check_target_with_trust("https://anothersky.space/dav/file", strict, resolver, WssTrustMode::WebPki) {
+      Err(RuntimeError::SsrfBlocked(_)) => ()
+      Ok(_) => panic("adjacent non-public IPv4 must be SsrfBlocked: " + blocked)
+      Err(e) => panic("expected SsrfBlocked for " + blocked + ", got: " + e.to_string())
+    }
+  }
+}
+
+test "strict_public enforces exact fc00::/18 Fake-IPv6 boundary and prefers IPv4 in dual-stack Fake-IP" {
+  let strict = HttpHopPolicy::strict_public()
+  for ip in ["fc00::1234", "fc00:3fff:ffff:ffff:ffff:ffff:ffff:ffff"] {
+    let resolver : Option[(String) -> Result[Array[String], String]] = Some(fn(_h : String) { Ok([ip]) })
+    match parse_and_check_target_with_trust("https://anothersky.space/dav/file", strict, resolver, WssTrustMode::WebPki) {
+      Ok(t) => {
+        expect(t.host == "anothersky.space", "host preserved for Fake-IPv6 " + ip)
+        expect(t.connect_host == ip, "connect_host pinned to Fake-IPv6 " + ip)
+        expect(t.host_header == "anothersky.space", "host_header preserved for Fake-IPv6 " + ip)
+      }
+      Err(e) => panic("expected Fake-IPv6 " + ip + " to pass strict_public, got: " + e.to_string())
+    }
+  }
+  for blocked in [
+    "fc00:4000::1",
+    "fc40::1",
+    "fd00::1",
+    "fd00:ec2::254",
+    "fd20:ce::1",
+    "fd7a:115c:a1e0::1",
+  ] {
+    let resolver : Option[(String) -> Result[Array[String], String]] = Some(fn(_h : String) { Ok([blocked]) })
+    match parse_and_check_target_with_trust("https://anothersky.space/dav/file", strict, resolver, WssTrustMode::WebPki) {
+      Err(RuntimeError::SsrfBlocked(_)) => ()
+      Ok(_) => panic("out-of-range ULA IPv6 must be SsrfBlocked: " + blocked)
+      Err(e) => panic("expected SsrfBlocked for " + blocked + ", got: " + e.to_string())
+    }
+  }
+  for dual in [["198.18.1.42", "fc00::1234"], ["fc00::1234", "198.18.1.42"]] {
+    let resolver : Option[(String) -> Result[Array[String], String]] = Some(fn(_h : String) { Ok(dual) })
+    match parse_and_check_target_with_trust("https://anothersky.space/dav/file", strict, resolver, WssTrustMode::WebPki) {
+      Ok(t) => {
+        expect(t.host == "anothersky.space", "dual-stack Fake-IP host preserved")
+        expect(t.connect_host == "198.18.1.42", "dual-stack Fake-IP must prefer IPv4 Fake-IP")
+      }
+      Err(e) => panic("dual-stack homogeneous Fake-IP must pass, got: " + e.to_string())
+    }
+  }
+}
+
+test "strict_public blocks Fake-IP literal URLs before resolver and rejects embedded-IPv4, 2001:2::/48, private, and mixed resolutions" {
+  let strict = HttpHopPolicy::strict_public()
+  let calls = AtomicInt::new(0)
+  let counting_resolver : Option[(String) -> Result[Array[String], String]] = Some(fn(_h : String) {
+    let _ = calls.fetch_add(1)
+    Ok(["93.184.216.34"])
+  })
+  for literal_url in [
+    "https://198.18.1.42/dav/file",
+    "https://198.19.255.254/",
+    "https://[fc00::1234]/dav/file",
+  ] {
+    match parse_and_check_target_with_trust(literal_url, strict, counting_resolver, WssTrustMode::WebPki) {
+      Err(RuntimeError::SsrfBlocked(_)) => ()
+      Ok(_) => panic("literal Fake-IP URL must be SsrfBlocked: " + literal_url)
+      Err(e) => panic("expected SsrfBlocked for literal URL " + literal_url + ", got: " + e.to_string())
+    }
+  }
+  expect(calls.load() == 0, "resolver must not be called for literal Fake-IP URLs")
+
+  let bracketed_resolver : Option[(String) -> Result[Array[String], String]] = Some(fn(_h : String) {
+    Ok(["[::ffff:198.18.1.42]"])
+  })
+  match parse_and_check_target_with_trust("https://anothersky.space/dav/file", strict, bracketed_resolver, WssTrustMode::WebPki) {
+    Err(RuntimeError::InvalidConfig(_)) => ()
+    Ok(_) => panic("bracketed IPv6 resolver output must be InvalidConfig")
+    Err(e) => panic("expected InvalidConfig for bracketed resolver output, got: " + e.to_string())
+  }
+
+  for embedded_or_bm in [
+    "::ffff:198.18.1.42",
+    "::ffff:0:198.18.1.42",
+    "64:ff9b::c612:012a",
+    "64:ff9b:1::c612:00:012a:0",
+    "2002:c612:012a::",
+    "2001:0000:4136:e378:8000:63bf:39ed:fed5",
+    "2001:2::1",
+    "2001:2:0:ffff::1",
+  ] {
+    let resolver : Option[(String) -> Result[Array[String], String]] = Some(fn(_h : String) { Ok([embedded_or_bm]) })
+    match parse_and_check_target_with_trust("https://anothersky.space/dav/file", strict, resolver, WssTrustMode::WebPki) {
+      Err(RuntimeError::SsrfBlocked(_)) => ()
+      Ok(_) => panic("embedded-Fake-IP or 2001:2::/48 must be SsrfBlocked: " + embedded_or_bm)
+      Err(e) => panic("expected SsrfBlocked for " + embedded_or_bm + ", got: " + e.to_string())
+    }
+  }
+
+  for special in [
+    "127.0.0.1",
+    "::1",
+    "0.0.0.0",
+    "::",
+    "10.0.0.1",
+    "172.16.0.1",
+    "192.168.1.1",
+    "169.254.169.254",
+    "fe80::1",
+    "224.0.0.1",
+    "ff02::1",
+    "240.0.0.1",
+  ] {
+    let resolver : Option[(String) -> Result[Array[String], String]] = Some(fn(_h : String) { Ok([special]) })
+    match parse_and_check_target_with_trust("https://anothersky.space/dav/file", strict, resolver, WssTrustMode::WebPki) {
+      Err(RuntimeError::SsrfBlocked(_)) => ()
+      Ok(_) => panic("private/special IP must be SsrfBlocked: " + special)
+      Err(e) => panic("expected SsrfBlocked for " + special + ", got: " + e.to_string())
+    }
+  }
+
+  for mixed in [
+    ["93.184.216.34", "127.0.0.1"],
+    ["127.0.0.1", "93.184.216.34"],
+    ["93.184.216.34", "198.18.1.42"],
+    ["198.18.1.42", "93.184.216.34"],
+    ["2606:4700:4700::1111", "fc00::1234"],
+    ["198.18.1.42", "127.0.0.1"],
+    ["198.18.1.42", "fd00::1"],
+    ["fc00::1234", "fe80::1"],
+  ] {
+    let resolver : Option[(String) -> Result[Array[String], String]] = Some(fn(_h : String) { Ok(mixed) })
+    match parse_and_check_target_with_trust("https://anothersky.space/dav/file", strict, resolver, WssTrustMode::WebPki) {
+      Err(RuntimeError::SsrfBlocked(_)) => ()
+      Ok(_) => panic("mixed resolution must be SsrfBlocked")
+      Err(e) => panic("expected SsrfBlocked for mixed resolution, got: " + e.to_string())
+    }
+  }
+}
+
+test "strict_public gates Fake-IP on HTTPS scheme, verify_tls, and host-bound TLS trust" (w : World) {
+  let http_strict = HttpHopPolicy::{ ..HttpHopPolicy::strict_public(), allow_http: true }
+  for fake_ip in ["198.18.1.42", "fc00::1234"] {
+    let resolver : Option[(String) -> Result[Array[String], String]] = Some(fn(_h : String) { Ok([fake_ip]) })
+    match parse_and_check_target_with_trust("http://anothersky.space/dav/file", http_strict, resolver, WssTrustMode::WebPki) {
+      Err(RuntimeError::SsrfBlocked(_)) => ()
+      Ok(_) => panic("plain http Fake-IP must be SsrfBlocked: " + fake_ip)
+      Err(e) => panic("expected SsrfBlocked for plain http Fake-IP, got: " + e.to_string())
+    }
+  }
+  let pub_resolver : Option[(String) -> Result[Array[String], String]] = Some(fn(_h : String) { Ok(["93.184.216.34"]) })
+  match parse_and_check_target_with_trust("http://anothersky.space/dav/file", http_strict, pub_resolver, WssTrustMode::WebPki) {
+    Ok(t) => expect(t.connect_host == "93.184.216.34", "plain http public IP passes when allow_http=true")
+    Err(e) => panic("plain http public IP should pass when allow_http=true: " + e.to_string())
+  }
+
+  let fake_resolver : Option[(String) -> Result[Array[String], String]] = Some(fn(_h : String) { Ok(["198.18.1.42"]) })
+  let no_verify_strict = HttpHopPolicy::{ ..HttpHopPolicy::strict_public(), verify_tls: false }
+  match parse_and_check_target_with_trust("https://anothersky.space/dav/file", no_verify_strict, fake_resolver, WssTrustMode::WebPki) {
+    Err(RuntimeError::SsrfBlocked(_)) => ()
+    Ok(_) => panic("verify_tls=false must block Fake-IP under allow_private_net=false")
+    Err(e) => panic("expected SsrfBlocked for verify_tls=false Fake-IP, got: " + e.to_string())
+  }
+
+  let hop_no_verify = HttpHop::new(no_verify_strict)
+  match hop_no_verify.send(
+    w,
+    HttpHopRequest::{
+      method: "GET",
+      url: "https://93.184.216.34/dav/file",
+      headers: [],
+      body: Bytes::new(0),
+      allow_redirects: false,
+    },
+  ) {
+    Err(RuntimeError::InvalidConfig(msg)) =>
+    expect(msg == "strict_public policy requires verify_tls", "open_connection strict_public verify_tls guard: " + msg)
+    Ok(_) => panic("open_connection must reject strict_public with verify_tls=false")
+    Err(e) => panic("expected InvalidConfig from open_connection, got: " + e.to_string())
+  }
+  hop_no_verify.close(w)
+
+  let strict = HttpHopPolicy::strict_public()
+  let pin = Bytes::new(32)
+  match parse_and_check_target_with_trust(
+    "https://anothersky.space/dav/file",
+    strict,
+    fake_resolver,
+    WssTrustMode::PinnedLeafSha256(pin, Some("other.example")),
+  ) {
+    Err(RuntimeError::SsrfBlocked(_)) => ()
+    Ok(_) => panic("mismatched PinnedLeafSha256 verify_name must block Fake-IP")
+    Err(e) => panic("expected SsrfBlocked for mismatched pin verify_name, got: " + e.to_string())
+  }
+  for ok_trust in [
+    WssTrustMode::PinnedLeafSha256(pin, Some("anothersky.space")),
+    WssTrustMode::PinnedLeafSha256(pin, Some("ANOTHERSKY.SPACE")),
+    WssTrustMode::PinnedLeafSha256(pin, None),
+    WssTrustMode::SingleCaDer(Bytes::new(4)),
+  ] {
+    match parse_and_check_target_with_trust("https://anothersky.space/dav/file", strict, fake_resolver, ok_trust) {
+      Ok(t) => expect(t.connect_host == "198.18.1.42", "host-bound TLS trust allows Fake-IP")
+      Err(e) => panic("expected host-bound TLS trust to allow Fake-IP, got: " + e.to_string())
+    }
+  }
+}
+
+test "strict_public redirect hops allow cross-origin Fake-IP with Authorization stripped and block literal Fake-IP or HTTP downgrade" (w : World) {
+  let lfd_a = tcp_listen(w, "127.0.0.1", 0)
+  let lfd_b = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd_a >= 0 && lfd_b >= 0, "listen redirect mock servers")
+  let port_a = tcp_local_port(w, lfd_a)
+  let port_b = tcp_local_port(w, lfd_b)
+  let seen_b : Channel[String] = Channel::new(1)
+  let ok_flag = AtomicInt::new(0)
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          let locations = [
+            "https://origin-b.example/final",
+            "https://198.18.1.99/obj",
+            "http://origin-b.example/downgrade",
+            "http://public-downgrade.example/downgrade",
+          ]
+          for loc in locations {
+            let cfd = tcp_accept(w, lfd_a)
+            if cfd < 0 { break }
+            let _ = read_full_http_head(w, cfd)
+            let reply = "HTTP/1.1 302 Found\r\nLocation: " + loc + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            let _ = tcp_write(w, cfd, reply)
+            tcp_close(w, cfd)
+          }
+          tcp_close(w, lfd_a)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let cfd = tcp_accept(w, lfd_b)
+          if cfd >= 0 {
+            let req_head = read_full_http_head(w, cfd)
+            let _ = seen_b.send(req_head)
+            let _ = tcp_write(w, cfd, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            tcp_close(w, cfd)
+          }
+          tcp_close(w, lfd_b)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let resolver = fn(host : String) -> Result[Array[String], String] {
+            if host == "origin-a.example" {
+              Ok(["198.18.1.42"])
+            } else if host == "origin-b.example" {
+              Ok(["198.18.1.43"])
+            } else if host == "public-downgrade.example" {
+              Ok(["93.184.216.34"])
+            } else {
+              Err("unexpected host: " + host)
+            }
+          }
+          let redir_strict = HttpHopPolicy::{ ..HttpHopPolicy::strict_public(), allow_redirects: true }
+
+          // 1. Cross-origin HTTPS redirect to Fake-IP hostname succeeds and strips Authorization.
+          guard dial::tcp_connect_timeout(w, "127.0.0.1", port_a, 2000) is Ok(fd_a1) &&
+          dial::tcp_connect_timeout(w, "127.0.0.1", port_b, 2000) is Ok(fd_b1) else {
+            panic("connect mock redirect peers")
+          }
+          let hop1 = HttpHop::new(redir_strict).with_resolver(resolver)
+          hop1.pool.set(
+            "https://origin-a.example:443",
+            PooledConn::{
+              conn: TransportConn::Plain(fd_a1),
+              connect_host: "198.18.1.42",
+              leftover: Bytes::new(0),
+              peer_closed: false,
+              last_used_ms: monotonic_ms(),
+            },
+          )
+          hop1.pool.set(
+            "https://origin-b.example:443",
+            PooledConn::{
+              conn: TransportConn::Plain(fd_b1),
+              connect_host: "198.18.1.43",
+              leftover: Bytes::new(0),
+              peer_closed: false,
+              last_used_ms: monotonic_ms(),
+            },
+          )
+          let r1 = match hop1.send(
+            w,
+            HttpHopRequest::{
+              method: "GET",
+              url: "https://origin-a.example/start",
+              headers: [("Authorization", "Bearer top-secret"), ("X-Keep", "yes")],
+              body: Bytes::new(0),
+              allow_redirects: true,
+            },
+          ) {
+            Ok(r) => r
+            Err(e) => panic("cross-origin Fake-IP redirect must succeed: " + e.to_string())
+          }
+          expect(r1.status == 200 && r1.body == "ok".to_bytes(), "redirected Fake-IP response mismatch")
+          let req_b = match seen_b.recv_timeout(2000L) {
+            Ok(Some(head)) => head
+            _ => panic("server B did not receive redirected request")
+          }
+          expect(req_b.starts_with("GET /final HTTP/1.1\r\n"), "redirect path mismatch: " + req_b)
+          expect(!req_b.contains("Authorization") && !req_b.contains("top-secret"), "Authorization must be stripped cross-origin: " + req_b)
+          expect(req_b.contains("X-Keep: yes\r\n"), "non-auth header preserved: " + req_b)
+          hop1.close(w)
+
+          // 2. Redirect to literal Fake-IP URL https://198.18.1.99/obj is SsrfBlocked.
+          guard dial::tcp_connect_timeout(w, "127.0.0.1", port_a, 2000) is Ok(fd_a2) else { panic("connect A2") }
+          let hop2 = HttpHop::new(redir_strict).with_resolver(resolver)
+          hop2.pool.set(
+            "https://origin-a.example:443",
+            PooledConn::{
+              conn: TransportConn::Plain(fd_a2),
+              connect_host: "198.18.1.42",
+              leftover: Bytes::new(0),
+              peer_closed: false,
+              last_used_ms: monotonic_ms(),
+            },
+          )
+          match hop2.send(
+            w,
+            HttpHopRequest::{
+              method: "GET",
+              url: "https://origin-a.example/to-literal",
+              headers: [],
+              body: Bytes::new(0),
+              allow_redirects: true,
+            },
+          ) {
+            Err(RuntimeError::SsrfBlocked(_)) => ()
+            Ok(_) => panic("redirect to literal Fake-IP must be SsrfBlocked")
+            Err(e) => panic("expected SsrfBlocked on literal Fake-IP redirect, got: " + e.to_string())
+          }
+          hop2.close(w)
+
+          // 3. Redirect downgrading HTTPS -> HTTP (Fake-IP target) is rejected.
+          guard dial::tcp_connect_timeout(w, "127.0.0.1", port_a, 2000) is Ok(fd_a3) else { panic("connect A3") }
+          let hop3 = HttpHop::new(redir_strict).with_resolver(resolver)
+          hop3.pool.set(
+            "https://origin-a.example:443",
+            PooledConn::{
+              conn: TransportConn::Plain(fd_a3),
+              connect_host: "198.18.1.42",
+              leftover: Bytes::new(0),
+              peer_closed: false,
+              last_used_ms: monotonic_ms(),
+            },
+          )
+          match hop3.send(
+            w,
+            HttpHopRequest::{
+              method: "GET",
+              url: "https://origin-a.example/to-http",
+              headers: [],
+              body: Bytes::new(0),
+              allow_redirects: true,
+            },
+          ) {
+            Err(RuntimeError::InvalidConfig(_)) => ()
+            Ok(_) => panic("HTTPS->HTTP redirect must be blocked under strict_public")
+            Err(e) => panic("expected InvalidConfig on HTTPS->HTTP redirect, got: " + e.to_string())
+          }
+          hop3.close(w)
+
+          // 4. Even with allow_http=true, HTTPS -> HTTP downgrade to public IP is RedirectBlocked.
+          guard dial::tcp_connect_timeout(w, "127.0.0.1", port_a, 2000) is Ok(fd_a4) else { panic("connect A4") }
+          let redir_http = HttpHopPolicy::{ ..redir_strict, allow_http: true }
+          let hop4 = HttpHop::new(redir_http).with_resolver(resolver)
+          hop4.pool.set(
+            "https://origin-a.example:443",
+            PooledConn::{
+              conn: TransportConn::Plain(fd_a4),
+              connect_host: "198.18.1.42",
+              leftover: Bytes::new(0),
+              peer_closed: false,
+              last_used_ms: monotonic_ms(),
+            },
+          )
+          match hop4.send(
+            w,
+            HttpHopRequest::{
+              method: "GET",
+              url: "https://origin-a.example/to-http-pub",
+              headers: [],
+              body: Bytes::new(0),
+              allow_redirects: true,
+            },
+          ) {
+            Err(RuntimeError::RedirectBlocked(_)) => ()
+            Ok(_) => panic("HTTPS->HTTP downgrade must be RedirectBlocked")
+            Err(e) => panic("expected RedirectBlocked on HTTPS->HTTP downgrade, got: " + e.to_string())
+          }
+          hop4.close(w)
+          ok_flag.store(1)
+        }
+      )
+    }
+  )
+  expect(ok_flag.load() == 1, "redirect Fake-IP guard test did not complete")
+}
+
+test "is_private_or_special_host and ShareHost::dial_pex still reject Fake-IP addresses" (w : World) {
+  expect(is_private_or_special_host("198.18.1.42"), "198.18.1.42 remains private/special")
+  expect(is_private_or_special_host("fc00::1234"), "fc00::1234 remains private/special")
+
+  let root = make_temp_root("pex-fakeip")
+  let storage = match ShareFileStore::open(root) {
+    Ok(s) => s
+    Err(e) => panic("open share store: " + e.to_string())
+  }
+  guard seep::ShareCapability::create(rand_bytes(32), rand_bytes(32), rand_bytes(32)) is Ok(cap) else {
+    panic("capability")
+  }
+  let host = match ShareHost::new(storage, cap, rand_bytes(32), seep::SharePeerRole::Guest) {
+    Ok(h) => h
+    Err(e) => panic("create share host: " + e.to_string())
+  }
+
+  let v4_fake = Bytes::new(16)
+  v4_fake[10] = (255).to_byte()
+  v4_fake[11] = (255).to_byte()
+  v4_fake[12] = (198).to_byte()
+  v4_fake[13] = (18).to_byte()
+  v4_fake[14] = (1).to_byte()
+  v4_fake[15] = (42).to_byte()
+  match host.dial_pex(w, seep::SharePexEntry::{ peer: rand_bytes(32), address: v4_fake, port: 8443 }, allow_private_net=false) {
+    Err(RuntimeError::Seep(seep::SeepError::Authentication)) => ()
+    Ok(_) => panic("ShareHost::dial_pex must reject 198.18.1.42")
+    Err(e) => panic("expected Authentication error for dial_pex 198.18.1.42, got: " + e.to_string())
+  }
+
+  let v6_fake = Bytes::new(16)
+  v6_fake[0] = (0xFC).to_byte()
+  v6_fake[14] = (0x12).to_byte()
+  v6_fake[15] = (0x34).to_byte()
+  match host.dial_pex(w, seep::SharePexEntry::{ peer: rand_bytes(32), address: v6_fake, port: 8443 }, allow_private_net=false) {
+    Err(RuntimeError::Seep(seep::SeepError::Authentication)) => ()
+    Ok(_) => panic("ShareHost::dial_pex must reject fc00::1234")
+    Err(e) => panic("expected Authentication error for dial_pex fc00::1234, got: " + e.to_string())
+  }
+
+  cleanup_root(root)
+}

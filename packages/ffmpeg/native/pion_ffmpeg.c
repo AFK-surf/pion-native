@@ -3168,6 +3168,13 @@ static int avi_reorders(const reader_t *r, const AVStream *st) {
            st->codecpar->video_delay > 0 && is_avi(r);
 }
 
+// Of H.264 and HEVC with B pictures an AVI gives no PTS at all. There FFmpeg dates a picture by the packet that brings it out of
+// the decoder, which comes so many pictures later.
+static int avi_delay(const reader_t *r, const AVStream *st) {
+    enum AVCodecID codec = st->codecpar->codec_id;
+    return (codec == AV_CODEC_ID_H264 || codec == AV_CODEC_ID_HEVC) && is_avi(r) ? st->codecpar->video_delay : 0;
+}
+
 // An AVI jump begins at the earliest chunk of any stream. With interleaved sound that may be before
 // some empty picture chunks which the video index already counted. Find the extra ticks once at the
 // first indexed picture. The AVI index points to the eight-byte header, the packet to its contents.
@@ -3910,6 +3917,7 @@ static int leave_device(reader_t *r) {
 #define SEEK_KEY_WAIT_MAX 300
 
 static int is_clean_break(const AVCodecParameters *par, const AVPacket *pkt);
+static int may_lead(const AVCodecParameters *par, const AVPacket *pkt);
 
 static int uses_videotoolbox(const reader_t *r) {
     if (r->fetched == NULL || r->video.ctx == NULL) {
@@ -5600,7 +5608,7 @@ int64_t pion_ffmpeg_reader_cover(int64_t h, uint8_t **out) {
 // one tick during probing and a whole frame after a jump. Use the next nonempty
 // chunk where the pictures are shown on the clock of the index.
 static int64_t avi_duration(reader_t *r, AVStream *st, int64_t at, int64_t otherwise) {
-    if (st->codecpar->video_delay != 0 && !avi_reorders(r, st)) {
+    if (st->codecpar->video_delay != 0 && !avi_reorders(r, st) && avi_delay(r, st) == 0) {
         return otherwise;
     }
     int i = r->avi_next;
@@ -7170,7 +7178,8 @@ static int look(reader_t *r, const AVStream *base, const AVStream *st, int64_t l
         int is_read = reads_sound(r, (int)i) && !is_empty(r, (int)i);
         left |= is_read ? (before == NULL ? UINT64_MAX : before->sought) & stream_bit((int)i) : 0;
     }
-    int begun = st == NULL, hidden = 0, delayed = 0, over = 0, first = -1, by_sound = reads_sound(r, base->index);
+    int begun = st == NULL, hidden = 0, over = 0, first = -1, by_sound = reads_sound(r, base->index);
+    int delayed = 0, leading = 0; // the keyframe is shown once so many pictures more have come, or (-1) with the next reference picture
     int64_t from = PION_FFMPEG_UNKNOWN;     // the wait for the sound began here
     int64_t first_us = PION_FFMPEG_UNKNOWN; // of `first`, the stream that came first of all
     int64_t wait_us = before == NULL && is_in_vain(r, base->index, heard) ? LOOK_US : LOOK_FAR_US; // for `base`, if that is sound
@@ -7189,14 +7198,15 @@ static int look(reader_t *r, const AVStream *base, const AVStream *st, int64_t l
         const AVStream *of = r->fmt->streams[pkt->stream_index];
         int64_t ts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts, dts = pkt->dts != AV_NOPTS_VALUE ? pkt->dts : ts;
         int64_t now = dts == AV_NOPTS_VALUE ? PION_FFMPEG_UNKNOWN : near_us(dts, of->time_base);
-        if (delayed && of == st) {
+        if (delayed != 0 && of == st) {
             // B pictures (PTS = DTS) can precede the keyframe on screen.
             if (now > limit) {
                 av_packet_unref(pkt);
                 return 0;
             }
-            begun = pkt->pts != pkt->dts;
-            delayed = !begun;
+            leading = leading && may_lead(of->codecpar, pkt); // these come out first
+            delayed = delayed > 0 ? delayed - !leading : pkt->pts == pkt->dts ? -1 : 0;
+            begun = delayed == 0;
         } else if (hidden && of == st) { // that keyframe is the right one only if a picture is shown behind it by then
             // An earlier B picture may need the previous group. Keep looking for
             // a picture this group can show before giving up on the hidden key.
@@ -7216,8 +7226,9 @@ static int look(reader_t *r, const AVStream *base, const AVStream *st, int64_t l
                 return 0;
             }
             hidden = (pkt->flags & AV_PKT_FLAG_DISCARD) != 0;
-            delayed = !hidden && pkt->pts == AV_NOPTS_VALUE && dts > 0 && avi_reorders(r, of);
-            begun = !hidden && !delayed;
+            delayed = hidden || pkt->pts != AV_NOPTS_VALUE || dts <= 0 ? 0 : avi_reorders(r, of) ? -1 : avi_delay(r, of);
+            leading = delayed > 0 && (of->codecpar->codec_id == AV_CODEC_ID_HEVC || !is_clean_break(of->codecpar, pkt));
+            begun = !hidden && delayed == 0;
         }
         if (of == base) {
             s->at_us = s->at_us == PION_FFMPEG_UNKNOWN ? now : s->at_us;
@@ -7249,7 +7260,7 @@ static int look(reader_t *r, const AVStream *base, const AVStream *st, int64_t l
             int64_t until = (long_way ? FFMAX(from, heard) + LOOK_US : from + LOOK_LESS_US) + behind;
             over = begun && (undated > 1000 || now > until + (of == base ? 0 : LOOK_FAR_US));
         }
-        if (delayed && !s->whole) {
+        if (delayed != 0 && !s->whole) {
             av_packet_unref(pkt);
             return 0;
         }
@@ -7599,7 +7610,8 @@ static int go_to(reader_t *r, int64_t ts, int64_t heard) {
         rc = there && to == ts ? rc : demux_seek(r, to);
         there = 0;
         int due = rc >= 0 && look(r, base, st, limit, heard, NULL, &s);
-        if (rc >= 0 && !due && back == 0 && !at_start && r->lost == 0 && s.key_dts > 0 && base == st && avi_reorders(r, st)) {
+        if (rc >= 0 && !due && back == 0 && !at_start && r->lost == 0 && s.key_dts > 0 && base == st &&
+            (avi_reorders(r, st) || avi_delay(r, st) > 0)) {
             // Ask for the group just before this key, however short the groups are.
             to = FFMAX(r->start_us, near_us(s.key_dts - 1, st->time_base));
             rc = demux_seek(r, to);
@@ -13983,8 +13995,8 @@ static int unit_prefix(const AVCodecParameters *par) {
     return (p[size_at] & 3) + 1;
 }
 
-// The NAL unit type of the first slice in a packet of H.264 or HEVC, -1 = there is none.
-static int slice_type(const AVCodecParameters *par, const AVPacket *pkt) {
+// The NAL unit type of the first slice in a packet of H.264 or HEVC, -1 = there is none. `*at` is where that unit begins.
+static int first_slice(const AVCodecParameters *par, const AVPacket *pkt, const uint8_t **at) {
     int hevc = par->codec_id == AV_CODEC_ID_HEVC;
     int len_size = unit_prefix(par);
     const uint8_t *p = pkt->data;
@@ -14009,6 +14021,7 @@ static int slice_type(const AVCodecParameters *par, const AVPacket *pkt) {
         }
         int type = hevc ? (*p >> 1) & 63 : *p & 31;
         if (hevc ? type < 32 : type >= 1 && type <= 5) {
+            *at = p;
             return type;
         }
         if (len > end - p) {
@@ -14017,6 +14030,22 @@ static int slice_type(const AVCodecParameters *par, const AVPacket *pkt) {
         p += len;
     }
     return -1;
+}
+
+static int slice_type(const AVCodecParameters *par, const AVPacket *pkt) {
+    const uint8_t *at = NULL;
+    return first_slice(par, pkt, &at);
+}
+
+// Whether a picture of H.264 or HEVC that comes behind a keyframe may be shown before it: HEVC says so, and in H.264 it is a
+// B picture, whose first slice begins with the codes of 0 (its first block) and of 1 or 6 (its type).
+static int may_lead(const AVCodecParameters *par, const AVPacket *pkt) {
+    const uint8_t *at = NULL;
+    int type = first_slice(par, pkt, &at);
+    if (par->codec_id == AV_CODEC_ID_HEVC) {
+        return type >= 6 && type <= 9;
+    }
+    return type > 0 && pkt->data + pkt->size - at > 1 && ((at[1] & 0xF0) == 0xA0 || (at[1] & 0xFC) == 0x9C);
 }
 
 // Whether the decoder forgets every earlier picture at this keyframe, so that it can follow another

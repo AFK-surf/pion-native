@@ -1,4 +1,5 @@
 import "fetch"
+import "fs_ops"
 import "json"
 import "seep_s3"
 import "updater"
@@ -139,6 +140,46 @@ fn upload_asset(
   github_id(asset)
 }
 
+fn upload_staged_manifest(
+  w : World, github : GitHub, feed : Feed, release_id : String,
+  name : String, manifest : Bytes, release : Release,
+  seed : Bytes, ring : updater::KeyRing, reuse_live_expires : Bool,
+) -> Result[(Int64, Bytes), String] {
+  let url = github.uploads + "/" + release_id + "/assets?name=" + seep_s3::sigv4_uri_encode(name, true)
+  let response = github_request(w, github, "POST", url, manifest, "application/json")?
+  if response.status == 422 {
+    let existing = public_get_retry(w, feed, name, MANIFEST_LIMIT, true)?
+    if existing.status != 200 {
+      return Err("GitHub asset name is occupied and its bytes could not be verified: " + name)
+    }
+    let mut expected = manifest
+    if reuse_live_expires {
+      match verify_manifest(feed, existing.body, ring) {
+        Ok(seen) => {
+          if seen.build == release.build && seen.expires > 0L {
+            let reused = Release::{ ..release, expires: seen.expires }
+            expected = manifest_bytes(feed, reused, seed, delta_fields=signed_delta_fields(manifest)?)?
+            let _ = verify_manifest(feed, expected, ring)?
+          }
+        }
+        Err(_) => ()
+      }
+    }
+    if !bytes_equal(existing.body, expected) {
+      return Err("GitHub asset name is occupied and its bytes could not be verified: " + name)
+    }
+    return match find_asset(w, github, release_id, name)? {
+      Some(id) => Ok((id, expected))
+      None => Err("GitHub asset was not found after upload conflict: " + name)
+    }
+  }
+  let asset = github_json(response, "upload GitHub asset", 201)?
+  if required_text(asset, "name")? != name {
+    return Err("GitHub renamed uploaded asset: " + name)
+  }
+  Ok((github_id(asset)?, manifest))
+}
+
 fn rename_asset(w : World, github : GitHub, asset_id : Int64, name : String) -> Result[Unit, String] {
   let body = updater::json_obj([("name", json::JStr(name))])
   let url = github.api + "/assets/" + asset_id.to_string()
@@ -153,6 +194,7 @@ fn rename_asset(w : World, github : GitHub, asset_id : Int64, name : String) -> 
 fn publish_github(
   w : World, config : json::JsonValue, os : String, arch : String, input : String,
   archive_path : String, seed : Bytes, ring : updater::KeyRing, live_keys : updater::KeyRing, initial : Bool, options : DeltaOptions,
+  expires_sec~ : Int64 = 0L,
 ) -> Result[Unit, String] {
   let owner = required_text(config, "owner")?
   let repo = required_text(config, "repo")?
@@ -179,14 +221,15 @@ fn publish_github(
   let release_id = github_id(tagged)?.to_string()
 
   let current = public_get_retry(w, feed, feed.name, MANIFEST_LIMIT, !initial)?
-  match prepare_publish(w, feed, current, input, archive_path, seed, ring, live_keys, initial)? {
+  let now_sec = fs_ops::unix_time_ms() / 1000L
+  match prepare_publish(w, feed, current, input, archive_path, seed, ring, live_keys, initial, expires_sec=expires_sec, now_sec=now_sec)? {
     PublishPlan::AlreadyLive(body) => {
       let expected_build = verify_manifest(feed, body, ring)?.build
       verify_public(w, feed, body, expected_build, ring, None)
     }
     PublishPlan::Upload(live, release, archive, base) => {
       let _ = upload_asset(w, github, feed, release_id, release.file, archive, "application/octet-stream")?
-      let manifest = delta_manifest(w, feed, release, archive, current, base, seed, ring, live_keys, options,
+      let mut manifest = delta_manifest(w, feed, release, archive, current, base, seed, ring, live_keys, options,
         fn(name, patch, deadline) {
           github_delta_capacity(w, github, release_id, deadline)?
           let _ = upload_asset(w, github, feed, release_id, name, patch, "application/octet-stream",
@@ -203,7 +246,10 @@ fn publish_github(
           "-" + updater::artifact_sha256_hex(manifest).slice(0, 12)
         }
         let staged = feed.name + ".build-" + release.build.to_string() + suffix
-        let staged_id = upload_asset(w, github, feed, release_id, staged, manifest, "application/json")?
+        let (staged_id, resolved_manifest) = upload_staged_manifest(
+          w, github, feed, release_id, staged, manifest, release, seed, ring, expires_sec > 0L,
+        )?
+        manifest = resolved_manifest
         let old_id = match find_asset(w, github, release_id, feed.name)? {
           Some(id) => id
           None => return Err("live GitHub manifest asset is missing")

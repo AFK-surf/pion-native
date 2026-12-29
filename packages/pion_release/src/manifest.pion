@@ -13,6 +13,7 @@ struct Release {
   size : Int64
   min_os : String
   notes_url : String
+  expires : Int64
 }
 
 struct Feed {
@@ -77,18 +78,41 @@ fn manifest_bytes(
   feed : Feed, release : Release, seed : Bytes,
   delta_fields~ : Array[(String, json::JsonValue)] = [],
 ) -> Result[Bytes, String] {
-  let payload_fields = [
-    ("kind", json::JStr(feed.kind)),
-    ("channel", json::JStr(feed.channel)),
-    ("version", json::JStr(release.version)),
+  let mut deltas_field : Option[json::JsonValue] = None
+  let mut raw_field : Option[json::JsonValue] = None
+  for field in delta_fields {
+    if field.0 == "deltas" {
+      deltas_field = Some(field.1)
+    } else if field.0 == "raw" {
+      raw_field = Some(field.1)
+    }
+  }
+  let payload_fields : Array[(String, json::JsonValue)] = [
     ("build", json::JInt(release.build)),
-    ("file", json::JStr(release.file)),
-    ("sha256", json::JStr(release.sha256)),
-    ("size", json::JInt(release.size)),
-    ("min_os", json::JStr(release.min_os)),
-    ("notes_url", json::JStr(release.notes_url)),
+    ("channel", json::JStr(feed.channel)),
   ]
-  for field in delta_fields { payload_fields.push(field) }
+  match deltas_field {
+    Some(value) => payload_fields.push(("deltas", value))
+    None => ()
+  }
+  if release.expires > 0L {
+    payload_fields.push(("expires", json::JInt(release.expires)))
+  }
+  payload_fields.push(("file", json::JStr(release.file)))
+  payload_fields.push(("kind", json::JStr(feed.kind)))
+  if release.min_os != "" {
+    payload_fields.push(("min_os", json::JStr(release.min_os)))
+  }
+  if release.notes_url != "" {
+    payload_fields.push(("notes_url", json::JStr(release.notes_url)))
+  }
+  match raw_field {
+    Some(value) => payload_fields.push(("raw", value))
+    None => ()
+  }
+  payload_fields.push(("sha256", json::JStr(release.sha256)))
+  payload_fields.push(("size", json::JInt(release.size)))
+  payload_fields.push(("version", json::JStr(release.version)))
   let payload = updater::json_obj(payload_fields)
   let signed = map_error(updater::sign_canonical_payload(seed, payload), fn(e) { e.to_string() })?
   let envelope = updater::json_obj([
@@ -104,6 +128,9 @@ fn manifest_bytes(
     ("size", json::JInt(release.size)),
     ("signed", envelope),
   ]
+  if release.expires > 0L {
+    root_fields.push(("expires", json::JInt(release.expires)))
+  }
   for field in delta_fields {
     // Mirror canonical field order so an AlreadyLive rerun can rebuild the exact
     // same envelope from the authenticated payload alone.
@@ -123,6 +150,7 @@ fn verify_manifest(feed : Feed, body : Bytes, ring : updater::KeyRing) -> Result
   (path != "" && path != manifest.file) {
     return Err("release archive must be a basename for the configured platform")
   }
+  verify_outer_expires(body, manifest.expires)?
   let fields = signed_delta_fields(body)?
   if fields.length() != 0 && (fields.length() != 2 || manifest.raw.is_none() || manifest.deltas.length() == 0) {
     return Err("signed delta metadata requires a raw artifact and at least one delta")
@@ -134,6 +162,23 @@ fn verify_manifest(feed : Feed, body : Bytes, ring : updater::KeyRing) -> Result
     }
   }
   Ok(manifest)
+}
+
+// Call after signature verification. Top-level expires must match signed expires strictly.
+fn verify_outer_expires(body : Bytes, signed_expires : Int64) -> Result[Unit, String] {
+  let root = updater::parse_strict_json_bytes(body)?
+  match (signed_expires == 0L, updater::json_get(root, "expires")) {
+    (true, None) => Ok(())
+    (true, Some(_)) => Err("outer expires present without signed expires")
+    (false, None) => Err("outer manifest is missing signed expires")
+    (false, Some(value)) => {
+      let outer = parse_expires_field(value)?
+      if outer != signed_expires {
+        return Err("outer expires differs from signed expires")
+      }
+      Ok(())
+    }
+  }
 }
 
 // Call after signature verification. The outer values are only checked for equality.
@@ -158,7 +203,66 @@ fn signed_delta_fields(body : Bytes) -> Result[Array[(String, json::JsonValue)],
   Ok(fields)
 }
 
-fn new_release(feed : Feed, metadata : json::JsonValue, archive : Bytes) -> Result[Release, String] {
+fn parse_expires_sec(text : String) -> Result[Int64, String] {
+  if text.length() == 0 {
+    return Err("--expires-sec must be a positive decimal integer")
+  }
+  let mut value = 0L
+  for i in 0..<text.length() {
+    let digit = text.code_unit_at(i) - 48
+    if digit < 0 || digit > 9 {
+      return Err("--expires-sec must be a positive decimal integer")
+    }
+    let d = digit.to_int64()
+    if value > (MAX_BUILD - d) / 10L {
+      return Err("--expires-sec exceeds JSON safe integer range")
+    }
+    value = value * 10L + d
+  }
+  if value == 0L {
+    return Err("--expires-sec must be positive")
+  }
+  Ok(value)
+}
+
+fn parse_expires_field(value : json::JsonValue) -> Result[Int64, String] {
+  match value {
+    json::JInt(n) => {
+      if n < 1L || n > MAX_BUILD {
+        return Err("expires must be a positive safe integer")
+      }
+      Ok(n)
+    }
+    _ => Err("expires must be a positive safe integer")
+  }
+}
+
+fn compute_expires(expires_sec : Int64, now_sec : Int64) -> Result[Int64, String] {
+  if expires_sec == 0L {
+    return Ok(0L)
+  }
+  if expires_sec < 1L || now_sec < 0L || now_sec > MAX_BUILD || expires_sec > MAX_BUILD - now_sec {
+    return Err("computed expires exceeds JSON safe integer range")
+  }
+  Ok(now_sec + expires_sec)
+}
+
+fn resolve_expires(metadata : json::JsonValue, expires_sec : Int64, now_sec : Int64) -> Result[Int64, String] {
+  match updater::json_get(metadata, "expires") {
+    Some(value) => {
+      if expires_sec > 0L {
+        return Err("cannot specify both build.json expires and --expires-sec")
+      }
+      parse_expires_field(value)
+    }
+    None => compute_expires(expires_sec, now_sec)
+  }
+}
+
+fn new_release(
+  feed : Feed, metadata : json::JsonValue, archive : Bytes,
+  expires_sec~ : Int64 = 0L, now_sec~ : Int64 = 0L,
+) -> Result[Release, String] {
   let build = match updater::json_get(metadata, "build") {
     Some(value) => updater::json_as_i64(value).unwrap_or(0L)
     None => 0L
@@ -178,5 +282,6 @@ fn new_release(feed : Feed, metadata : json::JsonValue, archive : Bytes) -> Resu
     size: archive.length().to_int64(),
     min_os: updater::json_get_str(metadata, "min_os").unwrap_or(""),
     notes_url: updater::json_get_str(metadata, "notes_url").unwrap_or(""),
+    expires: resolve_expires(metadata, expires_sec, now_sec)?,
   })
 }

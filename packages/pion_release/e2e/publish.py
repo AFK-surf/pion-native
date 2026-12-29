@@ -787,6 +787,142 @@ def check_large_build_delta(binary, directory, server):
     print("PASS large-build binary delta: 10000000069 → 10000000070 emits signed raw and .delta")
 
 
+def check_optional_fields_and_expires(binary, directory, server):
+    state = server.state
+    origin = f"http://127.0.0.1:{server.server_port}"
+    config = directory / "opt-config.json"
+    config.write_text(json.dumps({
+        "backend": "s3", "public_base": origin + "/public", "endpoint": origin,
+        "kind": "example-desktop", "channel": "stable", "region": "us-east-1",
+        "bucket": "example", "allow_http": True,
+    }))
+    metadata = directory / "opt-metadata.json"
+    archive = directory / "app.bin"
+    archive.write_bytes(b"optional fields payload")
+    env = dict(os.environ, AWS_ACCESS_KEY_ID="test", AWS_SECRET_ACCESS_KEY="test",
+               AWS_SESSION_TOKEN="example-session-token",
+               PION_RELEASE_ED25519_SEED=base64.b64encode(SEED).decode())
+
+    def run_meta(meta, *flags, error=None):
+        metadata.write_text(json.dumps(meta))
+        args = [binary, "publish", str(config), "linux", "x64", str(metadata),
+                "--expected-pubkey", base64.b64encode(PUBLIC_KEY).decode(),
+                "--archive", str(archive), *flags]
+        result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=45)
+        output = result.stdout + result.stderr
+        if error is None:
+            assert result.returncode == 0, output
+            return state["objects"][LATEST][0]
+        assert result.returncode != 0 and error in output, (result.returncode, output)
+        return None
+
+    # 1. Empty min_os/notes_url omitted, no expires.
+    raw1 = run_meta({"version": "1.0.1", "build": 1, "file": "app.bin", "min_os": "", "notes_url": ""}, "--initial")
+    outer1, payload1 = json.loads(raw1), signed_payload(raw1)
+    assert "min_os" not in payload1 and "notes_url" not in payload1
+    assert "expires" not in payload1 and "expires" not in outer1
+
+    # 2. build.json expires written to both signed payload and outer JSON.
+    raw2 = run_meta({"version": "1.0.2", "build": 2, "file": "app.bin", "expires": 1893456000})
+    outer2, payload2 = json.loads(raw2), signed_payload(raw2)
+    assert payload2["expires"] == 1893456000 and outer2["expires"] == 1893456000
+    assert "min_os" not in payload2 and "notes_url" not in payload2
+
+    # 3. --expires-sec TTL computes now + N and cross-second rerun stays AlreadyLive.
+    before = int(time.time())
+    raw3 = run_meta({"version": "1.0.3", "build": 3, "file": "app.bin"}, "--expires-sec", "3600")
+    after = int(time.time())
+    outer3, payload3 = json.loads(raw3), signed_payload(raw3)
+    assert before + 3600 <= payload3["expires"] <= after + 3600, (before, payload3["expires"], after)
+    assert outer3["expires"] == payload3["expires"]
+    time.sleep(1.2)
+    raw3_rerun = run_meta({"version": "1.0.3", "build": 3, "file": "app.bin"}, "--expires-sec", "3600")
+    assert raw3_rerun == raw3, "S3 --expires-sec cross-second rerun must reuse live expires"
+
+    # 3b. --initial + --expires-sec cross-second rerun stays AlreadyLive on a new feed.
+    metadata.write_text(json.dumps({"version": "1.0.1", "build": 1, "file": "app.bin"}))
+    init_args = [binary, "publish", str(config), "macos", "arm64", str(metadata),
+                 "--expected-pubkey", base64.b64encode(PUBLIC_KEY).decode(),
+                 "--archive", str(archive), "--initial", "--expires-sec", "3600"]
+    res_init1 = subprocess.run(init_args, env=env, capture_output=True, text=True, timeout=45)
+    assert res_init1.returncode == 0, res_init1.stdout + res_init1.stderr
+    mac_raw1 = state["objects"]["latest-macos-arm64.json"][0]
+    time.sleep(1.2)
+    res_init2 = subprocess.run(init_args, env=env, capture_output=True, text=True, timeout=45)
+    assert res_init2.returncode == 0, res_init2.stdout + res_init2.stderr
+    assert state["objects"]["latest-macos-arm64.json"][0] == mac_raw1, "S3 --initial --expires-sec cross-second rerun must reuse live expires"
+
+    # 4. Conflict and invalid expires rejected.
+    run_meta({"version": "1.0.4", "build": 4, "file": "app.bin", "expires": 1893456000}, "--expires-sec", "60", error="both")
+    run_meta({"version": "1.0.4", "build": 4, "file": "app.bin", "expires": 0}, error="positive safe integer")
+    run_meta({"version": "1.0.4", "build": 4, "file": "app.bin"}, "--expires-sec", "0", error="positive")
+    print("PASS optional fields & expires: empty omitted, build.json expires, --expires-sec TTL, conflict/invalid rejected")
+
+
+def check_github_expires(binary, directory, server):
+    state = server.state
+    origin = f"http://127.0.0.1:{server.server_port}"
+    config = directory / "gh-exp-config.json"
+    config.write_text(json.dumps({
+        "backend": "github", "owner": "publisher", "repo": "updates",
+        "kind": "example-linux-x64", "channel": "stable", "allow_http": True,
+        "api_base": origin + "/api", "upload_base": origin + "/upload",
+        "download_base": origin + "/download",
+    }))
+    metadata = directory / "gh-exp-metadata.json"
+    archive = directory / "archive.zip"
+    archive.write_bytes(b"github expires archive")
+    env = dict(os.environ, GH_TOKEN="example-github-token",
+               PION_RELEASE_ED25519_SEED=base64.b64encode(SEED).decode())
+    stable = state["assets"][10]
+
+    def run_gh(build, *flags, error=None):
+        state["events"].clear()
+        metadata.write_text(json.dumps({"version": f"1.0.{build}", "build": build, "file": "example.zip"}))
+        args = [binary, "publish", str(config), "linux", "x64", str(metadata),
+                "--expected-pubkey", base64.b64encode(PUBLIC_KEY).decode(),
+                "--archive", str(archive), *flags]
+        res = subprocess.run(args, env=env, capture_output=True, text=True, timeout=45)
+        output = res.stdout + res.stderr
+        if error is None:
+            assert res.returncode == 0, output
+        else:
+            assert res.returncode != 0 and error in output, (res.returncode, output)
+        return list(state["events"])
+
+    # Initial publish with --expires-sec, then cross-second --initial rerun -> AlreadyLive.
+    run_gh(1, "--initial", "--expires-sec", "3600")
+    live1 = stable[LATEST][1]
+    time.sleep(1.2)
+    assert run_gh(1, "--initial", "--expires-sec", "3600") == [
+        ("download", "latest-stable", LATEST),
+        ("download", "latest-stable", LATEST),
+    ]
+    assert stable[LATEST][1] == live1
+
+    # Stage .build-2 with --expires-sec, fail rename so .build-2 stays uploaded, then retry across seconds -> 422 recovery.
+    state["fail_switch"] = True
+    run_gh(2, "--expires-sec", "3600", error="previous GitHub manifest restored")
+    staged_name = LATEST + ".build-2"
+    assert staged_name in stable
+    staged_body = stable[staged_name][1]
+    state["fail_switch"] = False
+    time.sleep(1.2)
+    events = run_gh(2, "--expires-sec", "3600")
+    assert ("upload", 10, staged_name) in events
+    assert events[-2:] == [("rename", 10, staged_name, LATEST), ("download", "latest-stable", LATEST)]
+    assert stable[LATEST][1] == staged_body, "GitHub .build-2 422 cross-second recovery must keep staged expires"
+
+    # Cross-second normal rerun of build 2 with --expires-sec -> AlreadyLive.
+    time.sleep(1.2)
+    assert run_gh(2, "--expires-sec", "3600") == [
+        ("download", "latest-stable", LATEST),
+        ("download", "latest-stable", LATEST),
+    ]
+    assert stable[LATEST][1] == staged_body
+    print("PASS GitHub expires: cross-second --initial & normal AlreadyLive, .build-2 422 recovery")
+
+
 def run_server(handler, state, check, binary, directory):
     with HTTPServer(("127.0.0.1", 0), handler) as server:
         server.state = state
@@ -854,5 +990,21 @@ if __name__ == "__main__":
             check_large_build_delta,
             binary,
         )
-        for future in (s3_future, gh_future, delta_s3_future, delta_gh_future, delta_apk_future, delta_large_future):
+        opt_future = pool.submit(
+            _run_in_temp,
+            Storage,
+            {"objects": {}, "events": [], "conflict": False, "bad_public": False, "public_script": []},
+            check_optional_fields_and_expires,
+            binary,
+        )
+        gh_exp_future = pool.submit(
+            _run_in_temp,
+            GitHub,
+            {"assets": {10: {}}, "tags": {"latest-stable": 10}, "next_id": 100,
+             "events": [], "fail_switch": False, "bad_public": False,
+             "public_script": [], "initial_verify_fails": 0, "reread_fails": 0},
+            check_github_expires,
+            binary,
+        )
+        for future in (s3_future, gh_future, delta_s3_future, delta_gh_future, delta_apk_future, delta_large_future, opt_future, gh_exp_future):
             future.result()

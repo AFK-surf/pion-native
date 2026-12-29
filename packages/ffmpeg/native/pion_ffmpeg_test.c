@@ -7037,6 +7037,53 @@ static void test_edits(void) {
     EQ(pion_ffmpeg_keyframes(edits, (int64_t)strlen(edits), NULL, 0, 280000, PION_FFMPEG_UNKNOWN, 1, &keys), 1);
     EQ(keys[0], 240000);
     pion_ffmpeg_free(keys);
+
+    // Permanently-hidden opening pictures behind an MP4 edit list must stay hidden when the first
+    // clip is copied into MP4/MOV (both plain and hide_before_start), while non-MP4 outputs keep
+    // their negative start offset (`test_unhidden`).
+    unlink(edits);
+    make_edits(v, edits, 200, 1000, 700, 1300);
+    int64_t rinfo[16];
+    int want_grey = 0;
+    uint8_t want_red[4];
+    {
+        int64_t r = reader(edits, 1, 0);
+        CHECK(r > 0 && picture(r, rinfo, &want_grey, want_red));
+        CHECK(want_grey >= 36); // picture 5 (200 ms), not hidden pictures 0..4 (0..160 ms)
+        EQ(pion_ffmpeg_reader_close(r), 0);
+    }
+    static const int64_t front_starts[] = {0, 100000};
+    for (int mode = 0; mode < 2; mode++) {
+        for (int k = 0; k < 2; k++) {
+            int64_t h = mode == 0 ? remuxer(at(out, "front_edit.mp4"), PION_FFMPEG_COPY_VIDEO)
+                                  : add_hidden(at(out, "front_edit.mp4"), PION_FFMPEG_COPY_VIDEO, 0, edits,
+                                               front_starts[k], 900000, &actual);
+            if (mode == 0) {
+                EQ(add(h, edits, front_starts[k], 900000, &actual), 0);
+            }
+            CHECK(mode == 0 ? actual == 0 : llabs(actual - (front_starts[k] / 40000) * 40000) <= 1000);
+            EQ(run(h), 0);
+            EQ(pion_ffmpeg_remux_close(h), 0);
+            int64_t r = reader(out, 1, 0);
+            CHECK(r > 0);
+            int grey = 0, n = 0;
+            uint8_t red[4];
+            for (; picture(r, rinfo, &grey, red); n++) {
+                if (n == 0) {
+                    CHECK(llabs(rinfo[1]) <= 1000);
+                    int expect_grey = want_grey + (mode == 0 ? 0 : (int)(front_starts[k] / 40000) * 4);
+                    CHECK(near(grey, expect_grey, 8));
+                }
+            }
+            CHECK(n >= 10);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+            unlink(out);
+        }
+    }
+    // Non-MP4 output keeps the unhidden keyframe before 0 (README contract).
+    EQ(copy(edits, at(out, "front_edit.mkv"), 0, 900000, &actual), 0);
+    CHECK(actual < 0);
+    unlink(out);
     unlink(v);
     unlink(edits);
 }

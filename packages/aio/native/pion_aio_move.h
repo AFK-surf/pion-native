@@ -238,7 +238,7 @@ static fiber *line_leave(sched *s, int32_t n) {
       n--;
       s->lap.give--;
       s->nready--;
-      woken_closer(s, place);
+      woken_shift(s, place, -1);
       f->queued = 0;
       f->next = go;
       go = f;

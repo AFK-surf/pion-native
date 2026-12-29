@@ -232,7 +232,7 @@ static void row_look(sched *s) {
 }
 /* That sees after `TURN` turns how long they took on average. While they take long (`LONG_TURNS`) each is measured by itself besides, as it ends:
  * - Whoever took `LONG_TURN` the last time gains nothing in front, and all who stand in line would wait for it. So when somebody wakes it, it goes to the end
- *   of the line (`line_first`).
+ *   of the line (`line_first`). One that others wait for, too (`awaited`), goes behind the next one there.
  * - Whoever was quick goes in front as ever, `IN_A_ROW` times, also beside one that computes for long. To go by the average here, as was tried first, kept
  *   two that only talk to each other in line for as long as such a one was there: every other turn was its own then, and so the average stayed as it was.
  * - Nobody knows yet how long one takes that has its first turn, and a quick one may take long all of a sudden. A chain of these would keep the line waiting
@@ -247,12 +247,13 @@ static void turn_ends(sched *s) {
   else {
     /* One that lets the others go first goes on in the same turn if none can (`turn_for`). Each part of such a turn counts by itself, since nobody
      * would have waited for more than one, and what took long is not undone by the rest. */
-    me->is_long = took >= LONG_TURN || (me->is_long && s->switches < s->turn_at);
-    if (me->led) s->owes += me->is_long ? took : 0;
+    int is_long = took >= LONG_TURN || (me->is_long && s->switches < s->turn_at);
+    if (me->led) s->owes += is_long ? took : 0;
     else {
       s->owes = s->owes > took ? s->owes - took : 0;
-      if (s->seats && me->is_long && s->nled == TURN) s->nled--;
+      if (s->seats && is_long && s->nled == TURN) s->nled--;
     }
+    me->is_long = is_long && !me->awaited;
   }
   s->turn_at = s->switches + 1;
   s->turn_from = now;
@@ -266,9 +267,26 @@ static void turn_begins(sched *s) {
   }
   if (!ARE_LONG(s) && may_ask(s)) UNASK(s, LONG_TURNS + TURN - 1); /* so only the next look does it, see `sched_turn` */
 }
+static fiber *line_unled(const sched *s, uint32_t *place) { /* the first one that did not go in front, and its place */
+  fiber *f = s->ready;
+  for (*place = s->place; f && f->led; f = f->next) ++*place;
+  return f;
+}
+static void woken_shift(const sched *s, uint32_t place, int32_t by);
+static void line_behind(sched *s, fiber *to, uint32_t place, fiber *f) { /* `f`, which is in no line, goes on behind `to`, which has that place */
+  f->led = 1;
+  f->next = to->next;
+  to->next = f;
+  if (s->ready_last == to) s->ready_last = f;
+  if (s->seats) woken_shift(s, place, 1);
+}
 static void line_first(sched *s) { /* with crews there is one at most */
-  for (fiber *f; (f = s->ready) && f->next && f->led && (f->is_long || s->owes); s->place++) {
+  uint32_t place;
+  for (fiber *f, *to; (f = s->ready) && f->next && f->led && (f->is_long || s->owes);) {
+    to = f->awaited ? line_unled(s, &place) : NULL;
     s->ready = f->next;
+    s->place++;
+    if (to) { line_behind(s, to, place, f); continue; }
     s->ready_last = s->ready_last->next = f;
     f->next = NULL;
     f->led = 0;

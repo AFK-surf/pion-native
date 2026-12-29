@@ -257,6 +257,159 @@ static void test_fork_mutex(void) {
   CHECK(!pthread_join(t, NULL));
   IS(pion_aio_shutdown(g_one.io), 0);
 }
+/* The first one of the line is called, so the lock is free and kept for it. But it is another thread's, as is the next one, a thread without tasks: in the
+ * child nobody comes for the lock any more, and nobody lets go of it. The one that is left has it all the same. */
+static void here_has_it(void) {
+  pion_aio_group_exit();
+  IS(g_line.n, 1);
+  IS(g_line.who[0], 2);
+}
+static void nobody_is_left(void) { /* so it is kept for nobody */
+  IS(pion_aio_test_lock_line(&g_line.m, NULL, NULL), 0);
+  IS(pion_aio_test_kept(), 0);
+}
+static void test_fork_called(void) {
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 100);
+  CHECK(io > 0);
+  pion_aio_test_beside(1);
+  for (int32_t called, sure = 0; sure != 2;) { /* else the thread of the first one had not come to rest yet, and so it is not kept from this one here */
+    fjob j[3];
+    pthread_t t[2];
+    line_from(0);
+    pion_aio_test_lock_times(-1, AN_HOUR, -1, -1);
+    atomic_store(&g_midway.nth, 0);
+    pion_aio_test_gap(stops_as_called);
+    __wrap_pion_mutex_lock(&g_line.m);
+    for (int i = 0; i < 3; i++) j[i] = (fjob){.f = has_it_again, .io = io, .nth = i, .limit = 1};
+    CHECK(!pthread_create(&t[0], NULL, task_has_it, &j[0]));
+    UNTIL(pion_aio_test_lock_line(&g_line.m, NULL, NULL) == 1);
+    __wrap_pion_mutex_unlock(&g_line.m);
+    sema_wait(&g_midway.came);
+    pion_aio_test_lock_line(&g_line.m, &called, &sure);
+    CHECK(called);
+    CHECK(!pthread_create(&t[1], NULL, thread_has_it, &j[1]));
+    if (sure == 2) {
+      UNTIL(pion_aio_test_lock_line(&g_line.m, NULL, NULL) == 2);
+      fork_does(NULL, nobody_is_left);
+    } else usleep(1000);
+    IS(pion_aio_group_enter(io), 0);
+    fgo(&j[2]);
+    if (sure == 2) {
+      IS(pion_aio_check(io), 0);
+      IS(pion_aio_test_lock_line(&g_line.m, NULL, NULL), 3);
+      fork_does(NULL, here_has_it);
+    }
+    sema_post(&g_midway.goes);
+    pion_aio_group_exit();
+    for (int i = 0; i < 2; i++) CHECK(!pthread_join(t[i], NULL));
+    pion_aio_test_gap(NULL);
+    if (sure == 2) line_was("012");
+  }
+  pion_aio_test_beside(0);
+  /* A task of this thread was called just before. */
+  fjob j = {.f = has_it_again, .io = io, .nth = 2, .limit = 1};
+  line_from(0);
+  IS(pion_aio_group_enter(io), 0);
+  __wrap_pion_mutex_lock(&g_line.m);
+  fgo(&j);
+  IS(pion_aio_check(io), 0);
+  __wrap_pion_mutex_unlock(&g_line.m);
+  int32_t called;
+  IS(pion_aio_test_lock_line(&g_line.m, &called, NULL), 1);
+  CHECK(called);
+  fork_does(NULL, here_has_it);
+  pion_aio_group_exit();
+  line_was("2");
+  IS(pion_aio_shutdown(io), 0);
+}
+/* One was called here and is not there yet (1), so whoever stands behind it was passed over (2). In the child both have the lock, one after the other. */
+static void *had_it(void *p) { had_here(NULL); return p; }
+static void elsewhere(void) { /* somebody has it for a moment */
+  pthread_t t;
+  CHECK(!pthread_create(&t, NULL, had_it, NULL) && !pthread_join(t, NULL));
+}
+static void all_had_it(void) {
+  pion_aio_group_exit();
+  IS(g_line.n, 3);
+  for (int i = 0; i < 3; i++) IS(g_line.who[i], i);
+}
+static void test_fork_passed(void) {
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 100);
+  CHECK(io > 0);
+  for (int passed = 0; !passed;) { /* else its thread asked the kernel just then, and heard that it was called */
+    fjob j[3];
+    int32_t called;
+    line_from(AN_HOUR);
+    pion_aio_test_lock_times(1, -1, -1, AN_HOUR);
+    for (int i = 0; i < 3; i++) j[i] = (fjob){.f = has_it_again, .io = io, .nth = i, .limit = 1};
+    IS(pion_aio_group_enter(io), 0);
+    __wrap_pion_mutex_lock(&g_line.m);
+    for (int i = 0; i < 2; i++) fgo(&j[i]);
+    IS(pion_aio_check(io), 0);
+    IS(pion_aio_test_lock_line(&g_line.m, NULL, NULL), 2);
+    __wrap_pion_mutex_unlock(&g_line.m);
+    do elsewhere(); while (pion_aio_test_lock_line(&g_line.m, &called, NULL) == 2 && called < 2);
+    IS(pion_aio_check(io), 0); /* the first one was called here, and is through with it now */
+    __wrap_pion_mutex_lock(&g_line.m);
+    fgo(&j[2]);
+    IS(pion_aio_check(io), 0);
+    passed = !g_line.who[0] && pion_aio_test_lock_line(&g_line.m, &called, NULL) == 2 && called == 1;
+    __wrap_pion_mutex_unlock(&g_line.m);
+    if (passed) {
+      elsewhere();
+      IS(pion_aio_test_lock_line(&g_line.m, &called, NULL), 2);
+      IS(called, 1);
+      fork_does(NULL, all_had_it);
+    }
+    pion_aio_group_exit();
+    line_was(g_line.who[0] ? "102" : "012");
+  }
+  IS(pion_aio_shutdown(io), 0);
+}
+/* Whatever has become of the line by then: the thread that forks has the lock, and in the child each of its tasks has it as well, whether it was called before, passed over, or came in vain. */
+static _Atomic int g_had_enough;
+static void wants_it_on(fjob *j) {
+  for (unsigned x = (unsigned)j->a; !atomic_load(&g_had_enough); works((int)any(&x, 20))) {
+    __wrap_pion_mutex_lock(&g_line.m);
+    works((int)any(&x, 20));
+    __wrap_pion_mutex_unlock(&g_line.m);
+  }
+}
+static void *wants_it_there(void *p) { wants_it_on(p); return NULL; }
+static void all_here_have_it(void) {
+  atomic_store(&g_had_enough, 1);
+  __wrap_pion_mutex_unlock(&g_line.m);
+  pion_aio_group_exit();
+  nobody_is_left();
+}
+static void test_fork_in_line(void) {
+  enum { HERE = 5, THERE = 3, ALL = HERE + THERE + 1 };
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 100);
+  CHECK(io > 0);
+  fjob j[ALL];
+  pthread_t t[THERE];
+  unsigned x = by_chance();
+  line_from(0);
+  atomic_store(&g_had_enough, 0);
+  for (int i = 0; i < ALL; i++) j[i] = (fjob){.f = wants_it_on, .io = io, .a = any(&x, 1 << 20) + 1};
+  j[HERE].a = (int64_t)(uintptr_t)&j[HERE + 1]; /* two tasks of another thread */
+  CHECK(!pthread_create(&t[0], NULL, task_has_it, &j[HERE]));
+  for (int i = 1; i < THERE; i++) CHECK(!pthread_create(&t[i], NULL, wants_it_there, &j[HERE + 1 + i]));
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < HERE; i++) fgo(&j[i]);
+  for (int round = 0; round < TIMES(20, 6); round++) {
+    pion_aio_test_lock_times(any(&x, 2) ? 1 : 5000, any(&x, 2) ? 1 : -1, any(&x, 2) ? 1 : -1, -1); /* so that many are late */
+    for (unsigned n = any(&x, 4); n; n--) IS(pion_aio_check(io), 0);
+    __wrap_pion_mutex_lock(&g_line.m);
+    fork_does(NULL, all_here_have_it);
+    __wrap_pion_mutex_unlock(&g_line.m);
+  }
+  atomic_store(&g_had_enough, 1);
+  pion_aio_group_exit();
+  for (int i = 0; i < THERE; i++) CHECK(!pthread_join(t[i], NULL));
+  line_was("");
+  IS(pion_aio_shutdown(io), 0);
+}
 #endif
 
 /* ---- What the parent waits for ---- */
@@ -302,7 +455,7 @@ static void test_fork_tasks(void) {
   waits_end();
 }
 /* Another thread has just woken a task here, and is not done with that yet: the child leaves its group all the same. */
-static struct { chan *c; int64_t io; fjob j; _Atomic int32_t rang, forked; } g_rung;
+static struct { chan *c; int64_t io, got; fjob j; _Atomic int32_t rang, forked; } g_rung;
 static void stays_at_it(int32_t at) {
   if (at != 15) return;
   g_rung.rang = 1;
@@ -335,6 +488,30 @@ static void test_fork_told(void) {
   pion_aio_group_exit();
   CHECK(!pthread_join(t, NULL));
   pion_aio_test_gap(NULL);
+  pion_rc_dec(g_rung.c);
+  IS(pion_aio_shutdown(j.io), 0);
+}
+/* It was woken just before, and its thread has not looked yet: in the child nobody rings for that any more. */
+static void got_seven(void) {
+  pion_aio_group_exit();
+  IS(g_rung.got, 7);
+}
+static void gets_seven_there(fjob *j) {
+  gets_seven(j);
+  g_rung.got = j->got;
+}
+static void test_fork_woken(void) {
+  fjob j = {.f = gets_seven_there, .io = pion_aio_open(PION_AIO_FIBERS, 10)};
+  pthread_t t;
+  CHECK(j.io > 0);
+  g_rung.c = CHAN(1);
+  g_rung.got = 0;
+  IS(pion_aio_group_enter(j.io), 0);
+  fgo(&j);
+  while (pion_aio_test_ready() > 0) IS(pion_aio_check(j.io), 0); /* until it waits */
+  CHECK(!pthread_create(&t, NULL, says_seven, NULL) && !pthread_join(t, NULL));
+  fork_does(NULL, got_seven);
+  got_seven();
   pion_rc_dec(g_rung.c);
   IS(pion_aio_shutdown(j.io), 0);
 }
@@ -1014,12 +1191,16 @@ static void test_forks(void) {
   RUN(test_fork_files());
 #if !defined(__SANITIZE_THREAD__)
   RUN(test_fork_mutex());
+  RUN(test_fork_called());
+  RUN(test_fork_passed());
+  RUN(test_fork_in_line());
   RUN(test_fork_unlisted());
   RUN(test_fork_order());
   RUN(test_fork_says());
   RUN(test_fork_tasks());
   RUN(test_told_nobody());
   RUN(test_fork_told());
+  RUN(test_fork_woken());
   RUN(test_fork_long());
   RUN(test_fork_took_long());
 #ifdef __linux__

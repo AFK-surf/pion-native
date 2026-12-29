@@ -515,11 +515,80 @@ static void test_held_at_any_moment(int32_t cores) {
   test_fiber_channels(io);
   test_fiber_cancels(io);
   test_chan_by_chance(io, 1);
+  test_lock_by_chance(io);
   pion_aio_test_takes(1);
   pion_aio_test_its_from(from);
   IS(pion_aio_shutdown(io), 0);
 }
 /* ---- What only `Fibers` have ---- */
+/* A task that has one lock and has to wait for another one gives the others of its thread away, and waits as a thread does. But it stands in the same line: one of these others comes behind it,
+ * and so does the thread that has just had that lock. */
+static lock g_outer;
+static void has_both(fjob *j) {
+  __wrap_pion_mutex_lock(&g_outer);
+  __wrap_pion_mutex_lock(&g_line.m);
+  has_line(j->nth);
+  UNTIL(pion_aio_test_lock_line(&g_line.m, NULL, NULL) == 2); /* else that thread may come along so late that it is not even in line */
+  __wrap_pion_mutex_unlock(&g_line.m);
+  __wrap_pion_mutex_unlock(&g_outer);
+}
+static void has_it_then(fjob *j) { /* once another one waits for it */
+  while (!pion_aio_test_lock_line(&g_line.m, NULL, NULL)) IS(pion_aio_sleep(j->io, 1), 0);
+  has_it_once(j->nth);
+}
+static void test_held_lock_line(void) {
+  int64_t io = held_open(1), gave = pion_aio_test_took(2);
+  fjob more = {.f = has_it_then, .io = io, .nth = 1}, j = {.f = has_both, .io = io, .a = (int64_t)(uintptr_t)&more};
+  pthread_t t;
+  g_outer = (lock){.mu = PTHREAD_MUTEX_INITIALIZER};
+  line_from(0);
+  pion_aio_test_lock_times(AN_HOUR, AN_HOUR, -1, AN_HOUR); /* however late one of them comes, nobody else has it meanwhile */
+  __wrap_pion_mutex_lock(&g_line.m);
+  CHECK(!pthread_create(&t, NULL, task_has_it, &j));
+  UNTIL(pion_aio_test_lock_line(&g_line.m, NULL, NULL) == 2);
+  IS(pion_aio_test_took(2) - gave, 1);
+  __wrap_pion_mutex_unlock(&g_line.m);
+  has_it_once(2);
+  CHECK(!pthread_join(t, NULL));
+  line_was("012");
+  IS(pion_aio_shutdown(io), 0);
+}
+/* Where the system has no thread for those others just then they stay, and it waits among them. It is called, but one of them computes, and the lock is gone again. So it tries once more to give them away
+ * before it goes on to wait. */
+static void has_both_later(fjob *j) {
+  __wrap_pion_mutex_lock(&g_outer);
+  pion_aio_test_no_thread();
+  has_it_again(j);
+  IS(pion_aio_test_alone(), 1);
+  __wrap_pion_mutex_unlock(&g_outer);
+}
+static void busy_there(fjob *j) {
+  (void)j;
+  sema_post(&g_beyond.begun);
+  sema_wait(&g_beyond.goes);
+}
+static void test_held_lock_later(void) {
+  int64_t io = held_open(1), gave = pion_aio_test_took(2);
+  fjob more = {.f = busy_there, .io = io}, j = {.f = has_both_later, .io = io, .limit = 1, .a = (int64_t)(uintptr_t)&more};
+  pthread_t t;
+  g_outer = (lock){.mu = PTHREAD_MUTEX_INITIALIZER};
+  line_from(0);
+  pion_aio_test_takes(0); /* nobody takes over from the one that computes */
+  __wrap_pion_mutex_lock(&g_line.m);
+  CHECK(!pthread_create(&t, NULL, task_has_it, &j));
+  sema_wait(&g_beyond.begun);
+  IS(pion_aio_test_lock_line(&g_line.m, NULL, NULL), 1);
+  __wrap_pion_mutex_unlock(&g_line.m);
+  __wrap_pion_mutex_lock(&g_line.m);
+  IS(pion_aio_test_took(2) - gave, 0);
+  sema_post(&g_beyond.goes);
+  UNTIL(pion_aio_test_took(2) - gave == 1);
+  __wrap_pion_mutex_unlock(&g_line.m);
+  CHECK(!pthread_join(t, NULL));
+  pion_aio_test_takes(1);
+  line_was("0");
+  IS(pion_aio_shutdown(io), 0);
+}
 /* Whoever has a `Mutex` and sets what that guards waits for nothing, and gives nobody away for it. */
 static void sets_what_it_has(fjob *j) {
   int64_t gave = pion_aio_test_took(2);
@@ -3628,6 +3697,8 @@ static void goes_as_of_several(fjob *j) {
   RUN(test_woken_marks(j->io));
   RUN(test_woken_between(j->io, ALL_LONG, 0));
   RUN(test_woken_between(j->io, 4, 1));
+  test_locks_in_line(j->io);
+  RUN(test_lock_gives_way(j->io));
   RUN(test_woken_first_time(j->io));
   int32_t from = pion_aio_test_its_from(1); /* at once, since who waits next in turn is settled with the first few */
   for (int sends = 0; sends < 2; sends++) RUN(test_woken_tokens(j->io, sends, pion_aio_test_halts()));
@@ -3681,6 +3752,8 @@ static void test_held_ways(void) {
   RUN(test_held_at_any_moment(3));
   RUN(test_held_sets());
   RUN(test_held_no_thread());
+  RUN(test_held_lock_line());
+  RUN(test_held_lock_later());
   RUN(test_held_called());
   RUN(test_held_called_twice());
   RUN(test_held_called_late());

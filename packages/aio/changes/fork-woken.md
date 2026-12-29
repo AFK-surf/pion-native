@@ -1,0 +1,2 @@
+| In the child of a `fork`, with `Fibers` on one core: when another thread of the parent had just woken a task, and the thread of that one had not looked yet, the child ended with "a task would have to wait in the child of a `fork`", though this one could go on | It goes on | Nothing |
+| 在 `fork` 出来的子进程里，用 `Fibers`、只用一个核时：如果分出来的那一刻，父进程的别的线程刚叫醒一个任务，而任务所在的线程还没顾上看，子进程就会报「a task would have to wait in the child of a `fork`」并退出，其实这个任务可以接着跑 | 它会接着跑 | 不用改 |

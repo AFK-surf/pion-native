@@ -18,6 +18,7 @@ typedef struct win_thread { HANDLE h; void *(*f)(void *), *p, *got; int detached
 static inline int pthread_mutex_init(pthread_mutex_t *m, const void *none) { (void)none; InitializeSRWLock(m); return 0; }
 static inline int pthread_mutex_destroy(pthread_mutex_t *m) { (void)m; return 0; }
 static inline int pthread_mutex_lock(pthread_mutex_t *m) { AcquireSRWLockExclusive(m); return 0; }
+static inline int pthread_mutex_trylock(pthread_mutex_t *m) { return !TryAcquireSRWLockExclusive(m); }
 static inline int pthread_mutex_unlock(pthread_mutex_t *m) { ReleaseSRWLockExclusive(m); return 0; }
 static inline int pthread_cond_init(pthread_cond_t *c, const void *none) { (void)none; InitializeConditionVariable(c); return 0; }
 static inline int pthread_cond_destroy(pthread_cond_t *c) { (void)c; return 0; }

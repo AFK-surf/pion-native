@@ -141,6 +141,16 @@ static void mu_unlock(mu *m) { pthread_mutex_unlock(m); }
 static void cv_init(cv *c) { pthread_cond_init(c, NULL); }
 static void cv_destroy(cv *c) { pthread_cond_destroy(c); }
 static void cv_wait(cv *c, mu *m) { pthread_cond_wait(c, m); }
+#ifdef FIBERS
+static void cv_wait_ns(cv *c, mu *m, int64_t ns) { /* or longer */
+  struct timespec t;
+  clock_gettime(CLOCK_REALTIME, &t); /* macOS has no other clock for that; a change of it only has one come late */
+  ns += t.tv_nsec;
+  t.tv_sec += (time_t)(ns / 1000000000);
+  t.tv_nsec = (long)(ns % 1000000000);
+  pthread_cond_timedwait(c, m, &t);
+}
+#endif
 static void cv_all(cv *c) { pthread_cond_broadcast(c); }
 static void cv_one(cv *c) { pthread_cond_signal(c); }
 static int64_t now_ns(void) {

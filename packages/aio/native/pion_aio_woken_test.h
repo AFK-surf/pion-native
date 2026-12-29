@@ -676,6 +676,7 @@ static void by_that_clock(int64_t io, fjob *j, int n) {
   pion_aio_group_exit();
   pion_aio_test_tick(0);
 }
+static void test_locks_in_line(int64_t io); /* `pion_aio_lock_test.h` */
 static void test_woken_between(int64_t io, int n, int crowd) { /* so many in line; and whether somebody wakes a crowd */
   static fjob j[ALL_SHORT + 2];
   chan *c[3] = {CHAN(1), CHAN(1), CHAN(1)};
@@ -1511,6 +1512,7 @@ static void test_woken_order(int64_t own) {
   RUN(test_woken_between(own, ALL_LONG, 0));
   RUN(test_woken_between(own, ALL_SHORT, 0));
   RUN(test_woken_between(own, 4, 1));
+  test_locks_in_line(own);
   RUN(test_woken_first_time(own));
   RUN(test_woken_nothing_there(own));
   for (int sends = 0; sends < 2; sends++) RUN(test_woken_tokens(own, sends, 0));

@@ -60,6 +60,7 @@ static inline void cv_init(cv *c) { InitializeConditionVariable(c); }
 static inline void cv_destroy(cv *c) { (void)c; }
 static inline void cv_wait(cv *c, mu *m) { SleepConditionVariableSRW(c, m, INFINITE, 0); }
 static inline void cv_wait_ms(cv *c, mu *m, DWORD ms) { SleepConditionVariableSRW(c, m, ms, 0); }
+static inline void cv_wait_ns(cv *c, mu *m, int64_t ns) { cv_wait_ms(c, m, (DWORD)(ns / 1000000) + 1); } /* or longer */
 static inline void cv_all(cv *c) { WakeAllConditionVariable(c); }
 static inline void cv_one(cv *c) { WakeConditionVariable(c); }
 

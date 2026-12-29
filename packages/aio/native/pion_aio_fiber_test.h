@@ -4341,6 +4341,7 @@ static void test_fibers_by_turns(int64_t io) {
   RUN(test_fiber_among_pairs(io, 2, 0));
   RUN(test_fiber_among_pairs(io, 16, 0));
 }
+static void test_locks_of_one(int64_t io);
 static void test_fibers(void) {
   RUN(test_fiber_held_before(0)); /* even before the first Io */
   int64_t io = pion_aio_open(PION_AIO_FIBERS, 1000);
@@ -4371,6 +4372,7 @@ static void test_fibers(void) {
   RUN(test_fiber_held_across(io));
   RUN(test_fiber_lock_again(io, 0));
   RUN(test_fiber_lock_again(io, 31));
+  test_locks_of_one(io);
   RUN(test_fiber_sleep(io));
 #ifdef __APPLE__
   RUN(test_in_time(io));
@@ -6193,6 +6195,7 @@ static void test_cores_usable(void) {
 }
 #endif
 #include "pion_aio_woken_test.h"
+#include "pion_aio_lock_test.h"
 #include "pion_aio_fresh_test.h"
 #ifdef __linux__
 static int has_any(const char *kind) { /* whether this program has a descriptor of that kind */
@@ -6874,6 +6877,7 @@ static void test_cores_all(int64_t io) {
   RUN(test_fiber_scope(io));
   RUN(test_fiber_scope_shared(io));
   test_led(io);
+  test_locks(io);
   RUN(test_cores_stacks(io));
 }
 /* With a sanitizer what two cores do as four do runs with four alone: there are more threads that share it. */

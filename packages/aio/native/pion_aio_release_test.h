@@ -20,6 +20,7 @@ static struct {
   _Atomic int began, turns, through, last, locked, back;
 } g_there;
 static void left_alone(void), keeps_them_all(void);
+int32_t pion_aio_test_lock_line(void *m, int32_t *called, int32_t *sure);
 static int is_alone_there(void);
 static void counts_there(int32_t at) {
   if (at == 5 && t_releases) atomic_fetch_add(&g_held_up, 1);
@@ -35,7 +36,7 @@ static void *lets_it_go_on(void *p) { /* once that one waits */
     __wrap_pion_mutex_lock(&g_there.m);
     atomic_store(&g_there.locked, 1);
   }
-  if (g_there.does > SLEEPS_THERE) UNTIL(atomic_load(&g_held_up)); /* that is no part of a call, or nobody could take over there. Nor may anybody before it */
+  if (g_there.does > SLEEPS_THERE) UNTIL(atomic_load(&g_held_up) || pion_aio_test_lock_line(&g_there.m, NULL, NULL)); /* that is no part of a call, or nobody could take over there. Nor may anybody before it */
   UNTIL(atomic_load(&g_there.began));
   if (g_there.left == LEFT_AS_IT_WAITS || g_there.left == BOUND_THERE) {
     int had = atomic_load(&g_there.turns);

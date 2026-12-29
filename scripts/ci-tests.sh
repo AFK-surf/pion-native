@@ -27,7 +27,8 @@
 # wait, and each gets a processor before all else that wants one (`first`). A datagram is lost only where its own socket
 # is full.
 # On macOS UDP_PKGS wait for all other tests and the others for the end of the C suite too, and only their builds overlap
-# earlier work. They run one after the other, since the datagrams of one would be lost by another.
+# earlier work. The tests of UDP_PKGS are one program there, and the others run one after the other, since the datagrams
+# of one would be lost by another.
 set -eu
 
 DIR=$1
@@ -419,14 +420,8 @@ aio_none() {
     "$DIR/aio_none"
 }
 
-# `--isolate` gives each test a process, and they then run side by side: most of seep_node's do little but wait.
-run_udp_pkg() { # pkg
-  if [ "$(uname -s)" = Linux ]; then
-    set -- "$1" --isolate
-  elif [ "$1" = seep_node ]; then
-    set -- "$1" --isolate --run-jobs 2
-  fi
-  no_failed "$PIONC" test --json --package "$@" .
+run_udp_tests() { # option..
+  no_failed "$PIONC" test --json "$@" .
 }
 
 run_udp_pkgs() {
@@ -434,9 +429,15 @@ run_udp_pkgs() {
     sleep 0.2
   done
   if [ -f "$DIR/c-suite.rc" ] && [ "$(cat "$DIR/c-suite.rc")" != 0 ]; then return; fi
-  for pkg in $UDP_PKGS; do
-    late "test-$pkg" run_udp_pkg "$pkg"
-  done
+  # Most of these tests do little but wait, so more of them run at once than there are cores.
+  if [ "$(uname -s)" = Linux ]; then
+    for pkg in $UDP_PKGS; do
+      late "test-$pkg" run_udp_tests --package "$pkg" --isolate # each in a process of its own, and all at once
+    done
+  else
+    # shellcheck disable=SC2046,SC2086 # word-split package lists on purpose
+    late test-udp run_udp_tests --run-jobs 6 $(flags --package $UDP_PKGS)
+  fi
 }
 
 run_late() {

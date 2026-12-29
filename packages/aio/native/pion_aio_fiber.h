@@ -90,7 +90,10 @@ typedef struct stack {
   place at;       /* while nobody has it: in `fiber_main` */
   struct stack *next;
   char *low;      /* what keeps it apart from the one below (`FIBER_GUARD`), and above that `FIBER_ROOM` */
-  void *shadow;   /* of ThreadSanitizer */
+  void *shadow;   /* of ThreadSanitizer; of AddressSanitizer while nobody has the stack, see `stack_leaves` */
+#if defined(__SANITIZE_ADDRESS__)
+  int32_t had;    /* so many tasks have had that, one after the other */
+#endif
   uint32_t tid;   /* in Pion's runtime, of the tasks that have it, one after the other; 0: none of them needed one */
 #ifdef __linux__
   struct area *area; /* that its place goes back to; NULL: to the system */
@@ -721,6 +724,37 @@ static void in_switch(void) {
 #else
 #define in_switch() ((void)0)
 #endif
+#if defined(__SANITIZE_ADDRESS__)
+/* With `detect_stack_use_after_return` AddressSanitizer has the local variables of a stack in memory of its own. To get that and to give it back takes some
+ * 160 µs, and all else about a short task 2, so those that have a stack one after the other have that memory, too. But each call takes a new place in there
+ * until it has been everywhere, which is up to 11 MiB for a stack that nobody may have: so after some tasks it goes. */
+#define SHADOW_TASKS 16
+PLAINLY void **stack_leaves(stack *k) { /* where it stays behind the end of a task; NULL: it goes */
+#ifdef PION_AIO_TESTING
+  if (k->shadow) say_last("aio: a task had a stack without what AddressSanitizer keeps for that\n");
+#endif
+  k->had = (k->had + 1) % SHADOW_TASKS;
+  return k->had ? &k->shadow : NULL;
+}
+/* Nobody is on that stack. Only a thread that has such memory can give it back, so this one has it for a moment. */
+static PLAIN void shadow_drop(void *its) {
+  void *mine;
+  const void *low;
+  size_t n;
+  __sanitizer_start_switch_fiber(&mine, NULL, 0);
+  __sanitizer_finish_switch_fiber(its, &low, &n);
+  __sanitizer_start_switch_fiber(NULL, low, n);
+  __sanitizer_finish_switch_fiber(mine, NULL, NULL);
+}
+#endif
+/* `f` begins on its stack `k`, where the one before left that. */
+static inline __attribute__((always_inline)) void stack_enter(fiber *f, stack *k) {
+  f->at = k->at;
+#if defined(__SANITIZE_ADDRESS__)
+  f->shadow = k->shadow;
+  k->shadow = NULL;
+#endif
+}
 /* `over`: the task is, and its stack is free for another one that begins. */
 PLAINLY void fiber_stops(sched *s, fiber *me, fiber *to, int over, const int cores) { /* all but the jump */
   me->t = t_task;
@@ -729,7 +763,7 @@ PLAINLY void fiber_stops(sched *s, fiber *me, fiber *to, int over, const int cor
   SWITCHED(s);
   in_switch();
 #if defined(__SANITIZE_ADDRESS__)
-  void **kept = over ? NULL : &me->shadow; /* NULL: what the sanitizer has for this stack goes too */
+  void **kept = over ? stack_leaves(me->stack) : &me->shadow; /* NULL: what the sanitizer has for this stack goes */
   if (over) me->shadow = NULL;
   void *low = to->stack ? to->stack->low + FIBER_GUARD : NULL;
   size_t n = FIBER_ROOM;
@@ -1002,7 +1036,7 @@ PLAINLY void fiber_some(sched *s, int over, const int cores) { /* `cores`: the t
     if (!s->ready && (over || (cores && may_loose(s->cur)))) {
       if (cores) sched_rests(s, 1); /* first: from there on whoever wakes the one that stops here may leave it to this thread */
       if (over) stack_put(s, s->cur->stack);
-      s->idler.at = s->idler.stack->at;
+      stack_enter(&s->idler, s->idler.stack);
       fiber_go(s, &s->idler, over, cores);
       return;
     }
@@ -1035,7 +1069,7 @@ PLAINLY void fiber_some(sched *s, int over, const int cores) { /* `cores`: the t
     stack *k = stack_get(s);
     if (k) {
       stack_lend(f, k);
-      f->at = k->at; /* where the one before left this stack */
+      stack_enter(f, k);
       break;
     }
     f->next = NULL; /* it waits for another one to end */
@@ -2253,6 +2287,7 @@ static void stack_free(stack *k) {
   __tsan_destroy_fiber(k->shadow);
 #endif
 #if defined(__SANITIZE_ADDRESS__)
+  if (k->shadow) shadow_drop(k->shadow);
   __asan_unpoison_memory_region(low, FIBER_STACK); /* it ends in the middle; GCC 11 keeps that for the next `mmap` */
 #endif
 #ifdef _WIN32
@@ -2396,6 +2431,9 @@ static stack *stack_map(sched *s) {
 #ifdef __linux__
   k->area = a;
   k->tid = 0;
+#if defined(__SANITIZE_ADDRESS__)
+  k->shadow = NULL; /* in a place that is locked the system leaves what was there (`stack_free`) */
+#endif
 #endif
   k->low = m;
   void **top = (void **)(void *)k - 2;

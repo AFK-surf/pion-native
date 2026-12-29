@@ -28,6 +28,9 @@ static int64_t held_open(int32_t cores) {
 static void until_alone(void) {
   UNTIL(g_mode != PION_AIO_FIBERS || pion_aio_test_alone());
 }
+/* A task has the thread for so long, in a call that the library knows nothing of. It goes by the clock, so to it that is as if the task computed, and all the
+ * others have the processor meanwhile. */
+static void has_thread(int64_t us) { if (us) usleep((uint32_t)us); }
 /* ---- One that goes round until another one has done something ---- */
 static void keeps_round(fjob *j) {
   if (j->a) IS(pion_aio_sleep(j->io, j->a), 0); /* so that the other one waits already */
@@ -2040,7 +2043,7 @@ static void test_held_data(void) {
 }
 
 /* The kernel is asked once in `TURN` turns, as long as there is something else to do. While they take long that would be late for whoever waits for it, so then it
- * is asked at each (`sched_turn`), as `stall_watch` tells the thread. Beside two that wake each other and compute for 5 ms before each wake another one sleeps
+ * is asked at each (`sched_turn`), as `stall_watch` tells the thread. Beside two that wake each other and have the thread for 5 ms before each wake another one sleeps
  * twelve times in a row for 1 ms, or gets twelve bytes that are there already, with a call for each. One more is always in line, or `Auto` would have nothing else to
  * do now and then. Or one only stands in line, where the two went in front 32 times as long as they were quick, until all of a sudden they are not: then they go
  * behind it (`line_first`). `by_name`: with one core and nobody who could take over (`fiber_alone`). */
@@ -2051,7 +2054,7 @@ static void long_beside(fjob *j) {
   for (int i = 0, over = 0; !over; i++) {
     if (i || j->nth) IS(__wrap_pion_chan_recv(j->in, &v), 1);
     over = atomic_load(&g_long.over);
-    if (!over) computes_for(atomic_load(&g_long.us));
+    if (!over) has_thread(atomic_load(&g_long.us));
     atomic_fetch_add(&g_long.turns, 1);
     IS(__wrap_pion_chan_send(j->out, 1), 1);
   }
@@ -2146,19 +2149,19 @@ static void test_held_rested(int by_name) {
   IS(pion_aio_shutdown(io), 0);
 }
 /* `stall_watch` goes off once no thread has anything to do, so whoever goes on calls it. With one core by name (`tasks_go_on`) that is a thread that gets its first
- * task, and one with tasks that has slept. Each round here begins when it has gone off. One task computes for 10 ms by turns: at once; behind a nap, and then the
+ * task, and one with tasks that has slept. Each round here begins when it has gone off. One task has the thread for 10 ms by turns: at once; behind a nap, and then the
  * thread has made no switch since that, as it would without one (`paused`); or behind a byte that comes only once `stall_watch` has gone off again, while all sleep. Beside it
  * another one, or with FROM_THE_START whoever opened the group, sleeps for 25 ms and gets a byte: behind a few of these turns, not behind 32. */
 enum { FROM_THE_START, BEHIND_A_NAP, ONCE_OFF };
 static struct { _Atomic int begun, turns, over; int64_t c[2]; int raw[2]; } g_off;
-static void computes_from_rest(fjob *j) {
+static void long_from_rest(fjob *j) {
   char b;
   atomic_fetch_add(&g_off.begun, 1);
   if (j->a == BEHIND_A_NAP) IS(pion_aio_sleep(j->io, 2), 0);
   if (j->a == ONCE_OFF) IS(pion_aio_recv(j->io, g_off.c[0], &b, 1, 20000), 1);
   IS(put(g_off.raw[1], "!", 1), 1);
   while (!atomic_load(&g_off.over)) {
-    computes_for(10000);
+    has_thread(10000);
     atomic_fetch_add(&g_off.turns, 1);
     IS(pion_aio_check(j->io), 0);
   }
@@ -2182,7 +2185,7 @@ static void test_held_from_rest(int from, int by_name) {
   for (int i = 0; i < 2; i++) g_off.c[i] = pair(io, l, &g_off.raw[i]);
   for (int round = 0, turns = INT32_MAX; turns > 16; round++) { /* the system may hold up `stall_watch` */
     SAY_WHY(round == 10, "it went on behind %d turns of the other one\n", turns);
-    fjob j[2] = {{.f = waits_from_rest, .io = io, .a = from}, {.f = computes_from_rest, .io = io, .a = from}};
+    fjob j[2] = {{.f = waits_from_rest, .io = io, .a = from}, {.f = long_from_rest, .io = io, .a = from}};
     pthread_t t;
     atomic_store(&g_off.begun, 0);
     atomic_store(&g_off.turns, 0);
@@ -2905,7 +2908,7 @@ static void sudden_turns(fjob *j) {
   while (!j->nth && !atomic_load(&g_sudden.begins)) gives_way(g_sudden.none);
   for (int i = 0; i < 24; i++) {
     if (i || j->nth) IS(__wrap_pion_chan_recv(j->in, &v), 1);
-    computes_for(5000);
+    has_thread(5000);
     if (HERE(SLOW) && (j->a != AT_OPENER || this_thread() == g_alone.opener)) atomic_store(&g_sudden.known, 1);
     if (!atomic_load(&g_sudden.known)) atomic_fetch_add(&g_sudden.turns, 1);
     IS(__wrap_pion_chan_send(j->out, 1), 1);

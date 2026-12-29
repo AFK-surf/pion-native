@@ -1,6 +1,6 @@
 # threep_gpu
 
-Thin pure-Pion bridge connecting `threep` (`AFK-surf/pion-packages` tag `threep-v0.1.1`)
+Thin pure-Pion bridge connecting `threep` (`AFK-surf/pion-packages` tag `threep-v0.1.2`)
 with this repository's native `gpu` package (`gpu::Device`).
 
 It pins `gpu` at the commit that `AFK-surf/invar`'s `host_gpu3d` pins. A program links one copy of `gpu`: with two

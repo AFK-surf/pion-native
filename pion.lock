@@ -4,13 +4,6 @@ version = 1
 [[package]]
 name = "base64"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0"
-rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0"
-subdir = "packages/base64"
-
-[[package]]
-name = "base64"
-git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:3369b8c50889eb12bc3a1f9f206ef351fb81d9ed"
 rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed"
 subdir = "packages/base64"
@@ -18,16 +11,9 @@ subdir = "packages/base64"
 [[package]]
 name = "base64"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:updater-v0.3.9"
-rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0"
+ref = "tag:updater-v0.3.10"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/base64"
-
-[[package]]
-name = "crypto"
-git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0"
-rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0"
-subdir = "packages/crypto"
 
 [[package]]
 name = "crypto"
@@ -39,8 +25,8 @@ subdir = "packages/crypto"
 [[package]]
 name = "crypto"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:updater-v0.3.9"
-rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0"
+ref = "tag:updater-v0.3.10"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/crypto"
 
 [[package]]
@@ -60,8 +46,8 @@ subdir = "packages/dstate_sync"
 [[package]]
 name = "flate"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:updater-v0.3.9"
-rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0"
+ref = "tag:updater-v0.3.10"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/flate"
 
 [[package]]
@@ -123,13 +109,6 @@ subdir = "packages/seep_quic"
 [[package]]
 name = "seep_s3"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0"
-rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0"
-subdir = "packages/seep_s3"
-
-[[package]]
-name = "seep_s3"
-git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:3369b8c50889eb12bc3a1f9f206ef351fb81d9ed"
 rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed"
 subdir = "packages/seep_s3"
@@ -144,15 +123,15 @@ subdir = "packages/seep_webdav"
 [[package]]
 name = "threep"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:threep-v0.1.1"
-rev = "0c89251b0d4e7ff6e97d5ea12be26a5124bd3584"
+ref = "tag:threep-v0.1.2"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/threep"
 
 [[package]]
 name = "time"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0"
-rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0"
+ref = "rev:3369b8c50889eb12bc3a1f9f206ef351fb81d9ed"
+rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed"
 subdir = "packages/time"
 
 [[package]]
@@ -165,15 +144,15 @@ subdir = "packages/tls13"
 [[package]]
 name = "updater"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0"
-rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0"
+ref = "rev:3369b8c50889eb12bc3a1f9f206ef351fb81d9ed"
+rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed"
 subdir = "packages/updater"
 
 [[package]]
 name = "updater"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:updater-v0.3.9"
-rev = "5fbb0c19da9312bc5f6473d4d3c5a217227a2cd0"
+ref = "tag:updater-v0.3.10"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/updater"
 
 [[package]]

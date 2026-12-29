@@ -4,8 +4,8 @@ version = 1
 [[package]]
 name = "crypto"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:crypto-v0.8.9"
-rev = "5600daca55e2118d61f851ce35bdbd31e94ab6a9"
+ref = "tag:crypto-v0.8.12"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/crypto"
 
 [[package]]
@@ -25,6 +25,6 @@ subdir = "packages/hls"
 [[package]]
 name = "url"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:url-v0.1.6"
-rev = "0b87feadc004d098a56cd9682bb22ac28b1876e6"
+ref = "tag:url-v0.1.7"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/url"

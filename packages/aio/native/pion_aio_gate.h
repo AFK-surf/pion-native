@@ -353,8 +353,17 @@ static inline __attribute__((always_inline)) void goes_out_of(const char *away) 
   else if (!HOOKED()) gate_leaves();
 }
 #define GOES_OUT(away) char away_ __attribute__((cleanup(goes_out_of), unused)) = away
+#if defined(__linux__) && defined(__x86_64__) && defined(__PIC__) && !defined(__PIE__) && !defined(__clang__) && __GNUC__ >= 16
+/* In a library (`-fPIC`) a call gives the address of a thread's data. Since 16 GCC makes one of all such calls in a function for x86-64, at the beginning of
+ * the last block that every look lies behind. Where that is the block with `comes_in` it has asked before the task came to another thread. So a new block
+ * begins behind that call, with a label to which nobody jumps. The `asm` there keeps it from being the head of a loop, which GCC would go in front of.
+ * `pion_aio_moved.py` sees where it asks. */
+#define NEW_BLOCK() __extension__ ({ __label__ behind; __asm__ goto("" : : : : behind); behind: __asm__ volatile(""); })
+#else
+#define NEW_BLOCK() ((void)0)
+#endif
 /* The task may be at another thread behind either of the two, so a compiler must not know where `t_helm` was. */
-#define CALL(how) GOES_OUT(1); comes_in(how)
+#define CALL(how) GOES_OUT(1); comes_in(how); NEW_BLOCK()
 /* In the middle of a call that is to wait with its whole thread (`in_release`), before that and behind it. */
 #define waits_whole() goes_out_away()
 #define waited_whole() (is_in_again(), gap(33))

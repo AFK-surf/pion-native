@@ -384,8 +384,9 @@ static struct { int64_t other; chan *tokens; lock m[2]; _Atomic int64_t locked; 
 static void takes_a_token(fjob *j, unsigned *x) {
   int64_t v;
   int soft = any(x, 2);
-  if (!soft) IS(__wrap_pion_chan_recv(g_whatever.tokens, &v), 1);
-  else IS(pion_aio_chan_recv(j->io, g_whatever.tokens, &v), 0);
+  if (soft) IS(pion_aio_chan_recv(j->io, g_whatever.tokens, &v), 0);
+  else if (any(x, 2)) IS(__wrap_pion_chan_recv(g_whatever.tokens, &v), 1);
+  else IS(__wrap_pion_chan_recv_timeout(g_whatever.tokens, 3600000, &v), 1);
   works((int)any(x, 50));
   if (any(x, 2)) IS(pion_aio_sleep(j->io, 0), 0);
   if (!soft) IS(__wrap_pion_chan_send(g_whatever.tokens, v), 1);
@@ -1876,6 +1877,59 @@ static void test_held_told_by_chance(int32_t cores) {
   pion_rc_dec(c);
   IS(pion_aio_shutdown(io), 0);
 }
+/* ---- The first call of one that was left alone waits ---- */
+/* It goes to the others for that, and waits there as one of them. Nobody takes over then, so they go on only if it does not hold up that thread, too. What a call
+ * looks at behind `CALL` has to be that thread's: with `-fPIC` GCC 16 asked where the data of a thread lies before `comes_in`, and only once. A `Batch` is not
+ * among these: whoever has one waits with its thread, and gives the others away for that. */
+static const struct { void (*f)(fjob *); const char *says; } g_first[] = {
+  {pion_pkg_test_fn_takes, AT_TAKES},
+  {pion_pkg_test_fn_takes_soon, "\n    1  Channel::recv_timeout\n       test::takes_soon\n"},
+  {pion_pkg_test_fn_sends, "\n    1  Channel::send\n       test::sends\n"},
+  {pion_pkg_test_fn_locks, "\n    1  Mutex::lock\n       test::locks\n"},
+  {pion_pkg_test_fn_naps, AT_NAPS("1")},
+  {pion_pkg_test_fn_reads, "\n    1  aio::Io::recv\n       test::reads\n"},
+  {pion_pkg_test_fn_gathers, "\n    1  aio::Io::group\n       test::gathers\n"}};
+enum { FIRSTS = sizeof g_first / sizeof *g_first };
+static void waits_there_first(fjob *j) {
+  int64_t me = this_thread();
+  left_alone();
+  g_first[j->nth].f(j);
+  CHECK(me != this_thread());
+}
+static void turns_meanwhile(fjob *j) {
+  for (; !atomic_load(&g_alone.over); atomic_fetch_add(&g_alone.begun, 1)) IS(pion_aio_sleep(j->io, 1), 0);
+}
+static void test_held_waits_first(void) {
+  int64_t io = held_open(1), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  for (int i = 0; i < FIRSTS; i++) {
+    int raw;
+    lock m = {.mu = PTHREAD_MUTEX_INITIALIZER};
+    fjob j = {.f = waits_there_first, .io = io, .a = pair(io, l, &raw), .in = CHAN(1), .out = CHAN(1), .m = &m, .nth = i}, beside = {.f = turns_meanwhile, .io = io};
+    IS(__wrap_pion_chan_send(j.out, 1), 1);
+    atomic_store(&g_alone.over, 0);
+    IS(pion_aio_group_enter(io), 0);
+    __wrap_pion_mutex_lock(&m);
+    fgo(&j);
+    fgo(&beside);
+    until_says(g_first[i].says);
+    int went = atomic_load(&g_alone.begun);
+    UNTIL(atomic_load(&g_alone.begun) > went + 3);
+    if (g_first[i].f == pion_pkg_test_fn_naps) pion_aio_task_cancel(j.id);
+    __wrap_pion_mutex_unlock(&m);
+    hang_up(raw);
+    __wrap_pion_chan_close(j.in);
+    __wrap_pion_chan_close(j.out);
+    atomic_store(&g_alone.over, 1);
+    pion_aio_group_exit();
+    IS(j.got, g_first[i].f == pion_pkg_test_fn_naps ? PION_AIO_E_CANCELED : 1);
+    pion_aio_close(io, j.a);
+    pion_rc_dec(j.in);
+    pion_rc_dec(j.out);
+  }
+  pion_aio_test_takes(1);
+  pion_aio_close(io, l);
+  IS(pion_aio_shutdown(io), 0);
+}
 typedef struct { _Atomic int held, release; } checked_st;
 static void held_checked_spin(fjob *j) {
   checked_st *st = (checked_st *)(uintptr_t)j->a;
@@ -3065,6 +3119,7 @@ static void test_held_ways(void) {
   RUN(test_held_by_name(1));
   RUN(test_held_told());
   RUN(test_held_told_between());
+  RUN(test_held_waits_first());
 #ifndef _WIN32
   RUN(test_held_fork());
 #endif

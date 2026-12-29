@@ -58,6 +58,7 @@
 - **Preserve Pion RC liveness across FFI**: whenever passing `.as_cstr()` or `bytes_data_ptr(b)` into an `extern "C"` call, retain the owning Pion value until after the call returns (e.g. `let _ = b.length()`).
 - **Matched allocators**: free `ptr_alloc(...)` buffers with `ptr_free(...)` and C `malloc(...)` buffers returned across FFI with the package's `pion_<pkg>_free(...)`.
 - **Honest migration boundary**: Linux, macOS and iOS targets link system `-lsqlite3`, so the package is not a drop-in replacement inside a host binary that already embeds its own SQLite copy; Android (since v0.3.0) and Windows (since v0.5.1) bundle the vendored amalgamation, and v0.4.0 lets a host build that already links its own SQLite leave it out (`-DPION_SQLITE_EXTERNAL`). A consumer's `pion.toml` selects that mode with `[link.dep.sqlite]` `cc_flags`.
+- **Public Seep host exports (`packages/seep_*`)**: Publicly exported host modules (e.g., `ShareHost`, `BlindHost`, `SeepNode`) have downstream out-of-repo consumers; never remove or unexport them solely because no in-repo caller references them.
 
 ## 2. Repository Structure
 

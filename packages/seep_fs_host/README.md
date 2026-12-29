@@ -103,6 +103,7 @@ at most 256 downloads at a time.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.2.14 | Pinned `seep` 0.6.2 and `pion-packages` at `27f21134` | Requires `seep` >= 0.6.3 and aligns `pion-packages` pins to `ef3dbee3` | Update dependencies together. |
 | 0.2.13 | Pinned `seep` 0.5.8 | Requires `seep` >= 0.6.0 and aligns `pion-packages` pins to `88a03c4f` | Update dependencies together. |
 | 0.2.13 | The host retained out-of-order chunks to try to verify a completed stage without reading it back. | The host verifies completed multi-chunk stages from disk without retaining out-of-order chunks for verification. | Nothing. |
 | 0.2.12 | Multi-chunk downloads waited for a second disk job and read the stage back if chunks arrived slightly out of order. | The write job flushes its own batch, and a bounded reordering window lets the host verify and publish stages without reading them back. | Nothing. |

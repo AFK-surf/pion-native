@@ -6,6 +6,7 @@ Native runtime and HTTP transport for Seep.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.4.15 | Pinned `seep` 0.6.2, `quic` 0.3.37, and `pion-packages` at `27f21134` | Requires `seep` >= 0.6.3, `quic` >= 0.3.38, and aligns `pion-packages` pins to `ef3dbee3` (including `crypto` 0.8.13) | Update dependencies together. |
 | 0.4.14 | Streaming HTTP exposed only non-success status and headers. | `HttpHop::send_stream_with_error_body` also returns up to 16 KiB of the error body. | Opt in when the status alone is insufficient. |
 | 0.4.13 | Pinned `seep` 0.5.8 and `seep_quic` 0.1.7 | Requires `seep` >= 0.6.0 and `seep_quic` >= 0.1.9 and aligns `pion-packages` pins to `88a03c4f` | Update dependencies together. |
 | 0.4.13 | An idle share receive reused its polling timeout for reading the rest of the packet and writing the reply. | Once application bytes arrive during an idle receive, the connection deadline extends to at least 5 seconds for the packet and its reply. | Nothing. |

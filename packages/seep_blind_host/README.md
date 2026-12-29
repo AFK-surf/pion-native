@@ -26,6 +26,7 @@ Native passive-storage host for [Seep](https://github.com/AFK-surf/pion-packages
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.2.15 | Pinned `seep` 0.6.2, `seep_runtime` 0.4.14, and `pion-packages` at `27f21134` | Requires `seep` >= 0.6.3, `seep_runtime` >= 0.4.15, and aligns `pion-packages` pins to `ef3dbee3` (including `crypto` 0.8.13) | Update dependencies together. |
 | 0.2.14 | S3 reads treated any 404 as an absent object, and the host did not expose its write cursor. | `S3BlindStore::get`, `get_range`, and `get_stream` use the same S3 response parser. A 404 `NoSuchBucket` surfaces as `BlindHostError::S3`, and streaming reads also return structured S3 errors such as `QuotaExceeded` for 507 while preserving the HTTP status. `BlindHost::generation` and `BlindHost::sequence` report the write cursor. | Handle missing buckets as configuration failures. |
 | 0.2.13 | `S3BlindStore` kept every unfinished `list` cursor in memory without a limit and passed unknown `s3c:` cursors to S3 | `S3BlindStore` keeps at most 64 `list` cursors in FIFO order, clears them on `close`, consumes each cursor once, and fails locally on expired, reused, or prefix-mismatched `s3c:` cursors without leaving valid cursors damaged | Restart listing from `None` if an old `S3BlindStore` cursor has expired |
 | 0.2.13 | Pinned `seep` 0.5.8 and `seep_s3` 0.3.2 | Requires `seep` >= 0.6.0, `seep_s3` >= 0.3.3 and `seep_mailbox` >= 0.2.2 and aligns `pion-packages` pins to `88a03c4f` | Update dependencies together. |

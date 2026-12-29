@@ -741,6 +741,52 @@ def check_android_apk_delta(binary, directory, server):
     assert not any(e[0] == "PUT" and e[2].endswith(".delta") for e in state["events"])
     print("PASS android-apk: verified delta publishes signed APK raw metadata; mismatch falls back to full APK without uploading delta")
 
+def check_large_build_delta(binary, directory, server):
+    state = server.state
+    origin = f"http://127.0.0.1:{server.server_port}"
+    config = directory / "large-build-config.json"
+    config.write_text(json.dumps({
+        "backend": "s3", "public_base": origin + "/public", "endpoint": origin,
+        "kind": "example-desktop", "channel": "stable", "region": "us-east-1",
+        "bucket": "example", "allow_http": True,
+    }))
+    metadata = directory / "large-build-metadata.json"
+    archive = directory / "app.bin"
+    env = dict(os.environ, AWS_ACCESS_KEY_ID="test", AWS_SECRET_ACCESS_KEY="test",
+               AWS_SESSION_TOKEN="example-session-token")
+
+    old_bin = random.Random(77).randbytes(64 * 1024)
+    new_bin = old_bin[:16000] + b"BUILD64" + old_bin[16007:]
+
+    def run_bin(build, data, extra):
+        state["events"].clear()
+        archive.write_bytes(data)
+        result = publish(binary, config, metadata, archive, env, build, extra,
+                         os_name="linux", arch="x64", filename="app.bin")
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert not result.stderr, result.stderr
+        return state["objects"][LATEST][0]
+
+    first = run_bin(10_000_000_069, old_bin, ["--initial"])
+    assert signed_payload(first)["build"] == 10_000_000_069
+    assert "raw" not in signed_payload(first)
+
+    second = run_bin(10_000_000_070, new_bin, ["--delta-mode", "binary"])
+    summary, payload = json.loads(second), signed_payload(second)
+    assert payload["build"] == 10_000_000_070
+    assert summary["raw"] == payload["raw"]
+    assert summary["deltas"] == payload["deltas"]
+    assert payload["raw"]["size"] == len(new_bin)
+    assert payload["raw"]["sha256"] == hashlib.sha256(new_bin).hexdigest()
+    delta, = payload["deltas"]
+    assert delta["from"] == 10_000_000_069
+    patch = state["objects"][delta["file"]][0]
+    assert patch[:8] == b"SFDELTA1"
+    assert len(patch) == delta["size"] < len(new_bin) * 0.8
+    assert hashlib.sha256(patch).hexdigest() == delta["sha256"]
+    print("PASS large-build binary delta: 10000000069 → 10000000070 emits signed raw and .delta")
+
+
 def run_server(handler, state, check, binary, directory):
     with HTTPServer(("127.0.0.1", 0), handler) as server:
         server.state = state
@@ -801,5 +847,12 @@ if __name__ == "__main__":
             check_android_apk_delta,
             binary,
         )
-        for future in (s3_future, gh_future, delta_s3_future, delta_gh_future, delta_apk_future):
+        delta_large_future = pool.submit(
+            _run_in_temp,
+            Storage,
+            {"objects": {}, "events": [], "conflict": False, "bad_public": False, "public_script": []},
+            check_large_build_delta,
+            binary,
+        )
+        for future in (s3_future, gh_future, delta_s3_future, delta_gh_future, delta_apk_future, delta_large_future):
             future.result()

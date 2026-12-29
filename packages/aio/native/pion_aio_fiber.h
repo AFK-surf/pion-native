@@ -420,6 +420,13 @@ extern void pion_rc_set_tid(uint64_t tid);
 __attribute__((weak)) uint64_t pion_rc_new_tid(void) { return 0; }
 __attribute__((weak)) void pion_rc_set_tid(uint64_t tid) { (void)tid; }
 #endif
+/* 1: this thread is in the middle of a release. A count went to 0, and the runtime calls what the object has for that (`drop_fn`). Until that is through nothing may be
+ * made here, no other task may go on at this thread, and its own at no other one: the runtime keeps at the thread how far it is, and may already have given the object's
+ * place away. But a function in C may wait there with its thread. So whatever stands in place of one of the runtime's own calls (`pion.toml`) waits as that one does in
+ * there: with the whole thread, outside (`waits_whole`), and another one goes on with the others once that lasts. The library's own calls (`io.sleep`, `io.take`) do not
+ * ask: a function that only holds up its thread has no use for them, and two tasks that talk to each other paid 3 % for it. For whoever is inside, or has no tasks. */
+extern int32_t pion_rc_in_drop(void); /* the runtime's too; for one that does not say see `over_here` */
+static inline int in_release(void) { return __builtin_expect(pion_rc_in_drop() != 0, 0); }
 /* The `#thread_local` values of a task, see `pion_aio_own.h`. */
 struct own { const uint32_t *of; uint64_t v; }; /* `of`: the program's name for it, one more while it is being made; NULL: a free place */
 typedef struct owns {
@@ -664,7 +671,7 @@ static inline __attribute__((always_inline)) void sched_talks(sched *s) {
   s->turns_from = 0; /* so far it was not written down when nobody ran */
 }
 /* Once it waits, whoever wakes it may take it along, so its thread does not sleep on its stack. Not once its task is over:
- * what it lets go of then may wait too, but nothing tells any more where it might go on. */
+ * what it lets go of then belongs to this thread (`in_release`), and nothing tells any more where else it might go on. */
 static inline __attribute__((always_inline)) int would_loose(const fiber *f) { return f->roams == 2 && f->as && f->of && !f->g; }
 static int may_loose(const fiber *f) { return would_loose(f) && !f->stays; }
 #ifdef HELD
@@ -1113,6 +1120,8 @@ static void fiber_turn(void) { turn_for(1, 0); }
 /* The same at the end of a call that never waits, so a program may go round with it alone (`io.check`, `try_recv`): behind this the thread
  * may have no tasks any more, see `keeps_turn`. */
 static void fiber_turn_spin(void) { turn_for(1, 1); }
+/* The same where one of the runtime's own calls does not wait and found nothing: not in the middle of a release (`in_release`). */
+static void fiber_turn_vain(void) { if (!in_release()) fiber_turn_spin(); }
 /* The same with something left to do that it has begun: an answer to be sent, or what came of a file. */
 static void fiber_turn_amid(void) { turn_for(0, 0); }
 /* Around each client that a task takes. With many it would never wait, but if it let the others go first before each one, with
@@ -1544,6 +1553,19 @@ static inline fiber *runs_here(sched *s) {
 #endif
 }
 static AWAY fiber *runs_inside(void) { return runs_here(t_sched); }
+/* A runtime that does not say whether this thread is in the middle of a release (`in_release`) leaves it at what is certain: a task that is over lets go of what it had,
+ * and does nothing else any more. */
+static int over_here(void) {
+  if (t_task) return 0;
+  const fiber *f = runs_here(t_sched);
+  return f && f->stack;
+}
+#ifndef PION_AIO_TESTING
+__attribute__((weak)) int32_t pion_rc_in_drop(void) { return over_here(); }
+#else
+int32_t pion_aio_test_over(void);
+int32_t pion_aio_test_over(void) { return over_here(); }
+#endif
 #ifdef HELD
 static AWAY fiber *running(void) {
   BRIEF_CALL();
@@ -2509,9 +2531,9 @@ static void fiber_free(sched *s, fiber *f) {
   s->nspare++;
 }
 /* What is left to do once a task is over, and the next one. Apart from `fiber_once`: the compiler would use what that one knew
- * of the thread before, and the task may have come back on another. First what is the program's own, which may wait, too, or take
- * long. So until that is done this thread is outside, and nothing here asks for anything that is the thread's: all that does is
- * `AWAY`. NULL: its others are at another thread. */
+ * of the thread before, and the task may have come back on another. First what is the program's own, which may take
+ * long, or wait with the whole thread (`in_release`). So until that is done this thread is outside, and nothing here asks for
+ * anything that is the thread's: all that does is `AWAY`. NULL: its others are at another thread. */
 static AWAY sched *fiber_over(fiber *me) {
   pion_aio_task_end(); /* as a rule the program told that already */
   pion_rc_dec(me->closure);

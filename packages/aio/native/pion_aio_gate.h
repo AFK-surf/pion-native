@@ -341,6 +341,10 @@ static inline __attribute__((always_inline)) void goes_out_of(const char *away) 
 #define GOES_OUT(away) char away_ __attribute__((cleanup(goes_out_of), unused)) = away
 /* The task may be at another thread behind either of the two, so a compiler must not know where `t_helm` was. */
 #define CALL(how) GOES_OUT(1); comes_in(how)
+/* In the middle of a call that is to wait with its whole thread (`in_release`), before that and behind it. */
+#define waits_whole() goes_out_away()
+#define waited_whole() (is_in_again(), gap(33))
+static AWAY void is_in_again(void) { if (is_late()) stays_late(); }
 /* For what is called often, and stays at its thread: a held one goes on without the others, and if it lets others go first it sets `away_`. */
 #define CALL_HERE() GOES_OUT(0); if (is_late()) stays_late()
 /* And one that never waits, nor lets others go first, with this: no function of the program's may run in it. */
@@ -376,6 +380,8 @@ static inline __attribute__((always_inline)) void goes_out_briefly(const int32_t
 #define GOES_OUT(away) char away_ __attribute__((unused)) = away
 #define CALL(how) ((void)0)
 #define CALL_HERE() GOES_OUT(0)
+#define waits_whole() ((void)0)
+#define waited_whole() ((void)0)
 #define is_late() 0
 #define BRIEF_CALL() ((void)0)
 #define GATE_OUT() ((void)0)

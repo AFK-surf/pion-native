@@ -1,0 +1,96 @@
+///| Objects of a C library that wait as Pion lets go of them, with what Pion itself sleeps with. A `drop_fn` may hold up its thread: then no other
+///| task may run there, and none may move. Else the memory of the object is somebody else's meanwhile, and the runtime loses count.
+
+extern "C" fn foreign_thing(nr : Int64, out : Ptr) -> Unit
+extern "C" fn foreign_may_go(nr : Int64) -> Unit
+extern "C" fn foreign_things(what : Int) -> Int64
+
+struct Thing {
+  priv nr : Int64
+  priv not_nr : Int64
+}
+
+fn thing(nr : Int) -> Thing {
+  let out : Array[Option[Thing]] = [None]
+  unsafe { foreign_thing(nr.to_int64(), array_data_ptr(out)) }
+  match out[0] {
+    Some(t) => t
+    None => panic("no thing")
+  }
+}
+
+fn is_thing(t : Thing, nr : Int) -> Unit { expect(t.nr == nr.to_int64(), "what lies in it") }
+
+/// So many went, and nothing happened at their threads meanwhile.
+fn went(from : Int64, n : Int) -> Unit {
+  let gone = unsafe { foreign_things(0) } - from
+  expect(gone == n.to_int64(), gone.to_string() + " of " + n.to_string() + " went")
+  expect(unsafe { foreign_things(1) } == 0L, "something else happened where one was about to go")
+}
+
+/// Whether the runtime tells that it is letting go of something. One before `pion_rc_in_drop` does not: then a task that is over is all that `aio`
+/// knows of, and nothing in the middle of one may wait like this.
+fn is_told() -> Bool {
+  let was = unsafe { foreign_things(2) }
+  let from = unsafe { foreign_things(0) }
+  one_goes()
+  went(from, 1)
+  unsafe { foreign_things(2) } > was
+}
+
+fn one_goes() -> Unit { is_thing(thing(64), 64) }
+
+/// Some go with their task, and some in the middle of it.
+fn things(io : aio::Io, w : World) -> Unit {
+  let amid = is_told()
+  if !amid {
+    io_println(w, "things: only those that go with their task, since this runtime does not tell of the others")
+  }
+  let from = unsafe { foreign_things(0) }
+  io.group(fn(g) {
+    for i in 0..<20 {
+      let last = thing(100 + i)
+      must(
+        io.start(
+          g,
+          fn() {
+            let kept = []
+            for k in 0..<5 {
+              let nr = 1000 + 10 * i + k
+              let one = if amid { Some(thing(nr)) } else { None }
+              must(io.sleep(1L), "sleep")
+              let _ = count()
+              kept.push(nr.to_string())
+              if one is Some(t) {
+                is_thing(t, nr)
+              }
+            }
+            is_thing(last, 100 + i)
+          },
+        ),
+        "task",
+      )
+    }
+  })
+  went(from, if amid { 120 } else { 20 })
+}
+
+/// Each waits for what another task of its thread does, so that one has to go on elsewhere: as those of `held`, but in the middle of a release.
+fn held_things(io : aio::Io, g : Option[Scope], first : Int, n : Int, amid : Bool) -> Unit {
+  for i in first..<first + n {
+    let last = thing(i)
+    begin(io, g, fn() {
+      must(io.sleep(1L), "sleep")
+      if amid && i % 2 == 0 {
+        let one = thing(i)
+        is_thing(one, i)
+        must(io.sleep(1L), "sleep behind it")
+      }
+      is_thing(last, i)
+    })
+    begin(io, g, fn() {
+      must(io.sleep(2L), "sleep")
+      unsafe { foreign_may_go(i.to_int64()) }
+    })
+  }
+}

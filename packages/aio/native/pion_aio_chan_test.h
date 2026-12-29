@@ -326,11 +326,21 @@ static void *takes_all_there(void *p) { /* `a`: in a task */
   pion_aio_group_exit();
   return NULL;
 }
-/* What comes between the moment one is in the queue and the moment it lies down, from another thread. */
-static struct { chan *c; int sends; } g_between;
-static void *comes_between(void *p) {
+/* What comes between the moment one is in the queue and the moment it lies down, from another thread. With `io` a task there does it, and a quick one: whom
+ * that wakes is not told that it came from afar. */
+static struct { chan *c; int sends; int64_t io; } g_between;
+void pion_aio_test_quick(int32_t yes);
+static void does_between(fjob *j) {
   int64_t v = 7;
+  if (j) pion_aio_test_quick(1);
   IS(g_between.sends ? __wrap_pion_chan_recv(g_between.c, &v) : __wrap_pion_chan_send(g_between.c, v), 1);
+}
+static void *comes_between(void *p) {
+  if (!g_between.io) { does_between(NULL); return p; }
+  fjob j = {.f = does_between, .io = g_between.io};
+  IS(pion_aio_group_enter(j.io), 0);
+  fgo(&j);
+  pion_aio_group_exit();
   return p;
 }
 static void between(int32_t at) {
@@ -514,7 +524,8 @@ static void again(fjob *j) {
   pion_aio_sleep(j->io, 1); /* and now it looks */
   j->got = 1;
 }
-static void test_chan_between_again(int64_t io) {
+static void test_chan_between_again(int64_t io, int64_t by) { /* `by` tasks of that Io, or by a plain thread */
+  g_between.io = by;
   for (int way = 0; way < 2; way++) {
     g_between.c = CHAN(1);
     if ((g_between.sends = way)) IS(__wrap_pion_chan_send(g_between.c, 7), 1);
@@ -525,6 +536,7 @@ static void test_chan_between_again(int64_t io) {
     IS(j.got, 1);
     pion_rc_dec(g_between.c);
   }
+  g_between.io = 0;
 }
 /* Two wait on one thread, and two values come before either has run. The first is told of the first one alone, and takes no
  * second: whatever became of it meanwhile, it has to see to it that the other one gets its own. */
@@ -1964,7 +1976,7 @@ static void test_chan(int64_t io) {
   RUN(test_chan_own_object(io));
   RUN(test_chan_buffered(io));
   ALWAYS(test_chan_answers(io));
-  RUN(test_chan_between_again(io));
+  RUN(test_chan_between_again(io, 0));
   RUN(test_chan_passed_on(io));
   RUN(test_chan_in_time(io));
   RUN(test_chan_just_then(io));

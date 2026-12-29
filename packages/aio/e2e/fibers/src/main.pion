@@ -761,6 +761,7 @@ fn frames(io : aio::Io) -> Unit {
 fn all(io : aio::Io, world : World, cores : Int) -> Unit {
   let parts : Array[(String, () -> Unit)] = [
     ("counts", fn() { counts(io) }),
+    ("things of a C library", fn() { things(io, world) }), // before there are threads: then the memory of one goes back before it is through
     ("tasks without a result", fn() { starts(world, cores) }),
     ("channels", fn() { channels(io, world) }),
     ("mutexes", fn() { mutexes(io, world) }),
@@ -847,7 +848,10 @@ fn held(world : World, cores : Int) -> Unit {
   )
   let here = unsafe { foreign_thread() }
   let many = 4 * cores
+  let amid = is_told()
+  let from = unsafe { foreign_things(0) }
   io.group(fn(g) {
+    held_things(io, g, 8 * cores, many, amid)
     // The other one has not begun, sleeps, or waits for what this one sends to it.
     for _ in 0..<many {
       let begun = AtomicInt::new(0)
@@ -932,6 +936,7 @@ fn held(world : World, cores : Int) -> Unit {
       begin(io, g, fn() { go.store(1) })
     }
   })
+  went(from, if amid { many + many / 2 } else { many })
   must(io.shutdown(), "shutdown")
 }
 

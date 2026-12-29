@@ -8,6 +8,7 @@
 #include <dirent.h>
 #endif
 #include <errno.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -19,6 +20,34 @@
 #endif
 static _Thread_local int32_t t_count;
 int32_t foreign_count(void) { return ++t_count; }
+/* An object of this library. As Pion lets go of it, it waits with what Pion itself sleeps with. That may hold up its thread, and nothing else: no other
+   task counts there meanwhile, and nobody writes where the object lies. One below 64 waits until somebody says that it may go. */
+extern void *pion_alloc(uint32_t size, uint16_t tag, void (*drop)(void *));
+extern void pion_sleep_ms(void *world, int32_t ms);
+#ifdef __MINGW32__ /* GNU ld has a weak function there only for the file that it is in. So `aio`'s own for an older runtime is not to be had here */
+static int32_t pion_rc_in_drop(void) { return 0; }
+#else
+extern int32_t pion_rc_in_drop(void);
+#endif
+typedef struct { int64_t nr, not_nr; } thing;
+static _Atomic int64_t g_gone, g_disturbed, g_told; /* `g_told`: so often the runtime knew that it lets go of something */
+static _Atomic int32_t g_may[64];
+static void thing_goes(void *at) {
+  thing *t = at;
+  int64_t nr = t->nr;
+  int32_t was = t_count;
+  if (pion_rc_in_drop()) atomic_fetch_add(&g_told, 1);
+  do pion_sleep_ms(NULL, 1); while (nr < 64 && !atomic_load(&g_may[nr]));
+  if (t_count != was || t->nr != nr || t->not_nr != ~nr) atomic_fetch_add(&g_disturbed, 1);
+  atomic_fetch_add(&g_gone, 1);
+}
+void foreign_thing(int64_t nr, void *out) {
+  thing *t = pion_alloc(sizeof *t, 4, thing_goes); /* 4: a struct */
+  *t = (thing){nr, ~nr};
+  memcpy(out, &t, sizeof t);
+}
+void foreign_may_go(int64_t nr) { t_count++; atomic_store(&g_may[nr], 1); }
+int64_t foreign_things(int32_t what) { return what == 0 ? g_gone : what == 1 ? g_disturbed : g_told; }
 int64_t foreign_thread(void) { return (int64_t)(intptr_t)&t_count; }
 /* What a profiler does to find out who called whom: from one frame to the one before, until there is none. So many there are,
    or -1 when what stands there leads out of the stack. */

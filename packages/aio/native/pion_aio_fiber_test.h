@@ -63,6 +63,7 @@ int32_t pion_mutex_try_lock(void *m, int64_t *v) {
 MADE(int64_t, mutex_lock, void *m) {
   lock *l = m;
   CHECK(l->owner != lock_tid());
+  if (t_releases) atomic_fetch_add(&g_held_up, 1);
   CHECK(!pthread_mutex_lock(&l->mu));
   l->owner = lock_tid();
   return l->v;
@@ -76,6 +77,7 @@ MADE(void, mutex_unlock, void *m) {
 MADE(void, mutex_set, void *m, int64_t v) {
   lock *l = m;
   int own = l->owner == lock_tid();
+  if (!own && t_releases) atomic_fetch_add(&g_held_up, 1);
   if (!own) CHECK(!pthread_mutex_lock(&l->mu));
   l->v = v;
   if (!own) CHECK(!pthread_mutex_unlock(&l->mu));
@@ -83,7 +85,10 @@ MADE(void, mutex_set, void *m, int64_t v) {
 MADE(void, mutex_set_and_unlock, void *m, int64_t v) { ((lock *)m)->v = v; __real_pion_mutex_unlock(m); }
 
 MADE(void, scope_spawn, void *s, void (*f)(void *), void *v) { if (f) CHECK(!pthread_create(s, NULL, (void *(*)(void *))(uintptr_t)f, v)); }
-MADE(void, scope_end, void *s) { if (*(pthread_t *)s) CHECK(!pthread_join(*(pthread_t *)s, NULL)); }
+MADE(void, scope_end, void *s) {
+  if (t_releases) atomic_fetch_add(&g_held_up, 1);
+  if (*(pthread_t *)s) CHECK(!pthread_join(*(pthread_t *)s, NULL));
+}
 MADE(void *, chan_new, int64_t most, int32_t objects) { (void)most, (void)objects; CHECK(!"nobody asks for the runtime's `Channel`"); return NULL; }
 void __wrap_pion_sleep_ms(void *w, int32_t ms);
 /* Whose the counts of a thread are. Nobody's are two threads' at once. */
@@ -91,17 +96,22 @@ uint64_t pion_rc_new_tid(void);
 void pion_rc_set_tid(uint64_t tid);
 static _Atomic uint32_t g_tid;
 static _Atomic char g_tid_on[1 << 20];
+int32_t pion_rc_in_drop(void);
+int32_t pion_aio_test_over(void);
+int32_t pion_rc_in_drop(void) { return atomic_load(&g_says_release) ? t_releases > 0 : pion_aio_test_over(); }
 uint64_t pion_rc_new_tid(void) { uint32_t r = atomic_fetch_add(&g_tid, 1) + 100; CHECK(r < 1 << 20); return r; }
 void pion_rc_set_tid(uint64_t tid) {
+  CHECK(!t_releases);
   if (t_tid) CHECK(atomic_exchange(&g_tid_on[t_tid], 0));
   if ((t_tid = tid)) CHECK(!atomic_exchange(&g_tid_on[tid], 1));
 }
 /* What `pionc run --profile` is told at every switch of these tests: where the stack is that comes next, and then that the
- * thread is there. Of its own it is told NULL, and that lies elsewhere than the one it leaves. */
+ * thread is there. Of its own it is told NULL, and that lies elsewhere than the one it leaves. In the middle of a release there is none. */
 void pion_prof_stack_switch(const void *low, const void *high, const void **was_low, const void **was_high);
 void pion_prof_stack_switched(void);
 static _Thread_local struct { uintptr_t low, high; int own, there; } t_stack = {0, 0, 1, 1};
 void pion_prof_stack_switch(const void *low, const void *high, const void **was_low, const void **was_high) {
+  CHECK(!t_releases);
   CHECK(t_stack.there && !was_low && !was_high && !low == !high && (low || !t_stack.own));
   if (low) t_stack.low = (uintptr_t)low, t_stack.high = (uintptr_t)high;
   t_stack.own = !low;
@@ -3171,7 +3181,7 @@ static void test_fiber_memory(int64_t io) {
 }
 /* Letting go of what a task held may take time, or wait: whoever waits for the task's group or for the end of the Io waits
  * for that too, a cancel then finds no task any more, and yet there is room for the next one. */
-static void lets_go(void) { __wrap_pion_sleep_ms(NULL, 4); }
+static void lets_go(void *o) { (void)o; __wrap_pion_sleep_ms(NULL, 1); }
 static void ends_soon(fjob *j) { j->got = pion_aio_sleep(j->io, 1); }
 static void *cancels_some(void *p) {
   fjob *j = p;
@@ -3188,7 +3198,8 @@ static void *shuts(void *p) {
 }
 static void ends_and_tells(void *p) { fjob *j = p; pion_aio_task_end(); __wrap_pion_chan_close(j->in); }
 static _Atomic int64_t g_ends;
-static void ends_from_inside(void) {
+static void ends_from_inside(void *o) {
+  (void)o;
   int64_t io = atomic_load(&g_ends);
   if (io > 0) atomic_store(&g_ends, pion_aio_shutdown(io));
 }
@@ -4246,6 +4257,7 @@ static void test_fiber_gives_back(void) {
   CHECK(memory_taken() - memory < MUCH);
 }
 #include "pion_aio_own_test.h"
+#include "pion_aio_release_test.h"
 /* in `pion_aio_led_test.h` */
 static void test_led_guests(int64_t io);
 static void test_led_again(int64_t io);
@@ -4368,6 +4380,10 @@ static void test_fibers(void) {
   RUN(test_kept_first(pion_aio_open(PION_AIO_FIBERS, 1000)));
   RUN(test_share(io));
   RUN(test_fiber_let_go(io));
+  if (!g_again) ALWAYS(test_releases(io));
+#if !defined(__SANITIZE_THREAD__) && !defined(_WIN32)
+  if (!g_again) RUN(test_released_locked());
+#endif
   RUN(test_fiber_slots_closing());
   RUN(test_own(io));
   RUN(test_own_outside(io));
@@ -5731,8 +5747,8 @@ static void test_cores_pull(int64_t io) {
     again = 0;
   }
 }
-/* A task is over, and what its closure held waits as it goes, for a `Channel` or a `Mutex`. A task on another thread wakes it:
- * it belongs to no `Io` any more that says where else it might go on, so it stays. */
+/* A task is over, and what its closure held waits as it goes, for a `Channel` or a `Mutex`. A task on another thread ends that wait. But a release
+ * belongs to its thread, so this one waits there with all that it has, and goes on there. */
 typedef struct { chan *in; lock *m; _Atomic int64_t *at; _Atomic int *last; } leaving;
 static void leaves_late(void *p) {
   leaving *o = p;
@@ -6793,6 +6809,7 @@ static void test_cores_all(int64_t io) {
   if (g_cores > 2 && !TSAN) RUN(test_cores_even_hires(1));
   RUN(test_cores_whose(io));
   RUN(test_cores_let_go(io));
+  ALWAYS(test_releases(io));
   RUN(test_cores_check_away(io));
   RUN(test_cores_check_busier_idle());
   RUN(test_cores_check_guest_idle());

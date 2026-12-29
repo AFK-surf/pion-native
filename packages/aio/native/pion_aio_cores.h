@@ -6,8 +6,9 @@
  * `pion_aio_move.h` says. Until then it lies at the seat where it was started (`fresh`), and there are two ways from there:
  *
  * - When its turn comes, that thread gives it to another one that has less to do, by the number of tasks that have begun
- *   (`seat_for`). So clients spread, however little each of them does at first. But not while the tasks here are over
- *   without ever waiting: such a one costs less than telling another thread of it.
+ *   (`seat_for`), and with it a share of those that lie behind it (`fresh_share`). So clients spread, however little each of
+ *   them does at first. But not while the tasks here are over without ever waiting: such a one costs less than telling another
+ *   thread of it.
  * - A thread with nothing to do takes one from a seat that is not getting on with its own (`seat_look`): there somebody
  *   computes, or that thread does not get its turn. It goes to the one with the least to do of all idle ones (another one
  *   may compute as well, and there it would stay), and not at once if that has more than the one it comes from: a
@@ -27,14 +28,14 @@
  *
  * To put a thread to sleep and to call it again takes 10 us and more, and that is as long as a small task lasts. So where those
  * that idle threads took of late lasted about that long (`BRIEF` to `LASTS_MOST`), whoever is awake stays awake for that time:
- * who took one, for the next one, and who was called and came too late (`lingers`); and who waits for what others took from it
+ * who took one, for the next one, and who was called for one and came too late (`lingers`); and who waits for what others took from it
  * (`look_on`). With nothing there that is a bet, and who lost one lets twice as many pass before the next (`bets`), so a thread
  * that is called now and then pays next to nothing for it. On Apple's systems nobody stays awake (`AWAKE_NS`).
  *
  * Who is through with one that it took, while the one that looks is still on its way, looks itself. Who has run out of its own
  * does not: with all threads busy that happens all the time, and what it took then somebody was called for in vain. And a thread
- * with nothing else to do does not bring along all that lies here while another one is at something and will come for it
- * (`fresh_begin`).
+ * does not bring along all that lies here at once: not while another one is at something and will come for it, if it has nothing
+ * else to do, and where tasks wait not before those that have begun had their turn (`fresh_begin`).
  *
  * Nobody is told of anything with the Io's lock held (`to_tell`): to wake a thread takes some us, and whoever needs the lock
  * meanwhile would go to sleep for it, and have to be woken as well.
@@ -67,13 +68,13 @@ struct seat {
   _Atomic int32_t nfresh;
   _Atomic int32_t away; /* of the tasks that wait to begin at other seats, those for which this one waits in the end */
   _Atomic uint32_t moves; /* one for each that was put here or that this thread took from here */
-  _Atomic int32_t taken; /* so many that lay here others took, and they are not over */
+  _Atomic int32_t taken; /* so many that lay here others took, and they are not over; but none that was `sent` here */
   _Atomic int32_t vain; /* so often it looked and there was nothing, since it last took something that was woken; its thread's own */
   int32_t due;  /* its thread has to call another one of this Io, see `seat_due` */
   int32_t ntook; /* so many it took from others, up to `COLD`; its thread's own, as is `took_at` */
-  int64_t took_at; /* then it began with the last of those, see `took_over` */
+  int64_t took_at; /* then it began with the last of those, see `took_over`; -1: and has begun others since, that were `sent` here */
   int32_t pass, idled; /* as `t_pass` and `t_vain`, see `lingers` */
-  _Atomic int32_t called; /* somebody made it the one that looks, and it has not looked since */
+  _Atomic int32_t called; /* somebody made it the one that looks, for a task that had not begun, and it has not looked since */
   _Atomic int32_t checking; /* tasks at this seat that called pion_aio_check and have not waited since; only its thread writes it */
   int32_t lay;  /* so many tasks lay in the Io when it looked last and took none; its thread's own, too */
   uint32_t seen; /* from here on: of whoever looks */
@@ -97,6 +98,7 @@ struct seat {
 #define BRIEF 5000 /* a thread that gets on faster than that with each of its tasks needs no help */
 #define COLD 2 /* so many that a thread takes from others tell nothing yet: their stacks are still to be made */
 #define LASTS_MOST 20000 /* where what is taken lasts longer, a thread that sleeps in between loses little by it */
+#define SHARE 32 /* so many at most go along with one that is given away (`fresh_share`); and in a whole Io so many new ones are few (`are_many`) */
 #ifndef LIES_FOR
 #define LIES_FOR 2000 /* ns */
 #endif
@@ -207,9 +209,11 @@ int32_t pion_aio_test_cores(const char *root, const char *path) {
 #endif
 
 #ifdef PION_AIO_TESTING
-static _Atomic int32_t g_given; /* tasks that went to another thread when their turn came */
-int32_t pion_aio_test_given(void);
+static _Atomic int32_t g_given, g_gives, g_share; /* tasks that went to another thread when their turn came, or along with one of these; so often that was done; and so many went along at most */
+int32_t pion_aio_test_given(void), pion_aio_test_sends(void), pion_aio_test_share(void);
 int32_t pion_aio_test_given(void) { return atomic_load(&g_given); }
+int32_t pion_aio_test_sends(void) { return atomic_load(&g_gives); }
+int32_t pion_aio_test_share(void) { return atomic_exchange(&g_share, 0); }
 static _Atomic int32_t g_called; /* how often one that was started had a thread called for it */
 int32_t pion_aio_test_called(void);
 int32_t pion_aio_test_called(void) { return atomic_load(&g_called); }
@@ -253,6 +257,9 @@ static fiber *fresh_take(seat *v, const seat *by) {
   fiber *before;
   lock_soon(&v->mu);
   fiber **at = fresh_for(v, by, &before), *f = *at;
+#ifdef PION_AIO_TESTING
+  if (by == v && at != &v->fresh) { fprintf(stderr, "aio: at a guest lies a task that it may not run\n"); abort(); }
+#endif
   if (f) {
     seat *root = f->of->in->root;
     *at = f->next;
@@ -260,11 +267,18 @@ static fiber *fresh_take(seat *v, const seat *by) {
     if (root != v) atomic_fetch_sub(&root->away, 1);
     atomic_fetch_sub(&v->nfresh, 1);
     atomic_fetch_sub(&v->io->nfresh, 1);
-    if (by == v) atomic_fetch_add_explicit(&v->moves, 1, memory_order_relaxed);
-    else { f->from = v; atomic_fetch_add_explicit(&v->taken, 1, memory_order_relaxed); }
 #ifdef PION_AIO_TESTING
+    if (f->sent && atomic_load(&f->on) != v->on) { fprintf(stderr, "aio: one that was sent along still belongs to the thread that it came from\n"); abort(); }
     if (f->lone) atomic_fetch_sub(&v->io->hands, 1);
 #endif
+    if (by == v) atomic_fetch_add_explicit(&v->moves, 1, memory_order_relaxed);
+    else if (f->sent) { /* not `taken`: that thread never had it, and none of its tasks waits for it more than for any other */
+      atomic_fetch_sub_explicit(&v->on->busy, 1, memory_order_relaxed);
+      f->sent = 0;
+    } else {
+      f->from = v;
+      atomic_fetch_add_explicit(&v->taken, 1, memory_order_relaxed);
+    }
   }
   pthread_mutex_unlock(&v->mu);
   return f;
@@ -273,7 +287,8 @@ static fiber *fresh_take(seat *v, const seat *by) {
 static void seat_give(const seat *to, fiber *f) {
   f->brought = 0;
   atomic_store(&f->on, to->on); /* before the task looks whether it was canceled, see `fiber_tell` */
-  atomic_fetch_add_explicit(&to->on->busy, 1, memory_order_relaxed);
+  if (!f->sent) atomic_fetch_add_explicit(&to->on->busy, 1, memory_order_relaxed);
+  f->sent = 0;
   if (to->on == t_sched) fiber_ready(f);
   else fiber_post(to->on, f);
 }
@@ -603,6 +618,18 @@ static int are_slow(int were, int64_t turns, int64_t took) { return took >= turn
 int32_t pion_aio_test_slow(int32_t were, int64_t turns, int64_t took); /* `took`: in 1/1000 of `QUICK_NS` for each */
 int32_t pion_aio_test_slow(int32_t were, int64_t turns, int64_t took) { return are_slow(were, turns, took * QUICK_NS / 1000 * turns); }
 #endif
+/* More tasks of this Io have not begun than its threads come to soon. Few go one by one, and wait for nobody who has begun: there is little to gain, and with 24 that
+ * stand in line for one lock all wait longer for it. What is sent along to a thread that computes others take from there, so one had 3 of them and another one 9, and
+ * the turn at a lock goes round the threads; and where one thread has them all, whoever begins last begins later. */
+#ifdef PION_AIO_TESTING
+static _Atomic int32_t g_few = SHARE;
+void pion_aio_test_few(int32_t n); /* as if so many were few; -1: as it is by itself */
+void pion_aio_test_few(int32_t n) { atomic_store(&g_few, n < 0 ? SHARE : n); }
+#define FEW atomic_load_explicit(&g_few, memory_order_relaxed)
+#else
+#define FEW SHARE
+#endif
+static int are_many(const io_t *io) { return atomic_load_explicit(&io->nfresh, memory_order_relaxed) > FEW; }
 /* So many turns are over: what one takes here, for `is_quick`. To read the clock at each would cost more than what this decides
  * about. The time that nobody ran is not counted.
  *
@@ -617,6 +644,8 @@ static void turns_over(sched *s, int64_t now) {
   s->slow = s->seats->beside || long_ones || are_slow(s->slow, turns, took);
   if (long_ones) s->doubts = IN_A_ROW;
   row_look(s);
+  s->old_first = s->starts || long_ones || took <= 0 || !are_many(s->seats->io) ? 0 : ROUND / 2 * turns / took;
+  s->starts = 0;
   SHARE_AT(s, s->switches + (turns < 32 ? 2 * turns : 64)); /* soon, at first */
   s->turns_at = s->switches;
   s->turns_from = now;
@@ -803,7 +832,7 @@ static int seat_sees(const seat *w) {
  * thread takes the system some us, and with the lock held whoever is through with a task meanwhile, and needs it for that, went to
  * sleep and had to be woken as well: longer than many a task takes. So that comes behind the lock. */
 static sched *to_tell(seat *v) {
-  atomic_store_explicit(&v->called, 1, memory_order_relaxed);
+  if (atomic_load(&v->io->nfresh)) atomic_store_explicit(&v->called, 1, memory_order_relaxed); /* and not for one that was woken, see `may_linger` */
   atomic_fetch_add(&v->on->posting, 1);
   return v->on;
 }
@@ -812,6 +841,24 @@ static int woken_lies(const io_t *io) {
   for (const seat *v = io->seats; v && atomic_load(&io->laid); v = v->next)
     if (woken_any(v)) return 1;
   return 0;
+}
+/* With the Io's lock: of those that sleep and may run what lies there the one with the least to do, since a task that has not begun
+ * is given to that one (`seat_for`, `seat_look`). While the one that was hired last was called whatever it had, it mostly came in vain and
+ * the right one had to be woken as well: a server that starts a task for each request, which then waits for 1 ms, took a tenth more
+ * processor time. A woken one belongs to whoever comes for it, so there the first one does. */
+static seat *seat_asleep(const io_t *io) {
+  const int fresh = atomic_load(&io->nfresh) != 0;
+  int32_t least = 0;
+  seat *best = NULL;
+  for (seat *v = io->seats; v; v = v->next) {
+    if (atomic_load(&v->idle) != 1) continue;
+    int32_t busy = atomic_load_explicit(&v->on->busy, memory_order_relaxed);
+    if ((best && busy >= least) || !seat_sees(v)) continue;
+    best = v;
+    least = busy;
+    if (!fresh || busy <= 0) break;
+  }
+  return best;
 }
 /* Makes an idle thread that may run what lies there the one that looks, unless there is one, or hires another one, which
  * looks by itself. Only one that was found is said to look: whoever starts a task meanwhile believes it. */
@@ -826,8 +873,7 @@ static inline __attribute__((always_inline)) void seat_call_by(io_t *io, const i
     int32_t sleeps = 1;
     /* First of all the one where a thread without tasks puts what it starts: that one goes on with all of it, any other takes a single one. */
     seat *v = atomic_load(&io->nfresh) ? atomic_load(&io->hired[0]) : NULL;
-    if (!v || !atomic_load(&v->nfresh) || atomic_load(&v->idle) != 1)
-      for (v = io->seats; v && (atomic_load(&v->idle) != 1 || !seat_sees(v));) v = v->next;
+    if (!v || !atomic_load(&v->nfresh) || atomic_load(&v->idle) != 1) v = seat_asleep(io);
     again = 0;
     if (!v) {
       if (atomic_load(&io->nfresh) || woken_lies(io)) seat_hire_by(io, &again, watch);
@@ -931,7 +977,10 @@ static int32_t fresh_add(seat *v, fiber *f, int waits) {
   v->fresh_last = f;
   if (f->of->in->root != v) atomic_fetch_add(&f->of->in->root->away, 1);
   int32_t n = atomic_fetch_add(&v->nfresh, 1) + 1;
-  if (own) atomic_fetch_add_explicit(&v->moves, 1, memory_order_relaxed);
+  if (own) {
+    atomic_fetch_add_explicit(&v->moves, 1, memory_order_relaxed);
+    v->on->starts++;
+  }
   atomic_fetch_add(&io->nfresh, 1); /* then look who sleeps; they do it the other way round */
   pthread_mutex_unlock(&v->mu);
   if (waits) return 0;
@@ -950,8 +999,9 @@ void pion_aio_test_get_on(int32_t yes);
 void pion_aio_test_get_on(int32_t yes) { atomic_store(&g_get_on, yes); }
 #endif
 /* The one with the least to do, where that makes a difference: not for the only one here beside whoever started it, who may
- * well wait for it. */
+ * well wait for it. Of those that have as little it is the one that was called for it, since that one comes in any case. */
 static seat *seat_for(seat *v, const fiber *f) {
+  if (f->sent) return v; /* or it might never begin */
 #ifdef PION_AIO_TESTING
   if (atomic_load(&g_get_on) == 1) return v;
 #endif
@@ -963,7 +1013,7 @@ static seat *seat_for(seat *v, const fiber *f) {
   for (int32_t i = -1; i < n; i++) {
     seat *x = i < 0 ? f->of->in->root : atomic_load(&io->hired[i]);
     int32_t busy = x == v ? least : atomic_load_explicit(&x->on->busy, memory_order_relaxed);
-    if (busy < least) { least = busy; best = x; }
+    if (busy < least || (busy == least && best != v && atomic_load_explicit(&x->idle, memory_order_relaxed) == 2)) { least = busy; best = x; }
   }
   if (least > 0 && n < atomic_load(&io->cores) - 1) {
     HANDS(io, 1); /* who was refused meanwhile relies on this thread */
@@ -1002,16 +1052,72 @@ static AWAY sched *checked_off(sched *s, fiber *me) {
 #endif
   return s;
 }
+/* `to` is about to get one of those that lie here, and to tell it takes some us. Where thousands lay at one seat its thread did
+ * nothing but that, for one after the other, and whoever it had told was through before its turn came again. So as many more go
+ * along as are the part of one thread. It has the least to do, and from here on they count as what it has to do (`busy`), or it
+ * would be given the next ones as well. They lie at its seat until their turn comes there, and whoever has nothing to do still gets
+ * at them. Not to a guest: it may not run each of them. */
+static void fresh_share(seat *v, seat *to) {
+  if (!to->hired || !are_many(v->io)) return;
+  int32_t n = atomic_load_explicit(&v->nfresh, memory_order_relaxed) / threads_of(v->io), k = 0, away = 0;
+  if (n > SHARE) n = SHARE;
+  if (!n) return;
+  lock_soon(&v->mu);
+  fiber *first = v->fresh, *last = NULL;
+  for (fiber *f = first; f && k < n && !f->sent; f = f->next, k++) {
+    seat *root = f->of->in->root;
+    if (root == v) away++;
+    else if (root == to) atomic_fetch_sub(&to->away, 1);
+    f->sent = 1;
+    atomic_store(&f->on, to->on); /* not only when it begins there: a cancel from this thread would take it for one of its own, see `fiber_tell` */
+    last = f;
+  }
+  if (k) {
+    v->fresh = last->next;
+    last->next = NULL;
+    if (away) atomic_fetch_add(&v->away, away);
+  }
+  pthread_mutex_unlock(&v->mu);
+  if (!k) return;
+  atomic_fetch_add_explicit(&to->on->busy, k, memory_order_relaxed);
+  lock_soon(&to->mu);
+  if (to->fresh) to->fresh_last->next = first;
+  else to->fresh = first;
+  to->fresh_last = last;
+  atomic_fetch_add(&to->nfresh, k);
+  pthread_mutex_unlock(&to->mu);
+  atomic_fetch_sub(&v->nfresh, k); /* only now: whoever looks for one finds them at one of the two seats */
+  atomic_fetch_add_explicit(&v->moves, k, memory_order_relaxed);
+#ifdef PION_AIO_TESTING
+  atomic_fetch_add(&g_given, k);
+  for (int32_t most = atomic_load(&g_share); k > most && !atomic_compare_exchange_weak(&g_share, &most, k);) {}
+#endif
+}
 /* Of the tasks that lie here, the next one: 1, it can go on; 0, there is none for this thread. One that has hardly anything else to
  * do, as where `io.all` waits for its tasks, leaves the next ones to whoever comes for them. With more to do than that it takes
- * them along, one with each switch: what it left there would lie for long, and each that another thread takes costs a wake. */
+ * them along, one with each switch: what it left there would lie for long, and each that another thread takes costs a wake.
+ *
+ * But like that whoever can go on again stands behind hundreds of new ones, and each of these needs a stack of its own for as
+ * long as it waits. So where tasks wait at most a third of those that can go on here are new ones, and one that waits for a stack
+ * counts as such a one. A half would be no bound: as many begin then as are over. It goes by one with each switch all the same
+ *
+ * - where few have not begun in the whole Io (`are_many`), or turns take long (`long_ones`): the last one of 100 that compute for 0.1 ms with a lock had that after
+ *   0.28 s and not 0.21, to save a few stacks;
+ * - where all that lie here would not have begun after half a `ROUND`;
+ * - while tasks that run here start others: these would start ever more than begin, and now each new one makes their own turns
+ *   fewer;
+ * - where tasks are over without waiting (`brief`): these have the same stack, one after the other, and each one that was left
+ *   there cost a wake, so a server got 4% fewer answers. */
 static int fresh_begin(sched *s) {
   for (seat *v = s->seats; v; v = v->beside)
-    while (atomic_load_explicit(&v->nfresh, memory_order_relaxed)) {
+    for (int64_t lie; (lie = atomic_load_explicit(&v->nfresh, memory_order_relaxed));) {
       if (s->nnew && s->nready <= 2 && LASTS(v->io) >= BRIEF && others_up(v)) break;
+      if (3 * s->nnew > can_go(s) && 3 * lie <= s->old_first && !atomic_load_explicit(&v->io->brief, memory_order_relaxed)) break;
       fiber *f = fresh_take(v, v);
       if (!f) break;
-      const seat *to = seat_for(v, f);
+      if (f->sent && v->took_at) v->took_at = -1;
+      seat *to = seat_for(v, f);
+      if (to != v) fresh_share(v, to);
       seat_give(to, f);
       if (to == v) {
         f->brought = 1;
@@ -1020,6 +1126,7 @@ static int fresh_begin(sched *s) {
       }
 #ifdef PION_AIO_TESTING
       atomic_fetch_add(&g_given, 1);
+      atomic_fetch_add(&g_gives, 1);
 #endif
     }
   return 0;
@@ -1043,11 +1150,13 @@ int64_t pion_aio_test_seat_looks(void) { return atomic_load(&g_seat_looks); }
 /* What this thread took from another one is over, or waits. A quarter of the mean is what this one took: so it tells soon when
  * others are started than before, but one that is over at once among long ones changes little. The first of each thread would:
  * with an empty task it takes 20 us, where the third takes 1. And one that lasted for long, or lost its processor, would hide
- * the next thirty small ones: beyond `LASTS_MOST` it makes no difference by how much. */
+ * the next thirty small ones: beyond `LASTS_MOST` it makes no difference by how much. Whoever was sent more meanwhile is through
+ * with all of these only now, which tells nothing about one: ten that are over at once would pass for one that lasts. */
 static void took_over(seat *w) {
-  int64_t took = now_ns() - w->took_at, lasts = atomic_load_explicit(&w->io->lasts, memory_order_relaxed);
-  if (took > 2 * LASTS_MOST) took = 2 * LASTS_MOST;
+  int64_t from = w->took_at, took = now_ns() - from, lasts = atomic_load_explicit(&w->io->lasts, memory_order_relaxed);
   w->took_at = 0;
+  if (from < 0) return;
+  if (took > 2 * LASTS_MOST) took = 2 * LASTS_MOST;
   if (w->ntook < COLD) w->ntook++;
   else atomic_store_explicit(&w->io->lasts, lasts ? lasts + (took - lasts) / 4 : took, memory_order_relaxed);
 }
@@ -1254,9 +1363,14 @@ int64_t pion_aio_test_lingered(void), pion_aio_test_bets(void);
 int64_t pion_aio_test_lingered(void) { return atomic_load(&g_lingered); }
 int64_t pion_aio_test_bets(void) { return atomic_load(&g_bets); }
 #endif
-/* Who took a task that did not last long, or was called and came too late, stays awake for as long as it takes to be put to sleep
- * and called again. Either something lies there still (1), which its thread is likely to come to. Or that is a bet that the next
- * ones are started soon (2), as they are by one that does nothing else: lost, it lets pass twice as many times before the next. */
+/* Who took a task that did not last long, or was called for one and came too late, stays awake for as long as it takes to be put to
+ * sleep and called again. Either something lies there still (1), which its thread is likely to come to. Or that is a bet that the next
+ * ones are started soon (2), as they are by one that does nothing else: lost, it lets pass twice as many times before the next.
+ *
+ * Who is called for a task that others woke makes no such bet. How long new ones last may be from long ago then, and where tasks only
+ * send each other something none are started any more. But such a bet is hardly ever lost, since soon the next one is woken, which that
+ * thread took from the one where it would have gone on: with one sender and 1000 receivers all took 15% longer, for good, in each
+ * fourth run, whenever their first turns had taken 5 to 20 us. */
 static int bets(seat *v) {
   if (v->pass) { v->pass--; return 0; }
 #ifdef PION_AIO_TESTING
@@ -1438,6 +1552,29 @@ int32_t pion_aio_test_here(int32_t what) {
     mu_unlock(&io->lock);
     return n;
   }
+}
+/* What is still counted for the tasks of this Io: at the threads it hired, as tasks they have, and for those that wait for some elsewhere. With no task left, 0. */
+int32_t pion_aio_test_still_counted(void);
+int32_t pion_aio_test_still_counted(void) {
+  CALL(WAITS);
+  io_t *io = t_sched->seats->io;
+  int32_t n = 0;
+  mu_lock(&io->lock);
+  for (const seat *v = io->seats; v; v = v->next) n += (v->hired ? abs(atomic_load(&v->on->busy)) : 0) + abs(atomic_load(&v->away)) + abs(atomic_load(&v->nfresh));
+  mu_unlock(&io->lock);
+  return n;
+}
+/* How often this thread got on with what lies at its seat: for each that it started, began or gave to another one. */
+int32_t pion_aio_test_moves(void);
+int32_t pion_aio_test_moves(void) {
+  CALL(NO_WAIT);
+  return (int32_t)atomic_load(&t_sched->seats->moves);
+}
+/* So many lie at this thread's seat and have not begun. */
+int32_t pion_aio_test_lie(void);
+int32_t pion_aio_test_lie(void) {
+  CALL(NO_WAIT);
+  return atomic_load(&t_sched->seats->nfresh);
 }
 /* Whether it was `stall_watch` that hired this thread. */
 int32_t pion_aio_test_by_watch(void);

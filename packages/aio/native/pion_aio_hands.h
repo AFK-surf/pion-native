@@ -49,7 +49,8 @@ static int helm_takes(const sched *whose, int64_t call, int needs_ring);
 static _Atomic int64_t g_hands_ns = HANDS_REST;
 static _Atomic int32_t g_hands_made;
 #define HANDS_NS() atomic_load(&g_hands_ns)
-/* How many rest, and how many there ever were. `ms`: from now on they rest that long, below 0 as they do. */
+/* How many rest, and how many there ever were. `ms`: from now on they rest that long, below 0 as they do. With 0 none does, not even until it has
+ * looked at the clock: else that one is called where the system is to be asked for one. */
 int32_t pion_aio_test_hands(int32_t ms, int32_t *made);
 int32_t pion_aio_test_hands(int32_t ms, int32_t *made) {
   atomic_store(&g_hands_ns, ms < 0 ? HANDS_REST : (int64_t)ms * 1000000);
@@ -133,7 +134,7 @@ static void *hand_main(void *v) {
       t_aside = NULL;
     }
     mu_lock(&g_hands_mu);
-    int stays = !vain && g_hands_ios > 0 && g_hands_rest < HANDS_KEPT;
+    int stays = !vain && g_hands_ios > 0 && g_hands_rest < HANDS_KEPT && HANDS_NS() > 0;
     h->a = NULL;
     if (stays) { /* before the task goes on: whatever shuts the Io down after that finds it here */
       h->before = NULL;

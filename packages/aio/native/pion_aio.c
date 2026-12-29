@@ -678,7 +678,8 @@ static _Thread_local group *t_holds; /* of a task's thread: the group that waits
  * 33: a thread has waited in the middle of a release, and is inside again; 34: a call of one that is bound has looked at the clock as it came in, and now asks
  * whether the others are to go; 35: one that goes on has just given the others away; 36: a file is about to be opened, by whoever does it for a task if that is
  * not done at once; 37: a task has let go of its closure, and nobody has heard of it yet; 38: a file is about to be closed, 39: and before that, once it is
- * settled that another thread does it for a task. What others do right then is what the tests are after. */
+ * settled that another thread does it for a task; 40: a thread is about to open a group of an `Io` that may be over by now. What others do right then is what
+ * the tests are after. */
 static void (*_Atomic g_gap)(int32_t);
 void pion_aio_test_gap(void (*f)(int32_t));
 void pion_aio_test_gap(void (*f)(int32_t)) { atomic_store(&g_gap, f); }
@@ -3818,6 +3819,7 @@ int32_t pion_aio_group_enter(int64_t h) {
   g->owner = task_in(h);
   g->below = t_group;
   t_group = g;
+  gap(40);
   mu_lock(&io->lock);
   g->next = io->groups;
   if (g->next) g->next->prev = g;

@@ -11528,13 +11528,14 @@ static void avi_jumps(const char *path) {
     CHECK(unlink(path) == 0);
 }
 
-static int avi_sound_at(int64_t r, int64_t at_us, int16_t *pcm) {
+// What the sound of stream `track` has at `at_us`, in a piece that lasts from there on or began before.
+static int avi_track_at(int64_t r, int track, int64_t at_us, int16_t *pcm) {
     for (;;) {
         uint8_t *out = NULL;
         int64_t info[16];
         int64_t n = pion_ffmpeg_reader_next(r, &out, info);
         CHECK(n > 0);
-        if (info[0] == PION_FFMPEG_KIND_AUDIO && info[1] + info[2] > at_us) {
+        if (info[0] == PION_FFMPEG_KIND_AUDIO && info[8] == track && info[1] + info[2] > at_us) {
             CHECK(info[1] <= at_us);
             CHECK(n <= 1536 * 2 * (int)sizeof(*pcm));
             memcpy(pcm, out, (size_t)n);
@@ -11544,6 +11545,8 @@ static int avi_sound_at(int64_t r, int64_t at_us, int16_t *pcm) {
         pion_ffmpeg_free(out);
     }
 }
+
+static int avi_sound_at(int64_t r, int64_t at_us, int16_t *pcm) { return avi_track_at(r, 1, at_us, pcm); }
 
 // At 80 ms the nearest AAC packet starts later. The 1.12 s key lands
 // halfway between two packets. Both need the preceding packet too.
@@ -11588,8 +11591,7 @@ static void avi_late(const char *path, const char *names, int64_t len, int late)
         CHECK(late == 0); // the track of the pictures is the first one
     }
     AV_WL32(p + (late > 0 ? 28 : 4), late); // when the track starts, or the flags of the picture
-    FILE *f = fopen(path, "wb");
-    CHECK(f != NULL && fwrite(film, 1, (size_t)size, f) == (size_t)size && fclose(f) == 0);
+    rewrite(path, film, (size_t)size);
     free(film);
 
     int64_t alone = reader(path, 1, 0), r = reader(path, 1, 1), straight = reader(path, 1, 1);
@@ -11632,6 +11634,63 @@ static void avi_late(const char *path, const char *names, int64_t len, int late)
     }
     EQ(pion_ffmpeg_reader_close(alone), 0);
     EQ(pion_ffmpeg_reader_close(straight), 0);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    CHECK(unlink(path) == 0);
+}
+
+// Two sounds beside the pictures, each track beginning at a time of its own (`late`, in its ticks). Where the other sound has not
+// begun yet, looking for that must not cost the first one what it needs before the cut.
+static void avi_two(const char *path, const char *names, int64_t len, const int *late) {
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + 2 * PION_FFMPEG_ACFG_CELLS] = {
+        1, W, H, FPS, 1, 4000000, 1, 0, 0, 2, [PION_FFMPEG_WCFG_CELLS] = RATE, 2, 0, 0, 0, RATE, 2, 0, 0, 0};
+    int64_t both[PION_FFMPEG_RCFG_CELLS + 2] = {1, 1, 0, 0, 0, 0, 1, 0, 2, [PION_FFMPEG_RCFG_CELLS] = 1, 2};
+    static uint8_t rgba[W * H * 4];
+    static int16_t pcm[PER * 2], want[PER * 2], got[PER * 2];
+    int64_t w = writer(path, names, len, cfg), size = 0, info[16];
+    CHECK(w > 0);
+    for (int i = 0; i < FRAMES; i++) {
+        paint(rgba, i);
+        EQ(pion_ffmpeg_writer_video(w, rgba, sizeof(rgba), -1), 1);
+        for (int t = 0; t < 2; t++) {
+            sound(pcm, i * PER + t * 5000, PER);
+            EQ(pion_ffmpeg_writer_audio(w, t, (uint8_t *)pcm, sizeof(pcm)), 0);
+        }
+    }
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    uint8_t *film = slurp(path, &size), *p = film;
+    for (int t = 0; t < 3; t++, p += 48) {
+        for (; memcmp(p, "strh", 4) != 0; p++) {
+        }
+        AV_WL32(p + 36, late[t]);
+    }
+    rewrite(path, film, (size_t)size);
+    free(film);
+
+    int64_t r = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), both);
+    CHECK(r > 0);
+    for (int t = 0; t < 2; t++) {
+        int64_t alone[PION_FFMPEG_RCFG_CELLS + 1] = {0, 1, 0, 0, 0, 0, 1, 0, 1, [PION_FFMPEG_RCFG_CELLS] = t + 1};
+        int64_t straight = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), alone);
+        uint8_t *out = NULL;
+        CHECK(straight > 0 && pion_ffmpeg_reader_next(straight, &out, info) > 0);
+        pion_ffmpeg_free(out);
+        int64_t cut = 40000;
+        for (; cut < info[1] + info[2]; cut += 40000) { // the piece that came is gone
+        }
+        for (; cut < 1700000; cut += 40000) {
+            int n = avi_track_at(straight, t + 1, cut, want), error = 0;
+            EQ(pion_ffmpeg_reader_seek(r, 1700000), 0);
+            avi_track_at(r, t + 1, 1700000, got);
+            EQ(pion_ffmpeg_reader_seek(r, cut), 0);
+            EQ(avi_track_at(r, t + 1, cut, got), n);
+            for (int i = 0; i < n; i++) {
+                error += abs(got[i] - want[i]);
+            }
+            CHECK(error < n * 10);
+        }
+        EQ(pion_ffmpeg_reader_close(straight), 0);
+    }
     EQ(pion_ffmpeg_reader_close(r), 0);
     CHECK(unlink(path) == 0);
 }
@@ -11683,6 +11742,13 @@ static void test_avi_jumps(void) {
         if (pion_ffmpeg_has_codec("libmp3lame", 10, 1)) {
             avi_late(at(path, "late.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0libmp3lame\0b=32000"), late);
         }
+    }
+
+    // The second sound begins 1.5 s later; then all begin late, the second one, whose index counts bytes, before the others.
+    avi_two(at(path, "two.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0" AAC "\naac_pns=0\0pcm_s16le\0"), (int[]){0, 0, 72000});
+    avi_two(at(path, "two.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0" AAC "\naac_pns=0\0pcm_s16le\0"), (int[]){10, 14, 4800});
+    if (pion_ffmpeg_has_codec("libmp3lame", 10, 1)) {
+        avi_two(at(path, "two.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0libmp3lame\0b=32000\0pcm_s16le\0"), (int[]){0, 0, 72000});
     }
 
     // The sound begins before a keyframe, the pictures do not: none of the group before it is decoded.

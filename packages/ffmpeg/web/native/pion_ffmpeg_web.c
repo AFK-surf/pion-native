@@ -5275,6 +5275,17 @@ static int64_t file_reaches(job_t *j, const AVStream *video, int64_t until_us) {
     return us < until_us ? FFMAX(us, j->file_end_us) : us;
 }
 
+// Whether pictures are missing at the end of a copy that goes on until `until_us`, or until the pictures end, once the file was read as far as it goes.
+static int lacks_pictures(job_t *j, int64_t until_us) {
+    AVStream *in = j->r->fmt->streams[j->video_index];
+    int64_t length_us = in->duration > 0 ? near_us(in->duration, in->time_base) : FFMAX(j->r->fmt->duration, 0); // AV_NOPTS_VALUE is below 0
+    if (in->duration > 0 && is_container(j->r, "mov")) { // where that counts from the end of the gap in front
+        length_us = clamp_us(length_us + FFMAX(rel_us(j->r, in, ((const MOVStreamContext *)in->priv_data)->empty_start), 0));
+    }
+    int64_t due_us = (length_us > 0 ? FFMIN(until_us, length_us) : until_us) - 120000;
+    return due_us > 0 && file_reaches(j, in, due_us) < due_us;
+}
+
 static int check_copy_window_count(job_t *j) {
     copied_t *c = &j->copy;
     if ((c->smart_video && !c->video_has_copy) || c->run_has_hidden || j->video_index < 0 ||
@@ -5282,24 +5293,8 @@ static int check_copy_window_count(job_t *j) {
         return 0;
     }
     AVStream *in = j->r->fmt->streams[j->video_index];
-    if (c->smart_video && c->video_has_copy) {
-        int64_t expected_end = c->copy_end_us;
-        int64_t fmt_dur_us = (j->r->fmt->duration > 0 && j->r->fmt->duration != AV_NOPTS_VALUE) ? j->r->fmt->duration : 0;
-        int has_v_dur = in->duration > 0 && in->duration != AV_NOPTS_VALUE;
-        int64_t v_dur_us = has_v_dur ? near_us(in->duration, in->time_base) : fmt_dur_us;
-        if (v_dur_us > 0 && expected_end > v_dur_us) {
-            expected_end = v_dur_us;
-        }
-        int64_t frame_us = c->rate.num > 0 && c->rate.den > 0 ? av_rescale_q(1, (AVRational){c->rate.den, c->rate.num}, US) : 0;
-        int64_t margin = frame_us > 0 ? frame_us * 2 : 120000;
-        if (margin < 120000) {
-            margin = 120000;
-        }
-        int64_t reached_us = c->run_end_seen_us != AV_NOPTS_VALUE ? c->run_end_seen_us : file_reaches(j, in, expected_end - margin);
-        if ((c->passed && c->run_end_seen_us == AV_NOPTS_VALUE) ||
-            (expected_end > margin && reached_us < expected_end - margin)) {
-            return PION_FFMPEG_E_FRAME_COUNT;
-        }
+    if (c->smart_video && c->run_end_seen_us == AV_NOPTS_VALUE && (c->passed || lacks_pictures(j, c->copy_end_us))) {
+        return PION_FFMPEG_E_FRAME_COUNT;
     }
     int n_idx = avformat_index_get_entries_count(in);
     if (n_idx <= 0 || in->nb_frames <= 0 || n_idx != in->nb_frames) {
@@ -7339,18 +7334,8 @@ static int end_copy(job_t *j) {
     if ((!c->smart_video || c->video_has_copy) && (c->find_last || !c->started)) {
         return PION_FFMPEG_E_NO_TIMES;
     }
-    if ((!c->smart_video || c->video_has_copy) && !c->passed && j->video_index >= 0) {
-        const AVStream *in = j->r->fmt->streams[j->video_index];
-        int64_t expected_end = c->smart_video ? c->copy_end_us : c->run_end_us;
-        int64_t fmt_dur_us = (j->r->fmt->duration > 0 && j->r->fmt->duration != AV_NOPTS_VALUE) ? j->r->fmt->duration : 0;
-        int has_v_dur = in->duration > 0 && in->duration != AV_NOPTS_VALUE;
-        int64_t v_dur_us = has_v_dur ? near_us(in->duration, in->time_base) : fmt_dur_us;
-        if (v_dur_us > 0 && expected_end > v_dur_us) {
-            expected_end = v_dur_us;
-        }
-        if (expected_end > 120000 && file_reaches(j, in, expected_end - 120000) < expected_end - 120000) {
-            return AVERROR_INVALIDDATA; // truncated input ended before the requested cut end
-        }
+    if ((!c->smart_video || c->video_has_copy) && !c->passed && j->video_index >= 0 && lacks_pictures(j, c->smart_video ? c->copy_end_us : c->run_end_us)) {
+        return AVERROR_INVALIDDATA; // truncated input ended before the requested cut end
     }
     int rc = put_undated_copies(j, AV_NOPTS_VALUE);
     if (rc >= 0 && (c->n_undated != 0 || c->run_copied_written != c->run_copied_seen)) {
@@ -11654,6 +11639,9 @@ static int64_t missing_from(const reader_t *r, AVStream *st, int64_t *hidden) {
 // several encoders, joined as they are, have a sample description each.
 static int is_described_once(const reader_t *r, const AVStream *st) {
     const MOVStreamContext *sc = is_container(r, "mov") ? st->priv_data : NULL;
+    if (sc != NULL && sc->stsd_count > 1 && (sc->extradata == NULL || sc->extradata_size == NULL)) {
+        return 0; // nothing tells
+    }
     for (int i = 1; sc != NULL && i < sc->stsd_count; i++) {
         const int n = sc->extradata_size[0];
         if (sc->extradata_size[i] != n || (n > 0 && memcmp(sc->extradata[i], sc->extradata[0], (size_t)n) != 0)) {

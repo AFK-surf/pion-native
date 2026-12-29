@@ -570,6 +570,9 @@ SCALE_GIVE(16, 0, -0x40000000)
 #define SCALE_B (SCALE_G * INPUT_LUT_SIZE)
 #define SCALE_REST (16 - INPUT_LUT_BITS) // bits of a part that say where it lies between two entries
 
+// `scale_colour` takes eight bytes at each corner, and an entry has six. So behind the last one two more have to be there.
+_Static_assert(offsetof(SwsLut3D, input) + sizeof(((SwsLut3D *)0)->input) + 8 - sizeof(v3u16_t) <= sizeof(SwsLut3D), "a colour is read behind the tables");
+
 static av_always_inline v128_t scale_colour(const uint8_t *before, const uint8_t *first, const uint8_t *second, v128_t by, v128_t by_more) {
     const v128_t less = wasm_i16x8_const_splat(-32768); // SIMD multiplies signed numbers only
     const v128_t a = wasm_i16x8_shuffle(wasm_v128_load64_zero(before), wasm_v128_load64_zero(first), 0, 8, 1, 9, 2, 10, 3, 11);

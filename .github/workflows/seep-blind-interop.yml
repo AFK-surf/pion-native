@@ -30,7 +30,7 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
-  PION_REV: 78d20c1e8038e81d03a077085900b20fb3ece582
+  PION_REV: 3fc5ed4cd8647598562377ac2b9578e145ca8654
 
 jobs:
   main-reuse:
@@ -89,7 +89,7 @@ jobs:
           mode: fetch
           pion-rev: ${{ env.PION_REV }}
           self-test: version
-          toolchain-sha256: 793df92c11d90f5c15977c4412f1da63fd4339f8d2f05275769e5a80a410fb14
+          toolchain-sha256: 3c70f99d3fa4a9cbd2ef060a107dd43441d52330852dee4b469c566b49f895ec
 
       - name: Install pinned storage servers
         run: |

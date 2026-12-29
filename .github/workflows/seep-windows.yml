@@ -42,7 +42,7 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
-  PION_REV: 78d20c1e8038e81d03a077085900b20fb3ece582
+  PION_REV: 3fc5ed4cd8647598562377ac2b9578e145ca8654
 
 jobs:
   windows:
@@ -67,7 +67,7 @@ jobs:
           mode: fetch
           pion-rev: ${{ env.PION_REV }}
           self-test: version
-          toolchain-sha256: 7861ab01e3cec66fcbc549ac7f37a758afc9829db750dca3e08bf171f4964213
+          toolchain-sha256: 7f93ca6e40ea645c3d31fa8eab8e58c9872459f5b4b2d2e52496d4270015e43d
 
       - name: Add MinGW to PATH
         env:

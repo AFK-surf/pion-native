@@ -59,8 +59,7 @@ OF_PION pion_pkg_test_fn_gets(fjob *j) {
   pion_aio_batch_close(b);
 }
 OF_PION pion_pkg_test_fn_gathers(fjob *j) {
-  fjob k = *j;
-  k.f = pion_pkg_test_fn_takes;
+  fjob k = {.f = pion_pkg_test_fn_takes, .io = j->io, .in = j->in}; /* not `*j`: whoever began that one may just write its `id` */
   IS(pion_aio_group_enter(j->io), 0);
   fgo(&k);
   pion_aio_group_exit();

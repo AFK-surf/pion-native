@@ -77,8 +77,9 @@ static int all_halt(void) { return 0; }
 #endif
 
 /* What a call that begins with `CALL` may do. BINDS: its task may have to stay at its thread from then on. TRIES: it may wait as well, but asks the
- * system first and mostly has not to. So one that is bound comes in with the others, and gives them away right before it waits (`waits_among`). */
-enum { NO_WAIT, BINDS, WAITS, TRIES };
+ * system first and mostly has not to. So one that is bound comes in with the others, and gives them away right before it waits (`waits_among`). The numbers
+ * count: `x ? WAITS : NO_WAIT` must be no branch (`NEW_BLOCK`). */
+enum { BINDS = -1, NO_WAIT, WAITS, TRIES };
 #ifdef HELD
 /* What a thread has of its own for that, whether it has tasks or not. */
 typedef struct helm {
@@ -361,7 +362,8 @@ static inline __attribute__((always_inline)) void goes_out_of(const char *away) 
 #if defined(__linux__) && defined(__x86_64__) && defined(__PIC__) && !defined(__PIE__) && !defined(__clang__) && __GNUC__ >= 16
 /* In a library (`-fPIC`) a call gives the address of a thread's data. Since 16 GCC makes one of all such calls in a function for x86-64, at the beginning of
  * the last block that every look lies behind. Where that is the block with `comes_in` it has asked before the task came to another thread. So a new block
- * begins behind that call, with a label to which nobody jumps. The `asm` there keeps it from being the head of a loop, which GCC would go in front of.
+ * begins behind that call, with a label to which nobody jumps. The `asm` there keeps it from being the head of a loop, which GCC would go in front of. A
+ * branch in front of `CALL` on what is asked again behind it would undo that: GCC then goes two ways with a `comes_in` each, and asks in front of both.
  * `pion_aio_moved.py` sees where it asks. */
 #define NEW_BLOCK() __extension__ ({ __label__ behind; __asm__ goto("" : : : : behind); behind: __asm__ volatile(""); })
 #else

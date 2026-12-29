@@ -2243,6 +2243,362 @@ int32_t pion_win_ops_ensure_managed_parent_dir(const uint8_t *path, int64_t path
                                 PION_WIN_OPS_POLICY_MANAGED_PARENT, out);
 }
 
+#if defined(_WIN32)
+// `GetFinalPathNameByHandleW(FILE_NAME_NORMALIZED | VOLUME_NAME_DOS)` grown until it fits, as
+// NUL-terminated UTF-16 (`\\?\X:\...`). Caller frees the result.
+static wchar_t *final_path_wide(HANDLE h, int32_t *status, int64_t *out) {
+    DWORD cap = MAX_PATH + 1;
+    for (int attempt = 0; attempt < 8; attempt++) {
+        wchar_t *buf = malloc((size_t)cap * sizeof(wchar_t));
+        if (buf == NULL) {
+            *status = PION_WIN_OPS_E_NOMEM;
+            return NULL;
+        }
+        DWORD n = GetFinalPathNameByHandleW(h, buf, cap, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        if (n == 0) {
+            DWORD err = GetLastError();
+            free(buf);
+            *status = os_fail(out, err, PION_WIN_OPS_STAGE_FINAL_PATH);
+            return NULL;
+        }
+        if (n < cap) {
+            buf[n] = 0;
+            return buf;
+        }
+        free(buf);
+        cap = n + 1;
+    }
+    *status = os_fail(out, ERROR_INSUFFICIENT_BUFFER, PION_WIN_OPS_STAGE_FINAL_PATH);
+    return NULL;
+}
+
+static int32_t grant_app_container_on_handle(HANDLE h, int is_dir, PSID sid_app, PSID sid_restricted, int64_t *out) {
+    PACL old_dacl = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    DWORD err = GetSecurityInfo(h, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &old_dacl, NULL, &sd);
+    if (err != ERROR_SUCCESS) {
+        return os_fail(out, err, PION_WIN_OPS_STAGE_SECURITY_INFO);
+    }
+    if (old_dacl == NULL) {
+        LocalFree(sd);
+        return unsafe(out, PION_WIN_OPS_ACL_NO_DACL, PION_WIN_OPS_STAGE_ACL);
+    }
+    EXPLICIT_ACCESS_W ea[2];
+    memset(ea, 0, sizeof ea);
+    DWORD access = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+    DWORD inherit = is_dir ? (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE) : NO_INHERITANCE;
+    ea[0].grfAccessPermissions = access;
+    ea[0].grfAccessMode = GRANT_ACCESS;
+    ea[0].grfInheritance = inherit;
+    ea[0].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    ea[0].Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+    ea[0].Trustee.ptstrName = (LPWSTR)sid_app;
+    ea[1] = ea[0];
+    ea[1].Trustee.ptstrName = (LPWSTR)sid_restricted;
+
+    PACL new_dacl = NULL;
+    err = SetEntriesInAclW(2, ea, old_dacl, &new_dacl);
+    if (err != ERROR_SUCCESS) {
+        LocalFree(sd);
+        return os_fail(out, err, PION_WIN_OPS_STAGE_SET_ENTRIES_IN_ACL);
+    }
+    // Pass only DACL_SECURITY_INFORMATION so existing DACL protection (e.g. SE_DACL_PROTECTED
+    // from ensure_admin_only_dir) is preserved without unprotecting the object.
+    err = SetSecurityInfo(h, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, new_dacl, NULL);
+    LocalFree(new_dacl);
+    LocalFree(sd);
+    if (err != ERROR_SUCCESS) {
+        return os_fail(out, err, PION_WIN_OPS_STAGE_SET_SECURITY_INFO);
+    }
+    return PION_WIN_OPS_OK;
+}
+
+typedef struct grant_item {
+    wchar_t *path;
+    int is_dir;
+} grant_item_t;
+
+static int32_t grant_verify_handle_path(HANDLE h, const wchar_t *expected_path, int64_t *out) {
+    int32_t st = PION_WIN_OPS_OK;
+    wchar_t *actual = final_path_wide(h, &st, out);
+    if (actual == NULL) {
+        return st;
+    }
+    int same = _wcsicmp(actual, expected_path) == 0;
+    free(actual);
+    if (!same) {
+        out[0] = PION_WIN_OPS_REPARSE_LINK;
+        return PION_WIN_OPS_E_REPARSE_POINT;
+    }
+    return PION_WIN_OPS_OK;
+}
+
+static int32_t grant_scan_handle(const wchar_t *wpath, const wchar_t *expected_final, int *out_is_dir,
+                                 wchar_t **out_final_path, int64_t *out) {
+    HANDLE h = CreateFileW(wpath, READ_CONTROL | FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return os_fail(out, GetLastError(), PION_WIN_OPS_STAGE_OPEN_PATH);
+    }
+    BY_HANDLE_FILE_INFORMATION info;
+    memset(&info, 0, sizeof info);
+    if (!GetFileInformationByHandle(h, &info)) {
+        DWORD err = GetLastError();
+        CloseHandle(h);
+        return os_fail(out, err, PION_WIN_OPS_STAGE_FILE_INFO);
+    }
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        CloseHandle(h);
+        out[0] = PION_WIN_OPS_REPARSE_LINK;
+        return PION_WIN_OPS_E_REPARSE_POINT;
+    }
+    int32_t st = PION_WIN_OPS_OK;
+    if (expected_final != NULL) {
+        st = grant_verify_handle_path(h, expected_final, out);
+        if (st != PION_WIN_OPS_OK) {
+            CloseHandle(h);
+            return st;
+        }
+    } else if (out_final_path != NULL) {
+        *out_final_path = final_path_wide(h, &st, out);
+        if (*out_final_path == NULL) {
+            CloseHandle(h);
+            return st;
+        }
+    }
+    PACL dacl = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    DWORD err = GetSecurityInfo(h, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &dacl, NULL, &sd);
+    CloseHandle(h);
+    if (err != ERROR_SUCCESS) {
+        if (out_final_path != NULL) {
+            free(*out_final_path);
+            *out_final_path = NULL;
+        }
+        return os_fail(out, err, PION_WIN_OPS_STAGE_SECURITY_INFO);
+    }
+    if (dacl == NULL) {
+        LocalFree(sd);
+        if (out_final_path != NULL) {
+            free(*out_final_path);
+            *out_final_path = NULL;
+        }
+        return unsafe(out, PION_WIN_OPS_ACL_NO_DACL, PION_WIN_OPS_STAGE_ACL);
+    }
+    LocalFree(sd);
+    if (out_is_dir != NULL) {
+        *out_is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    }
+    return PION_WIN_OPS_OK;
+}
+
+static int32_t grant_apply_item(const wchar_t *canonical_path, PSID sid_app, PSID sid_restricted, int64_t *out) {
+    HANDLE h = CreateFileW(canonical_path, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return os_fail(out, GetLastError(), PION_WIN_OPS_STAGE_OPEN_PATH);
+    }
+    BY_HANDLE_FILE_INFORMATION info;
+    memset(&info, 0, sizeof info);
+    if (!GetFileInformationByHandle(h, &info)) {
+        DWORD err = GetLastError();
+        CloseHandle(h);
+        return os_fail(out, err, PION_WIN_OPS_STAGE_FILE_INFO);
+    }
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        CloseHandle(h);
+        out[0] = PION_WIN_OPS_REPARSE_LINK;
+        return PION_WIN_OPS_E_REPARSE_POINT;
+    }
+    // Re-verify the handle's normalized final path matches the expected canonical path right before
+    // writing the DACL, closing any parent-directory junction swap TOCTOU window.
+    int32_t st = grant_verify_handle_path(h, canonical_path, out);
+    if (st == PION_WIN_OPS_OK) {
+        int is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        st = grant_app_container_on_handle(h, is_dir, sid_app, sid_restricted, out);
+    }
+    CloseHandle(h);
+    return st;
+}
+#endif // _WIN32
+
+int32_t pion_win_ops_grant_app_container_read_exec(const uint8_t *path, int64_t path_len, int64_t *out) {
+    clear_out(out);
+    int32_t kind = pion_win_ops_check_text(path, path_len, 1, PION_WIN_OPS_MAX_UTF16);
+    if (kind != 0) {
+        return refuse(out, PION_WIN_OPS_FIELD_PATH, kind);
+    }
+#if !defined(_WIN32)
+    return PION_WIN_OPS_E_UNSUPPORTED;
+#else
+    wchar_t *w = wide(path, path_len);
+    if (w == NULL) {
+        return PION_WIN_OPS_E_NOMEM;
+    }
+    PSID sid_app = NULL;
+    PSID sid_restricted = NULL;
+    grant_item_t *items = NULL;
+    size_t items_len = 0;
+    size_t items_cap = 0;
+    int32_t st = PION_WIN_OPS_OK;
+
+    if (!ConvertStringSidToSidW(L"S-1-15-2-1", &sid_app) ||
+        !ConvertStringSidToSidW(L"S-1-15-2-2", &sid_restricted)) {
+        st = os_fail(out, GetLastError(), PION_WIN_OPS_STAGE_SID);
+        goto done;
+    }
+
+    // Pass 1: read-only pre-scan of the entire tree. Rejects any reparse point (root or
+    // descendant), parent-directory junction redirection, or NULL DACL before writing any DACL.
+    int root_is_dir = 0;
+    wchar_t *root_final = NULL;
+    st = grant_scan_handle(w, NULL, &root_is_dir, &root_final, out);
+    if (st != PION_WIN_OPS_OK) {
+        free(root_final);
+        goto done;
+    }
+
+    items_cap = 64;
+    items = malloc(items_cap * sizeof(grant_item_t));
+    if (items == NULL) {
+        free(root_final);
+        st = PION_WIN_OPS_E_NOMEM;
+        goto done;
+    }
+    items[items_len].path = root_final;
+    items[items_len].is_dir = root_is_dir;
+    items_len++;
+
+    for (size_t idx = 0; idx < items_len; idx++) {
+        if (!items[idx].is_dir) {
+            continue;
+        }
+        const wchar_t *dir = items[idx].path;
+        size_t dir_len = wcslen(dir);
+        int need_sep = dir_len > 0 && dir[dir_len - 1] != L'\\';
+        if (dir_len > SIZE_MAX / sizeof(wchar_t) - 3) {
+            st = PION_WIN_OPS_E_NOMEM;
+            goto done;
+        }
+        wchar_t *pattern = malloc((dir_len + (size_t)need_sep + 2) * sizeof(wchar_t));
+        if (pattern == NULL) {
+            st = PION_WIN_OPS_E_NOMEM;
+            goto done;
+        }
+        memcpy(pattern, dir, dir_len * sizeof(wchar_t));
+        size_t p = dir_len;
+        if (need_sep) {
+            pattern[p++] = L'\\';
+        }
+        pattern[p++] = L'*';
+        pattern[p] = 0;
+
+        WIN32_FIND_DATAW fd;
+        HANDLE fh = FindFirstFileW(pattern, &fd);
+        free(pattern);
+        if (fh == INVALID_HANDLE_VALUE) {
+            DWORD err = GetLastError();
+            if (err == ERROR_FILE_NOT_FOUND) {
+                continue;
+            }
+            st = os_fail(out, err, PION_WIN_OPS_STAGE_FIND_FILE);
+            goto done;
+        }
+
+        for (;;) {
+            const wchar_t *name = fd.cFileName;
+            int is_dot = (name[0] == L'.' && name[1] == 0) ||
+                         (name[0] == L'.' && name[1] == L'.' && name[2] == 0);
+            if (!is_dot) {
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+                    out[0] = PION_WIN_OPS_REPARSE_LINK;
+                    st = PION_WIN_OPS_E_REPARSE_POINT;
+                    break;
+                }
+                size_t name_len = wcslen(name);
+                if (name_len > SIZE_MAX / sizeof(wchar_t) - dir_len - 2) {
+                    st = PION_WIN_OPS_E_NOMEM;
+                    break;
+                }
+                wchar_t *child = malloc((dir_len + (size_t)need_sep + name_len + 1) * sizeof(wchar_t));
+                if (child == NULL) {
+                    st = PION_WIN_OPS_E_NOMEM;
+                    break;
+                }
+                memcpy(child, dir, dir_len * sizeof(wchar_t));
+                size_t cp = dir_len;
+                if (need_sep) {
+                    child[cp++] = L'\\';
+                }
+                memcpy(child + cp, name, (name_len + 1) * sizeof(wchar_t));
+
+                int child_is_dir = 0;
+                st = grant_scan_handle(child, child, &child_is_dir, NULL, out);
+                if (st != PION_WIN_OPS_OK) {
+                    free(child);
+                    break;
+                }
+                if (items_len == items_cap) {
+                    if (items_cap > SIZE_MAX / (2 * sizeof(grant_item_t))) {
+                        free(child);
+                        st = PION_WIN_OPS_E_NOMEM;
+                        break;
+                    }
+                    size_t next_cap = items_cap * 2;
+                    grant_item_t *next = realloc(items, next_cap * sizeof(grant_item_t));
+                    if (next == NULL) {
+                        free(child);
+                        st = PION_WIN_OPS_E_NOMEM;
+                        break;
+                    }
+                    items = next;
+                    items_cap = next_cap;
+                }
+                items[items_len].path = child;
+                items[items_len].is_dir = child_is_dir;
+                items_len++;
+            }
+            if (!FindNextFileW(fh, &fd)) {
+                DWORD err = GetLastError();
+                if (err != ERROR_NO_MORE_FILES) {
+                    st = os_fail(out, err, PION_WIN_OPS_STAGE_FIND_FILE);
+                }
+                break;
+            }
+        }
+        FindClose(fh);
+        if (st != PION_WIN_OPS_OK) {
+            goto done;
+        }
+    }
+
+    // Pass 2: apply AppContainer RX grants to every validated item, re-verifying reparse status,
+    // normalized final path, and non-NULL DACL on each write handle before calling SetSecurityInfo.
+    for (size_t idx = 0; idx < items_len; idx++) {
+        st = grant_apply_item(items[idx].path, sid_app, sid_restricted, out);
+        if (st != PION_WIN_OPS_OK) {
+            goto done;
+        }
+    }
+
+done:
+    for (size_t i = 0; i < items_len; i++) {
+        free(items[i].path);
+    }
+    free(items);
+    if (sid_app != NULL) {
+        LocalFree(sid_app);
+    }
+    if (sid_restricted != NULL) {
+        LocalFree(sid_restricted);
+    }
+    free(w);
+    return st;
+#endif
+}
+
 // ---------------------------------------------------------------------------------------------
 // MoveFileExW
 // ---------------------------------------------------------------------------------------------

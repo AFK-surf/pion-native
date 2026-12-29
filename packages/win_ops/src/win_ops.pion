@@ -544,6 +544,14 @@ fn stage_name(stage : Int64) -> String {
     "service dispatcher startup"
   } else if stage == 46L {
     "service status reporting"
+  } else if stage == 47L {
+    "ConvertStringSidToSidW"
+  } else if stage == 48L {
+    "SetEntriesInAclW"
+  } else if stage == 49L {
+    "SetSecurityInfo"
+  } else if stage == 50L {
+    "FindFirstFileW / FindNextFileW"
   } else {
     "win_ops"
   }
@@ -1724,6 +1732,7 @@ pub fn system_directory() -> Result[String, WinOpsError] {
 
 // Windows service control and hosting (v0.4).
 extern "C" fn pion_win_ops_ensure_managed_parent_dir(path : Ptr, len : Int64, out : Ptr) -> Int
+extern "C" fn pion_win_ops_grant_app_container_read_exec(path : Ptr, len : Int64, out : Ptr) -> Int
 extern "C" fn pion_win_ops_service_install_or_update(
   name : Ptr, len : Int64, display : Ptr, display_len : Int64, description : Ptr, desc_len : Int64,
   bin : Ptr, bin_len : Int64, sddl : Ptr, sddl_len : Int64, demand : Int, out : Ptr,
@@ -1748,6 +1757,29 @@ pub let SERVICE_PAUSED : Int = 7
 pub fn ensure_managed_parent_dir(path : String) -> Result[Unit, WinOpsError] {
   let outs = outs2()
   let st = unsafe { pion_win_ops_ensure_managed_parent_dir(str_data_ptr(path), path.length().to_int64(), outs) }
+  let _ = path.length()
+  let (code, stage) = unsafe { take2(outs) }
+  unit_result(st, code, stage, path)
+}
+
+/// Grants `ALL APPLICATION PACKAGES` (`S-1-15-2-1`) and `ALL RESTRICTED APPLICATION PACKAGES`
+/// (`S-1-15-2-2`) read and execute (`FILE_GENERIC_READ | FILE_GENERIC_EXECUTE`, with
+/// `OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE` on directories) to `path` and, when `path` is a
+/// directory, recursively to every subdirectory and file below it using native `advapi32.dll`
+/// calls (`GetSecurityInfo` / `SetEntriesInAclW` / `SetSecurityInfo`, no `icacls.exe` subprocess).
+/// A read-only pre-scan validates the entire tree before writing any DACL; every entry is opened
+/// with `FILE_FLAG_OPEN_REPARSE_POINT` and verified via `GetFileInformationByHandle` and
+/// `GetFinalPathNameByHandleW` against its expected canonical path (both during pre-scan and right
+/// before `SetSecurityInfo`), so any symbolic link, junction, mount point or parent-directory
+/// redirection fails closed with `Err(ReparsePoint(..))` and any NULL DACL fails closed with
+/// `Err(UnsafeAcl(..))`. Existing ACEs for other principals (such as SYSTEM and Administrators)
+/// and DACL protection are preserved while merging `RX` grants for `S-1-15-2-1` / `S-1-15-2-2`,
+/// keeping the tree compatible with `verify_path_security(..., AdminAclPolicy::NonAdminReadExec)`.
+/// `Err(NotFound(path))` when `path` does not exist; off Windows `Err(Unsupported)` once `path`
+/// is valid.
+pub fn grant_app_container_read_exec(path : String) -> Result[Unit, WinOpsError] {
+  let outs = outs2()
+  let st = unsafe { pion_win_ops_grant_app_container_read_exec(str_data_ptr(path), path.length().to_int64(), outs) }
   let _ = path.length()
   let (code, stage) = unsafe { take2(outs) }
   unit_result(st, code, stage, path)

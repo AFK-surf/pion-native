@@ -342,6 +342,20 @@ and return `Unsupported` before any system call.
   SYSTEM and Administrators inherit full access, Authenticated Users can create children
   without delete rights, and CREATOR OWNER applies only to descendants. New and existing
   directories both undergo the single-handle `ManagedParent` check.
+- `grant_app_container_read_exec(path)` (after 0.4.1) grants `ALL APPLICATION PACKAGES`
+  (`S-1-15-2-1`) and `ALL RESTRICTED APPLICATION PACKAGES` (`S-1-15-2-2`)
+  `FILE_GENERIC_READ | FILE_GENERIC_EXECUTE` (with `OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE`
+  on directories) to `path` and, for directories, recursively to every subdirectory and file below
+  it via native `advapi32.dll` (`GetSecurityInfo` / `SetEntriesInAclW` / `SetSecurityInfo`, no
+  `icacls.exe` subprocess). A read-only pre-scan validates the whole tree before writing any DACL;
+  every object is opened with `FILE_FLAG_OPEN_REPARSE_POINT` and verified via
+  `GetFileInformationByHandle` and `GetFinalPathNameByHandleW` against its expected canonical path
+  (both during pre-scan and immediately before `SetSecurityInfo`), so any reparse point (root or
+  descendant) or parent-directory redirection fails closed with `ReparsePoint` without following or
+  modifying its target, and any NULL DACL fails closed with `UnsafeAcl`. Existing ACEs for other
+  principals (such as SYSTEM and Administrators) and DACL protection are preserved while merging
+  `RX` grants for `S-1-15-2-1` / `S-1-15-2-2`, keeping the result compatible with
+  `verify_path_security(..., NonAdminReadExec)`.
 
 ## Safety model
 
@@ -419,8 +433,13 @@ takes and releases its own named mutex and makes only harmless v0.3 reads: the r
 the system directory and a missing shortcut; `spawn_raw_cmdline` is only called with arguments
 it refuses before any OS call, never with a valid path a placed file could turn into a process,
 and `run_elevated_raw_with_options` likewise, never reaching a UAC prompt). `win_ops_test.pion` also packs
-shortcut records with the C bridge and decodes them in Pion. None of them verifies a real file,
-elevates, starts a process, writes a shortcut, opens a shell verb, shows a message box, takes a
-real mutex off Windows or touches the registry; the Windows branch is compiled and linked with
+shortcut records with the C bridge and decodes them in Pion. None of them verifies a real file, elevates, starts a process, writes a shortcut, opens a shell
+verb, shows a message box, takes a real mutex off Windows or touches the registry. On Windows CI
+(`scripts/ci-windows.sh`), the standalone `native/pion_win_ops_win_test.c` exercises
+`ensure_admin_only_dir`, `grant_app_container_read_exec`, and `verify_path_security` inside an
+isolated `%TEMP%` directory (cleaned up via `atexit`), covering nested directories/files,
+`S-1-15-2-1` / `S-1-15-2-2` `(OI)(CI)(RX)` DACL inspection, preserved SYSTEM/Administrators ACEs,
+idempotency, inheritance, missing paths, NULL DACL refusal, and root/nested symlink and NTFS
+junction rejection against unprotected targets. The Windows branch is compiled and linked with
 `x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -shared ... -lwintrust -lcrypt32 -lshell32 -ladvapi32 -lole32 -luser32 -Wl,--no-undefined`
 (and `native/pion_win_ops_test.c` with `-DPION_WIN_OPS_TESTING` into a test executable).

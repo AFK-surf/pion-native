@@ -7089,6 +7089,14 @@ static void test_edits(void) {
             }
             CHECK(n >= 10);
             EQ(pion_ffmpeg_reader_close(r), 0);
+            if (mode == 0 && k == 0) {
+                // Whole-file copy of a single-edit hidden-front MP4 into non-MP4 keeps the pre-0
+                // opening unhidden (`whole_start == 1`), while whole-file copy of a two-edit MP4
+                // with inter-edit hidden pictures is still refused (`COPY_EDITS`).
+                char whole_mkv[512];
+                EQ(copy(out, at(whole_mkv, "whole_single.mkv"), PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, &actual), 0);
+                unlink(whole_mkv);
+            }
             unlink(out);
         }
     }
@@ -7096,6 +7104,9 @@ static void test_edits(void) {
     EQ(copy(edits, at(out, "front_edit.mkv"), 0, 900000, &actual), 0);
     CHECK(actual < 0);
     unlink(out);
+    EQ(copy(edits, at(out, "whole_two.mkv"), PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, &actual),
+       PION_FFMPEG_E_COPY_EDITS);
+    CHECK(fopen(out, "rb") == NULL);
 
     // Two-edit MP4 with audio: 400 ms leading empty edit on video (sound alone), edit 1 [200..600 ms]
     // hiding its opening keyframe, edit 2 [700..1600 ms] starting mid-GOP behind keyframe 480 ms, and
@@ -7218,12 +7229,12 @@ static void test_edits(void) {
         }
         unlink(va);
 
-        // 4) Clean two-edit MP4 with audio (bf=0 directly in MP4, edit 1 runs [1440..2400 ms] to EOF
+        // 4) Clean two-edit MP4 with audio (bf=0 directly in MP4, edit 1 runs [960..1920 ms] to EOF
         // so mov_fix_index appends no trailing discarded keyframe and edit 2 starts cleanly on keyframe 0,
         // plus a >1 s backward audio edit jump at 800 ms): crosses cleanly (`read_again`).
         char v_nb[512];
         make_frames(at(v_nb, "both_nb.mp4"),
-                    NAMES("mp4\0\0mpeg4\0\0g=12\nbf=0\nqmax=4\nsc_threshold=1000000000\n\0mp2\0"), 3500000, 60);
+                    NAMES("mp4\0\0mpeg4\0\0g=12\nbf=0\nqmax=4\nsc_threshold=1000000000\n\0mp2\0"), 3500000, 48);
         dress(v_nb, at(va, "va_clean.mp4"), "mp4", 0, 1000000);
         unlink(v_nb);
         raw = slurp(va, &raw_len);
@@ -7242,11 +7253,11 @@ static void test_edits(void) {
         b1 = read_be32(elst1 + 24);
         b2 = read_be32(elst2 + 24);
         write_be32(elst2 + 8, 800 * ms / 1000);
-        write_be32(elst2 + 12, b2 + 1500 * ts2 / 1000);
+        write_be32(elst2 + 12, b2 + 1100 * ts2 / 1000);
         write_be32(elst2 + 20, 900 * ms / 1000);
-        write_be32(elst2 + 24, b2 + 100 * ts2 / 1000);
+        write_be32(elst2 + 24, b2 + 50 * ts2 / 1000);
         write_be32(elst1 + 8, 960 * ms / 1000);
-        write_be32(elst1 + 12, b1 + 1440 * ts1 / 1000);
+        write_be32(elst1 + 12, b1 + 960 * ts1 / 1000);
         write_be32(elst1 + 20, 960 * ms / 1000);
         write_be32(elst1 + 24, b1);
         fp = fopen(va, "wb");

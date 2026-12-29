@@ -449,6 +449,7 @@ change or go. What to know before you try it:
   `pion_scope_end`. [Another thread goes on with the other tasks](#a-task-that-keeps-its-thread) after some 40 ms. Up to 0.14.2 one of these went on at the same
   thread meanwhile, and could write over the object. It takes `pionc` 0.3.0 or later as well: with an older one that still happens to an object that goes in the
   middle of a task, though not to one that goes with its task. Such a function must not use this library (`io.…`), nor wait for what only a task of its own thread can do.
+  And let it wait for a `Channel` rather than ask again and again (`pion_chan_recv_timeout` with 0), or the other tasks may have to wait until it is through.
 - **Tasks inherit the caller's floating-point controls**, even when they change threads or use `io.blocking`. If C code
   changes rounding, FTZ/DAZ, exception masks or x87 precision, it must restore them before calling any function in this
   library (including `io.check()`), waiting or returning. Otherwise another task on the thread may use the changed settings

@@ -28,24 +28,8 @@ fn went(from : Int64, n : Int) -> Unit {
   expect(unsafe { foreign_things(1) } == 0L, "something else happened where one was about to go")
 }
 
-/// Whether the runtime tells that it is letting go of something. One before `pion_rc_in_drop` does not: then a task that is over is all that `aio`
-/// knows of, and nothing in the middle of one may wait like this.
-fn is_told() -> Bool {
-  let was = unsafe { foreign_things(2) }
-  let from = unsafe { foreign_things(0) }
-  one_goes()
-  went(from, 1)
-  unsafe { foreign_things(2) } > was
-}
-
-fn one_goes() -> Unit { is_thing(thing(64), 64) }
-
 /// Some go with their task, and some in the middle of it.
-fn things(io : aio::Io, w : World) -> Unit {
-  let amid = is_told()
-  if !amid {
-    io_println(w, "things: only those that go with their task, since this runtime does not tell of the others")
-  }
+fn things(io : aio::Io) -> Unit {
   let from = unsafe { foreign_things(0) }
   io.group(fn(g) {
     for i in 0..<20 {
@@ -57,13 +41,11 @@ fn things(io : aio::Io, w : World) -> Unit {
             let kept = []
             for k in 0..<5 {
               let nr = 1000 + 10 * i + k
-              let one = if amid { Some(thing(nr)) } else { None }
+              let one = thing(nr)
               must(io.sleep(1L), "sleep")
               let _ = count()
               kept.push(nr.to_string())
-              if one is Some(t) {
-                is_thing(t, nr)
-              }
+              is_thing(one, nr)
             }
             is_thing(last, 100 + i)
           },
@@ -72,16 +54,16 @@ fn things(io : aio::Io, w : World) -> Unit {
       )
     }
   })
-  went(from, if amid { 120 } else { 20 })
+  went(from, 120)
 }
 
 /// Each waits for what another task of its thread does, so that one has to go on elsewhere: as those of `held`, but in the middle of a release.
-fn held_things(io : aio::Io, g : Option[Scope], first : Int, n : Int, amid : Bool) -> Unit {
+fn held_things(io : aio::Io, g : Option[Scope], first : Int, n : Int) -> Unit {
   for i in first..<first + n {
     let last = thing(i)
     begin(io, g, fn() {
       must(io.sleep(1L), "sleep")
-      if amid && i % 2 == 0 {
+      if i % 2 == 0 {
         let one = thing(i)
         is_thing(one, i)
         must(io.sleep(1L), "sleep behind it")

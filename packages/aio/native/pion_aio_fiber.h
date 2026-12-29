@@ -2815,7 +2815,7 @@ static AWAY sched *fiber_over(fiber *me) {
   group *g = me->leaves;
   me->leaves = NULL;
   s->none.stack = me->stack;
-  s->cur = &s->none;
+  turn_remains(s);
   record_left(&record_of(me)->t, &s->tray); /* from here on `me` may be another's */
   task_gone(g); /* and the group be over, on another thread too */
   return s;

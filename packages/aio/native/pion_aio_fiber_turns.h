@@ -261,6 +261,14 @@ static void turn_ends(sched *s) {
   s->turn_at = s->switches + 1;
   s->turn_from = now;
 }
+/* The running task is over, but its turn is not: what its thread does until the next one goes on counts as well, and that is measured once the task is gone. So `none` keeps what `turn_ends` goes by. When it did not, each one that
+ * somebody had woken, that took long and ended counted as a turn of the line, and the next one went in front at once: where each of them called the next one nobody in line had a turn any more (`test_woken_ends`). */
+static inline __attribute__((always_inline)) void turn_remains(sched *s) {
+  const fiber *me = s->cur;
+  s->none.led = me->led;
+  s->none.is_long = me->is_long;
+  s->cur = &s->none;
+}
 static void turn_noted(sched *s) { /* when the one that begins now did */
   if (s->turn_at == s->switches + 1) return;
   s->turn_at = s->switches + 1;
@@ -866,6 +874,7 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
       p->is = NEXT(100) ? WAITS : GONE;
       s->cur = g;
       s->switches++;
+      const int32_t led_amid = g->led; /* with crews that changes once it wakes somebody */
       if (rest) { /* `turn_for`: the thread looks in the middle of this turn, too */
         turn_ends(s);
         t_clock += rest;
@@ -887,10 +896,11 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
           NOW_READY(t);
         }
       if (told > 0) { /* it stops: how long that took is known if the thread looked as it began */
+        if (p->is == GONE) turn_remains(s);
         turn_ends(s);
         for (int64_t part = took - rest, seen = began >= 0, more = 0;; part = rest, seen = more = 1) {
           if (!seen) debt = 0;
-          else if (p->slow = part >= TURN_MOST / 2 || (more && p->slow), !g->led) debt = debt > part ? debt - part : 0;
+          else if (p->slow = part >= TURN_MOST / 2 || (more && p->slow), !(more || !rest ? g->led : led_amid)) debt = debt > part ? debt - part : 0;
           else if (p->slow) debt += part;
           if (more || !rest) break;
         }

@@ -500,8 +500,12 @@ test_rest() {
   # Keep varying Map iteration order, but let a failed seep_fs_host simulation be run again.
   export PION_HASH_SEED="${PION_HASH_SEED:-${GITHUB_RUN_ID:-$(date +%s)}}"
   echo "PION_HASH_SEED=$PION_HASH_SEED"
+  # They wait for most of their time, and on macOS nothing else takes as long: so there are twice as many at once there as
+  # CI's Mac has cores.
+  workers=""
+  [ "$(uname -s)" = Linux ] || workers="--run-jobs 6"
   # shellcheck disable=SC2046,SC2086 # word-split package lists on purpose
-  no_failed "$PIONC" test --json $(flags --exclude $UDP_PKGS $LIB_PKGS) .
+  no_failed "$PIONC" test --json $workers $(flags --exclude $UDP_PKGS $LIB_PKGS) .
 }
 test_libs() {
   # shellcheck disable=SC2046,SC2086 # word-split package lists on purpose

@@ -451,7 +451,7 @@ pub let COPY_HIDE_LATER : Int = -10045
 pub let COPY_EDITS : Int = -10046
 ```
 
-An MP4/MOV edit list hides pictures inside the copied range (or steps backward across edits) in a way that cannot be preserved without re-encoding.
+An MP4/MOV edit list hides pictures inside the copied range (or steps backward across edits) in a way that cannot be preserved without re-encoding — including when `Transcoder` copies a hidden opening into a container other than MP4 or MOV. Reported from `step` / `run` when the copy reaches that place (which can be late in a long film); the unfinished file is removed.
 
 ### `JOIN_STREAM`, `JOIN_CODEC`, `JOIN_VIDEO`, `JOIN_COLOR`, `JOIN_ROTATION`, `JOIN_AUDIO`, `JOIN_HEADER`
 

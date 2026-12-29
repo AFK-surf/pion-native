@@ -807,20 +807,72 @@ test('decoderFor asks once how the browser hands out full range, and goes by it'
   }
 });
 
+/** What `push` tells FFmpeg of a picture that the browser gives in `format` and calls full range or not. */
+async function told(format, fullRange, stream) {
+  let said;
+  const job = { frame: () => [{ offset: 0, stride: 0 }], push: (...given) => { said = given; } };
+  await push({ heap: new Uint8Array(4) }, job, { format, visibleRect: { width: 1, height: 1 }, colorSpace: { matrix: 'bt709', fullRange }, copyTo: async () => {} }, 0, 40_000, { matrix: 1, ...stream });
+  return said;
+}
+
 test('of RGB from the browser FFmpeg is told whether it was squashed, whatever the browser calls it', async () => {
-  const told = async (format, fullRange, stream) => {
-    let said;
-    const job = { frame: () => [{ offset: 0, stride: 0 }], push: (...given) => { said = given; } };
-    await push({ heap: new Uint8Array(4) }, job, { format, visibleRect: { width: 1, height: 1 }, colorSpace: { matrix: 'bt709', fullRange }, copyTo: async () => {} }, 0, 40_000, { matrix: 1, ...stream });
-    return said;
-  };
   for (const fullRange of [true, false, null]) {
-    assert.deepEqual(await told('BGRX', fullRange, {}), [0, 40_000, 1, true, 2, 2]);
-    assert.deepEqual(await told('BGRX', fullRange, { isSquashed: true }), [0, 40_000, 1, false, 2, 2]);
+    assert.deepEqual(await told('BGRX', fullRange, {}), [0, 40_000, 1, true, 2, 2, false]);
+    assert.deepEqual(await told('BGRX', fullRange, { fullRange: true, isSquashed: true }), [0, 40_000, 1, false, 2, 2, false]);
     for (const isSquashed of [true, false]) assert.equal((await told('NV12', fullRange, { isSquashed }))[3], fullRange ?? false);
   }
   // Of a picture without a format the browser itself makes RGB.
   assert.equal((await told(null, false, { isSquashed: true }))[3], true);
+});
+
+test('of RGB from the browser FFmpeg is told whether it has too little blue, which is tried once and only for RGB of studio range', async (t) => {
+  // A decoder that makes `bytes` of the bluest blue, in `format`.
+  const decoderOf = (format, bytes, isStuck = false) => {
+    let asked = 0;
+    globalThis.VideoDecoder = class {
+      static async isConfigSupported() { return { supported: true }; }
+      constructor({ output }) { this.output = output; }
+      configure({ colorSpace }) { assert.equal(colorSpace.fullRange, false); }
+      decode() {
+        asked++;
+        if (isStuck) return;
+        const copyTo = async (to) => {
+          for (let i = 0; i < to.length; i++) to[i] = bytes[i % 4];
+          return [{ offset: 0, stride: 128 * 4 }];
+        };
+        this.output({ format, allocationSize: () => 128 * 64 * 4, copyTo, close() {} });
+      }
+      flush() { return isStuck ? new Promise(() => {}) : Promise.resolve(); }
+      close() {}
+    };
+    return () => asked;
+  };
+  const isShort = async (...given) => (await told(...given)).at(-1);
+  const savedChunk = globalThis.EncodedVideoChunk;
+  globalThis.EncodedVideoChunk = class {};
+  try {
+    for (const [format, bytes, short] of [
+      ['BGRX', [243, 0, 1, 255], true], ['RGBA', [1, 0, 243, 255], true], // Firefox
+      ['BGRX', [255, 0, 1, 255], false], ['RGBX', [243, 0, 1, 255], false], ['BGRX', [243, 30, 1, 255], false], ['I420', [32, 32, 32, 32], false],
+    ]) {
+      const asked = decoderOf(format, bytes);
+      for (const [given, stream] of [['NV12', {}], [null, {}], ['BGRX', { fullRange: true }], ['BGRX', { fullRange: true, isSquashed: true }]]) assert.equal(await isShort(given, false, stream), false);
+      assert.equal(asked(), 0);
+      for (const given of ['BGRX', 'BGRX', 'RGBA']) assert.equal(await isShort(given, false, {}), short, `${format} ${bytes}`);
+      assert.equal(asked(), 1);
+    }
+    // One that does not answer holds up the first picture alone.
+    const asked = decoderOf('BGRX', [243, 0, 1, 255], true);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const first = isShort('BGRX', false, {});
+    await new Promise(setImmediate);
+    t.mock.timers.tick(3000);
+    assert.deepEqual([await first, await isShort('BGRX', false, {}), asked()], [false, false, 1]);
+  } finally {
+    delete globalThis.VideoDecoder;
+    if (savedChunk === undefined) delete globalThis.EncodedVideoChunk;
+    else globalThis.EncodedVideoChunk = savedChunk;
+  }
 });
 
 test('the browser decodes a film where it can decode each of its ranges by itself, and all of it with one set of headers', async () => {

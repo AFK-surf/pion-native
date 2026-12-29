@@ -3811,7 +3811,7 @@ test('handles of another kind are no jobs, nor jobs something else', async () =>
     const as = {
       restart: () => c._pion_ffmpeg_web_job_restart(h, p, 1n, p, 1, 0), step: () => c._pion_ffmpeg_web_job_step(h, 0, p),
       frame: () => { ff.heap.set([110, 118, 49, 50, 0], p); return c._pion_ffmpeg_web_job_frame(h, p, 4n, 2, 2, p); }, // nv12
-      push: () => c._pion_ffmpeg_web_job_push(h, 0n, 0n, 1, 0, 2, 2),
+      push: () => c._pion_ffmpeg_web_job_push(h, 0n, 0n, 1, 0, 2, 2, 0),
       pushEnd: () => c._pion_ffmpeg_web_job_push_end(h), pull: () => c._pion_ffmpeg_web_job_pull(h, 0n, p),
       views: () => c._pion_ffmpeg_web_job_views(h, p, 1, 0n), waiting: () => c._pion_ffmpeg_web_job_waiting(h),
       pullSound: () => c._pion_ffmpeg_web_job_pull_sound(h, p), pushSound: () => c._pion_ffmpeg_web_job_push_sound(h, p, 1), packet: () => c._pion_ffmpeg_web_job_packet(h, p, 1n, 0n, 0),
@@ -4926,32 +4926,37 @@ test('plain video that the browser gives as RGB looks as it does otherwise', asy
       assert.ok(off < 3, `${name} at ${t} s: the pictures differ by ${off}`);
     }
   }
-  // Each channel by itself, in both orders of the bytes, both matrices, both ranges, and sizes that are odd.
+  // Each channel by itself, in both orders of the bytes, both matrices, both ranges and with too little blue, and sizes that are odd.
   const found = await withFfmpeg('mpeg4.mp4', (ff, blob, config) => {
     const out = [];
-    for (const [width, height] of [[64, 64], [63, 61], [1, 1], [1280, 720]]) for (const format of ['rgb0', 'bgr0', 'rgba', 'bgra']) for (const named of [0, 1, 6]) for (const isFull of [true, false]) for (const rgb of [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255], [0, 0, 0], [200, 90, 30]]) {
+    for (const [width, height] of [[64, 64], [63, 61], [1, 1], [1280, 720]]) for (const format of ['rgb0', 'bgr0', 'rgba', 'bgra']) for (const named of [0, 1, 6]) for (const how of ['full', 'squashed', 'short of blue']) for (const rgb of [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255], [0, 0, 0], [200, 90, 30]]) {
       const job = ff.openJob(blob, null, { ...config, decodeOutside: true, videoFilters: '', width: 64, height: 64, parts: [{ startUs: 0, endUs: 1e6, speed: 1, videoFilters: 'scale=64:64:flags=area' }] });
       const [{ offset, stride }] = job.frame(format, width, height);
-      const four = format.startsWith('b') ? [...rgb].reverse() : rgb;
+      const [r, g, b] = rgb;
+      // As libyuv makes it: U times 2, and not times 2.112 as in BT.709 or 2.018 as in BT.601.
+      const [kr, kb] = named === 1 || (named === 0 && height >= 720) ? [0.2126, 0.0722] : [0.299, 0.114];
+      const light = kr * r + (1 - kr - kb) * g + kb * b;
+      const less = how === 'short of blue' ? Math.round(light + ((b - light) * 224) / 255 / (1 - kb)) : b;
+      const four = format.startsWith('b') ? [less, g, r] : [r, g, less];
       for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) ff.heap.set([...four, 0], offset + y * stride + x * 4);
-      job.push(0, 1e6, named, isFull, 2, 2);
+      job.push(0, 1e6, named, how !== 'squashed', 2, 2, how === 'short of blue');
       job.pushEnd();
       const f = job.pull();
-      out.push({ width, height, format, named, isFull, rgb, matrix: f.matrix, yuv: f.planes.map((p) => ff.heap[p.offset]), last: ff.heap[f.planes[0].offset + 63 * f.planes[0].stride + 63] });
+      out.push({ width, height, format, named, how, rgb, matrix: f.matrix, yuv: f.planes.map((p) => ff.heap[p.offset]), last: ff.heap[f.planes[0].offset + 63 * f.planes[0].stride + 63] });
       job.close();
     }
     return out;
   });
-  assert.equal(found.length, 576);
-  for (const { width, height, format, named, isFull, rgb: [r, g, b], matrix, yuv, last } of found) {
+  assert.equal(found.length, 864);
+  for (const { width, height, format, named, how, rgb: [r, g, b], matrix, yuv, last } of found) {
     assert.equal(matrix === 1, named === 0 ? height === 720 : named === 1, `matrix ${matrix} of ${width}x${height}`);
     const [kr, kb] = matrix === 1 ? [0.2126, 0.0722] : [0.299, 0.114];
     const y = kr * r + (1 - kr - kb) * g + kb * b;
     // What is not full was made of studio range as if that were full, so it has the levels of the film already.
-    const [black, light, colour] = isFull ? [16, 219 / 255, 224 / 255] : [0, 1, 1];
+    const [black, light, colour] = how === 'squashed' ? [0, 1, 1] : [16, 219 / 255, 224 / 255];
     const due = [black + y * light, 128 + ((b - y) / (1 - kb) / 2) * colour, 128 + ((r - y) / (1 - kr) / 2) * colour];
     const off = Math.max(...due.map((x, i) => Math.abs(x - yuv[i])), Math.abs(last - due[0]));
-    assert.ok(off <= 2, `${width}x${height} ${format} ${isFull ? 'full' : 'squashed'} ${[r, g, b]}: ${yuv} instead of ${due}`);
+    assert.ok(off <= 2, `${width}x${height} ${format} ${how} ${[r, g, b]}: ${yuv} instead of ${due}`);
   }
 });
 
@@ -5524,8 +5529,9 @@ test('push reads format-less pictures through OffscreenCanvas with copyTo fallba
   assert.deepEqual(r.lostRows, r.expected);
   assert.equal(r.lostCleared, true);
   assert.deepEqual(r.preLostRows, r.expected);
-  assert.deepEqual(r.pushed, [1000, 33333, 0, true, 1, 1]);
-  assert.deepEqual(r.pushed2, [2000, 33333, 0, true, 1, 1]);
+  // (that of Chrome has all its blue)
+  assert.deepEqual(r.pushed, [1000, 33333, 0, true, 1, 1, false]);
+  assert.deepEqual(r.pushed2, [2000, 33333, 0, true, 1, 1, false]);
 });
 
 // How much of the light of red, green and blue is in each matrix, by FFmpeg's numbers.

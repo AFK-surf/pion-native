@@ -40,9 +40,9 @@ let dir, server, chrome, page;
 const at = (name) => join(dir, name);
 
 /** A lossless film of the four patches. `named` are FFmpeg's words for its primaries and its matrix. */
-async function film(name, { width, height, fps }, seconds, [primaries, matrix] = ['bt709', 'bt709']) {
-  const side = width / PATCHES.length;
-  const boxes = PATCHES.map((rgb, i) => `drawbox=x=${i * side}:y=0:w=${side}:h=${height}:color=0x${Buffer.from(rgb).toString('hex')}:t=fill`);
+async function film(name, { width, height, fps }, seconds, [primaries, matrix] = ['bt709', 'bt709'], patches = PATCHES) {
+  const side = width / patches.length;
+  const boxes = patches.map((rgb, i) => `drawbox=x=${i * side}:y=0:w=${side}:h=${height}:color=0x${Buffer.from(rgb).toString('hex')}:t=fill`);
   await ffmpeg('-f', 'lavfi', '-i', `color=black:s=${width}x${height}:r=${fps}:d=${seconds},format=gbrp,${boxes}`, '-vf',
     `scale=out_color_matrix=${matrix === 'bt709' ? 'bt709' : 'bt601'}:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuv420p,setparams=color_primaries=${primaries}:color_trc=bt709:colorspace=${matrix}`,
     '-c:v', 'ffv1', at(name));
@@ -141,6 +141,33 @@ async function shown(name, times, isBoxed = true, count = PATCHES.length) {
 async function pictures(name) {
   const { stdout } = await ffmpeg('-i', at(name), '-map', '0:v', '-c', 'copy', '-f', 'framemd5', '-');
   return stdout.toString().split('\n').filter((line) => /^\d/.test(line)).map((line) => line.split(',').at(-1).trim());
+}
+
+/** Runs `f` with an engine whose decoders have `fault` (`faults.js`). */
+async function withFault(fault, f) {
+  await page.run((fault) => {
+    const [Real, plain] = [Worker, engine];
+    window.Worker = class extends Real {
+      constructor(url, options) {
+        super(String(url).replace('/src/worker.js', '/test/worker.js'), options);
+      }
+    };
+    window.engine = new Engine();
+    for (const who of ['screen', 'exporter']) {
+      engine[who].start();
+      engine[who].worker.postMessage({ fault });
+    }
+    window.Worker = Real;
+    window.mend = () => {
+      engine.close();
+      window.engine = plain;
+    };
+  }, fault);
+  try {
+    return await f();
+  } finally {
+    await page.run(() => mend());
+  }
 }
 
 const isNear = (a, b, most) => a.flat(2).every((v, i) => Math.abs(v - b.flat(2)[i]) <= most);
@@ -392,30 +419,27 @@ test('a WebKit export with the wrong range can be opened, encoded again and copi
 
 test('it keeps them where the browser squashes full range too, as Firefox does on a Mac, and the browser still decodes it', async () => {
   await fullGreys();
-  await page.run(() => {
-    const [Real, plain] = [Worker, engine];
-    window.Worker = class extends Real {
-      constructor(url, options) {
-        super(String(url).replace('/src/worker.js', '/test/worker.js'), options);
-      }
-    };
-    window.engine = new Engine();
-    for (const who of ['screen', 'exporter']) {
-      engine[who].start();
-      engine[who].worker.postMessage({ fault: 'squashed' });
-    }
-    window.Worker = Real;
-    window.unsquash = () => {
-      engine.close();
-      window.engine = plain;
-    };
-  });
-  try {
+  await withFault('squashed', async () => {
     assert.deepEqual(await greysStay('full-greys.mp4'), { decodedBy: 'browser', fellBack: null });
     assert.deepEqual(await greysStay(await mixedGreys()), { decodedBy: 'browser', fellBack: null });
-  } finally {
-    await page.run(() => unsquash());
-  }
+  });
+});
+
+test('blue is as blue as it was where the browser decodes to RGB that has too little of it, as Firefox does', async () => {
+  // The fault makes its RGB with a canvas of the processor, and so with libyuv, as Firefox does: (0, 0, 255) becomes (1, 0, 243).
+  const patches = [[0, 0, 255], [40, 60, 200], [200, 40, 32], [255, 255, 0]];
+  await film('blues.mkv', LARGE, 0.5, ['bt709', 'bt709'], patches);
+  await exported('blues.mkv', 'blues.mp4');
+  await exported('blues.mp4', 'blues-yuv.mp4', { flip: true });
+  const { decodedBy, fellBack } = await withFault('rgb', () => exported('blues.mp4', 'blues-rgb.mp4', { flip: true }));
+  assert.deepEqual([decodedBy, fellBack], ['browser', null]);
+  const levels = async (name) => {
+    const { stdout } = await ffmpeg('-ss', '0.2', '-i', at(name), '-frames:v', '1', '-vf', `scale=${patches.length}:1:flags=area,format=yuv444p`, '-f', 'rawvideo', '-');
+    return [...stdout];
+  };
+  const [yuv, rgb] = [await levels('blues-yuv.mp4'), await levels('blues-rgb.mp4')];
+  assert.equal(yuv.length, 3 * patches.length);
+  assert.ok(isNear(rgb, yuv, 2), JSON.stringify({ yuv, rgb }));
 });
 
 const MAC_FIREFOX = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:162.0) Gecko/20100101 Firefox/162.0';

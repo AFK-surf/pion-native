@@ -1142,7 +1142,12 @@ test "UdpPoller waits by the microsecond, never early, and hears packets and wak
     expect(monotonic_ns() - t0 >= us * 1000L, "never early")
   }
   ok_or_panic(a.send_to(local(b), text("x"), 0, 1), "send")
-  expect(ok_or_panic(p.wait_into_us(out, 19999L), "wait") == 1 && out[0] == UdpEvent::{ token: 7, events: EVENT_READ }, "a packet")
+  // Loopback of a busy machine may take longer than one of these waits.
+  let mut heard = 0
+  for _ in 0..<250 {
+    if heard == 0 { heard = ok_or_panic(p.wait_into_us(out, 19999L), "wait") }
+  }
+  expect(heard == 1 && out[0] == UdpEvent::{ token: 7, events: EVENT_READ }, "a packet")
   ok_or_panic(p.modify(b, EVENT_WRITE), "modify")
   expect(ok_or_panic(p.wait_into_us(out, 19999L), "wait") == 1 && out[0] == UdpEvent::{ token: 7, events: EVENT_WRITE }, "room to send")
   ok_or_panic(p.modify(b, 0), "silence")

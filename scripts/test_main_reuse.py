@@ -148,12 +148,13 @@ class ScopeHash(unittest.TestCase):
             self.assertFalse(m.in_scope("ci-macos", mac_win_excluded), mac_win_excluded)
             self.assertFalse(m.in_scope("ci-windows", mac_win_excluded), mac_win_excluded)
 
-        # ci-macos keeps whisper/native, aio/audio_out markdown, and unknown paths.
+        # ci-macos keeps whisper/native and unknown paths. Linux alone reads the documents.
         self.assertTrue(m.in_scope("ci-macos", "future_pkg/src/main.pion"))
         self.assertTrue(m.in_scope("ci-macos", "packages/whisper/native/pion_whisper_test.c"))
         self.assertFalse(m.in_scope("ci-macos", "packages/whisper/src/whisper.pion"))
-        self.assertTrue(m.in_scope("ci-macos", "packages/aio/README.md"))
-        self.assertTrue(m.in_scope("ci-macos", "packages/audio_out/README.zh.md"))
+        for path in ("packages/aio/README.md", "packages/audio_out/README.zh.md", "packages/aio/changes/a.md"):
+            self.assertTrue(m.in_scope("ci-linux", path), path)
+            self.assertFalse(m.in_scope("ci-macos", path), path)
         self.assertFalse(m.in_scope("ci-macos", "README.md"))
         self.assertFalse(m.in_scope("ci-macos", "packages/sqlite/README.md"))
         self.assertFalse(m.in_scope("ci-macos", "packages/ffmpeg/native/pion_ffmpeg.c"))

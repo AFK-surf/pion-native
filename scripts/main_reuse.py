@@ -105,11 +105,7 @@ def _macos_excluded(path):
         return True
     if path.startswith("packages/whisper/") and not path.startswith("packages/whisper/native/"):
         return True
-    if path in MACOS_EXCLUDED_FILES:
-        return True
-    if path.endswith(".md") and not path.startswith(("packages/aio/", "packages/audio_out/")):
-        return True
-    return False
+    return path in MACOS_EXCLUDED_FILES or path.endswith(".md")
 
 
 def in_scope(scope, path):
@@ -125,11 +121,7 @@ def in_scope(scope, path):
             return False
         if path.startswith("packages/whisper/native/"):
             return False
-        if path in ("scripts/c-suite.sh", "scripts/ci-tests.sh"):
-            return False
-        if path.endswith(".md"):
-            return False
-        return True
+        return path not in ("scripts/c-suite.sh", "scripts/ci-tests.sh")
     if scope == "ffmpeg-macos":
         if path in (
             "pion.lock",

@@ -173,6 +173,7 @@ struct fiber {
   int8_t is_long;  /* the last of its turns that was measured took long, see `turn_ends` */
   uint16_t gives;  /* in so many of its next turns it gives the others away as soon as it asks the system for something, see `keeps_turn` */
   _Atomic int32_t loose; /* with 2: its stack is at rest, so whoever wakes it may take it along, see `fiber_along` */
+  int8_t awaited;  /* it waits for a `Mutex`, and once it is called all others who want that wait for it: so it goes in front as if it were quick */
   seat *from;     /* another thread took it from there, and it counts in `taken` */
   /* `bare_at` of `pion_aio_chan.h`, for one that waits at a thread without a bit. Not on its stack, which in the child of a
    * `fork` may be another thread's by then. */
@@ -332,6 +333,12 @@ struct sched {
   task **runs;                  /* where the thread keeps which task it runs (`t_task`), for `pion_aio_tasks.h` */
   uint32_t number;              /* see `number_new` */
   int32_t owns;                 /* a `Channel` is its own outside of its calls, too: see `sched_free` */
+  /* Of its tasks that wait for a `Mutex`, see "Who gets it next" in `pion_aio_waits.h`. */
+  _Atomic int32_t called;       /* so many were called and are not there yet */
+  struct { _Atomic uintptr_t of; int32_t n, shut; } wave; /* and so many of them for this lock. `shut`: the first of these is there. With the lock of that one's shard */
+  _Atomic int64_t let_go_in;    /* the `switches` when one of its tasks last let go of a lock for which somebody waits, else -1 */
+  _Atomic int64_t called_at;    /* since when there is one of `called`, or when the last one of them came */
+  _Atomic int64_t late_at;      /* the `switches` when somebody saw that one that was called does not come, else -1 */
 #ifdef PION_AIO_TESTING
   int64_t asks_told;            /* so many of `enters` because `soon_seen` said so (`sched_turn`) */
   int32_t looks_told;           /* so many looks at which it did, see `pion_aio_test_long` */
@@ -1307,6 +1314,19 @@ static inline __attribute__((always_inline)) void fiber_first(sched *s, fiber *f
   s->ready = f;
   s->place--;
 }
+/* The same for one that others wait for, too. Where nobody goes in front any more (`fewer`) it still does behind each turn of the line, so here it
+ * goes behind the next one there if that turn is to come yet. */
+static void fiber_soon(sched *s, fiber *f) {
+  if (f->queued) return;
+  uint32_t place;
+  fiber *next = s->ready ? line_unled(s, &place) : NULL, *last = s->ready_last;
+  if (s->crewed || !next || s->nled < IN_A_ROW) { fiber_first(s, f); return; }
+  if (!s->cur->led && s->ready == next) { s->nled = IN_A_ROW - 1; fiber_first(s, f); return; }
+  fiber_resume(f); /* to the end, and from there */
+  last->next = NULL;
+  s->ready_last = last;
+  line_behind(s, next, place, f);
+}
 #ifdef _WIN32
 static void sched_poke(sched *s);
 #else
@@ -1360,6 +1380,7 @@ static void sched_posted(sched *s, const fiber *but) {
     if (f == but) continue;
     if (s->seats && atomic_load_explicit(&f->loose, memory_order_relaxed) && (next || can_go(s) || !atomic_load_explicit(&s->rests, memory_order_relaxed)))
       posted_lay(s, f);
+    else if (f->awaited) fiber_soon(s, f);
     else fiber_resume(f); /* with nothing else to do its thread comes to it at once */
   }
 }
@@ -2033,6 +2054,7 @@ static void say_stall(int32_t others) {
   atomic_fetch_add(&g_stalls, 1);
 #endif
 }
+static void locks_seen(void);
 static void *stall_watch(void *v) {
   (void)v;
   WATCHES();
@@ -2049,6 +2071,10 @@ static void *stall_watch(void *v) {
         (void)held;
 #endif
         keepers_call();
+        pthread_mutex_unlock(&g_watch_lock);
+        locks_seen();
+        pthread_mutex_lock(&g_watch_lock);
+        continue; /* somebody may have called meanwhile */
       }
       int soon = atomic_load(&g_brisk);
       int64_t at = soon && g_watch_next < end ? g_watch_next : end;
@@ -2895,6 +2921,7 @@ static void sched_free(sched *s) {
   atomic_store(&g_owners, s);
   pthread_mutex_unlock(&g_watch_lock);
 }
+static _Atomic int32_t g_in_line; /* some thread has had tasks. From then on all who wait for a `Mutex` stand in one line (`thread_gets`) */
 static int32_t sched_enter(int no_ring, int hired) {
   sched *s = t_sched;
   if (!s) {
@@ -2922,6 +2949,8 @@ static int32_t sched_enter(int no_ring, int hired) {
 #endif
     s->cur = &s->first;
     s->held_at = s->held_beat = -1;
+    atomic_store_explicit(&s->let_go_in, -1, memory_order_relaxed);
+    atomic_store_explicit(&s->late_at, -1, memory_order_relaxed);
     pthread_mutex_init(&s->mu, NULL);
     atomic_store(&s->first.on, s);
     s->runs = &t_task;
@@ -2935,6 +2964,7 @@ static int32_t sched_enter(int no_ring, int hired) {
     s->next = g_watched;
     g_watched = s;
     pthread_mutex_unlock(&g_watch_lock);
+    if (!atomic_load(&g_in_line)) atomic_store(&g_in_line, 1);
     t_sched = s;
     gate_opens();
   }
@@ -2962,6 +2992,9 @@ static void sched_exit(void) {
   ring_end(s);
   for (fiber *f = s->spare, *next; f; f = next) { next = f->next; free(f); }
   if (s->party) atomic_fetch_or(&g_parties, s->party); /* its tasks are all over, so none waits with it any more */
+#ifdef PION_AIO_TESTING
+  if (atomic_load(&s->called) || atomic_load(&s->wave.of)) say_last("aio: a thread ends, and seems to have tasks that were called for a lock\n");
+#endif
   t_sched = NULL;
   gate_closes(1);
   pthread_mutex_destroy(&s->mu);

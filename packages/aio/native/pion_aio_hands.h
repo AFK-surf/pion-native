@@ -104,16 +104,7 @@ static int hand_rest(hand *h) {
       h->over = 1;
       break;
     }
-#ifdef _WIN32
-    cv_wait_ms(&h->cond, &g_hands_mu, (DWORD)(left / 1000000) + 1);
-#else
-    struct timespec t;
-    clock_gettime(CLOCK_REALTIME, &t); /* macOS has no other clock for that; a change of it only has one leave late */
-    left += t.tv_nsec;
-    t.tv_sec += (time_t)(left / 1000000000);
-    t.tv_nsec = (long)(left % 1000000000);
-    pthread_cond_timedwait(&h->cond, &g_hands_mu, &t);
-#endif
+    cv_wait_ns(&h->cond, &g_hands_mu, left);
   }
   int over = h->over;
   mu_unlock(&g_hands_mu);

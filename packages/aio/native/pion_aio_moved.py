@@ -71,6 +71,7 @@ STILL = {
     "fiber_jump": "that is the switch itself",
     "fiber_pool": "it calls what the library does with a file, where no thread is left for that",
     "grow": "it lets go of plain memory, with nothing to be called at its end",
+    "mutex_asks": "it gives a lock back that it has just taken, with the runtime's own function, which on macOS stands behind a pointer",
     "pion_aio_task_start": "it lets go of a closure that whoever called it has as well: so nothing goes",
     "program_index": "it reads the names in the program's own file, with a function for that kind of file",
     "ring_now": "it wakes whoever waits for a word, with a function that older systems do not have",

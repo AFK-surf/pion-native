@@ -457,6 +457,10 @@ change or go. What to know before you try it:
   Only those of the x87 (`long double` on x86-64) are cleared when the next task has a trap enabled for one of them: it would
   otherwise get `SIGFPE` for what another task did.
 - Another task may run wherever yours waits. A `Mutex` keeps them out all the same.
+- **Whoever waited longest for a `Mutex` is called next** (after 0.14.3), be it a task or an ordinary thread, and keeps its place until it
+  has the lock. While it is on its way others may take the lock: whoever comes along just then, and when it takes long, whoever stands
+  behind it. So a lock that many want is never idle for long, and each of them has its turn. Up to 0.14.3 one that wanted it again and
+  again could have it each time, and others never.
 - A task has 8 MiB of stack, as a thread does, and only what it used takes memory. One that needs more ends the program with
   a message that says so, unless the program handles `SIGSEGV` (on macOS `SIGBUS`) itself. A C function with very large variables ends it the
   same way. On Linux that takes a Pion newer than 0.2.0: C that 0.2.0 or an older one compiled, and a library that came compiled without

@@ -507,7 +507,7 @@ jobs:
           sum=$(value FFMPEG_SHA256)
           cd release
           sha256sum --check SHA256SUMS
-          curl -fsSL --retry 3 -o "$source" "https://ffmpeg.org/releases/$source"
+          curl -fsSL --retry 5 --retry-all-errors -o "$source" "https://ffmpeg.org/releases/$source"
           echo "$sum  $source" | tee -a SHA256SUMS | sha256sum --check
           gh release create "$tag" --target "$GITHUB_SHA" --title "FFmpeg in the browser $version" --notes-file ../packages/ffmpeg/web/release.md ./*
 

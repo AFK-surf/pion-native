@@ -836,11 +836,15 @@ static AWAY int64_t soft_other(int64_t io, task *t) { /* 0: `t` may wait now, an
  *
  * One that was quick may take long all of a sudden. Once its thread is known to have long turns (`ARE_LONG`) it looks in each call. */
 #define SURE 8
-static AWAY void soft_from(task *t) { /* by itself, since behind a turn of others this may be another thread, or one that has no tasks any more */
-  const sched *s = t_sched;
+/* `n`: it is a new one and has made so many calls. Its thread looked last before those, and where that was a moment ago they were quick, and it need not look with each: of many tasks
+ * that make a few calls and are over each looks once. (One that waited for something else in between may have made some of them before that look. It finds out with twice as many.) */
+static AWAY void soft_from(task *t, int32_t n) { /* by itself, since behind a turn of others this may be another thread, or one that has no tasks any more */
+  sched *s = t_sched;
   if (!s) return;
   COUNTS(clocked);
-  t->since = turns_now();
+  const int64_t now = turns_now();
+  if (n && (uint64_t)(now - s->looked_at) < STRAIGHT_NS / 2) t->look = 2 * n;
+  t->since = s->looked_at = now;
   t->turn = (uint32_t)s->switches;
 }
 static AWAY void soft_turn(task *t) {
@@ -866,7 +870,7 @@ static AWAY void soft_turn(task *t) {
   s->turns_at -= n; /* see `chan_wait` */
   t->straight = 0;
   if (over) fiber_turn_spin();
-  if (!over || !t->sure) soft_from(t);
+  if (!over || !t->sure) soft_from(t, over || t->since ? 0 : n);
 }
 QUICK int soft_begin(int64_t io, task *t) { /* 1: `t` may wait now. 0: ask `soft_other`, and `soft_turn` */
   if (__builtin_expect(!t || t->io->self != io, 0)) return 0;

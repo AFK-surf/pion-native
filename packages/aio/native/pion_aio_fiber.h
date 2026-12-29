@@ -296,6 +296,8 @@ struct sched {
   int64_t since;                /* while that is measured: when the running task woke somebody, see `pace_of` */
   int32_t calls;
   int32_t slow;                 /* turns took long here of late, on average, see `are_slow` */
+  int32_t doubts;               /* so many of the next ones that go in front are measured, see `turns_over` */
+  int64_t looked_at;            /* when one of its tasks read the clock last, see `soft_from` */
   int64_t turns_at, turns_from, slept; /* where those are counted from, when that was, and how long since then no task ran */
   int64_t share_at;             /* `sched_share` is due once so many `switches` are over, or sooner where `soon_seen` says so */
   int64_t door;                 /* `let_in` clients were taken since this one of the `switches` */
@@ -342,6 +344,7 @@ struct sched {
 #ifdef PION_AIO_TESTING
   int64_t asks_told;            /* so many of `enters` because `soon_seen` said so (`sched_turn`) */
   int32_t looks_told;           /* so many looks at which it did, see `pion_aio_test_long` */
+  int32_t doubted;              /* and so many turns of `doubts` were measured */
 #endif
 #ifndef _WIN32
   sigset_t signals;             /* what its thread blocked as it began, and so does whoever goes on with it, or is hired later for the same Io */
@@ -922,13 +925,16 @@ static void sched_posted(sched *s, const fiber *but);
 static void sched_heard(sched *s);
 /* The kernel is asked after `TURN` turns, which is soon enough while they are short. Where they take long, whoever waits for a time or for a client would
  * wait for that many of them, as long as others compute. `soon_seen` sees that, and then it is asked at each of the next `TURN`, whatever else there is to do, and
- * each of these is measured (`turn_ends`). */
-static __attribute__((noinline)) void sched_turn(sched *s) {
+ * each of these is measured (`turn_ends`). What comes back: this one was, see `sched_next`. */
+static __attribute__((noinline)) int sched_turn(sched *s) {
   int32_t n = UNASKED(s);
   if (!may_ask(s)) { /* it hears of what is told in the child itself */
     UNASK(s, 0);
     sched_heard(s);
-  } else if (n > LONG_TURNS) {
+    return 0;
+  }
+  if (n <= LONG_TURNS && turn_lasts(s)) n = LONG_TURNS + TURN; /* nobody knew that (`turn_doubted`): this look alone, as behind `turn_begins` */
+  if (n > LONG_TURNS) {
     turn_ends(s);
     s->owed = 0;
 #ifdef PION_AIO_TESTING
@@ -945,12 +951,13 @@ static __attribute__((noinline)) void sched_turn(sched *s) {
     UNASK(s, s->round < TURN ? TURN - s->round : 0);
     s->round -= TURN;
   } else if (can_go(s) < turns_of(s) || s->owed <= 0 || MOVE_ALL()) sched_ask(s, 0);
+  return n > LONG_TURNS;
 }
-static inline __attribute__((always_inline)) void sched_look(sched *s, const int cores) {
+static inline __attribute__((always_inline)) int sched_look(sched *s, const int cores) {
   if (cores && atomic_load_explicit(&s->posted, memory_order_relaxed)) sched_posted(s, NULL);
   int32_t n = UNASKED(s) + 1;
   UNASK(s, n);
-  if (__builtin_expect(n >= TURN, 0) || MOVE_ALL()) sched_turn(s);
+  return (__builtin_expect(n >= TURN, 0) || MOVE_ALL()) && sched_turn(s);
 }
 static void is_brief(io_t *io, int32_t yes) {
   if (atomic_load_explicit(&io->brief, memory_order_relaxed) != yes) atomic_store_explicit(&io->brief, yes, memory_order_relaxed);
@@ -1038,9 +1045,8 @@ static inline __attribute__((always_inline)) void lap_turn(sched *s, fiber *f) {
 PLAINLY void fiber_some(sched *s, int over, const int cores) { /* `cores`: the thread has `seats` */
   if (cores && s->since) pace_of(s);
   if (!s->cur->waited && s->cur->of && !over) fiber_waits(s, s->cur); /* before the ring is asked: it may tell of a cancel */
-  const int are_long = cores && ARE_LONG(s); /* asked before the look, which may be the last one of these */
+  const int are_long = sched_look(s, cores);
   fiber *f = NULL;
-  sched_look(s, cores);
   if (cores) {
     if (SHARES(s)) sched_share(s);
     f = s->nled < IN_A_ROW && !are_long ? soon_take(s) : NULL; /* while turns take long `sched_next` looks at each */
@@ -1464,6 +1470,14 @@ int32_t pion_aio_test_long(int32_t now) {
   int32_t n = t_sched->looks_told;
   t_sched->looks_told = 0;
   if (now) { SHARE_AT(t_sched, 0); UNASK(t_sched, LONG_TURNS); }
+  return n;
+}
+/* And how many turns it measured since it had to doubt that they are quick (`doubts`). */
+int32_t pion_aio_test_doubted(void);
+int32_t pion_aio_test_doubted(void) {
+  CALL(WAITS);
+  int32_t n = t_sched->doubted;
+  t_sched->doubted = 0;
   return n;
 }
 /* How many since it was asked last. From now on a write sleeps for `slow` ms, or below 0 it is busy for 2, and that is all it

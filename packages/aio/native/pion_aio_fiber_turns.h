@@ -92,7 +92,7 @@ void pion_aio_test_tick(int64_t ns) {
   t_tick = ns;
   t_clock = ns ? now_ns() : 0;
   if (!s) return;
-  s->row_from = s->turns_from = s->turn_at = s->lap.since = s->fewer = s->crowd = 0;
+  s->row_from = s->turns_from = s->turn_at = s->lap.since = s->looked_at = s->fewer = s->crowd = s->doubts = 0;
   UNASK(s, 0);
 }
 /* The time there, after `more` ns. */
@@ -261,23 +261,37 @@ static void turn_ends(sched *s) {
   s->turn_at = s->switches + 1;
   s->turn_from = now;
 }
+static void turn_noted(sched *s) { /* when the one that begins now did */
+  if (s->turn_at == s->switches + 1) return;
+  s->turn_at = s->switches + 1;
+  s->turn_from = turns_now();
+  s->owes = 0;
+}
 /* The turn that begins now is measured in any case, though most may be short here: it is that of one which took long the last time. */
 static void turn_begins(sched *s) {
-  if (s->turn_at != s->switches + 1) {
-    s->turn_at = s->switches + 1;
-    s->turn_from = turns_now();
-    s->owes = 0;
-  }
+  turn_noted(s);
   if (!ARE_LONG(s) && may_ask(s)) UNASK(s, LONG_TURNS + TURN - 1); /* so only the next look does it, see `sched_turn` */
 }
+/* The same for one of which nobody knows that it takes long (`doubts`). Unless it does, all goes on as while turns are short: else two that wake each other and compute for 0.1 ms would go in front of the line
+ * `IN_A_ROW` times, not each other time. So the next look only asks whether it did. */
+static void turn_doubted(sched *s) {
+  turn_noted(s);
+  if (UNASKED(s) < TURN - 1) UNASK(s, TURN - 1);
+#ifdef PION_AIO_TESTING
+  s->doubted++;
+#endif
+}
+static int turn_lasts(const sched *s) { return s->turn_at == s->switches && turns_now() - s->turn_from >= LONG_TURN; }
 /* The running task lets the others go first since its turn took long, as it saw by itself, and that began at `from` at the latest. So it is measured, and the kernel is asked, as
- * where `soon_seen` finds that. But that one looks at all turns, and beside many quick ones it finds nothing. */
+ * where `soon_seen` finds that. But that one looks at all turns, and beside many quick ones it finds nothing, or tells in the middle of this very turn, which nobody saw begin. */
 static AWAY void turn_lasted(sched *s, int64_t from) {
-  if (ARE_LONG(s) || !may_ask(s)) return;
-  if (s->turn_at != s->switches) s->owes = 0;
-  s->turn_at = s->switches;
-  s->turn_from = from;
-  UNASK(s, LONG_TURNS + TURN - 1);
+  if (!may_ask(s)) return;
+  if (s->switches > s->turn_at) { /* else it is known when it began */
+    s->owes = 0;
+    s->turn_at = s->switches;
+    s->turn_from = from;
+  }
+  if (!ARE_LONG(s)) UNASK(s, LONG_TURNS + TURN - 1);
 }
 static fiber *line_unled(const sched *s, uint32_t *place) { /* the first one that did not go in front, and its place */
   fiber *f = s->ready;
@@ -633,6 +647,21 @@ int64_t pion_aio_test_mix(int32_t n, int32_t each, int32_t talk, int64_t us, int
   free(from);
   model_over(m);
   return most / 1000;
+}
+/* From when on the turn of a task is measured that lasted, as it saw by itself, and that it saw go on since 2: `seen` 0 nobody saw it begin, else that was at 1, and at 2 it has let the others go first since then while none could.
+ * `told`: its thread knows by now that turns take long. */
+int64_t pion_aio_test_lasted(int32_t seen, int32_t told);
+int64_t pion_aio_test_lasted(int32_t seen, int32_t told) {
+  model m = model_new(1);
+  sched *s = m.s;
+  s->switches = 7;
+  s->turn_at = seen ? s->switches + seen - 1 : 3;
+  s->turn_from = s->owes = 1;
+  UNASK(s, told ? LONG_TURNS : 0);
+  turn_lasted(s, 2);
+  int64_t from = ARE_LONG(s) && s->owes == (seen != 0) && s->turn_at == s->switches + (seen > 1) ? s->turn_from : -1;
+  model_over(m);
+  return from;
 }
 /* All of the above over a random order, `steps` turns with up to `n` tasks and a crew of `crew`, when nobody should stand in the
  * long line for longer than `round`: 0, or the line where something did not hold. Every task goes on, waits for something new or

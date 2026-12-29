@@ -909,6 +909,7 @@ pionc test --json packages/aio            # Pion 这一层，用假实现测
 pionc run packages/aio/e2e/threads        # 同一个程序，在每种实现上跑
 pionc run packages/aio/e2e/least          # 几乎不用 Pion 运行时的最小程序
 pionc run packages/aio/e2e/fibers         # `Fibers` 必须守住的：引用计数、锁、栈、一万个任务反复开关
+pionc run packages/aio/e2e/mix            # 很多任务随机地做所有这些事。手动跑，用法在它开头；CI 只查它的类型
 pionc run packages/aio/e2e/docs           # 检查接口清单和这里的例子与代码一致
 ```
 

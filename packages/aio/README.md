@@ -1241,6 +1241,7 @@ pionc test --json packages/aio            # the Pion side, on the fake
 pionc run packages/aio/e2e/threads        # one program on every implementation
 pionc run packages/aio/e2e/least          # a program with next to nothing of Pion's runtime in it
 pionc run packages/aio/e2e/fibers         # what `Fibers` has to keep: counts, locks, stacks, 10,000 tasks again and again
+pionc run packages/aio/e2e/mix            # tasks that do everything at once, at random. Run by hand, its first lines say how: CI only type-checks it
 pionc run packages/aio/e2e/docs           # API.md and the examples here against the code
 ```
 

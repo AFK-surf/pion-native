@@ -93,7 +93,7 @@ the most got done.
 
 `compare.py` goes through pieces of 1 µs to 10 ms, 1, 2 and 4 cores and up to 32 tasks for each core, with each version, and with a thread for each task as well. In bold is where
 somebody waited for more than 0.1 s, and for more than twice as long as with threads. A row where a run failed says so and does not count for that version, and the exit code is 1 then. With
-`Fibers` more can get done than CORES do: a task that holds up others goes on beside them, on a thread of its own. It runs on Linux and macOS, and wants a machine that has nothing else to do.
+`Fibers` more can get done than CORES do: a task that holds up others goes on beside them, on a thread of its own. It runs on Linux, macOS and Windows, and wants a machine that has nothing else to do.
 Take two rounds or more, and go by how many rows are in bold, beside how many that are for the same version a second time. The longest wait of a row was more than twice as long, or less than
 half as long, that second time in 55 of 360 rows of a single round, and in 5 of 84 by the middle of two.
 

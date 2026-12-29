@@ -571,8 +571,54 @@ io_uring on Linux 6.1.7 and later) and on macOS since 0.14.1, and on Windows sin
 
 ### `Fibers` on Windows
 
-The program stays the same there too, and `cores` means the same (since 0.14.1; before, one core served all tasks). What is particular to it, beside what stands above:
+On Windows `Auto` gives each task a thread. Tasks share a few threads there too where whoever runs the program sets [`PION_AIO_TASKS=fibers`](#pion_aio_tasks), or where
+the program names `Fibers`. It has to be one for x86-64 that MinGW or `lld-link` linked. **A server that never gets to rest then keeps hardly anybody waiting for long, but gives about a third
+fewer answers**, so `Auto` does not do it by itself. The program stays the same there too, and `cores` means the same (since 0.14.1; before, one core served all tasks). What is particular to
+it, beside what stands above:
 
+- **Against a thread for each task.** An echo server on this library that is asked again as soon as it has answered, on two of the four processors of a GitHub
+  machine with Windows Server 2025, its clients on the other two. Medians of 5 to 12 runs each, by turns, on three such machines on 28 and 29 December 2026:
+
+  | Connections | | Answers a second | 99% took at most | The longest |
+  | ---: | --- | ---: | ---: | ---: |
+  | 2,048 | a thread for each task | 179,000 | 204 ms | 291 ms |
+  | | `Fibers` | 125,000 | 48 ms | 55 ms |
+  | | Go 1.26 | 114,000 | 42 ms | 55 ms |
+  | 16,384 | a thread for each task | 171,000 | 975 ms | 3,086 ms |
+  | | `Fibers` | 110,000 | 215 ms | 230 ms |
+  | | Go 1.26 | 104,000 | 221 ms | 231 ms |
+
+  Single runs differ. The longest answer of all of them with 16,384 connections took 1.04 s with `Fibers`, beside a service of the system that woke up (Go 0.55 s, a thread for each task 3.26 s).
+  With little to do (20,000 questions a second over 2,048 connections, two runs each on one of these machines) half of the answers came within 0.026 ms with `Fibers`, 0.029 with a thread for each
+  task and 0.027 with Go, 99% within 0.069, 0.058 and 0.081. `Fibers` took 31% fewer cycles of the processors for that than a thread for each task.
+- **A program that computes all the time** on the same two processors gets three quarters of one beside a server like that with `Fibers`, nearly a whole one beside one in Go, and hardly anything where
+  each task is a thread. For Windows lets a thread that waited for the network go first when something comes. With a thread for each task that is before nearly every answer; the few
+  threads of `Fibers` have so much to do then that they hardly ever wait. With one such program and 2,048 connections `Fibers` gave 71,500 answers a second, a thread for each
+  task 161,000, and Go 61,300; 99% took at most 84, 227 and 90 ms (medians of three or four runs). A server that is to go first has to say so: in a priority class
+  one step up (`start /abovenormal server.exe`) it gave 118,000, 99% in 20 ms (one run).
+- **Small programs**, those of [`bench/zio`](bench/zio/README.md) without HTTP, with all four processors of one of these machines, medians of 11 to 13 runs, of two where it says a second:
+
+  | | A thread for each task | `Fibers` | Times as fast |
+  | --- | ---: | ---: | ---: |
+  | 10,000 tasks that do nothing, ms | 740 | 7.15 | 103.6× |
+  | 10,000 that sleep for 10 ms, ms | 737 | 46.6 | 15.8× |
+  | a value to and fro between two tasks, ms | 959 | 6.68 | 143.5× |
+  | the same with 100 pairs, ms | 98.2 | 5.07 | 19.4× |
+  | 1,000 tasks to one through a `Channel`, ms | 72.3 | 11.0 | 6.56× |
+  | one to 1,000, ms | 175 | 11.9 | 14.7× |
+  | 1,000 to one, with some computing, ms | 183 | 118 | 1.55× |
+  | one to 1,000, with some computing, ms | 124 | 34.9 | 3.56× |
+  | one connection, 4 KiB to and fro, messages/s | 35,469 | 35,395 | 1.00× |
+  | 1,000 connections, 64 bytes, messages/s | 96,810 | 128,668 | 1.33× |
+  | 64 connections, 16 messages on the way at once, messages/s | 245,057 | 297,134 | 1.21× |
+  | one client sends, the server reads, GB/s | 5.14 | 3.95 | 0.77× |
+  | eight clients send, GB/s | 8.17 | 9.40 | 1.15× |
+  | the server sends to one client, GB/s | 4.92 | 5.25 | 1.07× |
+  | the server sends to eight, GB/s | 9.62 | 11.5 | 1.19× |
+
+  Slower is only a single connection that brings the server as much as it can.
+- **Tasks that compute** and never wait hold up the others there as on the [other systems](#a-task-that-keeps-its-thread). Beside 32 that compute for 1 ms at a time on four cores, one that sleeps for 1 ms
+  went on up to 0.17 to 0.24 s late, with a thread for each task 0.05 to 0.2. Put what computes for long into `io.blocking`.
 - **How fast it is.** An echo server on this library and what one writes for the same with Go 1.26 and with Tokio, each with its clients on
   the same machine and one message of 64 bytes at a time on each connection. Answers a second, medians of three of GitHub's machines with
   Windows Server 2025 (4 processors), measured on 27 December 2026:
@@ -621,7 +667,7 @@ The program stays the same there too, and `cores` means the same (since 0.14.1; 
 - **What Windows keeps for a thread does not go along** when a task goes on at another one: a mutex of `CreateMutex` belongs to the
   thread that took it, COM is opened for each thread, and the messages of a window come to the thread that made it. Put the calls that belong
   together, with the waits between them, into `aio::on_one_thread`, or name `Fibers` and open with `cores=1`.
-- Windows Server 2025 is what the tests run on; Windows Server 2022 passed them too, on 27 December 2026. **Nothing was tried on Windows 10 or 11**, nor on arm64, where `open` answers `Unsupported`. A program for x86-64 runs there by an emulator, and `Auto` [never takes `Fibers`](#pion_aio_tasks) then: that was not tried either.
+- Windows Server 2025 is what the tests run on (it is the same build as Windows 11 24H2); Windows Server 2022 passed them too, on 27 December 2026. **Windows 10 was never tried, and Windows 11 itself only on Arm.** There a program for x86-64 runs by an emulator, and `Auto` [never takes `Fibers`](#pion_aio_tasks) then: so it did on 29 December 2026. In a program for arm64, which nobody tried yet, `open` answers `Unsupported`.
 - **MinGW or MSVC** (since 0.14.1; before, MinGW alone). A program that clang compiles for MSVC and `lld-link` links has `Fibers` and this
   library's own `Channel` as well, [with `link.exe`](#fibers) it has neither. Every number here is of programs by MinGW; with
   MSVC nothing was measured. `lld-link` leaves out what the functions are called, so `io.tasks()` shows addresses there. Set
@@ -1017,7 +1063,7 @@ On Linux and macOS, `Auto` takes [`Fibers`](#fibers) by default where the progra
 that [thread takeover](#a-task-that-keeps-its-thread) stays O(1), and its batches have io_uring where it works; on macOS both go by a kqueue). Where `Fibers` or takeover is unavailable
 (or with `PION_AIO_TASKS=threads`), `Auto` falls back to one thread per task: on Linux it tries io_uring with a real operation
 and takes epoll where the kernel or a container refuses it (many containers do: the seccomp rules of Docker and others leave
-io_uring out), and on macOS it takes `Kqueue`. On Windows `Auto` takes `Iocp`, and on iOS `Kqueue`. `io.info()` tells which
+io_uring out), and on macOS it takes `Kqueue`. On Windows `Auto` takes `Iocp` ([why not `Fibers`](#fibers-on-windows)), and on iOS `Kqueue`. `io.info()` tells which
 one runs and why, and `why_not()` of a backend why it cannot be opened. Asking for `Uring` or `Fibers` by name fails instead
 of quietly taking another. Explicit `Fibers` on Linux uses io_uring where it works and epoll where it is refused (since 0.13.1).
 
@@ -1027,7 +1073,7 @@ fraction of what they cost with epoll and threads, and because it serves standin
 ### `PION_AIO_TASKS`
 
 Whoever runs a program can override what its tasks are to be, with this environment variable (since 0.14.0). It is there to
-turn [`Fibers`](#fibers) off at once when something goes wrong, or to opt into them on Windows, without a change to the program:
+turn [`Fibers`](#fibers) off at once when something goes wrong, or to opt into them on Windows ([what that brings](#fibers-on-windows)), without a change to the program:
 
 ```sh
 PION_AIO_TASKS=threads ./server
@@ -1165,7 +1211,7 @@ What a program written for an older version may notice, and what to do about it.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
-| 0.15.0 | With `PION_AIO_TASKS` unset, `Backend::Auto` gave each task a thread of its own on every system (`Uring`/`Epoll` on Linux, `Kqueue` on macOS and iOS, `Iocp` on Windows) and ignored `cores=1` for tasks | On Linux and macOS, `Auto` now takes `Fibers` by default where the program can have them (they wait with epoll on Linux and with a kqueue on macOS; a `Batch` goes by io_uring on Linux as before) and enforces `cores`, falling back silently to threads with `io.info().reason` recording why if unavailable. Windows stays on `Iocp` unless `PION_AIO_TASKS=fibers` is set. Across the 34-cell zio suite on Linux (Ryzen 7 7745HX, 16 shuffled layouts) against 0.14.3 `Auto`, split-core placement is 30 faster / 4 slower with +305.88% equal-weight geometric mean (non-CPU-bound tasks/channels +1595.98%, network +13.86%, 0 clear regressions; vs zio −1.80%), and shared-core placement is 25 faster / 9 slower with +223.31% geometric mean (tasks/channels +1136.42%, network −1.87%, with `cores=1` now running on one core instead of all cores; vs zio −0.76%). Under heavy CPU contention (e.g. 8–32 busy compute tasks per core without yielding), a 1 ms sleeper waits longer than with one thread per task (0.16–0.19 s with 8 busy tasks on one core vs <32 ms with threads; where the others call `io.check()` after each 5 ms it still waits for a round of them, 41 ms on average against 0.5 ms; with 32 compute tasks per core doing 10 ms slices, cooperative queue waits can reach several hundred ms, e.g. 558–722 ms vs 7–35 ms with threads on four cores; and with 128 tasks on four cores doing 1–100 µs slices around `try_recv`, median longest wait is 213–216 ms vs 5–6 ms with threads); with a mostly-free `Mutex` beside long compute and an ordinary thread on four cores, average wait rises from 0.04–0.05 ms to 0.17–0.20 ms (longest wait unchanged) | Put what sleeps in a C library or computes for long into `io.blocking`. Before, each such task had a thread. Now no more of them go on at once than there are cores, and the others wait [20 to 40 ms](#a-task-that-keeps-its-thread) for another thread: a thousand that sleep for 5 ms each take 1.4 s with four cores, where they took 0.06 s. A task may go on at another thread after each wait, so where a C library keeps something for its thread from one call to the next, put both into `aio::on_one_thread`. `PION_AIO_TASKS=threads`, or `Uring`, `Epoll` or `Kqueue` by name in the program, keeps a thread for each task (useful as well for compute-heavy workloads) |
+| 0.15.0 | With `PION_AIO_TASKS` unset, `Backend::Auto` gave each task a thread of its own on every system (`Uring`/`Epoll` on Linux, `Kqueue` on macOS and iOS, `Iocp` on Windows) and ignored `cores=1` for tasks | On Linux and macOS, `Auto` now takes `Fibers` by default where the program can have them (they wait with epoll on Linux and with a kqueue on macOS; a `Batch` goes by io_uring on Linux as before) and enforces `cores`, falling back silently to threads with `io.info().reason` recording why if unavailable. Windows stays on `Iocp` unless `PION_AIO_TASKS=fibers` is set. Across the 34-cell zio suite on Linux (Ryzen 7 7745HX, 16 shuffled layouts) against 0.14.3 `Auto`, split-core placement is 30 faster / 4 slower with +305.88% equal-weight geometric mean (tasks/channels +1595.98%, network +13.86%, 0 clear regressions; vs zio −1.80%), and shared-core placement is 25 faster / 9 slower with +223.31% geometric mean (tasks/channels +1136.42%, network −1.87%, 2 clear regressions, with `cores=1` now running on one core instead of all cores; vs zio −0.76%). Under heavy CPU contention (e.g. 8–32 busy compute tasks per core without yielding), a 1 ms sleeper waits longer than with one thread per task (0.16–0.19 s with 8 busy tasks on one core vs <32 ms with threads; where the others call `io.check()` after each 5 ms it still waits for a round of them, 41 ms on average against 0.5 ms; with 32 compute tasks per core doing 10 ms slices, cooperative queue waits can reach several hundred ms, e.g. 558–722 ms vs 7–35 ms with threads on four cores; and with 128 tasks on four cores doing 1–100 µs slices around `try_recv`, median longest wait is 213–216 ms vs 5–6 ms with threads); with a mostly-free `Mutex` beside long compute and an ordinary thread on four cores, average wait rises from 0.04–0.05 ms to 0.17–0.20 ms (longest wait unchanged) | Put what sleeps in a C library or computes for long into `io.blocking`. Before, each such task had a thread. Now no more of them go on at once than there are cores, and the others wait [20 to 40 ms](#a-task-that-keeps-its-thread) for another thread: a thousand that sleep for 5 ms each take 1.4 s with four cores, where they took 0.06 s. A task may go on at another thread after each wait, so where a C library keeps something for its thread from one call to the next, put both into `aio::on_one_thread`. `PION_AIO_TASKS=threads`, or `Uring`, `Epoll` or `Kqueue` by name in the program, keeps a thread for each task (useful as well for compute-heavy workloads) |
 | 0.15.0 | Where `PION_AIO_TASKS=fibers` had `Auto` take `Fibers`: a task that had a `Mutex` and called `recv`, `send`, `accept`, `read_at`, `write_at`, `send_to` or `receive_from` had another thread go on with all other tasks of its own thread, each time, though most of these calls have nothing to wait for. So did one with an open `Batch`, or in `aio::on_one_thread`. On a Xeon 8581C that made such a call some 20 µs longer | The call tries first. The others go to another thread once it has to wait, or where they would wait too long for their turn. A `write_at` of up to 64 KiB that the disk holds up keeps them waiting, as without a lock. To read 100 bytes of a file that is in memory takes 0.7 µs instead of 22, and to send them on a TCP connection 2.4 instead of 32. `Fibers` that a program asks for by name never did that | Nothing |
 | 0.15.0 | In the child of a `fork`, with `Fibers` on one core: when another thread of the parent had just woken a task, and the thread of that one had not looked yet, the child ended with "a task would have to wait in the child of a `fork`", though this one could go on | It goes on | Nothing |
 | 0.15.0 | With `Fibers`, and where `PION_AIO_TASKS` had `Auto` take them: in the child of a `fork`, a task in a group from before it ended the child with a message once it had made some dozens of calls, though none of them had anything to wait for: `io.check`, to read or write a file that is in memory, `accept` with a limit of 0. Its first `sync`, its first change to a name (as `create_dir`) and its first read of what is not in memory did so at once | Only a task that has to wait there ends the child, as for a message, a time or `io.blocking`, and only once no other task there can go on. Whatever has to do with files and names works | Nothing |

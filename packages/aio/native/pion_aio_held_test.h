@@ -1570,9 +1570,9 @@ static void file_has(const char *p, size_t n) {
 #endif
   IS(fclose(f), 0);
 }
-enum { CHECKS, TRIES_TO_TAKE, TRIES_TO_SEND, DRAINS, TAKES_ON, LOOKS_AT_THE_DOOR, READS_ON, ASKS_A_NAME };
+enum { CHECKS, TRIES_TO_TAKE, TRIES_TO_SEND, DRAINS, TAKES_ON, LOOKS_AT_THE_DOOR, READS_ON, ASKS_A_NAME, OPENS_ON };
 #ifdef __linux__
-#define SPINS (ASKS_A_NAME + 1)
+#define SPINS (OPENS_ON + 1)
 #else
 #define SPINS ASKS_A_NAME /* there it waits for each name */
 #endif
@@ -1596,6 +1596,10 @@ static void spins_bound(fjob *j) {
     else if (j->limit == ASKS_A_NAME) {
       IS(kind_at(j->io, "/", 1), 1);
       IS(pion_aio_test_alone(), j->a == AT_ITS_THREAD); /* from the first call on, or the others would wait until the system once does not know that name */
+    } else if (j->limit == OPENS_ON) {
+      int64_t f = pion_aio_open_file(j->io, g_path, (int32_t)strlen(g_path), 0, 0);
+      CHECK(f > 0);
+      pion_aio_close(j->io, f);
     } else { /* there is always something */
       IS(pion_aio_chan_recv(j->io, g_spins.one, &got), 0);
       IS(pion_aio_chan_send(j->io, g_spins.one, got), 0);
@@ -1930,7 +1934,7 @@ static void test_held_looks(int how) {
 /* ---- What asks the system first ----
  * Most calls find their answer at once, and a thread woken for the others takes as long as twenty of them. So one that is bound comes in with those and
  * gives them away right before it waits, once: what it waits for here one of them brings. */
-enum { DOES_RECV, DOES_RECEIVE_FROM, DOES_ACCEPT, DOES_SEND, DOES_SEND_TO, DOES_READ, DOES_WRITE, DOES_RECV_FAKE, DOES };
+enum { DOES_RECV, DOES_RECEIVE_FROM, DOES_ACCEPT, DOES_SEND, DOES_SEND_TO, DOES_READ, DOES_WRITE, DOES_OPEN, DOES_RECV_FAKE, DOES };
 enum { IS_THERE, HAS_NO_TIME, IS_BROUGHT, BY_ONE_THAT_STAYS, WITH_NO_THREAD, IS_LATE, IS_CANCELED, IS_CLOSED, ENDINGS };
 enum { PIECE = 4096, AT_A_TIME = 1 << 16 };
 static struct {
@@ -1944,6 +1948,7 @@ static struct {
 static int can_end(int call, int how) {
   if (call == DOES_RECV_FAKE) return how == IS_CLOSED; /* nothing else ends its wait, and it knows no task of another `Io` */
   if (call == DOES_READ || call == DOES_WRITE) return how != HAS_NO_TIME && how < IS_LATE;
+  if (call == DOES_OPEN) return how >= IS_BROUGHT && how < IS_LATE; /* to write; and to read `OPENS_ON` */
 #ifdef _WIN32
   if (call == DOES_SEND_TO) return how == IS_THERE; /* there is always room */
 #endif
@@ -1958,6 +1963,7 @@ static int32_t calls_it(int call, int how, int64_t ms) {
     case DOES_SEND_TO: return pion_aio_send_to(g_call.io, g_call.h, "x", 1, g_call.at, ms);
     case DOES_READ: return pion_aio_read_at(g_call.io, g_call.h, 0, g_call.p, how == IS_THERE ? 1 : PIECE);
     case DOES_WRITE: return pion_aio_write_at(g_call.io, g_call.h, 0, g_call.much, how == IS_THERE ? 1 : AT_A_TIME + 1);
+    case DOES_OPEN: g_call.came = pion_aio_open_file(g_call.io, g_path, (int32_t)strlen(g_path), 0, 1); return g_call.came > 0 ? 1 : (int32_t)g_call.came;
     default: return pion_aio_recv(g_call.io, g_call.h, g_call.p, 1, ms);
   }
 }
@@ -2043,7 +2049,7 @@ static void one_asks(int call, int how, int by) {
   if (call == DOES_READ) file_has(g_call.much, PIECE);
   switch (call) {
     case DOES_RECEIVE_FROM: case DOES_SEND_TO: g_call.h = udp_at(of, "127.0.0.1", g_call.at); break;
-    case DOES_READ: case DOES_WRITE: g_call.h = pion_aio_open_file(of, g_path, (int32_t)strlen(g_path), call == DOES_READ && how != IS_THERE, call == DOES_WRITE); break;
+    case DOES_READ: case DOES_WRITE: case DOES_OPEN: g_call.h = pion_aio_open_file(of, g_path, (int32_t)strlen(g_path), call == DOES_READ && how != IS_THERE, call == DOES_WRITE); break;
     case DOES_RECV_FAKE: g_call.h = pion_aio_fake_conn(of, -1); IS(pion_aio_fake_feed(of, g_call.h, 2, NULL, 0, 0), 0); break;
     default:
       CHECK((l = pion_aio_listen(of, "127.0.0.1", 9, 0)) > 0);

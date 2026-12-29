@@ -1,8 +1,8 @@
-/* What is done with names in the file system: delete, rename, make, list, look at. A part of `pion_aio.c`, included once.
+/* What is done with names in the file system: delete, rename, make, list, look at, open. A part of `pion_aio.c`, included once.
  *
  * All of it may wait for a disk and none can be broken off, so a cancel counts only before it begins. A thread just does
  * it. A task of `Fibers` must not hold up the others: a thread of the `Io`'s pool does it (`path_go`), but for what the system
- * can say of a name from memory (`look_at_once`). */
+ * can say of a name from memory (`look_at_once`), or open (`open_at_once`). */
 typedef struct {
   char name[4096];
 } path;
@@ -240,6 +240,7 @@ typedef struct {
   uint64_t rest[16];
 } file_says;
 _Static_assert(sizeof(file_says) == 256, "as Linux writes it");
+#define HERE 0x40 /* STATX_ATTR_NODUMP in `attributes_mask`: it lies on this machine, see `is_in_memory` */
 static int ask_file(int fd, file_says *x) {
   return (int)syscall(__NR_statx, fd, "", 0x1000 | 0x4000 /* AT_EMPTY_PATH, AT_STATX_DONT_SYNC */, 0x7ff /* STATX_BASIC_STATS */, x);
 }
@@ -262,7 +263,7 @@ static int is_in_memory(path_job *j) {
   j->said = fd < 0 ? -errno : 0;
   if (fd < 0) return j->said == -ENOENT || j->said == -ENOTDIR || j->said == -ELOOP;
   gap(28);
-  int known = !REFUSED(-1) && !ask_file(fd, &x) && (x.attributes_mask & 0x40 /* STATX_ATTR_NODUMP */);
+  int known = !REFUSED(-1) && !ask_file(fd, &x) && (x.attributes_mask & HERE);
   close(fd);
   if (known) {
 #define NS_IN(t) ns_of(x.t##time.tv_sec, x.t##time.tv_nsec)
@@ -271,15 +272,38 @@ static int is_in_memory(path_job *j) {
   }
   return known;
 }
+static int may_be_known(void) { return HAS_TASKS() && (t_unknown++ < 8 || !(t_unknown % 64)); } /* a thread asks by itself */
 static AWAY int look_at_once(path_job *j) {
-  if (!HAS_TASKS()) return 0; /* a thread asks by itself */
-  if (t_unknown++ >= 8 && t_unknown % 64) return 0;
-  if (!is_in_memory(j)) return 0;
+  if (!may_be_known() || !is_in_memory(j)) return 0;
   t_unknown = 0;
   return 1;
 }
+/* The same to open a file for reading: then it is open already, or there is none, and that took no longer than `open`. -EAGAIN: a thread has to do it.
+ *
+ * Whether the file lies on this machine nobody can say before that: to ask first would take two thirds as long again. Where it does not, whoever has it
+ * was asked just now, and this thread waited for that. So then the next names go to a thread, as behind eight that the system does not know.
+ *
+ * One to write goes to a thread each time: it may have to be made, and that the system does not do from memory. Whoever calls does not ask for that by itself:
+ * a branch on it in front of `CALL` tells what `at_once` is behind it, so clang goes two ways with a `comes_in` each, and asks in front of both where the
+ * thread's data are (`pion_aio_moved.py`). */
+static AWAY int open_at_once(const char *name, int direct, int write) {
+  if (write || !may_be_known()) return -EAGAIN;
+  struct open_how how = {.flags = (uint64_t)opens_with(0, direct), .resolve = RESOLVE_CACHED};
+  file_says x;
+  int fd = REFUSED(1) ? -1 : (int)syscall(__NR_openat2, AT_FDCWD, name, &how, sizeof how), e = fd < 0 ? errno : 0;
+  gap(28);
+  if (e && e != ENOENT && e != ENOTDIR && e != ELOOP) return -EAGAIN;
+  if (!e && (REFUSED(-1) || ask_file(fd, &x))) {
+    close(fd);
+    return -EAGAIN;
+  }
+  if (e || (x.attributes_mask & HERE)) t_unknown = 0;
+  else if (t_unknown < 8) t_unknown = 8;
+  return e ? -e : opened(fd, x.mode, direct);
+}
 #else
 #define look_at_once(j) 0
+#define open_at_once(name, direct, write) (-EAGAIN)
 #endif
 /* `known`: whether the answer is there already. Else it is done, and never in io_uring: file system operations run on kernel worker threads (`io-wq`)
  * there, even while the owning thread computes, which would clash with another thread taking over its tasks. */
@@ -322,6 +346,51 @@ void *pion_aio_list_dir(int64_t io, const void *name, int32_t len, void *out) {
   return j.list;
 }
 void pion_aio_free(void *p) { free(p); }
+typedef struct {
+  path is;
+  io_t *io;
+  int32_t write;
+  int direct;
+} open_job;
+static int32_t open_run(void *with) {
+  open_job *j = with;
+  gap(36);
+  return open_path(j->io, j->is.name, j->write, &j->direct);
+}
+static int open_go(int64_t io, open_job *j) {
+  slot *s = pin(io, K_IO);
+  if (!s) return CLOSED;
+  j->io = s->p;
+#ifdef FIBERS
+  int fd = t_sched ? fiber_pool(io, open_run, j) : open_run(j);
+#else
+  int fd = open_run(j);
+#endif
+  unpin(s);
+  return fd;
+}
+int64_t pion_aio_open_file(int64_t io, const void *name, int32_t len, int32_t direct, int32_t write) {
+  open_job j;
+  j.write = write;
+  j.direct = direct != 0;
+  int32_t e = real_io(io);
+  if (!e) e = write == 2 || (write & ~3) ? INVALID : path_of(&j.is, name, len);
+  if (e) return e;
+  int fd = open_at_once(j.is.name, j.direct, write);
+  const int at_once = fd != -EAGAIN;
+  CALL(WAITS + at_once);
+  if (!at_once) fd = open_go(io, &j);
+#ifdef FIBERS
+  else if (t_sched) fiber_turn_amid(); /* it may go round with this alone */
+#endif
+  int64_t h = fd < 0 ? fd : slot_new(K_FILE, io, fd, NULL, 1);
+  if (h > 0) {
+    slot *f = slot_at(h);
+    f->direct = (uint8_t)j.direct;
+    unpin(f);
+  } else if (fd >= 0) file_close(fd);
+  return h;
+}
 /* Of a file that is open; that waits for nothing. */
 int32_t pion_aio_stat(int64_t io, int64_t h, void *out) {
   slot *s = target_of(io, h, K_FILE);

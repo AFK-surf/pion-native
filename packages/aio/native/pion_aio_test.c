@@ -862,6 +862,8 @@ static int others_sleep(void) {
 }
 /* A `fork` while every other thread sleeps. One that begins or ends has locks of the sanitizers, and one of a pool that was just
  * given something that of its `Io`: in the child nobody lets go of these. */
+static void (*g_amid_fork)(void); /* what a test does behind the library's `fork_before`, before the system copies anything */
+static void amid_fork(void) { if (g_amid_fork) g_amid_fork(); }
 static pid_t forks(void) {
   while (!others_sleep()) usleep(50);
   pid_t child = fork();
@@ -4453,8 +4455,8 @@ int main(int argc, char **argv) {
   struct sigaction tells = {.sa_sigaction = says_where, .sa_flags = SA_SIGINFO | SA_ONSTACK};
   CHECK(!sigaction(SIGSEGV, &tells, NULL));
 #endif
-#if defined(__linux__) && defined(FIBERS)
-  CHECK(!pthread_atfork(try_area, NULL, NULL));
+#ifndef _WIN32
+  CHECK(!pthread_atfork(amid_fork, NULL, NULL)); /* before the library does that, or it comes in front of it */
 #endif
   pthread_t watcher;
   CHECK(!pthread_create(&watcher, NULL, watch_over, NULL));
@@ -4521,7 +4523,7 @@ int main(int argc, char **argv) {
 #endif
   SECTION(PION_AIO_EPOLL, "fallback", RUN(test_fallback(io > 0)));
 #ifdef FIBERS
-  if (!TSAN) SECTION(PION_AIO_FIBERS, "names", RUN(test_names_known()); RUN(test_names_in_vain()); RUN(test_names_held_up()); RUN(test_names_served()));
+  if (!TSAN) SECTION(PION_AIO_FIBERS, "names", RUN(test_names_known()); RUN(test_names_in_vain()); for (int i = 0; i < 2; i++) RUN(test_names_held_up(i)); RUN(test_names_bound()); RUN(test_names_too_late()); RUN(test_names_served()));
 #endif
   if (io > 0) {
 #ifdef FIBERS

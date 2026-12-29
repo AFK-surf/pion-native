@@ -3747,6 +3747,44 @@ static void lists_aside(fjob *j) {
   j->got = count_names(j->io, ".", "", &kind);
   IS(pion_aio_test_asides(), before + 1); /* the ring cannot list a directory */
 }
+/* Another thread opens a file, and the others go on however long that takes. One to read a task opens by itself if the system has the name in memory, which only
+ * Linux tells (`test_names_known`). */
+static _Atomic int g_others_go;
+static _Atomic int64_t g_opener;
+static void opens_late(int32_t at) {
+  if (at != 36) return;
+  CHECK(this_thread() != atomic_load(&g_opener));
+  UNTIL(atomic_load(&g_others_go));
+}
+static void opens_aside(fjob *j) {
+  int32_t before = pion_aio_test_asides();
+  atomic_store(&g_opener, this_thread());
+  int64_t f = pion_aio_open_file(j->io, g_path, (int32_t)strlen(g_path), 0, j->nth), n;
+  CHECK(f > 0 && atomic_load(&g_others_go));
+  IS(pion_aio_test_asides(), before + 1);
+  CHECK((n = pion_aio_size(j->io, f)) >= 0);
+  if (j->nth & 2) IS(n, 0);
+  pion_aio_close(j->io, f);
+  j->got = 1;
+}
+static void lets_it_open(fjob *j) { atomic_store(&g_others_go, 1); j->got = 1; }
+static void test_fiber_opens(int64_t io) {
+#ifdef __linux__
+  enum { FROM = 1 };
+#else
+  enum { FROM = 0 };
+#endif
+  pion_aio_test_gap(opens_late);
+  for (int write = FROM; write < 4; write += write ? 2 : 1) {
+    fjob j[2] = {{.f = opens_aside, .io = io, .nth = write}, {.f = lets_it_open, .io = io}};
+    atomic_store(&g_others_go, 0);
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < 2; i++) fgo(&j[i]);
+    pion_aio_group_exit();
+    CHECK(j[0].got && j[1].got);
+  }
+  pion_aio_test_gap(NULL);
+}
 /* Once a change of names has begun it is not broken off, so a cancel never hides that it was made. */
 static void makes_dir(fjob *j) {
   while (j->got == 0) {
@@ -3784,6 +3822,7 @@ static void test_fiber_calls(int64_t io) {
     CHECK(j[0].got > 0);
   }
   test_fiber_names_whole(io);
+  test_fiber_opens(io);
   for (int i = 0; i < 20; i++) {
     int64_t s = udp_at(io, "127.0.0.1", a);
     fjob w = {.f = waits_for_datagram, .io = io, .a = s};

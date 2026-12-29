@@ -49,12 +49,22 @@ static _Atomic int32_t g_forked; /* so many times that was over */
 #define FORK_AT(m) ((void)0)
 #define FORKED() ((void)0)
 #endif
+#ifdef FIBERS
+/* `posted` of the thread as it begins to fork. The others go on meanwhile, and the system copies what is open before it copies the memory: a file that a task is given in between is not open in the
+ * child. macOS copies the memory one region after the other, too, so what the child has of a list may lead back into itself. And whoever has woken a task for the pool takes the lock of the `Io`
+ * next, of which nobody lets go in the child, and that task wants it as it ends. But what was posted before is whole, and stays: the others only put more in front of it. It is read with all
+ * locks taken: only its thread takes from it, but while that one is held up another may take over its tasks, under `g_watch_lock` (`helm_takes`). */
+static fiber *g_posted;
+#endif
 static void fork_before(void) {
   for (size_t k = 0; k < KINDS; k++)
     for (size_t i = 0; i < g_shared[k].n; i++) {
       FORK_AT(shared_at(k, i));
       mu_lock(shared_at(k, i));
     }
+#ifdef FIBERS
+  if (t_sched) g_posted = atomic_load(&t_sched->posted);
+#endif
 }
 static void fork_after(void) {
   for (size_t k = KINDS; k-- > 0;)
@@ -90,6 +100,7 @@ static void fork_child(void) {
   if ((g_watched = t_sched)) {
     t_sched->next = NULL;
     atomic_store(&t_sched->posting, 0); /* whoever was about to wake it is not here */
+    atomic_store(&t_sched->posted, g_posted);
     if (!t_sched->seats) sched_posted(t_sched, NULL); /* nor is who told it of these, and the bell is gone; with `seats` each switch looks */
     UNASK(t_sched, 0); /* nor does it count here that its turns take long, since no look asks (`may_ask`) */
 #ifdef HELD

@@ -25,9 +25,10 @@ What tells which of two versions of `aio` is faster is there, too: `zio/compare.
   `pkg-direct`, `pkg-uring`, `pkg-epoll`, `pkg-single`, `pkg-threads`.
 - **`send.c`**: several tasks that send on one connection at once, with a lock of the program around each `send` or without.
   `send fibers 1 100 2000 200 lock`: 100 tasks of `Fibers` on one core, 2000 times 200 bytes each. It prints the time for each.
-- **`names.c`**: tasks that ask for the size and the times of a file again and again (`stat_file`), each of one of its own.
-  `names auto 4 64 1000 /var/tmp`: 64 tasks on four cores for a second, with files that it makes in that directory. It prints how many answers a
-  second come, and the processor time for each. With `/proc` instead of a directory it asks for what no system tells from memory, and so measures the threads that do it for the tasks.
+- **`names.c`**: tasks that ask for the size and the times of a file again and again (`stat_file`), each of one of its own. With `open` behind it
+  they open and close it to read, with `write` to write, and with `make` they make one and delete it.
+  `names auto 4 64 1000 /var/tmp`: 64 tasks on four cores for a second, with files that it makes in that directory. It prints how many a
+  second are done, the processor time for each, and how late a task beside them was that sleeps for 1 ms again and again. With `/proc` instead of a directory it asks for what no system tells from memory, and so measures the threads that do it for the tasks.
 
 `load` prints requests a second, the median and the 99th percentile, the server's CPU load, its CPU time for a
 request, TCP segments and late acknowledgements for a request, its memory, page tables and threads, and after how many

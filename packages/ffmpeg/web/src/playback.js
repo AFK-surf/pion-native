@@ -271,7 +271,9 @@ export class Playback {
     }
     if (this.moving) {
       const isCut = this.endUs < this.lengthUs;
-      if (this.clock() >= this.lengthUs + latencyUs && !isCut) {
+      // After a busy moment of the page the clock may be past the end, though it was to stop where the pictures or the sound did.
+      const isAllThere = this.untilUs >= this.lengthUs;
+      if (this.clock() >= this.lengthUs + latencyUs && isAllThere) {
         if (this.endSince === null) {
           this.endSince = performance.now();
           setTimeout(this.tick, LAST_MS); // a page in the background has nothing else that ticks

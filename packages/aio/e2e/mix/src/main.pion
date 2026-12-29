@@ -797,6 +797,7 @@ pub fn main(world : World) -> Int {
   let named = env_get(world, "MIX_BACKEND") == Some("fibers")
   let begun = clock_monotonic_us()
   let end = begun + seconds.to_int64() * 1000000L
+  let id = begun.to_string() + "-" + os::pid(world).to_string() // several may begin at once in one directory
   let mut seed = if first != 0 { first } else { (begun % 1000000007L).to_int() + 1 }
   let mut rounds = 0
   let mut did = 0
@@ -823,7 +824,7 @@ pub fn main(world : World) -> Int {
         ROUND.store(rounds)
         let from = clock_monotonic_us()
         since.store(ms_since(begun))
-        let (n, l, others, free) = round(world, io, begun.to_string(), seed, !named, without)
+        let (n, l, others, free) = round(world, io, id, seed, !named, without)
         since.store(0)
         let took = (clock_monotonic_us() - from).to_int()
         did = did + n

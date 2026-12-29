@@ -839,13 +839,15 @@ static void sleeps_alone(fjob *j) {
   }
   g_in_a_row.asked = pion_aio_test_long(0);
 }
-static void calls_twice(fjob *j) {
+static void calls_and_ends(fjob *j) {
   int64_t v;
-  IS(pion_aio_chan_send(j->io, j->in, 1), 0);
-  IS(pion_aio_chan_recv(j->io, j->in, &v), 0);
+  for (int i = 0; i < j->a; i += 2) {
+    IS(pion_aio_chan_send(j->io, j->in, 1), 0);
+    IS(pion_aio_chan_recv(j->io, j->in, &v), 0);
+  }
 }
 static void test_soft_clock(int64_t io) {
-  static fjob j[3];
+  static fjob j[100];
   chan *c[3] = {CHAN(1), CHAN(1), CHAN(1)};
   for (int i = 0; i < 2; i++) j[i] = (fjob){.f = asks_softly, .io = io, .in = c[i], .out = c[i ^ 1], .nth = i};
   pion_aio_test_clocked();
@@ -857,9 +859,13 @@ static void test_soft_clock(int64_t io) {
   if (getenv("SHOW")) fprintf(stderr, "two that wait for each other 10,000 times read the clock %d times; three that never wait, with 120,000 calls, %d times\n", (int)two, (int)three);
   CHECK(two >= 40 && two <= 2 * (4 * 20 + 10));
   CHECK(three >= 3 && three <= 3 * 12 + 120000 / 1024 * 2 + 6);
-  for (int i = 0; i < 3; i++) j[i] = (fjob){.f = calls_twice, .io = io, .in = c[i]}; /* and there are many that call no more often than that */
-  by_that_clock(io, j, 3);
-  IS(pion_aio_test_clocked(), 0);
+  for (int few = 2; few; few = few == 2 ? 8 : 0) { /* and there are many that make two calls and are over, or a few: these look once each, and do not each find out by themselves that they are quick */
+    for (int i = 0; i < 100; i++) j[i] = (fjob){.f = calls_and_ends, .io = io, .in = c[i % 3], .a = few};
+    by_that_clock(io, j, 100);
+    int64_t each = pion_aio_test_clocked();
+    if (getenv("SHOW")) fprintf(stderr, "a hundred with %d calls each read the clock %d times\n", few, (int)each);
+    CHECK(few == 2 ? !each : each <= 120);
+  }
   j[0] = (fjob){.f = sleeps_alone, .io = io, .in = c[0]};
   IS(pion_aio_group_enter(io), 0);
   fgo(&j[0]);
@@ -867,6 +873,42 @@ static void test_soft_clock(int64_t io) {
   if (getenv("SHOW")) fprintf(stderr, "one alone that waits 50 times for 1 ms: asked %d times\n", g_in_a_row.asked);
   CHECK(g_in_a_row.asked < 25);
   for (int i = 0; i < 3; i++) pion_rc_dec(c[i]);
+}
+/* A new one looks with its third call. Where its thread has looked a moment before that, all three count as quick, and it looks again only with the sixth from there on. So where others had their turns in between those
+ * three it has so many in a row, though each takes long. But it has that once: from then on each has a turn of its own, though there too another one has always looked a moment before. And where nobody has, it looks with
+ * each call at once. */
+enum { NEW_PIECES = 40, NEW_FOUND = 15 };
+static struct { int begun, pieces, row, most[2]; } g_new;
+static void new_and_slow(fjob *j) {
+  int64_t v;
+  while (g_new.begun < NEW_PIECES - 1) IS(pion_aio_check(j->io), 0); /* so all others have a turn wherever this one lets them go first */
+  for (int i = 0; i < NEW_PIECES; i++) {
+    IS(pion_aio_chan_recv(j->io, j->in, &v), 0);
+    if (++g_new.row > g_new.most[i >= NEW_FOUND]) g_new.most[i >= NEW_FOUND] = g_new.row;
+    has_it_for(1000);
+    g_new.pieces++;
+    IS(__wrap_pion_chan_send(j->in, v), 1);
+    if (i < 2) IS(pion_aio_check(j->io), 0);
+  }
+}
+static void looks_then(fjob *j) { /* with its third call, once so many of these pieces are through */
+  g_new.begun++;
+  while ((g_new.row = 0, g_new.pieces < j->nth)) IS(pion_aio_check(j->io), 0);
+  calls_and_ends(j);
+}
+static void test_soft_new(int64_t io) {
+  for (int look = 0; look < 2; look++) {
+    fjob j[NEW_PIECES];
+    chan *c[2] = {CHAN(1), CHAN(1)};
+    one_token(c[0], 1);
+    memset(&g_new, 0, sizeof g_new);
+    for (int i = 0; i < NEW_PIECES; i++) j[i] = (fjob){.f = i ? looks_then : new_and_slow, .io = io, .in = c[i != 0], .a = look ? 4 : 0, .nth = i + 1};
+    by_that_clock(io, j, NEW_PIECES);
+    if (getenv("SHOW")) fprintf(stderr, "a new one that takes long, and others %s: it has %d in a row, and later %d\n", look ? "look" : "do not look", g_new.most[0], g_new.most[1]);
+    IS(g_new.most[0], look ? 6 : 1);
+    IS(g_new.most[1], 1);
+    for (int i = 0; i < 2; i++) pion_rc_dec(c[i]);
+  }
 }
 /* A call that fails counts as well: the channel is closed, and the task goes round all the same. */
 static void puts_in_vain(fjob *j) {
@@ -928,12 +970,125 @@ static void test_soft_known(int64_t io) {
   pion_rc_dec(c);
   pion_rc_dec(to);
 }
+/* One that takes long each time somebody wakes it, beside a hundred that are quick. It does not find that out by itself: each time it makes too few calls for that, or it has pieces that make two turns, a long one and a
+ * quick one. Nobody sees such a turn begin in front, and `stall_watch` finds it in the middle of one if at all. But once 64 turns went by that nobody looked at, and 64 that took long all together, the next ones in front are
+ * measured (`doubts`). From then on each of the others goes on again before that one had three turns. */
+int64_t pion_aio_test_lasted(int32_t seen, int32_t told);
+static struct { int waits, round, over, late; } g_longs; /* `late`: the last round in which one of the others waited for longer */
+static void long_again(fjob *j) {
+  int64_t v;
+  for (int i = 0; i < j->limit; i++) IS(pion_aio_check(j->io), 0);
+  for (; g_longs.round < 200; g_longs.round++) {
+    g_longs.waits = 1;
+    IS(__wrap_pion_chan_recv(j->out, &v), 1);
+    for (int i = 0; i < j->nth; i++) {
+      IS(pion_aio_chan_recv(j->io, j->in, &v), 0);
+      has_it_for((int)j->a);
+      IS(__wrap_pion_chan_send(j->in, v), 1);
+    }
+  }
+  g_longs.over = 1;
+}
+static void wakes_it_again(fjob *j) {
+  for (int had; !g_longs.over;) {
+    if (g_longs.waits) {
+      g_longs.waits = 0;
+      IS(__wrap_pion_chan_send(j->out, 1), 1);
+    }
+    had = g_longs.round;
+    IS(pion_aio_check(j->io), 0);
+    if (g_longs.round - had > 2) g_longs.late = g_longs.round;
+  }
+}
+static void test_soft_again(int64_t io) {
+  static const struct { int us, pieces, begins; } of[] = {{350, 1, 0}, {100, 3, 0}, {100, 5, 0}, {10, 50, 0}, {100, 12, 30}, {1500, 1, 30}, {100, 13, 1000}};
+  for (int k = 0; k < (int)(sizeof of / sizeof *of); k++) {
+    static fjob j[101];
+    chan *c = CHAN(1), *to = CHAN(1);
+    one_token(c, 1);
+    memset(&g_longs, 0, sizeof g_longs);
+    for (int i = 0; i < 101; i++) j[i] = (fjob){.f = i ? wakes_it_again : long_again, .io = io, .in = c, .out = to, .a = of[k].us, .nth = of[k].pieces, .limit = of[k].begins};
+    by_that_clock(io, j, 101);
+    if (getenv("SHOW")) fprintf(stderr, "one that has %d pieces of %d us each time it is woken: the others wait for more than two turns of it up to round %d\n", of[k].pieces, of[k].us, g_longs.late);
+    CHECK(g_longs.late <= 64);
+    pion_rc_dec(c);
+    pion_rc_dec(to);
+  }
+  for (int seen = 0; seen < 3; seen++)
+    for (int told = 0; told < 2; told++) IS(pion_aio_test_lasted(seen, told), seen ? 1 : 2);
+}
+/* To measure a turn takes two looks at the clock and one at the kernel, so that is done only where turns take long on average. Two that wake each other go in front of three in line, which are quick. While each turn of the two takes
+ * 37 us nobody looks, since 64 of them take less than eight long ones, with 100 somebody does. And behind one of 3 ms, where all others are quick, 32 are measured at most. */
+int32_t pion_aio_test_doubted(void);
+static void in_front(fjob *j) {
+  int64_t v;
+  for (int i = 0; i < 1000; i++) {
+    if (i || j->nth) IS(__wrap_pion_chan_recv(j->in, &v), 1);
+    if (i == 500 && !j->nth) { pion_aio_test_doubted(); pion_aio_test_long(0); } /* what was left of a test before is over by then */
+    has_it_for(i < 500 ? 0 : i == 500 && !j->nth ? j->limit : (int)j->a);
+    if (i < 999 || !j->nth) IS(__wrap_pion_chan_send(j->out, 1), 1);
+  }
+  if (j->nth) { g_in_a_row.asked = pion_aio_test_doubted(); g_in_a_row.told = pion_aio_test_long(0); g_lasted.waits = -1; }
+}
+static void test_soft_doubts(int64_t io) {
+  static const struct { int us, once, least, most; } of[] = {{37, 37, 0, 0}, {100, 100, 500, 1000}, {20, 3000, 1, 32}};
+  for (int k = 0; k < (int)(sizeof of / sizeof *of); k++) {
+    fjob j[5];
+    chan *c[2] = {CHAN(1), CHAN(1)};
+    memset(&g_lasted, 0, sizeof g_lasted);
+    for (int i = 0; i < 5; i++) j[4 - i] = (fjob){.f = i < 2 ? in_front : calls_the_long, .io = io, .in = c[i & 1], .out = c[~i & 1], .a = of[k].us, .limit = of[k].once, .nth = i}; /* the three begin first */
+    by_that_clock(io, j, 5);
+    if (getenv("SHOW")) fprintf(stderr, "two that wake each other, with turns of %d us and one of %d: %d of 1000 are measured\n", of[k].us, of[k].once, g_in_a_row.asked);
+    CHECK(g_in_a_row.asked >= of[k].least && g_in_a_row.asked <= of[k].most);
+    IS(g_in_a_row.told, 0); /* none of these took long, and no look counts the time since one of them began if it was not the last one */
+    for (int i = 0; i < 2; i++) pion_rc_dec(c[i]);
+  }
+}
+/* And whoever was quick after all goes in front as ever: of two that wake each other one goes there each other time, however long they compute, and behind each of their turns the line has one. (With turns that count as long the
+ * line would have one behind 32 of theirs, and a hundred in line waited more than twice as long for that.) Where one of them takes long `once` that turn alone is one of these, and the next one of the same task. */
+static struct { int others, once, begun, over, row, most, turns, told; } g_each_other;
+static void each_other(fjob *j) {
+  int64_t v;
+  while (g_each_other.begun < g_each_other.others) IS(pion_aio_check(j->io), 0);
+  for (int i = 0; i < 400; i++) {
+    if (i || j->nth) IS(__wrap_pion_chan_recv(j->in, &v), 1);
+    if (i == 100 && !j->nth) { pion_aio_test_long(0); g_each_other.most = g_each_other.turns = 0; }
+    if (++g_each_other.row > g_each_other.most) g_each_other.most = g_each_other.row;
+    has_it_for(i == 200 && !j->nth && g_each_other.once ? g_each_other.once : (int)j->a);
+    if (i < 399 || !j->nth) IS(__wrap_pion_chan_send(j->out, 1), 1);
+  }
+  if (j->nth) { g_each_other.told = pion_aio_test_long(0); g_each_other.over = 1; }
+}
+static void in_line_beside(fjob *j) {
+  for (g_each_other.begun++; !g_each_other.over; g_each_other.turns++, g_each_other.row = 0) IS(pion_aio_check(j->io), 0);
+}
+static void test_soft_two(int64_t io) {
+  static const struct { int us, others, once; } of[] = {{80, 100, 0}, {100, 100, 0}, {200, 100, 0}, {290, 100, 0}, {100, 3, 0}, {100, 3, 350}};
+  for (int k = 0; k < (int)(sizeof of / sizeof *of); k++) {
+    static fjob j[102];
+    chan *c[2] = {CHAN(1), CHAN(1)};
+    memset(&g_each_other, 0, sizeof g_each_other);
+    g_each_other.others = of[k].others;
+    g_each_other.once = of[k].once;
+    for (int i = 0; i < 2 + of[k].others; i++) j[i] = (fjob){.f = i < 2 ? each_other : in_line_beside, .io = io, .in = c[i & 1], .out = c[~i & 1], .a = of[k].us, .nth = i};
+    by_that_clock(io, j, 2 + of[k].others);
+    if (getenv("SHOW")) fprintf(stderr, "two that wake each other and compute for %d us (and %d once) beside %d: %d times in a row, and the others had %d turns beside 600 of theirs; %d counted as long\n", of[k].us, of[k].once, of[k].others, g_each_other.most, g_each_other.turns, g_each_other.told);
+    IS(g_each_other.most, of[k].once ? 2 : 1); /* behind that next one its partner goes on at once, and each other time from there on (with a hundred in line it depends: once 64 of their turns are over in a row, the thread counts as quick) */
+    IS(g_each_other.told, of[k].once ? 2 : 0);
+    CHECK(g_each_other.turns >= 595);
+    for (int i = 0; i < 2; i++) pion_rc_dec(c[i]);
+  }
+}
 static void test_soft_turns(int64_t io) {
+  RUN(test_soft_again(io));
+  RUN(test_soft_doubts(io));
+  RUN(test_soft_two(io));
   RUN(test_soft_known(io));
   RUN(test_soft_rows(io));
   RUN(test_soft_vain(io));
   RUN(test_soft_sudden(io));
   RUN(test_soft_clock(io));
+  RUN(test_soft_new(io));
 }
 /* The rows of `test_fiber_long`, but with rings. Nobody has measured yet how long one takes that takes long for the first time, and it goes in front as if it were quick. But then nobody else does
  * until the line had as much time, whether it was woken into the hand or into a ring: neither the next one of forty that each take long, nor the other one of two that are quick else. That

@@ -604,11 +604,18 @@ int32_t pion_aio_test_slow(int32_t were, int64_t turns, int64_t took); /* `took`
 int32_t pion_aio_test_slow(int32_t were, int64_t turns, int64_t took) { return are_slow(were, turns, took * QUICK_NS / 1000 * turns); }
 #endif
 /* So many turns are over: what one takes here, for `is_quick`. To read the clock at each would cost more than what this decides
- * about. The time that nobody ran is not counted. */
+ * about. The time that nobody ran is not counted.
+ *
+ * One that takes `LONG_TURN` each time somebody wakes it has every other turn for as long as nobody knows that, and a hundred that stand in line wait for 30 to 60 ms (`fewer`). Nobody sees such a turn begin in
+ * front, and what `soon_seen` tells comes in the middle of one, or its looks are used up before the next one. But where one of eight turns is like that they took long all together. So then the next ones that go in
+ * front are measured, as many as may go there in a row, and whenever that is: in the next 64 turns it may be nobody. And the thread is `slow`, however much `QUICK_NS` is, or the next one would go on out of its hand,
+ * where nobody looks. */
 static void turns_over(sched *s, int64_t now) {
   int64_t turns = s->switches - s->turns_at, took = s->turns_from ? now - s->turns_from - s->slept : 0;
   if (turns <= 0) return;
-  s->slow = s->seats->beside || are_slow(s->slow, turns, took);
+  const int long_ones = took >= 8 * LONG_TURN;
+  s->slow = s->seats->beside || long_ones || are_slow(s->slow, turns, took);
+  if (long_ones) s->doubts = IN_A_ROW;
   row_look(s);
   SHARE_AT(s, s->switches + (turns < 32 ? 2 * turns : 64)); /* soon, at first */
   s->turns_at = s->switches;
@@ -711,6 +718,7 @@ static fiber *woken_next(sched *s, int front, int may) {
     if (!f) continue;
     f->led = goes && (first.k || !due);
     if (f->is_long) turn_begins(s); /* or it would give way for ever, though it is quick by now */
+    else if (f->led && s->doubts) { s->doubts--; turn_doubted(s); } /* or go in front for ever, though it is not */
     return f;
   }
 }
@@ -1595,6 +1603,7 @@ int32_t pion_aio_test_ring_places(uint64_t seed, int32_t steps) {
     if (NEXT(20) == 0) s->fewer = (int32_t[]){0, 0, 20, IN_A_ROW - 1, IN_A_ROW}[NEXT(5)];
     if (NEXT(10) == 0) s->owes = NEXT(3) == 0;
     if (NEXT(20) == 0) s->slow = NEXT(3) == 0;
+    if (NEXT(20) == 0) s->doubts = NEXT(4);
     if (often && NEXT(50) == 0) gives = 1; /* nobody comes until nobody stands in line, then some into the rings or the hand, and the running task gives its turn */
     if (gives && !s->ready && NEXT(4) != 0) { what = busy; how = 4 + how % 4; }
     else if (gives) what = s->ready ? -1 : -2;
@@ -1645,10 +1654,11 @@ int32_t pion_aio_test_ring_places(uint64_t seed, int32_t steps) {
       continue;
     }
     /* Somebody has a turn. */
-    int32_t nled = s->nled, odd = s->odd;
+    int32_t nled = s->nled, odd = s->odd, doubts = s->doubts, known = NEXT(3) == 0; /* the turn before was measured, and so when this one begins */
     int64_t owes = s->owes;
     UNASK(s, 0);
     SWITCHED(s);
+    if (known) { s->turn_at = s->switches + 1; s->turn_from = 1; }
     fiber *held = soon_of(s), *x = sched_next(s, are_long);
     if (held) { at[held - f].in = held->queued ? LINE : RING; at[held - f].came = came += 2; }
     int32_t before = 0;
@@ -1669,7 +1679,10 @@ int32_t pion_aio_test_ring_places(uint64_t seed, int32_t steps) {
     HOLDS(x == (s->ready && s->ready->led ? NULL : goes ? quick : due ? first : NULL));
     if (x) {
       HOLDS(x->led == (goes && (x != first || !due)) && s->nled == (x->led ? nled + 1 : s->fewer));
-      HOLDS(x->is_long == at[x - f].slow && (!x->is_long || (s->turn_at == s->switches + 1 && ARE_LONG(s)))); /* so it is measured */
+      int doubted = x->led && !x->is_long && doubts, measured = x->is_long || doubted;
+      HOLDS(x->is_long == at[x - f].slow && s->doubts == doubts - doubted);
+      HOLDS((s->turn_at == s->switches + 1) == (known || measured) && UNASKED(s) == (x->is_long ? LONG_TURNS + TURN - 1 : doubted ? TURN - 1 : 0)); /* only one that took long makes this a thread with long turns */
+      if (measured) HOLDS(known ? s->turn_from == 1 && s->owes == owes : s->turn_from == turns_now() && !s->owes);
     } else if (s->ready) {
       x = ready_take(s, 1);
       HOLDS(at[x - f].in == FRONT || at[x - f].came == line);

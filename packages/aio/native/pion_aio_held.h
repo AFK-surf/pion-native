@@ -426,7 +426,7 @@ static int helm_takes(const sched *whose, int64_t call, int needs_ring) {
     s->first.shadow = __tsan_get_current_fiber();
 #endif
     s->fp = s->first.fp = fp_now(); /* the idler goes first and gives the thread its own tid, but it has no controls */
-    s->since = s->turns_from = s->row_from = s->lap.since = 0; /* what was measured was measured there */
+    s->since = s->turns_from = s->row_from = s->lap.since = s->looked_at = 0; /* what was measured was measured there */
     stack_begins(s);
     s->runs = &t_task;
     s->cur = &s->first;

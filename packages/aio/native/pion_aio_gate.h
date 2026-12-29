@@ -43,11 +43,6 @@ typedef struct {
 #endif
 /* A wait from which a task may come back on another thread, and all behind it that asks for the thread: `pion_aio_move.h`. */
 #define AWAY JUMP
-#if defined(__x86_64__)
-#define relax() __builtin_ia32_pause()
-#else
-#define relax() __asm__ volatile("yield")
-#endif
 #ifdef PION_AIO_TESTING /* what the others do until they are stopped a test does right there */
 static void gap(int32_t at);
 #define STOPS(call) (gap(31), (call))

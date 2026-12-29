@@ -3995,7 +3995,7 @@ static void test_fiber_among_pairs(int64_t io, int n, int all) {
 }
 /* The table has room only for this Io and four tasks. Three threads each hold a closed slot when the fourth
  * opens its task. All four places must still be available to a caller that needs them. */
-int32_t pion_aio_test_saved(void);
+int32_t pion_aio_test_saved(void), pion_aio_test_trays(int64_t *records);
 static void took_turn(fjob *j) { j->got++; }
 static void *holds_slot(void *p) {
   fjob *j = p;
@@ -4008,7 +4008,16 @@ static void *holds_slot(void *p) {
   pion_aio_group_exit();
   return NULL;
 }
+static void take_four(int64_t other[4]) {
+  for (int i = 0; i < 4; i++) {
+    other[i] = pion_aio_fake_open(NULL, 0, 1);
+    CHECK(other[i] > 0);
+  }
+  IS(pion_aio_test_saved(), 0);
+  IS(pion_aio_test_open_handles(), (1 << 20) - 1);
+}
 static void test_fiber_slots(void) {
+  int trays = pion_aio_test_trays(NULL);
   int64_t io = pion_aio_open(PION_AIO_FIBERS, 4);
   CHECK(io > 0);
   pthread_t th[3];
@@ -4041,12 +4050,7 @@ static void test_fiber_slots(void) {
   IS(j.got, 2);
 
   int64_t other[4];
-  for (int i = 0; i < 4; i++) {
-    other[i] = pion_aio_fake_open(NULL, 0, 1);
-    CHECK(other[i] > 0);
-  }
-  IS(pion_aio_test_saved(), 0);
-  IS(pion_aio_test_open_handles(), all);
+  take_four(other);
   fbegin(io, &j, fjob_run);
   IS(j.id, -ENFILE);
   for (int i = 0; i < 3; i++) {
@@ -4057,16 +4061,25 @@ static void test_fiber_slots(void) {
   fgo(&j);
   IS(pion_aio_check(io), 0);
   IS(j.got, 3);
-  IS(pion_aio_test_saved(), 1);
-  IS(pion_aio_sleep(io, 2), 0);
-  IS(pion_aio_test_saved(), 0); /* given back before the thread slept */
-  fgo(&j);
+  for (int left = 0; left < 2; left++) { /* it lies there while the thread sleeps, and at the Io from one group to the next */
+    old = j.id;
+    IS(pion_aio_test_saved(), 1);
+    if (left) { pion_aio_group_exit(); IS(pion_aio_test_saved(), 1); IS(pion_aio_group_enter(io), 0); }
+    else IS(pion_aio_sleep(io, 2), 0);
+    IS(pion_aio_test_saved(), 1);
+    fgo(&j);
+    IS(j.id, old + (1 << 20));
+    IS(pion_aio_check(io), 0);
+    IS(j.got, 4 + left);
+  }
   pion_aio_group_exit();
-  IS(j.got, 4);
-  IS(pion_aio_test_saved(), 0);
+  IS(pion_aio_test_saved(), 1);
   IS(pion_aio_test_open_handles(), all - 4);
+  take_four(other); /* from there, too */
+  for (int i = 0; i < 4; i++) IS(pion_aio_shutdown(other[i]), 0);
   IS(pion_aio_shutdown(io), 0);
   IS(pion_aio_test_open_handles(), all - 5);
+  IS(pion_aio_test_trays(NULL), trays);
 }
 #define SLOT_OF(h) ((h) & ((1 << 20) - 1))
 /* One thread keeps the slots of its tasks for the next ones and takes them from the end. Another one fills the table, which
@@ -4118,21 +4131,155 @@ static void test_fiber_slots_taken(void) {
 static void test_fiber_slots_closing(void) {
   int64_t io = pion_aio_open(PION_AIO_FIBERS, 4);
   CHECK(io > 0);
+  int kept = pion_aio_test_saved(), trays = pion_aio_test_trays(NULL); /* by the Io that all tests here have */
   fjob j = {.f = took_turn, .io = io}, of = {.io = io};
   IS(pion_aio_group_enter(io), 0);
   fgo(&j);
   IS(pion_aio_check(io), 0);
-  IS(pion_aio_test_saved(), 1);
+  IS(pion_aio_test_saved(), kept + 1);
   pthread_t t;
   CHECK(!pthread_create(&t, NULL, shuts, &of));
   UNTIL(pion_aio_check(io) == PION_AIO_E_CLOSED);
-  IS(pion_aio_test_saved(), 1);
+  IS(pion_aio_test_saved(), kept + 1);
   fbegin(io, &j, fjob_run);
   IS(j.id, PION_AIO_E_CLOSED);
-  IS(pion_aio_test_saved(), 1); /* it is back */
+  IS(pion_aio_test_saved(), kept + 1); /* it is back */
+  CHECK(!pthread_join(t, NULL)); /* the Io is over, and only then this group ends */
   pion_aio_group_exit();
-  CHECK(!pthread_join(t, NULL));
   IS(j.got, 1);
+  IS(pion_aio_test_trays(NULL), trays);
+  IS(pion_aio_test_saved(), kept);
+}
+/* Whoever starts tasks need not run them, and with `Auto` it never does. Yet what is left of one serves the next, however many begin and wherever they end: a record is made
+ * only when whoever starts one has none left, nor has the Io a full tray. So all there are belong to tasks that are not over, or lie at a thread, `ON_TRAY` at most.
+ * Only one that kept its thread takes its own along: where the system holds up threads there are some of these. */
+enum { RECORDS = 500, ON_TRAY = 64, TRAYS = 16 };
+static void naps_maybe(fjob *j) { if (j->a) IS(pion_aio_sleep(j->io, 1), 0); j->got++; }
+static void test_records_few(int64_t io, int threads, int may_be_held) {
+  static fjob j[RECORDS];
+  int64_t from, made;
+  int trays = pion_aio_test_trays(&from);
+  CHECK(io > 0);
+  for (int round = 0; round < TIMES(40, 10); round++) {
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < RECORDS; i++) { j[i] = (fjob){.f = naps_maybe, .io = io, .a = round & 1}; fgo(&j[i]); }
+    pion_aio_group_exit();
+    for (int i = 0; i < RECORDS; i++) IS(j[i].got, 1);
+  }
+  IS(pion_aio_shutdown(io), 0);
+  IS(pion_aio_test_trays(&made), trays);
+  if (getenv("SHOW")) fprintf(stderr, "%lld records for %d tasks, %d at once\n", (long long)(made - from), RECORDS * TIMES(40, 10), RECORDS);
+  CHECK(made - from <= RECORDS + threads * ON_TRAY + (may_be_held ? RECORDS : 0));
+}
+/* However many there were at once, an Io keeps no more than `TRAYS` full ones: the table and the system have the rest again. */
+static void test_trays_few(void) {
+  enum { MANY = (TRAYS + 4) * ON_TRAY };
+  static fjob j[MANY];
+  int kept = pion_aio_test_saved(), trays = pion_aio_test_trays(NULL);
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, MANY);
+  CHECK(io > 0);
+  for (int round = 0; round < 2; round++) {
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < MANY; i++) { j[i] = (fjob){.f = sleeps, .io = io}; fgo(&j[i]); }
+    IS(pion_aio_group_cancel(io), 0);
+    pion_aio_group_exit();
+    for (int i = 0; i < MANY; i++) IS(j[i].got, PION_AIO_E_CANCELED);
+    IS(pion_aio_test_saved(), kept + TRAYS * ON_TRAY);
+    IS(pion_aio_test_trays(NULL), trays + TRAYS);
+  }
+  IS(pion_aio_shutdown(io), 0);
+  IS(pion_aio_test_saved(), kept);
+  IS(pion_aio_test_trays(NULL), trays);
+}
+/* The same where each thread that leaves has one with a little on it. */
+static struct { _Atomic int in, go; } g_leavers;
+static void *leaves_one(void *p) {
+  fjob j = {.f = took_turn, .io = *(int64_t *)p};
+  IS(pion_aio_group_enter(j.io), 0);
+  fgo(&j);
+  IS(pion_aio_check(j.io), 0);
+  IS(j.got, 1);
+  atomic_fetch_add(&g_leavers.in, 1);
+  UNTIL(atomic_load(&g_leavers.go));
+  pion_aio_group_exit();
+  return p;
+}
+static void test_trays_left(void) {
+  pthread_t t[TRAYS + 3];
+  int kept = pion_aio_test_saved(), trays = pion_aio_test_trays(NULL);
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 100);
+  CHECK(io > 0);
+  atomic_store(&g_leavers.in, 0);
+  atomic_store(&g_leavers.go, 0);
+  for (int i = 0; i < TRAYS + 3; i++) CHECK(!pthread_create(&t[i], NULL, leaves_one, &io));
+  UNTIL(atomic_load(&g_leavers.in) == TRAYS + 3);
+  IS(pion_aio_test_saved(), kept + TRAYS + 3);
+  IS(pion_aio_test_trays(NULL), trays + TRAYS + 3);
+  atomic_store(&g_leavers.go, 1);
+  for (int i = 0; i < TRAYS + 3; i++) CHECK(!pthread_join(t[i], NULL));
+  IS(pion_aio_test_saved(), kept + TRAYS);
+  IS(pion_aio_test_trays(NULL), trays + TRAYS);
+  IS(pion_aio_shutdown(io), 0);
+  IS(pion_aio_test_saved(), kept);
+  IS(pion_aio_test_trays(NULL), trays);
+}
+/* Somebody is just about to cancel a task as that ends. Until this one has gone nobody else gets what is left of it, or the cancel would hit the next task there. And it
+ * may last until the group and the Io are over. `later`: the task is not the first one that is over at this thread, which has a tray by then. */
+static struct { _Atomic int in, go; } g_pin;
+static _Thread_local int t_pins;
+static void stays_with_pin(int32_t at) {
+  if (at != 2 || !t_pins) return;
+  atomic_store(&g_pin.in, 1);
+  UNTIL(atomic_load(&g_pin.go));
+}
+static void *cancels_pinned(void *p) {
+  t_pins = 1;
+  pion_aio_task_cancel(*(_Atomic int64_t *)p);
+  return p;
+}
+static void is_no_cancel(fjob *j) { j->got = 1 + pion_aio_check(j->io); }
+static void test_record_pinned(int outlives, int later) {
+  int kept = pion_aio_test_saved(), trays = pion_aio_test_trays(NULL), handles = pion_aio_test_open_handles();
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 4);
+  fjob j[2] = {{.f = is_no_cancel, .io = io}, {.f = is_no_cancel, .io = io}};
+  pthread_t t;
+  CHECK(io > 0);
+  atomic_store(&g_pin.in, 0);
+  atomic_store(&g_pin.go, 0);
+  pion_aio_test_gap(stays_with_pin);
+  IS(pion_aio_group_enter(io), 0);
+  if (later) {
+    fjob first = {.f = took_turn, .io = io};
+    fgo(&first);
+    IS(pion_aio_check(io), 0);
+    IS(first.got, 1);
+    IS(pion_aio_test_saved(), kept + 1);
+  }
+  fgo(&j[0]);
+  CHECK(!pthread_create(&t, NULL, cancels_pinned, &j[0].id));
+  UNTIL(atomic_load(&g_pin.in));
+  while (!j[0].got) IS(pion_aio_check(io), 0);
+  IS(j[0].got, 1);
+  IS(pion_aio_test_saved(), kept);
+  fgo(&j[1]);
+  CHECK(SLOT_OF(j[1].id) != SLOT_OF(j[0].id));
+  if (!outlives) {
+    atomic_store(&g_pin.go, 1);
+    CHECK(!pthread_join(t, NULL));
+  }
+  pion_aio_group_exit();
+  IS(j[1].got, 1);
+  IS(pion_aio_test_saved(), kept + 1);
+  IS(pion_aio_shutdown(io), 0);
+  IS(pion_aio_test_saved(), kept); /* the Io gives back what it kept there and then, also while somebody still has it */
+  IS(pion_aio_test_trays(NULL), trays);
+  if (outlives) {
+    IS(pion_aio_test_open_handles(), handles + 1);
+    atomic_store(&g_pin.go, 1);
+    CHECK(!pthread_join(t, NULL));
+  }
+  pion_aio_test_gap(NULL);
+  IS(pion_aio_test_open_handles(), handles);
 }
 /* Tasks of two callers that round in opposite ways start others on the threads they share. So a slot there, and the record
  * that goes with it, serves both by turns, and each task rounds as whoever started it all the same. */
@@ -4379,6 +4526,8 @@ static void test_fibers_by_turns(int64_t io) {
   RUN(test_fiber_stacks(io));
   RUN(test_own_ends());
   if (ON_MAC) return; /* the rest takes the same steps there as on Linux */
+  RUN(test_records_few(pion_aio_open(PION_AIO_FIBERS, 1000), 1, 0));
+  RUN(test_trays_few());
   RUN(test_fiber_crews(io, TIMES(0, 100000), 0, COMPUTES)); /* 0, as it is by itself, makes ten times as many turns */
 #if TIMES(1, 0) /* a sanitizer has seen each kind now */
   RUN(test_fiber_crews(io, 100000, 0, EATS));
@@ -4476,6 +4625,8 @@ static void test_fibers(void) {
   if (!g_again) RUN(test_released_locked());
 #endif
   RUN(test_fiber_slots_closing());
+  for (int i = 0; i < 4; i++) RUN(test_record_pinned(i & 1, i >> 1));
+  if (!g_again) RUN(test_trays_left());
   RUN(test_own(io));
   RUN(test_own_outside(io));
   RUN(test_own_body(io));
@@ -6892,6 +7043,7 @@ static void test_cores_all(int64_t io) {
   RUN(test_soft(io));
   ALWAYS(test_chan_answers(io));
   if (g_again) return; /* the rest is among the tasks themselves */
+  RUN(test_records_few(pion_aio_open(PION_AIO_FIBERS, 1000), g_cores, 1));
   RUN(test_chan_by_chance(io, 0)); /* one whom a plain thread wakes goes on at its own thread, also if that computes */
   RUN(test_cores_spread(io));
   RUN(test_cores_ahead(io));

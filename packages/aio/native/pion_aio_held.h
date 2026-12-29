@@ -502,7 +502,7 @@ static AWAY stack *held_ends(void) {
 #endif
   if (me->waited) { /* as in `here_drop`, but which seats that one has is its own affair */
     sched *s = atomic_load(&me->on);
-    pthread_mutex_lock(&s->mu);
+    lock_soon(&s->mu);
     here_left(s, me);
     pthread_mutex_unlock(&s->mu);
   }
@@ -511,8 +511,8 @@ static AWAY stack *held_ends(void) {
   stack *k = me->stack;
   h->held = NULL;
   h->drops = k;
-  free(me);
-  if (g) task_gone(g); /* from here on the Io may be over, and all that it had */
+  record_left(&record_of(me)->t, NULL);
+  task_gone(g); /* from here on the Io may be over, and all that it had */
   return k;
 }
 static JUMP PLAIN void held_over(void) {

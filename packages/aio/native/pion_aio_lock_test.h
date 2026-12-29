@@ -4,7 +4,7 @@ void pion_aio_test_lock_times(int64_t comes, int64_t kept, int64_t stays, int64_
 int32_t pion_aio_test_kept(void);
 int64_t pion_aio_test_locks_seen(void);
 int64_t pion_aio_test_lock_in_vain(void *m);
-void pion_aio_test_with_shard(void *m, void (*f)(void));
+void pion_aio_test_with_shard(void *m, void (*f)(void)), pion_aio_test_finds_taken(void (*f)(int32_t sleeps));
 void pion_aio_test_no_line(void);
 #define AN_HOUR (INT64_C(3600) * 1000000000)
 enum { LINE_MOST = 1 << 16 };
@@ -967,23 +967,48 @@ static void test_lock_by_chance(int64_t io) {
   pion_aio_test_fair(500000, 1);
   pion_aio_test_lock_times(-1, -1, -1, -1);
 }
-/* Whoever finds taken what guards a line tries it for a moment (`shard_lock`), and then waits until it is free. */
-static struct { _Atomic int in, over; } g_shut;
+/* Whoever finds one of the library's own locks taken, here what guards a line, tries it for a moment (`lock_soon`): so it has it as soon as the other one is through, and does not
+ * go to sleep for that. When that one `stays` it does, and then waits until the lock is free. Windows does the same by itself, and tells nobody. */
+static struct { _Atomic int in, goes, gone; int stays, tried, slept; } g_shut;
+static _Thread_local int t_wants_it;
+static void finds_it_shut(int32_t sleeps) {
+  if (!t_wants_it) return;
+  if (sleeps) g_shut.slept++;
+  else g_shut.tried++;
+  if (g_shut.stays && !sleeps) return;
+  atomic_store(&g_shut.goes, 1);
+  UNTIL(g_shut.stays || atomic_load(&g_shut.gone));
+}
 static void stays_in_there(void) {
   atomic_store(&g_shut.in, 1);
+#ifdef _WIN32
   usleep(3000);
-  atomic_store(&g_shut.over, 1);
+  atomic_store(&g_shut.goes, 1);
+#endif
+  UNTIL(atomic_load(&g_shut.goes));
 }
-static void *shuts_line(void *p) { pion_aio_test_with_shard(&g_line.m, stays_in_there); return p; }
-static void test_lock_shard(void) {
+static void *shuts_line(void *p) {
+  pion_aio_test_with_shard(&g_line.m, stays_in_there);
+  atomic_store(&g_shut.gone, 1);
+  return p;
+}
+static void test_lock_shard(int stays) {
   pthread_t t;
-  atomic_store(&g_shut.in, 0);
-  atomic_store(&g_shut.over, 0);
+  memset(&g_shut, 0, sizeof g_shut);
+  g_shut.stays = stays;
+  pion_aio_test_finds_taken(finds_it_shut);
   CHECK(!pthread_create(&t, NULL, shuts_line, NULL));
   UNTIL(atomic_load(&g_shut.in));
+  t_wants_it = 1;
   IS(pion_aio_test_lock_line(&g_line.m, NULL, NULL), 0);
-  CHECK(atomic_load(&g_shut.over));
+  t_wants_it = 0;
+  CHECK(atomic_load(&g_shut.goes));
   CHECK(!pthread_join(t, NULL));
+  pion_aio_test_finds_taken(NULL);
+#ifndef _WIN32
+  IS(g_shut.slept, stays);
+  CHECK(stays ? g_shut.tried >= 4 : g_shut.tried == 1);
+#endif
 }
 static void test_locks(int64_t io) {
   if (g_cores > 1) RUN(test_lock_along(io));
@@ -1023,6 +1048,7 @@ static void test_locks_of_one(int64_t io) {
   RUN(test_lock_in_vain(1));
   RUN(test_lock_released(io));
   RUN(test_lock_first(io));
-  RUN(test_lock_shard());
+  RUN(test_lock_shard(0));
+  RUN(test_lock_shard(1));
   test_locks(io);
 }

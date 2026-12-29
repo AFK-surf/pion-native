@@ -240,7 +240,7 @@ static fiber **fresh_for(seat *v, const seat *by, fiber **before) {
 static int lies_for(seat *v, const seat *by) {
   if (!atomic_load(&v->nfresh) || (!by->hired && !atomic_load(&by->away))) return 0;
   fiber *before;
-  pthread_mutex_lock(&v->mu);
+  lock_soon(&v->mu);
   int yes = *fresh_for(v, by, &before) != NULL;
   pthread_mutex_unlock(&v->mu);
   return yes;
@@ -251,7 +251,7 @@ static void taken_over(fiber *f) {
 }
 static fiber *fresh_take(seat *v, const seat *by) {
   fiber *before;
-  pthread_mutex_lock(&v->mu);
+  lock_soon(&v->mu);
   fiber **at = fresh_for(v, by, &before), *f = *at;
   if (f) {
     seat *root = f->of->in->root;
@@ -782,7 +782,7 @@ static void sched_rests(sched *s, int yes) {
   rest_over(s);
   if (!s->talks) atomic_store(&s->rests, 0);
   else {
-    pthread_mutex_lock(&s->mu);
+    lock_soon(&s->mu);
     atomic_store(&s->rests, 0);
     pthread_mutex_unlock(&s->mu);
     if (atomic_load(&s->posted)) sched_posted(s, NULL); /* what came last */
@@ -925,7 +925,7 @@ static int32_t fresh_add(seat *v, fiber *f, int waits) {
   f->lone = waits; /* it is this thread that sees to it, when it takes it */
 #endif
   HANDS(io, 1);
-  pthread_mutex_lock(&v->mu);
+  lock_soon(&v->mu);
   if (v->fresh) v->fresh_last->next = f;
   else v->fresh = f;
   v->fresh_last = f;
@@ -1120,7 +1120,7 @@ static int seat_look(seat *w, int single) {
 /* `f` lay in the hand of that thread just now. 1: it is the caller's, who has the Io's lock, so that thread is there. */
 static int soon_rob(sched *from, fiber *f) {
   if (!HALTS) return atomic_compare_exchange_strong(&from->soon, &(fiber *){f}, NULL);
-  pthread_mutex_lock(&from->mu);
+  lock_soon(&from->mu);
   int mine = 0;
   if (!atomic_load(&from->robbed)) { /* else that thread did not see yet that somebody has it, from another Io of its */
     atomic_store(&from->robbed, f);
@@ -1210,7 +1210,7 @@ static int woken_look(seat *w) {
   if (n) {
     sched *from = atomic_load(&got[0]->on);
     POST_GAP();
-    pthread_mutex_lock(&from->mu);
+    lock_soon(&from->mu);
     for (int32_t i = 0; i < n; i++) {
       here_left(from, got[i]);
       atomic_store(&got[i]->on, me); /* before the task looks whether it was canceled, see `fiber_tell` */

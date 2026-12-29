@@ -195,18 +195,6 @@ static AWAY void fiber_wait(fiber *me, int soft) {
   atomic_store_explicit(&me->loose, 0, memory_order_relaxed); /* a wake may have come before it was `left` */
 }
 static shard *shard_of(const void *at) { return &g_shards[share_of(at)]; }
-/* Whoever has it is soon done. But when one thread hands a `Mutex` to another, both want it at the same moment: the one that let go of the `Mutex`, to see who is next, and
- * the one that got it, to leave the line. Whoever finds a `pthread_mutex_t` taken sleeps at once, and to be woken takes longer than all the rest of such a turn. So it is
- * tried for a moment first. */
-static void shard_lock(shard *h) {
-  for (int i = 0; (pthread_mutex_trylock)(&h->mu); i++) {
-    if (i == 100) { (pthread_mutex_lock)(&h->mu); return; }
-    for (int k = 0; k < 4; k++) relax();
-  }
-}
-#if defined(PION_AIO_TESTING) && !defined(_WIN32)
-#define shard_lock(h) (lock_in_order(&(h)->mu, "h->mu"), shard_lock(h))
-#endif
 
 /* With the shard's lock: where the ring of those hangs, or belongs. However many wait for the same, nobody goes past them:
  * each one lies on another stack, and a thousand steps from one to the next take 0.1 ms. */
@@ -359,7 +347,7 @@ static void waits_forked(void) {
 #endif
 /* Whether somebody woke it: then it has to use that, or tell the next one. */
 static AWAY int park_off(shard *h, parked *p) {
-  shard_lock(h);
+  lock_soon(&h->mu);
   int32_t woken = p->woken;
   if (!woken) ring_drop(ring_at(h, p->at, p->what), p);
   pthread_mutex_unlock(&h->mu);
@@ -384,7 +372,7 @@ static int32_t turn_wait(slot *s, task *t, int64_t deadline) { /* 0: it is this 
   shard *h = shard_of(s);
   for (;;) {
     parked p;
-    shard_lock(h);
+    lock_soon(&h->mu);
     int free = !s->asked;
     s->asked = 1;
     if (!free) park_on(h, &p, s, TO_ACCEPT, NULL);
@@ -403,7 +391,7 @@ static int32_t turn_wait(slot *s, task *t, int64_t deadline) { /* 0: it is this 
 static void turn_over(slot *s) {
   shard *h = shard_of(s);
   io_t *call = NULL;
-  shard_lock(h);
+  lock_soon(&h->mu);
   INSIDE(1);
   s->asked = (uint8_t)wake_from(h, s, TO_ACCEPT, &call);
   INSIDE(-1);
@@ -427,7 +415,7 @@ static void owned_add(shard *h, const void *at, const void *by) {
 static int owned_take(const void *at, const void *by) {
   shard *h = shard_of(at);
   int had = 0;
-  shard_lock(h);
+  lock_soon(&h->mu);
   for (owned **x = &h->owned; *x; x = &(*x)->next)
     if ((*x)->at == at && (*x)->by == by) {
       owned *gone = *x;
@@ -451,7 +439,7 @@ QUICK int owned_drop(const void *at, const void *by) { return atomic_load(&g_own
 static int mutex_ours(const void *m, const fiber *f) {
   if (f->as) return 1;
   shard *h = shard_of(m);
-  shard_lock(h);
+  lock_soon(&h->mu);
   owned *x = owned_find(h, m);
   int mine = x ? x->by == f : f == &t_sched->first;
   pthread_mutex_unlock(&h->mu);
@@ -602,7 +590,7 @@ static io_t *line_calls(parked *first, int64_t now) {
 static AWAY void next_called(shard *h, const void *m) { /* somebody has let go of it */
   CALL_HERE();
   io_t *call = NULL;
-  shard_lock(h);
+  lock_soon(&h->mu);
   INSIDE(1);
   parked *first = *ring_at(h, m, TO_LOCK);
   if (first) {
@@ -633,7 +621,7 @@ static void locks_seen(void) {
   for (int i = 0; LOOKS_AT_LOCKS() && i < SHARED; i++) {
     shard *h = &g_shards[i];
     if (!atomic_load(&h->waiting)) continue;
-    shard_lock(h);
+    lock_soon(&h->mu);
     INSIDE(1);
     int64_t now = now_ns();
     for (int j = 0; j < QUEUES; j++) for (parked *first = g_queues[i][j]; first; first = first->beside)
@@ -653,7 +641,7 @@ QUICK int some_called(const sched *s) { return __builtin_expect(s && atomic_load
 static AWAY int32_t mutex_asks(void *m, int64_t *v) {
   if (!is_sure(m) && !gives_way(1)) return pion_mutex_try_lock(m, v);
   shard *h = shard_of(m);
-  shard_lock(h);
+  lock_soon(&h->mu);
   const parked *first = *ring_at(h, m, TO_LOCK);
   int32_t got = pion_mutex_try_lock(m, v);
   if (got == 1 && first && is_kept(first, NULL)) {
@@ -673,7 +661,7 @@ int32_t pion_aio_test_lock_line(void *m, int32_t *called, int32_t *sure);
 int32_t pion_aio_test_lock_line(void *m, int32_t *called, int32_t *sure) {
   shard *h = shard_of(m);
   int32_t n = 0, woken = 0;
-  shard_lock(h);
+  lock_soon(&h->mu);
   const parked *first = *ring_at(h, m, TO_LOCK), *p = first;
   if (first) do n++, woken += p->woken; while ((p = p->next) != first);
   if (called) *called = woken;
@@ -684,7 +672,7 @@ int32_t pion_aio_test_lock_line(void *m, int32_t *called, int32_t *sure) {
 void pion_aio_test_with_shard(void *m, void (*f)(void)); /* `f` runs with what guards the line for this lock */
 void pion_aio_test_with_shard(void *m, void (*f)(void)) {
   shard *h = shard_of(m);
-  shard_lock(h);
+  lock_soon(&h->mu);
   f();
   pthread_mutex_unlock(&h->mu);
 }
@@ -694,7 +682,7 @@ int64_t pion_aio_test_lock_in_vain(void *m) {
   shard *h = shard_of(m);
   next_called(h, m);
   for (;; pause_us(20)) {
-    shard_lock(h);
+    lock_soon(&h->mu);
     const parked *first = *ring_at(h, m, TO_LOCK);
     int64_t near = first->woken ? -1 : first->near;
     pthread_mutex_unlock(&h->mu);
@@ -734,7 +722,7 @@ static int mutex_has(shard *h, parked *p, cv *bed, void *m, int64_t *v) {
 static AWAY void park_over(parked *p) { /* by one that got it by itself, or waits another way from here on. Whoever waits behind it is called once it lets go of the lock */
   if (!p->at) return;
   shard *h = shard_of(p->at);
-  shard_lock(h);
+  lock_soon(&h->mu);
   lock_served(h, p);
   pthread_mutex_unlock(&h->mu);
 }
@@ -751,7 +739,7 @@ static AWAY int thread_gets(void *m, int64_t *v) {
   int has;
   cv_init(&bed);
   do {
-    shard_lock(h);
+    lock_soon(&h->mu);
     has = mutex_has(h, &p, &bed, m, v);
     /* Nobody may let go of the lock any more, so that nobody calls this one. So it looks for itself now and then, ever more seldom. */
     for (int64_t looks = LOCK_LOOKS; !has && !p.woken; looks *= 2) {
@@ -802,7 +790,7 @@ static AWAY int mutex_stays(shard *h, parked *p, void *m, int64_t *v) {
 #endif
   int64_t now = now_ns();
   if (now - p->called < LOCK_COMES) return 0;
-  shard_lock(h);
+  lock_soon(&h->mu);
   parked *first = *ring_at(h, m, TO_LOCK);
   const parked *to = next_one(first); /* or one before it that came in vain, too: whoever lets go of the lock calls that one, and must not find this one here in its place */
   int next = !to || p->nth <= to->nth;
@@ -832,7 +820,7 @@ static AWAY int mutex_wait(void *m, fiber *f, int64_t *v) { /* 0: it goes on wit
     if (f->as && (has = mutex_looks(m, v))) break;
     if (p.woken && (has = mutex_stays(h, &p, m, v))) break;
     gap(0);
-    shard_lock(h);
+    lock_soon(&h->mu);
     has = mutex_has(h, &p, NULL, m, v);
     pthread_mutex_unlock(&h->mu);
     if (has) break;
@@ -876,7 +864,7 @@ static AWAY int64_t mutex_marked(void *m, fiber *f) {
   int64_t v;
   if (!mutex_get(m, &v)) return __real_pion_mutex_lock(m);
   shard *h = shard_of(m);
-  shard_lock(h);
+  lock_soon(&h->mu);
   owned_add(h, m, f);
   pthread_mutex_unlock(&h->mu);
   return v;
@@ -966,7 +954,7 @@ void __wrap_pion_mutex_set(void *m, int64_t v) {
 void __wrap_pion_scope_spawn(void *scope, void (*fn)(void *), void *env) {
   if (HAS_TASKS()) {
     shard *h = shard_of(scope);
-    shard_lock(h);
+    lock_soon(&h->mu);
     if (!owned_find(h, scope)) owned_add(h, scope, NULL);
     pthread_mutex_unlock(&h->mu);
   }

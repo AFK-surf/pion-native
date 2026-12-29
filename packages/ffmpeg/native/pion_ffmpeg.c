@@ -2893,7 +2893,7 @@ typedef struct reader {
     int video_draining; // 1 while draining `video.ctx` before flushing for `edit_pkt`
     int avi_next; // index of the next picture during a straight read
     int64_t avi_first; // position of the picture FFmpeg dated at zero on opening
-    int64_t avi_gap; // empty picture chunks counted a second time after a seek
+    int64_t avi_gap[64]; // of each of the first 64 streams: empty picture chunks counted a second time after a seek
     int mov_rewind; // 0: usual seek, -1: note the first packet, >0: its stream index plus one
     int video_multi_edit; // 1 = MOV/MP4 video track has >=2 non-empty `elst` entries, 0 = single-piece, -1 = unknown
     int64_t video_pkt_dts; // dts of the last video packet sent to `video.ctx`; AV_NOPTS_VALUE = none
@@ -3179,10 +3179,11 @@ static int avi_delay(const reader_t *r, const AVStream *st) {
 // some empty picture chunks which the video index already counted. Find the extra ticks once at the
 // first indexed picture. The AVI index points to the eight-byte header, the packet to its contents.
 static void avi_time(reader_t *r, AVPacket *pkt) {
-    if (r->avi_gap == AV_NOPTS_VALUE) {
+    int64_t *gap = &r->avi_gap[pkt->stream_index];
+    if (*gap == AV_NOPTS_VALUE) {
         AVStream *st = r->fmt->streams[pkt->stream_index];
         int lo = 0, hi = avformat_index_get_entries_count(st);
-        r->avi_gap = 0;
+        *gap = 0;
         while (lo < hi && pkt->pos >= 8) {
             int mid = lo + (hi - lo) / 2;
             const AVIndexEntry *e = avformat_index_get_entry(st, mid);
@@ -3192,19 +3193,19 @@ static void avi_time(reader_t *r, AVPacket *pkt) {
                 hi = mid;
             } else {
                 if (e->size == pkt->size && e->timestamp >= 0 && e->timestamp < pkt->dts) {
-                    r->avi_gap = pkt->dts - e->timestamp;
+                    *gap = pkt->dts - e->timestamp;
                 }
                 break;
             }
         }
     }
-    pkt->dts -= r->avi_gap;
+    pkt->dts -= *gap;
     // For MPEG-1 a first read may give this picture time zero where a
     // rewind gives no PTS. Keep its place on the original clock.
     if (pkt->dts == 0 && pkt->pos > 0 && pkt->pts == AV_NOPTS_VALUE && pkt->pos == r->avi_first) {
         pkt->pts = 0;
     } else if (pkt->pts != AV_NOPTS_VALUE) {
-        pkt->pts = av_sat_sub64(pkt->pts, r->avi_gap);
+        pkt->pts = av_sat_sub64(pkt->pts, *gap);
     }
 }
 
@@ -3216,7 +3217,7 @@ static int read_next(reader_t *r, AVPacket *pkt) {
         if (r->mov_rewind < 0 && r->went == WENT_NOWHERE) {
             r->mov_rewind = pkt->stream_index + 1;
         }
-        if (r->avi_gap != 0 && pkt->stream_index == r->video.index && pkt->dts >= 0) {
+        if (pkt->stream_index < 64 && r->avi_gap[pkt->stream_index] != 0 && pkt->dts >= 0) {
             avi_time(r, pkt);
         } else if (pkt->dts == 0 && pkt->pts == 0 && r->went == WENT_NOWHERE && pkt->stream_index == r->video.index && is_avi(r)) {
             r->avi_first = pkt->pos;
@@ -4485,7 +4486,8 @@ static int32_t reader_setup(reader_t *r, const int64_t *cfg) {
     r->seek_key_pts = AV_NOPTS_VALUE;
     r->video_draining = 0;
     r->avi_next = 0;
-    r->avi_first = r->avi_gap = 0;
+    r->avi_first = 0;
+    memset(r->avi_gap, 0, sizeof(r->avi_gap));
     r->mov_rewind = 0;
     r->video_multi_edit = -1;
     reset_video_edit_jump(r);

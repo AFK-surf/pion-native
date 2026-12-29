@@ -500,6 +500,8 @@ fn ShareConnection::read_packet_idle(self : ShareConnection, w : World) -> Resul
     guard result is Ok(outputs) else { return Err(seep_err(seep::SeepError::Authentication)) }
     self.consume_outputs(w, outputs)?
   }
+  // The idle poll budget ends once application data is available.
+  if self.pending.length() > 0 { self.io.deadline_ms = self.io.deadline_ms.max(monotonic_ms() + 5000L) }
   Ok(Some(self.read_packet(w)?))
 }
 

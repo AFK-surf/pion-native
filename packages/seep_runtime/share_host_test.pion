@@ -409,6 +409,8 @@ test "share host idle receive preserves connection for subsequent block request"
       let peer = share_result(host.connect(w, .DirectTcp(fd), false))
       let ev_idle_serve = share_result(host.receive(w, peer))
       expect(ev_idle_serve is Served, "serve requested block after guest idle waits, got " + share_event_name(ev_idle_serve))
+      let conn = share_result(host.connection(peer, 5000))
+      share_result(conn.write_packet(w, share_protocol_offer, offer.encode()))
       expect(done.recv() == Some(true), "guest finished")
       host.close(w)
     })
@@ -422,11 +424,23 @@ test "share host idle receive preserves connection for subsequent block request"
       expect(share_result(host.receive(w, peer, timeout_ms=80)) is Idle, "second idle receive")
       let manifest = share_manifest(payload.to_bytes())
       share_result(host.request_block(w, peer, seep::ShareBlockRef::{digest: manifest.digest, index: 0}))
-      let ev_idle_block = share_result(host.receive(w, peer, timeout_ms=2000))
+      let connection = share_result(host.connection(peer, 2000))
+      while connection.pending.length() == 0 { share_result(connection.read_tls(w)) }
+      // Model the idle window ending as the first application bytes arrive.
+      let idle_deadline = monotonic_ms() - 1L
+      connection.io.deadline_ms = idle_deadline
+      let ev_idle_block = share_result(host.receive_packet(w, connection, peer))
+      let packet_deadline = connection.io.deadline_ms
       expect(ev_idle_block is BlockStored(_), "receive block on same connection, got " + share_event_name(ev_idle_block))
       expect(share_result(store.read_blob_chunk(manifest.digest, 0, 0, 64)) == payload.to_bytes(), "block contents match")
+      let long_connection = share_result(host.connection(peer, 15000))
+      let long_deadline = long_connection.io.deadline_ms
+      let second = host.receive_packet(w, long_connection, peer)
+      let preserved = long_connection.io.deadline_ms == long_deadline
       let _ = done.send(true)
       host.close(w)
+      expect(second.is_ok() && preserved, "receiving does not shorten a 15-second deadline")
+      expect(packet_deadline > idle_deadline, "packet processing gets a fresh deadline after idle polling")
     })
   })
   cleanup_root(root_a)

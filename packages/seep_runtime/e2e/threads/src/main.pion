@@ -18,14 +18,7 @@ fn expect(cond : Bool, msg : String) -> Unit {
 }
 
 fn make_domain() -> seep::AppDomain {
-  match seep::AppDomain::new(
-    seep::SeepAppProfile::{
-      app_id: "example-notes",
-      major_version: 1,
-      invite_prefix: "EXM2",
-      legacy_invite_prefixes: ["EXRW", "EXRO"],
-    },
-  ) {
+  match seep::AppDomain::new(seep::SeepAppProfile::new("example-notes", 1, "EXM2")) {
     Ok(d) => d
     Err(_) => panic("domain")
   }

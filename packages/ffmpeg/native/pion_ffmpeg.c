@@ -7345,6 +7345,7 @@ static int avi_is_short(const AVStream *st, int64_t sound, int64_t to, const sig
 static int avi_go_back(reader_t *r, AVStream *st, int64_t sound, int64_t to, const sight_t *key) {
     int64_t tick = av_rescale_q(sound, AV_TIME_BASE_Q, st->time_base);
     forget_end(r);
+    r->went = WENT_ELSEWHERE;
     COUNT_SEEK();
     int rc = avformat_seek_file(r->fmt, st->index, INT64_MIN, tick, tick, AVSEEK_FLAG_ANY);
     rc = rc < 0 && r->lost == 0 ? avi_by_sound(r, sound) : rc;
@@ -7505,6 +7506,7 @@ static int audio_preroll_us(const reader_t *r, enum AVCodecID id) {
 
 // Where the sound of an AVI has to begin for what is `heard`. It picks the sound packet nearest the picture it
 // goes to. Allow half a packet for rounding and one before the cut for the overlap or filter history.
+// MP2 and AC-3 can lie across the chunks. Then the first packets are pieces of frames, which take room too.
 static int64_t avi_seek_us(const reader_t *r, const AVStream *video, int64_t ts, int64_t heard) {
     int64_t before = ts;
     for (int i = 0; i < r->n_audio; i++) {
@@ -7523,6 +7525,7 @@ static int64_t avi_seek_us(const reader_t *r, const AVStream *video, int64_t ts,
             samples = ctx->codec_id == AV_CODEC_ID_AAC ? 1024 : av_get_audio_frame_duration(ctx, 0);
         }
         int64_t lead = av_rescale_rnd(samples, 3 * AV_TIME_BASE / 2, ctx->sample_rate, AV_ROUND_UP);
+        lead = may_split_sound(r, ctx->codec_id) ? FFMAX(lead, audio_preroll_us(r, ctx->codec_id)) : lead;
         before = FFMIN(before, av_sat_sub64(heard, lead));
     }
     if (before == ts) {

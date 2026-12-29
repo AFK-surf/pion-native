@@ -12089,7 +12089,7 @@ static void avi_two(const char *path, const char *names, int64_t len, const int 
     int64_t both[PION_FFMPEG_RCFG_CELLS + 2] = {1, 1, 0, 0, 0, 0, 1, 0, 2, [PION_FFMPEG_RCFG_CELLS] = 1, 2};
     static uint8_t rgba[W * H * 4];
     static int16_t pcm[PER * 2], want[PER * 2], got[PER * 2];
-    int64_t w = writer(path, names, len, cfg), size = 0, info[16];
+    int64_t w = writer(path, names, len, cfg), info[16];
     CHECK(w > 0);
     for (int i = 0; i < FRAMES; i++) {
         paint(rgba, i);
@@ -12101,14 +12101,7 @@ static void avi_two(const char *path, const char *names, int64_t len, const int 
     }
     EQ(pion_ffmpeg_writer_finish(w), 0);
     EQ(pion_ffmpeg_writer_close(w), 0);
-    uint8_t *film = slurp(path, &size), *p = film;
-    for (int t = 0; t < 3; t++, p += 48) {
-        for (; memcmp(p, "strh", 4) != 0; p++) {
-        }
-        AV_WL32(p + 36, late[t]);
-    }
-    rewrite(path, film, (size_t)size);
-    free(film);
+    avi_starts(path, late);
 
     int64_t r = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), both);
     CHECK(r > 0);
@@ -12366,6 +12359,72 @@ static void test_avi_read_on(void) {
     make_pair(at(pair, "pair.avi"), path, other);
     avi_read_on(pair);
     CHECK(unlink(path) == 0 && unlink(other) == 0 && unlink(pair) == 0 && unlink(out) == 0);
+}
+
+// The sound behind a jump is from `to` on that of a straight read, for which `straight` goes on to it. With the pictures of an MPEG-TS
+// some of it can be missing, as with the `ffmpeg` command: then (`loose`) it only has to begin soon.
+static void pieces_at(int64_t r, int64_t straight, int64_t to, int loose) {
+    int16_t want[1152 * 2], got[1152 * 2];
+    int64_t info[16] = {0};
+    EQ(pion_ffmpeg_reader_seek(r, to), 0);
+    while (loose && (info[0] != PION_FFMPEG_KIND_AUDIO || info[1] + info[2] <= to)) {
+        uint8_t *out = NULL;
+        CHECK(pion_ffmpeg_reader_next(r, &out, info) > 0);
+        pion_ffmpeg_free(out);
+    }
+    CHECK(info[1] < to + 100000);
+    if (loose) {
+        return;
+    }
+    int n = avi_sound_at(straight, to, want), from = (int)(to % 24000 * RATE / 1000000) * 2, error = 0;
+    EQ(avi_sound_at(r, to, got), n);
+    for (int i = from; i < n; i++) {
+        error += abs(got[i] - want[i]);
+    }
+    CHECK(error < (n - from) * 10);
+}
+
+// Where MP2 lies across the packets, a jump lands within a frame, and a few bytes there can pass for a header: then FFmpeg gives a
+// piece that has neither the beginning of a frame nor its end. No such piece may end the read, not even at the place that is sought.
+static void test_avi_pieces(void) {
+    static const char *const names[] = {"piece.ts", "piece.avi", "late.avi"};
+    char src[512], path[512];
+    if (!can_lay(names[0], "mpeg2video", "mp2") || !can_lay(names[1], "mpeg2video", "mp2")) {
+        return;
+    }
+    make_frames(at(src, "whole.mkv"), NAMES("\0\0mpeg2video\0\0g=12\0mp2\0"), 1000000, AHEAD_FRAMES);
+    for (int i = 0; i < 4; i++) {
+        if (i == 2) { // before a keyframe the sound has to begin elsewhere than the pictures: here that is so at each jump
+            make_frames(src, NAMES("\0\0mpeg2video\0\0g=1\0mp2\0"), 1000000, AHEAD_FRAMES);
+        }
+        if (i % 2 == 0) {
+            rest_pieces(src, at(path, names[i / 2]), SPLIT_SOUND);
+        }
+        int64_t r = reader(path, i % 2, 1), straight = reader(path, 0, 1);
+        CHECK(r > 0 && straight > 0);
+        for (int k = 1; k <= 160; k++) {
+            if (takes(PLAIN, k, 7)) {
+                pieces_at(r, straight, k * INT64_C(40000), i == 1);
+            }
+        }
+        CHECK(pion_ffmpeg_reader_close(r) == 0 && pion_ffmpeg_reader_close(straight) == 0);
+        CHECK(i % 2 == 0 || unlink(path) == 0);
+    }
+    // Before the second sound begins, a jump looks for it as far back as the beginning, in vain, and then goes back for the first one.
+    rest_pieces(src, at(path, names[2]), LATE_SOUND);
+    int64_t both[PION_FFMPEG_RCFG_CELLS + 2] = {1, 1, [6] = 1, [8] = 2, [PION_FFMPEG_RCFG_CELLS] = 1, 2};
+    int64_t straight = reader(path, 0, 1);
+    CHECK(straight > 0);
+    for (int k = 1; k < 25; k++) {
+        if (takes(PLAIN, k, 7)) {
+            int64_t r = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), both);
+            CHECK(r > 0);
+            pieces_at(r, straight, k * INT64_C(120000), 0);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+        }
+    }
+    EQ(pion_ffmpeg_reader_close(straight), 0);
+    CHECK(unlink(path) == 0 && unlink(src) == 0);
 }
 
 // A seek in an MP4 takes no more pictures than from the last keyframe on, wherever it goes: just before a keyframe that pictures
@@ -13832,6 +13891,7 @@ static const test_t TESTS[] = {
     {test_next_first, "next keyframe first", ONE_THREAD},
     {test_rewind_edits, "rewind edits", ONE_THREAD},
     {test_avi_jumps, "AVI jumps", ONE_THREAD},
+    {test_avi_pieces, "AVI pieces", ONE_THREAD},
     {test_avi_read_on, "AVI read on", ONE_THREAD},
     {test_avi_undated, "AVI undated", ONE_THREAD},
     {test_seek_nearest, "seek nearest", ONE_THREAD},

@@ -342,7 +342,7 @@ and return `Unsupported` before any system call.
   SYSTEM and Administrators inherit full access, Authenticated Users can create children
   without delete rights, and CREATOR OWNER applies only to descendants. New and existing
   directories both undergo the single-handle `ManagedParent` check.
-- `grant_app_container_read_exec(path)` (after 0.4.1) grants `ALL APPLICATION PACKAGES`
+- `grant_app_container_read_exec(path)` (since 0.4.2) grants `ALL APPLICATION PACKAGES`
   (`S-1-15-2-1`) and `ALL RESTRICTED APPLICATION PACKAGES` (`S-1-15-2-2`)
   `FILE_GENERIC_READ | FILE_GENERIC_EXECUTE` (with `OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE`
   on directories) to `path` and, for directories, recursively to every subdirectory and file below

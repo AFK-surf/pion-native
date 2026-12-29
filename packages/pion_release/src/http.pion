@@ -199,3 +199,42 @@ fn feed_put(w : World, bucket : Bucket, name : String, manifest : Bytes, conditi
   }
   Ok(())
 }
+
+fn is_strong_etag(etag : String) -> Bool {
+  etag.length() >= 3 && etag.starts_with("\"") && etag.ends_with("\"") &&
+  etag.slice(1, etag.length() - 1).index_of("\"") < 0
+}
+
+enum HistoryPutCondition {
+  IfNoneMatchStar
+  IfMatch(String)
+}
+
+fn history_put(
+  w : World,
+  bucket : Bucket,
+  name : String,
+  body : Bytes,
+  condition : HistoryPutCondition,
+  timeout_ms~ : Int = HISTORY_PUT_TIMEOUT_MS,
+) -> Result[Unit, String] {
+  let cond = match condition {
+    HistoryPutCondition::IfNoneMatchStar => ("if-none-match", "*")
+    HistoryPutCondition::IfMatch(etag) => {
+      if !is_strong_etag(etag) {
+        return Err("history conditional upload requires a strong ETag")
+      }
+      ("if-match", etag)
+    }
+  }
+  let headers : Array[seep_s3::HttpHeader] = [
+    seep_s3::HttpHeader::new(cond.0, cond.1),
+    seep_s3::HttpHeader::new("cache-control", HISTORY_CACHE),
+    seep_s3::HttpHeader::new("content-type", "application/json"),
+  ]
+  let res = object_request(w, bucket, "PUT", name, body, headers, MANIFEST_LIMIT, timeout_ms=timeout_ms)?
+  if res.status != 200 {
+    return Err(status_error("history upload", res.status))
+  }
+  Ok(())
+}

@@ -266,26 +266,38 @@ fn publish_bucket(
         ("if-none-match", "*")
       } else {
         let etag = fetch::header(current, "etag").unwrap_or("")
-        if etag.length() < 3 || !etag.starts_with("\"") || !etag.ends_with("\"") ||
-        etag.slice(1, etag.length() - 1).index_of("\"") >= 0 {
+        if !is_strong_etag(etag) {
           return Err("live manifest requires a strong ETag")
         }
         ("if-match", etag)
       }
       archive_put(w, bucket, release.file, release.sha256, archive)?
-      let body = delta_manifest(w, feed, release, archive, current, base, seed, ring, live_keys, options,
+      let (body, history_load) = delta_manifest(w, feed, release, archive, current, base, seed, ring, live_keys, options,
+        fn(timeout_ms) { load_s3_history(w, bucket, feed, live_keys, timeout_ms) },
         fn(name, patch, deadline) {
           archive_put(w, bucket, name, updater::artifact_sha256_hex(patch), patch, deadline_us=Some(deadline))
         },
       )
       feed_put(w, bucket, feed.name, body, condition)?
       let previous_body = if current.status == 200 { Some(current.body) } else { None }
-      verify_public(w, feed, body, release.build, ring, previous_body)
+      verify_public(w, feed, body, release.build, ring, previous_body)?
+      if options.mode != "" && options.window > 1 {
+        let live_entry = if current.status == 200 {
+          match verify_manifest(feed, current.body, live_keys) {
+            Ok(m) => Some(BaselineEntry::{ build: m.build, file: m.file, sha256: m.sha256, size: m.size })
+            Err(_) => None
+          }
+        } else {
+          None
+        }
+        update_s3_history(w, bucket, feed, release, live_entry, history_load, options.window, seed)
+      }
+      Ok(())
     }
   }
 }
 
-let USAGE : String = "pion-release publish <config.json> <os> <arch> <build.json> --expected-pubkey <base64> --archive <path> [--prev-pubkey <base64>] [--initial] [--expires-sec <N>] [--delta-mode <binary|mac-zip|linux-tar-gz|android-apk>] [--delta-installed-file <rel-path>]... [--delta-apk-verify-arg <arg>]... [--delta-deadline-sec <N>] [--delta-max-ratio <percent>]"
+let USAGE : String = "pion-release publish <config.json> <os> <arch> <build.json> --expected-pubkey <base64> --archive <path> [--prev-pubkey <base64>] [--initial] [--expires-sec <N>] [--delta-mode <binary|mac-zip|linux-tar-gz|android-apk>] [--delta-installed-file <rel-path>]... [--delta-apk-verify-arg <arg>]... [--delta-deadline-sec <N>] [--delta-max-ratio <percent>] [--delta-window <1..=16>]"
 
 fn validate_delta_cli(
   os : String,
@@ -294,6 +306,7 @@ fn validate_delta_cli(
   verify_args : Array[String],
   deadline : Int,
   ratio : Int,
+  window~ : Int = 0,
 ) -> Result[DeltaOptions, String] {
   if (mode == "linux-tar-gz") != (installed.length() > 0) {
     return Err("--delta-installed-file is required for linux-tar-gz and only valid in that mode")
@@ -301,8 +314,11 @@ fn validate_delta_cli(
   if (mode == "android-apk") != (verify_args.length() > 0) {
     return Err("--delta-apk-verify-arg is required for android-apk and only valid in that mode")
   }
-  if mode == "" && (deadline != 0 || ratio != 0) {
-    return Err("delta deadline and ratio require --delta-mode")
+  if mode == "" && (deadline != 0 || ratio != 0 || window != 0) {
+    return Err("delta deadline, ratio and window require --delta-mode")
+  }
+  if window < 0 || window > MAX_DELTA_WINDOW {
+    return Err("--delta-window must be between 1 and " + MAX_DELTA_WINDOW.to_string())
   }
   if mode != "" && ((os.starts_with("win") && mode != "binary") ||
     (mode == "mac-zip" && os != "macos") || (mode == "linux-tar-gz" && os != "linux") ||
@@ -312,6 +328,7 @@ fn validate_delta_cli(
   Ok(DeltaOptions::{
     mode, installed, verify_args, deadline_sec: if deadline == 0 { 30 } else { deadline },
     ratio: if ratio == 0 { 80 } else { ratio },
+    window: if window == 0 { DEFAULT_DELTA_WINDOW } else { window },
   })
 }
 
@@ -328,6 +345,7 @@ fn run(w : World, args : Array[String]) -> Result[Unit, String] {
   let verify_args : Array[String] = []
   let mut deadline = 0
   let mut ratio = 0
+  let mut window = 0
   let mut expires_sec = 0L
   let mut i = 6
   while i < args.length() {
@@ -381,6 +399,9 @@ fn run(w : World, args : Array[String]) -> Result[Unit, String] {
     } else if i + 1 < args.length() && args[i] == "--delta-max-ratio" && ratio == 0 {
       i = i + 1
       ratio = delta_number(args[i], 100)?
+    } else if i + 1 < args.length() && args[i] == "--delta-window" && window == 0 {
+      i = i + 1
+      window = delta_number(args[i], MAX_DELTA_WINDOW)?
     } else {
       return Err(USAGE)
     }
@@ -390,7 +411,7 @@ fn run(w : World, args : Array[String]) -> Result[Unit, String] {
     return Err(USAGE)
   }
   let os = args[3]
-  let options = validate_delta_cli(os, mode, installed, verify_args, deadline, ratio)?
+  let options = validate_delta_cli(os, mode, installed, verify_args, deadline, ratio, window=window)?
   if os.starts_with("win") && mode == "binary" &&
   (updater::ascii_lower(archive).ends_with(".zip") || updater::ascii_lower(required_text(read_json(w, args[5])?, "file")?).ends_with(".zip")) {
     return Err("Windows portable ZIP deltas are unsupported")

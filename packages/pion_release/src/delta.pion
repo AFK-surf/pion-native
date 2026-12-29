@@ -9,6 +9,8 @@ import "zip"
 
 let DELTA_ARCHIVE_LIMIT : Int64 = 134217728L
 let DELTA_RAW_LIMIT : Int64 = 268435456L
+let DEFAULT_DELTA_WINDOW : Int = 8
+let MAX_DELTA_WINDOW : Int = 16
 
 struct DeltaOptions {
   mode : String
@@ -16,6 +18,16 @@ struct DeltaOptions {
   verify_args : Array[String]
   deadline_sec : Int
   ratio : Int
+  window : Int
+}
+
+struct DeltaTarget {
+  archive : Bytes
+  made_blob : Bytes
+  raw_sha256 : String
+  raw_size : Int64
+  apk_unique : Map[String, Option[ApkZipEntry]]
+  apk_cache : ApkInflateCache
 }
 
 struct DeltaInputs {
@@ -154,22 +166,61 @@ fn linux_old(data : Bytes, installed : Array[String]) -> Result[Map[String, Byte
   Ok(selected)
 }
 
-fn delta_inputs(old : Bytes, archive : Bytes, options : DeltaOptions) -> Result[DeltaInputs, String] {
+fn prepare_delta_target(archive : Bytes, options : DeltaOptions) -> Result[DeltaTarget, String] {
   if options.mode == "binary" {
     if archive.length().to_int64() > DELTA_RAW_LIMIT { return Err("new binary exceeds raw size limit") }
+    return Ok(DeltaTarget::{
+      archive: archive,
+      made_blob: archive,
+      raw_sha256: updater::artifact_sha256_hex(archive),
+      raw_size: archive.length().to_int64(),
+      apk_unique: Map::new(),
+      apk_cache: new_apk_inflate_cache(),
+    })
+  }
+  if options.mode == "android-apk" {
+    let new_entries = parse_apk_entries(archive)?
+    let new_unique = unique_apk_entries(new_entries)
+    return Ok(DeltaTarget::{
+      archive: archive,
+      made_blob: Bytes::new(0),
+      raw_sha256: updater::artifact_sha256_hex(archive),
+      raw_size: archive.length().to_int64(),
+      apk_unique: new_unique,
+      apk_cache: new_apk_inflate_cache(),
+    })
+  }
+  let made = if options.mode == "mac-zip" {
+    stored_zip(archive, DELTA_RAW_LIMIT)?
+  } else {
+    gunzip_delta(archive)?
+  }
+  Ok(DeltaTarget::{
+    archive: archive,
+    made_blob: made,
+    raw_sha256: updater::artifact_sha256_hex(made),
+    raw_size: made.length().to_int64(),
+    apk_unique: Map::new(),
+    apk_cache: new_apk_inflate_cache(),
+  })
+}
+
+fn delta_inputs_for_target(old : Bytes, target : DeltaTarget, options : DeltaOptions) -> Result[DeltaInputs, String] {
+  if options.mode == "binary" {
     return Ok(DeltaInputs::{
       old_blob: old,
-      made_blob: archive,
+      made_blob: target.made_blob,
       files: [],
       file_sizes: [],
       inflate_ranges: [],
       deflate_ranges: [],
-      raw_sha256: updater::artifact_sha256_hex(archive),
-      raw_size: archive.length().to_int64(),
+      raw_sha256: target.raw_sha256,
+      raw_size: target.raw_size,
     })
   }
   if options.mode == "android-apk" {
-    let (old_expanded, made_expanded, inflate_ranges, deflate_ranges) = android_apk_inputs(old, archive)?
+    let (old_expanded, made_expanded, inflate_ranges, deflate_ranges) =
+    android_apk_inputs_with_target(old, target.archive, target.apk_unique, target.apk_cache)?
     return Ok(DeltaInputs::{
       old_blob: old_expanded,
       made_blob: made_expanded,
@@ -177,14 +228,14 @@ fn delta_inputs(old : Bytes, archive : Bytes, options : DeltaOptions) -> Result[
       file_sizes: [],
       inflate_ranges: inflate_ranges,
       deflate_ranges: deflate_ranges,
-      raw_sha256: updater::artifact_sha256_hex(archive),
-      raw_size: archive.length().to_int64(),
+      raw_sha256: target.raw_sha256,
+      raw_size: target.raw_size,
     })
   }
-  let (selected, made) = if options.mode == "mac-zip" {
-    (mac_old(old)?, stored_zip(archive, DELTA_RAW_LIMIT)?)
+  let selected = if options.mode == "mac-zip" {
+    mac_old(old)?
   } else {
-    (linux_old(old, options.installed)?, gunzip_delta(archive)?)
+    linux_old(old, options.installed)?
   }
   let files = selected.keys()
   files.sort()
@@ -206,14 +257,19 @@ fn delta_inputs(old : Bytes, archive : Bytes, options : DeltaOptions) -> Result[
   }
   Ok(DeltaInputs::{
     old_blob: blob,
-    made_blob: made,
+    made_blob: target.made_blob,
     files: files,
     file_sizes: sizes,
     inflate_ranges: [],
     deflate_ranges: [],
-    raw_sha256: updater::artifact_sha256_hex(made),
-    raw_size: made.length().to_int64(),
+    raw_sha256: target.raw_sha256,
+    raw_size: target.raw_size,
   })
+}
+
+fn delta_inputs(old : Bytes, archive : Bytes, options : DeltaOptions) -> Result[DeltaInputs, String] {
+  let target = prepare_delta_target(archive, options)?
+  delta_inputs_for_target(old, target, options)
 }
 
 fn encode_sfd1_delta(
@@ -416,20 +472,18 @@ fn check_delta_baseline(build : Int64, size : Int64, target : Int64) -> Result[U
   Ok(())
 }
 
-fn publish_delta(
-  w : World, feed : Feed, release : Release, archive : Bytes, current : fetch::Response,
-  ring : updater::KeyRing, options : DeltaOptions,
+fn publish_one_delta(
+  w : World, feed : Feed, release : Release, target : DeltaTarget, baseline : BaselineEntry,
+  options : DeltaOptions, deadline : Int64,
   upload : (String, Bytes, Int64) -> Result[Unit, String],
-) -> Result[Array[(String, json::JsonValue)], String] {
-  let deadline = clock_monotonic_us() + options.deadline_sec.to_int64() * 1000000L
-  let live = verify_manifest(feed, current.body, ring)?
-  check_delta_baseline(live.build, live.size, release.build)?
-  let prev = public_get(w, feed, live.file, live.size, timeout_ms=delta_time_left(deadline)?)?
+) -> Result[json::JsonValue, String] {
+  check_delta_baseline(baseline.build, baseline.size, release.build)?
+  let prev = public_get(w, feed, baseline.file, baseline.size, timeout_ms=delta_time_left(deadline)?)?
   if prev.status != 200 { return Err(status_error("baseline download", prev.status)) }
-  if prev.body.length().to_int64() != live.size || updater::artifact_sha256_hex(prev.body) != live.sha256 {
+  if prev.body.length().to_int64() != baseline.size || updater::artifact_sha256_hex(prev.body) != baseline.sha256 {
     return Err("baseline archive does not match its signed size and SHA-256")
   }
-  let inputs = delta_inputs(prev.body, archive, options)?
+  let inputs = delta_inputs_for_target(prev.body, target, options)?
   let _ = delta_time_left(deadline)?
   let raw_verify = if options.mode == "android-apk" { Some(prev.body) } else { None }
   let patch = encode_sfd1_delta(
@@ -442,13 +496,11 @@ fn publish_delta(
   let size = patch.length().to_int64()
   if size * 100L >= release.size * options.ratio.to_int64() { return Err("delta exceeds configured size ratio") }
   if options.mode == "android-apk" {
-    verify_apk_delta_with_applier(w, options.verify_args, prev.body, patch, archive, deadline)?
+    verify_apk_delta_with_applier(w, options.verify_args, prev.body, patch, target.archive, deadline)?
     let _ = delta_time_left(deadline)?
   }
-  let made_sha = inputs.raw_sha256
-  let made_size = inputs.raw_size
   let sha = updater::artifact_sha256_hex(patch)
-  let file = platform_name(feed) + "-" + release.build.to_string() + "-from-" + live.build.to_string() + "-" + sha.slice(0, 12) + ".delta"
+  let file = platform_name(feed) + "-" + release.build.to_string() + "-from-" + baseline.build.to_string() + "-" + sha.slice(0, 12) + ".delta"
   if !valid_basename(file) { return Err("invalid delta filename") }
   upload(file, patch, deadline)?
   let readback = public_get_retry_with(
@@ -460,26 +512,121 @@ fn publish_delta(
     return Err("public delta does not match uploaded bytes")
   }
   let _ = delta_time_left(deadline)?
-  Ok([
-    ("raw", updater::json_obj([("sha256", json::JStr(made_sha)), ("size", json::JInt(made_size))])),
-    ("deltas", json::JArr([updater::json_obj([
-      ("from", json::JInt(live.build)), ("file", json::JStr(file)),
-      ("sha256", json::JStr(sha)), ("size", json::JInt(size)),
-    ])])),
-  ])
+  Ok(updater::json_obj([
+    ("from", json::JInt(baseline.build)), ("file", json::JStr(file)),
+    ("sha256", json::JStr(sha)), ("size", json::JInt(size)),
+  ]))
+}
+
+fn publish_delta(
+  w : World, feed : Feed, release : Release, archive : Bytes, current : fetch::Response,
+  ring : updater::KeyRing, options : DeltaOptions,
+  load_history : (Int) -> HistoryLoad,
+  upload : (String, Bytes, Int64) -> Result[Unit, String],
+) -> (Result[Array[(String, json::JsonValue)], String], HistoryLoad) {
+  let deadline = clock_monotonic_us() + options.deadline_sec.to_int64() * 1000000L
+  let live = match verify_manifest(feed, current.body, ring) {
+    Ok(m) => m
+    Err(e) => return (Err(e), HistoryLoad::Failed)
+  }
+  let live_entry = BaselineEntry::{
+    build: live.build,
+    file: live.file,
+    sha256: live.sha256,
+    size: live.size,
+  }
+  if options.window <= 0 || live_entry.build < 1L || live_entry.build >= release.build {
+    return (Err("baseline build is outside the delta build range"), HistoryLoad::Failed)
+  }
+  let target = match prepare_delta_target(archive, options) {
+    Ok(t) => t
+    Err(e) => return (Err(e), HistoryLoad::Failed)
+  }
+  let delta_entries : Array[json::JsonValue] = []
+  let mut last_error = ""
+  match publish_one_delta(w, feed, release, target, live_entry, options, deadline, upload) {
+    Ok(entry) => delta_entries.push(entry)
+    Err(error) => {
+      last_error = error
+      if options.window > 1 {
+        io_eprintln(w, "pion-release: warning: skipping delta from build " + live_entry.build.to_string() + ": " + error)
+      }
+    }
+  }
+  let mut loaded = HistoryLoad::Failed
+  if options.window > 1 {
+    match delta_time_left(deadline) {
+      Err(_) => {
+        if delta_entries.length() > 0 {
+          io_eprintln(w, "pion-release: warning: delta deadline reached after " + delta_entries.length().to_string() + " baseline(s); stopping older baselines")
+        } else {
+          return (Err(if last_error != "" { last_error } else { "delta phase exceeded its deadline" }), HistoryLoad::Failed)
+        }
+      }
+      Ok(timeout_ms) => {
+        loaded = load_history(timeout_ms)
+        let hist_entries = match loaded {
+          HistoryLoad::Found(entries, _) => entries
+          _ => []
+        }
+        let candidates = candidate_baselines(live_entry, hist_entries, release.build, options.window)
+        let mut idx = 1
+        while idx < candidates.length() {
+          let cand = candidates[idx]
+          idx = idx + 1
+          if delta_time_left(deadline).is_err() {
+            if delta_entries.length() > 0 {
+              io_eprintln(w, "pion-release: warning: delta deadline reached after " + delta_entries.length().to_string() + " baseline(s); stopping older baselines")
+              break
+            }
+            return (Err(if last_error != "" { last_error } else { "delta phase exceeded its deadline" }), loaded)
+          }
+          match publish_one_delta(w, feed, release, target, cand, options, deadline, upload) {
+            Ok(entry) => delta_entries.push(entry)
+            Err(error) => {
+              last_error = error
+              io_eprintln(w, "pion-release: warning: skipping delta from build " + cand.build.to_string() + ": " + error)
+              if delta_time_left(deadline).is_err() {
+                if delta_entries.length() > 0 {
+                  io_eprintln(w, "pion-release: warning: delta deadline reached after " + delta_entries.length().to_string() + " baseline(s); stopping older baselines")
+                  break
+                }
+                return (Err(error), loaded)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if delta_entries.length() == 0 {
+    return (Err(if last_error != "" { last_error } else { "no deltas generated" }), loaded)
+  }
+  (
+    Ok([
+      ("raw", updater::json_obj([("sha256", json::JStr(target.raw_sha256)), ("size", json::JInt(target.raw_size))])),
+      ("deltas", json::JArr(delta_entries)),
+    ]),
+    loaded,
+  )
 }
 
 fn delta_manifest(
   w : World, feed : Feed, release : Release, archive : Bytes, current : fetch::Response,
   base : Bytes, seed : Bytes, ring : updater::KeyRing, live_keys : updater::KeyRing,
-  options : DeltaOptions, upload : (String, Bytes, Int64) -> Result[Unit, String],
-) -> Bytes {
-  if options.mode == "" || current.status == 404 { return base }
-  match delta_manifest_bytes(w, feed, release, archive, current, seed, ring, live_keys, options, upload) {
-    Ok(body) => body
+  options : DeltaOptions, load_history : (Int) -> HistoryLoad,
+  upload : (String, Bytes, Int64) -> Result[Unit, String],
+) -> (Bytes, HistoryLoad) {
+  if options.mode == "" { return (base, HistoryLoad::Failed) }
+  if current.status == 404 {
+    return (base, if options.window > 1 { HistoryLoad::Missing } else { HistoryLoad::Failed })
+  }
+  let (res, loaded) = delta_manifest_bytes(w, feed, release, archive, current, seed, ring, live_keys, options, load_history, upload)
+  match res {
+    Ok(body) => (body, loaded)
     Err(error) => {
       io_eprintln(w, "pion-release: warning: skipping delta: " + error)
-      base
+      (base, loaded)
     }
   }
 }
@@ -499,11 +646,23 @@ fn delta_number(text : String, max : Int) -> Result[Int, String] {
 fn delta_manifest_bytes(
   w : World, feed : Feed, release : Release, archive : Bytes, current : fetch::Response,
   seed : Bytes, ring : updater::KeyRing, live_keys : updater::KeyRing,
-  options : DeltaOptions, upload : (String, Bytes, Int64) -> Result[Unit, String],
-) -> Result[Bytes, String] {
-  let fields = publish_delta(w, feed, release, archive, current, live_keys, options, upload)?
-  let body = manifest_bytes(feed, release, seed, delta_fields=fields)?
-  if body.length().to_int64() > MANIFEST_LIMIT { return Err("delta metadata exceeds the manifest size limit") }
-  let _ = verify_manifest(feed, body, ring)?
-  Ok(body)
+  options : DeltaOptions, load_history : (Int) -> HistoryLoad,
+  upload : (String, Bytes, Int64) -> Result[Unit, String],
+) -> (Result[Bytes, String], HistoryLoad) {
+  let (fields_res, loaded) = publish_delta(w, feed, release, archive, current, live_keys, options, load_history, upload)
+  let fields = match fields_res {
+    Ok(f) => f
+    Err(e) => return (Err(e), loaded)
+  }
+  let body = match manifest_bytes(feed, release, seed, delta_fields=fields) {
+    Ok(b) => b
+    Err(e) => return (Err(e), loaded)
+  }
+  if body.length().to_int64() > MANIFEST_LIMIT {
+    return (Err("delta metadata exceeds the manifest size limit"), loaded)
+  }
+  match verify_manifest(feed, body, ring) {
+    Ok(_) => (Ok(body), loaded)
+    Err(e) => (Err(e), loaded)
+  }
 }

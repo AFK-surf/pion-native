@@ -511,10 +511,43 @@ struct ParsedTarget {
   origin : String
 }
 
+fn is_fake_ip_v4(ip : netaddr::IpAddr) -> Bool {
+  match ip {
+    netaddr::IpAddr::V4(v4) => v4.ip_scope() == netaddr::IpScope::Benchmark
+    netaddr::IpAddr::V6(_) => false
+  }
+}
+
+fn is_fake_ip_v6(ip : netaddr::IpAddr) -> Bool {
+  match ip {
+    netaddr::IpAddr::V6(v6) =>
+    (v6.high & 0xFFFFC00000000000UL) == 0xFC00000000000000UL && ip.embedded_ipv4().is_none()
+    netaddr::IpAddr::V4(_) => false
+  }
+}
+
+fn tls_trust_binds_host(trust : WssTrustMode, host : String) -> Bool {
+  match trust {
+    WssTrustMode::WebPki => true
+    WssTrustMode::SingleCaDer(_) => true
+    WssTrustMode::PinnedLeafSha256(_, None) => true
+    WssTrustMode::PinnedLeafSha256(_, Some(vname)) => ascii_eq_icase(vname, host)
+  }
+}
+
 fn parse_and_check_target(
   raw_url : String,
   policy : HttpHopPolicy,
   resolver : Option[(String) -> Result[Array[String], String]],
+) -> Result[ParsedTarget, RuntimeError] {
+  parse_and_check_target_with_trust(raw_url, policy, resolver, WssTrustMode::WebPki)
+}
+
+fn parse_and_check_target_with_trust(
+  raw_url : String,
+  policy : HttpHopPolicy,
+  resolver : Option[(String) -> Result[Array[String], String]],
+  tls_trust : WssTrustMode,
 ) -> Result[ParsedTarget, RuntimeError] {
   let parsed = match url::Url::parse(raw_url) {
     Ok(u) => u
@@ -550,16 +583,32 @@ fn parse_and_check_target(
         return Err(RuntimeError::Network("dns resolve returned no addresses"))
       }
       if !policy.allow_private_net {
+        let can_use_fake_ip = scheme == "https" &&
+        policy.verify_tls &&
+        !is_ip_literal(host_for_connect) &&
+        tls_trust_binds_host(tls_trust, host_for_connect)
+        let mut global_count = 0
+        let mut fake_count = 0
+        let mut first_fake_v4 : Option[String] = None
         let mut idx = 0
         while idx < ips.length() {
-          if !is_ip_literal(ips[idx]) {
+          let ip = match netaddr::IpAddr::parse(ips[idx]) {
+            Some(parsed_ip) => parsed_ip
+            None =>
             return Err(
               RuntimeError::InvalidConfig(
                 "resolver must return numeric IP literals under strict_public policy",
               ),
             )
           }
-          if is_private_or_special_host(ips[idx]) {
+          if !is_private_or_special_host(ips[idx]) {
+            global_count = global_count + 1
+          } else if can_use_fake_ip && (is_fake_ip_v4(ip) || is_fake_ip_v6(ip)) {
+            fake_count = fake_count + 1
+            if is_fake_ip_v4(ip) && first_fake_v4 is None {
+              first_fake_v4 = Some(ips[idx])
+            }
+          } else {
             return Err(
               RuntimeError::SsrfBlocked(
                 "dns rebinding blocked: " + raw_host + " resolved to private/special IP " + ips[idx],
@@ -568,9 +617,26 @@ fn parse_and_check_target(
           }
           idx = idx + 1
         }
+        if fake_count > 0 && global_count > 0 {
+          return Err(
+            RuntimeError::SsrfBlocked(
+              "dns rebinding blocked: " + raw_host + " resolved to mixed public and fake-IP addresses",
+            ),
+          )
+        }
+        // Pin the exact validated IP for TCP dial so no second DNS lookup can rebind (zero TOCTOU).
+        connect_host = if fake_count > 0 {
+          match first_fake_v4 {
+            Some(v4) => v4
+            None => ips[0]
+          }
+        } else {
+          ips[0]
+        }
+      } else {
+        // Pin the exact validated IP for TCP dial so no second DNS lookup can rebind (zero TOCTOU).
+        connect_host = ips[0]
       }
-      // Pin the exact validated IP for TCP dial so no second DNS lookup can rebind (zero TOCTOU).
-      connect_host = ips[0]
     }
     None =>
     if !policy.allow_private_net && !is_ip_literal(host_for_connect) {
@@ -1474,6 +1540,9 @@ fn HttpHop::open_connection(
 ) -> Result[PooledConn, RuntimeError] {
   self.last_dial_ip = Some(target.connect_host)
   if target.scheme == "https" {
+    if !self.policy.verify_tls && !self.policy.allow_private_net {
+      return Err(RuntimeError::InvalidConfig("strict_public policy requires verify_tls"))
+    }
     if target.connect_host != target.host {
       // Connect strictly to the pre-validated IP while keeping original hostname for TLS SNI & cert SAN.
       let fd = match dial::tcp_connect_timeout(w, target.connect_host, target.port, self.policy.connect_timeout_ms) {
@@ -1845,7 +1914,7 @@ fn HttpHop::send_stream_impl(
   on_chunk : (Bytes) -> Result[Unit, RuntimeError],
 ) -> (Result[HttpHopStreamResponse, RuntimeError], Array[HttpAttemptTraffic]) {
   let attempts : Array[HttpAttemptTraffic] = []
-  let target = match parse_and_check_target(url_str, self.policy, self.resolver) {
+  let target = match parse_and_check_target_with_trust(url_str, self.policy, self.resolver, self.tls_trust) {
     Ok(t) => t
     Err(e) => return (Err(e), attempts)
   }
@@ -2017,7 +2086,7 @@ pub fn HttpHop::send_with_attempts(
   let mut cur_headers = req.headers
   let mut cur_body = req.body
   let allow_redir = req.allow_redirects && self.policy.allow_redirects
-  let mut target = match parse_and_check_target(cur_url, self.policy, self.resolver) {
+  let mut target = match parse_and_check_target_with_trust(cur_url, self.policy, self.resolver, self.tls_trust) {
     Ok(t) => t
     Err(e) => return (Err(e), attempts)
   }
@@ -2073,7 +2142,7 @@ pub fn HttpHop::send_with_attempts(
         Err(e) => return (Err(RuntimeError::RedirectBlocked(e.to_string())), attempts)
       }
       let next_url = next_parsed.as_str()
-      let next_target = match parse_and_check_target(next_url, self.policy, self.resolver) {
+      let next_target = match parse_and_check_target_with_trust(next_url, self.policy, self.resolver, self.tls_trust) {
         Ok(t) => t
         Err(e) => return (Err(e), attempts)
       }

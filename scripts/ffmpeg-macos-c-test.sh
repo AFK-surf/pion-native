@@ -1,15 +1,16 @@
 #!/bin/sh
 # Runs the macOS ARM64 bundled-FFmpeg C test suite with strict input-hash pass reuse.
 #
-#   FFMPEG_C_PASSED=<dir> FF_DIR=<dir> FFMPEG_MIRROR_DIR=<dir> MAX_C_SKIPS=9 \
+#   FFMPEG_C_PASSED=<dir> FF_DIR=<dir> FFMPEG_MIRROR_DIR=<dir> FFMPEG_MIRROR_READY_FILE=<file> MAX_C_SKIPS=9 \
 #     sh scripts/ffmpeg-macos-c-test.sh
 #
 # On a valid recorded pass under $FFMPEG_C_PASSED (at most 14 days old), prints a message
 # and exits 0 without fetching, compiling, or running the C tests. On a miss, fetches
 # `macos-arm64 full` (saving the verified archive into $FFMPEG_MIRROR_DIR when set and
-# $FFMPEG_ARCHIVE is unset, so a later `pionc test` can reuse it via PION_PREBUILT_MIRROR),
-# runs the full compile, @rpath link check, 3-part parallel test run, and skip-count check,
-# then atomically records the pass under $FFMPEG_C_PASSED.
+# $FFMPEG_ARCHIVE is unset, so a later `pionc test` can reuse it via PION_PREBUILT_MIRROR;
+# when $FFMPEG_MIRROR_READY_FILE is set, atomically creates it once the verified archive
+# is in place and read-only), runs the full compile, @rpath link check, 3-part parallel
+# test run, and skip-count check, then atomically records the pass under $FFMPEG_C_PASSED.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -82,6 +83,15 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/pion-native-ffmpeg-macos-c.XXXXXX")
 trap 'wait 2>/dev/null || true; rm -rf "$WORK"' EXIT
 trap 'exit 1' HUP INT TERM
 
+mark_mirror_ready() {
+  [ -n "${FFMPEG_MIRROR_READY_FILE:-}" ] || return 0
+  ready_dir=$(dirname "$FFMPEG_MIRROR_READY_FILE")
+  mkdir -p "$ready_dir"
+  ready_part=$(mktemp "${FFMPEG_MIRROR_READY_FILE}.XXXXXX")
+  printf 'ready\n' >"$ready_part"
+  mv -f "$ready_part" "$FFMPEG_MIRROR_READY_FILE"
+}
+
 FF_DIR=${FF_DIR:-$WORK/ff}
 ARCHIVE=${FFMPEG_ARCHIVE:-}
 if [ -z "$ARCHIVE" ] && [ -n "${FFMPEG_MIRROR_DIR:-}" ]; then
@@ -105,6 +115,7 @@ if [ -z "$ARCHIVE" ] && [ -n "${FFMPEG_MIRROR_DIR:-}" ]; then
     mkdir -p "$(dirname "$ARCHIVE")"
     mv -f "$part" "$ARCHIVE"
   fi
+  mark_mirror_ready
 fi
 
 if [ -n "$ARCHIVE" ]; then

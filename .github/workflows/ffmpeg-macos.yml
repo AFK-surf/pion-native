@@ -134,6 +134,7 @@ jobs:
             FFMPEG_C_PASSED="$RUNNER_TEMP/c-suite-passed" \
               FF_DIR="$RUNNER_TEMP/ff" \
               FFMPEG_MIRROR_DIR="$RUNNER_TEMP/ff-mirror" \
+              FFMPEG_MIRROR_READY_FILE="$RUNNER_TEMP/ff-ctest-bg/mirror.ready" \
               MAX_C_SKIPS="$MAX_C_SKIPS" \
               sh "$GITHUB_WORKSPACE/scripts/ffmpeg-macos-c-test.sh" || rc=$?
             echo "$rc" >c-test.rc.part
@@ -151,7 +152,7 @@ jobs:
       - name: Fetch prebuilt Pion toolchain
         id: fetch
         if: steps.toolchain.outputs.cache-hit != 'true'
-        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
+        uses: AFK-surf/pion/.github/actions/setup-pion@988c780fd60f28c3c0177ed43f79cc2f60c23067
         with:
           mode: fetch
           pion-rev: ${{ env.PION_REV }}
@@ -180,7 +181,7 @@ jobs:
 
       - name: Restore Pion CAS
         id: pion-cache
-        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
+        uses: AFK-surf/pion/.github/actions/setup-pion@988c780fd60f28c3c0177ed43f79cc2f60c23067
         with:
           mode: restore
           pionc: ${{ env.PIONC }}
@@ -192,7 +193,51 @@ jobs:
           cas-dir: ${{ runner.temp }}/pion-cas
           git-dir: ${{ runner.temp }}/pion-git
 
+      - name: Wait for FFmpeg mirror archive
+        id: mirror-ready
+        run: |
+          set -eu
+          BG="$RUNNER_TEMP/ff-ctest-bg"
+          PID=$(cat "$BG/c-test.pid")
+          while [ ! -f "$BG/mirror.ready" ] && [ ! -f "$BG/c-test.rc" ] && kill -0 "$PID" 2>/dev/null; do
+            sleep 0.5
+          done
+          if [ -f "$BG/mirror.ready" ]; then
+            echo "FFmpeg mirror archive ready; overlapping Pion tests with C tests"
+            echo "c-test-done=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -f "$BG/c-test.log" ]; then
+            cat "$BG/c-test.log"
+          fi
+          if [ ! -f "$BG/c-test.rc" ]; then
+            echo "FAIL: bundled FFmpeg C tests exited without recording a status" >&2
+            exit 1
+          fi
+          RC=$(cat "$BG/c-test.rc")
+          if [ "$RC" -ne 0 ]; then
+            exit "$RC"
+          fi
+          echo "Bundled FFmpeg C tests already exited cleanly before creating mirror marker"
+          echo "c-test-done=true" >> "$GITHUB_OUTPUT"
+
+      - name: Run Pion tests (ffmpeg, ffmpeg_player, ffmpeg_stream)
+        run: |
+          set -euo pipefail
+          if [ -d "$RUNNER_TEMP/ff-mirror/github.com" ] && [ -n "$(find "$RUNNER_TEMP/ff-mirror/github.com" -type f 2>/dev/null | head -n 1)" ]; then
+            export PION_PREBUILT_MIRROR="file://${RUNNER_TEMP%/}/ff-mirror/"
+            echo "Using local prebuilt mirror: $PION_PREBUILT_MIRROR"
+          fi
+          for pkg in packages/ffmpeg packages/ffmpeg_player packages/ffmpeg_stream; do
+            T0=$(date +%s)
+            echo "=== pionc test $pkg ==="
+            "$PIONC" test "$pkg"
+            T1=$(date +%s)
+            echo "$pkg took $((T1 - T0))s (total elapsed $((T1 - JOB_START_EPOCH))s)"
+          done
+
       - name: Wait for bundled FFmpeg C tests
+        if: ${{ !cancelled() && steps.mirror-ready.outcome == 'success' && steps.mirror-ready.outputs.c-test-done != 'true' }}
         run: |
           set -eu
           BG="$RUNNER_TEMP/ff-ctest-bg"
@@ -209,21 +254,6 @@ jobs:
           fi
           RC=$(cat "$BG/c-test.rc")
           exit "$RC"
-
-      - name: Run Pion tests (ffmpeg, ffmpeg_player, ffmpeg_stream)
-        run: |
-          set -euo pipefail
-          if [ -d "$RUNNER_TEMP/ff-mirror/github.com" ] && [ -n "$(find "$RUNNER_TEMP/ff-mirror/github.com" -type f 2>/dev/null | head -n 1)" ]; then
-            export PION_PREBUILT_MIRROR="file://${RUNNER_TEMP%/}/ff-mirror/"
-            echo "Using local prebuilt mirror: $PION_PREBUILT_MIRROR"
-          fi
-          for pkg in packages/ffmpeg packages/ffmpeg_player packages/ffmpeg_stream; do
-            T0=$(date +%s)
-            echo "=== pionc test $pkg ==="
-            "$PIONC" test "$pkg"
-            T1=$(date +%s)
-            echo "$pkg took $((T1 - T0))s (total elapsed $((T1 - JOB_START_EPOCH))s)"
-          done
 
       - name: Verify missing system FFmpeg diagnostic
         run: |
@@ -296,7 +326,7 @@ jobs:
 
       # Only default-branch runs write the CAS cache; PRs restore main's warm cache read-only.
       - name: Save Pion CAS
-        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
+        uses: AFK-surf/pion/.github/actions/setup-pion@988c780fd60f28c3c0177ed43f79cc2f60c23067
         with:
           mode: save
           pionc: ${{ env.PIONC }}

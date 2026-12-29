@@ -1,2 +1,0 @@
-| In an AVI whose H.264 or HEVC has B pictures, a jump to one of the last pictures before a keyframe gave a picture one or two later, so a cut there lacked its first pictures | `Reader`, `FrameReader` and `Transcoder` go to the keyframe that the picture needs, and give that picture | No change needed |
-| AVI 里的 H.264 或 HEVC 带 B 帧时，跳到关键帧前的最后几张画面，得到的画面会晚一两张，从那里剪的片子开头就少一两张 | `Reader`、`FrameReader` 和 `Transcoder` 会退到这张画面所需的关键帧，给出的就是要的那张 | 不用改 |

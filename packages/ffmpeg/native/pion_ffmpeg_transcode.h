@@ -59,7 +59,8 @@ typedef struct tc_stream {
     int rate;
     int copying, begun, passed; // somebody still copies it; its first packet went out; and one shown behind that
     int64_t key_us;             // when that is shown
-    int seen_vis, past_end;     // MOV video copy: saw a visible picture; passed `length` on a discarded tail
+    int seen_vis, past_end, in_new_edit, tail_lost; // MOV video copy: edit and tail state
+    int64_t vis0_ts, in_dts, clip_pos;
     int64_t tail_dts, tail_bytes;
     packets_t tail;             // MOV video copy: trailing AV_PKT_FLAG_DISCARD packets held until needed
     vis_pos_t vis;              // lazy visible-position table for MOV edit checks
@@ -750,6 +751,7 @@ static int32_t end_copy(transcode_t *t, tc_stream_t *s) {
         return 0;
     }
     tc_drop_tail(s);
+    s->tail_lost = s->in_new_edit = 0;
     s->copying = 0;
     t->sources[s->source].copying--;
     return hand_copy(t, s, NULL);
@@ -806,12 +808,46 @@ static int32_t copy_packet(transcode_t *t, tc_source_t *c, tc_stream_t *s, AVPac
     if (type == AVMEDIA_TYPE_VIDEO && c->skip_video) {
         return end_copy(t, s);
     }
+    int mov_video = type == AVMEDIA_TYPE_VIDEO && is_container(c->r, "mov");
+    int disc = (pkt->flags & AV_PKT_FLAG_DISCARD) != 0;
+    int key = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
+    if (type == AVMEDIA_TYPE_AUDIO && is_container(c->r, "mov") && disc &&
+        s->in_dts != AV_NOPTS_VALUE && dts != AV_NOPTS_VALUE && dts <= s->in_dts) {
+        return 0;
+    }
+    if (mov_video && s->seen_vis) {
+        if (dts != AV_NOPTS_VALUE && s->in_dts != AV_NOPTS_VALUE &&
+            (dts < s->in_dts ||
+             (dts == s->in_dts && key &&
+              (disc || s->tail.n > 0 || s->tail_lost ||
+               (pkt->pos >= 0 && s->clip_pos >= 0 && pkt->pos <= s->clip_pos))))) {
+            s->in_new_edit = 1;
+            tc_drop_tail(s);
+            s->tail_lost = 0;
+        }
+        if (dts != AV_NOPTS_VALUE) {
+            s->in_dts = dts;
+        }
+        if (pkt->pos >= 0 && pkt->pos > s->clip_pos) {
+            s->clip_pos = pkt->pos;
+        }
+        if (s->in_new_edit && !disc) {
+            s->in_new_edit = 0;
+            if (length != PION_FFMPEG_UNKNOWN && s->st->start_time != AV_NOPTS_VALUE &&
+                s->vis0_ts != AV_NOPTS_VALUE && dts != AV_NOPTS_VALUE) {
+                int64_t edit_ts = av_sat_add64(dts, av_sat_sub64(s->st->start_time, s->vis0_ts));
+                if (near_us(edit_ts, tb) >= length - 1000) {
+                    return end_copy(t, s);
+                }
+            }
+        }
+    }
     if (length != PION_FFMPEG_UNKNOWN && s->dts >= length &&
-        !(c->match_key && type == AVMEDIA_TYPE_VIDEO && !s->begun && (pkt->flags & AV_PKT_FLAG_DISCARD))) {
-        if (type == AVMEDIA_TYPE_VIDEO && s->begun && (pkt->flags & AV_PKT_FLAG_DISCARD) != 0 &&
-            is_container(c->r, "mov")) {
+        !(c->match_key && type == AVMEDIA_TYPE_VIDEO && !s->begun && disc)) {
+        if (mov_video && s->begun && disc) {
             s->past_end = 1;
             tc_drop_tail(s);
+            s->tail_lost = 0;
             return 0;
         }
         return end_copy(t, s);
@@ -821,11 +857,10 @@ static int32_t copy_packet(transcode_t *t, tc_source_t *c, tc_stream_t *s, AVPac
     } else {
         int64_t at = pts == AV_NOPTS_VALUE ? s->dts : near_us(pts, tb);
         if (!s->begun) {
-            goes = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
+            goes = key;
             if (goes && type == AVMEDIA_TYPE_VIDEO && c->match_key) {
                 int64_t by = av_sat_add64(av_rescale_q(c->offset_us, US, tb), av_rescale_q(c->jump_us, US, tb));
-                int hidden = (pkt->flags & AV_PKT_FLAG_DISCARD) != 0;
-                goes = hidden == c->hidden_key && shown_at(pkt) == av_sat_add64(c->key_ts, by) &&
+                goes = disc == c->hidden_key && shown_at(pkt) == av_sat_add64(c->key_ts, by) &&
                        pkt->dts == av_sat_add64(c->key_dts, by);
             } else if (goes && exact && type == AVMEDIA_TYPE_VIDEO) {
                 goes = at >= -1000; // its time is rounded
@@ -837,14 +872,17 @@ static int32_t copy_packet(transcode_t *t, tc_source_t *c, tc_stream_t *s, AVPac
             s->begun = goes;
             s->key_us = at;
         } else if (exact && type == AVMEDIA_TYPE_VIDEO && !s->passed) {
-            if (at < s->key_us && (pkt->flags & AV_PKT_FLAG_KEY) != 0 && is_container(c->r, "mov")) {
+            if (mov_video && s->in_new_edit && disc) {
+                goes = 1;
+            } else if (at < s->key_us && key && mov_video) {
                 pkt->pts = pts;
                 pkt->dts = dts;
                 pkt->duration = duration;
                 return PION_FFMPEG_E_COPY_EDITS;
+            } else {
+                goes = at >= s->key_us; // else it is one of the pictures before, which it cannot do without
+                s->passed = at > s->key_us;
             }
-            goes = at >= s->key_us; // else it is one of the pictures before, which it cannot do without
-            s->passed = at > s->key_us;
         }
         if (goes && type == AVMEDIA_TYPE_VIDEO && pts == AV_NOPTS_VALUE) {
             if (dts == AV_NOPTS_VALUE || s->st->codecpar->video_delay > 0) {
@@ -858,12 +896,20 @@ static int32_t copy_packet(transcode_t *t, tc_source_t *c, tc_stream_t *s, AVPac
         }
     }
     int32_t st = 0;
-    if (goes && type == AVMEDIA_TYPE_VIDEO && is_container(c->r, "mov")) {
-        if (s->tail.n > 0 && pkt->dts != AV_NOPTS_VALUE && s->tail_dts != AV_NOPTS_VALUE &&
+    if (goes && mov_video) {
+        if (!s->seen_vis) {
+            if (dts != AV_NOPTS_VALUE) {
+                s->in_dts = dts;
+            }
+            if (pkt->pos >= 0 && pkt->pos > s->clip_pos) {
+                s->clip_pos = pkt->pos;
+            }
+        }
+        if ((s->tail.n > 0 || s->tail_lost) && pkt->dts != AV_NOPTS_VALUE && s->tail_dts != AV_NOPTS_VALUE &&
             pkt->dts <= s->tail_dts) {
             tc_drop_tail(s);
+            s->tail_lost = 0;
         }
-        int disc = (pkt->flags & AV_PKT_FLAG_DISCARD) != 0;
         int perm = disc && is_perm_hidden(s->st, &s->vis, pkt);
         int64_t at_us = pkt->pts == AV_NOPTS_VALUE ? s->dts : near_us(pkt->pts, tb);
         if (s->seen_vis &&
@@ -871,11 +917,28 @@ static int32_t copy_packet(transcode_t *t, tc_source_t *c, tc_stream_t *s, AVPac
             if (pkt->dts != AV_NOPTS_VALUE && (s->tail_dts == AV_NOPTS_VALUE || pkt->dts > s->tail_dts)) {
                 s->tail_dts = pkt->dts;
             }
-            st = tc_hold_tail(s, pkt, perm);
+            if (s->tail_lost) {
+                st = 0;
+            } else {
+                st = tc_hold_tail(s, pkt, perm);
+                if (st == PION_FFMPEG_E_LIMIT) {
+                    int64_t tdts = s->tail_dts;
+                    tc_drop_tail(s);
+                    s->tail_dts = tdts;
+                    s->tail_lost = 1;
+                    st = 0;
+                }
+            }
             pkt->pts = pts;
             pkt->dts = dts;
             pkt->duration = duration;
             return st;
+        }
+        if (s->tail_lost) {
+            pkt->pts = pts;
+            pkt->dts = dts;
+            pkt->duration = duration;
+            return PION_FFMPEG_E_COPY_EDITS;
         }
         if (s->tail.n > 0) {
             for (int i = 0; i < s->tail.n && st == 0; i++) {
@@ -891,6 +954,10 @@ static int32_t copy_packet(transcode_t *t, tc_source_t *c, tc_stream_t *s, AVPac
         st = st == 0 ? hand_copy(t, s, pkt) : st;
         pkt->opaque = opaque;
     } else if (goes) {
+        if (type == AVMEDIA_TYPE_AUDIO && is_container(c->r, "mov") && dts != AV_NOPTS_VALUE &&
+            (s->in_dts == AV_NOPTS_VALUE || dts > s->in_dts)) {
+            s->in_dts = dts;
+        }
         st = hand_copy(t, s, pkt);
     }
     pkt->pts = pts;
@@ -3552,7 +3619,11 @@ static int32_t use_stream(transcode_t *t, int source, int index, int decoded) {
     memset(s, 0, sizeof(*s));
     s->source = source;
     s->st = t->sources[source].r->fmt->streams[index];
-    s->dts = s->next_dts = s->last_pts = s->resample = s->end_pts = s->tail_dts = AV_NOPTS_VALUE;
+    s->dts = s->next_dts = s->last_pts = s->resample = s->end_pts = s->tail_dts = s->in_dts = AV_NOPTS_VALUE;
+    s->clip_pos = -1;
+    s->vis0_ts = s->st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && is_container(t->sources[source].r, "mov")
+                     ? first_vis_index_ts(s->st)
+                     : AV_NOPTS_VALUE;
     s->tick = (AVRational){1, 1};
     s->ended = s->over = !decoded;
     int32_t st = decoded ? tc_open_decoder(t, s) : 0;

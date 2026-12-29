@@ -11,6 +11,6 @@ subdir = "packages/aio"
 [[package]]
 name = "http1"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:http1-v0.2.1"
-rev = "c0d083591233b644110a32d47e8d51d6008a9580"
+ref = "tag:http1-v0.2.2"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/http1"

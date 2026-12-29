@@ -4,167 +4,167 @@ version = 1
 [[package]]
 name = "adb_proto"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:adb_proto-v0.1.0"
-rev = "196da8e5b8fc45e80cfb1fd113f9b8848b6eecba"
+ref = "tag:adb_proto-v0.1.2"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/adb_proto"
 
 [[package]]
 name = "asn1"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:tls13-v0.6.5"
-rev = "77d16ba90b91edf8956bf55b70144f8c2a028aca"
+ref = "tag:asn1-v0.1.3"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/asn1"
 
 [[package]]
 name = "base64"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:base64-v0.1.2"
-rev = "9afcbaf6fc0a23e4319b272463a36bac6cd86eec"
+ref = "tag:base64-v0.1.3"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/base64"
 
 [[package]]
 name = "crypto"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:crypto-v0.8.4"
-rev = "2355eda221fdd409a02c790ec50bd6019ee10fba"
+ref = "tag:crypto-v0.8.12"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/crypto"
 
 [[package]]
 name = "crypto_accel"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:crypto_accel-v0.1.16"
-rev = "5c1192e9b4bb595fae8a9549aee8c7961339e0f6"
+ref = "tag:crypto_accel-v0.1.21"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/crypto_accel"
 
 [[package]]
 name = "disco"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:disco-v0.1.3"
-rev = "c725323d016124ec21520ba0d546dac5f977e7d7"
+ref = "tag:disco-v0.1.4"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/disco"
 
 [[package]]
 name = "flate"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:flate-v0.1.6"
-rev = "033920c87506b6c24305a72b11fdb1d91a8f894a"
+ref = "tag:flate-v0.1.18"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/flate"
 
 [[package]]
 name = "http1"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:http1-v0.2.0"
-rev = "1dc5b09a212fdd7e135963bf7527356dc8284dc6"
+ref = "tag:http1-v0.2.2"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/http1"
 
 [[package]]
 name = "http2"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:http2-v0.1.3"
-rev = "0858bb5e48bbc24aefb2978292be1bfc1b37cd73"
+ref = "tag:http2-v0.1.5"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/http2"
 
 [[package]]
 name = "http_client"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:http_client-v0.1.0"
-rev = "0858bb5e48bbc24aefb2978292be1bfc1b37cd73"
+ref = "tag:http_client-v0.1.2"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/http_client"
 
 [[package]]
 name = "iroh_endpoint"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:iroh_endpoint-v0.3.8"
-rev = "5c1192e9b4bb595fae8a9549aee8c7961339e0f6"
+ref = "tag:iroh_endpoint-v0.3.17"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/iroh_endpoint"
 
 [[package]]
 name = "iroh_relay"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:iroh_relay-v0.1.0"
-rev = "f3dd74b313a13b83ba38e518c7191c57fd595d05"
+ref = "tag:iroh_relay-v0.1.2"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/iroh_relay"
 
 [[package]]
 name = "mainline_dht"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:mainline_dht-v0.1.2"
-rev = "a721b8603a448b8d30fcb2aa51cea49c6af07838"
+ref = "tag:mainline_dht-v0.1.4"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/mainline_dht"
 
 [[package]]
 name = "mdns"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:mdns-v0.1.0"
-rev = "bad94dd0f5f11c93a735103044de840053e5b74f"
+ref = "tag:mdns-v0.2.1"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/mdns"
 
 [[package]]
 name = "mlkem768"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:tls13-v0.6.5"
-rev = "77d16ba90b91edf8956bf55b70144f8c2a028aca"
+ref = "tag:mlkem768-v0.2.1"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/mlkem768"
 
 [[package]]
 name = "mlkem_core"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:tls13-v0.6.5"
-rev = "77d16ba90b91edf8956bf55b70144f8c2a028aca"
+ref = "tag:mlkem_core-v0.2.1"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/mlkem_core"
 
 [[package]]
 name = "netaddr"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:netaddr-v0.1.2"
-rev = "0c1ff772b915dc5392cddeeb383d08340dd12cda"
+ref = "tag:netaddr-v0.1.4"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/netaddr"
 
 [[package]]
 name = "portmapper"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:portmapper-v0.1.0"
-rev = "f3dd74b313a13b83ba38e518c7191c57fd595d05"
+ref = "tag:portmapper-v0.1.2"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/portmapper"
 
 [[package]]
 name = "quic"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:quic-v0.3.15"
-rev = "5c1192e9b4bb595fae8a9549aee8c7961339e0f6"
+ref = "tag:quic-v0.3.36"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/quic"
 
 [[package]]
 name = "sha3"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:tls13-v0.6.5"
-rev = "77d16ba90b91edf8956bf55b70144f8c2a028aca"
+ref = "tag:sha3-v0.2.1"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/sha3"
 
 [[package]]
 name = "stun"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:stun-v0.1.2"
-rev = "b8a57c0b8ec08952ba0ee69785704769ec5324e5"
+ref = "tag:stun-v0.1.4"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/stun"
 
 [[package]]
 name = "tls13"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:tls13-v0.6.6"
-rev = "36c5b197172284982318605c7d97a6e44c527f88"
+ref = "tag:tls13-v0.6.15"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/tls13"
 
 [[package]]
 name = "updater"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:updater-v0.3.6"
-rev = "033920c87506b6c24305a72b11fdb1d91a8f894a"
+ref = "tag:updater-v0.3.10"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/updater"
 
 [[package]]
 name = "websocket"
 git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "tag:websocket-v0.3.0"
-rev = "1dc5b09a212fdd7e135963bf7527356dc8284dc6"
+ref = "tag:websocket-v0.3.3"
+rev = "75e17b814593d4f44a66b7fdbe3813ba1fdde49b"
 subdir = "packages/websocket"

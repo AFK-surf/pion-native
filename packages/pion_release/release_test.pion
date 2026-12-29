@@ -42,6 +42,7 @@ fn test_release(build : Int64, version : String) -> Release {
     size: archive.length().to_int64(),
     min_os: "10.15",
     notes_url: "https://example.com/notes",
+    expires: 0L,
   }
 }
 
@@ -883,4 +884,245 @@ test "verify_apk_delta_output rejects non-zero exit, missing file, and byte mism
     "missing output file must fail")
   assert(expect_err(verify_apk_delta_output(signed, true, Some("wrong-apk-bytes!".to_bytes()))) == "APK delta applier did not reproduce the signed APK",
     "mismatched output bytes must fail")
+}
+
+fn signed_payload_text(body : Bytes) -> String {
+  let root = expect_ok(updater::parse_strict_json_bytes(body))
+  let signed = updater::json_get(root, "signed").unwrap_or(json::JNull)
+  let encoded = expect_ok(required_text(signed, "release"))
+  expect_ok(base64::decode(encoded)).to_string()
+}
+
+test "manifest_bytes omits empty min_os and notes_url and verifies with updater" {
+  let feed = test_feed()
+  let (seed, _, ring) = test_keys()
+  let archive = "example archive".to_bytes()
+  let rel = Release::{
+    version: "1.0.10",
+    build: 10L,
+    file: "linux-x64-10-example.zip",
+    sha256: updater::artifact_sha256_hex(archive),
+    size: archive.length().to_int64(),
+    min_os: "",
+    notes_url: "",
+    expires: 0L,
+  }
+  let body = expect_ok(manifest_bytes(feed, rel, seed))
+  let payload_text = signed_payload_text(body)
+  assert(payload_text.index_of("\"min_os\"") < 0, "empty min_os must be omitted from signed payload")
+  assert(payload_text.index_of("\"notes_url\"") < 0, "empty notes_url must be omitted from signed payload")
+  assert(payload_text.index_of("\"expires\"") < 0, "zero expires must be omitted from signed payload")
+  assert(body.to_string().index_of("\"expires\"") < 0, "zero expires must be omitted from outer manifest")
+  let (manifest, path) = expect_ok(updater::verify_desktop_manifest(body.to_string(), ring))
+  assert(manifest.min_os == "" && manifest.notes_url == "" && manifest.expires == 0L,
+    "updater must accept omitted optional fields")
+  assert(path == rel.file, "outer file must match signed file")
+  assert(verify_manifest(feed, body, ring).is_ok(), "verify_manifest must accept omitted optional fields")
+}
+
+test "manifest_bytes retains non-empty min_os and notes_url and accepts legacy empty strings" {
+  let feed = test_feed()
+  let (seed, _, ring) = test_keys()
+  let rel = test_release(11L, "1.0.11")
+  let body = expect_ok(manifest_bytes(feed, rel, seed))
+  let payload_text = signed_payload_text(body)
+  assert(payload_text.index_of("\"min_os\":\"10.15\"") >= 0, "non-empty min_os must be retained")
+  assert(payload_text.index_of("\"notes_url\":\"https://example.com/notes\"") >= 0, "non-empty notes_url must be retained")
+  let verified = expect_ok(verify_manifest(feed, body, ring))
+  assert(verified.min_os == "10.15" && verified.notes_url == "https://example.com/notes", "verified values must match")
+
+  // Simulate a legacy v0.2.2 manifest that explicitly serialized empty min_os and notes_url.
+  let legacy_payload = updater::json_obj([
+    ("build", json::JInt(12L)),
+    ("channel", json::JStr(feed.channel)),
+    ("file", json::JStr("linux-x64-12-example.zip")),
+    ("kind", json::JStr(feed.kind)),
+    ("min_os", json::JStr("")),
+    ("notes_url", json::JStr("")),
+    ("sha256", json::JStr(rel.sha256)),
+    ("size", json::JInt(rel.size)),
+    ("version", json::JStr("1.0.12")),
+  ])
+  let signed = expect_ok(updater::sign_canonical_payload(seed, legacy_payload))
+  let legacy_body = expect_ok(updater::stringify_strict_json(updater::json_obj([
+    ("version", json::JStr("1.0.12")),
+    ("versionCode", json::JInt(12L)),
+    ("file", json::JStr("linux-x64-12-example.zip")),
+    ("sha256", json::JStr(rel.sha256)),
+    ("size", json::JInt(rel.size)),
+    ("signed", updater::json_obj([
+      ("key", json::JStr(signed.key_id)),
+      ("release", json::JStr(signed.release_b64)),
+      ("signature", json::JStr(signed.signature_b64)),
+    ])),
+  ]))).to_bytes()
+  let legacy_verified = expect_ok(verify_manifest(feed, legacy_body, ring))
+  assert(legacy_verified.build == 12L && legacy_verified.min_os == "" && legacy_verified.notes_url == "",
+    "legacy manifests with empty min_os/notes_url must remain accepted")
+}
+
+test "manifest_bytes writes signed expires in canonical order and outer JSON" {
+  let feed = test_feed()
+  let (seed, _, ring) = test_keys()
+  let digest = updater::artifact_sha256_hex("raw".to_bytes())
+  let exp = 1893456000L
+  let rel = Release::{ ..test_release(20L, "1.0.20"), min_os: "", notes_url: "", expires: exp }
+  let delta_fields = [
+    ("raw", updater::json_obj([("sha256", json::JStr(digest)), ("size", json::JInt(3L))])),
+    ("deltas", json::JArr([updater::json_obj([
+      ("from", json::JInt(19L)), ("file", json::JStr("delta.delta")),
+      ("sha256", json::JStr(digest)), ("size", json::JInt(3L)),
+    ])])),
+  ]
+  let body = expect_ok(manifest_bytes(feed, rel, seed, delta_fields=delta_fields))
+  let payload_text = signed_payload_text(body)
+  let deltas_idx = payload_text.index_of("\"deltas\":")
+  let expires_idx = payload_text.index_of("\"expires\":1893456000")
+  let file_idx = payload_text.index_of("\"file\":\"" + rel.file + "\"")
+  assert(deltas_idx >= 0 && expires_idx > deltas_idx && file_idx > expires_idx,
+    "expires must sit between deltas and file in canonical payload: " + payload_text)
+  let root = expect_ok(updater::parse_strict_json_bytes(body))
+  assert(updater::json_get(root, "expires").is_some(), "outer manifest must contain expires when set")
+  let (manifest, _) = expect_ok(updater::verify_desktop_manifest(body.to_string(), ring))
+  assert(manifest.expires == exp, "updater must read back signed expires")
+  assert(verify_manifest(feed, body, ring).is_ok(), "verify_manifest must accept signed expires with deltas")
+}
+
+test "resolve_expires and parse_expires_sec validate build.json expires, --expires-sec, overflow, and conflicts" {
+  let feed = test_feed()
+  let archive = "example archive".to_bytes()
+  let now = 1700000000L
+
+  // build.json expires
+  let meta_exp = expect_ok(updater::parse_strict_json("{\"version\":\"1.0.1\",\"build\":1,\"file\":\"app.zip\",\"expires\":1893456000}"))
+  let rel_exp = expect_ok(new_release(feed, meta_exp, archive, expires_sec=0L, now_sec=now))
+  assert(rel_exp.expires == 1893456000L && rel_exp.min_os == "" && rel_exp.notes_url == "",
+    "build.json expires must be parsed and empty optional fields default to empty")
+
+  // --expires-sec TTL
+  let ttl = expect_ok(parse_expires_sec("3600"))
+  assert(ttl == 3600L, "parse_expires_sec must parse positive decimal")
+  let meta_no_exp = expect_ok(updater::parse_strict_json("{\"version\":\"1.0.1\",\"build\":1,\"file\":\"app.zip\"}"))
+  let rel_ttl = expect_ok(new_release(feed, meta_no_exp, archive, expires_sec=ttl, now_sec=now))
+  assert(rel_ttl.expires == now + 3600L, "TTL must add to now_sec")
+
+  // Boundary MAX_BUILD
+  let meta_max = expect_ok(updater::parse_strict_json("{\"version\":\"1.0.1\",\"build\":1,\"file\":\"app.zip\",\"expires\":9007199254740991}"))
+  assert(expect_ok(new_release(feed, meta_max, archive)).expires == MAX_BUILD, "MAX_BUILD expires must be accepted")
+  assert(compute_expires(MAX_BUILD - now, now).is_ok(), "exact MAX_BUILD sum must pass")
+  assert(compute_expires(MAX_BUILD - now + 1L, now).is_err(), "overflow past MAX_BUILD must fail")
+
+  // Conflict between build.json expires and --expires-sec
+  assert(expect_err(new_release(feed, meta_exp, archive, expires_sec=60L, now_sec=now)).index_of("both") >= 0,
+    "providing both build.json expires and --expires-sec must fail")
+
+  // Invalid build.json expires values
+  for bad in ["0", "-1", "9007199254740992", "\"1893456000\"", "null", "true", "12.5", "1.0"] {
+    let raw = "{\"version\":\"1.0.1\",\"build\":1,\"file\":\"app.zip\",\"expires\":" + bad + "}"
+    let meta = expect_ok(updater::parse_strict_json(raw))
+    assert(new_release(feed, meta, archive).is_err(), "invalid build.json expires must fail: " + bad)
+  }
+
+  // Invalid --expires-sec strings
+  for bad in ["", "0", "-5", "+10", "abc", "12s", "9007199254740992"] {
+    assert(parse_expires_sec(bad).is_err(), "invalid --expires-sec must fail: " + bad)
+  }
+}
+
+test "plan_manifest reuses live expires only in TTL mode for identical reruns" {
+  let feed = test_feed()
+  let (seed, _, ring) = test_keys()
+  let (other_seed, _, _) = test_other_keys()
+  let t1 = 1700000000L
+  let t2 = 1700000005L
+  let rel1 = Release::{ ..test_release(30L, "1.0.30"), expires: t1 + 3600L }
+  let rel2 = Release::{ ..rel1, expires: t2 + 3600L }
+  let live_body = expect_ok(manifest_bytes(feed, rel1, seed))
+  let current = test_response(200, live_body)
+
+  // TTL mode across seconds: both normal and --initial reruns return AlreadyLive with original bytes.
+  match expect_ok(plan_manifest(feed, current, rel2, seed, ring, ring, false, reuse_live_expires=true)) {
+    PublishPlan::AlreadyLive(body) => assert(bytes_equal(body, live_body), "normal TTL rerun must keep live manifest bytes")
+    PublishPlan::Upload(_, _, _, _) => assert(false, "normal TTL rerun must not re-upload")
+  }
+  match expect_ok(plan_manifest(feed, current, rel2, seed, ring, ring, true, reuse_live_expires=true)) {
+    PublishPlan::AlreadyLive(body) => assert(bytes_equal(body, live_body), "initial TTL rerun must keep live manifest bytes")
+    PublishPlan::Upload(_, _, _, _) => assert(false, "initial TTL rerun must not re-upload")
+  }
+
+  // Explicit build.json expires (reuse_live_expires=false) with different timestamp must still conflict.
+  assert(expect_err(plan_manifest(feed, current, rel2, seed, ring, ring, false, reuse_live_expires=false)).index_of("different manifest") >= 0,
+    "explicit expires mismatch must fail normal rerun")
+  assert(expect_err(plan_manifest(feed, current, rel2, seed, ring, ring, true, reuse_live_expires=false)).index_of("missing live manifest") >= 0,
+    "explicit expires mismatch must fail --initial rerun")
+
+  // TTL mode must still reject changed artifact fields or different signing key.
+  let changed = Release::{ ..rel2, sha256: updater::artifact_sha256_hex("different".to_bytes()) }
+  assert(expect_err(plan_manifest(feed, current, changed, seed, ring, ring, false, reuse_live_expires=true)).index_of("different manifest") >= 0,
+    "changed artifact in TTL mode must fail")
+  assert(plan_manifest(feed, current, rel2, other_seed, ring, ring, false, reuse_live_expires=true).is_err(),
+    "changed signing key in TTL mode must fail")
+}
+
+test "verify_manifest rejects mismatched outer and signed expires" {
+  let feed = test_feed()
+  let (seed, _, ring) = test_keys()
+  let exp = 1893456000L
+  let rel_exp = Release::{ ..test_release(40L, "1.0.40"), expires: exp }
+  let body_exp = expect_ok(manifest_bytes(feed, rel_exp, seed))
+  let root_exp = expect_ok(updater::parse_strict_json_bytes(body_exp))
+  let base_fields = match root_exp {
+    json::JObj(fields) => fields
+    _ => {
+      assert(false, "manifest root must be object")
+      []
+    }
+  }
+  let without_expires : Array[(String, json::JsonValue)] = []
+  let tampered_expires : Array[(String, json::JsonValue)] = []
+  let float_expires : Array[(String, json::JsonValue)] = []
+  let string_expires : Array[(String, json::JsonValue)] = []
+  for field in base_fields {
+    if field.key == "expires" {
+      tampered_expires.push(("expires", json::JInt(exp + 1L)))
+      float_expires.push(("expires", json::JFloat(1893456000.0)))
+      string_expires.push(("expires", json::JStr("1893456000")))
+    } else {
+      without_expires.push((field.key, field.value))
+      tampered_expires.push((field.key, field.value))
+      float_expires.push((field.key, field.value))
+      string_expires.push((field.key, field.value))
+    }
+  }
+  let missing_body = expect_ok(updater::stringify_strict_json(updater::json_obj(without_expires))).to_bytes()
+  assert(expect_err(verify_manifest(feed, missing_body, ring)).index_of("missing signed expires") >= 0,
+    "missing outer expires must be rejected")
+  let tampered_body = expect_ok(updater::stringify_strict_json(updater::json_obj(tampered_expires))).to_bytes()
+  assert(expect_err(verify_manifest(feed, tampered_body, ring)).index_of("differs from signed expires") >= 0,
+    "tampered outer expires must be rejected")
+  let float_body = body_exp.to_string().replace("\"expires\":1893456000", "\"expires\":1893456000.0").to_bytes()
+  assert(float_body.to_string().index_of("\"expires\":1893456000.0") >= 0, "test fixture must contain 1893456000.0")
+  assert(verify_manifest(feed, float_body, ring).is_err(),
+    "float outer expires must be rejected")
+  let string_body = expect_ok(updater::stringify_strict_json(updater::json_obj(string_expires))).to_bytes()
+  assert(expect_err(verify_manifest(feed, string_body, ring)).index_of("positive safe integer") >= 0,
+    "string outer expires must be rejected")
+
+  // Signed manifest without expires must reject injected outer expires.
+  let rel_none = Release::{ ..test_release(41L, "1.0.41"), expires: 0L }
+  let body_none = expect_ok(manifest_bytes(feed, rel_none, seed))
+  let root_none = expect_ok(updater::parse_strict_json_bytes(body_none))
+  let extra_fields : Array[(String, json::JsonValue)] = []
+  match root_none {
+    json::JObj(fields) => {
+      for field in fields {
+        extra_fields.push((field.key, field.value))
+      }
+    }
+    _ => assert(false, "manifest root must be object")
+  }
+  extra_fields.push(("expires", json::JInt(exp)))
+  let extra_body = expect_ok(updater::stringify_strict_json(updater::json_obj(extra_fields))).to_bytes()
+  assert(expect_err(verify_manifest(feed, extra_body, ring)).index_of("without signed expires") >= 0,
+    "extra outer expires without signed expires must be rejected")
 }

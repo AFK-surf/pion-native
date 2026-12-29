@@ -1,6 +1,7 @@
 import "base64"
 import "fetch"
 import "fs"
+import "fs_ops"
 import "json"
 import "seep_s3"
 import "updater"
@@ -94,12 +95,18 @@ fn plan_manifest(
   ring : updater::KeyRing,
   live_keys : updater::KeyRing,
   initial : Bool,
+  reuse_live_expires~ : Bool = false,
 ) -> Result[PublishPlan, String] {
   if initial && current.status == 200 {
     match verify_manifest(feed, current.body, live_keys) {
       Ok(existing) => {
         if existing.build > 0L && release.build == existing.build {
-          let body = manifest_bytes(feed, release, seed, delta_fields=signed_delta_fields(current.body)?)?
+          let expected_release = if reuse_live_expires && existing.expires > 0L {
+            Release::{ ..release, expires: existing.expires }
+          } else {
+            release
+          }
+          let body = manifest_bytes(feed, expected_release, seed, delta_fields=signed_delta_fields(current.body)?)?
           let _ = verify_manifest(feed, body, ring)?
           if bytes_equal(current.body, body) {
             return Ok(PublishPlan::AlreadyLive(body))
@@ -112,7 +119,13 @@ fn plan_manifest(
   }
   let live = live_build(feed, current, live_keys, initial)?
   if !initial && release.build == live {
-    let body = manifest_bytes(feed, release, seed, delta_fields=signed_delta_fields(current.body)?)?
+    let existing = verify_manifest(feed, current.body, live_keys)?
+    let expected_release = if reuse_live_expires && existing.expires > 0L {
+      Release::{ ..release, expires: existing.expires }
+    } else {
+      release
+    }
+    let body = manifest_bytes(feed, expected_release, seed, delta_fields=signed_delta_fields(current.body)?)?
     let _ = verify_manifest(feed, body, ring)?
     if bytes_equal(current.body, body) {
       return Ok(PublishPlan::AlreadyLive(body))
@@ -135,6 +148,8 @@ fn prepare_publish(
   ring : updater::KeyRing,
   live_keys : updater::KeyRing,
   initial : Bool,
+  expires_sec~ : Int64 = 0L,
+  now_sec~ : Int64 = 0L,
 ) -> Result[PublishPlan, String] {
   if initial && current.status == 200 {
     // Reject invalid/foreign existing manifests without reading the candidate archive.
@@ -150,8 +165,8 @@ fn prepare_publish(
     let _ = live_build(feed, current, live_keys, initial)?
   }
   let archive = read(w, archive_path)?
-  let release = new_release(feed, read_json(w, input)?, archive)?
-  match plan_manifest(feed, current, release, seed, ring, live_keys, initial)? {
+  let release = new_release(feed, read_json(w, input)?, archive, expires_sec=expires_sec, now_sec=now_sec)?
+  match plan_manifest(feed, current, release, seed, ring, live_keys, initial, reuse_live_expires=expires_sec > 0L)? {
     PublishPlan::AlreadyLive(body) => Ok(PublishPlan::AlreadyLive(body))
     PublishPlan::Upload(live, rel, _, body) => Ok(PublishPlan::Upload(live, rel, archive, body))
   }
@@ -237,9 +252,11 @@ fn verify_public(
 fn publish_bucket(
   w : World, bucket : Bucket, feed : Feed, input : String, archive_path : String,
   seed : Bytes, ring : updater::KeyRing, live_keys : updater::KeyRing, initial : Bool, options : DeltaOptions,
+  expires_sec~ : Int64 = 0L,
 ) -> Result[Unit, String] {
   let current = object_request(w, bucket, "GET", feed.name, Bytes::new(0), [], MANIFEST_LIMIT)?
-  match prepare_publish(w, feed, current, input, archive_path, seed, ring, live_keys, initial)? {
+  let now_sec = fs_ops::unix_time_ms() / 1000L
+  match prepare_publish(w, feed, current, input, archive_path, seed, ring, live_keys, initial, expires_sec=expires_sec, now_sec=now_sec)? {
     PublishPlan::AlreadyLive(body) => {
       let expected_build = verify_manifest(feed, body, ring)?.build
       verify_public(w, feed, body, expected_build, ring, None)
@@ -268,7 +285,7 @@ fn publish_bucket(
   }
 }
 
-let USAGE : String = "pion-release publish <config.json> <os> <arch> <build.json> --expected-pubkey <base64> --archive <path> [--prev-pubkey <base64>] [--initial] [--delta-mode <binary|mac-zip|linux-tar-gz|android-apk>] [--delta-installed-file <rel-path>]... [--delta-apk-verify-arg <arg>]... [--delta-deadline-sec <N>] [--delta-max-ratio <percent>]"
+let USAGE : String = "pion-release publish <config.json> <os> <arch> <build.json> --expected-pubkey <base64> --archive <path> [--prev-pubkey <base64>] [--initial] [--expires-sec <N>] [--delta-mode <binary|mac-zip|linux-tar-gz|android-apk>] [--delta-installed-file <rel-path>]... [--delta-apk-verify-arg <arg>]... [--delta-deadline-sec <N>] [--delta-max-ratio <percent>]"
 
 fn validate_delta_cli(
   os : String,
@@ -311,6 +328,7 @@ fn run(w : World, args : Array[String]) -> Result[Unit, String] {
   let verify_args : Array[String] = []
   let mut deadline = 0
   let mut ratio = 0
+  let mut expires_sec = 0L
   let mut i = 6
   while i < args.length() {
     if args[i] == "--initial" && !initial {
@@ -330,6 +348,15 @@ fn run(w : World, args : Array[String]) -> Result[Unit, String] {
       }
       i = i + 1
       prev = Some(map_error(base64::decode(args[i]), fn(_) { "invalid base64 --prev-pubkey" })?)
+    } else if args[i] == "--expires-sec" {
+      if expires_sec > 0L {
+        return Err("duplicate --expires-sec")
+      }
+      if i + 1 >= args.length() || args[i + 1].starts_with("--") {
+        return Err("--expires-sec requires a positive integer value")
+      }
+      i = i + 1
+      expires_sec = parse_expires_sec(args[i])?
     } else if i + 1 < args.length() && args[i] == "--delta-mode" && mode == "" {
       i = i + 1
       mode = args[i]
@@ -377,9 +404,9 @@ fn run(w : World, args : Array[String]) -> Result[Unit, String] {
     "s3" => {
       let feed = parse_feed(config, args[3], args[4], required_text(config, "public_base")?)?
       let bucket = parse_bucket(w, config, feed.allow_http)?
-      publish_bucket(w, bucket, feed, args[5], archive, seed, ring, live_keys, initial, options)
+      publish_bucket(w, bucket, feed, args[5], archive, seed, ring, live_keys, initial, options, expires_sec=expires_sec)
     }
-    "github" => publish_github(w, config, args[3], args[4], args[5], archive, seed, ring, live_keys, initial, options)
+    "github" => publish_github(w, config, args[3], args[4], args[5], archive, seed, ring, live_keys, initial, options, expires_sec=expires_sec)
     _ => Err("backend must be s3 or github")
   }
 }

@@ -43,9 +43,19 @@ from the bytes it will send, and uses `file` as the basename suffix.
   "build": 104,
   "file": "desktop.zip",
   "min_os": "10.15",
-  "notes_url": "https://example.com/releases/1.2.3"
+  "notes_url": "https://example.com/releases/1.2.3",
+  "expires": 1893456000
 }
 ```
+
+Empty or omitted `min_os` and `notes_url` fields are omitted from the signed
+canonical payload; legacy manifests that still contain `"min_os": ""` or
+`"notes_url": ""` remain accepted when verifying live feeds.
+
+To sign an expiry timestamp (Unix epoch seconds in `1..=9007199254740991`), either
+set `"expires"` in `build.json` or pass `--expires-sec <N>` (TTL added to the
+current UTC Unix timestamp). Providing both is rejected. When set, `"expires"` is
+included in both the signed canonical payload and the top-level manifest JSON.
 
 Inject `PION_RELEASE_ED25519_SEED` as a base64-encoded 32-byte Ed25519 seed.
 Pass the base64-encoded 32-byte public key embedded in the client as
@@ -161,6 +171,7 @@ python3 -B packages/pion_release/e2e/publish.py /path/to/pion-release
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.2.3 | Empty `min_os` and `notes_url` were always written to signed payloads as `""`, and signed `expires` was unsupported. | Empty `min_os` and `notes_url` are omitted from signed payloads (while legacy feeds containing `""` remain accepted), and optional `expires` (Unix epoch seconds in `1..=9007199254740991`) is supported via `build.json` `"expires"` or `--expires-sec <N>` (mutually exclusive) and written to both the signed payload and top-level manifest JSON. | Omit `min_os`/`notes_url` or leave them empty as desired; pass `build.json` `"expires"` or `--expires-sec <N>` to opt into signed expiry. |
 | 0.2.2 | `check_delta_baseline` and `verify_manifest` capped `delta.from_build` at `2147483647L` (32-bit signed max), forcing feeds with larger JSON-safe build numbers to skip deltas. | `delta.from_build` uses `MAX_BUILD` (`9007199254740991L`), matching `release.build` and `updater`. | No action needed. |
 | 0.2.1 | `--delta-mode` supported only `binary`, `mac-zip`, and `linux-tar-gz`. | `--delta-mode android-apk` emits `SFDELTA1` patches with transparent `inflate`/`deflate` ranges for changed deflated APK entries, verifies byte-exact reproduction of the signed APK via repeatable `--delta-apk-verify-arg` before upload (falling back to full-APK publish on mismatch), and records the signed APK hash and size in `raw`. | Repack Android APKs with `dev.invar.Delta repack` before zipalign/signing and pass `--delta-mode android-apk` with `--delta-apk-verify-arg <arg>...`. |
 | 0.2.0 | Feeds published only a full archive. | Optional SFDELTA1 patches use the authenticated live baseline and appear in the signed feed after public verification. | Pass `--delta-mode` to opt in. |

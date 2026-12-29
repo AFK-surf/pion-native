@@ -1940,7 +1940,8 @@ static int side_by_side(void), known_beside(void);
 #else
 #define known_beside() 1
 #endif
-static int pool_comes(const io_t *io) { return io->comes || io->looks; }
+/* No `||`: with that GCC reads all 8 bytes there on arm64, `nparked` too, and ThreadSanitizer calls it a race. */
+static int pool_comes(const io_t *io) { return io->comes | io->looks; }
 static int pool_late(io_t *io, uint32_t now) { /* with the lock: whether the one that comes is late. `now` is 0 where nothing lay there */
   if (!now || !known_beside()) return 0;
   if (!io->waits) io->waits = now;

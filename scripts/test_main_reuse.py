@@ -221,6 +221,8 @@ class ScopeHash(unittest.TestCase):
         self.assertTrue(m.in_scope("ffmpeg-macos", "packages/audio_out/src/audio_out.pion"))
         self.assertTrue(m.in_scope("ffmpeg-macos", "packages/fs_ops/src/fs_ops.pion"))
         self.assertTrue(m.in_scope("ffmpeg-macos", "pion.lock"))
+        self.assertTrue(m.in_scope("ffmpeg-macos", "scripts/ffmpeg-macos-c-test.sh"))
+        self.assertTrue(m.in_scope("ffmpeg-macos", "scripts/c-passes.sh"))
         self.assertTrue(m.in_scope("ffmpeg-macos", ".github/workflows/ffmpeg-macos.yml"))
         self.assertTrue(m.in_scope("ffmpeg-macos", "scripts/main_reuse.py"))
         self.assertFalse(m.in_scope("ffmpeg-macos", "packages/ffmpeg/web/src/a.js"))
@@ -419,6 +421,8 @@ class ScopeHash(unittest.TestCase):
                 "packages/audio_out/native/pion_audio_out.c",
                 "packages/fs_ops/src/fs_ops.pion",
                 "packages/fs_ops/native/pion_fs_ops.c",
+                "scripts/ffmpeg-macos-c-test.sh",
+                "scripts/c-passes.sh",
                 ".github/workflows/ffmpeg-macos.yml",
             ):
                 self.assertTrue(_gha_paths_match(pats, p), f"ffmpeg-macos {ev} missed {p}")
@@ -857,6 +861,154 @@ class Reuse(unittest.TestCase):
             set(),
         )
 
+    def test_ffmpeg_macos_reuse_requires_warm_caches(self):
+        rev = self.env["PION_REV"]
+        bucket = self.now.strftime("%Y-%m-%d")
+        locks = "abc1234567890123"
+        passed = "ffmpeg-macos-c-passed-v1-macOS-0123456789abcdef"
+        cas = f"pion-native-cas-ffmpeg-macos-darwin-arm64-{'1' * 16}-{'2' * 16}-{locks}-{bucket}"
+        git = f"pion-native-git-darwin-arm64-{locks}"
+        prebuilt = f"pionc-prebuilt-macOS-ARM64-{rev}-v1"
+        scope = self.scopes["ffmpeg-macos"]
+
+        run = dict(self.run, path=".github/workflows/ffmpeg-macos.yml")
+        final_run = dict(run, head_commit=dict(run["head_commit"]), head_repository=dict(run["head_repository"]))
+        jobs = [dict(
+            head_sha="b" * 40, run_attempt=1, status="completed", conclusion="success",
+            name="FFmpeg on macOS ARM64",
+        )]
+        arts = [dict(id=42, name="reuse-ffmpeg-macos-pr7", expired=False, size_in_bytes=200)]
+        proof_lines = [self.tree, passed, cas, git, scope]
+
+        def cache_entry(key, created=self.now, accessed=self.now, size=1234, ref=m.MAIN):
+            return dict(
+                key=key, ref=ref, size_in_bytes=size,
+                created_at=created.isoformat(), last_accessed_at=accessed.isoformat(),
+            )
+
+        cache_entries = {
+            m.FFMPEG_MACOS_C_PASS_PREFIX: [cache_entry(passed)],
+            cas: [cache_entry(cas)],
+            git: [cache_entry(git)],
+            prebuilt: [cache_entry(prebuilt)],
+        }
+
+        def fetch(path):
+            if path.startswith("commits/"):
+                return json.dumps([self.pr])
+            if path == f"actions/workflows/ffmpeg-macos.yml/runs?event=pull_request&head_sha={'b' * 40}":
+                return json.dumps(dict(workflow_runs=[run], total_count=1))
+            if path == "actions/runs/8":
+                return json.dumps(final_run)
+            if path == "actions/runs/8/attempts/1/jobs":
+                return json.dumps(dict(jobs=jobs, total_count=1))
+            if path == "actions/runs/8/artifacts":
+                return json.dumps(dict(artifacts=arts, total_count=1))
+            if path == "actions/artifacts/42/zip":
+                return _make_zip("\n".join(proof_lines) + "\n")
+            for key_prefix, items in cache_entries.items():
+                if path.startswith(f"actions/caches?ref={m.MAIN}&key={key_prefix}&"):
+                    return json.dumps(dict(total_count=len(items), actions_caches=items))
+            if path.startswith(f"actions/caches?ref={m.MAIN}&key="):
+                return json.dumps(dict(total_count=0, actions_caches=[]))
+            raise AssertionError(path)
+
+        # All caches warm + matching scope/proof -> skip_macos=True.
+        self.assertTrue(m.decide_ffmpeg_macos_reuse(
+            self.env, fetch, self.now, scope_fn=lambda s, r="HEAD": self.scopes[s],
+        ))
+        self.assertEqual(
+            m.workflow_output("ffmpeg-macos", self.env, fetch, self.now),
+            [("skip_macos", False)],  # real HEAD scope differs from fake self.scopes["ffmpeg-macos"]
+        )
+
+        # Missing or stale each required cache -> False.
+        for key in (m.FFMPEG_MACOS_C_PASS_PREFIX, cas, git, prebuilt):
+            with self.subTest(missing=key):
+                saved = cache_entries[key]
+                cache_entries[key] = []
+                self.assertFalse(m.decide_ffmpeg_macos_reuse(
+                    self.env, fetch, self.now, scope_fn=lambda s, r="HEAD": self.scopes[s],
+                ))
+                cache_entries[key] = saved
+
+        # Newer C-pass cache on main with a different hash -> False.
+        cache_entries[m.FFMPEG_MACOS_C_PASS_PREFIX] = [
+            cache_entry(passed, created=self.now - timedelta(hours=2)),
+            cache_entry("ffmpeg-macos-c-passed-v1-macOS-" + "f" * 16, created=self.now - timedelta(minutes=5)),
+        ]
+        self.assertFalse(m.decide_ffmpeg_macos_reuse(
+            self.env, fetch, self.now, scope_fn=lambda s, r="HEAD": self.scopes[s],
+        ))
+        # Stale C-pass access (>5d) -> False.
+        cache_entries[m.FFMPEG_MACOS_C_PASS_PREFIX] = [
+            cache_entry(passed, created=self.now - timedelta(days=6), accessed=self.now - timedelta(days=6)),
+        ]
+        self.assertFalse(m.decide_ffmpeg_macos_reuse(
+            self.env, fetch, self.now, scope_fn=lambda s, r="HEAD": self.scopes[s],
+        ))
+        cache_entries[m.FFMPEG_MACOS_C_PASS_PREFIX] = [cache_entry(passed)]
+
+        # CAS older than 24h or wrong UTC day -> False.
+        cache_entries[cas] = [cache_entry(cas, created=self.now - timedelta(hours=24))]
+        self.assertFalse(m.decide_ffmpeg_macos_reuse(
+            self.env, fetch, self.now, scope_fn=lambda s, r="HEAD": self.scopes[s],
+        ))
+        cache_entries[cas] = [cache_entry(cas)]
+        old_cas = f"pion-native-cas-ffmpeg-macos-darwin-arm64-{'1' * 16}-{'2' * 16}-{locks}-2026-12-25"
+        proof_lines[2] = old_cas
+        self.assertFalse(m.decide_ffmpeg_macos_reuse(
+            self.env, fetch, self.now, scope_fn=lambda s, r="HEAD": self.scopes[s],
+        ))
+        proof_lines[2] = cas
+
+        # Mismatched git lock hash -> False.
+        proof_lines[3] = "pion-native-git-darwin-arm64-" + "9" * 16
+        self.assertFalse(m.decide_ffmpeg_macos_reuse(
+            self.env, fetch, self.now, scope_fn=lambda s, r="HEAD": self.scopes[s],
+        ))
+        proof_lines[3] = git
+
+        # Legacy 1-line or truncated proof -> False.
+        saved_proof = proof_lines[:]
+        proof_lines[:] = [scope]
+        self.assertFalse(m.decide_ffmpeg_macos_reuse(
+            self.env, fetch, self.now, scope_fn=lambda s, r="HEAD": self.scopes[s],
+        ))
+        proof_lines[:] = saved_proof
+
+        # Stale git or prebuilt cache (>5d) -> False.
+        cache_entries[git] = [cache_entry(git, accessed=self.now - timedelta(days=5, minutes=1))]
+        self.assertFalse(m.decide_ffmpeg_macos_reuse(
+            self.env, fetch, self.now, scope_fn=lambda s, r="HEAD": self.scopes[s],
+        ))
+        cache_entries[git] = [cache_entry(git)]
+        cache_entries[prebuilt] = [cache_entry(prebuilt, accessed=self.now - timedelta(days=5, minutes=1))]
+        self.assertFalse(m.decide_ffmpeg_macos_reuse(
+            self.env, fetch, self.now, scope_fn=lambda s, r="HEAD": self.scopes[s],
+        ))
+        cache_entries[prebuilt] = [cache_entry(prebuilt)]
+
+        # Rerun, non-main push, changed PR run, missing PION_REV, API error -> False.
+        self.assertFalse(m.decide_ffmpeg_macos_reuse(
+            dict(self.env, GITHUB_RUN_ATTEMPT="2"), Mock(), self.now,
+        ))
+        self.assertFalse(m.decide_ffmpeg_macos_reuse(
+            dict(self.env, GITHUB_EVENT_NAME="pull_request"), Mock(), self.now,
+        ))
+        self.assertFalse(m.decide_ffmpeg_macos_reuse(
+            dict(self.env, PION_REV="bad"), Mock(), self.now,
+        ))
+        final_run["run_attempt"] = 2
+        self.assertFalse(m.decide_ffmpeg_macos_reuse(
+            self.env, fetch, self.now, scope_fn=lambda s, r="HEAD": self.scopes[s],
+        ))
+        final_run["run_attempt"] = 1
+        self.assertEqual(
+            m.workflow_output("ffmpeg-macos", self.env, Mock(side_effect=TimeoutError), self.now),
+            [("skip_macos", False)],
+        )
+
     def test_workflow_reuse_modes(self):
         repo = self.env["GITHUB_REPOSITORY"]
         for wf_file, job_name, art_name, scope in (
@@ -1214,6 +1366,13 @@ class Reuse(unittest.TestCase):
         ff_mac = Path(".github/workflows/ffmpeg-macos.yml").read_text()
         self.assertIn("--workflow ffmpeg-macos", ff_mac)
         self.assertIn("mode: restore", ff_mac)
+        self.assertIn("mode: save", ff_mac)
+        self.assertIn("slot: ffmpeg-macos", ff_mac)
+        self.assertIn("refresh-hours: '24'", ff_mac)
+        self.assertIn("ffmpeg-macos-c-passed-v1-", ff_mac)
+        self.assertIn("ffmpeg-macos-c-passed-pr", ff_mac)
+        self.assertIn("scripts/ffmpeg-macos-c-test.sh", ff_mac)
+        self.assertIn("scripts/c-passes.sh", ff_mac)
         self.assertIn("reuse-ffmpeg-macos-pr", ff_mac)
         self.assertNotIn("PION_CACHE_DIR:", ff_mac)
         self.assertIn('"packages/audio_out/**"', ff_mac)

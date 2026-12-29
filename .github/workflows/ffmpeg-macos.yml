@@ -13,6 +13,8 @@ on:
       - "packages/ffmpeg_devices/**"
       - "packages/audio_out/**"
       - "packages/fs_ops/**"
+      - "scripts/ffmpeg-macos-c-test.sh"
+      - "scripts/c-passes.sh"
       - ".github/workflows/ffmpeg-macos.yml"
       - "!packages/ffmpeg/web/**"
       - "!packages/ffmpeg/bench/**"
@@ -25,6 +27,8 @@ on:
       - "packages/ffmpeg_devices/**"
       - "packages/audio_out/**"
       - "packages/fs_ops/**"
+      - "scripts/ffmpeg-macos-c-test.sh"
+      - "scripts/c-passes.sh"
       - ".github/workflows/ffmpeg-macos.yml"
       - "!packages/ffmpeg/web/**"
       - "!packages/ffmpeg/bench/**"
@@ -88,6 +92,10 @@ jobs:
     name: FFmpeg on macOS ARM64
     runs-on: macos-15
     timeout-minutes: 3
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
     steps:
       - name: Record job start
         run: |
@@ -98,68 +106,40 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Fetch the pinned bundled FFmpeg
-        run: sh packages/ffmpeg/bundled/fetch.sh macos-arm64 full "$RUNNER_TEMP/ff"
+      - name: Restore C suite passes
+        id: c-passed
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/c-suite-passed
+          key: ffmpeg-macos-c-passed-v1-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: ffmpeg-macos-c-passed-v1-${{ runner.os }}-
 
-      - name: Run C tests against bundled FFmpeg
+      - name: Take C suite passes of the pull request
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          C_PASSES_ARTIFACT_PREFIX=ffmpeg-macos-c-passed
+          C_SUITE_PASSED="$RUNNER_TEMP/c-suite-passed"
+          sh scripts/c-passes.sh
+
+      # Runs in the background while the Pion toolchain and CAS are restored in the foreground.
+      - name: Start bundled FFmpeg C tests
         run: |
-          set -euo pipefail
-          FF="$RUNNER_TEMP/ff"
-          W="$RUNNER_TEMP/ff-ctest"
-          mkdir -p "$W/shared"
-
-          T0=$(date +%s)
-          clang -std=c11 -O2 -Wall -Wextra -Werror -DPION_FFMPEG_TESTING -I"$FF/include" \
-            -c packages/ffmpeg/native/pion_ffmpeg.c -o "$W/pion_ffmpeg.o" &
-          P1=$!
-          clang -std=c11 -O0 -Wall -Wextra -Werror -DPION_FFMPEG_TESTING -I"$FF/include" \
-            -c packages/ffmpeg/native/pion_ffmpeg_test.c -o "$W/pion_ffmpeg_test.o" &
-          P2=$!
-          wait "$P1"
-          wait "$P2"
-          clang "$W/pion_ffmpeg.o" "$W/pion_ffmpeg_test.o" -L"$FF/lib" -Wl,-rpath,"$FF/lib" \
-            -lavfilter -lavformat -lavcodec -lswscale -lswresample -lavutil -lm -lpthread \
-            -framework CoreFoundation -framework CoreVideo -o "$W/ctest"
-          T1=$(date +%s)
-          echo "Compile took $((T1 - T0))s"
-
-          # Verify the test binary links only the bundled @rpath dylibs, never a system/Homebrew FFmpeg.
-          if otool -L "$W/ctest" | grep -E 'libav|libsw' | grep -v '@rpath/'; then
-            echo "FAIL: test binary links an FFmpeg library outside @rpath" >&2
-            exit 1
-          fi
-
-          for part in 1 2 3; do
-            "$W/ctest" "$W/shared" >"$W/part.$part.log" 2>&1 &
-            eval "PID_$part=$!"
-          done
-          RC=0
-          for part in 1 2 3; do
-            eval "wait \$PID_$part" || RC=1
-          done
-          T2=$(date +%s)
-          cat "$W/part.1.log" "$W/part.2.log" "$W/part.3.log" >"$W/all.log"
-          cat "$W/all.log"
-          echo "C tests (3 parts) took $((T2 - T1))s (rc=$RC)"
-          if [ "$RC" -ne 0 ]; then
-            exit "$RC"
-          fi
-
-          RAN=$(grep -c '^ok ' "$W/all.log" || true)
-          SKIPPED_LINES=$(grep '^skipped' "$W/all.log" || true)
-          if [ -n "$SKIPPED_LINES" ]; then
-            SKIPPED=$(printf '%s\n' "$SKIPPED_LINES" | wc -l | tr -d ' ')
-            echo "=== Skipped C tests ($SKIPPED) ==="
-            printf '%s\n' "$SKIPPED_LINES"
-          else
-            SKIPPED=0
-            echo "=== Skipped C tests (0) ==="
-          fi
-          echo "C tests summary: ran ${RAN}, skipped ${SKIPPED} (max allowed: ${MAX_C_SKIPS})"
-          if [ "$SKIPPED" -gt "$MAX_C_SKIPS" ]; then
-            echo "::error::Skipped C test count (${SKIPPED}) exceeded baseline (${MAX_C_SKIPS})"
-            exit 1
-          fi
+          mkdir -p "$RUNNER_TEMP/ff-ctest-bg"
+          cd "$RUNNER_TEMP/ff-ctest-bg"
+          (
+            rc=0
+            FFMPEG_C_PASSED="$RUNNER_TEMP/c-suite-passed" \
+              FF_DIR="$RUNNER_TEMP/ff" \
+              FFMPEG_MIRROR_DIR="$RUNNER_TEMP/ff-mirror" \
+              MAX_C_SKIPS="$MAX_C_SKIPS" \
+              sh "$GITHUB_WORKSPACE/scripts/ffmpeg-macos-c-test.sh" || rc=$?
+            echo "$rc" >c-test.rc.part
+            mv c-test.rc.part c-test.rc
+          ) >c-test.log 2>&1 </dev/null &
+          echo "$!" >c-test.pid
 
       - name: Restore Pion toolchain
         id: toolchain
@@ -205,16 +185,38 @@ jobs:
           mode: restore
           pionc: ${{ env.PIONC }}
           rt-lib: ${{ env.PION_RT_LIB }}
-          slot: macos
+          slot: ffmpeg-macos
           prefix: pion-native
-          refresh-hours: '4'
+          refresh-hours: '24'
           locks: pion.lock
           cas-dir: ${{ runner.temp }}/pion-cas
           git-dir: ${{ runner.temp }}/pion-git
 
+      - name: Wait for bundled FFmpeg C tests
+        run: |
+          set -eu
+          BG="$RUNNER_TEMP/ff-ctest-bg"
+          PID=$(cat "$BG/c-test.pid")
+          while [ ! -f "$BG/c-test.rc" ] && kill -0 "$PID" 2>/dev/null; do
+            sleep 1
+          done
+          if [ -f "$BG/c-test.log" ]; then
+            cat "$BG/c-test.log"
+          fi
+          if [ ! -f "$BG/c-test.rc" ]; then
+            echo "FAIL: bundled FFmpeg C tests exited without recording a status" >&2
+            exit 1
+          fi
+          RC=$(cat "$BG/c-test.rc")
+          exit "$RC"
+
       - name: Run Pion tests (ffmpeg, ffmpeg_player, ffmpeg_stream)
         run: |
           set -euo pipefail
+          if [ -d "$RUNNER_TEMP/ff-mirror/github.com" ] && [ -n "$(find "$RUNNER_TEMP/ff-mirror/github.com" -type f 2>/dev/null | head -n 1)" ]; then
+            export PION_PREBUILT_MIRROR="file://${RUNNER_TEMP%/}/ff-mirror/"
+            echo "Using local prebuilt mirror: $PION_PREBUILT_MIRROR"
+          fi
           for pkg in packages/ffmpeg packages/ffmpeg_player packages/ffmpeg_stream; do
             T0=$(date +%s)
             echo "=== pionc test $pkg ==="
@@ -236,11 +238,50 @@ jobs:
           cat "$RUNNER_TEMP/missing.out"
           grep -q "macOS: brew install ffmpeg" "$RUNNER_TEMP/missing.out"
 
+      - name: Name C suite passes
+        if: always() && (github.ref == 'refs/heads/main' || github.event_name == 'pull_request')
+        continue-on-error: ${{ github.event_name == 'pull_request' }}
+        run: |
+          if [ -n "$(ls -A "$RUNNER_TEMP/c-suite-passed" 2>/dev/null)" ]; then
+            echo "C_PASSED_KEY=ffmpeg-macos-c-passed-v1-$RUNNER_OS-$(cd "$RUNNER_TEMP/c-suite-passed" && grep -r . . | LC_ALL=C sort | shasum -a 256 | cut -c 1-16)" >> "$GITHUB_ENV"
+          fi
+
+      - name: Save C suite passes
+        if: always() && github.ref == 'refs/heads/main' && env.C_PASSED_KEY != '' && env.C_PASSED_KEY != steps.c-passed.outputs.cache-matched-key
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/c-suite-passed
+          key: ${{ env.C_PASSED_KEY }}
+
+      - name: Pack C suite passes
+        if: "always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
+        continue-on-error: true
+        timeout-minutes: 1
+        run: |
+          mkdir -p "$RUNNER_TEMP/c-suite-passed"
+          tar -cf "$RUNNER_TEMP/passed.tar" -C "$RUNNER_TEMP/c-suite-passed" .
+
+      - name: Keep C suite passes
+        if: "always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ffmpeg-macos-c-passed-pr${{ github.event.pull_request.number }}-${{ runner.os }}
+          path: ${{ runner.temp }}/passed.tar
+          retention-days: 7
+          overwrite: true
+
       - name: Record reuse proof
         if: "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
         continue-on-error: true
         timeout-minutes: 1
-        run: python3 -B scripts/main_reuse.py --scope ffmpeg-macos > "$RUNNER_TEMP/reuse.txt"
+        env:
+          CAS_KEY: ${{ steps.pion-cache.outputs.cas-key }}
+          GIT_KEY: ${{ steps.pion-cache.outputs.git-key }}
+        run: |
+          SCOPE=$(python3 -B scripts/main_reuse.py --scope ffmpeg-macos)
+          printf '%s\n' "$(git rev-parse 'HEAD^{tree}')" "$C_PASSED_KEY" "$CAS_KEY" "$GIT_KEY" "$SCOPE" > "$RUNNER_TEMP/reuse.txt"
 
       - name: Keep reuse proof
         if: "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"
@@ -252,6 +293,18 @@ jobs:
           path: ${{ runner.temp }}/reuse.txt
           retention-days: 7
           overwrite: true
+
+      # Only default-branch runs write the CAS cache; PRs restore main's warm cache read-only.
+      - name: Save Pion CAS
+        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
+        with:
+          mode: save
+          pionc: ${{ env.PIONC }}
+          default-branch: main
+          job-timeout-s: '180'
+          save-reserve-s: '25'
+          drop-bin: 'true'
+          working-set: 'true'
 
       - name: Check 60s duration target
         if: always()

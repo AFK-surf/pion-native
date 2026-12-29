@@ -17,6 +17,10 @@
 set -eu
 
 pass_name='^[a-z0-9_]+-[0-9a-f]{64}$'
+artifact_prefix=${C_PASSES_ARTIFACT_PREFIX:-c-suite-passed}
+case "$artifact_prefix" in
+  ''|-*|*[!a-zA-Z0-9_-]*) echo "invalid C_PASSES_ARTIFACT_PREFIX" >&2; exit 2 ;;
+esac
 if command -v cygpath >/dev/null 2>&1; then
   C_SUITE_PASSED=$(cygpath -u "$C_SUITE_PASSED")
 fi
@@ -99,7 +103,7 @@ take_pr_passes() {
 
   # Pick the newest by timestamp (GitHub sorts the artifacts list by descending ID, which is not monotonic with time).
   # A run keeps what it took itself too, so the newest has them all.
-  name="c-suite-passed-pr$target_pr-$RUNNER_OS"
+  name="$artifact_prefix-pr$target_pr-$RUNNER_OS"
   run=$(ask api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts" -f name="$name" -f per_page=30 --jq \
     '[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id)] | sort_by(.updated_at // .created_at) | last | .workflow_run.id // empty') || {
     if [ "$(budget_left)" -le 0 ]; then budget_hit=1; fi

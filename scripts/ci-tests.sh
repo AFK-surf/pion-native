@@ -371,8 +371,9 @@ run_aio() {
     "$PIONC" check --json packages/aio/e2e/other_package/app &&
     "$PIONC" check --json packages/aio/e2e/mix &&
     aio_none || return 1
+  [ "$(uname -s)" = Linux ] || return 0
   # Where the system lets no thread start. Linux alone counts threads there.
-  [ "$(uname -s)" != Linux ] || PION_AIO_NO_THREADS=1 prlimit --nproc=1 "$DIR/e2e-aio"
+  PION_AIO_NO_THREADS=1 prlimit --nproc=1 "$DIR/e2e-aio" && aio_musl
 }
 
 # The tasks that are no threads. What is done with that program goes side by side, since most of it only waits.
@@ -408,6 +409,16 @@ aio_gcc11() {
   for deb in "$CI_GCC11"/*.deb; do dpkg-deb -x "$deb" "$DIR/gcc-11" || return 1; done
   CC="$DIR/gcc-11/usr/bin/gcc-11" "$PIONC" build -o "$f" packages/aio/e2e/fibers &&
     PION_AIO_REQUIRE_GCC=11 PION_AIO_REQUIRE_URING=1 "$f"
+}
+
+# A program may be built with a C library that knows less of Linux than the one here, as musl does, and nothing else in this job
+# would miss what that one lacks. So this compiles with the headers of musl, and of the system's only with those of the kernel.
+aio_musl() {
+  packages_ready musl-dev || return 1
+  triple=$(cc -dumpmachine)
+  mkdir -p "$DIR/linux" && ln -sfn /usr/include/linux /usr/include/asm-generic "/usr/include/$triple/asm" "$DIR/linux/" &&
+    cc -std=c11 -O2 -Wall -Wextra -Werror -fsyntax-only -nostdinc -isystem "/usr/include/${triple%-gnu}-musl" \
+      -isystem "$(cc -print-file-name=include)" -isystem "$DIR/linux" packages/aio/native/pion_aio.c
 }
 
 # What Android links has every function that the package calls. A refused start must leave the closure alone.

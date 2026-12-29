@@ -302,7 +302,7 @@ static int file_watched(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t 
   return 1; /* also if it failed: then it is known why */
 }
 static int read_at_once(slot *s, uint8_t *p, int32_t len, int64_t at, int32_t *n) {
-  *n = (int32_t)preadv2(s->fd, &(struct iovec){p, (size_t)len}, 1, at, RWF_NOWAIT);
+  *n = (int32_t)read_cached(s->fd, p, (size_t)len, at);
   return *n >= 0;
 }
 #define READ_LONG 50000 /* ns: a small one from memory takes a tenth of that, one from the disk more */

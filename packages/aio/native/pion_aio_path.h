@@ -228,6 +228,21 @@ static int refused(int32_t code) { return code > 0 && (errno = code); }
 #else
 #define REFUSED(sign) 0
 #endif
+/* `statx`, by its number and with a type of our own for what it writes: glibc has had it since 2.28, and musl since 1.2.5, but without a name for NODUMP. */
+typedef struct { int64_t tv_sec; uint32_t tv_nsec; int32_t none; } file_time;
+typedef struct {
+  uint32_t mask, block;
+  uint64_t attributes;
+  uint32_t nlink, uid, gid;
+  uint16_t mode, none;
+  uint64_t ino, size, blocks, attributes_mask;
+  file_time atime, btime, ctime, mtime;
+  uint64_t rest[16];
+} file_says;
+_Static_assert(sizeof(file_says) == 256, "as Linux writes it");
+static int ask_file(int fd, file_says *x) {
+  return (int)syscall(__NR_statx, fd, "", 0x1000 | 0x4000 /* AT_EMPTY_PATH, AT_STATX_DONT_SYNC */, 0x7ff /* STATX_BASIC_STATS */, x);
+}
 /* What the system knows of a name without having to wait for anybody. 1: `said` and `out` are the answer, the one that `stat` gives. 0: a thread has to ask.
  *
  * The first call goes from name to name in memory alone, or gives up with EAGAIN. The second has a file system say what it knows by itself. That may be
@@ -242,16 +257,16 @@ static int refused(int32_t code) { return code > 0 && (errno = code); }
  * task holds up its thread as with any other thing that the library knows nothing of, and the others go on elsewhere (`pion_aio_held.h`). */
 static int is_in_memory(path_job *j) {
   struct open_how how = {.flags = (uint64_t)(O_PATH | O_CLOEXEC | (j->follow ? 0 : O_NOFOLLOW)), .resolve = RESOLVE_CACHED};
-  struct statx x;
+  file_says x;
   int fd = REFUSED(1) ? -1 : (int)syscall(__NR_openat2, AT_FDCWD, j->a.name, &how, sizeof how);
   j->said = fd < 0 ? -errno : 0;
   if (fd < 0) return j->said == -ENOENT || j->said == -ENOTDIR || j->said == -ELOOP;
   gap(28);
-  int known = !REFUSED(-1) && !statx(fd, "", AT_EMPTY_PATH | AT_STATX_DONT_SYNC, STATX_BASIC_STATS, &x) && (x.stx_attributes_mask & STATX_ATTR_NODUMP);
+  int known = !REFUSED(-1) && !ask_file(fd, &x) && (x.attributes_mask & 0x40 /* STATX_ATTR_NODUMP */);
   close(fd);
   if (known) {
-#define NS_IN(t) ns_of(x.stx_##t##time.tv_sec, x.stx_##t##time.tv_nsec)
-    const int64_t all[] = {kind_of(x.stx_mode), (int64_t)x.stx_size, NS_IN(m), NS_IN(c), NS_IN(a), (int64_t)x.stx_ino, x.stx_nlink};
+#define NS_IN(t) ns_of(x.t##time.tv_sec, x.t##time.tv_nsec)
+    const int64_t all[] = {kind_of(x.mode), (int64_t)x.size, NS_IN(m), NS_IN(c), NS_IN(a), (int64_t)x.ino, x.nlink};
     memcpy(j->out, all, sizeof all);
   }
   return known;

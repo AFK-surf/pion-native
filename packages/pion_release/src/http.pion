@@ -89,7 +89,16 @@ fn signed_object_request(
 }
 
 fn public_get(w : World, feed : Feed, name : String, limit : Int64) -> Result[fetch::Response, String] {
-  send(w, "GET", feed.public_base + "/" + name, [("cache-control", "no-cache")], Bytes::new(0), limit, feed.allow_http, true)
+  send(
+    w,
+    "GET",
+    feed.public_base + "/" + name,
+    [("cache-control", "no-cache"), ("user-agent", "pion-release/0.1")],
+    Bytes::new(0),
+    limit,
+    feed.allow_http,
+    true,
+  )
 }
 
 fn archive_put(w : World, bucket : Bucket, release : Release, archive : Bytes) -> Result[Unit, String] {

@@ -190,7 +190,7 @@ def publish(binary, config, metadata, archive, environment, build, flags, *, os_
             "--expected-pubkey", base64.b64encode(key).decode(),
             "--archive", str(archive), *flags]
     return subprocess.run(args, env=dict(environment, PION_RELEASE_ED25519_SEED=base64.b64encode(seed).decode()),
-                          capture_output=True, text=True, timeout=15)
+                          capture_output=True, text=True, timeout=60)
 
 
 def signed_payload(data):
@@ -218,6 +218,7 @@ class GitHub(Storage):
         url = urlsplit(self.path)
         if url.path.startswith(self.DOWNLOAD + "/"):
             assert self.headers.get("Authorization") is None
+            assert self.headers.get("User-Agent") == "pion-release/0.1", self.headers.get("User-Agent")
             tag, name = unquote(url.path[len(self.DOWNLOAD) + 1:]).split("/")
             state["events"].append(("download", tag, name))
             asset = state["assets"][state["tags"][tag]].get(name)
@@ -334,11 +335,16 @@ def check_github(binary, directory, server):
     assert stable["latest-macos-arm64.json"] == macos
     assert signed_payload(beta[LATEST][1])["build"] == 1
     state["bad_public"] = original[1]
-    run(3, error="differs from the just-published manifest")
+    events = run(3)
+    assert events[-3:] == [
+        ("rename", 10, LATEST + ".build-3", LATEST),
+        ("download", "latest-stable", LATEST),
+        ("download", "latest-stable", LATEST),
+    ], events
     assert signed_payload(stable[LATEST][1])["build"] == 3
     options["allow_http"] = False
     assert run(4, error="overrides require allow_http") == []
-    print("PASS GitHub: shared platform tag, alternate channel tag, asset ordering, rename recovery, immutable collision, public verification failure")
+    print("PASS GitHub: shared platform tag, alternate channel tag, asset ordering, rename recovery, immutable collision, stale public readback retry")
 
     options["allow_http"] = True
     state["bad_public"] = False

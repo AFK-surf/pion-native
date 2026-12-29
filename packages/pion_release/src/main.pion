@@ -2,6 +2,7 @@ import "base64"
 import "fetch"
 import "fs"
 import "json"
+import "os"
 import "seep_s3"
 import "updater"
 
@@ -90,16 +91,65 @@ fn prepare(
   Ok((release, archive))
 }
 
+let VERIFY_PUBLIC_DELAYS_MS : Array[Int] = [1000, 2000, 2000, 3000, 4000, 5000, 5000]
+
+fn is_retryable_public_status(status : Int) -> Bool {
+  status == 404 || status == 408 || status == 429 || (status >= 500 && status <= 599)
+}
+
+fn verify_public_with(
+  feed : Feed,
+  body : Bytes,
+  ring : updater::KeyRing,
+  delays_ms : Array[Int],
+  get : () -> Result[(Int, Bytes), String],
+  sleep : (Int) -> Unit,
+) -> Result[Unit, String] {
+  let expected = body.to_string()
+  let mut attempt = 0
+  while true {
+    let err = match get() {
+      Err(message) => message
+      Ok(response) => {
+        let (status, resp_body) = response
+        if status != 200 {
+          let message = status_error("public manifest verification", status)
+          if !is_retryable_public_status(status) {
+            return Err(message)
+          }
+          message
+        } else {
+          let _ = verify_manifest(feed, resp_body, ring)?
+          if resp_body.to_string() == expected {
+            return Ok(())
+          }
+          "public manifest differs from the just-published manifest"
+        }
+      }
+    }
+    if attempt >= delays_ms.length() {
+      return Err(err)
+    }
+    sleep(delays_ms[attempt])
+    attempt = attempt + 1
+  }
+  Err("public manifest verification failed")
+}
+
 fn verify_public(w : World, feed : Feed, body : Bytes, ring : updater::KeyRing) -> Result[Unit, String] {
-  let response = public_get(w, feed, feed.name, MANIFEST_LIMIT)?
-  if response.status != 200 {
-    return Err(status_error("public manifest verification", response.status))
-  }
-  let _ = verify_manifest(feed, response.body, ring)?
-  if response.body.to_string() != body.to_string() {
-    return Err("public manifest differs from the just-published manifest")
-  }
-  Ok(())
+  verify_public_with(
+    feed,
+    body,
+    ring,
+    VERIFY_PUBLIC_DELAYS_MS,
+    fn() {
+      let response = public_get(w, feed, feed.name, MANIFEST_LIMIT)?
+      Ok((response.status, response.body))
+    },
+    fn(ms) {
+      let _ = os::wait_terminated(w, ms)
+    },
+  )
 }
 
 fn publish_bucket(

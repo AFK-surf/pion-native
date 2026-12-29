@@ -53,3 +53,242 @@ test "temporary credential token is part of the signature" {
   assert(signature.index_of("SignedHeaders=host;range;x-amz-content-sha256;x-amz-date;x-amz-security-token,") >= 0, "session token missing from the signed header list")
   assert(signature.ends_with("Signature=ead293e461dd9b5d7fe67f192905b62ed37d6cafa8500e8e7e2f619682bbbeaf"), "SigV4 signature differs from the reference vector")
 }
+
+fn test_feed() -> Feed {
+  Feed::{
+    kind: "example-linux-x64",
+    channel: "stable",
+    name: "latest-linux-x64.json",
+    public_base: "https://example.com/releases/download/latest-stable",
+    allow_http: false,
+  }
+}
+
+fn test_manifest(feed : Feed, seed : Bytes, build : Int64) -> Bytes {
+  let release = Release::{
+    version: "1.0." + build.to_string(),
+    build: build,
+    file: "linux-x64-" + build.to_string() + "-example.zip",
+    sha256: "0000000000000000000000000000000000000000000000000000000000000000",
+    size: 16L,
+    min_os: "10.15",
+    notes_url: "https://example.com/notes",
+  }
+  expect_ok(manifest_bytes(feed, release, seed))
+}
+
+fn assert_eq_ints(actual : Array[Int], expected : Array[Int], msg : String) -> Unit {
+  assert(actual.length() == expected.length(), msg)
+  let mut i = 0
+  while i < actual.length() {
+    assert(actual[i] == expected[i], msg)
+    i = i + 1
+  }
+}
+
+test "verify_public succeeds immediately with zero sleep" {
+  let seed = Bytes::new(32)
+  let pk = expect_ok(crypto::ed25519_public_key(seed))
+  let ring = expect_ok(signing_ring(seed, pk))
+  let feed = test_feed()
+  let manifest = test_manifest(feed, seed, 2L)
+  let mut calls = 0
+  let sleeps : Array[Int] = []
+  let res = verify_public_with(
+    feed,
+    manifest,
+    ring,
+    VERIFY_PUBLIC_DELAYS_MS,
+    fn() {
+      calls = calls + 1
+      Ok((200, manifest))
+    },
+    fn(ms) { sleeps.push(ms) },
+  )
+  assert(res.is_ok(), "expected immediate verification to succeed")
+  assert(calls == 1, "expected exactly 1 call")
+  assert(sleeps.length() == 0, "expected 0 sleeps on first-attempt success")
+}
+
+test "verify_public retries transient 404 responses with backoff" {
+  let seed = Bytes::new(32)
+  let pk = expect_ok(crypto::ed25519_public_key(seed))
+  let ring = expect_ok(signing_ring(seed, pk))
+  let feed = test_feed()
+  let manifest = test_manifest(feed, seed, 2L)
+  let mut calls = 0
+  let sleeps : Array[Int] = []
+  let res = verify_public_with(
+    feed,
+    manifest,
+    ring,
+    VERIFY_PUBLIC_DELAYS_MS,
+    fn() {
+      calls = calls + 1
+      if calls <= 2 {
+        Ok((404, Bytes::new(0)))
+      } else {
+        Ok((200, manifest))
+      }
+    },
+    fn(ms) { sleeps.push(ms) },
+  )
+  assert(res.is_ok(), "expected verification to succeed after transient 404s")
+  assert(calls == 3, "expected 3 calls")
+  assert_eq_ints(sleeps, [1000, 2000], "expected [1000, 2000] backoff sequence")
+}
+
+test "verify_public retries stale valid manifest until updated manifest appears" {
+  let seed = Bytes::new(32)
+  let pk = expect_ok(crypto::ed25519_public_key(seed))
+  let ring = expect_ok(signing_ring(seed, pk))
+  let feed = test_feed()
+  let old_manifest = test_manifest(feed, seed, 1L)
+  let new_manifest = test_manifest(feed, seed, 2L)
+  let mut calls = 0
+  let sleeps : Array[Int] = []
+  let res = verify_public_with(
+    feed,
+    new_manifest,
+    ring,
+    VERIFY_PUBLIC_DELAYS_MS,
+    fn() {
+      calls = calls + 1
+      if calls == 1 {
+        Ok((200, old_manifest))
+      } else {
+        Ok((200, new_manifest))
+      }
+    },
+    fn(ms) { sleeps.push(ms) },
+  )
+  assert(res.is_ok(), "expected verification to succeed once new manifest is served")
+  assert(calls == 2, "expected 2 calls")
+  assert_eq_ints(sleeps, [1000], "expected single backoff sleep")
+}
+
+test "verify_public retries transient transport errors and 408/429/5xx" {
+  let seed = Bytes::new(32)
+  let pk = expect_ok(crypto::ed25519_public_key(seed))
+  let ring = expect_ok(signing_ring(seed, pk))
+  let feed = test_feed()
+  let manifest = test_manifest(feed, seed, 2L)
+  let mut calls = 0
+  let sleeps : Array[Int] = []
+  let res = verify_public_with(
+    feed,
+    manifest,
+    ring,
+    VERIFY_PUBLIC_DELAYS_MS,
+    fn() {
+      calls = calls + 1
+      if calls == 1 {
+        Err("timeout during GET")
+      } else if calls == 2 {
+        Ok((408, Bytes::new(0)))
+      } else if calls == 3 {
+        Ok((429, Bytes::new(0)))
+      } else if calls == 4 {
+        Ok((503, Bytes::new(0)))
+      } else {
+        Ok((200, manifest))
+      }
+    },
+    fn(ms) { sleeps.push(ms) },
+  )
+  assert(res.is_ok(), "expected verification to succeed after transient errors")
+  assert(calls == 5, "expected 5 calls")
+  assert_eq_ints(sleeps, [1000, 2000, 2000, 3000], "expected backoff sequence for transient errors")
+}
+
+test "verify_public fails closed after persistent 404" {
+  let seed = Bytes::new(32)
+  let pk = expect_ok(crypto::ed25519_public_key(seed))
+  let ring = expect_ok(signing_ring(seed, pk))
+  let feed = test_feed()
+  let manifest = test_manifest(feed, seed, 2L)
+  let mut calls = 0
+  let sleeps : Array[Int] = []
+  let res = verify_public_with(
+    feed,
+    manifest,
+    ring,
+    VERIFY_PUBLIC_DELAYS_MS,
+    fn() {
+      calls = calls + 1
+      Ok((404, Bytes::new(0)))
+    },
+    fn(ms) { sleeps.push(ms) },
+  )
+  match res {
+    Ok(_) => panic("expected failure on persistent 404")
+    Err(err) => assert(err == "public manifest verification returned HTTP 404", "unexpected error: " + err)
+  }
+  assert(calls == VERIFY_PUBLIC_DELAYS_MS.length() + 1, "expected all retry attempts to be exhausted")
+  assert_eq_ints(sleeps, VERIFY_PUBLIC_DELAYS_MS, "expected full backoff schedule")
+}
+
+test "verify_public does not retry permanent 403 and fails closed on tampered manifest" {
+  let seed = Bytes::new(32)
+  let pk = expect_ok(crypto::ed25519_public_key(seed))
+  let ring = expect_ok(signing_ring(seed, pk))
+  let feed = test_feed()
+  let manifest = test_manifest(feed, seed, 2L)
+  let mut calls_403 = 0
+  let sleeps_403 : Array[Int] = []
+  let res_403 = verify_public_with(
+    feed,
+    manifest,
+    ring,
+    VERIFY_PUBLIC_DELAYS_MS,
+    fn() {
+      calls_403 = calls_403 + 1
+      Ok((403, Bytes::new(0)))
+    },
+    fn(ms) { sleeps_403.push(ms) },
+  )
+  match res_403 {
+    Ok(_) => panic("expected failure on 403")
+    Err(err) => assert(err == "public manifest verification returned HTTP 403", "unexpected error: " + err)
+  }
+  assert(calls_403 == 1, "403 must not be retried")
+  assert(sleeps_403.length() == 0, "403 must not sleep")
+
+  let mut calls_tampered = 0
+  let sleeps_tampered : Array[Int] = []
+  let res_tampered = verify_public_with(
+    feed,
+    manifest,
+    ring,
+    VERIFY_PUBLIC_DELAYS_MS,
+    fn() {
+      calls_tampered = calls_tampered + 1
+      Ok((200, "{\"signed\":{}}".to_bytes()))
+    },
+    fn(ms) { sleeps_tampered.push(ms) },
+  )
+  assert(res_tampered.is_err(), "tampered manifest must fail closed")
+  assert(calls_tampered == 1, "invalid manifest signature must fail immediately")
+  assert(sleeps_tampered.length() == 0, "invalid manifest must not sleep")
+
+  let old_manifest = test_manifest(feed, seed, 1L)
+  let mut calls_stale = 0
+  let sleeps_stale : Array[Int] = []
+  let res_stale = verify_public_with(
+    feed,
+    manifest,
+    ring,
+    VERIFY_PUBLIC_DELAYS_MS,
+    fn() {
+      calls_stale = calls_stale + 1
+      Ok((200, old_manifest))
+    },
+    fn(ms) { sleeps_stale.push(ms) },
+  )
+  match res_stale {
+    Ok(_) => panic("expected failure on persistently stale manifest")
+    Err(err) => assert(err == "public manifest differs from the just-published manifest", "unexpected error: " + err)
+  }
+  assert(calls_stale == VERIFY_PUBLIC_DELAYS_MS.length() + 1, "stale valid manifest must exhaust retries")
+  assert_eq_ints(sleeps_stale, VERIFY_PUBLIC_DELAYS_MS, "stale valid manifest must follow full backoff schedule")
+}

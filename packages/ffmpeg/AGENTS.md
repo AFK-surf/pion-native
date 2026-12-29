@@ -6,6 +6,7 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 
 ### Every change
 
+- Before modifying shared `native/pion_ffmpeg.c` or cutting an `ffmpeg` / `ffmpeg_web` release tag, align a single release owner and a 2-hour freeze window across active sessions; before merging into `main`, leave a heterogeneous review comment with actual test evidence on the GitHub PR.
 - After a change to a public item or its comment, in `ffmpeg_stream` too, write API.md anew (`pionc run packages/aio/e2e/docs -- write`), and change README.md and README.zh.md together, those of `web/` too.
 - `OPTIONS.md` and `OPTIONS.zh.md` have a row for every option that `ffmpeg`, `ffprobe` and `ffplay` have of their own. A change that makes one possible, or does it in another way, changes its row in both, and the lines in `e2e/options/src/main.pion` under the command that does the same; then run `sh packages/ffmpeg/e2e/options/compare.sh -the_option` (all of them take 3 minutes, too long for CI). For a new version of FFmpeg `e2e/options/lists.sh` makes the list, and `pionc run packages/aio/e2e/docs` names what has no row yet.
 - Readers, writers and filters share one table of the Opus packed-state handles (kind checked when pinned, `conn_lock` around every FFmpeg call, never held while taking `g_table_lock`; `close` drains, then frees outside every lock).

@@ -12,7 +12,7 @@ static int is_known(const char *name, int32_t follow) {
   if (fd < 0) return errno == EAGAIN ? NOT_NOW : errno == ENOENT || errno == ENOTDIR || errno == ELOOP ? KNOWN : NO_SUCH_CALL;
   int e = statx(fd, "", AT_EMPTY_PATH | AT_STATX_DONT_SYNC, STATX_BASIC_STATS, &x);
   CHECK(!close(fd));
-  return e ? NO_SUCH_CALL : x.stx_attributes_mask & STATX_ATTR_NODUMP ? KNOWN : MAY_BE_OLD;
+  return e ? NO_SUCH_CALL : x.stx_attributes_mask & 0x40 /* STATX_ATTR_NODUMP, for which musl has no name */ ? KNOWN : MAY_BE_OLD;
 }
 /* Whether it can at all: a mount anywhere on the machine has it say "not now". */
 static int can_be_known(const char *name) {

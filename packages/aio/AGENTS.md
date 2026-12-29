@@ -146,7 +146,7 @@ On Windows the first two hold, and it has no `fork`. The last two were not run t
 - A test in which a thread takes its stack along, so that whoever touches it afterwards is found out, uses `own_stack`. On macOS `pthread_join` is not enough for that: a thread says there that it is over and then goes on for some instructions, and whoever comes to `pthread_join` just then is let go at once. The stack was unmapped under such a thread now and then, and the program ended without a word (`test_send_stack_gone`). So the kernel is asked whether the thread is gone.
 - `write` of `pion_aio_open_file` is two bits, 1 to write and 2 to empty the file, which happens on the open descriptor, behind the check that it is a file.
 - A direct file wants memory that lies on a sector: `by_pieces` copies for a direct call whose `Bytes` does not, while a length or position that does not fit stays `Invalid`.
-- The C part has to compile with the kernel headers of Ubuntu 22.04 (Linux 5.15): newer flags and structures are defined there, never taken for granted.
+- The C part has to compile with the kernel headers of Ubuntu 22.04 (Linux 5.15): newer flags and structures are defined there, never taken for granted. And it has to compile with a C library that knows less of Linux than the one here, as musl and an older glibc do: so a call that came late (`openat2`, `statx`, `preadv2`) goes by its number, and the type of what it answers is our own where only the C library has one. With `statx` out of the C library three releases could not be built with musl, and nothing was red. Now the Linux job looks at the source with the headers of musl (`aio_musl` in `scripts/ci-tests.sh`).
 
 ### Documents
 

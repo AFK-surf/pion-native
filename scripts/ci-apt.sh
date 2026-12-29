@@ -37,6 +37,8 @@ missing() {
     /sbin/ldconfig -p | grep -q 'libGLESv2\.so\.2 ' || need libgles2
     ls /usr/share/glvnd/egl_vendor.d/*mesa*.json >/dev/null 2>&1 || need libegl-mesa0
     ls /usr/lib/x86_64-linux-gnu/dri/swrast_dri.so >/dev/null 2>&1 || need libgl1-mesa-dri
+    # aio: the headers of another C library.
+    ls -d /usr/include/*-linux-musl >/dev/null 2>&1 || need musl-dev
     need gcc-11
   fi
   packages=${packages# }

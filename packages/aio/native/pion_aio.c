@@ -45,6 +45,10 @@
 #ifndef RWF_NOWAIT
 #define RWF_NOWAIT 0x00000008
 #endif
+/* What the system has in memory, and no more. By the number of `preadv2`, which glibc has had since 2.26, and musl since 1.2.5. */
+static ssize_t read_cached(int fd, void *p, size_t len, int64_t at) {
+  return syscall(SYS_preadv2, fd, &(struct iovec){p, len}, 1, (long)at, (long)(at >> 32), RWF_NOWAIT);
+}
 #endif
 #include "pion_aio_sanitize.h"
 #ifdef __APPLE__
@@ -2297,9 +2301,8 @@ static void set_start(batch *b, int32_t i) {
 #ifdef __linux__
     /* What the page cache holds needs no thread. Past the cache RWF_NOWAIT still waits for the disk. */
     if (o->kind == PION_AIO_READ && !o->s->direct) {
-      struct iovec v = {op_ptr(b, o), (size_t)(o->len - o->done)};
-      ssize_t n = preadv2(o->s->fd, &v, 1, o->at + o->done, RWF_NOWAIT);
-      if (n == (ssize_t)v.iov_len) { finish(b, i, o->len); return; }
+      ssize_t n = read_cached(o->s->fd, op_ptr(b, o), (size_t)(o->len - o->done), o->at + o->done);
+      if (n == o->len - o->done) { finish(b, i, o->len); return; }
       if (n > 0) o->done += (int32_t)n;
     }
 #endif

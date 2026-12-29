@@ -1,0 +1,2 @@
+| Since 0.14.1 a program for Linux could not be built with musl (`--target x86_64-linux-musl`, `aarch64-linux-musl`), nor with glibc before 2.28: `statx` or `STATX_ATTR_NODUMP` was undeclared | It builds with both, with musl before 1.2.5 too | Nothing |
+| 从 0.14.1 起，Linux 程序用 musl（`--target x86_64-linux-musl`、`aarch64-linux-musl`）或 2.28 之前的 glibc 都编译不出来，报 `statx` 或 `STATX_ATTR_NODUMP` 未声明 | 两种都能编译，1.2.5 之前的 musl 也可以 | 不用改 |

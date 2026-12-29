@@ -5966,6 +5966,7 @@ enum { MADE_SOUND = 1, MADE_CUE = 2, MADE_ENDLESS_CUE = 4, MADE_H264 = 8, MADE_F
        MADE_LATE_CUE = 1024,  // from 9 s to 9.8 s
        MADE_NO_PICTURE = 2048, // a video stream without a packet, and much sound
        MADE_LIVE = 4096,      // does not say how long it is
+       MADE_TWIN = 8192,      // the same video once more
        MADE_CUES = MADE_CUE | MADE_ENDLESS_CUE | MADE_LONG_CUES | MADE_GAP_CUE | MADE_LATE_CUE };
 
 static void craft(const char *v, const char *to, int how) {
@@ -5978,13 +5979,13 @@ static void craft(const char *v, const char *to, int how) {
     CHECK(avformat_find_stream_info(in, NULL) >= 0);
     CHECK(avformat_alloc_output_context2(&out, NULL, "matroska", to) >= 0);
     int sound = (how & MADE_SOUND) != 0;
-    int extra = (how & (MADE_CUES | MADE_H264 | MADE_FLOOD)) != 0;
+    int extra = (how & (MADE_CUES | MADE_H264 | MADE_FLOOD | MADE_TWIN)) != 0;
     for (int i = 0; i < 1 + sound + extra; i++) {
         AVStream *st = avformat_new_stream(out, NULL);
         CHECK(st != NULL);
         AVCodecParameters *par = st->codecpar;
-        if (i <= sound) {
-            CHECK(avcodec_parameters_copy(par, in->streams[i]->codecpar) >= 0);
+        if (i <= sound || (how & MADE_TWIN) != 0) {
+            CHECK(avcodec_parameters_copy(par, in->streams[i <= sound ? i : 0]->codecpar) >= 0);
             par->codec_tag = 0;
         } else if ((how & MADE_H264) != 0) {
             par->codec_type = AVMEDIA_TYPE_VIDEO;
@@ -6020,7 +6021,7 @@ static void craft(const char *v, const char *to, int how) {
         }
         av_packet_rescale_ts(pkt, in->streams[pkt->stream_index]->time_base, tb);
         int index = 1 + sound;
-        int times = !video || !extra ? 0 : (how & MADE_H264) != 0 ? 1 : n != 12 ? 0 : (how & MADE_FLOOD) != 0 ? 5 : 1;
+        int times = !video || !extra || (how & MADE_TWIN) != 0 ? 0 : (how & MADE_H264) != 0 ? 1 : n != 12 ? 0 : (how & MADE_FLOOD) != 0 ? 5 : 1;
         if (video && (how & MADE_LONG_CUES) != 0) {
             times = n == 25 || n == 75;
         } else if (video && (how & (MADE_GAP_CUE | MADE_LATE_CUE)) != 0) {
@@ -6062,6 +6063,12 @@ static void craft(const char *v, const char *to, int how) {
         }
         n += video;
         pkt->pos = -1;
+        if (video && (how & MADE_TWIN) != 0) {
+            CHECK(av_packet_ref(more, pkt) >= 0);
+            more->stream_index = index;
+            CHECK(av_write_frame(out, more) >= 0);
+            av_packet_unref(more);
+        }
         int keep = !video || (how & (MADE_SHORT_PICTURE | MADE_NO_PICTURE)) == 0 || (n <= 60 && (how & MADE_NO_PICTURE) == 0); // the sound goes on
         if ((how & MADE_GAP) != 0 && pkt->pts >= 5040 && pkt->pts < 12000) {
             keep = 0;
@@ -9375,6 +9382,206 @@ static void test_words(void) {
     }
     unlink(words);
     unlink(out);
+}
+
+// The film `whole` as an MP4 whose sound begins at once, and lasts `sound_ms` (0: to its end), and whose pictures begin
+// after 2.5 s, with the one at 600 ms. The keyframe that it needs, at 480 ms, and those behind it lie in that wait, from
+// 2.38 s on, and are hidden. A second video, the last of its `streams`, begins at once as well.
+static void make_sound_first(const char *whole, const char *path, int streams, int64_t sound_ms) {
+    int64_t len = 0;
+    dress(whole, path, "mp4", 0, 2500000);
+    uint8_t *raw = slurp(path, &len);
+    uint8_t *moov = find_box(raw, len, "moov"), *trak = moov;
+    int64_t film = read_be32(find_box(moov, raw + len - moov, "mvhd") + 12);
+    for (int i = 0, late = 1; i < streams; i++) {
+        trak = find_box(trak, raw + len - trak, "trak");
+        int video = late && memcmp(find_box(trak, raw + len - trak, "hdlr") + 8, "vide", 4) == 0;
+        late &= !video;
+        int64_t ticks = read_be32(find_box(trak, raw + len - trak, "mdhd") + 12);
+        uint8_t *list = find_box(trak, raw + len - trak, "elst"); // a wait, then the whole track
+        CHECK(list[0] == 0 && list[7] == 2);
+        int64_t wait = read_be32(list + 8), all = read_be32(list + 20), begin = read_be32(list + 24);
+        if (video) {
+            write_be32(list + 20, all - 600 * film / 1000);
+            write_be32(list + 24, begin + 600 * ticks / 1000);
+        } else {
+            write_be32(list + 8, sound_ms > 0 ? sound_ms * film / 1000 : wait);
+            write_be32(list + 12, begin);
+            write_be32(list + 20, all - wait);
+            write_be32(list + 24, begin + wait * ticks / film);
+            if (sound_ms > 0) { // one piece, and a free box in the room of the other: to FFmpeg 5.1 and 8.0 a wait at the end is sound
+                write_be32(list - 8, 28);
+                write_be32(list + 4, 1);
+                write_be32(list + 20, 12);
+                memcpy(list + 24, "free", 4);
+            }
+        }
+    }
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL && fwrite(raw, 1, (size_t)len, f) == (size_t)len && fclose(f) == 0);
+    free(raw);
+}
+
+// Of a later clip in which its film shows no picture yet the sound is copied, and the next clip goes on behind it.
+static void test_sound_first(void) {
+    enum { PACKET = 24000 };
+    static const char *const outs[] = {"later.mp4", "later.mkv"};
+    static const int64_t parts[][2] = {{0, 2400000}, {100000, 2400000}, {0, 300000}, {0, 40000}, {100000, 300000}};
+    static const int64_t cue[][2] = {{100000, 9000000}};
+    static const int64_t only[] = {1, 2};
+    char v[512], late[512], words[512], out[512];
+    int64_t actual = 0;
+    make_words(at(words, "words.mkv"), "matroska", (AVRational){1, 1000}, 0, cue, 1);
+    for (int kind = 0; kind < 2; kind++) { // the hidden keyframe is one that may follow another clip, or one that may not
+        make_frames(at(v, "all.mp4"), NAMES("mp4\0\0mpeg4\0\0g=12\nbf=2\nqmax=4\nsc_threshold=1000000000\n\0mp2\0"), 4000000, 90);
+        if (kind == 1) {
+            char both[512];
+            craft(v, at(both, "both.mkv"), MADE_SOUND | MADE_H264);
+            unlink(v);
+            at(v, "h264.mp4");
+            int64_t h = pion_ffmpeg_remux_open(v, (int64_t)strlen(v), "", 0, PION_FFMPEG_COPY_ONLY, only, 2, 0);
+            EQ(add(h, both, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+            EQ(run(h), 0);
+            EQ(pion_ffmpeg_remux_close(h), 0);
+            // What another video of that film shows there is copied, and has to begin cleanly behind another clip.
+            make_sound_first(both, at(late, "late.mp4"), 3, 0);
+            for (int k = 0; k < 3; k++) {
+                h = remuxer(at(out, outs[k != 0]), PION_FFMPEG_COPY_ALL);
+                EQ(k == 0 ? 0 : add(h, late, 2860000, 3340000, &actual), 0);
+                EQ(add(h, late, k == 2 ? 100000 : 0, k == 2 ? 600000 : 2400000, &actual), k == 2 ? PION_FFMPEG_E_JOIN_OPEN : 0);
+                EQ(k == 2 ? 0 : run(h), 0);
+                EQ(pion_ffmpeg_remux_close(h), 0);
+                if (k == 2) {
+                    no_trace(outs[1]);
+                    continue;
+                }
+                media_t *o = load(out);
+                int shown = 0;
+                for (int i = 0; i < o->n; i++) {
+                    shown += o->f->streams[o->p[i].stream]->codecpar->codec_id == AV_CODEC_ID_H264;
+                }
+                EQ(shown, k == 0 ? 60 : 12 + 60);
+                unload(o);
+                unlink(out);
+            }
+            // An MP4 that begins there starts with that hidden keyframe of the first video, and with one of its own of the other.
+            media_t *all = load(late);
+            for (int hide = 0; hide < 2; hide++) {
+                h = remuxer(at(out, outs[0]), PION_FFMPEG_COPY_ALL);
+                EQ(pion_ffmpeg_remux_add(h, late, (int64_t)strlen(late), NULL, 0, 2400000, 3500000, hide ? PION_FFMPEG_CLIP_HIDE : 0, &actual), 0);
+                EQ(actual, 2500000);
+                EQ(run(h), 0);
+                EQ(pion_ffmpeg_remux_close(h), 0);
+                media_t *o = load(out);
+                int shown[2] = {0, 0};
+                for (int i = 0; i < o->n; i++) {
+                    const pkt_t *q = &o->p[i];
+                    const AVCodecParameters *par = o->f->streams[q->stream]->codecpar;
+                    if (par->codec_type == AVMEDIA_TYPE_VIDEO && q->pts >= 0) { // the others are hidden
+                        int same = 0;
+                        for (int j = 0; j < all->n; j++) {
+                            same |= all->p[j].stream == q->stream && all->p[j].sum == q->sum && near((int)(all->p[j].pts - q->pts), (int)actual, 1000);
+                        }
+                        CHECK(same);
+                        shown[par->codec_id == AV_CODEC_ID_H264]++;
+                    }
+                }
+                if (shown[0] != 25 || shown[1] != 25) {
+                    fprintf(stderr, "hide %d: %d pictures of the first video, %d of the second\n", hide, shown[0], shown[1]);
+                    exit(1);
+                }
+                unload(o);
+                unlink(out);
+            }
+            unload(all);
+            unlink(both);
+        } else { // Another video is over before that clip. Its last pictures need one that the film hides, and which would be all that it shows.
+            char twin[512];
+            craft(v, at(twin, "twin.mkv"), MADE_SOUND | MADE_TWIN);
+            make_sound_first(twin, at(late, "late.mp4"), 3, 2500);
+            int64_t h = remuxer(at(out, outs[0]), PION_FFMPEG_COPY_ALL);
+            EQ(pion_ffmpeg_remux_add(h, late, (int64_t)strlen(late), NULL, 0, 2500000, 2540000, PION_FFMPEG_CLIP_HIDE, &actual), 0);
+            EQ(run(h), PION_FFMPEG_E_COPY_EDITS);
+            EQ(pion_ffmpeg_remux_close(h), 0);
+            no_trace(outs[0]);
+            unlink(twin);
+        }
+        make_sound_first(v, at(late, "late.mp4"), 2, 0);
+        media_t *film = load(v), *m = load(late);
+        const int video = film->f->streams[0]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO ? 0 : 1;
+        for (int k = 0; k < 12; k++) {
+            const int first = k >= 10; // it is the output's first clip
+            const int64_t *part = parts[first ? k - 7 : k / 2], start = part[0], end = part[1];
+            int64_t starts[3] = {0, -1, -1};
+            int64_t h = remuxer(at(out, outs[first ? 0 : k % 2]), PION_FFMPEG_COPY_ALL);
+            EQ(first ? 0 : add(h, v, 0, 480000, &starts[0]), 0);
+            EQ(add(h, late, start, end, &starts[1]), 0);
+            EQ(add(h, v, 0, 480000, &starts[2]), 0);
+            EQ(run(h), 0);
+            EQ(pion_ffmpeg_remux_close(h), 0);
+            CHECK(starts[0] == 0 && starts[1] == start && starts[2] == 0);
+            media_t *o = load(out);
+            const int n = count(o, video) / (first ? 1 : 2);
+            CHECK(n >= 12 && count(o, video) == (first ? n : 2 * n));
+            for (int i = 0; i < count(o, video); i++) {
+                EQ(o->p[nth(o, video, i)].sum, film->p[nth(film, video, i % n)].sum);
+            }
+            int64_t shown = first ? 0 : o->p[nth(o, video, 0)].pts + n * 40000, next = o->p[nth(o, video, first ? 0 : n)].pts;
+            if (!near((int)(next - shown), (int)(end - start), PACKET)) {
+                fprintf(stderr, "kind %d, join %d: the next clip begins after %lld us\n", kind, k, (long long)(next - shown));
+                exit(1);
+            }
+            int same = 0;
+            for (int i = 0, j = 0; j < count(o, !video); j++) { // its own sound lies there, moved by half a packet at most
+                const pkt_t *q = &o->p[nth(o, !video, j)];
+                if (q->pts >= shown + PACKET / 2 && q->pts < next - PACKET / 2) {
+                    while (m->p[nth(m, !video, i)].pts < start + q->pts - shown - PACKET / 2 - 1000) {
+                        i++;
+                    }
+                    EQ(q->sum, m->p[nth(m, !video, i)].sum);
+                    same++;
+                }
+            }
+            CHECK(same > 0);
+            check_times(o, !video, 3000);
+            unload(o);
+            unlink(out);
+        }
+        for (int k = 0; k < 5; k++) { // without sound there is nothing to copy, nor as the first clip where nothing can be hidden
+            const int64_t *part = parts[k < 2 ? 0 : 4];
+            int64_t h = remuxer(at(out, outs[k == 4 ? 1 : k % 2]), k == 4 ? PION_FFMPEG_COPY_ALL : PION_FFMPEG_COPY_VIDEO);
+            EQ(k == 4 ? 0 : add(h, v, 0, 480000, &actual), 0);
+            EQ(add(h, late, part[0], part[1], &actual), PION_FFMPEG_E_EMPTY);
+            EQ(pion_ffmpeg_remux_close(h), 0);
+            no_trace(outs[k == 4 ? 1 : k % 2]);
+        }
+        unload(film);
+        unload(m);
+        unlink(late);
+        // Such a clip ends with its sound, and subtitles with it, wherever the hidden pictures lie, but never behind its end.
+        make_sound_first(v, late, 2, 1000);
+        for (int k = 0; k < 2; k++) {
+            const int64_t end = k == 0 ? 2400000 : 40000; // within a packet
+            int64_t h = remuxer(at(out, outs[1]), PION_FFMPEG_COPY_ALL);
+            EQ(add(h, v, 0, 480000, &actual), 0);
+            EQ(add(h, late, 0, end, &actual), 0);
+            EQ(beside(h, words, 1, 0), 0);
+            EQ(run(h), 0);
+            EQ(pion_ffmpeg_remux_close(h), 0);
+            media_t *o = load(out);
+            EQ(count(o, 2), 1);
+            const int64_t over = o->p[nth(o, 2, 0)].dur - 380000; // of the clip, before which the subtitle began
+            if (k == 0 ? !near((int)over, 1000000 + PACKET / 2, PACKET / 2 + 1000) : !near((int)over, (int)end, 1000)) {
+                fprintf(stderr, "kind %d, end %d: the subtitle ends %lld us into the clip\n", kind, k, (long long)over);
+                exit(1);
+            }
+            unload(o);
+            unlink(out);
+        }
+        unlink(v);
+        unlink(late);
+    }
+    unlink(words);
 }
 
 // Streams of other files beside the clips.
@@ -14083,6 +14290,7 @@ static const test_t TESTS[] = {
     {test_described, "described", ONE_THREAD},
     {test_beside, "beside", ONE_THREAD},
     {test_words, "words", ONE_THREAD},
+    {test_sound_first, "sound first", ONE_THREAD},
     {test_cues, "cues", 0},
     {test_cues_kept, "cues kept", ONE_THREAD},
     {test_cue_times, "cue times", 0},

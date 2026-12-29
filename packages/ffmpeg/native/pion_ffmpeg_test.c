@@ -6990,7 +6990,15 @@ static void test_edits(void) {
     make_edits(v, at(edits, "edits.mp4"), 0, 1200, 700, 1300);
     media_t *m = load(edits);
     for (int64_t start = 0; start < 2000000; start += 100000) {
-        EQ(copy(edits, at(out, "edits.mkv"), start, PION_FFMPEG_UNKNOWN, &actual), 0);
+        int32_t rc = copy(edits, at(out, "edits_out.mp4"), start, PION_FFMPEG_UNKNOWN, &actual);
+        if (start <= 1200000) {
+            // Crossing the 1200 ms edit boundary steps backward behind edit 1 (mid-GOP preroll): refused.
+            EQ(rc, PION_FFMPEG_E_COPY_EDITS);
+            FILE *no = fopen(out, "rb");
+            CHECK(no == NULL);
+            continue;
+        }
+        EQ(rc, 0);
         media_t *o = load(out);
         CHECK(o->n > 10);
         for (int i = 0; i < o->n; i++) {
@@ -7015,6 +7023,10 @@ static void test_edits(void) {
         unload(o);
         unlink(out);
     }
+    EQ(copy(edits, at(out, "edits.mkv"), 0, PION_FFMPEG_UNKNOWN, &actual), PION_FFMPEG_E_COPY_EDITS);
+    CHECK(fopen(out, "rb") == NULL);
+    EQ(copy(edits, at(out, "edits.mkv"), 1400000, PION_FFMPEG_UNKNOWN, &actual), 0);
+    unlink(out);
     unload(m);
 
     // The last B-picture of the first edit comes after a hidden reference in decoding order.
@@ -7156,9 +7168,10 @@ static void test_edits(void) {
         }
         unlink(out);
 
-        // 2) Exact cut landing in the last picture of edit 1 (780 ms) before edit 2's mid-GOP seam.
-        h = add_hidden(at(out, "va_seam.mp4"), PION_FFMPEG_COPY_ALL, 0, va, 780000, 1400000, &actual);
-        CHECK(actual >= 760000 && actual <= 840000);
+        // 2a) Exact cut starting inside edit 2's opening mid-GOP (820 ms): `find_edit_front_key`
+        // selects edit 2's hidden keyframe and hides the leading preroll behind the output edit list.
+        h = add_hidden(at(out, "va_seam.mp4"), PION_FFMPEG_COPY_ALL, 0, va, 820000, 1400000, &actual);
+        CHECK(actual >= 800000 && actual <= 840000);
         EQ(run(h), 0);
         EQ(pion_ffmpeg_remux_close(h), 0);
         {
@@ -7187,8 +7200,60 @@ static void test_edits(void) {
         }
         unlink(out);
 
-        // 3) Plain cut starting in edit 1 and crossing the 800 ms seam with >1 s backward audio edit jump.
+        // 2b) Exact cut starting on edit 1's last picture (780 ms) and crossing into edit 2's
+        // permanently-hidden preroll (600..680 ms): refused (`COPY_EDITS`).
+        h = add_hidden(at(out, "va_seam_cross.mp4"), PION_FFMPEG_COPY_ALL, 0, va, 780000, 1400000, &actual);
+        EQ(run(h), PION_FFMPEG_E_COPY_EDITS);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        CHECK(fopen(out, "rb") == NULL);
+
+        // 3) Plain cut crossing edit 1 -> edit 2 exposes permanently-hidden 600..680 ms between edits: refused.
         h = remuxer(at(out, "va_cross.mp4"), PION_FFMPEG_COPY_ALL);
+        EQ(add(h, va, 500000, 1400000, &actual), 0);
+        EQ(run(h), PION_FFMPEG_E_COPY_EDITS);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        {
+            FILE *no = fopen(out, "rb");
+            CHECK(no == NULL);
+        }
+        unlink(va);
+
+        // 4) Clean two-edit MP4 with audio (bf=0 directly in MP4, edit 1 runs [1440..2400 ms] to EOF
+        // so mov_fix_index appends no trailing discarded keyframe and edit 2 starts cleanly on keyframe 0,
+        // plus a >1 s backward audio edit jump at 800 ms): crosses cleanly (`read_again`).
+        char v_nb[512];
+        make_frames(at(v_nb, "both_nb.mp4"),
+                    NAMES("mp4\0\0mpeg4\0\0g=12\nbf=0\nqmax=4\nsc_threshold=1000000000\n\0mp2\0"), 3500000, 60);
+        dress(v_nb, at(va, "va_clean.mp4"), "mp4", 0, 1000000);
+        unlink(v_nb);
+        raw = slurp(va, &raw_len);
+        moov = find_box(raw, raw_len, "moov");
+        mvhd = find_box(moov, raw + raw_len - moov, "mvhd");
+        trak1 = find_box(moov, raw + raw_len - moov, "trak");
+        trak2 = find_box(trak1 + 4, raw + raw_len - (trak1 + 4), "trak");
+        edts1 = find_box(trak1, trak2 - trak1, "edts");
+        elst1 = find_box(edts1, trak2 - edts1, "elst");
+        mdhd1 = find_box(trak1, trak2 - trak1, "mdhd");
+        elst2 = find_box(trak2, raw + raw_len - trak2, "elst");
+        mdhd2 = find_box(trak2, raw + raw_len - trak2, "mdhd");
+        ms = read_be32(mvhd + 12);
+        ts1 = read_be32(mdhd1 + 12);
+        ts2 = read_be32(mdhd2 + 12);
+        b1 = read_be32(elst1 + 24);
+        b2 = read_be32(elst2 + 24);
+        write_be32(elst2 + 8, 800 * ms / 1000);
+        write_be32(elst2 + 12, b2 + 1500 * ts2 / 1000);
+        write_be32(elst2 + 20, 900 * ms / 1000);
+        write_be32(elst2 + 24, b2 + 100 * ts2 / 1000);
+        write_be32(elst1 + 8, 960 * ms / 1000);
+        write_be32(elst1 + 12, b1 + 1440 * ts1 / 1000);
+        write_be32(elst1 + 20, 960 * ms / 1000);
+        write_be32(elst1 + 24, b1);
+        fp = fopen(va, "wb");
+        CHECK(fp != NULL && fwrite(raw, 1, (size_t)raw_len, fp) == (size_t)raw_len && fclose(fp) == 0);
+        free(raw);
+
+        h = remuxer(at(out, "va_clean_out.mp4"), PION_FFMPEG_COPY_ALL);
         EQ(add(h, va, 500000, 1400000, &actual), 0);
         EQ(run(h), 0);
         EQ(pion_ffmpeg_remux_close(h), 0);
@@ -7218,6 +7283,20 @@ static void test_edits(void) {
         }
         unlink(out);
         unlink(va);
+
+        // 5) Two-clip join where clip 2 has permanently-hidden opening pictures: refused (`COPY_EDITS`).
+        char base_mp4[512];
+        dress(v, at(base_mp4, "va_clip1.mp4"), "mp4", 0, 0);
+        h = remuxer(at(out, "va_join.mp4"), PION_FFMPEG_COPY_VIDEO);
+        EQ(add(h, base_mp4, 0, 480000, &actual), 0);
+        EQ(add(h, edits, 0, 480000, &actual), 0);
+        EQ(run(h), PION_FFMPEG_E_COPY_EDITS);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        {
+            FILE *no = fopen(out, "rb");
+            CHECK(no == NULL);
+        }
+        unlink(base_mp4);
     }
     unlink(v);
     unlink(edits);

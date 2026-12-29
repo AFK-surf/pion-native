@@ -2759,6 +2759,9 @@ pub let COPY_NO_TIMES : Int = -10043
 pub let COPY_MP4_ONLY : Int = -10044
 /// `Clip.hide_before_start` of a clip after the first: only the beginning of a file can be hidden.
 pub let COPY_HIDE_LATER : Int = -10045
+/// An MP4/MOV edit list hides pictures inside the copied range (or steps backward across edits) in a way that
+/// cannot be preserved without re-encoding.
+pub let COPY_EDITS : Int = -10046
 /// A clip cannot follow the first one in one file: it lacks a stream, or differs in its codec, picture
 /// size or format, colour tags, rotation, sound format, or codec headers.
 pub let JOIN_STREAM : Int = -10031

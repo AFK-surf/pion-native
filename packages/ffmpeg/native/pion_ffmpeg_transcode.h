@@ -59,6 +59,7 @@ typedef struct tc_stream {
     int rate;
     int copying, begun, passed; // somebody still copies it; its first packet went out; and one shown behind that
     int64_t key_us;             // when that is shown
+    vis_pos_t vis;              // lazy visible-position table for MOV edit checks
 
     // Under the lock.
     AVFrame *frames[TC_BLOCKS];
@@ -135,7 +136,8 @@ typedef struct tc_lane {
     AVFrame **blocks; // of sound, until there are as many samples as the encoder takes
     int n_blocks, cap_blocks, cut;
     int64_t samples;
-    int64_t last_dts;
+    int64_t last_dts, clip_dts;
+    int mov_copy, crossed;
     int gave; // the encoder gave something
     AVDictionary *late; // options of the caller's that only opening the encoder can judge
     int64_t at_us;   // how far the encoder is
@@ -797,6 +799,12 @@ static int32_t copy_packet(transcode_t *t, tc_source_t *c, tc_stream_t *s, AVPac
             s->begun = goes;
             s->key_us = at;
         } else if (exact && type == AVMEDIA_TYPE_VIDEO && !s->passed) {
+            if (at < s->key_us && (pkt->flags & AV_PKT_FLAG_KEY) != 0 && is_container(c->r, "mov")) {
+                pkt->pts = pts;
+                pkt->dts = dts;
+                pkt->duration = duration;
+                return PION_FFMPEG_E_COPY_EDITS;
+            }
             goes = at >= s->key_us; // else it is one of the pictures before, which it cannot do without
             s->passed = at > s->key_us;
         }
@@ -811,7 +819,14 @@ static int32_t copy_packet(transcode_t *t, tc_source_t *c, tc_stream_t *s, AVPac
             pkt->dts = pkt->pts == AV_NOPTS_VALUE ? pkt->dts : FFMIN(pkt->dts, pkt->pts);
         }
     }
+    int flags = pkt->flags;
+    if (goes && type == AVMEDIA_TYPE_VIDEO && (flags & AV_PKT_FLAG_DISCARD) != 0) {
+        if (!is_container(c->r, "mov") || !is_perm_hidden(s->st, &s->vis, pkt)) {
+            pkt->flags &= ~AV_PKT_FLAG_DISCARD;
+        }
+    }
     int32_t st = goes ? hand_copy(t, s, pkt) : 0;
+    pkt->flags = flags;
     pkt->pts = pts;
     pkt->dts = dts;
     pkt->duration = duration;
@@ -2463,6 +2478,15 @@ static int32_t tc_write(tc_output_t *o, tc_lane_t *l, AVPacket *pkt) {
     } else {
         av_packet_rescale_ts(pkt, l->e.clock, l->e.st->time_base);
     }
+    int64_t in_pts = pkt->pts;
+    if (l->mov_copy && pkt->dts != AV_NOPTS_VALUE) {
+        if (l->clip_dts != AV_NOPTS_VALUE && pkt->dts <= l->clip_dts) {
+            l->crossed = 1;
+        }
+        if (l->clip_dts == AV_NOPTS_VALUE || pkt->dts > l->clip_dts) {
+            l->clip_dts = pkt->dts;
+        }
+    }
     if ((w->fmt->oformat->flags & AVFMT_NOTIMESTAMPS) == 0 && pkt->dts != AV_NOPTS_VALUE) {
         int64_t least = l->last_dts == AV_NOPTS_VALUE ? INT64_MIN
                                                       : l->last_dts + ((w->fmt->oformat->flags & AVFMT_TS_NONSTRICT) == 0);
@@ -2475,6 +2499,15 @@ static int32_t tc_write(tc_output_t *o, tc_lane_t *l, AVPacket *pkt) {
         }
     }
     l->last_dts = pkt->dts;
+    if (l->mov_copy) {
+        int hidden_ok = w->outlet == NULL && is_mp4(w->fmt->oformat) && pkt->pts != AV_NOPTS_VALUE && pkt->pts < 0;
+        if (l->crossed && in_pts != AV_NOPTS_VALUE && pkt->pts > in_pts && !hidden_ok) {
+            return PION_FFMPEG_E_COPY_EDITS;
+        }
+        if ((pkt->flags & AV_PKT_FLAG_DISCARD) != 0 && !hidden_ok) {
+            return PION_FFMPEG_E_COPY_EDITS;
+        }
+    }
     if (is_mov(w->fmt->oformat) && pkt->pts != AV_NOPTS_VALUE && pkt->dts != AV_NOPTS_VALUE && av_sat_sub64(pkt->pts, pkt->dts) > INT32_MAX) {
         return PION_FFMPEG_E_CONTAINER;
     }
@@ -2985,6 +3018,8 @@ static void close_sources(transcode_t *t) {
         s->packets.n = s->taken = 0;
         avcodec_free_context(&s->ctx);
         undated_reset(&s->undated);
+        free(s->vis.pos);
+        s->vis = (vis_pos_t){0};
     }
     for (int i = 0; i < t->n_sources; i++) {
         tc_source_t *c = &t->sources[i];
@@ -3885,7 +3920,7 @@ static tc_lane_t *new_lane(tc_output_t *o, enum AVMediaType type, int from) {
     l->matrix = AVCOL_SPC_UNSPECIFIED;
     l->range = AVCOL_RANGE_UNSPECIFIED;
     l->fps = (AVRational){0, 1};
-    l->last_dts = AV_NOPTS_VALUE;
+    l->last_dts = l->clip_dts = AV_NOPTS_VALUE;
     o->lanes[o->n_lanes++] = l;
     l->rescale = AV_NOPTS_VALUE;
     for (int i = 0; i + 1 < o->n_lanes; i++) {
@@ -4331,12 +4366,13 @@ static void count_copies(transcode_t *t) {
     t->paced_us = INT64_MAX;
     for (int i = 0; i < t->n_outs; i++) {
         for (int k = 0; k < t->outs[i]->n_lanes; k++) {
-            const tc_lane_t *l = t->outs[i]->lanes[k];
+            tc_lane_t *l = t->outs[i]->lanes[k];
             if (!l->copied) {
                 t->paced_us = 0;
                 continue;
             }
             tc_stream_t *s = &t->streams[l->from];
+            l->mov_copy = l->type == AVMEDIA_TYPE_VIDEO && is_container(t->sources[s->source].r, "mov");
             t->sources[s->source].copying += !s->copying;
             s->copying = 1;
             t->copying++;

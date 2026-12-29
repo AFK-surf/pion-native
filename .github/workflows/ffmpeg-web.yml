@@ -1,6 +1,6 @@
 # Builds FFmpeg for the browser (packages/ffmpeg/web), packs it as `npm install` takes it, and does with that package what its
 # README says, in Chrome and in Safari. On main it is then released, where the version in package.json has no release yet: so
-# a release is a pull request that raises that version. Of the tests of the engine itself only three files run here, since the
+# a release is a pull request that raises that version. Of the tests of the engine itself only a few files run here, since the
 # others take too long for a job: scripts/web-check.sh runs them all.
 name: ffmpeg-web
 
@@ -154,6 +154,9 @@ jobs:
           tar xzf libs.tar.gz -C packages/ffmpeg/web/build
           cd packages/ffmpeg/web
           sh build.sh toolchain
+          # Here, beside the link, since it compiles with the same libraries.
+          node test/scale.test.mjs >"$RUNNER_TEMP/scale.log" 2>&1 </dev/null &
+          scale_pid=$!
           sh build.sh link
           python3 pack.py "$GITHUB_WORKSPACE/release"
           cat "$GITHUB_WORKSPACE/release/SHA256SUMS"
@@ -164,6 +167,8 @@ jobs:
           ffmpeg -v error -f lavfi -i testsrc2=s=1280x720:r=25:d=3 -f lavfi -i sine=d=3:r=48000 \
             -c:v libx264 -pix_fmt yuv420p -c:a aac film.mp4 \
             -c:v libx264 -profile:v baseline -pix_fmt yuv420p -c:a aac film-baseline.mp4
+          wait "$scale_pid" || { cat "$RUNNER_TEMP/scale.log"; exit 1; }
+          cat "$RUNNER_TEMP/scale.log"
 
       - name: Save ffmpeg package cache
         if: github.ref == 'refs/heads/main' && steps.apt.outputs.packages != '' && steps.debs.outputs.cache-hit != 'true'

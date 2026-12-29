@@ -183,7 +183,7 @@ link() {
   # shellcheck disable=SC2086
   emcc -std=gnu11 -O3 -Wall -Wextra -Werror $ARCH_FLAGS -ffile-prefix-map="$BUILD/=" -ffile-prefix-map="$HERE/=" -I"$PREFIX/include" -I"$HERE/../native" \
     -isystem "$BUILD/ffmpeg-$FFMPEG_VERSION" -isystem "$PREFIX/obj" \
-    -Wl,--wrap=ff_sws_color_map_generate_static,--wrap=ff_sws_init_scale,--wrap=ff_sws_init_range_convert \
+    -Wl,--wrap=ff_sws_color_map_generate_static,--wrap=ff_sws_init_scale,--wrap=ff_sws_init_range_convert,--wrap=ff_sws_lut3d_apply \
     -Wl,--wrap=realloc,--wrap=posix_memalign,--wrap=avfilter_get_by_name \
     "$HERE/native/pion_ffmpeg_web.c" \
     -L"$PREFIX/lib" -lavfilter -lavformat -lavcodec -lswresample -lswscale -lavutil -lm \

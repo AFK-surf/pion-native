@@ -41,7 +41,7 @@ async function part(file, id, env) {
   const results = join(dir, `${id}.ndjson`);
   const log = join(dir, `${id}.log`);
   const child = spawn(process.execPath, ['--import', share, join('test', `${file}.test.mjs`)], {
-    cwd: web, detached: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, RESULTS: results, ...env },
+    cwd: web, detached: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, BUILD_DIR: join(dir, 'build'), RESULTS: results, ...env },
   });
   children.add(child);
   const out = createWriteStream(log);

@@ -103,6 +103,9 @@ typedef struct stack {
  * the others go first), or what this side asked for (`ANSWER`). 0: anything else. Another task woke it, or something that it has begun
  * itself is done: sent, a file, a sleep. */
 enum { QUESTION = 1, ANSWER };
+/* `fiber.checked`. CHECKED: it counts at its seat (`seat.checking`), and CHECK_TURN in its place, that others have their turn within `pion_aio_check`, behind which
+ * it still counts. TIMED: `tried` holds; LASTED: this turn takes nothing off its `gives` (see `keeps_turn`). Whatever is above CHECK_TURN ends as the task stops. */
+enum { CHECK_TURN = 1, CHECKED = 2, TIMED = 4, LASTED = 8 };
 struct fiber {
   place at;
   _Atomic(sched *) on; /* where it runs; until it begins others may take it */
@@ -140,6 +143,7 @@ struct fiber {
   uint32_t nth;   /* the last round of its thread's in which it ran, and by the number in there which thread that was, see `NUMBERS` */
 #ifdef HELD
   int32_t inside; /* a lock has to be counted from inside, since it has a group open that this thread is only a guest of, see `helm_seen` */
+  uint32_t stuck; /* the lower half of `switches` when it had to wait among the others though it `stays`, see `is_bound` */
   union {
     struct {
       int32_t stays;   /* so many reasons not to move */
@@ -147,7 +151,7 @@ struct fiber {
     };
     int64_t bound;     /* any of the two */
   };
-  uint32_t stuck; /* the lower half of `switches` when it had to wait among the others though it `stays`, see `is_bound` */
+  int64_t tried;  /* when its stretch began, see `keeps_turn` */
 #else
   int32_t stays;
 #endif
@@ -165,8 +169,9 @@ struct fiber {
   int8_t roams, moves; /* what it waits for lets it move: 1, only the kernel ends the wait, 2, only another task; it is on its way to another thread */
   int8_t brought; /* it counts in `nnew` */
   int8_t ahead;   /* it counts in `nahead` */
-  uint8_t checked; /* `pion_aio_check` state: 0 none, 1 active, 2 yielding inside check */
+  uint8_t checked; /* CHECKED and so on */
   int8_t is_long;  /* the last of its turns that was measured took long, see `turn_ends` */
+  uint16_t gives;  /* in so many of its next turns it gives the others away as soon as it asks the system for something, see `keeps_turn` */
   _Atomic int32_t loose; /* with 2: its stack is at rest, so whoever wakes it may take it along, see `fiber_along` */
   seat *from;     /* another thread took it from there, and it counts in `taken` */
   /* `bare_at` of `pion_aio_chan.h`, for one that waits at a thread without a bit. Not on its stack, which in the child of a
@@ -238,7 +243,9 @@ struct sched {
   /* and these are its thread's */
   int32_t strict;               /* no task waits among the others here while it is bound to this thread, see `is_bound` */
   uint32_t spun_at;             /* the lower half of `switches` when the running one, which is bound, kept its turn for the first time, */
-  int64_t spun_since;           /* and when that was, see `keeps_turn` */
+  int64_t spun_since;           /* and when that was, see `keeps_turn`; */
+  int64_t spun_asked;           /* the last look by the clock since then, see `fiber_turn_tries` */
+  _Atomic int32_t gives_first;  /* as `fiber.gives`, but in the next turns of whoever is bound here: one that goes on without the others writes it, too */
   int32_t nstays;               /* so many reasons its tasks have to stay here, all together, but for what the running one has or gave up since it began to run */
   int32_t tied;                 /* so many groups are open here whose tasks have nothing for themselves: these never leave */
 #endif
@@ -348,7 +355,8 @@ struct sched {
 #define LONG_TURNS (1 << 30) /* there: turns take long, see `sched_turn` */
 #define ARE_LONG(s) (UNASKED(s) >= LONG_TURNS)
 #define JUST_ASKED(s) (UNASKED(s) <= 1 || UNASKED(s) > LONG_TURNS)
-/* Whoever says so has it ask the kernel. Not in the child of a `fork`, where its group was open before that (`rings_forked`): the first time that it asks ends the child. */
+/* In the child of a `fork`, where its group was open before that (`rings_forked`), the first time that it asks the kernel ends the child. So there only who has nothing
+ * else to do asks: none asks as it looks, or is told to. */
 static int may_ask(const sched *s) {
 #ifdef _WIN32
   (void)s;
@@ -642,10 +650,11 @@ static uint32_t tid_new(void);
 static inline __attribute__((always_inline)) int is_bound(const sched *s) {
   return __builtin_expect(s->cur->stays, 0) && s->strict && s->cur->stuck != (uint32_t)s->switches;
 }
-/* The others could: none of them has to stay here itself, nor has the running one opened a group that does. */
+/* The others could: none of them has to stay here itself, nor has the running one opened a group that does. In the child of a `fork` nobody is called for them: that
+ * one would have to wait there sooner or later. */
 static int may_part(const sched *s) {
   const fiber *f = s->cur;
-  return f->as && !s->tied && s->nstays == f->counted && !f->inside && RING_CAN_TAKE(s);
+  return f->as && !s->tied && s->nstays == f->counted && !f->inside && RING_CAN_TAKE(s) && may_ask(s);
 }
 #endif
 /* From here on Pion counts for this one. */
@@ -901,12 +910,16 @@ static int ask_rests(sched *s, int64_t wait, int32_t waits, int64_t asked, int64
 }
 #endif
 static void sched_posted(sched *s, const fiber *but);
+static void sched_heard(sched *s);
 /* The kernel is asked after `TURN` turns, which is soon enough while they are short. Where they take long, whoever waits for a time or for a client would
  * wait for that many of them, as long as others compute. `soon_seen` sees that, and then it is asked at each of the next `TURN`, whatever else there is to do, and
  * each of these is measured (`turn_ends`). */
 static __attribute__((noinline)) void sched_turn(sched *s) {
   int32_t n = UNASKED(s);
-  if (n > LONG_TURNS) {
+  if (!may_ask(s)) { /* it hears of what is told in the child itself */
+    UNASK(s, 0);
+    sched_heard(s);
+  } else if (n > LONG_TURNS) {
     turn_ends(s);
     s->owed = 0;
 #ifdef PION_AIO_TESTING
@@ -1112,42 +1125,111 @@ static PLAIN void fiber_next(sched *s, int over) {
   if (s->owed > 0) s->owed--;
   fiber_go(s, f, 0, 1);
 }
-static void fiber_uncheck(sched *s, fiber *me);
+static AWAY sched *checked_off(sched *s, fiber *me);
 static inline __attribute__((always_inline)) void fiber_park(sched *s) {
-  if (__builtin_expect(s->cur->checked == 1, 0)) fiber_uncheck(s, s->cur);
+  if (__builtin_expect(s->cur->checked > CHECK_TURN, 0)) s = checked_off(s, s->cur);
   if (s->seats) fiber_next(s, 0);
   else fiber_alone(s);
 }
 #ifdef HELD
+/* The others wait for whatever a bound task computes, sleeps or does in a library of its own behind a call that asks the system first (TRIES), the last place where it
+ * could have let them go: until its next such call, or until its turn is over. Such a stretch is as long as it likes, and one that makes a single call in each turn
+ * learns of it only behind that. So each is timed, also one behind which nobody waited since they had left before: what the task does is the same. But not what it really
+ * waits, for the system or for another one, without them.
+ *
+ * For each KEPT_FOR of a long one so many of its next turns give the others away at such a call, whether they can go on just now or not: at most `TURN`, so that takes no
+ * more than a quarter of what it spares them. Each turn without a long one takes one off, but for those in which it has really waited: these tell nothing. By a count, not by
+ * the last stretch alone, or one that takes a long one and a short one by turns would be wrong each time.
+ *
+ * One of which nobody knew, since its task had no such turns left, counts for the whole thread as well (`gives_first`): all that have just begun may do the
+ * same, or all may begin with it at once, and whoever sleeps here would wait for one stretch of each. There whoever has a short turn takes one off. One that was known tells the
+ * thread nothing, or a single task with long ones would have all others give their thread away for good. */
+#define KEPT_FOR 200000 /* ns, four times what it takes to give them away for the shortest one that counts */
+#ifdef PION_AIO_TESTING
+static _Atomic int64_t g_stretch_at; /* the clock for these stands there; 0: it goes */
+static int64_t stretch_now(void) { int64_t at = atomic_load(&g_stretch_at); return at ? at : now_ns(); }
+#else
+#define stretch_now now_ns
+#endif
+static void stretch_ends(fiber *me, int64_t now) { /* with TIMED */
+  int64_t n = (now - me->tried) / KEPT_FOR;
+  if (n <= 0) return;
+  if (n > TURN) n = TURN;
+  sched *s = atomic_load_explicit(&me->on, memory_order_relaxed); /* where the others are, also if it goes on without them */
+  if (!me->gives && atomic_load_explicit(&s->gives_first, memory_order_relaxed) < n) atomic_store_explicit(&s->gives_first, (int32_t)n, memory_order_relaxed);
+  if (me->gives < n) me->gives = (uint16_t)n;
+  me->checked |= LASTED;
+}
+static void stretch_begins(fiber *me, int64_t now) {
+  if (me->checked & TIMED) stretch_ends(me, now);
+  me->checked |= TIMED;
+  me->tried = now;
+}
+/* A turn is over in which it was TIMED or LASTED. */
+static AWAY void turn_judged(fiber *me) {
+  if (me->checked & TIMED) stretch_ends(me, stretch_now());
+  if (!(me->checked & LASTED)) {
+    sched *s = atomic_load_explicit(&me->on, memory_order_relaxed);
+    const int32_t n = atomic_load_explicit(&s->gives_first, memory_order_relaxed);
+    if (n > 0) atomic_store_explicit(&s->gives_first, n - 1, memory_order_relaxed);
+    if (me->gives) me->gives--;
+  }
+  me->checked &= (uint8_t)~(TIMED | LASTED);
+}
+/* It gives the others away, and goes on. 1: they have to stay. That is none of its own time: whoever is called for them mostly has the processor first. */
+static AWAY int gives_on(fiber *me, int64_t now) {
+  if (me->checked & TIMED) stretch_ends(me, now);
+  const int stay = helm_give();
+  gap(35);
+  if (me->checked & TIMED) me->tried = stretch_now();
+  return stay;
+}
+/* The same before it really waits, or it is about to do that without them. */
+static AWAY int gives_to_wait(void) {
+  fiber *me = t_sched ? t_sched->cur : t_helm.held;
+  if (me->checked & TIMED) stretch_ends(me, stretch_now());
+  me->checked = (uint8_t)((me->checked & ~TIMED) | LASTED);
+  return t_sched && helm_give();
+}
 /* The running task is bound to this thread, and others want to go first. With it among them nobody could take them over from the next one that
  * holds up this thread. So it keeps its turn (1): soon it waits, and gives them away before that, or it is held up itself. But where it `spins` it
  * may wait for one of them. So they get another thread from here once that lasts as long as it takes to hand them over, and this one has none
- * any more. 0: they cannot leave, or the system has no thread for them. Then they do go first. */
+ * any more. 0: they cannot leave, or the system has no thread for them. Then they do go first. `now`: when this call began, or 0. */
 #define SPINS_FOR 50000 /* ns */
-static AWAY int keeps_turn(sched *s, int spins) {
+static int spins_on(sched *s, int64_t now) { /* 0: that is its first such call in this turn */
+  if (s->spun_at == (uint32_t)s->switches) return 1;
+  s->spun_at = (uint32_t)s->switches;
+  s->spun_since = s->spun_asked = now;
+  return 0;
+}
+static AWAY int keeps_turn(sched *s, int spins, int64_t now) {
   if (!may_part(s)) return 0;
   if (!spins) return 1;
-  int64_t now = now_ns();
-  if (s->spun_at != (uint32_t)s->switches) {
-    s->spun_at = (uint32_t)s->switches;
-    s->spun_since = now;
-  }
-  return now - s->spun_since < SPINS_FOR || !helm_give();
+  if (!now) now = stretch_now();
+  if (!spins_on(s, now) || now - s->spun_since < SPINS_FOR) return 1;
+  return !gives_on(s->cur, now);
 }
 #endif
-static void turn_for(int asked, int spins) {
-  sched *s = t_sched;
+/* Whether another one can go on here. Which one is asked once this one stops: what lies in the ring stays there until then, but for one in `line_begins`. */
+static inline __attribute__((always_inline)) int others_can(sched *s) {
   sched_look(s, s->seats != NULL);
-  if (!can_go(s) && !(s->seats && fresh_begin(s))) return; /* who goes on next is asked once this one stops: what lies in the ring stays there until then, but for one in `line_begins` */
-#ifdef HELD
-  if (is_bound(s) && keeps_turn(s, spins)) return;
-#else
-  (void)spins;
-#endif
+  return can_go(s) || (s->seats && fresh_begin(s));
+}
+static inline __attribute__((always_inline)) void others_first(sched *s, int asked) {
   if (s->seats) line_begins(s);
   s->cur->asked = asked;
   fiber_ready(s->cur);
   fiber_park(s);
+}
+static void turn_for(int asked, int spins) {
+  sched *s = t_sched;
+  if (!others_can(s)) return;
+#ifdef HELD
+  if (is_bound(s) && keeps_turn(s, spins, 0)) return;
+#else
+  (void)spins;
+#endif
+  others_first(s, asked);
 }
 /* Lets the others go first. Whatever may go round without waiting calls it. */
 static void fiber_turn(void) { turn_for(1, 0); }
@@ -1156,19 +1238,42 @@ static void fiber_turn(void) { turn_for(1, 0); }
 static void fiber_turn_spin(void) { turn_for(1, 1); }
 /* The same where one of the runtime's own calls does not wait and found nothing: not in the middle of a release (`in_release`). */
 static void fiber_turn_vain(void) { if (!in_release()) fiber_turn_spin(); }
+#ifdef HELD
+/* The same as a call begins that asks the system first (TRIES), for one that is bound: it may have a lock for long, and compute for as long as it likes
+ * before each such call. No turn is over meanwhile, so whoever waits for the kernel or a time would be heard of only once in `TURN` calls. So this
+ * looks for them by the clock. But where it is known to compute for long it does not even begin with that (`fiber.gives`), whether they can go on or not. */
+static AWAY void fiber_turn_tries(void) {
+  sched *s = t_sched;
+  fiber *me = s->cur;
+  const int64_t now = stretch_now();
+  stretch_begins(me, now);
+  if ((me->gives || atomic_load_explicit(&s->gives_first, memory_order_relaxed)) && may_part(s) && !gives_on(me, now)) return;
+  if (spins_on(s, now) && now - s->spun_asked >= SPINS_FOR) {
+    s->spun_asked = now;
+    if (UNASKED(s) < TURN) UNASK(s, TURN);
+  }
+  gap(34);
+  if (!others_can(s) || (is_bound(s) && keeps_turn(s, 1, now))) return; /* by one look at the clock: the first call keeps its turn, however long the system holds it up in here */
+  others_first(s, 1);
+  stretch_begins(me, stretch_now());
+}
+#endif
 /* The same with something left to do that it has begun: an answer to be sent, or what came of a file. */
 static void fiber_turn_amid(void) { turn_for(0, 0); }
 /* Around each client that a task takes. With many it would never wait, but if it let the others go first before each one, with
  * a crowd every client would wait for a turn of all that are in already. So as many may come in one turn as may be started in
  * one, and with crews `DOOR`, since the next turn of the `doors` is never far. */
-static void door_open(void) {
+static fiber *door_open(void) {
   sched *s = t_sched;
-  s->cur->door = 1;
+  fiber *me = s->cur;
+  me->door = 1;
   if (s->door == s->switches && s->let_in >= (s->crewed ? DOOR : AHEAD)) fiber_turn();
+  return me;
 }
-static AWAY void door_shut(void) { /* behind the wait for a client */
+static AWAY void door_shut(fiber *me) { /* behind the wait for a client */
   sched *s = t_sched;
-  s->cur->door = 0;
+  me->door = 0; /* wherever it is now: with it left, it would stand at the door once it comes back to the others */
+  if (!s) return; /* it was bound, and gave the others away for that */
   if (s->door != s->switches) { s->door = s->switches; s->let_in = 0; }
   s->let_in++;
 }
@@ -1367,7 +1472,7 @@ static _Noreturn void wait_failed(const char *what, int err) {
   say_last(line);
 }
 #endif
-/* As `pread`, `pwrite` and `fsync` answer, or -errno: on one of the threads of the `Io`. */
+/* As `pread`, `pwrite` and `fsync` answer, or -errno: on one of the threads of the `Io`, or right here once the others of this thread are elsewhere. */
 static int32_t file_elsewhere(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at);
 #ifndef _WIN32
 /* Can be read once something came for the batch: its ring, epoll set or kqueue. */
@@ -1527,7 +1632,8 @@ static int aside_run(aside *a) { /* for the pool. 1: that task's thread slept, a
   fiber_wake(a->who); /* and nothing of `a` from here on: who waits goes on */
   return slept;
 }
-/* The same on one of the few threads that the `Io` has for the files of its batches, for what ends soon. */
+/* The same on one of the few threads that the `Io` has for the files of its batches, for what ends soon. The child of a `fork` has none of these, and to wait there
+ * would end it (`may_ask`): so the task does it by itself, as a thread does. */
 static int32_t fiber_pool(int64_t io, int32_t (*f)(void *), void *with) {
 #ifdef PION_AIO_TESTING
   atomic_fetch_add(&g_asides, 1);
@@ -1536,7 +1642,7 @@ static int32_t fiber_pool(int64_t io, int32_t (*f)(void *), void *with) {
   if (!s) return CLOSED;
   aside a = {.f = f, .with = with, .who = t_sched->cur};
   op o = {.aside = &a};
-  if (pool_add(s->p, &o)) a.r = f(with);
+  if (!may_ask(t_sched) || pool_add(s->p, &o)) a.r = f(with);
   else fiber_park(t_sched);
   unpin(s);
   return a.r;
@@ -1559,6 +1665,7 @@ static int32_t file_run(void *v) {
   return file_now(j->kind, j->s, j->p, j->len, j->at);
 }
 static int32_t file_elsewhere(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at) {
+  if (!waits_among()) return file_now(kind, s, p, len, at);
   return fiber_pool(atomic_load(&s->owner), file_run, &(file_job){.kind = kind, .len = len, .s = s, .p = p, .at = at});
 }
 typedef struct {
@@ -2655,9 +2762,11 @@ static void fiber_give(fiber *f, task *t) {
   f->stays = 0;
 #endif
   f->pace = f->due = f->step = 0;
-  f->brought = f->ahead = 0;
+  f->roams = 0; /* and up to `gives`: all of these are one word */
+  f->moves = f->brought = f->ahead = 0;
   f->checked = 0;
   f->is_long = 0;
+  f->gives = 0;
   f->seen = 0;
   t->fib = f;
 }
@@ -2807,6 +2916,7 @@ static int32_t sched_enter(int no_ring, int hired) {
 #ifdef HELD
     if (t_helm.held) s->first.stack = t_helm.held->stack; /* for the sanitizers: what the thread does is done there */
     s->base = t_helm.held ? t_helm.held->as : t_aside ? t_aside->as : 0;
+    s->gives_first = 1; /* nobody knows yet how long turns take here */
 #else
     s->base = t_aside ? t_aside->as : 0;
 #endif

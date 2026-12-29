@@ -153,9 +153,13 @@ static void s_once(sends *s) {
   s->got = s_send(s, 0, s->len, s->ms);
   s->next = s->kind == PLAIN ? 0 : pion_aio_check(s->io);
 }
+static int g_sends_bound; /* 1: each task of `Fibers` has a lock while it sends, 2: every second one */
 static void s_run(void *p) {
   sends *s = p;
+  int bound = g_sends_bound && s->kind == FIBER && s->who % g_sends_bound == 0;
+  if (bound) pion_aio_stay(1);
   s->f(s);
+  if (bound) pion_aio_stay(-1);
   s->over = 1;
   if (s->kind != PLAIN) pion_aio_task_end();
 }

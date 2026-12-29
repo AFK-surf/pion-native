@@ -1,0 +1,118 @@
+///| What a call costs that is answered at once, made while the task has a `Mutex` that nobody else wants: so does what writes to a log,
+///| or what shares a connection. `locked CORES MS FILE` prints a line for each kind of call, with that lock and without it: the median
+///| over stretches of 100 calls, in ns for one of them. It makes FILE, and deletes it in the end.
+///|
+///| - `read`, `write`: 100 bytes of FILE, which the system has in memory.
+///| - `send`: 100 bytes on a TCP connection that has room for them. `both`: the same, and received at its other end.
+///|
+///| Three more tasks sleep for 1 ms again and again, and behind each call the one that is measured lets the others go first
+///| (`io.sleep(0L)`), which is in the time. The `Io` is opened with `Auto`, so `PION_AIO_TASKS` says what a task is.
+
+import "aio"
+
+/// One call, and what has to be done behind a stretch of them, which does not count.
+struct Kind {
+  name : String
+  call : () -> Result[Unit, aio::IoError]
+  behind : () -> Result[Unit, aio::IoError]
+}
+
+fn takes(io : aio::Io, c : aio::Conn, into : Bytes, bytes : Int) -> Result[Unit, aio::IoError] {
+  let mut had = 0
+  while had < bytes {
+    had = had + io.recv(c, into)?
+  }
+  Ok(())
+}
+
+fn kinds(io : aio::Io, file : aio::File, near : aio::Conn, far : aio::Conn) -> Array[Kind] {
+  let data = Bytes::new(100)
+  let into = Bytes::new(100)
+  let much = Bytes::new(65536)
+  let nothing = fn() -> Result[Unit, aio::IoError] { Ok(()) }
+  [
+    Kind::{
+      name: "read",
+      call: fn() {
+        io.read_at(file, 500L, into)?
+        Ok(())
+      },
+      behind: nothing,
+    },
+    Kind::{ name: "write", call: fn() { io.write_at(file, 500L, data) }, behind: nothing },
+    Kind::{ name: "send", call: fn() { io.send(near, data) }, behind: fn() { takes(io, far, much, 100 * 100) } },
+    Kind::{
+      name: "both",
+      call: fn() {
+        io.send(near, data)?
+        takes(io, far, into, 100)
+      },
+      behind: nothing,
+    },
+  ]
+}
+
+fn of_one(io : aio::Io, kind : Kind, lock : Option[Mutex[Int]], ms : Int) -> Result[Int, aio::IoError] {
+  let took : Array[Int] = []
+  let end = clock_monotonic_us() + (ms * 1000).to_int64()
+  while clock_monotonic_us() < end {
+    let from = clock_monotonic_us()
+    for _ in 0..<100 {
+      match lock {
+        Some(m) => m.with_lock(fn(_) { (kind.call)() })?
+        None => (kind.call)()?
+      }
+      io.sleep(0L)?
+    }
+    took.push((clock_monotonic_us() - from).to_int() * 10)
+    (kind.behind)()?
+  }
+  took.sort()
+  Ok(took[took.length() / 2])
+}
+
+fn measured(io : aio::Io, path : String, ms : Int) -> Result[ImmArray[String], aio::IoError] {
+  let file = io.open_file(path, write=true, truncate=true)?
+  io.write_at(file, 0L, Bytes::new(1000))?
+  let door = io.listen("127.0.0.1", 0)?
+  let near = io.connect("127.0.0.1", io.port(door)?)?
+  let far = io.accept(door)?
+  let lock = Mutex::new(0)
+  let lines : Array[String] = []
+  for kind in kinds(io, file, near, far) {
+    let locked = of_one(io, kind, Some(lock), ms)?
+    lines.push("\{kind.name} locked \{locked} without \{of_one(io, kind, None, ms)?}")
+  }
+  Ok(ImmArray::from_array(lines))
+}
+
+fn run(world : World, cores : Int, ms : Int, path : String) -> Result[Unit, aio::IoError] {
+  let io = aio::Io::open(world, cores=cores)?
+  let over = AtomicInt::new(0)
+  let lines = io.group(fn(g) -> Result[ImmArray[String], aio::IoError] {
+    for _ in 0..<3 {
+      io.start(g, fn() { while over.load() == 0 && io.sleep(1L) is Ok(_) {} })?
+    }
+    let lines = io.wait(io.concurrent(g, fn() { measured(io, path, ms) })?)
+    over.store(1)
+    lines
+  })
+  let _ = io.delete_file(path)
+  let tasks = if io.info().backend == aio::Backend::Fibers { "fibers" } else { "threads" }
+  for line in lines? {
+    io_println(world, tasks + " " + line)
+  }
+  io.shutdown()
+}
+
+pub fn main(world : World) -> Int {
+  let args = args_get(world)
+  let n = args.length() // the last ones count: what started this program may stand in front of them
+  match run(world, args[n - 3].to_int().unwrap_or(1), args[n - 2].to_int().unwrap_or(200), args[n - 1]) {
+    Ok(_) => 0
+    Err(e) => {
+      io_eprintln(world, "error: " + e.message())
+      1
+    }
+  }
+}

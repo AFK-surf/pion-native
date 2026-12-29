@@ -173,6 +173,40 @@ static void test_fork_own(void) {
   IS(pion_aio_shutdown(j.io), 0);
 }
 
+/* The threads that an `Io` has for files and names are not there, and to wait there ends the child (`test_fork_tasks`). So what goes to one of these elsewhere the
+ * task does by itself there: a write behind one that waited, `sync` and each name. So does it what a direct file is asked, for which it would wait in the kernel. */
+static void files_there(int64_t io) {
+  enum { SECTOR = 4096 };
+  int32_t len = (int32_t)strlen(g_path), aside = pion_aio_test_asides();
+  int64_t f = pion_aio_open_file(io, g_path, len, 0, 1), direct = pion_aio_open_file(io, g_path, len, 1, 0);
+  uint8_t *p = aligned(SECTOR);
+  CHECK(f > 0 && p);
+  pion_aio_test_at_once(1, 1); /* a write that is done at once waits for 1 ms and does nothing else, and behind the second one they go to the pool for a while */
+  for (int i = 0; pion_aio_test_asides() == aside; i++) {
+    SAY_WHY(i == 1000, "no write went to a thread\n");
+    IS(pion_aio_write_at(io, f, 0, "y", 1), 0);
+  }
+  IS(pion_aio_sync(io, f), 0);
+  IS(on_path(io, PION_AIO_MAKE_DIR, g_path, "", NULL), -EEXIST);
+  IS(pion_aio_test_asides() - aside, 3); /* each would go there */
+  IS(pion_aio_read_at(io, f, 0, p, 1), 1);
+  CHECK(*p == 'y');
+  int had = count_fds();
+  if (direct > 0) IS(pion_aio_read_at(io, direct, 0, p, SECTOR), 1); /* not every file system has them */
+  IS(count_fds(), had); /* what the kernel would tell of it with is not even opened: here nobody hears of that */
+  aligned_free(p);
+}
+static int64_t g_parents;
+static void files_here(void) { files_there(g_parents); }
+static void test_fork_files(void) {
+  FILE *f = fopen(g_path, "wb");
+  CHECK(f && fputc('x', f) == 'x' && !fclose(f));
+  CHECK((g_parents = pion_aio_open(PION_AIO_FIBERS, 10)) > 0);
+  IS(pion_aio_group_enter(g_parents), 0);
+  fork_does(NULL, files_here);
+  pion_aio_group_exit();
+  IS(pion_aio_shutdown(g_parents), 0);
+}
 #if !defined(__SANITIZE_THREAD__)
 /* ---- Who waits ---- */
 /* Tasks of two threads wait for the same `Mutex`, by turns, and only those of one are in the child: whoever lets go of it there calls
@@ -268,7 +302,7 @@ static void test_fork_tasks(void) {
   waits_end();
 }
 /* Another thread has just woken a task here, and is not done with that yet: the child leaves its group all the same. */
-static struct { chan *c; int64_t io; _Atomic int32_t rang, forked; } g_rung;
+static struct { chan *c; int64_t io; fjob j; _Atomic int32_t rang, forked; } g_rung;
 static void stays_at_it(int32_t at) {
   if (at != 15) return;
   g_rung.rang = 1;
@@ -304,8 +338,9 @@ static void test_fork_told(void) {
   pion_rc_dec(g_rung.c);
   IS(pion_aio_shutdown(j.io), 0);
 }
-/* A thread that was told that its turns take long asks the kernel at each look (`stall_watch`), and the first time that it asks ends the child (`test_fork_tasks`).
- * So what it was told before the `fork` does not count there, nor does the child's own `stall_watch` tell it so, however long it is at one thing. */
+/* The first time that a thread asks the kernel there ends the child (`test_fork_tasks`). So no look does, however many calls it makes that never wait. Nor does it count
+ * there that its turns take long, when each look would ask (`stall_watch`): neither what it was told before the `fork`, nor does the child's own `stall_watch` tell it so,
+ * however long it is at one thing. But what a thread of the child tells it, it hears as it looks. */
 static void *begins_group(void *p) {
   int64_t io = pion_aio_open(PION_AIO_FIBERS, 10);
   IS(pion_aio_group_enter(io), 0);
@@ -314,8 +349,11 @@ static void *begins_group(void *p) {
   return p;
 }
 static void says_seven_here(void) {
-  for (int i = 0; i < 8; i++) IS(pion_aio_check(g_rung.io), 0);
-  IS(__wrap_pion_chan_send(g_rung.c, 7), 1);
+  pthread_t t;
+  for (int i = 0; i < 100; i++) IS(pion_aio_check(g_rung.io), 0);
+  CHECK(!pthread_create(&t, NULL, says_seven, NULL));
+  while (!g_rung.j.got) IS(pion_aio_check(g_rung.io), 0);
+  CHECK(!pthread_join(t, NULL));
   pion_aio_group_exit();
 }
 static void says_seven_late(void) {
@@ -329,18 +367,19 @@ static void says_seven_late(void) {
   says_seven_here();
 }
 static void test_fork_long(void) {
-  fjob j = {.f = gets_seven, .io = g_rung.io = pion_aio_open(PION_AIO_FIBERS, 10)};
-  CHECK(j.io > 0);
+  int64_t io = g_rung.io = pion_aio_open(PION_AIO_FIBERS, 10);
+  CHECK(io > 0);
+  g_rung.j = (fjob){.f = gets_seven, .io = io};
   g_rung.c = CHAN(1);
-  IS(pion_aio_group_enter(j.io), 0);
-  fgo(&j);
-  while (pion_aio_test_ready() > 0) IS(pion_aio_check(j.io), 0); /* until it waits */
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&g_rung.j);
+  while (pion_aio_test_ready() > 0) IS(pion_aio_check(io), 0); /* until it waits */
   UNTIL(pion_aio_test_look_told() == 2);
   fork_does(NULL, says_seven_late);
   says_seven_here();
-  IS(j.got, 7);
+  IS(g_rung.j.got, 7);
   pion_rc_dec(g_rung.c);
-  IS(pion_aio_shutdown(j.io), 0);
+  IS(pion_aio_shutdown(io), 0);
 }
 /* Nor is one measured there that took long the last time and goes on out of a ring (`turn_begins`), since its thread asks the kernel for that as well: `asks` times. */
 static void one_goes_on(int32_t asks) {
@@ -972,6 +1011,7 @@ static void test_forks(void) {
   RUN(test_fork_bell());
 #endif
   RUN(test_fork_own());
+  RUN(test_fork_files());
 #if !defined(__SANITIZE_THREAD__)
   RUN(test_fork_mutex());
   RUN(test_fork_unlisted());

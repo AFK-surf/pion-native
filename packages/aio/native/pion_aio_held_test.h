@@ -445,8 +445,13 @@ static void anything(fjob *j) {
       }
       case 8:
         if (j->nth) break; /* it has no connection */
+        v = any(&x, 2);
+        if (v) pion_aio_stay(1);
+        me = this_thread();
         if (any(&x, 2)) { CHECK(put(j->waits, "x", 1) == 1); IS(pion_aio_recv(j->io, (int64_t)(uintptr_t)j->in, &b, 1, -1), 1); }
         else IS(pion_aio_recv(j->io, (int64_t)(uintptr_t)j->in, &b, 1, 1), PION_AIO_E_TIMED_OUT);
+        CHECK(!v || me == this_thread());
+        if (v) pion_aio_stay(-1);
         break;
       case 9: case 10: { /* what it has for itself, also in what another thread does for it */
         if (g_mode != PION_AIO_FIBERS) break;
@@ -1454,28 +1459,64 @@ static void test_held_guest(int lets_go) {
 enum { AT_ITS_THREAD, NO_THREAD, IN_ITS_GROUP, BEHIND_A_GROUP }; /* where that one is; the last two with an Io of the task's own, asked for by name,
                                                                    * the last one with one core or two */
 enum { BY_STAY, BY_BATCH, BY_MUTEX };
-enum { CHECKS, TRIES_TO_TAKE, TRIES_TO_SEND, DRAINS, TAKES_ON, ASKS_A_NAME };
+/* What keeps a task at its thread, by `nth`. */
+typedef struct { lock m; int64_t v, b; } bond;
+static void binds(const fjob *j, bond *b) {
+  b->m = (lock){.mu = PTHREAD_MUTEX_INITIALIZER};
+  if (j->nth == BY_STAY) pion_aio_stay(1);
+  else if (j->nth == BY_BATCH) CHECK((b->b = pion_aio_batch_open(j->io, 4, 64)) > 0);
+  else b->v = __wrap_pion_mutex_lock(&b->m);
+}
+static void unbinds(const fjob *j, bond *b) {
+  if (j->nth == BY_STAY) pion_aio_stay(-1);
+  else if (j->nth == BY_BATCH) pion_aio_batch_close(b->b);
+  else __wrap_pion_mutex_set_and_unlock(&b->m, b->v);
+}
+/* `n` tasks at the one thread of `io`. `stay`: in a group that a task there has open, so that none of them can leave it. */
+static void has_them(fjob *j) {
+  fjob *k = (fjob *)(uintptr_t)j->a;
+  IS(pion_aio_group_enter(k->io), 0);
+  for (int i = 0; i < j->nth; i++) fgo(&k[i]);
+  pion_aio_group_exit();
+}
+static void at_one_thread(int64_t io, fjob *j, int n, int stay) {
+  fjob all = {.f = has_them, .io = io, .a = (int64_t)(uintptr_t)j, .nth = n};
+  IS(pion_aio_group_enter(io), 0);
+  if (stay) fgo(&all);
+  for (int i = 0; i < n && !stay; i++) fgo(&j[i]);
+  pion_aio_group_exit();
+}
+static void file_has(const char *p, size_t n) {
+  FILE *f = fopen(g_path, "wb");
+  CHECK(f && fwrite(p, 1, n, f) == n && !fflush(f));
+#ifndef _WIN32
+  IS(fsync(fileno(f)), 0); /* else a direct read has to wait for that, and is not begun at once */
+#endif
+  IS(fclose(f), 0);
+}
+enum { CHECKS, TRIES_TO_TAKE, TRIES_TO_SEND, DRAINS, TAKES_ON, LOOKS_AT_THE_DOOR, READS_ON, ASKS_A_NAME };
 #ifdef __linux__
 #define SPINS (ASKS_A_NAME + 1)
 #else
 #define SPINS ASKS_A_NAME /* there it waits for each name */
 #endif
-static struct { int64_t inner; chan *none, *full, *one; } g_spins;
+static struct { int64_t inner, at; chan *none, *full, *one; } g_spins; /* `at`: a listener or a file */
 static void spins_bound(fjob *j) {
-  int64_t b = 0, v = 0, got = 0, gave = pion_aio_test_took(2);
+  int64_t got = 0, gave = pion_aio_test_took(2);
   int calls = 0;
-  lock m = {.mu = PTHREAD_MUTEX_INITIALIZER};
+  char x;
+  bond b;
   parray into = {.stride = 8};
   if (j->a == BEHIND_A_GROUP) IS(pion_aio_group_enter(g_spins.inner), 0);
-  if (j->nth == BY_STAY) pion_aio_stay(1);
-  else if (j->nth == BY_BATCH) CHECK((b = pion_aio_batch_open(j->io, 4, 64)) > 0);
-  else v = __wrap_pion_mutex_lock(&m);
+  binds(j, &b);
   if (j->a == NO_THREAD) pion_aio_test_no_thread();
   for (; !atomic_load(&g_alone.set); calls++) {
     if (j->limit == CHECKS) IS(pion_aio_check(j->io), 0);
     else if (j->limit == TRIES_TO_TAKE) CHECK(__wrap_pion_chan_recv_timeout(g_spins.none, 0, &got) != 1);
     else if (j->limit == TRIES_TO_SEND) CHECK(__wrap_pion_chan_try_send(g_spins.full, 1) != 1);
     else if (j->limit == DRAINS) IS(__wrap_pion_chan_try_drain(g_spins.none, &into, 1), 0);
+    else if (j->limit == LOOKS_AT_THE_DOOR) IS(pion_aio_accept(j->io, g_spins.at, 0), PION_AIO_E_TIMED_OUT);
+    else if (j->limit == READS_ON) IS(pion_aio_read_at(j->io, g_spins.at, 0, &x, 1), 1);
     else if (j->limit == ASKS_A_NAME) {
       IS(kind_at(j->io, "/", 1), 1);
       IS(pion_aio_test_alone(), j->a == AT_ITS_THREAD); /* from the first call on, or the others would wait until the system once does not know that name */
@@ -1484,19 +1525,12 @@ static void spins_bound(fjob *j) {
       IS(pion_aio_chan_send(j->io, g_spins.one, got), 0);
     }
   }
-  if (j->a == IN_ITS_GROUP) CHECK(calls <= (j->limit == TAKES_ON ? 64 : 1)); /* that one cannot leave, so it goes first at once (`STRAIGHT`: 2 * 64) */
+  /* That one cannot leave, so it goes first at once (`STRAIGHT`: 2 * 64). There a lock binds nobody, and who is not bound looks for `AHEAD` clients. */
+  if (j->a == IN_ITS_GROUP) CHECK(calls <= (j->limit == TAKES_ON ? 64 : j->limit == LOOKS_AT_THE_DOOR && j->nth == BY_MUTEX ? 65 : 1));
   IS(pion_aio_test_alone(), j->a == AT_ITS_THREAD);
   IS(pion_aio_test_took(2) - gave, j->a == AT_ITS_THREAD);
-  if (j->nth == BY_STAY) pion_aio_stay(-1);
-  else if (j->nth == BY_BATCH) pion_aio_batch_close(b);
-  else __wrap_pion_mutex_set_and_unlock(&m, v);
+  unbinds(j, &b);
   if (j->a == BEHIND_A_GROUP) pion_aio_group_exit();
-}
-static void spins_in_its_group(fjob *j) {
-  fjob k[2] = {{.f = spins_bound, .io = g_spins.inner, .a = j->a, .nth = j->nth, .limit = j->limit}, {.f = sets_it, .io = g_spins.inner}};
-  IS(pion_aio_group_enter(g_spins.inner), 0);
-  for (int i = 0; i < 2; i++) fgo(&k[i]);
-  pion_aio_group_exit();
 }
 static void test_held_spins(int where) {
   g_spins.none = CHAN(1);
@@ -1504,15 +1538,17 @@ static void test_held_spins(int where) {
   g_spins.one = CHAN(2);
   IS(__wrap_pion_chan_send(g_spins.full, 1), 1);
   IS(__wrap_pion_chan_send(g_spins.one, 1), 1);
+  file_has("x", 1);
   pion_aio_test_takes(0);
   for (int how = BY_STAY; how <= BY_MUTEX; how++)
     for (int call = 0; call < SPINS; call++) {
       int64_t io = held_open(1); /* anew: at its end the threads go that rest, or one of these would be there for it */
       CHECK((g_spins.inner = (pion_aio_open)(PION_AIO_FIBERS, 10, where == BEHIND_A_GROUP ? 1 + (call & 1) : 1)) > 0);
-      fjob j[2] = {{.f = where == IN_ITS_GROUP ? spins_in_its_group : spins_bound, .io = io, .a = where, .nth = how, .limit = call}, {.f = sets_it, .io = io}};
-      IS(pion_aio_group_enter(io), 0);
-      for (int i = 0; i < 1 + (where != IN_ITS_GROUP); i++) fgo(&j[i]);
-      pion_aio_group_exit();
+      int64_t of = where == IN_ITS_GROUP ? g_spins.inner : io;
+      if (call == LOOKS_AT_THE_DOOR) CHECK((g_spins.at = pion_aio_listen(of, "127.0.0.1", 9, 0)) > 0);
+      if (call == READS_ON) CHECK((g_spins.at = pion_aio_open_file(of, g_path, (int32_t)strlen(g_path), 0, 0)) > 0);
+      fjob j[2] = {{.f = spins_bound, .io = of, .a = where, .nth = how, .limit = call}, {.f = sets_it, .io = of}};
+      at_one_thread(io, j, 2, where == IN_ITS_GROUP);
       IS(pion_aio_shutdown(g_spins.inner), 0);
       IS(pion_aio_shutdown(io), 0);
     }
@@ -1520,6 +1556,491 @@ static void test_held_spins(int where) {
   pion_rc_dec(g_spins.none);
   pion_rc_dec(g_spins.full);
   pion_rc_dec(g_spins.one);
+}
+/* One that is bound finds its answer at each call and goes on, and no turn of its thread ends meanwhile. So it has to look by itself whether another one
+ * can go on that waits for the kernel or a time, and goes by the clock for that. At each call would cost every one of them a call of the system. Once in so
+ * many calls is late where it computes in front of each. And it calls a thread for the other one only once that has lasted, not at its first call, however
+ * long the system holds it up in there.
+ * Behind its last call nobody looks any more, and the other one waits for all that it computes there. That is known only once it is over. So each stretch is timed, from one such call
+ * to the next one or to the end of the turn, and for each 0.2 ms one of its next turns begins without the others, 32 at most (`KEPT_FOR`): so nobody waits for the same one time
+ * and again. The clock for that stands here, but for the last part, and goes on only when a test says so. */
+int32_t pion_aio_test_gives_first(int32_t n), pion_aio_test_gives(int32_t n);
+void pion_aio_test_stretch(int64_t ns);
+static struct { int64_t io, door, file; chan *go, *here; _Atomic int over; } g_beside;
+static void comes_behind_it(int32_t at) { if (at == 17) UNTIL(g_beside.over); }
+static void looks_in_vain(int64_t io) { IS(pion_aio_accept(io, g_beside.door, 0), PION_AIO_E_TIMED_OUT); }
+static void clock_goes(int64_t us) { pion_aio_test_stretch(us * 1000); }
+static void held_up_there(int32_t at) { if (at == 34) clock_goes(100); }
+static void held_up_giving(int32_t at) { if (at == 35) clock_goes(1000); } /* whoever is called has this one's processor first */
+/* So many turns that begin without the others are left to this task, and to all that are bound at its thread. */
+static void counts_from(int own, int all) {
+  pion_aio_test_gives(own);
+  pion_aio_test_gives_first(all);
+}
+#define COUNTS_ARE(own, all) \
+  do { \
+    IS(pion_aio_test_gives(-1), own); \
+    IS(pion_aio_test_gives_first(-1), all); \
+  } while (0)
+enum { SAYS_SO = 1, SAYS_SO_AGAIN, HAS_A_SHORT_TURN, WAS_TAKEN_ALONG, GOES_FOR_GOOD };
+static int beside_does(int what) { /* behind this the other one waits for the next, or does what it has to behind its answer */
+  int64_t v;
+  IS(__wrap_pion_chan_send(g_beside.go, what), 1);
+  IS(__wrap_pion_chan_recv(g_beside.here, &v), 1);
+  return (int)v;
+}
+static int one_call(fjob *j, int64_t us) { /* and `us` behind it. 1: from that call on without the others */
+  bond b;
+  binds(j, &b);
+  looks_in_vain(j->io);
+  int alone = pion_aio_test_alone();
+  clock_goes(us);
+  unbinds(j, &b);
+  return alone;
+}
+static int one_turn(fjob *j, int64_t us) {
+  int alone = one_call(j, us);
+  beside_does(SAYS_SO);
+  return alone;
+}
+static void finds_no_thread(fjob *j) { /* the first of all, or one would be there from before */
+  int64_t v;
+  bond b;
+  COUNTS_ARE(0, 1); /* nobody knows yet how long turns take here: so the first one lets them go */
+  binds(j, &b);
+  IS(__wrap_pion_chan_send(g_beside.go, SAYS_SO), 1);
+  pion_aio_test_no_thread();
+  looks_in_vain(j->io);
+  IS(pion_aio_test_alone(), 0);
+  IS(__wrap_pion_chan_recv_timeout(g_beside.here, 0, &v), 1); /* so that one had its turn right in there */
+  unbinds(j, &b);
+}
+static void looks_by_the_clock(fjob *j) {
+  int64_t v;
+  int32_t shown;
+  bond b;
+  for (int us = 0; us <= 10; us += 10) { /* nobody can go on, so nobody gets its thread */
+    int32_t asks = -pion_aio_test_asks(&shown);
+    binds(j, &b);
+    for (int i = 0; i < 1000; i++) { looks_in_vain(j->io); clock_goes(us); }
+    IS(pion_aio_test_alone(), 0); /* a thread without tasks looks for nobody */
+    unbinds(j, &b);
+    asks += pion_aio_test_asks(&shown);
+    CHECK(asks <= 1000 / 32 + 1000 * us / 50 + 2); /* once in 32 calls, and each 50 us */
+  }
+  pion_aio_test_gap(held_up_giving);
+  /* Only the kernel knows that the other one can go on, and only the clock has this one ask. For that its turns go by a clock of their own, or `stall_watch` has it
+   * ask at each wherever the machine holds up its thread. */
+  pion_aio_test_tick(1);
+  beside_does(SAYS_SO);
+  beside_does(SAYS_SO_AGAIN);
+  pion_aio_test_now(now_us() * 1000 + 2000000 - pion_aio_test_now(0)); /* it sleeps for 1 ms, by the system's clock */
+  binds(j, &b);
+  for (int calls = 1; calls <= 3; calls++) {
+    looks_in_vain(j->io);
+    IS(pion_aio_test_alone(), calls == 3);
+    clock_goes(calls == 1 ? 49 : 1);
+  }
+  pion_aio_test_tick(0); /* that of this thread, which it leaves with its next wait */
+  unbinds(j, &b);
+  IS(__wrap_pion_chan_recv(g_beside.here, &v), 1);
+  pion_aio_test_gap(held_up_there);
+  IS(__wrap_pion_chan_send(g_beside.go, SAYS_SO), 1); /* that one can go on right now */
+  IS(one_call(j, 0), 0);
+  pion_aio_test_gap(NULL);
+  IS(__wrap_pion_chan_recv(g_beside.here, &v), 1);
+  COUNTS_ARE(0, 0); /* nothing of that was long */
+}
+static void looks_behind_itself(fjob *j) {
+  int64_t v;
+  bond b;
+  IS(one_turn(j, 199), 0);
+  COUNTS_ARE(0, 0);
+  IS(one_turn(j, 1000), 0); /* nobody knew of that */
+  COUNTS_ARE(5, 5);
+  for (int i = 0; i < 40; i++) IS(one_turn(j, 200 * (5 - i % 5)), 1); /* from then on it is known, */
+  COUNTS_ARE(5, 5);
+  for (int i = 0; i < 7; i++) IS(one_turn(j, 0), i < 5); /* and forgotten once it had as many short ones */
+  COUNTS_ARE(0, 0);
+  for (int i = 0; i < 40; i++) {
+    IS(one_turn(j, 7000), i > 0);
+    IS(beside_does(HAS_A_SHORT_TURN), i < 32); /* that one may be the same, but it does not pay for good for what this one does */
+  }
+  COUNTS_ARE(32, 0);
+  /* Between two calls, among the others and without them. */
+  counts_from(0, 0);
+  binds(j, &b);
+  looks_in_vain(j->io);
+  clock_goes(1000);
+  looks_in_vain(j->io); /* so nobody has to be ready for it to give them away */
+  IS(pion_aio_test_alone(), 1);
+  unbinds(j, &b);
+  beside_does(SAYS_SO);
+  COUNTS_ARE(5, 5);
+  for (int is_long = 0; is_long < 2; is_long++) {
+    counts_from(2, 0);
+    pion_aio_test_gap(is_long ? NULL : held_up_giving);
+    binds(j, &b);
+    for (int i = 0; i < 40; i++) {
+      looks_in_vain(j->io);
+      IS(pion_aio_test_alone(), 1);
+      clock_goes(is_long && i == 20 ? 1000 : 150);
+    }
+    unbinds(j, &b);
+    beside_does(SAYS_SO);
+    COUNTS_ARE(is_long ? 5 : 1, 0); /* each by itself, not all together */
+  }
+  /* What it waits is none of its own time, and tells nothing of it: for the system, for another task, for a time, with the library or with what Pion itself has. */
+  for (int i = 0; i < 8; i++) {
+    const int own = i & 1 ? 3 : 0;
+    counts_from(own, 0);
+    binds(j, &b);
+    looks_in_vain(j->io);
+    IS(pion_aio_test_alone(), own > 0);
+    if (i < 2) IS(pion_aio_accept(j->io, g_beside.door, 1), PION_AIO_E_TIMED_OUT);
+    else if (i < 4) IS(__wrap_pion_chan_recv_timeout(g_beside.here, 1, &v), -1);
+    else if (i < 6) IS(pion_aio_sleep(j->io, 1), 0);
+    else __wrap_pion_sleep_ms(NULL, 1);
+    IS(pion_aio_test_alone(), 1);
+    clock_goes(7000);
+    looks_in_vain(j->io);
+    unbinds(j, &b);
+    beside_does(SAYS_SO);
+    COUNTS_ARE(own, 0);
+  }
+  /* One whose gate is shut, but it is back before the thread that was called for the others: so it gives them away with this call, the first of its turn. */
+  counts_from(0, 0);
+  g_beside.over = 0;
+  pion_aio_test_gap(comes_behind_it);
+  binds(j, &b);
+  int64_t called = pion_aio_test_took(4);
+  pion_aio_test_takes(1);
+  UNTIL(pion_aio_test_took(4) > called);
+  looks_in_vain(j->io);
+  IS(pion_aio_test_alone(), 1);
+  pion_aio_test_takes(0);
+  g_beside.over = 1;
+  clock_goes(1000);
+  unbinds(j, &b);
+  beside_does(SAYS_SO);
+  COUNTS_ARE(5, 5);
+  pion_aio_test_gap(NULL);
+  /* Whoever comes for the others need not wait for the end of it to know that it is long. */
+  counts_from(0, 0);
+  IS(__wrap_pion_chan_send(g_beside.go, WAS_TAKEN_ALONG), 1);
+  binds(j, &b);
+  looks_in_vain(j->io);
+  IS(pion_aio_test_alone(), 0);
+  pion_aio_test_takes(1);
+  UNTIL(atomic_load(&g_alone.set));
+  pion_aio_test_takes(0);
+  unbinds(j, &b);
+  IS(__wrap_pion_chan_recv(g_beside.here, &v), 1);
+  IS(v, 32);
+}
+static void counts_nothing_yet(fjob *j) { (void)j; IS(pion_aio_test_gives(-1), 0); }
+static void looks_beside(fjob *j) {
+  clock_goes(0);
+  beside_does(SAYS_SO); /* it has begun by now */
+  finds_no_thread(j);
+  counts_from(0, 0);
+  looks_by_the_clock(j);
+  looks_behind_itself(j);
+  counts_from(0, 0);
+  beside_does(GOES_FOR_GOOD);
+  COUNTS_ARE(0, 5);
+  fjob next = {.f = counts_nothing_yet, .io = j->io}; /* where that one was */
+  IS(pion_aio_group_enter(j->io), 0);
+  fgo(&next);
+  pion_aio_group_exit();
+  clock_goes(-1); /* and as the system has it: that much at least */
+  for (int i = 0; i < 4; i++) {
+    int us = i & 1 ? 1000 : 7000;
+    bond b;
+    counts_from(0, 0);
+    binds(j, &b);
+    looks_in_vain(j->io);
+    computes_for(us + 1);
+    if (i & 2) looks_in_vain(j->io);
+    unbinds(j, &b);
+    fjob last = {.f = counts_nothing_yet, .io = j->io};
+    IS(pion_aio_group_enter(j->io), 0);
+    fgo(&last);
+    pion_aio_group_exit();
+    int all = pion_aio_test_gives_first(-1);
+    CHECK(all >= (us > 1000 ? 32 : 5) && pion_aio_test_gives(-1) >= all);
+  }
+  __wrap_pion_chan_close(g_beside.go);
+}
+static void sleeps_beside(fjob *j) {
+  for (int64_t v, n = 0; __wrap_pion_chan_recv(g_beside.go, &v) == 1;) {
+    if (v == HAS_A_SHORT_TURN) n = one_call(j, 0);
+    if (v == WAS_TAKEN_ALONG) { n = pion_aio_test_gives_first(-1); atomic_store(&g_alone.set, 1); }
+    IS(__wrap_pion_chan_send(g_beside.here, n), 1);
+    if (v == SAYS_SO_AGAIN) { IS(pion_aio_sleep(j->io, 1), 0); IS(__wrap_pion_chan_send(g_beside.here, n), 1); }
+    if (v == GOES_FOR_GOOD) { one_call(j, 1000); return; }
+  }
+}
+static void test_held_looks(int how) {
+  int64_t io = held_open(1); /* anew, see `test_held_spins` */
+  g_beside.go = CHAN(1);
+  g_beside.here = CHAN(2);
+  CHECK((g_beside.door = pion_aio_listen(io, "127.0.0.1", 9, 0)) > 0);
+  pion_aio_test_takes(0);
+  at_one_thread(io, (fjob[]){{.f = looks_beside, .io = io, .nth = how}, {.f = sleeps_beside, .io = io, .nth = how}}, 2, 0);
+  pion_aio_test_takes(1);
+  IS(pion_aio_shutdown(io), 0);
+  pion_rc_dec(g_beside.go);
+  pion_rc_dec(g_beside.here);
+}
+/* ---- What asks the system first ----
+ * Most calls find their answer at once, and a thread woken for the others takes as long as twenty of them. So one that is bound comes in with those and
+ * gives them away right before it waits, once: what it waits for here one of them brings. */
+enum { DOES_RECV, DOES_RECEIVE_FROM, DOES_ACCEPT, DOES_SEND, DOES_SEND_TO, DOES_READ, DOES_WRITE, DOES_RECV_FAKE, DOES };
+enum { IS_THERE, HAS_NO_TIME, IS_BROUGHT, BY_ONE_THAT_STAYS, WITH_NO_THREAD, IS_LATE, IS_CANCELED, IS_CLOSED, ENDINGS };
+enum { PIECE = 4096, AT_A_TIME = 1 << 16 };
+static struct {
+  int64_t io, h, at[4], came; /* what is asked, of which `Io`, its address, and who came in */
+  int raw;
+  _Atomic int begun, over;
+  _Atomic int64_t sent; /* so many bytes have to come */
+  chan *here, *go;
+  char *p, *much; /* room for a piece, and what is sent and written: behind LARGE it begins anew */
+} g_call;
+static int can_end(int call, int how) {
+  if (call == DOES_RECV_FAKE) return how == IS_CLOSED; /* nothing else ends its wait, and it knows no task of another `Io` */
+  if (call == DOES_READ || call == DOES_WRITE) return how != HAS_NO_TIME && how < IS_LATE;
+#ifdef _WIN32
+  if (call == DOES_SEND_TO) return how == IS_THERE; /* there is always room */
+#endif
+  return 1;
+}
+static int32_t calls_it(int call, int how, int64_t ms) {
+  from_t who;
+  switch (call) {
+    case DOES_RECEIVE_FROM: return pion_aio_receive_from(g_call.io, g_call.h, g_call.p, 1, &who, ms);
+    case DOES_ACCEPT: g_call.came = pion_aio_accept(g_call.io, g_call.h, ms); return g_call.came > 0 ? 1 : (int32_t)g_call.came;
+    case DOES_SEND: return pion_aio_send(g_call.io, g_call.h, g_call.much, how == IS_THERE ? 1 : how == HAS_NO_TIME ? PIECE : LARGE, ms);
+    case DOES_SEND_TO: return pion_aio_send_to(g_call.io, g_call.h, "x", 1, g_call.at, ms);
+    case DOES_READ: return pion_aio_read_at(g_call.io, g_call.h, 0, g_call.p, how == IS_THERE ? 1 : PIECE);
+    case DOES_WRITE: return pion_aio_write_at(g_call.io, g_call.h, 0, g_call.much, how == IS_THERE ? 1 : AT_A_TIME + 1);
+    default: return pion_aio_recv(g_call.io, g_call.h, g_call.p, 1, ms);
+  }
+}
+static int32_t right_answer(int call, int how) {
+  switch (how) {
+    case HAS_NO_TIME: case IS_LATE: return PION_AIO_E_TIMED_OUT;
+    case IS_CANCELED: return PION_AIO_E_CANCELED;
+    case IS_CLOSED: return PION_AIO_E_CLOSED;
+    default: return call == DOES_SEND || call == DOES_SEND_TO || call == DOES_WRITE ? 0 : call == DOES_READ && how != IS_THERE ? PIECE : 1;
+  }
+}
+static void first_asks(fjob *j) {
+  int call = j->limit, how = (int)j->a, waits = how >= IS_BROUGHT, more = call == DOES_SEND && how != IS_THERE;
+  int64_t v;
+  int32_t r;
+  bond b;
+  counts_from(0, 0);
+  IS(__wrap_pion_chan_recv(g_call.here, &v), 1); /* the other one is at this thread, and waits */
+  binds(j, &b);
+  int64_t me = this_thread(), gave = pion_aio_test_took(2);
+  if (waits) IS(__wrap_pion_chan_send(g_call.go, 1), 1); /* and from here on it goes on as soon as it has a thread */
+  if (how == WITH_NO_THREAD) pion_aio_test_no_thread();
+  do { /* nobody reads before the other one goes on, so one of several has to wait */
+    r = calls_it(call, how, how == HAS_NO_TIME ? 0 : how == IS_LATE ? 5 : -1);
+    if (!r) atomic_fetch_add(&g_call.sent, LARGE);
+  } while (more && !r && (how >= IS_LATE || !atomic_load(&g_call.begun)));
+  atomic_store(&g_call.over, 1);
+  IS(r, right_answer(call, how));
+  gave = pion_aio_test_took(2) - gave;
+  if (how == WITH_NO_THREAD) CHECK(gave <= 1); /* there was none once, and may be one for its next wait */
+  else IS(gave, waits && how != BY_ONE_THAT_STAYS);
+  IS(pion_aio_test_alone(), gave);
+  CHECK(me == this_thread());
+  if (call == DOES_READ) CHECK(!memcmp(g_call.p, g_call.much, (size_t)r));
+  if (more && waits && how < IS_LATE) IS(pion_aio_shutdown_send(g_call.io, g_call.h), 0);
+  unbinds(j, &b);
+  if (!waits) IS(__wrap_pion_chan_send(g_call.go, 1), 1);
+}
+/* All of it came, once, and in order. */
+static void takes_all_in(fjob *j) {
+  static char x[AT_A_TIME];
+  int64_t came = 0;
+  no_wait(g_call.raw);
+  for (int n; (n = get(g_call.raw, x, sizeof x)) != 0;) {
+    if (n < 0) { CHECK(would_block()); IS(pion_aio_sleep(j->io, 1), 0); continue; }
+    CHECK(!memcmp(x, g_call.much + came % LARGE, (size_t)n));
+    came += n;
+  }
+  IS(came, atomic_load(&g_call.sent));
+}
+static void brings_it(fjob *j) {
+  int64_t v;
+  int how = (int)j->a;
+  IS(__wrap_pion_chan_send(g_call.here, 1), 1);
+  IS(__wrap_pion_chan_recv(g_call.go, &v), 1);
+  atomic_store(&g_call.begun, 1);
+  if (how == IS_CANCELED) pion_aio_task_cancel(j[-1].id);
+  if (how == IS_CLOSED) pion_aio_close(g_call.io, g_call.h);
+  if (how < IS_BROUGHT || how >= IS_LATE) return;
+  switch (j->limit) {
+    case DOES_RECV: CHECK(put(g_call.raw, "x", 1) == 1); break;
+    case DOES_RECEIVE_FROM: /* a busy system may drop one even here */
+      while (!atomic_load(&g_call.over)) {
+        IS(pion_aio_send_to(g_call.io, g_call.h, "x", 1, g_call.at, -1), 0);
+        IS(pion_aio_sleep(j->io, 1), 0);
+      }
+      break;
+    case DOES_ACCEPT: g_call.raw = raw_to(pion_aio_port(g_call.io, g_call.h)); break;
+    case DOES_SEND: takes_all_in(j); break;
+    default: break; /* that comes by itself */
+  }
+}
+static void one_asks(int call, int how, int by) {
+  int64_t io = held_open(1), of = io, l; /* anew, see `test_held_spins` */
+  int stay = how == BY_ONE_THAT_STAYS;
+  if (stay) of = (pion_aio_open)(PION_AIO_FIBERS, 10, 1);
+  if (call == DOES_RECV_FAKE) of = pion_aio_fake_open(NULL, 0, 1);
+  CHECK((g_call.io = of) > 0);
+  g_call.came = g_call.begun = g_call.over = g_call.sent = 0;
+  g_call.raw = -1;
+  g_call.here = CHAN(1);
+  g_call.go = CHAN(1);
+  if (call == DOES_READ) file_has(g_call.much, PIECE);
+  switch (call) {
+    case DOES_RECEIVE_FROM: case DOES_SEND_TO: g_call.h = udp_at(of, "127.0.0.1", g_call.at); break;
+    case DOES_READ: case DOES_WRITE: g_call.h = pion_aio_open_file(of, g_path, (int32_t)strlen(g_path), call == DOES_READ && how != IS_THERE, call == DOES_WRITE); break;
+    case DOES_RECV_FAKE: g_call.h = pion_aio_fake_conn(of, -1); IS(pion_aio_fake_feed(of, g_call.h, 2, NULL, 0, 0), 0); break;
+    default:
+      CHECK((l = pion_aio_listen(of, "127.0.0.1", 9, 0)) > 0);
+      g_call.h = call == DOES_ACCEPT ? l : pair_with(of, l, &g_call.raw, call == DOES_SEND && how != IS_THERE ? AT_A_TIME : 0);
+  }
+  if (call == DOES_SEND && how != IS_THERE) little_room(g_call.h);
+#ifndef _WIN32
+  if (call == DOES_SEND_TO && how != IS_THERE) pion_aio_test_no_memory(how >= IS_LATE ? -1 : 1);
+#endif
+  if (how == IS_THERE && call == DOES_RECV) put_there(&g_call.raw, &g_call.h, 1, "x", 1);
+  if (how == IS_THERE && call == DOES_ACCEPT) crowd_at(pion_aio_port(of, g_call.h), &g_call.raw, 1);
+  if (how == IS_THERE && call == DOES_RECEIVE_FROM) {
+    struct pollfd p = {.fd = pion_aio_test_fd(g_call.h), .events = POLLIN};
+    do IS(pion_aio_send_to(of, g_call.h, "x", 1, g_call.at, -1), 0); while (poll(&p, 1, 200) != 1);
+  }
+  fjob j[2] = {{.f = first_asks, .io = stay ? of : io, .a = how, .nth = by, .limit = call}, {.f = brings_it, .io = stay ? of : io, .a = how, .limit = call}};
+  if (g_call.h > 0) at_one_thread(io, j, 2, stay);
+  else CHECK(call == DOES_READ); /* a file system without `O_DIRECT` */
+#ifndef _WIN32
+  pion_aio_test_no_memory(0);
+#endif
+  if (g_call.came > 0) pion_aio_close(of, g_call.came);
+  if (g_call.raw >= 0) hang_up(g_call.raw);
+  if (of != io) IS(pion_aio_shutdown(of), 0);
+  IS(pion_aio_shutdown(io), 0);
+  pion_rc_dec(g_call.here);
+  pion_rc_dec(g_call.go);
+}
+/* Another one sends on that connection already, and waits for room. So the one that is bound stands behind it, at another thread than the others, and never
+ * goes past. Without any time it does neither. */
+static void sends_first(fjob *j) {
+  IS(__wrap_pion_chan_send(g_call.here, 1), 1);
+  IS(pion_aio_send(j->io, g_call.h, g_call.much, LARGE, -1), 0); /* the line is its own before anybody else has a turn */
+}
+static void sends_in_line(fjob *j) {
+  int64_t v;
+  bond b;
+  counts_from(0, 0);
+  IS(__wrap_pion_chan_recv(g_call.here, &v), 1);
+  binds(j, &b);
+  int64_t gave = pion_aio_test_took(2);
+  IS(pion_aio_send(j->io, g_call.h, g_call.much, PIECE, 0), PION_AIO_E_TIMED_OUT);
+  IS(pion_aio_test_took(2), gave);
+  IS(__wrap_pion_chan_send(g_call.go, 1), 1); /* only now somebody reads */
+  IS(pion_aio_send(j->io, g_call.h, g_call.much, PIECE, -1), 0);
+  IS(pion_aio_test_took(2) - gave, !j->a);
+  IS(pion_aio_test_alone(), !j->a);
+  IS(pion_aio_shutdown_send(j->io, g_call.h), 0);
+  unbinds(j, &b);
+}
+static void reads_both(fjob *j) {
+  int64_t v;
+  IS(__wrap_pion_chan_recv(g_call.go, &v), 1);
+  takes_all_in(j);
+}
+static void one_behind(int by, int stay) {
+  int64_t io = held_open(1), of = stay ? (pion_aio_open)(PION_AIO_FIBERS, 10, 1) : io, l;
+  CHECK(of > 0 && (l = pion_aio_listen(of, "127.0.0.1", 9, 0)) > 0);
+  g_call.sent = LARGE + PIECE;
+  g_call.here = CHAN(1);
+  g_call.go = CHAN(1);
+  little_room(g_call.h = pair_with(of, l, &g_call.raw, AT_A_TIME));
+  fjob j[3] = {{.f = sends_first, .io = of}, {.f = sends_in_line, .io = of, .a = stay, .nth = by}, {.f = reads_both, .io = of}};
+  at_one_thread(io, j, 3, stay);
+  hang_up(g_call.raw);
+  if (stay) IS(pion_aio_shutdown(of), 0);
+  IS(pion_aio_shutdown(io), 0);
+  pion_rc_dec(g_call.here);
+  pion_rc_dec(g_call.go);
+}
+static void test_held_asks_first(int behind) {
+  g_call.p = aligned(PIECE);
+  g_call.much = aligned(LARGE + AT_A_TIME);
+  CHECK(g_call.p && g_call.much);
+  for (uint32_t i = 0; i < LARGE + AT_A_TIME; i++) g_call.much[i] = (char)(i % LARGE * 2654435761u >> 24);
+  pion_aio_test_takes(0);
+  clock_goes(0); /* or one that the system holds up between two calls has computed for long, and gives them away for that */
+  for (int by = BY_STAY; by <= BY_MUTEX; by++) {
+    if (behind) for (int stay = 0; stay < 2; stay++) one_behind(by, stay);
+    for (int call = 0; call < DOES && !behind; call++)
+      for (int how = 0; how < ENDINGS; how++) if (can_end(call, how) && TIMES(1, by == (call + how) % 3)) one_asks(call, how, by);
+  }
+  clock_goes(-1);
+  pion_aio_test_takes(1);
+  aligned_free(g_call.p);
+  aligned_free(g_call.much);
+}
+/* Another one waits for a client already, so the one that is bound has to stand in line at the door (`turn_wait`). It gives the others away for that, before
+ * anybody comes. `none`: the system has no thread just then. So it stands there among them until it is its turn to ask for clients, and gives them away
+ * then: its thread's tasks, whom it told as it came (`door_open`), are not there any more when it leaves. But what it says of itself it has to take back even so,
+ * or it stands at the door for good once it is back among them (`held_back` looks). */
+static struct { int64_t l, gave; int raw[2]; } g_for_two;
+static void stands_at_the_door(fjob *j) {
+  counts_from(0, 0);
+  if (j->nth) pion_aio_stay(1);
+  if (j->a) {
+    pion_aio_test_no_thread();
+    pion_aio_test_ready(); /* it gives them away for this call already, and is refused */
+  }
+  CHECK(pion_aio_accept(j->io, g_for_two.l, -1) > 0);
+  IS(pion_aio_test_alone(), j->nth);
+  if (!j->nth) return;
+  pion_aio_stay(-1);
+  IS(pion_aio_sleep(j->io, 1), 0);
+  CHECK(!pion_aio_test_alone());
+}
+static void two_come(fjob *j) {
+  int port = pion_aio_port(j->io, g_for_two.l);
+  for (int i = 0; i < 2; i++) {
+    while ((i || !j->a) && pion_aio_test_took(2) == g_for_two.gave) IS(pion_aio_sleep(j->io, 1), 0);
+    g_for_two.raw[i] = raw_to(port);
+  }
+}
+static void test_held_door(int none) {
+  int64_t io = held_open(1);
+  fjob j[3] = {{.f = stands_at_the_door, .io = io}, {.f = stands_at_the_door, .io = io, .a = none, .nth = 1}, {.f = two_come, .io = io, .a = none}};
+  g_for_two.l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  g_for_two.gave = pion_aio_test_took(2);
+  pion_aio_test_takes(0);
+  at_one_thread(io, j, 3, 0);
+  pion_aio_test_takes(1);
+  for (int i = 0; i < 2; i++) hang_up(g_for_two.raw[i]);
+  IS(pion_aio_shutdown(io), 0);
+}
+/* The line of those that send on one connection, where each of them has a lock, or every second one: it stands there like any other, in its place. */
+static void test_held_line(int of) {
+  int64_t io = held_open(1);
+  g_sends_bound = of;
+  test_sends(io, FIBER);
+  g_sends_bound = 0;
+  IS(pion_aio_shutdown(io), 0);
 }
 /* One that computes for a moment and calls the library, again and again, and there is something for it each time: it never waits. At each look it is
  * at its thread, and each time it is back before the thread that was called for the others: here that waits for two more of its calls. So with the
@@ -1630,6 +2151,37 @@ static void test_held_fork(void) {
   fgo(&j);
   fgo(&other);
   pion_aio_group_exit();
+  IS(pion_aio_shutdown(io), 0);
+}
+/* One that is bound may make as many calls there as it likes, as long as none has to wait: no look asks the kernel, which would end the child. And where it still has others
+ * (`beside`: one that can always go on) no thread is called for these, which would end it once that one had to wait: they have their turns. */
+static void calls_in_child(void) {
+  int64_t gave = pion_aio_test_took(2);
+  for (int i = 0; i < 1000; i++) {
+    looks_in_vain(g_beside.io);
+    IS(pion_aio_write_at(g_beside.io, g_beside.file, 0, "x", 1), 0);
+    IS(pion_aio_check(g_beside.io), 0);
+  }
+  files_there(g_beside.io);
+  IS(pion_aio_test_took(2), gave);
+}
+static void forks_bound(fjob *j) {
+  bond b;
+  binds(j, &b);
+  child_does(forks(), calls_in_child);
+  g_beside.over = 1;
+  unbinds(j, &b);
+}
+static void goes_beside(fjob *j) { while (!g_beside.over) IS(pion_aio_check(j->io), 0); }
+static void test_held_fork_bound(int how, int beside) {
+  int64_t io = g_beside.io = held_open(1);
+  g_beside.over = 0;
+  file_has("x", 1);
+  CHECK((g_beside.door = pion_aio_listen(io, "127.0.0.1", 9, 0)) > 0);
+  CHECK((g_beside.file = pion_aio_open_file(io, g_path, (int32_t)strlen(g_path), 0, 1)) > 0);
+  pion_aio_test_takes(0);
+  at_one_thread(io, (fjob[]){{.f = forks_bound, .io = io, .nth = how}, {.f = goes_beside, .io = io}}, 1 + beside, 0);
+  pion_aio_test_takes(1);
   IS(pion_aio_shutdown(io), 0);
 }
 #endif
@@ -3114,6 +3666,16 @@ static void test_held_ways(void) {
   RUN(test_held_spins(NO_THREAD));
   RUN(test_held_spins(IN_ITS_GROUP));
   RUN(test_held_spins(BEHIND_A_GROUP));
+  RUN(test_held_looks(BY_STAY));
+  RUN(test_held_looks(BY_MUTEX));
+  RUN(test_held_asks_first(0));
+  RUN(test_held_asks_first(1));
+  RUN(test_held_door(0));
+  RUN(test_held_door(1));
+  if (!LINUX_HAS_IT) {
+    ALWAYS(test_held_line(1));
+    ALWAYS(test_held_line(2));
+  }
   RUN(test_held_in_time());
   RUN(test_held_by_name(0));
   RUN(test_held_by_name(1));
@@ -3122,6 +3684,8 @@ static void test_held_ways(void) {
   RUN(test_held_waits_first());
 #ifndef _WIN32
   RUN(test_held_fork());
+  RUN(test_held_fork_bound(BY_MUTEX, 0));
+  if (!TSAN) RUN(test_held_fork_bound(BY_STAY, 1)); /* which cannot follow a child from one task to another */
 #endif
   RUN(test_held_data());
   RUN(test_held_direct_io());

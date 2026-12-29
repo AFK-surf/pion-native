@@ -90,7 +90,7 @@ static void fork_child(void) {
   if ((g_watched = t_sched)) {
     t_sched->next = NULL;
     atomic_store(&t_sched->posting, 0); /* whoever was about to wake it is not here */
-    UNASK(t_sched, 0); /* and that its turns take long does not count here: to ask at each look would end the child at the first one */
+    UNASK(t_sched, 0); /* nor does it count here that its turns take long, since no look asks (`may_ask`) */
 #ifdef HELD
     t_sched->by = NULL; /* nobody looks here, and nobody could go on with these */
     t_sched->wants = 0;

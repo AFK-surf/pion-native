@@ -197,7 +197,7 @@ static int32_t udp_send(slot *s, task *t, const uint8_t *p, int32_t len, const s
     if (e != -EAGAIN) return e;
     if (deadline == 0) return TIMED_OUT;
 #ifdef FIBERS
-    if (t_sched) {
+    if (waits_among()) {
       if ((e = fiber_wait_fd(s->fd, POLLOUT, s, NULL, t, deadline))) return e;
       continue;
     }
@@ -221,7 +221,7 @@ static int32_t udp_recv(slot *s, task *t, uint8_t *p, int32_t len, struct sockad
     if (bad != WSAEWOULDBLOCK) return win_error(bad);
     if (deadline == 0) return TIMED_OUT;
 #ifdef FIBERS
-    if (t_sched) {
+    if (waits_among()) {
       int32_t w = fiber_wait_fd(s->fd, POLLIN, s, NULL, t, deadline);
       if (w) return w;
       continue;
@@ -269,7 +269,7 @@ static int32_t udp_recv(slot *s, task *t, uint8_t *p, int32_t len, struct sockad
 }
 #endif
 int32_t pion_aio_send_to(int64_t io, int64_t h, const void *p, int32_t len, const void *to, int64_t ms) {
-  CALL(WAITS);
+  CALL(TRIES);
   slot *s = target_of(io, h, K_UDP);
   if (!s) return CLOSED;
   task *t = task_in(io);
@@ -279,7 +279,7 @@ int32_t pion_aio_send_to(int64_t io, int64_t h, const void *p, int32_t len, cons
   socklen_t alen = addr_in(a, s->six, &at);
   int32_t r = len < 0 ? INVALID : alen == 0 ? -EAFNOSUPPORT : 0;
 #ifdef FIBERS
-  if (t_sched) fiber_turn_amid();
+  if (AMONG()) fiber_turn_amid();
 #endif
   if (!r) r = udp_send(s, t, p, len, (const struct sockaddr *)&at, alen, deadline_of(ms));
   unpin(s);
@@ -287,14 +287,14 @@ int32_t pion_aio_send_to(int64_t io, int64_t h, const void *p, int32_t len, cons
 }
 /* `out`: the address as elsewhere, and behind it whether the datagram was longer than the buffer. */
 int32_t pion_aio_receive_from(int64_t io, int64_t h, void *p, int32_t len, void *out, int64_t ms) {
-  CALL(WAITS);
+  CALL(TRIES);
   slot *s = target_of(io, h, K_UDP);
   if (!s) return CLOSED;
   task *t = task_in(io);
   struct sockaddr_storage from = {0};
   int32_t cut = 0, r = INVALID;
 #ifdef FIBERS
-  if (t_sched) fiber_turn();
+  if (AMONG()) fiber_turn();
 #endif
   if (len > 0) r = udp_recv(s, t, p, len, &from, &cut, deadline_of(ms));
   if (r >= 0) {

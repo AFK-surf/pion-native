@@ -590,7 +590,8 @@ static _Thread_local group *t_holds; /* of a task's thread: the group that waits
  * socket, and nobody has heard of it yet; 26: one for which nobody waits any more is about to be closed there, 27: or just was;
  * 28: a task is in the middle of asking what the system knows of a name; 29: a thread that was hired begins, 30: and is there, but has
  * not looked for anything yet; 31: the system is about to stop all other threads for a moment; 32: one saw that a channel takes its lock, and does not have that yet;
- * 33: a thread has waited in the middle of a release, and is inside again. What others do right then is what the tests are after. */
+ * 33: a thread has waited in the middle of a release, and is inside again; 34: a call of one that is bound has looked at the clock as it came in, and now asks
+ * whether the others are to go. What others do right then is what the tests are after. */
 static void (*_Atomic g_gap)(int32_t);
 void pion_aio_test_gap(void (*f)(int32_t));
 void pion_aio_test_gap(void (*f)(int32_t)) { atomic_store(&g_gap, f); }
@@ -613,7 +614,8 @@ static int32_t fiber_send(slot *s, task *t, const uint8_t *p, int32_t len, int64
 #endif
 static int32_t fiber_file(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at);
 static void fiber_turn(void);
-static void door_open(void), door_shut(void);
+static fiber *door_open(void);
+static void door_shut(fiber *me);
 static void fiber_turn_amid(void);
 static const char *waits_lack(void);
 static int32_t turn_wait(slot *s, task *t, int64_t deadline);
@@ -1085,7 +1087,7 @@ static int32_t wait_polls(struct pollfd p[3], slot *s, io_t *io, task *t, int64_
 /* Waits until `fd` (or nothing, -1) is ready: 0, or why the call has to end. A task may come back from there on another thread. */
 static AWAY int32_t wait_fd(int fd, short events, slot *s, io_t *io, task *t, int64_t deadline) {
 #ifdef FIBERS
-  if (t_sched && deadline) return fiber_wait_fd(fd, events, s, io, t, deadline);
+  if (deadline && waits_among()) return fiber_wait_fd(fd, events, s, io, t, deadline);
 #endif
   struct pollfd p[3] = {{.fd = fd, .events = events}, {.fd = -1, .events = POLLIN}, {.fd = -1, .events = POLLIN}};
   int32_t held = 0, e = 0;
@@ -1111,9 +1113,8 @@ static int64_t conn_new(int64_t io, int fd) {
   if (h < 0) close(fd);
   return h;
 }
-static int64_t accept_next(slot *s, task *t, int64_t deadline, int *mine, const int fib) {
+static int64_t accept_next(slot *s, task *t, int64_t deadline, int *mine) {
   (void)mine;
-  (void)fib;
   for (;;) {
     if (take_cancel(t)) return CANCELED;
     if (table_full()) return is_closing(s) ? CLOSED : -ENFILE;
@@ -1128,7 +1129,7 @@ static int64_t accept_next(slot *s, task *t, int64_t deadline, int *mine, const 
     if (client_gone(no)) continue;
     if (no != EAGAIN) return -no;
 #ifdef FIBERS
-    if (fib && deadline && !*mine) {
+    if (deadline && !*mine && waits_among()) {
       int32_t r = turn_wait(s, t, deadline);
       if (r) return r;
       *mine = 1;
@@ -1142,14 +1143,14 @@ static int64_t accept_next(slot *s, task *t, int64_t deadline, int *mine, const 
 }
 /* Of the tasks that wait for a client of this listener only one asks the system: it would wake all of them for each. */
 static int64_t do_accept(slot *s, task *t, int64_t deadline) {
-  int mine = 0, fib = 0;
+  int mine = 0;
 #ifdef FIBERS
-  if ((fib = t_sched != NULL)) door_open();
+  fiber *me = AMONG() ? door_open() : NULL;
 #endif
-  int64_t r = accept_next(s, t, deadline, &mine, fib);
+  int64_t r = accept_next(s, t, deadline, &mine);
 #ifdef FIBERS
   if (mine) turn_over(s); /* whatever came of it: the next one looks for itself */
-  if (fib) door_shut();
+  if (me) door_shut(me);
 #endif
   return r;
 }
@@ -1163,8 +1164,10 @@ static int32_t recv_now(int fd, uint8_t *p, int32_t len) {
 static int32_t until_readable(slot *s, task *t) { return wait_fd(s->fd, POLLIN, s, NULL, t, FOREVER); }
 static int32_t do_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t deadline) {
 #ifdef FIBERS
-  if (t_sched && deadline) return fiber_recv(s, t, p, len, deadline);
-  if (t_sched) fiber_turn();
+  if (AMONG()) {
+    if (deadline) return fiber_recv(s, t, p, len, deadline);
+    fiber_turn();
+  }
 #endif
   for (;;) {
     if (take_cancel(t)) return CANCELED;
@@ -1293,10 +1296,12 @@ static int32_t until_memory(slot *s, task *t, int32_t *ms, int64_t deadline) {
 /* `done`: how much went, whatever became of the rest. */
 static int32_t do_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t deadline, int32_t *done) {
 #ifdef FIBERS
+  if (AMONG()) {
 #ifdef __linux__
-  if (t_sched && deadline) return fiber_send(s, t, p, len, deadline, done);
+    if (deadline) return fiber_send(s, t, p, len, deadline, done);
 #endif
-  if (t_sched) fiber_turn_amid();
+    fiber_turn_amid();
+  }
 #endif
   int32_t pause = 1;
   for (*done = 0; *done < len;) {
@@ -3859,7 +3864,7 @@ static void task_over(task *t, int holds) {
   slot *s = slot_at(t->self);
 #ifdef FIBERS
   if (t->fib) {
-    if (t_sched && __builtin_expect(t->fib->checked, 0)) fiber_uncheck(t_sched, t->fib);
+    if (__builtin_expect(t->fib->checked, 0)) checked_off(t_sched, t->fib);
     t->fib->of = NULL;
     t->fib->leaves = t->in;
     busy_less(t->fib);
@@ -4080,12 +4085,12 @@ static AWAY int32_t may_go_on(int64_t h) { /* behind a turn of others, so it may
 /* Separate from `check_cores_away`: after `fiber_turn_spin()` the task may be on another thread or held (`t_sched == NULL`). */
 static AWAY void check_after(void) {
   sched *s = t_sched;
-  if (s && s->cur->checked == 2) s->cur->checked = 1;
+  if (s && s->cur->checked & CHECK_TURN) s->cur->checked ^= CHECKED | CHECK_TURN;
 }
 static void check_cores_away(sched *s, seat *v) {
   fiber *me = s->cur;
-  if (!me->checked) {
-    me->checked = 1;
+  if (!(me->checked & CHECKED)) {
+    me->checked |= CHECKED;
     seat_checks(v, 1);
   }
 #ifdef __APPLE__
@@ -4096,7 +4101,7 @@ static void check_cores_away(sched *s, seat *v) {
   /* Before Linux 6.1 the kernel does not show whether it has something to tell (`shown`): asking each time would be a system call for each check. */
   if (!RINGLESS(s) && (s->r.tail != s->r.sent || ring_ready(&s->r) || (s->r.shown && !ring_quiet(&s->r)))) sched_ask(s, 0);
 #endif
-  me->checked = 2;
+  me->checked ^= CHECKED | CHECK_TURN;
   fiber_turn_spin();
   check_after();
 }
@@ -4192,6 +4197,9 @@ static int64_t call(int64_t io, int64_t h, int32_t slot_kind, int32_t kind, uint
   if (s->p) {
     slot *si;
     io_t *f = fake_io(io, &si);
+#ifdef FIBERS
+    waits_among(); /* a fake waits as a thread does, whoever calls it */
+#endif
     r = f ? fake_call(f, s, task_in(io), kind, p, len, at, deadline) : CLOSED;
     if (si) unpin(si);
     goto out;
@@ -4215,23 +4223,23 @@ out:
   return r;
 }
 int64_t pion_aio_accept(int64_t io, int64_t l, int64_t ms) {
-  CALL(WAITS);
+  CALL(TRIES);
   return call(io, l, K_LISTENER, PION_AIO_ACCEPT, NULL, 0, 0, ms);
 }
 int32_t pion_aio_recv(int64_t io, int64_t c, void *p, int32_t len, int64_t ms) {
-  CALL(WAITS);
+  CALL(TRIES);
   return (int32_t)call(io, c, K_CONN, PION_AIO_RECV, p, len, 0, ms);
 }
 int32_t pion_aio_send(int64_t io, int64_t c, const void *p, int32_t len, int64_t ms) {
-  CALL(WAITS);
+  CALL(TRIES);
   return (int32_t)call(io, c, K_CONN, PION_AIO_SEND, (uint8_t *)(uintptr_t)p, len, 0, ms);
 }
 int32_t pion_aio_read_at(int64_t io, int64_t f, int64_t at, void *p, int32_t len) {
-  CALL(WAITS);
+  CALL(TRIES);
   return (int32_t)call(io, f, K_FILE, PION_AIO_READ, p, len, at, -1);
 }
 int32_t pion_aio_write_at(int64_t io, int64_t f, int64_t at, const void *p, int32_t len) {
-  CALL(WAITS);
+  CALL(TRIES);
   return (int32_t)call(io, f, K_FILE, PION_AIO_WRITE, (uint8_t *)(uintptr_t)p, len, at, -1);
 }
 int32_t pion_aio_sync(int64_t io, int64_t f) {

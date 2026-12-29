@@ -980,10 +980,18 @@ static void seat_checks(seat *v, int32_t n) {
   atomic_store_explicit(&v->checking, atomic_load_explicit(&v->checking, memory_order_relaxed) + n, memory_order_relaxed);
 }
 static void fiber_uncheck(sched *s, fiber *me) {
-  /* v != NULL: checked is set only with seat_in != NULL, cleared before park/over/held, checked==2 stays local (roams==0). */
+  /* v != NULL: CHECKED is set only with seat_in != NULL, cleared before park/over/held, CHECK_TURN stays local (roams==0). */
   seat *v = seat_in(s, me->of->io);
-  me->checked = 0;
+  me->checked &= (uint8_t)~(CHECKED | CHECK_TURN);
   if (v) seat_checks(v, -1);
+}
+/* One that is `checked` stops, or its task is over; `s` is NULL if it goes on without the others of its thread. It comes back, so that no caller has to keep it. */
+static AWAY sched *checked_off(sched *s, fiber *me) {
+  if (me->checked & CHECKED) fiber_uncheck(s, me);
+#ifdef HELD
+  if (me->checked & (TIMED | LASTED)) turn_judged(me);
+#endif
+  return s;
 }
 /* Of the tasks that lie here, the next one: 1, it can go on; 0, there is none for this thread. One that has hardly anything else to
  * do, as where `io.all` waits for its tasks, leaves the next ones to whoever comes for them. With more to do than that it takes

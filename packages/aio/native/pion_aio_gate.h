@@ -76,8 +76,9 @@ static int all_halt(void) { return 0; }
 #endif
 #endif
 
-/* What a call that begins with `CALL` may do. BINDS: its task may have to stay at its thread from then on. */
-enum { NO_WAIT, WAITS, BINDS };
+/* What a call that begins with `CALL` may do. BINDS: its task may have to stay at its thread from then on. TRIES: it may wait as well, but asks the
+ * system first and mostly has not to. So one that is bound comes in with the others, and gives them away right before it waits (`waits_among`). */
+enum { NO_WAIT, BINDS, WAITS, TRIES };
 #ifdef HELD
 /* What a thread has of its own for that, whether it has tasks or not. */
 typedef struct helm {
@@ -333,8 +334,9 @@ int32_t pion_aio_test_gate_words(void) {
 #endif
 /* Each call of a program that has to do with the thread's tasks begins with `CALL`, and whatever way it ends, the thread is outside
  * again. What `t_sched` says is so from there on: NULL, and all goes as on a thread that never had any. So whatever may wait for
- * long is WAITS, and the task whose others are at another thread goes there first (`held_back`). */
-static AWAY int stays_late(void), comes_late(int how), or_gives(void), helm_give(void);
+ * long is WAITS or TRIES, and the task whose others are at another thread goes there first (`held_back`). */
+static AWAY int stays_late(void), comes_late(int how), or_gives(void), helm_give(void), gives_to_wait(void);
+static AWAY void fiber_turn_tries(void);
 static inline __attribute__((always_inline)) int is_bound(const sched *s);
 /* 1: the gate is shut. */
 static inline __attribute__((always_inline)) int is_late(void) {
@@ -345,7 +347,10 @@ static inline __attribute__((always_inline)) int is_late(void) {
 static AWAY void comes_in(int how) {
   if (is_late()) {
     if (HAS_TASKS()) comes_late(how); /* else it is a thread like any other, and stays one */
-  } else if (how == WAITS && !HOOKED() && is_bound(t_sched)) or_gives();
+  } else if (how >= WAITS && !HOOKED() && is_bound(t_sched)) {
+    if (how == WAITS) or_gives();
+    else fiber_turn_tries(); /* it may call again and again and never wait */
+  }
 }
 static AWAY void goes_out_away(void) { if (!HOOKED()) gate_leaves(); }
 static inline __attribute__((always_inline)) void goes_out_of(const char *away) {
@@ -418,6 +423,20 @@ static inline __attribute__((always_inline)) sched *sure_of(sched *s) {
   return s;
 }
 #define MINE(tasks) ((tasks) == 0 ? NULL : (tasks) > 0 ? sure_of(t_sched) : t_sched)
+/* Whether a call goes the way of a task. One that is bound and still has the others of its thread (TRIES) goes that of a thread until it waits. */
+#ifdef HELD
+#define AMONG() (t_sched && (HOOKED() || !is_bound(t_sched)))
+#else
+#define AMONG() (t_sched != NULL)
+#endif
+/* The running task is about to wait. 1: among the others of its thread. 0: as a thread does, since it is one, or since it is bound and has just given
+ * them away. So nobody asks this with a lock of the library. */
+static AWAY int waits_among(void) {
+#ifdef HELD
+  if (t_sched ? !AMONG() : t_helm.held != NULL) return gives_to_wait();
+#endif
+  return t_sched != NULL;
+}
 #else /* there only threads wait, and they stay what they are */
 #define AWAY __attribute__((noinline))
 #define INSIDE(n) ((void)0)

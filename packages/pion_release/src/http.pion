@@ -6,6 +6,8 @@ import "updater"
 
 let MANIFEST_LIMIT : Int64 = 1048576L
 let ARCHIVE_CACHE : String = "public, max-age=31536000, immutable"
+let USER_AGENT : String = "pion-release/0.1"
+let DEFAULT_RETRY_DELAYS_MS : Array[Int] = [500, 1000, 2000, 4000, 8000]
 
 struct Bucket {
   config : seep_s3::S3Config
@@ -43,6 +45,24 @@ fn send(
 
 fn status_error(action : String, status : Int) -> String {
   action + " returned HTTP " + status.to_string()
+}
+
+fn is_retryable_status(status : Int, retry_404 : Bool) -> Bool {
+  (retry_404 && status == 404) || status == 408 || status == 429 || (status >= 500 && status <= 599)
+}
+
+fn bytes_equal(a : Bytes, b : Bytes) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  let mut i = 0
+  while i < a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + 1
+  }
+  true
 }
 
 fn object_request(
@@ -89,7 +109,48 @@ fn signed_object_request(
 }
 
 fn public_get(w : World, feed : Feed, name : String, limit : Int64) -> Result[fetch::Response, String] {
-  send(w, "GET", feed.public_base + "/" + name, [("cache-control", "no-cache")], Bytes::new(0), limit, feed.allow_http, true)
+  send(
+    w, "GET", feed.public_base + "/" + name,
+    [("cache-control", "no-cache"), ("user-agent", USER_AGENT)],
+    Bytes::new(0), limit, feed.allow_http, true,
+  )
+}
+
+fn public_get_retry_with(
+  fetch_fn : () -> Result[fetch::Response, String],
+  sleep_fn : (Int) -> Unit,
+  delays_ms : Array[Int],
+  retry_404 : Bool,
+) -> Result[fetch::Response, String] {
+  let mut attempt = 0
+  while true {
+    match fetch_fn() {
+      Ok(response) => {
+        if !is_retryable_status(response.status, retry_404) || attempt >= delays_ms.length() {
+          return Ok(response)
+        }
+      }
+      Err(error) => {
+        if attempt >= delays_ms.length() {
+          return Err(error)
+        }
+      }
+    }
+    sleep_fn(delays_ms[attempt])
+    attempt = attempt + 1
+  }
+  Err("public GET retry loop terminated unexpectedly")
+}
+
+fn public_get_retry(
+  w : World, feed : Feed, name : String, limit : Int64, retry_404 : Bool,
+) -> Result[fetch::Response, String] {
+  public_get_retry_with(
+    fn() { public_get(w, feed, name, limit) },
+    fn(ms) { sleep_ms(w, ms) },
+    DEFAULT_RETRY_DELAYS_MS,
+    retry_404,
+  )
 }
 
 fn archive_put(w : World, bucket : Bucket, release : Release, archive : Bytes) -> Result[Unit, String] {

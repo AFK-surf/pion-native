@@ -9,6 +9,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
+import time
 from urllib.parse import parse_qs, unquote, urlsplit
 
 
@@ -42,6 +43,11 @@ class Storage(BaseHTTPRequestHandler):
         namespace, name = self.path.lstrip("/").split("/", 1)
         public = namespace == "public"
         state["events"].append((self.command, namespace, name))
+        if public:
+            assert self.headers.get("User-Agent") == "pion-release/0.1", self.headers.get("User-Agent")
+        if public and state["public_script"]:
+            status, body = state["public_script"].pop(0)
+            return self.reply(status, body)
         if public and state["bad_public"]:
             return self.reply(200, state["bad_public"])
         stored = state["objects"].get(name)
@@ -125,7 +131,11 @@ def check_s3(binary, directory, server):
     }, payload()
     previous = objects[LATEST][0]
     check_summary(previous)
-    assert run(1, error="greater than live build") == [("GET", "example", LATEST)]
+    assert run(1) == [("GET", "example", LATEST), ("GET", "public", LATEST)]
+    archive.write_bytes(b"changed archive same build")
+    assert run(1, error="already live with a different manifest") == [("GET", "example", LATEST)]
+    archive.write_bytes(b"example archive")
+    assert run(1, "--initial") == [("GET", "example", LATEST), ("GET", "public", LATEST)]
     assert run(2, "--initial", error="requires a missing live manifest") == [("GET", "example", LATEST)]
 
     state["conflict"] = True
@@ -142,13 +152,24 @@ def check_s3(binary, directory, server):
     assert payload()["build"] == 2
     assert run(1, error="greater than live build") == [("GET", "example", LATEST)]
 
-    state["bad_public"] = previous
-    run(3, error="differs from the just-published manifest")
+    state["public_script"] = [(404, b""), (200, previous)]
+    run(3)
+    assert state["public_script"] == []
     assert payload()["build"] == 3
-    state["bad_public"] = b'{"signed":{}}'
-    run(4, error="signed envelope missing key")
+    state["bad_public"] = False
+    state["public_script"] = [(403, b"")]
+    t0 = time.monotonic()
+    run(4, error="public manifest verification returned HTTP 403")
+    assert time.monotonic() - t0 < 5.0, "permanent 403 should fail without retrying"
+    assert state["public_script"] == []
     assert payload()["build"] == 4
-    print("PASS S3: first publish, key/build checks, immutable collision, ETag conflict, retry, public verification failure")
+    state["bad_public"] = previous
+    run(5, error="differs from the just-published manifest")
+    assert payload()["build"] == 5
+    state["bad_public"] = b'{"signed":{}}'
+    run(6, error="signed envelope missing key")
+    assert payload()["build"] == 6
+    print("PASS S3: first publish, key/build checks, immutable collision, ETag conflict, retry, idempotent rerun, public verification")
 
     state["bad_public"] = False
     run(42)
@@ -175,10 +196,10 @@ def check_s3(binary, directory, server):
     objects[LATEST] = old
     run(43, *PREV, key=NEW_KEY, seed=NEW_SEED)
     assert payload()["build"] == 43
-    assert run(43, key=NEW_KEY, seed=NEW_SEED, error="greater than live build 43") == read_live
+    assert run(43, key=NEW_KEY, seed=NEW_SEED) == [("GET", "example", LATEST), ("GET", "public", LATEST)]
     state["bad_public"] = old[0]
     run(44, *PREV, key=NEW_KEY, seed=NEW_SEED, error=UNTRUSTED)
-    print("PASS S3 rotation: 42 → 43, invalid flags and keys rejected, old-key readback rejected")
+    print("PASS S3 rotation: 42 → 43, idempotent rerun, invalid flags and keys rejected, old-key readback rejected")
 
 
 def publish(binary, config, metadata, archive, environment, build, flags, *, os_name="linux", arch="x64", key=PUBLIC_KEY, seed=SEED):
@@ -190,7 +211,7 @@ def publish(binary, config, metadata, archive, environment, build, flags, *, os_
             "--expected-pubkey", base64.b64encode(key).decode(),
             "--archive", str(archive), *flags]
     return subprocess.run(args, env=dict(environment, PION_RELEASE_ED25519_SEED=base64.b64encode(seed).decode()),
-                          capture_output=True, text=True, timeout=15)
+                          capture_output=True, text=True, timeout=45)
 
 
 def signed_payload(data):
@@ -218,12 +239,22 @@ class GitHub(Storage):
         url = urlsplit(self.path)
         if url.path.startswith(self.DOWNLOAD + "/"):
             assert self.headers.get("Authorization") is None
+            assert self.headers.get("User-Agent") == "pion-release/0.1", self.headers.get("User-Agent")
             tag, name = unquote(url.path[len(self.DOWNLOAD) + 1:]).split("/")
             state["events"].append(("download", tag, name))
+            if name == LATEST and state["initial_verify_fails"] > 0 and len(state["events"]) > 1 and state["events"][-2][0] == "upload" and state["events"][-2][2] == LATEST:
+                state["initial_verify_fails"] -= 1
+                return self.reply(404)
+            if name == LATEST and state["reread_fails"] > 0 and len(state["events"]) > 1 and state["events"][-2][0] in ("upload", "download") and state["events"][-2][2].endswith(".build-2"):
+                state["reread_fails"] -= 1
+                return self.reply(404)
+            if name == LATEST and state["public_script"]:
+                status, body = state["public_script"].pop(0)
+                return self.reply(status, body)
             asset = state["assets"][state["tags"][tag]].get(name)
             if asset is None:
                 return self.reply(404)
-            if state["bad_public"] and name == LATEST and len(state["events"]) > 1 and state["events"][-2][0] == "rename":
+            if state["bad_public"] and name == LATEST and any(e[0] == "rename" for e in state["events"]):
                 return self.reply(200, state["bad_public"])
             return self.reply(200, asset[1])
         assert self.headers.get("Authorization") == "Bearer example-github-token"
@@ -300,14 +331,21 @@ def check_github(binary, directory, server):
             assert result.returncode != 0 and error in output, (result.returncode, output)
         return list(state["events"])
 
+    state["initial_verify_fails"] = 1
     assert run(1, "--initial") == [
         ("download", "latest-stable", LATEST),
         ("upload", 10, "linux-x64-1-example.zip"),
         ("upload", 10, LATEST),
         ("download", "latest-stable", LATEST),
+        ("download", "latest-stable", LATEST),
     ]
+    assert state["initial_verify_fails"] == 0
     check_summary(stable[LATEST][1])
     original = stable[LATEST]
+    assert run(1, "--initial") == [
+        ("download", "latest-stable", LATEST),
+        ("download", "latest-stable", LATEST),
+    ]
     options["kind"] = "example-macos-arm64"
     run(1, "--initial", os_name="macos", arch="arm64")
     macos = stable["latest-macos-arm64.json"]
@@ -324,12 +362,17 @@ def check_github(binary, directory, server):
     run(2, error="GitHub asset name is occupied")
     assert stable[LATEST] == original
     archive.write_bytes(b"example archive")
+    state["public_script"] = [(404, b"")]
+    state["reread_fails"] = 1
     events = run(2)
+    assert state["public_script"] == []
+    assert state["reread_fails"] == 0
     assert ("rename", 10, LATEST, LATEST + ".previous-1") in events
     assert events[-2:] == [
         ("rename", 10, LATEST + ".build-2", LATEST),
         ("download", "latest-stable", LATEST),
     ]
+    assert events[0:2] == [("download", "latest-stable", LATEST), ("download", "latest-stable", LATEST)]
     assert signed_payload(stable[LATEST][1])["build"] == 2
     assert stable["latest-macos-arm64.json"] == macos
     assert signed_payload(beta[LATEST][1])["build"] == 1
@@ -338,7 +381,7 @@ def check_github(binary, directory, server):
     assert signed_payload(stable[LATEST][1])["build"] == 3
     options["allow_http"] = False
     assert run(4, error="overrides require allow_http") == []
-    print("PASS GitHub: shared platform tag, alternate channel tag, asset ordering, rename recovery, immutable collision, public verification failure")
+    print("PASS GitHub: shared platform tag, alternate channel tag, asset ordering, rename recovery, immutable collision, retry, idempotent rerun, public verification")
 
     options["allow_http"] = True
     state["bad_public"] = False
@@ -351,10 +394,13 @@ def check_github(binary, directory, server):
     assert events[-2:] == [("rename", 10, LATEST + ".build-43", LATEST), *read_live]
     assert stable[LATEST + ".previous-42"] == old
     assert signed_payload(stable[LATEST][1])["build"] == 43
-    assert run(43, key=NEW_KEY, seed=NEW_SEED, error="greater than live build 43") == read_live
+    assert run(43, key=NEW_KEY, seed=NEW_SEED) == read_live + read_live
+    archive.write_bytes(b"different archive")
+    assert run(43, key=NEW_KEY, seed=NEW_SEED, error="already live with a different manifest") == read_live
+    archive.write_bytes(b"example archive")
     state["bad_public"] = old[1]
     run(44, *PREV, key=NEW_KEY, seed=NEW_SEED, error=UNTRUSTED)
-    print("PASS GitHub rotation: 42 → 43, old-key readback rejected")
+    print("PASS GitHub rotation: 42 → 43, idempotent rerun, old-key readback rejected")
 
 
 def run_server(handler, state, check, binary, directory):
@@ -372,8 +418,9 @@ def run_server(handler, state, check, binary, directory):
 if __name__ == "__main__":
     binary = str(Path(sys.argv[1]).resolve())
     with TemporaryDirectory() as directory:
-        run_server(Storage, {"objects": {}, "events": [], "conflict": False, "bad_public": False},
+        run_server(Storage, {"objects": {}, "events": [], "conflict": False, "bad_public": False, "public_script": []},
                    check_s3, binary, Path(directory))
         run_server(GitHub, {"assets": {10: {}, 20: {}}, "tags": {"latest-stable": 10, "preview": 20},
-                            "next_id": 100, "events": [], "fail_switch": False, "bad_public": False},
+                            "next_id": 100, "events": [], "fail_switch": False, "bad_public": False,
+                            "public_script": [], "initial_verify_fails": 0, "reread_fails": 0},
                    check_github, binary, Path(directory))

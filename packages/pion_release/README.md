@@ -111,6 +111,7 @@ python3 -B packages/pion_release/e2e/publish.py /path/to/pion-release
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.1.3 | Public readback failed on a single transient 404, 5xx, transport error or stale CDN response, and rerunning the same build after upload failed. | Public GETs retry transient 404 (except `--initial` live lookup), 408, 429, 5xx and transport errors with bounded exponential backoff and send `User-Agent: pion-release/0.1`; `verify_public` also retries stale valid manifests while failing immediately on permanent 4xx or invalid signatures; rerunning a build whose live manifest is byte-for-byte identical (including `--initial`) skips uploads and re-verifies publicly. | No action needed; keep `--initial` for first publishes and serialize publishes per release tag. |
 | 0.1.2 | It did not compile with Pion 0.3.0: what it takes from `pion-packages` still said `#verify`. | It takes a commit of `pion-packages` that does not. | No action needed. |
 | 0.1.1 | A signing-key change blocked publishing over an existing feed. | S3, R2 and GitHub Releases can publish with a new signing key over an authenticated previous manifest. | Pass the old public key as `--prev-pubkey` on the first publish with the new key. |
 | 0.1.0 | Integrators maintained their own static release scripts. | `pion_release` publishes signed desktop feeds and versioned archives. | Build the CLI and configure a storage backend, platform and signing key. |

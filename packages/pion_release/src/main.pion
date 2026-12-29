@@ -5,6 +5,11 @@ import "json"
 import "seep_s3"
 import "updater"
 
+enum PublishPlan {
+  AlreadyLive(Bytes)
+  Upload(Int64, Release, Bytes, Bytes)
+}
+
 fn map_error[T, E](result : Result[T, E], message : (E) -> String) -> Result[T, String] {
   match result {
     Ok(value) => Ok(value)
@@ -81,25 +86,140 @@ fn live_build(feed : Feed, response : fetch::Response, ring : updater::KeyRing, 
   Ok(manifest.build)
 }
 
-fn prepare(
-  w : World, feed : Feed, input : String, archive_path : String, live : Int64,
-) -> Result[(Release, Bytes), String] {
-  let archive = read(w, archive_path)?
-  let release = new_release(feed, read_json(w, input)?, archive)?
+fn plan_manifest(
+  feed : Feed,
+  current : fetch::Response,
+  release : Release,
+  seed : Bytes,
+  ring : updater::KeyRing,
+  live_keys : updater::KeyRing,
+  initial : Bool,
+) -> Result[PublishPlan, String] {
+  if initial && current.status == 200 {
+    match verify_manifest(feed, current.body, live_keys) {
+      Ok(existing) => {
+        if existing.build > 0L && release.build == existing.build {
+          let body = manifest_bytes(feed, release, seed)?
+          let _ = verify_manifest(feed, body, ring)?
+          if bytes_equal(current.body, body) {
+            return Ok(PublishPlan::AlreadyLive(body))
+          }
+        }
+      }
+      Err(_) => ()
+    }
+    return Err("--initial requires a missing live manifest")
+  }
+  let live = live_build(feed, current, live_keys, initial)?
+  if !initial && release.build == live {
+    let body = manifest_bytes(feed, release, seed)?
+    let _ = verify_manifest(feed, body, ring)?
+    if bytes_equal(current.body, body) {
+      return Ok(PublishPlan::AlreadyLive(body))
+    }
+    return Err("build " + live.to_string() + " is already live with a different manifest")
+  }
   let _ = release_build(release.build, live)?
-  Ok((release, archive))
+  let body = manifest_bytes(feed, release, seed)?
+  let _ = verify_manifest(feed, body, ring)?
+  Ok(PublishPlan::Upload(live, release, Bytes::new(0), body))
 }
 
-fn verify_public(w : World, feed : Feed, body : Bytes, ring : updater::KeyRing) -> Result[Unit, String] {
-  let response = public_get(w, feed, feed.name, MANIFEST_LIMIT)?
-  if response.status != 200 {
-    return Err(status_error("public manifest verification", response.status))
+fn prepare_publish(
+  w : World,
+  feed : Feed,
+  current : fetch::Response,
+  input : String,
+  archive_path : String,
+  seed : Bytes,
+  ring : updater::KeyRing,
+  live_keys : updater::KeyRing,
+  initial : Bool,
+) -> Result[PublishPlan, String] {
+  if initial && current.status == 200 {
+    // Reject invalid/foreign existing manifests without reading the candidate archive.
+    match verify_manifest(feed, current.body, live_keys) {
+      Ok(existing) => {
+        if existing.build <= 0L {
+          return Err("--initial requires a missing live manifest")
+        }
+      }
+      Err(_) => return Err("--initial requires a missing live manifest")
+    }
+  } else {
+    let _ = live_build(feed, current, live_keys, initial)?
   }
-  let _ = verify_manifest(feed, response.body, ring)?
-  if response.body.to_string() != body.to_string() {
-    return Err("public manifest differs from the just-published manifest")
+  let archive = read(w, archive_path)?
+  let release = new_release(feed, read_json(w, input)?, archive)?
+  match plan_manifest(feed, current, release, seed, ring, live_keys, initial)? {
+    PublishPlan::AlreadyLive(body) => Ok(PublishPlan::AlreadyLive(body))
+    PublishPlan::Upload(live, rel, _, body) => Ok(PublishPlan::Upload(live, rel, archive, body))
   }
-  Ok(())
+}
+
+fn verify_public_with(
+  feed : Feed,
+  body : Bytes,
+  ring : updater::KeyRing,
+  previous_body : Option[Bytes],
+  fetch_fn : () -> Result[fetch::Response, String],
+  sleep_fn : (Int) -> Unit,
+  delays_ms : Array[Int],
+) -> Result[Unit, String] {
+  let mut attempt = 0
+  while true {
+    let mut retryable = false
+    let mut last_error = ""
+    match fetch_fn() {
+      Err(error) => {
+        retryable = true
+        last_error = error
+      }
+      Ok(response) => {
+        if response.status != 200 {
+          last_error = status_error("public manifest verification", response.status)
+          retryable = is_retryable_status(response.status, true)
+        } else {
+          let is_prev = match previous_body {
+            Some(prev) => bytes_equal(response.body, prev)
+            None => false
+          }
+          match verify_manifest(feed, response.body, ring) {
+            Err(error) => {
+              // Only retry an invalid-under-new-key body if it matches the exact
+              // authenticated pre-publish manifest during a signing key rotation.
+              last_error = error
+              retryable = is_prev
+            }
+            Ok(_) => {
+              if bytes_equal(response.body, body) {
+                return Ok(())
+              }
+              last_error = "public manifest differs from the just-published manifest"
+              retryable = true
+            }
+          }
+        }
+      }
+    }
+    if !retryable || attempt >= delays_ms.length() {
+      return Err(last_error)
+    }
+    sleep_fn(delays_ms[attempt])
+    attempt = attempt + 1
+  }
+  Err("public manifest verification retry loop terminated unexpectedly")
+}
+
+fn verify_public(
+  w : World, feed : Feed, body : Bytes, ring : updater::KeyRing, previous_body : Option[Bytes],
+) -> Result[Unit, String] {
+  verify_public_with(
+    feed, body, ring, previous_body,
+    fn() { public_get(w, feed, feed.name, MANIFEST_LIMIT) },
+    fn(ms) { sleep_ms(w, ms) },
+    DEFAULT_RETRY_DELAYS_MS,
+  )
 }
 
 fn publish_bucket(
@@ -107,23 +227,25 @@ fn publish_bucket(
   seed : Bytes, ring : updater::KeyRing, live_keys : updater::KeyRing, initial : Bool,
 ) -> Result[Unit, String] {
   let current = object_request(w, bucket, "GET", feed.name, Bytes::new(0), [], MANIFEST_LIMIT)?
-  let live = live_build(feed, current, live_keys, initial)?
-  let condition = if initial {
-    ("if-none-match", "*")
-  } else {
-    let etag = fetch::header(current, "etag").unwrap_or("")
-    if etag.length() < 3 || !etag.starts_with("\"") || !etag.ends_with("\"") ||
-    etag.slice(1, etag.length() - 1).index_of("\"") >= 0 {
-      return Err("live manifest requires a strong ETag")
+  match prepare_publish(w, feed, current, input, archive_path, seed, ring, live_keys, initial)? {
+    PublishPlan::AlreadyLive(body) => verify_public(w, feed, body, ring, None)
+    PublishPlan::Upload(_, release, archive, body) => {
+      let condition = if initial {
+        ("if-none-match", "*")
+      } else {
+        let etag = fetch::header(current, "etag").unwrap_or("")
+        if etag.length() < 3 || !etag.starts_with("\"") || !etag.ends_with("\"") ||
+        etag.slice(1, etag.length() - 1).index_of("\"") >= 0 {
+          return Err("live manifest requires a strong ETag")
+        }
+        ("if-match", etag)
+      }
+      archive_put(w, bucket, release, archive)?
+      feed_put(w, bucket, feed.name, body, condition)?
+      let previous_body = if current.status == 200 { Some(current.body) } else { None }
+      verify_public(w, feed, body, ring, previous_body)
     }
-    ("if-match", etag)
   }
-  let (release, archive) = prepare(w, feed, input, archive_path, live)?
-  let body = manifest_bytes(feed, release, seed)?
-  let _ = verify_manifest(feed, body, ring)?
-  archive_put(w, bucket, release, archive)?
-  feed_put(w, bucket, feed.name, body, condition)?
-  verify_public(w, feed, body, ring)
 }
 
 let USAGE : String = "pion-release publish <config.json> <os> <arch> <build.json> --expected-pubkey <base64> --archive <path> [--prev-pubkey <base64>] [--initial]"

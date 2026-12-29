@@ -88,6 +88,7 @@ change at any time, and a connection that moves to another path goes by the limi
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.1.15 | Pinned `seep` 0.6.2, `quic` 0.3.37, `seep_p2p` 0.2.12, `seep_runtime` 0.4.13, and `pion-packages` at `27f21134` | Requires `seep` >= 0.6.3, `quic` >= 0.3.38, `seep_p2p` >= 0.2.13, `seep_runtime` >= 0.4.15, and aligns `pion-packages` pins to `ef3dbee3` (including `crypto` 0.8.13) | Update dependencies together. |
 | 0.1.14 | Pinned `seep` 0.5.8 and `seep_p2p` 0.2.11 | Requires `seep` >= 0.6.0 and `seep_p2p` >= 0.2.12 and aligns `pion-packages` pins to `88a03c4f` | Update dependencies together. |
 | 0.1.14 | The node wrote duplicate manifest pages to SQLite. | The node writes the manifest only to the blob row. | New databases use schema version 2 and require a version 2 reader. Version 1 databases open without migration. |
 | 0.1.13 | Where both sides had opened a stream for the same group, as after a peer had come back, `next_timeout_us` went on naming a time that had passed for as long as the connection lasted. A loop that waits until that time never slept and kept one core busy. | It names the time of the next thing that is due. | Nothing. |

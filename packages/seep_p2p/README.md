@@ -25,6 +25,7 @@ Drive the network layer via `poll(w, now_us) -> Array[NetEvent]` and
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.2.13 | Pinned `quic` 0.3.37 and `pion-packages` at `27f21134` | Requires `quic` >= 0.3.38 and aligns `pion-packages` pins to `ef3dbee3` (including `crypto` 0.8.13) | Update dependencies together. |
 | 0.2.12 | Pinned `quic` 0.3.35 and `seep_quic` 0.1.7 | Requires `quic` >= 0.3.37 and `seep_quic` >= 0.1.9 and aligns `pion-packages` pins to `88a03c4f` | Update dependencies together. |
 | 0.2.12 | The packet relay client accepted a 101 status without checking the WebSocket response headers. | The client verifies the upgrade headers and the response to its WebSocket key. | Use a relay that returns a valid WebSocket handshake. |
 | 0.2.11 | Each stream fragment produced a separate receive event. | Adjacent data on one stream can arrive in a single event of up to 256 KiB, with byte order and stream closure preserved. | Nothing. |

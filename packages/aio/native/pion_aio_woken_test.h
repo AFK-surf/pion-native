@@ -1107,6 +1107,38 @@ static void test_woken_first_time(int64_t io) {
     IS(g_rows.rows[i], 1); /* and in the next one the other one had its place in line */
   }
 }
+/* A hundred tasks go on one after the other, and each is over before its turn is measured (`turn_remains`): it calls the next one and computes for long, or does so with the lock that all of them want. That counts as with one that
+ * stays: the line has as much time before the next one goes in front. So nobody there waits for more than a few of them, nor until all are through. */
+enum { IN_A_CHAIN = 100 };
+static void goes_and_ends(fjob *j) {
+  if (j->m) __wrap_pion_mutex_lock(j->m);
+  else if (j->nth) one_token(j->in, 0);
+  for (int i = 0; !j->nth && i < 50; i++) IS(pion_aio_check(j->io), 0); /* by then all others wait, and their thread knows that turns take long */
+  if (j->out) one_token(j->out, 1);
+  has_it_for((int)j->a);
+  g_lates.over = ++g_lates.n == IN_A_CHAIN;
+  if (j->m) __wrap_pion_mutex_unlock(j->m);
+}
+void pion_aio_test_fair(int64_t each, int32_t looks); /* `pion_aio_lock_test.h` */
+static void test_woken_ends(int64_t io) {
+  static fjob j[IN_A_CHAIN + 3];
+  static lock m;
+  pion_aio_test_fair(500000, 0); /* `stall_watch` goes by the system's clock: it would call one after the other for the lock as soon as this thread is held up */
+  for (int us = 1000; us <= 10000; us *= 10)
+    for (int has = 0; has < 2; has++) {
+      chan *c[IN_A_CHAIN];
+      m = (lock){.mu = PTHREAD_MUTEX_INITIALIZER};
+      memset(&g_lates, 0, sizeof g_lates);
+      for (int i = 0; i < IN_A_CHAIN; i++) c[i] = CHAN(1);
+      for (int i = 0; i < IN_A_CHAIN; i++) j[i] = (fjob){.f = goes_and_ends, .io = io, .in = c[i], .out = has || i == IN_A_CHAIN - 1 ? NULL : c[i + 1], .m = has ? &m : NULL, .a = us, .nth = i};
+      for (int i = 0; i < 3; i++) j[IN_A_CHAIN + i] = (fjob){.f = late_in_line, .io = io, .a = 1000};
+      by_that_clock(io, j, IN_A_CHAIN + 3);
+      if (getenv("SHOW")) fprintf(stderr, "%d that go on one after the other%s and are over, %d us each: three in line wait for up to %d us\n", IN_A_CHAIN, has ? " with a lock" : "", us, (int)(g_lates.in_line / 1000));
+      CHECK(g_lates.in_line <= 4000 * (int64_t)(us + 1000));
+      for (int i = 0; i < IN_A_CHAIN; i++) pion_rc_dec(c[i]);
+    }
+  pion_aio_test_fair(500000, 1);
+}
 /* A task finds nothing in a channel, and one of the same thread is on its way that may send something soon. While turns are short it waits for that one. But that one stands in line, and once
  * turns take long all in there go on before it: so then the task takes what the next one waits to send, and goes on at once. */
 static void sends_number(fjob *j) { IS(__wrap_pion_chan_send(j->out, j->nth), 1); }
@@ -1893,6 +1925,7 @@ static void test_woken_order(int64_t own) {
   RUN(test_woken_between(own, 4, 1));
   test_locks_in_line(own);
   RUN(test_woken_first_time(own));
+  RUN(test_woken_ends(own));
   RUN(test_woken_nothing_there(own));
   for (int sends = 0; sends < 2; sends++) RUN(test_woken_tokens(own, sends, 0));
   test_soft_turns(own);

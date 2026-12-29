@@ -4522,6 +4522,7 @@ static void test_fibers_alone(int64_t io) {
   RUN(test_fiber_crowd(io));
 }
 /* One thread does all of these too, and they are about its tasks alone. */
+static void test_woken_ends(int64_t io); /* `pion_aio_woken_test.h` */
 static void test_fibers_by_turns(int64_t io) {
   RUN(test_fiber_stacks(io));
   RUN(test_own_ends());
@@ -4544,6 +4545,7 @@ static void test_fibers_by_turns(int64_t io) {
   RUN(test_fiber_order());
   RUN(test_fiber_long(io));
   RUN(test_fiber_late(io));
+  RUN(test_woken_ends(io));
   RUN(test_fiber_begins(io, 300, 2000));
   RUN(test_fiber_begins(io, 300, 22000));
   RUN(test_fiber_begins(io, 64, 2000));

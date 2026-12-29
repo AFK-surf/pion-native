@@ -56,6 +56,27 @@ class Storage(BaseHTTPRequestHandler):
             assert self.headers.get("User-Agent") == "pion-release/0.1", self.headers.get("User-Agent")
         if public and name.endswith(".delta") and state.get("missing_delta"):
             return self.reply(404)
+        if not public and name.startswith("history-") and name.endswith(".json"):
+            if state.get("slow_history"):
+                time.sleep(1.5)
+                try:
+                    stored = state["objects"].get(name)
+                    if stored is None:
+                        self.reply(404)
+                    else:
+                        self.reply(200, stored[0], [("etag", stored[1])])
+                except ConnectionError:
+                    pass
+                return
+            if state.get("history_get_status"):
+                return self.reply(state["history_get_status"])
+            if "history_etag_override" in state:
+                stored = state["objects"].get(name)
+                if stored is None:
+                    return self.reply(404)
+                override = state["history_etag_override"]
+                headers = [] if override is None else [("etag", override)]
+                return self.reply(200, stored[0], headers)
         if public and state["public_script"]:
             status, body = state["public_script"].pop(0)
             return self.reply(status, body)
@@ -93,6 +114,29 @@ class Storage(BaseHTTPRequestHandler):
                 return self.reply(412)
             if state["conflict"]:
                 return self.reply(412)
+        elif name.startswith("history-") and name.endswith(".json"):
+            if self.headers.get("Cache-Control") != "no-cache, max-age=0":
+                return self.reply(400)
+            inm = self.headers.get("If-None-Match")
+            im = self.headers.get("If-Match")
+            has_inm = inm == "*" and "if-none-match" in auth
+            has_im = bool(im) and "if-match" in auth
+            # History sidecar writes must NEVER be unconditional PUTs.
+            if not (has_inm or has_im):
+                return self.reply(428)
+            if state.get("history_put_status"):
+                # Verify conditional precondition header was sent before simulating failure.
+                if current is not None and not has_im:
+                    return self.reply(428)
+                return self.reply(state["history_put_status"])
+            if current is None:
+                if not has_inm:
+                    return self.reply(428)
+            else:
+                if has_inm:
+                    return self.reply(412)
+                if not has_im or im != current[1]:
+                    return self.reply(412)
         else:
             if self.headers.get("Cache-Control") != "public, max-age=31536000, immutable":
                 return self.reply(400)
@@ -624,7 +668,12 @@ def check_deltas(binary, directory, server, replay):
     assert "raw" not in json.loads(fourth) and "deltas" not in signed_payload(fourth)
     corrupt(signed_payload(fourth)["file"])
     fifth = run(5, old, warning="baseline archive does not match its signed size and SHA-256")
-    assert "raw" not in json.loads(fifth) and "deltas" not in signed_payload(fifth)
+    if github:
+        assert "raw" not in json.loads(fifth) and "deltas" not in signed_payload(fifth)
+    else:
+        # Multi-base S3 skips the corrupted build-4 baseline and still emits deltas from builds 3, 2, 1.
+        fifth_froms = [d["from"] for d in signed_payload(fifth)["deltas"]]
+        assert fifth_froms == [3, 2, 1], fifth_froms
     if not github:
         state["slow_baseline"] = signed_payload(fifth)["file"]
         sixth = run(6, new, [*flags, "--delta-deadline-sec", "1"], warning="skipping delta: timeout during GET")
@@ -632,6 +681,248 @@ def check_deltas(binary, directory, server, replay):
         assert signed_payload(sixth)["build"] == 6 and state["events"][-1] == ("GET", "public", latest)
         print("PASS S3: delta deadline expires and the full manifest still publishes and verifies")
     print(f"PASS {mode}: published replay matches all {len(made)} raw bytes and SHA-256; same-build rerun, 404, ratio and corrupt baseline")
+
+
+def check_multi_base_deltas(binary, directory, server, replay):
+    state = server.state
+    origin = f"http://127.0.0.1:{server.server_port}"
+    config = directory / "multi-config.json"
+    config.write_text(json.dumps({
+        "backend": "s3", "public_base": origin + "/public", "endpoint": origin,
+        "kind": "example-desktop", "channel": "stable", "region": "us-east-1",
+        "bucket": "example", "allow_http": True,
+    }))
+    metadata = directory / "multi-metadata.json"
+    archive = directory / "multi-archive"
+    env = dict(os.environ, AWS_ACCESS_KEY_ID="test", AWS_SECRET_ACCESS_KEY="test",
+               AWS_SESSION_TOKEN="example-session-token")
+    objects = state["objects"]
+
+    # CLI --delta-window validation.
+    archive.write_bytes(b"cli-check")
+    for bad_flags, err in (
+        (["--delta-window", "4"], "require --delta-mode"),
+        (["--delta-mode", "binary", "--delta-window", "0"], "must be positive"),
+        (["--delta-mode", "binary", "--delta-window", "17"], "exceeds its maximum"),
+        (["--delta-mode", "binary", "--delta-window", "4", "--delta-window", "4"], "pion-release publish"),
+    ):
+        res = publish(binary, config, metadata, archive, env, 1, bad_flags, os_name="linux", arch="x64", filename="app.bin")
+        assert res.returncode != 0 and err in (res.stdout + res.stderr), (bad_flags, res.returncode, res.stdout, res.stderr)
+
+    # 1. mac-zip multi-base (S3): builds 1 -> 2 -> 3 -> 4, cross-3-version SFDELTA1 replay,
+    #    tampered history degradation, 404 older baseline skip, --delta-window 1, history PUT failure fail-open.
+    mac_latest = "latest-macos-x64.json"
+    mac_history = "history-macos-x64.json"
+    entry = "Example.app/Contents/MacOS/program"
+    relative = "Contents/MacOS/program"
+    base_data = random.Random(101).randbytes(64 * 1024)
+    v_data = [
+        base_data,
+        base_data[:8000] + b"BUILD-02" + base_data[8008:],
+        base_data[:8000] + b"BUILD-03" + base_data[8008:20000] + b"PATCH-03" + base_data[20008:],
+        base_data[:8000] + b"BUILD-04" + base_data[8008:20000] + b"PATCH-04" + base_data[20008:40000] + b"END-04" + base_data[40006:],
+        base_data[:8000] + b"BUILD-05" + base_data[8008:40000] + b"END-05" + base_data[40006:],
+        base_data[:8000] + b"BUILD-06" + base_data[8008:40000] + b"END-06" + base_data[40006:],
+        base_data[:8000] + b"BUILD-07" + base_data[8008:40000] + b"END-07" + base_data[40006:],
+        base_data[:8000] + b"BUILD-08" + base_data[8008:40000] + b"END-08" + base_data[40006:],
+        base_data[:8000] + b"BUILD-09" + base_data[8008:40000] + b"END-09" + base_data[40006:],
+    ]
+    zips = [delta_fixture("mac-zip", entry, d) for d in v_data]
+
+    def run_mac(build, data, extra_flags, warning=None):
+        state["events"].clear()
+        archive.write_bytes(data)
+        res = publish(binary, config, metadata, archive, env, build,
+                      ["--delta-mode", "mac-zip", *extra_flags],
+                      os_name="macos", arch="x64", filename="example.zip")
+        assert res.returncode == 0, res.stdout + res.stderr
+        if warning:
+            assert warning in res.stderr, res.stderr
+        else:
+            assert not res.stderr, res.stderr
+        return objects[mac_latest][0]
+
+    # Build 1 (--initial) creates signed history-macos-x64.json.
+    run_mac(1, zips[0], ["--initial"])
+    assert mac_history in objects
+    hist1 = signed_payload(objects[mac_history][0])
+    assert hist1["schema"] == "pion-release-history-v1"
+    assert [e["build"] for e in hist1["entries"]] == [1]
+
+    # Builds 2, 3, 4 accumulate multi-base deltas.
+    run_mac(2, zips[1], [])
+    run_mac(3, zips[2], [])
+    m4 = run_mac(4, zips[3], [])
+    p4 = signed_payload(m4)
+    assert [d["from"] for d in p4["deltas"]] == [3, 2, 1], p4["deltas"]
+
+    # Real SFDELTA1 replay from build 1 -> build 4 (across 3 versions)!
+    d1_to_4 = next(d for d in p4["deltas"] if d["from"] == 1)
+    patch_1_4 = objects[d1_to_4["file"]][0]
+    assert hashlib.sha256(patch_1_4).hexdigest() == d1_to_4["sha256"]
+    inst_dir = directory / "multi-mac-v1" / "installed"
+    (inst_dir / relative).parent.mkdir(parents=True)
+    (inst_dir / relative).write_bytes(v_data[0])
+    res_path = inst_dir / MAC_RESOURCE.removeprefix("Example.app/")
+    res_path.parent.mkdir(parents=True)
+    res_path.write_bytes(MAC_RESOURCE_DATA)
+    patch_path = inst_dir.parent / "v1-to-v4.delta"
+    made_path = inst_dir.parent / "v4.made"
+    patch_path.write_bytes(patch_1_4)
+    t0 = time.monotonic()
+    subprocess.run([str(replay), str(inst_dir), str(patch_path), str(made_path),
+                    str(p4["raw"]["size"])], check=True, timeout=15)
+    replay_ms = (time.monotonic() - t0) * 1000.0
+    made_v4 = made_path.read_bytes()
+    expected_v4 = delta_fixture("mac-zip", entry, v_data[3], zipfile.ZIP_STORED)
+    assert made_v4 == expected_v4
+    assert len(made_v4) == p4["raw"]["size"]
+    assert hashlib.sha256(made_v4).hexdigest() == p4["raw"]["sha256"]
+
+    # Tampered history signature -> warning logged, safely degrades to live (from: 4) only, and does NOT overwrite remote history.
+    good_hist_4 = objects[mac_history]
+    bad_hist = good_hist_4[0].replace(b'"signature":"', b'"signature":"AAAA')
+    objects[mac_history] = (bad_hist, '"tampered"')
+    m5 = run_mac(5, zips[4], [], warning=f"ignoring {mac_history}")
+    assert [d["from"] for d in signed_payload(m5)["deltas"]] == [4]
+    assert objects[mac_history] == (bad_hist, '"tampered"'), "failed history load must not overwrite remote history"
+    assert not any(e[0] == "PUT" and e[2] == mac_history for e in state["events"])
+
+    # Restore valid history from build 4, then verify history GET 500 degrades to live and does NOT overwrite good history.
+    objects[mac_history] = good_hist_4
+    state["history_get_status"] = 500
+    m6 = run_mac(6, zips[5], [], warning=f"ignoring {mac_history}: history read returned HTTP 500")
+    state["history_get_status"] = 0
+    assert [d["from"] for d in signed_payload(m6)["deltas"]] == [5]
+    assert objects[mac_history] == good_hist_4, "500 on history GET must not overwrite existing good history"
+    assert not any(e[0] == "PUT" and e[2] == mac_history for e in state["events"])
+
+    # Slow history GET exceeding --delta-deadline-sec: live (N-1) delta is still produced and published, history not overwritten.
+    state["slow_history"] = True
+    t0_slow = time.monotonic()
+    m7 = run_mac(7, zips[6], ["--delta-deadline-sec", "1"], warning=f"ignoring {mac_history}: timeout during GET")
+    elapsed_slow = time.monotonic() - t0_slow
+    state["slow_history"] = False
+    assert elapsed_slow < 5.0, f"slow history GET should respect delta deadline, took {elapsed_slow:.2f}s"
+    assert [d["from"] for d in signed_payload(m7)["deltas"]] == [6]
+    assert objects[mac_history] == good_hist_4, "timed-out history GET must not overwrite existing good history"
+
+    # Normal publish build 8 merges history [8, 7, 4, 3, 2, 1]; delete build 4 archive (404) -> build 9 skips 4 and keeps [8, 7, 3, 2, 1].
+    m8 = run_mac(8, zips[7], [])
+    assert [d["from"] for d in signed_payload(m8)["deltas"]] == [7, 4, 3, 2, 1]
+    del objects[signed_payload(m4)["file"]]
+    m9 = run_mac(9, zips[8], [], warning="skipping delta from build 4: baseline download returned HTTP 404")
+    assert [d["from"] for d in signed_payload(m9)["deltas"]] == [8, 7, 3, 2, 1]
+
+    # --delta-window 1 produces only 1 delta (from: 9) and neither reads nor writes history.
+    m10 = run_mac(10, zips[0], ["--delta-window", "1"])
+    assert [d["from"] for d in signed_payload(m10)["deltas"]] == [9]
+    assert not any(e[2] == mac_history for e in state["events"]), state["events"]
+
+    # History PUT CAS conflict (412) verifies If-Match was sent, logs warning with recovery hint, and does NOT fail.
+    state["history_put_status"] = 412
+    m11 = run_mac(11, zips[1], [], warning="--prev-pubkey")
+    state["history_put_status"] = 0
+    assert signed_payload(m11)["build"] == 11
+    assert [d["from"] for d in signed_payload(m11)["deltas"]] == [10, 9, 8, 7, 3, 2, 1]
+
+    # Missing ETag or weak ETag on history GET: multi-base deltas still publish, and NO unconditional PUT is sent.
+    hist_before_etag = objects[mac_history]
+    for override in (None, 'W/"weak-etag"'):
+        state["history_etag_override"] = override
+        b = 12 if override is None else 13
+        m_etag = run_mac(b, zips[b % len(zips)], [], warning="missing or weak ETag")
+        del state["history_etag_override"]
+        assert len(signed_payload(m_etag)["deltas"]) >= 2, signed_payload(m_etag)["deltas"]
+        assert not any(e[0] == "PUT" and e[2] == mac_history for e in state["events"]), state["events"]
+        assert objects[mac_history] == hist_before_etag
+
+    # Deadline reached on an older baseline preserves already-produced N-1 delta.
+    state["slow_baseline"] = signed_payload(m9)["file"]
+    m14 = run_mac(14, zips[2], ["--delta-deadline-sec", "1"], warning="stopping older baselines")
+    state["slow_baseline"] = None
+    assert signed_payload(m14)["build"] == 14
+    assert [d["from"] for d in signed_payload(m14)["deltas"]] == [13]
+
+    # 3. Key rotation recovery with sidecar PUT failure:
+    #    Key A publishes v1 & v2 -> rotate to Key B with --prev-pubkey A on v3 while history PUT returns 412 ->
+    #    keep --prev-pubkey A on v4 so history is re-signed by Key B -> drop --prev-pubkey on v5 with Key B alone.
+    rot_latest = "latest-macos-arm64.json"
+    rot_history = "history-macos-arm64.json"
+
+    def run_rot(build, data, extra_flags, *, key=PUBLIC_KEY, seed=SEED, warning=None):
+        state["events"].clear()
+        archive.write_bytes(data)
+        res = publish(binary, config, metadata, archive, env, build,
+                      ["--delta-mode", "mac-zip", *extra_flags],
+                      os_name="macos", arch="arm64", filename="example.zip", key=key, seed=seed)
+        assert res.returncode == 0, res.stdout + res.stderr
+        if warning:
+            assert warning in res.stderr, res.stderr
+        else:
+            assert not res.stderr, res.stderr
+        return objects[rot_latest][0]
+
+    run_rot(1, zips[0], ["--initial"])
+    run_rot(2, zips[1], [])
+    hist_key_a = objects[rot_history]
+    # v3: rotate to Key B with --prev-pubkey A, simulate 412 on history PUT -> latest under B, history stays under A.
+    state["history_put_status"] = 412
+    r3 = run_rot(3, zips[2], list(PREV), key=NEW_KEY, seed=NEW_SEED, warning="--prev-pubkey")
+    state["history_put_status"] = 0
+    assert [d["from"] for d in signed_payload(r3)["deltas"]] == [2, 1]
+    assert objects[rot_history] == hist_key_a
+    # v4: keep --prev-pubkey A -> reads A-signed history, emits [3, 2, 1], re-signs history under Key B.
+    r4 = run_rot(4, zips[3], list(PREV), key=NEW_KEY, seed=NEW_SEED)
+    assert [d["from"] for d in signed_payload(r4)["deltas"]] == [3, 2, 1]
+    assert objects[rot_history] != hist_key_a
+    # v5: drop --prev-pubkey, Key B alone verifies B-signed history and emits [4, 3, 2, 1].
+    r5 = run_rot(5, zips[4], [], key=NEW_KEY, seed=NEW_SEED)
+    assert [d["from"] for d in signed_payload(r5)["deltas"]] == [4, 3, 2, 1]
+
+    # 2. binary multi-base (S3): build 1 without --delta-mode (upgrade bootstrap), builds 2 -> 3 -> 4.
+    bin_latest = "latest-linux-x64.json"
+    bin_history = "history-linux-x64.json"
+    bin_base = random.Random(202).randbytes(64 * 1024)
+    bins = [
+        bin_base,
+        bin_base[:4000] + b"BIN-02" + bin_base[4006:],
+        bin_base[:4000] + b"BIN-03" + bin_base[4006:30000] + b"MID-03" + bin_base[30006:],
+        bin_base[:4000] + b"BIN-04" + bin_base[4006:30000] + b"MID-04" + bin_base[30006:],
+    ]
+
+    def run_bin(build, data, flags):
+        state["events"].clear()
+        archive.write_bytes(data)
+        res = publish(binary, config, metadata, archive, env, build, flags,
+                      os_name="linux", arch="x64", filename="app.bin")
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert not res.stderr, res.stderr
+        return objects[bin_latest][0]
+
+    # Build 1 without --delta-mode -> no history yet.
+    run_bin(1, bins[0], ["--initial"])
+    assert bin_history not in objects
+    # Build 2 with --delta-mode binary -> auto-bootstraps history [2, 1].
+    bm2 = run_bin(2, bins[1], ["--delta-mode", "binary"])
+    assert [d["from"] for d in signed_payload(bm2)["deltas"]] == [1]
+    assert [e["build"] for e in signed_payload(objects[bin_history][0])["entries"]] == [2, 1]
+    # Build 3 & 4 -> multi-base deltas [2, 1] and [3, 2, 1].
+    bm3 = run_bin(3, bins[2], ["--delta-mode", "binary"])
+    assert [d["from"] for d in signed_payload(bm3)["deltas"]] == [2, 1]
+    bm4 = run_bin(4, bins[3], ["--delta-mode", "binary"])
+    bp4 = signed_payload(bm4)
+    assert [d["from"] for d in bp4["deltas"]] == [3, 2, 1]
+    bd1_to_4 = next(d for d in bp4["deltas"] if d["from"] == 1)
+    bin_patch = objects[bd1_to_4["file"]][0]
+    assert bin_patch[:8] == b"SFDELTA1"
+    assert len(bin_patch) == bd1_to_4["size"] < len(bins[3]) * 0.8
+    assert hashlib.sha256(bin_patch).hexdigest() == bd1_to_4["sha256"]
+
+    print(
+        f"PASS multi-base deltas: mac-zip 1->4 SFDELTA1 replay byte-exact ({len(made_v4)} B, patch {len(patch_1_4)} B, {replay_ms:.1f} ms); "
+        f"binary 1->4 ({len(bins[3])} B, patch {len(bin_patch)} B); tampered history, 404 skip, window=1, history PUT fail-open"
+    )
 
 
 def check_android_apk_delta(binary, directory, server):
@@ -967,6 +1258,13 @@ if __name__ == "__main__":
             lambda b, d, s: check_deltas(b, d, s, replay),
             binary,
         )
+        multi_delta_future = pool.submit(
+            _run_in_temp,
+            Storage,
+            {"objects": {}, "events": [], "conflict": False, "bad_public": False, "public_script": []},
+            lambda b, d, s: check_multi_base_deltas(b, d, s, replay),
+            binary,
+        )
         delta_gh_future = pool.submit(
             _run_in_temp,
             GitHub,
@@ -1006,5 +1304,5 @@ if __name__ == "__main__":
             check_github_expires,
             binary,
         )
-        for future in (s3_future, gh_future, delta_s3_future, delta_gh_future, delta_apk_future, delta_large_future, opt_future, gh_exp_future):
+        for future in (s3_future, gh_future, delta_s3_future, multi_delta_future, delta_gh_future, delta_apk_future, delta_large_future, opt_future, gh_exp_future):
             future.result()

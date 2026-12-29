@@ -1,0 +1,287 @@
+import "fetch"
+import "json"
+import "updater"
+
+let HISTORY_SCHEMA : String = "pion-release-history-v1"
+let DEFAULT_HISTORY_LIMIT : Int = 16
+let HISTORY_CACHE : String = "no-cache, max-age=0"
+let HISTORY_PUT_TIMEOUT_MS : Int = 10000
+let HISTORY_RECOVERY_HINT : String = " (during key rotation keep --prev-pubkey until history is re-signed by the new key, or delete the stale sidecar if retiring the old key)"
+
+struct BaselineEntry {
+  build : Int64
+  file : String
+  sha256 : String
+  size : Int64
+}
+
+enum HistoryLoad {
+  Found(Array[BaselineEntry], String)
+  Missing
+  Failed
+}
+
+fn history_name(feed : Feed) -> String {
+  "history-" + platform_name(feed) + ".json"
+}
+
+fn validate_baseline_entry(feed : Feed, entry : BaselineEntry) -> Result[Unit, String] {
+  if entry.build < 1L || entry.build > MAX_BUILD {
+    return Err("history entry build is out of range")
+  }
+  if !valid_basename(entry.file) || !entry.file.starts_with(platform_name(feed) + "-") {
+    return Err("history entry file must be a basename for the configured platform")
+  }
+  if !updater::is_sha256_hex(entry.sha256) || entry.sha256 != updater::ascii_lower(entry.sha256) {
+    return Err("history entry sha256 must be 64 lowercase hex characters")
+  }
+  if entry.size < 1L || entry.size > MAX_BUILD {
+    return Err("history entry size is out of range")
+  }
+  Ok(())
+}
+
+fn normalize_history_entries(entries : Array[BaselineEntry], limit : Int) -> Array[BaselineEntry] {
+  let seen : Map[String, Bool] = Map::new()
+  let unique : Array[BaselineEntry] = []
+  for entry in entries {
+    let key = entry.build.to_string()
+    if !seen.contains(key) {
+      seen.set(key, true)
+      unique.push(entry)
+    }
+  }
+  let n = unique.length()
+  let mut i = 1
+  while i < n {
+    let cur = unique[i]
+    let mut j = i
+    while j > 0 && unique[j - 1].build < cur.build {
+      unique[j] = unique[j - 1]
+      j = j - 1
+    }
+    unique[j] = cur
+    i = i + 1
+  }
+  if limit <= 0 {
+    return []
+  }
+  if unique.length() <= limit {
+    return unique
+  }
+  let out : Array[BaselineEntry] = []
+  for k in 0..<limit {
+    out.push(unique[k])
+  }
+  out
+}
+
+fn candidate_baselines(
+  live : BaselineEntry,
+  history : Array[BaselineEntry],
+  target_build : Int64,
+  window : Int,
+) -> Array[BaselineEntry] {
+  if window <= 0 || live.build < 1L || live.build >= target_build {
+    return []
+  }
+  let out : Array[BaselineEntry] = [live]
+  if window == 1 {
+    return out
+  }
+  let older : Array[BaselineEntry] = []
+  for entry in history {
+    if entry.build >= 1L && entry.build < live.build {
+      older.push(entry)
+    }
+  }
+  let sorted = normalize_history_entries(older, window - 1)
+  for entry in sorted {
+    out.push(entry)
+  }
+  out
+}
+
+fn merge_history_entries(
+  release : Release,
+  live : Option[BaselineEntry],
+  history : Array[BaselineEntry],
+  window : Int,
+) -> Array[BaselineEntry] {
+  let all : Array[BaselineEntry] = [
+    BaselineEntry::{
+      build: release.build,
+      file: release.file,
+      sha256: release.sha256,
+      size: release.size,
+    },
+  ]
+  match live {
+    Some(entry) => all.push(entry)
+    None => ()
+  }
+  for entry in history {
+    all.push(entry)
+  }
+  let keep = if window > DEFAULT_HISTORY_LIMIT { window } else { DEFAULT_HISTORY_LIMIT }
+  normalize_history_entries(all, keep)
+}
+
+fn history_bytes(feed : Feed, entries : Array[BaselineEntry], seed : Bytes, limit~ : Int = DEFAULT_HISTORY_LIMIT) -> Result[Bytes, String] {
+  let keep = if limit > DEFAULT_HISTORY_LIMIT { limit } else { DEFAULT_HISTORY_LIMIT }
+  let normalized = normalize_history_entries(entries, keep)
+  let json_entries : Array[json::JsonValue] = []
+  for entry in normalized {
+    validate_baseline_entry(feed, entry)?
+    json_entries.push(updater::json_obj([
+      ("build", json::JInt(entry.build)),
+      ("file", json::JStr(entry.file)),
+      ("sha256", json::JStr(entry.sha256)),
+      ("size", json::JInt(entry.size)),
+    ]))
+  }
+  let payload = updater::json_obj([
+    ("channel", json::JStr(feed.channel)),
+    ("entries", json::JArr(json_entries)),
+    ("kind", json::JStr(feed.kind)),
+    ("schema", json::JStr(HISTORY_SCHEMA)),
+  ])
+  let signed = map_error(updater::sign_canonical_payload(seed, payload), fn(e) { e.to_string() })?
+  let envelope = updater::json_obj([
+    ("key", json::JStr(signed.key_id)),
+    ("release", json::JStr(signed.release_b64)),
+    ("signature", json::JStr(signed.signature_b64)),
+  ])
+  Ok(updater::stringify_strict_json(updater::json_obj([("signed", envelope)]))?.to_bytes())
+}
+
+fn verify_history(feed : Feed, body : Bytes, ring : updater::KeyRing) -> Result[Array[BaselineEntry], String] {
+  if body.length().to_int64() > MANIFEST_LIMIT {
+    return Err("history exceeds manifest size limit")
+  }
+  let root = updater::parse_strict_json_bytes(body)?
+  let signed = match updater::json_get(root, "signed") {
+    Some(value) => value
+    None => return Err("history missing signed envelope")
+  }
+  let envelope = updater::SignedEnvelope::{
+    key_id: required_text(signed, "key")?,
+    release_b64: required_text(signed, "release")?,
+    signature_b64: required_text(signed, "signature")?,
+  }
+  let (payload, _) = map_error(updater::verify_envelope(envelope, ring), fn(e) { e.to_string() })?
+  if required_text(payload, "schema")? != HISTORY_SCHEMA {
+    return Err("unexpected history schema")
+  }
+  if required_text(payload, "kind")? != feed.kind || required_text(payload, "channel")? != feed.channel {
+    return Err("signed history kind or channel differs from configured feed")
+  }
+  let items = match updater::json_get(payload, "entries") {
+    Some(value) =>
+    match updater::json_as_array(value) {
+      Some(arr) => arr
+      None => return Err("history entries must be an array")
+    }
+    None => return Err("history missing entries")
+  }
+  if items.length() > DEFAULT_HISTORY_LIMIT {
+    return Err("history entries exceed limit of " + DEFAULT_HISTORY_LIMIT.to_string())
+  }
+  let parsed : Array[BaselineEntry] = []
+  for item in items {
+    let build = match updater::json_get(item, "build") {
+      Some(v) =>
+      match updater::json_as_i64(v) {
+        Some(n) => n
+        None => return Err("history entry missing integer build")
+      }
+      None => return Err("history entry missing build")
+    }
+    let file = required_text(item, "file")?
+    let sha256 = required_text(item, "sha256")?
+    let size = match updater::json_get(item, "size") {
+      Some(v) =>
+      match updater::json_as_i64(v) {
+        Some(n) => n
+        None => return Err("history entry missing integer size")
+      }
+      None => return Err("history entry missing size")
+    }
+    let entry = BaselineEntry::{ build, file, sha256, size }
+    validate_baseline_entry(feed, entry)?
+    parsed.push(entry)
+  }
+  Ok(normalize_history_entries(parsed, DEFAULT_HISTORY_LIMIT))
+}
+
+fn decode_history_response(w : World, feed : Feed, res : Result[fetch::Response, String], ring : updater::KeyRing) -> HistoryLoad {
+  let name = history_name(feed)
+  match res {
+    Err(error) => {
+      io_eprintln(w, "pion-release: warning: ignoring " + name + ": " + error)
+      HistoryLoad::Failed
+    }
+    Ok(response) => {
+      if response.status == 404 {
+        return HistoryLoad::Missing
+      }
+      if response.status != 200 {
+        io_eprintln(w, "pion-release: warning: ignoring " + name + ": " + status_error("history read", response.status))
+        return HistoryLoad::Failed
+      }
+      match verify_history(feed, response.body, ring) {
+        Ok(entries) => HistoryLoad::Found(entries, fetch::header(response, "etag").unwrap_or(""))
+        Err(error) => {
+          io_eprintln(w, "pion-release: warning: ignoring " + name + ": " + error + HISTORY_RECOVERY_HINT)
+          HistoryLoad::Failed
+        }
+      }
+    }
+  }
+}
+
+fn load_s3_history(w : World, bucket : Bucket, feed : Feed, ring : updater::KeyRing, timeout_ms : Int) -> HistoryLoad {
+  let res = object_request(w, bucket, "GET", history_name(feed), Bytes::new(0), [], MANIFEST_LIMIT, timeout_ms=timeout_ms)
+  decode_history_response(w, feed, res, ring)
+}
+
+fn load_public_history(w : World, feed : Feed, ring : updater::KeyRing, timeout_ms : Int) -> HistoryLoad {
+  let res = public_get(w, feed, history_name(feed), MANIFEST_LIMIT, timeout_ms=timeout_ms)
+  decode_history_response(w, feed, res, ring)
+}
+
+fn update_s3_history(
+  w : World,
+  bucket : Bucket,
+  feed : Feed,
+  release : Release,
+  live : Option[BaselineEntry],
+  loaded : HistoryLoad,
+  window : Int,
+  seed : Bytes,
+) -> Unit {
+  if window <= 1 {
+    return ()
+  }
+  let name = history_name(feed)
+  let (existing, condition) = match loaded {
+    HistoryLoad::Failed => return ()
+    HistoryLoad::Missing => ([], HistoryPutCondition::IfNoneMatchStar)
+    HistoryLoad::Found(entries, etag) => {
+      if !is_strong_etag(etag) {
+        io_eprintln(w, "pion-release: warning: skipping update of " + name + ": missing or weak ETag" + HISTORY_RECOVERY_HINT)
+        return ()
+      }
+      (entries, HistoryPutCondition::IfMatch(etag))
+    }
+  }
+  let merged = merge_history_entries(release, live, existing, window)
+  match history_bytes(feed, merged, seed, limit=window) {
+    Err(error) => io_eprintln(w, "pion-release: warning: failed to encode " + name + ": " + error + HISTORY_RECOVERY_HINT)
+    Ok(body) =>
+    match history_put(w, bucket, name, body, condition, timeout_ms=HISTORY_PUT_TIMEOUT_MS) {
+      Ok(_) => ()
+      Err(error) => io_eprintln(w, "pion-release: warning: failed to update " + name + ": " + error + HISTORY_RECOVERY_HINT)
+    }
+  }
+}

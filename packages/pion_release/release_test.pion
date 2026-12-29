@@ -478,7 +478,7 @@ test "bytes_equal compares lengths and raw bytes" {
 test "binary delta round trips the complete new binary" {
   let old = "binary baseline with some bytes".to_bytes()
   let next = "binary baseline with new bytes".to_bytes()
-  let options = DeltaOptions::{ mode: "binary", installed: [], verify_args: [], deadline_sec: 30, ratio: 80 }
+  let options = DeltaOptions::{ mode: "binary", installed: [], verify_args: [], deadline_sec: 30, ratio: 80, window: 8 }
   let inputs = expect_ok(delta_inputs(old, next, options))
   assert(inputs.files.length() == 0 && inputs.file_sizes.length() == 0, "binary delta must have no installed paths")
   assert(inputs.inflate_ranges.length() == 0 && inputs.deflate_ranges.length() == 0, "binary delta must have no archive ranges")
@@ -629,7 +629,7 @@ test "android-apk delta expands only changed deflated entries and records signed
   let _ = expect_ok(w2.add_file("assets/added.bin", added_deflated))
   let new_apk = expect_ok(w2.finish())
 
-  let options = DeltaOptions::{ mode: "android-apk", installed: [], verify_args: ["verifier"], deadline_sec: 30, ratio: 80 }
+  let options = DeltaOptions::{ mode: "android-apk", installed: [], verify_args: ["verifier"], deadline_sec: 30, ratio: 80, window: 8 }
   let inputs = expect_ok(delta_inputs(old_apk, new_apk, options))
   assert(inputs.files.length() == 0 && inputs.file_sizes.length() == 0, "android-apk must have n_files = 0")
   assert(inputs.inflate_ranges.length() == 1, "only the changed deflated entry should be inflated")
@@ -1125,4 +1125,242 @@ test "verify_manifest rejects mismatched outer and signed expires" {
   let extra_body = expect_ok(updater::stringify_strict_json(updater::json_obj(extra_fields))).to_bytes()
   assert(expect_err(verify_manifest(feed, extra_body, ring)).index_of("without signed expires") >= 0,
     "extra outer expires without signed expires must be rejected")
+}
+
+fn test_baseline(build : Int64, label : String) -> BaselineEntry {
+  let payload = ("baseline-" + build.to_string() + "-" + label).to_bytes()
+  BaselineEntry::{
+    build: build,
+    file: "linux-x64-" + build.to_string() + "-example.zip",
+    sha256: updater::artifact_sha256_hex(payload),
+    size: payload.length().to_int64(),
+  }
+}
+
+test "validate_delta_cli enforces --delta-window defaults, bounds, and --delta-mode requirement" {
+  let def = expect_ok(validate_delta_cli("macos", "mac-zip", [], [], 0, 0))
+  assert(def.window == 8, "default delta window must be 8")
+  let one = expect_ok(validate_delta_cli("macos", "mac-zip", [], [], 0, 0, window=1))
+  assert(one.window == 1, "window 1 must be accepted")
+  let max_w = expect_ok(validate_delta_cli("linux", "binary", [], [], 0, 0, window=16))
+  assert(max_w.window == 16, "window 16 must be accepted")
+  assert(expect_err(validate_delta_cli("linux", "", [], [], 0, 0, window=4)).index_of("require --delta-mode") >= 0,
+    "--delta-window without --delta-mode must fail")
+  assert(expect_err(validate_delta_cli("linux", "binary", [], [], 0, 0, window=17)).index_of("--delta-window") >= 0,
+    "--delta-window > 16 must fail")
+  assert(expect_err(validate_delta_cli("linux", "binary", [], [], 0, 0, window=-1)).index_of("--delta-window") >= 0,
+    "negative --delta-window must fail")
+  assert(delta_number("0", MAX_DELTA_WINDOW).is_err(), "delta_number must reject 0")
+  assert(delta_number("17", MAX_DELTA_WINDOW).is_err(), "delta_number must reject 17")
+  assert(expect_ok(delta_number("16", MAX_DELTA_WINDOW)) == 16, "delta_number must accept 16")
+}
+
+test "history_bytes and verify_history round-trip, reject tampering, cross-feed replay, and invalid entries" {
+  let feed = test_feed()
+  let (seed, pk, ring) = test_keys()
+  let (other_seed, other_pk, other_ring) = test_other_keys()
+  let entries = [test_baseline(10L, "a"), test_baseline(12L, "b"), test_baseline(10L, "dup"), test_baseline(11L, "c")]
+  let body = expect_ok(history_bytes(feed, entries, seed))
+  let verified = expect_ok(verify_history(feed, body, ring))
+  assert(verified.length() == 3, "history must deduplicate builds")
+  assert(verified[0].build == 12L && verified[1].build == 11L && verified[2].build == 10L,
+    "history must be sorted descending by build")
+  assert(verified[2].sha256 == entries[0].sha256, "dedup must preserve first occurrence")
+
+  // Key rotation: live_ring accepts history signed by previous key.
+  let rotated = expect_ok(live_ring(other_pk, Some(pk)))
+  assert(expect_ok(verify_history(feed, body, rotated)).length() == 3, "live_ring must accept previous key")
+
+  // Untrusted key rejected.
+  assert(verify_history(feed, body, other_ring).is_err(), "untrusted key must be rejected")
+
+  // Tampered signature rejected.
+  let tampered = body.to_string().replace("\"signature\":\"", "\"signature\":\"AAAA").to_bytes()
+  assert(verify_history(feed, tampered, ring).is_err(), "tampered signature must be rejected")
+
+  // Cross-kind and cross-channel replay rejected.
+  let wrong_kind = Feed::{ ..feed, kind: "other-app" }
+  assert(expect_err(verify_history(wrong_kind, body, ring)).index_of("kind or channel") >= 0,
+    "cross-kind history must be rejected")
+  let wrong_channel = Feed::{ ..feed, channel: "beta" }
+  assert(expect_err(verify_history(wrong_channel, body, ring)).index_of("kind or channel") >= 0,
+    "cross-channel history must be rejected")
+
+  // Bidirectional cross-type replay rejected: latest != history and history != latest.
+  let latest_body = expect_ok(manifest_bytes(feed, test_release(12L, "1.0.12"), seed))
+  assert(verify_history(feed, latest_body, ring).is_err(), "latest manifest must not verify as history")
+  assert(verify_manifest(feed, body, ring).is_err(), "history index must not verify as latest manifest")
+
+  // Entries array exceeding DEFAULT_HISTORY_LIMIT (16) is rejected immediately.
+  let too_many : Array[json::JsonValue] = []
+  for b in 1..<(DEFAULT_HISTORY_LIMIT + 2) {
+    let e = test_baseline(b.to_int64(), "cap")
+    too_many.push(updater::json_obj([
+      ("build", json::JInt(e.build)),
+      ("file", json::JStr(e.file)),
+      ("sha256", json::JStr(e.sha256)),
+      ("size", json::JInt(e.size)),
+    ]))
+  }
+  let over_payload = updater::json_obj([
+    ("channel", json::JStr(feed.channel)),
+    ("entries", json::JArr(too_many)),
+    ("kind", json::JStr(feed.kind)),
+    ("schema", json::JStr(HISTORY_SCHEMA)),
+  ])
+  let signed_over = expect_ok(updater::sign_canonical_payload(seed, over_payload))
+  let over_wire = expect_ok(updater::stringify_strict_json(updater::json_obj([
+    ("signed", updater::json_obj([
+      ("key", json::JStr(signed_over.key_id)),
+      ("release", json::JStr(signed_over.release_b64)),
+      ("signature", json::JStr(signed_over.signature_b64)),
+    ])),
+  ]))).to_bytes()
+  assert(expect_err(verify_history(feed, over_wire, ring)).index_of("exceed limit") >= 0,
+    "history with >16 entries must be rejected immediately")
+
+  // Invalid entry fields rejected on encode and verify.
+  let bad_file = BaselineEntry::{ ..test_baseline(13L, "x"), file: "../escape.zip" }
+  assert(history_bytes(feed, [bad_file], seed).is_err(), "path traversal filename must be rejected")
+  let wrong_platform = BaselineEntry::{ ..test_baseline(13L, "x"), file: "macos-arm64-13-example.zip" }
+  assert(history_bytes(feed, [wrong_platform], seed).is_err(), "wrong platform prefix must be rejected")
+  let bad_sha = BaselineEntry::{ ..test_baseline(13L, "x"), sha256: "not-a-sha256" }
+  assert(history_bytes(feed, [bad_sha], seed).is_err(), "invalid sha256 must be rejected")
+  let zero_size = BaselineEntry::{ ..test_baseline(13L, "x"), size: 0L }
+  assert(history_bytes(feed, [zero_size], seed).is_err(), "zero size must be rejected")
+
+  // Signed malformed entry in wire payload rejected by verify_history.
+  let bad_payload = updater::json_obj([
+    ("channel", json::JStr(feed.channel)),
+    ("entries", json::JArr([updater::json_obj([
+      ("build", json::JInt(13L)),
+      ("file", json::JStr("macos-arm64-13-bad.zip")),
+      ("sha256", json::JStr(test_baseline(13L, "x").sha256)),
+      ("size", json::JInt(10L)),
+    ])])),
+    ("kind", json::JStr(feed.kind)),
+    ("schema", json::JStr(HISTORY_SCHEMA)),
+  ])
+  let signed_bad = expect_ok(updater::sign_canonical_payload(other_seed, bad_payload))
+  let bad_wire = expect_ok(updater::stringify_strict_json(updater::json_obj([
+    ("signed", updater::json_obj([
+      ("key", json::JStr(signed_bad.key_id)),
+      ("release", json::JStr(signed_bad.release_b64)),
+      ("signature", json::JStr(signed_bad.signature_b64)),
+    ])),
+  ]))).to_bytes()
+  assert(verify_history(feed, bad_wire, other_ring).is_err(), "signed history with invalid entry must be rejected")
+}
+
+test "history merges, deduplicates descending, truncates to 16, and orders candidate baselines" {
+  let many : Array[BaselineEntry] = []
+  for b in 1..<25 {
+    many.push(test_baseline(b.to_int64(), "v"))
+  }
+  let merged = merge_history_entries(test_release(30L, "1.0.30"), Some(test_baseline(24L, "live")), many, 8)
+  assert(merged.length() == 16, "history must truncate to 16 entries")
+  assert(merged[0].build == 30L && merged[1].build == 24L && merged[15].build == 10L,
+    "history must keep latest 16 builds in descending order")
+  assert(merged[1].sha256 == test_baseline(24L, "live").sha256,
+    "live entry must take precedence over stale history entry for the same build")
+
+  let live = test_baseline(20L, "live")
+  let hist = [
+    test_baseline(25L, "future"),
+    test_baseline(20L, "dup-live"),
+    test_baseline(17L, "old17"),
+    test_baseline(19L, "old19"),
+    test_baseline(18L, "old18"),
+    test_baseline(19L, "dup19"),
+    test_baseline(16L, "old16"),
+  ]
+  let cands = candidate_baselines(live, hist, 21L, 4)
+  assert(cands.length() == 4, "candidate_baselines must cap at window")
+  assert(cands[0].build == 20L && cands[1].build == 19L && cands[2].build == 18L && cands[3].build == 17L,
+    "candidates must be live first followed by descending builds < live.build")
+  assert(cands[0].sha256 == live.sha256, "first candidate must always be authenticated live")
+
+  let single = candidate_baselines(live, hist, 21L, 1)
+  assert(single.length() == 1 && single[0].build == 20L, "window=1 must return only live")
+}
+
+test "prepare_delta_target reuses unpacked target across multiple baselines" {
+  let options = DeltaOptions::{ mode: "binary", installed: [], verify_args: [], deadline_sec: 30, ratio: 80, window: 8 }
+  let old1 = "version-1-payload-0123456789abcdef".to_bytes()
+  let old2 = "version-2-payload-0123456789abcdef".to_bytes()
+  let next = "version-3-payload-0123456789abcdef".to_bytes()
+  let target = expect_ok(prepare_delta_target(next, options))
+  let in1 = expect_ok(delta_inputs_for_target(old1, target, options))
+  let in2 = expect_ok(delta_inputs_for_target(old2, target, options))
+  assert(in1.raw_sha256 == in2.raw_sha256 && in1.raw_size == in2.raw_size, "target raw metadata must match")
+  let p1 = expect_ok(encode_sfd1_delta(in1.old_blob, in1.made_blob, chunk_size=16, level=6))
+  let p2 = expect_ok(encode_sfd1_delta(in2.old_blob, in2.made_blob, chunk_size=16, level=6))
+  let r1 = expect_ok(updater::apply_delta_bytes(old1, p1, expected_made_size=in1.raw_size, expected_made_sha256=in1.raw_sha256))
+  let r2 = expect_ok(updater::apply_delta_bytes(old2, p2, expected_made_size=in2.raw_size, expected_made_sha256=in2.raw_sha256))
+  assert(bytes_equal(r1, next) && bytes_equal(r2, next), "both multi-base patches must replay identically")
+}
+
+test "android-apk multi-base target caches inflated new entries across baselines" {
+  let shared_v1 = repeat_bytes("dex-v1-block-", 60)
+  let shared_v2 = repeat_bytes("dex-v2-block-", 60)
+  let shared_new = repeat_bytes("dex-v3-block-", 60)
+  let only1_old = repeat_bytes("only1-old-block-", 40)
+  let only1_new = repeat_bytes("only1-new-block-", 40)
+  let only2_old = repeat_bytes("only2-old-block-", 40)
+  let only2_new = repeat_bytes("only2-new-block-", 40)
+  let unchanged = repeat_bytes("unchanged-block-", 30)
+
+  // Baseline 1 differs from new_apk in classes.dex AND assets/only1.bin (assets/only2.bin unchanged).
+  let w1 = zip::ZipWriter::new()
+  let _ = expect_ok(w1.add_file("classes.dex", shared_v1))
+  let _ = expect_ok(w1.add_file("assets/only1.bin", only1_old))
+  let _ = expect_ok(w1.add_file("assets/only2.bin", only2_new))
+  let _ = expect_ok(w1.add_file("assets/same.bin", unchanged))
+  let old_apk_1 = expect_ok(w1.finish())
+
+  // Baseline 2 differs from new_apk in classes.dex AND assets/only2.bin (assets/only1.bin unchanged).
+  let w2 = zip::ZipWriter::new()
+  let _ = expect_ok(w2.add_file("classes.dex", shared_v2))
+  let _ = expect_ok(w2.add_file("assets/only1.bin", only1_new))
+  let _ = expect_ok(w2.add_file("assets/only2.bin", only2_old))
+  let _ = expect_ok(w2.add_file("assets/same.bin", unchanged))
+  let old_apk_2 = expect_ok(w2.finish())
+
+  let wn = zip::ZipWriter::new()
+  let _ = expect_ok(wn.add_file("classes.dex", shared_new))
+  let _ = expect_ok(wn.add_file("assets/only1.bin", only1_new))
+  let _ = expect_ok(wn.add_file("assets/only2.bin", only2_new))
+  let _ = expect_ok(wn.add_file("assets/same.bin", unchanged))
+  let new_apk = expect_ok(wn.finish())
+
+  let options = DeltaOptions::{ mode: "android-apk", installed: [], verify_args: ["verifier"], deadline_sec: 30, ratio: 80, window: 8 }
+  let target = expect_ok(prepare_delta_target(new_apk, options))
+  let in1 = expect_ok(delta_inputs_for_target(old_apk_1, target, options))
+  assert(target.apk_cache.stats[1] == 2L, "baseline 1 must inflate 2 new entries (classes.dex + only1.bin)")
+  let in2 = expect_ok(delta_inputs_for_target(old_apk_2, target, options))
+  assert(target.apk_cache.stats[1] == 3L, "baseline 2 must reuse cached classes.dex and only inflate only2.bin (total 3)")
+  assert(in1.inflate_ranges.length() == 2 && in1.deflate_ranges.length() == 2, "baseline 1 must expand 2 changed entries")
+  assert(in2.inflate_ranges.length() == 2 && in2.deflate_ranges.length() == 2, "baseline 2 must expand 2 changed entries")
+  assert(!bytes_equal(in1.made_blob, in2.made_blob), "per-baseline expanded targets must reflect each baseline's changed set")
+
+  let p1 = expect_ok(encode_sfd1_delta(
+    in1.old_blob, in1.made_blob,
+    inflate_ranges=in1.inflate_ranges, deflate_ranges=in1.deflate_ranges,
+    old_raw_for_verify=Some(old_apk_1), chunk_size=1048576, level=6,
+  ))
+  let p2 = expect_ok(encode_sfd1_delta(
+    in2.old_blob, in2.made_blob,
+    inflate_ranges=in2.inflate_ranges, deflate_ranges=in2.deflate_ranges,
+    old_raw_for_verify=Some(old_apk_2), chunk_size=1048576, level=6,
+  ))
+  assert(!bytes_equal(p1, p2), "deltas from distinct APK baselines must differ")
+}
+
+test "is_strong_etag accepts quoted strong ETags and rejects empty, weak, or malformed values" {
+  assert(is_strong_etag("\"abc123\""), "quoted strong ETag must be accepted")
+  assert(!is_strong_etag(""), "empty ETag must be rejected")
+  assert(!is_strong_etag("\"\""), "empty quoted ETag must be rejected")
+  assert(!is_strong_etag("W/\"abc123\""), "weak ETag must be rejected")
+  assert(!is_strong_etag("abc123"), "unquoted ETag must be rejected")
+  assert(!is_strong_etag("\"ab\"cd\""), "embedded quote ETag must be rejected")
 }

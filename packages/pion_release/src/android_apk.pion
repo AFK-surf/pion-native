@@ -17,6 +17,16 @@ struct ApkExpandedEntry {
   data : Bytes
 }
 
+struct ApkInflateCache {
+  entries : Map[String, Bytes]
+  // stats[0] = total cached bytes (bounded by max_total), stats[1] = new-entry inflate calls.
+  stats : Array[Int64]
+}
+
+fn new_apk_inflate_cache() -> ApkInflateCache {
+  ApkInflateCache::{ entries: Map::new(), stats: [0L, 0L] }
+}
+
 fn parse_apk_entries(zip : Bytes) -> Result[Array[ApkZipEntry], String] {
   let zip_len = zip.length()
   if zip_len < 22 {
@@ -282,15 +292,15 @@ fn expand_apk_entries(
   Ok((out, ranges))
 }
 
-fn android_apk_inputs(
+fn android_apk_inputs_with_target(
   old_apk : Bytes,
   new_apk : Bytes,
+  new_unique : Map[String, Option[ApkZipEntry]],
+  new_cache : ApkInflateCache,
   max_total~ : Int64 = DELTA_RAW_LIMIT,
 ) -> Result[(Bytes, Bytes, Array[updater::DeltaRange], Array[updater::DeltaRange]), String] {
   let old_entries = parse_apk_entries(old_apk)?
-  let new_entries = parse_apk_entries(new_apk)?
   let old_unique = unique_apk_entries(old_entries)
-  let new_unique = unique_apk_entries(new_entries)
   let old_candidates : Array[ApkZipEntry] = []
   let new_candidates : Array[ApkZipEntry] = []
   for entry in old_entries {
@@ -329,9 +339,21 @@ fn android_apk_inputs(
       Some(v) => v
       None => continue
     }
-    let db = match inflate_apk_entry(ctx, new_apk, b, max_total) {
-      Some(v) => v
-      None => continue
+    let db = match new_cache.entries.get(b.name_key) {
+      Some(cached) => cached
+      None =>
+      match inflate_apk_entry(ctx, new_apk, b, max_total) {
+        Some(v) => {
+          new_cache.stats[1] = new_cache.stats[1] + 1L
+          let entry_len = v.length().to_int64()
+          if new_cache.stats[0] + entry_len <= max_total {
+            new_cache.entries.set(b.name_key, v)
+            new_cache.stats[0] = new_cache.stats[0] + entry_len
+          }
+          v
+        }
+        None => continue
+      }
     }
     old_running = old_running + (a.raw - a.packed)
     new_running = new_running + (b.raw - b.packed)
@@ -344,4 +366,14 @@ fn android_apk_inputs(
   let (old_expanded, inflate_ranges) = expand_apk_entries(old_apk, old_selected, max_total, false)?
   let (made_expanded, deflate_ranges) = expand_apk_entries(new_apk, new_selected, max_total, true)?
   Ok((old_expanded, made_expanded, inflate_ranges, deflate_ranges))
+}
+
+fn android_apk_inputs(
+  old_apk : Bytes,
+  new_apk : Bytes,
+  max_total~ : Int64 = DELTA_RAW_LIMIT,
+) -> Result[(Bytes, Bytes, Array[updater::DeltaRange], Array[updater::DeltaRange]), String] {
+  let new_entries = parse_apk_entries(new_apk)?
+  let new_unique = unique_apk_entries(new_entries)
+  android_apk_inputs_with_target(old_apk, new_apk, new_unique, new_apk_inflate_cache(), max_total=max_total)
 }

@@ -229,7 +229,8 @@ fn publish_github(
     }
     PublishPlan::Upload(live, release, archive, base) => {
       let _ = upload_asset(w, github, feed, release_id, release.file, archive, "application/octet-stream")?
-      let mut manifest = delta_manifest(w, feed, release, archive, current, base, seed, ring, live_keys, options,
+      let (initial_manifest, _) = delta_manifest(w, feed, release, archive, current, base, seed, ring, live_keys, options,
+        fn(timeout_ms) { load_public_history(w, feed, live_keys, timeout_ms) },
         fn(name, patch, deadline) {
           github_delta_capacity(w, github, release_id, deadline)?
           let _ = upload_asset(w, github, feed, release_id, name, patch, "application/octet-stream",
@@ -237,6 +238,7 @@ fn publish_github(
           Ok(())
         },
       )
+      let mut manifest = initial_manifest
       if initial {
         let _ = upload_asset(w, github, feed, release_id, feed.name, manifest, "application/json")?
       } else {

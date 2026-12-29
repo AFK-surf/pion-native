@@ -70,8 +70,10 @@ Pass the base64-encoded 32-byte public key embedded in the client as
 Add `--initial` only to create an absent manifest. For a later publish the
 candidate build must exceed the authenticated live build. The archive is put
 with `If-None-Match: *`; a collision is reusable only when the stored bytes
-match. The manifest is the last write and carries the original live ETag in
-`If-Match`, or `If-None-Match: *` for initialization. A conflicting writer
+match. The manifest is the last required write and carries the original live ETag in
+`If-Match`, or `If-None-Match: *` for initialization (S3/R2 multi-base delta
+publishes follow public verification with a best-effort conditional update of
+`history-<os>-<arch>.json`). A conflicting writer
 causes the command to fail. An uploaded archive can be reused on retry. The
 public manifest must read back byte-for-byte and pass the client verifier.
 Final readback checks the same URL as clients and allows up to 95.5 seconds
@@ -121,7 +123,8 @@ flags (for example `--delta-apk-verify-arg java --delta-apk-verify-arg -Xmx256m
 --delta-apk-verify-arg dev.invar.Delta --delta-apk-verify-arg apply`). Before
 uploading a delta, `pion-release` invokes `<args...> <old.apk> <patch.delta> <out.apk>`
 without a shell and requires `<out.apk>` to match the signed APK byte-for-byte;
-if verification fails, the delta is discarded and only the full APK is published.
+if verification fails, that baseline's delta is discarded (and only the full APK
+is published if no baseline succeeds).
 Windows portable ZIP archives are unsupported. Use binary mode only with a
 client that consumes SFDELTA1 single-binary patches.
 
@@ -131,17 +134,37 @@ client that consumes SFDELTA1 single-binary patches.
   --delta-mode linux-tar-gz --delta-installed-file desktop
 ```
 
-The publisher uses the current signed live release as its only baseline.
-It verifies the previous archive against the signed size and SHA-256 before
-reading it. The old download is capped at 128 MiB, and the old installed bytes
-and reconstructed output are each capped at 256 MiB. The reconstructed output
-is a STORE ZIP for macOS, the original uncompressed tar for Linux, the signed
-APK for Android, and the new executable bytes for binary mode.
+The publisher uses the current signed live release as its first baseline and
+(after 0.2.3) up to `--delta-window <1..=16>` (default `8`) total baselines.
+After generating the live (`N-1`) delta, when `--delta-window` is greater than
+`1` and delta budget remains, both S3/R2 and GitHub Releases try reading an
+Ed25519-signed `history-<os>-<arch>.json` sidecar in the same directory within
+the remaining `--delta-deadline-sec` budget (degrading gracefully to the live
+baseline alone on 404, timeout, or invalid signatures). Pass `--delta-window 1`
+to restrict generation to the live baseline only without reading or writing
+`history-<os>-<arch>.json`.
+It verifies each baseline archive against its signed size and SHA-256 before
+reading it, prepares the new target archive once per publish (caching inflated
+new APK entries up to 256 MiB across baselines in `android-apk` mode), skips
+failed or missing baselines fail-open, and stops older baselines while keeping
+already verified deltas if `--delta-deadline-sec` expires. The old download is
+capped at 128 MiB, and the old installed bytes and reconstructed output are each
+capped at 256 MiB. The reconstructed output is a STORE ZIP for macOS, the
+original uncompressed tar for Linux, the signed APK for Android, and the new
+executable bytes for binary mode. After public verification of
+`latest-<os>-<arch>.json`, S3/R2 publishes with `--delta-window > 1` update
+`history-<os>-<arch>.json` (`Cache-Control: no-cache, max-age=0`, retaining up
+to 16 recent builds) using conditional writes only (`If-None-Match: *` when
+absent or `If-Match` with a strong loaded ETag, 10 s timeout), skipping the
+update if the earlier history read failed or returned a missing/weak ETag so a
+transient error never overwrites an existing index, and logging a warning
+fail-open if the upload fails.
 
-The publisher uploads the full archive first and verifies the delta at its
+The publisher uploads the full archive first and verifies each delta at its
 public URL before signing and mirroring its `raw` and `deltas` metadata.
-If any delta step fails, the publisher logs a warning to stderr and publishes
-the full archive alone. `--delta-deadline-sec` sets the soft phase budget
+If a baseline's delta step fails, the publisher logs a warning to stderr and
+skips that baseline while keeping other verified deltas; if no baseline
+succeeds, it publishes the full archive alone. `--delta-deadline-sec` sets the soft phase budget
 (default 30 seconds), covering both delta generation and APK applier replay
 verification (increase it for large APKs verified under a JVM); applier
 stdout/stderr capture is capped at 1 MiB. Network operations use the remaining budget. Encoding
@@ -155,9 +178,14 @@ already signed delta selection and verify the live manifest.
 For the first publish with a new signing key on either backend, set
 `PION_RELEASE_ED25519_SEED` and `--expected-pubkey` to the new key pair.
 Pass the old base64-encoded public key as `--prev-pubkey` to authenticate the
-current manifest and preserve its build watermark. The newly signed manifest
-and its public readback are verified with the new key alone. Omit
-`--prev-pubkey` once the new key signs the live manifest.
+current manifest (and any signed `history-<os>-<arch>.json` sidecar) and
+preserve the build watermark. The newly signed manifest and its public readback
+are verified with the new key alone. Keep `--prev-pubkey` until both
+`latest-<os>-<arch>.json` and `history-<os>-<arch>.json` have been re-signed by
+the new key (for example, if a publish skipped or failed updating the history
+sidecar due to a 412/500/timeout, missing/weak ETag, or `--delta-window 1`, do
+not remove `--prev-pubkey` until a subsequent publish re-signs the sidecar, or
+delete the stale sidecar if retiring the old key).
 
 ## Verification
 

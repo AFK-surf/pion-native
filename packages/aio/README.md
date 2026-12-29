@@ -200,7 +200,7 @@ pub fn save(io : aio::Io, dir : String, data : Bytes) -> Result[Unit, aio::IoErr
 
 `delete_file`, `delete_dir`, `rename`, `create_dir`, `create_dir_path` (with all above it), `stat_file` and `list_dir` take a
 path: absolute, or from where the program runs. `stat(f)` asks about a file that is open. Once one of these has begun, a
-cancel does not break it off. With `Fibers` they do not hold up the other tasks.
+cancel does not break it off. With `Fibers` they do not hold up the other tasks, nor does `open_file` (after 0.15.0).
 
 ## Addresses and datagrams
 
@@ -483,6 +483,13 @@ own `Channel`, `Mutex`, `scope` and `sleep_ms`. On Linux and macOS, `Auto` takes
   others go to a thread even when they are in memory. To ask at once takes a descriptor for a moment. Kernels without a fix of July 2024
   (it is in Linux 6.10, 6.6.39, 6.1.98 and 5.15.163) tell whoever watches the file or its directory with inotify that it was opened and
   closed (`IN_OPEN`, `IN_CLOSE_NOWRITE`). So a program that calls `stat_file` for a file each time it hears that goes round for ever there.
+- `open_file` goes to those threads as well (after 0.15.0), since to open or make a file can take seconds while the disk is busy. Only on
+  Linux, and only to read, a task opens at once what the system has in memory. The rules are those of `stat_file` but for one: whether the
+  file lies on this machine shows only once it is open. So the first one on NFS, SMB or FUSE may hold up the others for as long as the server
+  takes; after it only one in 64 is tried at once. With `write` a thread opens each file, since it may have to be made. An `Io` has 32 of
+  those threads at most, for all its files and names together. So no more than 32 files are opened at a time that way, however many tasks
+  ask for one. And while 32 tasks wait for a server that does not answer, whatever else needs such a thread waits too, also for a file on
+  this machine. So give the files of such a server an `Io` of their own.
 - A task has its stack from its first step to its last, so ten thousand that never wait need one, for all of them. Whoever
   starts a task may let others go first, once 64 it started have not begun.
   A thread keeps up to 64 idle stacks once others have gone unused for a while.
@@ -667,7 +674,7 @@ it, beside what stands above:
 - **What Windows keeps for a thread does not go along** when a task goes on at another one: a mutex of `CreateMutex` belongs to the
   thread that took it, COM is opened for each thread, and the messages of a window come to the thread that made it. Put the calls that belong
   together, with the waits between them, into `aio::on_one_thread`, or name `Fibers` and open with `cores=1`.
-- Windows Server 2025 is what the tests run on (it is the same build as Windows 11 24H2); Windows Server 2022 passed them too, on 27 December 2026. **Windows 10 was never tried, and Windows 11 itself only on Arm.** There a program for x86-64 runs by an emulator, and `Auto` [never takes `Fibers`](#pion_aio_tasks) then: so it did on 29 December 2026. In a program for arm64, which nobody tried yet, `open` answers `Unsupported`.
+- Windows Server 2025 is what the tests run on (it is the same build as Windows 11 24H2); Windows Server 2022 passed them too, on 27 December 2026. **Windows 10 was never tried, and Windows 11 itself only on Arm.** There a program for x86-64 runs by an emulator, where `Auto` [never takes `Fibers`](#pion_aio_tasks): on 29 December 2026 it gave each task a thread. In a program for arm64, which nobody tried yet, `open` answers `Unsupported`.
 - **MinGW or MSVC** (since 0.14.1; before, MinGW alone). A program that clang compiles for MSVC and `lld-link` links has `Fibers` and this
   library's own `Channel` as well, [with `link.exe`](#fibers) it has neither. Every number here is of programs by MinGW; with
   MSVC nothing was measured. `lld-link` leaves out what the functions are called, so `io.tasks()` shows addresses there. Set

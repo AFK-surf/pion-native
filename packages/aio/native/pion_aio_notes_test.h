@@ -406,8 +406,8 @@ static void test_notes_unasked(int64_t io) {
 }
 /* The home is asked to let go of a socket just as that is closed: right before (26) it still drops the note, but right behind it (27)
  * none, since that number may be another one's by then. And what comes for that one later counts for nothing for the next in its slot. */
-static int64_t g_goes;
-static int32_t g_goes_at;
+static _Atomic int64_t g_goes;
+static _Atomic int32_t g_goes_at;
 static void asked_late(int32_t at) {
   if (at != g_goes_at || !g_goes) return;
   pion_aio_test_note(g_goes, 1 << 30 /* NOTE_LEAVE */);

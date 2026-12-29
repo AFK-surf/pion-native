@@ -611,7 +611,7 @@ static _Thread_local group *t_holds; /* of a task's thread: the group that waits
 #ifdef PION_AIO_TESTING
 /* 0: a task is about to go on the list of a wait, 1: about to stop; 2: somebody is about to cancel one; 12: the system has
  * been asked, and the task is about to stop; 13: it answered, and the task has not gone on yet; 14: whoever looks for one to
- * wake at a `Channel` knows who is on its way; 19: a thread is about to be called for the tasks of another one, 17: it came
+ * wake at a `Channel` knows who is on its way; 15: a thread was just told of one that others woke; 19: a thread is about to be called for the tasks of another one, 17: it came
  * and is about to look for them, 18: the system had none; 20: a thread has seen the next one in its ring and not taken it yet,
  * 21: or another one that takes half of them; 22: somebody is about to wait at what a parent has, too, and may lack its bell
  * yet, 23: or to ask for an address; 24: a thread has just looked whom others woke; 25: on Windows a task is about to wait for a
@@ -619,7 +619,8 @@ static _Thread_local group *t_holds; /* of a task's thread: the group that waits
  * 28: a task is in the middle of asking what the system knows of a name; 29: a thread that was hired begins, 30: and is there, but has
  * not looked for anything yet; 31: the system is about to stop all other threads for a moment; 32: one saw that a channel takes its lock, and does not have that yet;
  * 33: a thread has waited in the middle of a release, and is inside again; 34: a call of one that is bound has looked at the clock as it came in, and now asks
- * whether the others are to go; 35: one that goes on has just given the others away. What others do right then is what the tests are after. */
+ * whether the others are to go; 35: one that goes on has just given the others away; 36: a file is about to be opened, by whoever does it for a task if that is
+ * not done at once. What others do right then is what the tests are after. */
 static void (*_Atomic g_gap)(int32_t);
 void pion_aio_test_gap(void (*f)(int32_t));
 void pion_aio_test_gap(void (*f)(int32_t)) { atomic_store(&g_gap, f); }
@@ -1433,30 +1434,40 @@ static int open_listener(io_t *io, const struct sockaddr *a, socklen_t len) {
   close(fd);
   return e;
 }
-static int open_path(io_t *io, const char *name, int write, int *direct) {
-  (void)io;
-  int fd, tries = 0, how = O_CLOEXEC | O_NONBLOCK | (write ? O_RDWR | O_CREAT : O_RDONLY); /* O_NONBLOCK: a pipe must not hold up `open` */
-#ifndef __APPLE__
-  if (*direct) how |= O_DIRECT;
-#endif
-  do fd = open(name, how, 0666);
-  while (fd < 0 && (errno == EINTR || (!tries++ && rings_give_way(errno))));
-  if (fd < 0) return -errno;
-  struct stat st;
-  int32_t e = fstat(fd, &st) ? -errno : S_ISREG(st.st_mode) ? 0 : S_ISDIR(st.st_mode) ? -EISDIR : INVALID;
-#ifdef __APPLE__ /* nothing here could tell how long a block device is */
-  if (!e && *direct && fcntl(fd, F_NOCACHE, 1) < 0) e = -errno;
+/* O_NONBLOCK: a pipe must not hold up `open`. O_TRUNC empties a file and nothing else, and not one that it has just made. Of one that was emptied ext4 and
+ * btrfs think that it is being written anew, and begin to write it to the disk as it is closed: with `ftruncate` behind `open` they did that with each new file. */
+static int opens_with(int write, int direct) {
+  int how = O_CLOEXEC | O_NONBLOCK | (write ? O_RDWR | O_CREAT : O_RDONLY) | (write & 2 ? O_TRUNC : 0);
+#ifdef __APPLE__
+  (void)direct; /* see `opened` */
 #else
-  if (e == INVALID && S_ISBLK(st.st_mode)) e = 0;
+  if (direct) how |= O_DIRECT;
 #endif
-  if (!e && (write & 2) && S_ISREG(st.st_mode)) {
-    int r;
-    do r = ftruncate(fd, 0);
-    while (r < 0 && errno == EINTR);
-    if (r < 0) e = -errno;
-  }
+  return how;
+}
+/* What was just opened, and is such a thing as `mode` says. Anything else than a file is closed again: -errno. */
+static int opened(int fd, mode_t mode, int direct) {
+  int32_t e = S_ISREG(mode) ? 0 : S_ISDIR(mode) ? -EISDIR : INVALID;
+#ifdef __APPLE__ /* nothing here could tell how long a block device is */
+  if (!e && direct && fcntl(fd, F_NOCACHE, 1) < 0) e = -errno;
+#else
+  (void)direct;
+  if (S_ISBLK(mode)) e = 0;
+#endif
   if (!e) e = settle(fd);
   if (!e) return fd;
+  close(fd);
+  return e;
+}
+static int open_path(io_t *io, const char *name, int write, int *direct) {
+  (void)io;
+  struct stat st;
+  int fd, tries = 0;
+  do fd = open(name, opens_with(write, *direct), 0666);
+  while (fd < 0 && (errno == EINTR || (!tries++ && rings_give_way(errno))));
+  if (fd < 0) return -errno;
+  if (!fstat(fd, &st)) return opened(fd, st.st_mode, *direct);
+  int32_t e = -errno;
   close(fd);
   return e;
 }
@@ -4358,25 +4369,6 @@ int64_t pion_aio_connect(int64_t io, const void *host, int32_t len, int32_t port
   }
   freeaddrinfo(all);
   return r;
-}
-int64_t pion_aio_open_file(int64_t io, const void *path, int32_t len, int32_t direct, int32_t write) {
-  char name[4096];
-  int32_t e = real_io(io);
-  if (e) return e;
-  if (len <= 0 || memchr(path, 0, (size_t)len) || write == 2 || (write & ~3)) return INVALID;
-  if (len >= (int32_t)sizeof name) return -ENAMETOOLONG;
-  memcpy(name, path, (size_t)len);
-  name[len] = 0;
-  slot *si = pin(io, K_IO);
-  if (!si) return CLOSED;
-  int past_cache = direct != 0, fd = open_path(si->p, name, write, &past_cache);
-  unpin(si);
-  if (fd < 0) return fd;
-  int64_t h = slot_new(K_FILE, io, fd, NULL, 1);
-  if (h < 0) { file_close(fd); return h; }
-  slot_at(h)->direct = (uint8_t)past_cache;
-  unpin(slot_at(h));
-  return h;
 }
 
 #include "pion_aio_path.h"

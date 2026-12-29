@@ -174,11 +174,15 @@ static void test_fork_own(void) {
 }
 
 /* The threads that an `Io` has for files and names are not there, and to wait there ends the child (`test_fork_tasks`). So what goes to one of these elsewhere the
- * task does by itself there: a write behind one that waited, `sync` and each name. So does it what a direct file is asked, for which it would wait in the kernel. */
+ * task does by itself there: a file to open, a write behind one that waited, `sync` and each name. So does it what a direct file is asked, for which it would wait
+ * in the kernel. */
 static void files_there(int64_t io) {
   enum { SECTOR = 4096 };
   int32_t len = (int32_t)strlen(g_path), aside = pion_aio_test_asides();
-  int64_t f = pion_aio_open_file(io, g_path, len, 0, 1), direct = pion_aio_open_file(io, g_path, len, 1, 0);
+  int64_t f = pion_aio_open_file(io, g_path, len, 0, 1), direct;
+  IS(pion_aio_test_asides() - aside, 1);
+  direct = pion_aio_open_file(io, g_path, len, 1, 0);
+  aside = pion_aio_test_asides();
   uint8_t *p = aligned(SECTOR);
   CHECK(f > 0 && p);
   pion_aio_test_at_once(1, 1); /* a write that is done at once waits for 1 ms and does nothing else, and behind the second one they go to the pool for a while */
@@ -455,7 +459,7 @@ static void test_fork_tasks(void) {
   waits_end();
 }
 /* Another thread has just woken a task here, and is not done with that yet: the child leaves its group all the same. */
-static struct { chan *c; int64_t io, got; fjob j; _Atomic int32_t rang, forked; } g_rung;
+static struct { chan *c; int64_t io, got; fjob j; _Atomic int32_t goes, rang, forked; } g_rung;
 static void stays_at_it(int32_t at) {
   if (at != 15) return;
   g_rung.rang = 1;
@@ -514,6 +518,62 @@ static void test_fork_woken(void) {
   got_seven();
   pion_rc_dec(g_rung.c);
   IS(pion_aio_shutdown(j.io), 0);
+}
+/* What another thread does for a task here while this one forks comes too late for the child: a file is not open there, and its number may be that of one of the child's own. So there the task
+ * waits on, as if nobody had woken it, and in the parent it goes on. */
+int32_t pion_aio_test_posted(void);
+static void others_go_on(void) { /* until that task is woken */
+  IS(pion_aio_test_posted(), 0);
+  g_rung.goes = 1;
+  UNTIL(pion_aio_test_posted());
+}
+static void opens_amid(int32_t at) { /* a thread of the pool */
+  if (at == 36) UNTIL(g_rung.goes);
+}
+static void *says_seven_amid(void *p) {
+  UNTIL(g_rung.goes);
+  return says_seven(p);
+}
+static void opens_there(fjob *j) {
+  g_rung.got = pion_aio_open_file(j->io, g_path, (int32_t)strlen(g_path), 0, 1);
+  pion_aio_close(j->io, g_rung.got);
+}
+static void waits_on(void) {
+  for (int i = 0; i < 100; i++) IS(pion_aio_check(g_rung.io), 0);
+  IS(g_rung.got, 0);
+}
+static void forks_amid(fjob *j) { /* `a`: what the other one waits for is a file, not a value */
+  pthread_t t;
+  IS(pion_aio_sleep(j->io, 1), 0); /* so that one waits */
+  if (!j->a) CHECK(!pthread_create(&t, NULL, says_seven_amid, NULL));
+  IS(pion_aio_test_alone(), 0);
+  g_amid_fork = others_go_on;
+  pid_t child = forks();
+  g_amid_fork = NULL;
+  child_does(child, waits_on);
+  if (!j->a) CHECK(!pthread_join(t, NULL));
+}
+static void test_fork_amid(void) {
+  pion_aio_test_takes(0); /* else the other one may be at another thread by then */
+  pion_aio_test_gap(opens_amid);
+  for (int i = 0; i < 4; i++) {
+    fjob j = {.f = forks_amid, .io = pion_aio_open(i < 2 ? PION_AIO_FIBERS : PION_AIO_AUTO, 10), .a = i % 2};
+    CHECK(j.io > 0);
+    g_rung.c = CHAN(1);
+    g_rung.io = j.io;
+    g_rung.got = 0;
+    g_rung.goes = 0;
+    g_rung.j = (fjob){.f = j.a ? opens_there : gets_seven_there, .io = j.io};
+    IS(pion_aio_group_enter(j.io), 0);
+    fgo(&g_rung.j);
+    fgo(&j);
+    pion_aio_group_exit();
+    CHECK(j.a ? g_rung.got > 0 : g_rung.got == 7);
+    pion_rc_dec(g_rung.c);
+    IS(pion_aio_shutdown(j.io), 0);
+  }
+  pion_aio_test_gap(NULL);
+  pion_aio_test_takes(1);
 }
 /* The first time that a thread asks the kernel there ends the child (`test_fork_tasks`). So no look does, however many calls it makes that never wait. Nor does it count
  * there that its turns take long, when each look would ask (`stall_watch`): neither what it was told before the `fork`, nor does the child's own `stall_watch` tell it so,
@@ -950,7 +1010,7 @@ static void test_fork_closing(void) {
 }
 /* Somebody is about to wait and has no bell yet that a `close` could ring: one that comes just then is seen all the same, and the
  * number stays that of the socket for as long as the system may be given it. */
-static struct { int64_t c; int fd, at; pid_t pid; _Atomic int32_t there, on; } g_then;
+static struct { _Atomic int64_t c; int fd; _Atomic int at; pid_t pid; _Atomic int32_t there, on; } g_then;
 static _Thread_local int t_stays;
 static void closes_then(int32_t at) {
   int64_t c = g_then.c;
@@ -1180,6 +1240,67 @@ static void test_fork_any_time(void) {
   g_any.over = 1;
   for (int i = 0; i < 3; i++) CHECK(!pthread_join(t[i], NULL));
 }
+/* While threads of the pool open files for the other tasks here: a copy that goes on in the child has its own one. Each is as long as `a` says. There a copy never ends: that takes the
+ * lock of this `Io`, and whoever had it at the `fork` is not there to let go of it. */
+static pid_t g_parent;
+static char *as_long(char *name, int64_t size) {
+  snprintf(name, sizeof g_path + 20, "%s.%d", g_path, (int)size);
+  return name;
+}
+static void opens_its_own(fjob *j) {
+  char name[sizeof g_path + 20];
+  int32_t len = (int32_t)strlen(as_long(name, j->a));
+  do {
+    int64_t st[7], f = pion_aio_open_file(j->io, name, len, 0, 1);
+    CHECK(f > 0);
+    IS(pion_aio_stat(j->io, f, st), 0);
+    IS(st[1], j->a);
+    pion_aio_close(j->io, f);
+    while (getpid() != g_parent) (void)pion_aio_check(j->io);
+  } while (!g_any.over);
+}
+static void opens_some(void) {
+  int fds[8];
+  int64_t io = pion_aio_open(PION_AIO_AUTO, 4);
+  CHECK(io > 0);
+  for (int i = 0; i < 8; i++) CHECK((fds[i] = open(g_path, O_RDONLY | O_CLOEXEC)) >= 0);
+  for (int i = 0; i < 100; i++) IS(pion_aio_check(io), 0);
+  for (int i = 0; i < 8; i++) CHECK(!close(fds[i]));
+}
+static void forks_often(fjob *j) {
+  int had_others = 0;
+  for (int i = 0; i < 20; i++) {
+    IS(pion_aio_sleep(j->io, 1), 0);
+    had_others += !pion_aio_test_alone();
+    pid_t child = fork();
+    CHECK(child >= 0);
+    child_does(child, opens_some);
+  }
+  g_any.over = 1;
+  CHECK(had_others);
+}
+static void test_fork_opens(void) {
+  enum { OPEN = 64, FILES = 16 };
+  char name[sizeof g_path + 20];
+  int64_t io = pion_aio_open(PION_AIO_AUTO, OPEN + 1);
+  fjob j[OPEN], forker = {.f = forks_often, .io = io};
+  CHECK(io > 0);
+  g_parent = getpid();
+  g_any.over = 0;
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < FILES; i++) {
+    int fd = open(as_long(name, 100 + i), O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
+    CHECK(fd >= 0 && !ftruncate(fd, 100 + i) && !close(fd));
+  }
+  for (int i = 0; i < OPEN; i++) {
+    j[i] = (fjob){.f = opens_its_own, .io = io, .a = 100 + i % FILES};
+    fgo(&j[i]);
+  }
+  fgo(&forker);
+  pion_aio_group_exit();
+  for (int i = 0; i < FILES; i++) CHECK(!unlink(as_long(name, 100 + i)));
+  IS(pion_aio_shutdown(io), 0);
+}
 #endif
 static void test_forks(void) {
   RUN(test_fork_locks());
@@ -1201,6 +1322,7 @@ static void test_forks(void) {
   RUN(test_told_nobody());
   RUN(test_fork_told());
   RUN(test_fork_woken());
+  RUN(test_fork_amid());
   RUN(test_fork_long());
   RUN(test_fork_took_long());
 #ifdef __linux__
@@ -1210,5 +1332,6 @@ static void test_forks(void) {
 #endif
 #if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
   RUN(test_fork_any_time());
+  RUN(test_fork_opens());
 #endif
 }

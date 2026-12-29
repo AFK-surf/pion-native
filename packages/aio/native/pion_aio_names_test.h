@@ -39,6 +39,22 @@ static int set_time(const char *name, int old) {
   return utimensat(AT_FDCWD, name, t, 0);
 #endif
 }
+#ifndef _WIN32
+/* What a file was opened with. That something of it is missing shows only once the program starts another one, or reads what is not on the disk.
+ * macOS leaves O_NONBLOCK as it is, see `settle`, and takes no notice of it for a file. */
+static void opened_as(int64_t io, const char *name, int32_t direct, int32_t write) {
+  int64_t f = pion_aio_open_file(io, name, (int32_t)strlen(name), direct, write);
+  if (direct && f == -EINVAL) return; /* a file system without `O_DIRECT` */
+  CHECK(f > 0);
+  IS(fcntl(pion_aio_test_fd(f), F_GETFD), FD_CLOEXEC);
+#ifdef __linux__
+  int how = fcntl(pion_aio_test_fd(f), F_GETFL);
+  CHECK(!(how & O_NONBLOCK));
+  IS((how & O_DIRECT) != 0, direct);
+#endif
+  pion_aio_close(io, f);
+}
+#endif
 static void names_calls(int64_t io) {
   static _Atomic int nth;
   char base[600], a[700], b[700], deep[700];
@@ -90,6 +106,23 @@ static void names_calls(int64_t io) {
   }
   IS(count_names(io, base, "\xc3\xa9\xe4\xb8\xad", &kind), 2);
   IS(kind, 0);
+  for (int empty = 0; empty < 2; empty++) { /* what is written anew is empty first, and counts as changed even if it was empty before */
+    IS(set_time(a, 1), 0);
+    f = pion_aio_open_file(io, a, (int32_t)strlen(a), 0, 1);
+    CHECK(f > 0);
+    IS(pion_aio_stat(io, f, st), 0);
+    CHECK(st[1] == (empty ? 0 : 5) && st[2] < 0);
+    pion_aio_close(io, f);
+    f = pion_aio_open_file(io, a, (int32_t)strlen(a), 0, 3);
+    CHECK(f > 0);
+    IS(pion_aio_stat(io, f, st), 0);
+    IS(st[1], 0);
+#ifndef _WIN32 /* there it stays as it was if it was empty */
+    CHECK(st[2] / 1000000000 > now - 3600);
+#endif
+    if (empty) IS(pion_aio_write_at(io, f, 0, "12345", 5), 0);
+    pion_aio_close(io, f);
+  }
 
   f = pion_aio_open_file(io, b, (int32_t)strlen(b), 0, 1);
   CHECK(f > 0);
@@ -111,6 +144,7 @@ static void names_calls(int64_t io) {
   IS(on_path(io, PION_AIO_DELETE_DIR, b, "", NULL), -ENOTDIR);
 #ifndef _WIN32
   snprintf(a, sizeof a, "%s/link", base);
+  for (int how = 0; how < 4; how++) opened_as(io, b, how & 1, how >> 1);
   CHECK(!symlink("one", a));
   IS(kind_at(io, a, 1), 1);
   IS(kind_at(io, a, 0), 2);
@@ -119,6 +153,7 @@ static void names_calls(int64_t io) {
   IS(on_path(io, PION_AIO_DELETE_FILE, a, "", NULL), 0); /* the link, not the directory */
   CHECK(!mkfifo(a, 0600));
   IS(kind_at(io, a, 1), 3); /* and that waits for nobody */
+  for (int write = 0; write < 2; write++) IS(pion_aio_open_file(io, a, (int32_t)strlen(a), 0, write), PION_AIO_E_INVALID); /* nor does this */
   IS(on_path(io, PION_AIO_DELETE_FILE, a, "", NULL), 0);
 #endif
   IS(on_path(io, PION_AIO_DELETE_FILE, b, "", NULL), 0);
@@ -146,6 +181,7 @@ static void names_calls(int64_t io) {
   memset(huge, 'x', 4096);
   IS(on_path(io, PION_AIO_MAKE_DIR, huge, "", NULL), -ENAMETOOLONG);
   IS(on_path(io, PION_AIO_RENAME, base, huge, NULL), -ENAMETOOLONG);
+  IS(pion_aio_open_file(io, huge, 4096, 0, 1), -ENAMETOOLONG);
   free(huge);
   IS(on_path(io, PION_AIO_MAKE_DIR, "", "", NULL), PION_AIO_E_INVALID);
   IS(on_path(io, PION_AIO_RENAME, base, "", NULL), PION_AIO_E_INVALID);
@@ -153,6 +189,13 @@ static void names_calls(int64_t io) {
   IS(on_path(io, 0, base, "", NULL), PION_AIO_E_INVALID);
   IS(on_path(io, PION_AIO_LIST, base, "", NULL), PION_AIO_E_INVALID); /* has a call of its own */
   IS(on_path(io + 1, PION_AIO_MAKE_DIR, base, "", NULL), PION_AIO_E_CLOSED);
+  for (int write = 0; write < 4; write += write ? 2 : 1) {
+    IS(pion_aio_open_file(io, "", 0, 0, write), PION_AIO_E_INVALID);
+    IS(pion_aio_open_file(io, "a\0b", 3, 0, write), PION_AIO_E_INVALID);
+    IS(pion_aio_open_file(io, a, (int32_t)strlen(a), 0, write), -ENOENT); /* what it would lie in is gone */
+    IS(pion_aio_open_file(io, ".", 1, 0, write), -EISDIR);
+    IS(pion_aio_open_file(io + 1, a, (int32_t)strlen(a), 0, write), PION_AIO_E_CLOSED);
+  }
 }
 
 typedef struct { int64_t n[4], cut; } from_t;
@@ -350,6 +393,44 @@ static void *shuts_it(void *p) {
   IS(pion_aio_shutdown(j->io), 0);
   return NULL;
 }
+/* Until nobody gets a new handle of an `Io` that another thread shuts down: it says so before it closes what there is, and `l` is open until then. Many calls
+ * answer `Closed` earlier, so that is no sign of it. This waits with the whole thread. */
+static void until_over(int64_t io, int64_t l) { UNTIL(pion_aio_port(io, l) == PION_AIO_E_CLOSED); }
+/* Whoever opens a file is not through before the `Io` is shut down: then nobody gets it, and it is closed again. */
+void pion_aio_test_gap(void (*f)(int32_t));
+static _Atomic int64_t g_opens_of, g_open_until;
+static void is_too_late(int32_t at) { if (at == 36) until_over(atomic_load(&g_opens_of), atomic_load(&g_open_until)); }
+static void opens_for_nobody(void *v) {
+  job *j = v;
+  j->step = 1;
+  j->got[0] = pion_aio_open_file(j->io, g_path, (int32_t)strlen(g_path), 0, 1);
+}
+static void test_opens_too_late(void) {
+#ifndef _WIN32
+  int fds = 0;
+#endif
+  for (int i = 0; i < 3; i++) {
+    int64_t io = io_open(4), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+    CHECK(l > 0);
+    job j = {0};
+    pthread_t t;
+    atomic_store(&g_opens_of, io);
+    atomic_store(&g_open_until, l);
+    pion_aio_test_gap(is_too_late);
+    IS(pion_aio_group_enter(io), 0);
+    go(&j, io, opens_for_nobody, 0, 0);
+    CHECK(!pthread_create(&t, NULL, shuts_it, &j));
+    done_with(&j);
+    pion_aio_group_exit();
+    CHECK(!pthread_join(t, NULL));
+    pion_aio_test_gap(NULL);
+    IS(j.got[0], PION_AIO_E_CLOSED);
+#ifndef _WIN32 /* there a thread that is over may still count */
+    if (i > 1) IS(count_fds(), fds); /* a ring of the first one may be kept */
+    fds = count_fds();
+#endif
+  }
+}
 static void test_names_and_datagrams(int64_t io) {
   int64_t a[4];
   names_calls(io);
@@ -358,6 +439,7 @@ static void test_names_and_datagrams(int64_t io) {
   udp_no_memory(io);
   both_kinds(io);
   if (g_mode == PION_AIO_SINGLE) return; /* no task runs beside another one there */
+  RUN(test_opens_too_late());
   IS(pion_aio_group_enter(io), 0);
   for (int i = 0; i < 60; i++) {
     job j = {0};

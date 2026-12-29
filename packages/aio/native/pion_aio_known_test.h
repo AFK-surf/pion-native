@@ -1,5 +1,6 @@
 /* Names that the system knows from memory, on Linux: for those a task of `Fibers` asks by itself, in a third of the time. It has to be told what `stat`
- * says, and where the system would have to wait, or only knows what may be old by now, another thread asks. A part of `pion_aio_test.c`, included once. */
+ * says, and where the system would have to wait, or only knows what may be old by now, another thread asks. A file with such a name it opens by itself, to
+ * read. A part of `pion_aio_test.c`, included once. */
 #include <linux/fuse.h>
 #include <linux/openat2.h>
 #include <sys/uio.h>
@@ -39,6 +40,20 @@ static int asks_name(int64_t io, const char *name, int32_t follow) {
   CHECK(asked == 0 || asked == 1);
   return asked;
 }
+/* The same with a file to read: what `open` says, and it is the one that the name leads to. */
+static int opens_name(int64_t io, const char *name) {
+  int64_t want[7], got[7];
+  int32_t e = stat_says(name, 1, want), before = pion_aio_test_asides();
+  int64_t f = pion_aio_open_file(io, name, (int32_t)strlen(name), 0, 0);
+  int asked = pion_aio_test_asides() - before;
+  CHECK(asked == 0 || asked == 1);
+  if (e || want[0] == 1) { IS(f, e ? e : -EISDIR); return asked; }
+  CHECK(f > 0);
+  IS(pion_aio_stat(io, f, got), 0);
+  IS(got[5], want[5]);
+  pion_aio_close(io, f);
+  return asked;
+}
 /* `kept`: a file system on this machine has all that it takes in memory. That there is no such name not each of them does. */
 static const struct { const char *name; int32_t follow, kept; } g_names[] = {
     {"file", 1, 1}, {"file", 0, 1}, {"", 1, 1}, {"link", 1, 1}, {"link", 0, 1}, {"loose", 0, 1}, {"file/", 1, 1}, {"circle", 0, 1}, {"circle", 1, 1},
@@ -49,20 +64,23 @@ static void asks_for_known(fjob *j) {
   char name[400];
   snprintf(name, sizeof name, "%s/file", g_known);
   int tells = can_be_known(name);
-  pion_aio_test_refuse_names(0);
   for (int round = 0;; round++) {
-    int bad = -1, could = 0, asked = 0;
-    for (int i = 0; i < (int)(sizeof g_names / sizeof *g_names) && bad < 0; i++) {
-      snprintf(name, sizeof name, "%s/%s", g_known, g_names[i].name);
-      (void)stat_says(name, g_names[i].follow, (int64_t[7]){0}); /* so that it lies there */
-      could = is_known(name, g_names[i].follow);
-      asked = asks_name(j->io, name, g_names[i].follow);
-      if (could == MAY_BE_OLD || could == NO_SUCH_CALL) IS(asked, 1);
-      else if (tells == KNOWN && g_names[i].kept ? could != KNOWN || asked : asked != (could != KNOWN)) bad = i;
+    int bad = -1, could = 0, asked = 0, opens = 0;
+    pion_aio_test_refuse_names(0);
+    for (int i = 0; i < 2 * (int)(sizeof g_names / sizeof *g_names) && bad < 0; i++) {
+      const int follow = g_names[i / 2].follow;
+      if ((opens = i & 1) && !follow) continue; /* there is no way to open a link */
+      snprintf(name, sizeof name, "%s/%s", g_known, g_names[i / 2].name);
+      (void)stat_says(name, follow, (int64_t[7]){0}); /* so that it lies there */
+      could = is_known(name, follow);
+      asked = opens ? opens_name(j->io, name) : asks_name(j->io, name, follow);
+      if (could == NO_SUCH_CALL || (could == MAY_BE_OLD && !opens)) IS(asked, 1);
+      else if (could == MAY_BE_OLD) continue; /* the first one is open before that is known */
+      else if (tells == KNOWN && g_names[i / 2].kept ? could != KNOWN || asked : asked != (could != KNOWN)) bad = i / 2;
     }
     if (bad < 0) break;
-    SAY_WHY(round == 1000, "of \"%s\" the system could %stell from memory, and another thread was %sasked\n",
-            g_names[bad].name, could == KNOWN ? "" : "not ", asked ? "" : "not ");
+    SAY_WHY(round == 1000, "of \"%s\" the system could %stell from memory, and another thread was %sasked%s\n",
+            g_names[bad].name, could == KNOWN ? "" : "not ", asked ? "" : "not ", opens ? " to open it" : "");
   }
   int could = is_known("/proc", 1), before = pion_aio_test_asides();
   IS(kind_at(j->io, "/proc", 1), 1);
@@ -72,15 +90,19 @@ static void asks_for_known(fjob *j) {
   for (int i = 0; i < 2 * (int)(sizeof refusals / sizeof *refusals); i++) {
     pion_aio_test_refuse_names(i & 1 ? -refusals[i / 2] : refusals[i / 2]);
     IS(asks_name(j->io, name, 1), 1);
+    IS(opens_name(j->io, name), 1);
   }
   pion_aio_test_refuse_names(0);
   j->got = tells;
 }
 static _Atomic int g_had_a_turn;
 static void asks_until_then(fjob *j) {
+  char name[400];
+  snprintf(name, sizeof name, "%s/file", g_known);
   for (int asked = 0; !atomic_load(&g_had_a_turn); asked++) {
     CHECK(asked < 100); /* without a bound the other one would have its turn as soon as the system once does not know */
-    IS(kind_at(j->io, g_known, 1), 1);
+    if (j->nth < 2) IS(j->nth ? pion_aio_open_file(j->io, g_known, (int32_t)strlen(g_known), 0, 0) : kind_at(j->io, g_known, 1), j->nth ? -EISDIR : 1);
+    else (void)opens_name(j->io, name);
   }
 }
 static void has_a_turn(fjob *j) {
@@ -107,24 +129,35 @@ static void asks_in_vain(fjob *j) {
     SAY_WHY(round == 100, "%d looks for 192 names in vain, then %d of 64 that it knows went to a thread, and %d behind 7 more\n", looks, unseen, again);
   }
 }
-/* What the system knows is said behind all that any call says first: that the task was canceled, that the `Io` is over, or a fake one, which has no names. */
+/* What the system knows is said behind all that any call says first: that the task was canceled, that the `Io` is over, or a fake one, which has no names. To
+ * open a file does not ask whether the task was canceled. */
 static void asks_in_order(fjob *j) {
   int64_t st[7];
   const int64_t ios[] = {j->io, j->io, j->a, j->got};
-  static const int32_t want[] = {PION_AIO_E_CANCELED, 0, PION_AIO_E_CLOSED, PION_AIO_E_INVALID};
+  static const int32_t want[] = {PION_AIO_E_CANCELED, 0, PION_AIO_E_CLOSED, PION_AIO_E_INVALID}, opens[] = {-EISDIR, -EISDIR, PION_AIO_E_CLOSED, PION_AIO_E_INVALID};
   pion_aio_test_refuse_names(0);
+  for (int i = 0; i < 4; i++) IS(pion_aio_open_file(ios[i], g_known, (int32_t)strlen(g_known), 0, 0), opens[i]);
   for (int i = 0; i < 4; i++) IS(pion_aio_path(ios[i], PION_AIO_STAT, g_known, (int32_t)strlen(g_known), "", 0, 1, st), want[i]);
 }
 static char g_leaves[400];
-/* The others have their turn before it goes on with what it was told, and it does not ask again behind that: then the system might take its time. */
+/* The others have their turn before it goes on with what it was told, and it does not ask again behind that: then the system might take its time. And what it opened
+ * it has even if the name is gone by then. */
 static void asks_name_once(fjob *j) {
-  int64_t st[7];
+  int64_t st[7], f = 0;
   int before = pion_aio_test_asides();
   pion_aio_test_refuse_names(0);
-  int32_t e = pion_aio_path(j->io, PION_AIO_STAT, g_leaves, (int32_t)strlen(g_leaves), "", 0, 1, st);
-  if (pion_aio_test_asides() != before) return;
+  int32_t e = 0;
+  if (j->nth) f = pion_aio_open_file(j->io, g_leaves, (int32_t)strlen(g_leaves), 0, 0);
+  else e = pion_aio_path(j->io, PION_AIO_STAT, g_leaves, (int32_t)strlen(g_leaves), "", 0, 1, st);
+  if (pion_aio_test_asides() != before) { if (f > 0) pion_aio_close(j->io, f); return; }
   CHECK(atomic_load(&g_had_a_turn));
   IS(e, 0);
+  if (j->nth) {
+    CHECK(f > 0);
+    IS(pion_aio_stat(j->io, f, st), 0);
+    IS(st[6], 0);
+    pion_aio_close(j->io, f);
+  }
   j->got = 1;
 }
 static void deletes_it(fjob *j) {
@@ -146,16 +179,16 @@ static void names_by_turns(int tells) {
   }
   IS(pion_aio_shutdown(fake), 0);
   snprintf(g_leaves, sizeof g_leaves, "%s/leaves", g_known);
-  for (int round = 0, once = tells != KNOWN; !once; round++) {
+  for (int round = 0, done = tells == KNOWN ? 0 : 2; done < 2; round++) {
     SAY_WHY(round == 1000, "the system never knew from memory of a file that was just made\n");
     int fd = open(g_leaves, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
     CHECK(fd >= 0 && !close(fd));
     atomic_store(&g_had_a_turn, 0);
-    fjob j[2] = {{.f = asks_name_once, .io = io}, {.f = deletes_it, .io = io}};
+    fjob j[2] = {{.f = asks_name_once, .io = io, .nth = done}, {.f = deletes_it, .io = io}};
     IS(pion_aio_group_enter(io), 0);
     for (int i = 0; i < 2; i++) fgo(&j[i]);
     pion_aio_group_exit();
-    once = j[0].got != 0;
+    done += j[0].got != 0;
   }
   IS(pion_aio_shutdown(io), 0);
 }
@@ -195,16 +228,20 @@ static void test_names_known(void) {
   pion_aio_group_exit();
   if (j[0].got != KNOWN) printf("names known skipped: here the system tells nothing from memory\n");
   CHECK(j[0].got == KNOWN || !getenv("PION_AIO_REQUIRE_URING")); /* CI knows that it does */
-  atomic_store(&g_had_a_turn, 0);
-  IS(pion_aio_group_enter(io), 0);
-  j[0] = (fjob){.f = asks_until_then, .io = io};
-  j[1] = (fjob){.f = has_a_turn, .io = io};
-  for (int i = 0; i < 2; i++) fgo(&j[i]);
-  pion_aio_group_exit();
+  for (int how = 0; how < 3; how++) {
+    atomic_store(&g_had_a_turn, 0);
+    IS(pion_aio_group_enter(io), 0);
+    j[0] = (fjob){.f = asks_until_then, .io = io, .nth = how};
+    j[1] = (fjob){.f = has_a_turn, .io = io};
+    for (int i = 0; i < 2; i++) fgo(&j[i]);
+    pion_aio_group_exit();
+  }
   IS(count_fds(), fds);
   atomic_store(&g_looks, 0);
   pion_aio_test_gap(counts_looks);
   IS(kind_at(io, g_known, 1), 1);
+  snprintf(name, sizeof name, "%s/file", g_known);
+  IS(opens_name(io, name), 0);
   IS(atomic_load(&g_looks), 0); /* a thread without tasks may wait, so it just asks: that is one call and not three */
   pion_aio_test_gap(NULL);
   IS(pion_aio_shutdown(io), 0);
@@ -223,16 +260,17 @@ static void is_slow(int32_t at) {
 }
 static void asks_slowly(fjob *j) {
   pion_aio_test_refuse_names(0);
-  IS(kind_at(j->io, "/", 1), 1);
+  if (j->nth) IS(pion_aio_open_file(j->io, "/", 1, 0, 0), -EISDIR);
+  else IS(kind_at(j->io, "/", 1), 1);
   CHECK(!pion_aio_test_alone());
 }
-static void test_names_held_up(void) {
+static void test_names_held_up(int opens) {
   if (is_known("/", 1) == NO_SUCH_CALL) return;
   int64_t io = held_open(1), took = pion_aio_test_took(0);
   pion_aio_test_gap(is_slow);
   for (int round = 0; pion_aio_test_took(0) == took; round++) {
     SAY_WHY(round == 1000, "the system was never asked for what it has in memory\n");
-    fjob j[2] = {{.f = asks_slowly, .io = io}, {.f = sets_it, .io = io}};
+    fjob j[2] = {{.f = asks_slowly, .io = io, .nth = opens}, {.f = sets_it, .io = io}};
     atomic_store(&g_alone.set, 0);
     IS(pion_aio_group_enter(io), 0);
     for (int i = 0; i < 2; i++) fgo(&j[i]);
@@ -241,10 +279,69 @@ static void test_names_held_up(void) {
   pion_aio_test_gap(NULL);
   IS(pion_aio_shutdown(io), 0);
 }
+/* One that is bound keeps the others for a file that the system has in memory: to give them away takes longer than to open it. */
+static void opens_bound(fjob *j) {
+  bond b;
+  counts_from(0, 0);
+  binds(j, &b);
+  int64_t gave = pion_aio_test_took(2);
+  pion_aio_test_refuse_names(0);
+  if (!opens_name(j->io, g_path)) {
+    IS(pion_aio_test_took(2), gave);
+    j->got = 1;
+  }
+  unbinds(j, &b);
+}
+static void test_names_bound(void) {
+  if (can_be_known(g_path) == NO_SUCH_CALL) return;
+  pion_aio_test_takes(0);
+  clock_goes(0); /* see `test_held_asks_first` */
+  for (int by = BY_STAY; by <= BY_MUTEX; by++) {
+    int64_t io = held_open(1);
+    fjob j[2] = {{.f = opens_bound, .io = io, .nth = by}, {.f = sets_it, .io = io}};
+    for (int round = 0; !j[0].got; round++) {
+      SAY_WHY(round == 1000, "the system never had the name of a file in memory\n");
+      at_one_thread(io, j, 2, 0);
+    }
+    IS(pion_aio_shutdown(io), 0);
+  }
+  clock_goes(-1);
+  pion_aio_test_takes(1);
+}
+/* The `Io` is shut down while the others have their turn: then nobody gets the file that is open by then, and it is closed again. */
+static void *shuts_down(void *io) { IS(pion_aio_shutdown(*(int64_t *)io), 0); return NULL; }
+static void opens_in_vain(fjob *j) {
+  int32_t before = pion_aio_test_asides();
+  pion_aio_test_refuse_names(0);
+  IS(pion_aio_open_file(j->io, g_path, (int32_t)strlen(g_path), 0, 0), PION_AIO_E_CLOSED);
+  j->got = pion_aio_test_asides() == before;
+}
+static pthread_t g_shuts;
+static void has_it_shut(fjob *j) {
+  CHECK(!pthread_create(&g_shuts, NULL, shuts_down, &j->io));
+  until_over(j->io, j->a);
+}
+static void test_names_too_late(void) {
+  if (can_be_known(g_path) != KNOWN) return;
+  for (int round = 0, known = 0, fds = 0; round < 3 || !known; round++) {
+    SAY_WHY(round == 1000, "the system never had the name of a file in memory\n");
+    int64_t io = pion_aio_open(PION_AIO_FIBERS, 4), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+    CHECK(io > 0 && l > 0);
+    fjob j[2] = {{.f = opens_in_vain, .io = io}, {.f = has_it_shut, .io = io, .a = l}};
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < 2; i++) fgo(&j[i]);
+    pion_aio_group_exit();
+    CHECK(!pthread_join(g_shuts, NULL));
+    if (round > 1) IS(count_fds(), fds); /* a ring of the first one may be kept */
+    fds = count_fds();
+    known |= j[0].got != 0;
+  }
+}
 /* A file system that a program serves, and that takes its time as one over a network may: once it `holds`, it answers only after another task of the
  * same thread had a turn. So whoever has that thread wait for an answer gets none, until the limit of that program ends it: the thread that asks
  * cannot be ended before. It has two files. What the name of `kept` leads to the system asks once, how large that is each time; of `asked` each time
- * what is there, and no more than that. So it knows of both how large they were the last time: `size` is what it was told last. */
+ * what is there, and no more than that. So it knows of both how large they were the last time: `size` is what it was told last. Each of them it asks for
+ * whenever it is opened. */
 typedef struct { _Atomic int holds, others, size; } served;
 static served *g_served;
 enum { NODE_TOP = 1, NODE_KEPT, NODE_ASKED };
@@ -252,10 +349,11 @@ static void answer(int fd, const struct fuse_in_header *to, int error, const voi
   struct fuse_out_header h = {.len = (uint32_t)(sizeof h + n), .error = error, .unique = to->unique};
   CHECK(writev(fd, (struct iovec[2]){{&h, sizeof h}, {(void *)(uintptr_t)p, n}}, 2) == (ssize_t)h.len);
 }
+static void takes_its_time(void) { if (atomic_load(&g_served->holds)) UNTIL(atomic_load(&g_served->others)); }
 static struct fuse_attr attr_of(uint64_t node) {
   struct fuse_attr top = {.ino = node, .mode = S_IFDIR | 0755, .nlink = 1, .blksize = 4096}, file = top;
   if (node == NODE_TOP) return top;
-  if (atomic_load(&g_served->holds)) UNTIL(atomic_load(&g_served->others));
+  takes_its_time();
   file.mode = S_IFREG | 0644;
   file.size = (uint64_t)atomic_fetch_add(&g_served->size, 1) + 1;
   return file;
@@ -290,21 +388,47 @@ static _Noreturn void serves(int fd) {
         answer(fd, h, 0, &x, sizeof x);
         break;
       }
+      case FUSE_OPEN: takes_its_time(); answer(fd, h, 0, &(struct fuse_open_out){.fh = h->nodeid}, sizeof(struct fuse_open_out)); break;
+      case FUSE_RELEASE: answer(fd, h, 0, NULL, 0); break;
       case FUSE_FORGET: case FUSE_BATCH_FORGET: case FUSE_INTERRUPT: break; /* wants no answer */
       default: answer(fd, h, -ENOSYS, NULL, 0);
     }
   }
 }
+static int opens_served(int64_t io, const char *name, int32_t write) {
+  int32_t before = pion_aio_test_asides();
+  int64_t f = pion_aio_open_file(io, name, (int32_t)strlen(name), 0, write);
+  CHECK(f > 0);
+  pion_aio_close(io, f);
+  return pion_aio_test_asides() - before;
+}
+enum { STATS, OPENS, OPENS_TO_WRITE, TO_SERVE };
 static void asks_served(fjob *j) {
   char name[400];
   int64_t st[7];
   snprintf(name, sizeof name, "%s/%s", g_known, j->a == NODE_KEPT ? "kept" : "asked");
-  int32_t before = pion_aio_test_asides();
   pion_aio_test_refuse_names(0);
+  /* The name of `kept` lies in memory, so the first time the task opens that by itself. Then it knows that the file does not lie on this machine, and tries one in 64. */
+  for (int round = 0, tried = j->nth == OPENS && j->limit == MAY_BE_OLD ? 0 : 8; tried != 8; round++) {
+    SAY_WHY(round == 100, "of 449 it opened %d by itself\n", tried);
+    pion_aio_test_refuse_names(0);
+    tried = 0;
+    for (int i = 0; i < 1 + 7 * 64; i++) tried += !opens_served(j->io, name, 0);
+    CHECK(tried <= 8);
+  }
+  pion_aio_test_refuse_names(0);
+  for (int i = 0; j->nth == OPENS && j->limit == MAY_BE_OLD && opens_served(j->io, name, 0); i++) {
+    SAY_WHY(i == 1000, "the system never knew that name from memory\n");
+    pion_aio_test_refuse_names(0);
+  }
+  int32_t before = pion_aio_test_asides();
   atomic_store(&g_served->others, 0);
-  IS(pion_aio_path(j->io, PION_AIO_STAT, name, (int32_t)strlen(name), "", 0, 1, st), 0);
-  IS(pion_aio_test_asides() - before, 1);
-  IS(st[1], atomic_load(&g_served->size));
+  atomic_store(&g_served->holds, 1);
+  if (j->nth == STATS) {
+    IS(pion_aio_path(j->io, PION_AIO_STAT, name, (int32_t)strlen(name), "", 0, 1, st), 0);
+    IS(pion_aio_test_asides() - before, 1);
+    IS(st[1], atomic_load(&g_served->size));
+  } else IS(opens_served(j->io, name, j->nth == OPENS_TO_WRITE), 1);
   atomic_store(&g_had_a_turn, 1);
 }
 static void lets_it_answer(fjob *j) {
@@ -347,17 +471,17 @@ static _Noreturn void asks_slow(void) {
   CHECK(!close(fd));
   int64_t st[7], io = pion_aio_open(PION_AIO_FIBERS, 4);
   CHECK(io > 0);
-  for (int which = NODE_KEPT; which <= NODE_ASKED; which++) {
+  for (int i = 0; i < 2 * TO_SERVE; i++) {
+    int which = i % 2 ? NODE_ASKED : NODE_KEPT;
     snprintf(what, sizeof what, "%.150s/%s", g_known, which == NODE_KEPT ? "kept" : "asked");
     atomic_store(&g_served->holds, 0);
     IS(stat_says(what, 1, st), 0);
     int tells = can_be_known(what);
     if (tells != NO_SUCH_CALL) IS(tells, which == NODE_KEPT ? MAY_BE_OLD : NOT_NOW);
-    atomic_store(&g_served->holds, 1);
     atomic_store(&g_had_a_turn, 0);
-    fjob j[2] = {{.f = asks_served, .io = io, .a = which}, {.f = lets_it_answer, .io = io}};
+    fjob j[2] = {{.f = asks_served, .io = io, .a = which, .nth = i / 2, .limit = tells}, {.f = lets_it_answer, .io = io}};
     IS(pion_aio_group_enter(io), 0);
-    for (int i = 0; i < 2; i++) fgo(&j[i]);
+    for (int k = 0; k < 2; k++) fgo(&j[k]);
     pion_aio_group_exit();
   }
   IS(pion_aio_shutdown(io), 0);

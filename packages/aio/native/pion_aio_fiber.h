@@ -1441,6 +1441,8 @@ int32_t pion_aio_test_ready(void) {
   CALL(WAITS);
   return t_sched->nready;
 }
+int32_t pion_aio_test_posted(void); /* and whether others woke one that it has not seen yet */
+int32_t pion_aio_test_posted(void) { return atomic_load(&t_sched->posted) != NULL; }
 /* As if the current task came from a guest with these controls. The idler must leave them alone. */
 int32_t pion_aio_test_guest_fp(void);
 int32_t pion_aio_test_guest_fp(void) {

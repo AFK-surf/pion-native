@@ -1647,7 +1647,7 @@ static void test_chan_forked(int64_t io, int which) {
  * must not be without the lock, and while it is, when the other one has to wait. Or it said so a moment before, and that shows
  * no sooner than when the system has stopped it (31): then the other one waits as well, until it is through (7), and whoever
  * goes on from there has to see that it is no longer its own. */
-static struct { chan *c; int at, alone; pthread_t by; } g_owned;
+static struct { chan *c; _Atomic int at; int alone; pthread_t by; } g_owned;
 static void *comes_too(void *p) { IS(__wrap_pion_chan_send(g_owned.c, 2), 1); return p; }
 static _Atomic int g_other_waits, g_shows_late, g_still_its;
 static void owned(int32_t at) {

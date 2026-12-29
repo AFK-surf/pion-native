@@ -7084,6 +7084,141 @@ static void test_edits(void) {
     EQ(copy(edits, at(out, "front_edit.mkv"), 0, 900000, &actual), 0);
     CHECK(actual < 0);
     unlink(out);
+
+    // Two-edit MP4 with audio: 400 ms leading empty edit on video (sound alone), edit 1 [200..600 ms]
+    // hiding its opening keyframe, edit 2 [700..1600 ms] starting mid-GOP behind keyframe 480 ms, and
+    // a >1 s backward audio edit jump at 800 ms (exercises `skip_video`, `find_edit_front_key`, `read_again`).
+    {
+        char va[512];
+        dress(v, at(va, "va_edits.mp4"), "mp4", 0, 1000000);
+        int64_t raw_len = 0;
+        uint8_t *raw = slurp(va, &raw_len);
+        uint8_t *moov = find_box(raw, raw_len, "moov");
+        uint8_t *mvhd = find_box(moov, raw + raw_len - moov, "mvhd");
+        uint8_t *trak1 = find_box(moov, raw + raw_len - moov, "trak");
+        uint8_t *trak2 = find_box(trak1 + 4, raw + raw_len - (trak1 + 4), "trak");
+        uint8_t *edts1 = find_box(trak1, trak2 - trak1, "edts");
+        uint8_t *elst1 = find_box(edts1, trak2 - edts1, "elst");
+        uint8_t *mdhd1 = find_box(trak1, trak2 - trak1, "mdhd");
+        uint8_t *elst2 = find_box(trak2, raw + raw_len - trak2, "elst");
+        uint8_t *mdhd2 = find_box(trak2, raw + raw_len - trak2, "mdhd");
+        CHECK(elst1[0] == 0 && elst1[7] == 2 && elst2[0] == 0 && elst2[7] == 2 && mvhd[0] == 0 && mdhd1[0] == 0 && mdhd2[0] == 0);
+        int64_t ms = read_be32(mvhd + 12), ts1 = read_be32(mdhd1 + 12), ts2 = read_be32(mdhd2 + 12);
+        int64_t b1 = read_be32(elst1 + 24), b2 = read_be32(elst2 + 24);
+        // Audio track: 800 ms from 2000 ms, then 900 ms from 700 ms (1.3 s backward jump at 800 ms).
+        write_be32(elst2 + 8, 800 * ms / 1000);
+        write_be32(elst2 + 12, b2 + 2000 * ts2 / 1000);
+        write_be32(elst2 + 20, 900 * ms / 1000);
+        write_be32(elst2 + 24, b2 + 700 * ts2 / 1000);
+        // Video track: 400 ms empty edit, then 400 ms from 200 ms, then 900 ms from 700 ms.
+        write_be32(elst1 + 8, 400 * ms / 1000);
+        write_be32(elst1 + 12, 0xFFFFFFFFu);
+        write_be32(elst1 + 20, 400 * ms / 1000);
+        write_be32(elst1 + 24, b1 + 200 * ts1 / 1000);
+        write_be32(moov - 8, read_be32(moov - 8) + 12);
+        write_be32(trak1 - 8, read_be32(trak1 - 8) + 12);
+        write_be32(edts1 - 8, read_be32(edts1 - 8) + 12);
+        write_be32(elst1 - 8, read_be32(elst1 - 8) + 12);
+        elst1[7] = 3;
+        size_t ins = (size_t)(elst1 + 32 - raw);
+        uint8_t extra[12];
+        write_be32(extra, 900 * ms / 1000);
+        write_be32(extra + 4, b1 + 700 * ts1 / 1000);
+        write_be32(extra + 8, 0x00010000u);
+        FILE *fp = fopen(va, "wb");
+        CHECK(fp != NULL && fwrite(raw, 1, ins, fp) == ins && fwrite(extra, 1, 12, fp) == 12 &&
+              fwrite(raw + ins, 1, (size_t)raw_len - ins, fp) == (size_t)raw_len - ins && fclose(fp) == 0);
+        free(raw);
+
+        // 1) Cut wholly inside the 0..400 ms sound-only wait: succeeds with sound only, 0 pictures.
+        int64_t h = remuxer(at(out, "va_wait.mp4"), PION_FFMPEG_COPY_ALL);
+        EQ(add(h, va, 0, 300000, &actual), 0);
+        EQ(run(h), 0);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        {
+            int64_t r = reader(out, 1, 1);
+            CHECK(r > 0);
+            int npic = 0;
+            int64_t sbytes = 0, got = 0;
+            uint8_t *buf = NULL;
+            while ((got = pion_ffmpeg_reader_next(r, &buf, rinfo)) > 0) {
+                if (rinfo[0] == PION_FFMPEG_KIND_VIDEO) {
+                    npic++;
+                } else if (rinfo[0] == PION_FFMPEG_KIND_AUDIO) {
+                    sbytes += got;
+                }
+                pion_ffmpeg_free(buf);
+            }
+            EQ(got, 0);
+            EQ(npic, 0);
+            CHECK(sbytes > 0);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+        }
+        unlink(out);
+
+        // 2) Exact cut landing in the last picture of edit 1 (780 ms) before edit 2's mid-GOP seam.
+        h = add_hidden(at(out, "va_seam.mp4"), PION_FFMPEG_COPY_ALL, 0, va, 780000, 1400000, &actual);
+        CHECK(actual >= 760000 && actual <= 840000);
+        EQ(run(h), 0);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        {
+            int64_t r = reader(out, 1, 0);
+            CHECK(r > 0);
+            int grey = 0, npic = 0;
+            uint8_t red[4], *sdata = NULL;
+            for (; picture(r, rinfo, &grey, red); npic++) {
+                if (npic == 0) {
+                    CHECK(llabs(rinfo[1]) <= 1000);
+                    CHECK(grey >= want_grey);
+                }
+            }
+            CHECK(npic >= 10);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+            r = reader(out, 0, 1);
+            CHECK(r > 0);
+            int64_t sbytes = 0, sn = 0;
+            while ((sn = pion_ffmpeg_reader_next_sound(r, 1 << 20, 1, &sdata, rinfo)) > 0) {
+                sbytes += sn;
+                pion_ffmpeg_free(sdata);
+            }
+            EQ(sn, 0);
+            CHECK(sbytes > 0);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+        }
+        unlink(out);
+
+        // 3) Plain cut starting in edit 1 and crossing the 800 ms seam with >1 s backward audio edit jump.
+        h = remuxer(at(out, "va_cross.mp4"), PION_FFMPEG_COPY_ALL);
+        EQ(add(h, va, 500000, 1400000, &actual), 0);
+        EQ(run(h), 0);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        {
+            int64_t r = reader(out, 1, 0);
+            CHECK(r > 0);
+            int grey = 0, npic = 0;
+            uint8_t red[4], *sdata = NULL;
+            for (; picture(r, rinfo, &grey, red); npic++) {
+                if (npic == 0) {
+                    CHECK(llabs(rinfo[1]) <= 1000);
+                    CHECK(grey >= want_grey);
+                }
+            }
+            CHECK(npic >= 15);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+            r = reader(out, 0, 1);
+            CHECK(r > 0);
+            int64_t sbytes = 0, sn = 0;
+            while ((sn = pion_ffmpeg_reader_next_sound(r, 1 << 20, 1, &sdata, rinfo)) > 0) {
+                sbytes += sn;
+                pion_ffmpeg_free(sdata);
+            }
+            EQ(sn, 0);
+            CHECK(sbytes > 0);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+        }
+        unlink(out);
+        unlink(va);
+    }
     unlink(v);
     unlink(edits);
 }

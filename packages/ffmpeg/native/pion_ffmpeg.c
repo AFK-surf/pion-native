@@ -14780,14 +14780,56 @@ static int add_chapters(remux_t *m, const reader_t *r, const clip_t *c, int64_t 
     return 0;
 }
 
+// Sorted list of file positions visible in at least one edit of a MOV video stream,
+// built lazily on the first discarded packet so long multi-edit films stay O(n log n) once.
+typedef struct {
+    int64_t *pos;
+    int n;
+    int built; // 0 = not yet built, 1 = ready, -1 = OOM fallback
+} vis_pos_t;
+
 // Whether a discarded MOV video packet is hidden in every edit of the source (never shown anywhere).
-static int is_perm_hidden(AVStream *in, const AVPacket *pkt) {
+static int is_perm_hidden(AVStream *in, vis_pos_t *vis, const AVPacket *pkt) {
     if (!(pkt->flags & AV_PKT_FLAG_DISCARD)) {
         return 0;
     }
     int n = avformat_index_get_entries_count(in);
     if (pkt->pos < 0 || n <= 0) {
         return 1;
+    }
+    if (vis->built == 0) {
+        vis->pos = malloc((size_t)n * sizeof(*vis->pos));
+        if (vis->pos == NULL) {
+            vis->built = -1;
+        } else {
+            int k = 0, sorted = 1;
+            for (int i = 0; i < n; i++) {
+                const AVIndexEntry *e = avformat_index_get_entry(in, i);
+                if (e != NULL && !(e->flags & AVINDEX_DISCARD_FRAME)) {
+                    if (k > 0 && e->pos < vis->pos[k - 1]) {
+                        sorted = 0;
+                    }
+                    vis->pos[k++] = e->pos;
+                }
+            }
+            if (!sorted) {
+                qsort(vis->pos, (size_t)k, sizeof(*vis->pos), cmp_i64);
+            }
+            vis->n = k;
+            vis->built = 1;
+        }
+    }
+    if (vis->built > 0) {
+        int lo = 0, hi = vis->n;
+        while (lo < hi) {
+            int mid = lo + (hi - lo) / 2;
+            if (vis->pos[mid] < pkt->pos) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return !(lo < vis->n && vis->pos[lo] == pkt->pos);
     }
     for (int i = 0; i < n; i++) {
         const AVIndexEntry *e = avformat_index_get_entry(in, i);
@@ -14860,7 +14902,8 @@ static int go_to_clip(const remux_t *m, reader_t *r, const clip_t *c) {
 // than `min_us` when `find_start` landed inside an earlier edit's discarded tail. Never moves
 // `c->zero_us` backward below `min_us`, except to include a visible picture already on screen at
 // `at_us` within the chosen edit when `c->hide` is set.
-static int find_edit_front_key(reader_t *r, AVPacket *pkt, int stream, int64_t at_us, int64_t min_us, clip_t *c) {
+static int find_edit_front_key(reader_t *r, AVPacket *pkt, int stream, vis_pos_t *vis,
+                               int64_t at_us, int64_t min_us, clip_t *c) {
     AVStream *st = r->fmt->streams[stream];
     st->discard = AVDISCARD_DEFAULT;
     int rc = go_near(r, stream, at_us, PION_FFMPEG_UNKNOWN);
@@ -14886,7 +14929,7 @@ static int find_edit_front_key(reader_t *r, AVPacket *pkt, int stream, int64_t a
         int64_t dts = pkt->dts;
         int is_key = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
         int hidden = (pkt->flags & AV_PKT_FLAG_DISCARD) != 0;
-        int perm = hidden && is_perm_hidden(st, pkt);
+        int perm = hidden && is_perm_hidden(st, vis, pkt);
         int64_t bound = key_bound(pkt, &discarded);
         int64_t slack = pkt->dts == AV_NOPTS_VALUE ? COPY_SLACK_US : 0;
         if (dts != AV_NOPTS_VALUE && prev_dts != AV_NOPTS_VALUE && dts <= prev_dts) {
@@ -14979,7 +15022,8 @@ static int hide_front_edit(reader_t *r, AVPacket *pkt, int stream, int64_t req_u
         return 0;
     }
     AVStream *st = r->fmt->streams[stream];
-    int tried_find = 0, checking_sup = 0, had_cover = 0;
+    vis_pos_t vis = {0};
+    int tried_find = 0, checking_sup = 0, had_cover = 0, ret = 0;
     clip_t sup_saved = *c;
     int64_t floor_us = c->zero_us;
     for (int pass = 0; pass < 4; pass++) {
@@ -14987,7 +15031,8 @@ static int hide_front_edit(reader_t *r, AVPacket *pkt, int stream, int64_t req_u
         int64_t seek = tc_mode && !c->match_key ? (tc_mode == 2 ? req_us : c->start_us) : c->seek_us;
         int rc = go_near(r, stream, seek, PION_FFMPEG_UNKNOWN);
         if (rc < 0) {
-            return rc;
+            ret = rc;
+            goto out;
         }
         int begun = 0, front_perm = 0, got_vis = 0, got_shown = 0, crossed = 0;
         int sup_has = 0, sup_hidden = 0, sup_perm = 0, key_hidden = 0;
@@ -15008,7 +15053,7 @@ static int hide_front_edit(reader_t *r, AVPacket *pkt, int stream, int64_t req_u
             int64_t dts_us = dts == AV_NOPTS_VALUE ? t : rel_us(r, st, dts);
             int is_key = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
             int hidden = (pkt->flags & AV_PKT_FLAG_DISCARD) != 0;
-            int perm = hidden && is_perm_hidden(st, pkt);
+            int perm = hidden && is_perm_hidden(st, &vis, pkt);
             fix_duration(st, pkt);
             int64_t end_t = t == PION_FFMPEG_UNKNOWN ? PION_FFMPEG_UNKNOWN : av_sat_add64(t, near_us(pkt->duration, st->time_base));
             int starts = !begun && ts != AV_NOPTS_VALUE &&
@@ -15083,7 +15128,7 @@ static int hide_front_edit(reader_t *r, AVPacket *pkt, int stream, int64_t req_u
                         }
                         int64_t sts = shown_at(pkt);
                         int64_t sdts = pkt->dts;
-                        int sperm = (pkt->flags & AV_PKT_FLAG_DISCARD) != 0 && is_perm_hidden(st, pkt);
+                        int sperm = (pkt->flags & AV_PKT_FLAG_DISCARD) != 0 && is_perm_hidden(st, &vis, pkt);
                         av_packet_unref(pkt);
                         if (sts != AV_NOPTS_VALUE && sts > key_pts) {
                             passed = 1;
@@ -15141,7 +15186,8 @@ static int hide_front_edit(reader_t *r, AVPacket *pkt, int stream, int64_t req_u
             }
         }
         if (rc < 0 && rc != AVERROR_EOF) {
-            return rc;
+            ret = rc;
+            goto out;
         }
         if (pass == 0 && !front_perm && !got_shown && crossed && cover_vis_us != AV_NOPTS_VALUE &&
             cover_vis_us < c->zero_us) {
@@ -15153,14 +15199,13 @@ static int hide_front_edit(reader_t *r, AVPacket *pkt, int stream, int64_t req_u
             checking_sup = 0;
             if (!front_perm && (!crossed || got_shown)) {
                 *c = sup_saved;
-                return 0;
+                goto out;
             }
         }
-        // If a later edit's keyframe supersedes the opening edit at `zero_ts` while either the
-        // opening edit has no shown picture before the edit boundary or the superseding keyframe
-        // is permanently hidden (and won't be dropped ahead of a clean edit-1 start), switch
-        // cleanly to that edit's keyframe and re-check its front prefix.
-        int sup_active = !got_shown || front_perm || (sup_perm && min_shown_ts > zero_ts);
+        // If a later edit's keyframe supersedes the opening edit at `zero_ts` (its clamped dts
+        // stays below `zero_ts`, so `mov_fix_index` will skip the opening edit and begin there),
+        // switch cleanly to that edit's keyframe and re-check its front prefix.
+        int sup_active = !got_shown || front_perm || (sup_perm && (min_shown_ts > zero_ts || c->hide));
         if (sup_has && sup_active) {
             if (!c->match_key || c->key_ts != sup_ts || c->key_dts != sup_dts || c->hidden_key != sup_hidden) {
                 int speculative = got_shown && !front_perm && !(sup_ts < key_pts && min_shown_ts > zero_ts);
@@ -15170,7 +15215,7 @@ static int hide_front_edit(reader_t *r, AVPacket *pkt, int stream, int64_t req_u
                 }
                 c->whole_start = 0;
                 c->start_us = sup_us;
-                c->seek_us = sup_us - COPY_MARGIN_US;
+                c->seek_us = av_sat_sub64(sup_us, COPY_MARGIN_US);
                 c->match_key = 1;
                 c->hidden_key = sup_hidden;
                 c->key_ts = sup_ts;
@@ -15183,7 +15228,7 @@ static int hide_front_edit(reader_t *r, AVPacket *pkt, int stream, int64_t req_u
         }
         int clean_front = (!crossed || got_shown) && (!front_perm || (got_shown && min_shown_ts < min_perm_ts));
         if (clean_front) {
-            return 0;
+            goto out;
         }
         // Opening edit has no shown picture at `zero_ts` before the edit boundary, or exposes
         // permanently-hidden frames ahead of its visible frames: switch to the edit that actually
@@ -15195,17 +15240,19 @@ static int hide_front_edit(reader_t *r, AVPacket *pkt, int stream, int64_t req_u
              (c->hide && min_vis_us > av_sat_add64(req_us, COPY_SLACK_US)) ||
              (has_sound && !c->hide && front_perm && min_vis_us > av_sat_add64(req_us, 50000)))) {
             tried_find = 1;
-            int moved = find_edit_front_key(r, pkt, stream, req_us, floor_us, c);
+            int moved = find_edit_front_key(r, pkt, stream, &vis, req_us, floor_us, c);
             if (moved < 0) {
-                return moved;
+                ret = moved;
+                goto out;
             }
             if (moved > 0) {
                 continue;
             }
         }
         if (got_vis && (c->end_us == PION_FFMPEG_UNKNOWN || min_vis_us < c->end_us)) {
-            if (tc_mode == 2 && has_sound && had_cover && front_perm && min_vis_us > av_sat_add64(req_us, 50000)) {
-                return PION_FFMPEG_E_EMPTY;
+            if (tc_mode == 2 && has_sound && had_cover && front_perm && min_vis_us > av_sat_add64(req_us, 100000)) {
+                ret = PION_FFMPEG_E_EMPTY;
+                goto out;
             }
             int64_t ticks = av_rescale_q(clamp_us(av_sat_add64(min_vis_us, r->start_us)), US, st->time_base);
             if (ticks > min_vis_ts && min_vis_us > -FAR_US / 2) {
@@ -15229,9 +15276,11 @@ static int hide_front_edit(reader_t *r, AVPacket *pkt, int stream, int64_t req_u
         } else if (front_perm) {
             c->skip_video = 1;
         }
-        return 0;
+        goto out;
     }
-    return 0;
+out:
+    free(vis.pos);
+    return ret;
 }
 
 // Where the next clip starts: where the picture of this one ends, or its sound when that goes on much longer.

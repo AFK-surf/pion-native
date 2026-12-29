@@ -97,6 +97,7 @@ int64_t pion_aio_udp_open(int64_t io, const void *host, int32_t host_len, int32_
 int32_t pion_aio_send_to(int64_t io, int64_t socket, const void *data, int32_t len, const void *to, int64_t timeout_ms);
 int32_t pion_aio_receive_from(int64_t io, int64_t socket, void *into, int32_t len, void *out, int64_t timeout_ms);
 void pion_aio_close(int64_t io, int64_t handle);
+void pion_aio_close_file(int64_t io, int64_t file);
 /* Writes Pion's object for a new handle to `out`, a free place of an `Array[Option[..]]`; it closes the handle when the last
  * reference to it goes. Once for each handle. `give`: the same for an object that came with a completion. */
 void pion_aio_own(int64_t handle, void *out);

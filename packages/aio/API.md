@@ -359,7 +359,7 @@ A connection. `Send`. It closes when nobody has it any more; `Io::close` closes 
 pub struct File
 ```
 
-An open file. `Send`. It closes when nobody has it any more; `Io::close_file` closes it earlier.
+An open file. `Send`. It closes when nobody has it any more; `Io::close_file` closes it earlier, and is the better way for one that was written.
 
 ### `Io::listen`
 
@@ -536,7 +536,7 @@ As `Io::close`. Clients that were let in already stay connected.
 pub fn Io::close_file(self : Io, f : File) -> Unit
 ```
 
-As `Io::close`, but reads and writes that are under way still run to their end.
+Closes a file. The handle is over at once, for everybody. Reads and writes that are under way still run to their end, and the last of them closes the file itself. For some files that takes the system long: with `Fibers` a thread of the library does it then, and the other tasks go on. Where a file goes out of use without this call, they may have to wait.
 
 ### `Io::stat`
 

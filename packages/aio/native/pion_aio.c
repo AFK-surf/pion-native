@@ -38,6 +38,7 @@
 #include <linux/time_types.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #ifndef IOCB_FLAG_RESFD
 #define IOCB_FLAG_RESFD (1 << 0)
@@ -273,6 +274,8 @@ static unsigned share_of(const void *at) { return (unsigned)(((uintptr_t)at >> 4
  * Closing never waits: it ends the handle at once, and whoever lets go of the last pin frees what is behind
  * it. So a descriptor stays open, and its number unused, for as long as any call or the kernel uses it. */
 enum { K_IO = 1, K_TASK, K_LISTENER, K_CONN, K_FILE, K_BATCH, K_UDP };
+enum { IF_DELETED = 1, DRAGS, LARGE_FILE = 256 << 10 }; /* `slot.drags`: only if somebody deletes it meanwhile, which counts from that size on; or in any case */
+#define DRAGS_OF(s) __atomic_load_n(&(s)->drags, __ATOMIC_RELAXED)
 #define SLOT_BITS 20
 #define SLOTS (1 << SLOT_BITS)
 #define MAX_GEN ((INT64_C(1) << 42) - 1)
@@ -305,7 +308,10 @@ typedef struct {
   _Atomic uint8_t kind;
   uint8_t direct, six, over; /* six: an IPv6 listener; over: an Io that takes no new handles, under the table's lock */
   uint8_t asked;             /* a listener: see `turn_wait` */
-  uint8_t ours;              /* a connection that this side opened: what comes there is an answer */
+  union {
+    uint8_t ours;            /* a connection that this side opened: what comes there is an answer */
+    uint8_t drags;           /* a file: whether it may take long to close it, see `may_drag` */
+  };
   uint8_t shared;            /* a socket in the child of a `fork` that its parent has, too: MSG_DONTWAIT, else 0 (see `bell_in`) */
   void *p; /* an io, task, batch or fake object */
   struct sending *first;     /* of a connection: those that wait to send, see `pion_aio_send.h` */
@@ -469,6 +475,9 @@ static int is_closing(slot *s) { return (atomic_load(&s->state) & CLOSING) != 0;
 
 static void unpin(slot *s) {
   uint64_t v = atomic_fetch_sub(&s->state, 1) - 1;
+#ifdef PION_AIO_TESTING
+  if (!((v + 1) & PINS)) say_last("aio: a slot is let go of that nobody held\n");
+#endif
   if (!(v & CLOSING) || (v & PINS)) return;
   destroy(s);
   uint64_t gen = v >> GEN_AT;
@@ -665,7 +674,8 @@ static _Thread_local group *t_holds; /* of a task's thread: the group that waits
  * not looked for anything yet; 31: the system is about to stop all other threads for a moment; 32: one saw that a channel takes its lock, and does not have that yet;
  * 33: a thread has waited in the middle of a release, and is inside again; 34: a call of one that is bound has looked at the clock as it came in, and now asks
  * whether the others are to go; 35: one that goes on has just given the others away; 36: a file is about to be opened, by whoever does it for a task if that is
- * not done at once; 37: a task has let go of its closure, and nobody has heard of it yet. What others do right then is what the tests are after. */
+ * not done at once; 37: a task has let go of its closure, and nobody has heard of it yet; 38: a file is about to be closed, 39: and before that, once it is
+ * settled that another thread does it for a task. What others do right then is what the tests are after. */
 static void (*_Atomic g_gap)(int32_t);
 void pion_aio_test_gap(void (*f)(int32_t));
 void pion_aio_test_gap(void (*f)(int32_t)) { atomic_store(&g_gap, f); }
@@ -1504,13 +1514,75 @@ static int opened(int fd, mode_t mode, int direct) {
   close(fd);
   return e;
 }
-static int open_path(io_t *io, const char *name, int write, int *direct) {
+#ifdef __linux__
+/* `statx`, by its number and with a type of our own for what it writes: glibc has had it since 2.28, and musl since 1.2.5, but without a name for NODUMP. */
+typedef struct { int64_t tv_sec; uint32_t tv_nsec; int32_t none; } file_time;
+typedef struct {
+  uint32_t mask, block;
+  uint64_t attributes;
+  uint32_t nlink, uid, gid;
+  uint16_t mode, none;
+  uint64_t ino, size, blocks, attributes_mask;
+  file_time atime, btime, ctime, mtime;
+  uint32_t of_device[2], dev[2];
+  uint64_t rest[14];
+} file_says;
+_Static_assert(sizeof(file_says) == 256, "as Linux writes it");
+#define HERE 0x40 /* STATX_ATTR_NODUMP in `attributes_mask`: it lies on this machine, see `is_in_memory` */
+static int ask_file(int fd, file_says *x) {
+  return (int)syscall(__NR_statx, fd, "", 0x1000 | 0x4000 /* AT_EMPTY_PATH, AT_STATX_DONT_SYNC */, 0xfff /* STATX_BASIC_STATS, STATX_BTIME */, x);
+}
+/* What `close` has to do with a file of that system. `fstatfs` goes where the files are, too, so the answer is kept for each device. After an
+ * `umount` the next system may get its number: one that lies on this machine never gets the answer of one that does not, nor the other way round. */
+enum { HAS_NO_DISK = 1, ASKS_THERE, HAS_ANY };
+#ifdef PION_AIO_TESTING
+enum { DEVICES = 1 }; /* so each takes the place of the one before */
+#else
+enum { DEVICES = 16 };
+#endif
+static int closes_how(int fd, const file_says *x) {
+  static _Atomic uint64_t g_known[DEVICES];
+  _Atomic uint64_t *at = &g_known[x->dev[1] % DEVICES];
+  const uint64_t here = (x->attributes_mask & HERE) != 0, dev = (uint64_t)x->dev[0] << 21 | (uint64_t)x->dev[1] << 1 | here;
+  const uint64_t known = atomic_load_explicit(at, memory_order_relaxed);
+  if (known >> 2 == dev && (known & 3)) return (int)(known & 3);
+  struct statfs fs;
+  int how = HAS_ANY;
+  switch (fstatfs(fd, &fs) ? 0x65735546 : (uint32_t)fs.f_type) { /* that fails only where somebody else has to answer */
+    case 0x01021994: how = HAS_NO_DISK; break; /* TMPFS_MAGIC */
+    case 0x6969: case 0xff534d42: case 0xfe534d42: case 0x65735546: how = ASKS_THERE; /* NFS_SUPER_MAGIC, CIFS_SUPER_MAGIC, SMB2_SUPER_MAGIC, FUSE_SUPER_MAGIC */
+  }
+  atomic_store_explicit(at, dev << 2 | (uint64_t)how, memory_order_relaxed);
+  return how;
+}
+/* Whether the system may take long to close this file, which was just opened. One on NFS, SMB or FUSE it asks the server for, and that has to have all that was written before. One that `O_TRUNC`
+ * emptied ext4, XFS and Btrfs begin to write to the disk then, and `close` is back once the disk has taken all of it: half a second for 128 MiB, and up to 60 ms for 4 KiB. That there was
+ * one is told by when it was made. Any other takes some µs (but see `may_drag`); one to write counts as slow where the system does not say that it lies on this machine, as `tmpfs` before Linux 6.1. */
+static int closes_slowly(int fd, int write, const file_says *x) {
+  const int emptied = (write & 2) && (x->btime.tv_sec != x->ctime.tv_sec || x->btime.tv_nsec != x->ctime.tv_nsec);
+  if ((x->attributes_mask & HERE) && !emptied) return 0;
+  const int how = closes_how(fd, x);
+  return how == ASKS_THERE || (write && how != HAS_NO_DISK);
+}
+#endif
+static int open_path(io_t *io, const char *name, int write, int *direct, uint8_t *drags) {
   (void)io;
   struct stat st;
   int fd, tries = 0;
   do fd = open(name, opens_with(write, *direct), 0666);
   while (fd < 0 && (errno == EINTR || (!tries++ && rings_give_way(errno))));
   if (fd < 0) return -errno;
+#ifdef __linux__
+  file_says x;
+  if (write) *drags = IF_DELETED;
+  if (!ask_file(fd, &x)) {
+    if (closes_slowly(fd, write, &x)) *drags = DRAGS;
+    else if (x.blocks < LARGE_FILE / 512) *drags = 0;
+    return opened(fd, x.mode, *direct);
+  }
+#else
+  if (write) *drags = DRAGS;
+#endif
   if (!fstat(fd, &st)) return opened(fd, st.st_mode, *direct);
   int32_t e = -errno;
   close(fd);
@@ -1970,7 +2042,16 @@ static int32_t do_read(slot *s, uint8_t *p, int32_t len, int64_t at) {
   }
   return done;
 }
+/* Whoever closes a file that was written so far asks whether it was deleted meanwhile (`may_drag`). */
+static void fills(slot *s, int64_t at, int32_t len) {
+#ifdef __linux__
+  if (at >= LARGE_FILE - len && !DRAGS_OF(s)) __atomic_store_n(&s->drags, IF_DELETED, __ATOMIC_RELAXED);
+#else
+  (void)s, (void)at, (void)len; /* there any that was written may take long */
+#endif
+}
 static int32_t do_write(slot *s, const uint8_t *p, int32_t len, int64_t at) {
+  fills(s, at, len);
   for (int32_t done = 0; done < len;) {
     int32_t n = file_step(PION_AIO_WRITE, s, (uint8_t *)(uintptr_t)(p + done), len - done, at + done);
     if (n == -EINTR) continue;
@@ -3233,6 +3314,7 @@ static void destroy(slot *s) {
     default: /* a fake object stays for the test to look at */
       free(s->first); /* nobody waits any more, but something may be left */
       if (s->fd < 0) break;
+      if (atomic_load(&s->kind) == K_FILE) gap(38);
 #ifdef _WIN32
       if (atomic_load(&s->kind) == K_FILE) CloseHandle(file_of(s->fd));
       else socket_end(s);
@@ -3560,16 +3642,18 @@ static void close_handle(int64_t h) {
 #endif
   unpin(s);
 }
-void pion_aio_close(int64_t h, int64_t what) {
+/* It is over for everybody from here on. Of a file more is left: that whoever calls lets go of it (`unpin`), and then the system may take its time. */
+static slot *ends_file(int64_t h, int64_t what) {
   BRIEF_CALL();
   const slot *w = what > 0 ? slot_at(what) : NULL;
-  if (h <= 0 || !w) return;
-  /* Whoever got the slot since then has another generation, which `close_handle` sees. */
+  if (h <= 0 || !w) return NULL;
+  /* Whoever got the slot since then has another generation, which `pin_to_close` sees. */
   int32_t k = atomic_load(&w->kind);
-  if (!is_thing(k) || atomic_load(&w->owner) != h) return;
-  close_handle(what);
+  if (!is_thing(k) || atomic_load(&w->owner) != h) return NULL;
+  slot *file = k == K_FILE ? pin_to_close(what) : NULL;
+  if (k != K_FILE) close_handle(what);
   slot *s = pin(h, K_IO); /* a fake wait sleeps on the Io's condition */
-  if (!s) return;
+  if (!s) return file;
   io_t *io = s->p;
   if (io->mode == PION_AIO_FAKE) {
     mu_lock(&io->lock);
@@ -3577,6 +3661,13 @@ void pion_aio_close(int64_t h, int64_t what) {
     mu_unlock(&io->lock);
   }
   unpin(s);
+  return file;
+}
+/* A file is let go of outside, as if the program itself had closed it: should that take long, another thread goes on with the others (`pion_aio_held.h`). This may be the middle of a
+ * release (`let_go`), where no task may wait for a thread that does it (`in_release`). */
+void pion_aio_close(int64_t h, int64_t what) {
+  slot *file = ends_file(h, what);
+  if (file) unpin(file);
 }
 /* ---- What Pion holds ----
  * A Conn, Listener or File is an object of Pion's with the handle in it, made here so that Pion calls `let_go` when the
@@ -4644,6 +4735,7 @@ static int64_t submit(batch *b, int32_t kind, int64_t target, int64_t buf, int32
     o->addr_len = (socklen_t)addr_len;
   }
   if (bi >= 0) { b->in_use[bi] = 2; b->buf_gen[bi]++; }
+  if (kind == PION_AIO_WRITE) fills(s, at, len);
   if (io->mode == PION_AIO_FAKE) {
     mu_lock(&io->lock);
     o->order = io->submitted++;

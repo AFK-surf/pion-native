@@ -14,6 +14,7 @@
 #include "libavcodec/mpeg4audio.h"
 #include "libavformat/isom.h"
 #include "libswscale/cms.h"
+#include "libswscale/lut3d.h"
 #include "libswscale/swscale_internal.h"
 
 #include <libavutil/csp.h>
@@ -38,6 +39,7 @@ static inline four_t between(four_t x, float least, float most) {
 #include "pion_ffmpeg_web_view.h"
 #include "pion_ffmpeg_web_behind.h"
 #include "pion_ffmpeg_web_overlay.h"
+#include "pion_ffmpeg_web_scale.h"
 
 // No other kind of the bridge may have this number: its handles would pass for jobs. 4 is that of its remuxers.
 #define PION_FFMPEG_SLOT_JOB 8u
@@ -249,11 +251,23 @@ static void keep_middle(SwsInternal *c) {
 void __wrap_ff_sws_init_scale(SwsInternal *c) {
     __real_ff_sws_init_scale(c);
     keep_middle(c);
+    int before = g_ran_out;
+    scale_quickly(c); // without memory for it FFmpeg's own functions stay
+    g_ran_out = before;
 }
 
 void __wrap_ff_sws_init_range_convert(SwsInternal *c) {
     __real_ff_sws_init_range_convert(c);
     keep_middle(c);
+}
+
+void __real_ff_sws_lut3d_apply(const SwsLut3D *lut, const uint8_t *in, int in_stride, uint8_t *out, int out_stride, int w, int h);
+void __wrap_ff_sws_lut3d_apply(const SwsLut3D *lut, const uint8_t *in, int in_stride, uint8_t *out, int out_stride, int w, int h);
+
+void __wrap_ff_sws_lut3d_apply(const SwsLut3D *lut, const uint8_t *in, int in_stride, uint8_t *out, int out_stride, int w, int h) {
+    if (!scale_colours_quickly(lut, in, in_stride, out, out_stride, w, h)) {
+        __real_ff_sws_lut3d_apply(lut, in, in_stride, out, out_stride, w, h);
+    }
 }
 
 // What a file says of the screen it was made on and of the light in each picture. The browser's decoder does not

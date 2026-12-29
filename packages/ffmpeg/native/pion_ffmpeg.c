@@ -13535,7 +13535,7 @@ typedef struct lane {
     int64_t clip_max_dur; // clip, video: duration of clip_max_pts packet, ticks of the output
     int64_t last_step_us; // clip, video: latest positive packet duration or step, microseconds
     int started, done;
-    int crossed, seen_vis, in_new_edit, tail_lost; // clip, video: MOV edit state
+    int crossed, seen_vis, out_vis, in_new_edit, tail_lost; // clip, video: MOV edit state; `out_vis`: seen, and not before the output's 0
     int64_t tail_dts, perm_pts, clip_pos; // clip, video: latest dts in `tail`, earliest exposed perm-hidden pts, max input pos
     int64_t vis0_ts, in_dts, in_pos; // clip, video: MOV first visible index ts, latest raw input dts and max pos in `take`
     vis_pos_t vis;     // clip, video: lazy visible-position table for MOV edit checks
@@ -14076,8 +14076,8 @@ static int go_near(reader_t *r, int stream, int64_t to_us, int64_t heard_us) {
 }
 
 // Finds the last keyframe of `stream` shown by `at_us` (rel), or the first one after it. For audio, the
-// packet that is heard then. With `any` the picture shown then, keyframe or not. 1, 0 = there is none, or
-// an error. `*clean`: see is_clean_break.
+// packet that is heard then. With `any` the picture shown then, keyframe or not. 1, 2 = a picture that the
+// edit list of a MOV hides, 0 = there is none, or an error. `*clean`: see is_clean_break.
 static int find_start(reader_t *r, AVPacket *pkt, int stream, int64_t at_us, int any, int64_t *found, int *clean) {
     AVStream *st = r->fmt->streams[stream];
     int video = st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO;
@@ -14096,6 +14096,7 @@ static int find_start(reader_t *r, AVPacket *pkt, int stream, int64_t at_us, int
         int64_t end = t + (video ? 0 : near_us(pkt->duration, st->time_base));
         int usable = pkt->stream_index == stream && ts != AV_NOPTS_VALUE && (any || (pkt->flags & AV_PKT_FLAG_KEY) != 0);
         int ours = pkt->stream_index == stream;
+        int hidden = video && (pkt->flags & AV_PKT_FLAG_DISCARD) != 0;
         int breaks = usable && video ? is_clean_break(st->codecpar, pkt) : 1;
         av_packet_unref(pkt);
         if (!ours) {
@@ -14105,10 +14106,10 @@ static int find_start(reader_t *r, AVPacket *pkt, int stream, int64_t at_us, int
         if (usable && (video ? better : end > at_us || t >= at_us)) {
             *found = t;
             *clean = breaks;
-            got = 1;
+            got = hidden ? 2 : 1;
         }
         if (got && (!video || past)) {
-            return 1;
+            return got;
         }
     }
     return rc == AVERROR_EOF ? got : rc;
@@ -14984,17 +14985,18 @@ static int64_t first_vis_index_ts(AVStream *st) {
     return AV_NOPTS_VALUE;
 }
 
-// Whether the video of a clip starts at this packet, which is shown at `t`. Where one edit of a MOV file follows
-// another, a later keyframe can come first, as the end of the edit before that is not shown.
-static int starts_clip(const clip_t *c, const AVPacket *pkt, int64_t t) {
+// Whether a video of a clip starts at this packet, which is shown at `t`. Where one edit of a MOV file follows
+// another, a later keyframe can come first, as the end of the edit before that is not shown. What `match_key` asks for
+// is a keyframe of the primary video: another one has its own, the first from there on, and it need not have one there.
+static int starts_clip(const clip_t *c, int primary, const AVPacket *pkt, int64_t t) {
+    int hidden = (pkt->flags & AV_PKT_FLAG_DISCARD) != 0;
     if (!(pkt->flags & AV_PKT_FLAG_KEY)) {
         return 0;
     }
-    if (c->match_key) {
-        return ((pkt->flags & AV_PKT_FLAG_DISCARD) != 0) == c->hidden_key &&
-               shown_at(pkt) == c->key_ts && pkt->dts == c->key_dts;
+    if (c->match_key && (primary || t == c->start_us)) {
+        return hidden == c->hidden_key && (!primary || (shown_at(pkt) == c->key_ts && pkt->dts == c->key_dts));
     }
-    return c->whole_start || t == c->start_us || (t > c->start_us && (pkt->flags & AV_PKT_FLAG_DISCARD) == 0);
+    return c->whole_start || t == c->start_us || (t > c->start_us && !hidden);
 }
 
 // Whether each video beside the primary one can follow the clip before: it starts at its own first
@@ -15009,7 +15011,8 @@ static int others_break(remux_t *m, reader_t *r, const clip_t *c) {
     if (left == 0) {
         return 1;
     }
-    int rc = go_near(r, m->lanes[m->primary].in, c->whole_start ? 0 : c->seek_us, PION_FFMPEG_UNKNOWN);
+    // Where the primary one shows nothing, FFmpeg would go to where that begins, and the others may begin before.
+    int rc = go_near(r, m->lanes[m->primary].in, c->whole_start ? 0 : c->seek_us, c->skip_video ? c->start_us : PION_FFMPEG_UNKNOWN);
     while (rc >= 0 && left > 0 && (rc = next_packet(r, m->pkt)) >= 0) {
         const AVStream *in = r->fmt->streams[m->pkt->stream_index];
         int64_t ts = shown_at(m->pkt);
@@ -15019,7 +15022,7 @@ static int others_break(remux_t *m, reader_t *r, const clip_t *c) {
         for (int i = 0; i < m->n_lanes; i++) {
             lane_t *lane = &m->lanes[i];
             if (lane->in == m->pkt->stream_index && !lane->started && ts != AV_NOPTS_VALUE &&
-                starts_clip(c, m->pkt, t)) {
+                starts_clip(c, 0, m->pkt, t)) {
                 lane->started = 1;
                 left--;
                 clean = (c->end_us != PION_FFMPEG_UNKNOWN && t >= c->end_us) || is_clean_break(in->codecpar, m->pkt);
@@ -15203,7 +15206,7 @@ static int hide_front_edit(reader_t *r, AVPacket *pkt, int stream, int64_t req_u
             int starts = !begun && ts != AV_NOPTS_VALUE &&
                          (tc_mode && !c->match_key
                               ? is_key && (tc_mode == 2 || c->whole_start || t >= av_sat_sub64(c->start_us, 1000))
-                              : starts_clip(c, pkt, t));
+                              : starts_clip(c, 1, pkt, t));
             av_packet_unref(pkt);
             if (!begun) {
                 // In Transcoder plain mode, `copy_packet` ends video once `dts >= end_us`, so a keyframe
@@ -15460,7 +15463,7 @@ static int read_stop(remux_t *m, reader_t *r, const clip_t *c, int64_t *stop) {
             ours |= m->lanes[i].in == index;
         }
         if (index == primary && !begun) {
-            begun = starts_clip(c, m->pkt, t);
+            begun = !c->skip_video && starts_clip(c, 1, m->pkt, t);
         }
         if (ours && ts != AV_NOPTS_VALUE && in->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE && (index != primary || begun)) {
             if (bounded && t >= c->end_us) {
@@ -15480,13 +15483,9 @@ static int read_stop(remux_t *m, reader_t *r, const clip_t *c, int64_t *stop) {
     if (rc < 0 && rc != AVERROR_EOF) {
         return rc;
     }
-    if (lead == PION_FFMPEG_UNKNOWN) {
-        *stop = last;
-        return 0;
-    }
-    int64_t end = next_start(lead, last);
+    int64_t end = lead == PION_FFMPEG_UNKNOWN ? last : next_start(lead, last);
     *stop = bounded && end > c->end_us ? c->end_us : end;
-    return 1;
+    return lead != PION_FFMPEG_UNKNOWN;
 }
 
 // Finds where the subtitles of a clip end that another one follows (`stop_us`), and those of other files
@@ -15555,6 +15554,10 @@ static int32_t remux_add(remux_t *m, clip_t *c, int64_t start_us) {
     int rc = 0;
     int clean = 1;
     int video = st == 0 && m->fmt->streams[m->primary]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO;
+    int sound = 0;
+    for (int i = 0; st == 0 && i < m->n_lanes; i++) {
+        sound |= !m->lanes[i].beside && m->lanes[i].in >= 0 && m->fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
+    }
     if (st == 0 && sure && start_us >= whole) {
         st = PION_FFMPEG_E_EMPTY;
     }
@@ -15577,7 +15580,7 @@ static int32_t remux_add(remux_t *m, clip_t *c, int64_t start_us) {
 #endif
     if (st == 0 && !c->whole_start) {
         rc = find_start(r, m->pkt, m->lanes[m->primary].in, start_us, 0, &c->start_us, &clean);
-        if (rc == 0 || (rc > 0 && c->end_us != PION_FFMPEG_UNKNOWN && c->start_us >= c->end_us)) {
+        if (rc == 0 || (rc == 1 && c->end_us != PION_FFMPEG_UNKNOWN && c->start_us >= c->end_us)) {
             st = PION_FFMPEG_E_EMPTY;
         }
 #if !defined(__EMSCRIPTEN__)
@@ -15598,44 +15601,14 @@ static int32_t remux_add(remux_t *m, clip_t *c, int64_t start_us) {
         // exactly as find_start did, since uncompressed sound is cut into packets from there on.
         c->seek_us = (video ? c->start_us : start_us) - COPY_MARGIN_US;
         if (rc > 0 && st == 0 && video && first && can_hide(m)) {
-            int sound = 0;
-            for (int i = 0; i < m->n_lanes; i++) {
-                sound |= !m->lanes[i].beside && m->lanes[i].in >= 0 &&
-                         m->fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
-            }
             int fvis = hide_front_edit(r, m->pkt, m->lanes[m->primary].in, start_us, 0, sound, c);
-            if (fvis < 0) {
-                rc = fvis;
-            } else if (c->skip_video) {
-                if (sound) {
-                    c->start_us = start_us;
-                    c->zero_us = start_us;
-                    c->seek_us = start_us - COPY_MARGIN_US;
-                } else {
-                    st = PION_FFMPEG_E_EMPTY;
-                }
-            }
+            rc = fvis < 0 ? fvis : rc;
         }
     } else if (st == 0 && video && first && can_hide(m) && is_container(r, "mov")) {
         // First clip from 0 into MP4/MOV: still hide permanently-hidden opening pictures (e.g. behind an empty edit).
         c->seek_us = -COPY_MARGIN_US;
-        int sound = 0;
-        for (int i = 0; i < m->n_lanes; i++) {
-            sound |= !m->lanes[i].beside && m->lanes[i].in >= 0 &&
-                     m->fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
-        }
-        int fvis = hide_front_edit(r, m->pkt, m->lanes[m->primary].in, 0, 0, sound, c);
-        if (fvis < 0) {
-            rc = fvis;
-        } else if (c->skip_video) {
-            if (sound) {
-                c->start_us = 0;
-                c->zero_us = 0;
-                c->seek_us = -COPY_MARGIN_US;
-            } else {
-                st = PION_FFMPEG_E_EMPTY;
-            }
-        } else if (c->whole_start) {
+        rc = hide_front_edit(r, m->pkt, m->lanes[m->primary].in, 0, 0, sound, c);
+        if (rc >= 0 && c->whole_start) {
             c->seek_us = 0;
         }
     } else if (st == 0 && video && (!first || (!can_hide(m) && av_match_name("mov", r->fmt->iformat->name)))) {
@@ -15676,6 +15649,22 @@ static int32_t remux_add(remux_t *m, clip_t *c, int64_t start_us) {
                 c->start_us = 0;
             }
         }
+    }
+    // Only the beginning of the output can hide pictures. Of a later clip in which its film shows none, the sound is copied.
+    int64_t from = start_us > 0 ? start_us : 0;
+    if (st == 0 && rc == 2 && !first) {
+        clip_t shown = *c;
+        rc = hide_front_edit(r, m->pkt, m->lanes[m->primary].in, from, 0, sound, &shown);
+        c->skip_video = shown.skip_video;
+    }
+    if (st == 0 && rc >= 0 && c->skip_video) {
+        c->start_us = c->zero_us = from; // whatever keyframe was found on the way there
+        c->match_key = 0;
+        c->seek_us = from - COPY_MARGIN_US;
+        clean = 1; // no picture of it follows those before
+        st = sound ? 0 : PION_FFMPEG_E_EMPTY;
+    } else if (st == 0 && rc >= 0 && c->end_us != PION_FFMPEG_UNKNOWN && c->start_us >= c->end_us) {
+        st = PION_FFMPEG_E_EMPTY;
     }
     if (st == 0 && rc >= 0 && first && c->zero_us != 0) {
         rc = clocks_move(m, r, c->zero_us);
@@ -16024,7 +16013,7 @@ static int place_lanes(remux_t *m, const clip_t *c) {
         AVRational tb = out->time_base;
         lane->started = 0;
         lane->done = lane->cover;
-        lane->crossed = lane->seen_vis = lane->in_new_edit = lane->tail_lost = 0;
+        lane->crossed = lane->seen_vis = lane->out_vis = lane->in_new_edit = lane->tail_lost = 0;
         drop_held(m, &lane->tail);
         free(lane->vis.pos);
         lane->vis = (vis_pos_t){0};
@@ -16211,6 +16200,7 @@ static int put_raw(remux_t *m, lane_t *lane, AVPacket *pkt) {
             }
         } else {
             lane->seen_vis = 1;
+            lane->out_vis |= !hidden_ok;
             if (lane->perm_pts != PION_FFMPEG_UNKNOWN &&
                 (pkt->pts >= lane->perm_pts || lane->crossed || (pkt->flags & AV_PKT_FLAG_KEY) != 0)) {
                 return PION_FFMPEG_E_COPY_EDITS;
@@ -16507,12 +16497,12 @@ static int take(remux_t *m, clip_t *c, lane_t *lane, AVPacket *pkt) {
     }
     int64_t t = rel_us(m->in, in, ts);
     if (type == AVMEDIA_TYPE_VIDEO) {
-        if (c->skip_video) {
+        if (c->skip_video && lane == &m->lanes[m->primary]) { // another video may show some there
             lane->done = 1;
             return 0;
         }
         if (lane->key_pts == PION_FFMPEG_UNKNOWN) {
-            if (!starts_clip(c, pkt, t)) {
+            if (!starts_clip(c, lane == &m->lanes[m->primary], pkt, t)) {
                 return 0;
             }
             if (bounded && t >= c->end_us) {
@@ -16731,7 +16721,7 @@ static int end_clip(remux_t *m, clip_t *c) {
         drop_held(m, &lane->tail);
         lane->tail_dts = PION_FFMPEG_UNKNOWN;
         lane->tail_lost = lane->in_new_edit = 0;
-        if (rc >= 0 && lane->perm_pts != PION_FFMPEG_UNKNOWN && !lane->seen_vis) {
+        if (rc >= 0 && lane->perm_pts != PION_FFMPEG_UNKNOWN && !lane->out_vis) {
             rc = PION_FFMPEG_E_COPY_EDITS;
         }
     }
@@ -16801,7 +16791,7 @@ static int end_clip(remux_t *m, clip_t *c) {
             }
         }
     }
-    m->base_us = next_start(m->lanes[m->primary].end_us, m->shown_us);
+    m->base_us = c->skip_video ? m->shown_us : next_start(m->lanes[m->primary].end_us, m->shown_us);
     close_input(m);
     m->clip++;
     rc = rc >= 0 && is_far(m->base_us) ? AVERROR_INVALIDDATA : rc;

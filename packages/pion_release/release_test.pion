@@ -1,11 +1,70 @@
+import "base64"
 import "crypto"
+import "fetch"
 import "seep_s3"
+import "updater"
 
 fn expect_ok[T, E](result : Result[T, E]) -> T {
   match result {
     Ok(value) => value
     Err(_) => panic("expected success")
   }
+}
+
+fn expect_err[T](result : Result[T, String]) -> String {
+  match result {
+    Ok(_) => panic("expected error")
+    Err(message) => message
+  }
+}
+
+fn test_feed() -> Feed {
+  Feed::{
+    kind: "example-linux-x64",
+    channel: "stable",
+    name: "latest-linux-x64.json",
+    public_base: "https://example.com/updates",
+    allow_http: false,
+  }
+}
+
+fn test_release(build : Int64, version : String) -> Release {
+  let archive = "example archive".to_bytes()
+  Release::{
+    version: version,
+    build: build,
+    file: "linux-x64-" + build.to_string() + "-example.zip",
+    sha256: updater::artifact_sha256_hex(archive),
+    size: archive.length().to_int64(),
+    min_os: "10.15",
+    notes_url: "https://example.com/notes",
+  }
+}
+
+fn test_response(status : Int, body : Bytes) -> fetch::Response {
+  fetch::Response::{
+    status: status,
+    status_text: "",
+    headers: fetch::headers_new(),
+    body: body,
+    url: "https://example.com/updates/latest-linux-x64.json",
+    redirects: 0,
+    received: body.length().to_int64(),
+  }
+}
+
+fn test_keys() -> (Bytes, Bytes, updater::KeyRing) {
+  let seed = Bytes::new(32)
+  let pk = expect_ok(crypto::ed25519_public_key(seed))
+  let ring = expect_ok(signing_ring(seed, pk))
+  (seed, pk, ring)
+}
+
+fn test_other_keys() -> (Bytes, Bytes, updater::KeyRing) {
+  let seed = "12345678901234567890123456789012".to_bytes()
+  let pk = expect_ok(crypto::ed25519_public_key(seed))
+  let ring = expect_ok(signing_ring(seed, pk))
+  (seed, pk, ring)
 }
 
 test "private key must derive the expected public key" {
@@ -52,4 +111,289 @@ test "temporary credential token is part of the signature" {
   let signature = aws_vector(Some("example-session-token"))
   assert(signature.index_of("SignedHeaders=host;range;x-amz-content-sha256;x-amz-date;x-amz-security-token,") >= 0, "session token missing from the signed header list")
   assert(signature.ends_with("Signature=ead293e461dd9b5d7fe67f192905b62ed37d6cafa8500e8e7e2f619682bbbeaf"), "SigV4 signature differs from the reference vector")
+}
+
+test "verify_public succeeds on first 200 without sleeping" {
+  let feed = test_feed()
+  let (seed, _, ring) = test_keys()
+  let body = expect_ok(manifest_bytes(feed, test_release(2L, "1.0.2"), seed))
+  let sleeps : Array[Int] = []
+  let mut calls = 0
+  let res = verify_public_with(
+    feed, body, ring, None,
+    fn() {
+      calls = calls + 1
+      Ok(test_response(200, body))
+    },
+    fn(ms) { sleeps.push(ms) },
+    [10, 20, 40],
+  )
+  assert(res.is_ok(), "expected first 200 to pass")
+  assert(calls == 1, "expected 1 call")
+  assert(sleeps.length() == 0, "expected 0 sleeps")
+}
+
+test "verify_public retries transient 404, 408, 429, 5xx and transport errors" {
+  let feed = test_feed()
+  let (seed, _, ring) = test_keys()
+  let body = expect_ok(manifest_bytes(feed, test_release(2L, "1.0.2"), seed))
+  let responses : Array[Result[fetch::Response, String]] = [
+    Ok(test_response(404, Bytes::new(0))),
+    Ok(test_response(408, Bytes::new(0))),
+    Ok(test_response(429, Bytes::new(0))),
+    Ok(test_response(503, Bytes::new(0))),
+    Err("timeout during GET"),
+    Ok(test_response(200, body)),
+  ]
+  let sleeps : Array[Int] = []
+  let mut idx = 0
+  let res = verify_public_with(
+    feed, body, ring, None,
+    fn() {
+      let item = responses[idx]
+      idx = idx + 1
+      item
+    },
+    fn(ms) { sleeps.push(ms) },
+    [1, 2, 4, 8, 16],
+  )
+  assert(res.is_ok(), "expected eventual 200 to pass")
+  assert(idx == 6, "expected 6 attempts")
+  assert(sleeps.length() == 5, "expected 5 sleeps")
+  assert(sleeps[0] == 1 && sleeps[1] == 2 && sleeps[2] == 4 && sleeps[3] == 8 && sleeps[4] == 16, "unexpected backoff sequence")
+}
+
+test "verify_public retries stale valid 200 manifest until new manifest appears" {
+  let feed = test_feed()
+  let (seed, _, ring) = test_keys()
+  let old_body = expect_ok(manifest_bytes(feed, test_release(1L, "1.0.1"), seed))
+  let new_body = expect_ok(manifest_bytes(feed, test_release(2L, "1.0.2"), seed))
+  let sleeps : Array[Int] = []
+  let mut idx = 0
+  let res = verify_public_with(
+    feed, new_body, ring, Some(old_body),
+    fn() {
+      idx = idx + 1
+      if idx <= 2 { Ok(test_response(200, old_body)) } else { Ok(test_response(200, new_body)) }
+    },
+    fn(ms) { sleeps.push(ms) },
+    [1, 2, 4],
+  )
+  assert(res.is_ok(), "expected stale 200 then new 200 to pass")
+  assert(idx == 3, "expected 3 attempts")
+  assert(sleeps.length() == 2 && sleeps[0] == 1 && sleeps[1] == 2, "expected 2 sleeps")
+}
+
+test "verify_public retries exact pre-rotation manifest during key rotation" {
+  let feed = test_feed()
+  let (old_seed, _, _) = test_other_keys()
+  let (new_seed, _, new_ring) = test_keys()
+  let old_body = expect_ok(manifest_bytes(feed, test_release(42L, "1.0.42"), old_seed))
+  let new_body = expect_ok(manifest_bytes(feed, test_release(43L, "1.0.43"), new_seed))
+  let sleeps : Array[Int] = []
+  let mut idx = 0
+  let res = verify_public_with(
+    feed, new_body, new_ring, Some(old_body),
+    fn() {
+      idx = idx + 1
+      if idx == 1 { Ok(test_response(200, old_body)) } else { Ok(test_response(200, new_body)) }
+    },
+    fn(ms) { sleeps.push(ms) },
+    [5, 10],
+  )
+  assert(res.is_ok(), "expected pre-rotation manifest retry to succeed")
+  assert(idx == 2 && sleeps.length() == 1 && sleeps[0] == 5, "expected 1 retry")
+}
+
+test "verify_public fails after exhausting retries on 404 and stale 200" {
+  let feed = test_feed()
+  let (seed, _, ring) = test_keys()
+  let old_body = expect_ok(manifest_bytes(feed, test_release(1L, "1.0.1"), seed))
+  let new_body = expect_ok(manifest_bytes(feed, test_release(2L, "1.0.2"), seed))
+  let sleeps_404 : Array[Int] = []
+  let mut calls_404 = 0
+  let err_404 = expect_err(verify_public_with(
+    feed, new_body, ring, None,
+    fn() {
+      calls_404 = calls_404 + 1
+      Ok(test_response(404, Bytes::new(0)))
+    },
+    fn(ms) { sleeps_404.push(ms) },
+    [1, 2, 4],
+  ))
+  assert(err_404 == "public manifest verification returned HTTP 404", "unexpected 404 error: " + err_404)
+  assert(calls_404 == 4 && sleeps_404.length() == 3, "expected 4 attempts and 3 sleeps on 404 exhaustion")
+
+  let sleeps_stale : Array[Int] = []
+  let mut calls_stale = 0
+  let err_stale = expect_err(verify_public_with(
+    feed, new_body, ring, Some(old_body),
+    fn() {
+      calls_stale = calls_stale + 1
+      Ok(test_response(200, old_body))
+    },
+    fn(ms) { sleeps_stale.push(ms) },
+    [1, 2],
+  ))
+  assert(err_stale == "public manifest differs from the just-published manifest", "unexpected stale error: " + err_stale)
+  assert(calls_stale == 3 && sleeps_stale.length() == 2, "expected 3 attempts and 2 sleeps on stale exhaustion")
+}
+
+test "verify_public fails immediately on permanent 403 and invalid signature" {
+  let feed = test_feed()
+  let (seed, _, ring) = test_keys()
+  let (other_seed, _, _) = test_other_keys()
+  let body = expect_ok(manifest_bytes(feed, test_release(2L, "1.0.2"), seed))
+  let foreign = expect_ok(manifest_bytes(feed, test_release(1L, "1.0.1"), other_seed))
+
+  let sleeps_403 : Array[Int] = []
+  let mut calls_403 = 0
+  let err_403 = expect_err(verify_public_with(
+    feed, body, ring, None,
+    fn() {
+      calls_403 = calls_403 + 1
+      Ok(test_response(403, Bytes::new(0)))
+    },
+    fn(ms) { sleeps_403.push(ms) },
+    [1, 2, 4],
+  ))
+  assert(err_403 == "public manifest verification returned HTTP 403", "unexpected 403 error: " + err_403)
+  assert(calls_403 == 1 && sleeps_403.length() == 0, "403 must not retry")
+
+  let sleeps_bad : Array[Int] = []
+  let mut calls_bad = 0
+  let err_bad = expect_err(verify_public_with(
+    feed, body, ring, None,
+    fn() {
+      calls_bad = calls_bad + 1
+      Ok(test_response(200, "{\"signed\":{}}".to_bytes()))
+    },
+    fn(ms) { sleeps_bad.push(ms) },
+    [1, 2, 4],
+  ))
+  assert(err_bad.index_of("signed envelope missing key") >= 0, "unexpected bad envelope error: " + err_bad)
+  assert(calls_bad == 1 && sleeps_bad.length() == 0, "invalid envelope must not retry")
+
+  let sleeps_foreign : Array[Int] = []
+  let mut calls_foreign = 0
+  let err_foreign = expect_err(verify_public_with(
+    feed, body, ring, None,
+    fn() {
+      calls_foreign = calls_foreign + 1
+      Ok(test_response(200, foreign))
+    },
+    fn(ms) { sleeps_foreign.push(ms) },
+    [1, 2, 4],
+  ))
+  assert(err_foreign.index_of("untrusted signing key id") >= 0, "unexpected untrusted error: " + err_foreign)
+  assert(calls_foreign == 1 && sleeps_foreign.length() == 0, "untrusted key must not retry when not previous_body")
+
+  let sleeps_mix : Array[Int] = []
+  let mut calls_mix = 0
+  let err_mix = expect_err(verify_public_with(
+    feed, body, ring, None,
+    fn() {
+      calls_mix = calls_mix + 1
+      if calls_mix == 1 { Ok(test_response(404, Bytes::new(0))) } else { Ok(test_response(403, Bytes::new(0))) }
+    },
+    fn(ms) { sleeps_mix.push(ms) },
+    [1, 2, 4],
+  ))
+  assert(err_mix == "public manifest verification returned HTTP 403", "unexpected mixed error: " + err_mix)
+  assert(calls_mix == 2 && sleeps_mix.length() == 1, "must stop immediately when permanent 403 follows 404")
+}
+
+test "public_get_retry_with respects retry_404 flag and stops on permanent errors" {
+  let sleeps_no404 : Array[Int] = []
+  let mut calls_no404 = 0
+  let res_no404 = expect_ok(public_get_retry_with(
+    fn() {
+      calls_no404 = calls_no404 + 1
+      Ok(test_response(404, Bytes::new(0)))
+    },
+    fn(ms) { sleeps_no404.push(ms) },
+    [1, 2, 4],
+    false,
+  ))
+  assert(res_no404.status == 404 && calls_no404 == 1 && sleeps_no404.length() == 0, "initial 404 must not retry")
+
+  let sleeps_404 : Array[Int] = []
+  let mut calls_404 = 0
+  let res_404 = expect_ok(public_get_retry_with(
+    fn() {
+      calls_404 = calls_404 + 1
+      if calls_404 < 3 { Ok(test_response(404, Bytes::new(0))) } else { Ok(test_response(200, "ok".to_bytes())) }
+    },
+    fn(ms) { sleeps_404.push(ms) },
+    [1, 2, 4],
+    true,
+  ))
+  assert(res_404.status == 200 && calls_404 == 3 && sleeps_404.length() == 2, "expected 404 retry to succeed")
+
+  let sleeps_err : Array[Int] = []
+  let mut calls_err = 0
+  let err_msg = expect_err(public_get_retry_with(
+    fn() {
+      calls_err = calls_err + 1
+      Err("network error")
+    },
+    fn(ms) { sleeps_err.push(ms) },
+    [1, 2],
+    false,
+  ))
+  assert(err_msg == "network error" && calls_err == 3 && sleeps_err.length() == 2, "expected transport error exhaustion")
+}
+
+test "plan_manifest is idempotent only for byte-identical live manifests" {
+  let feed = test_feed()
+  let (seed, pk, ring) = test_keys()
+  let (prev_seed, prev_pk, _) = test_other_keys()
+  let rotated_live_keys = expect_ok(live_ring(pk, Some(prev_pk)))
+  let rel1 = test_release(1L, "1.0.1")
+  let rel1_alt = test_release(1L, "1.0.1-rebuild")
+  let rel2 = test_release(2L, "1.0.2")
+  let body1 = expect_ok(manifest_bytes(feed, rel1, seed))
+  let body1_prev = expect_ok(manifest_bytes(feed, rel1, prev_seed))
+
+  // Non-initial rerun with byte-identical manifest skips upload.
+  match expect_ok(plan_manifest(feed, test_response(200, body1), rel1, seed, ring, ring, false)) {
+    PublishPlan::AlreadyLive(b) => assert(bytes_equal(b, body1), "expected identical body")
+    PublishPlan::Upload(_, _, _, _) => panic("expected AlreadyLive for identical non-initial rerun")
+  }
+
+  // Initial rerun with byte-identical manifest skips upload.
+  match expect_ok(plan_manifest(feed, test_response(200, body1), rel1, seed, ring, ring, true)) {
+    PublishPlan::AlreadyLive(b) => assert(bytes_equal(b, body1), "expected identical body")
+    PublishPlan::Upload(_, _, _, _) => panic("expected AlreadyLive for identical initial rerun")
+  }
+
+  // Rotation rerun when the new key already published build 1 skips upload.
+  match expect_ok(plan_manifest(feed, test_response(200, body1), rel1, seed, ring, rotated_live_keys, false)) {
+    PublishPlan::AlreadyLive(b) => assert(bytes_equal(b, body1), "expected identical body")
+    PublishPlan::Upload(_, _, _, _) => panic("expected AlreadyLive for identical rotation rerun")
+  }
+
+  // Same build with different metadata or different signing key is strictly rejected.
+  let err_diff = expect_err(plan_manifest(feed, test_response(200, body1), rel1_alt, seed, ring, ring, false))
+  assert(err_diff.index_of("already live with a different manifest") >= 0, "unexpected diff error: " + err_diff)
+  let err_key = expect_err(plan_manifest(feed, test_response(200, body1_prev), rel1, seed, ring, rotated_live_keys, false))
+  assert(err_key.index_of("already live with a different manifest") >= 0, "unexpected key diff error: " + err_key)
+
+  // Initial with a different live manifest still fails with the existing error.
+  let err_init = expect_err(plan_manifest(feed, test_response(200, body1), rel2, seed, ring, ring, true))
+  assert(err_init == "--initial requires a missing live manifest", "unexpected initial error: " + err_init)
+
+  // Older candidate build is still rejected.
+  let body2 = expect_ok(manifest_bytes(feed, rel2, seed))
+  let err_old = expect_err(plan_manifest(feed, test_response(200, body2), rel1, seed, ring, ring, false))
+  assert(err_old.index_of("greater than live build 2") >= 0, "unexpected stale build error: " + err_old)
+}
+
+test "bytes_equal compares lengths and raw bytes" {
+  assert(bytes_equal("abc".to_bytes(), "abc".to_bytes()), "equal bytes")
+  assert(!bytes_equal("abc".to_bytes(), "abd".to_bytes()), "same length different byte")
+  assert(!bytes_equal("ab".to_bytes(), "abc".to_bytes()), "different lengths")
+  let invalid_a = expect_ok(base64::decode("gAE="))
+  let invalid_b = expect_ok(base64::decode("gAI="))
+  assert(!bytes_equal(invalid_a, invalid_b), "distinct invalid UTF-8 sequences must differ")
 }

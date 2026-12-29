@@ -3337,6 +3337,13 @@ static void tasks_said(char said[40]) {
   if (snprintf(said, 40, "%s", is) >= 40) memcpy(said + 36, "...", 4);
   for (; *said; said++) if (*said < ' ' || *said > '~') *said = '?';
 }
+#if defined(HELD) && defined(_WIN32)
+/* Nobody ran `Fibers` on a Windows before 11 and Server 2022, the first where a socket itself tells its thread. So there `Auto` takes
+ * them only when told to. Whoever runs all of the tests on an older one and finds them well may take this away. */
+static const char *untried(void) { return g_win.notify && !NO_NOTES() ? "" : "nobody tried `Fibers` on a Windows before 11 and Server 2022 yet"; }
+#else
+#define untried() ""
+#endif
 /* Whether `Auto` is to take `Fibers`. Whoever runs a program says so, to try them or to get away from them at once, without a change
  * to it. So nobody but `Auto` asks, each time, and nothing that stands there lets `open` fail. What came of it goes into `why`;
  * `*unmet` when that is not what it says. */
@@ -3344,9 +3351,10 @@ static int fibers_said(char why[REASON], int *unmet) {
   char said[40];
   tasks_said(said);
   if (!*said) {
-#if defined(HELD) && !defined(_WIN32)
+#ifdef HELD
     const char *lacks = backend_lacks(PION_AIO_FIBERS);
     if (!*lacks) lacks = takeover_lacks();
+    if (!*lacks) lacks = untried();
     if (!*lacks) return 1;
     snprintf(why, REASON, "%s", lacks);
 #endif

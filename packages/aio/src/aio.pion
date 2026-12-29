@@ -104,7 +104,7 @@ let MOST_AT_ONCE : Int = 32
 /// How an `Io` does its work. The rest of a program never needs to know.
 #derive(Eq)
 pub enum Backend {
-  /// The library chooses; `Io::info` tells what and why. On Linux and macOS it takes `Fibers` where the program can have them, and on Windows `Iocp`. Whoever runs the program can override that with `PION_AIO_TASKS` (`threads` keeps each task on its own thread; `fibers` asks for `Fibers` on Windows as well). The README tells more ("Which one runs").
+  /// The library chooses; `Io::info` tells what and why. On Linux, macOS and Windows (11, Server 2022 and later) it takes `Fibers` where the program can have them, and gives each task a thread where not. Whoever runs the program can override that with `PION_AIO_TASKS` (`threads` keeps each task on its own thread; `fibers` asks for `Fibers` on an older Windows as well). The README tells more ("Which one runs").
   Auto
   /// Linux io_uring for batches. Opening fails where the system refuses it.
   Uring
@@ -118,7 +118,7 @@ pub enum Backend {
   Threads
   /// The calling thread alone: nothing runs in the background.
   Single
-  /// On Linux and macOS (x86-64 and arm64) and on Windows (x86-64, linked by MinGW or `lld-link`): tasks that are no threads, and io_uring, epoll, a kqueue or a completion port for direct calls too. Default of `Auto` on Linux and macOS; opt-in on Windows. Read what the README says of it first.
+  /// On Linux and macOS (x86-64 and arm64) and on Windows (x86-64, linked by MinGW or `lld-link`): tasks that are no threads, and io_uring, epoll, a kqueue or a completion port for direct calls too. Default of `Auto` on all three. Read what the README says of it first.
   /// Tasks inherit the caller's floating-point controls, even when they change threads or use `io.blocking`.
   /// If C code changes rounding, FTZ/DAZ, exception masks or x87 precision, it must restore them before calling any function in this library (including `io.check()`), waiting or returning. Otherwise another task on the thread may use the changed settings until the next check.
   Fibers
@@ -246,7 +246,7 @@ pub struct Io {
   priv w : Option[World]
 }
 
-/// Opens an implementation. On Linux and macOS `Auto` takes `Fibers` where the program can have them (using epoll on Linux and kqueue on macOS), else io_uring where it works, else epoll, or `Kqueue` on macOS; on iOS `Kqueue`, on Windows `Iocp`. Each time
+/// Opens an implementation. On Linux, macOS and Windows `Auto` takes `Fibers` where the program can have them (using epoll on Linux, a kqueue on macOS and a completion port on Windows), else io_uring where it works, else epoll, or `Kqueue` on macOS and `Iocp` on Windows; on iOS `Kqueue`. Each time
 /// it looks at the environment variable `PION_AIO_TASKS` first (`fibers` or `threads`), and nothing that stands there lets it fail.
 /// On Linux explicit `Fibers` takes io_uring where it works, else epoll. With epoll, what comes from the network is seen up to 10 µs later while other tasks keep the thread busy.
 /// `tasks`: how many may run at once, 1 to 1048574. Each task needs a free handle. The limit reserves no memory.

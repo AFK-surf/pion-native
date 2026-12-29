@@ -1091,7 +1091,7 @@ match outlet.next()? {
 - **中途加入的观众**：先给他所有的 `Header`，再从任意一个 `Start` 开始往后全部给他。MPEG-TS 没有 `Header`，因为它的信息表在每个 `Start` 前面都会再来一次。Matroska 和 WebM 里，最后一个关键帧往后的画面没有自己的 `Start`；FFmpeg 6.1 之前的版本，在这两种格式里一个 `Start` 都没有（它忘了标）：请改用 MP4 或 MPEG-TS。时间仍然是整部影片的时间，所以对这样的观众来说不是从 0 开始。
 - **内存**：写入时如果已经有 `max_bytes`（默认 16 MiB）或更多数据没人取，这次调用会先等，等到少于这个数。所以积压的最多就是这么多，再加上一次调用产生的数据；很长的声音请分几次给。`timeout_ms`（默认 30 秒）内没有任何人来取，`Writer` 就以 `Other(OUTLET_FULL)` 失败。两个数都必须大于 0，否则是 `BadArg`。不能等的程序，例如画面来自直播，可以先问 `waiting`，积压多了就跳过一些画面。
 - **读写都在一个线程**也可以：每次调用 `Writer` 之后，用 `next(timeout_ms=Some(0L))` 一直取到 `Nothing`。这样不管 `max_bytes` 是多少，它都不会等。
-- **和 `aio` 一起用**：编码要放进 `io.blocking`，因为 `Writer` 是在 C 里等的，`aio` 没法趁这时换别的任务来跑。直接写在任务里，会挡住同一个线程上的其他任务，来取数据的那个也在内：`Auto` 选了 `Fibers` 时（Linux 和 macOS）每次挡 20 到 40 毫秒，写明 `Backend::Fibers` 和 `cores=1` 时一直挡到 `timeout_ms` 到期。
+- **和 `aio` 一起用**：编码要放进 `io.blocking`，因为 `Writer` 是在 C 里等的，`aio` 没法趁这时换别的任务来跑。直接写在任务里，会挡住同一个线程上的其他任务，来取数据的那个也在内：`Auto` 选了 `Fibers` 时（Linux、macOS 和 Windows）每次挡 20 到 40 毫秒，写明 `Backend::Fibers` 和 `cores=1` 时一直挡到 `timeout_ms` 到期。
 - **结束**：`finish` 只说明数据都已放进 `Outlet`，不说明已经被取走。只有 `End` 才表示影片完整。如果 `Writer` 失败了、没有 `finish` 就关闭，或者根本没能打开，`Outlet` 会在已经产生的数据之后以 `Other(OUTLET_BROKEN)` 结束。请让观众那边也知道，例子的做法是不发 HTTP 的最后一个分块。
 - **任何一边都可以随时离开**：`Outlet::close` 会结束 `Writer` 的等待，也会结束另一个线程上正在等的 `next`（两边都得到 `Other(OUTLET_CLOSED)`；之后再调用 `next` 是 `BadHandle`）。`Writer::close` 也会结束 `next` 的等待（`Other(OUTLET_BROKEN)`）。一个 `Outlet` 只能给一个 `Writer` 用，而且只能用一次。
 - MP4 配 AAC 时，第一张画面会多显示约 20 毫秒，也就是声音提前开始的那一点。复制时如果声音比画面晚开始（或者反过来），晚的那一路的第一个数据包会放在时间 0，后面的都在原来的时间。加上 `movflags=+delay_moov`，这两种情况都可以避免，这时文件头和第一个片段一起来。

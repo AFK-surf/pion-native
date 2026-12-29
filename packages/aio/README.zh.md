@@ -4,7 +4,7 @@
 
 一套接口管网络连接、文件和并发任务，底层实现可以换，思路来自 Zig 的 `std.Io`（两边的对照见 [ZIG.zh.md](ZIG.zh.md)）。程序拿到一个 `Io` 就用，从不过问它底下怎么做。
 
-**在 Linux 和 macOS 上，`Auto` 默认用 [`Fibers`](#fibers) 跑任务**（等待时，Linux 上走 epoll，macOS 上走 kqueue），普通调用（`io.recv(c, buf)`）和任务共用可用核，不再每个任务占一个线程。[批量操作 `Batch`](#批量操作)在 Linux 上照旧走 io_uring。在 Windows、iOS，以及 `Fibers` 不可用（或设了 `PION_AIO_TASKS=threads`）的环境里，`Uring`、`Epoll`、`Kqueue` 和 `Iocp` 只管[批量操作 `Batch`](#批量操作)：普通调用会占住线程，每个任务是一个线程。
+**在 Linux、macOS 和 Windows 上，`Auto` 默认用 [`Fibers`](#fibers) 跑任务**（等待时，Linux 上走 epoll，macOS 上走 kqueue，Windows 上走完成端口；Windows 要 [11 或 Server 2022 起](#windows-上的-fibers)），普通调用（`io.recv(c, buf)`）和任务共用可用核，不再每个任务占一个线程。[批量操作 `Batch`](#批量操作)在 Linux 上照旧走 io_uring。在 iOS、更早的 Windows，以及 `Fibers` 不可用（或设了 `PION_AIO_TASKS=threads`）的环境里，`Uring`、`Epoll`、`Kqueue` 和 `Iocp` 只管[批量操作 `Batch`](#批量操作)：普通调用会占住线程，每个任务是一个线程。
 
 ## 从这里开始
 
@@ -67,7 +67,7 @@ let scripted = aio::Fake::new().io() // or a test writes down what happens
 | `Iocp` | 批量操作走 Windows 的完成端口，文件交给线程池 |
 | `Threads` | 每个要等待的操作占一个线程 |
 | `Single` | 只用调用它的那个线程，后台什么都不跑 |
-| `Fibers` | 默认用进程可用的核（Linux 和 macOS 上 `Auto` 的默认实现，Windows 上需显式选用）。等待时，Linux 上用 io_uring 或 epoll，macOS 上用 kqueue，Windows 上用完成端口 |
+| `Fibers` | 默认用进程可用的核（Linux、macOS 和 Windows 上 `Auto` 的默认实现）。等待时，Linux 上用 io_uring 或 epoll，macOS 上用 kqueue，Windows 上用完成端口 |
 | `Fake` | 没有内核、网络和磁盘：收到什么、谁先完成，都由测试决定 |
 
 Linux 有 `Uring`、`Epoll` 和 `Fibers`（x86-64 与 arm64），macOS 有 `Kqueue` 和 `Fibers`，iOS 有 `Kqueue`，Windows（10 及以后）有 `Iocp`，由 MinGW 链接的 x86-64 程序还有 `Fibers`，0.14.1 起由 `lld-link` 链接的也有；`Threads` 和 `Single` 这几个系统都有。指定了别的系统的实现，会得到 `Unsupported`，原因用 `aio::Backend::Fibers.why_not()` 取，是一句可以写进日志的英文。Android 上能编译，但每次 `Io::open` 都返回 `Unsupported`；`Fake::new` 在那里会 panic 并说明原因。目前程序还不能插入自己写的实现。
@@ -132,7 +132,7 @@ let sizes = io.all(files, fn(f) { io.size(f) })?
 - `blocking(f)` 用来包住会阻塞或很吃栈的调用（SQLite、FFmpeg），`check()` 用在长时间的计算里。任务是线程时，两者都没有代价；用 `Fibers` 时，前者把 `f` 放到另一个线程上跑，同时有几个这样的调用就有几个线程，后者让别的任务也能跑一会儿。用完的线程最多留 16 个给后面的调用，10 秒没有活就退出，`Io` 关闭时也会全部退出。
 - `open_file(path, write=true)` 会保留文件里原有的内容。要从头重写，就加上 `truncate=true`，否则原来的文件更长时，旧的尾巴会留在新内容后面。
 
-`tasks~` 限制同时有多少个任务，不写就是 1024：来 2000 个客户，上面那个服务器会拒绝 976 个，除非打开 `Io` 时把它写大。Linux 和 macOS 上 `Auto` 默认用 [`Fibers`](#fibers)，写大以后就能同时服务几千个。每个任务一个线程的地方（Windows、iOS，或设了 `PION_AIO_TASKS=threads`），要服务这么多连接请用批量操作。
+`tasks~` 限制同时有多少个任务，不写就是 1024：来 2000 个客户，上面那个服务器会拒绝 976 个，除非打开 `Io` 时把它写大。Linux、macOS 和 Windows 上 `Auto` 默认用 [`Fibers`](#fibers)，写大以后就能同时服务几千个。每个任务一个线程的地方（iOS、Windows 11 和 Server 2022 之前的 Windows，或设了 `PION_AIO_TASKS=threads`），要服务这么多连接请用批量操作。
 
 ### 几个任务往一条连接上发
 
@@ -333,7 +333,7 @@ aio::Event::Sent(c, buf, sent) => {
 let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000, cores=1)?
 ```
 
-用 `Fibers` 时，上面那个服务器一个字都不用改，就能用一个线程服务几千个客户，所有等待都交给 io_uring；不让用 io_uring 的地方（大多数容器都是这样）交给 epoll（0.13.1 起，[有几处不同](#哪些地方不一样)）；在 macOS 上（0.11.0 起）交给 kqueue，在 [Windows](#windows-上的-fibers) 上（0.13.0 起）交给完成端口。每个任务有自己的栈。它等待时别的任务接着跑：等这个库的调用时是这样，等 Pion 自己的 `Channel`、`Mutex`、`scope` 和 `sleep_ms` 时也是这样。Linux 和 macOS 上，程序能用时 `Auto` 默认就选 `Fibers`；Windows 上默认仍用 `Iocp`，需要环境变量 [`PION_AIO_TASKS`](#pion_aio_tasks) 设成 `fibers` 才用。使用前要知道：
+用 `Fibers` 时，上面那个服务器一个字都不用改，就能用一个线程服务几千个客户，所有等待都交给 io_uring；不让用 io_uring 的地方（大多数容器都是这样）交给 epoll（0.13.1 起，[有几处不同](#哪些地方不一样)）；在 macOS 上（0.11.0 起）交给 kqueue，在 [Windows](#windows-上的-fibers) 上（0.13.0 起）交给完成端口。每个任务有自己的栈。它等待时别的任务接着跑：等这个库的调用时是这样，等 Pion 自己的 `Channel`、`Mutex`、`scope` 和 `sleep_ms` 时也是这样。Linux、macOS 和 Windows 上，程序能用时 `Auto` 默认就选 `Fibers`，除非环境变量 [`PION_AIO_TASKS`](#pion_aio_tasks) 设成了 `threads`。使用前要知道：
 
 - **用 `Fibers` 请装 Pion 0.2.1 或更新的版本。** 即使另一个线程在第一个 `Io` 打开前就拿了 `Mutex`，任务等它时，别的任务也能继续跑。运行库太旧时，指定 `Fibers` 打开会返回 `Unsupported`；`Auto` 会退回线程，`io.info().reason` 会说明运行库缺少 `pion_mutex_try_lock`。
 - **请用 0.13.0 或更新的版本。** 在这之前，macOS 上的程序只要不止一个线程，就可能偶尔卡死在 `close` 里：有任务在等同一条连接或同一个监听口，刚刚被取消，或者刚到时限。这样的程序杀也杀不掉，要重启机器才会消失。
@@ -374,14 +374,50 @@ let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000, cores
 - 不停做这类调用、却从来不用等的任务，也算占着线程，比如从堆着几千个值的 `Channel` 里一个接一个地取，每个只算几微秒。过了这 40 毫秒左右，它下一次这样调用时，其他任务先跑一轮，然后它再接着跑。同一线程上有好几个这样的任务时，它们轮流跑，每次几毫秒（0.14.2 起；以前，其他任务可能要等到它们全部做完）。
 - 所以，任何一次这样的调用之后，任务都可能换了线程，自己开着 `group` 时也一样；根本不用等的也算，比如 `io.check()`，或者 `recv` 时东西已经在那里。只有拿着的 `Mutex`、开着的 `Batch` 和 `aio::on_one_thread` 能让它留在原来的线程上。如果一个 C 库在两次调用之间把东西存在线程里，而中间有这样的调用，就要把这两次一起放进 `aio::on_one_thread`。
 - 接手的线程挡住的信号，和原来那个线程刚开始时一样（Windows 没有信号）。系统替每个线程记着的其他东西，比如优先级、能在哪些处理器上跑，它是从一个 `group` 都没开着时打开 `group` 的那个线程得来的。Windows 上则和每个新线程一样：普通优先级，程序能用的处理器都能用。
-- `Auto` 选了 `Fibers` 时（Linux 和 macOS 上默认如此，见 [`PION_AIO_TASKS`](#pion_aio_tasks)），每个任务都有人接手。为此，打开 `group` 的线程自己不跑任务，只等它们做完，所以会多开一个线程。Linux 上，这些任务等待时走 epoll，这样有任务拿着 `Mutex`、开着 `Batch` 或在 `aio::on_one_thread` 里等待而移交线程时，只交接一个描述符，不必逐个重提交在等的任务。`Batch` 从不离开自己的线程，所以内核允许时仍走 io_uring。
+- `Auto` 选了 `Fibers` 时（Linux、macOS 和 Windows 上默认如此，见 [`PION_AIO_TASKS`](#pion_aio_tasks)），每个任务都有人接手。为此，打开 `group` 的线程自己不跑任务，只等它们做完，所以会多开一个线程。Linux 上，这些任务等待时走 epoll，这样有任务拿着 `Mutex`、开着 `Batch` 或在 `aio::on_one_thread` 里等待而移交线程时，只交接一个描述符，不必逐个重提交在等的任务。`Batch` 从不离开自己的线程，所以内核允许时仍走 io_uring。
 - 程序点名要 `Fibers` 时，打开 `group` 的线程照旧也跑任务，那里的任务没有人接手；写了 `cores=1` 时，所有任务都是这样。有人接手的，是另外开的那些线程；不过，如果那里有别的任务正拿着 `Mutex`、开着 `Batch` 或者在 `aio::on_one_thread` 里等待，它离不开那个线程，也就没有人接手。
 - 用 io_uring 时，被占着的线程会先留着它的旧环，回到库里或者结束时才清掉。这期间关掉的 TCP 连接，如果当时在旧环里有等待中的操作，仍会立刻发结束通知让对方看到断开；但关掉的 UDP 套接字的端口要等那条线程回来才会放开。一万个连接在等时，io_uring 上接手一次约多花 25～30 毫秒处理器时间（epoll 约 1 毫秒），因为每个在等的操作都要在新环上重提、在旧环上取消。一次收发空唤醒满 128 次，或者没有内存可用来等待时，内核会让自己的线程（`iou-wrk`）去做它。被占着的线程只要有一次收发在那里，就没有人接手，其他任务要等这个线程自己回来（0.14.3 起）。接手的线程要从 `/proc` 里读出那个环还有哪些操作在等，才能知道这一点；读不到时（没有挂 `/proc`，或者程序的描述符用完了），也没有人接手。
 - 占着线程的任务，这段时间自己占一个线程，和 `Threads` 一样。系统开不出线程，或者用 io_uring 时没有描述符给那个线程的环，其他任务就继续等，stderr 上会说一句。对等着的任务来说，40 毫秒仍然很久：可能花这么长时间的事，还是应该放进 `io.blocking`。
 
 ### Windows 上的 `Fibers`
 
-程序照样一个字都不用改，`cores` 的意思也一样（0.14.1 及以后的版本；以前所有任务都在一个核上跑）。除了上面说的，那里还有几点不同：
+从 Windows 11 和 Server 2022 起，由 MinGW 或 `lld-link` 链接的 x86-64 程序，`Auto` 默认就用它。用 `link.exe` 链接的程序，还有更早的 Windows（在那里还没有人试过），每个任务仍是一个线程，原因写在 `io.info().reason` 里。程序照样一个字都不用改，`cores` 的意思也一样（0.14.1 及以后的版本；以前所有任务都在一个核上跑）。除了上面说的，那里还有几点不同：
+
+- **和每个任务一个线程比。** 用这个库写的回显服务器，客户收到回答就立刻再问。GitHub 的一台 Windows Server 2025 机器，四个处理器里两个给服务器，两个给客户。在三台这样的机器上轮流跑，每格是 5 到 12 次的中位数，2026 年 12 月 28 和 29 日量的：
+
+  | 连接数 | | 每秒回答 | 99% 的回答不超过 | 最久一次 |
+  | ---: | --- | ---: | ---: | ---: |
+  | 2,048 | `Fibers` | 12.5 万 | 48 毫秒 | 55 毫秒 |
+  | | 每个任务一个线程 | 17.9 万 | 204 毫秒 | 292 毫秒 |
+  | | Go 1.26 | 11.4 万 | 42 毫秒 | 55 毫秒 |
+  | 16,384 | `Fibers` | 11.0 万 | 215 毫秒 | 230 毫秒 |
+  | | 每个任务一个线程 | 17.1 万 | 976 毫秒 | 3,086 毫秒 |
+  | | Go 1.26 | 10.4 万 | 221 毫秒 | 231 毫秒 |
+
+  所以不再有人等很久；但服务器一直没得歇的时候，回答的总数会少一些：2,048 条连接时少 30%，16,384 条时少 36%。每次跑出来不完全一样：16,384 条连接时，所有这些次里最久的一次回答要 1.04 秒，那次旁边碰巧有系统服务醒来（Go 最久 0.55 秒，每个任务一个线程最久 3.26 秒）。活不多时（2,048 条连接，每秒一共问 2 万次，在一台机器上各跑两次），三种写法都是一半的回答在 0.03 毫秒以内、99% 在 0.1 毫秒以内；为此 `Fibers` 用掉的处理器周期比每个任务一个线程少 31%。
+- **旁边有程序一直在算时**，这样一台忙个不停的服务器会把两个处理器中一个的四分之三让给它，用 Go 写的差不多让出整整一个；每个任务一个线程时，那个程序几乎分不到。原因是 Windows 会让刚等到网络数据的线程先跑：每个任务一个线程时，差不多每次回答之前都有这么一次等待；`Fibers` 只有几个线程，忙起来几乎不用等。2,048 条连接、旁边有一个这样的程序时，`Fibers` 每秒回答 7.15 万次，每个任务一个线程是 16.1 万次，Go 是 6.13 万次；99% 的回答分别不超过 84、227 和 90 毫秒（三四次的中位数）。要让服务器先跑，得自己说一声：把它的优先级调高一档（`start /abovenormal server.exe`），每秒能回答 11.8 万次，99% 不超过 20 毫秒（只跑了一次）。
+- **小程序**：[`bench/zio`](bench/zio/README.md) 里的那几个，照 `Auto` 的默认跑，用其中一台机器，四个处理器都用；12 次的中位数，按每秒算的那几行是两次：
+
+  | | 每个任务一个线程 | `Fibers` | 几倍快 |
+  | --- | ---: | ---: | ---: |
+  | 一万个什么都不做的任务，毫秒 | 740 | 7.15 | 103.6× |
+  | 一万个各睡 10 毫秒的任务，毫秒 | 737 | 46.6 | 15.8× |
+  | 两个任务来回传一个值，毫秒 | 959 | 6.68 | 143.5× |
+  | 同时 100 对，毫秒 | 98.2 | 5.07 | 19.4× |
+  | 1,000 个任务经 `Channel` 发给一个，毫秒 | 72.3 | 11.0 | 6.56× |
+  | 一个发给 1,000 个，毫秒 | 175 | 11.9 | 14.7× |
+  | 1,000 个发给一个，每个值要算一会儿，毫秒 | 183 | 118 | 1.55× |
+  | 一个发给 1,000 个，每个值要算一会儿，毫秒 | 124 | 34.9 | 3.56× |
+  | 一条连接来回传 4 KiB，条/秒 | 35,469 | 35,395 | 1.00× |
+  | 1,000 条连接来回传 64 字节，条/秒 | 96,810 | 128,668 | 1.33× |
+  | 64 条连接，每条同时有 16 条消息在路上，条/秒 | 245,057 | 297,134 | 1.21× |
+  | 一个客户只发，服务器只收，GB/秒 | 5.14 | 3.95 | 0.77× |
+  | 八个客户只发，GB/秒 | 8.17 | 9.40 | 1.15× |
+  | 服务器只发给一个客户，GB/秒 | 4.92 | 5.25 | 1.07× |
+  | 服务器只发给八个客户，GB/秒 | 9.62 | 11.5 | 1.19× |
+
+  变慢的只有一种：一条连接拼命给服务器送数据。
+- **一直算、从不等待的任务**会挡住别的任务，和[别的系统](#占着线程不放的任务)上一样。四个核上有 32 个任务、每次算 1 毫秒时，旁边一个睡 1 毫秒的任务最多晚 0.17 到 0.24 秒才接着跑，每个任务一个线程时是 0.05 到 0.2 秒。要算很久的，放进 `io.blocking`。
 
 - **有多快。** 用这个库写的回显服务器，和用 Go 1.26、Tokio 照平常写法写的同样的服务器相比。客户就在同一台机器上，每条连接上一次只有一条 64 字节的消息。每秒回答数，GitHub 上三台 Windows Server 2025 机器（4 个处理器）的中位数，2026 年 12 月 27 日量的：
 
@@ -413,8 +449,9 @@ let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000, cores
 
   在 Windows 上叫醒一个线程要 15 到 24 微秒，Linux 上是 5 到 12。所以算不到 5 微秒左右的活最好别拆开；用四个核时，2 个任务每个 5 微秒或 12 微秒，也都比用一个核慢。一千个 20 微秒的任务，两个核少用 48% 的时间，四个核少用 73%。
 - **这个库有两种线程比别的都先跑**（0.14.2 起）。在 Windows 上，被定时器叫醒的线程和刚开的线程，都要排在正在计算的线程后面，等它们用完各自的时间片。所以，查看有没有任务占着线程不放的那个线程，用 `THREAD_PRIORITY_TIME_CRITICAL` 这个优先级跑，每次几十微秒；它为其余任务叫来或新开的线程，就位之前也这样。任务从不这样。四个处理器上有四个任务各算半秒时，别的任务三次试下来最多等了 29、49 和 98 毫秒；每个任务一个线程时是 46 毫秒。
-- **Windows 拴在线程上的东西，不会跟着任务走。** 任务等待之后可能到另一个线程上接着跑，但 `CreateMutex` 的锁属于拿到它的那个线程，COM 要每个线程各自打开，窗口的消息只发给建窗口的线程。把前后相关的几次调用，连同中间的等待，一起包进 `aio::on_one_thread`，或者点名要 `Fibers` 并写上 `cores=1`。
-- 测试每次都跑在 Windows Server 2025 上，Windows Server 2022 也整套跑过（2026 年 12 月 27 日）。**Windows 10 和 11 都没有试过**，arm64 也没有，在那里 `open` 返回 `Unsupported`。x86-64 的程序在 arm64 的 Windows 上靠模拟器跑，那时 `Auto` [从不选 `Fibers`](#pion_aio_tasks)，这一条也没有试过。
+- **Windows 拴在线程上的东西，不会跟着任务走。** 任务等待之后可能到另一个线程上接着跑，但 `CreateMutex` 的锁属于拿到它的那个线程，COM 要每个线程各自打开，窗口的消息只发给建窗口的线程。把前后相关的几次调用，连同中间的等待，一起包进 `aio::on_one_thread`，或者点名要 `Fibers` 并写上 `cores=1`。设 `PION_AIO_TASKS=threads`，或者点名要 `Iocp`，任务就一直在自己的线程上。
+- 测试每次都跑在 Windows Server 2025 上（它和 Windows 11 24H2 是同一个版本号），Windows Server 2022 也整套跑过（2026 年 12 月 27 日）。**Windows 10 没有试过，Windows 11 本身只在 ARM 机器上试过。**所以在 Windows 10、Server 2016 和 2019 上，`Auto` 仍然给每个任务一个线程；想在那里试 `Fibers`，就点名要它，或者设 `PION_AIO_TASKS=fibers`。
+- 在 ARM 版 Windows 上，x86-64 的程序靠模拟器跑，这时 `Auto` [给每个任务一个线程](#pion_aio_tasks)，2026 年 12 月 29 日在一台 ARM 版 Windows 11 上试过，确实如此。给 arm64 编译的程序还没有人试过，那里没有 `Fibers`，点名要会得到 `Unsupported`。
 - **MinGW 和 MSVC 都行**（0.14.1 起；以前只能用 MinGW）。用 clang 给 MSVC 编译、由 `lld-link` 链接的程序，也有 `Fibers` 和这个库自己的 `Channel`；[用 `link.exe` 链接](#fibers)的两样都没有。这里的数字都是用 MinGW 编译的程序量的，用 MSVC 的没有量过。`lld-link` 不把函数名写进程序，所以 `io.tasks()` 在那里显示的是地址。想要名字，编译时设上环境变量 `LINK=-DEBUG:SYMTAB`。代码不变，但名字要占地方：`e2e/fibers` 里的那个程序，带名字 0.89 MB，不带 0.56 MB。
 - 处理器多于 64 个时，Windows 11 和 Server 2022 起默认（`cores=0`）全部都用；更早的系统只用程序所在那一组的，最多 64 个，因为系统本来就只让程序在那一组上跑。这是照微软的文档做的，没有在这样的机器上试过。
 - 任务等自己开的 `Batch` 时，会一直占着一个线程；别的任务照常跑。系统开不出线程时，`wait` 返回 `NoConcurrency`，已经开始的操作照常进行。
@@ -708,13 +745,13 @@ Linux 上的 `Fibers`，这张表里看 `Uring` 那一列；内核或容器不�
 
 ## 实际用的是哪一种
 
-在 Linux 和 macOS 上，程序能用时 `Auto` 默认选 [`Fibers`](#fibers)（Linux 上任务等待走 epoll，让[线程接手](#占着线程不放的任务)保持 O(1)，批量操作能用 io_uring 就用；macOS 上都走 kqueue）。`Fibers` 或线程接手不可用时（或设了 `PION_AIO_TASKS=threads`），`Auto` 退回每个任务一个线程：Linux 上会用一个真实操作试一下 io_uring，内核或容器不允许就改用 epoll（不允许的容器很多：Docker 等自带的 seccomp 规则就不放行 io_uring）；macOS 上用 `Kqueue`。Windows 上 `Auto` 默认用 `Iocp`，iOS 上用 `Kqueue`。`io.info()` 会告诉你用的是哪种、为什么；某种实现为什么打不开，问它的 `why_not()`。点名要 `Uring` 或 `Fibers` 而用不了时会直接失败，不会悄悄换成别的。Linux 上显式指定 `Fibers` 会优先用 io_uring，不允许时退回 epoll（0.13.1 起）。
+在 Linux、macOS 和 Windows 上，程序能用时 `Auto` 默认选 [`Fibers`](#fibers)（Linux 上任务等待走 epoll，让[线程接手](#占着线程不放的任务)保持 O(1)，批量操作能用 io_uring 就用；macOS 上都走 kqueue，Windows 上都走完成端口，要 [11 或 Server 2022 起](#windows-上的-fibers)）。`Fibers` 或线程接手不可用时（或设了 `PION_AIO_TASKS=threads`），`Auto` 退回每个任务一个线程：Linux 上会用一个真实操作试一下 io_uring，内核或容器不允许就改用 epoll（不允许的容器很多：Docker 等自带的 seccomp 规则就不放行 io_uring）；macOS 上用 `Kqueue`，Windows 上用 `Iocp`。iOS 上总是用 `Kqueue`。`io.info()` 会告诉你用的是哪种、为什么；某种实现为什么打不开，问它的 `why_not()`。点名要 `Uring` 或 `Fibers` 而用不了时会直接失败，不会悄悄换成别的。Linux 上显式指定 `Fibers` 会优先用 io_uring，不允许时退回 epoll（0.13.1 起）。
 
 Linux 上不管任务是 `Fibers` 还是线程，`Auto` 的批量操作都优先用 io_uring，是因为同时做很多 `direct` 读时，它的开销只有 epoll 加线程的几分之一；而服务网络连接时，持续接收配 io_uring 最省处理器。
 
 ### `PION_AIO_TASKS`
 
-运行程序的人可以用这个环境变量覆盖默认行为（0.14.0 起）。出了问题时不用改程序就能立刻退回线程，也可以在 Windows 上主动试用 [`Fibers`](#fibers)：
+运行程序的人可以用这个环境变量覆盖默认行为（0.14.0 起）。出了问题时不用改程序就能立刻退回线程，也可以在更早的 Windows 上试用 [`Fibers`](#fibers)：
 
 ```sh
 PION_AIO_TASKS=threads ./server
@@ -722,7 +759,7 @@ PION_AIO_TASKS=threads ./server
 
 | `PION_AIO_TASKS` | `Auto` 选什么 | `io.info().reason` 怎么开头 |
 | --- | --- | --- |
-| 未设或为空 | Linux 和 macOS 上能用就选 `Fibers`（不能用则静默退回线程）；Windows 上 `Iocp`，iOS 上 `Kqueue` | Linux 上 `epoll, since ...`，macOS/Windows/iOS 上为空，或 `Fibers` 退回原因 |
+| 未设或为空 | Linux、macOS 和 Windows 上能用就选 `Fibers`（不能用则静默退回线程）；iOS 上 `Kqueue` | Linux 上 `epoll, since ...`，macOS/Windows/iOS 上为空，或 `Fibers` 退回原因 |
 | `fibers` | `Fibers`。默认用所有可用的核。只想用一个核时写 `cores=1` | `PION_AIO_TASKS=fibers` |
 | `fibers`，但这个程序用不了 | 线程（`Uring`/`Epoll`/`Kqueue`/`Iocp`） | `PION_AIO_TASKS=fibers, but`，后面是原因 |
 | `threads` | 线程（`Uring`/`Epoll`/`Kqueue`/`Iocp`） | `PION_AIO_TASKS=threads` |
@@ -731,7 +768,7 @@ PION_AIO_TASKS=threads ./server
 - 只有 `Auto` 会看它，程序每次打开 `Io` 都看一次。程序点名要的是哪一种，就还是哪一种。
 - 它只管任务是什么，不管退回线程时网络用哪一套：用 io_uring 还是 epoll，仍照上面说的办法定。
 - 只有在一个任务[占着线程不放](#占着线程不放的任务)、别的线程能接手的系统上，`Auto` 才会选 `Fibers`。Linux 上这需要 `membarrier` 这个系统调用（Linux 4.14 起才有，容器也可能不让用）。Linux 和 Windows 上还要求处理器直接跑这个程序：在 arm64 机器上跑 amd64 的容器，靠的是 QEMU 或 Rosetta 一类的模拟器，在 Windows on Arm 上跑 x86-64 的程序也一样，那里都不行。另外，`Auto` 在 Linux 上为 `Fibers` 用 epoll，这样移交线程时只交接一个描述符，不必逐个重提交在等的任务。
-- `open` 不会因为它而失败。未设或为空时如果在 Linux/macOS 上退回线程，`io.info().reason` 会记录原因，不往标准错误输出。表里第三种和最后一种情况，会在标准错误上说一句实际用的是哪一种，每个进程只说一次：
+- `open` 不会因为它而失败。未设或为空时如果退回线程，`io.info().reason` 会记录原因，不往标准错误输出。表里第三种和最后一种情况，会在标准错误上说一句实际用的是哪一种，每个进程只说一次：
 
 ```text
 aio: PION_AIO_TASKS is "fibres", neither `fibers` nor `threads`. So `Auto` took `Uring`, where each task has a thread

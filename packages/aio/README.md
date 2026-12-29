@@ -6,9 +6,10 @@ One interface for sockets, files and tasks, with exchangeable implementations, a
 ([compared here](ZIG.zh.md), in Chinese). A program takes
 an `Io` and never asks how it works.
 
-**On Linux and macOS, `Auto` runs tasks as [`Fibers`](#fibers) by default** (they wait with epoll on Linux and with a kqueue on macOS),
+**On Linux, macOS and Windows, `Auto` runs tasks as [`Fibers`](#fibers) by default** (they wait with epoll on Linux, with a kqueue on macOS
+and with a completion port on Windows, there [from Windows 11 and Server 2022 on](#fibers-on-windows)),
 so ordinary calls (`io.recv(c, buf)`) and tasks share the available cores without blocking a thread per task. A [`Batch`](#batch) goes by io_uring on Linux as before.
-On Windows, iOS, and where `Fibers` cannot run (or with `PION_AIO_TASKS=threads`), `Uring`, `Epoll`, `Kqueue` and `Iocp`
+On iOS, on an older Windows, and where `Fibers` cannot run (or with `PION_AIO_TASKS=threads`), `Uring`, `Epoll`, `Kqueue` and `Iocp`
 drive [`Batch`](#batch) alone: ordinary calls block their thread and each task is a thread.
 
 ## Start here
@@ -73,7 +74,7 @@ let scripted = aio::Fake::new().io() // or a test writes down what happens
 | `Iocp` | the I/O completion port of Windows for batches, and a thread pool for files |
 | `Threads` | a thread for every operation that waits |
 | `Single` | the calling thread alone; nothing runs in the background |
-| `Fibers` | tasks share the available cores (default of `Auto` on Linux and macOS; opt-in on Windows). They wait with io_uring, epoll, a kqueue or a completion port |
+| `Fibers` | tasks share the available cores (default of `Auto` on Linux, macOS and Windows). They wait with io_uring, epoll, a kqueue or a completion port |
 | `Fake` | no kernel, no network, no disk: the test decides what arrives and what finishes first |
 
 Linux has `Uring`, `Epoll` and `Fibers` (x86-64 and arm64), macOS has `Kqueue` and `Fibers`, iOS has `Kqueue`, Windows (10 and later) has `Iocp` and,
@@ -154,8 +155,8 @@ back once all of them have ended.
   longer old one stays behind the new text.
 
 `tasks~` (1024 unless you say otherwise) limits how many tasks there are at once: the server above turns away 976 of 2000 clients
-until you open its `Io` with more. With [`Fibers`](#fibers), which `Auto` takes on Linux and macOS, it can then serve thousands.
-Where each task is a thread (Windows, iOS, or with `PION_AIO_TASKS=threads`) use a batch for that many connections.
+until you open its `Io` with more. With [`Fibers`](#fibers), which `Auto` takes on Linux, macOS and Windows, it can then serve thousands.
+Where each task is a thread (iOS, a Windows before 11 and Server 2022, or with `PION_AIO_TASKS=threads`) use a batch for that many connections.
 
 ### Several tasks send on one connection
 
@@ -405,7 +406,7 @@ let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000, cores
 With `Fibers` the server above, not a word of it changed, holds thousands of clients on one thread, and io_uring does all
 its waiting; epoll where io_uring is refused, as in most containers (since 0.13.1; [what is different then](#what-differs)); a kqueue
 on macOS (since 0.11.0), a completion port on [Windows](#fibers-on-windows) (since 0.13.0). Every task has a stack of its own. While it waits, others run: in a call of this library, and also in Pion's
-own `Channel`, `Mutex`, `scope` and `sleep_ms`. On Linux and macOS, `Auto` takes `Fibers` by default where the program can have them; on Windows it stays on `Iocp` unless [`PION_AIO_TASKS`](#pion_aio_tasks) asks for `fibers`. What to know:
+own `Channel`, `Mutex`, `scope` and `sleep_ms`. On Linux, macOS and Windows, `Auto` takes `Fibers` by default where the program can have them, unless [`PION_AIO_TASKS`](#pion_aio_tasks) says `threads`. What to know:
 
 - **Use Pion 0.2.1 or later for `Fibers`.** A task can wait even for a `Mutex` that another thread took before the first
   `Io` opened. With an older runtime, `open` for `Fibers` returns `Unsupported`, and `Auto` uses
@@ -546,7 +547,7 @@ io_uring on Linux 6.1.7 and later) and on macOS since 0.14.1, and on Windows sin
 - The other thread blocks the signals that the first one did as it began (Windows has none). What else the system keeps for a thread, as its priority and
   the processors it may run on, it has from the one that opened a group while no other was open. On Windows it has what every new thread
   has there: normal priority, and all processors that the program may use.
-- Where `Auto` took `Fibers` (the default on Linux and macOS; see [`PION_AIO_TASKS`](#pion_aio_tasks)) this holds for every task. So whoever opens a group there runs none of
+- Where `Auto` took `Fibers` (the default on Linux, macOS and Windows; see [`PION_AIO_TASKS`](#pion_aio_tasks)) this holds for every task. So whoever opens a group there runs none of
   its tasks but only waits for them, and one thread more is started. On Linux those tasks wait with epoll, so that
   handing a thread over when a task waits with a `Mutex`, a `Batch` or `aio::on_one_thread` moves one descriptor instead of every waiting task.
   A batch never leaves its thread, so it has io_uring all the same where the kernel gives it.
@@ -567,7 +568,54 @@ io_uring on Linux 6.1.7 and later) and on macOS since 0.14.1, and on Windows sin
 
 ### `Fibers` on Windows
 
-The program stays the same there too, and `cores` means the same (since 0.14.1; before, one core served all tasks). What is particular to it, beside what stands above:
+`Auto` takes them there by itself from Windows 11 and Server 2022 on, in a program for x86-64 that MinGW or `lld-link` linked. With `link.exe`, and on an older Windows,
+where nobody tried them yet, each task is a thread, and `io.info().reason` says why. The program stays the same there too, and `cores` means the same
+(since 0.14.1; before, one core served all tasks). What is particular to it, beside what stands above:
+
+- **Against a thread for each task.** An echo server on this library that is asked again as soon as it has answered, on two of the four processors of a GitHub
+  machine with Windows Server 2025, its clients on the other two. Medians of 5 to 12 runs each, by turns, on three such machines on 28 and 29 December 2026:
+
+  | Connections | | Answers a second | 99% took at most | The longest |
+  | ---: | --- | ---: | ---: | ---: |
+  | 2,048 | `Fibers` | 125,000 | 48 ms | 55 ms |
+  | | a thread for each task | 179,000 | 204 ms | 292 ms |
+  | | Go 1.26 | 114,000 | 42 ms | 55 ms |
+  | 16,384 | `Fibers` | 110,000 | 215 ms | 230 ms |
+  | | a thread for each task | 171,000 | 976 ms | 3,086 ms |
+  | | Go 1.26 | 104,000 | 221 ms | 231 ms |
+
+  So nobody waits long any more, but where the server never gets to rest there are fewer answers in all: 30% fewer with 2,048 connections, 36% with 16,384.
+  Single runs differ. The longest answer of all of them with 16,384 connections took 1.04 s, beside a service of the system that woke up (Go 0.55 s, a thread for each task 3.26 s).
+  With little to do (20,000 questions a second over 2,048 connections, two runs each on one machine) all three answered half of them within 0.03 ms and 99% within 0.1. `Fibers` took 31% fewer
+  cycles of the processors for that than a thread for each task.
+- **A program that computes all the time** on the same two processors gets three quarters of one beside a server like that, nearly a whole one beside one in Go, and hardly anything where each
+  task is a thread. For Windows lets a thread that waited for the network go first when something comes. With a thread for each task that is before nearly every answer; the few
+  threads of `Fibers` have so much to do then that they hardly ever wait. With one such program and 2,048 connections `Fibers` gave 71,500 answers a second, a thread for each
+  task 161,000, and Go 61,300; 99% took at most 84, 227 and 90 ms (medians of three or four runs). A server that is to go first has to say so. In a priority class
+  one step up (`start /abovenormal server.exe`) it gave 118,000, 99% in 20 ms (one run).
+- **Small programs**, those of [`bench/zio`](bench/zio/README.md) as `Auto` runs them, on one of these machines with all four processors, medians of 12 runs, of two where it says a second:
+
+  | | A thread for each task | `Fibers` | Times as fast |
+  | --- | ---: | ---: | ---: |
+  | 10,000 tasks that do nothing, ms | 740 | 7.15 | 103.6× |
+  | 10,000 that sleep for 10 ms, ms | 737 | 46.6 | 15.8× |
+  | a value to and fro between two tasks, ms | 959 | 6.68 | 143.5× |
+  | the same with 100 pairs, ms | 98.2 | 5.07 | 19.4× |
+  | 1,000 tasks to one through a `Channel`, ms | 72.3 | 11.0 | 6.56× |
+  | one to 1,000, ms | 175 | 11.9 | 14.7× |
+  | 1,000 to one, with some computing, ms | 183 | 118 | 1.55× |
+  | one to 1,000, with some computing, ms | 124 | 34.9 | 3.56× |
+  | one connection, 4 KiB to and fro, messages/s | 35,469 | 35,395 | 1.00× |
+  | 1,000 connections, 64 bytes, messages/s | 96,810 | 128,668 | 1.33× |
+  | 64 connections, 16 messages on the way at once, messages/s | 245,057 | 297,134 | 1.21× |
+  | one client sends, the server reads, GB/s | 5.14 | 3.95 | 0.77× |
+  | eight clients send, GB/s | 8.17 | 9.40 | 1.15× |
+  | the server sends to one client, GB/s | 4.92 | 5.25 | 1.07× |
+  | the server sends to eight, GB/s | 9.62 | 11.5 | 1.19× |
+
+  Slower is only a single connection that brings the server as much as it can.
+- **Tasks that compute** and never wait hold up the others there as on the [other systems](#a-task-that-keeps-its-thread). Beside 32 that compute for 1 ms at a time on four cores, one that sleeps for 1 ms went on up to
+  0.17 to 0.24 s late, with a thread for each task 0.05 to 0.2. Put what computes for long into `io.blocking`.
 
 - **How fast it is.** An echo server on this library and what one writes for the same with Go 1.26 and with Tokio, each with its clients on
   the same machine and one message of 64 bytes at a time on each connection. Answers a second, medians of three of GitHub's machines with
@@ -616,8 +664,9 @@ The program stays the same there too, and `cores` means the same (since 0.14.1; 
   runs. With a thread for each task it was 46.
 - **What Windows keeps for a thread does not go along** when a task goes on at another one: a mutex of `CreateMutex` belongs to the
   thread that took it, COM is opened for each thread, and the messages of a window come to the thread that made it. Put the calls that belong
-  together, with the waits between them, into `aio::on_one_thread`, or name `Fibers` and open with `cores=1`.
-- Windows Server 2025 is what the tests run on; Windows Server 2022 passed them too, on 27 December 2026. **Nothing was tried on Windows 10 or 11**, nor on arm64, where `open` answers `Unsupported`. A program for x86-64 runs there by an emulator, and `Auto` [never takes `Fibers`](#pion_aio_tasks) then: that was not tried either.
+  together, with the waits between them, into `aio::on_one_thread`, or name `Fibers` and open with `cores=1`. With `PION_AIO_TASKS=threads`, or `Iocp` by name, a task keeps its thread.
+- Windows Server 2025 is what the tests run on (it is the same build as Windows 11 24H2); Windows Server 2022 passed them too, on 27 December 2026. **Windows 10 was never tried, and Windows 11 itself only on Arm.** So on Windows 10 and on Server 2016 and 2019 `Auto` stays with a thread for each task. To try `Fibers` there, name them or set `PION_AIO_TASKS=fibers`.
+- On Windows for Arm a program for x86-64 runs by an emulator, and `Auto` [gives each task a thread](#pion_aio_tasks) then: so it did on Windows 11 on 29 December 2026. In a program for arm64, which nobody tried yet, `Fibers` are `Unsupported`.
 - **MinGW or MSVC** (since 0.14.1; before, MinGW alone). A program that clang compiles for MSVC and `lld-link` links has `Fibers` and this
   library's own `Channel` as well, [with `link.exe`](#fibers) it has neither. Every number here is of programs by MinGW; with
   MSVC nothing was measured. `lld-link` leaves out what the functions are called, so `io.tasks()` shows addresses there. Set
@@ -1009,11 +1058,11 @@ called `shutdown` on the `Io` it runs in.
 
 ## Which one runs
 
-On Linux and macOS, `Auto` takes [`Fibers`](#fibers) by default where the program can have them (on Linux its tasks wait with epoll, so
-that [thread takeover](#a-task-that-keeps-its-thread) stays O(1), and its batches have io_uring where it works; on macOS both go by a kqueue). Where `Fibers` or takeover is unavailable
+On Linux, macOS and Windows, `Auto` takes [`Fibers`](#fibers) by default where the program can have them (on Linux its tasks wait with epoll, so
+that [thread takeover](#a-task-that-keeps-its-thread) stays O(1), and its batches have io_uring where it works; on macOS both go by a kqueue, on Windows by a completion port, [from Windows 11 and Server 2022 on](#fibers-on-windows)). Where `Fibers` or takeover is unavailable
 (or with `PION_AIO_TASKS=threads`), `Auto` falls back to one thread per task: on Linux it tries io_uring with a real operation
 and takes epoll where the kernel or a container refuses it (many containers do: the seccomp rules of Docker and others leave
-io_uring out), and on macOS it takes `Kqueue`. On Windows `Auto` takes `Iocp`, and on iOS `Kqueue`. `io.info()` tells which
+io_uring out), on macOS it takes `Kqueue`, and on Windows `Iocp`. On iOS it always takes `Kqueue`. `io.info()` tells which
 one runs and why, and `why_not()` of a backend why it cannot be opened. Asking for `Uring` or `Fibers` by name fails instead
 of quietly taking another. Explicit `Fibers` on Linux uses io_uring where it works and epoll where it is refused (since 0.13.1).
 
@@ -1023,7 +1072,7 @@ fraction of what they cost with epoll and threads, and because it serves standin
 ### `PION_AIO_TASKS`
 
 Whoever runs a program can override what its tasks are to be, with this environment variable (since 0.14.0). It is there to
-turn [`Fibers`](#fibers) off at once when something goes wrong, or to opt into them on Windows, without a change to the program:
+turn [`Fibers`](#fibers) off at once when something goes wrong, or to try them on an older Windows, without a change to the program:
 
 ```sh
 PION_AIO_TASKS=threads ./server
@@ -1031,7 +1080,7 @@ PION_AIO_TASKS=threads ./server
 
 | `PION_AIO_TASKS` | What `Auto` takes | How `io.info().reason` begins |
 | --- | --- | --- |
-| unset or empty | `Fibers` on Linux and macOS where available (else threads, silently); `Iocp` on Windows, `Kqueue` on iOS | `epoll, since ...` on Linux, empty on macOS/Windows/iOS, or why `Fibers` fell back |
+| unset or empty | `Fibers` on Linux, macOS and Windows where available (else threads, silently); `Kqueue` on iOS | `epoll, since ...` on Linux, empty on macOS/Windows/iOS, or why `Fibers` fell back |
 | `fibers` | `Fibers`. By default it uses all available cores. Pass `cores=1` for one core | `PION_AIO_TASKS=fibers` |
 | `fibers`, and this program cannot have them | threads (`Uring`/`Epoll`/`Kqueue`/`Iocp`) | `PION_AIO_TASKS=fibers, but`, then why |
 | `threads` | threads (`Uring`/`Epoll`/`Kqueue`/`Iocp`) | `PION_AIO_TASKS=threads` |
@@ -1043,7 +1092,7 @@ PION_AIO_TASKS=threads ./server
   [keeps its thread](#a-task-that-keeps-its-thread). On Linux that needs the call `membarrier`, of Linux 4.14, which a container may refuse.
   On Linux and Windows it needs a processor that runs the program itself: a container for amd64 on an arm64 machine has an emulator for that (QEMU, Rosetta),
   and so has Windows on Arm for a program for x86-64. And on Linux its tasks wait with epoll, so handing a thread over costs one descriptor rather than every waiting task.
-- `open` never fails for it. When `PION_AIO_TASKS` is unset or empty and `Fibers` falls back on Linux or macOS, `io.info().reason` records why without writing to stderr. In the third and the last row one line on stderr tells what runs instead, once in a process:
+- `open` never fails for it. When `PION_AIO_TASKS` is unset or empty and `Auto` falls back to threads, `io.info().reason` records why without writing to stderr. In the third and the last row one line on stderr tells what runs instead, once in a process:
 
 ```text
 aio: PION_AIO_TASKS is "fibres", neither `fibers` nor `threads`. So `Auto` took `Uring`, where each task has a thread

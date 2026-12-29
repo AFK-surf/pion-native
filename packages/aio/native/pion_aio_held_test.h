@@ -9,14 +9,13 @@ enum { HELD_FOR = 800000, HELD_LATE = 400000 }; /* us */
 enum { HELD_FOR = 200000, HELD_LATE = 50000 };
 #endif
 static struct { _Atomic int set, over, begun; int64_t opener; } g_alone;
-/* As `Auto` has it by default on Linux and macOS, or as PION_AIO_TASKS=fibers on Windows, or with a thread for each task. */
+/* As `Auto` has it by default, or with a thread for each task. On a Windows where nobody tried `Fibers` it has to be told. */
 static int64_t held_open(int32_t cores) {
   int32_t had = g_cores;
   g_cores = cores;
-#ifdef _WIN32
-  say_tasks(g_mode == PION_AIO_FIBERS ? "fibers" : NULL);
-#else
   say_tasks(NULL);
+#ifdef _WIN32
+  if (g_mode == PION_AIO_FIBERS && !has_notes()) say_tasks("fibers");
 #endif
   int64_t io = pion_aio_open(g_mode == PION_AIO_FIBERS ? PION_AIO_AUTO : g_mode, 1000);
 #ifdef _WIN32

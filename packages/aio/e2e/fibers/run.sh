@@ -12,9 +12,7 @@ beside() { # name, command..: with a log of its own
 }
 with_cores() { PION_AIO_FIBERS_CORES=$1 "$f"; }
 fits() { PION_AIO_FIBERS_DO=fits "$f"; }
-by="" # what `Auto` takes by itself
-[ "$(uname -s)" = Linux ] || [ "$(uname -s)" = Darwin ] || by=fibers
-held() { PION_AIO_TASKS=$by PION_AIO_FIBERS_DO=held "$f"; }
+held() { PION_AIO_TASKS="" PION_AIO_FIBERS_DO=held "$f"; } # what `Auto` takes by itself
 stall() { PION_AIO_FIBERS_DO=stall "$f" >"$f.stall" 2>&1 && grep "held up its thread" "$f.stall" || { cat "$f.stall"; return 1; }; }
 ends() { # what, a part of what it says then
   if (ulimit -c 0; PION_AIO_FIBERS_DO=$1 "$f" >"$f.$1" 2>&1); then echo "$1: did not end"; return 1; fi
@@ -29,14 +27,10 @@ said() { # value, how both lines begin, how many name the variable, how often st
   sed 1d "$f.said"
 }
 choice() {
-  default="threads: "
-  if [ "$(uname -s)" = Linux ] || [ "$(uname -s)" = Darwin ]; then
-    default="fibers: "
-  fi
   said fibers "fibers: PION_AIO_TASKS=fibers" 2 0 &&
     said threads "threads: PION_AIO_TASKS=threads" 2 0 &&
     said fibres 'threads: PION_AIO_TASKS is "fibres", ' 2 1 &&
-    said "" "$default" 0 0
+    said "" "fibers: " 0 0
 }
 
 beside stall stall

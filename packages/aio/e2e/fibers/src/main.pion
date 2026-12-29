@@ -2,7 +2,7 @@
 ///| argument it does something wrong on purpose: `deep`, `wide`, `panic`, `stall`. `run.sh` looks at how that ends, and at what
 ///| PION_AIO_TASKS does to a program that leaves the choice to the library: `auto`. `profile.sh` looks at what
 ///| `pionc run --profile` tells of `profile`. `print.py` asks `serve` what each task waits for while clients come and go.
-///| `held` wants PION_AIO_TASKS=fibers. On Linux `Auto` has epoll then and explicit `Fibers` io_uring, elsewhere both have the same.
+///| `held` opens what `Auto` takes, which has to be `Fibers`. On Linux that waits with epoll and explicit `Fibers` with io_uring, elsewhere both have the same.
 ///| `debug.sh` stops `places` to see what the debugger says of its tasks.
 ///| PION_AIO_REQUIRE_URING=1 and PION_AIO_REQUIRE_EPOLL=1 say what the tasks have to wait with, where that is known, and
 ///| PION_AIO_REQUIRE_GCC=11 which GCC has to have compiled the C part. PION_AIO_FIBERS_CORES picks one of the rounds with 1, 2

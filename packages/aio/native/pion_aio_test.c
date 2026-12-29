@@ -4218,6 +4218,12 @@ static void gives(int32_t asked, int32_t mode, const char *why) {
 }
 /* `Auto` goes by it and says in `Io::info` what came of it; when that is not what it says, once in a process on stderr too. It opens
  * all the same, and who asks for one by its name gets that. */
+#define NOT_TRIED "nobody tried `Fibers` on a Windows before 11 and Server 2022 yet"
+#ifdef _WIN32
+#define BY_ITSELF() has_notes() /* whether `Auto` takes `Fibers` without being told to */
+#else
+#define BY_ITSELF() 1
+#endif
 static void test_tasks_said(void) {
   static char big[3000];
   memset(big, 'x', sizeof big - 1);
@@ -4253,8 +4259,8 @@ static void test_tasks_said(void) {
   pion_aio_test_unmet_unsaid(); /* this may run here a second time */
   for (int i = 0; i < 2; i++) {
     say_tasks(i ? "" : NULL);
-#if (defined(__linux__) || defined(__APPLE__)) && defined(FIBERS)
-    if (!*lacks) {
+#ifdef FIBERS
+    if (!*lacks && BY_ITSELF()) {
 #ifdef __linux__
       snprintf(why, sizeof why, "epoll, since %s", *no ? no : "io_uring cannot hand its ring over");
 #else
@@ -4262,14 +4268,14 @@ static void test_tasks_said(void) {
 #endif
       gives(PION_AIO_AUTO, PION_AIO_FIBERS, why);
     } else {
-      snprintf(why, sizeof why, "%s%s%s", lacks, and, no);
+      snprintf(why, sizeof why, "%s%s%s", *lacks ? lacks : NOT_TRIED, and, no);
       gives(PION_AIO_AUTO, threads, why);
     }
 #else
     gives(PION_AIO_AUTO, threads, no);
 #endif
   }
-#if (defined(__linux__) || defined(__APPLE__)) && defined(FIBERS)
+#ifdef FIBERS
   /* Unset fallback (when Fibers or takeover is unavailable) records the reason in `info()` silently without stderr noise. */
   if (!*lacks) {
     say_tasks(NULL);
@@ -4280,6 +4286,16 @@ static void test_tasks_said(void) {
     pion_aio_test_takes(-1);
     gives(PION_AIO_AUTO, threads, why);
     pion_aio_test_takes(1);
+  }
+#endif
+#if defined(_WIN32) && defined(FIBERS)
+  if (!*lacks && has_notes()) { /* as on an older Windows: there `Auto` takes them only if it is told to */
+    pion_aio_test_no_notes(1);
+    gives(PION_AIO_AUTO, threads, NOT_TRIED);
+    say_tasks("fibers");
+    gives(PION_AIO_AUTO, PION_AIO_FIBERS, "PION_AIO_TASKS=fibers");
+    say_tasks(NULL);
+    pion_aio_test_no_notes(0);
   }
 #endif
   IS(ftell(out), 0); /* unset/default never writes an unmet warning to stderr */

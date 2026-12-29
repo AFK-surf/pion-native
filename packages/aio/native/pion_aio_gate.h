@@ -362,10 +362,13 @@ static inline __attribute__((always_inline)) void goes_out_of(const char *away) 
 #if defined(__linux__) && defined(__x86_64__) && defined(__PIC__) && !defined(__PIE__) && !defined(__clang__) && __GNUC__ >= 16
 /* In a library (`-fPIC`) a call gives the address of a thread's data. Since 16 GCC makes one of all such calls in a function for x86-64, at the beginning of
  * the last block that every look lies behind. Where that is the block with `comes_in` it has asked before the task came to another thread. So a new block
- * begins behind that call, with a label to which nobody jumps. The `asm` there keeps it from being the head of a loop, which GCC would go in front of. A
- * branch in front of `CALL` on what is asked again behind it would undo that: GCC then goes two ways with a `comes_in` each, and asks in front of both.
+ * begins behind that call, with a label to which nobody jumps. The `asm` there keeps it from being the head of a loop, which GCC would go in front of. With a
+ * branch in front of `CALL` on what is asked again behind it GCC would go two ways with a `comes_in` each, and ask in front of both. It copies at most 100
+ * instructions for that, and takes each line of an `asm` for one. So the `asm goto`, which ends the block with `comes_in`, has 128, all of them empty.
  * `pion_aio_moved.py` sees where it asks. */
-#define NEW_BLOCK() __extension__ ({ __label__ behind; __asm__ goto("" : : : : behind); behind: __asm__ volatile(""); })
+#define LINES_16 "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n"
+#define LINES_128 LINES_16 LINES_16 LINES_16 LINES_16 LINES_16 LINES_16 LINES_16 LINES_16
+#define NEW_BLOCK() __extension__ ({ __label__ behind; __asm__ goto(LINES_128 : : : : behind); behind: __asm__ volatile(""); })
 #else
 #define NEW_BLOCK() ((void)0)
 #endif

@@ -1109,10 +1109,10 @@ test "EffectComposer + UnrealBloomPass + OutputPass render on real GPU" {
   r_pass.dispose()
 
   // UnrealBloomPass glows around bright square when below threshold, no-op when above.
+  let bloom_r = renderer(size, size)
+  bloom_r.tone_mapping = .ACESFilmicToneMapping
   let render_bloom = fn(threshold : Double, strength : Double) -> Bytes {
-    let r = renderer(size, size)
-    r.tone_mapping = .ACESFilmicToneMapping
-    let composer = threep::EffectComposer::new(r)
+    let composer = threep::EffectComposer::new(bloom_r)
     composer.add_pass(threep::RenderPass::new(bright_scene, ortho()))
     composer.add_pass(threep::UnrealBloomPass::new(
       threep::Vector2::new(size.to_double(), size.to_double()),
@@ -1122,14 +1122,14 @@ test "EffectComposer + UnrealBloomPass + OutputPass render on real GPU" {
     ))
     composer.add_pass(threep::OutputPass::new())
     ok(composer.render(delta_time=0.0))
-    let b = read(r)
+    let b = read(bloom_r)
     composer.dispose()
-    r.dispose()
     b
   }
   let plain = render_bloom(100.0, 1.0)
   let glow = render_bloom(0.5, 1.5)
   let none = render_bloom(100.0, 3.0)
+  bloom_r.dispose()
   let r_at = fn(buf : Bytes, x : Int, y : Int) -> Int { buf[(y * size + x) * 4].to_int() }
   let pr = r_at(plain, 12, 16)
   let gr = r_at(glow, 12, 16)

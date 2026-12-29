@@ -869,7 +869,7 @@ test "an update of marker-free bundles whose new build fails its trial rolls bac
   write_sample_bundle(staged, 901L)
   // The new build quits at once without reporting its health; the old one, reopened, stays up a moment.
   let launcher = join_path(root, "launch.sh")
-  let script = "#!/bin/sh\n[ \"$2\" = 901 ] && exit 3\nsleep 1\n"
+  let script = "#!/bin/sh\n[ \"$2\" = 901 ] && exit 3\nexit 0\n"
   debug_assert(updater_sys::write_text_atomic(launcher, script), "write launcher")
   let _ = updater_sys::set_exec(launcher)
   let rc = cmd_apply_mac([
@@ -1637,7 +1637,7 @@ test "apply-mac rebases stale journal onto actual replaced build so rollback suc
 
   let launcher = join_path(root, "launch.sh")
   debug_assert(
-    updater_sys::write_text_atomic(launcher, "#!/bin/sh\n[ \"$2\" = 810 ] && exit 3\nsleep 1\n"),
+    updater_sys::write_text_atomic(launcher, "#!/bin/sh\n[ \"$2\" = 810 ] && exit 3\nexit 0\n"),
     "write failing trial launcher",
   )
   let _ = updater_sys::set_exec(launcher)
@@ -1838,7 +1838,13 @@ fn apply_801(
   if compile_sample {
     let src = join_path(root, "up.c")
     debug_assert(
-      updater_sys::write_text_atomic(src, "#include <unistd.h>\nint main(void) { sleep(20); return 0; }\n"),
+      updater_sys::write_text_atomic(
+        src,
+        "#include <fcntl.h>\n#include <stdlib.h>\n#include <unistd.h>\n" +
+        "int main(void) {\n  const char *p = getenv(\"SAMPLE_READY\");\n" +
+        "  if (p) { int fd = open(p, O_CREAT | O_WRONLY | O_TRUNC, 0600); if (fd >= 0) close(fd); }\n" +
+        "  sleep(20);\n  return 0;\n}\n",
+      ),
       "write up.c",
     )
     debug_assert(
@@ -1888,7 +1894,7 @@ fn openings_of_801(root : String) -> String {
     }
     updater_sys::sleep_ms(5L)
   }
-  updater_sys::sleep_ms(300L)
+  updater_sys::sleep_ms(100L)
   updater_sys::read_file_text(path).unwrap_or("")
 }
 
@@ -1985,7 +1991,9 @@ test "a failed trial ends every process of the new build before the good one ope
   // The new build runs in a process the helper is not told of; the one it knows is gone.
   let (rc, log) = apply_801(
     root,
-    "\"$1/Contents/MacOS/Sample\" >/dev/null 2>&1 &\nprintf %s $! > \"$1/../new.pid\"\nsleep 1",
+    "SAMPLE_READY=\"$1/../sample.ready\" \"$1/Contents/MacOS/Sample\" >/dev/null 2>&1 &\n" +
+    "printf %s $! > \"$1/../new.pid\"\n" +
+    "i=0; while [ ! -e \"$1/../sample.ready\" ] && [ \"$i\" -lt 40 ]; do sleep 0.05; i=$((i + 1)); done\nexit 3",
     compile_sample=true,
   )
   debug_assert(rc == 1, "the failed trial is reported")
@@ -2006,7 +2014,8 @@ test "a failed trial that could not be written down is rolled back" {
   // The journal as the swap left it, once `apply-mac` has let the lock go.
   let (rc, log) = apply_801(
     root,
-    "sleep 1\nj=\"$1/../state/state.json\"\n" +
+    "j=\"$1/../state/state.json\"\n" +
+    "i=0; while ! { grep -q '\"phase\":\"trial\"' \"$j\" 2>/dev/null && /usr/bin/lockf -k -t 0 \"$1/../state/updater.lock\" /usr/bin/true 2>/dev/null; } && [ \"$i\" -lt 40 ]; do sleep 0.05; i=$((i + 1)); done\n" +
     "sed -e 's/\"phase\":\"trial\"/\"phase\":\"swapping\"/' -e 's/\"trialNonce\":\"[^\"]*\"/\"trialNonce\":\"\"/' \"$j\" > \"$j.2\"\n" +
     "grep -c '\"phase\":\"swapping\"' \"$j.2\" > \"$1/../rewritten.txt\"\nmv \"$j.2\" \"$j\"\nexit 3",
   )
@@ -2025,10 +2034,12 @@ test "a health receipt written after the last look, before the lock is had, coun
   // The lock is kept from `apply-mac` over the end of its 600 ms wait, and the receipt written under it.
   let (rc, log) = apply_801(
     root,
-    "export pid=$$ state=\"$1/../state\"\nsleep 0.15\n/usr/bin/lockf -k \"$state/updater.lock\" /bin/sh -c 'sleep 0.7; " +
+    "export pid=$$ state=\"$1/../state\"\n" +
+    "i=0; while ! grep -q '\"phase\":\"trial\"' \"$state/state.json\" 2>/dev/null && [ \"$i\" -lt 40 ]; do sleep 0.05; i=$((i + 1)); done\n" +
+    "/usr/bin/lockf -k \"$state/updater.lock\" /bin/sh -c 'sleep 0.45; " +
     "printf \"{\\\"build\\\":801,\\\"pid\\\":$pid,\\\"nonce\\\":\\\"$INVAR_UPDATER_NONCE\\\",\\\"recordedAt\\\":1}\" > \"$state/health.json\"'\n" +
     "exec sleep 5",
-    health_timeout_ms="600",
+    health_timeout_ms="300",
   )
   debug_assert(rc == 0, "the update is reported healthy")
   debug_assert(sample_build(join_path(root, "Sample.app")) == "801" && opened_builds(log, wait=false) == "", "not rolled back")
@@ -2046,7 +2057,12 @@ test "apply-mac leaves an update settled by another meanwhile alone" {
   debug_assert(updater_sys::mkdir_p(join_path(root, "state")), "state directory")
   debug_assert(save_state(join_path(root, "state"), fresh_machine(801L, now_unix=200L)), "a settled journal")
   debug_assert(updater_sys::rename(state_path(join_path(root, "state")), settled), "kept aside")
-  let (rc, log) = apply_801(root, "sleep 1\nmv \"$1/../settled.json\" \"$1/../state/state.json\"\nexit 3")
+  let (rc, log) = apply_801(
+    root,
+    "j=\"$1/../state/state.json\"\n" +
+    "i=0; while ! { grep -q '\"phase\":\"trial\"' \"$j\" 2>/dev/null && /usr/bin/lockf -k -t 0 \"$1/../state/updater.lock\" /usr/bin/true 2>/dev/null; } && [ \"$i\" -lt 40 ]; do sleep 0.05; i=$((i + 1)); done\n" +
+    "mv \"$1/../settled.json\" \"$j\"\nexit 3",
+  )
   debug_assert(rc == 1, "not this helper's to report healthy")
   debug_assert(sample_build(join_path(root, "Sample.app")) == "801", "the target is not touched")
   debug_assert(opened_builds(log, wait=false) == "", "nothing opened")

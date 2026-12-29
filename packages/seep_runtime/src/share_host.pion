@@ -351,6 +351,7 @@ struct ShareConnection {
   mut read_eof : Bool
   mut offer_pending : Bool
   mut closed : Bool
+  mut partial_packet_timeout_ms : Int64
 }
 
 fn ShareConnection::close(self : ShareConnection, w : World, send_alert : Bool = true) -> Unit {
@@ -501,7 +502,7 @@ fn ShareConnection::read_packet_idle(self : ShareConnection, w : World) -> Resul
     self.consume_outputs(w, outputs)?
   }
   // The idle poll budget ends once application data is available.
-  if self.pending.length() > 0 { self.io.deadline_ms = self.io.deadline_ms.max(monotonic_ms() + 5000L) }
+  if self.pending.length() > 0 { self.io.deadline_ms = self.io.deadline_ms.max(monotonic_ms() + self.partial_packet_timeout_ms) }
   Ok(Some(self.read_packet(w)?))
 }
 
@@ -901,7 +902,7 @@ fn ShareHost::open_transport(
     handshake_ms: ms, confirmation_ms: ms, welcome_ms: ms, expires_ms: Some(deadline), cancel: None,
   })?
   io.cancel = cancel
-  Ok(ShareConnection::{io, tls, identity: self.identity, expected, peer: None, pending: Bytes::new(0), read_eof: false, offer_pending: false, closed: false})
+  Ok(ShareConnection::{io, tls, identity: self.identity, expected, peer: None, pending: Bytes::new(0), read_eof: false, offer_pending: false, closed: false, partial_packet_timeout_ms: 5000L})
 }
 
 fn ShareHost::finish_peer(self : ShareHost, w : World, connection : ShareConnection) -> Result[Bytes, RuntimeError] {

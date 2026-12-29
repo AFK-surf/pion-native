@@ -1,7 +1,7 @@
 // Fast unit tests for share.mjs and run.mjs (forward + reverse claiming, native semantics, failure/cleanup, ONLY, skips, and lock-crash cleanup).
 
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -60,15 +60,46 @@ async function runViaHarness(base, name, source, workers) {
   await writeFile(fakeFfmpeg, '#!/bin/sh\necho "ffmpeg version 1.0"\n', { mode: 0o755 });
   await writeFile(noDarwin, "Object.defineProperty(process, 'platform', { value: 'linux' });\n");
   await writeFile(join(web, 'test', `${name}.test.mjs`), source);
-  const res = spawnSync(
-    process.execPath,
-    ['--import', noDarwin, runPath, 'test', String(Math.floor(Date.now() / 1000)), web, out, `${name}:${workers}`],
-    { env: childEnv({ CHROME: fakeChrome, PATH: `${bin}:${process.env.PATH ?? ''}` }), encoding: 'utf8', timeout: 15_000 },
-  );
-  if (res.error) throw res.error;
+  const res = await new Promise((resolve, reject) => {
+    const child = spawn(
+      process.execPath,
+      ['--import', noDarwin, runPath, 'test', String(Math.floor(Date.now() / 1000)), web, out, `${name}:${workers}`],
+      { env: childEnv({ CHROME: fakeChrome, PATH: `${bin}:${process.env.PATH ?? ''}` }), stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill('SIGKILL');
+    }, 15_000);
+    child.stdout.on('data', (chunk) => { stdout += chunk; });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (status) => {
+      clearTimeout(timer);
+      if (timedOut) reject(new Error(`harness timeout: ${name}`));
+      else resolve({ status, stdout, stderr });
+    });
+  });
   const files = existsSync(out) ? readdirSync(out).filter((n) => n.endsWith('.ndjson')) : [];
   const parts = Object.fromEntries(files.map((f) => [f, readNdjson(join(out, f))]));
   return { code: res.status, stdout: res.stdout, stderr: res.stderr, out, parts };
+}
+
+async function runLimited(tasks, limit) {
+  let next = 0;
+  const results = await Promise.allSettled(Array.from({ length: Math.min(limit, tasks.length) }, async () => {
+    while (next < tasks.length) {
+      const i = next++;
+      await tasks[i]();
+    }
+  }));
+  const failed = results.find((r) => r.status === 'rejected');
+  if (failed) throw failed.reason;
 }
 
 for (const workers of [2, 3, 4]) {
@@ -154,74 +185,80 @@ test('reverse mode matches native node:test for non-Error throws, hooks, timeout
       });
       after(() => { if (process.env.SHARE_ORDER === 'reverse') writeFileSync(gate, 'ok'); });
     `;
-    for (const [name, body, expectBodyFail] of [
+    const harnessCases = [
       ['nullThrow', "test('boom', () => { throw null; });", true],
       ['nullPromise', "test('boom', () => Promise.reject(null));", true],
       ['undefThrow', "test('boom', () => { throw undefined; });", true],
       ['hookNull', "test('cleanup', (t) => { t.after(() => { throw null; }); });", false],
       ['timeoutLate', "test('deadline', { timeout: 10 }, async () => { await new Promise((r) => setTimeout(r, 80)); });", true],
-    ]) {
-      const res = await runViaHarness(dir, name, forceTail + body, 2);
-      assert.equal(res.code, 1, `${name}: expected non-zero exit, stdout=${res.stdout}\nstderr=${res.stderr}`);
-      assert.match(res.stdout, /RED:/, `${name}: expected RED verdict, got ${res.stdout}`);
-      if (expectBodyFail) {
-        const allTests = Object.values(res.parts).flat().filter((r) => 'n' in r);
-        assert.ok(allTests.some((r) => r.is === 'failed'), `${name}: expected failed row in ${JSON.stringify(res.parts)}`);
-      } else {
-        assert.match(res.stdout, new RegExp(`${name}: it ended with 1:`), `${name}: expected worker exit failure in ${res.stdout}`);
-      }
-    }
-
+    ];
     const claims = join(dir, 'claims-native');
-    await mkdir(claims);
-    const nativeFile = join(dir, 'native.test.mjs');
-    await writeFile(nativeFile, `
-      import assert from 'node:assert/strict';
-      import { appendFileSync } from 'node:fs';
-      import { after, before, test } from 'node:test';
-      const trace = ${JSON.stringify(join(dir, 'native-trace.txt'))};
-      const log = (s) => appendFileSync(trace, s + '\\n');
-      before(() => log('before'));
-      test('mock-and-subtest', async (t) => {
-        const obj = { value: () => 1 };
-        t.mock.method(obj, 'value', () => 2);
-        assert.equal(obj.value(), 2);
-        await t.test('nested', () => log('nested'));
-        log('first');
-      });
-      await new Promise((r) => setImmediate(r));
-      test('late', () => log('late'));
-      after(() => log('after'));
-    `);
-    const nativeRes = await runWorker(nativeFile, {
-      CLAIMS: claims,
-      RESULTS: join(dir, 'native.ndjson'),
-      SHARE_ORDER: 'reverse',
-    });
-    assert.equal(nativeRes.code, 0, nativeRes.stderr);
-    assert.equal(nativeRes.rows.find((r) => 'count' in r)?.count, 2);
-    assert.deepEqual(
-      nativeRes.rows.filter((r) => 'n' in r).map((r) => [r.n, r.is]),
-      [[0, 'passed'], [1, 'passed']],
-    );
-    assert.deepEqual(readFileSync(join(dir, 'native-trace.txt'), 'utf8').trim().split('\n'), [
-      'before', 'nested', 'first', 'late', 'after',
-    ]);
-
     const abortClaims = join(dir, 'claims-abort');
-    await mkdir(abortClaims);
+    await Promise.all([mkdir(claims), mkdir(abortClaims)]);
+    const nativeFile = join(dir, 'native.test.mjs');
     const abortFile = join(dir, 'abort.test.mjs');
-    await writeFile(abortFile, `
-      import { test } from 'node:test';
-      test('aborted', { signal: AbortSignal.abort() }, () => { throw new Error('must not run'); });
-    `);
-    const abortRes = await runWorker(abortFile, {
-      CLAIMS: abortClaims,
-      RESULTS: join(dir, 'abort.ndjson'),
-      SHARE_ORDER: 'reverse',
-    });
-    assert.equal(abortRes.code, 1, 'pre-aborted test must exit non-zero like native node:test');
-    assert.equal(abortRes.rows.filter((r) => 'n' in r).length, 0);
+    await Promise.all([
+      writeFile(nativeFile, `
+        import assert from 'node:assert/strict';
+        import { appendFileSync } from 'node:fs';
+        import { after, before, test } from 'node:test';
+        const trace = ${JSON.stringify(join(dir, 'native-trace.txt'))};
+        const log = (s) => appendFileSync(trace, s + '\\n');
+        before(() => log('before'));
+        test('mock-and-subtest', async (t) => {
+          const obj = { value: () => 1 };
+          t.mock.method(obj, 'value', () => 2);
+          assert.equal(obj.value(), 2);
+          await t.test('nested', () => log('nested'));
+          log('first');
+        });
+        await new Promise((r) => setImmediate(r));
+        test('late', () => log('late'));
+        after(() => log('after'));
+      `),
+      writeFile(abortFile, `
+        import { test } from 'node:test';
+        test('aborted', { signal: AbortSignal.abort() }, () => { throw new Error('must not run'); });
+      `),
+    ]);
+    await runLimited([
+      ...harnessCases.map(([name, body, expectBodyFail]) => async () => {
+        const res = await runViaHarness(dir, name, forceTail + body, 2);
+        assert.equal(res.code, 1, `${name}: expected non-zero exit, stdout=${res.stdout}\nstderr=${res.stderr}`);
+        assert.match(res.stdout, /RED:/, `${name}: expected RED verdict, got ${res.stdout}`);
+        if (expectBodyFail) {
+          const allTests = Object.values(res.parts).flat().filter((r) => 'n' in r);
+          assert.ok(allTests.some((r) => r.is === 'failed'), `${name}: expected failed row in ${JSON.stringify(res.parts)}`);
+        } else {
+          assert.match(res.stdout, new RegExp(`${name}: it ended with 1:`), `${name}: expected worker exit failure in ${res.stdout}`);
+        }
+      }),
+      async () => {
+        const nativeRes = await runWorker(nativeFile, {
+          CLAIMS: claims,
+          RESULTS: join(dir, 'native.ndjson'),
+          SHARE_ORDER: 'reverse',
+        });
+        assert.equal(nativeRes.code, 0, nativeRes.stderr);
+        assert.equal(nativeRes.rows.find((r) => 'count' in r)?.count, 2);
+        assert.deepEqual(
+          nativeRes.rows.filter((r) => 'n' in r).map((r) => [r.n, r.is]),
+          [[0, 'passed'], [1, 'passed']],
+        );
+        assert.deepEqual(readFileSync(join(dir, 'native-trace.txt'), 'utf8').trim().split('\n'), [
+          'before', 'nested', 'first', 'late', 'after',
+        ]);
+      },
+      async () => {
+        const abortRes = await runWorker(abortFile, {
+          CLAIMS: abortClaims,
+          RESULTS: join(dir, 'abort.ndjson'),
+          SHARE_ORDER: 'reverse',
+        });
+        assert.equal(abortRes.code, 1, 'pre-aborted test must exit non-zero like native node:test');
+        assert.equal(abortRes.rows.filter((r) => 'n' in r).length, 0);
+      },
+    ], 3);
   });
 });
 

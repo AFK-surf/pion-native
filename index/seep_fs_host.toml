@@ -1,5 +1,5 @@
 name = "seep_fs_host"
-version = "0.2.12"
+version = "0.2.13"
 git = "https://github.com/AFK-surf/pion-native.git"
-tag = "seep_fs_host-v0.2.12"
+tag = "seep_fs_host-v0.2.13"
 subdir = "packages/seep_fs_host"

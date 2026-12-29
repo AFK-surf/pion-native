@@ -1,1 +1,0 @@
-| The packet relay client accepted a 101 status without checking the WebSocket response headers. | The client verifies the upgrade headers and the response to its WebSocket key. | Use a relay that returns a valid WebSocket handshake. |

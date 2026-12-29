@@ -3,6 +3,7 @@
 import "base64"
 import "crypto"
 import "dial"
+import "dstate_sync"
 import "fs_ops"
 import "seep"
 import "websocket"
@@ -15,16 +16,28 @@ fn expect(cond : Bool, msg : String) -> Unit {
 
 fn test_domain() -> seep::AppDomain {
   match seep::AppDomain::new(
-    seep::SeepAppProfile::{
-      app_id: "example-notes",
-      major_version: 1,
-      invite_prefix: "EXM2",
-      legacy_invite_prefixes: ["EXRW", "EXRO"],
-    },
+    seep::SeepAppProfile::new("example-notes", 1, "EXM2"),
   ) {
     Ok(d) => d
     Err(_) => panic("failed to create test domain")
   }
+}
+
+fn make_temp_root(tag : String) -> String {
+  let base = match fs_ops::known_dir(fs_ops::KnownDir::Temp) {
+    Ok(d) => d
+    Err(_) => "/tmp"
+  }
+  let rnd = match fs_ops::random_bytes(8) {
+    Ok(b) => base64::hex_encode(b)
+    Err(_) => "0000000000000000"
+  }
+  base + "/seep-rt-test-" + tag + "-" + rnd
+}
+
+fn cleanup_root(root : String) -> Unit {
+  let _ = fs_ops::chmod(root + "/state", 448)
+  let _ = fs_ops::remove(root, true)
 }
 
 fn make_identity(domain : seep::AppDomain) -> seep::DeviceIdentity {

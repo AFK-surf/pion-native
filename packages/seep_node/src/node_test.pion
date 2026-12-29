@@ -54,12 +54,7 @@ fn det_bytes(seed : Int, len : Int) -> Bytes {
 }
 
 fn test_domain() -> seep::AppDomain {
-  match seep::AppDomain::new(seep::SeepAppProfile::{
-    app_id: "example-sync-node",
-    major_version: 1,
-    invite_prefix: "EXN1",
-    legacy_invite_prefixes: [],
-  }) {
+  match seep::AppDomain::new(seep::SeepAppProfile::new("example-sync-node", 1, "EXN1")) {
     Ok(d) => d
     Err(_) => panic("domain")
   }

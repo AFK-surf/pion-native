@@ -1,6 +1,6 @@
 [package]
 name = "seep_node"
-version = "0.1.13"
+version = "0.1.14"
 license = "MIT"
 description = "Multi-group Seep sync node with generic SQLite storage over seep_p2p"
 
@@ -8,22 +8,22 @@ description = "Multi-group Seep sync node with generic SQLite storage over seep_
 allow_deps = ["crypto_accel"]
 
 [dependencies]
-seep_p2p = { path = "../seep_p2p", version = ">= 0.2.11" }
-seep_runtime = { path = "../seep_runtime", version = ">= 0.4.12" }
+seep_p2p = { path = "../seep_p2p", version = ">= 0.2.12" }
+seep_runtime = { path = "../seep_runtime", version = ">= 0.4.13" }
 sqlite = { path = "../sqlite" }
 udp = { path = "../udp", version = ">= 0.1.13" }
 netwatch = { path = "../netwatch" }
-seep = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed", subdir = "packages/seep", version = ">= 0.5.8" }
-dstate_sync = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed", subdir = "packages/dstate_sync", version = ">= 0.4.0" }
-seep_quic = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed", subdir = "packages/seep_quic", version = ">= 0.1.7" }
-seep_lan = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed", subdir = "packages/seep_lan" }
-crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed", subdir = "packages/crypto" }
-crypto_accel = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed", subdir = "packages/crypto_accel", version = ">= 0.1.20" }
-quic = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed", subdir = "packages/quic", version = ">= 0.3.35" }
-tls13 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed", subdir = "packages/tls13", version = ">= 0.6.14" }
-netaddr = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed", subdir = "packages/netaddr" }
-base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed", subdir = "packages/base64" }
+seep = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "88a03c4f81fc79ab637476e0c7ab4559b64cc7e3", subdir = "packages/seep", version = ">= 0.6.0" }
+dstate_sync = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "88a03c4f81fc79ab637476e0c7ab4559b64cc7e3", subdir = "packages/dstate_sync", version = ">= 0.4.0" }
+seep_quic = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "88a03c4f81fc79ab637476e0c7ab4559b64cc7e3", subdir = "packages/seep_quic", version = ">= 0.1.9" }
+seep_lan = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "88a03c4f81fc79ab637476e0c7ab4559b64cc7e3", subdir = "packages/seep_lan" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "88a03c4f81fc79ab637476e0c7ab4559b64cc7e3", subdir = "packages/crypto" }
+crypto_accel = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "88a03c4f81fc79ab637476e0c7ab4559b64cc7e3", subdir = "packages/crypto_accel", version = ">= 0.1.21" }
+quic = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "88a03c4f81fc79ab637476e0c7ab4559b64cc7e3", subdir = "packages/quic", version = ">= 0.3.37" }
+tls13 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "88a03c4f81fc79ab637476e0c7ab4559b64cc7e3", subdir = "packages/tls13", version = ">= 0.6.15" }
+netaddr = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "88a03c4f81fc79ab637476e0c7ab4559b64cc7e3", subdir = "packages/netaddr" }
+base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "88a03c4f81fc79ab637476e0c7ab4559b64cc7e3", subdir = "packages/base64" }
 
 [dev-dependencies]
 fs_ops = { path = "../fs_ops" }
-seep_fs_host = { path = "../seep_fs_host", version = ">= 0.2.12" }
+seep_fs_host = { path = "../seep_fs_host", version = ">= 0.2.13" }

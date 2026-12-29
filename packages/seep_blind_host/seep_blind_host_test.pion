@@ -27,12 +27,7 @@ fn rand_bytes(n : Int) -> Bytes {
 
 fn test_domain() -> seep::AppDomain {
   match seep::AppDomain::new(
-    seep::SeepAppProfile::{
-      app_id: "example-blind-host",
-      major_version: 1,
-      invite_prefix: "EBH2",
-      legacy_invite_prefixes: [],
-    },
+    seep::SeepAppProfile::new("example-blind-host", 1, "EBH2"),
   ) {
     Ok(d) => d
     Err(_) => panic("domain")

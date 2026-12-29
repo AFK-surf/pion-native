@@ -1,0 +1,54 @@
+[package]
+name = "audio_stems"
+version = "0.1.0"
+license = "MIT"
+description = "Takes music apart on the user's own Mac: the voice from the rest with Leap Xe Vocal, or voice, bass, drums and the rest with SubRoformer, on the graphics processor and without Python"
+
+[dependencies]
+json = { std = true }
+
+[dev-dependencies]
+fs = { std = true }
+ioerr = { std = true }
+
+# -O2, since every number of a model is looked at before the engine gets it.
+[link.linux]
+c_sources = ["native/pion_audio_stems.c"]
+cc_flags = ["-O2"]
+libs = ["pthread"]
+
+[link.macos]
+c_sources = ["native/pion_audio_stems.c"]
+cc_flags = ["-O2"]
+
+# There is an engine for Apple's processors alone. Elsewhere the package builds, and opens no model.
+[link.arm64_apple]
+libs = ["audio_stems_engine"]
+
+[link.ios]
+c_sources = ["native/pion_audio_stems.c"]
+cc_flags = ["-O2"]
+
+[link.android]
+c_sources = ["native/pion_audio_stems.c"]
+cc_flags = ["-O2"]
+
+[link.windows]
+c_sources = ["native/pion_audio_stems.c"]
+cc_flags = ["-O2"]
+
+# The tests bring an engine of their own, which comes before the library on a Mac.
+[link.test]
+c_sources = ["native/pion_audio_stems_fake.c"]
+
+# The engine (engine/README.md): `pionc` loads it down, checks it and puts it beside the program. No model is in it.
+[prebuilt.default.arm64_apple]
+url = "https://github.com/AFK-surf/pion-native/releases/download/audio-stems-engine-1.9.6-1/audio_stems-macos-arm64.tar.xz"
+sha256 = "55d65b35882027b2ed5020ca645dcdc65cc0b9eaed0a79d6a3736057c571311e"
+
+# For the tests of this package, which run on every system. A program that is built for others too writes the same (README.md).
+[link.dep.audio_stems]
+prebuilt = "none"
+
+[link.dep.audio_stems.arm64_apple]
+prebuilt = "default"

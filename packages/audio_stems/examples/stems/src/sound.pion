@@ -1,0 +1,81 @@
+// The sound of a file as a model wants to hear it, and files for what comes out of the model.
+
+import "ffmpeg"
+
+struct Sound {
+  reader : ffmpeg::Reader
+  graph : ffmpeg::Filter
+  /// Samples of a channel that will come, about. 0 when the file does not say how long it is.
+  length : Int64
+}
+
+/// The sound of `path`, whatever it is in, as 32-bit floats in two channels, `rate` samples a second.
+fn open_sound(path : String, rate : Int) -> Result[Sound, ffmpeg::FfmpegError] {
+  let options = ffmpeg::ReadOptions::{ ..ffmpeg::read_options(), video: false, sample_format: ffmpeg::SampleFormat::F32 }
+  let reader = ffmpeg::Reader::open(path, options)?
+  let info = reader.info()?
+  let stream = match info.audio {
+    Some(i) => info.streams[i]
+    None => return Err(ffmpeg::FfmpegError::NoStream)
+  }
+  let steps : Array[String] = []
+  if stream.channels == 1 {
+    steps.push("pan=stereo|c0=c0|c1=c0") // left to itself FFmpeg makes both 3 dB quieter
+  } else if stream.channels > 2 {
+    steps.push("aformat=channel_layouts=stereo")
+  }
+  if stream.sample_rate != rate {
+    // Eight times as long as FFmpeg's usual filter, which already takes something away from 17 kHz on. This one leaves
+    // 95 % of what the lower one of the two rates can hold as it is. FFmpeg counts `cutoff` from the new rate.
+    let lower = if stream.sample_rate < rate { stream.sample_rate.to_double() / rate.to_double() } else { 1.0 }
+    steps.push("aresample=\{rate}:filter_size=256:cutoff=\{0.975 * lower}:kaiser_beta=10")
+  }
+  let graph = ffmpeg::Filter::open(
+    if steps.is_empty() { "anull" } else { steps.join(",") },
+    [ffmpeg::audio_input(stream.sample_rate, stream.channels, sample_format=ffmpeg::SampleFormat::F32)],
+    sample_format=ffmpeg::SampleFormat::F32,
+  )?
+  let us = info.duration_us.unwrap_or(0L)
+  Ok(Sound::{ reader, graph, length: us / 1000L * rate.to_int64() / 1000L })
+}
+
+/// The next piece of it, `None` at the end.
+fn Sound::next(self : Sound) -> Result[Option[Bytes], ffmpeg::FfmpegError] {
+  let mut piece : Option[Bytes] = None
+  while piece is None {
+    match self.graph.receive()? {
+      Out(Audio(a)) => {
+        piece = Some(a.pcm)
+      }
+      Out(_) => ()
+      Needs(_) =>
+      match self.reader.read_frame()? {
+        Some(frame) => {
+          let _ = self.graph.send(frame)?
+        }
+        None => self.graph.end()?
+      }
+      End => break
+    }
+  }
+  Ok(piece)
+}
+
+fn Sound::close(self : Sound) -> Result[Unit, ffmpeg::FfmpegError] {
+  self.graph.close()?
+  self.reader.close()
+}
+
+/// A WAV file for 32-bit floats in two channels: what a model makes may be louder than full scale, and is not cut off then.
+fn create_wav(path : String, rate : Int) -> Result[ffmpeg::Writer, ffmpeg::FfmpegError] {
+  let track = ffmpeg::AudioConfig::{
+    ..ffmpeg::audio_config(sample_rate=rate, channels=2),
+    sample_format: ffmpeg::SampleFormat::F32,
+    encoder: "pcm_f32le",
+  }
+  // RF64 is a WAV file that may have more than 4 GB, which these have after some three hours.
+  ffmpeg::Writer::open(
+    path,
+    ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), audio: [track], format: "wav", options: [("rf64", "auto")] },
+  )
+}

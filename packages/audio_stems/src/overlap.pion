@@ -1,0 +1,274 @@
+// A model hears blocks of one length, and music is longer or shorter. Here it is cut into blocks that overlap, and what
+// comes out is faded together again, sample for sample as the official programs do it: `demix` of MSST for Leap, `separate`
+// for SubRoformer. Nothing in here knows of the engine.
+
+struct Overlap {
+  kind : Kind
+  /// Samples of a block, and from the beginning of one to that of the next.
+  frames : Int
+  step : Int
+  /// How much each place of a block counts.
+  window : Array[Float]
+  /// The sound from the sample `kept` on. `came` have come so far.
+  mut left : Array[Float]
+  mut right : Array[Float]
+  mut kept : Int64
+  mut came : Int64
+  mut ended : Bool
+  /// Blocks are counted on a line that has this many mirrored samples before the sound, and as many behind it. -1 as long as
+  /// that is not known.
+  mut lead : Int64
+  /// Blocks handed out, and blocks that came back.
+  mut asked : Int64
+  mut mixed : Int64
+  /// What came back, added up, for both channels of each stem, and by how much to divide it. From the beginning of the last
+  /// block that came back on.
+  mut sums : Array[Array[Float]]
+  mut weights : Array[Float]
+  /// Samples that were given out in the end.
+  mut given : Int64
+}
+
+fn zeros(n : Int) -> Array[Float] {
+  Array::make(n, 0.0f)
+}
+
+/// From the place `from` on, and as much silence behind it.
+fn moved_up(xs : Array[Float], from : Int) -> Array[Float] {
+  let out = zeros(xs.length())
+  for i in from..<xs.length() {
+    out[i - from] = xs[i]
+  }
+  out
+}
+
+fn overlap(kind : Kind, frames : Int, stems : Int) -> Overlap {
+  let step = match kind {
+    Leap => frames / 2
+    SubRoformer => frames / 4
+  }
+  let window = zeros(frames)
+  for i in 0..<frames {
+    window[i] = match kind {
+      // Fades at both ends, each a tenth of the block.
+      Leap => {
+        let fade = frames / 10
+        let from_end = if i < frames - 1 - i { i } else { frames - 1 - i }
+        if from_end >= fade { 1.0f } else { (from_end.to_double() / (fade - 1).to_double()).to_float() }
+      }
+      // Hamming's, as it is for blocks that go on.
+      SubRoformer => (0.54 - 0.46 * (6.283185307179586 * i.to_double() / frames.to_double()).cos()).to_float()
+    }
+  }
+  let sums : Array[Array[Float]] = []
+  for _ in 0..<(stems * 2) {
+    sums.push(zeros(frames))
+  }
+  Overlap::{
+    kind,
+    frames,
+    step,
+    window,
+    left: [],
+    right: [],
+    kept: 0L,
+    came: 0L,
+    ended: false,
+    lead: if kind == Kind::Leap { -1L } else { 0L },
+    asked: 0L,
+    mixed: 0L,
+    sums,
+    weights: zeros(frames),
+    given: 0L,
+  }
+}
+
+/// Sound that is longer than this gets a lead (Leap).
+fn Overlap::short(self : Overlap) -> Int64 {
+  2L * (self.frames - self.step).to_int64()
+}
+
+/// Takes sound in, all of it or none: only whole samples of both channels, and only numbers.
+fn Overlap::push(self : Overlap, pcm : Bytes) -> Bool {
+  if pcm.length() % 8 != 0 {
+    return false
+  }
+  for i in 0..<(pcm.length() / 4) {
+    if !pcm.read_f32_le(i * 4).is_finite() {
+      return false
+    }
+  }
+  for i in 0..<(pcm.length() / 8) {
+    self.left.push(pcm.read_f32_le(i * 8))
+    self.right.push(pcm.read_f32_le(i * 8 + 4))
+  }
+  self.came = self.came + (pcm.length() / 8).to_int64()
+  self.settle()
+  true
+}
+
+fn Overlap::finish(self : Overlap) -> Unit {
+  self.ended = true
+  self.settle()
+}
+
+fn Overlap::settle(self : Overlap) -> Unit {
+  if self.lead < 0L {
+    if self.came > self.short() {
+      self.lead = self.short() / 2L
+    } else if self.ended {
+      self.lead = 0L
+    }
+  }
+}
+
+/// How much sound has to have come before the next block can be handed out, unless there is no more.
+fn Overlap::needs(self : Overlap) -> Int64 {
+  let end = self.asked * self.step.to_int64() + self.frames.to_int64()
+  match self.kind {
+    Leap => {
+      let end = end - self.short() / 2L
+      if end > self.short() { end } else { self.short() + 1L }
+    }
+    SubRoformer => end
+  }
+}
+
+/// Is there less than one more block waiting behind the next one?
+fn Overlap::is_hungry(self : Overlap) -> Bool {
+  !self.ended && self.came < self.needs() + self.step.to_int64()
+}
+
+/// Once all sound came: is there a block of this number?
+fn Overlap::has_block(self : Overlap, i : Int64) -> Bool {
+  let start = i * self.step.to_int64()
+  match self.kind {
+    Leap => start < self.came + 2L * self.lead
+    // None is there only for what the one before has too.
+    SubRoformer => if i == 0L { self.came > 0L } else { self.came > start - self.step.to_int64() + self.frames.to_int64() }
+  }
+}
+
+/// The next block, if there is one now: first the left channel, then the right one.
+fn Overlap::fill(self : Overlap, into : Array[Float]) -> Bool {
+  if self.ended && !self.has_block(self.asked) || !self.ended && self.came < self.needs() {
+    return false
+  }
+  let start = self.asked * self.step.to_int64()
+  let whole = self.came + 2L * self.lead // once all came
+  let there = if self.ended && whole - start < self.frames.to_int64() { (whole - start).to_int() } else { self.frames }
+  for j in 0..<there {
+    let at = start + j.to_int64() - self.lead
+    let at = if at < 0L { -at } else if at < self.came { at } else { 2L * self.came - 2L - at }
+    let i = (at - self.kept).to_int()
+    into[j] = self.left[i]
+    into[self.frames + j] = self.right[i]
+  }
+  // Leap hears a last block that is more than half there with its end mirrored.
+  let is_mirrored = self.kind == Kind::Leap && there > self.frames / 2
+  for j in there..<self.frames {
+    into[j] = if is_mirrored { into[2 * there - 2 - j] } else { 0.0f }
+    into[self.frames + j] = if is_mirrored { into[self.frames + 2 * there - 2 - j] } else { 0.0f }
+  }
+  self.asked = self.asked + 1L
+  true
+}
+
+/// Lets go of the sound that neither a block nor `pop` asks for any more.
+fn Overlap::forget(self : Overlap) -> Unit {
+  let next = self.asked * self.step.to_int64() - self.lead
+  let mirrored = if self.lead > 0L { self.came - 1L - self.lead } else { next }
+  let mut keep = if next < mirrored { next } else { mirrored }
+  if self.given < keep {
+    keep = self.given
+  }
+  // Only once it is a quarter of all: else a song that came at once is moved as a whole behind each block.
+  let n = (keep - self.kept).to_int()
+  if n > 0 && n >= self.left.length() / 4 {
+    self.left = moved_up(self.left, n)
+    self.left.truncate(self.left.length() - n)
+    self.right = moved_up(self.right, n)
+    self.right.truncate(self.right.length() - n)
+    self.kept = keep
+  }
+}
+
+/// Takes back what the model made of the next block: all stems, each with its left channel first. Before this `pop` has to
+/// have given out all that it could.
+fn Overlap::add(self : Overlap, out : Array[Float]) -> Unit {
+  let n = self.frames
+  if self.mixed > 0L {
+    for c in 0..<self.sums.length() {
+      self.sums[c] = moved_up(self.sums[c], self.step)
+    }
+    self.weights = moved_up(self.weights, self.step)
+  }
+  // The very first one does not fade in, nor does the very last one fade out.
+  let is_leap = self.kind == Kind::Leap
+  let whole_from = if is_leap && self.mixed == 0L { n / 10 } else { 0 }
+  let whole_to = if is_leap && self.ended && !self.has_block(self.mixed + 1L) { n - n / 10 } else { n }
+  let window = self.window.copy()
+  for i in 0..<whole_from {
+    window[i] = 1.0f
+  }
+  for i in whole_to..<n {
+    window[i] = 1.0f
+  }
+  for c in 0..<self.sums.length() {
+    let sum = self.sums[c]
+    let from = c * n
+    for i in 0..<n {
+      sum[i] = sum[i] + out[from + i] * window[i]
+    }
+  }
+  for i in 0..<n {
+    self.weights[i] = self.weights[i] + window[i]
+  }
+  self.mixed = self.mixed + 1L
+}
+
+/// What no other block changes any more. For Leap, which only knows the voice, the rest of the sound comes behind it.
+fn Overlap::pop(self : Overlap) -> Option[Piece] {
+  if self.mixed == 0L {
+    return None
+  }
+  let begin = (self.mixed - 1L) * self.step.to_int64()
+  let settled = if self.ended && !self.has_block(self.mixed) { self.lead + self.came } else { begin + self.step.to_int64() }
+  let end = if settled < self.lead + self.came { settled } else { self.lead + self.came }
+  let samples = (end - self.lead - self.given).to_int()
+  if samples <= 0 {
+    return None
+  }
+  let from = (self.lead + self.given - begin).to_int()
+  let stems : Array[Bytes] = []
+  for k in 0..<(self.sums.length() / 2) {
+    let out = Bytes::new(samples * 8)
+    for c in 0..<2 {
+      let sum = self.sums[k * 2 + c]
+      for i in 0..<samples {
+        let w = self.weights[from + i]
+        out.write_f32_le((i * 2 + c) * 4, if w > 0.0f { sum[from + i] / w } else { 0.0f })
+      }
+    }
+    stems.push(out)
+  }
+  if self.kind == Kind::Leap {
+    let voice = stems[0]
+    let rest = Bytes::new(samples * 8)
+    let first = (self.given - self.kept).to_int()
+    for i in 0..<samples {
+      rest.write_f32_le(i * 8, self.left[first + i] - voice.read_f32_le(i * 8))
+      rest.write_f32_le(i * 8 + 4, self.right[first + i] - voice.read_f32_le(i * 8 + 4))
+    }
+    stems.push(rest)
+  }
+  let start = self.given
+  self.given = self.given + samples.to_int64()
+  self.forget()
+  Some(Piece::{ start, samples, stems })
+}
+
+/// Was everything given out?
+fn Overlap::is_over(self : Overlap) -> Bool {
+  self.ended && self.given == self.came && !self.has_block(self.mixed)
+}

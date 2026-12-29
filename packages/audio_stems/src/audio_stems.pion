@@ -1,0 +1,362 @@
+// Takes music apart with ggml, which runs in a library of its own (engine/).
+//
+// Handles are checked against a generation table in the native bridge. A `Model` or `Job` closes when nobody has it any
+// more: the C side makes the value in it (`pion_audio_stems_own`), so that it hears of that.
+
+extern "C" fn pion_audio_stems_file_open(path : Ptr, len : Int64, size : Ptr) -> Int64
+extern "C" fn pion_audio_stems_file_read(file : Int64, at : Int64, to : Ptr, n : Int64) -> Int
+extern "C" fn pion_audio_stems_model_open(file : Int64, kind : Int, table : Ptr, len : Int64, flags : Int) -> Int64
+extern "C" fn pion_audio_stems_model_info(model : Int64, out : Ptr) -> Int
+extern "C" fn pion_audio_stems_job_open(model : Int64) -> Int64
+extern "C" fn pion_audio_stems_job_run(job : Int64, block : Ptr, bytes : Int64) -> Int
+extern "C" fn pion_audio_stems_job_take(job : Int64, out : Ptr, bytes : Int64) -> Int
+extern "C" fn pion_audio_stems_job_wait(job : Int64, seen : Int64, timeout_ms : Int) -> Int64
+extern "C" fn pion_audio_stems_job_poke(job : Int64) -> Int
+extern "C" fn pion_audio_stems_job_cancel(job : Int64) -> Int
+extern "C" fn pion_audio_stems_close(h : Int64) -> Int
+extern "C" fn pion_audio_stems_own(h : Int64, out : Ptr) -> Unit
+
+#derive(Eq)
+pub enum StemsError {
+  /// An argument that cannot be: an empty path, half a sample, a sample that is no number.
+  InvalidArg
+  /// `close` is under way in another thread.
+  Closed
+  /// It was closed.
+  BadHandle
+  /// There is no engine for this system: it takes a Mac with one of Apple's processors.
+  Unsupported
+  NoMemory
+  /// 64 models and jobs are open at once.
+  TableFull
+  /// There is no such file, it cannot be read, or it is no regular file.
+  NoFile
+  /// The file is none of the two models, or a part of it is missing or damaged. The text says what.
+  BadModel(String)
+  /// The graphics processor cannot do it, as in a virtual machine.
+  NoGpu
+  /// The graphics processor gave up, mostly for want of memory.
+  Engine
+  /// `cancel` was called.
+  Cancelled
+  /// `end` was called before.
+  Ended
+  Other(Int)
+}
+
+fn error_of(rc : Int) -> StemsError {
+  match rc {
+    -1 => StemsError::InvalidArg
+    -2 => StemsError::Closed
+    -3 => StemsError::BadHandle
+    -4 => StemsError::Unsupported
+    -5 => StemsError::NoMemory
+    -6 => StemsError::TableFull
+    -7 => StemsError::NoFile
+    -8 => StemsError::BadModel("some of its numbers cannot be right")
+    -9 => StemsError::NoGpu
+    -10 => StemsError::Engine
+    -11 => StemsError::Cancelled
+    _ => StemsError::Other(rc)
+  }
+}
+
+/// A short English description.
+pub fn StemsError::message(self : StemsError) -> String {
+  match self {
+    InvalidArg => "invalid argument"
+    Closed => "it is being closed"
+    BadHandle => "it was closed"
+    Unsupported => "this takes a Mac with one of Apple's processors"
+    NoMemory => "out of memory"
+    TableFull => "too many models and jobs are open"
+    NoFile => "the model's file is not there or cannot be read"
+    BadModel(why) => "this file is no model to separate with: " + why
+    NoGpu => "there is no graphics processor that can do it"
+    Engine => "the graphics processor gave up"
+    Cancelled => "cancelled"
+    Ended => "the sound has ended already"
+    Other(rc) => "error \{rc}"
+  }
+}
+
+fn done(rc : Int) -> Result[Unit, StemsError] {
+  if rc < 0 { Err(error_of(rc)) } else { Ok(()) }
+}
+
+/// What the bridge calls by a number. The bridge closes it when nobody has this any more.
+#derive(Eq)
+struct Handle {
+  h : Int64
+}
+
+fn owned(h : Int64) -> Result[Handle, StemsError] {
+  if h < 0L {
+    return Err(error_of(h.to_int()))
+  }
+  let out : Array[Option[Handle]] = [None]
+  unsafe { pion_audio_stems_own(h, array_data_ptr(out)) }
+  match out[0] {
+    Some(x) => Ok(x)
+    None => Err(StemsError::NoMemory)
+  }
+}
+
+fn Handle::close(self : Handle) -> Result[Unit, StemsError] {
+  let rc = unsafe { pion_audio_stems_close(self.h) }
+  let _ = self.h
+  done(rc)
+}
+
+// ---- Models ----
+
+/// A model in memory. `Send`; copies are the same model. It closes when nobody has it any more, neither the program nor a
+/// job.
+#derive(Eq)
+pub struct Model {
+  priv handle : Handle
+  priv kind : Kind
+}
+
+pub struct ModelInfo {
+  /// `Leap Xe Vocal` or `SubRoformer Perceptual`.
+  pub name : String
+  /// Samples a second of what it hears and gives: 44,100 or 48,000. Music at another rate has to be changed to this one.
+  pub sample_rate : Int
+  /// What it takes music apart into, in the order of `Piece::stems`: `vocals` and `instrumental`, or `vocals`, `bass`,
+  /// `drums` and `other`.
+  pub stems : ImmArray[String]
+}
+
+/// Loads one of the two models, in the very file that its authors publish: a checkpoint of PyTorch (`.ckpt`) for Leap Xe, a
+/// `.safetensors` for SubRoformer. README.md says where they are. The name of the file does not matter.
+///
+/// The file need not be trusted: it is read as a list of names, sizes and numbers, and nothing in it is carried out. It has
+/// to have each part of the network in its size, no other part, and only finite numbers. Nobody may write to it meanwhile,
+/// so load it down elsewhere and rename it when it is whole.
+///
+/// This reads the whole file, so call it where nothing waits for the thread. The first time on a Mac it takes some seconds
+/// more, in which the system prepares the engine's programs for the graphics processor.
+pub fn Model::open(path : String) -> Result[Model, StemsError] {
+  let (file, size) = unsafe {
+    let out = ptr_alloc(8L)
+    let h = pion_audio_stems_file_open(str_data_ptr(path), path.length().to_int64(), out)
+    let _ = path.length()
+    let size = if h < 0L { 0L } else { ptr_read_i64(out, 0L) }
+    ptr_free(out)
+    (owned(h)?, size)
+  }
+  let source = Source::{
+    size,
+    read: fn(at, n) {
+      let to = Bytes::new(n)
+      let rc = unsafe { pion_audio_stems_file_read(file.h, at, bytes_data_ptr(to), n.to_int64()) }
+      let _ = file.h
+      if rc < 0 { Err("it cannot be read") } else { Ok(to) }
+    },
+  }
+  let (kind, table) = match read_model(source) {
+    Ok(found) => found
+    Err(why) => return Err(StemsError::BadModel(why))
+  }
+  let h = unsafe { pion_audio_stems_model_open(file.h, kind.number(), bytes_data_ptr(table), table.length().to_int64(), 0) }
+  let _ = table.length()
+  let _ = file.h
+  let _ = file.close()
+  Ok(Model::{ handle: owned(h)?, kind })
+}
+
+/// Which model it is, and the table for the engine, or what is wrong with the file.
+fn read_model(s : Source) -> Result[(Kind, Bytes), String] {
+  let parts = read_parts(s)?
+  let kind = kind_of(parts)?
+  let by_name = check_shapes(kind, parts)?
+  check_constants(kind, by_name, s)?
+  Ok((kind, table_of(by_name, kind.shapes())))
+}
+
+pub fn Model::info(self : Model) -> ModelInfo {
+  match self.kind {
+    Leap => ModelInfo::{ name: "Leap Xe Vocal", sample_rate: 44100, stems: ["vocals", "instrumental"] }
+    SubRoformer => ModelInfo::{ name: "SubRoformer Perceptual", sample_rate: 48000, stems: ["vocals", "bass", "drums", "other"] }
+  }
+}
+
+/// Lets go of the model now. Jobs that run go on, and its memory is free once the last of them is closed.
+pub fn Model::close(self : Model) -> Result[Unit, StemsError] {
+  self.handle.close()
+}
+
+// ---- Separating ----
+
+/// One stream of sound that is taken apart. `Send`; copies are the same job. The engine works in a thread of its own, one
+/// block after the other, and never on two at once in the whole program. It closes when nobody has it any more.
+pub struct Job {
+  priv handle : Handle
+  priv work : Mutex[Work]
+}
+
+struct Work {
+  mix : Overlap
+  input : Array[Float]
+  output : Array[Float]
+  mut is_busy : Bool // the engine has a block
+}
+
+/// The next stretch of sound, taken apart.
+pub struct Piece {
+  /// Its first sample, counted from the beginning.
+  pub start : Int64
+  /// Samples of a channel, never 0.
+  pub samples : Int
+  /// One for each of `ModelInfo::stems`: 32-bit floats, left and right in turn, like what was sent. They may go beyond 1.
+  pub stems : Array[Bytes]
+}
+
+pub enum Next {
+  Piece(Piece)
+  /// None within the time.
+  Nothing
+  /// All that was sent is taken apart and was given out.
+  End
+}
+
+pub struct Progress {
+  /// How much sound was sent, in samples of a channel.
+  pub sent : Int64
+  /// How much of it came out of `next`.
+  pub done : Int64
+}
+
+/// Begins to take apart. Until its end the job has all the memory that it will need, and a block of sound at most waits in
+/// it, unless more is sent at once.
+pub fn Model::start(self : Model) -> Result[Job, StemsError] {
+  let (frames, stems) = unsafe {
+    let out = ptr_alloc(16L)
+    let rc = pion_audio_stems_model_info(self.handle.h, out)
+    let sizes = (ptr_read_i64(out, 0L).to_int(), ptr_read_i64(out, 8L).to_int())
+    ptr_free(out)
+    done(rc)?
+    sizes
+  }
+  let h = unsafe { pion_audio_stems_job_open(self.handle.h) }
+  let _ = self.handle.h
+  let handle = owned(h)?
+  Ok(
+    Job::{
+      handle,
+      work: Mutex::new(
+        Work::{
+          mix: overlap(self.kind, frames, stems),
+          input: zeros(frames * 2),
+          output: zeros(frames * 2 * stems),
+          is_busy: false,
+        },
+      ),
+    },
+  )
+}
+
+/// Sends sound: 32-bit floats, left and right in turn, `ModelInfo::sample_rate` a second; send one channel as both. Pieces
+/// of any length. This never waits, and what was sent waits in memory: send more while `wants_sound` says so.
+pub fn Job::send(self : Job, pcm : Bytes) -> Result[Unit, StemsError] {
+  self.work.with_lock(
+    fn(w) {
+      if w.mix.ended {
+        return Err(StemsError::Ended)
+      }
+      if w.mix.push(pcm) { Ok(()) } else { Err(StemsError::InvalidArg) }
+    },
+  )?
+  self.poke()
+}
+
+/// Is there room for more? A program that sends only then never has more than some blocks in memory.
+pub fn Job::wants_sound(self : Job) -> Bool {
+  self.work.with_lock(fn(w) { w.mix.is_hungry() })
+}
+
+/// The sound is over. Without this the last pieces do not come.
+pub fn Job::end(self : Job) -> Result[Unit, StemsError] {
+  self.work.with_lock(fn(w) { w.mix.finish() })
+  self.poke()
+}
+
+/// Whoever waits in `next` looks again.
+fn Job::poke(self : Job) -> Result[Unit, StemsError] {
+  let rc = unsafe { pion_audio_stems_job_poke(self.handle.h) }
+  let _ = self.handle.h
+  done(rc)
+}
+
+/// The next stretch of sound, in order and without gaps. Waits at most `timeout_ms`, by default until there is one, and with
+/// 0 not at all.
+///
+/// One thread is enough for a whole job: it sends while `wants_sound` says so, calls `next`, and does both again until the
+/// `End`. README.md has that loop.
+pub fn Job::next(self : Job, timeout_ms : Int = -1) -> Result[Next, StemsError] {
+  let begin = clock_monotonic_us()
+  let mut next = Next::Nothing
+  while true {
+    // What happens from here on is not missed: `wait` comes back at once then.
+    let seen = self.wait(-1L, 0)?
+    match self.work.with_lock(fn(w) { w.go_on(self.handle.h) })? {
+      Some(x) => {
+        next = x
+        break
+      }
+      None => ()
+    }
+    let gone = (clock_monotonic_us() - begin) / 1000L
+    if timeout_ms >= 0 && gone >= timeout_ms.to_int64() {
+      break
+    }
+    let _ = self.wait(seen, if timeout_ms < 0 { -1 } else { timeout_ms - gone.to_int() })?
+  }
+  Ok(next)
+}
+
+/// How often something happened to the job, once that is not `seen` any more or the time is over.
+fn Job::wait(self : Job, seen : Int64, timeout_ms : Int) -> Result[Int64, StemsError] {
+  let n = unsafe { pion_audio_stems_job_wait(self.handle.h, seen, timeout_ms) }
+  let _ = self.handle.h
+  if n < 0L { Err(error_of(n.to_int())) } else { Ok(n) }
+}
+
+/// Takes from the engine what it is done with, gives it the next block, and then looks what there is to give out. None:
+/// nothing before something else happens.
+fn Work::go_on(self : Work, h : Int64) -> Result[Option[Next], StemsError] {
+  if self.is_busy {
+    let rc = unsafe { pion_audio_stems_job_take(h, array_data_ptr(self.output), self.output.length().to_int64() * 4L) }
+    done(rc)?
+    if rc == 1 {
+      self.is_busy = false
+      self.mix.add(self.output)
+    }
+  }
+  if !self.is_busy && self.mix.fill(self.input) {
+    done(unsafe { pion_audio_stems_job_run(h, array_data_ptr(self.input), self.input.length().to_int64() * 4L) })?
+    self.is_busy = true
+  }
+  match self.mix.pop() {
+    Some(p) => Ok(Some(Next::Piece(p)))
+    None => Ok(if !self.is_busy && self.mix.is_over() { Some(Next::End) } else { None })
+  }
+}
+
+pub fn Job::progress(self : Job) -> Progress {
+  let (sent, done) = self.work.with_lock(fn(w) { (w.mix.came, w.mix.given) })
+  Progress::{ sent, done }
+}
+
+/// Stops soon, from any thread, and waits for nothing. Calls that wait end with `Cancelled`, as all later ones do.
+pub fn Job::cancel(self : Job) -> Result[Unit, StemsError] {
+  let rc = unsafe { pion_audio_stems_job_cancel(self.handle.h) }
+  let _ = self.handle.h
+  done(rc)
+}
+
+/// Cancels, waits for the engine to stop, which takes less than a second as a rule, and frees its memory.
+pub fn Job::close(self : Job) -> Result[Unit, StemsError] {
+  self.handle.close()
+}

@@ -151,7 +151,7 @@ On Windows the first two hold, and it has no `fork`. That `HELD` is defined ther
 ### Documents
 
 - `API.md` is written from the comments in `src/aio.pion` (`pionc run packages/aio/e2e/docs -- write`), never by hand: a public function that returns a `Result` says `Errors:`, one that a `Bytes` or `Buf` goes through says `Buffer:`.
-- A Pion block in a README is a piece of a file that is compiled, and `README.zh.md` changes together with `README.md`; the same program checks all of that in CI. It does the same for `ffmpeg`, `ffmpeg_stream`, `ffmpeg_devices`, `audio_out` and `whisper`, and needs no FFmpeg for it: one program for all, never a copy. There, comments need no `Errors:`. Their blocks stand in `e2e/docs` of each package, which the Linux job checks: change a block there and in both READMEs. A new value of `FfmpegError` needs a row in its table of errors. `src/options.pion` of that program holds `OPTIONS.md` of `ffmpeg` against `e2e/options` there.
+- A Pion block in a README is a piece of a file that is compiled, and `README.zh.md` changes together with `README.md`; the same program checks all of that in CI. It does the same for `ffmpeg`, `ffmpeg_stream`, `ffmpeg_devices`, `audio_out`, `audio_stems` and `whisper`, and needs no FFmpeg for it: one program for all, never a copy. There, comments need no `Errors:`. Their blocks stand in `e2e/docs` of each package (of `audio_stems` in `examples/stems`), which the Linux job checks: change a block there and in both READMEs. A new value of `FfmpegError` needs a row in its table of errors. `src/options.pion` of that program holds `OPTIONS.md` of `ffmpeg` against `e2e/options` there.
 
 ### Which of two versions is faster
 

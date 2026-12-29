@@ -1,0 +1,160 @@
+///| Takes a song, or the sound of a film, apart with one of the two models or with both:
+///|
+///|   pionc run --release packages/audio_stems/examples/stems -- song.mp3 out leap.ckpt subroformer.safetensors
+///|
+///| With both, `out` gets six files: leap-vocals.wav and leap-instrumental.wav, and subroformer-vocals.wav, -bass.wav,
+///| -drums.wav and -other.wav. Each model hears the song itself, at its own rate. With `--chain` in front SubRoformer hears
+///| leap-instrumental.wav in its place: the song without the voice that Leap found.
+
+import "audio_stems"
+import "ffmpeg"
+
+fn of_sound[T](r : Result[T, ffmpeg::FfmpegError], what : String) -> Result[T, String] {
+  match r {
+    Ok(x) => Ok(x)
+    Err(e) => Err(what + ": " + e.message())
+  }
+}
+
+fn of_model[T](r : Result[T, audio_stems::StemsError]) -> Result[T, String] {
+  match r {
+    Ok(x) => Ok(x)
+    Err(e) => Err(e.message())
+  }
+}
+
+/// `leap` or `subroformer`.
+fn short_name(model : audio_stems::Model) -> String {
+  if model.info().name.starts_with("Leap") { "leap" } else { "subroformer" }
+}
+
+/// Sends a sound through a model: asks `more` for the next piece of it, and hands on what comes out.
+fn separate(
+  model : audio_stems::Model,
+  more : () -> Result[Option[Bytes], String],
+  take : (audio_stems::Piece) -> Result[Unit, String],
+) -> Result[Unit, String] {
+  let job = of_model(model.start())?
+  let mut has_ended = false
+  while true {
+    while !has_ended && job.wants_sound() {
+      match more()? {
+        Some(pcm) => of_model(job.send(pcm))?
+        None => {
+          of_model(job.end())?
+          has_ended = true
+        }
+      }
+    }
+    match of_model(job.next())? {
+      Piece(p) => take(p)?
+      Nothing => ()
+      End => break
+    }
+  }
+  of_model(job.close())
+}
+
+/// Writes each stem of the sound in the file `from` into a file of its own.
+fn take_apart(world : World, model : audio_stems::Model, from : String, folder : String) -> Result[Unit, String] {
+  let info = model.info()
+  let begin = clock_monotonic_us()
+  let sound = of_sound(open_sound(from, info.sample_rate), from)?
+  let files : Array[ffmpeg::Writer] = []
+  for stem in info.stems {
+    let path = "\{folder}/\{short_name(model)}-\{stem}.wav"
+    files.push(of_sound(create_wav(path, info.sample_rate), path)?)
+  }
+  let mut done = 0L
+  let mut told = 0L
+  separate(
+    model,
+    fn() { of_sound(sound.next(), from) },
+    fn(p) {
+      for i in 0..<files.length() {
+        of_sound(files[i].write_audio(p.stems[i]), folder)?
+      }
+      done = p.start + p.samples.to_int64()
+      let part = if sound.length > 0L { done * 10L / sound.length } else { 0L }
+      if part > told && part < 10L {
+        told = part
+        io_eprintln(world, "\{info.name}: \{part * 10L} %")
+      }
+      Ok(())
+    },
+  )?
+  for file in files {
+    of_sound(file.finish(), folder)?
+    of_sound(file.close(), folder)?
+  }
+  of_sound(sound.close(), from)?
+  let seconds = done / info.sample_rate.to_int64()
+  io_eprintln(world, "\{info.name}: \{seconds} s of sound in \{(clock_monotonic_us() - begin) / 1000000L} s")
+  Ok(())
+}
+
+fn run(world : World, song : String, folder : String, files : Array[String], is_chain : Bool) -> Result[Unit, String] {
+  // All of them first: a file that is no model should not come out after minutes of work.
+  let mut leap : Option[audio_stems::Model] = None
+  let mut subroformer : Option[audio_stems::Model] = None
+  for file in files {
+    let model = match audio_stems::Model::open(file) {
+      Ok(m) => m
+      Err(e) => return Err(file + ": " + e.message())
+    }
+    match short_name(model) {
+      "leap" if leap is None => {
+        leap = Some(model)
+      }
+      "subroformer" if subroformer is None => {
+        subroformer = Some(model)
+      }
+      _ => return Err(file + ": the same model as before")
+    }
+  }
+  if is_chain && (leap is None || subroformer is None) {
+    return Err("--chain takes both models")
+  }
+  if !fs_is_dir(world, folder) && !fs_mkdir_p(world, folder) {
+    return Err(folder + ": cannot make this folder")
+  }
+  match leap {
+    Some(model) => {
+      take_apart(world, model, song, folder)?
+      of_model(model.close())?
+    }
+    None => ()
+  }
+  match subroformer {
+    Some(model) => {
+      take_apart(world, model, if is_chain { folder + "/leap-instrumental.wav" } else { song }, folder)?
+      of_model(model.close())?
+    }
+    None => ()
+  }
+  Ok(())
+}
+
+pub fn main(world : World) -> Int {
+  let args = world_args(world)
+  args.remove(0)
+  let is_chain = !args.is_empty() && args[0] == "--chain"
+  if is_chain {
+    args.remove(0)
+  }
+  if args.length() < 3 || args.length() > 4 {
+    io_eprintln(world, "usage: stems [--chain] SONG FOLDER MODEL [MODEL]")
+    return 2
+  }
+  let models : Array[String] = []
+  for i in 2..<args.length() {
+    models.push(args[i])
+  }
+  match run(world, args[0], args[1], models, is_chain) {
+    Ok(_) => 0
+    Err(why) => {
+      io_eprintln(world, why)
+      1
+    }
+  }
+}

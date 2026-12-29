@@ -115,7 +115,8 @@ finish() {
 }
 
 # ffmpeg, ffmpeg_stream and ffmpeg_devices are no workspace members, since they need FFmpeg's libraries: only the Linux
-# job installs them. Nor is whisper, which needs its engine: here it is only checked, whisper.yml runs it.
+# job installs them. Nor is whisper, which needs its engine: here it is only checked, whisper.yml runs it. Nor is
+# audio_stems, whose engine is for Macs alone: its tests bring one of their own.
 with_ffmpeg() { [ "$(uname -s)" = Linux ]; }
 
 check_fmt() {
@@ -124,6 +125,7 @@ check_fmt() {
     ok_json "$PIONC" fmt --check --json packages/ffmpeg_devices &&
     ok_json "$PIONC" fmt --check --json packages/ffmpeg_player &&
     ok_json "$PIONC" fmt --check --json packages/whisper &&
+    ok_json "$PIONC" fmt --check --json packages/audio_stems &&
     ok_json "$PIONC" fmt --check --json examples/player
 }
 
@@ -150,6 +152,7 @@ check() {
       ok_json "$PIONC" check --json packages/whisper/e2e/hear &&
       ok_json "$PIONC" check --json packages/whisper/e2e/download &&
       ok_json "$PIONC" check --json packages/whisper/e2e/start &&
+      ok_json "$PIONC" check --json packages/audio_stems &&
       ok_json "$PIONC" check --target wasm32 --json packages/gpu &&
       ok_json "$PIONC" check --target wasm32 --json packages/gpu/wasm_smoke
   fi
@@ -162,7 +165,7 @@ check_ffmpeg() {
     packages/ffmpeg/examples/live packages/ffmpeg/e2e/docs packages/ffmpeg/e2e/options packages/ffmpeg/e2e/text \
     packages/ffmpeg_stream packages/ffmpeg_stream/e2e/docs \
     packages/ffmpeg_devices packages/ffmpeg_devices/e2e/docs packages/ffmpeg_devices/examples/record \
-    packages/whisper/e2e/docs examples/player; do
+    packages/whisper/e2e/docs packages/audio_stems/examples/stems examples/player; do
     ok_json "$PIONC" check --json "$dir" || return 1
   done
 }
@@ -360,7 +363,7 @@ behind_hello() { # command...
   while [ ! -e "$DIR/hello.over" ]; do sleep 0.2; done
   "$@"
 }
-run_docs() { # aio, audio_out, whisper and the packages of FFmpeg: only text, so no FFmpeg is needed
+run_docs() { # aio, audio_out, audio_stems, whisper and the packages of FFmpeg: only text, so no FFmpeg is needed
   "$PIONC" run packages/aio/e2e/docs
 }
 
@@ -683,6 +686,7 @@ if [ -n "${CI_GCC11:-}" ]; then start aio_gcc11 aio_gcc11; fi
 start win_ops "$PIONC" run packages/win_ops/e2e/threads
 if [ "$(uname -s)" = Linux ]; then
   start clocked clocked
+  start audio_stems no_failed "$PIONC" test --json packages/audio_stems
   start prune_tmp python3 -B scripts/test_prune_tmp_branches.py
   start prune_cache python3 -B scripts/test_prune_actions_cache.py
 fi

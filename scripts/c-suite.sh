@@ -24,7 +24,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 CC=${CC:-cc}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/pion-native-c-suite.XXXXXX")
-ALL_PKGS="sqlite udp tcp aio netwatch fs_ops opus keyring audio_loopback audio_out zstd win_ops gpu sysproxy whisper ffmpeg updater_sys"
+ALL_PKGS="sqlite udp tcp aio netwatch fs_ops opus keyring audio_loopback audio_out zstd win_ops gpu sysproxy whisper audio_stems ffmpeg updater_sys"
 PKGS=${*:-$ALL_PKGS}
 
 trap 'wait; rm -rf "$WORK"' EXIT
@@ -285,6 +285,7 @@ libs_for() {
     sqlite) echo "-lsqlite3 -lpthread" ;;
     opus) echo "-lm -lpthread" ;;
     aio) echo "-lm -lpthread" ;;
+    audio_stems) echo "-lm -lpthread" ;;
     zstd) echo "$ZSTD_FLAGS -lpthread" ;;
     ffmpeg) echo "$FFMPEG_FLAGS $(on_darwin "-framework CoreFoundation -framework CoreVideo" -ldl) -lm -lpthread" ;;
     keyring) echo "$(on_darwin "-framework Security -framework CoreFoundation" -ldl) -lpthread" ;;
@@ -304,6 +305,7 @@ defs_for() {
   case "$1" in
     aio) echo "-DPION_AIO_TESTING -DPION_AIO_BUILT_$variant" ;; # `pion_aio_sanitize.h`
     audio_out) echo "-DPION_AUDIO_OUT_TESTING" ;;
+    audio_stems) echo "-DPION_AUDIO_STEMS_TESTING" ;;
     ffmpeg) echo "-DPION_FFMPEG_TESTING -DPION_FFMPEG_THREE_BUILDS" ;; # `pion_ffmpeg_share_test.h`
     fs_ops) echo "-DPION_FS_OPS_TESTING" ;;
     gpu) echo "-DPION_GPU_TESTING" ;;
@@ -320,6 +322,7 @@ defs_for() {
 # Extra sources of a package's C test build, beside `pion_<pkg>.c` (relative to its `native/`).
 srcs_for() {
   case "$1" in
+    audio_stems) echo "pion_audio_stems_fake.c" ;;
     gpu) echo "$GPU_SRCS" ;;
     updater_sys) echo "pion_updater_sys_posix.c $(on_darwin pion_updater_sys_mac.m "")" ;;
     whisper) echo "pion_whisper_fake.c" ;;

@@ -1,0 +1,425 @@
+import "fs"
+import "ioerr"
+
+extern "C" fn pion_audio_stems_fake_get(what : Int) -> Int64
+extern "C" fn pion_audio_stems_fake_set(what : Int, value : Int64) -> Unit
+extern "C" fn pion_audio_stems_fake_reset() -> Unit
+extern "C" fn pion_audio_stems_fake_wait(what : Int, value : Int64) -> Int
+
+// In the order of native/pion_audio_stems_fake.h.
+let FAKE_OPEN : Int = 1
+let FAKE_RUN : Int = 2
+let FAKE_FRAMES : Int = 3
+let FAKE_STEMS : Int = 4
+let FAKE_HOLD : Int = 5
+let FAKE_MODELS : Int = 6
+let FAKE_RUNS : Int = 8
+let FAKE_INSIDE : Int = 9
+let FAKE_MOST : Int = 10
+
+fn fake(what : Int, value : Int64) -> Unit {
+  unsafe { pion_audio_stems_fake_set(what, value) }
+}
+
+fn fake_is(what : Int, value : Int64) -> Bool {
+  unsafe { pion_audio_stems_fake_wait(what, value) == 1 }
+}
+
+fn error[T](r : Result[T, StemsError]) -> StemsError {
+  match r {
+    Ok(_) => panic("this should have failed")
+    Err(e) => e
+  }
+}
+
+fn ok[T](r : Result[T, StemsError]) -> T {
+  match r {
+    Ok(x) => x
+    Err(e) => panic(e.message())
+  }
+}
+
+fn done_with[T](r : Result[T, ioerr::IoError]) -> T {
+  match r {
+    Ok(x) => x
+    Err(e) => panic(e.to_string())
+  }
+}
+
+// ---- Which network it is ----
+
+/// A .safetensors file of a whole model, of which only the list is there: all its numbers are 0, but those that follow from
+/// the network. `change` may make another list of it, `number` other numbers.
+fn whole_model(kind : Kind, change : (Array[Shape]) -> Unit, number : (String, Int, Float) -> Float) -> Source {
+  let shapes = kind.shapes()
+  change(shapes)
+  let sb = StringBuilder()
+  sb.write_string("{")
+  let places : Array[(Int64, Int64, String)] = []
+  let sizes = StringBuilder()
+  let mut at = 0L
+  for s in shapes {
+    let size = match bytes_of(s.sizes, 9000000000000000000L) {
+      Some(n) => n
+      None => panic("a size that is none")
+    }
+    sizes.reset()
+    for d in s.sizes {
+      sizes.write_string(if sizes.is_empty() { "\{d}" } else { ",\{d}" })
+    }
+    if at > 0L {
+      sb.write_string(",")
+    }
+    sb.write_string("\"\{s.name}\":{\"dtype\":\"F32\",\"shape\":[\{sizes.to_string()}],\"data_offsets\":[\{at},\{at + size}]}")
+    places.push((at, size, s.name))
+    at = at + size
+  }
+  sb.write_string("}")
+  let header = safetensors(sb.to_string(), Bytes::new(0))
+  let begin = header.length().to_int64()
+  Source::{
+    size: begin + at,
+    read: fn(at, n) {
+      if at < begin {
+        expect(at + n.to_int64() <= begin, "the list alone")
+        return Ok(header.slice(at.to_int(), at.to_int() + n))
+      }
+      let out = Bytes::new(n)
+      for p in places {
+        let (from, size, name) = p
+        if at - begin >= from && at - begin < from + size {
+          expect(at - begin == from && n.to_int64() <= size, "one part from its beginning")
+          for i in 0..<(n / 4) {
+            let v = if name.ends_with("rotary_embed.freqs") {
+              turn(i, 32)
+            } else if name == "rope.w" {
+              let angle = (i / 32).to_double() * turn(i % 32 / 2, 16)
+              if i % 2 == 0 { angle.cos() } else { angle.sin() }
+            } else {
+              0.0
+            }
+            out.write_f32_le(i * 4, number(name, i, v.to_float()))
+          }
+        }
+      }
+      Ok(out)
+    },
+  }
+}
+
+fn same(shapes : Array[Shape]) -> Unit {
+}
+
+fn place_of(shapes : Array[Shape], name : String) -> Int {
+  for i in 0..<shapes.length() {
+    if shapes[i].name == name {
+      return i
+    }
+  }
+  panic("no part of this name")
+}
+
+fn as_it_is(name : String, i : Int, v : Float) -> Float {
+  v
+}
+
+fn model_refused(s : Source, words : String) -> Unit {
+  match read_model(s) {
+    Ok(_) => panic("a model that should have been refused: " + words)
+    Err(e) => expect(e.contains(words), "'\{e}' should have been: \{words}")
+  }
+}
+
+test "the two networks are known by their parts" {
+  for row in [(Kind::Leap, 983, 66845708L), (Kind::SubRoformer, 404, 103653020L)] {
+    let (kind, parts, parameters) = row
+    let source = whole_model(kind, same, as_it_is)
+    match read_model(source) {
+      Ok(found) => {
+        let (which, table) = found
+        expect(which == kind, "which one it is")
+        // The table names every part once, one behind the other.
+        let mut at = 0
+        let mut count = 0
+        let mut numbers = 0L
+        while at < table.length() {
+          let name = table.read_u32_le(at).to_int()
+          numbers = numbers + table.read_i64_le(at + 4 + name + 8) / 4L
+          at = at + 4 + name + 16
+          count = count + 1
+        }
+        expect(at == table.length() && count == parts && numbers == parameters, "\{count} parts with \{numbers} numbers")
+      }
+      Err(e) => panic(e)
+    }
+  }
+}
+
+test "a network that only resembles one of the two" {
+  for kind in [Kind::Leap, Kind::SubRoformer] {
+    let one = if kind == Kind::Leap { "layers.7.1.layers.0.0.to_gates.bias" } else { "blocks.7.freq_block.norm2.scale" }
+    model_refused(whole_model(kind, fn(all) { let _ = all.remove(place_of(all, one)) }, as_it_is), one + " is missing")
+    model_refused(whole_model(kind, fn(all) { all.push(Shape::{ name: "one.more", sizes: [1L] }) }, as_it_is), "there is more in it")
+    model_refused(whole_model(kind, fn(all) { all.push(Shape::{ name: one, sizes: [1L] }) }, as_it_is), one + " is there twice")
+    model_refused(
+      whole_model(
+        kind,
+        fn(all) {
+          let i = place_of(all, one)
+          all[i] = Shape::{ name: one, sizes: [all[i].sizes[0], 1L] }
+        },
+        as_it_is,
+      ),
+      one + " has another size",
+    )
+    // One of the numbers that the engine works out itself is another.
+    let constant = if kind == Kind::Leap { "layers.15.1.layers.0.0.rotary_embed.freqs" } else { "rope.w" }
+    for wrong in [0.01f, 0.0f / 0.0f] {
+      model_refused(whole_model(kind, same, fn(name, i, v) { if name == constant && i == 31 { v + wrong } else { v } }), constant + " is not what this network has")
+    }
+  }
+  model_refused(source(safetensors(TWO, floats(7, 1.0f))), "neither Leap Xe Vocal nor SubRoformer Perceptual")
+  model_refused(source(safetensors("{}", Bytes::new(0))), "neither Leap Xe Vocal nor SubRoformer Perceptual")
+}
+
+test "no model without its file" (w : World) {
+  let dir = done_with(fs::create_temp_dir(w, "", "pion-audio-stems-*"))
+  let path = fs::join(dir, "model")
+  expect(error(Model::open("")) == StemsError::InvalidArg, "no name")
+  expect(error(Model::open(path + "\0")) == StemsError::InvalidArg, "a name that ends in the middle")
+  expect(error(Model::open(path)) == StemsError::NoFile, "nothing there")
+  expect(error(Model::open(dir)) == StemsError::NoFile, "a folder")
+  done_with(fs::write_file(w, path, Bytes::new(0)))
+  expect(error(Model::open(path)) == StemsError::BadModel("the file ends before its content does"), "nothing in it")
+  let tensors = some_tensors()
+  done_with(fs::write_file(w, path, checkpoint_with(pickle(tensors), tensors)))
+  expect(error(Model::open(path)) == StemsError::BadModel("neither Leap Xe Vocal nor SubRoformer Perceptual"), "another model")
+  done_with(fs::remove_all(w, dir))
+}
+
+test "every error has words of its own" {
+  let seen : Array[String] = []
+  for n in 1..<13 {
+    let words = error_of(-n).message()
+    expect(words != "" && !seen.contains(words), words)
+    seen.push(words)
+  }
+}
+
+// ---- Jobs, with an engine that makes stem k of the sound times k + 1 ----
+
+/// A model of that engine, which hears 40 samples at a time.
+fn fake_model(w : World, kind : Kind) -> Model {
+  unsafe { pion_audio_stems_fake_reset() }
+  fake(FAKE_FRAMES, 40L)
+  fake(FAKE_STEMS, if kind == Kind::Leap { 1L } else { 4L })
+  let dir = done_with(fs::create_temp_dir(w, "", "pion-audio-stems-*"))
+  let path = fs::join(dir, "model")
+  done_with(fs::write_file(w, path, floats(1, 1.0f)))
+  let table = StringBuilder()
+  le(table, 1L, 4)
+  table.write_string("a")
+  le(table, 0L, 8)
+  le(table, 4L, 8)
+  let table = table.to_bytes()
+  let size = Bytes::new(8)
+  let file = unsafe { ok(owned(pion_audio_stems_file_open(str_data_ptr(path), path.length().to_int64(), bytes_data_ptr(size)))) }
+  expect(size.read_i64_le(0) == 4L && path.length() > 0, "one number")
+  let handle = unsafe { ok(owned(pion_audio_stems_model_open(file.h, kind.number(), bytes_data_ptr(table), table.length().to_int64(), 0))) }
+  expect(table.length() == 21, "one part")
+  ok(file.close())
+  done_with(fs::remove_all(w, dir))
+  Model::{ handle, kind }
+}
+
+/// Takes `pcm` apart with one thread, as the comment of `next` says it.
+fn take_apart(job : Job, pcm : Bytes, piece : Int) -> Array[Bytes] {
+  let parts : Array[StringBuilder] = []
+  let mut at = 0
+  let mut place = 0L
+  while true {
+    while job.wants_sound() {
+      if at == pcm.length() {
+        ok(job.end())
+        break
+      }
+      let to = if at + piece * 8 < pcm.length() { at + piece * 8 } else { pcm.length() }
+      ok(job.send(pcm.slice(at, to)))
+      at = to
+    }
+    match ok(job.next()) {
+      Piece(p) => {
+        expect(p.start == place && p.samples > 0, "pieces without gaps")
+        place = place + p.samples.to_int64()
+        expect(job.progress().done == place, "as much is done")
+        for k in 0..<p.stems.length() {
+          if k == parts.length() {
+            parts.push(StringBuilder())
+          }
+          expect(p.stems[k].length() == p.samples * 8, "a stem as long as the piece")
+          parts[k].write_bytes(p.stems[k])
+        }
+      }
+      Nothing => panic("there is no limit to this wait")
+      End => break
+    }
+  }
+  expect(ok(job.next()) is End, "it stays over")
+  let progress = job.progress()
+  expect(progress.sent == (pcm.length() / 8).to_int64() && progress.done == progress.sent, "all of it")
+  let out : Array[Bytes] = []
+  for p in parts {
+    out.push(p.to_bytes())
+  }
+  out
+}
+
+fn is_times(have : Bytes, pcm : Bytes, by : Float) -> Bool {
+  if have.length() != pcm.length() {
+    return false
+  }
+  for i in 0..<(pcm.length() / 4) {
+    let d = have.read_f32_le(i * 4) - pcm.read_f32_le(i * 4) * by
+    if !(d.abs() < 0.00001f) {
+      return false
+    }
+  }
+  true
+}
+
+test "a job takes sound apart" (w : World) {
+  for kind in [Kind::Leap, Kind::SubRoformer] {
+    let model = fake_model(w, kind)
+    let info = model.info()
+    for n in [1, 39, 40, 41, 80, 81, 500] {
+      let pcm = sound(n)
+      let job = ok(model.start())
+      let stems = take_apart(job, pcm, 7)
+      expect(stems.length() == info.stems.length(), "as many stems as the model says")
+      if kind == Kind::Leap {
+        // This voice is all of the sound, so there is no rest.
+        expect(is_times(stems[0], pcm, 1.0f) && is_times(stems[1], pcm, 0.0f), "\{n} samples, the voice and the rest")
+      } else {
+        for k in 0..<4 {
+          expect(is_times(stems[k], pcm, (k + 1).to_float()), "\{n} samples, stem \{k}")
+        }
+      }
+      ok(job.close())
+    }
+    // No sound at all.
+    let job = ok(model.start())
+    expect(take_apart(job, Bytes::new(0), 1).is_empty(), "nothing")
+    ok(job.close())
+    ok(model.close())
+    expect(fake_is(FAKE_MODELS, 0L), "nothing is left")
+  }
+}
+
+test "what a job says when it cannot" (w : World) {
+  let model = fake_model(w, Kind::SubRoformer)
+  let job = ok(model.start())
+  expect(ok(job.next(timeout_ms=0)) is Nothing && ok(job.next(timeout_ms=5)) is Nothing, "nothing yet")
+  expect(error(job.send(Bytes::new(12))) == StemsError::InvalidArg, "half a sample")
+  ok(job.send(sound(3)))
+  ok(job.end())
+  ok(job.end())
+  expect(error(job.send(sound(3))) == StemsError::Ended, "it is over")
+  expect(!job.wants_sound(), "no more")
+  // The model may go before its job.
+  ok(model.close())
+  expect(error(model.close()) == StemsError::BadHandle && error(model.start()) == StemsError::BadHandle, "it was closed")
+  expect(ok(job.next()) is Piece(_) && ok(job.next()) is End, "the job goes on")
+  ok(job.close())
+  expect(error(job.close()) == StemsError::BadHandle && error(job.next()) == StemsError::BadHandle, "it was closed")
+  expect(error(job.cancel()) == StemsError::BadHandle && error(job.end()) == StemsError::BadHandle, "it was closed")
+  expect(fake_is(FAKE_MODELS, 0L), "nothing is left")
+  // The engine gives up. That stays so.
+  let model = fake_model(w, Kind::Leap)
+  for row in [(-1L, StemsError::Engine), (-4L, StemsError::NoMemory), (-7L, StemsError::BadModel("some of its numbers cannot be right"))] {
+    let (status, e) = row
+    fake(FAKE_RUN, status)
+    let job = ok(model.start())
+    ok(job.send(sound(100)))
+    expect(error(job.next()) == e && error(job.next()) == e && error(job.send(sound(1))) == e, e.message())
+    fake(FAKE_RUN, 0L)
+  }
+  expect(ok(model.start()).progress().sent == 0L, "the model can go on")
+}
+
+test "a job is cancelled" (w : World) {
+  let model = fake_model(w, Kind::SubRoformer)
+  let job = ok(model.start())
+  fake(FAKE_HOLD, 1L)
+  ok(job.send(sound(100)))
+  expect(ok(job.next(timeout_ms=1)) is Nothing && fake_is(FAKE_INSIDE, 1L), "it works")
+  ok(job.cancel())
+  expect(error(job.next()) == StemsError::Cancelled, "whoever waits")
+  expect(error(job.send(sound(1))) == StemsError::Cancelled && error(job.end()) == StemsError::Cancelled, "whoever comes later")
+  ok(job.cancel())
+  expect(fake_is(FAKE_INSIDE, 0L), "the engine stops")
+  ok(job.close())
+}
+
+fn begin_and_forget(model : Model) -> Unit {
+  let job = ok(model.start())
+  ok(job.send(sound(100)))
+  expect(ok(job.next(timeout_ms=1)) is Nothing && fake_is(FAKE_INSIDE, 1L), "it works")
+}
+
+test "a job that nobody has any more ends" (w : World) {
+  let model = fake_model(w, Kind::Leap)
+  fake(FAKE_HOLD, 1L)
+  begin_and_forget(model)
+  expect(fake_is(FAKE_INSIDE, 0L) && fake_is(FAKE_MODELS, 1L), "without a word")
+  ok(model.close())
+  expect(fake_is(FAKE_MODELS, 0L), "nothing is left")
+}
+
+/// Sends all of `sound(n)`, in pieces of 50 samples.
+fn send_all(job : Job, n : Int) -> Unit {
+  let pcm = sound(n)
+  let mut at = 0
+  while at < pcm.length() {
+    let to = if at + 400 < pcm.length() { at + 400 } else { pcm.length() }
+    ok(job.send(pcm.slice(at, to)))
+    at = to
+  }
+  ok(job.end())
+}
+
+/// Takes until the end, and gives how many samples of the first stem are those of `sound`.
+fn take_all(job : Job) -> Int {
+  let mut good = 0
+  while true {
+    match ok(job.next()) {
+      Piece(p) => {
+        for i in 0..<(p.samples * 2) {
+          let d = p.stems[0].read_f32_le(i * 4) - sample(p.start.to_int() + i / 2, i % 2)
+          if d.abs() < 0.00001f {
+            good = good + 1
+          }
+        }
+      }
+      Nothing => ()
+      End => break
+    }
+  }
+  good
+}
+
+test "one thread sends, another one takes, and two jobs take turns" (w : World) {
+  let model = fake_model(w, Kind::Leap)
+  let jobs = [ok(model.start()), ok(model.start())]
+  let good = Mutex::new(0)
+  scope(w, fn(sc) {
+    for job in jobs {
+      spawn(sc, fn() { send_all(job, 3000) })
+      spawn(sc, fn() {
+        let n = take_all(job)
+        good.update(fn(all) { all + n })
+      })
+    }
+  })
+  expect(good.with_lock(fn(n) { n }) == 12000, "every sample in its place")
+  expect(unsafe { pion_audio_stems_fake_get(FAKE_MOST) } == 1L, "one block at a time")
+}

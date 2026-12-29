@@ -1,0 +1,755 @@
+// Model files, made here in small and then damaged. Whatever is in a file, reading it ends with an answer.
+
+struct Made {
+  name : String
+  shape : Array[Int64]
+  strides : Array[Int64]
+  numbers : Bytes
+}
+
+fn floats(n : Int, first : Float) -> Bytes {
+  let b = Bytes::new(n * 4)
+  for i in 0..<n {
+    b.write_f32_le(i * 4, first + i.to_float())
+  }
+  b
+}
+
+fn source(b : Bytes) -> Source {
+  Source::{ size: b.length().to_int64(), read: fn(at, n) { Ok(b.slice(at.to_int(), at.to_int() + n)) } }
+}
+
+fn why(r : Result[Array[Part], String]) -> String {
+  match r {
+    Ok(_) => ""
+    Err(e) => e
+  }
+}
+
+fn refused(b : Bytes, words : String) -> Unit {
+  let said = why(read_parts(source(b)))
+  expect(said != "" && said.contains(words), "'\{said}' should have been: \{words}")
+}
+
+fn le(sb : StringBuilder, v : Int64, bytes : Int) -> Unit {
+  let b = Bytes::new(8)
+  b.write_i64_le(0, v)
+  sb.write_bytes(b.slice(0, bytes))
+}
+
+fn with_bytes(b : Bytes, at : Int, v : Int64, bytes : Int) -> Bytes {
+  let c = b.slice(0, b.length())
+  let w = Bytes::new(8)
+  w.write_i64_le(0, v)
+  for i in 0..<bytes {
+    c[at + i] = w[i]
+  }
+  c
+}
+
+/// Where `what` begins for the last time.
+fn last_place(b : Bytes, what : String) -> Int {
+  let w = what.to_bytes()
+  let mut i = b.length() - w.length()
+  while i >= 0 {
+    if b.view(i, i + w.length()).to_string() == what {
+      return i
+    }
+    i = i - 1
+  }
+  panic("not there: " + what)
+}
+
+/// Reads a file that somebody changed. What still counts as a part lies within it, and is as long as its sizes say.
+fn read_anyhow(b : Bytes) -> Bool {
+  match read_parts(source(b)) {
+    Ok(parts) => {
+      for p in parts {
+        expect(p.at >= 0L && p.size >= 4L && p.at + p.size <= b.length().to_int64(), "a part within the file")
+        expect(bytes_of(p.shape, p.size) == Some(p.size), "a part as long as its sizes say")
+      }
+      true
+    }
+    Err(e) => {
+      expect(e != "", "a reason")
+      false
+    }
+  }
+}
+
+/// Cuts it off everywhere, and puts other bytes everywhere.
+fn damage(b : Bytes) -> Unit {
+  for n in 0..<b.length() {
+    expect(!read_anyhow(b.slice(0, n)), "a file of which \{n} bytes are left")
+  }
+  for i in 0..<b.length() {
+    let old = b[i]
+    for v in [b'\x00', b'\x01', b'\x7F', b'\x80', b'\xFF', b'(', b'0'] {
+      b[i] = v
+      read_anyhow(b)
+    }
+    b[i] = old
+  }
+  let mut r = 1U
+  for _ in 0..<4000 {
+    let c = b.slice(0, b.length())
+    for _ in 0..<3 {
+      r = r * 1664525U + 1013904223U
+      let at = ((r >> 8) % c.length().to_uint()).to_int()
+      r = r * 1664525U + 1013904223U
+      c[at] = c[((r >> 8) % c.length().to_uint()).to_int()]
+    }
+    read_anyhow(c)
+  }
+  expect(read_anyhow(b), "as it was")
+}
+
+// ---- .safetensors ----
+
+fn safetensors(header : String, data : Bytes) -> Bytes {
+  let sb = StringBuilder()
+  le(sb, header.length().to_int64(), 8)
+  sb.write_string(header)
+  sb.write_bytes(data)
+  sb.to_bytes()
+}
+
+let TWO : String = "{\"__metadata__\":{\"format\":\"pt\"},\"a.weight\":{\"dtype\":\"F32\",\"shape\":[2,3],\"data_offsets\":[0,24]},\"b\":{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":[24,28]}}  "
+
+test "a .safetensors file" {
+  match read_parts(source(safetensors(TWO, floats(7, 1.0f)))) {
+    Ok(parts) => {
+      let begin = 8L + TWO.length().to_int64()
+      expect(parts.length() == 2, "two parts")
+      expect(parts[0].name == "a.weight" && parts[0].shape == [2L, 3L] && parts[0].at == begin && parts[0].size == 24L, "the first")
+      expect(parts[1].name == "b" && parts[1].shape.is_empty() && parts[1].at == begin + 24L && parts[1].size == 4L, "a single number")
+    }
+    Err(e) => panic(e)
+  }
+}
+
+test "a .safetensors file that is damaged" {
+  damage(safetensors(TWO, floats(7, 1.0f)))
+}
+
+test "what a .safetensors file may not say" {
+  let data = floats(8, 0.0f)
+  let part = fn(dtype : String, shape : String, from : String, to : String) {
+    safetensors("{\"a\":{\"dtype\":\"\{dtype}\",\"shape\":\{shape},\"data_offsets\":[\{from},\{to}]}}", data)
+  }
+  expect(why(read_parts(source(part("F32", "[8]", "0", "32")))) == "", "all of it")
+  for dtype in ["F16", "BF16", "F64", "I32", "f32", ""] {
+    refused(part(dtype, "[4]", "0", "16"), "only F32 is read")
+  }
+  for wrong in [
+    ("[8]", "0", "28"),
+    ("[8]", "4", "36"), // over the end
+    ("[7]", "32", "4"),
+    ("[0]", "0", "0"),
+    ("[2,0]", "4", "4"),
+    ("[8]", "0", "0"),
+    ("[2,2]", "0", "32"),
+    ("[4294967296,4294967296]", "0", "0"), // 2^64 numbers, which is 0 for who does not look
+    ("[4611686018427387904,4]", "0", "0"),
+    ("[4611686018427387905]", "0", "4"),
+    ("[9223372036854775807]", "0", "32"),
+    ("[8]", "9223372036854775775", "9223372036854775807"),
+  ] {
+    let (shape, from, to) = wrong
+    refused(part("F32", shape, from, to), "does not lie where it should")
+  }
+  for wrong in [("[-8]", "0", "32"), ("[8]", "-32", "0"), ("[9223372036854775808]", "0", "32"), ("[8.0]", "0", "32"), ("[\"8\"]", "0", "32"), ("8", "0", "32"), ("[[8]]", "0", "32")] {
+    let (shape, from, to) = wrong
+    refused(part("F32", shape, from, to), "the list of parts")
+  }
+  for header in [
+    "{\"a\":{\"dtype\":\"F32\",\"shape\":[8],\"data_offsets\":[0]}}",
+    "{\"a\":{\"dtype\":\"F32\",\"shape\":[8],\"data_offsets\":[0,32,32]}}",
+    "{\"a\":{\"dtype\":\"F32\",\"shape\":[8],\"data_offsets\":[]}}",
+    "{\"a\":{\"dtype\":\"F32\",\"shape\":[8],\"shape\":[8],\"data_offsets\":[0,32]}}",
+    "{\"a\":{\"dtype\":\"F32\",\"shape\":[8],\"data_offsets\":[0,32],\"more\":1}}",
+    "{\"a\":[1]}",
+    "{\"a\":{\"dtype\":\"F32\",\"shape\":[8],\"data_offsets\":[0,32]}} {}",
+    "{\"a\":{\"dtype\":\"F32\",\"shape\":[8],\"data_offsets\":[0,32]}",
+    "{\"__metadata__\":[[[[[[[[1]]]]]]]]}",
+  ] {
+    refused(safetensors(header, data), "the list of parts")
+  }
+  for header in ["{\"a\":{}}", "{\"a\":{\"shape\":[8],\"data_offsets\":[0,32]}}"] {
+    refused(safetensors(header, data), "only F32 is read")
+  }
+  refused(safetensors("{\"a\":{\"dtype\":\"F32\",\"data_offsets\":[0,32]}}", data), "does not lie where it should")
+  refused(safetensors("{\"a\":{\"dtype\":\"F32\",\"shape\":[8]}}", data), "does not lie where it should")
+}
+
+test "a length that is none" {
+  let file = safetensors(TWO, floats(7, 1.0f))
+  let other = "neither a .safetensors file nor a checkpoint of PyTorch"
+  for n in [-1L, -9223372036854775807L - 1L, 9223372036854775807L, 4194305L, 1L, 0L] {
+    refused(with_bytes(file, 0, n, 8), other)
+  }
+  refused(with_bytes(file, 0, 1000L, 8), "the file ends before its content does")
+  refused(with_bytes(file, 8, 91L, 1), other)
+  refused("GGUF, which begins otherwise".to_bytes(), other)
+  refused("version https://git-lfs.github.com/spec/v1".to_bytes(), other)
+  refused("GGUF".to_bytes(), "the file ends before its content does")
+  refused(Bytes::new(0), "the file ends before its content does")
+}
+
+// ---- A checkpoint, as PyTorch writes it ----
+
+/// The steps of a pickle, one behind the other. What was made is kept under the next number, as Python does.
+struct Steps {
+  sb : StringBuilder
+  mut kept : Int
+}
+
+fn steps() -> Steps {
+  let s = Steps::{ sb: StringBuilder(), kept: 0 }
+  s.sb.write_byte(b'\x80')
+  s.sb.write_byte(b'\x02')
+  s
+}
+
+fn Steps::step(self : Steps, c : String) -> Unit {
+  self.sb.write_string(c)
+}
+
+fn Steps::byte(self : Steps, op : Int) -> Unit {
+  le(self.sb, op.to_int64(), 1)
+}
+
+/// Gives the number under which it is kept.
+fn Steps::keep(self : Steps) -> Int {
+  if self.kept < 256 {
+    self.step("q")
+    self.byte(self.kept)
+  } else {
+    self.step("r")
+    le(self.sb, self.kept.to_int64(), 4)
+  }
+  self.kept = self.kept + 1
+  self.kept - 1
+}
+
+fn Steps::again(self : Steps, i : Int) -> Unit {
+  if i < 256 {
+    self.step("h")
+    self.byte(i)
+  } else {
+    self.step("j")
+    le(self.sb, i.to_int64(), 4)
+  }
+}
+
+fn Steps::text(self : Steps, s : String) -> Int {
+  self.step("X")
+  le(self.sb, s.length().to_int64(), 4)
+  self.step(s)
+  self.keep()
+}
+
+fn Steps::int(self : Steps, n : Int64) -> Unit {
+  if n >= 0L && n < 256L {
+    self.step("K")
+    le(self.sb, n, 1)
+  } else if n >= 0L && n < 65536L {
+    self.step("M")
+    le(self.sb, n, 2)
+  } else {
+    self.step("J")
+    le(self.sb, n, 4)
+  }
+}
+
+fn Steps::ints(self : Steps, ns : Array[Int64]) -> Unit {
+  if ns.is_empty() {
+    self.step(")")
+    return
+  }
+  if ns.length() > 3 {
+    self.step("(")
+  }
+  for n in ns {
+    self.int(n)
+  }
+  match ns.length() {
+    1 => self.byte(0x85)
+    2 => self.byte(0x86)
+    3 => self.byte(0x87)
+    _ => self.step("t")
+  }
+  let _ = self.keep()
+}
+
+fn whole(numbers : Array[Int64]) -> Array[Int64] {
+  let out = Array::make(numbers.length(), 1L)
+  let mut i = numbers.length() - 1
+  while i > 0 {
+    out[i - 1] = out[i] * numbers[i]
+    i = i - 1
+  }
+  out
+}
+
+fn made(name : String, shape : Array[Int64], numbers : Bytes) -> Made {
+  Made::{ name, shape, strides: whole(shape), numbers }
+}
+
+/// `torch.save(state_dict)`: what Python's own pickler writes for it.
+fn pickle(tensors : Array[Made]) -> Bytes {
+  let s = steps()
+  s.step("ccollections\nOrderedDict\n")
+  let dict = s.keep()
+  s.step(")R")
+  s.keep()
+  s.step("(")
+  let mut names : Option[(Int, Int, Int)] = None
+  for i in 0..<tensors.length() {
+    let t = tensors[i]
+    s.text(t.name)
+    match names {
+      None => {
+        s.step("ctorch._utils\n_rebuild_tensor_v2\n")
+        let make = s.keep()
+        s.step("((")
+        let word = s.text("storage")
+        s.step("ctorch\nFloatStorage\n")
+        names = Some((make, word, s.keep()))
+      }
+      Some((make, word, kind)) => {
+        s.again(make)
+        s.step("((")
+        s.again(word)
+        s.again(kind)
+      }
+    }
+    s.text("\{i}")
+    s.text("cuda:0")
+    s.int((t.numbers.length() / 4).to_int64())
+    s.step("t")
+    s.keep()
+    s.step("QK")
+    s.byte(0)
+    s.ints(t.shape)
+    s.ints(t.strides)
+    s.byte(0x89)
+    s.again(dict)
+    s.step(")R")
+    s.keep()
+    s.step("t")
+    s.keep()
+    s.step("R")
+    s.keep()
+  }
+  s.step("u}")
+  s.keep()
+  s.text("_metadata")
+  s.again(dict)
+  s.step(")R")
+  s.keep()
+  s.step("(")
+  for name in ["", "layers"] {
+    s.text(name)
+    s.step("}")
+    s.keep()
+    s.text("version")
+    s.int(1L)
+    s.step("s")
+  }
+  s.step("usb.")
+  s.sb.to_bytes()
+}
+
+/// A ZIP file as PyTorch writes it: what is in an entry begins at a multiple of 64, and how long it is stands only behind it
+/// and in the list.
+fn zip(entries : Array[(String, Bytes)]) -> Bytes {
+  let sb = StringBuilder()
+  let list = StringBuilder()
+  for e in entries {
+    let (name, content) = e
+    let start = sb.length()
+    let pad = (64 - (start + 30 + name.length() + 4) % 64) % 64 + 4
+    le(sb, 0x04034B50L, 4)
+    le(sb, 0L, 2)
+    le(sb, 0x808L, 2)
+    le(sb, 0L, 2 + 4)
+    le(sb, 0L, 8)
+    le(sb, 0L, 4)
+    le(sb, name.length().to_int64(), 2)
+    le(sb, pad.to_int64(), 2)
+    sb.write_string(name)
+    sb.write_string("FB")
+    le(sb, (pad - 4).to_int64(), 2)
+    for _ in 4..<pad {
+      sb.write_string("Z")
+    }
+    sb.write_bytes(content)
+    le(sb, 0x08074B50L, 4)
+    le(sb, 0L, 4)
+    le(sb, content.length().to_int64(), 4)
+    le(sb, content.length().to_int64(), 4)
+    le(list, 0x02014B50L, 4)
+    le(list, 0L, 4)
+    le(list, 0x808L, 2)
+    le(list, 0L, 2 + 4)
+    le(list, 0L, 4)
+    le(list, content.length().to_int64(), 4)
+    le(list, content.length().to_int64(), 4)
+    le(list, name.length().to_int64(), 2)
+    le(list, 0L, 2)
+    le(list, 0L, 2)
+    le(list, 0L, 2)
+    le(list, 0L, 2)
+    le(list, 0L, 4)
+    le(list, start.to_int64(), 4)
+    list.write_string(name)
+  }
+  let at = sb.length()
+  sb.write_bytes(list.to_bytes())
+  le(sb, 0x06054B50L, 4)
+  le(sb, 0L, 4)
+  le(sb, entries.length().to_int64(), 2)
+  le(sb, entries.length().to_int64(), 2)
+  le(sb, list.length().to_int64(), 4)
+  le(sb, at.to_int64(), 4)
+  le(sb, 0L, 2)
+  sb.to_bytes()
+}
+
+fn checkpoint_with(code : Bytes, tensors : Array[Made]) -> Bytes {
+  let entries = [("voc/data.pkl", code), ("voc/byteorder", "little".to_bytes())]
+  for i in 0..<tensors.length() {
+    entries.push(("voc/data/\{i}", tensors[i].numbers))
+  }
+  entries.push(("voc/version", "3\n".to_bytes()))
+  zip(entries)
+}
+
+fn some_tensors() -> Array[Made] {
+  [made("a.weight", [2L, 3L], floats(6, 1.0f)), made("a.bias", [2L], floats(2, 7.0f)), made("c", [1L, 2L, 1L, 2L], floats(4, 9.0f))]
+}
+
+test "a checkpoint" {
+  let tensors = some_tensors()
+  let file = checkpoint_with(pickle(tensors), tensors)
+  match read_parts(source(file)) {
+    Ok(parts) => {
+      expect(parts.length() == 3, "three parts")
+      for i in 0..<3 {
+        let p = parts[i]
+        expect(p.name == tensors[i].name && p.shape == tensors[i].shape, "its name and its sizes")
+        expect(p.at % 64L == 0L && file.slice(p.at.to_int(), (p.at + p.size).to_int()) == tensors[i].numbers, "its numbers")
+      }
+    }
+    Err(e) => panic(e)
+  }
+  // More things than a byte counts.
+  let many : Array[Made] = []
+  for i in 0..<300 {
+    many.push(made("part.\{i}", [1L, (i % 5 + 1).to_int64()], floats(i % 5 + 1, i.to_float())))
+  }
+  match read_parts(source(checkpoint_with(pickle(many), many))) {
+    Ok(parts) => expect(parts.length() == 300 && parts[299].name == "part.299" && parts[299].size == 20L, "all of them")
+    Err(e) => panic(e)
+  }
+}
+
+test "a checkpoint that is damaged" {
+  let tensors = [made("a", [2L, 1L], floats(2, 1.0f)), made("b", [1L], floats(1, 5.0f))]
+  damage(checkpoint_with(pickle(tensors), tensors))
+}
+
+test "parts that share their numbers" {
+  // Two halves of one run of numbers, as a model that was saved in pieces has them.
+  let s = steps()
+  s.step("ccollections\nOrderedDict\n)R(")
+  for i in 0..<2 {
+    s.text("half.\{i}")
+    s.step("ctorch._utils\n_rebuild_tensor_v2\n((X")
+    le(s.sb, 7L, 4)
+    s.step("storagectorch\nFloatStorage\nX")
+    le(s.sb, 1L, 4)
+    s.step("0X")
+    le(s.sb, 3L, 4)
+    s.step("cpuK")
+    s.byte(6)
+    s.step("tQK")
+    s.byte(i * 3)
+    s.step("K")
+    s.byte(3)
+    s.byte(0x85)
+    s.step("K")
+    s.byte(1)
+    s.byte(0x85)
+    s.byte(0x89)
+    s.step("ccollections\nOrderedDict\n)RtR")
+  }
+  s.step("u.")
+  let numbers = floats(6, 1.0f)
+  let file = zip([("m/data.pkl", s.sb.to_bytes()), ("m/data/0", numbers)])
+  match read_parts(source(file)) {
+    Ok(parts) => expect(parts.length() == 2 && parts[1].at == parts[0].at + 12L && parts[1].size == 12L, "the second half")
+    Err(e) => panic(e)
+  }
+  // Without the entry, with a shorter one, and with a longer one.
+  refused(zip([("m/data.pkl", s.sb.to_bytes())]), "are missing")
+  refused(zip([("m/data.pkl", s.sb.to_bytes()), ("m/data/0", floats(5, 1.0f))]), "are missing")
+  refused(zip([("m/data.pkl", s.sb.to_bytes()), ("m/data/0", floats(7, 1.0f))]), "are missing")
+}
+
+// ---- What a ZIP file may not have ----
+
+test "names that lead somewhere" {
+  let tensors = some_tensors()
+  let code = pickle(tensors)
+  for name in [
+    "../data/9", "voc/../data/9", "voc/data/../../../etc/passwd", "/voc/data/9", "voc//9", "voc/./9", "voc\\data\\9", "voc/data/9/", "voc", "", "/", "other/data/9", "vo/c/data/9",
+    "voc/\0",
+  ] {
+    let entries = [("voc/data.pkl", code), ("voc/byteorder", "little".to_bytes())]
+    for i in 0..<3 {
+      entries.push(("voc/data/\{i}", tensors[i].numbers))
+    }
+    entries.push((name, "x".to_bytes()))
+    refused(zip(entries), "a name in the ZIP file that PyTorch does not write")
+  }
+  // A key that leads out of `data/` never becomes a name.
+  for key in ["../data.pkl", "0/../0", "", "-1", "0x0", " 0", "1234567890", "٣"] {
+    let s = steps()
+    s.step("(X")
+    le(s.sb, 7L, 4)
+    s.step("storagectorch\nFloatStorage\n")
+    s.text(key)
+    s.text("cpu")
+    s.int(1L)
+    s.step("tQ.")
+    refused(zip([("m/data.pkl", s.sb.to_bytes())]), "numbers of another kind")
+  }
+}
+
+test "a ZIP file of another kind" {
+  let tensors = some_tensors()
+  let file = checkpoint_with(pickle(tensors), tensors)
+  let n = file.length()
+  expect(read_anyhow(file), "as it was")
+  // What the end says.
+  refused(with_bytes(file, n - 22, 0L, 4), "the end of the ZIP file")
+  refused(with_bytes(file, n - 18, 1L, 2), "the end of the ZIP file") // several disks
+  refused(with_bytes(file, n - 14, 5L, 2), "the end of the ZIP file")
+  refused(with_bytes(file, n - 2, 1L, 2), "the end of the ZIP file") // a comment
+  refused(with_bytes(with_bytes(file, n - 14, 5L, 2), n - 12, 5L, 2), "the list of the ZIP file is damaged") // fewer than there are
+  refused(with_bytes(with_bytes(file, n - 14, 7L, 2), n - 12, 7L, 2), "the list of the ZIP file is damaged")
+  refused(with_bytes(file, n - 10, 0xFFFFFFFFL, 4), "lies outside of it")
+  refused(with_bytes(file, n - 6, 0xFFFFFFFFL, 4), "lies outside of it")
+  refused(with_bytes(file, n - 6, 0L, 4), "the list of the ZIP file is damaged")
+  let longer = StringBuilder()
+  longer.write_bytes(file)
+  longer.write_string("more")
+  refused(longer.to_bytes(), "the end of the ZIP file")
+  // What the list says of the last tensor.
+  let row = last_place(file, "voc/data/2") - 46
+  let head = file.read_u32_le(row + 42).to_int()
+  for flags in [0x809L, 0x818L, 0x848L, 0x2808L] {
+    refused(with_bytes(file, row + 8, flags, 2), "compressed, encrypted or too large")
+  }
+  refused(with_bytes(file, row + 10, 8L, 2), "compressed, encrypted or too large")
+  refused(with_bytes(file, row + 20, 15L, 4), "compressed, encrypted or too large")
+  refused(with_bytes(with_bytes(file, row + 20, 0xFFFFFFFFL, 4), row + 24, 0xFFFFFFFFL, 4), "compressed, encrypted or too large")
+  refused(with_bytes(file, row + 34, 1L, 2), "compressed, encrypted or too large")
+  refused(with_bytes(with_bytes(file, row + 20, 0x7FFFFFFFL, 4), row + 24, 0x7FFFFFFFL, 4), "share a place or a name")
+  refused(with_bytes(with_bytes(file, row + 20, 12L, 4), row + 24, 12L, 4), "are missing") // shorter than the pickle says
+  refused(with_bytes(file, row + 42, (head + 1).to_int64(), 4), "not what the list says")
+  refused(with_bytes(file, row + 42, 0L, 4), "the list of the ZIP file is damaged") // the first entry's place
+  refused(with_bytes(file, row + 42, 0xFFFFFFFFL, 4), "the file ends before its content does")
+  refused(with_bytes(file, row + 28, 0xFFFFL, 2), "the list of the ZIP file is damaged")
+  refused(with_bytes(file, row + 32, 0xFFFFL, 2), "the list of the ZIP file is damaged")
+  // What stands before it.
+  refused(with_bytes(file, head, 0L, 4), "not what the list says")
+  refused(with_bytes(file, head + 8, 8L, 2), "not what the list says")
+  refused(with_bytes(file, head + 26, 9L, 2), "not what the list says")
+  refused(with_bytes(file, head + 30, 0x41L, 1), "not what the list says")
+  refused(with_bytes(file, head + 28, 0xFFFFL, 2), "share a place or a name") // its content lies in the list then
+}
+
+test "entries that are there twice, or that others need" {
+  let tensors = some_tensors()
+  let code = pickle(tensors)
+  let all = fn(more : Array[(String, Bytes)], byteorder : String) {
+    let entries = [("voc/data.pkl", code), ("voc/byteorder", byteorder.to_bytes())]
+    for i in 0..<3 {
+      entries.push(("voc/data/\{i}", tensors[i].numbers))
+    }
+    for e in more {
+      entries.push(e)
+    }
+    zip(entries)
+  }
+  expect(read_anyhow(all([], "little")), "as it was")
+  refused(all([("voc/data/0", floats(6, 100.0f))], "little"), "share a place or a name")
+  refused(all([], "big"), "highest byte first")
+  refused(all([], "little and more than that"), "a list of 25 bytes")
+  refused(zip([("voc/other.pkl", code)]), "no checkpoint of PyTorch")
+  refused(zip([]), "neither a .safetensors file nor a checkpoint of PyTorch")
+}
+
+// ---- What a pickle may not do ----
+
+fn code_refused(code : Bytes, words : String) -> Unit {
+  match read_pickle(code) {
+    Ok(_) => panic("a pickle that should have been refused: " + words)
+    Err(e) => expect(e.contains(words), "'\{e}' should have been: \{words}")
+  }
+}
+
+fn code(s : String) -> Bytes {
+  let sb = StringBuilder()
+  sb.write_byte(b'\x80')
+  sb.write_byte(b'\x02')
+  sb.write_string(s)
+  sb.to_bytes()
+}
+
+test "steps that no list of tensors needs" {
+  // All that a pickle can do, at the place where the first step would be. These are the ones that are known here.
+  let known = [0x28, 0x29, 0x2E, 0x4A, 0x4B, 0x4D, 0x51, 0x52, 0x58, 0x62, 0x63, 0x68, 0x6A, 0x71, 0x72, 0x73, 0x74, 0x75, 0x7D, 0x85, 0x86, 0x87, 0x88, 0x89]
+  for op in 0..<256 {
+    let b = Bytes::new(40)
+    b[0] = b'\x80'
+    b[1] = b'\x02'
+    b[2] = op.to_byte()
+    if known.contains(op) {
+      expect(!(read_pickle(b) is Ok(_)), "no list yet")
+    } else {
+      code_refused(b, "a step that no list of tensors needs (\{op})")
+    }
+  }
+}
+
+test "names of what could do harm" {
+  for name in [
+    "cos\nsystem\n", "cposix\nsystem\n", "c__builtin__\neval\n", "cbuiltins\nexec\n", "csubprocess\nPopen\n", "ctorch\nDoubleStorage\n", "ctorch\nHalfStorage\n",
+    "ctorch\nload\n", "ctorch._utils\n_rebuild_parameter\n", "ctorch._utils\n_rebuild_tensor\n", "ccollections\nOrderedDict \n", "ccollections OrderedDict\n\n",
+    "c\n\n", "ctorch FloatStorage\n\n",
+  ] {
+    code_refused(code(name + "X\x04\0\0\0true\u{0}."), "names something else than tensors")
+  }
+  let mut long = "a"
+  for _ in 0..<9 {
+    long = long + long
+  }
+  code_refused(code("c" + long + "\nb\n."), "names something else than tensors")
+  code_refused(code("ccollections\nOrderedDict"), "ends in the middle")
+}
+
+test "calls that nobody may make" {
+  for steps in [
+    "ccollections\nOrderedDict\nK\x01\x85R.", // with something in it
+    "ctorch\nFloatStorage\n)R.",
+    "ctorch._utils\n_rebuild_tensor_v2\n}R.",
+    "})R.",
+    "X\x02\0\0\0os)R.",
+    "K\x01K\x01R.",
+  ] {
+    code_refused(code(steps), "calls something else than it may")
+  }
+  for steps in [
+    "ctorch._utils\n_rebuild_tensor_v2\n)R.",
+    "ctorch._utils\n_rebuild_tensor_v2\n(K\x01K\x01K\x01K\x01K\x01K\x01tR.",
+  ] {
+    code_refused(code(steps), "a tensor of another kind")
+  }
+  for steps in ["K\x01b.", "}(K\x01K\x02K\x03K\x04b."] {
+    code_refused(code(steps), "builds something else than it may")
+  }
+}
+
+test "a machine that is asked for what it has not" {
+  for steps in [
+    "R.", "s.", "u.", "t.", "Q.", "b.", "\x71\0.", "h\0.", "K\x01h\0.", "j\0\0\0\0.", "}K\x01s.", "(K\x01K\x02s.", "}(K\x01.", "}(K\x01\x71\x00ts.",
+  ] {
+    expect(!(read_pickle(code(steps)) is Ok(_)), "nothing to take: " + steps)
+  }
+  // Behind a mark lies what belongs to it, and no step takes from before it.
+  code_refused(code("K\x01(R."), "takes what is not there")
+  code_refused(code("}K\x01(s."), "takes what is not there")
+  code_refused(code("}q\x01."), "counts wrong")
+  code_refused(code("}r\0\0\0\x01."), "counts wrong")
+  code_refused(code("}r\u{FF}\u{FF}\u{FF}\u{FF}."), "counts wrong")
+  code_refused(code("}(K\x01u."), "a name without a value")
+  code_refused(code("K\x01(K\x01K\x01u."), "puts something into what is no dictionary")
+  for end in [".", "}}.", "}(.", "}..", "K\x01.", "}K\x01K\x01s."] {
+    code_refused(code(end), "")
+  }
+  expect(read_pickle(code("}.")) is Ok(_), "a list with nothing in it")
+}
+
+test "a pickle that ends in the middle, or says that there is more" {
+  let tensors = some_tensors()
+  let whole = pickle(tensors)
+  for n in 0..<whole.length() {
+    expect(!(read_pickle(whole.slice(0, n)) is Ok(_)), "\{n} bytes of it")
+  }
+  for n in [0x7FFFFFFFL, 0x80000000L, 0xFFFFFFFFL, 100L] {
+    let sb = StringBuilder()
+    sb.write_bytes(code("X"))
+    le(sb, n, 4)
+    sb.write_string("storage.")
+    code_refused(sb.to_bytes(), "ends in the middle")
+  }
+  for version in [0L, 1L, 3L, 4L, 5L] {
+    code_refused(with_bytes(whole, 1, version, 1), "of another version")
+  }
+  refused(checkpoint_with(Bytes::new(1048577), []), "a list of 1048577 bytes, where 1048576 are the most")
+}
+
+test "tuples in tuples" {
+  let sb = StringBuilder()
+  sb.write_bytes(code(")"))
+  for _ in 0..<100000 {
+    sb.write_byte(b'\x85')
+  }
+  sb.write_string(".")
+  code_refused(sb.to_bytes(), "tuples in tuples in tuples")
+}
+
+test "tensors that are not whole" {
+  let ok = made("a", [2L, 3L], floats(6, 1.0f))
+  expect(read_pickle(pickle([ok, made("b", Array::make(8, 1L), floats(1, 1.0f))])) is Ok(_), "as it should be")
+  for wrong in [
+    ([2L, 3L], [1L, 2L]), // turned around
+    ([2L, 3L], [3L, 2L]), // every other number
+    ([2L, 3L], [3L]),
+    ([2L, 3L], [0L, 0L]), // one number, six times
+    ([2L, 3L], [6L, 3L, 1L]),
+    ([6L], []),
+    ([0L], [1L]),
+    ([-6L], [1L]),
+    ([6L], [-1L]),
+    ([2147483647L, 2147483647L, 2147483647L], [1L, 1L, 1L]),
+    (Array::make(9, 1L), Array::make(9, 1L)), // more sizes than there are, and each use of them takes memory
+  ] {
+    let (shape, strides) = wrong
+    code_refused(pickle([Made::{ name: "a", shape, strides, numbers: floats(6, 1.0f) }]), "a tensor of another kind")
+  }
+  // More numbers than the entry has, and a beginning behind its end.
+  let large = made("a", [7L], floats(6, 1.0f))
+  refused(checkpoint_with(pickle([large]), [large]), "larger than its numbers")
+  let code = pickle([made("a", [6L], floats(6, 1.0f))])
+  let at = last_place(code, "QK") + 2
+  for offset in [1L, 6L, 7L, 255L] {
+    refused(checkpoint_with(with_bytes(code, at, offset, 1), [ok]), "larger than its numbers")
+  }
+}
+
+test "what stands beside the tensors goes nowhere" {
+  // A name that has no tensor, and a tensor that has no name.
+  let tensors = some_tensors()
+  let whole = pickle(tensors)
+  let at = last_place(whole, "u}")
+  let sb = StringBuilder()
+  sb.write_bytes(whole.slice(0, at))
+  sb.write_string("X\x04\0\0\0stepK\x07")
+  sb.write_bytes(whole.slice(at, whole.length()))
+  code_refused(sb.to_bytes(), "something else than a list of tensors")
+}

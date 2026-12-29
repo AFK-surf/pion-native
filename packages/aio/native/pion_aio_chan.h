@@ -795,9 +795,16 @@ static void arrive(channel *c, waiter *w, int side) {
  * over, and they look why. */
 /* A task that never has to wait lets others go on after so many calls, some 5 us of nothing but this. With 32 it costs a
  * tenth more, since each switch then serves fewer values, and what would have been done in one go stops in the middle and
- * keeps its stack; with 256 nothing is won any more. */
+ * keeps its stack; with 256 nothing is won any more.
+ *
+ * One that computes in between has its thread for as long as that takes, so often: for 13 ms with 0.1 ms each, and of 24 that all want the same `Lock`
+ * one waited for 0.6 s. So after `STRAIGHT_NS` they go on as well. With 0.3 ms eight tasks that read here and there in 1 MB of their own each would take a
+ * tenth longer, since the others have thrown that out of the cache by then; with 1 ms it is 3 %. */
 #ifndef STRAIGHT
 #define STRAIGHT 128
+#endif
+#ifndef STRAIGHT_NS
+#define STRAIGHT_NS 1000000
 #endif
 QUICK int soft_over(task *t) { return atomic_load(&t->cancel) == 1 || atomic_load(&t->io->closing); }
 /* The same on a thread without tasks: 0, `t` may wait now. */
@@ -816,17 +823,55 @@ static AWAY int64_t soft_other(int64_t io, task *t) { /* 0: `t` may wait now, an
     int32_t r = checks(io);
     return r ? r : 50;
   }
-  if (t->straight >= STRAIGHT) {
-    t_sched->turns_at -= t->straight; /* see `chan_wait` */
-    t->straight = 0;
-    fiber_turn_spin();
-  }
   if (soft_over(t)) return take_cancel(t) ? CANCELED : CLOSED;
   return 0;
 }
-QUICK int soft_begin(int64_t io, task *t) { /* 1: `t` may wait now. 0: ask `soft_other` */
+/* The others go first once it went on without them for `STRAIGHT` calls or for `STRAIGHT_NS`. That is in front of a take, and behind a put: what it has in its hand
+ * somebody may wait for, who would else wait for all of them.
+ *
+ * To read the clock takes as long as four of these calls. So that is done as its turn begins, and again with as many calls (`look`) as will take that long, going by those
+ * before, but with twice as many as it knows of at most. One that has made all `STRAIGHT` of them by then does so in one turn of `SURE`. And one that waits in between does not
+ * at all: `straight` begins anew with each wait, and each look in a turn that nobody saw begin makes the next one come later. So a task's first look is not with its first call
+ * either (`LOOKS_WITH`).
+ *
+ * One that was quick may take long all of a sudden. Once its thread is known to have long turns (`ARE_LONG`) it looks in each call. */
+#define SURE 8
+static AWAY void soft_from(task *t) { /* by itself, since behind a turn of others this may be another thread, or one that has no tasks any more */
+  const sched *s = t_sched;
+  if (!s) return;
+  COUNTS(clocked);
+  t->since = turns_now();
+  t->turn = (uint32_t)s->switches;
+}
+static AWAY void soft_turn(task *t) {
+  CALL(BINDS);
+  sched *s = t_sched;
+  if (!s || !t || !t->straight) return;
+  const int32_t n = t->straight;
+  int over = n >= STRAIGHT;
+  if (over && t->sure) t->sure--;
+  else if (t->since && t->turn == (uint32_t)s->switches) {
+    COUNTS(clocked);
+    const int64_t took = turns_now() - t->since, fit = took > 0 ? (int64_t)n * STRAIGHT_NS / took : STRAIGHT;
+    int32_t most = 2 * n > t->look ? 2 * n : t->look;
+    if (most > STRAIGHT) most = STRAIGHT;
+    t->look = fit > most ? most : fit > 1 ? (int32_t)fit : 1;
+    if (took >= STRAIGHT_NS) {
+      turn_lasted(s, t->since);
+      over = 1;
+    }
+    if (!over) return;
+    t->sure = t->look == STRAIGHT ? SURE - 1 : 0;
+  } else t->look = !t->since ? 1 : t->look < STRAIGHT / 2 ? 2 * t->look : STRAIGHT;
+  s->turns_at -= n; /* see `chan_wait` */
+  t->straight = 0;
+  if (over) fiber_turn_spin();
+  if (!over || !t->sure) soft_from(t);
+}
+QUICK int soft_begin(int64_t io, task *t) { /* 1: `t` may wait now. 0: ask `soft_other`, and `soft_turn` */
   if (__builtin_expect(!t || t->io->self != io, 0)) return 0;
-  if (__builtin_expect(!TASKS() || ++t->straight >= STRAIGHT, 0)) return 0;
+  const sched *s = TASKS(); /* whoever takes its tasks over keeps that for as long as this one is not over (`some_called`) */
+  if (__builtin_expect(!s || ++t->straight >= t->look || ARE_LONG(s), 0)) return 0;
   return __builtin_expect(!soft_over(t), 1);
 }
 /* What comes from another thread often comes at once, and to be put to sleep and called again takes both of them far longer
@@ -1386,23 +1431,30 @@ static __attribute__((noinline)) int64_t takes_alone(int64_t io, void *ch, int64
   gap(16);
   return chan_recv_alone(known(ch), out, FOREVER, t) ? 0 : FOREVER;
 }
-int64_t pion_aio_chan_send(int64_t io, void *ch, int64_t v) {
-  task *t = t_task;
-  if (soft_begin(io, t)) { gap(16); return send_here(ch, v, t) ? 0 : FOREVER; }
+static AWAY int64_t puts_there(int64_t io, void *ch, int64_t v, task *t) { /* the slow way, by itself: so the quick one keeps nothing on the stack for it */
   if (!HAS_TASKS()) return puts_alone(io, ch, v, t);
   int64_t r = soft_other(io, t);
-  if (r) return r;
-  gap(16);
-  return send_there(ch, v, t) ? 0 : FOREVER;
+  if (!r) { gap(16); r = send_there(ch, v, t) ? 0 : FOREVER; }
+  soft_turn(t);
+  return r;
 }
-int64_t pion_aio_chan_recv(int64_t io, void *ch, int64_t *out) {
-  task *t = t_task;
-  if (soft_begin(io, t)) { gap(16); return recv_here(ch, out, t) ? 0 : FOREVER; }
+static AWAY int64_t takes_there(int64_t io, void *ch, int64_t *out, task *t) {
   if (!HAS_TASKS()) return takes_alone(io, ch, out, t);
+  soft_turn(t);
   int64_t r = soft_other(io, t);
   if (r) return r;
   gap(16);
   return recv_there(ch, out, t) ? 0 : FOREVER;
+}
+int64_t pion_aio_chan_send(int64_t io, void *ch, int64_t v) {
+  task *t = t_task;
+  if (soft_begin(io, t)) { gap(16); return send_here(ch, v, t) ? 0 : FOREVER; }
+  return puts_there(io, ch, v, t);
+}
+int64_t pion_aio_chan_recv(int64_t io, void *ch, int64_t *out) {
+  task *t = t_task;
+  if (soft_begin(io, t)) { gap(16); return recv_here(ch, out, t) ? 0 : FOREVER; }
+  return takes_there(io, ch, out, t);
 }
 int32_t __wrap_pion_chan_recv_timeout(void *ch, int64_t ms, int64_t *out) {
   _Static_assert(NO_WAIT == 0 && WAITS == 1, "else GCC makes a branch of it (`NEW_BLOCK`)");

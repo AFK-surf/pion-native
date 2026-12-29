@@ -283,6 +283,7 @@ def set_by_name(line):
     def is_first(before): # whether an expression can begin behind that, and is not one that `*` or a cast stands in front of
         return re.search(r"(^|[;{}(,?:=]|\b(else|do|return))$", before) or before[-1:] == ")" and re.search(r"\b(if|while|for|switch)\s*$", before[:begins(before, len(before))])
     line, names = re.sub(r"\"(?:[^\"\\]|\\.)*\"|'(?:[^'\\]|\\.)+'", "0", line), set()
+    line = re.sub(r"__c11_atomic_(?:store|exchange|fetch_\w+) ?\(&([\w\s.>-]*(?:->|\.)\s*\w+),[^,()]*, ?\d\)", r"(\1 = 0)", line) # an atomic step, as clang has it, to a name. GCC makes several of one
     if re.search(r"mem(cpy|move|set)|atomic|_sync_|str\w*cpy|printf", line): return set()
     for m in re.finditer(r"(?<![=!<>])(<<|>>|[-+*/%&|^])?=(?!=)|\+\+|--", line):
         start = begins(line, m.start())

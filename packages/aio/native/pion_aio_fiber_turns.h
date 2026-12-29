@@ -102,7 +102,7 @@ int64_t pion_aio_test_now(int64_t more) {
 }
 static _Atomic int32_t g_crew = CREW, g_far = FAR_APART;
 static _Atomic int64_t g_round = ROUND, g_stay, g_long_turn = LONG_TURN; /* `g_stay`: so long whoever is there, unless 0 */
-static _Atomic int64_t g_crews, g_turns, g_overdue;
+static _Atomic int64_t g_crews, g_turns, g_overdue, g_clocked;
 void pion_aio_test_turns(int32_t crew, int32_t far, int64_t round);
 /* So many in a crew, so many others in between that a task is far apart, and so long that nobody waits longer; 0: as it is by itself. */
 void pion_aio_test_turns(int32_t crew, int32_t far, int64_t round) {
@@ -117,6 +117,9 @@ int64_t pion_aio_test_stay(void) {
   int64_t n = atomic_exchange(&g_crews, 0), t = atomic_exchange(&g_turns, 0);
   return n ? t / n : t;
 }
+/* So often tasks read the clock for `io.take` and `io.put` since this was asked last (`soft_turn`). */
+int64_t pion_aio_test_clocked(void);
+int64_t pion_aio_test_clocked(void) { return atomic_exchange(&g_clocked, 0); }
 /* The longest that one whose time was over had waited before its thread saw that, in ns, since it was asked last. */
 int64_t pion_aio_test_overdue(void) { return atomic_exchange(&g_overdue, 0); }
 /* What this thread has counted so far of how far apart its tasks are, and of how long their turns take. */
@@ -266,6 +269,15 @@ static void turn_begins(sched *s) {
     s->owes = 0;
   }
   if (!ARE_LONG(s) && may_ask(s)) UNASK(s, LONG_TURNS + TURN - 1); /* so only the next look does it, see `sched_turn` */
+}
+/* The running task lets the others go first since its turn took long, as it saw by itself, and that began at `from` at the latest. So it is measured, and the kernel is asked, as
+ * where `soon_seen` finds that. But that one looks at all turns, and beside many quick ones it finds nothing. */
+static AWAY void turn_lasted(sched *s, int64_t from) {
+  if (ARE_LONG(s) || !may_ask(s)) return;
+  if (s->turn_at != s->switches) s->owes = 0;
+  s->turn_at = s->switches;
+  s->turn_from = from;
+  UNASK(s, LONG_TURNS + TURN - 1);
 }
 static fiber *line_unled(const sched *s, uint32_t *place) { /* the first one that did not go in front, and its place */
   fiber *f = s->ready;

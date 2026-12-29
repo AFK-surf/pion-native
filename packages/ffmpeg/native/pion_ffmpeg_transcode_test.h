@@ -2488,3 +2488,297 @@ static void test_copied_shape(void) {
     unlink(in);
     printf("ok the shape of what is copied\n");
 }
+
+// The one edit of an MP4 that has nothing but pictures begins `at_ms` later than it did, and lasts `ms`.
+static void edit_alone(const char *path, int at_ms, int ms) {
+    int64_t len = 0;
+    uint8_t *data = slurp(path, &len), *list = find_box(data, len, "elst");
+    const uint8_t *film = find_box(data, len, "mvhd"), *track = find_box(data, len, "mdhd");
+    CHECK(list[0] == 0 && list[7] == 1 && film[0] == 0 && track[0] == 0); // 32 bits, and one entry
+    write_be32(list + 8, ms * read_be32(film + 12) / 1000);
+    write_be32(list + 12, read_be32(list + 12) + at_ms * read_be32(track + 12) / 1000);
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL && fwrite(data, 1, (size_t)len, f) == (size_t)len && fclose(f) == 0);
+    free(data);
+}
+
+// 40 pictures at 25 a second and no sound, with a keyframe every 12, and B-frames or none.
+static const char *edit_film(char *path, int b_frames) {
+    static const char B[] = "mp4\0\0mpeg4\0\0g=12\nbf=2\nqmax=4\nsc_threshold=1000000000\0\0";
+    static const char P[] = "mp4\0\0mpeg4\0\0g=12\nbf=0\nqmax=4\nsc_threshold=1000000000\0\0";
+    char sounding[512];
+    int64_t actual = 0;
+    make_frames(at(sounding, "t0.mp4"), b_frames ? B : P, sizeof(B), 3500000, 40);
+    int64_t h = remuxer(at(path, "t1.mp4"), PION_FFMPEG_COPY_VIDEO);
+    EQ(add(h, sounding, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    EQ(run(h), 0);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    unlink(sounding);
+    return path;
+}
+
+// The pictures that a film shows: their numbers, which are painted into them, and when each is on.
+typedef struct {
+    int n, number[128];
+    int64_t us[128];
+} edit_seen_t;
+
+static edit_seen_t edit_see(const char *path) {
+    edit_seen_t s = {0};
+    int64_t r = reader(path, 1, 0), info[16];
+    int grey = 0;
+    uint8_t red[4];
+    CHECK(r > 0);
+    for (; picture(r, info, &grey, red); s.n++) {
+        CHECK(s.n < 128);
+        s.number[s.n] = (grey - 20 + 2) / 4;
+        s.us[s.n] = info[1];
+    }
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    return s;
+}
+
+// The whole of `in`, copied by a `Remuxer` or a `Transcoder`.
+static int32_t copy_whole(int api, const char *in, const char *out, int64_t *actual) {
+    return api == 0 ? copy(in, out, PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, actual)
+                    : tc_one(in, 0, 0, (tc_out_t){.path = out, .video = "copy"});
+}
+
+static const char *const EDIT_OUT[] = {"t2.mp4", "t2.mkv"};
+
+// A film that ends before its media does, as a phone leaves one that was trimmed. FFmpeg reads on behind the end, and marks
+// what comes from there as hidden. It is no part of a copy, but for what the last B-frames are decoded from.
+static void test_edit_end(void) {
+    char in[512], out[512];
+    int64_t actual = 0;
+    for (int k = 0; k < 8; k++) {
+        int b_frames = k / 4;
+        edit_alone(edit_film(in, b_frames), 0, 800);
+        EQ(copy_whole(k % 2, in, at(out, EDIT_OUT[k / 2 % 2]), &actual), 0);
+        edit_seen_t s = edit_see(out);
+        CHECK(s.n >= 20 && s.n <= (b_frames ? 23 : 20));
+        for (int i = 0; i < 20; i++) {
+            CHECK(s.number[i] == i && llabs(s.us[i] - i * 40000) <= 1000);
+        }
+        unlink(out);
+    }
+    unlink(in);
+}
+
+// What lies behind the end of the last edit is hidden there even if another edit shows it.
+static void test_edit_shown_elsewhere(void) {
+    char in[512], edits[512], out[512];
+    make_edits(edit_film(in, 0), at(edits, "t3.mp4"), 960, 640, 0, 960); // the pictures 24 to 39, then 0 to 23
+    for (int whole = 0; whole < 2; whole++) {
+        EQ(tc_one(edits, whole ? 0 : 640, 0, (tc_out_t){.path = at(out, "t2.mp4"), .video = "copy"}), 0);
+        edit_seen_t s = edit_see(out);
+        EQ(s.n, whole ? 40 : 24);
+        for (int i = 0; i < s.n; i++) {
+            CHECK(s.number[i] == (whole ? (i + 24) % 40 : i) && llabs(s.us[i] - i * 40000) <= 1000);
+        }
+        unlink(out);
+    }
+    unlink(edits);
+    unlink(in);
+}
+
+// An edit that begins just before a keyframe hides all that lies in front, though nothing shown is decoded from it. Where the
+// output cannot hide it either, `starts` says that it is there, and a `Transcoder`, which has no such thing, refuses.
+static void test_edit_before_keyframe(void) {
+    char in[512], out[512];
+    int64_t actual = 0;
+    edit_alone(edit_film(in, 0), 470, 1130); // the picture 12, a keyframe, is on at 480 ms
+    EQ(copy_whole(0, in, at(out, "t2.mkv"), &actual), 0);
+    edit_seen_t s = edit_see(out);
+    CHECK(s.number[0] <= 12 && s.n == 40 - s.number[0]);
+    CHECK(llabs(actual - (s.number[0] - 12) * INT64_C(40000)) <= 11000);
+    unlink(out);
+    EQ(copy_whole(1, in, out, &actual), PION_FFMPEG_E_COPY_EDITS);
+    CHECK(fopen(out, "rb") == NULL);
+    for (int api = 0; api < 2; api++) {
+        EQ(copy_whole(api, in, at(out, "t2.mp4"), &actual), 0);
+        s = edit_see(out);
+        CHECK(s.n == 28 && s.number[0] == 12);
+        unlink(out);
+    }
+    unlink(in);
+}
+
+// A cut that ends where an edit does needs nothing of what lies between this one and the next, nor does one that begins there
+// and may hide its opening. What goes over the joint shows pictures that are in no edit, and is refused.
+static void test_edit_seam(void) {
+    char in[512], edits[512], out[512];
+    int64_t actual = 0;
+    for (int k = 0; k < 8; k++) {
+        int b_frames = k / 4, hide = k / 2 % 2, api = k % 2;
+        make_edits(edit_film(in, b_frames), at(edits, "t3.mp4"), 0, 400, 720, 880); // the pictures 0 to 9, then 18 to 39
+        at(out, "t2.mp4");
+        if (api == 0) {
+            int64_t h = hide ? add_hidden(out, PION_FFMPEG_COPY_ALL, 0, edits, 0, 400000, &actual) : remuxer(out, PION_FFMPEG_COPY_ALL);
+            EQ(hide ? 0 : add(h, edits, 0, 400000, &actual), 0);
+            EQ(run(h), 0);
+            EQ(pion_ffmpeg_remux_close(h), 0);
+        } else {
+            tc_out_t o = {.path = out, .video = "copy"};
+            EQ(hide ? tc_hiding(edits, 0, 400, o) : tc_one(edits, 0, 400, o), 0);
+        }
+        edit_seen_t s = edit_see(out);
+        CHECK(s.n >= 10 && s.n <= (b_frames ? 13 : 10));
+        for (int i = 0; i < 10; i++) {
+            CHECK(s.number[i] == i && llabs(s.us[i] - i * 40000) <= 1000);
+        }
+        unlink(out);
+        EQ(copy_whole(api, edits, out, &actual), PION_FFMPEG_E_COPY_EDITS);
+        CHECK(fopen(out, "rb") == NULL);
+        if (hide && !b_frames) {
+            if (api == 0) {
+                int64_t h = add_hidden(out, PION_FFMPEG_COPY_ALL, 0, edits, 400000, PION_FFMPEG_UNKNOWN, &actual);
+                EQ(run(h), 0);
+                EQ(pion_ffmpeg_remux_close(h), 0);
+            } else {
+                EQ(tc_hiding(edits, 400, 0, (tc_out_t){.path = out, .video = "copy"}), 0);
+            }
+            s = edit_see(out);
+            CHECK(s.n == 22 && s.number[0] == 18 && s.number[21] == 39);
+            unlink(out);
+        }
+    }
+    unlink(edits);
+    unlink(in);
+}
+
+// A cut that ends at an edit seam where the next edit's GOP begins over a second earlier still
+// copies cleanly, and crossing that seam returns `COPY_EDITS` (not `AVERROR_INVALIDDATA`).
+static void test_edit_seam_long_gop(void) {
+    static const char LONG_B[] = "mp4\0\0mpeg4\0\0g=60\nbf=2\nqmax=4\nsc_threshold=1000000000\0\0";
+    char raw[512], in[512], edits[512], out[512];
+    int64_t actual = 0;
+    make_frames(at(raw, "lg0.mp4"), LONG_B, sizeof(LONG_B), 5000000, 90); // 3.6 s at 25 fps, GOP 2.4 s
+    int64_t h = remuxer(at(in, "lg1.mp4"), PION_FFMPEG_COPY_VIDEO);
+    EQ(add(h, raw, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    EQ(run(h), 0);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    unlink(raw);
+    // Edit 0: 0..1200 ms (30 frames); Edit 1: 1600..3200 ms (keyframe at 0, 1.6 s earlier -> >1 s DTS jump).
+    make_edits(in, at(edits, "lg2.mp4"), 0, 1200, 1600, 1600);
+    at(out, "lg_out.mp4");
+    for (int k = 0; k < 4; k++) {
+        int hide = k / 2, api = k % 2;
+        if (api == 0) {
+            h = hide ? add_hidden(out, PION_FFMPEG_COPY_ALL, 0, edits, 0, 1200000, &actual)
+                     : remuxer(out, PION_FFMPEG_COPY_ALL);
+            EQ(hide ? 0 : add(h, edits, 0, 1200000, &actual), 0);
+            EQ(run(h), 0);
+            EQ(pion_ffmpeg_remux_close(h), 0);
+        } else {
+            tc_out_t o = {.path = out, .video = "copy"};
+            EQ(hide ? tc_hiding(edits, 0, 1200, o) : tc_one(edits, 0, 1200, o), 0);
+        }
+        edit_seen_t s = edit_see(out);
+        CHECK(s.n >= 30 && s.n <= 33);
+        for (int i = 0; i < 30; i++) {
+            CHECK(s.number[i] == i && llabs(s.us[i] - i * 40000) <= 1000);
+        }
+        unlink(out);
+    }
+    for (int api = 0; api < 2; api++) {
+        EQ(copy_whole(api, edits, out, &actual), PION_FFMPEG_E_COPY_EDITS);
+        CHECK(fopen(out, "rb") == NULL);
+    }
+    unlink(edits);
+    unlink(in);
+}
+
+// Before a later edit FFmpeg reads up to a second of discarded audio packets to prime the decoder.
+// Copying across a clean video+audio edit seam drops those backward discarded audio packets instead
+// of returning `AVERROR_INVALIDDATA` or cramming an extra second of sound into the seam.
+static void test_edit_audio_preroll(void) {
+    char raw[512], edits[512], out[512];
+    int64_t actual = 0, len = 0;
+    make_frames(at(raw, "ap0.ts"), NAMES("mpegts\0\0mpeg4\0\0g=10\nbf=0\nqmax=4\nsc_threshold=1000000000\n\0aac\0"), 3200000, 80);
+    dress(raw, at(edits, "ap1.mp4"), "mp4", 0, 1000000);
+    // Rewrite both tracks' 2-entry `elst` to [0, 1200 ms] + [1600 ms, 1200 ms] (clean keyframe at 1600 ms).
+    uint8_t *data = slurp(edits, &len);
+    uint8_t *moov = find_box(data, len, "moov");
+    const uint8_t *film = find_box(moov, data + len - moov, "mvhd");
+    uint8_t *p = moov;
+    for (int ti = 0; ti < 2; ti++) {
+        uint8_t *trak = find_box(p, data + len - p, "trak");
+        uint32_t tsz = read_be32(trak - 8);
+        uint8_t *list = find_box(trak, tsz - 8, "elst");
+        const uint8_t *mdhd = find_box(trak, tsz - 8, "mdhd");
+        CHECK(list[0] == 0 && list[7] == 2 && film[0] == 0 && mdhd[0] == 0);
+        int64_t begin = read_be32(list + 24);
+        write_be32(list + 8, 1200 * read_be32(film + 12) / 1000);
+        write_be32(list + 12, (uint32_t)begin);
+        write_be32(list + 20, 1200 * read_be32(film + 12) / 1000);
+        write_be32(list + 24, (uint32_t)(begin + 1600 * read_be32(mdhd + 12) / 1000));
+        p = trak - 8 + tsz;
+    }
+    FILE *f = fopen(edits, "wb");
+    CHECK(f != NULL && fwrite(data, 1, (size_t)len, f) == (size_t)len && fclose(f) == 0);
+    free(data);
+    for (int api = 0; api < 2; api++) {
+        at(out, "ap_out.mp4");
+        if (api == 0) {
+            EQ(copy(edits, out, PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, &actual), 0);
+        } else {
+            EQ(tc_one(edits, 0, 0, (tc_out_t){.path = out, .video = "copy", .audio = "copy"}), 0);
+        }
+        edit_seen_t s = edit_see(out);
+        CHECK(s.n >= 58 && s.n <= 62);
+        int64_t r = reader(out, 0, 1), info[16], samples = 0;
+        CHECK(r > 0);
+        uint8_t *pcm = NULL;
+        int64_t n = 0;
+        while ((n = pion_ffmpeg_reader_next_sound(r, 1 << 20, 1, &pcm, info)) > 0) {
+            samples += n / (int64_t)(2 * sizeof(int16_t));
+            pion_ffmpeg_free(pcm);
+        }
+        EQ(n, 0);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        // Expected ~2.4 s of 48 kHz audio (~115,200 samples); without the fix it bloats to ~3.4 s (~163,200).
+        int64_t audio_ms = samples * 1000 / RATE;
+        CHECK(audio_ms >= 2100 && audio_ms <= 2700);
+        unlink(out);
+    }
+    unlink(edits);
+    unlink(raw);
+}
+
+// Two pictures at one decode time are no edit: a film without any edit list is copied.
+static void test_one_time_twice(void) {
+    static const char *const AROUND[] = {"moov", "trak", "mdia", "minf", "stbl", "stts"};
+    char in[512], out[512];
+    int64_t actual = 0, len = 0;
+    for (int k = 0; k < 8; k++) {
+        int twice = k / 4 ? 11 : 5; // the next one is on at its time: a keyframe, or none
+        uint8_t *data = slurp(edit_film(in, 0), &len), three[24];
+        for (int i = 0; i < 6; i++) { // two more entries in the last of them
+            uint8_t *box = find_box(data, len, AROUND[i]);
+            write_be32(box - 8, read_be32(box - 8) + 16);
+        }
+        uint8_t *stts = find_box(data, len, "stts");
+        EQ(read_be32(stts + 4), 1);
+        EQ(read_be32(stts + 8), 40);
+        write_be32(stts + 4, 3);
+        for (int i = 0; i < 3; i++) {
+            write_be32(three + 8 * i, i == 0 ? twice : i == 1 ? 1 : 39 - twice);
+            write_be32(three + 8 * i + 4, i == 1 ? 0 : read_be32(stts + 12));
+        }
+        memcpy(find_box(data, len, "edts") - 4, "free", 4);
+        size_t to = (size_t)(stts + 8 - data);
+        FILE *f = fopen(in, "wb");
+        CHECK(f != NULL && fwrite(data, 1, to, f) == to && fwrite(three, 1, 24, f) == 24 &&
+              fwrite(data + to + 8, 1, (size_t)len - to - 8, f) == (size_t)len - to - 8 && fclose(f) == 0);
+        free(data);
+        EQ(copy_whole(k % 2, in, at(out, EDIT_OUT[k / 2 % 2]), &actual), 0);
+        edit_seen_t s = edit_see(out);
+        EQ(s.n, 40);
+        for (int i = 0; i < 40; i++) {
+            CHECK(s.number[i] == i && llabs(s.us[i] - 40000 * (i > twice ? i - 1 : i)) <= 2000);
+        }
+        unlink(out);
+    }
+    unlink(in);
+}

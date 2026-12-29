@@ -13512,13 +13512,15 @@ typedef struct lane {
     int64_t off;      // clip: subtracted from its times, in ticks of the output
     int64_t key_pts;  // clip, video: the keyframe it started with, input ticks; UNKNOWN = not yet
     int64_t reach;    // clip, video: when the last picture given so far is shown, rel
+    int64_t edit_reach; // clip, video: like `reach`, reset on a MOV edit boundary
     int64_t clip_dts; // clip: the latest dts so far as the input has it, ticks of the output; UNKNOWN = none yet
     int64_t clip_max_pts; // clip, video: highest pts written so far, ticks of the output; UNKNOWN = none yet
     int64_t clip_max_dur; // clip, video: duration of clip_max_pts packet, ticks of the output
     int64_t last_step_us; // clip, video: latest positive packet duration or step, microseconds
     int started, done;
-    int crossed, seen_vis; // clip, video: crossed edit boundary; wrote a visible picture
+    int crossed, seen_vis, in_new_edit, tail_lost; // clip, video: MOV edit state
     int64_t tail_dts, perm_pts, clip_pos; // clip, video: latest dts in `tail`, earliest exposed perm-hidden pts, max input pos
+    int64_t vis0_ts, in_dts, in_pos; // clip, video: MOV first visible index ts, latest raw input dts and max pos in `take`
     vis_pos_t vis;     // clip, video: lazy visible-position table for MOV edit checks
     packets_t held;    // past the end, so far
     packets_t tail;    // trailing MOV AV_PKT_FLAG_DISCARD packets held until needed by a visible picture
@@ -14620,7 +14622,9 @@ static int add_stream(AVFormatContext *out, const AVStream *from, const bsf_chai
 static void lane_init(lane_t *lane, const AVStream *out, int source) {
     lane->out = out->index;
     lane->source = lane->in = source;
-    lane->last_dts = lane->key_pts = lane->reach = lane->clip_dts = PION_FFMPEG_UNKNOWN;
+    lane->last_dts = lane->key_pts = lane->reach = lane->edit_reach = lane->clip_dts = PION_FFMPEG_UNKNOWN;
+    lane->vis0_ts = lane->in_dts = AV_NOPTS_VALUE;
+    lane->clip_pos = lane->in_pos = -1;
 }
 
 static int32_t add_lane(remux_t *m, const reader_t *r, int index, bsf_chain_t **bsf) {
@@ -14930,6 +14934,20 @@ static int is_perm_hidden(AVStream *in, vis_pos_t *vis, const AVPacket *pkt) {
         }
     }
     return 1;
+}
+
+// Timestamp of the first index entry in index order that is not discarded, or AV_NOPTS_VALUE.
+// In MOV files, every edit's first non-discarded packet in decode order has
+// `st->start_time + dts - vis0_ts` equal to that edit's start on the stream timeline.
+static int64_t first_vis_index_ts(AVStream *st) {
+    int n = avformat_index_get_entries_count(st);
+    for (int i = 0; i < n; i++) {
+        const AVIndexEntry *e = avformat_index_get_entry(st, i);
+        if (e != NULL && !(e->flags & AVINDEX_DISCARD_FRAME)) {
+            return e->timestamp;
+        }
+    }
+    return AV_NOPTS_VALUE;
 }
 
 // Whether the video of a clip starts at this packet, which is shown at `t`. Where one edit of a MOV file follows
@@ -15972,13 +15990,18 @@ static int place_lanes(remux_t *m, const clip_t *c) {
         AVRational tb = out->time_base;
         lane->started = 0;
         lane->done = lane->cover;
-        lane->crossed = lane->seen_vis = 0;
+        lane->crossed = lane->seen_vis = lane->in_new_edit = lane->tail_lost = 0;
         drop_held(m, &lane->tail);
         free(lane->vis.pos);
         lane->vis = (vis_pos_t){0};
-        lane->key_pts = lane->reach = lane->clip_dts = lane->clip_max_pts = PION_FFMPEG_UNKNOWN;
+        lane->key_pts = lane->reach = lane->edit_reach = lane->clip_dts = lane->clip_max_pts = PION_FFMPEG_UNKNOWN;
         lane->tail_dts = lane->perm_pts = PION_FFMPEG_UNKNOWN;
-        lane->clip_pos = -1;
+        lane->clip_pos = lane->in_pos = -1;
+        lane->in_dts = AV_NOPTS_VALUE;
+        lane->vis0_ts = !lane->cover && lane->in >= 0 && out->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
+                                is_container(m->in, "mov")
+                            ? first_vis_index_ts(m->in->fmt->streams[lane->in])
+                            : AV_NOPTS_VALUE;
         lane->clip_max_dur = 0;
         lane->last_step_us = 0;
         int64_t tick_us = tb.num > 0 && tb.den > 0 ? near_us(1, tb) : 0;
@@ -16099,13 +16122,14 @@ static int put_raw(remux_t *m, lane_t *lane, AVPacket *pkt) {
             }
         }
     }
+    int mov_video = type == AVMEDIA_TYPE_VIDEO && !lane->beside && !lane->cover && m->in != NULL && lane->in >= 0 &&
+                    is_container(m->in, "mov");
     // Within a clip the decode times tell whether the input's clock was set back.
     if (lane->clip_dts != PION_FFMPEG_UNKNOWN && pkt->dts < lane->clip_dts &&
         near_us(lane->clip_dts - pkt->dts, out->time_base) > 1000000) {
-        return AVERROR_INVALIDDATA;
+        return mov_video ? PION_FFMPEG_E_COPY_EDITS : AVERROR_INVALIDDATA;
     }
-    if (type == AVMEDIA_TYPE_VIDEO && !lane->beside && !lane->cover && m->in != NULL && lane->in >= 0 &&
-        is_container(m->in, "mov")) {
+    if (mov_video) {
         if ((pkt->flags & AV_PKT_FLAG_KEY) != 0 && lane->clip_dts != PION_FFMPEG_UNKNOWN &&
             (pkt->dts < lane->clip_dts ||
              (pkt->dts == lane->clip_dts &&
@@ -16128,7 +16152,7 @@ static int put_raw(remux_t *m, lane_t *lane, AVPacket *pkt) {
             // Behind the last clip only the time shown tells: the first pictures of a clip are decoded as many
             // pictures early as are reordered, and those may be seconds apart.
             if (least > pkt->pts && near_us(least - pkt->pts, out->time_base) > 1000000) {
-                return AVERROR_INVALIDDATA;
+                return mov_video ? PION_FFMPEG_E_COPY_EDITS : AVERROR_INVALIDDATA;
             }
             pkt->dts = least; // rounding, or the reordering of two clips
         }
@@ -16136,8 +16160,7 @@ static int put_raw(remux_t *m, lane_t *lane, AVPacket *pkt) {
             pkt->pts = pkt->dts;
         }
     }
-    if (type == AVMEDIA_TYPE_VIDEO && !lane->beside && !lane->cover && m->in != NULL && lane->in >= 0 &&
-        is_container(m->in, "mov")) {
+    if (mov_video) {
         int hidden_ok = m->clip == 0 && can_hide(m) && pkt->pts < 0;
         if (lane->crossed && !first && pkt->pts > in_pts && !hidden_ok) {
             return PION_FFMPEG_E_COPY_EDITS;
@@ -16241,15 +16264,32 @@ static int put(remux_t *m, lane_t *lane, AVPacket *pkt) {
     const AVStream *out = m->fmt->streams[lane->out];
     if (out->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && !lane->beside && !lane->cover &&
         m->in != NULL && lane->in >= 0 && is_container(m->in, "mov")) {
-        if (lane->tail.n > 0 && lane->tail_dts != PION_FFMPEG_UNKNOWN && pkt->dts <= lane->tail_dts) {
+        if ((lane->tail.n > 0 || lane->tail_lost) && lane->tail_dts != PION_FFMPEG_UNKNOWN &&
+            pkt->dts <= lane->tail_dts) {
             drop_held(m, &lane->tail);
             lane->tail_dts = PION_FFMPEG_UNKNOWN;
+            lane->tail_lost = 0;
         }
         if (lane->seen_vis && (pkt->flags & AV_PKT_FLAG_DISCARD) != 0) {
             if (lane->tail_dts == PION_FFMPEG_UNKNOWN || pkt->dts > lane->tail_dts) {
                 lane->tail_dts = pkt->dts;
             }
-            return hold(m, &lane->tail, pkt);
+            if (lane->tail_lost) {
+                av_packet_unref(pkt);
+                return 0;
+            }
+            int rc = hold(m, &lane->tail, pkt);
+            if (rc == PION_FFMPEG_E_LIMIT) {
+                drop_held(m, &lane->tail);
+                lane->tail_lost = 1;
+                av_packet_unref(pkt);
+                return 0;
+            }
+            return rc;
+        }
+        if (lane->tail_lost) {
+            av_packet_unref(pkt);
+            return PION_FFMPEG_E_COPY_EDITS;
         }
         if (lane->tail.n > 0) {
             int rc = 0;
@@ -16341,6 +16381,7 @@ static int give_held(remux_t *m, lane_t *lane, int64_t before_us) {
         int64_t t = rel_us(m->in, in, shown_at(pkt));
         if (before_us == PION_FFMPEG_UNKNOWN || t < before_us) {
             lane->reach = t > lane->reach ? t : lane->reach;
+            lane->edit_reach = t > lane->edit_reach ? t : lane->edit_reach;
             rc = give(m, m->in, lane, pkt);
         }
     }
@@ -16383,7 +16424,7 @@ static int read_again(const remux_t *m, const lane_t *lane, const AVPacket *pkt)
     }
     AVRational tb = m->fmt->streams[lane->out]->time_base;
     int64_t dts = placed(lane, pkt->dts, m->in->fmt->streams[lane->in]->time_base, tb);
-    return !is_far(dts) && dts < lane->clip_dts && near_us(lane->clip_dts - dts, tb) > 1000000;
+    return !is_far(dts) && dts <= lane->clip_dts;
 }
 
 // Whether the input's clock was set back before this packet: 1 when by up to a second, which `put` lets pass.
@@ -16398,6 +16439,10 @@ static int set_back(const remux_t *m, const lane_t *lane, const AVPacket *pkt) {
         return 0;
     }
     if (near_us(lane->clip_dts - dts, tb) > 1000000) {
+        if (m->fmt->streams[lane->out]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && !lane->beside && !lane->cover &&
+            is_container(m->in, "mov")) {
+            return 0;
+        }
         return AVERROR_INVALIDDATA;
     }
     return m->live || (m->in->fmt->iformat->flags & AVFMT_TS_DISCONT) != 0; // a server sets its clock right as it goes
@@ -16445,13 +16490,50 @@ static int take(remux_t *m, clip_t *c, lane_t *lane, AVPacket *pkt) {
             }
             lane->key_pts = ts;
         }
+        int mov_video = is_container(m->in, "mov");
+        int disc = (pkt->flags & AV_PKT_FLAG_DISCARD) != 0;
+        int key = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
+        if (mov_video) {
+            if (lane->seen_vis && pkt->dts != AV_NOPTS_VALUE && lane->in_dts != AV_NOPTS_VALUE &&
+                (pkt->dts < lane->in_dts ||
+                 (pkt->dts == lane->in_dts && key &&
+                  (disc || lane->tail.n > 0 || lane->tail_lost ||
+                   (pkt->pos >= 0 && lane->in_pos >= 0 && pkt->pos <= lane->in_pos))))) {
+                lane->in_new_edit = 1;
+                drop_held(m, &lane->held);
+                drop_held(m, &lane->tail);
+                lane->tail_dts = PION_FFMPEG_UNKNOWN;
+                lane->tail_lost = 0;
+                lane->edit_reach = PION_FFMPEG_UNKNOWN;
+            }
+            if (pkt->dts != AV_NOPTS_VALUE) {
+                lane->in_dts = pkt->dts;
+            }
+            if (pkt->pos >= 0 && pkt->pos > lane->in_pos) {
+                lane->in_pos = pkt->pos;
+            }
+            if (lane->in_new_edit && !disc) {
+                lane->in_new_edit = 0;
+                if (bounded && in->start_time != AV_NOPTS_VALUE && lane->vis0_ts != AV_NOPTS_VALUE &&
+                    pkt->dts != AV_NOPTS_VALUE) {
+                    int64_t edit_ts = av_sat_add64(in->start_time, av_sat_sub64(pkt->dts, lane->vis0_ts));
+                    if (rel_us(m->in, in, edit_ts) >= c->end_us - 1000) {
+                        drop_held(m, &lane->held);
+                        drop_held(m, &lane->tail);
+                        lane->tail_dts = PION_FFMPEG_UNKNOWN;
+                        lane->tail_lost = 0;
+                        lane->done = 1;
+                        return 0;
+                    }
+                }
+            }
+        }
         if (ts < lane->key_pts) {
-            int key = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
-            if (is_container(m->in, "mov") && lane->seen_vis && (pkt->flags & AV_PKT_FLAG_DISCARD) != 0 &&
-                lane->reach > rel_us(m->in, in, lane->key_pts)) {
+            if (mov_video && lane->seen_vis && disc &&
+                (lane->in_new_edit || lane->reach > rel_us(m->in, in, lane->key_pts))) {
                 // Discarded pre-roll of a later edit: let `put` hold it in `tail` so it is dropped if
                 // that edit has no visible picture before `end_us`, or refused if one arrives.
-            } else if (key && is_container(m->in, "mov")) {
+            } else if (key && mov_video) {
                 return PION_FFMPEG_E_COPY_EDITS;
             } else {
                 // Right behind the keyframe it is a picture of the GOP before, even if the keyframe's own dts is late.
@@ -16461,26 +16543,27 @@ static int take(remux_t *m, clip_t *c, lane_t *lane, AVPacket *pkt) {
                 lane->key_pts = key ? ts : lane->key_pts;
             }
         }
-        int64_t end = lane->reach > c->end_us ? lane->reach : c->end_us;
+        int64_t end = lane->edit_reach > c->end_us ? lane->edit_reach : c->end_us;
         if (bounded && t >= end) {
             int64_t dts = pkt->dts == AV_NOPTS_VALUE ? PION_FFMPEG_UNKNOWN : rel_us(m->in, in, pkt->dts);
             if (dts >= end) { // nothing shown before the end can follow
-                if ((pkt->flags & AV_PKT_FLAG_DISCARD) != 0 && is_container(m->in, "mov")) {
+                if (disc && mov_video) {
                     drop_held(m, &lane->held);
                     drop_held(m, &lane->tail);
                     lane->tail_dts = PION_FFMPEG_UNKNOWN;
+                    lane->tail_lost = 0;
                     return 0;
                 }
                 lane->done = 1;
                 drop_held(m, &lane->held);
                 return 0;
             }
-            if ((pkt->flags & AV_PKT_FLAG_DISCARD) != 0 && is_container(m->in, "mov") && lane->seen_vis) {
+            if (disc && mov_video && lane->seen_vis) {
                 return give(m, m->in, lane, pkt);
             }
             return hold(m, &lane->held, pkt);
         }
-        if (is_container(m->in, "mov") && lane->seen_vis && (pkt->flags & AV_PKT_FLAG_DISCARD) != 0) {
+        if (mov_video && lane->seen_vis && disc) {
             if (lane->held.n > 0) {
                 const AVPacket *last_held = lane->held.at[lane->held.n - 1];
                 if (pkt->dts != AV_NOPTS_VALUE && last_held->dts != AV_NOPTS_VALUE && pkt->dts <= last_held->dts) {
@@ -16491,7 +16574,7 @@ static int take(remux_t *m, clip_t *c, lane_t *lane, AVPacket *pkt) {
             }
             return give(m, m->in, lane, pkt);
         }
-        if (lane->held.n > 0 && is_container(m->in, "mov") && pkt->dts != AV_NOPTS_VALUE) {
+        if (lane->held.n > 0 && mov_video && pkt->dts != AV_NOPTS_VALUE) {
             const AVPacket *last_held = lane->held.at[lane->held.n - 1];
             if (last_held->dts != AV_NOPTS_VALUE && pkt->dts <= last_held->dts) {
                 drop_held(m, &lane->held);
@@ -16499,6 +16582,7 @@ static int take(remux_t *m, clip_t *c, lane_t *lane, AVPacket *pkt) {
         }
         int rc = give_held(m, lane, PION_FFMPEG_UNKNOWN);
         lane->reach = t > lane->reach ? t : lane->reach;
+        lane->edit_reach = t > lane->edit_reach ? t : lane->edit_reach;
         return rc < 0 ? rc : give(m, m->in, lane, pkt);
     }
     int64_t dur = near_us(pkt->duration, in->time_base);
@@ -16612,6 +16696,7 @@ static int end_clip(remux_t *m, clip_t *c) {
         }
         drop_held(m, &lane->tail);
         lane->tail_dts = PION_FFMPEG_UNKNOWN;
+        lane->tail_lost = lane->in_new_edit = 0;
         if (rc >= 0 && lane->perm_pts != PION_FFMPEG_UNKNOWN && !lane->seen_vis) {
             rc = PION_FFMPEG_E_COPY_EDITS;
         }

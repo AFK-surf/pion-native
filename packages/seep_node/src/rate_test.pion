@@ -275,15 +275,19 @@ test "a lane keeps moving at any limit" {
   }
 }
 
-///| Two nodes that go by a clock of their own, so that a long wait takes no time.
+///| Two nodes that go by a clock of their own, so that a long wait takes no time. However late loopback is, by that clock
+///| nothing that they send comes later than 50 ms.
 struct Pair {
   a : SeepNode
   b : SeepNode
+  loopback : Loopback
   group : Bytes
   actor : Bytes
   other_actor : Bytes
   mut now : Int64
   mut writes : Int64
+  ///| How much they had sent when `settle` last waited for it.
+  mut settled : UInt64
 }
 
 fn Pair::new(w : World, seed : Int, profile : KeepAliveProfile = KeepAliveProfile::Desktop) -> Pair {
@@ -297,7 +301,33 @@ fn Pair::new(w : World, seed : Int, profile : KeepAliveProfile = KeepAliveProfil
   let group = ok(a.add_group(GroupConfig::{ domain, identity: id_a, roster, keys }, now))
   let _ = ok(b.add_group(GroupConfig::{ domain, identity: id_b, roster, keys }, now))
   ok(b.add_peer(w, a.addr(), Some(id_a.device_card().fingerprint()), [group], now))
-  Pair::{ a, b, group, actor: id_a.device_card().actor_id(), other_actor: id_b.device_card().actor_id(), now, writes: 0L }
+  Pair::{ a, b, loopback: Loopback::new(), group, actor: id_a.device_card().actor_id(), other_actor: id_b.device_card().actor_id(), now, writes: 0L, settled: 0UL }
+}
+
+///| Wait for what is still on its way between them. After each poll, since how fast a connection sends goes by how long its
+///| answers take, and that is by this clock. Under a limit little is sent, but for a long time: so then only when it is time
+///| (`is_due`), or once it is more than a few datagrams. For the rest of a chunk goes at full speed when a change waits behind
+///| it, and ten polls' worth of that is more than a socket holds. When they sent nothing since the last time, nothing is on its
+///| way. Only what goes over a connection is counted, so it waits each time until both have one.
+fn Pair::settle(self : Pair, is_due : Bool) -> Unit {
+  let mut sent = 0UL
+  let mut ends = 0
+  let mut is_limited = false
+  for node in [self.a, self.b] {
+    for conn in node.conn_peer.keys() {
+      if node.driver.connection_stats(conn) is Some(stats) {
+        sent = sent + stats.bytes_sent
+        ends = ends + 1
+      }
+    }
+    let limits = node.rate_limits(PathClass::Lan)
+    is_limited = is_limited || limits.upload > 0L || limits.download > 0L
+  }
+  let is_enough = if is_limited && !is_due { sent > self.settled + 16384UL } else { ends < 2 || sent != self.settled }
+  if is_enough {
+    self.loopback.settle()
+    self.settled = sent
+  }
 }
 
 ///| Seconds until `pred` holds, or none within `most`.
@@ -307,7 +337,9 @@ fn Pair::wait(self : Pair, w : World, most : Int64, pred : () -> Bool) -> Option
     if pred() { return Some((self.now - begin).to_double() / 1000000.0) }
     self.now = self.now + 5000L
     ok(self.a.poll(w, self.now))
+    self.settle(false)
     ok(self.b.poll(w, self.now))
+    self.settle((self.now - begin) % 50000L == 0L)
   }
   None
 }
@@ -337,6 +369,7 @@ fn Pair::stream_ids(self : Pair) -> Array[Int] {
 }
 
 fn Pair::close(self : Pair, w : World) -> Unit {
+  self.loopback.close()
   self.a.close(w, self.now)
   self.b.close(w, self.now)
 }
@@ -430,7 +463,7 @@ test "streams share a low limit evenly" (w : World) {
     let limited = if is_upload { pair.a } else { pair.b }
     ok(limited.set_rate_limits(PathClass::Lan, RateLimits::both(300000L)))
     let first = pair.share(w, det_bytes(3201 + pair.writes.to_int(), 1500000))
-    let twin = Pair::{ a: pair.a, b: pair.b, group: other, actor: pair.actor, other_actor: pair.other_actor, now: pair.now, writes: pair.writes }
+    let twin = Pair::{ a: pair.a, b: pair.b, loopback: pair.loopback, group: other, actor: pair.actor, other_actor: pair.other_actor, now: pair.now, writes: pair.writes, settled: 0UL }
     let second = twin.share(w, det_bytes(3221 + pair.writes.to_int(), 1500000))
     guard pair.wait(w, 20L, fn() { pair.has(first) || twin.has(second) }) is Some(_) else { panic("neither file came") }
     guard pair.wait(w, 4L, fn() { pair.has(first) && twin.has(second) }) is Some(_) else { panic("one stream waited for the other") }
@@ -452,8 +485,9 @@ fn Pair::wait_on_deadlines(
     if done() { return true }
     if self.now >= end { return false }
     let due = self.a.next_timeout_us().unwrap_or(end).min(self.b.next_timeout_us().unwrap_or(end))
-    if udp_ok(poller.wait_into_us(events, 100L)) == 0 {
-      self.now = self.now.max(due.min(end))
+    if udp_ok(poller.wait_into_us(events, 0L)) == 0 {
+      self.settle(true)
+      if udp_ok(poller.wait_into_us(events, 0L)) == 0 { self.now = self.now.max(due.min(end)) }
     }
     ok(self.a.poll(w, self.now))
     ok(self.b.poll(w, self.now))

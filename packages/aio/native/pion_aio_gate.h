@@ -150,6 +150,20 @@ static helm *g_old_rings; /* under `g_watch_lock`: every `helm` with `old_ring.f
 #else
 static _Thread_local helm t_helm = {.in = GATE_SHUT, .shut = 1};
 #endif
+#if defined(PION_AIO_CHECKED) && defined(__linux__) && defined(__aarch64__)
+/* With a sanitizer GCC works out on arm64 where these are before `comes_in` already, and keeps that: the tool is told of each look by a call, so it has the
+ * address over a call anyway. Behind `comes_in` the task may be at another thread, and would go on in the group of whoever runs at the old one. So there
+ * each look asks anew. As `pionc` compiles this (-O2) GCC does no such thing, and `pion_aio_moved.py` looks at both. The `asm` is for clang: it knows no
+ * `noipa`, would see that such a function always answers the same, and ask only once. */
+static AWAY helm *helm_now(void) { helm *p = &t_helm; __asm__ volatile("" : "+r"(p)); return p; }
+static AWAY task **task_now(void) { task **p = &t_task; __asm__ volatile("" : "+r"(p)); return p; }
+static AWAY group **group_now(void) { group **p = &t_group; __asm__ volatile("" : "+r"(p)); return p; }
+static AWAY struct aside **aside_now(void) { struct aside **p = &t_aside; __asm__ volatile("" : "+r"(p)); return p; }
+#define t_helm (*helm_now())
+#define t_task (*task_now())
+#define t_group (*group_now())
+#define t_aside (*aside_now())
+#endif
 #define t_sched t_helm.sched
 #endif
 #ifdef __APPLE__

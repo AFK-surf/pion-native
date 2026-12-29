@@ -19,6 +19,14 @@
 #if defined(PION_AIO_BUILT_tsan) && !defined(__SANITIZE_THREAD__)
 #error "built with ThreadSanitizer, but this compiler does not say so in a way that is known here"
 #endif
+/* With any of them, UBSan too, of which GCC tells only since version 14. */
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define PION_AIO_CHECKED 1
+#elif defined(__has_feature)
+#if __has_feature(undefined_behavior_sanitizer)
+#define PION_AIO_CHECKED 1
+#endif
+#endif
 /* Everything takes longer: with one of these, and by the clock of `scripts/slow-machine.sh`, which says so itself. */
 #if (defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)) && !defined(PION_AIO_SLOW)
 #define PION_AIO_SLOW 1

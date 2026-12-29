@@ -39,6 +39,10 @@ COMPILERS = {"gcc-linux": ["gcc"], "gcc-linux-arm64": [os.environ.get("ARM64_CC"
 # On Linux a variable of the thread is reached in one way in a program, and in another in a library, for which `pionc` says -fPIC.
 COMPILERS |= {n + "-lib": [*COMPILERS[n], "-fPIC"] for n in ("gcc-linux", "gcc-linux-arm64")}
 COMPILERS |= {n + "-program": [*COMPILERS[n], "-ftls-model=local-exec"] for n in ("clang-x86_64-linux-gnu", "clang-aarch64-linux-gnu")}
+# With ThreadSanitizer, which is told of each look at memory by a call. So GCC keeps the address over a call on arm64, and then works it out before a wait already.
+TOLD = "gcc-linux-arm64-tsan"
+COMPILERS[TOLD] = [*COMPILERS["gcc-linux-arm64"], "-fsanitize=thread"]
+ATOMIC = {"broken_left", "broken_taken_out", "broken_taken_out_there"} # each atomic step is a call there, too, so these mistakes do not stand in the code
 # As `pionc` does, but where a jump goes has to stand in the code. The other two add only what this script reads: the line in the source that
 # something came from (`-g1`), and which places on the stack are the compiler's own.
 FLAGS = "-std=c11 -O2 -w -fno-jump-tables -g1 -fverbose-asm".split()
@@ -779,7 +783,7 @@ def main(args):
             except SystemExit as e: sys.exit(f"{n}: {e}")
             known = collections.Counter(plain(f) for f, _, whose, _ in uses if plain(f) in KNOWN and whose not in ERRNO)
             bad = [f"  {f}, {what}" for f, _, whose, what in uses if plain(f) not in ITS_OWN and (whose in ERRNO or plain(f) not in known)]
-            missed = broken - {plain(f) for f, _, whose, _ in uses if whose in ERRNO or "errno" not in f}
+            missed = broken - {plain(f) for f, _, whose, _ in uses if whose in ERRNO or "errno" not in f} - (ATOMIC if n == TOLD else set())
             failed |= bool(bad or missed)
             print(f"{n}: {many} functions wait, {len(bad)} uses that must not be" + "".join(f"; known: {k} in {f}" for f, k in known.items()), *bad, sep="\n")
             if missed: print(f"  NOT found: {', '.join(sorted(missed))}")

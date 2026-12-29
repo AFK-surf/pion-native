@@ -144,9 +144,7 @@ let groups : Map[Int, Group] = Map::new()
 ///| All nets of a size have the same group: it comes from fixed seeds, and an engine works on a copy of the roster.
 fn group_of(count : Int) -> Group {
   if groups.get(count) is Some(group) { return group }
-  let domain = seep_ok(seep::AppDomain::new(seep::SeepAppProfile::{
-    app_id: "seep-fs-host-tests", major_version: 1, invite_prefix: "SFST", legacy_invite_prefixes: [],
-  }))
+  let domain = seep_ok(seep::AppDomain::new(seep::SeepAppProfile::new("seep-fs-host-tests", 1, "SFST")))
   let ids : Array[seep::DeviceIdentity] = []
   for i in 0..<count { ids.push(seep_ok(seep::DeviceIdentity::generate(domain, noise(32, 1000 + i), noise(32, 2000 + i), noise(64, 3000 + i)))) }
   let key = noise(32, 4)

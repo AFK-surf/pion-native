@@ -103,6 +103,8 @@ at most 256 downloads at a time.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.2.13 | Pinned `seep` 0.5.8 | Requires `seep` >= 0.6.0 and aligns `pion-packages` pins to `88a03c4f` | Update dependencies together. |
+| 0.2.13 | The host retained out-of-order chunks to try to verify a completed stage without reading it back. | The host verifies completed multi-chunk stages from disk without retaining out-of-order chunks for verification. | Nothing. |
 | 0.2.12 | Multi-chunk downloads waited for a second disk job and read the stage back if chunks arrived slightly out of order. | The write job flushes its own batch, and a bounded reordering window lets the host verify and publish stages without reading them back. | Nothing. |
 | 0.2.12 | A new download flushed intermediate chunks separately and read the whole file back. | Workers share a barrier for partial writes, verified stages can publish directly, and remote moves can reuse existing files across projection batches. Recovery recognizes timestamps rounded down to Windows FILETIME precision. | Nothing. |
 | 0.2.11 | Pinned `seep` 0.5.4 and the previous `pion-packages` revision | Requires `seep` >= 0.5.5 and aligns `pion-packages` pins to `fb7a8d73` | Update dependencies together |

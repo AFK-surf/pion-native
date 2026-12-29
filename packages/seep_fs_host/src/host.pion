@@ -109,7 +109,6 @@ enum Purpose {
   PublishFor(Plan)
 }
 
-///| A contiguous prefix successfully written to a new stage by this process.
 ///| One synchronized folder. The owner of the engine hands it the storage effects (`handle`), gives
 ///| it time (`tick`) and steps the engine with the events it returns (`take_events`).
 pub struct Host {

@@ -6,6 +6,7 @@ Native runtime and HTTP transport for Seep.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.4.14 | Streaming HTTP exposed only non-success status and headers. | `HttpHop::send_stream_with_error_body` also returns up to 16 KiB of the error body. | Opt in when the status alone is insufficient. |
 | 0.4.13 | Pinned `seep` 0.5.8 and `seep_quic` 0.1.7 | Requires `seep` >= 0.6.0 and `seep_quic` >= 0.1.9 and aligns `pion-packages` pins to `88a03c4f` | Update dependencies together. |
 | 0.4.13 | An idle share receive reused its polling timeout for reading the rest of the packet and writing the reply. | Once application bytes arrive during an idle receive, the connection deadline extends to at least 5 seconds for the packet and its reply. | Nothing. |
 | 0.4.13 | `HttpHop` could reject some DNS names as special IP addresses and applied different HTTP/1.1 response header limits. | `HttpHop` uses `netaddr` to classify IP literals and applies one 64 KiB response header limit to buffered and streamed responses. | Use the same API. |

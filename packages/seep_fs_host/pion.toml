@@ -12,7 +12,7 @@ os = { std = true }
 fs_ops = { path = "../fs_ops" }
 sqlite = { path = "../sqlite" }
 udp = { path = "../udp" }
-seep = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "88a03c4f81fc79ab637476e0c7ab4559b64cc7e3", subdir = "packages/seep", version = ">= 0.6.0" }
-seep_fs = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "88a03c4f81fc79ab637476e0c7ab4559b64cc7e3", subdir = "packages/seep_fs", version = ">= 0.1.1" }
-dstate_sync = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "88a03c4f81fc79ab637476e0c7ab4559b64cc7e3", subdir = "packages/dstate_sync", version = ">= 0.4.0" }
-crypto_accel = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "88a03c4f81fc79ab637476e0c7ab4559b64cc7e3", subdir = "packages/crypto_accel", version = ">= 0.1.21" }
+seep = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "27f211348b8f4d8b09bf49f962165ad200e44d7d", subdir = "packages/seep", version = ">= 0.6.2" }
+seep_fs = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "27f211348b8f4d8b09bf49f962165ad200e44d7d", subdir = "packages/seep_fs", version = ">= 0.1.1" }
+dstate_sync = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "27f211348b8f4d8b09bf49f962165ad200e44d7d", subdir = "packages/dstate_sync", version = ">= 0.4.2" }
+crypto_accel = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "27f211348b8f4d8b09bf49f962165ad200e44d7d", subdir = "packages/crypto_accel", version = ">= 0.1.21" }

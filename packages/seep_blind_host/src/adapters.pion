@@ -1140,6 +1140,10 @@ pub fn S3BlindStore::get_range(
   host_result(recorded(self.last_err, fn() { self.get_range_op(name, offset, length) }))
 }
 
+fn s3_is_bucket_not_found(detail : String) -> Bool {
+  detail == "NoSuchBucket" || detail.starts_with("NoSuchBucket:")
+}
+
 fn S3BlindStore::get_range_op(
   self : S3BlindStore,
   name : String,
@@ -1155,9 +1159,6 @@ fn S3BlindStore::get_range_op(
     Ok(v) => v
     Err(e) => return Err(e)
   }
-  if view.status == 404 {
-    return Ok(None)
-  }
   match seep_s3::parse_get_object_response(view, range, 67108864L) {
     Ok(got) =>
     if got.satisfaction is seep_s3::RangeSatisfaction::Partial {
@@ -1165,6 +1166,7 @@ fn S3BlindStore::get_range_op(
     } else {
       Ok(Some(got.body))
     }
+    Err(seep_s3::S3Error::NotFound(404, detail)) if !s3_is_bucket_not_found(detail) => Ok(None)
     Err(e) => Err(s3_failure(e, view.status))
   }
 }
@@ -1188,7 +1190,7 @@ fn S3BlindStore::get_stream_op(
     Err(e) => return Err(local_failure(BlindHostError::S3(e)))
   }
   let headers = merge_extra_headers(hop_headers_from_s3(spec.headers), self.extra_headers)
-  let (res, attempts) = self.hop.send_stream_with_attempts(
+  let (res, attempts) = self.hop.send_stream_with_error_body(
     self.world,
     spec.method,
     spec.url,
@@ -1199,13 +1201,16 @@ fn S3BlindStore::get_stream_op(
   )
   blind_traffic_record(self.traffic, attempts)
   match res {
-    Ok(r) =>
-    if r.status == 404 {
-      Ok(false)
-    } else if r.status >= 200 && r.status < 300 {
-      Ok(true)
-    } else {
-      Err(status_failure(r.status, "S3 streaming GET failed"))
+    Ok((r, err_body)) => {
+      if r.status >= 200 && r.status < 300 {
+        return Ok(true)
+      }
+      let view = seep_s3::HttpResponseView::{ status: r.status, headers: s3_headers_from_hop(r.headers), body: err_body }
+      match seep_s3::parse_get_object_response(view, None, 67108864L) {
+        Err(seep_s3::S3Error::NotFound(404, detail)) if !s3_is_bucket_not_found(detail) => Ok(false)
+        Err(e) => Err(s3_failure(e, r.status))
+        Ok(_) => Err(status_failure(r.status, "S3 streaming GET failed"))
+      }
     }
     Err(e) => Err(local_failure(BlindHostError::Runtime(e)))
   }
@@ -1459,11 +1464,9 @@ fn s3_get_with_hop(
     traffic,
     fn(d : String) { seep_s3::get_object_request(cfg, name, None, d) },
   )?
-  if view.status == 404 {
-    return Ok(None)
-  }
   match seep_s3::parse_get_object_response(view, None, 67108864L) {
     Ok(got) => Ok(Some(got.body))
+    Err(seep_s3::S3Error::NotFound(404, detail)) if !s3_is_bucket_not_found(detail) => Ok(None)
     Err(e) => Err(s3_failure(e, view.status))
   }
 }

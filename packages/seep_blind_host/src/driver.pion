@@ -459,6 +459,12 @@ pub fn BlindHost::replica(self : BlindHost) -> seep::BlindReplica { self.replica
 pub fn BlindHost::collector(self : BlindHost) -> Option[seep::BlindCollector] { self.collector }
 pub fn BlindHost::state_db(self : BlindHost) -> BlindStateDb { self.db }
 pub fn BlindHost::epoch_id(self : BlindHost) -> Bytes { self.epoch_id }
+
+///| The current replica generation.
+pub fn BlindHost::generation(self : BlindHost) -> Int64 { self.replica.generation() }
+
+///| The last published sequence in this epoch.
+pub fn BlindHost::sequence(self : BlindHost) -> Int64 { self.replica.sequence() }
 pub fn BlindHost::needs_recheck(self : BlindHost) -> Bool { self.pending_recheck }
 
 ///| Drain pending row changes from both `BlindReplica` and `BlindCollector` and

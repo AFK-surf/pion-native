@@ -823,14 +823,16 @@ test('of RGB from the browser FFmpeg is told whether it was squashed, whatever t
   assert.equal((await told(null, false, { isSquashed: true }))[3], true);
 });
 
-test('the browser decodes a film of several ranges where it can decode each of them by itself', async () => {
+test('the browser decodes a film where it can decode each of its ranges by itself, and all of it with one set of headers', async () => {
   globalThis.VideoDecoder = class { static async isConfigSupported() { return { supported: true }; } };
   try {
-    const by = async (rangesStandAlone, more) => {
-      const config = await decoderFor({ codec: 'vp9', width: 288, height: 64, ...more }, { profile: 0, depth: 8, severalRanges: true, hidden: true, rangesStandAlone });
-      return config === null ? 'FFmpeg' : config.hidden && 'browser';
+    const by = async (rangesStandAlone, more, ranges = { severalRanges: true, hidden: true }) => {
+      const config = await decoderFor({ codec: 'vp9', width: 288, height: 64, ...more }, { profile: 0, depth: 8, ...ranges, rangesStandAlone });
+      return config === null ? 'FFmpeg' : config.hidden ? 'browser' : 'browser, nothing hidden';
     };
     assert.deepEqual([await by(true), await by(false), await by(false, { onlyBrowser: true })], ['browser', 'FFmpeg', 'browser']);
+    const one = { severalRanges: false, hidden: false };
+    assert.deepEqual([await by(true, {}, one), await by(false, {}, one)], ['browser, nothing hidden', 'FFmpeg']);
   } finally {
     delete globalThis.VideoDecoder;
   }

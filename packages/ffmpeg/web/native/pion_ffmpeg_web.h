@@ -42,7 +42,7 @@ int32_t pion_ffmpeg_web_last_why(char *out, int32_t cap);
 // of the input) the file has no longer all that the index of an MP4 or MOV file names (PION_FFMPEG_UNKNOWN: it has), and
 // when the last packet ends that FFmpeg's index of the stream has (us, likewise; PION_FFMPEG_UNKNOWN: it has none),
 // 1 if an edit list plays several ranges of a video track, 1 if the index has or may still add packets for decoding only,
-// and 1 if a browser can decode each of those ranges by itself.
+// and 1 if a browser can decode each of those ranges by itself, or all of the track where there is one, with this record alone.
 // Returns the length of the record; 0 = the stream has none.
 int64_t pion_ffmpeg_web_reader_config(int64_t reader, int32_t index, uint8_t **out, int64_t *info);
 

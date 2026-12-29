@@ -2581,7 +2581,7 @@ static int check_copied(const AVStream *in, AVPacket *p) {
     size_t n = 0;
     const uint8_t *headers = av_packet_get_side_data(p, AV_PKT_DATA_NEW_EXTRADATA, &n);
     const AVCodecParameters *par = in->codecpar;
-    if (headers != NULL && n == (size_t)par->extradata_size && memcmp(headers, par->extradata, n) == 0) {
+    if (headers != NULL && n == (size_t)par->extradata_size && (n == 0 || memcmp(headers, par->extradata, n) == 0)) {
         av_packet_side_data_remove(p->side_data, &p->side_data_elems, AV_PKT_DATA_NEW_EXTRADATA); // 0006-mov-edit-descriptions.patch
         headers = NULL;
     }
@@ -11629,14 +11629,23 @@ static int64_t missing_from(const reader_t *r, AVStream *st, int64_t *hidden) {
 // Each is read while the file is opened. No film that somebody cut has as many.
 #define MOST_STARTS 256
 
+// Whether the codec's headers, of which a browser gets the first ones alone, are the same for all of a track. Clips of
+// several encoders, joined as they are, have a sample description each.
+static int is_described_once(const reader_t *r, const AVStream *st) {
+    const MOVStreamContext *sc = is_container(r, "mov") ? st->priv_data : NULL;
+    for (int i = 1; sc != NULL && i < sc->stsd_count; i++) {
+        const int n = sc->extradata_size[0];
+        if (sc->extradata_size[i] != n || (n > 0 && memcmp(sc->extradata[i], sc->extradata[0], (size_t)n) != 0)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 // Whether a browser can decode each range of an edit list by itself. It refuses H.264 that does not begin with an IDR
-// picture, which the index does not tell from other key pictures. HEVC and the others start at each of theirs. It gets the
-// first configuration alone: clips of several encoders, joined as they are, have one each.
+// picture, which the index does not tell from other key pictures. HEVC and the others start at each of theirs.
 static int starts_anew(const reader_t *r, AVStream *st) {
     AVIOContext *io = r->fmt->pb;
-    if (((const MOVStreamContext *)st->priv_data)->stsd_count > 1) {
-        return 0;
-    }
     if (st->codecpar->codec_id != AV_CODEC_ID_H264) {
         return 1;
     }
@@ -11707,7 +11716,7 @@ int64_t pion_ffmpeg_web_reader_config(int64_t h, int32_t index, uint8_t **out, i
         info[8] = missing_from(r, r->fmt->streams[index], &info[11]);
         info[9] = indexed_until(r, r->fmt->streams[index]);
         info[10] = par->codec_type == AVMEDIA_TYPE_VIDEO && several_ranges(r, r->fmt->streams[index]);
-        info[12] = info[10] && starts_anew(r, r->fmt->streams[index]);
+        info[12] = is_described_once(r, r->fmt->streams[index]) && (!info[10] || starts_anew(r, r->fmt->streams[index]));
         n = par->extradata_size;
         if (n > 0) {
             *out = malloc((size_t)n);

@@ -1884,6 +1884,40 @@ static void test_transcode_copied(void) {
         CHECK(s.n >= 6 && s.level[0] == 5 && llabs(s.us[0]) <= 1000);
         unlink(out);
         unlink(multi);
+
+        // End-trimmed single-edit MP4 (trailing discarded GOPs): Transcoder whole copy into MP4 succeeds
+        // and ends at the edit's end (does not expose trailing discarded GOPs).
+        char trim_mp4[512], dup_mp4[512];
+        dress(small, at(trim_mp4, "t2_trim.mp4"), "mp4", 0, 1000000);
+        one_edit(trim_mp4, 200, 600);
+        EQ(tc_one(trim_mp4, 0, 0, (tc_out_t){.path = out, .video = "copy"}), 0);
+        tc_see(out, &s);
+        CHECK(s.n >= 14 && s.n <= 18 && llabs(s.us[0]) <= 1000);
+        free(s.pcm);
+        unlink(out);
+        unlink(trim_mp4);
+
+        // Multi-edit MP4 where edit 2 ends earlier in the media than edit 1 (so edit 2's trailing discarded
+        // packets are visible in edit 1): cutting edit 2 to EOF must keep `AV_PKT_FLAG_DISCARD` intact
+        // so the output ends at edit 2's end rather than running on into the discarded tail.
+        make_edits(small, at(multi, "t2_tail.mp4"), 300, 800, 200, 400);
+        EQ(tc_one(multi, 900, 0, (tc_out_t){.path = out, .video = "copy"}), 0);
+        tc_see(out, &s);
+        CHECK(s.n >= 7 && s.n <= 14); // edit 2 is 400 ms (10 frames), NOT 1400 ms to media EOF
+        free(s.pcm);
+        unlink(out);
+        unlink(multi);
+
+        // MP4 with no edit list and a 0-delta `stts` duplicate DTS: Transcoder copies cleanly into MP4.
+        make_frames(at(dup_mp4, "t2_dup.mp4"),
+                    NAMES("mp4\0\0mpeg4\0\0g=10\nbf=0\nqmax=4\nsc_threshold=1000000000\n\0\0"), 2000000, 40);
+        dup_dts_stts(dup_mp4);
+        EQ(tc_one(dup_mp4, 0, 0, (tc_out_t){.path = out, .video = "copy"}), 0);
+        tc_see(out, &s);
+        EQ(s.n, 40);
+        free(s.pcm);
+        unlink(out);
+        unlink(dup_mp4);
     }
 
     // Asked for what a copy cannot do.

@@ -6925,6 +6925,72 @@ static void two_edits(const char *path, int at_ms, int first_ms, int from_ms, in
 }
 
 // Two pieces of the pictures of `whole` as an MP4 that still has what lies around them.
+// Rewrites a 2-entry `elst` (from `dress(..., 1000000)`) into a single edit `[at_ms..at_ms+len_ms]`.
+static void one_edit(const char *path, int at_ms, int len_ms) {
+    int64_t len = 0;
+    uint8_t *raw = slurp(path, &len);
+    uint8_t *moov = find_box(raw, len, "moov");
+    uint8_t *mvhd = find_box(moov, raw + len - moov, "mvhd");
+    uint8_t *trak = find_box(moov, raw + len - moov, "trak");
+    uint8_t *edts = find_box(trak, raw + len - trak, "edts");
+    uint8_t *elst = find_box(edts, raw + len - edts, "elst");
+    uint8_t *mdhd = find_box(trak, raw + len - trak, "mdhd");
+    CHECK(elst[0] == 0 && elst[7] == 2 && mvhd[0] == 0 && mdhd[0] == 0);
+    int64_t m_scale = read_be32(mvhd + 12), t_scale = read_be32(mdhd + 12);
+    int64_t begin = read_be32(elst + 24);
+    write_be32(elst + 8, len_ms * m_scale / 1000);
+    write_be32(elst + 12, begin + at_ms * t_scale / 1000);
+    write_be32(elst + 16, 0x00010000u);
+    elst[7] = 1;
+    write_be32(moov - 8, read_be32(moov - 8) - 12);
+    write_be32(trak - 8, read_be32(trak - 8) - 12);
+    write_be32(edts - 8, read_be32(edts - 8) - 12);
+    write_be32(elst - 8, read_be32(elst - 8) - 12);
+    size_t cut = (size_t)(elst + 20 - raw);
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL && fwrite(raw, 1, cut, f) == cut &&
+          fwrite(raw + cut + 12, 1, (size_t)len - cut - 12, f) == (size_t)len - cut - 12 && fclose(f) == 0);
+    free(raw);
+}
+
+// Rewrites a single-entry `stts` (`N * delta`) in a video-only MP4 with no `edts` into three entries
+// `(10 * delta, 1 * 0, (N - 11) * delta)` so two pictures share a decode time without any edit list.
+static void dup_dts_stts(const char *path) {
+    int64_t len = 0;
+    uint8_t *raw = slurp(path, &len);
+    uint8_t *moov = find_box(raw, len, "moov");
+    uint8_t *trak = find_box(moov, raw + len - moov, "trak");
+    uint8_t *mdia = find_box(trak, raw + len - trak, "mdia");
+    uint8_t *minf = find_box(mdia, raw + len - mdia, "minf");
+    uint8_t *stbl = find_box(minf, raw + len - minf, "stbl");
+    uint8_t *stts = find_box(stbl, raw + len - stbl, "stts");
+    CHECK(stts[0] == 0 && read_be32(stts + 4) == 1);
+    uint32_t count = read_be32(stts + 8), delta = read_be32(stts + 12);
+    CHECK(count > 12 && delta > 0);
+    // Keep `stco` valid when `moov` sits before `mdat`; `make_frames` puts `moov` at the end.
+    uint8_t *mdat = find_box(raw, len, "mdat");
+    CHECK(mdat < moov);
+    write_be32(moov - 8, read_be32(moov - 8) + 16);
+    write_be32(trak - 8, read_be32(trak - 8) + 16);
+    write_be32(mdia - 8, read_be32(mdia - 8) + 16);
+    write_be32(minf - 8, read_be32(minf - 8) + 16);
+    write_be32(stbl - 8, read_be32(stbl - 8) + 16);
+    write_be32(stts - 8, read_be32(stts - 8) + 16);
+    write_be32(stts + 4, 3);
+    write_be32(stts + 8, 10);
+    write_be32(stts + 12, delta);
+    uint8_t extra[16];
+    write_be32(extra + 0, 1);
+    write_be32(extra + 4, 0);
+    write_be32(extra + 8, count - 11);
+    write_be32(extra + 12, delta);
+    size_t ins = (size_t)(stts + 16 - raw);
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL && fwrite(raw, 1, ins, f) == ins && fwrite(extra, 1, 16, f) == 16 &&
+          fwrite(raw + ins, 1, (size_t)len - ins, f) == (size_t)len - ins && fclose(f) == 0);
+    free(raw);
+}
+
 static void make_edits(const char *whole, const char *path, int at_ms, int first_ms, int from_ms, int second_ms) {
     char alone[512];
     int64_t actual = 0, h = remuxer(at(alone, "alone.ts"), PION_FFMPEG_COPY_VIDEO);
@@ -7308,6 +7374,98 @@ static void test_edits(void) {
             CHECK(no == NULL);
         }
         unlink(base_mp4);
+
+        // 6) End-trimmed single-edit B-frame MP4 (phone/QuickTime trim): trailing discarded GOPs are
+        // dropped cleanly when copied whole into MP4 and MKV (not refused as inter-edit hidden frames).
+        {
+            char trim_mp4[512];
+            dress(v, at(trim_mp4, "one_trim.mp4"), "mp4", 0, 1000000);
+            one_edit(trim_mp4, 200, 800); // 20..22 visible frames out of 60; trailing 2+ GOPs discarded
+            h = remuxer(at(out, "one_trim_out.mp4"), PION_FFMPEG_COPY_VIDEO);
+            EQ(add(h, trim_mp4, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+            EQ(actual, 0);
+            EQ(run(h), 0);
+            EQ(pion_ffmpeg_remux_close(h), 0);
+            int64_t r = reader(out, 1, 0);
+            CHECK(r > 0);
+            int npic = 0, grey = 0;
+            uint8_t red[4];
+            for (; picture(r, rinfo, &grey, red); npic++) {}
+            CHECK(npic >= 19 && npic <= 24);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+            unlink(out);
+
+            h = remuxer(at(out, "one_trim_out.mkv"), PION_FFMPEG_COPY_VIDEO);
+            EQ(add(h, trim_mp4, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+            CHECK(actual < 0);
+            EQ(run(h), 0);
+            EQ(pion_ffmpeg_remux_close(h), 0);
+            r = reader(out, 1, 0);
+            CHECK(r > 0);
+            npic = 0;
+            for (; picture(r, rinfo, &grey, red); npic++) {}
+            CHECK(npic >= 24 && npic <= 30); // opening preroll + 20 visible + at most 3 B-ref, NOT all 60
+            EQ(pion_ffmpeg_reader_close(r), 0);
+            unlink(out);
+            unlink(trim_mp4);
+        }
+
+        // 7) Hidden opening with a visible keyframe at 0: whole copy into MP4 hides it (30 frames, starts 0);
+        // whole copy into MKV/TS starts at the hidden opening and reports starts < 0 (never 40 frames with starts 0).
+        {
+            char raw40[512], open_mp4[512];
+            make_frames(at(raw40, "open40.mp4"),
+                        NAMES("mp4\0\0mpeg4\0\0g=10\nbf=0\nqmax=4\nsc_threshold=1000000000\n\0\0"), 2000000, 40);
+            dress(raw40, at(open_mp4, "open_hid.mp4"), "mp4", 0, 1000000);
+            one_edit(open_mp4, 390, 1210); // edit starts just before keyframe 10: 10 hidden frames + visible keyframe at 0
+
+            h = remuxer(at(out, "open_out.mp4"), PION_FFMPEG_COPY_VIDEO);
+            EQ(add(h, open_mp4, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+            EQ(actual, 0);
+            EQ(run(h), 0);
+            EQ(pion_ffmpeg_remux_close(h), 0);
+            int64_t r = reader(out, 1, 0);
+            CHECK(r > 0);
+            int npic = 0, grey = 0;
+            uint8_t red[4];
+            for (; picture(r, rinfo, &grey, red); npic++) {}
+            EQ(npic, 30);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+            unlink(out);
+
+            const char *exts[2] = {"open_out.mkv", "open_out.ts"};
+            for (int e = 0; e < 2; e++) {
+                h = remuxer(at(out, exts[e]), PION_FFMPEG_COPY_VIDEO);
+                EQ(add(h, open_mp4, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+                CHECK(actual <= -350000 && actual >= -410000);
+                EQ(run(h), 0);
+                EQ(pion_ffmpeg_remux_close(h), 0);
+                r = reader(out, 1, 0);
+                CHECK(r > 0);
+                npic = 0;
+                for (; picture(r, rinfo, &grey, red); npic++) {}
+                EQ(npic, 40);
+                EQ(pion_ffmpeg_reader_close(r), 0);
+                unlink(out);
+            }
+            unlink(open_mp4);
+
+            // 8) MP4 with no edit list (`edts`) and two frames sharing a DTS (0-delta `stts` entry):
+            // must copy cleanly into MP4, not be refused as `COPY_EDITS`.
+            dup_dts_stts(raw40);
+            h = remuxer(at(out, "dup_dts_out.mp4"), PION_FFMPEG_COPY_VIDEO);
+            EQ(add(h, raw40, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+            EQ(run(h), 0);
+            EQ(pion_ffmpeg_remux_close(h), 0);
+            r = reader(out, 1, 0);
+            CHECK(r > 0);
+            npic = 0;
+            for (; picture(r, rinfo, &grey, red); npic++) {}
+            EQ(npic, 40);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+            unlink(out);
+            unlink(raw40);
+        }
     }
     unlink(v);
     unlink(edits);

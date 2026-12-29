@@ -3785,6 +3785,162 @@ static void test_fiber_opens(int64_t io) {
   }
   pion_aio_test_gap(NULL);
 }
+/* Whoever closes a file does that by itself. Only where it is known to take long another thread does it for a task, and the others go on meanwhile (`may_drag`). What just lets go of a
+ * file closes it by itself in any case. */
+enum { TO_READ, TO_READ_GONE, NEW, CHANGED, NEW_GONE, LARGE_GONE, WAS_LARGE_GONE, BATCHED_GONE, OLD_EMPTIED, CLOSINGS };
+enum { ONE_PAGE = 4096, ONE_MIB = 1 << 20 };
+static const struct { int had, write, puts, gone, drags; } g_closings[CLOSINGS] = { /* so much was there; how it is opened; so much is written; it is deleted then; another thread closes it */
+  [TO_READ] = {ONE_MIB, 0, 0, 0, 0},
+  [TO_READ_GONE] = {ONE_MIB, 0, 0, 1, 0},
+  [NEW] = {0, 3, ONE_MIB, 0, 0},
+  [CHANGED] = {ONE_MIB, 1, ONE_MIB, 0, 0},
+  [NEW_GONE] = {0, 3, ONE_PAGE, 1, 0},
+  [LARGE_GONE] = {0, 3, ONE_MIB, 1, 1},
+  [WAS_LARGE_GONE] = {ONE_MIB, 1, ONE_PAGE, 1, 1},
+  [BATCHED_GONE] = {0, 3, ONE_MIB, 1, 1},
+  [OLD_EMPTIED] = {ONE_PAGE, 3, ONE_PAGE, 0, 1}};
+enum { CLOSES_IT, CLOSES_CANCELED, DROPS_IT };
+static struct { _Atomic int64_t by, io, id; _Atomic int times, over; } g_closer;
+static void *shuts_that(void *io) { IS(pion_aio_shutdown(*(int64_t *)io), 0); return NULL; }
+static void is_closed(int32_t at) {
+  int64_t io = atomic_load(&g_closer.io);
+  pthread_t t;
+  if (at == 39 && io) CHECK(!pthread_create(&t, NULL, shuts_that, &io) && !pthread_join(t, NULL));
+  if (at != 38) return;
+  atomic_store(&g_closer.by, this_thread());
+  atomic_fetch_add(&g_closer.times, 1);
+  if (this_thread() != atomic_load(&g_opener)) UNTIL(atomic_load(&g_others_go));
+}
+#ifdef __linux__
+static struct statx says_of(const char *name) {
+  struct statx x;
+  CHECK(!statx(AT_FDCWD, name, 0, STATX_BASIC_STATS | STATX_BTIME, &x));
+  return x;
+}
+/* It was changed later than in the tick of the system's clock in which it was made. Else nobody can tell it from a new one. */
+static int is_old(const char *name) {
+  struct statx x = says_of(name);
+  return x.stx_btime.tv_sec != x.stx_ctime.tv_sec || x.stx_btime.tv_nsec != x.stx_ctime.tv_nsec;
+}
+/* Whether another thread is to close a file that was just opened. */
+static int is_to_drag(const char *name, int kind) {
+  struct statfs fs;
+  CHECK(!statfs(name, &fs));
+  const uint32_t type = (uint32_t)fs.f_type;
+  const int write = g_closings[kind].write, drags = g_closings[kind].drags;
+  if (type == 0x6969 || type == 0xff534d42 || type == 0xfe534d42 || type == 0x65735546) return 1; /* NFS, SMB of both kinds, FUSE */
+  if (type == 0x01021994 /* TMPFS_MAGIC */) return drags && kind != OLD_EMPTIED;
+  if (write && !(says_of(name).stx_attributes_mask & 0x40 /* STATX_ATTR_NODUMP */)) return 1; /* it lies on another machine, for all that the library knows */
+  return drags || (write == 3 && is_old(name)); /* not each file system says when one was made */
+}
+#else
+#define is_old(name) 1
+#define is_to_drag(name, kind) (g_closings[kind].write != 0)
+#endif
+static void puts_there(int64_t io, int64_t f, const uint8_t *p, int n, int batched) {
+  if (!n) return;
+  if (!batched) { IS(pion_aio_write_at(io, f, 0, p, n), 0); return; }
+  int64_t b = pion_aio_batch_open(io, 1, n), h = buf_of(b);
+  IS(pion_aio_batch_copy_in(b, h, 0, p, n), 0);
+  CHECK(pion_aio_batch_submit(b, PION_AIO_WRITE, f, h, 0, n, 0, 0) > 0);
+  IS(one(b).res, 0);
+  pion_aio_batch_close(b);
+}
+static int64_t to_close(int64_t io, int64_t of, int kind, int *late) {
+  static uint8_t much[ONE_MIB];
+  const int had = g_closings[kind].had, write = g_closings[kind].write;
+  char name[320];
+  snprintf(name, sizeof name, "%s.closed", g_path);
+  int32_t len = (int32_t)strlen(name);
+  int64_t f;
+  for (int i = 0; i < ONE_MIB; i++) much[i] = (uint8_t)((unsigned)i * 2654435761u >> 13); /* nothing that a file system could make less of */
+  (void)on_path(io, PION_AIO_DELETE_FILE, name, "", NULL);
+  if (had) {
+    CHECK((f = pion_aio_open_file(of, name, len, 0, 3)) > 0);
+    IS(pion_aio_write_at(of, f, 0, much, had), 0);
+    while (write && !is_old(name)) {
+      IS(pion_aio_sleep(io, 1), 0);
+      IS(pion_aio_write_at(of, f, 0, much, 1), 0);
+    }
+    pion_aio_close(of, f);
+  }
+  CHECK((f = pion_aio_open_file(of, name, len, 0, write)) > 0);
+  *late = is_to_drag(name, kind);
+  puts_there(of, f, much, g_closings[kind].puts, kind == BATCHED_GONE);
+  if (g_closings[kind].gone) IS(on_path(io, PION_AIO_DELETE_FILE, name, "", NULL), 0);
+  return f;
+}
+/* Returns whether another thread did it. */
+static int is_closed_by_other(int64_t of, int64_t f, int how) {
+  atomic_store(&g_closer.times, 0);
+  atomic_store(&g_opener, this_thread());
+  atomic_store(&g_others_go, 0);
+  if (how == DROPS_IT) pion_aio_close(of, f);
+  else pion_aio_close_file(of, f);
+  IS(atomic_load(&g_closer.times), 1); /* and it is not back before that is done */
+  IS(pion_aio_is_open(f), 0);
+  int other = atomic_load(&g_closer.by) != atomic_load(&g_opener);
+  CHECK(!other || atomic_load(&g_others_go));
+  return other;
+}
+static void closes_files(fjob *j) {
+  while (!atomic_load(&g_closer.id)) IS(pion_aio_sleep(j->io, 1), 0); /* with several cores it may be under way before whoever began it knows its number */
+  for (int kind = j->nth == CLOSES_CANCELED ? LARGE_GONE : 0; kind < CLOSINGS; kind++) {
+    int late;
+    int64_t f = to_close(j->io, j->io, kind, &late);
+#ifndef _WIN32
+    int fds = count_fds();
+#endif
+    if (j->nth == CLOSES_CANCELED) pion_aio_task_cancel(atomic_load(&g_closer.id));
+    int32_t before = pion_aio_test_asides();
+    late &= j->nth != DROPS_IT;
+    IS(is_closed_by_other(j->io, f, j->nth), late);
+    IS(pion_aio_test_asides() - before, late);
+#ifndef _WIN32
+    IS(count_fds(), fds - 1);
+#endif
+    if (j->nth != CLOSES_CANCELED) continue;
+    IS(pion_aio_check(j->io), PION_AIO_E_CANCELED); /* told now */
+    break;
+  }
+  atomic_store(&g_closer.over, 1);
+}
+/* A file of another `Io`, which is shut down once it is settled that a thread of that one closes the file. So nobody is left to do it, and the task does. */
+static void closes_anothers(fjob *j) {
+  int late;
+  int64_t of = pion_aio_open(PION_AIO_FIBERS, 4), f;
+  CHECK(of > 0);
+  f = to_close(j->io, of, LARGE_GONE, &late);
+  atomic_store(&g_closer.io, of);
+  IS(is_closed_by_other(of, f, CLOSES_IT), 0);
+  IS(pion_aio_backend(of), PION_AIO_E_CLOSED);
+  atomic_store(&g_closer.io, 0);
+  atomic_store(&g_closer.over, 1);
+}
+static void do_go_on(fjob *j) {
+  while (!atomic_load(&g_closer.over)) {
+    atomic_store(&g_others_go, 1);
+    IS(pion_aio_sleep(j->io, 1), 0);
+  }
+}
+static void test_fiber_closes(int64_t io) {
+  int late;
+  pion_aio_test_gap(is_closed);
+  for (int how = CLOSES_IT; how <= DROPS_IT + 1; how++) {
+    fjob j[2] = {{.f = how > DROPS_IT ? closes_anothers : closes_files, .io = io, .nth = how}, {.f = do_go_on, .io = io}};
+    atomic_store(&g_closer.over, 0);
+    atomic_store(&g_closer.id, 0);
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < 2; i++) fgo(&j[i]);
+    atomic_store(&g_closer.id, j[0].id);
+    pion_aio_group_exit();
+  }
+  int64_t f = to_close(io, io, LARGE_GONE, &late);
+  int32_t before = pion_aio_test_asides();
+  IS(is_closed_by_other(io, f, CLOSES_IT), 0); /* a thread without tasks may wait */
+  IS(pion_aio_test_asides(), before);
+  pion_aio_test_gap(NULL);
+}
 /* Once a change of names has begun it is not broken off, so a cancel never hides that it was made. */
 static void makes_dir(fjob *j) {
   while (j->got == 0) {
@@ -3823,6 +3979,7 @@ static void test_fiber_calls(int64_t io) {
   }
   test_fiber_names_whole(io);
   test_fiber_opens(io);
+  test_fiber_closes(io);
   for (int i = 0; i < 20; i++) {
     int64_t s = udp_at(io, "127.0.0.1", a);
     fjob w = {.f = waits_for_datagram, .io = io, .a = s};

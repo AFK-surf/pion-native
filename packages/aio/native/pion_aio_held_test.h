@@ -837,6 +837,35 @@ static void test_held_blocking(void) {
   pion_aio_test_hands(-1, &made);
   IS(pion_aio_shutdown(io), 0);
 }
+/* The system takes its time to close a file, and this task does that by itself, as one does that just lets go of it: that is as with anything else that the library knows nothing of. */
+static void is_closed_slowly(int32_t at) { if (at == 38) UNTIL(atomic_load(&g_alone.set)); }
+static void lets_go_of_file(fjob *j) {
+  for (int way = 0; way < 2; way++) {
+    int64_t f = pion_aio_open_file(j->io, g_path, (int32_t)strlen(g_path), 0, 0);
+    CHECK(f > 0);
+    atomic_store(&g_alone.set, 0);
+    if (way) pion_aio_close_file(j->io, f);
+    else pion_aio_close(j->io, f);
+    CHECK(atomic_load(&g_alone.set));
+  }
+  atomic_store(&g_alone.over, 1);
+}
+static void sets_it_again(fjob *j) {
+  while (!atomic_load(&g_alone.over)) {
+    atomic_store(&g_alone.set, 1);
+    IS(pion_aio_sleep(j->io, 1), 0);
+  }
+}
+static void test_held_closes(void) {
+  int64_t io = held_open(1);
+  fjob j[2] = {{.f = lets_go_of_file, .io = io}, {.f = sets_it_again, .io = io}};
+  pion_aio_test_gap(is_closed_slowly);
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 2; i++) fgo(&j[i]);
+  pion_aio_group_exit();
+  pion_aio_test_gap(NULL);
+  IS(pion_aio_shutdown(io), 0);
+}
 /* The tasks of an Io with one core that a program asks for by name count for their thread. When one of `held_open` opens such a group nothing
  * can leave that thread any more, whether one of them computes or waits while it is bound. The other thread is held up all the while,
  * and those there go on elsewhere: so this one was looked at as often. */
@@ -1968,7 +1997,7 @@ static void test_held_looks(int how) {
 /* ---- What asks the system first ----
  * Most calls find their answer at once, and a thread woken for the others takes as long as twenty of them. So one that is bound comes in with those and
  * gives them away right before it waits, once: what it waits for here one of them brings. */
-enum { DOES_RECV, DOES_RECEIVE_FROM, DOES_ACCEPT, DOES_SEND, DOES_SEND_TO, DOES_READ, DOES_WRITE, DOES_OPEN, DOES_RECV_FAKE, DOES };
+enum { DOES_RECV, DOES_RECEIVE_FROM, DOES_ACCEPT, DOES_SEND, DOES_SEND_TO, DOES_READ, DOES_WRITE, DOES_OPEN, DOES_CLOSE, DOES_RECV_FAKE, DOES };
 enum { IS_THERE, HAS_NO_TIME, IS_BROUGHT, BY_ONE_THAT_STAYS, WITH_NO_THREAD, IS_LATE, IS_CANCELED, IS_CLOSED, ENDINGS };
 enum { PIECE = 4096, AT_A_TIME = 1 << 16 };
 static struct {
@@ -1983,6 +2012,7 @@ static int can_end(int call, int how) {
   if (call == DOES_RECV_FAKE) return how == IS_CLOSED; /* nothing else ends its wait, and it knows no task of another `Io` */
   if (call == DOES_READ || call == DOES_WRITE) return how != HAS_NO_TIME && how < IS_LATE;
   if (call == DOES_OPEN) return how >= IS_BROUGHT && how < IS_LATE; /* to write; and to read `OPENS_ON` */
+  if (call == DOES_CLOSE) return how != HAS_NO_TIME && how < IS_LATE;
 #ifdef _WIN32
   if (call == DOES_SEND_TO) return how == IS_THERE; /* there is always room */
 #endif
@@ -1998,6 +2028,7 @@ static int32_t calls_it(int call, int how, int64_t ms) {
     case DOES_READ: return pion_aio_read_at(g_call.io, g_call.h, 0, g_call.p, how == IS_THERE ? 1 : PIECE);
     case DOES_WRITE: return pion_aio_write_at(g_call.io, g_call.h, 0, g_call.much, how == IS_THERE ? 1 : AT_A_TIME + 1);
     case DOES_OPEN: g_call.came = pion_aio_open_file(g_call.io, g_path, (int32_t)strlen(g_path), 0, 1); return g_call.came > 0 ? 1 : (int32_t)g_call.came;
+    case DOES_CLOSE: pion_aio_close_file(g_call.io, g_call.h); return 1;
     default: return pion_aio_recv(g_call.io, g_call.h, g_call.p, 1, ms);
   }
 }
@@ -2072,7 +2103,7 @@ static void brings_it(fjob *j) {
 }
 static void one_asks(int call, int how, int by) {
   int64_t io = held_open(1), of = io, l; /* anew, see `test_held_spins` */
-  int stay = how == BY_ONE_THAT_STAYS;
+  int stay = how == BY_ONE_THAT_STAYS, late;
   if (stay) of = (pion_aio_open)(PION_AIO_FIBERS, 10, 1);
   if (call == DOES_RECV_FAKE) of = pion_aio_fake_open(NULL, 0, 1);
   CHECK((g_call.io = of) > 0);
@@ -2084,6 +2115,7 @@ static void one_asks(int call, int how, int by) {
   switch (call) {
     case DOES_RECEIVE_FROM: case DOES_SEND_TO: g_call.h = udp_at(of, "127.0.0.1", g_call.at); break;
     case DOES_READ: case DOES_WRITE: case DOES_OPEN: g_call.h = pion_aio_open_file(of, g_path, (int32_t)strlen(g_path), call == DOES_READ && how != IS_THERE, call == DOES_WRITE); break;
+    case DOES_CLOSE: g_call.h = to_close(of, of, how == IS_THERE ? TO_READ : LARGE_GONE, &late); break;
     case DOES_RECV_FAKE: g_call.h = pion_aio_fake_conn(of, -1); IS(pion_aio_fake_feed(of, g_call.h, 2, NULL, 0, 0), 0); break;
     default:
       CHECK((l = pion_aio_listen(of, "127.0.0.1", 9, 0)) > 0);
@@ -3813,6 +3845,7 @@ static void test_held_ways(void) {
   RUN(test_held_called_twice());
   RUN(test_held_called_late());
   RUN(test_held_blocking());
+  RUN(test_held_closes());
   RUN(test_held_counts());
   RUN(test_held_beside());
   RUN(test_held_own(1));

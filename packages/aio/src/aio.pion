@@ -49,6 +49,7 @@ extern "C" fn pion_aio_udp_open(io : Int64, host : Ptr, host_len : Int, port : I
 extern "C" fn pion_aio_send_to(io : Int64, socket : Int64, data : Ptr, len : Int, to : Ptr, timeout_ms : Int64) -> Int
 extern "C" fn pion_aio_receive_from(io : Int64, socket : Int64, into : Ptr, len : Int, out : Ptr, timeout_ms : Int64) -> Int
 extern "C" fn pion_aio_close(io : Int64, handle : Int64) -> Unit
+extern "C" fn pion_aio_close_file(io : Int64, file : Int64) -> Unit
 extern "C" fn pion_aio_own(handle : Int64, out : Ptr) -> Unit
 extern "C" fn pion_aio_batch_keep(batch : Int64, op : Int64, place : Ptr) -> Unit
 extern "C" fn pion_aio_give(obj : Int64, out : Ptr) -> Unit
@@ -642,7 +643,7 @@ pub struct Conn {
   priv h : Int64
 }
 
-/// An open file. `Send`. It closes when nobody has it any more; `Io::close_file` closes it earlier.
+/// An open file. `Send`. It closes when nobody has it any more; `Io::close_file` closes it earlier, and is the better way for one that was written.
 #derive(Eq)
 pub struct File {
   priv h : Int64
@@ -845,9 +846,12 @@ pub fn Io::close_listener(self : Io, l : Listener) -> Unit {
   unsafe { pion_aio_close(self.h, l.h) }
 }
 
-/// As `Io::close`, but reads and writes that are under way still run to their end.
+/// Closes a file. The handle is over at once, for everybody. Reads and writes that are under way still run to their end, and the last
+/// of them closes the file itself. For some files that takes the system long: with `Fibers` a thread of the library does it then, and
+/// the other tasks go on. Where a file goes out of use without this call, they may have to wait.
 pub fn Io::close_file(self : Io, f : File) -> Unit {
-  unsafe { pion_aio_close(self.h, f.h) }
+  unsafe { pion_aio_close_file(self.h, f.h) }
+  let _ = f.h
 }
 
 /// The file as it is now: how long it is, and when it was changed. For a name, see `Io::stat_file`.

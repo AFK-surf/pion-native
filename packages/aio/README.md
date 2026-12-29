@@ -124,6 +124,7 @@ fn echo(io : aio::Io, c : aio::Conn) -> Unit {
 
 **Nothing has to be closed.** A connection, a listener or a file closes when nobody has it any more: no variable, no task, no
 list, no operation under way. So an early `return` or `?` leaves nothing open. `io.close(c)` closes it earlier, for everybody.
+Close a file that you wrote with `io.close_file(f)`: [that can take long](#fibers).
 
 Several things at once, and when one fails, the others stop:
 
@@ -200,7 +201,7 @@ pub fn save(io : aio::Io, dir : String, data : Bytes) -> Result[Unit, aio::IoErr
 
 `delete_file`, `delete_dir`, `rename`, `create_dir`, `create_dir_path` (with all above it), `stat_file` and `list_dir` take a
 path: absolute, or from where the program runs. `stat(f)` asks about a file that is open. Once one of these has begun, a
-cancel does not break it off. With `Fibers` they do not hold up the other tasks, nor does `open_file` (after 0.15.0).
+cancel does not break it off. With `Fibers` they do not hold up the other tasks, nor do `open_file` and `close_file` (after 0.15.0).
 
 ## Addresses and datagrams
 
@@ -490,6 +491,16 @@ own `Channel`, `Mutex`, `scope` and `sleep_ms`. On Linux and macOS, `Auto` takes
   those threads at most, for all its files and names together. So no more than 32 files are opened at a time that way, however many tasks
   ask for one. And while 32 tasks wait for a server that does not answer, whatever else needs such a thread waits too, also for a file on
   this machine. So give the files of such a server an `Io` of their own.
+- To close a file can take long as well. Where that is known `io.close_file(f)` has one of those threads do it (after
+  0.15.0). On Linux that is any file on NFS, SMB or FUSE, since the server is asked; one that had something in it before
+  `truncate=true` emptied it, which ext4, XFS and Btrfs write to the disk then (on a machine of GitHub's 128 MiB took half a
+  second, 4 KiB up to 60 ms); one opened with `write` where the system does not say that it lies on this machine, as on FAT;
+  and one of 256 KiB or more that was opened with `write` and deleted since. On macOS and Windows nothing tells that before,
+  so it is each one opened with `write`. Any other one the task closes itself, in some µs. The way to that thread and back is
+  the price: a task that did nothing but empty small files and write them anew, one after the other, got 9 % fewer done on
+  ext4, 18 % on Windows. A file that is not closed that way, but by the last one that lets go of it, is closed by that one's
+  own thread, whatever file it is. Until then the others there wait, for some 40 ms at most where
+  [another thread goes on with them](#a-task-that-keeps-its-thread).
 - A task has its stack from its first step to its last, so ten thousand that never wait need one, for all of them. Whoever
   starts a task may let others go first, once 64 it started have not begun.
   A thread keeps up to 64 idle stacks once others have gone unused for a while. What else is left of a task that is over, some 0.5 KB,
@@ -998,7 +1009,8 @@ of the releases 0.17.0 and 0.17.1 does not compile on Linux.
 - A client that gives up before it is accepted is skipped.
 - A connection, listener or file closes with the last one who has it; an operation of a batch and its event count, too.
 - `close` never waits. The handle is over at once, calls under way on it end with `Closed`, and the descriptor is closed
-  by the last one that uses it. File reads and writes under way finish.
+  by the last one that uses it. File reads and writes under way finish. `close_file` may have to wait for the disk or a server
+  ([more](#fibers)).
 - Every handle carries a generation: one that is over answers `Closed` or `StaleBuffer`, and never reaches something
   newer.
 

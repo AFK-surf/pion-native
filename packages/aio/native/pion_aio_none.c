@@ -97,6 +97,7 @@ int32_t pion_aio_receive_from(int64_t io, int64_t socket, void *into, int32_t le
   return NO;
 }
 void pion_aio_close(int64_t io, int64_t handle) { (void)io, (void)handle; }
+void pion_aio_close_file(int64_t io, int64_t file) { (void)io, (void)file; }
 void pion_aio_own(int64_t handle, void *out) { (void)handle, (void)out; }
 void pion_aio_batch_keep(int64_t batch, int64_t op, void *place) { (void)batch, (void)op, (void)place; }
 void pion_aio_give(int64_t obj, void *out) { (void)obj, (void)out; }

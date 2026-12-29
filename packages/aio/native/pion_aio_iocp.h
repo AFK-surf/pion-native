@@ -485,7 +485,7 @@ static int open_listener(io_t *io, const struct sockaddr *a, int len) {
   return fd;
 }
 /* `*direct`: 0 no, 1 past the cache, 2 also on the port, so that a batch needs no thread for a read. */
-static int open_path(io_t *io, const char *name, int write, int *direct) {
+static int open_path(io_t *io, const char *name, int write, int *direct, uint8_t *drags) {
   WCHAR w[4096];
   if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, w, 4096)) return INVALID;
   HANDLE f = CreateFileW(w, GENERIC_READ | (write ? GENERIC_WRITE : 0), FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
@@ -507,6 +507,7 @@ static int open_path(io_t *io, const char *name, int write, int *direct) {
   if (*direct && (io->mode == PION_AIO_IOCP || io->mode == PION_AIO_FIBERS) && SetFileCompletionNotificationModes(f, FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) &&
       CreateIoCompletionPort(f, io->port, 0, 0))
     *direct = 2;
+  if (write) *drags = DRAGS;
   return (int)(intptr_t)f;
 }
 static int64_t size_of(slot *s) {

@@ -174,7 +174,7 @@ static void test_fork_own(void) {
 }
 
 /* The threads that an `Io` has for files and names are not there, and to wait there ends the child (`test_fork_tasks`). So what goes to one of these elsewhere the
- * task does by itself there: a file to open, a write behind one that waited, `sync` and each name. So does it what a direct file is asked, for which it would wait
+ * task does by itself there: a file to open, a write behind one that waited, `sync` and each name, and one to close that was deleted. So does it what a direct file is asked, for which it would wait
  * in the kernel. */
 static void files_there(int64_t io) {
   enum { SECTOR = 4096 };
@@ -198,6 +198,12 @@ static void files_there(int64_t io) {
   int had = count_fds();
   if (direct > 0) IS(pion_aio_read_at(io, direct, 0, p, SECTOR), 1); /* not every file system has them */
   IS(count_fds(), had); /* what the kernel would tell of it with is not even opened: here nobody hears of that */
+  int late;
+  f = to_close(io, io, LARGE_GONE, &late);
+  aside = pion_aio_test_asides();
+  pion_aio_close_file(io, f);
+  IS(pion_aio_test_asides() - aside, 1);
+  IS(count_fds(), had);
   aligned_free(p);
 }
 static int64_t g_parents;

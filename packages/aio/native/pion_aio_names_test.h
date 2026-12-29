@@ -212,11 +212,12 @@ static int64_t udp_at(int64_t io, const char *host, int64_t *at) {
   if (s > 0) IS(pion_aio_addr(io, s, 0, at), 0);
   return s;
 }
-/* From one to the other. A busy system may drop a datagram even here, so then it is sent again. */
+/* From one to the other. A busy system may drop a datagram even here, so then it is sent again: but late, or one that only took its time comes a second time, to whoever
+ * waits for another one by then. */
 static int32_t arrives(int64_t io, int64_t from, int64_t to, const int64_t *at, const char *p, int32_t len, char *into, int32_t room, from_t *who) {
-  for (int i = 0; i < 100; i++) {
+  for (int i = 0; i < 4; i++) {
     IS(pion_aio_send_to(io, from, p, len, at, 5000), 0);
-    int32_t r = pion_aio_receive_from(io, to, into, room, who, 200);
+    int32_t r = pion_aio_receive_from(io, to, into, room, who, 5000);
     if (r != PION_AIO_E_TIMED_OUT) return r;
   }
   CHECK(!"a datagram that arrives");

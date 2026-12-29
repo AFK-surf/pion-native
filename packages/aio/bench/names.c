@@ -23,7 +23,7 @@ static void task(void *p) {
   int64_t n = 0, st[7];
   int32_t len = (int32_t)strlen(p);
   for (; now_ns() < until; n++) {
-    if (does != 's') pion_aio_close(io, must(pion_aio_open_file(io, p, len, 0, does == 'm' ? 3 : does == 'w'), "open"));
+    if (does != 's') pion_aio_close_file(io, must(pion_aio_open_file(io, p, len, 0, does == 'm' ? 3 : does == 'w'), "open"));
     if (does == 's') must(pion_aio_path(io, PION_AIO_STAT, p, len, "", 0, 1, st), "stat");
     if (does == 'm') must(pion_aio_path(io, PION_AIO_DELETE_FILE, p, len, "", 0, 0, NULL), "delete");
   }

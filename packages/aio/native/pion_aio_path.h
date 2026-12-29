@@ -228,22 +228,6 @@ static int refused(int32_t code) { return code > 0 && (errno = code); }
 #else
 #define REFUSED(sign) 0
 #endif
-/* `statx`, by its number and with a type of our own for what it writes: glibc has had it since 2.28, and musl since 1.2.5, but without a name for NODUMP. */
-typedef struct { int64_t tv_sec; uint32_t tv_nsec; int32_t none; } file_time;
-typedef struct {
-  uint32_t mask, block;
-  uint64_t attributes;
-  uint32_t nlink, uid, gid;
-  uint16_t mode, none;
-  uint64_t ino, size, blocks, attributes_mask;
-  file_time atime, btime, ctime, mtime;
-  uint64_t rest[16];
-} file_says;
-_Static_assert(sizeof(file_says) == 256, "as Linux writes it");
-#define HERE 0x40 /* STATX_ATTR_NODUMP in `attributes_mask`: it lies on this machine, see `is_in_memory` */
-static int ask_file(int fd, file_says *x) {
-  return (int)syscall(__NR_statx, fd, "", 0x1000 | 0x4000 /* AT_EMPTY_PATH, AT_STATX_DONT_SYNC */, 0x7ff /* STATX_BASIC_STATS */, x);
-}
 /* What the system knows of a name without having to wait for anybody. 1: `said` and `out` are the answer, the one that `stat` gives. 0: a thread has to ask.
  *
  * The first call goes from name to name in memory alone, or gives up with EAGAIN. The second has a file system say what it knows by itself. That may be
@@ -286,7 +270,7 @@ static AWAY int look_at_once(path_job *j) {
  * One to write goes to a thread each time: it may have to be made, and that the system does not do from memory. Whoever calls does not ask for that by itself:
  * a branch on it in front of `CALL` tells what `at_once` is behind it, so clang goes two ways with a `comes_in` each, and asks in front of both where the
  * thread's data are (`pion_aio_moved.py`). */
-static AWAY int open_at_once(const char *name, int direct, int write) {
+static AWAY int open_at_once(const char *name, int direct, int write, uint8_t *drags) {
   if (write || !may_be_known()) return -EAGAIN;
   struct open_how how = {.flags = (uint64_t)opens_with(0, direct), .resolve = RESOLVE_CACHED};
   file_says x;
@@ -298,12 +282,15 @@ static AWAY int open_at_once(const char *name, int direct, int write) {
     return -EAGAIN;
   }
   if (e || (x.attributes_mask & HERE)) t_unknown = 0;
-  else if (t_unknown < 8) t_unknown = 8;
+  else {
+    if (t_unknown < 8) t_unknown = 8;
+    if (closes_slowly(fd, 0, &x)) *drags = DRAGS;
+  }
   return e ? -e : opened(fd, x.mode, direct);
 }
 #else
 #define look_at_once(j) 0
-#define open_at_once(name, direct, write) (-EAGAIN)
+#define open_at_once(name, direct, write, drags) (-EAGAIN)
 #endif
 /* `known`: whether the answer is there already. Else it is done, and never in io_uring: file system operations run on kernel worker threads (`io-wq`)
  * there, even while the owning thread computes, which would clash with another thread taking over its tasks. */
@@ -351,11 +338,12 @@ typedef struct {
   io_t *io;
   int32_t write;
   int direct;
+  uint8_t drags;
 } open_job;
 static int32_t open_run(void *with) {
   open_job *j = with;
   gap(36);
-  return open_path(j->io, j->is.name, j->write, &j->direct);
+  return open_path(j->io, j->is.name, j->write, &j->direct, &j->drags);
 }
 static int open_go(int64_t io, open_job *j) {
   slot *s = pin(io, K_IO);
@@ -373,10 +361,11 @@ int64_t pion_aio_open_file(int64_t io, const void *name, int32_t len, int32_t di
   open_job j;
   j.write = write;
   j.direct = direct != 0;
+  j.drags = 0;
   int32_t e = real_io(io);
   if (!e) e = write == 2 || (write & ~3) ? INVALID : path_of(&j.is, name, len);
   if (e) return e;
-  int fd = open_at_once(j.is.name, j.direct, write);
+  int fd = open_at_once(j.is.name, j.direct, write, &j.drags);
   const int at_once = fd != -EAGAIN;
   CALL(WAITS + at_once);
   if (!at_once) fd = open_go(io, &j);
@@ -387,9 +376,36 @@ int64_t pion_aio_open_file(int64_t io, const void *name, int32_t len, int32_t di
   if (h > 0) {
     slot *f = slot_at(h);
     f->direct = (uint8_t)j.direct;
+    __atomic_store_n(&f->drags, j.drags, __ATOMIC_RELAXED);
     unpin(f);
   } else if (fd >= 0) file_close(fd);
   return h;
+}
+#ifdef FIBERS
+/* Whether the system may take long to close this file, which is over for everybody. One that was deleted while it was open is cleared away by whoever closes it: 128 MiB take
+ * 4 ms in ext4, 7 in `tmpfs` and 11 in Btrfs. To ask for that takes half as long as to close one. So only one that was large when it was opened, or was written so far (`fills`), is asked. */
+static AWAY int may_drag(const slot *s) {
+  const int drags = DRAGS_OF(s);
+#ifdef __linux__
+  struct stat st;
+  if (drags == IF_DELETED) return !fstat(s->fd, &st) && !st.st_nlink;
+#endif
+  return drags == DRAGS;
+}
+static int32_t lets_go(void *s) { unpin(s); return 0; }
+static AWAY int let_go_elsewhere(int64_t io, slot *s) { /* 0: there is no such thread */
+  gap(39);
+  CALL(WAITS);
+  return t_sched && fiber_pool(io, lets_go, s) != CLOSED;
+}
+#endif
+void pion_aio_close_file(int64_t io, int64_t h) {
+  slot *s = ends_file(io, h);
+  if (!s) return;
+#ifdef FIBERS
+  if (HAS_TASKS() && may_drag(s) && let_go_elsewhere(io, s)) return;
+#endif
+  unpin(s);
 }
 /* Of a file that is open; that waits for nothing. */
 int32_t pion_aio_stat(int64_t io, int64_t h, void *out) {

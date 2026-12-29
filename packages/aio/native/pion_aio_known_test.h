@@ -389,6 +389,7 @@ static _Noreturn void serves(int fd) {
         break;
       }
       case FUSE_OPEN: takes_its_time(); answer(fd, h, 0, &(struct fuse_open_out){.fh = h->nodeid}, sizeof(struct fuse_open_out)); break;
+      case FUSE_FLUSH: takes_its_time(); answer(fd, h, 0, NULL, 0); break; /* whoever closes it waits for that */
       case FUSE_RELEASE: answer(fd, h, 0, NULL, 0); break;
       case FUSE_FORGET: case FUSE_BATCH_FORGET: case FUSE_INTERRUPT: break; /* wants no answer */
       default: answer(fd, h, -ENOSYS, NULL, 0);
@@ -402,7 +403,7 @@ static int opens_served(int64_t io, const char *name, int32_t write) {
   pion_aio_close(io, f);
   return pion_aio_test_asides() - before;
 }
-enum { STATS, OPENS, OPENS_TO_WRITE, TO_SERVE };
+enum { STATS, OPENS, OPENS_TO_WRITE, CLOSES, CLOSES_WRITTEN, TO_SERVE };
 static void asks_served(fjob *j) {
   char name[400];
   int64_t st[7];
@@ -421,10 +422,19 @@ static void asks_served(fjob *j) {
     SAY_WHY(i == 1000, "the system never knew that name from memory\n");
     pion_aio_test_refuse_names(0);
   }
+  int64_t f = 0;
+  if (j->nth >= CLOSES) {
+    pion_aio_test_refuse_names(0); /* so it opens `kept` by itself once more, and has to see there, too, that this is slow to close */
+    f = pion_aio_open_file(j->io, name, (int32_t)strlen(name), 0, j->nth == CLOSES_WRITTEN);
+    CHECK(f > 0);
+  }
   int32_t before = pion_aio_test_asides();
   atomic_store(&g_served->others, 0);
   atomic_store(&g_served->holds, 1);
-  if (j->nth == STATS) {
+  if (j->nth >= CLOSES) {
+    pion_aio_close_file(j->io, f);
+    IS(pion_aio_test_asides() - before, 1);
+  } else if (j->nth == STATS) {
     IS(pion_aio_path(j->io, PION_AIO_STAT, name, (int32_t)strlen(name), "", 0, 1, st), 0);
     IS(pion_aio_test_asides() - before, 1);
     IS(st[1], atomic_load(&g_served->size));
@@ -484,8 +494,11 @@ static _Noreturn void asks_slow(void) {
     for (int k = 0; k < 2; k++) fgo(&j[k]);
     pion_aio_group_exit();
   }
+  CHECK(!kill(serving, SIGKILL) && waitpid(serving, NULL, 0) == serving && !umount2(g_known, MNT_DETACH)); /* so the next one gets its number */
+  if (mount("pion", g_known, "tmpfs", MS_NOSUID | MS_NODEV, "")) has_none("no `tmpfs` may be mounted there");
+  snprintf(g_path, sizeof g_path, "%.250s/file", g_known);
+  test_fiber_closes(io); /* there it takes no time to close what was written anew */
   IS(pion_aio_shutdown(io), 0);
-  CHECK(!kill(serving, SIGKILL) && waitpid(serving, NULL, 0) == serving);
   _exit(0);
 }
 static void test_names_served(void) {

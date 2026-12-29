@@ -371,6 +371,23 @@ test "the owner of an install" {
   debug_assert(rm_rf(tmp), "cleanup")
 }
 
+test "atomic_swap exchanges two files and fails on missing path" {
+  if os_name() == "windows" { return }
+  let tmp = "/tmp/updater-sys-swap-test-" + pid().to_string() + "-" + random_hex(4)
+  let _ = rm_rf(tmp)
+  debug_assert(mkdir_p(tmp), "mkdir_p succeeds")
+  let a = tmp + "/a.txt"
+  let b = tmp + "/b.txt"
+  let missing = tmp + "/missing.txt"
+  debug_assert(write_text_atomic(a, "alpha"), "write a")
+  debug_assert(write_text_atomic(b, "beta"), "write b")
+  debug_assert(atomic_swap(a, b) is Ok(()), "atomic_swap succeeds on two files")
+  debug_assert(read_file_text(a).unwrap_or("") == "beta", "a now holds b's content")
+  debug_assert(read_file_text(b).unwrap_or("") == "alpha", "b now holds a's content")
+  debug_assert(atomic_swap(a, missing).is_err(), "atomic_swap returns Err on missing path")
+  debug_assert(rm_rf(tmp), "cleanup tmp dir")
+}
+
 fn open_writer(path : String, exec : Bool) -> FileWriter {
   match file_write_open(path, exec=exec) {
     Some(w) => w

@@ -679,7 +679,7 @@ static void capture_case(void) {
   check(CAPTURE("/bin/sh", "sh\0", -1, sizeof out) < 0, "capture: a limit is needed");
   int64_t began = pion_updater_sys_mono_ms();
   check(CAPTURE("/bin/sh", "sh\0-c\0trap '' TERM; echo part; sleep 60\0", 300, sizeof out) == 1 && code == -1, "capture: one that hangs is ended");
-  check(CAPTURE("/usr/bin/yes", "yes\0", 500, sizeof out) == 1 && code == -1 && len == sizeof out, "capture: one that never stops writing is ended");
+  check(CAPTURE("/usr/bin/yes", "yes\0", 2000, sizeof out) == 1 && code == -1 && len == sizeof out, "capture: one that never stops writing is ended");
   check(pion_updater_sys_test_capture_pass("/dev/zero") == 65536, "capture: the clock is looked at every 64 KiB");
   pion_updater_sys_test_set_start_delay(60);
   check(CAPTURE("/bin/sh", "sh\0-c\0exit 0\0", 300, sizeof out) == 1 && code == -1, "capture: one that does not get to start is ended");

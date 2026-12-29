@@ -136,7 +136,7 @@ jobs:
 
       - name: Fetch pionc
         if: matrix.pion
-        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
+        uses: AFK-surf/pion/.github/actions/setup-pion@988c780fd60f28c3c0177ed43f79cc2f60c23067
         with:
           mode: fetch
           pion-rev: ${{ env.PION_REV }}

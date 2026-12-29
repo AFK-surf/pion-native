@@ -62,7 +62,7 @@ jobs:
 
       - name: Fetch Pion toolchain
         id: pion
-        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
+        uses: AFK-surf/pion/.github/actions/setup-pion@988c780fd60f28c3c0177ed43f79cc2f60c23067
         with:
           mode: fetch
           pion-rev: ${{ env.PION_REV }}
@@ -87,13 +87,13 @@ jobs:
           "$cc" --version
 
       - name: Restore Pion caches
-        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
+        uses: AFK-surf/pion/.github/actions/setup-pion@988c780fd60f28c3c0177ed43f79cc2f60c23067
         with:
           mode: restore
           pionc: ${{ steps.pion.outputs.pionc }}
           slot: windows-seep
           prefix: pion-native
-          refresh-hours: '4'
+          refresh-hours: '24'
           locks: pion.lock
           cas-dir: ${{ runner.temp }}/pion-cas
           git-dir: ${{ runner.temp }}/pion-git
@@ -132,7 +132,7 @@ jobs:
 
       - name: Save Pion caches
         if: github.ref == 'refs/heads/main'
-        uses: AFK-surf/pion/.github/actions/setup-pion@a4bf0c26783db2fb37084e23e341a0f429042d5c
+        uses: AFK-surf/pion/.github/actions/setup-pion@988c780fd60f28c3c0177ed43f79cc2f60c23067
         with:
           mode: save
           pionc: ${{ steps.pion.outputs.pionc }}

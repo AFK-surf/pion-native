@@ -16101,7 +16101,8 @@ static int put(remux_t *m, lane_t *lane, AVPacket *pkt) {
         }
         if ((pkt->flags & AV_PKT_FLAG_DISCARD) != 0 &&
             is_perm_hidden(m->in->fmt->streams[lane->in], &lane->vis, pkt)) {
-            int unhidden_front = m->clip == 0 && !can_hide(m) && !lane->crossed && m->clips[0].zero_us < 0 &&
+            int unhidden_front = m->clip == 0 && !can_hide(m) && !lane->crossed &&
+                                 (m->clips[0].zero_us < 0 || m->clips[0].whole_start) &&
                                  near_us(av_sat_add64(pkt->pts, lane->off), out->time_base) < m->in->start_us;
             if (!hidden_ok && !unhidden_front) {
                 return PION_FFMPEG_E_COPY_EDITS;

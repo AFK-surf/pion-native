@@ -44,7 +44,7 @@ concurrency:
 
 env:
   # Pinned AFK-surf/pion compiler revision (kept in step with ci.yml).
-  PION_REV: 3fc5ed4cd8647598562377ac2b9578e145ca8654
+  PION_REV: bd95f04ff3d3b18c559818f0c5d970dbc53e2a5b
   # Maximum allowed skipped C tests on macos-15 with bundled `macos-arm64 full`.
   # Failing when this grows prevents tests from silently disappearing.
   MAX_C_SKIPS: "9"
@@ -152,15 +152,15 @@ jobs:
       - name: Fetch prebuilt Pion toolchain
         id: fetch
         if: steps.toolchain.outputs.cache-hit != 'true'
-        uses: AFK-surf/pion/.github/actions/setup-pion@988c780fd60f28c3c0177ed43f79cc2f60c23067
+        uses: AFK-surf/pion/.github/actions/setup-pion@ef279ca65a9cb011abcea5e8dfb1f6c04f8735ec
         with:
           mode: fetch
           pion-rev: ${{ env.PION_REV }}
           toolchain-dir: ${{ runner.temp }}/pion-out
           self-test: version
           toolchain-sha256: |
-            linux-x86_64 3c70f99d3fa4a9cbd2ef060a107dd43441d52330852dee4b469c566b49f895ec
-            darwin-arm64 49aa2e97bec0bba892c5f800f0c6abfcd3b0a61f833e0a426a896a12358fe453
+            linux-x86_64 c8565e0356777cf4ba292801a0943ef1cd22ea96d9767bb01174e1670ceec85a
+            darwin-arm64 4ee3fb04e745824b444e631c734dceb0f2c510d371a4a75f4d0317547a47d716
 
       - name: Set up pionc
         run: |
@@ -181,7 +181,7 @@ jobs:
 
       - name: Restore Pion CAS
         id: pion-cache
-        uses: AFK-surf/pion/.github/actions/setup-pion@988c780fd60f28c3c0177ed43f79cc2f60c23067
+        uses: AFK-surf/pion/.github/actions/setup-pion@ef279ca65a9cb011abcea5e8dfb1f6c04f8735ec
         with:
           mode: restore
           pionc: ${{ env.PIONC }}
@@ -326,7 +326,7 @@ jobs:
 
       # Only default-branch runs write the CAS cache; PRs restore main's warm cache read-only.
       - name: Save Pion CAS
-        uses: AFK-surf/pion/.github/actions/setup-pion@988c780fd60f28c3c0177ed43f79cc2f60c23067
+        uses: AFK-surf/pion/.github/actions/setup-pion@ef279ca65a9cb011abcea5e8dfb1f6c04f8735ec
         with:
           mode: save
           pionc: ${{ env.PIONC }}

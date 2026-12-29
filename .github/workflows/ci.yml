@@ -15,7 +15,7 @@ concurrency:
 
 env:
   # Pinned AFK-surf/pion compiler revision used to build and test packages.
-  PION_REV: 3fc5ed4cd8647598562377ac2b9578e145ca8654
+  PION_REV: bd95f04ff3d3b18c559818f0c5d970dbc53e2a5b
 
 jobs:
   main-reuse:
@@ -156,15 +156,15 @@ jobs:
       - name: Fetch prebuilt Pion toolchain
         id: fetch
         if: steps.toolchain.outputs.cache-hit != 'true'
-        uses: AFK-surf/pion/.github/actions/setup-pion@988c780fd60f28c3c0177ed43f79cc2f60c23067
+        uses: AFK-surf/pion/.github/actions/setup-pion@ef279ca65a9cb011abcea5e8dfb1f6c04f8735ec
         with:
           mode: fetch
           pion-rev: ${{ env.PION_REV }}
           toolchain-dir: ${{ runner.temp }}/pion-out
           self-test: version
           toolchain-sha256: |
-            linux-x86_64 3c70f99d3fa4a9cbd2ef060a107dd43441d52330852dee4b469c566b49f895ec
-            darwin-arm64 49aa2e97bec0bba892c5f800f0c6abfcd3b0a61f833e0a426a896a12358fe453
+            linux-x86_64 c8565e0356777cf4ba292801a0943ef1cd22ea96d9767bb01174e1670ceec85a
+            darwin-arm64 4ee3fb04e745824b444e631c734dceb0f2c510d371a4a75f4d0317547a47d716
 
       - name: Check out AFK-surf/pion
         if: steps.toolchain.outputs.cache-hit != 'true' && steps.fetch.outputs.toolchain-hit != 'true'
@@ -229,7 +229,7 @@ jobs:
 
       - name: Restore Pion CAS
         id: pion-cache
-        uses: AFK-surf/pion/.github/actions/setup-pion@988c780fd60f28c3c0177ed43f79cc2f60c23067
+        uses: AFK-surf/pion/.github/actions/setup-pion@ef279ca65a9cb011abcea5e8dfb1f6c04f8735ec
         with:
           mode: restore
           pionc: ${{ env.PIONC }}
@@ -326,7 +326,7 @@ jobs:
 
       # Only default-branch runs write the CAS cache; PRs restore main's warm cache read-only.
       - name: Save Pion CAS
-        uses: AFK-surf/pion/.github/actions/setup-pion@988c780fd60f28c3c0177ed43f79cc2f60c23067
+        uses: AFK-surf/pion/.github/actions/setup-pion@ef279ca65a9cb011abcea5e8dfb1f6c04f8735ec
         with:
           mode: save
           pionc: ${{ env.PIONC }}
@@ -427,15 +427,15 @@ jobs:
       - name: Fetch prebuilt Pion toolchain
         id: fetch
         if: steps.toolchain.outputs.cache-hit != 'true'
-        uses: AFK-surf/pion/.github/actions/setup-pion@988c780fd60f28c3c0177ed43f79cc2f60c23067
+        uses: AFK-surf/pion/.github/actions/setup-pion@ef279ca65a9cb011abcea5e8dfb1f6c04f8735ec
         with:
           mode: fetch
           pion-rev: ${{ env.PION_REV }}
           toolchain-dir: ${{ runner.temp }}/pion-out
           self-test: version
           toolchain-sha256: |
-            linux-x86_64 3c70f99d3fa4a9cbd2ef060a107dd43441d52330852dee4b469c566b49f895ec
-            darwin-arm64 49aa2e97bec0bba892c5f800f0c6abfcd3b0a61f833e0a426a896a12358fe453
+            linux-x86_64 c8565e0356777cf4ba292801a0943ef1cd22ea96d9767bb01174e1670ceec85a
+            darwin-arm64 4ee3fb04e745824b444e631c734dceb0f2c510d371a4a75f4d0317547a47d716
 
       - name: Check out AFK-surf/pion
         if: steps.toolchain.outputs.cache-hit != 'true' && steps.fetch.outputs.toolchain-hit != 'true'
@@ -498,7 +498,7 @@ jobs:
 
       - name: Restore Pion CAS
         id: pion-cache
-        uses: AFK-surf/pion/.github/actions/setup-pion@988c780fd60f28c3c0177ed43f79cc2f60c23067
+        uses: AFK-surf/pion/.github/actions/setup-pion@ef279ca65a9cb011abcea5e8dfb1f6c04f8735ec
         with:
           mode: restore
           pionc: ${{ env.PIONC }}
@@ -569,7 +569,7 @@ jobs:
 
       # Only default-branch runs write the CAS cache; PRs restore main's warm cache read-only.
       - name: Save Pion CAS
-        uses: AFK-surf/pion/.github/actions/setup-pion@988c780fd60f28c3c0177ed43f79cc2f60c23067
+        uses: AFK-surf/pion/.github/actions/setup-pion@ef279ca65a9cb011abcea5e8dfb1f6c04f8735ec
         with:
           mode: save
           pionc: ${{ env.PIONC }}
@@ -638,14 +638,14 @@ jobs:
       - name: Fetch pionc
         id: pion
         if: steps.toolchain.outputs.cache-hit != 'true'
-        uses: AFK-surf/pion/.github/actions/setup-pion@988c780fd60f28c3c0177ed43f79cc2f60c23067
+        uses: AFK-surf/pion/.github/actions/setup-pion@ef279ca65a9cb011abcea5e8dfb1f6c04f8735ec
         with:
           mode: fetch
           pion-rev: ${{ env.PION_REV }}
           toolchain-dir: ${{ runner.temp }}/pion-out
           self-test: version
           toolchain-sha256: |
-            windows-x86_64 7f93ca6e40ea645c3d31fa8eab8e58c9872459f5b4b2d2e52496d4270015e43d
+            windows-x86_64 345e74b9108b3cdb313f0d829fc021459a71f97875f064da3f0e0ccb11d7684c
 
       - name: Set up pionc
         run: |
@@ -666,7 +666,7 @@ jobs:
 
       # Its git half matters most here: fetched over the network, the locked packages took from 25 to 100 s of the job's 180.
       - name: Restore Pion CAS
-        uses: AFK-surf/pion/.github/actions/setup-pion@988c780fd60f28c3c0177ed43f79cc2f60c23067
+        uses: AFK-surf/pion/.github/actions/setup-pion@ef279ca65a9cb011abcea5e8dfb1f6c04f8735ec
         with:
           mode: restore
           pionc: ${{ env.PIONC }}
@@ -745,7 +745,7 @@ jobs:
 
       # Only default-branch runs write the CAS cache; PRs restore main's warm cache read-only.
       - name: Save Pion CAS
-        uses: AFK-surf/pion/.github/actions/setup-pion@988c780fd60f28c3c0177ed43f79cc2f60c23067
+        uses: AFK-surf/pion/.github/actions/setup-pion@ef279ca65a9cb011abcea5e8dfb1f6c04f8735ec
         with:
           mode: save
           pionc: ${{ env.PIONC }}

@@ -122,7 +122,7 @@ static void s_end(int64_t io, int64_t c, other_side *o) { /* all that went out i
 }
 
 /* ---- Those that send ---- */
-enum { PLAIN, TASK, FIBER, MIXED, S_STACK = 1 << 20 };
+enum { PLAIN, TASK, FIBER, MIXED };
 typedef struct sends {
   void (*f)(struct sends *);
   int64_t io, c, ms;
@@ -131,7 +131,7 @@ typedef struct sends {
   _Atomic int n;
   unsigned x;
   pthread_t t;
-  void *stack; /* of a thread, its own if this is set */
+  own_stack *own; /* set: its thread is this one, on a stack of its own */
   int64_t id;
   _Atomic int over;
   int32_t res[NTH];
@@ -176,15 +176,8 @@ static void s_go(sends *s) {
     return;
   }
   if (s->kind == TASK) CHECK((s->id = pion_aio_test_task(s->io)) > 0);
-#ifndef _WIN32
-  if (s->stack) {
-    pthread_attr_t at;
-    CHECK(!pthread_attr_init(&at) && !pthread_attr_setstack(&at, s->stack, S_STACK) && !pthread_create(&s->t, &at, s_main, s));
-    pthread_attr_destroy(&at);
-    return;
-  }
-#endif
-  CHECK(!pthread_create(&s->t, NULL, s_main, s));
+  if (s->own) own_stack_starts(s->own, s_main, s);
+  else CHECK(!pthread_create(&s->t, NULL, s_main, s));
 }
 static void s_wait(sends *s) {
   int64_t io = s->io;
@@ -658,22 +651,17 @@ static void test_send_tries(int64_t io, int64_t l, int kind) {
 }
 #ifndef _WIN32
 /* Whoever was told may be gone, and its stack with it. Here it is, for certain. */
-static struct { sends *s; int n; } g_told;
+static struct { own_stack own[3]; int n; } g_told;
 static int64_t lets_them_go(int32_t at, int64_t n) {
-  if (at == 3) {
-    for (int i = 0; i < g_told.n; i++) CHECK(!pthread_join(g_told.s[i].t, NULL) && !munmap(g_told.s[i].stack, S_STACK));
-    g_told.n = 0;
-  }
+  if (at == 3) while (g_told.n) own_stack_goes(&g_told.own[--g_told.n]);
   return with_room(at, n);
 }
 static void test_send_stack_gone(int64_t io, int64_t l) {
   enum { N = 4 };
   a_line *w = calloc(1, sizeof *w);
   s_line(w, io, l, PLAIN, N);
-  for (int i = 2; i <= N; i++) CHECK((w->s[i].stack = mmap(NULL, S_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)) != MAP_FAILED);
+  for (g_told.n = 0; g_told.n < N - 1; g_told.n++) w->s[2 + g_told.n].own = &g_told.own[g_told.n];
   s_line_goes(w);
-  g_told.s = &w->s[2];
-  g_told.n = N - 1;
   g_empties = &w->o;
   pion_aio_test_send_gap(lets_them_go);
   w->o.reads = EVER;

@@ -189,6 +189,20 @@ static LONG WINAPI says_where(EXCEPTION_POINTERS *e) {
   return EXCEPTION_CONTINUE_SEARCH;
 }
 #endif
+#if defined(__APPLE__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+/* Nor on macOS: which calls it was in is only in a report of the system, which CI does not keep. What a stack without room raises (`GUARD_HIT`) stays
+ * the library's. A thread whose stack is gone cannot run this: then the system says "Illegal instruction", and nothing else is said. */
+#include <execinfo.h>
+static void says_where(int sig, siginfo_t *what, void *context) {
+  (void)context;
+  void *calls[64];
+  char line[300];
+  int n = snprintf(line, sizeof line, "[%s] %s: signal %d at %p\n", g_name, atomic_load(&g_test), sig, what->si_addr);
+  if (write(2, line, (size_t)n) < 0) {}
+  backtrace_symbols_fd(calls, backtrace(calls, 64), 2);
+  signal(sig, SIG_DFL); /* it happens again, and ends the program as it always would */
+}
+#endif
 static void test_begins(const char *test) {
   atomic_store(&g_test, test);
   atomic_store(&g_awaited, NULL);
@@ -3613,6 +3627,49 @@ static void test_far(void) {
 }
 #endif
 
+/* ---- A thread whose stack goes with it ----
+ * Whoever still reads or writes there afterwards ends the program: the stack is the test's own, since the system may keep its own for the next thread. */
+typedef struct {
+  pthread_t t;
+  void *(*f)(void *), *p, *stack;
+#ifdef __APPLE__
+  mach_port_t port;
+#endif
+} own_stack;
+enum { OWN_STACK = 1 << 20 };
+static void *own_stack_runs(void *p) {
+  own_stack *o = p;
+#ifdef __APPLE__
+  o->port = mach_thread_self();
+#endif
+  return o->f(o->p);
+}
+static void own_stack_starts(own_stack *o, void *(*f)(void *), void *p) {
+  *o = (own_stack){.f = f, .p = p};
+#ifdef _WIN32 /* where the system's own go with their threads */
+  CHECK(!pthread_create(&o->t, NULL, own_stack_runs, o));
+#else
+  pthread_attr_t at;
+  CHECK((o->stack = mmap(NULL, OWN_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)) != MAP_FAILED);
+  CHECK(!pthread_attr_init(&at) && !pthread_attr_setstack(&at, o->stack, OWN_STACK) && !pthread_create(&o->t, &at, own_stack_runs, o));
+  pthread_attr_destroy(&at);
+#endif
+}
+static void own_stack_goes(own_stack *o) {
+  CHECK(!pthread_join(o->t, NULL));
+#ifdef __APPLE__
+  /* Whoever comes to `pthread_join` there just behind the moment when the thread says that it is over is let go at once, and that thread still has some
+   * instructions to go on its stack (`_pthread_terminate`). Only the kernel knows when it is gone. */
+  struct thread_basic_info is;
+  mach_msg_type_number_t n;
+  while (n = THREAD_BASIC_INFO_COUNT, thread_info(o->port, THREAD_BASIC_INFO, (thread_info_t)&is, &n) == KERN_SUCCESS) sched_yield();
+  CHECK(mach_port_deallocate(mach_task_self(), o->port) == KERN_SUCCESS);
+#endif
+#ifndef _WIN32
+  CHECK(!munmap(o->stack, OWN_STACK));
+#endif
+}
+
 #include "pion_aio_names_test.h"
 #include "pion_aio_send_test.h"
 #if ((defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))) || (defined(_WIN32) && defined(__x86_64__))
@@ -4349,6 +4406,10 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
   SetUnhandledExceptionFilter(says_where);
   leave_out_ws2();
+#endif
+#if defined(__APPLE__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+  struct sigaction tells = {.sa_sigaction = says_where, .sa_flags = SA_SIGINFO | SA_ONSTACK};
+  CHECK(!sigaction(SIGSEGV, &tells, NULL));
 #endif
 #if defined(__linux__) && defined(FIBERS)
   CHECK(!pthread_atfork(try_area, NULL, NULL));

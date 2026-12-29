@@ -178,46 +178,28 @@ static void test_chan_drain(void) {
   pion_rc_dec(c);
 }
 /* A thread sleeps on its own stack. Who wakes it does so when that may be gone: here it is, for certain. */
-static pthread_t g_sleeper;
-static void *g_sleeper_stack;
+static own_stack g_sleeper;
 static int g_sleeper_gone;
-enum { GONE = 1 << 20 };
-#ifdef _WIN32 /* the system's own stacks go with their threads */
-#define stack_for(at, from) (*(from) = NULL, (void)(at))
-#define stack_gone(from) ((void)(from))
-#else
-static void stack_for(pthread_attr_t *at, void **from) {
-  *from = mmap(NULL, GONE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-  CHECK(*from != MAP_FAILED && !pthread_attr_setstack(at, *from, GONE));
-}
-static void stack_gone(void *from) { CHECK(!munmap(from, GONE)); }
-#endif
 static void lets_it_go(int32_t at) {
   if (at == 1) g_waits++;
   if (at != 4) return;
-  CHECK(!pthread_join(g_sleeper, NULL)); /* its time was over */
-  stack_gone(g_sleeper_stack);
+  own_stack_goes(&g_sleeper); /* its time was over */
   g_sleeper_gone = 1;
 }
 static void test_chan_stack_gone(void) {
   chan *c = CHAN(1);
   call a = {.c = c, .ms = 30};
-  pthread_attr_t at;
   g_waits = g_sleeper_gone = 0;
   pion_aio_test_gap(lets_it_go);
-  CHECK(!pthread_attr_init(&at));
-  stack_for(&at, &g_sleeper_stack);
-  CHECK(!pthread_create(&g_sleeper, &at, takes_one, &a));
+  own_stack_starts(&g_sleeper, takes_one, &a);
   until_waits(1);
   int32_t r = __wrap_pion_chan_try_send(c, 5);
   IS(r, 1);
   if (!g_sleeper_gone) { /* this thread was held up until the other one gave up: nothing was shown */
-    CHECK(!pthread_join(g_sleeper, NULL));
-    stack_gone(g_sleeper_stack);
+    own_stack_goes(&g_sleeper);
     IS(a.r, -1);
   } else IS(a.v, 5);
   pion_aio_test_gap(NULL);
-  pthread_attr_destroy(&at);
   pion_rc_dec(c);
 }
 #if defined(__linux__) || defined(__APPLE__)

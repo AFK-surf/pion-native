@@ -64,7 +64,8 @@ exec 4<>"$WORK/loopback"
 echo >&4
 
 # {{{ aio
-# Its tests mostly wait, so three programs share them (`is_mine` in `pion_aio_test.c`).
+# Its tests mostly wait, so three programs share them (`is_mine` in `pion_aio_test.c`). A crash says nothing by itself: where
+# one ended badly, the last test that each of them began is printed too.
 aio_parts() { # command...
   mkdir "$bin.shared" || return 1
   part_pids=""
@@ -73,7 +74,7 @@ aio_parts() { # command...
     part_pids=$!
   fi
   for part in 1 2 3; do
-    "$@" "$bin.shared" >"$log.$part" 2>&1 &
+    SHOW=1 "$@" "$bin.shared" >"$log.$part" 2>&1 &
     part_pids="$part_pids $!"
   done
   parts_rc=0
@@ -81,7 +82,10 @@ aio_parts() { # command...
     wait "$pid" || parts_rc=1
   done
   if [ "$OS" = Linux ]; then cat "$log.areas"; fi
-  cat "$log.1" "$log.2" "$log.3"
+  for part in 1 2 3; do
+    if [ "$parts_rc" != 0 ]; then grep '^ *[0-9]* ms \[' "$log.$part" | tail -n 1; fi
+    grep -v '^ *[0-9]* ms \[' "$log.$part"
+  done
   return "$parts_rc"
 }
 

@@ -568,7 +568,6 @@ fn Host::drop_unwanted(self : Host, plan : Plan) -> Result[Unit, String] {
       continue
     }
     self.wants.remove(name)
-    self.live_stages.remove(name)
     self.active.remove(name)
     if plan.used.get(name).is_some() { continue }
     self.sealed.remove(name)

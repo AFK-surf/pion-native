@@ -1,0 +1,1 @@
+| The host retained out-of-order chunks to try to verify a completed stage without reading it back. | The host verifies completed multi-chunk stages from disk without retaining out-of-order chunks for verification. | Nothing. |

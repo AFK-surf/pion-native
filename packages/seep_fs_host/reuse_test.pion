@@ -285,10 +285,10 @@ fn store_test_batch(host : Host, digest : Bytes, chunks : Array[ChunkWrite]) -> 
   host.finish_jobs()
 }
 
-fn reordered_download(overflow : Bool) -> Unit {
-  let seed = if overflow { 655 } else { 654 }
+test "a stage with reordered writes publishes after one Seal" {
+  let seed = 654
   let net = Net::new(2, seed)
-  let bytes = noise((if overflow { 16 } else { 2 }) * 1048576, seed)
+  let bytes = noise(2 * 1048576, seed)
   let path = "reordered.bin"
   let manifest = manifest_of(bytes)
   let digest = manifest.digest
@@ -305,52 +305,21 @@ fn reordered_download(overflow : Bool) -> Unit {
   must(host.want(path, must(sync_result(manifest.blob_ref()))))
   net.settle()
 
-  let name = hex(digest)
-  let sent : Map[Int, Bool] = Map::new()
-  if overflow {
-    // Use the smallest 33 chunks beyond the gap, so only the entry-count limit is exceeded.
-    let rank : Array[Int64] = []
-    let width = chunks.length().to_int64()
-    for i in 1..<chunks.length() { rank.push(chunks[i].data.length().to_int64() * width + i.to_int64()) }
-    rank.sort()
-    check(rank.length() >= 33, "the overflow fixture has too few chunks")
-    let ahead : Array[ChunkWrite] = []
-    let mut size = 0L
-    for i in 0..<33 {
-      let chunk = chunks[(rank[i] % width).to_int()]
-      size = size + chunk.data.length().to_int64()
-      sent.set(chunk.index, true)
-      ahead.push(chunk)
-    }
-    check(size <= 8388608L, "the overflow fixture would hit the byte limit")
-    store_test_batch(host, digest, ahead)
-    check(host.live_stages.get(name).is_none(), "the count limit did not drop the live stage")
-  } else {
-    check(chunks.length() >= 3, "the reordered fixture has too few chunks")
-    store_test_batch(host, digest, [chunks[1]])
-    sent.set(1, true)
-    check(host.live_stages.get(name) is Some(live) && live.bytes == 0L && live.ahead.length() == 1,
-      "the write ahead of the gap was lost")
-  }
+  check(chunks.length() >= 3, "the reordered fixture has too few chunks")
+  store_test_batch(host, digest, [chunks[1]])
+  let bits = must(host.index.stage_bits(digest)).unwrap_or(Bytes::new(1))
+  check(bit(bits, 1) && !bit(bits, 0), "the write ahead of the gap was lost")
   let tail : Array[ChunkWrite] = []
   let mut i = chunks.length()
   while i > 0 {
     i = i - 1
-    if sent.get(i).is_none() { tail.push(chunks[i]) }
+    if i != 1 { tail.push(chunks[i]) }
   }
   store_test_batch(host, digest, tail)
   net.settle()
-  check(host.work().checked == (if overflow { 1 } else { 0 }), "unexpected number of Seal jobs")
+  check(host.work().checked == 1, "unexpected number of Seal jobs")
   check(net.fs(1).content(path) == Some(bytes), "the file was not published correctly")
   net.close()
-}
-
-test "a stage hashes writes reordered within and across batches without Seal" {
-  reordered_download(false)
-}
-
-test "a stage beyond the reordering window publishes after Seal" {
-  reordered_download(true)
 }
 
 test "a new stage refuses matching chunks with a different whole digest" {

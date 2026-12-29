@@ -9,8 +9,9 @@ each system, follows every such address on every way through the functions, and 
 
   pion_aio_moved.py [gcc-linux ...]     with all of COMPILERS, or only with these. Ends with 1 if there is a use that is not in KNOWN
 
-`ZIG` (0.17), `MINGW_CC` and `ARM64_CC` say where those compilers are if they are not in PATH. It takes up to a minute on four
-processors. Run it before a review of whatever switches tasks or waits, and before each release of the package.
+`GCC`, `ZIG` (0.17), `MINGW_CC` and `ARM64_CC` say where those compilers are if they are not in PATH, or name another one. It takes up to a minute
+on four processors. Run it before a review of whatever switches tasks or waits, and before each release of the package. A new compiler may do it in another
+way: since 16 GCC asks for such an address once in a function, and that can be before `comes_in`. So run its rows with the newest release, too.
 
 Behind which calls a task may be at another thread: all that lead to `fiber_jump`, but for those in STAY, since another thread may take over the
 tasks of one that is held up (`pion_aio_held.h`). In a source without that only those that do in a function that sets `roams` of a `fiber`, and
@@ -33,7 +34,7 @@ import collections, concurrent.futures, functools, os, re, shutil, subprocess, s
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SYSTEMS = "x86_64-linux-gnu aarch64-linux-gnu x86_64-macos aarch64-macos x86_64-windows-gnu".split()
-COMPILERS = {"gcc-linux": ["gcc"], "gcc-linux-arm64": [os.environ.get("ARM64_CC", "aarch64-linux-gnu-gcc")],
+COMPILERS = {"gcc-linux": [os.environ.get("GCC", "gcc")], "gcc-linux-arm64": [os.environ.get("ARM64_CC", "aarch64-linux-gnu-gcc")],
              "gcc-windows": [os.environ.get("MINGW_CC", "x86_64-w64-mingw32-gcc")],
              **{"clang-" + s: [os.environ.get("ZIG", "zig"), "cc", "-target", s] for s in SYSTEMS}}
 # On Linux a variable of the thread is reached in one way in a program, and in another in a library, for which `pionc` says -fPIC.
@@ -46,6 +47,9 @@ ATOMIC = {"broken_left", "broken_taken_out", "broken_taken_out_there"} # each at
 # As `pionc` does, but where a jump goes has to stand in the code. The other two add only what this script reads: the line in the source that
 # something came from (`-g1`), and which places on the stack are the compiler's own.
 FLAGS = "-std=c11 -O2 -w -fno-jump-tables -g1 -fverbose-asm".split()
+# From 14 on GCC does not say that of two places which it reads or writes in one step on arm64. It makes one step of two at the very end, when each address has
+# its place already. So here it leaves that out.
+SINGLE = "-fno-peephole2 -mno-late-ldp-fusion".split()
 # In these a variable of the thread is used behind a wait, and that is right for the reason given. `errno` never is.
 KNOWN = {
     "batch_run": "it waits only for an `Io` of `Single`, and whoever opened the batch stays at its thread (`stays`): no other task can use one, since it is not `Send`",
@@ -765,8 +769,9 @@ def look_at(compiler, out):
     """`look_through` what this compiler makes of the library."""
     source, asm = os.path.join(out, compiler + ".c"), os.path.join(out, compiler + ".s")
     with open(source, "w") as c: c.write(START + BROKEN)
+    knows = compiler.startswith("gcc-linux-arm64") and not subprocess.run([*COMPILERS[compiler], *SINGLE, "-E", "-x", "c", os.devnull], capture_output=True).returncode
     for more in (["-S", "-o", asm], ["-E", "-o", asm + ".c"]):
-        r = subprocess.run([*COMPILERS[compiler], *FLAGS, "-I", HERE, *more, source], capture_output=True, text=True)
+        r = subprocess.run([*COMPILERS[compiler], *FLAGS, *SINGLE * knows, "-I", HERE, *more, source], capture_output=True, text=True)
         if r.returncode: sys.exit(f"{compiler} does not compile it:\n{r.stderr[-2000:]}")
     return look_through(*(open(name, encoding="utf-8", errors="replace").read() for name in (asm, asm + ".c")))
 

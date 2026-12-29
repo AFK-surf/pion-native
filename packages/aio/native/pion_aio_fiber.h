@@ -725,10 +725,12 @@ static __attribute__((noinline)) void pace_of(sched *s) {
   me->due = me->step;
   me->pace = quick ? QUICK_ONE : LONG_ONE;
 }
-/* The running task waited and goes on, with no switch in between: for what turns take (`turns_over`) that is one too. */
+/* The running task waited and goes on, with no switch in between: for what turns take (`turns_over`) that is one too. And `soft_turn` saw it begin before that
+ * wait, which is none of the task's own time. */
 static void same_turn(sched *s) {
   s->turns_at--;
   SHARE_AT(s, SHARED_AT(s) - 1);
+  if (t_task) t_task->turn = (uint32_t)s->switches - 1;
 }
 #ifdef PION_AIO_TESTING
 static void (*_Atomic g_on_switch)(void);

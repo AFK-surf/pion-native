@@ -553,6 +553,7 @@ typedef struct waiting { /* on the stack of the one that waits, under the Io's l
   fiber *f; /* NULL: a thread, which waits on `cond` */
   int32_t over;
 } waiting;
+#define LOOKS_WITH 3 /* the first `look` of a task: many make one call or two, and no more */
 struct task {
   task *next, *prev;
   io_t *io;
@@ -563,7 +564,11 @@ struct task {
   void **made;             /* where its closure leaves what it returned */
   int32_t over;
   _Atomic int32_t cancel;  /* 0 no, 1 asked for, 2 reported */
-  int32_t straight; /* `io.take` and `io.put` since this task waited for a channel or gave up its turn */
+  int32_t straight; /* `io.take` and `io.put` since this task waited for a channel, gave up its turn or read the clock as one began */
+  int32_t look;     /* with so many of these it reads the clock, see `soft_turn` */
+  int32_t sure;     /* or not even with `STRAIGHT` of them, in so many turns more */
+  uint32_t turn;    /* it read it as a turn began: that one, by the `switches` of its thread, */
+  int64_t since;    /* at that time */
   _Atomic int32_t wake_fd; /* made when it first has to wait */
 #ifdef _WIN32
   batch *waits_in; /* under the Io's lock */
@@ -3792,7 +3797,7 @@ static int64_t task_new(int64_t h, fiber *fib, unsigned pins, task **out) {
 #endif
   task *t = used ? used->p : malloc(sizeof *t);
   if (!t) return -ENOMEM;
-  *t = (task){.io = io, .in = g, .fib = fib, .wake_fd = -1};
+  *t = (task){.io = io, .in = g, .fib = fib, .wake_fd = -1, .look = LOOKS_WITH};
   mu_lock(&io->lock);
   int64_t r = atomic_load(&io->closing) ? CLOSED : io->live + io->placed >= io->max_tasks ? PION_AIO_E_NO_CONCURRENCY : 0;
 #ifdef FIBERS

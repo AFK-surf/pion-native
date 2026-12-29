@@ -1601,8 +1601,9 @@ static void spins_bound(fjob *j) {
       IS(pion_aio_chan_send(j->io, g_spins.one, got), 0);
     }
   }
-  /* That one cannot leave, so it goes first at once (`STRAIGHT`: 2 * 64). There a lock binds nobody, and who is not bound looks for `AHEAD` clients. */
-  if (j->a == IN_ITS_GROUP) CHECK(calls <= (j->limit == TAKES_ON ? 64 : j->limit == LOOKS_AT_THE_DOOR && j->nth == BY_MUTEX ? 65 : 1));
+  /* That one cannot leave, so it goes first at once (`STRAIGHT`: 2 * 64, and 3 before it read the clock for the first time, `LOOKS_WITH`: in the 66th at the latest). There a lock binds
+   * nobody, and who is not bound looks for `AHEAD` clients. */
+  if (j->a == IN_ITS_GROUP) CHECK(calls <= (j->limit == TAKES_ON ? 66 : j->limit == LOOKS_AT_THE_DOOR && j->nth == BY_MUTEX ? 65 : 1));
   IS(pion_aio_test_alone(), j->a == AT_ITS_THREAD);
   IS(pion_aio_test_took(2) - gave, j->a == AT_ITS_THREAD);
   unbinds(j, &b);
@@ -3714,6 +3715,7 @@ static void goes_as_of_several(fjob *j) {
   int32_t from = pion_aio_test_its_from(1); /* at once, since who waits next in turn is settled with the first few */
   for (int sends = 0; sends < 2; sends++) RUN(test_woken_tokens(j->io, sends, pion_aio_test_halts()));
   pion_aio_test_its_from(from);
+  test_soft_turns(j->io);
 }
 static void test_held_alone(void) {
   int64_t io = held_open(1);

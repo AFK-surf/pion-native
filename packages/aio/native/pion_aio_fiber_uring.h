@@ -255,7 +255,7 @@ static int32_t ring_drain_taken(sched *s, ring *old) {
   int32_t under_way = s->ring_ops;
   for (unsigned at = old->sent; at != old->tail; at++) under_way -= IS_FIBER_UD(old->sqes[at & old->sq_mask].user_data); /* the kernel never hears of these */
   if (s->ring_ops) {
-    if (s->seats) pthread_mutex_lock(&s->mu);
+    if (s->seats) lock_soon(&s->mu);
     for (fiber *f = s->here; f; f = f->behind) {
       if (f->in_ring == 1) {
         s->ring_ops--;

@@ -311,6 +311,40 @@ static void test_held_groups(int32_t cores) {
   IS(g_alone.begun, 15);
   IS(pion_aio_shutdown(io), 0);
 }
+/* ---- What is left of a task ---- */
+/* Once its group has heard that a task is gone nobody waits for it any more: the group ends, and maybe its Io. So by then what is left of it has its place, also that of one that
+ * kept its thread. All others of its group are through before that one, or the group would be there for them. */
+static struct { _Atomic int64_t there; _Atomic int over, early, others; } g_went;
+static void looks_who_went(int32_t at) {
+  if (at != 37) return;
+  if (atomic_load(&g_went.there) != this_thread()) { atomic_store(&g_went.others, 1); return; }
+  for (int i = 0; i < 20 && !atomic_load(&g_went.over); i++) usleep(1000);
+  atomic_fetch_add(&g_went.early, atomic_load(&g_went.over));
+}
+static void goes_last(fjob *j) {
+  if (j->a) {
+    until_alone();
+    atomic_store(&g_alone.set, 1);
+    UNTIL(atomic_load(&g_went.others));
+  }
+  atomic_store(&g_went.there, this_thread());
+}
+static void test_held_left(int alone) {
+  int64_t io = held_open(2);
+  fjob j[2] = {{.f = goes_last, .io = io, .a = alone}, {.f = waits_until, .io = io, .a = (int64_t)(uintptr_t)&g_alone.set}};
+  atomic_store(&g_went.there, 0);
+  atomic_store(&g_went.over, 0);
+  atomic_store(&g_went.early, 0);
+  atomic_store(&g_went.others, 0);
+  pion_aio_test_gap(looks_who_went);
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i <= alone; i++) fgo(&j[i]);
+  pion_aio_group_exit();
+  atomic_store(&g_went.over, 1);
+  IS(pion_aio_shutdown(io), 0);
+  pion_aio_test_gap(NULL);
+  IS(atomic_load(&g_went.early), 0);
+}
 /* ---- Who opens a group ---- */
 /* That thread may be one that is known to somebody, so no task ever runs there, and while it computes they go on. */
 static void is_elsewhere(fjob *j) {
@@ -3762,6 +3796,8 @@ static void test_held_ways(void) {
   RUN(test_held_by_chance(1));
   RUN(test_held_by_chance(4));
   if (g_mode != PION_AIO_FIBERS) return;
+  RUN(test_held_left(0));
+  RUN(test_held_left(1));
   RUN(test_held_gate());
   RUN(test_held_hand());
   RUN(test_held_started_outside(1));
@@ -3841,6 +3877,8 @@ static void test_held_ways(void) {
   RUN(test_held_tasks_sentinel());
   RUN(test_held_single_core_spawn());
   if (LINUX_HAS_IT) return; /* the rest computes for real, and tells whose turn it is, and when */
+  RUN(test_records_few(held_open(1), 1, 1));
+  RUN(test_records_few(held_open(4), 4, 1));
   RUN(test_held_told_by_chance(1));
   RUN(test_held_told_by_chance(3));
   RUN(test_held_turns_seen(ALL_AT_ONCE));

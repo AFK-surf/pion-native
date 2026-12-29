@@ -143,13 +143,20 @@ static _Noreturn void say_last(const char *line) {
 #else
 static int hear_forks(void);
 #endif
+/* While something is looked at again and again: whoever shares the core gets more of it meanwhile. */
+#if defined(__x86_64__) || defined(__i386__)
+#define relax() __builtin_ia32_pause()
+#elif defined(__aarch64__)
+#define relax() __asm__ volatile("yield")
+#else
+#define relax() __asm__ volatile("" ::: "memory")
+#endif
 #ifndef _WIN32
 typedef pthread_mutex_t mu;
 typedef pthread_cond_t cv;
 #define MU_INIT PTHREAD_MUTEX_INITIALIZER
 static void mu_init(mu *m) { pthread_mutex_init(m, NULL); }
 static void mu_destroy(mu *m) { pthread_mutex_destroy(m); }
-static void mu_lock(mu *m) { pthread_mutex_lock(m); }
 static void mu_unlock(mu *m) { pthread_mutex_unlock(m); }
 static void cv_init(cv *c) { pthread_cond_init(c, NULL); }
 static void cv_destroy(cv *c) { pthread_cond_destroy(c); }
@@ -171,6 +178,39 @@ static int64_t now_ns(void) {
   clock_gettime(CLOCK_MONOTONIC, &t);
   return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
+/* What a lock guards here is mostly done in some 100 ns. Yet whoever finds a `pthread_mutex_t` taken goes to sleep at once, and to be called again
+ * takes many times as long, also for the one that has to call. So it is tried for `SOON_NS` first. */
+#define SOON_NS 1000
+#ifdef PION_AIO_TESTING /* 0: this thread found a lock taken, 1: it goes to sleep for it */
+static void (*_Atomic g_finds_taken)(int32_t);
+void pion_aio_test_finds_taken(void (*f)(int32_t));
+void pion_aio_test_finds_taken(void (*f)(int32_t)) { atomic_store(&g_finds_taken, f); }
+static void finds_taken(int32_t sleeps) {
+  void (*f)(int32_t) = atomic_load(&g_finds_taken);
+  if (f) f(sleeps);
+}
+#else
+#define finds_taken(sleeps) ((void)0)
+#endif
+static __attribute__((noinline)) void lock_tries(pthread_mutex_t *m) {
+  int64_t until = now_ns() + SOON_NS;
+  for (int i = 1;; i++) {
+    for (int k = 0; k < 4; k++) relax();
+    if (!pthread_mutex_trylock(m)) return;
+    finds_taken(0);
+    if (!(i & 3) && now_ns() >= until) break;
+  }
+  finds_taken(1);
+  pthread_mutex_lock(m);
+}
+static void lock_soon(pthread_mutex_t *m) { if (pthread_mutex_trylock(m)) lock_tries(m); }
+static void mu_lock(mu *m) { lock_soon(m); }
+#else
+#define lock_soon(m) pthread_mutex_lock(m) /* Windows does so by itself */
+#ifdef PION_AIO_TESTING
+void pion_aio_test_finds_taken(void (*f)(int32_t));
+void pion_aio_test_finds_taken(void (*f)(int32_t)) { (void)f; }
+#endif
 #endif
 #ifdef PION_AIO_TESTING
 /* So many of these locks this thread has: with one of them nobody is told anything, see `to_tell`. */
@@ -188,6 +228,7 @@ static void lock_known(const void *m, const char *name), lock_in_order(const voi
 #define mu_lock(m) (lock_in_order(m, #m), mu_lock(m), has_lock(1))
 #define mu_unlock(m) (has_lock(-1), lock_left(m), mu_unlock(m))
 #define pthread_mutex_lock(m) (lock_in_order(m, #m), pthread_mutex_lock(m))
+#define lock_soon(m) (lock_in_order(m, #m), lock_soon(m))
 #define pthread_mutex_trylock(m) (lock_known(m, #m), pthread_mutex_trylock(m)) /* it waits for nobody */
 #define pthread_mutex_unlock(m) (lock_left(m), pthread_mutex_unlock(m))
 #else
@@ -457,6 +498,7 @@ typedef struct fobj fobj;
 typedef struct fiber fiber;
 typedef struct sched sched;
 typedef struct seat seat;
+typedef struct tray tray;
 #define REASON 224 /* as `Io::info` has room for. It was 96: two lines of the cache more, so what stands behind it lies as it did */
 typedef struct {
   _Atomic int32_t refs, closing;
@@ -503,6 +545,8 @@ typedef struct {
 #ifndef _WIN32
   sigset_t signals; /* what the last guest blocked that came while nobody was hired. Under the lock */
 #endif
+  tray *full, *bare; /* what is left of tasks that are over, for whoever starts the next ones, and those with nothing on them. `ntrays` in all */
+  int32_t ntrays;
   /* fake */
   fobj *fakes;
   int32_t *order, order_len;
@@ -546,6 +590,7 @@ struct group {
   seat *at, *root; /* and, with more than one core: whose tasks it starts, and the thread that waits for all of them in the end */
   int32_t entered; /* the thread has tasks for it (`sched_enter`) */
   int32_t apart;   /* it has no part in them (`group_home`): `at` is a hired thread's, and gone once the Io is over, which this group may outlive */
+  tray *tray;      /* that of its thread while that has no tasks */
 };
 typedef struct waiting { /* on the stack of the one that waits, under the Io's lock */
   struct waiting *next;
@@ -620,7 +665,7 @@ static _Thread_local group *t_holds; /* of a task's thread: the group that waits
  * not looked for anything yet; 31: the system is about to stop all other threads for a moment; 32: one saw that a channel takes its lock, and does not have that yet;
  * 33: a thread has waited in the middle of a release, and is inside again; 34: a call of one that is bound has looked at the clock as it came in, and now asks
  * whether the others are to go; 35: one that goes on has just given the others away; 36: a file is about to be opened, by whoever does it for a task if that is
- * not done at once. What others do right then is what the tests are after. */
+ * not done at once; 37: a task has let go of its closure, and nobody has heard of it yet. What others do right then is what the tests are after. */
 static void (*_Atomic g_gap)(int32_t);
 void pion_aio_test_gap(void (*f)(int32_t));
 void pion_aio_test_gap(void (*f)(int32_t)) { atomic_store(&g_gap, f); }
@@ -3608,8 +3653,14 @@ int32_t pion_aio_shutdown(int64_t h) {
 #endif
     cv_wait(&io->cond, &io->lock);
   }
+#ifdef FIBERS
+  tray *full = io->full, *bare = io->bare; /* now, since a thread of the pool may have the Io for some time yet */
+  io->full = io->bare = NULL;
+#endif
   mu_unlock(&io->lock);
 #ifdef FIBERS
+  trays_free(full);
+  trays_free(bare);
   seats_dismiss(io);
   if (io->mode == PION_AIO_FIBERS) hands_close();
 #endif
@@ -3675,6 +3726,7 @@ int32_t pion_aio_group_enter(int64_t h) {
 #ifdef FIBERS
   if (spare) seat_take(g, spare);
   else if (g->at) g->root = g->owner ? g->owner->in->root : g->at;
+  tray_fetch(io, tray_of(g));
 #endif
   /* A task that was told to stop does not start more. */
   g->canceled = atomic_load(&io->closing) || (g->owner && atomic_load(&g->owner->cancel) == 1);
@@ -3729,6 +3781,16 @@ static void group_reap(group *g, int all) {
     free(w);
   }
 }
+#ifdef FIBERS
+/* With the Io's lock, behind the wait of `group_ends`. */
+static AWAY tray *group_leaves(const group *g) {
+  tray *over = tray_leave(g->io, g->tray, NULL);
+  if (!g->entered || t_sched->groups > 1) return over;
+  over = tray_leave(g->io, t_sched->tray, over);
+  t_sched->tray = NULL;
+  return over;
+}
+#endif
 static AWAY void group_ends(const group *g) { /* behind its wait, so it may be another thread than when that began */
   t_group = g->below;
 #ifdef FIBERS
@@ -3753,6 +3815,7 @@ void pion_aio_group_exit(void) {
   if (g->owner) g->owner->open = g->outer;
 #ifdef FIBERS
   int calls = g->at && !g->apart && seat_leave(g);
+  tray *over = group_leaves(g);
 #endif
   mu_unlock(&io->lock);
 #ifdef FIBERS
@@ -3760,6 +3823,7 @@ void pion_aio_group_exit(void) {
     seat_call(io);
     HANDS(io, -1);
   }
+  trays_free(over);
 #endif
   group_reap(g, 1);
   group_ends(g);
@@ -3796,29 +3860,31 @@ static future *future_new(int64_t task, void **place, int shared) {
   place[0] = f;
   return f;
 }
-/* A place for one more task in the innermost group of this thread, pinned `pins` times; `fib` runs it, or a thread. */
-static int64_t task_new(int64_t h, fiber *fib, unsigned pins, task **out) {
+/* A place for one more task in the innermost group of this thread, pinned `pins` times; `fib` runs it, or a thread. `used`: the slot that it had before, off the tray `mine`. When
+ * there is no place `fib` is gone. */
+static int64_t task_new(int64_t h, fiber *fib, slot *used, tray **mine, unsigned pins, task **out) {
   group *g = t_group;
   if (!g || g->io->self != h) return pion_aio_is_open(h) ? INVALID : CLOSED;
   io_t *io = g->io;
   if (io->mode == PION_AIO_SINGLE) return PION_AIO_E_NO_CONCURRENCY;
-  slot *used = NULL;
 #ifdef FIBERS
-  if (fib && t_sched) used = task_take(&t_sched->saved);
+  task *t = fib ? &record_of(fib)->t : malloc(sizeof *t);
+#else
+  (void)mine;
+  task *t = malloc(sizeof *t);
 #endif
-  task *t = used ? used->p : malloc(sizeof *t);
   if (!t) return -ENOMEM;
   *t = (task){.io = io, .in = g, .fib = fib, .wake_fd = -1, .look = LOOKS_WITH};
+#ifdef FIBERS
+  if (fib) fiber_give(fib, t); /* before anybody can cancel it, and as all of this before the lock, for which others wait */
+#endif
   mu_lock(&io->lock);
   int64_t r = atomic_load(&io->closing) ? CLOSED : io->live + io->placed >= io->max_tasks ? PION_AIO_E_NO_CONCURRENCY : 0;
 #ifdef FIBERS
-  if (!r && fib) {
-    fiber_give(fib, t); /* before anybody can cancel it */
-    if (!atomic_load_explicit(&fib->on, memory_order_relaxed)) /* others run it, and they are still there: the Io is not over */
-      atomic_store_explicit(&fib->on, g->at->on, memory_order_relaxed);
-  }
+  if (!r && fib && !atomic_load_explicit(&fib->on, memory_order_relaxed)) /* others run it, and they are still there: the Io is not over */
+    atomic_store_explicit(&fib->on, g->at->on, memory_order_relaxed);
 #endif
-  /* A saved slot already holds this record and has kind K_TASK. Shutdown has to take io->lock before looking at
+  /* A slot that was a task's keeps this record and has kind K_TASK. Shutdown has to take io->lock before looking at
    * the tasks of this group, so no task can start behind it. */
   if (!r) r = used ? slot_publish(used, h, pins) : slot_new(K_TASK, h, -1, t, pins);
   if (r > 0) {
@@ -3844,18 +3910,21 @@ static int64_t task_new(int64_t h, fiber *fib, unsigned pins, task **out) {
     if (t->next) t->next->prev = t;
     g->tasks = t;
     if (g->canceled) atomic_store(&t->cancel, 1);
+#ifdef FIBERS
+    if (fib) tray_fetch(io, mine); /* for the next one */
+#endif
   }
   mu_unlock(&io->lock);
   if (r > 0) *out = t;
-  else if (!used) free(t);
+  else if (!used) free(t); /* with its fiber */
 #ifdef FIBERS
-  else task_keep(&t_sched->saved, used);
+  else tray_put(*mine, used);
 #endif
   return r;
 }
 #ifdef PION_AIO_TESTING
 int64_t pion_aio_test_task(int64_t h);
-int64_t pion_aio_test_task(int64_t h) { task *t; return task_new(h, NULL, 0, &t); } /* on whatever thread calls `pion_aio_task_begin` */
+int64_t pion_aio_test_task(int64_t h) { task *t; return task_new(h, NULL, NULL, NULL, 0, &t); } /* on whatever thread calls `pion_aio_task_begin` */
 #endif
 void pion_aio_task_begin(int64_t h) {
   slot *s = pin(h, K_TASK); /* until `pion_aio_task_end` */
@@ -3923,6 +3992,7 @@ static void task_over(task *t, int holds) {
 #ifdef FIBERS
   int fib = t->fib != NULL;
   t->fib = NULL; /* who cancels may come as late as after the end of the group, which frees it */
+  if (fib && t_sched) tray_lay(io, &t_sched->tray); /* that has to have room for this one: `record_left` */
 #endif
   if (t->prev) t->prev->next = t->next;
   else t->in->tasks = t->next;
@@ -3936,18 +4006,7 @@ static void task_over(task *t, int holds) {
   mu_unlock(&io->lock);
 #ifdef FIBERS
   if (fib) {
-    saved_tasks *a = t_sched ? &t_sched->saved : NULL;
-    uint64_t gen = (uint64_t)t->self >> SLOT_BITS, mine = (gen << GEN_AT) | 1;
-    if (a && a->n < AHEAD && gen < (uint64_t)MAX_GEN &&
-        atomic_compare_exchange_strong(&s->state, &mine, (gen << GEN_AT) | CLOSING)) {
-      wake_free(atomic_load(&t->wake_fd));
-      task_keep(a, s);
-    } else {
-      /* Somebody who pinned the task to wait or cancel may still be there after its group leaves. */
-      io_ref(io);
-      atomic_fetch_or(&s->state, CLOSING);
-      unpin(s);
-    }
+    atomic_fetch_or(&s->state, CLOSING); /* its pin goes with its closure, see `record_left` */
     return;
   }
 #endif
@@ -4037,16 +4096,18 @@ int64_t pion_aio_task_start(int64_t h, void *run, void *closure, void *place, in
   void **places = place;
   task *t;
 #ifdef FIBERS
-  if (t_group && t_group->io->self == h && t_group->io->mode == PION_AIO_FIBERS) { /* `task_over` takes the pin */
+  if (t_group && t_group->io->self == h && t_group->io->mode == PION_AIO_FIBERS) { /* `record_left` takes the pin */
     int32_t e = t_group->at || t_group->entered ? 0 : group_home(t_group);
     if (e) return e;
     seat *v = t_group->at;
     int here = !v || (!t_group->apart && v->on == t_sched); /* else others run it, and this thread has no part in that */
-    fiber *f = fiber_new(here ? t_sched : NULL);
+    tray **mine = tray_of(t_group);
+    slot *used;
+    fiber *f = fiber_new(here ? t_sched : NULL, *mine, &used);
     if (!f) return -ENOMEM;
     if (!here) waits = 0;
-    int64_t r = task_new(h, f, 1, &t);
-    if (r < 0) { fiber_free(here ? t_sched : NULL, f); return r; }
+    int64_t r = task_new(h, f, used, mine, 1, &t);
+    if (r < 0) return r;
     if (places) {
       t->is = future_new(r, places, t->in->at != NULL || t_sched->as);
       t->made = places + 1;
@@ -4058,7 +4119,7 @@ int64_t pion_aio_task_start(int64_t h, void *run, void *closure, void *place, in
   }
 #endif
   (void)waits;
-  int64_t r = task_new(h, NULL, 1, &t);
+  int64_t r = task_new(h, NULL, NULL, NULL, 1, &t);
   if (r < 0) return r;
   t->is = places ? future_new(r, places, 1) : NULL;
   t->made = places ? places + 1 : NULL;
@@ -4974,14 +5035,23 @@ int32_t pion_aio_test_fd(int64_t h) { return slot_at(h)->fd; }
 #ifdef FIBERS
 static int saved_slots(void) {
   int n = 0;
-  for (saved_tasks *a = g_saved; a; a = a->next)
-    for (int i = 0; i < AHEAD; i++) n += atomic_load(&a->kept[i]) != NULL;
+  for (tray *a = g_trays; a; a = a->next)
+    for (int i = 0; i < ON_TRAY; i++) n += atomic_load(&a->slots[i]) != NULL;
   return n;
 }
 int32_t pion_aio_test_saved(void);
 int32_t pion_aio_test_saved(void) {
   mu_lock(&g_table_lock);
   int32_t n = saved_slots();
+  mu_unlock(&g_table_lock);
+  return n;
+}
+int32_t pion_aio_test_trays(int64_t *records);
+int32_t pion_aio_test_trays(int64_t *records) { /* so many there are; so many times one had to make a record, since none was left */
+  int32_t n = 0;
+  if (records) *records = atomic_load(&g_records);
+  mu_lock(&g_table_lock);
+  for (tray *a = g_trays; a; a = a->next) n++;
   mu_unlock(&g_table_lock);
   return n;
 }

@@ -164,7 +164,7 @@ static __attribute__((noinline)) int fiber_fetch(sched *s, fiber *f, io_t **call
   seat *v = seat_in(s, f->of->io);
   if (!v || !may_run(v, f)) return NOT_ALONG;
   POST_GAP();
-  pthread_mutex_lock(&from->mu);
+  lock_soon(&from->mu);
   if (!atomic_load_explicit(&f->loose, memory_order_relaxed)) {} /* a cancel was first, and it goes on there */
   else if (!quick && !calm && atomic_load(&from->rests)) how = left_there(from, f);
   else if (woken_room(v, f->is_long)) { /* else it need not wait here behind so many */
@@ -203,7 +203,7 @@ static int fiber_leave(fiber *f) {
   sched *from = f->on;
   int how = NOT_ALONG;
   if (!atomic_load_explicit(&f->loose, memory_order_acquire) || !atomic_load(&from->rests)) return how;
-  pthread_mutex_lock(&from->mu);
+  lock_soon(&from->mu);
   if (atomic_load(&from->rests)) how = left_there(from, f);
   pthread_mutex_unlock(&from->mu);
   return how;

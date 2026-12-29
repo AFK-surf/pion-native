@@ -186,14 +186,24 @@ struct fiber {
 };
 #define AHEAD 64             /* whoever started so many that have not begun lets them go first: ten thousand that are over soon
                               * then need the memory of these, and that lies in the cache */
-/* A thread keeps the records and slots of up to AHEAD tasks, enough for the next ones that end without waiting.
- * Each such slot is closed and has no pins. Only the thread uses n and listed. The list is under g_table_lock.
- * Either the thread takes a slot back or the table does when full. Whoever gets it in the exchange owns it. */
-typedef struct saved_tasks {
-  struct saved_tasks *next, **link;
-  int n, listed;
-  slot *_Atomic kept[AHEAD];
-} saved_tasks;
+/* A task of `Fibers` and what runs it are one piece, which its slot keeps when they are over: the next one has both with one look. */
+typedef struct {
+  task t; /* `slot.p` */
+  fiber f;
+} record;
+static record *record_of(fiber *f) { return (record *)(void *)((char *)f - offsetof(record, f)); }
+/* Such slots, closed and without pins. A thread lays what is left of a task here, and takes it from here for the next one that it starts. But who starts tasks need not
+ * run them: with `Auto` it runs none, and got each one's part back through the lock of `malloc` and that of the table, for which all the others wait then, too. So a full tray goes
+ * to the Io, in the hold of its lock in which a task is over anyway (`tray_lay`), and who has nothing left takes one from there in the hold in which it starts one
+ * (`tray_fetch`). When the table is full it takes back what lies on any tray (`slots_find`): whoever gets a slot in the exchange has it. */
+#define ON_TRAY 64
+#define TRAYS 16 /* so many lie at an Io, with something or without. What ends beyond that goes back to the table, and its memory with it */
+struct tray {
+  tray *next, **link; /* all there are: `g_trays` */
+  tray *below;        /* of those that lie at an Io */
+  int32_t n;          /* its thread's own, or under the lock of the Io where it lies */
+  slot *_Atomic slots[ON_TRAY];
+};
 
 typedef struct { fiber *first, *last; int32_t n; } line;
 #define MARKS 16
@@ -257,9 +267,7 @@ struct sched {
   _Atomic(fiber *) robbed;      /* that one, once another thread has it. Written with `mu`, see `soon_take` */
   fiber *ready, *ready_last;    /* with crews nobody is here but who goes on next */
   fiber *here;
-  fiber *spare;                 /* of tasks that are over */
   fiber *starved, *starved_last; /* they would begin, but the system has no memory for a stack */
-  int32_t nspare;
   stack *idle, *idle_last;
   int32_t nidle, unused;        /* so many of them nobody needed since `tidied` */
   int64_t tidied;
@@ -321,7 +329,7 @@ struct sched {
     _Atomic int64_t ns, told, given; /* a round, 0: it has time left; when that was measured; when somebody gave it tasks */
     _Atomic int32_t used;       /* of its time, in 1/1024 */
   } lap;
-  saved_tasks saved;
+  tray *tray;                   /* of tasks that were over here, or NULL */
   uint64_t party;               /* the bit of its tasks in a `Channel`, once one of them waited: see `party_new` */
   uint64_t bare;                /* or its number among those that had to do without, and then do so to the end */
 #ifdef __linux__
@@ -386,11 +394,19 @@ static _Atomic uint64_t g_parties = PARTIES; /* the bits that no thread has */
 #define RING_TIED(s) 0 /* kqueue can be polled by any thread */
 #define RING_CAN_TAKE(s) 1
 #endif
-static saved_tasks *g_saved; /* under the table's lock */
-static void slots_back(saved_tasks *a, int n) {
-  for (int i = 0; i < n; i++) {
-    slot *s = atomic_exchange(&a->kept[i], NULL);
+static tray *g_trays; /* under the table's lock */
+#if defined(__SANITIZE_ADDRESS__) /* what lies there is nobody's: it is not freed, so nothing else would show who still looks at it */
+#define LIES_THERE(s) __asan_poison_memory_region((s)->p, sizeof(record))
+#define IS_TAKEN(s) __asan_unpoison_memory_region((s)->p, sizeof(record))
+#else
+#define LIES_THERE(s) ((void)0)
+#define IS_TAKEN(s) ((void)0)
+#endif
+static void slots_back(tray *a) {
+  for (int i = 0; i < ON_TRAY; i++) {
+    slot *s = atomic_exchange(&a->slots[i], NULL);
     if (!s) continue;
+    IS_TAKEN(s);
     free(s->p);
     s->p = NULL;
     atomic_store(&s->owner, 0);
@@ -400,38 +416,81 @@ static void slots_back(saved_tasks *a, int n) {
   }
 }
 static int slots_find(void) {
-  for (saved_tasks *a = g_saved; a && g_free < 0; a = a->next) slots_back(a, AHEAD);
+  for (tray *a = g_trays; a && g_free < 0; a = a->next) slots_back(a);
   return g_free >= 0;
 }
 
-static slot *task_take(saved_tasks *a) {
-  while (a->n) {
-    slot *s = atomic_exchange_explicit(&a->kept[--a->n], NULL, memory_order_acquire);
-    if (s) return s;
+/* That of this thread, whose innermost group `g` is. */
+static tray **tray_of(group *g) { return t_sched ? &t_sched->tray : &g->tray; }
+static slot *tray_take(tray *a) {
+  while (a && a->n) {
+    slot *s = atomic_exchange_explicit(&a->slots[--a->n], NULL, memory_order_acquire);
+    if (!s) continue;
+    IS_TAKEN(s);
+    return s;
   }
   return NULL;
 }
-static void task_keep(saved_tasks *a, slot *s) {
-  if (!a->listed) {
-    a->listed = 1;
-    mu_lock(&g_table_lock);
-    a->link = &g_saved;
-    if ((a->next = g_saved)) a->next->link = &a->next;
-    g_saved = a;
-    mu_unlock(&g_table_lock);
-  }
-  atomic_store_explicit(&a->kept[a->n++], s, memory_order_release);
-}
-static void tasks_back(saved_tasks *a) {
-  if (!a->listed) return;
-  a->listed = 0;
+static tray *tray_new(void) {
+  tray *a = calloc(1, sizeof *a);
+  if (!a) return NULL;
   mu_lock(&g_table_lock);
-  slots_back(a, a->n);
-  a->n = 0;
-  *a->link = a->next;
-  if (a->next) a->next->link = a->link;
-  a->link = NULL;
+  a->link = &g_trays;
+  if ((a->next = g_trays)) a->next->link = &a->next;
+  g_trays = a;
   mu_unlock(&g_table_lock);
+  return a;
+}
+/* From here on it may be another's at any moment, and what it keeps, too. */
+static void tray_put(tray *a, slot *s) {
+  LIES_THERE(s);
+  atomic_store_explicit(&a->slots[a->n++], s, memory_order_release);
+}
+/* This one, and those below it. */
+static void trays_free(tray *a) {
+  for (tray *next; a; a = next) {
+    next = a->below;
+    mu_lock(&g_table_lock);
+    slots_back(a);
+    *a->link = a->next;
+    if (a->next) a->next->link = a->link;
+    mu_unlock(&g_table_lock);
+    free(a);
+  }
+}
+/* The next three with the Io's lock. Whoever starts tasks and has nothing left: */
+static void tray_fetch(io_t *io, tray **mine) {
+  tray *own = *mine, *got;
+  if ((own && own->n) || !(got = io->full)) return;
+  io->full = got->below;
+  got->below = NULL;
+  if (own) {
+    own->below = io->bare;
+    io->bare = own;
+  } else io->ntrays--;
+  *mine = got;
+}
+/* Whoever ran one, and has no room left: */
+static void tray_lay(io_t *io, tray **mine) {
+  tray *own = *mine, *bare = io->bare;
+  if (!own || own->n < ON_TRAY || (!bare && io->ntrays == TRAYS)) return;
+  if (bare) {
+    io->bare = bare->below;
+    bare->below = NULL;
+  } else io->ntrays++;
+  own->below = io->full;
+  io->full = own;
+  *mine = bare;
+}
+/* And a group that ends, for what its thread does not keep: the next one that opens finds it there. What there is no room for comes on top of `over`, to be freed without
+ * the lock, and all of it once the Io is told to end, since `shutdown` gives back what lies there only once. */
+static tray *tray_leave(io_t *io, tray *own, tray *over) {
+  if (!own) return over;
+  tray **to = atomic_load(&io->closing) || io->ntrays == TRAYS ? &over : own->n ? &io->full : &io->bare;
+  if (to != &over) io->ntrays++;
+  own->below = *to;
+  *to = own;
+  return over;
 }
 
 /* Of Pion's runtime. One that does not have them yet gets these, and then no task moves. */
@@ -480,7 +539,6 @@ static owns g_owns_none = {.at = {{NULL, 0}}}, g_owns_gone = {.at = {{NULL, 0}}}
 #define TIDY_AFTER 100000000 /* ns: a stack that nobody needed for so long goes back to the system, */
 #define TIDY_NEXT 10000000   /* some every so often, */
 #define TIDY_MOST 128        /* since each takes a microsecond or more */
-#define SPARE 1024           /* so many of the small parts of a task are kept */
 #define STARVED 10000000     /* ns until a task tries again to get a stack */
 #define ONLY_TIME 2
 #define FIRST 2
@@ -843,7 +901,7 @@ static void sched_ask(sched *s, int64_t wait) {
   if (s->starved) {
     if (wait == FOREVER || wait > STARVED) wait = s->idle ? 0 : STARVED;
   } else if (s->nidle && atomic_load(&g_starved)) stacks_share(s);
-  if (wait) { tasks_back(&s->saved); s->row_from = 0; }
+  if (wait) s->row_from = 0;
   fp_check(s);
   ring_ask(s, wait);
   starved_next(s);
@@ -869,7 +927,7 @@ static fiber *soon_of(const sched *s) { return atomic_load_explicit(&s->soon, me
  * sees `robbed`: a plain write and a look do. A locked instruction for each wake made two that only talk to each other a
  * tenth slower. */
 static __attribute__((noinline)) fiber *soon_ask(sched *s, fiber *f) {
-  pthread_mutex_lock(&s->mu); /* by then the other one knows whether it has it */
+  lock_soon(&s->mu); /* by then the other one knows whether it has it */
   if (atomic_load_explicit(&s->robbed, memory_order_relaxed) == f) f = NULL;
   atomic_store_explicit(&s->robbed, NULL, memory_order_relaxed);
   pthread_mutex_unlock(&s->mu);
@@ -984,7 +1042,7 @@ static void busy_less(const fiber *f) {
 }
 static void watch_anew(void);
 static void here_add(sched *s, fiber *f) {
-  if (s->seats) pthread_mutex_lock(&s->mu);
+  if (s->seats) lock_soon(&s->mu);
   f->before = NULL;
   if ((f->behind = s->here)) s->here->before = f;
   s->here = f;
@@ -996,7 +1054,7 @@ static void here_left(sched *s, fiber *f) { /* with its lock */
   if (f->behind) f->behind->before = f->before;
 }
 static void here_drop(sched *s, fiber *f) {
-  if (s->seats) pthread_mutex_lock(&s->mu);
+  if (s->seats) lock_soon(&s->mu);
   here_left(s, f);
   if (s->seats) pthread_mutex_unlock(&s->mu);
 }
@@ -1397,7 +1455,7 @@ static void fiber_tell(task *t) {
   sched *s = t->fib->on;
   if (s == t_sched) {
     POST_GAP();
-    pthread_mutex_lock(&s->mu);
+    lock_soon(&s->mu);
     if (atomic_load(&t->fib->on) == s) fiber_cancel(t->fib); /* else somebody woke it and took it along */
     pthread_mutex_unlock(&s->mu);
   } else {
@@ -1410,7 +1468,7 @@ static void sched_heard(sched *s) {
   sched_posted(s, NULL);
   gap(24);
   if (!atomic_exchange(&s->told, 0)) return;
-  pthread_mutex_lock(&s->mu);
+  lock_soon(&s->mu);
   for (fiber *f = s->here; f; f = f->behind)
     if (f->in_ring && f->of && (atomic_load(&f->of->cancel) == 1 || atomic_load(&f->of->io->closing))) fiber_cancel(f);
   pthread_mutex_unlock(&s->mu);
@@ -2687,7 +2745,6 @@ static int idler_new(sched *s) {
   return 1;
 }
 static void idler_leave(sched *s) {
-  tasks_back(&s->saved);
   fp_check(s); /* a short group may never have asked the ring */
   stack *k = s->idler.stack;
   pthread_mutex_lock(&g_watch_lock);
@@ -2714,11 +2771,27 @@ static stack *stack_get(sched *s) {
   if (--s->nidle < s->unused) s->unused = s->nidle;
   return k;
 }
-static void fiber_free(sched *s, fiber *f) {
-  if (!s || s->nspare >= SPARE) { free(f); return; }
-  f->next = s->spare;
-  s->spare = f;
-  s->nspare++;
+/* A task has let go of its closure, and so of its pin. `mine`: NULL, or where the thread lays what is left. Not what somebody else still looks at, as to wait for it or to cancel
+ * it: that may last until behind the end of its group, so then the last one frees it. */
+static __attribute__((noinline)) void record_ends(task *t, slot *s, uint64_t is, tray **mine) {
+  if (mine && (is & PINS) == 1 && is >> GEN_AT < (uint64_t)MAX_GEN && (*mine || (*mine = tray_new())) && (*mine)->n < ON_TRAY) {
+    wake_free(atomic_load(&t->wake_fd));
+    atomic_store_explicit(&s->state, is - 1, memory_order_relaxed);
+    tray_put(*mine, s);
+  } else {
+    io_ref(t->io);
+    unpin(s);
+  }
+}
+static void record_left(task *t, tray **mine) {
+  gap(37);
+  slot *s = slot_at(t->self);
+  uint64_t is = atomic_load_explicit(&s->state, memory_order_acquire); /* closed, so there are never more pins */
+  tray *a = mine ? *mine : NULL;
+  if (a && a->n < ON_TRAY && (is & PINS) == 1 && is >> GEN_AT < (uint64_t)MAX_GEN && atomic_load_explicit(&t->wake_fd, memory_order_relaxed) < 0) { /* nearly each, so without a call */
+    atomic_store_explicit(&s->state, is - 1, memory_order_relaxed);
+    tray_put(a, s);
+  } else record_ends(t, s, is, mine);
 }
 /* What is left to do once a task is over, and the next one. Apart from `fiber_once`: the compiler would use what that one knew
  * of the thread before, and the task may have come back on another. First what is the program's own, which may take
@@ -2741,10 +2814,10 @@ static AWAY sched *fiber_over(fiber *me) {
   if (me->from) taken_over(me); /* before its group may be over, and with that who has the seat */
   group *g = me->leaves;
   me->leaves = NULL;
-  if (g) task_gone(g); /* from here on the group may be over, on another thread too */
   s->none.stack = me->stack;
   s->cur = &s->none;
-  fiber_free(s, me);
+  record_left(&record_of(me)->t, &s->tray); /* from here on `me` may be another's */
+  task_gone(g); /* and the group be over, on another thread too */
   return s;
 }
 #ifdef HELD
@@ -2776,21 +2849,32 @@ static void fiber_main(void) {
 }
 /* NULL: there is no memory, not for a stack either. A task gets that only when it begins, which it can as soon as another
  * one is over: so its thread needs to be sure of one that is idle now. */
-static fiber *fiber_new(sched *s) { /* NULL: by a thread that has no part in these tasks, so theirs finds a stack for it */
+#ifdef PION_AIO_TESTING
+static _Atomic int64_t g_records; /* so many were made */
+#endif
+static fiber *fiber_new(sched *s, tray *of, slot **used) { /* `s` NULL: by a thread that has no part in these tasks, so theirs finds a stack for it */
   if (s && !s->idle) {
     stack *k = stack_get(s);
     if (!k) return NULL;
     stack_put(s, k);
   }
-  fiber *f = s ? s->spare : NULL;
-  if (f) {
-    s->spare = f->next;
-    s->nspare--;
+  *used = tray_take(of);
+  record *r = *used ? (*used)->p : calloc(1, sizeof *r);
+  if (!r) return NULL;
+  fiber *f = &r->f;
+  if (*used) {
     f->stack = NULL;
     f->shadow = NULL;
+#ifdef PION_AIO_TESTING /* the last one may have run at another thread, by whose turns and rounds all of this counted: whoever goes by it is lost */
+    f->turn = f->able = f->until = INT64_MAX / 2;
+    f->seen = f->lap = f->nth = UINT32_MAX / 2;
+    f->more = INT32_MAX / 2;
+#endif
   } else {
-    if (!(f = calloc(1, sizeof *f))) return NULL;
     f->owns = &g_owns_none;
+#ifdef PION_AIO_TESTING
+    atomic_fetch_add(&g_records, 1);
+#endif
   }
   atomic_store_explicit(&f->on, s, memory_order_relaxed); /* nobody knows of it yet */
   f->fp = s ? s->fp : fp_now();
@@ -2800,9 +2884,11 @@ static void fiber_give(fiber *f, task *t) {
   f->of = f->t = t;
   f->g = NULL;
   f->as = f->nth = f->lap = 0;
+  f->able = 0; /* so `turn`, `until` and `more` are another task's, see `crew_ready` */
 #ifdef HELD
   f->bound = 0;
   f->inside = 0;
+  f->stuck = 0;
 #else
   f->stays = 0;
 #endif
@@ -3009,7 +3095,7 @@ static void sched_exit(void) {
   aio_close(s);
 #endif
   ring_end(s);
-  for (fiber *f = s->spare, *next; f; f = next) { next = f->next; free(f); }
+  trays_free(s->tray);
   if (s->party) atomic_fetch_or(&g_parties, s->party); /* its tasks are all over, so none waits with it any more */
 #ifdef PION_AIO_TESTING
   if (atomic_load(&s->called) || atomic_load(&s->wave.of)) say_last("aio: a thread ends, and seems to have tasks that were called for a lock\n");

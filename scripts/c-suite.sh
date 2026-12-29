@@ -220,11 +220,27 @@ on_darwin() { # value on macOS, value elsewhere
   if [ "$OS" = Darwin ]; then echo "$1"; else echo "$2"; fi
 }
 if [ "$OS" = Darwin ]; then
-  BREW=$(brew --prefix 2>/dev/null || echo /opt/homebrew)
+  ZSTD_BASE=""
+  if [ -n "${ZSTD_PREFIX:-}" ] && [ -f "$ZSTD_PREFIX/include/zstd.h" ] && [ -f "$ZSTD_PREFIX/lib/libzstd.dylib" ]; then
+    ZSTD_BASE="$ZSTD_PREFIX"
+    case "$ZSTD_PREFIX" in
+      */opt/zstd) BREW="${ZSTD_PREFIX%/opt/zstd}" ;;
+      *) BREW="$ZSTD_PREFIX" ;;
+    esac
+  elif [ -f /opt/homebrew/opt/zstd/include/zstd.h ] && [ -f /opt/homebrew/opt/zstd/lib/libzstd.dylib ]; then
+    ZSTD_BASE="/opt/homebrew/opt/zstd"
+    BREW="/opt/homebrew"
+  elif [ -f /opt/homebrew/include/zstd.h ] && [ -f /opt/homebrew/lib/libzstd.dylib ]; then
+    ZSTD_BASE="/opt/homebrew"
+    BREW="/opt/homebrew"
+  else
+    BREW=$(brew --prefix 2>/dev/null || echo /opt/homebrew)
+    ZSTD_BASE="$BREW"
+  fi
 fi
 # {{{ zstd
 if [ "$OS" = Darwin ]; then
-  ZSTD_FLAGS="-I$BREW/include -L$BREW/lib -lzstd"
+  ZSTD_FLAGS="-I$ZSTD_BASE/include -L$ZSTD_BASE/lib -lzstd"
 else
   ZSTD_FLAGS=$(pkg-config --cflags --libs libzstd 2>/dev/null || echo "-lzstd")
 fi
@@ -845,7 +861,7 @@ suite_env() {
       xcrun --sdk "$sdk" --show-sdk-build-version 2>/dev/null || echo "no $sdk"
     done
     # The Homebrew files the suites meet, by content: whether libopus is linked there at all decides on a link mode.
-    for file in "$BREW/lib/libopus.dylib" "$BREW/lib/libzstd.dylib" "$BREW"/include/zstd*.h; do
+    for file in "$BREW/lib/libopus.dylib" "$ZSTD_BASE/lib/libzstd.dylib" "$ZSTD_BASE"/include/zstd*.h; do
       if [ -f "$file" ]; then shasum -a 256 "$file"; else echo "no $file"; fi
     done
   else
@@ -1023,6 +1039,13 @@ if has ffmpeg; then
   package_submitted ffmpeg
 fi
 # }}}
+# {{{ aio
+# Start aio right after udp (and ffmpeg where available) so macOS does not leave its slowest remaining suite at the end.
+if has aio; then
+  variants submit aio run_one aio
+  package_submitted aio
+fi
+# }}}
 # Collect prerequisite PIDs separately so linking never waits for tests.
 # {{{ opus
 if has opus; then
@@ -1115,7 +1138,7 @@ fi
 # }}}
 for pkg in $PKGS; do
   case "$pkg" in
-    udp|sqlite|opus|gpu) continue ;;
+    udp|sqlite|opus|gpu|aio) continue ;;
     ffmpeg) continue ;;
     keyring) if [ "$OS" != Darwin ]; then continue; fi ;;
   esac

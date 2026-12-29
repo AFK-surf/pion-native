@@ -165,9 +165,36 @@ for pkg in $PKGS; do
 done
 
 pids=""
+failed=0
+build_cap=${CI_WINDOWS_BUILD_JOBS:-3}
+case "$build_cap" in
+  0*|*[!0-9]*|'') echo "expected a positive integer CI_WINDOWS_BUILD_JOBS (got '$build_cap')" >&2; exit 2 ;;
+esac
+
+wait_for_slot() { # cap
+  local cap=$1 alive kept pid
+  [ "$cap" -gt 0 ] || return 0
+  while true; do
+    alive=0
+    kept=""
+    for pid in $pids; do
+      if kill -0 "$pid" 2>/dev/null; then
+        alive=$((alive + 1))
+        kept="$kept $pid"
+      else
+        wait "$pid" || failed=1
+      fi
+    done
+    pids=$kept
+    [ "$alive" -lt "$cap" ] && return 0
+    sleep 0.2
+  done
+}
+
 start_for() { # pkg name command...
   local pkg=$1
   shift
+  wait_for_slot "$build_cap"
   workers=$((workers + 1))
   local w=$workers
   if [ -n "$pkg" ]; then
@@ -204,7 +231,8 @@ start() { # name command...
 }
 
 finish() { # waits for all that was started
-  rc=0
+  rc=$failed
+  failed=0
   for pid in $pids; do wait "$pid" || rc=1; done
   pids=""
   echo "[$(($(date +%s) - T0)) s] $1"
@@ -398,17 +426,8 @@ updater_sys_build() {
 
 short_needed=0
 last_needed=0
-# {{{ gpu
-if has gpu; then
-  start_for gpu gpu gpu
-  start_for gpu gpu-msvc gpu_msvc
-  package_submitted gpu
-fi
-# }}}
+# Start the heaviest aio builds first within the Round 1 concurrency cap to avoid 5-way compiler thrashing.
 start aio-pion-build aio_pion_build
-start aio-msvc-pion-build aio_msvc_pion_build
-start threep-gpu-pion-build threep_gpu_pion_build
-start seep-check seep_check
 # {{{ aio
 if has aio; then
   last_needed=1
@@ -416,6 +435,16 @@ if has aio; then
   start_for aio aio-msvc-build aio_msvc_build
 fi
 # }}}
+start aio-msvc-pion-build aio_msvc_pion_build
+start threep-gpu-pion-build threep_gpu_pion_build
+# {{{ gpu
+if has gpu; then
+  start_for gpu gpu gpu
+  start_for gpu gpu-msvc gpu_msvc
+  package_submitted gpu
+fi
+# }}}
+start seep-check seep_check
 # {{{ tcp
 if has tcp; then
   last_needed=1
@@ -475,6 +504,7 @@ fi
 finish "built, and tested but for what must not be disturbed"
 
 # Round 2
+build_cap=0
 export PION_SKIP_LAST_PORT=1
 aio_pion() {
   local out

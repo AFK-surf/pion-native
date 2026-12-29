@@ -11394,6 +11394,66 @@ static void avi_overlap(const char *path, const char *names, int64_t len) {
     CHECK(unlink(path) == 0);
 }
 
+// An AVI whose index of the pictures leads to nothing at the beginning: the first one comes `late` pictures behind the sound, or (0)
+// is not called a keyframe there. Each jump comes from elsewhere, since behind one to a byte the demuxer counts on from where it was.
+static void avi_late(const char *path, const char *names, int64_t len, int late) {
+    make(path, names, len, 4000000);
+    int64_t size = 0, info[16], times[FRAMES];
+    uint8_t *film = slurp(path, &size), *p = film, red[4];
+    for (; memcmp(p, late > 0 ? "strh" : "idx1", 4) != 0; p++) {
+    }
+    for (p += 8; memcmp(p, late > 0 ? "vids" : "00dc", 4) != 0; p += 16) {
+        CHECK(late == 0); // the track of the pictures is the first one
+    }
+    AV_WL32(p + (late > 0 ? 28 : 4), late); // when the track starts, or the flags of the picture
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL && fwrite(film, 1, (size_t)size, f) == (size_t)size && fclose(f) == 0);
+    free(film);
+
+    int64_t alone = reader(path, 1, 0), r = reader(path, 1, 1), straight = reader(path, 1, 1);
+    CHECK(alone > 0 && r > 0 && straight > 0);
+    int grey[FRAMES], got = 0;
+    for (int i = 0; i < FRAMES; i++) {
+        EQ(picture(alone, info, &grey[i], red), 1);
+        times[i] = info[1];
+    }
+    EQ(times[0], late * 40000);
+    for (int i = late > 0 ? -2 : 0; i < 14; i++) { // at 0, on the way to the first picture, and at each one behind it
+        int64_t cut = i < 0 ? times[0] * (i + 2) / 2 : times[i];
+        EQ(pion_ffmpeg_reader_seek(alone, 1500000), 0);
+        EQ(picture(alone, info, &got, red), 1);
+        EQ(pion_ffmpeg_reader_seek(alone, cut), 0);
+        EQ(picture(alone, info, &got, red), 1);
+        EQ(info[1], times[FFMAX(i, 0)]);
+        EQ(got, grey[FFMAX(i, 0)]);
+
+        int16_t want[1536 * 2], sound[1536 * 2];
+        int n = avi_sound_at(straight, cut, want), error = 0;
+        EQ(pion_ffmpeg_reader_seek(r, 1500000), 0);
+        avi_sound_at(r, 1500000, sound);
+        EQ(pion_ffmpeg_reader_seek(r, cut), 0);
+        EQ(avi_sound_at(r, cut, sound), n);
+        for (int k = 0; k < n; k++) {
+            error += abs(sound[k] - want[k]);
+        }
+        CHECK(error < n * 10);
+        EQ(pion_ffmpeg_reader_seek(r, cut), 0);
+        for (int seen = 0; !seen;) {
+            uint8_t *out = NULL;
+            CHECK(pion_ffmpeg_reader_next(r, &out, info) > 0);
+            seen = info[0] == PION_FFMPEG_KIND_VIDEO;
+            got = seen ? out[(H * 3 / 4 * W + W * 3 / 4) * 4 + 1] : got;
+            pion_ffmpeg_free(out);
+        }
+        EQ(info[1], times[FFMAX(i, 0)]);
+        EQ(got, grey[FFMAX(i, 0)]);
+    }
+    EQ(pion_ffmpeg_reader_close(alone), 0);
+    EQ(pion_ffmpeg_reader_close(straight), 0);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    CHECK(unlink(path) == 0);
+}
+
 static void test_avi_jumps(void) {
     char path[512];
     make(at(path, "back.avi"), NAMES("avi\0\0mpeg4\0\0g=6\nbf=2\0pcm_s16le\0"), 4000000);
@@ -11433,6 +11493,14 @@ static void test_avi_jumps(void) {
         avi_overlap(at(path, "mp3.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0libmp3lame\0b=32000"));
     } else {
         printf("skipped: AVI jumps, libmp3lame encoder not in this build\n");
+    }
+
+    for (int late = 0; late <= 10; late += 5) {
+        avi_late(at(path, "late.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0" AAC "\naac_pns=0"), late);
+        avi_late(at(path, "late.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0mp2\0"), late);
+        if (pion_ffmpeg_has_codec("libmp3lame", 10, 1)) {
+            avi_late(at(path, "late.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0libmp3lame\0b=32000"), late);
+        }
     }
 
     // The sound begins before a keyframe, the pictures do not: none of the group before it is decoded.

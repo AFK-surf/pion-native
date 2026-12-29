@@ -77,4 +77,5 @@ rename fails, `lkg` goes back to `current`.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.1.2 | It did not compile with Pion 0.3.0: `updater`, `crypto`, `flate` and `base64` still said `#verify`. | It takes `updater` 0.3.10 and the others from the same commit. | No action needed. |
 | 0.1.1 | Recovery from an unreadable migration barrier could use an older journal or last-known-good build. | When the migration barrier is unreadable and the journal supplies no build, the newest executable release slot also sets the minimum build that may be opened. | No action needed. |

@@ -1470,12 +1470,10 @@ static void waits_in_a_row(fjob *j) {
     pion_aio_test_quick(1);
     IS(__wrap_pion_chan_send(j->in, v), 1);
   }
-  if (j->nth == 2) pion_aio_test_tick(0); /* nobody goes on behind this one */
   j->got = v;
 }
 static void sends_in_a_row(fjob *j) {
   IS(g_waits, 3);
-  pion_aio_test_tick(1000); /* turns are short here, however long the machine takes for them: else the second value goes to the second one (`long_way`) */
   pion_aio_task_cancel(j[-2].id); /* so it stands in line, before the one that is woken now */
   pion_aio_test_quick(0);
   for (int i = 1; i <= 2; i++) IS(__wrap_pion_chan_send(j->in, i), 1);
@@ -1483,6 +1481,7 @@ static void sends_in_a_row(fjob *j) {
 }
 static void test_woken_straight(int64_t io, int stays) {
   static void (*const does[][2])(fjob *) = {{gets_a_thing, hands_a_thing}, {gets_it_there, hands_it_there}, {waits_in_a_row, sends_in_a_row}};
+  pion_aio_test_tick(1000); /* turns are short here, however long the machine takes for them. Else one that took long does not come into the hand (`is_long`), and the second value goes to the second one (`long_way`) */
   for (int k = 0; k < 3; k++) {
     if (k == 1 && !stays) continue;
     int n = k == 2 ? 3 : 1;
@@ -1499,6 +1498,7 @@ static void test_woken_straight(int64_t io, int stays) {
     IS(__wrap_pion_chan_recv_timeout(c, 0, &v), -1);
     pion_rc_dec(c);
   }
+  pion_aio_test_tick(0);
 }
 /* Who goes on next at a thread that has nobody to share with: the same steps in every build. */
 static void test_woken_order(int64_t own) {

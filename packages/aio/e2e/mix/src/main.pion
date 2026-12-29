@@ -262,7 +262,7 @@ fn passes(a : All, d : Dice) -> Unit {
   }
   let left = AtomicInt::new(senders)
   let count = AtomicInt::new(0)
-  let sum = AtomicInt::new(0)
+  let came = many(senders * each, fn() { AtomicInt::new(0) })
   a.io.group(fn(g) {
     for s in 0..<senders {
       let way = below(d, 4)
@@ -319,14 +319,14 @@ fn passes(a : All, d : Dice) -> Unit {
             let i = v % 1000000
             expect(i > last[s], "in their order: " + i.to_string() + " behind " + last[s].to_string())
             last[s] = i
+            expect(came[s * each + i - 1].fetch_add(1) == 0, "each comes once: " + i.to_string() + " of sender " + s.to_string() + " came again")
             let _ = count.fetch_add(1)
-            let _ = sum.fetch_add(i)
           }
         }
       }) }), "taker")
     }
   })
-  expect(count.load() == senders * each && sum.load() == senders * each * (each + 1) / 2, "each comes once: " + count.load().to_string() + " of " + (senders * each).to_string())
+  expect(count.load() == senders * each, "all of them come: " + count.load().to_string() + " of " + (senders * each).to_string())
 }
 
 fn asks(a : All, d : Dice) -> Unit {
@@ -772,12 +772,14 @@ fn round(world : World, io : aio::Io, id : String, seed : Int, keeps : Bool, wit
   (a.did.load(), a.longest.load(), a.others.load(), a.free.load())
 }
 
-fn watches(io : aio::Io, since : AtomicInt, over : AtomicInt, most : Int) -> Unit {
+/// Never 0. The clock itself would not do: an `Int` holds 24 days of it, and a machine may run for longer.
+fn ms_since(begun : Int64) -> Int { ((clock_monotonic_us() - begun) / 1000L).to_int() + 1 }
+
+fn watches(io : aio::Io, begun : Int64, since : AtomicInt, over : AtomicInt, most : Int) -> Unit {
   while over.load() == 0 {
     nap_in_c(50)
     let from = since.load()
-    let now = (clock_monotonic_us() / 1000L).to_int()
-    if from != 0 && now - from > most {
+    if from != 0 && ms_since(begun) - from > most {
       expect(false, "a round that does not end:\n" + io.tasks())
     }
   }
@@ -812,7 +814,7 @@ pub fn main(world : World) -> Int {
     let since = AtomicInt::new(0)
     let over = AtomicInt::new(0)
     scope(world, fn(s) {
-      spawn(s, fn() { watches(io, since, over, most) })
+      spawn(s, fn() { watches(io, begun, since, over, most) })
       for _ in 0..<8 {
         if clock_monotonic_us() >= end {
           break
@@ -820,7 +822,7 @@ pub fn main(world : World) -> Int {
         SEED.store(seed)
         ROUND.store(rounds)
         let from = clock_monotonic_us()
-        since.store((from / 1000L).to_int())
+        since.store(ms_since(begun))
         let (n, l, others, free) = round(world, io, begun.to_string(), seed, !named, without)
         since.store(0)
         let took = (clock_monotonic_us() - from).to_int()

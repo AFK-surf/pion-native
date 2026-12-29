@@ -187,6 +187,76 @@ static void test_releases(int64_t io) {
   for (int who = 0; who < LETS_GO; who++)
     for (int does = 0; does < DOES_THERE; does++) RUN(test_released(io, does, who));
 }
+/* What a `Mutex` had is let go of behind its unlock, but in the same call, so before anybody here is called for the lock (`pion_mutex_set_and_unlock`). And that may wait for just the one who has it next.
+ * Who sets it: a task that has it, one that stands in line for it itself, or a thread without tasks that has it. And whether the function waits by a call of the library, or for something that only it
+ * knows. */
+enum { SETS_ITS_OWN, SETS_ANY, SETS_FROM_OUTSIDE };
+void pion_aio_test_second(int64_t ns), pion_aio_test_lock_times(int64_t comes, int64_t kept, int64_t stays, int64_t looks);
+int32_t pion_aio_test_brisk(void);
+static struct { int by_itself; lock m; chan *said; _Atomic int locked, had; } g_old;
+static int32_t old_line(void) { return pion_aio_test_lock_line(&g_old.m, NULL, NULL); }
+static void wants_the_next(void *p) {
+  int64_t v;
+  (void)p;
+  if (g_old.by_itself) { UNTIL(atomic_load(&g_old.had)); return; }
+  IS(__wrap_pion_chan_recv(g_old.said, &v), 1);
+  IS(v, 1);
+}
+static void has_it_next(fjob *j) {
+  (void)j;
+  IS(__wrap_pion_mutex_lock(&g_old.m), 0);
+  atomic_store(&g_old.had, 1);
+  IS(__wrap_pion_chan_send(g_old.said, 1), 1);
+  __wrap_pion_mutex_unlock(&g_old.m);
+}
+static void sets_its_own(fjob *j) {
+  __wrap_pion_mutex_lock(&g_old.m);
+  atomic_store(&g_old.locked, 1);
+  if (j) while (!old_line()) IS(pion_aio_sleep(j->io, 1), 0);
+  else UNTIL(old_line() && !pion_aio_test_brisk()); /* no thread has anything to do any more, so `stall_watch` looks only once a second */
+  __wrap_pion_mutex_set_and_unlock(&g_old.m, 0);
+}
+static void sets_any(fjob *j) { (void)j; __wrap_pion_mutex_set(&g_old.m, 0); }
+static void *sets_from_outside(void *p) { sets_its_own(NULL); return p; }
+static void lets_go_of_old(int64_t io, int how, int by_itself) {
+  fjob set = {.f = how == SETS_ANY ? sets_any : sets_its_own, .io = io}, next = {.f = has_it_next, .io = io};
+  pthread_t t;
+  g_old.by_itself = by_itself;
+  g_old.m = (lock){.mu = PTHREAD_MUTEX_INITIALIZER, .v = (int64_t)(uintptr_t)pion_alloc(8, 8, wants_the_next), .obj = 1};
+  g_old.said = CHAN(1);
+  atomic_store(&g_old.locked, 0);
+  atomic_store(&g_old.had, 0);
+  pion_aio_test_lock_times(INT64_C(3600) * 1000000000, -1, -1, -1); /* whoever is called is not taken to be late, so that the one behind it does not get in first */
+  if (how == SETS_ANY) __wrap_pion_mutex_lock(&g_old.m);
+  if (how == SETS_FROM_OUTSIDE) {
+    pion_aio_test_second(1000000);
+    CHECK(!pthread_create(&t, NULL, sets_from_outside, NULL));
+  }
+  IS(pion_aio_group_enter(io), 0);
+  if (how != SETS_FROM_OUTSIDE) fgo(&set);
+  while (how == SETS_ANY ? !old_line() : !atomic_load(&g_old.locked)) IS(pion_aio_sleep(io, 1), 0);
+  fgo(&next);
+  if (how == SETS_ANY) {
+    while (old_line() < 2) IS(pion_aio_sleep(io, 1), 0);
+    __wrap_pion_mutex_unlock(&g_old.m);
+  }
+  pion_aio_group_exit();
+  if (how == SETS_FROM_OUTSIDE) CHECK(!pthread_join(t, NULL));
+  pion_aio_test_second(1000000000);
+  pion_aio_test_lock_times(-1, -1, -1, -1);
+  IS(g_old.m.v, 0);
+  IS(atomic_load(&g_old.had), 1);
+  if (by_itself) IS(chan_holds(g_old.said), 1);
+  pion_rc_dec(g_old.said);
+}
+static void test_lets_go_of_old(int64_t io) {
+  RUN(lets_go_of_old(io, SETS_ITS_OWN, 0));
+  RUN(lets_go_of_old(io, SETS_ANY, 0));
+  RUN(lets_go_of_old(io, SETS_FROM_OUTSIDE, 0));
+  RUN(lets_go_of_old(io, SETS_ITS_OWN, 1));
+  RUN(lets_go_of_old(io, SETS_ANY, 1));
+  RUN(lets_go_of_old(io, SETS_FROM_OUTSIDE, 1));
+}
 /* At a thread that has no tasks it only matters that nothing is made. */
 static void test_released_alone(void) {
   g_there.does = FILLS_IT;

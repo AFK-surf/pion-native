@@ -17,7 +17,8 @@ What is to hold:
 - `comes` was called. Nobody before `next` still has to be, but for those that were passed over, and none of these stands before `over`.
 - Nobody is forgotten: from each state on there is a way to one where all are through. The lock is never free with somebody asleep in line whom nobody will call.
 - That holds without the watch, too, unless they wait for each other in another way as well: a task that goes round until another one is through keeps its thread
-  from whoever is first in line there. Then it takes the watch, which goes on to the next one as well.
+  from whoever is first in line there. Then it takes the watch, which goes on to the next one as well. And what was in the `Mutex` before goes behind the unlock, but
+  before anybody is called: if that waits for one who stands in line only the watch can call that one.
 
 One step is one access to what they share: a try, the runtime's unlock, the look whether anybody waits behind that, and what is done with the shard's lock (`mu`)
 piece by piece, since tries and unlocks come without it. Whatever depends on time or on the rest of the program is left open, so all of it is tried: when it is time to
@@ -32,7 +33,7 @@ stays there for a while (`mutex_stays`), and when the watch looks.
 import sys, time
 
 # One letter for each: tasks of the thread `a` or `b`, `P` a thread without tasks. `turns`: so often each wants the lock. `gives`: a task may go on without the others
-# of its thread. `spins`: this one, a task, does not want the lock but goes round until the last one is through.
+# of its thread. `spins`: this one, a task, does not want the lock but goes round until the last one is through. `sets`: what this one replaces waits for that, each time.
 SETUPS = {
     'one':    dict(who='aaa', turns=2),
     'two':    dict(who='ab', turns=3),
@@ -52,6 +53,11 @@ SETUPS = {
     'wave':   dict(who='aaab', turns=1),
     'waveP':  dict(who='aaaP', turns=1),
     'waves':  dict(who='aabb', turns=1),
+    'sets':   dict(who='aP', turns=2, sets=0),
+    'setsP':  dict(who='Pa', turns=2, sets=0),
+    'setsb':  dict(who='ab', turns=2, sets=0),
+    'sets2':  dict(who='aab', turns=(1, 1, 2), sets=0),
+    'sets3':  dict(who='abP', turns=1, sets=0),
     'long':   dict(who='aaab', turns=(1, 1, 1, 2)),
     'longP':  dict(who='aaaP', turns=(1, 1, 1, 2)),
 }
@@ -72,9 +78,10 @@ FIXES = {
     'watch':  ('spinsb', 'the watch goes on without one that does not come'),
     'next':   ('spinsb', 'and calls the next one then'),
     'near':   ('wave',   'who came in vain is not passed over'),
+    'left':   ('setsb',  'the watch calls one as well where nobody is on the way and nobody has the lock'),
 }
-(IDLE, TRY, ASKS, ASKED, KEPT, LOOKS, STAYS, WAITS, TO_LINE, IN_LINE, SECOND, SLEEPS, LEAVES, HAS, UNLOCKS, QUIET, GONE, CALLS, CALLED, SPINS, OVER) = range(21)
-NAMES = 'idle tries asks asked kept looks stays waits to_line in_line second sleeps leaves has unlocks quiet gone calls called spins over'.split()
+(IDLE, TRY, ASKS, ASKED, KEPT, LOOKS, STAYS, WAITS, TO_LINE, IN_LINE, SECOND, SLEEPS, LEAVES, HAS, UNLOCKS, QUIET, GONE, OLD, CALLS, CALLED, SPINS, OVER) = range(22)
+NAMES = 'idle tries asks asked kept looks stays waits to_line in_line second sleeps leaves has unlocks quiet gone old calls called spins over'.split()
 # `line`: all that wait, as they came. `counts`: the thread where one was called, until it is there. `waved`: it belongs to a wave there. `shut`: the threads where one of those is there
 KEYS = ('pc', 'on', 'left', 'woken', 'near', 'counts', 'line', 'comes', 'next', 'sure', 'owner', 'mu', 'runs', 'alone', 'just', 'waved', 'shut', 'over')
 OTHERS = '+others' in sys.argv  # the count of those that were called at a thread is over all locks
@@ -96,7 +103,7 @@ def behind(line, i):
     return line[j] if j < len(line) else -1
 
 
-def steps(st, who, fix, gives, spins, watch, first=False):
+def steps(st, who, fix, gives, spins, watch, first=False, sets=-1):
     """All that can come next."""
     pc, on, left, woken, near, counts, line, comes, nxt, sure, owner, mu, runs, alone, just, waved, shut, over = st
     n, out = len(pc), []
@@ -190,7 +197,7 @@ def steps(st, who, fix, gives, spins, watch, first=False):
         ways = called(k, p, on[p])
         if not here or on[p] != on[by]:
             ways += [dict(w, near=put(k['near'], p, 1)) for w in ways]  # its thread has nothing to do
-            if here and not BOUND and (spins < 0 or p not in (spins, n - 1)):  # who goes round and the one it waits for stay apart: at one thread neither would get on
+            if here and not BOUND and (max(spins, sets) < 0 or p not in (spins, sets, n - 1)):  # who goes round and the one it waits for stay apart: at one thread neither would get on
                 ways += called(dict(k, on=put(k['on'], p, on[by])), p, on[by])  # it comes along
         for w in ways:
             may += calls(by, w, p)
@@ -302,7 +309,9 @@ def steps(st, who, fix, gives, spins, watch, first=False):
                 go(pc=put(pc, i, GONE), left=put(left, i, left[i] - 1), owner=-1)
         elif at in (UNLOCKS, QUIET):  # only without `last`
             go(pc=put(pc, i, CALLS if at == UNLOCKS else IDLE), owner=-1)
-        elif at == GONE:
+        elif at == GONE and i == sets:
+            go(pc=put(pc, i, OLD))
+        elif at == GONE or at == OLD and pc[-1] == OVER:
             go(pc=put(pc, i, CALLS if line else IDLE))
         elif at == CALLS:
             if mu < 0:
@@ -318,10 +327,17 @@ def steps(st, who, fix, gives, spins, watch, first=False):
     if watch and mu < 0 and comes >= 0 and fix != 'watch':  # `locks_seen`
         for m in line_calls(None) if fix != 'next' else (dict(comes=-1, sure=0),):
             go(**m)
+    elif watch and mu < 0 and line and owner < 0 and fix not in ('watch', 'next', 'left'):  # `is_left`: it takes the lock, with that of the line
+        go(owner=n, mu=n)
+    elif mu == n and owner == n:
+        go(owner=-1)
+    elif mu == n:  # by now somebody else may have it
+        for m in line_calls(None):
+            go(mu=-1, **m)
     return out
 
 
-def explore(who, turns, fix=None, gives=False, spins=-1, watch=True, first=False):
+def explore(who, turns, fix=None, gives=False, spins=-1, watch=True, first=False, sets=-1):
     """What is wrong, if anything is, the state where it is, and from where each one was reached."""
     n = len(who)
     none = (0,) * n
@@ -330,7 +346,7 @@ def explore(who, turns, fix=None, gives=False, spins=-1, watch=True, first=False
     while todo:
         st = todo.pop()
         try:
-            out = steps(st, who, fix, gives, spins, watch, first)
+            out = steps(st, who, fix, gives, spins, watch, first, sets)
         except Wrong as e:
             return str(e), st, seen
         if all(p == OVER for p in st[0]):
@@ -364,7 +380,7 @@ def show(seen, st):
 
 def tried(name, fix, watch=True):
     if fix:  # the watch hides most of them, only later than anybody should wait
-        watch = fix in ('next', 'this')
+        watch = fix in ('next', 'left')
     return explore(fix=fix, watch=watch, **SETUPS[name])
 
 
@@ -380,7 +396,7 @@ def main(args):
         return bool(what)
     for name, setup in SETUPS.items() if not args else ():
         for watch in (False, True):
-            if not watch and 'spins' in setup or watch and name == 'long':
+            if not watch and ('spins' in setup or 'sets' in setup) or watch and name == 'long':
                 continue
             t = time.time()
             what, st, seen = explore(watch=watch, **setup)

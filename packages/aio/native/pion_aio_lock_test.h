@@ -778,6 +778,38 @@ static void test_lock_unsure(void) {
   line_was("10");
   IS(pion_aio_shutdown(io), 0);
 }
+/* Whoever lets go of the lock may not come to call the next one for long (`test_lets_go_of_old`). So `stall_watch` does, once nobody has the lock. But not in a program of one thread: all have the
+ * same number there, so that one would find the lock taken by itself. */
+static void looks_twice(void) { for (int64_t n = pion_aio_test_locks_seen(); pion_aio_test_locks_seen() < n + 2; usleep(100)) pion_aio_test_look(); }
+static _Atomic int g_in_vain;
+static void counts_in_vain(int32_t at) { if (!at) atomic_fetch_add(&g_in_vain, 1); } /* one goes back into the line */
+static void test_lock_left(void) {
+  int64_t io = (pion_aio_open)(PION_AIO_FIBERS, 10, 1);
+  CHECK(io > 0);
+  fjob j = {.f = has_it_again, .io = io, .limit = 1};
+  pthread_t t;
+  int32_t called;
+  line_from(AN_HOUR);
+  __wrap_pion_mutex_lock(&g_line.m);
+  CHECK(!pthread_create(&t, NULL, task_has_it, &j));
+  UNTIL(pion_aio_test_lock_line(&g_line.m, NULL, NULL) == 1);
+  atomic_store(&g_in_vain, 0);
+  pion_aio_test_gap(counts_in_vain);
+  pion_aio_test_fair(AN_HOUR, 1);
+  for (int one = 0; one < 2; one++) { /* it is held; it is free, but there is one thread */
+    if (one) atomic_store(&g_one_thread, 1);
+    if (one) __real_pion_mutex_unlock(&g_line.m);
+    looks_twice();
+    IS(pion_aio_test_lock_line(&g_line.m, &called, NULL), 1);
+    IS(called, 0);
+    IS(atomic_load(&g_in_vain), 0);
+  }
+  pion_aio_test_gap(NULL);
+  atomic_store(&g_one_thread, 0);
+  CHECK(!pthread_join(t, NULL));
+  line_was("0");
+  IS(pion_aio_shutdown(io), 0);
+}
 /* One that came in vain was called again, and is late before the lock is kept for anybody. When the time for that comes it is not kept for this one, which would be for an hour here: whoever stands behind it is
  * called first (1). */
 static void goes_on_and_halts(fjob *j) {
@@ -985,6 +1017,7 @@ static void test_locks_of_one(int64_t io) {
   RUN(test_lock_looks_on(CAME_SOON));
   RUN(test_lock_looks_on(ALL_ALONE));
   RUN(test_lock_unsure());
+  RUN(test_lock_left());
   RUN(test_lock_late_unsure());
   RUN(test_lock_in_vain(0));
   RUN(test_lock_in_vain(1));

@@ -43,8 +43,11 @@ static int32_t chan_holds(chan *c) { /* and nothing after that */
   return n;
 }
 static _Thread_local uint64_t t_tid;
-typedef struct { pthread_mutex_t mu; int64_t v; _Atomic uint64_t owner; } lock;
+typedef struct { pthread_mutex_t mu; int64_t v; _Atomic uint64_t owner; int32_t obj; } lock; /* `obj`: `v` is counted */
 static uint64_t lock_tid(void) { return t_tid ? t_tid : (uintptr_t)&t_tid; }
+static _Atomic int g_one_thread; /* the runtime knows of one thread only: then all have the number 1 */
+uint64_t pion_cur_tid(void);
+uint64_t pion_cur_tid(void) { return atomic_load(&g_one_thread) ? 1 : lock_tid(); }
 int32_t pion_mutex_try_lock(void *m, int64_t *v);
 int32_t pion_mutex_try_lock(void *m, int64_t *v) {
   lock *l = m;
@@ -74,15 +77,24 @@ MADE(void, mutex_unlock, void *m) {
   l->owner = 0;
   CHECK(!pthread_mutex_unlock(&l->mu));
 }
+/* What was in it is let go of behind the unlock, in the same call. */
 MADE(void, mutex_set, void *m, int64_t v) {
   lock *l = m;
   int own = l->owner == lock_tid();
   if (!own && t_releases) atomic_fetch_add(&g_held_up, 1);
   if (!own) CHECK(!pthread_mutex_lock(&l->mu));
+  int64_t was = l->obj ? l->v : 0;
   l->v = v;
   if (!own) CHECK(!pthread_mutex_unlock(&l->mu));
+  if (was) pion_rc_dec((void *)(uintptr_t)was);
 }
-MADE(void, mutex_set_and_unlock, void *m, int64_t v) { ((lock *)m)->v = v; __real_pion_mutex_unlock(m); }
+MADE(void, mutex_set_and_unlock, void *m, int64_t v) {
+  lock *l = m;
+  int64_t was = l->obj ? l->v : 0;
+  l->v = v;
+  __real_pion_mutex_unlock(m);
+  if (was) pion_rc_dec((void *)(uintptr_t)was);
+}
 
 MADE(void, scope_spawn, void *s, void (*f)(void *), void *v) { if (f) CHECK(!pthread_create(s, NULL, (void *(*)(void *))(uintptr_t)f, v)); }
 MADE(void, scope_end, void *s) {

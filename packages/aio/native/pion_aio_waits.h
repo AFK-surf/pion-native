@@ -55,6 +55,7 @@ __attribute__((weak)) int32_t pion_mutex_try_lock(void *m, int64_t *v) { (void)m
 #else
 extern int32_t pion_mutex_try_lock(void *, int64_t *) __attribute__((weak));
 #endif
+extern uint64_t pion_cur_tid(void);
 
 /* A `Channel` is ours from its beginning to its end (`pion_aio_chan.h`): nobody asks the runtime's, and where the linker can
  * leave it out it is not in the program. */
@@ -509,8 +510,8 @@ static AWAY int mutex_looks(void *m, int64_t *v) {
  * Still its thread may be at something else for long, and that may even wait for somebody who wants the lock, too. So nobody waits for it longer than `LOCK_COMES`: behind
  * that whoever lets go of the lock calls the one behind it as well, and so on (`line_calls`), and each of them has the lock as it comes.
  *
- * And nobody may let go of the lock any more for whom all these wait. So a thread without tasks looks for itself now and then (`thread_gets`), and for the tasks
- * `stall_watch` does what one does who lets go of it (`locks_seen`).
+ * And nobody may let go of the lock any more for whom all these wait, or whoever did may not come to call one for long. So a thread without tasks looks for itself now and
+ * then (`thread_gets`), and for the tasks `stall_watch` does what one does who lets go of it (`locks_seen`).
  *
  * `pion_aio_lock_model.py` goes through every order of all this. Before there are tasks there is no line (`g_in_line`), and a thread that has begun to wait by then does so
  * in the runtime's own, that once. */
@@ -615,7 +616,16 @@ static AWAY void next_called(shard *h, const void *m) { /* somebody has let go o
   pthread_mutex_unlock(&h->mu);
   seats_told(call);
 }
-/* By `stall_watch`, at each look: nobody may let go of the lock for whom they wait. */
+/* Nobody was called, and nobody has the lock: whoever let go of it has not come to that yet. What was in a `Mutex` goes behind the unlock, but before the runtime is back here
+ * (`__wrap_pion_mutex_set_and_unlock`), and may wait for whoever has the lock next. In a program of one thread all have the number 1, so that one would take the lock for its own. But there nobody
+ * could go on meanwhile either. */
+static int is_left(const parked *first) {
+  void *m = (void *)(uintptr_t)first->at;
+  if (pion_cur_tid() == 1 || pion_mutex_try_lock(m, NULL) != 1) return 0;
+  __real_pion_mutex_unlock(m);
+  return 1;
+}
+/* By `stall_watch`, at each look. */
 static void locks_seen(void) {
 #ifdef PION_AIO_TESTING
   atomic_fetch_add(&g_locks_seen, 1);
@@ -627,7 +637,7 @@ static void locks_seen(void) {
     INSIDE(1);
     int64_t now = now_ns();
     for (int j = 0; j < QUEUES; j++) for (parked *first = g_queues[i][j]; first; first = first->beside)
-      if (first->what == TO_LOCK && first->line.comes) {
+      if (first->what == TO_LOCK && (first->line.comes || is_left(first))) {
         line_calls(first, now); /* and nobody of this thread's */
         line_known(h, first, 1);
       }

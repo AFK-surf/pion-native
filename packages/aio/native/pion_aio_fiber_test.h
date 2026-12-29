@@ -4638,7 +4638,7 @@ static void test_trays_few(void) {
   IS(pion_aio_test_saved(), kept);
   IS(pion_aio_test_trays(NULL), trays);
 }
-/* The same where each thread that leaves has one with a little on it. */
+/* The same where each thread that leaves has one with a little on it. (Nobody else may be idle there, or that one takes the task.) */
 static struct { _Atomic int in, go; } g_leavers;
 static void *leaves_one(void *p) {
   fjob j = {.f = took_turn, .io = *(int64_t *)p};
@@ -4670,6 +4670,40 @@ static void test_trays_left(void) {
   IS(pion_aio_test_saved(), kept);
   IS(pion_aio_test_trays(NULL), trays);
 }
+/* Whoever takes a tray from an Io has that one alone: those that lay below it are still the Io's. So a thread of the library, which gives back what it has as it ends, gives
+ * back no more than that. These are all at a task each until the trays lie there, so each of the others has what is left of its own task itself. */
+static void takes_tray(fjob *j) {
+  fjob k = {.f = took_turn, .io = j->io};
+  atomic_fetch_add(&g_leavers.in, 1);
+  UNTIL(atomic_load(&g_leavers.go) == 2);
+  IS(pion_aio_group_enter(j->io), 0);
+  fgo(&k);
+  pion_aio_group_exit();
+  j->got = k.got;
+}
+static void test_trays_below(void) {
+  pthread_t t[TRAYS];
+  fjob j[8];
+  int kept = pion_aio_test_saved(), trays = pion_aio_test_trays(NULL), hired = g_cores - 1;
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 100);
+  CHECK(io > 0 && hired && hired <= 8);
+  atomic_store(&g_leavers.in, 0);
+  atomic_store(&g_leavers.go, 0);
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < hired; i++) { j[i] = (fjob){.f = takes_tray, .io = io}; fgo(&j[i]); }
+  UNTIL(atomic_load(&g_leavers.in) == hired); /* this thread runs none of them */
+  for (int i = 0; i < TRAYS; i++) CHECK(!pthread_create(&t[i], NULL, leaves_one, &io));
+  UNTIL(atomic_load(&g_leavers.in) == hired + TRAYS);
+  atomic_store(&g_leavers.go, 1);
+  for (int i = 0; i < TRAYS; i++) CHECK(!pthread_join(t[i], NULL));
+  IS(pion_aio_test_trays(NULL), trays + TRAYS);
+  atomic_store(&g_leavers.go, 2);
+  pion_aio_group_exit();
+  for (int i = 0; i < hired; i++) IS(j[i].got, 1);
+  IS(pion_aio_shutdown(io), 0);
+  IS(pion_aio_test_saved(), kept);
+  IS(pion_aio_test_trays(NULL), trays);
+}
 /* Somebody is just about to cancel a task as that ends. Until this one has gone nobody else gets what is left of it, or the cancel would hit the next task there. And it
  * may last until the group and the Io are over. `later`: the task is not the first one that is over at this thread, which has a tray by then. */
 static struct { _Atomic int in, go; } g_pin;
@@ -4683,6 +4717,44 @@ static void *cancels_pinned(void *p) {
   t_pins = 1;
   pion_aio_task_cancel(*(_Atomic int64_t *)p);
   return p;
+}
+/* `shutdown` waits for tasks, not for a thread that is only about to open a group. It gave back all that lay there, so that thread must not find it any more. */
+static _Thread_local int t_comes_late;
+static void enters_after(int32_t at) {
+  if (at != 40 || !t_comes_late) return;
+  atomic_store(&g_pin.in, 1);
+  UNTIL(atomic_load(&g_pin.go));
+}
+static void *enters_late(void *p) {
+  fjob j = {.f = took_turn, .io = *(int64_t *)p};
+  t_comes_late = 1;
+  IS(pion_aio_group_enter(j.io), 0);
+  fbegin(j.io, &j, fjob_run);
+  IS(j.id, PION_AIO_E_CLOSED);
+  pion_aio_group_exit();
+  return p;
+}
+static void test_trays_gone(void) {
+  int kept = pion_aio_test_saved(), trays = pion_aio_test_trays(NULL);
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 4);
+  pthread_t t;
+  CHECK(io > 0);
+  atomic_store(&g_leavers.go, 1);
+  CHECK(!pthread_create(&t, NULL, leaves_one, &io));
+  CHECK(!pthread_join(t, NULL));
+  IS(pion_aio_test_trays(NULL), trays + 1);
+  atomic_store(&g_pin.in, 0);
+  atomic_store(&g_pin.go, 0);
+  pion_aio_test_gap(enters_after);
+  CHECK(!pthread_create(&t, NULL, enters_late, &io));
+  UNTIL(atomic_load(&g_pin.in));
+  IS(pion_aio_shutdown(io), 0);
+  IS(pion_aio_test_trays(NULL), trays);
+  atomic_store(&g_pin.go, 1);
+  CHECK(!pthread_join(t, NULL));
+  pion_aio_test_gap(NULL);
+  IS(pion_aio_test_saved(), kept);
+  IS(pion_aio_test_trays(NULL), trays);
 }
 static void is_no_cancel(fjob *j) { j->got = 1 + pion_aio_check(j->io); }
 static void test_record_pinned(int outlives, int later) {
@@ -5076,6 +5148,7 @@ static void test_fibers(void) {
   RUN(test_fiber_slots_closing());
   for (int i = 0; i < 4; i++) RUN(test_record_pinned(i & 1, i >> 1));
   if (!g_again) RUN(test_trays_left());
+  RUN(test_trays_gone());
   RUN(test_own(io));
   RUN(test_own_outside(io));
   RUN(test_own_body(io));
@@ -5153,8 +5226,8 @@ static void test_cores_spread(int64_t io) {
     pion_aio_group_exit();
     threads = on_threads(j, 40, &most);
   }
-  fjob k[100];
-  int32_t least = 100;
+  static fjob k[1000]; /* so many that whoever starts them lets some go first meanwhile */
+  int32_t least = 1000;
   for (int round = 0; round < 5; round++) {
     _Atomic int go_on = 0; /* 41 others have begun that wait, the odd one here: so there are threads with less to do, and yet */
     IS(pion_aio_group_enter(io), 0);
@@ -5162,14 +5235,15 @@ static void test_cores_spread(int64_t io) {
     for (int i = 0; i < 41; i++) while (!j[i].got) IS(pion_aio_sleep(io, 1), 0);
     int32_t given = pion_aio_test_given();
     IS(pion_aio_group_enter(io), 0);
-    for (int i = 0; i < 100; i++) { k[i] = (fjob){.f = here, .io = io}; fgo(&k[i]); }
+    for (int i = 0; i < 1000; i++) { k[i] = (fjob){.f = here, .io = io}; fgo(&k[i]); }
     pion_aio_group_exit();
-    given = pion_aio_test_given() - given; /* until the first one is over they go where fewer have begun: at most as many as make that even */
+    given = pion_aio_test_given() - given; /* until the first one is over they go where fewer have begun, each with a share of the rest: 1 + 24, 1 + 18, 1 + 13 */
+    if (getenv("SHOW")) fprintf(stderr, "%d of 1000 that are over at once went to others\n", given);
     if (given < least) least = given;
     atomic_store(&go_on, 1);
     pion_aio_group_exit();
   }
-  CHECK(least <= 40);
+  CHECK(least <= 60);
 }
 /* More stacks than a thread keeps for itself go to the others, and with the last thread they are gone. */
 void pion_aio_test_second(int64_t ns);
@@ -7496,6 +7570,7 @@ static void test_cores_all(int64_t io) {
   ALWAYS(test_chan_answers(io));
   if (g_again) return; /* the rest is among the tasks themselves */
   RUN(test_records_few(pion_aio_open(PION_AIO_FIBERS, 1000), g_cores, 1));
+  RUN(test_trays_below());
   RUN(test_chan_by_chance(io, 0)); /* one whom a plain thread wakes goes on at its own thread, also if that computes */
   RUN(test_cores_spread(io));
   RUN(test_cores_ahead(io));

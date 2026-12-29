@@ -403,6 +403,53 @@ static void test_held_started_outside(int beside) { /* 0: the others have nothin
   }
   IS(pion_aio_shutdown(io), 0);
 }
+/* Thousands that are started like that all lie at the thread that was hired first, and it gives each of the others a share of them, not
+ * one at a time. So does any other thread with what its tasks start, that one among the others. */
+enum { SENDS_MANY = 400 };
+static void lets_them_lie(fjob *j) {
+  is_at_it(j);
+  begins_there(j);
+}
+static void sends_from_there(fjob *j) {
+  j->got = HERE(NTH);
+  atomic_store(&((brought *)(uintptr_t)j->a)->at_it, 0);
+  if (j->got) shares(j->io, OUTSIDE, 1, MANY_LIE);
+}
+static void test_held_shares(void) {
+  int64_t io = held_open(OUTSIDE);
+  all_there(io, OUTSIDE);
+  for (int round = 0, good = 0; good < 3; round++) {
+    brought w = {0};
+    fjob j[SENDS_MANY];
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < SENDS_MANY; i++) {
+      j[i] = (fjob){.f = i ? begins_there : lets_them_lie, .io = io, .a = (int64_t)(uintptr_t)&w, .limit = SENDS_MANY};
+      fgo(&j[i]);
+      if (i) continue;
+      UNTIL(atomic_load(&w.at_it));
+      pion_aio_test_get_on(1);
+    }
+    int32_t given = pion_aio_test_given(), gives = pion_aio_test_sends();
+    pion_aio_test_share();
+    pion_aio_test_get_on(2);
+    atomic_store(&w.at_it, 0);
+    pion_aio_group_exit();
+    good += are_shared(j, SENDS_MANY, OUTSIDE, pion_aio_test_given() - given, pion_aio_test_sends() - gives, round);
+  }
+  as_usual();
+  for (int64_t nth = 0; !nth;) {
+    brought w = {0};
+    fjob first = {.f = is_at_it, .io = io, .a = (int64_t)(uintptr_t)&w}, j = first;
+    j.f = sends_from_there;
+    IS(pion_aio_group_enter(io), 0);
+    fgo(&first);
+    UNTIL(atomic_load(&w.at_it));
+    fgo(&j); /* begins elsewhere, since that one computes */
+    pion_aio_group_exit();
+    nth = j.got;
+  }
+  IS(pion_aio_shutdown(io), 0);
+}
 /* ---- Another thread shuts the Io down, and is through with that before the one with the group leaves it: the threads that ran its
  * tasks are gone by then, and what they had is let go of. */
 static void waits_for_the_end(fjob *j) { IS(pion_aio_sleep(j->io, 100000), PION_AIO_E_CANCELED); }
@@ -3834,6 +3881,7 @@ static void test_held_ways(void) {
   RUN(test_held_hand());
   RUN(test_held_started_outside(1));
   RUN(test_held_started_outside(0));
+  RUN(test_held_shares());
   RUN(test_held_checked());
   RUN(test_held_at_any_moment(1));
   RUN(test_held_at_any_moment(3));

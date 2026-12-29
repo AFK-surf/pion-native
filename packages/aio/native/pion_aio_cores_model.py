@@ -85,6 +85,8 @@ SETUPS = {
     'out3':  dict(ios=[(1, 2)], guests=[], tasks=2, wakes=1, out=1),
     # and here all others have more to do than one that sleeps, so none of them takes what lies at its seat
     'more':  dict(ios=[(2, 2)], guests=[], tasks=2, out=1, more=1),
+    # and here one that gives a task away sends all that lie at its seat, or some of them, along (`fresh_share`)
+    'sent':  dict(ios=[(2, 2)], guests=[(0,)], tasks=2, sends=1),
     # with the thread that watches again: a guest, a task that is started and a woken one that is kept, all in one. In the first one the
     # other thread has to be hired, in the second it is there
     'meet0': dict(ios=[(0, 1)], guests=[(0,)], tasks=1, wakes=1, acts=['keeps']),
@@ -132,15 +134,18 @@ FIXES = {
     'after':    ('home',  'who has something to do again says so, and then looks what was left there'),
     'own seat': ('out1',  'who sleeps is called for what lies at its own seat, too: a thread without one puts it there'),
     'outside':  ('out2',  'who hires the first one calls again as well: its own task may be refused behind that'),
+    'counts':   ('sent',  'what is on its way to another seat counts where it lay until it lies there: nobody gets at it meanwhile'),
+    'least':    ('hire1', 'of those that sleep it calls one that it found, though it goes through all of them for the one with the least to do'),
     'itself':   ('more',  'whoever looks may give a task to the very thread at whose seat it lies: that one may sleep, with less to do than any other'),
 }
 BIG = {'one', 'hire2', 'lack2', 'mixed', 'apart', 'new', 'may', 'late'}
 PARTS = {'three': list(itertools.combinations_with_replacement([(0, 2), (0, 3), (1, 2), (1, 3), (2, 2), (3, 3)], 3))}
 NAMED = {'three', 'new+', 'held+'} # these run only when they are named
 
+SENT = 64 # a task that lies nowhere just now, but is counted at this seat still: its root and so much
 class Hashes:
     """Hashes of 64 bits, 10 to 20 bytes for each: a `set` takes several times that. The odds that
-    two states share one are 1 in 300,000 for 10 million states, and 1 in 220 for the 407 million of `one`."""
+    two states share one are 1 in 300,000 for 10 million states, and 1 in 190 for the 440 million of `one`."""
     def __init__(self): self.n, self.at = 0, array('q', [0]) * (1 << 16)
     def add(self, h): # whether it is a new one
         at = self.at; last = len(at) - 1
@@ -150,19 +155,20 @@ class Hashes:
             if at[i] == h: return False
             i = i + 1 & last
         at[i] = h; self.n += 1
-        if self.n * 5 > last * 4: # `one` fills 76 % of 4 GB: at three in four it would go on in 8 GB, and need 12 to get there
+        if self.n * 6 > last * 5: # `one` fills 82 % of 4 GB: at four in five it would go on in 8 GB, and need 12 to get there
             self.n, self.at = 0, array('q', [0]) * (2 * len(at))
             for h in at:
                 if h: self.add(h)
         return True
 
 class Model:
-    def __init__(self, ios, guests, tasks, wakes=0, leaves=(), acts=(), out=0, more=0, busy=(), keeps=(), lies=(), off=()):
+    def __init__(self, ios, guests, tasks, wakes=0, leaves=(), acts=(), out=0, more=0, sends=0, busy=(), keeps=(), lies=(), off=()):
         self.on = {k: k not in off for k in FIXES}
         self.stays = wakes > 0 or bool(keeps) # who looks in vain may do so again: only then, or there would be ten times as many states
         self.leaves = leaves   # these guests may
         self.acts = acts       # with these there is a watch
         self.more = more       # whoever sleeps has less to do than all others
+        self.sends = sends     # whoever gives one away sends others along
         self.busy = busy
         self.only = tasks if isinstance(tasks, list) else None # then `left` has a bit for each
         if self.only: tasks = (1 << len(tasks)) - 1
@@ -207,6 +213,7 @@ class Model:
     def may_run(self, seat, root): return self.seats[seat][2] or root == seat
     def lies_for(self, S, v, x):
         q = S[v][2]
+        if self.sends: q = [r for r in q if r < SENT]
         if not q: return False
         if self.on['behind']: return any(self.may_run(x, r) for r in q)
         return self.may_run(x, q[0])
@@ -215,13 +222,14 @@ class Model:
         k = self.seats[w][0]
         return I[k][6] and self.takes(I, w) and any(v != w and S[v][3] for v in self.of_io[k])
     def sees(self, S, I, w):
+        if self.sends and self.on['counts'] and any(r >= SENT and self.may_run(w, r - SENT) for v in self.of_io[self.seats[w][0]] for r in S[v][2]): return True
         return self.rings(S, I, w) or any((v != w or self.on['own seat']) and S[v][1] and self.lies_for(S, v, w) for v in self.of_io[self.seats[w][0]])
     def takers(self, S, v): # `seat_look`: who may be given what lies at seat `v`. That a thread with more to do takes one all the same after `STUCK_FOR` is left out
         return [x for x in self.of_io[self.seats[v][0]] if S[x][0] and S[x][1] and self.lies_for(S, v, x) and
                 (self.on['itself'] if x == v else not (self.more and S[v][0]))]
     def hires(self, I, T, k): return next(x for x in range(self.nh) if self.seats[self.threads[x][0]][0] == k and T[x][0] == ('none',))
     def outside(self): return self.out < self.w
-    def begins(self, S, t): return self.outside() and any(S[v][2] for v in self.threads[t]) # `fresh_here`
+    def begins(self, S, t): return (self.outside() or self.sends) and any(S[v][2] for v in self.threads[t]) # `fresh_here`
 
     def next(self, st):
         """(what happens, state) for each step any thread can do."""
@@ -298,6 +306,7 @@ class Model:
         def take(v, x):
             q = list(S_[v][LIE])
             for i, r in enumerate(q):
+                if r >= SENT: continue # it is not there any more
                 if self.may_run(x, r):
                     del q[i]; seat(v, LIE, tuple(q)); return True
                 if not self.on['behind']: return False
@@ -422,6 +431,9 @@ class Model:
             take(v, v); io(k, NFRESH, I[k][NFRESH] - 1)
             r = [('begins one of its own', go(('busy', 0) if idle else ('run',), ready=int(idle and bool(W))))]
             if W and I[k][NHIRED] < self.most[k]: r.append(('wants to give away one of its own', go(('seek', 0, v, pc))))
+            for x in self.of_io[k] if self.sends else ():
+                for n in range(1, len(S_[v][LIE]) + 1) if x != v and self.seats[x][2] and S[x][LISTED] else ():
+                    r.append((f'is about to give one to seat {x}, and {n} more', go(('send', 0, v, x, n, pc))))
             return r
         if op == 'seek': # `seat_for`, when it hires, and `seat_give`
             i, v, then = pc[1:4]; k = self.seats[v][0]
@@ -437,6 +449,14 @@ class Model:
                 return [(f'hires {self.name(new)}', go(('hired', new, k, 0, ('seek', 2, v, then, new))))]
             new = pc[4]; q = T_[new]; T_[new] = (q[0], 1, 1, *q[3:])
             return [(f'gives it to {self.name(new)}', go(then))]
+        if op == 'send': # `fresh_share`, and `seat_give`
+            i, v, x, n, then = pc[1:]
+            q = S[v][LIE]
+            if i == 0: seat(v, LIE, q[n:] + tuple(r + SENT for r in q[:n])); return [('takes them out', go(('send', 1, v, x, n, then)))]
+            if i == 1: seat(x, LIE, S[x][LIE] + tuple(r - SENT for r in q if r >= SENT)); return [(f'puts them at seat {x}', go(('send', 2, v, x, n, then)))]
+            if i == 2: seat(v, LIE, tuple(r for r in q if r < SENT)); return [('counts them here no longer', go(('send', 3, v, x, n, then)))]
+            give(x) # then it looks for the next one, or goes on with what else stands in its line
+            return [(f'gives one to seat {x}', go(then)), (f'gives one to seat {x}, and has something else to do', go(('busy', 0) if then[2] else ('run',), ready=int(bool(then[2]) and bool(W))))]
         if op == 'add':
             v, i, n = pc[1:]; k = self.seats[v][0]
             if i == 0: io(k, NFRESH, I[k][NFRESH] + 1); return [('counts it', go(('add', v, 1, n)))]
@@ -446,7 +466,8 @@ class Model:
             if not I[k][NIDLE]: return [('sees no idle one', go(('run',)))]
             return [('calls', go(('call', 0, k, ('run',))))]
         if op == 'call':
-            i, k, then = pc[1:]
+            i, k, then = pc[1:4]
+            best = pc[4:] # with one that sleeps and may: it goes on through the list for one with less to do, and the model takes each of them for that one
             if i == 0: return lock(k, ('call', 1, k, then))
             early = not self.on['found'] # it said that somebody looks before it had found one
             if i == 1:
@@ -456,10 +477,11 @@ class Model:
             j = i - 2
             if j <= len(self.of_io[k]): # first the one that was hired first, if some lie there, and then the list
                 v = self.line[k][j - 1] if j else self.of_io[k][0]
-                if S[v][LISTED] and S[v][IDLE] == 1 and (self.sees(S, I, v) if j else self.on['own seat'] and self.seats[v][2] and S[v][LIE]):
-                    io(k, WATCHED, 1)
-                    return [(f'finds seat {v}', go(('calls', v, k, then)))]
-                return [('.', go(('call', i + 1, k, then)))]
+                if not (S[v][LISTED] and S[v][IDLE] == 1 and (self.sees(S, I, v) if j else self.on['own seat'] and self.seats[v][2] and S[v][LIE])):
+                    return [('.', go(('call', i + 1, k, then, *best)))]
+                if j: return [(f'finds seat {v}', go(('call', i + 1, k, then, v)))] + ([('.', go(('call', i + 1, k, then, *best)))] if best else [])
+                best = (v,)
+            if best and self.on['least']: io(k, WATCHED, 1); return [(f'calls seat {best[0]}', go(('calls', best[0], k, then)))]
             if early: io(k, WATCHED, 0)
             hire = I[k][NFRESH] or (self.on['more'] and any(S[v][RING] for v in self.of_io[k])) # `laid` may be out of date
             if hire and I[k][HIRING] and self.on['refused']: io(k, HIRING, 2)
@@ -676,7 +698,7 @@ class Model:
             elif poked: r.append(('wakes', go(('begin', len(own) if posted else 0, 1), poked=0, posted=0, ready=1 if posted else ready)))
             else:
                 r.append(('goes on with a task that waited', go(('busy', 0), ready=int(bool(W)))))
-                if pc[1]: r.append(('looks again', go(('begin', 0, 1) if self.outside() else ('idle', 0, 0))))
+                if pc[1]: r.append(('looks again', go(('begin', 0, 1) if self.outside() or self.sends else ('idle', 0, 0))))
             return r
         if op == 'busy':
             i = pc[1]

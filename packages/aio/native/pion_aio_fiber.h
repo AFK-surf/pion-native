@@ -174,6 +174,7 @@ struct fiber {
   uint16_t gives;  /* in so many of its next turns it gives the others away as soon as it asks the system for something, see `keeps_turn` */
   _Atomic int32_t loose; /* with 2: its stack is at rest, so whoever wakes it may take it along, see `fiber_along` */
   int8_t awaited;  /* it waits for a `Mutex`, and once it is called all others who want that wait for it: so it goes in front as if it were quick */
+  int8_t sent;     /* it lies where it is to begin, and counts there, see `fresh_share`; 0 once it does begin */
   seat *from;     /* another thread took it from there, and it counts in `taken` */
   /* `bare_at` of `pion_aio_chan.h`, for one that waits at a thread without a bit. Not on its stack, which in the child of a
    * `fork` may be another thread's by then. */
@@ -295,6 +296,8 @@ struct sched {
   seat *seats;                  /* one for each Io with more cores that has a group here */
   _Atomic int64_t seated;       /* and for `stall_watch` the handle of the first one's, 0: it has none */
   int32_t nnew;                 /* so many of `ready` lay there and have not begun, see `fresh_begin` */
+  int32_t starts;               /* so many did tasks that run here start since the last look, see `turns_over` */
+  int64_t old_first;            /* and so many turns fit into half a `ROUND`; 0 where they started some or take long, or few are new: `fresh_begin` */
   int32_t odd;                  /* see `sched_next` */
   uint32_t place;               /* that of `ready` in the line; whoever stands behind it has the next one, and what lies in a ring has one there too, see `woken_put` */
   uint32_t laid;                /* so many were laid into a ring here */
@@ -2914,7 +2917,7 @@ static void fiber_give(fiber *f, task *t) {
   f->of = f->t = t;
   f->g = NULL;
   f->as = f->nth = f->lap = 0;
-  f->able = 0; /* so `turn`, `until` and `more` are another task's, see `crew_ready` */
+  f->able = f->until = 0; /* so `turn` and `more` are another task's, see `crew_ready` */
 #ifdef HELD
   f->bound = 0;
   f->inside = 0;

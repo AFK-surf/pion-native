@@ -335,6 +335,7 @@ static void crews_fed(sched *s, int fed) {
     s->news = (line){s->ready, s->ready_last, s->nready};
     s->ready = NULL;
     s->began = s->now = turns_now();
+    s->cur->until = 0; /* whoever runs just now is in no crew, and what is left there is from others before */
     marks_none(s);
   }
   if (fed) s->fed = s->now;
@@ -793,7 +794,7 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
       crews_fed(s, tells);
       HOLDS(s->crewed == (crewed || (many && tells && far == crew)));
       if (!crewed && s->crewed) { /* all stand in the long line, since now at the latest, and nothing counts that was before */
-        HOLDS(s->news.n == nready && !s->ready && s->began == t_clock);
+        HOLDS(s->news.n == nready && !s->ready && s->began == t_clock && !is_hot(s, s->cur));
         joined = t_clock;
         for (int32_t i = 0; i < n; i++) {
           at[i].from = t_clock;

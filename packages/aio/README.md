@@ -505,7 +505,7 @@ own `Channel`, `Mutex`, `scope` and `sleep_ms`. On Linux and macOS, `Auto` takes
 - A task has its stack from its first step to its last, so ten thousand that never wait need one, for all of them. Whoever
   starts a task may let others go first, once 64 it started have not begun.
   A thread keeps up to 64 idle stacks once others have gone unused for a while. What else is left of a task that is over, some 0.5 KB,
-  its `Io` keeps for the next ones until `shutdown`, for up to 1024 of them (since 0.15.1).
+  its `Io` keeps for the next ones until `shutdown`, for up to 1024 of them (since 0.15.1), and each of its threads for up to 64 more (after 0.15.1).
 - On Linux, `Fibers` gets stacks ready before tasks need them, up to 64 at a time: with several cores from a thread's fifth one on, and
   from Linux 6.13 on with one core too, as many as the thread has made so far. Such a batch goes back to the system as a whole, once none of it
   is in use, so there may be more stacks than the tasks need just then. Their page tables stay as long, about 4 KiB for each stack:

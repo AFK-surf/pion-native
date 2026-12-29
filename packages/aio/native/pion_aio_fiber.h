@@ -2101,6 +2101,7 @@ static void *stall_watch(void *v) {
     rings_look();
     more = g_watching = g_watched || g_stacks.n || rings_left();
     pthread_mutex_unlock(&g_watch_lock);
+    locks_seen(); /* where all tasks wait nobody else does */
     for (int32_t i = 0; i < stalls; i++) say_stall(others[i]);
 #ifdef _WIN32
     if (rest) runs_first(GetCurrentThread(), 0); /* they may be many, and that is not urgent */

@@ -601,7 +601,7 @@ static _Thread_local group *t_holds; /* of a task's thread: the group that waits
  * 28: a task is in the middle of asking what the system knows of a name; 29: a thread that was hired begins, 30: and is there, but has
  * not looked for anything yet; 31: the system is about to stop all other threads for a moment; 32: one saw that a channel takes its lock, and does not have that yet;
  * 33: a thread has waited in the middle of a release, and is inside again; 34: a call of one that is bound has looked at the clock as it came in, and now asks
- * whether the others are to go. What others do right then is what the tests are after. */
+ * whether the others are to go; 35: one that goes on has just given the others away. What others do right then is what the tests are after. */
 static void (*_Atomic g_gap)(int32_t);
 void pion_aio_test_gap(void (*f)(int32_t));
 void pion_aio_test_gap(void (*f)(int32_t)) { atomic_store(&g_gap, f); }

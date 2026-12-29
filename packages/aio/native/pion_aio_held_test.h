@@ -988,6 +988,7 @@ static void test_held_releases(int32_t cores) {
   }
   for (int i = 0; i < 3; i++) RUN(test_held_released(io, gives[i], AMID, BOUND_THERE)); /* where nobody comes for them by itself */
   pion_aio_test_takes(1);
+  ALWAYS(test_lets_go_of_old(io));
   IS(pion_aio_shutdown(io), 0);
 }
 /* It calls the library before the thread that was called for its others has them. Elsewhere they would go first then. Here nobody can, so it gives them away: whoever

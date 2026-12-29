@@ -21,6 +21,7 @@ static uint64_t g_tids = 1;
 _Thread_local uint64_t t_tid;
 uint64_t pion_rc_new_tid(void) { return __atomic_fetch_add(&g_tids, 1, __ATOMIC_RELAXED); }
 void pion_rc_set_tid(uint64_t tid) { t_tid = tid; }
+uint64_t pion_cur_tid(void) { return 2; } // 1 would say that the program has one thread
 // `Fibers` runs only where these are there. `e2e/docs` looks for each `__real_` one (`FLAGS` in `pion_aio_waits.h`).
 int32_t pion_mutex_try_lock(void *m, int64_t *v) {
   if (pthread_mutex_trylock(m)) return 0;

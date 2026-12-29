@@ -76,3 +76,34 @@ fn held_things(io : aio::Io, g : Option[Scope], first : Int, n : Int) -> Unit {
     })
   }
 }
+
+/// What a `Mutex` had goes in the middle of `set`, once the lock is free again. Here that waits for the one behind it in line, or has nothing to wait for if
+/// that one was there first, which it may be.
+fn held_old(io : aio::Io, g : Option[Scope], nr : Int) -> Unit {
+  let m = Mutex::new(thing(nr))
+  let in_line = AtomicInt::new(0)
+  let comes = fn(at : Int) {
+    while in_line.load() < at {
+      must(io.sleep(1L), "sleep")
+    }
+    must(io.sleep(1L), "sleep, for that one to stand there")
+    in_line.store(at + 1)
+  }
+  begin(io, g, fn() {
+    let _ = m.lock()
+    comes(0)
+    comes(3)
+    m.unlock()
+  })
+  begin(io, g, fn() {
+    comes(1)
+    m.set(thing(1000))
+  })
+  begin(io, g, fn() {
+    comes(2)
+    let one = m.lock()
+    expect(one.nr == 1000L || one.nr == nr.to_int64(), "what lies in it")
+    unsafe { foreign_may_go(nr.to_int64()) }
+    m.unlock()
+  })
+}

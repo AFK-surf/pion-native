@@ -851,6 +851,7 @@ fn held(world : World, cores : Int) -> Unit {
   let from = unsafe { foreign_things(0) }
   io.group(fn(g) {
     held_things(io, g, 8 * cores, many)
+    held_old(io, g, 48 + 2 * cores)
     // The other one has not begun, sleeps, or waits for what this one sends to it.
     for _ in 0..<many {
       let begun = AtomicInt::new(0)
@@ -935,7 +936,7 @@ fn held(world : World, cores : Int) -> Unit {
       begin(io, g, fn() { go.store(1) })
     }
   })
-  went(from, many + many / 2)
+  went(from, many + many / 2 + 2)
   must(io.shutdown(), "shutdown")
 }
 

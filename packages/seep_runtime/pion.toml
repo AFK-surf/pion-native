@@ -2,13 +2,11 @@
 name = "seep_runtime"
 version = "0.4.12"
 license = "MIT"
-description = "Cross-platform host runtime for Seep: HttpHop TLS/HTTP/1.1 Keep-Alive client, meet/1 pairing and TCP/WebSocket relay host, and share host"
+description = "Cross-platform host runtime for Seep: HttpHop TLS/HTTP/1.1 Keep-Alive client, meet/1 pairing and TCP/WebSocket relay host"
 
 [dependencies]
 fs_ops = { path = "../fs_ops" }
-netwatch = { path = "../netwatch" }
 udp = { path = "../udp", version = ">= 0.1.13" }
-dstate_sync = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed", subdir = "packages/dstate_sync", version = ">= 0.4.0" }
 seep = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed", subdir = "packages/seep", version = ">= 0.5.8" }
 seep_quic = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed", subdir = "packages/seep_quic", version = ">= 0.1.7" }
 base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed", subdir = "packages/base64" }

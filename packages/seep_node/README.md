@@ -11,9 +11,8 @@ synchronous=FULL`).
 - Sync streams use outer `seep_quic` mutual Ed25519 RPK + `X25519MLKEM768`
   (`seep/5` ALPN) and RFC 5705/8446 exporter keying material via
   `SeepEvent::OpenStream`, with no inner TLS layer.
-- Generic file-independent SQLite schema (`versions`, `ctx`, `blobs`,
-  `manifest_pages`, `stages`) with host-managed blob reference counts driving
-  explicit `WantBlob` / `ForgetBlob` and `DurableAck`.
+- Generic file-independent SQLite schema (`versions`, `ctx`, `blobs`, `stages`)
+  with host-managed blob reference counts driving explicit `WantBlob` / `ForgetBlob` and `DurableAck`.
 - Configurable desktop and mobile keep-alive and reconnect-backoff profiles.
 
 ## Storage
@@ -27,8 +26,9 @@ snapshot has if that is more, the node replaces them by a snapshot of the state 
 neither the file nor the time of a restart grows with the number of changes made. `compact_group` does
 the same at any time. A row that cannot be replayed makes `add_group` fail instead of being skipped.
 
-The store has a schema version. `NodeStore::open` refuses a database of another version, also one that
-an earlier release wrote without a version, and leaves it as it is.
+New stores use schema version 2 and omit the redundant manifest pages table. `NodeStore::open`
+also accepts version 1 and preserves its version and existing tables. It refuses other versions,
+including a non-empty store with no version, before changing the database.
 
 Every chunk is hashed before it is sent. If it does not match, the node drops it, tells the engine
 that it is missing and fetches it again from another peer. A peer never gets the damaged bytes.

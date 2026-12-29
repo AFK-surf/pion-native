@@ -194,12 +194,40 @@ test "a persisted batch that does not apply is an error" {
   ok(store.close())
 }
 
+test "a version 1 store keeps its manifest pages and supports manifest reads and writes" {
+  with_scratch(fn(base) {
+    let path = base + "/legacy.db"
+    let db = raw(sqlite::Db::open(path))
+    raw(db.exec_all(node_store_schema +
+      " CREATE TABLE manifest_pages (group_id BLOB NOT NULL, digest BLOB NOT NULL, page_index INTEGER NOT NULL, " +
+      "data BLOB NOT NULL, PRIMARY KEY (group_id, digest, page_index)); " +
+      "INSERT INTO manifest_pages VALUES (x'01', x'02', 0, x'0304'); PRAGMA user_version=1;"))
+    raw(db.close())
+    let group = det_bytes(3502, 32)
+    guard dstate_sync::PackedBlobManifest::from_bytes(det_bytes(3503, 256)) is Ok(manifest)
+    else { panic("manifest fixture") }
+    let first = ok(NodeStore::open(path))
+    ok(first.save_manifest(group, manifest))
+    ok(first.close())
+    let reopened = ok(NodeStore::open(path))
+    let stored = ok(reopened.list_blobs_with_manifest(group))
+    expect(stored.length() == 1 && stored[0].manifest == manifest, "the manifest did not round-trip")
+    expect(raw(reopened.db.pragma_int("user_version")) == 1L, "the legacy version was changed")
+    expect(ok(reopened.count("SELECT count(*) FROM manifest_pages", sqlite::Params::new())) == 1L &&
+      ok(reopened.count("SELECT count(*) FROM manifest_pages WHERE group_id=x'01' AND digest=x'02' AND page_index=0 AND data=x'0304'",
+        sqlite::Params::new())) == 1L, "the legacy manifest page was changed")
+    ok(reopened.close())
+  })
+}
+
 test "a store of another schema version is refused and left as it is" {
   with_scratch(fn(base) {
     let path = base + "/node.db"
     let first = ok(NodeStore::open(path))
     expect(ok(first.pragmas()) == ("wal", 2L), "the pragmas do not hold")
-    expect(raw(first.db.pragma_int("user_version")) == 1L, "a new store has no version")
+    expect(raw(first.db.pragma_int("user_version")) == 2L, "new stores must use schema version 2")
+    expect(ok(first.count("SELECT count(*) FROM sqlite_master WHERE name = 'manifest_pages'", sqlite::Params::new())) == 0L,
+      "new stores must omit manifest_pages")
     let author = Author::new(3500)
     let group = det_bytes(3501, 32)
     let _ = ok(first.persist_delta(group, author.put("a", number(1)), [], []))
@@ -208,7 +236,7 @@ test "a store of another schema version is refused and left as it is" {
     expect(same_state(ok(again.load_sync_store(group)), author.state), "the state did not survive")
     ok(again.close())
     // 0 is what a store has that was written without a version.
-    for version in [0L, 2L, 99L] {
+    for version in [0L, 3L, 99L] {
       let db = raw(sqlite::Db::open(path))
       raw(db.exec_all("PRAGMA journal_mode=DELETE; PRAGMA user_version=" + version.to_string()))
       raw(db.close())

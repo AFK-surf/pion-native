@@ -1,5 +1,5 @@
 ///| Generic SQLite storage skeleton (`WAL + synchronous=FULL`) for `seep_node`.
-///| Persists generic sync state (`versions`, `ctx`, `blobs`, `manifest_pages`, `stages`)
+///| Persists generic sync state (`versions`, `ctx`, `blobs`, `stages`)
 ///| and host-managed blob reference counts for explicit `WantBlob`/`ForgetBlob` control.
 import "base64"
 import "dstate_sync"
@@ -58,7 +58,7 @@ pub struct NodeStore {
 }
 
 ///| Raise this with every change of a table. A database of any other version is refused, never converted.
-let node_store_schema_version : Int64 = 1L
+let node_store_schema_version : Int64 = 2L
 
 let node_store_schema : String =
 "CREATE TABLE IF NOT EXISTS versions (" +
@@ -83,13 +83,6 @@ let node_store_schema : String =
 "  manifest BLOB NOT NULL," +
 "  PRIMARY KEY (group_id, digest)" +
 "); " +
-"CREATE TABLE IF NOT EXISTS manifest_pages (" +
-"  group_id BLOB NOT NULL," +
-"  digest BLOB NOT NULL," +
-"  page_index INTEGER NOT NULL," +
-"  data BLOB NOT NULL," +
-"  PRIMARY KEY (group_id, digest, page_index)" +
-"); " +
 "CREATE TABLE IF NOT EXISTS stages (" +
 "  group_id BLOB NOT NULL," +
 "  digest BLOB NOT NULL," +
@@ -102,11 +95,11 @@ let node_store_schema : String =
 ///| Refuse a database this package did not write before anything in it changes. Returns whether it is empty.
 fn NodeStore::check_version(self : NodeStore) -> Result[Bool, NodeError] {
   let version = sq(self.db.pragma_int("user_version"))?
-  if version == node_store_schema_version { return Ok(false) }
+  if version == 1L || version == node_store_schema_version { return Ok(false) }
   if version == 0L && self.count("SELECT count(*) FROM sqlite_master;", sqlite::Params::new())? == 0L { return Ok(true) }
   Err(NodeError::Invalid(
-    "the store has schema version " + version.to_string() + ", but only version " +
-    node_store_schema_version.to_string() + " is supported"
+    "the store has schema version " + version.to_string() + ", but only versions 1 and " +
+    node_store_schema_version.to_string() + " are supported"
   ))
 }
 
@@ -571,7 +564,7 @@ pub fn NodeStore::compact_group(self : NodeStore, group_id : Bytes, store : dsta
   Ok(rows)
 }
 
-///| Save a blob's manifest and its packed pages in `blobs` and `manifest_pages`.
+///| Save a blob's manifest in `blobs`.
 ///| Preserves any existing `refcount` and `bitfield`.
 pub fn NodeStore::save_manifest(
   self : NodeStore,
@@ -581,7 +574,6 @@ pub fn NodeStore::save_manifest(
   let man_bytes = encode_manifest_bytes(manifest)?
   let chunk_count = manifest.chunk_count()
   let bf_len = bitfield_len_for_chunks(chunk_count)
-  let page_count = manifest.page_count()
   self.db.transaction_err(fn(db) -> Result[Unit, NodeError] {
     let s_up = sq(db.prepare(
       "INSERT INTO blobs (group_id, digest, total_bytes, chunking, chunk_count, refcount, bitfield, manifest) " +
@@ -600,22 +592,6 @@ pub fn NodeStore::save_manifest(
     sq(s_up.bind_blob(7, man_bytes))?
     let _ = sq(s_up.step())?
     let _ = s_up.finalize()
-
-    for p in 0..<page_count {
-      let page = match manifest.encode_page(p) {
-        Ok(b) => b
-        Err(_) => return Err(NodeError::Invalid("encode_page"))
-      }
-      let s_pg = sq(db.prepare(
-        "INSERT OR REPLACE INTO manifest_pages (group_id, digest, page_index, data) VALUES (?, ?, ?, ?);"
-      ))?
-      sq(s_pg.bind_blob(1, group_id))?
-      sq(s_pg.bind_blob(2, manifest.digest))?
-      sq(s_pg.bind_int64(3, p.to_int64()))?
-      sq(s_pg.bind_blob(4, page))?
-      let _ = sq(s_pg.step())?
-      let _ = s_pg.finalize()
-    }
     Ok(())
   }, sq_err)
 }

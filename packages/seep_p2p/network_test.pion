@@ -1,0 +1,279 @@
+import "netaddr"
+import "netwatch"
+import "seep_lan"
+import "udp"
+
+test "native and protocol addresses preserve IPv4, IPv6 and mapped IPv6" {
+  for text in ["192.0.2.255:65535", "[2001:db8:abcd:1234:feed:beef:8192:ffff]:443", "[::ffff:192.0.2.255]:1"] {
+    guard netaddr::SocketAddr::parse(text) is Some(addr) else { panic("invalid fixture") }
+    let native = udp_addr(addr)
+    guard net_addr(native) is Some(roundtrip) else { panic("invalid native port") }
+    assert(roundtrip.ip().eq(addr.ip()) && roundtrip.port() == addr.port(), text)
+  }
+}
+
+test "LanDriver::poll sends multicast probes per joined interface and completes bidirectional discovery" (w : World) {
+  let secret = Bytes::new(32)
+  for i in 0..<32 { secret[i] = (i + 1).to_byte() }
+  guard seep_lan::BeaconKey::invite(secret) is Ok(key) else { panic("invite key") }
+  let seed_a = Bytes::new(32)
+  let seed_b = Bytes::new(32)
+  let id_a = Bytes::new(32)
+  let id_b = Bytes::new(32)
+  for i in 0..<32 {
+    seed_a[i] = (i + 11).to_byte()
+    seed_b[i] = (i + 43).to_byte()
+    id_a[i] = (i + 71).to_byte()
+    id_b[i] = (i + 97).to_byte()
+  }
+  guard netaddr::IpAddr::parse("127.0.0.0") is Some(lo_net) &&
+  netaddr::IpPrefix::new(lo_net, 8) is Some(lo_prefix) else {
+    panic("loopback prefix")
+  }
+  let cfg = seep_lan::BeaconConfig::{ ..seep_lan::BeaconConfig::default(), extra_sources: [lo_prefix] }
+
+  // Bind an ephemeral multicast port first so parallel runs never collide on a fixed port.
+  guard udp::UdpSocket::bind_multicast_v4(0) is Ok(rx_sock) else { panic("bind rx multicast") }
+  let port = match rx_sock.local_addr() {
+    Ok(addr) => addr.port
+    Err(_) => panic("rx local_addr")
+  }
+  let lo_v4 = udp::IpAddr::v4(127, 0, 0, 1)
+  assert(rx_sock.join_multicast_v4(lan_beacon_group, lo_v4).is_ok(), "rx join multicast")
+
+  guard LanDriver::open(cfg, seed_a, port) is Ok(inviter) else { panic("open inviter") }
+  guard netaddr::SocketAddr::new(net_ip(lo_v4), port.to_uint()) is Some(lo_addr) else {
+    panic("loopback addr")
+  }
+  inviter.configure([lo_addr, lo_addr])
+  inviter.configure([lo_addr, lo_addr])
+  assert(inviter.joined.length() == 1, "configure should deduplicate joined IPv4 interfaces")
+
+  // Passive peer never calls probe(); only inviter.poll emits multicast datagrams.
+  guard seep_lan::LanBeacon::new(cfg, seed_b) is Ok(peer_beacon) else { panic("peer beacon") }
+  guard udp::UdpSocket::bind(udp::SocketAddr::new(lo_v4, 0)) is Ok(reply_sock) else {
+    panic("bind reply socket")
+  }
+
+  let start = netwatch::monotonic_ns() / 1000000L
+  assert(
+    inviter.set_roles([seep_lan::BeaconRole::Invite(seep_lan::InviteRole::{ key, self_id: id_a, port: 54321 })], start).is_ok(),
+    "inviter role",
+  )
+  assert(
+    peer_beacon.set_roles([seep_lan::BeaconRole::Invite(seep_lan::InviteRole::{ key, self_id: id_b, port: 54322 })]).is_ok(),
+    "peer role",
+  )
+
+  let rx_buf = udp::RecvBuffers::new(8, 2048)
+  let reply_buf = udp::RecvBuffers::new(8, 2048)
+  let mut saw_driver_mcast = false
+  let mut peer_found_port = 0
+  let mut inviter_found_port = 0
+  let deadline = start + 3000L
+  while (!saw_driver_mcast || peer_found_port == 0 || inviter_found_port == 0) &&
+  netwatch::monotonic_ns() / 1000000L < deadline {
+    let now = netwatch::monotonic_ns() / 1000000L
+    let ev_inv : Array[seep_lan::BeaconEvent] = []
+    inviter.poll(now, ev_inv)
+    for ev in ev_inv {
+      if ev is seep_lan::BeaconEvent::Found(peer) && peer.port == 54322 {
+        inviter_found_port = peer.port
+      }
+    }
+    if rx_sock.recv(rx_buf) is Ok(n) && n > 0 {
+      for i in 0..<n {
+        let meta = rx_buf.meta(i)
+        if !meta.truncated && meta.addr.ip == lo_v4 && meta.addr.port != port {
+          peer_beacon.handle_datagram(now, net_ip(meta.addr.ip), meta.addr.port, rx_buf.payload_bytes(i))
+        }
+      }
+    }
+    if reply_sock.recv(reply_buf) is Ok(n) && n > 0 {
+      for i in 0..<n {
+        let meta = reply_buf.meta(i)
+        if !meta.truncated && meta.addr.ip == lo_v4 && meta.addr.port != port {
+          peer_beacon.handle_datagram(now, net_ip(meta.addr.ip), meta.addr.port, reply_buf.payload_bytes(i))
+        }
+      }
+    }
+    while peer_beacon.poll_transmit() is Some(tx) {
+      if tx.target is seep_lan::BeaconTarget::Unicast(ip, p) && p != port {
+        saw_driver_mcast = true
+        let _ = reply_sock.send_to(udp::SocketAddr::new(udp_ip(ip), p), tx.payload, 0, tx.payload.length())
+      }
+    }
+    while peer_beacon.poll_event() is Some(ev) {
+      if ev is seep_lan::BeaconEvent::Found(peer) && peer.port == 54321 {
+        peer_found_port = peer.port
+      }
+    }
+    if !saw_driver_mcast || peer_found_port == 0 || inviter_found_port == 0 {
+      sleep_ms(w, 15)
+    }
+  }
+  let _ = rx_sock.close()
+  let _ = reply_sock.close()
+  inviter.close()
+  assert(saw_driver_mcast, "LanDriver::poll should transmit authenticated multicast probe via joined loopback interface")
+  assert(peer_found_port == 54321, "passive peer should discover inviter port 54321")
+  assert(inviter_found_port == 54322, "inviter should discover passive peer port 54322 from unicast reply")
+}
+
+test "two LAN drivers sharing one multicast port receive their own unicast replies" {
+  // Use the production shared-port setup with an ephemeral group port for test isolation.
+  guard udp::UdpSocket::bind_multicast_v4(0) is Ok(observer) else { panic("bind observer") }
+  guard observer.local_addr() is Ok(bound) else { panic("observer address") }
+  let lo = udp::IpAddr::v4(127, 0, 0, 1)
+  assert(observer.join_multicast_v4(lan_beacon_group, lo).is_ok())
+  guard netaddr::SocketAddr::new(net_ip(lo), bound.port.to_uint()) is Some(addr) &&
+  netaddr::IpPrefix::new(net_ip(lo), 8) is Some(prefix) else { panic("loopback") }
+  let cfg = seep_lan::BeaconConfig::{ ..seep_lan::BeaconConfig::default(), extra_sources: [prefix] }
+  let secret = Bytes::new(32)
+  secret[0] = 1.to_byte()
+  guard seep_lan::BeaconKey::invite(secret) is Ok(key) else { panic("invite key") }
+  let a_seed = Bytes::new(32)
+  let b_seed = Bytes::new(32)
+  a_seed[0] = 2.to_byte()
+  b_seed[0] = 3.to_byte()
+  guard LanDriver::open(cfg, a_seed, bound.port) is Ok(a) &&
+  LanDriver::open(cfg, b_seed, bound.port) is Ok(b) else { panic("open LAN drivers") }
+  a.configure([addr])
+  b.configure([addr])
+  assert(a.set_roles([seep_lan::BeaconRole::Invite(seep_lan::InviteRole::{
+    key, self_id: a_seed, port: 54321,
+  })], 0L).is_ok())
+  assert(b.set_roles([seep_lan::BeaconRole::Invite(seep_lan::InviteRole::{
+    key, self_id: b_seed, port: 54322,
+  })], 0L).is_ok())
+
+  let a_events : Array[seep_lan::BeaconEvent] = []
+  let b_events : Array[seep_lan::BeaconEvent] = []
+  let recv = udp::RecvBuffers::new(8, 2048)
+  let sources : Array[Int] = []
+  let deadline = netwatch::monotonic_ns() + 1000000000L
+  while (sources.length() < 2 || a_events.length() == 0 || b_events.length() == 0) &&
+  netwatch::monotonic_ns() < deadline {
+    a.poll(0L, a_events)
+    b.poll(0L, b_events)
+    if observer.recv(recv) is Ok(n) {
+      for i in 0..<n {
+        let meta = recv.meta(i)
+        // This wildcard listener can also receive unicast addressed to the shared port.
+        if !meta.truncated && meta.dst_ip is Some(dst) && dst == lan_beacon_group &&
+        meta.addr.ip == lo && !sources.contains(meta.addr.port) {
+          sources.push(meta.addr.port)
+        }
+      }
+    }
+  }
+  a.close()
+  b.close()
+  let _ = observer.close()
+
+  let source_ports : Array[String] = []
+  for source in sources { source_ports.push(source.to_string()) }
+  assert(
+    sources.length() == 2 && !sources.contains(bound.port),
+    "each probe must have its own reply port: group " + bound.port.to_string() +
+    ", sources " + source_ports.join(", "),
+  )
+  guard a_events.length() == 1 && a_events[0] is seep_lan::BeaconEvent::Found(a_peer) else {
+    panic("first driver did not receive its reply")
+  }
+  guard b_events.length() == 1 && b_events[0] is seep_lan::BeaconEvent::Found(b_peer) else {
+    panic("second driver did not receive its reply")
+  }
+  assert(a_peer.port == 54322 && b_peer.port == 54321, "discovery must keep the advertised ports")
+}
+
+test "two LAN drivers sharing one multicast port receive confirmations as passive peers" {
+  guard udp::UdpSocket::bind_multicast_v4(0) is Ok(reservation) &&
+  reservation.local_addr() is Ok(bound) else { panic("reserve shared port") }
+  let lo = udp::IpAddr::v4(127, 0, 0, 1)
+  guard netaddr::SocketAddr::new(net_ip(lo), bound.port.to_uint()) is Some(addr) &&
+  netaddr::IpPrefix::new(net_ip(lo), 8) is Some(prefix) else { panic("loopback") }
+  let cfg = seep_lan::BeaconConfig::{ ..seep_lan::BeaconConfig::default(), extra_sources: [prefix] }
+  let secret = Bytes::new(32)
+  secret[0] = 4.to_byte()
+  guard seep_lan::BeaconKey::invite(secret) is Ok(key) else { panic("invite key") }
+  let a_seed = Bytes::new(32)
+  let b_seed = Bytes::new(32)
+  let c_seed = Bytes::new(32)
+  a_seed[0] = 5.to_byte()
+  b_seed[0] = 6.to_byte()
+  c_seed[0] = 7.to_byte()
+  guard LanDriver::open(cfg, a_seed, bound.port) is Ok(a) &&
+  LanDriver::open(cfg, b_seed, bound.port) is Ok(b) &&
+  seep_lan::LanBeacon::new(cfg, c_seed) is Ok(initiator) else { panic("open beacons") }
+  a.configure([addr])
+  b.configure([addr])
+  let _ = reservation.close()
+  assert(a.joined.length() == 1 && b.joined.length() == 1, "both responders must join loopback")
+
+  // Set the responders' beacon roles directly so only the initiator schedules probes.
+  assert(a.beacon.set_roles([seep_lan::BeaconRole::Invite(seep_lan::InviteRole::{
+    key, self_id: a_seed, port: 54321,
+  })]).is_ok())
+  assert(b.beacon.set_roles([seep_lan::BeaconRole::Invite(seep_lan::InviteRole::{
+    key, self_id: b_seed, port: 54322,
+  })]).is_ok())
+  assert(initiator.set_roles([seep_lan::BeaconRole::Invite(seep_lan::InviteRole::{
+    key, self_id: c_seed, port: 54323,
+  })]).is_ok())
+
+  guard udp::UdpSocket::bind(udp::SocketAddr::new(lo, 0)) is Ok(client) else { panic("bind initiator") }
+  assert(client.set_multicast_if_v4(lo).is_ok())
+  initiator.probe(0L)
+  guard initiator.poll_transmit() is Some(probe) && probe.target is seep_lan::BeaconTarget::Broadcast else {
+    panic("initiator did not emit a probe")
+  }
+  let dst = udp::SocketAddr::new(lan_beacon_group, bound.port)
+  assert(client.send_to(dst, probe.payload, 0, probe.payload.length()).is_ok())
+
+  let recv = udp::RecvBuffers::new(8, 2048)
+  let response_ports : Array[Int] = []
+  let a_events : Array[seep_lan::BeaconEvent] = []
+  let b_events : Array[seep_lan::BeaconEvent] = []
+  let deadline = netwatch::monotonic_ns() + 1000000000L
+  let mut confirmations = 0
+  while (confirmations < 2 || a_events.length() == 0 || b_events.length() == 0) &&
+  netwatch::monotonic_ns() < deadline {
+    a.poll(0L, a_events)
+    b.poll(0L, b_events)
+    if client.recv(recv) is Ok(n) {
+      for i in 0..<n {
+        let meta = recv.meta(i)
+        if !meta.truncated && meta.addr.ip == lo {
+          initiator.handle_datagram(0L, net_ip(lo), meta.addr.port, recv.payload_bytes(i))
+          while initiator.poll_transmit() is Some(confirm) {
+            guard confirm.target is seep_lan::BeaconTarget::Unicast(ip, port) else {
+              panic("expected unicast confirmation")
+            }
+            assert(port == meta.addr.port, "confirmation must target the reply source")
+            response_ports.push(port)
+            assert(client.send_to(udp::SocketAddr::new(udp_ip(ip), port), confirm.payload, 0, confirm.payload.length()).is_ok())
+            confirmations = confirmations + 1
+          }
+        }
+      }
+    }
+  }
+  let _ = client.close()
+  a.close()
+  b.close()
+
+  assert(response_ports.length() == 2, "initiator must confirm two replies")
+  assert(
+    response_ports[0] != response_ports[1] && !response_ports.contains(bound.port),
+    "passive replies must use distinct unicast ports: group " + bound.port.to_string() +
+    ", sources " + response_ports[0].to_string() + ", " + response_ports[1].to_string(),
+  )
+  guard a_events.length() == 1 && a_events[0] is seep_lan::BeaconEvent::Found(a_peer) else {
+    panic("first passive driver did not receive its confirmation")
+  }
+  guard b_events.length() == 1 && b_events[0] is seep_lan::BeaconEvent::Found(b_peer) else {
+    panic("second passive driver did not receive its confirmation")
+  }
+  assert(a_peer.port == 54323 && b_peer.port == 54323, "both passive drivers must discover the initiator")
+}

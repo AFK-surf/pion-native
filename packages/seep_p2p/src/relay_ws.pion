@@ -231,6 +231,7 @@ struct RelayWsConn {
   mut stream : Option[tcp::TcpStream]
   mut outer_tls : Option[tls13::TlsClient]
   mut upgrade_buf : Bytes
+  mut upgrade_key : String
   mut upgrade_deadline_us : Int64
   mut decoder : websocket::Decoder
   mut client : Option[seep_quic::RelayClient]
@@ -268,6 +269,7 @@ fn RelayWsConn::new(
     stream: None,
     outer_tls: None,
     upgrade_buf: Bytes::new(0),
+    upgrade_key: "",
     upgrade_deadline_us: 0L,
     decoder: websocket::Decoder::new(websocket::Role::Client, relay_ws_max_msg),
     client: None,
@@ -362,6 +364,7 @@ fn RelayWsConn::close_socket(
   }
   self.outer_tls = None
   self.upgrade_buf = Bytes::new(0)
+  self.upgrade_key = ""
   self.decoder = websocket::Decoder::new(websocket::Role::Client, relay_ws_max_msg)
   self.tx_buf = Bytes::new(0)
   self.state = RelayWsState::Disconnected
@@ -445,6 +448,7 @@ fn RelayWsConn::flush_write(self : RelayWsConn, now_us : Int64) -> Bool {
 fn RelayWsConn::send_ws_upgrade(self : RelayWsConn, entropy : dyn quic::EntropySource) -> Bool {
   let key_bytes = entropy.random_bytes(16)
   let ws_key = base64::encode(key_bytes)
+  self.upgrade_key = ws_key
   let host_hdr = if (self.parsed.secure && self.parsed.port == 443) || (!self.parsed.secure && self.parsed.port == 80) {
     self.parsed.host
   } else {
@@ -577,13 +581,14 @@ fn RelayWsConn::handle_plain_bytes(
 ) -> Bool {
   if self.state is RelayWsState::WsUpgrade {
     self.upgrade_buf = self.upgrade_buf.concat(chunk)
-    if self.upgrade_buf.length() > 16384 { return false }
     let hend = find_http_header_end(self.upgrade_buf)
-    if hend < 0 { return true }
+    if hend < 0 { return self.upgrade_buf.length() <= 16384 }
+    if hend > 16384 { return false }
     let head = bytes_to_ascii_string(self.upgrade_buf.slice(0, hend))
-    if !head.starts_with("HTTP/1.1 101 ") { return false }
+    if websocket::verify_server_handshake(head, self.upgrade_key, []).is_err() { return false }
     let rem = self.upgrade_buf.slice(hend, self.upgrade_buf.length())
     self.upgrade_buf = Bytes::new(0)
+    self.upgrade_key = ""
     self.decoder = websocket::Decoder::new(websocket::Role::Client, relay_ws_max_msg)
     let seed_b = entropy.random_bytes(8)
     let mut seed = 0UL

@@ -23,13 +23,6 @@ rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed"
 subdir = "packages/crypto_accel"
 
 [[package]]
-name = "dstate_sync"
-git = "https://github.com/AFK-surf/pion-packages.git"
-ref = "rev:3369b8c50889eb12bc3a1f9f206ef351fb81d9ed"
-rev = "3369b8c50889eb12bc3a1f9f206ef351fb81d9ed"
-subdir = "packages/dstate_sync"
-
-[[package]]
 name = "netaddr"
 git = "https://github.com/AFK-surf/pion-packages.git"
 ref = "rev:3369b8c50889eb12bc3a1f9f206ef351fb81d9ed"

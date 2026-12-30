@@ -1,0 +1,32 @@
+FFmpeg-Version: 8.1.4
+Modified-Files: libavformat/hevc.c
+Modified-Date: 2026-12-30
+License: LGPL-2.1-or-later
+Reason: Keep the parameter sets of a transparent layer in a finished header
+  (hvcC), as FFmpeg does when it makes the header itself. It left them out,
+  since it did not read there which layer that is, and Apple's players then
+  refuse the film.
+
+--- a/libavformat/hevc.c
++++ b/libavformat/hevc.c
+@@ -914,9 +914,18 @@
+     nal = &array->nal[array->numNalus-1];
+     nal->nuh_layer_id = nuh_layer_id;
+
+-    /* Don't parse parameter sets. We already have the needed information*/
+-    if (is_nalff)
++    /* Don't parse parameter sets. We already have the needed information,
++     * but for which layer is the alpha layer, and that only the VPS says.
++     * More of them than the 16 that there may be are not looked at. */
++    if (is_nalff) {
++        if (nal_type == HEVC_NAL_VPS && array->numNalus <= HEVC_MAX_VPS_COUNT) {
++            HEVCDecoderConfigurationRecord vps = *hvcc;
++
++            hvcc_parse_vps(&gbc, nal, &vps);
++            hvcc->alpha_layer_nuh_id = vps.alpha_layer_nuh_id;
++        }
+         goto end;
++    }
+
+     if (nal_type == HEVC_NAL_VPS)
+         ret = hvcc_parse_vps(&gbc, nal, hvcc);

@@ -208,18 +208,34 @@ static int32_t bsf_parse(const char *text, int most, bsf_chain_t **out) {
     return st;
 }
 
-// Reads the beginning of a sequence parameter set, without the 3 of its `00 00 03`.
+// Reads a sequence parameter set, without the 3 of its `00 00 03`.
 typedef struct bsf_bits {
-    uint8_t at[1024];
-    int n, pos; // bits
-    int short_; // it ended too early
+    const uint8_t *at, *end; // what has not been read
+    int more;                // others may follow before `end`, with start codes
+    int zeros;               // so many bytes right before `at` are 0
+    uint32_t last;           // the byte before `at`,
+    int left;                // of which so many bits have not been read
+    int short_;              // it ended too early
 } bsf_bits_t;
 
 static uint32_t bsf_u(bsf_bits_t *b, int n) {
     uint32_t v = 0;
-    for (; n > 0; n--, b->pos++) {
-        b->short_ |= b->pos >= b->n;
-        v = v << 1 | (b->pos < b->n ? b->at[b->pos >> 3] >> (7 - (b->pos & 7)) & 1u : 0u);
+    for (; n > 0; n--) {
+        if (b->left == 0) {
+            if (b->zeros > 1 && b->at < b->end && *b->at == 3) {
+                b->at++;
+                b->zeros = 0;
+            }
+            if (b->at == b->end || (b->more && b->zeros > 1 && *b->at < 3)) { // or the next start code
+                b->short_ = 1;
+                v <<= 1;
+                continue;
+            }
+            b->last = *b->at++;
+            b->zeros = b->last == 0 ? b->zeros + 1 : 0;
+            b->left = 8;
+        }
+        v = v << 1 | (b->last >> --b->left & 1);
     }
     return v;
 }
@@ -233,23 +249,6 @@ static uint32_t bsf_ue(bsf_bits_t *b) { // `se` takes the same bits
         }
     }
     return (1u << zeros) - 1u + bsf_u(b, zeros);
-}
-
-static void bsf_load(bsf_bits_t *b, const uint8_t *p, size_t n) {
-    int zeros = 0;
-    b->n = b->pos = b->short_ = 0;
-    for (size_t i = 0; i < n && b->n < (int)sizeof(b->at); i++) {
-        if (zeros >= 2 && p[i] < 3) {
-            break; // the next start code
-        }
-        if (zeros >= 2 && p[i] == 3) {
-            zeros = 0;
-            continue;
-        }
-        zeros = p[i] == 0 ? zeros + 1 : 0;
-        b->at[b->n++] = p[i];
-    }
-    b->n *= 8;
 }
 
 // Both: how large the coded picture is and what is cut off, in units of the chroma. `shown`: how wide and how high the
@@ -315,9 +314,9 @@ static int bsf_h264_shown(bsf_bits_t *b, int64_t shown[4]) {
                    (!grey && chroma < 2 ? 2 : 1) * (2 - frames), shown);
 }
 
-// ITU-T H.265, 7.3.2.2.1.
-static int bsf_hevc_shown(bsf_bits_t *b, int64_t shown[4]) {
-    bsf_u(b, 16 + 4);
+// ITU-T H.265, 7.3.2.2.1, behind the head of the unit and up to its number: how many sub-layers it has besides the first.
+static uint32_t bsf_hevc_head(bsf_bits_t *b) {
+    bsf_u(b, 4);
     uint32_t layers = bsf_u(b, 3), there[8];
     bsf_u(b, 1);
     bsf_u(b, 32);
@@ -331,6 +330,12 @@ static int bsf_hevc_shown(bsf_bits_t *b, int64_t shown[4]) {
             bsf_u(b, 8);
         }
     }
+    return layers;
+}
+
+static int bsf_hevc_shown(bsf_bits_t *b, int64_t shown[4]) {
+    bsf_u(b, 16);
+    bsf_hevc_head(b);
     bsf_ue(b);
     uint32_t chroma = bsf_ue(b);
     uint32_t separate = chroma == 3 ? bsf_u(b, 1) : 0;
@@ -369,8 +374,7 @@ static int bsf_shown(int hevc, int prefix, const uint8_t *p, int64_t n, int insi
         }
         int kind = hevc ? AV_RB16(p) >> 3 & 0xfff : p[0] & 31; // HEVC: with the layer, 0 for what everybody shows
         if (kind == (hevc ? 33 << 6 : 7)) {
-            bsf_bits_t b;
-            bsf_load(&b, p, (size_t)size);
+            bsf_bits_t b = {.at = p, .end = p + size, .more = 1};
             if ((hevc ? bsf_hevc_shown(&b, shown) : bsf_h264_shown(&b, shown)) && (!inside || shown[2] > 0 || shown[3] > 0)) {
                 return 1;
             }
@@ -856,6 +860,17 @@ static int bsf_describe(const bsf_chain_t *chain, AVStream *to) {
     return rc;
 }
 
+// Whether one of them takes the parameter sets out of the packets, and puts them beside.
+static int bsf_takes_sets(const bsf_chain_t *chain) {
+    int64_t taken = 0;
+    for (int i = 0; chain != NULL && i < chain->n && taken == 0; i++) {
+        if (strcmp(chain->at[i]->filter->name, "extract_extradata") == 0) {
+            av_opt_get_int(chain->at[i]->priv_data, "remove", 0, &taken);
+        }
+    }
+    return taken != 0;
+}
+
 typedef struct bsf_to {
     remux_t *m;
     lane_t *lane;
@@ -884,13 +899,13 @@ static void bsf_hold(const pion_ffmpeg_slot_t *s) {
 // Takes what comes out of a lane's filters.
 static int bsf_write(void *to, AVPacket *pkt) {
     remux_t *m = ((bsf_to_t *)to)->m;
-    const lane_t *lane = ((bsf_to_t *)to)->lane;
+    lane_t *lane = ((bsf_to_t *)to)->lane;
     bsf_hold(m->slot);
     if ((a_load64(&m->slot->state) & PION_FFMPEG_ST_CLOSING) != 0) { // one packet may become thousands
         return AVERROR_EXIT;
     }
     int rc = bsf_times(lane->bsf, pkt, m->fmt->streams[lane->out]->time_base, (m->fmt->oformat->flags & AVFMT_TS_NONSTRICT) == 0);
-    return rc < 0 ? rc : write_packet(m, lane->out, pkt);
+    return rc < 0 ? rc : write_packet(m, lane, pkt);
 }
 
 // Whether a filter holds packets back until more came, or gives them other times.
@@ -915,7 +930,7 @@ static int bsf_put(remux_t *m, lane_t *lane, AVPacket *pkt) {
             }
         }
         int rc = bsf_order(lane->bsf, pkt, tb, (m->fmt->oformat->flags & AVFMT_TS_NONSTRICT) == 0);
-        return rc < 0 ? rc : write_packet(m, lane->out, pkt);
+        return rc < 0 ? rc : write_packet(m, lane, pkt);
     }
     return bsf_give(lane->bsf, pkt, tb, bsf_write, &(bsf_to_t){m, lane});
 }

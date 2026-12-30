@@ -4100,7 +4100,6 @@ static void note_video_edit_pkt(reader_t *r, const AVPacket *pkt) {
                       (AV_PKT_FLAG_KEY | AV_PKT_FLAG_DISCARD);
 }
 
-#if !defined(__EMSCRIPTEN__)
 typedef struct {
     const uint8_t *mem;
     AVIOContext *pb;
@@ -4155,6 +4154,7 @@ static int mp4_read_box(const mp4_io_t *io, int64_t pos, int64_t limit, uint32_t
     return 1;
 }
 
+#if !defined(__EMSCRIPTEN__)
 static int32_t check_file(const char *path, char *is_dir);
 
 // Inspects the MP4/MOV `moov -> trak (tkhd.track_id == st->id) -> edts -> elst` box using only
@@ -13579,6 +13579,7 @@ typedef struct lane {
     packets_t tail;    // trailing MOV AV_PKT_FLAG_DISCARD packets held until needed by a visible picture
     packets_t undated; // no dts yet
     bsf_chain_t *bsf;  // what its packets go through at the very end, or NULL
+    int lengths;       // 1: they have start codes, and get lengths here; 2: they have, and FFmpeg does that (`sets_stay`)
 } lane_t;
 
 typedef struct clip {
@@ -13683,6 +13684,7 @@ static void bsf_forget(bsf_rules_t **rules);
 static int32_t bsf_for(const remux_t *m, const AVStream *from, bsf_chain_t **chain);
 static enum AVCodecID bsf_codec(const bsf_chain_t *chain, const AVStream *from);
 static int bsf_describe(const bsf_chain_t *chain, AVStream *to);
+static int bsf_takes_sets(const bsf_chain_t *chain);
 static int32_t bsf_check(const remux_t *m);
 static int bsf_put(remux_t *m, lane_t *lane, AVPacket *pkt);
 static int bsf_finish(remux_t *m);
@@ -13691,6 +13693,10 @@ static int32_t files_take(const AVOutputFormat *of, extras_t **extras, const AVS
 static int32_t files_from(remux_t *m, const reader_t *r, int first);
 static int files_source(const extras_t *x, int index);
 static int clocks_move(remux_t *m, const reader_t *r, int64_t at_us);
+
+// Headers of HEVC on the way: pion_ffmpeg_sets.h, at the end.
+static int sets_stay(const AVOutputFormat *of, AVStream *st, int taken);
+static int sets_lengths(const AVOutputFormat *of, AVStream *st, int *lengths, AVPacket *pkt);
 
 #if defined(_WIN32)
 static wchar_t *wide(const char *s) {
@@ -14036,6 +14042,22 @@ static int unit_prefix(const AVCodecParameters *par) {
     return (p[size_at] & 3) + 1;
 }
 
+// Where the next start code of H.264 or HEVC begins (00 00 01), `end` = there is none. Few bytes are 1, and `memchr` passes the
+// others much faster than a loop does.
+static const uint8_t *start_code(const uint8_t *p, const uint8_t *end) {
+    while (end - p > 2) {
+        const uint8_t *one = memchr(p + 2, 1, (size_t)(end - p - 2));
+        if (one == NULL) {
+            break;
+        }
+        if (one[-1] == 0 && one[-2] == 0) {
+            return one - 2;
+        }
+        p = one - 1;
+    }
+    return end;
+}
+
 // The next NAL unit of H.264 or HEVC behind `*p`, with so many bytes of length before each (`unit_prefix`); NULL = there is none. Then
 // `*p` is behind it as well, or right behind its start code, as the next one alone says where it ends.
 static const uint8_t *next_unit(int len_size, const uint8_t **p, const uint8_t *end) {
@@ -14049,10 +14071,8 @@ static const uint8_t *next_unit(int len_size, const uint8_t **p, const uint8_t *
             len = len << 8 | *at++;
         }
     } else {
-        while (end - at > 3 && !(at[0] == 0 && at[1] == 0 && at[2] == 1)) {
-            at++;
-        }
-        if (end - at <= 3) {
+        at = start_code(at, end);
+        if (end - at <= 3) { // also one with nothing behind it
             return NULL;
         }
         at += 3;
@@ -15974,6 +15994,9 @@ static int32_t remux_start(remux_t *m) {
     unsigned n_chapters = m->fmt->nb_chapters;
     int is_later = is_mov(m->fmt->oformat) && m->outlet == NULL && !m->has_options;
     m->fmt->nb_chapters = is_later ? 0 : n_chapters;
+    for (int i = 0; rc >= 0 && i < m->n_lanes; i++) {
+        rc = m->lanes[i].lengths = sets_stay(m->fmt->oformat, m->fmt->streams[i], bsf_takes_sets(m->lanes[i].bsf));
+    }
     if (rc >= 0) {
         rc = WHY(avformat_write_header(m->fmt, &opts));
         rc = rc < 0 && m->live && lacks_size(m) && went_by(m->in) ? PION_FFMPEG_E_INDEX_LAST : rc;
@@ -16143,10 +16166,11 @@ static int rides(const remux_t *m, const lane_t *lane) {
     return lane != &m->lanes[m->primary] && m->fmt->streams[lane->out]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE;
 }
 
-static int write_packet(remux_t *m, int stream, AVPacket *pkt) {
-    pkt->stream_index = stream;
+static int write_packet(remux_t *m, lane_t *lane, AVPacket *pkt) {
+    pkt->stream_index = lane->out;
     pkt->pos = -1;
-    int rc = headers_in_band(m->fmt->oformat, m->fmt->streams[stream], pkt);
+    int rc = headers_in_band(m->fmt->oformat, m->fmt->streams[lane->out], pkt);
+    rc = rc < 0 ? rc : sets_lengths(m->fmt->oformat, m->fmt->streams[lane->out], &lane->lengths, pkt);
     if (rc >= 0) {
         rc = WHY(av_interleaved_write_frame(m->fmt, pkt)); // takes the packet, also when it fails
     }
@@ -16311,7 +16335,7 @@ static int put_raw(remux_t *m, lane_t *lane, AVPacket *pkt) {
         m->shown_us = shown;
     }
     m->wrote += !lane->beside;
-    return lane->bsf != NULL ? bsf_put(m, lane, pkt) : write_packet(m, lane->out, pkt);
+    return lane->bsf != NULL ? bsf_put(m, lane, pkt) : write_packet(m, lane, pkt);
 }
 
 // Holds trailing MOV AV_PKT_FLAG_DISCARD video packets after the first visible picture:
@@ -17133,6 +17157,7 @@ int32_t pion_ffmpeg_remux_close(int64_t h) {
 }
 
 #include "pion_ffmpeg_bsf.h"
+#include "pion_ffmpeg_sets.h" // headers of HEVC on the way
 #include "pion_ffmpeg_captions.h"
 #include "pion_ffmpeg_command.h"
 #include "pion_ffmpeg_pieces.h"

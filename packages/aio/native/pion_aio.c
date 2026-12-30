@@ -3080,7 +3080,9 @@ static void uring_start(batch *b, int32_t i) {
 /* The kernel's answer to a standing receive. 1: it is over, which `uring_result` sees to. */
 static int uring_piece(batch *b, int32_t i, int32_t res, unsigned flags) {
   op *o = &b->ops[i];
-  if (flags & IORING_CQE_F_BUFFER) {
+  /* One that may not wait (`shared`) and finds nothing: Linux 6.12.0 to 6.12.80 and 6.13 to 6.17 name the buffer they would have
+   * filled, which stays in the ring. */
+  if (flags & IORING_CQE_F_BUFFER && res != -EAGAIN) {
     int32_t x = (int32_t)(flags >> IORING_CQE_BUFFER_SHIFT);
     b->nlent--;
     if (res > 0) add_piece(b, i, x, res);
@@ -3133,6 +3135,8 @@ static void uring_result(batch *b, uint64_t id, int32_t res, unsigned flags) {
 #ifdef PION_AIO_TESTING
   int32_t lie = o->state == POLLING ? 0 : atomic_exchange(&g_uring_answer, 0);
   if (lie) res = lie;
+  if (atomic_load(&g_refuse_uring) == 10 && o->all && o->state == RUN && res == -EAGAIN && b->nlent)
+    flags |= IORING_CQE_F_BUFFER | (unsigned)b->lent[(b->lent_tail - b->nlent) & (LENT - 1)].bid << IORING_CQE_BUFFER_SHIFT;
 #endif
   if (o->all && o->state == RUN && !uring_piece(b, i, res, flags)) return;
   if (o->state == POLLING) { poll_ended(b, i, res); return; }

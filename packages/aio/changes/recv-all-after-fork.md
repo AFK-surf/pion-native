@@ -1,0 +1,2 @@
+| With `Uring` and `Fibers`, so with `Auto` on Linux as well: in the child of a `fork`, `recv_all` on a connection from before mixed up what came in, on Linux 6.14 to 6.17. The batch gave the same bytes again and again, others were lost, and then the child crashed | Each byte comes once and in order, as on every other kernel | Nothing |
+| 用 `Uring` 和 `Fibers` 时（Linux 上的 `Auto` 也是）：在 Linux 6.14 到 6.17 上，`fork` 出来的子进程对先前就有的连接用 `recv_all`，收到的数据会乱：同一段反复给出，别的丢了，接着子进程崩溃 | 每个字节按顺序给出一次，和其他内核上一样 | 不用改 |

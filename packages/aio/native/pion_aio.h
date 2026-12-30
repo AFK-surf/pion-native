@@ -141,7 +141,8 @@ int32_t pion_aio_is_open(int64_t handle);
 /* 1: io_uring_setup is refused; 2: the first real operation on the ring is; 3: the ring of buffers of a standing
  * receive is (before Linux 5.19); 4: such a receive is (before 6.0); 5: nothing is, but a batch works as on a kernel
  * that reads far ahead (before 6.14), and lends nothing (before 6.12); 6: the kernel lacks an operation; 7: nothing is, but this thread is
- * late when it looks for the answer to the first one; 8: as 5, but it lends; 9: as 8, by turns, each time that the kernel is asked. */
+ * late when it looks for the answer to the first one; 8: as 5, but it lends; 9: as 8, by turns, each time that the kernel is asked;
+ * 10: a standing receive that may not wait and finds nothing names a buffer that stays in the ring (Linux 6.13 to 6.17). */
 void pion_aio_test_refuse_uring(int32_t stage);
 /* Whether the end of a listener wakes nobody who waits there, as in gVisor. The library has to find out anew; how often it asked since the
  * last call of this is told. */

@@ -2186,9 +2186,41 @@ static double mean_apart(const uint8_t *a, const uint8_t *b, int64_t n) {
     return (double)sum / (double)n;
 }
 
-// `row`: which of the four readers this is.
+// The pictures of `mp4` as an AVI, which says of none when it is shown. How much later than in `mp4` that is.
+static int64_t open_gop_avi(const char *mp4, const char *avi) {
+    AVFormatContext *in = NULL, *out = NULL;
+    AVBSFContext *starts = NULL; // an AVI has H.264 with start codes
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(pkt != NULL && avformat_open_input(&in, mp4, NULL, NULL) >= 0 && avformat_find_stream_info(in, NULL) >= 0);
+    const int delay = in->streams[0]->codecpar->video_delay;
+    CHECK(av_bsf_alloc(av_bsf_get_by_name("h264_mp4toannexb"), &starts) >= 0);
+    CHECK(avcodec_parameters_copy(starts->par_in, in->streams[0]->codecpar) >= 0 && av_bsf_init(starts) >= 0);
+    CHECK(avformat_alloc_output_context2(&out, NULL, "avi", avi) >= 0);
+    AVStream *st = avformat_new_stream(out, NULL);
+    CHECK(st != NULL && avcodec_parameters_copy(st->codecpar, starts->par_out) >= 0);
+    st->codecpar->codec_tag = MKTAG('H', '2', '6', '4');
+    st->time_base = (AVRational){1, 30};
+    CHECK(avio_open(&out->pb, avi, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
+    for (int n = 0; av_read_frame(in, pkt) >= 0; n++) {
+        CHECK(av_bsf_send_packet(starts, pkt) >= 0 && av_bsf_receive_packet(starts, pkt) >= 0);
+        pkt->pts = pkt->dts = n;
+        pkt->duration = 1;
+        av_packet_rescale_ts(pkt, (AVRational){1, 30}, st->time_base);
+        CHECK(av_interleaved_write_frame(out, pkt) >= 0);
+    }
+    CHECK(av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    av_bsf_free(&starts);
+    avformat_close_input(&in);
+    av_packet_free(&pkt);
+    CHECK(delay > 0);
+    return delay * INT64_C(1000000) / 30;
+}
+
+// `row`: which of the six readers this is. `later`: its pictures are shown so much later than `rpts` says.
 static void check_open_gop_reader(int64_t hw, uint8_t *const *refs, const int64_t *rpts, const int64_t *rlen, int nr,
-                                  int use_seek_kf, int expect_hw, int row) {
+                                  int use_seek_kf, int expect_hw, int row, int64_t later) {
     // Decode 20 frames first so the hardware DPB holds references from the first GOP.
     for (int i = 0; i < 20; i++) {
         uint8_t *o = NULL;
@@ -2205,7 +2237,7 @@ static void check_open_gop_reader(int64_t hw, uint8_t *const *refs, const int64_
         if (!takes_threads(row * 6 + (int)ti, 5)) {
             continue;
         }
-        int64_t target_us = (int64_t)targets[ti] * 1000000LL;
+        int64_t target_us = (int64_t)targets[ti] * 1000000LL + later;
         int32_t rc = use_seek_kf ? pion_ffmpeg_reader_seek_keyframe(hw, target_us)
                                  : pion_ffmpeg_reader_seek(hw, target_us);
         CHECK(rc >= 0);
@@ -2225,7 +2257,7 @@ static void check_open_gop_reader(int64_t hw, uint8_t *const *refs, const int64_
             }
             int matched = 0;
             for (int r = 0; r < nr; r++) {
-                if (llabs(rpts[r] - info[1]) <= 2000 && rlen[r] == n) {
+                if (llabs(rpts[r] + later - info[1]) <= 2000 && rlen[r] == n) {
                     double mean = mean_apart(o, refs[r], n);
                     if (mean > 2.0) {
                         fprintf(stderr, "open-gop seek mismatch: mode=%d target=%ds fi=%d pts=%.3fs mean=%.2f\n",
@@ -2269,8 +2301,9 @@ static void test_hw_open_gop_seek(void) {
     EQ(pion_ffmpeg_reader_close(sw), 0);
     EQ(nr, 120);
 
-    // Also remux the open-GOP H.264 MP4 into Matroska so both containers are exercised.
-    char mp4[512], mkv[512];
+    // Also remux the open-GOP H.264 MP4 into Matroska so both containers are exercised, and into an AVI, whose packets
+    // the reader itself has to tell when their pictures are shown before it can leave out those in front of a keyframe.
+    char mp4[512], mkv[512], avi[512];
     FILE *fp = fopen(at(mp4, "open_gop_h264.mp4"), "wb");
     CHECK(fp != NULL);
     EQ(fwrite(OPEN_GOP_H264_MP4, 1, sizeof(OPEN_GOP_H264_MP4), fp), sizeof(OPEN_GOP_H264_MP4));
@@ -2281,6 +2314,7 @@ static void test_hw_open_gop_seek(void) {
     EQ(add(rm, mp4, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
     EQ(run(rm), 0);
     EQ(pion_ffmpeg_remux_close(rm), 0);
+    const int64_t later = open_gop_avi(mp4, at(avi, "open_gop_h264.avi"));
 
     int expect_hw = 0;
 #if defined(__APPLE__) && TARGET_OS_OSX && defined(__aarch64__)
@@ -2288,17 +2322,23 @@ static void test_hw_open_gop_seek(void) {
 #endif
     cfg[PION_FFMPEG_RCFG_HARDWARE] = 1;
     for (int mode = 0; mode < 2; mode++) {
-        if (takes_threads(2 * mode, 3)) {
+        if (takes_threads(3 * mode, 3)) {
             int64_t h_mp4 = pion_ffmpeg_reader_open_bytes(OPEN_GOP_H264_MP4, (int64_t)sizeof(OPEN_GOP_H264_MP4), cfg);
             CHECK(h_mp4 > 0);
-            check_open_gop_reader(h_mp4, refs, rpts, rlen, nr, mode, expect_hw, 2 * mode);
+            check_open_gop_reader(h_mp4, refs, rpts, rlen, nr, mode, expect_hw, 3 * mode, 0);
             EQ(pion_ffmpeg_reader_close(h_mp4), 0);
         }
-        if (takes_threads(2 * mode + 1, 3)) {
+        if (takes_threads(3 * mode + 1, 3)) {
             int64_t h_mkv = pion_ffmpeg_reader_open(mkv, (int64_t)strlen(mkv), cfg);
             CHECK(h_mkv > 0);
-            check_open_gop_reader(h_mkv, refs, rpts, rlen, nr, mode, expect_hw, 2 * mode + 1);
+            check_open_gop_reader(h_mkv, refs, rpts, rlen, nr, mode, expect_hw, 3 * mode + 1, 0);
             EQ(pion_ffmpeg_reader_close(h_mkv), 0);
+        }
+        if (takes_threads(3 * mode + 2, 3)) {
+            int64_t h_avi = pion_ffmpeg_reader_open(avi, (int64_t)strlen(avi), cfg);
+            CHECK(h_avi > 0);
+            check_open_gop_reader(h_avi, refs, rpts, rlen, nr, mode, expect_hw, 3 * mode + 2, later);
+            EQ(pion_ffmpeg_reader_close(h_avi), 0);
         }
     }
 
@@ -2399,6 +2439,7 @@ static void test_hw_open_gop_seek(void) {
 
     unlink(mp4);
     unlink(mkv);
+    unlink(avi);
     for (int r = 0; r < nr; r++) {
         pion_ffmpeg_free(refs[r]);
     }

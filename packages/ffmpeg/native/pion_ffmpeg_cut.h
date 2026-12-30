@@ -118,6 +118,7 @@ static void forget_end(reader_t *r) {
     r->last_size = 0;
     memset(r->given, 0, sizeof(r->given));
     r->base_us = r->sound_us = r->lead_us = PION_FFMPEG_UNKNOWN;
+    avi_forget(r);
     forget_seen(r);
 }
 

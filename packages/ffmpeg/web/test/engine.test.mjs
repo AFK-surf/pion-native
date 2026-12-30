@@ -189,7 +189,8 @@ before(async () => {
     piped('large-live.mkv', ...SOURCE, '-c:v', 'ffv1', '-c:a', 'pcm_s16le', '-f', 'matroska'),
     ffmpeg(...SOURCE, '-c:v', 'mpeg4', '-q:v', '2', '-c:a', 'dca', '-strict', '-2', at('odd-sound.mkv')),
     ffmpeg(...SOURCE, '-c:v', 'mpeg4', '-q:v', '2', '-af', 'aselect=not(between(t\\,1\\,5))', '-c:a', 'pcm_s16le', at('hole.mkv')),
-    writeFile(at('order.mp4'), gunzipSync(Buffer.from(IN_ANOTHER_ORDER.join(''), 'base64'))),
+    writeFile(at('order.mp4'), gunzipSync(Buffer.from(IN_ANOTHER_ORDER.join(''), 'base64')))
+      .then(() => ffmpeg('-i', at('order.mp4'), '-c', 'copy', at('order.avi'))),
     writeFile(at('apart-silent.mp4'), gunzipSync(Buffer.from(FAR_APART.join(''), 'base64')))
       .then(() => ffmpeg('-i', at('apart-silent.mp4'), '-f', 'lavfi', '-i', 'sine=d=39.6', '-c:v', 'copy', '-c:a', 'aac', at('apart.mp4'))),
     writeFile(at('hlg.webm'), gunzipSync(Buffer.from(FOUR_IN_HLG.join(''), 'base64'))),
@@ -2258,22 +2259,25 @@ const numbersOf = async (path) => {
 };
 const range = (from, until) => Array.from({ length: until - from }, (_, i) => from + i);
 
-for (const by of ['browser', 'ffmpeg']) {
-  test(`pictures that are stored in another order than they are shown, by ${by}`, async () => {
+// An AVI has no word on when each of them is shown. FFmpeg's decoder shows them all by two later there, as many as it holds back, and so do we; the first
+// one is on screen until then.
+for (const [film, later] of [['order.mp4', 0], ['order.avi', 2]]) for (const by of ['browser', 'ffmpeg']) {
+  test(`pictures that are stored in another order than they are shown, ${later ? 'in an AVI, which does not say so, ' : ''}by ${by}`, async () => {
     // Always encoded by FFmpeg: that of the browser may be off by half a step.
     const engine = by === 'browser' ? 'decoder' : by;
-    const whole = await exported('order.mp4', `order-${by}.mp4`, {}, {}, engine);
+    const numbers = (from, until) => range(from, until).map((i) => Math.max(0, i - later));
+    const whole = await exported(film, `${film}-${by}.mp4`, {}, {}, engine);
     assert.equal(whole.decodedBy, by);
-    assert.deepEqual(await numbersOf(whole.path), range(0, 50));
+    assert.deepEqual(await numbersOf(whole.path), numbers(0, 50 + later));
     // Parts that begin and end anywhere between key pictures, and go back.
     const edit = { parts: [[27, 43], [3, 9], [11, 30]].map(([from, until]) => ({ startUs: from * 40000, endUs: until * 40000 })) };
-    const due = [...range(27, 43), ...range(3, 9), ...range(11, 30)];
-    const parts = await exported('order.mp4', `order-parts-${by}.mp4`, edit, {}, engine);
+    const due = [...numbers(27, 43), ...numbers(3, 9), ...numbers(11, 30)];
+    const parts = await exported(film, `${film}-parts-${by}.mp4`, edit, {}, engine);
     assert.equal(parts.decodedBy, by);
     assert.deepEqual(await numbersOf(parts.path), due);
-    const r = await page.run(async (edit, count, prefer) => {
+    const r = await page.run(async (film, edit, count, prefer) => {
       const engine = faulty(prefer);
-      const media = await engine.open(await bytes('order.mp4'));
+      const media = await engine.open(await bytes(film));
       const number = (picture) => {
         const c = new OffscreenCanvas(1, 1).getContext('2d');
         c.drawImage(picture, 0, 0, 1, 1);
@@ -2287,7 +2291,7 @@ for (const by of ['browser', 'ffmpeg']) {
       const decoded = [(await engine.counts('screen')).decoded, (await engine.counts('player')).decoded];
       engine.close();
       return { frames, played, how, decoded };
-    }, edit, due.length, by === 'ffmpeg' ? { decode: 'ffmpeg' } : {});
+    }, film, edit, due.length, by === 'ffmpeg' ? { decode: 'ffmpeg' } : {});
     assert.deepEqual(r.frames, due);
     assert.ok(r.how === 'ended' && r.played.length > 5);
     for (const [i, number, ...size] of r.played) assert.deepEqual([number, size], [due[i], [160, 96]], `frame ${i} as it is played`);

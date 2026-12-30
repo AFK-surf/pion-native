@@ -4,7 +4,7 @@
 
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { before, test } from 'node:test';
@@ -272,6 +272,63 @@ test('an MP4 that breaks off keeps the index of just the whole pictures', () => 
     } finally {
       reader.close();
     }
+  }
+});
+
+/** The pictures of an MP4 as an AVI, `how` as options of `ffmpeg`: that says when each is decoded, and nothing of when it is shown. Where no rate is given it has 23 empty chunks between two. */
+async function asAvi(bytes, ...how) {
+  const dir = await mkdtemp(join(tmpdir(), 'skip-'));
+  try {
+    await writeFile(join(dir, 'film.mp4'), bytes);
+    execFileSync('ffmpeg', ['-v', 'error', '-i', join(dir, 'film.mp4'), '-c', 'copy', ...how, join(dir, 'film.avi')]);
+    return new Film(new Uint8Array(await readFile(join(dir, 'film.avi'))));
+  } finally {
+    await rm(dir, { recursive: true });
+  }
+}
+
+/** What a decoder outside gets of a film up to `endUs`, from the key picture before `startUs` on. */
+function packets(film, endUs, startUs = 0) {
+  const job = open(true, film, complete({ parts: [{ startUs, endUs }] }, endUs));
+  const all = [];
+  for (let step; step !== STEP.DONE; ) if ((step = job.step()) === STEP.PACKET) all.push(job.packet());
+  job.close();
+  return all;
+}
+
+test('of an AVI with B pictures it is told when each picture is shown', async () => {
+  // FFmpeg shows each as soon as the next packet has come, a picture later than the MP4 says, and the last one is over by then.
+  const LATER = 40_000, lengthUs = 6 * S + LATER;
+  const mp4 = packets(blob, 6 * S).map(({ ptsUs }) => ptsUs + LATER);
+  assert.ok(mp4.length === 150 && mp4.some((us, i) => us < mp4[i - 1]));
+  for (const avi of [await asAvi(blob.bytes, '-r', '25'), await asAvi(blob.bytes), await asAvi(blob.bytes, '-r', '25', '-bsf:v', 'h264_mp4toannexb', '-tag:v', 'H264')]) {
+    const all = packets(avi, lengthUs);
+    assert.deepEqual(all.map(({ ptsUs }) => ptsUs), mp4);
+
+    // A cut may begin with any picture that a decoder can start with, but none of its own is missing.
+    const numberOf = ({ data }) => all.findIndex((packet) => Buffer.compare(packet.data, data) === 0);
+    for (let from = 0; from < 150; from += 7) {
+      const [startUs, endUs] = [from, Math.min(from + 1 + (from % 5), 150)].map((n) => n * 40_000 + LATER);
+      const some = packets(avi, endUs, startUs);
+      assert.deepEqual(some.map(({ ptsUs }) => ptsUs), some.map((packet) => mp4[numberOf(packet)]));
+      assert.deepEqual(mp4.filter((us) => us >= startUs && us < endUs && !some.some(({ ptsUs }) => ptsUs === us)), [], `from ${startUs} to ${endUs}`);
+    }
+
+    const reader = ff.openReader(avi, { video: false, audio: false });
+    try {
+      assert.equal(reader.info().durationUs, lengthUs);
+      assert.equal(reader.firstAt(0), LATER);
+      for (let us = LATER; us < lengthUs; us += 11 * 40_000) {
+        const next = us + 40_000 < lengthUs ? us + 40_000 : Infinity;
+        for (const at of [us, us + 39_999]) assert.deepEqual(reader.stayAt(0, at), { fromUs: us, untilUs: next }, `at ${at}`);
+      }
+    } finally {
+      reader.close();
+    }
+
+    // So it can be copied: the first picture is there from the start, as the player has it, and all others in their places.
+    const made = lengthAndTimes(await copied(avi.bytes, lengthUs));
+    assert.deepEqual(made, { lengthUs, timesUs: mp4.map((us) => (us === LATER ? 0 : us)).sort((a, b) => a - b) });
   }
 });
 

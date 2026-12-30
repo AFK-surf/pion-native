@@ -4349,6 +4349,7 @@ typedef struct server {
     int then;          // 0: it leaves without a word, 1: `feed_fail`, 2: it stays, but gives no more
     int64_t sent, last_offset, longest; // `longest`: of the ranges that it was asked for
     int over;
+    int64_t until; // where what it gave last ends
 } server_t;
 
 // It has 32 bits for each sample: of a WAV with 16 FFmpeg reads 32 packets, whenever one is opened, to see whether they
@@ -4414,6 +4415,7 @@ static void *serve(void *arg) {
             }
             v->sent += n;
             from += n;
+            v->until = from;
         }
     }
     CHECK(rc == 0 || rc == PION_FFMPEG_E_BAD_HANDLE);
@@ -4423,7 +4425,7 @@ static void *serve(void *arg) {
 }
 
 static void server(const uint8_t *data, int64_t len, int64_t piece, int32_t timeout_ms, pthread_t *t, server_t *v) {
-    *v = (server_t){pion_ffmpeg_feed_new(len, timeout_ms), data, len, piece, -1, 0, 0, 0, 0, 0};
+    *v = (server_t){pion_ffmpeg_feed_new(len, timeout_ms), data, len, piece, -1, 0, 0, 0, 0, 0, 0};
     CHECK(v->feed > 0);
     for (uint32_t i = 1; data == NULL && g_wave[1] == 0 && i <= WAVE_AGAIN; i++) { // from the end, so [1] is among the last
         g_wave[WAVE_AGAIN - i] = (uint8_t)((uint64_t)(WAVE_AGAIN - i) * 2654435761u >> 13);
@@ -11499,18 +11501,77 @@ static const char UNDATED_HEVC[] =
     "4uItV/cEMA2THIAAAAABAgHQ4UnhDJfv7fKYKCgkTAAAAAECAeNElXgQwvCZd8AAAAABAAHjJP1+iIYHgJMcgAAAAAEAAeNmtf1BDA+THIAAAAABAgHR"
     "AJJVfcQwJcDgPOo8zsu9ieAAAAABAgHjwiVVX3BDALyZd8AAAAABAAHjpvXX0iIYBoCTHIAAAAABAAHj4i1X9wQwD5McgAAAAAECAdEYt1VfcQwJcOA8"
     "6Yg7LvYngAAAAAECAeRCJVJ/cEMAtBoakQn29fAAAAABAAHkJvX/SIhgGpMcgA==";
-enum { UNDATED = 48, UNDATED_HEVCS = 36 }; // so many pictures
+// Of these the first four have one at most behind them that is shown before them, and the others two.
+static const char UNDATED_GROWS[] =
+    "AAAAAWdkAAqs7JbARAAAAwAEAAADAMg8SJTgAAAAAWjvjyyLAAABZYiEAK/+9nN8CmtOYJUsVZj/AAAAAUGaKGIV/4ejf/+OKxUrZTBiw+Fe0QEiDsAAAAAB"
+    "AZ5EEK9awQAAAAFBmkxiFf+Ho3//LKZrkleYGJIgJEHYAAAAAWdkAAqs2UlsBEAAAAMAQAAADIPEiWWAAAAAAWjq48siwAAAAWWIhAAv//72rvzLKsF+lSzV"
+    "hU+BAAAAAUGaJGxC/783+VAf/+P7L8FpkCCZ4AAAAAFBnkI4hf9VwQAAAAEBnmE0Qr9awAAAAAEBnmNEK/9awQAAAAFBmmheoQUmUwhf/783+VAf/+P5l8Fp"
+    "kCCZ4QAAAAFBnoYFESwv/1XBAAAAAQGepTRCv1rBAAAAAQGep0Qr/1rAAAAAAUGarF6hBSZTCFf/vIfyKD//j9l79EJtMA4AAAABQZ7KBRUsL/9VwQAAAAEB"
+    "nuk0Qr9awAAAAAEBnutEK/9awA==";
+// All alike, with one keyframe: the places of all are of one count.
+static const char UNDATED_COUNTS[] =
+    "AAAAAWdkAAqsylewEQAAAwABAAADADIPEiWWAAAAAWjqg8siwAAAAWWIhAAEP/73gb8yfa8AAAABQZokWQ3//uAAAAABQZ5CDiHft4EAAAABAZ5gTRCvxIAA"
+    "AAABAZ5gjRCvxIEAAAABAZ5gzRCvxIEAAAABAZ5hDRCvxIEAAAABAZ5hTRCvxIEAAAABAZ5hjRCvxIAAAAABAZ5hzRCvxIAAAAABAZ5iUQr/xIEAAAABAZ5i"
+    "kQr/xIAAAAABAZ5i0Qr/xIAAAAABAZ5jEQr/xIEAAAABAZ5jUQr/xIEAAAABAZ5jkQr/xIEAAAABAZ5j0Qr/xIAAAAABAZ5kEQr/xIAAAAABQZplzSkQr/7B"
+    "AAAAAUGehQFESwz/voAAAAABAZ6kjRCvxIAAAAABAZ6kzRCvxIEAAAABAZ6lUQr/xIAAAAABAZ6lkQr/xIE=";
+// Three groups of five pictures, the later two open ones. The headers count the pictures with 5 bits, in the HEVC with 4: whoever
+// counts on from elsewhere is off by a whole turn of that.
+static const char UNDATED_TURNS_H264[] =
+    "AAAAAWdkAAqs7JbARAAAAwAEAAADAMg8SJTgAAABaO6G8sAAAAFliIQD/7HAaz754DW3B/3zf9MYl70AAAFBmig/kBGG1Zv/8fG/+u9ZhGlL7NYOAAABAZ5F"
+    "En+QgQAAAUGaUD+QEYbVm//x7v/uvKcDwnAAAAEBnm0Sf5CBAAABBgYBxIAAAAFBiJ0P/7HAaz754DUdv/fN/0xiXvEAAAFBmpzkpf+QEYbVm//x4f/uvKcD"
+    "wnEAAAEBnrkSf5CBAAABQZqkP5ARhtWb//HD/7rynA8JwAAAAQGewRJ/kIAAAAEGBgHEgAAAAUGIsg//scBrPvngMj3/fN/0xiXvAAABQZrw5KX/kBGG1Zv/"
+    "3/3XlOB4TgAAAQGfDRJ/kIAAAAFBmxg/kP+ZA29NTgeE4QAAAQGfNRJ/kIE=";
+static const char UNDATED_TURNS_HEVC[] =
+    "AAAAAUABDAH//wFgAAADAJAAAAMAAAMAHpEwJAAAAUIBAQFgAAADAJAAAAMAAAMAHqBCCF5E7kyvAWgIAAADAAgAAAMAyEAAAAFEAcFxoRIAAAEoAa9Y5mv/"
+    "9nv4AAABAgHRFXhDCCHqGAwfwAAAAQAB4kv4IMy/IAAAAQIB0h1XhDCCMOoYDF3wAAABAAHma1+CDEC/IAAAASoBrUTInSDma//yLfgAAAECAdOVeEMIIeoY"
+    "DF3wAAABAAHsS/ggzL8gAAABAgHUnVeEMIIw6hgMXfAAAAEAAfBrX4IMQL8gAAABKgGuhMidIOZr/+IXgAAAAQIB1hV4Qwgh6hgMXfAAAAEAAfZL+CDMvyAA"
+    "AAECAdcdV4QwgjD1NXM4AAABAAH6a1+CDEC/IA==";
+// H.264 whose pictures are two fields each, two of them behind each that are shown before it. The second group is an open one, and in
+// the third the lower field comes first.
+static const char UNDATED_FIELDS[] =
+    "AAAAAWdNAB7spSgHixbLAAAAAWjePIAAAAABRYiEgCiYoAAh0yeAAAAAAUGaGCKicUAAQ6cT4AAAAAFBmjDConFAAEMvE+AAAAABQZo44qJxQABDLxPgAAAAAUGeUJ"
+    "CobxQABDVw34AAAAABQZ5YsKhvFAAENXDfgAAAAAEBnnBRUN4oAAhv4b8AAAABAZ54cVDeKAAIb+G/AAAAAWdNAB7spSgHixbLAAAAAWjePIAAAAABBgYBxIAAAAAB"
+    "QYicYomKAAIVsngAAAABQZp5oqJxQABCtxPgAAAAAUGekVCobxQABC3w34AAAAABQZ6ZcKhvFAAELfDfgAAAAAEBnrERUN4oAAhg4b8AAAABAZ65MVDeKAAIYOG/AA"
+    "AAAUGaskKicUAAQkcT4AAAAAFBmrpionFAAEJHE+AAAAABQZ7SEKhvFAAEJvDfgAAAAAFBntowqG8UAAQm8N+AAAAAAQGe8dFQ3igACFHhvwAAAAEBnvnxUN4oAAhR"
+    "4b8AAAABQZrywqJxQABB9xPgAAAAAUGa+uKicUAAQfcT4AAAAAEBnxKRUN4oAAhD4b8AAAABAZ8asVDeKAAIQ+G/AAAAAWdNAB7spSgHixbLAAAAAWjePIAAAAABRY"
+    "iHAKJigACDnJ4AAAABQZoQIqJxQABBzxPgAAAAAUGaOMKicUAAQVcT4AAAAAFBmjDionFAAEFXE+AAAAABQZ5YkKhvFAAEF/DfgAAAAAFBnlCwqG8UAAQX8N+AAAAA"
+    "AQGeeFFQ3igACDThvwAAAAEBnnBxUN4oAAg04b8AAAABQZp5AqJxQABBLxPgAAAAAUGacSKicUAAQS8T4A==";
+// The same, but the seventh picture begins a new count without being a keyframe. The twelfth is one.
+static const char UNDATED_ANEW[] =
+    "AAAAAWdNAB7spSgHixbLAAAAAWjePIAAAAABRYiEgCiYoAAh0yeAAAAAAUGaGCKicUAAQ6cT4AAAAAFBmjDConFAAEMvE+AAAAABQZo44qJxQABDLxPgAAAAAUGeUJ"
+    "CobxQABDVw34AAAAABQZ5YsKhvFAAENXDfgAAAAAEBnnBRUN4oAAhv4b8AAAABAZ54cVDeKAAIb+G/AAAAAUGacUKicUAAQt8T4AAAAAFBmnlionFAAELfE+AAAAAB"
+    "AZ6REVDeKAAIYOG/AAAAAQGemTFQ3igACGDhvwAAAAFBmpGE2onFAAEK3E+AAAAAAUGaGCKicUAAQrcT4AAAAAFBmjDConFAAEJHE+AAAAABQZo44qJxQABCRxPgAA"
+    "AAAUGeUJCobxQABCbw34AAAAABQZ5YsKhvFAAEJvDfgAAAAAEBnnBRUN4oAAhR4b8AAAABAZ54cVDeKAAIUeG/AAAAAUGacQKicUAAQh8T4AAAAAFBmnkionFAAEIf"
+    "E+AAAAABZ00AHuylKAeLFssAAAABaN48gAAAAAFFiIUAomKAAIPsngAAAAFBmhgionFAAEH3E+AAAAABQZowwqJxQABBfxPgAAAAAUGaOOKicUAAQX8T4AAAAAFBnl"
+    "CQqG8UAAQacN+AAAAAAUGeWLCobxQABBpw34AAAAABAZ5wUVDeKAAIOeG/AAAAAQGeeHFQ3igACDnhvwAAAAFBmnEConFAAEFXE+AAAAABQZp5IqJxQABBVxPg";
+// Whole frames, H.264 as well. The seventh and the eighteenth begin a new count without being keyframes: the one that comes next is late in
+// the one, and in the other has the place of the last one that was shown. The twelfth and the twenty-third are keyframes.
+static const char UNDATED_FRAMES_ANEW[] =
+    "AAAAAWdNAB7spSgHixbLAAAAAWjePIAAAAABRYiBAIomKAAIdMnJyeAAAAABQZohkKicUAAQy8T4nxPgAAAAAUGeQRQqG8UAAQ1cN+G/DfgAAAABAZ5glFQ3"
+    "igACG/hvw34b8AAAAAFBmmKQqJxQABC3xPifE+AAAAABAZ6CFFQ3igACGDhvw34b8AAAAAFBmoMRNqJxQABCtxPifE+AAAAAAUGaIZConFAAEJHE+J8T4AAA"
+    "AAFBnkEUKhvFAAEJvDfhvw34AAAAAQGeYJRUN4oAAhR4b8N+G/AAAAABQZpiEKicUAAQh8T4nxPgAAAAAWdNAB7spSgHixbLAAAAAWjePIAAAAABRYiCAiiY"
+    "oAAg+ycnJ4AAAAABQZohkKicUAAQX8T4nxPgAAAAAUGeQRQqG8UAAQacN+G/DfgAAAABAZ5glFQ3igACDnhvw34b8AAAAAFBmmKQqJxQABBLxPifE+AAAAAB"
+    "AZ6CFFQ3igACCrhvw34b8AAAAAFBmoMRNqJxQABBBxPifE+AAAAAAUGaIhConFAAEBvE+J8T4AAAAAFBnkEUKhvFAAEC3Dfhvw34AAAAAQGeYJRUN4oAAgb4"
+    "b8N+G/AAAAABAZ5hlFQ3igACBHhvw34b8AAAAAFnTQAe7KUoB4sWywAAAAFo3jyAAAAAAUWIgQCKJigACAjJycngAAAAAUGaIZConFAAJ4nxPifAAAAAAUGe"
+    "QRQqG8UAA7hvw34b8AAAAAEBnmCUVDeKAAIA+G/Dfhvw";
+enum { UNDATED = 48, UNDATED_HEVCS = 36, UNDATED_GROWN = 17, UNDATED_COUNTED = 24, UNDATED_TURNED = 15, UNDATED_FIELDED = 17, UNDATED_ANEWED = 16 }; // so many pictures
 static const int UNDATED_APART[] = {1, 2, 24}; // so many chunks of the AVI from one to the next, all but the first of them empty
 
-// Such a stream as an AVI, which says of no picture when it is shown. `beside`: a film whose sound goes along, or NULL.
-static void make_undated(const char *path, int hevc, int apart, const char *beside) {
+// Such a stream as an AVI, which says of no picture when it is shown: the packets from `parts[0]` to `parts[1]`, and behind them those
+// from `parts[2]` to `parts[3]`. `which` of those above it is. Where the pictures are fields each of these is a packet, for half the
+// time of a picture and with an even `apart`, or (`IN_PAIRS`) both of a picture are one. `beside`: a film whose sound goes along, or NULL.
+enum { IN_FIELDS = 6, IN_FIELDS_ANEW = 7, IN_PAIRS = 8, IN_FRAMES_ANEW = 9 };
+static void join_undated(const char *path, int which, int apart, const char *beside, const int *parts) {
+    static const char *const STREAMS[] = {UNDATED_H264, UNDATED_HEVC, UNDATED_GROWS, UNDATED_COUNTS, UNDATED_TURNS_H264, UNDATED_TURNS_HEVC,
+                                          UNDATED_FIELDS, UNDATED_ANEW, UNDATED_FIELDS, UNDATED_FRAMES_ANEW};
+    const int hevc = which == 1 || which == 5, rate = which == IN_FIELDS || which == IN_FIELDS_ANEW ? 2 * FPS : FPS;
     char raw[512];
     uint8_t bytes[1024];
-    int size = av_base64_decode(bytes, hevc ? UNDATED_HEVC : UNDATED_H264, sizeof(bytes));
+    int size = av_base64_decode(bytes, STREAMS[which], sizeof(bytes)), count = 0;
     CHECK(size > 0);
     rewrite(at(raw, hevc ? "undated.hevc" : "undated.h264"), bytes, (size_t)size);
     AVFormatContext *in[2] = {NULL, NULL}, *out = NULL;
-    AVPacket *pkt = av_packet_alloc();
+    AVPacket *pkt = av_packet_alloc(), *all[UNDATED];
     CHECK(pkt != NULL && avformat_alloc_output_context2(&out, NULL, "avi", path) >= 0);
     for (int k = 0; k < (beside != NULL ? 2 : 1); k++) {
         CHECK(avformat_open_input(&in[k], k == 0 ? raw : beside, NULL, NULL) >= 0 && avformat_find_stream_info(in[k], NULL) >= 0);
@@ -11520,28 +11581,50 @@ static void make_undated(const char *path, int hevc, int apart, const char *besi
         st->time_base = k == 1 ? in[k]->streams[k]->time_base : (AVRational){1, FPS * apart};
     }
     CHECK(avio_open(&out->pb, path, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
-    for (int k = 0; k < 2 && in[k] != NULL; k++) {
-        for (int n = 0; av_read_frame(in[k], pkt) >= 0;) {
-            if (pkt->stream_index != k) {
-                av_packet_unref(pkt);
-                continue;
-            }
-            AVRational tick = in[k]->streams[k]->time_base;
-            if (k == 0) {
-                tick = (AVRational){1, FPS};
-                pkt->pts = pkt->dts = n++;
-                pkt->duration = 1;
-            }
-            av_packet_rescale_ts(pkt, tick, out->streams[k]->time_base);
+    while (av_read_frame(in[0], pkt) >= 0) {
+        CHECK(count < UNDATED && (all[count++] = av_packet_clone(pkt)) != NULL);
+        av_packet_unref(pkt);
+    }
+    for (int i = 0; which == IN_PAIRS && i < count / 2; i++) {
+        AVPacket *pair = all[2 * i], *half = all[2 * i + 1];
+        const int first = pair->size;
+        CHECK(av_grow_packet(pair, half->size) >= 0);
+        memcpy(pair->data + first, half->data, (size_t)half->size);
+        av_packet_free(&half);
+        all[i] = pair;
+    }
+    count /= which == IN_PAIRS ? 2 : 1;
+    for (int k = 0, n = 0; k < 4; k += 2) {
+        for (int i = parts[k]; i < parts[k + 1]; i++) {
+            CHECK(i < count && av_packet_ref(pkt, all[i]) >= 0);
+            pkt->pts = pkt->dts = n++;
+            pkt->duration = 1;
+            av_packet_rescale_ts(pkt, (AVRational){1, rate}, out->streams[0]->time_base);
             CHECK(av_interleaved_write_frame(out, pkt) >= 0);
         }
-        avformat_close_input(&in[k]);
+    }
+    while (beside != NULL && av_read_frame(in[1], pkt) >= 0) {
+        if (pkt->stream_index != 1) {
+            av_packet_unref(pkt);
+            continue;
+        }
+        av_packet_rescale_ts(pkt, in[1]->streams[1]->time_base, out->streams[1]->time_base);
+        CHECK(av_interleaved_write_frame(out, pkt) >= 0);
     }
     CHECK(av_write_trailer(out) >= 0);
     avio_closep(&out->pb);
     avformat_free_context(out);
+    while (count > 0) {
+        av_packet_free(&all[--count]);
+    }
+    avformat_close_input(&in[0]);
+    avformat_close_input(&in[1]);
     av_packet_free(&pkt);
     CHECK(unlink(raw) == 0);
+}
+
+static void make_undated(const char *path, int hevc, int apart, const char *beside) {
+    join_undated(path, hevc, apart, beside, (int[]){0, hevc ? UNDATED_HEVCS : UNDATED, 0, 0});
 }
 
 // A cut has the pictures that a straight read has for its time, also where a keyframe is shown later than the `ffmpeg` command takes
@@ -12155,6 +12238,14 @@ static void test_rewind_edits(void) {
     EQ(pion_ffmpeg_reader_close(h), 0);
 }
 
+// How long the film says it is.
+static int64_t length_us(int64_t r) {
+    int64_t info[16];
+    char names[PION_FFMPEG_NAME_CAP];
+    CHECK(pion_ffmpeg_reader_info(r, info, names) > 0);
+    return info[0];
+}
+
 // AVI's index records decoding times. Compare what appears just after each jump with
 // a straight read, including the B pictures shown just before each keyframe.
 static void avi_jumps(const char *path) {
@@ -12166,6 +12257,7 @@ static void avi_jumps(const char *path) {
         EQ(picture(r, info, &grey[i], red), 1);
         times[i] = info[1];
     }
+    CHECK(length_us(r) >= info[1] + info[2]); // the last one, too, belongs to the film
     // The first picture can start at zero even where the second comes at 80 ms.
     // Jump within the 40 ms that each covers. The last one has no successor.
     for (int i = FRAMES - 1; i >= 0; i--) {
@@ -12428,10 +12520,23 @@ static void test_avi_jumps(void) {
     avi_jumps(path);
 }
 
+// How bright the next picture is, of a reader that gives sound as well.
+static int grey_beside(int64_t r, int64_t *info) {
+    for (int grey = -1;;) {
+        uint8_t *out = NULL;
+        CHECK(pion_ffmpeg_reader_next(r, &out, info) > 0);
+        grey = info[0] == PION_FFMPEG_KIND_VIDEO ? out[(info[4] * 3 / 4 * info[3] + info[3] * 3 / 4) * 4 + 1] : grey;
+        pion_ffmpeg_free(out);
+        if (grey >= 0) {
+            return grey;
+        }
+    }
+}
+
 // FFmpeg dates such a picture by the packet that brings it out of the decoder. So a keyframe comes later than the index says, and
 // later still where others are shown before it. Each picture is sought from elsewhere, at its beginning and just before its end, and
-// has to come as in a straight read, and the sound of its time with it.
-static void avi_undated(const char *path, int count, int sounds) {
+// has to come as in a straight read, and the sound of its time with it. `rate` of them are shown in a second.
+static void avi_undated(const char *path, int count, int rate, int sounds) {
     int64_t alone = reader(path, 1, 0), info[16], times[UNDATED], lasts[UNDATED];
     int grey[UNDATED], got = 0;
     uint8_t red[4];
@@ -12440,13 +12545,17 @@ static void avi_undated(const char *path, int count, int sounds) {
         EQ(picture(alone, info, &grey[i], red), 1);
         times[i] = info[1];
         lasts[i] = info[2];
-        CHECK(i == 0 || (times[i] > times[i - 1] && grey[i] > grey[i - 1]));
-        CHECK(i + 2 >= count || times[i] == (i + 2) * 40000); // two are still in the decoder when the first one comes
+        CHECK(i == 0 || grey[i] > grey[i - 1]);
+        EQ(times[i], av_rescale(i + 2, 1000000, rate)); // two are still in the decoder when the first one comes
+        EQ(lasts[i], av_rescale(i + 3, 1000000, rate) - times[i]);
     }
+    // The film is over when the last picture is, or the sound.
+    const int64_t over = times[count - 1] + lasts[count - 1];
+    CHECK(sounds ? length_us(alone) >= over : length_us(alone) == over);
     EQ(picture(alone, info, &got, red), 0);
     for (int i = 0; i < 2 * count; i++) {
         int k = i / 2;
-        EQ(pion_ffmpeg_reader_seek(alone, i < count ? 1200000 : 0), 0);
+        EQ(pion_ffmpeg_reader_seek(alone, i < count ? times[count * 2 / 3] : 0), 0);
         EQ(picture(alone, info, &got, red), 1);
         EQ(pion_ffmpeg_reader_seek(alone, i % 2 != 0 && k + 1 < count ? times[k + 1] - 1000 : times[k]), 0);
         EQ(picture(alone, info, &got, red), 1);
@@ -12467,14 +12576,8 @@ static void avi_undated(const char *path, int count, int sounds) {
         }
         CHECK(error < n * 10);
         EQ(pion_ffmpeg_reader_seek(r, times[k]), 0);
-        do {
-            uint8_t *out = NULL;
-            CHECK(pion_ffmpeg_reader_next(r, &out, info) > 0);
-            got = info[0] == PION_FFMPEG_KIND_VIDEO ? out[(info[4] * 3 / 4 * info[3] + info[3] * 3 / 4) * 4 + 1] : got;
-            pion_ffmpeg_free(out);
-        } while (info[0] != PION_FFMPEG_KIND_VIDEO);
+        EQ(grey_beside(r, info), grey[k]);
         EQ(info[1], times[k]);
-        EQ(got, grey[k]);
     }
     CHECK(!sounds || (pion_ffmpeg_reader_close(straight) == 0 && pion_ffmpeg_reader_close(r) == 0));
 }
@@ -12484,10 +12587,26 @@ static void test_avi_undated(void) {
     make(at(beside, "beside.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0mp2\0"), 4000000);
     for (int i = 0; i < 12; i++) {
         make_undated(at(path, "undated.avi"), i % 2, UNDATED_APART[i / 4], i / 2 % 2 ? beside : NULL);
-        avi_undated(path, i % 2 ? UNDATED_HEVCS : UNDATED, i / 2 % 2);
+        avi_undated(path, i % 2 ? UNDATED_HEVCS : UNDATED, FPS, i / 2 % 2);
         CHECK(unlink(path) == 0);
     }
     CHECK(unlink(beside) == 0);
+    // With 66 pictures a second none lasts a whole number of microseconds. Each has to end where the next one begins, also the last two.
+    for (int hevc = 0; hevc < 2; hevc++) {
+        int64_t len = 0, at_rate = 0;
+        make_undated(at(path, "undated.avi"), hevc, 1, NULL);
+        uint8_t *data = slurp(path, &len);
+        while (at_rate < 1000 && memcmp(data + at_rate, "strh", 4) != 0) {
+            at_rate++;
+        }
+        at_rate += 8 + 24;
+        EQ(AV_RL32(data + at_rate), FPS);
+        AV_WL32(data + at_rate, 66);
+        rewrite(path, data, (size_t)len);
+        free(data);
+        avi_undated(path, hevc ? UNDATED_HEVCS : UNDATED, 66, 0);
+        CHECK(unlink(path) == 0);
+    }
 }
 
 // The pictures of `a` beside all that `b` has, in one AVI.
@@ -12497,7 +12616,7 @@ static void make_pair(const char *path, const char *a, const char *b) {
     CHECK(pkt != NULL && avformat_alloc_output_context2(&out, NULL, "avi", path) >= 0);
     for (int k = 0; k < 2; k++) {
         CHECK(avformat_open_input(&in[k], k == 0 ? a : b, NULL, NULL) >= 0 && avformat_find_stream_info(in[k], NULL) >= 0);
-        for (int i = 0; i <= k; i++) {
+        for (int i = 0; i <= k && i < (int)in[k]->nb_streams; i++) {
             AVStream *st = avformat_new_stream(out, NULL);
             CHECK(st != NULL && avcodec_parameters_copy(st->codecpar, in[k]->streams[i]->codecpar) >= 0);
             st->time_base = in[k]->streams[i]->time_base;
@@ -12532,7 +12651,8 @@ static void avi_read_on(const char *film) {
         for (int64_t from = 10000; from < 1700000; from += 70000) {
             int m = read_on_all(film, decode, from, from + 200000, some);
             for (int i = 0; i < n; i++) {
-                int found = all[i].info[3] < from || all[i].info[3] >= from + 200000 ||
+                const int64_t at = decode || all[i].info[2] == PION_FFMPEG_UNKNOWN ? all[i].info[3] : all[i].info[2];
+                int found = at < from || at >= from + 200000 ||
                             (!decode && all[i].info[1] == PION_FFMPEG_KIND_AUDIO); // PacketReader passes over what lies before the keyframe
                 for (int k = 0; k < m; k++) {
                     found |= some[k].info[0] == all[i].info[0] && some[k].info[3] == all[i].info[3];
@@ -12542,7 +12662,8 @@ static void avi_read_on(const char *film) {
             for (int k = 0; k < m; k++) {
                 int found = 0;
                 for (int i = 0; i < n; i++) {
-                    found |= some[k].info[0] == all[i].info[0] && some[k].info[3] == all[i].info[3] && some[k].crc == all[i].crc;
+                    found |= some[k].info[0] == all[i].info[0] && memcmp(some[k].info + 2, all[i].info + 2, 2 * sizeof(*all[i].info)) == 0 &&
+                             some[k].crc == all[i].crc;
                 }
                 CHECK(found);
             }
@@ -12633,6 +12754,8 @@ static void test_avi_pieces(void) {
     EQ(pion_ffmpeg_reader_close(straight), 0);
     CHECK(unlink(path) == 0 && unlink(src) == 0);
 }
+
+#include "pion_ffmpeg_avi_test.h"
 
 // A seek in an MP4 takes no more pictures than from the last keyframe on, wherever it goes: just before a keyframe that pictures
 // shown before it refer to, and just behind one in a film that was trimmed without encoding it anew. For both FFmpeg guesses
@@ -14101,6 +14224,17 @@ static const test_t TESTS[] = {
     {test_avi_pieces, "AVI pieces", ONE_THREAD},
     {test_avi_read_on, "AVI read on", ONE_THREAD},
     {test_avi_undated, "AVI undated", ONE_THREAD},
+    {test_avi_dated, "AVI dated", ONE_THREAD},
+    {test_avi_dated_jumps, "AVI dated jumps", ONE_THREAD},
+    {test_avi_dated_copies, "AVI dated copies", 0},
+    {test_avi_dated_fields, "AVI dated fields", 0},
+    {test_avi_dated_not, "AVI dated not", 0},
+    {test_avi_dated_beside, "AVI dated beside", ONE_THREAD},
+#if defined(PION_FFMPEG_TESTING)
+    {test_avi_dated_feed, "AVI dated feed", MAY_WAIT},
+#endif
+    {test_avi_dated_parts, "AVI dated parts", ONE_THREAD},
+    {test_avi_dated_long, "AVI dated long", ONE_THREAD},
     {test_seek_nearest, "seek nearest", ONE_THREAD},
 #endif
     {test_edit_list_flush, "edit list flush", 0},

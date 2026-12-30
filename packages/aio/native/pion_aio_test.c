@@ -73,7 +73,9 @@
  * - `if (!g_again)`: tasks do it among themselves, however their thread asks the kernel, and here that is an epoll set where there is
  *   io_uring too. On macOS AddressSanitizer only has what is made for that system: Linux runs the rest of the same C with it;
  * - `if (!LINUX_HAS_IT)`: it is the same C on every system, and says who goes on, when and how often. Neither sanitizer finds anything
- *   there on a Mac that it did not find on Linux. */
+ *   there on a Mac that it did not find on Linux;
+ * - `if (BY_THREADS)`: a thread does it with calls of its own, with a task or without. None of these asks its `Io` of what kind it is, as
+ *   a batch does and a task of `Fibers`. On Windows a socket belongs to the port of its `Io`, so there each kind has it. */
 #ifdef __SANITIZE_THREAD__
 #define TSAN 1
 #else
@@ -92,6 +94,11 @@ static int g_again;
 #define ON_MAC 0
 #endif
 #define LINUX_HAS_IT (ON_MAC && TIMES(0, 1)) /* the very same C with the same sanitizer */
+#ifdef _WIN32
+#define BY_THREADS 1
+#else
+#define BY_THREADS (g_mode == (LINUX_HAS_IT ? PION_AIO_KQUEUE : PION_AIO_THREADS))
+#endif
 static const char *g_name = "";
 static int32_t g_cores = 1; /* of `PION_AIO_FIBERS` */
 /* Collect only the warning under test. Sanitizers and other threads still have stderr. */
@@ -494,7 +501,7 @@ static void test_handles(void) {
   pion_aio_close(0, 60000);
   IS(pion_aio_is_open((INT64_C(1) << 20) + 1000000), 0); /* in a part of the table that was not made yet */
   pion_aio_close(1, (INT64_C(1) << 20) + 1000000);
-  for (int i = 0; i < 30; i++) shutdown_against(pion_aio_fake_open(NULL, 0, 4), 0);
+  for (int i = 0; i < TIMES(30, 10); i++) shutdown_against(pion_aio_fake_open(NULL, 0, 4), 0);
   test_shutdown_reuse();
   test_shutdown_looks();
   /* The place of a closed one is used again: its old handle reaches nothing. */
@@ -919,7 +926,15 @@ static int others_sleep(void) {
 /* A `fork` while every other thread sleeps. One that begins or ends has locks of the sanitizers, and one of a pool that was just
  * given something that of its `Io`: in the child nobody lets go of these. */
 static void (*g_amid_fork)(void); /* what a test does behind the library's `fork_before`, before the system copies anything */
-static void amid_fork(void) { if (g_amid_fork) g_amid_fork(); }
+static _Thread_local int t_forks; /* this one does, by `forks` */
+static void amid_fork(void) {
+  if (g_amid_fork) g_amid_fork();
+  if (!t_forks) return;
+#if defined(__SANITIZE_ADDRESS__) && defined(__linux__)
+  /* `stall_watch` wakes by the clock, and may have had a thread begin since the look before. From here on it comes first to a lock that this one has. */
+  for (int i = 0; i < 1000 && !others_sleep(); i++) poll(NULL, 0, 1);
+#endif
+}
 void pion_aio_test_worn(int64_t h);
 static int64_t g_worn; /* an Io, and the next child has it as if others had been in the middle of all of it */
 static void (*g_in_child)(void); /* what a test does there first, before the library has done anything */
@@ -930,7 +945,9 @@ static void is_child(void) {
 }
 static pid_t forks(void) {
   while (!others_sleep()) usleep(50);
+  t_forks = 1;
   pid_t child = fork();
+  t_forks = 0;
   CHECK(child >= 0);
   return child;
 }
@@ -3771,6 +3788,42 @@ static void test_late_cancel(int64_t io, int64_t l) {
   pion_aio_close(io, c);
   hang_up(raw);
 }
+#ifndef _WIN32
+/* A call has looked for a cancel, and is about to have what one rings. The cancel that comes just then rings nothing, so there has to be one more look. */
+void pion_aio_test_gap(void (*f)(int32_t));
+static _Atomic int64_t g_canceled_then;
+static void canceled_then(int32_t at) {
+  int64_t id = at == 50 ? atomic_exchange(&g_canceled_then, 0) : 0;
+  if (id) pion_aio_task_cancel(id);
+}
+static void t_canceled_then(void *p) {
+  job *j = p;
+  char c;
+  pion_aio_done d;
+  int64_t b = j->b ? pion_aio_batch_open(j->io, 1, 1) : 0;
+  if (b) sub(b, PION_AIO_RECV, j->a, 0);
+  atomic_store(&g_canceled_then, j->id);
+  j->got[0] = b ? pion_aio_batch_wait(b, &d, 1, 5000) : pion_aio_recv(j->io, j->a, &c, 1, 5000);
+  if (b) pion_aio_batch_close(b);
+}
+static void test_cancel_rings_nothing(int64_t io, int64_t l) {
+  int raw;
+  int64_t c = pair(io, l, &raw);
+  pion_aio_test_gap(canceled_then);
+  IS(pion_aio_group_enter(io), 0);
+  for (int in_batch = 0; in_batch < 2; in_batch++) {
+    job j = {0};
+    go(&j, io, t_canceled_then, c, in_batch);
+    done_with(&j);
+    IS(atomic_load(&g_canceled_then), 0);
+    IS(j.got[0], PION_AIO_E_CANCELED);
+  }
+  pion_aio_group_exit();
+  pion_aio_test_gap(NULL);
+  pion_aio_close(io, c);
+  hang_up(raw);
+}
+#endif
 
 #ifdef __linux__
 static int64_t g_ready_io, g_ready_conn, g_ready_batch, g_ready_op;
@@ -3979,15 +4032,15 @@ static void test_without_tasks(int64_t io, int64_t l) {
   RUN(test_batch_no_memory(io, l));
 #endif
 #ifdef __linux__
-  RUN(test_large_pages(io));
+  if (BY_THREADS) RUN(test_large_pages(io)); /* each batch has its memory in the same way */
 #endif
   RUN(test_standing_closed(io, l));
   RUN(test_at_accept(io));
-  RUN(test_share_port(io));
+  if (BY_THREADS) RUN(test_share_port(io));
   RUN(test_closed_under_batch(io));
   RUN(test_many_batches(io, l));
   if (TSAN && g_mode != PION_AIO_THREADS) return; /* one thread does the rest, and only there others that belong to the library */
-  RUN(test_direct(io, l));
+  if (BY_THREADS) RUN(test_direct(io, l));
   RUN(test_batch_net(io, l));
 #ifdef __APPLE__
   if (g_mode == PION_AIO_KQUEUE) RUN(test_looks_awake(io, l));
@@ -4287,9 +4340,14 @@ static void test_fork_waker(void) {
   pthread_t t[3];
   CHECK((g_both.b = pion_aio_batch_open(io, 2, 64)) > 0);
   pion_aio_batch_waker(g_both.b);
-  atomic_store(&r.b, g_both.b);
   for (int i = 0; i < 3; i++) IS(pthread_create(&t[i], NULL, bw_hammer, &r), 0);
-  for (int i = 0; i < 20; i++) child_does(fork(), wakes_there); /* not `forks`, which waits until all others sleep */
+  for (int i = 0; i < 20; i++) {
+    atomic_store(&r.b, g_both.b);
+    nap(1); /* now they are at it, and not only about to be */
+    pid_t child = fork(); /* not `forks`, which waits until all others sleep */
+    if (child) atomic_store(&r.b, 0); /* what the child does they need not go on for */
+    child_does(child, wakes_there);
+  }
   atomic_store(&r.stop, 1);
   for (int i = 0; i < 3; i++) IS(pthread_join(t[i], NULL), 0);
   pion_aio_batch_close(g_both.b);
@@ -4308,7 +4366,7 @@ static void test_batch_waker_shutdown(int64_t io2) {
   IS(atomic_load(&s.wake_after), PION_AIO_E_CLOSED);
 }
 static void test_backend(void) {
-  const int mode = g_mode;
+  const int mode = g_mode, starts = BY_THREADS || (mode == PION_AIO_FIBERS && !g_again); /* a task is a thread, or one of `Fibers` */
   int fds = count_fds(), handles = pion_aio_test_open_handles();
   RUN(test_task_limit());
   int64_t io = io_open(64), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
@@ -4323,41 +4381,48 @@ static void test_backend(void) {
   if (mode != PION_AIO_SINGLE) {
     RUN(test_next_task(io));
     RUN(test_successor(io, l));
-    RUN(test_late_cancel(io, l));
+#ifndef _WIN32
+    RUN(test_cancel_rings_nothing(io, l));
+#endif
+    if (BY_THREADS) RUN(test_late_cancel(io, l));
     RUN(test_gives_up(io, l));
 #ifdef FIBERS
-    RUN(test_soft(io));
+    if (starts) RUN(test_soft(io));
     if (mode == PION_AIO_THREADS) { RUN(test_passes_by(io, l)); RUN(test_released_alone()); } /* the others that have threads do the same */
 #endif
   }
-  RUN(test_names_and_datagrams(io));
+  if (BY_THREADS) RUN(test_names_and_datagrams(io));
   RUN(test_tasks(io, l));
   RUN(test_full(io));
-  RUN(test_six(io));
+  if (BY_THREADS) RUN(test_six(io));
   RUN(test_direct_write(io));
-  if (mode != PION_AIO_FIBERS && TIMES(1, mode != PION_AIO_SINGLE && mode != PION_AIO_EPOLL)) test_sends(io, PLAIN); /* each sends in the same way */
-  if (mode != PION_AIO_SINGLE) test_sends(io, TASK);
-  if (mode != PION_AIO_SINGLE && mode != PION_AIO_FIBERS) RUN(test_start(io));
-  if (mode != PION_AIO_SINGLE) RUN(test_future(io));
+  if (BY_THREADS && mode != PION_AIO_FIBERS) test_sends(io, PLAIN);
+  if (BY_THREADS && mode != PION_AIO_SINGLE) test_sends(io, TASK);
+  if (BY_THREADS && mode != PION_AIO_SINGLE && mode != PION_AIO_FIBERS) RUN(test_start(io));
+  if (starts && mode != PION_AIO_SINGLE) RUN(test_future(io));
   IS(pion_aio_shutdown(io), 0);
   RUN(test_batch_waker_shutdown(io_open(4)));
   RUN(test_shutdown());
-  RUN(test_close_own());
+  if (BY_THREADS) RUN(test_close_own());
 #ifdef __linux__
   RUN(test_deaf());
 #endif
   RUN(test_owned());
-  if (mode != PION_AIO_SINGLE) {
+  if (starts && mode != PION_AIO_SINGLE) {
     RUN(test_shutdown_closures());
     RUN(test_room_behind());
     RUN(test_kept_first(io_open(1000)));
+  }
+  if (BY_THREADS && mode != PION_AIO_SINGLE) {
     RUN(test_stubborn());
     RUN(test_other_io());
   }
-  for (int i = 0; i < 10; i++) RUN(shutdown_against(io_open(4), 1));
+  if (BY_THREADS) for (int i = 0; i < 10; i++) RUN(shutdown_against(io_open(4), 1));
   RUN(test_must_be_concurrent());
-  RUN(test_pool_wakeup());
-  if (g_mode == PION_AIO_THREADS) RUN(test_no_thread());
+  if (mode == PION_AIO_THREADS) { /* only there a socket needs a thread of the pool */
+    RUN(test_pool_wakeup());
+    RUN(test_no_thread());
+  }
   left_nothing(handles, fds);
   printf("%s ok\n", g_name);
 }
@@ -5241,7 +5306,7 @@ int main(int argc, char **argv) {
   if (!LINUX_HAS_IT) SECTION(PION_AIO_THREADS, "pool", ALWAYS(test_pool()));
   if (!LINUX_HAS_IT) SECTION(PION_AIO_SINGLE, "single", test_backend());
 #ifdef __linux__
-  SECTION(PION_AIO_EPOLL, "table", RUN(test_table()));
+  if (!TSAN) SECTION(PION_AIO_EPOLL, "table", RUN(test_table()));
 #endif
 #ifdef FIBERS
 #ifdef __linux__

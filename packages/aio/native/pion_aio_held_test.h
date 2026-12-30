@@ -203,7 +203,7 @@ enum { HELD_CROWD = 60 };
 static void waits_for_crowd(fjob *j) {
   (void)j;
   atomic_fetch_add(&g_alone.begun, 1);
-  while (atomic_load(&g_alone.begun) < HELD_CROWD) usleep(100);
+  while (atomic_load(&g_alone.begun) < HELD_CROWD) usleep(1000);
 }
 static void test_held_crowd(int32_t cores) {
   int64_t io = held_open(cores);
@@ -3083,6 +3083,7 @@ int64_t pion_aio_test_direct_aio(void);
 /* So many operations of the ring of this thread wait, by what the kernel lists, `of` so many that it was handed and has not told of; -1: that cannot be read.
  * And so many by what comes from this descriptor. */
 int32_t pion_aio_test_ring_waits(uint32_t *of), pion_aio_test_waits_listed(int32_t fd);
+int32_t pion_aio_test_ring_told(void); /* the kernel tells it what came, and nobody takes that: so much lies there now */
 void pion_aio_test_rings_back(void);
 int32_t pion_aio_test_rings_asked(void); /* so many times the kernel was asked for a ring */
 int64_t pion_aio_test_held_wait(void);
@@ -3296,72 +3297,6 @@ static void test_held_ring_overflow(void) {
   run_on_hired_ring(1, ring_overflow_body, NULL);
   pion_aio_test_small_ring(0);
 }
-
-/* Many tasks wait for 1 byte each; all arrive together, then the first woken task spins to trigger takeover while the
- * remaining CQEs still sit in `old_ring`. `ring_drain_taken` must deliver every pending CQE without losing any byte. */
-typedef struct {
-  int64_t io;
-  int n;
-  int64_t *conn;
-  int *raw, *got;
-  _Atomic int first, waits, hold;
-} pending_cqe_ctx;
-static void pending_cqe_wait(fjob *j) {
-  pending_cqe_ctx *pc = (pending_cqe_ctx *)(uintptr_t)j->a;
-  int i = j->nth;
-  char b = 0;
-  atomic_fetch_add(&pc->waits, 1);
-  int32_t r = pion_aio_recv(pc->io, pc->conn[i], &b, 1, 5000);
-  pc->got[i] = r == 1 ? (unsigned char)b : r;
-  if (this_thread() != atomic_load(&g_hired_opener) && !atomic_fetch_add(&pc->first, 1)) works(60000);
-}
-static void pending_cqe_hold(fjob *j) {
-  pending_cqe_ctx *pc = (pending_cqe_ctx *)(uintptr_t)j->a;
-  while (atomic_load(&pc->waits) < pc->n) IS(pion_aio_sleep(pc->io, 1), 0);
-  IS(pion_aio_sleep(pc->io, 3), 0);
-  atomic_store(&pc->hold, 1);
-  UNTIL(atomic_load(&pc->hold) != 1);
-}
-static void *pending_cqe_sender(void *p) {
-  pending_cqe_ctx *pc = p;
-  UNTIL(atomic_load(&pc->hold) == 1);
-  for (int i = 0; i < pc->n; i++) {
-    char ch = (char)(i % 100 + 20);
-    CHECK(put(pc->raw[i], &ch, 1) == 1);
-  }
-  atomic_store(&pc->hold, 0);
-  return NULL;
-}
-static void ring_pending_cqes_body(int64_t io, void *arg) {
-  (void)arg;
-  int n = TIMES(200, 64);
-  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
-  int64_t *conn = calloc((size_t)n, sizeof *conn);
-  int *raw = calloc((size_t)n, sizeof *raw), *got = calloc((size_t)n, sizeof *got);
-  fjob *j = calloc((size_t)n, sizeof *j);
-  CHECK(conn && raw && got && j);
-  for (int i = 0; i < n; i++) {
-    int one = 1;
-    conn[i] = pair(io, l, &raw[i]);
-    setsockopt(raw[i], IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-  }
-  for (int round = 0; round < TIMES(4, 2); round++) {
-    pending_cqe_ctx pc = {.io = io, .n = n, .conn = conn, .raw = raw, .got = got};
-    pthread_t th;
-    CHECK(!pthread_create(&th, NULL, pending_cqe_sender, &pc));
-    fjob hold = {.f = pending_cqe_hold, .io = io, .a = (int64_t)(uintptr_t)&pc};
-    IS(pion_aio_group_enter(io), 0);
-    for (int i = 0; i < n; i++) { j[i] = (fjob){.f = pending_cqe_wait, .io = io, .a = (int64_t)(uintptr_t)&pc, .nth = i}; fgo(&j[i]); }
-    fgo(&hold);
-    pion_aio_group_exit();
-    CHECK(!pthread_join(th, NULL));
-    for (int i = 0; i < n; i++) IS(got[i], i % 100 + 20);
-  }
-  for (int i = 0; i < n; i++) { pion_aio_close(io, conn[i]); hang_up(raw[i]); }
-  pion_aio_close(io, l);
-  free(conn); free(raw); free(got); free(j);
-}
-static void test_held_ring_pending_cqes(void) { run_on_hired_ring(1, ring_pending_cqes_body, NULL); }
 
 static void reuse_once(fjob *j) {
   until_alone();
@@ -3581,6 +3516,37 @@ static void all_listed(int64_t io, int many) {
     IS(pion_aio_sleep(io, 1), 0);
   }
 }
+/* What the kernel has told a ring of may still lie there when another thread goes on with its tasks: the one that is held had its turn first. All of that
+ * goes along (`ring_drain_taken`), or bytes would be lost that are in a task's buffer already. Whoever still waits asks anew at the other ring. */
+static void ring_pending_cqes_body(int64_t io, void *arg) {
+  (void)arg;
+  enum { MANY = 24, TOLD = 16 }; /* Linux 7.0 tells of 20 at a time */
+  int raw[MANY];
+  int64_t c[MANY];
+  ring_hears h[MANY] = {0};
+  fjob j[MANY];
+  pion_aio_test_takes(0);
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  for (int i = 0; i < MANY; i++) h[i].c = c[i] = pair(io, l, &raw[i]);
+  IS(pion_aio_group_enter(io), 0);
+  receive_here(io, j, h, MANY);
+  all_listed(io, MANY);
+  for (int i = 0; i < TOLD; i++) IS(put(raw[i], "a", 1), 1);
+  are_through(raw, TOLD);
+  CHECK(pion_aio_test_ring_told() >= TOLD);
+  pion_aio_test_takes(1);
+  until_alone();
+  for (int i = TOLD; i < MANY; i++) IS(put(raw[i], "a", 1), 1);
+  for (int i = 0; i < MANY; i++) UNTIL(atomic_load(&h[i].n) == 1); /* while this one still keeps its thread */
+  for (int i = 0; i < MANY; i++) IS(put(raw[i], "b", 1), 1);
+  for (int i = 0; i < MANY; i++) while (atomic_load(&h[i].n) < 2) IS(pion_aio_sleep(io, 1), 0);
+  for (int i = 0; i < MANY; i++) IS(memcmp(h[i].all, "ab", 3), 0);
+  for (int i = 0; i < MANY; i++) hang_up(raw[i]);
+  pion_aio_group_exit();
+  for (int i = 0; i < MANY; i++) pion_aio_close(io, c[i]);
+  pion_aio_close(io, l);
+}
+static void test_held_ring_pending_cqes(void) { run_on_hired_ring(1, ring_pending_cqes_body, NULL); }
 /* Three times somebody looks whether another thread can go on with what this one has, and nobody is called for it. */
 static void nobody_comes(void) {
   int64_t called = pion_aio_test_took(4), left = pion_aio_test_took(3);

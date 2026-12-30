@@ -2549,6 +2549,20 @@ static char *area_stack(area **from, int32_t n, int together) {
 
 static void tid_back(uint32_t tid);
 static void own_drop(fiber *f);
+#if defined(__SANITIZE_ADDRESS__)
+/* What AddressSanitizer notes of a stack goes with it: it ends in the middle, and GCC 11 keeps that for the next `mmap`. That is an
+ * eighth of the size of a stack, so to write zeros there takes a page fault for each of 320 pages, and all of these stay. On Linux
+ * they go back to the system instead, as the stack itself does, and what comes in their place is all zeros. */
+#define MOSTLY_USED ((size_t)64 << 10) /* of a stack, by a task of the tests */
+static void stack_unnoted(char *low) {
+#ifdef __linux__
+  size_t by, at;
+  __asan_get_shadow_mapping(&by, &at);
+  if (!madvise((void *)(((uintptr_t)low >> by) + at), FIBER_STACK >> by, MADV_DONTNEED)) return; /* no: it begins amid a page there, or is locked */
+#endif
+  __asan_unpoison_memory_region(low, FIBER_STACK);
+}
+#endif
 static void stack_free(stack *k) {
   char *low = k->low;
   if (k->tid) tid_back(k->tid);
@@ -2557,7 +2571,10 @@ static void stack_free(stack *k) {
 #endif
 #if defined(__SANITIZE_ADDRESS__)
   if (k->shadow) shadow_drop(k->shadow);
-  __asan_unpoison_memory_region(low, FIBER_STACK); /* it ends in the middle; GCC 11 keeps that for the next `mmap` */
+  stack_unnoted(low);
+#ifdef PION_AIO_TESTING
+  if (__asan_region_is_poisoned((char *)k - MOSTLY_USED, MOSTLY_USED)) say_last("aio: what AddressSanitizer noted of a stack is there for the next one\n");
+#endif
 #endif
 #ifdef _WIN32
   VirtualFree(low, 0, MEM_RELEASE);

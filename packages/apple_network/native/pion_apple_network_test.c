@@ -256,7 +256,8 @@ static int no_client_auth(const char *host, const void *address, size_t address_
     CHECK(ev[KIND] == AN_WRITTEN && ev[SOURCE] == accepted);
     CHECK(dispatch_semaphore_wait(replied, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC)) == 0);
     CHECK(response_ok);
-    nw_connection_cancel(client);
+    // Force-cancel tears down the client socket before the FD delta check, matching close_slot.
+    nw_connection_force_cancel(client);
     CHECK(dispatch_semaphore_wait(cancelled, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC)) == 0);
     // The cancelled handler signals before it has returned to Network.framework.
     dispatch_sync(queue, ^{});

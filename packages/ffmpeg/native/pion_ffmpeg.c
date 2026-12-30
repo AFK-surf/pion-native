@@ -13579,7 +13579,7 @@ typedef struct lane {
     packets_t tail;    // trailing MOV AV_PKT_FLAG_DISCARD packets held until needed by a visible picture
     packets_t undated; // no dts yet
     bsf_chain_t *bsf;  // what its packets go through at the very end, or NULL
-    int lengths;       // 1: they have start codes, and get lengths here; 2: they have, and FFmpeg does that (`sets_stay`)
+    int turn;          // how they are, and have to be turned for the file (`sets_stay`)
 } lane_t;
 
 typedef struct clip {
@@ -13696,7 +13696,7 @@ static int clocks_move(remux_t *m, const reader_t *r, int64_t at_us);
 
 // Headers of HEVC on the way: pion_ffmpeg_sets.h, at the end.
 static int sets_stay(const AVOutputFormat *of, AVStream *st, int taken);
-static int sets_lengths(const AVOutputFormat *of, AVStream *st, int *lengths, AVPacket *pkt);
+static int sets_turn(const AVOutputFormat *of, AVStream *st, int *turn, AVPacket *pkt);
 
 #if defined(_WIN32)
 static wchar_t *wide(const char *s) {
@@ -15995,7 +15995,7 @@ static int32_t remux_start(remux_t *m) {
     int is_later = is_mov(m->fmt->oformat) && m->outlet == NULL && !m->has_options;
     m->fmt->nb_chapters = is_later ? 0 : n_chapters;
     for (int i = 0; rc >= 0 && i < m->n_lanes; i++) {
-        rc = m->lanes[i].lengths = sets_stay(m->fmt->oformat, m->fmt->streams[i], bsf_takes_sets(m->lanes[i].bsf));
+        rc = m->lanes[i].turn = sets_stay(m->fmt->oformat, m->fmt->streams[i], bsf_takes_sets(m->lanes[i].bsf));
     }
     if (rc >= 0) {
         rc = WHY(avformat_write_header(m->fmt, &opts));
@@ -16170,7 +16170,7 @@ static int write_packet(remux_t *m, lane_t *lane, AVPacket *pkt) {
     pkt->stream_index = lane->out;
     pkt->pos = -1;
     int rc = headers_in_band(m->fmt->oformat, m->fmt->streams[lane->out], pkt);
-    rc = rc < 0 ? rc : sets_lengths(m->fmt->oformat, m->fmt->streams[lane->out], &lane->lengths, pkt);
+    rc = rc < 0 ? rc : sets_turn(m->fmt->oformat, m->fmt->streams[lane->out], &lane->turn, pkt);
     if (rc >= 0) {
         rc = WHY(av_interleaved_write_frame(m->fmt, pkt)); // takes the packet, also when it fails
     }

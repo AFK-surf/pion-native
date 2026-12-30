@@ -2,9 +2,10 @@
 // whose tiny HEVC they use.
 
 #if defined(PION_FFMPEG_TESTING)
-int pion_ffmpeg_test_lengths(const char *format, void *st, int *lengths, void *pkt);
+int pion_ffmpeg_test_turn(const char *format, void *st, int *turn, void *pkt);
 int pion_ffmpeg_test_endless(uint8_t *header, int *size);
 int pion_ffmpeg_test_stay(const char *format, void *st);
+int pion_ffmpeg_test_taken(const char *format, void *st);
 
 #if !WITH_TSAN
 // Films in MPEG-TS, 25 pictures a second, and what becomes of them in a new file.
@@ -105,7 +106,7 @@ static void shows_halves(const char *path, const seen_t *all, int first, const i
 static void test_sets_stay(void) {
     enum { COPIED, TRANSCODER, FRAGMENTS, FILTER, FILTER_FRAGMENTS, TAKEN_OUT, SECOND_HALF, WAYS };
     const int since8 = avformat_version() >= AV_VERSION_INT(62, 0, 100);
-    char whole[512], cut[512], film[512], to[512];
+    char whole[512], cut[512], film[512], beside[512], to[512];
     seen_t all;
     make_halves(whole, cut, &all);
     go_on(at(film, "film.ts"), (recording_t){.a = whole, .b = cut});
@@ -146,23 +147,39 @@ static void test_sets_stay(void) {
     unsee(&all);
     unload(was);
 
-    // Each track has them.
+    // Each track has them, also one behind H.264, to which FFmpeg gives its lengths.
     go_on(film, (recording_t){.a = whole, .b = cut, .twice = 1});
-    for (int i = 0; i < 2; i++) {
-        int64_t actual = 0;
+    make_tiny(at(to, "tiny.mp4"), 0, 2 * GROUPS, 0, 12800);
+    int64_t h = pion_ffmpeg_transcode_open(1), info[4], actual = 0;
+    EQ(tc_output(h, &(tc_out_t){.path = at(beside, "beside.ts"), .video = "copy", .maps = {"0:v", "1:v:0"}}), 0);
+    EQ(tc_input(h, to, 0, 0), 0);
+    EQ(tc_input(h, film, 0, 0), 0);
+    EQ(tc_start(h, ""), 0);
+    EQ(tc_steps(h, info), 0);
+    EQ(pion_ffmpeg_transcode_close(h), 0);
+    CHECK(unlink(to) == 0);
+    was = NULL;
+    for (int i = 0; i < 2 * 2; i++) {
+        const char *from = i < 2 ? film : beside;
         at(to, "copy.mp4");
-        EQ(i == 0 ? copy(film, to, 0, PION_FFMPEG_UNKNOWN, &actual)
-                  : tc_one(film, 0, 0, (tc_out_t){.path = to, .video = "copy", .maps = {"0:v:0", "0:v:1"}}), 0);
+        EQ(i % 2 == 0 ? copy(from, to, 0, PION_FFMPEG_UNKNOWN, &actual)
+                      : tc_one(from, 0, 0, (tc_out_t){.path = to, .video = "copy", .maps = {"0:v:0", "0:v:1"}}), 0);
         is = load(to);
+        was = was == NULL ? is : was;
         EQ(is->n, 2 * 2 * SHOWN);
-        for (int k = 0; k < 2 * SHOWN; k++) {
-            CHECK(is->p[nth(is, 0, k)].sum == is->p[nth(is, 1, k)].sum);
+        for (int track = i / 2; track < 2; track++) {
+            for (int k = 0; k < 2 * SHOWN; k++) {
+                CHECK(is->p[nth(is, track, k)].sum == was->p[nth(was, 0, k)].sum);
+            }
+            CHECK(same_header(is->f->streams[track], was->f->streams[0]));
         }
-        CHECK(same_header(is->f->streams[0], is->f->streams[1]));
-        unload(is);
         CHECK(unlink(to) == 0);
+        if (is != was) {
+            unload(is);
+        }
     }
-    CHECK(unlink(whole) == 0 && unlink(cut) == 0 && unlink(film) == 0);
+    unload(was);
+    CHECK(unlink(whole) == 0 && unlink(cut) == 0 && unlink(film) == 0 && unlink(beside) == 0);
     printf("ok headers of HEVC on the way\n");
 }
 
@@ -173,8 +190,8 @@ static void put_packet(AVPacket *pkt, const void *bytes, int n) {
     }
 }
 
-// Start codes of either length, with zeros or a 1 before them, with nothing between two of them, and none at all. One at the very
-// end is none for FFmpeg, but one with a single byte behind it is.
+// Lengths in the place of start codes. Those are of either length, with zeros or a 1 before them, with nothing between two of them,
+// and none at all. One at the very end is none for FFmpeg, but one with a single byte behind it is.
 static void test_sets_lengths(void) {
     static const struct {
         const char *from, *to;
@@ -198,12 +215,36 @@ static void test_sets_lengths(void) {
     CHECK(st != NULL && pkt != NULL);
     st->codecpar->codec_id = AV_CODEC_ID_HEVC;
     for (size_t i = 0; i < sizeof(ALL) / sizeof(ALL[0]); i++) {
-        int lengths = 1;
+        int turn = 3;
         put_packet(pkt, ALL[i].from, ALL[i].n);
-        EQ(pion_ffmpeg_test_lengths("mp4", st, &lengths, pkt), 0);
-        EQ(lengths, 1);
+        EQ(pion_ffmpeg_test_turn("mp4", st, &turn, pkt), 0);
+        EQ(turn, 3);
         EQ(pkt->size, ALL[i].m);
         CHECK(pkt->size == 0 || memcmp(pkt->data, ALL[i].to, (size_t)pkt->size) == 0);
+        av_packet_unref(pkt);
+    }
+    // The other way round, with 1 to 4 bytes for a length. A unit with nothing in it is none, and the last one, which says that it is
+    // longer, ends with the packet.
+    static const char *const UNITS[] = {"", "\x40\1", "", "", "\x26\1\xAA", "\x26\2\7"};
+    enum { N = sizeof(UNITS) / sizeof(UNITS[0]) };
+    for (int bytes = 1; bytes <= 4; bytes++) {
+        uint8_t from[64] = {0}, to[64];
+        int turn = 3 + bytes, n = 0, m = 0;
+        for (int i = 0; i < N; i++) {
+            const int there = (int)strlen(UNITS[i]);
+            n += bytes;
+            from[n - 1] = (uint8_t)(there + (i == N - 1));
+            memcpy(from + n, UNITS[i], (size_t)there);
+            n += there;
+            if (there > 0) {
+                AV_WB32(to + m, 1);
+                memcpy(to + m + 4, UNITS[i], (size_t)there);
+                m += 4 + there;
+            }
+        }
+        put_packet(pkt, from, n);
+        EQ(pion_ffmpeg_test_turn("mp4", st, &turn, pkt), 0);
+        CHECK(turn == 3 + bytes && pkt->size == m && memcmp(pkt->data, to, (size_t)m) == 0);
         av_packet_unref(pkt);
     }
     avformat_free_context(out);
@@ -571,10 +612,11 @@ static void test_sets_damaged(void) {
     CHECK(same_header(st, in->streams[0]));
     st->codecpar->extradata_size = 0;
     EQ(pion_ffmpeg_test_stay("mp4", st), 0);
+    EQ(pion_ffmpeg_test_taken("mp4", st), 2); // a filter may still bring one, and has it taken out of the packets then
     st->codecpar->extradata_size = 1; // as good as none, but there
     EQ(pion_ffmpeg_test_stay("mp4", st), AVERROR_INVALIDDATA);
     st->codecpar->extradata_size = in->streams[0]->codecpar->extradata_size;
-    if (pion_ffmpeg_test_stay("mp4", st) > 0) { // since FFmpeg 8.0. Now it is as MP4 has it: its packets have lengths, also of one byte
+    if (pion_ffmpeg_test_stay("mp4", st) == 3) { // since FFmpeg 8.0. Now it is as MP4 has it: its packets have lengths, also of one byte
         st->codecpar->extradata[21] &= 0xFC;
         EQ(pion_ffmpeg_test_stay("mp4", st), 0);
     }
@@ -637,6 +679,29 @@ static int put_second(uint8_t *to, uint32_t kind, int short_, int *at, int *n) {
     return size + put_unit(to + size, PPS, 1, pps, sizeof(pps), 0);
 }
 
+// In how many headers of a film these bytes are, its first one and those that come with a packet.
+static int headers_with(const char *path, const uint8_t *unit, int size) {
+    AVFormatContext *in = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(pkt != NULL && avformat_open_input(&in, path, NULL, NULL) >= 0 && avformat_find_stream_info(in, NULL) >= 0);
+    size_t n = (size_t)in->streams[0]->codecpar->extradata_size;
+    const uint8_t *header = in->streams[0]->codecpar->extradata;
+    int with = 0, end;
+    do {
+        int here = 0;
+        for (size_t k = 0; header != NULL && k + (size_t)size <= n; k++) {
+            here |= memcmp(header + k, unit, (size_t)size) == 0;
+        }
+        with += here;
+        av_packet_unref(pkt);
+        end = av_read_frame(in, pkt) < 0;
+        header = end ? NULL : av_packet_get_side_data(pkt, AV_PKT_DATA_NEW_EXTRADATA, &n);
+    } while (!end);
+    avformat_close_input(&in);
+    av_packet_free(&pkt);
+    return with;
+}
+
 // A film that has a second layer in its headers. Of a transparent one FFmpeg reads these up to 7.0 and from 8.0 on: then they are
 // in the header of the copy too. Where one ends too early, FFmpeg would not come back from it. It is left out, and the copy is none
 // the worse.
@@ -655,16 +720,8 @@ static void test_sets_second(void) {
         go_on(at(film, "film.ts"), (recording_t){.a = whole, .more = units, .n = n});
         EQ(copy_by(i % 2, film, at(to, name)), 0);
         shows_all(to, &all);
-        AVFormatContext *in = NULL;
-        CHECK(avformat_open_input(&in, to, NULL, NULL) >= 0 && avformat_find_stream_info(in, NULL) >= 0);
-        const AVCodecParameters *par = in->streams[0]->codecpar;
-        int there = 0;
-        for (int k = 0; k + size <= par->extradata_size; k++) {
-            there |= memcmp(par->extradata + k, units + from, (size_t)size) == 0;
-        }
         const unsigned v = avformat_version();
-        EQ(there, !short_ && (v < AV_VERSION_INT(61, 7, 100) || v >= AV_VERSION_INT(62, 0, 100)));
-        avformat_close_input(&in);
+        EQ(headers_with(to, units + from, size), !short_ && (v < AV_VERSION_INT(61, 7, 100) || v >= AV_VERSION_INT(62, 0, 100)));
         CHECK(unlink(to) == 0 && unlink(film) == 0);
     }
 #if defined(AV_DISPOSITION_MULTILAYER)
@@ -691,12 +748,177 @@ static void test_sets_second(void) {
     printf("ok HEVC headers of a second layer\n");
 }
 
+// How the packets of a film would be turned for an MP4, if its header is another one for that. 0: it stays what it is.
+static int opened(AVStream *st) {
+    AVCodecParameters *par = st->codecpar, *was = avcodec_parameters_alloc();
+    CHECK(was != NULL && avcodec_parameters_copy(was, par) >= 0);
+    const int turn = pion_ffmpeg_test_stay("mp4", st);
+    EQ(par->extradata_size == was->extradata_size && memcmp(par->extradata, was->extradata, (size_t)was->extradata_size) == 0, turn == 0);
+    avcodec_parameters_free(&was);
+    return turn;
+}
+
+// Gives a stream with start codes a finished header of the same units, each in a list of its own that says that no more will come.
+static void finish_header(AVCodecParameters *par) {
+    const uint8_t *p = par->extradata, *end = p + par->extradata_size;
+    uint8_t *header = av_mallocz(23 + 2 * (size_t)par->extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
+    CHECK(header != NULL);
+    header[0] = 1;
+    int n = 23;
+    while (end - p > 4) {
+        CHECK(AV_RB24(p) <= 1);
+        while (*p == 0) { // a start code has two of them or more
+            p++;
+        }
+        const uint8_t *unit = ++p;
+        while (p < end && (end - p < 3 || AV_RB24(p) > 1)) {
+            p++;
+        }
+        header[22]++;
+        header[n] = 0x80 | unit[0] >> 1;
+        AV_WB16(header + n + 1, 1);
+        AV_WB16(header + n + 3, p - unit);
+        memcpy(header + n + 5, unit, (size_t)(p - unit));
+        n += 5 + (int)(p - unit);
+    }
+    av_free(par->extradata);
+    par->extradata = header;
+    par->extradata_size = n;
+    par->codec_tag = MKTAG('h', 'v', 'c', '1');
+}
+
+// Where a unit is in a header.
+static uint8_t *unit_in(const AVStream *st, const uint8_t *unit, int size) {
+    uint8_t *at = st->codecpar->extradata, *end = at + st->codecpar->extradata_size;
+    while (end - at >= size && memcmp(at, unit, (size_t)size) != 0) {
+        at++;
+    }
+    CHECK(end - at >= size);
+    return at;
+}
+
+// The films of Apple's programs have the sets of their transparent layer in a finished header. From 7.1 on FFmpeg leaves them out of
+// such a one, and since 8.0 it keeps them with start codes. So the first copy of a film, which has a finished header, is copied once
+// more. Where sets may still come among the pictures (as FFmpeg says of each Matroska and FLV) an MP4 or MOV stays without them.
+static void test_sets_opened(void) {
+    const unsigned v = avformat_version();
+    const int always = v < AV_VERSION_INT(61, 7, 100), since8 = v >= AV_VERSION_INT(62, 0, 100);
+    const int since91 = v >= AV_VERSION_INT(63, 16, 100);
+    char whole[512], cut[512], film[512], from[512], to[512];
+    seen_t all;
+    make_halves(whole, cut, &all);
+    uint8_t units[512];
+    int at_, size;
+    const int n = put_second(units, TRANSPARENT, 0, &at_, &size);
+    go_on(at(film, "film.ts"), (recording_t){.a = whole, .more = units, .n = n});
+    for (int i = 0; i < 4 * 4 * 2; i++) {
+        const int source = i / 8, target = i / 2 % 4;
+        if (takes_hevc(WITH_HVCC[source]) == NULL || takes_hevc(WITH_HVCC[target]) == NULL) {
+            continue;
+        }
+        char name[32];
+        snprintf(name, sizeof(name), "first.%s", WITH_HVCC[source] + 5);
+        EQ(copy_by(0, film, at(from, name)), 0);
+        EQ(headers_with(from, units + at_, size), always || since8);
+        EQ(copy_by(i % 2, from, at(to, WITH_HVCC[target])), 0);
+        shows_all(to, &all);
+        EQ(headers_with(to, units + at_, size), always || (since8 && (target == 2 || (target < 2 && source < 2))));
+        media_t *was = load(from), *is = load(to);
+        EQ(is->n, was->n);
+        for (int k = 0; k < is->n; k++) {
+            CHECK(is->p[k].sum == was->p[k].sum && is->p[k].key == was->p[k].key); // the same packets, with lengths again
+        }
+        unload(was);
+        unload(is);
+        CHECK(unlink(from) == 0 && unlink(to) == 0);
+    }
+
+    // Such a header by itself: with 1 to 4 bytes for a length, and with a message of which more may come. It stays where start codes
+    // make it none the better: with a layer that is not a transparent one, with a unit that ends behind it, with a set that ends too
+    // early, over which FFmpeg would never come back, and where more of one kind may come among the pictures.
+    for (int i = 0; i < 4 + 4 + 3; i++) {
+        AVFormatContext *in = NULL;
+        CHECK(avformat_open_input(&in, film, NULL, NULL) >= 0 && avformat_find_stream_info(in, NULL) >= 0);
+        AVCodecParameters *par = in->streams[0]->codecpar;
+        finish_header(par);
+        const int bytes = i < 4 ? i + 1 : 4;
+        par->extradata[21] = (uint8_t)(bytes - 1);
+        uint8_t other[512];
+        int begin, short_;
+        if (i == 4) {
+            static const uint8_t MESSAGE[] = {39, 0, 1, 0, 5, 39 << 1, 1, 165, 1, 0x80};
+            uint8_t *header = av_mallocz((size_t)par->extradata_size + sizeof(MESSAGE) + AV_INPUT_BUFFER_PADDING_SIZE);
+            CHECK(header != NULL);
+            memcpy(header, par->extradata, (size_t)par->extradata_size);
+            memcpy(header + par->extradata_size, MESSAGE, sizeof(MESSAGE));
+            header[22]++;
+            av_free(par->extradata);
+            par->extradata = header;
+            par->extradata_size += (int)sizeof(MESSAGE);
+        } else if (i == 5) {
+            EQ(put_second(other, LARGER, 0, &begin, &short_), n);
+            EQ(begin, at_);
+            memcpy(unit_in(in->streams[0], units + 4, at_ - 8), other + 4, (size_t)at_ - 8);
+        } else if (i == 6) {
+            par->extradata_size--;
+        } else if (i == 7) {
+            put_second(other, TRANSPARENT, 1, &begin, &short_);
+            uint8_t *unit = unit_in(in->streams[0], units + at_, size);
+            CHECK(short_ < size && memcmp(unit, other + begin, (size_t)short_ - 1) == 0);
+            AV_WB16(unit - 2, short_);
+            memmove(unit + short_, unit + size, (size_t)(par->extradata + par->extradata_size - unit - size));
+            par->extradata_size -= size - short_;
+        } else if (i >= 8) {
+            const int sets[3][2] = {{4, at_ - 8}, {at_, size}, {at_ + size + 4, n - at_ - size - 4}};
+            unit_in(in->streams[0], units + sets[i - 8][0], sets[i - 8][1])[-5] &= 0x7F;
+        }
+        EQ(opened(in->streams[0]), since8 && i < 5 ? 3 + bytes : 0);
+        avformat_close_input(&in);
+    }
+    CHECK(unlink(film) == 0);
+
+    // Some of three parts have such a layer, and each part another description: what is done to the packets goes by each of them.
+    char with[2][512], rest[512];
+    go_on(at(with[0], "with0.ts"), (recording_t){.a = whole, .more = units, .n = n});
+    go_on(at(with[1], "with1.ts"), (recording_t){.a = cut, .more = units, .n = n});
+    for (int i = 0; since8 && i < 7 * 4; i++) {
+        const int have = 1 + i / 4, way = i % 4;
+        // The filter of the third way knows the first header alone, and a part with such a layer has its sets in no other place. Since 9.1
+        // it knows them all and puts them among the pictures, where FFmpeg takes them out if the first part has such a layer.
+        if (way == 2 && (have & (since91 ? 1 : 2)) != 0) {
+            continue;
+        }
+        const char *const parts[3] = {have & 1 ? with[0] : whole, have & 2 ? with[1] : cut, have & 4 ? with[0] : whole};
+        go_on(at(rest, "rest.ts"), (recording_t){.a = parts[1], .b = parts[2]});
+        go_on(at(film, "film.ts"), (recording_t){.a = parts[0], .b = rest});
+        seen_t three;
+        look_at(film, 0, 1, &three);
+        EQ(three.n, 3 * SHOWN);
+        EQ(copy_with(film, at(from, "first.mp4"), PION_FFMPEG_COPY_ALL, "v", "extract_extradata"), 0);
+        EQ(headers_with(from, units + at_, size), (have & 1) + (have >> 1 & 1) + (have >> 2));
+        EQ(more_headers(from), 2);
+        at(to, WITH_HVCC[way == 2 ? 0 : way]);
+        EQ(way == 2 ? copy_with(from, to, PION_FFMPEG_COPY_ALL, "v", "hevc_mp4toannexb") : copy_by(way == 1, from, to), 0);
+        shows_all(to, &three);
+        EQ(more_headers(to), way == 2 && since91 ? 0 : 2);
+        if (way != 2) { // the filter leaves finished headers beside start codes, and those lose the layer
+            EQ(headers_with(to, units + at_, size), way == 3 ? 0 : headers_with(from, units + at_, size)); // all in an FLV do
+        }
+        unsee(&three);
+        CHECK(unlink(rest) == 0 && unlink(film) == 0 && unlink(from) == 0 && unlink(to) == 0);
+    }
+    CHECK(unlink(with[0]) == 0 && unlink(with[1]) == 0);
+    unsee(&all);
+    CHECK(unlink(whole) == 0 && unlink(cut) == 0);
+    printf("ok finished HEVC headers of a transparent layer\n");
+}
+
 // A header that comes beside a packet: `extract_extradata` puts it there, and may take it out of the packet. FLV goes by it, and so do
 // MP4 and MOV from FFmpeg 8.0 on, where one that ends too early keeps FFmpeg busy as well.
 static void test_sets_beside(void) {
     static const char *const FORMATS[] = {"mp4", "mov", "flv", "matroska"};
     enum { GOOD, FINISHED, TWO_LAYERS, ENDLESS, NO_PPS, HEADERS };
-    const int since8 = avformat_version() >= AV_VERSION_INT(62, 0, 100);
+    const int since8 = avformat_version() >= AV_VERSION_INT(62, 0, 100), since91 = avformat_version() >= AV_VERSION_INT(63, 16, 100);
     char whole[512], cut[512], film[512], to[512];
     seen_t all;
     make_halves(whole, cut, &all);
@@ -733,7 +955,7 @@ static void test_sets_beside(void) {
     CHECK(pkt != NULL);
     for (int i = 0; i < 4 * HEADERS * 2 * 3 * 2; i++) {
         const int format = i % 4, which = i / 4 % HEADERS, empty = i / 4 / HEADERS % 2;
-        const int before = i / 4 / HEADERS / 2 % 3, other = i / 4 / HEADERS / 2 / 3; // another codec
+        const int before = 1 + i / 4 / HEADERS / 2 % 3, other = i / 4 / HEADERS / 2 / 3; // another codec
         const int mov = format < 2, goes = !other && (format == 2 || (mov && since8 && !empty)); // whether FFmpeg goes by it
         if (which == NO_PPS && format == 2) { // FFmpeg since 7.1 misses nothing where the tag does not say that all are there
             continue;
@@ -741,9 +963,11 @@ static void test_sets_beside(void) {
         int after = before, left = which;
         if (goes && (which == ENDLESS || which == NO_PPS)) {
             left = HEADERS;
-        } else if (goes && which != FINISHED && before < 2) {
-            after = mov && which == GOOD;
-            left = after ? FINISHED : which;
+        } else if (goes && which == FINISHED) { // by which FFmpeg gives the packets no lengths
+            after = 3;
+        } else if (goes && before != 2) {
+            after = mov && which == GOOD ? 3 : 1;
+            left = after == 3 ? FINISHED : which;
         }
         // Units that are none, one of the three kinds, and a picture.
         uint8_t bytes[] = {0, 0, 0, 1, 35 << 1, 1, 0x50, 0, 0, 0, 1, 31 << 1, 1, 7, 0, 0, 0, 1, VPS << 1, 1, 7, 0, 0, 0, 1, 19 << 1, 1, 7};
@@ -755,17 +979,17 @@ static void test_sets_beside(void) {
         memcpy(side, head[which].at, (size_t)head[which].n);
         par->codec_id = other ? AV_CODEC_ID_H264 : AV_CODEC_ID_HEVC;
         par->codec_tag = mov ? MKTAG('h', 'v', 'c', '1') : 0;
-        int lengths = before;
-        const int rc = pion_ffmpeg_test_lengths(FORMATS[format], st, &lengths, pkt);
+        int turn = before;
+        const int rc = pion_ffmpeg_test_turn(FORMATS[format], st, &turn, pkt);
         size_t there = 0;
         side = av_packet_get_side_data(pkt, AV_PKT_DATA_NEW_EXTRADATA, &there);
-        for (int k = 0; after == 1 && k < 4; k++) {
+        for (int k = 0; after == 3 && k < 4; k++) {
             AV_WB32(bytes + 7 * k, 3);
         }
-        if (rc != 0 || lengths != after || (int)there != head[left].n || memcmp(side, head[left].at, there) != 0 || pkt->size != m ||
+        if (rc != 0 || turn != after || (int)there != head[left].n || memcmp(side, head[left].at, there) != 0 || pkt->size != m ||
             (m > 0 && memcmp(pkt->data, bytes, (size_t)m) != 0)) {
-            fprintf(stderr, "header %d beside a packet of %d bytes in %s, codec %d, lengths %d: %d, lengths %d, %d bytes beside %d\n", which,
-                    m, FORMATS[format], par->codec_id, before, rc, lengths, (int)there, pkt->size);
+            fprintf(stderr, "header %d beside a packet of %d bytes in %s, codec %d, turn %d: %d, turn %d, %d bytes beside %d\n", which, m,
+                    FORMATS[format], par->codec_id, before, rc, turn, (int)there, pkt->size);
             exit(1);
         }
         CHECK(par->extradata_size == head[GOOD].n && memcmp(par->extradata, head[GOOD].at, (size_t)head[GOOD].n) == 0);
@@ -800,7 +1024,9 @@ static void test_sets_beside(void) {
         // One that is damaged is left out. Whoever takes it out of the packets goes on with the one before.
         shows_halves(to, &all, 0, half == LEFT || (half == DAMAGED && taken) ? UNCUT : INSIDE);
         EQ(more_headers(to), goes && half != DAMAGED && half != LEFT);
-        if (half == PLAIN && !taken && format < 2 && since8) { // up to 9.0 this filter leaves a finished header beside its start codes
+        // Up to 9.0 this filter leaves a finished header beside its start codes. Those of the last film had their lengths from FFmpeg.
+        // Since 9.1 it puts the sets among the pictures instead, and there FFmpeg takes them out of a film with a further layer.
+        if ((half == PLAIN || (half == FIRST_LAYERS && !since91)) && !taken && format < 2 && since8) {
             EQ(copy_with(to, at(film, "again.mp4"), PION_FFMPEG_COPY_ALL, "v", "hevc_mp4toannexb"), 0);
             shows_halves(film, &all, 0, INSIDE);
             CHECK(unlink(film) == 0);
@@ -842,7 +1068,7 @@ static void test_sets_forged(void) {
                 memcpy(sd->data, matrix, sizeof(matrix));
             }
 #endif
-            EQ(pion_ffmpeg_test_stay("mp4", st), damaged ? AVERROR_INVALIDDATA : avformat_version() >= AV_VERSION_INT(62, 0, 100));
+            EQ(pion_ffmpeg_test_stay("mp4", st), damaged ? AVERROR_INVALIDDATA : avformat_version() >= AV_VERSION_INT(62, 0, 100) ? 3 : 1);
         }
         CHECK(par[0]->extradata_size > 0);
         EQ(par[1]->extradata_size, par[0]->extradata_size);

@@ -1,8 +1,8 @@
 /* The threads of an `Io` that do what lies in its pool: who of them is called for it, and who looks on for a while before it sleeps. A part of
  * `pion_aio_test.c`, included once. */
-enum { CALLED, LOOKED, LOOKING, THREADS, IDLE, LATE_BY };
+enum { CALLED, LOOKED, LOOKING, THREADS, IDLE, LATE_BY, HELD_UP, MINDS, SEEN, MINDERS, LOOKS_NOW };
 int64_t pion_aio_test_pool(int64_t io, int32_t what);
-void pion_aio_test_pool_clock(int64_t ns), pion_aio_test_pool_lost(void);
+void pion_aio_test_pool_clock(int64_t ns), pion_aio_test_pool_lost(void), pion_aio_test_pool_held(int64_t ns, int32_t most);
 #ifdef FIBERS
 enum { SEES_CORES = 1 };
 void pion_aio_test_pool_look(int64_t ns, int32_t in_turn), pion_aio_test_beside(int32_t cores);
@@ -267,10 +267,254 @@ static void test_pool_sleeps_in_turn(void) {
   no_stacks(); /* or on Windows the next section would count the handle of the thread that watches the tasks of these `Io` */
 }
 #endif
+
+/* So many of those that take something stand still with it, as if a server did not answer, until they are told to go on. */
+static _Atomic int32_t g_to_stand, g_stand, g_go_on;
+static _Atomic int32_t g_looks_late; /* the one that looks who is held up does not begin before it is told to */
+static _Atomic int64_t g_come_late;  /* the threads of this pool come late: whoever looks has done so a few times by then */
+static void stands(int32_t at) {
+  int64_t io = atomic_load(&g_come_late);
+  while (at == 46 && atomic_load(&g_looks_late)) nap(1);
+  if (at == 45 && io) {
+    int64_t seen = pion_aio_test_pool(io, SEEN);
+    UNTIL(pion_aio_test_pool(io, SEEN) >= seen + 3 || pion_aio_test_pool(io, MINDS) != 2);
+  }
+  if (at != 44 || atomic_fetch_sub(&g_to_stand, 1) <= 0) return;
+  atomic_fetch_add(&g_stand, 1);
+  for (int ms = 1; !atomic_load(&g_go_on); ms += ms < 32 ? ms : 0) nap(ms); /* less and less often: `forks` waits until all the others sleep */
+  atomic_fetch_sub(&g_stand, 1);
+}
+static void to_stand(int n) { atomic_store(&g_go_on, 0); atomic_store(&g_to_stand, n); }
+enum { IN_POOL = 32, AND_MORE = IN_POOL + 9 }; /* so many threads a pool has for what does not stand still. And so many do, if it is to have more */
+#define FOR_LONG 3600000000000 /* an hour */
+typedef struct { int64_t io, b, f; int n; } held_by;
+static held_by held_with(int32_t mode) {
+  held_by a = {.io = pion_aio_open(mode, 1000)};
+  a.b = pion_aio_batch_open(a.io, 4 * IN_POOL, 16);
+  a.f = pion_aio_open_file(a.io, g_path, (int32_t)strlen(g_path), 0, 1);
+  CHECK(a.io > 0 && a.b > 0 && a.f > 0);
+  pion_aio_test_gap(stands);
+  return a;
+}
+static int64_t bring(held_by *a, int n) { /* so many that go to the pool, whatever the system: what lies behind the end of a file is in no memory. The last one of them */
+  int64_t r = 0;
+  for (a->n += n; n-- > 0;) {
+#ifdef _WIN32
+    r = pion_aio_batch_submit(a->b, PION_AIO_SYNC, a->f, -1, 0, 0, 0, 0);
+#else
+    r = pion_aio_batch_submit(a->b, PION_AIO_READ, a->f, buf_of(a->b), 0, 1, INT64_C(1) << 40, 0);
+#endif
+    CHECK(r > 0);
+  }
+  return r;
+}
+static void is_done(held_by *a, int n) {
+  for (a->n -= n; n-- > 0;) {
+    pion_aio_done d = one(a->b);
+    CHECK(d.res >= 0);
+    if (d.buf >= 0) pion_aio_batch_free(a->b, d.buf);
+  }
+}
+/* All that stood still go on and are through. Then as many threads are left as there ever are, and none of them is thought to be held up. */
+static void go_on(held_by *a) {
+  atomic_store(&g_go_on, 1);
+  is_done(a, a->n);
+  UNTIL(pion_aio_test_pool(a->io, THREADS) == IN_POOL && pion_aio_test_pool(a->io, IDLE) == IN_POOL);
+  IS(pion_aio_test_pool(a->io, HELD_UP), 0);
+}
+static void held_close(const held_by *a) { /* the one that looks ends with the `Io`, in the middle of its wait as well */
+  pion_aio_batch_close(a->b);
+  IS(pion_aio_shutdown(a->io), 0);
+  UNTIL(!pion_aio_test_pool(a->io, MINDERS));
+  pion_aio_test_gap(NULL);
+  pion_aio_test_pool_held(0, 0);
+}
+/* All of them stand still. The one that looks does so once, and then not for a long time. Two looks later at once as many begin as things lie there. */
+static void all_held_up(held_by *a) {
+  pion_aio_test_pool_held(FOR_LONG, 0);
+  int64_t seen = pion_aio_test_pool(a->io, SEEN);
+  to_stand(AND_MORE);
+  bring(a, AND_MORE + 1);
+  UNTIL(atomic_load(&g_stand) == IN_POOL && pion_aio_test_pool(a->io, SEEN) == seen + 1);
+  for (int looks = 0; looks < 2; looks++) pion_aio_test_pool(a->io, LOOKS_NOW);
+  IS(pion_aio_test_pool(a->io, HELD_UP), IN_POOL);
+  IS(pion_aio_test_pool(a->io, THREADS), AND_MORE + 1);
+  is_done(a, 1);
+}
+static void test_pool_held_up(int32_t mode) {
+  enum { MOST = IN_POOL + 16, TICK = 1000000 };
+  held_by a = held_with(mode);
+  pion_aio_test_pool_held(TICK, 0);
+  /* The first one stands still, and there is no thread for the second. Then somebody looks, and that is tried again. */
+  to_stand(1);
+  bring(&a, 1);
+  UNTIL(atomic_load(&g_stand) == 1);
+  pion_aio_test_no_thread();
+  bring(&a, 1);
+  is_done(&a, 1);
+  IS(atomic_load(&g_stand), 1);
+  atomic_store(&g_go_on, 1);
+  is_done(&a, 1);
+  for (int round = 0; round < 4; round++) {
+    /* More stand still than there are threads for all. Yet what comes behind them gets done, by one that began for it. */
+    to_stand(AND_MORE);
+    if (round == 1) pion_aio_test_no_thread();
+    if (round == 2) atomic_store(&g_come_late, a.io);
+    bring(&a, AND_MORE + 1);
+    is_done(&a, 1);
+    UNTIL(atomic_load(&g_stand) == AND_MORE);
+    IS(pion_aio_test_pool(a.io, THREADS), AND_MORE + 1);
+    /* And that one does all that comes from now on. */
+    for (int i = 0; i < 20; i++) { bring(&a, 1); is_done(&a, 1); }
+    IS(pion_aio_test_pool(a.io, THREADS), AND_MORE + 1);
+    go_on(&a);
+    atomic_store(&g_come_late, 0);
+    UNTIL(pion_aio_test_pool(a.io, MINDS) == 1); /* nobody looks while nothing lies there */
+  }
+  /* There is an end to it. */
+  pion_aio_test_pool_held(TICK, MOST);
+  to_stand(4 * IN_POOL);
+  bring(&a, 3 * IN_POOL);
+  UNTIL(atomic_load(&g_stand) == MOST);
+  int64_t seen = pion_aio_test_pool(a.io, SEEN);
+  UNTIL(pion_aio_test_pool(a.io, SEEN) >= seen + 5);
+  IS(pion_aio_test_pool(a.io, THREADS), MOST);
+  atomic_store(&g_to_stand, 0);
+  go_on(&a);
+  UNTIL(pion_aio_test_pool(a.io, MINDS) == 1);
+  /* Half of the threads have only just begun with something, and the others have nothing to do. Who looks now finds nobody held up, however often one looked
+   * before. By the next look those that are still at it are. */
+  to_stand(IN_POOL / 2);
+  bring(&a, IN_POOL / 2);
+  UNTIL(atomic_load(&g_stand) == IN_POOL / 2);
+  for (int looks = 0; looks < 2; looks++) {
+    pion_aio_test_pool(a.io, LOOKS_NOW);
+    IS(pion_aio_test_pool(a.io, HELD_UP), looks * IN_POOL / 2);
+    IS(pion_aio_test_pool(a.io, THREADS), IN_POOL);
+  }
+  go_on(&a);
+  all_held_up(&a);
+  go_on(&a);
+  held_close(&a);
+
+  /* There is no thread to look, either: whoever brings the next thing tries again. */
+  a = held_with(mode);
+  pion_aio_test_pool_held(FOR_LONG, 0);
+  to_stand(IN_POOL);
+  bring(&a, IN_POOL);
+  UNTIL(atomic_load(&g_stand) == IN_POOL);
+  pion_aio_test_no_thread();
+  bring(&a, 1);
+  IS(pion_aio_test_pool(a.io, MINDS), 0);
+  atomic_store(&g_looks_late, 1);
+  bring(&a, 1);
+  IS(pion_aio_test_pool(a.io, MINDS), 2);
+  go_on(&a);
+  /* When it comes nothing lies there any more. It stays for a round all the same, or it would be called for each thing that comes as the last one goes. */
+  atomic_store(&g_looks_late, 0);
+  UNTIL(pion_aio_test_pool(a.io, SEEN) == 1);
+  IS(pion_aio_test_pool(a.io, MINDS), 2);
+  held_close(&a);
+}
+/* The one that looks ends with the `Io` and not with its next look, which here is an hour away. So it does where that closes before this one has begun, or while something still lies there: a thread takes that by and
+ * by, or somebody cancels it. */
+enum { NOT_BEGUN_YET, TAKEN_LATER, CANCELED_LATER, WAYS_TO_CLOSE };
+static void test_pool_closes(int32_t mode) {
+  for (int way = 0; way < WAYS_TO_CLOSE; way++) {
+    held_by a = held_with(mode);
+    pion_aio_test_pool_held(FOR_LONG, way == CANCELED_LATER ? IN_POOL : 0); /* there none begins in the place of those that stand still, so nobody takes it */
+    atomic_store(&g_looks_late, way == NOT_BEGUN_YET);
+    to_stand(IN_POOL);
+    bring(&a, IN_POOL);
+    UNTIL(atomic_load(&g_stand) == IN_POOL);
+    int64_t lies = bring(&a, 1);
+    if (way == NOT_BEGUN_YET) { atomic_store(&g_go_on, 1); is_done(&a, a.n); }
+    else UNTIL(pion_aio_test_pool(a.io, SEEN) == 1);
+    IS(pion_aio_shutdown(a.io), 0); /* who waits for its next look is called by that, and looks once more */
+    atomic_store(&g_looks_late, 0);
+    if (way == CANCELED_LATER) { nap(10); pion_aio_batch_cancel(a.b, lies); } /* by then it waits again */
+    UNTIL(!pion_aio_test_pool(a.io, MINDERS));
+    atomic_store(&g_go_on, 1);
+    pion_aio_batch_close(a.b);
+    pion_aio_test_gap(NULL);
+    pion_aio_test_pool_held(0, 0);
+  }
+}
+#ifndef _WIN32
+/* In the child of a `fork` none of these threads is there, nor the one that looks. There all of it begins anew, with the same `Io`. */
+static held_by g_held_there;
+static void held_up_in_child(void) {
+  held_by a = {.io = g_held_there.io, .b = pion_aio_batch_open(g_held_there.io, 4 * IN_POOL, 16), .f = g_held_there.f};
+  CHECK(a.b > 0);
+  for (int what = THREADS; what <= SEEN; what++)
+    if (what != LATE_BY) IS(pion_aio_test_pool(a.io, what), 0);
+  atomic_store(&g_stand, 0);
+  all_held_up(&a);
+  go_on(&a);
+  pion_aio_batch_close(a.b);
+}
+static void test_pool_held_up_at_a_fork(int32_t mode) {
+  held_by a = held_with(mode);
+  all_held_up(&a);
+  UNTIL(atomic_load(&g_stand) == AND_MORE);
+  g_held_there = a;
+  child_does(forks(), held_up_in_child);
+  go_on(&a);
+  held_close(&a);
+}
+#endif
+#ifdef FIBERS
+/* The same with tasks that ask for a name each. */
+static _Atomic int32_t g_named;
+static void names_one(fjob *j) {
+  IS(pion_aio_path(j->io, PION_AIO_DELETE_FILE, "no such file", 12, NULL, 0, 0, NULL), -ENOENT);
+  atomic_fetch_add(&g_named, 1);
+}
+static void sees_one_named(fjob *j) { /* one is through while all others stand still */
+  while (!atomic_load(&g_named) || atomic_load(&g_stand) != j->limit) IS(pion_aio_sleep(j->io, 1), 0);
+  IS(atomic_load(&g_named), 1);
+  atomic_store(&g_go_on, 1);
+}
+static void test_pool_held_up_by_tasks(void) {
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 1000);
+  static fjob j[AND_MORE + 2];
+  pion_aio_test_gap(stands);
+  pion_aio_test_pool_held(1000000, 0);
+  for (int round = 0; round < 3; round++) {
+    to_stand(AND_MORE);
+    atomic_store(&g_named, 0);
+    for (int i = 0; i < AND_MORE + 2; i++) j[i] = (fjob){.f = i <= AND_MORE ? names_one : sees_one_named, .io = io, .limit = AND_MORE};
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < AND_MORE + 2; i++) fgo(&j[i]);
+    pion_aio_group_exit();
+    IS(atomic_load(&g_named), AND_MORE + 1);
+    UNTIL(pion_aio_test_pool(io, THREADS) == IN_POOL && pion_aio_test_pool(io, IDLE) == IN_POOL);
+    IS(pion_aio_test_pool(io, HELD_UP), 0);
+  }
+  pion_aio_test_gap(NULL);
+  pion_aio_test_pool_held(0, 0);
+  IS(pion_aio_shutdown(io), 0);
+  UNTIL(!pion_aio_test_pool(io, MINDERS));
+  no_stacks();
+}
+#endif
 static void test_pool(void) {
   RUN(test_pool_passed_on());
   RUN(test_pool_calls_another());
+#ifdef __linux__
+  RUN(test_pool_held_up(PION_AIO_EPOLL));
+  RUN(test_pool_closes(PION_AIO_EPOLL));
+  if (!TSAN) RUN(test_pool_held_up_at_a_fork(PION_AIO_EPOLL)); /* it allows the child no threads */
+#elif defined(__APPLE__)
+  RUN(test_pool_held_up(PION_AIO_KQUEUE));
+  RUN(test_pool_closes(PION_AIO_KQUEUE));
+  if (!TSAN) RUN(test_pool_held_up_at_a_fork(PION_AIO_KQUEUE));
+#elif defined(_WIN32)
+  RUN(test_pool_held_up(PION_AIO_IOCP));
+  RUN(test_pool_closes(PION_AIO_IOCP));
+#endif
 #ifdef FIBERS
+  RUN(test_pool_held_up_by_tasks());
   RUN(test_pool_looks_on());
   RUN(test_pool_sleeps_in_turn());
 #endif

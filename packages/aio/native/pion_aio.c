@@ -1525,11 +1525,12 @@ static int32_t bind_to(int fd, const struct sockaddr *a, socklen_t len) {
 #endif
   return bind(fd, a, len) ? -errno : 0;
 }
-static int open_listener(io_t *io, const struct sockaddr *a, socklen_t len) {
+static int open_listener(io_t *io, const struct sockaddr *a, socklen_t len, int share) {
   (void)io;
   int one = 1, fd = tcp_socket(a->sa_family);
   if (fd < 0) return fd;
-  int32_t e = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) ? -errno : bind_to(fd, a, len);
+  int no = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) || (share && setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one));
+  int32_t e = no ? -errno : bind_to(fd, a, len);
   if (!e && listen(fd, 4096)) e = -errno;
   if (!e) return fd;
   close(fd);
@@ -4612,10 +4613,17 @@ static int32_t real_io(int64_t h) {
   unpin(s);
   return r;
 }
-int64_t pion_aio_listen(int64_t io, const void *host, int32_t len, int32_t port) {
+/* With SO_REUSEPORT macOS lets several listen on one port too, but then one of them gets all clients. Windows has no such thing. */
+#ifdef __linux__
+#define SPREADS_CLIENTS 1
+#else
+#define SPREADS_CLIENTS 0
+#endif
+int64_t pion_aio_listen(int64_t io, const void *host, int32_t len, int32_t port, int32_t share) {
   CALL(WAITS); /* a name */
   struct addrinfo *a;
   int32_t e = real_io(io);
+  if (!e && share && !SPREADS_CLIENTS) e = UNSUPPORTED;
   if (!e) e = resolve(host, len, port, 1, &a);
   if (e) return e;
   slot *si = pin(io, K_IO);
@@ -4627,7 +4635,7 @@ int64_t pion_aio_listen(int64_t io, const void *host, int32_t len, int32_t port)
   for (const struct addrinfo *x = a; si && x && fd < 0; x = x->ai_next) {
     int32_t was = fd;
     six = x->ai_family == AF_INET6;
-    fd = open_listener(si->p, x->ai_addr, x->ai_addrlen);
+    fd = open_listener(si->p, x->ai_addr, x->ai_addrlen, share);
     if (fd < 0 && x != a) fd = was; /* the first one says why */
   }
   if (si) unpin(si);

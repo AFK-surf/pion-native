@@ -1,0 +1,2 @@
+| Only one `Listener` could have a port. A program with an `Io` for each thread had to take all clients in one of them and hand them on | `Io::listen` takes `share_port=true`: on Linux several may then listen on one port, in one program or in several, and each client comes to one of them. `Unsupported` on other systems | Nothing. [What it is good for](#an-io-for-each-thread) |
+| 一个端口只能有一个 `Listener`。每个线程各用一个 `Io` 的程序，只能由其中一个接下所有客户，再转给别人 | `Io::listen` 可以写 `share_port=true`：Linux 上，同一个程序或几个程序里的多个监听就能共用一个端口，每个客户会连到其中一个。其他系统上返回 `Unsupported` | 不用改。[什么时候用得上](#每个线程一个-io) |

@@ -65,7 +65,8 @@ int64_t pion_aio_chan_send(int64_t io, void *ch, int64_t v);
 int64_t pion_aio_chan_recv(int64_t io, void *ch, int64_t *out);
 int32_t pion_aio_sleep(int64_t io, int64_t ms);
 
-int64_t pion_aio_listen(int64_t io, const void *host, int32_t host_len, int32_t port);
+/* `share`: others may listen on the same port as well, if they say so too, and the system gives each client to one of them. Linux alone does that. */
+int64_t pion_aio_listen(int64_t io, const void *host, int32_t host_len, int32_t port, int32_t share);
 int32_t pion_aio_port(int64_t io, int64_t listener);
 int64_t pion_aio_accept(int64_t io, int64_t listener, int64_t timeout_ms);
 int64_t pion_aio_connect(int64_t io, const void *host, int32_t host_len, int32_t port, int64_t timeout_ms);

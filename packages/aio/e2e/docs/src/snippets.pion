@@ -11,6 +11,31 @@ pub fn choose(world : World) -> Result[Array[aio::Io], aio::IoError] {
   Ok([chosen, yours, scripted, many])
 }
 
+/// A service on threads that share nothing. `serve` is the one of `examples/echo`.
+fn serve_apart(world : World, port : Int) -> Result[Unit, aio::IoError] {
+  let io = aio::Io::open(world, backend=aio::Backend::Fibers, cores=1)?
+  let l = io.listen("0.0.0.0", port, share_port=true)?
+  let why = serve(io, l)
+  io.shutdown()?
+  Err(why)
+}
+
+fn on_threads(world : World, port : Int, threads : Int) -> Unit {
+  scope(world, fn(s) {
+    for _ in 0..<threads {
+      spawn(s, fn() { let _ = serve_apart(world, port) })
+    }
+  })
+}
+
+fn serve(_io : aio::Io, _l : aio::Listener) -> aio::IoError {
+  aio::IoError::Closed
+}
+
+pub fn service(world : World) -> Unit {
+  on_threads(world, 7000, 4)
+}
+
 /// The first 32 KB of a file, in two reads that go on together.
 pub fn read_two(io : aio::Io, file : aio::File, into : Bytes) -> Result[Unit, aio::IoError] {
   let b = io.batch(ops=64, buf_size=16384)?

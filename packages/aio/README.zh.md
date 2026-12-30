@@ -365,6 +365,35 @@ let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000, cores
 - **链接程序时，要带上这个包 `pion.toml` 里的参数**（`--wrap`，macOS 上是 `-interposable`）：Pion 自己的那些等待，就是靠它们转到这个库的。由 `pionc` 链接时不用管，它自己会带。由别的工具链接（比如 `cc`、Xcode）时，那里给你的处理器写了哪些，就要全带上。一个都不带，`open` 会返回 `Unsupported`；只带一部分也一样（0.14.0 起；以前这样的程序可能卡死）。有两种漏法 `open` 看不出来：`Channel` 的那几个（`pion_chan_...`）千万不要只漏掉其中几个，那样不用 `Fibers` 时它也是坏的；`pion_sleep_ms` 也别漏，漏了的话，任务里用 Pion 的 `sleep_ms` 会让整条线程一起睡。有三种程序，由 `pionc` 链接也会得到 `Unsupported`：给 Windows 编译、用 MSVC 自带的 `link.exe` 链接的，因为它没有这个参数（`lld-link` 有，只要程序的 `flags` 没有指定别的链接器，`pionc` 用的就是它；要 0.14.1 及以后的版本，加上 0.2.2 之后的 `pionc`，以前给 MSVC 编译的程序都没有 `Fibers`）；给 Windows 编译、用 Zig 链接的，因为它会悄悄丢掉这些参数（0.17.1 和 2026 年 12 月的 0.18 开发版都是这样），设上 `CC=x86_64-w64-mingw32-gcc`，`pionc` 就改用 MinGW；要在 macOS 12 之前的系统上运行的（`MACOSX_DEPLOYMENT_TARGET`），除非程序自己的 `pion.toml` 在 `[link.macos]` 的 `flags` 里加上 `-Wl,-bind_at_load`。带上了这些参数的程序，在 Linux（x86-64 和 arm64）、macOS 和 Windows（x86-64）上用的 `Channel` 都是这个库自己的，不用 `Fibers` 也一样；它做的事和 Pion 的相同，线程之间传一个值的时间比 Pion 的少 13% 到 37%（Linux，GitHub 的四台机器）。`Mutex` 的每次调用都会先经过这个库，在 Linux 上多花 2 到 4 纳秒。这两样在 macOS 和 Windows 上都没有量过。
 - **不能和「影子栈」一起用**：有些处理器能另记一份「每次调用该返回到哪里」，两份对不上就让程序退出。那样任务没法有自己的栈，所以在开着它的程序里，`open` 返回 `Unsupported`。Windows 上由系统按设置给程序打开，叫「硬件强制实施的堆栈保护」；Linux 上由 C 库或者程序自己打开（0.14.0 起；以前这样的程序，第一个任务一跑就崩）。
 
+### 每个线程一个 `Io`
+
+一个 `Io` 用几个核时，任务会在它的线程之间挪动。如果客户之间互不相干，也可以让每个线程有自己的 `Io`、自己的监听和自己的连接，线程之间什么都不用传。为此，Linux 上可以有几个监听共用一个端口（0.15.4 之后）。这里的 `serve` 就是[上面](#直接调用和任务)那个：
+
+```pion
+fn serve_apart(world : World, port : Int) -> Result[Unit, aio::IoError] {
+  let io = aio::Io::open(world, backend=aio::Backend::Fibers, cores=1)?
+  let l = io.listen("0.0.0.0", port, share_port=true)?
+  let why = serve(io, l)
+  io.shutdown()?
+  Err(why)
+}
+
+fn on_threads(world : World, port : Int, threads : Int) -> Unit {
+  scope(world, fn(s) {
+    for _ in 0..<threads {
+      spawn(s, fn() { let _ = serve_apart(world, port) })
+    }
+  })
+}
+```
+
+一个有 128 个客户的服务，每次回答之前要先问另外三个服务。在 GitHub 的机器上用四个处理器时（EPYC 7763 和 9V45，Linux 7.0），这样写比一个 `Io` 加 `cores=4` 每秒多回答 8% 到 11%；有别的程序占满一半处理器时，多 11% 到 20%。
+
+- **客户一直留在它连上的那个监听那里**，哪怕那个线程正忙、别的线程没事做。去哪一个由 Linux 随机决定：4 个监听、128 个客户时，最多的那个平均有 38 个，最多一次有 52 个。所以它适合客户很多、每个要的都不多的服务。如果少数几个客户的活特别多，或者有任务要算很久，还是一个 `Io` 用几个核更好。
+- 共用一个端口的监听都要写 `share_port=true`，而且要属于同一个用户，否则返回 `Os(98)`。所以，不小心把程序启动了两次时，两份都会跑，各分到一部分客户。
+- 从 `listen` 起，监听就会分到客户，没有人调用 `accept` 也一样。关掉它时，它还没接的客户会断开，其他监听照常工作。
+- **在别的系统上，`share_port=true` 返回 `Unsupported`。**macOS 允许几个监听并存，但客户全给最后那个（27.3 上试了 50 次，次次如此）；Windows 没有这种功能。在那里请用一个 `Io` 加几个核，`serve` 不用改。
+
 ### 占着线程不放的任务
 
 线程由系统轮流安排，哪个线程在做什么都不影响别的线程。任务却要自己让出线程；算很久的，或者在 C 库里睡着的，就不会让。这时另一个线程会接着跑其余的任务：Linux 上（用 epoll，或者 Linux 6.1.7 及以上的 io_uring 时）和 macOS 上从 0.14.1 起，Windows 上从 0.14.2 起；更早的 Linux 上用 io_uring 时，目前还不会：
@@ -732,6 +761,7 @@ Linux 上的 `Fibers`，这张表里看 `Uring` 那一列；内核或容器不�
 - `direct=true` 读写时绕过缓存，但缓存里已有的数据，系统仍可能拿来用。
 - 不能打开块设备（返回 `Invalid`）。
 - 除非改过系统设置（`kern.ipc.somaxconn`），一个监听最多让 128 个客户排队。
+- 一个端口只能有一个监听：`listen` 时写 [`share_port=true`](#每个线程一个-io) 会返回 `Unsupported`（0.15.4 之后）。
 - 发出去、对方还没读的数据，存在所有程序共用的一块内存里，按机器大小有 64 到 512 MB。很多对方都不读、这块内存用完时，`send` 会等到有空的为止，最多等到它的超时。可能遇到这种情况的话，`send` 或 `try_send` 一次最多给它 64 KiB：给得更多，macOS 不说已经发了多少，这样的调用可能以 `Os(105)` 结束，之后这条连接上什么也发不出去，关掉它就行。曾经被塞满过的连接，超过 2 KiB 就可能这样。
 
 在 Windows 上，不管用哪种实现：
@@ -741,7 +771,7 @@ Linux 上的 `Fibers`，这张表里看 `Uring` 那一列；内核或容器不�
 - 超时最多会晚一个时钟周期（约 16 毫秒，除非程序向系统要了更细的）；`Fibers` 的任务除外。
 - `sync` 要求文件是以可写方式打开的，否则返回 `Os(9)`。
 - `rename` 从不替换目录，空的也不行；要被替换的文件如果有人开着，也可能被拒绝：都返回 `Os(13)`。路径超过 259 个字符时，要先打开 Windows 自己的长路径设置。
-- 一个端口只能有一个监听：第二个会被拒绝，不会和第一个并存。文件打开期间，别人仍可读、写、改名和删除它，和 Linux 一样。
+- 一个端口只能有一个监听：第二个会被拒绝，不会和第一个并存；写 [`share_port=true`](#每个线程一个-io) 会返回 `Unsupported`（0.15.4 之后）。文件打开期间，别人仍可读、写、改名和删除它，和 Linux 一样。
 
 **这个库不猜测死锁。** 两个互相等待的任务会一直等下去，除非你设了超时：`Io` 无法知道别的线程会不会叫醒它们。`Stuck` 只有一个意思：任务对自己所在的 `Io` 调用了 `shutdown`。
 

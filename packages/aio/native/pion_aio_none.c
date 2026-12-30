@@ -29,8 +29,8 @@ int32_t pion_aio_check(int64_t io) { (void)io; return NO; }
 int64_t pion_aio_chan_send(int64_t io, void *ch, int64_t v) { (void)io, (void)ch, (void)v; return NO; }
 int64_t pion_aio_chan_recv(int64_t io, void *ch, int64_t *out) { (void)io, (void)ch, (void)out; return NO; }
 int32_t pion_aio_sleep(int64_t io, int64_t ms) { (void)io, (void)ms; return NO; }
-int64_t pion_aio_listen(int64_t io, const void *host, int32_t host_len, int32_t port) {
-  (void)io, (void)host, (void)host_len, (void)port;
+int64_t pion_aio_listen(int64_t io, const void *host, int32_t host_len, int32_t port, int32_t share) {
+  (void)io, (void)host, (void)host_len, (void)port, (void)share;
   return NO;
 }
 int32_t pion_aio_port(int64_t io, int64_t listener) { (void)io, (void)listener; return NO; }

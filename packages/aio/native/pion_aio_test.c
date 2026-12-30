@@ -112,6 +112,7 @@ static int g_ringless; /* `PION_AIO_FIBERS` has an epoll set here, since io_urin
 #define g_ringless 0
 #endif
 #define pion_aio_open(backend, tasks) pion_aio_open(backend, tasks, g_cores)
+#define pion_aio_listen(io, host, len, port) pion_aio_listen(io, host, len, port, 0) /* `test_share_port` has those that share */
 #define CHECK(x) \
   do { \
     if (!(x)) { fprintf(stderr, "%s:%d [%s]: %s\n", __FILE__, __LINE__, g_name, #x); test_failed(); } \
@@ -3494,6 +3495,50 @@ static void test_at_accept(int64_t io) {
   }
 }
 
+/* Several listen on one port, each in an `Io` of its own. The system gives every client to one of them, and there it stays. Nobody gets in beside one that
+ * does not say that it shares, nor does such a one beside others. Where nothing spreads the clients this is refused. */
+static int64_t listen_beside(int64_t io, int port) { return (pion_aio_listen)(io, "127.0.0.1", 9, port, 1); }
+static void test_share_port(int64_t io) {
+#ifndef __linux__
+  int before = pion_aio_test_open_handles();
+  IS(listen_beside(io, 0), PION_AIO_E_UNSUPPORTED);
+  IS(pion_aio_test_open_handles(), before);
+#else
+  enum { DOORS = 3, COME = 96 }; /* one of these is left out once in 10^16 times */
+  int64_t of[DOORS] = {io}, l[DOORS], alone = pion_aio_listen(io, "127.0.0.1", 9, 0), c;
+  int raw[COME], port = pion_aio_port(io, alone);
+  char x;
+  c = pair(io, alone, &raw[0]);
+  IS(listen_beside(io, port), -EADDRINUSE);
+  pion_aio_close(io, c); /* this end goes first, so the system keeps the connection for a minute */
+  IS(get(raw[0], &x, 1), 0);
+  hang_up(raw[0]);
+  pion_aio_close(io, alone);
+  for (int i = 0; i < DOORS; i++) { /* on that very port */
+    if (i) of[i] = io_open(4);
+    CHECK((l[i] = listen_beside(of[i], port)) > 0);
+    IS(pion_aio_port(of[i], l[i]), port);
+  }
+  IS(pion_aio_listen(io, "127.0.0.1", 9, port), -EADDRINUSE);
+  for (int from = 0; from < 2; from++) { /* the second time without the first of them: its part goes to the others */
+    int came[DOORS] = {0}, n = 0;
+    crowd_at(port, raw, COME);
+    while (n < COME)
+      for (int i = from; i < DOORS; i++) {
+        if ((c = pion_aio_accept(of[i], l[i], 0)) == PION_AIO_E_TIMED_OUT) continue;
+        IS(pion_aio_recv(of[i], c, &x, 1, 5000), 1);
+        pion_aio_close(of[i], c);
+        came[i]++, n++;
+      }
+    for (int i = from; i < DOORS; i++) CHECK(came[i] > 0);
+    for (int i = 0; i < COME; i++) hang_up(raw[i]);
+    pion_aio_close(of[from], l[from]);
+  }
+  pion_aio_close(of[2], l[2]);
+  for (int i = 1; i < DOORS; i++) IS(pion_aio_shutdown(of[i]), 0);
+#endif
+}
+
 /* A batch waits for clients of a listener, or for bytes, and another thread closes that. */
 static void *late_close(void *p) {
   nap(30);
@@ -3786,6 +3831,7 @@ static void test_without_tasks(int64_t io, int64_t l) {
 #endif
   RUN(test_standing_closed(io, l));
   RUN(test_at_accept(io));
+  RUN(test_share_port(io));
   RUN(test_closed_under_batch(io));
   RUN(test_many_batches(io, l));
   if (TSAN && g_mode != PION_AIO_THREADS) return; /* one thread does the rest, and only there others that belong to the library */

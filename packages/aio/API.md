@@ -364,12 +364,12 @@ An open file. `Send`. It closes when nobody has it any more; `Io::close_file` cl
 ### `Io::listen`
 
 ```pion
-pub fn Io::listen(self : Io, host : String, port : Int) -> Result[Listener, IoError]
+pub fn Io::listen(self : Io, host : String, port : Int, share_port~ : Bool = false) -> Result[Listener, IoError]
 ```
 
-Listens on an address or name of this machine. Port 0: the system chooses one, see `Io::port`.
+Listens on an address or name of this machine. Port 0: the system chooses one, see `Io::port`. `share_port`: others may listen there as well if they say so too, in this program or in another one of the same user. Linux gives each client to one of them, at random, and there it stays: so each thread can have an `Io` and a listener of its own.
 
-- **Errors**: `Invalid` (`host` empty, longer than 255 bytes or with a zero in it, `port` not 0 to 65535, or a `Fake`), `Closed`, `Os` (98: the port is taken; 13: not allowed; 113: no such name).
+- **Errors**: `Invalid` (`host` empty, longer than 255 bytes or with a zero in it, `port` not 0 to 65535, or a `Fake`), `Closed`, `Unsupported` (`share_port` on another system than Linux), `Os` (98: the port is taken, also by one that does not share it; 13: not allowed; 113: no such name).
 
 ### `Io::port`
 

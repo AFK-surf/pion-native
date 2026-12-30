@@ -469,7 +469,8 @@ static int32_t file_now(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t 
 }
 
 /* ---- Listening, opening ---- */
-static int open_listener(io_t *io, const struct sockaddr *a, int len) {
+static int open_listener(io_t *io, const struct sockaddr *a, int len, int share) {
+  (void)share;
   int fd = sock_new(io, a->sa_family);
   if (fd < 0) return fd;
   BOOL yes = TRUE;

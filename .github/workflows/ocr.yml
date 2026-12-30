@@ -84,7 +84,7 @@ jobs:
           if [ "$TARGET" = windows-x86_64 ]; then
             CLANG="/c/Program Files/LLVM/bin/clang.exe"
             [ -x "$CLANG" ] || CLANG="$(command -v clang)"
-            "$CLANG" -std=c11 -O2 -D_CRT_SECURE_NO_WARNINGS \
+            "$CLANG" --target=x86_64-pc-windows-msvc -std=c11 -O2 -D_CRT_SECURE_NO_WARNINGS \
               -Ipackages/ocr/native \
               packages/ocr/engine/smoke.c \
               packages/ocr/native/pion_ocr.c \
@@ -100,6 +100,58 @@ jobs:
             ./smoke --abi-only | tee abi.txt
           fi
           grep -q "^poe_abi=2 " abi.txt
+
+      - name: Windows C++ /MT (libcpmt.lib) link smoke --abi-only
+        if: matrix.target == 'windows-x86_64'
+        run: |
+          set -euo pipefail
+          CLANGXX="/c/Program Files/LLVM/bin/clang++.exe"
+          [ -x "$CLANGXX" ] || CLANGXX="$(command -v clang++)"
+          cat > "$RUNNER_TEMP/smoke_cpp.cpp" <<'CPP'
+          #include <condition_variable>
+          #include <mutex>
+          #include <new>
+          #include <stdio.h>
+          #include <string>
+          #include <thread>
+          #include <vector>
+          extern "C" {
+          #include "pion_ocr_engine.h"
+          }
+          int main(int argc, char** argv) {
+              std::mutex m;
+              std::condition_variable cv;
+              bool ready = false;
+              std::vector<int> v;
+              v.push_back(poe_abi());
+              poe_engine* e = poe_open_memory(nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0, 1);
+              if (e) poe_close(e);
+              std::thread t([&]() {
+                  std::lock_guard<std::mutex> lk(m);
+                  ready = true;
+                  cv.notify_one();
+              });
+              {
+                  std::unique_lock<std::mutex> lk(m);
+                  cv.wait(lk, [&]() { return ready; });
+              }
+              t.join();
+              char buf[16];
+              int* p = new (buf) int(v[0]);
+              std::string mode = (argc > 1) ? argv[1] : "";
+              printf("poe_abi=%d cpp_mt=ok %s\n", *p, mode.c_str());
+              return *p == 2 ? 0 : 1;
+          }
+          CPP
+          "$CLANGXX" --target=x86_64-pc-windows-msvc -std=c++17 -O2 -fms-runtime-lib=static \
+            -D_CRT_SECURE_NO_WARNINGS \
+            -Ipackages/ocr/native \
+            "$RUNNER_TEMP/smoke_cpp.cpp" \
+            ocr-libs/lib/libocr_engine.a \
+            -fuse-ld=lld \
+            -o smoke_cpp.exe
+          ./smoke_cpp.exe --abi-only | tee abi_cpp.txt
+          grep -q "^poe_abi=2 cpp_mt=ok" abi_cpp.txt
 
       - name: Fetch pionc
         if: matrix.pion

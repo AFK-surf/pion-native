@@ -100,6 +100,37 @@ case "$TARGET" in
     # Build native MSVC UCRT ABI (x86_64-pc-windows-msvc) for compatibility with PION_WIN_ABI=msvc.
     # Cross-compiling from Linux/macOS requires XWIN_SDK (CRT + WinSDK headers from `xwin splat`);
     # on native Windows under an MSVC Developer Prompt, clang/clang++ uses the active VS SDK.
+    #
+    # Patch ncnn simplestl.h/simplestl.cpp for MSVC ABI: libcmt.lib / msvcrt.lib already provide
+    # global operator new/delete, and <vcruntime_new.h> provides inline COMDAT placement new/delete
+    # matching libcpmt.lib (thread0/mutex/cond.obj) so both pure C and C++ /MT hosts link cleanly.
+    awk '
+      /^#if !NCNN_SIMPLESTL$/ { in_blk = 1 }
+      in_blk && /^#else$/ {
+        print "#elif defined(_MSC_VER)"
+        print ""
+        print "#include <vcruntime_new.h>"
+        print ""
+        print "#else"
+        in_blk = 0
+        patched = 1
+        next
+      }
+      { print }
+      END { if (!patched) exit 1 }
+    ' "$WORK/src/src/simplestl.h" > "$WORK/src/src/simplestl.h.tmp" \
+      && mv "$WORK/src/src/simplestl.h.tmp" "$WORK/src/src/simplestl.h"
+    awk '
+      /^#if NCNN_SIMPLESTL$/ && !patched {
+        print "#if NCNN_SIMPLESTL && !defined(_MSC_VER)"
+        patched = 1
+        next
+      }
+      { print }
+      END { if (!patched) exit 1 }
+    ' "$WORK/src/src/simplestl.cpp" > "$WORK/src/src/simplestl.cpp.tmp" \
+      && mv "$WORK/src/src/simplestl.cpp.tmp" "$WORK/src/src/simplestl.cpp"
+
     CLANG_BIN=${CLANG:-clang}
     CLANGXX_BIN=${CLANGXX:-clang++}
     AR_TOOL=$(command -v llvm-ar 2>/dev/null || command -v ar)

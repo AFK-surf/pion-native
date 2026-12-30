@@ -2126,6 +2126,11 @@ static void test_as_child(void) {
 #endif
   int64_t io = io_open(64), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
   RUN(test_standing_random(io, l));
+  if (has_ring()) {
+    pion_aio_test_refuse_uring(10);
+    RUN(test_standing_random(io, l));
+    pion_aio_test_refuse_uring(0);
+  }
   RUN(test_random(io, l));
   RUN(test_close_in_use(io, l, 20)); /* a fifth: here it is about `bell_in` and `give_back` alone */
   IS(pion_aio_shutdown(io), 0);

@@ -41,20 +41,42 @@ static void is_called(chan *to, chan *back) {
  * has nothing to do, whatever the waker did (`GOES_ON` to `KEPT`): it goes on for long after each wake, so another thread is
  * called at once, and roused if it `dozes`; or for once, and then another one is called when it uses a channel again, or wakes
  * one more. The last one that it woke is taken out of its hand by whoever looks, and when nobody does, `stall_watch` calls the
- * others as it sees it there for the second time, 20 ms after the first (`KEPT`). No time is measured, since the system may keep
+ * others as it sees it there for the second time, 20 ms after the first (`KEPT`). What was in a lock is let go of behind the
+ * unlock, before the waker calls the next one. Where that takes long `stall_watch` calls that one, and lays it at the thread
+ * where it waited, which is the waker's; and as that one does not come it calls the one behind it, too, and so on, here to the
+ * last one of the line, a thread without tasks, which is late as well. Then the waker finds that all were called, the last of
+ * them elsewhere, and has to call the others to those that lie here (`BY_OLD`). No time is measured, since the system may keep
  * any thread from its turn, `stall_watch` too: what counts is how often that one looked and called. Now and then somebody else
  * does what a way should do itself, or it takes another call: so not each round has to go as it should, but one. */
-enum { GOES_ON, BY_LOCK, ROUSES, AGAIN, ONE_MORE, KEPT, WAYS };
+enum { GOES_ON, BY_LOCK, BY_OLD, ROUSES, AGAIN, ONE_MORE, KEPT, WAYS };
 enum { NOT_HERE, HELPED, ITS_WAY, WENT }; /* it did not begin with both of them here; it did not go as it should */
 enum { SAW, FIRST, CALLS, NAP, NAPS, LATE, SOON }; /* of `pion_aio_test_soon` */
-typedef struct { chan *to[2], *there, *back; lock m; int way, alone, went; int64_t at[2]; _Atomic int wait, ran; } waker;
+typedef struct { chan *to[2], *there, *back; lock m; int way, alone, went; int64_t at[2]; _Atomic int wait, ran, late; pthread_t last; } waker;
+static waker *_Atomic g_waker;
+static int has_lock(int way) { return way == BY_LOCK || way == BY_OLD; }
+static void all_are_called(void *old) {
+  waker *w = atomic_load(&g_waker);
+  (void)old;
+  for (int32_t n = 1, called = 0; called < n; usleep(100)) {
+    pion_aio_test_look();
+    n = pion_aio_test_lock_line(&w->m, &called, NULL);
+  }
+}
+static void is_late(int32_t at) { if (at == 51) UNTIL(!atomic_load(&atomic_load(&g_waker)->late)); }
+static void *stands_last(void *p) {
+  waker *w = p;
+  __wrap_pion_mutex_lock(&w->m);
+  __wrap_pion_mutex_unlock(&w->m);
+  return p;
+}
+static void line_gets(waker *w, int n) { UNTIL(pion_aio_test_lock_line(&w->m, NULL, NULL) == n); }
 static void is_woken(fjob *j) {
   waker *w = (waker *)(uintptr_t)j->a;
   int64_t v;
   is_called(w->to[j->nth], w->back);
   w->at[j->nth] = this_thread();
   atomic_fetch_add(&w->wait, 1);
-  if (w->way == BY_LOCK) { __wrap_pion_mutex_lock(&w->m); __wrap_pion_mutex_unlock(&w->m); }
+  if (has_lock(w->way)) { __wrap_pion_mutex_lock(&w->m); __wrap_pion_mutex_unlock(&w->m); }
   else IS(__wrap_pion_chan_recv(w->to[j->nth], &v), 1);
   j->got = this_thread();
   atomic_fetch_add(&w->ran, 1);
@@ -75,10 +97,15 @@ static void wakes_one(fjob *j) {
   int way = w->way, quick = way >= AGAIN, dozes = way == ROUSES;
   int64_t v;
   pion_aio_stay(1);
-  if (way == BY_LOCK) __wrap_pion_mutex_lock(&w->m);
+  if (has_lock(way)) __wrap_pion_mutex_lock(&w->m);
   j->got = this_thread();
   int here = comes_here(w->to[0], w->back, &w->wait) & comes_here(w->to[1], w->back, &w->wait);
   here = here && w->at[0] == this_thread() && w->at[1] == this_thread();
+  if (way == BY_OLD) {
+    line_gets(w, 2);
+    CHECK(!pthread_create(&w->last, NULL, stands_last, w));
+    line_gets(w, 3);
+  }
   /* Nobody has anything to do, so `stall_watch` stops looking so often: this one that goes on has to call it. */
   for (int64_t calls = pion_aio_test_watch_calls(); j->nth && pion_aio_test_watch_calls() == calls;) IS(pion_aio_sleep(j->io, 50), 0);
   do {
@@ -92,23 +119,31 @@ static void wakes_one(fjob *j) {
   int64_t robbed = pion_aio_test_unstuck(), seen[SOON], from = now_us(), most = !w->alone ? INT64_MAX : way == KEPT ? 50000 : 5000;
   pion_aio_test_soon(NULL);
   if (way == BY_LOCK) __wrap_pion_mutex_unlock(&w->m);
+  else if (way == BY_OLD) __wrap_pion_mutex_set_and_unlock(&w->m, 0);
   else IS(__wrap_pion_chan_send(w->to[0], 1), 1);
   if (way == AGAIN) IS(__wrap_pion_chan_send(w->back, 1), 1);
   if (way == ONE_MORE) IS(__wrap_pion_chan_send(w->to[1], 1), 1);
-  while (atomic_load(&w->ran) < 1 + (way == ONE_MORE) && now_us() - from < most) {}
+  UNTIL(atomic_load(&w->ran) >= 1 + (way == ONE_MORE) || now_us() - from >= most);
   pion_aio_test_soon(seen);
   int own = way == KEPT ? seen[CALLS] == 1 : !seen[CALLS] && pion_aio_test_unstuck() <= robbed + (way == ONE_MORE);
   w->went = !here ? NOT_HERE : own ? ITS_WAY : HELPED;
   if (way == KEPT && seen[CALLS]) IS(seen[FIRST], 2);
   CHECK(seen[NAP] <= 20000000);
   if (dozes) pion_aio_test_doze(0);
-  if (way != BY_LOCK && way != ONE_MORE) IS(__wrap_pion_chan_send(w->to[1], 1), 1);
+  atomic_store(&w->late, 0);
+  if (!has_lock(way) && way != ONE_MORE) IS(__wrap_pion_chan_send(w->to[1], 1), 1);
   if (way == AGAIN) IS(__wrap_pion_chan_recv(w->back, &v), 1);
   __wrap_pion_chan_close(w->there);
   pion_aio_stay(-1);
 }
 static int wakes_in(int64_t io, int way, int alone, int first) {
   waker w = {.to = {CHAN(1), CHAN(1)}, .there = CHAN(1), .back = CHAN(1), .m = {.mu = PTHREAD_MUTEX_INITIALIZER}, .way = way, .alone = alone};
+  if (way == BY_OLD) {
+    w.m.obj = 1, w.m.v = (int64_t)(uintptr_t)pion_alloc(8, 8, all_are_called), w.late = 1;
+    atomic_store(&g_waker, &w);
+    pion_aio_test_gap(is_late);
+    pion_aio_test_lock_times(-1, 0, -1, INT64_C(3600) * 1000000000); /* the last one neither has the lock kept for it nor looks for itself */
+  }
   fjob j[4];
   IS(pion_aio_group_enter(io), 0);
   for (int i = 0; i < 4; i++) {
@@ -117,6 +152,11 @@ static int wakes_in(int64_t io, int way, int alone, int first) {
     UNTIL(alone || j[0].got); /* on a hired thread, and there it stays: so this one has to help it, too */
   }
   pion_aio_group_exit();
+  if (way == BY_OLD) {
+    CHECK(!pthread_join(w.last, NULL));
+    pion_aio_test_gap(NULL);
+    pion_aio_test_lock_times(-1, -1, -1, -1);
+  }
   for (int i = 0; alone && i < 3; i++) IS(j[i].got, this_thread());
   for (int i = 0; i < 2; i++) pion_rc_dec(w.to[i]);
   pion_rc_dec(w.there);

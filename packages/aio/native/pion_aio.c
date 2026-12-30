@@ -712,7 +712,8 @@ static _Thread_local group *t_holds; /* of a task's thread: the group that waits
  * settled that another thread does it for a task; 40: a thread is about to open a group of an `Io` that may be over by now; 41: there is room for new
  * stacks, without their guards yet; 42: in the child of a `fork` a call has come to a channel from before, and is about to put it right; 47: a value was taken out of a channel, and is not
  * taken off its count yet; 49: on macOS one that is at a channel is about to wait, since another thread forks; 50: a call has looked whether somebody canceled it, and
- * is about to have what a cancel rings. What others do right then is what the tests are after. */
+ * is about to have what a cancel rings; 51: a thread without tasks was called for a `Mutex`, and is not there yet. What others do right then is
+ * what the tests are after. */
 static void (*_Atomic g_gap)(int32_t);
 void pion_aio_test_gap(void (*f)(int32_t));
 void pion_aio_test_gap(void (*f)(int32_t)) { atomic_store(&g_gap, f); }

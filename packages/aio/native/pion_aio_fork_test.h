@@ -697,17 +697,367 @@ static void test_fork_older(void) {
   pion_aio_test_takes(1);
 }
 #endif
+/* ---- A `Channel` from before ----
+ * Whoever waits at it waits in the parent, on a stack that the child need not even have. So for the child nobody does, whichever call comes to it first, and what it sends there it can take out
+ * again. What lay in it the child has too, a copy of its own. Only where another thread was just changing it nobody knows how far that came: such a one is empty. In all else it is as a new one. */
+enum { FIRST_SEND, FIRST_TRY_SEND, FIRST_RECV, FIRST_RECV_NOW, FIRST_DRAIN, FIRST_CLOSE, FIRST_ALL }; /* the call that comes to it first */
+enum { AT_EACH = 3, MANY = 40 }; /* so many tasks wait at each of them, and a thread; so many values are in one that has grown */
+/* Where a thread is just then: in the middle of taking a value out, an object, or one for which it needs no lock; or woken, and not back yet, while two more wait behind it. */
+enum { TAKES_OUT, TAKES_THING, TAKES_ITS_OWN, WOKEN_TO_TAKE, WOKEN_TO_SEND, ON_THE_WAY };
+int32_t pion_aio_test_chan_unlike(const void *a, const void *b);
+void pion_aio_test_chan_old(void *c);
+static struct {
+  int64_t io;
+  chan *c[FIRST_ALL + 1][2], *way[ON_THE_WAY]; /* an empty one, where they wait to take, and a full one, where they wait to send. The last two are for the child's own tasks */
+  _Atomic int32_t stops, stopped, over;
+} g_from;
+static void stays_on_its_way(int32_t at) { /* the first one that comes by where it is to stop */
+  counts_waits(at);
+  int32_t want = at;
+  if (!at || !atomic_compare_exchange_strong(&g_from.stops, &want, 0)) return;
+  g_from.stopped++;
+  while (!g_from.over) poll(NULL, 0, 1);
+}
+/* With all that came to it and went before: a digit comes in, `-`: the first one goes out. */
+static chan *chan_after(int most, const char *so) {
+  chan *c = CHAN(most);
+  int64_t v;
+  for (; *so; so++) IS(*so == '-' ? __wrap_pion_chan_recv(c, &v) : __wrap_pion_chan_send(c, *so - '0'), 1);
+  return c;
+}
+static int64_t all_out_of(chan *c) { /* what is in it, as the digits of a number */
+  int64_t v, all = 0;
+  while (__wrap_pion_chan_recv_timeout(c, 0, &v) == 1) all = 10 * all + v;
+  return all;
+}
+static int64_t comes_first(chan *c, int by, int full) {
+  parray into = {.stride = 8};
+  int64_t v = 0, r = 0;
+  switch (by) {
+    case FIRST_SEND: r = full ? 0 : __wrap_pion_chan_send(c, 5); break; /* it would wait for ever */
+    case FIRST_TRY_SEND: r = __wrap_pion_chan_try_send(c, 5); break;
+    case FIRST_RECV: r = full ? __wrap_pion_chan_recv(c, &v) : __wrap_pion_chan_recv_timeout(c, 2, &v); break;
+    case FIRST_RECV_NOW: r = __wrap_pion_chan_recv_timeout(c, 0, &v); break;
+    case FIRST_DRAIN: r = __wrap_pion_chan_try_drain(c, &into, 10); if (into.len) v = *(int64_t *)into.data; break;
+    default: __wrap_pion_chan_close(c); break;
+  }
+  free(into.data);
+  return 100 * r + v;
+}
+/* The same call finds the same as at a new one of which this child knows all, and leaves the same behind. `full`: a value more would have to wait. */
+static void is_as_new(chan *c, chan *as, int by, int full) {
+  IS(comes_first(c, by, full), comes_first(as, by, full));
+  const int untouched = by == FIRST_SEND && full; /* that one is only let go of */
+  IS(pion_aio_test_chan_unlike(c, as), untouched ? 0 : -1); /* the mark of the parent's */
+  if (!untouched) IS(all_out_of(c), all_out_of(as));
+  for (int i = 1; !untouched && by != FIRST_CLOSE && i < 4; i++) { IS(__wrap_pion_chan_send(c, i), 1); IS(all_out_of(c), i); }
+  pion_rc_dec(as);
+}
+static void begins_at(chan *c, int64_t v, call *a, pthread_t *t, void *(*f)(void *)) {
+  *a = (call){.c = c, .v = v};
+  CHECK(!pthread_create(t, NULL, f, a));
+}
+static void comes_out(chan *c, int64_t v) { int64_t got; IS(__wrap_pion_chan_recv(c, &got), 1); IS(got, v); }
+static void takes_two(fjob *j) {
+  int64_t v;
+  for (int i = 0; i < 2; i++) {
+    if (j->nth) IS(pion_aio_chan_recv(j->io, j->in, &v), 0);
+    else IS(__wrap_pion_chan_recv(j->in, &v), 1);
+    j->got = 10 * j->got + v;
+  }
+}
+static void sends_two_more(fjob *j) {
+  for (int i = 3; i < 5; i++) {
+    if (j->nth) IS(pion_aio_chan_send(j->io, j->in, i), 0);
+    else IS(__wrap_pion_chan_send(j->in, i), 1);
+  }
+}
+/* For a child of this one its threads are as those of the parent for this one. */
+static void nobody_waits_again(void) {
+  IS(__wrap_pion_chan_try_send(g_from.way[WOKEN_TO_TAKE], 2), 1);
+  IS(all_out_of(g_from.way[WOKEN_TO_TAKE]), 2);
+  IS(all_out_of(g_from.way[WOKEN_TO_SEND]), 387);
+}
+/* Two of its threads come to it at once. The one that is first makes it a new one, and waits by the time that the other one goes on: that one finds it as it is. */
+static void two_come_first(void) {
+  chan *c = CHAN(1);
+  call a[2];
+  pthread_t t[2];
+  g_from.stops = 42;
+  g_from.stopped = g_from.over = g_waits = 0;
+  pion_aio_test_gap(stays_on_its_way);
+  pion_aio_test_chan_old(c);
+  for (int i = 0; i < 2; i++) {
+    begins_at(c, 0, &a[i], &t[i], takes_one);
+    UNTIL(g_from.stopped == 1 && g_waits == i);
+  }
+  g_from.over = 1;
+  until_waits(2);
+  for (int i = 1; i < 3; i++) IS(__wrap_pion_chan_send(c, i), 1);
+  for (int i = 0; i < 2; i++) CHECK(!pthread_join(t[i], NULL) && a[i].r == 1);
+  IS(a[0].v + a[1].v, 3);
+  pion_rc_dec(c);
+}
+/* Its own wait there and are woken, tasks and threads. */
+static void its_own_wait(void) {
+  fjob j[4];
+  chan *to_take = g_from.way[WOKEN_TO_TAKE], *to_send = g_from.way[WOKEN_TO_SEND];
+  call a[3];
+  pthread_t t[3];
+  watch_waits();
+  IS(pion_aio_group_enter(g_from.io), 0);
+  for (int full = 0; full < 2; full++) {
+    j[full] = (fjob){.f = full ? sends_two_more : takes_two, .io = g_from.io, .in = g_from.c[FIRST_ALL][full], .nth = 1};
+    fgo(&j[full]);
+  }
+  while (g_waits < 2) IS(pion_aio_sleep(g_from.io, 1), 0);
+  for (int full = 0; full < 2; full++) {
+    j[2 + full] = (fjob){.f = full ? takes_two : sends_two_more, .io = g_from.io, .in = g_from.c[FIRST_ALL][full]};
+    fgo(&j[2 + full]);
+  }
+  pion_aio_group_exit();
+  IS(j[0].got, 34);
+  IS(j[3].got, 73);
+  IS(all_out_of(g_from.c[FIRST_ALL][1]), 4);
+  watch_waits();
+  IS(all_out_of(to_take), 6);
+  IS(__wrap_pion_chan_try_send(to_send, 7), 1); /* no place in it is kept for one that was woken */
+  for (int i = 0; i < 3; i++) begins_at(i < 2 ? to_take : to_send, 9, &a[i], &t[i], i < 2 ? takes_one : sends_one);
+  until_waits(3);
+  child_does(forks(), nobody_waits_again);
+  for (int i = 1; i < 3; i++) IS(__wrap_pion_chan_send(to_take, i), 1); /* none of them counts on another one that is on its way */
+  comes_out(to_send, 3);
+  for (int i = 0; i < 3; i++) CHECK(!pthread_join(t[i], NULL) && a[i].r == 1);
+  IS(a[0].v + a[1].v, 3);
+  IS(all_out_of(to_send), 879);
+}
+static void has_channels_alone(void) {
+  pion_aio_test_gap(NULL);
+  for (int by = 0; by < FIRST_ALL; by++) for (int full = 0; full < 2; full++) is_as_new(g_from.c[by][full], chan_after(1, full ? "7" : ""), by, full);
+  is_as_new(g_from.way[TAKES_OUT], CHAN(0), FIRST_RECV_NOW, 0);
+  is_as_new(g_from.way[TAKES_ITS_OWN], CHAN(3), FIRST_TRY_SEND, 0);
+  if (TSAN) {
+    is_as_new(g_from.way[WOKEN_TO_TAKE], chan_after(3, "5-5-6"), FIRST_RECV, 1);
+    is_as_new(g_from.way[WOKEN_TO_SEND], chan_after(3, "123-8-"), FIRST_TRY_SEND, 0);
+  } else {
+    its_own_wait();
+    two_come_first();
+  }
+  const int things = g_things;
+  pion_rc_dec(g_from.way[TAKES_THING]); /* whose they are nobody knows, so they stay */
+  IS(g_things, things);
+  for (int by = 0; by <= FIRST_ALL; by++) for (int full = 0; full < 2; full++) pion_rc_dec(g_from.c[by][full]);
+}
+static void has_channels_there(fjob *j) {
+  fork_does(NULL, has_channels_alone);
+  if (j->out) IS(__wrap_pion_chan_send(j->out, 1), 1);
+}
+static void waits_at_one(fjob *j) { /* `nth`: with a value of its own */
+  int64_t v = 8;
+  IS(j->nth ? __wrap_pion_chan_send(j->in, 8) : __wrap_pion_chan_recv(j->in, &v), 1);
+  j->got = v;
+}
+static void takes_its_own(fjob *j) {
+  int64_t v;
+  for (int i = 1; i < 4; i++) IS(__wrap_pion_chan_send(j->in, i), 1);
+  IS(__wrap_pion_chan_recv(j->in, &v), 1);
+  j->got = v;
+}
+static void *has_one_alone(void *p) { /* a thread with a task, and nobody else has been at that one: so it takes no lock (but on macOS) */
+  call *a = p;
+  fjob j = {.f = takes_its_own, .io = (pion_aio_open)(PION_AIO_FIBERS, 1, 1), .in = a->c};
+  IS(pion_aio_group_enter(j.io), 0);
+  fgo(&j);
+  pion_aio_group_exit();
+  IS(pion_aio_shutdown(j.io), 0);
+  a->r = 1, a->v = j.got;
+  return NULL;
+}
+/* By a thread without tasks: one that has some wakes the next one too where their turns take long (`long_way`), as they seem to on a machine with much to do. */
+static int64_t in_passing(chan *c, int64_t v, void *(*f)(void *)) {
+  call a;
+  pthread_t t;
+  begins_at(c, v, &a, &t, f);
+  CHECK(!pthread_join(t, NULL) && a.r == 1);
+  return a.v;
+}
+static void test_fork_channels(int32_t mode, int32_t cores, int by_task, int bare) {
+  uint64_t all = bare ? pion_aio_test_parties(0) : 0;
+  int64_t io = g_from.io = (pion_aio_open)(mode, 100, cores), v;
+  fjob j[FIRST_ALL + 1][2][AT_EACH], f = {.f = has_channels_there, .io = io, .out = by_task ? CHAN(1) : NULL};
+  call a[FIRST_ALL + 1][2], b[ON_THE_WAY][3];
+  pthread_t t[FIRST_ALL + 1][2], u[ON_THE_WAY][3];
+  CHECK(io > 0);
+  g_from.stops = g_from.stopped = g_from.over = g_waits = 0;
+  pion_aio_test_gap(stays_on_its_way);
+  IS(pion_aio_group_enter(io), 0);
+  for (int by = 0; by <= FIRST_ALL; by++) for (int full = 0; full < 2; full++) {
+    chan *c = g_from.c[by][full] = chan_after(1, full ? "7" : "");
+    for (int i = 0; i < AT_EACH; i++) { j[by][full][i] = (fjob){.f = waits_at_one, .io = io, .in = c, .nth = full}; fgo(&j[by][full][i]); }
+    begins_at(c, 8, &a[by][full], &t[by][full], full ? sends_one : takes_one);
+  }
+  while (g_waits < (FIRST_ALL + 1) * 2 * (AT_EACH + 1)) IS(pion_aio_sleep(io, 1), 0);
+  for (int i = 0; i < ON_THE_WAY; i++) {
+    const int things = i == TAKES_THING, woken = i >= WOKEN_TO_TAKE, sends = i == WOKEN_TO_SEND, before = g_waits;
+    chan *c = g_from.way[i] = things ? __wrap_pion_chan_new(3, 1) : chan_after(i == TAKES_OUT ? 0 : 3, sends ? "123" : i == WOKEN_TO_TAKE ? "5-" : "");
+    for (int k = 1; i == TAKES_OUT && k <= MANY; k++) IS(__wrap_pion_chan_send(c, k), 1);
+    for (int k = 0; things && k < 3; k++) { IS(__wrap_pion_chan_send(c, v = thing()), 1); let_go(v); }
+    if (!woken) g_from.stops = 47;
+    for (int k = 0; k < (woken ? 3 : 1); k++) begins_at(c, 8, &b[i][k], &u[i][k], sends ? sends_one : i == TAKES_ITS_OWN ? has_one_alone : takes_one);
+    for (int k = 0; woken && k < 2; k++) { /* what comes second is left for the one that is on its way: once it is back it looks */
+      if (!k) { UNTIL(g_waits == before + 3 && others_sleep()); g_from.stops = 3; } /* or the first one is told before it sleeps, and does not come by there */
+      IS(in_passing(c, 5 + k, sends ? takes_one : sends_one), sends ? 1 + k : 5 + k);
+      UNTIL(g_from.stopped == i + 1);
+    }
+    UNTIL(g_from.stopped == i + 1);
+  }
+  if (by_task) { fgo(&f); comes_out(f.out, 1); }
+  else has_channels_there(&f);
+  g_from.over = 1;
+  for (int by = 0; by <= FIRST_ALL; by++) for (int full = 0; full < 2; full++) for (int i = 0; i <= AT_EACH; i++) {
+    if (full) comes_out(g_from.c[by][full], i ? 8 : 7);
+    else IS(__wrap_pion_chan_send(g_from.c[by][full], 5), 1);
+  }
+  pion_aio_group_exit();
+  if (by_task) pion_rc_dec(f.out);
+  for (int by = 0; by <= FIRST_ALL; by++) for (int full = 0; full < 2; full++) {
+    CHECK(!pthread_join(t[by][full], NULL) && a[by][full].r == 1 && a[by][full].v == (full ? 8 : 5));
+    for (int i = 0; i < AT_EACH; i++) IS(j[by][full][i].got, full ? 8 : 5);
+    IS(all_out_of(g_from.c[by][full]), full ? 8 : 0);
+    pion_rc_dec(g_from.c[by][full]);
+  }
+  IS(__wrap_pion_chan_send(g_from.way[WOKEN_TO_TAKE], 7), 1); /* for the third one */
+  comes_out(g_from.way[WOKEN_TO_SEND], 3);
+  for (int i = 0; i < ON_THE_WAY; i++) {
+    for (int k = 0; k < (i >= WOKEN_TO_TAKE ? 3 : 1); k++) CHECK(!pthread_join(u[i][k], NULL) && b[i][k].r == 1);
+    if (i == TAKES_THING) let_go(b[i][0].v);
+    else if (i == WOKEN_TO_TAKE) IS(b[i][0].v + b[i][1].v + b[i][2].v, 5 + 6 + 7);
+    else if (i != WOKEN_TO_SEND) IS(b[i][0].v, 1);
+    for (int k = 2; i == TAKES_OUT && k <= MANY; k++) comes_out(g_from.way[i], k);
+    if (i != TAKES_THING) IS(all_out_of(g_from.way[i]), i == WOKEN_TO_SEND ? 888 : i == TAKES_ITS_OWN ? 23 : 0);
+    pion_rc_dec(g_from.way[i]);
+  }
+  IS(g_things, 0);
+  IS(pion_aio_shutdown(io), 0);
+  pion_aio_test_gap(NULL);
+  IS(!bare || pion_aio_test_parties(all) == 0, 1);
+}
+/* A program may use channels alone, so whoever makes the first one hears of a `fork` from there on. Nothing has opened an `Io` yet as this runs, unless it runs again. */
+static void sends_to_itself(void) {
+  IS(__wrap_pion_chan_try_send(g_from.way[0], 5), 1);
+  IS(all_out_of(g_from.way[0]), 5);
+}
+static void test_fork_without_io(void) {
+  chan *c = g_from.way[0] = CHAN(1);
+  call a;
+  pthread_t t;
+  watch_waits();
+  begins_at(c, 0, &a, &t, takes_one);
+  until_waits(1);
+  fork_does(NULL, sends_to_itself);
+  IS(__wrap_pion_chan_send(c, 3), 1);
+  CHECK(!pthread_join(t, NULL) && a.r == 1);
+  IS(a.v, 3);
+  pion_rc_dec(c);
+}
+/* Whoever finds that another thread has put it right has all that this one wrote before, though no lock is taken for that. Nothing else puts the two in an order here, so ThreadSanitizer tells. */
+static struct { int64_t wrote; _Atomic int32_t done; } g_put_right; /* the first one is no atomic for that */
+static void *puts_right(void *c) {
+  g_put_right.wrote = 5;
+  __wrap_pion_chan_try_send(c, 5);
+  atomic_store_explicit(&g_put_right.done, 1, memory_order_relaxed);
+  return NULL;
+}
+static void test_channel_put_right(void) {
+  chan *c = CHAN(1);
+  pthread_t t;
+  g_put_right.wrote = g_put_right.done = 0;
+  pion_aio_test_chan_old(c);
+  CHECK(!pthread_create(&t, NULL, puts_right, c));
+  UNTIL(atomic_load_explicit(&g_put_right.done, memory_order_relaxed));
+  pion_aio_test_inside(c, -1); /* only looks whether it knows it, and whose it is */
+  IS(g_put_right.wrote, 5);
+  CHECK(!pthread_join(t, NULL));
+  IS(all_out_of(c), 5);
+  pion_rc_dec(c);
+}
+#if defined(__APPLE__) && !defined(__SANITIZE_THREAD__)
+/* macOS copies the memory piece by piece while other threads go on. So none of them may change a channel meanwhile, nor give back what it has just taken out of one: the child would find it there all the same. Here they
+ * go on as far as they can once whoever forks has all locks: one comes to a channel just then, and another one is in the middle of taking something out of its own. Whoever forks may be at both and waits for nobody. */
+enum { COMES_THEN, IS_AT_IT, MEANWHILE };
+static struct { chan *c[MEANWHILE]; _Atomic int32_t goes, waits, over; } g_meanwhile;
+static void waits_meanwhile(int32_t at) {
+  if (at == 49) g_meanwhile.waits++;
+  stays_on_its_way(at);
+}
+static void *takes_meanwhile(void *p) {
+  call *a = p;
+  if (a->c == g_meanwhile.c[COMES_THEN]) UNTIL(g_meanwhile.goes);
+  takes_one(a);
+  let_go(a->v);
+  g_meanwhile.over++;
+  return NULL;
+}
+static void go_on_meanwhile(void) {
+  g_from.over = g_meanwhile.goes = 1;
+  UNTIL(g_meanwhile.waits + g_meanwhile.over == MEANWHILE);
+  IS(g_meanwhile.over, 0);
+  for (int i = 0; i < MEANWHILE; i++) IS(__wrap_pion_chan_try_send(g_meanwhile.c[i], 0), 1);
+}
+static void has_what_lay_there(void) {
+  int64_t v;
+  for (int left = 5; left >= 3; left--) {
+    IS(__wrap_pion_chan_recv(g_meanwhile.c[COMES_THEN], &v), 1);
+    let_go(v);
+    IS(g_things, left);
+  }
+  comes_out(g_meanwhile.c[COMES_THEN], 0);
+  for (int i = 0; i < MEANWHILE; i++) {
+    IS(__wrap_pion_chan_recv_timeout(g_meanwhile.c[i], 0, &v), -1);
+    IS(__wrap_pion_chan_send(g_meanwhile.c[i], 0), 1);
+    comes_out(g_meanwhile.c[i], 0);
+  }
+}
+static void test_fork_meanwhile(void) {
+  call a[MEANWHILE];
+  pthread_t t[MEANWHILE];
+  int64_t v;
+  g_from.stopped = g_from.over = g_meanwhile.goes = g_meanwhile.waits = g_meanwhile.over = 0;
+  g_from.stops = 47;
+  pion_aio_test_gap(waits_meanwhile);
+  for (int i = 0; i < MEANWHILE; i++) {
+    chan *c = g_meanwhile.c[i] = __wrap_pion_chan_new(0, 1);
+    for (int k = 0; k < 3; k++) { IS(__wrap_pion_chan_send(c, v = thing()), 1); let_go(v); }
+    begins_at(c, 0, &a[i], &t[i], takes_meanwhile);
+  }
+  UNTIL(g_from.stopped);
+  g_amid_fork = go_on_meanwhile;
+  pid_t child = forks();
+  g_amid_fork = NULL;
+  child_does(child, has_what_lay_there);
+  for (int i = 0; i < MEANWHILE; i++) {
+    CHECK(!pthread_join(t[i], NULL) && a[i].r == 1);
+    pion_rc_dec(g_meanwhile.c[i]);
+  }
+  IS(g_things, 0);
+  pion_aio_test_gap(NULL);
+}
+#endif
 /* By name the thread that opened the group runs its tasks, too; as by default it has no part in that, and one that keeps its thread for itself is held there. */
 static void test_fork_among_tasks(void) {
   for (int i = TSAN && ON_MAC ? 3 : 0; i < 4; i += TSAN ? 3 : 1) {
     int32_t mode = i < 2 ? PION_AIO_FIBERS : PION_AIO_AUTO, cores = i & 1 ? 3 : 1;
     RUN(test_fork_alone(mode, cores));
     RUN(test_fork_in_release(mode, cores));
+    for (int by_task = 0; by_task < 2; by_task++) RUN(test_fork_channels(mode, cores, by_task, 0));
+    if (mode == PION_AIO_FIBERS) RUN(test_fork_channels(mode, cores, i & 1, 1)); /* and as if there were more threads with tasks than have a bit of their own */
 #if !defined(__SANITIZE_THREAD__)
     RUN(test_fork_stops(mode, cores));
     RUN(test_fork_amid_its_end(mode, cores));
 #endif
   }
+  if (!(TSAN && ON_MAC)) RUN(test_fork_channels(PION_AIO_THREADS, 1, 1, 0));
+  RUN(test_channel_put_right());
 }
 #if !defined(__SANITIZE_THREAD__)
 /* What a task gave to `io.blocking` has nobody to come back to there, since the task is in the parent alone. */
@@ -1089,7 +1439,7 @@ static void forks_amid(fjob *j) { /* `a`: what the other one waits for is a file
 static void test_fork_amid(void) {
   pion_aio_test_takes(0); /* else the other one may be at another thread by then */
   pion_aio_test_gap(opens_amid);
-  for (int i = 0; i < 4; i++) {
+  for (int i = ON_MAC; i < 4; i += 1 + ON_MAC) { /* there nobody can say anything just then (`g_copier`) */
     fjob j = {.f = forks_amid, .io = pion_aio_open(i < 2 ? PION_AIO_FIBERS : PION_AIO_AUTO, 10), .a = i % 2};
     CHECK(j.io > 0);
     g_rung.c = CHAN(1);
@@ -1974,6 +2324,9 @@ static void test_forks(void) {
   test_fork_among_tasks();
 #if !defined(__SANITIZE_THREAD__)
   RUN(test_fork_older());
+#ifdef __APPLE__
+  RUN(test_fork_meanwhile());
+#endif
   RUN(test_fork_comes_back());
   RUN(test_fork_mutex());
   RUN(test_fork_called());

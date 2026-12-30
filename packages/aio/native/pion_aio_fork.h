@@ -6,7 +6,8 @@
  * child ends. None of the others is there. So nobody waits for them: a group from before has none left, whoever waits for the end of
  * one hears that it is over, and an Io has no thread yet and counts nobody (`io_here`, `groups_forked`).
  *
- * What it finds in the table is there, too, although macOS copies the memory piece by piece while other threads go on (`unpin`).
+ * What it finds in the table is there, too, although macOS copies the memory piece by piece while other threads go on (`unpin`), and so
+ * is what lies in a channel, which nobody changes there until that is over (`g_copier`).
  *
  * A lock that another thread had just then stays locked there for good, and what it guards may be half done. So whoever forks first
  * takes every lock that threads share, in the order of `g_shared`, and lets go of them behind it, in both processes: it is the same
@@ -17,11 +18,11 @@
  * comes behind that. A new one has to go in there. One that does not ends the tests where it is first taken (`lock_known`), and so does
  * whoever takes two of them the other way round (`lock_in_order`).
  *
- * The lock of one thing (a `Channel`) is not among them, and whoever has it just then is not there in the child to let go of it. That of
- * an Io is a new one there. Nor is anybody there who waits at a `Channel`: a value that is sent there goes to that one, and is lost. So the
- * child can count only on what it opens itself. What was open before it can close: of a socket that ends its own share and nothing else,
- * whoever is at it in the parent (`give_back`), while a file that another thread was at just then, one of a pool too, stays open in the
- * child.
+ * The lock of one thing is not among them, and whoever has it just then is not there in the child to let go of it. That of an Io is a new
+ * one there. No list has all channels, so one from before is put right by the first call that comes to it in the child (`chan_here`):
+ * nobody waits there, and what lay in it stays, unless another thread was just changing it. What was open before the child can close: of
+ * a socket that ends its own share and nothing else, whoever is at it in the parent (`give_back`), while a file that another thread was at
+ * just then, one of a pool too, stays open in the child.
  *
  * A ring in which somebody waits (an epoll set, a kqueue) stays with the parent, who alone hears of what ends in it. The child gives
  * back what it has of all of them at once, in here, before anybody can use it: it would write to where the parent prepares its next
@@ -62,8 +63,14 @@ static void fork_before(void) {
       FORK_AT(shared_at(k, i));
       mu_lock(shared_at(k, i));
     }
+#if defined(FIBERS) && defined(__APPLE__)
+  atomic_store(&g_copier, (uintptr_t)pthread_self());
+#endif
 }
 static void fork_after(void) {
+#if defined(FIBERS) && defined(__APPLE__)
+  atomic_store(&g_copier, 0);
+#endif
   for (size_t k = KINDS; k-- > 0;)
     for (size_t i = g_shared[k].n; i-- > 0;) mu_unlock(shared_at(k, i));
   FORKED();
@@ -121,17 +128,15 @@ static void groups_forked(void) {
     in->io->live = 1;
     t->next = t->prev = NULL;
     t->waits = NULL;
+#ifdef FIBERS
+    t->inner = NULL; /* nobody waits there any more, and nobody needs to be told */
+#endif
   }
   for (group *g = t_group; g; g = g->below)
     if (g != in) group_here(g);
 }
 /* `PLAIN`: on macOS it may lie on a tray by now, and that is all that a sanitizer has against it. */
-static PLAIN void task_left(task *t) {
-  wake_left(atomic_exchange(&t->wake_fd, -1));
-#ifdef FIBERS
-  if (t != t_task && t->fib) atomic_store(&t->fib->loose, 0); /* nobody takes it along who sends it something (`fiber_fetch`) */
-#endif
-}
+static PLAIN void task_left(task *t) { wake_left(atomic_exchange(&t->wake_fd, -1)); }
 /* What is open keeps nothing that the parent waits with. On macOS a kqueue does not come along at all, and its number goes to what
  * the child opens next, which must not be closed with the thing that had it. What another thread was just closing is closed here:
  * nobody else would. */
@@ -169,6 +174,7 @@ static void fork_child(void) {
   things_forked();
   prints_forked();
 #ifdef FIBERS
+  chans_forked();
   rings_forked();
   held_forked();
   g_watched = NULL;
@@ -325,6 +331,7 @@ void pion_aio_test_worn(int64_t h) {
   if (!t_task) return;
 #ifdef FIBERS
   if (t_task->fib) (void)(pthread_mutex_trylock)(&atomic_load(&t_task->fib->on)->mu); /* once for the child and the child of that */
+  memset(&t_task->inner, 0xA5, sizeof t_task->inner);
 #endif
   memset(&t_task->next, 0xA5, sizeof t_task->next);
   memset(&t_task->prev, 0xA5, sizeof t_task->prev);

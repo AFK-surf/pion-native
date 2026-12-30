@@ -543,12 +543,19 @@ static int32_t next_bitmap(reader_t *r, const pion_ffmpeg_slot_t *slot, bitmap_s
 // To the very first packet. FFmpeg's seek goes to the first keyframe of the pictures, and subtitles may lie before that.
 static int32_t rewind_input(reader_t *r) {
     forget_end(r);
+    // An AVI has it in the index where the first one is, and their own clock, which may begin at any number. Opened again it would come
+    // by its text once more, and lose one behind that (pion_ffmpeg_avi_once.h).
+    const AVIndexEntry *first = is_avi(r) ? avformat_index_get_entry(r->fmt->streams[r->bitmaps->stream], 0) : NULL;
+    if (first != NULL && avformat_seek_file(r->fmt, r->bitmaps->stream, INT64_MIN, first->timestamp, first->timestamp, AVSEEK_FLAG_ANY) >= 0) {
+        return 0;
+    }
     if (!is_container(r, "matroska") && !is_avi(r)) {
         int rc = (r->fmt->iformat->flags & AVFMT_NO_BYTE_SEEK) == 0 ? avformat_seek_file(r->fmt, -1, 0, 0, 0, AVSEEK_FLAG_BYTE) : -1;
         rc = rc < 0 ? avformat_seek_file(r->fmt, -1, INT64_MIN, r->start_us, INT64_MAX, 0) : rc;
         return rc < 0 ? status_of(rc) : 0;
     }
-    // These know no way there but to open the file again. That of AVI goes on behind a jump to a byte as if it were still where it was.
+    // These know no way there but to open the file again: Matroska, and an AVI without an index. That one goes on behind a jump to a byte
+    // as if it were still where it was.
     AVFormatContext *again = avformat_alloc_context();
     if (again == NULL) {
         return PION_FFMPEG_E_NOMEM;

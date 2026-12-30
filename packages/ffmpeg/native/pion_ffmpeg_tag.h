@@ -136,7 +136,7 @@ static int64_t codec_tag_of_fmt(const AVFormatContext *fmt, int32_t index, uint8
         return PION_FFMPEG_E_BAD_ARG;
     }
     uint32_t tag = fmt->streams[index]->codecpar->codec_tag;
-    if (tag == 0) {
+    if (tag == 0 || tag == AVI_MET) {
         *out = NULL;
         return 0;
     }

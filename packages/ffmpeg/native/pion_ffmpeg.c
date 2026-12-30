@@ -2909,6 +2909,8 @@ typedef struct reader {
     int avi_next; // index of the next picture during a straight read
     int64_t avi_first; // position of the picture FFmpeg dated at zero on opening
     int64_t avi_gap[64]; // of each of the first 64 streams: empty picture chunks counted a second time after a seek
+    int avi_jumped; // what FFmpeg gives only once may be behind the reader, which did not see it
+    struct avi_colours *avi_colours[64]; // of each of the first 64 streams, for `avi_colour`; NULL = it asked for none yet
     struct avi_order *avi; // packets that wait until it is known when their pictures are shown (pion_ffmpeg_avi.h); NULL = none ever did
     int mov_rewind; // 0: usual seek, -1: note the first packet, >0: its stream index plus one
     int video_multi_edit; // 1 = MOV/MP4 video track has >=2 non-empty `elst` entries, 0 = single-piece, -1 = unknown
@@ -2979,6 +2981,7 @@ static int read_any(reader_t *r, AVPacket *pkt);
 static int read_whole(reader_t *r, AVPacket *pkt);
 static int is_half(const reader_t *r, const AVPacket *pkt);
 static void forget_end(reader_t *r);
+static int64_t avi_begins_us(AVStream *st);
 static int is_unread(const reader_t *r, int index);
 static uint64_t stream_bit(int index) { return index < 64 ? UINT64_C(1) << index : 0; }
 static void learn_reach(reader_t *r);
@@ -3226,17 +3229,30 @@ static void avi_time(reader_t *r, AVPacket *pkt) {
     }
 }
 
+#include "pion_ffmpeg_avi_once.h"
+
 // The next packet, as the demuxer gives it.
 static int read_raw(reader_t *r, AVPacket *pkt) {
     COUNT_READ();
     int rc = av_read_frame(r->fmt, pkt);
+    while (rc >= 0 && avi_is_text(r, pkt)) {
+        av_packet_unref(pkt);
+        COUNT_READ();
+        rc = av_read_frame(r->fmt, pkt);
+    }
     if (rc >= 0) {
+        rc = avi_colour(r, pkt);
+        if (rc < 0) {
+            av_packet_unref(pkt);
+            return rc;
+        }
         if (r->mov_rewind < 0 && r->went == WENT_NOWHERE && !is_cover(r->fmt->streams[pkt->stream_index])) {
             r->mov_rewind = pkt->stream_index + 1;
         }
         if (pkt->stream_index < 64 && r->avi_gap[pkt->stream_index] != 0 && pkt->dts >= 0) {
             avi_time(r, pkt);
-        } else if (pkt->dts == 0 && pkt->pts == 0 && r->went == WENT_NOWHERE && pkt->stream_index == r->video.index && is_avi(r)) {
+        }
+        if (pkt->dts == 0 && pkt->pts == 0 && r->went == WENT_NOWHERE && pkt->stream_index == r->video.index && is_avi(r)) {
             r->avi_first = pkt->pos;
         }
     }
@@ -3536,6 +3552,9 @@ static void reader_free(reader_t *r) {
 #endif
     forget_seen(r);
     avi_free(r);
+    for (int i = 0; i < 64; i++) {
+        av_free(r->avi_colours[i]);
+    }
     free(r->seen.at);
     free(r->aside.at);
     av_packet_free(&r->pkt);
@@ -4557,6 +4576,7 @@ static int32_t reader_setup(reader_t *r, const int64_t *cfg) {
     r->avi_next = 0;
     r->avi_first = 0;
     memset(r->avi_gap, 0, sizeof(r->avi_gap));
+    r->avi_jumped = 0;
     r->mov_rewind = 0;
     r->video_multi_edit = -1;
     reset_video_edit_jump(r);
@@ -4764,7 +4784,8 @@ static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
             AVCodecParameters *par = r->fmt->streams[i]->codecpar;
             par->video_delay = FFMAX(par->video_delay, waits_by_header(par));
         }
-        rc = WHY(avformat_find_stream_info(r->fmt, NULL));
+        rc = WHY(avi_meet_text(r));
+        rc = rc < 0 ? rc : WHY(avformat_find_stream_info(r->fmt, NULL));
         NET_LOOK(r); // it may have gone to the end of the file and back
     }
     if (rc < 0) {

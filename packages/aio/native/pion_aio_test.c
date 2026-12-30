@@ -3809,11 +3809,17 @@ static int may_be_large(const void *p) {
   fclose(f);
   return may;
 }
-/* Of a batch only what was used takes memory, and not 2 MiB with the first buffer. But what goes past the cache goes faster there, if it is more than a page. */
+/* Of a batch only what was used takes memory, and not 2 MiB with the first buffer. But what goes past the cache goes faster there, if it is more than a page,
+ * and safely since Linux 5.8 (`splits_large_pages`). */
 static void test_large_pages(int64_t io) {
-  static const struct { int32_t size, direct, large; } all[] = {{LARGE, 0, 0}, {LARGE, 1, 1}, {4096, 1, 0}};
-  int none = access("/sys/kernel/mm/transparent_hugepage", F_OK) != 0;
-  for (int i = 0; i < 3; i++) {
+  static const struct { int32_t size, direct, copies, large; } all[] = {{LARGE, 0, 0, 0}, {LARGE, 1, 0, 1}, {LARGE, 1, 1, 0}, {4096, 1, 0, 0}};
+  struct utsname u;
+  int major, minor;
+  IS(uname(&u), 0);
+  CHECK(sscanf(u.release, "%d.%d", &major, &minor) == 2);
+  int none = access("/sys/kernel/mm/transparent_hugepage", F_OK) != 0 || major < 5 || (major == 5 && minor < 8);
+  for (int i = 0; i < 4; i++) {
+    pion_aio_test_copies_large(all[i].copies);
     int64_t f = pion_aio_open_file(io, g_path, (int32_t)strlen(g_path), all[i].direct, 1), b = pion_aio_batch_open(io, 4, all[i].size);
     IS(may_be_large(pion_aio_test_bufs(b)), 0);
     if (f < 0) IS(f, -EINVAL); /* this file system has nothing that goes past the cache */
@@ -3825,6 +3831,7 @@ static void test_large_pages(int64_t io) {
     pion_aio_batch_close(b);
     if (f > 0) pion_aio_close(io, f);
   }
+  pion_aio_test_copies_large(0);
   cut_file(0);
 }
 #endif

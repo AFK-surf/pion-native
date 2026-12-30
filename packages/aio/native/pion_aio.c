@@ -40,6 +40,7 @@
 #include <sys/eventfd.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
+#include <sys/utsname.h>
 #ifndef IOCB_FLAG_RESFD
 #define IOCB_FLAG_RESFD (1 << 0)
 #endif
@@ -4841,11 +4842,26 @@ static int is_taken(const batch *b, int64_t target) {
   return w && w->h == target && w->head[0] >= 0 && b->ops[w->tail[0]].all;
 }
 #ifdef __linux__
+#ifdef PION_AIO_TESTING
+static _Atomic int32_t g_copies_large;
+void pion_aio_test_copies_large(int32_t yes) { atomic_store(&g_copies_large, yes); }
+#define COPIES_LARGE() atomic_load(&g_copies_large)
+#else
+#define COPIES_LARGE() 0
+#endif
+/* Whether the kernel splits a large page that the child of a `fork` has as well, once the program has something written there: since Linux 5.8. Before
+ * that it copied all 2 MiB, and what the disk was just bringing into other buffers there went into the page that the child kept. So a read said that all had
+ * come, and in its buffer lay what was there before. Nothing but the version tells. */
+static int splits_large_pages(void) {
+  struct utsname u;
+  int major = 0, minor = 0;
+  return !COPIES_LARGE() && !uname(&u) && sscanf(u.release, "%d.%d", &major, &minor) == 2 && (major > 5 || (major == 5 && minor >= 8));
+}
 /* What goes past the cache goes straight between the disk and these pages, and the kernel takes hold of each of them: that is most of what a read of 64 KiB
  * costs the processor. Of large ones it needs one. For all else they are of no use, and take memory for what nobody uses (`pion_aio_batch_open`). */
 static void large_pages(batch *b) {
   b->large = 1;
-  if (b->stride > 4096) madvise(b->mem, b->mem_len, MADV_HUGEPAGE);
+  if (b->stride > 4096 && splits_large_pages()) madvise(b->mem, b->mem_len, MADV_HUGEPAGE);
 }
 #endif
 static int64_t submit(batch *b, int32_t kind, int64_t target, int64_t buf, int32_t from, int32_t len, int64_t at, int64_t tag,

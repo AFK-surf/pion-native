@@ -8269,7 +8269,7 @@ static void test_marked_by_name(void) {
   int mine = pion_aio_test_this_thread;
   for (int old = 0; old < 2; old++) {
     pion_aio_test_guard_reset();
-    if (old) pion_aio_test_this_thread = -20000;
+    if (old) pion_aio_test_this_thread = -1;
     int32_t named = atomic_load(&pion_aio_test_named);
     pion_aio_test_unmap(take_stack(1, &low, 1));
     pion_aio_test_this_thread = mine;
@@ -8532,8 +8532,9 @@ static void beside_area(void) {
 }
 /* While one thread opens an area the others take places and give them back. Here it is the same thread, in the middle of that, which
  * it could not do with the lock of the list. Its own stack is then from the new area all the same: nobody might ever use that
- * else, and it would stay. */
+ * else, and it would stay. But where the kernel gives no guard for that one it is from what came back. */
 static void *g_comes_back;
+static int g_gets_none;
 static void gives_meanwhile(int32_t at) {
   char *low, *again;
   if (at != 41) return;
@@ -8547,20 +8548,28 @@ static void gives_meanwhile(int32_t at) {
   CHECK(again == low);
   pion_aio_test_unmap(k);
   g_comes_back = NULL;
+  pion_aio_test_fail_protect = g_gets_none;
 }
 static void area_meanwhile(void) {
-  for (int old = 0; old < 2; old++) {
+  for (int old = 0; old < 3; old++) {
     void *k[3];
     char *low[3];
     pion_aio_test_guard_reset();
     if (old) pion_aio_test_guard_error = EINVAL;
+    g_gets_none = old == 2;
     pion_aio_test_room = 2;
     for (int i = 0; i < 2; i++) CHECK(k[i] = pion_aio_test_next_stack(&low[i]));
     CHECK(low[1] == low[0] + pion_aio_test_span);
     g_comes_back = k[0];
     pion_aio_test_gap(gives_meanwhile);
     CHECK(k[2] = pion_aio_test_next_stack(&low[2]));
-    CHECK(!g_comes_back && low[2] != low[0]);
+    CHECK(!g_comes_back && (low[2] == low[0]) == g_gets_none);
+    pion_aio_test_fail_protect = 0;
+    if (g_gets_none) { /* the next one gets the new area */
+      CHECK(k[0] = pion_aio_test_next_stack(&low[0]));
+      CHECK(low[0] != low[2]);
+      pion_aio_test_unmap(k[0]);
+    }
     pion_aio_test_unmap(k[1]);
     pion_aio_test_unmap(k[2]);
     pion_aio_test_guard_error = 0;

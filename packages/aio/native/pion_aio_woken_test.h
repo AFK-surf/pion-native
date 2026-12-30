@@ -9,7 +9,7 @@ int64_t pion_aio_test_guest_looks(void);
 void pion_aio_test_doze(int64_t ns), pion_aio_test_rob(int32_t yes), pion_aio_test_quick(int32_t yes), pion_aio_test_get_on(int32_t yes);
 void pion_aio_test_second(int64_t ns), pion_aio_test_soon(int64_t *out), pion_aio_test_ready_next(void);
 int32_t pion_aio_test_took_long(void *chan, int32_t yes), pion_aio_test_all_asleep(int64_t io);
-enum { IS_QUICK = 1, IS_LONG };
+enum { IS_QUICK = 1, IS_STEADY, IS_LONG };
 static void computes_for(int64_t us) { for (int64_t end = now_us() + us; now_us() < end;) {} }
 static void gives_way(chan *none) { int64_t v; IS(__wrap_pion_chan_recv_timeout(none, 0, &v), -1); } /* the others go first */
 /* Whoever is quick takes along whom it wakes: so one is called until it says that it is at this thread, and then goes on here to
@@ -256,6 +256,42 @@ static void test_woken_here(int64_t io, int32_t many) {
     pion_rc_dec(g_naps.hold[0]);
   }
 }
+/* One that wakes others in one turn at a thread where turns take long, each while it waits at a thread that has nothing to do. Each of these threads is called once, which takes a call of the system, and
+ * whoever waits there behind that comes along. When all of them were left there one sender with a thousand receivers made such a call for each value, for as long as it never waited itself. */
+static void gets_one_there(fjob *j) {
+  j->a = (int64_t)(uintptr_t)pthread_self();
+  atomic_fetch_add(&g_naps.held, 1);
+  gets_one(j);
+  j->got = 1;
+}
+static int is_first_there(const fjob *j, int i) {
+  for (int k = 0; k < i; k++) if (j[k].a == j[i].a) return 0;
+  return 1;
+}
+static void test_woken_by_one(int64_t io) {
+  fjob j[8];
+  const int others = g_cores - 1;
+  meet(&(fjob){.io = io}); /* so there are all threads */
+  for (int round = 0; round < 2; round++) { /* each turn counts by itself */
+    int there = 0;
+    atomic_store(&g_naps.held, 0);
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i <= others; i++) { j[i] = (fjob){.f = gets_one_there, .io = io, .in = CHAN(1)}; fgo(&j[i]); }
+    UNTIL(atomic_load(&g_naps.held) > others && HERE(ASLEEP) == others); /* so they are at other threads, and two of them at the same one */
+    pion_aio_test_quick(2);
+    const int64_t left = pion_aio_test_left();
+    for (int i = 0; i <= others; i++) {
+      if (!is_first_there(j, i)) continue;
+      IS(__wrap_pion_chan_send(j[i].in, 1), 1);
+      IS((int)(pion_aio_test_left() - left), ++there);
+      UNTIL(j[i].got && HERE(ASLEEP) == others); /* what is left at a thread that has not come yet would stay there, too */
+    }
+    for (int i = 0; i <= others; i++) if (!is_first_there(j, i)) IS(__wrap_pion_chan_send(j[i].in, 1), 1);
+    IS((int)(pion_aio_test_left() - left), there);
+    pion_aio_group_exit();
+    for (int i = 0; i <= others; i++) pion_rc_dec(j[i].in);
+  }
+}
 /* They lie where others get at them until the very switch that has each go on, also where all that stand in line here take so long that nobody may go in front of them:
  * the only other thread is through with its own just as one of these begins to compute, and does all of them meanwhile. */
 enum { THAT_WAIT = 16, THAT_COMPUTE = 6 };
@@ -448,6 +484,127 @@ static void tells_two(fjob *j) {
 static void has_turns(fjob *j) {
   for (int turns = 0; turns < 200 || atomic_load(&g_turns.rounds) < 200; turns++) gives_way(j->in);
   atomic_store(&g_turns.over, 1);
+}
+/* Where turns take long each that is woken had better have a thread for itself, so it is left at its own one. But that one is called once at most in a turn, and has what is left there behind that as well (L) until it
+ * comes. Whoever is woken there then comes along with one that is quick, and nobody has to be called for each. That holds for each turn by itself, and one that wakes the same task again and again does not wake
+ * many: that one keeps its thread. Its own tasks lie in the ring, as ever, and so does nothing in a hand with seats in two Ios.
+ *
+ * With a steady one they come along as well, but each lies in the ring, also where turns are short: in its hand they would wait for as long as it computes. The one that looks for such tasks is called for them once in a turn (C), if it sleeps until its
+ * next look. One that goes on for long leaves each at its thread, and calls that one for each. And whoever looks
+ * by itself had better sleep the next time if it would come along then (S; with a steady one, or a quick one whose turns take long, M, if it can: `test_woken_stays`). What belongs
+ * to an Io in which the one that wakes it has no seat, or to another guest, never does. */
+int32_t pion_aio_test_woken_apart(int32_t pace, int32_t slow, int32_t ios, int32_t there, int32_t kinds, int32_t late, int32_t n, char *out);
+static void test_woken_apart(void) {
+  enum { ELSEWHERE = 0, ANOTHERS = -1 }; /* of `ios` */
+  static const struct { int pace, slow, ios, there, kinds, late; const char *is; } of[] = {
+    {IS_QUICK, 0, 1, 3, 3, 0, "HHHHHHHH"}, {IS_QUICK, 1, 1, 3, 3, 0, "TTTHHHHH"}, {IS_QUICK, 1, 1, 3, 3, 1, "TTTLLLLL"}, {IS_QUICK, 0, 1, 3, 3, 2, "HHHHHHHH"},
+    {IS_QUICK, 1, 1, 3, 3, 2, "LLLTTTHH"}, {IS_QUICK, 1, 1, 1, 8, 0, "THHHHHHH"}, {IS_QUICK, 1, 1, 1, 8, 1, "TLLLLLLL"}, {IS_QUICK, 1, 1, 1, 1, 0, "TTTTTTTT"},
+    {IS_QUICK, 1, 1, 2, 1, 0, "TTHHHHHH"}, {IS_QUICK, 1, 2, 3, 3, 0, "TTTTTTTT"}, {IS_QUICK, 1, 2, 3, 3, 1, "TTTLLLLL"}, {IS_QUICK, 0, 1, 0, 8, 0, "HHHHHHHH"},
+    {IS_QUICK, 1, 1, 0, 8, 0, "CCCCCCCC"}, {IS_QUICK, 1, 1, 0, 1, 0, "CCCCCCCC"},
+    {IS_STEADY, 0, 1, 3, 3, 0, "CRRRRRRR"}, {IS_STEADY, 1, 1, 3, 3, 0, "TTTCRRRR"}, {IS_STEADY, 1, 1, 3, 3, 1, "TTTLLLLL"}, {IS_STEADY, 1, 2, 3, 3, 0, "TTTTTTTT"},
+    {IS_STEADY, 0, 1, 0, 8, 0, "CRRRRRRR"}, {IS_STEADY, 1, 1, 0, 8, 0, "CRRRRRRR"},
+    {IS_LONG, 0, 1, 3, 3, 0, "TTTTTTTT"}, {IS_LONG, 0, 1, 3, 3, 1, "TTTLLLLL"}, {IS_LONG, 1, 1, 3, 3, 0, "TTTTTTTT"}, {IS_LONG, 0, 1, 0, 8, 0, "CCCCCCCC"},
+    {IS_QUICK, 0, 1, 3, 3, 3, "SSSSSSSS"}, {IS_QUICK, 1, 1, 3, 3, 3, "FFFFFFFF"}, {IS_STEADY, 0, 1, 3, 3, 3, "MMMMMMMM"}, {IS_STEADY, 1, 1, 3, 3, 3, "FFFFFFFF"}, {IS_LONG, 0, 1, 3, 3, 3, "FFFFFFFF"},
+    {IS_QUICK, 0, 1, 3, 3, 4, "HHHSSSSS"}, {IS_QUICK, 1, 1, 3, 3, 4, "TTTMMMMM"}, {IS_STEADY, 1, 1, 3, 3, 4, "TTTMMMMM"}, {IS_LONG, 0, 1, 3, 3, 4, "TTTFFFFF"},
+    {IS_STEADY, 0, ELSEWHERE, 3, 3, 0, "TTTTTTTT"}, {IS_STEADY, 0, ELSEWHERE, 3, 3, 3, "FFFFFFFF"}, {IS_STEADY, 0, ANOTHERS, 3, 3, 0, "TTTTTTTT"}, {IS_STEADY, 0, ANOTHERS, 3, 3, 3, "FFFFFFFF"},
+  };
+  for (int k = 0; k < (int)(sizeof of / sizeof *of); k++) {
+    char is[9];
+    const int32_t same = pion_aio_test_woken_apart(of[k].pace, of[k].slow, of[k].ios, of[k].there, of[k].kinds, of[k].late, 8, is);
+    if (getenv("SHOW") || strcmp(is, of[k].is)) fprintf(stderr, "case %d: %s, to be %s\n", k, is, of[k].is);
+    IS(strcmp(is, of[k].is), 0);
+    IS(same, 1);
+  }
+}
+/* Whom a steady task wakes had better sleep, since it comes along then. But a wait with a limit, one with a group open, one of a task that is bound (`pion_aio_stay`) or never leaves its thread, the
+ * body of a group, and all of an Io in which the one that wakes them has no seat go on where they began. So these look on, or each value would take a call of the system. What the last wait was like does
+ * not matter for that: here it stayed each time, or it would have come along at once. */
+enum { MOVABLE, BY_LIMIT, BY_GROUP, BY_BOUND, BY_ONE }; /* what keeps it at its thread; `BY_ONE`: its Io has no other */
+typedef struct { int64_t io, one; chan *c; int first, then, body, looked; _Atomic int64_t at; } waits_two;
+static void waits_so(waits_two *w, int64_t io, int way) {
+  int64_t v;
+  int32_t looked = pion_aio_test_looked();
+  if (way == BY_GROUP) IS(pion_aio_group_enter(io), 0);
+  if (way == BY_BOUND) pion_aio_stay(1);
+  IS(way == BY_LIMIT ? __wrap_pion_chan_recv_timeout(w->c, 60000, &v) : __wrap_pion_chan_recv(w->c, &v), 1);
+  if (way == BY_BOUND) pion_aio_stay(-1);
+  if (way == BY_GROUP) pion_aio_group_exit();
+  w->looked = pion_aio_test_looked() - looked;
+}
+static void waits_after(fjob *j) { waits_so((waits_two *)(uintptr_t)j->a, j->io, MOVABLE); }
+static void waits_twice(fjob *j) {
+  waits_two *w = (waits_two *)(uintptr_t)j->a;
+  waits_so(w, j->io, w->first);
+  if (w->then != BY_ONE) { waits_so(w, j->io, w->then); return; }
+  fjob k = {.f = waits_after, .io = w->one, .a = j->a}; /* another task, at the same thread */
+  IS(pion_aio_group_enter(w->one), 0);
+  fgo(&k);
+  pion_aio_group_exit();
+}
+static void *stays_or_goes(void *p) { /* a new thread: it has not looked on in vain yet */
+  waits_two *w = p;
+  fjob j = {.f = waits_twice, .io = w->io, .a = (int64_t)(uintptr_t)w};
+  IS(pion_aio_group_enter(w->io), 0);
+  if (w->body) waits_twice(&j);
+  else fgo(&j);
+  pion_aio_group_exit();
+  return NULL;
+}
+static void wakes_twice(fjob *j) { /* a steady one, at a thread that may run each task of its Io: so it is no guest's */
+  waits_two *w = (waits_two *)(uintptr_t)j->a;
+  atomic_store(&w->at, this_thread());
+  for (int n = 1; n <= 2; n++) {
+    until_waits(n);
+    pion_aio_test_quick(3);
+    IS(__wrap_pion_chan_send(w->c, n), 1);
+  }
+}
+static void test_woken_stays(int64_t io) {
+  static const struct { int first, then, body, other, looks; } of[] = {
+    {BY_LIMIT, BY_LIMIT, 0, 0, 1}, {BY_LIMIT, MOVABLE, 0, 0, 0}, {BY_LIMIT, BY_GROUP, 0, 0, 1}, {BY_LIMIT, BY_BOUND, 0, 0, 1}, {BY_LIMIT, BY_ONE, 0, 0, 1},
+    {BY_GROUP, BY_GROUP, 0, 0, 1}, {BY_GROUP, MOVABLE, 0, 0, 0}, {BY_BOUND, BY_BOUND, 0, 0, 1}, {BY_BOUND, MOVABLE, 0, 0, 0},
+    {MOVABLE, MOVABLE, 1, 0, 1}, {MOVABLE, MOVABLE, 0, 1, 1},
+  };
+  int64_t other = pion_aio_open(PION_AIO_FIBERS, 10), one = (pion_aio_open)(PION_AIO_FIBERS, 10, 1);
+  pion_aio_test_beside(2);
+  for (int k = 0; k < (int)(sizeof of / sizeof *of); k++) {
+    waits_two w = {.io = of[k].other ? other : io, .one = one, .c = CHAN(1), .first = of[k].first, .then = of[k].then, .body = of[k].body};
+    fjob j = {.f = wakes_twice, .io = io, .a = (int64_t)(uintptr_t)&w};
+    pthread_t t;
+    watch_waits();
+    IS(pion_aio_group_enter(io), 0);
+    fgo(&j);
+    UNTIL(atomic_load(&w.at)); /* at another thread, since this one computes */
+    CHECK(atomic_load(&w.at) != this_thread());
+    pion_aio_test_get_on(1); /* nobody takes the one that lies there */
+    CHECK(!pthread_create(&t, NULL, stays_or_goes, &w));
+    CHECK(!pthread_join(t, NULL));
+    pion_aio_group_exit();
+    pion_aio_test_get_on(0);
+    pion_aio_test_gap(NULL);
+    if (getenv("SHOW") || w.looked != of[k].looks) fprintf(stderr, "case %d: it looked on %d times, to be %d\n", k, w.looked, of[k].looks);
+    IS(w.looked, of[k].looks);
+    pion_rc_dec(w.c);
+  }
+  pion_aio_test_beside(0);
+  IS(pion_aio_shutdown(other), 0);
+  IS(pion_aio_shutdown(one), 0);
+}
+/* How long a task goes on behind a wake is measured over a few of its calls together. One is quick if all of these take less than the limit. One that wakes somebody again and again and computes for a little less than that before each is
+ * steady, however many calls it takes until that is known, and one that computes for longer than that each time is neither. Nor is one that wakes two right after each other and then computes for 1 ms. */
+int32_t pion_aio_test_pace(int32_t calls, int64_t each, int64_t last);
+static void test_woken_pace(void) {
+  static const struct { int pace, each, from, to; } of[] = {{IS_QUICK, 200, 0, 5}, {IS_QUICK, 750, 0, 0}, {IS_STEADY, 750, 1, 5}, {IS_LONG, 1250, 0, 5}};
+  for (int k = 0; k < (int)(sizeof of / sizeof *of); k++) {
+    for (int calls = of[k].from; calls <= of[k].to; calls++) {
+      for (int round = 1, is = 0; is != of[k].pace; round++) { /* it may seem to take longer, never shorter */
+        SAY_WHY(round == 100000, "one that makes %d calls with %d before each had pace %d\n", calls, of[k].each, is);
+        is = pion_aio_test_pace(calls, of[k].each, of[k].each);
+        CHECK(is >= of[k].pace);
+      }
+    }
+  }
+  IS(pion_aio_test_pace(1, 0, 200000), IS_LONG);
 }
 int32_t pion_aio_test_two_rings(void);
 static void test_woken_two_rings(void) { IS(pion_aio_test_two_rings(), 2); }
@@ -1956,6 +2113,8 @@ static void test_woken_order(int64_t own) {
   RUN(test_woken_places());
   RUN(test_woken_rows());
   RUN(test_woken_gives_way());
+  RUN(test_woken_apart());
+  RUN(test_woken_pace());
   RUN(test_woken_giver(own));
   RUN(test_woken_marks(own));
   RUN(test_woken_rested(own));
@@ -1978,7 +2137,9 @@ static void test_woken(int64_t io) {
   RUN(test_woken_beside(io, 0));
   RUN(test_woken_beside(io, 1));
   RUN(test_woken_left(io));
+  if (!LINUX_HAS_IT) RUN(test_woken_by_one(io));
   RUN(test_woken_calm(io, 1));
+  RUN(test_woken_stays(io));
   RUN(test_woken_slower(io, 0));
   RUN(test_woken_slower(io, 400));
   if (!LINUX_HAS_IT) RUN(test_woken_slow_turns(io, 1));

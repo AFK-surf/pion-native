@@ -142,12 +142,13 @@ static void fiber_arrived(sched *s, fiber *f) {
   here_add(s, f);
   s->lap.since = 0; /* with more to do than what it measured so far */
 }
-/* `f` waits at another thread, and a task of this one wakes it: if that one is quick, `f` goes on here, next. So two that talk
- * to each other are at one thread from then on, and none has to be told of anything, which takes several times as long as all
- * that such two do in between. Where that would be too many for one thread those with nothing to do take some again
+/* `f` waits at another thread, and a task of this one wakes it: if that one is quick, `f` goes on here, next, and if it is steady, `f`
+ * lies in the ring here. So two that talk to each other are at one thread from then on, and none has to be told of anything, which
+ * takes several times as long as all that such two do in between. Where that would be too many for one thread those with nothing to do take some again
  * (`woken_look`). If the one that wakes it goes on for long after that, or did not show yet that it does not, both are better
  * off with a core for each: then `f` goes on at its own thread, if that has nothing to do (`rests`), and else it lies in the
- * ring here, for whoever comes first.
+ * ring here, for whoever comes first. Where turns take long it is left there by a quick one, too, while that thread was called
+ * and did not come yet: it finds `f` as it comes, and need not look for what lies here.
  *
  * Whoever wakes one has taken it out of what it waited in, so nobody else does. It has no time in its thread's heap and
  * nothing in its ring (`roams`), and with `loose` it is off its stack. So all that its thread still knows of it is `here`. */
@@ -158,15 +159,19 @@ static int left_there(sched *from, fiber *f) { /* with the `mu` of that thread, 
 }
 static __attribute__((noinline)) int fiber_fetch(sched *s, fiber *f, io_t **call, int calm) {
   sched *from = f->on;
-  int quick = is_quick(s) || MOVE_ALL(), how = NOT_ALONG;
-  pace_from(s);
+  const int pace = MOVE_ALL() ? QUICK_ONE : s->cur->pace, along = MOVE_ALL() || comes_along(s, f), slow = s->slow && !MOVE_ALL();
+  int how = NOT_ALONG;
+  pace_from(s, f);
   if (!atomic_load_explicit(&f->loose, memory_order_acquire)) return NOT_ALONG; /* it may still run, or it has to stay */
   seat *v = seat_in(s, f->of->io);
   if (!v || !may_run(v, f)) return NOT_ALONG;
   POST_GAP();
   lock_soon(&from->mu);
   if (!atomic_load_explicit(&f->loose, memory_order_relaxed)) {} /* a cancel was first, and it goes on there */
-  else if (!quick && !calm && atomic_load(&from->rests)) how = left_there(from, f);
+  else if (!calm && atomic_load(&from->rests) && (!along || (slow && atomic_load(&from->posted)))) {
+    how = left_there(from, f);
+    if (how == TO_TELL) atomic_store_explicit(&from->told_in, this_turn(s), memory_order_relaxed);
+  }
   else if (woken_room(v, f->is_long)) { /* else it need not wait here behind so many */
     here_left(from, f);
     atomic_store_explicit(&f->loose, 0, memory_order_relaxed);
@@ -183,7 +188,7 @@ static __attribute__((noinline)) int fiber_fetch(sched *s, fiber *f, io_t **call
 #ifdef PION_AIO_TESTING
   atomic_fetch_add(&g_pulled, 1);
 #endif
-  *call = quick && !calm && !f->is_long ? soon_put(s, f) : woken_lay(s, f, !calm);
+  *call = along && pace == QUICK_ONE && !calm && !f->is_long ? soon_put(s, f) : woken_ring(s, f, pace, calm);
   return ALONG;
 }
 /* The running task wakes `f`, which waits for another task (`roams`), here or at another thread. 1: it goes on here, and

@@ -4215,7 +4215,7 @@ int32_t pion_aio_group_enter(int64_t h) {
  * this one to sleep and to be woken. 1: they are all over. */
 #define TAIL_NS 3000
 static __attribute__((noinline)) int group_looks(const group *g) {
-  if (!may_look_on(-1)) return 0;
+  if (!may_look_on(-1, 1)) return 0;
   mu_unlock(&g->io->lock);
   for (int64_t end = now_ns() + TAIL_NS; __atomic_load_n(&g->live, __ATOMIC_RELAXED) > 0 && now_ns() < end;)
     for (int i = 0; i < 8; i++) relax();

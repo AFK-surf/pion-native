@@ -305,15 +305,18 @@ struct sched {
   int32_t talks;                /* one of its tasks waited for another one, or woke one: see `sched_talks` */
   int64_t switches, enters;     /* others read the first, see `SWITCHES`; and from `NUMBER_AT` on in `enters`: its number */
   int64_t since;                /* while that is measured: when the running task woke somebody, see `pace_of` */
-  int32_t calls;
+  int32_t calls;                /* so many calls it went on behind since then */
   int32_t slow;                 /* turns took long here of late, on average, see `are_slow` */
   int32_t doubts;               /* so many of the next ones that go in front are measured, see `turns_over` */
+  uint32_t again;               /* so many times a task went on behind a wait without a switch, see `this_turn` */
   int64_t looked_at;            /* when one of its tasks read the clock last, see `soft_from` */
   int64_t turns_at, turns_from, slept; /* where those are counted from, when that was, and how long since then no task ran */
   int64_t share_at;             /* `sched_share` is due once so many `switches` are over, or sooner where `soon_seen` says so */
   int64_t door;                 /* `let_in` clients were taken since this one of the `switches` */
   int32_t let_in;
   uint32_t as, base;            /* whose counts are this thread's now, see `fiber.as`; what 0 stands for there: 0, its own, or the `tid` lent to it (`aside.as`), or that of a task which goes on here without its others */
+  uint32_t woke_last;           /* which task was woken here last while turns take long, see `is_slow` */
+  uint32_t called_in;           /* the turn here in which a steady task had somebody called last, see `woken_ring` */
   fiber *left;                  /* the one that stopped last, until the next one is on its own stack */
   pthread_mutex_t mu;           /* of `here`, `rests` and `robbed`: others may take a task from here (`fiber_fetch`, `soon_rob`) or leave one. A leaf */
   struct {
@@ -353,6 +356,7 @@ struct sched {
   _Atomic int64_t let_go_in;    /* the `switches` when one of its tasks last let go of a lock for which somebody waits, else -1 */
   _Atomic int64_t called_at;    /* since when there is one of `called`, or when the last one of them came */
   _Atomic int64_t late_at;      /* the `switches` when somebody saw that one that was called does not come, else -1 */
+  _Atomic uint64_t told_in;     /* the turn at another thread (`this_turn`) in which a task called this one last, for one that waits here: see `is_slow` */
 #ifdef PION_AIO_TESTING
   int64_t asks_told;            /* so many of `enters` because `soon_seen` said so (`sched_turn`) */
   int32_t looks_told;           /* so many looks at which it did, see `pion_aio_test_long` */
@@ -747,6 +751,11 @@ static inline __attribute__((always_inline)) void sched_talks(sched *s) {
  * what it lets go of then belongs to this thread (`in_release`), and nothing tells any more where else it might go on. */
 static inline __attribute__((always_inline)) int would_loose(const fiber *f) { return f->roams == 2 && f->as && f->of && !f->g; }
 static int may_loose(const fiber *f) { return would_loose(f) && !f->stays; }
+/* The same as it begins to wait: whether it goes on at this thread, whoever wakes it. `stays`: this wait lets it go nowhere anyway (`roams`). */
+static int stays_here(int stays) {
+  const fiber *f = t_sched->cur;
+  return stays || !f->as || t_group || f->stays;
+}
 #ifdef HELD
 static __attribute__((noinline)) int still_stays(sched *s, fiber *f) {
   s->nstays += f->stays - f->counted;
@@ -765,24 +774,31 @@ static inline __attribute__((always_inline)) void fiber_leaves(sched *s, fiber *
   fp_of(s, to);
   if (!over && !STILL_STAYS(s, me) && would_loose(me)) { s->left = me; sched_talks(s); }
 }
-/* How long a task goes on once it has woken somebody, until it uses a `Channel` again or stops.
- * Below QUICK_NS whom it wakes may well wait for that, and comes along (`fiber_along`). Reading the clock costs a fifth of all
- * that two do who only talk to each other: so once a task is known to be quick that is measured after 1, 2, 4 wakes, and
- * then after each 64th. */
-enum { UNKNOWN, QUICK_ONE, LONG_ONE };
+/* How long a task goes on once it has woken somebody, until it uses a `Channel` again or stops. Where it goes on behind such calls a few of them are taken together (`pace_on`), for one that wakes two right after each
+ * other and then computes for 1 ms is not quick.
+ *
+ * - All of that took less than QUICK_NS: it is quick. Whom it wakes may well wait for that, and comes along (`fiber_along`), into the hand of this thread.
+ * - Only the mean from one call to the next did: it is steady, as one that computes for 2 us and wakes one, over and over. To have another thread go on with something takes longer than what it does itself in between, so
+ *   whom it wakes comes along, too. But it lies in the ring at once (`woken_ring`): in the hand it had to wait for as long as this one computes, and so had whom that one wakes, and so on.
+ * - Else it goes on for long, and both are better off with a thread for each.
+ *
+ * Reading the clock costs a fifth of all that two do who only talk to each other: so once a task is known to be quick that is measured after 1, 2, 4 wakes, and then after each 64th. */
+enum { UNKNOWN, QUICK_ONE, STEADY_ONE, LONG_ONE };
 #define PACE_MOST 64
 static __attribute__((noinline)) void pace_of(sched *s) {
   fiber *me = s->cur;
-  int quick = now_ns() - s->since < QUICK_NS;
+  const int64_t took = now_ns() - s->since;
+  const int quick = took < QUICK_NS;
   s->since = 0;
   me->step = !quick ? 0 : me->pace != QUICK_ONE ? 1 : me->step < PACE_MOST ? 2 * me->step : PACE_MOST;
   me->due = me->step;
-  me->pace = quick ? QUICK_ONE : LONG_ONE;
+  me->pace = quick ? QUICK_ONE : took < (int64_t)QUICK_NS * (s->calls + 1) ? STEADY_ONE : LONG_ONE;
 }
 /* The running task waited and goes on, with no switch in between: for what turns take (`turns_over`) that is one too. And `soft_turn` saw it begin before that
  * wait, which is none of the task's own time. */
 static void same_turn(sched *s) {
   s->turns_at--;
+  s->again++;
   SHARE_AT(s, SHARED_AT(s) - 1);
   if (t_task) t_task->turn = (uint32_t)s->switches - 1;
 }
@@ -2532,6 +2548,7 @@ static char *area_stack(area **from, int32_t n, int together) {
       a = area_open(n);
       pthread_mutex_lock(&g_area_lock);
       if (a) area_add(a); /* this stack is from there also when a place came back meanwhile: an area that nobody uses would stay */
+      else a = g_areas; /* the kernel gave none, but a place that came back will do */
     }
   }
   char *m = NULL;

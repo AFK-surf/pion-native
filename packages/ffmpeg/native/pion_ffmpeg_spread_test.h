@@ -44,11 +44,31 @@ static void unsay(const char *path, int how) {
 }
 
 // The file with the packets of a stream, the `nth` of its film. Several films have the same, which is made once.
-static const char *made_of(const strand_t *of, int nth, char *path) {
-    char name[80], names[128] = "mp4\0\0mpeg4\0";
+static const char *strand_path(const strand_t *of, int nth, char *path) {
+    char name[80];
     const char *with = of->with == NULL ? "" : of->with;
     snprintf(name, sizeof(name), "strand-%llx-%d-%d.mp4", (unsigned long long)sum_of((const uint8_t *)with, (int)strlen(with)), of->n, nth > 0);
-    if (access(at(path, name), F_OK) == 0) {
+    return at(path, name);
+}
+
+static const char *made_of(const strand_t *of, int nth, char *path) {
+    char names[128] = "mp4\0\0mpeg4\0";
+    const char *with = of->with == NULL ? "" : of->with;
+    if (access(strand_path(of, nth, path), F_OK) == 0) {
+        return path;
+    }
+    if (of->with == NULL) {
+        int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0,
+                                                                        [PION_FFMPEG_WCFG_CELLS] = RATE, 2, 0};
+        static int16_t pcm[1152 * 2];
+        int64_t w = writer(path, NAMES("mp4\0\0\0\0\0mp2\0"), cfg);
+        CHECK(w > 0);
+        for (int k = 0; k < of->n + 2; k++) {
+            sound(pcm, k * 1152, 1152);
+            EQ(pion_ffmpeg_writer_audio(w, 0, (uint8_t *)pcm, sizeof(pcm)), 0);
+        }
+        EQ(pion_ffmpeg_writer_finish(w), 0);
+        EQ(pion_ffmpeg_writer_close(w), 0);
         return path;
     }
 #if !WITH_TSAN
@@ -57,10 +77,9 @@ static const char *made_of(const strand_t *of, int nth, char *path) {
         return path;
     }
 #endif
-    const int len = 13 + snprintf(names + 12, sizeof(names) - 20, "%s", with), sound = of->with == NULL;
+    const int len = 13 + snprintf(names + 12, sizeof(names) - 20, "%s", with);
     memcpy(names + len, "mp2\0", 5);
-    make_frames_wh(path, names, len + 5, 2000000, sound ? of->n * of->ms / PICTURE_MS + 2 : of->n, sound ? 16 : nth == 0 ? W : VIDEO_WIDE,
-                   sound ? 16 : nth == 0 ? H : 32);
+    make_frames_wh(path, names, len + 5, 2000000, of->n, nth == 0 ? W : VIDEO_WIDE, nth == 0 ? H : 32);
     return path;
 }
 
@@ -76,7 +95,7 @@ static void make_spread(const char *path, const strand_t *list, int how) {
         AVFormatContext *in = NULL;
         EQ(avformat_open_input(&in, made_of(of, s, from), NULL, NULL), 0);
         CHECK(avformat_find_stream_info(in, NULL) >= 0);
-        const AVStream *its = in->streams[sound];
+        const AVStream *its = in->streams[0];
         AVStream *st = avformat_new_stream(out, NULL);
         CHECK(st != NULL && avcodec_parameters_copy(st->codecpar, its->codecpar) >= 0);
         st->codecpar->codec_tag = 0;
@@ -86,7 +105,7 @@ static void make_spread(const char *path, const strand_t *list, int how) {
         for (int k = 0; k < of->n;) {
             AVPacket *pkt = av_packet_alloc();
             CHECK(pkt != NULL && av_read_frame(in, pkt) >= 0 && n < (int)(sizeof(all) / sizeof(all[0])));
-            if (pkt->stream_index != sound) {
+            if (pkt->stream_index != 0) {
                 av_packet_free(&pkt);
                 continue;
             }
@@ -257,6 +276,14 @@ static void test_spread(void) {
     };
     char film[512];
     for (int i = 0, n = 0; i < (int)(sizeof(films) / sizeof(films[0])); i++) {
+        int any = 0;
+        for (int k = 0; k < 12; k++) {
+            any |= films[i].parts[k / 2].from + films[i].parts[k / 2].to > 0 && takes(PLAIN, n + k, 5);
+        }
+        if (!any) {
+            n += 12;
+            continue;
+        }
         make_spread(at(film, "spread.mkv"), films[i].list, films[i].how);
         media_t *m = load(film);
         for (int k = 0; k < 12; k++, n++) {
@@ -272,7 +299,7 @@ static void test_spread(void) {
     for (int i = 0; i < 3 * (int)(sizeof(films) / sizeof(films[0])); i++) {
         const strand_t *of = &films[i / 3].list[i % 3];
         if (of->n > 0) {
-            unlink(made_of(of, i % 3, film));
+            unlink(strand_path(of, i % 3, film));
         }
     }
 }

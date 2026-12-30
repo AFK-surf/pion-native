@@ -6,6 +6,7 @@
 
 #include "pion_ffmpeg.h"
 #include "pion_ffmpeg_build.h"
+#include "pion_ffmpeg_check_test.h"
 #include "pion_ffmpeg_share_test.h"
 
 #include <libavformat/avformat.h>
@@ -34,24 +35,6 @@ const char *__tsan_default_suppressions(void);
 const char *__tsan_default_suppressions(void) {
     return "race:libavutil\nrace:libavcodec\nrace:libavfilter\nrace:libavformat\nrace:libswscale\n";
 }
-
-#define CHECK(c)                                                                                                       \
-    do {                                                                                                               \
-        if (!(c)) {                                                                                                    \
-            fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c);                                                    \
-            exit(1);                                                                                                   \
-        }                                                                                                              \
-    } while (0)
-#define EQ(got, want)                                                                                                  \
-    do {                                                                                                               \
-        long long g_ = (long long)(got), w_ = (long long)(want);                                                       \
-        if (g_ != w_) {                                                                                                \
-            char why_[256];                                                                                            \
-            pion_ffmpeg_strerror((int32_t)g_, why_, sizeof(why_));                                                     \
-            fprintf(stderr, "%s:%d: %s = %lld (%s), want %lld\n", __FILE__, __LINE__, #got, g_, why_, w_);             \
-            exit(1);                                                                                                   \
-        }                                                                                                              \
-    } while (0)
 
 #define OPEN(h)                                                                                                        \
     do {                                                                                                               \

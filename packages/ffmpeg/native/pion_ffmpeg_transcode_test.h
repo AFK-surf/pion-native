@@ -1330,7 +1330,7 @@ static void test_transcode_x265(void) {
     at(stats, "t3.txt");
     for (int pass = 1; pass <= 2; pass++) {
         EQ(tc_one(in, 0, 0, (tc_out_t){.path = pass == 1 ? NULL : out, .format = "matroska", .video = "libx265", .w = 128, .bits = 300000, .pass = pass,
-                                       .stats = stats, .video_options = "x265-params=keyint=7:scenecut=0:log-level=none:pools=none:frame-threads=1\n"}), 0);
+                                       .stats = stats, .video_options = "preset=ultrafast\nx265-params=keyint=7:scenecut=0:log-level=none:pools=none:frame-threads=1\n"}), 0);
         int64_t n = 0;
         uint8_t *data = slurp(stats, &n);
         CHECK(av_strnstr((const char *)data, "keyint=7 ", (size_t)n) != NULL);
@@ -1389,6 +1389,9 @@ static void test_transcode_refused(void) {
         {{.path = "/no/such/folder/x.mkv", .video = "ffv1", .audio = "pcm_s16le"}, AVERROR(ENOENT)},
     };
     for (size_t i = 0; i < sizeof(NO) / sizeof(NO[0]); i++) {
+        if (!takes(ASAN, (int)i, 5)) {
+            continue;
+        }
         int32_t st = tc_one(in, 0, 0, NO[i].o);
         if (st != NO[i].why) {
             fprintf(stderr, "refusal %d\n", (int)i);
@@ -1461,7 +1464,7 @@ static void test_transcode_ended(void) {
         }
         int64_t h = pion_ffmpeg_transcode_open(1);
         EQ(tc_output(h, &(tc_out_t){.path = out[0], .video = "ffv1", .audio = "pcm_s16le"}), 0);
-        EQ(tc_output(h, &(tc_out_t){.path = out[1], .video = "mpeg4", .audio = "aac", .audio_options = "aac_coder=fast"}), 0);
+        EQ(tc_output(h, &(tc_out_t){.path = out[1], .video = "mpeg4", .audio = "aac", .audio_options = AAC_QUICK}), 0);
         EQ(tc_input(h, in, 0, 0), 0);
         EQ(tc_start(h, ""), 0);
         if (i % 4 == 0) { // nobody steps: all stands still until it is closed
@@ -1489,7 +1492,7 @@ static void test_transcode_ended(void) {
     for (int i = 0; i < 2; i++) {
         int64_t h = pion_ffmpeg_transcode_open(1);
         EQ(tc_output(h, &(tc_out_t){.path = out[0], .video = "ffv1", .audio = "pcm_s16le"}), 0);
-        EQ(tc_output(h, &(tc_out_t){.path = out[1], .video = "mpeg4", .audio = "aac", .audio_options = "aac_coder=fast"}), 0);
+        EQ(tc_output(h, &(tc_out_t){.path = out[1], .video = "mpeg4", .audio = "aac", .audio_options = AAC_QUICK}), 0);
         EQ(tc_input(h, in, 0, 0), 0);
         EQ(tc_start(h, ""), 0);
         while (i == 1 && pion_ffmpeg_transcode_step(h, 1, info) == 1 && info[0] < 400000) {
@@ -1691,7 +1694,7 @@ static void test_transcode_kinds(void) {
     tc_same_sound(&s, 0, 0, 57600);
     free(s.pcm);
     unlink(out);
-    EQ(tc_one(in, 0, 0, (tc_out_t){.path = at(out, "t2.mp4"), .video = "mpeg4", .index_first = 1, .audio = "aac", .audio_options = "aac_coder=fast"}), 0);
+    EQ(tc_one(in, 0, 0, (tc_out_t){.path = at(out, "t2.mp4"), .video = "mpeg4", .index_first = 1, .audio = "aac", .audio_options = AAC_QUICK}), 0);
     tc_see(out, &s);
     CHECK(s.n == TC_N && s.streams == 2 && s.samples >= 57600);
     free(s.pcm);
@@ -1772,7 +1775,7 @@ static void test_transcode_copied(void) {
             continue;
         }
         at(out, TO[i]);
-        EQ(tc_one(in, 0, 0, (tc_out_t){.path = out, .video = "copy", .audio = i == 5 ? "mp2" : "aac", .audio_options = i == 5 ? NULL : "aac_coder=fast"}), 0);
+        EQ(tc_one(in, 0, 0, (tc_out_t){.path = out, .video = "copy", .audio = i == 5 ? "mp2" : "aac", .audio_options = i == 5 ? NULL : AAC_QUICK}), 0);
         tc_see(out, &s);
         CHECK(s.n == N && s.streams == 2 && s.samples >= SAMPLES - 1152);
         CHECK(s.sar_num * 3 == s.sar_den * 4 || i == 3); // MPEG-TS leaves that to the pictures, and knows no title
@@ -1921,7 +1924,7 @@ static void test_transcode_copied(void) {
 
         // MP4 with no edit list and a 0-delta `stts` duplicate DTS: Transcoder copies cleanly into MP4.
         make_frames(at(dup_mp4, "t2_dup.mp4"),
-                    NAMES("mp4\0\0mpeg4\0\0g=10\nbf=0\nqmax=4\nsc_threshold=1000000000\n\0\0"), 2000000, 40);
+                    NAMES("mp4\0\0mpeg4\0\0g=10\nbf=0\nqmax=4\nsc_threshold=1000000000\n\0" AAC), 2000000, 40);
         dup_dts_stts(dup_mp4);
         EQ(tc_one(dup_mp4, 0, 0, (tc_out_t){.path = out, .video = "copy"}), 0);
         tc_see(out, &s);
@@ -1956,6 +1959,9 @@ static void test_transcode_copied(void) {
         {{.path = out, .format = "webm", .audio = "copy", .maps = {"0:a"}}, PION_FFMPEG_E_CONTAINER},
     };
     for (size_t i = 0; i < sizeof(NO) / sizeof(NO[0]); i++) {
+        if (!takes(ASAN, (int)i, 5)) {
+            continue;
+        }
         int32_t st = tc_one(in, 0, 0, NO[i].o);
         if (st != NO[i].why) {
             fprintf(stderr, "refusal %d\n", (int)i);
@@ -2063,11 +2069,11 @@ static void test_transcode_cut_off(void) {
         const char *name, *names;
         int64_t len;
     } all[] = {
-        {"i.mp4", NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=6\nbf=2\n\0" AAC)},
-        {"f.mp4", NAMES("mp4\0movflags=+frag_keyframe+empty_moov+default_base_moof\n\0mpeg4\0\0g=6\n\0" AAC)},
-        {"i.mkv", NAMES("matroska\0\0mpeg4\0\0g=6\nbf=2\n\0" AAC)},
+        {"i.mp4", NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=6\nbf=2\n\0" AAC_FULL)},
+        {"f.mp4", NAMES("mp4\0movflags=+frag_keyframe+empty_moov+default_base_moof\n\0mpeg4\0\0g=6\n\0" AAC_FULL)},
+        {"i.mkv", NAMES("matroska\0\0mpeg4\0\0g=6\nbf=2\n\0" AAC_FULL)},
         {"i.avi", NAMES("avi\0\0mpeg4\0\0g=6\n\0pcm_s16le\0")},
-        {"i.flv", NAMES("flv\0\0flv\0\0g=6\n\0" AAC)},
+        {"i.flv", NAMES("flv\0\0flv\0\0g=6\n\0" AAC_FULL)},
         {"i.ts", NAMES("mpegts\0\0mpeg2video\0\0g=6\n\0mp2\0")},
     };
     char film[512], broken[512], out[512], apart[512];
@@ -2430,7 +2436,7 @@ static void test_transcode_along(void) {
         tc_out_t o;
         int32_t cues;
     } MIX[] = {{"t2.mkv", "[1:a]anull[a];[0:v]null[v]", {.video = "mpeg4", .audio = "pcm_s16le"}, 2},
-               {"t2.mp4", "[1:a]anull[a];[0:v]null[v]", {.video = "mpeg4", .audio = "aac", .audio_options = "aac_coder=fast"}, 2},
+               {"t2.mp4", "[1:a]anull[a];[0:v]null[v]", {.video = "mpeg4", .audio = "aac", .audio_options = AAC_QUICK}, 2},
                {"t2.mkv", "[1:a]anull[a];[0:v]nullsink", {.audio = "pcm_s16le", .maps = {"[a]", "0:s"}}, 2},
                {"t2.mka", "[1:a]anull[a]", {.audio = "pcm_s16le", .maps = {"[a]"}}, PION_FFMPEG_E_NO_STREAM}};
     for (int i = 0; i < 4; i++) {
@@ -2524,8 +2530,8 @@ static void edit_alone(const char *path, int at_ms, int ms) {
 
 // 40 pictures at 25 a second and no sound, with a keyframe every 12, and B-frames or none.
 static const char *edit_film(char *path, int b_frames) {
-    static const char B[] = "mp4\0\0mpeg4\0\0g=12\nbf=2\nqmax=4\nsc_threshold=1000000000\0\0";
-    static const char P[] = "mp4\0\0mpeg4\0\0g=12\nbf=0\nqmax=4\nsc_threshold=1000000000\0\0";
+    static const char B[] = "mp4\0\0mpeg4\0\0g=12\nbf=2\nqmax=4\nsc_threshold=1000000000\0" AAC;
+    static const char P[] = "mp4\0\0mpeg4\0\0g=12\nbf=0\nqmax=4\nsc_threshold=1000000000\0" AAC;
     char sounding[512];
     int64_t actual = 0;
     make_frames(at(sounding, "t0.mp4"), b_frames ? B : P, sizeof(B), 3500000, 40);
@@ -2694,7 +2700,7 @@ static void test_edit_seam(void) {
 // A cut that ends at an edit seam where the next edit's GOP begins over a second earlier still
 // copies cleanly, and crossing that seam returns `COPY_EDITS` (not `AVERROR_INVALIDDATA`).
 static void test_edit_seam_long_gop(void) {
-    static const char LONG_B[] = "mp4\0\0mpeg4\0\0g=60\nbf=2\nqmax=4\nsc_threshold=1000000000\0\0";
+    static const char LONG_B[] = "mp4\0\0mpeg4\0\0g=60\nbf=2\nqmax=4\nsc_threshold=1000000000\0" AAC;
     char raw[512], in[512], edits[512], out[512];
     int64_t actual = 0;
     make_frames(at(raw, "lg0.mp4"), LONG_B, sizeof(LONG_B), 5000000, 90); // 3.6 s at 25 fps, GOP 2.4 s

@@ -712,11 +712,11 @@ static void test_sets_second(void) {
     for (int i = 0; i < 2 * 2 * 4; i++) {
         const int short_ = i / 8;
         const char *name = WITH_HVCC[i / 2 % 4];
-        uint8_t units[512];
-        int from, size, n = put_second(units, TRANSPARENT, short_, &from, &size);
-        if (takes_hevc(name) == NULL) {
+        if (!takes(short_ ? ASAN : PLAIN, i, 5) || takes_hevc(name) == NULL) {
             continue;
         }
+        uint8_t units[512];
+        int from, size, n = put_second(units, TRANSPARENT, short_, &from, &size);
         go_on(at(film, "film.ts"), (recording_t){.a = whole, .more = units, .n = n});
         EQ(copy_by(i % 2, film, at(to, name)), 0);
         shows_all(to, &all);
@@ -834,26 +834,40 @@ static void test_sets_opened(void) {
     int at_, size;
     const int n = put_second(units, TRANSPARENT, 0, &at_, &size);
     go_on(at(film, "film.ts"), (recording_t){.a = whole, .more = units, .n = n});
-    for (int i = 0; i < 4 * 4 * 2; i++) {
-        const int source = i / 8, target = i / 2 % 4;
-        if (takes_hevc(WITH_HVCC[source]) == NULL || takes_hevc(WITH_HVCC[target]) == NULL) {
+    for (int source = 0; source < 4; source++) {
+        if (takes_hevc(WITH_HVCC[source]) == NULL) {
+            continue;
+        }
+        int any = 0;
+        for (int j = 0; j < 8; j++) {
+            any |= takes_hevc(WITH_HVCC[j / 2]) != NULL && takes(PLAIN, source * 8 + j, 7);
+        }
+        if (!any) {
             continue;
         }
         char name[32];
         snprintf(name, sizeof(name), "first.%s", WITH_HVCC[source] + 5);
         EQ(copy_by(0, film, at(from, name)), 0);
         EQ(headers_with(from, units + at_, size), always || since8);
-        EQ(copy_by(i % 2, from, at(to, WITH_HVCC[target])), 0);
-        shows_all(to, &all);
-        EQ(headers_with(to, units + at_, size), always || (since8 && (target == 2 || (target < 2 && source < 2))));
-        media_t *was = load(from), *is = load(to);
-        EQ(is->n, was->n);
-        for (int k = 0; k < is->n; k++) {
-            CHECK(is->p[k].sum == was->p[k].sum && is->p[k].key == was->p[k].key); // the same packets, with lengths again
+        media_t *was = load(from);
+        for (int j = 0; j < 8; j++) {
+            const int target = j / 2;
+            if (takes_hevc(WITH_HVCC[target]) == NULL || !takes(PLAIN, source * 8 + j, 7)) {
+                continue;
+            }
+            EQ(copy_by(j % 2, from, at(to, WITH_HVCC[target])), 0);
+            shows_all(to, &all);
+            EQ(headers_with(to, units + at_, size), always || (since8 && (target == 2 || (target < 2 && source < 2))));
+            media_t *is = load(to);
+            EQ(is->n, was->n);
+            for (int k = 0; k < is->n; k++) {
+                CHECK(is->p[k].sum == was->p[k].sum && is->p[k].key == was->p[k].key); // the same packets, with lengths again
+            }
+            unload(is);
+            CHECK(unlink(to) == 0);
         }
         unload(was);
-        unload(is);
-        CHECK(unlink(from) == 0 && unlink(to) == 0);
+        CHECK(unlink(from) == 0);
     }
 
     // Such a header by itself: with 1 to 4 bytes for a length, and with a message of which more may come. It stays where start codes
@@ -904,11 +918,14 @@ static void test_sets_opened(void) {
     char with[2][512], rest[512];
     go_on(at(with[0], "with0.ts"), (recording_t){.a = whole, .more = units, .n = n});
     go_on(at(with[1], "with1.ts"), (recording_t){.a = cut, .more = units, .n = n});
-    for (int i = 0; since8 && i < 7 * 4; i++) {
-        const int have = 1 + i / 4, way = i % 4;
-        // The filter of the third way knows the first header alone, and a part with such a layer has its sets in no other place. Since 9.1
-        // it knows them all and puts them among the pictures, where FFmpeg takes them out if the first part has such a layer.
-        if (way == 2 && (have & (since91 ? 1 : 2)) != 0) {
+    for (int have = 1; since8 && have <= 7; have++) {
+        int any = 0;
+        for (int way = 0; way < 4; way++) {
+            if (!(way == 2 && (have & (since91 ? 1 : 2)) != 0)) {
+                any |= takes(PLAIN, (have - 1) * 4 + way, 5);
+            }
+        }
+        if (!any) {
             continue;
         }
         const char *const parts[3] = {have & 1 ? with[0] : whole, have & 2 ? with[1] : cut, have & 4 ? with[0] : whole};
@@ -918,17 +935,26 @@ static void test_sets_opened(void) {
         look_at(film, 0, 1, &three);
         EQ(three.n, 3 * SHOWN);
         EQ(copy_with(film, at(from, "first.mp4"), PION_FFMPEG_COPY_ALL, "v", "extract_extradata"), 0);
-        EQ(headers_with(from, units + at_, size), (have & 1) + (have >> 1 & 1) + (have >> 2));
+        const int from_headers = (have & 1) + (have >> 1 & 1) + (have >> 2);
+        EQ(headers_with(from, units + at_, size), from_headers);
         EQ(more_headers(from), 2);
-        at(to, WITH_HVCC[way == 2 ? 0 : way]);
-        EQ(way == 2 ? copy_with(from, to, PION_FFMPEG_COPY_ALL, "v", "hevc_mp4toannexb") : copy_by(way == 1, from, to), 0);
-        shows_all(to, &three);
-        EQ(more_headers(to), way == 2 && since91 ? 0 : 2);
-        if (way != 2) { // the filter leaves finished headers beside start codes, and those lose the layer
-            EQ(headers_with(to, units + at_, size), way == 3 ? 0 : headers_with(from, units + at_, size)); // all in an FLV do
+        for (int way = 0; way < 4; way++) {
+            // The filter of the third way knows the first header alone, and a part with such a layer has its sets in no other place. Since 9.1
+            // it knows them all and puts them among the pictures, where FFmpeg takes them out if the first part has such a layer.
+            if ((way == 2 && (have & (since91 ? 1 : 2)) != 0) || !takes(PLAIN, (have - 1) * 4 + way, 5)) {
+                continue;
+            }
+            at(to, WITH_HVCC[way == 2 ? 0 : way]);
+            EQ(way == 2 ? copy_with(from, to, PION_FFMPEG_COPY_ALL, "v", "hevc_mp4toannexb") : copy_by(way == 1, from, to), 0);
+            shows_all(to, &three);
+            EQ(more_headers(to), way == 2 && since91 ? 0 : 2);
+            if (way != 2) { // the filter leaves finished headers beside start codes, and those lose the layer
+                EQ(headers_with(to, units + at_, size), way == 3 ? 0 : from_headers); // all in an FLV do
+            }
+            CHECK(unlink(to) == 0);
         }
         unsee(&three);
-        CHECK(unlink(rest) == 0 && unlink(film) == 0 && unlink(from) == 0 && unlink(to) == 0);
+        CHECK(unlink(rest) == 0 && unlink(film) == 0 && unlink(from) == 0);
     }
     CHECK(unlink(with[0]) == 0 && unlink(with[1]) == 0);
     unsee(&all);
@@ -1032,29 +1058,45 @@ static void test_sets_beside(void) {
     head[GOOD].at[head[NO_PPS].n + 4 + 2] ^= 0x10; // now each slice should have one bit more
     go_on(at(rest, "rest.ts"), (recording_t){.a = bare, .more = head[GOOD].at + head[NO_PPS].n, .n = head[GOOD].n - head[NO_PPS].n});
     const char *const halves[FILMS][2] = {{whole, cut}, {whole, damaged}, {whole, layers}, {first, cut}, {rest, whole}};
-    for (int i = 0; i < FILMS * 4 * 2; i++) {
-        const int half = i / 8, format = i / 2 % 4, taken = i % 2, goes = format == 3 || (format < 2 && since8);
-        if (takes_hevc(WITH_HVCC[format]) == NULL || (taken && !goes)) { // which has no place for them
-            continue;
+    for (int half = 0; half < FILMS; half++) {
+        int any = 0;
+        for (int j = 0; j < 8; j++) {
+            const int format = j / 2, taken = j % 2, goes = format == 3 || (format < 2 && since8);
+            if (takes_hevc(WITH_HVCC[format]) != NULL && !(taken && !goes) && !(half == LEFT && !(taken && format < 2))) {
+                any |= takes(half == DAMAGED ? ASAN : PLAIN, half * 8 + j, 7);
+            }
         }
-        if (half == LEFT && !(taken && format < 2)) { // it shows what the film does, whose first half is lost
+        if (!any) {
             continue;
         }
         go_on(at(film, "film.ts"), (recording_t){.a = halves[half][0], .b = halves[half][1]});
-        EQ(copy_with(film, at(to, WITH_HVCC[format]), PION_FFMPEG_COPY_ALL, "v",
-                     !taken ? "extract_extradata" : format == 0 ? "extract_extradata=remove=1" : "null,extract_extradata=1"), 0);
-        CHECK(unlink(film) == 0);
-        // One that is damaged is left out. Whoever takes it out of the packets goes on with the one before.
-        shows_halves(to, &all, 0, half == LEFT || (half == DAMAGED && taken) ? UNCUT : INSIDE);
-        EQ(more_headers(to), goes && half != DAMAGED && half != LEFT);
-        // Up to 9.0 this filter leaves a finished header beside its start codes. Those of the last film had their lengths from FFmpeg.
-        // Since 9.1 it puts the sets among the pictures instead, and there FFmpeg takes them out of a film with a further layer.
-        if ((half == PLAIN || (half == FIRST_LAYERS && !since91)) && !taken && format < 2 && since8) {
-            EQ(copy_with(to, at(film, "again.mp4"), PION_FFMPEG_COPY_ALL, "v", "hevc_mp4toannexb"), 0);
-            shows_halves(film, &all, 0, INSIDE);
-            CHECK(unlink(film) == 0);
+        for (int j = 0; j < 8; j++) {
+            const int format = j / 2, taken = j % 2, goes = format == 3 || (format < 2 && since8);
+            if (takes_hevc(WITH_HVCC[format]) == NULL || (taken && !goes)) { // which has no place for them
+                continue;
+            }
+            if (half == LEFT && !(taken && format < 2)) { // it shows what the film does, whose first half is lost
+                continue;
+            }
+            if (!takes(half == DAMAGED ? ASAN : PLAIN, half * 8 + j, 7)) {
+                continue;
+            }
+            EQ(copy_with(film, at(to, WITH_HVCC[format]), PION_FFMPEG_COPY_ALL, "v",
+                         !taken ? "extract_extradata" : format == 0 ? "extract_extradata=remove=1" : "null,extract_extradata=1"), 0);
+            // One that is damaged is left out. Whoever takes it out of the packets goes on with the one before.
+            shows_halves(to, &all, 0, half == LEFT || (half == DAMAGED && taken) ? UNCUT : INSIDE);
+            EQ(more_headers(to), goes && half != DAMAGED && half != LEFT);
+            // Up to 9.0 this filter leaves a finished header beside its start codes. Those of the last film had their lengths from FFmpeg.
+            // Since 9.1 it puts the sets among the pictures instead, and there FFmpeg takes them out of a film with a further layer.
+            if ((half == PLAIN || (half == FIRST_LAYERS && !since91)) && !taken && format < 2 && since8) {
+                char again[512];
+                EQ(copy_with(to, at(again, "again.mp4"), PION_FFMPEG_COPY_ALL, "v", "hevc_mp4toannexb"), 0);
+                shows_halves(again, &all, 0, INSIDE);
+                CHECK(unlink(again) == 0);
+            }
+            CHECK(unlink(to) == 0);
         }
-        CHECK(unlink(to) == 0);
+        CHECK(unlink(film) == 0);
     }
     unsee(&all);
     CHECK(unlink(whole) == 0 && unlink(cut) == 0 && unlink(damaged) == 0 && unlink(layers) == 0 && unlink(first) == 0);

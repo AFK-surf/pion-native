@@ -8,7 +8,7 @@ enum { FIELDS = 8, SHOTS = 32 };
 static const int SHOWS[FIELDS][3] = {{0, 0, 0},             {1000, 1000, 1000},    {20000, 20000, 20000}, {65535, 65535, 65535},
                                      {40000, 30000, 20000}, {15000, 40000, 25000}, {20000, 25000, 45000}, {45000, 20000, 22000}};
 
-static void make_known(const char *path, const char *encoder, int w, int h, int transfer) {
+TEST_FAST static void make_known(const char *path, const char *encoder, int w, int h, int transfer) {
     const int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {
         [PION_FFMPEG_WCFG_VIDEO] = 1,   [PION_FFMPEG_WCFG_WIDTH] = w,          [PION_FFMPEG_WCFG_HEIGHT] = h, [PION_FFMPEG_WCFG_FPS_NUM] = FPS,
         [PION_FFMPEG_WCFG_FPS_DEN] = 1, [PION_FFMPEG_WCFG_VBITRATE] = 20000000, [PION_FFMPEG_WCFG_DEEP] = 1,   [PION_FFMPEG_WCFG_TRANSFER] = transfer};

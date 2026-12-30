@@ -432,10 +432,22 @@ static int is_read_right(const part_t *p) { // some versions of FFmpeg fill a pa
 }
 
 // A part of the film at `path`, by each way into each kind of file. `whole`: the same film without the pieces of `p`.
+static int part_wanted(const part_t *p, int i) {
+    if (!is_read_right(p)) {
+        return 0;
+    }
+    for (int k = 0; k < 6; k++) {
+        if (p->late[k / 2] != LEAVE && (p->only == 0 || p->only == k % 2 + 1) && takes(PLAIN, i * 6 + k, 5)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void try_part(const media_t *whole, const char *path, const part_t *p, int i) {
     static const char *const outs[] = {"apart.mp4", "apart.mp4", "apart.mkv"};
     char out[512];
-    if (!is_read_right(p)) {
+    if (!part_wanted(p, i)) {
         return;
     }
     media_t *film = load(path);
@@ -591,8 +603,12 @@ static void test_videos_apart(void) {
     char whole[512], film[512];
     make_videos(at(whole, "videos.mp4"), 0);
     media_t *m = load(whole);
+    at(film, "pieces.mp4");
     for (int i = 0; i < (int)(sizeof(parts) / sizeof(parts[0])); i++) {
-        put_pieces(whole, at(film, "pieces.mp4"), &parts[i]);
+        if (!part_wanted(&parts[i], i)) {
+            continue;
+        }
+        put_pieces(whole, film, &parts[i]);
         try_part(m, film, &parts[i], i);
     }
     unload(m);
@@ -703,9 +719,13 @@ static void test_videos_slow(void) {
     for (int k = 0, i = 0; k < 4; k++) {
         make_videos(at(whole, films[k]), k < 2 ? 1 : k);
         media_t *m = load(whole);
+        at(film, "pieces.mp4");
         for (; i < until[k]; i++) {
+            if (!part_wanted(&parts[i], i)) {
+                continue;
+            }
             if (k != 1) {
-                put_pieces(whole, at(film, "pieces.mp4"), &parts[i]);
+                put_pieces(whole, film, &parts[i]);
             }
             try_part(m, k == 1 ? whole : film, &parts[i], i);
         }

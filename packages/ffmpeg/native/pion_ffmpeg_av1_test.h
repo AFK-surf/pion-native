@@ -83,9 +83,9 @@ static void test_av1_encode(void) {
         const char *file, *names;
         int64_t names_len;
     } to[] = {
-        {"av1.webm", NAMES("\0\0libsvtav1\0\0crf=20\npreset=10\n")},
-        {"av1.mp4", NAMES("\0\0libsvtav1\0\0crf=20\npreset=10\nsvtav1-params=lp=1\n")},
-        {"av1.mkv", NAMES("\0\0libsvtav1\0yuv420p10le\0crf=20\npreset=10\nsvtav1-params=lp=1\n")},
+        {"av1.webm", NAMES("\0\0libsvtav1\0\0crf=20\npreset=12\n")},
+        {"av1.mp4", NAMES("\0\0libsvtav1\0\0crf=20\npreset=12\nsvtav1-params=lp=1\n")},
+        {"av1.mkv", NAMES("\0\0libsvtav1\0yuv420p10le\0crf=20\npreset=12\nsvtav1-params=lp=1\n")},
     };
     static uint8_t rgba[AV1_SIDE * AV1_SIDE * 4];
     int has = pion_ffmpeg_has_codec("libsvtav1", 9, 1);
@@ -130,13 +130,13 @@ static void test_av1_encode(void) {
     static const struct {
         const char *names;
         int64_t names_len, want;
-    } lists[] = {{NAMES("\0\0libsvtav1\0\0preset=10\nsvtav1-params=lp=1\n"), 0},
-                 {NAMES("\0\0libsvtav1\0\0preset=10\nsvtav1-params=lpp=2\n"), PION_FFMPEG_E_BAD_OPTION},
-                 {NAMES("\0\0libsvtav1\0\0preset=10\nerr_detect=0\nsvtav1-params=lpp=2\n"), PION_FFMPEG_E_BAD_OPTION},
-                 {NAMES("\0\0libsvtav1\0\0preset=10\nerr_detect=-explode\nsvtav1-params=lpp=2\n"), PION_FFMPEG_E_BAD_OPTION},
-                 {NAMES("\0\0libsvtav1\0\0preset=10\nerr_detect=crccheck\nsvtav1-params=lp=1\n"), 0},
-                 {NAMES("\0\0libsvtav1\0\0preset=10\nprofile=2\nsvtav1-params=lp=1\n"), AVERROR(EINVAL)}, // not the list's fault
-                 {NAMES("\0\0libsvtav1\0\0preset=10\nsvtav1-params=lp=1:lp=many\n"), PION_FFMPEG_E_BAD_OPTION}};
+    } lists[] = {{NAMES("\0\0libsvtav1\0\0preset=12\nsvtav1-params=lp=1\n"), 0},
+                 {NAMES("\0\0libsvtav1\0\0preset=12\nsvtav1-params=lpp=2\n"), PION_FFMPEG_E_BAD_OPTION},
+                 {NAMES("\0\0libsvtav1\0\0preset=12\nerr_detect=0\nsvtav1-params=lpp=2\n"), PION_FFMPEG_E_BAD_OPTION},
+                 {NAMES("\0\0libsvtav1\0\0preset=12\nerr_detect=-explode\nsvtav1-params=lpp=2\n"), PION_FFMPEG_E_BAD_OPTION},
+                 {NAMES("\0\0libsvtav1\0\0preset=12\nerr_detect=crccheck\nsvtav1-params=lp=1\n"), 0},
+                 {NAMES("\0\0libsvtav1\0\0preset=12\nprofile=2\nsvtav1-params=lp=1\n"), AVERROR(EINVAL)}, // not the list's fault
+                 {NAMES("\0\0libsvtav1\0\0preset=12\nsvtav1-params=lp=1:lp=many\n"), PION_FFMPEG_E_BAD_OPTION}};
     for (size_t k = 0; has && k < sizeof(lists) / sizeof(lists[0]); k++) { // FFmpeg only warns, and goes on without it
         if (!takes(ASAN, (int)k, 4)) { // only that one sees what an encoder that does not open leaves behind
             continue;
@@ -162,8 +162,8 @@ static void test_av1_encode(void) {
         no_trace("av1.mp4");
     }
     if (has) { // an encoder that never got a picture ends as well: SVT-AV1 1.4 by itself does not
-        EQ(writer(at(path, "none/av1.mp4"), NAMES("\0\0libsvtav1\0\0preset=10\nsvtav1-params=lp=1\n"), cfg), AVERROR(ENOENT));
-        int64_t w = writer(at(path, "av1.mp4"), NAMES("\0\0libsvtav1\0\0preset=10\nsvtav1-params=lp=1\n"), cfg);
+        EQ(writer(at(path, "none/av1.mp4"), NAMES("\0\0libsvtav1\0\0preset=12\nsvtav1-params=lp=1\n"), cfg), AVERROR(ENOENT));
+        int64_t w = writer(at(path, "av1.mp4"), NAMES("\0\0libsvtav1\0\0preset=12\nsvtav1-params=lp=1\n"), cfg);
         CHECK(w > 0);
         EQ(pion_ffmpeg_writer_finish(w), 0);
         EQ(pion_ffmpeg_writer_close(w), 0);

@@ -1,5 +1,5 @@
 name = "aio"
-version = "0.15.2"
+version = "0.15.3"
 git = "https://github.com/AFK-surf/pion-native.git"
-tag = "aio-v0.15.2"
+tag = "aio-v0.15.3"
 subdir = "packages/aio"

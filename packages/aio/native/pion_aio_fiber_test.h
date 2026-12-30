@@ -2977,6 +2977,7 @@ static struct { int far, most; int64_t to[4]; } g_pieces;
 static void piece_by_piece(fjob *j) {
   char p[8] = {0};
   int32_t at = 0;
+  pion_aio_test_at_once(0, -1); /* however long a read takes, none goes to a thread behind it: that one would come back behind the others, too */
   for (int i = 0; i < PIECES; i++) {
     if (j->nth == 0) IS(pion_aio_read_at(j->io, j->a, i * 8, p, 8), 8);
     else if (j->nth == 1) IS(pion_aio_recv(j->io, j->a, p, 1, 20000), 1);
@@ -2986,6 +2987,7 @@ static void piece_by_piece(fjob *j) {
     if (gap > 4 * 96) g_pieces.far++; /* twice the way of the short line; the long one takes some 2000 turns */
     else if (gap > g_pieces.most) g_pieces.most = gap;
   }
+  pion_aio_test_at_once(0, 0);
   atomic_store(&g_eaten, 1);
 }
 static void eats_until(fjob *j) {

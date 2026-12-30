@@ -1,0 +1,2 @@
+| With `Fibers` (so with `Auto` on Linux and macOS as well) and more than one core: a task let go of a `Mutex` and computed on. If what had been in it took some ms to go, or the library's own look at the locks fell right between, the task that waited next went on only later, by up to 38 ms, though other threads had nothing to do | It goes on within 0.3 ms | Nothing |
+| 用 `Fibers`（Linux 和 macOS 上的 `Auto` 也是）并且不止一个核时：一个任务放开 `Mutex` 后接着计算。如果锁里原来的值要花几毫秒才释放完，或者库自己查看锁的那一下正好落在这中间，排在下一个的任务最多要再过 38 毫秒才能继续，哪怕别的线程都闲着 | 0.3 毫秒内就能继续 | 不用改 |

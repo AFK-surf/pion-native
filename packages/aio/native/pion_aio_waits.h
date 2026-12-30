@@ -571,6 +571,13 @@ static io_t *line_calls(parked *first, int64_t now) {
   if (!first->line.comes && first->woken) first->line.comes = first; /* all were called, and are on their way */
   return call;
 }
+/* Some that waited at this very thread may have been called by somebody who has no ring to take them along to: `stall_watch`, where whoever let go of the lock came to that late, or a thread without
+ * tasks. They lie on the list of this thread, whose running task may go on for long, and nobody else gets at them there. So they go into the ring, for whoever has time, and whoever was called last
+ * says nothing about that: it may have waited anywhere. With one core there is nobody else. */
+static void posted_shared(void) {
+  sched *s = t_sched;
+  if (s && s->seats && atomic_load_explicit(&s->posted, memory_order_relaxed)) sched_posted(s, NULL);
+}
 static AWAY void next_called(shard *h, const void *m) { /* somebody has let go of it */
   CALL_HERE();
   io_t *call = NULL;
@@ -587,6 +594,7 @@ static AWAY void next_called(shard *h, const void *m) { /* somebody has let go o
   INSIDE(-1);
   pthread_mutex_unlock(&h->mu);
   seats_told(call);
+  posted_shared();
 }
 /* Nobody was called, and nobody has the lock: whoever let go of it has not come to that yet. What was in a `Mutex` goes behind the unlock, but before the runtime is back here
  * (`__wrap_pion_mutex_set_and_unlock`), and may wait for whoever has the lock next. In a program of one thread all have the number 1, so that one would take the lock for its own. But there nobody
@@ -731,6 +739,7 @@ static AWAY int thread_gets(void *m, int64_t *v) {
       if (!p.woken) has = mutex_has(h, &p, &bed, m, v);
     }
     pthread_mutex_unlock(&h->mu);
+    if (!has) gap(51); /* it was called, and is not there yet */
   } while (!has && !thread_looks(m, v));
   park_over(&p);
   cv_destroy(&bed);

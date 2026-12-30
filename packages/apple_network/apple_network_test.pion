@@ -1,0 +1,24 @@
+extern "C" fn pion_apple_network_test() -> Int
+
+test "native bridge and platform stubs" {
+  let code = unsafe { pion_apple_network_test() }
+  assert(code == 0, "native test failed")
+}
+
+test "public pump validates inputs and releases its handle" {
+  match Pump::open() {
+    Ok(pump) => {
+      let mut data = Bytes::new(0)
+      match pump.next(mut data, -2L) {
+        Err(NetworkError::InvalidInput) => ()
+        _ => panic("expected InvalidInput")
+      }
+      match pump.close() {
+        Ok(_) => ()
+        _ => panic("close failed")
+      }
+    }
+    Err(NetworkError::Unsupported) => assert(!supported(), "stub reported as supported")
+    Err(_) => panic("pump failed to open")
+  }
+}

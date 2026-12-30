@@ -1,0 +1,302 @@
+extern "C" fn pion_apple_network_supported() -> Int
+extern "C" fn pion_apple_network_open(out : Ptr) -> Int
+extern "C" fn pion_apple_network_identity(ctx : Int64, cert : Ptr, cert_len : Int64, key : Ptr, key_len : Int64, kind : Int, out : Ptr) -> Int
+extern "C" fn pion_apple_network_listen(ctx : Int64, id : Int64, trust : Int, pin : Ptr, pin_len : Int64, min_tls : Int, port : Int, peer : Int, name : Ptr, name_len : Int64, service_type : Ptr, type_len : Int64, domain : Ptr, domain_len : Int64, txt : Ptr, txt_len : Int64, out : Ptr) -> Int
+extern "C" fn pion_apple_network_connect(ctx : Int64, id : Int64, trust : Int, pin : Ptr, pin_len : Int64, min_tls : Int, endpoint : Int64, host : Ptr, host_len : Int64, port : Int, ifindex : Int64, peer : Int, out : Ptr) -> Int
+extern "C" fn pion_apple_network_browse(ctx : Int64, service_type : Ptr, type_len : Int64, domain : Ptr, domain_len : Int64, peer : Int, out : Ptr) -> Int
+extern "C" fn pion_apple_network_endpoint_service(endpoint : Int64, out : Ptr, cap : Int64) -> Int
+extern "C" fn pion_apple_network_query_srv(ctx : Int64, name : Ptr, name_len : Int64, service_type : Ptr, type_len : Int64, domain : Ptr, domain_len : Int64, ifindex : Int64, peer : Int, out : Ptr) -> Int
+extern "C" fn pion_apple_network_read(connection : Int64, max_bytes : Int) -> Int
+extern "C" fn pion_apple_network_write(connection : Int64, data : Ptr, len : Int64, final_message : Int) -> Int
+extern "C" fn pion_apple_network_next(ctx : Int64, out : Ptr, buf : Ptr, cap : Int64, timeout_ms : Int64) -> Int
+extern "C" fn pion_apple_network_cancel(object : Int64, force : Int) -> Int
+extern "C" fn pion_apple_network_close(object : Int64) -> Int
+
+pub let MAX_CHUNK : Int = 262144
+
+#derive(Eq)
+pub enum NetworkError {
+  InvalidInput
+  Unsupported
+  BadHandle
+  Busy
+  Limit
+  NativeFailure
+  TimedOut
+  Closed
+  BufferTooSmall(Int)
+  Woken
+  Unknown(Int)
+}
+
+pub struct Pump {
+  priv handle : Int64
+}
+
+#derive(Eq)
+pub struct Object {
+  priv handle : Int64
+}
+
+pub enum KeyFormat {
+  P256X963
+  RsaPkcs1
+}
+
+pub enum MinimumTls {
+  Tls12
+  Tls12Only
+  Tls13
+}
+
+pub enum Trust {
+  System
+  LeafSha256(Bytes)
+  AnyPresentedCertificate
+}
+
+pub struct Service {
+  pub name : String
+  pub service_type : String
+  pub domain : String
+}
+
+pub enum Destination {
+  Host(String, Int)
+  Endpoint(Object)
+}
+
+#derive(Eq)
+pub enum EventKind {
+  Ready
+  Accepted
+  Read
+  Written
+  Error
+  Cancelled
+  BrowseAdded
+  BrowseRemoved
+  SrvAdded
+  SrvRemoved
+}
+
+pub struct Event {
+  pub kind : EventKind
+  pub source : Object
+  pub related : Option[Object]
+  pub error_domain : Int
+  pub error_code : Int
+  pub port : Int
+  pub interface_index : Int64
+  pub scope_id : Int64
+  pub flags : Int
+  pub size : Int
+}
+
+fn error(rc : Int) -> NetworkError {
+  match rc {
+    -1 => InvalidInput
+    -2 => Unsupported
+    -3 => BadHandle
+    -4 => Busy
+    -5 => Limit
+    -6 => NativeFailure
+    -7 => TimedOut
+    -8 => Closed
+    -10 => Woken
+    _ => Unknown(rc)
+  }
+}
+
+fn status(rc : Int) -> Result[Unit, NetworkError] {
+  if rc == 0 { Ok(()) } else { Err(error(rc)) }
+}
+
+fn object_result(rc : Int, out : Bytes) -> Result[Object, NetworkError] {
+  if rc == 0 { Ok(Object::{ handle: out.read_i64_le(0) }) } else { Err(error(rc)) }
+}
+
+fn flag(value : Bool) -> Int {
+  if value { 1 } else { 0 }
+}
+
+fn tls_args(trust : Trust, min_tls : MinimumTls) -> (Int, Bytes, Int) {
+  let version = match min_tls {
+    Tls12 => 12
+    Tls12Only => 120
+    Tls13 => 13
+  }
+  match trust {
+    System => (0, Bytes::new(0), version)
+    LeafSha256(pin) => (1, pin.slice(0, if pin.length() == 32 { 32 } else { 0 }), version)
+    AnyPresentedCertificate => (2, Bytes::new(0), version)
+  }
+}
+
+pub fn supported() -> Bool {
+  unsafe { pion_apple_network_supported() != 0 }
+}
+
+pub fn Pump::open() -> Result[Pump, NetworkError] {
+  let out = Bytes::new(8)
+  let rc = unsafe { pion_apple_network_open(bytes_data_ptr(out)) }
+  if rc == 0 { Ok(Pump::{ handle: out.read_i64_le(0) }) } else { Err(error(rc)) }
+}
+
+pub fn Pump::identity(self : Pump, certificate : Bytes, private_key : Bytes, format : KeyFormat) -> Result[Object, NetworkError] {
+  let out = Bytes::new(8)
+  let kind = match format {
+    P256X963 => 0
+    RsaPkcs1 => 1
+  }
+  let rc = unsafe {
+    pion_apple_network_identity(self.handle, bytes_data_ptr(certificate), certificate.length().to_int64(),
+      bytes_data_ptr(private_key), private_key.length().to_int64(), kind, bytes_data_ptr(out))
+  }
+  let _ = certificate.length()
+  let _ = private_key.length()
+  object_result(rc, out)
+}
+
+pub fn Pump::listen(self : Pump, identity : Object, trust : Trust, min_tls : MinimumTls,
+  port : Int = 0, peer_to_peer : Bool = false, service : Option[Service] = None,
+  txt : Bytes = Bytes::new(0)) -> Result[Object, NetworkError] {
+  let (mode, pin, version) = tls_args(trust, min_tls)
+  let (name, service_type, domain) = match service {
+    Some(x) => (x.name.to_bytes(), x.service_type.to_bytes(), x.domain.to_bytes())
+    None => (Bytes::new(0), Bytes::new(0), Bytes::new(0))
+  }
+  let out = Bytes::new(8)
+  let rc = unsafe {
+    pion_apple_network_listen(self.handle, identity.handle, mode, bytes_data_ptr(pin), pin.length().to_int64(), version,
+      port, flag(peer_to_peer), bytes_data_ptr(name), name.length().to_int64(), bytes_data_ptr(service_type),
+      service_type.length().to_int64(), bytes_data_ptr(domain), domain.length().to_int64(),
+      bytes_data_ptr(txt), txt.length().to_int64(), bytes_data_ptr(out))
+  }
+  let _ = pin.length()
+  let _ = name.length()
+  let _ = service_type.length()
+  let _ = domain.length()
+  let _ = txt.length()
+  object_result(rc, out)
+}
+
+pub fn Pump::browse(self : Pump, service_type : String, domain : String, peer_to_peer : Bool = false) -> Result[Object, NetworkError] {
+  let t = service_type.to_bytes()
+  let d = domain.to_bytes()
+  let out = Bytes::new(8)
+  let rc = unsafe {
+    pion_apple_network_browse(self.handle, bytes_data_ptr(t), t.length().to_int64(), bytes_data_ptr(d),
+      d.length().to_int64(), flag(peer_to_peer), bytes_data_ptr(out))
+  }
+  let _ = t.length()
+  let _ = d.length()
+  object_result(rc, out)
+}
+
+pub fn Pump::query_srv(self : Pump, service : Service, interface_index : Int64 = 0L, peer_to_peer : Bool = false) -> Result[Object, NetworkError] {
+  let n = service.name.to_bytes()
+  let t = service.service_type.to_bytes()
+  let d = service.domain.to_bytes()
+  let out = Bytes::new(8)
+  let rc = unsafe {
+    pion_apple_network_query_srv(self.handle, bytes_data_ptr(n), n.length().to_int64(),
+      bytes_data_ptr(t), t.length().to_int64(), bytes_data_ptr(d), d.length().to_int64(),
+      interface_index, flag(peer_to_peer), bytes_data_ptr(out))
+  }
+  let _ = n.length()
+  let _ = t.length()
+  let _ = d.length()
+  object_result(rc, out)
+}
+
+pub fn Pump::connect(self : Pump, destination : Destination, identity : Object, trust : Trust, min_tls : MinimumTls,
+  interface_index : Int64 = 0L, peer_to_peer : Bool = false) -> Result[Object, NetworkError] {
+  let (mode, pin, version) = tls_args(trust, min_tls)
+  let (endpoint, host, port) = match destination {
+    Host(host, port) => (0L, host.to_bytes(), port)
+    Endpoint(endpoint) => (endpoint.handle, Bytes::new(0), 0)
+  }
+  let out = Bytes::new(8)
+  let rc = unsafe {
+    pion_apple_network_connect(self.handle, identity.handle, mode, bytes_data_ptr(pin), pin.length().to_int64(), version,
+      endpoint, bytes_data_ptr(host), host.length().to_int64(), port, interface_index, flag(peer_to_peer),
+      bytes_data_ptr(out))
+  }
+  let _ = pin.length()
+  let _ = host.length()
+  object_result(rc, out)
+}
+
+pub fn Object::read(self : Object, max_bytes : Int) -> Result[Unit, NetworkError] {
+  status(unsafe { pion_apple_network_read(self.handle, max_bytes) })
+}
+
+pub fn Object::write(self : Object, data : Bytes, final_message : Bool = false) -> Result[Unit, NetworkError] {
+  let rc = unsafe { pion_apple_network_write(self.handle, bytes_data_ptr(data), data.length().to_int64(), flag(final_message)) }
+  let _ = data.length()
+  status(rc)
+}
+
+pub fn Object::cancel(self : Object, force : Bool = false) -> Result[Unit, NetworkError] {
+  status(unsafe { pion_apple_network_cancel(self.handle, flag(force)) })
+}
+
+pub fn Object::close(self : Object) -> Result[Unit, NetworkError] {
+  status(unsafe { pion_apple_network_close(self.handle) })
+}
+
+pub fn Pump::close(self : Pump) -> Result[Unit, NetworkError] {
+  status(unsafe { pion_apple_network_close(self.handle) })
+}
+
+/// Blocks the calling host thread. At most one caller may wait on a pump at a time.
+/// Reuse a mutable buffer of MAX_CHUNK bytes to accept every possible payload.
+pub fn Pump::next(self : Pump, mut buf : Bytes, timeout_ms : Int64) -> Result[Event, NetworkError] {
+  let out = Bytes::new(80)
+  let rc = unsafe { pion_apple_network_next(self.handle, bytes_data_ptr(out), bytes_data_ptr(buf), buf.length().to_int64(), timeout_ms) }
+  let _ = buf.length()
+  if rc == -9 { return Err(BufferTooSmall(out.read_i64_le(72).to_int())) }
+  if rc != 0 { return Err(error(rc)) }
+  let kind = match out.read_i64_le(0).to_int() {
+    1 => EventKind::Ready
+    2 => Accepted
+    3 => Read
+    4 => Written
+    5 => Error
+    6 => Cancelled
+    7 => BrowseAdded
+    8 => BrowseRemoved
+    9 => SrvAdded
+    10 => SrvRemoved
+    n => return Err(Unknown(n))
+  }
+  let related = out.read_i64_le(16)
+  Ok(Event::{
+    kind,
+    source: Object::{ handle: out.read_i64_le(8) },
+    related: if related == 0L { None } else { Some(Object::{ handle: related }) },
+    error_domain: out.read_i64_le(24).to_int(),
+    error_code: out.read_i64_le(32).to_int(),
+    port: out.read_i64_le(40).to_int(),
+    interface_index: out.read_i64_le(48),
+    scope_id: out.read_i64_le(56),
+    flags: out.read_i64_le(64).to_int(),
+    size: out.read_i64_le(72).to_int(),
+  })
+}
+
+/// The service advertised by a browse endpoint. Pass it to Pump::query_srv.
+pub fn Object::service(self : Object) -> Result[Service, NetworkError] {
+  let out = Bytes::new(1024)
+  let rc = unsafe { pion_apple_network_endpoint_service(self.handle, bytes_data_ptr(out), out.length().to_int64()) }
+  if rc != 0 { return Err(error(rc)) }
+  let name_end = 24 + out.read_i64_le(0).to_int()
+  let type_end = name_end + out.read_i64_le(8).to_int()
+  let domain_end = type_end + out.read_i64_le(16).to_int()
+  Ok(Service::{
+    name: out.slice(24, name_end).to_string(),
+    service_type: out.slice(name_end, type_end).to_string(),
+    domain: out.slice(type_end, domain_end).to_string(),
+  })
+}

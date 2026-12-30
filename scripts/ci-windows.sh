@@ -27,7 +27,7 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 DIR=$(cygpath -u "$1")
 T0=$(date +%s)
 STRICT="-std=c11 -O2 -Wall -Wextra -Werror"
-ALL_PKGS="gpu keyring sqlite opus aio tcp udp netwatch fs_ops audio_out updater_sys win_ops"
+ALL_PKGS="gpu keyring sqlite opus aio tcp udp netwatch fs_ops audio_out updater_sys win_ops apple_network"
 PKGS=$ALL_PKGS
 
 CC=""
@@ -269,6 +269,12 @@ keyring() {
 }
 # }}}
 
+# {{{ apple_network
+apple_network() {
+  build apple_network pion_apple_network_test apple_network
+  "$DIR/apple_network.exe"
+}
+# }}}
 # {{{ win_ops
 win_ops() {
   build win_ops pion_win_ops_win_test win_ops -lwintrust -lcrypt32 -lshell32 -ladvapi32 -lole32 -luser32
@@ -463,6 +469,12 @@ fi
 if has keyring; then
   start_for keyring keyring keyring
   package_submitted keyring
+fi
+# }}}
+# {{{ apple_network
+if has apple_network; then
+  start_for apple_network apple-network apple_network
+  package_submitted apple_network
 fi
 # }}}
 # {{{ win_ops

@@ -2764,6 +2764,11 @@ pub let COPY_HIDE_LATER : Int = -10045
 /// other than MP4 or MOV. Reported from `step` / `run` when the copy reaches that place (which can be late in a
 /// long film); the unfinished file is removed.
 pub let COPY_EDITS : Int = -10046
+/// A video shows pictures in a clip but has no keyframe there to begin with, so a copy would leave it out. Reported
+/// from `step` / `run` at the end of that clip; the unfinished file is removed. What helps: `Clip.hide_before_start`
+/// (the first clip of an MP4 or MOV), another start or end, `Streams::Only` without that stream, or encoding it. A
+/// copy of an address and one that `stop` ends keep what came.
+pub let COPY_NO_KEYFRAME : Int = -10047
 /// A clip cannot follow the first one in one file: it lacks a stream, or differs in its codec, picture
 /// size or format, colour tags, rotation, sound format, or codec headers.
 pub let JOIN_STREAM : Int = -10031
@@ -2786,7 +2791,8 @@ pub enum Source {
 /// A piece of an input, in microseconds from its start. Make one with `clip`.
 pub struct Clip {
   pub source : Source
-  /// Video starts at a keyframe, as a rule the last one shown by then: `Remuxer::starts` says which.
+  /// Video starts at a keyframe, as a rule the last one shown by then: `Remuxer::starts` says which. That is said of
+  /// the first one; every other video starts at its own first keyframe from there on.
   pub start_us : Int64
   /// `None` is the end of the input. Pictures shown from here on are left out, save the few that one
   /// before it is decoded from.
@@ -2795,7 +2801,8 @@ pub struct Clip {
   /// there). The pictures between the keyframe before and that one are STILL IN THE FILE, and players are
   /// only told to skip them: anyone can get them back, and a player that ignores the note shows them. Never
   /// use it to remove something private; for that encode the piece again (`Reader`, `Writer`). MP4 and MOV
-  /// only, and only the first clip.
+  /// only, and only the first clip. Every other video does the same, but one of which an edit list hides
+  /// pictures behind the keyframe before: that one starts at its next keyframe.
   pub hide_before_start : Bool
   /// What the program says of the input: `raw_video`, `raw_audio` or `input`. `None`: FFmpeg finds out.
   pub input : Option[Input]

@@ -1,0 +1,1125 @@
+// Films with two videos, each with keyframes and an edit list of its own, of which the `Remuxer` and the `Transcoder` copy a
+// part. What each of them shows then has to be what the film shows there, or the copy has to say why not.
+
+enum { VIDEO_WIDE = 48, VIDEO_PICTURES = 150, PICTURE_MS = 1000 / FPS, VIDEO_MS = VIDEO_PICTURES * PICTURE_MS, SLIDE_MS = 500 };
+enum { SOUND_US = 24000 }; // a packet of MP2
+
+// A piece of an edit list, in ms: of a video from `at` on, or nothing at all if that is below 0.
+typedef struct {
+    int at, ms;
+} piece_t;
+
+// The part from `from` to `to` (ms) of a film whose two videos are put together like that (nothing: whole). Where nothing
+// may be hidden the copy begins at `start`. `late`: by how much the second video begins later than it does, in an MP4, in
+// one that hides its beginning, and in Matroska.
+typedef struct {
+    piece_t one[8], two[8];
+    int from, to, start, late[3];
+    int only; // 1: by the `Remuxer`, 2: by the `Transcoder`
+    int is_off; // FFmpeg shows its pieces up to 80 ms off the list: only what the copy says is looked at
+} part_t;
+// `COPY_NO_KEYFRAME`, `COPY_EDITS`; such a copy is not made here; its first picture comes a little later, and is shown at once
+enum { NEVER = -1, EDITS = -2, LEAVE = -3, SOON = -4 };
+
+static const piece_t *pieces_of(const part_t *p, int video) {
+    static const piece_t whole[] = {{0, VIDEO_MS}, {0, 0}};
+    const piece_t *list = video == 0 ? p->one : p->two;
+    return list->ms > 0 ? list : whole;
+}
+
+// 6 s of pictures with a keyframe every 480 ms, smaller ones with one every 2040 ms, and the sound of the first; an MP4 has a
+// cover too, which FFmpeg gives before all others. `slides`: two of the smaller ones a second, every third one a keyframe.
+static void make_videos(const char *path, int slides) {
+    static const char often[] = "mp4\0\0mpeg4\0\0g=3\nbf=2\nqmax=4\nsc_threshold=1000000000\n\0mp2\0";
+    static const char seldom[] = "mp4\0\0mpeg4\0\0g=51\nbf=2\nqmax=4\nsc_threshold=1000000000\n\0mp2\0";
+    const int streams = strstr(path, ".mp4") != NULL ? 4 : 3;
+    char from[2][512];
+    AVFormatContext *in[2] = {NULL, NULL}, *out = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    make_frames(at(from[0], "one.mp4"), NAMES("mp4\0\0mpeg4\0\0g=12\nbf=2\nqmax=4\nsc_threshold=1000000000\n\0mp2\0"), 4000000,
+                VIDEO_PICTURES);
+    make_frames_wh(at(from[1], "two.mp4"), slides ? often : seldom, slides ? sizeof(often) : sizeof(seldom), 4000000,
+                   slides ? VIDEO_MS / SLIDE_MS : VIDEO_PICTURES, VIDEO_WIDE, 32);
+    CHECK(pkt != NULL && avformat_alloc_output_context2(&out, NULL, NULL, path) >= 0);
+    for (int i = 0; i < 2; i++) {
+        EQ(avformat_open_input(&in[i], from[i], NULL, NULL), 0);
+        CHECK(avformat_find_stream_info(in[i], NULL) >= 0);
+    }
+    for (int k = 0; k < streams; k++) {
+        const AVStream *of = in[k == 1]->streams[k == 2];
+        AVStream *st = avformat_new_stream(out, NULL);
+        CHECK(st != NULL && avcodec_parameters_copy(st->codecpar, of->codecpar) >= 0);
+        st->codecpar->codec_tag = 0;
+        st->time_base = of->time_base;
+        st->avg_frame_rate = k == 1 && slides ? (AVRational){1000, SLIDE_MS} : of->avg_frame_rate; // how long, for Matroska
+        if (k == 3) {
+            st->disposition = AV_DISPOSITION_ATTACHED_PIC;
+            st->codecpar->codec_id = AV_CODEC_ID_PNG;
+            st->codecpar->extradata_size = 0;
+            st->codecpar->width = st->codecpar->height = 1;
+        }
+    }
+    CHECK(avio_open(&out->pb, path, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
+    if (streams == 4) {
+        CHECK(av_new_packet(pkt, sizeof(RED)) >= 0);
+        memcpy(pkt->data, RED, sizeof(RED));
+        pkt->stream_index = 3;
+        pkt->pts = pkt->dts = 0;
+        pkt->flags = AV_PKT_FLAG_KEY;
+        CHECK(av_interleaved_write_frame(out, pkt) >= 0);
+    }
+    for (int i = 0; i < 2; i++) {
+        while (av_read_frame(in[i], pkt) >= 0) {
+            int from_k = pkt->stream_index, k = i == 1 ? 1 : 2 * from_k;
+            if ((i == 0 || from_k == 0) && (streams == 4 || pkt->pts >= 0)) { // Matroska may move all by what lies before 0
+                AVRational ticks = in[i]->streams[from_k]->time_base;
+                ticks.num *= i == 1 && slides ? SLIDE_MS / 2 : 1; // of 25 a second those of a longer one
+                ticks.den *= i == 1 && slides ? PICTURE_MS / 2 : 1;
+                av_packet_rescale_ts(pkt, ticks, out->streams[k]->time_base);
+                pkt->stream_index = k;
+                pkt->pos = -1;
+                CHECK(av_interleaved_write_frame(out, pkt) >= 0);
+            }
+            av_packet_unref(pkt);
+        }
+        avformat_close_input(&in[i]);
+        unlink(from[i]);
+    }
+    CHECK(av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    av_packet_free(&pkt);
+}
+
+// The second video of an MP4 as its index has it, which lies at the end.
+static uint8_t *second_track(uint8_t *raw, int64_t len) {
+    uint8_t *trak = find_box(raw, len, "trak");
+    return find_box(trak, raw + len - trak, "trak");
+}
+
+// The same MP4, whose index does not name the first `n` of the three keyframes of the second video.
+static void unname_keys(const char *from, const char *to, int n) {
+    int64_t len = 0;
+    uint8_t *raw = slurp(from, &len), *trak = second_track(raw, len), *keys = find_box(trak, raw + len - trak, "stss");
+    CHECK(read_be32(keys + 4) == 3);
+    for (int i = 0; i < 3; i++) {
+        write_be32(keys + 8 + 4 * i, i + n < 3 ? read_be32(keys + 8 + 4 * (i + n)) : INT_MAX);
+    }
+    put_file(to, raw, len);
+    free(raw);
+}
+
+// The index of an MP4 has nothing of the second video.
+static void forget_track(const char *path) {
+    static const struct {
+        const char *box;
+        int count; // where that is
+    } boxes[] = {{"stts", 4}, {"stsc", 4}, {"stsz", 8}, {"stco", 4}};
+    int64_t len = 0;
+    uint8_t *raw = slurp(path, &len), *trak = second_track(raw, len);
+    for (int i = 0; i < 4; i++) {
+        write_be32(find_box(trak, raw + len - trak, boxes[i].box) + boxes[i].count, 0);
+    }
+    put_file(path, raw, len);
+    free(raw);
+}
+
+// The index of the fragments of an MP4 has nothing of the second stream. Where the last one is in there, FFmpeg reads each fragment
+// only once it is needed.
+static void forget_fragments(const char *path) {
+    int64_t len = 0;
+    uint8_t *raw = slurp(path, &len), *first = find_box(raw, len, "sidx");
+    memcpy(find_box(first, raw + len - first, "sidx") - 4, "free", 4);
+    put_file(path, raw, len);
+    free(raw);
+}
+
+// The film `whole`, an MP4 with one piece of each video and its index at the end, with those of `p` in their place.
+static void put_pieces(const char *whole, const char *path, const part_t *p) {
+    int64_t len = 0;
+    uint8_t *raw = slurp(whole, &len);
+    raw = realloc(raw, (size_t)len + 512);
+    CHECK(raw != NULL);
+    for (int v = 0; v < 2; v++) {
+        const piece_t *list = pieces_of(p, v);
+        uint8_t *moov = find_box(raw, len, "moov"), *trak = find_box(moov, raw + len - moov, "trak");
+        trak = v == 0 ? trak : find_box(trak, raw + len - trak, "trak");
+        uint8_t *edts = find_box(trak, raw + len - trak, "edts"), *elst = find_box(edts, raw + len - edts, "elst");
+        const uint8_t *film = find_box(moov, raw + len - moov, "mvhd"), *track = find_box(trak, raw + len - trak, "mdhd");
+        CHECK(elst[0] == 0 && elst[7] == 1 && film[0] == 0 && track[0] == 0); // 32 bits, and one entry of 12 bytes
+        const int64_t begin = read_be32(elst + 12), film_ticks = read_be32(film + 12), ticks = read_be32(track + 12); // a second
+        int n = 0;
+        while (list[n].ms > 0) {
+            n++;
+        }
+        const int more = 12 * (n - 1);
+        uint8_t *const boxes[] = {moov, trak, edts, elst};
+        memmove(elst + 20 + more, elst + 20, (size_t)(raw + len - elst - 20));
+        len += more;
+        for (int k = 0; k < 4; k++) {
+            write_be32(boxes[k] - 8, read_be32(boxes[k] - 8) + more);
+        }
+        write_be32(elst + 4, n);
+        for (int k = 0; k < n; k++) {
+            write_be32(elst + 8 + 12 * k, list[k].ms * film_ticks / 1000);
+            write_be32(elst + 12 + 12 * k, list[k].at < 0 ? 0xFFFFFFFF : begin + list[k].at * ticks / 1000);
+            write_be32(elst + 16 + 12 * k, 0x00010000);
+        }
+    }
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL && fwrite(raw, 1, (size_t)len, f) == (size_t)len && fclose(f) == 0);
+    free(raw);
+}
+
+// All streams of a part, by the `Remuxer` (0) or the `Transcoder`. `zero`: when the former says that it begins.
+static int32_t copy_videos(int api, const char *from, const char *to, int from_ms, int to_ms, int hide, int64_t *zero) {
+    if (api != 0) {
+        const tc_out_t o = {.path = to, .video = "copy", .audio = "copy", .maps = {"0:0", "0:1", "0:2"}};
+        return hide ? tc_hiding(from, from_ms, to_ms, o) : tc_one(from, from_ms, to_ms, o);
+    }
+    int64_t h = remuxer(to, PION_FFMPEG_COPY_ALL);
+    int32_t rc = pion_ffmpeg_remux_add(h, from, (int64_t)strlen(from), NULL, 0, from_ms * INT64_C(1000), to_ms * INT64_C(1000),
+                                       hide ? PION_FFMPEG_CLIP_HIDE : 0, zero);
+    rc = rc == 0 ? run(h) : rc;
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    return rc;
+}
+
+static int video_of(const media_t *m, int video) { // MP4 leaves out one that has no packet
+    for (int i = 0; i < (int)m->f->nb_streams; i++) {
+        if (m->f->streams[i]->codecpar->width == (video == 0 ? W : VIDEO_WIDE)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static const pkt_t *nth_packet(const media_t *m, int stream, int i) { // NULL behind the last one
+    const int k = nth(m, stream, i);
+    return k >= 0 ? &m->p[k] : NULL;
+}
+
+// In Matroska the packet of sound that is on at the beginning moves all. The first video tells how far, or else the second one,
+// which may begin so many ms `late`.
+static int64_t moved_by(const media_t *o, int late) {
+    if (strstr(o->f->iformat->name, "matroska") == NULL) {
+        return 0;
+    }
+    const int v = nth(o, video_of(o, 0), 0) >= 0 ? 0 : 1;
+    const pkt_t *first = nth_packet(o, video_of(o, v), 0);
+    const int64_t by = first == NULL ? 0 : first->pts - v * late * INT64_C(1000);
+    CHECK(by >= 0 && by <= 25000);
+    return by;
+}
+
+// What is shown of a video, one picture behind the other: their numbers in the whole film, from when on (us), and where they
+// lie.
+typedef struct {
+    int n, number[2 * VIDEO_PICTURES];
+    int64_t at[2 * VIDEO_PICTURES], pos[2 * VIDEO_PICTURES];
+} view_t;
+
+static void put_view(view_t *s, int64_t number, int64_t at_us, int64_t pos) {
+    CHECK(s->n < 2 * VIDEO_PICTURES);
+    int i = s->n++;
+    for (; i > 0 && s->at[i - 1] > at_us; i--) {
+        s->at[i] = s->at[i - 1];
+        s->pos[i] = s->pos[i - 1];
+        s->number[i] = s->number[i - 1];
+    }
+    s->at[i] = at_us;
+    s->pos[i] = pos;
+    s->number[i] = (int)number;
+}
+
+static int64_t step_of(const media_t *whole, int video) { // so long a picture is shown, in us
+    return VIDEO_MS * INT64_C(1000) / count(whole, video_of(whole, video));
+}
+
+// What FFmpeg shows of the film, which has the packets of `whole` in the same places. Behind a piece that ends among
+// B-pictures it shows the next one up to 80 ms earlier than the list says.
+static void film_shows(const media_t *whole, const media_t *film, int video, view_t *s) {
+    const int is = video_of(whole, video);
+    s->n = 0;
+    for (int i = 0; i < count(film, is); i++) {
+        const pkt_t *p = &film->p[nth(film, is, i)];
+        for (int k = 0; !p->skip && k < count(whole, is); k++) {
+            const pkt_t *q = &whole->p[nth(whole, is, k)];
+            if (q->pos == p->pos) {
+                put_view(s, q->pts / step_of(whole, video), p->pts, p->pos);
+            }
+        }
+    }
+}
+
+// What the copy `o` shows, hidden pictures too, which come before 0. NULL, or what is wrong with it: its packets have to be a
+// run of the film's from a keyframe on, but for what is shown before that.
+static const char *copy_shows(const media_t *whole, const media_t *o, int64_t moved, int video, view_t *s) {
+    const int from = video_of(whole, video), to = video_of(o, video);
+    int64_t key_pts = 0;
+    s->n = 0;
+    for (int i = 0, k = -1; to >= 0 && i < count(o, to); i++) {
+        const pkt_t *p = &o->p[nth(o, to, i)], *q = NULL;
+        k = p->key ? -1 : k;
+        if (!p->key && k < 0) {
+            return "it does not begin with a keyframe";
+        }
+        do {
+            q = nth_packet(whole, from, ++k);
+        } while (q != NULL && (p->key ? !q->key || q->sum != p->sum : q->sum != p->sum && q->pts < key_pts));
+        if (q == NULL || q->sum != p->sum) {
+            return "a picture is missing that others need";
+        }
+        key_pts = q->key ? q->pts : key_pts;
+        put_view(s, q->pts / step_of(whole, video), p->pts - moved, p->pos);
+    }
+    return NULL;
+}
+
+// What FFmpeg shows of the copy by itself, `o`, of which `all` has every picture. It leaves out what begins before the edit
+// list does, however long that lasts, and moves the rest then, so that its first whole one comes at once.
+static void copy_seen(const media_t *o, int64_t moved, int video, const view_t *all, view_t *s) {
+    const int is = video_of(o, video);
+    s->n = 0;
+    for (int i = 0; is >= 0 && i < count(o, is); i++) {
+        const pkt_t *p = &o->p[nth(o, is, i)];
+        for (int k = 0; !p->skip && k < all->n; k++) {
+            if (all->pos[k] == p->pos) {
+                put_view(s, all->number[k], p->pts - moved, p->pos);
+            }
+        }
+    }
+}
+
+// Whether that is `want`, and behind it no more than the last B-pictures need. NULL, or what is wrong with it.
+static const char *differs(const view_t *want, const view_t *got, int64_t end_us) {
+    int k = 0;
+    while (k < got->n && got->at[k] < -1001) {
+        k++;
+    }
+    for (int i = 0; i < want->n; i++, k++) {
+        if (k >= got->n || got->number[k] != want->number[i] || llabs(got->at[k] - want->at[i]) > 1001) {
+            return "another picture";
+        }
+    }
+    return k < got->n && got->at[k] < end_us - 1001 ? "a picture too many" : got->n - k > 3 ? "it goes on" : NULL;
+}
+
+static int sound_of(const media_t *m) {
+    for (int i = 0; i < (int)m->f->nb_streams; i++) {
+        if (m->f->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+// The sound of the copy: a run of the film's packets in their places, from the one that is on at the beginning, or where
+// something is hidden from the one before that, which makes it whole, to the end, or a little behind it as the pictures.
+// `hides` 2: what was read before that may be hidden as well.
+static void check_sound(const media_t *whole, const media_t *o, int64_t zero, const char *path, int start, int to, int hides) {
+    const int from = sound_of(whole), is = sound_of(o), n = count(o, is);
+    const int64_t moved = zero - start * INT64_C(1000);
+    const int64_t before = hides && start >= SOUND_US / 1000 ? SOUND_US : 0, end = (to - start) * INT64_C(1000);
+    int k = 0;
+    for (int i = 0; i < n; i++, k++) {
+        const pkt_t *p = &o->p[nth(o, is, i)];
+        while (i == 0 && k < count(whole, from) && whole->p[nth(whole, from, k)].pts < p->pts - moved - 1001) {
+            k++;
+        }
+        const pkt_t *q = nth_packet(whole, from, k);
+        if (q == NULL || q->sum != p->sum || llabs(q->pts - (p->pts - moved)) > 1001) {
+            fprintf(stderr, "%s, from %d ms on: packet %d of the sound is not the film's\n", path, start, i);
+            exit(1);
+        }
+    }
+    const pkt_t *first = &o->p[nth(o, is, 0)], *last = &o->p[nth(o, is, n - 1)];
+    const int64_t from_us = first->pts - zero, last_us = last->pts - zero;
+    if (from_us > 1001 - before || (hides < 2 && from_us <= -SOUND_US - before - 1001) || last_us + SOUND_US < end - 1001 ||
+        last_us > end + 3 * PICTURE_MS * 1000) {
+        fprintf(stderr, "%s, %d to %d ms: its sound is there from %lld to %lld us\n", path, start, to, (long long)from_us,
+                (long long)(last_us + SOUND_US));
+        exit(1);
+    }
+}
+
+// Each video of the copy at `path` has to show what the film shows from `start` on, with the picture that is on then at once,
+// or the second one from `late` behind that on.
+static void check_videos(const media_t *whole, const media_t *film, const char *path, const part_t *p, int start, int late,
+                         int hide) {
+    static view_t shown, want, got, seen;
+    const int64_t begin = start * INT64_C(1000), end = p->to * INT64_C(1000), cut_off = FFMIN(p->from * INT64_C(1000), begin);
+    media_t *o = load_with(path, "advanced_editlist", "0"), *by_itself = load(path);
+    const int soon = late == SOON;
+    late = soon ? 0 : late;
+    const int64_t moved = moved_by(o, late);
+    int hides = hide;
+    for (int v = 0; v < 2; v++) {
+        const char *wrong = copy_shows(whole, o, moved, v, &got);
+        hides |= v == 0 && got.n > 0 && got.at[0] < -1001;
+        film_shows(whole, film, v, &shown);
+        want.n = 0;
+        for (int i = 0; i < shown.n && shown.at[i] < end - 1001; i++) {
+            const int64_t at_us = shown.at[i];
+            const int64_t next = FFMIN(at_us + step_of(whole, v), i + 1 < shown.n ? shown.at[i + 1] : INT64_MAX);
+            if (at_us >= begin + (v == 1 ? late * INT64_C(1000) : 0) - 1001) {
+                put_view(&want, shown.number[i], at_us - begin, 0);
+            } else if (at_us < begin - 1001 && next > begin + 1001 && (v == 0 || late == 0)) {
+                put_view(&want, shown.number[i], 0, 0);
+            } else if (!hide && next <= cut_off + 1001) {
+                for (int k = 0; k < got.n && got.at[k] < -1001; k++) {
+                    wrong = got.number[k] == shown.number[i] ? "it still has what lies before the part" : wrong;
+                }
+            }
+        }
+        if (v == 1 && soon) {
+            CHECK(want.n > 0 && want.at[0] > 1001 && want.at[0] <= 100000);
+            want.at[0] = 0;
+        }
+        wrong = wrong == NULL ? differs(&want, &got, end - begin) : wrong;
+        if (wrong != NULL) {
+            fprintf(stderr, "%s, video %d, %d to %d ms, from %d on: %s\n", path, v + 1, p->from, p->to, start, wrong);
+            exit(1);
+        }
+        copy_seen(by_itself, moved, v, &got, &seen);
+        wrong = seen.n > 0 && seen.at[0] < -1001 ? "it shows what lies before the part" : differs(&want, &seen, end - begin);
+        if (wrong != NULL) {
+            fprintf(stderr, "%s, video %d, %d to %d ms, from %d on, by itself: %s\n", path, v + 1, p->from, p->to, start, wrong);
+            exit(1);
+        }
+    }
+    check_sound(whole, o, moved, path, start, p->to, hides);
+    unload(by_itself);
+    unload(o);
+}
+
+static int empty_edit_fixed(void);
+
+static int is_read_right(const part_t *p) { // some versions of FFmpeg fill a pause behind another piece with pictures
+    int n = 0;
+    for (int v = 0; v < 2; v++) {
+        const piece_t *list = pieces_of(p, v);
+        for (int k = 1; list[0].ms > 0 && list[k].ms > 0; k++) {
+            n += list[k].at < 0;
+        }
+    }
+    return n == 0 || empty_edit_fixed();
+}
+
+// A part of the film at `path`, by each way into each kind of file. `whole`: the same film without the pieces of `p`.
+static void try_part(const media_t *whole, const char *path, const part_t *p, int i) {
+    static const char *const outs[] = {"apart.mp4", "apart.mp4", "apart.mkv"};
+    char out[512];
+    if (!is_read_right(p)) {
+        return;
+    }
+    media_t *film = load(path);
+    for (int k = 0; k < 6; k++) {
+        const int to = k / 2, late = p->late[to];
+        const int from = k % 2 == 0 ? p->from / PICTURE_MS * PICTURE_MS : p->from; // the `Remuxer` begins with a whole picture
+        const int start = to == 1 ? FFMAX(from, p->start) : p->start;
+        const int32_t want = late == NEVER ? PION_FFMPEG_E_COPY_KEY : late == EDITS ? PION_FFMPEG_E_COPY_EDITS : 0;
+        int64_t zero = start * INT64_C(1000);
+        if (late == LEAVE || (p->only != 0 && p->only != k % 2 + 1) || !takes(PLAIN, i * 6 + k, 5)) {
+            continue;
+        }
+        int32_t rc = copy_videos(k % 2, path, at(out, outs[to]), p->from, p->to, to == 1, &zero);
+        if (rc != want || (rc == 0 && zero != start * INT64_C(1000))) {
+            fprintf(stderr, "part %d, copy %d: %d, begins at %lld\n", i, k, rc, (long long)zero);
+            exit(1);
+        }
+        if (rc != 0) {
+            no_trace(outs[to]);
+            continue;
+        }
+        if (!p->is_off) {
+            check_videos(whole, film, out, p, start, late, to == 1);
+        }
+        unlink(out);
+    }
+    unload(film);
+}
+
+static void test_videos_apart(void) {
+    static const part_t parts[] = {
+        // The second video has its keyframes elsewhere: no other shows what is on where the first one begins.
+        {.from = 2400, .to = 3600, .start = 2400, .late = {NEVER, 0, NEVER}},
+        {.from = 2400, .to = 4400, .start = 2400, .late = {1680, 0, 1680}},
+        {.from = 2400, .to = 4040, .start = 2400, .late = {NEVER, 0, NEVER}}, // one that is decoded in there, but shown behind it
+        {.from = 2520, .to = 4400, .start = 2400, .late = {1680, 0, 1680}},
+        // It shows nothing before that place, and what its first picture needs is hidden already: before the beginning, or not.
+        {.two = {{-1, 2400}, {600, 3000}}, .from = 2400, .to = 3600, .start = 2400, .late = {0, 0, NEVER}},
+        {.two = {{-1, 2400}, {600, 3000}}, .from = 2400, .to = 5000, .start = 2400, .late = {0, 0, 1440}},
+        {.two = {{-1, 2520}, {600, 3000}}, .from = 2400, .to = 3600, .start = 2400, .late = {NEVER, NEVER, NEVER}},
+        {.two = {{-1, 2520}, {600, 3000}}, .from = 2400, .to = 5000, .start = 2400, .late = {1560, 1560, 1560}},
+        {.two = {{-1, 2520}, {600, 3000}}, .from = 2520, .to = 3600, .start = 2400, .late = {NEVER, 0, NEVER}},
+        // The first video shows nothing yet.
+        {.one = {{-1, 2520}, {0, 3000}}, .from = 0, .to = 2000, .start = 0, .late = {0, 0, LEAVE}},
+        {.one = {{-1, 2520}, {600, 3000}}, .from = 1000, .to = 2440, .start = 1000, .late = {1040, 0, LEAVE}},
+        // What the second piece needs is decoded long before it is shown.
+        {.two = {{0, 2400}, {5440, 560}}, .from = 960, .to = 2400, .start = 960, .late = {1080, 0, 1080}},
+        // The end of one piece has a keyframe, hidden, where the next piece shows one.
+        {.one = {{0, 1200}, {1720, 1800}}, .from = 1440, .to = 2400, .start = 1400, .late = {640, 0, 640}},
+        // The first one begins at 2400 with a keyframe that the film hides. The second one shows one at 2040: with a part
+        // from 2000 on that lies in the file, unseen. One from 2400 on was not to have it.
+        {.one = {{-1, 2400}, {400, 3000}}, .from = 2000, .to = 3600, .start = 2400, .late = {0, 0, LEAVE}},
+        {.one = {{-1, 2400}, {400, 3000}}, .from = 2400, .to = 3600, .start = 2400, .late = {NEVER, 0, LEAVE}},
+        // Its pictures come between those of the first one, 20 ms later, so one is on where the copy begins.
+        {.two = {{-1, 100}, {0, 2320}}, .from = 2400, .to = 3600, .start = 2400, .late = {NEVER, 0, NEVER}},
+        {.two = {{-1, 20}, {0, 5980}}, .from = 2400, .to = 2420, .start = 2400, .late = {NEVER, 0, NEVER}},
+        {.two = {{-1, 20}, {2080, 2380}, {640, 3000}}, .from = 2400, .to = 3600, .start = 2400, .late = {0, 0, NEVER}},
+        {.two = {{-1, 340}, {0, 5660}}, .from = 2520, .to = 3600, .start = 2400, .late = {0, 0, NEVER}},
+        // The part begins inside of the last picture of the second video. The `Remuxer` begins with all of it.
+        {.two = {{0, 2560}, {-1, 1040}}, .from = 2540, .to = 3600, .start = 2400, .late = {NEVER, 0, NEVER}},
+        // The first one pauses, and goes on with a picture that needs those from before the pause.
+        {.one = {{2080, 720}, {-1, 1240}, {1960, 1200}},
+         .from = 880, .to = 1960, .start = 880, .late = {NEVER, 0, NEVER}},
+        // Lists by dice. Each finds a mistake that those before it do not.
+        {.one = {{-1, 40}, {1600, 2040}, {1480, 1520}}, .two = {{120, 120}},
+         .from = 120, .to = 400, .start = 40, .late = {80, 0, LEAVE}},
+        {.one = {{-1, 40}, {400, 120}, {520, 720}, {1240, 120}}, .two = {{40, 80}, {3520, 80}},
+         .from = 0, .to = 80, .start = 40, .late = {0, 0, EDITS}},
+        {.two = {{4000, 1360}, {3880, 200}, {1960, 320}}, .from = 480, .to = 1760, .start = 480, .late = {1160, EDITS, 1160}},
+        {.one = {{-1, 1120}, {2880, 1080}}, .two = {{2560, 680}, {1600, 160}, {4480, 720}},
+         .from = 1280, .to = 2200, .start = 1280, .late = {NEVER, 0, NEVER}},
+        {.one = {{3400, 1880}, {2320, 1560}}, .two = {{0, 6000}},
+         .from = 5200, .to = 5560, .start = 3880, .late = {200, 0, LEAVE}, .only = 2},
+        {.one = {{-1, 640}, {4840, 1000}, {-1, 640}}, .from = 0, .to = 80, .start = 0, .late = {0, 0, 0}},
+        {.one = {{1000, 560}}, .from = 3960, .to = 4080, .start = 1400, .late = {NEVER, 0, 640}},
+        {.one = {{4320, 1680}}, .two = {{-1, 2040}, {480, 320}, {-1, 200}},
+         .from = 1640, .to = 2000, .start = 1440, .late = {0, 0, 0}},
+        {.one = {{-1, 200}, {1240, 120}, {-1, 480}, {1360, 360}, {400, 1800}, {-1, 200}, {4600, 120}},
+         .two = {{1600, 160}, {1720, 1440}, {3160, 720}},
+         .from = 160, .to = 480, .start = 160, .late = {EDITS, LEAVE, EDITS}, .only = 2},
+        {.one = {{4320, 1200}}, .two = {{-1, 1920}, {2560, 160}, {-1, 1760}},
+         .from = 2040, .to = 2760, .start = 2040, .late = {NEVER, LEAVE, NEVER}},
+        {.one = {{240, 280}, {-1, 1120}}, .two = {{-1, 320}, {1920, 40}},
+         .from = 560, .to = 1000, .start = 240, .late = {SOON, 0, 320}},
+        {.two = {{-1, 1920}, {1680, 920}}, .from = 2200, .to = 2760, .start = 1920, .late = {0, 0, 360}},
+        {.one = {{-1, 320}, {880, 160}}, .two = {{4320, 200}}, .from = 80, .to = 480, .start = 320, .late = {0, 0, EDITS}},
+        {.one = {{-1, 1320}, {3040, 1600}, {4360, 1640}}, .from = 0, .to = 1320, .start = 0, .late = {0, 0, 0}},
+        {.one = {{4680, 320}}, .two = {{-1, 1240}, {2000, 1680}}, .from = 0, .to = 80, .start = 0, .late = {0, 0, LEAVE}},
+        {.one = {{1480, 120}, {4600, 1400}, {5080, 360}}, .two = {{1920, 280}, {-1, 80}},
+         .from = 1360, .to = 1760, .start = 1360, .late = {EDITS, EDITS, EDITS}},
+        {.one = {{1960, 1440}, {-1, 1560}, {3280, 1800}}, .two = {{4120, 120}, {1000, 160}},
+         .from = 360, .to = 960, .start = 360, .late = {EDITS, 0, EDITS}},
+        {.one = {{40, 1200}, {-1, 640}, {4600, 640}, {3880, 640}}, .two = {{-1, 320}, {5080, 640}, {2680, 440}, {-1, 840}},
+         .from = 1640, .to = 2080, .start = 1920, .late = {0, LEAVE, EDITS}},
+        {.one = {{4320, 280}}, .two = {{4320, 440}}, .from = 0, .to = 440, .start = 0, .late = {0, 0, EDITS}},
+        {.one = {{-1, 1680}, {2920, 320}, {760, 1520}}, .two = {{3960, 1680}},
+         .from = 2000, .to = 2320, .start = 2000, .late = {0, 0, EDITS}},
+        {.one = {{1480, 1520}, {-1, 1680}, {4360, 1320}, {2200, 1360}},
+         .from = 4640, .to = 5840, .start = 4640, .late = {NEVER, LEAVE, EDITS}, .only = 2},
+        {.one = {{-1, 1320}, {3880, 1960}, {1960, 520}, {-1, 400}, {5560, 440}},
+         .from = 3960, .to = 4760, .start = 4200, .late = {EDITS, 0, EDITS}},
+        {.one = {{-1, 1960}, {2800, 280}, {160, 1080}}, .two = {{-1, 200}, {4120, 1040}},
+         .from = 0, .to = 360, .start = 0, .late = {NEVER, NEVER, EDITS}},
+        {.one = {{-1, 1520}, {1480, 640}, {-1, 1160}, {160, 1400}}, .two = {{-1, 1480}, {2040, 240}},
+         .from = 2760, .to = 3560, .start = 3320, .late = {0, 0, EDITS}},
+        {.one = {{3400, 680}, {5320, 680}}, .two = {{1360, 200}, {2080, 1560}, {4360, 160}, {3160, 320}},
+         .from = 2080, .to = 2240, .start = 2080, .late = {NEVER, 0, NEVER}, .only = 2},
+        {.one = {{4000, 120}, {1480, 120}, {-1, 360}, {40, 160}}, .two = {{1120, 600}, {1720, 1560}, {4960, 840}},
+         .from = 1040, .to = 1400, .start = 1040, .late = {NEVER, 0, EDITS}},
+        {.one = {{0, 1640}, {-1, 1600}, {3400, 120}}, .two = {{880, 280}, {4000, 880}, {2800, 120}, {4120, 1880}},
+         .from = 1320, .to = 1480, .start = 1320, .late = {NEVER, 0, NEVER}},
+        {.one = {{-1, 600}, {1240, 1000}, {2320, 120}},
+         .two = {{-1, 880}, {1000, 800}, {-1, 520}, {1840, 240}, {-1, 560}, {1000, 120}},
+         .from = 1680, .to = 2200, .start = 1680, .late = {0, 0, 0}, .only = 2},
+        {.two = {{-1, 200}, {80, 1800}, {4520, 240}, {1480, 800}}, .from = 0, .to = 240, .start = 0, .late = {NEVER, NEVER, EDITS}},
+        {.two = {{-1, 1000}, {3360, 240}, {560, 320}}, .from = 227, .to = 2067, .start = 0, .late = {NEVER, NEVER, NEVER}},
+        {.one = {{4120, 600}, {5440, 40}}, .from = 4080, .to = 5960, .start = 1160, .late = {880, 0, EDITS}, .only = 2},
+        {.one = {{5240, 738}, {5880, 120}}, .two = {{3840, 1309}, {-1, 1560}, {3240, 120}, {800, 1720}},
+         .from = 4000, .to = 4600, .start = 777, .late = {LEAVE, 0, EDITS}, .only = 2},
+        {.one = {{-1, 1000}, {5800, 200}, {5360, 560}}, .two = {{760, 360}, {80, 280}},
+         .from = 680, .to = 1800, .start = 680, .late = {EDITS, EDITS, EDITS}},
+        {.one = {{3600, 431}, {-1, 1040}, {280, 2092}, {3640, 240}}, .two = {{-1, 1600}, {680, 200}, {4920, 680}},
+         .from = 0, .to = 2320, .start = 0, .late = {EDITS, EDITS, EDITS}},
+        {.one = {{-1, 1880}, {4760, 1120}, {1680, 240}, {5600, 400}},
+         .two = {{-1, 840}, {5880, 120}, {2680, 840}, {4520, 1478}, {-1, 320}, {1000, 1680}},
+         .from = 1000, .to = 1600, .start = 1000, .late = {NEVER, 0, NEVER}},
+        // By the list the second one was over before, though FFmpeg shows its last picture for a little longer.
+        {.one = {{4080, 200}, {-1, 520}, {3800, 2086}}, .two = {{-1, 1280}, {760, 288}, {3720, 80}},
+         .from = 1880, .to = 2240, .start = 1680, .late = {VIDEO_MS, 0, VIDEO_MS}},
+        // The first one is shown somewhat before its piece begins.
+        {.one = {{-1, 720}, {1320, 40}, {-1, 1600}, {5120, 855}}, .two = {{1240, 1600}, {-1, 280}, {2440, 111}},
+         .from = 2000, .to = 2360, .start = 2320, .late = {0, 0, LEAVE}},
+        // The film pauses at the end.
+        {.one = {{-1, 360}, {1240, 120}}, .two = {{-1, 1760}, {3800, 51}, {-1, 1160}, {3200, 320}, {5040, 960}, {-1, 1480}},
+         .from = 5280, .to = 5960, .start = 5280, .late = {0, 0, LEAVE}},
+        // The same with pieces that begin elsewhere.
+        {.one = {{4320, 1200}}, .two = {{-1, 1960}, {2520, 80}, {4000, 40}, {-1, 1760}},
+         .from = 2040, .to = 2760, .start = 2040, .late = {NEVER, EDITS, NEVER}, .is_off = 1},
+        {.one = {{3360, 680}, {5320, 680}}, .two = {{1320, 200}, {2080, 1560}, {4360, 160}, {3160, 320}},
+         .from = 2080, .to = 2240, .start = 2080, .late = {NEVER, 0, NEVER}, .only = 2, .is_off = 1},
+        {.one = {{-1, 600}, {1280, 1040}, {2320, 120}},
+         .two = {{-1, 880}, {1040, 800}, {-1, 520}, {1840, 240}, {-1, 560}, {1040, 80}},
+         .from = 1680, .to = 2200, .start = 1680, .late = {0, 0, 0}, .is_off = 1},
+        {.one = {{-1, 40}, {400, 120}, {520, 720}, {1240, 120}}, .two = {{80, 80}, {3520, 120}},
+         .from = 0, .to = 80, .start = 40, .late = {0, 0, EDITS}, .is_off = 1},
+        {.one = {{0, 1640}, {-1, 1600}, {3400, 120}}, .two = {{880, 280}, {4000, 880}, {2800, 40}, {4120, 1880}},
+         .from = 1320, .to = 1480, .start = 1320, .late = {NEVER, 0, NEVER}, .is_off = 1},
+        {.one = {{0, 280}, {5320, 120}}, .two = {{4840, 200}, {4120, 280}, {4120, 1880}, {1120, 280}},
+         .from = 680, .to = 1800, .start = 480, .late = {LEAVE, 0, EDITS}, .is_off = 1},
+        {.one = {{-1, 680}, {1920, 200}, {2800, 1560}}, .two = {{-1, 1400}, {2240, 720}, {4000, 80}},
+         .from = 1680, .to = 2440, .start = 1680, .late = {NEVER, EDITS, NEVER}, .is_off = 1},
+    };
+    char whole[512], film[512];
+    make_videos(at(whole, "videos.mp4"), 0);
+    media_t *m = load(whole);
+    for (int i = 0; i < (int)(sizeof(parts) / sizeof(parts[0])); i++) {
+        put_pieces(whole, at(film, "pieces.mp4"), &parts[i]);
+        try_part(m, film, &parts[i], i);
+    }
+    unload(m);
+    unlink(film);
+    unlink(whole);
+}
+
+// The same out of Matroska, which has no edit lists, but may hide the beginning of the copy too.
+static void test_videos_matroska(void) {
+    static const part_t parts[] = {
+        {.from = 2400, .to = 3600, .start = 2400, .late = {NEVER, 0, NEVER}},
+        {.from = 2400, .to = 4400, .start = 2400, .late = {1680, 0, 1680}},
+        {.from = 2400, .to = 4040, .start = 2400, .late = {NEVER, 0, NEVER}},
+        {.from = 2520, .to = 4400, .start = 2400, .late = {1680, 0, 1680}},
+    };
+    char film[512];
+    make_videos(at(film, "videos.mkv"), 0);
+    media_t *m = load(film);
+    for (int i = 0; i < (int)(sizeof(parts) / sizeof(parts[0])); i++) {
+        try_part(m, film, &parts[i], i);
+    }
+    unload(m);
+    unlink(film);
+}
+
+// The second video shows two pictures a second. The one that is on where a part begins came long before, and is all that is
+// shown of it there, or in the whole part.
+static void test_videos_slow(void) {
+    static const part_t parts[] = {
+        {.from = 2960, .to = 3480, .start = 2880, .late = {120, 0, 120}},
+        {.from = 2600, .to = 2920, .start = 2400, .late = {NEVER, 0, NEVER}},
+        {.from = 2900, .to = 2980, .start = 2880, .late = {NEVER, 0, NEVER}},
+        // It is over by the time that is asked for, or before the first video begins; the next one comes behind the end, or
+        // what is on there is hidden: a part without it lacks nothing.
+        {.two = {{0, 2500}}, .from = 2499, .to = 2920, .start = 2400, .late = {100, 0, 100}},
+        {.one = {{-1, 2700}, {480, 3000}}, .two = {{0, 2500}},
+         .from = 2450, .to = 3480, .start = 2700, .late = {0, LEAVE, 0}},
+        {.two = {{0, 2000}, {-1, 2000}, {2000, 2000}}, .from = 2600, .to = 2920, .start = 2400, .late = {0, 0, 0}},
+        {.two = {{0, 2000}, {-1, 2000}, {2000, 2000}}, .from = 3600, .to = 3800, .start = 3360, .late = {0, 0, 0}},
+        // From the beginning on, where the first video shows nothing yet: the copy begins with that one.
+        {.one = {{-1, 1000}, {120, 2000}}, .two = {{-1, 600}, {1000, 1000}},
+         .from = 0, .to = 2000, .start = 1000, .late = {0, 0, EDITS}},
+        // Lists by dice, as in `test_videos_apart`.
+        {.one = {{-1, 80}, {4520, 1480}, {4760, 312}}, .two = {{3640, 720}, {-1, 720}, {2680, 2000}, {4400, 1600}, {1840, 80}},
+         .from = 3080, .to = 3960, .start = 2560, .late = {0, 0, 380}, .only = 2},
+        {.one = {{3160, 1895}, {3440, 280}}, .two = {{-1, 400}, {4640, 240}, {3320, 1532}},
+         .from = 640, .to = 920, .start = 640, .late = {NEVER, 0, NEVER}},
+        {.one = {{-1, 40}, {4160, 320}, {-1, 1800}, {5320, 680}}, .two = {{3800, 978}, {40, 1360}, {2640, 1520}},
+         .from = 3458, .to = 4058, .start = 2560, .late = {0, 0, 0}, .only = 2},
+        {.one = {{-1, 1280}, {4160, 1833}, {4160, 400}, {-1, 200}, {3160, 1640}},
+         .two = {{920, 800}, {4880, 1120}, {240, 40}, {-1, 160}, {2280, 92}},
+         .from = 0, .to = 1920, .start = 0, .late = {EDITS, EDITS, EDITS}, .only = 1},
+        {.one = {{2280, 1960}}, .two = {{-1, 1480}, {3960, 1200}, {3880, 2120}, {2080, 520}, {5080, 919}},
+         .from = 5800, .to = 5960, .start = 5800, .late = {0, 0, EDITS}},
+        {.one = {{3160, 140}, {3160, 760}, {4480, 1120}}, .two = {{-1, 2000}, {5240, 163}, {2280, 1440}, {1920, 1400}},
+         .from = 3320, .to = 3760, .start = 3320, .late = {NEVER, NEVER, EDITS}},
+        {.one = {{40, 109}}, .two = {{3920, 2042}, {3240, 80}, {2360, 280}},
+         .from = 2160, .to = 2520, .start = 2160, .late = {NEVER, NEVER, LEAVE}},
+        {.two = {{5680, 283}, {5040, 834}, {-1, 1800}, {2200, 1440}, {3440, 400}},
+         .from = 812, .to = 1292, .start = 480, .late = {0, 0, LEAVE}},
+        {.one = {{2760, 280}, {320, 80}}, .two = {{4320, 120}, {2920, 124}, {5480, 520}, {2600, 640}},
+         .from = 720, .to = 2160, .start = 720, .late = {300, 300, LEAVE}},
+        {.one = {{-1, 360}, {4520, 280}, {-1, 680}, {4720, 1277}}, .two = {{3320, 240}, {-1, 280}, {5640, 172}, {160, 1973}, {1000, 1360}},
+         .from = 3840, .to = 4320, .start = 2320, .late = {EDITS, 0, 1845}, .only = 2},
+        // Its only piece begins inside of a slide, which FFmpeg hides then: it shows nothing. Or FFmpeg shows one elsewhere,
+        // and has the last one of the piece before on where that plays.
+        {.two = {{1600, 320}}, .from = 0, .to = 480, .start = 0, .late = {0, 0, 0}},
+        {.two = {{4240, 1360}, {1720, 652}}, .from = 1400, .to = 2640, .start = 960, .late = {180, NEVER, 180}},
+        {.two = {{240, 280}, {5000, 880}, {-1, 880}, {1360, 580}}, .from = 1456, .to = 3536, .start = 1440, .late = {NEVER, NEVER, NEVER}},
+        // The first three once more, out of Matroska.
+        {.from = 2960, .to = 3480, .start = 2880, .late = {120, 0, 120}},
+        {.from = 2600, .to = 2920, .start = 2400, .late = {NEVER, 0, NEVER}},
+        {.from = 2900, .to = 2980, .start = 2880, .late = {NEVER, 0, NEVER}},
+    };
+    enum { ALL = sizeof(parts) / sizeof(parts[0]), MP4 = ALL - 3 };
+    char whole[512], film[512];
+    for (int mkv = 0; mkv < 2; mkv++) {
+        make_videos(at(whole, mkv ? "slides.mkv" : "slides.mp4"), 1);
+        media_t *m = load(whole);
+        for (int i = mkv ? MP4 : 0; i < (mkv ? ALL : MP4); i++) {
+            if (!mkv) {
+                put_pieces(whole, at(film, "pieces.mp4"), &parts[i]);
+            }
+            try_part(m, mkv ? whole : film, &parts[i], i);
+        }
+        unload(m);
+        unlink(whole);
+    }
+    unlink(film);
+}
+
+// A part of a film behind the beginning of it, where a slide may be on that lasts for longer than that. Each video has to begin
+// there with a keyframe too, and nothing is hidden.
+static void test_videos_later(void) {
+    static const char *const films[] = {"videos.mp4", "slides.mp4"}, *const outs[] = {"later.mp4", "later.mkv"};
+    static const part_t parts[] = {
+        {.from = 2400, .to = 3600, .start = 2400, .late = {NEVER, 0, NEVER}},
+        {.from = 2400, .to = 4400, .start = 2400, .late = {1680, 0, 1680}},
+        {.two = {{-1, 2400}, {600, 3000}}, .from = 2400, .to = 5000, .start = 2400, .late = {1440, 0, 1440}},
+        {.one = {{-1, 2520}, {600, 3000}}, .from = 1000, .to = 2440, .start = 1000, .late = {1040, 0, 1040}},
+        {.from = 2600, .to = 2920, .start = 2400, .late = {NEVER, 0, NEVER}}, // of slides: the one that is on came before 2400
+        {.from = 2960, .to = 3480, .start = 2880, .late = {120, 0, 120}},
+    };
+    static view_t first, then, want, got;
+    char whole[2][512], film[512], out[512], said[256];
+    media_t *of[2];
+    for (int slides = 0; slides < 2; slides++) {
+        make_videos(at(whole[slides], films[slides]), slides);
+        of[slides] = load(whole[slides]);
+    }
+    for (int i = 0; i < 2 * (int)(sizeof(parts) / sizeof(parts[0])); i++) {
+        const part_t *p = &parts[i / 2];
+        const int late = p->late[i % 2 * 2], slides = i >= 8;
+        const int64_t zero = p->start * INT64_C(1000), at_us = slides ? 1720000 : 1000000; // a keyframe is on then
+        if (!takes(PLAIN, i, 3)) {
+            continue;
+        }
+        put_pieces(whole[slides], at(film, "pieces.mp4"), p);
+        int64_t start = -1, h = remuxer(at(out, outs[i % 2]), PION_FFMPEG_COPY_ALL);
+        EQ(add(h, whole[slides], 0, at_us, &start), 0);
+        EQ(add(h, film, p->from * INT64_C(1000), p->to * INT64_C(1000), &start), 0);
+        EQ(start, zero);
+        const int32_t rc = run(h);
+        pion_ffmpeg_strerror(rc, said, sizeof(said)); // on this thread, before anything else
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        EQ(rc, late == NEVER ? PION_FFMPEG_E_COPY_KEY : 0);
+        if (rc != 0) {
+            CHECK(strstr(said, "clip 2: stream 1 shows pictures") != NULL);
+            no_trace(outs[i % 2]);
+            continue;
+        }
+        const media_t *m = of[slides];
+        media_t *f = load(film), *o = load(out);
+        for (int v = 0; v < 2; v++) {
+            const char *wrong = copy_shows(m, o, moved_by(o, 0), v, &got);
+            film_shows(m, m, v, &first);
+            film_shows(m, f, v, &then);
+            want.n = 0;
+            for (int k = 0; k < first.n && first.at[k] < at_us - 1001; k++) {
+                put_view(&want, first.number[k], first.at[k], 0);
+            }
+            for (int k = 0; k < then.n && then.at[k] < p->to * INT64_C(1000) - 1001; k++) {
+                if (then.at[k] > zero + (v == 1 ? late * INT64_C(1000) : 0) - 1001) {
+                    put_view(&want, then.number[k], then.at[k] - zero + at_us, 0);
+                }
+            }
+            for (int k = 0; wrong == NULL && k < want.n; k++) {
+                int same = k < got.n && got.number[k] == want.number[k] && llabs(got.at[k] - want.at[k]) <= 1001;
+                wrong = same ? NULL : "another picture";
+            }
+            wrong = wrong == NULL && got.n > want.n + 3 ? "it goes on" : wrong;
+            if (wrong != NULL) {
+                fprintf(stderr, "%s, video %d, clip %d: %s\n", outs[i % 2], v + 1, i / 2, wrong);
+                exit(1);
+            }
+        }
+        unload(o);
+        unload(f);
+        unlink(out);
+    }
+    for (int slides = 0; slides < 2; slides++) {
+        unload(of[slides]);
+        unlink(whole[slides]);
+    }
+    unlink(film);
+}
+
+// A film of `n` pictures of 1 s, beside which the second video has `stills` that last for `still_ms`.
+typedef struct {
+    int n, stills, still_ms;
+    int wait_ms;       // all but the first of them are shown so long after they are decoded
+    const int *behind; // each lies behind so many packets of the first one; all that are left at the end. NULL: beside those
+} far_t;
+
+static void make_far(const char *path, const far_t *f) {
+    static const char mpeg4[] = "mp4\0\0mpeg4\0\0g=1\nbf=0\nqmax=4\n\0\0", mpeg2[] = "mp4\0\0mpeg2video\0\0g=1\nbf=0\nqmax=4\n\0\0";
+    const int known = strstr(path, ".mp4") != NULL; // of MPEG-2 the header of an MP4 says how large it is, of MPEG-4 the first packet
+    const int counts[] = {f->n, f->stills}, lasts[] = {1000, f->still_ms};
+    int done[2] = {0, 0};
+    char from[2][512];
+    AVFormatContext *in[2] = {NULL, NULL}, *out = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(pkt != NULL && avformat_alloc_output_context2(&out, NULL, NULL, path) >= 0);
+    for (int v = 0; v < 2; v++) {
+        make_frames_wh(at(from[v], v == 0 ? "one.mp4" : "two.mp4"), known ? mpeg2 : mpeg4, known ? sizeof(mpeg2) : sizeof(mpeg4), 2000000,
+                       counts[v], v == 0 ? W : VIDEO_WIDE, v == 0 ? H : 32);
+        EQ(avformat_open_input(&in[v], from[v], NULL, NULL), 0);
+        CHECK(avformat_find_stream_info(in[v], NULL) >= 0);
+        AVStream *st = avformat_new_stream(out, NULL);
+        CHECK(st != NULL && avcodec_parameters_copy(st->codecpar, in[v]->streams[0]->codecpar) >= 0);
+        st->codecpar->codec_tag = 0;
+        st->time_base = (AVRational){1, 1000};
+        st->avg_frame_rate = (AVRational){1000, lasts[v]};
+    }
+    CHECK(avio_open(&out->pb, path, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
+    while (done[0] < f->n || done[1] < f->stills) {
+        const int place = f->behind != NULL && done[1] < f->stills ? f->behind[done[1]] : done[1] * f->still_ms / 1000;
+        const int v = done[1] < f->stills && (done[0] == f->n || place <= done[0]);
+        CHECK(av_read_frame(in[v], pkt) >= 0);
+        if (pkt->stream_index == 0) {
+            const AVRational ms = {1, 1000};
+            const int64_t due = done[v] * (int64_t)lasts[v];
+            pkt->dts = av_rescale_q(due, ms, out->streams[v]->time_base);
+            pkt->pts = av_rescale_q(due + (v == 1 && done[v] > 0 ? f->wait_ms : 0), ms, out->streams[v]->time_base);
+            done[v]++;
+            pkt->duration = av_rescale_q(lasts[v], ms, out->streams[v]->time_base);
+            pkt->stream_index = v;
+            pkt->pos = -1;
+            CHECK(av_write_frame(out, pkt) >= 0);
+        }
+        av_packet_unref(pkt);
+    }
+    CHECK(av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    av_packet_free(&pkt);
+    for (int v = 0; v < 2; v++) {
+        avformat_close_input(&in[v]);
+        unlink(from[v]);
+    }
+}
+
+// An encoder that waits for more pictures gives out those that last for long only then: they lie far behind what the first
+// video shows with them, in Matroska anywhere. And where a video is over long before a part begins nobody reads the film up to
+// there.
+static void test_videos_far(void) {
+    static const struct { // of the second video: which one is shown there, and from when on (s)
+        int from, to, hide, still, at;
+    } parts[] = {
+        {0, 2, 0, 0, 0}, {3, 5, 0, NEVER, 0}, {3, 5, 1, 0, 0}, {7, 9, 0, 1, 1}, {10, 12, 1, 1, 0},
+    };
+    static const int behind[] = {14, 16};
+    char film[512], out[512];
+    make_far(at(film, "far.mkv"), &(far_t){.n = 16, .stills = 2, .still_ms = 8000, .behind = behind});
+    media_t *m = load(film);
+    for (int i = 0; i < 2 * (int)(sizeof(parts) / sizeof(parts[0])); i++) {
+        const int from = parts[i / 2].from, to = parts[i / 2].to, still = parts[i / 2].still;
+        int64_t zero = from * INT64_C(1000000);
+        if (!takes(PLAIN, i, 3)) {
+            continue;
+        }
+        const char *name = parts[i / 2].hide || i % 4 == 0 ? "far.mp4" : "some.mkv";
+        const tc_out_t o = {.path = at(out, name), .video = "copy", .maps = {"0:0", "0:1"}};
+        const int32_t rc = i % 2 == 0           ? copy_videos(0, film, out, from * 1000, to * 1000, parts[i / 2].hide, &zero)
+                           : parts[i / 2].hide ? tc_hiding(film, from * 1000, to * 1000, o)
+                                               : tc_one(film, from * 1000, to * 1000, o);
+        EQ(rc, still == NEVER ? PION_FFMPEG_E_COPY_KEY : 0);
+        EQ(zero, from * INT64_C(1000000));
+        if (rc != 0) {
+            no_trace(name);
+            continue;
+        }
+        media_t *copy = load(out);
+        for (int v = 0; v < 2; v++) {
+            const int is = video_of(copy, v);
+            int n = 0;
+            for (int k = 0; k < count(copy, is); k++) {
+                const pkt_t *p = nth_packet(copy, is, k);
+                if (!p->skip) {
+                    const pkt_t *q = nth_packet(m, v, (v == 0 ? from : still) + n);
+                    CHECK(q != NULL && p->sum == q->sum && near((int)p->pts, (v == 0 ? n : parts[i / 2].at) * 1000000, 1001));
+                    n++;
+                }
+            }
+            EQ(n, v == 0 ? to - from : 1);
+        }
+        unload(copy);
+        unlink(out);
+    }
+    unload(m);
+    unlink(film);
+    static const struct {
+        const char *name;
+        far_t film;
+        int from, to, hide, still, shown; // s; which one of the second video is the first, and how many are shown
+    } films[] = {
+        {"long.mp4", {.n = 100, .stills = 1, .still_ms = 1000}, 90, 92, 1, 0, 0},
+        {"long.mkv", {.n = 100, .stills = 1, .still_ms = 1000}, 90, 92, 1, 0, 0},
+        // What is on at the beginning was decoded 40 keyframes before that.
+        {"early.mp4", {.n = 100, .stills = 60, .still_ms = 1000, .wait_ms = 40000}, 45, 47, 1, 5, 2},
+    };
+    for (int i = 0; i < 2 * (int)(sizeof(films) / sizeof(films[0])); i++) {
+        const int from = films[i / 2].from, to = films[i / 2].to, before = READ();
+        int64_t zero = 0;
+        if (i % 2 == 0) {
+            make_far(at(film, films[i / 2].name), &films[i / 2].film);
+        }
+        if (takes(ASAN, i, 3)) {
+            const tc_out_t o = {.path = at(out, "far.mp4"), .video = "copy", .maps = {"0:0", "0:1"}};
+            const int32_t rc = i % 2 == 0          ? copy_videos(0, film, out, from * 1000, to * 1000, films[i / 2].hide, &zero)
+                               : films[i / 2].hide ? tc_hiding(film, from * 1000, to * 1000, o)
+                                                   : tc_one(film, from * 1000, to * 1000, o);
+            EQ(rc, 0);
+            CHECK(i >= 4 || READ() - before <= 60);
+            media_t *whole = load(film), *copy = load(out);
+            const int is = video_of(copy, 1);
+            int n = 0;
+            for (int k = 0; is >= 0 && k < count(copy, is); k++) {
+                const pkt_t *p = nth_packet(copy, is, k), *q = nth_packet(whole, 1, films[i / 2].still + n);
+                if (!p->skip && p->pts < (to - from) * 1000000 - 1001) { // a `Transcoder` goes by when a picture is decoded
+                    CHECK(q != NULL && p->sum == q->sum && near((int)p->pts, (int)q->pts - from * 1000000, 1001));
+                    n++;
+                }
+            }
+            EQ(n, films[i / 2].shown);
+            unload(copy);
+            unload(whole);
+            unlink(out);
+        }
+        if (i % 2 == 1) {
+            unlink(film);
+        }
+    }
+}
+
+// The index of an MP4 may not name a picture that is a keyframe. No copy begins with that one, and a part in which nothing else is
+// shown of a video cannot have it: that is an error, never a copy without it.
+static void test_videos_unnamed(void) {
+    static const struct {
+        int unnamed; // so many keyframes
+        part_t part;
+    } parts[] = {
+        {3, {.from = 2400, .to = 3600, .late = {NEVER, NEVER, NEVER}}},
+        {3, {.two = {{0, 1200}, {600, 1200}}, .from = 0, .to = 2000, .late = {NEVER, NEVER, NEVER}}},
+        {3, {.two = {{0, 1200}, {2400, 1200}, {600, 1200}}, .from = 1440, .to = 2880, .late = {NEVER, NEVER, NEVER}}},
+        {1, {.from = 480, .to = 1400, .late = {NEVER, NEVER, NEVER}}},
+        {1, {.from = 480, .to = 3000, .start = 480, .late = {1560, 1560, 1560}}},
+        {1, {.two = {{0, 1400}, {2040, 2000}}, .from = 480, .to = 1400, .late = {NEVER, NEVER, NEVER}}},
+    };
+    char whole[512], changed[512], film[512];
+    make_videos(at(whole, "videos.mp4"), 0);
+    media_t *m = load(whole);
+    for (int i = 0; i < (int)(sizeof(parts) / sizeof(parts[0])); i++) {
+        unname_keys(whole, at(changed, "changed.mp4"), parts[i].unnamed);
+        put_pieces(changed, at(film, "pieces.mp4"), &parts[i].part);
+        try_part(m, film, &parts[i].part, i);
+    }
+    unload(m);
+    unlink(whole);
+    unlink(changed);
+    unlink(film);
+}
+
+// 12 s of two videos, the second with one keyframe, at its beginning. 0 = not with this FFmpeg.
+// `PROGRAM`: a program stream has no header that names its streams, each is known once its first packet comes. Half a second of
+// sound begins at 8 s: behind what FFmpeg reads when it opens a file, and before what it reads of the end to learn how long that
+// is, which may be 500 kB.
+// `LATE`: an MP4 in fragments, of which FFmpeg knows only those that it has read. The second video begins at 6 s.
+// `NOTHING`: an MP4 that has the second video, but no picture of it.
+enum { PROGRAM, LATE, NOTHING };
+static int make_half_known(const char *path, int kind) {
+    enum { SECONDS = 12 };
+    const int pack = kind == PROGRAM ? 3200 : 2200;
+    const char *format = kind == PROGRAM ? "vob" : "mp4";
+    const int counts[] = {SECONDS * FPS, (kind == LATE ? SECONDS / 2 : SECONDS) * FPS};
+    char from[2][512];
+    AVFormatContext *in[2] = {NULL, NULL}, *out = NULL;
+    AVDictionary *opts = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    if (av_guess_format(format, NULL, NULL) == NULL || (kind == PROGRAM && av_find_input_format("mpeg") == NULL)) {
+        av_packet_free(&pkt);
+        return 0;
+    }
+    CHECK(pkt != NULL && avformat_alloc_output_context2(&out, NULL, format, path) >= 0);
+    out->max_delay = 700000;
+    out->max_interleave_delta = 0; // all are put in order, however late one begins
+    if (kind == PROGRAM) { // with the rate that FFmpeg 5.1 takes by itself one video lies behind the other
+        CHECK(av_dict_set(&opts, "muxrate", "20000000", 0) >= 0);
+    } else if (kind == LATE) { // `frag_discont` and `avoid_negative_ts`: a video that begins later says so
+        CHECK(av_dict_set(&opts, "movflags", "frag_keyframe+empty_moov+default_base_moof+global_sidx+frag_discont", 0) >= 0 &&
+              av_dict_set(&opts, "avoid_negative_ts", "disabled", 0) >= 0);
+    }
+    make_frames(at(from[0], "one.mp4"), NAMES("mp4\0\0mpeg2video\0\0g=12\nsc_threshold=1000000000\n\0mp2\0"), 2000000, counts[0]);
+    make_frames_wh(at(from[1], "two.mp4"), NAMES("mp4\0\0mpeg2video\0\0g=600\nsc_threshold=1000000000\n\0mp2\0"), 2000000, counts[1],
+                   VIDEO_WIDE, 32);
+    for (int v = 0; v < 2; v++) {
+        EQ(avformat_open_input(&in[v], from[v], NULL, NULL), 0);
+        CHECK(avformat_find_stream_info(in[v], NULL) >= 0);
+    }
+    for (int k = 0; k < (kind == NOTHING ? 2 : 3); k++) {
+        const AVStream *of = in[k % 2]->streams[k == 2];
+        AVStream *st = avformat_new_stream(out, NULL);
+        CHECK(st != NULL && avcodec_parameters_copy(st->codecpar, of->codecpar) >= 0);
+        st->codecpar->codec_tag = 0;
+        st->time_base = of->time_base;
+    }
+    CHECK(avio_open(&out->pb, path, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, &opts) >= 0);
+    av_dict_free(&opts);
+    for (int v = 0; v < 2; v++) {
+        while (av_read_frame(in[v], pkt) >= 0) {
+            const AVRational ticks = in[v]->streams[pkt->stream_index]->time_base, ms = {1, 1000};
+            const int k = pkt->stream_index == 0 ? v : v == 0 && kind != NOTHING ? 2 : 3;
+            const int64_t at_ms = av_rescale_q(pkt->pts, ticks, ms);
+            if (k < 2 || (k == 2 && (kind == LATE || (at_ms >= 8000 && at_ms < 8500)))) {
+                const int more = k < 2 ? FFMAX(pack - pkt->size, 0) : 0; // of several pictures in a pack only the first has a time
+                const int64_t late = k == 1 && kind == LATE ? av_rescale_q(SECONDS * 500, ms, out->streams[k]->time_base) : 0;
+                CHECK(av_grow_packet(pkt, more) == 0);
+                memset(pkt->data + pkt->size - more, 0, (size_t)more);
+                av_packet_rescale_ts(pkt, ticks, out->streams[k]->time_base);
+                pkt->pts += late;
+                pkt->dts += late;
+                pkt->stream_index = k;
+                pkt->pos = -1;
+                CHECK(av_interleaved_write_frame(out, pkt) >= 0);
+            }
+            av_packet_unref(pkt);
+        }
+        avformat_close_input(&in[v]);
+        unlink(from[v]);
+    }
+    CHECK(av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    av_packet_free(&pkt);
+    if (kind == LATE) {
+        forget_fragments(path);
+    } else if (kind == NOTHING) {
+        forget_track(path);
+    }
+    int known = 2;
+    if (kind == PROGRAM) { // another FFmpeg may read more of it
+        EQ(avformat_open_input(&in[0], path, NULL, NULL), 0);
+        CHECK(avformat_find_stream_info(in[0], NULL) >= 0);
+        known = (int)in[0]->nb_streams;
+        avformat_close_input(&in[0]);
+    }
+    return known == 2;
+}
+
+// A video that FFmpeg does not know of yet is not left out without a word, and one without a picture is not missed. For that
+// nobody reads an MP4 whose header tells it.
+static void test_videos_half_known(void) {
+    static const char *const films[] = {"program.vob", "late.mp4", "nothing.mp4"}, *const outs[] = {"known.mp4", "known.mkv"};
+    char film[512], out[512];
+    for (int i = 0, is = 0; i < 18; i++) {
+        const int kind = i / 6, api = i % 2, hide = i % 6 / 2 == 1, mkv = i % 6 / 2 == 2;
+        const tc_out_t o = {.path = at(out, outs[mkv]), .video = "copy", .maps = {"0:0", "0:1"}};
+        int64_t zero = 0;
+        is = i % 6 == 0 ? make_half_known(at(film, films[kind]), kind) : is;
+        if (i % 6 == 0 && !is) {
+            fprintf(stderr, "%s: skipped, not with this FFmpeg\n", films[kind]);
+        }
+        if (is && takes(ASAN, i, 5)) {
+            const int before = READ();
+            const int32_t rc = api == 0 ? copy_videos(0, film, out, 4000, 7000, hide, &zero)
+                               : hide   ? tc_hiding(film, 4000, 7000, o)
+                                        : tc_one(film, 4000, 7000, o);
+            const int read = READ() - before;
+            if (rc != (kind == PROGRAM && !hide ? PION_FFMPEG_E_COPY_KEY : 0) || (kind == NOTHING && read > 400)) {
+                fprintf(stderr, "%s, copy %d: %d, %d packets read\n", film, i % 6, rc, read);
+                exit(1);
+            }
+            media_t *m = rc == 0 ? load(out) : NULL;
+            for (int v = 0; m != NULL && v < 2; v++) {
+                // Where nothing is hidden the part begins with the keyframe at 3840 ms. MPEG-2 is decoded one picture ahead.
+                const int st = video_of(m, v), whole = hide || v == 1 ? 3 * FPS : 3 * FPS + 4;
+                const int all = v == 0 || kind == PROGRAM ? whole : kind == LATE ? FPS : 0;
+                int shown = 0;
+                for (int k = 0; st >= 0 && k < count(m, st); k++) {
+                    shown += !nth_packet(m, st, k)->skip;
+                }
+                CHECK(near(shown, all, all > 0 ? 2 : 0));
+            }
+            if (m != NULL) {
+                unload(m);
+                unlink(out);
+            }
+            no_trace(outs[mkv]);
+        }
+        if (i % 6 == 5) {
+            unlink(film);
+        }
+    }
+}
+
+// Of a part in which the only video shows nothing yet a `Transcoder` copies the sound if it begins with the film, and none of
+// the pictures that are hidden there. Any other part begins where that video does, so there is nothing before that.
+static void test_video_unseen(void) {
+    static const char *const outs[] = {"unseen.mp4", "unseen.mkv"};
+    char whole[512], film[512], out[512];
+    make_frames(at(whole, "all.mp4"), NAMES("mp4\0\0mpeg4\0\0g=12\nbf=2\nqmax=4\nsc_threshold=1000000000\n\0mp2\0"), 4000000, 90);
+    make_sound_first(whole, at(film, "late.mp4"), 2, 0);
+    for (int k = 0; k < 2; k++) {
+        const tc_out_t o = {.path = at(out, outs[k]), .video = "copy", .audio = "copy"};
+        EQ(tc_one(film, 0, 300, o), 0);
+        media_t *m = load(out);
+        const int sound = (int)m->f->nb_streams - 1;
+        EQ(sound, k); // an MP4 leaves out a video of which nothing comes
+        CHECK(m->n == count(m, sound) && m->n >= 12 && m->n <= 14);
+        unload(m);
+        unlink(out);
+        EQ(tc_one(film, 100, 300, o), PION_FFMPEG_E_EMPTY);
+        EQ(tc_one(film, 100, 0, o), k == 0 ? 0 : PION_FFMPEG_E_COPY_EDITS); // the first picture needs hidden ones
+        if (k == 0) {
+            m = load(out);
+            const pkt_t *first = nth_packet(m, 0, 0);
+            CHECK(first->skip && first->key && nth_packet(m, 1, 0)->pts > -100000);
+            unload(m);
+            unlink(out);
+        }
+        CHECK(fopen(out, "rb") == NULL);
+    }
+    unlink(whole);
+    unlink(film);
+}
+
+// A copy that is told to stop keeps whatever there is, though the second video showed nothing it can begin with so far. Of a
+// film that breaks off before it does, that is what there is to say.
+static void test_videos_kept(void) {
+    char film[512], broken[512], out[512];
+    int64_t len = 0, info[4], start = 0;
+    make_videos(at(film, "videos.mkv"), 0);
+    uint8_t *data = slurp(film, &len);
+    put_file(at(broken, "broken.mkv"), data, len * 55 / 100);
+    free(data);
+    at(out, "some.mp4");
+    for (int i = 0; i < 5; i++) {
+        const int turns = i % 2, is_broken = i >= 2; // by the `Transcoder`; the last one is told to keep what there is
+        int64_t h = turns ? pion_ffmpeg_transcode_open(1) : remuxer(out, PION_FFMPEG_COPY_ALL);
+        if (turns) {
+            const tc_out_t o = {.path = out, .video = "copy", .audio = "copy", .maps = {"0:0", "0:1", "0:2"}};
+            EQ(tc_output(h, &o), 0);
+            EQ(tc_input(h, is_broken ? broken : film, 2400, is_broken ? 0 : 3600), 0);
+            EQ(tc_start(h, ""), 0);
+        } else {
+            EQ(i == 4 ? pion_ffmpeg_remux_keep_cut(h) : 0, 0);
+            EQ(add(h, is_broken ? broken : film, 2400000, is_broken ? PION_FFMPEG_UNKNOWN : 3600000, &start), 0);
+            EQ(pion_ffmpeg_remux_start(h), 0);
+        }
+        int32_t rc = 1;
+        info[0] = 0;
+        while (rc == 1 && (is_broken || info[0] < (turns ? 1 : 200000))) { // a `Transcoder` reads ahead of that
+            rc = turns ? pion_ffmpeg_transcode_step(h, 0, info) : pion_ffmpeg_remux_step(h, 0, info);
+        }
+        EQ(rc, i == 4 ? 0 : is_broken ? PION_FFMPEG_E_INPUT_CUT : 1);
+        if (!is_broken || turns) {
+            EQ(turns ? pion_ffmpeg_transcode_stop(h) : pion_ffmpeg_remux_stop(h), 0);
+            do {
+                rc = turns ? pion_ffmpeg_transcode_step(h, 20, info) : pion_ffmpeg_remux_step(h, 0, info);
+            } while (rc == 1);
+            EQ(rc, 0);
+        }
+        EQ(turns ? pion_ffmpeg_transcode_close(h) : pion_ffmpeg_remux_close(h), 0);
+        if (rc != 0) {
+            no_trace("some.mp4");
+            continue;
+        }
+        media_t *o = load(out);
+        CHECK(count(o, video_of(o, 0)) >= (is_broken ? 20 : 1) && video_of(o, 1) < 0);
+        unload(o);
+        unlink(out);
+    }
+    unlink(broken);
+    unlink(film);
+}

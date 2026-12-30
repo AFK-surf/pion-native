@@ -4954,6 +4954,8 @@ static void test_parts(void) {
 // What FFmpeg itself reads from a file, to compare with.
 typedef struct pkt {
     int stream, size, key;
+    int skip;              // the edit list hides it
+    int64_t pos;           // in the file
     int64_t pts, dts, dur; // us; UNKNOWN = none
     uint64_t sum;
 } pkt_t;
@@ -4970,11 +4972,13 @@ static uint64_t sum_of(const uint8_t *p, int n) {
     return ((uint64_t)(uint32_t)n << 32) | av_crc(av_crc_get_table(AV_CRC_32_IEEE), 0, p, (size_t)n);
 }
 
-static media_t *load(const char *path) {
+static media_t *load_with(const char *path, const char *option, const char *value) {
     media_t *m = calloc(1, sizeof(*m));
     AVPacket *pkt = av_packet_alloc();
-    CHECK(m != NULL && pkt != NULL);
-    EQ(avformat_open_input(&m->f, path, NULL, NULL), 0);
+    AVDictionary *options = NULL;
+    CHECK(m != NULL && pkt != NULL && (option == NULL || av_dict_set(&options, option, value, 0) >= 0));
+    EQ(avformat_open_input(&m->f, path, NULL, &options), 0);
+    av_dict_free(&options);
     CHECK(avformat_find_stream_info(m->f, NULL) >= 0);
     while (av_read_frame(m->f, pkt) >= 0) {
         CHECK(m->n < 4096);
@@ -4998,6 +5002,8 @@ static media_t *load(const char *path) {
             o->size -= par->extradata_size;
         }
         o->key = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
+        o->skip = (pkt->flags & AV_PKT_FLAG_DISCARD) != 0;
+        o->pos = pkt->pos;
         o->pts = pkt->pts == AV_NOPTS_VALUE ? PION_FFMPEG_UNKNOWN : av_rescale_q(pkt->pts, tb, us);
         o->dts = pkt->dts == AV_NOPTS_VALUE ? PION_FFMPEG_UNKNOWN : av_rescale_q(pkt->dts, tb, us);
         o->dur = av_rescale_q(pkt->duration, tb, us);
@@ -5022,6 +5028,8 @@ static media_t *load(const char *path) {
     }
     return m;
 }
+
+static media_t *load(const char *path) { return load_with(path, NULL, NULL); }
 
 static void unload(media_t *m) {
     avformat_close_input(&m->f);
@@ -9523,15 +9531,22 @@ static void test_sound_first(void) {
             }
             unload(all);
             unlink(both);
-        } else { // Another video is over before that clip. Its last pictures need one that the film hides, and which would be all that it shows.
+        } else { // Another video is over before that clip, though what the film hides behind its end is not: nothing of it is there.
             char twin[512];
             craft(v, at(twin, "twin.mkv"), MADE_SOUND | MADE_TWIN);
-            make_sound_first(twin, at(late, "late.mp4"), 3, 2500);
+            make_sound_first(twin, at(late, "late.mp4"), 3, 2480);
             int64_t h = remuxer(at(out, outs[0]), PION_FFMPEG_COPY_ALL);
             EQ(pion_ffmpeg_remux_add(h, late, (int64_t)strlen(late), NULL, 0, 2500000, 2540000, PION_FFMPEG_CLIP_HIDE, &actual), 0);
-            EQ(run(h), PION_FFMPEG_E_COPY_EDITS);
+            EQ(run(h), 0);
             EQ(pion_ffmpeg_remux_close(h), 0);
-            no_trace(outs[0]);
+            media_t *o = load(out);
+            int pictures = 0;
+            for (int i = 0; i < o->n; i++) {
+                pictures += o->f->streams[o->p[i].stream]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO;
+            }
+            EQ(pictures, 2); // the one that the first video shows, and the keyframe that it needs
+            unload(o);
+            unlink(out);
             unlink(twin);
         }
         make_sound_first(v, at(late, "late.mp4"), 2, 0);
@@ -10867,6 +10882,8 @@ static int lacks_chip(int hevc) { return !vt_decodes(hevc ? kCMVideoCodecType_HE
 #include "pion_ffmpeg_sets_test.h"
 #include "pion_ffmpeg_hw_tc_test.h"
 #include "pion_ffmpeg_ahead_test.h"
+#include "pion_ffmpeg_videos_test.h"
+#include "pion_ffmpeg_spread_test.h"
 #include "pion_ffmpeg_rest_test.h"
 #include "pion_ffmpeg_why_test.h"
 #include "pion_ffmpeg_sound_test.h"
@@ -14564,6 +14581,16 @@ static const test_t TESTS[] = {
     {test_unhidden, "unhidden", ONE_THREAD},
     {test_no_length, "no length", ONE_THREAD},
     {test_two_videos, "two videos", ONE_THREAD},
+    {test_videos_apart, "videos apart", 0},
+    {test_videos_matroska, "videos out of Matroska", 0},
+    {test_videos_slow, "videos slow", 0},
+    {test_videos_later, "videos in a later clip", 0},
+    {test_videos_far, "videos far behind", 0},
+    {test_videos_unnamed, "videos whose keyframes are not named", 0},
+    {test_videos_half_known, "videos known in part", 0},
+    {test_spread, "streams apart in the file", 0},
+    {test_video_unseen, "a video that shows nothing yet", 0},
+    {test_videos_kept, "videos as far as they came", 0},
     {test_set_back, "set back", ONE_THREAD},
     {test_edits, "edits", ONE_THREAD},
     {test_flood, "flood", ONE_THREAD},

@@ -258,6 +258,8 @@ static int no_client_auth(const char *host, const void *address, size_t address_
     CHECK(response_ok);
     nw_connection_cancel(client);
     CHECK(dispatch_semaphore_wait(cancelled, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC)) == 0);
+    // The cancelled handler signals before it has returned to Network.framework.
+    dispatch_sync(queue, ^{});
     nw_release(client);
     dispatch_release(replied);
     dispatch_release(cancelled);
@@ -390,10 +392,16 @@ int32_t pion_apple_network_test(void) {
     for (int i = 0; i < 12; ++i) CHECK(loopback(13, AN_LEAF_SHA256, AN_LEAF_SHA256, false, "::1") == 0);
     CHECK(descriptors() == baseline);
     const uint8_t ipv4[] = {127, 0, 0, 1};
-    CHECK(no_client_auth("127.0.0.1", ipv4, sizeof(ipv4)) == 0);
-    CHECK(no_client_auth("::1", &in6addr_loopback, sizeof(in6addr_loopback)) == 0);
-    CHECK(descriptors() == baseline);
-    puts("Certificate-free TLS 1.3, IPv4/IPv6 Ready payloads, /Discover round trips, FD delta 0");
+    int nca_baseline = descriptors();
+    for (int i = 0; i < 6; ++i) {
+        CHECK(no_client_auth("127.0.0.1", ipv4, sizeof(ipv4)) == 0);
+        CHECK(no_client_auth("::1", &in6addr_loopback, sizeof(in6addr_loopback)) == 0);
+    }
+    int nca_final = descriptors();
+    if (nca_final != nca_baseline)
+        fprintf(stderr, "certificate-free TLS descriptors: before=%d after=%d\n", nca_baseline, nca_final);
+    CHECK(nca_final == nca_baseline);
+    puts("12 certificate-free TLS 1.3 /Discover round trips, IPv4/IPv6 Ready payloads, FD delta 0");
     CHECK(close_race() == 0);
     CHECK(discovery(false) == 0);
     if (getenv("PION_APPLE_NETWORK_AWDL")) CHECK(discovery(true) == 0);

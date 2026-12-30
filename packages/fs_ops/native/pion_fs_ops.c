@@ -2738,6 +2738,48 @@ int32_t pion_fs_ops_publish_noreplace_under(const char *root, int64_t root_len, 
     return rc;
 }
 
+int32_t pion_fs_ops_publish_dir_noreplace_under(const char *root, int64_t root_len, const char *src, int64_t src_len,
+                                               const char *dst, int64_t dst_len) {
+    walk_t s, d;
+    int32_t rc = walk_under(root, root_len, src, src_len, 0, &s);
+    if (rc != 0) {
+        return rc;
+    }
+    struct stat st;
+    rc = lstat_at(s.dfd, s.leaf, &st);
+    if (rc == 0 && !S_ISDIR(st.st_mode)) {
+        rc = S_ISLNK(st.st_mode) ? PION_FS_OPS_E_SYMLINK_LOOP : PION_FS_OPS_E_NOT_DIR;
+    }
+    if (rc == 0) {
+        rc = walk_under(root, root_len, dst, dst_len, WALK_MK, &d);
+    }
+    if (rc == 0) {
+#if (defined(__APPLE__) && defined(RENAME_EXCL)) || (defined(__linux__) && defined(SYS_renameat2))
+#if defined(__APPLE__)
+        int moved = renameatx_np(s.dfd, s.leaf, d.dfd, d.leaf, RENAME_EXCL);
+#else
+        long moved = syscall(SYS_renameat2, s.dfd, s.leaf, d.dfd, d.leaf, 1 /* RENAME_NOREPLACE */);
+#endif
+        if (moved != 0) {
+            int e = errno;
+            if (e == EEXIST || e == ENOTEMPTY ||
+                ((e == ENOTDIR || e == EISDIR) && lstat_at(d.dfd, d.leaf, &st) == 0)) {
+                rc = PION_FS_OPS_E_ALREADY_EXISTS;
+            } else if (e == ENOSYS || e == ENOTSUP) {
+                rc = PION_FS_OPS_E_UNSUPPORTED;
+            } else {
+                rc = map_errno(e);
+            }
+        }
+#else
+        rc = PION_FS_OPS_E_UNSUPPORTED;
+#endif
+        close(d.dfd);
+    }
+    close(s.dfd);
+    return rc;
+}
+
 int32_t pion_fs_ops_publish_replace_under(const char *root, int64_t root_len, const char *src, int64_t src_len,
                                       const char *dst, int64_t dst_len, int32_t sync_dir) {
     walk_t s, d;
@@ -5476,6 +5518,33 @@ static int32_t publish_under(const char *root, int64_t root_len, const char *src
 int32_t pion_fs_ops_publish_noreplace_under(const char *root, int64_t root_len, const char *src, int64_t src_len,
                                         const char *dst, int64_t dst_len, int32_t sync_dir) {
     return publish_under(root, root_len, src, src_len, dst, dst_len, 0, sync_dir);
+}
+
+int32_t pion_fs_ops_publish_dir_noreplace_under(const char *root, int64_t root_len, const char *src, int64_t src_len,
+                                               const char *dst, int64_t dst_len) {
+    walk_w_t s, d;
+    int32_t rc = walk_under(root, root_len, src, src_len, 0, &s);
+    if (rc != 0) {
+        return rc;
+    }
+    HANDLE h = open_dir_held(s.full, &rc);
+    if (h != INVALID_HANDLE_VALUE) {
+        rc = walk_under(root, root_len, dst, dst_len, WALK_MK, &d);
+        CloseHandle(h); // MoveFileExW needs delete access to the source leaf.
+        if (rc == 0) {
+            if (GetFileAttributesW(d.full) != INVALID_FILE_ATTRIBUTES) {
+                rc = PION_FS_OPS_E_ALREADY_EXISTS;
+            } else if (!MoveFileExW(s.full, d.full, 0)) {
+                rc = last_win();
+                if (rc == PION_FS_OPS_E_NOT_EMPTY || GetFileAttributesW(d.full) != INVALID_FILE_ATTRIBUTES) {
+                    rc = PION_FS_OPS_E_ALREADY_EXISTS;
+                }
+            }
+            walk_w_free(&d);
+        }
+    }
+    walk_w_free(&s);
+    return rc;
 }
 
 int32_t pion_fs_ops_publish_replace_under(const char *root, int64_t root_len, const char *src, int64_t src_len,

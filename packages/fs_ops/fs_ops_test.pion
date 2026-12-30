@@ -503,6 +503,33 @@ test "nofollow under root suite" {
   cleanup(outside)
 }
 
+test "publish directory atomically without replacing the destination" {
+  let root = tmp_dir()
+  ok_or_panic(mkdir_p(root + "/stage/empty"), "stage empty")
+  ok_or_panic(publish_dir_noreplace_under_nofollow(root, "stage/empty", "out/empty"), "publish empty")
+  expect_err(lstat(root + "/stage/empty"), FsError::NotFound, "empty source moved")
+  ok_or_panic(write_under_nofollow(root, "stage/tree/sub/a", b("new")), "stage nested file")
+  ok_or_panic(write_under_nofollow(root, "out/file", b("old")), "existing file")
+  ok_or_panic(write_under_nofollow(root, "out/full/keep", b("old")), "existing nonempty directory")
+  for dst in ["out/file", "out/empty", "out/full"] {
+    expect_err(publish_dir_noreplace_under_nofollow(root, "stage/tree", dst), FsError::AlreadyExists, dst)
+  }
+  expect(read_text(root + "/out/file") == "old", "existing file stays")
+  expect(read_text(root + "/out/full/keep") == "old", "existing subtree stays")
+  expect(ok_or_panic(read_dir(root + "/out/empty"), "empty destination").length() == 0, "empty destination stays empty")
+  expect_err(publish_dir_noreplace_under_nofollow(root, "out/file", "out/new"), FsError::NotDirectory, "file source")
+  if !is_windows() {
+    ok_or_panic(symlink(root + "/out/empty", root + "/out/link", is_dir=true), "link")
+    expect_err(publish_dir_noreplace_under_nofollow(root, "out/link", "out/new"), FsError::SymlinkLoop, "link source")
+    expect_err(publish_dir_noreplace_under_nofollow(root, "stage/tree", "out/link"), FsError::AlreadyExists, "link destination")
+    expect(ok_or_panic(lstat(root + "/out/link"), "link remains").kind == FileKind::Link, "existing link stays")
+  }
+  ok_or_panic(publish_dir_noreplace_under_nofollow(root, "stage/tree", "out/tree"), "publish tree")
+  expect_err(lstat(root + "/stage/tree"), FsError::NotFound, "tree source moved")
+  expect(read_text(root + "/out/tree/sub/a") == "new", "nested file moved")
+  cleanup(root)
+}
+
 test "read_dir_under and read_public_under" {
   let root = tmp_dir()
   ok_or_panic(mkdir_p(root + "/skills/real"), "mkdir")

@@ -102,6 +102,14 @@ extern "C" fn pion_fs_ops_publish_noreplace_under(
   dst_len : Int64,
   sync_dir : Int,
 ) -> Int
+extern "C" fn pion_fs_ops_publish_dir_noreplace_under(
+  root : Ptr,
+  root_len : Int64,
+  src : Ptr,
+  src_len : Int64,
+  dst : Ptr,
+  dst_len : Int64,
+) -> Int
 extern "C" fn pion_fs_ops_publish_replace_under(
   root : Ptr,
   root_len : Int64,
@@ -1212,6 +1220,23 @@ pub fn publish_noreplace_under_nofollow(root : String, src : String, dst : Strin
     str_data_ptr(dst),
     plen(dst),
     flag(sync_dir),
+  ) }
+  let _ = root.length() + src.length() + dst.length()
+  status_unit(rc)
+}
+
+/// Atomically moves a directory under `root` to an absent name. An occupied destination, including
+/// a symlink, returns `AlreadyExists`. Missing destination parents are created as needed.
+/// Keep the source name under the caller's control until this returns. For crash durability,
+/// sync the staged data first and flush the affected parent directories after the move.
+pub fn publish_dir_noreplace_under_nofollow(root : String, src : String, dst : String) -> Result[Unit, FsError] {
+  let rc = unsafe { pion_fs_ops_publish_dir_noreplace_under(
+    str_data_ptr(root),
+    plen(root),
+    str_data_ptr(src),
+    plen(src),
+    str_data_ptr(dst),
+    plen(dst),
   ) }
   let _ = root.length() + src.length() + dst.length()
   status_unit(rc)

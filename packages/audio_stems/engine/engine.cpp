@@ -31,7 +31,11 @@ pase_model *pase_model_open(int32_t kind, const pase_tensor *tensors, int32_t co
     *status = PASE_BAD_MODEL;
     try {
         const std::lock_guard<std::mutex> hold(g_lock);
-        ggml_log_set(be_silent, nullptr);
+        static bool is_silent = false; // a block that runs reads ggml's logger without g_lock
+        if (!is_silent) {
+            ggml_log_set(be_silent, nullptr);
+            is_silent = true;
+        }
         if ((flags & PASE_PLAIN) != 0) {
             __atomic_store_n(&engine_plain, 1, __ATOMIC_RELEASE);
         }

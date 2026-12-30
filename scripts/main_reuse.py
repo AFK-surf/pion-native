@@ -74,7 +74,7 @@ MACOS_EXCLUDED_FILES = frozenset({
 }) | FFMPEG_WORKFLOWS
 CAS_MACOS_RE = re.compile(
     r"pion-native-cas-macos-darwin-arm64-[0-9a-f]{16}-[0-9a-f]{16}-"
-    r"([0-9a-f]{16})-\d{4}-\d{2}-\d{2}-h\d{2}"
+    r"([0-9a-f]{16})-\d{4}-\d{2}-\d{2}"
 )
 FFMPEG_MACOS_C_PASS_PREFIX = "ffmpeg-macos-c-passed-v1-macOS-"
 CAS_FFMPEG_MACOS_FMT = (
@@ -347,6 +347,33 @@ def _load_main_caches(fetch, now):
             if now - CACHE_SEEN < seen <= now and created <= now:
                 caches[c["key"]] = created
                 accessed[c["key"]] = last_accessed
+    # Main can hold >100 caches across all families, pushing an unchanged OS's newest C pass
+    # past the global created_at page; look up any missing OS prefix directly so neither Path A
+    # nor Path B loses track of warm C-suite passes.
+    for os_name in ("Linux", "macOS", "Windows"):
+        prefix = f"c-suite-passed-v1-{os_name}-"
+        if any(k.startswith(prefix) for k in caches):
+            continue
+        path = f"actions/caches?ref={MAIN}&key={prefix}&sort=created_at&direction=desc&per_page=10"
+        page = json.loads(fetch(path))
+        if type(page["total_count"]) is not int or min(10, page["total_count"]) != len(page["actions_caches"]):
+            print("incomplete cache page")
+            return None, None
+        entries = []
+        for c in page["actions_caches"]:
+            if not c["key"].startswith(prefix):
+                continue
+            created = _parse_ts(c["created_at"])
+            last_accessed = _parse_ts(c["last_accessed_at"])
+            if c["ref"] != MAIN or type(c["size_in_bytes"]) is not int or c["size_in_bytes"] <= 0:
+                print("invalid main cache entry")
+                return None, None
+            if now - CACHE_SEEN < created <= now:
+                entries.append((c["key"], created, last_accessed))
+        entries.sort(key=lambda item: item[1], reverse=True)
+        for key, created, last_accessed in entries:
+            caches[key] = created
+            accessed[key] = last_accessed
     return caches, accessed
 
 
@@ -499,13 +526,13 @@ def warm(platform, proof, tree, rev, deb, caches, now, scope_hash=None):
         print(platform, "apt cache unavailable")
         return False
     arch, target = ("X64", "linux-x64") if platform == "linux" else ("ARM64", "darwin-arm64")
-    bucket = now.replace(hour=now.hour // 4 * 4).strftime("%Y-%m-%d-h%H")
+    bucket = now.strftime("%Y-%m-%d")
     match = re.fullmatch(f"pion-native-cas-{platform}-{target}-[0-9a-f]{{16}}-"
                          f"[0-9a-f]{{16}}-([0-9a-f]{{16}})-{bucket}", cas)
     ready = (bool(match) and cas in caches and git in caches
              and git == f"pion-native-git-{target}-{match[1]}"
              and f"pionc-prebuilt-{system}-{arch}-{rev}-v1" in caches
-             and timedelta() <= now - caches[cas] < timedelta(hours=4))
+             and timedelta() <= now - caches[cas] < timedelta(hours=24))
     if not ready:
         print(platform, "toolchain, git cache or current CAS bucket missing or stale")
     return ready

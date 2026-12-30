@@ -506,7 +506,10 @@ static void waits_as_it_comes(fjob *j) {
         if (first < IN_ROW - 3 && !s_any(&x, 10) && atomic_compare_exchange_strong(&g_sockets.first, &first, first + 1)) pion_aio_close(j->io, g_sockets.c[first]);
         break;
       default:
-        IS(put(g_sockets.raw[at], "x", 1), 1);
+        if (put(g_sockets.raw[at], "x", 1) != 1) { /* somebody closed it just now, and the system ends such a connection for this side too as soon as a byte is there that nobody reads any more */
+          CHECK(atomic_load(&g_sockets.first) > at);
+          break;
+        }
         n = pion_aio_recv(j->io, c, &b, 1, s_any(&x, 3) ? -1 : 1);
         CHECK(n == 1 || n == PION_AIO_E_TIMED_OUT || n == PION_AIO_E_CLOSED);
     }

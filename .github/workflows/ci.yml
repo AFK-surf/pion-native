@@ -608,6 +608,111 @@ jobs:
           echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
           echo "PION_OUT=$RUNNER_TEMP/pion-out" >> "$GITHUB_ENV"
 
+      - name: Exclude build paths from Windows Defender
+        continue-on-error: true
+        timeout-minutes: 1
+        shell: pwsh
+        run: |
+          $script = {
+            $totalSw = [Diagnostics.Stopwatch]::StartNew()
+            $ns = 'root/Microsoft/Windows/Defender'
+            $setMode = 'skipped'
+            $statusMode = 'skipped'
+            $addMode = 'skipped'
+            $rtp = 'unknown'
+            $excluded = 0
+            $setMs = 0
+            $statusMs = 0
+            $addMs = 0
+
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            try {
+              $res = Invoke-CimMethod -Namespace $ns -ClassName 'MSFT_MpPreference' -MethodName 'Set' -Arguments @{ DisableRealtimeMonitoring = $true } -ErrorAction Stop
+              if ($null -eq $res -or $res.ReturnValue -eq 0) {
+                $setMode = 'cim'
+              } else {
+                throw "ReturnValue=$($res.ReturnValue)"
+              }
+            } catch {
+              try {
+                Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop
+                $setMode = 'cmdlet'
+              } catch {
+                $setMode = 'error'
+              }
+            }
+            $setMs = $sw.ElapsedMilliseconds
+
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            try {
+              $status = Get-CimInstance -Namespace $ns -ClassName 'MSFT_MpComputerStatus' -ErrorAction Stop
+              $statusMode = 'cim'
+              if ($status.RealTimeProtectionEnabled -eq $false) {
+                $rtp = 'disabled'
+              } elseif ($status.RealTimeProtectionEnabled -eq $true) {
+                $rtp = 'enabled'
+              }
+            } catch {
+              $statusMode = 'error'
+            }
+            $statusMs = $sw.ElapsedMilliseconds
+
+            if ($rtp -ne 'disabled') {
+              $sw = [Diagnostics.Stopwatch]::StartNew()
+              $paths = [string[]](@(
+                $env:GITHUB_WORKSPACE,
+                $env:RUNNER_TEMP,
+                'C:\msys64',
+                'C:\Program Files\LLVM',
+                'C:\Program Files\Microsoft Visual Studio',
+                'C:\Program Files (x86)\Microsoft Visual Studio'
+              ) | Where-Object { $_ })
+              try {
+                $res = Invoke-CimMethod -Namespace $ns -ClassName 'MSFT_MpPreference' -MethodName 'Add' -Arguments @{ ExclusionPath = $paths } -ErrorAction Stop
+                if ($null -eq $res -or $res.ReturnValue -eq 0) {
+                  $addMode = 'cim'
+                  $excluded = $paths.Count
+                } else {
+                  throw "ReturnValue=$($res.ReturnValue)"
+                }
+              } catch {
+                $addMode = 'cmdlet'
+                foreach ($p in $paths) {
+                  try {
+                    Add-MpPreference -ExclusionPath $p -ErrorAction Stop
+                    $excluded++
+                  } catch {
+                    if ($excluded -eq 0) { $addMode = 'error' }
+                  }
+                }
+              }
+              $addMs = $sw.ElapsedMilliseconds
+            }
+
+            $totalSw.Stop()
+            return "Defender rtp=$rtp; excluded $excluded dirs (set=$setMode/${setMs}ms status=$statusMode/${statusMs}ms add=$addMode/${addMs}ms); configured in $($totalSw.ElapsedMilliseconds) ms"
+          }
+
+          $ps = [powershell]::Create()
+          [void]$ps.AddScript($script)
+          $iar = $ps.BeginInvoke()
+          if (-not $iar.AsyncWaitHandle.WaitOne(10000)) {
+            Write-Host "::warning::Windows Defender configuration timed out after 10000 ms; continuing"
+            try { [void]$ps.BeginStop($null, $null) } catch {}
+            $iar.AsyncWaitHandle.Close()
+            [Environment]::Exit(0)
+          }
+          try {
+            foreach ($line in $ps.EndInvoke($iar)) {
+              Write-Host $line
+            }
+          } catch {
+            Write-Host "Defender config skipped: $_"
+          } finally {
+            $iar.AsyncWaitHandle.Close()
+            $ps.Dispose()
+          }
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false

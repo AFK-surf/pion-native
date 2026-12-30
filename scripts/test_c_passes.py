@@ -52,8 +52,27 @@ def make_tar(path, entries):
 # word, 0x1e behind each call). It is sh and jq, since each call of one in Python took longer than all else that a test does.
 FAKE_GH = r"""#!/bin/sh
 no() { echo "unexpected: gh $asked" >&2; exit 2; }
+wait_barrier() {
+  bdir=$1 btag=$2 bwant=$3
+  mkdir -p "$bdir" || exit 3
+  printf '%s\n' "$$" >"$bdir/$btag.tmp" && mv "$bdir/$btag.tmp" "$bdir/$btag"
+  bi=0
+  while [ "$bi" -lt 100 ]; do
+    bc=$(ls -1 "$bdir" 2>/dev/null | grep -vc '\.tmp$' || true)
+    if [ "$bc" -ge "$bwant" ]; then
+      return 0
+    fi
+    sleep 0.05
+    bi=$((bi + 1))
+  done
+  echo "barrier timeout at $btag ($bc/$bwant)" >&2
+  exit 3
+}
 asked=$*
 { printf '%s\037' "$@"; printf '\036'; } >>"$FAKE_GH/calls"
+if [ -e "$FAKE_GH/check_no_update_notifier" ]; then
+  [ "${GH_NO_UPDATE_NOTIFIER:-}" = 1 ] || { echo "missing GH_NO_UPDATE_NOTIFIER=1" >&2; exit 4; }
+fi
 [ ! -e "$FAKE_GH/hangs" ] || exec sleep 5 # as one process, like gh itself: whoever gives up kills that alone
 case "$1 $2" in
 "run download")
@@ -63,6 +82,9 @@ case "$1 $2" in
     case "$1" in --name) name=$2 ;; --dir) dir=$2 ;; --repo) ;; *) no ;; esac
     shift 2
   done
+  if [ -e "$FAKE_GH/dl_barrier" ]; then
+    wait_barrier "$FAKE_GH/dl_started" "$name" "$(cat "$FAKE_GH/dl_barrier")"
+  fi
   exec cp "$FAKE_GH/$run:$name" "$dir/passed.tar" ;;
 "api "*)
   shift
@@ -79,9 +101,17 @@ case "$1 $2" in
   case "$at" in
   */commits/*/pulls) at=commit_pulls ;;
   */pulls) at=recent_pulls ;;
-  */actions/artifacts) at=$name ;;
+  */actions/artifacts)
+    if [ -n "$name" ]; then
+      at="art:$name"
+    else
+      at=all_artifacts
+    fi ;;
   *) no ;;
   esac
+  if [ -e "$FAKE_GH/meta_barrier" ] && [ -z "$name" ]; then
+    wait_barrier "$FAKE_GH/meta_started" "$at" "$(cat "$FAKE_GH/meta_barrier")"
+  fi
   exec jq -r "$jq" "$FAKE_GH/$at" ;;
 esac
 no
@@ -91,8 +121,8 @@ no
 def extract_jq_expressions():
     text = SCRIPT.read_text(encoding="utf-8")
     exprs = re.findall(r"--jq\s+\\\s*\n\s*'([^']+)'", text)
-    if len(exprs) != 3:
-        raise AssertionError(f"expected 3 --jq expressions in c-passes.sh, got {len(exprs)}")
+    if len(exprs) != 4:
+        raise AssertionError(f"expected 4 --jq expressions in c-passes.sh, got {len(exprs)}")
     return exprs
 
 
@@ -151,9 +181,26 @@ class CPassesTest(unittest.TestCase):
         for name in ("commit_pulls", "recent_pulls"):
             (self.fake_dir / name).write_text(json.dumps(state.get(name, [])), encoding="utf-8")
         for name, found in state["artifacts"].items():
-            (self.fake_dir / name).write_text(json.dumps({"artifacts": found}), encoding="utf-8")
+            (self.fake_dir / f"art:{name}").write_text(json.dumps({"artifacts": found}), encoding="utf-8")
+        if "all_artifacts" in state:
+            all_arts = state["all_artifacts"]
+        else:
+            all_arts = []
+            for name, found in state["artifacts"].items():
+                for item in found:
+                    entry = dict(item)
+                    entry.setdefault("name", name)
+                    all_arts.append(entry)
+            all_arts.sort(key=lambda a: a.get("id", 0), reverse=True)
+        (self.fake_dir / "all_artifacts").write_text(json.dumps({"artifacts": all_arts}), encoding="utf-8")
         for name, tar in state.get("tars", {}).items():
             shutil.copyfile(tar, self.fake_dir / name)
+        if state.get("dl_barrier") is not None:
+            (self.fake_dir / "dl_barrier").write_text(str(state["dl_barrier"]), encoding="utf-8")
+        if state.get("meta_barrier") is not None:
+            (self.fake_dir / "meta_barrier").write_text(str(state["meta_barrier"]), encoding="utf-8")
+        if state.get("check_no_update_notifier"):
+            (self.fake_dir / "check_no_update_notifier").touch()
         if state.get("hangs"):
             (self.fake_dir / "hangs").touch()
         env = {
@@ -193,7 +240,7 @@ class CPassesTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         jq_bin = shutil.which("jq")
         self.assertIsNotNone(jq_bin, "jq must be installed to validate --jq expressions")
-        art_jq, commit_jq, recent_jq = extract_jq_expressions()
+        exact_jq, recent_jq, list_jq, commit_jq = extract_jq_expressions()
         env = dict(
             os.environ,
             GITHUB_SHA="a" * 40,
@@ -201,12 +248,28 @@ class CPassesTest(unittest.TestCase):
             C_PASSES_CUTOFF=str(NOW - 600),
             C_PASSES_PRIMARY_PR="614",
             C_PASSES_RECENT_LIMIT="3",
+            C_PASSES_NAME_PREFIX="c-suite-passed-pr",
+            C_PASSES_NAME_SUFFIX=f"-{RUNNER_OS}",
         )
         samples = [
             (
-                art_jq,
+                exact_jq,
                 {"artifacts": [self.artifact(1, 2001, iso(NOW), expired=False)]},
                 "2001\n",
+            ),
+            (
+                list_jq,
+                {
+                    "artifacts": [
+                        dict(self.artifact(1, 2001, iso(NOW - 10)), name=f"c-suite-passed-pr615-{RUNNER_OS}"),
+                        dict(self.artifact(2, 2002, iso(NOW - 5)), name=f"c-suite-passed-pr615-{RUNNER_OS}"),
+                        dict(self.artifact(3, 2003, iso(NOW - 1)), name=f"c-suite-passed-pr6150-{RUNNER_OS}"),
+                        dict(self.artifact(4, 2004, iso(NOW - 2)), name=f"c-suite-passed-pr611-{RUNNER_OS}"),
+                        dict(self.artifact(5, 2005, iso(NOW - 1)), name=f"c-suite-passed-pr012-{RUNNER_OS}"),
+                        dict(self.artifact(6, 2006, iso(NOW - 1)), name=f"c-suite-passed-pr615-extra-{RUNNER_OS}"),
+                    ]
+                },
+                "PARTIAL\n611 2004\n615 2002\n6150 2003\n",
             ),
             (
                 commit_jq,
@@ -332,10 +395,9 @@ class CPassesTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.passed_files(), {k_614: "aio-614\n", k_613: "ffmpeg-613\n"})
         art_calls = [c for c in calls if f"repos/{REPO}/actions/artifacts" in c]
-        pr614_queries = [a for a in art_calls if f"name=c-suite-passed-pr614-{RUNNER_OS}" in a]
-        pr613_queries = [a for a in art_calls if f"name=c-suite-passed-pr613-{RUNNER_OS}" in a]
-        self.assertEqual(len(pr614_queries), 1)
-        self.assertEqual(len(pr613_queries), 1)
+        self.assertEqual(len(art_calls), 1)
+        self.assertIn("per_page=100", art_calls[0])
+        self.assertFalse(any(w.startswith("name=") for w in art_calls[0]))
 
     def test_strict_filtering_of_prs_artifacts_and_tar_entries(self):
         k_good = pass_key("zstd", "1")
@@ -383,16 +445,9 @@ class CPassesTest(unittest.TestCase):
         proc, calls = self.run_script(state, extra_env={"C_PASSES_RECENT_LIMIT": "9"})  # more than there are
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(self.passed_files(), {k_good: "valid-record\n"})
-        self.assertEqual(
-            [word[len("name="):] for call in calls for word in call if word.startswith("name=")],
-            [
-                f"c-suite-passed-pr615-{RUNNER_OS}",
-                f"c-suite-passed-pr708-{RUNNER_OS}",
-                f"c-suite-passed-pr709-{RUNNER_OS}",
-                f"c-suite-passed-pr707-{RUNNER_OS}",
-                f"c-suite-passed-pr706-{RUNNER_OS}",
-            ],
-        )
+        art_calls = [c for c in calls if f"repos/{REPO}/actions/artifacts" in c]
+        self.assertEqual(len(art_calls), 1)
+        self.assertIn("per_page=100", art_calls[0])
 
     def test_selects_newest_artifact_by_timestamp_not_id(self):
         k_new = pass_key("ffmpeg", "9")
@@ -544,14 +599,9 @@ class CPassesTest(unittest.TestCase):
             set(self.passed_files().keys()),
             {k_own, k_recent},
         )
-        self.assertEqual(
-            [word[len("name="):] for call in calls for word in call if word.startswith("name=")],
-            [
-                f"{prefix}-pr615-macOS",
-                f"{prefix}-pr612-macOS",
-                f"{prefix}-pr610-macOS",
-            ],
-        )
+        art_calls = [c for c in calls if f"repos/{REPO}/actions/artifacts" in c]
+        self.assertEqual(len(art_calls), 1)
+        self.assertIn("per_page=100", art_calls[0])
 
         for bad in ("../evil", "-bad", "bad/prefix", "bad prefix"):
             with self.subTest(bad=bad):
@@ -561,6 +611,213 @@ class CPassesTest(unittest.TestCase):
                 )
                 self.assertEqual(proc.returncode, 2)
                 self.assertEqual(calls, [])
+
+    def test_primary_pr_falls_back_when_absent_from_first_100_artifacts(self):
+        k_own = pass_key("aio", "1")
+        k_recent = pass_key("udp", "2")
+        tar_615 = self.write_tar("fb615", {k_own: "own-fb\n"})
+        tar_603 = self.write_tar("fb603", {k_recent: "recent-fb\n"})
+        filler = [
+            dict(
+                self.artifact(1000 + i, 8000 + i, iso(NOW - i)),
+                name=f"c-suite-passed-pr9{i:03d}-{RUNNER_OS}",
+            )
+            for i in range(99)
+        ]
+        # 100 items total (page FULL): recent #603 is on the page, primary #615 fell off page 1.
+        all_arts = [
+            dict(self.artifact(2000, 9603, iso(NOW - 5)), name=f"c-suite-passed-pr603-{RUNNER_OS}"),
+        ] + filler
+        state = {
+            "recent_pulls": [self.pr_entry(603, iso(NOW - 30))],
+            "all_artifacts": all_arts,
+            "artifacts": {
+                f"c-suite-passed-pr615-{RUNNER_OS}": [self.artifact(500, 9615, iso(NOW - 120))],
+            },
+            "tars": {
+                f"9615:c-suite-passed-pr615-{RUNNER_OS}": tar_615,
+                f"9603:c-suite-passed-pr603-{RUNNER_OS}": tar_603,
+            },
+        }
+        proc, calls = self.run_script(state)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.passed_files(), {k_own: "own-fb\n", k_recent: "recent-fb\n"})
+        art_calls = [c for c in calls if f"repos/{REPO}/actions/artifacts" in c]
+        self.assertEqual(len(art_calls), 2)
+        self.assertIn("per_page=100", art_calls[0])
+        self.assertIn(f"name=c-suite-passed-pr615-{RUNNER_OS}", art_calls[1])
+
+    def test_single_list_fallback_when_primary_only_expired_or_fork_on_full_page(self):
+        k_own = pass_key("tcp", "3")
+        tar_615 = self.write_tar("fb_exp_615", {k_own: "own-valid-older\n"})
+        filler = [
+            dict(
+                self.artifact(1000 + i, 8100 + i, iso(NOW - i)),
+                name=f"c-suite-passed-pr9{i:03d}-{RUNNER_OS}",
+            )
+            for i in range(98)
+        ]
+        all_arts = [
+            dict(self.artifact(2001, 7001, iso(NOW - 1), expired=True), name=f"c-suite-passed-pr615-{RUNNER_OS}"),
+            dict(
+                self.artifact(2002, 7002, iso(NOW - 2), head_repo_id=999, repo_id=100),
+                name=f"c-suite-passed-pr615-{RUNNER_OS}",
+            ),
+        ] + filler
+        state = {
+            "recent_pulls": [self.pr_entry(603, iso(NOW - 30))],
+            "all_artifacts": all_arts,
+            "artifacts": {
+                f"c-suite-passed-pr615-{RUNNER_OS}": [
+                    self.artifact(2001, 7001, iso(NOW - 1), expired=True),
+                    self.artifact(2002, 7002, iso(NOW - 2), head_repo_id=999, repo_id=100),
+                    self.artifact(500, 7615, iso(NOW - 200)),
+                ],
+            },
+            "tars": {
+                f"7615:c-suite-passed-pr615-{RUNNER_OS}": tar_615,
+            },
+        }
+        proc, calls = self.run_script(state)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.passed_files(), {k_own: "own-valid-older\n"})
+        art_calls = [c for c in calls if f"repos/{REPO}/actions/artifacts" in c]
+        self.assertEqual(len(art_calls), 2)
+        self.assertIn(f"name=c-suite-passed-pr615-{RUNNER_OS}", art_calls[1])
+
+    def test_single_list_skips_prefix_collisions_and_skips_fallback_when_partial(self):
+        k_coll = pass_key("aio", "9")
+        state = {
+            "recent_pulls": [self.pr_entry(603, iso(NOW - 30))],
+            "all_artifacts": [
+                dict(self.artifact(10, 96150, iso(NOW - 1)), name=f"c-suite-passed-pr6150-{RUNNER_OS}"),
+                dict(self.artifact(11, 96151, iso(NOW - 1)), name=f"c-suite-passed-pr0615-{RUNNER_OS}"),
+                dict(self.artifact(12, 96152, iso(NOW - 1)), name=f"c-suite-passed-pr615-extra-{RUNNER_OS}"),
+            ],
+            "artifacts": {
+                f"c-suite-passed-pr615-{RUNNER_OS}": [],
+            },
+            "tars": {
+                f"96150:c-suite-passed-pr6150-{RUNNER_OS}": self.write_tar("coll", {k_coll: "wrong\n"}),
+            },
+        }
+        proc, calls = self.run_script(state)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.passed_files(), {})
+        art_calls = [c for c in calls if f"repos/{REPO}/actions/artifacts" in c]
+        self.assertEqual(len(art_calls), 1)
+        self.assertFalse(any(w.startswith("name=") for w in art_calls[0]))
+
+    def test_pull_request_fetches_recent_and_artifacts_concurrently(self):
+        k_own = pass_key("aio", "5")
+        tar_615 = self.write_tar("pr615conc", {k_own: "own\n"})
+        state = {
+            "recent_pulls": [],
+            "artifacts": {
+                f"c-suite-passed-pr615-{RUNNER_OS}": [self.artifact(40, 5615, iso(NOW - 5))],
+            },
+            "tars": {
+                f"5615:c-suite-passed-pr615-{RUNNER_OS}": tar_615,
+            },
+            "meta_barrier": 2,
+            "check_no_update_notifier": True,
+        }
+        proc, calls = self.run_script(state)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.passed_files(), {k_own: "own\n"})
+        self.assertEqual(sum(1 for c in calls if f"repos/{REPO}/pulls" in c), 1)
+        art_calls = [c for c in calls if f"repos/{REPO}/actions/artifacts" in c]
+        self.assertEqual(len(art_calls), 1)
+        self.assertIn("per_page=100", art_calls[0])
+
+    def test_push_main_fetches_commit_recent_and_artifacts_concurrently(self):
+        sha = "c" * 40
+        k_614 = pass_key("aio", "6")
+        k_613 = pass_key("udp", "7")
+        state = {
+            "commit_pulls": [self.pr_entry(614, iso(NOW - 10), merge_commit_sha=sha)],
+            "recent_pulls": [
+                self.pr_entry(614, iso(NOW - 10)),
+                self.pr_entry(613, iso(NOW - 40)),
+            ],
+            "artifacts": {
+                f"c-suite-passed-pr614-{RUNNER_OS}": [self.artifact(30, 6014, iso(NOW - 20))],
+                f"c-suite-passed-pr613-{RUNNER_OS}": [self.artifact(25, 6013, iso(NOW - 50))],
+            },
+            "tars": {
+                f"6014:c-suite-passed-pr614-{RUNNER_OS}": self.write_tar("m614", {k_614: "614\n"}),
+                f"6013:c-suite-passed-pr613-{RUNNER_OS}": self.write_tar("m613", {k_613: "613\n"}),
+            },
+            "meta_barrier": 3,
+            "check_no_update_notifier": True,
+        }
+        proc, calls = self.run_script(
+            state,
+            extra_env={
+                "GITHUB_EVENT_NAME": "push",
+                "GITHUB_REF": "refs/heads/main",
+                "GITHUB_SHA": sha,
+            },
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(self.passed_files(), {k_614: "614\n", k_613: "613\n"})
+        art_calls = [c for c in calls if f"repos/{REPO}/actions/artifacts" in c]
+        self.assertEqual(len(art_calls), 1)
+        self.assertIn("per_page=100", art_calls[0])
+
+    def test_parallel_downloads_overlap_and_preserve_priority_order(self):
+        k_shared = pass_key("sqlite", "a")
+        k_recent_tie = pass_key("udp", "b")
+        k_615 = pass_key("aio", "1")
+        k_801 = pass_key("tcp", "2")
+        k_802 = pass_key("opus", "3")
+        k_803 = pass_key("gpu", "4")
+        state = {
+            "recent_pulls": [
+                self.pr_entry(801, iso(NOW - 10)),
+                self.pr_entry(802, iso(NOW - 20)),
+                self.pr_entry(803, iso(NOW - 30)),
+            ],
+            "artifacts": {
+                f"c-suite-passed-pr615-{RUNNER_OS}": [self.artifact(40, 4615, iso(NOW - 5))],
+                f"c-suite-passed-pr801-{RUNNER_OS}": [self.artifact(30, 4801, iso(NOW - 10))],
+                f"c-suite-passed-pr802-{RUNNER_OS}": [self.artifact(20, 4802, iso(NOW - 20))],
+                f"c-suite-passed-pr803-{RUNNER_OS}": [self.artifact(10, 4803, iso(NOW - 30))],
+            },
+            "tars": {
+                f"4615:c-suite-passed-pr615-{RUNNER_OS}": self.write_tar("p615", {k_shared: "from-615\n", k_615: "615\n"}),
+                f"4801:c-suite-passed-pr801-{RUNNER_OS}": self.write_tar("p801", {k_shared: "from-801\n", k_recent_tie: "from-801\n", k_801: "801\n"}),
+                f"4802:c-suite-passed-pr802-{RUNNER_OS}": self.write_tar("p802", {k_shared: "from-802\n", k_recent_tie: "from-802\n", k_802: "802\n"}),
+                f"4803:c-suite-passed-pr803-{RUNNER_OS}": self.write_tar("p803", {k_shared: "from-803\n", k_recent_tie: "from-803\n", k_803: "803\n"}),
+            },
+            "dl_barrier": 4,
+            "check_no_update_notifier": True,
+        }
+        proc, calls = self.run_script(state)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            self.passed_files(),
+            {
+                k_shared: "from-615\n",
+                k_recent_tie: "from-801\n",
+                k_615: "615\n",
+                k_801: "801\n",
+                k_802: "802\n",
+                k_803: "803\n",
+            },
+        )
+        lines = [line for line in proc.stdout.splitlines() if line.startswith("C passes: took ")]
+        self.assertEqual(
+            lines,
+            [
+                "C passes: took 2 from run 4615 of pull request #615",
+                "C passes: took 2 from run 4801 of pull request #801",
+                "C passes: took 1 from run 4802 of pull request #802",
+                "C passes: took 1 from run 4803 of pull request #803",
+            ],
+        )
+        art_calls = [c for c in calls if f"repos/{REPO}/actions/artifacts" in c]
+        self.assertEqual(len(art_calls), 1)
 
 
 if __name__ == "__main__":

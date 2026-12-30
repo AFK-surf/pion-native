@@ -1566,12 +1566,12 @@ static _Noreturn void wait_failed(const char *what, int err) {
 /* As `pread`, `pwrite` and `fsync` answer, or -errno: on one of the threads of the `Io`, or right here once the others of this thread are elsewhere. */
 static int32_t file_elsewhere(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at);
 #ifndef _WIN32
-/* Can be read once something came for the batch: its ring, epoll set or kqueue. */
+/* Can be read once something came for the batch: its ring, epoll set or kqueue, or with `Threads` what those that work for it ring. */
 static int batch_fd(const batch *b) {
 #ifdef __linux__
   if (on_ring(b->io)) return b->r.fd;
 #endif
-  return b->ep;
+  return b->ep >= 0 ? b->ep : b->wake_fd;
 }
 #endif
 /* What each of the three rings has: `ring_ask`, `op_cancel`, `fiber_sleep` until a time, `fiber_poll` until something can be

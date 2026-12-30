@@ -9,16 +9,15 @@ enum { FOR_TIME, FOR_A_CLIENT, FOR_BYTES, FOR_ROOM, FOR_A_PACKET, FOR_VALUE, FOR
 enum { BY_A_TASK, BY_A_THREAD, JUST_BEFORE, AS_IT_ASKS, BY_ITS_END, AFTER_ONE, LEFT_IT };
 enum { FAR_OFF = 3600000 }; /* one that is only seen once the time is over is told that it was canceled, too */
 static struct { int64_t io; int what, how; fjob one, more; pthread_t t; _Atomic int over; } g_abroad;
-/* Whether that can be, in what it waits for. With `Threads` its thread sleeps in `wait` of a batch by itself, and none of the group goes on; on Windows another one does so for it. */
-static int can_end_so(int32_t mode, int what, int how) {
+/* Whether that can be, in what it waits for. On Windows another thread waits for a batch, not its own. */
+static int can_end_so(int what, int how) {
   const int channel = what == FOR_VALUE || what == FOR_PLACE;
 #ifdef _WIN32
   const int elsewhere = what == FOR_A_BATCH;
 #else
-  const int elsewhere = what == FOR_A_BATCH && mode == PION_AIO_THREADS;
+  const int elsewhere = 0;
 #endif
   switch (how) {
-    case BY_A_TASK: return !(what == FOR_A_BATCH && mode == PION_AIO_THREADS);
     case JUST_BEFORE: return !elsewhere && what != FOR_TIME; /* there BY_A_TASK is just before */
 #ifdef __linux__
     case AS_IT_ASKS: return 0;
@@ -137,7 +136,7 @@ static int64_t held_open(int32_t cores);
 static void test_abroad(int64_t io, int32_t mode, int what) {
   pion_aio_test_gap(cancels_then);
   for (int how = BY_A_TASK, spoiled = 0; how <= LEFT_IT; how++) {
-    if (!can_end_so(mode, what, how)) continue;
+    if (!can_end_so(what, how)) continue;
     int64_t out = mode == PION_AIO_AUTO ? held_open(1) : (pion_aio_open)(mode, 10, 1), at[4];
     int64_t l = pion_aio_listen(out, "127.0.0.1", 9, 0);
     int raw = -1;

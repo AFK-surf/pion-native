@@ -468,6 +468,27 @@ test('a copy of a trimmed film tells which of its own pictures no other needs', 
   assert.deepEqual([...made.subarray(at + 8, at + 10)].map((mark) => (mark >> 2) & 3), [0, 2]);
 });
 
+test('a copy of a film with a transparent layer has the headers of that layer', async () => {
+  // Apple's encoder made it (AVAssetWriter, `hevcWithAlpha`): 64 x 64, four pictures of a second each, whose right half is transparent. The first and the third are key pictures.
+  const clear = gunzipSync(Buffer.from([
+    'H4sIAAAAAAACA2NgYBBJK6ksKCxRUGAAAijNUZ6ZksrAwPg0NyWxBMi39mNkNXIP87oT4+NsP+X9UUGbi84rGBkYmBkYmcEkEwODnwI3iAlEPE9n8TBPdGfk/Q8EDUDtBhqM6yV6Wd6//yD/X1nDfTHD/ovPrvD/',
+    'm3zx7/zsv458ac47qrRfH13/YobrRau9H7RcJcBWcuKwkhluZTsDwsolqFbKanBOfjH/N/euzhu9vxUTpz16V8Vv2rDc5fLa/7VGIAXKTIwXGNdkOHpsbPga+PmD6D/F4P+tN+ovbDhyh7FhoQzb5QX8IGcIMXEu',
+    'YciWEprT8Mtzi5PGYnNzFqCoNDA8RNEdB3EWyGx9oH+V9B+8NOT+/2fLW/aZ3/9sfnv/z3n/P792ugm9CHtpNaXwwvxVDVMXnuzWEWs+sB9sIic+Ewl6RxHiHZdujs/tJjz//1x8/F9F5d6q0PbGlXPCLFbUn7qA',
+    'yzMsTrn5+WVA2ZzcsowUUCJ4HtXjCMIMDEwRDAycCQzAYGdkQAIoHEy+AwNeAIw45nMlRYnZQHZMSTbYTn6EnTDTgPYy4LcHq70OcAe4lCQWgBKvSHJOahoDqpxIQVE+hlhqHoaYSmpKSTGQlknNKS5B2Ap1G9h+',
+    'ZqbclMxEIEMhNwV7+IUeAas2zEjJKQIxcjNyisqAGSyxoCAH5nYB5/yiVAXfVKBRCmFAuXyg5pW5mXkgB4mU5YINZmRwaGAAQSCwgBmWAjQsMSezGNkwcSTDXBJLEhU8EvNSclJB6lVSIGbKpBRBAwXiDR6QGRA2',
+    'k2FxSRLQLEab4pLiFIQaRp2MsmRDzKBngmAHIPQAMj1gKlg8XMOc8SUEhf//geQxoKnOjIygEN0AFpb7wPDn748fDAzcLAuA9mg6MPII/v8PUsAMUgHOFHLibP/lOBg4DDSCGwIYFAJ4JP7ETVgIdIaKEyMjmtIF',
+    'IgqOB/s7xHeKuer/2fnH/0UDg6YTJ7oqD1YOgYLkR6zvXCd6/9erF/41u5GRUcFhEdBMdhfGA0VfglMYOF04Pdi42bpyGtSBDuP0Y1zKIsBQP6EBEn65wDgDlUpgIFmcXpACCqTiyrxkaHgxigAJk+Kk9AIGhAQL',
+    'TBIpUNH5EsUl4FQIk2OBpCyQeHExUiyA5JhBiak4pQRsh4KAggAosoHqkrGYDcIqQLkqpEgBuecyENsC8SRQOQwyprgkOR9JXgWIvwO1mwDxMQAjmyARQwYAAA==',
+  ].join(''), 'base64'));
+  const header = (film) => film.subarray(film.indexOf('hvcC') + 4, film.indexOf('hvcC') - 4 + film.readUInt32BE(film.indexOf('hvcC') - 4)).toString('hex');
+  assert.match(header(clear), /420901.*440948/); // an SPS and a PPS of layer 1, without which Apple's players show nothing at all
+
+  // What else the header says of the film stays too, even where the VPS says otherwise: here a level below that one.
+  const lower = Buffer.from(clear);
+  lower[lower.indexOf('hvcC') + 4 + 12]--;
+  for (const film of [clear, lower]) for (const startUs of [0, 2 * S]) assert.equal(header(await copied(film, 4 * S, startUs)), header(film), `from ${startUs}`);
+});
+
 // Edits of the pictures and of the sound of `SCREEN`, whose pictures last 2 s each: `[lengthMs, startMs]`, with null for a gap.
 const LISTS = {
   'one piece': [[[8000, 0]], [[8000, 0]]],

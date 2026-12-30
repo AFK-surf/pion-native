@@ -7904,9 +7904,11 @@ static void test_fibers_old(void) {
 #endif
 #ifdef __linux__
 extern int32_t pion_aio_test_guard_error, pion_aio_test_protect_nth, pion_aio_test_all_error, pion_aio_test_all_most, pion_aio_test_page, pion_aio_test_lock;
-extern _Atomic int32_t pion_aio_test_attempts, pion_aio_test_alls;
+extern int32_t pion_aio_test_this_thread;
+extern _Atomic int32_t pion_aio_test_attempts, pion_aio_test_alls, pion_aio_test_named;
 void *pion_aio_test_next_stack(char **low);
 void pion_aio_test_guard_reset(void);
+int32_t pion_aio_test_area_try(void);
 static void *take_stack(int many, char **low, int marked) {
   void *k = pion_aio_test_map(many, 0, low);
   CHECK(k);
@@ -7970,6 +7972,42 @@ static void test_marked_at_once(void) {
   IS(guard_is(low, 2 * BAND), 1);
   pion_aio_test_unmap(wide);
   pion_aio_test_page = 0;
+}
+/* The call that marks all names its own process without a descriptor. Kernels before 6.15 take that for one that is not open, as
+ * each does with this number, and are asked again with one. */
+static void test_marked_by_name(void) {
+  char *low;
+  struct utsname u;
+  int major, minor, mine = pion_aio_test_this_thread;
+  IS(uname(&u), 0);
+  CHECK(sscanf(u.release, "%d.%d", &major, &minor) == 2);
+  for (int old = 0; old < 2; old++) {
+    pion_aio_test_guard_reset();
+    if (old) pion_aio_test_this_thread = -20000;
+    int32_t named = atomic_load(&pion_aio_test_named);
+    pion_aio_test_unmap(take_stack(1, &low, 1));
+    pion_aio_test_this_thread = mine;
+    IS(atomic_load(&pion_aio_test_attempts), 2); /* none was marked by itself */
+    named = atomic_load(&pion_aio_test_named) - named;
+    if (pion_aio_test_emulate) IS(named, 0);
+    else if (old || major > 6 || (major == 6 && minor > 14)) IS(named, old);
+  }
+}
+/* Of a stack whose first page is 2 MiB large that much is in use. Nothing asks a kernel that marks pages for small ones. */
+static void test_small_pages(void) {
+  char *low, line[512];
+  unsigned long first, end;
+  int here = 0, small = access("/sys/kernel/mm/transparent_hugepage", F_OK) != 0; /* it has no large ones */
+  void *k = take_stack(1, &low, 1);
+  FILE *f = fopen("/proc/self/smaps", "r");
+  CHECK(f);
+  while (fgets(line, sizeof line, f)) {
+    if (sscanf(line, "%lx-%lx ", &first, &end) == 2) here = first <= (uintptr_t)low && (uintptr_t)low < end;
+    else if (here && !strncmp(line, "VmFlags:", 8)) small |= strstr(line, " nh") != NULL;
+  }
+  fclose(f);
+  IS(small, 1);
+  pion_aio_test_unmap(k);
 }
 /* The kernel said that it can mark pages, and refuses. When a mapping is locked (EINVAL) the next one is tried again. */
 static void test_marks_refused(void) {
@@ -8222,6 +8260,81 @@ static void beside_area(void) {
   pion_aio_test_room = 0;
   IS(area_maps((uintptr_t)low, (uintptr_t)low + 4 * pion_aio_test_span), 0);
 }
+/* While one thread opens an area the others take places and give them back. Here it is the same thread, in the middle of that, which
+ * it could not do with the lock of the list. Its own stack is then from the new area all the same: nobody might ever use that
+ * else, and it would stay. */
+static void *g_comes_back;
+static void gives_meanwhile(int32_t at) {
+  char *low, *again;
+  if (at != 41) return;
+  pion_aio_test_gap(NULL);
+  IS(pion_aio_test_area_try(), 2); /* the one lock, and not that of the list */
+  pion_aio_test_unmap(g_comes_back);
+  void *k = pion_aio_test_next_stack(&low);
+  CHECK(k);
+  pion_aio_test_unmap(k);
+  CHECK(k = pion_aio_test_next_stack(&again));
+  CHECK(again == low);
+  pion_aio_test_unmap(k);
+  g_comes_back = NULL;
+}
+static void area_meanwhile(void) {
+  for (int old = 0; old < 2; old++) {
+    void *k[3];
+    char *low[3];
+    pion_aio_test_guard_reset();
+    if (old) pion_aio_test_guard_error = EINVAL;
+    pion_aio_test_room = 2;
+    for (int i = 0; i < 2; i++) CHECK(k[i] = pion_aio_test_next_stack(&low[i]));
+    CHECK(low[1] == low[0] + pion_aio_test_span);
+    g_comes_back = k[0];
+    pion_aio_test_gap(gives_meanwhile);
+    CHECK(k[2] = pion_aio_test_next_stack(&low[2]));
+    CHECK(!g_comes_back && low[2] != low[0]);
+    pion_aio_test_unmap(k[1]);
+    pion_aio_test_unmap(k[2]);
+    pion_aio_test_guard_error = 0;
+    pion_aio_test_room = 0;
+    for (int i = 0; i < 3; i += 2) IS(area_maps((uintptr_t)low[i], (uintptr_t)low[i] + 2 * pion_aio_test_span), 0);
+  }
+}
+/* Whoever finds no place while one is at it waits for that one, and takes a place there: instead of an area of its own, and with
+ * `old` instead of room for one stack alone. */
+static struct { _Atomic int32_t asks, has; int old; void *stack; char *low; pthread_t t; } g_lacks;
+static void *takes_awaited(void *p) {
+  atomic_store(&g_lacks.asks, 1);
+  g_lacks.stack = pion_aio_test_map(!g_lacks.old, g_lacks.old, &g_lacks.low);
+  atomic_store(&g_lacks.has, 1);
+  return p;
+}
+static void awaited_meanwhile(int32_t at) {
+  if (at != 41) return;
+  pion_aio_test_gap(NULL);
+  CHECK(!pthread_create(&g_lacks.t, NULL, takes_awaited, NULL));
+  UNTIL(atomic_load(&g_lacks.asks));
+  nap(5);
+  IS(atomic_load(&g_lacks.has), 0);
+}
+static void area_awaited(void) {
+  for (int old = 0; old < 2; old++) {
+    char *low;
+    pion_aio_test_guard_reset();
+    if (old) pion_aio_test_guard_error = EINVAL;
+    g_lacks.asks = g_lacks.has = 0;
+    g_lacks.old = old;
+    pion_aio_test_room = 2;
+    pion_aio_test_gap(awaited_meanwhile);
+    void *k = pion_aio_test_next_stack(&low);
+    CHECK(k && g_lacks.asks);
+    CHECK(!pthread_join(g_lacks.t, NULL));
+    CHECK(g_lacks.stack && g_lacks.low == low + pion_aio_test_span);
+    pion_aio_test_unmap(g_lacks.stack);
+    pion_aio_test_unmap(k);
+    pion_aio_test_guard_error = 0;
+    pion_aio_test_room = 0;
+    IS(area_maps((uintptr_t)low, (uintptr_t)low + 2 * pion_aio_test_span), 0);
+  }
+}
 static void parallel_guards(void) {
   g_cores = 2;
   int64_t io = pion_aio_open(PION_AIO_FIBERS, 64);
@@ -8244,20 +8357,61 @@ static void parallel_guards(void) {
   RUN(short_batch());
   RUN(bare_area());
   RUN(beside_area());
+  RUN(area_meanwhile());
+  RUN(area_awaited());
   pion_aio_test_guard_reset();
   pion_aio_group_exit();
   IS(pion_aio_shutdown(io), 0);
   no_stacks();
 }
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+/* Whoever asks for a stack mostly stands on that of a task, and what is touched there stays so for as long as somebody uses it. So
+ * it is little where an area has a place. */
+static own_stack g_asks;
+static int64_t g_depth;
+static __attribute__((noinline)) void *asks_for_next(int measured) {
+  char *mine = (char *)__builtin_frame_address(0), *at = g_asks.stack, *low; /* all of it is the test's own */
+  if (measured) memset(at, 0x5a, (size_t)(mine - 1024 - at));
+  void *k = pion_aio_test_next_stack(&low);
+  CHECK(k);
+  if (measured) while (at < mine - 1024 && *at == 0x5a) at++;
+  g_depth = mine - at;
+  return k;
+}
+static void *asks_on_its_own(void *p) {
+  void *k[8]; /* the fifth one opens an area for 64 */
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 64);
+  CHECK(io > 0);
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 8; i++) k[i] = asks_for_next(i == 7);
+  for (int i = 0; i < 8; i++) pion_aio_test_unmap(k[i]);
+  pion_aio_group_exit();
+  IS(pion_aio_shutdown(io), 0);
+  return p;
+}
+static void test_area_depth(void) {
+  g_cores = 2;
+  pion_aio_test_guard_reset();
+  own_stack_starts(&g_asks, asks_on_its_own, NULL);
+  own_stack_goes(&g_asks);
+  IS(g_depth, 1024); /* or less */
+  no_stacks();
+}
+#endif
 static void test_areas(void) {
   int64_t began = now_us();
   ALWAYS(test_fiber_guards(1)); /* sets up guard emulation on older kernels */
   RUN(test_full_areas());
   RUN(test_stack_failures());
   RUN(test_marked_at_once());
+  RUN(test_marked_by_name());
+  if (!pion_aio_test_emulate) RUN(test_small_pages());
   RUN(test_marks_refused());
   RUN(test_marked_by_child());
   RUN(test_share_area());
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+  RUN(test_area_depth());
+#endif
   ALWAYS(parallel_guards());
   for (g_cores = 1; g_cores <= 2; g_cores++) {
     int ran = g_ran;

@@ -608,7 +608,7 @@ static void test_rings_fork(void) {
   g_amid_fork = try_area;
   pid_t child = forks();
   g_amid_fork = NULL;
-  IS(g_area_at_fork, EBUSY);
+  IS(g_area_at_fork, 3);
   IS(pion_aio_test_area_try(), 0); /* both threads can use the list again, each in its own process */
   if (!child) {
     alarm(30);

@@ -345,10 +345,11 @@ static void ring_end(sched *s) {
 #ifdef PION_AIO_TESTING
 int32_t pion_aio_test_rings_kept(void), pion_aio_test_rings_unused(int32_t most), pion_aio_test_give_way(int32_t err),
     pion_aio_test_watching(void), pion_aio_test_area_try(void);
-int32_t pion_aio_test_area_try(void) {
-  int e = pthread_mutex_trylock(&g_area_lock);
-  if (!e) pthread_mutex_unlock(&g_area_lock);
-  return e;
+int32_t pion_aio_test_area_try(void) { /* which locks somebody has: 1 that of the list, 2 of whoever opens an area */
+  int list = pthread_mutex_trylock(&g_area_lock), opens = pthread_mutex_trylock(&g_open_lock);
+  if (!list) pthread_mutex_unlock(&g_area_lock);
+  if (!opens) pthread_mutex_unlock(&g_open_lock);
+  return (list ? 1 : 0) | (opens ? 2 : 0);
 }
 int32_t pion_aio_test_rings_kept(void) {
   pthread_mutex_lock(&g_watch_lock);

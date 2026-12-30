@@ -1916,7 +1916,8 @@ static void watch_stacks(void) {
 #endif
 static pthread_mutex_t g_watch_lock = PTHREAD_MUTEX_INITIALIZER;
 #ifdef __linux__
-static pthread_mutex_t g_area_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_open_lock = PTHREAD_MUTEX_INITIALIZER; /* of the thread that makes places for stacks */
+static pthread_mutex_t g_area_lock = PTHREAD_MUTEX_INITIALIZER; /* of the list of these places */
 #endif
 #ifdef _WIN32
 /* Keep the table for a debugger with this address, else MinGW's linker drops it when nothing asks for a list. */
@@ -2271,6 +2272,9 @@ int32_t pion_aio_test_stacks_left(int32_t n) { return atomic_exchange(&g_stacks_
 #else
 #define STACK_FLAG MAP_STACK
 #endif
+#ifdef __linux__
+static _Atomic int g_guards; /* whether the kernel can mark pages (`area_mark`): 0 unknown, -1 no, 1 yes */
+#endif
 #if defined(PION_AIO_TESTING) && defined(__linux__)
 int32_t pion_aio_test_room;
 #endif
@@ -2283,8 +2287,10 @@ static char *stack_room(int32_t *n, size_t more) {
       (m = mmap(NULL, (size_t)*n * FIBER_STACK + more, PROT_READ | PROT_WRITE,
                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | STACK_FLAG, -1, 0)) == MAP_FAILED)
     if (!(*n /= 2)) return NULL;
-#ifndef __APPLE__
-  madvise(m, (size_t)*n * FIBER_STACK + more, MADV_NOHUGEPAGE); /* else each one could take 2 MiB */
+#ifdef __linux__
+  /* Else each one could take 2 MiB. Since Linux 6.8 MAP_STACK alone says so, thus to every kernel that marks pages. Without this call
+   * there, thousands of tasks begin 1 to 2 % sooner. */
+  if (g_guards <= 0) madvise(m, (size_t)*n * FIBER_STACK + more, MADV_NOHUGEPAGE);
 #endif
   return m;
 }
@@ -2315,9 +2321,21 @@ static char *stack_room(int32_t *n, size_t more) {
 #define FIBER_BAND ((size_t)32 << 10)
 #endif
 #define TABLE ((size_t)2 << 20) /* so much one page table is for, with pages of 4 KiB */
+#define THIS_THREAD (-10000) /* `PIDFD_SELF_THREAD`, since Linux 6.15: no descriptor to open and to close */
+#ifdef PION_AIO_TESTING
+int32_t pion_aio_test_this_thread = THIS_THREAD;
+_Atomic int32_t pion_aio_test_named; /* so often it was opened all the same */
+#undef THIS_THREAD
+#define THIS_THREAD pion_aio_test_this_thread
+#endif
 /* Gives the same advice for many places in one call: so many bytes took it, or -1. Its descriptor is not kept, since in the
  * child of a `fork` it would still mean the parent. */
 static ssize_t advise_all(const struct iovec *at, int n, int what) {
+  ssize_t now = syscall(SYS_process_madvise, THIS_THREAD, at, (size_t)n, what, 0);
+  if (now >= 0 || errno != EBADF) return now; /* else the kernel is older, and takes that for a descriptor */
+#ifdef PION_AIO_TESTING
+  atomic_fetch_add(&pion_aio_test_named, 1);
+#endif
   int self = (int)syscall(SYS_pidfd_open, getpid(), 0);
   if (self < 0) return -1;
   ssize_t done = syscall(SYS_process_madvise, self, at, (size_t)n, what, 0);
@@ -2381,8 +2399,7 @@ static int stack_unmap(void *p, size_t n) {
 #endif
 _Static_assert(STACKS_AT_ONCE > 0 && STACKS_AT_ONCE <= 64, "one bit per stack");
 static int is_refusal(int e) { return e == EPERM || e == EACCES || e == ENOSYS; }
-static int g_guards; /* whether the kernel can mark pages: 0 unknown, -1 no, 1 yes. `g_area_lock` */
-static int g_one_by_one; /* the call for many places is refused, as in many containers. `g_area_lock` */
+static int g_one_by_one; /* the call for many places is refused, as in many containers. `g_open_lock` */
 
 /* Places for some stacks, which all threads take from and give back to, also after the one that made it has left. Returning
  * every other one with munmap would again cut the mapping into as many pieces, so it goes back as a whole only. */
@@ -2392,7 +2409,8 @@ typedef struct area {
   int32_t n, mapped; /* with a guard, and with room for one */
   uint64_t free;
 } area;
-static area *g_areas, *g_bare; /* the second has got no guard yet */
+static area *g_areas; /* `g_area_lock` */
+static area *g_bare;  /* it has got no guard yet. `g_open_lock` */
 static void area_add(area *a) {
   if ((a->next = g_areas)) a->next->link = &a->next;
   a->link = &g_areas;
@@ -2428,8 +2446,11 @@ static void area_back(area *a, char *m) {
  *
  * A mark needs its page table at once. That is one more, unless the task below needs the same one for the upper end of its
  * stack. So both lie in the same 2 MiB, for every stack of an area (`area_stack`), and for that these are a multiple of 2 MiB
- * apart. */
-static int area_mark(const area *a) {
+ * apart.
+ *
+ * Its list takes 2 KiB. Whoever asks for a stack mostly stands on that of a task, which keeps what was touched there. Clang makes
+ * this a part of `stack_map`: then each of these tasks may have a page more (`test_area_depth`). */
+static __attribute__((noinline)) int area_mark(const area *a) {
   size_t page = (size_t)sysconf(_SC_PAGESIZE), band = page > FIBER_BAND ? page : FIBER_BAND;
   struct iovec at[2 * STACKS_AT_ONCE];
   int n = 0, done = 0;
@@ -2446,9 +2467,8 @@ static int area_mark(const area *a) {
   if (!done && is_refusal(errno)) g_guards = -1;
   return done / 2;
 }
-/* One thread sets up the next area for all, before any of them begins to use a stack. Where the kernel marks no pages, or none
- * of this mapping since it is locked, `mprotect` does it. When either fails part of the way, for want of memory or at the
- * mapping limit, keep as many as were made. */
+/* Where the kernel marks no pages, or none of this mapping since it is locked, `mprotect` does it. When either fails part of the
+ * way, for want of memory or at the mapping limit, keep as many as were made. */
 static void area_guard(area *a) {
   if ((a->n = g_guards > 0 ? area_mark(a) : 0)) return;
   while (a->n < a->mapped && !mprotect(a->low + (size_t)a->n * FIBER_STACK, FIBER_GUARD, PROT_NONE)) a->n++;
@@ -2464,50 +2484,60 @@ static int guards_known(void) {
   munmap(p, 1);
   return there ? 1 : -1;
 }
+/* An area with `n` places, or as many as there is room for and a guard, before anybody uses a stack in there. `g_open_lock`. */
+static area *area_open(int32_t n) {
+  area *a = g_bare;
+  g_bare = NULL;
+  if (!a) {
+    if (!(a = malloc(sizeof *a))) return NULL;
+    a->mapped = n;
+#if defined(__SANITIZE_ADDRESS__)
+    /* When full, only the stacks point to it. LeakSanitizer does not scan those mappings. */
+    __lsan_ignore_object(a);
+#endif
+    if (!(a->map = stack_room(&a->mapped, TABLE))) {
+      free(a);
+      return NULL;
+    }
+    a->low = a->map + ((FIBER_GUARD - (uintptr_t)a->map) & (TABLE - 1)); /* see `area_mark` */
+  }
+  gap(41);
+  area_guard(a);
+  if (!a->n) { /* at the limit there may be no mapping left to take it out again either: the next one tries with it */
+    g_bare = a;
+    return NULL;
+  }
+  a->free = area_all(a);
+  return a;
+}
 /* A place that is free takes no mapping more, whoever opened the area. Where there is none, one is opened with `n` places: always
- * where the kernel marks pages, else only for several threads (`together`). */
+ * where the kernel marks pages, else only for several threads (`together`). One thread does so for all who find none, and they
+ * wait for that, also who would open none itself: room for one stack alone takes three calls. The others take places and give
+ * them back meanwhile, since it takes 30 to 60 us. */
 static char *area_stack(area **from, int32_t n, int together) {
   pthread_mutex_lock(&g_area_lock);
   if (!g_guards) g_guards = guards_known();
-  area *spare = NULL;
-  if (!g_areas) {
+  area *a = g_areas;
+  int waits = !a;
+  if (waits) {
     int opens = together || g_guards > 0;
     pthread_mutex_unlock(&g_area_lock);
-    if (!opens || !(spare = malloc(sizeof *spare))) return NULL;
-#if defined(__SANITIZE_ADDRESS__)
-    /* When full, only the stacks point to it. LeakSanitizer does not scan those mappings. */
-    __lsan_ignore_object(spare);
-#endif
+    pthread_mutex_lock(&g_open_lock);
     pthread_mutex_lock(&g_area_lock);
-  }
-  /* Another thread may have opened one. Only one sets up the next batch. */
-  area *a = g_areas;
-  if (!a) {
-    if ((a = g_bare)) g_bare = NULL;
-    else {
-      a = spare;
-      spare = NULL;
-      a->mapped = n;
-      if ((a->map = stack_room(&a->mapped, TABLE))) a->low = a->map + ((FIBER_GUARD - (uintptr_t)a->map) & (TABLE - 1)); /* see `area_mark` */
-    }
-    if (a->map) area_guard(a);
-    if (!a->map || !a->n) {
-      if (a->map) { /* at the limit there may be no mapping left to take it out again either: the next one tries with it */
-        g_bare = a;
-        a = NULL;
-      }
+    if (!(a = g_areas) && opens) { /* else another thread did so meanwhile, or gave one back */
       pthread_mutex_unlock(&g_area_lock);
-      free(a);
-      free(spare);
-      return NULL;
+      a = area_open(n);
+      pthread_mutex_lock(&g_area_lock);
+      if (a) area_add(a); /* this stack is from there also when a place came back meanwhile: an area that nobody uses would stay */
     }
-    a->free = area_all(a);
-    area_add(a);
   }
-  char *m = a->low + (size_t)__builtin_ctzll(a->free) * FIBER_STACK;
-  if (!(a->free &= a->free - 1)) area_remove(a);
+  char *m = NULL;
+  if (a) {
+    m = a->low + (size_t)__builtin_ctzll(a->free) * FIBER_STACK;
+    if (!(a->free &= a->free - 1)) area_remove(a);
+  }
   pthread_mutex_unlock(&g_area_lock);
-  if (spare) free(spare);
+  if (waits) pthread_mutex_unlock(&g_open_lock);
   *from = a;
   return m;
 }
@@ -2985,8 +3015,11 @@ static void *alt_new(void) {
   void *at = NULL;
 #if !defined(__APPLE__) || !defined(__SANITIZE_ADDRESS__) /* that one has its own at each thread, but in the child of a `fork`, where macOS leaves none; and at a thread's end it gives back what lay there last, ours too */
   stack_t had;
-  if (!sigaltstack(NULL, &had) && (had.ss_flags & SS_DISABLE) && (at = malloc(ALT_STACK)))
-    sigaltstack(&(stack_t){.ss_sp = at, .ss_size = ALT_STACK}, NULL);
+  if (!sigaltstack(NULL, &had) && (had.ss_flags & SS_DISABLE) && (at = malloc(ALT_STACK)) &&
+      sigaltstack(&(stack_t){.ss_sp = at, .ss_size = ALT_STACK}, NULL)) {
+    free(at);
+    at = NULL;
+  }
 #endif
   return at;
 }

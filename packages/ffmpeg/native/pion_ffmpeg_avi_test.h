@@ -667,8 +667,9 @@ static void test_avi_dated_long(void) {
 }
 
 // The subtitles of an AVI say themselves when they are shown. FFmpeg gives each the number of those before it for a time, and counts on
-// behind a jump to a byte. In the first film pictures wait to be dated as the reader leaves, and the last subtitle waits among them. In
-// the second one a picture comes each second, so that a jump leads to a keyframe and not always to the beginning.
+// behind a jump to a byte. In the first film pictures wait to be dated as the reader leaves, and the last subtitle waits among them. Then
+// they have text beside them, with which FFmpeg by itself loses one, and their clock begins at 500. In the last film a picture comes each
+// second, so that a jump leads to a keyframe and not always to the beginning.
 static void test_avi_subtitles(void) {
     static const cue_t cues[] = {
         {0, 300000, 1, {{4, 2, 30, 6, 0}}, 0},
@@ -680,7 +681,8 @@ static void test_avi_subtitles(void) {
         printf("skipped: subtitles of an AVI, no xsub\n"); // a slim build of FFmpeg
         return;
     }
-    char path[512], film[512];
+    static const worded_t ways[] = {{0, 0, {0, 0}, 0, 0}, {1, 0, {0, 0}, 2, 0}, {1, 1, {20, 0}, 2, 0}, {2, 0, {AT_THE_END, AT_THE_END}, 2, 0}};
+    char path[512], film[512], worded[512];
     subtitle_t s;
     make_undated(at(film, "undated.avi"), 0, 1, NULL);
     BESIDE = "undated.avi";
@@ -697,6 +699,10 @@ static void test_avi_subtitles(void) {
         EQ(pion_ffmpeg_reader_seek(r, 0), 0);
         check_reads(r, cues, 4, W, H, 1);
     }
+    for (int i = 0; i < 2 * (int)FF_ARRAY_ELEMS(ways); i++) {
+        make_edited(at(worded, "worded.avi"), path, ways[i / 2], (edited_t){.from = i % 2 * 500, .unmarked = i % 2});
+        check_reads(bitmap_reader(worded, -1), cues, 4, W, H, 1);
+    }
     cue_t far[4];
     for (int i = 0; i < 4; i++) {
         far[i] = cues[i];
@@ -708,5 +714,7 @@ static void test_avi_subtitles(void) {
     f.step_us = 1000000;
     make_film(path, &f, far, 4);
     check_reads(bitmap_reader(path, -1), far, 4, W, H, 1);
-    CHECK(unlink(path) == 0 && unlink(film) == 0);
+    make_worded(worded, path, ways[1]);
+    check_reads(bitmap_reader(worded, -1), far, 4, W, H, 1);
+    CHECK(unlink(path) == 0 && unlink(film) == 0 && unlink(worded) == 0);
 }

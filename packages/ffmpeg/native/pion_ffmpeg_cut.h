@@ -112,6 +112,10 @@ static void cut_learn(reader_t *r, int64_t at, const uint8_t *p, int n) {
 // The demuxer was put elsewhere: what is known of the end counts no more.
 static void forget_end(reader_t *r) {
     r->cut = r->half = r->lacks = 0;
+    r->avi_jumped = 1;
+    if (is_avi(r)) {
+        avi_keep_text(r->fmt);
+    }
     for (unsigned i = 0; i < 64 && i < r->fmt->nb_streams; i++) {
         r->avi_gap[i] = is_avi(r) && r->fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO ? AV_NOPTS_VALUE : 0;
     }

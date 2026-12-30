@@ -1,0 +1,530 @@
+// Tests of `pion_ffmpeg_avi_once.h`, a part of `pion_ffmpeg_test.c`.
+
+#define U PION_FFMPEG_UNKNOWN
+
+// Streams of subtitles as text: `n` of them, before those of the film (`first`) or behind them. Each is one chunk with three subtitles.
+// `behind` says where they lie, one after the other as they come in the file: behind so many packets of the film, or at its end. That is the
+// order of the streams, or (not `first`) the other way round. Amid a film with B pictures one lies right before one of those, from which
+// FFmpeg would know of them before it reads the first picture. `version` is 2, or 3, which FFmpeg leaves alone, or 0: a chunk of version 2 in
+// which it finds no subtitles. A clock of its own has so many ticks a second, and begins at the first second.
+typedef struct worded {
+    int n, first, behind[2], version, clock;
+} worded_t;
+enum { AT_THE_END = INT_MAX, CUES = 3 };
+
+// What else becomes of the film. Its pictures and its sound begin at these seconds (`late`), its picture subtitles at this tick of their
+// clock (`from`). The first picture is not marked as a keyframe, nor the first of those subtitles (`unmarked`). So many packets of its sound
+// are one chunk (`joined`). Behind its streams come one for sound and one for text that have no packet (`empty`). Its index is in the header
+// (`in_header`), as that of a film of more than a gigabyte.
+typedef struct edited {
+    int late[2], from, unmarked, joined, empty, in_header;
+} edited_t;
+
+// The first entry in the index of an AVI. Each has 16 bytes: its stream and its kind ("00dc"), its marks (16: a keyframe), and where it lies.
+static uint8_t *indexed_first(uint8_t *bytes, int64_t len) {
+    int64_t i = len - 8;
+    while (i > 0 && memcmp(bytes + i, "idx1", 4) != 0) {
+        i--;
+    }
+    CHECK(i > 0);
+    return bytes + i + 8;
+}
+
+// Puts that index into the header, but not what it has of the stream `but` (-1: all of it). The muxer leaves room for 512 entries of each
+// stream there.
+static void index_to_header(uint8_t *bytes, int64_t len, int but) {
+    enum { ROOM = 512, STREAMS = 8 };
+    uint8_t *room[STREAMS] = {NULL}, *movi = NULL, *e = indexed_first(bytes, len);
+    memcpy(e - 8, "JUNK", 4);
+    for (int64_t i = 0, streams = 0; movi == NULL; i++) {
+        CHECK(i + 4 <= len && streams <= STREAMS);
+        if (memcmp(bytes + i, "strh", 4) == 0) {
+            streams++;
+        } else if (memcmp(bytes + i, "JUNK", 4) == 0 && streams > 0 && room[streams - 1] == NULL) {
+            room[streams - 1] = bytes + i;
+        } else if (memcmp(bytes + i, "movi", 4) == 0) {
+            movi = bytes + i;
+        }
+    }
+    for (; e + 16 <= bytes + len; e += 16) {
+        const int k = (e[0] - '0') * 10 + e[1] - '0';
+        if (k == but) {
+            continue;
+        }
+        CHECK(k < STREAMS && room[k] != NULL);
+        uint8_t *of = room[k] + 8;
+        const uint32_t n = AV_RL32(of + 4);
+        CHECK(n < ROOM);
+        memcpy(room[k], "indx", 4);
+        AV_WL16(of, 2); // an entry is two numbers: where the bytes of a chunk lie, ...
+        of[3] = 1;
+        AV_WL32(of + 4, n + 1);
+        AV_WL64(of + 12, movi - bytes);
+        AV_WL32(of + 24 + 8 * n, AV_RL32(e + 8) + 8);
+        AV_WL32(of + 28 + 8 * n, AV_RL32(e + 12) | (e[4] & 0x10 ? 0 : 1U << 31)); // ... and how many, with a mark if that is no keyframe
+    }
+}
+
+// Just as they lie in the file `from`, its packets go into the AVI `path`, and the text with them. The muxer takes no text, so it is told
+// that these are pictures of JPEG, and the file says better afterwards, and when its streams begin: the muxer writes 0.
+static void make_edited(const char *path, const char *from, worded_t how, edited_t film_is) {
+    static const char WORDS[] = "1\n00:00:00,500 --> 00:00:00,900\nOne\n\n"
+                                "2\n00:00:01,000 --> 00:00:01,400\nTwo\n\n"
+                                "3\n00:00:01,500 --> 00:00:01,900\nThree\n\n";
+    enum { LEN = sizeof(WORDS) - 1, STREAMS = 8 };
+    AVFormatContext *in = NULL, *out = NULL;
+    AVPacket *pkt = av_packet_alloc(), *all[READ_ON];
+    char is_b[READ_ON];
+    enum AVMediaType kinds[STREAMS]; // AVMEDIA_TYPE_UNKNOWN: a text
+    int count = 0, heard = 0, chunk = 0, begun = 0, told = 0;
+    CHECK(pkt != NULL && avformat_open_input(&in, from, NULL, NULL) >= 0 && avformat_find_stream_info(in, NULL) >= 0);
+    while (av_read_frame(in, pkt) >= 0) {
+        const AVStream *of = in->streams[pkt->stream_index];
+        const AVCodecParserContext *says = av_stream_get_parser(of);
+        const int sound = of->codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
+        if (sound && film_is.joined > 0 && heard++ % film_is.joined > 0) {
+            const int size = all[chunk]->size;
+            CHECK(av_grow_packet(all[chunk], pkt->size) >= 0);
+            memcpy(all[chunk]->data + size, pkt->data, (size_t)pkt->size);
+            av_packet_unref(pkt);
+            continue;
+        }
+        CHECK(count < READ_ON && (all[count] = av_packet_alloc()) != NULL);
+        is_b[count] = says != NULL && says->pict_type == AV_PICTURE_TYPE_B;
+        av_packet_move_ref(all[count], pkt);
+        chunk = sound ? count : chunk;
+        count++;
+    }
+    CHECK(avformat_alloc_output_context2(&out, NULL, "avi", path) >= 0);
+    const int own = (int)in->nb_streams, film = how.first ? how.n : 0, text = how.first ? 0 : own + 2 * film_is.empty;
+    const int streams = own + 2 * film_is.empty + how.n;
+    CHECK(streams <= STREAMS);
+    for (int i = 0; i < streams; i++) {
+        const int k = i - film, is_text = (i >= text && i < text + how.n) || k == own + 1;
+        AVStream *st = avformat_new_stream(out, NULL), *of = in->streams[is_text ? 0 : FFMIN(k, own - 1)];
+        CHECK(st != NULL && (is_text || avcodec_parameters_copy(st->codecpar, of->codecpar) >= 0));
+        if (is_text) {
+            st->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
+            st->codecpar->codec_id = AV_CODEC_ID_MJPEG;
+            st->codecpar->width = st->codecpar->height = 16;
+        }
+        st->time_base = of->time_base;
+        kinds[i] = is_text ? AVMEDIA_TYPE_UNKNOWN : of->codecpar->codec_type;
+    }
+    CHECK(avio_open(&out->pb, path, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
+    const int anywhere = in->streams[0]->codecpar->video_delay == 0;
+    for (int n = 0, put = 0; n <= count; n++) {
+        while (put < how.n && (n == count || (n >= how.behind[put] && (anywhere || how.behind[put] == 0 || is_b[n])))) {
+            AVPacket *words = av_packet_alloc();
+            CHECK(words != NULL && av_new_packet(words, 25 + LEN) >= 0);
+            uint8_t *p = words->data;
+            memcpy(p, "GAB2", 5);
+            AV_WL16(p + 5, how.version == 3 ? 3 : 2);
+            AV_WL32(p + 7, 8); // bytes of the name, ...
+            memcpy(p + 11, "e\0n\0g\0\0", 8);
+            AV_WL16(p + 19, 4);
+            AV_WL32(p + 21, LEN); // ... and of the text
+            memcpy(p + 25, WORDS, LEN);
+            if (how.version == 0) {
+                memset(p + 25, 'a', LEN);
+            }
+            words->stream_index = text + (how.first ? put : how.n - 1 - put);
+            words->pts = words->dts = 0;
+            CHECK(av_write_frame(out, words) >= 0);
+            av_packet_free(&words);
+            put++;
+        }
+        if (n < count) {
+            AVPacket *of_film = all[n];
+            const int k = of_film->stream_index;
+            of_film->stream_index = film + k;
+            of_film->pts = of_film->dts; // an AVI has no other
+            of_film->pos = -1;
+            av_packet_rescale_ts(of_film, in->streams[k]->time_base, out->streams[film + k]->time_base);
+            CHECK(av_write_frame(out, of_film) >= 0);
+            av_packet_free(&all[n]);
+        }
+    }
+    CHECK(av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    avformat_close_input(&in);
+    av_packet_free(&pkt);
+    int64_t len = 0;
+    uint8_t *bytes = slurp(path, &len);
+    for (int64_t i = 0; told < streams; i++) {
+        CHECK(i + 56 <= len);
+        if (memcmp(bytes + i, "strh", 4) != 0) {
+            continue;
+        }
+        uint8_t *says = bytes + i + 8; // behind its kind the length of its ticks, when it begins, and how large a sample is
+        const enum AVMediaType kind = kinds[told++];
+        uint32_t begins = (uint32_t)film_is.from;
+        if (kind == AVMEDIA_TYPE_UNKNOWN) {
+            CHECK(memcmp(says, "vids", 4) == 0);
+            memcpy(says, "txts\0\0\0\0", 8);
+            begins = (uint32_t)how.clock;
+            if (how.clock > 0) {
+                AV_WL32(says + 20, 1);
+                AV_WL32(says + 24, how.clock);
+            }
+        } else if (kind != AVMEDIA_TYPE_SUBTITLE) {
+            begins = (uint32_t)film_is.late[kind == AVMEDIA_TYPE_AUDIO] * AV_RL32(says + 24) / AV_RL32(says + 20);
+        }
+        AV_WL32(says + 28, begins);
+        if (kind == AVMEDIA_TYPE_AUDIO && film_is.joined > 0) {
+            AV_WL32(says + 44, 0); // so that FFmpeg does not cut the chunk into samples
+        }
+    }
+    for (uint8_t *e = indexed_first(bytes, len); e + 16 <= bytes + len; e += 16) {
+        const int k = (e[0] - '0') * 10 + e[1] - '0', is_first = (begun >> k & 1) == 0;
+        CHECK(k < streams);
+        // The muxer marks every text, and every picture subtitle. Either may be, and FFmpeg finds what is not marked only if it is told to.
+        if (is_first && (kinds[k] == AVMEDIA_TYPE_UNKNOWN ? !how.first : film_is.unmarked && kinds[k] != AVMEDIA_TYPE_AUDIO)) {
+            e[4] &= (uint8_t)~0x10;
+        }
+        begun |= 1 << k;
+    }
+    if (film_is.in_header) {
+        index_to_header(bytes, len, -1);
+    }
+    rewrite(path, bytes, (size_t)len);
+    free(bytes);
+}
+
+static void make_worded(const char *path, const char *from, worded_t how) { make_edited(path, from, how, (edited_t){.from = 0}); }
+
+// The pictures and the sound of `worded` are those of `plain`, one as the other, with `by` streams before them: packets, or (`decode`)
+// what comes of them, from the time `from` on. Beside them are `texts` packets with a text (-1: whatever there is).
+static void words_leave(const char *worded, const char *plain, int by, int decode, int64_t from, int texts) {
+    static read_on_t a[READ_ON], b[READ_ON];
+    const int n = read_on_all(plain, decode, from, U, a), m = read_on_all(worded, decode, from, U, b);
+    for (int kind = PION_FFMPEG_KIND_VIDEO; kind <= PION_FFMPEG_KIND_AUDIO; kind++) {
+        for (int i = 0, k = 0;; i++, k++) {
+            while (i < n && a[i].info[1] != kind) {
+                i++;
+            }
+            while (k < m && b[k].info[1] != kind) {
+                k++;
+            }
+            EQ(k == m, i == n);
+            if (i == n) {
+                break;
+            }
+            EQ(b[k].info[0], a[i].info[0] + by);
+            for (int c = 2; c < 6; c++) { // when it is shown and decoded, for how long, and how large it is
+                EQ(b[k].info[c], a[i].info[c]);
+            }
+            EQ(b[k].crc, a[i].crc);
+        }
+    }
+    int got = 0;
+    for (int k = 0; k < m; k++) {
+        got += b[k].info[1] == PION_FFMPEG_KIND_SUBTITLE;
+    }
+    CHECK(texts < 0 || got == texts);
+}
+
+// `b` gives what `a` does, up to `most` pieces, of a stream that comes `by` later.
+static void expect_moved(int64_t a, int64_t b, int by, int most) {
+    int64_t n = 1;
+    for (int i = 0; i < most && n > 0; i++) {
+        int64_t ia[9], ib[9];
+        uint8_t *oa = NULL, *ob = NULL;
+        n = pion_ffmpeg_reader_next(a, &oa, ia);
+        EQ(pion_ffmpeg_reader_next(b, &ob, ib), n);
+        CHECK(n >= 0);
+        if (n > 0) {
+            ia[8] += by;
+            CHECK(memcmp(ia, ib, sizeof(ia)) == 0 && memcmp(oa, ob, (size_t)n) == 0);
+        }
+        pion_ffmpeg_free(oa);
+        pion_ffmpeg_free(ob);
+    }
+}
+
+// So many packets are read to open `film`, which only the build for tests counts.
+static int read_to_open(const char *film) {
+    const int before = READ();
+    const int64_t r = reader(film, 1, 1);
+    CHECK(r > 0);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    return READ() - before;
+}
+
+// Whoever shows `worded` sees and hears what `plain` has, at the beginning, behind each jump, and once more from the beginning to the end.
+static void words_do_not_show(const char *worded, const char *plain, int by) {
+    static const int64_t to[] = {0, 900000, 40000, 1500000, 400000, 0};
+    for (int k = 0; k < 2; k++) {
+        const int64_t a = reader(plain, k == 0, k == 1), b = reader(worded, k == 0, k == 1);
+        CHECK(a > 0 && b > 0);
+        expect_moved(a, b, by, 60);
+        for (size_t i = 0; i < FF_ARRAY_ELEMS(to); i++) {
+            const int32_t rc = pion_ffmpeg_reader_seek(a, to[i]); // sound alone that begins later leads to nothing before that
+            EQ(pion_ffmpeg_reader_seek(b, to[i]), rc);
+            expect_moved(a, b, by, rc != 0 ? 0 : i + 1 < FF_ARRAY_ELEMS(to) ? 14 : READ_ON);
+        }
+        CHECK(pion_ffmpeg_reader_close(a) == 0 && pion_ffmpeg_reader_close(b) == 0);
+    }
+}
+
+// The pictures and the sound of a film with subtitles as text, wherever that lies and whichever stream it is, are those that the film has
+// without it. FFmpeg by itself loses a picture and a piece of sound at the beginning, where it goes by the index: that is so where the
+// text lies before all others or behind them, or farther than 2 s from its time, and with two texts.
+static void test_avi_text(void) {
+    enum { SOME = 5, MOST = 10 }; // how many of the ways are tried
+    static const struct {
+        const char *names;
+        int64_t len;
+        int frames; // 0: those of `make_undated`, or of `make_sparse`
+        int ways;
+        edited_t is;
+    } films[] = {
+        {NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0pcm_s16le\0"), .frames = 100, .ways = MOST},
+        {NAMES("avi\0\0mpeg4\0\0g=12\nbf=2\nsc_threshold=1000000000\0mp2\0"), .frames = 100, .ways = MOST},
+        {NAMES("avi\0\0mpeg2video\0\0g=12\nbf=2\nsc_threshold=1000000000\0mp2\0"), .frames = FRAMES, .ways = MOST},
+        {NAMES("avi\0\0mpeg1video\0\0g=12\nbf=2\nsc_threshold=1000000000\0pcm_s16le\0"), .frames = FRAMES, .ways = SOME},
+        {NULL, 0, .ways = MOST}, // H.264 with B pictures
+        {NULL, 1, .ways = SOME}, // HEVC with B pictures
+        {NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0pcm_s16le\0"), .ways = SOME}, // most of its chunks are empty
+        // It begins behind the text, ...
+        {NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0pcm_s16le\0"), .frames = FRAMES, .ways = MOST, .is = {.late = {2, 2}}},
+        // ... or with sound alone, or with pictures alone.
+        {NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0pcm_s16le\0"), .frames = FRAMES, .ways = SOME, .is = {.late = {1, 0}}},
+        {NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0pcm_s16le\0"), .frames = FRAMES, .ways = SOME, .is = {.late = {0, 1}}},
+        {NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0pcm_s16le\0"), .frames = FRAMES, .ways = SOME, .is = {.unmarked = 1}},
+        {NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0pcm_s16le\0"), .frames = FRAMES, .ways = SOME, .is = {.empty = 1}},
+        {NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0pcm_s16le\0"), .frames = 100, .ways = SOME, .is = {.in_header = 1}},
+        {NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0mp2\0"), .frames = FRAMES, .ways = SOME, .is = {.joined = 10}},
+    };
+    static const worded_t ways[MOST] = {
+        {1, 0, {0, 0}, 2, 0},          {1, 1, {0, 0}, 2, 0},
+        {1, 0, {170, 0}, 2, 0},        {1, 1, {170, 0}, 2, 0},
+        {2, 0, {0, AT_THE_END}, 2, 0}, {2, 0, {AT_THE_END, AT_THE_END}, 2, 0},
+        {2, 1, {0, 20}, 2, 90000},     {2, 1, {AT_THE_END, AT_THE_END}, 2, 0},
+        {1, 0, {0, 0}, 3, 0},          {1, 0, {0, 0}, 0, 0},
+    };
+    char film[512], plain[512], worded[512], beside[512], copied[2][512];
+    int64_t actual = 0;
+    make_frames_wh(at(beside, "beside.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0mp2\0"), 4000000, FRAMES, 16, 16);
+    at(copied[0], "plain.mkv");
+    at(copied[1], "worded.mkv");
+    for (size_t i = 0; i < FF_ARRAY_ELEMS(films); i++) {
+        const char *encoder = films[i].names != NULL ? films[i].names + 5 : "mpeg4"; // behind "avi" and no format of the pictures
+        if (!pion_ffmpeg_has_codec(encoder, (int64_t)strlen(encoder), 1)) {
+            printf("skipped: AVI with text, %s encoder not in this build\n", encoder);
+            continue;
+        }
+        at(film, "film.avi");
+        if (films[i].names == NULL) {
+            make_undated(film, (int)films[i].len, 1, beside);
+        } else if (films[i].frames == 0) {
+            make_sparse(film, films[i].names, films[i].len, 600);
+        } else {
+            make_frames(film, films[i].names, films[i].len, 4000000, films[i].frames);
+        }
+        make_edited(at(plain, "plain.avi"), film, (worded_t){0, 0, {0, 0}, 0, 0}, films[i].is);
+        const int32_t copies = copy(plain, copied[0], U, U, &actual); // MPEG with B pictures says too little for that
+        CHECK(copies == 0 || copies == PION_FFMPEG_E_NO_TIMES);
+        for (int k = 0; k < films[i].ways; k++) {
+            const worded_t how = ways[k];
+            const int by = how.first ? how.n : 0, is_text = how.version == 2;
+            // With a clock of its own a text does not lead to the beginning, and its first subtitles are lost where the film begins later.
+            const int texts = how.clock > 0 && films[i].is.late[0] > 1 ? -1 : is_text ? CUES * how.n : how.n;
+            if (!takes(PLAIN, (int)i * MOST + k, 3)) {
+                continue;
+            }
+            make_edited(at(worded, "worded.avi"), film, how, films[i].is);
+            // To open it costs for each text no more than a packet of the pictures, one of the sound, and itself, for the second one the
+            // subtitles of the first as well, and one more where FFmpeg does not know it for a text.
+            CHECK(read_to_open(worded) - read_to_open(plain) <= 3 * how.n + CUES * (how.n - 1) + !is_text);
+            words_leave(worded, plain, by, 0, U, texts);
+            words_leave(worded, plain, by, 1, U, 0);
+            words_do_not_show(worded, plain, by);
+            EQ(copy(worded, copied[1], U, U, &actual), copies);
+            if (copies == 0) {
+                words_leave(copied[1], copied[0], by, 0, U, is_text ? texts : 0);
+                CHECK(unlink(copied[1]) == 0);
+            }
+            CHECK(unlink(worded) == 0);
+        }
+        CHECK(unlink(film) == 0 && unlink(plain) == 0 && (copies != 0 || unlink(copied[0]) == 0));
+    }
+    CHECK(unlink(beside) == 0);
+}
+
+// Some films FFmpeg reads in the order of the file, where nothing is lost: out of a pipe, where the text lies among packets of its time, and
+// without an index. Nobody may go back in one with chunks that the index does not have, for no jump leads to those. Behind a jump back FFmpeg
+// comes by the text once more, and nobody hears of that: neither of the chunk nor of a subtitle that came already.
+static void test_avi_text_left(void) {
+    // What the index lacks. The late one begins at 1 s with its sound. By that in the header the first picture lies before all that is indexed.
+    enum { WHOLE, NO_PICTURES, NO_PICTURES_LATE, NO_PICTURES_IN_HEADER, NO_SOUND, NO_INDEX, KINDS };
+    char film[512], path[2][512];
+    uint8_t *bytes = NULL;
+    int64_t len = 0;
+    at(path[0], "plain.avi");
+    at(path[1], "worded.avi");
+    make(at(film, "film.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0pcm_s16le\0"), 4000000);
+#if !defined(_WIN32)
+    make_worded(path[0], film, (worded_t){0, 0, {0, 0}, 0, 0});
+    make_worded(path[1], film, (worded_t){2, 0, {40, 40}, 2, 0});
+    bytes = slurp(path[1], &len);
+    source_t pipe;
+    open_from(&pipe, FROM_PIPE, bytes, len, "", "avi");
+    const int64_t a = reader(path[0], 1, 1);
+    CHECK(a > 0 && pipe.r > 0);
+    expect_moved(a, pipe.r, 0, READ_ON);
+    EQ(pion_ffmpeg_reader_close(a), 0);
+    close_from(&pipe);
+    free(bytes);
+#endif
+    for (int kind = WHOLE; kind < KINDS; kind++) {
+        const int late = kind == NO_PICTURES_LATE;
+        const worded_t how = {kind == NO_INDEX ? 2 : 1, 0, {40, 40}, 2, late ? 90000 : 0};
+        for (int k = 0; k < 2; k++) {
+            make_edited(path[k], film, k == 0 ? (worded_t){0, 0, {0, 0}, 0, 0} : how, (edited_t){.late = {0, late}});
+            bytes = slurp(path[k], &len);
+            uint8_t *e = indexed_first(bytes, len);
+            if (kind == NO_INDEX) {
+                memcpy(e - 8, "JUNK", 4);
+            } else if (kind == NO_PICTURES_IN_HEADER) {
+                index_to_header(bytes, len, 0);
+            }
+            const char *lacks = kind == NO_PICTURES || kind == NO_PICTURES_LATE ? "00dc" : kind == NO_SOUND ? "01wb" : "    ";
+            for (; e + 16 <= bytes + len; e += 16) {
+                e[0] = memcmp(e, lacks, 4) == 0 ? '9' : e[0]; // there is no stream 90 or 91
+            }
+            rewrite(path[k], bytes, (size_t)len);
+            free(bytes);
+        }
+        CHECK(read_to_open(path[1]) - read_to_open(path[0]) <= 3); // it does not look for the text in all of the film
+        words_leave(path[1], path[0], 0, 0, U, CUES * how.n);
+        words_leave(path[1], path[0], 0, 1, U, 0);
+        if (kind < NO_PICTURES || kind > NO_PICTURES_IN_HEADER) {
+            words_leave(path[1], path[0], 0, 0, 1, CUES * how.n);
+            words_do_not_show(path[1], path[0], 0);
+        }
+    }
+    const int64_t r = reader(path[1], 1, 1);
+    CHECK(r > 0);
+    for (int i = 0; i < 2; i++) { // it has no tag, neither before FFmpeg met it nor behind that
+        uint8_t *tag = NULL, *out = NULL;
+        int64_t info[16];
+        EQ(pion_ffmpeg_reader_codec_tag(r, 2, &tag), 0);
+        CHECK(tag == NULL);
+        while (pion_ffmpeg_reader_next(r, &out, info) > 0) {
+            pion_ffmpeg_free(out);
+        }
+        EQ(pion_ffmpeg_reader_seek(r, 0), 0);
+    }
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    CHECK(unlink(film) == 0 && unlink(path[0]) == 0 && unlink(path[1]) == 0);
+}
+
+// How bright the `i`-th picture is of a film whose colours change on its way.
+enum { COLOURED = 12, COLOURED_ANEW = 6 };
+static int coloured(int i) { return 40 + 60 * (i % 3) + (i < COLOURED_ANEW ? 0 : 20); }
+
+// Such a film, with so many bits for a pixel. FFmpeg writes the uppermost row first. As others write it, the lowest one comes first
+// (`turned`), and then FFmpeg has a word behind the colours of the header.
+static void make_coloured(const char *path, int bits, int turned) {
+    enum { SIDE = 16 };
+    AVFormatContext *out = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(pkt != NULL && avformat_alloc_output_context2(&out, NULL, "avi", path) >= 0);
+    AVStream *st = avformat_new_stream(out, NULL);
+    CHECK(st != NULL);
+    st->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
+    st->codecpar->codec_id = AV_CODEC_ID_RAWVIDEO;
+    st->codecpar->format = AV_PIX_FMT_PAL8;
+    st->codecpar->bits_per_coded_sample = bits;
+    st->codecpar->width = st->codecpar->height = SIDE;
+    st->time_base = (AVRational){1, FPS};
+    CHECK(avio_open(&out->pb, path, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
+    for (int i = 0; i < COLOURED; i++) {
+        const int size = SIDE * SIDE * bits / 8;
+        CHECK(av_new_packet(pkt, size) >= 0);
+        memset(pkt->data, (1 + i % 3) * (bits == 4 ? 0x11 : 1), (size_t)size);
+        uint8_t *colours = av_packet_new_side_data(pkt, AV_PKT_DATA_PALETTE, AVPALETTE_SIZE);
+        CHECK(colours != NULL);
+        memset(colours, 0, AVPALETTE_SIZE);
+        for (int k = 0; k < 3; k++) {
+            AV_WN32(colours + 4 * (1 + k), 0xFFU << 24 | (uint32_t)coloured(i / COLOURED_ANEW * COLOURED_ANEW + k) * 0x010101);
+        }
+        pkt->pts = pkt->dts = i;
+        pkt->flags = AV_PKT_FLAG_KEY;
+        CHECK(av_write_frame(out, pkt) >= 0);
+        av_packet_unref(pkt);
+    }
+    CHECK(av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    av_packet_free(&pkt);
+    if (turned) {
+        int64_t len = 0, i = 0;
+        uint8_t *bytes = slurp(path, &len);
+        while (i + 20 < len && memcmp(bytes + i, "strf", 4) != 0) {
+            i++;
+        }
+        CHECK(i + 20 < len && (int32_t)AV_RL32(bytes + i + 16) == -SIDE);
+        AV_WL32(bytes + i + 16, SIDE);
+        rewrite(path, bytes, (size_t)len);
+        free(bytes);
+    }
+}
+
+// From its picture `from` on, at which the reader is, the film shows those from `is` on.
+static void are_coloured(int64_t r, int from, int is) {
+    int64_t info[16];
+    int grey = 0;
+    uint8_t red[4];
+    for (; is < COLOURED; from++, is++) {
+        EQ(picture(r, info, &grey, red), 1);
+        EQ(info[1], from * 40000);
+        CHECK(near(grey, coloured(is), 1));
+    }
+    EQ(picture(r, info, &grey, red), 0);
+}
+
+// Pictures with a byte for each pixel have the colours of the film behind a jump too, and before and behind the change of them that the
+// reader met. So has a copy that begins amid the film. Beside a text they are read by the index, by which FFmpeg never meets the change.
+static void test_avi_colours(void) {
+    char path[512], out[512];
+    int64_t actual = 0, info[16];
+    int grey = 0;
+    uint8_t red[4];
+    for (int way = 0; way < 3; way++) {
+        make_coloured(at(path, "coloured.avi"), way == 2 ? 4 : 8, way > 0);
+        int64_t r = reader(path, 1, 0);
+        CHECK(r > 0);
+        are_coloured(r, 0, 0);
+        for (int to = COLOURED - 1; to >= 0; to--) {
+            EQ(pion_ffmpeg_reader_seek(r, to * 40000), 0);
+            are_coloured(r, to, to);
+        }
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        for (int to = 1; to < COLOURED_ANEW; to++) { // before anything was read
+            r = reader(path, 1, 0);
+            CHECK(r > 0);
+            EQ(pion_ffmpeg_reader_seek(r, to * 40000), 0);
+            are_coloured(r, to, to);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+            EQ(copy(path, at(out, "copied.avi"), to * 40000, U, &actual), 0);
+            r = reader(out, 1, 0);
+            CHECK(r > 0);
+            are_coloured(r, 0, to);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+        }
+        make_worded(out, path, (worded_t){1, 0, {0, 0}, 2, 0});
+        r = reader(out, 1, 0);
+        CHECK(r > 0);
+        for (int i = 0; i < COLOURED_ANEW; i++) {
+            EQ(picture(r, info, &grey, red), 1);
+            EQ(info[1], i * 40000);
+            CHECK(near(grey, coloured(i), 1));
+        }
+        EQ(pion_ffmpeg_reader_close(r), 0);
+    }
+    CHECK(unlink(path) == 0 && unlink(out) == 0);
+}
+#undef U

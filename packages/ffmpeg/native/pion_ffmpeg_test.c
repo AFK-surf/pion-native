@@ -12987,6 +12987,7 @@ static void test_avi_pieces(void) {
 }
 
 #if !WITH_TSAN
+#include "pion_ffmpeg_avi_once_test.h"
 #include "pion_ffmpeg_avi_test.h"
 #endif
 
@@ -14509,6 +14510,9 @@ static const test_t TESTS[] = {
     {test_avi_dated_parts, "AVI dated parts", ONE_THREAD},
     {test_avi_dated_long, "AVI dated long", ONE_THREAD},
     {test_avi_subtitles, "AVI subtitles", ONE_THREAD},
+    {test_avi_text, "AVI with text", ONE_THREAD},
+    {test_avi_text_left, "AVI with text left alone", 0},
+    {test_avi_colours, "AVI colours", ONE_THREAD},
     {test_seek_nearest, "seek nearest", ONE_THREAD},
 #endif
     {test_edit_list_flush, "edit list flush", 0},

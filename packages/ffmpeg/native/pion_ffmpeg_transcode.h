@@ -58,6 +58,7 @@ typedef struct tc_stream {
     AVRational tick;
     int rate;
     int copying, begun, passed; // somebody still copies it; its first packet went out; and one shown behind that
+    int is_seen;                // of a video that is copied: one of its pictures is shown in the clip
     opening_t opening;          // of a video that is copied `apart`, ...
     int64_t on, left;           // ... and the picture that is shown at its 0 though it began before that, or a little later (see `part_t`)
     edit_t edit;                // of a video that is copied
@@ -929,6 +930,10 @@ static int32_t copy_packet(transcode_t *t, tc_source_t *c, tc_stream_t *s, AVPac
             pkt->pts = 0;
             pkt->duration = s->left;
         }
+    }
+    if (goes && type == AVMEDIA_TYPE_VIDEO && !disc) {
+        const int64_t at = near_us(pkt->pts, tb);
+        s->is_seen |= at > -1000 && (length == PION_FFMPEG_UNKNOWN || at < length); // both may be rounded
     }
     int32_t st = 0;
     if (goes && mov_video) {
@@ -3210,7 +3215,7 @@ static int32_t look_for_key(transcode_t *t) {
             const tc_lane_t *l = t->outs[i]->lanes[k];
             const tc_stream_t *s = l->copied && l->type == AVMEDIA_TYPE_VIDEO ? &t->streams[l->from] : NULL;
             const tc_source_t *c = s == NULL ? NULL : &t->sources[s->source];
-            if (s == NULL || s->begun || s->rest.none || c->r->net != NULL) {
+            if (s == NULL || s->is_seen || s->rest.none || c->r->net != NULL) {
                 continue;
             }
             part_t part;
@@ -4629,7 +4634,7 @@ static int32_t place_starts(transcode_t *t) {
             } else if (st == 0 && c->hidden_start && !hides) { // the output would show it, and what comes before the first one that is shown
                 part_t part;
                 rc = find_part(c->r, t->pkt, c->lead, PION_FFMPEG_UNKNOWN, c->start_us, c->end_us, tc_is_closed, t, &part);
-                st = rc < 0 ? status_of(rc) : part.shows ? PION_FFMPEG_E_COPY_EDITS : 0;
+                st = rc < 0 ? status_of(rc) : part.shows == 1 ? PION_FFMPEG_E_COPY_EDITS : 0;
             } else if (st == 0 && several && !hides) {
                 const clip_t as = {.start_us = key, .seek_us = key};
                 rc = know_key(c->r, t->pkt, c->lead, &as, &c->key);

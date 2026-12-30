@@ -4,7 +4,7 @@
 enum { VIDEO_WIDE = 48, VIDEO_PICTURES = 150, PICTURE_MS = 1000 / FPS, VIDEO_MS = VIDEO_PICTURES * PICTURE_MS, SLIDE_MS = 500 };
 enum { SOUND_US = 24000 }; // a packet of MP2
 
-// A piece of an edit list, in ms: of a video from `at` on, or nothing at all if that is below 0.
+// A piece of an edit list, in ms: of a video from `at` on, or nothing at all if that is -1. Before 0 it has no picture yet.
 typedef struct {
     int at, ms;
 } piece_t;
@@ -17,6 +17,7 @@ typedef struct {
     int from, to, start, late[3];
     int only; // 1: by the `Remuxer`, 2: by the `Transcoder`
     int is_off; // FFmpeg shows its pieces up to 80 ms off the list: only what the copy says is looked at
+    int is_still; // the last piece of the second video has one picture on in all of it, which FFmpeg does not read
 } part_t;
 // `COPY_NO_KEYFRAME`, `COPY_EDITS`; such a copy is not made here; its first picture comes a little later, and is shown at once
 enum { NEVER = -1, EDITS = -2, LEAVE = -3, SOON = -4 };
@@ -28,15 +29,18 @@ static const piece_t *pieces_of(const part_t *p, int video) {
 }
 
 // 6 s of pictures with a keyframe every 480 ms, smaller ones with one every 2040 ms, and the sound of the first; an MP4 has a
-// cover too, which FFmpeg gives before all others. `slides`: two of the smaller ones a second, every third one a keyframe.
+// cover too, which FFmpeg gives before all others. `slides`: two of the smaller ones a second, every third one a keyframe; 2: in
+// fragments, whose header lists none of them, and without the cover; 3: the first video is one of slides too.
 static void make_videos(const char *path, int slides) {
     static const char often[] = "mp4\0\0mpeg4\0\0g=3\nbf=2\nqmax=4\nsc_threshold=1000000000\n\0mp2\0";
     static const char seldom[] = "mp4\0\0mpeg4\0\0g=51\nbf=2\nqmax=4\nsc_threshold=1000000000\n\0mp2\0";
-    const int streams = strstr(path, ".mp4") != NULL ? 4 : 3;
+    const int streams = strstr(path, ".mp4") != NULL && slides != 2 ? 4 : 3;
     char from[2][512];
     AVFormatContext *in[2] = {NULL, NULL}, *out = NULL;
+    static const char every[] = "mp4\0\0mpeg4\0\0g=12\nbf=2\nqmax=4\nsc_threshold=1000000000\n\0mp2\0";
+    AVDictionary *opts = NULL;
     AVPacket *pkt = av_packet_alloc();
-    make_frames(at(from[0], "one.mp4"), NAMES("mp4\0\0mpeg4\0\0g=12\nbf=2\nqmax=4\nsc_threshold=1000000000\n\0mp2\0"), 4000000,
+    make_frames(at(from[0], "one.mp4"), slides == 3 ? often : every, slides == 3 ? sizeof(often) : sizeof(every), 4000000,
                 VIDEO_PICTURES);
     make_frames_wh(at(from[1], "two.mp4"), slides ? often : seldom, slides ? sizeof(often) : sizeof(seldom), 4000000,
                    slides ? VIDEO_MS / SLIDE_MS : VIDEO_PICTURES, VIDEO_WIDE, 32);
@@ -51,7 +55,8 @@ static void make_videos(const char *path, int slides) {
         CHECK(st != NULL && avcodec_parameters_copy(st->codecpar, of->codecpar) >= 0);
         st->codecpar->codec_tag = 0;
         st->time_base = of->time_base;
-        st->avg_frame_rate = k == 1 && slides ? (AVRational){1000, SLIDE_MS} : of->avg_frame_rate; // how long, for Matroska
+        st->avg_frame_rate = (k == 1 || (k == 0 && slides == 3)) && slides ? (AVRational){1000, SLIDE_MS}
+                                                                           : of->avg_frame_rate; // how long, for Matroska
         if (k == 3) {
             st->disposition = AV_DISPOSITION_ATTACHED_PIC;
             st->codecpar->codec_id = AV_CODEC_ID_PNG;
@@ -59,7 +64,9 @@ static void make_videos(const char *path, int slides) {
             st->codecpar->width = st->codecpar->height = 1;
         }
     }
-    CHECK(avio_open(&out->pb, path, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
+    CHECK(slides != 2 || av_dict_set(&opts, "movflags", "frag_keyframe+delay_moov", 0) >= 0);
+    CHECK(avio_open(&out->pb, path, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, &opts) >= 0);
+    av_dict_free(&opts);
     if (streams == 4) {
         CHECK(av_new_packet(pkt, sizeof(RED)) >= 0);
         memcpy(pkt->data, RED, sizeof(RED));
@@ -68,13 +75,15 @@ static void make_videos(const char *path, int slides) {
         pkt->flags = AV_PKT_FLAG_KEY;
         CHECK(av_interleaved_write_frame(out, pkt) >= 0);
     }
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0, led = 0; i < 2; i++) {
         while (av_read_frame(in[i], pkt) >= 0) {
             int from_k = pkt->stream_index, k = i == 1 ? 1 : 2 * from_k;
-            if ((i == 0 || from_k == 0) && (streams == 4 || pkt->pts >= 0)) { // Matroska may move all by what lies before 0
+            if ((i == 0 || from_k == 0) && (streams == 4 || pkt->pts >= 0) &&
+                !(slides == 3 && i == 0 && from_k == 0 && led++ >= VIDEO_MS / SLIDE_MS)) { // Matroska may move all by what lies before 0
                 AVRational ticks = in[i]->streams[from_k]->time_base;
-                ticks.num *= i == 1 && slides ? SLIDE_MS / 2 : 1; // of 25 a second those of a longer one
-                ticks.den *= i == 1 && slides ? PICTURE_MS / 2 : 1;
+                const int slow = (i == 1 || (slides == 3 && from_k == 0)) && slides;
+                ticks.num *= slow ? SLIDE_MS / 2 : 1; // of 25 a second those of a longer one
+                ticks.den *= slow ? PICTURE_MS / 2 : 1;
                 av_packet_rescale_ts(pkt, ticks, out->streams[k]->time_base);
                 pkt->stream_index = k;
                 pkt->pos = -1;
@@ -162,13 +171,28 @@ static void put_pieces(const char *whole, const char *path, const part_t *p) {
         write_be32(elst + 4, n);
         for (int k = 0; k < n; k++) {
             write_be32(elst + 8 + 12 * k, list[k].ms * film_ticks / 1000);
-            write_be32(elst + 12 + 12 * k, list[k].at < 0 ? 0xFFFFFFFF : begin + list[k].at * ticks / 1000);
-            write_be32(elst + 16 + 12 * k, 0x00010000);
+            write_be32(elst + 12 + 12 * k, list[k].at == -1 ? 0xFFFFFFFF : begin + list[k].at * ticks / 1000);
+            write_be32(elst + 16 + 12 * k, v == 1 && k == n - 1 && p->is_still ? 0 : 0x00010000);
         }
     }
     FILE *f = fopen(path, "wb");
     CHECK(f != NULL && fwrite(raw, 1, (size_t)len, f) == (size_t)len && fclose(f) == 0);
     free(raw);
+}
+
+// Only the second video and the sound, by the `Remuxer` (0) or the `Transcoder`.
+static int32_t copy_one(int api, const char *from, const char *to, int from_ms, int to_ms, int hide, int64_t *zero) {
+    if (api != 0) {
+        const tc_out_t o = {.path = to, .video = "copy", .audio = "copy", .maps = {"0:1", "0:2"}};
+        return hide ? tc_hiding(from, from_ms, to_ms, o) : tc_one(from, from_ms, to_ms, o);
+    }
+    static const int64_t only[2] = {1, 2};
+    int64_t h = pion_ffmpeg_remux_open(to, (int64_t)strlen(to), "", 0, PION_FFMPEG_COPY_ONLY, only, 2, 0);
+    int32_t rc = pion_ffmpeg_remux_add(h, from, (int64_t)strlen(from), NULL, 0, from_ms * INT64_C(1000), to_ms * INT64_C(1000),
+                                       hide ? PION_FFMPEG_CLIP_HIDE : 0, zero);
+    rc = rc == 0 ? run(h) : rc;
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    return rc;
 }
 
 // All streams of a part, by the `Remuxer` (0) or the `Transcoder`. `zero`: when the former says that it begins.
@@ -359,9 +383,10 @@ static void check_videos(const media_t *whole, const media_t *film, const char *
         hides |= v == 0 && got.n > 0 && got.at[0] < -1001;
         film_shows(whole, film, v, &shown);
         want.n = 0;
+        const int64_t lasts = v == 1 && p->is_still ? INT64_MAX / 2 : step_of(whole, v);
         for (int i = 0; i < shown.n && shown.at[i] < end - 1001; i++) {
             const int64_t at_us = shown.at[i];
-            const int64_t next = FFMIN(at_us + step_of(whole, v), i + 1 < shown.n ? shown.at[i + 1] : INT64_MAX);
+            const int64_t next = FFMIN(at_us + lasts, i + 1 < shown.n ? shown.at[i + 1] : INT64_MAX);
             if (at_us >= begin + (v == 1 ? late * INT64_C(1000) : 0) - 1001) {
                 put_view(&want, shown.number[i], at_us - begin, 0);
             } else if (at_us < begin - 1001 && next > begin + 1001 && (v == 0 || late == 0)) {
@@ -400,7 +425,7 @@ static int is_read_right(const part_t *p) { // some versions of FFmpeg fill a pa
     for (int v = 0; v < 2; v++) {
         const piece_t *list = pieces_of(p, v);
         for (int k = 1; list[0].ms > 0 && list[k].ms > 0; k++) {
-            n += list[k].at < 0;
+            n += list[k].at == -1;
         }
     }
     return n == 0 || empty_edit_fixed();
@@ -627,7 +652,7 @@ static void test_videos_slow(void) {
         {.one = {{40, 109}}, .two = {{3920, 2042}, {3240, 80}, {2360, 280}},
          .from = 2160, .to = 2520, .start = 2160, .late = {NEVER, NEVER, LEAVE}},
         {.two = {{5680, 283}, {5040, 834}, {-1, 1800}, {2200, 1440}, {3440, 400}},
-         .from = 812, .to = 1292, .start = 480, .late = {0, 0, LEAVE}},
+         .from = 812, .to = 1292, .start = 480, .late = {0, NEVER, NEVER}},
         {.one = {{2760, 280}, {320, 80}}, .two = {{4320, 120}, {2920, 124}, {5480, 520}, {2600, 640}},
          .from = 720, .to = 2160, .start = 720, .late = {300, 300, LEAVE}},
         {.one = {{-1, 360}, {4520, 280}, {-1, 680}, {4720, 1277}}, .two = {{3320, 240}, {-1, 280}, {5640, 172}, {160, 1973}, {1000, 1360}},
@@ -635,23 +660,75 @@ static void test_videos_slow(void) {
         // Its only piece begins inside of a slide, which FFmpeg hides then: it shows nothing. Or FFmpeg shows one elsewhere,
         // and has the last one of the piece before on where that plays.
         {.two = {{1600, 320}}, .from = 0, .to = 480, .start = 0, .late = {0, 0, 0}},
+        {.two = {{-1, 440}, {1600, 320}}, .from = 500, .to = 700, .start = 480, .late = {0, 0, 0}},
         {.two = {{4240, 1360}, {1720, 652}}, .from = 1400, .to = 2640, .start = 960, .late = {180, NEVER, 180}},
         {.two = {{240, 280}, {5000, 880}, {-1, 880}, {1360, 580}}, .from = 1456, .to = 3536, .start = 1440, .late = {NEVER, NEVER, NEVER}},
+        // By the list one is on in all of the part, or for longer than a moment, and FFmpeg shows none that comes there.
+        {.two = {{-1, 1760}, {4680, 1320}, {1600, 1120}, {5760, 240}},
+         .from = 4153, .to = 4553, .start = 3840, .late = {NEVER, NEVER, NEVER}},
+        {.two = {{-1, 880}, {4960, 480}, {5680, 293}}, .from = 1520, .to = 2040, .start = 1440, .late = {NEVER, NEVER, NEVER}},
+        {.two = {{2000, 120}, {-1, 1680}, {5240, 760}}, .from = 2080, .to = 2120, .start = 1920, .late = {NEVER, NEVER, NEVER}},
+        {.two = {{-1, 760}, {3200, 705}, {-1, 880}, {4080, 280}},
+         .from = 2560, .to = 2600, .start = 2400, .late = {NEVER, NEVER, NEVER}},
+        {.two = {{-1, 1720}, {240, 1240}, {1440, 2196}}, .from = 3600, .to = 3680, .start = 3360, .late = {NEVER, NEVER, NEVER}},
+        {.two = {{4280, 280}, {1880, 960}}, .from = 0, .to = 80, .start = 0, .late = {NEVER, NEVER, EDITS}},
+        {.two = {{-1, 2600}, {1080, 1920}, {3360, 160}}, .from = 4640, .to = 5000, .start = 4320, .late = {0, 0, 0}},
+        // A list may name more than the video has: a piece goes on behind the last picture, or has none, or not yet.
+        {.two = {{3000, 6000}}, .from = 4000, .to = 5000, .start = 3840, .late = {0, 0, 0}},
+        {.two = {{0, 1000}, {7000, 1000}}, .from = 1480, .to = 1900, .start = 1440, .late = {0, 0, 0}},
+        {.two = {{0, 2000}, {-500, 500}}, .from = 2440, .to = 2500, .start = 2400, .late = {0, 0, 0}},
+        {.two = {{5360, 640}}, .from = 520, .to = 640, .start = 480, .late = {0, LEAVE, NEVER}},
+        {.two = {{5500, 2000}}, .from = 1000, .to = 1400, .start = 960, .late = {0, 0, 0}},
+        {.two = {{5500, 2000}}, .from = 1000, .to = 1400, .start = 960, .late = {0, 0, NEVER}, .is_still = 1},
         // The first three once more, out of Matroska.
         {.from = 2960, .to = 3480, .start = 2880, .late = {120, 0, 120}},
         {.from = 2600, .to = 2920, .start = 2400, .late = {NEVER, 0, NEVER}},
         {.from = 2900, .to = 2980, .start = 2880, .late = {NEVER, 0, NEVER}},
+        // The last one, out of an MP4 whose header does not say when it is over.
+        {.from = 5800, .to = 5960, .start = 5760, .late = {0, 0, NEVER}},
+        // Slides in the first video: a pre-clip keyframe does not stand for a picture shown in the clip.
+        {.one = {{3800, 1640}, {-1, 240}, {2560, 2040}}, .two = {{3640, 1600}},
+         .from = 2014, .to = 2294, .start = 2000, .late = {NEVER, NEVER, EDITS}},
     };
-    enum { ALL = sizeof(parts) / sizeof(parts[0]), MP4 = ALL - 3 };
-    char whole[512], film[512];
-    for (int mkv = 0; mkv < 2; mkv++) {
-        make_videos(at(whole, mkv ? "slides.mkv" : "slides.mp4"), 1);
+    // Copying the slides video alone (with sound): `is_seen` catches the hidden-start miss, and `shows == 2` does not turn MKV into `COPY_EDITS`.
+    static const part_t ones[] = {
+        {.two = {{-1, 1720}, {240, 1240}, {1440, 2196}}, .from = 3600, .to = 3680, .late = {NEVER, NEVER, EDITS}},
+        {.two = {{-1, 1000}, {2240, 120}, {-1, 1360}, {2360, 663}}, .from = 3280, .to = 3600, .late = {0, 0, 0}},
+    };
+    static const char *const films[] = {"slides.mp4", "slides.mkv", "fragments.mp4", "lead.mp4"};
+    static const char *const outs[] = {"apart.mp4", "apart.mp4", "apart.mkv"};
+    enum { ALL = sizeof(parts) / sizeof(parts[0]) };
+    static const int until[] = {ALL - 5, ALL - 2, ALL - 1, ALL};
+    char whole[512], film[512], out[512];
+    for (int k = 0, i = 0; k < 4; k++) {
+        make_videos(at(whole, films[k]), k < 2 ? 1 : k);
         media_t *m = load(whole);
-        for (int i = mkv ? MP4 : 0; i < (mkv ? ALL : MP4); i++) {
-            if (!mkv) {
+        for (; i < until[k]; i++) {
+            if (k != 1) {
                 put_pieces(whole, at(film, "pieces.mp4"), &parts[i]);
             }
-            try_part(m, mkv ? whole : film, &parts[i], i);
+            try_part(m, k == 1 ? whole : film, &parts[i], i);
+        }
+        for (int j = 0; k == 0 && j < (int)(sizeof(ones) / sizeof(ones[0])); j++) {
+            if (!is_read_right(&ones[j])) {
+                continue;
+            }
+            put_pieces(whole, at(film, "pieces.mp4"), &ones[j]);
+            for (int c = 0; c < 6; c++) {
+                const int to = c / 2, late = ones[j].late[to];
+                const int32_t want = late == NEVER ? PION_FFMPEG_E_COPY_KEY : late == EDITS ? PION_FFMPEG_E_COPY_EDITS : 0;
+                int64_t zero = 0;
+                const int32_t rc = copy_one(c % 2, film, at(out, outs[to]), ones[j].from, ones[j].to, to == 1, &zero);
+                if (rc != want) {
+                    fprintf(stderr, "one %d, copy %d: %d (want %d)\n", j, c, rc, want);
+                    exit(1);
+                }
+                if (rc != 0) {
+                    no_trace(outs[to]);
+                } else {
+                    unlink(out);
+                }
+            }
         }
         unload(m);
         unlink(whole);

@@ -1,1 +1,0 @@
-| No-replace publish accepts regular files | `publish_dir_noreplace_under_nofollow` publishes a staged directory under a root in one rename and returns `AlreadyExists` for occupied destinations | Use the directory operation for staged trees |

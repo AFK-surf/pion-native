@@ -1018,6 +1018,35 @@ static void test_locks(int64_t io) {
   RUN(test_lock_near(io, task_has_it));
   RUN(test_lock_by_chance(io));
 }
+/* ---- How late somebody goes on who could ---- */
+#ifdef __linux__ /* one thread alone takes the same steps on every system */
+int32_t pion_aio_test_in_pool(int64_t io, int32_t asleep);
+static int64_t late_now(void) { return pion_aio_test_now(0); }
+static void late_sleep(int64_t io) { IS(pion_aio_test_in_pool(io, 1), 0); }
+#define LATE_FOR INT64_C(1500000000)
+#include "pion_aio_late_test.h"
+/* 0: it is what stands in the table, or up to a tenth more or less, but nothing over the 0.3 s of the README where they are kept. */
+static int late_otherwise(int64_t io, int k, int timer, int as_auto) {
+  const int64_t known = g_programs[k].most[as_auto][timer] * INT64_C(1000000), tenth = known / 10, most = known <= LATE_PROMISED && known + tenth > LATE_PROMISED ? LATE_PROMISED : known + tenth;
+  pion_aio_test_fair(0, 0); /* a lock is kept for whoever waits for it first, each time and until that one is there: so it does not matter how fast this machine is */
+  pion_aio_test_lock_times(-1, AN_HOUR, -1, -1);
+  const int64_t late = how_late(io, g_programs[k].of, timer);
+  pion_aio_test_lock_times(-1, -1, -1, -1);
+  pion_aio_test_fair(500000, 1);
+  const int is = late > most || late < known - tenth;
+  if (is || getenv("SHOW")) {
+    fprintf(stderr, "program %d of `pion_aio_late_test.h`%s%s: one could go on and did not for %.3f ms, since others computed, and the table says %d.", k, as_auto ? ", `Auto`" : "", timer ? ", a timer" : "",
+            (double)late / 1e6, g_programs[k].most[as_auto][timer]);
+    for (int i = 0; i < g_letters.n; i++) fprintf(stderr, " %s %.3f ms in %d turns%s", strchr(g_letters.does[i], ' ') + 1, (double)g_letters.most[i] / 1e6, g_letters.turns[i], i + 1 < g_letters.n ? "," : "\n");
+  }
+  return is;
+}
+static void test_how_late(int64_t io) {
+  int others = 0;
+  for (int k = 0; k < 2 * PROGRAMS; k++) others += late_otherwise(io, k / 2, k % 2, 0);
+  IS(others, 0); /* one that is better now belongs into the table as well, or nobody would see it get worse again */
+}
+#endif
 static void test_locks_of_one(int64_t io) {
   RUN(test_lock_by_turns(io, 0, 0));
   RUN(test_lock_by_turns(io, 0, AN_HOUR));
@@ -1025,6 +1054,9 @@ static void test_locks_of_one(int64_t io) {
   RUN(test_lock_by_turns(io, AN_HOUR, AN_HOUR));
   RUN(test_lock_gives_way(io));
   test_locks_in_line(io);
+#ifdef __linux__
+  if (!TSAN && !g_again) RUN(test_how_late(io));
+#endif
   RUN(test_lock_far());
   RUN(test_lock_not_taken());
   RUN(test_lock_late(LATE_NOT));

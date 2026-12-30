@@ -270,6 +270,7 @@ enum {
 #endif
 #ifdef PION_AIO_TESTING
 static _Atomic int32_t g_its_from = ITS_FROM;
+AS_WIDE(ITS_FROM, g_its_from);
 int32_t pion_aio_test_its_from(int32_t n) { return atomic_exchange(&g_its_from, n); }
 #undef ITS_FROM
 #define ITS_FROM atomic_load(&g_its_from)

@@ -71,8 +71,8 @@
 #define STAY 2000 /* ns; with half of it 2000 connections get a twentieth less done */
 #define STAY_LEAST 1000000
 #define STAY_MOST 4000000 /* some six answers for each of the crew: more of them make hardly any difference */
-#define ROUND 240000000 /* ns: with the last turns of a crew, 300 ms */
-#define LONG_TURN 300000 /* ns: a turn that long is a long one, see `turn_ends`; about where `soon_seen` finds them long */
+#define ROUND INT64_C(240000000) /* ns: with the last turns of a crew, 300 ms */
+#define LONG_TURN INT64_C(300000) /* ns: a turn that long is a long one, see `turn_ends`; about where `soon_seen` finds them long */
 #ifdef PION_AIO_TESTING
 static _Thread_local int64_t t_clock, t_tick; /* the time there, in tests, and how long each turn takes */
 static _Atomic int g_ticks; /* so many threads have such a clock */
@@ -128,6 +128,10 @@ int32_t pion_aio_test_counted(void) {
   CALL(WAITS);
   return t_sched->nfar + t_sched->fewer;
 }
+AS_WIDE(CREW, g_crew);
+AS_WIDE(FAR_APART, g_far);
+AS_WIDE(ROUND, g_round);
+AS_WIDE(LONG_TURN, g_long_turn);
 #undef CREW
 #undef FAR_APART
 #undef ROUND

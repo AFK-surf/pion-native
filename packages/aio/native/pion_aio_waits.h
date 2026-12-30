@@ -41,7 +41,6 @@ typedef struct {
   _Alignas(LINE_SIZE) pthread_mutex_t mu; /* a leaf, on a line of the cache of its own */
   owned *owned, *spare;
   _Atomic int32_t waiting, sure; /* in this shard, for all its rings; so many locks are kept for somebody */
-  int64_t nth;
 } shard;
 static shard g_shards[SHARED] = {[0 ... SHARED - 1] = {.mu = PTHREAD_MUTEX_INITIALIZER}};
 static _Alignas(LINE_SIZE) parked *g_queues[SHARED][QUEUES]; /* apart from the locks: a `fork` takes all of these, and each page that it writes to is copied */
@@ -298,7 +297,7 @@ void pion_aio_test_fair(int64_t each, int32_t looks) { /* `looks`: whether `stal
 #endif
 static AWAY void park_on(shard *h, parked *p, const void *at, int32_t what, cv *bed) { /* with the shard's lock */
   parked **r = ring_at(h, at, what), *first = *r;
-  *p = (parked){.next = p, .before = p, .at = at, .f = bed ? NULL : t_sched->cur, .bed = bed, .what = what, .nth = h->nth++};
+  *p = (parked){.next = p, .before = p, .at = at, .f = bed ? NULL : t_sched->cur, .bed = bed, .what = what, .nth = first ? first->before->nth + 1 : 0};
   if (first) {
     if (!first->line.next) first->line.next = p;
     p->next = first;

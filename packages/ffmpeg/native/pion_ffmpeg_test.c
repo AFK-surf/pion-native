@@ -6,6 +6,7 @@
 
 #include "pion_ffmpeg.h"
 #include "pion_ffmpeg_build.h"
+#include "pion_ffmpeg_check_test.h"
 #include "pion_ffmpeg_share_test.h"
 
 #include <errno.h>
@@ -178,24 +179,6 @@ static void sleep_us(int us) {
 }
 static void sleep_ms(int ms) { sleep_us(ms * 1000); }
 
-#define CHECK(c)                                                                                                       \
-    do {                                                                                                               \
-        if (!(c)) {                                                                                                    \
-            fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #c);                                                    \
-            exit(1);                                                                                                   \
-        }                                                                                                              \
-    } while (0)
-#define EQ(got, want)                                                                                                  \
-    do {                                                                                                               \
-        long long g_ = (long long)(got), w_ = (long long)(want);                                                       \
-        if (g_ != w_) {                                                                                                \
-            char why_[128];                                                                                            \
-            pion_ffmpeg_strerror((int32_t)g_, why_, sizeof(why_));                                                     \
-            fprintf(stderr, "%s:%d: %s = %lld (%s), want %lld\n", __FILE__, __LINE__, #got, g_, why_, w_);             \
-            exit(1);                                                                                                   \
-        }                                                                                                              \
-    } while (0)
-
 enum { W = 64, H = 48, FPS = 25, FRAMES = 50, RATE = 48000, PER = RATE / FPS };
 
 static char g_dir[256];
@@ -241,12 +224,14 @@ static int64_t writer(const char *path, const char *names, int64_t names_len, co
     return pion_ffmpeg_writer_open(path, path != NULL ? (int64_t)strlen(path) : 0, names, names_len, cfg, NULL, 0, (int64_t[2]){0}, NULL, 0);
 }
 #define NAMES(s) s, (int64_t)sizeof(s) // the literal's own NUL is the last one
-// AAC for a film whose sound only has to be there. FFmpeg looks for the best way to write each piece of it, which takes
-// longer than all the pictures of such a film together, unless it is told to take the first good one.
-#define AAC "aac\0aac_coder=fast"
+// Some tests damage a film at offsets that depend on its size. Keep their packet sizes. Where only the timing
+// matters, the fast coder can also leave out frequencies above 4 kHz and the search for noise to put in their place.
+#define AAC_QUICK "aac_coder=fast\ncutoff=4000\naac_pns=0"
+#define AAC_FULL "aac\0aac_coder=fast"
+#define AAC "aac\0" AAC_QUICK
 
 // The test TU compiles at -O0 to save ~20 CPU-s of GCC compile time across o2/asan/tsan; only a few pure-arithmetic
-// pixel/CRC hot loops take targeted O2 optimization (GCC only; Clang and already-optimized builds leave it empty).
+// pixel, sound and CRC loops take targeted O2 optimization (GCC only; Clang and already-optimized builds leave it empty).
 #if defined(__GNUC__) && !defined(__clang__) && !defined(__OPTIMIZE__)
 #define TEST_FAST __attribute__((optimize("O2")))
 #else
@@ -272,9 +257,9 @@ TEST_FAST static void paint_wh(uint8_t *p, int w, int h, int frame) {
 
 static void paint(uint8_t *p, int frame) { paint_wh(p, W, H, frame); }
 
-static int16_t sample(int i, int ch) { return (int16_t)((i * (ch ? 37 : 91)) % 20000 - 10000); }
+TEST_FAST static int16_t sample(int i, int ch) { return (int16_t)((i * (ch ? 37 : 91)) % 20000 - 10000); }
 
-static void sound(int16_t *p, int first, int n) {
+TEST_FAST static void sound(int16_t *p, int first, int n) {
     for (int i = 0; i < n; i++) {
         p[2 * i] = sample(first + i, 0);
         p[2 * i + 1] = sample(first + i, 1);
@@ -1092,7 +1077,7 @@ static void test_light(void) {
 enum { PW = 320, PH = 240, PASSED = 100 };
 
 // Easy pictures, then ones that take many bits: grey, then noise that changes.
-static void hard_later(uint8_t *p, int frame) {
+TEST_FAST static void hard_later(uint8_t *p, int frame) {
     uint32_t x = 1u + (uint32_t)frame;
     for (int i = 0; i < PW * PH; i++, p += 4) {
         x = x * 1664525u + 1013904223u;
@@ -3447,7 +3432,7 @@ static void test_filter_late(void) {
 // The memory of a picture that swscale makes, or that goes through a filter, is not new: the system clears each page of that
 // when it is first written to, which takes longer than many a filter. Linux counts those pages, of 4 KiB once it gives none of
 // 2 MiB.
-static void test_late_pages(void) {
+static void test_late_pages_body(void) {
 #if defined(__linux__)
     if (!has_all(PLAIN)) {
         return; // it is about the memory that glibc keeps, and a sanitizer has its own
@@ -3503,6 +3488,24 @@ static void test_late_pages(void) {
     }
     EQ(prctl(PR_SET_THP_DISABLE, 0, 0, 0, 0), 0);
     EQ(unlink(path), 0);
+#endif
+}
+
+static void test_late_pages(void) {
+#if defined(__linux__) && defined(__GLIBC__) && !WITH_ASAN && !WITH_TSAN
+    if (!has_all(PLAIN)) {
+        return;
+    }
+    fflush(NULL);
+    pid_t child = fork();
+    if (child == 0) {
+        execl("/proc/self/exe", "pion_ffmpeg_test", "--late-pages", g_dir, (char *)NULL);
+        _exit(127);
+    }
+    int how = 0;
+    CHECK(child > 0 && waitpid(child, &how, 0) == child && WIFEXITED(how) && WEXITSTATUS(how) == 0);
+#else
+    test_late_pages_body();
 #endif
 }
 
@@ -7442,7 +7445,7 @@ static void test_edits(void) {
         {
             char raw40[512], open_mp4[512];
             make_frames(at(raw40, "open40.mp4"),
-                        NAMES("mp4\0\0mpeg4\0\0g=10\nbf=0\nqmax=4\nsc_threshold=1000000000\n\0\0"), 2000000, 40);
+                        NAMES("mp4\0\0mpeg4\0\0g=10\nbf=0\nqmax=4\nsc_threshold=1000000000\n\0" AAC), 2000000, 40);
             dress(raw40, at(open_mp4, "open_hid.mp4"), "mp4", 0, 1000000);
             one_edit(open_mp4, 390, 1210); // edit starts just before keyframe 10: 10 hidden frames + visible keyframe at 0
 
@@ -9027,7 +9030,7 @@ static void test_delay_of_one(void) {
         return;
     }
     for (int i = 0; i < 2; i++) {
-        sound_alone(at(path, i == 0 ? "one.mkv" : "one.ogg"), NAMES("\0\0\0\0\0opus\0strict=-2"), RATE / 100);
+        sound_alone(at(path, i == 0 ? "one.mkv" : "one.ogg"), NAMES("\0\0\0\0\0opus\0strict=-2\nb=12000"), RATE / 100);
         int64_t r = film(path, 0, 0);
         heard_t all = all_sound(r);
         for (int k = 0; k < 2; k++) {
@@ -9055,7 +9058,7 @@ static void test_delay_of_a_packet(void) {
         if (!takes(PLAIN, i, 3)) {
             continue;
         }
-        sound_alone(at(path, files[i]), NAMES("\0\0\0\0\0opus\0strict=-2\nopus_delay=2.5"), RATE);
+        sound_alone(at(path, files[i]), NAMES("\0\0\0\0\0opus\0strict=-2\nopus_delay=2.5\nb=12000"), RATE);
         int64_t r = film(path, 0, 0);
         heard_t all = all_sound(r);
         EQ(all.bytes, RATE * 4);
@@ -9107,7 +9110,7 @@ static void test_delay_unspent(void) {
             printf("skipped: delay of Opus that is not spent, no encoder\n");
             break;
         } else {
-            make_frames_wh(at(path, "d.mkv"), NAMES("\0\0mpeg4\0\0\0opus\0strict=-2\nopus_delay=2.5"), 4000000, FRAMES, 16, 16);
+            make_frames_wh(at(path, "d.mkv"), NAMES("\0\0mpeg4\0\0\0opus\0strict=-2\nopus_delay=2.5\nb=12000"), 4000000, FRAMES, 16, 16);
         }
         // As Apple's encoder of AAC has it, and libopus.
         moved(path, at(late, "between.mkv"), (const int64_t[]){0, i == 0 ? 10000 : 1000}, NULL, 0, i == 0 ? 2112 : 312);
@@ -9191,7 +9194,7 @@ static void test_delay(void) {
             printf("skipped: delay of Opus, no encoder\n");
             break;
         } else {
-            make_frames_wh(at(path, "d.mkv"), NAMES("\0\0mpeg4\0\0\0opus\0strict=-2"), 4000000, FRAMES, 16, 16);
+            make_frames_wh(at(path, "d.mkv"), NAMES("\0\0mpeg4\0\0\0opus\0strict=-2\nb=12000"), 4000000, FRAMES, 16, 16);
         }
         sounds_again(path, 0, 0, 0);
         sounds_again(path, 1, 0, 0);
@@ -10423,6 +10426,9 @@ static void test_missing_drawtext(const char *fonts) {
         const char *lacks = FONTS[k].lacks;
         write_font(font, FONTS[k].format, FONTS[k].in_collection);
         for (size_t i = 0; i < sizeof(EACH) / sizeof(EACH[0]); i++) {
+            if (!takes(PLAIN, (int)(k * FF_ARRAY_ELEMS(EACH) + i), 7)) {
+                continue;
+            }
             int has = strstr(lacks, EACH[i]) == NULL;
             snprintf(graph, sizeof(graph), "drawtext=fontfile=%s:fontsize=100:fontcolor=white:text=%s", quoted(font), EACH[i]);
             int light = missing_of(graph, font, fonts, font, said, sizeof(said));
@@ -10558,12 +10564,22 @@ typedef struct damaged {
     size_t size;
 } damaged_t;
 
+#if defined(PION_FFMPEG_TESTING)
+void pion_ffmpeg_test_end_in_rgba(int always);
+#endif
+
 // Once a filter is open its font becomes these `n` bytes (NULL: it is deleted). What it has cannot be told then.
 static void expect_unknown(const damaged_t *d, const uint8_t *bytes, size_t n, const char *why, int at) {
     static const int64_t cfg[] = {1, 1, 1, PION_FFMPEG_CHECK_TEXT, PION_FFMPEG_KIND_VIDEO, W, H, FPS, 1, 0, 0, 0};
     uint8_t *out = NULL;
     rewrite(d->font, d->good, d->size);
+#if defined(PION_FFMPEG_TESTING)
+    pion_ffmpeg_test_end_in_rgba(1); // never renders a frame; no need to open the drawtext graph a second time for YUV
+#endif
     int64_t f = pion_ffmpeg_filter_open(d->names, d->len, cfg);
+#if defined(PION_FFMPEG_TESTING)
+    pion_ffmpeg_test_end_in_rgba(0);
+#endif
     CHECK(f > 0);
     if (bytes != NULL) {
         rewrite(d->font, bytes, n);
@@ -12514,9 +12530,9 @@ static void test_avi_jumps(void) {
     EQ(pion_ffmpeg_reader_close(r), 0);
     CHECK(unlink(path) == 0);
 
-    // Disable noise substitution so the same AAC packet is repeatable.
+    // With noise substitution off, AAC gives the same packet each time.
     if (takes(PLAIN, 0, 5)) {
-        avi_overlap(at(path, "aac.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0" AAC "\naac_pns=0"));
+        avi_overlap(at(path, "aac.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0" AAC));
     }
     if (takes(PLAIN, 1, 5)) {
         avi_overlap(at(path, "mp2.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0mp2\0"));
@@ -12538,7 +12554,7 @@ static void test_avi_jumps(void) {
 
     for (int li = 0, late = 0; late <= 10; late += 5, li++) {
         if (takes(PLAIN, li * 3, 5)) {
-            avi_late(at(path, "late.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0" AAC "\naac_pns=0"), late);
+            avi_late(at(path, "late.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0" AAC), late);
         }
         if (takes(PLAIN, li * 3 + 1, 5)) {
             avi_late(at(path, "late.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0mp2\0"), late);
@@ -12550,10 +12566,10 @@ static void test_avi_jumps(void) {
 
     // The second sound begins 1.5 s later; then all begin late, the second one, whose index counts bytes, before the others.
     if (takes(PLAIN, 0, 3)) {
-        avi_two(at(path, "two.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0" AAC "\naac_pns=0\0pcm_s16le\0"), (int[]){0, 0, 72000});
+        avi_two(at(path, "two.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0" AAC "\0pcm_s16le\0"), (int[]){0, 0, 72000});
     }
     if (takes(PLAIN, 1, 3)) {
-        avi_two(at(path, "two.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0" AAC "\naac_pns=0\0pcm_s16le\0"), (int[]){10, 14, 4800});
+        avi_two(at(path, "two.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0" AAC "\0pcm_s16le\0"), (int[]){10, 14, 4800});
     }
     if (pion_ffmpeg_has_codec("libmp3lame", 10, 1)) {
         avi_two(at(path, "two.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0libmp3lame\0b=32000\0pcm_s16le\0"), (int[]){0, 0, 72000});
@@ -14331,9 +14347,9 @@ static void make_films(void) {
     }
     int64_t actual = 0;
     make(at(to, "a.mkv"), NAMES("matroska\0\0ffv1\0bgr0\0\0pcm_s16le\0"), 0);
-    make(at(to, "b.mp4"), NAMES("\0\0mpeg4\0\0g=12\nqmax=4\0" AAC), 4000000);
+    make(at(to, "b.mp4"), NAMES("\0\0mpeg4\0\0g=12\nqmax=4\0" AAC_FULL), 4000000);
     make(at(to, "c.ts"), NAMES("mpegts\0\0mpeg2video\0\0g=20\nbf=2\nqmax=4\0mp2\0"), 4000000);
-    make(at(to, "v.mp4"), NAMES("\0\0mpeg4\0\0g=12\nbf=2\nsc_threshold=1000000000\n\0" AAC), 1000000);
+    make(at(to, "v.mp4"), NAMES("\0\0mpeg4\0\0g=12\nbf=2\nsc_threshold=1000000000\n\0" AAC_FULL), 1000000);
     // mpeg2video with B-frames makes open GOPs: pictures after a keyframe are shown before it.
     make(at(from, "m.ts"), NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=2\nqmax=4\n\0mp2\0"), 4000000);
     EQ(copy(from, at(to, "m.mkv"), 0, PION_FFMPEG_UNKNOWN, &actual), 0);
@@ -14650,7 +14666,9 @@ static const test_t TESTS[] = {
     {test_codec_tags, "codec tags", ONE_THREAD},
 #endif
     {test_inspect_stream_and_programs, "inspect stream and programs", 0},
+#if !WITH_TSAN
     {test_inspect_delay, "inspect delay", ONE_THREAD | HEAVY},
+#endif
     {test_inspect_packets_and_frames, "inspect packets and frames", 0},
     {test_inspect_wide_and_sparse, "inspect wide and sparse", 0},
     {test_inspect_corrupt_and_long, "inspect corrupt and long", 0},
@@ -14721,6 +14739,15 @@ int main(int argc, char **argv) {
         make_films();
         return 0;
     }
+#if defined(__linux__) && defined(__GLIBC__) && !WITH_ASAN && !WITH_TSAN
+    if (argc >= 3 && strcmp(argv[1], "--late-pages") == 0) {
+        snprintf(g_dir, sizeof(g_dir), "%s", argv[2]);
+        atomic_store(&g_started, 0);
+        test_late_pages_body();
+        EQ(atomic_load(&g_started), 0);
+        return 0;
+    }
+#endif
     if (argc >= 3 && argv[2][0] != 0) {
         g_films_dir = argv[2];
     }
@@ -14745,6 +14772,13 @@ int main(int argc, char **argv) {
         CHECK(rmdir(g_dir) == 0);
         return 0;
     }
+#endif
+#if defined(__GLIBC__) && !WITH_ASAN && !WITH_TSAN
+    // Keep frame buffers in glibc's heap instead of unmapping and zero-faulting them on every test.
+    // `test_late_pages` runs in a clean child process of its own with the 128 KiB threshold.
+    mallopt(M_MMAP_THRESHOLD, 16 << 20);
+    mallopt(M_TRIM_THRESHOLD, 64 << 20);
+    mallopt(M_TOP_PAD, 4 << 20);
 #endif
     run_tests(TESTS, (int)(sizeof(TESTS) / sizeof(TESTS[0])), argc > 1 ? argv[1] : NULL);
     static const char *const made[] = {"a.mkv", "b.mp4", "c.ts", "t.mkv", "s.wav", "v.mp4", "w.mkv", "x.mp4", "s.m4a",

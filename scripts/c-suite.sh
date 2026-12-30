@@ -484,14 +484,14 @@ ffmpeg_small() {
   set -- $CC -std=c11 -O0 -Wall -Wextra -Werror
   # shellcheck disable=SC2046,SC2086 # word-split flag lists on purpose
   "$@" $FFMPEG_CFLAGS -c "$native/pion_ffmpeg.c" -o "$small.o" &&
-    "$@" "$small.o" "$native/pion_ffmpeg_version_test.c" $(libs_for ffmpeg) -o "$small.versions" || return 1
+    "$@" $ffmpeg_link_flags "$small.o" "$native/pion_ffmpeg_version_test.c" $(libs_for ffmpeg) -o "$small.versions" || return 1
   if [ "$OS" = Linux ]; then
     mkdir "$small.driver" || return 1
     for lib in cuda nvcuvid nvidia-encode; do
       "$@" -shared -fPIC -Wl,-soname,lib$lib.so.1 "$native/pion_ffmpeg_driver_fake.c" -o "$small.driver/lib$lib.so.1" || return 1
     done
-    # shellcheck disable=SC2046 # word-split flag lists on purpose
-    "$@" "$small.o" "$native/pion_ffmpeg_driver_test.c" $(libs_for ffmpeg) -o "$small.nvidia" || return 1
+    # shellcheck disable=SC2046,SC2086 # word-split flag lists on purpose
+    "$@" $ffmpeg_link_flags "$small.o" "$native/pion_ffmpeg_driver_test.c" $(libs_for ffmpeg) -o "$small.nvidia" || return 1
   fi
   release_slot
   "$small.versions" && { [ "$OS" != Linux ] || "$small.nvidia" "$small.driver"; }
@@ -502,6 +502,9 @@ ffmpeg_for_web() {
   # shellcheck disable=SC2086 # word-split flag lists on purpose
   $CC -std=c11 -fsyntax-only -D__EMSCRIPTEN__ -Wall -Wextra -Werror $FFMPEG_CFLAGS "$ROOT/packages/ffmpeg/native/pion_ffmpeg.c"
 }
+
+ffmpeg_link_flags=""
+if [ "$OS" = Linux ]; then ffmpeg_link_flags="-Wl,--allow-shlib-undefined"; fi
 
 ffmpeg_compile() { # unit flags...
   unit=$1
@@ -537,7 +540,7 @@ ffmpeg_beside() { # net|device "1 2 3" flags...
     return 1
   fi
   # shellcheck disable=SC2046,SC2086 # word-split flag lists on purpose
-  $CC "$@" "$bin.pion_ffmpeg.o" "$bin.pion_ffmpeg_${beside}_test.o" $(libs_for ffmpeg) -o "${bin}_$beside" &&
+  $CC "$@" $ffmpeg_link_flags "$bin.pion_ffmpeg.o" "$bin.pion_ffmpeg_${beside}_test.o" $(libs_for ffmpeg) -o "${bin}_$beside" &&
     ffmpeg_parts "${bin}_$beside" $parts
 }
 
@@ -572,7 +575,7 @@ ffmpeg_one() { # flags... (`variant`, `bin` and `log` are those of `run_one`)
   cat "$bin".pion_ffmpeg*.log >"$log"
   # shellcheck disable=SC2046,SC2086 # word-split flag lists on purpose
   if [ "$compiled" = 0 ] &&
-    $CC "$@" "$bin.pion_ffmpeg.o" "$bin.pion_ffmpeg_test.o" $(libs_for ffmpeg) -o "$bin" >>"$log" 2>&1; then
+    $CC "$@" $ffmpeg_link_flags "$bin.pion_ffmpeg.o" "$bin.pion_ffmpeg_test.o" $(libs_for ffmpeg) -o "$bin" >>"$log" 2>&1; then
     piece "$WORK/ffmpeg_net.$variant" ffmpeg_beside net "1 2 3" "$@" &
     net=$!
     piece "$WORK/ffmpeg_device.$variant" ffmpeg_beside device 1 "$@" &

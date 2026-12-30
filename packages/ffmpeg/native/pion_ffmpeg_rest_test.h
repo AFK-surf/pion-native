@@ -970,12 +970,12 @@ static void refused_frame(int first_only, const char *name, const char *codec, c
 
 static void test_torn_sound(void) {
     refused_frame(0, "torn.mkv", "flac", NAMES("\0\0mpeg2video\0\0g=12\0flac\0"));
-    refused_frame(0, "torn.mkv", "aac", NAMES("\0\0mpeg2video\0\0g=12\0" AAC));
-    refused_frame(0, "torn.avi", "aac", NAMES("\0\0mpeg2video\0\0g=12\0" AAC));
+    refused_frame(0, "torn.mkv", "aac", NAMES("\0\0mpeg2video\0\0g=12\0" AAC_FULL));
+    refused_frame(0, "torn.avi", "aac", NAMES("\0\0mpeg2video\0\0g=12\0" AAC_FULL));
     refused_frame(1, "torn.avi", "ac3", NAMES("\0\0mpeg2video\0\0g=12\0ac3\0"));
     refused_frame(1, "torn.ts", "ac3", NAMES("\0\0mpeg2video\0\0g=12\0ac3\0"));
     refused_frame(1, "torn.vob", "ac3", NAMES("\0\0mpeg2video\0\0g=12\0ac3\0"));
-    refused_frame(0, "torn.ts", "aac", NAMES("\0\0mpeg2video\0\0g=12\0" AAC));
+    refused_frame(0, "torn.ts", "aac", NAMES("\0\0mpeg2video\0\0g=12\0" AAC_FULL));
     if (!can_lay("torn.avi", "mpeg2video", "mp2")) {
         return;
     }
@@ -1047,7 +1047,7 @@ static void test_transcode_rest(void) {
     if (!rest_film(path, 0)) {
         return;
     }
-    EQ(tc_one(path, 3000, 4000, (tc_out_t){.path = at(to, "piece.mkv"), .video = "mpeg4", .audio = "aac", .audio_options = "aac_coder=fast"}), 0);
+    EQ(tc_one(path, 3000, 4000, (tc_out_t){.path = at(to, "piece.mkv"), .video = "mpeg4", .audio = "aac", .audio_options = AAC_QUICK}), 0);
     rest_t got;
     read_whole_file(to, &got);
     CHECK(got.shown == FPS && got.sound >= 0 && got.sound <= 25000 && got.over >= 990000);

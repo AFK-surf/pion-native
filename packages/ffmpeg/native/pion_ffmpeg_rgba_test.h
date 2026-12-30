@@ -42,14 +42,14 @@ static void share_met(crew_t *c, int threads, crew_plan_t plan, crew_piece_t pie
 // plane, each of which lies in the middle of what it stands for; made wider for a smaller picture; edges repeated.
 // ---------------------------------------------------------------------------------------------
 
-static double cubic_at(double d) {
+TEST_FAST static double cubic_at(double d) {
     const double a = -0.6;
     d = fabs(d);
     return d < 1 ? (a + 2) * d * d * d - (a + 3) * d * d + 1 : d < 2 ? a * (d * d * d - 5 * d * d + 8 * d - 4) : 0;
 }
 
 // `lines` rows of `n` numbers, which stand for `span` pixels, as rows of `m` numbers, turned: row `i` has the numbers `i`.
-static double *resized(double *from, int n, double span, int m, int lines) {
+TEST_FAST static double *resized(double *from, int n, double span, int m, int lines) {
     double *to = malloc(sizeof(double) * (size_t)m * (size_t)lines), wide = FFMAX(1, span / m);
     CHECK(to != NULL);
     for (int i = 0; i < m; i++) {

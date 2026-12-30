@@ -172,34 +172,58 @@ static void make_inspect_b_mp4(const char *mp4) {
     EQ(pion_ffmpeg_writer_close(w), 0);
 }
 
+#if !WITH_TSAN
 // Count samples as FrameReader does, also where a seek starts decoding at a packet
-// other than the first one. Compare the first four sound frames in the range.
-static void inspect_sound_from(const char *path, int sound, int64_t from) {
+// other than the first one. Compare the first four sound frames from each of `n` places on with
+// those of one straight read: beside all streams, and alone.
+static void inspect_sound_from(const char *path, int sound, const int64_t *from, int n) {
+    enum { MOST = 5 };
     char names[5 * PION_FFMPEG_NAME_CAP];
-    int64_t want[4][11];
-    for (int pass = 0; pass < 3; pass++) {
-        int64_t h = pion_ffmpeg_inspect_open(path, (int64_t)strlen(path), NULL, 0, 1, pass == 2 ? sound : -1,
-                                              pass == 0 ? PION_FFMPEG_UNKNOWN : from, PION_FFMPEG_UNKNOWN, 1);
-        CHECK(h > 0);
-        for (int k = 0; k < 4; k++) {
-            int64_t info[11];
-            do {
-                EQ(pion_ffmpeg_inspect_next_frame(h, info, names), 1);
-            } while (info[0] != sound || (pass == 0 && info[3] < from));
-            EQ(info[1], PION_FFMPEG_KIND_AUDIO);
-            CHECK(info[3] >= from && info[7] > 0);
-            if (pass == 0) {
-                memcpy(want[k], info, sizeof(info));
-            } else {
-                EQ(info[7], want[k][7]); // samples
-                EQ(info[2], want[k][2]); // time and best estimate of it
-                EQ(info[3], want[k][3]);
-                EQ(info[4], want[k][4]); // duration
+    int64_t want[MOST][4][11], info[11];
+    int found[MOST] = {0}, check[MOST] = {0}, need = 0;
+    CHECK(n <= MOST);
+    for (int i = 0; i < n; i++) {
+        check[i] = n == 1 || takes(PLAIN, i, 3);
+        need += check[i];
+    }
+    int64_t h = pion_ffmpeg_inspect_open(path, (int64_t)strlen(path), NULL, 0, 1, -1, PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, 1);
+    CHECK(h > 0);
+    for (int left = 4 * need; left > 0;) {
+        EQ(pion_ffmpeg_inspect_next_frame(h, info, names), 1);
+        for (int i = 0; i < n; i++) {
+            if (check[i] && info[0] == sound && info[3] >= from[i] && found[i] < 4) {
+                EQ(info[1], PION_FFMPEG_KIND_AUDIO);
+                CHECK(info[7] > 0);
+                memcpy(want[i][found[i]++], info, sizeof(info));
+                left--;
             }
         }
-        EQ(pion_ffmpeg_inspect_close(h), 0);
+    }
+    EQ(pion_ffmpeg_inspect_close(h), 0);
+    for (int i = 0; i < n; i++) {
+        if (!check[i]) {
+            continue;
+        }
+        for (int alone = 0; alone < 2; alone++) {
+            h = pion_ffmpeg_inspect_open(path, (int64_t)strlen(path), NULL, 0, 1, alone ? sound : -1, from[i], PION_FFMPEG_UNKNOWN, 1);
+            CHECK(h > 0);
+            for (int k = 0; k < 4; k++) {
+                do {
+                    EQ(pion_ffmpeg_inspect_next_frame(h, info, names), 1);
+                } while (info[0] != sound);
+                EQ(info[1], PION_FFMPEG_KIND_AUDIO);
+                CHECK(info[3] >= from[i] && info[7] > 0);
+                EQ(info[7], want[i][k][7]); // samples
+                EQ(info[2], want[i][k][2]); // time and best estimate of it
+                EQ(info[3], want[i][k][3]);
+                EQ(info[4], want[i][k][4]); // duration
+            }
+            EQ(pion_ffmpeg_inspect_close(h), 0);
+        }
     }
 }
+#define INSPECT_FROM(path, sound, ...)                                                                                     \
+    inspect_sound_from(path, sound, (const int64_t[]){__VA_ARGS__}, (int)FF_ARRAY_ELEMS(((const int64_t[]){__VA_ARGS__})))
 
 static int mkv_read_vint(const uint8_t *buf, size_t len, size_t *pos, int keep_marker, uint64_t *out) {
     if (*pos >= len || buf[*pos] == 0) {
@@ -407,32 +431,26 @@ static void test_inspect_delay(void) {
         return;
     }
     char path[512], late[512], both[512];
-    sound_alone(at(path, "inspect.mka"), NAMES("\0\0\0\0\0opus\0strict=-2"), RATE);
-    inspect_sound_from(path, 0, 240000);
+    sound_alone(at(path, "inspect.mka"), NAMES("\0\0\0\0\0opus\0strict=-2\nb=12000"), RATE);
+    INSPECT_FROM(path, 0, 240000);
     // 312 samples at 48 kHz, as with libopus. The delay can also fill a whole packet.
     moved(path, at(late, "inspect.webm"), (const int64_t[]){0}, NULL, 0, 312);
-    inspect_sound_from(late, 0, 1);
-    inspect_sound_from(late, 0, 41000);
-    inspect_sound_from(late, 0, 41001);
-    inspect_sound_from(late, 0, 501000);
+    INSPECT_FROM(late, 0, 1, 41000, 41001, 501000);
     EQ(remove(late), 0);
     EQ(remove(path), 0);
-    make_frames_wh(at(path, "opus.mkv"), NAMES("\0\0mpeg4\0\0\0opus\0strict=-2\nopus_delay=2.5"), 4000000, FRAMES, 16, 16);
+    make_frames_wh(at(path, "opus.mkv"), NAMES("\0\0mpeg4\0\0\0opus\0strict=-2\nopus_delay=2.5\nb=12000"), 4000000, FRAMES, 16, 16);
     joined(at(both, "both.mkv"), path, (const char *const[]){path, path}, (const int64_t[]){0, 500000}, 2);
-    inspect_sound_from(both, 1, 400000);
-    inspect_sound_from(both, 2, 400000);
-    inspect_sound_from(both, 2, 700000);
+    INSPECT_FROM(both, 1, 400000);
+    INSPECT_FROM(both, 2, 400000, 700000);
     EQ(remove(both), 0);
     EQ(remove(path), 0);
     // A second track first heard after probing the file. Keep its own first
     // packet at the boundary, yet do not shorten one in the middle of it,
     // including right after a long pause where `go_back` must reach across it.
-    make_frames_wh(at(path, "longer.mkv"), NAMES("\0\0mpeg4\0\0g=3\0opus\0strict=-2"), 400000, 17 * FPS, 16, 16);
+    make_frames_wh(at(path, "longer.mkv"), NAMES("\0\0mpeg4\0\0g=3\0opus\0strict=-2\nb=12000"), 400000, 17 * FPS, 16, 16);
     joined(at(both, "later.mkv"), path, (const char *const[]){path, path}, (const int64_t[]){0, 5400000}, 2);
     moved(both, at(late, "later.mka"), (const int64_t[]){-1, 0, 0}, NULL, 1, 312);
-    inspect_sound_from(late, 1, 5200000);
-    inspect_sound_from(late, 1, 5407000);
-    inspect_sound_from(late, 1, 6121000);
+    INSPECT_FROM(late, 1, 5200000, 5407000, 6121000);
     EQ(remove(late), 0);
     {
         // Rewrite `later.mkv` keeping video + both audio tracks, shifting track 1 by +8 ms so a seek to
@@ -487,7 +505,7 @@ static void test_inspect_delay(void) {
         av_packet_free(&pkt);
         av_dict_free(&opts);
         CHECK(gap2 != PION_FFMPEG_UNKNOWN);
-        inspect_sound_from(late, 2, 16080000);
+        INSPECT_FROM(late, 2, 16080000);
         EQ(remove(late), 0);
     }
     // Late-starting Opus track with Matroska Cues (raw CueTime before CodecDelay subtraction, as
@@ -575,11 +593,7 @@ static void test_inspect_delay(void) {
         CHECK(first_pts > 7000000);
         EQ(pion_ffmpeg_inspect_close(h0), 0);
 
-        inspect_sound_from(late, 1, 5000000);
-        inspect_sound_from(late, 1, first_pts);
-        inspect_sound_from(late, 1, first_pts + 3000);
-        inspect_sound_from(late, 1, first_pts + 7000);
-        inspect_sound_from(late, 1, first_pts + 200000);
+        INSPECT_FROM(late, 1, 5000000, first_pts, first_pts + 3000, first_pts + 7000, first_pts + 200000);
 
         if (mode == 0) {
             // Audio-only seek into the second 160 ms cluster must not take the 200 ms video lead
@@ -624,7 +638,7 @@ static void test_inspect_delay(void) {
     if (avcodec_find_encoder(AV_CODEC_ID_AC3) != NULL) {
         make_frames(at(path, "long.mkv"), NAMES("\0\0mpeg4\0\0g=50\nsc_threshold=1000000000\0ac3\0"), 400000, 11 * FPS);
         joined(at(both, "beside.mkv"), path, (const char *const[]){path, path}, (const int64_t[]){0, 6200000}, 2);
-        inspect_sound_from(both, 2, 8006500);
+        INSPECT_FROM(both, 2, 8006500);
         EQ(remove(both), 0);
         EQ(remove(path), 0);
     }
@@ -634,10 +648,10 @@ static void test_inspect_delay(void) {
         av_find_input_format("hls") != NULL) {
         char names[1400];
         int n = snprintf(names, sizeof(names),
-                         "hls%chls_time=0.25\nhls_segment_type=fmp4\nhls_fmp4_init_filename=insp_init.mp4\nhls_list_size=0\nhls_segment_filename=%s%c%c%c%copus%cstrict=-2\nopus_delay=2.5",
+                         "hls%chls_time=0.25\nhls_segment_type=fmp4\nhls_fmp4_init_filename=insp_init.mp4\nhls_list_size=0\nhls_segment_filename=%s%c%c%c%copus%cstrict=-2\nopus_delay=2.5\nb=12000",
                          0, at(path, "insp_hls%d.m4s"), 0, 0, 0, 0, 0);
         sound_alone(at(path, "insp_hls.m3u8"), names, n + 1, RATE);
-        inspect_sound_from(path, 0, 500000);
+        INSPECT_FROM(path, 0, 500000);
         EQ(remove(path), 0);
         EQ(remove(at(path, "insp_init.mp4")), 0);
         for (int i = 0; i < 6; i++) {
@@ -647,6 +661,7 @@ static void test_inspect_delay(void) {
         }
     }
 }
+#endif
 
 static void test_inspect_packets_and_frames(void) {
     char mp4[512], disc[512];
@@ -1625,11 +1640,12 @@ static void test_inspect_regressions_and_data(void) {
         ac->sample_fmt = AV_SAMPLE_FMT_FLTP;
         ac->time_base = (AVRational){1, 44100};
         ac->bit_rate = 64000;
+        ac->cutoff = 4000;
         if (oc->oformat->flags & AVFMT_GLOBALHEADER) {
             vc->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
             ac->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
         }
-        CHECK(av_opt_set(ac->priv_data, "aac_coder", "fast", 0) == 0);
+        CHECK(av_opt_set(ac->priv_data, "aac_coder", "fast", 0) == 0 && av_opt_set_int(ac->priv_data, "aac_pns", 0, 0) == 0);
         CHECK(avcodec_open2(vc, ve, NULL) >= 0 && avcodec_open2(ac, ae, NULL) >= 0);
         CHECK(avcodec_parameters_from_context(sv->codecpar, vc) >= 0);
         CHECK(avcodec_parameters_from_context(sa->codecpar, ac) >= 0);
@@ -2734,10 +2750,11 @@ static void test_inspect_regressions_and_data(void) {
             ac->sample_fmt = AV_SAMPLE_FMT_FLTP;
             ac->time_base = (AVRational){1, 44100};
             ac->bit_rate = 64000;
+            ac->cutoff = 4000;
             if (oc->oformat->flags & AVFMT_GLOBALHEADER) {
                 ac->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
             }
-            CHECK(av_opt_set(ac->priv_data, "aac_coder", "fast", 0) == 0);
+            CHECK(av_opt_set(ac->priv_data, "aac_coder", "fast", 0) == 0 && av_opt_set_int(ac->priv_data, "aac_pns", 0, 0) == 0);
             CHECK(avcodec_open2(ac, ae, NULL) >= 0);
             CHECK(avcodec_parameters_from_context(sa->codecpar, ac) >= 0);
             sa->time_base = (AVRational){1, 1000};

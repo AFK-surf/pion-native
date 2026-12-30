@@ -616,7 +616,7 @@ static void test_pause_in_page(void) {
     if (!can_lay("pause.ogg", "mpeg4", "opus")) {
         return;
     }
-    make_frames_wh(at(from, "from.mkv"), NAMES("\0\0mpeg4\0\0g=12\0opus\0strict=-2"), 1000000, AHEAD_FRAMES, 16, 16);
+    make_frames_wh(at(from, "from.mkv"), NAMES("\0\0mpeg4\0\0g=12\0opus\0strict=-2\nb=12000"), 1000000, AHEAD_FRAMES, 16, 16);
     lay_film(from, at(path, "pause.ogg"), SOUNDS, 3, 0);
     for (int k = 0; k < 6; k++) {
         read_sounds(path, k % 3, 0, 3, to[k / 3], got);
@@ -640,7 +640,7 @@ static void test_last_page(void) {
     if (!can_lay("last.ogg", "mpeg4", "vorbis")) {
         return;
     }
-    make_frames_wh(at(from, "from.mkv"), NAMES("\0\0mpeg4\0\0g=12\0vorbis\0strict=-2"), 1000000, AHEAD_FRAMES, 16, 16);
+    make_frames_wh(at(from, "from.mkv"), NAMES("\0\0mpeg4\0\0g=12\0vorbis\0strict=-2\nflags=+qscale\nglobal_quality=118"), 1000000, AHEAD_FRAMES, 16, 16);
     lay_film(from, at(path, "last.ogg"), SOUNDS, 3, 0);
     for (int k = 0; k < 3; k++) {
         read_sounds(path, BY_SEEK, 0, 3, to[k], got);
@@ -764,7 +764,7 @@ static void test_transcode_sound_ahead(void) {
         if (!lay_ahead(i, 0, path, has_cached ? cached : NULL)) {
             continue;
         }
-        EQ(tc_one(path, 5900, 6900, (tc_out_t){.path = at(to, "piece.mkv"), .video = "mpeg4", .audio = "aac", .audio_options = "aac_coder=fast"}), 0);
+        EQ(tc_one(path, 5900, 6900, (tc_out_t){.path = at(to, "piece.mkv"), .video = "mpeg4", .audio = "aac", .audio_options = AAC_QUICK}), 0);
         read_whole_file(to, &got);
         if (got.shown != FPS || got.sound < 0 || got.sound > 25000 || got.over < 990000) {
             printf("%s transcoded: %d pictures, sound from %lld to %lld\n", AHEAD[i].name, got.shown, (long long)got.sound, (long long)got.over);

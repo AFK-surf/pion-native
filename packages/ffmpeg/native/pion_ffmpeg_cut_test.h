@@ -457,7 +457,7 @@ static void test_broken_exactly(void) {
     unlink(apart);
     unlink(broken);
     // The sound goes on for more than ten seconds past the end of the clip, which the pictures do not reach.
-    make(at(film, "e.mp4"), NAMES("mp4\0\0mpeg4\0\0g=12\n\0" AAC), 0);
+    make(at(film, "e.mp4"), NAMES("mp4\0\0mpeg4\0\0g=12\n\0" AAC_FULL), 0);
     cut_apart(film, at(apart, "e2.mp4"), 1, 8, 0);
     data = slurp(apart, &len);
     cut_lies(apart, &l);
@@ -508,7 +508,7 @@ static void test_broken_exactly(void) {
     static const struct {
         const char *name, *names;
         int64_t len;
-    } all[] = {{"e.avi", NAMES("avi\0\0mpeg4\0\0g=12\n\0pcm_s16le\0")}, {"e.flv", NAMES("flv\0\0flv\0\0g=12\n\0" AAC)}};
+    } all[] = {{"e.avi", NAMES("avi\0\0mpeg4\0\0g=12\n\0pcm_s16le\0")}, {"e.flv", NAMES("flv\0\0flv\0\0g=12\n\0" AAC_FULL)}};
     for (int k = 0; k < 2; k++) {
         if (!cut_can_make(all[k].name)) {
             continue;
@@ -542,8 +542,8 @@ static void test_broken_empty(void) {
     static const struct {
         const char *name, *names;
         int64_t len;
-    } all[] = {{"be.mp4", NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=12\n\0" AAC)},
-               {"be.mkv", NAMES("matroska\0\0mpeg4\0\0g=12\n\0" AAC)}};
+    } all[] = {{"be.mp4", NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=12\n\0" AAC_FULL)},
+               {"be.mkv", NAMES("matroska\0\0mpeg4\0\0g=12\n\0" AAC_FULL)}};
     static const char *const outs[] = {"b-out.mp4", "b-out.mkv"};
     char film[512], broken[512], to[512], said[256];
     static lies_t l;
@@ -619,7 +619,7 @@ static void test_broken_empty(void) {
 static void test_broken_needed(void) {
     char film[512], broken[512], to[512];
     int64_t len = 0, actual = 0;
-    make(at(film, "n.mp4"), NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=12\n\0" AAC), 0);
+    make(at(film, "n.mp4"), NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=12\n\0" AAC_FULL), 0);
     uint8_t *data = slurp(film, &len);
     put_file(at(broken, "n-cut.mp4"), data, len * 6 / 10);
     at(to, "n-out.mkv");
@@ -691,7 +691,7 @@ static void test_broken_needed(void) {
     static const struct {
         const char *name, *names;
         int64_t len;
-    } quiet[] = {{"q.ts", NAMES("mpegts\0\0mpeg2video\0\0\0mp2\0")}, {"q.mkv", NAMES("matroska\0live=1\n\0mpeg4\0\0\0" AAC)}};
+    } quiet[] = {{"q.ts", NAMES("mpegts\0\0mpeg2video\0\0\0mp2\0")}, {"q.mkv", NAMES("matroska\0live=1\n\0mpeg4\0\0\0" AAC_FULL)}};
     for (int i = 0; i < 2; i++) {
         char path[512];
         int32_t was = 0;
@@ -713,7 +713,7 @@ static void test_broken_needed(void) {
 static void test_broken_chapters(void) {
     char film[512], broken[512], to[512];
     int64_t len = 0, actual = 0;
-    make(at(film, "c.mp4"), NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=12\n\0" AAC), 0);
+    make(at(film, "c.mp4"), NAMES("mp4\0movflags=+faststart\n\0mpeg4\0\0g=12\n\0" AAC_FULL), 0);
     AVFormatContext *in = NULL, *out = NULL;
     at(broken, "c2.mp4");
     EQ(avformat_open_input(&in, film, NULL, NULL), 0);

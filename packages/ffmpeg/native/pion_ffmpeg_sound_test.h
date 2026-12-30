@@ -24,7 +24,7 @@ static listener_t listener(int64_t h, const given_t *film) {
 }
 
 // A block of sound, which is what comes next in the film (1), or of silence, right behind all that came before (HUSHED).
-static int64_t heard(listener_t *l, uint8_t *out, int64_t n, const int64_t *info) {
+TEST_FAST static int64_t heard(listener_t *l, uint8_t *out, int64_t n, const int64_t *info) {
     EQ(info[0], PION_FFMPEG_KIND_AUDIO);
     EQ(n, info[7] * info[6] * 2);
     CHECK(info[7] > 0 && llabs(info[2] - av_rescale(info[7], 1000000, info[5])) <= 1);

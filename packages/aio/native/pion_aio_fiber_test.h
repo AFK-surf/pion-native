@@ -3833,6 +3833,74 @@ static void test_soft(int64_t io) {
   IS(j.got, 0);
   pion_rc_dec(c);
 }
+#ifdef __linux__
+/* The same with a small send. With several cores it may ask the ring before it waits, for whether others can go on (`fast_send_tries`), and its thread
+ * hears there what others told it. A cancel that had come by then was gone, and the send waited until its peer read. So one sends twice in one turn
+ * here, the second time where there is no room. In between somebody cancels the one beside it, or there would be nothing to hear. And as the thread
+ * hears of that, it is canceled itself (`cancels_then`). */
+typedef struct { int64_t room, full; fjob *beside; _Atomic int asleep, over; } told_send;
+static void told_beside(fjob *j) {
+  pion_aio_stay(1);
+  atomic_store(&((told_send *)(uintptr_t)j->a)->asleep, 1);
+  j->got = pion_aio_sleep(j->io, 20000);
+  pion_aio_stay(-1);
+}
+static void told_sends(fjob *j) {
+  told_send *a = (told_send *)(uintptr_t)j->a;
+  static const uint8_t some[64];
+  int64_t beside = a->beside->id;
+  int32_t turn;
+  pthread_t t;
+  pion_aio_stay(1);
+  IS(pion_aio_sleep(j->io, 1), 0);
+  do { /* until nobody wants to go first, or the next one would be the first in a turn, which never asks by the clock */
+    turn = pion_aio_test_switches();
+    IS(pion_aio_send(j->io, a->room, some, 1, 20000), 0);
+  } while (pion_aio_test_switches() != turn);
+  for (int64_t end = now_us() + 100; now_us() < end;) {} /* and behind this it does */
+  CHECK(!pthread_create(&t, NULL, cancels_it, &beside) && !pthread_join(t, NULL));
+  atomic_store(&g_to_cancel, j->id);
+  j->got = pion_aio_send(j->io, a->full, some, sizeof some, 20000);
+  atomic_store(&a->over, 1);
+  pion_aio_stay(-1);
+}
+static void test_fiber_fast_send_told(void) {
+  static const uint8_t lots[65536];
+  int reads, never;
+  pion_aio_test_get_on(1); /* all of them stay at this thread */
+  pion_aio_test_takes(0);
+  int64_t io = (pion_aio_open)(PION_AIO_FIBERS, 8, 2), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  told_send a = {.room = pair(io, l, &reads), .full = pair(io, l, &never)};
+  fjob beside = {.f = told_beside, .io = io, .a = (int64_t)(uintptr_t)&a}, sends = {.f = told_sends, .io = io, .a = (int64_t)(uintptr_t)&a};
+  little_room(a.full);
+  for (int full = 0; full < 6;) { /* nothing goes in for a while: the other side may say up to 40 ms late what has come */
+    if (send(pion_aio_test_fd(a.full), lots, sizeof lots, MSG_DONTWAIT | MSG_NOSIGNAL) > 0) full = 0;
+    else { full++; nap(10); }
+  }
+  a.beside = &beside;
+  g_cancel_at = 24;
+  pion_aio_test_gap(cancels_then);
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&beside);
+  while (!atomic_load(&a.asleep) || pion_aio_test_ready()) IS(pion_aio_check(io), 0);
+  fgo(&sends);
+  for (int i = 0; i < 5000 && !atomic_load(&a.over); i++) IS(pion_aio_sleep(io, 1), 0);
+  IS(atomic_load(&a.over), 1); /* long before its limit */
+  pion_aio_group_exit();
+  IS(sends.got, PION_AIO_E_CANCELED);
+  IS(beside.got, PION_AIO_E_CANCELED);
+  IS(g_to_cancel, 0);
+  pion_aio_test_gap(NULL);
+  pion_aio_close(io, a.room);
+  pion_aio_close(io, a.full);
+  hang_up(reads);
+  hang_up(never);
+  pion_aio_close(io, l);
+  IS(pion_aio_shutdown(io), 0);
+  pion_aio_test_get_on(0);
+  pion_aio_test_takes(1);
+}
+#endif
 /* A thread without tasks has none to lose, so it never asks what became of them. With each message of a `Channel` between two threads it did so
  * twice, on its way through a dozen calls, and that took a third longer. What it says to one through `io` does not even come to the gate. */
 static void passes_by(fjob *j) {
@@ -5254,6 +5322,7 @@ static void test_fibers(void) {
   RUN(test_fiber_no_room(io));
 #ifdef __linux__
   RUN(test_fiber_fast_send(io));
+  if (!g_ringless) RUN(test_fiber_fast_send_told());
 #endif
   RUN(test_led_guests(io));
   RUN(test_led_again(io));

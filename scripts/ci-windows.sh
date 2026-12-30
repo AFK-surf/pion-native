@@ -30,6 +30,17 @@ STRICT="-std=c11 -O2 -Wall -Wextra -Werror"
 ALL_PKGS="gpu keyring sqlite opus aio tcp udp netwatch fs_ops audio_out updater_sys win_ops apple_network"
 PKGS=$ALL_PKGS
 
+# When CI requests C_PASSES_FETCH=1, fetch prior PR passes in parallel with unconditional Pion Round 1 work,
+# then drop GH_TOKEN before any compiler or test worker starts.
+c_passes_pid=""
+if [ "${C_PASSES_FETCH:-0}" = 1 ] && [ -n "${C_SUITE_PASSED:-}" ]; then
+  (
+    C_SUITE_PASSED="$C_SUITE_PASSED" sh "$ROOT/scripts/c-passes.sh" || echo "c-passes failed (ignored)"
+  ) >"$DIR/c-passes.log" 2>&1 &
+  c_passes_pid=$!
+fi
+unset GH_TOKEN
+
 CC=""
 for cand in /c/msys64/ucrt64/bin/gcc.exe /c/msys64/mingw64/bin/gcc.exe; do
   if [ -x "$cand" ]; then
@@ -71,16 +82,16 @@ clang_version() { "$CLANG" --version 2>/dev/null || echo no-clang; "$CLANG" -pri
 
 pkg_env() {
   case "$1" in
-    gpu) cat "$ROOT/scripts/ci-windows-msvc.cmd"; msvc_version ;;
-    opus) clang_version; msvc_version ;;
-    aio) clang_version; msvc_version ;;
+    gpu) cat "$ROOT/scripts/ci-windows-msvc.cmd" "$DIR/msvc.ver" ;;
+    opus) cat "$DIR/clang.ver" "$DIR/msvc.ver" ;;
+    aio) cat "$DIR/clang.ver" "$DIR/msvc.ver" ;;
   esac
 }
 
 passed_key() { # pkg
   (
     cd "$ROOT/packages/$1"
-    cat "$DIR/env.sum" "$DIR/script"
+    cat "$DIR/env.sum" "$DIR/script.$1"
     pkg_env "$1"
     find native -type f | LC_ALL=C sort | tr '\n' '\0' | xargs -0 sha256sum -b
   ) | sha256sum -b | cut -d ' ' -f 1
@@ -97,26 +108,152 @@ pass_holds() { # file
   [ "$age" -ge -300 ] && [ "$age" -lt 1209600 ]
 }
 
+# Compute all package keys in a single Python process (byte-for-byte identical to `script_for` + `passed_key`) to avoid
+# dozens of MSYS2 forks on Windows; falls back to the shell implementation if Python is unavailable.
+compute_passed_keys_py() {
+  local py=""
+  py=$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)
+  [ -n "$py" ] || return 1
+  "$py" -B - "$ROOT" "$DIR" "$ALL_PKGS" <<'PY'
+import hashlib, os, re, sys
+
+root, out_dir, all_pkgs_s = sys.argv[1], sys.argv[2], sys.argv[3]
+all_pkgs = all_pkgs_s.split()
+known = set(all_pkgs)
+script_path = os.path.join(root, "scripts", "ci-windows.sh")
+with open(script_path, "rb") as f:
+    raw_lines = f.read().splitlines()
+
+start_re = re.compile(rb"^ *# \{\{\{")
+end_re = re.compile(rb"^ *# \}\}\}")
+arm_re = re.compile(rb"^ *([a-z_0-9]+)\) .*;;( #.*)?$")
+
+# Validate markers once and slice per package identically to `script_for`.
+per_pkg_lines = {p: [] for p in all_pkgs}
+owner = ""
+for idx, line in enumerate(raw_lines, 1):
+    if start_re.match(line):
+        fields = line.split()
+        if owner or len(fields) != 3 or fields[2].decode("ascii", "replace") not in known:
+            sys.stderr.write(f"{script_path}:{idx}: bad package marker\n")
+            sys.exit(2)
+        owner = fields[2].decode("ascii")
+        continue
+    if end_re.match(line):
+        if not owner:
+            sys.stderr.write(f"{script_path}:{idx}: no package part to close\n")
+            sys.exit(2)
+        owner = ""
+        continue
+    if owner:
+        per_pkg_lines[owner].append(line)
+        continue
+    if line.startswith(b"ALL_PKGS="):
+        continue
+    m = arm_re.match(line)
+    if m:
+        arm_pkg = m.group(1).decode("ascii")
+        if arm_pkg in known:
+            per_pkg_lines[arm_pkg].append(line)
+            continue
+    for p in all_pkgs:
+        per_pkg_lines[p].append(line)
+if owner:
+    sys.stderr.write(f"{script_path}:{len(raw_lines)}: package part is not closed\n")
+    sys.exit(2)
+
+def slurp(p):
+    with open(p, "rb") as f:
+        return f.read()
+
+env_sum = slurp(os.path.join(out_dir, "env.sum"))
+msvc_ver = slurp(os.path.join(out_dir, "msvc.ver"))
+clang_ver = slurp(os.path.join(out_dir, "clang.ver"))
+msvc_cmd = slurp(os.path.join(root, "scripts", "ci-windows-msvc.cmd"))
+
+for pkg in all_pkgs:
+    h = hashlib.sha256()
+    h.update(env_sum)
+    h.update(b"\n".join(per_pkg_lines[pkg]) + b"\n")
+    if pkg == "gpu":
+        h.update(msvc_cmd)
+        h.update(msvc_ver)
+    elif pkg in ("opus", "aio"):
+        h.update(clang_ver)
+        h.update(msvc_ver)
+    pkg_dir = os.path.join(root, "packages", pkg)
+    native_dir = os.path.join(pkg_dir, "native")
+    rels = []
+    for dp, _, fns in os.walk(native_dir):
+        for fn in fns:
+            full = os.path.join(dp, fn)
+            if os.path.isfile(full) or os.path.islink(full):
+                rel = os.path.relpath(full, pkg_dir).replace("\\", "/")
+                rels.append(rel.encode("utf-8"))
+    rels.sort()
+    for rel_b in rels:
+        fh = hashlib.sha256()
+        with open(os.path.join(pkg_dir, rel_b.decode("utf-8")), "rb") as ff:
+            while True:
+                chunk = ff.read(65536)
+                if not chunk:
+                    break
+                fh.update(chunk)
+        h.update(fh.hexdigest().encode("ascii") + b" *" + rel_b + b"\n")
+    with open(os.path.join(out_dir, f"key.{pkg}"), "wb") as kf:
+        kf.write(f"{pkg}-{h.hexdigest()}\n".encode("ascii"))
+PY
+}
+
 # Drops from PKGS every package with a recorded pass, and lists the keys to record in $DIR/keys.
 reuse_passed() {
   mkdir -p "$C_SUITE_PASSED"
-  local file pkg key now left=""
+  local file pkg key now left="" key_pids=""
+  # Probe shared compiler/SDK versions once in parallel and hash all packages while c-passes.sh fetches.
+  (suite_env | sha256sum -b >"$DIR/env.sum") &
+  local p_env=$!
+  (msvc_version >"$DIR/msvc.ver") &
+  local p_msvc=$!
+  (clang_version >"$DIR/clang.ver") &
+  local p_clang=$!
+  wait "$p_env" "$p_msvc" "$p_clang"
+  if ! compute_passed_keys_py; then
+    for pkg in $PKGS; do
+      (
+        script_for "$pkg" >"$DIR/script.$pkg" || exit 2
+        printf '%s\n' "$pkg-$(passed_key "$pkg")" >"$DIR/key.$pkg"
+      ) &
+      key_pids="$key_pids $!"
+    done
+    for pid in $key_pids; do wait "$pid" || exit 2; done
+  fi
+  if [ -n "$c_passes_pid" ]; then
+    wait "$c_passes_pid" || true
+    c_passes_pid=""
+  fi
   now=$(date +%s)
   for file in "$C_SUITE_PASSED"/*; do
     if [ -f "$file" ] && ! pass_holds "$file"; then rm -f "$file"; fi
   done
-  suite_env | sha256sum -b >"$DIR/env.sum"
   : >"$DIR/keys"
+  : >"$DIR/reuse.out"
+  if [ -s "$DIR/c-passes.log" ]; then
+    cat "$DIR/c-passes.log" >>"$DIR/reuse.out"
+  fi
   for pkg in $PKGS; do
-    script_for "$pkg" >"$DIR/script" || exit 2
-    key="$pkg-$(passed_key "$pkg")"
+    read -r key <"$DIR/key.$pkg"
     if [ -f "$C_SUITE_PASSED/$key" ]; then
-      echo "same $pkg: passed before on the same inputs ($(cut -d ' ' -f 3- "$C_SUITE_PASSED/$key"))"
+      echo "same $pkg: passed before on the same inputs ($(cut -d ' ' -f 3- "$C_SUITE_PASSED/$key"))" >>"$DIR/reuse.out"
     else
       echo "$key" >>"$DIR/keys"
       left="$left $pkg"
     fi
   done
+  if [ -s "$DIR/reuse.out" ]; then
+    until mkdir "$DIR/printing" 2>/dev/null; do sleep 0.05; done
+    cat "$DIR/reuse.out"
+    rmdir "$DIR/printing"
+  fi
   PKGS=$left
 }
 
@@ -156,14 +293,6 @@ has() {
 
 mkdir -p "$DIR/todo"
 workers=0
-if [ -n "${C_SUITE_PASSED:-}" ]; then
-  C_SUITE_PASSED=$(cygpath -u "$C_SUITE_PASSED")
-  reuse_passed
-fi
-for pkg in $PKGS; do
-  : >"$DIR/todo/$pkg.all"
-done
-
 pids=""
 start_for() { # pkg name command...
   local pkg=$1
@@ -242,9 +371,14 @@ gpu() {
   done
   all $pids
   no_symbols D3D11CreateDevice "$d/pion_gpu.host.o" "$d/pion_gpu_d3d11.host.o"
-  "$CC" "$d/pion_gpu.o" "$d/pion_gpu_d3d11.o" "$d/pion_gpu_test.o" -ld3d11 -o "$d/test.exe"
-  "$CC" "$d/pion_gpu.o" "$d/pion_gpu_d3d11.o" "$d/pion_gpu_host_test_d3d11.o" -ld3d11 -o "$d/host.exe"
-  "$CC" "$d/pion_gpu.host.o" "$d/pion_gpu_d3d11.host.o" "$d/pion_gpu_host_test_d3d11.host.o" -ld3d11 -o "$d/host_only.exe"
+  pids=""
+  "$CC" "$d/pion_gpu.o" "$d/pion_gpu_d3d11.o" "$d/pion_gpu_test.o" -ld3d11 -o "$d/test.exe" &
+  pids="$pids $!"
+  "$CC" "$d/pion_gpu.o" "$d/pion_gpu_d3d11.o" "$d/pion_gpu_host_test_d3d11.o" -ld3d11 -o "$d/host.exe" &
+  pids="$pids $!"
+  "$CC" "$d/pion_gpu.host.o" "$d/pion_gpu_d3d11.host.o" "$d/pion_gpu_host_test_d3d11.host.o" -ld3d11 -o "$d/host_only.exe" &
+  pids="$pids $!"
+  all $pids
 
   export PION_GPU_REQUIRE_DEVICE=1
   "$d/test.exe"
@@ -327,10 +461,14 @@ opus_msvc() {
 }
 
 opus_external() {
-  local n=packages/opus/native
+  local n=packages/opus/native pids="" unit
   local inc="-I$n/vendor/include -I$n/vendor/celt -I$n/vendor/silk -I$n/vendor/silk/float"
   for unit in celt silk opus; do
-    "$CC" -std=c11 -O2 $inc -DPION_OPUS_EXTERNAL -c "$n/pion_opus_$unit.c" -o "$DIR/opus-external-$unit.o"
+    "$CC" -std=c11 -O2 $inc -DPION_OPUS_EXTERNAL -c "$n/pion_opus_$unit.c" -o "$DIR/opus-external-$unit.o" &
+    pids="$pids $!"
+  done
+  all $pids
+  for unit in celt silk opus; do
     no_symbols '(opus|celt|silk)_' "$DIR/opus-external-$unit.o"
   done
 }
@@ -361,30 +499,52 @@ aio_msvc_build() { # its tasks go from thread to thread, which the optimizer may
 
 aio_pion_build() {
   PATH="${CC%/*}:$PATH" # for pionc, which calls the C compiler by name
-  local one pids=""
-  pionc test --no-run --json packages/aio # the C part is compiled once, before the others want it
-  for one in threads fibers least; do
-    pionc build -o "$DIR/aio-$one.exe" "packages/aio/e2e/$one" &
-    pids="$pids $!"
-  done
+  local pids=""
+  # Run `pionc test --no-run` alongside `least -> threads + fibers` so neither waits behind the other's full link.
+  pionc test --no-run --json packages/aio &
+  pids="$pids $!"
+  (
+    pionc build -o "$DIR/aio-least.exe" packages/aio/e2e/least
+    local one sub=""
+    for one in threads fibers; do
+      pionc build -o "$DIR/aio-$one.exe" "packages/aio/e2e/$one" &
+      sub="$sub $!"
+    done
+    all $sub
+  ) &
+  pids="$pids $!"
   all $pids
 }
 
 aio_msvc_pion_build() {
   export PATH="${CLANG%/*}:$PATH" CC=clang
-  local one
-  for one in fibers least; do # `lld-link` reads `LINK`, and so leaves in what the functions are called: `fibers` asks for that
-    LINK=-DEBUG:SYMTAB pionc build -o "$DIR/aio-msvc-$one.exe" "packages/aio/e2e/$one"
-  done
-  cp -r packages/aio/e2e/least "$DIR/link-least"
-  sed -i "s|\"\.\./\.\.\"|\"$(cygpath -m "$ROOT/packages/aio")\"|" "$DIR/link-least/pion.toml"
-  printf '\n[link.amd64_win]\nflags = ["-fuse-ld=link"]\n' >>"$DIR/link-least/pion.toml"
-  pionc build -o "$DIR/aio-link-least.exe" "$DIR/link-least"
+  local pids=""
+  # `lld-link` reads `LINK`, and so leaves in what the functions are called: `fibers` asks for that.
+  # Warm clang's `pion_aio.c` in CAS with tiny `least` first, then build `fibers` and `link-least` in parallel.
+  LINK=-DEBUG:SYMTAB pionc build -o "$DIR/aio-msvc-least.exe" packages/aio/e2e/least
+  LINK=-DEBUG:SYMTAB pionc build -o "$DIR/aio-msvc-fibers.exe" packages/aio/e2e/fibers &
+  pids="$pids $!"
+  (
+    cp -r packages/aio/e2e/least "$DIR/link-least"
+    sed -i "s|\"\.\./\.\.\"|\"$(cygpath -m "$ROOT/packages/aio")\"|" "$DIR/link-least/pion.toml"
+    printf '\n[link.amd64_win]\nflags = ["-fuse-ld=link"]\n' >>"$DIR/link-least/pion.toml"
+    pionc build -o "$DIR/aio-link-least.exe" "$DIR/link-least"
+  ) &
+  pids="$pids $!"
+  all $pids
 }
 
-threep_gpu_pion_build() {
+# Pure WARP GPU tests (no sockets/timers/ports), so build and run once in Round 1 instead of adding Round 2 contention.
+threep_gpu_pion() {
+  local out
   PATH="${CC%/*}:$PATH"
-  pionc test --locked --no-run --json --package threep_gpu .
+  out=$(pionc test --locked --json --package threep_gpu .) || { printf '%s\n' "$out"; return 1; }
+  printf '%s\n' "$out"
+  case "$out" in *'"ok":true'*) ;; *) return 1 ;; esac
+  case "$out" in *'"failed":0'*) ;; *) return 1 ;; esac
+  case "$out" in *'"deps_skipped":0'*) ;; *) return 1 ;; esac
+  case "$out" in *'"total":0'*) echo "threep_gpu: ran 0 tests" >&2; return 1 ;; esac
+  case "$out" in *'"pkg":"threep_gpu"'*) ;; *) echo "threep_gpu: missing pkg in JSON" >&2; return 1 ;; esac
 }
 
 # The packages of Seep use what differs on Windows of `udp`, `fs_ops`, `netwatch` and `sqlite`. A check compiles no C.
@@ -409,6 +569,23 @@ updater_sys_build() {
 }
 # }}}
 
+# Start unconditional Pion checks/builds immediately so they overlap with c-passes.sh and passed-key hashing.
+start seep-check seep_check
+start threep-gpu-pion threep_gpu_pion
+start aio-pion-build aio_pion_build
+start aio-msvc-pion-build aio_msvc_pion_build
+
+if [ -n "${C_SUITE_PASSED:-}" ]; then
+  C_SUITE_PASSED=$(cygpath -u "$C_SUITE_PASSED")
+  reuse_passed
+elif [ -n "$c_passes_pid" ]; then
+  wait "$c_passes_pid" || true
+  c_passes_pid=""
+fi
+for pkg in $PKGS; do
+  : >"$DIR/todo/$pkg.all"
+done
+
 short_needed=0
 last_needed=0
 # {{{ gpu
@@ -418,10 +595,6 @@ if has gpu; then
   package_submitted gpu
 fi
 # }}}
-start aio-pion-build aio_pion_build
-start aio-msvc-pion-build aio_msvc_pion_build
-start threep-gpu-pion-build threep_gpu_pion_build
-start seep-check seep_check
 # {{{ aio
 if has aio; then
   last_needed=1
@@ -510,27 +683,16 @@ aio_pion() {
   "$DIR/aio-threads.exe" | tee "$DIR/aio-threads.txt"
   tr -d '\r' <"$DIR/aio-threads.txt" | grep '^iocp: ok' >/dev/null
   "$DIR/aio-least.exe" # fails where a program may not have `Fibers`
-  sh packages/aio/e2e/fibers/run.sh "$DIR/aio-fibers"
 }
 
-aio_msvc_pion() {
+# Run the two 10-process `e2e/fibers/run.sh` suites back-to-back instead of overlapping 20 sub-processes on 4 vCPUs.
+aio_fibers_pion() {
   local status=0
   "$DIR/aio-link-least.exe" || status=$?
   [ "$status" = 2 ] # `link.exe` has no `--wrap`: there are no `Fibers`, and the program has to be told
   "$DIR/aio-msvc-least.exe"
   sh packages/aio/e2e/fibers/run.sh "$DIR/aio-msvc-fibers"
-}
-
-threep_gpu_pion() {
-  local out
-  PATH="${CC%/*}:$PATH"
-  out=$(pionc test --locked --json --package threep_gpu .) || { printf '%s\n' "$out"; return 1; }
-  printf '%s\n' "$out"
-  case "$out" in *'"ok":true'*) ;; *) return 1 ;; esac
-  case "$out" in *'"failed":0'*) ;; *) return 1 ;; esac
-  case "$out" in *'"deps_skipped":0'*) ;; *) return 1 ;; esac
-  case "$out" in *'"total":0'*) echo "threep_gpu: ran 0 tests" >&2; return 1 ;; esac
-  case "$out" in *'"pkg":"threep_gpu"'*) ;; *) echo "threep_gpu: missing pkg in JSON" >&2; return 1 ;; esac
+  sh packages/aio/e2e/fibers/run.sh "$DIR/aio-fibers"
 }
 
 short() {
@@ -573,20 +735,17 @@ fi
 # }}}
 # {{{ aio
 aio_msvc() { # what another compiler may do wrong: tasks that go from thread to thread, and where each one waits
-  PION_AIO_ONLY="2 cores" "$DIR/aio-msvc.exe"
-  PION_AIO_ONLY=held "$DIR/aio-msvc.exe"
-  PION_AIO_ONLY=tasks "$DIR/aio-msvc.exe"
+  PION_AIO_ONLY="2 cores,held,tasks" "$DIR/aio-msvc.exe" "$(cygpath -m "$DIR/aio-msvc-shared")"
 }
 if has aio; then
-  # Its tests mostly wait, so three programs share them (`is_mine` in `pion_aio_test.c`).
-  mkdir "$DIR/aio-shared"
-  for one in 1 2 3; do start_for aio "aio-$one" "$DIR/aio.exe" "$(cygpath -m "$DIR/aio-shared")"; done
-  start_for aio aio-msvc aio_msvc
+  # Its tests mostly wait, so parallel programs share them (`is_mine` in `pion_aio_test.c`).
+  mkdir "$DIR/aio-shared" "$DIR/aio-msvc-shared"
+  for one in 1 2 3 4; do start_for aio "aio-$one" "$DIR/aio.exe" "$(cygpath -m "$DIR/aio-shared")"; done
+  for one in 1 2; do start_for aio "aio-msvc-$one" aio_msvc; done
 fi
 # }}}
 start aio-pion aio_pion
-start aio-msvc-pion aio_msvc_pion
-start threep-gpu-pion threep_gpu_pion
+start aio-fibers-pion aio_fibers_pion
 if [ "$short_needed" = 1 ]; then
   start udp-netwatch-audio_out-fs_ops short
 fi

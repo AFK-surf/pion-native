@@ -5246,100 +5246,108 @@ static void test_fibers_by_turns(int64_t io) {
   RUN(test_fiber_among_pairs(io, 16, 0));
 }
 static void test_locks_of_one(int64_t io);
-static void test_fibers(void) {
-  RUN(test_fiber_held_before(0)); /* even before the first Io */
+static void test_fibers_part(int part) {
+#ifdef _WIN32
+  int fds = count_fds();
+#endif
+  if (part == 0) RUN(test_fiber_held_before(0)); /* even before the first Io */
   int64_t io = pion_aio_open(PION_AIO_FIBERS, 1000);
   int handles = pion_aio_test_open_handles();
 #ifndef _WIN32
   int fds = count_fds();
 #endif
   CHECK(io > 0);
+  if (part == 0) {
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
-  RUN(test_fiber_told(io));
+    RUN(test_fiber_told(io));
 #endif
-  RUN(test_fiber_busy(io));
-  char why[96];
-  IS(pion_aio_reason(io, why, 95) > 0, g_ringless);
+    RUN(test_fiber_busy(io));
+    char why[96];
+    IS(pion_aio_reason(io, why, 95) > 0, g_ringless);
 #ifdef __x86_64__
-  RUN(test_fiber_goes_along(io));
+    RUN(test_fiber_goes_along(io));
 #endif
-  RUN(test_fiber_ended());
-  RUN(test_fiber_rung(io));
+    RUN(test_fiber_ended());
+    RUN(test_fiber_rung(io));
 #ifdef _WIN32
-  RUN(test_fiber_readers(io));
-  test_notes(io);
-  BY_AFD(RUN(test_fiber_ended()); RUN(test_fiber_ends_there(io)); RUN(test_fiber_both_ways(io)); RUN(test_fiber_takes_back(io)); RUN(test_fiber_readers(io)));
+    RUN(test_fiber_readers(io));
+    test_notes(io);
+    BY_AFD(RUN(test_fiber_ended()); RUN(test_fiber_ends_there(io)); RUN(test_fiber_both_ways(io)); RUN(test_fiber_takes_back(io)); RUN(test_fiber_readers(io)));
 #endif
-  RUN(test_fiber_memory(io));
-  RUN(test_fiber_cancel_late(io));
-  RUN(test_fiber_held_before(io));
-  RUN(test_fiber_held_across(io));
-  RUN(test_fiber_lock_again(io, 0));
-  RUN(test_fiber_lock_again(io, 31));
-  test_locks_of_one(io);
-  RUN(test_fiber_sleep(io));
+    RUN(test_fiber_memory(io));
+    RUN(test_fiber_cancel_late(io));
+    RUN(test_fiber_held_before(io));
+    RUN(test_fiber_held_across(io));
+    RUN(test_fiber_lock_again(io, 0));
+    RUN(test_fiber_lock_again(io, 31));
+    test_locks_of_one(io);
+  } else if (part == 1) {
+    RUN(test_fiber_sleep(io));
 #ifdef __APPLE__
-  RUN(test_in_time(io));
+    RUN(test_in_time(io));
 #endif
-  RUN(test_fiber_rounding(io));
+    RUN(test_fiber_rounding(io));
 #ifdef __x86_64__
-  RUN(test_fiber_traps(io));
+    RUN(test_fiber_traps(io));
 #endif
-  RUN(test_fiber_full_ring(io));
-  RUN(test_fiber_time_among_busy(io));
-  RUN(test_fiber_pair_at_end(io));
-  RUN(test_fiber_files(io));
-  RUN(test_fiber_same(io));
-  RUN(test_fiber_left(io));
-  RUN(test_fiber_fair(io, 100));
-  RUN(test_fiber_fair(io, 300));
-  RUN(test_fiber_fair_times(io));
-  RUN(test_fiber_fair_late(io));
-  if (!TSAN && !LINUX_HAS_IT) test_fibers_alone(io);
-  if (!TSAN && !g_again) test_fibers_by_turns(io);
-  RUN(test_fiber_channels(io));
-  if (!g_again && !LINUX_HAS_IT) ALWAYS(test_chan(io));
-  RUN(test_fiber_door(io));
+    RUN(test_fiber_full_ring(io));
+    RUN(test_fiber_time_among_busy(io));
+    RUN(test_fiber_pair_at_end(io));
+    RUN(test_fiber_files(io));
+    RUN(test_fiber_same(io));
+    RUN(test_fiber_left(io));
+    RUN(test_fiber_fair(io, 100));
+    RUN(test_fiber_fair(io, 300));
+    RUN(test_fiber_fair_times(io));
+    RUN(test_fiber_fair_late(io));
+    if (!TSAN && !LINUX_HAS_IT) test_fibers_alone(io);
+    if (!TSAN && !g_again) test_fibers_by_turns(io);
+  } else if (part == 2) {
+    RUN(test_fiber_channels(io));
+    if (!g_again && !LINUX_HAS_IT) ALWAYS(test_chan(io));
+    RUN(test_fiber_door(io));
 #ifdef __linux__
-  if (g_ringless) RUN(test_fiber_deaf(io));
+    if (g_ringless) RUN(test_fiber_deaf(io));
 #endif
-  RUN(test_fiber_door_busy(io));
-  RUN(test_fiber_nested_cancel(io));
-  RUN(test_fiber_cancels(io));
+    RUN(test_fiber_door_busy(io));
+    RUN(test_fiber_nested_cancel(io));
+    RUN(test_fiber_cancels(io));
 #ifdef __APPLE__
-  RUN(test_fiber_cancel_in_full(io));
-  RUN(test_fiber_left_before(io));
+    RUN(test_fiber_cancel_in_full(io));
+    RUN(test_fiber_left_before(io));
 #endif
-  RUN(test_fiber_calls(io));
-  RUN(test_transfer());
-  RUN(test_kept_first(pion_aio_open(PION_AIO_FIBERS, 1000)));
-  RUN(test_share(io));
-  RUN(test_fiber_let_go(io));
-  if (!g_again) ALWAYS(test_releases(io));
+    RUN(test_fiber_calls(io));
+    RUN(test_transfer());
+    RUN(test_kept_first(pion_aio_open(PION_AIO_FIBERS, 1000)));
+    RUN(test_share(io));
+    RUN(test_fiber_let_go(io));
+    if (!g_again) ALWAYS(test_releases(io));
 #if !defined(__SANITIZE_THREAD__) && !defined(_WIN32)
-  if (!g_again) RUN(test_released_locked());
+    if (!g_again) RUN(test_released_locked());
 #endif
-  RUN(test_fiber_slots_closing());
-  for (int i = 0; i < 4; i++) RUN(test_record_pinned(i & 1, i >> 1));
-  if (!g_again) RUN(test_trays_left());
-  RUN(test_trays_gone());
-  RUN(test_own(io));
-  RUN(test_own_outside(io));
-  RUN(test_own_body(io));
-  RUN(test_fiber_scope(io));
-  if (!g_again) RUN(test_fiber_scope_shared(io));
-  RUN(test_fiber_batches(io));
-  RUN(test_fiber_batch_alone(io));
-  test_sends(io, FIBER);
-  RUN(test_fiber_short(io));
-  RUN(test_fiber_no_room(io));
+    RUN(test_fiber_slots_closing());
+    for (int i = 0; i < 4; i++) RUN(test_record_pinned(i & 1, i >> 1));
+    if (!g_again) RUN(test_trays_left());
+    RUN(test_trays_gone());
+  } else {
+    RUN(test_own(io));
+    RUN(test_own_outside(io));
+    RUN(test_own_body(io));
+    RUN(test_fiber_scope(io));
+    if (!g_again) RUN(test_fiber_scope_shared(io));
+    RUN(test_fiber_batches(io));
+    RUN(test_fiber_batch_alone(io));
+    test_sends(io, FIBER);
+    RUN(test_fiber_short(io));
+    RUN(test_fiber_no_room(io));
 #ifdef __linux__
-  RUN(test_fiber_fast_send(io));
-  if (!g_ringless) RUN(test_fiber_fast_send_told());
+    RUN(test_fiber_fast_send(io));
+    if (!g_ringless) RUN(test_fiber_fast_send_told());
 #endif
-  RUN(test_led_guests(io));
-  RUN(test_led_again(io));
-  RUN(test_fiber_no_stack());
+    RUN(test_led_guests(io));
+    RUN(test_led_again(io));
+    RUN(test_fiber_no_stack());
+  }
   IS(g_held, 0);
   IS(pion_aio_test_owned(), 0);
   IS(pion_aio_test_open_handles(), handles);
@@ -5347,12 +5355,23 @@ static void test_fibers(void) {
   IS(count_fds(), fds);
 #endif
   IS(pion_aio_shutdown(io), 0);
-  RUN(test_fiber_hands());
-  if (!LINUX_HAS_IT) RUN(test_fiber_gives_back());
+  if (part == 3) {
+    RUN(test_fiber_hands());
+    if (!LINUX_HAS_IT) RUN(test_fiber_gives_back());
+  }
+  no_stacks(); /* on Windows wait for stall_watch to exit so the next section does not count its thread handle */
 #ifdef _WIN32
+  int still_open;
+  for (int i = 0; (still_open = count_fds()) > fds && i < 2000; i++) nap(1);
+  IS(still_open, fds);
   RUN(test_notes_over());
 #endif
 }
+#ifndef _WIN32
+static void test_fibers(void) {
+  for (int part = 0; part < 4; part++) test_fibers_part(part);
+}
+#endif
 /* ---- More than one core ---- */
 int32_t pion_aio_test_here(int32_t what);
 enum { HERE_IDLE, HERE_LOOKS, HERE_DOZES, HERE_HAND, HERE_RING, HERE_PACE, HERE_SLOW, HERE_TALKS, HERE_GAVE_UP, HERE_LACKS, HERE_FRESH, HERE_TAKEN, HERE_ASLEEP, HERE_LASTS, HERE_NTH, HERE_USED };
@@ -7697,7 +7716,7 @@ static void test_cores_of_two(int64_t io) {
   RUN(test_woken_last_guest(io));
   test_led_of_two(io);
 }
-static void test_cores_all(int64_t io) {
+static void test_cores_all_1(int64_t io) {
   RUN(test_cores_busy(io));
   RUN(test_cores_guests(io));
   RUN(test_cores_guest_idle(io));
@@ -7743,6 +7762,8 @@ static void test_cores_all(int64_t io) {
   test_sends(io, FIBER);
   RUN(test_soft(io));
   ALWAYS(test_chan_answers(io));
+}
+static void test_cores_all_2(int64_t io) {
   if (g_again) return; /* the rest is among the tasks themselves */
   RUN(test_records_few(pion_aio_open(PION_AIO_FIBERS, 1000), g_cores, 1));
   RUN(test_trays_below());
@@ -7795,20 +7816,27 @@ static void test_cores_all(int64_t io) {
   RUN(test_cores_stacks(io));
 }
 /* With a sanitizer what two cores do as four do runs with four alone: there are more threads that share it. */
-static void test_cores(int32_t cores) {
+static void test_cores_part(int32_t cores, int part) {
+  int run_all = cores > TIMES(1, 2);
+  if (part == 0 && cores != 2) return;
+  if (part > 0 && !run_all) return;
   g_cores = cores;
   int fds = count_fds();
   int64_t io = pion_aio_open(PION_AIO_FIBERS, 1000);
   int handles = pion_aio_test_open_handles();
   CHECK(io > 0);
-  if (cores == 2) test_cores_of_two(io);
-  if (cores > TIMES(1, 2)) test_cores_all(io);
+  if (part == 0) test_cores_of_two(io);
+  else if (part == 1) test_cores_all_1(io);
+  else test_cores_all_2(io);
   IS(g_held, 0);
   IS(pion_aio_test_owned(), 0);
   IS(pion_aio_test_open_handles(), handles);
   IS(pion_aio_shutdown(io), 0);
-  if (!g_again) RUN(test_woken_no_stack());
-  if (!g_again) RUN(test_cores_no_stack());
+  if (!g_again && (part == 2 || (part == 0 && !run_all))) {
+    RUN(test_woken_no_stack());
+    RUN(test_cores_no_stack());
+  }
+  no_stacks();
   int still_open;
   for (int i = 0; (still_open = count_fds()) > fds && i < 2000; i++) nap(1); /* as in `test_fiber_gives_back` */
   IS(still_open, fds);
@@ -7818,6 +7846,15 @@ static void test_cores(int32_t cores) {
 #endif
   g_cores = 1;
 }
+#ifndef _WIN32
+static void test_cores(int32_t cores) {
+  if (cores == 2) test_cores_part(cores, 0);
+  if (cores > TIMES(1, 2)) {
+    test_cores_part(cores, 1);
+    test_cores_part(cores, 2);
+  }
+}
+#endif
 #ifdef __linux__
 /* Where io_uring is as old as Linux 5.15 has it, or an epoll set is only asked in whole milliseconds, as before Linux 5.11. */
 static void test_fibers_old(void) {

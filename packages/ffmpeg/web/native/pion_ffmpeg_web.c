@@ -5538,8 +5538,12 @@ static int copy_video(job_t *j, AVPacket *p) {
     AVRational tb = c->video->time_base;
     int64_t from = av_rescale_q(c->run_from_us, US, tb);
     if (p->pts == c->first_pts && (!c->has_head_bridge || c->video_dts == AV_NOPTS_VALUE)) {
-        p->duration += p->pts - c->from_pts;
+        const int64_t early = p->pts - c->from_pts;
+        p->duration += early;
         p->pts = c->from_pts;
+        // The first of all is decoded earlier too. FFmpeg takes the time from the first to the last that is decoded for the length of
+        // the pictures, and would leave out the last ones of this film.
+        p->dts = c->video_dts != AV_NOPTS_VALUE || p->dts == AV_NOPTS_VALUE ? p->dts : av_sat_sub64(p->dts, early);
     }
     int64_t pts = av_rescale_q(p->pts - c->from_pts, in->time_base, tb);
     int64_t dts = p->dts == AV_NOPTS_VALUE ? p->dts : av_rescale_q(p->dts - c->from_pts, in->time_base, tb);

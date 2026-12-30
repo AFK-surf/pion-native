@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { after, before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -268,6 +268,24 @@ test('pictures that begin a little after the sound are copied, the first one sho
   }
   const late = await plan('closed264-behind.mkv', edit([[0, 501_000], [981_000, END]]));
   assert.equal(late.possible, true, JSON.stringify(late));
+});
+
+test('an AVI does not say when a picture is shown, and those that lie there in another order still come where they belong', async () => {
+  for (const name of Object.keys(SAMPLES)) {
+    const file = `${name}.avi`;
+    await ffmpeg('-i', at(`${name}.mp4`), '-c', 'copy', at(file));
+    // All are shown later than in the MP4, by as many as a decoder holds back. The first one is on screen until then.
+    const later = (await streams(at(file))).video.has_b_frames * 40_000;
+    assert.ok(later > 0, file);
+    const whole = await exported(file, {}, {}, NO_NEW_ONES);
+    assert.deepEqual([whole.copied, whole.fellBack], [true, null], file);
+    await shows(whole.path, await expected(name, [[0, END]]), file, 0.0011, later / 1e6);
+    if (!name.startsWith('closed')) continue;
+    const parts = [[480_000, 960_000], [1_440_000, END], [480_000, 1_440_000]];
+    const cut = await exported(file, edit(parts.map(([from, until]) => [from + later, until + later])), {}, NO_NEW_ONES);
+    assert.deepEqual([cut.copied, cut.fellBack], [true, null], `${file}, cut`);
+    await shows(cut.path, await expected(name, parts), `${file}, cut`, 0.0011);
+  }
 });
 
 async function beeps(path) {
@@ -2696,13 +2714,15 @@ function expectedNumberedFrames(parts, fps = 30) {
 }
 
 /** Exports single or joined clips and verifies exact container packet count, FFmpeg-decoded frame count, every burned-in frame number, t=0 start, and remux. */
-async function exportAndVerifyNumbered(fileNames, editSpec, { expectCopied = true, expectFrames, width = 640, height = 360, strictNull = true, label }) {
-  const r = await page.run(async ({ fileNames, editSpec }) => {
+async function exportAndVerifyNumbered(fileNames, editSpec, { expectCopied = true, expectFrames, width = 640, height = 360, strictNull = true, titles = [], label }) {
+  const r = await page.run(async ({ fileNames, editSpec, titles }) => {
     const opened = await Promise.all(fileNames.map(load));
+    const image = await createImageBitmap(new ImageData(new Uint8ClampedArray(8 * 8 * 4).fill(255), 8));
+    const more = { overlays: titles.map(([fromUs, untilUs]) => ({ image, x: 0.6, y: 0.6, width: 0.3, height: 0.3, fromUs, untilUs })) };
     const target = opened.length === 1 ? opened[0] : engine.join(Object.fromEntries(opened.map((m, i) => [i + 1, m])));
     try {
-      const p = await target.plan(editSpec);
-      const { file, ...done } = await target.export(editSpec, { sink: 'memory' });
+      const p = await target.plan(editSpec, more);
+      const { file, ...done } = await target.export(editSpec, { sink: 'memory', ...more });
       const b64 = await new Promise((resolve) => {
         const fr = new FileReader();
         fr.onload = () => resolve(fr.result.slice(fr.result.indexOf(',') + 1));
@@ -2713,7 +2733,7 @@ async function exportAndVerifyNumbered(fileNames, editSpec, { expectCopied = tru
       if (opened.length > 1) await target.close();
       await Promise.all(opened.map((m) => m.close()));
     }
-  }, { fileNames, editSpec });
+  }, { fileNames, editSpec, titles });
   const outPath = at(`num-out-${++made}.mp4`);
   await writeFile(outPath, Buffer.from(r.b64, 'base64'));
   assert.equal(r.copied, expectCopied, `${label}: copied=${r.copied} fellBack=${r.fellBack} plan=${JSON.stringify(r.plan)}`);
@@ -2951,6 +2971,46 @@ test('copy and smart-cut matrix: exact decoded frame count and burned-in frame n
       expectCopied: true, strictNull: false, label: `bframe-subhalf-tail-${tag}`,
     });
     assert.ok(out.decoded.length >= 145, `${tag}: unexpected decoded count ${out.decoded.length}`);
+  }
+});
+
+test('an AVI with B pictures can be cut at any of them, and only those around the cut are made anew', async () => {
+  await makeNumberedH264(at('num-b3-as-mp4.mp4'), { fileId: 3, frames: 240, gop: 60, bf: 3, audioHz: 520 });
+  await ffmpeg('-i', at('num-b3-as-mp4.mp4'), '-c', 'copy', at('num-b3.avi'));
+  const later = 2e6 / 30; // a decoder holds back two; see above
+  for (const [label, ...parts] of [
+    ['whole', [0, 8e6 + later]],
+    ['from a key picture on', [2e6 + later, 5e6]],
+    ['from another one on', [1.3e6, 5.5e6]],
+    ['to the last one', [3.1e6, 8e6 + later]],
+    ['three parts', [0, 1.7e6], [6.5e6, 8e6 + later], [3.1e6, 4.6e6]],
+  ]) {
+    const out = await exportAndVerifyNumbered(['num-b3.avi'], edit(parts), {
+      expectCopied: true, expectFrames: expectedNumberedFrames(parts.map(([from, until]) => [3, Math.max(0, from - later), until - later])), label: `AVI, ${label}`,
+    });
+    assert.ok(out.plan.encodedUs < 3e6, `AVI, ${label}: ${JSON.stringify(out.plan)}`);
+    if (label !== 'whole') continue;
+    // What was made says of each picture when it is shown, and is copied as well.
+    await exportAndVerifyNumbered([basename(out.path)], {}, { expectCopied: true, expectFrames: expectedNumberedFrames([[3, 0, 8e6]]), label: 'the MP4 made of the AVI' });
+  }
+});
+
+test('an AVI with B pictures keeps those that no title lies over, and all of them where they belong', async () => {
+  await makeNumberedH264(at('num-title-as-mp4.mp4'), { fileId: 3, frames: 240, gop: 60, bf: 3, audioHz: 520 });
+  await ffmpeg('-i', at('num-title-as-mp4.mp4'), '-c', 'copy', '-bsf:v', 'h264_mp4toannexb', '-tag:v', 'H264', at('num-title.avi')); // start codes, as most programs write it
+  const later = 2e6 / 30;
+  const first = Array.from({ length: 2 }, () => ({ fileId: 3, frameIdx: 0 })); // shown from the beginning on, not from its own time on
+  for (const [label, titles, held, ...parts] of [
+    ['in the middle', [[3e6, 5e6]], [], [0, 8e6 + later]],
+    ['at the beginning', [[0, 1e6]], first, [0, 8e6 + later]],
+    ['at the end', [[6.5e6, 8e6 + later]], [], [0, 8e6 + later]],
+    ['two, and cut', [[0.2e6, 0.6e6], [5e6, 5.4e6]], [], [1.3e6, 8e6 + later]],
+  ]) {
+    const out = await exportAndVerifyNumbered(['num-title.avi'], edit(parts), {
+      titles, expectFrames: [...held, ...expectedNumberedFrames(parts.map(([from, until]) => [3, Math.max(0, from - later), until - later]))], label: `AVI with a title, ${label}`,
+    });
+    assert.equal(out.patch, true, label);
+    assert.ok(out.plan.encodedUs < 5e6, `${label}: ${JSON.stringify(out.plan)}`);
   }
 });
 

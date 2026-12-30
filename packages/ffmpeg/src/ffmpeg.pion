@@ -2753,7 +2753,7 @@ pub let NO_PURPOSE : Int = -10127
 pub let COPY_CONTAINER : Int = -10041
 /// Nothing of the input lies in the clip's range; or a file of nothing but subtitles has none that shows text.
 pub let COPY_EMPTY : Int = -10042
-/// The input's packets lack the times a copy needs (raw streams, AVI with B-frames).
+/// The input's packets lack the times a copy needs (raw streams, MPEG-4 and MPEG-2 with B-frames in AVI).
 pub let COPY_NO_TIMES : Int = -10043
 /// `Clip.hide_before_start` or `index_first` with an output that is neither MP4 nor MOV.
 pub let COPY_MP4_ONLY : Int = -10044

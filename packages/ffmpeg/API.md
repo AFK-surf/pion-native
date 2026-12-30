@@ -427,7 +427,7 @@ Nothing of the input lies in the clip's range; or a file of nothing but subtitle
 pub let COPY_NO_TIMES : Int = -10043
 ```
 
-The input's packets lack the times a copy needs (raw streams, AVI with B-frames).
+The input's packets lack the times a copy needs (raw streams, MPEG-4 and MPEG-2 with B-frames in AVI).
 
 ### `COPY_MP4_ONLY`
 

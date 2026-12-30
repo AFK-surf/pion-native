@@ -291,26 +291,16 @@ static int has_more(const reader_t *r) {
         (r->seen_next == r->seen.n && (r->seen_err < 0 || r->seen_lost != 0))) {
         return 1;
     }
-    return can_peek_now(r);
+    return avi_is_ready(r) || can_peek_now(r);
 }
 
 // Whether one more packet may come without waiting: only what is not in the demuxer's buffer yet has to be there.
 static int has_next(const reader_t *r) {
-    if (r->feed == NULL && r->parts == NULL) {
+    if ((r->feed == NULL && r->parts == NULL) || avi_is_ready(r)) {
         return 1;
     }
     int64_t enough = r->largest + COPY_HELD_EACH - (r->io->buf_end - r->io->buf_ptr);
     return enough <= 0 || (r->feed != NULL ? feed_has(r->feed, r->mem_pos, enough) : parts_has(r->parts));
-}
-
-// Puts a packet behind those that wait from `*next` on: room for more is where the taken ones were.
-static int put_behind(packets_t *q, int *next, AVPacket *pkt) {
-    if (q->n == q->cap && *next > q->n / 2) {
-        q->n -= *next;
-        memmove(q->at, q->at + *next, (size_t)q->n * sizeof(*q->at));
-        *next = 0;
-    }
-    return put_last(q, pkt);
 }
 
 // Keeps a packet of a picture until `reader_next` takes it.
@@ -321,18 +311,23 @@ static int put_aside(reader_t *r, AVPacket *pkt) {
     return rc;
 }
 
-// One more packet for `read_on`, or in `seen_err`/`seen_lost` why there is none. 0, or no memory.
-static int read_ahead(reader_t *r) {
+// One more packet for `read_on`, or in `seen_err`/`seen_lost` why there is none. 0, no memory, or without `wait` EAGAIN: more of the
+// input has to come first.
+static int read_ahead(reader_t *r, int wait) {
     AVPacket *pkt = av_packet_alloc();
     int rc = pkt == NULL ? AVERROR(ENOMEM) : 0;
     if (rc == 0) {
         int32_t had_lost = r->lost;
+        r->no_wait = !wait;
         int got = read_wanted(r, pkt);
+        r->no_wait = 0;
         if (had_lost == 0 && r->lost != 0) {
             r->seen_lost = r->lost;
             r->lost = 0;
         }
-        if (got < 0) {
+        if (got == AVERROR(EAGAIN) && !wait) {
+            rc = got;
+        } else if (got < 0) {
             r->seen_err = got;
         } else if (r->seen_lost != 0) {
             r->seen_err = AVERROR(EIO); // a packet that was cut short
@@ -357,7 +352,10 @@ static int look_ahead(reader_t *r, AVPacket *pkt, int wait) {
             if (!wait && !has_next(r)) { // so the caller comes again, and then begins with this one
                 return put_seen_front(r, pkt);
             }
-            rc = read_ahead(r);
+            rc = read_ahead(r, wait);
+            if (rc == AVERROR(EAGAIN)) {
+                return put_seen_front(r, pkt);
+            }
         }
         if (rc < 0 || r->seen_err < 0 || r->seen_lost != 0) {
             return rc < 0 ? rc : 1;

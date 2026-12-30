@@ -539,6 +539,7 @@ static int32_t next_bitmap(reader_t *r, const pion_ffmpeg_slot_t *slot, bitmap_s
 
 // To the very first packet. FFmpeg's seek goes to the first keyframe of the pictures, and subtitles may lie before that.
 static int32_t rewind_input(reader_t *r) {
+    forget_end(r);
     if (strstr(r->fmt->iformat->name, "matroska") == NULL) {
         int rc = (r->fmt->iformat->flags & AVFMT_NO_BYTE_SEEK) == 0 ? avformat_seek_file(r->fmt, -1, 0, 0, 0, AVSEEK_FLAG_BYTE) : -1;
         rc = rc < 0 ? avformat_seek_file(r->fmt, -1, INT64_MIN, r->start_us, INT64_MAX, 0) : rc;

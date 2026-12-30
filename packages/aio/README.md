@@ -366,6 +366,9 @@ b.close()
 - `close` waits until the system has let go of every buffer.
 - `ops` counts the operations without a buffer (`accept`, `connect`, `sync`, `timer`, `recv_all`), and there are as many
   buffers. So whoever holds a buffer can always start something with it.
+- Of the buffers only what was used takes memory. On Linux (after 0.15.4) a batch with buffers of more than 4096 bytes asks for large
+  pages with its first read or write of a file opened with `direct=true`, and then takes 2 MiB at a time: the kernel has to take hold of
+  each page that such a read fills. One read of 64 KiB took 25 to 45 % less processor time, and one of 1 MiB 73 to 77 %.
 - `examples/echo` is a whole server, written three ways: `pionc run packages/aio/examples/echo -- auto standing 7000`
 
 ### One receive for the whole connection

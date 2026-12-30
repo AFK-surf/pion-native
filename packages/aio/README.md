@@ -563,7 +563,11 @@ fn serve_apart(world : World, port : Int) -> Result[Unit, aio::IoError] {
 fn on_threads(world : World, port : Int, threads : Int) -> Unit {
   scope(world, fn(s) {
     for _ in 0..<threads {
-      spawn(s, fn() { let _ = serve_apart(world, port) })
+      spawn(s, fn() {
+        if serve_apart(world, port) is Err(e) {
+          io_eprintln(world, "port " + port.to_string() + ": " + e.message())
+        }
+      })
     }
   })
 }
@@ -577,10 +581,15 @@ more answers this way than with one `Io` and `cores=4`, and 11 to 20% more besid
   want little each. Where a few of them have a lot to do, or tasks compute for long, one `Io` with several cores is better.
 - All who listen there have to say `share_port=true` and belong to the same user, else it is `Os(98)`. So a program that somebody
   starts twice by mistake runs twice, and each of the two has a part of the clients.
+- They share clients only at the same address: one at `127.0.0.1` gets all who come to that address, and those at `0.0.0.0` none of
+  these. With port 0 each gets a port of its own: so ask the first one for its port (`io.port`), and give that to the others.
 - A listener gets its part of them from `listen` on, also when nobody calls `accept` there. When it closes, those whom it has not
-  accepted yet are cut off. The other listeners go on.
-- **On other systems `share_port=true` is `Unsupported`.** macOS lets several listen but gives all clients to the last one (27.3: each of
-  50 times), and Windows has no such thing. Take one `Io` with several cores there; `serve` stays as it is.
+  accepted yet are cut off, or go to the others where `net.ipv4.tcp_migrate_req` is 1 (Linux 5.14). The other listeners go on. The child
+  of a `fork` has a copy of each. Close it there as well: else that copy may stay when the parent closes its own, and nobody answers
+  the part of the clients that it gets.
+- **On other systems `share_port=true` is `Unsupported`.** macOS lets several listen but gives all clients to one of them (27.3, each
+  of 50 times: at `127.0.0.1` to the last one, at `0.0.0.0` to the first), and Windows has no such thing. Take one `Io` with several
+  cores there; `serve` stays as it is.
 
 ### A task that keeps its thread
 

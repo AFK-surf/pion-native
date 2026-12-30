@@ -939,7 +939,6 @@ fn network(io : aio::Io) -> Unit {
   refused(io.receive_from(a, room, timeout_ms=20L), aio::IoError::TimedOut, "nobody answers")
 }
 
-/// The message `n` of the task `id`: both numbers, then what only this one has, as long as only this one is.
 /// Several threads listen on one port, each with an `Io` and tasks of its own. Every client gets all its answers from the one that
 /// the system gave it to, and each of them has some. Where the system does not spread the clients this is refused.
 fn one_port(w : World, backend : aio::Backend) -> Unit {
@@ -1009,6 +1008,7 @@ fn says(io : aio::Io, c : aio::Conn, nth : Int) -> Unit {
   io.close(c)
 }
 
+/// The message `n` of the task `id`: both numbers, then what only this one has, as long as only this one is.
 fn message(id : Int, n : Int) -> Bytes {
   let m = Bytes::new(2 + (id * 1009 + n * 4001) % 5000)
   fill(m, id * 100 + n)

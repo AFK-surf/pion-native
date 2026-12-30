@@ -23,7 +23,11 @@ fn serve_apart(world : World, port : Int) -> Result[Unit, aio::IoError] {
 fn on_threads(world : World, port : Int, threads : Int) -> Unit {
   scope(world, fn(s) {
     for _ in 0..<threads {
-      spawn(s, fn() { let _ = serve_apart(world, port) })
+      spawn(s, fn() {
+        if serve_apart(world, port) is Err(e) {
+          io_eprintln(world, "port " + port.to_string() + ": " + e.message())
+        }
+      })
     }
   })
 }

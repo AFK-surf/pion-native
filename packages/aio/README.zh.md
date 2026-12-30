@@ -381,7 +381,11 @@ fn serve_apart(world : World, port : Int) -> Result[Unit, aio::IoError] {
 fn on_threads(world : World, port : Int, threads : Int) -> Unit {
   scope(world, fn(s) {
     for _ in 0..<threads {
-      spawn(s, fn() { let _ = serve_apart(world, port) })
+      spawn(s, fn() {
+        if serve_apart(world, port) is Err(e) {
+          io_eprintln(world, "port " + port.to_string() + ": " + e.message())
+        }
+      })
     }
   })
 }
@@ -391,8 +395,9 @@ fn on_threads(world : World, port : Int, threads : Int) -> Unit {
 
 - **客户一直留在它连上的那个监听那里**，哪怕那个线程正忙、别的线程没事做。去哪一个由 Linux 随机决定：4 个监听、128 个客户时，最多的那个平均有 38 个，最多一次有 52 个。所以它适合客户很多、每个要的都不多的服务。如果少数几个客户的活特别多，或者有任务要算很久，还是一个 `Io` 用几个核更好。
 - 共用一个端口的监听都要写 `share_port=true`，而且要属于同一个用户，否则返回 `Os(98)`。所以，不小心把程序启动了两次时，两份都会跑，各分到一部分客户。
-- 从 `listen` 起，监听就会分到客户，没有人调用 `accept` 也一样。关掉它时，它还没接的客户会断开，其他监听照常工作。
-- **在别的系统上，`share_port=true` 返回 `Unsupported`。**macOS 允许几个监听并存，但客户全给最后那个（27.3 上试了 50 次，次次如此）；Windows 没有这种功能。在那里请用一个 `Io` 加几个核，`serve` 不用改。
+- 地址相同的监听才会一起分客户：如果有一个监听在 `127.0.0.1`，连到这个地址的客户就全归它，监听 `0.0.0.0` 的一个也分不到。端口写 0 时，每个监听会各拿到一个不同的端口，所以要先问第一个监听的端口（`io.port`），再告诉其他的。
+- 从 `listen` 起，监听就会分到客户，没有人调用 `accept` 也一样。关掉它时，它还没接的客户会断开；把 `net.ipv4.tcp_migrate_req` 设成 1（Linux 5.14 起），这些客户就会转给其他监听。其他监听都照常工作。`fork` 出来的子进程里也有每个监听的一份，那边也要关掉：否则父进程关掉自己那份以后，子进程的那份可能还在，仍会分到一部分客户，却没有人回答。
+- **在别的系统上，`share_port=true` 返回 `Unsupported`。**macOS 允许几个监听并存，但客户全给其中一个（27.3 上各试了 50 次：监听 `127.0.0.1` 时全给最后那个，监听 `0.0.0.0` 时全给最先那个）；Windows 没有这种功能。在那里请用一个 `Io` 加几个核，`serve` 不用改。
 
 ### 占着线程不放的任务
 

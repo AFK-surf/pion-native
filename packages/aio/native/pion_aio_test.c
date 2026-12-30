@@ -2961,6 +2961,40 @@ static void test_standing_canceled_dry(int64_t io, int64_t l) {
     for (int i = 0; i < 2; i++) { pion_aio_close(io, c[i]); hang_up(raw[i]); }
   }
 }
+/* The kernel reads far ahead, so a standing receive that begins takes a piece only in its turn, and into a buffer that the program could have.
+ * Where the program has all of those, what is lent serves. And buffers are lent all the while. */
+static void test_standing_far(int64_t io, int64_t l) {
+  if (!lends(io, l)) return;
+  int raw[2], there;
+  int64_t c[2], h[2], b = pion_aio_batch_open(io, 4, 16);
+  counted n = {0, 0};
+  pion_aio_done d;
+  for (int i = 0; i < 2; i++) c[i] = pair(io, l, &raw[i]);
+  CHECK(all_of(b, c[0], 0) > 0); /* two are lent for this one, which needs none */
+  pion_aio_test_refuse_uring(8);
+  IS(pion_aio_batch_wait(b, &d, 1, 5), 0);
+  CHECK(all_of(b, c[1], 1) > 0);
+  put_count(raw[1], &n, 48);
+  is_through(raw[1]);
+  d = one(b);
+  is_next(b, &d, &n);
+  CHECK(!ioctl(pion_aio_test_fd(c[1]), FIONREAD, &there));
+  IS(there, 32);
+  pion_aio_batch_free(b, d.buf);
+  while (n.in != n.out) { d = one(b); is_next(b, &d, &n); pion_aio_batch_free(b, d.buf); }
+  for (int round = 0; round < 3; round++) {
+    IS(pion_aio_batch_wait(b, &d, 1, 1), 0);
+    for (int i = 0; i < 2; i++) h[i] = buf_of(b);
+    IS(pion_aio_batch_buf(b), PION_AIO_E_FULL);
+    put_count(raw[1], &n, 40);
+    while (n.in != n.out) { d = one(b); is_next(b, &d, &n); pion_aio_batch_free(b, d.buf); }
+    for (int i = 0; i < 2; i++) pion_aio_batch_free(b, h[i]);
+  }
+  IS(pion_aio_test_batch(b, 0), 0);
+  pion_aio_test_refuse_uring(0);
+  pion_aio_batch_close(b);
+  for (int i = 0; i < 2; i++) { pion_aio_close(io, c[i]); hang_up(raw[i]); }
+}
 /* The kernel refuses one while it has another: the buffers it was lent for that are not the program's before it ended. */
 static void test_standing_refused_late(int64_t io, int64_t l) {
   if (!lends(io, l)) return;
@@ -3719,9 +3753,9 @@ static void test_far_broken(int64_t io, int64_t l) {
 /* A kernel that reads far ahead, or here: says that it does. Receives and accepts only wait in the ring.
  * Without `test_no_jump`: a wait for what is there already ends as it is handed over, before the kernel tells of those
  * that came since it was asked last. It tells of all of them when asked next, and `owed` sees to that. */
-static void test_far(void) {
+static void test_far(int stage) {
   int64_t io = io_open(64), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
-  pion_aio_test_refuse_uring(5);
+  pion_aio_test_refuse_uring(stage);
   RUN(test_batch_net(io, l));
   RUN(test_short_reads(io, l));
   RUN(test_order(io, l));
@@ -3743,8 +3777,10 @@ static void test_far(void) {
   RUN(test_random(io, l));
   RUN(test_close_in_use(io, l, TIMES(100, 50)));
   RUN(test_many_batches(io, l));
-  RUN(test_far_told_late(io, l));
-  RUN(test_far_broken(io, l));
+  if (stage == 5) { /* these need it always */
+    RUN(test_far_told_late(io, l));
+    RUN(test_far_broken(io, l));
+  }
   pion_aio_test_refuse_uring(0);
   IS(pion_aio_shutdown(io), 0);
 }
@@ -3897,6 +3933,7 @@ static void test_without_tasks(int64_t io, int64_t l) {
   RUN(test_standing_lends(io, l));
 #ifdef __linux__
   RUN(test_standing_canceled_dry(io, l));
+  RUN(test_standing_far(io, l));
   RUN(test_standing_refused_late(io, l));
 #endif
   RUN(test_no_jump(io, l, 0));
@@ -4636,7 +4673,8 @@ static void test_kernels(void) {
   RUN(test_kernel_answers());
   RUN(test_ring_fails_once());
   test_old_kernel();
-  test_far();
+  test_far(5);
+  test_far(9);
   RUN(test_lost_ring());
   RUN(test_lost_parked());
 }

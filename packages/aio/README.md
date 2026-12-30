@@ -376,7 +376,7 @@ b.close()
 
 `recv_all(c)` is submitted once and brings a `Received` for every piece that comes, each in a buffer of the batch.
 A connection that waits holds no buffer. With io_uring and a thousand connections or more it cost less processor time than a `recv`
-for every message on Linux 7.0 and 6.8, but 15% more on a machine with 6.12 ([the numbers](#one-more-machine)); elsewhere it costs the same. It works the same on every implementation:
+for every message on Linux 7.0 and 6.8, and from 7% less to 15% more on four machines with 6.12 ([the numbers](#what-was-measured)); elsewhere it costs the same. It works the same on every implementation:
 
 ```pion
 aio::Event::Received(c, buf, Ok(n)) if n > 0 => {
@@ -1075,7 +1075,7 @@ of the releases 0.17.0 and 0.17.1 does not compile on Linux.
 | `start`, `concurrent` | yes, up to `tasks` | same | same | same | same | always `NoConcurrency` |
 | Network operations of a batch | go on together | go on together | go on together | go on together | a thread each; `NoConcurrency` when there is no room | go on together |
 | Files in a batch hold up the rest | no | no | no | no | no | yes |
-| Buffers set aside while a `recv_all` is under way | up to half of them, 256 at most (none with `ops=1`, nor before Linux 6.14); you cannot take these with `buf` before the last `recv_all` has ended | none | none | none | none | none |
+| Buffers set aside while a `recv_all` is under way | up to half of them, 256 at most; none with `ops=1`, nor before Linux 6.12 (after 0.15.5, 6.14 until then); you cannot take these with `buf` before the last `recv_all` has ended | none | none | none | none | none |
 | Threads of its own | none (the kernel may have some) | a pool, once a batch reads files that are not in memory | a pool, once a batch uses files | a pool, once a batch uses files; none for reads with `direct=true`, but for writes and `sync` also then | one for each waiting operation | none |
 
 For the rules on floating-point controls and other differences with [`Fibers`](#fibers), see above.
@@ -1211,8 +1211,20 @@ One round differed from the next by 10 to 20%, with 100 connections by more, so 
 connection the difference was smaller than that. So with many connections and the processor at its limit, `recv` costs
 about what the loop by hand does, and `recv_all` with `Uring` less. With 100 connections, or with time to spare, a batch
 mostly uses more. Between 6.8 and 7.0 the kernel changed how much io_uring reads at once (6.14 or so); the library works
-differently on each side of that. In between there are only the numbers of [one machine with 6.12](#one-more-machine), where `recv_all`
-was slower than `recv`.
+differently on each side of that.
+
+From 6.12 on the kernel puts what `recv_all` gets into the buffers itself (after 0.15.5, from 6.14 on until then), which saves a system
+call for each message. Three machines of GitHub's with 6.12, one core for the server, answers a second:
+
+| Connections | `recv_all` against before | against `recv` |
+| --- | --- | --- |
+| 10 | 2 to 15% more | 2 to 10% more |
+| 100 | 3 to 15% more | from 1% less to 13% more |
+| 1000 | 1 to 2% more | 4 to 6% more |
+| 5000 | the same | from 5% less to 8% more |
+
+With thousands of connections the library still reads most of them itself there, each in its turn. On [one more machine](#one-more-machine)
+with 6.12 and 5000 of them `recv_all` was slower than `recv`.
 
 5000 clients at once, all of whom talk without a pause: until the last one had its first answer.
 

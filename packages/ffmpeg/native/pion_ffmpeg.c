@@ -4208,7 +4208,6 @@ static int mov_lists_all(const reader_t *r) {
 
 typedef struct {
     int64_t begins, ends;
-    int64_t from; // of a piece of an edit list: where that lies in the media; AV_NOPTS_VALUE = one picture is on in all of it
 } span_t;
 
 // Inspects the MP4/MOV `moov -> trak (tkhd.track_id == st->id) -> edts -> elst` box using only
@@ -4216,7 +4215,7 @@ typedef struct {
 // edit-list decoder flushes. Returns 1 when `elst` has at least two
 // non-empty (`media_time >= 0`) entries, 0 when the matching track has 0 or 1 non-empty entries,
 // and -1 when unknown (network/feed/parts, non-seekable, compressed `cmov`, or unreadable).
-// `spans` (NULL: not wanted) takes when these `n` play, and what, in ticks of `st`, for the caller to free.
+// `spans` (NULL: not wanted) takes when these `n` play, in ticks of `st`, for the caller to free.
 static int mov_edits(const reader_t *r, const AVStream *st, span_t **spans, int *n) {
     mp4_io_t io;
     if (st == NULL || st->id <= 0 || !mp4_open(r, &io)) {
@@ -4353,8 +4352,7 @@ static int mov_edits(const reader_t *r, const AVStream *st, span_t **spans, int 
                         const int64_t ticks = av_rescale(lasts, st->time_base.den, movie_scale); // INT64_MIN: more than fits
                         const int64_t ends = ticks == INT64_MIN ? INT64_MAX : av_sat_add64(begins, ticks);
                         if (media_time >= 0) {
-                            const int is_still = AV_RB32(ent + ent_size - 4) == 0; // how fast it plays
-                            list[(*n)++] = (span_t){begins, ends, is_still ? AV_NOPTS_VALUE : media_time};
+                            list[(*n)++] = (span_t){begins, ends};
                         }
                         begins = ends;
                     }
@@ -4375,112 +4373,6 @@ done:
 }
 
 static int mov_has_multi_edit(const reader_t *r, const AVStream *st) { return mov_edits(r, st, NULL, NULL); }
-
-// Goes behind the next box `want` from `*at` on. 0 = there is none before `limit`.
-static int mp4_find(const mp4_io_t *io, uint32_t want, int64_t *at, int64_t limit, int64_t *body, int64_t *end) {
-    uint32_t tag = 0;
-    for (int n = 0; n < 4096 && tag != want && mp4_read_box(io, *at, limit, &tag, body, end); n++) {
-        *at = *end;
-    }
-    return tag == want;
-}
-
-// The id of the track whose `trak` box has these boxes; 0 = that is not known.
-static uint32_t mp4_track_id(const mp4_io_t *io, int64_t at, int64_t limit) {
-    int64_t body = 0, end = 0;
-    uint8_t hd[24];
-    const int found = mp4_find(io, MKBETAG('t', 'k', 'h', 'd'), &at, limit, &body, &end) && end - body >= 24 &&
-                      mp4_read_at(io, body, hd, 24);
-    return found ? AV_RB32(hd + (hd[0] == 1 ? 20 : 12)) : 0;
-}
-
-// A table that has one value for so many pictures in a row: how long each is on (`stts`), or how long after it is decoded it is
-// shown (`ctts`).
-typedef struct {
-    uint32_t n; // so many pictures are left of its last entry
-    int32_t value;
-    uint32_t more;        // so many entries are still to come, ...
-    int64_t at;           // ... and all but `some` of them lie there
-    uint8_t some[256][8]; // read at once: the other table lies elsewhere
-    int next, read;
-} mp4_runs_t;
-
-static int mp4_open_runs(const mp4_io_t *io, uint32_t tag, int64_t at, int64_t limit, mp4_runs_t *t) {
-    int64_t body = 0, end = 0;
-    uint8_t hd[8];
-    if (!mp4_find(io, tag, &at, limit, &body, &end) || end - body < 8 || !mp4_read_at(io, body, hd, 8)) {
-        return 0;
-    }
-    const uint32_t more = AV_RB32(hd + 4);
-    *t = (mp4_runs_t){.at = body + 8, .more = more};
-    return more <= (end - body - 8) / 8;
-}
-
-static int mp4_next_run(const mp4_io_t *io, mp4_runs_t *t) { // 0 = there is no more of it, or it cannot be read
-    for (; t->n == 0 && t->more > 0; t->more--) {
-        if (t->next == t->read) {
-            const int n = (int)FFMIN(t->more, FF_ARRAY_ELEMS(t->some));
-            if (!mp4_read_at(io, t->at, t->some[0], 8 * n)) {
-                break;
-            }
-            t->at += 8 * n;
-            t->next = 0;
-            t->read = n;
-        }
-        const uint8_t *e = t->some[t->next++];
-        t->n = AV_RB32(e);
-        t->value = (int32_t)AV_RB32(e + 4);
-    }
-    return t->n > 0;
-}
-
-static const span_t ALL_MEDIA = {INT64_MIN, INT64_MAX, 0};
-
-// What there is to show of an MP4's video, in ticks of `st`: from its first picture to the end of the one that is shown last,
-// which need not be those that are decoded first and last. How long it is by its header (`mdhd`) is no measure: who wrote that
-// may have left out how late the first one is shown. `ALL_MEDIA` = it is not known, as of a film in fragments.
-static span_t mov_media(const reader_t *r, const AVStream *st) {
-    static const uint32_t way[] = {MKBETAG('m', 'o', 'o', 'v'), MKBETAG('t', 'r', 'a', 'k'), MKBETAG('m', 'd', 'i', 'a'),
-                                   MKBETAG('m', 'i', 'n', 'f'), MKBETAG('s', 't', 'b', 'l')};
-    mp4_io_t io = {0};
-    mp4_runs_t lasts = {0}, waits = {0};
-    int found = mov_lists_all(r) && mp4_open(r, &io);
-    int64_t at = 0, limit = io.size, body = 0, end = 0, dts = 0;
-    for (int i = 0; found && i < (int)FF_ARRAY_ELEMS(way); i++) {
-        do {
-            found = mp4_find(&io, way[i], &at, limit, &body, &end);
-        } while (found && i == 1 && mp4_track_id(&io, body, end) != (uint32_t)st->id);
-        at = body;
-        limit = end;
-    }
-    found = found && mp4_open_runs(&io, MKBETAG('s', 't', 't', 's'), at, limit, &lasts);
-    if (found && !mp4_open_runs(&io, MKBETAG('c', 't', 't', 's'), at, limit, &waits)) {
-        waits = (mp4_runs_t){0}; // each is shown as it is decoded
-    }
-    span_t its = {INT64_MAX, INT64_MIN, 0};
-    while (found && mp4_next_run(&io, &lasts)) {
-        const int waited = mp4_next_run(&io, &waits);
-        const uint32_t n = waited ? FFMIN(lasts.n, waits.n) : lasts.n;
-        const int64_t wait = waited ? waits.value : 0;
-        its.begins = FFMIN(its.begins, av_sat_add64(dts, wait));
-        dts = av_sat_add64(dts, (int64_t)n * FFMAX(lasts.value, 0));
-        its.ends = FFMAX(its.ends, av_sat_add64(dts, wait));
-        lasts.n -= n;
-        waits.n -= waited ? n : 0;
-        found = waited || waits.more == 0;
-    }
-    avio_closep(&io.pb);
-    return found && lasts.more == 0 ? its : ALL_MEDIA;
-}
-
-// When a piece of an edit list shows something: it may name more than there is of `media`.
-static span_t piece_shows(span_t piece, span_t media) {
-    if (piece.from != AV_NOPTS_VALUE) {
-        piece.ends = FFMIN(piece.ends, av_sat_add64(piece.begins, FFMAX(av_sat_sub64(media.ends, piece.from), 0)));
-        piece.begins = av_sat_add64(piece.begins, FFMAX(av_sat_sub64(media.begins, piece.from), 0));
-    }
-    return piece;
-}
 
 // Whether `pkt` starts a new video edit piece in a MOV/MP4 after a discontinuity in decode time, file position, or a
 // piece-closing discarded keyframe (`mov_fix_index` closes each trimmed edit piece with a `KD` packet before starting
@@ -15820,8 +15712,6 @@ typedef struct {
 
 // The pictures of a video around the beginning of a clip, in the order they are decoded.
 typedef struct {
-    const reader_t *r; // what they are of
-    const AVStream *st;
     picture_t *at;
     int n, cap;
     int key, key_before; // the last keyframe, and the one before it in its piece; -1 = none
@@ -15932,11 +15822,7 @@ static int64_t over_at(const pictures_t *s, int on) {
     }
     int64_t over = FFMIN(next, after);
     for (int i = 0; i < s->n_list; i++) {
-        span_t its = s->list[i];
-        if (p->begins >= its.begins - 1 && p->begins < its.ends - 1) { // which may go on behind the last picture of all
-            its = over == INT64_MAX && !s->more ? piece_shows(its, mov_media(s->r, s->st)) : its;
-            over = FFMIN(over, its.ends);
-        }
+        over = p->begins >= s->list[i].begins - 1 && p->begins < s->list[i].ends - 1 ? FFMIN(over, s->list[i].ends) : over;
     }
     if (s->pieces && (s->reorders ? next == INT64_MAX && after != INT64_MAX : LIBAVFORMAT_VERSION_INT >= AV_VERSION_INT(62, 0, 0) || over == INT64_MAX)) {
         over = FFMIN(over, lasts);
@@ -16223,14 +16109,14 @@ static int is_timed_by(AVStream *st, const span_t *list, int n, int64_t apart) {
     return begun > (n > 1);
 }
 
-// Whether by the edit list some piece plays in a clip for longer than a moment, if there is no more than `media` to show.
-static int list_plays(const span_t *list, int n, span_t media, const marks_t *w) {
+// Whether by the edit list some piece plays in a clip for longer than a moment. One may name more than the video has: players
+// hold the nearest picture there.
+static int list_plays(const span_t *list, int n, const marks_t *w) {
     const int64_t all_of_it = av_sat_sub64(av_sat_sub64(w->end, w->zero), w->least);
     const int64_t brief = FFMAX(FFMIN(w->brief, all_of_it), 0);
     int does = 0;
     for (int i = 0; i < n; i++) {
-        const span_t its = piece_shows(list[i], media);
-        does |= FFMIN(its.ends, w->end) > av_sat_add64(FFMAX(its.begins, w->zero), brief);
+        does |= FFMIN(list[i].ends, w->end) > av_sat_add64(FFMAX(list[i].begins, w->zero), brief);
     }
     return does;
 }
@@ -16238,13 +16124,13 @@ static int list_plays(const span_t *list, int n, span_t media, const marks_t *w)
 // Whether something of an MP4's video is on in a clip though none of its pictures came. By FFmpeg one that was shown before
 // stays on until it shows another one, wherever its times put that; and by the edit list, from which those can be far off, a
 // piece plays there. They need not mean the same picture: rather an error than nothing.
-static int is_missed(const reader_t *r, AVStream *st, const span_t *list, int n, const marks_t *w) {
+static int is_missed(AVStream *st, const span_t *list, int n, const marks_t *w) {
     int before = 0;
     for (int i = 0, all = n > 0 ? avformat_index_get_entries_count(st) : 0; i < all && !before; i++) {
         const AVIndexEntry *e = avformat_index_get_entry(st, i);
         before = (e->flags & AVINDEX_DISCARD_FRAME) == 0 && e->timestamp < w->zero;
     }
-    return before && list_plays(list, n, ALL_MEDIA, w) && list_plays(list, n, mov_media(r, st), w);
+    return before && list_plays(list, n, w);
 }
 
 // Finds how a video of a clip begins from `zero_us` (rel) on, and whether it shows anything there up to `end_us`. What comes
@@ -16253,7 +16139,7 @@ static int is_missed(const reader_t *r, AVStream *st, const span_t *list, int n,
 static int find_part(reader_t *r, AVPacket *pkt, int stream, int64_t from_us, int64_t zero_us, int64_t end_us, int (*is_over)(void *),
                      void *of, part_t *out) {
     AVStream *st = r->fmt->streams[stream];
-    pictures_t s = {.r = r, .st = st, .mov = is_container(r, "mov"), .over = AV_NOPTS_VALUE};
+    pictures_t s = {.mov = is_container(r, "mov"), .over = AV_NOPTS_VALUE};
     const int listed = avformat_index_get_entries_count(st);
     *out = (part_t){.rest.none = s.mov && listed == 0 && mov_lists_all(r)};
     if (out->rest.none) { // not one picture in the whole film
@@ -16326,7 +16212,7 @@ static int find_part(reader_t *r, AVPacket *pkt, int stream, int64_t from_us, in
     for (int i = 0; i < sides.n; i++) {
         r->fmt->streams[i]->discard = sides.at[i].was;
     }
-    out->shows = out->shows == 0 && whole && is_missed(r, st, s.list, n_list, &w) ? 2 : out->shows;
+    out->shows = out->shows == 0 && whole && is_missed(st, s.list, n_list, &w) ? 2 : out->shows;
     free(sides.at);
     free(s.list);
     free(s.at);

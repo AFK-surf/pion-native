@@ -17,7 +17,7 @@ typedef struct {
     int from, to, start, late[3];
     int only; // 1: by the `Remuxer`, 2: by the `Transcoder`
     int is_off; // FFmpeg shows its pieces up to 80 ms off the list: only what the copy says is looked at
-    int is_still; // the last piece of the second video has one picture on in all of it, which FFmpeg does not read
+    int holds; // the list of the second video goes on behind its last picture, which stays on then
 } part_t;
 // `COPY_NO_KEYFRAME`, `COPY_EDITS`; such a copy is not made here; its first picture comes a little later, and is shown at once
 enum { NEVER = -1, EDITS = -2, LEAVE = -3, SOON = -4 };
@@ -172,7 +172,7 @@ static void put_pieces(const char *whole, const char *path, const part_t *p) {
         for (int k = 0; k < n; k++) {
             write_be32(elst + 8 + 12 * k, list[k].ms * film_ticks / 1000);
             write_be32(elst + 12 + 12 * k, list[k].at == -1 ? 0xFFFFFFFF : begin + list[k].at * ticks / 1000);
-            write_be32(elst + 16 + 12 * k, v == 1 && k == n - 1 && p->is_still ? 0 : 0x00010000);
+            write_be32(elst + 16 + 12 * k, 0x00010000);
         }
     }
     FILE *f = fopen(path, "wb");
@@ -383,7 +383,7 @@ static void check_videos(const media_t *whole, const media_t *film, const char *
         hides |= v == 0 && got.n > 0 && got.at[0] < -1001;
         film_shows(whole, film, v, &shown);
         want.n = 0;
-        const int64_t lasts = v == 1 && p->is_still ? INT64_MAX / 2 : step_of(whole, v);
+        const int64_t lasts = v == 1 && p->holds ? INT64_MAX / 2 : step_of(whole, v);
         for (int i = 0; i < shown.n && shown.at[i] < end - 1001; i++) {
             const int64_t at_us = shown.at[i];
             const int64_t next = FFMIN(at_us + lasts, i + 1 < shown.n ? shown.at[i + 1] : INT64_MAX);
@@ -673,13 +673,13 @@ static void test_videos_slow(void) {
         {.two = {{-1, 1720}, {240, 1240}, {1440, 2196}}, .from = 3600, .to = 3680, .start = 3360, .late = {NEVER, NEVER, NEVER}},
         {.two = {{4280, 280}, {1880, 960}}, .from = 0, .to = 80, .start = 0, .late = {NEVER, NEVER, EDITS}},
         {.two = {{-1, 2600}, {1080, 1920}, {3360, 160}}, .from = 4640, .to = 5000, .start = 4320, .late = {0, 0, 0}},
-        // A list may name more than the video has: a piece goes on behind the last picture, or has none, or not yet.
-        {.two = {{3000, 6000}}, .from = 4000, .to = 5000, .start = 3840, .late = {0, 0, 0}},
-        {.two = {{0, 1000}, {7000, 1000}}, .from = 1480, .to = 1900, .start = 1440, .late = {0, 0, 0}},
-        {.two = {{0, 2000}, {-500, 500}}, .from = 2440, .to = 2500, .start = 2400, .late = {0, 0, 0}},
+        // A list may name more than the video has: a piece goes on behind the last picture, or has none, or not yet. Players hold
+        // the picture next to that there.
+        {.two = {{3000, 6000}}, .from = 4000, .to = 5000, .start = 3840, .late = {0, 0, NEVER}, .holds = 1},
+        {.two = {{0, 1000}, {7000, 1000}}, .from = 1480, .to = 1900, .start = 1440, .late = {NEVER, NEVER, NEVER}},
+        {.two = {{0, 2000}, {-500, 500}}, .from = 2440, .to = 2500, .start = 2400, .late = {NEVER, NEVER, NEVER}},
         {.two = {{5360, 640}}, .from = 520, .to = 640, .start = 480, .late = {0, LEAVE, NEVER}},
-        {.two = {{5500, 2000}}, .from = 1000, .to = 1400, .start = 960, .late = {0, 0, 0}},
-        {.two = {{5500, 2000}}, .from = 1000, .to = 1400, .start = 960, .late = {0, 0, NEVER}, .is_still = 1},
+        {.two = {{5500, 2000}}, .from = 1000, .to = 1400, .start = 960, .late = {0, 0, NEVER}, .holds = 1},
         // The first three once more, out of Matroska.
         {.from = 2960, .to = 3480, .start = 2880, .late = {120, 0, 120}},
         {.from = 2600, .to = 2920, .start = 2400, .late = {NEVER, 0, NEVER}},

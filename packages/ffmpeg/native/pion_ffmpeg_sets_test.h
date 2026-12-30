@@ -742,6 +742,29 @@ static void test_sets_second(void) {
         unload(is);
         CHECK(unlink(to) == 0 && unlink(layers) == 0 && unlink(film) == 0);
     }
+    // So has a transparent one in films of Apple's programs with 10 bits. Their header stays as it is, copy after copy. (FFmpeg makes
+    // the first film out of start codes, with the sets in both boxes, and it is a copy of it that has them only where they belong.)
+    // Matroska has no such box, so there these sets get into the header too.
+    for (int i = 0; i < 2 * 3; i++) {
+        char layers[512], once[512];
+        uint8_t units[512];
+        int from, size, n = put_second(units, TRANSPARENT, 0, &from, &size);
+        go_on(at(film, "film.ts"), (recording_t){.a = whole, .more = units, .n = n});
+        go_on(at(layers, "layers.mp4"), (recording_t){.a = film, .marks = AV_DISPOSITION_MULTILAYER});
+        EQ(copy_by(i / 3, layers, at(once, "once.mp4")), 0);
+        EQ(copy_by(i / 3, once, at(to, WITH_HVCC[i % 3])), 0);
+        shows_all(to, &all);
+        media_t *was = load(once), *is = load(to);
+        const AVStream *a = was->f->streams[0], *b = is->f->streams[0];
+        if (i % 3 < 2) {
+            CHECK((a->disposition & b->disposition & AV_DISPOSITION_MULTILAYER) != 0 && same_header(a, b));
+        } else {
+            EQ(headers_with(to, units + from, size), avformat_version() >= AV_VERSION_INT(62, 0, 100));
+        }
+        unload(was);
+        unload(is);
+        CHECK(unlink(to) == 0 && unlink(once) == 0 && unlink(layers) == 0 && unlink(film) == 0);
+    }
 #endif
     unsee(&all);
     CHECK(unlink(whole) == 0);

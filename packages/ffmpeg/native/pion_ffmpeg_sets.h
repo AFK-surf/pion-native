@@ -11,7 +11,8 @@
 // A film of Apple's programs may have a transparent layer. The sets of that are in its header too, and Apple's players show nothing
 // at all of a file without them. From 7.1 on FFmpeg leaves out all that a finished header has of further layers. Since 8.0 it keeps
 // those of a transparent one if it makes the header itself, for only then it reads which one that is. So such a film goes the
-// other way: its header and its packets get start codes.
+// other way: its header and its packets get start codes. Films of 10 bits have them in a box of their own (`lhvC`), which FFmpeg
+// writes as well: these stay as they are.
 
 // How the packets of a stream are, and what is done to them. 0: they have lengths and stay as they are, or this is not about them.
 enum {
@@ -268,7 +269,12 @@ static int sets_open(const AVOutputFormat *of, AVStream *st) {
     int has, bytes = sets_codes(par->extradata, par->extradata_size, NULL, &has), size = bytes;
     // Nearly every film has one layer. And with start codes FFmpeg takes all sets out of the pictures of an `hvc1`, also new ones, so
     // where such may come the film is better off as it is.
-    const int stays = bytes < 0 || (has & SETS_FURTHER) == 0 || (par->codec_tag == MKTAG('h', 'v', 'c', '1') && (has & SETS_MORE) != 0);
+    int stays = bytes < 0 || (has & SETS_FURTHER) == 0 || (par->codec_tag == MKTAG('h', 'v', 'c', '1') && (has & SETS_MORE) != 0);
+#if defined(AV_DISPOSITION_MULTILAYER)
+    // `lhvC` has them then. Out of start codes FFmpeg would write them into both boxes, twice as many with each further copy, and say of
+    // the whole film what is true of its last layer: that it is grey and has 8 bits.
+    stays |= is_mov(of) && (st->disposition & AV_DISPOSITION_MULTILAYER) != 0;
+#endif
     int rc = stays ? 1 : sets_all(of, st, bytes);
     if (rc != 0) {
         return FFMIN(rc, 0);

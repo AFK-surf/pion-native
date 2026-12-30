@@ -458,3 +458,34 @@ test "which errors pass by themselves" {
     expect(!e.busy(), e.message())
   }
 }
+
+test "try_send on Fake covers full, partial, zero, closed, errors, and slice bounds" {
+  let f = Fake::new()
+  let io = f.io()
+  let zero = f.conn([], try_send_limit=0)
+  let part = f.conn([], send_limit=5, try_send_limit=3)
+  let full = f.conn([])
+
+  expect(must(io.try_send(zero, text("abc")), "zero") == 0, "try_send_limit=0 returns 0")
+  expect(f.sent(zero).length() == 0, "nothing sent on zero")
+
+  refused(io.try_send(part, text("")), Invalid, "empty bytes")
+  refused(io.try_send(part, text("abc"), from=-1), Invalid, "negative from")
+  refused(io.try_send(part, text("abc"), from=4), Invalid, "from past end")
+  refused(io.try_send(part, text("abc"), from=2, len=2), Invalid, "len past end")
+  refused(io.try_send(part, text("abc"), from=1, len=0), Invalid, "zero len")
+
+  expect(must(io.try_send(part, text("xabcdef"), from=1, len=6), "first partial") == 3, "capped to 3")
+  expect(must(io.try_send(part, text("defg")), "second partial") == 2, "capped to remaining send_limit")
+  refused(io.try_send(part, text("g")), Os(104), "past send_limit")
+  expect(f.sent(part) == text("abcde"), "exact bytes sent on part")
+
+  expect(must(io.try_send(full, text("hello")), "full") == 5, "full send")
+  expect(must(io.try_send(full, text("!world!"), from=1, len=5), "slice full") == 5, "slice send")
+  expect(f.sent(full) == text("helloworld"), "exact bytes sent on full")
+
+  io.close(full)
+  refused(io.try_send(full, text("x")), Closed, "closed conn")
+  must(io.shutdown(), "shutdown")
+  refused(io.try_send(zero, text("x")), Closed, "after shutdown")
+}

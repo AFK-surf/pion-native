@@ -50,6 +50,10 @@ int32_t pion_aio_send(int64_t io, int64_t conn, const void *data, int32_t len, i
   (void)io, (void)conn, (void)data, (void)len, (void)timeout_ms;
   return NO;
 }
+int32_t pion_aio_try_send(int64_t io, int64_t conn, const void *data, int32_t len) {
+  (void)io, (void)conn, (void)data, (void)len;
+  return NO;
+}
 int64_t pion_aio_open_file(int64_t io, const void *path, int32_t path_len, int32_t direct, int32_t write) {
   (void)io, (void)path, (void)path_len, (void)direct, (void)write;
   return NO;
@@ -135,6 +139,10 @@ int64_t pion_aio_fake_open(const void *order, int32_t count, int32_t tasks) {
   return NO;
 }
 int64_t pion_aio_fake_conn(int64_t io, int32_t send_limit) { (void)io, (void)send_limit; return NO; }
+int32_t pion_aio_fake_try_send_limit(int64_t io, int64_t conn, int32_t limit) {
+  (void)io, (void)conn, (void)limit;
+  return NO;
+}
 int32_t pion_aio_fake_feed(int64_t io, int64_t conn, int32_t kind, const void *data, int32_t len, int32_t err) {
   (void)io, (void)conn, (void)kind, (void)data, (void)len, (void)err;
   return NO;

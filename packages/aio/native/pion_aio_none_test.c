@@ -13,6 +13,12 @@ int main(void) {
     return 1;
   }
   void *place[2] = {NULL, NULL};
+  int32_t s = pion_aio_try_send(1, 1, "x", 1);
+  int32_t fl = pion_aio_fake_try_send_limit(1, 1, 0);
+  if (s != PION_AIO_E_UNSUPPORTED || fl != PION_AIO_E_UNSUPPORTED) {
+    fprintf(stderr, "try_send/fake_try_send_limit on the stub returned %d, %d\n", (int)s, (int)fl);
+    return 1;
+  }
   int64_t t = pion_aio_task_start(1, (void *)(uintptr_t)run, &word, place, 0);
   if (t == PION_AIO_E_UNSUPPORTED && !ran && word == &ran && !place[0] && !place[1]) return 0;
   fprintf(stderr, "pion_aio_task_start on the stub returned %lld, ran %d, changed closure %d, wrote a result %d\n",

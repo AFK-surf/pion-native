@@ -986,6 +986,507 @@ static void test_send_many(int64_t io, int64_t l, int kind) {
   CHECK(red); /* this test does see it */
 }
 
+/* ---- Non-blocking send (`pion_aio_try_send`) ---- */
+static struct {
+  _Atomic int calls, seen_large, ready, go;
+  int32_t limit, part_len;
+  int64_t io, c, came;
+  sends *waiter;
+  int spawn_waiter;
+} g_ts;
+static int64_t ts_gap_fixed(int32_t at, int64_t n) {
+  if (at != 1) return n;
+  int c = g_ts.calls++;
+  if (c == 0) {
+    CHECK(g_ts.limit <= n);
+    return g_ts.limit;
+  }
+  return n;
+}
+static int64_t ts_gap_trim_to_20(int32_t at, int64_t n) {
+  if (at != 1) return n;
+  int64_t rem = n - g_ts.part_len;
+  CHECK(rem >= 20);
+  if (rem == 20) { g_ts.ready = 1; return 0; }
+  return rem - 20; /* never consumes caller's bytes, never leaves fewer than 20 bytes of LINE_LEFT */
+}
+static int64_t ts_gap_exact_bytes(int32_t at, int64_t n) {
+  if (at != 1) return n;
+  int c = g_ts.calls++;
+  if (c == 0) {
+    IS(n, 20 + g_ts.part_len);
+    return g_ts.limit;
+  }
+  if (c == 1) return g_ts.spawn_waiter; /* reused as second call's cap when >= 0 */
+  return n;
+}
+static int64_t ts_gap_large_left(int32_t at, int64_t n) {
+  if (at != 1) return n;
+  if (g_ts.calls++ == 0 && n > (256 << 10)) g_ts.seen_large = 1;
+  return n;
+}
+static int64_t ts_gap_waiter(int32_t at, int64_t n) {
+  if (at != 1) return n;
+  if (g_ts.spawn_waiter) {
+    g_ts.spawn_waiter = 0;
+    s_go(g_ts.waiter);
+    UNTIL(s_count(S_CAME) > g_ts.came); /* it is a thread of its own */
+  }
+  return g_ts.limit >= 0 ? g_ts.limit : n;
+}
+static int64_t ts_gap_cancel(int32_t at, int64_t n) {
+  if (at != 1) return n;
+  if (g_ts.calls++ == 0) pion_aio_task_cancel(g_ts.came);
+  return g_ts.limit >= 0 ? g_ts.limit : n;
+}
+static int64_t ts_gap_zero(int32_t at, int64_t n) { return at == 1 ? 0 : n; }
+static void ts_spin_writer(sends *s) {
+  uint8_t buf[128] = {0};
+  while (!atomic_load(&g_ts.calls)) {
+    IS(pion_aio_try_send(s->io, s->c, buf, (int32_t)sizeof buf), 0);
+    s->n++;
+  }
+}
+static void ts_sibling_sleeper(sends *s) {
+  for (int i = 0; i < 50; i++) {
+    IS(pion_aio_sleep(s->io, 0), 0);
+    s->n++;
+  }
+  atomic_store(&g_ts.calls, 1);
+}
+static void ts_cancel_once(sends *s) {
+  UNTIL(atomic_load(&g_ts.go));
+  uint8_t *p = s_part(s->who, 0, s->len);
+  s->got = pion_aio_try_send(s->io, s->c, p, s->len); /* hook cancels s->id here */
+  s->res[0] = pion_aio_try_send(s->io, s->c, p, s->len); /* cancel already pending */
+  s->next = pion_aio_check(s->io); /* reports CANCELED once */
+  s->res[1] = pion_aio_check(s->io); /* cleared */
+  free(p);
+}
+static void ts_wait_room(int64_t io, other_side *o, int64_t want_bytes) {
+  while (o->bytes < want_bytes) IS(pion_aio_sleep(io, 1), 0);
+  struct pollfd pf = {.fd = o->from, .events = POLLOUT};
+#ifdef _WIN32
+  IS(WSAPoll(&pf, 1, 5000), 1);
+#else
+  IS(poll(&pf, 1, 5000), 1);
+#endif
+}
+static int64_t ts_make_left(a_line *w, int64_t io, int64_t l, int kind, int32_t len) {
+  for (int64_t ms = 10;; ms *= 2) {
+    s_line(w, io, l, kind, 0);
+    w->s[0].len = len;
+    w->s[0].ms = kind == PLAIN ? ms : -1;
+    int began = s_line_goes(w);
+    if (kind != PLAIN) pion_aio_task_cancel(w->s[0].id);
+    s_line_ends(w);
+    IS(w->s[0].got, kind == PLAIN ? PION_AIO_E_TIMED_OUT : PION_AIO_E_CANCELED);
+    if (began && pion_aio_test_send_line(w->c) == S_LEFT) return w->c;
+    s_end(io, w->c, &w->o);
+  }
+}
+static void ts_trim_left(int64_t io, int64_t c, other_side *o, const uint8_t *p1, int32_t part_len, int32_t left_len) {
+  memset(&g_ts, 0, sizeof g_ts);
+  g_ts.part_len = part_len;
+  o->reads = EVER;
+  pion_aio_test_send_gap(ts_gap_trim_to_20);
+  while (!g_ts.ready) {
+    IS(pion_aio_try_send(io, c, p1, part_len), 0);
+    IS(pion_aio_test_send_line(c), S_LEFT);
+    if (!g_ts.ready) IS(pion_aio_sleep(io, 1), 0);
+  }
+  pion_aio_test_send_gap(NULL);
+  ts_wait_room(io, o, left_len - 20);
+}
+static void ts_full_partial(sends *s) {
+  int64_t io = s->io, l = s->ms;
+  other_side o;
+  int64_t c = s_pair(io, l, &o, 0);
+  enum { BUF = 8192 };
+  uint8_t *buf = malloc(BUF);
+  CHECK(buf != NULL);
+  memset(buf, 0x42, BUF);
+  int saw_zero = 0, total = 0;
+  for (;;) {
+    int32_t r = pion_aio_try_send(io, c, buf, BUF);
+    CHECK(r >= 0 && r <= BUF);
+    IS(pion_aio_test_send_line(c), S_FREE);
+    if (r == 0) { saw_zero = 1; break; }
+    total += r;
+  }
+  CHECK(saw_zero && total > 0);
+  IS(pion_aio_try_send(io, c, buf, 0), PION_AIO_E_INVALID);
+  IS(pion_aio_try_send(io, c, buf, -1), PION_AIO_E_INVALID);
+  o.reads = EVER;
+  while (o.bytes < total) IS(pion_aio_sleep(io, 1), 0);
+  s_end(io, c, &o);
+
+  /* Deterministic partial write and 0-byte EAGAIN never leave LINE_LEFT. */
+  c = s_pair(io, l, &o, 0);
+  o.reads = EVER;
+  uint8_t *p = s_part(0, 0, 100);
+  memset(&g_ts, 0, sizeof g_ts);
+  g_ts.limit = 0;
+  pion_aio_test_send_gap(ts_gap_fixed);
+  IS(pion_aio_try_send(io, c, p, 100), 0);
+  IS(pion_aio_test_send_line(c), S_FREE);
+  g_ts.calls = 0;
+  g_ts.limit = 37;
+  IS(pion_aio_try_send(io, c, p, 100), 37);
+  IS(pion_aio_test_send_line(c), S_FREE);
+  pion_aio_test_send_gap(NULL);
+  IS(pion_aio_try_send(io, c, p + 37, 63), 63);
+  IS(pion_aio_test_send_line(c), S_FREE);
+  free(p);
+  s_end(io, c, &o);
+  CHECK(!o.broken && !o.half);
+  IS(o.n, 1);
+  IS(o.came[0][0], 1);
+
+  /* shutdown_send and close errors; peer hang_up error. */
+  c = s_pair(io, l, &o, 0);
+  IS(pion_aio_shutdown_send(io, c), 0);
+  IS(pion_aio_try_send(io, c, "a", 1), -EPIPE);
+  pion_aio_close(io, c);
+  IS(pion_aio_try_send(io, c, "a", 1), PION_AIO_E_CLOSED);
+  o.reads = EVER;
+  CHECK(!pthread_join(o.t, NULL));
+  hang_up(o.fd);
+
+  c = s_pair(io, l, &o, 0);
+  o.reads = EVER;
+  shutdown(o.fd, 2);
+  CHECK(!pthread_join(o.t, NULL));
+  hang_up(o.fd);
+  int32_t pe = 0;
+  while ((pe = pion_aio_try_send(io, c, buf, BUF)) >= 0) IS(pion_aio_sleep(io, 1), 0);
+  CHECK(pe == -EPIPE || pe == -ECONNRESET || pe == -ECONNABORTED);
+  pion_aio_close(io, c);
+  free(buf);
+}
+static void test_try_send_full_partial(int64_t io, int64_t l, int kind) {
+  sends s = {.f = ts_full_partial, .io = io, .ms = l, .kind = kind};
+  s_enter(io, kind);
+  s_go(&s);
+  s_wait(&s);
+  s_leave(kind);
+}
+/* An 8 MiB try_send to a non-reading peer stops well under half (covers Windows SEND_PIECE = 128 KiB chunking). */
+static void test_try_send_large_partial(int64_t io, int64_t l) {
+  enum { BIG = 8 << 20 };
+  other_side o;
+  int64_t c = s_pair(io, l, &o, 0);
+#ifndef _WIN32
+  int buf_sz = 256 << 10;
+  IS(setsockopt(pion_aio_test_fd(c), SOL_SOCKET, SO_SNDBUF, &buf_sz, sizeof buf_sz), 0);
+  IS(setsockopt(o.fd, SOL_SOCKET, SO_RCVBUF, &buf_sz, sizeof buf_sz), 0);
+#endif
+  uint8_t *big = calloc(1, BIG);
+  CHECK(big != NULL);
+  int32_t r = pion_aio_try_send(io, c, big, BIG);
+  CHECK(r > 0 && r < (BIG / 2));
+  IS(pion_aio_test_send_line(c), S_FREE);
+  free(big);
+  o.reads = EVER;
+  while (o.bytes < r) IS(pion_aio_sleep(io, 1), 0);
+  s_end(io, c, &o);
+}
+static void test_try_send_busy(int64_t io, int64_t l, int kind) {
+  for (int behind = 0; behind <= 2; behind += 2) {
+    a_line *w = calloc(1, sizeof *w);
+    s_line(w, io, l, kind, behind);
+    s_line_goes(w);
+    IS(pion_aio_test_send_line(w->c), behind ? S_SOME : S_ONE);
+    int64_t came = s_count(S_CAME), together = s_count(S_TOGETHER);
+    IS(pion_aio_try_send(io, w->c, "x", 1), 0);
+    IS(s_count(S_CAME), came);
+    IS(s_count(S_TOGETHER), together);
+    w->o.reads = EVER;
+    s_line_ends(w);
+    IS(pion_aio_test_send_line(w->c), S_FREE);
+    s_end(io, w->c, &w->o);
+    CHECK(!w->o.broken && !w->o.half);
+    IS(w->o.n, behind + 1);
+    free(w);
+  }
+}
+static void test_try_send_left(int64_t io, int64_t l, int kind) {
+  /* Partial LINE_LEFT -> exact LINE_LEFT (0 returned, freed) -> partial caller -> rest. */
+  a_line *w = calloc(1, sizeof *w);
+  int64_t c = ts_make_left(w, io, l, kind, HUGE_PART);
+  uint8_t *p1 = s_part(1, 0, 100);
+  ts_trim_left(io, c, &w->o, p1, 100, HUGE_PART);
+  memset(&g_ts, 0, sizeof g_ts);
+  g_ts.part_len = 100;
+  g_ts.limit = 20; /* finishes LINE_LEFT exactly, 0 of caller */
+  g_ts.spawn_waiter = 40; /* second call: caller alone, partial */
+  pion_aio_test_send_gap(ts_gap_exact_bytes);
+  IS(pion_aio_try_send(io, c, p1, 100), 0);
+  IS(pion_aio_test_send_line(c), S_FREE); /* freed cleanly, never stuck at Ok(0) */
+  IS(pion_aio_try_send(io, c, p1, 100), 40);
+  IS(pion_aio_test_send_line(c), S_FREE);
+  pion_aio_test_send_gap(NULL);
+  IS(pion_aio_try_send(io, c, p1 + 40, 60), 60);
+  IS(pion_aio_test_send_line(c), S_FREE);
+  free(p1);
+  s_end(io, c, &w->o);
+  CHECK(!w->o.broken && !w->o.half);
+  IS(w->o.n, 2);
+  IS(w->o.order[0], 0);
+  IS(w->o.order[1], 1);
+  free(w);
+
+  /* One call finishes LINE_LEFT AND writes part of caller: return counts only caller's bytes. */
+  w = calloc(1, sizeof *w);
+  c = ts_make_left(w, io, l, kind, HUGE_PART);
+  p1 = s_part(1, 0, 100);
+  ts_trim_left(io, c, &w->o, p1, 100, HUGE_PART);
+  memset(&g_ts, 0, sizeof g_ts);
+  g_ts.part_len = 100;
+  g_ts.limit = 20 + 40; /* finishes 20 bytes of LINE_LEFT plus 40 bytes of caller */
+  g_ts.spawn_waiter = -1;
+  pion_aio_test_send_gap(ts_gap_exact_bytes);
+  IS(pion_aio_try_send(io, c, p1, 100), 40);
+  IS(pion_aio_test_send_line(c), S_FREE);
+  pion_aio_test_send_gap(NULL);
+  IS(pion_aio_try_send(io, c, p1 + 40, 60), 60);
+  free(p1);
+  s_end(io, c, &w->o);
+  CHECK(!w->o.broken && !w->o.half);
+  IS(w->o.n, 2);
+  IS(w->o.order[0], 0);
+  IS(w->o.order[1], 1);
+  free(w);
+
+  /* Large LINE_LEFT (> SEND_BYTES, n == 1 path in try_send_behind). */
+  w = calloc(1, sizeof *w);
+#ifdef _WIN32
+  int32_t big = 950 << 10;
+#else
+  int32_t big = 600 << 10;
+#endif
+  c = ts_make_left(w, io, l, kind, big);
+  p1 = s_part(1, 0, 100);
+  memset(&g_ts, 0, sizeof g_ts);
+  w->o.reads = EVER;
+  pion_aio_test_send_gap(ts_gap_large_left);
+  int32_t r = 0, got = 0;
+  while (got < 100) {
+    r = pion_aio_try_send(io, c, p1 + got, 100 - got);
+    CHECK(r >= 0);
+    if (r == 0) IS(pion_aio_sleep(io, 1), 0);
+    else got += r;
+  }
+  pion_aio_test_send_gap(NULL);
+#ifndef _WIN32
+  CHECK(g_ts.seen_large);
+#endif
+  IS(pion_aio_test_send_line(c), S_FREE);
+  free(p1);
+  s_end(io, c, &w->o);
+  CHECK(!w->o.broken && !w->o.half);
+  IS(w->o.n, 2);
+  IS(w->o.order[0], 0);
+  IS(w->o.order[1], 1);
+  free(w);
+
+  /* The other side is gone while something is left: this call says so, and not for ever that there is no room. */
+  w = calloc(1, sizeof *w);
+  c = ts_make_left(w, io, l, kind, HUGE_PART);
+  w->o.reads = EVER;
+  shutdown(w->o.fd, 2);
+  CHECK(!pthread_join(w->o.t, NULL));
+  hang_up(w->o.fd);
+  TILL((r = pion_aio_try_send(io, c, "a", 1)));
+  CHECK(r == -EPIPE || r == -ECONNRESET || r == -ECONNABORTED);
+  pion_aio_close(io, c);
+  free(w);
+}
+/* Somebody closes the connection just as this call has its turn: it says that, and not what the system makes of it. */
+static void test_try_send_closed_amid(int64_t io, int64_t l, int kind) {
+  for (int left = 0; left < 2; left++) {
+    a_line *w = calloc(1, sizeof *w);
+    int64_t c = left ? ts_make_left(w, io, l, kind, HUGE_PART) : s_pair(io, l, &w->o, 0);
+    g_befalls.at = 1;
+    g_befalls.io = io;
+    g_befalls.c = c;
+    g_befalls.what = CLOSED_THEN;
+    pion_aio_test_send_gap(befalls);
+    int32_t r = pion_aio_try_send(io, c, "a", 1);
+    pion_aio_test_send_gap(NULL);
+#ifdef _WIN32 /* there a `close` ends the socket only once nobody is at it, so what fits still goes */
+    if (r != 1) IS(r, PION_AIO_E_CLOSED);
+#else
+    IS(r, PION_AIO_E_CLOSED);
+#endif
+    IS(g_befalls.what, 0);
+    s_end(io, c, &w->o);
+    free(w);
+  }
+}
+#ifndef _WIN32
+/* Once a Mac had no memory for what somebody sends, a connection is given no more than it takes whole, and two parts that are more than
+ * that together are not taken at all: so what is left of a canceled `send` goes alone then, and this call's own behind it. Nor does one
+ * call end behind the first of such pieces while there is room for more. */
+static void test_try_send_in_chains(int64_t io, int64_t l, int kind) {
+  a_line *w = calloc(1, sizeof *w);
+  int64_t c = ts_make_left(w, io, l, kind, HUGE_PART);
+  uint8_t *p = s_part(1, 0, 100);
+  pion_aio_test_chains(S_CALM);
+  w->o.reads = EVER;
+  for (int32_t got = 0; got < 100;) {
+    int32_t r = pion_aio_try_send(io, c, p + got, 100 - got);
+    CHECK(r >= 0);
+    if (!r) IS(pion_aio_sleep(io, 1), 0);
+    got += r;
+  }
+  IS(pion_aio_test_send_line(c), S_FREE);
+  free(p);
+  s_end(io, c, &w->o);
+  CHECK(!w->o.broken && !w->o.half);
+  IS(w->o.n, 2);
+
+  /* Finishing a short LINE_LEFT alone in chains immediately sends the caller's own bytes in the same call. */
+  CHECK(pion_aio_test_chains(0) > 0);
+  c = ts_make_left(w, io, l, kind, HUGE_PART);
+  p = s_part(1, 0, 100);
+  ts_trim_left(io, c, &w->o, p, 100, HUGE_PART);
+  pion_aio_test_chains(S_CALM);
+  IS(pion_aio_try_send(io, c, p, 100), 100);
+  IS(pion_aio_test_send_line(c), S_FREE);
+  free(p);
+  s_end(io, c, &w->o);
+  CHECK(!w->o.broken && !w->o.half);
+  IS(w->o.n, 2);
+
+  c = s_pair(io, l, &w->o, 0);
+  IS(setsockopt(pion_aio_test_fd(c), SOL_SOCKET, SO_SNDBUF, &(int){1 << 20}, sizeof(int)), 0);
+  p = s_part(0, 0, S_MUCH);
+  CHECK(pion_aio_try_send(io, c, p, S_MUCH) > S_ONCE);
+  CHECK(pion_aio_test_chains(0) > 0);
+  free(p);
+  s_end(io, c, &w->o);
+  free(w);
+}
+#endif
+static void test_try_send_waiter_arrives(int64_t io, int64_t l, int kind) {
+  /* Fast path: full (100), EAGAIN (0), and partial (40) hand off to queued waiter without LINE_LEFT. */
+  static const int32_t caps[] = {100, 0, 40};
+  for (int i = 0; i < 3; i++) {
+    other_side o;
+    int64_t c = s_pair(io, l, &o, 0);
+    o.reads = EVER;
+    sends waiter = {.f = s_once, .io = io, .c = c, .ms = -1, .len = 80, .kind = PLAIN, .who = 1, .got = 1};
+    uint8_t *p = s_part(0, 0, 100);
+    memset(&g_ts, 0, sizeof g_ts);
+    g_ts.waiter = &waiter;
+    g_ts.spawn_waiter = 1;
+    g_ts.came = s_count(S_CAME);
+    g_ts.limit = caps[i];
+    pion_aio_test_send_gap(ts_gap_waiter);
+    IS(pion_aio_try_send(io, c, p, 100), caps[i]);
+    pion_aio_test_send_gap(NULL);
+    s_wait(&waiter);
+    IS(waiter.got, 0);
+    IS(pion_aio_test_send_line(c), S_FREE);
+    free(p);
+    s_end(io, c, &o);
+    if (caps[i] != 40) {
+      CHECK(!o.broken && !o.half);
+      IS(o.n, caps[i] == 100 ? 2 : 1);
+      IS(o.order[0], caps[i] == 100 ? 0 : 1);
+    }
+  }
+
+  /* LINE_LEFT path: waiter arrives during send_now; order is [left(0), me(1), waiter(2)]. */
+  a_line *w = calloc(1, sizeof *w);
+  int64_t c = ts_make_left(w, io, l, kind, HUGE_PART);
+  uint8_t *p1 = s_part(1, 0, 100);
+  ts_trim_left(io, c, &w->o, p1, 100, HUGE_PART);
+  sends waiter = {.f = s_once, .io = io, .c = c, .ms = -1, .len = 80, .kind = PLAIN, .who = 2, .got = 1};
+  memset(&g_ts, 0, sizeof g_ts);
+  g_ts.waiter = &waiter;
+  g_ts.spawn_waiter = 1;
+  g_ts.came = s_count(S_CAME);
+  g_ts.limit = -1;
+  pion_aio_test_send_gap(ts_gap_waiter);
+  IS(pion_aio_try_send(io, c, p1, 100), 100);
+  pion_aio_test_send_gap(NULL);
+  s_wait(&waiter);
+  IS(waiter.got, 0);
+  IS(pion_aio_test_send_line(c), S_FREE);
+  free(p1);
+  s_end(io, c, &w->o);
+  CHECK(!w->o.broken && !w->o.half);
+  IS(w->o.n, 3);
+  IS(w->o.order[0], 0);
+  IS(w->o.order[1], 1);
+  IS(w->o.order[2], 2);
+  free(w);
+}
+static void test_try_send_keeps_cancel(int64_t io, int64_t l, int kind) {
+  static const int32_t caps[] = {-1, 0};
+  for (int i = 0; i < 2; i++) {
+    other_side o;
+    int64_t c = s_pair(io, l, &o, 0);
+    o.reads = EVER;
+    sends s = {.f = ts_cancel_once, .io = io, .c = c, .len = 64, .kind = kind, .who = 0};
+    memset(&g_ts, 0, sizeof g_ts);
+    g_ts.limit = caps[i];
+    s_enter(io, kind);
+    s_go(&s);
+    g_ts.came = s.id;
+    pion_aio_test_send_gap(ts_gap_cancel);
+    atomic_store(&g_ts.go, 1);
+    s_wait(&s);
+    s_leave(kind);
+    pion_aio_test_send_gap(NULL);
+    IS(s.got, caps[i] < 0 ? 64 : 0);
+    IS(s.res[0], caps[i] < 0 ? 64 : 0);
+    IS(s.next, PION_AIO_E_CANCELED);
+    IS(s.res[1], 0);
+    s_end(io, c, &o);
+  }
+  /* With preexisting LINE_LEFT too: cancel is not consumed. */
+  a_line *w = calloc(1, sizeof *w);
+  int64_t c = ts_make_left(w, io, l, kind, HUGE_PART);
+  w->o.reads = EVER;
+  sends s = {.f = ts_cancel_once, .io = io, .c = c, .len = 64, .kind = kind, .who = 1};
+  memset(&g_ts, 0, sizeof g_ts);
+  g_ts.limit = 0;
+  s_enter(io, kind);
+  s_go(&s);
+  g_ts.came = s.id;
+  pion_aio_test_send_gap(ts_gap_cancel);
+  atomic_store(&g_ts.go, 1);
+  s_wait(&s);
+  s_leave(kind);
+  pion_aio_test_send_gap(NULL);
+  IS(s.got, 0);
+  IS(s.res[0], 0);
+  IS(s.next, PION_AIO_E_CANCELED);
+  IS(s.res[1], 0);
+  s_end(io, c, &w->o);
+  free(w);
+}
+static void test_try_send_fair(int64_t io, int64_t l) {
+  other_side o;
+  int64_t c = s_pair(io, l, &o, 0);
+  memset(&g_ts, 0, sizeof g_ts);
+  pion_aio_test_send_gap(ts_gap_zero);
+  sends spin = {.f = ts_spin_writer, .io = io, .c = c, .kind = FIBER, .who = 0};
+  sends peer = {.f = ts_sibling_sleeper, .io = io, .c = c, .kind = FIBER, .who = 1};
+  s_enter(io, FIBER);
+  s_go(&spin);
+  s_go(&peer);
+  s_wait(&peer);
+  s_wait(&spin);
+  s_leave(FIBER);
+  pion_aio_test_send_gap(NULL);
+  IS(peer.n, 50);
+  s_end(io, c, &o);
+}
+
 static int64_t s_listen(int64_t io) { /* and there is something to send */
   unsigned x = 1;
   for (int i = 0; i < PERIOD; i++) g_bytes[i] = g_bytes[i + PERIOD] = (uint8_t)(s_any(&x, 1 << 16) >> 3);
@@ -1007,11 +1508,20 @@ static void test_sends(int64_t io, int kind) {
   RUN(test_send_shutdown(kind));
   if (g_mode == PION_AIO_THREADS && kind == TASK) RUN(test_send_batch(io, l, kind));
   RUN(test_send_tries(io, l, kind));
+  RUN(test_try_send_full_partial(io, l, kind));
+  if (kind != TASK) RUN(test_try_send_large_partial(io, l));
+  RUN(test_try_send_busy(io, l, kind));
+  RUN(test_try_send_left(io, l, kind));
+  RUN(test_try_send_waiter_arrives(io, l, kind));
+  RUN(test_try_send_closed_amid(io, l, kind));
+  if (kind != PLAIN) RUN(test_try_send_keeps_cancel(io, l, kind));
+  if (kind == FIBER && g_cores == 1) RUN(test_try_send_fair(io, l));
 #ifndef _WIN32
   if (kind == PLAIN) RUN(test_send_stack_gone(io, l));
   RUN(test_send_no_memory(io, l, kind));
   RUN(test_send_half(io, l, kind));
   RUN(test_send_half_together(io, l, kind));
+  RUN(test_try_send_in_chains(io, l, kind));
   if (kind == PLAIN && g_mode == PION_AIO_THREADS) RUN(test_send_no_memory_long(io, l));
 #ifdef __APPLE__
   if (kind == PLAIN) RUN(test_send_whole(io, l));

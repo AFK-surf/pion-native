@@ -169,6 +169,7 @@ that had to wait go out together, in one call to the system, so it is also faste
 - When more than 1 MiB of it is left then, nothing can be sent on that connection any more: each `send` fails with
   `Os(32)`. Close it.
 - A `Batch` does not wait for these. Send on a connection with one or the other.
+- `try_send(c, data)` (after 0.15.2) sends what fits right now and returns how many bytes went out (`Ok(0)` when another task is sending on `c` or there is no room), without waiting, leaving a remainder in `c`, or consuming a cancel. If a canceled or timed-out `send` left bytes on `c`, `try_send` sends those first and counts only its own bytes. Guard `try_send` together with queuing any remainder under one lock or one writer, and do not call `try_send` while a slow-writer queue is non-empty.
 - With more than one core (since 0.13.1) a message does not wait for a task that computes at the thread of its sender, or of one in
   front of it; only the `send` itself comes back once its thread has time for it. The exceptions: the first one waits until the
   other side has made room, and just then a task begins to compute at its thread; that thread went from one task to the next while
@@ -1057,14 +1058,14 @@ On macOS and iOS, whichever implementation runs:
 - A block device cannot be opened (`Invalid`).
 - A listener keeps at most 128 clients waiting, unless the system was told otherwise (`kern.ipc.somaxconn`).
 - What was sent and not read yet is kept in memory that all programs share, 64 to 512 MB by how much the Mac has. When many
-  peers do not read and there is none left, a `send` waits until there is some, within its time limit. Give it at most 64 KiB
-  at once if that may happen: of more macOS does not say how much went, so such a `send` may end with `Os(105)`, and then
+  peers do not read and there is none left, a `send` waits until there is some, within its time limit. Give `send` or `try_send` at most 64 KiB
+  at once if that may happen: of more macOS does not say how much went, so such a call may end with `Os(105)`, and then
   nothing can be sent on that connection any more. Close it. On a connection that was full before, that may happen from 2 KiB on.
 
 On Windows, whichever implementation runs:
 
 - A `send` has ended once the system took the data. Windows takes all that it is given, however much, while there is any room
-  in the connection's buffer: of a direct `send` that is 128 KiB at a time, of a batch the whole. So a peer that does not
+  in the connection's buffer: of a direct `send` or `try_send` that is 128 KiB at a time, of a batch the whole. So a peer that does not
   read is noticed a little later than on Linux.
 - After a connection broke, `send` may say `Os(104)` or `Os(103)` where Linux says `Os(32)`.
 - Time limits end up to a clock tick late (about 16 ms, unless the program asked the system for a finer one), except those of a task of `Fibers`.

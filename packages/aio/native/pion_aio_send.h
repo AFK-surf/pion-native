@@ -516,3 +516,89 @@ static int32_t send_part(slot *s, task *t, const uint8_t *p, int32_t len, int64_
     return send_over(s, p, len, done, r);
   return r;
 }
+
+/* ---- Non-blocking send ----
+ * Sends what fits right now without waiting or taking a cancel, and never leaves a remainder of its own in `LINE_LEFT`.
+ * While nobody sends and a canceled or timed-out `send` left bytes in `LINE_LEFT`, those go first and only this call's
+ * own bytes are counted in the result. */
+static AWAY int32_t try_send_over(slot *s, int32_t r) {
+  sending me = {.fd = -1};
+  lead_on(s, &me, 0); /* 0: never calls `rest_of`, never leaves `LINE_LEFT`, always hands the lead on */
+  return r;
+}
+/* As much of that as goes now, or why nothing does. In chains one call takes no more than what goes whole, and Windows takes all
+ * that it is given while there is any room: so there it goes in pieces, for as long as each of them went. */
+#ifdef _WIN32
+#define in_pieces() 0
+#else
+#define in_pieces() in_chains()
+#endif
+static AWAY int32_t send_fits(slot *s, const uint8_t *p, int32_t len) {
+  int32_t done = 0, has, r;
+  do {
+    has = len - done;
+#ifdef _WIN32
+    if (has > SEND_PIECE) has = SEND_PIECE;
+#endif
+    part v = PART(p + done, has);
+    if ((r = send_now(s, &v, 1)) > 0) done += r;
+  } while (r > 0 && done < len && (r == has || in_pieces()));
+  return done ? done : r;
+}
+static AWAY int32_t try_send_behind(slot *s, const uint8_t *p, int32_t len, int32_t was) {
+  if (was != LINE_LEFT) return is_closing(s) ? CLOSED : 0;
+  mu *l = line_lock(s);
+  int32_t now = atomic_load_explicit(&s->line, memory_order_relaxed);
+  if ((now != LINE_FREE && now != LINE_LEFT) ||
+      !atomic_compare_exchange_strong_explicit(&s->line, &now, LINE_SOME, memory_order_acquire, memory_order_relaxed)) {
+    line_unlock(l);
+    return is_closing(s) ? CLOSED : 0;
+  }
+  sending *left = s->first;
+  int32_t left_rem = left ? left->len - left->done : 0;
+  line_unlock(l);
+  /* `s->line` is LINE_SOME and nobody else touches `left` until `pass_on`; waiters append behind it and sleep. */
+  int32_t went = 0, own = 0;
+  sending *over = NULL;
+  if (is_closing(s)) went = -EAGAIN;
+  else if (left && !in_pieces() && len <= SEND_BYTES - left_rem) {
+    part v[2] = {PART(left->p + left->done, left_rem), PART(p, len)};
+    went = send_now(s, v, 2);
+  } else {
+    if (left) went = send_fits(s, left->p + left->done, left_rem);
+    if (went == left_rem) own = is_closing(s) ? -EAGAIN : send_fits(s, p, len);
+  }
+  int32_t failed = went < 0 ? went : own < 0 ? own : 0;
+  if (failed) failed = is_closing(s) ? CLOSED : failed == -EAGAIN ? 0 : failed;
+  if (went < 0) went = 0;
+  if (own > 0) went += own;
+  int32_t left_done = went < left_rem ? went : left_rem;
+  int32_t me_done = went - left_done;
+  if (!failed && !me_done && is_closing(s)) failed = CLOSED;
+  news w;
+  news_none(&w);
+  l = line_lock(s);
+  if (left) {
+    left->done += left_done;
+    if (left->done == left->len) {
+      line_out(s, left);
+      over = left;
+    }
+  }
+  pass_on(s, &w);
+  tell(l, &w);
+  free(over);
+  return failed ? failed : me_done;
+}
+static int32_t try_send_part(slot *s, const uint8_t *p, int32_t len) {
+  if (is_closing(s)) return CLOSED;
+  int32_t was = LINE_FREE;
+  if (!atomic_compare_exchange_strong_explicit(&s->line, &was, LINE_ONE, memory_order_acquire, memory_order_relaxed))
+    return try_send_behind(s, p, len, was);
+  int32_t went = send_fits(s, p, len);
+  int32_t r = went > 0 ? went : is_closing(s) ? CLOSED : went == -EAGAIN ? 0 : went;
+  was = LINE_ONE;
+  if (!atomic_compare_exchange_strong_explicit(&s->line, &was, LINE_FREE, memory_order_release, memory_order_relaxed))
+    return try_send_over(s, r);
+  return r;
+}

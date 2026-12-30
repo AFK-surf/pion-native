@@ -1680,13 +1680,13 @@ static void file_has(const char *p, size_t n) {
 #endif
   IS(fclose(f), 0);
 }
-enum { CHECKS, TRIES_TO_TAKE, TRIES_TO_SEND, DRAINS, TAKES_ON, LOOKS_AT_THE_DOOR, READS_ON, ASKS_A_NAME, OPENS_ON };
+enum { CHECKS, TRIES_TO_TAKE, TRIES_TO_SEND, DRAINS, TAKES_ON, LOOKS_AT_THE_DOOR, READS_ON, TRIES_A_PART, ASKS_A_NAME, OPENS_ON };
 #ifdef __linux__
 #define SPINS (OPENS_ON + 1)
 #else
 #define SPINS ASKS_A_NAME /* there it waits for each name */
 #endif
-static struct { int64_t inner, at; chan *none, *full, *one; } g_spins; /* `at`: a listener or a file */
+static struct { int64_t inner, at; chan *none, *full, *one; } g_spins; /* `at`: a listener, a file or a connection */
 static void spins_bound(fjob *j) {
   int64_t got = 0, gave = pion_aio_test_took(2);
   int calls = 0;
@@ -1703,6 +1703,7 @@ static void spins_bound(fjob *j) {
     else if (j->limit == DRAINS) IS(__wrap_pion_chan_try_drain(g_spins.none, &into, 1), 0);
     else if (j->limit == LOOKS_AT_THE_DOOR) IS(pion_aio_accept(j->io, g_spins.at, 0), PION_AIO_E_TIMED_OUT);
     else if (j->limit == READS_ON) IS(pion_aio_read_at(j->io, g_spins.at, 0, &x, 1), 1);
+    else if (j->limit == TRIES_A_PART) CHECK(pion_aio_try_send(j->io, g_spins.at, "12345678", 8) >= 0); /* nobody reads, so soon there is no room */
     else if (j->limit == ASKS_A_NAME) {
       IS(kind_at(j->io, "/", 1), 1);
       IS(pion_aio_test_alone(), j->a == AT_ITS_THREAD); /* from the first call on, or the others would wait until the system once does not know that name */
@@ -1738,8 +1739,12 @@ static void test_held_spins(int where) {
       int64_t of = where == IN_ITS_GROUP ? g_spins.inner : io;
       if (call == LOOKS_AT_THE_DOOR) CHECK((g_spins.at = pion_aio_listen(of, "127.0.0.1", 9, 0)) > 0);
       if (call == READS_ON) CHECK((g_spins.at = pion_aio_open_file(of, g_path, (int32_t)strlen(g_path), 0, 0)) > 0);
+      int64_t l = call == TRIES_A_PART ? pion_aio_listen(of, "127.0.0.1", 9, 0) : 0;
+      int raw = -1;
+      if (l) g_spins.at = pair(of, l, &raw);
       fjob j[2] = {{.f = spins_bound, .io = of, .a = where, .nth = how, .limit = call}, {.f = sets_it, .io = of}};
       at_one_thread(io, j, 2, where == IN_ITS_GROUP);
+      if (l) hang_up(raw);
       IS(pion_aio_shutdown(g_spins.inner), 0);
       IS(pion_aio_shutdown(io), 0);
     }

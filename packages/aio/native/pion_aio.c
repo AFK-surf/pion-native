@@ -1837,6 +1837,7 @@ struct batch {
   int32_t nlent, lent_works, no_lent; /* works: the kernel used it; no: it cannot */
   int32_t nring;                      /* standing receives the kernel has, which may take a buffer of `lent` */
   int32_t far;                        /* the kernel reads far ahead: see `uring_step` */
+  int32_t large;                      /* it was asked for pages of 2 MiB, see `large_pages` */
 #endif
 };
 #define BUF_BITS 20
@@ -4740,6 +4741,9 @@ int64_t pion_aio_batch_open(int64_t h, int32_t ops, int32_t buf_size) {
   do b->mem = mmap(NULL, b->mem_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
   while (b->mem == MAP_FAILED && !tries++ && rings_give_way(errno));
   if (b->mem == MAP_FAILED) { b->mem = NULL; e = -ENOMEM; }
+#ifdef __linux__
+  if (!e) madvise(b->mem, b->mem_len, MADV_NOHUGEPAGE); /* or the first buffer takes 2 MiB where the system has large pages for everybody. See `large_pages` */
+#endif
   if (!e && io->mode == PION_AIO_THREADS && (b->wake_fd = wake_new()) < 0) e = b->wake_fd;
   if (!e && !on_ring(io) && io->mode != PION_AIO_THREADS && io->mode != PION_AIO_FAKE) e = set_open(b);
 #endif
@@ -4836,6 +4840,14 @@ static int is_taken(const batch *b, int64_t target) {
   const watch *w = watch_of(b, target);
   return w && w->h == target && w->head[0] >= 0 && b->ops[w->tail[0]].all;
 }
+#ifdef __linux__
+/* What goes past the cache goes straight between the disk and these pages, and the kernel takes hold of each of them: that is most of what a read of 64 KiB
+ * costs the processor. Of large ones it needs one. For all else they are of no use, and take memory for what nobody uses (`pion_aio_batch_open`). */
+static void large_pages(batch *b) {
+  b->large = 1;
+  if (b->stride > 4096) madvise(b->mem, b->mem_len, MADV_HUGEPAGE);
+}
+#endif
 static int64_t submit(batch *b, int32_t kind, int64_t target, int64_t buf, int32_t from, int32_t len, int64_t at, int64_t tag,
                       const void *addr, int32_t addr_len) {
   static const int32_t on[] = {0, K_LISTENER, 0, K_CONN, K_CONN, K_FILE, K_FILE, K_FILE, 0};
@@ -4866,6 +4878,9 @@ static int64_t submit(batch *b, int32_t kind, int64_t target, int64_t buf, int32
     if (s) unpin(s);
     return r;
   }
+#ifdef __linux__
+  if (has_buf && side < 0 && s->direct && !b->large) large_pages(b);
+#endif
   b->free_op = o->next;
   b->nplain += !has_buf;
   b->nall += all;
@@ -5328,6 +5343,14 @@ int32_t pion_aio_test_batch(int64_t h, int32_t idle) {
   free(where);
   unpin(s);
   return bad;
+}
+const void *pion_aio_test_bufs(int64_t h) {
+  slot *s;
+  batch *b = batch_of(h, &s);
+  if (!b) return NULL;
+  const void *p = b->mem;
+  unpin(s);
+  return p;
 }
 /* Whether others have told the batch of something that is over, and it has not looked yet. */
 int32_t pion_aio_test_unheard(int64_t h);

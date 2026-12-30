@@ -8114,18 +8114,9 @@ static void test_marked_by_name(void) {
 }
 /* Of a stack whose first page is 2 MiB large that much is in use. Nothing asks a kernel that marks pages for small ones. */
 static void test_small_pages(void) {
-  char *low, line[512];
-  unsigned long first, end;
-  int here = 0, small = access("/sys/kernel/mm/transparent_hugepage", F_OK) != 0; /* it has no large ones */
+  char *low;
   void *k = take_stack(1, &low, 1);
-  FILE *f = fopen("/proc/self/smaps", "r");
-  CHECK(f);
-  while (fgets(line, sizeof line, f)) {
-    if (sscanf(line, "%lx-%lx ", &first, &end) == 2) here = first <= (uintptr_t)low && (uintptr_t)low < end;
-    else if (here && !strncmp(line, "VmFlags:", 8)) small |= strstr(line, " nh") != NULL;
-  }
-  fclose(f);
-  IS(small, 1);
+  IS(may_be_large(low), 0);
   pion_aio_test_unmap(k);
 }
 /* The kernel said that it can mark pages, and refuses. When a mapping is locked (EINVAL) the next one is tried again. */

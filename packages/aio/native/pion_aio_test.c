@@ -3793,6 +3793,42 @@ static void own_stack_goes(own_stack *o) {
 #endif
 }
 
+#ifdef __linux__
+/* Whether the system may put a page of 2 MiB where `p` lies. */
+static int may_be_large(const void *p) {
+  char line[512];
+  unsigned long first, end;
+  int here = 0, may = -1;
+  if (access("/sys/kernel/mm/transparent_hugepage", F_OK)) return 0; /* it has none */
+  FILE *f = fopen("/proc/self/smaps", "r");
+  CHECK(f);
+  while (fgets(line, sizeof line, f)) {
+    if (sscanf(line, "%lx-%lx ", &first, &end) == 2) here = first <= (uintptr_t)p && (uintptr_t)p < end;
+    else if (here && !strncmp(line, "VmFlags:", 8)) may = !strstr(line, " nh");
+  }
+  fclose(f);
+  return may;
+}
+/* Of a batch only what was used takes memory, and not 2 MiB with the first buffer. But what goes past the cache goes faster there, if it is more than a page. */
+static void test_large_pages(int64_t io) {
+  static const struct { int32_t size, direct, large; } all[] = {{LARGE, 0, 0}, {LARGE, 1, 1}, {4096, 1, 0}};
+  int none = access("/sys/kernel/mm/transparent_hugepage", F_OK) != 0;
+  for (int i = 0; i < 3; i++) {
+    int64_t f = pion_aio_open_file(io, g_path, (int32_t)strlen(g_path), all[i].direct, 1), b = pion_aio_batch_open(io, 4, all[i].size);
+    IS(may_be_large(pion_aio_test_bufs(b)), 0);
+    if (f < 0) IS(f, -EINVAL); /* this file system has nothing that goes past the cache */
+    for (int write = 0; f > 0 && write < 2; write++) {
+      CHECK(pion_aio_batch_submit(b, write ? PION_AIO_WRITE : PION_AIO_READ, f, buf_of(b), 0, 4096, 0, 0) > 0);
+      IS(may_be_large(pion_aio_test_bufs(b)), all[i].large && !none);
+      pion_aio_batch_free(b, one(b).buf);
+    }
+    pion_aio_batch_close(b);
+    if (f > 0) pion_aio_close(io, f);
+  }
+  cut_file(0);
+}
+#endif
+
 #include "pion_aio_names_test.h"
 #include "pion_aio_send_test.h"
 #if ((defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))) || (defined(_WIN32) && defined(__x86_64__))
@@ -3828,6 +3864,9 @@ static void test_without_tasks(int64_t io, int64_t l) {
   RUN(test_order(io, l));
 #ifndef _WIN32
   RUN(test_batch_no_memory(io, l));
+#endif
+#ifdef __linux__
+  RUN(test_large_pages(io));
 #endif
   RUN(test_standing_closed(io, l));
   RUN(test_at_accept(io));

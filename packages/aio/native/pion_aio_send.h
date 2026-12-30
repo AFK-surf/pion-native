@@ -24,7 +24,6 @@
 #define REST_MOST (1 << 20)    /* to keep more for a peer that does not read would let a few of those use up the memory */
 /* `slot.line`: nobody is at it; one is, and nobody came meanwhile; one is, and has to look who waits; nobody, but something is
  * left. The first two change without the lock, so with nobody else around it is never taken. */
-enum { LINE_FREE, LINE_ONE, LINE_SOME, LINE_LEFT };
 enum { IN_LINE, WITH_SYSTEM, LEADS, TOLD };
 typedef struct sending {
   struct sending *next, *before; /* a ring: the first one's `before` is the last. NULL: it is in no line */

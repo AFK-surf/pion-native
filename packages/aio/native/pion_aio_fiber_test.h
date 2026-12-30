@@ -650,6 +650,284 @@ static void test_fiber_no_room(int64_t io) {
   pion_aio_close(io, j.a);
   pion_aio_close(io, l);
 }
+#ifdef __linux__
+void pion_aio_test_stretch(int64_t ns);
+void pion_aio_test_get_on(int32_t yes);
+int32_t pion_aio_test_ready(void);
+typedef struct { int64_t io, c; _Atomic int stop, sent, asleep, woke, at; _Atomic uintptr_t pt, end_pt; int32_t err; } fast_send_arg;
+static void fast_send_full_fn(fjob *j) {
+  fast_send_arg *a = (fast_send_arg *)(uintptr_t)j->a;
+  uint8_t buf[1500];
+  for (int i = 0; i < 128 && !a->err; i++) {
+    memset(buf, (uint8_t)(i + 1), sizeof buf);
+    int32_t r = pion_aio_send(a->io, a->c, buf, sizeof buf, 20000);
+    if (r) a->err = r;
+    else atomic_fetch_add(&a->sent, 1);
+  }
+}
+static void fast_send_loop_fn(fjob *j) {
+  fast_send_arg *a = (fast_send_arg *)(uintptr_t)j->a;
+  uint8_t buf[64];
+  memset(buf, 'q', sizeof buf);
+  for (int i = 0; i < 20000 && !atomic_load(&a->stop); i++) {
+    if (pion_aio_send(a->io, a->c, buf, sizeof buf, 20000)) break;
+    atomic_fetch_add(&a->sent, 1);
+  }
+}
+static void fast_send_peer_fn(fjob *j) {
+  fast_send_arg *a = (fast_send_arg *)(uintptr_t)j->a;
+  pion_aio_stay(1);
+  IS(pion_aio_sleep(a->io, 1), 0);
+  atomic_store(&a->stop, 1);
+  pion_aio_stay(-1);
+}
+static void fast_send_pinned_nap_fn(fjob *j) {
+  fast_send_arg *a = (fast_send_arg *)(uintptr_t)j->a;
+  atomic_store(&a->pt, (uintptr_t)pthread_self());
+  pion_aio_stay(1);
+  IS(pion_aio_check(a->io), 0);
+  atomic_store(&a->asleep, 1);
+  IS(pion_aio_sleep(a->io, 1), 0);
+  atomic_store(&a->end_pt, (uintptr_t)pthread_self());
+  atomic_store(&a->at, atomic_load(&a->sent));
+  j->got = atomic_load(&a->sent);
+  atomic_store(&a->woke, 1);
+  pion_aio_stay(-1);
+}
+static void fast_send_tail_fn(fjob *j) {
+  fast_send_arg *a = (fast_send_arg *)(uintptr_t)j->a;
+  uint8_t tail[39];
+  memset(tail, 0xab, sizeof tail);
+  a->err = pion_aio_send(a->io, a->c, tail, sizeof tail, 20000);
+  atomic_store(&a->stop, 1);
+}
+static void test_fiber_fast_send(int64_t io) {
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  int raw;
+  int64_t c = pair(io, l, &raw);
+  uint8_t small[64], big[65536], got[65536];
+  for (size_t i = 0; i < sizeof small; i++) small[i] = (uint8_t)(i * 3 + 1);
+  for (size_t i = 0; i < sizeof big; i++) big[i] = (uint8_t)(i * 7 + 5);
+  no_wait(raw);
+  /* 1. Single-core control: small and large sends arrive intact without taking the multi-core fast path. */
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 32; i++) IS(pion_aio_send(io, c, small, sizeof small, 20000), 0);
+  IS(pion_aio_send(io, c, big, sizeof big, 20000), 0);
+  pion_aio_group_exit();
+  for (int i = 0; i < 32; i++) {
+    int32_t got_n = 0;
+    while (got_n < (int32_t)sizeof small) {
+      int n = get(raw, (char *)got + got_n, sizeof small - (size_t)got_n);
+      if (n < 0) { CHECK(would_block()); nap(1); continue; }
+      CHECK(n > 0);
+      got_n += n;
+    }
+    CHECK(!memcmp(got, small, sizeof small));
+  }
+  int32_t got_big = 0;
+  while (got_big < (int32_t)sizeof big) {
+    int n = get(raw, (char *)got + got_big, sizeof big - (size_t)got_big);
+    if (n < 0) { CHECK(would_block()); nap(1); continue; }
+    CHECK(n > 0);
+    got_big += n;
+  }
+  CHECK(!memcmp(got, big, sizeof big));
+  pion_aio_close(io, c);
+  hang_up(raw);
+  pion_aio_close(io, l);
+
+  /* 2. Multi-core (seats != NULL): exercise fallback, ordering, fairness, reset error,
+   * fast-path bypass, deterministic 49/50 us SPINS_FOR gating, and real 1 ms neighbor wakeup. */
+  pion_aio_test_get_on(1);
+  pion_aio_test_takes(0);
+  int64_t mio = (pion_aio_open)(PION_AIO_FIBERS, 8, 2);
+  CHECK(mio > 0);
+  int64_t ml = pion_aio_listen(mio, "127.0.0.1", 9, 0);
+  int mraw;
+  int64_t mc;
+
+  /* 2a. Full send buffer with FAST_SEND_MAX (1500 B) on multi-core falls back cleanly. */
+  int little = 16384;
+  mc = pair(mio, ml, &mraw);
+  CHECK(!setsockopt(pion_aio_test_fd(mc), SOL_SOCKET, SO_SNDBUF, (void *)&little, sizeof little));
+  no_wait(mraw);
+  fast_send_arg full = {.io = mio, .c = mc};
+  fjob jfull = {.f = fast_send_full_fn, .io = mio, .a = (int64_t)(uintptr_t)&full};
+  IS(pion_aio_group_enter(mio), 0);
+  fgo(&jfull);
+  IS(pion_aio_sleep(mio, 5), 0);
+  for (int i = 0; i < 128; i++) {
+    int32_t got_n = 0;
+    while (got_n < 1500) {
+      int n = get(mraw, (char *)got + got_n, 1500 - (size_t)got_n);
+      if (n < 0) { CHECK(would_block()); IS(pion_aio_sleep(mio, 1), 0); continue; }
+      CHECK(n > 0);
+      got_n += n;
+    }
+    for (int k = 0; k < 1500; k++) IS(got[k], (uint8_t)(i + 1));
+  }
+  pion_aio_group_exit();
+  IS(full.err, 0);
+  IS(atomic_load(&full.sent), 128);
+  pion_aio_close(mio, mc);
+  hang_up(mraw);
+
+  /* 2b. Full/partial buffer timeout preserves FIFO order: any queued remainder arrives before the next frame. */
+  mc = pair(mio, ml, &mraw);
+  CHECK(!setsockopt(pion_aio_test_fd(mc), SOL_SOCKET, SO_SNDBUF, (void *)&little, sizeof little));
+  CHECK(!setsockopt(mraw, SOL_SOCKET, SO_RCVBUF, (void *)&little, sizeof little));
+  no_wait(mraw);
+  uint8_t frame[1500];
+  int sent_ok = 0, timed_out = 0;
+  IS(pion_aio_group_enter(mio), 0);
+  for (int i = 0; i < 256; i++) {
+    memset(frame, (uint8_t)(i + 1), sizeof frame);
+    int32_t r = pion_aio_send(mio, mc, frame, sizeof frame, 10);
+    if (r == 0) { sent_ok++; continue; }
+    IS(r, PION_AIO_E_TIMED_OUT);
+    timed_out = 1;
+    break;
+  }
+  CHECK(timed_out);
+  int32_t line_after = pion_aio_test_send_line(mc);
+  CHECK(line_after == S_FREE || line_after == S_LEFT);
+  memset(frame, 0x77, sizeof frame); /* overwrite caller buffer before queueing the tail frame */
+  fast_send_arg tail_arg = {.io = mio, .c = mc};
+  fjob jtail = {.f = fast_send_tail_fn, .io = mio, .a = (int64_t)(uintptr_t)&tail_arg};
+  fgo(&jtail);
+  static uint8_t stream[257 * 1500 + 39];
+  int32_t total = 0;
+  int32_t want_lo = sent_ok * 1500 + 39, want_hi = (sent_ok + 1) * 1500 + 39;
+  while (!atomic_load(&tail_arg.stop) && total < want_hi) {
+    int n = get(mraw, (char *)stream + total, (size_t)(want_hi - total));
+    if (n < 0) { CHECK(would_block()); IS(pion_aio_sleep(mio, 1), 0); continue; }
+    if (n == 0) break;
+    total += n;
+  }
+  pion_aio_group_exit();
+  IS(tail_arg.err, 0);
+  IS(pion_aio_test_send_line(mc), S_FREE);
+  pion_aio_close(mio, mc);
+  while (total < (int32_t)sizeof stream) {
+    int n = get(mraw, (char *)stream + total, sizeof stream - (size_t)total);
+    if (n < 0) { CHECK(would_block()); nap(1); continue; }
+    if (n == 0) break;
+    total += n;
+  }
+  hang_up(mraw);
+  CHECK(total == want_lo || total == want_hi);
+  int full_frames = (total - 39) / 1500;
+  for (int i = 0; i < full_frames; i++) {
+    for (int k = 0; k < 1500; k++) IS(stream[i * 1500 + k], (uint8_t)(i + 1));
+  }
+  for (int k = 0; k < 39; k++) IS(stream[full_frames * 1500 + k], 0xab);
+
+  /* 2c. Tight small-send loop on multi-core yields fairly to a peer fiber on the same thread. */
+  mc = pair(mio, ml, &mraw);
+  int big_rcv = 1 << 20;
+  CHECK(!setsockopt(mraw, SOL_SOCKET, SO_RCVBUF, (void *)&big_rcv, sizeof big_rcv));
+  fast_send_arg loop = {.io = mio, .c = mc};
+  fjob jloop = {.f = fast_send_loop_fn, .io = mio, .a = (int64_t)(uintptr_t)&loop};
+  fjob jpeer = {.f = fast_send_peer_fn, .io = mio, .a = (int64_t)(uintptr_t)&loop};
+  IS(pion_aio_group_enter(mio), 0);
+  fgo(&jloop);
+  fgo(&jpeer);
+  pion_aio_group_exit();
+  CHECK(atomic_load(&loop.stop) == 1);
+  pion_aio_close(mio, mc);
+  hang_up(mraw);
+
+  /* 2d. Peer-reset socket on multi-core reports a real error (not timeout). */
+  mc = pair(mio, ml, &mraw);
+  struct linger lg = {.l_onoff = 1, .l_linger = 0};
+  setsockopt(mraw, SOL_SOCKET, SO_LINGER, &lg, sizeof lg);
+  hang_up(mraw);
+  int32_t err = 0;
+  IS(pion_aio_group_enter(mio), 0);
+  for (int i = 0; i < 64 && !err; i++) {
+    err = pion_aio_send(mio, mc, small, sizeof small, 5000);
+    if (!err) IS(pion_aio_sleep(mio, 1), 0);
+  }
+  pion_aio_group_exit();
+  CHECK(err < 0 && err != PION_AIO_E_TIMED_OUT);
+  pion_aio_close(mio, mc);
+
+  /* 2e. Multi-core io_uring fast path bypasses io_uring_enter while idle (< SPINS_FOR)
+   * and deterministically wakes a due same-thread peer at 50 us (not 49 us). */
+  mc = pair(mio, ml, &mraw);
+  no_wait(mraw);
+  int32_t shown = 0;
+  if (!g_ringless) {
+    IS(pion_aio_group_enter(mio), 0);
+    IS(pion_aio_sleep(mio, 1), 0);
+    pion_aio_test_tick(1);
+    pion_aio_test_stretch(0);
+    int32_t asks = pion_aio_test_asks(&shown);
+    for (int i = 0; i < 16; i++) IS(pion_aio_send(mio, mc, small, sizeof small, 20000), 0);
+    if (shown) IS(pion_aio_test_asks(&shown), asks);
+    pion_aio_test_tick(0);
+    pion_aio_test_stretch(-1);
+    pion_aio_group_exit();
+
+    /* Deterministic 0 / 49 / 50 us SPINS_FOR check with a pinned, armed, due neighbor. */
+    fast_send_arg due = {.io = mio, .c = mc};
+    fjob jdue = {.f = fast_send_pinned_nap_fn, .io = mio, .a = (int64_t)(uintptr_t)&due};
+    IS(pion_aio_group_enter(mio), 0);
+    uintptr_t my_pt = (uintptr_t)pthread_self();
+    pion_aio_test_tick(1);
+    fgo(&jdue);
+    while (!atomic_load(&due.asleep) || pion_aio_test_ready()) IS(pion_aio_check(mio), 0);
+    IS(atomic_load(&due.woke), 0);
+    IS(atomic_load(&due.pt), my_pt);
+    pion_aio_test_tick(1);
+    pion_aio_test_stretch(0);
+    IS(pion_aio_send(mio, mc, small, sizeof small, 10000), 0);
+    atomic_fetch_add(&due.sent, 1);
+    IS(atomic_load(&due.woke), 0);
+    nap(3);
+    pion_aio_test_now(now_us() * 1000 + 10000 - pion_aio_test_now(0));
+    pion_aio_test_stretch(49000);
+    IS(pion_aio_send(mio, mc, small, sizeof small, 10000), 0);
+    atomic_fetch_add(&due.sent, 1);
+    IS(atomic_load(&due.woke), 0);
+    pion_aio_test_stretch(1000);
+    IS(pion_aio_send(mio, mc, small, sizeof small, 10000), 0);
+    atomic_fetch_add(&due.sent, 1);
+    IS(atomic_load(&due.woke), 1);
+    IS(atomic_load(&due.end_pt), my_pt);
+    IS((int32_t)jdue.got, 2);
+    pion_aio_test_tick(0);
+    pion_aio_test_stretch(-1);
+    pion_aio_group_exit();
+
+    /* 2f. Real-clock 1 ms neighbor wakeup pinned to the same scheduler thread. */
+    fast_send_arg wake = {.io = mio, .c = mc};
+    fjob jwpeer = {.f = fast_send_pinned_nap_fn, .io = mio, .a = (int64_t)(uintptr_t)&wake};
+    IS(pion_aio_group_enter(mio), 0);
+    fgo(&jwpeer);
+    while (!atomic_load(&wake.asleep) || pion_aio_test_ready()) IS(pion_aio_check(mio), 0);
+    IS(atomic_load(&wake.pt), my_pt);
+    for (int i = 0; i < 32 && !atomic_load(&wake.woke); i++) {
+      int64_t end = now_us() + 1000;
+      while (now_us() < end) {}
+      IS(pion_aio_send(mio, mc, small, sizeof small, 20000), 0);
+      atomic_fetch_add(&wake.sent, 1);
+    }
+    pion_aio_group_exit();
+    IS(atomic_load(&wake.woke), 1);
+    IS(atomic_load(&wake.end_pt), my_pt);
+    CHECK(atomic_load(&wake.at) < 8);
+  }
+  pion_aio_close(mio, mc);
+  hang_up(mraw);
+  pion_aio_close(mio, ml);
+  IS(pion_aio_shutdown(mio), 0);
+  pion_aio_test_tick(0);
+  pion_aio_test_stretch(-1);
+  pion_aio_test_get_on(0);
+  pion_aio_test_takes(1);
+}
+#endif
 static void idle_once(fjob *j) { j->got = pion_aio_sleep(j->io, 1); }
 static void idle_politely(fjob *j) { idle_once(j); pion_aio_check(j->io); } /* then the others go first */
 /* A task has a stack from its first step to its last: those that wait to begin have none, and what never waits needs one
@@ -4808,6 +5086,9 @@ static void test_fibers(void) {
   test_sends(io, FIBER);
   RUN(test_fiber_short(io));
   RUN(test_fiber_no_room(io));
+#ifdef __linux__
+  RUN(test_fiber_fast_send(io));
+#endif
   RUN(test_led_guests(io));
   RUN(test_led_again(io));
   RUN(test_fiber_no_stack());

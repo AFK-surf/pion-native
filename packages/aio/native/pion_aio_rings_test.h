@@ -380,6 +380,15 @@ static void test_rings_give_way(int mode, int no_ring) {
   keep_two();
   IS(pion_aio_test_give_way(EAGAIN), 0);
   IS(pion_aio_test_rings_kept(), 2);
+  /* The kernel needs some as well to keep the pages of a batch from the child of a `fork`. */
+  for (int times = 1; times < 3; times++) {
+    keep_two();
+    pion_aio_test_refuse_apart(ENOMEM, times);
+    int64_t got = pion_aio_batch_open(io, 4, 64);
+    IS(got > 0 ? 1 : got, times == 1 ? 1 : -ENOMEM);
+    IS(pion_aio_test_rings_kept(), 0);
+    if (got > 0) pion_aio_batch_close(got);
+  }
   two_end();
   pion_aio_close(io, g_busy.c);
   CHECK(!pthread_join(t, NULL));

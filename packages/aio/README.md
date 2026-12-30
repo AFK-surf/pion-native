@@ -366,10 +366,14 @@ b.close()
 - `close` waits until the system has let go of every buffer.
 - `ops` counts the operations without a buffer (`accept`, `connect`, `sync`, `timer`, `recv_all`), and there are as many
   buffers. So whoever holds a buffer can always start something with it.
-- Of the buffers only what was used takes memory. On Linux 5.8 and later (since 0.15.5) a batch with buffers of more than 4096 bytes asks for
-  large pages with its first read or write of a file opened with `direct=true`, and then takes 2 MiB at a time: the kernel has to take hold of
-  each page that such a read fills. One read of 64 KiB took 25 to 45 % less processor time, and one of 1 MiB 73 to 77 %. On an older Linux
-  they stay small: while a program starts another one, it copies a large page as a whole, and what the disk is bringing there would be lost.
+- Of the buffers only what was used takes memory. On Linux (since 0.15.5, after 0.15.6 before Linux 5.8 too) a batch with buffers of more than
+  4096 bytes asks for large pages with its first read or write of a file opened with `direct=true`, and then takes 2 MiB at a time: the kernel
+  has to take hold of each page that such a read fills. One read of 64 KiB took 25 to 45 % less processor time, and one of 1 MiB 73 to 77 %.
+- A program that starts others while such a read is under way loses nothing by it (after 0.15.6). What the disk brings goes into the page that lay
+  there when the read began, and Linux gives the program another one as soon as it writes to a page that the child of a `fork` has as well.
+  So the child gets none of the buffers, and direct calls read into pages of their own. Until then such a read could say that all had come, with
+  what was there before in its place: on every Linux before 6.5, where something else lay on the same page and the program wrote to that.
+  Should the rules of a container refuse `MADV_DONTFORK`, that still holds for buffers whose size is no multiple of 4096.
 - `examples/echo` is a whole server, written three ways: `pionc run packages/aio/examples/echo -- auto standing 7000`
 
 ### One receive for the whole connection
@@ -1284,7 +1288,7 @@ What only `Fibers` has is [above](#fibers).
 - `Io::connect`, `lookup` and `bind` look names up with the system's resolver, which nothing can cancel or limit. `Batch::connect` takes an
   address only.
 - With `direct=true` (past the page cache), positions and lengths have to be multiples of 512 bytes (4096 on some disks), else
-  `Invalid`. A `Bytes` of your own may lie anywhere; one that does not lie on a multiple of 4096 is copied, in pieces of up to 1 MiB. The buffers
+  `Invalid`. A `Bytes` of your own may lie anywhere: what a direct call reads or writes is copied, in pieces of up to 1 MiB. The buffers
   of a batch always lie right, from 512 bytes up (whatever `buf_size` is).
 - A task that waits holds one `eventfd` (none with `Fibers`; on macOS a kqueue, on Windows an event), so count two descriptors for each connection that has a task. On macOS and in gVisor a listener has a second descriptor too.
 - With io_uring a thread keeps the ring of a `Batch` that was closed for its next one, and with `Fibers` that of a group: two
@@ -1298,9 +1302,9 @@ What only `Fibers` has is [above](#fibers).
   thread ran them: a `Mutex` that one of them had stays locked, and to wait for the `Future` of one ends the child with a message. A
   `Channel` from before has what lay in it (since 0.15.5), a copy of the child's own, and nobody waits there; but one that another thread was
   just using at the `fork` is empty. A function in `io.blocking` that forks comes back into its task there only where each task has a thread of its own;
-  with `Fibers`, and `Auto` that took them, that ends the child with a message, too. A `Batch` from before gives `Os(9)`. So let the child
-  open what else it works with by itself, or `exec` a program. Connections, listeners and files from before it can use and close, which ends
-  nothing for the parent. `shutdown_send` holds for both.
+  with `Fibers`, and `Auto` that took them, that ends the child with a message, too. A `Batch` from before gives `Os(9)`, for what lay in its
+  buffers as well (after 0.15.6). So let the child open what else it works with by itself, or `exec` a program. Connections, listeners and
+  files from before it can use and close, which ends nothing for the parent. `shutdown_send` holds for both.
 
 ## Changed behaviour
 

@@ -1566,6 +1566,14 @@ static void test_fork_says(void) { ends_with(pion_aio_test_lock_says, "something
 #endif
 static int64_t one_more(int i) { return pion_aio_batch_submit(g_both.b, PION_AIO_RECV, g_both.c[i], buf_of(g_both.b), 0, -1, 0, i); }
 static void parent_submits(void) { CHECK(one_more(1) > 0); }
+static const void *g_bufs; /* where those of the batch lie in the parent */
+static int g_bufs_there;   /* and in the child as well: a container refused what keeps them from it */
+#ifdef __linux__
+static int is_mapped(const void *page) {
+  unsigned char in;
+  return !mincore((void *)(uintptr_t)page, 1, &in);
+}
+#endif
 /* The number of what is gone goes to what is opened next, which stays open when the child closes what it was a part of. */
 static void child_submits(void) {
   pion_aio_done d;
@@ -1574,8 +1582,26 @@ static void child_submits(void) {
   IS(one_more(2), -EBADF);
   IS(pion_aio_batch_wake(g_both.b), -EBADF);
   IS(pion_aio_batch_wait(g_both.b, &d, 1, 10), -EBADF);
+  /* Its buffers stayed with the parent, or what comes into them there could be lost. */
+  int64_t buf = buf_of(g_both.b);
+  char c = 0;
+  IS(pion_aio_batch_copy_in(g_both.b, buf, 0, "x", 1), -EBADF);
+  IS(pion_aio_batch_copy_out(g_both.b, buf, 0, &c, 1), -EBADF);
+#ifdef __linux__
+  /* So nothing lies in their place here, and what comes to lie there is not the batch's when it is closed. */
+  char *there = NULL;
+  IS(is_mapped(g_bufs), g_bufs_there);
+  if (!g_bufs_there) CHECK((there = mmap((void *)(uintptr_t)g_bufs, 64, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0)) == g_bufs);
+#endif
   had = count_fds();
   pion_aio_batch_close(g_both.b);
+#ifdef __linux__
+  IS(is_mapped(g_bufs), !g_bufs_there);
+  if (there) {
+    *(volatile char *)there = 1;
+    CHECK(!munmap(there, 64));
+  }
+#endif
   if (g_mode == PION_AIO_FIBERS) pion_aio_group_exit();
   for (int i = 0; i < 3; i++) pion_aio_close(g_both.io, g_both.c[i]);
   pion_aio_close(g_both.io, g_both.l);
@@ -1587,10 +1613,15 @@ static void child_submits(void) {
 #endif
   for (int i = 0; i < n; i++) CHECK(fcntl(fd[i], F_GETFD) >= 0);
 }
-static void test_fork_batch(void) {
+static void test_fork_batch(int refused) {
   waits_begin(g_mode);
   if (g_mode == PION_AIO_FIBERS) IS(pion_aio_group_enter(g_both.io), 0);
+#ifdef __linux__
+  pion_aio_test_refuse_apart(EPERM, refused);
+#endif
+  g_bufs_there = refused;
   g_both.b = pion_aio_batch_open(g_both.io, 8, 64);
+  g_bufs = pion_aio_test_bufs(g_both.b);
   int had = count_fds();
   CHECK(one_more(0) > 0);
   /* So that `child_submits` finds what it waits with: a thread of the pool begins with that now, and a ring has tried it first. */
@@ -2121,7 +2152,7 @@ static void test_as_child(void) {
   RUN(test_same_bell());
 #if !defined(__SANITIZE_THREAD__) /* it has seen that one */
   g_both.shared = 1;
-  RUN(test_fork_batch());
+  RUN(test_fork_batch(0));
   g_both.shared = 0;
 #endif
   int64_t io = io_open(64), l = pion_aio_listen(io, "127.0.0.1", 9, 0);

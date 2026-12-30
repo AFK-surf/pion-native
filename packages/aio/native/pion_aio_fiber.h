@@ -1684,18 +1684,21 @@ static int32_t fiber_send(slot *s, task *t, const uint8_t *p, int32_t len, int64
   *done = 0;
   if (take_cancel(t)) return CANCELED; /* behind a wait `fiber_why` asks for that */
   for (int32_t n = 0, e; *done < len;) {
-    if (!tries_first(me, s) && len - *done <= FAST_SEND_MAX &&
-        atomic_load_explicit(&s->line, memory_order_relaxed) == LINE_ONE && fast_send_tries()) {
-      if (is_closing(s)) return CLOSED;
-      n = send_away(s->fd, p + *done, len - *done);
-      if (n > 0 && (*done += n) == len) return 0;
-      if (n < 0 && n != -EAGAIN) {
-        if ((e = fiber_why(n, s, NULL, t, deadline))) return e;
-        continue;
+    if (!tries_first(me, s) && len - *done <= FAST_SEND_MAX && atomic_load_explicit(&s->line, memory_order_relaxed) == LINE_ONE) {
+      const int tries = fast_send_tries();
+      if (tries) {
+        if (is_closing(s)) return CLOSED;
+        n = send_away(s->fd, p + *done, len - *done);
+        if (n > 0 && (*done += n) == len) return 0;
+        if (n < 0 && n != -EAGAIN) {
+          if ((e = fiber_why(n, s, NULL, t, deadline))) return e;
+          continue;
+        }
       }
+      /* It may have asked the ring for that, and then this thread has heard what others told it: a cancel for the wait that begins here would be lost. */
       if (take_cancel(t)) return CANCELED;
       if (is_closing(s)) return CLOSED;
-      if (deadline != FOREVER && now_ns() >= deadline) return TIMED_OUT;
+      if (tries && deadline != FOREVER && now_ns() >= deadline) return TIMED_OUT;
     }
     me->roams = 1;
     if (!tries_first(me, s))

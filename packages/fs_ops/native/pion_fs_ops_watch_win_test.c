@@ -144,6 +144,17 @@ static void test_long_paths(const char *root) {
     CHECK(file_is(other, "again"));
     CHECK_EQ(pion_fs_ops_publish_noreplace_under(L(root), L(leaf), L(leaf2), 1), PION_FS_OPS_E_ALREADY_EXISTS);
     CHECK_EQ(pion_fs_ops_publish_replace_under(L(root), L(leaf), L(leaf2), 1), 0);
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(root), L("stage-dir/sub"), 0700, 1, 0), 0);
+    CHECK_EQ(pion_fs_ops_write_atomic_under(L(root), L("stage-dir/sub/file"), (const uint8_t *)"dir", 3, 0, 0), 0);
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(root), L("empty-dir"), 0700, 1, 0), 0);
+    CHECK_EQ(pion_fs_ops_publish_dir_noreplace_under(L(root), L("stage-dir"), L(leaf2)), PION_FS_OPS_E_ALREADY_EXISTS);
+    CHECK_EQ(pion_fs_ops_publish_dir_noreplace_under(L(root), L("stage-dir"), L("empty-dir")), PION_FS_OPS_E_ALREADY_EXISTS);
+    CHECK_EQ(pion_fs_ops_publish_dir_noreplace_under(L(root), L("stage-dir"), L(rel)), PION_FS_OPS_E_ALREADY_EXISTS);
+    CHECK_EQ(pion_fs_ops_publish_dir_noreplace_under(L(root), L("stage-dir"), L("published-dir")), 0);
+    CHECK_EQ(pion_fs_ops_rmdir_under(L(root), L("stage-dir")), PION_FS_OPS_E_NOT_FOUND);
+    char published[2100];
+    cat(published, sizeof(published), root, "/published-dir/sub/file");
+    CHECK(file_is(published, "dir"));
     // The deep directory as a root of its own, and one with the prefix already there.
     CHECK_EQ(pion_fs_ops_write_atomic_under(L(deep), L("sub/d.txt"), (const uint8_t *)"d", 1, 0, 0), 0);
     char prefixed[2100];

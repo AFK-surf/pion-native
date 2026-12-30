@@ -2394,6 +2394,37 @@ static int32_t link_error(const char *root, const char *rel) {
     return st;
 }
 
+static void test_publish_dir_noreplace_under(void) {
+    char root[600], path[800];
+    tmpdir(root, sizeof root);
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(root), L("stage/empty"), 0700, 1, 0), 0);
+    CHECK_EQ(pion_fs_ops_publish_dir_noreplace_under(L(root), L("stage/empty"), L("out/empty")), 0);
+    CHECK_EQ(pion_fs_ops_rmdir_under(L(root), L("stage/empty")), PION_FS_OPS_E_NOT_FOUND);
+    CHECK_EQ(pion_fs_ops_mkdir_under(L(root), L("stage/tree/sub"), 0700, 1, 0), 0);
+    CHECK_EQ(pion_fs_ops_write_atomic_under(L(root), L("stage/tree/sub/a"), (const uint8_t *)"new", 3, 0600, 0), 0);
+    CHECK_EQ(pion_fs_ops_write_atomic_under(L(root), L("out/file"), (const uint8_t *)"old", 3, 0600, 0), 0);
+    CHECK_EQ(pion_fs_ops_write_atomic_under(L(root), L("out/full/keep"), (const uint8_t *)"old", 3, 0600, 0), 0);
+    CHECK_EQ(pion_fs_ops_symlink_under(L(root), L("empty"), L("out/link"), 1, 0), 0);
+    const char *occupied[] = {"out/file", "out/empty", "out/full", "out/link"};
+    for (size_t i = 0; i < sizeof occupied / sizeof occupied[0]; ++i) {
+        CHECK_EQ(pion_fs_ops_publish_dir_noreplace_under(L(root), L("stage/tree"), L(occupied[i])), PION_FS_OPS_E_ALREADY_EXISTS);
+    }
+    cat3(path, sizeof path, root, "/", "out/file");
+    CHECK(read_eq(path, "old", 3));
+    cat3(path, sizeof path, root, "/", "out/full/keep");
+    CHECK(read_eq(path, "old", 3));
+    CHECK_EQ(pion_fs_ops_rmdir_under(L(root), L("out/empty")), 0);
+    CHECK_EQ(pion_fs_ops_publish_dir_noreplace_under(L(root), L("out/file"), L("out/new")), PION_FS_OPS_E_NOT_DIR);
+    CHECK_EQ(pion_fs_ops_publish_dir_noreplace_under(L(root), L("out/link"), L("out/new")), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK_EQ(pion_fs_ops_publish_dir_noreplace_under(L(root), L("stage/tree"), L("out/link/new")), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK_EQ(pion_fs_ops_publish_dir_noreplace_under(L(root), L("stage/tree"), L("../escape")), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_fs_ops_publish_dir_noreplace_under(L(root), L("stage/tree"), L("out/tree")), 0);
+    CHECK_EQ(pion_fs_ops_rmdir_under(L(root), L("stage/tree")), PION_FS_OPS_E_NOT_FOUND);
+    cat3(path, sizeof path, root, "/", "out/tree/sub/a");
+    CHECK(read_eq(path, "new", 3));
+    CHECK_EQ(pion_fs_ops_remove(L(root), 1), 0);
+}
+
 static void test_links_and_dirs_under(void) {
     char d[600], outside[700], p[1500];
     tmpdir(d, sizeof d);
@@ -2637,6 +2668,7 @@ int main(int argc, char **argv) {
     test_full_sync();
     test_set_meta_under();
     test_set_meta_swapped();
+    test_publish_dir_noreplace_under();
     test_links_and_dirs_under();
     test_windows_paths();
     test_windows_codes_and_times();

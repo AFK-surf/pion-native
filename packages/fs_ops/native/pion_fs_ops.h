@@ -177,6 +177,10 @@ int32_t pion_fs_ops_write_at_under(const char *root, int64_t root_len, const cha
 // the caller's to fsync before.
 int32_t pion_fs_ops_publish_noreplace_under(const char *root, int64_t root_len, const char *src, int64_t src_len,
                                         const char *dst, int64_t dst_len, int32_t sync_dir);
+// (mk for dst) Atomically moves a directory to an absent name. Occupied destinations, including
+// symlinks, return ALREADY_EXISTS. The caller must control the staging leaf until the move.
+int32_t pion_fs_ops_publish_dir_noreplace_under(const char *root, int64_t root_len, const char *src, int64_t src_len,
+                                               const char *dst, int64_t dst_len);
 // (mk for dst) Moves regular file `src` over `dst` (which must be absent or a regular file).
 int32_t pion_fs_ops_publish_replace_under(const char *root, int64_t root_len, const char *src, int64_t src_len,
                                       const char *dst, int64_t dst_len, int32_t sync_dir);

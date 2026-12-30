@@ -672,6 +672,7 @@ typedef struct {
   unsigned *shown; /* where the kernel shows that it has something to tell to one who asks; NULL: it does not */
   int32_t tells; /* whether something lies behind what was received */
   int32_t few;   /* that it moves only some 20 operations when asked, see `uring_step` */
+  int32_t lends; /* that a standing receive gains by buffers it was lent, see `lent_open` */
   int32_t broken; /* why the kernel takes no more operations; for good */
   int32_t use;    /* as `ring_open` was asked, whatever the kernel knew of that */
   struct io_uring_sqe *sqes;
@@ -2763,6 +2764,7 @@ static int32_t set_step(batch *b, int64_t deadline) {
 #ifndef IORING_RECVSEND_POLL_FIRST
 #define IORING_RECVSEND_POLL_FIRST (1U << 0)
 #endif
+#define FEAT_MIN_TIMEOUT (1U << 15) /* Linux 6.12, see `lent_open` */
 #define FEAT_RW_ATTR (1U << 16) /* Linux 6.14: the first feature told behind the limit of 6.13, see `uring_step` */
 #ifndef IORING_RECV_MULTISHOT
 #define IORING_RECV_MULTISHOT (1U << 1)
@@ -2775,6 +2777,7 @@ static int32_t set_step(batch *b, int64_t deadline) {
 static _Atomic int32_t g_refuse_uring;
 #ifdef PION_AIO_TESTING
 static _Atomic int32_t g_uring_answer, g_lose_ring, g_old_ring, g_small_ring;
+static _Atomic uint32_t g_far_turn;
 #define OLD_RING() atomic_load(&g_old_ring) /* as Linux 5.15 has it */
 #define ROOM(n) (atomic_load(&g_small_ring) ? (unsigned)atomic_load(&g_small_ring) : (n))
 static _Atomic int32_t g_rings;
@@ -2838,6 +2841,7 @@ static int32_t ring_try(ring *r, unsigned entries, unsigned completions, int use
   }
   if (r->fd < 0) return -errno;
   r->few = (p.features & FEAT_RW_ATTR) != 0;
+  r->lends = (p.features & FEAT_MIN_TIMEOUT) != 0;
   if ((p.features & need) != need) { ring_close(r); return -ENOSYS; }
   size_t sq = p.sq_off.array + p.sq_entries * sizeof(unsigned), cq = p.cq_off.cqes + p.cq_entries * sizeof *r->cqes;
   r->map_len = sq > cq ? sq : cq;
@@ -2976,16 +2980,13 @@ static void unlend(batch *b) {
   for (; b->nlent; b->nlent--) buf_free(b, b->lent[--b->lent_tail & (LENT - 1)].bid);
   tell_lent(b);
 }
-/* With the first standing receive. Linux 5.19 has the ring of buffers, 6.0 the receive that uses it more than once;
- * without them, or with a single buffer, which the program could then never have, the operation waits until there is
- * something to read, as everywhere else. */
+/* With the first standing receive. Linux 5.19 has the ring of buffers, 6.0 the receive that uses it more than once. Yet with 6.1 some
+ * machines answer 15 % more that way and others 3 % less, and it names a buffer even where it says that none is left, so from 6.12 on. Before
+ * that, or with a single buffer, which the program could then never have, the operation waits until there is something to read, as
+ * everywhere else. */
 static void lent_open(batch *b) {
   if (b->lent || b->no_lent) return;
-  int never = b->nops < 2 || OLD_RING();
-#ifndef PION_AIO_TESTING
-  never |= !b->r.few; /* it would read far ahead, see `uring_step`; the tests use it wherever it works */
-#endif
-  if (never) { b->no_lent = 1; return; }
+  if (b->nops < 2 || !b->r.lends || OLD_RING()) { b->no_lent = 1; return; }
   void *m = mmap(NULL, LENT * sizeof *b->lent, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
   struct { uint64_t addr; uint32_t entries; uint16_t group, flags; uint64_t resv[3]; } reg = {.addr = (uint64_t)(uintptr_t)m, .entries = LENT};
   b->no_lent = m == MAP_FAILED ||
@@ -3018,7 +3019,7 @@ static void uring_start(batch *b, int32_t i) {
     if (!(b->no_lent ? b->nfree_bufs : b->nlent)) { park(b, i); return; }
   }
   /* Behind those that have something, as `look_behind`; read once its turn comes, see `poll_ended`. */
-  if (o->all ? b->no_lent : (b->far && o->kind == PION_AIO_RECV) || (o->kind == PION_AIO_ACCEPT && (b->far || o->s->shared))) {
+  if (o->all ? b->no_lent || (b->far && b->nfree_bufs) : (b->far && o->kind == PION_AIO_RECV) || (o->kind == PION_AIO_ACCEPT && (b->far || o->s->shared))) {
     /* The ring is long then, and a client would wait at its end twice: for the poll and for the accept. And no accept is with the
      * kernel in the child of a `fork`, where no `close` would end it. */
     if (o->kind == PION_AIO_ACCEPT && client_now(b, i)) { b->unasked = TURN; return; } /* what waits in the ring has its turn too */
@@ -3184,10 +3185,13 @@ static int32_t uring_step(batch *b, int64_t deadline) {
   unsigned told = ring_ready(r);
   /* Kernels before 6.14 or so move everything there is when asked: with thousands of connections each request would be
    * read long before its answer, which costs what `room_for` says. Where that shows (`far`), receives and accepts only
-   * wait in the kernel and are done here, no more than the turn has room for; the ring keeps the rest, in order. */
+   * wait in the kernel and are done here, no more than the turn has room for; the ring keeps the rest, in order. A standing
+   * receive as well, unless all that is free is lent: whoever is parked counts on that, too (`free_bufs`). */
   if (asked) b->far = !r->few && told > 2 * TURN;
 #ifdef PION_AIO_TESTING
-  if (atomic_load(&g_refuse_uring) == 5) b->far = 1;
+  int32_t stage = atomic_load(&g_refuse_uring);
+  if (stage == 5 || stage == 8) b->far = 1;
+  if (stage == 9 && asked) b->far = (int32_t)((atomic_fetch_add(&g_far_turn, 1) * UINT32_C(2654435761)) >> 31);
 #endif
   int32_t full = b->ndone + room_for(b);
   for (unsigned n = told; n > 0 && b->ndone < full; n--) uring_next(b);

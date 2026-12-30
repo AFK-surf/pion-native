@@ -366,7 +366,7 @@ b.close()
 - `close` waits until the system has let go of every buffer.
 - `ops` counts the operations without a buffer (`accept`, `connect`, `sync`, `timer`, `recv_all`), and there are as many
   buffers. So whoever holds a buffer can always start something with it.
-- Of the buffers only what was used takes memory. On Linux 5.8 and later (after 0.15.4) a batch with buffers of more than 4096 bytes asks for
+- Of the buffers only what was used takes memory. On Linux 5.8 and later (since 0.15.5) a batch with buffers of more than 4096 bytes asks for
   large pages with its first read or write of a file opened with `direct=true`, and then takes 2 MiB at a time: the kernel has to take hold of
   each page that such a read fills. One read of 64 KiB took 25 to 45 % less processor time, and one of 1 MiB 73 to 77 %. On an older Linux
   they stay small: while a program starts another one, it copies a large page as a whole, and what the disk is bringing there would be lost.
@@ -553,7 +553,7 @@ own `Channel`, `Mutex`, `scope` and `sleep_ms`. On Linux and macOS, `Auto` takes
 
 An `Io` with several cores moves its tasks from thread to thread. Where clients have nothing to do with each other, each thread can
 have an `Io`, a listener and connections of its own instead, and nothing goes from one thread to another. For that several may
-listen on one port on Linux (after 0.15.4), here with the `serve` [from above](#direct-calls-and-tasks):
+listen on one port on Linux (since 0.15.5), here with the `serve` [from above](#direct-calls-and-tasks):
 
 ```pion
 fn serve_apart(world : World, port : Int) -> Result[Unit, aio::IoError] {
@@ -1108,7 +1108,7 @@ On macOS and iOS, whichever implementation runs:
 - `direct=true` reads and writes past the cache, but the system may still use what the cache already holds.
 - A block device cannot be opened (`Invalid`).
 - A listener keeps at most 128 clients waiting, unless the system was told otherwise (`kern.ipc.somaxconn`).
-- One port has one listener: with [`share_port=true`](#an-io-for-each-thread) `listen` is `Unsupported` (after 0.15.4).
+- One port has one listener: with [`share_port=true`](#an-io-for-each-thread) `listen` is `Unsupported` (since 0.15.5).
 - What was sent and not read yet is kept in memory that all programs share, 64 to 512 MB by how much the Mac has. When many
   peers do not read and there is none left, a `send` waits until there is some, within its time limit. Give `send` or `try_send` at most 64 KiB
   at once if that may happen: of more macOS does not say how much went, so such a call may end with `Os(105)`, and then
@@ -1125,7 +1125,7 @@ On Windows, whichever implementation runs:
 - `rename` never replaces a directory, not even an empty one, and may be refused while somebody has the file open that it
   would replace: `Os(13)`. A path longer than 259 characters needs Windows' own setting for long paths.
 - One port has one listener: a second one is refused, never let in beside the first, and [`share_port=true`](#an-io-for-each-thread)
-  is `Unsupported` (after 0.15.4). It opens files so that others may
+  is `Unsupported` (since 0.15.5). It opens files so that others may
   read, write, rename and delete them meanwhile, as on Linux.
 
 **The library does not guess about deadlocks.** Two tasks that wait for each other wait for ever, unless you set a time
@@ -1282,7 +1282,7 @@ What only `Fibers` has is [above](#fibers).
 - In the child of a `fork` (Linux and macOS) only the task that called it goes on, as only the calling thread does. It can wait, start
   others and leave its groups, and when it is over the child ends with exit code 0. None of the other tasks is there, whichever
   thread ran them: a `Mutex` that one of them had stays locked, and to wait for the `Future` of one ends the child with a message. A
-  `Channel` from before has what lay in it (after 0.15.4), a copy of the child's own, and nobody waits there; but one that another thread was
+  `Channel` from before has what lay in it (since 0.15.5), a copy of the child's own, and nobody waits there; but one that another thread was
   just using at the `fork` is empty. A function in `io.blocking` that forks comes back into its task there only where each task has a thread of its own;
   with `Fibers`, and `Auto` that took them, that ends the child with a message, too. A `Batch` from before gives `Os(9)`. So let the child
   open what else it works with by itself, or `exec` a program. Connections, listeners and files from before it can use and close, which ends
@@ -1294,6 +1294,9 @@ What a program written for an older version may notice, and what to do about it.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.15.5 | Where Linux gives large pages to every program (`/sys/kernel/mm/transparent_hugepage/enabled` says `always`), the first buffer that a `Batch` used took 2 MiB of memory, and so did each further 2 MiB of buffers of which one was used. Four processes that passed requests on to each other took 28 to 30 MiB. Before Linux 5.8 a `Batch` could lose data there: when the program started another one, or called `fork`, while a file opened with `direct=true` was read, such a read could say that all had come, and in its buffer was what lay there before. And where a program has to ask for large pages, as on Ubuntu, nobody did for such files, though most of the processor time of a large read goes into the single pages | Of the buffers only what was used takes memory: 14.5 MiB for those four. And from Linux 5.8 on a `Batch` with buffers of more than 4096 bytes asks for large pages with its first read or write of such a file. One read of 64 KiB takes 25 to 45 % less processor time, one of 1 MiB 73 to 77 %, and where the disk is no limit 1.8 times and 3 times as much was read. On an older Linux the buffers stay on small pages, and buffers of 4096 bytes, or of a multiple of that, lose nothing. Where every program had large pages, a large read takes more processor time there than before | Nothing |
+| 0.15.5 | In the child of a `fork`, a `Channel` from before where somebody was waiting at that moment: what the child sent there went to that one, which is in the parent alone, and was lost. If it was a thread, as each task is with `Threads`, `Epoll`, `Uring` and `Kqueue`, the child wrote into memory that may have been somebody else's by then. And if a thread had just been woken there, or was just using it, the child could stand still for ever | The child has a copy of what lay in it, and nobody waits there: what it sends it can take out again, and its own tasks and threads use it like any other. Only one that another thread was just using is empty there | Nothing |
+| 0.15.5 | Only one `Listener` could have a port. A program with an `Io` for each thread had to take all clients in one of them and hand them on | `Io::listen` takes `share_port=true`: on Linux several may then listen on one port, in one program or in several, and each client comes to one of them. `Unsupported` on other systems | Nothing. [What it is good for](#an-io-for-each-thread) |
 | 0.15.4 | With `Fibers` (Linux, macOS), where a task called `wait` or `close` of a `Batch` whose own `Io` has `Threads`, or whoever has the group of such tasks open did so: no other task of that thread went on until something came for the batch, or its time was over. If one of them was to bring it, all of them stood still for ever | They go on meanwhile, as beside a `Batch` of any other kind of `Io` | Nothing |
 | 0.15.4 | `Batch::wait` returned immediately with `[]` when nothing was in flight and had no way to wake from another thread | Added `BatchWaker` (`Batch::waker`, `BatchWaker::wake`). Calling `Batch::waker` makes `Batch::wait` sleep even with nothing in flight (honoring `timeout_ms`) until `BatchWaker::wake`, cancel, or close, and stop returning `Full` when every buffer is lent; multiple wakes coalesce into one `Ok([])` return (still polling the OS once non-blocking so socket events are not starved), and `wake` returns `Err(Closed)` after close or `Err(Os(9))` across `fork`. Batches that never call `Batch::waker` keep the existing behavior | Nothing |
 | 0.15.4 | On Windows with `Iocp`, `Fibers` and `Auto`: as long as one of its file operations was over before each `wait`, a `Batch` gave only those and nothing from its sockets. With 8 `sync`s under way at a time, often none of 3,000 `wait`s told of a byte that had come | Each `wait` looks at the sockets as well | Nothing |

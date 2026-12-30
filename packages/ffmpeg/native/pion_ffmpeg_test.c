@@ -10426,7 +10426,7 @@ static void test_missing_drawtext(const char *fonts) {
         const char *lacks = FONTS[k].lacks;
         write_font(font, FONTS[k].format, FONTS[k].in_collection);
         for (size_t i = 0; i < sizeof(EACH) / sizeof(EACH[0]); i++) {
-            if (!takes(PLAIN, (int)(k * FF_ARRAY_ELEMS(EACH) + i), 7)) {
+            if (!takes(PLAIN, (int)(k * FF_ARRAY_ELEMS(EACH) + i), 5)) {
                 continue;
             }
             int has = strstr(lacks, EACH[i]) == NULL;

@@ -53,13 +53,13 @@ jobs:
   main-reuse:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 1
+    timeout-minutes: 2
     permissions:
       contents: read
       actions: read
       pull-requests: read
     outputs:
-      skip_macos: ${{ steps.reuse.outputs.skip_macos }}
+      skip_macos: ${{ steps.finalize.outputs.skip_macos }}
     steps:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
@@ -71,11 +71,53 @@ jobs:
       - id: reuse
         env:
           GH_TOKEN: ${{ github.token }}
+          C_PASS_STAGE_DIR: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && format('{0}/c-pass-stage', runner.temp) || '' }}
         run: |
           out=$(mktemp)
           if GITHUB_OUTPUT="$out" timeout 40s python3 -B scripts/main_reuse.py --workflow ffmpeg-macos; then
             cat "$out" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Stage macOS C suite passes for cache save
+        id: prep_macos_c_pass
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.reuse.outputs.stage_macos == 'true' && steps.reuse.outputs.c_pass_key_macos != ''
+        continue-on-error: true
+        run: |
+          set -eu
+          rm -rf .c-suite-passed
+          test -d "$RUNNER_TEMP/c-pass-stage/ffmpeg-macos"
+          cp -R "$RUNNER_TEMP/c-pass-stage/ffmpeg-macos" .c-suite-passed
+
+      - name: Save staged macOS C suite passes
+        id: save_macos_c_pass
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.prep_macos_c_pass.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .c-suite-passed
+          key: ${{ steps.reuse.outputs.c_pass_key_macos }}
+          enableCrossOsArchive: true
+
+      - name: Remove staged macOS C suite passes
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: rm -rf .c-suite-passed
+
+      - name: Finalize reuse decisions
+        id: finalize
+        if: always()
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          SKIP_MACOS: ${{ steps.reuse.outputs.skip_macos }}
+          STAGE_MACOS: ${{ steps.reuse.outputs.stage_macos }}
+          PREP_MACOS_OUTCOME: ${{ steps.prep_macos_c_pass.outcome }}
+          SAVE_MACOS_OUTCOME: ${{ steps.save_macos_c_pass.outcome }}
+        run: |
+          skip_macos=false
+          if [ "$SKIP_MACOS" = "true" ] || { [ "$EVENT_NAME" = "push" ] && [ "$REF" = "refs/heads/main" ] && [ "$STAGE_MACOS" = "true" ] && [ "$PREP_MACOS_OUTCOME" = "success" ] && [ "$SAVE_MACOS_OUTCOME" = "success" ]; }; then
+            skip_macos=true
+          fi
+          echo "skip_macos=$skip_macos" >> "$GITHUB_OUTPUT"
 
       - name: Check 60s duration target
         if: always()
@@ -83,7 +125,7 @@ jobs:
           ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
           echo "Job main-reuse duration: ${ELAPSED}s"
           if [ "$ELAPSED" -gt 60 ]; then
-            echo "::warning title=CI duration > 60s::main-reuse took ${ELAPSED}s (target <= 60s, hard timeout 60s)"
+            echo "::warning title=CI duration > 60s::main-reuse took ${ELAPSED}s (target <= 60s, hard timeout 120s)"
           fi
 
   macos:
@@ -110,9 +152,20 @@ jobs:
         id: c-passed
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: ${{ runner.temp }}/c-suite-passed
-          key: ffmpeg-macos-c-passed-v1-${{ runner.os }}-${{ github.run_id }}
-          restore-keys: ffmpeg-macos-c-passed-v1-${{ runner.os }}-
+          path: .c-suite-passed
+          key: ffmpeg-macos-c-passed-v2-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: ffmpeg-macos-c-passed-v2-${{ runner.os }}-
+          enableCrossOsArchive: true
+
+      - name: Move restored C suite passes to runner temp
+        run: |
+          rm -rf "$RUNNER_TEMP/c-suite-passed"
+          if [ -d .c-suite-passed ]; then
+            cp -R .c-suite-passed "$RUNNER_TEMP/c-suite-passed"
+            rm -rf .c-suite-passed
+          else
+            mkdir -p "$RUNNER_TEMP/c-suite-passed"
+          fi
 
       - name: Take C suite passes of the pull request
         continue-on-error: true
@@ -273,15 +326,27 @@ jobs:
         continue-on-error: ${{ github.event_name == 'pull_request' }}
         run: |
           if [ -n "$(ls -A "$RUNNER_TEMP/c-suite-passed" 2>/dev/null)" ]; then
-            echo "C_PASSED_KEY=ffmpeg-macos-c-passed-v1-$RUNNER_OS-$(cd "$RUNNER_TEMP/c-suite-passed" && grep -r . . | LC_ALL=C sort | shasum -a 256 | cut -c 1-16)" >> "$GITHUB_ENV"
+            echo "C_PASSED_KEY=ffmpeg-macos-c-passed-v2-$RUNNER_OS-$(cd "$RUNNER_TEMP/c-suite-passed" && grep -r . . | LC_ALL=C sort | shasum -a 256 | cut -c 1-16)" >> "$GITHUB_ENV"
           fi
 
-      - name: Save C suite passes
+      - name: Stage C suite passes for cache save
+        id: stage-c-passed
         if: always() && github.ref == 'refs/heads/main' && env.C_PASSED_KEY != '' && env.C_PASSED_KEY != steps.c-passed.outputs.cache-matched-key
+        run: |
+          rm -rf .c-suite-passed
+          cp -R "$RUNNER_TEMP/c-suite-passed" .c-suite-passed
+
+      - name: Save C suite passes
+        if: always() && github.ref == 'refs/heads/main' && env.C_PASSED_KEY != '' && env.C_PASSED_KEY != steps.c-passed.outputs.cache-matched-key && steps.stage-c-passed.outcome == 'success'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: ${{ runner.temp }}/c-suite-passed
+          path: .c-suite-passed
           key: ${{ env.C_PASSED_KEY }}
+          enableCrossOsArchive: true
+
+      - name: Remove staged C suite passes
+        if: always() && github.ref == 'refs/heads/main'
+        run: rm -rf .c-suite-passed
 
       - name: Pack C suite passes
         if: "always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository"

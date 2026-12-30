@@ -1,13 +1,15 @@
 import io
 import json
 import re
+import shutil
 import subprocess
+import tarfile
 import tempfile
 import unittest
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import main_reuse as m
 
@@ -584,7 +586,7 @@ class Reuse(unittest.TestCase):
         self.keys = ["apt-v1-image"]
         for i, (platform, name) in enumerate(m.JOBS.items()):
             os_name = name.split()[0]
-            key = f"c-suite-passed-v1-{os_name}-0123456789abcdef"
+            key = f"{m.C_PASS_PREFIX[platform]}0123456789abcdef"
             self.keys.append(key)
             cas = git = ""
             if platform != "windows":
@@ -682,7 +684,7 @@ class Reuse(unittest.TestCase):
                 self.keys.append(key)
 
     def test_c_pass_changed_or_expired_artifact(self):
-        self.keys.insert(0, "c-suite-passed-v1-Windows-" + "a"*16)
+        self.keys.insert(0, "c-suite-passed-v2-Windows-" + "a"*16)
         self.files[0]["expired"] = True
         self.assertEqual(self.skipped(), {"macos"})
 
@@ -704,14 +706,14 @@ class Reuse(unittest.TestCase):
         # Global page has Linux C pass + non-C-pass caches, omitting macOS and Windows C passes.
         global_keys = [k for k in self.keys if k not in (mac_pass, win_pass)]
         targeted = {
-            "c-suite-passed-v1-macOS-": [
+            "c-suite-passed-v2-macOS-": [
                 dict(key=mac_pass, ref=m.MAIN, size_in_bytes=42,
                      created_at=old_created.isoformat(), last_accessed_at=recent_access.isoformat()),
-                dict(key="c-suite-passed-v1-macOS-" + "0" * 16, ref=m.MAIN, size_in_bytes=42,
+                dict(key="c-suite-passed-v2-macOS-" + "0" * 16, ref=m.MAIN, size_in_bytes=42,
                      created_at=(old_created - timedelta(days=1)).isoformat(),
                      last_accessed_at=recent_access.isoformat()),
             ],
-            "c-suite-passed-v1-Windows-": [
+            "c-suite-passed-v2-Windows-": [
                 dict(key=win_pass, ref=m.MAIN, size_in_bytes=42,
                      created_at=old_created.isoformat(), last_accessed_at=recent_access.isoformat()),
             ],
@@ -738,13 +740,13 @@ class Reuse(unittest.TestCase):
                      scope_fn=lambda scope, rev: self.scopes[scope], parent_fn=lambda: None),
             set(m.JOBS),
         )
-        self.assertTrue(any("key=c-suite-passed-v1-macOS-" in p for p in seen_cache_paths))
-        self.assertTrue(any("key=c-suite-passed-v1-Windows-" in p for p in seen_cache_paths))
+        self.assertTrue(any("key=c-suite-passed-v2-macOS-" in p for p in seen_cache_paths))
+        self.assertTrue(any("key=c-suite-passed-v2-Windows-" in p for p in seen_cache_paths))
         self.assertFalse(any("key=c-suite-passed-v1-Linux-" in p for p in seen_cache_paths))
 
         # Path B: superseded pass rejected when targeted query has a newer creation timestamp.
-        targeted["c-suite-passed-v1-Windows-"].append(
-            dict(key="c-suite-passed-v1-Windows-" + "f" * 16, ref=m.MAIN, size_in_bytes=42,
+        targeted["c-suite-passed-v2-Windows-"].append(
+            dict(key="c-suite-passed-v2-Windows-" + "f" * 16, ref=m.MAIN, size_in_bytes=42,
                  created_at=(old_created + timedelta(hours=1)).isoformat(),
                  last_accessed_at=recent_access.isoformat()),
         )
@@ -753,7 +755,7 @@ class Reuse(unittest.TestCase):
                      scope_fn=lambda scope, rev: self.scopes[scope], parent_fn=lambda: None),
             {"linux", "macos"},
         )
-        targeted["c-suite-passed-v1-Windows-"].pop()
+        targeted["c-suite-passed-v2-Windows-"].pop()
 
         # Path A: warm 5d-accessed pass beyond global page skips; >5d stale access runs.
         repo = self.env["GITHUB_REPOSITORY"]
@@ -782,21 +784,21 @@ class Reuse(unittest.TestCase):
                      scope_fn=lambda scope, rev: self.scopes[scope], parent_fn=lambda: self.parent),
             {"macos", "windows"},
         )
-        targeted["c-suite-passed-v1-macOS-"][0]["last_accessed_at"] = stale_access.isoformat()
-        targeted["c-suite-passed-v1-macOS-"][1]["last_accessed_at"] = stale_access.isoformat()
+        targeted["c-suite-passed-v2-macOS-"][0]["last_accessed_at"] = stale_access.isoformat()
+        targeted["c-suite-passed-v2-macOS-"][1]["last_accessed_at"] = stale_access.isoformat()
         self.assertEqual(
             m.decide(self.env, self.tree, fetch_parent, self.now,
                      scope_fn=lambda scope, rev: self.scopes[scope], parent_fn=lambda: self.parent),
             {"windows"},
         )
         # Restore fresh access for macOS before boundary regressions below.
-        targeted["c-suite-passed-v1-macOS-"][0]["last_accessed_at"] = recent_access.isoformat()
-        targeted["c-suite-passed-v1-macOS-"][1]["last_accessed_at"] = recent_access.isoformat()
+        targeted["c-suite-passed-v2-macOS-"][0]["last_accessed_at"] = recent_access.isoformat()
+        targeted["c-suite-passed-v2-macOS-"][1]["last_accessed_at"] = recent_access.isoformat()
 
         # P1 regression: targeted fallback must enforce the same 14-day created_at bound as the
         # global page (strictly younger than CACHE_SEEN), never reviving an expired C pass.
-        targeted["c-suite-passed-v1-Windows-"][0]["created_at"] = (self.now - m.CACHE_SEEN).isoformat()
-        targeted["c-suite-passed-v1-Windows-"][0]["last_accessed_at"] = recent_access.isoformat()
+        targeted["c-suite-passed-v2-Windows-"][0]["created_at"] = (self.now - m.CACHE_SEEN).isoformat()
+        targeted["c-suite-passed-v2-Windows-"][0]["last_accessed_at"] = recent_access.isoformat()
         self.assertEqual(
             m.decide(self.env, self.tree, fetch, self.now,
                      scope_fn=lambda scope, rev: self.scopes[scope], parent_fn=lambda: None),
@@ -808,7 +810,7 @@ class Reuse(unittest.TestCase):
             {"macos"},
         )
         # 13d 23:59:59 is still within CACHE_SEEN and accepted by both Path B and Path A.
-        targeted["c-suite-passed-v1-Windows-"][0]["created_at"] = (
+        targeted["c-suite-passed-v2-Windows-"][0]["created_at"] = (
             self.now - m.CACHE_SEEN + timedelta(seconds=1)
         ).isoformat()
         self.assertEqual(
@@ -824,8 +826,8 @@ class Reuse(unittest.TestCase):
 
         # P2 regression: a newer C pass accessed 1s after `now` must not be dropped from targeted
         # lookup, or Path B would falsely accept an older superseded PR key.
-        targeted["c-suite-passed-v1-Windows-"] = [
-            dict(key="c-suite-passed-v1-Windows-" + "f" * 16, ref=m.MAIN, size_in_bytes=42,
+        targeted["c-suite-passed-v2-Windows-"] = [
+            dict(key="c-suite-passed-v2-Windows-" + "f" * 16, ref=m.MAIN, size_in_bytes=42,
                  created_at=(self.now - timedelta(days=1)).isoformat(),
                  last_accessed_at=(self.now + timedelta(seconds=1)).isoformat()),
             dict(key=win_pass, ref=m.MAIN, size_in_bytes=42,
@@ -902,7 +904,7 @@ class Reuse(unittest.TestCase):
     def test_baseline_caches_fresh_pairing_and_order(self):
         rev = "d" * 40
         prebuilt = f"pionc-prebuilt-macOS-ARM64-{rev}-v1"
-        c_pass = "c-suite-passed-v1-macOS-0123456789abcdef"
+        c_pass = "c-suite-passed-v2-macOS-0123456789abcdef"
         cas = "pion-native-cas-macos-darwin-arm64-" + "1"*16 + "-" + "2"*16 + "-" + "3"*16 + "-2026-12-26"
         git_ok = "pion-native-git-darwin-arm64-" + "3"*16
         git_bad = "pion-native-git-darwin-arm64-" + "4"*16
@@ -1022,7 +1024,7 @@ class Reuse(unittest.TestCase):
         rev = self.env["PION_REV"]
         bucket = self.now.strftime("%Y-%m-%d")
         locks = "abc1234567890123"
-        passed = "ffmpeg-macos-c-passed-v1-macOS-0123456789abcdef"
+        passed = "ffmpeg-macos-c-passed-v2-macOS-0123456789abcdef"
         cas = f"pion-native-cas-ffmpeg-macos-darwin-arm64-{'1' * 16}-{'2' * 16}-{locks}-{bucket}"
         git = f"pion-native-git-darwin-arm64-{locks}"
         prebuilt = f"pionc-prebuilt-macOS-ARM64-{rev}-v1"
@@ -1092,7 +1094,7 @@ class Reuse(unittest.TestCase):
         # Newer C-pass cache on main with a different hash -> False.
         cache_entries[m.FFMPEG_MACOS_C_PASS_PREFIX] = [
             cache_entry(passed, created=self.now - timedelta(hours=2)),
-            cache_entry("ffmpeg-macos-c-passed-v1-macOS-" + "f" * 16, created=self.now - timedelta(minutes=5)),
+            cache_entry("ffmpeg-macos-c-passed-v2-macOS-" + "f" * 16, created=self.now - timedelta(minutes=5)),
         ]
         self.assertFalse(m.decide_ffmpeg_macos_reuse(
             self.env, fetch, self.now, scope_fn=lambda s, r="HEAD": self.scopes[s],
@@ -1527,7 +1529,7 @@ class Reuse(unittest.TestCase):
         self.assertIn("mode: save", ff_mac)
         self.assertIn("slot: ffmpeg-macos", ff_mac)
         self.assertIn("refresh-hours: '24'", ff_mac)
-        self.assertIn("ffmpeg-macos-c-passed-v1-", ff_mac)
+        self.assertIn("ffmpeg-macos-c-passed-v2-", ff_mac)
         self.assertIn("ffmpeg-macos-c-passed-pr", ff_mac)
         self.assertIn("scripts/ffmpeg-macos-c-test.sh", ff_mac)
         self.assertIn("scripts/c-passes.sh", ff_mac)
@@ -1641,6 +1643,470 @@ class Reuse(unittest.TestCase):
 
         ci_tests = Path("scripts/ci-tests.sh").read_text()
         self.assertNotIn("ffmpeg_missing()", ci_tests)
+
+
+def _build_tar(entries):
+    """Build an uncompressed tar archive from (name, kind, payload) tuples."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:") as tf:
+        for name, kind, payload in entries:
+            info = tarfile.TarInfo(name=name)
+            if kind == "dir":
+                info.type = tarfile.DIRTYPE
+                info.mode = 0o755
+                tf.addfile(info)
+            elif kind == "file":
+                info.type = tarfile.REGTYPE
+                info.mode = 0o644
+                info.size = len(payload)
+                tf.addfile(info, io.BytesIO(payload))
+            elif kind == "symlink":
+                info.type = tarfile.SYMTYPE
+                info.linkname = payload
+                tf.addfile(info)
+            elif kind == "hardlink":
+                info.type = tarfile.LNKTYPE
+                info.linkname = payload
+                tf.addfile(info)
+            elif kind == "fifo":
+                info.type = tarfile.FIFOTYPE
+                tf.addfile(info)
+            else:
+                raise ValueError(kind)
+    return buf.getvalue()
+
+
+def _make_zip_files(entries):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for name, data in entries.items():
+            z.writestr(name, data)
+    return buf.getvalue()
+
+
+def _assert_all_cache_saves_gated(test_case, workflow_text):
+    lines = workflow_text.splitlines()
+    in_main_reuse = False
+    for idx, line in enumerate(lines):
+        if re.match(r"^  [A-Za-z0-9_-]+:$", line):
+            in_main_reuse = (line == "  main-reuse:")
+        if "uses: actions/cache/save@" in line:
+            # Look backwards within the current step block for `if:`.
+            step_start = idx
+            while step_start > 0 and not lines[step_start].lstrip().startswith("- "):
+                step_start -= 1
+            block = "\n".join(lines[step_start:idx + 1])
+            test_case.assertIn("github.ref == 'refs/heads/main'", block,
+                               f"ungated cache save near line {idx + 1}:\n{block}")
+            if in_main_reuse:
+                test_case.assertIn("github.event_name == 'push'", block,
+                                   f"main-reuse cache save missing push gate near line {idx + 1}:\n{block}")
+
+
+class CPassStaging(unittest.TestCase):
+    def setUp(self):
+        self.now = datetime(2026, 12, 30, 12, tzinfo=timezone.utc)
+        self.tree = "c" * 40
+        self.repo = "example/native"
+        self.env = dict(
+            GITHUB_EVENT_NAME="push",
+            GITHUB_REF=m.MAIN,
+            GITHUB_SHA="a" * 40,
+            GITHUB_REPOSITORY=self.repo,
+            PION_REV="d" * 40,
+            DEB_KEY="apt-v1-image",
+        )
+        self.pr = dict(
+            number=7, merged_at="today", merge_commit_sha="a" * 40, base=dict(ref="main"),
+            head=dict(sha="b" * 40, repo=dict(full_name=self.repo)),
+        )
+        self.scopes = {
+            "ci-linux": "1" * 64,
+            "ci-macos": "2" * 64,
+            "ci-windows": "3" * 64,
+            "ffmpeg-macos": "4" * 64,
+        }
+        self.pass_name_a = "aio-" + "1" * 64
+        self.pass_name_b = "sqlite-" + "2" * 64
+        self.pass_data_a = f"{self.pass_name_a} 1798640000 run 12345\n".encode("ascii")
+        self.pass_data_b = f"{self.pass_name_b} 1798640001 run 12345\n".encode("ascii")
+        self.files_map = {
+            self.pass_name_a: self.pass_data_a,
+            self.pass_name_b: self.pass_data_b,
+        }
+        self.valid_tar = _build_tar([
+            (".", "dir", None),
+            (f"./{self.pass_name_a}", "file", self.pass_data_a),
+            (f"./{self.pass_name_b}", "file", self.pass_data_b),
+        ])
+
+    def test_key_matches_shell_formula(self):
+        prefix = "c-suite-passed-v2-macOS-"
+        expected = m._compute_c_passes_key(prefix, self.files_map)
+        hash_cmd = "shasum -a 256" if shutil.which("shasum") else "sha256sum"
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, data in self.files_map.items():
+                (Path(tmp) / name).write_bytes(data)
+            shell_hash = subprocess.check_output(
+                ["sh", "-c", f"grep -r . . | LC_ALL=C sort | {hash_cmd} | cut -c 1-16"],
+                cwd=tmp, text=True,
+            ).strip()
+        self.assertEqual(expected, prefix + shell_hash)
+
+    def test_extract_valid_and_reject_unsafe_tar_members(self):
+        prefix = "c-suite-passed-v2-macOS-"
+        key = m._compute_c_passes_key(prefix, self.files_map)
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "stage" / "macos"
+            m._extract_and_verify_passed_tar(self.valid_tar, key, prefix, str(dest))
+            self.assertEqual(sorted(p.name for p in dest.iterdir()), sorted(self.files_map))
+            self.assertEqual((dest / self.pass_name_a).read_bytes(), self.pass_data_a)
+
+            bad_cases = {
+                "empty_bytes": (b"", key),
+                "corrupt_bytes": (b"not a tar archive", key),
+                "only_root_dir": (_build_tar([(".", "dir", None)]), key),
+                "traversal": (_build_tar([(f"../{self.pass_name_a}", "file", self.pass_data_a)]), key),
+                "dot_traversal": (_build_tar([(f"./../{self.pass_name_a}", "file", self.pass_data_a)]), key),
+                "absolute_path": (_build_tar([(f"/tmp/{self.pass_name_a}", "file", self.pass_data_a)]), key),
+                "nested_dir": (_build_tar([(f"sub/{self.pass_name_a}", "file", self.pass_data_a)]), key),
+                "backslash": (_build_tar([(f"sub\\{self.pass_name_a}", "file", self.pass_data_a)]), key),
+                "bad_name": (_build_tar([("aio-short", "file", self.pass_data_a)]), key),
+                "symlink": (_build_tar([
+                    (self.pass_name_a, "symlink", "/etc/passwd"),
+                ]), key),
+                "hardlink": (_build_tar([
+                    (self.pass_name_a, "file", self.pass_data_a),
+                    (self.pass_name_b, "hardlink", self.pass_name_a),
+                ]), key),
+                "fifo": (_build_tar([(self.pass_name_a, "fifo", None)]), key),
+                "duplicate": (_build_tar([
+                    (self.pass_name_a, "file", self.pass_data_a),
+                    (f"./{self.pass_name_a}", "file", self.pass_data_a),
+                ]), key),
+                "oversized_file": (_build_tar([(self.pass_name_a, "file", b"x" * 5000)]), key),
+                "crlf_content": (_build_tar([(self.pass_name_a, "file", self.pass_data_a.replace(b"\n", b"\r\n"))]), key),
+                "nul_byte": (_build_tar([(self.pass_name_a, "file", self.pass_data_a + b"\x00")]), key),
+                "non_ascii": (_build_tar([(self.pass_name_a, "file", b"ok \x80\n")]), key),
+                "key_mismatch": (self.valid_tar, prefix + "0" * 16),
+                "bad_key_format": (self.valid_tar, "wrong-prefix-0123456789abcdef"),
+            }
+            for label, (tar_bytes, expected_key) in bad_cases.items():
+                with self.subTest(case=label):
+                    bad_dest = Path(tmp) / "bad" / label
+                    with self.assertRaises((ValueError, tarfile.TarError)):
+                        m._extract_and_verify_passed_tar(tar_bytes, expected_key, prefix, str(bad_dest))
+                    self.assertFalse(bad_dest.exists())
+
+    def test_extract_realistic_650_files_and_file_limit(self):
+        self.assertEqual(m.MAX_PASSED_FILES, 4096)
+        self.assertEqual(m.MAX_PASSED_TAR_BYTES, 8 * 1024 * 1024)
+        prefix = "c-suite-passed-v2-macOS-"
+        files_map = {}
+        tar_entries = [(".", "dir", None)]
+        for i in range(650):
+            name = f"aio-{i:064x}"
+            data = f"{name} 1798640000 run 12345\n".encode("ascii")
+            files_map[name] = data
+            tar_entries.append((f"./{name}", "file", data))
+        tar_bytes = _build_tar(tar_entries)
+        key = m._compute_c_passes_key(prefix, files_map)
+        with tempfile.TemporaryDirectory() as tmp:
+            ok_dest = Path(tmp) / "ok650"
+            m._extract_and_verify_passed_tar(tar_bytes, key, prefix, str(ok_dest))
+            self.assertEqual(len(list(ok_dest.iterdir())), 650)
+
+            over_dest = Path(tmp) / "over_limit"
+            with patch.object(m, "MAX_PASSED_FILES", 649):
+                with self.assertRaises(ValueError):
+                    m._extract_and_verify_passed_tar(tar_bytes, key, prefix, str(over_dest))
+            self.assertFalse(over_dest.exists())
+
+    def test_ci_yml_stage_macos_and_windows_and_fail_closed(self):
+        success = dict(head_sha="b" * 40, run_attempt=1, status="completed", conclusion="success")
+        run = dict(success, id=8, event="pull_request", path=".github/workflows/ci.yml",
+                   head_repository=dict(full_name=self.repo), head_commit=dict(id="b" * 40, tree_id=self.tree))
+        final_run = dict(run)
+        jobs = [dict(success, name=name) for name in m.JOBS.values()]
+        linux_pass = m._compute_c_passes_key("c-suite-passed-v1-Linux-", self.files_map)
+        mac_pass = m._compute_c_passes_key("c-suite-passed-v2-macOS-", self.files_map)
+        win_pass = m._compute_c_passes_key("c-suite-passed-v2-Windows-", self.files_map)
+        linux_cas = "pion-native-cas-linux-linux-x64-" + "abc1234567890123-" * 3 + "2026-12-30"
+        linux_git = "pion-native-git-linux-x64-abc1234567890123"
+        mac_cas = "pion-native-cas-macos-darwin-arm64-" + "abc1234567890123-" * 3 + "2026-12-30"
+        mac_git = "pion-native-git-darwin-arm64-abc1234567890123"
+        cc_key = "cc-v1-Linux-0123456789abcdef"
+
+        # Main has stale/different macOS & Windows C pass keys, but warm CAS/git/toolchain.
+        keys = [
+            "apt-v1-image", linux_pass, linux_cas, linux_git,
+            f"pionc-prebuilt-Linux-X64-{'d' * 40}-v1", cc_key,
+            "c-suite-passed-v2-macOS-" + "f" * 16, mac_cas, mac_git,
+            f"pionc-prebuilt-macOS-ARM64-{'d' * 40}-v1",
+            "c-suite-passed-v2-Windows-" + "f" * 16,
+        ]
+        arts = [
+            dict(id=0, name="c-suite-passed-pr7-Linux", expired=False, size_in_bytes=len(self.valid_tar) + 200),
+            dict(id=1, name="c-suite-passed-pr7-macOS", expired=False, size_in_bytes=len(self.valid_tar) + 200),
+            dict(id=2, name="c-suite-passed-pr7-Windows", expired=False, size_in_bytes=len(self.valid_tar) + 200),
+        ]
+        proofs = {
+            "0": [self.tree, linux_pass, linux_cas, linux_git, self.scopes["ci-linux"], cc_key],
+            "1": [self.tree, mac_pass, mac_cas, mac_git, self.scopes["ci-macos"]],
+            "2": [self.tree, win_pass, "", "", self.scopes["ci-windows"]],
+        }
+        tars = {"0": self.valid_tar, "1": self.valid_tar, "2": self.valid_tar}
+
+        def fetch(path):
+            if path.startswith("commits/"):
+                return json.dumps([self.pr])
+            if path.startswith("actions/workflows/"):
+                return json.dumps(dict(workflow_runs=[run], total_count=1))
+            if path == "actions/runs/8":
+                return json.dumps(final_run)
+            if path == "actions/runs/8/attempts/1/jobs":
+                return json.dumps(dict(jobs=jobs, total_count=len(jobs)))
+            if path == "actions/runs/8/artifacts":
+                return json.dumps(dict(artifacts=arts, total_count=len(arts)))
+            if path.startswith("actions/caches?"):
+                key_match = re.search(r"[?&]key=([^&]+)", path)
+                per_match = re.search(r"[?&]per_page=(\d+)", path)
+                items = [k for k in keys if not key_match or k.startswith(key_match.group(1))]
+                limit = int(per_match.group(1)) if per_match else len(items)
+                return json.dumps(dict(total_count=len(items), actions_caches=[
+                    dict(key=k, ref=m.MAIN, size_in_bytes=42, created_at=self.now.isoformat(),
+                         last_accessed_at=self.now.isoformat()) for k in items[:limit]]))
+            if path.startswith("actions/artifacts/") and path.endswith("/zip"):
+                aid = path.split("/")[2]
+                entries = {"reuse.txt": "\n".join(proofs[aid]) + "\n"}
+                if tars[aid] is not None:
+                    entries["passed.tar"] = tars[aid]
+                return _make_zip_files(entries)
+            raise AssertionError(path)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Normal staging: linux skips directly; macOS & Windows staged for save.
+            skip, staged = m.decide_with_staging(
+                self.env, self.tree, fetch, self.now,
+                scope_fn=lambda s, r="HEAD": self.scopes[s], parent_fn=lambda: None, stage_dir=tmp,
+            )
+            self.assertEqual(skip, {"linux"})
+            self.assertEqual(staged, {"macos": mac_pass, "windows": win_pass})
+            self.assertTrue((Path(tmp) / "macos" / self.pass_name_a).is_file())
+            self.assertTrue((Path(tmp) / "windows" / self.pass_name_b).is_file())
+
+            # Without stage_dir, macOS & Windows are not skipped or staged.
+            self.assertEqual(
+                m.decide(self.env, self.tree, fetch, self.now,
+                         scope_fn=lambda s, r="HEAD": self.scopes[s], parent_fn=lambda: None),
+                {"linux"},
+            )
+
+            # Missing macOS CAS rejects staging for macOS while Windows still stages.
+            keys.remove(mac_cas)
+            skip, staged = m.decide_with_staging(
+                self.env, self.tree, fetch, self.now,
+                scope_fn=lambda s, r="HEAD": self.scopes[s], parent_fn=lambda: None, stage_dir=tmp,
+            )
+            self.assertEqual(skip, {"linux"})
+            self.assertEqual(staged, {"windows": win_pass})
+            keys.append(mac_cas)
+
+            # Scope mismatch rejects staging.
+            proofs["1"][4] = "9" * 64
+            skip, staged = m.decide_with_staging(
+                self.env, self.tree, fetch, self.now,
+                scope_fn=lambda s, r="HEAD": self.scopes[s], parent_fn=lambda: None, stage_dir=tmp,
+            )
+            self.assertEqual(staged, {"windows": win_pass})
+            proofs["1"][4] = self.scopes["ci-macos"]
+
+            # Missing / corrupt / traversal passed.tar -> fail-closed.
+            for bad_tar in (None, b"bad", _build_tar([(f"../{self.pass_name_a}", "file", self.pass_data_a)])):
+                tars["1"] = bad_tar
+                skip, staged = m.decide_with_staging(
+                    self.env, self.tree, fetch, self.now,
+                    scope_fn=lambda s, r="HEAD": self.scopes[s], parent_fn=lambda: None, stage_dir=tmp,
+                )
+                self.assertEqual(staged, {"windows": win_pass})
+                self.assertFalse((Path(tmp) / "macos").exists())
+            tars["1"] = self.valid_tar
+
+            # Changed final_run drops all staged caches and cleans directories.
+            final_run["run_attempt"] = 2
+            skip, staged = m.decide_with_staging(
+                self.env, self.tree, fetch, self.now,
+                scope_fn=lambda s, r="HEAD": self.scopes[s], parent_fn=lambda: None, stage_dir=tmp,
+            )
+            self.assertEqual(skip, {"linux"})
+            self.assertEqual(staged, {})
+            self.assertFalse((Path(tmp) / "macos").exists())
+            self.assertFalse((Path(tmp) / "windows").exists())
+            final_run["run_attempt"] = 1
+
+            # Non-main / pull_request never stages.
+            pr_env = dict(self.env, GITHUB_EVENT_NAME="pull_request", GITHUB_REF="refs/pull/7/merge")
+            _, pr_staged = m.decide_with_staging(
+                pr_env, self.tree, fetch, self.now,
+                resolve_base=lambda e: "HEAD^1",
+                scope_fn=lambda s, r="HEAD": self.scopes[s], parent_fn=lambda: None, stage_dir=tmp,
+            )
+            self.assertEqual(pr_staged, {})
+
+    def test_ffmpeg_macos_stage_and_fail_closed(self):
+        locks = "3" * 16
+        passed = m._compute_c_passes_key(m.FFMPEG_MACOS_C_PASS_PREFIX, self.files_map)
+        cas = f"pion-native-cas-ffmpeg-macos-darwin-arm64-{'1' * 16}-{'2' * 16}-{locks}-2026-12-30"
+        git = f"pion-native-git-darwin-arm64-{locks}"
+        prebuilt = f"pionc-prebuilt-macOS-ARM64-{'d' * 40}-v1"
+        run = dict(
+            id=8, event="pull_request", path=".github/workflows/ffmpeg-macos.yml",
+            head_sha="b" * 40, run_attempt=1, status="completed", conclusion="success",
+            head_repository=dict(full_name=self.repo), head_commit=dict(id="b" * 40, tree_id=self.tree),
+        )
+        final_run = dict(run)
+        jobs = [dict(head_sha="b" * 40, run_attempt=1, status="completed", conclusion="success",
+                     name="FFmpeg on macOS ARM64")]
+        arts = [
+            dict(id=42, name="reuse-ffmpeg-macos-pr7", expired=False, size_in_bytes=200),
+            dict(id=43, name="ffmpeg-macos-c-passed-pr7-macOS", expired=False, size_in_bytes=len(self.valid_tar) + 200),
+        ]
+        proof_lines = [self.tree, passed, cas, git, self.scopes["ffmpeg-macos"]]
+        tar_state = {"bytes": self.valid_tar}
+        tar_downloads = []
+
+        def cache_entry(key, created=None, accessed=None):
+            return dict(
+                key=key, ref=m.MAIN, size_in_bytes=1234,
+                created_at=(created or self.now).isoformat(),
+                last_accessed_at=(accessed or self.now).isoformat(),
+            )
+
+        cache_entries = {
+            m.FFMPEG_MACOS_C_PASS_PREFIX: [],
+            cas: [cache_entry(cas)],
+            git: [cache_entry(git)],
+            prebuilt: [cache_entry(prebuilt)],
+        }
+
+        def fetch(path):
+            if path.startswith("commits/"):
+                return json.dumps([self.pr])
+            if path == f"actions/workflows/ffmpeg-macos.yml/runs?event=pull_request&head_sha={'b' * 40}":
+                return json.dumps(dict(workflow_runs=[run], total_count=1))
+            if path == "actions/runs/8":
+                return json.dumps(final_run)
+            if path == "actions/runs/8/attempts/1/jobs":
+                return json.dumps(dict(jobs=jobs, total_count=1))
+            if path == "actions/runs/8/artifacts":
+                return json.dumps(dict(artifacts=arts, total_count=len(arts)))
+            if path == "actions/artifacts/42/zip":
+                return _make_zip("\n".join(proof_lines) + "\n")
+            if path == "actions/artifacts/43/zip":
+                tar_downloads.append(path)
+                return _make_zip_files({"passed.tar": tar_state["bytes"]})
+            for key_prefix, items in cache_entries.items():
+                if path.startswith(f"actions/caches?ref={m.MAIN}&key={key_prefix}&"):
+                    return json.dumps(dict(total_count=len(items), actions_caches=items))
+            if path.startswith(f"actions/caches?ref={m.MAIN}&key="):
+                return json.dumps(dict(total_count=0, actions_caches=[]))
+            raise AssertionError(path)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Missing C-pass cache -> stage & return staged key.
+            skip, staged_key = m.decide_ffmpeg_macos_reuse_with_staging(
+                self.env, fetch, self.now, scope_fn=lambda s, r="HEAD": self.scopes[s], stage_dir=tmp,
+            )
+            self.assertFalse(skip)
+            self.assertEqual(staged_key, passed)
+            self.assertTrue((Path(tmp) / "ffmpeg-macos" / self.pass_name_a).is_file())
+            self.assertEqual(len(tar_downloads), 1)
+
+            # Different newest C-pass cache -> stage.
+            cache_entries[m.FFMPEG_MACOS_C_PASS_PREFIX] = [
+                cache_entry(m.FFMPEG_MACOS_C_PASS_PREFIX + "f" * 16),
+            ]
+            skip, staged_key = m.decide_ffmpeg_macos_reuse_with_staging(
+                self.env, fetch, self.now, scope_fn=lambda s, r="HEAD": self.scopes[s], stage_dir=tmp,
+            )
+            self.assertFalse(skip)
+            self.assertEqual(staged_key, passed)
+
+            # CAS missing -> must NOT download passed.tar or stage.
+            tar_downloads.clear()
+            saved_cas = cache_entries[cas]
+            cache_entries[cas] = []
+            skip, staged_key = m.decide_ffmpeg_macos_reuse_with_staging(
+                self.env, fetch, self.now, scope_fn=lambda s, r="HEAD": self.scopes[s], stage_dir=tmp,
+            )
+            self.assertEqual((skip, staged_key), (False, None))
+            self.assertEqual(tar_downloads, [])
+            cache_entries[cas] = saved_cas
+
+            # Scope mismatch -> must NOT download passed.tar or stage.
+            skip, staged_key = m.decide_ffmpeg_macos_reuse_with_staging(
+                self.env, fetch, self.now, scope_fn=lambda s, r="HEAD": "9" * 64, stage_dir=tmp,
+            )
+            self.assertEqual((skip, staged_key), (False, None))
+            self.assertEqual(tar_downloads, [])
+
+            # Corrupt passed.tar -> fail-closed & cleanup.
+            tar_state["bytes"] = b"corrupt"
+            skip, staged_key = m.decide_ffmpeg_macos_reuse_with_staging(
+                self.env, fetch, self.now, scope_fn=lambda s, r="HEAD": self.scopes[s], stage_dir=tmp,
+            )
+            self.assertEqual((skip, staged_key), (False, None))
+            self.assertFalse((Path(tmp) / "ffmpeg-macos").exists())
+            tar_state["bytes"] = self.valid_tar
+
+            # final_run changed -> fail-closed & cleanup.
+            final_run["run_attempt"] = 2
+            skip, staged_key = m.decide_ffmpeg_macos_reuse_with_staging(
+                self.env, fetch, self.now, scope_fn=lambda s, r="HEAD": self.scopes[s], stage_dir=tmp,
+            )
+            self.assertEqual((skip, staged_key), (False, None))
+            self.assertFalse((Path(tmp) / "ffmpeg-macos").exists())
+            final_run["run_attempt"] = 1
+
+            # Non-main workflow_output ignores C_PASS_STAGE_DIR.
+            pr_env = dict(self.env, GITHUB_EVENT_NAME="pull_request", GITHUB_REF="refs/pull/7/merge",
+                          C_PASS_STAGE_DIR=tmp)
+            self.assertEqual(m.workflow_output("ffmpeg-macos", pr_env, Mock(), self.now), [("skip_macos", False)])
+
+    def test_workflow_save_gates_and_cross_os_cache_paths(self):
+        ci = Path(".github/workflows/ci.yml").read_text()
+        ff_mac = Path(".github/workflows/ffmpeg-macos.yml").read_text()
+        _assert_all_cache_saves_gated(self, ci)
+        _assert_all_cache_saves_gated(self, ff_mac)
+
+        self.assertIn("skip_macos: ${{ steps.finalize.outputs.skip_macos }}", ci)
+        self.assertIn("skip_windows: ${{ steps.finalize.outputs.skip_windows }}", ci)
+        self.assertIn("PREP_MACOS_OUTCOME: ${{ steps.prep_macos_c_pass.outcome }}", ci)
+        self.assertIn("SAVE_MACOS_OUTCOME: ${{ steps.save_macos_c_pass.outcome }}", ci)
+        self.assertIn("PREP_WINDOWS_OUTCOME: ${{ steps.prep_windows_c_pass.outcome }}", ci)
+        self.assertIn("SAVE_WINDOWS_OUTCOME: ${{ steps.save_windows_c_pass.outcome }}", ci)
+        self.assertEqual(ci.count("path: .c-suite-passed"), 6)
+        self.assertEqual(ci.count("enableCrossOsArchive: true"), 6)
+
+        self.assertIn("skip_macos: ${{ steps.finalize.outputs.skip_macos }}", ff_mac)
+        self.assertIn("PREP_MACOS_OUTCOME: ${{ steps.prep_macos_c_pass.outcome }}", ff_mac)
+        self.assertIn("SAVE_MACOS_OUTCOME: ${{ steps.save_macos_c_pass.outcome }}", ff_mac)
+        self.assertEqual(ff_mac.count("path: .c-suite-passed"), 3)
+        self.assertEqual(ff_mac.count("enableCrossOsArchive: true"), 3)
+
+        # Cross-OS cache prefixes must be v2; Linux stays v1.
+        self.assertEqual(m.C_PASS_PREFIX["linux"], "c-suite-passed-v1-Linux-")
+        self.assertEqual(m.C_PASS_PREFIX["macos"], "c-suite-passed-v2-macOS-")
+        self.assertEqual(m.C_PASS_PREFIX["windows"], "c-suite-passed-v2-Windows-")
+        self.assertEqual(m.FFMPEG_MACOS_C_PASS_PREFIX, "ffmpeg-macos-c-passed-v2-macOS-")
+        self.assertEqual(ci.count("c-suite-passed-v1-"), 3)  # linux restore/restore-keys/name only
+        self.assertEqual(ci.count("c-suite-passed-v2-"), 6)  # macos + windows restore/restore-keys/name
+        self.assertNotIn("ffmpeg-macos-c-passed-v1-", ff_mac)
+        self.assertEqual(ff_mac.count("ffmpeg-macos-c-passed-v2-"), 3)
+        self.assertIn("  main-reuse:\n    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'pull_request'\n    runs-on: ubuntu-latest\n    timeout-minutes: 2", ci)
+        self.assertIn("  main-reuse:\n    if: github.event_name == 'push' && github.ref == 'refs/heads/main'\n    runs-on: ubuntu-latest\n    timeout-minutes: 2", ff_mac)
+        self.assertIn("main-reuse took ${ELAPSED}s (target <= 60s, hard timeout 120s)", ci)
+        self.assertIn("main-reuse took ${ELAPSED}s (target <= 60s, hard timeout 120s)", ff_mac)
 
 
 if __name__ == "__main__":

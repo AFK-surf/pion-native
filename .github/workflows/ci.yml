@@ -21,15 +21,15 @@ jobs:
   main-reuse:
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 1
+    timeout-minutes: 2
     permissions:
       contents: read
       actions: read
       pull-requests: read
     outputs:
-      skip_linux: ${{ steps.reuse.outputs.skip_linux }}
-      skip_macos: ${{ steps.reuse.outputs.skip_macos }}
-      skip_windows: ${{ steps.reuse.outputs.skip_windows }}
+      skip_linux: ${{ steps.finalize.outputs.skip_linux }}
+      skip_macos: ${{ steps.finalize.outputs.skip_macos }}
+      skip_windows: ${{ steps.finalize.outputs.skip_windows }}
     steps:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
@@ -50,11 +50,92 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_FORCE_MACOS: ${{ contains(github.event.pull_request.labels.*.name, 'ci:macos') }}
+          C_PASS_STAGE_DIR: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && format('{0}/c-pass-stage', runner.temp) || '' }}
         run: |
           out=$(mktemp)
           if GITHUB_OUTPUT="$out" timeout 40s python3 -B scripts/main_reuse.py; then
             cat "$out" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Stage macOS C suite passes for cache save
+        id: prep_macos_c_pass
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.reuse.outputs.stage_macos == 'true' && steps.reuse.outputs.c_pass_key_macos != ''
+        continue-on-error: true
+        run: |
+          set -eu
+          rm -rf .c-suite-passed
+          test -d "$RUNNER_TEMP/c-pass-stage/macos"
+          cp -R "$RUNNER_TEMP/c-pass-stage/macos" .c-suite-passed
+
+      - name: Save staged macOS C suite passes
+        id: save_macos_c_pass
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.prep_macos_c_pass.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .c-suite-passed
+          key: ${{ steps.reuse.outputs.c_pass_key_macos }}
+          enableCrossOsArchive: true
+
+      - name: Remove staged macOS C suite passes
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: rm -rf .c-suite-passed
+
+      - name: Stage Windows C suite passes for cache save
+        id: prep_windows_c_pass
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.reuse.outputs.stage_windows == 'true' && steps.reuse.outputs.c_pass_key_windows != ''
+        continue-on-error: true
+        run: |
+          set -eu
+          rm -rf .c-suite-passed
+          test -d "$RUNNER_TEMP/c-pass-stage/windows"
+          cp -R "$RUNNER_TEMP/c-pass-stage/windows" .c-suite-passed
+
+      - name: Save staged Windows C suite passes
+        id: save_windows_c_pass
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.prep_windows_c_pass.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .c-suite-passed
+          key: ${{ steps.reuse.outputs.c_pass_key_windows }}
+          enableCrossOsArchive: true
+
+      - name: Remove staged Windows C suite passes
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: rm -rf .c-suite-passed
+
+      - name: Finalize reuse decisions
+        id: finalize
+        if: always()
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          SKIP_LINUX: ${{ steps.reuse.outputs.skip_linux }}
+          SKIP_MACOS: ${{ steps.reuse.outputs.skip_macos }}
+          SKIP_WINDOWS: ${{ steps.reuse.outputs.skip_windows }}
+          STAGE_MACOS: ${{ steps.reuse.outputs.stage_macos }}
+          STAGE_WINDOWS: ${{ steps.reuse.outputs.stage_windows }}
+          PREP_MACOS_OUTCOME: ${{ steps.prep_macos_c_pass.outcome }}
+          PREP_WINDOWS_OUTCOME: ${{ steps.prep_windows_c_pass.outcome }}
+          SAVE_MACOS_OUTCOME: ${{ steps.save_macos_c_pass.outcome }}
+          SAVE_WINDOWS_OUTCOME: ${{ steps.save_windows_c_pass.outcome }}
+        run: |
+          skip_linux=false
+          skip_macos=false
+          skip_windows=false
+          [ "$SKIP_LINUX" = "true" ] && skip_linux=true
+          if [ "$SKIP_MACOS" = "true" ] || { [ "$EVENT_NAME" = "push" ] && [ "$REF" = "refs/heads/main" ] && [ "$STAGE_MACOS" = "true" ] && [ "$PREP_MACOS_OUTCOME" = "success" ] && [ "$SAVE_MACOS_OUTCOME" = "success" ]; }; then
+            skip_macos=true
+          fi
+          if [ "$SKIP_WINDOWS" = "true" ] || { [ "$EVENT_NAME" = "push" ] && [ "$REF" = "refs/heads/main" ] && [ "$STAGE_WINDOWS" = "true" ] && [ "$PREP_WINDOWS_OUTCOME" = "success" ] && [ "$SAVE_WINDOWS_OUTCOME" = "success" ]; }; then
+            skip_windows=true
+          fi
+          {
+            echo "skip_linux=$skip_linux"
+            echo "skip_macos=$skip_macos"
+            echo "skip_windows=$skip_windows"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Check 60s duration target
         if: always()
@@ -62,7 +143,7 @@ jobs:
           ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
           echo "Job main-reuse duration: ${ELAPSED}s"
           if [ "$ELAPSED" -gt 60 ]; then
-            echo "::warning title=CI duration > 60s::main-reuse took ${ELAPSED}s (target <= 60s, hard timeout 60s)"
+            echo "::warning title=CI duration > 60s::main-reuse took ${ELAPSED}s (target <= 60s, hard timeout 120s)"
           fi
 
   linux:
@@ -394,9 +475,20 @@ jobs:
         id: c-passed
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: ${{ runner.temp }}/c-suite-passed
-          key: c-suite-passed-v1-${{ runner.os }}-${{ github.run_id }}
-          restore-keys: c-suite-passed-v1-${{ runner.os }}-
+          path: .c-suite-passed
+          key: c-suite-passed-v2-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: c-suite-passed-v2-${{ runner.os }}-
+          enableCrossOsArchive: true
+
+      - name: Move restored C suite passes to runner temp
+        run: |
+          rm -rf "$RUNNER_TEMP/c-suite-passed"
+          if [ -d .c-suite-passed ]; then
+            cp -R .c-suite-passed "$RUNNER_TEMP/c-suite-passed"
+            rm -rf .c-suite-passed
+          else
+            mkdir -p "$RUNNER_TEMP/c-suite-passed"
+          fi
 
       # Fetch prior PR passes and run the C sanitizer suite together in the background while the next steps set the
       # toolchain up; scripts/ci-tests.sh waits for c-suite.rc.
@@ -520,15 +612,27 @@ jobs:
         continue-on-error: ${{ github.event_name == 'pull_request' }}
         run: |
           if [ -n "$(ls -A "$RUNNER_TEMP/c-suite-passed" 2>/dev/null)" ]; then
-            echo "C_PASSED_KEY=c-suite-passed-v1-$RUNNER_OS-$(cd "$RUNNER_TEMP/c-suite-passed" && grep -r . . | LC_ALL=C sort | shasum -a 256 | cut -c 1-16)" >> "$GITHUB_ENV"
+            echo "C_PASSED_KEY=c-suite-passed-v2-$RUNNER_OS-$(cd "$RUNNER_TEMP/c-suite-passed" && grep -r . . | LC_ALL=C sort | shasum -a 256 | cut -c 1-16)" >> "$GITHUB_ENV"
           fi
 
-      - name: Save C suite passes
+      - name: Stage C suite passes for cache save
+        id: stage-c-passed
         if: always() && github.ref == 'refs/heads/main' && env.C_PASSED_KEY != '' && env.C_PASSED_KEY != steps.c-passed.outputs.cache-matched-key
+        run: |
+          rm -rf .c-suite-passed
+          cp -R "$RUNNER_TEMP/c-suite-passed" .c-suite-passed
+
+      - name: Save C suite passes
+        if: always() && github.ref == 'refs/heads/main' && env.C_PASSED_KEY != '' && env.C_PASSED_KEY != steps.c-passed.outputs.cache-matched-key && steps.stage-c-passed.outcome == 'success'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: ${{ runner.temp }}/c-suite-passed
+          path: .c-suite-passed
           key: ${{ env.C_PASSED_KEY }}
+          enableCrossOsArchive: true
+
+      - name: Remove staged C suite passes
+        if: always() && github.ref == 'refs/heads/main'
+        run: rm -rf .c-suite-passed
 
       # For main and for later runs of the pull request (see scripts/c-passes.sh), also after a failure or a timeout.
       # They only save time, so they never fail the job.
@@ -740,9 +844,21 @@ jobs:
         id: c-passed
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: ${{ runner.temp }}/c-suite-passed
-          key: c-suite-passed-v1-${{ runner.os }}-${{ github.run_id }}
-          restore-keys: c-suite-passed-v1-${{ runner.os }}-
+          path: .c-suite-passed
+          key: c-suite-passed-v2-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: c-suite-passed-v2-${{ runner.os }}-
+          enableCrossOsArchive: true
+
+      - name: Move restored C suite passes to runner temp
+        run: |
+          PASSED=$(cygpath -u "$RUNNER_TEMP/c-suite-passed")
+          rm -rf "$PASSED"
+          if [ -d .c-suite-passed ]; then
+            cp -R .c-suite-passed "$PASSED"
+            rm -rf .c-suite-passed
+          else
+            mkdir -p "$PASSED"
+          fi
 
       - name: Restore Pion toolchain
         id: toolchain
@@ -813,15 +929,28 @@ jobs:
         run: |
           PASSED=$(cygpath -u "$RUNNER_TEMP/c-suite-passed")
           if [ -n "$(ls -A "$PASSED" 2>/dev/null)" ]; then
-            echo "C_PASSED_KEY=c-suite-passed-v1-$RUNNER_OS-$(cd "$PASSED" && grep -r . . | LC_ALL=C sort | sha256sum | cut -c 1-16)" >> "$GITHUB_ENV"
+            echo "C_PASSED_KEY=c-suite-passed-v2-$RUNNER_OS-$(cd "$PASSED" && grep -r . . | LC_ALL=C sort | sha256sum | cut -c 1-16)" >> "$GITHUB_ENV"
           fi
 
-      - name: Save C suite passes
+      - name: Stage C suite passes for cache save
+        id: stage-c-passed
         if: always() && github.ref == 'refs/heads/main' && env.C_PASSED_KEY != '' && env.C_PASSED_KEY != steps.c-passed.outputs.cache-matched-key
+        run: |
+          PASSED=$(cygpath -u "$RUNNER_TEMP/c-suite-passed")
+          rm -rf .c-suite-passed
+          cp -R "$PASSED" .c-suite-passed
+
+      - name: Save C suite passes
+        if: always() && github.ref == 'refs/heads/main' && env.C_PASSED_KEY != '' && env.C_PASSED_KEY != steps.c-passed.outputs.cache-matched-key && steps.stage-c-passed.outcome == 'success'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: ${{ runner.temp }}/c-suite-passed
+          path: .c-suite-passed
           key: ${{ env.C_PASSED_KEY }}
+          enableCrossOsArchive: true
+
+      - name: Remove staged C suite passes
+        if: always() && github.ref == 'refs/heads/main'
+        run: rm -rf .c-suite-passed
 
       # For main and for later runs of the pull request (see scripts/c-passes.sh), also after a failure or a timeout.
       # They only save time, so they never fail the job.

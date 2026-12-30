@@ -1229,11 +1229,12 @@ What only `Fibers` has is [above](#fibers).
   and open another.
 - In the child of a `fork` (Linux and macOS) only the task that called it goes on, as only the calling thread does. It can wait, start
   others and leave its groups, and when it is over the child ends with exit code 0. None of the other tasks is there, whichever
-  thread ran them: a `Mutex` that one of them had stays locked, what is sent on a `Channel` where one waited is lost, and to wait for the
-  `Future` of one ends the child with a message. A function in `io.blocking` that forks comes back into its task there only where each task has a
-  thread of its own; with `Fibers`, and `Auto` that took them, that ends the child with a message, too. A `Batch` from before gives `Os(9)`. So
-  let the child open what it works with by itself, channels too, or `exec` a program. Connections, listeners and files from before it can use
-  and close, which ends nothing for the parent. `shutdown_send` holds for both.
+  thread ran them: a `Mutex` that one of them had stays locked, and to wait for the `Future` of one ends the child with a message. A
+  `Channel` from before has what lay in it (after 0.15.4), a copy of the child's own, and nobody waits there; but one that another thread was
+  just using at the `fork` is empty. A function in `io.blocking` that forks comes back into its task there only where each task has a thread of its own;
+  with `Fibers`, and `Auto` that took them, that ends the child with a message, too. A `Batch` from before gives `Os(9)`. So let the child
+  open what else it works with by itself, or `exec` a program. Connections, listeners and files from before it can use and close, which ends
+  nothing for the parent. `shutdown_send` holds for both.
 
 ## Changed behaviour
 

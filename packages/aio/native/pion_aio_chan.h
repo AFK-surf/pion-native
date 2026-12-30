@@ -92,14 +92,40 @@ static void word_call(_Atomic int32_t *at) { syscall(SYS_futex, at, FUTEX_WAKE_P
 #ifdef __APPLE__
 typedef os_unfair_lock lock;
 static void lock_new(lock *l) { *l = OS_UNFAIR_LOCK_INIT; }
+QUICK int lock_is_taken(lock *l) { /* by a thread that is not here any more: nobody else is at it */
+  if (!os_unfair_lock_trylock(l)) return 1;
+  os_unfair_lock_unlock(l);
+  return 0;
+}
+/* macOS copies the memory for the child of a `fork` one region after the other, and other threads go on meanwhile. A channel, what it has grown into and each object in it lie in several of these: the child could find an
+ * object in it that somebody had taken out and given back by the time that this one was copied, or of which nothing was written yet. So nobody changes a channel while another thread forks. Whoever comes to one waits
+ * until that is over, without the lock (`lock_later`). Whoever is at one finishes that and lets go of the lock, but stays in its call until then (`leave_late`), and in the child that one is empty (`chan_here`).
+ * Each asks behind taking the lock, and again behind all that it writes. A plain read is enough: to copy a region the system takes the right to write there from all threads. A write that comes too late for the copy has to
+ * wait for that, and all that comes behind it, this read too, is done anew. */
+static _Atomic uintptr_t g_copier; /* the thread that forks, from where it has all locks until that is over. It may be at a channel itself (`pthread_atfork`), and waits for nobody */
+#define COPIES() __builtin_expect(atomic_load_explicit(&g_copier, memory_order_relaxed) != 0, 0)
+static int copies(void) { /* another thread does */
+  const uintptr_t by = atomic_load(&g_copier);
+  return by && by != (uintptr_t)pthread_self();
+}
+static void copies_over(void);
+static __attribute__((noinline)) void lock_later(lock *l) {
+  while (copies()) {
+    os_unfair_lock_unlock(l);
+    copies_over();
+    os_unfair_lock_lock(l);
+  }
+}
 QUICK void lock_take(lock *l) {
   lock_known(l, "a lock of a channel");
   os_unfair_lock_lock(l);
+  if (COPIES()) lock_later(l);
 }
 QUICK void lock_leave(lock *l) { os_unfair_lock_unlock(l); }
 #else
 typedef _Atomic int32_t lock; /* 0: free, 1: taken, 2: and somebody may sleep for it */
 static void lock_new(lock *l) { atomic_init(l, 0); }
+QUICK int lock_is_taken(lock *l) { return atomic_load(l) != 0; }
 static __attribute__((noinline)) void lock_wait(lock *l) {
   while (atomic_exchange_explicit(l, 2, memory_order_acquire)) word_wait(l, 2, FOREVER);
 }
@@ -117,9 +143,9 @@ QUICK void lock_leave(lock *l) {
 }
 #endif
 typedef struct {
-  const void *mark;
+  _Atomic(const char *) mark;
   lock mu; /* a leaf, but for the memory of `grow` and the lock of a `bed` */
-  _Atomic int32_t inside;     /* `whose` is at it */
+  _Atomic int32_t inside;     /* `whose` is at it. On macOS: so many are through with it, and wait until a `fork` is over (`leave_late`) */
   _Atomic uintptr_t whose;    /* the `sched` of the one thread that needs no lock here, NOBODY yet, or EVERYBODY has to take it */
   waiter *first[2];           /* of the party whose turn it is */
   uint64_t there[2];          /* the parties that wait */
@@ -139,7 +165,9 @@ typedef struct {
 #define OTHERS (UINT64_C(1) << 62) /* that of the tasks whose threads have no bit of their own, see `bare_at` */
 #define MORE (UINT64_C(1) << 63) /* one of those has to look, since something was left for it. Goes under the lock alone */
 #define EVENLY UINT64_C(0x9e3779b97f4a7c15) /* its multiples lie as far from each other as can be, so a tree of them is even */
-static const char g_chan_mark[] = "aio";
+/* By this a call knows a channel of this library. In the child of a `fork` new ones have another mark, so there the first call that comes to one from before finds out, at no cost for all others. */
+static char g_marks[1 << 12]; /* one for each child of a child. Nothing is written there */
+static const char *g_mark = g_marks;
 
 extern void *pion_alloc_uninit(uint32_t size, uint16_t tag, void (*drop)(void *));
 extern void pion_rc_inc_mask(void *base, uint64_t mask);
@@ -164,9 +192,51 @@ void pion_aio_test_most(int64_t n) { g_most = n; }
 #define MOST ((int64_t)UINT32_MAX / 8) /* values, in one block of the runtime's heap */
 #endif
 
+QUICK void nobody_waits(channel *c) {
+  atomic_init(&c->inside, 0);
+  atomic_init(&c->whose, 0); /* NOBODY */
+  c->first[RECV] = c->first[SEND] = NULL;
+  c->there[RECV] = c->there[SEND] = 0;
+  atomic_init(&c->coming[RECV], 0);
+  atomic_init(&c->coming[SEND], 0);
+  c->bare = NULL;
+  c->behind = NULL;
+}
+QUICK void chan_empty(channel *c, int64_t room) {
+  c->at = c->cells;
+  c->room = room;
+  c->head = c->count = 0;
+  c->plain = 0;
+}
+#ifndef _WIN32
+/* In the child of a `fork`: whoever waited at this one is in the parent alone, and with them all that says so here. What lay in it is there, a copy of its own. But if another thread was at it just
+ * then, nobody knows how far that one came, and lets go of the lock: then it is empty. */
+static void chans_forked(void) { if (++g_mark == g_marks + sizeof g_marks) g_mark = g_marks; }
+static void chan_here(channel *c) {
+  const int amid = lock_is_taken(&c->mu) || atomic_load(&c->inside);
+  lock_new(&c->mu);
+  lock_take(&c->mu); /* so whoever comes behind this one sees all of it */
+  nobody_waits(c);
+  if (amid) chan_empty(c, c->most < CELLS ? c->most : CELLS);
+  lock_leave(&c->mu);
+  atomic_store(&c->mark, g_mark);
+}
+#endif
+static __attribute__((noinline)) void chan_unknown(channel *c) {
+  if ((uintptr_t)atomic_load(&c->mark) - (uintptr_t)g_marks >= sizeof g_marks) chan_fail("a Channel that is not of this library: `pion_chan_new` was not led here (see pion.toml)");
+#ifndef _WIN32
+  shard *h = shard_of(c);
+  gap(42);
+  lock_soon(&h->mu);
+  if (atomic_load(&c->mark) != g_mark) chan_here(c); /* or another thread of the child was first */
+  pthread_mutex_unlock(&h->mu);
+#endif
+}
+/* Whoever finds the new mark finds all that `chan_here` wrote, too: `whose` is asked for before any lock is taken. */
+QUICK int is_known(const channel *c) { return __builtin_expect(atomic_load_explicit(&c->mark, memory_order_acquire) == g_mark, 1); }
 QUICK channel *known(void *p) {
   channel *c = p;
-  if (__builtin_expect(c->mark != g_chan_mark, 0)) chan_fail("a Channel that is not of this library: `pion_chan_new` was not led here (see pion.toml)");
+  if (!is_known(c)) chan_unknown(c);
   return c;
 }
 
@@ -325,8 +395,22 @@ QUICK int enter_locked(channel *c, const int tasks, const int takes) { /* in a c
 QUICK int enter(channel *c, const int tasks) {
   return enter_inside(c, tasks) || enter_locked(c, tasks, 0);
 }
+#ifdef __APPLE__
+static __attribute__((noinline)) void leave_late(channel *c) {
+  const int waits = copies();
+  if (waits) atomic_fetch_add(&c->inside, 1);
+  lock_leave(&c->mu);
+  if (!waits) return;
+  copies_over();
+  atomic_fetch_sub(&c->inside, 1);
+}
+#endif
 QUICK void leave_it(channel *c, int own) {
   INSIDE(-1);
+#ifdef __APPLE__
+  atomic_signal_fence(memory_order_seq_cst);
+  if (COPIES()) { leave_late(c); return; }
+#endif
   if (own) atomic_store_explicit(&c->inside, 0, memory_order_release);
   else lock_leave(&c->mu);
 }
@@ -368,6 +452,7 @@ QUICK void put_in(channel *c, int64_t v) {
 QUICK int64_t take_out(channel *c) {
   int64_t v = c->at[c->head];
   if (++c->head == c->room) c->head = 0;
+  gap(47);
   c->count--;
   return v;
 }
@@ -384,6 +469,11 @@ typedef struct bed {
 } bed;
 static bed *g_beds;
 static pthread_mutex_t g_beds_lock = PTHREAD_MUTEX_INITIALIZER;
+static void copies_over(void) { /* whoever forks has that one, as all in `g_shared`, so nobody else comes here with one of them */
+  gap(49);
+  pthread_mutex_lock(&g_beds_lock);
+  pthread_mutex_unlock(&g_beds_lock);
+}
 static bed *bed_take(void) {
   hear_forks(); /* a program that opens no Io comes here all the same */
   pthread_mutex_lock(&g_beds_lock);
@@ -1377,6 +1467,8 @@ static __attribute__((noinline)) int32_t chan_recv(channel *c, int64_t *out, tas
 
 static void chan_drop(void *p) {
   channel *c = p;
+  if (c->at == c->cells && !(c->objects && c->count)) return;
+  known(c); /* in the child of a `fork` it may have been in the middle of a change */
   while (c->objects && c->count) {
     int64_t v = take_out(c);
     if (v) pion_rc_dec((void *)(uintptr_t)v);
@@ -1385,30 +1477,25 @@ static void chan_drop(void *p) {
 }
 void *__wrap_pion_chan_new(int64_t most, int32_t objects) {
   if (most > INT64_MAX / 8) chan_fail(TOO_LONG);
+  hear_forks(); /* as at an `Io`: a program may have channels alone */
   int64_t room = most > 0 && most < CELLS ? most : CELLS;
   channel *c = pion_alloc((uint32_t)(sizeof *c + (size_t)room * 8), TAG_CHANNEL, chan_drop);
-  c->mark = g_chan_mark;
+  atomic_init(&c->mark, g_mark);
   lock_new(&c->mu);
-  atomic_init(&c->inside, 0);
-  atomic_init(&c->whose, NOBODY);
-  c->first[RECV] = c->first[SEND] = NULL;
-  c->there[RECV] = c->there[SEND] = 0;
-  atomic_init(&c->coming[RECV], 0);
-  atomic_init(&c->coming[SEND], 0);
-  c->at = c->cells;
-  c->room = room;
+  nobody_waits(c);
+  chan_empty(c, room);
   c->most = most > 0 ? most : INT64_MAX;
-  c->head = c->count = 0;
   c->closed = 0;
   c->objects = objects != 0;
-  c->plain = 0;
-  c->bare = NULL;
-  c->behind = NULL;
   pion_rc_freeze(c);
   return c;
 }
+/* Such a call is the last thing that the quick way does, or that one would need a stack for it. */
+static __attribute__((noinline)) int32_t send_unknown(channel *c, int64_t v, task *soft) { return chan_send(known(c), v, soft); }
+static __attribute__((noinline)) int32_t recv_unknown(channel *c, int64_t *out, task *soft) { return chan_recv(known(c), out, soft); }
 QUICK int32_t send_here(void *ch, int64_t v, task *soft) {
-  channel *c = known(ch);
+  channel *c = ch;
+  if (!is_known(c)) return send_unknown(c, v, soft);
   if (is_far(MY_SCHED)) return chan_send(c, v, soft);
   int own = enter_own(c);
   if (__builtin_expect(own && !c->objects && !c->closed && c->count < c->room && !c->first[RECV], 1)) {
@@ -1425,7 +1512,8 @@ int32_t __wrap_pion_chan_try_send(void *ch, int64_t v) {
   return chan_sends(known(ch), v, NOT_AT_ALL, NULL, 0, -1);
 }
 QUICK int32_t recv_here(void *ch, int64_t *out, task *soft) {
-  channel *c = known(ch);
+  channel *c = ch;
+  if (!is_known(c)) return recv_unknown(c, out, soft);
   if (is_far(MY_SCHED)) return chan_recv(c, out, soft);
   int own = enter_own(c);
   if (__builtin_expect(own && c->count && all_told(c, SEND, 1), 1)) {
@@ -1530,6 +1618,18 @@ void __wrap_pion_chan_close(void *ch) {
   unlock_and_ring(c, &b);
 }
 #ifdef PION_AIO_TESTING
+/* The first byte in which these two differ, but for where their values lie, and for what only counts while it is SO_FAR; -1: they are alike. */
+int32_t pion_aio_test_chan_unlike(const void *a, const void *b);
+int32_t pion_aio_test_chan_unlike(const void *a, const void *b) {
+  for (size_t i = 0; i < sizeof(channel); i++) {
+    const int left_out = (i >= offsetof(channel, at) && i < offsetof(channel, head)) || (i >= offsetof(channel, left) && i < offsetof(channel, bare));
+    if (!left_out && ((const char *)a)[i] != ((const char *)b)[i]) return (int32_t)i;
+  }
+  return -1;
+}
+/* For the next call it is one from before the last `fork`. */
+void pion_aio_test_chan_old(void *c);
+void pion_aio_test_chan_old(void *c) { atomic_store(&((channel *)c)->mark, g_mark == g_marks ? g_mark + 1 : g_mark - 1); }
 /* The tasks of one thread that wait here took long the last time, or (0) did not: on a machine where all takes long they may have. How many had, until now. */
 int32_t pion_aio_test_took_long(void *ch, int32_t yes);
 int32_t pion_aio_test_took_long(void *ch, int32_t yes) {

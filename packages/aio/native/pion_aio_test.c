@@ -4887,6 +4887,9 @@ int main(int argc, char **argv) {
   }
 #endif
   if (argc > 1) g_shared = argv[1];
+#if !defined(_WIN32) && defined(FIBERS)
+  SECTION(PION_AIO_FIBERS, "no Io yet", RUN(test_fork_without_io())); /* before anything opens one */
+#endif
 #if defined(__linux__) && defined(FIBERS)
   SECTION(PION_AIO_FIBERS, "guards", RUN(test_fiber_guards(0))); /* before schedulers keep stacks */
 #endif

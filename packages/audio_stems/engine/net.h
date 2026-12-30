@@ -11,6 +11,7 @@
 #include <cmath>
 #include <dispatch/dispatch.h>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -18,6 +19,9 @@
 // Of ggml.patch.
 bool ggml_backend_metal_has_tensor(ggml_backend_t gpu); // are there matrix units, and are they in use?
 bool ggml_backend_metal_has_error(ggml_backend_t gpu);  // did a piece of work fail since it was made?
+
+// engine.cpp: serializes ggml's global Metal init/teardown across open, close and error recovery.
+std::mutex &engine_lock();
 
 typedef ggml_context *ctx;
 typedef ggml_tensor *ten;
@@ -108,9 +112,10 @@ struct device {
     ~device() { ggml_backend_free(gpu); }
     device(const device &) = delete;
     device &operator=(const device &) = delete;
-    // ggml does nothing more with one on which a piece of work failed.
+    // ggml does nothing more with one on which a piece of work failed. Caller holds engine_lock().
     void renew() {
         ggml_backend_free(gpu);
+        gpu = nullptr;
         gpu = ggml_backend_metal_init();
         // Older ones than the M1's (family Apple7), and that of a virtual machine, lack what the shaders for a product need.
         // ggml would say that they can do it, and end the process over it.

@@ -29,14 +29,22 @@ void net::lay_out() {
 }
 
 int32_t net::work(int (*stop)(void *), void *to) {
+    if (stop(to)) {
+        return PASE_STOPPED;
+    }
+    if (d.gpu == nullptr) {
+        const std::lock_guard<std::mutex> hold(engine_lock());
+        d.renew();
+        if (d.gpu == nullptr) {
+            return PASE_NO_GPU;
+        }
+    }
     for (ggml_cgraph *g : steps) {
         if (stop(to)) {
             return PASE_STOPPED;
         }
-        if (d.gpu == nullptr) {
-            return PASE_NO_GPU;
-        }
         if (ggml_backend_graph_compute(d.gpu, g) != GGML_STATUS_SUCCESS || ggml_backend_metal_has_error(d.gpu)) {
+            const std::lock_guard<std::mutex> hold(engine_lock());
             d.renew();
             return PASE_FAILED;
         }

@@ -234,7 +234,8 @@ pub fn Model::start(self : Model) -> Result[Job, StemsError] {
   let (frames, stems) = unsafe {
     let out = ptr_alloc(16L)
     let rc = pion_audio_stems_model_info(self.handle.h, out)
-    let sizes = (ptr_read_i64(out, 0L).to_int(), ptr_read_i64(out, 8L).to_int())
+    let _ = self.handle.h
+    let sizes = if rc < 0 { (0, 0) } else { (ptr_read_i64(out, 0L).to_int(), ptr_read_i64(out, 8L).to_int()) }
     ptr_free(out)
     done(rc)?
     sizes

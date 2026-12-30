@@ -1,0 +1,131 @@
+// Standalone end-to-end tests for malformed and adversarial PyTorch `.ckpt` files through `Model::open`:
+// every malformed checkpoint must return `Err(StemsError::BadModel(_))` cleanly with no crash, no out-of-bounds read,
+// and no leaked file or engine handles.
+
+import "fs"
+
+fn expect_bad_ckpt(w : World, dir : String, name : String, content : Bytes, words : String) -> Unit {
+  let path = fs::join(dir, name)
+  done_with(fs::write_file(w, path, content))
+  match Model::open(path) {
+    Ok(m) => {
+      let _ = m.close()
+      panic("malformed .ckpt opened: " + name)
+    }
+    Err(StemsError::BadModel(why)) => expect(why != "" && why.contains(words), "\{name}: '\{why}' should contain '\{words}'")
+    Err(e) => panic("\{name}: expected BadModel, got " + e.message())
+  }
+}
+
+fn bad_utf8_bytes(prefix : String, suffix : String) -> Bytes {
+  let sb = StringBuilder()
+  sb.write_string(prefix)
+  sb.write_byte(b'\xFF')
+  sb.write_byte(b'\xFE')
+  sb.write_byte(b'\x80')
+  sb.write_string(suffix)
+  sb.to_bytes()
+}
+
+test "malformed .ckpt files fail safely through Model::open" (w : World) {
+  unsafe { pion_audio_stems_fake_reset() }
+  let dir = done_with(fs::create_temp_dir(w, "", "pion-audio-stems-ckpt-*"))
+  let tensors = some_tensors()
+  let valid = checkpoint_with(pickle(tensors), tensors)
+
+  // 1. Short, magic-only, and truncated checkpoints.
+  expect_bad_ckpt(w, dir, "empty.ckpt", Bytes::new(0), "the file ends before its content does")
+  expect_bad_ckpt(w, dir, "three.ckpt", "PK\x03".to_bytes(), "the file ends before its content does")
+  expect_bad_ckpt(w, dir, "magic_only.ckpt", "PK\x03\x04".to_bytes(), "the file ends before its content does")
+  expect_bad_ckpt(w, dir, "short_zip.ckpt", valid.slice(0, 21), "the file ends before its content does")
+  expect_bad_ckpt(w, dir, "mid_local.ckpt", valid.slice(0, 35), "the end of the ZIP file")
+  expect_bad_ckpt(w, dir, "mid_data.ckpt", valid.slice(0, valid.length() / 2), "the end of the ZIP file")
+  expect_bad_ckpt(w, dir, "no_eocd.ckpt", valid.slice(0, valid.length() - 1), "the end of the ZIP file")
+
+  let trailing = StringBuilder()
+  trailing.write_bytes(valid)
+  trailing.write_string("extra")
+  expect_bad_ckpt(w, dir, "trailing.ckpt", trailing.to_bytes(), "the end of the ZIP file")
+
+  // 2. Corrupt ZIP EOCD, central directory, flags, compression, and local headers.
+  let n = valid.length()
+  let row = last_place(valid, "voc/data/2") - 46
+  let head = valid.read_u32_le(row + 42).to_int()
+  expect_bad_ckpt(w, dir, "bad_cd_offset.ckpt", with_bytes(valid, n - 6, 0xFFFFFFFFL, 4), "lies outside of it")
+  expect_bad_ckpt(w, dir, "bad_cd_size.ckpt", with_bytes(valid, n - 10, 0xFFFFFFFFL, 4), "lies outside of it")
+  expect_bad_ckpt(w, dir, "deflate.ckpt", with_bytes(valid, row + 10, 8L, 2), "compressed, encrypted or too large")
+  expect_bad_ckpt(w, dir, "encrypted.ckpt", with_bytes(valid, row + 8, 0x809L, 2), "compressed, encrypted or too large")
+  expect_bad_ckpt(w, dir, "zip64.ckpt", with_bytes(with_bytes(valid, row + 20, 0xFFFFFFFFL, 4), row + 24, 0xFFFFFFFFL, 4), "compressed, encrypted or too large")
+  expect_bad_ckpt(w, dir, "overlap.ckpt", with_bytes(valid, row + 42, 0L, 4), "the list of the ZIP file is damaged")
+  expect_bad_ckpt(w, dir, "local_mismatch.ckpt", with_bytes(valid, head + 28, 0xFFFFL, 2), "share a place or a name")
+  expect_bad_ckpt(w, dir, "big_endian.ckpt", zip([("voc/data.pkl", pickle(tensors)), ("voc/byteorder", "big".to_bytes())]), "highest byte first")
+  expect_bad_ckpt(w, dir, "no_pickle.ckpt", zip([("voc/version", "3\n".to_bytes())]), "no checkpoint of PyTorch")
+  expect_bad_ckpt(w, dir, "traversal.ckpt", zip([("voc/data.pkl", pickle(tensors)), ("voc/../escape", "x".to_bytes())]), "a name in the ZIP file")
+
+  // 3. Adversarial pickle payloads: RCE globals, disallowed opcodes, deep nesting, oversized length, invalid UTF-8, bad shapes/offsets.
+  expect_bad_ckpt(w, dir, "rce_os.ckpt", zip([("voc/data.pkl", code("cos\nsystem\nX\x02\0\0\0id\x85R."))]), "names something else than tensors")
+  expect_bad_ckpt(w, dir, "rce_eval.ckpt", zip([("voc/data.pkl", code("cbuiltins\neval\nX\x01\0\0\01\x85R."))]), "names something else than tensors")
+  expect_bad_ckpt(w, dir, "bad_proto.ckpt", zip([("voc/data.pkl", with_bytes(pickle(tensors), 1, 4L, 1))]), "of another version")
+  expect_bad_ckpt(w, dir, "bad_opcode.ckpt", zip([("voc/data.pkl", code("\x82."))]), "a step that no list of tensors needs")
+
+  let huge_str = StringBuilder()
+  huge_str.write_bytes(code("X"))
+  le(huge_str, 0xFFFFFFFFL, 4)
+  huge_str.write_string("abc.")
+  expect_bad_ckpt(w, dir, "huge_str.ckpt", zip([("voc/data.pkl", huge_str.to_bytes())]), "ends in the middle")
+
+  let bad_utf8_pkl = StringBuilder()
+  bad_utf8_pkl.write_bytes(code("}X"))
+  let raw_name = bad_utf8_bytes("bad_", "_name")
+  le(bad_utf8_pkl, raw_name.length().to_int64(), 4)
+  bad_utf8_pkl.write_bytes(raw_name)
+  bad_utf8_pkl.write_string("K\x01s.")
+  expect_bad_ckpt(w, dir, "bad_utf8_pkl.ckpt", zip([("voc/data.pkl", bad_utf8_pkl.to_bytes())]), "something else than a list of tensors")
+
+  let nested = StringBuilder()
+  nested.write_bytes(code(")"))
+  for _ in 0..<20 {
+    nested.write_byte(b'\x85')
+  }
+  nested.write_string(".")
+  expect_bad_ckpt(w, dir, "deep_tuple.ckpt", zip([("voc/data.pkl", nested.to_bytes())]), "tuples in tuples in tuples")
+
+  let bad_stride = Made::{ name: "a", shape: [2L, 3L], strides: [1L, 2L], numbers: floats(6, 1.0f) }
+  expect_bad_ckpt(w, dir, "bad_stride.ckpt", checkpoint_with(pickle([bad_stride]), [bad_stride]), "a tensor of another kind")
+
+  let neg_shape = Made::{ name: "a", shape: [-2L, 3L], strides: [3L, 1L], numbers: floats(6, 1.0f) }
+  expect_bad_ckpt(w, dir, "neg_shape.ckpt", checkpoint_with(pickle([neg_shape]), [neg_shape]), "a tensor of another kind")
+
+  let oob_tensor = made("a", [7L], floats(6, 1.0f))
+  expect_bad_ckpt(w, dir, "oob_tensor.ckpt", checkpoint_with(pickle([oob_tensor]), [oob_tensor]), "larger than its numbers")
+
+  // 4. Checkpoint claiming to be Leap with missing/wrong/duplicate parts.
+  let leap_partial = [made("band_split.to_features.0.1.weight", [256L, 8L], floats(256 * 8, 0.0f))]
+  expect_bad_ckpt(w, dir, "leap_missing.ckpt", checkpoint_with(pickle(leap_partial), leap_partial), "is missing")
+
+  let leap_wrong_shape = [made("band_split.to_features.0.1.weight", [1L, 8L], floats(8, 0.0f))]
+  expect_bad_ckpt(w, dir, "leap_shape.ckpt", checkpoint_with(pickle(leap_wrong_shape), leap_wrong_shape), "is missing")
+
+  let leap_dup = [
+    made("band_split.to_features.0.1.weight", [256L, 8L], floats(256 * 8, 0.0f)),
+    made("band_split.to_features.0.1.weight", [256L, 8L], floats(256 * 8, 0.0f)),
+  ]
+  expect_bad_ckpt(w, dir, "leap_dup.ckpt", checkpoint_with(pickle(leap_dup), leap_dup), "is there twice")
+
+  // 5. Deterministic byte-level fuzz mutations of a valid checkpoint through Model::open on disk.
+  let mut rng = 0x9E3779B9U
+  for round in 0..<40 {
+    let mutated = valid.slice(0, valid.length())
+    for _ in 0..<4 {
+      rng = rng * 1664525U + 1013904223U
+      let pos = ((rng >> 8) % mutated.length().to_uint()).to_int()
+      rng = rng * 1664525U + 1013904223U
+      mutated[pos] = ((rng >> 16) & 0xFFU).to_int().to_byte()
+    }
+    expect_bad_ckpt(w, dir, "fuzz_\{round}.ckpt", mutated, "")
+  }
+
+  // 6. Verify no engine models or file handles leaked across all failed opens.
+  expect(fake_is(FAKE_MODELS, 0L), "no leaked models after malformed .ckpt opens")
+  done_with(fs::remove_all(w, dir))
+}

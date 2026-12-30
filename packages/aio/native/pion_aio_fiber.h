@@ -344,6 +344,7 @@ struct sched {
   /* Behind all that a switch touches. */
   _Atomic uintptr_t asleep;     /* it waits for the kernel, and from here on up its stack lies still. 0: it does not, see `falls_asleep` */
   task **runs;                  /* where the thread keeps which task it runs (`t_task`), for `pion_aio_tasks.h` */
+  task *outer;                  /* what `first` belongs to, if anything: a task of another `Io`, or one that goes on without its others. Its cancel ends what `first` waits for */
   uint32_t number;              /* see `number_new` */
   int32_t owns;                 /* a `Channel` is its own outside of its calls, too: see `sched_free` */
   /* Of its tasks that wait for a `Mutex`, see "Who gets it next" in `pion_aio_waits.h`. */
@@ -376,16 +377,6 @@ struct sched {
 #define LONG_TURNS (1 << 30) /* there: turns take long, see `sched_turn` */
 #define ARE_LONG(s) (UNASKED(s) >= LONG_TURNS)
 #define JUST_ASKED(s) (UNASKED(s) <= 1 || UNASKED(s) > LONG_TURNS)
-/* In the child of a `fork`, where its group was open before that (`rings_forked`), the first time that it asks the kernel ends the child. So there only who has nothing
- * else to do asks: none asks as it looks, or is told to. */
-static int may_ask(const sched *s) {
-#ifdef _WIN32
-  (void)s;
-  return 1;
-#else
-  return s->wake_fd >= 0;
-#endif
-}
 #define PARTIES ((UINT64_C(1) << 62) - 2)
 static _Atomic uint64_t g_parties = PARTIES; /* the bits that no thread has */
 #ifdef __linux__
@@ -721,11 +712,10 @@ static uint32_t tid_new(void);
 static inline __attribute__((always_inline)) int is_bound(const sched *s) {
   return __builtin_expect(s->cur->stays, 0) && s->strict && s->cur->stuck != (uint32_t)s->switches;
 }
-/* The others could: none of them has to stay here itself, nor has the running one opened a group that does. In the child of a `fork` nobody is called for them: that
- * one would have to wait there sooner or later. */
+/* The others could: none of them has to stay here itself, nor has the running one opened a group that does. */
 static int may_part(const sched *s) {
   const fiber *f = s->cur;
-  return f->as && !s->tied && s->nstays == f->counted && !f->inside && RING_CAN_TAKE(s) && may_ask(s);
+  return f->as && !s->tied && s->nstays == f->counted && !f->inside && RING_CAN_TAKE(s);
 }
 #endif
 /* From here on Pion counts for this one. */
@@ -989,11 +979,6 @@ static void sched_heard(sched *s);
  * each of these is measured (`turn_ends`). What comes back: this one was, see `sched_next`. */
 static __attribute__((noinline)) int sched_turn(sched *s) {
   int32_t n = UNASKED(s);
-  if (!may_ask(s)) { /* it hears of what is told in the child itself */
-    UNASK(s, 0);
-    sched_heard(s);
-    return 0;
-  }
   if (n <= LONG_TURNS && turn_lasts(s)) n = LONG_TURNS + TURN; /* nobody knew that (`turn_doubted`): this look alone, as behind `turn_begins` */
   if (n > LONG_TURNS) {
     turn_ends(s);
@@ -1453,27 +1438,36 @@ static void sched_posted(sched *s, const fiber *but) {
     else fiber_resume(f); /* with nothing else to do its thread comes to it at once */
   }
 }
+static void sched_tell(sched *s) {
+  atomic_store(&s->told, 1);
+  sched_poke(s);
+}
+/* Whether what `f` waits for is to end since its task was canceled. */
+static int is_told(const sched *s, const fiber *f) {
+  task *t = f == &s->first ? s->outer : f->of;
+  return t && (atomic_load(&t->cancel) == 1 || atomic_load(&t->io->closing));
+}
 /* Called by whoever cancels, with the Io's lock held. */
 static void fiber_tell(task *t) {
+  if (t->inner) sched_tell(t->inner);
+  if (!t->fib) return;
   sched *s = t->fib->on;
   if (s == t_sched) {
     POST_GAP();
     lock_soon(&s->mu);
     if (atomic_load(&t->fib->on) == s) fiber_cancel(t->fib); /* else somebody woke it and took it along */
     pthread_mutex_unlock(&s->mu);
-  } else {
-    atomic_store(&s->told, 1);
-    sched_poke(s);
-  }
+  } else sched_tell(s);
 }
 /* A signal came for this thread's ring. */
 static void sched_heard(sched *s) {
   sched_posted(s, NULL);
   gap(24);
   if (!atomic_exchange(&s->told, 0)) return;
+  if (is_told(s, &s->first)) fiber_cancel(&s->first);
   lock_soon(&s->mu);
   for (fiber *f = s->here; f; f = f->behind)
-    if (f->in_ring && f->of && (atomic_load(&f->of->cancel) == 1 || atomic_load(&f->of->io->closing))) fiber_cancel(f);
+    if (f->in_ring && is_told(s, f)) fiber_cancel(f);
   pthread_mutex_unlock(&s->mu);
 }
 #if defined(PION_AIO_TESTING) && !defined(__linux__)
@@ -1565,9 +1559,6 @@ int32_t pion_aio_test_at_once(int32_t slow, int32_t waited) {
 /* The thread can wait for nothing any more, and nobody could be told to go on. */
 static _Noreturn void wait_failed(const char *what, int err) {
   char line[200];
-  if (t_sched->wake_fd < 0) /* `rings_forked` */
-    say_last("aio: a task would have to wait in the child of a `fork`, at a thread whose group was open before it: only the parent hears of what comes there. "
-             "The child can wait once it has left that group.\n");
   snprintf(line, sizeof line, "aio: %s failed: %s\n", what, strerror(err));
   say_last(line);
 }
@@ -1765,8 +1756,7 @@ static int aside_run(aside *a) { /* for the pool. 1: that task's thread slept, a
   fiber_wake(a->who); /* and nothing of `a` from here on: who waits goes on */
   return slept;
 }
-/* The same on one of the few threads that the `Io` has for the files of its batches, for what ends soon. The child of a `fork` has none of these, and to wait there
- * would end it (`may_ask`): so the task does it by itself, as a thread does. */
+/* The same on one of the few threads that the `Io` has for the files of its batches, for what ends soon. */
 static int32_t fiber_pool(int64_t io, int32_t (*f)(void *), void *with) {
 #ifdef PION_AIO_TESTING
   atomic_fetch_add(&g_asides, 1);
@@ -1775,7 +1765,7 @@ static int32_t fiber_pool(int64_t io, int32_t (*f)(void *), void *with) {
   if (!s) return CLOSED;
   aside a = {.f = f, .with = with, .who = t_sched->cur};
   op o = {.aside = &a};
-  if (!may_ask(t_sched) || pool_add(s->p, &o)) a.r = f(with);
+  if (pool_add(s->p, &o)) a.r = f(with);
   else fiber_park(t_sched);
   unpin(s);
   return a.r;
@@ -2121,7 +2111,7 @@ static int soon_seen(void) {
      * (`sched_share`). If it had something to do all the time they take long, and it asks the kernel at each of the next ones (`sched_turn`). */
     if (had != -1 && beat - had < 64 && !TICKS()) {
       SHARE_AT(s, 0);
-      if (!paused && may_ask(s)) UNASK(s, LONG_TURNS);
+      if (!paused) UNASK(s, LONG_TURNS);
     }
 #ifdef HELD
     held += helm_seen(s, beat == had);
@@ -2858,10 +2848,16 @@ static AWAY sched *fiber_over(fiber *me) {
 }
 #ifdef HELD
 static JUMP PLAIN void held_over(void);
+#ifndef _WIN32
+static AWAY _Noreturn void held_last(void);
+#endif
 #endif
 static AWAY PLAIN void fiber_done(fiber *me) {
   sched *s = fiber_over(me);
 #ifdef HELD
+#ifndef _WIN32
+  if (!s && t_helm.alone) held_last();
+#endif
   if (!s) { held_over(); return; }
 #endif
   fiber_next(s, 1);
@@ -2986,10 +2982,12 @@ static void stack_begins(sched *s) {
 static void stack_ends(void *alt) { (void)alt; }
 #else
 static void *alt_new(void) {
-  stack_t had;
   void *at = NULL;
+#if !defined(__APPLE__) || !defined(__SANITIZE_ADDRESS__) /* that one has its own at each thread, but in the child of a `fork`, where macOS leaves none; and at a thread's end it gives back what lay there last, ours too */
+  stack_t had;
   if (!sigaltstack(NULL, &had) && (had.ss_flags & SS_DISABLE) && (at = malloc(ALT_STACK)))
     sigaltstack(&(stack_t){.ss_sp = at, .ss_size = ALT_STACK}, NULL);
+#endif
   return at;
 }
 static void stack_begins(sched *s) { s->alt = alt_new(); }
@@ -3064,6 +3062,16 @@ static void sched_free(sched *s) {
   pthread_mutex_unlock(&g_watch_lock);
 }
 static _Atomic int32_t g_in_line; /* some thread has had tasks. From then on all who wait for a `Mutex` stand in one line (`thread_gets`) */
+#ifdef HELD
+/* Whose counts one that is held has. In the child of a `fork` that may be one with those of its thread. */
+static uint32_t counts_as(const fiber *f) { return f->as ? f->as : atomic_load(&f->on)->base; }
+#endif
+/* Whoever cancels a task finds where it waits. With the lock of its Io, as `fiber_tell`. */
+static void task_waits_in(task *t, sched *s) {
+  mu_lock(&t->io->lock);
+  t->inner = s;
+  mu_unlock(&t->io->lock);
+}
 static int32_t sched_enter(int no_ring, int hired) {
   sched *s = t_sched;
   if (!s) {
@@ -3084,7 +3092,7 @@ static int32_t sched_enter(int no_ring, int hired) {
     stack_begins(s);
 #ifdef HELD
     if (t_helm.held) s->first.stack = t_helm.held->stack; /* for the sanitizers: what the thread does is done there */
-    s->base = t_helm.held ? t_helm.held->as : t_aside ? t_aside->as : 0;
+    s->base = t_helm.held ? counts_as(t_helm.held) : t_aside ? t_aside->as : 0;
     s->gives_first = 1; /* nobody knows yet how long turns take here */
 #else
     s->base = t_aside ? t_aside->as : 0;
@@ -3108,6 +3116,7 @@ static int32_t sched_enter(int no_ring, int hired) {
     pthread_mutex_unlock(&g_watch_lock);
     if (!atomic_load(&g_in_line)) atomic_store(&g_in_line, 1);
     t_sched = s;
+    if ((s->outer = t_task)) task_waits_in(s->outer, s);
     gate_opens();
   }
   s->groups++;
@@ -3116,6 +3125,7 @@ static int32_t sched_enter(int no_ring, int hired) {
 static void sched_exit(void) {
   sched *s = t_sched;
   if (--s->groups) return;
+  if (s->outer) task_waits_in(s->outer, NULL);
 #ifdef FIBER_STATS
   fprintf(stderr, "aio fibers: %lld switches, %lld enters\n", (long long)s->switches, (long long)(s->enters & ((INT64_C(1) << NUMBER_AT) - 1)));
 #endif

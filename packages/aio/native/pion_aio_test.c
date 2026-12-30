@@ -902,6 +902,14 @@ static int others_sleep(void) {
  * given something that of its `Io`: in the child nobody lets go of these. */
 static void (*g_amid_fork)(void); /* what a test does behind the library's `fork_before`, before the system copies anything */
 static void amid_fork(void) { if (g_amid_fork) g_amid_fork(); }
+void pion_aio_test_worn(int64_t h);
+static int64_t g_worn; /* an Io, and the next child has it as if others had been in the middle of all of it */
+static void (*g_in_child)(void); /* what a test does there first, before the library has done anything */
+static void is_child(void) {
+  if (g_worn) pion_aio_test_worn(g_worn);
+  g_worn = 0;
+  if (g_in_child) g_in_child();
+}
 static pid_t forks(void) {
   while (!others_sleep()) usleep(50);
   pid_t child = fork();
@@ -944,23 +952,27 @@ static int raw_with(int port, int room) {
   return fd;
 }
 static int raw_to(int port) { return raw_with(port, 0); }
+/* So much of what was put into it the other end has not confirmed yet; on Windows without what still waits here for room there. */
+static int unconfirmed(int fd) {
+  int left = 0;
+#ifdef _WIN32
+  uint32_t info[22] = {0}, first = 0; /* `TCP_INFO_v0`, whose eighth number is that */
+  DWORD len; /* wine cannot tell: Linux carries it over within `send` */
+  if (!WSAIoctl((SOCKET)fd, 0xD8000027 /* SIO_TCP_INFO */, &first, sizeof first, info, sizeof info, &len, NULL, NULL)) left = (int)info[7];
+#elif defined(__APPLE__)
+  socklen_t len = sizeof left;
+  CHECK(!getsockopt(fd, SOL_SOCKET, SO_NWRITE, &left, &len));
+#else
+  CHECK(!ioctl(fd, TIOCOUTQ, &left));
+#endif
+  return left;
+}
 /* The other end has what was put into each of these, and the listener the client. A `connect` is over before that: on macOS and Windows a
  * thread of the system carries over what goes to this machine itself, a little later. Red when it takes longer than 5 s. */
 static void are_through(const int *fd, int n) {
   int64_t since = now_us();
   for (int i = 0; i < n;) {
-    int left = 0;
-#ifdef _WIN32
-    uint32_t info[22] = {0}, first = 0; /* `TCP_INFO_v0`, whose eighth number is what was not confirmed yet */
-    DWORD len; /* wine cannot tell: Linux carries it over within `send` */
-    if (!WSAIoctl((SOCKET)fd[i], 0xD8000027 /* SIO_TCP_INFO */, &first, sizeof first, info, sizeof info, &len, NULL, NULL)) left = (int)info[7];
-#elif defined(__APPLE__)
-    socklen_t len = sizeof left;
-    CHECK(!getsockopt(fd[i], SOL_SOCKET, SO_NWRITE, &left, &len));
-#else
-    CHECK(!ioctl(fd[i], TIOCOUTQ, &left));
-#endif
-    if (!left) { i++; continue; }
+    if (!unconfirmed(fd[i])) { i++; continue; }
     CHECK(now_us() - since < 5000000);
     nap(1);
   }
@@ -3835,6 +3847,15 @@ static void test_forked(void) {
   RUN(test_fork_batch());
   RUN(test_fork_open());
   RUN(test_fork_client());
+  RUN(test_fork_batches());
+  if (g_mode == (ON_MAC ? PION_AIO_KQUEUE : PION_AIO_THREADS) && !(TSAN && ON_MAC)) { /* a task is a thread, and the same one with each that gives it one */
+    RUN(test_fork_alone(g_mode, 1));
+    RUN(test_fork_in_release(g_mode, 1));
+#if !defined(__SANITIZE_THREAD__)
+    RUN(test_fork_stops(g_mode, 1));
+    RUN(test_fork_amid_its_end(g_mode, 1));
+#endif
+  }
   test_as_child();
   left_nothing(handles, fds);
 }
@@ -4505,7 +4526,7 @@ int main(int argc, char **argv) {
   CHECK(!sigaction(SIGSEGV, &tells, NULL));
 #endif
 #ifndef _WIN32
-  CHECK(!pthread_atfork(amid_fork, NULL, NULL)); /* before the library does that, or it comes in front of it */
+  CHECK(!pthread_atfork(amid_fork, NULL, is_child)); /* before the library does that: so the first one comes behind it, and the last one in front of it */
 #endif
   pthread_t watcher;
   CHECK(!pthread_create(&watcher, NULL, watch_over, NULL));

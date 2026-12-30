@@ -227,7 +227,6 @@ static int peek_one(const tube *t, const void *from, size_t n, void *to) { /* 0:
 #define SPOTS_TOLD 100 /* and so many are told */
 #define THREADS_MOST 1024
 #define TEXT_MOST ((size_t)2 << 20)
-_Static_assert((PIECES / 2) * sizeof(task) <= COPY_MOST, "`tasks_sort` asks for so many at once");
 /* `IS_LOST`: it waits, but it cannot be told where; `IS_HELD`: nor by whom, since its thread stands in the middle of a switch. The last
  * two are what threads do outside of any task. */
 enum { IS_RUNNING, IS_WAITING, IS_LOST, IS_HELD, IS_UNBEGUN, OUT_RUNNING, OUT_WAITING, SPOT_KINDS };
@@ -854,6 +853,7 @@ static int has_thread(listing *l, const entry *w, const io_t *io) {
 #undef FIELD_OF
 #define TOLD_FROM offsetof(task, io) /* all that is asked of a task lies from here to its `fib` */
 #define TOLD_SIZE (offsetof(task, fib) + sizeof(fiber *) - TOLD_FROM)
+_Static_assert((PIECES / 2) * TOLD_SIZE <= COPY_MOST, "`tasks_sort` asks for so many at once");
 static void tasks_sort(listing *l, int32_t n, const fiber *but) {
   (void)but;
   for (int32_t from = 0, m; from < n; from += m) {

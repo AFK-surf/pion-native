@@ -107,6 +107,11 @@ static int fiber_outside(void (*run)(void *), void *closure) { /* 0: no thread i
   return !none;
 }
 #ifndef _WIN32
-/* In the child of a `fork` nobody is there who could be asked: what was told so far stays, and what is missing is made right here. */
-static void own_forked(void) { if (t_aside && t_aside->values == &t_aside->told) t_aside->by = NULL; }
+/* In the child of a `fork` nobody is there who could be asked: what was told so far stays, and what is missing is made right here. Nor does anybody
+ * wait for the end of that function, see `hand_main`. */
+static void own_forked(void) {
+  if (!t_aside) return;
+  if (t_aside->values == &t_aside->told) t_aside->by = NULL;
+  t_aside->who = NULL;
+}
 #endif

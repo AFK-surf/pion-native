@@ -687,22 +687,23 @@ static void test_rings_mixed(void) {
   g_cores = 1;
 }
 /* An epoll set is one and the same in the child, which would take what its parent is told of. So the child closes it, and
- * those of all other threads, and makes its own for what it begins. */
+ * those of all other threads, and makes its own for what it begins, also amid a group of the parent's. */
 #if !defined(__SANITIZE_THREAD__) /* it allows no thread there */
-static struct { int64_t io; int raw, fds; } g_child;
-static void asks_in_child(void) {
-  IS(open_now(), g_child.fds + 2); /* those of `ends_with` */
-  CHECK(put(g_child.raw, "x", 1) == 1);
-  pion_aio_sleep(g_child.io, 1);
-}
+static struct { int64_t io, c; int raw, fds; } g_child;
 static void hears_in_time(fjob *j) { char x; j->got = pion_aio_recv(j->io, j->a, &x, 1, 10000); }
-static void one_hears(int64_t io, int64_t c, int raw) {
-  fjob j = {.f = hears_in_time, .io = io, .a = c};
-  IS(pion_aio_group_enter(io), 0);
+static void one_hears(int amid);
+static void hears_in_child(void) {
+  IS(open_now(), g_child.fds);
+  one_hears(0);
+  pion_aio_group_exit();
+}
+static void one_hears(int amid) { /* `amid`: the child does the same meanwhile, and the byte for this one comes behind that */
+  fjob j = {.f = hears_in_time, .io = g_child.io, .a = g_child.c};
+  IS(pion_aio_group_enter(g_child.io), 0);
   fgo(&j);
-  IS(pion_aio_sleep(io, 1), 0);
-  if (raw < 0) ends_with(asks_in_child, "in the child of a `fork`");
-  else CHECK(put(raw, "x", 1) == 1);
+  IS(pion_aio_sleep(g_child.io, 1), 0);
+  if (amid) child_does(forks(), hears_in_child);
+  CHECK(put(g_child.raw, "x", 1) == 1);
   pion_aio_group_exit();
   IS(j.got, 1);
 }
@@ -716,8 +717,8 @@ static void *has_a_set(void *p) {
 }
 static void test_set_fork(void) {
   int64_t io = pion_aio_open(PION_AIO_FIBERS, 100), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
-  int raw, st;
-  int64_t c = pair(io, l, &raw);
+  int st;
+  g_child.c = pair(io, l, &g_child.raw);
   g_child.fds = open_in_child();
   int had = open_now();
   fjob other = {.io = io};
@@ -725,25 +726,24 @@ static void test_set_fork(void) {
   CHECK(!pthread_create(&t, NULL, has_a_set, &other));
   while (!other.got) nap(1);
   g_child.io = io;
-  g_child.raw = raw;
   IS(pion_aio_group_enter(io), 0);
   IS(open_now(), had + 4); /* the sets of both threads and what wakes them, which a child has not */
-  one_hears(io, c, -1);
+  one_hears(1);
   pid_t child = forks();
   if (!child) {
     alarm(30);
     pion_aio_group_exit();
-    for (int i = 0; i < 2; i++) one_hears(io, c, raw);
+    for (int i = 0; i < 2; i++) one_hears(0);
     IS(open_now(), g_child.fds + 1); /* the bell of `c`, since somebody waited there */
     _exit(0);
   }
   CHECK(waitpid(child, &st, 0) == child);
   IS(st, 0);
-  one_hears(io, c, raw);
+  one_hears(0);
   pion_aio_group_exit();
   other.id = 1;
   CHECK(!pthread_join(t, NULL));
-  hang_up(raw);
+  hang_up(g_child.raw);
   pion_aio_close(io, l);
   IS(pion_aio_shutdown(io), 0);
 }

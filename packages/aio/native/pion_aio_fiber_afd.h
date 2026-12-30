@@ -282,7 +282,7 @@ static AWAY int32_t fiber_poll(int fd, short events, slot *of, int64_t deadline)
   if (full) { /* as on the other systems: what it does is heard of before the question is asked */
     full();
     sched_ask(s, 0);
-    if (!me->firm && me->of && (atomic_load(&me->of->cancel) == 1 || atomic_load(&me->of->io->closing))) return -ECANCELED;
+    if (!me->firm && is_told(s, me)) return -ECANCELED;
   }
 #endif
   int side = (events & POLLOUT) != 0;

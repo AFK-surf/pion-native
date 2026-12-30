@@ -361,7 +361,7 @@ static void aio_drain(sched *s) {
 }
 static AWAY int32_t aio_direct(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at) {
   sched *w = t_sched;
-  if (!may_ask(w) || aio_open(w) || w->aio.inflight >= w->aio.room) return file_elsewhere(kind, s, p, len, at);
+  if (aio_open(w) || w->aio.inflight >= w->aio.room) return file_elsewhere(kind, s, p, len, at);
   if (RINGLESS(w) && !w->aio.armed) {
     if (epoll_put(w->set.fd, w->aio.fd, EPOLLIN, UD_AIO)) return file_elsewhere(kind, s, p, len, at);
     w->aio.armed = 1;

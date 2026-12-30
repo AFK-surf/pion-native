@@ -126,6 +126,14 @@ static void line_out(slot *s, sending *x) {
   }
   x->next = NULL;
 }
+#ifndef _WIN32
+/* In the child of a `fork` nobody is at it, or in line. How far the one that was came only the parent knows. */
+static void line_forked(slot *s) {
+  if (atomic_load(&s->line) == LINE_LEFT) return;
+  s->first = NULL;
+  atomic_store(&s->line, LINE_FREE);
+}
+#endif
 /* The first one that waits: what is left of one that has gone does not. */
 static sending *line_next(const slot *s) {
   sending *x = s->first;

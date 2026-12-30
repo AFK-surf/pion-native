@@ -522,7 +522,8 @@ static void to_pool(batch *b, int32_t i);
 /* With the Io's lock held. A packet reaches the one that looks at the port, a condition the others. */
 static void wake_batch(batch *b) {
   b->woken = 1;
-  if (b->io->leader == b) PostQueuedCompletionStatus(b->io->port, 0, 0, NULL); /* should it fail: the leader looks up every 5 s */
+  if (b->io->mode == PION_AIO_FAKE) cv_all(&b->io->cond);
+  else if (b->io->leader == b) PostQueuedCompletionStatus(b->io->port, 0, 0, NULL); /* should it fail: the leader looks up every 5 s */
   else cv_all(&b->cond);
 }
 
@@ -617,9 +618,10 @@ static int32_t port_wait(batch *b, task *t, int64_t until, int last, int *came) 
   int32_t e = 0;
   mu_lock(&io->lock);
   if (t) t->waits_in = b;
-  *came = 0;
-  for (int looked = 0; !(*came = b->over || b->woken || (t && atomic_load(&t->cancel) == 1) || (!last && atomic_load(&io->closing))); looked = 1) {
-    DWORD ms = ms_until(until);
+  for (int looked = 0;; looked = 1) {
+    *came = b->over || b->woken || (t && atomic_load(&t->cancel) == 1) || (!last && (atomic_load_explicit(&b->wake_flag, memory_order_acquire) || atomic_load(&io->closing)));
+    /* The port is looked at once in any case: else a batch that is woken before each wait, or for which the pool has something each time, never hears of its sockets. */
+    DWORD ms = *came ? 0 : ms_until(until);
     if (ms > 5000) ms = 5000;
     if (!ms && looked) break;
     if (!io->port || io->leader) {

@@ -163,7 +163,6 @@ static void mu_unlock(mu *m) { pthread_mutex_unlock(m); }
 static void cv_init(cv *c) { pthread_cond_init(c, NULL); }
 static void cv_destroy(cv *c) { pthread_cond_destroy(c); }
 static void cv_wait(cv *c, mu *m) { pthread_cond_wait(c, m); }
-#ifdef FIBERS
 static void cv_wait_ns(cv *c, mu *m, int64_t ns) { /* or longer */
   struct timespec t;
   clock_gettime(CLOCK_REALTIME, &t); /* macOS has no other clock for that; a change of it only has one come late */
@@ -172,7 +171,6 @@ static void cv_wait_ns(cv *c, mu *m, int64_t ns) { /* or longer */
   t.tv_nsec = (long)(ns % 1000000000);
   pthread_cond_timedwait(c, m, &t);
 }
-#endif
 static void cv_all(cv *c) { pthread_cond_broadcast(c); }
 static void cv_one(cv *c) { pthread_cond_signal(c); }
 static int64_t now_ns(void) {
@@ -685,7 +683,7 @@ static _Thread_local group *t_holds; /* of a task's thread: the group that waits
  * socket, and nobody has heard of it yet; 26: one for which nobody waits any more is about to be closed there, 27: or just was;
  * 28: a task is in the middle of asking what the system knows of a name; 29: a thread that was hired begins, 30: and is there, but has
  * not looked for anything yet; 31: the system is about to stop all other threads for a moment; 32: one saw that a channel takes its lock, and does not have that yet;
- * 43: with `Threads` a batch has heard for the last time before it waits that something is over, and has not looked yet what that is;
+ * 43: with `Threads` a batch has heard for the last time before it waits that something is over, and has not looked yet what that is; 48: it has not heard yet;
  * 33: a thread has waited in the middle of a release, and is inside again; 34: a call of one that is bound has looked at the clock as it came in, and now asks
  * whether the others are to go; 35: one that goes on has just given the others away; 36: a file is about to be opened, by whoever does it for a task if that is
  * not done at once; 37: a task has let go of its closure, and nobody has heard of it yet; 38: a file is about to be closed, 39: and before that, once it is
@@ -793,9 +791,11 @@ static int wake_new(void) {
   return err;
 }
 static void poke(int fd) { if (fd >= 0) kq_change(fd, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0); }
-static void drain(int fd) {
+static int drain(int fd) { /* 1: somebody had rung */
   event e;
-  while (kq_ask(fd, NULL, 0, &e, 1, 0) < 0 && errno == EINTR) {}
+  int n;
+  while ((n = kq_ask(fd, NULL, 0, &e, 1, 0)) < 0 && errno == EINTR) {}
+  return n > 0;
 }
 #else
 static int wake_new(void) {
@@ -807,9 +807,11 @@ static void poke(int fd) {
   uint64_t one = 1;
   if (fd >= 0) while (write(fd, &one, 8) < 0 && errno == EINTR) {}
 }
-static void drain(int fd) {
+static int drain(int fd) { /* 1: somebody had rung */
   uint64_t x;
-  while (read(fd, &x, 8) < 0 && errno == EINTR) {}
+  ssize_t n;
+  while ((n = read(fd, &x, 8)) < 0 && errno == EINTR) {}
+  return n > 0;
 }
 #endif
 #endif
@@ -1799,6 +1801,9 @@ struct batch {
   int32_t nops, nslots, nplain, buf_size, nfree_bufs, timers, pending;
   int32_t unasked; /* handed out since the system was asked last */
   int32_t left;    /* by the parent to the child of a `fork`, where nothing of it ends any more */
+  _Atomic int32_t has_waker; /* a BatchWaker was handed out: `wait` sleeps even with nothing in flight */
+  int32_t listed;    /* still in `io->batches` and not closed; guarded by `io->lock` */
+  _Atomic int32_t wake_flag; /* set by `pion_aio_batch_wake` before signaling, cleared by `batch_run` */
   int64_t watched_task; /* whose wake descriptor is in the epoll set, the kqueue or the ring, 0 for nobody's */
   int32_t nwatched;     /* waits for one in the ring: those of tasks that used the batch before are there still */
   size_t stride;        /* from one buffer to the next */
@@ -2017,7 +2022,10 @@ static void start_waiting(batch *b) {
 }
 
 #ifndef _WIN32
-static void wake_batch(batch *b) { poke(b->wake_fd); }
+static void wake_batch(batch *b) {
+  if (b->io->mode == PION_AIO_FAKE) cv_all(&b->io->cond);
+  else poke(b->wake_fd);
+}
 /* What only this operation has: the socket that it is connecting, or see `with_bell`. */
 static void op_fd_close(op *o) {
   if (o->fd >= 0) close(o->fd);
@@ -3169,11 +3177,18 @@ static int fake_step(batch *b) {
   return 1;
 }
 
+/* Whether a `BatchWaker` woke this batch since the last time that this said so. Only the flag is looked at: `wake_fd` also tells that the
+ * pool is through with something, so it is emptied only where `take_over` comes next. What is left in it costs the next `wait` one round. */
+static int take_wake(batch *b) {
+  return atomic_load_explicit(&b->wake_flag, memory_order_relaxed) && atomic_exchange_explicit(&b->wake_flag, 0, memory_order_acq_rel);
+}
+
 /* Runs until something is finished, the time is over, the task (which may be NULL) was canceled or the Io closed.
  * `last`: while the batch is closed, when only its operations count. */
 static int32_t batch_run(batch *b, task *t, int64_t deadline, int last) {
   io_t *io = b->io;
   if (b->left) return -EBADF;
+  int waker = !last && atomic_load_explicit(&b->has_waker, memory_order_acquire);
   for (;;) {
     unpark(b, b->passed >= b->nparked); /* each is asked before that many others were handed out */
     start_waiting(b);
@@ -3187,31 +3202,43 @@ static int32_t batch_run(batch *b, task *t, int64_t deadline, int last) {
       }
     }
     if (io->mode == PION_AIO_FAKE) {
-      if (any_done(b) || !b->pending) return 0;
+      if (any_done(b) || (!b->pending && !waker)) { if (waker) take_wake(b); return 0; }
       if (take_cancel(t)) return CANCELED;
-      if (fake_step(b)) return 0;
-      if (unpark(b, 1)) continue;
-      if (deadline != FOREVER) return 0;
-      if (!last && b->nparked == b->pending) return PION_AIO_E_FULL; /* as below */
+      if (fake_step(b)) { if (waker) take_wake(b); return 0; }
+      if (unpark(b, 1)) continue; /* before a wake is taken, as below */
+      if (waker && take_wake(b)) return 0;
+      if (deadline != FOREVER && (b->pending || deadline == 0)) return 0;
+      if (!last && !waker && b->nparked == b->pending) return PION_AIO_E_FULL; /* as below */
       mu_lock(&io->lock);
-      /* A cancel or a close under the lock broadcasts; look once more before sleeping. */
-      int wait = !(t && atomic_load(&t->cancel) == 1) && (last || !atomic_load(&io->closing));
+      /* A cancel, a wake or a close under the lock broadcasts; look once more before sleeping. */
+      int wait = !(t && atomic_load(&t->cancel) == 1) &&
+                 (last || (!atomic_load(&io->closing) && !atomic_load_explicit(&b->wake_flag, memory_order_acquire)));
       for (int32_t i = 0; wait && i < b->nslots; i++) wait = !((b->ops[i].state == RUN || b->ops[i].state == QUEUED) && b->ops[i].s && is_closing(b->ops[i].s));
-      if (wait) cv_wait(&io->cond, &io->lock);
+      if (wait) {
+        if (deadline == FOREVER) cv_wait(&io->cond, &io->lock);
+        else {
+          int64_t left = deadline - now_ns();
+          if (left > 0) cv_wait_ns(&io->cond, &io->lock, left > INT64_C(86400) * 1000000000 ? INT64_C(86400) * 1000000000 : left);
+        }
+      }
       mu_unlock(&io->lock);
       if (!last && atomic_load(&io->closing) && !(t && atomic_load(&t->cancel) == 1)) return CLOSED;
+      if (!last && take_wake(b)) return 0;
+      if (deadline != FOREVER && !b->pending && now_ns() >= deadline) return 0;
       continue;
     }
     int have = any_done(b);
-    if (!have && !b->pending) return 0;
+    if (!have && !b->pending && !waker) return 0;
     if (!have && take_cancel(t)) return CANCELED;
     if (!have && !last && atomic_load(&io->closing)) return CLOSED;
-    if (!have && unpark(b, 1)) continue;
-    /* Nothing is under way but what is parked, and only the program can change that: it would wait for ever. */
-    if (!have && !last && deadline == FOREVER && b->nparked == b->pending) return PION_AIO_E_FULL;
+    if (!have && unpark(b, 1)) continue; /* before a wake is taken: whoever wakes often would keep out these, too */
+    int woken = waker && take_wake(b); /* then the system is still asked once, or whoever wakes often keeps out all the rest */
+    /* Nothing is under way but what is parked, and only the program can change that: without a waker it would wait for ever. */
+    if (!have && !waker && !last && deadline == FOREVER && b->nparked == b->pending) return PION_AIO_E_FULL;
+    if (!have && !b->pending && (woken || deadline == 0)) return 0;
     if (have && b->unasked < TURN) return 0; /* the system is asked less often than there is something */
     b->unasked = 0;
-    int64_t until = have ? 0 : deadline;
+    int64_t until = have || woken ? 0 : deadline;
     int by_timer = 0;
     if (until && b->timers && b->ops[b->heap[0]].at < until) { until = b->ops[b->heap[0]].at; by_timer = 1; }
     int32_t e = 0;
@@ -3238,10 +3265,12 @@ static int32_t batch_run(batch *b, task *t, int64_t deadline, int last) {
         if (have) break;
 #ifdef FIBERS
         if (t_sched && until) { /* the thread has more to do than this batch, as in `set_step` */
-          drain(b->wake_fd);
+          gap(48);
+          int rung = drain(b->wake_fd);
           gap(43);
           take_over(b); /* what was over until now has said so */
-          if (!any_done(b)) e = fiber_until(b, until);
+          /* Others ring as well: a `BatchWaker`, a `shutdown`, the close of a connection. What for was asked above, so it is asked again. */
+          if (!rung && !any_done(b)) e = fiber_until(b, until);
           break;
         }
 #endif
@@ -3257,8 +3286,8 @@ static int32_t batch_run(batch *b, task *t, int64_t deadline, int last) {
 #endif
     if (e < 0 && !any_done(b)) return e;
     start_waiting(b);
-    if (any_done(b)) return 0;
-    if (deadline != FOREVER && !by_timer && (deadline == 0 || now_ns() >= deadline)) return 0;
+    if (waker && take_wake(b)) woken = 1;
+    if (any_done(b) || woken || (deadline != FOREVER && !by_timer && (deadline == 0 || now_ns() >= deadline))) return 0;
   }
 }
 
@@ -4718,6 +4747,7 @@ int64_t pion_aio_batch_open(int64_t h, int32_t ops, int32_t buf_size) {
     e = atomic_load(&io->closing) ? CLOSED : slot_new(K_BATCH, h, -1, b, 0);
     if (e > 0) {
       b->self = e;
+      b->listed = 1;
       b->next = io->batches;
       if (b->next) b->next->prev = b;
       io->batches = b;
@@ -4979,6 +5009,38 @@ int32_t pion_aio_batch_wait(int64_t h, void *done, int32_t max, int64_t ms) {
   unpin(s);
   return n;
 }
+void pion_aio_batch_waker(int64_t h) {
+  CALL(NO_WAIT);
+  slot *s;
+  batch *b = batch_of(h, &s);
+  if (!b) return;
+  atomic_store_explicit(&b->has_waker, 1, memory_order_release);
+  unpin(s);
+}
+/* May be called from any thread. Order: pin -> check b->left -> io->lock -> check b->listed/io->closing ->
+ * set wake_flag -> wake_batch -> unlock -> unpin, so pion_aio_batch_close cannot recycle wake_fd
+ * (batch_ring_keep) or close it while a concurrent wake writes to it. */
+int32_t pion_aio_batch_wake(int64_t h) {
+  CALL(NO_WAIT);
+  slot *s = pin(h, K_BATCH);
+  if (!s) return CLOSED;
+  batch *b = s->p;
+  io_t *io = b->io;
+  if (b->left) { /* before the lock: in the child of a `fork` nobody lets go of it when another thread had it just then */
+    unpin(s);
+    return -EBADF;
+  }
+  mu_lock(&io->lock);
+  if (!b->listed || atomic_load(&io->closing)) {
+    mu_unlock(&io->lock);
+    unpin(s);
+    return CLOSED;
+  }
+  if (!atomic_exchange_explicit(&b->wake_flag, 1, memory_order_acq_rel)) wake_batch(b); /* else the signal of an earlier one still counts */
+  mu_unlock(&io->lock);
+  unpin(s);
+  return 0;
+}
 void pion_aio_batch_close(int64_t h) {
   CALL(WAITS);
   slot *s;
@@ -4997,9 +5059,13 @@ void pion_aio_batch_close(int64_t h) {
     }
   }
   mu_lock(&io->lock);
+  b->listed = 0;
   if (b->prev) b->prev->next = b->next;
   else io->batches = b->next;
   if (b->next) b->next->prev = b->prev;
+#ifndef _WIN32
+  if (io->mode != PION_AIO_FAKE && b->pending == 0 && !b->left && b->wake_fd >= 0 && b->wake_fd != b->ep) drain(b->wake_fd);
+#endif
   mu_unlock(&io->lock);
   close_handle(h); /* before its ring goes: from here on a `fork` leaves that alone (`things_forked`) */
 #ifdef FIBERS

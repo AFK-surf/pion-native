@@ -120,6 +120,8 @@ void pion_aio_batch_keep(int64_t batch, int64_t op, void *place);
 int64_t pion_aio_batch_connect(int64_t batch, const void *host, int32_t host_len, int32_t port, int64_t tag);
 void pion_aio_batch_cancel(int64_t batch, int64_t op);
 int32_t pion_aio_batch_wait(int64_t batch, void *done, int32_t max, int64_t timeout_ms);
+void pion_aio_batch_waker(int64_t batch);
+int32_t pion_aio_batch_wake(int64_t batch);
 void pion_aio_batch_close(int64_t batch);
 
 int64_t pion_aio_fake_open(const void *order, int32_t count, int32_t tasks);

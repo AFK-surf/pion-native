@@ -1222,6 +1222,7 @@ static void child_submits(void) {
   int fd[64], n = 0, had;
   while (n < 64 && (n < 8 || fd[n - 1] < 200)) CHECK((fd[n++] = dup(2)) >= 0);
   IS(one_more(2), -EBADF);
+  IS(pion_aio_batch_wake(g_both.b), -EBADF);
   IS(pion_aio_batch_wait(g_both.b, &d, 1, 10), -EBADF);
   had = count_fds();
   pion_aio_batch_close(g_both.b);

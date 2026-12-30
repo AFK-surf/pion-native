@@ -529,6 +529,48 @@ static void comes_as_it_looks(int32_t at) {
   t_as_it_looks = 0;
   batch_is_told(g_batch_of.b, g_batch_of.raw);
 }
+static void woken_as_it_looks(int32_t at) {
+  if (at != 48 || !t_as_it_looks) return;
+  t_as_it_looks = 0;
+  IS(pion_aio_batch_wake(g_batch_of.b), 0);
+}
+/* The same for the two others who ring, though nothing is over then: a connection is closed whose standing receive waits for a buffer, or the `Io` is. Another thread does it, since both may wait. */
+static struct { int64_t of, c; } g_ringer;
+static void *rings_it(void *p) {
+  if (g_ringer.c) pion_aio_close(g_ringer.of, g_ringer.c);
+  else IS(pion_aio_shutdown(g_ringer.of), 0);
+  return p;
+}
+static void rung_as_it_looks(int32_t at) {
+  if (at != 48 || !t_as_it_looks) return;
+  t_as_it_looks = 0;
+  pthread_t t;
+  CHECK(!pthread_create(&t, NULL, rings_it, NULL) && !pthread_join(t, NULL));
+}
+static void batch_is_rung(int by_close) {
+  int64_t of = (pion_aio_open)(PION_AIO_THREADS, 10, 1), l = pion_aio_listen(of, "127.0.0.1", 9, 0), b = pion_aio_batch_open(of, 1, 64);
+  int raw;
+  pion_aio_done d;
+  CHECK(of > 0 && b > 0);
+  int64_t c = pair(of, l, &raw);
+  g_ringer.of = of, g_ringer.c = by_close ? c : 0;
+  pion_aio_batch_waker(b); /* so it sleeps with nothing under way, too */
+  if (by_close) {
+    buf_of(b);
+    CHECK(pion_aio_batch_submit(b, PION_AIO_RECV_ALL, c, 0, 0, -1, 0, 7) > 0);
+    CHECK(put(raw, "hello", 5) == 5);
+    while (!pion_aio_test_parked(of)) IS(pion_aio_batch_wait(b, &d, 1, 1), 0);
+  }
+  const int64_t from = now_us();
+  if (BATCH_LOOKS) t_as_it_looks = 1;
+  else rings_it(NULL);
+  IS(pion_aio_batch_wait(b, &d, 1, 20000), by_close ? 1 : PION_AIO_E_CLOSED);
+  CHECK(!t_as_it_looks && now_us() - from < 10000000);
+  if (by_close) { IS(d.tag, 7); IS(d.res, PION_AIO_E_CLOSED); }
+  pion_aio_batch_close(b);
+  hang_up(raw);
+  if (by_close) IS(pion_aio_shutdown(of), 0);
+}
 static void test_fiber_batch_of_threads(int64_t io) {
   int64_t of = (pion_aio_open)(PION_AIO_THREADS, 10, 1), l = pion_aio_listen(of, "127.0.0.1", 9, 0), b = pion_aio_batch_open(of, 1, 64);
   int raw[3];
@@ -555,6 +597,18 @@ static void test_fiber_batch_of_threads(int64_t io) {
     IS(d.res, 5);
     pion_aio_batch_free(b, d.buf);
   }
+  pion_aio_test_gap(woken_as_it_looks);
+  pion_aio_batch_waker(b);
+  for (int i = 0; i < 3; i++) { /* a `BatchWaker` that comes just then is heard as well */
+    const int64_t from = now_us();
+    if (BATCH_LOOKS) t_as_it_looks = 1;
+    else IS(pion_aio_batch_wake(b), 0);
+    IS(pion_aio_batch_wait(b, &d, 1, 20000), 0);
+    CHECK(!t_as_it_looks && now_us() - from < 10000000);
+  }
+  pion_aio_test_gap(rung_as_it_looks);
+  batch_is_rung(1);
+  batch_is_rung(0);
   pion_aio_test_gap(NULL);
   for (int i = 0; i < 2; i++) CHECK(put(raw[i], "hello", 5) == 5);
   CHECK(pion_aio_batch_submit(b, PION_AIO_RECV, j[2].a, buf_of(b), 0, -1, 0, 0) > 0);

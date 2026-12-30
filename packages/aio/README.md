@@ -362,6 +362,7 @@ b.close()
   end together when a crowd comes, and `wait` gives them by turns with everything else, so that nobody waits at the door
   behind all the work of those inside.
 - `cancel(op)`: the operation still reports once, with its result if it was faster.
+- `waker()` (after 0.15.3) returns a `BatchWaker` (`Send`, holds no strong reference) whose `wake()` wakes `wait` from any thread. Once `waker()` has been called, `wait` sleeps even with nothing in flight (honoring `timeout_ms`) until `wake()`, cancel, or close, and does not return `Full` when every buffer is lent. Multiple calls coalesce into one; no new event variant is added, so check your own queue after every `wait` regardless of what it returned. After close `wake()` returns `Closed`, and in a `fork` child `Os(9)`. Batches that never call `waker()` keep returning `[]` immediately when nothing is in flight.
 - `close` waits until the system has let go of every buffer.
 - `ops` counts the operations without a buffer (`accept`, `connect`, `sync`, `timer`, `recv_all`), and there are as many
   buffers. So whoever holds a buffer can always start something with it.

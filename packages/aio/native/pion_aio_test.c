@@ -2517,6 +2517,31 @@ static void test_fair(int64_t io) {
   for (int i = 0; i <= HOT; i++) { pion_aio_close(io, c[i]); hang_up(raw[i]); }
   pion_aio_close(io, l);
 }
+/* Nor does the pool, when it is through with something at each `wait`, keep out what the system says of a socket. */
+static void test_fair_to_sockets(int64_t io) {
+  int raw;
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), c = pair(io, l, &raw), f = pion_aio_open_file(io, g_path, (int32_t)strlen(g_path), 0, 1);
+  int64_t b = pion_aio_batch_open(io, 2, 1);
+  pion_aio_done d;
+  CHECK(f > 0 && b > 0);
+  sub(b, PION_AIO_RECV, c, 1);
+  IS(pion_aio_batch_wait(b, &d, 1, 5), 0);
+  CHECK(put(raw, "x", 1) == 1);
+  is_through(raw);
+  for (int synced = 0;; synced++) {
+    sub(b, PION_AIO_SYNC, f, 2);
+    nap(5); /* it is over before the `wait` */
+    IS(pion_aio_batch_wait(b, &d, 1, 5000), 1);
+    if (d.tag == 1) break;
+    if (synced == 100) { fprintf(stderr, "[%s] %d syncs came before the byte\n", g_name, synced); abort(); }
+  }
+  IS(d.res, 1);
+  pion_aio_batch_close(b);
+  pion_aio_close_file(io, f);
+  pion_aio_close(io, c);
+  hang_up(raw);
+  pion_aio_close(io, l);
+}
 /* Nor do they keep new clients out: with few accepts under way each has to come back soon, however many are busy. */
 static void test_crowd_busy(int64_t io) {
   enum { HOT = 200, NEW = 60, ACCEPTS = 4 };
@@ -3790,6 +3815,299 @@ static void test_without_tasks(int64_t io, int64_t l) {
   RUN(test_reset_under_sends(io, l));
   RUN(test_random(io, l));
 }
+typedef struct {
+  int64_t b;
+  _Atomic int32_t entered;
+  _Atomic int32_t sent;
+} bw_wake;
+static void *bw_wake_later(void *p) {
+  bw_wake *w = p;
+  UNTIL(atomic_load(&w->entered));
+  nap(50);
+  atomic_store(&w->sent, 1);
+  IS(pion_aio_batch_wake(w->b), 0);
+  return NULL;
+}
+typedef struct {
+  _Atomic int64_t b;
+  _Atomic int32_t stop;
+} bw_race;
+static void *bw_hammer(void *p) {
+  bw_race *r = p;
+  while (!atomic_load(&r->stop)) {
+    int64_t h = atomic_load(&r->b);
+    if (h > 0) {
+      int32_t e = pion_aio_batch_wake(h);
+      CHECK(e == 0 || e == PION_AIO_E_CLOSED);
+    } else {
+      usleep(50);
+    }
+  }
+  return NULL;
+}
+typedef struct {
+  int64_t io;
+  _Atomic int32_t ready;
+  _Atomic int32_t got;
+  _Atomic int32_t wake_after;
+} bw_shut;
+static void *bw_wait_shutdown(void *p) {
+  bw_shut *s = p;
+  int64_t b = pion_aio_batch_open(s->io, 2, 64);
+  pion_aio_done d;
+  CHECK(b > 0);
+  pion_aio_batch_waker(b);
+  atomic_store(&s->ready, 1);
+  atomic_store(&s->got, pion_aio_batch_wait(b, &d, 1, -1));
+  atomic_store(&s->wake_after, pion_aio_batch_wake(b));
+  pion_aio_batch_close(b);
+  return NULL;
+}
+/* It is told though somebody wakes the batch before each `wait`. */
+static void told_beside_wakes(int64_t b, pion_aio_done *d, const char *what) {
+  int32_t n;
+  atomic_store(&g_awaited, what);
+  do {
+    IS(pion_aio_batch_wake(b), 0);
+    n = pion_aio_batch_wait(b, d, 1, -1);
+  } while (!n);
+  atomic_store(&g_awaited, NULL);
+  IS(n, 1);
+}
+static void test_batch_waker(int64_t io) {
+  pion_aio_done d;
+  /* Control: a batch without a waker still returns immediately with 0 pending. */
+  int64_t plain = pion_aio_batch_open(io, 2, 64);
+  CHECK(plain > 0);
+  int64_t t0 = now_us();
+  IS(pion_aio_batch_wait(plain, &d, 1, 20000), 0);
+  CHECK(now_us() - t0 < 5000000);
+  pion_aio_batch_close(plain);
+
+  /* Wake before wait coalesces multiple wakes into one; next wait sleeps for timeout_ms. */
+  int64_t b = pion_aio_batch_open(io, 4, 64);
+  CHECK(b > 0);
+  pion_aio_batch_waker(b);
+  IS(pion_aio_batch_wake(b), 0);
+  IS(pion_aio_batch_wake(b), 0);
+  IS(pion_aio_batch_wake(b), 0);
+  t0 = now_us();
+  IS(pion_aio_batch_wait(b, &d, 1, 20000), 0);
+  CHECK(now_us() - t0 < 5000000);
+  t0 = now_us();
+  IS(pion_aio_batch_wait(b, &d, 1, 0), 0);
+  CHECK(now_us() - t0 < 5000000);
+  t0 = now_us();
+  IS(pion_aio_batch_wait(b, &d, 1, 30), 0);
+  CHECK(now_us() - t0 >= 15000);
+  IS(pion_aio_test_batch(b, 1), 0);
+
+  /* Cross-thread wake during wait with 0 in-flight operations. */
+  bw_wake w = {.b = b};
+  pthread_t th;
+  IS(pthread_create(&th, NULL, bw_wake_later, &w), 0);
+  t0 = now_us();
+  atomic_store(&w.entered, 1);
+  IS(pion_aio_batch_wait(b, &d, 1, 20000), 0);
+  int64_t dt = now_us() - t0;
+  IS(atomic_load(&w.sent), 1);
+  CHECK(dt < 15000000);
+  IS(pthread_join(th, NULL), 0);
+
+  /* Cross-thread wake during wait with an in-flight operation. */
+  int is_fake = pion_aio_backend(io) == PION_AIO_FAKE;
+  int64_t hang_conn = 0;
+  if (is_fake) {
+    hang_conn = pion_aio_fake_conn(io, -1);
+    IS(pion_aio_fake_feed(io, hang_conn, 2, NULL, 0, 0), 0);
+    CHECK(pion_aio_batch_submit(b, PION_AIO_RECV, hang_conn, buf_of(b), 0, -1, 0, 77) > 0);
+  } else {
+    CHECK(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 20000, 77) > 0);
+  }
+  atomic_store(&w.entered, 0);
+  atomic_store(&w.sent, 0);
+  IS(pthread_create(&th, NULL, bw_wake_later, &w), 0);
+  t0 = now_us();
+  atomic_store(&w.entered, 1);
+  IS(pion_aio_batch_wait(b, &d, 1, is_fake ? -1 : 20000), 0);
+  dt = now_us() - t0;
+  IS(atomic_load(&w.sent), 1);
+  CHECK(dt < 15000000);
+  IS(pthread_join(th, NULL), 0);
+
+  /* Wake combined with a ready completion clears the wake flag (real backends). */
+  if (!is_fake) {
+    int64_t b3 = pion_aio_batch_open(io, 2, 64);
+    CHECK(b3 > 0);
+    pion_aio_batch_waker(b3);
+    CHECK(pion_aio_batch_submit(b3, PION_AIO_TIMER, 0, 0, 0, 0, 0, 88) > 0);
+    nap(5);
+    IS(pion_aio_batch_wake(b3), 0);
+    IS(pion_aio_batch_wait(b3, &d, 1, 5000), 1);
+    IS(d.tag, 88);
+    IS(d.res, 0);
+    t0 = now_us();
+    IS(pion_aio_batch_wait(b3, &d, 1, 30), 0);
+    CHECK(now_us() - t0 >= 15000);
+    pion_aio_batch_close(b3);
+  }
+
+  /* With a wake that nobody took `close` still hears from the system that it let go of what was under way. */
+  if (!is_fake) {
+    int64_t b5 = pion_aio_batch_open(io, 2, 64), door = pion_aio_listen(io, "127.0.0.1", 9, 0);
+    CHECK(b5 > 0 && door > 0);
+    pion_aio_batch_waker(b5);
+    CHECK(pion_aio_batch_submit(b5, PION_AIO_ACCEPT, door, 0, 0, 0, 0, 0) > 0);
+    IS(pion_aio_batch_wait(b5, &d, 1, 1), 0);
+    IS(pion_aio_batch_wake(b5), 0);
+    atomic_store(&g_awaited, "the close of a batch with a wake that nobody took and an accept under way");
+    pion_aio_batch_close(b5);
+    atomic_store(&g_awaited, NULL);
+    pion_aio_close(io, door);
+  }
+
+  /* With every buffer lent and nothing else under way `wait` sleeps on: whoever has one may wake it. */
+  if (!is_fake) {
+    int raw;
+    int64_t b6 = pion_aio_batch_open(io, 1, 64), door = pion_aio_listen(io, "127.0.0.1", 9, 0), c = pair(io, door, &raw);
+    CHECK(b6 > 0);
+    pion_aio_batch_waker(b6);
+    CHECK(pion_aio_batch_submit(b6, PION_AIO_RECV_ALL, c, 0, 0, 0, 0, 5) > 0);
+    CHECK(put(raw, "ab", 2) == 2);
+    IS(pion_aio_batch_wait(b6, &d, 1, -1), 1);
+    IS(d.res, 2);
+    bw_wake w6 = {.b = b6};
+    IS(pthread_create(&th, NULL, bw_wake_later, &w6), 0);
+    atomic_store(&w6.entered, 1);
+    IS(pion_aio_batch_wait(b6, &d, 1, -1), 0);
+    IS(atomic_load(&w6.sent), 1);
+    IS(pthread_join(th, NULL), 0);
+    hang_up(raw);
+    pion_aio_batch_close(b6);
+    pion_aio_close(io, c);
+    pion_aio_close(io, door);
+  }
+
+  /* A wake takes along nothing that the system or the pool said before it, and keeps none of it out, however often one comes. */
+  if (!is_fake) {
+    int64_t b4 = pion_aio_batch_open(io, 2, 64), f = pion_aio_open_file(io, g_path, (int32_t)strlen(g_path), 0, 1);
+    CHECK(b4 > 0 && f > 0);
+    pion_aio_batch_waker(b4);
+    for (int often = 0; often < 2; often++) {
+      int32_t n;
+      CHECK(pion_aio_batch_submit(b4, PION_AIO_SYNC, f, 0, 0, 0, 0, 99) > 0);
+      nap(20);
+      do {
+        if (!often) atomic_store(&g_awaited, "the end of a sync that was over before the wake");
+        else atomic_store(&g_awaited, "the end of a sync with a wake before each wait");
+        IS(pion_aio_batch_wake(b4), 0);
+        n = pion_aio_batch_wait(b4, &d, 1, -1);
+        if (!often && !n) n = pion_aio_batch_wait(b4, &d, 1, -1);
+      } while (!n);
+      IS(n, 1);
+      IS(d.tag, 99);
+      IS(d.res, 0);
+    }
+    /* The same for a socket, of which the system tells and not the pool. */
+    int raw;
+    int64_t door = pion_aio_listen(io, "127.0.0.1", 9, 0), c = pair(io, door, &raw);
+    CHECK(pion_aio_batch_submit(b4, PION_AIO_RECV, c, buf_of(b4), 0, -1, 0, 100) > 0);
+    IS(pion_aio_batch_wait(b4, &d, 1, 1), 0);
+    CHECK(put(raw, "x", 1) == 1);
+    nap(20);
+    told_beside_wakes(b4, &d, "a byte that came, with a wake before each wait");
+    IS(d.tag, 100);
+    IS(d.res, 1);
+    pion_aio_close(io, c);
+    hang_up(raw);
+    pion_aio_close(io, door);
+    pion_aio_batch_close(b4);
+    pion_aio_close_file(io, f);
+  }
+
+  /* Nor does a wake keep out that the connection of a standing receive was closed which waits for a free buffer: nobody but the batch itself looks for that. */
+  int peer = -1;
+  int64_t b7 = pion_aio_batch_open(io, 1, 64), door = is_fake ? 0 : pion_aio_listen(io, "127.0.0.1", 9, 0), c = is_fake ? pion_aio_fake_conn(io, -1) : pair(io, door, &peer);
+  CHECK(b7 > 0 && c > 0);
+  pion_aio_batch_waker(b7);
+  if (is_fake) IS(pion_aio_fake_feed(io, c, 0, "y", 1, 0), 0);
+  else CHECK(put(peer, "y", 1) == 1);
+  CHECK(pion_aio_batch_submit(b7, PION_AIO_RECV_ALL, c, 0, 0, 0, 0, 101) > 0);
+  IS(pion_aio_batch_wait(b7, &d, 1, -1), 1);
+  IS(d.kind, PION_AIO_RECV_ALL); /* the only buffer is lent now */
+  IS(pion_aio_batch_wait(b7, &d, 1, 1), 0);
+  pion_aio_close(io, c);
+  told_beside_wakes(b7, &d, "the end of a standing receive without a buffer, with a wake before each wait");
+  IS(d.kind, PION_AIO_RECV);
+  IS(d.res, PION_AIO_E_CLOSED);
+  if (!is_fake) { hang_up(peer); pion_aio_close(io, door); }
+  pion_aio_batch_close(b7);
+
+  /* Leave an unread wake on b, close it, then reopen b2 (reusing ring/wake_fd on io_uring). */
+  IS(pion_aio_batch_wake(b), 0);
+  pion_aio_batch_close(b);
+  if (hang_conn) pion_aio_close(io, hang_conn);
+  IS(pion_aio_batch_wake(b), PION_AIO_E_CLOSED);
+  int64_t b2 = pion_aio_batch_open(io, 4, 64);
+  CHECK(b2 > 0);
+  pion_aio_batch_waker(b2);
+  IS(pion_aio_batch_wake(b), PION_AIO_E_CLOSED);
+  t0 = now_us();
+  IS(pion_aio_batch_wait(b2, &d, 1, 30), 0);
+  CHECK(now_us() - t0 >= 15000);
+  pion_aio_batch_close(b2);
+
+  /* Concurrent wake() vs close() and reopen (wake_fd reuse stress). */
+  bw_race r = {0};
+  pthread_t t1, t2;
+  IS(pthread_create(&t1, NULL, bw_hammer, &r), 0);
+  IS(pthread_create(&t2, NULL, bw_hammer, &r), 0);
+  for (int i = 0; i < TIMES(300, 40); i++) {
+    int64_t cur = pion_aio_batch_open(io, 4, 64);
+    CHECK(cur > 0);
+    pion_aio_batch_waker(cur);
+    atomic_store(&r.b, cur);
+    if ((i & 7) == 0) (void)pion_aio_batch_wait(cur, &d, 1, 10);
+    else (void)pion_aio_batch_wait(cur, &d, 1, 0);
+    pion_aio_batch_close(cur);
+    IS(pion_aio_batch_wake(cur), PION_AIO_E_CLOSED);
+  }
+  atomic_store(&r.stop, 1);
+  IS(pthread_join(t1, NULL), 0);
+  IS(pthread_join(t2, NULL), 0);
+}
+#if defined(FIBERS) && !defined(_WIN32)
+/* In the child `wake` says whose batch it is and `close` returns, whatever other threads were at just then: one that wakes may have the lock of the `Io`, and nobody lets go of it there. */
+static void wakes_there(void) {
+  IS(pion_aio_batch_wake(g_both.b), -EBADF);
+  pion_aio_batch_close(g_both.b);
+}
+static void test_fork_waker(void) {
+  int64_t io = io_open(4);
+  bw_race r = {0};
+  pthread_t t[3];
+  CHECK((g_both.b = pion_aio_batch_open(io, 2, 64)) > 0);
+  pion_aio_batch_waker(g_both.b);
+  atomic_store(&r.b, g_both.b);
+  for (int i = 0; i < 3; i++) IS(pthread_create(&t[i], NULL, bw_hammer, &r), 0);
+  for (int i = 0; i < 20; i++) child_does(fork(), wakes_there); /* not `forks`, which waits until all others sleep */
+  atomic_store(&r.stop, 1);
+  for (int i = 0; i < 3; i++) IS(pthread_join(t[i], NULL), 0);
+  pion_aio_batch_close(g_both.b);
+  IS(pion_aio_shutdown(io), 0);
+}
+#endif
+static void test_batch_waker_shutdown(int64_t io2) {
+  bw_shut s = {.io = io2};
+  pthread_t th;
+  IS(pthread_create(&th, NULL, bw_wait_shutdown, &s), 0);
+  UNTIL(atomic_load(&s.ready) == 1);
+  nap(20);
+  IS(pion_aio_shutdown(io2), 0);
+  IS(pthread_join(th, NULL), 0);
+  IS(atomic_load(&s.got), PION_AIO_E_CLOSED);
+  IS(atomic_load(&s.wake_after), PION_AIO_E_CLOSED);
+}
 static void test_backend(void) {
   const int mode = g_mode;
   int fds = count_fds(), handles = pion_aio_test_open_handles();
@@ -3800,6 +4118,8 @@ static void test_backend(void) {
   RUN(test_files(io));
   RUN(test_short_reads(io, l));
   RUN(test_standing(io, l));
+  RUN(test_batch_waker(io));
+  RUN(test_fair_to_sockets(io));
   RUN(test_close_in_use(io, l, TIMES(100, 50)));
   if (mode != PION_AIO_SINGLE) {
     RUN(test_next_task(io));
@@ -3821,6 +4141,7 @@ static void test_backend(void) {
   if (mode != PION_AIO_SINGLE && mode != PION_AIO_FIBERS) RUN(test_start(io));
   if (mode != PION_AIO_SINGLE) RUN(test_future(io));
   IS(pion_aio_shutdown(io), 0);
+  RUN(test_batch_waker_shutdown(io_open(4)));
   RUN(test_shutdown());
   RUN(test_close_own());
 #ifdef __linux__
@@ -3846,6 +4167,7 @@ static void test_backend(void) {
 static void test_forked(void) {
   int fds = count_fds(), handles = pion_aio_test_open_handles();
   RUN(test_fork_batch());
+  RUN(test_fork_waker());
   RUN(test_fork_open());
   RUN(test_fork_client());
   RUN(test_fork_batches());
@@ -4207,6 +4529,13 @@ static void test_fakes(void) {
   RUN(test_handles());
   RUN(test_fake_owned());
   RUN(test_fake_names());
+  {
+    int64_t fio = pion_aio_fake_open(NULL, 0, 8);
+    CHECK(fio > 0);
+    RUN(test_batch_waker(fio));
+    IS(pion_aio_shutdown(fio), 0);
+    RUN(test_batch_waker_shutdown(pion_aio_fake_open(NULL, 0, 4)));
+  }
   printf("fake ok\n");
 }
 #ifdef __linux__

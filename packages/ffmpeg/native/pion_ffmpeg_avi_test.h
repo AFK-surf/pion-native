@@ -37,6 +37,7 @@ static void avi_is_dated(const char *film, int count) {
                 i++;
             }
             CHECK(i < count);
+            CHECK(i < count - 1 || info[4] == 40000); // no later one tells how long the last one is shown
             s.us[i] = -1; // each of them once
             sum++;
         }
@@ -663,4 +664,49 @@ static void test_avi_dated_long(void) {
     CHECK(READ() == 0 || (read > 1000 && read < (READ() - before) * 9 / 10)); // which only the build for tests counts
     EQ(pion_ffmpeg_inspect_close(h), 0);
     CHECK(unlink(path) == 0 && unlink(beside) == 0);
+}
+
+// The subtitles of an AVI say themselves when they are shown. FFmpeg gives each the number of those before it for a time, and counts on
+// behind a jump to a byte. In the first film pictures wait to be dated as the reader leaves, and the last subtitle waits among them. In
+// the second one a picture comes each second, so that a jump leads to a keyframe and not always to the beginning.
+static void test_avi_subtitles(void) {
+    static const cue_t cues[] = {
+        {0, 300000, 1, {{4, 2, 30, 6, 0}}, 0},
+        {400000, 700000, 1, {{8, 30, 48, 10, 0}}, 0},
+        {1200000, 1240000, 1, {{16, 20, 48, 10, 0}}, 0},
+        {1280000, 1900000, 1, {{2, 4, 20, 8, 0}}, 0},
+    };
+    if (avcodec_find_decoder(AV_CODEC_ID_XSUB) == NULL) {
+        printf("skipped: subtitles of an AVI, no xsub\n"); // a slim build of FFmpeg
+        return;
+    }
+    char path[512], film[512];
+    subtitle_t s;
+    make_undated(at(film, "undated.avi"), 0, 1, NULL);
+    BESIDE = "undated.avi";
+    film_t f = {"avi", AV_CODEC_ID_XSUB, W, H, UNDATED, 40000, 0, 1, 0, -1};
+    make_film(at(path, "subtitled.avi"), &f, cues, 4);
+    BESIDE = "a.mkv";
+    for (int n = 0; n < 4; n++) { // left behind so many
+        int64_t r = bitmap_reader(path, -1);
+        for (int i = 0; i < n; i++) {
+            CHECK(next_subtitle(r, &s) > 0);
+            check_subtitle(&s, &cues[i], cues[i].end_us, W, H, 1);
+            pion_ffmpeg_free(s.data);
+        }
+        EQ(pion_ffmpeg_reader_seek(r, 0), 0);
+        check_reads(r, cues, 4, W, H, 1);
+    }
+    cue_t far[4];
+    for (int i = 0; i < 4; i++) {
+        far[i] = cues[i];
+        far[i].at_us *= 100;
+        far[i].end_us *= 100;
+    }
+    f.named = 0; // so it is that of the pictures
+    f.pictures = 200;
+    f.step_us = 1000000;
+    make_film(path, &f, far, 4);
+    check_reads(bitmap_reader(path, -1), far, 4, W, H, 1);
+    CHECK(unlink(path) == 0 && unlink(film) == 0);
 }

@@ -214,7 +214,8 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 - Matroska hands on the pieces of a DVD subtitle one by one, each with a time of its own; `join_spu` puts them together before FFmpeg sees them, since its decoder keeps what it did not finish and puts it before the next one. For the same reason the decoder starts anew after damage.
 - Only what an input that begins in the middle refers to (`whole`) may be missing.
 - A lone subtitle file keeps its times (`start_us` is 0 there, though FFmpeg names another).
-- Matroska seeks to the first keyframe of the video, behind the first subtitle, so `rewind_input` opens it again.
+- Matroska seeks to the first keyframe of the video, behind the first subtitle, and the demuxer of AVI goes on behind a jump to a byte as if it were still where it was. So `rewind_input` opens these again.
+- A subtitle of an AVI (XSUB) says in its own text when it is shown, from the film's beginning on. FFmpeg gives it the number of those before it for a time, so `read_set` forgets that (`test_avi_subtitles`).
 - `overlay` gets a picture at each start and an empty one at each end (`clear_us`, dropped when the next begins by then); it blends, never this code. With `eof_action=pass` it would drop a last subtitle without an end as soon as the input ends, so that one gets an end far away (`is_passed`, `FOREVER_US`); without it a far end would add a picture there, so never do that always.
 - White on HDR is 203 cd/m2 (`to_hdr`); `test_bitmaps_hdr` has numbers worked out apart from the code.
 - The `ffmpeg` program is the reference for places and pixels, but it leaves out a subtitle at 0 s in the first picture.

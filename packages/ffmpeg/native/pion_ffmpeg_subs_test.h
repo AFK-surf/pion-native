@@ -1,5 +1,6 @@
 // Tests of the subtitles that are pictures: a part of pion_ffmpeg_test.c, included there once, whose helpers they use.
-// PGS is written here byte by byte, since FFmpeg has no encoder for it; DVD and DVB subtitles come from FFmpeg's own.
+// PGS and XSUB are written here byte by byte, since FFmpeg has no encoder for the one and none for the other with more than one
+// degree of alpha; DVD and DVB subtitles come from FFmpeg's own.
 
 typedef struct place {
     int x, y, w, h, forced;
@@ -129,6 +130,36 @@ static bytes_t sup_of(const cue_t *cues, int n, int w, int h) {
     return b;
 }
 
+// Each says when it is shown, from the film's beginning on, and has the even lines before the odd ones.
+static void put_xsub(bytes_t *b, const cue_t *c) {
+    const place_t r = c->r[0];
+    char times[32];
+    int64_t at = c->at_us / 1000, end = c->end_us / 1000;
+    EQ(snprintf(times, sizeof(times), "[%02d:%02d:%02d.%03d-%02d:%02d:%02d.%03d]", (int)(at / 3600000), (int)(at / 60000 % 60),
+                (int)(at / 1000 % 60), (int)(at % 1000), (int)(end / 3600000), (int)(end / 60000 % 60), (int)(end / 1000 % 60),
+                (int)(end % 1000)),
+       27);
+    put(b, times, 27);
+    const int numbers[7] = {r.w, r.h, r.x, r.y, r.x + r.w - 1, r.y + r.h - 1, (r.h + 1) / 2 * 6};
+    for (int i = 0; i < 7; i++) {
+        put(b, &(uint8_t[2]){(uint8_t)numbers[i], (uint8_t)(numbers[i] >> 8)}, 2);
+    }
+    for (int i = 0; i < 4; i++) {
+        put_number(b, PAINTS[i] & 0xFFFFFF, 3);
+    }
+    for (int i = 0; i < 4; i++) {
+        put_number(b, PAINTS[i] >> 24, 1);
+    }
+    for (int k = 0; k < r.h; k++) {
+        int y = k < (r.h + 1) / 2 ? k * 2 : (k - (r.h + 1) / 2) * 2 + 1;
+        for (int x = 0, n; x < r.w; x += n) { // so many of a colour
+            for (n = 1; x + n < r.w && paint_at(x + n, y, r.w, 1) == paint_at(x, y, r.w, 1); n++) {
+            }
+            put_number(b, n << 2 | paint_at(x, y, r.w, 1), 2);
+        }
+    }
+}
+
 // Opens FFmpeg's encoder of DVD or DVB subtitles for a canvas of w x h.
 static AVCodecContext *subtitle_encoder(enum AVCodecID id, int w, int h) {
     const AVCodec *codec = avcodec_find_encoder(id);
@@ -176,7 +207,7 @@ static void put_encoded(bytes_t *b, AVCodecContext *c, const cue_t *cue) {
     }
 }
 
-// How a film is written: `format`, the canvas its subtitles name and the pictures beside them, which are those of a.mkv
+// How a film is written: `format`, the canvas its subtitles name and the pictures beside them, which are those of `BESIDE`
 // again and again, `step_us` apart.
 typedef struct film {
     const char *format;
@@ -195,12 +226,14 @@ static struct {
     const uint8_t *with;
 } SWAP;
 
+static const char *BESIDE = "a.mkv"; // whose pictures those are
+
 static void make_film(const char *path, const film_t *f, const cue_t *cues, int n) {
     char from[512];
     AVFormatContext *in = NULL, *to = NULL;
     AVPacket *pkt = av_packet_alloc();
     const AVRational us = {1, 1000000};
-    EQ(avformat_open_input(&in, at(from, "a.mkv"), NULL, NULL), 0);
+    EQ(avformat_open_input(&in, at(from, BESIDE), NULL, NULL), 0);
     CHECK(pkt != NULL && avformat_find_stream_info(in, NULL) >= 0);
     CHECK(avformat_alloc_output_context2(&to, NULL, f->format, path) >= 0);
     to->max_interleave_delta = 0;
@@ -220,7 +253,13 @@ static void make_film(const char *path, const film_t *f, const cue_t *cues, int 
     st->codecpar->codec_type = AVMEDIA_TYPE_SUBTITLE;
     st->codecpar->codec_id = f->id;
     AVCodecContext *c = NULL;
-    if (f->id != AV_CODEC_ID_HDMV_PGS_SUBTITLE) {
+    if (f->id == AV_CODEC_ID_XSUB) {
+        st->codecpar->codec_tag = MKTAG('D', 'X', 'S', 'A');
+        CHECK(video != NULL);
+        video->time_base = (AVRational){(int)f->step_us, 1000000}; // so much later is each subtitle than the one before it, says FFmpeg
+        st->codecpar->width = f->named ? f->w : 0;
+        st->codecpar->height = f->named ? f->h : 0;
+    } else if (f->id != AV_CODEC_ID_HDMV_PGS_SUBTITLE) {
         c = subtitle_encoder(f->id, f->w, f->h);
         CHECK(avcodec_parameters_from_context(st->codecpar, c) >= 0);
         st->codecpar->width = st->codecpar->height = 0;
@@ -236,7 +275,9 @@ static void make_film(const char *path, const film_t *f, const cue_t *cues, int 
     av_dict_free(&opts);
     for (int i = 0; i < n; i++) {
         bytes_t b = {0};
-        if (c == NULL) {
+        if (f->id == AV_CODEC_ID_XSUB) {
+            put_xsub(&b, &cues[i]);
+        } else if (c == NULL) {
             put_pgs(&b, 0, &cues[i], i, f->w, f->h);
         } else {
             put_encoded(&b, c, &cues[i]);
@@ -268,17 +309,17 @@ static void make_film(const char *path, const film_t *f, const cue_t *cues, int 
             pictures[k++] = av_packet_clone(pkt);
         }
     }
-    EQ(k, FRAMES);
+    CHECK(k > 0);
     for (int i = 0; i < f->pictures; i++) {
-        CHECK(av_packet_ref(pkt, pictures[i % FRAMES]) >= 0);
+        CHECK(av_packet_ref(pkt, pictures[i % k]) >= 0);
         pkt->stream_index = video->index;
         pkt->pos = -1;
         pkt->pts = pkt->dts = av_rescale_q(i * f->step_us + f->shift_us, us, video->time_base);
         pkt->duration = av_rescale_q(f->step_us, us, video->time_base);
         CHECK(av_interleaved_write_frame(to, pkt) >= 0);
     }
-    for (int i = 0; i < FRAMES; i++) {
-        av_packet_free(&pictures[i]);
+    while (k > 0) {
+        av_packet_free(&pictures[--k]);
     }
     CHECK(av_write_trailer(to) >= 0);
     avio_closep(&to->pb);

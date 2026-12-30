@@ -142,6 +142,7 @@ typedef struct tc_lane {
     int64_t samples;
     int64_t last_dts, clip_dts, perm_pts, clip_pos;
     int mov_copy, crossed, seen_vis;
+    int lengths; // as in `lane_t`
     int gave; // the encoder gave something
     AVDictionary *late; // options of the caller's that only opening the encoder can judge
     int64_t at_us;   // how far the encoder is
@@ -2669,6 +2670,7 @@ static int32_t tc_write(tc_output_t *o, tc_lane_t *l, AVPacket *pkt) {
     }
     int rc = w->n_subtitles > 0 && pkt->dts != AV_NOPTS_VALUE ? write_cues(w, near_us(pkt->dts, l->e.st->time_base)) : 0;
     rc = rc >= 0 && l->copied ? headers_in_band(w->fmt->oformat, l->e.st, pkt) : rc;
+    rc = rc >= 0 && l->copied ? sets_lengths(w->fmt->oformat, l->e.st, &l->lengths, pkt) : rc;
     rc = rc < 0 ? rc : WHY(av_interleaved_write_frame(w->fmt, pkt));
     return rc < 0 ? status_of(rc) : 0;
 }
@@ -2986,6 +2988,10 @@ static int32_t begin_output(tc_output_t *o) {
     int later = is_mov(w->fmt->oformat) && w->outlet == NULL && o->cfg[PION_FFMPEG_WCFG_INDEX_FIRST] == 0 && o->names[strlen(o->names) + 1] == 0;
     o->chapters = w->fmt->nb_chapters;
     w->fmt->nb_chapters = later ? 0 : o->chapters;
+    for (int i = 0; rc >= 0 && i < o->n_lanes; i++) {
+        tc_lane_t *l = o->lanes[i];
+        rc = l->lengths = l->copied ? sets_stay(w->fmt->oformat, l->e.st, 0) : 0;
+    }
     rc = rc < 0 ? rc : WHY(avformat_write_header(w->fmt, NULL));
     w->fmt->nb_chapters = o->chapters;
     if (rc >= 0) {

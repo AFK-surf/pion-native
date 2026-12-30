@@ -10864,6 +10864,7 @@ static int lacks_chip(int hevc) { return !vt_decodes(hevc ? kCMVideoCodecType_HE
 #include "pion_ffmpeg_opengop_test.h"
 #endif
 #include "pion_ffmpeg_transcode_test.h"
+#include "pion_ffmpeg_sets_test.h"
 #include "pion_ffmpeg_hw_tc_test.h"
 #include "pion_ffmpeg_ahead_test.h"
 #include "pion_ffmpeg_rest_test.h"
@@ -14439,6 +14440,13 @@ static const test_t TESTS[] = {
     {test_hevc_tag, "hevc tag", ONE_THREAD},
 #if !WITH_TSAN
     {test_cut_edges, "cut edges", ONE_THREAD},
+    {test_sets_stay, "HEVC headers on the way", 0},
+    {test_sets_lengths, "lengths for start codes", ONE_THREAD},
+    {test_sets_endless, "HEVC headers that end too early", MAY_WAIT | ONE_THREAD},
+    {test_sets_damaged, "damaged headers of HEVC", MAY_WAIT},
+    {test_sets_beside, "HEVC headers beside the packets", MAY_WAIT},
+    {test_sets_second, "HEVC headers of a second layer", MAY_WAIT},
+    {test_sets_forged, "HEVC header among boxes", 0},
     {test_told_matrix, "told matrix", ONE_THREAD},
 #endif
 #if !WITH_TSAN

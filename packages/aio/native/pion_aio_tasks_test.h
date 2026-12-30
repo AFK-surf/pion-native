@@ -544,14 +544,55 @@ static void test_told_signal(void) {
   close(p[0]);
   close(p[1]);
 }
+/* Behind its tasks a thread has its signals where it had them before: on the stack that the program gave it for that, or else on its own. What the tasks had is
+ * freed by then, and a signal that still came there would write over what somebody else has in that memory (`stack_ends`). */
+static stack_t signals_go(void) {
+  stack_t to;
+  CHECK(!sigaltstack(NULL, &to));
+  return to;
+}
+static stack_t g_task_signals;
+static void asks_where(fjob *j) { (void)j; g_task_signals = signals_go(); }
+static void *had_tasks(void *own) {
+  stack_t had = signals_go();
+  if (own && (had.ss_flags & SS_DISABLE)) { /* a sanitizer gives each thread one */
+    CHECK(!sigaltstack(&(stack_t){.ss_sp = own, .ss_size = 64 << 10}, NULL));
+    had = signals_go();
+  }
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 1);
+  CHECK(io > 0);
+  for (int i = 0; i < 2; i++) {
+    fjob j = {.f = asks_where, .io = io};
+    IS(pion_aio_group_enter(io), 0);
+    fgo(&j);
+    pion_aio_group_exit();
+    CHECK(!(g_task_signals.ss_flags & SS_DISABLE)); /* one that has no stack left has to say so somewhere (`out_of_stack`) */
+    stack_t now = signals_go();
+    if (now.ss_flags == had.ss_flags && ((now.ss_flags & SS_DISABLE) || now.ss_sp == had.ss_sp)) continue;
+    fprintf(stderr, "behind its tasks a thread has its signals at %p (%d), before them it had them at %p (%d)\n", now.ss_sp, now.ss_flags, had.ss_sp, had.ss_flags);
+    test_failed();
+  }
+  IS(pion_aio_shutdown(io), 0);
+  return NULL;
+}
+static void test_signals_after(void) {
+  static char own[64 << 10];
+  for (int i = 0; i < 2; i++) {
+    pthread_t t;
+    CHECK(!pthread_create(&t, NULL, had_tasks, i ? own : NULL));
+    CHECK(!pthread_join(t, NULL));
+  }
+}
 #else
 static void test_told_signal(void) { IS(pion_aio_print_tasks_on(10), PION_AIO_E_UNSUPPORTED); }
+#define test_signals_after() ((void)0)
 #endif
 
 static void test_tasks_all(void) {
   g_cores = 1;
   RUN(test_told_threads());
   RUN(test_told_signal());
+  RUN(test_signals_after());
   if (!LINUX_HAS_IT) RUN(test_told_tables());
 #ifdef __linux__
   RUN(test_told_library());

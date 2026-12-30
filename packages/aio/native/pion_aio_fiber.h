@@ -2990,9 +2990,10 @@ static void *alt_new(void) {
   return at;
 }
 static void stack_begins(sched *s) { s->alt = alt_new(); }
+/* As long as the system knows of that stack it writes to it for a signal, whoever has the memory by then: so that goes only behind it. What counts is the flag
+ * alone, but without a size that would do for a stack macOS says ENOMEM and keeps it. */
 static void stack_ends(void *alt) {
-  if (alt) sigaltstack(&(stack_t){.ss_flags = SS_DISABLE}, NULL);
-  free(alt);
+  if (alt && !sigaltstack(&(stack_t){.ss_size = ALT_STACK, .ss_flags = SS_DISABLE}, NULL)) free(alt);
 }
 #endif
 /* With `g_watch_lock`: a number that no other thread has, nor had until so many others came. 0: all of them have one. By that a copy of what

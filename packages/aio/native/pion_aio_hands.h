@@ -130,6 +130,10 @@ static void *hand_main(void *v) {
       t_aside = a;
       if (a->as) pion_rc_set_tid(a->as);
       aside_do(a);
+#ifndef _WIN32
+      if (!a->who) say_last("aio: in the child of a `fork` a function came back that a task gave to `io.blocking`, and that task is in the parent alone. "
+                            "End the child in that function, or `fork` outside of `io.blocking`.\n");
+#endif
       if (a->as) pion_rc_set_tid(0);
       t_aside = NULL;
     }

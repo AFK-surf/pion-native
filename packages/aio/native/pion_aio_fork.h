@@ -1,25 +1,31 @@
 /* What a `fork` leaves to the child. A part of `pion_aio.c`, behind all others, since it names the locks of all of them. Not on
  * Windows, which has no `fork`.
  *
- * The child has one thread, the one that forked, and the memory as it was at that moment. A lock that another thread had just then
- * stays locked there for good, and what it guards may be half done. So whoever forks first takes every lock that threads share, in
- * the order of `g_shared`, and lets go of them behind it, in both processes: it is the same thread there, and macOS allows it to
- * nobody else. What other threads have noted under these locks is then taken out in the child, where they are not: threads that
- * rest (`hands_forked`), tasks that wait (`waits_forked`), and what those sleep in (`rings_forked`, `beds_forked`).
+ * The child has one thread, the one that forked, and the memory as it was at that moment. And of all tasks it has one, whoever forked: a
+ * task goes on without the others of its thread, as if each of them had a thread of its own (`held_forked`), and when it is over the
+ * child ends. None of the others is there. So nobody waits for them: a group from before has none left, whoever waits for the end of
+ * one hears that it is over, and an Io has no thread yet and counts nobody (`io_here`, `groups_forked`).
+ *
+ * What it finds in the table is there, too, although macOS copies the memory piece by piece while other threads go on (`unpin`).
+ *
+ * A lock that another thread had just then stays locked there for good, and what it guards may be half done. So whoever forks first
+ * takes every lock that threads share, in the order of `g_shared`, and lets go of them behind it, in both processes: it is the same
+ * thread there, and macOS allows it to nobody else. What others have noted under these locks is then taken out in the child:
+ * threads that rest (`hands_forked`), who waits (`waits_forked`), and what they sleep in (`rings_forked`, `beds_forked`).
  *
  * `g_shared` is the only place where these locks stand, and where their order does: one that is taken while somebody has another
  * comes behind that. A new one has to go in there. One that does not ends the tests where it is first taken (`lock_known`), and so does
  * whoever takes two of them the other way round (`lock_in_order`).
  *
- * The lock of one thing (an Io, a `Channel`, a batch, a thread with tasks) is not among them. Whoever has it just then is not there
- * in the child to let go of it, so the child can count only on what it opens itself. What was open before it can close: of a socket
- * that ends its own share and nothing else, whoever is at it in the parent (`give_back`), while a file that another thread was at
- * just then, one of a pool too, stays open in the child.
+ * The lock of one thing (a `Channel`) is not among them, and whoever has it just then is not there in the child to let go of it. That of
+ * an Io is a new one there. Nor is anybody there who waits at a `Channel`: a value that is sent there goes to that one, and is lost. So the
+ * child can count only on what it opens itself. What was open before it can close: of a socket that ends its own share and nothing else,
+ * whoever is at it in the parent (`give_back`), while a file that another thread was at just then, one of a pool too, stays open in the
+ * child.
  *
  * A ring in which somebody waits (an epoll set, a kqueue) stays with the parent, who alone hears of what ends in it. The child gives
  * back what it has of all of them at once, in here, before anybody can use it: it would write to where the parent prepares its next
- * operation, and take what the parent waits for. So a group that was open before goes on there only until a task has to wait, which
- * ends the child with a message (`wait_failed`), and a batch gives an error. */
+ * operation, and take what the parent waits for. So a batch from before gives an error there. */
 #define KINDS (sizeof g_shared / sizeof *g_shared)
 static const struct { mu *first; size_t n, step; } g_shared[] = {
 #ifdef FIBERS
@@ -49,27 +55,81 @@ static _Atomic int32_t g_forked; /* so many times that was over */
 #define FORK_AT(m) ((void)0)
 #define FORKED() ((void)0)
 #endif
-#ifdef FIBERS
-/* `posted` of the thread as it begins to fork. The others go on meanwhile, and the system copies what is open before it copies the memory: a file that a task is given in between is not open in the
- * child. macOS copies the memory one region after the other, too, so what the child has of a list may lead back into itself. And whoever has woken a task for the pool takes the lock of the `Io`
- * next, of which nobody lets go in the child, and that task wants it as it ends. But what was posted before is whole, and stays: the others only put more in front of it. It is read with all
- * locks taken: only its thread takes from it, but while that one is held up another may take over its tasks, under `g_watch_lock` (`helm_takes`). */
-static fiber *g_posted;
-#endif
 static void fork_before(void) {
   for (size_t k = 0; k < KINDS; k++)
     for (size_t i = 0; i < g_shared[k].n; i++) {
       FORK_AT(shared_at(k, i));
       mu_lock(shared_at(k, i));
     }
-#ifdef FIBERS
-  if (t_sched) g_posted = atomic_load(&t_sched->posted);
-#endif
 }
 static void fork_after(void) {
   for (size_t k = KINDS; k-- > 0;)
     for (size_t i = g_shared[k].n; i-- > 0;) mu_unlock(shared_at(k, i));
   FORKED();
+}
+/* What stays as it was of an Io in the child: how it was opened, what its batches have, and what a fake one is to do. */
+static void io_keeps(io_t *io, const io_t *was) {
+  io->no_ring = was->no_ring;
+  io->strict = was->strict;
+  io->max_threads = was->max_threads;
+  io->cores = was->cores;
+  io->hired = was->hired;
+  io->placed = was->placed;
+  io->nparked = was->nparked;
+  io->fakes = was->fakes;
+  io->order = was->order;
+  io->order_len = was->order_len;
+  io->submitted = was->submitted;
+}
+/* All else that its lock guards, and the lock itself, another thread may have been in the middle of. So it is as in a new one, which has no threads yet and counts nobody. Once for each, whoever comes to
+ * it first. */
+static void io_here(io_t *io) {
+  if (io->child == g_child) return;
+  const io_t was = *io;
+  memset((char *)io + offsetof(io_t, lock), 0, sizeof *io - offsetof(io_t, lock));
+  io_keeps(io, &was);
+  io->child = g_child;
+  mu_init(&io->lock);
+  cv_init(&io->cond);
+  cv_init(&io->work);
+  int32_t more = was.cores > 1 ? was.cores - 1 : 0;
+  atomic_store(&io->nidle, more);
+  for (int32_t i = 0; i < more; i++) atomic_store(&io->hired[i], NULL);
+}
+static void group_here(group *g) {
+  io_t *io = g->io;
+  io_here(io);
+  *g = (group){.io = io, .owner = g->owner, .below = g->below, .outer = g->outer, .canceled = g->canceled};
+  if ((g->next = io->groups)) g->next->prev = g;
+  io->groups = g;
+}
+/* Those that whoever forked had open have no task any more, and the one that it belongs to has no other. */
+static void groups_forked(void) {
+  task *t = t_task;
+  group *in = t ? t->in : t_holds;
+#ifdef FIBERS
+  if (!in && t_helm.held) in = t_helm.held->leaves;
+#endif
+  if (in) {
+    group_here(in);
+    in->live = in->io->active = 1;
+    atomic_store(&in->local, 1);
+  }
+  if (t) {
+    in->tasks = t;
+    in->io->live = 1;
+    t->next = t->prev = NULL;
+    t->waits = NULL;
+  }
+  for (group *g = t_group; g; g = g->below)
+    if (g != in) group_here(g);
+}
+/* `PLAIN`: on macOS it may lie on a tray by now, and that is all that a sanitizer has against it. */
+static PLAIN void task_left(task *t) {
+  wake_left(atomic_exchange(&t->wake_fd, -1));
+#ifdef FIBERS
+  if (t != t_task && t->fib) atomic_store(&t->fib->loose, 0); /* nobody takes it along who sends it something (`fiber_fetch`) */
+#endif
 }
 /* What is open keeps nothing that the parent waits with. On macOS a kqueue does not come along at all, and its number goes to what
  * the child opens next, which must not be closed with the thing that had it. What another thread was just closing is closed here:
@@ -85,11 +145,23 @@ static void things_forked(void) {
       if (over) { fd_close(s); continue; }
       if (kind == K_FILE) continue;
       share(s);
+      line_forked(s);
       s->asked = 0; /* a task that is not here had the turn to ask for all (`turn_wait`) */
     }
     if (over) continue;
-    if (kind == K_TASK) wake_left(atomic_exchange(&((task *)s->p)->wake_fd, -1));
-    if (kind == K_BATCH) batch_left(s->p);
+    if (kind == K_IO) io_here(s->p);
+    if (kind == K_TASK) {
+      task_left(s->p);
+      if (s->p != t_task) atomic_fetch_or(&s->state, CLOSING); /* so whoever wants to wait for its end hears that it is over */
+    }
+    if (kind == K_BATCH) {
+      batch *b = s->p;
+      io_here(b->io);
+      b->prev = NULL;
+      if ((b->next = b->io->batches)) b->next->prev = b;
+      b->io->batches = b;
+      batch_left(b);
+    }
   }
 }
 static void fork_child(void) {
@@ -97,20 +169,8 @@ static void fork_child(void) {
   prints_forked();
 #ifdef FIBERS
   rings_forked();
-  if ((g_watched = t_sched)) {
-    t_sched->next = NULL;
-    atomic_store(&t_sched->posting, 0); /* whoever was about to wake it is not here */
-    atomic_store(&t_sched->posted, g_posted);
-    if (!t_sched->seats) sched_posted(t_sched, NULL); /* nor is who told it of these, and the bell is gone; with `seats` each switch looks */
-    UNASK(t_sched, 0); /* nor does it count here that its turns take long, since no look asks (`may_ask`) */
-#ifdef HELD
-    t_sched->by = NULL; /* nobody looks here, and nobody could go on with these */
-    t_sched->wants = 0;
-#endif
-  }
-#ifdef HELD
-  t_helm.alone = 1;
-#endif
+  held_forked();
+  g_watched = NULL;
   g_watching = 0; /* nobody looks once a second there */
   HAS_AN_IO(0);
   watch_call_begin();
@@ -121,6 +181,7 @@ static void fork_child(void) {
   beds_forked();
 #endif
 #endif
+  groups_forked();
   fork_after();
 }
 static int g_hears_forks;
@@ -243,5 +304,59 @@ int32_t pion_aio_test_hold(int32_t kind, _Atomic int32_t *has) {
   for (size_t i = n; i-- > 0;) mu_unlock((mu *)(void *)(first + i * step));
   while (atomic_load(&g_forked) == before) poll(NULL, 0, 1);
   return 1;
+}
+/* In the child, in front of `fork_child`: as if another thread had just been in the middle of all that it shares with the one that forked, which is that Io (-1: the one whose group it has open), its batches,
+ * and what else hangs at the task. */
+void pion_aio_test_worn(int64_t h);
+void pion_aio_test_worn(int64_t h) {
+  io_t *io = h < 0 ? t_group->io : slot_at(h)->p;
+  const io_t was = *io;
+  (void)(pthread_mutex_trylock)(&io->lock); /* another thread may have it */
+  memset((char *)io + offsetof(io_t, cond), 0xA5, sizeof *io - offsetof(io_t, cond));
+  io_keeps(io, &was);
+  for (int32_t i = 1; i < was.cores; i++) memset(&io->hired[i - 1], 0xA5, sizeof *io->hired);
+  for (batch *b = was.batches, *next; b; b = next) {
+    next = b->next;
+    memset(&b->next, 0xA5, sizeof b->next);
+    memset(&b->prev, 0xA5, sizeof b->prev);
+  }
+  if (!t_task) return;
+#ifdef FIBERS
+  if (t_task->fib) (void)(pthread_mutex_trylock)(&atomic_load(&t_task->fib->on)->mu); /* once for the child and the child of that */
+#endif
+  memset(&t_task->next, 0xA5, sizeof t_task->next);
+  memset(&t_task->prev, 0xA5, sizeof t_task->prev);
+  memset(&t_task->waits, 0xA5, sizeof t_task->waits);
+}
+/* What stands in the table for this one, or, once another thread has closed it: what stood there. NULL: whether one has. */
+int32_t pion_aio_test_slot(int64_t h, void *is, size_t room, int32_t back);
+int32_t pion_aio_test_slot(int64_t h, void *is, size_t room, int32_t back) {
+  slot *s = slot_at(h);
+  const int32_t over = is_closing(s);
+  if (!is) return over;
+  if (room < sizeof *s || (back && !over)) abort();
+  if (back) memcpy((void *)s, is, sizeof *s);
+  else memcpy(is, (void *)s, sizeof *s);
+  return over;
+}
+/* Where that Io is not as this new one; 0: it is, -1: it still knows a thread. */
+int32_t pion_aio_test_unlike(int64_t h, int64_t fresh);
+int32_t pion_aio_test_unlike(int64_t h, int64_t fresh) {
+  io_t is, as;
+  memcpy(&is, slot_at(h)->p, sizeof is);
+  memcpy(&as, slot_at(fresh)->p, sizeof as);
+  for (int32_t i = 1; i < is.cores; i++) if (atomic_load(&is.hired[i - 1])) return -1;
+  is.hired = as.hired;
+  is.child = as.child;
+  for (size_t at = offsetof(io_t, cond); at < sizeof is; at++) if (((char *)&is)[at] != ((char *)&as)[at]) return (int32_t)at;
+  return 0;
+}
+/* So many batches it has; -1: one of them does not lead back to that in front of it. */
+int32_t pion_aio_test_batches(int64_t h);
+int32_t pion_aio_test_batches(int64_t h) {
+  const io_t *io = slot_at(h)->p;
+  int32_t n = 0;
+  for (const batch *b = io->batches, *before = NULL; b; before = b, b = b->next, n++) if (b->prev != before || b->io != io) return -1;
+  return n;
 }
 #endif

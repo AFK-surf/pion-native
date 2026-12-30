@@ -400,7 +400,7 @@ static void sched_share(sched *s) {
   atomic_store(&s->lap.used, full ? 1024 : used < 0 ? 0 : (int32_t)used);
   atomic_store(&s->lap.told, now);
   s->lap.apart = lap > (int64_t)tasks * APART_TURN;
-  if (s->lap.apart && !s->ready && may_ask(s)) sched_ask(s, 0);
+  if (s->lap.apart && !s->ready) sched_ask(s, 0);
   if (lap || (MOVE_ALL() && s->nready >= 2)) sched_even(s, now, lap);
   else s->lap.uneven = 0;
   if (s->lap.give > 0) {

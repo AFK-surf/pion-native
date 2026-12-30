@@ -365,7 +365,8 @@ static int32_t g_sweep_from = 1; /* nothing is open in a slot before it, all tha
 #define FREED(n) ((void)0)
 #define SWEEP_FROM 1
 #endif
-static void destroy(slot *s);
+static void thing_ends(slot *s);
+static void behind_ends(int32_t kind, void *p);
 static void close_handle(int64_t h);
 /* Pion's own, `pion_rt.h`. */
 extern void *pion_alloc_uninit(uint32_t size, uint16_t tag, void (*drop)(void *));
@@ -482,7 +483,9 @@ static void unpin(slot *s) {
   if (!((v + 1) & PINS)) say_last("aio: a slot is let go of that nobody held\n");
 #endif
   if (!(v & CLOSING) || (v & PINS)) return;
-  destroy(s);
+  int32_t kind = atomic_load(&s->kind);
+  void *behind = s->p;
+  if (is_thing(kind)) thing_ends(s);
   uint64_t gen = v >> GEN_AT;
   atomic_store(&s->owner, 0);
   s->p = NULL;
@@ -494,6 +497,9 @@ static void unpin(slot *s) {
     FREED(1);
   }
   mu_unlock(&g_table_lock);
+  /* Behind that lock, which whoever forks has. macOS copies the memory piece by piece while other threads go on, so in the child the
+   * table may be older than what lies behind it: what is open there has to be there all the same. */
+  if (!is_thing(kind)) behind_ends(kind, behind);
 }
 
 static int64_t deadline_of(int64_t ms) {
@@ -523,6 +529,9 @@ typedef struct {
   int32_t active; /* what the groups wait for, including closures still being let go of */
   int32_t no_ring; /* fibers: whoever begins with it gets an epoll set. 1: the kernel gives it no io_uring, 2: only its batches use one (`Auto`); never changes */
   int32_t strict; /* fibers: they run on hired threads alone, and nobody waits for long there who is bound to one, see `pion_aio_held.h` */
+#ifndef _WIN32
+  int32_t child; /* `g_child` when what stands here was true last, see `io_here`. Beside four others, so it takes no room */
+#endif
   group *groups;
   batch *batches;
   _Atomic int32_t nparked; /* in all batches, see `park` */
@@ -631,6 +640,7 @@ struct task {
   batch *waits_in; /* under the Io's lock */
 #endif
   fiber *fib; /* fibers: what runs it */
+  sched *inner; /* its thread's, while it has a group open in which it is no task itself: it waits as the `first` of that. Under the Io's lock */
 };
 /* `t_sched`: of a thread that is in a group of `PION_AIO_FIBERS`. `t_aside`: of one that does something for such a task. */
 #if defined(_WIN32) && defined(FIBERS)
@@ -881,7 +891,7 @@ static void cancel_task(task *t) {
   if (atomic_compare_exchange_strong(&t->cancel, &none, 1) || atomic_load(&t->io->closing)) {
     poke(atomic_load(&t->wake_fd));
 #ifdef FIBERS
-    if (t->fib) fiber_tell(t);
+    fiber_tell(t);
 #endif
 #ifdef _WIN32
     if (t->waits_in) wake_batch(t->waits_in);
@@ -3337,6 +3347,8 @@ static void batch_left(batch *b) {
   wake_left(b->wake_fd);
   b->ep = b->wake_fd = -1;
   b->left = 1;
+  atomic_fetch_sub(&b->io->nparked, b->nparked); /* nobody asks these any more */
+  b->nparked = 0;
 }
 #endif
 
@@ -3351,29 +3363,27 @@ static void fd_close(slot *s) {
   wake_free(bell);
 }
 #endif
-/* What is behind a handle, once nobody uses it. */
-static void destroy(slot *s) {
-  switch (atomic_load(&s->kind)) {
-    case K_IO: io_unref(s->p); break;
-    case K_TASK: {
-      task *t = s->p;
-      wake_free(atomic_load(&t->wake_fd));
-      io_unref(t->io);
-      free(t);
-      break;
-    }
-    case K_BATCH: batch_free_all(s->p); break;
-    default: /* a fake object stays for the test to look at */
-      free(s->first); /* nobody waits any more, but something may be left */
-      if (s->fd < 0) break;
-      if (atomic_load(&s->kind) == K_FILE) gap(38);
+/* What is behind a handle, once nobody uses it. A fake object stays for the test to look at. */
+static void thing_ends(slot *s) {
+  free(s->first); /* nobody waits any more, but something may be left */
+  if (s->fd < 0) return;
+  if (atomic_load(&s->kind) == K_FILE) gap(38);
 #ifdef _WIN32
-      if (atomic_load(&s->kind) == K_FILE) CloseHandle(file_of(s->fd));
-      else socket_end(s);
-      wake_free(atomic_load(&s->bell));
+  if (atomic_load(&s->kind) == K_FILE) CloseHandle(file_of(s->fd));
+  else socket_end(s);
+  wake_free(atomic_load(&s->bell));
 #else
-      fd_close(s);
+  fd_close(s);
 #endif
+}
+static void behind_ends(int32_t kind, void *p) {
+  if (kind == K_IO) io_unref(p);
+  else if (kind == K_BATCH) batch_free_all(p);
+  else {
+    task *t = p;
+    wake_free(atomic_load(&t->wake_fd));
+    io_unref(t->io);
+    free(t);
   }
 }
 
@@ -3413,6 +3423,7 @@ void pion_aio_test_post_gap(int32_t us) { atomic_store(&g_post_gap, us); }
 #include "pion_aio_chan.h"
 #else
 static int slots_find(void) { return 0; }
+#define PLAIN
 #endif
 #include "pion_aio_send.h"
 #include "pion_aio_tasks.h"
@@ -3835,6 +3846,31 @@ void pion_aio_stay(int32_t more) {
   (void)more;
 #endif
 }
+#ifdef FIBERS
+/* This thread runs tasks of `g` from here on: all of them, or with `spare`, which is for `seat_take`, together with others. 0, or why it cannot. */
+static int32_t group_enters(group *g, io_t *io, seat **spare) {
+  int32_t e = io->hired && !(*spare = seat_new(io)) ? -ENOMEM : sched_enter(io->no_ring, 0);
+  if (e) { seat_free(*spare); return e; }
+  g->entered = 1;
+#ifdef HELD
+  if (!*spare) t_sched->tied++;
+  if (t_sched->by) runs_inside()->inside++;
+#endif
+  if (*spare) soon_none(t_sched, io);
+  return 0;
+}
+/* The first task that starts in a group from before a `fork`, in the child: nothing of what its thread had for that is left (`groups_forked`). */
+static int32_t group_anew(group *g) {
+  seat *spare = NULL;
+  int32_t e = group_enters(g, g->io, &spare);
+  if (e || !spare) return e;
+  mu_lock(&g->io->lock);
+  seat_take(g, spare);
+  mu_unlock(&g->io->lock);
+  watch_anew();
+  return 0;
+}
+#endif
 int32_t pion_aio_group_enter(int64_t h) {
   CALL(WAITS);
   slot *s = pin(h, K_IO);
@@ -3846,14 +3882,8 @@ int32_t pion_aio_group_enter(int64_t h) {
   seat *spare = NULL, *own = io->hired && t_sched ? seat_in(t_sched, io) : NULL;
   if (own && own->hired) g->at = own; /* this thread is there for all of them anyway */
   else if (io->mode == PION_AIO_FIBERS && !io->strict) { /* else it has no part in them, see `group_home` */
-    int32_t e = io->hired && !(spare = seat_new(io)) ? -ENOMEM : sched_enter(io->no_ring, 0);
-    if (e) { seat_free(spare); free(g); unpin(s); return e; }
-    g->entered = 1;
-#ifdef HELD
-    if (!spare) t_sched->tied++;
-    if (t_sched->by) runs_inside()->inside++;
-#endif
-    if (spare) soon_none(t_sched, io);
+    int32_t e = group_enters(g, io, &spare);
+    if (e) { free(g); unpin(s); return e; }
   }
 #endif
   io_ref(io);
@@ -4241,7 +4271,7 @@ int64_t pion_aio_task_start(int64_t h, void *run, void *closure, void *place, in
   task *t;
 #ifdef FIBERS
   if (t_group && t_group->io->self == h && t_group->io->mode == PION_AIO_FIBERS) { /* `record_left` takes the pin */
-    int32_t e = t_group->at || t_group->entered ? 0 : group_home(t_group);
+    int32_t e = t_group->at || t_group->entered ? 0 : t_group->io->strict ? group_home(t_group) : group_anew(t_group);
     if (e) return e;
     seat *v = t_group->at;
     int here = !v || (!t_group->apart && v->on == t_sched); /* else others run it, and this thread has no part in that */

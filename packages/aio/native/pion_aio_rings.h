@@ -22,7 +22,7 @@ static int watch_begin(void);
 
 #ifdef __APPLE__ /* a kqueue goes at once, so nobody keeps one */
 static void rings_forked(void) { /* and none comes along into the child, see `things_forked` */
-  for (sched *s = g_watched; s; s = s->next) s->r.fd = s->wake_fd = -1;
+  for (sched *s = g_watched; s; s = s->next) s->wake_fd = -1;
 }
 static void rings_look(void) {}
 static int rings_left(void) { return 0; }
@@ -144,16 +144,11 @@ static void rings_forked(void) {
   g_kept.all = NULL;
   if (t_keeper) keeper_in(t_keeper);
   /* And those in which threads wait. An epoll set is one and the same in both, too: what the child is told of its parent never
-   * hears. From here on the thread has an epoll set that is gone, whatever it had. */
+   * hears. Nobody there uses any of this again (`held_forked`), but who wakes a task that is not there still asks for the bell. */
   for (sched *s = g_watched; s; s = s->next) {
-    if (!RINGLESS(s)) ring_left(&s->r);
-    else if (s->set.fd >= 0) close(s->set.fd); /* else the parent was such a child itself */
-    s->set.fd = -1;
-    s->aio.ctx = 0;
+    if (RINGLESS(s)) close(s->set.fd);
+    else ring_close(&s->r);
     if (s->aio.fd >= 0) close(s->aio.fd);
-    s->aio.fd = -1;
-    s->aio.armed = s->aio.inflight = s->aio.room = 0;
-    s->aio.failed_at = 0;
     wake_left(s->wake_fd);
     s->wake_fd = -1;
   }

@@ -462,7 +462,8 @@ static void seat_take(group *g, seat *spare) {
   }
   if (!v->hired) v->groups++;
   g->at = v;
-  g->root = g->owner ? g->owner->in->root : v;
+  g->root = g->owner ? g->owner->in->root : NULL;
+  if (!g->root) g->root = v; /* and in the child of a `fork` whoever forked is in a group without one */
 }
 /* 1: `seat_call` is due, without the lock. The guest that is left may take what was woken from here on (`takes_woken`). */
 static AWAY int seat_leave(group *g) { /* behind the group's wait */

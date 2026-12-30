@@ -278,7 +278,7 @@ static void turn_noted(sched *s) { /* when the one that begins now did */
 /* The turn that begins now is measured in any case, though most may be short here: it is that of one which took long the last time. */
 static void turn_begins(sched *s) {
   turn_noted(s);
-  if (!ARE_LONG(s) && may_ask(s)) UNASK(s, LONG_TURNS + TURN - 1); /* so only the next look does it, see `sched_turn` */
+  if (!ARE_LONG(s)) UNASK(s, LONG_TURNS + TURN - 1); /* so only the next look does it, see `sched_turn` */
 }
 /* The same for one of which nobody knows that it takes long (`doubts`). Unless it does, all goes on as while turns are short: else two that wake each other and compute for 0.1 ms would go in front of the line
  * `IN_A_ROW` times, not each other time. So the next look only asks whether it did. */
@@ -293,7 +293,6 @@ static int turn_lasts(const sched *s) { return s->turn_at == s->switches && turn
 /* The running task lets the others go first since its turn took long, as it saw by itself, and that began at `from` at the latest. So it is measured, and the kernel is asked, as
  * where `soon_seen` finds that. But that one looks at all turns, and beside many quick ones it finds nothing, or tells in the middle of this very turn, which nobody saw begin. */
 static AWAY void turn_lasted(sched *s, int64_t from) {
-  if (!may_ask(s)) return;
   if (s->switches > s->turn_at) { /* else it is known when it began */
     s->owes = 0;
     s->turn_at = s->switches;

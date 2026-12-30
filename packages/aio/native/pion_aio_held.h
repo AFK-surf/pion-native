@@ -521,6 +521,31 @@ static JUMP PLAIN void held_over(void) {
   fiber_jump(&k->at, &t_helm.rest);
   fiber_landed(); /* as another task, which got this stack */
 }
+#ifndef _WIN32
+/* In the child of a `fork` it was the last one there, and the process ends with it, as with the last of its threads. */
+static AWAY _Noreturn void held_last(void) {
+  held_ends();
+  gate_closes(0);
+  exit(0);
+}
+/* Whoever forked goes on in the child without the others, as one that is held, only that they are nowhere (`alone`). What the thread had for them stays where it is:
+ * a channel may know it for its owner (`own_sort`), and one that waits for something still leads there. */
+static void held_forked(void) {
+  helm *h = &t_helm;
+  sched *s = t_sched;
+  if (s) {
+    if (s->cur != &s->first) {
+      helm_parts(h, s);
+      h->may = 1;
+      t_holds = NULL;
+    }
+    t_sched = NULL;
+    gate_closes(0);
+  }
+  if (h->held) h->held->waited = 0; /* it is in no list of theirs any more (`here`), whose lock another thread may have had */
+  h->alone = 1;
+}
+#endif
 /* The running task is bound to this thread and about to wait. 0: the others are at another thread from here on, and it waits as a thread
  * does. 1: they have to stay, and it waits among them. Only `strict` (`Auto` + `Fibers`, always epoll on Linux) calls this. */
 static AWAY int helm_give(void) {

@@ -2411,8 +2411,7 @@ static void test_held_fork(void) {
   pion_aio_group_exit();
   IS(pion_aio_shutdown(io), 0);
 }
-/* One that is bound may make as many calls there as it likes, as long as none has to wait: no look asks the kernel, which would end the child. And where it still has others
- * (`beside`: one that can always go on) no thread is called for these, which would end it once that one had to wait: they have their turns. */
+/* So may one that is bound, as often as it likes. It has nobody there whom it would have to give away before it waits, not even one that could always go on in the parent (`beside`): no thread is called. */
 static void calls_in_child(void) {
   int64_t gave = pion_aio_test_took(2);
   for (int i = 0; i < 1000; i++) {
@@ -2420,7 +2419,8 @@ static void calls_in_child(void) {
     IS(pion_aio_write_at(g_beside.io, g_beside.file, 0, "x", 1), 0);
     IS(pion_aio_check(g_beside.io), 0);
   }
-  files_there(g_beside.io);
+  IS(pion_aio_sleep(g_beside.io, 1), 0);
+  files_there(g_beside.io, 0);
   IS(pion_aio_test_took(2), gave);
 }
 static void forks_bound(fjob *j) {
@@ -3851,6 +3851,13 @@ static void test_held_alone(void) {
   pion_aio_test_takes(1);
   IS(pion_aio_shutdown(io), 0);
 }
+/* One that keeps its thread to itself opens a group of another `Io` there, and is a stranger to its tasks (`pion_aio_abroad_test.h`). */
+static void test_held_abroad(int32_t cores) {
+  int64_t io = (pion_aio_open)(PION_AIO_FIBERS, 100, cores);
+  CHECK(io > 0);
+  for (int what = FOR_TIME; what < FOR_ALL; what++) test_abroad(io, PION_AIO_AUTO, what);
+  IS(pion_aio_shutdown(io), 0);
+}
 /* Split into balanced parts so parallel `is_mine` workers share `held` instead of one running all of it alone. */
 static void test_held_1(void) {
   int fds = count_fds(), handles = pion_aio_test_open_handles();
@@ -3915,6 +3922,8 @@ static void test_held_3(void) {
   RUN(test_held_beside());
   RUN(test_held_own(1));
   RUN(test_held_own(3));
+  RUN(test_held_abroad(1));
+  RUN(test_held_abroad(3));
   ALWAYS(test_held_releases(1));
   ALWAYS(test_held_releases(3));
   RUN(test_held_between(0));

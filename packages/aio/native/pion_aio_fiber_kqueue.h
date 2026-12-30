@@ -80,7 +80,7 @@ static void ring_ask(sched *s, int64_t wait) {
     if (n >= 0) r->nchanges = 0;
   }
   if (e && e != EINTR) { /* one of the changes was refused: then the kernel went no further */
-    if (!r->nchanges || r->fd < 0) wait_failed("kqueue", OWN_ERRNO);
+    if (!r->nchanges) wait_failed("kqueue", OWN_ERRNO);
     while (r->nchanges) { /* one by one, and whoever is told of one takes back its other one */
       event one = r->changes[--r->nchanges];
       int k;
@@ -127,7 +127,7 @@ static AWAY int32_t fiber_poll_with(int bell, int fd, short events, int64_t dead
   for (; r->nchanges + 2 > MOST_CHANGES; asked = 1) sched_ask(s, 0);
   /* A cancel from another thread that was told of up there found nothing of this task under way. A wake cannot have come:
    * whoever waits for others stops in `fiber_stop` alone, and never asks before. */
-  if (asked && !me->firm && me->of && (atomic_load(&me->of->cancel) == 1 || atomic_load(&me->of->io->closing))) return -ECANCELED;
+  if (asked && !me->firm && is_told(s, me)) return -ECANCELED;
   fd_on(r, me, &me->w.fds[0], fd, (events & POLLOUT) != 0);
   if (bell >= 0) fd_on(r, me, &me->w.fds[1], bell, 0);
   gap(12);

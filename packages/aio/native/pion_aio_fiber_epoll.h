@@ -32,7 +32,7 @@ void pion_aio_test_no_pwait2(int32_t yes) { atomic_store(&g_no_pwait2, yes); }
 #endif
 
 static void epoll_close(epoll_set *e) {
-  if (e->fd >= 0) close(e->fd); /* else this is the child of a `fork`, see `rings_forked` */
+  close(e->fd);
   for (int i = 0; i < CHUNKS; i++) if (e->places[i]) munmap(e->places[i], CHUNK * sizeof(in_set));
 }
 static int32_t epoll_open(sched *s) {
@@ -184,7 +184,6 @@ static AWAY int32_t epoll_poll(int fd, short events, slot *of, int64_t deadline)
     e = epoll_put(s->set.fd, fd, EPOLLIN | EPOLLOUT | EPOLLRDHUP, h);
     if (!e && bell >= 0) e = epoll_put(s->set.fd, bell, EPOLLIN | EPOLLOUT, h); /* so whoever waits to send hears it, too */
     bell_out(of, held);
-    if (e && s->set.fd < 0) wait_failed("epoll", -e);
     if (e) return e;
     at->of = h * IN_VAIN;
   }

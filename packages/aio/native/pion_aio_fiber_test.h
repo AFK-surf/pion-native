@@ -3744,6 +3744,13 @@ static int64_t soft(int64_t io, chan *c, int sends, int64_t *v) {
   }
 }
 static void softly(fjob *j) { int64_t v = 7; j->got = soft(j->io, j->in, j->limit, &v); }
+static void softly_after_one(fjob *j) {
+  while (!j->id) nap(1); /* on a thread of its own it may be faster */
+  pion_aio_task_cancel(j->id);
+  softly(j);
+  IS(j->got, PION_AIO_E_CANCELED);
+  softly(j);
+}
 static void test_soft_handed_on(int64_t io, int sends) {
   chan *c = CHAN(1);
   fjob j[2] = {{.f = softly, .io = io, .in = c, .limit = sends, .got = 2}, {.f = softly, .io = io, .in = c, .limit = sends}};
@@ -3813,17 +3820,19 @@ static void test_soft(int64_t io) {
   }
   pion_aio_test_move_all(0);
   pion_aio_test_gap(NULL);
-  /* Nobody sends: the end of the `Io` ends the wait, and so does that of the channel. */
+  /* Nobody sends: the end of the `Io` ends the wait, also of one that was told of a cancel before, and so does that of the channel. */
   chan *c = CHAN(1);
   int64_t other = io_open(4);
-  fjob j = {.f = softly, .io = other, .in = c};
+  fjob j = {.f = softly, .io = other, .in = c}, after = {.f = softly_after_one, .io = other, .in = c};
   pthread_t t;
   IS(pion_aio_group_enter(other), 0);
   fgo(&j);
+  fgo(&after);
   CHECK(!pthread_create(&t, NULL, shuts_soon, &other));
   pion_aio_group_exit();
   CHECK(!pthread_join(t, NULL));
   CHECK(j.got == PION_AIO_E_CANCELED || j.got == PION_AIO_E_CLOSED);
+  IS(after.got, PION_AIO_E_CLOSED);
   j = (fjob){.f = softly, .io = io, .in = c};
   IS(pion_aio_group_enter(io), 0);
   fgo(&j);
@@ -5186,6 +5195,7 @@ static void test_fiber_gives_back(void) {
   CHECK(memory_taken() - memory < MUCH);
 }
 #include "pion_aio_own_test.h"
+#include "pion_aio_abroad_test.h"
 #include "pion_aio_release_test.h"
 /* in `pion_aio_led_test.h` */
 static void test_led_guests(int64_t io);
@@ -5333,6 +5343,7 @@ static void test_fibers_part(int part) {
     RUN(test_own(io));
     RUN(test_own_outside(io));
     RUN(test_own_body(io));
+    test_abroad_all(io);
     RUN(test_fiber_scope(io));
     if (!g_again) RUN(test_fiber_scope_shared(io));
     RUN(test_fiber_batches(io));
@@ -7762,6 +7773,7 @@ static void test_cores_all_1(int64_t io) {
   test_sends(io, FIBER);
   RUN(test_soft(io));
   ALWAYS(test_chan_answers(io));
+  test_abroad_all(io);
 }
 static void test_cores_all_2(int64_t io) {
   if (g_again) return; /* the rest is among the tasks themselves */

@@ -312,37 +312,15 @@ static AWAY void park_on(shard *h, parked *p, const void *at, int32_t what, cv *
   atomic_fetch_add_explicit(&h->waiting, 1, memory_order_acq_rel);
 }
 #ifndef _WIN32
-/* In the child of a `fork`: tasks of other threads wait no longer. One of them would be woken, use that for nothing, and all
- * behind it would sleep for ever. So the first one that is left at a lock looks for itself: whoever was on its way to that, or had let go
- * of it and was about to call somebody, may be gone, too. */
+/* In the child of a `fork` nobody waits: one of them would be woken, use that for nothing, and all behind it would sleep for ever. */
 static void waits_forked(void) {
-  if (t_sched) atomic_store(&t_sched->called, 0), atomic_store(&t_sched->wave.of, 0);
   for (int i = 0; i < SHARED; i++) {
     if (!atomic_load(&g_shards[i].waiting)) continue;
-    for (int j = 0; j < QUEUES; j++) for (parked **r = &g_queues[i][j]; *r;) {
-      int32_t n = 1, stay = 0;
-      for (parked *p = (*r)->next; p != *r; p = p->next) n++;
-      for (parked *p = *r, *next; n--; p = next) {
-        next = p->next;
-        if (!p->f || atomic_load(&p->f->on) != t_sched) { ring_drop(r, p); continue; }
-        stay = 1;
-        p->with = NULL; /* and nobody counts as called any more */
-        p->waved = 0;
-      }
-      parked *p = *r;
-      if (!stay) continue; /* that is the next one, if there is any */
-      if (p->what == TO_LOCK) {
-        if (!p->woken) fiber_resume(p->f);
-        p->woken = 1;
-        p->called = now_ns();
-        p->line.comes = p;
-        p->line.next = p->next != p ? p->next : NULL;
-        p->line.over = NULL;
-        line_known(&g_shards[i], p, 1);
-      }
-      r = &p->beside;
-    }
+    memset(g_queues[i], 0, sizeof g_queues[i]);
+    atomic_store(&g_shards[i].waiting, 0);
+    atomic_store(&g_shards[i].sure, 0);
   }
+  atomic_store(&g_sure, 0);
 }
 #endif
 /* Whether somebody woke it: then it has to use that, or tell the next one. */
@@ -434,6 +412,8 @@ int32_t pion_aio_test_owned(void);
 int32_t pion_aio_test_owned(void) { return atomic_load(&g_owned); }
 #endif
 QUICK int owned_drop(const void *at, const void *by) { return atomic_load(&g_owned) && owned_take(at, by); }
+/* It is no task, but what the thread did before it had some. */
+static int is_first(const fiber *f) { return t_sched && f == &t_sched->first; }
 /* A task with a tid of its own is the only one that can get -1 for its lock. With the thread's tid, a lock
  * without a mark belongs to the thread itself, even across a group or from before the first Io. `f` runs here. */
 static int mutex_ours(const void *m, const fiber *f) {
@@ -441,7 +421,7 @@ static int mutex_ours(const void *m, const fiber *f) {
   shard *h = shard_of(m);
   lock_soon(&h->mu);
   owned *x = owned_find(h, m);
-  int mine = x ? x->by == f : f == &t_sched->first;
+  int mine = x ? x->by == f : is_first(f);
   pthread_mutex_unlock(&h->mu);
   return mine;
 }
@@ -884,7 +864,7 @@ static AWAY int64_t mutex_inside(void *m) {
 /* Whoever it is: the thread itself, a task that is over and lets go of what it had, or one that did not get it at once. */
 static AWAY int64_t mutex_any(void *m) {
   fiber *f = runs_now();
-  if (f && !f->as && f != &t_sched->first) return mutex_marked(m, f);
+  if (f && !f->as && !is_first(f)) return mutex_marked(m, f);
 #ifdef HELD
   if (f && f->inside) return mutex_inside(m); /* what goes with it may open a group as well */
 #endif
@@ -912,7 +892,7 @@ int64_t __wrap_pion_mutex_lock(void *m) {
 static AWAY void mutex_leaves(void *m) {
   fiber *f = runs_now();
   if (f && f->as) __atomic_store_n(&f->stays, f->stays - 1, __ATOMIC_RELAXED); /* `helm_seen` may read it just then */
-  else if (f && f != &t_sched->first) owned_take(m, f);
+  else if (f && !is_first(f)) owned_take(m, f);
 }
 QUICK void mutex_leaving(void *m) {
   fiber *f = runs_task();

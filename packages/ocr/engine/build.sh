@@ -97,10 +97,36 @@ case "$TARGET" in
     CMAKE_ARGS="$CMAKE_ARGS -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ -DCMAKE_POSITION_INDEPENDENT_CODE=ON"
     ;;
   windows-x86_64)
-    CXX="x86_64-w64-mingw32-g++-posix"
-    AR_TOOL="x86_64-w64-mingw32-ar"
-    EXTRA_CXXFLAGS="$EXTRA_CXXFLAGS -D_WIN32_WINNT=0x0601"
-    CMAKE_ARGS="$CMAKE_ARGS -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc-posix -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++-posix -DCMAKE_C_FLAGS=-D_WIN32_WINNT=0x0601 -DCMAKE_CXX_FLAGS=-D_WIN32_WINNT=0x0601"
+    # Build native MSVC UCRT ABI (x86_64-pc-windows-msvc) for compatibility with PION_WIN_ABI=msvc.
+    # Cross-compiling from Linux/macOS requires XWIN_SDK (CRT + WinSDK headers from `xwin splat`);
+    # on native Windows under an MSVC Developer Prompt, clang/clang++ uses the active VS SDK.
+    CLANG_BIN=${CLANG:-clang}
+    CLANGXX_BIN=${CLANGXX:-clang++}
+    AR_TOOL=$(command -v llvm-ar 2>/dev/null || command -v ar)
+    RANLIB_TOOL=$(command -v llvm-ranlib 2>/dev/null || command -v ranlib)
+    WIN_MSVC_FLAGS="-D_WIN32_WINNT=0x0601 -D_CRT_SECURE_NO_WARNINGS -DNOMINMAX -fms-compatibility -fms-extensions"
+    if [ -n "${XWIN_SDK:-}" ]; then
+      # Use -idirafter so Clang's builtin SIMD headers (<immintrin.h>) take precedence over MSVC CRT.
+      WIN_MSVC_FLAGS="$WIN_MSVC_FLAGS -idirafter $XWIN_SDK/crt/include -idirafter $XWIN_SDK/sdk/include/ucrt -idirafter $XWIN_SDK/sdk/include/um -idirafter $XWIN_SDK/sdk/include/shared"
+    fi
+    cat >"$WORK/win-msvc-toolchain.cmake" <<EOF
+set(CMAKE_SYSTEM_NAME Windows)
+set(CMAKE_SYSTEM_PROCESSOR AMD64)
+set(CMAKE_C_COMPILER $CLANG_BIN)
+set(CMAKE_CXX_COMPILER $CLANGXX_BIN)
+set(CMAKE_C_COMPILER_TARGET x86_64-pc-windows-msvc)
+set(CMAKE_CXX_COMPILER_TARGET x86_64-pc-windows-msvc)
+set(CMAKE_AR $AR_TOOL)
+set(CMAKE_RANLIB $RANLIB_TOOL)
+set(CMAKE_RC_COMPILER /bin/true)
+set(CMAKE_MT /bin/true)
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+set(CMAKE_C_FLAGS_INIT "$WIN_MSVC_FLAGS")
+set(CMAKE_CXX_FLAGS_INIT "$WIN_MSVC_FLAGS")
+EOF
+    CXX="$CLANGXX_BIN --target=x86_64-pc-windows-msvc"
+    EXTRA_CXXFLAGS="-O3 -DNDEBUG -std=c++11 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections $WIN_MSVC_FLAGS"
+    CMAKE_ARGS="$CMAKE_ARGS -DCMAKE_TOOLCHAIN_FILE=$WORK/win-msvc-toolchain.cmake -DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY="
     ;;
   *)
     echo "unsupported target: $TARGET" >&2
@@ -121,15 +147,19 @@ P="$OUT/pkg/ocr-$TARGET"
 rm -rf "$P"
 mkdir -p "$P/lib" "$P/licenses"
 
+NCNN_LIB="$WORK/install/lib/libncnn.a"
+[ -f "$NCNN_LIB" ] || NCNN_LIB="$WORK/install/lib/ncnn.lib"
+[ -f "$NCNN_LIB" ] || { echo "missing installed ncnn archive under $WORK/install/lib" >&2; exit 1; }
+
 case "$OS" in
   macos|ios)
-    libtool -static -o "$P/lib/libocr_engine.a" "$WORK/engine.o" "$WORK/install/lib/libncnn.a"
+    libtool -static -o "$P/lib/libocr_engine.a" "$WORK/engine.o" "$NCNN_LIB"
     ;;
   *)
     cat >"$WORK/merge.mri" <<EOF
 CREATE $P/lib/libocr_engine.a
 ADDMOD $WORK/engine.o
-ADDLIB $WORK/install/lib/libncnn.a
+ADDLIB $NCNN_LIB
 SAVE
 END
 EOF

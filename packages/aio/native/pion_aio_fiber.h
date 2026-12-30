@@ -1529,6 +1529,15 @@ int32_t pion_aio_test_long(int32_t now) {
   if (now) { SHARE_AT(t_sched, 0); UNASK(t_sched, LONG_TURNS); }
   return n;
 }
+/* As `soon_seen` looks at it, for a test with a clock of its own: it is told so where it had fewer than 64 turns since `had`. What comes back: as many as it had now. Whoever computes just then may
+ * have a lock, and would give its thread away in a call that may wait. */
+int32_t pion_aio_test_seen(int32_t had);
+int32_t pion_aio_test_seen(int32_t had) {
+  CALL_HERE();
+  const int32_t now = (int32_t)t_sched->switches;
+  if (now - had < 64) { SHARE_AT(t_sched, 0); UNASK(t_sched, LONG_TURNS); }
+  return now;
+}
 /* And how many turns it measured since it had to doubt that they are quick (`doubts`). */
 int32_t pion_aio_test_doubted(void);
 int32_t pion_aio_test_doubted(void) {
@@ -1946,6 +1955,7 @@ static int rings_left(void) { return 0; }
  * stop, and nobody looks for something to do, nobody but this thread is there to see it. And no thread knows by itself that its turns take long
  * by now (`soon_seen`). */
 #define HELD_MOST 20000000 /* ns */
+#define A_SECOND INT64_C(1000000000)
 static _Atomic int32_t g_brisk;
 static pthread_cond_t g_watch_call = PTHREAD_COND_INITIALIZER;
 static int64_t g_watch_next; /* the next of these, and never sooner: a thread that waits for the kernel again and again would else call it each time */
@@ -1991,7 +2001,8 @@ static _Atomic int g_has_an_io;
 static _Thread_local int32_t t_watches; /* this thread is that of `stall_watch` */
 #define WATCHES() (t_watches = 1)
 /* From here on that thread sleeps for so long, instead of a second, while nobody has anything to do. */
-static _Atomic int64_t g_second = 1000000000;
+static _Atomic int64_t g_second = A_SECOND;
+AS_WIDE(A_SECOND, g_second);
 #define SECOND() atomic_load(&g_second)
 void pion_aio_test_second(int64_t ns);
 void pion_aio_test_second(int64_t ns) {
@@ -2044,7 +2055,7 @@ int32_t pion_aio_test_look_told(void) {
 #define LOOKS_NOW() ((void)0)
 #define HAS_AN_IO(is) ((void)0)
 #define WATCHES() ((void)0)
-#define SECOND() 1000000000
+#define SECOND() A_SECOND
 #endif
 /* With `g_watch_lock`: until then, or until something changed. `soon`: only until its next look, which on macOS and Windows it does not
  * sleep past (`poll_until`, `timer_new`). There nobody can call it meanwhile, and nobody needs to: that it has to look so often is what it would

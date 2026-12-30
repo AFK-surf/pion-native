@@ -280,7 +280,7 @@ static AWAY void line_known(const shard *h, const parked *first, int gone) {
 #else
 #define line_known(h, first, gone) ((void)0)
 #endif
-#define FAIR_EACH 500000 /* ns, see "Who gets it next" */
+#define FAIR_EACH INT64_C(500000) /* ns, see "Who gets it next" */
 #ifdef PION_AIO_TESTING
 static _Atomic int64_t g_fair_each = FAIR_EACH, g_locks_seen; /* it is odd during a look */
 static _Atomic int32_t g_looks_at_locks = 1;
@@ -291,6 +291,7 @@ void pion_aio_test_fair(int64_t each, int32_t looks) { /* `looks`: whether `stal
   for (int64_t n = atomic_load(&g_locks_seen); !looks && n % 2 && atomic_load(&g_locks_seen) == n;) pause_us(20);
 }
 #define LOOKS_AT_LOCKS() atomic_load(&g_looks_at_locks)
+AS_WIDE(FAIR_EACH, g_fair_each);
 #undef FAIR_EACH
 #define FAIR_EACH atomic_load(&g_fair_each)
 #else
@@ -483,11 +484,11 @@ static AWAY int mutex_looks(void *m, int64_t *v) {
  *
  * `pion_aio_lock_model.py` goes through every order of all this. Before there are tasks there is no line (`g_in_line`), and a thread that has begun to wait by then does so
  * in the runtime's own, that once. */
-#define LOCK_COMES 50000    /* ns: who was called is there by then, unless its thread is at something else for long */
-#define LOCK_KEPT 1000000   /* for so long the lock is kept from everybody for one that is there at once. For any other one it is `LOCK_COMES`, after the first time in vain. Then twice as long each time, */
-#define LOCK_MOST 128000000 /* until it is as long as that */
-#define LOCK_STAYS 1000000  /* one that came late looks on for so long until it has it (`mutex_stays`) */
-#define LOCK_LOOKS 50000    /* and a thread without tasks looks for itself after so long, then after twice as long (`thread_gets`) */
+#define LOCK_COMES INT64_C(50000)   /* ns: who was called is there by then, unless its thread is at something else for long */
+#define LOCK_KEPT INT64_C(1000000)  /* for so long the lock is kept from everybody for one that is there at once. For any other one it is `LOCK_COMES`, after the first time in vain. Then twice as long each time, */
+#define LOCK_MOST 128000000         /* until it is as long as that */
+#define LOCK_STAYS INT64_C(1000000) /* one that came late looks on for so long until it has it (`mutex_stays`) */
+#define LOCK_LOOKS INT64_C(50000)   /* and a thread without tasks looks for itself after so long, then after twice as long (`thread_gets`) */
 #ifdef PION_AIO_TESTING
 enum { AT_COMES, AT_KEPT, AT_STAYS, AT_LOOKS, LOCK_TIMES };
 static const int64_t lock_times[LOCK_TIMES] = {LOCK_COMES, LOCK_KEPT, LOCK_STAYS, LOCK_LOOKS};
@@ -497,6 +498,10 @@ void pion_aio_test_lock_times(int64_t comes, int64_t kept, int64_t stays, int64_
   int64_t to[LOCK_TIMES] = {comes, kept, stays, looks};
   for (int i = 0; i < LOCK_TIMES; i++) atomic_store(&g_lock_times[i], to[i] < 0 ? lock_times[i] : to[i]);
 }
+AS_WIDE(LOCK_COMES, g_lock_times[AT_COMES]);
+AS_WIDE(LOCK_KEPT, g_lock_times[AT_KEPT]);
+AS_WIDE(LOCK_STAYS, g_lock_times[AT_STAYS]);
+AS_WIDE(LOCK_LOOKS, g_lock_times[AT_LOOKS]);
 #undef LOCK_COMES
 #define LOCK_COMES atomic_load(&g_lock_times[AT_COMES])
 #undef LOCK_KEPT

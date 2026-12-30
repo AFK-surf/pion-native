@@ -3841,9 +3841,9 @@ static void goes_as_of_several(fjob *j) {
   pion_aio_test_its_from(from);
   test_soft_turns(j->io);
 }
-static void test_held_alone(void) {
+static void held_alone(void (*f)(fjob *), int nth) { /* one thread has all that `f` does */
   int64_t io = held_open(1);
-  fjob j = {.f = goes_as_of_several, .io = io};
+  fjob j = {.f = f, .io = io, .nth = nth};
   pion_aio_test_takes(0); /* the clock of the test is that thread's */
   IS(pion_aio_group_enter(io), 0);
   fgo(&j);
@@ -3851,6 +3851,16 @@ static void test_held_alone(void) {
   pion_aio_test_takes(1);
   IS(pion_aio_shutdown(io), 0);
 }
+static void test_held_alone(void) { held_alone(goes_as_of_several, 0); }
+#ifdef __linux__
+static int g_otherwise;
+static void goes_on_late(fjob *j) { g_otherwise += late_otherwise(j->io, j->nth / 2, j->nth % 2, 1); }
+static void test_held_how_late(void) { /* each at a thread of its own, since what was there before counts for a while */
+  g_otherwise = 0;
+  for (int k = 0; k < 2 * PROGRAMS; k++) if (g_programs[k / 2].most[1][0]) held_alone(goes_on_late, k);
+  IS(g_otherwise, 0);
+}
+#endif
 /* One that keeps its thread to itself opens a group of another `Io` there, and is a stranger to its tasks (`pion_aio_abroad_test.h`). */
 static void test_held_abroad(int32_t cores) {
   int64_t io = (pion_aio_open)(PION_AIO_FIBERS, 100, cores);
@@ -4034,6 +4044,9 @@ static void test_held_7(void) {
     RUN(test_held_rested(1));
     RUN(test_held_from_rest(BEHIND_A_NAP, 0));
     if (!TSAN) RUN(test_held_alone());
+#ifdef __linux__
+    if (!TSAN) RUN(test_held_how_late());
+#endif
     for (int from = FROM_THE_START; from <= ONCE_OFF; from++) RUN(test_held_from_rest(from, 1));
 #if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
 #ifndef _WIN32

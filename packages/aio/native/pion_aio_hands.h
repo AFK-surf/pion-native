@@ -47,6 +47,7 @@ static int helm_takes(const sched *whose, int64_t call, int needs_ring);
 #endif
 #ifdef PION_AIO_TESTING
 static _Atomic int64_t g_hands_ns = HANDS_REST;
+AS_WIDE(HANDS_REST, g_hands_ns);
 static _Atomic int32_t g_hands_made;
 #define HANDS_NS() atomic_load(&g_hands_ns)
 /* How many rest, and how many there ever were. `ms`: from now on they rest that long, below 0 as they do. With 0 none does, not even until it has

@@ -141,6 +141,24 @@ aio_one() { # flags... (`variant`, `bin` and `log` are those of `run_one`)
     return 1
   fi
 }
+
+# And as programs have it, without what is there for the tests. Most of this only waits, so the four go side by side.
+aio_plain() {
+  set -- -std=c11 -Og -g1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror
+  # shellcheck disable=SC2046 # word-split flag lists on purpose
+  $CC "$@" "$ROOT/packages/aio/native/pion_aio.c" "$ROOT/packages/aio/native/pion_aio_plain_test.c" "$ROOT/packages/aio/bench/rt.c" \
+    $(libs_for aio) -o "$WORK/aio_plain" && release_slot || return 1
+  plain_pids=""
+  for tasks in fibers auto; do
+    for cores in 1 2; do
+      ASAN_OPTIONS=detect_leaks=0 "$WORK/aio_plain" $tasks $cores & # that runtime frees nothing
+      plain_pids="$plain_pids $!"
+    done
+  done
+  plain_rc=0
+  for pid in $plain_pids; do wait "$pid" || plain_rc=1; done
+  return "$plain_rc"
+}
 # }}}
 run_test() { # pkg command...
   # {{{ updater_sys
@@ -883,7 +901,7 @@ suite_env() {
 # Keep each arm on one line so `script_for` drops it for every other package.
 pkg_env() {
   case "$1" in
-    aio) echo "uring=${PION_AIO_REQUIRE_URING:-}" ;;
+    aio) echo "uring=${PION_AIO_REQUIRE_URING:-}"; cat bench/rt.c ;; # `aio_plain`
     audio_loopback) [ "$OS" = Darwin ] || dpkg_vers 'libpulse0*' ;;
     audio_out) [ "$OS" = Darwin ] || dpkg_vers 'libpulse0*' 'libasound2*' ;;
     # shellcheck disable=SC2086 # word-split $FFMPEG_LIBS on purpose
@@ -1136,6 +1154,11 @@ if has fs_ops; then
   submit fs_ops piece "$WORK/fs_ops_no_watch.o2" fs_ops_no_watch
 fi
 # }}}
+# {{{ aio
+if [ "$OS" = Linux ] && has aio; then # it is the same C on macOS
+  submit aio piece "$WORK/aio_plain.asan" aio_plain
+fi
+# }}}
 for pkg in $PKGS; do
   case "$pkg" in
     udp|sqlite|opus|gpu) continue ;;
@@ -1168,6 +1191,11 @@ fi
 # {{{ fs_ops
 if has fs_ops; then
   summarize "$WORK/fs_ops_no_watch" "fs_ops no-watch" "a platform without a watcher says Unsupported"
+fi
+# }}}
+# {{{ aio
+if [ "$OS" = Linux ] && has aio; then
+  summarize "$WORK/aio_plain" "aio plain" "nothing undefined without what is there for the tests"
 fi
 # }}}
 if [ -n "${ios_count:-}" ]; then

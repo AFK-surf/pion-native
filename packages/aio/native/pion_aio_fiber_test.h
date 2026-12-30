@@ -2575,15 +2575,14 @@ static void test_fiber_order(void) {
 }
 /* While turns take long each is measured by itself (`turn_ends`). Who goes in front then shows in the rows: so many turns `n` tasks in a ring, each of which wakes
  * the next one, have before each turn of one more that stands in line. The clock goes by the turns, and `has_it_for` looks at it every 20 ms, as `stall_watch` does. */
-int32_t pion_aio_test_long(int32_t now), pion_aio_test_ready(void);
+int32_t pion_aio_test_long(int32_t now), pion_aio_test_seen(int32_t had), pion_aio_test_ready(void);
 void pion_aio_test_quick(int32_t yes);
 enum { ROWS = 60, LOOK = 32 };
 static struct way { int ring, odd, from, odds, line, late; } g_way; /* us: a turn of the ring, but from that turn on so many take `odd`; one of the one in line, but `late` in row 20 */
-static struct { int turns, row, rows[ROWS], over, looks, told; int64_t looked, had; } g_rows;
+static struct { int turns, row, rows[ROWS], over, looks, told, had; int64_t looked; } g_rows;
 static void has_it_for(int us) {
-  int64_t now = pion_aio_test_now((int64_t)us * 1000), had = pion_aio_test_switches();
-  for (; !g_rows.told && now - g_rows.looked >= 20000000; g_rows.looked += 20000000, g_rows.had = had)
-    if (had - g_rows.had < 64) pion_aio_test_long(1);
+  int64_t now = pion_aio_test_now((int64_t)us * 1000);
+  for (; !g_rows.told && now - g_rows.looked >= 20000000; g_rows.looked += 20000000) g_rows.had = pion_aio_test_seen(g_rows.had);
 }
 static void in_a_ring(fjob *j) {
   int64_t v;

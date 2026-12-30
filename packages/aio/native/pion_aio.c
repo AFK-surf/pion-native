@@ -96,6 +96,8 @@ extern _Thread_local FILE *pion_aio_test_log;
 #else
 #define SAY_TO stderr
 #endif
+/* Whatever a test may set to something else is as wide as what the library has there without tests: else that one computes with fewer bits, and neither the tests nor UBSan see it. */
+#define AS_WIDE(constant, set) _Static_assert(sizeof(constant) == sizeof(set), #constant " is of another width in the tests than in the library")
 #if defined(PION_AIO_TESTING) && !defined(_WIN32)
 static void lock_none(void);
 #else
@@ -2213,7 +2215,7 @@ static void pool_call(io_t *io, int32_t n) { /* without it, or the first thing t
  * behind an answer that had to wake its thread, if nearly all of the last things came alone. With two at a time it is worth it. */
 #ifdef FIBERS
 #ifndef POOL_LOOK_NS
-#define POOL_LOOK_NS 10000
+#define POOL_LOOK_NS INT64_C(10000)
 #endif
 #ifndef LOOKS_IN_TURN
 #ifdef __APPLE__
@@ -2223,6 +2225,8 @@ static void pool_call(io_t *io, int32_t n) { /* without it, or the first thing t
 #endif
 #endif
 #ifdef PION_AIO_TESTING
+AS_WIDE(POOL_LOOK_NS, g_pool_look);
+AS_WIDE(LOOKS_IN_TURN, g_pool_in_turn);
 #define POOL_LOOK() (atomic_load(&g_pool_look) ? atomic_load(&g_pool_look) : POOL_LOOK_NS)
 #define IN_TURN() (atomic_load(&g_pool_look) ? atomic_load(&g_pool_in_turn) : LOOKS_IN_TURN)
 #else

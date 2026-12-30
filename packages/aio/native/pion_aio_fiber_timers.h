@@ -54,9 +54,10 @@ static void timer_off(sched *s, fiber *f) {
 static int timer_turn(int32_t told) { return told < TURN / 2 ? TURN - told : TURN / 2; }
 /* The next of them, while `left` more may. Whoever is later than `LATE` may in any case: with enough others that can always go
  * on, a thousand switches lie between two questions, and thousands that slept until the same moment would need a second. */
-#define LATE 50000000 /* ns */
+#define LATE INT64_C(50000000) /* ns */
 #ifdef PION_AIO_TESTING
 static _Atomic int64_t g_late = LATE;
+AS_WIDE(LATE, g_late);
 void pion_aio_test_late(int64_t ns) { atomic_store(&g_late, ns ? ns : LATE); }
 #define TOO_LATE() atomic_load(&g_late)
 #else

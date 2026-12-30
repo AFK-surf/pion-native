@@ -90,7 +90,7 @@ struct seat {
   _Atomic(fiber *) woken[2][WOKEN];
   place_at stood[2][WOKEN]; /* for each of these; its thread's own */
 };
-#define LOOK 50000 /* ns between two looks */
+#define LOOK INT64_C(50000) /* ns between two looks */
 #define STAYS_FOR 3 /* so many looks for nothing before who took something that was woken stops looking for more */
 #define PACE_CALLS 4 /* so many calls of a `Channel` later the running task still goes on: see `pace_from` */
 #define LOOK_ANYWAY 5000000 /* a backstop: nobody sleeps longer than that while anything lies there, whoever looks */
@@ -100,13 +100,13 @@ struct seat {
 #define LASTS_MOST 20000 /* where what is taken lasts longer, a thread that sleeps in between loses little by it */
 #define SHARE 32 /* so many at most go along with one that is given away (`fresh_share`); and in a whole Io so many new ones are few (`are_many`) */
 #ifndef LIES_FOR
-#define LIES_FOR 2000 /* ns */
+#define LIES_FOR INT64_C(2000) /* ns */
 #endif
 #ifndef AWAKE_NS
 #ifdef __APPLE__
-#define AWAKE_NS 0 /* nobody does: two tasks that answer each other took 10 to 17% longer with it, and small ones 3 to 12% more processor time */
+#define AWAKE_NS INT64_C(0) /* nobody does: two tasks that answer each other took 10 to 17% longer with it, and small ones 3 to 12% more processor time */
 #else
-#define AWAKE_NS 10000 /* and where it does not, so long one stays awake: for the next one (`lingers`), and for what others took from it (`look_on`) */
+#define AWAKE_NS INT64_C(10000) /* and where it does not, so long one stays awake: for the next one (`lingers`), and for what others took from it (`look_on`) */
 #endif
 #endif
 
@@ -225,6 +225,8 @@ void pion_aio_test_lasts(int64_t ns), pion_aio_test_awake(int64_t ns), pion_aio_
 void pion_aio_test_lasts(int64_t ns) { atomic_store(&g_lasts, ns); }
 void pion_aio_test_awake(int64_t ns) { atomic_store(&g_awake, ns); }
 void pion_aio_test_lies(int64_t ns) { atomic_store(&g_lies, ns); }
+AS_WIDE(AWAKE_NS, g_awake);
+AS_WIDE(LIES_FOR, g_lies);
 #define AWAKE() (atomic_load(&g_awake) ? atomic_load(&g_awake) : AWAKE_NS)
 #define LIES() (atomic_load(&g_lies) ? atomic_load(&g_lies) : LIES_FOR)
 #define LASTS(io) (atomic_load(&g_lasts) ? atomic_load(&g_lasts) : atomic_load_explicit(&(io)->lasts, memory_order_relaxed))
@@ -511,6 +513,7 @@ static _Atomic int64_t g_woken_looks; /* so many times somebody looked for what 
 int64_t pion_aio_test_woken_looks(void);
 int64_t pion_aio_test_woken_looks(void) { return atomic_load(&g_woken_looks); }
 static _Atomic int64_t g_doze; /* so long the one that looks sleeps until its next look, instead of `LOOK` */
+AS_WIDE(LOOK, g_doze);
 #define DOZE() (atomic_load(&g_doze) ? atomic_load(&g_doze) : LOOK)
 static _Atomic int32_t g_rob; /* whoever has nothing to do looks all the time, and takes what others have in their hands at once */
 #define ROB() atomic_load_explicit(&g_rob, memory_order_relaxed)
@@ -624,6 +627,7 @@ int32_t pion_aio_test_slow(int32_t were, int64_t turns, int64_t took) { return a
  * the turn at a lock goes round the threads; and where one thread has them all, whoever begins last begins later. */
 #ifdef PION_AIO_TESTING
 static _Atomic int32_t g_few = SHARE;
+AS_WIDE(SHARE, g_few);
 void pion_aio_test_few(int32_t n); /* as if so many were few; -1: as it is by itself */
 void pion_aio_test_few(int32_t n) { atomic_store(&g_few, n < 0 ? SHARE : n); }
 #define FEW atomic_load_explicit(&g_few, memory_order_relaxed)

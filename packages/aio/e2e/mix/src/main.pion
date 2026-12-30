@@ -475,19 +475,30 @@ fn releases(a : All, d : Dice) -> Unit {
   expect(one.nr == nr.to_int64() && one.not_nr == (-1 - nr).to_int64(), "what lies in it")
 }
 
-/// Another one sends back what comes, until nothing more does.
-fn echoes(a : All, l : aio::Listener) -> Unit {
-  let c = must(a.io.accept(l), "accept")
+/// Sends back what comes, until nothing more does. If something goes wrong here, whoever is at the other end does not get it back.
+fn echoes(a : All, c : aio::Conn) -> Unit {
   let b = Bytes::new(2000)
-  let mut on = true
-  while on {
-    let n = must(a.io.recv(c, b), "recv")
-    if n == 0 {
-      on = false
-    } else {
-      must(a.io.send(c, b, len=n), "send back")
+  while a.io.recv(c, b) is Ok(n) {
+    if n == 0 || a.io.send(c, b, len=n) is Err(_) {
+      return
     }
   }
+}
+
+/// Another program may come to this port as well: many a test looks for one that nobody has. So each that comes has a task of its own, or
+/// the round would wait for ever where that one came first.
+fn hears(a : All, l : aio::Listener) -> Unit {
+  a.io.group(fn(g) {
+    let mut on = true
+    while on {
+      match a.io.accept(l) {
+        Ok(c) => { let _ = a.io.start(g, fn() { echoes(a, c) }) } // if there is no room for one more, whoever came is sent away: nobody has `c` then
+        Err(aio::IoError::Canceled) => on = false
+        Err(e) => expect(false, "accept: " + e.message())
+      }
+    }
+    a.io.cancel_group(g)
+  })
 }
 
 fn talks(a : All, d : Dice) -> Unit {
@@ -497,7 +508,7 @@ fn talks(a : All, d : Dice) -> Unit {
   let l = must(a.io.listen("127.0.0.1", 0), "listen")
   let port = must(a.io.port(l), "port")
   a.io.group(fn(g) {
-    must(a.io.start(g, fn() { echoes(a, l) }), "echo")
+    must(a.io.start(g, fn() { hears(a, l) }), "one that listens")
     let c = must(a.io.connect("127.0.0.1", port), "connect")
     for _ in 0..<below(d, 6) {
       let n = 1 + below(d, 5000)
@@ -518,6 +529,7 @@ fn talks(a : All, d : Dice) -> Unit {
     }
     must(a.io.shutdown_send(c), "shutdown_send")
     expect(must(a.io.recv(c, Bytes::new(1)), "the end") == 0, "the end")
+    a.io.cancel_group(g)
   })
 }
 

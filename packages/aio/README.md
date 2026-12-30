@@ -491,12 +491,12 @@ own `Channel`, `Mutex`, `scope` and `sleep_ms`. On Linux and macOS, `Auto` takes
   those threads at most, for all its files and names together. So no more than 32 files are opened at a time that way, however many tasks
   ask for one. And while 32 tasks wait for a server that does not answer, whatever else needs such a thread waits too, also for a file on
   this machine. So give the files of such a server an `Io` of their own.
-- To close a file can take long as well. Where that is known `io.close_file(f)` has one of those threads do it (since 0.15.1). On Linux that is any file on NFS, SMB or FUSE, since the server is asked; one that had something in it before
+- To close a file can take long as well. Where that is known `io.close_file(f)` has one of those threads do it (since 0.15.1). On Linux that is any file on NFS, SMB, 9P or FUSE, since the server is asked; one that had something in it before
   `truncate=true` emptied it, which ext4, XFS and Btrfs write to the disk then (on a machine of GitHub's 128 MiB took half a
   second, 4 KiB up to 60 ms); one opened with `write` where the system does not say that it lies on this machine, as on FAT;
-  and one of 256 KiB or more that was opened with `write` and deleted since. On macOS and Windows nothing tells that before.
-  So on macOS it is each one opened with `write` that has 256 KiB or more or lies on another machine, and on Windows each one
-  opened with `write`. Any other one the task closes itself: in some µs as a rule, on a Mac in up to 0.1 ms. One of 64 or 128 KiB
+  and one of 256 KiB or more that was deleted, or replaced by a `rename`, while it was open. On macOS it is any file on another
+  machine. Of others nothing tells that before there, nor on Windows. So on macOS it is also each one opened with `write` that
+  has 256 KiB or more, and on Windows each one opened with `write`. Any other one the task closes itself: in some µs as a rule, on a Mac in up to 0.1 ms. One of 64 or 128 KiB
   still held up the others for up to 50 ms there, once in a while. The way to that thread and back is
   the price: a task that did nothing but empty small files and write them anew, one after the other, got 9 % fewer done on
   ext4, 18 % on Windows. A file that is not closed that way, but by the last one that lets go of it, is closed by that one's

@@ -4230,7 +4230,7 @@ enum { TO_READ, TO_READ_GONE, NEW, CHANGED, NEW_GONE, LARGE_GONE, WAS_LARGE_GONE
 enum { ONE_PAGE = 4096, ONE_MIB = 1 << 20 };
 static const struct { int had, write, puts, gone, drags; } g_closings[CLOSINGS] = { /* so much was there; how it is opened; so much is written; it is deleted then; another thread closes it */
   [TO_READ] = {ONE_MIB, 0, 0, 0, 0},
-  [TO_READ_GONE] = {ONE_MIB, 0, 0, 1, 0},
+  [TO_READ_GONE] = {ONE_MIB, 0, 0, 1, 1},
   [NEW] = {0, 3, ONE_MIB, 0, 0},
   [CHANGED] = {ONE_MIB, 1, ONE_MIB, 0, 0},
   [NEW_GONE] = {0, 3, ONE_PAGE, 1, 0},
@@ -4251,6 +4251,12 @@ static void is_closed(int32_t at) {
   atomic_fetch_add(&g_closer.times, 1);
   if (this_thread() != atomic_load(&g_opener)) UNTIL(atomic_load(&g_others_go));
 }
+static int g_elsewhere; /* no system says that a file lies on this machine */
+#if defined(__linux__) || defined(__APPLE__)
+void pion_aio_test_not_here(int32_t on);
+#else
+#define pion_aio_test_not_here(on) ((void)(on))
+#endif
 #ifdef __linux__
 static struct statx says_of(const char *name) {
   struct statx x;
@@ -4268,21 +4274,21 @@ static int is_to_drag(const char *name, int kind) {
   CHECK(!statfs(name, &fs));
   const uint32_t type = (uint32_t)fs.f_type;
   const int write = g_closings[kind].write, drags = g_closings[kind].drags;
-  if (type == 0x6969 || type == 0xff534d42 || type == 0xfe534d42 || type == 0x65735546) return 1; /* NFS, SMB of both kinds, FUSE */
+  if (type == 0x6969 || type == 0xff534d42 || type == 0xfe534d42 || type == 0x65735546 || type == 0x01021997) return 1; /* NFS, SMB of both kinds, FUSE, 9P */
   if (type == 0x01021994 /* TMPFS_MAGIC */) return drags && kind < OLD_EMPTIED;
-  if (write && !(says_of(name).stx_attributes_mask & 0x40 /* STATX_ATTR_NODUMP */)) return 1; /* it lies on another machine, for all that the library knows */
+  if (write && (g_elsewhere || !(says_of(name).stx_attributes_mask & 0x40 /* STATX_ATTR_NODUMP */))) return 1; /* it lies on another machine, for all that the library knows */
   return drags || (write == 3 && is_old(name)); /* not each file system says when one was made */
 }
 #else
 #define is_old(name) 1
 #ifdef __APPLE__
 #include <sys/mount.h>
-/* A small one takes no time there, on a disk of this machine. */
-static int is_to_drag(const char *name, int kind) {
+static int is_to_drag(const char *name, int kind) { /* any on another machine; else a large one that was written */
   struct statfs fs;
   CHECK(!statfs(name, &fs));
+  if (g_elsewhere || !(fs.f_flags & MNT_LOCAL)) return 1;
   const int write = g_closings[kind].write, had = write & 2 ? 0 : g_closings[kind].had;
-  return write && (!(fs.f_flags & MNT_LOCAL) || had >= ONE_MIB || g_closings[kind].puts >= ONE_MIB);
+  return write && (had >= ONE_MIB || g_closings[kind].puts >= ONE_MIB);
 }
 #else
 #define is_to_drag(name, kind) (g_closings[kind].write != 0)
@@ -4293,8 +4299,10 @@ static void puts_there(int64_t io, int64_t f, const uint8_t *p, int n, int batch
   if (!batched) { IS(pion_aio_write_at(io, f, 0, p, n), 0); return; }
   int64_t b = pion_aio_batch_open(io, 1, n), h = buf_of(b);
   IS(pion_aio_batch_copy_in(b, h, 0, p, n), 0);
+  pion_aio_done d;
   CHECK(pion_aio_batch_submit(b, PION_AIO_WRITE, f, h, 0, n, 0, 0) > 0);
-  IS(one(b).res, 0);
+  IS(pion_aio_batch_wait(b, &d, 1, -1), 1); /* a disk that others use as well may take long */
+  IS(d.res, 0);
   pion_aio_batch_close(b);
 }
 static int64_t to_close(int64_t io, int64_t of, int kind, int *late) {
@@ -4377,15 +4385,20 @@ static void do_go_on(fjob *j) {
 static void test_fiber_closes(int64_t io) {
   int late;
   pion_aio_test_gap(is_closed);
-  for (int how = CLOSES_IT; how <= DROPS_IT + 1; how++) {
-    fjob j[2] = {{.f = how > DROPS_IT ? closes_anothers : closes_files, .io = io, .nth = how}, {.f = do_go_on, .io = io}};
+  for (int i = 0; i < 5; i++) {
+    const int how = i % 4, anothers = how > DROPS_IT;
+    fjob j[2] = {{.f = anothers ? closes_anothers : closes_files, .io = io, .nth = how}, {.f = do_go_on, .io = io}};
+    g_elsewhere = i == 4;
+    pion_aio_test_not_here(g_elsewhere);
     atomic_store(&g_closer.over, 0);
     atomic_store(&g_closer.id, 0);
     IS(pion_aio_group_enter(io), 0);
-    for (int i = 0; i < 2; i++) fgo(&j[i]);
+    for (int k = 0; k < 2; k++) fgo(&j[k]);
     atomic_store(&g_closer.id, j[0].id);
     pion_aio_group_exit();
   }
+  g_elsewhere = 0;
+  pion_aio_test_not_here(0);
   int64_t f = to_close(io, io, LARGE_GONE, &late);
   int32_t before = pion_aio_test_asides();
   IS(is_closed_by_other(io, f, CLOSES_IT), 0); /* a thread without tasks may wait */

@@ -25,7 +25,7 @@
 typedef struct avi_lane { // of one stream
     AVCodecParserContext *parser; // reads the headers. NULL = nobody can, ...
     AVCodecContext *ctx;          // ... with what the container says of the stream; NULL = nobody tried yet
-    int delay;                    // `avi_delay`, or more once a picture came that should have been shown already
+    int delay;                    // `avi_waits`, or more once a picture came that should have been shown already
     int n;                        // so many wait to be dated
     struct {
         AVPacket *pkt; // which `wait` has
@@ -96,13 +96,29 @@ static void avi_free(reader_t *r) {
     av_freep(&r->avi);
 }
 
+// So many pictures of `st` wait to be shown where the film begins. Of HEVC the demuxer says that one does as soon as it has met a B
+// picture. But the film may say of itself that none does: B pictures may refer to earlier ones alone, as encoders for calls, in cameras
+// and in graphics chips make them, and are then shown in the order in which they are decoded. FFmpeg's decoder goes by what the film
+// says, so it is asked. (That of H.264 goes by the demuxer.)
+static int avi_waits(const reader_t *r, const AVStream *st) {
+    const AVCodecParameters *par = st->codecpar;
+    int n = avi_delay(r, st);
+    const AVCodec *codec = n == 1 && par->codec_id == AV_CODEC_ID_HEVC ? avcodec_find_decoder(par->codec_id) : NULL;
+    AVCodecContext *c = codec != NULL ? avcodec_alloc_context3(codec) : NULL;
+    if (c != NULL && avcodec_parameters_to_context(c, par) >= 0) {
+        c->thread_count = 1;
+        n = avcodec_open2(c, codec, NULL) < 0 ? n : c->has_b_frames;
+    }
+    avcodec_free_context(&c);
+    return FFMIN(n, AVI_HELD_MOST);
+}
+
 // The lane of `pkt` if its picture has to be dated here, else NULL. 0, or no memory.
 static int avi_lane(reader_t *r, const AVPacket *pkt, avi_lane_t **lane) {
     const int i = pkt->stream_index;
     const AVCodecParameters *par = r->fmt->streams[i]->codecpar;
-    int delay = i < 64 && pkt->pts == AV_NOPTS_VALUE && pkt->dts != AV_NOPTS_VALUE && pkt->size > 0 ? avi_delay(r, r->fmt->streams[i]) : 0;
     *lane = NULL;
-    if (delay <= 0 || is_unread(r, i)) {
+    if (i >= 64 || pkt->pts != AV_NOPTS_VALUE || pkt->dts == AV_NOPTS_VALUE || pkt->size <= 0 || avi_delay(r, r->fmt->streams[i]) <= 0) {
         return 0;
     }
     if (r->avi == NULL && (r->avi = av_mallocz(sizeof(*r->avi))) == NULL) {
@@ -114,6 +130,7 @@ static int avi_lane(reader_t *r, const AVPacket *pkt, avi_lane_t **lane) {
         if (l == NULL) {
             return AVERROR(ENOMEM);
         }
+        l->delay = avi_waits(r, r->fmt->streams[i]);
         l->shown = AVI_NOWHERE;
         r->avi->lanes[i] = l;
     }
@@ -128,7 +145,6 @@ static int avi_lane(reader_t *r, const AVPacket *pkt, avi_lane_t **lane) {
             l->parser->flags |= PARSER_FLAG_COMPLETE_FRAMES;
         }
     }
-    l->delay = FFMIN(FFMAX(l->delay, delay), AVI_HELD_MOST);
     *lane = l->parser == NULL ? NULL : l;
     return 0;
 }
@@ -297,7 +313,7 @@ static int64_t avi_step(const reader_t *r, AVStream *st, int64_t dts) {
 static void avi_lasts(reader_t *r) {
     for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
         AVStream *st = r->fmt->streams[i];
-        const int delay = avi_reorders(r, st) || avi_delay(r, st) > 0 ? FFMIN(st->codecpar->video_delay, AVI_HELD_MOST) : 0;
+        const int delay = avi_reorders(r, st) ? FFMIN(st->codecpar->video_delay, AVI_HELD_MOST) : avi_waits(r, st);
         if (delay > 0 && st->duration > 0 && r->fmt->duration > 0) { // unknown is less than 0
             const int64_t later = delay * FFMIN(avi_step(r, st, st->duration), INT64_MAX / (2 * AVI_HELD_MOST));
             r->fmt->duration = FFMAX(r->fmt->duration, near_us(av_sat_add64(st->duration, later), st->time_base));

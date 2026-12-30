@@ -11554,17 +11554,26 @@ static const char UNDATED_FRAMES_ANEW[] =
     "AZ6CFFQ3igACCrhvw34b8AAAAAFBmoMRNqJxQABBBxPifE+AAAAAAUGaIhConFAAEBvE+J8T4AAAAAFBnkEUKhvFAAEC3Dfhvw34AAAAAQGeYJRUN4oAAgb4"
     "b8N+G/AAAAABAZ5hlFQ3igACBHhvw34b8AAAAAFnTQAe7KUoB4sWywAAAAFo3jyAAAAAAUWIgQCKJigACAjJycngAAAAAUGaIZConFAAJ4nxPifAAAAAAUGe"
     "QRQqG8UAA7hvw34b8AAAAAEBnmCUVDeKAAIA+G/Dfhvw";
-enum { UNDATED = 48, UNDATED_HEVCS = 36, UNDATED_GROWN = 17, UNDATED_COUNTED = 24, UNDATED_TURNED = 15, UNDATED_FIELDED = 17, UNDATED_ANEWED = 16 }; // so many pictures
+// HEVC made bit by bit, whose B pictures refer to earlier ones alone: it keeps the order in which they are shown, and its header says that none
+// waits. Three groups, of six, six and five.
+static const char UNDATED_KEEPS[] =
+    "AAAAAUABDAH//wFgAAADAJAAAAMAAAMAHqwJAAAAAUIBAQFgAAADAJAAAAMAAAMAHqBCCFlreTBLggAAAAFEAcBxkKSAAAAAASYBrwT7/7KK4AAAAAECAeAz"
+    "oiiC4P7gAAAAAQIB4FOiKILg/uAAAAABAgHgc6IoguD+4AAAAAECAeCToiiC4P7gAAAAAQIB4LOiKILg/uAAAAABQAEMAf//AWAAAAMAkAAAAwAAAwAerAkA"
+    "AAABQgEBAWAAAAMAkAAAAwAAAwAeoEIIWWt5MEuCAAAAAUQBwHGQpIAAAAABJgGvBPv/kiOAAAAAAQIB4DOiKILg/uAAAAABAgHgU6IoguD+4AAAAAECAeBz"
+    "oiiC4P7gAAAAAQIB4JOiKILg/uAAAAABAgHgs6IoguD+4AAAAAFAAQwB//8BYAAAAwCQAAADAAADAB6sCQAAAAFCAQEBYAAAAwCQAAADAAADAB6gQghZa3kw"
+    "S4IAAAABRAHAcZCkgAAAAAEmAa8E+/9tG4AAAAABAgHgM6IoguD+4AAAAAECAeBToiiC4P7gAAAAAQIB4HOiKILg/uAAAAABAgHgk6IoguD+4A==";
+enum { UNDATED = 48, UNDATED_HEVCS = 36, UNDATED_GROWN = 17, UNDATED_COUNTED = 24, UNDATED_TURNED = 15, UNDATED_FIELDED = 17, UNDATED_ANEWED = 16,
+       UNDATED_KEPT = 17 }; // so many pictures
 static const int UNDATED_APART[] = {1, 2, 24}; // so many chunks of the AVI from one to the next, all but the first of them empty
 
 // Such a stream as an AVI, which says of no picture when it is shown: the packets from `parts[0]` to `parts[1]`, and behind them those
 // from `parts[2]` to `parts[3]`. `which` of those above it is. Where the pictures are fields each of these is a packet, for half the
 // time of a picture and with an even `apart`, or (`IN_PAIRS`) both of a picture are one. `beside`: a film whose sound goes along, or NULL.
-enum { IN_FIELDS = 6, IN_FIELDS_ANEW = 7, IN_PAIRS = 8, IN_FRAMES_ANEW = 9 };
+enum { IN_FIELDS = 6, IN_FIELDS_ANEW = 7, IN_PAIRS = 8, IN_FRAMES_ANEW = 9, IN_CODED_ORDER = 10 };
 static void join_undated(const char *path, int which, int apart, const char *beside, const int *parts) {
     static const char *const STREAMS[] = {UNDATED_H264, UNDATED_HEVC, UNDATED_GROWS, UNDATED_COUNTS, UNDATED_TURNS_H264, UNDATED_TURNS_HEVC,
-                                          UNDATED_FIELDS, UNDATED_ANEW, UNDATED_FIELDS, UNDATED_FRAMES_ANEW};
-    const int hevc = which == 1 || which == 5, rate = which == IN_FIELDS || which == IN_FIELDS_ANEW ? 2 * FPS : FPS;
+                                          UNDATED_FIELDS, UNDATED_ANEW, UNDATED_FIELDS, UNDATED_FRAMES_ANEW, UNDATED_KEEPS};
+    const int hevc = which == 1 || which == 5 || which == IN_CODED_ORDER, rate = which == IN_FIELDS || which == IN_FIELDS_ANEW ? 2 * FPS : FPS;
     char raw[512];
     uint8_t bytes[1024];
     int size = av_base64_decode(bytes, STREAMS[which], sizeof(bytes)), count = 0;
@@ -12609,8 +12618,8 @@ static void test_avi_undated(void) {
     }
 }
 
-// The pictures of `a` beside all that `b` has, in one AVI.
-static void make_pair(const char *path, const char *a, const char *b) {
+// The pictures of `a` beside all that `b` has, in one AVI, with so many zeros `behind` each packet of `b`.
+static void make_pair(const char *path, const char *a, const char *b, int behind) {
     AVFormatContext *in[2] = {NULL, NULL}, *out = NULL;
     AVPacket *pkt = av_packet_alloc();
     CHECK(pkt != NULL && avformat_alloc_output_context2(&out, NULL, "avi", path) >= 0);
@@ -12632,6 +12641,11 @@ static void make_pair(const char *path, const char *a, const char *b) {
             AVRational tick = in[k]->streams[pkt->stream_index]->time_base;
             pkt->stream_index += k;
             av_packet_rescale_ts(pkt, tick, out->streams[pkt->stream_index]->time_base);
+            if (k == 1 && behind > 0) {
+                const int size = pkt->size;
+                CHECK(av_grow_packet(pkt, behind) >= 0);
+                memset(pkt->data + size, 0, (size_t)behind);
+            }
             CHECK(av_interleaved_write_frame(out, pkt) >= 0);
         }
         avformat_close_input(&in[k]);
@@ -12684,7 +12698,7 @@ static void test_avi_read_on(void) {
         avi_copied(path, out, from, from + 330000);
     }
     make_sparse(at(other, "other.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0pcm_s16le\0"), 500);
-    make_pair(at(pair, "pair.avi"), path, other);
+    make_pair(at(pair, "pair.avi"), path, other, 0);
     avi_read_on(pair);
     CHECK(unlink(path) == 0 && unlink(other) == 0 && unlink(pair) == 0 && unlink(out) == 0);
 }
@@ -14228,6 +14242,8 @@ static const test_t TESTS[] = {
     {test_avi_dated_jumps, "AVI dated jumps", ONE_THREAD},
     {test_avi_dated_copies, "AVI dated copies", 0},
     {test_avi_dated_fields, "AVI dated fields", 0},
+    {test_avi_dated_sound, "AVI dated sound", ONE_THREAD},
+    {test_avi_dated_in_order, "AVI dated in order", 0},
     {test_avi_dated_not, "AVI dated not", 0},
     {test_avi_dated_beside, "AVI dated beside", ONE_THREAD},
 #if defined(PION_FFMPEG_TESTING)

@@ -413,7 +413,7 @@ static int32_t decode_set(reader_t *r, bitmaps_t *b, bitmap_set_t *s) {
         return 0;
     }
     b->part = l.ends && l.part; // the next one began in the same packet
-    int64_t t = sub.pts != AV_NOPTS_VALUE ? sub.pts : AV_NOPTS_VALUE; // PGS: that of the first packet of the set
+    int64_t t = id == AV_CODEC_ID_XSUB ? 0 : sub.pts; // PGS: that of the first packet of the set. XSUB counts from the film's beginning
     if (t == AV_NOPTS_VALUE && shown_at(pkt) != AV_NOPTS_VALUE) {
         t = near_us(shown_at(pkt), st->time_base);
     }
@@ -456,6 +456,9 @@ static int32_t read_set(reader_t *r, const pion_ffmpeg_slot_t *slot, int64_t unt
         }
         if (rc < 0) {
             return status_of(rc);
+        }
+        if (r->pkt->stream_index == b->stream && r->fmt->streams[b->stream]->codecpar->codec_id == AV_CODEC_ID_XSUB) {
+            r->pkt->pts = r->pkt->dts = AV_NOPTS_VALUE; // each says when it is shown. What an AVI has instead only counts them
         }
         int32_t n = 0;
         int64_t t = shown_at(r->pkt);
@@ -540,12 +543,12 @@ static int32_t next_bitmap(reader_t *r, const pion_ffmpeg_slot_t *slot, bitmap_s
 // To the very first packet. FFmpeg's seek goes to the first keyframe of the pictures, and subtitles may lie before that.
 static int32_t rewind_input(reader_t *r) {
     forget_end(r);
-    if (strstr(r->fmt->iformat->name, "matroska") == NULL) {
+    if (!is_container(r, "matroska") && !is_avi(r)) {
         int rc = (r->fmt->iformat->flags & AVFMT_NO_BYTE_SEEK) == 0 ? avformat_seek_file(r->fmt, -1, 0, 0, 0, AVSEEK_FLAG_BYTE) : -1;
         rc = rc < 0 ? avformat_seek_file(r->fmt, -1, INT64_MIN, r->start_us, INT64_MAX, 0) : rc;
         return rc < 0 ? status_of(rc) : 0;
     }
-    // This one knows no way there but to open the file again.
+    // These know no way there but to open the file again. That of AVI goes on behind a jump to a byte as if it were still where it was.
     AVFormatContext *again = avformat_alloc_context();
     if (again == NULL) {
         return PION_FFMPEG_E_NOMEM;

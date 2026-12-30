@@ -14251,6 +14251,7 @@ static const test_t TESTS[] = {
 #endif
     {test_avi_dated_parts, "AVI dated parts", ONE_THREAD},
     {test_avi_dated_long, "AVI dated long", ONE_THREAD},
+    {test_avi_subtitles, "AVI subtitles", ONE_THREAD},
     {test_seek_nearest, "seek nearest", ONE_THREAD},
 #endif
     {test_edit_list_flush, "edit list flush", 0},

@@ -315,7 +315,7 @@ typedef struct {
   uint8_t shared;            /* a socket in the child of a `fork` that its parent has, too: MSG_DONTWAIT, else 0 (see `bell_in`) */
   void *p; /* an io, task, batch or fake object */
   struct sending *first;     /* of a connection: those that wait to send, see `pion_aio_send.h` */
-  _Atomic int32_t line;      /* and whether one does */
+  _Atomic int32_t line;      /* and whether one does: LINE_* below */
   /* Rings when it closes, for those that the system does not wake then. macOS: of a listener or a socket for datagrams, since
    * `shutdown` wakes nobody who waits there. Linux: of a listener, where that is so too (`is_deaf`). In the child of a `fork`: of
    * all that was open before, once somebody waited there (`bell_in`). Windows: of a connection, see `room_bell`. */
@@ -331,6 +331,8 @@ typedef struct {
   struct on_fd *waits[2];     /* who waits there, to read and to write: the last one */
 #endif
 } slot;
+/* `slot.line`, used by `pion_aio_fiber.h` and `pion_aio_send.h`. */
+enum { LINE_FREE, LINE_ONE, LINE_SOME, LINE_LEFT };
 _Static_assert(sizeof(slot) == SLOT_SIZE, "whole lines for each");
 static slot g_first[CHUNK];
 static slot *_Atomic g_slots[CHUNKS] = {g_first}; /* made when they are needed, never freed: a handle may outlive all else */

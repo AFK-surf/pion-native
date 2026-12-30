@@ -1653,6 +1653,23 @@ static int32_t fiber_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t dea
   }
 }
 #ifdef __linux__
+/* Fast nonblocking send for small frames on an uncontended multi-core io_uring socket
+ * (`s->seats != NULL && slot.line == LINE_ONE`). Single-core stays unchanged; contended sockets
+ * keep `pion_aio_send.h`'s gather() batching, and busy schedulers keep `io_uring` SQE batching.
+ * Checks by clock every SPINS_FOR (50 us) so compute + small-send loops cannot starve neighbors. */
+#define FAST_SEND_MAX 1500
+static AWAY int fast_send_tries(void) {
+  sched *s = t_sched;
+  if (!s->seats) return 0;
+#ifdef HELD
+  const int64_t now = stretch_now();
+  if (spins_on(s, now) && now - s->spun_asked >= SPINS_FOR) {
+    s->spun_asked = now;
+    if (UNASKED(s) < TURN) UNASK(s, TURN);
+  }
+#endif
+  return !others_can(s);
+}
 static AWAY int32_t send_away(int fd, const uint8_t *p, int32_t len) {
   ssize_t n;
   do n = send(fd, p, (size_t)len, SEND_FLAGS);
@@ -1664,6 +1681,19 @@ static int32_t fiber_send(slot *s, task *t, const uint8_t *p, int32_t len, int64
   *done = 0;
   if (take_cancel(t)) return CANCELED; /* behind a wait `fiber_why` asks for that */
   for (int32_t n = 0, e; *done < len;) {
+    if (!tries_first(me, s) && len - *done <= FAST_SEND_MAX &&
+        atomic_load_explicit(&s->line, memory_order_relaxed) == LINE_ONE && fast_send_tries()) {
+      if (is_closing(s)) return CLOSED;
+      n = send_away(s->fd, p + *done, len - *done);
+      if (n > 0 && (*done += n) == len) return 0;
+      if (n < 0 && n != -EAGAIN) {
+        if ((e = fiber_why(n, s, NULL, t, deadline))) return e;
+        continue;
+      }
+      if (take_cancel(t)) return CANCELED;
+      if (is_closing(s)) return CLOSED;
+      if (deadline != FOREVER && now_ns() >= deadline) return TIMED_OUT;
+    }
     me->roams = 1;
     if (!tries_first(me, s))
       n = fiber_op(IORING_OP_SEND, s->fd, (uint64_t)(uintptr_t)(p + *done), (uint32_t)(len - *done), 0, MSG_NOSIGNAL, s, deadline);

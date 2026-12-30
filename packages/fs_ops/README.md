@@ -137,6 +137,12 @@ process holds without sharing it (`ERROR_SHARING_VIOLATION`) is `Busy` rather th
 `FsWatch::open` answers `Unsupported` exactly where the platform has no watcher; every other error
 is about that one directory. Callers then poll, or go without.
 
+## Changed behaviour
+
+| Version | Before | Now | What to change |
+| --- | --- | --- | --- |
+| 0.5.2 | No-replace publish accepts regular files | `publish_dir_noreplace_under_nofollow` publishes a staged directory under a root in one rename and returns `AlreadyExists` for occupied destinations | Use the directory operation for staged trees |
+
 ## Safety model
 
 - **Opaque, generation-checked handles**: `File` and `FileLock` hold `priv handle : Int64`. The C

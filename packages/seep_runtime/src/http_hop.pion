@@ -518,6 +518,8 @@ fn is_fake_ip_v4(ip : netaddr::IpAddr) -> Bool {
   }
 }
 
+///| Common TUN Fake-IPv6 pool fc00::/18 excludes RFC 4193 locally assigned ULA (fd00::/8).
+///| Allow this pool only over HTTPS with the requested hostname bound by the TLS certificate SAN.
 fn is_fake_ip_v6(ip : netaddr::IpAddr) -> Bool {
   match ip {
     netaddr::IpAddr::V6(v6) =>

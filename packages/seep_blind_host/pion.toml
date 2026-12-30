@@ -1,6 +1,6 @@
 [package]
 name = "seep_blind_host"
-version = "0.2.15"
+version = "0.2.16"
 description = "Native passive-storage host for Seep: streaming S3/WebDAV/mailbox adapters, SQLite row persistence, bounded concurrency, and two-step garbage collection"
 license = "MIT"
 
@@ -11,13 +11,13 @@ allow_deps = ["crypto_accel"]
 seep_runtime = { path = "../seep_runtime", version = ">= 0.4.15" }
 sqlite = { path = "../sqlite" }
 fs_ops = { path = "../fs_ops" }
-seep = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "ef3dbee3b24ccd4bedbc5dde8cc5e6f8c950498e", subdir = "packages/seep", version = ">= 0.6.3" }
-dstate_sync = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "ef3dbee3b24ccd4bedbc5dde8cc5e6f8c950498e", subdir = "packages/dstate_sync", version = ">= 0.4.2" }
-seep_s3 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "ef3dbee3b24ccd4bedbc5dde8cc5e6f8c950498e", subdir = "packages/seep_s3", version = ">= 0.3.4" }
-seep_webdav = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "ef3dbee3b24ccd4bedbc5dde8cc5e6f8c950498e", subdir = "packages/seep_webdav", version = ">= 0.2.3" }
-seep_mailbox = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "ef3dbee3b24ccd4bedbc5dde8cc5e6f8c950498e", subdir = "packages/seep_mailbox", version = ">= 0.2.2" }
-base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "ef3dbee3b24ccd4bedbc5dde8cc5e6f8c950498e", subdir = "packages/base64" }
-crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "ef3dbee3b24ccd4bedbc5dde8cc5e6f8c950498e", subdir = "packages/crypto" }
-crypto_accel = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "ef3dbee3b24ccd4bedbc5dde8cc5e6f8c950498e", subdir = "packages/crypto_accel", version = ">= 0.1.21" }
-url = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "ef3dbee3b24ccd4bedbc5dde8cc5e6f8c950498e", subdir = "packages/url" }
+seep = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "baf1dfa3ce09ce49d27666501f298862ff85b6c1", subdir = "packages/seep", version = ">= 0.6.3" }
+dstate_sync = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "baf1dfa3ce09ce49d27666501f298862ff85b6c1", subdir = "packages/dstate_sync", version = ">= 0.4.2" }
+seep_s3 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "baf1dfa3ce09ce49d27666501f298862ff85b6c1", subdir = "packages/seep_s3", version = ">= 0.3.4" }
+seep_webdav = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "baf1dfa3ce09ce49d27666501f298862ff85b6c1", subdir = "packages/seep_webdav", version = ">= 0.2.3" }
+seep_mailbox = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "baf1dfa3ce09ce49d27666501f298862ff85b6c1", subdir = "packages/seep_mailbox", version = ">= 0.2.2" }
+base64 = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "baf1dfa3ce09ce49d27666501f298862ff85b6c1", subdir = "packages/base64" }
+crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "baf1dfa3ce09ce49d27666501f298862ff85b6c1", subdir = "packages/crypto" }
+crypto_accel = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "baf1dfa3ce09ce49d27666501f298862ff85b6c1", subdir = "packages/crypto_accel", version = ">= 0.1.21" }
+url = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "baf1dfa3ce09ce49d27666501f298862ff85b6c1", subdir = "packages/url" }
 http = { std = true }

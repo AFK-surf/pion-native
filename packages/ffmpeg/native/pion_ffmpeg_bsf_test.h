@@ -679,10 +679,10 @@ static void test_bsf_labels(void) {
 #if defined(PION_FFMPEG_TESTING)
 // All pictures of a film that has only a few, how large they were to be, and whether its reader had a device at first and
 // at the end.
-enum { GROUPS = 4, SHOWN = 3 * GROUPS }; // fewer packets FFmpeg would not take for an MPEG-TS
+enum { GROUPS = 4, SHOWN = 3 * GROUPS, MOST_SHOWN = 3 * SHOWN }; // fewer packets FFmpeg would not take for an MPEG-TS
 typedef struct seen {
-    int n, w[2 * SHOWN], h[2 * SHOWN], said_w, said_h, first, last;
-    uint8_t *rgba[2 * SHOWN];
+    int n, w[MOST_SHOWN], h[MOST_SHOWN], said_w, said_h, first, last;
+    uint8_t *rgba[MOST_SHOWN];
 } seen_t;
 
 static void look_at(const char *path, int device, int threads, seen_t *s) {
@@ -699,14 +699,14 @@ static void look_at(const char *path, int device, int threads, seen_t *s) {
     s->said_w = (int)info[1];
     s->said_h = (int)info[2];
     s->first = pion_ffmpeg_test_has_device(h);
-    while (s->n < 2 * SHOWN && (got = pion_ffmpeg_reader_next(h, &s->rgba[s->n], info)) > 0) {
+    while (s->n < MOST_SHOWN && (got = pion_ffmpeg_reader_next(h, &s->rgba[s->n], info)) > 0) {
         s->w[s->n] = (int)info[3];
         s->h[s->n] = (int)info[4];
         EQ(got, info[3] * info[4] * 4);
         s->n++;
     }
     s->last = pion_ffmpeg_test_has_device(h);
-    EQ(s->n == 2 * SHOWN ? pion_ffmpeg_reader_next(h, &(uint8_t *){NULL}, info) : got, 0); // and no more
+    EQ(s->n == MOST_SHOWN ? pion_ffmpeg_reader_next(h, &(uint8_t *){NULL}, info) : got, 0); // and no more
     pion_ffmpeg_test_device_fails(-1, -1, 0);
     EQ(pion_ffmpeg_reader_close(h), 0);
 }

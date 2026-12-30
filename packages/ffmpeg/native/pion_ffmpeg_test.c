@@ -14446,6 +14446,7 @@ static const test_t TESTS[] = {
     {test_sets_damaged, "damaged headers of HEVC", MAY_WAIT},
     {test_sets_beside, "HEVC headers beside the packets", MAY_WAIT},
     {test_sets_second, "HEVC headers of a second layer", MAY_WAIT},
+    {test_sets_opened, "finished HEVC headers of a transparent layer", MAY_WAIT},
     {test_sets_forged, "HEVC header among boxes", 0},
     {test_told_matrix, "told matrix", ONE_THREAD},
 #endif

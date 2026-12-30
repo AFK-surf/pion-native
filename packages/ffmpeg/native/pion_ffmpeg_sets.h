@@ -7,6 +7,18 @@
 //
 // It does so while it puts lengths in the place of start codes. So that is done here beforehand, for the header of the
 // stream, for one that comes beside a packet, and for each packet: what comes the way it lies in the file is written as it comes.
+//
+// A film of Apple's programs may have a transparent layer. The sets of that are in its header too, and Apple's players show nothing
+// at all of a file without them. From 7.1 on FFmpeg leaves out all that a finished header has of further layers. Since 8.0 it keeps
+// those of a transparent one if it makes the header itself, for only then it reads which one that is. So such a film goes the
+// other way: its header and its packets get start codes.
+
+// How the packets of a stream are, and what is done to them. 0: they have lengths and stay as they are, or this is not about them.
+enum {
+    SETS_LEFT = 1,   // they have start codes, and FFmpeg gives them lengths
+    SETS_TAKEN = 2,  // the same, and a filter has taken the sets out of them
+    SETS_TURNED = 3, // and so many bytes as a length of theirs has: they get start codes here, or lengths if that is 0
+};
 
 // The next unit with a start code, `*n` bytes without the zeros behind it; NULL = there is none any more. A start code at the very
 // end is none for FFmpeg, which takes it for a part of the unit before, and so it is here.
@@ -205,14 +217,92 @@ static int sets_any_endless(uint8_t *header, int *size) {
     return 0;
 }
 
-// Makes the header of a stream that is copied a finished one, where that is better. 1: it is, and its packets need lengths
-// (`sets_lengths`). 2: a filter has the sets `taken` out of the packets, so FFmpeg may do that too. INVALIDDATA: it makes no `hvcC`
-// of this header.
+// What a finished header may have: sets of another layer than the first, and room for others that come among the pictures.
+enum { SETS_FURTHER = 1, SETS_MORE = 2 };
+
+// Writes the units of a finished header (`hvcC`) to `to` with start codes, or nothing where that is NULL: how many bytes they take,
+// -1 if it ends amid one. `*has`: the two from above.
+static int sets_codes(const uint8_t *p, int size, uint8_t *to, int *has) {
+    const uint8_t *end = p + size;
+    int bytes = 0;
+    *has = 0;
+    if (size < 23) {
+        return -1;
+    }
+    p += 23;
+    for (int kinds = p[-1]; kinds > 0 && end - p > 2; kinds--) {
+        const int kind = p[0] & 63;
+        *has |= kind >= 32 && kind <= 34 && p[0] < 128 ? SETS_MORE : 0;
+        int units = AV_RB16(p + 1);
+        for (p += 3; units > 0 && end - p > 1; units--) {
+            const int n = AV_RB16(p);
+            p += 2;
+            if (n > end - p) {
+                return -1;
+            }
+            *has |= n > 1 && sets_layer(p) > 0 ? SETS_FURTHER : 0;
+            if (to != NULL) {
+                AV_WB32(to + bytes, 1);
+                memcpy(to + bytes + 4, p, (size_t)n);
+            }
+            bytes += 4 + n;
+            p += n;
+        }
+    }
+    return bytes;
+}
+
+// Whether the muxer writes all units of the header that the stream has now, which take so many bytes with start codes.
+static int sets_all(const AVOutputFormat *of, const AVStream *st, int bytes) {
+    sets_film_t film = {0};
+    int has, rc = sets_film(of, st, &film);
+    rc = rc == AVERROR(ENOMEM) ? rc : rc > 0 && sets_codes(film.bytes + film.at, rc, NULL, &has) == bytes;
+    av_free(film.bytes);
+    return rc;
+}
+
+// Gives a finished header start codes, where the muxer keeps more of it then, and says what is done to the packets then.
+static int sets_open(const AVOutputFormat *of, AVStream *st) {
+    AVCodecParameters *par = st->codecpar;
+    const int turn = SETS_TURNED + unit_prefix(par);
+    int has, bytes = sets_codes(par->extradata, par->extradata_size, NULL, &has), size = bytes;
+    // Nearly every film has one layer. And with start codes FFmpeg takes all sets out of the pictures of an `hvc1`, also new ones, so
+    // where such may come the film is better off as it is.
+    const int stays = bytes < 0 || (has & SETS_FURTHER) == 0 || (par->codec_tag == MKTAG('h', 'v', 'c', '1') && (has & SETS_MORE) != 0);
+    int rc = stays ? 1 : sets_all(of, st, bytes);
+    if (rc != 0) {
+        return FFMIN(rc, 0);
+    }
+    uint8_t *header = av_mallocz((size_t)bytes + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (header == NULL) {
+        return AVERROR(ENOMEM);
+    }
+    sets_codes(par->extradata, par->extradata_size, header, &has);
+    if (!sets_any_endless(header, &size)) {
+        FFSWAP(uint8_t *, par->extradata, header);
+        FFSWAP(int, par->extradata_size, size);
+        rc = sets_all(of, st, bytes);
+        if (rc <= 0) { // another kind of layer, or FFmpeg 7.1
+            FFSWAP(uint8_t *, par->extradata, header);
+            FFSWAP(int, par->extradata_size, size);
+        }
+    }
+    av_free(header);
+    return rc > 0 ? turn : rc;
+}
+
+// Makes the header of a stream that is copied a finished one, or the other way round, where that is better, and says what is done
+// to its packets then. INVALIDDATA: FFmpeg makes no `hvcC` of this header. `taken`: a filter takes the sets out of the packets.
 static int sets_finish(const AVOutputFormat *of, AVStream *st, int taken) {
     AVCodecParameters *par = st->codecpar;
-    if (par->codec_id != AV_CODEC_ID_HEVC || par->extradata_size <= 0 || unit_prefix(par) > 0 ||
-        !(is_mov(of) || av_match_name(of->name, "matroska,flv"))) { // these have `hvcC`
-        return 0;
+    if (par->codec_id != AV_CODEC_ID_HEVC || !(is_mov(of) || av_match_name(of->name, "matroska,flv"))) {
+        return 0; // those have `hvcC`
+    }
+    if (par->extradata_size <= 0) {
+        return taken ? SETS_TAKEN : 0; // the first one may still come with a packet
+    }
+    if (unit_prefix(par) > 0) {
+        return av_match_name(of->name, "flv") ? 0 : sets_open(of, st); // from FLV nobody expects anything transparent
     }
     sets_film_t film = {0}, again = {0};
     int size = sets_any_endless(par->extradata, &par->extradata_size) ? AVERROR_INVALIDDATA : sets_film(of, st, &film), same = 0;
@@ -237,7 +327,7 @@ static int sets_finish(const AVOutputFormat *of, AVStream *st, int taken) {
     }
     av_free(film.bytes);
     av_free(again.bytes);
-    return size < 0 ? size : taken ? 2 : same;
+    return size <= 0 ? size : taken ? SETS_TAKEN : same ? SETS_TURNED : SETS_LEFT;
 }
 
 // The same right before the header of the file, which is worth nothing without one.
@@ -251,7 +341,7 @@ static int sets_stay(const AVOutputFormat *of, AVStream *st, int taken) {
 // those from there on, and so does MP4 since FFmpeg 8.0, where they get a description of their own. So each of these headers is
 // finished as the first one was. One of which FFmpeg makes no `hvcC` is left out, and the one before goes on: for an empty one, as
 // FFmpeg would write it, Apple's players refuse the whole file.
-static int sets_beside(const AVOutputFormat *of, AVStream *st, int *lengths, AVPacket *pkt) {
+static int sets_beside(const AVOutputFormat *of, AVStream *st, int *turn, AVPacket *pkt) {
     AVCodecParameters *par = st->codecpar;
     size_t all = 0;
     const uint8_t *given = av_packet_get_side_data(pkt, AV_PKT_DATA_NEW_EXTRADATA, &all);
@@ -265,17 +355,19 @@ static int sets_beside(const AVOutputFormat *of, AVStream *st, int *lengths, AVP
     }
     memcpy(header, given, all);
     int size = (int)all;
+    const int codes = *turn > 0 && *turn <= SETS_TURNED;
     FFSWAP(uint8_t *, par->extradata, header);
     FFSWAP(int, par->extradata_size, size);
-    int rc = unit_prefix(par) > 0 ? *lengths : sets_finish(of, st, *lengths == 2); // a finished one says nothing of the packets
+    // Up to 9.0 `hevc_mp4toannexb` leaves a finished one beside start codes. FFmpeg goes by it, and no longer gives them lengths.
+    int rc = codes && unit_prefix(par) > 0 ? SETS_TURNED : sets_finish(of, st, *turn == SETS_TAKEN);
     FFSWAP(uint8_t *, par->extradata, header);
     FFSWAP(int, par->extradata_size, size);
     if (rc == AVERROR_INVALIDDATA) {
-        rc = *lengths;
+        rc = *turn;
         size = 0;
     }
     if (rc >= 0) {
-        *lengths = rc;
+        *turn = rc;
         rc = av_packet_add_side_data(pkt, AV_PKT_DATA_NEW_EXTRADATA, header, (size_t)size); // in the place of the other
     }
     if (rc < 0) {
@@ -284,16 +376,31 @@ static int sets_beside(const AVOutputFormat *of, AVStream *st, int *lengths, AVP
     return rc;
 }
 
-// Right before a packet is written: puts the length of each unit in the place of its start code, if `*lengths` is 1.
-static int sets_lengths(const AVOutputFormat *of, AVStream *st, int *lengths, AVPacket *pkt) {
-    const int beside = sets_beside(of, st, lengths, pkt);
-    if (beside < 0 || *lengths != 1 || pkt->size <= 0) { // it may have no data at all
+// The next unit of a packet with something in it, behind its start code or behind so many bytes of length.
+static const uint8_t *sets_next(int prefix, const uint8_t **p, const uint8_t *end, int *n) {
+    if (prefix == 0) {
+        return sets_unit(p, end, n);
+    }
+    const uint8_t *at = next_unit(prefix, p, end);
+    while (at != NULL && *p == at) {
+        at = next_unit(prefix, p, end);
+    }
+    *n = at == NULL ? 0 : (int)(*p - at);
+    return at;
+}
+
+// Right before a packet is written: puts the length of each unit in the place of its start code, or a start code in the place of its
+// length, as `*turn` says.
+static int sets_turn(const AVOutputFormat *of, AVStream *st, int *turn, AVPacket *pkt) {
+    const int beside = sets_beside(of, st, turn, pkt);
+    if (beside < 0 || *turn < SETS_TURNED || pkt->size <= 0) { // it may have no data at all
         return beside;
     }
     const uint8_t *end = pkt->data + pkt->size, *p = pkt->data, *at;
+    const int prefix = *turn - SETS_TURNED;
     int64_t size = 0;
     int n = 0;
-    while ((at = sets_unit(&p, end, &n)) != NULL) {
+    while ((at = sets_next(prefix, &p, end, &n)) != NULL) {
         size += 4 + n;
     }
     if (size > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) {
@@ -306,8 +413,8 @@ static int sets_lengths(const AVOutputFormat *of, AVStream *st, int *lengths, AV
     }
     if (rc >= 0) {
         uint8_t *to = whole->data;
-        for (p = pkt->data; (at = sets_unit(&p, end, &n)) != NULL; to += 4 + n) {
-            AV_WB32(to, (uint32_t)n);
+        for (p = pkt->data; (at = sets_next(prefix, &p, end, &n)) != NULL; to += 4 + n) {
+            AV_WB32(to, prefix > 0 ? 1 : (uint32_t)n);
             memcpy(to + 4, at, (size_t)n);
         }
         av_packet_unref(pkt);
@@ -322,7 +429,9 @@ int pion_ffmpeg_test_endless(uint8_t *header, int *size) { return sets_any_endle
 
 int pion_ffmpeg_test_stay(const char *format, void *st) { return sets_stay(av_guess_format(format, NULL, NULL), st, 0); }
 
-int pion_ffmpeg_test_lengths(const char *format, void *st, int *lengths, void *pkt) {
-    return sets_lengths(av_guess_format(format, NULL, NULL), st, lengths, pkt);
+int pion_ffmpeg_test_taken(const char *format, void *st) { return sets_stay(av_guess_format(format, NULL, NULL), st, 1); }
+
+int pion_ffmpeg_test_turn(const char *format, void *st, int *turn, void *pkt) {
+    return sets_turn(av_guess_format(format, NULL, NULL), st, turn, pkt);
 }
 #endif

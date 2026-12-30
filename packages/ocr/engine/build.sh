@@ -32,6 +32,7 @@ url=$(awk -F '\t' '$0 !~ /^#/ { v=$3 } END { print v }' "$HERE/source.tsv")
 tar xzf "$DL/ncnn-$version.tar.gz" -C "$WORK/src" --strip-components=1
 
 CMAKE_ARGS="-DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CXX_STANDARD=11 \
   -DNCNN_SHARED_LIB=OFF \
   -DNCNN_OPENMP=OFF \
   -DNCNN_SIMPLESTL=ON \
@@ -69,9 +70,9 @@ case "$TARGET" in
     NDK=${ANDROID_NDK:?ANDROID_NDK must be set for android-arm64}
     TOOLCHAIN="$NDK/build/cmake/android.toolchain.cmake"
     BIN_DIR=$(echo "$NDK"/toolchains/llvm/prebuilt/*/bin)
-    CXX="$BIN_DIR/aarch64-linux-android24-clang++"
+    CXX="$BIN_DIR/aarch64-linux-android24-clang++ -nostdinc++"
     AR_TOOL="$BIN_DIR/llvm-ar"
-    CMAKE_ARGS="$CMAKE_ARGS -DCMAKE_TOOLCHAIN_FILE=$TOOLCHAIN -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24"
+    CMAKE_ARGS="$CMAKE_ARGS -DCMAKE_TOOLCHAIN_FILE=$TOOLCHAIN -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DANDROID_STL=none -DNCNN_PLATFORM_API=OFF"
     ;;
   linux-x86_64)
     HOST_OS=$(uname -s)
@@ -98,7 +99,8 @@ case "$TARGET" in
   windows-x86_64)
     CXX="x86_64-w64-mingw32-g++-posix"
     AR_TOOL="x86_64-w64-mingw32-ar"
-    CMAKE_ARGS="$CMAKE_ARGS -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc-posix -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++-posix"
+    EXTRA_CXXFLAGS="$EXTRA_CXXFLAGS -D_WIN32_WINNT=0x0601"
+    CMAKE_ARGS="$CMAKE_ARGS -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc-posix -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++-posix -DCMAKE_C_FLAGS=-D_WIN32_WINNT=0x0601 -DCMAKE_CXX_FLAGS=-D_WIN32_WINNT=0x0601"
     ;;
   *)
     echo "unsupported target: $TARGET" >&2
@@ -132,6 +134,9 @@ SAVE
 END
 EOF
     "$AR_TOOL" -M <"$WORK/merge.mri"
+    if [ "$TARGET" = "android-arm64" ]; then
+      "$BIN_DIR/llvm-strip" --strip-debug "$P/lib/libocr_engine.a"
+    fi
     ;;
 esac
 

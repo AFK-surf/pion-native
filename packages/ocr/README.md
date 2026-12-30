@@ -13,3 +13,20 @@ Cross-platform offline OCR bridge for Pion over static `ncnn` CPU (`NCNN_OPENMP=
 - **Deterministic CI double (`native/pion_ocr_fake.c`)**: zero-download fake engine linked under `[link.test]` and `scripts/c-suite.sh` to keep CI well inside the 180s budget.
 - **Verified on-demand model downloads (`src/download.pion`)**: single `.pocr` bundle with `.part` resume, exact byte-length + SHA-256 verification, atomic rename, and offline-friendly errors.
 - **Static cross-platform engine (`engine/`)**: builds `libocr_engine.a` for macOS arm64, iOS arm64 (host-bundled static archive), Android arm64-v8a, Linux x86_64/arm64, and Windows x86_64.
+
+## Shipping it
+
+On Linux (`x86_64`/`arm64`), macOS (`arm64`), Windows (`x86_64`), and Android (`arm64-v8a`), `pionc` automatically downloads, verifies, and links `libocr_engine.a` from `[prebuilt.default.*]`.
+
+- **iOS (iOS 16+ device)**: `[prebuilt.default.*]` intentionally omits iOS (`ocr-ios-arm64.tar.xz` targets iOS 16+ physical devices, not simulators). Without explicit opt-out, `pionc` fails before linking with `E_PREBUILT_SELECT`. Your iOS host `pion.toml` must declare:
+
+  ```toml
+  [link.dep.ocr.ios]
+  prebuilt = "none"
+  ```
+
+  Then fetch the static archive in your host build/packaging script and add `<dir>/lib` to your linker search paths:
+
+  ```sh
+  sh packages/ocr/engine/fetch.sh ios-arm64 <dir>
+  ```

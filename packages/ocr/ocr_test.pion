@@ -256,10 +256,21 @@ test "fake engine end-to-end det, rec, vertical rotation, 1600px slicing, and 64
 }
 
 test "download .part SHA-256 verification, atomic rename, mismatch rejection, and unconfigured guard" (w : World) {
-  // Default unconfigured pack refuses download cleanly (no fabricated URL/SHA).
+  // Explicit unconfigured pack refuses download cleanly.
+  let empty = ModelPack::{ version: "empty", filename: "empty.pocr", url: "", bytes: 0L, sha256: "" }
+  expect(pack_download_size(w, empty) is Err(Unconfigured))
+  expect(download_pack(w, empty) is Err(Unconfigured))
+
+  // Default pack is pinned to the published PP-OCRv5 Mobile FP16 release artifact.
   let def = default_pack()
-  expect(pack_download_size(w, def) is Err(Unconfigured))
-  expect(download_pack(w, def) is Err(Unconfigured))
+  expect(def.bytes == 10716418L)
+  expect(def.sha256 == "88a18967815f038b678a06d5a10253d42e38f9e1f073404d7cb18b09053ee66d")
+  expect(def.url == "https://github.com/AFK-surf/pion-native/releases/download/ocr-engine-20261020-1/ppocrv5-mobile-fp16-v1.pocr")
+  let empty_dir = tmp_path(w, "empty_default_pack_dir")
+  let _ = fs_mkdir_p(w, empty_dir)
+  let _ = fs::remove_file(w, fs::join(empty_dir, def.filename))
+  let _ = fs::remove_file(w, fs::join(empty_dir, def.filename + ".part"))
+  expect(pack_download_size(w, def, dir=empty_dir) == Ok(10716418L))
 
   // Verify SHA-256 of "abc" = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
   let good_sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"

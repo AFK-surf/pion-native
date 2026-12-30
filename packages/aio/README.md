@@ -495,7 +495,7 @@ own `Channel`, `Mutex`, `scope` and `sleep_ms`. On Linux and macOS, `Auto` takes
   file lies on this machine shows only once it is open. So the first one on NFS, SMB or FUSE may hold up the others for as long as the server
   takes; after it only one in 64 is tried at once. With `write` a thread opens each file, since it may have to be made.
 - An `Io` has 32 of those threads, for all its files and names together. So no more than 32 of these calls are under way at a time, however
-  many tasks make one. A thread that is at the same call for longer than 0.1 s does not count (after 0.15.5): another one takes its place, up to
+  many tasks make one. A thread that is at the same call for longer than 0.1 s does not count (since 0.15.6): another one takes its place, up to
   512 in all. So while 40 tasks wait for a server that does not answer, a file on this machine is opened after 0.1 to 0.2 s, and behind 200 of
   them after 1 to 2.5 s, since the first 32 of what waits have the new threads each time. With 0.15.5 and before it waits until the server answers, and
   after that it still does behind 512 of them. So give the files of such a server an `Io` of their own.
@@ -1077,7 +1077,7 @@ of the releases 0.17.0 and 0.17.1 does not compile on Linux.
 | `start`, `concurrent` | yes, up to `tasks` | same | same | same | same | always `NoConcurrency` |
 | Network operations of a batch | go on together | go on together | go on together | go on together | a thread each; `NoConcurrency` when there is no room | go on together |
 | Files in a batch hold up the rest | no | no | no | no | no | yes |
-| Buffers set aside while a `recv_all` is under way | up to half of them, 256 at most; none with `ops=1`, nor before Linux 6.12 (after 0.15.5, 6.14 until then); you cannot take these with `buf` before the last `recv_all` has ended | none | none | none | none | none |
+| Buffers set aside while a `recv_all` is under way | up to half of them, 256 at most; none with `ops=1`, nor before Linux 6.12 (since 0.15.6, 6.14 until then); you cannot take these with `buf` before the last `recv_all` has ended | none | none | none | none | none |
 | Threads of its own | none (the kernel may have some) | a pool, once a batch reads files that are not in memory | a pool, once a batch uses files | a pool, once a batch uses files; none for reads with `direct=true`, but for writes and `sync` also then | one for each waiting operation | none |
 
 For the rules on floating-point controls and other differences with [`Fibers`](#fibers), see above.
@@ -1105,7 +1105,7 @@ has no such number is 20000 plus the system's own.
 On macOS and iOS, whichever implementation runs:
 
 - The system has no way to read or write a file that tells when it is done, so a batch gives every file operation to a
-  thread, also when the data is in memory. At most 32 of them go on at once, not counting those that take longer than 0.1 s (after 0.15.5).
+  thread, also when the data is in memory. At most 32 of them go on at once, not counting those that take longer than 0.1 s (since 0.15.6).
 - `sync` waits until the drive itself has written the data (`F_FULLFSYNC`), which takes much longer than `fsync`.
 - `direct=true` reads and writes past the cache, but the system may still use what the cache already holds.
 - A block device cannot be opened (`Invalid`).
@@ -1215,7 +1215,7 @@ about what the loop by hand does, and `recv_all` with `Uring` less. With 100 con
 mostly uses more. Between 6.8 and 7.0 the kernel changed how much io_uring reads at once (6.14 or so); the library works
 differently on each side of that.
 
-From 6.12 on the kernel puts what `recv_all` gets into the buffers itself (after 0.15.5, from 6.14 on until then), which saves a system
+From 6.12 on the kernel puts what `recv_all` gets into the buffers itself (since 0.15.6, from 6.14 on until then), which saves a system
 call for each message. Three machines of GitHub's with 6.12, one core for the server, answers a second:
 
 | Connections | `recv_all` against before | against `recv` |
@@ -1308,6 +1308,10 @@ What a program written for an older version may notice, and what to do about it.
 
 | Version | Before | Now | What to change |
 | --- | --- | --- | --- |
+| 0.15.6 | On Linux some waits went by the system's clock: where that was set back meanwhile, they took as much longer. One was `wait` with a `timeout_ms`, of a batch with `Fake` that has a `BatchWaker` and nothing in flight. The others are inside the library: how long it keeps a thread for the next call that needs one (10 s), and how soon a thread that waits for a `Mutex` looks at it again by itself | Nothing that waits here goes by that clock any more | Nothing |
+| 0.15.6 | With `Fibers`, so with `Auto` on Linux and macOS as well: while 32 tasks waited for a file or a name on a server that did not answer, whatever else needed a thread for files waited along, also for a file on the same machine, until the server answered. So did the files of a batch with `Epoll`, `Kqueue` and `Iocp` | What takes such a thread for longer than 0.1 s does not count as one of the 32: another thread goes on with the rest, up to 512 in all. Beside 40 tasks that wait like that, a file on the same machine is opened after 0.1 to 0.2 s ([more](#fibers)) | Nothing. An `Io` of its own for such a server is still better, since behind hundreds of tasks that wait for it the others wait for a second or more. And beside exactly 31 of them a task that makes one file after the other is slower than before: 35,800 files in 2.5 s and not 63,400 |
+| 0.15.6 | With `Uring` on Linux 6.12 and 6.13, `recv_all` set no buffers aside: `buf` gave each one that the program did not hold | As from 6.14 on, up to half of them, 256 at most, are set aside while a `recv_all` is under way, so `buf` says `Full` sooner. With up to 100 connections a server on one core gives 2 to 15% more answers ([more](#what-was-measured)) | Where a program holds more than half of the buffers at once, give the batch more `ops` |
+| 0.15.6 | With `Uring` and `Fibers`, so with `Auto` on Linux as well: in the child of a `fork`, `recv_all` on a connection from before mixed up what came in, on Linux 6.14 to 6.17. The batch gave the same bytes again and again, others were lost, and then the child crashed | Each byte comes once and in order, as on every other kernel | Nothing |
 | 0.15.5 | Where Linux gives large pages to every program (`/sys/kernel/mm/transparent_hugepage/enabled` says `always`), the first buffer that a `Batch` used took 2 MiB of memory, and so did each further 2 MiB of buffers of which one was used. Four processes that passed requests on to each other took 28 to 30 MiB. Before Linux 5.8 a `Batch` could lose data there: when the program started another one, or called `fork`, while a file opened with `direct=true` was read, such a read could say that all had come, and in its buffer was what lay there before. And where a program has to ask for large pages, as on Ubuntu, nobody did for such files, though most of the processor time of a large read goes into the single pages | Of the buffers only what was used takes memory: 14.5 MiB for those four. And from Linux 5.8 on a `Batch` with buffers of more than 4096 bytes asks for large pages with its first read or write of such a file. One read of 64 KiB takes 25 to 45 % less processor time, one of 1 MiB 73 to 77 %, and where the disk is no limit 1.8 times and 3 times as much was read. On an older Linux the buffers stay on small pages, and buffers of 4096 bytes, or of a multiple of that, lose nothing. Where every program had large pages, a large read takes more processor time there than before | Nothing |
 | 0.15.5 | In the child of a `fork`, a `Channel` from before where somebody was waiting at that moment: what the child sent there went to that one, which is in the parent alone, and was lost. If it was a thread, as each task is with `Threads`, `Epoll`, `Uring` and `Kqueue`, the child wrote into memory that may have been somebody else's by then. And if a thread had just been woken there, or was just using it, the child could stand still for ever | The child has a copy of what lay in it, and nobody waits there: what it sends it can take out again, and its own tasks and threads use it like any other. Only one that another thread was just using is empty there | Nothing |
 | 0.15.5 | Only one `Listener` could have a port. A program with an `Io` for each thread had to take all clients in one of them and hand them on | `Io::listen` takes `share_port=true`: on Linux several may then listen on one port, in one program or in several, and each client comes to one of them. `Unsupported` on other systems | Nothing. [What it is good for](#an-io-for-each-thread) |

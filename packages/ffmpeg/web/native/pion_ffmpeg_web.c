@@ -3410,7 +3410,7 @@ static int hevc_parse_vps(const uint8_t *nalu, int nalu_len, hevc_ps_info_t *out
 static int hevc_parse_sps(const uint8_t *nalu, int nalu_len, hevc_ps_info_t *out, uint8_t *rbsp_out, int rbsp_cap, int *rbsp_len_out) {
     memset(out, 0, sizeof(*out));
     out->colours = NOT_SAID;
-    if (nalu_len < 15 || ((nalu[0] >> 1) & 0x3f) != 33 || nalu_len > rbsp_cap) {
+    if (nalu_len < 15 || ((nalu[0] >> 1) & 0x3f) != 33 || sets_layer(nalu) > 0 || nalu_len > rbsp_cap) {
         return 0;
     }
     int rlen = hevc_ebsp_to_rbsp(nalu, nalu_len, rbsp_out, rbsp_cap);
@@ -3892,6 +3892,57 @@ static int smart_attach_hevc_ed_if_changed(copied_t *c, AVPacket *p, const uint8
     return smart_set_active_hevc_ed(c, ed, len);
 }
 
+// Builds an ISO/IEC 14496-15 hvcC record for `hvc1` from Annex B parameter sets via FFmpeg's own muxer (`sets_film`),
+// so chroma format, bit depth, spatial segmentation and further layers (such as Apple's transparent layer) all come from FFmpeg.
+static int smart_hevc_hvcc_from_annexb(const uint8_t *annexb, int annexb_len, uint8_t **out, int *out_len) {
+    *out = NULL;
+    *out_len = 0;
+    if (annexb == NULL || annexb_len <= 0 || annexb_len > INT_MAX - AV_INPUT_BUFFER_PADDING_SIZE) {
+        return AVERROR_INVALIDDATA;
+    }
+    uint8_t *copy = av_mallocz((size_t)annexb_len + AV_INPUT_BUFFER_PADDING_SIZE);
+    if (copy == NULL) {
+        return AVERROR(ENOMEM);
+    }
+    memcpy(copy, annexb, (size_t)annexb_len);
+    int copy_len = annexb_len;
+    if (sets_any_endless(copy, &copy_len)) {
+        av_free(copy);
+        return AVERROR_INVALIDDATA;
+    }
+    AVCodecParameters *par = avcodec_parameters_alloc();
+    if (par == NULL) {
+        av_free(copy);
+        return AVERROR(ENOMEM);
+    }
+    par->codec_type = AVMEDIA_TYPE_VIDEO;
+    par->codec_id = AV_CODEC_ID_HEVC;
+    par->codec_tag = MKTAG('h', 'v', 'c', '1');
+    par->width = 64;
+    par->height = 64;
+    par->extradata = copy;
+    par->extradata_size = copy_len;
+    AVStream dummy = {0};
+    dummy.codecpar = par;
+    sets_film_t film = {0};
+    int rc = sets_film(av_guess_format("mp4", NULL, NULL), &dummy, &film);
+    avcodec_parameters_free(&par);
+    if (rc <= 0) {
+        av_free(film.bytes);
+        return rc < 0 ? rc : AVERROR_INVALIDDATA;
+    }
+    uint8_t *buf = malloc((size_t)rc);
+    if (buf == NULL) {
+        av_free(film.bytes);
+        return AVERROR(ENOMEM);
+    }
+    memcpy(buf, film.bytes + film.at, (size_t)rc);
+    av_free(film.bytes);
+    *out = buf;
+    *out_len = rc;
+    return 0;
+}
+
 // Builds either a valid ISO/IEC 14496-15 hvcC record (when `is_avcc == 1`) or an Annex B VPS+SPS+PPS buffer
 // (when `is_avcc == 0`, which movenc converts to hvcC via ff_isom_write_hvcc) for a multi-stsd hvc1 entry.
 static int smart_build_hevc_extradata(int is_avcc, const uint8_t *vps, int vps_len, const uint8_t *sps, int sps_len,
@@ -3902,76 +3953,30 @@ static int smart_build_hevc_extradata(int is_avcc, const uint8_t *vps, int vps_l
         vps_len > 65535 || sps_len > 65535 || pps_len > 65535) {
         return AVERROR_INVALIDDATA;
     }
-    if (!is_avcc) {
-        int total = 12 + vps_len + sps_len + pps_len;
-        uint8_t *buf = malloc((size_t)total);
-        if (buf == NULL) {
-            return AVERROR(ENOMEM);
-        }
-        int o = 0;
-        const uint8_t *nals[3] = {vps, sps, pps};
-        const int lens[3] = {vps_len, sps_len, pps_len};
-        for (int i = 0; i < 3; i++) {
-            buf[o++] = 0;
-            buf[o++] = 0;
-            buf[o++] = 0;
-            buf[o++] = 1;
-            memcpy(buf + o, nals[i], (size_t)lens[i]);
-            o += lens[i];
-        }
-        *out = buf;
-        *out_len = o;
-        return 0;
-    }
-    uint8_t rbsp[16] = {0};
-    int rlen = 0, zeros = 0;
-    for (int i = 2; i < sps_len && rlen < (int)sizeof(rbsp); i++) {
-        uint8_t b = sps[i];
-        if (zeros == 2 && b == 3) {
-            zeros = 0;
-            continue;
-        }
-        rbsp[rlen++] = b;
-        zeros = b == 0 ? zeros + 1 : 0;
-    }
-    if (rlen < 13) {
-        return AVERROR_INVALIDDATA;
-    }
-    int total = 23 + (5 + vps_len) + (5 + sps_len) + (5 + pps_len);
+    int total = 12 + vps_len + sps_len + pps_len;
     uint8_t *buf = malloc((size_t)total);
     if (buf == NULL) {
         return AVERROR(ENOMEM);
     }
-    buf[0] = 1; // configurationVersion
-    memcpy(buf + 1, rbsp + 1, 12); // general_profile_space/tier/idc, compat flags, constraint flags, level_idc
-    buf[13] = 0xF0; // 1111 + min_spatial_segmentation_idc high
-    buf[14] = 0x00; // min_spatial_segmentation_idc low
-    buf[15] = 0xFC; // 111111 + parallelismType (0)
-    buf[16] = 0xFD; // 111111 + chromaFormat (1 = 4:2:0)
-    buf[17] = 0xF8; // 11111 + bitDepthLumaMinus8 (0 = 8-bit)
-    buf[18] = 0xF8; // 11111 + bitDepthChromaMinus8 (0 = 8-bit)
-    buf[19] = 0x00; // avgFrameRate high
-    buf[20] = 0x00; // avgFrameRate low
-    int num_tl = ((rbsp[0] >> 1) & 7) + 1;
-    int nested = rbsp[0] & 1;
-    buf[21] = (uint8_t)(((num_tl & 7) << 3) | (nested << 2) | 3); // cfr=0, numTemporalLayers, temporalIdNested, lengthSizeMinusOne=3
-    buf[22] = 3; // numOfArrays (VPS, SPS, PPS)
-    int o = 23;
-    const int types[3] = {32, 33, 34};
+    int o = 0;
     const uint8_t *nals[3] = {vps, sps, pps};
     const int lens[3] = {vps_len, sps_len, pps_len};
     for (int i = 0; i < 3; i++) {
-        buf[o++] = (uint8_t)(0x80 | types[i]); // array_completeness = 1 for hvc1
+        buf[o++] = 0;
+        buf[o++] = 0;
         buf[o++] = 0;
         buf[o++] = 1;
-        buf[o++] = (uint8_t)((lens[i] >> 8) & 0xff);
-        buf[o++] = (uint8_t)(lens[i] & 0xff);
         memcpy(buf + o, nals[i], (size_t)lens[i]);
         o += lens[i];
     }
-    *out = buf;
-    *out_len = o;
-    return 0;
+    if (!is_avcc) {
+        *out = buf;
+        *out_len = o;
+        return 0;
+    }
+    int rc = smart_hevc_hvcc_from_annexb(buf, o, out, out_len);
+    free(buf);
+    return rc;
 }
 
 static int smart_convert_bridge_packet(const copied_t *c, const uint8_t *data, int len, uint8_t **out, int *out_len,
@@ -4311,8 +4316,6 @@ static int smart_extract_hevc_vps_sps_pps(copied_t *c, const AVCodecParameters *
     if (buf == NULL) {
         return AVERROR(ENOMEM);
     }
-    const uint8_t *first_vps = NULL, *first_sps = NULL, *first_pps = NULL;
-    int first_vps_len = 0, first_sps_len = 0, first_pps_len = 0;
     int dst = 0;
     const int order[3] = {32, 33, 34};
     for (int oi = 0; oi < 3; oi++) {
@@ -4330,22 +4333,12 @@ static int smart_extract_hevc_vps_sps_pps(copied_t *c, const AVCodecParameters *
             if (n > 1) {
                 int nt = (ed[nalu_start] >> 1) & 0x3f;
                 if (nt == order[oi]) {
-                    if (nt == 32 && first_vps == NULL) {
-                        first_vps = ed + nalu_start;
-                        first_vps_len = n;
-                    } else if (nt == 33) {
+                    if (nt == 33) {
                         int sps_rc = smart_record_src_hevc_sps(c, par, ed + nalu_start, n);
                         if (sps_rc < 0) {
                             free(buf);
                             return sps_rc;
                         }
-                        if (first_sps == NULL) {
-                            first_sps = ed + nalu_start;
-                            first_sps_len = n;
-                        }
-                    } else if (nt == 34 && first_pps == NULL) {
-                        first_pps = ed + nalu_start;
-                        first_pps_len = n;
                     }
                     // Always format HEVC parameter sets as 4-byte length-prefixed HVCC so movenc never
                     // runs ff_hevc_annexb2mp4 (which strips in-band PS for hvc1).
@@ -4363,8 +4356,7 @@ static int smart_extract_hevc_vps_sps_pps(copied_t *c, const AVCodecParameters *
     }
     uint8_t *hvcc = NULL;
     int hvcc_len = 0;
-    int ed_rc = smart_build_hevc_extradata(1, first_vps, first_vps_len, first_sps, first_sps_len,
-                                           first_pps, first_pps_len, &hvcc, &hvcc_len);
+    int ed_rc = smart_hevc_hvcc_from_annexb(ed, len, &hvcc, &hvcc_len);
     if (ed_rc < 0) {
         free(buf);
         return ed_rc;

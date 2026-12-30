@@ -428,10 +428,10 @@ test('each clip of two encoders is heard at its own rate, wherever the part befo
 });
 
 /** The file that copying the pictures of an MP4 up to `endUs` makes, from the one at `startUs` on. */
-async function copied(bytes, endUs, startUs = 0) {
+async function copied(bytes, endUs, startUs = 0, copy = COPY.PICTURES) {
   const output = await openOutput(null, null, 'memory');
   const job = ff.openJob(film(bytes), output, {
-    parts: [{ startUs, endUs, speed: 1 }], copy: COPY.PICTURES, video: true, audio: false, decodeOutside: false, encodeOutside: false,
+    parts: [{ startUs, endUs, speed: 1 }], copy, video: true, audio: false, decodeOutside: false, encodeOutside: false,
     width: 0, height: 0, fpsNum: 0, fpsDen: 0, videoBitRate: 0, audioBitRate: 0, videoFilters: '', audioFilters: '',
   });
   let file;
@@ -487,6 +487,48 @@ test('a copy of a film with a transparent layer has the headers of that layer', 
   const lower = Buffer.from(clear);
   lower[lower.indexOf('hvcC') + 4 + 12]--;
   for (const film of [clear, lower]) for (const startUs of [0, 2 * S]) assert.equal(header(await copied(film, 4 * S, startUs)), header(film), `from ${startUs}`);
+
+  // From MPEG-TS (Annex B) a smart copy makes the same header via FFmpeg, keeping the layer-1 SPS and PPS too.
+  const dir = await mkdtemp(join(tmpdir(), 'skip-ts-'));
+  let ts;
+  try {
+    await writeFile(join(dir, 'clear.mov'), clear);
+    execFileSync('ffmpeg', ['-v', 'error', '-i', join(dir, 'clear.mov'), '-c', 'copy', join(dir, 'clear.ts')]);
+    ts = await readFile(join(dir, 'clear.ts'));
+  } finally {
+    await rm(dir, { recursive: true });
+  }
+  const plainTs = header(await copied(ts, 4 * S, 0));
+  assert.match(plainTs, /420901.*440948/);
+  for (const startUs of [0, 2 * S]) {
+    assert.equal(header(await copied(ts, 4 * S, startUs, COPY.PICTURES | COPY.SMART_VIDEO)), plainTs, `ts smart from ${startUs}`);
+  }
+
+  // A bridge keyframe's own hvcC also comes from FFmpeg, so non-4:2:0 / 10-bit SPS fields are never overwritten with 4:2:0 8-bit.
+  // ffmpeg -f lavfi -i color=c=blue:s=64x64:r=1 -frames:v 1 -c:v libx265 -pix_fmt yuv422p10le -x265-params info=0:log-level=error -f hevc -
+  const bridge = gunzipSync(Buffer.from('H4sIAAAAAAACA2NgYGB0YORh/P+fhYOBgZlhLphkkJs6g5MBKOXEyIgqvkGhkeVmatokn/WMGWAhCOEAUuzCeLBoixKQyajBuF644en9Hf//Hfm9oXr5i797/gdtm9wAAPYrjP1tAAAA', 'base64'));
+  const output = await openOutput(null, null, 'memory');
+  const job = ff.openJob(film(clear), output, {
+    parts: [{ startUs: 0, endUs: 3 * S, speed: 1 }], copy: COPY.PICTURES | COPY.SMART_VIDEO, video: true, audio: false, decodeOutside: false, encodeOutside: false,
+    width: 0, height: 0, fpsNum: 0, fpsDen: 0, videoBitRate: 0, audioBitRate: 0, videoFilters: '', audioFilters: '',
+  });
+  let withBridge;
+  try {
+    job.setCopyWindow(0, 2 * S);
+    while (job.step() !== STEP.DONE) { /* copy first two seconds */ }
+    job.writeBridgePacket(bridge, 2 * S, S, true);
+    job.finish();
+  } finally {
+    job.close();
+    withBridge = Buffer.from(await (await output.close()).arrayBuffer());
+  }
+  const boxes = [];
+  for (let i = 0; (i = withBridge.indexOf('hvcC', i)) >= 4; i += 4) {
+    const size = withBridge.readUInt32BE(i - 4);
+    boxes.push(withBridge.subarray(i + 4, i - 4 + size));
+  }
+  assert.equal(boxes.length, 2);
+  assert.deepEqual([boxes[1][16] & 3, (boxes[1][17] & 7) + 8, (boxes[1][18] & 7) + 8], [2, 10, 10]);
 });
 
 // Edits of the pictures and of the sound of `SCREEN`, whose pictures last 2 s each: `[lengthMs, startMs]`, with null for a gap.

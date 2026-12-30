@@ -92,7 +92,7 @@ struct seat {
 };
 #define LOOK INT64_C(50000) /* ns between two looks */
 #define STAYS_FOR 3 /* so many looks for nothing before who took something that was woken stops looking for more */
-#define PACE_CALLS 4 /* so many calls of a `Channel` later the running task still goes on: see `pace_from` */
+#define PACE_CALLS 4 /* so many calls of a `Channel` later the running task still goes on: see `pace_on` */
 #define LOOK_ANYWAY 5000000 /* a backstop: nobody sleeps longer than that while anything lies there, whoever looks */
 #define STUCK_FOR 5000000 /* so long nothing went on there: then also a thread that has more to do than that one takes a task */
 #define BRIEF 5000 /* a thread that gets on faster than that with each of its tasks needs no help */
@@ -493,8 +493,8 @@ static AWAY int seat_leave(group *g) { /* behind the group's wait */
  * on next, and two that only talk to each other need no locked instruction for that. From the ring of the seat (`woken`)
  * whoever has nothing to do takes half. It goes into the ring
  *
- * - at once, if the task that woke it goes on for long after that, by what it showed so far (`pace_of`), if turns take long at
- *   this thread (`are_slow`), see `soon_over`, if it took long itself the last time (`is_long`), or if it has time (`calm`);
+ * - at once, if the task that woke it goes on for long after that, by what it showed so far, or is steady (`pace_of`), if turns take
+ *   long at this thread (`are_slow`), see `soon_over`, if it took long itself the last time (`is_long`), or if it has time (`calm`);
  * - when that one wakes one more, or uses a `Channel` again and does not have to wait: so it goes on (`soon_on`);
  * - when so many went before all others (`IN_A_ROW`) that these have their turn, or while turns take long (`sched_next`).
  *
@@ -635,7 +635,7 @@ void pion_aio_test_few(int32_t n) { atomic_store(&g_few, n < 0 ? SHARE : n); }
 #define FEW SHARE
 #endif
 static int are_many(const io_t *io) { return atomic_load_explicit(&io->nfresh, memory_order_relaxed) > FEW; }
-/* So many turns are over: what one takes here, for `is_quick`. To read the clock at each would cost more than what this decides
+/* So many turns are over: what one takes here, for `is_slow`. To read the clock at each would cost more than what this decides
  * about. The time that nobody ran is not counted.
  *
  * One that takes `LONG_TURN` each time somebody wakes it has every other turn for as long as nobody knows that, and a hundred that stand in line wait for 30 to 60 ms (`fewer`). Nobody sees such a turn begin in
@@ -665,14 +665,35 @@ static void looked_on(int64_t from) {
   same_turn(s);
   if (s->switches >= SHARED_AT(s)) turns_over(s, now);
 }
-/* The running task woke somebody, with several cores: see `pace_of`. */
-static void pace_from(sched *s) {
+/* The running task goes on behind one more call. */
+static void pace_on(sched *s) {
+  if (s->calls < PACE_CALLS - 1) s->calls++;
+  else pace_of(s);
+}
+/* The running task woke `f` (NULL: a thread), with several cores: see `pace_of`. */
+#define WHICH(f) ((uint32_t)((uintptr_t)(f) >> 4)) /* no two of them lie closer to each other than that */
+static void pace_from(sched *s, const fiber *f) {
   sched_talks(s);
+  if (s->slow) s->woke_last = WHICH(f);
   if (s->cur->due > 0) s->cur->due--;
   else if (!s->since) { s->since = now_ns(); s->calls = 0; }
-  else if (++s->calls >= PACE_CALLS) pace_of(s);
+  else pace_on(s);
 }
-static int is_quick(const sched *s) { return s->cur->pace == QUICK_ONE && !s->slow; }
+/* The turn of the running task, by a number that no other one has at any thread. What comes behind a wait without a switch (`same_turn`) is one by itself, and each of the two counts one on. */
+static uint64_t this_turn(const sched *s) { return (uint64_t)s->number << 32 | (uint32_t)((uint32_t)s->switches + s->again); }
+/* The running task wakes `f`, which waits at another thread: whether it counts that turns take long here. Then `f` had better have a thread for itself, so it is left at its own one, and that one is called for it, which
+ * takes a call of the system. Once in a turn is enough for each thread: for all that are woken there behind that the pace of the running task counts alone. Else one that wakes others all the time and never waits had
+ * to make such a call for each of them, since what turns take is measured only once some are over (`turns_over`), and it is still in the same one.
+ *
+ * Whoever was woken here last is left there each time: of two that only talk to each other one wakes the other again in the same turn where the answer is there already, and both would be at one thread then, to part
+ * with the next wake. So is everybody with seats in several Ios, since nothing may lie in a hand there (`soon_none`). */
+static int is_slow(const sched *s, const fiber *f) {
+  if (!s->slow || !f || s->seats->beside) return s->slow;
+  const sched *on = atomic_load_explicit(&f->on, memory_order_relaxed);
+  return WHICH(f) == s->woke_last || atomic_load_explicit(&on->told_in, memory_order_relaxed) != this_turn(s);
+}
+/* Whether `f` comes along then, though its own thread may have nothing to do. */
+static int comes_along(const sched *s, const fiber *f) { return (s->cur->pace == QUICK_ONE || s->cur->pace == STEADY_ONE) && !is_slow(s, f); }
 /* One more thread could be hired, and all that are there have something to do. */
 static int all_busy(const io_t *io) {
   int32_t more = atomic_load_explicit(&io->cores, memory_order_relaxed) - 1 - atomic_load_explicit(&io->nhired, memory_order_relaxed);
@@ -684,14 +705,22 @@ static io_t *soon_put(sched *s, fiber *f) {
   atomic_store_explicit(&s->soon, f, memory_order_release);
   return had ? woken_lay(s, had, 0) : NULL;
 }
+/* The running task, whose pace that is, woke `f`, which had better not wait in the hand. Where somebody looks for such ones, but sleeps until its next look, one that goes on for long calls it each time. A steady one does
+ * that once in a turn: that thread comes, takes half of what lies here, and looks on by itself then. Each call takes longer than what such a task does in between. */
+static io_t *woken_ring(sched *s, fiber *f, int pace, int calm) {
+  const uint32_t turn = (uint32_t)this_turn(s);
+  io_t *call = woken_lay(s, f, !calm && (pace != STEADY_ONE || s->called_in != turn));
+  if (call && pace == STEADY_ONE) s->called_in = turn;
+  return call;
+}
 /* The running task woke `f`, which is this thread's by now. The same comes back. One that did not show yet how long it goes on
  * counts as quick here: if it is not, whom it woke is taken out of the hand soon enough (`soon_left`). But not while nobody
  * sleeps who could do that and a thread could be hired: that takes until `stall_watch` sees it (`seat_kept`), and the ring hires
  * one at once. In `fiber_fetch` it does not either, since there it would take one along that may have a thread for itself. */
 static __attribute__((noinline)) io_t *soon_over(sched *s, fiber *f, int calm) {
-  int lay = calm || f->is_long || s->slow || s->cur->pace == LONG_ONE || (s->cur->pace == UNKNOWN && all_busy(f->of->io));
-  pace_from(s);
-  return lay ? woken_lay(s, f, !calm) : soon_put(s, f);
+  const int pace = s->cur->pace, lay = calm || f->is_long || s->slow || pace > QUICK_ONE || (pace == UNKNOWN && all_busy(f->of->io));
+  pace_from(s, f);
+  return lay ? woken_ring(s, f, pace, calm) : soon_put(s, f);
 }
 /* The most frequent case. */
 static inline __attribute__((always_inline)) int soon_quick(const sched *s) { return s->cur->due > 0 && !s->slow && !soon_of(s) && !MOVE_ALL(); }
@@ -704,7 +733,7 @@ static inline __attribute__((always_inline)) void soon_quickly(sched *s, fiber *
 static void seats_told(io_t *io);
 /* The running task goes on after a call that did not wait and woke nobody. */
 static __attribute__((noinline)) void soon_on(sched *s) {
-  if (s->since && ++s->calls >= PACE_CALLS) pace_of(s);
+  if (s->since) pace_on(s);
   fiber *f = soon_take(s);
   if (f) seats_told(woken_lay(s, f, 0));
 }
@@ -1597,16 +1626,16 @@ int32_t pion_aio_test_all_asleep(int64_t h) {
   mu_unlock(&io->lock);
   return yes;
 }
-/* Turns are short here from now on, and the running task showed by now that it is quick, or (0) that it goes on for long; below 0
+/* Turns are short here from now on (2: they take long), and the running task showed by now that it is quick, or (0) that it goes on for long, or (3) that it is steady; below 0
  * that stays as it is. On a machine where all takes long it might never come to that by itself. */
 void pion_aio_test_quick(int32_t yes);
 void pion_aio_test_quick(int32_t yes) {
   CALL(WAITS);
   sched *s = t_sched;
-  s->slow = 0;
+  s->slow = yes == 2;
   if (yes < 0) return;
   s->since = 0;
-  s->cur->pace = yes ? QUICK_ONE : LONG_ONE;
+  s->cur->pace = yes == 3 ? STEADY_ONE : yes ? QUICK_ONE : LONG_ONE;
   s->cur->due = s->cur->step = yes ? PACE_MOST : 0;
 }
 /* It was just measured that turns are short here: so the thread does not look again before 64 more are over, see `turns_over`. */
@@ -1619,6 +1648,31 @@ void pion_aio_test_measured(void) {
   s->turns_at = s->switches;
   s->turns_from = now_ns();
   SHARE_AT(s, s->switches + 64);
+}
+/* A task wakes somebody, goes on behind `calls` more calls with `each` between one and the next, and then for `last` until it stops, in 1/1000 of `QUICK_NS`. 1: that is
+ * quick, 2: steady, 3: it goes on for long. The clock goes on besides, so it may seem to take longer than that, but never shorter. */
+int32_t pion_aio_test_pace(int32_t calls, int64_t each, int64_t last);
+int32_t pion_aio_test_pace(int32_t calls, int64_t each, int64_t last) {
+  model m = model_new(1);
+  io_t io = {0};
+  static seat at;
+  memset(&at, 0, sizeof at);
+  at.io = &io;
+  at.on = m.s;
+  m.s->seats = &at;
+  pace_from(m.s, m.f);
+  for (int32_t i = 0; i < calls && m.s->since; i++) {
+    m.s->since -= each * QUICK_NS / 1000;
+    if (i % 2) pace_from(m.s, m.f); /* it wakes one more */
+    else soon_on(m.s);
+  }
+  if (m.s->since) {
+    m.s->since -= last * QUICK_NS / 1000;
+    pace_of(m.s);
+  }
+  const int32_t pace = m.s->cur->pace;
+  model_over(m);
+  return pace;
 }
 /* One task in line and two pairs that wake each other, one pair at each seat. In how many turns does the one in line
  * go on? There is always one in each ring again when the next turn of the rings comes. */

@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
-  PION_REV: bd95f04ff3d3b18c559818f0c5d970dbc53e2a5b # as in ci.yml
+  PION_REV: abc8f487b9f48c2c586b84617dd50d26076ce5fc # as in ci.yml
 
 jobs:
   main-reuse:
@@ -136,15 +136,15 @@ jobs:
 
       - name: Fetch pionc
         if: matrix.pion
-        uses: AFK-surf/pion/.github/actions/setup-pion@ef279ca65a9cb011abcea5e8dfb1f6c04f8735ec
+        uses: AFK-surf/pion/.github/actions/setup-pion@abc8f487b9f48c2c586b84617dd50d26076ce5fc
         with:
           mode: fetch
           pion-rev: ${{ env.PION_REV }}
           self-test: version
           toolchain-sha256: |
-            linux-x86_64 c8565e0356777cf4ba292801a0943ef1cd22ea96d9767bb01174e1670ceec85a
-            darwin-arm64 4ee3fb04e745824b444e631c734dceb0f2c510d371a4a75f4d0317547a47d716
-            windows-x86_64 345e74b9108b3cdb313f0d829fc021459a71f97875f064da3f0e0ccb11d7684c
+            linux-x86_64 1a0400d422329659d6f743484a5329421b3de275aa4afe3c4a045a1c12756ff9
+            darwin-arm64 a356ce9a40d665dbe017c41750fbfd114ee65a706d689458483460e9e4c81e08
+            windows-x86_64 42129d90031c04b5362014d07e16b7a7109cc2dd7352fcb5d2f9d368edc8d6b2
 
       - name: Hear from Pion
         if: matrix.pion

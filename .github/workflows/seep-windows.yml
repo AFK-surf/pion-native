@@ -42,7 +42,7 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
-  PION_REV: bd95f04ff3d3b18c559818f0c5d970dbc53e2a5b
+  PION_REV: abc8f487b9f48c2c586b84617dd50d26076ce5fc
 
 jobs:
   windows:
@@ -62,12 +62,12 @@ jobs:
 
       - name: Fetch Pion toolchain
         id: pion
-        uses: AFK-surf/pion/.github/actions/setup-pion@ef279ca65a9cb011abcea5e8dfb1f6c04f8735ec
+        uses: AFK-surf/pion/.github/actions/setup-pion@abc8f487b9f48c2c586b84617dd50d26076ce5fc
         with:
           mode: fetch
           pion-rev: ${{ env.PION_REV }}
           self-test: version
-          toolchain-sha256: 345e74b9108b3cdb313f0d829fc021459a71f97875f064da3f0e0ccb11d7684c
+          toolchain-sha256: 42129d90031c04b5362014d07e16b7a7109cc2dd7352fcb5d2f9d368edc8d6b2
 
       - name: Add MinGW to PATH
         env:
@@ -87,7 +87,7 @@ jobs:
           "$cc" --version
 
       - name: Restore Pion caches
-        uses: AFK-surf/pion/.github/actions/setup-pion@ef279ca65a9cb011abcea5e8dfb1f6c04f8735ec
+        uses: AFK-surf/pion/.github/actions/setup-pion@abc8f487b9f48c2c586b84617dd50d26076ce5fc
         with:
           mode: restore
           pionc: ${{ steps.pion.outputs.pionc }}
@@ -132,7 +132,7 @@ jobs:
 
       - name: Save Pion caches
         if: github.ref == 'refs/heads/main'
-        uses: AFK-surf/pion/.github/actions/setup-pion@ef279ca65a9cb011abcea5e8dfb1f6c04f8735ec
+        uses: AFK-surf/pion/.github/actions/setup-pion@abc8f487b9f48c2c586b84617dd50d26076ce5fc
         with:
           mode: save
           pionc: ${{ steps.pion.outputs.pionc }}

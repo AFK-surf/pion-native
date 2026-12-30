@@ -478,7 +478,7 @@ own `Channel`, `Mutex`, `scope` and `sleep_ms`. On Linux and macOS, `Auto` takes
   task that wants it keeps its thread asleep until it is free. Open the `Io` first.
 - Files: a read that the page cache can answer and a write of up to 64 KiB through the cache are done at once. The system may
   keep a write waiting when too much is not on the disk yet; when that kept the thread for more than 1 ms, twice in a row,
-  writes go to one of the threads for files (32 at most) for a hundred times as long, then it tries again. On Linux, `direct`
+  writes go to one of the threads for files (below) for a hundred times as long, then it tries again. On Linux, `direct`
   reads and writes use kernel AIO (`io_submit`, falling back to those threads where needed), and everything else that would
   wait goes to those threads so no file operation runs on a thread's io_uring. Some file systems do not tell whether the page
   cache can answer: `tmpfs`, all of them on macOS and Windows, and often what a container sees as its own disk. There a small
@@ -493,10 +493,12 @@ own `Channel`, `Mutex`, `scope` and `sleep_ms`. On Linux and macOS, `Auto` takes
 - `open_file` goes to those threads as well (since 0.15.1), since to open or make a file can take seconds while the disk is busy. Only on
   Linux, and only to read, a task opens at once what the system has in memory. The rules are those of `stat_file` but for one: whether the
   file lies on this machine shows only once it is open. So the first one on NFS, SMB or FUSE may hold up the others for as long as the server
-  takes; after it only one in 64 is tried at once. With `write` a thread opens each file, since it may have to be made. An `Io` has 32 of
-  those threads at most, for all its files and names together. So no more than 32 files are opened at a time that way, however many tasks
-  ask for one. And while 32 tasks wait for a server that does not answer, whatever else needs such a thread waits too, also for a file on
-  this machine. So give the files of such a server an `Io` of their own.
+  takes; after it only one in 64 is tried at once. With `write` a thread opens each file, since it may have to be made.
+- An `Io` has 32 of those threads, for all its files and names together. So no more than 32 of these calls are under way at a time, however
+  many tasks make one. A thread that is at the same call for longer than 0.1 s does not count (after 0.15.5): another one takes its place, up to
+  512 in all. So while 40 tasks wait for a server that does not answer, a file on this machine is opened after 0.1 to 0.2 s, and behind 200 of
+  them after 1 to 2 s, since the first 32 of what waits have the new threads each time. With 0.15.5 and before it waits until the server answers, and
+  after that it still does behind 512 of them. So give the files of such a server an `Io` of their own.
 - To close a file can take long as well. Where that is known `io.close_file(f)` has one of those threads do it (since 0.15.1). On Linux that is any file on NFS, SMB, 9P or FUSE, since the server is asked; one that had something in it before
   `truncate=true` emptied it, which ext4, XFS and Btrfs write to the disk then (on a machine of GitHub's 128 MiB took half a
   second, 4 KiB up to 60 ms); one opened with `write` where the system does not say that it lies on this machine, as on FAT;
@@ -1103,7 +1105,7 @@ has no such number is 20000 plus the system's own.
 On macOS and iOS, whichever implementation runs:
 
 - The system has no way to read or write a file that tells when it is done, so a batch gives every file operation to a
-  thread, also when the data is in memory. At most 32 of them go on at once.
+  thread, also when the data is in memory. At most 32 of them go on at once, not counting those that take longer than 0.1 s (after 0.15.5).
 - `sync` waits until the drive itself has written the data (`F_FULLFSYNC`), which takes much longer than `fsync`.
 - `direct=true` reads and writes past the cache, but the system may still use what the cache already holds.
 - A block device cannot be opened (`Invalid`).

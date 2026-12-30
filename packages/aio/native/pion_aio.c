@@ -530,9 +530,7 @@ typedef struct {
   int32_t active; /* what the groups wait for, including closures still being let go of */
   int32_t no_ring; /* fibers: whoever begins with it gets an epoll set. 1: the kernel gives it no io_uring, 2: only its batches use one (`Auto`); never changes */
   int32_t strict; /* fibers: they run on hired threads alone, and nobody waits for long there who is bound to one, see `pion_aio_held.h` */
-#ifndef _WIN32
-  int32_t child; /* `g_child` when what stands here was true last, see `io_here`. Beside four others, so it takes no room */
-#endif
+  uint32_t look; /* of the pool, and here since there was room: so many times one looked whom of its threads something holds up. See `pool_minds` */
   group *groups;
   batch *batches;
   _Atomic int32_t nparked; /* in all batches, see `park` */
@@ -569,10 +567,18 @@ typedef struct {
 #endif
   tray *full, *bare; /* what is left of tasks that are over, for whoever starts the next ones, and those with nothing on them. `ntrays` in all */
   int32_t ntrays;
+#ifndef _WIN32
+  int32_t child; /* `g_child` when what stands here was true last, see `io_here` */
+#endif
   /* fake */
   fobj *fakes;
   int32_t *order, order_len;
   int64_t submitted;
+  /* the pool, what only those want for whom nobody is free, see `pool_minds` */
+  int32_t held;  /* so many of its threads do not count in `max_threads` */
+  int32_t minds; /* 0: nobody is there to look, 1: that one sleeps, 2: it looks */
+  struct pooled *pooled;
+  cv minder;
 } io_t;
 #ifndef _WIN32
 /* Whether its batches have a ring each. */
@@ -684,6 +690,7 @@ static _Thread_local group *t_holds; /* of a task's thread: the group that waits
  * 21: or another one that takes half of them; 22: somebody is about to wait at what a parent has, too, and may lack its bell
  * yet, 23: or to ask for an address; 24: a thread has just looked whom others woke; 25: on Windows a task is about to wait for a
  * socket, and nobody has heard of it yet; 26: one for which nobody waits any more is about to be closed there, 27: or just was;
+ * 44: one of the threads for files has taken something, and is about to do it; 45: another one of these begins, 46: or the one that looks who is held up;
  * 28: a task is in the middle of asking what the system knows of a name; 29: a thread that was hired begins, 30: and is there, but has
  * not looked for anything yet; 31: the system is about to stop all other threads for a moment; 32: one saw that a channel takes its lock, and does not have that yet;
  * 43: with `Threads` a batch has heard for the last time before it waits that something is over, and has not looked yet what that is; 48: it has not heard yet;
@@ -754,6 +761,7 @@ static void io_unref(io_t *io) {
   mu_destroy(&io->lock);
   cv_destroy(&io->cond);
   cv_destroy(&io->work);
+  cv_destroy(&io->minder);
 #ifdef _WIN32
   if (io->port) CloseHandle(io->port);
 #endif
@@ -2273,9 +2281,93 @@ static int pool_looks(io_t *io, int slept) { /* with the lock, which it lets go 
 #define pool_took(io, waited) ((void)(waited))
 #define pool_looks(io, slept) ((void)(slept), 0)
 #endif
+/* `max_threads` do all that this machine can do at a time. But one that waits for a server does nothing else for as long, and once all of them do whatever
+ * else lies there waits as well, also for a file of this machine: for good, if that server is gone. So one that is at the same thing for longer than
+ * `POOL_HELD_NS` does not count, and another one begins in its place, up to `POOL_MOST` in all. When it is through with that it ends, if there are too many.
+ *
+ * Nobody reads a clock for that, or writes what the others want to read. Each thread notes the number of the look with which it begins something (`since`).
+ * And while something lies there for which nobody is free, one more thread, which does nothing else, looks every `POOL_HELD_NS` (`pool_minds`): what was
+ * there at the look before is held up. As long as nobody looks the numbers stand still, and nobody needs to know. Once it was called it stays for a whole
+ * round, whatever it finds: where nearly all are held up nobody is free for a moment each time that something comes, and it would be called for each.
+ *
+ * To look more often is no way to more answers from a server that is only slow. With few processors many that just compute are not over sooner either when all
+ * began at a time, and with more threads each of them takes even longer. */
+#ifndef POOL_HELD_NS
+#define POOL_HELD_NS 100000000
+#endif
+#define POOL_MOST 512
+#ifdef PION_AIO_TESTING
+static _Atomic int64_t g_pool_held;
+static _Atomic int32_t g_pool_most, g_pool_minders;
+#undef POOL_MOST
+#define POOL_MOST (atomic_load(&g_pool_most) ? atomic_load(&g_pool_most) : 512)
+#define POOL_HELD() (atomic_load(&g_pool_held) ? atomic_load(&g_pool_held) : POOL_HELD_NS)
+#else
+#define POOL_HELD() POOL_HELD_NS
+#endif
+typedef struct pooled { /* a thread of the pool, all of it under the lock */
+  struct pooled *next, **at;
+  uint32_t since;
+  int32_t busy;
+} pooled;
+static int32_t pool_most(const io_t *io) { return io->max_threads + io->held; }
+static int pool_grow(io_t *io);
+static int pool_more(io_t *io) { /* with the lock. 0 or an errno */
+  int err = pool_grow(io);
+  if (!err) { io->threads++; io_ref(io); }
+  return err;
+}
+/* With the lock: something lies there for which nobody is free. Only `pool_add` can make that so, and calls the one that looks. */
+static int pool_full(const io_t *io) { return io->queued > io->idle + io->looks; }
+/* With the lock: one thing less lies there. While the `Io` closes the one that looks ends as soon as nobody needs it any more, not with its next look. */
+static void pool_fewer(io_t *io) {
+  io->queued--;
+  if (io->minds == 2 && atomic_load(&io->closing) && !pool_full(io)) cv_one(&io->minder);
+}
+static void pool_look(io_t *io) { /* with the lock */
+  int32_t held = 0, there = 0, room = io->max_threads < POOL_MOST ? POOL_MOST - io->max_threads : 0;
+  io->look++;
+  for (const pooled *p = io->pooled; p; p = p->next, there++) held += p->busy && io->look - p->since > 1;
+  io->held = held < room ? held : room;
+  /* Those that began and are not here yet are for what lies there, too. */
+  for (int32_t n = io->queued - io->idle - io->looks - (io->threads - there); n > 0 && io->threads < pool_most(io); n--)
+    if (pool_more(io)) break; /* it is tried again with the next look */
+}
+static void pool_minds(io_t *io) {
+#ifdef PION_AIO_TESTING
+  atomic_fetch_add(&g_pool_minders, 1);
+#endif
+  gap(46);
+  mu_lock(&io->lock);
+  while (pool_full(io) || !atomic_load(&io->closing)) {
+    pool_look(io);
+    cv_wait_ns(&io->minder, &io->lock, POOL_HELD());
+    while (!pool_full(io) && !atomic_load(&io->closing)) {
+      io->minds = 1;
+      cv_wait(&io->minder, &io->lock);
+      if (io->minds == 2) break;
+    }
+  }
+  io->minds = 0;
+  mu_unlock(&io->lock);
+  io_unref(io);
+#ifdef PION_AIO_TESTING
+  atomic_fetch_sub(&g_pool_minders, 1);
+#endif
+}
+/* With the lock, behind what a look came by. 1: this thread ends, since another one is there in its place. */
+static int pool_replaced(io_t *io, const pooled *me) {
+  if (io->look - me->since > 1 && io->held > 0) io->held--;
+  return io->threads > pool_most(io);
+}
 static void pool_run(io_t *io) {
   int slept = 0; /* the thread of the task that got the last answer */
+  pooled me = {0};
+  gap(45);
   mu_lock(&io->lock);
+  if ((me.next = io->pooled)) me.next->at = &me.next;
+  me.at = &io->pooled;
+  io->pooled = &me;
   for (;;) {
     int waited = 0;
     while (!io->jobs && !atomic_load(&io->closing)) {
@@ -2289,29 +2381,36 @@ static void pool_run(io_t *io) {
     op *o = io->jobs;
     if (!o) break;
     io->jobs = o->job_next;
-    io->queued--;
+    pool_fewer(io);
     pool_took(io, waited);
     int32_t calls = 0;
     if (pool_comes(io)) io->waits = 0; /* nobody is late as long as somebody takes what lies there */
     else calls = pool_calls(io, 2);
+    me.since = io->look;
+    me.busy = 1;
     mu_unlock(&io->lock);
     pool_call(io, calls);
+    gap(44);
 #ifdef FIBERS
     if (o->aside) { /* of a task, which goes on: `o` is over with it */
       slept = aside_run(o->aside);
       mu_lock(&io->lock);
-      continue;
-    }
+    } else
 #endif
-    int64_t r = run_op(o);
-    slept = 0;
-    mu_lock(&io->lock);
-    batch *b = o->b;
-    o->ret = r;
-    o->job_next = b->over;
-    b->over = o;
-    wake_batch(b); /* under the lock: the batch is freed only after it took this from the list */
+    {
+      int64_t r = run_op(o);
+      slept = 0;
+      mu_lock(&io->lock);
+      batch *b = o->b;
+      o->ret = r;
+      o->job_next = b->over;
+      b->over = o;
+      wake_batch(b); /* under the lock: the batch is freed only after it took this from the list */
+    }
+    me.busy = 0;
+    if (io->look != me.since && pool_replaced(io, &me)) break;
   }
+  if ((*me.at = me.next)) me.next->at = me.at;
   io->threads--;
   cv_all(&io->cond);
   mu_unlock(&io->lock);
@@ -2320,17 +2419,21 @@ static void pool_run(io_t *io) {
 /* 0 or an errno. */
 #ifdef _WIN32
 static DWORD WINAPI pool_thread(void *io) { pool_run(io); return 0; }
-static int pool_grow(io_t *io) {
+static DWORD WINAPI pool_minder(void *io) { pool_minds(io); return 0; }
+static int pool_begin(DWORD(WINAPI *run)(void *), io_t *io) {
 #ifdef PION_AIO_TESTING
   if (atomic_exchange(&g_no_thread, 0)) return NO_THREAD;
 #endif
-  HANDLE t = CreateThread(NULL, 0, pool_thread, io, 0, NULL);
+  HANDLE t = CreateThread(NULL, 0, run, io, 0, NULL);
   if (!t) return EAGAIN;
   CloseHandle(t);
   return 0;
 }
+static int pool_grow(io_t *io) { return pool_begin(pool_thread, io); }
+static int pool_eye(io_t *io) { return pool_begin(pool_minder, io); }
 #else
 static void *pool_thread(void *io) { pool_run(io); return NULL; }
+static void *pool_minder(void *io) { pool_minds(io); return NULL; }
 /* A thread that nobody waits for, and that gets none of the program's signals: these are for its own threads. `stack`: 0 is what the
  * system gives. 0, or an errno. */
 static int thread_begin(void *(*run)(void *), void *with, size_t stack) {
@@ -2344,7 +2447,7 @@ static int thread_begin(void *(*run)(void *), void *with, size_t stack) {
   pthread_sigmask(SIG_SETMASK, &all, &old);
   int err;
 #ifdef PION_AIO_TESTING
-  if (run == pool_thread && atomic_exchange(&g_no_thread, 0)) err = NO_THREAD;
+  if ((run == pool_thread || run == pool_minder) && atomic_exchange(&g_no_thread, 0)) err = NO_THREAD;
   else
 #endif
     err = pthread_create(&t, &a, run, with);
@@ -2356,23 +2459,36 @@ static int thread_begin(void *(*run)(void *), void *with, size_t stack) {
   return err;
 }
 static int pool_grow(io_t *io) { return thread_begin(pool_thread, io, 0); }
+static int pool_eye(io_t *io) { return thread_begin(pool_minder, io, 0); }
 #endif
+/* With the lock: somebody has to look from now on. 1: that one is to be called for it, once the lock is let go of. */
+static int pool_mind(io_t *io) {
+  int sleeps = io->minds;
+  if (!sleeps) {
+    if (pool_eye(io)) return 0; /* whoever brings the next thing tries again */
+    io_ref(io);
+  }
+  io->minds = 2;
+  return sleeps;
+}
 /* 0, or an errno: then nobody does it. */
 static int32_t pool_add(io_t *io, op *o) {
 #ifdef PION_AIO_TESTING
   atomic_fetch_add(&g_pool_ops, 1);
 #endif
   o->job_next = NULL;
-  int32_t err = 0, calls = 0;
+  int32_t err = 0, calls = 0, minds = 0;
   /* Before the lock, or whoever wants that waits for the clock as well: a Mac lost up to a fifth of its answers that way. */
   uint32_t now = atomic_load_explicit(&io->queued, memory_order_relaxed) ? (uint32_t)(pool_now() / 1000) : 0;
   mu_lock(&io->lock);
   /* One thread for each piece of work that waits: a thread already woken is no longer free (`queued`, not `idle`). */
-  if (io->queued + 1 > io->idle + io->looks && io->threads < io->max_threads) {
-    err = pool_grow(io);
-    if (!err) { io->threads++; io_ref(io); }
+  if (io->queued + 1 > io->idle + io->looks) {
+    int none = io->threads >= pool_most(io) || (err = pool_more(io));
     /* Files wait for a thread that exists; an operation on a socket could wait behind one that never ends. */
-    if (io->threads > 0 && io->mode != PION_AIO_THREADS) err = 0;
+    if (io->threads > 0 && io->mode != PION_AIO_THREADS) {
+      err = 0;
+      if (none && io->minds != 2) minds = pool_mind(io);
+    }
   }
   if (!err) {
     if (io->jobs) io->jobs_end->job_next = o;
@@ -2383,6 +2499,7 @@ static int32_t pool_add(io_t *io, op *o) {
   }
   mu_unlock(&io->lock);
   pool_call(io, calls);
+  if (minds) cv_one(&io->minder);
   return err;
 }
 static void to_pool(batch *b, int32_t i) {
@@ -3348,7 +3465,7 @@ static void cancel_op(batch *b, int32_t i) {
   if (queued) {
     *at = o->job_next;
     if (io->jobs_end == o) io->jobs_end = prev;
-    io->queued--;
+    pool_fewer(io);
   } else if (io->mode == PION_AIO_THREADS && !b->left) {
     atomic_store(&o->waiter.cancel, 1);
     poke(atomic_load(&o->waiter.wake_fd));
@@ -3560,6 +3677,7 @@ static int64_t io_new(int32_t mode, int32_t no_ring, int32_t strict, int32_t tas
   mu_init(&io->lock);
   cv_init(&io->cond);
   cv_init(&io->work);
+  cv_init(&io->minder);
 #ifdef _WIN32
   if ((mode == PION_AIO_IOCP || mode == PION_AIO_SINGLE || mode == PION_AIO_FIBERS) && !(io->port = port_new())) {
     int32_t e = last_error();
@@ -3824,6 +3942,7 @@ int32_t pion_aio_shutdown(int64_t h) {
   for (batch *b = io->batches; b; b = b->next) wake_batch(b);
   cv_all(&io->cond);
   cv_all(&io->work);
+  cv_all(&io->minder);
   mu_unlock(&io->lock);
   mu_lock(&g_table_lock);
   s->over = 1; /* from here on nobody gets a new handle of this Io */
@@ -5310,16 +5429,22 @@ void pion_aio_test_pool_look(int64_t ns, int32_t in_turn), pion_aio_test_pool_cl
 void pion_aio_test_pool_look(int64_t ns, int32_t in_turn) { atomic_store(&g_pool_in_turn, in_turn); atomic_store(&g_pool_look, ns); }
 void pion_aio_test_pool_clock(int64_t ns) { atomic_store(&g_pool_clock, ns); }
 void pion_aio_test_pool_lost(void) { atomic_store(&g_pool_lost, 1); }
+/* A thread is held up that long after it began, and so many a pool has at most. 0: as ever. */
+void pion_aio_test_pool_held(int64_t ns, int32_t most);
+void pion_aio_test_pool_held(int64_t ns, int32_t most) { atomic_store(&g_pool_most, most); atomic_store(&g_pool_held, ns); }
 /* So many were called (0), looked on (1) or do so now (2), of all pools. This one has so many threads (3), and so many of them have nothing to do (4).
- * And after so many ns the one that comes is late (5). */
+ * And after so many ns the one that comes is late (5). So many are held up (6), somebody looks for that (7: 2), and did so often (8). So many are there for
+ * that, in all pools (9). And whoever asks that looks once (10). */
 int64_t pion_aio_test_pool(int64_t h, int32_t what);
 int64_t pion_aio_test_pool(int64_t h, int32_t what) {
   if (what == 5) return POOL_LATE_US * 1000;
+  if (what == 9) return atomic_load(&g_pool_minders);
   if (what < 3) return atomic_load(what == 0 ? &g_pool_called : what == 1 ? &g_pool_looked : &g_pool_looking);
   slot *s = pin(h, K_IO);
   io_t *io = s->p;
   mu_lock(&io->lock);
-  int32_t r = what == 3 ? io->threads : io->idle + io->looks;
+  if (what == 10) pool_look(io);
+  int64_t r = what == 3 ? io->threads : what == 4 ? io->idle + io->looks : what == 6 ? io->held : what == 7 ? io->minds : (int64_t)io->look;
   mu_unlock(&io->lock);
   unpin(s);
   return r;

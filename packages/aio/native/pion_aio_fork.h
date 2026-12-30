@@ -100,6 +100,7 @@ static void io_here(io_t *io) {
   mu_init(&io->lock);
   cv_init(&io->cond);
   cv_init(&io->work);
+  cv_init(&io->minder);
   int32_t more = was.cores > 1 ? was.cores - 1 : 0;
   atomic_store(&io->nidle, more);
   for (int32_t i = 0; i < more; i++) atomic_store(&io->hired[i], NULL);

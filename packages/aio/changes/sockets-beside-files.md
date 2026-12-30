@@ -1,0 +1,2 @@
+| On Windows with `Iocp`, `Fibers` and `Auto`: as long as one of its file operations was over before each `wait`, a `Batch` gave only those and nothing from its sockets. With 8 `sync`s under way at a time, often none of 3,000 `wait`s told of a byte that had come | Each `wait` looks at the sockets as well | Nothing |
+| Windows 上用 `Iocp`、`Fibers`、`Auto` 时，只要每次 `wait` 之前都有文件操作做完，`Batch` 就只给出这些，套接字的结果一直轮不到：同时有 8 个 `sync` 在做时，早就到了的一个字节，常常 3,000 次 `wait` 都没给出来 | 每次 `wait` 也会看套接字 | 不用改 |

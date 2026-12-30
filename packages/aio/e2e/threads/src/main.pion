@@ -1218,6 +1218,45 @@ fn queues(io : aio::Io) -> Unit {
   })
 }
 
+fn batch_waker(io : aio::Io, side_by_side : Bool) -> Unit {
+  let plain = must(io.batch(ops=2), "plain batch")
+  expect(must(plain.wait(timeout_ms=20000L), "plain wait").is_empty(), "plain 0-pending returns at once")
+  plain.close()
+  let b = must(io.batch(ops=2), "batch")
+  let waker = b.waker()
+  must(waker.wake(), "wake 1")
+  must(waker.wake(), "wake 2")
+  expect(must(b.wait(timeout_ms=20000L), "woken wait").is_empty(), "wake before wait returns Ok([])")
+  expect(must(b.wait(timeout_ms=0L), "zero wait").is_empty(), "timeout 0 returns Ok([])")
+  expect(must(b.wait(timeout_ms=30L), "timed wait").is_empty(), "finite timeout returns Ok([])")
+  if side_by_side {
+    io.group(fn(g) {
+      let entered = AtomicInt::new(0)
+      let sent = AtomicInt::new(0)
+      let f = must(
+        io.concurrent(
+          g,
+          fn() {
+            while entered.load() == 0 {
+              let _ = io.sleep(5L)
+            }
+            let _ = io.sleep(50L)
+            sent.store(1)
+            waker.wake()
+          },
+        ),
+        "concurrent wake",
+      )
+      entered.store(1)
+      expect(must(b.wait(timeout_ms=20000L), "cross-task wait").is_empty(), "cross-task wake returns Ok([])")
+      expect(sent.load() == 1, "waited for cross-task wake")
+      must(io.wait(f), "wake result")
+    })
+  }
+  b.close()
+  refused(waker.wake(), aio::IoError::Closed, "wake after close")
+}
+
 fn run(w : World, backend : aio::Backend, name : String, cores : Int, dir : String) -> Bool {
   let io = match aio::Io::open(w, backend~, cores~) {
     Ok(io) => io
@@ -1247,6 +1286,7 @@ fn run(w : World, backend : aio::Backend, name : String, cores : Int, dir : Stri
   network(io)
   everyone(w, backend, io)
   unheld(io, backend != aio::Backend::Single)
+  batch_waker(io, backend != aio::Backend::Single)
   if backend == aio::Backend::Single {
     let r = io.group(fn(g) { io.concurrent(g, fn() { 1 }) is Err(aio::IoError::NoConcurrency) })
     expect(r, "one thread cannot promise side by side")

@@ -1145,15 +1145,41 @@ pub fn Batch::pending(self : Batch) -> Int
 
 How many operations have not been reported yet.
 
+### `BatchWaker`
+
+```pion
+pub val struct BatchWaker
+```
+
+A handle that wakes a `Batch::wait` from any thread. It holds no strong reference and does not extend the lifetime of the `Batch` or its `Io`.
+
+### `Batch::waker`
+
+```pion
+pub fn Batch::waker(self : Batch) -> BatchWaker
+```
+
+Returns a handle that can wake this batch's `wait` from any thread. Once called, `Batch::wait` sleeps even when no operations are in flight, honoring `timeout_ms`, until `BatchWaker::wake`, task cancel, or close, and does not return `Full` when every buffer is lent.
+
+### `BatchWaker::wake`
+
+```pion
+pub fn BatchWaker::wake(self : BatchWaker) -> Result[Unit, IoError]
+```
+
+Wakes the batch's `Batch::wait`. Multiple calls before `wait` returns coalesce into one; calling before `wait` causes the next `wait` to return `Ok([])` immediately. No new event variant is added, so callers should check their own queue after every `wait` return regardless of what events it carried.
+
+- **Errors**: `Closed` (the batch or its `Io` was closed), `Os` (9: inherited across `fork`).
+
 ### `Batch::wait`
 
 ```pion
 pub fn Batch::wait(self : Batch, timeout_ms~ : Int64 = -1L) -> Result[Array[Done], IoError]
 ```
 
-What has finished; waits for the first one. Empty: nothing under way, or the time is over. It gives a few dozen at most, so that everyone has a turn: call it again for the rest.
+What has finished; waits for the first one. Empty: nothing under way (unless `Batch::waker` was called), the time is over, or `BatchWaker::wake` woke the wait. Always check your own queue after every return regardless of which events came back. It gives a few dozen at most, so that everyone has a turn: call it again for the rest.
 
-- **Errors**: `Canceled` (the task that waits; its operations go on), `Closed` (also when the `Io` was shut down), `Full` (without a limit of time only: receives of `Batch::recv_all` wait for a free buffer, and nothing else is under way), `NoConcurrency` (`Fibers` on Windows only, where a task needs a thread to wait here: there was none; its operations go on), `Os` (the waiting itself failed; when io_uring did, it stays so: close the batch).
+- **Errors**: `Canceled` (the task that waits; its operations go on), `Closed` (also when the `Io` was shut down), `Full` (without a limit of time and only when `Batch::waker` was never called: receives of `Batch::recv_all` wait for a free buffer, and nothing else is under way), `NoConcurrency` (`Fibers` on Windows only, where a task needs a thread to wait here: there was none; its operations go on), `Os` (the waiting itself failed; when io_uring did, it stays so: close the batch).
 - **Buffer**: each event brings back the one of its operation.
 
 ### `Batch::close`

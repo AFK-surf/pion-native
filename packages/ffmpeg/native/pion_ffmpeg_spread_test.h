@@ -43,7 +43,6 @@ static void unsay(const char *path, int how) {
     free(data);
 }
 
-// The file with the packets of a stream, the `nth` of its film. Several films have the same, which is made once.
 static const char *strand_path(const strand_t *of, int nth, char *path) {
     char name[80];
     const char *with = of->with == NULL ? "" : of->with;
@@ -51,6 +50,7 @@ static const char *strand_path(const strand_t *of, int nth, char *path) {
     return at(path, name);
 }
 
+// The file with the packets of a stream, the `nth` of its film. Several films have the same, which is made once.
 static const char *made_of(const strand_t *of, int nth, char *path) {
     char names[128] = "mp4\0\0mpeg4\0";
     const char *with = of->with == NULL ? "" : of->with;

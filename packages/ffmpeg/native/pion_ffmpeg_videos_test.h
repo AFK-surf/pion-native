@@ -431,7 +431,7 @@ static int is_read_right(const part_t *p) { // some versions of FFmpeg fill a pa
     return n == 0 || empty_edit_fixed();
 }
 
-// A part of the film at `path`, by each way into each kind of file. `whole`: the same film without the pieces of `p`.
+// Whether this build makes any copy of part `i`.
 static int part_wanted(const part_t *p, int i) {
     if (!is_read_right(p)) {
         return 0;
@@ -444,6 +444,7 @@ static int part_wanted(const part_t *p, int i) {
     return 0;
 }
 
+// A part of the film at `path`, by each way into each kind of file. `whole`: the same film without the pieces of `p`.
 static void try_part(const media_t *whole, const char *path, const part_t *p, int i) {
     static const char *const outs[] = {"apart.mp4", "apart.mp4", "apart.mkv"};
     char out[512];

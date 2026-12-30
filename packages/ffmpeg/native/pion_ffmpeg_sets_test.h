@@ -1049,7 +1049,7 @@ static void test_sets_beside(void) {
 
     // From its middle on a film has other edges, there behind a damaged set or with a second layer, or with one up to there. Or it has
     // the same ones all along, and up to there sets that are damaged so much that the filter does not take them for a header.
-    enum { PLAIN, DAMAGED, LAYERS, FIRST_LAYERS, LEFT, FILMS };
+    enum { WHOLE, DAMAGED, LAYERS, FIRST_LAYERS, LEFT, FILMS };
     char damaged[512], layers[512], first[512], bare[512], rest[512];
     go_on(at(damaged, "damaged.ts"), (recording_t){.a = cut, .more = unit, .n = n});
     go_on(at(layers, "layers.ts"), (recording_t){.a = cut, .more = second, .n = more});
@@ -1088,7 +1088,7 @@ static void test_sets_beside(void) {
             EQ(more_headers(to), goes && half != DAMAGED && half != LEFT);
             // Up to 9.0 this filter leaves a finished header beside its start codes. Those of the last film had their lengths from FFmpeg.
             // Since 9.1 it puts the sets among the pictures instead, and there FFmpeg takes them out of a film with a further layer.
-            if ((half == PLAIN || (half == FIRST_LAYERS && !since91)) && !taken && format < 2 && since8) {
+            if ((half == WHOLE || (half == FIRST_LAYERS && !since91)) && !taken && format < 2 && since8) {
                 char again[512];
                 EQ(copy_with(to, at(again, "again.mp4"), PION_FFMPEG_COPY_ALL, "v", "hevc_mp4toannexb"), 0);
                 shows_halves(again, &all, 0, INSIDE);

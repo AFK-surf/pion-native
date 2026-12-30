@@ -183,12 +183,12 @@ static int64_t begin_film(const char *from, tc_out_t to, const char *graph, cons
     return h;
 }
 
-// Makes the rest of it, and asks all the while what was drawn, which another thread does. Wait 1 ms between
-// polls so it still queries concurrently without spinning a full core while fonts render.
+// Makes the rest of it, and asks all the while what was drawn, which another thread does. ThreadSanitizer notices a missing lock
+// there only when the questions come in the middle of that, so in its build no step waits: a step takes the same lock at its end.
 static int32_t end_film(int64_t h) {
     int64_t info[4];
     int32_t st;
-    while ((st = pion_ffmpeg_transcode_step(h, 1, info)) == 1) {
+    while ((st = pion_ffmpeg_transcode_step(h, WITH_TSAN ? 0 : 1, info)) == 1) {
         told(pion_ffmpeg_transcode_fonts, h);
         told(pion_ffmpeg_transcode_missing, h);
     }

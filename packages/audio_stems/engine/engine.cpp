@@ -22,6 +22,8 @@ void be_silent(ggml_log_level, const char *, void *) {}
 
 } // namespace
 
+std::mutex &engine_lock() { return g_lock; }
+
 int32_t pase_abi(void) { return PASE_ABI; }
 
 pase_model *pase_model_open(int32_t kind, const pase_tensor *tensors, int32_t count, pase_read_fn read, void *to, int32_t flags, int32_t *status) {
@@ -30,7 +32,9 @@ pase_model *pase_model_open(int32_t kind, const pase_tensor *tensors, int32_t co
     try {
         const std::lock_guard<std::mutex> hold(g_lock);
         ggml_log_set(be_silent, nullptr);
-        engine_plain |= (flags & PASE_PLAIN) != 0;
+        if ((flags & PASE_PLAIN) != 0) {
+            __atomic_store_n(&engine_plain, 1, __ATOMIC_RELEASE);
+        }
         source s(tensors, count, read, to);
         std::unique_ptr<net> n(kind == PASE_LEAP ? make_leap(s) : kind == PASE_SUBROFORMER ? make_subroformer(s) : nullptr);
         if (n != nullptr) {

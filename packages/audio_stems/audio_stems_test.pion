@@ -346,6 +346,25 @@ test "what a job says when it cannot" (w : World) {
   expect(ok(model.start()).progress().sent == 0L, "the model can go on")
 }
 
+test "Model::start fails cleanly on full table and closed model" (w : World) {
+  let model = fake_model(w, Kind::Leap)
+  let held : Array[Job] = []
+  while true {
+    match model.start() {
+      Ok(j) => held.push(j)
+      Err(StemsError::TableFull) => break
+      Err(e) => panic("expected TableFull, got " + e.message())
+    }
+  }
+  expect(held.length() > 0 && held.length() <= 63, "filled remaining slots")
+  for h in held {
+    ok(h.close())
+  }
+  ok(model.close())
+  expect(error(model.start()) == StemsError::BadHandle, "closed model fails start cleanly")
+  expect(fake_is(FAKE_MODELS, 0L), "nothing is left after start errors")
+}
+
 test "a job is cancelled" (w : World) {
   let model = fake_model(w, Kind::SubRoformer)
   let job = ok(model.start())

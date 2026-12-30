@@ -31,6 +31,7 @@ static const struct { mu *first; size_t n, step; } g_shared[] = {
 #ifdef FIBERS
     {&g_watch_lock, 1, sizeof(mu)},
 #ifdef __linux__
+    {&g_open_lock, 1, sizeof(mu)},
     {&g_area_lock, 1, sizeof(mu)},
 #endif
     {&g_hands_mu, 1, sizeof(mu)},
@@ -291,6 +292,7 @@ int32_t pion_aio_test_hold(int32_t kind, _Atomic int32_t *has) {
     case 5: first = (char *)&g_watch_lock; break;
 #ifdef __linux__
     case 6: first = (char *)&g_area_lock; break;
+    case 8: first = (char *)&g_open_lock; break;
 #endif
 #endif
     default: break;

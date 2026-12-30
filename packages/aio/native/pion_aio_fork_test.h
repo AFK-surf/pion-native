@@ -103,7 +103,7 @@ static void child_needs_all(void) {
   int32_t made;
   IS(pion_aio_test_hands(-1, &made), 0); /* the one that rests is not here */
 #ifdef __linux__
-  IS(pion_aio_test_area_try(), 0); /* with one core only thousands of tasks need that one */
+  IS(pion_aio_test_area_try(), 0); /* with one core only thousands of tasks need these two */
 #endif
   needs_all(IN_CHILD(g_holds.kind & 1 ? 3 : 1));
 }
@@ -117,7 +117,7 @@ static void test_fork_locks(void) {
   pion_aio_test_words(0); /* as before macOS 14.4: only there somebody needs a bed */
 #endif
   needs_all(2);
-  for (g_holds.kind = 0; g_holds.kind < 8; g_holds.kind++) {
+  for (g_holds.kind = 0; g_holds.kind < 9; g_holds.kind++) {
     if (!pion_aio_test_hold(g_holds.kind, NULL)) continue;
     pthread_t t;
     fjob j = {.f = goes_outside, .io = io};
@@ -136,7 +136,7 @@ static void test_fork_locks(void) {
   IS(kinds, 7);
   pion_aio_test_words(1);
 #else
-  IS(kinds, 6);
+  IS(kinds, 7);
 #endif
   needs_all(2); /* nor did the parent keep one */
   IS(pion_aio_shutdown(io), 0);

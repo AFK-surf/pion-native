@@ -46,6 +46,7 @@
 #include <sys/resource.h>
 #include <sys/statfs.h>
 #include <sys/syscall.h>
+#include <sys/utsname.h>
 #endif
 #ifdef __APPLE__
 #include <mach/mach.h>

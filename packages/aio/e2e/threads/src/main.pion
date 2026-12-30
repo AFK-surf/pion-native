@@ -15,6 +15,11 @@ let ROUNDS : Int = 20
 
 let FILE_SIZE : Int = 3000017
 
+let LANES : Int = 3
+
+/// One of the lanes is left out once in 10^12 times.
+let COME : Int = 72
+
 let NUMBERS : AtomicInt = AtomicInt::new(0)
 
 let ANSWERS : Channel[Int] = Channel::new(4)
@@ -935,6 +940,75 @@ fn network(io : aio::Io) -> Unit {
 }
 
 /// The message `n` of the task `id`: both numbers, then what only this one has, as long as only this one is.
+/// Several threads listen on one port, each with an `Io` and tasks of its own. Every client gets all its answers from the one that
+/// the system gave it to, and each of them has some. Where the system does not spread the clients this is refused.
+fn one_port(w : World, backend : aio::Backend) -> Unit {
+  let io = must(aio::Io::open(w, backend~), "open")
+  let first = io.listen("127.0.0.1", 0, share_port=true)
+  if aio::Backend::Epoll.why_not() != "" {
+    refused(first, aio::IoError::Unsupported, "share_port")
+    must(io.shutdown(), "shutdown")
+    return
+  }
+  let first = must(first, "listen")
+  let port = must(io.port(first), "port")
+  let there : Channel[(aio::Io, aio::Listener)] = Channel::new(LANES)
+  let came = Array::make(LANES, 0)
+  scope(w, fn(s) {
+    for nth in 0..<LANES {
+      spawn(s, fn() { lane(w, backend, port, nth, there) })
+    }
+    let doors : Array[(aio::Io, aio::Listener)] = []
+    for _ in 0..<LANES {
+      if there.recv() is Some(d) { doors.push(d) }
+    }
+    // It would get its part of them, and nobody takes them there.
+    io.close_listener(first)
+    let b = Bytes::new(1)
+    for _ in 0..<COME {
+      let c = must(io.connect("127.0.0.1", port), "connect")
+      let mut nth = -1
+      for _ in 0..<3 {
+        must(io.send(c, b), "send")
+        expect(must(io.recv(c, b), "recv") == 1, "an answer")
+        expect(nth == -1 || nth == b[0].to_int(), "one lane answers a client")
+        nth = b[0].to_int()
+      }
+      came[nth] += 1
+      io.close(c)
+    }
+    for d in doors {
+      let (of, l) = d
+      of.close_listener(l)
+    }
+  })
+  for n in came {
+    expect(n > 0, "each lane has some of the clients")
+  }
+  must(io.shutdown(), "shutdown")
+}
+
+fn lane(w : World, backend : aio::Backend, port : Int, nth : Int, there : Channel[(aio::Io, aio::Listener)]) -> Unit {
+  let io = must(aio::Io::open(w, backend~, cores=1), "open a lane")
+  let l = must(io.listen("127.0.0.1", port, share_port=true), "listen beside others")
+  there.send((io, l))
+  io.group(fn(g) {
+    while io.accept(l) is Ok(c) {
+      must(io.start(g, fn() { says(io, c, nth) }), "start")
+    }
+  })
+  must(io.shutdown(), "shutdown of a lane")
+}
+
+fn says(io : aio::Io, c : aio::Conn, nth : Int) -> Unit {
+  let b = Bytes::new(1)
+  while io.recv(c, b) is Ok(1) {
+    b[0] = nth.to_byte()
+    if io.send(c, b) is Err(_) { break }
+  }
+  io.close(c)
+}
+
 fn message(id : Int, n : Int) -> Bytes {
   let m = Bytes::new(2 + (id * 1009 + n * 4001) % 5000)
   fill(m, id * 100 + n)
@@ -1297,6 +1371,7 @@ fn run(w : World, backend : aio::Backend, name : String, cores : Int, dir : Stri
     together(io)
     network_waits(io)
     queues(io)
+    one_port(w, backend)
     if backend == aio::Backend::Fibers {
       io.group(fn(g) {
         io.wait(must(io.concurrent(g, fn() { names(io, dir + "/names-in-a-task", many=cores == 0) }), "concurrent"))

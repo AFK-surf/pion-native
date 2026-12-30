@@ -22,7 +22,7 @@ extern "C" fn pion_aio_check(io : Int64) -> Int
 extern "C" fn pion_aio_chan_send(io : Int64, ch : Ptr, v : Int64) -> Int64
 extern "C" fn pion_aio_chan_recv(io : Int64, ch : Ptr, out : Ptr) -> Int64
 extern "C" fn pion_aio_sleep(io : Int64, ms : Int64) -> Int
-extern "C" fn pion_aio_listen(io : Int64, host : Ptr, host_len : Int, port : Int) -> Int64
+extern "C" fn pion_aio_listen(io : Int64, host : Ptr, host_len : Int, port : Int, share : Int) -> Int64
 extern "C" fn pion_aio_port(io : Int64, listener : Int64) -> Int
 extern "C" fn pion_aio_accept(io : Int64, listener : Int64, timeout_ms : Int64) -> Int64
 extern "C" fn pion_aio_connect(io : Int64, host : Ptr, host_len : Int, port : Int, timeout_ms : Int64) -> Int64
@@ -680,9 +680,11 @@ fn taken[T](x : Option[T]) -> T {
 }
 
 /// Listens on an address or name of this machine. Port 0: the system chooses one, see `Io::port`.
-/// Errors: `Invalid` (`host` empty, longer than 255 bytes or with a zero in it, `port` not 0 to 65535, or a `Fake`), `Closed`, `Os` (98: the port is taken; 13: not allowed; 113: no such name).
-pub fn Io::listen(self : Io, host : String, port : Int) -> Result[Listener, IoError] {
-  let h = unsafe { pion_aio_listen(self.h, str_data_ptr(host), host.length(), port) }
+/// `share_port`: others may listen there as well if they say so too, in this program or in another one of the same user. Linux
+/// gives each client to one of them, at random, and there it stays: so each thread can have an `Io` and a listener of its own.
+/// Errors: `Invalid` (`host` empty, longer than 255 bytes or with a zero in it, `port` not 0 to 65535, or a `Fake`), `Closed`, `Unsupported` (`share_port` on another system than Linux), `Os` (98: the port is taken, also by one that does not share it; 13: not allowed; 113: no such name).
+pub fn Io::listen(self : Io, host : String, port : Int, share_port~ : Bool = false) -> Result[Listener, IoError] {
+  let h = unsafe { pion_aio_listen(self.h, str_data_ptr(host), host.length(), port, if share_port { 1 } else { 0 }) }
   let _ = host.length()
   Ok(own_listener(handle(h)?))
 }

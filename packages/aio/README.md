@@ -545,6 +545,43 @@ own `Channel`, `Mutex`, `scope` and `sleep_ms`. On Linux and macOS, `Auto` takes
   Windows does that for a program when it is told to, and calls it "hardware-enforced stack protection". On Linux the C library or the
   program itself does (since 0.14.0; before, the first task ended such a program).
 
+### An `Io` for each thread
+
+An `Io` with several cores moves its tasks from thread to thread. Where clients have nothing to do with each other, each thread can
+have an `Io`, a listener and connections of its own instead, and nothing goes from one thread to another. For that several may
+listen on one port on Linux (after 0.15.4), here with the `serve` [from above](#direct-calls-and-tasks):
+
+```pion
+fn serve_apart(world : World, port : Int) -> Result[Unit, aio::IoError] {
+  let io = aio::Io::open(world, backend=aio::Backend::Fibers, cores=1)?
+  let l = io.listen("0.0.0.0", port, share_port=true)?
+  let why = serve(io, l)
+  io.shutdown()?
+  Err(why)
+}
+
+fn on_threads(world : World, port : Int, threads : Int) -> Unit {
+  scope(world, fn(s) {
+    for _ in 0..<threads {
+      spawn(s, fn() { let _ = serve_apart(world, port) })
+    }
+  })
+}
+```
+
+On four of GitHub's processors (EPYC 7763 and 9V45, Linux 7.0) a service with 128 clients that asks three others before each answer gave 8 to 11%
+more answers this way than with one `Io` and `cores=4`, and 11 to 20% more beside programs that kept half of the processors busy.
+
+- **A client stays with the listener that it came to**, also while the thread there is busy and the others have nothing to do. Linux
+  draws which one it is: of 128 clients the fullest of 4 listeners had 38 on average, and once 52. So this is for many clients that
+  want little each. Where a few of them have a lot to do, or tasks compute for long, one `Io` with several cores is better.
+- All who listen there have to say `share_port=true` and belong to the same user, else it is `Os(98)`. So a program that somebody
+  starts twice by mistake runs twice, and each of the two has a part of the clients.
+- A listener gets its part of them from `listen` on, also when nobody calls `accept` there. When it closes, those whom it has not
+  accepted yet are cut off. The other listeners go on.
+- **On other systems `share_port=true` is `Unsupported`.** macOS lets several listen but gives all clients to the last one (27.3: each of
+  50 times), and Windows has no such thing. Take one `Io` with several cores there; `serve` stays as it is.
+
 ### A task that keeps its thread
 
 Threads get their turns from the system, whatever one of them does. A task has to give up its thread by itself, and one that
@@ -1058,6 +1095,7 @@ On macOS and iOS, whichever implementation runs:
 - `direct=true` reads and writes past the cache, but the system may still use what the cache already holds.
 - A block device cannot be opened (`Invalid`).
 - A listener keeps at most 128 clients waiting, unless the system was told otherwise (`kern.ipc.somaxconn`).
+- One port has one listener: with [`share_port=true`](#an-io-for-each-thread) `listen` is `Unsupported` (after 0.15.4).
 - What was sent and not read yet is kept in memory that all programs share, 64 to 512 MB by how much the Mac has. When many
   peers do not read and there is none left, a `send` waits until there is some, within its time limit. Give `send` or `try_send` at most 64 KiB
   at once if that may happen: of more macOS does not say how much went, so such a call may end with `Os(105)`, and then
@@ -1073,7 +1111,8 @@ On Windows, whichever implementation runs:
 - `sync` needs a file opened for writing, else `Os(9)`.
 - `rename` never replaces a directory, not even an empty one, and may be refused while somebody has the file open that it
   would replace: `Os(13)`. A path longer than 259 characters needs Windows' own setting for long paths.
-- One port has one listener: a second one is refused, never let in beside the first. It opens files so that others may
+- One port has one listener: a second one is refused, never let in beside the first, and [`share_port=true`](#an-io-for-each-thread)
+  is `Unsupported` (after 0.15.4). It opens files so that others may
   read, write, rename and delete them meanwhile, as on Linux.
 
 **The library does not guess about deadlocks.** Two tasks that wait for each other wait for ever, unless you set a time

@@ -18,7 +18,19 @@ set -eu
 
 export GH_NO_UPDATE_NOTIFIER=1
 
-pass_name='^[a-z0-9_]+-[0-9a-f]{64}$'
+is_pass_name() {
+  case "$1" in
+    *-*)
+      _pkg=${1%-*}
+      _hex=${1##*-}
+      [ -n "$_pkg" ] && [ "${#_hex}" -eq 64 ] || return 1
+      case "$_pkg" in *[!a-z0-9_]*) return 1 ;; esac
+      case "$_hex" in *[!0-9a-f]*) return 1 ;; esac
+      return 0
+      ;;
+    *) return 1 ;;
+  esac
+}
 artifact_prefix=${C_PASSES_ARTIFACT_PREFIX:-c-suite-passed}
 case "$artifact_prefix" in
   ''|-*|*[!a-zA-Z0-9_-]*) echo "invalid C_PASSES_ARTIFACT_PREFIX" >&2; exit 2 ;;
@@ -158,7 +170,7 @@ copy_pr_passes() {
     case "$key" in
       ''|*[!a-z0-9_-]*) continue ;;
     esac
-    if [ -f "$file" ] && [ ! -L "$file" ] && [ ! -e "$C_SUITE_PASSED/$key" ] && printf '%s\n' "$key" | LC_ALL=C grep -qE "$pass_name"; then
+    if [ -f "$file" ] && [ ! -L "$file" ] && [ ! -e "$C_SUITE_PASSED/$key" ] && is_pass_name "$key"; then
       cp "$file" "$C_SUITE_PASSED/$key"
       taken=$((taken + 1))
     fi

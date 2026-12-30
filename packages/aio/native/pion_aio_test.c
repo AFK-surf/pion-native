@@ -122,7 +122,10 @@ static int g_ringless; /* `PION_AIO_FIBERS` has an epoll set here, since io_urin
   } while (0)
 
 #ifdef _WIN32
-static void nap(int ms) { Sleep((DWORD)ms); }
+static void nap(int ms) {
+  if (ms > 0) pion_aio_test_pause((int64_t)ms * 1000);
+  else Sleep(0);
+}
 #define usleep(us) pion_aio_test_pause(us)
 #else
 static void nap(int ms) {
@@ -4466,8 +4469,19 @@ static void test_tasks_said_to_nobody(void) {
 #include "pion_aio_known_test.h"
 #endif
 #endif
-/* PION_AIO_ONLY=fibers, for whoever works on them: the sections of that name alone. */
-static int is_asked(const char *name) { const char *only = getenv("PION_AIO_ONLY"); return !only || !strcmp(only, name); }
+/* PION_AIO_ONLY=fibers (or comma-separated names), for whoever works on them: only the named sections. */
+static int is_asked(const char *name) {
+  const char *only = getenv("PION_AIO_ONLY");
+  if (!only) return 1;
+  size_t n = strlen(name);
+  for (const char *p = only; *p;) {
+    const char *c = strchr(p, ',');
+    size_t len = c ? (size_t)(c - p) : strlen(p);
+    if (len == n && !memcmp(p, name, n)) return 1;
+    p = c ? c + 1 : p + len;
+  }
+  return 0;
+}
 #define SECTION(mode, name, what) do { if (is_asked(name) && is_mine(__LINE__)) { g_mode = mode; g_name = name; what; } } while (0)
 /* `Fibers` as where the kernel gives no io_uring. */
 /* The tests of several cores hold threads up, and count on what is there to stay there. */
@@ -4583,9 +4597,15 @@ int main(int argc, char **argv) {
   SECTION(PION_AIO_FIBERS, "fibers on epoll", without_ring(RUN(test_why_not()); RUN(test_tasks_said()); test_backend()));
   SECTION(PION_AIO_EPOLL, "old fibers on epoll", without_ring(ALWAYS(test_fibers_old())));
   SECTION(PION_AIO_EPOLL, "epoll", RUN(test_bell_full()));
-  SECTION(PION_AIO_FIBERS, "held on epoll", without_ring(test_held()));
+  SECTION(PION_AIO_FIBERS, "held on epoll", without_ring(test_held_1()));
+  SECTION(PION_AIO_FIBERS, "held on epoll", without_ring(test_held_2()));
+  SECTION(PION_AIO_FIBERS, "held on epoll", without_ring(test_held_3()));
+  SECTION(PION_AIO_FIBERS, "held on epoll", without_ring(test_held_4()));
+  SECTION(PION_AIO_FIBERS, "held on epoll", without_ring(test_held_5()));
+  SECTION(PION_AIO_FIBERS, "held on epoll", without_ring(test_held_6()));
+  SECTION(PION_AIO_FIBERS, "held on epoll", without_ring(test_held_7()));
 #if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__) /* it shows that all of these end with threads, too */
-  SECTION(PION_AIO_THREADS, "held by threads", test_held());
+  SECTION(PION_AIO_THREADS, "held by threads", test_held_1());
 #endif
 #endif
   SECTION(PION_AIO_EPOLL, "epoll", test_backend());
@@ -4597,13 +4617,26 @@ int main(int argc, char **argv) {
   IS(pion_aio_open(PION_AIO_URING, 1), PION_AIO_E_UNSUPPORTED);
   ALWAYS(test_system_opens(PION_AIO_IOCP));
 #ifdef FIBERS
-  SECTION(PION_AIO_IOCP, "channels", test_chan_alone());
-  SECTION(PION_AIO_IOCP, "fibers", ALWAYS(test_fibers()));
-  SECTION(PION_AIO_IOCP, "2 cores", RUN(test_cores_usable()); BY_AFD(where_it_is(ALWAYS(test_cores(2))))); /* all but these hear of a socket by itself, where the system can */
-  SECTION(PION_AIO_IOCP, "4 cores", where_it_is(ALWAYS(test_cores(4))));
-  SECTION(PION_AIO_FIBERS, "fibers", test_backend());
+  /* Split heavy sections and run longest first so parallel `is_mine` workers finish close together. */
+  SECTION(PION_AIO_IOCP, "2 cores", RUN(test_cores_usable()); BY_AFD(where_it_is(ALWAYS(test_cores_part(2, 2))))); /* all but these hear of a socket by itself, where the system can */
+  SECTION(PION_AIO_IOCP, "2 cores", BY_AFD(where_it_is(ALWAYS(test_cores_part(2, 1)))));
+  SECTION(PION_AIO_IOCP, "2 cores", BY_AFD(where_it_is(ALWAYS(test_cores_part(2, 0)))));
+  SECTION(PION_AIO_IOCP, "4 cores", where_it_is(ALWAYS(test_cores_part(4, 2))));
+  SECTION(PION_AIO_IOCP, "4 cores", where_it_is(ALWAYS(test_cores_part(4, 1))));
+  SECTION(PION_AIO_IOCP, "fibers", ALWAYS(test_fibers_part(2)));
+  SECTION(PION_AIO_IOCP, "fibers", ALWAYS(test_fibers_part(3)));
+  SECTION(PION_AIO_IOCP, "fibers", ALWAYS(test_fibers_part(1)));
+  SECTION(PION_AIO_IOCP, "fibers", ALWAYS(test_fibers_part(0)));
+  SECTION(PION_AIO_FIBERS, "held", test_held_1());
+  SECTION(PION_AIO_FIBERS, "held", test_held_4());
+  SECTION(PION_AIO_FIBERS, "held", test_held_3());
+  SECTION(PION_AIO_FIBERS, "held", test_held_7());
+  SECTION(PION_AIO_FIBERS, "held", test_held_6());
   SECTION(PION_AIO_FIBERS, "tasks", ALWAYS(test_tasks_all()));
-  SECTION(PION_AIO_FIBERS, "held", test_held());
+  SECTION(PION_AIO_FIBERS, "held", test_held_5());
+  SECTION(PION_AIO_FIBERS, "held", test_held_2());
+  SECTION(PION_AIO_FIBERS, "fibers", test_backend());
+  SECTION(PION_AIO_IOCP, "channels", test_chan_alone());
 #endif
   SECTION(PION_AIO_IOCP, "iocp", test_backend());
   SECTION(PION_AIO_IOCP, "aborted", RUN(test_aborted_late()); RUN(test_port_for_all()));
@@ -4637,7 +4670,13 @@ int main(int argc, char **argv) {
   SECTION(PION_AIO_KQUEUE, "2 cores", where_it_is(ALWAYS(test_cores(2))));
   SECTION(PION_AIO_KQUEUE, "4 cores", where_it_is(ALWAYS(test_cores(4))));
   SECTION(PION_AIO_FIBERS, "fibers", test_backend());
-  SECTION(PION_AIO_FIBERS, "held", test_held());
+  SECTION(PION_AIO_FIBERS, "held", test_held_1());
+  SECTION(PION_AIO_FIBERS, "held", test_held_2());
+  SECTION(PION_AIO_FIBERS, "held", test_held_3());
+  SECTION(PION_AIO_FIBERS, "held", test_held_4());
+  SECTION(PION_AIO_FIBERS, "held", test_held_5());
+  if (!LINUX_HAS_IT) SECTION(PION_AIO_FIBERS, "held", test_held_6());
+  if (!LINUX_HAS_IT) SECTION(PION_AIO_FIBERS, "held", test_held_7());
 #endif
   SECTION(PION_AIO_KQUEUE, "kqueue", test_backend());
 #endif

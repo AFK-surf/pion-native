@@ -626,36 +626,55 @@ jobs:
             $addMs = 0
 
             $sw = [Diagnostics.Stopwatch]::StartNew()
-            try {
-              $res = Invoke-CimMethod -Namespace $ns -ClassName 'MSFT_MpPreference' -MethodName 'Set' -Arguments @{ DisableRealtimeMonitoring = $true } -ErrorAction Stop
-              if ($null -eq $res -or $res.ReturnValue -eq 0) {
-                $setMode = 'cim'
-              } else {
-                throw "ReturnValue=$($res.ReturnValue)"
-              }
-            } catch {
-              try {
-                Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop
-                $setMode = 'cmdlet'
-              } catch {
-                $setMode = 'error'
-              }
-            }
-            $setMs = $sw.ElapsedMilliseconds
-
-            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $beforeRtp = 'unknown'
             try {
               $status = Get-CimInstance -Namespace $ns -ClassName 'MSFT_MpComputerStatus' -ErrorAction Stop
               $statusMode = 'cim'
               if ($status.RealTimeProtectionEnabled -eq $false) {
+                $beforeRtp = 'disabled'
                 $rtp = 'disabled'
               } elseif ($status.RealTimeProtectionEnabled -eq $true) {
+                $beforeRtp = 'enabled'
                 $rtp = 'enabled'
               }
             } catch {
               $statusMode = 'error'
             }
             $statusMs = $sw.ElapsedMilliseconds
+
+            if ($rtp -ne 'disabled') {
+              $sw = [Diagnostics.Stopwatch]::StartNew()
+              try {
+                $res = Invoke-CimMethod -Namespace $ns -ClassName 'MSFT_MpPreference' -MethodName 'Set' -Arguments @{ DisableRealtimeMonitoring = $true } -ErrorAction Stop
+                if ($null -eq $res -or $res.ReturnValue -eq 0) {
+                  $setMode = 'cim'
+                } else {
+                  throw "ReturnValue=$($res.ReturnValue)"
+                }
+              } catch {
+                try {
+                  Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop
+                  $setMode = 'cmdlet'
+                } catch {
+                  $setMode = 'error'
+                }
+              }
+              $setMs = $sw.ElapsedMilliseconds
+
+              $sw = [Diagnostics.Stopwatch]::StartNew()
+              try {
+                $status = Get-CimInstance -Namespace $ns -ClassName 'MSFT_MpComputerStatus' -ErrorAction Stop
+                $statusMode = 'cim'
+                if ($status.RealTimeProtectionEnabled -eq $false) {
+                  $rtp = 'disabled'
+                } elseif ($status.RealTimeProtectionEnabled -eq $true) {
+                  $rtp = 'enabled'
+                }
+              } catch {
+                $statusMode = 'error'
+              }
+              $statusMs += $sw.ElapsedMilliseconds
+            }
 
             if ($rtp -ne 'disabled') {
               $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -690,7 +709,7 @@ jobs:
             }
 
             $totalSw.Stop()
-            return "Defender rtp=$rtp; excluded $excluded dirs (set=$setMode/${setMs}ms status=$statusMode/${statusMs}ms add=$addMode/${addMs}ms); configured in $($totalSw.ElapsedMilliseconds) ms"
+            return "Defender rtp=$rtp (before=$beforeRtp); excluded $excluded dirs (set=$setMode/${setMs}ms status=$statusMode/${statusMs}ms add=$addMode/${addMs}ms); configured in $($totalSw.ElapsedMilliseconds) ms"
           }
 
           $ps = [powershell]::Create()
@@ -724,13 +743,6 @@ jobs:
           path: ${{ runner.temp }}/c-suite-passed
           key: c-suite-passed-v1-${{ runner.os }}-${{ github.run_id }}
           restore-keys: c-suite-passed-v1-${{ runner.os }}-
-
-      - name: Take the C suite passes of the pull request
-        continue-on-error: true
-        timeout-minutes: 1
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: C_SUITE_PASSED="$RUNNER_TEMP/c-suite-passed" sh scripts/c-passes.sh
 
       - name: Restore Pion toolchain
         id: toolchain
@@ -783,8 +795,12 @@ jobs:
           git-dir: ${{ runner.temp }}/pion-git
 
       # gpu (Direct3D 11 on WARP, and built with MSVC), sqlite, opus and aio (MinGW, MSVC), keyring, udp, tcp, netwatch, fs_ops
-      # and audio_out, side by side; a log for each, with its time.
+      # and audio_out, side by side; a log for each, with its time. Also fetches prior PR C suite passes (`c-passes.sh`) in
+      # parallel with unconditional Pion checks/builds before unsetting GH_TOKEN.
       - name: Build and run the C11 test suites, and aio from Pion
+        env:
+          C_PASSES_FETCH: '1'
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir "$RUNNER_TEMP/ci"
           C_SUITE_PASSED="$RUNNER_TEMP/c-suite-passed" bash scripts/ci-windows.sh "$RUNNER_TEMP/ci"

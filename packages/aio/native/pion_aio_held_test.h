@@ -3851,7 +3851,9 @@ static void test_held_alone(void) {
   pion_aio_test_takes(1);
   IS(pion_aio_shutdown(io), 0);
 }
-static void test_held_ways(void) {
+/* Split into balanced parts so parallel `is_mine` workers share `held` instead of one running all of it alone. */
+static void test_held_1(void) {
+  int fds = count_fds(), handles = pion_aio_test_open_handles();
 #if (defined(__linux__) || defined(_WIN32)) && defined(__x86_64__) && !TSAN
   RUN(test_held_translated());
 #endif
@@ -3865,6 +3867,7 @@ static void test_held_ways(void) {
   HELD_ROUNDS(HAS_A_MUTEX);
   HELD_ROUNDS(HAS_A_BATCH);
   HELD_ROUNDS(OPENER);
+#undef HELD_ROUNDS
   RUN(test_held_late(1));
   RUN(test_held_late(4));
   RUN(test_held_crowd(1));
@@ -3879,7 +3882,11 @@ static void test_held_ways(void) {
   RUN(test_held_outlived(4));
   RUN(test_held_by_chance(1));
   RUN(test_held_by_chance(4));
-  if (g_mode != PION_AIO_FIBERS) return;
+  no_stacks();
+  left_nothing(handles, fds);
+}
+static void test_held_2(void) {
+  int fds = count_fds(), handles = pion_aio_test_open_handles();
   RUN(test_held_left(0));
   RUN(test_held_left(1));
   RUN(test_held_gate());
@@ -3890,6 +3897,11 @@ static void test_held_ways(void) {
   RUN(test_held_checked());
   RUN(test_held_at_any_moment(1));
   RUN(test_held_at_any_moment(3));
+  no_stacks();
+  left_nothing(handles, fds);
+}
+static void test_held_3(void) {
+  int fds = count_fds(), handles = pion_aio_test_open_handles();
   RUN(test_held_sets());
   RUN(test_held_no_thread());
   RUN(test_held_lock_line());
@@ -3909,6 +3921,11 @@ static void test_held_ways(void) {
   RUN(test_held_between(1));
   RUN(test_held_released_in_time(0));
   RUN(test_held_released_in_time(1));
+  no_stacks();
+  left_nothing(handles, fds);
+}
+static void test_held_4(void) {
+  int fds = count_fds(), handles = pion_aio_test_open_handles();
 #ifndef __APPLE__
   if (pion_aio_test_halts()) {
     int32_t from = pion_aio_test_its_from(1);
@@ -3943,6 +3960,11 @@ static void test_held_ways(void) {
   RUN(test_held_asks_first(1));
   RUN(test_held_door(0));
   RUN(test_held_door(1));
+  no_stacks();
+  left_nothing(handles, fds);
+}
+static void test_held_5(void) {
+  int fds = count_fds(), handles = pion_aio_test_open_handles();
   if (!LINUX_HAS_IT) {
     ALWAYS(test_held_line(1));
     ALWAYS(test_held_line(2));
@@ -3962,29 +3984,8 @@ static void test_held_ways(void) {
   RUN(test_held_direct_io());
   RUN(test_held_tasks_sentinel());
   RUN(test_held_single_core_spawn());
-  if (LINUX_HAS_IT) return; /* the rest computes for real, and tells whose turn it is, and when */
-  RUN(test_records_few(held_open(1), 1, 1));
-  RUN(test_records_few(held_open(4), 4, 1));
-  RUN(test_held_told_by_chance(1));
-  RUN(test_held_told_by_chance(3));
-  RUN(test_held_turns_seen(ALL_AT_ONCE));
-  RUN(test_held_turns_seen(TAKEN_OVER));
-  RUN(test_held_turns_seen(AT_OPENER));
-  RUN(test_held_asked(SLEEPS, 0));
-  RUN(test_held_asked(SLEEPS, 1));
-  RUN(test_held_asked(HEARS, 1));
-  RUN(test_held_asked(STANDS_IN_LINE, 1));
-  RUN(test_held_rested(0));
-  RUN(test_held_rested(1));
-  RUN(test_held_from_rest(BEHIND_A_NAP, 0));
-  if (!TSAN) RUN(test_held_alone());
-  for (int from = FROM_THE_START; from <= ONCE_OFF; from++) RUN(test_held_from_rest(from, 1));
-#if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
-#ifndef _WIN32
-  RUN(test_held_stack(0));
-#endif
-  RUN(test_held_stack(1));
-#endif
+  no_stacks();
+  left_nothing(handles, fds);
 }
 #ifdef _WIN32
 /* ---- As where the libraries of a program have taken all words of a thread's own block ---- */
@@ -3996,14 +3997,45 @@ static void test_held_far(void) {
   CHECK(pion_aio_test_far_words(0));
 }
 #endif
-static void test_held(void) {
+static void test_held_6(void) {
+  int fds = count_fds(), handles = pion_aio_test_open_handles();
+  if (!LINUX_HAS_IT) { /* the rest computes for real, and tells whose turn it is, and when */
+    RUN(test_records_few(held_open(1), 1, 1));
+    RUN(test_records_few(held_open(4), 4, 1));
+    RUN(test_held_told_by_chance(1));
+    RUN(test_held_told_by_chance(3));
+    RUN(test_held_turns_seen(ALL_AT_ONCE));
+    RUN(test_held_turns_seen(TAKEN_OVER));
+    RUN(test_held_turns_seen(AT_OPENER));
+  }
+  no_stacks();
+  left_nothing(handles, fds);
+}
+static void test_held_7(void) {
 #if defined(_WIN32) && !defined(__SANITIZE_ADDRESS__)
   RUN(test_held_stack(0)); /* before the handles are counted: Windows itself keeps some from the first program on that this one starts */
 #endif
   int fds = count_fds(), handles = pion_aio_test_open_handles();
-  test_held_ways();
+  if (!LINUX_HAS_IT) {
+    RUN(test_held_asked(SLEEPS, 0));
+    RUN(test_held_asked(SLEEPS, 1));
+    RUN(test_held_asked(HEARS, 1));
+    RUN(test_held_asked(STANDS_IN_LINE, 1));
+    RUN(test_held_rested(0));
+    RUN(test_held_rested(1));
+    RUN(test_held_from_rest(BEHIND_A_NAP, 0));
+    if (!TSAN) RUN(test_held_alone());
+    for (int from = FROM_THE_START; from <= ONCE_OFF; from++) RUN(test_held_from_rest(from, 1));
+#if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
+#ifndef _WIN32
+    RUN(test_held_stack(0));
+#endif
+    RUN(test_held_stack(1));
+#endif
+  }
 #ifdef _WIN32
   RUN(test_held_far());
 #endif
+  no_stacks();
   left_nothing(handles, fds);
 }

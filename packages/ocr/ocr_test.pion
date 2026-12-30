@@ -1,0 +1,313 @@
+import "fs"
+import "ioerr"
+import "os"
+
+extern "C" fn pion_ocr_fake_reset() -> Unit
+extern "C" fn pion_ocr_fake_set_rec_text(text : Ptr, score : Float) -> Unit
+extern "C" fn pion_ocr_fake_set_rec_pixel_tokens(tokens : Ptr, count : Int, score : Float) -> Unit
+extern "C" fn pion_ocr_fake_rec_calls() -> Int
+extern "C" fn pion_ocr_merge_seam(
+  left : Ptr,
+  left_n : Int,
+  right : Ptr,
+  right_n : Int,
+  overlap_start : Float,
+  overlap_end : Float,
+  tol : Float,
+  out_merged : Ptr,
+  out_count : Ptr,
+) -> Int
+extern "C" fn pion_ocr_fake_last_rec_width() -> Int
+extern "C" fn pion_ocr_fake_last_rec_height() -> Int
+extern "C" fn pion_ocr_fake_max_rec_width() -> Int
+
+fn expect(cond : Bool) -> Unit {
+  if !cond {
+    panic("ocr_test: assertion failed")
+  }
+}
+
+fn error[T](r : Result[T, OcrError]) -> OcrError {
+  match r {
+    Ok(_) => panic("ocr_test: expected Err")
+    Err(e) => e
+  }
+}
+
+fn ok[T](r : Result[T, OcrError]) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic("ocr_test: unexpected Err: " + e.message())
+  }
+}
+
+fn make_u64_le(v : Int64) -> Bytes {
+  let b = Bytes::new(8)
+  let mut i = 0
+  while i < 8 {
+    b[i] = ((v >> (i * 8)) & 255L).to_int().to_byte()
+    i = i + 1
+  }
+  b
+}
+
+fn append_bytes(dst : Array[Byte], src : Bytes) -> Unit {
+  let mut i = 0
+  while i < src.length() {
+    dst.push(src[i])
+    i = i + 1
+  }
+}
+
+fn make_pocr_bytes() -> Bytes {
+  let s1 = "det_param".to_bytes()
+  let s2 = "det_bin_data".to_bytes()
+  let s3 = "rec_param".to_bytes()
+  let s4 = "rec_bin_data".to_bytes()
+  let s5 = "a\nb\nc\n".to_bytes()
+  let out : Array[Byte] = []
+  append_bytes(out, "POCR0001".to_bytes())
+  append_bytes(out, make_u64_le(s1.length().to_int64()))
+  append_bytes(out, make_u64_le(s2.length().to_int64()))
+  append_bytes(out, make_u64_le(s3.length().to_int64()))
+  append_bytes(out, make_u64_le(s4.length().to_int64()))
+  append_bytes(out, make_u64_le(s5.length().to_int64()))
+  append_bytes(out, s1)
+  append_bytes(out, s2)
+  append_bytes(out, s3)
+  append_bytes(out, s4)
+  append_bytes(out, s5)
+  let res = Bytes::new(out.length())
+  let mut i = 0
+  while i < out.length() {
+    res[i] = out[i]
+    i = i + 1
+  }
+  res
+}
+
+fn write_test_file(world : World, path : String, data : Bytes) -> Unit {
+  match fs_write_bytes(world, path, data) {
+    Ok(_) => ()
+    Err(_) => panic("ocr_test: failed to write test file")
+  }
+}
+
+fn tmp_path(world : World, name : String) -> String {
+  let base = match os::cache_dir(world) {
+    Ok(d) => d
+    Err(_) => "/tmp"
+  }
+  let dir = fs::join(base, "pion-ocr-test")
+  let _ = fs_mkdir_p(world, dir)
+  fs::join(dir, name)
+}
+
+fn file_exists(world : World, path : String) -> Bool {
+  match fs::stat(world, path) {
+    Ok(_) => true
+    Err(e) => if ioerr::is_not_found(e) { false } else { panic("stat failed") }
+  }
+}
+
+fn file_size(world : World, path : String) -> Int64 {
+  match fs::stat(world, path) {
+    Ok(m) => m.size
+    Err(_) => -1L
+  }
+}
+
+test "error codes and messages are distinct" {
+  let seen : Array[String] = []
+  for n in 1..<14 {
+    let e = error_of(-n)
+    expect(e.status() == -n)
+    expect(!seen.contains(e.message()))
+    seen.push(e.message())
+  }
+  expect(default_threads() >= 1 && default_threads() <= 4)
+}
+
+test "open rejects missing or empty paths" {
+  expect(error(Engine::open_pack("")) == OcrError::InvalidArg)
+  expect(error(Engine::open_pack("/no/such/model.pocr")) == OcrError::NoFile)
+  expect(error(check_pack("/no/such/model.pocr")) == OcrError::NoFile)
+}
+
+test "fake engine end-to-end det, rec, vertical rotation, 1600px slicing, and 64MP guard" (w : World) {
+  unsafe { pion_ocr_fake_reset() }
+  let pack_path = tmp_path(w, "pion_ocr_test_e2e.pocr")
+  write_test_file(w, pack_path, make_pocr_bytes())
+  expect(check_pack(pack_path) is Ok(_))
+
+  let eng = ok(Engine::open_pack(pack_path, threads=2))
+
+  // Compact rectangular RGB image (100x40x3), no square edge*edge*4 assumption.
+  let img = Bytes::new(100 * 40 * 3)
+  let boxes = ok(eng.run_det(img, 100, 40, 3))
+  expect(boxes.length() == 1)
+  expect(!boxes[0].is_vertical)
+
+  // 64 MP image bomb guard (8193 x 8193 > 64 MP).
+  let tiny = Bytes::new(16)
+  expect(error(eng.run_det(tiny, 8193, 8193, 4)) == OcrError::ImageTooLarge)
+  expect(error(eng.run_rec_argmax(tiny, 9000, 9000, 4, 0, 0, 10, 10)) == OcrError::ImageTooLarge)
+  expect(error(eng.run_det(tiny, 4, 4, 4)) == OcrError::InvalidArg)
+
+  // Vertical crop (10x30, h/w = 3.0 >= 1.5) -> rotated 90 deg CCW to 30x10;
+  // top-right pixel (x=9, y=0) of crop moves to top-left (0, 0) of rotated buffer.
+  let vimg = Bytes::new(20 * 40 * 3)
+  let tr_off = (5 * 20 + (4 + 9)) * 3
+  vimg[tr_off] = (11).to_byte()
+  vimg[tr_off + 1] = (22).to_byte()
+  vimg[tr_off + 2] = (33).to_byte()
+  let vres = ok(eng.run_rec_argmax(vimg, 20, 40, 3, 4, 5, 14, 35, orient=OrientMode::Auto))
+  expect(unsafe { pion_ocr_fake_last_rec_width() } == 30)
+  expect(unsafe { pion_ocr_fake_last_rec_height() } == 10)
+  expect(vres.text == "w=30,h=10,p0=11,22,33")
+
+  // Wide line (> 1600 px) automatically sliced so engine never sees width > 1600 px.
+  unsafe { pion_ocr_fake_reset() }
+  let seg = "TOK"
+  unsafe { pion_ocr_fake_set_rec_text(str_data_ptr(seg), 0.92f) }
+  let _ = seg.length()
+  let wide = Bytes::new(3300 * 48 * 4)
+  let wres = ok(eng.run_rec_argmax(wide, 3300, 48, 4, 0, 0, 3300, 48, orient=OrientMode::Horizontal))
+  expect(unsafe { pion_ocr_fake_max_rec_width() } <= MAX_LINE_WIDTH)
+  expect(unsafe { pion_ocr_fake_rec_calls() } == 3)
+  expect(wres.text == "TOKTOKTOK")
+
+  // 1601 px horizontal line + 1700 px vertical line seam ownership:
+  // true repeated chars across the 1584px seam ("人" at 1580, "人" at 1586) are both preserved
+  // while overlap chars ("中" at 1572, "文" at 1592) are never duplicated.
+  unsafe {
+    pion_ocr_fake_reset()
+    let t1 = "中"
+    let t2 = "人"
+    let t3 = "文"
+    let arr = ptr_alloc(24L)
+    ptr_write_ptr(arr, 0L, str_data_ptr(t1))
+    ptr_write_ptr(arr, 8L, str_data_ptr(t2))
+    ptr_write_ptr(arr, 16L, str_data_ptr(t3))
+    pion_ocr_fake_set_rec_pixel_tokens(arr, 3, 0.95f)
+    let _ = t1.length() + t2.length() + t3.length()
+    ptr_free(arr)
+  }
+  let line1601 = Bytes::new(1601 * 32 * 3)
+  line1601[1572 * 3] = (1).to_byte()
+  line1601[1580 * 3] = (2).to_byte()
+  line1601[1586 * 3] = (2).to_byte()
+  line1601[1592 * 3] = (3).to_byte()
+  let sres = ok(eng.run_rec_argmax(line1601, 1601, 32, 3, 0, 0, 1601, 32, orient=OrientMode::Horizontal))
+  expect(unsafe { pion_ocr_fake_rec_calls() } == 2)
+  expect(unsafe { pion_ocr_fake_max_rec_width() } <= MAX_LINE_WIDTH)
+  expect(sres.text == "中人人文")
+
+  // Long vertical line (32x1700 -> rotated 1700x32): top-right column x=31 becomes row 0.
+  let vline = Bytes::new(32 * 1700 * 3)
+  vline[(10 * 32 + 31) * 3] = (1).to_byte()
+  vline[(1580 * 32 + 31) * 3] = (2).to_byte()
+  vline[(1588 * 32 + 31) * 3] = (2).to_byte()
+  vline[(1650 * 32 + 31) * 3] = (3).to_byte()
+  let vlres = ok(eng.run_rec_argmax(vline, 32, 1700, 3, 0, 0, 32, 1700, orient=OrientMode::Auto))
+  expect(unsafe { pion_ocr_fake_max_rec_width() } <= MAX_LINE_WIDTH)
+  expect(vlres.text == "中人人文")
+
+  // Direct test of production pion_ocr_merge_seam for double-emit (1580/1588) & double-drop (1588/1580).
+  unsafe {
+    let ch = "文"
+    let l = ptr_alloc(24L)
+    let r = ptr_alloc(24L)
+    let out_p = ptr_alloc(16L)
+    // Case A: double-emit offset (left=1580, right=1588) -> merged to 1 token.
+    ptr_write_ptr(l, 0L, str_data_ptr(ch))
+    ptr_write_i32(l, 8L, ch.length())
+    ptr_write_f32(l, 12L, 1580.0)
+    ptr_write_f32(l, 16L, 0.92)
+    ptr_write_ptr(r, 0L, str_data_ptr(ch))
+    ptr_write_i32(r, 8L, ch.length())
+    ptr_write_f32(r, 12L, 1588.0)
+    ptr_write_f32(r, 16L, 0.94)
+    expect(pion_ocr_merge_seam(l, 1, r, 1, 1568.0f, 1600.0f, 16.0f, out_p, ptr_offset(out_p, 8L)) == 0)
+    expect(ptr_read_i32(out_p, 8L) == 1)
+    pion_ocr_free(ptr_read_ptr(out_p, 0L))
+
+    // Case B: double-drop offset (left=1588, right=1580) -> merged to 1 token (not dropped!).
+    ptr_write_f32(l, 12L, 1588.0)
+    ptr_write_f32(r, 12L, 1580.0)
+    expect(pion_ocr_merge_seam(l, 1, r, 1, 1568.0f, 1600.0f, 16.0f, out_p, ptr_offset(out_p, 8L)) == 0)
+    expect(ptr_read_i32(out_p, 8L) == 1)
+    pion_ocr_free(ptr_read_ptr(out_p, 0L))
+
+    let _ = ch.length()
+    ptr_free(l)
+    ptr_free(r)
+    ptr_free(out_p)
+  }
+
+  // Cancel and reset_cancel.
+  expect(eng.cancel() is Ok(_))
+  expect(error(eng.run_det(img, 100, 40, 3)) == OcrError::Cancelled)
+  expect(eng.reset_cancel() is Ok(_))
+  expect(eng.run_det(img, 100, 40, 3) is Ok(_))
+
+  expect(eng.close() is Ok(_))
+  let _ = fs::remove_file(w, pack_path)
+}
+
+test "download .part SHA-256 verification, atomic rename, mismatch rejection, and unconfigured guard" (w : World) {
+  // Default unconfigured pack refuses download cleanly (no fabricated URL/SHA).
+  let def = default_pack()
+  expect(pack_download_size(w, def) is Err(Unconfigured))
+  expect(download_pack(w, def) is Err(Unconfigured))
+
+  // Verify SHA-256 of "abc" = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+  let good_sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  let bad_sha = "0000000000000000000000000000000000000000000000000000000000000000"
+  let part = tmp_path(w, "pion_ocr_dl_test.pocr.part")
+  let dst = tmp_path(w, "pion_ocr_dl_test.pocr")
+  let _ = fs::remove_file(w, part)
+  let _ = fs::remove_file(w, dst)
+
+  // Mismatched SHA-256 rejects and removes .part without creating dst.
+  write_test_file(w, part, "abc".to_bytes())
+  expect(verify_and_commit_part(w, part, dst, bad_sha, 3L) is Err(Damaged))
+  expect(!file_exists(w, part))
+  expect(!file_exists(w, dst))
+
+  // Exact byte length + matching SHA-256 atomically renames .part -> dst.
+  write_test_file(w, part, "abc".to_bytes())
+  expect(verify_and_commit_part(w, part, dst, good_sha, 3L) is Ok(_))
+  expect(!file_exists(w, part))
+  expect(file_size(w, dst) == 3L)
+
+  // Same-name, same-length cached file with wrong content MUST NOT be treated as a cache hit.
+  let cache_dir = tmp_path(w, "cache_sha_check")
+  let _ = fs_mkdir_p(w, cache_dir)
+  let pack = ModelPack::{
+    version: "test-v1",
+    filename: "model.pocr",
+    url: "https://example.invalid/model.pocr",
+    bytes: 3L,
+    sha256: good_sha,
+  }
+  let cached = fs::join(cache_dir, pack.filename)
+  let _ = fs::remove_file(w, cached)
+  let _ = fs::remove_file(w, cached + ".part")
+  write_test_file(w, cached, "xyz".to_bytes()) // same length (3 bytes), different SHA-256!
+  expect(pack_download_size(w, pack, dir=cache_dir) == Ok(3L))
+
+  // Once replaced with verified content matching both length and SHA-256, cache hit returns 0L.
+  write_test_file(w, cached, "abc".to_bytes())
+  expect(pack_download_size(w, pack, dir=cache_dir) == Ok(0L))
+
+  // Full-length corrupt .part MUST report full download size (not 0L).
+  let _ = fs::remove_file(w, cached)
+  let bad_part = cached + ".part"
+  write_test_file(w, bad_part, "xyz".to_bytes())
+  expect(pack_download_size(w, pack, dir=cache_dir) == Ok(3L))
+  let _ = fs::remove_file(w, bad_part)
+
+  let _ = fs::remove_file(w, cached)
+  let _ = fs::remove_file(w, dst)
+}

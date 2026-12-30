@@ -1,0 +1,147 @@
+#!/bin/sh
+# Builds the static OCR engine library (libocr_engine.a = ncnn CPU + engine.cpp) from pinned ncnn source:
+#   sh build.sh <target> <out-dir>
+# Targets: macos-arm64, ios-arm64, android-arm64, linux-x86_64, linux-arm64, windows-x86_64.
+# Always builds with NCNN_OPENMP=OFF, NCNN_SIMPLESTL=ON, NCNN_VULKAN=OFF, static library.
+set -eu
+umask 022
+
+TARGET=${1:?target}
+OUT=${2:?output directory}
+HERE=$(cd "$(dirname "$0")" && pwd)
+mkdir -p "$OUT"
+OUT=$(cd "$OUT" && pwd)
+WORK="$OUT/work"
+rm -rf "$WORK"
+mkdir -p "$WORK/src" "$WORK/build"
+JOBS=${JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}
+CMAKE=${CMAKE:-cmake}
+export LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH=1795824000
+
+sha() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d ' ' -f 1; }
+
+DL=${OCR_SOURCES:-$OUT/sources}
+mkdir -p "$DL"
+version=$(awk -F '\t' '$0 !~ /^#/ { v=$1 } END { print v }' "$HERE/source.tsv")
+want=$(awk -F '\t' '$0 !~ /^#/ { v=$2 } END { print v }' "$HERE/source.tsv")
+url=$(awk -F '\t' '$0 !~ /^#/ { v=$3 } END { print v }' "$HERE/source.tsv")
+
+[ -f "$DL/ncnn-$version.tar.gz" ] || { curl -fsSL --retry 3 -o "$DL/part" "$url" && mv "$DL/part" "$DL/ncnn-$version.tar.gz"; }
+[ "$(sha "$DL/ncnn-$version.tar.gz")" = "$want" ] || { echo "$DL/ncnn-$version.tar.gz: not the pinned source" >&2; exit 1; }
+
+tar xzf "$DL/ncnn-$version.tar.gz" -C "$WORK/src" --strip-components=1
+
+CMAKE_ARGS="-DCMAKE_BUILD_TYPE=Release \
+  -DNCNN_SHARED_LIB=OFF \
+  -DNCNN_OPENMP=OFF \
+  -DNCNN_SIMPLESTL=ON \
+  -DNCNN_VULKAN=OFF \
+  -DNCNN_THREADS=ON \
+  -DNCNN_C_API=OFF \
+  -DNCNN_BUILD_TOOLS=OFF \
+  -DNCNN_BUILD_EXAMPLES=OFF \
+  -DNCNN_BUILD_BENCHMARK=OFF \
+  -DNCNN_BUILD_TESTS=OFF \
+  -DNCNN_DISABLE_RTTI=ON \
+  -DNCNN_DISABLE_EXCEPTION=ON \
+  -DNCNN_PIXEL=ON \
+  -DNCNN_PIXEL_ROTATE=OFF \
+  -DNCNN_PIXEL_AFFINE=OFF \
+  -DNCNN_PIXEL_DRAWING=OFF \
+  -DCMAKE_INSTALL_PREFIX=$WORK/install"
+
+OS=${TARGET%-*}
+CXX="c++"
+EXTRA_CXXFLAGS="-O3 -DNDEBUG -std=c++11 -fno-exceptions -fno-rtti -fvisibility=hidden -fvisibility-inlines-hidden -ffunction-sections -fdata-sections"
+AR_TOOL="ar"
+
+case "$TARGET" in
+  macos-arm64)
+    CXX="clang++ -arch arm64 -mmacosx-version-min=11.0"
+    CMAKE_ARGS="$CMAKE_ARGS -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0"
+    ;;
+  ios-arm64)
+    SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+    CXX="xcrun --sdk iphoneos clang++ -target arm64-apple-ios16.0 -isysroot $SDK"
+    CMAKE_ARGS="$CMAKE_ARGS -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=$SDK -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=16.0 -DNCNN_BUILD_BENCHMARK=OFF"
+    ;;
+  android-arm64)
+    NDK=${ANDROID_NDK:?ANDROID_NDK must be set for android-arm64}
+    TOOLCHAIN="$NDK/build/cmake/android.toolchain.cmake"
+    BIN_DIR=$(echo "$NDK"/toolchains/llvm/prebuilt/*/bin)
+    CXX="$BIN_DIR/aarch64-linux-android24-clang++"
+    AR_TOOL="$BIN_DIR/llvm-ar"
+    CMAKE_ARGS="$CMAKE_ARGS -DCMAKE_TOOLCHAIN_FILE=$TOOLCHAIN -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24"
+    ;;
+  linux-x86_64)
+    HOST_OS=$(uname -s)
+    HOST_ARCH=$(uname -m)
+    if [ "$HOST_OS" = "Linux" ] && { [ "$HOST_ARCH" = "x86_64" ] || [ "$HOST_ARCH" = "amd64" ]; }; then
+      CXX="g++"
+    elif command -v x86_64-linux-gnu-g++ >/dev/null 2>&1; then
+      CXX="x86_64-linux-gnu-g++"
+      AR_TOOL="x86_64-linux-gnu-ar"
+      CMAKE_ARGS="$CMAKE_ARGS -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=x86_64 -DCMAKE_C_COMPILER=x86_64-linux-gnu-gcc -DCMAKE_CXX_COMPILER=x86_64-linux-gnu-g++"
+    else
+      echo "linux-x86_64 build on $HOST_OS/$HOST_ARCH requires x86_64-linux-gnu-g++" >&2
+      exit 1
+    fi
+    EXTRA_CXXFLAGS="$EXTRA_CXXFLAGS -fPIC"
+    CMAKE_ARGS="$CMAKE_ARGS -DCMAKE_POSITION_INDEPENDENT_CODE=ON"
+    ;;
+  linux-arm64)
+    CXX="aarch64-linux-gnu-g++"
+    AR_TOOL="aarch64-linux-gnu-ar"
+    EXTRA_CXXFLAGS="$EXTRA_CXXFLAGS -fPIC"
+    CMAKE_ARGS="$CMAKE_ARGS -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ -DCMAKE_POSITION_INDEPENDENT_CODE=ON"
+    ;;
+  windows-x86_64)
+    CXX="x86_64-w64-mingw32-g++-posix"
+    AR_TOOL="x86_64-w64-mingw32-ar"
+    CMAKE_ARGS="$CMAKE_ARGS -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc-posix -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++-posix"
+    ;;
+  *)
+    echo "unsupported target: $TARGET" >&2
+    exit 1
+    ;;
+esac
+
+# shellcheck disable=SC2086
+$CMAKE -S "$WORK/src" -B "$WORK/build" $CMAKE_ARGS
+$CMAKE --build "$WORK/build" -j "$JOBS"
+$CMAKE --install "$WORK/build"
+
+# Compile engine.cpp against installed ncnn headers (NCNN_SIMPLESTL=ON, no RTTI/exceptions).
+# shellcheck disable=SC2086
+$CXX $EXTRA_CXXFLAGS -I"$HERE/../native" -I"$WORK/install/include/ncnn" -c "$HERE/engine.cpp" -o "$WORK/engine.o"
+
+P="$OUT/pkg/ocr-$TARGET"
+rm -rf "$P"
+mkdir -p "$P/lib" "$P/licenses"
+
+case "$OS" in
+  macos|ios)
+    libtool -static -o "$P/lib/libocr_engine.a" "$WORK/engine.o" "$WORK/install/lib/libncnn.a"
+    ;;
+  *)
+    cat >"$WORK/merge.mri" <<EOF
+CREATE $P/lib/libocr_engine.a
+ADDMOD $WORK/engine.o
+ADDLIB $WORK/install/lib/libncnn.a
+SAVE
+END
+EOF
+    "$AR_TOOL" -M <"$WORK/merge.mri"
+    ;;
+esac
+
+cp "$WORK/src/LICENSE.txt" "$P/licenses/ncnn.txt"
+cat >"$P/licenses/BUILD.txt" <<EOF
+target: $TARGET
+ncnn $version, $url (SHA-256 $want)
+options: NCNN_OPENMP=OFF NCNN_SIMPLESTL=ON NCNN_VULKAN=OFF NCNN_SHARED_LIB=OFF
+built by packages/ocr/engine/build.sh of https://github.com/AFK-surf/pion-native
+EOF
+
+ls -lh "$P/lib/libocr_engine.a"
+sha "$P/lib/libocr_engine.a"

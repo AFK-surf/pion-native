@@ -27,6 +27,13 @@ REAL_DPKG_QUERY=$(command -v dpkg-query 2>/dev/null || true)
 ORIG_PASSED=${C_SUITE_PASSED:-}
 ORIG_PASSED=${ORIG_PASSED%/}
 ORIG_UDP_DONE=${C_SUITE_UDP_DONE:-}
+EXCLUDE_PKGS=${CI_C_SUITE_EXCLUDE:-}
+case "$EXCLUDE_PKGS" in
+  *[!a-zA-Z0-9_\ ]*)
+    echo "ci-c-suite-linux: invalid CI_C_SUITE_EXCLUDE: $EXCLUDE_PKGS" >&2
+    exit 2
+    ;;
+esac
 
 if [ ! -f "$C_SUITE_SCRIPT" ]; then
   echo "ci-c-suite-linux: missing $C_SUITE_SCRIPT" >&2
@@ -53,6 +60,18 @@ case "$ALL_PKGS" in
     exit 2
     ;;
 esac
+
+if [ -n "$EXCLUDE_PKGS" ]; then
+  FILTERED_PKGS=""
+  for pkg in $ALL_PKGS; do
+    case " $EXCLUDE_PKGS " in
+      *" $pkg "*) ;;
+      *) FILTERED_PKGS="$FILTERED_PKGS $pkg" ;;
+    esac
+  done
+  ALL_PKGS=${FILTERED_PKGS# }
+  [ -n "$ALL_PKGS" ] || exit 0
+fi
 
 # Zero-apt, pure-libc candidates with zero pkg_env dpkg_vers/pkg-config dependencies.
 # (opus, keyring and sysproxy stay in WAVE2 alongside sqlite, zstd, audio_*, gpu and ffmpeg.)
@@ -493,8 +512,9 @@ sync_passed() {
 run_full() { # cache_dir udp_done
   full_passed=$1
   full_udp_done=$2
+  # shellcheck disable=SC2086 # word-split validated package names
   TMPDIR="$WORK/tf" CI_C_SUITE_WAVE_TAG="$FULL_TAG" C_SUITE_PASSED="$full_passed" C_SUITE_UDP_DONE="$full_udp_done" \
-    sh "$C_SUITE_SCRIPT" >"$WORK/full.log" 2>&1 &
+    sh "$C_SUITE_SCRIPT" $ALL_PKGS >"$WORK/full.log" 2>&1 &
   full_pid=$!
   full_rc=0
   wait "$full_pid" || full_rc=$?

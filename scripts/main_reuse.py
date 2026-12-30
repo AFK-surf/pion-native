@@ -10,7 +10,24 @@ import zipfile
 from datetime import datetime, timedelta, timezone
 
 MAIN = "refs/heads/main"
-JOBS = {"linux": "Linux x86_64", "macos": "macOS ARM64", "windows": "Windows x86_64"}
+JOBS = {
+    "linux": "Linux x86_64",
+    "ffmpeg_linux": "FFmpeg C suite (Linux)",
+    "macos": "macOS ARM64",
+    "windows": "Windows x86_64",
+}
+C_PASS_PREFIX = {
+    "linux": "c-suite-passed-v1-Linux-",
+    "ffmpeg_linux": "ffmpeg-linux-c-passed-v1-Linux-",
+    "macos": "c-suite-passed-v1-macOS-",
+    "windows": "c-suite-passed-v1-Windows-",
+}
+ARTIFACT_SPEC = {
+    "linux": ("c-suite-passed", "Linux"),
+    "ffmpeg_linux": ("ffmpeg-linux-c-passed", "Linux"),
+    "macos": ("c-suite-passed", "macOS"),
+    "windows": ("c-suite-passed", "Windows"),
+}
 CACHE_FRESH = timedelta(days=5)
 CACHE_SEEN = timedelta(days=14)
 HEX40 = re.compile("[0-9a-f]{40}")
@@ -116,6 +133,17 @@ def in_scope(scope, path):
     """Return True if repo-relative POSIX path belongs to the named scope."""
     if scope == "ci-linux":
         return path not in CI_LINUX_EXCLUDED_WORKFLOWS
+    if scope == "ci-ffmpeg_linux":
+        return (
+            path.startswith("packages/ffmpeg/native/")
+            or path in (
+                ".github/workflows/ci.yml",
+                "scripts/c-suite.sh",
+                "scripts/ci-apt.sh",
+                "scripts/c-passes.sh",
+                "scripts/main_reuse.py",
+            )
+        )
     if scope == "ci-macos":
         return not _macos_excluded(path)
     if scope == "ci-windows":
@@ -336,7 +364,7 @@ def _load_main_caches(fetch, now):
             print("incomplete cache page")
             return None, None
         for c in page["actions_caches"]:
-            if c["key"].startswith("c-suite-passed-") != (order == "created_at"):
+            if c["key"].startswith(("c-suite-passed-", "ffmpeg-linux-c-passed-")) != (order == "created_at"):
                 continue
             created = _parse_ts(c["created_at"])
             seen = _parse_ts(c[order])
@@ -375,7 +403,14 @@ def _has_fresh_main_cache(fetch, now, key, window=CACHE_FRESH):
     return False
 
 
-def _baseline_caches_fresh(platform, rev, caches, accessed, now):
+def _baseline_caches_fresh(platform, rev, caches, accessed, now, deb=""):
+    if platform == "ffmpeg_linux":
+        if not deb.startswith("apt-v1-") or deb not in caches or not _fresh(accessed.get(deb), now):
+            return False
+        return any(
+            k.startswith(C_PASS_PREFIX["ffmpeg_linux"]) and _fresh(seen, now)
+            for k, seen in accessed.items()
+        )
     if platform == "windows":
         return any(
             k.startswith("c-suite-passed-v1-Windows-") and _fresh(seen, now)
@@ -485,8 +520,7 @@ def warm(platform, proof, tree, rev, deb, caches, now, scope_hash=None):
     else:
         print(platform, "invalid reuse.txt line count")
         return False
-    system = JOBS[platform].split()[0]
-    prefix = f"c-suite-passed-v1-{system}-"
+    prefix = C_PASS_PREFIX[platform]
     if not re.fullmatch(prefix + "[0-9a-f]{16}", passed):
         print(platform, "invalid C pass key")
         return False
@@ -495,9 +529,12 @@ def warm(platform, proof, tree, rev, deb, caches, now, scope_hash=None):
         return False
     if platform == "windows":
         return True
-    if platform == "linux" and (not deb.startswith("apt-v1-") or deb not in caches):
+    if platform in ("linux", "ffmpeg_linux") and (not deb.startswith("apt-v1-") or deb not in caches):
         print(platform, "apt cache unavailable")
         return False
+    if platform == "ffmpeg_linux":
+        return True
+    system = ARTIFACT_SPEC[platform][1]
     arch, target = ("X64", "linux-x64") if platform == "linux" else ("ARM64", "darwin-arm64")
     bucket = now.replace(hour=now.hour // 4 * 4).strftime("%Y-%m-%d-h%H")
     match = re.fullmatch(f"pion-native-cas-{platform}-{target}-[0-9a-f]{{16}}-"
@@ -524,7 +561,7 @@ def _decide_pr(env, fetch, resolve_base, scope_fn):
         print("cannot resolve PR base; run all jobs")
         return set()
     skip = set()
-    for platform in ("macos", "windows"):
+    for platform in ("ffmpeg_linux", "macos", "windows"):
         scope = f"ci-{platform}"
         if scope_fn(scope, "HEAD") != scope_fn(scope, base):
             continue
@@ -592,16 +629,16 @@ def decide(env, tree, fetch, now, resolve_base=_resolve_pr_base,
         return set()
 
     skip = set()
-    # Path A: skip macos/windows when unchanged relative to HEAD~1 and baseline caches are warm.
+    # Path A: skip ffmpeg_linux/macos/windows when unchanged relative to HEAD~1 and baseline caches are warm.
     try:
         parent = parent_fn()
         if parent:
             candidates = []
-            for platform in ("macos", "windows"):
+            for platform in ("ffmpeg_linux", "macos", "windows"):
                 scope = f"ci-{platform}"
                 if scope_fn(scope, "HEAD") != scope_fn(scope, parent):
                     continue
-                if not _baseline_caches_fresh(platform, env["PION_REV"], caches, accessed, now):
+                if not _baseline_caches_fresh(platform, env["PION_REV"], caches, accessed, now, env.get("DEB_KEY", "")):
                     print(platform, "HEAD~1 baseline caches missing or stale")
                     continue
                 candidates.append(platform)
@@ -627,7 +664,8 @@ def decide(env, tree, fetch, now, resolve_base=_resolve_pr_base,
         if len(matches) != 1 or not first_success(matches[0], head):
             print(platform, "no unique successful first-attempt job")
             continue
-        label = f"c-suite-passed-pr{pr['number']}-{name.split()[0]}"
+        art_prefix, os_name = ARTIFACT_SPEC[platform]
+        label = f"{art_prefix}-pr{pr['number']}-{os_name}"
         proof = _read_artifact_proof(artifacts, label, fetch)
         if proof is None:
             print(platform, "missing or invalid PR artifact")

@@ -221,6 +221,31 @@ class ScopeHash(unittest.TestCase):
         self.assertTrue(m.in_scope("ci-windows", "pion.toml"))
         self.assertTrue(m.in_scope("ci-windows", "pion.lock"))
 
+        # ci-ffmpeg_linux covers packages/ffmpeg/native/** and the Linux C-suite CI scripts only.
+        for hit in (
+            "packages/ffmpeg/native/pion_ffmpeg.c",
+            "packages/ffmpeg/native/pion_ffmpeg_test.c",
+            "packages/ffmpeg/native/pion_ffmpeg_rgba.h",
+            "scripts/c-suite.sh",
+            "scripts/ci-apt.sh",
+            "scripts/c-passes.sh",
+            "scripts/main_reuse.py",
+            ".github/workflows/ci.yml",
+        ):
+            self.assertTrue(m.in_scope("ci-ffmpeg_linux", hit), hit)
+        for miss in (
+            "packages/ffmpeg/src/ffmpeg.pion",
+            "packages/ffmpeg/README.md",
+            "packages/ffmpeg/web/src/play.js",
+            "packages/ffmpeg/bench/against.sh",
+            "packages/ffmpeg_devices/native/a.c",
+            "packages/aio/native/pion_aio.c",
+            "scripts/ci-c-suite-linux.sh",
+            "scripts/ci-tests.sh",
+            "pion.lock",
+        ):
+            self.assertFalse(m.in_scope("ci-ffmpeg_linux", miss), miss)
+
         # ffmpeg-macos includes direct deps audio_out and fs_ops (excluding markdown).
         self.assertTrue(m.in_scope("ffmpeg-macos", "packages/ffmpeg/src/ffmpeg.pion"))
         self.assertTrue(m.in_scope("ffmpeg-macos", "packages/ffmpeg_player/src/a.pion"))
@@ -565,6 +590,7 @@ class Reuse(unittest.TestCase):
         self.parent = "9" * 40
         self.scopes = {
             "ci-linux": "1" * 64,
+            "ci-ffmpeg_linux": "7" * 64,
             "ci-macos": "2" * 64,
             "ci-windows": "3" * 64,
             "ffmpeg-macos": "4" * 64,
@@ -580,22 +606,23 @@ class Reuse(unittest.TestCase):
         self.run = dict(success, id=8, event="pull_request", path=".github/workflows/ci.yml",
                         head_repository=dict(full_name=repo), head_commit=dict(id="b"*40, tree_id=self.tree))
         self.jobs = [dict(success, name=name) for name in m.JOBS.values()]
+        self.idx = {platform: i for i, platform in enumerate(m.JOBS)}
         self.files, self.proofs = [], {}
         self.keys = ["apt-v1-image"]
-        for i, (platform, name) in enumerate(m.JOBS.items()):
-            os_name = name.split()[0]
-            key = f"c-suite-passed-v1-{os_name}-0123456789abcdef"
+        for i, platform in enumerate(m.JOBS):
+            art_prefix, os_name = m.ARTIFACT_SPEC[platform]
+            key = f"{m.C_PASS_PREFIX[platform]}0123456789abcdef"
             self.keys.append(key)
             cas = git = ""
-            if platform != "windows":
-                arch, target = ("X64", "linux-x64") if i == 0 else ("ARM64", "darwin-arm64")
+            if platform in ("linux", "macos"):
+                arch, target = ("X64", "linux-x64") if platform == "linux" else ("ARM64", "darwin-arm64")
                 cas = f"pion-native-cas-{platform}-{target}-" + "abc1234567890123-"*3 + "2026-12-26-h04"
                 git = f"pion-native-git-{target}-abc1234567890123"
                 self.keys.extend([cas, git, f"pionc-prebuilt-{os_name}-{arch}-{'d'*40}-v1"])
-            self.files.append(dict(id=i, name=f"c-suite-passed-pr7-{os_name}", expired=False, size_in_bytes=99))
+            self.files.append(dict(id=i, name=f"{art_prefix}-pr7-{os_name}", expired=False, size_in_bytes=99))
             self.proofs[str(i)] = [self.tree, key, cas, git]
         self.keys.append("cc-v1-Linux-0123456789abcdef")
-        self.proofs["0"].append(self.keys[-1])
+        self.proofs[str(self.idx["linux"])].append(self.keys[-1])
         self.created = self.now
         self.accessed = self.now
 
@@ -624,31 +651,37 @@ class Reuse(unittest.TestCase):
         self.assertEqual(self.skipped(), set(m.JOBS))
         self.run["head_commit"]["tree_id"] = "e"*40
         self.assertEqual(self.skipped(), set(m.JOBS))
-        self.proofs["1"][0] = "e"*40
-        self.assertEqual(self.skipped(), {"linux", "windows"})
+        self.proofs[str(self.idx["macos"])][0] = "e"*40
+        self.assertEqual(self.skipped(), {"linux", "ffmpeg_linux", "windows"})
         self.run["head_commit"]["tree_id"] = self.tree
-        self.assertEqual(self.skipped(), {"linux", "windows"})
+        self.assertEqual(self.skipped(), {"linux", "ffmpeg_linux", "windows"})
         self.run["head_commit"]["id"] = "f"*40
         self.assertFalse(self.skipped())
 
     def test_five_line_scoped_reuse_and_four_line_compat(self):
-        # Concurrent merge changed HEAD^{tree}, but ci-macos scope hash matches.
-        self.proofs["1"] = ["e" * 40, self.proofs["1"][1], self.proofs["1"][2],
-                            self.proofs["1"][3], self.scopes["ci-macos"]]
+        mac = str(self.idx["macos"])
+        win = str(self.idx["windows"])
+        ff = str(self.idx["ffmpeg_linux"])
+        # Concurrent merge changed HEAD^{tree}, but ci-macos and ci-ffmpeg_linux scope hashes match.
+        self.proofs[mac] = ["e" * 40, self.proofs[mac][1], self.proofs[mac][2],
+                            self.proofs[mac][3], self.scopes["ci-macos"]]
+        self.proofs[ff] = ["e" * 40, self.proofs[ff][1], "", "", self.scopes["ci-ffmpeg_linux"]]
         # ci-windows has mismatched 5-line scope hash -> must NOT reuse.
-        self.proofs["2"] = [self.tree, self.proofs["2"][1], "", "", "f" * 64]
+        self.proofs[win] = [self.tree, self.proofs[win][1], "", "", "f" * 64]
         # ci-linux keeps 4-line legacy format matching self.tree -> must reuse.
-        self.assertEqual(self.skipped(), {"linux", "macos"})
+        self.assertEqual(self.skipped(), {"linux", "ffmpeg_linux", "macos"})
         # Invalid hex in 5th line rejected.
-        self.proofs["1"][4] = "not-a-hex"
+        self.proofs[mac][4] = "not-a-hex"
+        self.proofs[ff][4] = "not-a-hex"
         self.assertEqual(self.skipped(), {"linux"})
 
     def test_new_compiled_c_is_stored(self):
+        lin = str(self.idx["linux"])
         for line in ("", "cc-v1-Linux-" + "a" * 16, "cc-v1-macOS-0123456789abcdef"):
-            self.proofs["0"][-1] = line
-            self.assertEqual(self.skipped(), {"macos", "windows"})
-        self.proofs["0"].pop()  # a run from before there was such a line
-        self.assertEqual(self.skipped(), {"macos", "windows"})
+            self.proofs[lin][-1] = line
+            self.assertEqual(self.skipped(), {"ffmpeg_linux", "macos", "windows"})
+        self.proofs[lin].pop()  # a run from before there was such a line
+        self.assertEqual(self.skipped(), {"ffmpeg_linux", "macos", "windows"})
 
     def test_fork(self):
         for repo in (self.pr["head"]["repo"], self.run["head_repository"]):
@@ -662,32 +695,42 @@ class Reuse(unittest.TestCase):
             self.run["run_attempt"] = attempt
             self.assertFalse(self.skipped())
         self.run["run_attempt"] = 1
-        self.jobs[0]["run_attempt"] = 2
-        self.jobs[1]["conclusion"] = "skipped"
-        self.assertEqual(self.skipped(), {"windows"})
-        self.jobs.append(self.jobs[2])
+        self.jobs[self.idx["linux"]]["run_attempt"] = 2
+        self.jobs[self.idx["macos"]]["conclusion"] = "skipped"
+        self.assertEqual(self.skipped(), {"ffmpeg_linux", "windows"})
+        self.jobs.append(self.jobs[self.idx["ffmpeg_linux"]])
+        self.jobs.append(self.jobs[self.idx["windows"]])
         self.assertFalse(self.skipped())
 
     def test_each_cache_required(self):
         for key in self.keys[:]:
             with self.subTest(key=key):
-                platform = "windows" if "Windows" in key else "macos" if any(
-                    s in key for s in ("darwin", "macOS")) else "linux"
+                if key == "apt-v1-image":
+                    dropped = {"linux", "ffmpeg_linux"}
+                elif key.startswith("ffmpeg-linux-c-passed-"):
+                    dropped = {"ffmpeg_linux"}
+                elif "Windows" in key:
+                    dropped = {"windows"}
+                elif any(s in key for s in ("darwin", "macOS")):
+                    dropped = {"macos"}
+                else:
+                    dropped = {"linux"}
                 self.keys.remove(key)
-                self.assertEqual(self.skipped(), set(m.JOBS) - {platform})
+                self.assertEqual(self.skipped(), set(m.JOBS) - dropped)
                 self.keys.append(key)
 
     def test_c_pass_changed_or_expired_artifact(self):
         self.keys.insert(0, "c-suite-passed-v1-Windows-" + "a"*16)
-        self.files[0]["expired"] = True
+        self.keys.insert(0, "ffmpeg-linux-c-passed-v1-Linux-" + "b"*16)
+        self.files[self.idx["linux"]]["expired"] = True
         self.assertEqual(self.skipped(), {"macos"})
 
     def test_refresh_age_and_utc_boundary(self):
         self.created -= timedelta(hours=4)
-        self.assertEqual(self.skipped(), {"windows"})
+        self.assertEqual(self.skipped(), {"ffmpeg_linux", "windows"})
         self.created = self.now
         self.now += timedelta(hours=3)
-        self.assertEqual(self.skipped(), {"windows"})
+        self.assertEqual(self.skipped(), {"ffmpeg_linux", "windows"})
 
     def test_api_error_rate_limit_and_bad_json(self):
         for fetch in (Mock(side_effect=TimeoutError), Mock(return_value=b'{"message":"rate limit"}'),
@@ -696,7 +739,7 @@ class Reuse(unittest.TestCase):
 
     def test_missing_or_truncated_evidence(self):
         self.files.pop()
-        self.assertEqual(self.skipped(), {"linux", "macos"})
+        self.assertEqual(self.skipped(), {"linux", "ffmpeg_linux", "macos"})
         with self.assertRaises(ValueError):
             m.listing('{"total_count":2, "jobs":[{}]}', "jobs")
 
@@ -714,35 +757,41 @@ class Reuse(unittest.TestCase):
         no_label = lambda path: json.dumps({"labels": [{"name": "docs"}]})
         with_label = lambda path: json.dumps({"labels": [{"name": "ci:macos"}]})
 
-        # Unchanged scopes skip macos and windows, never linux.
+        # Unchanged scopes skip ffmpeg_linux, macos and windows, never linux.
         self.assertEqual(
             m.decide(env, self.tree, no_label, self.now, resolve_base=lambda e: "HEAD^1", scope_fn=scope_same),
-            {"macos", "windows"},
+            {"ffmpeg_linux", "macos", "windows"},
         )
-        # Live API ci:macos label forces macos to run (still skips windows).
+        # Live API ci:macos label forces macos to run (still skips ffmpeg_linux and windows).
         self.assertEqual(
             m.decide(env, self.tree, with_label, self.now, resolve_base=lambda e: "HEAD^1", scope_fn=scope_same),
-            {"windows"},
+            {"ffmpeg_linux", "windows"},
         )
         # PR_FORCE_MACOS=true forces macos without calling API.
         env_force = dict(env, PR_FORCE_MACOS="true")
         fetch = Mock()
         self.assertEqual(
             m.decide(env_force, self.tree, fetch, self.now, resolve_base=lambda e: "HEAD^1", scope_fn=scope_same),
-            {"windows"},
+            {"ffmpeg_linux", "windows"},
         )
         fetch.assert_not_called()
-        # API error fails open for macos (keeps windows skipped).
+        # API error fails open for macos (keeps ffmpeg_linux and windows skipped).
         self.assertEqual(
             m.decide(env, self.tree, Mock(side_effect=RuntimeError), self.now,
                      resolve_base=lambda e: "HEAD^1", scope_fn=scope_same),
-            {"windows"},
+            {"ffmpeg_linux", "windows"},
         )
-        # Changed scope does not skip.
+        # Changed macos scope runs macos (still skips ffmpeg_linux and windows).
         scope_diff = lambda scope, rev: ("a" * 64 if rev == "HEAD" else "b" * 64) if scope == "ci-macos" else "a" * 64
         self.assertEqual(
             m.decide(env, self.tree, no_label, self.now, resolve_base=lambda e: "HEAD^1", scope_fn=scope_diff),
-            {"windows"},
+            {"ffmpeg_linux", "windows"},
+        )
+        # Changed ffmpeg_linux scope runs ffmpeg_linux (still skips macos and windows).
+        scope_ff = lambda scope, rev: ("a" * 64 if rev == "HEAD" else "b" * 64) if scope == "ci-ffmpeg_linux" else "a" * 64
+        self.assertEqual(
+            m.decide(env, self.tree, no_label, self.now, resolve_base=lambda e: "HEAD^1", scope_fn=scope_ff),
+            {"macos", "windows"},
         )
         # Missing base fails open.
         self.assertEqual(
@@ -785,6 +834,19 @@ class Reuse(unittest.TestCase):
             dict(accessed, **{git_ok: self.now - timedelta(days=5, minutes=1)}),
             self.now,
         ))
+        # ffmpeg_linux requires fresh ffmpeg-linux-c-passed-v1-Linux-* and fresh apt cache.
+        ff_pass = "ffmpeg-linux-c-passed-v1-Linux-0123456789abcdef"
+        deb = "apt-v1-ubuntu24-1-0123456789abcdef"
+        self.assertTrue(m._baseline_caches_fresh(
+            "ffmpeg_linux", rev, {ff_pass: t1, deb: t1}, {ff_pass: t1, deb: t1}, self.now, deb,
+        ))
+        self.assertFalse(m._baseline_caches_fresh(
+            "ffmpeg_linux", rev, {ff_pass: t1}, {ff_pass: t1}, self.now, deb,
+        ))
+        self.assertFalse(m._baseline_caches_fresh(
+            "ffmpeg_linux", rev, {ff_pass: t1, deb: t1},
+            {ff_pass: t1, deb: self.now - timedelta(days=5, minutes=1)}, self.now, deb,
+        ))
 
     def test_has_fresh_main_cache_rejects_bad_key(self):
         fetch = Mock()
@@ -797,6 +859,7 @@ class Reuse(unittest.TestCase):
         repo = self.env["GITHUB_REPOSITORY"]
         parent_jobs = [
             dict(name="main-reuse", head_sha=self.parent, run_attempt=2, status="completed", conclusion="success"),
+            dict(name="FFmpeg C suite (Linux)", head_sha=self.parent, run_attempt=2, status="completed", conclusion="skipped"),
             dict(name="macOS ARM64", head_sha=self.parent, run_attempt=2, status="completed", conclusion="skipped"),
             dict(name="Windows x86_64", head_sha=self.parent, run_attempt=2, status="completed", conclusion="success"),
         ]
@@ -818,10 +881,10 @@ class Reuse(unittest.TestCase):
             return self.fetch(path)
 
         scope_same = lambda scope, rev: self.scopes[scope]
-        # Inductive skip on macos (skipped + main-reuse success) and direct skip on windows.
+        # Inductive skip on ffmpeg_linux/macos (skipped + main-reuse success) and direct skip on windows.
         self.assertEqual(
             m.decide(self.env, self.tree, fetch, self.now, scope_fn=scope_same, parent_fn=lambda: self.parent),
-            {"macos", "windows"},
+            {"ffmpeg_linux", "macos", "windows"},
         )
         self.assertIn(f"actions/workflows/ci.yml/runs?event=push&branch=main&head_sha={self.parent}", seen_paths)
 
@@ -842,7 +905,7 @@ class Reuse(unittest.TestCase):
             )
             parent_run[field] = orig
 
-        # Parent macOS skipped without successful main-reuse -> cannot skip macos.
+        # Parent ffmpeg_linux/macOS skipped without successful main-reuse -> cannot skip them.
         parent_jobs[0]["conclusion"] = "failure"
         self.assertEqual(
             m.decide(self.env, self.tree, fetch, self.now, scope_fn=scope_same, parent_fn=lambda: self.parent),
@@ -850,18 +913,18 @@ class Reuse(unittest.TestCase):
         )
         parent_jobs[0]["conclusion"] = "success"
         # Parent Windows failed or incomplete -> cannot skip windows.
-        parent_jobs[2]["conclusion"] = "failure"
+        parent_jobs[3]["conclusion"] = "failure"
         self.assertEqual(
             m.decide(self.env, self.tree, fetch, self.now, scope_fn=scope_same, parent_fn=lambda: self.parent),
-            {"macos"},
+            {"ffmpeg_linux", "macos"},
         )
-        parent_jobs[2]["conclusion"] = "success"
-        parent_jobs[2]["status"] = "in_progress"
+        parent_jobs[3]["conclusion"] = "success"
+        parent_jobs[3]["status"] = "in_progress"
         self.assertEqual(
             m.decide(self.env, self.tree, fetch, self.now, scope_fn=scope_same, parent_fn=lambda: self.parent),
-            {"macos"},
+            {"ffmpeg_linux", "macos"},
         )
-        parent_jobs[2]["status"] = "completed"
+        parent_jobs[3]["status"] = "completed"
         # Cache older than 5 days -> anti-starvation disables Path A.
         self.accessed = self.now - timedelta(days=5, minutes=1)
         self.assertEqual(
@@ -1367,8 +1430,12 @@ class Reuse(unittest.TestCase):
                           + job + " != 'true') }}", ci)
         self.assertIn("  ci-policy:\n    uses:", ci)
         self.assertIn("--scope ci-linux", ci)
+        self.assertIn("--scope ci-ffmpeg_linux", ci)
         self.assertIn("--scope ci-macos", ci)
         self.assertIn("--scope ci-windows", ci)
+        self.assertIn("CI_C_SUITE_EXCLUDE=ffmpeg", ci)
+        self.assertIn("ffmpeg-linux-c-passed-v1-", ci)
+        self.assertIn("ffmpeg-linux-c-passed-pr", ci)
         self.assertIn('if [ -n "$SCOPE" ]; then', ci)
 
         ff_mac = Path(".github/workflows/ffmpeg-macos.yml").read_text()

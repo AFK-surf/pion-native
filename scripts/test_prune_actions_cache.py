@@ -149,6 +149,9 @@ class PlanTests(unittest.TestCase):
             cache(19, f"ffmpeg-macos-c-passed-v1-macOS-{h1}", 60),
             cache(20, f"ffmpeg-macos-c-passed-v1-macOS-{h2}", 50),
             cache(21, f"ffmpeg-macos-c-passed-v1-macOS-{h3}", 40),
+            cache(22, f"ffmpeg-linux-c-passed-v1-Linux-{h1}", 60),
+            cache(23, f"ffmpeg-linux-c-passed-v1-Linux-{h2}", 50),
+            cache(24, f"ffmpeg-linux-c-passed-v1-Linux-{h3}", 40),
             cache(7, apt("20261201.1.0", h1), 60),
             cache(8, apt("20261207.2.0", h2), 50),
             cache(9, apt("20261214.3.0", h3), 40),
@@ -162,7 +165,7 @@ class PlanTests(unittest.TestCase):
             cache(17, f"ffmpeg-web-libs-{s2}", 50),
             cache(18, f"ffmpeg-web-libs-{s3}", 40),
         ]
-        self.assertEqual(self.candidates(entries), [1, 4, 7, 10, 13, 16, 19])
+        self.assertEqual(self.candidates(entries), [1, 4, 7, 10, 13, 16, 19, 22])
 
     def test_all_known_families_keys_start_with_query_prefix(self):
         rev = "a" * 40
@@ -178,6 +181,7 @@ class PlanTests(unittest.TestCase):
             f"cc-v1-Linux-{h}",
             f"c-suite-passed-v1-macOS-{h}",
             f"ffmpeg-macos-c-passed-v1-macOS-{h}",
+            f"ffmpeg-linux-c-passed-v1-Linux-{h}",
             f"pion-native-cas-ffmpeg-macos-darwin-arm64-{h}-{h}-{h}-2026-12-28",
             apt("20261214.36.1", APT_FFMPEG_HASH),
             apt("20261214.36.1", h),
@@ -226,6 +230,7 @@ class PlanTests(unittest.TestCase):
             cache(3, f"cc-v1-Linux-{h1}", 110),
             cache(4, f"c-suite-passed-v1-Windows-{h1}", 110),
             cache(11, f"ffmpeg-macos-c-passed-v1-macOS-{h1}", 110),
+            cache(12, f"ffmpeg-linux-c-passed-v1-Linux-{h1}", 110),
             cache(5, apt("20261214.36.1", h1), 110),
             cache(6, apt("20261214.36.1", APT_FFMPEG_HASH), 110),
             cache(7, f"pionc-prebuilt-macOS-ARM64-{rev}-v1", 110),

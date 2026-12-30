@@ -1687,22 +1687,99 @@ static int32_t rest(io_t *io, task *t, int64_t deadline) { return wait_fd(-1, 0,
 static int misaligned(const slot *s, const uint8_t *p, int32_t len, int64_t at) {
   return s->direct && (((uintptr_t)p | (uint64_t)len | (uint64_t)at) & 511);
 }
-/* Where a program's own buffer lies nobody chooses, so a direct call takes one that lies right for every disk (some have
- * sectors of 4096) and copies. */
-#define PIECE (1 << 20)
 #ifdef PION_AIO_TESTING
-static _Atomic int64_t g_copied;
-int64_t pion_aio_test_copied(void) { return atomic_load(&g_copied); }
+static void (*_Atomic g_on_room)(void *, int64_t);
+void pion_aio_test_on_room(void (*f)(void *, int64_t)) { atomic_store(&g_on_room, f); }
+static void on_room(void *at, int64_t len) {
+  void (*f)(void *, int64_t) = atomic_load(&g_on_room);
+  if (f) f(at, len);
+}
+#define ON_ROOM(at, len) on_room(at, (int64_t)(len))
+#else
+#define ON_ROOM(at, len) ((void)0)
 #endif
+#ifdef __linux__
+#ifdef PION_AIO_TESTING
+static _Atomic int32_t g_copies_large;
+void pion_aio_test_copies_large(int32_t yes) { atomic_store(&g_copies_large, yes); }
+#define COPIES_LARGE() atomic_load(&g_copies_large)
+#else
+#define COPIES_LARGE() 0
+#endif
+/* Whether the kernel splits a large page that the child of a `fork` has as well, once the program writes there: since Linux 5.8. Before that it copied
+ * all 2 MiB of it. Nothing but the version tells. */
+static int splits_large_pages(void) {
+  static _Atomic int g_splits; /* 1: it does, -1: it does not, 0: nobody asked yet */
+  int splits = atomic_load_explicit(&g_splits, memory_order_relaxed), major = 0, minor = 0;
+  if (!splits) {
+    struct utsname u;
+    splits = !uname(&u) && sscanf(u.release, "%d.%d", &major, &minor) == 2 && (major > 5 || (major == 5 && minor >= 8)) ? 1 : -1;
+    atomic_store_explicit(&g_splits, splits, memory_order_relaxed);
+  }
+  return splits > 0 && !COPIES_LARGE();
+}
+#endif
+#ifndef _WIN32
+#ifdef __linux__
+#ifdef PION_AIO_TESTING
+static _Atomic int32_t g_apart_refuses, g_apart_times;
+void pion_aio_test_refuse_apart(int32_t code, int32_t times) { atomic_store(&g_apart_refuses, code); atomic_store(&g_apart_times, times); }
+#endif
+static int not_for_forks(void *at, size_t len) {
+#ifdef PION_AIO_TESTING
+  if (atomic_load(&g_apart_times) > 0) { atomic_fetch_sub(&g_apart_times, 1); errno = atomic_load(&g_apart_refuses); return -1; }
+#endif
+  return madvise(at, len, MADV_DONTFORK);
+}
+#endif
+/* Pages of its own for what the disk reads and writes; NULL: there is no memory for that, also not once the kept rings gave way. On Linux they are small, whatever
+ * the system gives to everybody. `*apart` asks for such as the child of a `fork` does not get, and says then whether it is so: the rules of a container may
+ * refuse that. For want of memory the kernel does, too: then there are none. */
+static uint8_t *own_pages(size_t len, int32_t *apart) {
+  uint8_t *at;
+  int e, tries = 0;
+  do {
+    at = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    e = at == MAP_FAILED ? errno : 0;
+#ifdef __linux__
+    if (!e && madvise(at, len, MADV_NOHUGEPAGE) && errno == ENOMEM) e = ENOMEM;
+    if (!e && *apart && not_for_forks(at, len)) {
+      if (errno == ENOMEM) e = ENOMEM;
+      else *apart = 0;
+    }
+    if (e && at != MAP_FAILED) munmap(at, len);
+#else
+    *apart = 0;
+#endif
+  } while (e && !tries++ && rings_give_way(e));
+  return e ? NULL : at;
+}
+#endif
+/* A direct call has a room of its own between the disk and the program's buffer, and copies. Where that buffer lies nobody chooses, while a disk wants
+ * whole sectors (some have 4096 bytes). And what else lies on its pages the program writes to at any time, which behind a `fork` loses what is just being
+ * read (`pion_aio_batch_open`). So nothing else lies on those of the room. */
+#define PIECE (1 << 20)
 static int32_t do_read(slot *s, uint8_t *p, int32_t len, int64_t at);
 static int32_t do_write(slot *s, const uint8_t *p, int32_t len, int64_t at);
 static int32_t by_pieces(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t at) {
-  uint8_t *room = malloc((size_t)(len < PIECE ? len : PIECE) + 4096);
-  if (!room) return -ENOMEM;
-#ifdef PION_AIO_TESTING
-  atomic_fetch_add(&g_copied, 1);
+#ifdef _WIN32
+  size_t page = 4096;
+#else
+  size_t page = (size_t)sysconf(_SC_PAGESIZE);
 #endif
-  uint8_t *a = room + (4096 - ((uintptr_t)room & 4095));
+  size_t whole = ((size_t)(len < PIECE ? len : PIECE) + page - 1) & ~(page - 1);
+  uint8_t *room = NULL, *a;
+#ifdef __linux__
+  int32_t own = !splits_large_pages(), apart = 1; /* the heap may lie on large pages, with all kinds of things */
+  if (own) {
+    if (!(a = own_pages(whole, &apart))) return -ENOMEM;
+  } else
+#endif
+  {
+    if (!(room = malloc(whole + page))) return -ENOMEM;
+    a = room + (page - ((uintptr_t)room & (page - 1)));
+  }
+  ON_ROOM(a, whole);
   int32_t done = 0, r = 0;
   while (done < len) {
     int32_t n = len - done < PIECE ? len - done : PIECE;
@@ -1718,6 +1795,9 @@ static int32_t by_pieces(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_t
     if (r < n) break; /* the end of the file */
   }
   free(room);
+#ifdef __linux__
+  if (own) munmap(a, whole);
+#endif
   return r < 0 ? r : kind == PION_AIO_WRITE ? 0 : done;
 }
 #ifdef _WIN32
@@ -1826,6 +1906,7 @@ struct batch {
   int32_t nops, nslots, nplain, buf_size, nfree_bufs, timers, pending;
   int32_t unasked; /* handed out since the system was asked last */
   int32_t left;    /* by the parent to the child of a `fork`, where nothing of it ends any more */
+  int32_t apart;   /* the child has nothing of `mem` */
   _Atomic int32_t has_waker; /* a BatchWaker was handed out: `wait` sleeps even with nothing in flight */
   int32_t listed;    /* still in `io->batches` and not closed; guarded by `io->lock` */
   _Atomic int32_t wake_flag; /* set by `pion_aio_batch_wake` before signaling, cleared by `batch_run` */
@@ -3523,7 +3604,7 @@ static void batch_free_all(batch *b) {
 }
 
 #ifndef _WIN32
-/* In the child of a `fork`. Its memory and what it was at stay until it is closed there. */
+/* In the child of a `fork`. What it was at stays until it is closed there. Its buffers are the parent's alone. */
 static void batch_left(batch *b) {
   if (b->io->mode == PION_AIO_FAKE) return; /* nothing of that is the system's */
 #ifdef __linux__
@@ -3533,6 +3614,9 @@ static void batch_left(batch *b) {
   wake_left(b->wake_fd);
   b->ep = b->wake_fd = -1;
   b->left = 1;
+#ifdef __linux__
+  if (b->apart) b->mem = NULL; /* the child has nothing there, or something else by now */
+#endif
   atomic_fetch_sub(&b->io->nparked, b->nparked); /* nobody asks these any more */
   b->nparked = 0;
 }
@@ -4677,7 +4761,7 @@ static int64_t call(int64_t io, int64_t h, int32_t slot_kind, int32_t kind, uint
   if (slot_kind == K_FILE) {
     if (take_cancel(t)) { r = CANCELED; goto out; }
     if (kind != PION_AIO_SYNC && misaligned(s, NULL, len, at)) goto out;
-    if (kind != PION_AIO_SYNC && s->direct && ((uintptr_t)p & 4095)) { r = by_pieces(kind, s, p, len, at); goto out; }
+    if (kind != PION_AIO_SYNC && s->direct) { r = by_pieces(kind, s, p, len, at); goto out; }
   }
   switch (kind) {
     case PION_AIO_ACCEPT: r = do_accept(s, t, deadline); break;
@@ -4879,13 +4963,12 @@ int64_t pion_aio_batch_open(int64_t h, int32_t ops, int32_t buf_size) {
   b->mem = VirtualAlloc(NULL, b->mem_len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
   if (!b->mem) e = -ENOMEM;
 #else
-  int tries = 0;
-  do b->mem = mmap(NULL, b->mem_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-  while (b->mem == MAP_FAILED && !tries++ && rings_give_way(errno));
-  if (b->mem == MAP_FAILED) { b->mem = NULL; e = -ENOMEM; }
-#ifdef __linux__
-  if (!e) madvise(b->mem, b->mem_len, MADV_NOHUGEPAGE); /* or the first buffer takes 2 MiB where the system has large pages for everybody. See `large_pages` */
-#endif
+  /* What a direct read brings goes into the page that lay there when it began. If the child of a `fork` had that page too, the program would get another one
+   * as soon as it writes there, be it into the next buffer: it would hear that all has come, and find what was there before (`open(2)`). So the child gets
+   * none of them (`batch_left`), but for a fake batch, which is no file's. Small ones, or the first buffer takes 2 MiB where the system has large ones for
+   * everybody. See `large_pages`. */
+  b->apart = io->mode != PION_AIO_FAKE;
+  if (!(b->mem = own_pages(b->mem_len, &b->apart))) e = -ENOMEM;
   if (!e && io->mode == PION_AIO_THREADS && (b->wake_fd = wake_new()) < 0) e = b->wake_fd;
   if (!e && !on_ring(io) && io->mode != PION_AIO_THREADS && io->mode != PION_AIO_FAKE) e = set_open(b);
 #endif
@@ -4952,7 +5035,7 @@ static int32_t copy(int64_t h, int64_t buf, int32_t at, void *into, const void *
   slot *s;
   batch *b = batch_of(h, &s);
   if (!b) return CLOSED;
-  int32_t i = held(b, buf), r = i < 0 ? PION_AIO_E_STALE : at < 0 || len < 0 || at > b->buf_size - len ? INVALID : 0;
+  int32_t i = held(b, buf), r = i < 0 ? PION_AIO_E_STALE : at < 0 || len < 0 || at > b->buf_size - len ? INVALID : b->left ? -EBADF : 0;
   if (!r && len > 0) {
     uint8_t *p = buf_ptr(b, i) + at;
     if (into) memcpy(into, p, (size_t)len);
@@ -4983,26 +5066,12 @@ static int is_taken(const batch *b, int64_t target) {
   return w && w->h == target && w->head[0] >= 0 && b->ops[w->tail[0]].all;
 }
 #ifdef __linux__
-#ifdef PION_AIO_TESTING
-static _Atomic int32_t g_copies_large;
-void pion_aio_test_copies_large(int32_t yes) { atomic_store(&g_copies_large, yes); }
-#define COPIES_LARGE() atomic_load(&g_copies_large)
-#else
-#define COPIES_LARGE() 0
-#endif
-/* Whether the kernel splits a large page that the child of a `fork` has as well, once the program has something written there: since Linux 5.8. Before
- * that it copied all 2 MiB, and what the disk was just bringing into other buffers there went into the page that the child kept. So a read said that all had
- * come, and in its buffer lay what was there before. Nothing but the version tells. */
-static int splits_large_pages(void) {
-  struct utsname u;
-  int major = 0, minor = 0;
-  return !COPIES_LARGE() && !uname(&u) && sscanf(u.release, "%d.%d", &major, &minor) == 2 && (major > 5 || (major == 5 && minor >= 8));
-}
 /* What goes past the cache goes straight between the disk and these pages, and the kernel takes hold of each of them: that is most of what a read of 64 KiB
- * costs the processor. Of large ones it needs one. For all else they are of no use, and take memory for what nobody uses (`pion_aio_batch_open`). */
+ * costs the processor. Of large ones it needs one. For all else they are of no use, and take memory for what nobody uses (`pion_aio_batch_open`). And not
+ * where the child of a `fork` has them too, with a kernel that then copies all 2 MiB. */
 static void large_pages(batch *b) {
   b->large = 1;
-  if (b->stride > 4096 && splits_large_pages()) madvise(b->mem, b->mem_len, MADV_HUGEPAGE);
+  if (b->stride > 4096 && (b->apart || splits_large_pages())) madvise(b->mem, b->mem_len, MADV_HUGEPAGE);
 }
 #endif
 static int64_t submit(batch *b, int32_t kind, int64_t target, int64_t buf, int32_t from, int32_t len, int64_t at, int64_t tag,

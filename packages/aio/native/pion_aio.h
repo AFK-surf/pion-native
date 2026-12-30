@@ -178,6 +178,7 @@ void pion_aio_test_lose_port(int32_t lost);
 int32_t pion_aio_test_batch(int64_t b, int32_t idle);
 const void *pion_aio_test_bufs(int64_t b); /* where its buffers lie */
 void pion_aio_test_copies_large(int32_t yes); /* Linux copies a large page as a whole, as before 5.8 */
+void pion_aio_test_refuse_apart(int32_t code, int32_t times); /* so many times the kernel refuses with this error to keep pages from the child of a `fork` */
 void pion_aio_test_no_fibers(int32_t yes); /* this program can have no `Fibers`, "a test has it so" */
 void pion_aio_test_takes(int32_t yes);    /* 0: nobody takes over what another thread had; -1: nor could anybody, "a test has it so"; 2: whoever is
                                            * outside is taken over from at once, and looked for every 0.1 ms */
@@ -236,7 +237,7 @@ int64_t pion_aio_test_noted(int32_t what);
 void pion_aio_test_note(int64_t handle, int32_t events); /* Windows: this thread finds a packet that says this of a socket, now */
 void pion_aio_test_spoil_note(void); /* Windows: a thread names a socket next that there is not, to be told of it */
 const char *pion_aio_test_why(void);
-int64_t pion_aio_test_copied(void); /* how many direct calls went through a buffer of the library's */
+void pion_aio_test_on_room(void (*f)(void *, int64_t)); /* called with the pages that a direct call has taken for what it reads or writes */
 int64_t pion_aio_test_pool_ops(void); /* how many operations batches gave to threads */
 #endif
 #endif

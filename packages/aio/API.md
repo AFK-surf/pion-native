@@ -983,7 +983,7 @@ pub fn Batch::copy_in(
 
 Copies `data[from, from + len)` into the buffer at `to`; `len` -1: the rest of `data`.
 
-- **Errors**: `Invalid` (outside of `data` or of the buffer), `StaleBuffer`, `Closed`.
+- **Errors**: `Invalid` (outside of `data` or of the buffer), `StaleBuffer`, `Closed`, `Os` (9: inherited across `fork`).
 - **Buffer**: both stay yours.
 
 ### `Batch::copy_out`
@@ -1001,7 +1001,7 @@ pub fn Batch::copy_out(
 
 Copies `len` bytes of the buffer, starting at `from`, into `into` at `to`.
 
-- **Errors**: `Invalid` (outside of the buffer or of `into`), `StaleBuffer`, `Closed`.
+- **Errors**: `Invalid` (outside of the buffer or of `into`), `StaleBuffer`, `Closed`, `Os` (9: inherited across `fork`).
 - **Buffer**: both stay yours.
 
 ### `Batch::accept`

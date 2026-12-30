@@ -135,6 +135,15 @@ static void nap(int ms) {
   nanosleep(&t, NULL);
 }
 #endif
+#ifdef __linux__
+static int since_linux(int major, int minor) { /* this kernel is as new, or newer */
+  struct utsname u;
+  int a, b;
+  IS(uname(&u), 0);
+  CHECK(sscanf(u.release, "%d.%d", &a, &b) == 2);
+  return a > major || (a == major && b >= minor);
+}
+#endif
 
 static int64_t now_us(void) {
 #ifdef _WIN32
@@ -1065,6 +1074,76 @@ static int64_t sub(int64_t b, int kind, int64_t target, int64_t tag) {
   return o;
 }
 
+#ifdef __linux__
+/* Whether the kernel notes this of the area where `p` lies (`VmFlags` in proc(5)). */
+static int has_flag(const void *p, const char *flag) {
+  char line[512];
+  unsigned long first, end;
+  int here = 0, has = -1;
+  FILE *f = fopen("/proc/self/smaps", "r");
+  CHECK(f);
+  while (fgets(line, sizeof line, f)) {
+    if (sscanf(line, "%lx-%lx ", &first, &end) == 2) here = first <= (uintptr_t)p && (uintptr_t)p < end;
+    else if (here && !strncmp(line, "VmFlags:", 8)) has = strstr(line, flag) != NULL;
+  }
+  fclose(f);
+  CHECK(has >= 0);
+  return has;
+}
+#define NOT_FORKED " dc" /* "do not copy area on fork" */
+static int may_be_large(const void *p) { return !access("/sys/kernel/mm/transparent_hugepage", F_OK) && !has_flag(p, " nh"); }
+#endif
+/* A direct call reads and writes through whole pages with nothing else on them: a write of the program's to one of them, behind a `fork`, would lose what comes. Before
+ * Linux 5.8 so would one to the same 2 MiB, so there they are small ones, and the child does not get them. That a container may refuse. */
+static _Atomic int g_rooms;
+#ifdef __linux__
+enum { IN_HEAP, APART, NOT_APART };
+static _Atomic int g_room_from;
+#endif
+static void in_room(void *at, int64_t len) {
+#ifdef _WIN32
+  int64_t page = 4096;
+#else
+  int64_t page = sysconf(_SC_PAGESIZE);
+#endif
+  IS((int64_t)((uintptr_t)at % (uintptr_t)page), 0);
+  CHECK(len > 0);
+  IS(len % page, 0);
+  memset(at, 0xEE, (size_t)len); /* ASan would say if not all of it were its own */
+#ifdef __linux__
+  IS(has_flag(at, NOT_FORKED), atomic_load(&g_room_from) == APART);
+  if (atomic_load(&g_room_from) != IN_HEAP) IS(may_be_large(at), 0);
+#endif
+  atomic_fetch_add(&g_rooms, 1);
+}
+/* `f` holds 13 bytes. */
+static void has_room(int64_t io, int64_t f, char *a) {
+  static const int from[] = {0, 1, 512};
+  pion_aio_test_on_room(in_room);
+  for (int i = 0; i < 9; i++) {
+#ifdef __linux__
+    pion_aio_test_copies_large(i >= 3);
+    pion_aio_test_refuse_apart(EINVAL, i >= 6);
+    atomic_store(&g_room_from, i >= 6 ? NOT_APART : i >= 3 || !since_linux(5, 8) ? APART : IN_HEAP);
+#endif
+    atomic_store(&g_rooms, 0);
+    memset(a, 0, 8192);
+    IS(pion_aio_read_at(io, f, 0, a + from[i % 3], i % 2 ? 512 : 4096), 13);
+    CHECK(!memcmp(a + from[i % 3], "0123456789abc", 14));
+    IS(atomic_load(&g_rooms), 1);
+  }
+#ifdef __linux__
+  /* Where there is no memory for that it says so, but asks twice: the library itself may have had some to give back (`test_rings_give_way`). */
+  atomic_store(&g_room_from, APART);
+  for (int times = 2; times; times--) {
+    pion_aio_test_refuse_apart(ENOMEM, times);
+    IS(pion_aio_read_at(io, f, 0, a, 4096), times == 2 ? -ENOMEM : 13);
+  }
+  pion_aio_test_copies_large(0);
+#endif
+  pion_aio_test_on_room(NULL);
+}
+
 static void test_direct(int64_t io, int64_t l) {
   int raw;
   char p[64];
@@ -1174,11 +1253,7 @@ static void test_files(int64_t io) {
     memset(a, 0, 8192);
     IS(pion_aio_read_at(io, f, 0, a + 1, 4096), 13); /* a program's own buffer lies anywhere */
     CHECK(!memcmp(a, "\0" "0123456789abc", 15));
-    int64_t copied = pion_aio_test_copied();
-    IS(pion_aio_read_at(io, f, 0, a, 4096), 13);
-    IS(pion_aio_test_copied() - copied, 0);
-    IS(pion_aio_read_at(io, f, 0, a + 512, 4096), 13); /* not right for a disk with sectors of 4096 */
-    IS(pion_aio_test_copied() - copied, 1);
+    has_room(io, f, a);
     aligned_free(a);
     b = pion_aio_batch_open(io, 4, 4096);
     sub(b, PION_AIO_READ, f, 0);
@@ -3830,38 +3905,25 @@ static void own_stack_goes(own_stack *o) {
 }
 
 #ifdef __linux__
-/* Whether the system may put a page of 2 MiB where `p` lies. */
-static int may_be_large(const void *p) {
-  char line[512];
-  unsigned long first, end;
-  int here = 0, may = -1;
-  if (access("/sys/kernel/mm/transparent_hugepage", F_OK)) return 0; /* it has none */
-  FILE *f = fopen("/proc/self/smaps", "r");
-  CHECK(f);
-  while (fgets(line, sizeof line, f)) {
-    if (sscanf(line, "%lx-%lx ", &first, &end) == 2) here = first <= (uintptr_t)p && (uintptr_t)p < end;
-    else if (here && !strncmp(line, "VmFlags:", 8)) may = !strstr(line, " nh");
-  }
-  fclose(f);
-  return may;
-}
-/* Of a batch only what was used takes memory, and not 2 MiB with the first buffer. But what goes past the cache goes faster there, if it is more than a page,
- * and safely since Linux 5.8 (`splits_large_pages`). */
+/* Of a batch only what was used takes memory, and not 2 MiB with the first buffer. But what goes past the cache goes faster there, if it is more than a page.
+ * The child of a `fork` gets none of it, or such a read could be lost. Where a container refuses that, there are no large ones before Linux 5.8: more would be. */
 static void test_large_pages(int64_t io) {
-  static const struct { int32_t size, direct, copies, large; } all[] = {{LARGE, 0, 0, 0}, {LARGE, 1, 0, 1}, {LARGE, 1, 1, 0}, {4096, 1, 0, 0}};
-  struct utsname u;
-  int major, minor;
-  IS(uname(&u), 0);
-  CHECK(sscanf(u.release, "%d.%d", &major, &minor) == 2);
-  int none = access("/sys/kernel/mm/transparent_hugepage", F_OK) != 0 || major < 5 || (major == 5 && minor < 8);
-  for (int i = 0; i < 4; i++) {
+  static const struct { int32_t size, direct, refused, copies, large; } all[] = {
+      {LARGE, 0, 0, 0, 0}, {LARGE, 1, 0, 0, 1}, {4096, 1, 0, 0, 0}, {LARGE, 1, 0, 1, 1}, {LARGE, 1, 1, 0, 1}, {LARGE, 1, 1, 1, 0}};
+  int none = access("/sys/kernel/mm/transparent_hugepage", F_OK) != 0;
+  for (int i = 0; i < 6; i++) {
+    int large = all[i].large && !none && (!all[i].refused || since_linux(5, 8));
     pion_aio_test_copies_large(all[i].copies);
+    pion_aio_test_refuse_apart(EINVAL, all[i].refused);
     int64_t f = pion_aio_open_file(io, g_path, (int32_t)strlen(g_path), all[i].direct, 1), b = pion_aio_batch_open(io, 4, all[i].size);
+    CHECK(b > 0);
     IS(may_be_large(pion_aio_test_bufs(b)), 0);
+    IS(has_flag(pion_aio_test_bufs(b), NOT_FORKED), !all[i].refused);
     if (f < 0) IS(f, -EINVAL); /* this file system has nothing that goes past the cache */
     for (int write = 0; f > 0 && write < 2; write++) {
       CHECK(pion_aio_batch_submit(b, write ? PION_AIO_WRITE : PION_AIO_READ, f, buf_of(b), 0, 4096, 0, 0) > 0);
-      IS(may_be_large(pion_aio_test_bufs(b)), all[i].large && !none);
+      IS(may_be_large(pion_aio_test_bufs(b)), large);
+      IS(has_flag(pion_aio_test_bufs(b), NOT_FORKED), !all[i].refused);
       pion_aio_batch_free(b, one(b).buf);
     }
     pion_aio_batch_close(b);
@@ -4295,7 +4357,10 @@ static void test_backend(void) {
 /* What a `fork` does with each kind of `Io`. */
 static void test_forked(void) {
   int fds = count_fds(), handles = pion_aio_test_open_handles();
-  RUN(test_fork_batch());
+  RUN(test_fork_batch(0));
+#ifdef __linux__
+  RUN(test_fork_batch(1));
+#endif
   RUN(test_fork_waker());
   RUN(test_fork_open());
   RUN(test_fork_client());

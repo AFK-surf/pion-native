@@ -12445,8 +12445,8 @@ static void avi_late(const char *path, const char *names, int64_t len, int late)
     rewrite(path, film, (size_t)size);
     free(film);
 
-    int64_t alone = reader(path, 1, 0), r = reader(path, 1, 1), straight = reader(path, 1, 1);
-    CHECK(alone > 0 && r > 0 && straight > 0);
+    int64_t alone = reader(path, 1, 0), heard_only = reader(path, 0, 1), r = reader(path, 1, 1), straight = reader(path, 1, 1);
+    CHECK(alone > 0 && heard_only > 0 && r > 0 && straight > 0);
     int grey[FRAMES], got = 0;
     for (int i = 0; i < FRAMES; i++) {
         EQ(picture(alone, info, &grey[i], red), 1);
@@ -12472,6 +12472,15 @@ static void avi_late(const char *path, const char *names, int64_t len, int late)
             error += abs(sound[k] - want[k]);
         }
         CHECK(error < n * 10);
+        error = 0;
+        EQ(pion_ffmpeg_reader_seek(heard_only, 1500000), 0);
+        avi_sound_at(heard_only, 1500000, sound);
+        EQ(pion_ffmpeg_reader_seek(heard_only, cut), 0);
+        EQ(avi_sound_at(heard_only, cut, sound), n);
+        for (int k = 0; k < n; k++) {
+            error += abs(sound[k] - want[k]);
+        }
+        CHECK(error < n * 10);
         EQ(pion_ffmpeg_reader_seek(r, cut), 0);
         for (int seen = 0; !seen;) {
             uint8_t *out = NULL;
@@ -12484,6 +12493,7 @@ static void avi_late(const char *path, const char *names, int64_t len, int late)
         EQ(got, grey[FFMAX(i, 0)]);
     }
     EQ(pion_ffmpeg_reader_close(alone), 0);
+    EQ(pion_ffmpeg_reader_close(heard_only), 0);
     EQ(pion_ffmpeg_reader_close(straight), 0);
     EQ(pion_ffmpeg_reader_close(r), 0);
     CHECK(unlink(path) == 0);
@@ -12495,6 +12505,7 @@ static void avi_two(const char *path, const char *names, int64_t len, const int 
     int64_t cfg[PION_FFMPEG_WCFG_CELLS + 2 * PION_FFMPEG_ACFG_CELLS] = {
         1, W, H, FPS, 1, 4000000, 1, 0, 0, 2, [PION_FFMPEG_WCFG_CELLS] = RATE, 2, 0, 0, 0, RATE, 2, 0, 0, 0};
     int64_t both[PION_FFMPEG_RCFG_CELLS + 2] = {1, 1, 0, 0, 0, 0, 1, 0, 2, [PION_FFMPEG_RCFG_CELLS] = 1, 2};
+    int64_t sounds[PION_FFMPEG_RCFG_CELLS + 2] = {0, 1, 0, 0, 0, 0, 1, 0, 2, [PION_FFMPEG_RCFG_CELLS] = 1, 2};
     static uint8_t rgba[W * H * 4];
     static int16_t pcm[PER * 2], want[PER * 2], got[PER * 2];
     int64_t w = writer(path, names, len, cfg), info[16];
@@ -12512,30 +12523,109 @@ static void avi_two(const char *path, const char *names, int64_t len, const int 
     avi_starts(path, late);
 
     int64_t r = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), both);
-    CHECK(r > 0);
+    int64_t only_both = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), sounds);
+    CHECK(r > 0 && only_both > 0);
     for (int t = 0; t < 2; t++) {
         int64_t alone[PION_FFMPEG_RCFG_CELLS + 1] = {0, 1, 0, 0, 0, 0, 1, 0, 1, [PION_FFMPEG_RCFG_CELLS] = t + 1};
         int64_t straight = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), alone);
+        int64_t one = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), alone);
         uint8_t *out = NULL;
-        CHECK(straight > 0 && pion_ffmpeg_reader_next(straight, &out, info) > 0);
+        CHECK(straight > 0 && one > 0 && pion_ffmpeg_reader_next(straight, &out, info) > 0);
         pion_ffmpeg_free(out);
+        int64_t first = info[1];
+        // A sound-only reader jumping to 0 (before the track's own first packet or before late pictures) must land cleanly.
+        EQ(pion_ffmpeg_reader_seek(one, 1700000), 0);
+        avi_track_at(one, t + 1, 1700000, got);
+        EQ(pion_ffmpeg_reader_seek(one, 0), 0);
+        CHECK(pion_ffmpeg_reader_next(one, &out, info) > 0);
+        EQ(info[0], PION_FFMPEG_KIND_AUDIO);
+        EQ(info[1], first);
+        pion_ffmpeg_free(out);
+
         int64_t cut = 40000;
-        for (; cut < info[1] + info[2]; cut += 40000) { // the piece that came is gone
+        for (; cut < first + info[2]; cut += 40000) { // the piece that came is gone
         }
         for (; cut < 1700000; cut += 40000) {
-            int n = avi_track_at(straight, t + 1, cut, want), error = 0;
-            EQ(pion_ffmpeg_reader_seek(r, 1700000), 0);
-            avi_track_at(r, t + 1, 1700000, got);
-            EQ(pion_ffmpeg_reader_seek(r, cut), 0);
-            EQ(avi_track_at(r, t + 1, cut, got), n);
-            for (int i = 0; i < n; i++) {
-                error += abs(got[i] - want[i]);
+            int n = avi_track_at(straight, t + 1, cut, want);
+            const int64_t readers[3] = {r, only_both, one};
+            // Sound-only readers only need the early boundary (before late video/audio) and one late cut.
+            const int n_readers = cut < 600000 || cut == 1600000 ? 3 : 1;
+            for (int k = 0; k < n_readers; k++) {
+                int error = 0;
+                EQ(pion_ffmpeg_reader_seek(readers[k], 1700000), 0);
+                avi_track_at(readers[k], t + 1, 1700000, got);
+                EQ(pion_ffmpeg_reader_seek(readers[k], cut), 0);
+                EQ(avi_track_at(readers[k], t + 1, cut, got), n);
+                for (int i = 0; i < n; i++) {
+                    error += abs(got[i] - want[i]);
+                }
+                CHECK(error < n * 10);
             }
-            CHECK(error < n * 10);
         }
+        EQ(pion_ffmpeg_reader_close(one), 0);
         EQ(pion_ffmpeg_reader_close(straight), 0);
     }
+    EQ(pion_ffmpeg_reader_close(only_both), 0);
     EQ(pion_ffmpeg_reader_close(r), 0);
+    CHECK(unlink(path) == 0);
+}
+
+// An AVI of sound alone whose default track (0) begins later than track 1.
+static void avi_sound_only(const char *path) {
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + 2 * PION_FFMPEG_ACFG_CELLS] = {
+        0, 0, 0, 0, 0, 0, 1, 0, 0, 2, [PION_FFMPEG_WCFG_CELLS] = RATE, 2, 0, 0, 0, RATE, 2, 0, 0, 0};
+    int64_t w = writer(path, NAMES("avi\0\0\0\0\0" AAC "\naac_pns=0\0pcm_s16le\0"), cfg), info[16];
+    CHECK(w > 0);
+    static int16_t pcm[PER * 2], want[PER * 2], got[PER * 2];
+    for (int i = 0; i < FRAMES; i++) {
+        for (int t = 0; t < 2; t++) {
+            sound(pcm, i * PER + t * 5000, PER);
+            EQ(pion_ffmpeg_writer_audio(w, t, (uint8_t *)pcm, sizeof(pcm)), 0);
+        }
+    }
+    EQ(pion_ffmpeg_writer_finish(w), 0);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    int64_t size = 0;
+    uint8_t *film = slurp(path, &size), *p = film;
+    const int late[2] = {20, 4800}; // track 0 (~427 ms) starts later than track 1 (100 ms)
+    for (int t = 0; t < 2; t++, p += 48) {
+        for (; memcmp(p, "strh", 4) != 0; p++) {
+        }
+        AV_WL32(p + 36, late[t]);
+    }
+    rewrite(path, film, (size_t)size);
+    free(film);
+
+    for (int t = 0; t < 2; t++) {
+        int64_t one_cfg[PION_FFMPEG_RCFG_CELLS + 1] = {0, 1, 0, 0, 0, 0, 1, 0, 1, [PION_FFMPEG_RCFG_CELLS] = t};
+        int64_t straight = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), one_cfg);
+        int64_t r = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), one_cfg);
+        uint8_t *out = NULL;
+        CHECK(straight > 0 && r > 0 && pion_ffmpeg_reader_next(straight, &out, info) > 0);
+        int64_t first = info[1];
+        pion_ffmpeg_free(out);
+        EQ(pion_ffmpeg_reader_seek(r, 1500000), 0);
+        avi_track_at(r, t, 1500000, got);
+        EQ(pion_ffmpeg_reader_seek(r, 0), 0);
+        CHECK(pion_ffmpeg_reader_next(r, &out, info) > 0);
+        EQ(info[0], PION_FFMPEG_KIND_AUDIO);
+        EQ(info[1], first);
+        pion_ffmpeg_free(out);
+        int64_t cut = 200000;
+        for (; cut < first + info[2]; cut += 40000) {
+        }
+        int n = avi_track_at(straight, t, cut, want), error = 0;
+        EQ(pion_ffmpeg_reader_seek(r, 1500000), 0);
+        avi_track_at(r, t, 1500000, got);
+        EQ(pion_ffmpeg_reader_seek(r, cut), 0);
+        EQ(avi_track_at(r, t, cut, got), n);
+        for (int i = 0; i < n; i++) {
+            error += abs(got[i] - want[i]);
+        }
+        CHECK(error < n * 10);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        EQ(pion_ffmpeg_reader_close(straight), 0);
+    }
     CHECK(unlink(path) == 0);
 }
 
@@ -12641,6 +12731,7 @@ static void test_avi_jumps(void) {
     // so that a jump can start in that gap even when only video is requested.
     make_sparse(at(path, "empty.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0pcm_s16le\0"), 600);
     avi_jumps(path);
+    avi_sound_only(at(path, "sound.avi"));
 }
 
 // How bright the next picture is, of a reader that gives sound as well.

@@ -7128,15 +7128,15 @@ static int64_t avi_begins_us(AVStream *st) {
     return near_us(first->timestamp / block, st->time_base);
 }
 
-// The beginning of an AVI whose first picture comes later than that, or behind empty chunks, or is no keyframe. Its index of the
-// pictures leads to nothing before the first keyframe, and behind a jump to a byte the demuxer counts on from where it was. So go by
-// whatever begins first, to its first chunk. <0: the usual way leads to the beginning.
-static int avi_beginning(reader_t *r, AVStream *pictures) {
-    const AVIndexEntry *first = avformat_index_get_entry(pictures, 0);
-    if (first == NULL || ((first->flags & AVINDEX_KEYFRAME) != 0 && avi_begins_us(pictures) <= r->start_us)) {
+// The beginning of an AVI whose default stream begins later than that, or behind empty chunks, or has no keyframe first. Its
+// index leads to nothing before the first keyframe, and behind a jump to a byte the demuxer counts on from where it was. So go
+// by whatever begins first, to its first chunk. <0: the usual way leads to the beginning.
+static int avi_beginning(reader_t *r, AVStream *base) {
+    const AVIndexEntry *first = avformat_index_get_entry(base, 0);
+    if (first == NULL || ((first->flags & AVINDEX_KEYFRAME) != 0 && avi_begins_us(base) <= r->start_us)) {
         return -1;
     }
-    AVStream *lead = pictures;
+    AVStream *lead = base;
     for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
         AVStream *st = r->fmt->streams[i];
         if (reads_sound(r, (int)i) && avformat_index_get_entry(st, 0) != NULL && avi_begins_us(st) < avi_begins_us(lead)) {
@@ -7175,7 +7175,7 @@ static int to_beginning(reader_t *r, AVStream *base) {
         }
     } else if (asf) { // its 0 is the first byte behind the header, whatever the stream
         rc = avformat_seek_file(r->fmt, base->index, INT64_MIN, 0, 0, 0);
-    } else if (avi && base->index == r->video.index) {
+    } else if (avi && (base->index == r->video.index || r->video.index < 0)) {
         rc = avi_beginning(r, base);
     } else if ((is_container(r, "mpeg") || is_container(r, "nut") || (is_container(r, "ogg") && !is_mistimed(r))) && r->fmt->pb != NULL &&
                (r->fmt->pb->seekable & AVIO_SEEKABLE_NORMAL) != 0 && avio_size(r->fmt->pb) > 0) { // else FFmpeg stays, and says nothing

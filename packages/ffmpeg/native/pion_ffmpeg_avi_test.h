@@ -84,6 +84,7 @@ static void avi_is_sought(const char *film, int count, int64_t first_us) {
         grey[k] = grey_beside(straight, info);
         CHECK(k == 0 || grey[k] > grey[k - 1]);
         EQ(info[1], first_us + k * 40000);
+        EQ(info[2], 40000);
     }
     for (int from = 0, i = 0; from < count; from++) {
         for (int to = count - 1; to >= from; to--, i++) {
@@ -92,6 +93,7 @@ static void avi_is_sought(const char *film, int count, int64_t first_us) {
                 EQ(pion_ffmpeg_reader_seek(r, first_us + k * 40000), 0);
                 EQ(grey_beside(r, info), grey[k]);
                 EQ(info[1], first_us + k * 40000);
+                EQ(info[2], 40000);
             }
         }
     }
@@ -192,6 +194,7 @@ static void test_avi_dated_fields(void) {
     enum { NONE, MP2, PCM }; // the sound beside them
     static const int kinds[][3] = {{IN_FIELDS, 2, MP2}, {IN_FIELDS, 2, PCM}, {IN_FIELDS, 24, NONE}, {IN_PAIRS, 1, MP2}, {IN_PAIRS, 2, NONE}};
     static const int cuts[][2] = {{0, 17}, {0, 5}, {3, 11}, {7, 16}, {12, 17}, {14, 15}};
+    static read_on_t packets[READ_ON];
     char path[512], out[512], mp2[512], pcm[512];
     make(at(mp2, "mp2.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0mp2\0"), 4000000);
     make(at(pcm, "pcm.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0pcm_s16le\0"), 4000000);
@@ -201,6 +204,9 @@ static void test_avi_dated_fields(void) {
         join_undated(at(path, "fields.avi"), kinds[i][0], kinds[i][1], sound == MP2 ? mp2 : sound == PCM ? pcm : NULL,
                      (int[]){0, kinds[i][0] == IN_FIELDS ? 2 * UNDATED_FIELDED : UNDATED_FIELDED, 0, 0});
         avi_is_dated(path, UNDATED_FIELDED);
+        for (int k = read_on_all(path, 0, PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, packets); kinds[i][1] == 2 && kinds[i][0] == IN_FIELDS && k-- > 0;) {
+            CHECK(packets[k].info[1] != PION_FFMPEG_KIND_VIDEO || packets[k].info[4] == 40000); // as long as both of its fields
+        }
         if (takes(PLAIN, i, 3)) { // with ASan one that has a chunk for each field, and one that has both in one
             avi_read_on(path);
         }
@@ -224,10 +230,41 @@ static void test_avi_dated_fields(void) {
     CHECK(unlink(mp2) == 0 && unlink(pcm) == 0);
 }
 
+// A copy of the sound alone has nothing wait for the pictures: it reads one packet for each that it looks at, and has all of the sound.
+static void test_avi_dated_sound(void) {
+    static const int64_t only[] = {1};
+    static read_on_t all[READ_ON], some[READ_ON];
+    char path[512], beside[512], out[512];
+    int64_t info[3], actual = 0;
+    make(at(beside, "beside.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0pcm_s16le\0"), 4000000);
+    make_undated(at(path, "dated.avi"), 0, 1, beside);
+    at(out, "sound.mkv");
+    int64_t h = pion_ffmpeg_remux_open(out, (int64_t)strlen(out), "", 0, PION_FFMPEG_COPY_ONLY, only, 1, 0);
+    CHECK(h > 0);
+    EQ(add(h, path, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    EQ(pion_ffmpeg_remux_start(h), 0);
+    for (int32_t rc = 1; rc != 0;) {
+        const int before = READ();
+        rc = pion_ffmpeg_remux_step(h, 0, info);
+        CHECK((rc == 0 || rc == 1) && READ() - before <= 1);
+    }
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    const int n = read_on_all(path, 0, PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, all), m = read_on_all(out, 0, PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, some);
+    int heard = 0;
+    for (int k = 0; k < n; k++) {
+        if (all[k].info[1] == PION_FFMPEG_KIND_AUDIO) {
+            CHECK(heard < m && some[heard].crc == all[k].crc && llabs(some[heard].info[2] - all[k].info[2]) <= 1000);
+            heard++;
+        }
+    }
+    CHECK(heard == m && heard > 0);
+    CHECK(unlink(path) == 0 && unlink(beside) == 0 && unlink(out) == 0);
+}
+
 // The reader shows `count` pictures, those that FFmpeg's decoder shows (`s`), each at the time that this one gives it. All packets but
-// `undated` say when their picture is shown, and no two say the same. Only pictures that lack what they refer to, which come before
-// the first one, are shown by nobody.
-static void avi_is_as_decoded(const char *film, tc_seen_t *s, int count, int undated) {
+// `undated` say when their picture is shown, and no two say the same. Only pictures that lack what they refer to are shown by nobody:
+// those before the first one, and `unseen` others.
+static void avi_is_as_decoded(const char *film, tc_seen_t *s, int count, int undated, int unseen) {
     static read_on_t packets[READ_ON];
     int64_t info[16], r = reader(film, 1, 0);
     int grey = 0, n = read_on_all(film, 0, PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, packets);
@@ -254,10 +291,50 @@ static void avi_is_as_decoded(const char *film, tc_seen_t *s, int count, int und
         for (int i = 0; i < k; i++) {
             CHECK(us == PION_FFMPEG_UNKNOWN || us != packets[i].info[2]);
         }
-        CHECK(found);
         undated -= us == PION_FFMPEG_UNKNOWN;
+        unseen -= !found;
     }
     EQ(undated, 0);
+    EQ(unseen, 0);
+}
+
+// HEVC whose B pictures refer to earlier ones alone, as encoders for calls, in cameras and in graphics chips make them: each is shown when
+// its own packet comes. FFmpeg's demuxer has one wait in every film with B pictures, and only the header of the film says that none does.
+static void test_avi_dated_in_order(void) {
+    static const int cuts[][2] = {{0, 17}, {0, 4}, {3, 11}, {7, 16}, {12, 17}, {14, 15}};
+    static tc_seen_t s;
+    char path[512], beside[512], out[512];
+    for (int i = 0; i < 3; i++) {
+        int64_t info[16];
+        char format[PION_FFMPEG_NAME_CAP];
+        join_undated(at(path, "order.avi"), IN_CODED_ORDER, UNDATED_APART[i], NULL, (int[]){0, UNDATED_KEPT, 0, 0});
+        avi_is_as_decoded(path, &s, UNDATED_KEPT, 0, 0);
+        EQ(s.us[0], 0);
+        avi_is_sought(path, UNDATED_KEPT, 0);
+        const int64_t r = reader(path, 1, 0);
+        EQ(pion_ffmpeg_reader_info(r, info, format), 1);
+        EQ(info[0], UNDATED_KEPT * 40000);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        CHECK(unlink(path) == 0);
+    }
+    make(at(beside, "beside.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0mp2\0"), 4000000);
+    join_undated(path, IN_CODED_ORDER, 1, beside, (int[]){0, UNDATED_KEPT, 0, 0});
+    avi_is_dated(path, UNDATED_KEPT);
+    for (int k = 0; k < 12; k++) {
+        const int from = cuts[k / 2][0], to = cuts[k / 2][1], first = from / 6 * 6; // each sixth is a keyframe
+        int64_t actual = 0;
+        if (!takes(PLAIN, k, 5)) {
+            continue;
+        }
+        at(out, k % 2 ? "copied.mp4" : "copied.mkv");
+        EQ(copy(path, out, from * 40000, to * 40000, &actual), 0);
+        EQ(actual, first * 40000);
+        avi_is_copied(path, out, first, to - first, first * 40000, 1000);
+        EQ(tc_one(path, from * 40, to * 40, (tc_out_t){.path = out, .video = "copy", .audio = "copy"}), 0);
+        avi_is_copied(path, out, first, to - first, first * 40000, 13000); // a tick of MP2 is 24 ms
+        CHECK(unlink(out) == 0);
+    }
+    CHECK(unlink(path) == 0 && unlink(beside) == 0);
 }
 
 // Where it cannot be told when a picture is shown, nothing is said up to the next keyframe. FFmpeg's decoder then goes by the packet
@@ -285,7 +362,7 @@ static void test_avi_dated_not(void) {
         const int64_t from_us = films[i].from_us;
         int64_t actual = 0;
         join_undated(at(path, "not.avi"), films[i].which, films[i].which == 0 ? 1 : 2, NULL, films[i].parts);
-        avi_is_as_decoded(path, &film, films[i].count, films[i].undated);
+        avi_is_as_decoded(path, &film, films[i].count, films[i].undated, 0);
         if (from_us != 0) {
             EQ(copy(path, out, from_us > 0 ? from_us - 20000 : 0, PION_FFMPEG_UNKNOWN, &actual), PION_FFMPEG_E_NO_TIMES);
         }
@@ -303,17 +380,24 @@ static void test_avi_dated_not(void) {
         }
         CHECK(unlink(path) == 0);
     }
+    // Without the first field of a picture one packet has its second field and the first one of the next picture. The decoder shows neither
+    // of the two, and gives that packet the place of the field that is shown sooner. By that of the other one four pictures came too early.
+    join_undated(path, IN_FIELDS, 2, NULL, (int[]){0, 12, 13, 34});
+    avi_is_as_decoded(path, &film, 15, 1, 1);
+    CHECK(unlink(path) == 0);
 }
 
-// Of two streams of pictures in one film each is dated as it is alone, the last ones of the one that ends first too.
+// Of two streams of pictures in one film each is dated as it is alone, the last ones of the one that ends first too. In the last film more
+// lies behind those than is ever kept waiting, 30 packets of the other stream. They are dated then, and that one, of which a later picture
+// has come already but not the next one, goes on waiting.
 static void test_avi_dated_beside(void) {
     static read_on_t alone[2][READ_ON], both[READ_ON];
     char first[512], second[512], pair[512];
-    for (int i = 0; i < 6; i++) {
-        const int many = i / 2 * 5 + 4;
+    for (int i = 0; i < 7; i++) {
+        const int many = i / 2 % 3 * 5 + 4, is_long = i == 6;
         join_undated(at(first, "first.avi"), 0, 1, NULL, (int[]){0, i % 2 ? UNDATED : many, 0, 0});
         join_undated(at(second, "second.avi"), 0, 1, NULL, (int[]){0, i % 2 ? many : UNDATED, 0, 0});
-        make_pair(at(pair, "pair.avi"), first, second);
+        make_pair(at(pair, "pair.avi"), first, second, is_long ? (32 << 20) / 30 : 0);
         int counts[2] = {read_on_all(first, 0, PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, alone[0]),
                          read_on_all(second, 0, PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, alone[1])}, seen[2] = {0, 0};
         const int n = read_on_all(pair, 0, PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, both);
@@ -321,7 +405,7 @@ static void test_avi_dated_beside(void) {
         for (int k = 0; k < n; k++) {
             const int of = (int)both[k].info[0];
             const read_on_t *a = &alone[of][seen[of]++];
-            CHECK(both[k].info[2] == a->info[2] && both[k].info[3] == a->info[3] && both[k].crc == a->crc);
+            CHECK(both[k].info[2] == a->info[2] && both[k].info[3] == a->info[3] && (is_long || both[k].crc == a->crc));
         }
         CHECK(unlink(first) == 0 && unlink(second) == 0 && unlink(pair) == 0);
     }

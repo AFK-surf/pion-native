@@ -16,7 +16,7 @@ pub val struct ModelPack {
   pub version : String
   /// File name stored inside the cache directory.
   pub filename : String
-  /// Pinned HTTPS URL for the single `.pocr` archive (empty until hosted release URL is confirmed).
+  /// Pinned HTTPS URL for the single `.pocr` archive.
   pub url : String
   /// Exact byte length of the `.pocr` archive.
   pub bytes : Int64
@@ -24,16 +24,14 @@ pub val struct ModelPack {
   pub sha256 : String
 }
 
-/// Default PP-OCRv5 Mobile FP16 single-pack manifest.
-/// NOTE: `url`, `bytes`, and `sha256` remain empty until the hosted release artifact URL is confirmed
-/// and pinned (no fabricated URLs or checksums).
+/// Default PP-OCRv5 Mobile FP16 single-pack manifest pinned to GitHub Release `ocr-engine-20261020-1`.
 pub fn default_pack() -> ModelPack {
   ModelPack::{
     version: "ppocrv5-mobile-fp16-v1",
     filename: "ppocrv5-mobile-fp16-v1.pocr",
-    url: "",
-    bytes: 0L,
-    sha256: "",
+    url: "https://github.com/AFK-surf/pion-native/releases/download/ocr-engine-20261020-1/ppocrv5-mobile-fp16-v1.pocr",
+    bytes: 10716418L,
+    sha256: "88a18967815f038b678a06d5a10253d42e38f9e1f073404d7cb18b09053ee66d",
   }
 }
 

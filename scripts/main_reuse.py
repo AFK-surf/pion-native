@@ -33,6 +33,7 @@ FFMPEG_WORKFLOWS = frozenset({
     ".github/workflows/ffmpeg-oldest.yml",
     ".github/workflows/ffmpeg-text.yml",
     ".github/workflows/whisper.yml",
+    ".github/workflows/ocr.yml",
 }) | CI_LINUX_EXCLUDED_WORKFLOWS
 FFMPEG_WINDOWS_EXCLUDED_NATIVE = frozenset({
     "packages/ffmpeg/native/pion_ffmpeg_cuda_test.c",

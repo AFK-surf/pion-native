@@ -1,0 +1,119 @@
+# Verifies the pinned prebuilt static libocr_engine.a archives from packages/ocr/engine/prebuilt.tsv
+# across Linux x86_64/arm64, macOS arm64, and Windows x86_64.
+name: ocr
+
+on:
+  push:
+    branches: [main]
+    paths: ["packages/ocr/**", ".github/workflows/ocr.yml"]
+  pull_request:
+    paths: ["packages/ocr/**", ".github/workflows/ocr.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ocr-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  PION_REV: abc8f487b9f48c2c586b84617dd50d26076ce5fc # as in ci.yml
+
+jobs:
+  verify:
+    name: Verify on ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 3
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x86_64, os: ubuntu-latest, pion: true }
+          - { target: linux-arm64, os: ubuntu-24.04-arm, pion: false }
+          - { target: macos-arm64, os: macos-15, pion: true }
+          # The oldest Windows that GitHub has: its tar, with which pionc unpacks, reads no xz.
+          - { target: windows-x86_64, os: windows-2022, pion: false }
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - name: Keep line endings as they are
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Fetch pinned engine and verify prebuilt.tsv matches pion.toml
+        run: |
+          set -euo pipefail
+          sh packages/ocr/engine/fetch.sh "$TARGET" ocr-libs
+          ls -l ocr-libs/lib ocr-libs/licenses
+          # pionc takes the engine that pion.toml names. It has to match prebuilt.tsv for each system but iOS.
+          cd packages/ocr
+          awk -F '\t' '
+            BEGIN { split("linux-x86_64 amd64_sysv linux-arm64 arm64 windows-x86_64 amd64_win android-arm64 android_arm64 macos-arm64 arm64_apple", n, " "); for (i = 1; i < 10; i += 2) name[n[i]] = n[i + 1] }
+            $1 in name { print "[prebuilt.default." name[$1] "]\nurl = \"" $3 "\"\nsha256 = \"" $2 "\"" }' engine/prebuilt.tsv >"$RUNNER_TEMP/pinned"
+          sed -n '/^\[prebuilt\./,/^sha256/p' pion.toml | diff "$RUNNER_TEMP/pinned" -
+
+      # `pionc` unpacks with this one. Alone in the PATH, or it takes the `xz` of MSYS2.
+      - name: Windows' own tar unpacks the pinned engine
+        if: matrix.target == 'windows-x86_64'
+        run: |
+          set -euo pipefail
+          mkdir own
+          curl -fsSL --retry 3 -o own.archive "$(awk -F '\t' '$1 == "windows-x86_64" { print $3 }' packages/ocr/engine/prebuilt.tsv)"
+          PATH=/c/Windows/System32 tar.exe -xof own.archive -C own
+          diff -r own/ocr-windows-x86_64 ocr-libs
+
+      - name: Pure C link smoke --abi-only
+        run: |
+          set -euo pipefail
+          CC="cc"
+          LIBS="-lm -lpthread"
+          if [ "$TARGET" = windows-x86_64 ]; then
+            export PATH="/c/msys64/ucrt64/bin:/c/msys64/mingw64/bin:$PATH"
+            CC="gcc -static"
+            LIBS="-lm"
+          fi
+          $CC -std=c11 -O2 -Ipackages/ocr/native \
+            packages/ocr/engine/smoke.c \
+            packages/ocr/native/pion_ocr.c \
+            ocr-libs/lib/libocr_engine.a \
+            $LIBS -o smoke
+          ./smoke --abi-only | tee abi.txt
+          grep -q "^poe_abi=2 " abi.txt
+
+      - name: Fetch pionc
+        if: matrix.pion
+        uses: AFK-surf/pion/.github/actions/setup-pion@abc8f487b9f48c2c586b84617dd50d26076ce5fc
+        with:
+          mode: fetch
+          pion-rev: ${{ env.PION_REV }}
+          self-test: version
+          toolchain-sha256: |
+            linux-x86_64 1a0400d422329659d6f743484a5329421b3de275aa4afe3c4a045a1c12756ff9
+            darwin-arm64 a356ce9a40d665dbe017c41750fbfd114ee65a706d689458483460e9e4c81e08
+            windows-x86_64 42129d90031c04b5362014d07e16b7a7109cc2dd7352fcb5d2f9d368edc8d6b2
+
+      - name: Test packages/ocr via pionc
+        if: matrix.pion
+        run: |
+          set -euo pipefail
+          PIONC="${PIONC:-pionc}"
+          "$PIONC" test packages/ocr
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job $TARGET duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::ocr $TARGET took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi

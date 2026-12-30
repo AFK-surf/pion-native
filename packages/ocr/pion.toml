@@ -14,26 +14,54 @@ os = { std = true }
 [link.linux]
 c_sources = ["native/pion_ocr.c"]
 cc_flags = ["-O2"]
-libs = ["pthread"]
+libs = ["ocr_engine", "m", "pthread"]
 
 [link.macos]
 c_sources = ["native/pion_ocr.c"]
 cc_flags = ["-O2"]
+libs = ["ocr_engine"]
 
 [link.ios]
 c_sources = ["native/pion_ocr.c"]
 cc_flags = ["-O2"]
+libs = ["ocr_engine"]
 
 [link.android]
 c_sources = ["native/pion_ocr.c"]
 cc_flags = ["-O2"]
+libs = ["ocr_engine", "m", "dl"]
 
 [link.windows]
 c_sources = ["native/pion_ocr.c"]
 cc_flags = ["-O2"]
+libs = ["ocr_engine"]
 
 # CI and unit tests link the deterministic fake engine with zero weight downloads.
-# Applications linking the real static engine add `libocr_engine.a` built by `engine/build.sh`
-# (and once prebuilt archives are published, `[prebuilt.default.*]` entries matching `engine/prebuilt.tsv`).
 [link.test]
 c_sources = ["native/pion_ocr_fake.c"]
+
+# The static ncnn CPU engine for each system (engine/README.md): `pionc` downloads, verifies and
+# links it beside the program. The same archives as in engine/prebuilt.tsv; ocr.yml compares.
+# iOS is intentionally omitted here (`ocr-ios-arm64.tar.xz` targets iOS 16+ devices, not simulators):
+# an iOS host must set `[link.dep.ocr.ios] prebuilt = "none"` in its own `pion.toml` (otherwise
+# `pionc` stops with `E_PREBUILT_SELECT`), run `sh packages/ocr/engine/fetch.sh ios-arm64 <dir>`,
+# and add `<dir>/lib` to its linker search path.
+[prebuilt.default.amd64_sysv]
+url = "https://github.com/AFK-surf/pion-native/releases/download/ocr-engine-20261020-1/ocr-linux-x86_64.tar.xz"
+sha256 = "f3c42d31db80a26380922be9b363738cb3dba742bdb7cd6c824318d8fe6c66d7"
+
+[prebuilt.default.arm64]
+url = "https://github.com/AFK-surf/pion-native/releases/download/ocr-engine-20261020-1/ocr-linux-arm64.tar.xz"
+sha256 = "27aa4de5a550304e13fcec7810a502979f5ed5b71c27200e04f89ed12d1ca0f2"
+
+[prebuilt.default.amd64_win]
+url = "https://github.com/AFK-surf/pion-native/releases/download/ocr-engine-20261020-1/ocr-windows-x86_64.tar.gz"
+sha256 = "5b4ccd25cd01f6fca2f22b784e2466a71bc9e83934705388ac66fca4e013f7d2"
+
+[prebuilt.default.android_arm64]
+url = "https://github.com/AFK-surf/pion-native/releases/download/ocr-engine-20261020-1/ocr-android-arm64.tar.xz"
+sha256 = "67e78fb589b7e767354abb2412bb49dd4b9cabcd7e19784dbdba8259b24879fb"
+
+[prebuilt.default.arm64_apple]
+url = "https://github.com/AFK-surf/pion-native/releases/download/ocr-engine-20261020-1/ocr-macos-arm64.tar.xz"
+sha256 = "22dd09d1a9fde14e038ccda4aab76e4067dbb90357e9f337a2321ef630a44687"

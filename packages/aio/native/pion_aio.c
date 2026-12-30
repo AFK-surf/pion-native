@@ -685,6 +685,7 @@ static _Thread_local group *t_holds; /* of a task's thread: the group that waits
  * socket, and nobody has heard of it yet; 26: one for which nobody waits any more is about to be closed there, 27: or just was;
  * 28: a task is in the middle of asking what the system knows of a name; 29: a thread that was hired begins, 30: and is there, but has
  * not looked for anything yet; 31: the system is about to stop all other threads for a moment; 32: one saw that a channel takes its lock, and does not have that yet;
+ * 43: with `Threads` a batch has heard for the last time before it waits that something is over, and has not looked yet what that is;
  * 33: a thread has waited in the middle of a release, and is inside again; 34: a call of one that is bound has looked at the clock as it came in, and now asks
  * whether the others are to go; 35: one that goes on has just given the others away; 36: a file is about to be opened, by whoever does it for a task if that is
  * not done at once; 37: a task has let go of its closure, and nobody has heard of it yet; 38: a file is about to be closed, 39: and before that, once it is
@@ -1585,7 +1586,7 @@ _Static_assert(sizeof(file_says) == 256, "as Linux writes it");
 static int ask_file(int fd, file_says *x) {
   int e = (int)syscall(__NR_statx, fd, "", 0x1000 | 0x4000 /* AT_EMPTY_PATH, AT_STATX_DONT_SYNC */, 0xfff /* STATX_BASIC_STATS, STATX_BTIME */, x);
 #ifdef PION_AIO_TESTING
-  if (atomic_load(&g_not_here)) x->attributes_mask &= ~(uint64_t)HERE;
+  if (!e && atomic_load(&g_not_here)) x->attributes_mask &= ~(uint64_t)HERE;
 #endif
   return e;
 }
@@ -3235,6 +3236,15 @@ static int32_t batch_run(batch *b, task *t, int64_t deadline, int last) {
     switch (io->mode) {
       case PION_AIO_THREADS: {
         if (have) break;
+#ifdef FIBERS
+        if (t_sched && until) { /* the thread has more to do than this batch, as in `set_step` */
+          drain(b->wake_fd);
+          gap(43);
+          take_over(b); /* what was over until now has said so */
+          if (!any_done(b)) e = fiber_until(b, until);
+          break;
+        }
+#endif
         struct pollfd p[2] = {{.fd = b->wake_fd, .events = POLLIN}, {.fd = t ? wake_fd_of(t) : -1, .events = POLLIN}};
         if (poll_until(p, 2, until) < 0 && errno != EINTR) e = -errno;
         if (p[0].revents) drain(b->wake_fd);
@@ -5239,6 +5249,18 @@ int32_t pion_aio_test_batch(int64_t h, int32_t idle) {
   free(where);
   unpin(s);
   return bad;
+}
+/* Whether others have told the batch of something that is over, and it has not looked yet. */
+int32_t pion_aio_test_unheard(int64_t h);
+int32_t pion_aio_test_unheard(int64_t h) {
+  slot *s;
+  batch *b = batch_of(h, &s);
+  if (!b) return -1;
+  mu_lock(&b->io->lock);
+  int32_t r = b->over != NULL;
+  mu_unlock(&b->io->lock);
+  unpin(s);
+  return r;
 }
 int32_t pion_aio_test_fd(int64_t h) { return slot_at(h)->fd; }
 /* A thread can have closed its last handle and woken the group without having gone back to sleep yet. */

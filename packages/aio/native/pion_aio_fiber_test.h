@@ -503,6 +503,67 @@ static void test_fiber_batches(int64_t io) {
   for (int i = 0; i < 10; i++) { IS(j[i].got, 5); hang_up(raw[i]); pion_aio_close(io, j[i].a); }
   pion_aio_close(io, l);
 }
+/* A batch of an `Io` with `Threads`: others work for it, and whoever waits for these leaves its thread to the tasks there. What it waits for is sent by one of them, or it is there
+ * before anybody waits, or it comes just as the batch looks for the last time. */
+static void waits_batch_of(fjob *j) { /* `got`: the `Io` */
+  fjob k = {.io = j->got, .a = j->a};
+  waits_batch(&k);
+  j->got = (int64_t)k.got;
+}
+int32_t pion_aio_test_unheard(int64_t b);
+#ifdef _WIN32
+enum { BATCH_LOOKS = 0 }; /* another thread waits for it */
+#else
+enum { BATCH_LOOKS = 1 };
+#endif
+static struct { int64_t b; int raw; } g_batch_of;
+static _Thread_local int t_as_it_looks, t_batch_looks;
+static void batch_is_told(int64_t b, int raw) { /* that it came, by whoever took it */
+  CHECK(put(raw, "hello", 5) == 5);
+  UNTIL(pion_aio_test_unheard(b));
+}
+static void comes_as_it_looks(int32_t at) {
+  if (at != 43) return;
+  t_batch_looks++;
+  if (!t_as_it_looks) return;
+  t_as_it_looks = 0;
+  batch_is_told(g_batch_of.b, g_batch_of.raw);
+}
+static void test_fiber_batch_of_threads(int64_t io) {
+  int64_t of = (pion_aio_open)(PION_AIO_THREADS, 10, 1), l = pion_aio_listen(of, "127.0.0.1", 9, 0), b = pion_aio_batch_open(of, 1, 64);
+  int raw[3];
+  fjob j[3];
+  pion_aio_done d;
+  CHECK(of > 0 && b > 0);
+  for (int i = 0; i < 3; i++) j[i] = (fjob){.f = waits_batch_of, .io = io, .a = pair(of, l, &raw[i]), .got = of};
+  g_batch_of.b = b;
+  g_batch_of.raw = raw[2];
+  pion_aio_test_gap(comes_as_it_looks);
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 2; i++) fgo(&j[i]);
+  for (int i = 0; i < 60; i++) {
+    fjob k = {.f = says, .io = io, .a = raw[2]};
+    CHECK(pion_aio_batch_submit(b, PION_AIO_RECV, j[2].a, buf_of(b), 0, -1, 0, 0) > 0);
+    if (i % 3 == 2) {
+      const int looks = t_batch_looks;
+      IS(pion_aio_batch_wait(b, &d, 1, 5), 0);
+      CHECK(t_batch_looks - looks < 20); /* it sleeps until its time is over, though it had been told of the one before */
+      fgo(&k);
+    } else if (BATCH_LOOKS && i % 3 == 1) t_as_it_looks = 1;
+    else batch_is_told(b, raw[2]);
+    IS(pion_aio_batch_wait(b, &d, 1, -1), 1); /* no limit: at its end it finds what nobody told it of */
+    IS(d.res, 5);
+    pion_aio_batch_free(b, d.buf);
+  }
+  pion_aio_test_gap(NULL);
+  for (int i = 0; i < 2; i++) CHECK(put(raw[i], "hello", 5) == 5);
+  CHECK(pion_aio_batch_submit(b, PION_AIO_RECV, j[2].a, buf_of(b), 0, -1, 0, 0) > 0);
+  pion_aio_batch_close(b); /* that waits for the thread that is at it */
+  pion_aio_group_exit();
+  for (int i = 0; i < 3; i++) { IS(i < 2 ? j[i].got : 5, 5); hang_up(raw[i]); pion_aio_close(of, j[i].a); }
+  pion_aio_close(of, l);
+  IS(pion_aio_shutdown(of), 0);
+}
 /* What a batch waits for may have to come from another task of its thread, so it never holds that one up: where it takes a
  * thread to wait (Windows) and none is left, it is refused. Only its close waits there itself. */
 int32_t pion_aio_test_asides(void);
@@ -5347,6 +5408,7 @@ static void test_fibers_part(int part) {
     RUN(test_fiber_scope(io));
     if (!g_again) RUN(test_fiber_scope_shared(io));
     RUN(test_fiber_batches(io));
+    RUN(test_fiber_batch_of_threads(io));
     RUN(test_fiber_batch_alone(io));
     test_sends(io, FIBER);
     RUN(test_fiber_short(io));
@@ -7769,6 +7831,7 @@ static void test_cores_all_1(int64_t io) {
   RUN(test_kept_first(pion_aio_open(PION_AIO_FIBERS, 1000)));
   RUN(test_fiber_let_go(io));
   RUN(test_fiber_batches(io));
+  RUN(test_fiber_batch_of_threads(io));
   RUN(test_fiber_batch_alone(io));
   test_sends(io, FIBER);
   RUN(test_soft(io));
@@ -7887,6 +7950,7 @@ static void test_fibers_old(void) {
     RUN(test_fiber_looked_for(io));
   }
   RUN(test_fiber_batches(io));
+  RUN(test_fiber_batch_of_threads(io));
   RUN(test_fiber_batch_alone(io));
   RUN(test_fiber_calls(io));
   IS(pion_aio_shutdown(io), 0);

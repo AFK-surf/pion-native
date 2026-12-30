@@ -180,6 +180,12 @@ int32_t pion_aio_test_ring_waits(uint32_t *of) {
   return ring_waits(&t_sched->r);
 }
 int32_t pion_aio_test_waits_listed(int32_t fd) { return waits_listed(fd); }
+int32_t pion_aio_test_ring_told(void);
+int32_t pion_aio_test_ring_told(void) {
+  ring *r = &t_sched->r;
+  r->broken = ring_enter(r, 0, -1, IORING_ENTER_GETEVENTS);
+  return r->broken ? r->broken : (int32_t)ring_ready(r);
+}
 #endif
 /* Thread A came back after losing its ring: cancel all in-flight operations, drain CQEs, and keep the clean ring for reuse. */
 static void old_ring_clean(helm *h) {

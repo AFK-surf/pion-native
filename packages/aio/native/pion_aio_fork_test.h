@@ -124,7 +124,7 @@ static void test_fork_locks(void) {
     IS(pion_aio_group_enter(io), 0);
     fgo(&j);
     pion_aio_group_exit();
-    IS(pion_aio_test_hands(-1, &made), 1);
+    CHECK(pion_aio_test_hands(-1, &made) > 0); /* more if one that took over in the Io of `needs_all` came to rest after its end */
     g_holds.has = 0;
     CHECK(!pthread_create(&t, NULL, holds_all, NULL));
     UNTIL(g_holds.has);

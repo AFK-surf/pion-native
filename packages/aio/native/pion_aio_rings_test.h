@@ -492,19 +492,18 @@ static void test_rings_give_way_together(void) {
 /* However many threads there are, only so many rings are kept. And when all of those threads go on and on, so many are not
  * closed in a second that the kernel would be behind again. */
 enum { GUESTS = 100, MOST_KEPT = 64, MOST_CLOSED = 256 };
-static _Atomic int g_crowd;
-static void crowd_waits(int n) { while (atomic_load(&g_crowd) < n) nap(1); }
+static pthread_barrier_t g_crowd; /* all of them and the test: so they go on at the same moment, and nobody has to look for it */
+static void crowd_waits(void) { CHECK(pthread_barrier_wait(&g_crowd) <= 0); }
 static void *in_a_crowd(void *p) {
   fjob *j = p;
   IS(pion_aio_group_enter(j->io), 0);
-  atomic_fetch_add(&g_crowd, 1);
-  crowd_waits(GUESTS); /* each has one open */
+  crowd_waits(); /* each has one open */
   pion_aio_group_exit();
-  atomic_fetch_add(&g_crowd, 1);
-  crowd_waits(2 * GUESTS + 1);
+  crowd_waits(); /* now all are given back */
+  crowd_waits();
   for (int i = 0; i < TIMES(50, 20); i++) one_group(j->io, -1);
-  atomic_fetch_add(&g_crowd, 1);
-  crowd_waits(3 * GUESTS + 2);
+  crowd_waits(); /* that was all */
+  crowd_waits();
   return NULL;
 }
 static void test_rings_crowd(void) {
@@ -512,21 +511,21 @@ static void test_rings_crowd(void) {
   fjob j = {.io = io};
   pthread_t t[GUESTS];
   CHECK(io > 0);
-  atomic_store(&g_crowd, 0);
+  CHECK(!pthread_barrier_init(&g_crowd, NULL, GUESTS + 1));
   rings before = rings_now();
   for (int i = 0; i < GUESTS; i++) CHECK(!pthread_create(&t[i], NULL, in_a_crowd, &j));
-  crowd_waits(2 * GUESTS);
+  for (int i = 0; i < 2; i++) crowd_waits();
   CHECK(pion_aio_test_rings_kept() <= MOST_KEPT);
-  atomic_fetch_add(&g_crowd, 1);
-  crowd_waits(3 * GUESTS + 1);
+  for (int i = 0; i < 2; i++) crowd_waits();
   few_rings(before, GUESTS + MOST_CLOSED);
   /* And that bound is not the one of those who find no descriptor. */
   fill();
   int64_t kept = pion_aio_test_rings_kept(), s = pion_aio_udp_open(io, "127.0.0.1", 9, 0);
   unfill();
   CHECK(!kept || s > 0);
-  atomic_fetch_add(&g_crowd, 1);
+  crowd_waits();
   for (int i = 0; i < GUESTS; i++) CHECK(!pthread_join(t[i], NULL));
+  CHECK(!pthread_barrier_destroy(&g_crowd));
   IS(pion_aio_test_rings_kept(), 0);
   IS(pion_aio_shutdown(io), 0);
 }
@@ -548,7 +547,7 @@ static void *takes_away(void *p) {
   while (!atomic_load(&g_no_more)) {
     pion_aio_test_rings_unused(INT32_MAX);
     if (p) pion_aio_test_rings_back();
-    sched_yield();
+    usleep(50);
   }
   return NULL;
 }
@@ -689,7 +688,7 @@ static void test_rings_mixed(void) {
   pion_aio_test_refuse_uring(0);
   for (int in = 0; in < 2; in++) {
     IS(pion_aio_group_enter(io[!in]), 0);
-    test_cores_move(io[in]);
+    test_cores_move(io[in], 1);
     CHECK(has_any("io_uring") && has_any("eventpoll"));
     pion_aio_group_exit();
   }

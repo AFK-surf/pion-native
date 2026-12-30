@@ -589,7 +589,7 @@ class Reuse(unittest.TestCase):
             cas = git = ""
             if platform != "windows":
                 arch, target = ("X64", "linux-x64") if i == 0 else ("ARM64", "darwin-arm64")
-                cas = f"pion-native-cas-{platform}-{target}-" + "abc1234567890123-"*3 + "2026-12-26-h04"
+                cas = f"pion-native-cas-{platform}-{target}-" + "abc1234567890123-"*3 + "2026-12-26"
                 git = f"pion-native-git-{target}-abc1234567890123"
                 self.keys.extend([cas, git, f"pionc-prebuilt-{os_name}-{arch}-{'d'*40}-v1"])
             self.files.append(dict(id=i, name=f"c-suite-passed-pr7-{os_name}", expired=False, size_in_bytes=99))
@@ -609,9 +609,13 @@ class Reuse(unittest.TestCase):
         if path == "actions/runs/8/artifacts":
             return json.dumps(dict(artifacts=self.files, total_count=len(self.files)))
         if path.startswith("actions/caches?"):
-            return json.dumps(dict(total_count=len(self.keys), actions_caches=[
+            key_match = re.search(r"[?&]key=([^&]+)", path)
+            per_match = re.search(r"[?&]per_page=(\d+)", path)
+            items = [k for k in self.keys if not key_match or k.startswith(key_match.group(1))]
+            limit = int(per_match.group(1)) if per_match else len(items)
+            return json.dumps(dict(total_count=len(items), actions_caches=[
                 dict(key=k, ref=m.MAIN, size_in_bytes=42, created_at=self.created.isoformat(),
-                     last_accessed_at=self.accessed.isoformat()) for k in self.keys]))
+                     last_accessed_at=self.accessed.isoformat()) for k in items[:limit]]))
         return _make_zip("\n".join(self.proofs[path.split("/")[2]]) + "\n")
 
     def skipped(self, parent_fn=lambda: None, scope_fn=None):
@@ -683,11 +687,156 @@ class Reuse(unittest.TestCase):
         self.assertEqual(self.skipped(), {"macos"})
 
     def test_refresh_age_and_utc_boundary(self):
-        self.created -= timedelta(hours=4)
+        self.created -= timedelta(hours=24)
         self.assertEqual(self.skipped(), {"windows"})
         self.created = self.now
-        self.now += timedelta(hours=3)
+        self.now += timedelta(hours=19)
         self.assertEqual(self.skipped(), {"windows"})
+
+    def test_c_pass_beyond_global_created_page(self):
+        # Simulate >100 newer caches pushing macOS/Windows C passes off the global created_at page.
+        mac_pass = self.proofs["1"][1]
+        win_pass = self.proofs["2"][1]
+        old_created = self.now - timedelta(days=2)
+        recent_access = self.now - timedelta(hours=1)
+        stale_access = self.now - timedelta(days=5, minutes=1)
+
+        # Global page has Linux C pass + non-C-pass caches, omitting macOS and Windows C passes.
+        global_keys = [k for k in self.keys if k not in (mac_pass, win_pass)]
+        targeted = {
+            "c-suite-passed-v1-macOS-": [
+                dict(key=mac_pass, ref=m.MAIN, size_in_bytes=42,
+                     created_at=old_created.isoformat(), last_accessed_at=recent_access.isoformat()),
+                dict(key="c-suite-passed-v1-macOS-" + "0" * 16, ref=m.MAIN, size_in_bytes=42,
+                     created_at=(old_created - timedelta(days=1)).isoformat(),
+                     last_accessed_at=recent_access.isoformat()),
+            ],
+            "c-suite-passed-v1-Windows-": [
+                dict(key=win_pass, ref=m.MAIN, size_in_bytes=42,
+                     created_at=old_created.isoformat(), last_accessed_at=recent_access.isoformat()),
+            ],
+        }
+        seen_cache_paths = []
+
+        def fetch(path):
+            if path.startswith("actions/caches?"):
+                seen_cache_paths.append(path)
+                key_match = re.search(r"[?&]key=([^&]+)", path)
+                if key_match:
+                    entries = targeted.get(key_match.group(1), [])
+                    return json.dumps(dict(total_count=len(entries), actions_caches=entries))
+                return json.dumps(dict(total_count=len(global_keys), actions_caches=[
+                    dict(key=k, ref=m.MAIN, size_in_bytes=42,
+                         created_at=self.created.isoformat(), last_accessed_at=self.accessed.isoformat())
+                    for k in global_keys
+                ]))
+            return self.fetch(path)
+
+        # Path B: targeted lookup finds macOS and Windows newest passes (without extra Linux query).
+        self.assertEqual(
+            m.decide(self.env, self.tree, fetch, self.now,
+                     scope_fn=lambda scope, rev: self.scopes[scope], parent_fn=lambda: None),
+            set(m.JOBS),
+        )
+        self.assertTrue(any("key=c-suite-passed-v1-macOS-" in p for p in seen_cache_paths))
+        self.assertTrue(any("key=c-suite-passed-v1-Windows-" in p for p in seen_cache_paths))
+        self.assertFalse(any("key=c-suite-passed-v1-Linux-" in p for p in seen_cache_paths))
+
+        # Path B: superseded pass rejected when targeted query has a newer creation timestamp.
+        targeted["c-suite-passed-v1-Windows-"].append(
+            dict(key="c-suite-passed-v1-Windows-" + "f" * 16, ref=m.MAIN, size_in_bytes=42,
+                 created_at=(old_created + timedelta(hours=1)).isoformat(),
+                 last_accessed_at=recent_access.isoformat()),
+        )
+        self.assertEqual(
+            m.decide(self.env, self.tree, fetch, self.now,
+                     scope_fn=lambda scope, rev: self.scopes[scope], parent_fn=lambda: None),
+            {"linux", "macos"},
+        )
+        targeted["c-suite-passed-v1-Windows-"].pop()
+
+        # Path A: warm 5d-accessed pass beyond global page skips; >5d stale access runs.
+        repo = self.env["GITHUB_REPOSITORY"]
+        parent_jobs = [
+            dict(name="main-reuse", head_sha=self.parent, run_attempt=1, status="completed", conclusion="success"),
+            dict(name="macOS ARM64", head_sha=self.parent, run_attempt=1, status="completed", conclusion="success"),
+            dict(name="Windows x86_64", head_sha=self.parent, run_attempt=1, status="completed", conclusion="success"),
+        ]
+        parent_run = dict(
+            id=88, event="push", head_branch="main", head_repository=dict(full_name=repo),
+            path=".github/workflows/ci.yml", head_sha=self.parent, run_attempt=1,
+            status="completed", conclusion="success", created_at="2026-12-26T04:00:00Z",
+        )
+
+        def fetch_parent(path):
+            if path == f"actions/workflows/ci.yml/runs?event=push&branch=main&head_sha={self.parent}":
+                return json.dumps(dict(workflow_runs=[parent_run], total_count=1))
+            if path == "actions/runs/88/attempts/1/jobs":
+                return json.dumps(dict(jobs=parent_jobs, total_count=len(parent_jobs)))
+            if path.startswith("commits/"):
+                return json.dumps([])
+            return fetch(path)
+
+        self.assertEqual(
+            m.decide(self.env, self.tree, fetch_parent, self.now,
+                     scope_fn=lambda scope, rev: self.scopes[scope], parent_fn=lambda: self.parent),
+            {"macos", "windows"},
+        )
+        targeted["c-suite-passed-v1-macOS-"][0]["last_accessed_at"] = stale_access.isoformat()
+        targeted["c-suite-passed-v1-macOS-"][1]["last_accessed_at"] = stale_access.isoformat()
+        self.assertEqual(
+            m.decide(self.env, self.tree, fetch_parent, self.now,
+                     scope_fn=lambda scope, rev: self.scopes[scope], parent_fn=lambda: self.parent),
+            {"windows"},
+        )
+        # Restore fresh access for macOS before boundary regressions below.
+        targeted["c-suite-passed-v1-macOS-"][0]["last_accessed_at"] = recent_access.isoformat()
+        targeted["c-suite-passed-v1-macOS-"][1]["last_accessed_at"] = recent_access.isoformat()
+
+        # P1 regression: targeted fallback must enforce the same 14-day created_at bound as the
+        # global page (strictly younger than CACHE_SEEN), never reviving an expired C pass.
+        targeted["c-suite-passed-v1-Windows-"][0]["created_at"] = (self.now - m.CACHE_SEEN).isoformat()
+        targeted["c-suite-passed-v1-Windows-"][0]["last_accessed_at"] = recent_access.isoformat()
+        self.assertEqual(
+            m.decide(self.env, self.tree, fetch, self.now,
+                     scope_fn=lambda scope, rev: self.scopes[scope], parent_fn=lambda: None),
+            {"linux", "macos"},
+        )
+        self.assertEqual(
+            m.decide(self.env, self.tree, fetch_parent, self.now,
+                     scope_fn=lambda scope, rev: self.scopes[scope], parent_fn=lambda: self.parent),
+            {"macos"},
+        )
+        # 13d 23:59:59 is still within CACHE_SEEN and accepted by both Path B and Path A.
+        targeted["c-suite-passed-v1-Windows-"][0]["created_at"] = (
+            self.now - m.CACHE_SEEN + timedelta(seconds=1)
+        ).isoformat()
+        self.assertEqual(
+            m.decide(self.env, self.tree, fetch, self.now,
+                     scope_fn=lambda scope, rev: self.scopes[scope], parent_fn=lambda: None),
+            set(m.JOBS),
+        )
+        self.assertEqual(
+            m.decide(self.env, self.tree, fetch_parent, self.now,
+                     scope_fn=lambda scope, rev: self.scopes[scope], parent_fn=lambda: self.parent),
+            {"macos", "windows"},
+        )
+
+        # P2 regression: a newer C pass accessed 1s after `now` must not be dropped from targeted
+        # lookup, or Path B would falsely accept an older superseded PR key.
+        targeted["c-suite-passed-v1-Windows-"] = [
+            dict(key="c-suite-passed-v1-Windows-" + "f" * 16, ref=m.MAIN, size_in_bytes=42,
+                 created_at=(self.now - timedelta(days=1)).isoformat(),
+                 last_accessed_at=(self.now + timedelta(seconds=1)).isoformat()),
+            dict(key=win_pass, ref=m.MAIN, size_in_bytes=42,
+                 created_at=(self.now - timedelta(days=2)).isoformat(),
+                 last_accessed_at=recent_access.isoformat()),
+        ]
+        self.assertEqual(
+            m.decide(self.env, self.tree, fetch, self.now,
+                     scope_fn=lambda scope, rev: self.scopes[scope], parent_fn=lambda: None),
+            {"linux", "macos"},
+        )
 
     def test_api_error_rate_limit_and_bad_json(self):
         for fetch in (Mock(side_effect=TimeoutError), Mock(return_value=b'{"message":"rate limit"}'),
@@ -754,7 +903,7 @@ class Reuse(unittest.TestCase):
         rev = "d" * 40
         prebuilt = f"pionc-prebuilt-macOS-ARM64-{rev}-v1"
         c_pass = "c-suite-passed-v1-macOS-0123456789abcdef"
-        cas = "pion-native-cas-macos-darwin-arm64-" + "1"*16 + "-" + "2"*16 + "-" + "3"*16 + "-2026-12-26-h04"
+        cas = "pion-native-cas-macos-darwin-arm64-" + "1"*16 + "-" + "2"*16 + "-" + "3"*16 + "-2026-12-26"
         git_ok = "pion-native-git-darwin-arm64-" + "3"*16
         git_bad = "pion-native-git-darwin-arm64-" + "4"*16
 
@@ -1370,6 +1519,7 @@ class Reuse(unittest.TestCase):
         self.assertIn("--scope ci-macos", ci)
         self.assertIn("--scope ci-windows", ci)
         self.assertIn('if [ -n "$SCOPE" ]; then', ci)
+        self.assertGreaterEqual(ci.count("refresh-hours: '24'"), 3)
 
         ff_mac = Path(".github/workflows/ffmpeg-macos.yml").read_text()
         self.assertIn("--workflow ffmpeg-macos", ff_mac)

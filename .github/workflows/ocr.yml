@@ -72,22 +72,33 @@ jobs:
           PATH=/c/Windows/System32 tar.exe -xof own.archive -C own
           diff -r own/ocr-windows-x86_64 ocr-libs
 
+      - name: Configure Windows MSVC SDK
+        if: matrix.target == 'windows-x86_64'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+        with:
+          arch: x64
+
       - name: Pure C link smoke --abi-only
         run: |
           set -euo pipefail
-          CC="cc"
-          LIBS="-lm -lpthread"
           if [ "$TARGET" = windows-x86_64 ]; then
-            export PATH="/c/msys64/ucrt64/bin:/c/msys64/mingw64/bin:$PATH"
-            CC="gcc -static"
-            LIBS="-lm"
+            CLANG="/c/Program Files/LLVM/bin/clang.exe"
+            [ -x "$CLANG" ] || CLANG="$(command -v clang)"
+            "$CLANG" -std=c11 -O2 -D_CRT_SECURE_NO_WARNINGS \
+              -Ipackages/ocr/native \
+              packages/ocr/engine/smoke.c \
+              packages/ocr/native/pion_ocr.c \
+              ocr-libs/lib/libocr_engine.a \
+              -o smoke.exe
+            ./smoke.exe --abi-only | tee abi.txt
+          else
+            cc -std=c11 -O2 -Ipackages/ocr/native \
+              packages/ocr/engine/smoke.c \
+              packages/ocr/native/pion_ocr.c \
+              ocr-libs/lib/libocr_engine.a \
+              -lm -lpthread -o smoke
+            ./smoke --abi-only | tee abi.txt
           fi
-          $CC -std=c11 -O2 -Ipackages/ocr/native \
-            packages/ocr/engine/smoke.c \
-            packages/ocr/native/pion_ocr.c \
-            ocr-libs/lib/libocr_engine.a \
-            $LIBS -o smoke
-          ./smoke --abi-only | tee abi.txt
           grep -q "^poe_abi=2 " abi.txt
 
       - name: Fetch pionc

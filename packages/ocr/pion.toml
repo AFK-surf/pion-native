@@ -55,8 +55,8 @@ url = "https://github.com/AFK-surf/pion-native/releases/download/ocr-engine-2026
 sha256 = "27aa4de5a550304e13fcec7810a502979f5ed5b71c27200e04f89ed12d1ca0f2"
 
 [prebuilt.default.amd64_win]
-url = "https://github.com/AFK-surf/pion-native/releases/download/ocr-engine-20261020-1/ocr-windows-x86_64.tar.gz"
-sha256 = "5b4ccd25cd01f6fca2f22b784e2466a71bc9e83934705388ac66fca4e013f7d2"
+url = "https://github.com/AFK-surf/pion-native/releases/download/ocr-engine-20261020-2/ocr-windows-x86_64.tar.gz"
+sha256 = "e9baa8c9849c7c7ccd72851fe086ad9658b71174647fe2ef0e85cbefc6142da8"
 
 [prebuilt.default.android_arm64]
 url = "https://github.com/AFK-surf/pion-native/releases/download/ocr-engine-20261020-1/ocr-android-arm64.tar.xz"

@@ -228,6 +228,9 @@ static void test_sound_ahead(void) {
         EQ(pion_ffmpeg_reader_seek(with, 5900000), 0);
         EQ(pion_ffmpeg_reader_seek(without, 5900000), 0);
         for (size_t k = 0; k < sizeof(to) / sizeof(to[0]); k++) {
+            if (!has_all(PLAIN) && k >= 2) {
+                continue;
+            }
             int first = 0;
             while (all.times[first + 1] <= to[k]) {
                 first++;
@@ -380,12 +383,12 @@ static void test_sound_sought_again(void) {
         }
         if (FILMS[i].frames == AHEAD_FRAMES) {
             if (!has_cached) {
-                make_frames(cached, NAMES("\0\0mpeg4\0\0g=12\0" AAC), 1000000, AHEAD_FRAMES);
+                make_frames_wh(cached, NAMES("\0\0mpeg4\0\0g=12\0" AAC), 1000000, AHEAD_FRAMES, 16, 16);
                 has_cached = 1;
             }
             lay_film_keep(cached, at(path, "heap.mkv"), (const placed_t[]){{0}, FILMS[i].sound}, 2, 0, 1);
         } else {
-            make_frames(at(from, "from.mkv"), NAMES("\0\0mpeg4\0\0g=12\0" AAC), 1000000, FILMS[i].frames);
+            make_frames_wh(at(from, "from.mkv"), NAMES("\0\0mpeg4\0\0g=12\0" AAC), 1000000, FILMS[i].frames, 16, 16);
             lay_film(from, at(path, "heap.mkv"), (const placed_t[]){{0}, FILMS[i].sound}, 2, 0);
         }
         int64_t r = film(path, 1, 0), info[15];
@@ -433,7 +436,7 @@ static void test_sound_sought_no_more(void) {
     };
     static rest_t got;
     char from[512], path[512];
-    make_frames(at(from, "from.mkv"), NAMES("\0\0mpeg4\0\0g=12\0" AAC), 1000000, AHEAD_FRAMES);
+    make_frames_wh(at(from, "from.mkv"), NAMES("\0\0mpeg4\0\0g=12\0" AAC), 1000000, AHEAD_FRAMES, 16, 16);
     for (int i = 0; i < 3; i++) {
         lay_film_keep(from, at(path, "none.mkv"), (const placed_t[]){{0}, FILMS[i].sound}, 2, 0, 1);
         int64_t r = film(path, 1, 0);
@@ -547,6 +550,9 @@ static void test_sounds_apart(void) {
         pieces_t all[3], got[3];
         read_sounds(path, BY_SEEK, pictures, 2, 0, all);
         for (int k = 0; k < 16; k++) {
+            if (!takes(PLAIN, i * 16 + k, 5)) {
+                continue;
+            }
             int64_t place = to[k / 4], from_us = place, actual = 0;
             int by = k % 4, lacks = 0;
             for (int s = pictures; s < pictures + 2; s++) {
@@ -610,7 +616,7 @@ static void test_pause_in_page(void) {
     if (!can_lay("pause.ogg", "mpeg4", "opus")) {
         return;
     }
-    make_frames(at(from, "from.mkv"), NAMES("\0\0mpeg4\0\0g=12\0opus\0strict=-2"), 1000000, AHEAD_FRAMES);
+    make_frames_wh(at(from, "from.mkv"), NAMES("\0\0mpeg4\0\0g=12\0opus\0strict=-2"), 1000000, AHEAD_FRAMES, 16, 16);
     lay_film(from, at(path, "pause.ogg"), SOUNDS, 3, 0);
     for (int k = 0; k < 6; k++) {
         read_sounds(path, k % 3, 0, 3, to[k / 3], got);
@@ -634,7 +640,7 @@ static void test_last_page(void) {
     if (!can_lay("last.ogg", "mpeg4", "vorbis")) {
         return;
     }
-    make_frames(at(from, "from.mkv"), NAMES("\0\0mpeg4\0\0g=12\0vorbis\0strict=-2"), 1000000, AHEAD_FRAMES);
+    make_frames_wh(at(from, "from.mkv"), NAMES("\0\0mpeg4\0\0g=12\0vorbis\0strict=-2"), 1000000, AHEAD_FRAMES, 16, 16);
     lay_film(from, at(path, "last.ogg"), SOUNDS, 3, 0);
     for (int k = 0; k < 3; k++) {
         read_sounds(path, BY_SEEK, 0, 3, to[k], got);
@@ -657,7 +663,7 @@ static void test_flac_in_ogg(void) {
     if (!can_lay("flac.ogg", "mpeg4", "flac")) {
         return;
     }
-    make_frames(at(from, "from.mkv"), NAMES("\0\0mpeg4\0\0g=12\0flac\0"), 1000000, AHEAD_FRAMES);
+    make_frames_wh(at(from, "from.mkv"), NAMES("\0\0mpeg4\0\0g=12\0flac\0"), 1000000, AHEAD_FRAMES, 16, 16);
     lay_film(from, at(path, "flac.ogg"), SOUNDS, 2, 0);
     AVPacket *pkt = av_packet_alloc();
     CHECK(pkt != NULL);
@@ -715,7 +721,7 @@ static void test_wma_alone(void) {
         printf("skipped: alone.wma, not in this build\n");
         return;
     }
-    make_frames(at(from, "alone.wmv"), NAMES("\0\0wmv2\0\0g=12\0wmav2\0"), 1000000, AHEAD_FRAMES);
+    make_frames_wh(at(from, "alone.wmv"), NAMES("\0\0wmv2\0\0g=12\0wmav2\0"), 1000000, AHEAD_FRAMES, 16, 16);
     int64_t actual = 0, h = remuxer(at(path, "alone.wma"), PION_FFMPEG_COPY_AUDIO);
     EQ(add(h, from, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
     EQ(run(h), 0);
@@ -778,7 +784,7 @@ static void test_seeks_once(void) {
     static const int64_t to[] = {1500000, 200000, 1000000, 1990000, 0, 640000};
     char path[512];
     for (int i = 0; i < 3; i++) {
-        make(at(path, FILMS[i]), NAMES("\0\0mpeg4\0\0g=12\0" AAC), 1000000);
+        make_frames_wh(at(path, FILMS[i]), NAMES("\0\0mpeg4\0\0g=12\0" AAC), 1000000, FRAMES, 16, 16);
         for (int pictures = 0; pictures < 2; pictures++) {
             int64_t r = film(path, pictures, 0), info[15];
             uint8_t *out = NULL;

@@ -337,7 +337,7 @@ static void test_sound_silence(void) {
     enum { SECONDS = 15, PICTURES_OF = SECONDS * FPS };
     static given_t film;
     char whole[512], path[512];
-    make_frames(at(whole, "whole.mkv"), NAMES("matroska\0\0mpeg4\0\0g=12\0flac\0"), 1000000, PICTURES_OF);
+    make_frames_wh(at(whole, "whole.mkv"), NAMES("matroska\0\0mpeg4\0\0g=12\0flac\0"), 1000000, PICTURES_OF, 16, 16);
     static const struct {
         int start, end; // without sound (ms)
         int hushed[2];  // how much silence there is, by `wait`: the last seconds may still get their sound
@@ -347,6 +347,7 @@ static void test_sound_silence(void) {
                 {0, 15000, {5000, 13000}},   // there is none
                 {3000, 4900, {0, 0}},        // not long
                 {3000, 12000, {0, 7000}}};
+    int cached_gap = -1;
     for (int i = 0; i < 12; i++) {
         if (!takes(PLAIN, i, 5)) {
             continue;
@@ -354,9 +355,12 @@ static void test_sound_silence(void) {
         int wait = i % 2;
         int64_t start = GAPS[i / 2].start * INT64_C(1000), end = GAPS[i / 2].end * INT64_C(1000), want = GAPS[i / 2].hushed[wait] * INT64_C(1000);
         int64_t from = 0; // where the last sound before it ends
-        change(whole, at(path, "gap.mkv"), (change_t){.start = GAPS[i / 2].start, .end = GAPS[i / 2].end});
-        learn_film(reader(path, 1, 1), &film);
-        EQ(film.n[0], PICTURES_OF);
+        if (cached_gap != i / 2) {
+            change(whole, at(path, "gap.mkv"), (change_t){.start = GAPS[i / 2].start, .end = GAPS[i / 2].end});
+            learn_film(reader(path, 1, 1), &film);
+            EQ(film.n[0], PICTURES_OF);
+            cached_gap = i / 2;
+        }
         listener_t l = listener(reader(path, 1, 1), &film);
         hear_film(&l, wait);
         for (int k = 0; k < film.n[1] && film.is[1][k].at < start; k++) {
@@ -377,7 +381,7 @@ static void test_sound_silence(void) {
     CHECK(unlink(path) == 0);
     // The last packet of sound is before the target, but comes after the keyframe where decoding starts.
     char long_gop[512];
-    make_frames(at(long_gop, "long-gop.mkv"), NAMES("matroska\0\0mpeg4\0\0g=300\nsc_threshold=1000000000\0pcm_s16le\0"), 1000000, PICTURES_OF);
+    make_frames_wh(at(long_gop, "long-gop.mkv"), NAMES("matroska\0\0mpeg4\0\0g=300\nsc_threshold=1000000000\0pcm_s16le\0"), 1000000, PICTURES_OF, 16, 16);
     for (int i = 0; i < 2; i++) {
         change(long_gop, at(path, "quiet.mkv"), (change_t){.start = i ? 9000 : 4000, .end = 15000, .late = i ? 200 : 3000});
         int64_t h = reader(path, 1, 1);
@@ -795,28 +799,73 @@ static void follow_line(const line_t *x, int way) {
 // Of recordings that were joined some have no sound. For these there is silence, as long as they are, before the sound of the next:
 // or a player would hear that with their pictures.
 static void test_sound_recordings(void) {
+    static const char *const ROWS[] = {
+        "aqa", "ana", "awa", "asa", "aqt", "aqqa", "anqa", "qa",   "aqaqa", "bqb", "aqe", "aql",
+        "aqv", "vqv", "eqe", "lql", "lqe", "eqv",  "aa",   "ate",  "ha",    "hqa", "haha", "aqha",
+        "awt", "amt", "cd",  "fqa", "fse", "gsa",
+    };
+    static const char *const NEXT_ROWS[] = {"aqa", "aqe", "vqa", "cd", "fsa"};
+    static const int COMES[] = {FROM_FILE, FROM_FEED, FROM_PARTS};
     static line_t line;
     char path[512], one[512], whole[512];
+    uint32_t need = 0, made = 0;
+    int made_whole = 0;
+#define REC_BIT(ch) (1u << ((ch) - 'a'))
+    need |= REC_BIT('a') | REC_BIT('q'); // always used by the parts seek test below
+    for (int i = 0; i < (int)(sizeof(ROWS) / sizeof(ROWS[0])); i++) {
+        int any = 0;
+        for (int k = 0; k < 6; k++) {
+            any |= (HERE == ASAN && i * 6 + k == 160) || takes(PLAIN, i * 6 + k, 17);
+        }
+        for (const char *p = ROWS[i]; any && *p != 0; p++) {
+            need |= REC_BIT(*p);
+        }
+    }
+    for (int i = 0; i < (int)(sizeof(NEXT_ROWS) / sizeof(NEXT_ROWS[0])); i++) {
+        int any = 0;
+        for (int c = 0; c < 3; c++) {
+            any |= takes(PLAIN, i * 3 + c, 6);
+        }
+        for (const char *p = NEXT_ROWS[i]; any && *p != 0; p++) {
+            need |= REC_BIT(*p);
+        }
+    }
     memset(g_rec_cached, 0, sizeof(g_rec_cached));
     make_frames_wh(recording(one, 'a'), NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000, FRAMES, 16, 16);
-    make_frames_wh(recording(path, 'b'), NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=2\0mp2\0"), 1000000, FRAMES, 16, 16);
-    change(one, recording(path, 'e'), (change_t){.late = -400}); // the sound lies before the pictures of its time, ...
-    change(one, recording(path, 'l'), (change_t){.late = 400});  // ... behind them, ...
-    change(one, recording(path, 'v'), (change_t){.late = 1500}); // ... and so far as it does on television
-    change(one, recording(path, 'q'), (change_t){.end = 11000}); // there is none
-    change(one, recording(path, 'h'), (change_t){.start = 1000, .end = 11000}); // none in the second half
-    change(one, recording(path, 't'), (change_t){.at = -1000, .by = 2000}); // it goes on where the first one ended
-    change(one, recording(path, 'd'), (change_t){.at = -1000, .by = 2000, .late = -400}); // goes on, sound early
-    make_frames_wh(at(whole, "whole.ts"), NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000, 11 * FPS, 16, 16);
-    change(whole, recording(path, 'w'), (change_t){.end = 11000}); // none for longer than anybody waits for it
-    make_frames_wh(whole, NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000, 4 * FPS, 16, 16);
-    change(whole, recording(path, 'm'), (change_t){.end = 11000}); // medium silent recording
-    change(whole, recording(path, 'c'), (change_t){.start = 2000, .end = 11000}); // 4 s video, 0..2 s sound
-    change(whole, recording(path, 'f'), (change_t){.start = 2000, .end = 11000, .late = 1500}); // positive lag, silent tail
-    change(whole, recording(path, 'g'), (change_t){.start = 2500, .end = 11000, .late = 800}); // moderate lag, silent tail
-    make_frames_wh(whole, NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000, 30, 16, 16);
-    change(whole, recording(path, 's'), (change_t){.end = 11000}); // a short one
-    {
+    made |= REC_BIT('a');
+    if (need & REC_BIT('b')) {
+        make_frames_wh(recording(path, 'b'), NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=2\0mp2\0"), 1000000, FRAMES, 16, 16);
+        made |= REC_BIT('b');
+    }
+    if (need & REC_BIT('e')) { change(one, recording(path, 'e'), (change_t){.late = -400}); made |= REC_BIT('e'); }
+    if (need & REC_BIT('l')) { change(one, recording(path, 'l'), (change_t){.late = 400}); made |= REC_BIT('l'); }
+    if (need & REC_BIT('v')) { change(one, recording(path, 'v'), (change_t){.late = 1500}); made |= REC_BIT('v'); }
+    if (need & REC_BIT('q')) { change(one, recording(path, 'q'), (change_t){.end = 11000}); made |= REC_BIT('q'); }
+    if (need & REC_BIT('h')) { change(one, recording(path, 'h'), (change_t){.start = 1000, .end = 11000}); made |= REC_BIT('h'); }
+    if (need & REC_BIT('t')) { change(one, recording(path, 't'), (change_t){.at = -1000, .by = 2000}); made |= REC_BIT('t'); }
+    if (need & REC_BIT('d')) { change(one, recording(path, 'd'), (change_t){.at = -1000, .by = 2000, .late = -400}); made |= REC_BIT('d'); }
+    at(whole, "whole.ts");
+    if (need & REC_BIT('w')) {
+        make_frames_wh(whole, NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000, 11 * FPS, 16, 16);
+        made_whole = 1;
+        change(whole, recording(path, 'w'), (change_t){.end = 11000}); // none for longer than anybody waits for it
+        made |= REC_BIT('w');
+    }
+    if (need & (REC_BIT('m') | REC_BIT('c') | REC_BIT('f') | REC_BIT('g'))) {
+        make_frames_wh(whole, NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000, 4 * FPS, 16, 16);
+        made_whole = 1;
+        if (need & REC_BIT('m')) { change(whole, recording(path, 'm'), (change_t){.end = 11000}); made |= REC_BIT('m'); }
+        if (need & REC_BIT('c')) { change(whole, recording(path, 'c'), (change_t){.start = 2000, .end = 11000}); made |= REC_BIT('c'); }
+        if (need & REC_BIT('f')) { change(whole, recording(path, 'f'), (change_t){.start = 2000, .end = 11000, .late = 1500}); made |= REC_BIT('f'); }
+        if (need & REC_BIT('g')) { change(whole, recording(path, 'g'), (change_t){.start = 2500, .end = 11000, .late = 800}); made |= REC_BIT('g'); }
+    }
+    if (need & REC_BIT('s')) {
+        make_frames_wh(whole, NAMES("mpegts\0\0mpeg2video\0\0g=20\0mp2\0"), 1000000, 30, 16, 16);
+        made_whole = 1;
+        change(whole, recording(path, 's'), (change_t){.end = 11000}); // a short one
+        made |= REC_BIT('s');
+    }
+    if (need & REC_BIT('n')) {
         int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, 16, 16, FPS, 1, 1000000, 1};
         static uint8_t rgba[16 * 16 * 4];
         int64_t w = writer(recording(path, 'n'), NAMES("mpegts\0\0mpeg2video\0\0g=20"), cfg); // not even a stream of it
@@ -827,32 +876,37 @@ static void test_sound_recordings(void) {
         }
         EQ(pion_ffmpeg_writer_finish(w), 0);
         EQ(pion_ffmpeg_writer_close(w), 0);
+        made |= REC_BIT('n');
     }
-    static const char *const ROWS[] = {
-        "aqa", "ana", "awa", "asa", "aqt", "aqqa", "anqa", "qa",   "aqaqa", "bqb", "aqe", "aql",
-        "aqv", "vqv", "eqe", "lql", "lqe", "eqv",  "aa",   "ate",  "ha",    "hqa", "haha", "aqha",
-        "awt", "amt", "cd",  "fqa", "fse", "gsa",
-    };
-    static const int COMES[] = {FROM_FILE, FROM_FEED, FROM_PARTS};
     for (int i = 0; i < (int)(sizeof(ROWS) / sizeof(ROWS[0])); i++) {
         int any = 0;
         for (int k = 0; k < 6; k++) {
-            any |= takes(PLAIN, i * 6 + k, 8);
+            any |= (HERE == ASAN && i * 6 + k == 160) || takes(PLAIN, i * 6 + k, 17);
         }
         if (!any) {
             continue;
         }
         join(&line, ROWS[i]);
-        for (int k = 0; k < 6; k++) { // for what is sought in one recording nothing goes by in those behind it
-            if (takes(PLAIN, i * 6 + k, 8)) {
-                learn_line(&line, COMES[k / 2], k % 2 * INT64_C(400000));
+        for (int f = 0; f < 2; f++) { // learn once per (offset, parts-seek) instead of 6 times per row
+            int64_t from = f * INT64_C(400000);
+            int learned_kind = -1;
+            for (int c = 0; c < 3; c++) {
+                int k = c * 2 + f;
+                if (!((HERE == ASAN && i * 6 + k == 160) || takes(PLAIN, i * 6 + k, 17))) {
+                    continue;
+                }
+                int kind = COMES[c] == FROM_PARTS && from > 0 ? 1 : 0;
+                if (learned_kind != kind) {
+                    learn_line(&line, kind ? FROM_PARTS : FROM_FILE, from);
+                    learned_kind = kind;
+                }
+                line.comes = COMES[c];
                 follow_line(&line, (i + k) % WAYS); // so each film is asked in every way
             }
         }
         free(line.data);
     }
     // Reader::recording() via reader_next() alone (without read_sound or seek) must also name every recording accurately.
-    static const char *const NEXT_ROWS[] = {"aqa", "aqe", "vqa", "cd", "fsa"};
     for (int i = 0; i < (int)(sizeof(NEXT_ROWS) / sizeof(NEXT_ROWS[0])); i++) {
         int any = 0;
         for (int c = 0; c < 3; c++) {
@@ -862,11 +916,16 @@ static void test_sound_recordings(void) {
             continue;
         }
         join(&line, NEXT_ROWS[i]);
+        int learned = 0;
         for (int c = 0; c < 3; c++) {
             if (!takes(PLAIN, i * 3 + c, 6)) {
                 continue;
             }
-            learn_line(&line, COMES[c], 0);
+            if (!learned) {
+                learn_line(&line, FROM_FILE, 0);
+                learned = 1;
+            }
+            line.comes = COMES[c];
             source_t s;
             int64_t h = open_line(&line, &s), info[9], n;
             uint8_t *out = NULL;
@@ -918,10 +977,15 @@ static void test_sound_recordings(void) {
         close_from(&s);
         free(line.data);
     }
-    CHECK(unlink(whole) == 0);
-    for (const char *k = "abelvqhtwsnmcdfg"; *k != 0; k++) {
-        CHECK(unlink(recording(path, *k)) == 0);
+    if (made_whole) {
+        CHECK(unlink(whole) == 0);
     }
+    for (const char *k = "abelvqhtwsnmcdfg"; *k != 0; k++) {
+        if (made & REC_BIT(*k)) {
+            CHECK(unlink(recording(path, *k)) == 0);
+        }
+    }
+#undef REC_BIT
 }
 
 // All sound of a film that comes from elsewhere, asked for again and again as long as it says "later".

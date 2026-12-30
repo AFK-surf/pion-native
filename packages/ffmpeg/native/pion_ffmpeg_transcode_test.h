@@ -2069,7 +2069,16 @@ static void test_transcode_cut_off(void) {
         if (!cut_can_make(all[k].name)) {
             continue;
         }
-        make_frames(at(film, all[k].name), all[k].names, all[k].len, 0, 24);
+        int any_k = has_all(ASAN);
+        for (int i = 0; !any_k && i < 6; i++) {
+            for (int how = 0; how < 4; how++) {
+                any_k |= takes(ASAN, ((int)k * 6 + i) * 4 + how, 23);
+            }
+        }
+        if (!any_k) {
+            continue;
+        }
+        make_frames_wh(at(film, all[k].name), all[k].names, all[k].len, 0, 24, 32, 16);
         snprintf(broken, sizeof(broken), "%s/cut-%s", g_dir, all[k].name);
         uint8_t *data = slurp(film, &len);
         int told = 0;
@@ -2125,7 +2134,7 @@ static void test_transcode_cut_off(void) {
 
     // Only what is needed has to be there. First all the sound, then the pictures, of which some are lost.
     static lies_t l;
-    make(at(film, "e.mov"), NAMES("mov\0movflags=+faststart\n\0mpeg4\0\0g=12\n\0pcm_s16le\0"), 0);
+    make_frames_wh(at(film, "e.mov"), NAMES("mov\0movflags=+faststart\n\0mpeg4\0\0g=12\n\0pcm_s16le\0"), 0, FRAMES, 32, 16);
     cut_apart(film, at(apart, "a.mov"), 1, 1, 0);
     uint8_t *data = slurp(apart, &len);
     cut_lies(apart, &l);
@@ -2185,7 +2194,7 @@ static void test_transcode_cut_off(void) {
         for (int i = 0; i <= 10; i++) {
             tc_out_t o = {.path = out, .video = how == 1 ? "copy" : "ffv1", .audio = how == 2 ? "copy" : "pcm_s16le"};
             int64_t end = first / 1000 - 100 + 20 * i;
-            if (takes(ASAN, how * 11 + i, 5)) {
+            if (takes(ASAN, how * 11 + i, 7)) {
                 EQ(tc_breaks(broken, NULL, (int)end, o, 1, "", &was), end * 1000 > first ? PION_FFMPEG_E_INPUT_CUT : 0);
                 unlink(out);
             }
@@ -2197,7 +2206,7 @@ static void test_transcode_cut_off(void) {
     tc_out_t both = {.path = out, .video = "ffv1", .audio = "pcm_s16le", .maps = {"[v]", "[a]"}, .variable = 1};
     int seen[3] = {-1, -1, -1};
     for (int i = 0; i < 3; i++) {
-        if (i > 0 && !takes(ASAN, i, 2)) {
+        if (i > 0 && !takes(ASAN, i, 3)) {
             continue;
         }
         EQ(tc_breaks(i == 1 ? film : broken, i == 0 ? film : broken, 0, both, i == 1 ? 2 : 1, JOIN, &was), PION_FFMPEG_E_INPUT_CUT);
@@ -2228,7 +2237,7 @@ static void test_transcode_cut_off(void) {
 
     // The sound goes on for more than ten seconds past the end of the clip, which the pictures do not reach: what is copied
     // ends there by its time, before the end of the file is seen.
-    make(at(film, "e.mp4"), NAMES("mp4\0\0mpeg4\0\0g=12\n\0" AAC), 0);
+    make_frames_wh(at(film, "e.mp4"), NAMES("mp4\0\0mpeg4\0\0g=12\n\0" AAC), 0, FRAMES, 32, 16);
     cut_apart(film, at(apart, "a.mp4"), 1, 8, 0);
     data = slurp(apart, &len);
     cut_lies(apart, &l);
@@ -2549,11 +2558,23 @@ static const char *const EDIT_OUT[] = {"t2.mp4", "t2.mkv"};
 // A film that ends before its media does, as a phone leaves one that was trimmed. FFmpeg reads on behind the end, and marks
 // what comes from there as hidden. It is no part of a copy, but for what the last B-frames are decoded from.
 static void test_edit_end(void) {
-    char in[512], out[512];
+    char base[512], in[512], out[512];
     int64_t actual = 0;
+    int cached_b = -1;
     for (int k = 0; k < 8; k++) {
+        if (!takes(PLAIN, k % 4, 3)) {
+            continue;
+        }
         int b_frames = k / 4;
-        edit_alone(edit_film(in, b_frames), 0, 800);
+        if (cached_b != b_frames) {
+            edit_film(base, b_frames);
+            cached_b = b_frames;
+        }
+        int64_t blen = 0;
+        uint8_t *bdata = slurp(base, &blen);
+        rewrite(at(in, "t1_edit.mp4"), bdata, (size_t)blen);
+        free(bdata);
+        edit_alone(in, 0, 800);
         EQ(copy_whole(k % 2, in, at(out, EDIT_OUT[k / 2 % 2]), &actual), 0);
         edit_seen_t s = edit_see(out);
         CHECK(s.n >= 20 && s.n <= (b_frames ? 23 : 20));
@@ -2561,8 +2582,11 @@ static void test_edit_end(void) {
             CHECK(s.number[i] == i && llabs(s.us[i] - i * 40000) <= 1000);
         }
         unlink(out);
+        unlink(in);
     }
-    unlink(in);
+    if (cached_b >= 0) {
+        unlink(base);
+    }
 }
 
 // What lies behind the end of the last edit is hidden there even if another edit shows it.
@@ -2609,9 +2633,16 @@ static void test_edit_before_keyframe(void) {
 static void test_edit_seam(void) {
     char in[512], edits[512], out[512];
     int64_t actual = 0;
+    int cached_b = -1;
     for (int k = 0; k < 8; k++) {
+        if (!takes(PLAIN, k % 4, 3)) {
+            continue;
+        }
         int b_frames = k / 4, hide = k / 2 % 2, api = k % 2;
-        make_edits(edit_film(in, b_frames), at(edits, "t3.mp4"), 0, 400, 720, 880); // the pictures 0 to 9, then 18 to 39
+        if (cached_b != b_frames) {
+            make_edits(edit_film(in, b_frames), at(edits, "t3.mp4"), 0, 400, 720, 880); // the pictures 0 to 9, then 18 to 39
+            cached_b = b_frames;
+        }
         at(out, "t2.mp4");
         if (api == 0) {
             int64_t h = hide ? add_hidden(out, PION_FFMPEG_COPY_ALL, 0, edits, 0, 400000, &actual) : remuxer(out, PION_FFMPEG_COPY_ALL);
@@ -2643,8 +2674,10 @@ static void test_edit_seam(void) {
             unlink(out);
         }
     }
-    unlink(edits);
-    unlink(in);
+    if (cached_b >= 0) {
+        unlink(edits);
+        unlink(in);
+    }
 }
 
 // A cut that ends at an edit seam where the next edit's GOP begins over a second earlier still
@@ -2663,6 +2696,9 @@ static void test_edit_seam_long_gop(void) {
     make_edits(in, at(edits, "lg2.mp4"), 0, 1200, 1600, 1600);
     at(out, "lg_out.mp4");
     for (int k = 0; k < 4; k++) {
+        if (!takes(PLAIN, k, 3)) {
+            continue;
+        }
         int hide = k / 2, api = k % 2;
         if (api == 0) {
             h = hide ? add_hidden(out, PION_FFMPEG_COPY_ALL, 0, edits, 0, 1200000, &actual)
@@ -2695,7 +2731,7 @@ static void test_edit_seam_long_gop(void) {
 static void test_edit_audio_preroll(void) {
     char raw[512], edits[512], out[512];
     int64_t actual = 0, len = 0;
-    make_frames(at(raw, "ap0.ts"), NAMES("mpegts\0\0mpeg4\0\0g=10\nbf=0\nqmax=4\nsc_threshold=1000000000\n\0aac\0"), 3200000, 80);
+    make_frames(at(raw, "ap0.ts"), NAMES("mpegts\0\0mpeg4\0\0g=10\nbf=0\nqmax=4\nsc_threshold=1000000000\n\0" AAC), 3200000, 80);
     dress(raw, at(edits, "ap1.mp4"), "mp4", 0, 1000000);
     // Rewrite both tracks' 2-entry `elst` to [0, 1200 ms] + [1600 ms, 1200 ms] (clean keyframe at 1600 ms).
     uint8_t *data = slurp(edits, &len);
@@ -2749,11 +2785,19 @@ static void test_edit_audio_preroll(void) {
 // Two pictures at one decode time are no edit: a film without any edit list is copied.
 static void test_one_time_twice(void) {
     static const char *const AROUND[] = {"moov", "trak", "mdia", "minf", "stbl", "stts"};
-    char in[512], out[512];
+    char base[512], in[512], out[512];
     int64_t actual = 0, len = 0;
+    uint8_t *orig = slurp(edit_film(base, 0), &len);
+    uint8_t *data = malloc((size_t)len);
+    CHECK(data != NULL);
+    at(in, "t1_twice.mp4");
     for (int k = 0; k < 8; k++) {
+        if (!takes(PLAIN, k % 4, 3)) {
+            continue;
+        }
         int twice = k / 4 ? 11 : 5; // the next one is on at its time: a keyframe, or none
-        uint8_t *data = slurp(edit_film(in, 0), &len), three[24];
+        uint8_t three[24];
+        memcpy(data, orig, (size_t)len);
         for (int i = 0; i < 6; i++) { // two more entries in the last of them
             uint8_t *box = find_box(data, len, AROUND[i]);
             write_be32(box - 8, read_be32(box - 8) + 16);
@@ -2771,7 +2815,6 @@ static void test_one_time_twice(void) {
         FILE *f = fopen(in, "wb");
         CHECK(f != NULL && fwrite(data, 1, to, f) == to && fwrite(three, 1, 24, f) == 24 &&
               fwrite(data + to + 8, 1, (size_t)len - to - 8, f) == (size_t)len - to - 8 && fclose(f) == 0);
-        free(data);
         EQ(copy_whole(k % 2, in, at(out, EDIT_OUT[k / 2 % 2]), &actual), 0);
         edit_seen_t s = edit_see(out);
         EQ(s.n, 40);
@@ -2780,5 +2823,8 @@ static void test_one_time_twice(void) {
         }
         unlink(out);
     }
+    free(data);
+    free(orig);
     unlink(in);
+    unlink(base);
 }

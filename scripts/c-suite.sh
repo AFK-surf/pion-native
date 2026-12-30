@@ -432,9 +432,18 @@ ffmpeg_parts() { # program 1 2 3...
   program=$1
   shift
   mkdir "$program.shared" || return 1
+  films=""
+  if [ "$#" -gt 1 ]; then
+    films="$program.films"
+    mkdir "$films" || return 1
+    if ! $runner "$program" --make-films "$films" >"$program.films.log" 2>&1; then
+      cat "$program.films.log"
+      return 1
+    fi
+  fi
   part_pids=""
   for process in "$@"; do
-    $runner "$program" "$program.shared" >"$program.$process.log" 2>&1 &
+    $runner "$program" "$program.shared" ${films:+"$films"} >"$program.$process.log" 2>&1 &
     part_pids="$part_pids $!"
   done
   parts_rc=0
@@ -487,9 +496,9 @@ ffmpeg_compile() { # unit flags...
     -c "$ROOT/packages/ffmpeg/native/$unit.c" -o "$bin.$unit.o" >"$bin.$unit.log" 2>&1
 }
 
-# The files of tests are not optimized: that takes the compiler three to five times as long and makes the tests no faster,
-# since the time goes into FFmpeg; only `device` is in the plain build, whose clocks are work of its own. Nor does UBSan look
-# at them, which takes it as long again: only at the bridge.
+# The files of tests are not optimized: compiling 45k lines at -Og costs ~18-20 CPU-s more than -O0 across the three
+# builds while saving <2 s of runtime; the few hot pixel/CRC loops carry targeted O2 attributes instead. Nor does UBSan
+# look at them, which takes it as long again: only at the bridge.
 ffmpeg_test_flags="-O0 -fno-sanitize=undefined"
 
 # `net`: reading and writing over the network, with servers of its own on the loopback interface (TCP only).
@@ -512,14 +521,14 @@ ffmpeg_beside() { # net|device "1 2 3" flags...
     ffmpeg_parts "${bin}_$beside" $parts
 }
 
-# One build of the bridge, linked into its tests and into those of `ffmpeg_beside`. The bridge is compiled at -O1 for
-# sanitizers: keeping -O0 only saved ~4-6 s of compile time while inflating ASan/TSan runtime by ~92 CPU-s on Linux.
+# One build of the bridge, linked into its tests and into those of `ffmpeg_beside`. For sanitizers `-Og` (matching
+# `aio_one`) cuts bridge compile CPU by ~35% vs `-O1` (-18 CPU-s across ASan+TSan) for a ~13 CPU-s net win.
 ffmpeg_one() { # flags... (`variant`, `bin` and `log` are those of `run_one`)
   runner=""
   parts="1 2 3"
   case "$variant" in
     asan)
-      parts="1 2 3 4" # which has as much to do as the others together
+      parts="1 2 3" # LPT HEAVY markers balance the 3 parts without oversubscribing 4-vCPU runners
       # GCC then calls a function for each check: it is done in less time, and the tests take no longer.
       case "$($CC --version)" in
         *"Free Software Foundation"*)
@@ -528,9 +537,12 @@ ffmpeg_one() { # flags... (`variant`, `bin` and `log` are those of `run_one`)
           ;;
       esac
       ;;
-    tsan) runner=$TSAN_RUN ;;
+    tsan)
+      parts="1 2"
+      runner=$TSAN_RUN
+      ;;
   esac
-  if [ "$variant" != o2 ]; then set -- "$@" -O1; fi
+  if [ "$variant" != o2 ]; then set -- "$@" -Og; fi
   ffmpeg_compile pion_ffmpeg "$@" &
   bridge=$!
   compiled=0

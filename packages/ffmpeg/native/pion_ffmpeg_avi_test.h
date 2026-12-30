@@ -47,7 +47,7 @@ static void avi_is_dated(const char *film, int count) {
 // Wherever the reading begins, and whoever asks for a keyframe.
 static void test_avi_dated(void) {
     char path[512], beside[512];
-    make(at(beside, "beside.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0pcm_s16le\0"), 4000000);
+    make_frames_wh(at(beside, "beside.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0pcm_s16le\0"), 4000000, FRAMES, 16, 16);
     for (int i = 0; i < 6; i++) {
         const int hevc = i % 2, count = hevc ? UNDATED_HEVCS : UNDATED;
         if (!takes(PLAIN, i, 5)) {
@@ -104,8 +104,11 @@ static void avi_is_sought(const char *film, int count, int64_t first_us) {
 // where the reading was before, so one of them can look as if it came too late. The pictures behind the keyframe must not wait for that.
 static void test_avi_dated_jumps(void) {
     char path[512], beside[512];
-    make(at(beside, "beside.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0mp2\0"), 4000000);
+    make_frames_wh(at(beside, "beside.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0mp2\0"), 4000000, FRAMES, 16, 16);
     for (int hevc = 0; hevc < 2; hevc++) {
+        if (!takes(PLAIN, hevc, 2)) {
+            continue;
+        }
         join_undated(at(path, "dated.avi"), 4 + hevc, 1, beside, (int[]){0, UNDATED_TURNED, 0, 0});
         avi_is_sought(path, UNDATED_TURNED, 40000); // one is still in the decoder when the first one comes
         CHECK(unlink(path) == 0);
@@ -157,8 +160,22 @@ static void test_avi_dated_copies(void) {
     };
     static const int cuts[][2] = {{0, 36}, {0, 9}, {5, 20}, {13, 30}, {20, 33}, {24, 27}};
     char path[512], beside[512], out[512];
+    int beside_kind = -1;
     for (int i = 0; i < 6; i++) {
-        make(at(beside, "beside.avi"), kinds[i / 2].names, kinds[i / 2].len, 4000000);
+        int any_k = 0;
+        for (int k = 0; k < 6; k++) {
+            any_k |= takes(PLAIN, i * 6 + k, 5);
+        }
+        if (!any_k) {
+            continue;
+        }
+        if (beside_kind != i / 2) {
+            if (beside_kind >= 0) {
+                CHECK(unlink(beside) == 0);
+            }
+            make_frames_wh(at(beside, "beside.avi"), kinds[i / 2].names, kinds[i / 2].len, 4000000, FRAMES, 16, 16);
+            beside_kind = i / 2;
+        }
         make_undated(at(path, "dated.avi"), i % 2, 1, beside);
         at(out, kinds[i / 2].out);
         for (int k = 0; k < 6; k++) {
@@ -172,8 +189,12 @@ static void test_avi_dated_copies(void) {
             avi_is_copied(path, out, first, to - first, dated_us(first), 1000);
             EQ(tc_one(path, (int)(dated_us(from) / 1000), (int)(dated_us(to) / 1000), (tc_out_t){.path = out, .video = "copy", .audio = "copy"}), 0);
             avi_is_copied(path, out, first, to - first, dated_us(first), 1000 + kinds[i / 2].tick_us / 2);
+            CHECK(unlink(out) == 0);
         }
-        CHECK(unlink(path) == 0 && unlink(beside) == 0 && unlink(out) == 0);
+        CHECK(unlink(path) == 0);
+    }
+    if (beside_kind >= 0) {
+        CHECK(unlink(beside) == 0);
     }
     // Where no sound goes on longer, the last pictures are shown behind the end of what the AVI counts, but not behind that of the film.
     for (int hevc = 0; hevc < 2; hevc++) {
@@ -196,9 +217,12 @@ static void test_avi_dated_fields(void) {
     static const int cuts[][2] = {{0, 17}, {0, 5}, {3, 11}, {7, 16}, {12, 17}, {14, 15}};
     static read_on_t packets[READ_ON];
     char path[512], out[512], mp2[512], pcm[512];
-    make(at(mp2, "mp2.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0mp2\0"), 4000000);
-    make(at(pcm, "pcm.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0pcm_s16le\0"), 4000000);
+    make_frames_wh(at(mp2, "mp2.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0mp2\0"), 4000000, FRAMES, 16, 16);
+    make_frames_wh(at(pcm, "pcm.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0pcm_s16le\0"), 4000000, FRAMES, 16, 16);
     for (int i = 0; i < 5; i++) {
+        if (!takes(PLAIN, i, 3)) { // PLAIN covers all five; ASan takes one IN_FIELDS and one IN_PAIRS
+            continue;
+        }
         const int sound = kinds[i][2];
         const int64_t first_us = dated_us(0) + (kinds[i][0] == IN_FIELDS ? 20000 : 0);
         join_undated(at(path, "fields.avi"), kinds[i][0], kinds[i][1], sound == MP2 ? mp2 : sound == PCM ? pcm : NULL,
@@ -438,7 +462,7 @@ static void test_avi_dated_feed(void) {
     static read_on_t packets[READ_ON];
     char path[512], beside[512];
     int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 1, [PION_FFMPEG_RCFG_THREADS] = 1};
-    make_frames(at(beside, "beside.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0pcm_s16le\0"), 4000000, 4 * FPS);
+    make_frames_wh(at(beside, "beside.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0pcm_s16le\0"), 4000000, 4 * FPS, 16, 16);
     for (int hevc = 0; hevc < 2; hevc++) {
         const int count = hevc ? UNDATED_HEVCS : UNDATED;
         server_t v;
@@ -538,6 +562,9 @@ static void test_avi_dated_parts(void) {
     char path[512];
     at(path, "parts.avi");
     for (int i = 0; i < 16; i++) {
+        if (!takes(PLAIN, i, 5)) {
+            continue;
+        }
         join_undated(path, i % 2, 1, NULL, (int[]){0, i / 2 + 1, 0, 0});
         avi_is_dated(path, i / 2 + 1);
     }
@@ -596,7 +623,7 @@ static void test_avi_dated_parts(void) {
 // Behind the last pictures nothing comes that would date them, but 36 MiB of sound. They do not wait for all of that.
 static void test_avi_dated_long(void) {
     char path[512], beside[512];
-    make(at(beside, "beside.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0pcm_s16le\0"), 4000000);
+    make_frames_wh(at(beside, "beside.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0pcm_s16le\0"), 4000000, FRAMES, 16, 16);
     make_undated(at(path, "long.avi"), 0, 1, beside);
     const uint32_t mib = 1 << 20, many = 36, list = 4 + many * (8 + mib), riff = 4 + 8 + list;
     uint8_t *sound = calloc(1, mib), head[24], chunk[8] = "01wb";

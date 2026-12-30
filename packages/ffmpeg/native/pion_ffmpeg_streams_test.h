@@ -416,7 +416,9 @@ static void has_files(const char *path, const note_t *files, int n, int line) {
 static void test_attachments(void) {
     char plain[512], a[512], b[512], to[512];
     int64_t actual;
-    make(at(plain, "a.mkv"), NAMES("matroska\0\0ffv1\0bgr0\0\0pcm_s16le\0"), 0);
+    if (access(at(plain, "a.mkv"), F_OK) != 0) {
+        make(plain, NAMES("matroska\0\0ffv1\0bgr0\0\0pcm_s16le\0"), 0);
+    }
     static const note_t first[] = {{"x.TTF", "", "the font x"}, {"both.otf", "", "in both"}, {"same.ttf", "", "one"}};
     static const note_t second[] = {{"y.ttc", "", "the font y"}, {"both.otf", "", "in both"}, {"same.ttf", "", "two"},
                                     {"notes.txt", "text/plain", "in both"}};

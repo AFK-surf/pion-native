@@ -455,9 +455,11 @@ static void test_transcode_hardware(void) {
     }
 
     // 3. User filter forces download to CPU RAM (zero_copy == 0).
-    int64_t hw_flt[4] = {-1, -1, -1, -1};
-    EQ(hw_tc_run(src, dst_flt, venc, 0, 0, 1, "hflip", NULL, hw_flt), 0);
-    EQ(hw_flt[3], 0);
+    if (has_all(PLAIN) || hw_on[0] == 1 || HERE != TSAN) {
+        int64_t hw_flt[4] = {-1, -1, -1, -1};
+        EQ(hw_tc_run(src, dst_flt, venc, 0, 0, 1, "hflip", NULL, hw_flt), 0);
+        EQ(hw_flt[3], 0);
+    }
 
 #if defined(PION_FFMPEG_TESTING)
     // 4. Mid-stream HW decode failure falls back to SW seamlessly with identical frames & PTS

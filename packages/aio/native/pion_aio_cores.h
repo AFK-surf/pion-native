@@ -450,6 +450,7 @@ static void seat_take(group *g, seat *spare) {
     v->on = t_sched;
     v->beside = t_sched->seats;
     crews_over(t_sched); /* from here on they are not this thread's alone, */
+    line_shared(t_sched);
     t_sched->nfar = t_sched->fewer = 0; /* and what it counted while they were is over */
     t_sched->seats = v;
     atomic_store(&t_sched->seated, io->self);
@@ -478,6 +479,7 @@ static AWAY int seat_leave(group *g) { /* behind the group's wait */
   for (at = &t_sched->seats; *at != v; at = &(*at)->beside) {}
   *at = v->beside;
   atomic_store(&t_sched->seated, t_sched->seats ? t_sched->seats->io->self : 0);
+  if (!t_sched->seats) line_alone(t_sched);
   seat_free(v);
   HANDS(io, 1);
   if (atomic_fetch_sub(&io->guests, 1) == 2 && atomic_load(&io->laid)) return 1;

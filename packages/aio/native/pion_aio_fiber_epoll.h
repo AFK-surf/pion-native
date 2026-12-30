@@ -144,7 +144,7 @@ static void epoll_ask(sched *s, int64_t wait) {
     s->enters++;
     s->owed = 2 * TURN;
   }
-  if (s->crewed || s->timers) s->now = turns_now(); /* nobody else needs it */
+  if (s->crewed || s->timers) turns_read(s); /* nobody else needs it */
   while (n > 0) {
     for (int i = 0; i < n; i++) {
       if (ev[i].data.u64 == UD_AIO) { drain(s->aio.fd); aio_drain(s); }

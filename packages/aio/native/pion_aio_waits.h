@@ -206,8 +206,8 @@ static parked **ring_at(shard *h, const void *at, int32_t what) {
   }
   return r;
 }
-/* A thread that is at something else for long goes on with the task that was called last. So whoever was called first would have to wait for all that are called later, and might never get
- * there. So all that are called for one lock while none of them is there are a wave, and nobody else of that thread is called for that lock until all of these are there. */
+/* A thread that is at something else for long goes on with the task that was called last, unless it has one line (`sched.due`). So whoever was called first would have to wait for all that are
+ * called later, and might never get there. So all that are called for one lock while none of them is there are a wave, and nobody else of that thread is called for that lock until all of these are there. */
 static void is_called(parked *p, sched *s) {
   uintptr_t of = 0;
   p->with = s;
@@ -473,7 +473,8 @@ static AWAY int mutex_looks(void *m, int64_t *v) {
  * without tasks or a task whose thread has nothing else to do, and for one that came in vain, twice as long each time, or that could go on for ever.
  *
  * All the others wait for whoever has it next. So that one goes in front of what else its thread has to do, also when it took long the last time (`fiber.awaited`), and
- * where nobody goes in front any more at least behind the next turn of the line (`fiber_soon`).
+ * where nobody goes in front any more at least behind the next turn of the line (`fiber_soon`). On a thread without `seats` those that were called go on in the order of the calls, for whichever lock
+ * that was, and what they take in front of others they owe them (`line_turns`).
  *
  * Still its thread may be at something else for long, and that may even wait for somebody who wants the lock, too. So nobody waits for it longer than `LOCK_COMES`: behind
  * that whoever lets go of the lock calls the one behind it as well, and so on (`line_calls`), and each of them has the lock as it comes.

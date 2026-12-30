@@ -2522,7 +2522,8 @@ static void test_fiber_long(int64_t io) {
     {2, {0, 0, 0, 0, 19000, 19000}, 2, 33, 33}, /* two that are quick have all their turns beside one that computes */
     {2, {0, 0, 0, 0, 19000, 200000}, 30, 33, 33}, /* and again once it took ten times as long, */
     {2, {0, 10000, 334, 1, 19000, 19000}, 30, 33, 33}, {2, {0, 100000, 344, 1, 19000, 19000}, 30, 33, 33}, /* or one of them did */
-    {2, {200, 0, 0, 0, 19000, 19000}, 30, 33, 33}, {2, {400, 0, 0, 0, 19000, 19000}, 2, 1, 1}, /* quick is what takes less than `LONG_TURN` */
+    {2, {200, 0, 0, 0, 19000, 19000}, 30, 33, 33}, /* quick is what takes less than `LONG_TURN` */
+    {2, {400, 0, 0, 0, 19000, 19000}, 2, 3, 3}, /* one that takes longer has less than a 16th of the time, or it stands in line: the first of these two goes once more */
     {2, {5000, 0, 0, 0, 0, 0}, 2, 1, 1}, /* two that compute have as many as whoever stands in line */
     {40, {0, 10000, 330, 100000, 0, 0}, 12, 0, 2}, /* and so have many, one after the other, that nobody has measured yet */
   };
@@ -2531,9 +2532,10 @@ static void test_fiber_long(int64_t io) {
     rows_of(io, of[k].n, 0);
     for (int i = of[k].after; i < ROWS; i++) CHECK(g_rows.rows[i] >= of[k].least && g_rows.rows[i] <= of[k].most);
   }
-  /* Of what was found out nothing counts behind the 32 looks that find it. One of the ring takes long, once, in row 11, so many turns after the thread was told that they
-   * do: early among these 32, as one of the last, or as they are over. When it is told again, in row 22, there is no debt any more, and only that one goes to
-   * the end of the line, once. */
+  /* One of the ring takes long, once, in row 11, so many turns after the thread was told that they do: early among the 32 it looks at then, as one of the last, or as they
+   * are over. Where it is seen that one goes to the end of the line, once. What it took is owed to nobody any more once whoever waited had a turn, though that took no time.
+   * So nothing is left of it when the thread is told again, in row 22. Where nobody saw it, the thread learns in row 18 how long turns took on average, and that whoever stands
+   * in line may have waited for as long. */
   static const int told[] = {1, 10, 27, 28, 29, 30, 31, 32, 33};
   g_way = (struct way){.odd = 100000, .from = 340, .odds = 1};
   for (int k = 0; k < (int)(sizeof told / sizeof *told); k++) {
@@ -2541,7 +2543,7 @@ static void test_fiber_long(int64_t io) {
     IS(g_rows.looks, 2 * LOOK);
     IS(g_rows.rows[1], 34);
     for (int i = 2; i < ROWS; i++)
-      if (told[k] >= 30 || (i != 11 && i != 22 && (told[k] >= 27 || i < 11 || i > 22))) IS(g_rows.rows[i], 33);
+      if (told[k] >= 30 ? i != 18 : i < 11 || i > (told[k] >= 27 ? 12 : 22)) IS(g_rows.rows[i], 33);
   }
 }
 /* So nobody is late: neither whoever stands in line beside two that wake each other and compute for long, nor one of a hundred that somebody wakes at once. The clock

@@ -88,7 +88,7 @@ static void ring_ask(sched *s, int64_t wait) {
       if (k < 0) fd_told(r, &one, -errno);
     }
   }
-  if (s->crewed || s->timers) s->now = turns_now(); /* nobody else needs it */
+  if (s->crewed || s->timers) turns_read(s); /* nobody else needs it */
   int32_t told = 0, fed = 0;
   while (n > 0) {
     for (int i = 0; i < n; i++) {

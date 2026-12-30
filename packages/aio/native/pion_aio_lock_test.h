@@ -4,6 +4,8 @@ void pion_aio_test_lock_times(int64_t comes, int64_t kept, int64_t stays, int64_
 int32_t pion_aio_test_kept(void);
 int64_t pion_aio_test_locks_seen(void);
 int64_t pion_aio_test_lock_in_vain(void *m);
+int64_t pion_aio_test_waited(void);
+int32_t pion_aio_test_in_pool(int64_t io, int32_t asleep);
 void pion_aio_test_with_shard(void *m, void (*f)(void)), pion_aio_test_finds_taken(void (*f)(int32_t sleeps));
 void pion_aio_test_no_line(void);
 #define AN_HOUR (INT64_C(3600) * 1000000000)
@@ -135,6 +137,178 @@ static void test_lock_in_line(int64_t io, int us, int once) {
   if (once) CHECK(g_amid.two <= n * (line / ALL_LONG + 1));
   else CHECK(g_amid.two >= line * 9 / 10 && g_amid.two <= line * 11 / 10);
   for (int i = 0; i < 2; i++) pion_rc_dec(c[i]);
+}
+/* Several locks at one thread with one core, each of them shared by a few that want theirs again at once and compute for long with it. All get on alike: nobody waits for longer than those before it at
+ * the same lock have it, each once in a round of all. And so do those beside them, one that computes and lets the others go first, and two that only talk to each other. When whoever was called last
+ * went first two tasks with one lock had all turns, and the others none. The first time that somebody has it it lets the others go first, or it would never have to stop with it, and nobody would come to
+ * wait for it. */
+enum { LOCKS = 12, SHARERS = 24, COMPUTE = 4 };
+static struct { lock m[LOCKS]; int of, us, had[SHARERS + COMPUTE]; int64_t late[2], first; } g_share;
+static void shares_lock(fjob *j) {
+  lock *its = &g_share.m[j->nth / g_share.of];
+  while (g_amid.line < g_amid.last) {
+    int64_t from = pion_aio_test_now(0);
+    __wrap_pion_mutex_lock(its);
+    later(g_amid.line >= g_amid.last / 10 ? &g_share.late[0] : &g_share.first, from);
+    if (!g_share.had[j->nth]++) IS(pion_aio_check(j->io), 0);
+    has_it_for(g_share.us);
+    __wrap_pion_mutex_unlock(its);
+    g_amid.line++;
+  }
+}
+static void goes_round_beside(fjob *j) {
+  while (g_amid.line < g_amid.last) {
+    has_it_for((int)j->a);
+    int64_t from = pion_aio_test_now(0);
+    IS(pion_aio_check(j->io), 0);
+    later(&g_share.late[1], from);
+    g_share.had[j->nth]++;
+    g_amid.line++;
+  }
+}
+static void test_lock_shared(int64_t io) {
+  static const struct { int tasks, of, us, beside, theirs, talk; } of[] = {{6, 2, 400, 0, 0, 0}, {6, 2, 2000, 1, 5000, 1}, {24, 2, 400, 0, 0, 0}, {24, 2, 2000, 4, 5000, 1}, {24, 6, 2000, 4, 400, 1}};
+  for (int k = 0; k < (int)(sizeof of / sizeof *of); k++) {
+    static fjob j[SHARERS + COMPUTE + 2];
+    enum { ROUNDS = 100 };
+    int locks = of[k].tasks / of[k].of, all = 0, least[2] = {1 << 30, 1 << 30}, most[2] = {0, 0};
+    int64_t round = (int64_t)(locks * of[k].us + of[k].beside * of[k].theirs) * 1000;
+    chan *c[2] = {CHAN(1), CHAN(1)};
+    memset(&g_amid, 0, sizeof g_amid);
+    memset(&g_share, 0, sizeof g_share);
+    g_amid.last = ROUNDS * (locks + of[k].beside);
+    g_share.of = of[k].of;
+    g_share.us = of[k].us;
+    pion_aio_test_fair(0, 0);
+    for (int i = 0; i < locks; i++) g_share.m[i] = (lock){.mu = PTHREAD_MUTEX_INITIALIZER};
+    for (; all < of[k].tasks + of[k].beside; all++) j[all] = (fjob){.f = all < of[k].tasks ? shares_lock : goes_round_beside, .io = io, .a = of[k].theirs, .nth = all};
+    for (int i = 0; i < 2 * of[k].talk; i++) j[all++] = (fjob){.f = in_between, .io = io, .in = c[i], .out = c[i ^ 1], .nth = i};
+    by_that_clock(io, j, all);
+    pion_aio_test_fair(500000, 1);
+    for (int i = 0; i < of[k].tasks + of[k].beside; i++) {
+      int beside = i >= of[k].tasks, had = g_share.had[i];
+      if (had < least[beside]) least[beside] = had;
+      if (had > most[beside]) most[beside] = had;
+    }
+    if (getenv("SHOW")) fprintf(stderr, "%d locks, each with %d tasks that have it for %d us, beside %d that compute for %d, in %d rounds of %d us: each had it %d to %d times and waited for %d us at most (first %d), the others %d to %d and %d; two that talk %d\n",
+      locks, of[k].of, of[k].us, of[k].beside, of[k].theirs, ROUNDS, (int)(round / 1000), least[0], most[0], (int)(g_share.late[0] / 1000), (int)(g_share.first / 1000), of[k].beside ? least[1] : 0, most[1], (int)(g_share.late[1] / 1000), g_amid.two);
+    CHECK(g_share.late[0] <= (of[k].of + 1) * round);
+    CHECK(most[0] - least[0] <= 1 + most[0] / 10);
+    if (of[k].beside) CHECK(least[1] >= ROUNDS / 2);
+    if (of[k].talk) CHECK(g_amid.two >= 2 * ROUNDS);
+    for (int i = 0; i < locks; i++) IS(pion_aio_test_lock_line(&g_share.m[i], NULL, NULL), 0);
+    for (int i = 0; i < 2; i++) pion_rc_dec(c[i]);
+  }
+}
+/* Who is called for a lock stands in a line of its own (`due`), but not while its thread is a guest of an `Io` with two cores: then all stand in one. So whoever was called before that goes on there,
+ * and nothing is left of it when the next one is called. */
+static struct { lock m[2]; int had; } g_as_guest;
+static void wants_one_lock(fjob *j) {
+  __wrap_pion_mutex_lock(&g_as_guest.m[j->nth]);
+  g_as_guest.had++;
+  __wrap_pion_mutex_unlock(&g_as_guest.m[j->nth]);
+}
+static void stays_in_line(fjob *j) { while (g_as_guest.had < 2) IS(pion_aio_check(j->io), 0); }
+static void goes_as_guest(fjob *j) {
+  int64_t other = (pion_aio_open)(PION_AIO_FIBERS, 10, 2);
+  for (int i = 0; i < 2; i++) __wrap_pion_mutex_lock(&g_as_guest.m[i]);
+  for (int i = 0; i < 2; i++) while (!pion_aio_test_lock_line(&g_as_guest.m[i], NULL, NULL)) IS(pion_aio_check(j->io), 0);
+  __wrap_pion_mutex_unlock(&g_as_guest.m[0]);
+  IS(pion_aio_group_enter(other), 0);
+  while (!g_as_guest.had) IS(pion_aio_check(j->io), 0);
+  pion_aio_group_exit();
+  __wrap_pion_mutex_unlock(&g_as_guest.m[1]);
+  IS(pion_aio_shutdown(other), 0);
+}
+static void test_lock_visit(int64_t io) {
+  static void (*const does[])(fjob *) = {wants_one_lock, wants_one_lock, stays_in_line, goes_as_guest};
+  fjob j[4];
+  g_as_guest.had = 0;
+  for (int i = 0; i < 2; i++) g_as_guest.m[i] = (lock){.mu = PTHREAD_MUTEX_INITIALIZER};
+  pion_aio_test_fair(0, 0);
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 3; i >= 0; i--) { j[i] = (fjob){.f = does[i], .io = io, .nth = i}; fgo(&j[i]); }
+  pion_aio_group_exit();
+  pion_aio_test_fair(500000, 1);
+  IS(g_as_guest.had, 2);
+}
+/* What passes while its thread sleeps is no part of a turn (`test_woken_rested`), nor did anybody wait for so long. As it wakes two are called for a lock each, and both go on before the one that stands in
+ * line, one after the other. If the first took long that one would go before the second. By that clock 5 ms were over meanwhile. The one that had both locks lets go of them right then, as if it did so
+ * before it stopped. */
+static struct { lock m[2]; int slept; } g_slept;
+static void lets_go_of_both(int32_t at) {
+  if (at != 24 || g_slept.slept++) return;
+  pion_aio_test_now(5000000);
+  for (int i = 0; i < 2; i++) __wrap_pion_mutex_unlock(&g_slept.m[i]);
+}
+static void sleeps_with_both(fjob *j) {
+  for (int i = 0; i < 2; i++) __wrap_pion_mutex_lock(&g_slept.m[i]);
+  for (int i = 0; i < 2; i++) while (!pion_aio_test_lock_line(&g_slept.m[i], NULL, NULL)) IS(pion_aio_check(j->io), 0);
+  pion_aio_test_quick(0);
+  pion_aio_test_long(1);
+  pion_aio_test_gap(lets_go_of_both);
+  IS(pion_aio_test_in_pool(j->io, 1), 0);
+  has_line(0);
+}
+static void is_called_then(fjob *j) {
+  __wrap_pion_mutex_lock(&g_slept.m[j->nth - 1]);
+  has_line(j->nth);
+  __wrap_pion_mutex_unlock(&g_slept.m[j->nth - 1]);
+}
+static void test_lock_slept(int64_t io) {
+  fjob j[3];
+  line_from(0);
+  g_slept.slept = 0;
+  for (int i = 0; i < 2; i++) g_slept.m[i] = (lock){.mu = PTHREAD_MUTEX_INITIALIZER};
+  for (int i = 0; i < 3; i++) j[i] = (fjob){.f = i ? is_called_then : sleeps_with_both, .io = io, .nth = i};
+  by_that_clock(io, j, 3);
+  pion_aio_test_gap(NULL);
+  line_was("120");
+}
+/* Eight wait for a lock each, and somebody has all of these and lets go of one after the other: a task in a single turn, or a thread without tasks while a task holds up theirs, so that it hears of all the
+ * calls at once (`elsewhere`). They go on in that order, whether others stand in line or nobody does. When each went to the front of the line the one that was called last went first. */
+enum { EIGHT = 8 };
+static struct { lock m[EIGHT]; sema goes, gone; } g_eight = {.goes = SEMA, .gone = SEMA};
+static void has_all(void) { for (int i = 0; i < EIGHT; i++) __wrap_pion_mutex_lock(&g_eight.m[i]); }
+static void lets_go_of_all(void) { for (int i = 0; i < EIGHT; i++) __wrap_pion_mutex_unlock(&g_eight.m[i]); }
+static void *thread_has_all(void *p) {
+  has_all();
+  sema_post(&g_eight.gone);
+  sema_wait(&g_eight.goes);
+  lets_go_of_all();
+  sema_post(&g_eight.gone);
+  return p;
+}
+static void wants_one_of_all(fjob *j) {
+  __wrap_pion_mutex_lock(&g_eight.m[j->nth]);
+  has_line(j->nth);
+  __wrap_pion_mutex_unlock(&g_eight.m[j->nth]);
+}
+static void has_them_called(fjob *j) { /* `limit`: elsewhere */
+  if (!j->limit) has_all();
+  for (int i = 0; i < EIGHT; i++) while (!pion_aio_test_lock_line(&g_eight.m[i], NULL, NULL)) IS(pion_aio_check(j->io), 0);
+  if (!j->limit) { lets_go_of_all(); return; }
+  sema_post(&g_eight.goes);
+  sema_wait(&g_eight.gone);
+}
+static void goes_round_until_then(fjob *j) { while (g_line.n < EIGHT) IS(pion_aio_check(j->io), 0); }
+static void test_lock_calls(int64_t io, int elsewhere, int beside) {
+  fjob j[EIGHT + 3];
+  pthread_t t;
+  line_from(0);
+  for (int i = 0; i < EIGHT; i++) g_eight.m[i] = (lock){.mu = PTHREAD_MUTEX_INITIALIZER};
+  if (elsewhere) {
+    CHECK(!pthread_create(&t, NULL, thread_has_all, NULL));
+    sema_wait(&g_eight.gone);
+  }
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 1 + EIGHT + beside; i++) {
+    j[i] = (fjob){.f = !i ? has_them_called : i <= EIGHT ? wants_one_of_all : goes_round_until_then, .io = io, .nth = i - 1, .limit = elsewhere};
+    fgo(&j[i]);
+  }
+  pion_aio_group_exit();
+  if (elsewhere) CHECK(!pthread_join(t, NULL));
+  line_was("01234567");
 }
 static void test_locks_in_line(int64_t io) {
   RUN(test_lock_in_line(io, 100, 0));
@@ -1018,6 +1192,251 @@ static void test_locks(int64_t io) {
   RUN(test_lock_near(io, task_has_it));
   RUN(test_lock_by_chance(io));
 }
+/* Nobody who can go on waits for longer than 0.3 s while others compute, as long as one turn of each of them takes no more than 0.15 s together: README says so, whatever tasks do. So these are
+ * programs by chance, and the clock is that of the test. Up to 40 tasks compute, wait for a lock or for two, tell each other something, or do several of these, again and again. A turn takes
+ * anything from 1 us to nearly all of those 0.15 s, and for some that is another time each time, or it changes all of a sudden. When the thread only counted how many had a turn in front of the
+ * line, somebody waited for longer than that in 6 of 100 programs, for up to 1.4 s. When whoever was called for a lock went before everybody else it was so in 3 of 100.
+ * Each task does what its letters say: `c` compute, `.` let the others go first, `L` and `U` take a lock and let go of it, `M` and `V` the same with another one, `q` ask somebody, `a` wait for the
+ * answer, `h` hear what is asked, `r` answer that, `n` tell somebody else, `g` hear that; and what is behind `|` again and again. */
+enum { OF_CHANCE = 40, ITS_LOCKS = 5, ITS_CHANS = 3, IN_ALL = 150000 /* us */ };
+typedef struct { const char *does; int us, form, lock, other, chan; /* and what became of it: */ int turns; int64_t turn, began, longest, waited; } in_program;
+static struct {
+  in_program of[OF_CHANCE];
+  lock m[ITS_LOCKS];
+  int wants[ITS_LOCKS]; /* so many have it or wait for it */
+  chan *c[ITS_CHANS][3];
+  int lies[ITS_CHANS][3]; /* so much lies in it, or is on its way to somebody */
+  int n, over;
+  int64_t end;
+  unsigned x;
+} g_program;
+static void has_turn(in_program *me) { /* behind each call: unless it went on at once this is another turn */
+  const int64_t turn = pion_aio_test_switches();
+  if (turn == me->turn) return;
+  const int64_t waited = pion_aio_test_waited();
+  if (waited > me->waited) me->waited = waited;
+  me->turn = turn;
+  me->turns++;
+  me->began = pion_aio_test_now(0);
+}
+static void computes_by_chance(in_program *me) {
+  static unsigned *const x = &g_program.x;
+  has_it_for(me->form == 0 ? me->us : me->form == 1 ? 1 + (int)any(x, (unsigned)me->us) : me->form == 2 && any(x, 12) ? 1 + me->us / 200 : me->form == 3 && me->turns % 600 < 540 ? 1 : me->us);
+  const int64_t took = pion_aio_test_now(0) - me->began;
+  if (took > me->longest) me->longest = took;
+}
+static void leaves_lock(int l) {
+  g_program.wants[l]--;
+  __wrap_pion_mutex_unlock(&g_program.m[l]);
+}
+static void does_by_letters(fjob *j) {
+  in_program *me = &g_program.of[j->nth];
+  const char *const again = strchr(me->does, '|');
+  int has[ITS_LOCKS] = {0};
+  int64_t v;
+  me->turn = -1;
+  has_turn(me);
+  if (!g_program.end) g_program.end = me->began + INT64_C(1500000000);
+  for (const char *at = me->does; pion_aio_test_now(0) < g_program.end; at = at[1] ? at + 1 : again ? again + 1 : me->does) {
+    const int takes = *at == 'L' || *at == 'M', l = *at == 'L' || *at == 'U' ? me->lock : me->other;
+    const int hears = strchr("hag", *at) != NULL, k = strchr("qh", *at) ? 0 : strchr("ar", *at) ? 1 : 2;
+    int *const lies = &g_program.lies[me->chan][k];
+    if (pion_aio_test_now(0) > me->began && ((takes && !g_program.wants[l]) || (hears && *lies > 0))) { /* it would go on at once, and compute again in the same turn */
+      IS(pion_aio_check(j->io), 0);
+      has_turn(me);
+    }
+    switch (*at) {
+    case '|': break;
+    case 'c': computes_by_chance(me); break;
+    case '.': IS(pion_aio_check(j->io), 0); break;
+    case 'L': case 'M': g_program.wants[l]++; __wrap_pion_mutex_lock(&g_program.m[l]); has[l] = 1; break;
+    case 'U': case 'V': has[l] = 0; leaves_lock(l); break;
+    case 'h': case 'a': case 'g': IS(__wrap_pion_chan_recv(g_program.c[me->chan][k], &v), 1); --*lies; break;
+    default: ++*lies; IS(__wrap_pion_chan_send(g_program.c[me->chan][k], 1), 1);
+    }
+    has_turn(me);
+  }
+  if (!g_program.over++) /* whoever waits for something need not do so any longer */
+    for (int i = 0; i < 3 * ITS_CHANS; i++)
+      for (int k = 0; k < g_program.n; k++) IS(__wrap_pion_chan_send(g_program.c[i / 3][i % 3], 1), 1);
+  for (int l = 0; l < ITS_LOCKS; l++) if (has[l]) leaves_lock(l);
+}
+static const char *const g_letters[] = {"c.", "L.|cUL", "L.|cU.L", "L.cU", "L.|cU.c.L", "L.|cU.cL", "LM.cUV", "L.|cnUL", "L.|cUnL", "cn.", /* so far each goes on by itself */ "cqa", "hcr", "gc", "gc.", "hrc"};
+enum { BY_ITSELF = 10, SORTS = (int)(sizeof g_letters / sizeof *g_letters) };
+static in_program task_by_chance(unsigned *x, int kind, unsigned locks, unsigned chans) {
+  const unsigned a = any(x, locks), b = any(x, locks), size = any(x, 3);
+  return (in_program){.does = a == b && strchr(g_letters[kind], 'M') ? "L.cU" : g_letters[kind], .us = 1 + (int)any(x, size == 0 ? 90000 : size == 1 ? 2000 : 1u << any(x, 18)), .form = any(x, 3) ? 0 : (int)any(x, 4),
+    .lock = (int)(a < b ? a : b), .other = (int)(a < b ? b : a) /* so nobody waits for one that waits for it */, .chan = (int)any(x, chans)};
+}
+static void program_fits(void) { /* one turn of each takes no more than `IN_ALL` together */
+  int64_t all = 0;
+  for (int i = 0; i < g_program.n; i++) all += g_program.of[i].us;
+  for (int i = 0; i < g_program.n && all > IN_ALL; i++) g_program.of[i].us = 1 + (int)(g_program.of[i].us * (int64_t)(IN_ALL - 100) / all);
+}
+static void program_by_chance(unsigned x) {
+  for (int i = 0; i < 5; i++) any(&x, 2);
+  memset(&g_program, 0, sizeof g_program);
+  const unsigned locks = 1 + any(&x, ITS_LOCKS), chans = 1 + any(&x, ITS_CHANS), kinds = (1 + any(&x, (1u << SORTS) - 1)) | 1u << any(&x, BY_ITSELF); /* only some of these */
+  g_program.n = 3 + (int)any(&x, OF_CHANCE - 2);
+  for (int i = 0; i < g_program.n; i++) {
+    unsigned kind;
+    do kind = any(&x, i ? SORTS : BY_ITSELF); while (!(kinds >> kind & 1));
+    g_program.of[i] = task_by_chance(&x, (int)kind, locks, chans);
+  }
+  program_fits();
+  g_program.x = x;
+}
+static void program_is(const char *of) { /* as `program_shown` writes it down. What is left out is 0 */
+  static char does[OF_CHANCE][16];
+  memset(&g_program, 0, sizeof g_program);
+  g_program.x = 1;
+  for (; of; of = strchr(of, ';') ? strchr(of, ';') + 1 : NULL) {
+    in_program *p = &g_program.of[g_program.n];
+    CHECK(sscanf(of, "%15s %d %d %d %d %d", does[g_program.n], &p->us, &p->form, &p->lock, &p->other, &p->chan) >= 2);
+    p->does = does[g_program.n++];
+  }
+}
+static void program_shown(int64_t all, int64_t waited) {
+  fprintf(stderr, "one turn of each takes %.1f ms, somebody waited for %.1f:", (double)all / 1e6, (double)waited / 1e6);
+  for (int i = 0; i < g_program.n; i++) fprintf(stderr, "%s %s %d %d %d %d %d", i ? ";" : "", g_program.of[i].does, g_program.of[i].us, g_program.of[i].form, g_program.of[i].lock, g_program.of[i].other, g_program.of[i].chan);
+  fprintf(stderr, "\n");
+}
+/* It runs for 1.5 s. How long one turn of each took together; and `waited`: the longest that somebody could go on and did not. */
+static int64_t program_runs(int64_t io, int64_t *waited) {
+  static fjob j[OF_CHANCE];
+  int64_t all = *waited = 0;
+  for (int i = 0; i < g_program.n; i++) memset(&g_program.of[i].turns, 0, sizeof(in_program) - offsetof(in_program, turns)); /* what the last run left */
+  memset(g_program.wants, 0, sizeof g_program.wants);
+  memset(g_program.lies, 0, sizeof g_program.lies);
+  g_program.end = g_program.over = 0;
+  pion_aio_test_fair(0, 0);
+  for (int i = 0; i < ITS_LOCKS; i++) g_program.m[i] = (lock){.mu = PTHREAD_MUTEX_INITIALIZER};
+  for (int i = 0; i < 3 * ITS_CHANS; i++) g_program.c[i / 3][i % 3] = CHAN(0);
+  for (int i = 0; i < g_program.n; i++) j[i] = (fjob){.f = does_by_letters, .io = io, .nth = i};
+  by_that_clock(io, j, g_program.n);
+  for (int i = 0; i < 3 * ITS_CHANS; i++) pion_rc_dec(g_program.c[i / 3][i % 3]);
+  pion_aio_test_fair(500000, 1);
+  for (int i = 0; i < g_program.n; i++) {
+    all += g_program.of[i].longest;
+    if (g_program.of[i].waited > *waited) *waited = g_program.of[i].waited;
+  }
+  return all;
+}
+static void test_waits_by_chance(int64_t io) {
+  const int programs = TIMES(400, 80), first = getenv("SEED") ? atoi(getenv("SEED")) : 1;
+  int counted = 0, late = 0;
+  int64_t most = 0;
+  for (int k = first; k < first + programs; k++) {
+    int64_t waited;
+    program_by_chance((unsigned)k * 2654435761u | 1);
+    const int64_t all = program_runs(io, &waited);
+    if (all > (int64_t)IN_ALL * 1000) continue; /* somebody never had to stop for a while */
+    counted++;
+    if (waited > most) most = waited;
+    if (waited <= INT64_C(300000000)) continue;
+    late++;
+    fprintf(stderr, "program %d: ", k);
+    program_shown(all, waited);
+  }
+  if (getenv("SHOW")) fprintf(stderr, "%d programs by chance, %d of them counted: nobody waited for longer than %d us\n", programs, counted, (int)(most / 1000));
+  CHECK(counted > programs * 3 / 4);
+  IS(late, 0);
+}
+/* Some that show what a part of the rule is for (`line_turns`): what is behind them is what comes of it without that. `ms`: nobody who can go on waits for longer; `its_ms`: nor does the first one, for that.
+ * `turns`: the first one has so many at least. */
+static void test_waits_known(int64_t io) {
+  static const struct { int ms, its_ms, turns; const char *does; } of[] = {
+    {10, 0, 0, "L.|cUL 500; L.|cUL 500; L.|cnUL 500; gc 500; c. 500; c. 500; c. 500; c. 500"}, /* whoever is called for a lock goes before everybody: 1,492 ms */
+    {10, 0, 700, "L.|cUL 200; L.|cUL 200; cqa 200; hcr 200; c. 200"}, /* so does whom a message woke, before all that are called: 209 turns */
+    {30, 0, 500, "c. 100; L.|cUL 2000; L.|cUL 2000; L.|cUL 2000 0 1; L.|cUL 2000 0 1; L.|cUL 2000 0 2; L.|cUL 2000 0 2; L.|cUL 2000 0 3; L.|cUL 2000 0 3; L.|cUL 2000 0 4; L.|cUL 2000 0 4"}, /* nobody of the
+      line goes on behind a long turn of one that was called: 109 turns */
+    {200, 0, 0, "c. 70; c. 1000; cqa 148000 0 0 0 1; hcr 1 0 0 0 1; cqa 200; hrc 200"}, /* nothing is owed any more once nobody saw a turn begin: 452 ms, and without a lock */
+    {200, 0, 0, "L.|cUL 149811 3 2; L.|cUnL 10 0 2 0 2; gc 2 0 0 0 2; c. 60; cn. 1 0 0 0 2; gc 1 0 0 0 2; c. 1; L.|cU.cL 1 0 2; gc 2; c. 1"}, /* what nobody saw begin is no long turn: 301 ms */
+    {250, 0, 0, "c. 8; c. 1; L.|cUL 300; c. 20000; c. 50000; c. 40000; L.|cUL 19000; c. 20000"}, /* `COSTS` is 1: 303 ms */
+    {250, 0, 0, "L.|cU.cL 5 0 1; c. 33700; L.|cU.c.L 34000 0 1; L.|cU.c.L 31400 0 1; L.|cU.L 1 0 1; L.|cUL 543 0 1; L.|cUL 16300 0 1; c. 33500"}, /* only a long turn costs anything: 301 ms */
+    {250, 0, 0, "L.|cUL 30 1 2; c. 23500; L.|cUL 3970 0 2; L.|cU.cL 500; L.|cUL 120000; c. 2"}, /* a lock that is kept for long goes in front of one that is late: 320 ms */
+    {30, 1, 0, "gc 310; cn. 200; c. 5000; c. 5000; c. 5000; cqa 200; hcr 200"}, /* who takes long stands in line each time, though it comes once in a while (`is_rare`): 22 ms */
+  };
+  for (int k = 0; k < (int)(sizeof of / sizeof *of); k++) {
+    int64_t waited;
+    program_is(of[k].does);
+    const int64_t all = program_runs(io, &waited);
+    if (getenv("SHOW")) { fprintf(stderr, "known %d, the first has %d turns and waits for %.1f ms: ", k, g_program.of[0].turns, (double)g_program.of[0].waited / 1e6); program_shown(all, waited); }
+    CHECK(all <= (int64_t)IN_ALL * 1000);
+    CHECK(waited <= of[k].ms * INT64_C(1000000) && (!of[k].its_ms || g_program.of[0].waited <= of[k].its_ms * INT64_C(1000000)));
+    CHECK(g_program.of[0].turns >= of[k].turns);
+  }
+}
+static int64_t worst_runs(int64_t io) { /* how long somebody waited; with more than `IN_ALL` for one turn of each so much less counts */
+  int64_t waited;
+  g_program.x = 1;
+  const int64_t all = program_runs(io, &waited), most = (int64_t)IN_ALL * 1000;
+  return all > most ? (int64_t)((double)waited * (double)most / (double)all) : waited;
+}
+/* WORST="SEED TIMES": looks for the program in which somebody waits longest, since one by chance hardly ever is that. It begins with some tasks by chance and changes a few things of them, again and again: what is no
+ * better than before stays, and after a thousand times in vain it begins anew. Run it before you change who goes on next: where 20,000 by chance had shown nothing it found one that broke the rule within
+ * 20,000 times. What it prints may be run by itself, as PROGRAM="..", or go into the table above. */
+static void test_waits_worst(int64_t io) {
+  enum { SOME = 24 };
+  static in_program of[OF_CHANCE], worst[OF_CHANCE];
+  unsigned x = 1;
+  int times = 0, n = 0, worst_n = 0, vain = 0;
+  int64_t all, waited, longest = 0, most = 0;
+  if (getenv("PROGRAM")) {
+    program_is(getenv("PROGRAM"));
+    all = program_runs(io, &waited);
+    program_shown(all, waited);
+  }
+  if (!getenv("WORST")) return;
+  CHECK(sscanf(getenv("WORST"), "%u %d", &x, &times) == 2 && x);
+  for (int k = 0; k < times; k++) {
+    if (!n || vain++ > 1000) {
+      longest = vain = 0;
+      g_program.n = 3 + (int)any(&x, SOME / 2);
+      for (int i = 0; i < g_program.n; i++) g_program.of[i] = task_by_chance(&x, (int)any(&x, i ? SORTS : BY_ITSELF), ITS_LOCKS, ITS_CHANS);
+    } else {
+      memcpy(g_program.of, of, sizeof of);
+      g_program.n = n;
+      for (int changes = 1 + (int)any(&x, 3); changes--;) {
+        const int i = (int)any(&x, (unsigned)g_program.n);
+        const in_program one = task_by_chance(&x, (int)any(&x, i ? SORTS : BY_ITSELF), ITS_LOCKS, ITS_CHANS); /* the first one goes on by itself, or all might wait for ever */
+        in_program *p = &g_program.of[i];
+        switch (any(&x, 10)) {
+        case 0: p->does = strchr(one.does, 'M') && p->lock == p->other ? "L.cU" : one.does; break;
+        case 1: p->lock = one.lock; p->other = one.other; if (p->lock == p->other && strchr(p->does, 'M')) p->does = "L.cU"; break;
+        case 2: p->chan = one.chan; break;
+        case 3: p->form = one.form; break;
+        case 4: case 5: p->us = one.us; break;
+        case 6: case 7: p->us = 1 + (int)(p->us * (int64_t)(500 + any(&x, 1500)) / 1000); break;
+        case 8: if (g_program.n < SOME) g_program.of[g_program.n++] = *p; break;
+        case 9: if (i && g_program.n > 3) *p = g_program.of[--g_program.n]; break;
+        }
+      }
+    }
+    program_fits();
+    waited = worst_runs(io);
+    if (waited < longest) continue;
+    if (waited > longest) vain = 0;
+    longest = waited;
+    n = g_program.n;
+    memcpy(of, g_program.of, sizeof of);
+    if (waited > most) { most = waited; worst_n = n; memcpy(worst, of, sizeof of); }
+  }
+  for (int i = worst_n - 1; i > 0; i--) { /* whoever is not needed for that is left out */
+    memcpy(g_program.of, worst, sizeof worst);
+    g_program.of[i] = g_program.of[worst_n - 1];
+    g_program.n = worst_n - 1;
+    if (worst_runs(io) < most - 500000) continue;
+    memcpy(worst, g_program.of, sizeof worst);
+    worst_n--;
+  }
+  g_program.n = worst_n;
+  g_program.x = 1;
+  memcpy(g_program.of, worst, sizeof worst);
+  all = program_runs(io, &waited);
+  fprintf(stderr, "the worst of %d: ", times);
+  program_shown(all, waited);
+}
 static void test_locks_of_one(int64_t io) {
   RUN(test_lock_by_turns(io, 0, 0));
   RUN(test_lock_by_turns(io, 0, AN_HOUR));
@@ -1025,6 +1444,18 @@ static void test_locks_of_one(int64_t io) {
   RUN(test_lock_by_turns(io, AN_HOUR, AN_HOUR));
   RUN(test_lock_gives_way(io));
   test_locks_in_line(io);
+  if (!TSAN && !g_again && !ON_MAC) {
+    RUN(test_lock_shared(io));
+    RUN(test_lock_slept(io));
+    RUN(test_lock_calls(io, 0, 0));
+    RUN(test_lock_calls(io, 0, 2));
+    RUN(test_waits_known(io));
+    RUN(test_waits_by_chance(io));
+    RUN(test_waits_worst(io));
+  }
+  RUN(test_lock_calls(io, 1, 0));
+  RUN(test_lock_calls(io, 1, 2));
+  RUN(test_lock_visit(io));
   RUN(test_lock_far());
   RUN(test_lock_not_taken());
   RUN(test_lock_late(LATE_NOT));

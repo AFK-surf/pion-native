@@ -167,7 +167,7 @@ static __attribute__((noinline)) int fiber_fetch(sched *s, fiber *f, io_t **call
   lock_soon(&from->mu);
   if (!atomic_load_explicit(&f->loose, memory_order_relaxed)) {} /* a cancel was first, and it goes on there */
   else if (!quick && !calm && atomic_load(&from->rests)) how = left_there(from, f);
-  else if (woken_room(v, f->is_long)) { /* else it need not wait here behind so many */
+  else if (woken_room(v, f->is_long != 0)) { /* else it need not wait here behind so many */
     here_left(from, f);
     atomic_store_explicit(&f->loose, 0, memory_order_relaxed);
     f->in_ring = 0;

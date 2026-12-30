@@ -133,7 +133,7 @@ static void ring_ask(sched *s, int64_t wait) {
     }
   }
   if (r->broken) ring_lost(r);
-  if (s->crewed || s->timers) s->now = turns_now(); /* nobody else needs it */
+  if (s->crewed || s->timers) turns_read(s); /* nobody else needs it */
   fiber *others = NULL, **end = &others;
   for (unsigned n = s->crewed || told < (unsigned)turns_of(s) ? told : (unsigned)turns_of(s); n > 0; n--) {
     struct io_uring_cqe c = r->cqes[*r->cq_head & r->cq_mask];

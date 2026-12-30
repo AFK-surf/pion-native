@@ -1540,7 +1540,7 @@ int32_t pion_aio_test_took_long(void *ch, int32_t yes) {
   b.own = enter(c, -1);
   waiter *first = c->first[SEND] ? c->first[SEND] : c->first[RECV], *w = first;
   while (w) {
-    had += w->f->is_long;
+    had += w->f->is_long != 0;
     w->f->is_long = yes != 0;
     w = w->next == first ? NULL : w->next;
   }

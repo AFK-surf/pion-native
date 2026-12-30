@@ -3787,7 +3787,7 @@ static void test_fiber_opens(int64_t io) {
 }
 /* Whoever closes a file does that by itself. Only where it is known to take long another thread does it for a task, and the others go on meanwhile (`may_drag`). What just lets go of a
  * file closes it by itself in any case. */
-enum { TO_READ, TO_READ_GONE, NEW, CHANGED, NEW_GONE, LARGE_GONE, WAS_LARGE_GONE, BATCHED_GONE, OLD_EMPTIED, CLOSINGS };
+enum { TO_READ, TO_READ_GONE, NEW, CHANGED, NEW_GONE, LARGE_GONE, WAS_LARGE_GONE, BATCHED_GONE, OLD_EMPTIED, OLD_LARGE_ANEW, CLOSINGS };
 enum { ONE_PAGE = 4096, ONE_MIB = 1 << 20 };
 static const struct { int had, write, puts, gone, drags; } g_closings[CLOSINGS] = { /* so much was there; how it is opened; so much is written; it is deleted then; another thread closes it */
   [TO_READ] = {ONE_MIB, 0, 0, 0, 0},
@@ -3798,7 +3798,8 @@ static const struct { int had, write, puts, gone, drags; } g_closings[CLOSINGS] 
   [LARGE_GONE] = {0, 3, ONE_MIB, 1, 1},
   [WAS_LARGE_GONE] = {ONE_MIB, 1, ONE_PAGE, 1, 1},
   [BATCHED_GONE] = {0, 3, ONE_MIB, 1, 1},
-  [OLD_EMPTIED] = {ONE_PAGE, 3, ONE_PAGE, 0, 1}};
+  [OLD_EMPTIED] = {ONE_PAGE, 3, ONE_PAGE, 0, 1},
+  [OLD_LARGE_ANEW] = {ONE_PAGE, 3, ONE_MIB, 0, 1}};
 enum { CLOSES_IT, CLOSES_CANCELED, DROPS_IT };
 static struct { _Atomic int64_t by, io, id; _Atomic int times, over; } g_closer;
 static void *shuts_that(void *io) { IS(pion_aio_shutdown(*(int64_t *)io), 0); return NULL; }
@@ -3829,13 +3830,24 @@ static int is_to_drag(const char *name, int kind) {
   const uint32_t type = (uint32_t)fs.f_type;
   const int write = g_closings[kind].write, drags = g_closings[kind].drags;
   if (type == 0x6969 || type == 0xff534d42 || type == 0xfe534d42 || type == 0x65735546) return 1; /* NFS, SMB of both kinds, FUSE */
-  if (type == 0x01021994 /* TMPFS_MAGIC */) return drags && kind != OLD_EMPTIED;
+  if (type == 0x01021994 /* TMPFS_MAGIC */) return drags && kind < OLD_EMPTIED;
   if (write && !(says_of(name).stx_attributes_mask & 0x40 /* STATX_ATTR_NODUMP */)) return 1; /* it lies on another machine, for all that the library knows */
   return drags || (write == 3 && is_old(name)); /* not each file system says when one was made */
 }
 #else
 #define is_old(name) 1
+#ifdef __APPLE__
+#include <sys/mount.h>
+/* A small one takes no time there, on a disk of this machine. */
+static int is_to_drag(const char *name, int kind) {
+  struct statfs fs;
+  CHECK(!statfs(name, &fs));
+  const int write = g_closings[kind].write, had = write & 2 ? 0 : g_closings[kind].had;
+  return write && (!(fs.f_flags & MNT_LOCAL) || had >= ONE_MIB || g_closings[kind].puts >= ONE_MIB);
+}
+#else
 #define is_to_drag(name, kind) (g_closings[kind].write != 0)
+#endif
 #endif
 static void puts_there(int64_t io, int64_t f, const uint8_t *p, int n, int batched) {
   if (!n) return;

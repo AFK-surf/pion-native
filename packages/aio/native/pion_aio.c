@@ -62,6 +62,7 @@ static ssize_t read_cached(int fd, void *p, size_t len, int64_t at) {
 #endif
 #include "pion_aio_sanitize.h"
 #ifdef __APPLE__
+#include <sys/mount.h>
 #include <TargetConditionals.h>
 #if defined(__SANITIZE_THREAD__) || defined(__SANITIZE_ADDRESS__)
 #include <mach/mach.h>
@@ -1580,10 +1581,14 @@ static int open_path(io_t *io, const char *name, int write, int *direct, uint8_t
     else if (x.blocks < LARGE_FILE / 512) *drags = 0;
     return opened(fd, x.mode, *direct);
   }
-#else
-  if (write) *drags = DRAGS;
 #endif
-  if (!fstat(fd, &st)) return opened(fd, st.st_mode, *direct);
+  if (!fstat(fd, &st)) {
+#ifdef __APPLE__
+    struct statfs fs;
+    if (write && (st.st_blocks >= LARGE_FILE / 512 || fstatfs(fd, &fs) || !(fs.f_flags & MNT_LOCAL))) *drags = DRAGS; /* a small one here `fills` finds out */
+#endif
+    return opened(fd, st.st_mode, *direct);
+  }
   int32_t e = -errno;
   close(fd);
   return e;
@@ -2046,6 +2051,8 @@ static int32_t do_read(slot *s, uint8_t *p, int32_t len, int64_t at) {
 static void fills(slot *s, int64_t at, int32_t len) {
 #ifdef __linux__
   if (at >= LARGE_FILE - len && !DRAGS_OF(s)) __atomic_store_n(&s->drags, IF_DELETED, __ATOMIC_RELAXED);
+#elif defined(__APPLE__)
+  if (at >= LARGE_FILE - len && !DRAGS_OF(s)) __atomic_store_n(&s->drags, DRAGS, __ATOMIC_RELAXED);
 #else
   (void)s, (void)at, (void)len; /* there any that was written may take long */
 #endif

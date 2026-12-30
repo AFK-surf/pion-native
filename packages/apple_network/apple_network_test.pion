@@ -22,3 +22,10 @@ test "public pump validates inputs and releases its handle" {
     Err(_) => panic("pump failed to open")
   }
 }
+
+test "NoClientAuth encodes the listener trust mode without a pin" {
+  let (mode, pin, version) = tls_args(Trust::NoClientAuth, MinimumTls::Tls13)
+  assert(mode == 3, "expected native NoClientAuth mode")
+  assert(pin.length() == 0, "NoClientAuth must not send a pin")
+  assert(version == 13, "expected TLS 1.3")
+}

@@ -1,0 +1,1 @@
+| TLS listeners required a client certificate. | A TLS listener can accept clients without a certificate. Its connection-ready event then carries only the remote IP address. | Pass `Trust::NoClientAuth` to `Pump::listen` and handle 4- or 16-byte connection-ready payloads. |

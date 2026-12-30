@@ -53,6 +53,8 @@ pub enum Trust {
   System
   LeafSha256(Bytes)
   AnyPresentedCertificate
+  // Only for Pump::listen. The server does not request a client certificate.
+  NoClientAuth
 }
 
 pub struct Service {
@@ -68,6 +70,8 @@ pub enum Destination {
 
 #derive(Eq)
 pub enum EventKind {
+  // Connection payload: 4 or 16 remote IP bytes, preceded by the 32-byte leaf SHA-256
+  // when a certificate is present. An IP-only payload requires a NoClientAuth listener.
   Ready
   Accepted
   Read
@@ -130,6 +134,7 @@ fn tls_args(trust : Trust, min_tls : MinimumTls) -> (Int, Bytes, Int) {
     System => (0, Bytes::new(0), version)
     LeafSha256(pin) => (1, pin.slice(0, if pin.length() == 32 { 32 } else { 0 }), version)
     AnyPresentedCertificate => (2, Bytes::new(0), version)
+    NoClientAuth => (3, Bytes::new(0), version)
   }
 }
 

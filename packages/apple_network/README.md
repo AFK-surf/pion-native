@@ -34,12 +34,14 @@ cancellation and close wakeups have reserved space independent of that budget.
 
 ## TLS and interfaces
 
-Both peers present certificates. `System` uses Security.framework trust
+`System` requires peer certificates and uses Security.framework trust
 evaluation. `LeafSha256` compares the SHA-256 of the peer's DER leaf against
 the supplied 32-byte pin. `AnyPresentedCertificate` checks that the peer
 presents a certificate and supplies its digest to the application. This mode
 accepts untrusted certificates. The application must authorize peers under
-its own policy before acting on their data.
+its own policy before acting on their data. `NoClientAuth` is a listener-only
+mode that does not request a client certificate. The TLS server still presents
+its certificate.
 
 `Tls12` permits TLS 1.2 and newer. `Tls12Only` and `Tls13` select exactly
 TLS 1.2 and a minimum of TLS 1.3, respectively.
@@ -58,7 +60,7 @@ interface. Close endpoints after use, including those from removal events.
 
 | Kind | Fields and payload |
 | --- | --- |
-| Ready | Listener port, or connection remote port, interface, scope and TLS version in `flags`. Connection payload is 32 bytes of leaf SHA-256 followed by 4 or 16 network-order IP address bytes. |
+| Ready | Listener port, or connection remote port, interface, scope and TLS version in `flags`. Connection payload is 4 or 16 network-order IP address bytes, preceded by the 32-byte leaf SHA-256 when a certificate is present. Only a `NoClientAuth` listener can emit an IP-only connection payload. |
 | Accepted | `related` is the new connection. |
 | Read | The payload is the received data. Bit 0 in `flags` indicates read EOF. |
 | Written | Network.framework completed the outstanding write. |

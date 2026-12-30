@@ -71,7 +71,7 @@ static bool text_ok(const char *p, int64_t n, int64_t max) {
 }
 static bool tls_ok(AN_TLS) {
     return handle_ok(identity) && (min_tls == 12 || min_tls == 13 || min_tls == 120) &&
-        trust >= AN_SYSTEM && trust <= AN_ANY_CERTIFICATE &&
+        trust >= AN_SYSTEM && trust <= AN_NO_CLIENT_AUTH &&
         bytes_ok(pin, pin_len, 32) && pin_len == (trust == AN_LEAF_SHA256 ? 32 : 0);
 }
 static bool type_ok(AN_TEXT(type)) {
@@ -128,7 +128,7 @@ typedef struct {
     uint64_t generation;
     Kind kind;
     bool closing, cancelling, forced, stopped, failed, had_tls_error, ready;
-    bool reading, writing, receiving, sending, final, eof;
+    bool reading, writing, receiving, sending, final, eof, allow_no_peer_cert;
     int64_t owner, parent;
     Context *ctx;
     Node error, tls_error, cancelled;
@@ -367,6 +367,7 @@ static bool fingerprint(SecCertificateRef cert, uint8_t out[32]) {
 typedef struct { uint8_t bytes[32]; } Pin;
 static nw_parameters_t parameters(sec_identity_t identity, bool server, int trust, const void *pin,
                                   int min_tls, bool peer, dispatch_queue_t queue) {
+    bool allow_no_peer_cert = server && trust == AN_NO_CLIENT_AUTH;
     Pin expected = {0};
     if (trust == AN_LEAF_SHA256) memcpy(expected.bytes, pin, sizeof(expected.bytes));
     nw_parameters_t p = nw_parameters_create_secure_tcp(^(nw_protocol_options_t options) {
@@ -376,11 +377,15 @@ static nw_parameters_t parameters(sec_identity_t identity, bool server, int trus
             tls_protocol_version_TLSv12 : tls_protocol_version_TLSv13);
         if (min_tls == 120) sec_protocol_options_set_max_tls_protocol_version(tls, tls_protocol_version_TLSv12);
         sec_protocol_options_set_local_identity(tls, identity);
-        sec_protocol_options_set_peer_authentication_required(tls, true);
+        sec_protocol_options_set_peer_authentication_required(tls, !allow_no_peer_cert);
         sec_protocol_options_set_verify_block(tls, ^(sec_protocol_metadata_t metadata,
             sec_trust_t trust_object, sec_protocol_verify_complete_t complete) {
             POOL;
             (void)metadata;
+            if (allow_no_peer_cert) {
+                complete(true);
+                return;
+            }
             SecTrustRef ref = sec_trust_copy_ref(trust_object);
             CFArrayRef chain = ref ? SecTrustCopyCertificateChain(ref) : NULL;
             SecCertificateRef leaf = chain && CFArrayGetCount(chain) ?
@@ -413,7 +418,7 @@ static nw_parameters_t parameters(sec_identity_t identity, bool server, int trus
 
 static void connection_ready(Slot *s) {
     Event ev = event_for(s, AN_READY);
-    // SHA-256 DER, followed by the network-order remote address (4 or 16 bytes).
+    // Optional SHA-256 of the DER leaf, followed by the network-order remote address.
     uint8_t data[48] = {0};
     nw_connection_t conn = s->nw.connection;
     nw_protocol_definition_t def = nw_protocol_copy_tls_definition();
@@ -448,7 +453,8 @@ static void connection_ready(Slot *s) {
         ev.interface_index = index;
         nw_release(path);
     }
-    size_t length = 32;
+    size_t prefix = has_leaf ? 32 : 0;
+    size_t length = prefix;
     const struct sockaddr *addr = remote ? nw_endpoint_get_address(remote) : NULL;
     if (addr && addr->sa_family == AF_INET6) {
         const struct sockaddr_in6 *a = (const struct sockaddr_in6 *)addr;
@@ -463,7 +469,7 @@ static void connection_ready(Slot *s) {
         length += 4;
     }
     if (remote) nw_release(remote);
-    if (!has_leaf || length == 32) {
+    if ((!has_leaf && !s->allow_no_peer_cert) || length == prefix) {
         failure(s, DOMAIN_BRIDGE, AN_NATIVE);
         stop_locked(s, true);
         return;
@@ -711,7 +717,10 @@ int32_t pion_apple_network_listen(int64_t ctx, AN_TLS, int32_t port, int32_t pee
     char service[6];
     snprintf(service, sizeof(service), "%u", (unsigned)port);
     nw_endpoint_t local = nw_endpoint_create_host("::", service);
-    if (p && local) nw_parameters_set_local_endpoint(p, local);
+    if (p) {
+        nw_parameters_set_reuse_local_address(p, true);
+        if (local) nw_parameters_set_local_endpoint(p, local);
+    }
     nw_listener_t listener = p && local ? nw_listener_create(p) : NULL;
     if (local) nw_release(local);
     if (p) nw_release(p);
@@ -744,6 +753,7 @@ int32_t pion_apple_network_listen(int64_t ctx, AN_TLS, int32_t port, int32_t pee
     if (s) {
         int64_t listener_id = id_of(s);
         s->nw.listener = listener;
+        s->allow_no_peer_cert = trust == AN_NO_CLIENT_AUTH;
         nw_listener_set_queue(listener, s->ctx->queue);
         nw_listener_set_state_changed_handler(listener, ^(nw_listener_state_t state, nw_error_t err) {
             POOL;
@@ -773,6 +783,7 @@ int32_t pion_apple_network_listen(int64_t ctx, AN_TLS, int32_t port, int32_t pee
                         nw_retain(conn);
                         child->nw.connection = conn;
                         child->parent = listener_id;
+                        child->allow_no_peer_cert = current->allow_no_peer_cert;
                         start_connection(child);
                         conn = NULL;
                     } else retire(child);
@@ -931,7 +942,7 @@ int32_t pion_apple_network_connect(int64_t ctx, AN_TLS, int64_t endpoint, AN_TEX
                                    int32_t port, int64_t interface_index, int32_t peer, void *out) {
     POOL;
     if (!handle_ok(ctx) || !out || !tls_ok(identity, trust, pin, pin_len, min_tls) ||
-        !interface_ok(interface_index) || !boolean(peer) ||
+        trust == AN_NO_CLIENT_AUTH || !interface_ok(interface_index) || !boolean(peer) ||
         (endpoint ? (!handle_ok(endpoint) || host_len || port) :
             (!text_ok(host, host_len, 253) || !host_len || port <= 0 || port > UINT16_MAX))) return AN_INVALID;
 #if defined(__APPLE__) && TARGET_OS_OSX

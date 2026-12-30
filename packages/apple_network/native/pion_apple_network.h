@@ -15,7 +15,7 @@ enum {
     AN_BROWSE_ADD, AN_BROWSE_REMOVE, AN_SRV_ADD, AN_SRV_REMOVE
 };
 
-enum { AN_SYSTEM, AN_LEAF_SHA256, AN_ANY_CERTIFICATE };
+enum { AN_SYSTEM, AN_LEAF_SHA256, AN_ANY_CERTIFICATE, AN_NO_CLIENT_AUTH };
 enum { AN_P256, AN_RSA };
 
 /* The pump copies this record to out, including on AN_SMALL. It retains

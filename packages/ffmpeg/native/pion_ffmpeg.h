@@ -668,6 +668,7 @@ int32_t pion_ffmpeg_filter_close(int64_t h);
 #define PION_FFMPEG_E_MP4_ONLY    (-10044) // PION_FFMPEG_CLIP_HIDE or PION_FFMPEG_INDEX_FIRST for another container
 #define PION_FFMPEG_E_HIDE_LATER  (-10045) // PION_FFMPEG_CLIP_HIDE for a clip after the first
 #define PION_FFMPEG_E_COPY_EDITS  (-10046) // an edit list hides pictures inside the copy that only re-encoding can leave out
+#define PION_FFMPEG_E_COPY_KEY    (-10047) // a video shows pictures in the clip, but has no keyframe there to begin with
 // Bitstream filters. Right after one of these, `strerror` on the same thread names the filter, the option or the stream.
 #define PION_FFMPEG_E_BSF_REFUSED (-10071) // not one of those allowed
 #define PION_FFMPEG_E_BSF_MISSING (-10072) // this FFmpeg build has no such one

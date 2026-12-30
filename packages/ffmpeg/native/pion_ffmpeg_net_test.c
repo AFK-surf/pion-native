@@ -2480,6 +2480,70 @@ static int32_t turn_start(int64_t t, int64_t *info) {
     return rc != 0 ? rc : turn_all(t, info);
 }
 
+// A film with a second video that has no keyframe. A copy would lose all of it, and says so: but what an address gave does
+// not come again, so of that the rest is kept.
+static void test_copy_keyless(void) {
+    char p[512], q[512], one[512];
+    int64_t info[4], actual = 0, w = write_file(at(one, "one.mkv"), NAMES("matroska\0\0mpeg2video\0\0g=10\nsc_threshold=1000000000\n\0mp2\0"));
+    OPEN(w);
+    put_film(w);
+    EQ(pion_ffmpeg_writer_close(w), 0);
+    AVFormatContext *in = NULL, *out = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(pkt != NULL && avformat_open_input(&in, one, NULL, NULL) == 0 && avformat_find_stream_info(in, NULL) >= 0);
+    CHECK(avformat_alloc_output_context2(&out, NULL, NULL, at(q, "two.mkv")) >= 0);
+    for (int k = 0; k < 3; k++) { // its pictures, its sound, and the pictures again, without the keyframes
+        AVStream *st = avformat_new_stream(out, NULL);
+        CHECK(st != NULL && avcodec_parameters_copy(st->codecpar, in->streams[k % 2]->codecpar) >= 0);
+        st->codecpar->codec_tag = 0;
+        st->time_base = in->streams[k % 2]->time_base;
+    }
+    CHECK(avio_open(&out->pb, q, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
+    while (av_read_frame(in, pkt) >= 0) {
+        const int k = pkt->stream_index;
+        AVPacket *again = av_packet_clone(pkt);
+        CHECK(again != NULL);
+        again->stream_index = 2;
+        av_packet_rescale_ts(pkt, in->streams[k]->time_base, out->streams[k]->time_base);
+        av_packet_rescale_ts(again, in->streams[k]->time_base, out->streams[2]->time_base);
+        if (k == 0 && (again->flags & AV_PKT_FLAG_KEY) == 0) {
+            CHECK(av_interleaved_write_frame(out, again) >= 0);
+        }
+        CHECK(av_interleaved_write_frame(out, pkt) >= 0);
+        av_packet_free(&again);
+    }
+    CHECK(av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    avformat_close_input(&in);
+    av_packet_free(&pkt);
+    EQ(unlink(one), 0);
+    give_file(q, 8);
+    at(p, "copy.mkv");
+    for (int k = 0; k < 4; k++) {
+        const int live = k / 2, turns = k % 2;
+        int64_t h = turns ? turn_through(p, 0, PICTURES | SOUND, NAMES("\0\0" "0:0\0" "0:1\0" "0:2")) : copy_to(p);
+        if (live) {
+            const char *from = url("http", "file.any");
+            EQ(turns ? turn_from(h, from, 0, 5000, 0) : copy_from(h, from, "", "", 5000, 0), 0);
+        } else {
+            const int64_t n = (int64_t)strlen(q);
+            EQ(turns ? pion_ffmpeg_transcode_input(h, q, n, NULL, 0, 0, PION_FFMPEG_UNKNOWN, 0, NULL, 0)
+                     : pion_ffmpeg_remux_add(h, q, n, NULL, 0, 0, PION_FFMPEG_UNKNOWN, 0, &actual), 0);
+        }
+        EQ(turns ? turn_start(h, info) : copy_all(h, info), live ? 0 : PION_FFMPEG_E_COPY_KEY);
+        EQ(turns ? pion_ffmpeg_transcode_close(h) : pion_ffmpeg_remux_close(h), 0);
+        if (live) {
+            static packets_of_t copy;
+            packets_of(p, &copy);
+            CHECK(copy.n[0] == FRAMES && copy.n[1] > FRAMES);
+            EQ(unlink(p), 0);
+        }
+        CHECK(access(p, F_OK) != 0);
+    }
+    EQ(unlink(q), 0);
+}
+
 static void turned_are_gone(void) {
 #if defined(PION_FFMPEG_TESTING)
     int pion_ffmpeg_transcode_left(void);
@@ -3218,6 +3282,7 @@ int main(int argc, char **argv) {
     RUN(test_copy_bare);
     RUN(test_copy_half);
     RUN(test_copy_odd);
+    RUN(test_copy_keyless);
     RUN(test_turns);
     RUN(test_turn_broken_off);
     RUN(test_index_last);

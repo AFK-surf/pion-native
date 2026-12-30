@@ -1398,6 +1398,9 @@ static void test_transcode_refused(void) {
     }
     EQ(tc_one(in, 200, 100, (tc_out_t){.path = out}), PION_FFMPEG_E_BAD_ARG);
     EQ(tc_one(out, 0, 0, (tc_out_t){.path = out}), AVERROR(ENOENT));
+    int64_t none = pion_ffmpeg_transcode_open(1), nothing[4];
+    EQ(pion_ffmpeg_transcode_step(none, 0, nothing), PION_FFMPEG_E_STATE); // before it has any output
+    EQ(pion_ffmpeg_transcode_close(none), 0);
     static const struct {
         const char *graph;
         int32_t why;
@@ -1851,6 +1854,12 @@ static void test_transcode_copied(void) {
     tc_list(out, AVMEDIA_TYPE_VIDEO, &b);
     CHECK(s.n >= 22 && s.n <= 23 && s.level[0] == N_CUT - s.n && s.us[0] < 40000);
     CHECK(b.n == a.n - key && b.pts[0] < 0);
+    for (int i = 0; i < b.n; i++) { // the picture that is on then is shown from there on
+        if (a.pts[key + i] == 680) {
+            EQ(b.pts[i], 0);
+            b.pts[i] = b.pts[0] - a.pts[key] + 680;
+        }
+    }
     tc_same_packets(&a, key, &b, b.n, b.pts[0] - a.pts[key], __LINE__);
     // Stream-copying that edit-list MP4 again into MP4 must keep the leading hidden pictures hidden
     // in both plain and hide_before_start modes; into MKV (no edit list) it is refused (`COPY_EDITS`).
@@ -1867,8 +1876,10 @@ static void test_transcode_copied(void) {
             CHECK(s.n >= 22 && s.n <= 23 && s.level[0] == expect_first && llabs(s.us[0]) <= 1000);
             unlink(out);
         }
-        EQ(tc_one(hid_in, 0, 0, (tc_out_t){.path = at(out, "t2_hid.mkv"), .video = "copy"}), PION_FFMPEG_E_COPY_EDITS);
-        CHECK(fopen(out, "rb") == NULL);
+        for (int from_ms = 0; from_ms < 20; from_ms += 10) { // the picture that is on needs the keyframe that is hidden
+            EQ(tc_one(hid_in, from_ms, 0, (tc_out_t){.path = at(out, "t2_hid.mkv"), .video = "copy"}), PION_FFMPEG_E_COPY_EDITS);
+            CHECK(fopen(out, "rb") == NULL);
+        }
         unlink(hid_in);
 
         // Multi-edit MP4 with permanently hidden pictures between edits: crossing the seam is refused

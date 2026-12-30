@@ -1121,7 +1121,7 @@ QUICK void given(channel *c, waiter *one, int64_t v) { /* the only one that wait
 QUICK int32_t chan_sends(channel *c, int64_t v, int64_t until, task *soft, const int own, const int tasks) {
   waiter w;
   bell b = {0};
-  if (c->objects && v && !soft) pion_rc_freeze((void *)(uintptr_t)v); /* `send_via` has done that, `send` not with every type */
+  if (own != -2 && c->objects && v && !soft) pion_rc_freeze((void *)(uintptr_t)v); /* `send_via` and `chan_send_locked` have done that, `send` not with every type */
   b.own = enter_for(c, own, until == NOT_AT_ALL, tasks, 0);
   int32_t r = c->closed ? 0 : c->count < c->most ? 1 : WAITING;
   waiter *one = c->first[RECV];
@@ -1236,11 +1236,21 @@ static __attribute__((noinline)) int32_t chan_recv_mine(channel *c, int64_t *out
 /* The same in a call. */
 static __attribute__((noinline)) int32_t chan_send_inside(channel *c, int64_t v, task *soft) { return chan_sends(c, v, FOREVER, soft, 1, 1); }
 static __attribute__((noinline)) int32_t chan_recv_inside(channel *c, int64_t *out, task *soft) { return chan_recvs(c, out, FOREVER, soft, 1, 1); }
-/* Neither, by a look before: it is still to be sorted whose it is, or it is this thread's soon. And what `chan_send_shared` leaves to it. */
-static __attribute__((noinline)) int32_t chan_send_first(channel *c, int64_t v, task *soft) { return chan_sends(c, v, FOREVER, soft, 0, 1); }
-static __attribute__((noinline)) int32_t chan_recv_first(channel *c, int64_t *out, task *soft) { return chan_recvs(c, out, FOREVER, soft, 0, 1); }
-/* Everybody's, and this thread has the lock. */
+/* Neither, by a look before: it is still to be sorted whose it is, or it is this thread's soon. And what `chan_send_shared`/`chan_recv_shared` leave to it. */
+static __attribute__((noinline)) int32_t chan_send_locked(channel *c, int64_t v, task *soft);
+static __attribute__((noinline)) int32_t chan_recv_locked(channel *c, int64_t *out, task *soft);
+static __attribute__((noinline)) int32_t chan_send_first(channel *c, int64_t v, task *soft) {
+  if (c->objects && v && !soft) pion_rc_freeze((void *)(uintptr_t)v);
+  enter_locked(c, 1, 0);
+  return chan_send_locked(c, v, soft);
+}
+static __attribute__((noinline)) int32_t chan_recv_first(channel *c, int64_t *out, task *soft) {
+  enter_locked(c, 1, 1);
+  return chan_recv_locked(c, out, soft);
+}
+/* Everybody's (or already locked by `first`), and this thread has the lock. */
 static __attribute__((noinline)) int32_t chan_send_locked(channel *c, int64_t v, task *soft) { return chan_sends(c, v, FOREVER, soft, -2, 1); }
+static __attribute__((noinline)) int32_t chan_recv_locked(channel *c, int64_t *out, task *soft) { return chan_recvs(c, out, FOREVER, soft, -2, 1); }
 /* Of two that take turns one waits to take whenever the other one sends, and goes on next. That calls nobody. So whoever does it by itself, and leaves all else to
  * one of the above, saves no register for it. 0: it is something else, and nothing is done yet. */
 QUICK int hands_over(channel *c, waiter *one, int64_t v) {
@@ -1261,7 +1271,17 @@ static __attribute__((noinline)) int32_t chan_send_shared(channel *c, int64_t v,
   gate_out_near();
   return 1;
 }
-static __attribute__((noinline)) int32_t chan_recv_shared(channel *c, int64_t *out, task *soft) { return chan_recvs(c, out, FOREVER, soft, -1, 1); }
+static __attribute__((noinline)) int32_t chan_recv_wait_lock(channel *c, int64_t *out, task *soft) {
+  lock_wait(&c->mu);
+  INSIDE(1);
+  return chan_recv_locked(c, out, soft);
+}
+static __attribute__((noinline)) int32_t chan_recv_shared(channel *c, int64_t *out, task *soft) {
+  if (is_far(MY_SCHED)) return chan_recv_first(c, out, soft);
+  if (__builtin_expect(!lock_try(&c->mu), 0)) return chan_recv_wait_lock(c, out, soft);
+  INSIDE(1);
+  return chan_recv_locked(c, out, soft);
+}
 /* This thread's, or nobody's yet. What one of two that take turns wants to take is never there, so it has to wait, and `chan_recv_inside` saves the registers for
  * that. Whoever calls these has asked whether the gate `is_far`. */
 static __attribute__((noinline)) int32_t chan_send_own(channel *c, int64_t v, task *soft) {

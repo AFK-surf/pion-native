@@ -923,7 +923,7 @@ typedef struct feed {
 struct fobj {
   fobj *next;
   int64_t self, bad_at;
-  int32_t kind, send_limit, len, cap;
+  int32_t kind, send_limit, send_step, len, cap;
   feed *feeds, **end;
   uint8_t *data; /* sent bytes, or the file */
 };
@@ -1019,6 +1019,32 @@ static int64_t fake_call(io_t *io, slot *s, task *t, int32_t kind, uint8_t *p, i
     if (r != HANGS) break;
     if (deadline != FOREVER) { r = TIMED_OUT; break; } /* no real time passes in a fake */
     cv_wait(&io->cond, &io->lock);
+  }
+  mu_unlock(&io->lock);
+  return r;
+}
+/* Non-blocking send on a fake connection: never waits and never takes a cancel. */
+static int32_t fake_try_send(io_t *io, slot *s, const uint8_t *p, int32_t len) {
+  int32_t r;
+  mu_lock(&io->lock);
+  if (is_closing(s)) r = CLOSED;
+  else {
+    fobj *o = s->p;
+    if (o->send_limit >= 0 && o->len >= o->send_limit) r = -ECONNRESET;
+    else {
+      int32_t want = o->send_step >= 0 && len > o->send_step ? o->send_step : len;
+      if (want == 0) r = 0;
+      else {
+        int32_t n = o->send_limit >= 0 && o->len + (int64_t)want > o->send_limit ? o->send_limit - o->len : want;
+        int32_t old = o->len;
+        int e = fake_grow(o, (int64_t)old + n);
+        if (e) r = e;
+        else {
+          memcpy(o->data + old, p, (size_t)n);
+          r = n;
+        }
+      }
+    }
   }
   mu_unlock(&io->lock);
   return r;
@@ -4459,6 +4485,29 @@ int32_t pion_aio_send(int64_t io, int64_t c, const void *p, int32_t len, int64_t
   CALL(TRIES);
   return (int32_t)call(io, c, K_CONN, PION_AIO_SEND, (uint8_t *)(uintptr_t)p, len, 0, ms);
 }
+static int32_t try_send_call(int64_t io, int64_t h, const void *p, int32_t len) {
+  slot *s = target_of(io, h, K_CONN);
+  if (!s) return CLOSED;
+  int32_t r = INVALID;
+  if (len > 0) {
+    if (s->p) {
+      slot *si;
+      io_t *f = fake_io(io, &si);
+      r = f ? fake_try_send(f, s, p, len) : CLOSED;
+      if (si) unpin(si);
+    } else r = try_send_part(s, p, len);
+  }
+  unpin(s);
+  return r;
+}
+int32_t pion_aio_try_send(int64_t io, int64_t c, const void *p, int32_t len) {
+  CALL(NO_WAIT);
+  int32_t r = try_send_call(io, c, p, len);
+#ifdef FIBERS
+  if (t_sched) fiber_turn_spin();
+#endif
+  return r;
+}
 int32_t pion_aio_read_at(int64_t io, int64_t f, int64_t at, void *p, int32_t len) {
   CALL(TRIES);
   return (int32_t)call(io, f, K_FILE, PION_AIO_READ, p, len, at, -1);
@@ -4944,6 +4993,7 @@ static int64_t fake_new(int64_t h, int32_t slot_kind, int32_t send_limit, const 
   if (o) {
     o->end = &o->feeds;
     o->send_limit = send_limit;
+    o->send_step = -1;
     o->bad_at = bad_at;
     if (len > 0 && !(r = fake_grow(o, len))) memcpy(o->data, data, (size_t)len);
     if (!r) r = slot_new(slot_kind, h, -1, o, 0);
@@ -4959,6 +5009,17 @@ static int64_t fake_new(int64_t h, int32_t slot_kind, int32_t send_limit, const 
   return r;
 }
 int64_t pion_aio_fake_conn(int64_t io, int32_t send_limit) { return fake_new(io, K_CONN, send_limit, NULL, 0, -1); }
+int32_t pion_aio_fake_try_send_limit(int64_t h, int64_t c, int32_t limit) {
+  slot *si;
+  io_t *io = fake_io(h, &si);
+  if (!io) return CLOSED;
+  mu_lock(&io->lock);
+  fobj *o = fake_of(io, c);
+  int32_t r = o ? (o->send_step = limit, 0) : CLOSED;
+  mu_unlock(&io->lock);
+  unpin(si);
+  return r;
+}
 int64_t pion_aio_fake_listener(int64_t io) { return fake_new(io, K_LISTENER, -1, NULL, 0, -1); }
 int64_t pion_aio_fake_file(int64_t io, const void *data, int32_t len, int64_t bad_at) {
   return fake_new(io, K_FILE, -1, data, len, bad_at);

@@ -1308,6 +1308,34 @@ static void test_fork_opens(void) {
   IS(pion_aio_shutdown(io), 0);
 }
 #endif
+/* A child calling `try_send` on an inherited socket sends without blocking and never shuts down the parent's end. */
+static void test_fork_try_send(void) {
+  int64_t io = io_open(4), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  int raw;
+  int64_t c = pair(io, l, &raw);
+  pid_t pid = forks();
+  if (pid == 0) {
+    const char buf[] = "kid!";
+    int32_t r = pion_aio_try_send(io, c, buf, 4);
+    pion_aio_close(io, c);
+    _exit(r == 4 ? 0 : 1);
+  }
+  int st = 0;
+  CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+  IS(pion_aio_try_send(io, c, "dad!", 4), 4);
+  char got[8] = {0};
+  int at = 0;
+  while (at < 8) {
+    ssize_t n = get(raw, got + at, (size_t)(8 - at));
+    CHECK(n > 0);
+    at += (int)n;
+  }
+  CHECK(!memcmp(got, "kid!dad!", 8));
+  hang_up(raw);
+  pion_aio_close(io, c);
+  pion_aio_close(io, l);
+  IS(pion_aio_shutdown(io), 0);
+}
 static void test_forks(void) {
   RUN(test_fork_locks());
   RUN(test_fork_closing());
@@ -1316,6 +1344,7 @@ static void test_forks(void) {
 #endif
   RUN(test_fork_own());
   RUN(test_fork_files());
+  RUN(test_fork_try_send());
 #if !defined(__SANITIZE_THREAD__)
   RUN(test_fork_mutex());
   RUN(test_fork_called());

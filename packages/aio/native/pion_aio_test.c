@@ -503,6 +503,14 @@ static void test_handles(void) {
   pion_aio_batch_close(b);
   IS(pion_aio_shutdown(io), 0);
 }
+static void fake_try_cancel(void *p) {
+  job *j = p;
+  atomic_store(&j->step, 1);
+  while (atomic_load(&j->step) == 1) nap(1);
+  j->got[0] = pion_aio_try_send(j->io, j->a, "xy", 2);
+  j->got[1] = pion_aio_check(j->io);
+  j->got[2] = pion_aio_check(j->io);
+}
 static void test_fake(void) {
   g_name = "fake";
   int before = pion_aio_test_open_handles();
@@ -524,8 +532,34 @@ static void test_fake(void) {
   pion_aio_close(io, c);
   CHECK(!pion_aio_is_open(c));
   IS(pion_aio_recv(io, c, p, 9, -1), PION_AIO_E_CLOSED);
+  IS(pion_aio_try_send(io, c, "a", 1), PION_AIO_E_CLOSED);
   IS(pion_aio_fake_content(io, c, p, 32), 5); /* two of the second three went out before the loss */
   CHECK(!memcmp(p, "abcde", 5));
+
+  /* try_send on Fake: full (0), partial, full, send_limit (Os(104)), Invalid, Closed, cancel kept. */
+  int64_t tc0 = pion_aio_fake_conn(io, -1), tc3 = pion_aio_fake_conn(io, 5);
+  IS(pion_aio_fake_try_send_limit(io, tc0, 0), 0);
+  IS(pion_aio_fake_try_send_limit(io, tc3, 3), 0);
+  IS(pion_aio_try_send(io, tc0, "abc", 3), 0);
+  IS(pion_aio_try_send(io, tc3, "abcdef", 0), PION_AIO_E_INVALID);
+  IS(pion_aio_try_send(io, tc3, "abcdef", 6), 3);
+  IS(pion_aio_try_send(io, tc3, "defg", 4), 2);
+  IS(pion_aio_try_send(io, tc3, "g", 1), -ECONNRESET);
+  IS(pion_aio_fake_content(io, tc3, p, 32), 5);
+  CHECK(!memcmp(p, "abcde", 5));
+  job tcj = {0};
+  IS(pion_aio_group_enter(io), 0);
+  go(&tcj, io, fake_try_cancel, tc0, 0);
+  while (!atomic_load(&tcj.step)) nap(1);
+  pion_aio_task_cancel(tcj.id);
+  atomic_store(&tcj.step, 2);
+  done_with(&tcj);
+  pion_aio_group_exit();
+  IS(tcj.got[0], 0);
+  IS(tcj.got[1], PION_AIO_E_CANCELED);
+  IS(tcj.got[2], 0);
+  pion_aio_close(io, tc0);
+  pion_aio_close(io, tc3);
 
   int64_t f = pion_aio_fake_file(io, "0123456789", 10, 7);
   IS(pion_aio_size(io, f), 10);

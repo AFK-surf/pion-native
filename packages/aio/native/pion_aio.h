@@ -71,6 +71,7 @@ int64_t pion_aio_accept(int64_t io, int64_t listener, int64_t timeout_ms);
 int64_t pion_aio_connect(int64_t io, const void *host, int32_t host_len, int32_t port, int64_t timeout_ms);
 int32_t pion_aio_recv(int64_t io, int64_t conn, void *into, int32_t len, int64_t timeout_ms);
 int32_t pion_aio_send(int64_t io, int64_t conn, const void *data, int32_t len, int64_t timeout_ms);
+int32_t pion_aio_try_send(int64_t io, int64_t conn, const void *data, int32_t len);
 /* `write`: 0 no, 1 yes, 3 and nothing of what is there stays. */
 int64_t pion_aio_open_file(int64_t io, const void *path, int32_t path_len, int32_t direct, int32_t write);
 int64_t pion_aio_size(int64_t io, int64_t file);
@@ -123,6 +124,7 @@ void pion_aio_batch_close(int64_t batch);
 
 int64_t pion_aio_fake_open(const void *order, int32_t count, int32_t tasks);
 int64_t pion_aio_fake_conn(int64_t io, int32_t send_limit);
+int32_t pion_aio_fake_try_send_limit(int64_t io, int64_t conn, int32_t limit);
 /* kind 0: data, 1: fails with `err`, 2: hangs */
 int32_t pion_aio_fake_feed(int64_t io, int64_t conn, int32_t kind, const void *data, int32_t len, int32_t err);
 int64_t pion_aio_fake_listener(int64_t io);

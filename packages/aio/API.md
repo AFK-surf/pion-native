@@ -442,6 +442,31 @@ Sends all of that part. Several tasks may send on one connection at once: each p
 - **Errors**: `Invalid` (the part is empty or outside of `data`), `Closed`, `Canceled`, `TimedOut`, `Os` (32 or 104: the peer is gone; 32 also: nothing can be sent here any more; 105, only on macOS: the system had no memory for all of it, and nothing can be sent here any more).
 - **Buffer**: `data` stays yours. It is read before the call returns, never after.
 
+### `Io::try_send`
+
+```pion
+pub fn Io::try_send(
+  self : Io,
+  c : Conn,
+  data : Bytes,
+  from~ : Int = 0,
+  len~ : Int = -1,
+) -> Result[Int, IoError]
+```
+
+Sends as much of `data` (from `from`, `len` bytes, or to the end when `len < 0`) as fits right now, without waiting. Returns how many bytes of this call went out: `Ok(0)` when another task is sending on `c` or the system has no room.
+
+Never leaves the unsent rest in the connection: when `Ok(n)` has `n < len`, the caller owns the remaining bytes. On one connection, `try_send` together with queuing any remainder must sit under one lock or run from one writer, and must not be called while a slow-writer queue is non-empty, or bytes will interleave or reorder.
+
+When a canceled or timed-out `send` left bytes on `c` and nobody is sending, `try_send` sends those first and counts only its own bytes in the returned `Ok(n)` (`Ok(0)` if the room only held part or all of what was left).
+
+Never consumes a pending cancel: the next waiting call still reports `Canceled` once. Yields to sibling tasks on the same thread so a tight loop does not starve them. A `Batch` does not wait for these: send on a connection with one or the other.
+
+
+
+- **Errors**: `Invalid` (the part is empty or outside of `data`), `Closed` (`c` or the `Io` was closed), `Os` (32 or 104: the peer is gone; 32 also: nothing can be sent here any more; 105, only on macOS: the system had no memory for all of it, and nothing can be sent here any more; or another system error).
+- **Buffer**: `data` stays yours. It is read before the call returns, never after.
+
 ### `Io::open_file`
 
 ```pion
@@ -1187,10 +1212,10 @@ The `Io` to hand to the code under test.
 ### `Fake::conn`
 
 ```pion
-pub fn Fake::conn(self : Fake, incoming : Array[Feed], send_limit~ : Int = -1) -> Conn
+pub fn Fake::conn(self : Fake, incoming : Array[Feed], send_limit~ : Int = -1, try_send_limit~ : Int = -1) -> Conn
 ```
 
-Each `recv` takes from the next piece only (short reads); after the last one the peer has finished. Sending fails with a lost connection after `send_limit` bytes.
+Each `recv` takes from the next piece only (short reads); after the last one the peer has finished. Sending fails with a lost connection after `send_limit` bytes. `try_send_limit`: at most so many bytes per `try_send` while `send_limit` allows (0: `Ok(0)` until `send_limit` is reached, then `Os(104)`; negative: unlimited).
 
 ### `Fake::listener`
 

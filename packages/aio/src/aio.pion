@@ -28,6 +28,7 @@ extern "C" fn pion_aio_accept(io : Int64, listener : Int64, timeout_ms : Int64) 
 extern "C" fn pion_aio_connect(io : Int64, host : Ptr, host_len : Int, port : Int, timeout_ms : Int64) -> Int64
 extern "C" fn pion_aio_recv(io : Int64, conn : Int64, into : Ptr, len : Int, timeout_ms : Int64) -> Int
 extern "C" fn pion_aio_send(io : Int64, conn : Int64, data : Ptr, len : Int, timeout_ms : Int64) -> Int
+extern "C" fn pion_aio_try_send(io : Int64, conn : Int64, data : Ptr, len : Int) -> Int
 extern "C" fn pion_aio_open_file(io : Int64, path : Ptr, path_len : Int, direct : Int, write : Int) -> Int64
 extern "C" fn pion_aio_size(io : Int64, file : Int64) -> Int64
 extern "C" fn pion_aio_blocking(run : Ptr, cell : Ptr) -> Unit
@@ -74,6 +75,7 @@ extern "C" fn pion_aio_batch_wait(batch : Int64, done : Ptr, max : Int, timeout_
 extern "C" fn pion_aio_batch_close(batch : Int64) -> Unit
 extern "C" fn pion_aio_fake_open(order : Ptr, count : Int, tasks : Int) -> Int64
 extern "C" fn pion_aio_fake_conn(io : Int64, send_limit : Int) -> Int64
+extern "C" fn pion_aio_fake_try_send_limit(io : Int64, conn : Int64, limit : Int) -> Int
 extern "C" fn pion_aio_fake_feed(io : Int64, conn : Int64, kind : Int, data : Ptr, len : Int, err : Int) -> Int
 extern "C" fn pion_aio_fake_listener(io : Int64) -> Int64
 extern "C" fn pion_aio_fake_client(io : Int64, listener : Int64, conn : Int64, err : Int) -> Int
@@ -756,6 +758,39 @@ pub fn Io::send(
   let _ = data.length()
   let _ = c.h
   nothing(r)
+}
+
+/// Sends as much of `data` (from `from`, `len` bytes, or to the end when `len < 0`) as fits right now, without waiting.
+/// Returns how many bytes of this call went out: `Ok(0)` when another task is sending on `c` or the system has no room.
+///
+/// Never leaves the unsent rest in the connection: when `Ok(n)` has `n < len`, the caller owns the remaining bytes.
+/// On one connection, `try_send` together with queuing any remainder must sit under one lock or run from one writer,
+/// and must not be called while a slow-writer queue is non-empty, or bytes will interleave or reorder.
+///
+/// When a canceled or timed-out `send` left bytes on `c` and nobody is sending, `try_send` sends those first and
+/// counts only its own bytes in the returned `Ok(n)` (`Ok(0)` if the room only held part or all of what was left).
+///
+/// Never consumes a pending cancel: the next waiting call still reports `Canceled` once.
+/// Yields to sibling tasks on the same thread so a tight loop does not starve them.
+/// A `Batch` does not wait for these: send on a connection with one or the other.
+///
+/// Errors: `Invalid` (the part is empty or outside of `data`), `Closed` (`c` or the `Io` was closed), `Os` (32 or 104: the peer is gone; 32 also: nothing can be sent here any more; 105, only on macOS: the system had no memory for all of it, and nothing can be sent here any more; or another system error).
+/// Buffer: `data` stays yours. It is read before the call returns, never after.
+pub fn Io::try_send(
+  self : Io,
+  c : Conn,
+  data : Bytes,
+  from~ : Int = 0,
+  len~ : Int = -1,
+) -> Result[Int, IoError] {
+  let n = part(data.length(), from, len)
+  if n <= 0 {
+    return Err(Invalid)
+  }
+  let r = unsafe { pion_aio_try_send(self.h, c.h, ptr_offset(bytes_data_ptr(data), from.to_int64()), n) }
+  let _ = data.length()
+  let _ = c.h
+  count(r)
 }
 
 /// Opens a file for reading. `write`: also for writing, and created when missing; what is in the file stays, so one that
@@ -1624,8 +1659,12 @@ fn scripted(what : String, h : Int64) -> Int64 {
 
 /// Each `recv` takes from the next piece only (short reads); after the last one the peer has finished.
 /// Sending fails with a lost connection after `send_limit` bytes.
-pub fn Fake::conn(self : Fake, incoming : Array[Feed], send_limit~ : Int = -1) -> Conn {
+/// `try_send_limit`: at most so many bytes per `try_send` while `send_limit` allows (0: `Ok(0)` until `send_limit` is reached, then `Os(104)`; negative: unlimited).
+pub fn Fake::conn(self : Fake, incoming : Array[Feed], send_limit~ : Int = -1, try_send_limit~ : Int = -1) -> Conn {
   let h = scripted("conn", unsafe { pion_aio_fake_conn(self.io.h, send_limit) })
+  if try_send_limit >= 0 {
+    let _ = scripted("conn", unsafe { pion_aio_fake_try_send_limit(self.io.h, h, try_send_limit) }.to_int64())
+  }
   for f in incoming {
     let none = Bytes::new(0)
     let (kind, data, err) = match f {

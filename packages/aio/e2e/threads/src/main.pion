@@ -890,16 +890,22 @@ fn network(io : aio::Io) -> Unit {
   expect(must(io.peer_address(s), "peer s") == must(io.local_address(c), "local c"), "both ends of the other")
   expect(must(io.peer_address(c), "peer").port() == must(io.port(l), "port"), "its port")
   must(io.send(c, "question".to_bytes()), "send")
+  let extra = "!".to_bytes()
+  refused(io.try_send(c, "".to_bytes()), aio::IoError::Invalid, "try_send empty")
+  expect(must(io.try_send(c, extra), "try_send") == 1, "try_send one byte")
   must(io.shutdown_send(c), "shutdown_send")
   let room = Bytes::new(64)
   let mut got = 0
   while must(io.recv(s, room, from=got), "recv") is n && n > 0 {
     got = got + n
   }
-  expect(got == 8, "all that was sent")
+  expect(got == 9, "all that was sent")
   must(io.send(s, "answer".to_bytes()), "the other way is open")
   expect(must(io.recv(c, room), "the answer") == 6, "the answer")
   os(io.send(c, "more".to_bytes()), 32, "send after shutdown_send")
+  os(io.try_send(c, "more".to_bytes()), 32, "try_send after shutdown_send")
+  io.close(c)
+  refused(io.try_send(c, "x".to_bytes()), aio::IoError::Closed, "try_send after close")
 
   let a = must(io.bind("127.0.0.1", 0), "bind")
   let b = must(io.bind("::", 0), "bind six")

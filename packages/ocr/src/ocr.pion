@@ -1,0 +1,420 @@
+// Offline OCR bridge over static ncnn CPU + PP-OCRv5 Mobile FP16 (engine/).
+//
+// Handles are checked against a 47-bit generation table in the C11 bridge. An `Engine`
+// closes automatically when dropped (`pion_ocr_own`). All argmax + CTC decoding happens
+// in C/C++ so raw logit tensors never cross the FFI boundary.
+
+extern "C" fn pion_ocr_default_threads() -> Int
+extern "C" fn pion_ocr_check_pack(path : Ptr, len : Int64, expected_sha256 : Ptr, expected_sha256_len : Int64, expected_bytes : Int64) -> Int
+extern "C" fn pion_ocr_check_file_sha256(path : Ptr, len : Int64, expected_sha256 : Ptr, expected_sha256_len : Int64, expected_bytes : Int64) -> Int
+extern "C" fn pion_ocr_open_pack(path : Ptr, len : Int64, threads : Int) -> Int64
+extern "C" fn pion_ocr_open_files(
+  det_param : Ptr,
+  det_param_len : Int64,
+  det_bin : Ptr,
+  det_bin_len : Int64,
+  rec_param : Ptr,
+  rec_param_len : Int64,
+  rec_bin : Ptr,
+  rec_bin_len : Int64,
+  dict : Ptr,
+  dict_len : Int64,
+  threads : Int,
+) -> Int64
+extern "C" fn pion_ocr_cancel(h : Int64) -> Int
+extern "C" fn pion_ocr_reset_cancel(h : Int64) -> Int
+extern "C" fn pion_ocr_close(h : Int64) -> Int
+extern "C" fn pion_ocr_run_det(
+  h : Int64,
+  pixels : Ptr,
+  pixels_len : Int64,
+  width : Int,
+  height : Int,
+  channels : Int,
+  max_side_len : Int,
+  should_stop : Ptr,
+  stop_ctx : Ptr,
+  out_boxes : Ptr,
+  out_count : Ptr,
+) -> Int
+extern "C" fn pion_ocr_run_rec_argmax(
+  h : Int64,
+  pixels : Ptr,
+  pixels_len : Int64,
+  width : Int,
+  height : Int,
+  channels : Int,
+  x0 : Int,
+  y0 : Int,
+  x1 : Int,
+  y1 : Int,
+  vertical_mode : Int,
+  should_stop : Ptr,
+  stop_ctx : Ptr,
+  out_text : Ptr,
+  out_len : Ptr,
+  out_score : Ptr,
+) -> Int
+extern "C" fn pion_ocr_free(p : Ptr) -> Unit
+extern "C" fn pion_ocr_own(h : Int64, out : Ptr) -> Unit
+
+/// Maximum total pixels accepted by `run_det` and `run_rec_argmax` (64 MP bomb guard).
+pub let MAX_PIXELS : Int64 = 67108864L
+
+/// Maximum single line crop width forwarded to the recognition model (px). Wider lines are sliced.
+pub let MAX_LINE_WIDTH : Int = 1600
+
+#derive(Eq)
+pub enum OcrError {
+  InvalidArg
+  Closed
+  BadHandle
+  Unsupported
+  NoMemory
+  TableFull
+  Internal
+  NoFile
+  NotAModel
+  Damaged
+  ImageTooLarge
+  Engine
+  Cancelled
+  Other(Int)
+}
+
+pub fn OcrError::status(self : OcrError) -> Int {
+  match self {
+    InvalidArg => -1
+    Closed => -2
+    BadHandle => -3
+    Unsupported => -4
+    NoMemory => -5
+    TableFull => -6
+    Internal => -7
+    NoFile => -8
+    NotAModel => -9
+    Damaged => -10
+    ImageTooLarge => -11
+    Engine => -12
+    Cancelled => -13
+    Other(rc) => rc
+  }
+}
+
+fn error_of(rc : Int) -> OcrError {
+  match rc {
+    -1 => OcrError::InvalidArg
+    -2 => OcrError::Closed
+    -3 => OcrError::BadHandle
+    -4 => OcrError::Unsupported
+    -5 => OcrError::NoMemory
+    -6 => OcrError::TableFull
+    -7 => OcrError::Internal
+    -8 => OcrError::NoFile
+    -9 => OcrError::NotAModel
+    -10 => OcrError::Damaged
+    -11 => OcrError::ImageTooLarge
+    -12 => OcrError::Engine
+    -13 => OcrError::Cancelled
+    _ => OcrError::Other(rc)
+  }
+}
+
+pub fn OcrError::message(self : OcrError) -> String {
+  match self {
+    InvalidArg => "invalid argument"
+    Closed => "engine is being closed"
+    BadHandle => "engine handle was closed"
+    Unsupported => "engine library ABI mismatch"
+    NoMemory => "out of memory"
+    TableFull => "too many OCR engines are open"
+    Internal => "internal OCR bridge error"
+    NoFile => "model file does not exist or cannot be read"
+    NotAModel => "file is not a valid POCR0001 model pack"
+    Damaged => "model pack is truncated or failed integrity check"
+    ImageTooLarge => "image exceeds the 64 MP safety limit"
+    Engine => "OCR engine execution failed"
+    Cancelled => "OCR operation cancelled"
+    Other(rc) => "OCR error \{rc}"
+  }
+}
+
+fn done(rc : Int) -> Result[Unit, OcrError] {
+  if rc < 0 { Err(error_of(rc)) } else { Ok(()) }
+}
+
+fn taken[T](x : Option[T]) -> T {
+  match x {
+    Some(v) => v
+    None => panic("ocr: handle without an owned value")
+  }
+}
+
+/// Recommended CPU thread count (half of online cores, clamped to 1..4).
+pub fn default_threads() -> Int {
+  unsafe { pion_ocr_default_threads() }
+}
+
+/// Validates a `.pocr` single-file model pack (magic, segment lengths, optional byte size & SHA-256).
+pub fn check_pack(
+  path : String,
+  expected_sha256 : String = "",
+  expected_bytes : Int64 = 0L,
+) -> Result[Unit, OcrError] {
+  let rc = unsafe {
+    pion_ocr_check_pack(
+      str_data_ptr(path),
+      path.length().to_int64(),
+      str_data_ptr(expected_sha256),
+      expected_sha256.length().to_int64(),
+      expected_bytes,
+    )
+  }
+  let _ = path.length() + expected_sha256.length()
+  done(rc)
+}
+
+/// Validates any file against an expected lowercase hex SHA-256 and optional exact byte length.
+pub fn check_file_sha256(
+  path : String,
+  expected_sha256 : String,
+  expected_bytes : Int64 = 0L,
+) -> Result[Unit, OcrError] {
+  let rc = unsafe {
+    pion_ocr_check_file_sha256(
+      str_data_ptr(path),
+      path.length().to_int64(),
+      str_data_ptr(expected_sha256),
+      expected_sha256.length().to_int64(),
+      expected_bytes,
+    )
+  }
+  let _ = path.length() + expected_sha256.length()
+  done(rc)
+}
+
+/// Orientation handling for `run_rec_argmax`.
+#derive(Eq)
+pub enum OrientMode {
+  /// Automatically rotates 90 degrees CCW when `height / width >= 1.5`.
+  Auto
+  /// Always treat crop as horizontal.
+  Horizontal
+  /// Always rotate crop 90 degrees CCW before recognition.
+  Vertical
+}
+
+fn orient_to_int(mode : OrientMode) -> Int {
+  match mode {
+    Auto => -1
+    Horizontal => 0
+    Vertical => 1
+  }
+}
+
+/// A detected text box in pixel coordinates, sorted in reading order.
+pub val struct TextBox {
+  pub x0 : Int
+  pub y0 : Int
+  pub x1 : Int
+  pub y1 : Int
+  pub score : Double
+  pub is_vertical : Bool
+}
+
+/// Recognition result decoded in C/C++ (UTF-8 text + mean confidence).
+pub val struct RecResult {
+  pub text : String
+  pub score : Double
+}
+
+/// An opened OCR engine instance. `Send`; closes automatically when dropped.
+#derive(Eq)
+pub struct Engine {
+  priv h : Int64
+}
+
+/// Opens an OCR engine from a single `.pocr` model pack file.
+pub fn Engine::open_pack(path : String, threads : Int = 0) -> Result[Engine, OcrError] {
+  let h = unsafe { pion_ocr_open_pack(str_data_ptr(path), path.length().to_int64(), threads) }
+  let _ = path.length()
+  if h < 0L {
+    return Err(error_of(h.to_int()))
+  }
+  let out : Array[Option[Engine]] = [None]
+  unsafe { pion_ocr_own(h, array_data_ptr(out)) }
+  Ok(taken(out[0]))
+}
+
+/// Opens an OCR engine from 5 separate model files (`det.param`, `det.bin`, `rec.param`, `rec.bin`, `dict.txt`).
+pub fn Engine::open_files(
+  det_param : String,
+  det_bin : String,
+  rec_param : String,
+  rec_bin : String,
+  dict : String,
+  threads : Int = 0,
+) -> Result[Engine, OcrError] {
+  let h = unsafe {
+    pion_ocr_open_files(
+      str_data_ptr(det_param),
+      det_param.length().to_int64(),
+      str_data_ptr(det_bin),
+      det_bin.length().to_int64(),
+      str_data_ptr(rec_param),
+      rec_param.length().to_int64(),
+      str_data_ptr(rec_bin),
+      rec_bin.length().to_int64(),
+      str_data_ptr(dict),
+      dict.length().to_int64(),
+      threads,
+    )
+  }
+  let _ = det_param.length() + det_bin.length() + rec_param.length() + rec_bin.length() + dict.length()
+  if h < 0L {
+    return Err(error_of(h.to_int()))
+  }
+  let out : Array[Option[Engine]] = [None]
+  unsafe { pion_ocr_own(h, array_data_ptr(out)) }
+  Ok(taken(out[0]))
+}
+
+/// Signals cancellation for the current or upcoming `run_det` / `run_rec_argmax` call.
+pub fn Engine::cancel(self : Engine) -> Result[Unit, OcrError] {
+  let rc = unsafe { pion_ocr_cancel(self.h) }
+  let _ = self.h
+  done(rc)
+}
+
+/// Clears the cancellation flag so subsequent calls on this engine can proceed.
+pub fn Engine::reset_cancel(self : Engine) -> Result[Unit, OcrError] {
+  let rc = unsafe { pion_ocr_reset_cancel(self.h) }
+  let _ = self.h
+  done(rc)
+}
+
+/// Explicitly closes the engine and drains any in-flight call.
+pub fn Engine::close(self : Engine) -> Result[Unit, OcrError] {
+  let rc = unsafe { pion_ocr_close(self.h) }
+  let _ = self.h
+  done(rc)
+}
+
+/// Runs text detection on a compact `width * height * channels` (3=RGB or 4=RGBA) pixel buffer.
+pub fn Engine::run_det(
+  self : Engine,
+  pixels : Bytes,
+  width : Int,
+  height : Int,
+  channels : Int,
+  max_side_len : Int = 960,
+) -> Result[Array[TextBox], OcrError] {
+  unsafe {
+    let out_buf = ptr_alloc(16L)
+    ptr_write_ptr(out_buf, 0L, ptr_null())
+    ptr_write_i32(out_buf, 8L, 0)
+    let rc = pion_ocr_run_det(
+      self.h,
+      bytes_data_ptr(pixels),
+      pixels.length().to_int64(),
+      width,
+      height,
+      channels,
+      max_side_len,
+      ptr_null(),
+      ptr_null(),
+      out_buf,
+      ptr_offset(out_buf, 8L),
+    )
+    let _ = pixels.length()
+    let _ = self.h
+    let result = if rc < 0 {
+      Err(error_of(rc))
+    } else {
+      let raw = ptr_read_ptr(out_buf, 0L)
+      let count = ptr_read_i32(out_buf, 8L)
+      let boxes : Array[TextBox] = []
+      let mut i = 0
+      while i < count {
+        let base = i.to_int64() * 24L
+        boxes.push(
+          TextBox::{
+            x0: ptr_read_i32(raw, base),
+            y0: ptr_read_i32(raw, base + 4L),
+            x1: ptr_read_i32(raw, base + 8L),
+            y1: ptr_read_i32(raw, base + 12L),
+            score: ptr_read_f32(raw, base + 16L),
+            is_vertical: ptr_read_i32(raw, base + 20L) != 0,
+          },
+        )
+        i = i + 1
+      }
+      if count > 0 {
+        pion_ocr_free(raw)
+      }
+      Ok(boxes)
+    }
+    ptr_free(out_buf)
+    result
+  }
+}
+
+/// Runs recognition on crop `[x0, y0, x1, y1)` of a compact pixel buffer.
+/// Vertical boxes (`h / w >= 1.5` in `Auto` mode) are rotated 90 deg CCW and lines wider than
+/// 1600 px are automatically sliced inside the C11 bridge.
+pub fn Engine::run_rec_argmax(
+  self : Engine,
+  pixels : Bytes,
+  width : Int,
+  height : Int,
+  channels : Int,
+  x0 : Int,
+  y0 : Int,
+  x1 : Int,
+  y1 : Int,
+  orient : OrientMode = OrientMode::Auto,
+) -> Result[RecResult, OcrError] {
+  unsafe {
+    let out_buf = ptr_alloc(24L)
+    ptr_write_ptr(out_buf, 0L, ptr_null())
+    ptr_write_i64(out_buf, 8L, 0L)
+    ptr_write_f32(out_buf, 16L, 0.0)
+    let rc = pion_ocr_run_rec_argmax(
+      self.h,
+      bytes_data_ptr(pixels),
+      pixels.length().to_int64(),
+      width,
+      height,
+      channels,
+      x0,
+      y0,
+      x1,
+      y1,
+      orient_to_int(orient),
+      ptr_null(),
+      ptr_null(),
+      out_buf,
+      ptr_offset(out_buf, 8L),
+      ptr_offset(out_buf, 16L),
+    )
+    let _ = pixels.length()
+    let _ = self.h
+    let result = if rc < 0 {
+      Err(error_of(rc))
+    } else {
+      let text_ptr = ptr_read_ptr(out_buf, 0L)
+      let text_len = ptr_read_i64(out_buf, 8L)
+      let score = ptr_read_f32(out_buf, 16L)
+      // C bridge rejects embedded NUL bytes and guarantees NUL termination at text_len.
+      let text = cstr_to_str(text_ptr)
+      pion_ocr_free(text_ptr)
+      if text_len < 0L || text.length().to_int64() != text_len {
+        Err(OcrError::Engine)
+      } else {
+        Ok(RecResult::{ text, score })
+      }
+    }
+    ptr_free(out_buf)
+    result
+  }
+}

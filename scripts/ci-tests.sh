@@ -125,6 +125,7 @@ check_fmt() {
     ok_json "$PIONC" fmt --check --json packages/ffmpeg_devices &&
     ok_json "$PIONC" fmt --check --json packages/ffmpeg_player &&
     ok_json "$PIONC" fmt --check --json packages/whisper &&
+    ok_json "$PIONC" fmt --check --json packages/ocr &&
     ok_json "$PIONC" fmt --check --json packages/audio_stems &&
     ok_json "$PIONC" fmt --check --json examples/player
 }
@@ -152,6 +153,7 @@ check() {
       ok_json "$PIONC" check --json packages/whisper/e2e/hear &&
       ok_json "$PIONC" check --json packages/whisper/e2e/download &&
       ok_json "$PIONC" check --json packages/whisper/e2e/start &&
+      ok_json "$PIONC" check --json packages/ocr &&
       ok_json "$PIONC" check --json packages/audio_stems &&
       ok_json "$PIONC" check --target wasm32 --json packages/gpu &&
       ok_json "$PIONC" check --target wasm32 --json packages/gpu/wasm_smoke
@@ -687,6 +689,7 @@ start win_ops "$PIONC" run packages/win_ops/e2e/threads
 if [ "$(uname -s)" = Linux ]; then
   start clocked clocked
   start audio_stems no_failed "$PIONC" test --json packages/audio_stems
+  start ocr no_failed "$PIONC" test --json packages/ocr
   start prune_tmp python3 -B scripts/test_prune_tmp_branches.py
   start prune_cache python3 -B scripts/test_prune_actions_cache.py
 fi

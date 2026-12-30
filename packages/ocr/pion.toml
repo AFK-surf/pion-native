@@ -1,0 +1,39 @@
+[package]
+name = "ocr"
+version = "0.1.0"
+license = "MIT"
+description = "Offline cross-platform OCR over static ncnn CPU and PP-OCRv5 Mobile FP16: C-side argmax/CTC, 64 MP bomb guard, vertical CCW rotation, <=1600 px line slicing, and verified single-pack downloads"
+
+[dependencies]
+fetch = { std = true }
+fs = { std = true }
+ioerr = { std = true }
+os = { std = true }
+
+# -O2 because the C11 bridge hashes model packs and crops/rotates pixel buffers.
+[link.linux]
+c_sources = ["native/pion_ocr.c"]
+cc_flags = ["-O2"]
+libs = ["pthread"]
+
+[link.macos]
+c_sources = ["native/pion_ocr.c"]
+cc_flags = ["-O2"]
+
+[link.ios]
+c_sources = ["native/pion_ocr.c"]
+cc_flags = ["-O2"]
+
+[link.android]
+c_sources = ["native/pion_ocr.c"]
+cc_flags = ["-O2"]
+
+[link.windows]
+c_sources = ["native/pion_ocr.c"]
+cc_flags = ["-O2"]
+
+# CI and unit tests link the deterministic fake engine with zero weight downloads.
+# Applications linking the real static engine add `libocr_engine.a` built by `engine/build.sh`
+# (and once prebuilt archives are published, `[prebuilt.default.*]` entries matching `engine/prebuilt.tsv`).
+[link.test]
+c_sources = ["native/pion_ocr_fake.c"]

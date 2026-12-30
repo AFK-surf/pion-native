@@ -1,0 +1,393 @@
+// On-demand single-pack HTTPS download with .part resume, exact byte-length & SHA-256 verification,
+// and atomic rename (modeled 1:1 after packages/whisper/src/download.pion).
+//
+// A pack downloads into `<file>.part`, resumes on disconnect, is verified by exact byte length and
+// SHA-256 before atomic rename to `<file>`, and is deleted on integrity mismatch. One caller writes
+// at a time via `<file>.lock`.
+
+import "fetch"
+import "fs"
+import "ioerr"
+import "os"
+
+/// Manifest of a single fixed OCR model pack (`.pocr`).
+pub val struct ModelPack {
+  /// Immutable version identifier (e.g. `"ppocrv5-mobile-fp16-v1"`).
+  pub version : String
+  /// File name stored inside the cache directory.
+  pub filename : String
+  /// Pinned HTTPS URL for the single `.pocr` archive (empty until hosted release URL is confirmed).
+  pub url : String
+  /// Exact byte length of the `.pocr` archive.
+  pub bytes : Int64
+  /// Lowercase 64-character hex SHA-256 digest of the `.pocr` archive.
+  pub sha256 : String
+}
+
+/// Default PP-OCRv5 Mobile FP16 single-pack manifest.
+/// NOTE: `url`, `bytes`, and `sha256` remain empty until the hosted release artifact URL is confirmed
+/// and pinned (no fabricated URLs or checksums).
+pub fn default_pack() -> ModelPack {
+  ModelPack::{
+    version: "ppocrv5-mobile-fp16-v1",
+    filename: "ppocrv5-mobile-fp16-v1.pocr",
+    url: "",
+    bytes: 0L,
+    sha256: "",
+  }
+}
+
+#derive(Eq)
+pub enum DownloadError {
+  /// The model pack manifest has no hosted URL, byte length, or valid 64-hex SHA-256 configured.
+  Unconfigured
+  /// Network error or offline environment. Partial bytes in `.part` are kept for resume.
+  Network(String)
+  /// Server returned an unexpected HTTP status (e.g. 404).
+  Refused(Int)
+  /// Local filesystem error (permissions, disk full, invalid path, or concurrent lock).
+  Disk(String)
+  /// Downloaded `.part` failed exact byte length or SHA-256 verification and was deleted.
+  Damaged
+  /// Cancelled via `stop`. Partial bytes are kept for resume.
+  Cancelled
+}
+
+pub fn DownloadError::message(self : DownloadError) -> String {
+  match self {
+    Unconfigured => "OCR model pack download URL and checksum are not configured yet"
+    Network(why) => "offline or network error while downloading OCR model: " + why
+    Refused(status) => "server refused OCR model download with HTTP status \{status}"
+    Disk(why) => "could not store OCR model pack: " + why
+    Damaged => "downloaded OCR model pack failed SHA-256 verification"
+    Cancelled => "OCR model download cancelled"
+  }
+}
+
+struct Place {
+  dir : String
+  file : String
+}
+
+fn disk(e : ioerr::IoError) -> DownloadError {
+  DownloadError::Disk(e.message)
+}
+
+fn stored[T](r : Result[T, ioerr::IoError]) -> Result[T, DownloadError] {
+  match r {
+    Ok(x) => Ok(x)
+    Err(e) => Err(disk(e))
+  }
+}
+
+fn is_valid_hex64(s : String) -> Bool {
+  if s.length() != 64 {
+    return false
+  }
+  let mut i = 0
+  while i < 64 {
+    let b = s[i]
+    let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+    if !ok {
+      return false
+    }
+    i = i + 1
+  }
+  true
+}
+
+fn validate_pack(pack : ModelPack) -> Result[Unit, DownloadError] {
+  if pack.filename == "" || pack.url == "" || pack.bytes <= 0L || !is_valid_hex64(pack.sha256) {
+    return Err(DownloadError::Unconfigured)
+  }
+  Ok(())
+}
+
+fn resolve_place(world : World, pack : ModelPack, dir : String) -> Result[Place, DownloadError] {
+  let root = if dir == "" { fs::join(stored(os::cache_dir(world))?, "pion-ocr") } else { dir }
+  Ok(Place::{ dir: root, file: fs::join(root, pack.filename) })
+}
+
+fn length_in(found : Result[fs::Metadata, ioerr::IoError], path : String) -> Result[Int64, DownloadError] {
+  match found {
+    Ok(m) => if m.kind == fs::FileKind::File { Ok(m.size) } else { Err(DownloadError::Disk(path + " is not a regular file")) }
+    Err(e) => if ioerr::is_not_found(e) { Ok(0L) } else { Err(disk(e)) }
+  }
+}
+
+fn length_of(world : World, path : String) -> Result[Int64, DownloadError] {
+  length_in(fs::stat(world, path), path)
+}
+
+fn length_of_part(world : World, path : String) -> Result[Int64, DownloadError] {
+  length_in(fs::lstat(world, path), path)
+}
+
+fn remove_if_exists(world : World, path : String) -> Result[Unit, DownloadError] {
+  match fs::remove_file(world, path) {
+    Ok(_) => Ok(())
+    Err(e) => if ioerr::is_not_found(e) { Ok(()) } else { Err(disk(e)) }
+  }
+}
+
+fn is_over(stop : Option[fetch::Abort]) -> Bool {
+  match stop {
+    Some(a) => fetch::abort_is_cancelled(a)
+    None => false
+  }
+}
+
+fn open_lock(world : World, p : Place) -> Result[fs::File, DownloadError] {
+  stored(fs::open(world, p.file + ".lock", fs::OpenOptions::{ ..fs::open_options(), write: true, create: true, nofollow: true }))
+}
+
+/// Verifies `<part_path>` against exact `expected_bytes` and lowercase hex `expected_sha256`,
+/// then atomically renames it to `<final_path>`. Deletes `<part_path>` and returns `Damaged` on mismatch.
+pub fn verify_and_commit_part(
+  world : World,
+  part_path : String,
+  final_path : String,
+  expected_sha256 : String,
+  expected_bytes : Int64,
+) -> Result[Unit, DownloadError] {
+  if expected_bytes <= 0L || !is_valid_hex64(expected_sha256) {
+    return Err(DownloadError::Unconfigured)
+  }
+  match check_file_sha256(part_path, expected_sha256, expected_bytes=expected_bytes) {
+    Ok(_) => stored(fs::rename(world, part_path, final_path))
+    Err(Damaged) | Err(NotAModel) => {
+      remove_if_exists(world, part_path)?
+      Err(DownloadError::Damaged)
+    }
+    Err(e) => Err(DownloadError::Disk(e.message()))
+  }
+}
+
+/// Returns true only when `path` exists as a regular file with exact `pack.bytes` AND matching SHA-256.
+fn is_verified_file(world : World, path : String, pack : ModelPack) -> Result[Bool, DownloadError] {
+  if length_of(world, path)? != pack.bytes {
+    return Ok(false)
+  }
+  match check_file_sha256(path, pack.sha256, expected_bytes=pack.bytes) {
+    Ok(_) => Ok(true)
+    Err(Damaged) | Err(NotAModel) | Err(NoFile) => Ok(false)
+    Err(e) => Err(DownloadError::Disk(e.message()))
+  }
+}
+
+/// Remaining bytes to download (0 only if already present locally with matching byte length AND SHA-256).
+/// A full-length `.part` whose SHA-256 does not match is treated as corrupt and reports the full size.
+/// Touches no network.
+pub fn pack_download_size(world : World, pack : ModelPack, dir : String = "") -> Result[Int64, DownloadError] {
+  validate_pack(pack)?
+  let p = resolve_place(world, pack, dir)?
+  if is_verified_file(world, p.file, pack)? {
+    return Ok(0L)
+  }
+  let part = p.file + ".part"
+  let have = length_of_part(world, part)?
+  if have > pack.bytes {
+    return Ok(pack.bytes)
+  }
+  if have == pack.bytes {
+    return Ok(if is_verified_file(world, part, pack)? { 0L } else { pack.bytes })
+  }
+  Ok(pack.bytes - have)
+}
+
+/// Downloads `pack` on demand into `dir` (default: `<cache_dir>/pion-ocr`), verifying exact byte length
+/// and SHA-256 on both existing cached files and `.part` before atomic rename.
+pub fn download_pack(
+  world : World,
+  pack : ModelPack,
+  dir : String = "",
+  on_progress : (Int64, Int64) -> Unit = fn(_ : Int64, _ : Int64) -> Unit { () },
+  stop : Option[fetch::Abort] = None,
+) -> Result[String, DownloadError] {
+  validate_pack(pack)?
+  let p = resolve_place(world, pack, dir)?
+  if is_verified_file(world, p.file, pack)? {
+    return Ok(p.file)
+  }
+  if !fs_mkdir_p(world, p.dir) {
+    return Err(DownloadError::Disk("cannot create folder " + p.dir))
+  }
+  let lock = open_lock(world, p)?
+  let got = load_pack(world, p, pack, lock, on_progress, stop)
+  let _ = fs::close(world, lock)
+  got?
+  Ok(p.file)
+}
+
+/// Deletes the downloaded pack and any `.part` residue.
+pub fn delete_pack(world : World, pack : ModelPack, dir : String = "") -> Result[Unit, DownloadError] {
+  if pack.filename == "" {
+    return Err(DownloadError::Unconfigured)
+  }
+  let p = resolve_place(world, pack, dir)?
+  match fs::stat(world, p.dir) {
+    Ok(_) => ()
+    Err(e) => if ioerr::is_not_found(e) { return Ok(()) } else { return Err(disk(e)) }
+  }
+  let lock = open_lock(world, p)?
+  let gone = match stored(fs::try_lock(world, lock)) {
+    Ok(true) => {
+      let part = remove_if_exists(world, p.file + ".part")
+      match remove_if_exists(world, p.file) {
+        Ok(_) => part
+        Err(e) => Err(e)
+      }
+    }
+    Ok(false) => Err(DownloadError::Disk("model pack is currently being downloaded"))
+    Err(e) => Err(e)
+  }
+  let _ = fs::close(world, lock)
+  gone
+}
+
+fn load_pack(
+  world : World,
+  p : Place,
+  pack : ModelPack,
+  lock : fs::File,
+  on_progress : (Int64, Int64) -> Unit,
+  stop : Option[fetch::Abort],
+) -> Result[Unit, DownloadError] {
+  let part = p.file + ".part"
+  let mut told = 0L
+  while !stored(fs::try_lock(world, lock))? {
+    if is_over(stop) {
+      return Err(DownloadError::Cancelled)
+    }
+    let have = length_of_part(world, part)?
+    if have > told && have <= pack.bytes {
+      told = have
+      on_progress(have, pack.bytes)
+    }
+    sleep_ms(world, 200)
+  }
+  if is_verified_file(world, p.file, pack)? {
+    if told < pack.bytes {
+      on_progress(pack.bytes, pack.bytes)
+    }
+    return Ok(())
+  }
+  // Remove any stale/corrupted cached file with the same name (even if same byte length) before re-downloading.
+  if length_of(world, p.file)? > 0L {
+    remove_if_exists(world, p.file)?
+  }
+  let part_len = length_of_part(world, part)?
+  if part_len > pack.bytes || (part_len == pack.bytes && !is_verified_file(world, part, pack)?) {
+    remove_if_exists(world, part)?
+  }
+  let mut have = length_of_part(world, part)?
+  let space = stored(fs::disk_free(world, p.dir))?
+  if space.available_bytes < pack.bytes - have {
+    return Err(DownloadError::Disk("\{pack.bytes - have} bytes needed in \{p.dir}, only \{space.available_bytes} free"))
+  }
+  while have < pack.bytes {
+    if is_over(stop) {
+      return Err(DownloadError::Cancelled)
+    }
+    let before = have
+    let end = fetch_more(world, part, pack.url, have, pack.bytes, on_progress, stop)
+    have = length_of_part(world, part)?
+    match end {
+      Ok(_) => if have < pack.bytes { return Err(DownloadError::Disk("unexpected modification of " + part)) }
+      Err(Network(why)) => {
+        if have <= before {
+          return Err(DownloadError::Network(why))
+        }
+      }
+      Err(e) => return Err(e)
+    }
+  }
+  verify_and_commit_part(world, part, p.file, pack.sha256, pack.bytes)
+}
+
+fn fetch_more(
+  world : World,
+  part : String,
+  url : String,
+  have : Int64,
+  bytes : Int64,
+  on_progress : (Int64, Int64) -> Unit,
+  stop : Option[fetch::Abort],
+) -> Result[Unit, DownloadError] {
+  let req = fetch::request("GET", url)
+  fetch::use_system_proxy(req)
+  req.connect_timeout_ms = 15000
+  req.read_timeout_ms = 30000
+  if have > 0L {
+    let _ = fetch::set_header(req, "Range", "bytes=\{have}-")
+  }
+  match stop {
+    Some(a) => fetch::set_abort(req, a)
+    None => ()
+  }
+  let file = stored(fs::open(world, part, fs::OpenOptions::{ ..fs::open_options(), write: true, create: true, nofollow: true }))?
+  let why : Array[DownloadError] = []
+  let mut at = have
+  let mut told = have
+  let fail = fn(e : DownloadError) -> Result[Unit, String] {
+    why.push(e)
+    Err("")
+  }
+  let sent = fetch::send_stream_head(
+    world,
+    req,
+    fn(head : fetch::ResponseHead) -> Result[Unit, String] {
+      if head.status == 200 {
+        at = 0L
+      } else if head.status != 206 {
+        return fail(DownloadError::Refused(head.status))
+      }
+      let range = match fetch::headers_get(head.headers, "Content-Range") {
+        Some(r) => r
+        None => ""
+      }
+      if head.content_length != bytes - at || (head.status == 206 && !range.starts_with("bytes \{at}-")) {
+        return fail(DownloadError::Network("unexpected response length or Content-Range"))
+      }
+      match fs::set_len(world, file, at) {
+        Ok(_) => ()
+        Err(e) => return fail(disk(e))
+      }
+      match fs::seek(world, file, at, fs::Whence::Start) {
+        Ok(_) => Ok(())
+        Err(e) => fail(disk(e))
+      }
+    },
+    fn(data : Bytes) -> Result[Unit, String] {
+      match fs::write_all(world, file, data) {
+        Ok(_) => ()
+        Err(e) => return fail(disk(e))
+      }
+      at = at + data.length().to_int64()
+      if at - told >= 262144L || at < told || at == bytes {
+        told = at
+        on_progress(at, bytes)
+      }
+      Ok(())
+    },
+  )
+  let kept = match fs::sync(world, file) {
+    Ok(_) => fs::close(world, file)
+    Err(e) => {
+      let _ = fs::close(world, file)
+      Err(e)
+    }
+  }
+  match sent {
+    Ok(_) => stored(kept)
+    Err(e) => {
+      if why.length() > 0 {
+        Err(why[0])
+      } else if is_over(stop) {
+        Err(DownloadError::Cancelled)
+      } else {
+        Err(DownloadError::Network(e.message))
+      }
+    }
+  }
+}

@@ -1,0 +1,3 @@
+# target	sha256	url	built from (commit of this repository)	toolchain
+# Prebuilt static libocr_engine.a archives will be pinned here once published to GitHub Releases.
+# Do not fabricate hashes before publishing the archives.

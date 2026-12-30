@@ -282,11 +282,10 @@ static AWAY int open_at_once(const char *name, int direct, int write, uint8_t *d
     return -EAGAIN;
   }
   if (e || (x.attributes_mask & HERE)) t_unknown = 0;
-  else {
-    if (t_unknown < 8) t_unknown = 8;
-    if (closes_slowly(fd, 0, &x)) *drags = DRAGS;
-  }
-  return e ? -e : opened(fd, x.mode, direct);
+  else if (t_unknown < 8) t_unknown = 8;
+  if (e) return -e;
+  *drags = drags_as(fd, 0, &x);
+  return opened(fd, x.mode, direct);
 }
 #else
 #define look_at_once(j) 0

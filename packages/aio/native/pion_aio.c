@@ -1518,6 +1518,19 @@ static int opened(int fd, mode_t mode, int direct) {
   close(fd);
   return e;
 }
+#if defined(PION_AIO_TESTING) && (defined(__linux__) || defined(__APPLE__))
+static _Atomic int32_t g_not_here;
+void pion_aio_test_not_here(int32_t on) { atomic_store(&g_not_here, on); } /* no file system says that its files lie on this machine, as FAT on Linux does not */
+#endif
+#ifdef __APPLE__
+static int lies_here(int fd) {
+  struct statfs fs;
+#ifdef PION_AIO_TESTING
+  if (atomic_load(&g_not_here)) return 0;
+#endif
+  return !fstatfs(fd, &fs) && (fs.f_flags & MNT_LOCAL);
+}
+#endif
 #ifdef __linux__
 /* `statx`, by its number and with a type of our own for what it writes: glibc has had it since 2.28, and musl since 1.2.5, but without a name for NODUMP. */
 typedef struct { int64_t tv_sec; uint32_t tv_nsec; int32_t none; } file_time;
@@ -1534,7 +1547,11 @@ typedef struct {
 _Static_assert(sizeof(file_says) == 256, "as Linux writes it");
 #define HERE 0x40 /* STATX_ATTR_NODUMP in `attributes_mask`: it lies on this machine, see `is_in_memory` */
 static int ask_file(int fd, file_says *x) {
-  return (int)syscall(__NR_statx, fd, "", 0x1000 | 0x4000 /* AT_EMPTY_PATH, AT_STATX_DONT_SYNC */, 0xfff /* STATX_BASIC_STATS, STATX_BTIME */, x);
+  int e = (int)syscall(__NR_statx, fd, "", 0x1000 | 0x4000 /* AT_EMPTY_PATH, AT_STATX_DONT_SYNC */, 0xfff /* STATX_BASIC_STATS, STATX_BTIME */, x);
+#ifdef PION_AIO_TESTING
+  if (atomic_load(&g_not_here)) x->attributes_mask &= ~(uint64_t)HERE;
+#endif
+  return e;
 }
 /* What `close` has to do with a file of that system. `fstatfs` goes where the files are, too, so the answer is kept for each device. After an
  * `umount` the next system may get its number: one that lies on this machine never gets the answer of one that does not, nor the other way round. */
@@ -1554,12 +1571,12 @@ static int closes_how(int fd, const file_says *x) {
   int how = HAS_ANY;
   switch (fstatfs(fd, &fs) ? 0x65735546 : (uint32_t)fs.f_type) { /* that fails only where somebody else has to answer */
     case 0x01021994: how = HAS_NO_DISK; break; /* TMPFS_MAGIC */
-    case 0x6969: case 0xff534d42: case 0xfe534d42: case 0x65735546: how = ASKS_THERE; /* NFS_SUPER_MAGIC, CIFS_SUPER_MAGIC, SMB2_SUPER_MAGIC, FUSE_SUPER_MAGIC */
+    case 0x6969: case 0xff534d42: case 0xfe534d42: case 0x65735546: case 0x01021997: how = ASKS_THERE; /* NFS_SUPER_MAGIC, CIFS_SUPER_MAGIC, SMB2_SUPER_MAGIC, FUSE_SUPER_MAGIC, V9FS_MAGIC */
   }
   atomic_store_explicit(at, dev << 2 | (uint64_t)how, memory_order_relaxed);
   return how;
 }
-/* Whether the system may take long to close this file, which was just opened. One on NFS, SMB or FUSE it asks the server for, and that has to have all that was written before. One that `O_TRUNC`
+/* Whether the system may take long to close this file, which was just opened. One on NFS, SMB, 9P or FUSE it asks the server for, and that has to have all that was written before. One that `O_TRUNC`
  * emptied ext4, XFS and Btrfs begin to write to the disk then, and `close` is back once the disk has taken all of it: half a second for 128 MiB, and up to 60 ms for 4 KiB. That there was
  * one is told by when it was made. Any other takes some µs (but see `may_drag`); one to write counts as slow where the system does not say that it lies on this machine, as `tmpfs` before Linux 6.1. */
 static int closes_slowly(int fd, int write, const file_says *x) {
@@ -1568,6 +1585,7 @@ static int closes_slowly(int fd, int write, const file_says *x) {
   const int how = closes_how(fd, x);
   return how == ASKS_THERE || (write && how != HAS_NO_DISK);
 }
+static uint8_t drags_as(int fd, int write, const file_says *x) { return closes_slowly(fd, write, x) ? DRAGS : x->blocks < LARGE_FILE / 512 ? 0 : IF_DELETED; }
 #endif
 static int open_path(io_t *io, const char *name, int write, int *direct, uint8_t *drags) {
   (void)io;
@@ -1578,17 +1596,15 @@ static int open_path(io_t *io, const char *name, int write, int *direct, uint8_t
   if (fd < 0) return -errno;
 #ifdef __linux__
   file_says x;
-  if (write) *drags = IF_DELETED;
+  *drags = IF_DELETED;
   if (!ask_file(fd, &x)) {
-    if (closes_slowly(fd, write, &x)) *drags = DRAGS;
-    else if (x.blocks < LARGE_FILE / 512) *drags = 0;
+    *drags = drags_as(fd, write, &x);
     return opened(fd, x.mode, *direct);
   }
 #endif
   if (!fstat(fd, &st)) {
-#ifdef __APPLE__
-    struct statfs fs;
-    if (write && (st.st_blocks >= LARGE_FILE / 512 || fstatfs(fd, &fs) || !(fs.f_flags & MNT_LOCAL))) *drags = DRAGS; /* a small one here `fills` finds out */
+#ifdef __APPLE__ /* any on another machine; of the others only one to write that is large, now or later (`fills`) */
+    if ((write && st.st_blocks >= LARGE_FILE / 512) || !lies_here(fd)) *drags = DRAGS;
 #endif
     return opened(fd, st.st_mode, *direct);
   }

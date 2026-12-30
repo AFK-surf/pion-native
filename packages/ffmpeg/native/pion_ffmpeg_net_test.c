@@ -2744,7 +2744,7 @@ static void test_index_last(void) {
         int64_t len;
     } all[] = {{NAMES("mov\0\0mpeg2video\0\0\0pcm_f32le\0")},
                {NAMES("mov\0movflags=+faststart\n\0mpeg2video\0\0\0pcm_f32le\0")},
-               {NAMES("mov\0\0mpeg4\0\0qmin=31\n\0aac\0b=32000\n")}};
+               {NAMES("mov\0\0mpeg4\0\0qmin=31\n\0aac\0aac_coder=fast\nb=32000\n")}};
     char p[512], to[512];
     at(p, "i.mov");
     at(to, "to.mkv");
@@ -3092,28 +3092,86 @@ static void test_turn_races(void) {
     CHECK(after <= before);
 }
 
+static uint8_t *read_film_file(const char *path, int64_t *len) {
+    FILE *f = fopen(path, "rb");
+    if (f == NULL) {
+        return NULL;
+    }
+    CHECK(fseek(f, 0, SEEK_END) == 0);
+    long n = ftell(f);
+    CHECK(n > 0 && fseek(f, 0, SEEK_SET) == 0);
+    uint8_t *buf = malloc((size_t)n);
+    CHECK(buf != NULL && fread(buf, 1, (size_t)n, f) == (size_t)n && fclose(f) == 0);
+    *len = (int64_t)n;
+    return buf;
+}
+
+static void write_film_file(const char *path, const uint8_t *buf, int64_t len) {
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL && fwrite(buf, 1, (size_t)len, f) == (size_t)len && fclose(f) == 0);
+}
+
 // Each test has servers of its own on ports of its own, so several of these programs can share the tests over a directory.
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
     unsetenv("http_proxy");
+    if (argc >= 3 && strcmp(argv[1], "--make-films") == 0) {
+        char path[512];
+        int64_t w = write_file(NULL, NAMES(TS));
+        OPEN(w);
+        put_film(w);
+        uint8_t *film = NULL;
+        int64_t len = pion_ffmpeg_writer_take(w, &film);
+        CHECK(len > 0);
+        EQ(pion_ffmpeg_writer_close(w), 0);
+        snprintf(path, sizeof(path), "%s/film.ts", argv[2]);
+        write_film_file(path, film, len);
+        pion_ffmpeg_free(film);
+        w = write_file(NULL, NAMES("flv\0\0flv\0\0g=12\nsc_threshold=1000000000\0" AAC));
+        if (w > 0) {
+            put_film(w);
+            uint8_t *flv = NULL;
+            int64_t flv_len = pion_ffmpeg_writer_take(w, &flv);
+            CHECK(flv_len > 0);
+            EQ(pion_ffmpeg_writer_close(w), 0);
+            snprintf(path, sizeof(path), "%s/film.flv", argv[2]);
+            write_film_file(path, flv, flv_len);
+            pion_ffmpeg_free(flv);
+        }
+        return 0;
+    }
     snprintf(g_dir, sizeof(g_dir), "%s/pion-ffmpeg-net-XXXXXX", getenv("TMPDIR") != NULL ? getenv("TMPDIR") : "/tmp");
     CHECK(mkdtemp(g_dir) != NULL);
-    int64_t w = write_file(NULL, NAMES(TS));
-    OPEN(w);
-    put_film(w);
-    uint8_t *film = NULL;
-    g_film_len = pion_ffmpeg_writer_take(w, &film);
-    CHECK(g_film_len > 0);
-    g_film = film;
-    EQ(pion_ffmpeg_writer_close(w), 0);
-    w = write_file(NULL, NAMES("flv\0\0flv\0\0g=12\nsc_threshold=1000000000\0" AAC));
-    if (w > 0) {
-        put_film(w);
-        g_flv_len = pion_ffmpeg_writer_take(w, &g_flv);
-        CHECK(g_flv_len > 0);
-        EQ(pion_ffmpeg_writer_close(w), 0);
+    int loaded_films = 0;
+    if (argc >= 3 && argv[2][0] != 0) {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/film.ts", argv[2]);
+        g_film = read_film_file(path, &g_film_len);
+        CHECK(g_film != NULL);
+        snprintf(path, sizeof(path), "%s/film.flv", argv[2]);
+        g_flv = read_film_file(path, &g_flv_len);
+        if (g_flv == NULL) {
+            printf("skipped: FLV and RTMP, not in this build\n");
+        }
+        loaded_films = 1;
     } else {
-        printf("skipped: FLV and RTMP, not in this build\n");
+        int64_t w = write_file(NULL, NAMES(TS));
+        OPEN(w);
+        put_film(w);
+        uint8_t *film = NULL;
+        g_film_len = pion_ffmpeg_writer_take(w, &film);
+        CHECK(g_film_len > 0);
+        g_film = film;
+        EQ(pion_ffmpeg_writer_close(w), 0);
+        w = write_file(NULL, NAMES("flv\0\0flv\0\0g=12\nsc_threshold=1000000000\0" AAC));
+        if (w > 0) {
+            put_film(w);
+            g_flv_len = pion_ffmpeg_writer_take(w, &g_flv);
+            CHECK(g_flv_len > 0);
+            EQ(pion_ffmpeg_writer_close(w), 0);
+        } else {
+            printf("skipped: FLV and RTMP, not in this build\n");
+        }
     }
     int fd = listen_at(&g_port);
     pthread_t t;
@@ -3169,8 +3227,13 @@ int main(int argc, char **argv) {
     RUN(test_turn_races);
     atomic_store(&g_stop, 1);
     pthread_join(t, NULL);
-    pion_ffmpeg_free(g_film);
-    pion_ffmpeg_free(g_flv);
+    if (loaded_films) {
+        free(g_film);
+        free(g_flv);
+    } else {
+        pion_ffmpeg_free(g_film);
+        pion_ffmpeg_free(g_flv);
+    }
     free(g_file.data);
     CHECK(rmdir(g_dir) == 0);
     return 0;

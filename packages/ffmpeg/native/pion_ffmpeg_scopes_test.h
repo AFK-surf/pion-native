@@ -36,7 +36,7 @@ static int is_one_kind(const char *scope, enum AVPixelFormat gets, enum AVPixelF
 }
 
 // A number for a picture.
-static uint64_t scope_sum(uint64_t so_far, const uint8_t *rgba, int64_t n) {
+TEST_FAST static uint64_t scope_sum(uint64_t so_far, const uint8_t *rgba, int64_t n) {
     for (int64_t i = 0; i < n; i += 4) {
         uint32_t pixel;
         memcpy(&pixel, rgba + i, 4);
@@ -249,7 +249,11 @@ static void see_scopes_wh(const graph_text_t *texts, const int *given_up, int n,
         counts[2] += b->said == 0;
         counts[3] += a->said != 1 && b->said == 1;
     }
-    spelt = theirs != NULL ? see_theirs_wh(told, n, w, h) : NULL;
+    int has_told = 0;
+    for (int i = 0; theirs != NULL && !has_told && i < n; i++) {
+        has_told = told[i][0] != 0;
+    }
+    spelt = has_told ? see_theirs_wh(told, n, w, h) : NULL;
     for (int i = 0; spelt != NULL && i < n; i++) {
         if (told[i][0] != 0 && (spelt[i].said != 1 || spelt[i].pixels != ours[i].pixels)) {
             fprintf(stderr, "%s: not as %s, which FFmpeg answers with %lld %s\n", texts[i], told[i], (long long)spelt[i].said,

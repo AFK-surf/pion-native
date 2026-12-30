@@ -417,7 +417,7 @@ static void test_inspect_delay(void) {
     inspect_sound_from(late, 0, 501000);
     EQ(remove(late), 0);
     EQ(remove(path), 0);
-    make(at(path, "opus.mkv"), NAMES("\0\0mpeg4\0\0\0opus\0strict=-2\nopus_delay=2.5"), 4000000);
+    make_frames_wh(at(path, "opus.mkv"), NAMES("\0\0mpeg4\0\0\0opus\0strict=-2\nopus_delay=2.5"), 4000000, FRAMES, 16, 16);
     joined(at(both, "both.mkv"), path, (const char *const[]){path, path}, (const int64_t[]){0, 500000}, 2);
     inspect_sound_from(both, 1, 400000);
     inspect_sound_from(both, 2, 400000);
@@ -427,7 +427,7 @@ static void test_inspect_delay(void) {
     // A second track first heard after probing the file. Keep its own first
     // packet at the boundary, yet do not shorten one in the middle of it,
     // including right after a long pause where `go_back` must reach across it.
-    make_frames(at(path, "longer.mkv"), NAMES("\0\0mpeg4\0\0g=3\0opus\0strict=-2"), 400000, 17 * FPS);
+    make_frames_wh(at(path, "longer.mkv"), NAMES("\0\0mpeg4\0\0g=3\0opus\0strict=-2"), 400000, 17 * FPS, 16, 16);
     joined(at(both, "later.mkv"), path, (const char *const[]){path, path}, (const int64_t[]){0, 5400000}, 2);
     moved(both, at(late, "later.mka"), (const int64_t[]){-1, 0, 0}, NULL, 1, 312);
     inspect_sound_from(late, 1, 5200000);

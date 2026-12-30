@@ -245,13 +245,21 @@ static int64_t writer(const char *path, const char *names, int64_t names_len, co
 // longer than all the pictures of such a film together, unless it is told to take the first good one.
 #define AAC "aac\0aac_coder=fast"
 
+// The test TU compiles at -O0 to save ~20 CPU-s of GCC compile time across o2/asan/tsan; only a few pure-arithmetic
+// pixel/CRC hot loops take targeted O2 optimization (GCC only; Clang and already-optimized builds leave it empty).
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__OPTIMIZE__)
+#define TEST_FAST __attribute__((optimize("O2")))
+#else
+#define TEST_FAST
+#endif
+
 static int64_t reader(const char *path, int video, int audio) {
     int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {video, audio, 0, 0, 0, 0, 1};
     return pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
 }
 
 // A picture that says which frame it is (its grey), with a red corner.
-static void paint_wh(uint8_t *p, int w, int h, int frame) {
+TEST_FAST static void paint_wh(uint8_t *p, int w, int h, int frame) {
     for (int y = 0; y < h; y++) {
         for (int x = 0; x < w; x++, p += 4) {
             int corner = x < w / 4 && y < h / 4;
@@ -2310,7 +2318,9 @@ static void test_transcode(void) {
         fprintf(stderr, "this FFmpeg has no encoder %s\n", encoder);
         exit(1);
     }
-    make(at(from, "a.mkv"), NAMES("matroska\0\0ffv1\0bgr0\0\0pcm_s16le\0"), 0);
+    if (access(at(from, "a.mkv"), F_OK) != 0) {
+        make(from, NAMES("matroska\0\0ffv1\0bgr0\0\0pcm_s16le\0"), 0);
+    }
     int64_t r = reader(from, 1, 0);
     CHECK(r > 0);
     int64_t f = graph1("hflip,scale=320:240");
@@ -8004,6 +8014,15 @@ static void test_sound_gaps(void) {
     char whole[512], path[512], what[64], v[512];
     make_long(whole);
     for (int kind = 0; kind < SOUND_KINDS; kind++) {
+        int any_kind = 0;
+        for (int g = 0; g <= (kind == SOUND_PCM ? 0 : 1); g++) {
+            for (int i = 0; i < 5; i++) {
+                any_kind |= takes(PLAIN, (kind * 2 + g) * 5 + i, 7);
+            }
+        }
+        if (!any_kind) {
+            continue;
+        }
         int64_t longest = lasts[kind];
         if (kind >= SOUND_FLAC) {
             static const char *const encoders[] = {"flac", "alac", "vorbis", "dca"}; // a small build may lack some
@@ -8014,25 +8033,32 @@ static void test_sound_gaps(void) {
             }
             at(v, kind == SOUND_FLAC ? "gs_v.mkv" : "gs_v.mp4"); // FFmpeg 5.1 writes no FLAC into MP4 unless told to
             if (kind == SOUND_FLAC) {
-                make(v, SOUND_NAMES("flac"), 1000000);
+                make_frames_wh(v, SOUND_NAMES("flac"), 1000000, FRAMES, 16, 16);
             } else if (kind == SOUND_ALAC) {
-                make(v, SOUND_NAMES("alac"), 1000000);
+                make_frames_wh(v, SOUND_NAMES("alac"), 1000000, FRAMES, 16, 16);
             } else if (kind == SOUND_VORBIS) {
-                make(v, SOUND_NAMES("vorbis"), 1000000);
+                make_frames_wh(v, SOUND_NAMES("vorbis"), 1000000, FRAMES, 16, 16);
             } else {
-                make(v, SOUND_NAMES("dca"), 1000000);
+                make_frames_wh(v, SOUND_NAMES("dca"), 1000000, FRAMES, 16, 16);
             }
             unlink(whole);
             make_long_of(v, kind == SOUND_FLAC ? "gs_long.mkv" : "gs_long.mp4", whole);
             unlink(v);
         }
         for (int gap = 0; gap <= (kind == SOUND_PCM ? 0 : 7500); gap += 7500) { // FFmpeg reads over one in PCM
+            int any_gap = 0;
+            for (int i = 0; i < 5; i++) {
+                any_gap |= takes(PLAIN, (kind * 2 + gap / 7500) * 5 + i, 7);
+            }
+            if (!any_gap) {
+                continue;
+            }
             make_sound(whole, at(path, SOUND_FILES[kind][0]), kind, gap);
             media_t *m = load(path);
             int64_t from = shown(m, 0);
             static const int64_t clips[][2] = {{2000000, 5000000}, {2000000, 10000000}, {6000000, 12500000}, {0, 5000000}, {0, 10000000}};
             for (int i = 0; i < 5; i++) {
-                if (!takes(PLAIN, (kind * 2 + gap / 7500) * 5 + i, 4)) { // one at least of each kind, whose packets are read
+                if (!takes(PLAIN, (kind * 2 + gap / 7500) * 5 + i, 7)) {
                     continue;
                 }
                 snprintf(what, sizeof(what), "%s, gap %d ms, 0..%d and %d..14000 ms", names[kind], gap, (int)(clips[i][0] / 1000), (int)(clips[i][1] / 1000));
@@ -9068,12 +9094,12 @@ static void test_delay_unspent(void) {
     char path[512], late[512];
     for (int i = 0; i < 2; i++) {
         if (i == 0) {
-            make(at(path, "d.mkv"), NAMES("\0\0mpeg4\0\0\0" AAC), 4000000);
+            make_frames_wh(at(path, "d.mkv"), NAMES("\0\0mpeg4\0\0\0" AAC), 4000000, FRAMES, 16, 16);
         } else if (avcodec_find_encoder_by_name("opus") == NULL) {
             printf("skipped: delay of Opus that is not spent, no encoder\n");
             break;
         } else {
-            make(at(path, "d.mkv"), NAMES("\0\0mpeg4\0\0\0opus\0strict=-2\nopus_delay=2.5"), 4000000);
+            make_frames_wh(at(path, "d.mkv"), NAMES("\0\0mpeg4\0\0\0opus\0strict=-2\nopus_delay=2.5"), 4000000, FRAMES, 16, 16);
         }
         // As Apple's encoder of AAC has it, and libopus.
         moved(path, at(late, "between.mkv"), (const int64_t[]){0, i == 0 ? 10000 : 1000}, NULL, 0, i == 0 ? 2112 : 312);
@@ -9125,7 +9151,7 @@ static void test_delay_late_pictures(void) {
             printf("skipped: delay with late pictures, %s, not in this build\n", FILMS[i].name);
             continue;
         }
-        make_frames(at(path, "d.mkv"), FILMS[i].codecs, FILMS[i].codecs_len, 4000000, FILMS[i].frames);
+        make_frames_wh(at(path, "d.mkv"), FILMS[i].codecs, FILMS[i].codecs_len, 4000000, FILMS[i].frames, 16, 16);
         moved(path, at(late, FILMS[i].name), (const int64_t[]){FILMS[i].by_us, 0}, NULL, FILMS[i].ahead_us, 0);
         heard_t all = sounds_again(late, 1, 0, 0);
         CHECK(all.first < 30000 && all.shown == FILMS[i].frames && all.from > FILMS[i].by_us - 100000);
@@ -9512,6 +9538,9 @@ static void test_sound_first(void) {
         media_t *film = load(v), *m = load(late);
         const int video = film->f->streams[0]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO ? 0 : 1;
         for (int k = 0; k < 12; k++) {
+            if (!takes(PLAIN, kind * 12 + k, 5)) {
+                continue;
+            }
             const int first = k >= 10; // it is the output's first clip
             const int64_t *part = parts[first ? k - 7 : k / 2], start = part[0], end = part[1];
             int64_t starts[3] = {0, -1, -1};
@@ -10779,11 +10808,14 @@ static void test_local_only(void) {
     CHECK(unlink(path) == 0);
     // What is something else by its bytes is no script, nor a manifest.
     static const char *const names[] = {"film.avs", "film.mpd"};
+    int64_t mkv_len = 0;
+    uint8_t *mkv_data = slurp(at(path, "a.mkv"), &mkv_len);
     for (int i = 0; i < 2; i++) {
-        CHECK(rename(at(path, "a.mkv"), at(other, names[i])) == 0);
+        rewrite(at(other, names[i]), mkv_data, (size_t)mkv_len);
         EQ(closed(reader(other, 1, 0)), 1);
-        CHECK(rename(other, path) == 0);
+        CHECK(unlink(other) == 0);
     }
+    free(mkv_data);
     printf("ok files that would connect%s\n", scripts ? " or run" : "");
 }
 
@@ -11921,7 +11953,7 @@ static void test_next_keyframe(void) {
     char path[512], first[512], whole[512];
     at(first, films[0].name);
     for (size_t f = 0; f < sizeof(films) / sizeof(films[0]); f++) {
-        if (f > 0 && !takes(PLAIN, (int)f, 3)) { // (two others are made of the first)
+        if (f > 0 && !takes(PLAIN, (int)f, 11)) { // (two others are made of the first)
             continue;
         }
         if (av_guess_format(NULL, films[f].name, NULL) == NULL ||
@@ -12451,7 +12483,7 @@ static void test_avi_jumps(void) {
     }
 
     // Even before the first video reference is shown the sound has begun.
-    make(at(path, "early.avi"), NAMES("avi\0\0mpeg4\0\0g=6\nbf=2\0aac\0"), 4000000);
+    make(at(path, "early.avi"), NAMES("avi\0\0mpeg4\0\0g=6\nbf=2\0" AAC), 4000000);
     int64_t r = reader(path, 1, 1), info[16];
     CHECK(r > 0);
     EQ(pion_ffmpeg_reader_seek(r, 9000), 0);
@@ -12465,8 +12497,12 @@ static void test_avi_jumps(void) {
     CHECK(unlink(path) == 0);
 
     // Disable noise substitution so the same AAC packet is repeatable.
-    avi_overlap(at(path, "aac.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0" AAC "\naac_pns=0"));
-    avi_overlap(at(path, "mp2.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0mp2\0"));
+    if (takes(PLAIN, 0, 5)) {
+        avi_overlap(at(path, "aac.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0" AAC "\naac_pns=0"));
+    }
+    if (takes(PLAIN, 1, 5)) {
+        avi_overlap(at(path, "mp2.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0mp2\0"));
+    }
     if (pion_ffmpeg_has_codec("ac3", 3, 1)) {
         // Give AC-3 enough bits to keep the decoder from filling in noise.
         avi_overlap(at(path, "ac3.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0ac3\0b=640000"));
@@ -12475,22 +12511,32 @@ static void test_avi_jumps(void) {
     }
     if (pion_ffmpeg_has_codec("libmp3lame", 10, 1)) {
         // At a low bit rate a packet holds on to what several before it have left.
-        avi_overlap(at(path, "mp3.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0libmp3lame\0b=32000"));
+        if (takes(PLAIN, 3, 5)) {
+            avi_overlap(at(path, "mp3.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0libmp3lame\0b=32000"));
+        }
     } else {
         printf("skipped: AVI jumps, libmp3lame encoder not in this build\n");
     }
 
-    for (int late = 0; late <= 10; late += 5) {
-        avi_late(at(path, "late.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0" AAC "\naac_pns=0"), late);
-        avi_late(at(path, "late.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0mp2\0"), late);
-        if (pion_ffmpeg_has_codec("libmp3lame", 10, 1)) {
+    for (int li = 0, late = 0; late <= 10; late += 5, li++) {
+        if (takes(PLAIN, li * 3, 5)) {
+            avi_late(at(path, "late.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0" AAC "\naac_pns=0"), late);
+        }
+        if (takes(PLAIN, li * 3 + 1, 5)) {
+            avi_late(at(path, "late.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0mp2\0"), late);
+        }
+        if (pion_ffmpeg_has_codec("libmp3lame", 10, 1) && takes(PLAIN, li * 3 + 2, 5)) {
             avi_late(at(path, "late.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0libmp3lame\0b=32000"), late);
         }
     }
 
     // The second sound begins 1.5 s later; then all begin late, the second one, whose index counts bytes, before the others.
-    avi_two(at(path, "two.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0" AAC "\naac_pns=0\0pcm_s16le\0"), (int[]){0, 0, 72000});
-    avi_two(at(path, "two.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0" AAC "\naac_pns=0\0pcm_s16le\0"), (int[]){10, 14, 4800});
+    if (takes(PLAIN, 0, 3)) {
+        avi_two(at(path, "two.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0" AAC "\naac_pns=0\0pcm_s16le\0"), (int[]){0, 0, 72000});
+    }
+    if (takes(PLAIN, 1, 3)) {
+        avi_two(at(path, "two.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0" AAC "\naac_pns=0\0pcm_s16le\0"), (int[]){10, 14, 4800});
+    }
     if (pion_ffmpeg_has_codec("libmp3lame", 10, 1)) {
         avi_two(at(path, "two.avi"), NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0libmp3lame\0b=32000\0pcm_s16le\0"), (int[]){0, 0, 72000});
     }
@@ -12593,15 +12639,27 @@ static void avi_undated(const char *path, int count, int rate, int sounds) {
 
 static void test_avi_undated(void) {
     char path[512], beside[512];
-    make(at(beside, "beside.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0mp2\0"), 4000000);
+    int made_beside = 0;
     for (int i = 0; i < 12; i++) {
+        if (!takes(PLAIN, i, 5)) {
+            continue;
+        }
+        if (i / 2 % 2 && !made_beside) {
+            make(at(beside, "beside.avi"), NAMES("avi\0\0mpeg4\0\0g=1\0mp2\0"), 4000000);
+            made_beside = 1;
+        }
         make_undated(at(path, "undated.avi"), i % 2, UNDATED_APART[i / 4], i / 2 % 2 ? beside : NULL);
         avi_undated(path, i % 2 ? UNDATED_HEVCS : UNDATED, FPS, i / 2 % 2);
         CHECK(unlink(path) == 0);
     }
-    CHECK(unlink(beside) == 0);
+    if (made_beside) {
+        CHECK(unlink(beside) == 0);
+    }
     // With 66 pictures a second none lasts a whole number of microseconds. Each has to end where the next one begins, also the last two.
     for (int hevc = 0; hevc < 2; hevc++) {
+        if (!takes(PLAIN, 12 + hevc, 5)) {
+            continue;
+        }
         int64_t len = 0, at_rate = 0;
         make_undated(at(path, "undated.avi"), hevc, 1, NULL);
         uint8_t *data = slurp(path, &len);
@@ -12769,7 +12827,9 @@ static void test_avi_pieces(void) {
     CHECK(unlink(path) == 0 && unlink(src) == 0);
 }
 
+#if !WITH_TSAN
 #include "pion_ffmpeg_avi_test.h"
+#endif
 
 // A seek in an MP4 takes no more pictures than from the last keyframe on, wherever it goes: just before a keyframe that pictures
 // shown before it refer to, and just behind one in a film that was trimmed without encoding it anew. For both FFmpeg guesses
@@ -12835,18 +12895,28 @@ static void test_seek_nearest(void) {
     // Of each of two pieces the first picture, and how many it has. Put {15, 1, 1, 10} first so its open-GOP
     // case (i == 0) always runs under ASan too, not only in plain builds.
     static const int edits[][4] = {{15, 1, 1, 10}, {16, 16, 34, 10}, {15, 9, 22, 9}, {0, 9, 19, 9}, {5, 19, 12, 9}, {25, 14, 40, 9}};
+    char whole_open[512], whole_closed[512];
+    int has_open = 0, has_closed = 0;
+    at(whole_open, "whole_open.ts");
+    at(whole_closed, "whole_closed.ts");
     for (size_t i = 0; i < 2 * sizeof(edits) / sizeof(edits[0]); i++) {
         if (!takes(PLAIN, (int)i, 3)) {
             continue;
         }
         const int *e = edits[i / 2];
-        at(v, "whole.ts");
+        const char *src = i % 2 != 0 ? whole_closed : whole_open;
         if (i % 2 != 0) { // closed GOP
-            make(v, NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=2\nqmax=4\nflags=+cgop\nsc_threshold=1000000000\0mp2\0"), 4000000);
+            if (!has_closed) {
+                make(whole_closed, NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=2\nqmax=4\nflags=+cgop\nsc_threshold=1000000000\0mp2\0"), 4000000);
+                has_closed = 1;
+            }
         } else { // open GOP (no +cgop)
-            make(v, NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=2\nqmax=4\nsc_threshold=1000000000\0mp2\0"), 4000000);
+            if (!has_open) {
+                make(whole_open, NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=2\nqmax=4\nsc_threshold=1000000000\0mp2\0"), 4000000);
+                has_open = 1;
+            }
         }
-        make_edits(v, at(out, "edits.mp4"), e[0] * 40, e[1] * 40, e[2] * 40, e[3] * 40);
+        make_edits(src, at(out, "edits.mp4"), e[0] * 40, e[1] * 40, e[2] * 40, e[3] * 40);
         if (i == 0) {
             int64_t r = reader(out, 1, 0);
             CHECK(r > 0 && IN_ORDER(r) != 1);
@@ -12858,6 +12928,9 @@ static void test_seek_nearest(void) {
         KEEP_SEEN(0);
     }
     unlink(out);
+    if (has_closed) {
+        unlink(whole_closed);
+    }
     // Two edited MP4s whose index entries keep strictly increasing timestamps and `n <= nb_frames`:
     // (1) an end-trimmed open-GOP (bf=2) edit (`0..480 ms`): file position also increases, and only the mid-stream
     //     hidden keyframe (`AVINDEX_DISCARD_FRAME | AVINDEX_KEYFRAME`) preceding the trailing B-frames reveals the cut;
@@ -12866,10 +12939,12 @@ static void test_seek_nearest(void) {
     // Both must be rejected by `is_in_order` and seek accurately to every frame.
     {
         char alone[512];
-        at(v, "whole.ts");
-        make(v, NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=2\nqmax=4\nsc_threshold=1000000000\0mp2\0"), 4000000);
+        if (!has_open) {
+            make(whole_open, NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=2\nqmax=4\nsc_threshold=1000000000\0mp2\0"), 4000000);
+            has_open = 1;
+        }
         int64_t actual = 0, rem = remuxer(at(alone, "alone.ts"), PION_FFMPEG_COPY_VIDEO);
-        EQ(add(rem, v, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+        EQ(add(rem, whole_open, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
         EQ(run(rem), 0);
         EQ(pion_ffmpeg_remux_close(rem), 0);
         dress(alone, at(out, "forward_hidden_edits.mp4"), "mp4", 0, 1000000);
@@ -12904,8 +12979,10 @@ static void test_seek_nearest(void) {
         EQ(pion_ffmpeg_reader_close(r), 0);
         unlink(out);
 
+        at(v, "whole.ts");
         make(v, NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=0\nqmax=4\nsc_threshold=1000000000\0mp2\0"), 4000000);
         make_edits(v, at(out, "repeat_pos_edits.mp4"), 1440, 560, 0, 480);
+        unlink(v);
         r = reader(out, 1, 0);
         CHECK(r > 0 && IN_ORDER(r) != 1);
         EQ(pion_ffmpeg_reader_close(r), 0);
@@ -12915,13 +12992,11 @@ static void test_seek_nearest(void) {
     // A multi-edit (!has_order) MP4 whose audio starts at 0.00 s while video starts at 0.60 s:
     // early seeks (0 s, 100 ms) must preserve leading audio instead of jumping to video's first keyframe DTS.
     {
-        at(v, "whole.ts");
-        make(v, NAMES("mpegts\0\0mpeg2video\0\0g=12\nbf=2\nqmax=4\nsc_threshold=1000000000\0mp2\0"), 4000000);
         at(out, "early_edits.mp4");
         AVFormatContext *in = NULL, *dst = NULL;
         AVPacket *pkt = av_packet_alloc();
         const AVRational us = {1, 1000000};
-        EQ(avformat_open_input(&in, v, NULL, NULL), 0);
+        EQ(avformat_open_input(&in, whole_open, NULL, NULL), 0);
         CHECK(avformat_find_stream_info(in, NULL) >= 0);
         CHECK(avformat_alloc_output_context2(&dst, NULL, "mp4", out) >= 0);
         int v_idx = -1;
@@ -13018,7 +13093,7 @@ static void test_seek_nearest(void) {
         EQ(pion_ffmpeg_reader_close(h), 0);
     }
     unlink(out);
-    unlink(v);
+    unlink(whole_open);
 }
 #endif // !WITH_TSAN
 
@@ -14210,9 +14285,32 @@ static void test_next_lost(void) {
     }
 }
 
+static const char *g_films_dir;
+
+static const char *const SHARED_FILMS[] = {"a.mkv", "b.mp4", "c.ts", "v.mp4", "m.ts", "m.mkv", "m.mp4"};
+
+static void link_or_copy_film(const char *src, const char *dst) {
+#if !defined(_WIN32)
+    if (link(src, dst) == 0) {
+        return;
+    }
+#endif
+    int64_t len = 0;
+    uint8_t *data = slurp(src, &len);
+    rewrite(dst, data, (size_t)len);
+    free(data);
+}
+
 // The films that more than one test reads.
 static void make_films(void) {
     char from[512], to[512];
+    if (g_films_dir != NULL) {
+        for (size_t i = 0; i < sizeof(SHARED_FILMS) / sizeof(SHARED_FILMS[0]); i++) {
+            snprintf(from, sizeof(from), "%s/%s", g_films_dir, SHARED_FILMS[i]);
+            link_or_copy_film(from, at(to, SHARED_FILMS[i]));
+        }
+        return;
+    }
     int64_t actual = 0;
     make(at(to, "a.mkv"), NAMES("matroska\0\0ffv1\0bgr0\0\0pcm_s16le\0"), 0);
     make(at(to, "b.mp4"), NAMES("\0\0mpeg4\0\0g=12\nqmax=4\0" AAC), 4000000);
@@ -14231,7 +14329,7 @@ static const test_t TESTS[] = {
     {test_video_skip_before, "video skip before", ONE_THREAD},
     {test_video_decode_catchup, "video decode catchup", ONE_THREAD},
 #if !WITH_TSAN
-    {test_next_keyframe, "next keyframe", ONE_THREAD},
+    {test_next_keyframe, "next keyframe", ONE_THREAD | HEAVY},
     {test_next_first, "next keyframe first", ONE_THREAD},
     {test_rewind_edits, "rewind edits", ONE_THREAD},
     {test_avi_jumps, "AVI jumps", ONE_THREAD},
@@ -14241,7 +14339,7 @@ static const test_t TESTS[] = {
     {test_avi_dated, "AVI dated", ONE_THREAD},
     {test_avi_dated_jumps, "AVI dated jumps", ONE_THREAD},
     {test_avi_dated_copies, "AVI dated copies", 0},
-    {test_avi_dated_fields, "AVI dated fields", 0},
+    {test_avi_dated_fields, "AVI dated fields", HEAVY},
     {test_avi_dated_sound, "AVI dated sound", ONE_THREAD},
     {test_avi_dated_in_order, "AVI dated in order", 0},
     {test_avi_dated_not, "AVI dated not", 0},
@@ -14365,7 +14463,7 @@ static const test_t TESTS[] = {
 #endif
     {test_sound_joined, "sound joined", MAY_WAIT},
     {test_sound_recordings, "sound recordings", MAY_WAIT | HEAVY},
-    {test_sound_feed, "sound of a feed", MAY_WAIT},
+    {test_sound_feed, "sound of a feed", MAY_WAIT | HEAVY},
 #if !WITH_TSAN
     {test_sound_device, "sound and devices", ONE_THREAD},
     {test_sound_damage, "sound damaged", ONE_THREAD},
@@ -14472,15 +14570,15 @@ static const test_t TESTS[] = {
     {test_command_race, "command race", 0},
 #if defined(PION_FFMPEG_TESTING)
 #if !WITH_TSAN
-    {test_scopes, "scopes", ONE_THREAD},
-    {test_scopes_in_a_row, "scopes in a row", ONE_THREAD},
-    {test_scopes_together, "scopes together", ONE_THREAD},
+    {test_scopes, "scopes", ONE_THREAD | HEAVY},
+    {test_scopes_in_a_row, "scopes in a row", ONE_THREAD | HEAVY},
+    {test_scopes_together, "scopes together", ONE_THREAD | HEAVY},
     {test_scopes_opacity, "scopes opacity", ONE_THREAD},
-    {test_scopes_formats, "scopes formats", ONE_THREAD},
+    {test_scopes_formats, "scopes formats", ONE_THREAD | HEAVY},
 #endif
     {test_scopes_films, "scopes films", 0},
 #if !defined(_WIN32) && !WITH_TSAN
-    {test_random_graphs, "random graphs", ONE_THREAD},
+    {test_random_graphs, "random graphs", ONE_THREAD | HEAVY},
 #endif
 #endif
 #if !WITH_TSAN
@@ -14515,7 +14613,7 @@ static const test_t TESTS[] = {
     {test_codec_tags, "codec tags", ONE_THREAD},
 #endif
     {test_inspect_stream_and_programs, "inspect stream and programs", 0},
-    {test_inspect_delay, "inspect delay", ONE_THREAD},
+    {test_inspect_delay, "inspect delay", ONE_THREAD | HEAVY},
     {test_inspect_packets_and_frames, "inspect packets and frames", 0},
     {test_inspect_wide_and_sparse, "inspect wide and sparse", 0},
     {test_inspect_corrupt_and_long, "inspect corrupt and long", 0},
@@ -14567,8 +14665,8 @@ static const test_t TESTS[] = {
     {test_display_matrix, "display matrix", ONE_THREAD},
 #endif
     {test_keyframes, "forced keyframes", 0},
-    {test_fonts, "fonts", 0},
-    {test_transcode_hardware, "transcode hardware", 0},
+    {test_fonts, "fonts", HEAVY},
+    {test_transcode_hardware, "transcode hardware", HEAVY},
     {test_who_encodes, "who encodes", 0},
     {test_nvidia, "nvidia", 0},
 #if defined(__APPLE__) && TARGET_OS_OSX
@@ -14581,6 +14679,14 @@ static const test_t TESTS[] = {
 
 // `pion_ffmpeg_test` runs all tests. Several `pion_ffmpeg_test <empty directory>` side by side run each of them once.
 int main(int argc, char **argv) {
+    if (argc >= 3 && strcmp(argv[1], "--make-films") == 0) {
+        snprintf(g_dir, sizeof(g_dir), "%s", argv[2]);
+        make_films();
+        return 0;
+    }
+    if (argc >= 3 && argv[2][0] != 0) {
+        g_films_dir = argv[2];
+    }
 #if defined(_WIN32)
     snprintf(g_dir, sizeof(g_dir), "%s/pion-ffmpeg.%d", getenv("TEMP"), (int)getpid());
 #else

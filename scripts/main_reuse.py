@@ -4,8 +4,11 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
 import zipfile
 from datetime import datetime, timedelta, timezone
 
@@ -76,13 +79,23 @@ CAS_MACOS_RE = re.compile(
     r"pion-native-cas-macos-darwin-arm64-[0-9a-f]{16}-[0-9a-f]{16}-"
     r"([0-9a-f]{16})-\d{4}-\d{2}-\d{2}"
 )
-FFMPEG_MACOS_C_PASS_PREFIX = "ffmpeg-macos-c-passed-v1-macOS-"
+FFMPEG_MACOS_C_PASS_PREFIX = "ffmpeg-macos-c-passed-v2-macOS-"
+C_PASS_PREFIX = {
+    "linux": "c-suite-passed-v1-Linux-",
+    "macos": "c-suite-passed-v2-macOS-",
+    "windows": "c-suite-passed-v2-Windows-",
+}
 CAS_FFMPEG_MACOS_FMT = (
     r"pion-native-cas-ffmpeg-macos-darwin-arm64-[0-9a-f]{{16}}-[0-9a-f]{{16}}-"
     r"([0-9a-f]{{16}})-{bucket}"
 )
 CACHE_KEY_RE = re.compile(r"[A-Za-z0-9._-]+")
 VERSION_RE = re.compile(r"[0-9A-Za-z._-]+")
+PASS_NAME_RE = re.compile(r"[a-z0-9_]+-[0-9a-f]{64}")
+MAX_PASSED_TAR_BYTES = 8 * 1024 * 1024
+MAX_PASSED_FILES = 4096
+MAX_PASSED_FILE_BYTES = 4096
+STAGEABLE_PLATFORMS = frozenset({"macos", "windows"})
 
 
 def _is_ffmpeg_prod_header(path):
@@ -350,8 +363,7 @@ def _load_main_caches(fetch, now):
     # Main can hold >100 caches across all families, pushing an unchanged OS's newest C pass
     # past the global created_at page; look up any missing OS prefix directly so neither Path A
     # nor Path B loses track of warm C-suite passes.
-    for os_name in ("Linux", "macOS", "Windows"):
-        prefix = f"c-suite-passed-v1-{os_name}-"
+    for platform, prefix in C_PASS_PREFIX.items():
         if any(k.startswith(prefix) for k in caches):
             continue
         path = f"actions/caches?ref={MAIN}&key={prefix}&sort=created_at&direction=desc&per_page=10"
@@ -405,14 +417,14 @@ def _has_fresh_main_cache(fetch, now, key, window=CACHE_FRESH):
 def _baseline_caches_fresh(platform, rev, caches, accessed, now):
     if platform == "windows":
         return any(
-            k.startswith("c-suite-passed-v1-Windows-") and _fresh(seen, now)
+            k.startswith(C_PASS_PREFIX["windows"]) and _fresh(seen, now)
             for k, seen in accessed.items()
         )
     if platform == "macos":
         prebuilt_key = f"pionc-prebuilt-macOS-ARM64-{rev}-v1"
         if prebuilt_key not in caches or not _fresh(accessed.get(prebuilt_key), now):
             return False
-        if not any(k.startswith("c-suite-passed-v1-macOS-") and _fresh(seen, now)
+        if not any(k.startswith(C_PASS_PREFIX["macos"]) and _fresh(seen, now)
                    for k, seen in accessed.items()):
             return False
         prebuilt_created = caches[prebuilt_key]
@@ -485,9 +497,91 @@ def _parent_run_allows_skip(parent_sha, candidates, repo, fetch):
     return allowed
 
 
-def warm(platform, proof, tree, rev, deb, caches, now, scope_hash=None):
+def _compute_c_passes_key(prefix, files_map):
+    """Mirror `grep -r . . | LC_ALL=C sort | shasum -a 256 | cut -c 1-16`."""
+    lines = []
+    for name, data in files_map.items():
+        text = data.decode("ascii")
+        for line in text.splitlines():
+            if line:
+                lines.append(f"./{name}:{line}")
+    if not lines:
+        raise ValueError("empty C pass records")
+    lines.sort()
+    payload = ("\n".join(lines) + "\n").encode("ascii")
+    return prefix + hashlib.sha256(payload).hexdigest()[:16]
+
+
+def _extract_and_verify_passed_tar(tar_bytes, expected_key, prefix, dest_dir):
+    """Strictly verify a passed.tar archive and atomically stage it to dest_dir."""
+    if not re.fullmatch(prefix + r"[0-9a-f]{16}", expected_key):
+        raise ValueError("invalid expected C pass key")
+    if not 0 < len(tar_bytes) <= MAX_PASSED_TAR_BYTES:
+        raise ValueError("invalid passed.tar size")
+    files_map = {}
+    with tarfile.open(fileobj=io.BytesIO(tar_bytes), mode="r:") as tf:
+        for member in tf.getmembers():
+            raw_name = member.name
+            if raw_name.startswith("./"):
+                name = raw_name[2:]
+            else:
+                name = raw_name
+            if name in ("", ".") and member.isdir():
+                continue
+            if not member.isfile():
+                raise ValueError(f"disallowed tar member type: {raw_name}")
+            if (
+                not name
+                or "/" in name
+                or "\\" in name
+                or "\x00" in name
+                or ".." in name
+                or not PASS_NAME_RE.fullmatch(name)
+            ):
+                raise ValueError(f"disallowed tar member name: {raw_name}")
+            if name in files_map:
+                raise ValueError(f"duplicate tar member: {name}")
+            if len(files_map) >= MAX_PASSED_FILES:
+                raise ValueError("too many C pass files")
+            if not 0 < member.size <= MAX_PASSED_FILE_BYTES:
+                raise ValueError(f"invalid C pass file size: {name}")
+            stream = tf.extractfile(member)
+            if stream is None:
+                raise ValueError(f"unreadable tar member: {name}")
+            data = stream.read(MAX_PASSED_FILE_BYTES + 1)
+            if len(data) != member.size:
+                raise ValueError(f"size mismatch in tar member: {name}")
+            if any(not (b == 0x0A or 0x20 <= b <= 0x7E) for b in data):
+                raise ValueError(f"disallowed byte in C pass file: {name}")
+            files_map[name] = data
+    if not files_map:
+        raise ValueError("no C pass files in passed.tar")
+    computed = _compute_c_passes_key(prefix, files_map)
+    if computed != expected_key:
+        raise ValueError(f"C pass key mismatch: {computed} != {expected_key}")
+    parent = os.path.dirname(os.path.abspath(dest_dir))
+    os.makedirs(parent, exist_ok=True)
+    tmp_dir = tempfile.mkdtemp(prefix=".c-pass-stage.", dir=parent)
+    try:
+        os.chmod(tmp_dir, 0o755)
+        for name, data in files_map.items():
+            out_path = os.path.join(tmp_dir, name)
+            with open(out_path, "wb") as f:
+                f.write(data)
+            os.chmod(out_path, 0o644)
+        if os.path.exists(dest_dir):
+            shutil.rmtree(dest_dir)
+        os.replace(tmp_dir, dest_dir)
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+
+
+def _check_warm(platform, proof, tree, rev, deb, caches, now, scope_hash=None):
+    """Return ('warm' | 'stage_c_pass' | 'cold', passed_key_or_none)."""
     # The PR packs these alongside passed.tar. In particular, a new C pass
-    # changes the final key: let main import and publish it as usual.
+    # changes the final key: on main, macos/windows may stage passed.tar into
+    # the main cache on Ubuntu before skipping; linux also requires cc cache.
     lines = proof.splitlines()
     if platform == "linux":
         # The last line names the compiled C that the PR ended with (scripts/ci-cc.sh). What it had to compile is stored by
@@ -495,36 +589,41 @@ def warm(platform, proof, tree, rev, deb, caches, now, scope_hash=None):
         cc = lines.pop() if lines else ""
         if not CC_KEY.fullmatch(cc) or cc not in caches:
             print(platform, "main has not stored all of the compiled C")
-            return False
+            return "cold", None
     if len(lines) == 4:
         tested, passed, cas, git = lines
         if tested != tree:
             print(platform, "tested tree differs from main")
-            return False
+            return "cold", None
     elif len(lines) == 5:
         tested, passed, cas, git, tested_scope = lines
         if not HEX40.fullmatch(tested) or not HEX64.fullmatch(tested_scope):
             print(platform, "invalid scoped reuse proof")
-            return False
+            return "cold", None
         if tested_scope != scope_hash:
             print(platform, "tested scope differs from main")
-            return False
+            return "cold", None
     else:
         print(platform, "invalid reuse.txt line count")
-        return False
+        return "cold", None
     system = JOBS[platform].split()[0]
-    prefix = f"c-suite-passed-v1-{system}-"
+    prefix = C_PASS_PREFIX[platform]
     if not re.fullmatch(prefix + "[0-9a-f]{16}", passed):
         print(platform, "invalid C pass key")
-        return False
-    if next((k for k in caches if k.startswith(prefix)), None) != passed:
-        print(platform, "newest C pass cache missing or different")
-        return False
+        return "cold", None
+    c_pass_warm = next((k for k in caches if k.startswith(prefix)), None) == passed
     if platform == "windows":
-        return True
-    if platform == "linux" and (not deb.startswith("apt-v1-") or deb not in caches):
-        print(platform, "apt cache unavailable")
-        return False
+        if c_pass_warm:
+            return "warm", passed
+        print(platform, "newest C pass cache missing or different")
+        return "stage_c_pass", passed
+    if platform == "linux":
+        if not c_pass_warm:
+            print(platform, "newest C pass cache missing or different")
+            return "cold", None
+        if not deb.startswith("apt-v1-") or deb not in caches:
+            print(platform, "apt cache unavailable")
+            return "cold", None
     arch, target = ("X64", "linux-x64") if platform == "linux" else ("ARM64", "darwin-arm64")
     bucket = now.strftime("%Y-%m-%d")
     match = re.fullmatch(f"pion-native-cas-{platform}-{target}-[0-9a-f]{{16}}-"
@@ -535,7 +634,15 @@ def warm(platform, proof, tree, rev, deb, caches, now, scope_hash=None):
              and timedelta() <= now - caches[cas] < timedelta(hours=24))
     if not ready:
         print(platform, "toolchain, git cache or current CAS bucket missing or stale")
-    return ready
+        return "cold", None
+    if c_pass_warm:
+        return "warm", passed
+    print(platform, "newest C pass cache missing or different")
+    return "stage_c_pass", passed
+
+
+def warm(platform, proof, tree, rev, deb, caches, now, scope_hash=None):
+    return _check_warm(platform, proof, tree, rev, deb, caches, now, scope_hash)[0] == "warm"
 
 
 def listing(body, key):
@@ -591,32 +698,65 @@ def _find_merged_pr_run(env, workflow_file, fetch):
     return pr, run
 
 
-def _read_artifact_proof(artifacts, label, fetch):
+def _read_artifact_entries(artifacts, label, fetch, need_tar=False):
     files = [a for a in artifacts if a["name"] == label and a["expired"] is False]
-    if len(files) != 1 or not 0 < files[0]["size_in_bytes"] < 2**20:
-        return None
-    # Read only the small metadata entry, never extract or execute PR files.
+    if len(files) != 1 or not 0 < files[0]["size_in_bytes"] <= MAX_PASSED_TAR_BYTES:
+        return None, None
+    # Read only bounded entries in memory; passed.tar is separately validated before staging.
     with zipfile.ZipFile(io.BytesIO(fetch(f"actions/artifacts/{files[0]['id']}/zip"))) as z:
         if z.namelist().count("reuse.txt") != 1 or z.getinfo("reuse.txt").file_size > 512:
+            return None, None
+        proof = z.read("reuse.txt").decode("ascii")
+        tar_bytes = None
+        if need_tar:
+            if z.namelist().count("passed.tar") != 1:
+                return proof, None
+            info = z.getinfo("passed.tar")
+            if 0 < info.file_size <= MAX_PASSED_TAR_BYTES:
+                tar_bytes = z.read("passed.tar")
+        return proof, tar_bytes
+
+
+def _read_artifact_proof(artifacts, label, fetch):
+    return _read_artifact_entries(artifacts, label, fetch, need_tar=False)[0]
+
+
+def _read_passed_tar_artifact(artifacts, label, fetch):
+    files = [a for a in artifacts if a["name"] == label and a["expired"] is False]
+    if len(files) != 1 or not 0 < files[0]["size_in_bytes"] <= MAX_PASSED_TAR_BYTES:
+        return None
+    with zipfile.ZipFile(io.BytesIO(fetch(f"actions/artifacts/{files[0]['id']}/zip"))) as z:
+        if z.namelist().count("passed.tar") != 1:
             return None
-        return z.read("reuse.txt").decode("ascii")
+        info = z.getinfo("passed.tar")
+        if not 0 < info.file_size <= MAX_PASSED_TAR_BYTES:
+            return None
+        return z.read("passed.tar")
 
 
-def decide(env, tree, fetch, now, resolve_base=_resolve_pr_base,
-           scope_fn=scope_tree_hash, parent_fn=_parent_sha):
+def _pr_run_matches(run, workflow_file, repo, head):
+    return (run["event"] == "pull_request"
+            and run["path"] == f".github/workflows/{workflow_file}"
+            and first_success(run, head)
+            and run["head_repository"]["full_name"] == repo
+            and run["head_commit"]["id"] == head)
+
+
+def decide_with_staging(env, tree, fetch, now, resolve_base=_resolve_pr_base,
+                        scope_fn=scope_tree_hash, parent_fn=_parent_sha, stage_dir=""):
     event = env["GITHUB_EVENT_NAME"]
     if event == "pull_request":
-        return _decide_pr(env, fetch, resolve_base, scope_fn)
+        return _decide_pr(env, fetch, resolve_base, scope_fn), {}
     if event != "push" or env["GITHUB_REF"] != MAIN:
         print("not a main push")
-        return set()
+        return set(), {}
     sha = env["GITHUB_SHA"]
     if not all(HEX40.fullmatch(value) for value in (sha, tree, env["PION_REV"])):
         print("invalid revision")
-        return set()
+        return set(), {}
     caches, accessed = _load_main_caches(fetch, now)
     if caches is None:
-        return set()
+        return set(), {}
 
     skip = set()
     # Path A: skip macos/windows when unchanged relative to HEAD~1 and baseline caches are warm.
@@ -638,78 +778,91 @@ def decide(env, tree, fetch, now, resolve_base=_resolve_pr_base,
 
     remaining = [platform for platform in JOBS if platform not in skip]
     if not remaining:
-        return skip
+        return skip, {}
 
     # Path B: reuse a merged PR's verified artifacts and warm caches.
     pr, run = _find_merged_pr_run(env, "ci.yml", fetch)
     if pr is None:
-        return skip
+        return skip, {}
     head = pr["head"]["sha"]
     base = f"actions/runs/{run['id']}"
     jobs = listing(fetch(base + "/attempts/1/jobs"), "jobs")
     artifacts = listing(fetch(base + "/artifacts"), "artifacts")
+    staged = {}
     for platform in remaining:
         name = JOBS[platform]
         matches = [j for j in jobs if j["name"] == name]
         if len(matches) != 1 or not first_success(matches[0], head):
             print(platform, "no unique successful first-attempt job")
             continue
-        label = f"c-suite-passed-pr{pr['number']}-{name.split()[0]}"
-        proof = _read_artifact_proof(artifacts, label, fetch)
+        os_name = name.split()[0]
+        label = f"c-suite-passed-pr{pr['number']}-{os_name}"
+        want_tar = bool(stage_dir) and platform in STAGEABLE_PLATFORMS
+        proof, tar_bytes = _read_artifact_entries(artifacts, label, fetch, need_tar=want_tar)
         if proof is None:
             print(platform, "missing or invalid PR artifact")
             continue
         current_scope = scope_fn(f"ci-{platform}", "HEAD")
-        if warm(platform, proof, tree, env["PION_REV"], env["DEB_KEY"], caches, now, current_scope):
+        status, passed_key = _check_warm(
+            platform, proof, tree, env["PION_REV"], env["DEB_KEY"], caches, now, current_scope,
+        )
+        if status == "warm":
             skip.add(platform)
-    return skip
+        elif status == "stage_c_pass" and want_tar:
+            dest = os.path.join(stage_dir, platform)
+            try:
+                if tar_bytes is None:
+                    raise ValueError("missing passed.tar in artifact")
+                prefix = C_PASS_PREFIX[platform]
+                _extract_and_verify_passed_tar(tar_bytes, passed_key, prefix, dest)
+                staged[platform] = passed_key
+                print(platform, f"staged C pass cache {passed_key}")
+            except Exception as error:
+                shutil.rmtree(dest, ignore_errors=True)
+                print(platform, f"failed to stage C pass cache ({type(error).__name__}: {error})")
+    if staged:
+        try:
+            final_run = json.loads(fetch(base))
+            if not _pr_run_matches(final_run, "ci.yml", env["GITHUB_REPOSITORY"], head):
+                print("PR workflow run changed during verification; dropping staged caches")
+                for platform in staged:
+                    shutil.rmtree(os.path.join(stage_dir, platform), ignore_errors=True)
+                staged = {}
+        except Exception as error:
+            print(f"failed to re-verify PR workflow run ({type(error).__name__}); dropping staged caches")
+            for platform in staged:
+                shutil.rmtree(os.path.join(stage_dir, platform), ignore_errors=True)
+            staged = {}
+    return skip, staged
 
 
-def _ffmpeg_macos_caches_warm(fetch, now, rev, passed, cas, git):
-    """Return True if main holds the matching C-pass cache and warm 24h CAS/git/toolchain caches."""
+def decide(env, tree, fetch, now, resolve_base=_resolve_pr_base,
+           scope_fn=scope_tree_hash, parent_fn=_parent_sha):
+    return decide_with_staging(
+        env, tree, fetch, now, resolve_base=resolve_base, scope_fn=scope_fn, parent_fn=parent_fn,
+    )[0]
+
+
+def _check_ffmpeg_macos_caches_warm(fetch, now, rev, passed, cas, git):
+    """Return 'warm' | 'stage_c_pass' | 'cold' for ffmpeg-macos main caches."""
     if not HEX40.fullmatch(rev):
         print("ffmpeg-macos invalid PION_REV")
-        return False
+        return "cold"
     if not re.fullmatch(FFMPEG_MACOS_C_PASS_PREFIX + "[0-9a-f]{16}", passed):
         print("ffmpeg-macos invalid C pass key")
-        return False
+        return "cold"
     bucket = now.strftime("%Y-%m-%d")
     match = re.fullmatch(CAS_FFMPEG_MACOS_FMT.format(bucket=bucket), cas)
     if not match or git != f"pion-native-git-darwin-arm64-{match[1]}":
         print("ffmpeg-macos invalid or wrong-bucket CAS/git key")
-        return False
-
-    c_page = json.loads(fetch(
-        f"actions/caches?ref={MAIN}&key={FFMPEG_MACOS_C_PASS_PREFIX}"
-        "&sort=created_at&direction=desc&per_page=10"
-    ))
-    if type(c_page["total_count"]) is not int or min(10, c_page["total_count"]) != len(c_page["actions_caches"]):
-        print("ffmpeg-macos incomplete C pass cache page")
-        return False
-    c_entries = [c for c in c_page["actions_caches"] if c["key"].startswith(FFMPEG_MACOS_C_PASS_PREFIX)]
-    if not c_entries:
-        print("ffmpeg-macos newest C pass cache missing")
-        return False
-    newest = max(c_entries, key=lambda c: _parse_ts(c["created_at"]))
-    c_created = _parse_ts(newest["created_at"])
-    c_accessed = _parse_ts(newest["last_accessed_at"])
-    if (
-        newest["key"] != passed
-        or newest["ref"] != MAIN
-        or type(newest["size_in_bytes"]) is not int
-        or newest["size_in_bytes"] <= 0
-        or not (now - CACHE_SEEN < c_created <= now)
-        or not _fresh(c_accessed, now, CACHE_FRESH)
-    ):
-        print("ffmpeg-macos newest C pass cache missing, stale or different")
-        return False
+        return "cold"
 
     cas_page = json.loads(fetch(
         f"actions/caches?ref={MAIN}&key={cas}&sort=last_accessed_at&direction=desc&per_page=10"
     ))
     if type(cas_page["total_count"]) is not int or min(10, cas_page["total_count"]) != len(cas_page["actions_caches"]):
         print("ffmpeg-macos incomplete CAS cache page")
-        return False
+        return "cold"
     cas_warm = False
     for c in cas_page["actions_caches"]:
         if c["key"] != cas or c["ref"] != MAIN:
@@ -723,70 +876,122 @@ def _ffmpeg_macos_caches_warm(fetch, now, rev, passed, cas, git):
             break
     if not cas_warm:
         print("ffmpeg-macos current 24h CAS bucket missing or stale")
-        return False
+        return "cold"
 
     prebuilt = f"pionc-prebuilt-macOS-ARM64-{rev}-v1"
     if not _has_fresh_main_cache(fetch, now, git, window=CACHE_FRESH):
         print("ffmpeg-macos git cache missing or stale")
-        return False
+        return "cold"
     if not _has_fresh_main_cache(fetch, now, prebuilt, window=CACHE_FRESH):
         print("ffmpeg-macos prebuilt toolchain cache missing or stale")
-        return False
-    return True
+        return "cold"
+
+    c_page = json.loads(fetch(
+        f"actions/caches?ref={MAIN}&key={FFMPEG_MACOS_C_PASS_PREFIX}"
+        "&sort=created_at&direction=desc&per_page=10"
+    ))
+    if type(c_page["total_count"]) is not int or min(10, c_page["total_count"]) != len(c_page["actions_caches"]):
+        print("ffmpeg-macos incomplete C pass cache page")
+        return "cold"
+    c_entries = [c for c in c_page["actions_caches"] if c["key"].startswith(FFMPEG_MACOS_C_PASS_PREFIX)]
+    if not c_entries:
+        print("ffmpeg-macos newest C pass cache missing")
+        return "stage_c_pass"
+    newest = max(c_entries, key=lambda c: _parse_ts(c["created_at"]))
+    c_created = _parse_ts(newest["created_at"])
+    c_accessed = _parse_ts(newest["last_accessed_at"])
+    if (
+        newest["key"] != passed
+        or newest["ref"] != MAIN
+        or type(newest["size_in_bytes"]) is not int
+        or newest["size_in_bytes"] <= 0
+        or not (now - CACHE_SEEN < c_created <= now)
+        or not _fresh(c_accessed, now, CACHE_FRESH)
+    ):
+        print("ffmpeg-macos newest C pass cache missing, stale or different")
+        return "stage_c_pass"
+    return "warm"
 
 
-def decide_ffmpeg_macos_reuse(env, fetch, now, scope_fn=scope_tree_hash):
-    """Return True if a main push can reuse ffmpeg-macos without missing any cache refresh."""
+def _ffmpeg_macos_caches_warm(fetch, now, rev, passed, cas, git):
+    return _check_ffmpeg_macos_caches_warm(fetch, now, rev, passed, cas, git) == "warm"
+
+
+def decide_ffmpeg_macos_reuse_with_staging(env, fetch, now, scope_fn=scope_tree_hash, stage_dir=""):
+    """Return (skip_bool, staged_c_pass_key_or_none) for a main push of ffmpeg-macos."""
     if env["GITHUB_EVENT_NAME"] != "push" or env["GITHUB_REF"] != MAIN:
         print("not a main push")
-        return False
+        return False, None
     if env.get("GITHUB_RUN_ATTEMPT", "1") != "1":
         print("not a first attempt")
-        return False
+        return False, None
     if not HEX40.fullmatch(env["GITHUB_SHA"]):
         print("invalid revision")
-        return False
+        return False, None
     rev = env.get("PION_REV", "")
     if not HEX40.fullmatch(rev):
         print("invalid PION_REV")
-        return False
+        return False, None
     pr, run = _find_merged_pr_run(env, "ffmpeg-macos.yml", fetch)
     if pr is None:
-        return False
+        return False, None
     head = pr["head"]["sha"]
     base = f"actions/runs/{run['id']}"
     jobs = listing(fetch(base + "/attempts/1/jobs"), "jobs")
     matches = [j for j in jobs if j["name"] == "FFmpeg on macOS ARM64"]
     if len(matches) != 1 or not first_success(matches[0], head):
         print("ffmpeg-macos no unique successful first-attempt job")
-        return False
+        return False, None
     artifacts = listing(fetch(base + "/artifacts"), "artifacts")
     proof = _read_artifact_proof(artifacts, f"reuse-ffmpeg-macos-pr{pr['number']}", fetch)
     if proof is None:
         print("ffmpeg-macos missing or invalid PR artifact")
-        return False
+        return False, None
     lines = proof.splitlines()
     if len(lines) != 5:
         print("ffmpeg-macos invalid reuse.txt line count")
-        return False
+        return False, None
     tested_tree, passed, cas, git, tested_scope = lines
     if not HEX40.fullmatch(tested_tree) or not HEX64.fullmatch(tested_scope):
         print("ffmpeg-macos invalid scoped reuse proof")
-        return False
+        return False, None
     if tested_scope != scope_fn("ffmpeg-macos", "HEAD"):
         print("ffmpeg-macos tested scope differs from main")
-        return False
-    if not _ffmpeg_macos_caches_warm(fetch, now, rev, passed, cas, git):
-        return False
+        return False, None
+    cache_status = _check_ffmpeg_macos_caches_warm(fetch, now, rev, passed, cas, git)
+    if cache_status == "cold":
+        return False, None
+    staged_key = None
+    if cache_status == "stage_c_pass":
+        if not stage_dir:
+            return False, None
+        dest = os.path.join(stage_dir, "ffmpeg-macos")
+        try:
+            tar_bytes = _read_passed_tar_artifact(
+                artifacts, f"ffmpeg-macos-c-passed-pr{pr['number']}-macOS", fetch,
+            )
+            if tar_bytes is None:
+                raise ValueError("missing or invalid C pass artifact")
+            _extract_and_verify_passed_tar(tar_bytes, passed, FFMPEG_MACOS_C_PASS_PREFIX, dest)
+            staged_key = passed
+            print(f"ffmpeg-macos staged C pass cache {passed}")
+        except Exception as error:
+            shutil.rmtree(dest, ignore_errors=True)
+            print(f"ffmpeg-macos failed to stage C pass cache ({type(error).__name__}: {error})")
+            return False, None
     final_run = json.loads(fetch(base))
-    if not (final_run["event"] == "pull_request"
-            and final_run["path"] == ".github/workflows/ffmpeg-macos.yml"
-            and first_success(final_run, head)
-            and final_run["head_repository"]["full_name"] == env["GITHUB_REPOSITORY"]
-            and final_run["head_commit"]["id"] == head):
+    if not _pr_run_matches(final_run, "ffmpeg-macos.yml", env["GITHUB_REPOSITORY"], head):
+        if staged_key:
+            shutil.rmtree(os.path.join(stage_dir, "ffmpeg-macos"), ignore_errors=True)
         print("ffmpeg-macos PR workflow run changed during verification")
-        return False
-    return True
+        return False, None
+    if staged_key:
+        return False, staged_key
+    return True, None
+
+
+def decide_ffmpeg_macos_reuse(env, fetch, now, scope_fn=scope_tree_hash):
+    return decide_ffmpeg_macos_reuse_with_staging(env, fetch, now, scope_fn=scope_fn)[0]
 
 
 def decide_workflow_reuse(env, workflow_file, job_name, artifact_fmt, scope, fetch,
@@ -993,23 +1198,45 @@ def decide_ffmpeg_web(env, fetch, now, resolve_base=_resolve_pr_base,
     return True
 
 
-def reuse(env, tree, fetch=api):
+def reuse_with_staging(env, tree, fetch=api, stage_dir=""):
     try:
-        return decide(env, tree, fetch, datetime.now(timezone.utc))
+        return decide_with_staging(
+            env, tree, fetch, datetime.now(timezone.utc), stage_dir=stage_dir,
+        )
     except Exception as error:
         print(f"Run all jobs: incomplete reuse evidence ({type(error).__name__})")
-        return set()
+        if stage_dir:
+            for platform in STAGEABLE_PLATFORMS:
+                shutil.rmtree(os.path.join(stage_dir, platform), ignore_errors=True)
+        return set(), {}
+
+
+def reuse(env, tree, fetch=api):
+    return reuse_with_staging(env, tree, fetch=fetch)[0]
 
 
 def workflow_output(name, env, fetch=api, now=None):
     if now is None:
         now = datetime.now(timezone.utc)
     if name == "ffmpeg-macos":
+        stage_dir = env.get("C_PASS_STAGE_DIR", "")
+        if env.get("GITHUB_EVENT_NAME") != "push" or env.get("GITHUB_REF") != MAIN:
+            stage_dir = ""
         try:
-            skip = decide_ffmpeg_macos_reuse(env, fetch, now)
+            skip, staged_key = decide_ffmpeg_macos_reuse_with_staging(
+                env, fetch, now, stage_dir=stage_dir,
+            )
         except Exception as error:
             print(f"Run macos: incomplete reuse evidence ({type(error).__name__})")
-            skip = False
+            if stage_dir:
+                shutil.rmtree(os.path.join(stage_dir, "ffmpeg-macos"), ignore_errors=True)
+            skip, staged_key = False, None
+        if stage_dir:
+            return [
+                ("skip_macos", skip),
+                ("stage_macos", bool(staged_key)),
+                ("c_pass_key_macos", staged_key or ""),
+            ]
         return [("skip_macos", skip)]
     if name == "ffmpeg-devices-macos":
         try:
@@ -1094,7 +1321,7 @@ def workflow_output(name, env, fetch=api, now=None):
 def _write_outputs(pairs):
     with open(os.environ["GITHUB_OUTPUT"], "a") as output:
         for key, value in pairs:
-            text = str(value).lower()
+            text = value if isinstance(value, str) else str(value).lower()
             print(f"{key}={text}")
             print(f"{key}={text}", file=output)
 
@@ -1112,8 +1339,17 @@ def main(argv):
     if argv:
         raise SystemExit("usage: main_reuse.py [--scope <scope> [rev] | --workflow <name>]")
     tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
-    skip = reuse(os.environ, tree)
-    _write_outputs([(f"skip_{platform}", platform in skip) for platform in JOBS])
+    stage_dir = os.environ.get("C_PASS_STAGE_DIR", "")
+    if os.environ.get("GITHUB_EVENT_NAME") != "push" or os.environ.get("GITHUB_REF") != MAIN:
+        stage_dir = ""
+    skip, staged = reuse_with_staging(os.environ, tree, stage_dir=stage_dir)
+    outputs = [(f"skip_{platform}", platform in skip) for platform in JOBS]
+    if stage_dir:
+        for platform in ("macos", "windows"):
+            key = staged.get(platform, "")
+            outputs.append((f"stage_{platform}", bool(key)))
+            outputs.append((f"c_pass_key_{platform}", key))
+    _write_outputs(outputs)
 
 
 if __name__ == "__main__":

@@ -63,11 +63,11 @@ WARM_FAMILY_SPECS = (
         lambda m: ((m.group(1),), True, f"{m.group(1)}-"),
     ),
     (
-        re.compile(rf"(c-suite-passed-v1-{OS_NAME})-{HASH}"),
+        re.compile(rf"(c-suite-passed-v[12]-{OS_NAME})-{HASH}"),
         lambda m: ((m.group(1),), True, f"{m.group(1)}-"),
     ),
     (
-        re.compile(rf"(ffmpeg-macos-c-passed-v1-{OS_NAME})-{HASH}"),
+        re.compile(rf"(ffmpeg-macos-c-passed-v[12]-{OS_NAME})-{HASH}"),
         lambda m: ((m.group(1),), True, f"{m.group(1)}-"),
     ),
     (

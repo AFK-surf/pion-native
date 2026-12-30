@@ -4,6 +4,8 @@ one begins in the place of one that is held up (`pool_minds`).
 
 What is to hold: nothing lies there for good while a thread sleeps or one more could be started, also where what a thread took never ends.
 Only one looks on at a time. And once all is done no more threads are left than `most`, but for those that are held up for good.
+The one that looks who is held up has a model of its own (`eye`), with the `Io` that closes: it is there as long as something lies there for which nobody
+is free, and once the `Io` closes and nothing does it ends, without waiting for its next look.
 
 One step is what somebody does with the lock, or one call for a thread, which comes behind that. Who is called may come late, and then
 whoever brings something may call another one or not. Who has the lock first is up to the system, a thread may wake for no reason, and
@@ -27,6 +29,11 @@ FIXES = {
     'tell': 'whoever brings something for which nobody is free has one look for that',
     'stay': 'that one looks again as long as something lies there',
     'back': 'whoever was held up says when that is over, and ends if there are too many',
+}
+EYE = {
+    'called': 'whoever takes the last thing while the `Io` closes calls the one that looks',
+    'minds': 'which says that it looks (`minds = 2`) also where nothing but the end of the `Io` woke it',
+    'woken': 'whoever closes the `Io` wakes it',
 }
 def setups():
     for givers, each, most, sleep, ends, look, odd in itertools.product((1, 2), (1, 2, 3), (1, 2, 3), (0, 1, 2, 3), (1, 0), (0, 1), (0, 1)):
@@ -110,12 +117,46 @@ def search(givers, each, most, sleep, ends, look, odd, more, without=None):
         for s in after:
             if s not in came: came[s] = state; todo.append(s)
     return len(came), None
+def eye(left, without=None):
+    """The same of the one that looks. A state: for how many things that lie there nobody is free, for how many of them a thread was begun that is not there
+    yet, how many are still to come, whether the `Io` closes, `minds`, where that one is, and whether somebody is about to call it"""
+    GONE, BEGINS, WAITS, SLEEPS, WOKEN, CALLED = 'is not there', 'begins', 'waits for its next look', 'sleeps', 'wakes from its wait', 'wakes from its sleep'
+    wakes = {WAITS: WOKEN, SLEEPS: CALLED}
+    start = (0, 0, left, 0, 0, GONE, 0)
+    came, todo = {start: None}, [start]
+    for state in todo:
+        lie, come, left, closing, minds, at, call = state
+        after, ends = [], closing and not lie
+        if left and not closing: # `pool_add`: there is room for one more thread, or not, and then `pool_mind`
+            after.append((lie + 1, come + 1, left - 1, 0, minds, at, call))
+            after.append((lie + 1, come, left - 1, 0, 2, at if minds else BEGINS, call or minds == 1))
+        if call: after.append((lie, come, left, closing, minds, wakes.get(at, at), 0))
+        if lie: # `pool_fewer`
+            now = wakes.get(at, at) if minds == 2 and closing and lie == 1 and without != 'called' else at
+            for still in {max(come - 1, 0), min(come, lie - 1)}: after.append((lie - 1, still, left, closing, minds, now, call))
+        if not closing: after.append((lie, come, left, 1, minds, at if without == 'woken' else wakes.get(at, at), call))
+        if at == WAITS: after.append((lie, come, left, closing, minds, WOKEN, call)) # it is time
+        if at in (BEGINS, WOKEN, CALLED): # `pool_minds`
+            if at != BEGINS and not lie and not closing and not (at == CALLED and minds == 2): after.append((lie, come, left, closing, 1, SLEEPS, call))
+            elif ends: after.append((lie, come, left, closing, 0, GONE, call))
+            else: after.append((lie, come, left, closing, minds if without == 'minds' else 2, WAITS, call))
+        if not call and (lie > come and at in (SLEEPS, GONE) or ends and at in (WAITS, SLEEPS)):
+            way = [state]
+            while came[way[-1]]: way.append(came[way[-1]])
+            return len(came), way[::-1]
+        for s in after:
+            if s not in came: came[s] = state; todo.append(s)
+    return len(came), None
 def tell(setup, way):
     print('  ' + ', '.join(f'{k} {v}' for k, v in setup.items()))
     for lie, comes, left, due, threads, _, _, minds, held in way:
         print(f'    {lie} lie there, comes {comes}, still to add {left}, to call {due}, {held} held up, ' + ('nobody looks', 'one is about to be called to look', 'one looks')[minds]
               + ': ' + ', '.join(what + (f' and calls {n}' if n else '') + (f' since {age} looks' if age else '') for what, n, age in threads))
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] in EYE:
+        for lie, come, left, closing, minds, at, call in eye(3, sys.argv[1])[1]:
+            print(f'    {lie} lie there, a thread comes for {come}, {left} still to come, minds {minds}' + ', the `Io` closes' * closing + f': it {at}' + ', and is about to be called' * call)
+        return
     if len(sys.argv) > 1:
         ways = [(s, w) for s in setups() for w in [search(**s, without=sys.argv[1])[1]] if w]
         if ways: tell(*min(ways, key=lambda x: len(x[1])))
@@ -129,6 +170,13 @@ def main():
     for fix, what in FIXES.items():
         found = sum(search(**s, without=fix)[1] is not None for s in setups())
         print(f'without "{what}": ' + (f'found in {found} setups' if found else 'NOT FOUND'))
+        wrong += not found
+    states, way = eye(3)
+    print(f'the one that looks: {states} states' + (', and it does not hold' if way else ''))
+    wrong += way is not None
+    for fix, what in EYE.items():
+        found = eye(3, fix)[1] is not None
+        print(f'without "{what}": ' + ('found' if found else 'NOT FOUND'))
         wrong += not found
     print('all as it has to be' if not wrong else 'WRONG')
     sys.exit(wrong > 0)

@@ -497,7 +497,7 @@ own `Channel`, `Mutex`, `scope` and `sleep_ms`. On Linux and macOS, `Auto` takes
 - An `Io` has 32 of those threads, for all its files and names together. So no more than 32 of these calls are under way at a time, however
   many tasks make one. A thread that is at the same call for longer than 0.1 s does not count (after 0.15.5): another one takes its place, up to
   512 in all. So while 40 tasks wait for a server that does not answer, a file on this machine is opened after 0.1 to 0.2 s, and behind 200 of
-  them after 1 to 2 s, since the first 32 of what waits have the new threads each time. With 0.15.5 and before it waits until the server answers, and
+  them after 1 to 2.5 s, since the first 32 of what waits have the new threads each time. With 0.15.5 and before it waits until the server answers, and
   after that it still does behind 512 of them. So give the files of such a server an `Io` of their own.
 - To close a file can take long as well. Where that is known `io.close_file(f)` has one of those threads do it (since 0.15.1). On Linux that is any file on NFS, SMB, 9P or FUSE, since the server is asked; one that had something in it before
   `truncate=true` emptied it, which ext4, XFS and Btrfs write to the disk then (on a machine of GitHub's 128 MiB took half a

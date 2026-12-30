@@ -2229,15 +2229,7 @@ static void *stall_watch(void *v) {
 }
 /* Once in a process, and anew in the child of a `fork`: nobody waits for it there, though it may say so. */
 static void watch_call_begin(void) {
-#ifdef __linux__
-  pthread_condattr_t c;
-  pthread_condattr_init(&c);
-  pthread_condattr_setclock(&c, CLOCK_MONOTONIC);
-  pthread_cond_init(&g_watch_call, &c);
-  pthread_condattr_destroy(&c);
-#else /* there `watch_until` tells it how long, not until when */
-  pthread_cond_init(&g_watch_call, NULL);
-#endif
+  cv_init(&g_watch_call);
 }
 /* With `g_watch_lock`, by whoever has something for it to look at. 0: the system has no thread for that. */
 static int watch_begin(void) {

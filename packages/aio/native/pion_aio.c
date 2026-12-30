@@ -163,17 +163,19 @@ typedef pthread_cond_t cv;
 static void mu_init(mu *m) { pthread_mutex_init(m, NULL); }
 static void mu_destroy(mu *m) { pthread_mutex_destroy(m); }
 static void mu_unlock(mu *m) { pthread_mutex_unlock(m); }
-static void cv_init(cv *c) { pthread_cond_init(c, NULL); }
+static void cv_init(cv *c) { /* its waits that have an end go by the clock that nobody sets */
+#ifdef __APPLE__
+  pthread_cond_init(c, NULL);
+#else
+  pthread_condattr_t a;
+  pthread_condattr_init(&a);
+  pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+  pthread_cond_init(c, &a);
+  pthread_condattr_destroy(&a);
+#endif
+}
 static void cv_destroy(cv *c) { pthread_cond_destroy(c); }
 static void cv_wait(cv *c, mu *m) { pthread_cond_wait(c, m); }
-static void cv_wait_ns(cv *c, mu *m, int64_t ns) { /* or longer */
-  struct timespec t;
-  clock_gettime(CLOCK_REALTIME, &t); /* macOS has no other clock for that; a change of it only has one come late */
-  ns += t.tv_nsec;
-  t.tv_sec += (time_t)(ns / 1000000000);
-  t.tv_nsec = (long)(ns % 1000000000);
-  pthread_cond_timedwait(c, m, &t);
-}
 static void cv_all(cv *c) { pthread_cond_broadcast(c); }
 static void cv_one(cv *c) { pthread_cond_signal(c); }
 static int64_t now_ns(void) {
@@ -181,6 +183,15 @@ static int64_t now_ns(void) {
   clock_gettime(CLOCK_MONOTONIC, &t);
   return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
+static void cv_wait_ns(cv *c, mu *m, int64_t ns) { /* or longer */
+#ifdef __APPLE__ /* it cannot be told of another clock, but takes how long as well */
+  pthread_cond_timedwait_relative_np(c, m, &(struct timespec){(time_t)(ns / 1000000000), (long)(ns % 1000000000)});
+#else
+  ns += now_ns();
+  pthread_cond_timedwait(c, m, &(struct timespec){.tv_sec = (time_t)(ns / 1000000000), .tv_nsec = (long)(ns % 1000000000)});
+#endif
+}
+#undef CLOCK_REALTIME /* nothing here goes by the clock on the wall: where that is set back whoever waits would wait for so much longer */
 /* What a lock guards here is mostly done in some 100 ns. Yet whoever finds a `pthread_mutex_t` taken goes to sleep at once, and to be called again
  * takes many times as long, also for the one that has to call. So it is tried for `SOON_NS` first. */
 #define SOON_NS 1000
@@ -2294,12 +2305,14 @@ static int pool_looks(io_t *io, int slept) { /* with the lock, which it lets go 
  * To look more often is no way to more answers from a server that is only slow. With few processors many that just compute are not over sooner either when all
  * began at a time, and with more threads each of them takes even longer. */
 #ifndef POOL_HELD_NS
-#define POOL_HELD_NS 100000000
+#define POOL_HELD_NS INT64_C(100000000)
 #endif
 #define POOL_MOST 512
 #ifdef PION_AIO_TESTING
 static _Atomic int64_t g_pool_held;
 static _Atomic int32_t g_pool_most, g_pool_minders;
+AS_WIDE(POOL_HELD_NS, g_pool_held);
+AS_WIDE(POOL_MOST, g_pool_most);
 #undef POOL_MOST
 #define POOL_MOST (atomic_load(&g_pool_most) ? atomic_load(&g_pool_most) : 512)
 #define POOL_HELD() (atomic_load(&g_pool_held) ? atomic_load(&g_pool_held) : POOL_HELD_NS)
@@ -2341,6 +2354,7 @@ static void pool_minds(io_t *io) {
   gap(46);
   mu_lock(&io->lock);
   while (pool_full(io) || !atomic_load(&io->closing)) {
+    io->minds = 2; /* also where `shutdown` woke it, and nobody who brought something */
     pool_look(io);
     cv_wait_ns(&io->minder, &io->lock, POOL_HELD());
     while (!pool_full(io) && !atomic_load(&io->closing)) {
@@ -5438,17 +5452,19 @@ void pion_aio_test_pool_held(int64_t ns, int32_t most);
 void pion_aio_test_pool_held(int64_t ns, int32_t most) { atomic_store(&g_pool_most, most); atomic_store(&g_pool_held, ns); }
 /* So many were called (0), looked on (1) or do so now (2), of all pools. This one has so many threads (3), and so many of them have nothing to do (4).
  * And after so many ns the one that comes is late (5). So many are held up (6), somebody looks for that (7: 2), and did so often (8). So many are there for
- * that, in all pools (9). And whoever asks that looks once (10). */
+ * that, in all pools (9). And whoever asks that looks once (10). So many things lie there (11). And the one that looks is called for something that is
+ * taken before it comes (12). `h` may be that of a batch, for when the `Io` is closed. */
 int64_t pion_aio_test_pool(int64_t h, int32_t what);
 int64_t pion_aio_test_pool(int64_t h, int32_t what) {
   if (what == 5) return POOL_LATE_US * 1000;
   if (what == 9) return atomic_load(&g_pool_minders);
   if (what < 3) return atomic_load(what == 0 ? &g_pool_called : what == 1 ? &g_pool_looked : &g_pool_looking);
   slot *s = pin(h, K_IO);
-  io_t *io = s->p;
+  io_t *io = s ? s->p : batch_of(h, &s)->io;
   mu_lock(&io->lock);
   if (what == 10) pool_look(io);
-  int64_t r = what == 3 ? io->threads : what == 4 ? io->idle + io->looks : what == 6 ? io->held : what == 7 ? io->minds : (int64_t)io->look;
+  if (what == 12) { io->minds = 2; cv_one(&io->minder); }
+  int64_t r = what == 3 ? io->threads : what == 4 ? io->idle + io->looks : what == 6 ? io->held : what == 7 ? io->minds : what == 11 ? io->queued : (int64_t)io->look;
   mu_unlock(&io->lock);
   unpin(s);
   return r;

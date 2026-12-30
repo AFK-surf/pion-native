@@ -1,6 +1,6 @@
 /* The threads of an `Io` that do what lies in its pool: who of them is called for it, and who looks on for a while before it sleeps. A part of
  * `pion_aio_test.c`, included once. */
-enum { CALLED, LOOKED, LOOKING, THREADS, IDLE, LATE_BY, HELD_UP, MINDS, SEEN, MINDERS, LOOKS_NOW };
+enum { CALLED, LOOKED, LOOKING, THREADS, IDLE, LATE_BY, HELD_UP, MINDS, SEEN, MINDERS, LOOKS_NOW, LIES, CALLED_LATE };
 int64_t pion_aio_test_pool(int64_t io, int32_t what);
 void pion_aio_test_pool_clock(int64_t ns), pion_aio_test_pool_lost(void), pion_aio_test_pool_held(int64_t ns, int32_t most);
 #ifdef FIBERS
@@ -270,11 +270,12 @@ static void test_pool_sleeps_in_turn(void) {
 
 /* So many of those that take something stand still with it, as if a server did not answer, until they are told to go on. */
 static _Atomic int32_t g_to_stand, g_stand, g_go_on;
-static _Atomic int32_t g_looks_late; /* the one that looks who is held up does not begin before it is told to */
+static _Atomic int32_t g_looks_late, g_come_when_told; /* the one that looks who is held up does not begin before it is told to; nor do the others */
 static _Atomic int64_t g_come_late;  /* the threads of this pool come late: whoever looks has done so a few times by then */
 static void stands(int32_t at) {
   int64_t io = atomic_load(&g_come_late);
   while (at == 46 && atomic_load(&g_looks_late)) nap(1);
+  while (at == 45 && atomic_load(&g_come_when_told)) nap(1);
   if (at == 45 && io) {
     int64_t seen = pion_aio_test_pool(io, SEEN);
     UNTIL(pion_aio_test_pool(io, SEEN) >= seen + 3 || pion_aio_test_pool(io, MINDS) != 2);
@@ -382,6 +383,11 @@ static void test_pool_held_up(int32_t mode) {
   atomic_store(&g_to_stand, 0);
   go_on(&a);
   UNTIL(pion_aio_test_pool(a.io, MINDS) == 1);
+  /* It is called, and what it was called for is taken before it comes. It looks all the same, and stays for a round. */
+  seen = pion_aio_test_pool(a.io, SEEN);
+  pion_aio_test_pool(a.io, CALLED_LATE);
+  UNTIL(pion_aio_test_pool(a.io, MINDS) == 1);
+  IS(pion_aio_test_pool(a.io, SEEN), seen + 1);
   /* Half of the threads have only just begun with something, and the others have nothing to do. Who looks now finds nobody held up, however often one looked
    * before. By the next look those that are still at it are. */
   to_stand(IN_POOL / 2);
@@ -434,11 +440,41 @@ static void test_pool_closes(int32_t mode) {
     atomic_store(&g_looks_late, 0);
     if (way == CANCELED_LATER) { nap(10); pion_aio_batch_cancel(a.b, lies); } /* by then it waits again */
     UNTIL(!pion_aio_test_pool(a.io, MINDERS));
+    IS(pion_aio_test_pool(a.b, LIES), 0); /* it did not leave before */
     atomic_store(&g_go_on, 1);
     pion_aio_batch_close(a.b);
     pion_aio_test_gap(NULL);
     pion_aio_test_pool_held(0, 0);
   }
+}
+/* And so it does where it sleeps, since all had a thread, and what lies there as the `Io` closes has one too, which is not there yet. */
+static void test_pool_closes_asleep(int32_t mode) {
+  held_by a = held_with(mode);
+  pion_aio_test_pool_held(1000000, 0);
+  to_stand(1);
+  bring(&a, 1);
+  UNTIL(atomic_load(&g_stand) == 1);
+  pion_aio_test_no_thread(); /* for the next thing, so somebody has to look for one */
+  bring(&a, 1);
+  is_done(&a, 1);
+  UNTIL(pion_aio_test_pool(a.io, MINDS) == 1 && pion_aio_test_pool(a.io, IDLE) == 1);
+  pion_aio_test_pool_held(FOR_LONG, 0);
+  to_stand(1);
+  bring(&a, 1);
+  UNTIL(atomic_load(&g_stand) == 2);
+  atomic_store(&g_come_when_told, 1);
+  bring(&a, 1);
+  IS(pion_aio_test_pool(a.io, THREADS), 3);
+  IS(pion_aio_test_pool(a.io, MINDS), 1);
+  int64_t seen = pion_aio_test_pool(a.io, SEEN);
+  IS(pion_aio_shutdown(a.io), 0);
+  UNTIL(pion_aio_test_pool(a.b, SEEN) == seen + 1);
+  atomic_store(&g_come_when_told, 0);
+  UNTIL(!pion_aio_test_pool(a.io, MINDERS));
+  atomic_store(&g_go_on, 1);
+  pion_aio_batch_close(a.b);
+  pion_aio_test_gap(NULL);
+  pion_aio_test_pool_held(0, 0);
 }
 #ifndef _WIN32
 /* In the child of a `fork` none of these threads is there, nor the one that looks. There all of it begins anew, with the same `Io`. */
@@ -466,8 +502,9 @@ static void test_pool_held_up_at_a_fork(int32_t mode) {
 #ifdef FIBERS
 /* The same with tasks that ask for a name each. */
 static _Atomic int32_t g_named;
-static void names_one(fjob *j) {
-  IS(pion_aio_path(j->io, PION_AIO_DELETE_FILE, "no such file", 12, NULL, 0, 0, NULL), -ENOENT);
+static void names_one(fjob *j) { /* which is not there */
+  const char *none = (const char *)(uintptr_t)j->a;
+  IS(pion_aio_path(j->io, PION_AIO_DELETE_FILE, none, (int32_t)strlen(none), NULL, 0, 0, NULL), -ENOENT);
   atomic_fetch_add(&g_named, 1);
 }
 static void sees_one_named(fjob *j) { /* one is through while all others stand still */
@@ -478,12 +515,14 @@ static void sees_one_named(fjob *j) { /* one is through while all others stand s
 static void test_pool_held_up_by_tasks(void) {
   int64_t io = pion_aio_open(PION_AIO_FIBERS, 1000);
   static fjob j[AND_MORE + 2];
+  char none[sizeof g_path + 8];
+  snprintf(none, sizeof none, "%s.none", g_path);
   pion_aio_test_gap(stands);
   pion_aio_test_pool_held(1000000, 0);
   for (int round = 0; round < 3; round++) {
     to_stand(AND_MORE);
     atomic_store(&g_named, 0);
-    for (int i = 0; i < AND_MORE + 2; i++) j[i] = (fjob){.f = i <= AND_MORE ? names_one : sees_one_named, .io = io, .limit = AND_MORE};
+    for (int i = 0; i < AND_MORE + 2; i++) j[i] = (fjob){.f = i <= AND_MORE ? names_one : sees_one_named, .io = io, .a = (int64_t)(uintptr_t)none, .limit = AND_MORE};
     IS(pion_aio_group_enter(io), 0);
     for (int i = 0; i < AND_MORE + 2; i++) fgo(&j[i]);
     pion_aio_group_exit();
@@ -504,14 +543,17 @@ static void test_pool(void) {
 #ifdef __linux__
   RUN(test_pool_held_up(PION_AIO_EPOLL));
   RUN(test_pool_closes(PION_AIO_EPOLL));
+  RUN(test_pool_closes_asleep(PION_AIO_EPOLL));
   if (!TSAN) RUN(test_pool_held_up_at_a_fork(PION_AIO_EPOLL)); /* it allows the child no threads */
 #elif defined(__APPLE__)
   RUN(test_pool_held_up(PION_AIO_KQUEUE));
   RUN(test_pool_closes(PION_AIO_KQUEUE));
+  RUN(test_pool_closes_asleep(PION_AIO_KQUEUE));
   if (!TSAN) RUN(test_pool_held_up_at_a_fork(PION_AIO_KQUEUE));
 #elif defined(_WIN32)
   RUN(test_pool_held_up(PION_AIO_IOCP));
   RUN(test_pool_closes(PION_AIO_IOCP));
+  RUN(test_pool_closes_asleep(PION_AIO_IOCP));
 #endif
 #ifdef FIBERS
   RUN(test_pool_held_up_by_tasks());

@@ -24,7 +24,7 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 CC=${CC:-cc}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/pion-native-c-suite.XXXXXX")
-ALL_PKGS="sqlite udp tcp aio netwatch fs_ops opus keyring audio_loopback audio_out zstd win_ops gpu sysproxy whisper audio_stems ffmpeg updater_sys"
+ALL_PKGS="sqlite udp tcp aio netwatch fs_ops opus keyring audio_loopback audio_out zstd win_ops apple_network gpu sysproxy whisper audio_stems ffmpeg updater_sys"
 PKGS=${*:-$ALL_PKGS}
 
 trap 'wait; rm -rf "$WORK"' EXIT
@@ -292,6 +292,7 @@ libs_for() {
     fs_ops) echo "$(on_darwin "-framework CoreServices -framework CoreFoundation" "") -lpthread" ;;
     netwatch) echo "$(on_darwin -lresolv "") -lpthread" ;;
     sysproxy) on_darwin "-framework CFNetwork -framework CoreFoundation" -ldl ;;
+    apple_network) on_darwin "-framework Network -framework Security -framework CoreFoundation -lobjc" "" ;;
     audio_loopback) echo "$(on_darwin "-framework CoreAudio -framework CoreFoundation -lobjc" -ldl) -lm -lpthread" ;;
     audio_out) echo "$(on_darwin "-framework AudioToolbox -framework CoreAudio -framework CoreFoundation" -ldl) -lm -lpthread" ;;
     gpu) echo "$GPU_FLAGS -lpthread" ;;
@@ -315,6 +316,7 @@ defs_for() {
     udp) echo "-DPION_UDP_TESTING" ;;
     updater_sys) echo "-DPION_UPDATER_SYS_TESTING $(on_darwin -fobjc-arc "")" ;;
     win_ops) echo "-DPION_WIN_OPS_TESTING" ;;
+    apple_network) on_darwin "-fblocks -mmacosx-version-min=13.0" "" ;;
     whisper) echo "-DPION_WHISPER_TESTING" ;;
   esac
 }

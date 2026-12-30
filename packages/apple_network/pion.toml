@@ -1,0 +1,29 @@
+[package]
+name = "apple_network"
+version = "0.1.0"
+license = "MIT"
+description = "macOS TLS connections, Bonjour and DNS-SD with a bounded asynchronous event pump"
+
+[dependencies]
+
+[link.linux]
+c_sources = ["native/pion_apple_network.c"]
+
+[link.macos]
+c_sources = ["native/pion_apple_network.c"]
+cc_flags = ["-O2", "-fblocks", "-mmacosx-version-min=13.0"]
+frameworks = ["Network", "Security", "CoreFoundation"]
+libs = ["objc"]
+
+[link.ios]
+c_sources = ["native/pion_apple_network.c"]
+
+[link.android]
+c_sources = ["native/pion_apple_network.c"]
+
+[link.windows]
+c_sources = ["native/pion_apple_network.c"]
+
+[link.test]
+c_sources = ["native/pion_apple_network_test.c"]
+cc_flags = ["-DPION_APPLE_NETWORK_PION_TEST"]

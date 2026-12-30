@@ -1,0 +1,5 @@
+name = "apple_network"
+version = "0.1.0"
+git = "https://github.com/AFK-surf/pion-native.git"
+tag = "apple_network-v0.1.0"
+subdir = "packages/apple_network"

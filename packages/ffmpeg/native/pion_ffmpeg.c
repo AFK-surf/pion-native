@@ -13984,19 +13984,6 @@ static int64_t first_hidden(const packets_t *q) {
     return at;
 }
 
-// Drops trailing hidden packets that no later visible packet in `q` needs to decode.
-static void trim_hidden_tail(int64_t *all, packets_t *q) {
-    while (q->n > 0 && is_hidden(q->at[q->n - 1])) {
-        AVPacket *pkt = q->at[--q->n];
-        int64_t bytes = (int64_t)pkt->size + COPY_HELD_EACH;
-        q->bytes -= bytes;
-        if (all != NULL) {
-            *all -= bytes;
-        }
-        av_packet_free(&pkt);
-    }
-}
-
 static int hold(remux_t *m, packets_t *q, AVPacket *pkt) {
     int64_t bytes = (int64_t)pkt->size + COPY_HELD_EACH;
     if (m->held_bytes + bytes > COPY_HELD_BYTES) {
@@ -17491,9 +17478,6 @@ static int shows_more(const remux_t *m, const lane_t *lane) {
 static int put_ends(remux_t *m, lane_t *lane, int over) {
     const AVStream *out = m->fmt->streams[lane->out];
     packets_t *q = &lane->ends;
-    if (over) {
-        trim_hidden_tail(&m->held_bytes, q);
-    }
     if (over && q->n > 0 && can_hide(m) && !shows_more(m, lane)) {
         end_exactly(m->fmt, out);
         move_behind(q, lane->end, 0);
@@ -17639,6 +17623,12 @@ static int put_raw(remux_t *m, lane_t *lane, AVPacket *pkt) {
     lane->last_dts = pkt->dts;
     m->wrote += !lane->beside;
     int rc = awaits_end(&lane->ends, pkt, unseen) ? hold(m, &lane->ends, pkt) : PION_FFMPEG_E_LIMIT;
+    // The last picture that the film shows does not wait for the end of a longer sound. Never ask that of the clip: one that
+    // begins less than 1 ms before its end is no longer due, but still comes.
+    if (rc >= 0 && !unseen && can_hide(m) && !shows_more(m, lane) &&
+        leads_nowhere(m->in, m->in->fmt->streams[lane->in], &lane->edit, lane->vis0_ts, PION_FFMPEG_UNKNOWN)) {
+        return put_ends(m, lane, 1);
+    }
     if (rc != PION_FFMPEG_E_LIMIT) {
         return rc;
     }

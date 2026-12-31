@@ -1270,23 +1270,26 @@ static void ended_play(const char *path, int video_stream, ended_shown_t *s) {
     EQ(pion_ffmpeg_reader_close(h), 0);
 }
 
-// A film at that rate with a keyframe every `gop` pictures and two B-pictures before each other one, all of which `all` gets.
+// A film at that rate with a keyframe every `gop` pictures and `bf` B-pictures before each other one, all of which `all` gets.
 // With `audio_ms > 0`, adds stereo MP2 sound lasting that long. Its video edit list shows the first `shown`.
-static void make_ended_av(const char *path, AVRational rate, int gop, int shown, int audio_ms, ended_shown_t *all) {
+static void make_ended_ex(const char *path, AVRational rate, int gop, int bf, int shown, int audio_ms, const char *mux_opt,
+                          int frames, ended_shown_t *all) {
     int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {
         1, W, H, rate.num, rate.den, 4000000, 1, 0, 0, audio_ms > 0 ? 1 : 0, 0, 0, 0, 0,
         [PION_FFMPEG_WCFG_CELLS] = RATE, 2, 0};
     static uint8_t rgba[W * H * 4];
-    char names[160];
+    char names[256];
     int size = 0;
     if (audio_ms > 0) {
-        size = snprintf(names, sizeof(names), "mp4%c%cmpeg4%c%cg=%d\nbf=2\nqmax=4\nsc_threshold=1000000000\n%cmp2%c", 0, 0, 0, 0, gop, 0, 0);
+        size = snprintf(names, sizeof(names), "mp4%c%s%cmpeg4%c%cg=%d\nbf=%d\nqmax=4\nsc_threshold=1000000000\n%cmp2%c", 0,
+                        mux_opt, 0, 0, 0, gop, bf, 0, 0);
     } else {
-        size = snprintf(names, sizeof(names), "mp4%c%cmpeg4%c%cg=%d\nbf=2\nqmax=4\nsc_threshold=1000000000\n", 0, 0, 0, 0, gop);
+        size = snprintf(names, sizeof(names), "mp4%c%s%cmpeg4%c%cg=%d\nbf=%d\nqmax=4\nsc_threshold=1000000000\n", 0, mux_opt, 0,
+                        0, 0, gop, bf);
     }
     int64_t h = writer(path, names, size + 1, cfg);
     CHECK(h > 0);
-    for (int i = 0; i < 48; i++) {
+    for (int i = 0; i < frames; i++) {
         paint(rgba, i);
         EQ(pion_ffmpeg_writer_video(h, rgba, sizeof(rgba), -1), 1);
     }
@@ -1310,8 +1313,254 @@ static void make_ended_av(const char *path, AVRational rate, int gop, int shown,
     free(raw);
 }
 
+static void make_ended_av(const char *path, AVRational rate, int gop, int shown, int audio_ms, ended_shown_t *all) {
+    make_ended_ex(path, rate, gop, 2, shown, audio_ms, "", 48, all);
+}
+
 static void make_ended(const char *path, AVRational rate, int gop, int shown, ended_shown_t *all) {
     make_ended_av(path, rate, gop, shown, 0, all);
+}
+
+// Rewrites the 1-entry `elst` of a single-video MP4 (moov at EOF) to `n` entries (`at_ms < 0` is an empty edit).
+static void set_video_elst(const char *path, const piece_t *list, int n) {
+    int64_t len = 0;
+    uint8_t *raw = slurp(path, &len);
+    raw = realloc(raw, (size_t)len + (size_t)(12 * n + 64));
+    CHECK(raw != NULL);
+    uint8_t *moov = find_box(raw, len, "moov"), *trak = find_box(moov, raw + len - moov, "trak");
+    uint8_t *edts = find_box(trak, raw + len - trak, "edts"), *elst = find_box(edts, raw + len - edts, "elst");
+    const uint8_t *film = find_box(moov, raw + len - moov, "mvhd"), *track = find_box(trak, raw + len - trak, "mdhd");
+    CHECK(elst[0] == 0 && elst[7] == 1 && film[0] == 0 && track[0] == 0);
+    const int64_t begin = read_be32(elst + 12), film_ticks = read_be32(film + 12), ticks = read_be32(track + 12);
+    const int more = 12 * (n - 1);
+    uint8_t *const boxes[] = {moov, trak, edts, elst};
+    memmove(elst + 20 + more, elst + 20, (size_t)(raw + len - elst - 20));
+    len += more;
+    for (int k = 0; k < 4; k++) {
+        write_be32(boxes[k] - 8, read_be32(boxes[k] - 8) + more);
+    }
+    write_be32(elst + 4, n);
+    for (int k = 0; k < n; k++) {
+        write_be32(elst + 8 + 12 * k, list[k].ms * film_ticks / 1000);
+        write_be32(elst + 12 + 12 * k, list[k].at < 0 ? 0xFFFFFFFF : begin + list[k].at * ticks / 1000);
+        write_be32(elst + 16 + 12 * k, 0x00010000);
+    }
+    put_file(path, raw, len);
+    free(raw);
+}
+
+// Rewrites the first GOP of a 25 fps `mpeg4` (`bf=2`) film (`I0, P3, B1, B2`) into a 1/1000 MP4 whose `elst` shows
+// `[0, 120 ms)` while both `P3` (`pts=240`) and `B1` (`pts=160`) are hidden before visible `B2` (`pts=80`), putting two
+// out-of-PTS-order hidden packets in `ends` using only the built-in MPEG-4 encoder.
+static void make_ended_two_hidden(const char *from, const char *to) {
+    AVFormatContext *in = NULL, *out = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(pkt != NULL && avformat_open_input(&in, from, NULL, NULL) == 0 && avformat_find_stream_info(in, NULL) >= 0);
+    CHECK(avformat_alloc_output_context2(&out, NULL, "mp4", to) >= 0);
+    AVStream *st = avformat_new_stream(out, NULL);
+    CHECK(st != NULL && avcodec_parameters_copy(st->codecpar, in->streams[0]->codecpar) >= 0);
+    st->codecpar->codec_tag = 0;
+    st->time_base = (AVRational){1, 1000};
+    AVDictionary *opts = NULL;
+    CHECK(av_dict_set(&opts, "video_track_timescale", "1000", 0) >= 0);
+    CHECK(avio_open(&out->pb, to, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, &opts) >= 0);
+    av_dict_free(&opts);
+    static const int64_t dts_map[] = {-40, 0, 40, 80};
+    static const int64_t pts_map[] = {0, 240, 160, 80};
+    int wrote = 0;
+    while (wrote < 4 && av_read_frame(in, pkt) >= 0) {
+        if (pkt->stream_index == 0) {
+            pkt->dts = dts_map[wrote];
+            pkt->pts = pts_map[wrote];
+            pkt->duration = 40;
+            pkt->stream_index = 0;
+            pkt->pos = -1;
+            CHECK(av_interleaved_write_frame(out, pkt) >= 0);
+            wrote++;
+        }
+        av_packet_unref(pkt);
+    }
+    EQ(wrote, 4);
+    CHECK(av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    avformat_close_input(&in);
+    av_packet_free(&pkt);
+    const piece_t one = {.at = 0, .ms = 120};
+    set_video_elst(to, &one, 1);
+}
+
+// Re-muxes `from` (25 fps, bf=2) into `to` at 90 kHz so the 26th visible picture (`pts == 1000 ms`) gets a 1-tick
+// `stts` duration while keeping ~25 fps `avg_frame_rate` (rounds to 0 in Matroska `1/1000`, exercising `move_behind`).
+static void make_ended_one_tick(const char *from, const char *to) {
+    enum { TS = 90000 };
+    AVFormatContext *in = NULL, *out = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(pkt != NULL && avformat_open_input(&in, from, NULL, NULL) == 0 && avformat_find_stream_info(in, NULL) >= 0);
+    CHECK(avformat_alloc_output_context2(&out, NULL, "mp4", to) >= 0);
+    AVStream *st = avformat_new_stream(out, NULL);
+    CHECK(st != NULL && avcodec_parameters_copy(st->codecpar, in->streams[0]->codecpar) >= 0);
+    st->codecpar->codec_tag = 0;
+    st->time_base = (AVRational){1, TS};
+    AVDictionary *opts = NULL;
+    CHECK(av_dict_set(&opts, "video_track_timescale", "90000", 0) >= 0);
+    CHECK(avio_open(&out->pb, to, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, &opts) >= 0);
+    av_dict_free(&opts);
+    const AVRational in_tb = in->streams[0]->time_base;
+    const int64_t step = TS / 25;
+    int shrunk = 0;
+    while (av_read_frame(in, pkt) >= 0) {
+        if (pkt->stream_index == 0) {
+            av_packet_rescale_ts(pkt, in_tb, st->time_base);
+            pkt->stream_index = 0;
+            pkt->pos = -1;
+            if (shrunk) {
+                pkt->dts -= step - 1; // keeps `B25`'s `stts` delta at 1 tick while preserving ~25 fps `avg_frame_rate`
+                shrunk++;
+            } else if (pkt->pts == TS && pkt->dts == TS) {
+                pkt->duration = 1;
+                shrunk = 1;
+            }
+            CHECK(av_interleaved_write_frame(out, pkt) >= 0);
+        }
+        av_packet_unref(pkt);
+    }
+    CHECK(shrunk > 1 && av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    avformat_close_input(&in);
+    av_packet_free(&pkt);
+    const piece_t one = {.at = 0, .ms = 1040};
+    set_video_elst(to, &one, 1);
+}
+
+// Encodes a 600 Hz MPEG-4 film (`bf=2`, `gop=12`) with alternating 17/31-tick cadence (~25 fps average, `r_frame_rate = 600/1`)
+// and an edit list ending after picture 25 (`pts = 593/600 s`, hiding `P27` and `B26`). On FFmpeg < 8.0, `mov` reports
+// `pkt->duration == 1` tick, exercising `fix_duration`'s `guessed` repair and `Transcoder`'s `copy_packet` call.
+static void make_ended_coarse600(const char *path) {
+    const AVCodec *enc = avcodec_find_encoder(AV_CODEC_ID_MPEG4);
+    CHECK(enc != NULL);
+    AVCodecContext *c = avcodec_alloc_context3(enc);
+    CHECK(c != NULL);
+    c->width = W;
+    c->height = H;
+    c->pix_fmt = AV_PIX_FMT_YUV420P;
+    c->time_base = (AVRational){1, 600};
+    c->gop_size = 12;
+    c->max_b_frames = 2;
+    c->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+    AVDictionary *eo = NULL;
+    CHECK(av_dict_set(&eo, "sc_threshold", "1000000000", 0) >= 0 && av_dict_set(&eo, "qmax", "4", 0) >= 0);
+    CHECK(avcodec_open2(c, enc, &eo) == 0);
+    av_dict_free(&eo);
+    AVFormatContext *oc = NULL;
+    CHECK(avformat_alloc_output_context2(&oc, NULL, "mp4", path) >= 0);
+    AVStream *st = avformat_new_stream(oc, NULL);
+    CHECK(st != NULL && avcodec_parameters_from_context(st->codecpar, c) >= 0);
+    st->time_base = c->time_base;
+    AVDictionary *mo = NULL;
+    CHECK(av_dict_set(&mo, "video_track_timescale", "600", 0) >= 0);
+    CHECK(avio_open(&oc->pb, path, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(oc, &mo) >= 0);
+    av_dict_free(&mo);
+    AVFrame *f = av_frame_alloc();
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(f != NULL && pkt != NULL);
+    f->format = c->pix_fmt;
+    f->width = c->width;
+    f->height = c->height;
+    CHECK(av_frame_get_buffer(f, 0) == 0);
+    int64_t pts = 0;
+    for (int i = 0; i < 36; i++) {
+        CHECK(av_frame_make_writable(f) == 0);
+        memset(f->data[0], 16 + (i * 5) % 210, (size_t)f->linesize[0] * (size_t)f->height);
+        memset(f->data[1], 128, (size_t)f->linesize[1] * (size_t)(f->height / 2));
+        memset(f->data[2], 128, (size_t)f->linesize[2] * (size_t)(f->height / 2));
+        f->pts = pts;
+        pts += (i % 2 == 0) ? 17 : 31;
+        CHECK(avcodec_send_frame(c, f) == 0);
+        while (avcodec_receive_packet(c, pkt) >= 0) {
+            pkt->stream_index = 0;
+            CHECK(av_interleaved_write_frame(oc, pkt) >= 0);
+            av_packet_unref(pkt);
+        }
+    }
+    CHECK(avcodec_send_frame(c, NULL) == 0);
+    while (avcodec_receive_packet(c, pkt) >= 0) {
+        pkt->stream_index = 0;
+        CHECK(av_interleaved_write_frame(oc, pkt) >= 0);
+        av_packet_unref(pkt);
+    }
+    CHECK(av_write_trailer(oc) >= 0);
+    avio_closep(&oc->pb);
+    avformat_free_context(oc);
+    av_packet_free(&pkt);
+    av_frame_free(&f);
+    avcodec_free_context(&c);
+    const piece_t one = {.at = 0, .ms = 1040};
+    set_video_elst(path, &one, 1);
+}
+
+// Builds a 3-edit MP4 where Edit 1 shows a late-PTS reference picture `P3` (`pts = 2000 ms`, so `!is_perm_hidden`),
+// Edit 2 replays its GOP ending among B-pictures so `P3` waits in `ends` (`pts = 4080 ms`), an empty edit separates
+// Edit 3, and Edit 3 starts with a short keyframe `I` (`pts = 2240 ms`, ending at `2280 ms` << `P3`'s `4120 ms`),
+// exercising `put_ends(..., 0)`'s `add_shown` on hidden packets.
+static void make_ended_multi_edit(const char *path) {
+    char raw_path[512];
+    at(raw_path, "ends_multi_src.mp4");
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, W, H, 25, 1, 4000000, 1, 0, 0, 0, 0, 0, 0, 0};
+    static uint8_t rgba[W * H * 4];
+    int64_t h = writer(raw_path, NAMES("mp4\0\0mpeg4\0\0g=6\nbf=3\nqmax=4\nsc_threshold=1000000000\n"), cfg);
+    CHECK(h > 0);
+    for (int i = 0; i < 12; i++) {
+        paint(rgba, i);
+        EQ(pion_ffmpeg_writer_video(h, rgba, sizeof(rgba), -1), 1);
+    }
+    EQ(pion_ffmpeg_writer_finish(h), 0);
+    EQ(pion_ffmpeg_writer_close(h), 0);
+    AVFormatContext *in = NULL, *out = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(pkt != NULL && avformat_open_input(&in, raw_path, NULL, NULL) == 0 && avformat_find_stream_info(in, NULL) >= 0);
+    CHECK(avformat_alloc_output_context2(&out, NULL, "mp4", path) >= 0);
+    AVStream *st = avformat_new_stream(out, NULL);
+    CHECK(st != NULL && avcodec_parameters_copy(st->codecpar, in->streams[0]->codecpar) >= 0);
+    st->codecpar->codec_tag = 0;
+    st->time_base = (AVRational){1, 1000};
+    AVDictionary *opts = NULL;
+    CHECK(av_dict_set(&opts, "video_track_timescale", "1000", 0) >= 0);
+    CHECK(avio_open(&out->pb, path, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, &opts) >= 0);
+    av_dict_free(&opts);
+    // Keep only the first GOP (`I0, P4, B1, B2, B3`) and the second keyframe (`I6`) at `pts = 2040 ms`.
+    static const int64_t dts_map[] = {-40, 0, 40, 80, 120, 2000};
+    static const int64_t pts_map[] = {0, 2000, 40, 80, 120, 2040};
+    int idx = 0, wrote = 0;
+    while (av_read_frame(in, pkt) >= 0) {
+        if (pkt->stream_index == 0) {
+            int take_it = idx < 5 || (idx >= 5 && (pkt->flags & AV_PKT_FLAG_KEY) != 0 && wrote == 5);
+            if (take_it) {
+                pkt->dts = dts_map[wrote];
+                pkt->pts = pts_map[wrote];
+                pkt->duration = 40;
+                pkt->stream_index = 0;
+                pkt->pos = -1;
+                CHECK(av_interleaved_write_frame(out, pkt) >= 0);
+                wrote++;
+            }
+            idx++;
+        }
+        av_packet_unref(pkt);
+        if (wrote == 6) {
+            break;
+        }
+    }
+    EQ(wrote, 6);
+    CHECK(av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    avformat_close_input(&in);
+    av_packet_free(&pkt);
+    unlink(raw_path);
+    static const piece_t edits[] = {{.at = 0, .ms = 2080}, {.at = 0, .ms = 120}, {.at = -1, .ms = 40}, {.at = 2040, .ms = 40}};
+    set_video_elst(path, edits, 4);
 }
 
 // The edit list of a film ends among B-pictures. The picture that the last of them need comes before them in the file and is
@@ -1390,6 +1639,229 @@ static void test_video_ended(void) {
             unlink(out);
         }
     }
+    // Sound outlasting video followed by another clip in MP4: `shows_more` keeps the hidden reference at the clip end, not `lane->end`.
+    {
+        make_ended_av(film, (AVRational){25, 1}, 12, 26, 2200, &all);
+        at(out, "ended_shows_more.mp4");
+        int64_t start = 0, h = remuxer(out, PION_FFMPEG_COPY_ALL);
+        EQ(add(h, film, 0, PION_FFMPEG_UNKNOWN, &start), 0);
+        EQ(add(h, film, 0, PION_FFMPEG_UNKNOWN, &start), 0);
+        EQ(run(h), 0);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        ended_play(out, 0, &got);
+        EQ(got.n, 53);
+        CHECK(got.what[26] == all.what[27] && got.when[26] >= 2000000);
+        unlink(out);
+    }
+    // Long audio tail (15 s behind 1.04 s video): early `ends` flush keeps the last video packets interleaved near 1.04 s, not >4 s late.
+    {
+        make_ended_av(film, (AVRational){25, 1}, 12, 26, 15000, &all);
+        ended_play(film, 0, &want);
+        EQ(want.n, 26);
+        for (int k = 0; k < 3; k++) { // Remuxer MP4, Transcoder MP4, Transcoder MKV
+            at(out, k == 2 ? "ended_long.mkv" : "ended_long.mp4");
+            if (k == 0) {
+                int64_t start = 0, h = remuxer(out, PION_FFMPEG_COPY_ALL);
+                EQ(add(h, film, 0, PION_FFMPEG_UNKNOWN, &start), 0);
+                EQ(run(h), 0);
+                EQ(pion_ffmpeg_remux_close(h), 0);
+            } else {
+                EQ(tc_one(film, 0, 0, (tc_out_t){.path = out, .video = "copy", .audio = "copy"}), 0);
+            }
+            ended_play(out, 0, &got);
+            EQ(got.n, k == 2 ? 27 : 26);
+            // Matroska shifts all tracks forward by the copied MP2 encoder delay (~10 ms) on FFmpeg < 8.1.
+            const int64_t shift = k == 2 ? got.when[0] : 0;
+            CHECK(shift >= 0 && shift <= 20000);
+            for (int p = 0; p < 26; p++) {
+                CHECK(got.what[p] == want.what[p] && llabs((got.when[p] - shift) - want.when[p]) <= (k == 2 ? 2001 : 1));
+            }
+            media_t *m = load(out);
+            int vs = video_of(m, 0), last_v = -1;
+            for (int j = 0; j < m->n; j++) {
+                if (m->p[j].stream == vs) {
+                    last_v = j;
+                }
+            }
+            CHECK(last_v >= 0);
+            int64_t max_a_before = 0;
+            for (int j = 0; j < last_v; j++) {
+                if (m->p[j].stream != vs && m->p[j].dts > max_a_before) {
+                    max_a_before = m->p[j].dts;
+                }
+            }
+            CHECK(max_a_before < 1500000);
+            unload(m);
+            unlink(out);
+        }
+    }
+    // `bf=4` (`awaits_end` holds >2 packets), `Transcoder` progress (`came_us` ignores hidden MOV video), and external subtitles (`read_stop` ignores hidden MOV video).
+    {
+        make_ended_ex(film, (AVRational){10, 1}, 24, 4, 14, 0, "", 36, &all);
+        ended_play(film, 0, &want);
+        EQ(want.n, 14);
+        // Remuxer MP4: 4 packets wait in `ends` (`P15` + `B11..B13`).
+        at(out, "ended_bf4.mp4");
+        int64_t start = 0, h = remuxer(out, PION_FFMPEG_COPY_ALL);
+        EQ(add(h, film, 0, PION_FFMPEG_UNKNOWN, &start), 0);
+        EQ(run(h), 0);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        ended_play(out, 0, &got);
+        EQ(got.n, 14);
+        for (int p = 0; p < 14; p++) {
+            CHECK(got.what[p] == want.what[p] && llabs(got.when[p] - want.when[p]) <= 1);
+        }
+        unlink(out);
+        // Transcoder MP4: progress `info[0]` ends at visible pictures (~1.4 s), not hidden `P15` (~1.6 s).
+        {
+            int64_t th = pion_ffmpeg_transcode_open(1), info[4] = {0}, max_info = 0;
+            const tc_out_t o = {.path = out, .video = "copy"};
+            EQ(tc_output(th, &o), 0);
+            EQ(tc_input(th, film, 0, 0), 0);
+            EQ(tc_start(th, ""), 0);
+            int32_t rc = 1;
+            while (rc == 1) {
+                rc = pion_ffmpeg_transcode_step(th, 20, info);
+                max_info = FFMAX(max_info, info[0]);
+            }
+            EQ(rc, 0);
+            EQ(pion_ffmpeg_transcode_close(th), 0);
+            CHECK(max_info <= 1450000);
+            ended_play(out, 0, &got);
+            EQ(got.n, 14);
+            unlink(out);
+        }
+        // External subtitles beside a B-frame-ended clip: `read_stop` ignores hidden `P15` so subtitles end at ~1.4 s, not ~1.6 s.
+        {
+            static const char srt[] = "1\n00:00:00,000 --> 00:00:05,000\nhello\n\n";
+            at(out, "ended_sub.mkv");
+            int64_t sh = remuxer(out, PION_FFMPEG_COPY_ALL);
+            EQ(add(sh, film, 0, PION_FFMPEG_UNKNOWN, &start), 0);
+            EQ(pion_ffmpeg_remux_track(sh, NULL, 0, (const uint8_t *)srt, (int64_t)(sizeof(srt) - 1), 0, 0, NULL, 0, 0), 0);
+            EQ(run(sh), 0);
+            EQ(pion_ffmpeg_remux_close(sh), 0);
+            media_t *m = load(out);
+            int sub_s = -1;
+            for (unsigned s = 0; s < m->f->nb_streams; s++) {
+                if (m->f->streams[s]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE) {
+                    sub_s = (int)s;
+                }
+            }
+            CHECK(sub_s >= 0 && count(m, sub_s) == 1);
+            const pkt_t *sp = nth_packet(m, sub_s, 0);
+            CHECK(sp->dur >= 1350000 && sp->dur <= 1450000);
+            unload(m);
+            unlink(out);
+        }
+    }
+    // Two out-of-PTS-order hidden packets in `ends` (like B-pyramid): `move_behind` gives them distinct timestamps in PTS order.
+    {
+        char two_hid[512];
+        make_ended(film, (AVRational){25, 1}, 12, 26, &all);
+        make_ended_two_hidden(film, at(two_hid, "ends_two_hid.mp4"));
+        ended_play(two_hid, 0, &want);
+        EQ(want.n, 2);
+        // Single MP4 via Remuxer and Transcoder hides both packets.
+        for (int k = 0; k < 2; k++) {
+            at(out, "ended_two_hid.mp4");
+            if (k == 0) {
+                int64_t start = 0, h = remuxer(out, PION_FFMPEG_COPY_ALL);
+                EQ(add(h, two_hid, 0, PION_FFMPEG_UNKNOWN, &start), 0);
+                EQ(run(h), 0);
+                EQ(pion_ffmpeg_remux_close(h), 0);
+            } else {
+                EQ(tc_one(two_hid, 0, 0, (tc_out_t){.path = out, .video = "copy"}), 0);
+            }
+            ended_play(out, 0, &got);
+            EQ(got.n, 2);
+            for (int p = 0; p < 2; p++) {
+                CHECK(got.what[p] == want.what[p] && llabs(got.when[p] - want.when[p]) <= 1);
+            }
+            unlink(out);
+        }
+        // Two-clip MP4 join and single MKV: clip 0 gives both hidden packets distinct timestamps in PTS order (`B1` before `P3`).
+        for (int k = 0; k < 2; k++) {
+            at(out, k == 0 ? "ended_two_hid_join.mp4" : "ended_two_hid.mkv");
+            int64_t start = 0, h = remuxer(out, PION_FFMPEG_COPY_ALL);
+            EQ(add(h, two_hid, 0, PION_FFMPEG_UNKNOWN, &start), 0);
+            EQ(k == 0 ? add(h, two_hid, 0, PION_FFMPEG_UNKNOWN, &start) : 0, 0);
+            EQ(run(h), 0);
+            EQ(pion_ffmpeg_remux_close(h), 0);
+            media_t *m = load(out);
+            int vs = video_of(m, 0);
+            EQ(count(m, vs), k == 0 ? 8 : 4);
+            const pkt_t *p3 = nth_packet(m, vs, 1), *b1 = nth_packet(m, vs, 2), *b2 = nth_packet(m, vs, 3);
+            CHECK(b1->pts > b2->pts && p3->pts > b1->pts);
+            unload(m);
+            unlink(out);
+        }
+        unlink(two_hid);
+    }
+    // Coarse timescale (`video_track_timescale=600`, `r_frame_rate = 600/1`): FFmpeg < 8.0 `fix_duration` `guessed` and `Transcoder`'s call.
+    {
+        char film600[512];
+        make_ended_coarse600(at(film600, "ends_600.mp4"));
+        // Last visible picture `B25` sits at `593/600 s` (`988.3 ms`); repaired duration gives `>= 1026 ms` (1 tick gives `990 ms`).
+        // Remuxer 2-clip join: clip 1 starts at `>= 1020 ms`, not 37 ms early at `~990 ms`.
+        at(out, "ended_600_join.mp4");
+        int64_t start = 0, h = remuxer(out, PION_FFMPEG_COPY_VIDEO);
+        EQ(add(h, film600, 0, PION_FFMPEG_UNKNOWN, &start), 0);
+        EQ(add(h, film600, 0, PION_FFMPEG_UNKNOWN, &start), 0);
+        EQ(run(h), 0);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        ended_play(out, 0, &got);
+        EQ(got.n, 53);
+        CHECK(got.when[27] >= 1020000);
+        unlink(out);
+        // Transcoder video-only copy: output lasts `>= 1020 ms`, not `~990 ms`.
+        at(out, "ended_600_tc.mp4");
+        EQ(tc_one(film600, 0, 0, (tc_out_t){.path = out, .video = "copy"}), 0);
+        media_t *m = load(out);
+        CHECK(m->f->duration >= 1020000);
+        unload(m);
+        unlink(out);
+        unlink(film600);
+    }
+    // Last visible picture with `duration <= 0` in output ticks (`1/90000` -> Matroska `1/1000`): `move_behind` closes its duration.
+    {
+        char zero_film[512];
+        make_ended(film, (AVRational){25, 1}, 12, 26, &all);
+        make_ended_one_tick(film, at(zero_film, "ends_zero.mp4"));
+        for (int k = 0; k < 2; k++) { // Remuxer MKV, Transcoder MKV
+            at(out, "ended_zero.mkv");
+            if (k == 0) {
+                int64_t start = 0, h = remuxer(out, PION_FFMPEG_COPY_ALL);
+                EQ(add(h, zero_film, 0, PION_FFMPEG_UNKNOWN, &start), 0);
+                EQ(run(h), 0);
+                EQ(pion_ffmpeg_remux_close(h), 0);
+            } else {
+                EQ(tc_one(zero_film, 0, 0, (tc_out_t){.path = out, .video = "copy"}), 0);
+            }
+            ended_play(out, 0, &got);
+            EQ(got.n, 27);
+            CHECK(got.what[26] == all.what[27] && got.when[26] >= 1035000);
+            unlink(out);
+        }
+        unlink(zero_film);
+    }
+    // Multi-edit MP4 where a hidden picture in `ends` is followed by a shorter keyframe edit: `put_ends(..., 0)` calls `add_shown`.
+    {
+        char multi[512];
+        make_ended_multi_edit(at(multi, "ends_multi.mp4"));
+        at(out, "ended_multi.mp4");
+        int64_t start = 0, h = remuxer(out, PION_FFMPEG_COPY_ALL), info[3] = {0};
+        EQ(add(h, multi, 0, PION_FFMPEG_UNKNOWN, &start), 0);
+        EQ(pion_ffmpeg_remux_start(h), 0);
+        int32_t rc = 1;
+        while (rc == 1) {
+            rc = pion_ffmpeg_remux_step(h, 20, info);
+        }
+        EQ(rc, 0);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        CHECK(info[0] >= 4000000);
+        unlink(out);
+        unlink(multi);
+    }
     // Two videos of different timescales in one MP4, both ending among B-pictures: `end_exactly` combines both timescales.
     char film2[512], two[512];
     static ended_shown_t all2, want2, got2;
@@ -1436,31 +1908,155 @@ static void test_video_ended(void) {
         unlink(two);
     }
     unlink(film2);
-    // `Transcoder::stop()` while copying a B-frame ended film alongside re-encoded audio must not fail on trailing hidden packets.
-    make_ended_av(film, (AVRational){25, 1}, 12, 26, 2000, &all);
+    // `Transcoder::stop()` cutting between a hidden reference picture's DTS and its B-picture's DTS: `trim_hidden_tail` drops it.
+    make_ended_ex(film, (AVRational){5, 1}, 12, 2, 14, 4000, "", 24, &all);
     {
-        at(out, "ended_stop.mp4");
+        media_t *m = load(film);
+        int vs = video_of(m, 0), seen_vis = 0;
+        int64_t hid_dts = PION_FFMPEG_UNKNOWN, hid_pts = PION_FFMPEG_UNKNOWN;
+        for (int j = 0; j < count(m, vs); j++) {
+            const pkt_t *p = nth_packet(m, vs, j);
+            if (!p->skip) {
+                seen_vis = 1;
+            } else if (seen_vis && hid_dts == PION_FFMPEG_UNKNOWN) {
+                hid_dts = p->dts;
+                hid_pts = p->pts;
+            }
+        }
+        unload(m);
+        CHECK(hid_dts != PION_FFMPEG_UNKNOWN);
+        uint32_t hid_what = 0;
+        int found_hid = 0;
+        for (int p = 0; p < all.n; p++) {
+            if (llabs(all.when[p] - hid_pts) <= 1000) {
+                hid_what = all.what[p];
+                found_hid = 1;
+                break;
+            }
+        }
+        CHECK(found_hid);
+        at(out, "ended_stop.mkv");
         int64_t h = pion_ffmpeg_transcode_open(1), info[4] = {0};
-        const tc_out_t o = {.path = out, .video = "copy", .audio = "mp2"};
+        // Audio is lane 0 so `info[0]` tracks audio encoding progress across the 200 ms window between `hid_dts` and its B-frame.
+        const tc_out_t o = {.path = out, .video = "copy", .audio = "mp2", .maps = {"0:1", "0:0"}};
         EQ(tc_output(h, &o), 0);
         EQ(tc_input(h, film, 0, 0), 0);
         EQ(tc_start(h, ""), 0);
         int32_t rc = 1;
-        while (rc == 1 && info[0] < 400000) {
+        while (rc == 1 && info[0] < hid_dts + 40000) {
             rc = pion_ffmpeg_transcode_step(h, 0, info);
         }
-        if (rc == 1) {
-            EQ(pion_ffmpeg_transcode_stop(h), 0);
-            do {
-                rc = pion_ffmpeg_transcode_step(h, 20, info);
-            } while (rc == 1);
-        }
+        CHECK(rc == 1 && info[0] < hid_dts + 160000);
+        EQ(pion_ffmpeg_transcode_stop(h), 0);
+        do {
+            rc = pion_ffmpeg_transcode_step(h, 20, info);
+        } while (rc == 1);
         EQ(rc, 0);
         EQ(pion_ffmpeg_transcode_close(h), 0);
-        ended_play(out, 0, &got);
-        CHECK(got.n >= 1 && got.n <= 26);
+        ended_play(out, -1, &got);
+        CHECK(got.n >= 1 && got.n < 14);
+        for (int p = 0; p < got.n; p++) {
+            CHECK(got.what[p] != hid_what);
+        }
         unlink(out);
     }
+    unlink(film);
+}
+
+// The next packet of that stream. 0: there is none.
+static int next_of(AVFormatContext *in, int stream, AVPacket *pkt) {
+    int rc;
+    while ((rc = av_read_frame(in, pkt)) >= 0 && pkt->stream_index != stream) {
+        av_packet_unref(pkt);
+    }
+    return rc >= 0;
+}
+
+// Writes `from` (25 fps, `bf=2`, its sound the second stream) again, as a film whose sound lies 4 s ahead of its pictures in the
+// file and whose edit list shows the first `shown`.
+static void make_ended_ahead(const char *from, const char *to, int shown) {
+    AVFormatContext *in[2] = {NULL, NULL}, *out = NULL; // one for the pictures, one for the sound
+    AVPacket *pkt[2] = {av_packet_alloc(), av_packet_alloc()};
+    int more[2];
+    CHECK(pkt[0] != NULL && pkt[1] != NULL && avformat_alloc_output_context2(&out, NULL, "mp4", to) >= 0);
+    for (int k = 0; k < 2; k++) {
+        CHECK(avformat_open_input(&in[k], from, NULL, NULL) == 0 && avformat_find_stream_info(in[k], NULL) >= 0);
+        AVStream *st = avformat_new_stream(out, NULL);
+        CHECK(st != NULL && avcodec_parameters_copy(st->codecpar, in[k]->streams[k]->codecpar) >= 0);
+        st->codecpar->codec_tag = 0;
+        st->time_base = in[k]->streams[k]->time_base;
+        more[k] = next_of(in[k], k, pkt[k]);
+    }
+    CHECK(avio_open(&out->pb, to, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
+    const AVRational tb[2] = {in[0]->streams[0]->time_base, in[1]->streams[1]->time_base};
+    while (more[0] || more[1]) {
+        const int k = !more[0] || (more[1] && av_compare_ts(pkt[1]->dts, tb[1], pkt[0]->dts + 4 * tb[0].den / tb[0].num, tb[0]) < 0);
+        pkt[k]->flags &= ~AV_PKT_FLAG_DISCARD;
+        av_packet_rescale_ts(pkt[k], tb[k], out->streams[k]->time_base);
+        pkt[k]->pos = -1;
+        CHECK(av_write_frame(out, pkt[k]) >= 0);
+        av_packet_unref(pkt[k]);
+        more[k] = next_of(in[k], k, pkt[k]);
+    }
+    CHECK(av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    for (int k = 0; k < 2; k++) {
+        avformat_close_input(&in[k]);
+        av_packet_free(&pkt[k]);
+    }
+    const piece_t one = {.at = 0, .ms = shown * 40};
+    set_video_elst(to, &one, 1);
+}
+
+// An input that is read as it lies in the file, as from a server without ranges, may give sound of long behind the end of the
+// video while the hidden picture and only the first of the two that need it have come. Neither is written before the other one,
+// nor where a clip ends 1 ms after that one begins, which comes all the same.
+static void test_video_ended_ahead(void) {
+    static ended_shown_t all, want, got;
+    const AVClass *mov = av_find_input_format("mov")->priv_class;
+    if (av_opt_find(&mov, "interleaved_read", NULL, 0, AV_OPT_SEARCH_FAKE_OBJ) == NULL) {
+        printf("skipped: an MP4 read as it lies in the file, which this FFmpeg cannot be told\n");
+        return;
+    }
+    const words_t by_place = words("|interleaved_read|0");
+    char whole[512], film[512], out[512];
+    make_ended_ex(at(whole, "ends.mp4"), (AVRational){25, 1}, 12, 2, 36, 9000, "", 36, &all);
+    make_ended_ahead(whole, at(film, "ends_ahead.mp4"), 27);
+    ended_play(film, 0, &want);
+    EQ(want.n, 27);
+    for (int k = 0; k < 7; k++) { // Remuxer: MP4, cut, twice in a row, MKV. Transcoder: MP4, cut, MKV
+        const int turns = k >= 4, twice = k == 2, cut = k == 1 || k == 5, is_mp4 = k != 3 && k != 6;
+        const int64_t end = cut ? 1041000 : PION_FFMPEG_UNKNOWN;
+        at(out, is_mp4 ? "ended_ahead.mp4" : "ended_ahead.mkv");
+        if (turns) {
+            const tc_out_t o = {.path = out, .video = "copy", .audio = "copy"};
+            int64_t h = pion_ffmpeg_transcode_open(1), info[4] = {0};
+            EQ(tc_output(h, &o), 0);
+            EQ(pion_ffmpeg_transcode_input(h, film, (int64_t)strlen(film), NULL, 0, 0, end, 0, by_place.text, cut ? 0 : by_place.len), 0);
+            EQ(tc_start(h, ""), 0);
+            EQ(tc_steps(h, info), 0);
+            EQ(pion_ffmpeg_transcode_close(h), 0);
+        } else {
+            int64_t start = 0, h = remuxer(out, PION_FFMPEG_COPY_ALL);
+            for (int clip = 0; clip < 1 + twice; clip++) {
+                EQ(cut ? 0 : pion_ffmpeg_remux_input(h, by_place.text, by_place.len), 0);
+                EQ(add(h, film, 0, end, &start), 0);
+            }
+            EQ(run(h), 0);
+            EQ(pion_ffmpeg_remux_close(h), 0);
+        }
+        ended_play(out, 0, &got);
+        const int seen = twice || !is_mp4; // the hidden one, behind the others of its clip
+        EQ(got.n, 27 + seen + 27 * twice);
+        for (int p = 0; p < 27; p++) {
+            CHECK(got.what[p] == want.what[p] && llabs(got.when[p] - got.when[0] - want.when[p]) <= (is_mp4 ? 1 : 2001));
+        }
+        CHECK(!seen || (got.what[27] == all.what[27] && got.when[27] - got.when[0] >= (turns ? 1075000 : 8900000)));
+        CHECK(!twice || (got.what[28] == want.what[0] && got.what[54] == want.what[26]));
+        unlink(out);
+    }
+    unlink(whole);
     unlink(film);
 }
 

@@ -129,6 +129,8 @@ static int g_ringless; /* `PION_AIO_FIBERS` has an epoll set here, since io_urin
     long long g_ = (long long)(got), w_ = (long long)(want); \
     if (g_ != w_) { fprintf(stderr, "%s:%d [%s]: %s is %lld, not %lld (last refused: %s)\n", __FILE__, __LINE__, g_name, #got, g_, w_, pion_aio_test_why()); test_failed(); } \
   } while (0)
+/* A handle, or it says which error came in its place. */
+#define IS_OPEN(h) IS((h) > 0 ? 0 : (h), 0)
 
 #ifdef _WIN32
 static void nap(int ms) {
@@ -979,8 +981,10 @@ static int raw_with(int port, int room) {
 #ifdef _WIN32
   if (rc && WSAGetLastError() == WSAENOBUFS) rc = connect(fd, (struct sockaddr *)&a, sizeof a); /* see `bind_port` */
   if (rc && WSAGetLastError() == WSAEADDRINUSE) { closesocket((SOCKET)fd); return raw_with(port, room); } /* see `is_port_refused` */
-#endif
+  if (rc) fprintf(stderr, "connect: error %d\n", WSAGetLastError()); /* `errno` knows nothing of it */
+#else
   if (rc) perror("connect");
+#endif
   CHECK(fd >= 0 && !rc);
   int one = 1; /* else a second small piece waits until the first is confirmed, which the other side does after 40 ms */
   CHECK(!setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (void *)&one, sizeof one));
@@ -1236,7 +1240,7 @@ static void test_direct(int64_t io, int64_t l) {
   int64_t l2 = pion_aio_listen(io, "127.0.0.1", 9, 0), port = pion_aio_port(io, l2);
   IS(pion_aio_accept(io, l2, 10), PION_AIO_E_TIMED_OUT);
   c = pion_aio_connect(io, "localhost", 9, (int32_t)port, 60000); /* on a Mac another program looks the name up, in its own time */
-  CHECK(c > 0);
+  IS_OPEN(c);
   is_connected(c);
   pion_aio_close(io, c);
   pion_aio_close(io, l2);
@@ -2032,7 +2036,8 @@ static void test_six(int64_t io) {
     if (!i && l < 0) { fprintf(stderr, "[%s] no IPv6 here\n", g_name); continue; }
     CHECK(l > 0);
     int64_t c = pion_aio_connect(io, host, len, pion_aio_port(io, l), 60000), s = pion_aio_accept(io, l, 5000);
-    CHECK(c > 0 && s > 0);
+    IS_OPEN(c);
+    IS_OPEN(s);
     IS(pion_aio_send(io, c, "six", 3, 5000), 0);
     IS(pion_aio_recv(io, s, p, 4, 5000), 3);
     pion_aio_close(io, c);
@@ -3480,8 +3485,8 @@ static void *cu_ends(void *p) {
   shared *s = p;
   for (int i = 0; i < 300 && !s->over; i++) {
     int64_t io = io_open(4), l = pion_aio_listen(io, "127.0.0.1", 9, 0), c = pion_aio_connect(io, "127.0.0.1", 9, pion_aio_port(io, l), 5000);
-    IS(l > 0 ? 0 : l, 0); /* so that it says what went wrong */
-    IS(c > 0 ? 0 : c, 0);
+    IS_OPEN(l);
+    IS_OPEN(c);
     s->io2 = io;
     s->c2 = c;
     nap(0);
@@ -3557,7 +3562,8 @@ static void test_many_batches(int64_t io, int64_t l) {
     k[i].first = i == 0;
     k[i].out = pion_aio_connect(io, "127.0.0.1", 9, pion_aio_port(io, l), 5000);
     k[(i + 1) % RING].in = pion_aio_accept(io, l, 5000);
-    CHECK(k[i].out > 0 && k[(i + 1) % RING].in > 0);
+    IS_OPEN(k[i].out);
+    IS_OPEN(k[(i + 1) % RING].in);
   }
   from = now_us();
   for (int i = 0; i < RING; i++) CHECK(!pthread_create(&t[i], NULL, pass_on, &k[i]));
@@ -4775,7 +4781,7 @@ static void test_last_port(void) {
     for (int i = 0; port < 65000 || port > 65500; i++) { CHECK(i < 100000); port = next_port(); }
     for (int i = 65535 - port + 8; i > 0; i--) {
       int64_t h = connects ? pion_aio_connect(io, "127.0.0.1", 9, to, 5000) : pion_aio_listen(io, "127.0.0.1", 9, 0);
-      CHECK(h > 0);
+      IS_OPEN(h);
       if (connects) {
         int64_t s = pion_aio_accept(io, l, 5000);
         CHECK(s > 0);

@@ -243,7 +243,8 @@ static void address_calls(int64_t io) {
   for (int i = 0; i < n; i++) IS(many[i][2] & 65535, 80);
 
   int64_t c = pion_aio_connect(io, "127.0.0.1", 9, pion_aio_port(io, l), 5000), s = pion_aio_accept(io, l, 5000);
-  CHECK(c > 0 && s > 0);
+  IS_OPEN(c);
+  IS_OPEN(s);
   IS(pion_aio_addr(io, c, 0, a), 0);
   IS(pion_aio_addr(io, s, 1, b), 0);
   has_text(a, "127.0.0.1");
@@ -350,7 +351,8 @@ static void both_kinds(int64_t io) {
   if (l < 0) return; /* no IPv6 here */
   for (int six = 0; six < 2; six++) {
     int64_t c = pion_aio_connect(io, six ? "::1" : "127.0.0.1", six ? 3 : 9, pion_aio_port(io, l), 5000), s = pion_aio_accept(io, l, 5000);
-    CHECK(c > 0 && s > 0);
+    IS_OPEN(c);
+    IS_OPEN(s);
     pion_aio_close(io, c);
     pion_aio_close(io, s);
   }

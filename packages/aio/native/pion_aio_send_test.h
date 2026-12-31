@@ -1154,8 +1154,8 @@ static void ts_full_partial(sends *s) {
   hang_up(o.fd);
 
   c = s_pair(io, l, &o, 0);
+  shutdown(o.fd, 2); /* before that thread begins to read: on Windows a `recv` that waits already does not come back for this */
   o.reads = EVER;
-  shutdown(o.fd, 2);
   CHECK(!pthread_join(o.t, NULL));
   hang_up(o.fd);
   int32_t pe = 0;
@@ -1293,8 +1293,8 @@ static void test_try_send_left(int64_t io, int64_t l, int kind) {
   /* The other side is gone while something is left: this call says so, and not for ever that there is no room. */
   w = calloc(1, sizeof *w);
   c = ts_make_left(w, io, l, kind, HUGE_PART);
+  shutdown(w->o.fd, 2); /* first, as in `ts_full_partial` */
   w->o.reads = EVER;
-  shutdown(w->o.fd, 2);
   CHECK(!pthread_join(w->o.t, NULL));
   hang_up(w->o.fd);
   TILL((r = pion_aio_try_send(io, c, "a", 1)));

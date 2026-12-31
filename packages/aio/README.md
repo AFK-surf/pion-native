@@ -1451,6 +1451,7 @@ pionc run packages/aio/e2e/least          # a program with next to nothing of Pi
 pionc run packages/aio/e2e/fibers         # what `Fibers` has to keep: counts, locks, stacks, 10,000 tasks again and again
 pionc run packages/aio/e2e/mix            # tasks that do everything at once, at random. Run by hand, its first lines say how: CI only type-checks it
 pionc run packages/aio/e2e/docs           # API.md and the examples here against the code
+python3 packages/aio/e2e/refused/run.py pionc /tmp   # that wrong uses of a buffer, a batch or a group do not compile
 ```
 
 The programs behind the numbers above are in [`bench`](bench/README.md).

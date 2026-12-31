@@ -1,0 +1,105 @@
+///| What must not compile. Behind each `//! ` stands the error that the compiler has to give, and then a line that uses a buffer, a batch or a group of
+///| aio as nobody may. Left out, as here, the program compiles: so nothing but these lines is wrong. `run.py` puts them in.
+
+import "aio"
+
+// ---- A buffer that was handed over: the batch has it until the event brings it back ----
+
+fn sends_what_it_receives_into(b : aio::Batch, c : aio::Conn) -> Result[Unit, aio::IoError] {
+  let buf = b.buf()?
+  let _ = b.recv(c, move buf)?
+  //! E_USE_AFTER_MOVE let _ = b.send(c, move buf, len=1)?
+  Ok(())
+}
+
+fn reads_before_the_event(b : aio::Batch, c : aio::Conn) -> Result[Unit, aio::IoError] {
+  let buf = b.buf()?
+  let _ = b.recv(c, move buf)?
+  //! E_USE_AFTER_MOVE b.copy_out(buf, 4, Bytes::new(4))?
+  Ok(())
+}
+
+fn writes_before_the_event(b : aio::Batch, f : aio::File) -> Result[Unit, aio::IoError] {
+  let buf = b.buf()?
+  let _ = b.write_at(f, 0L, move buf)?
+  //! E_USE_AFTER_MOVE b.copy_in(buf, Bytes::new(4))?
+  Ok(())
+}
+
+fn gives_back_twice(b : aio::Batch) -> Result[Unit, aio::IoError] {
+  let buf = b.buf()?
+  b.free(move buf)
+  //! E_USE_AFTER_MOVE b.free(move buf)
+  Ok(())
+}
+
+fn gives_back_what_one_branch_handed_over(b : aio::Batch, c : aio::Conn) -> Result[Unit, aio::IoError] {
+  let buf = b.buf()?
+  if b.pending() == 0 {
+    let _ = b.recv(c, move buf)?
+  }
+  //! E_USE_AFTER_MOVE b.free(move buf)
+  Ok(())
+}
+
+fn hands_it_over_again_and_again(b : aio::Batch, c : aio::Conn) -> Result[Unit, aio::IoError] {
+  let buf = b.buf()?
+  for _ in 0..<2 {
+    //! E_USE_AFTER_MOVE let _ = b.recv(c, move buf)?
+  }
+  Ok(())
+}
+
+fn gives_back_what_it_sends(b : aio::Batch) -> Result[Unit, aio::IoError] {
+  for d in b.wait()? {
+    match d.event {
+      aio::Event::Received(c, buf, Ok(n)) => {
+        let _ = b.send(c, move buf, len=n)?
+        //! E_USE_AFTER_MOVE b.free(move buf)
+      }
+      _ => ()
+    }
+  }
+  Ok(())
+}
+
+// ---- What one task has, no other one may have meanwhile ----
+
+fn waits_for_the_batch_of_another(io : aio::Io, b : aio::Batch) -> Unit {
+  io.group(fn(g) {
+    //! E_NOT_SEND let _ = io.start(g, fn() { let _ = b.wait() })
+    let _ = b.pending()
+  })
+}
+
+fn reads_what_another_receives_into(io : aio::Io, c : aio::Conn) -> Unit {
+  let buf = Bytes::new(8)
+  io.group(fn(g) {
+    //! E_NOT_SEND let _ = io.start(g, fn() { let _ = io.recv(c, buf) })
+    let _ = buf[0]
+  })
+}
+
+// ---- A group is over when its body is, and only that body starts tasks in it ----
+
+fn returns_a_group(io : aio::Io) -> Unit {
+  //! E_SCOPE_ESCAPE let kept = io.group(fn(g) { g })
+  io.group(fn(g) { let _ = io.start(g, fn() { () }) })
+}
+
+fn keeps_a_group(io : aio::Io) -> Unit {
+  //! E_SCOPE_ESCAPE let mut kept : Option[Scope] = None
+  io.group(fn(g) { let _ = io.start(g, fn() { () }) })
+}
+
+fn starts_in_the_group_of_another(io : aio::Io) -> Unit {
+  io.group(fn(g) {
+    //! E_SCOPE_ESCAPE let _ = io.start(g, fn() { let _ = io.start(g, fn() { () }) })
+    let _ = io.start(g, fn() { () })
+  })
+}
+
+pub fn main(world : World) -> Int {
+  let _ = world
+  0
+}

@@ -243,6 +243,25 @@ static void opens_elsewhere(fjob *j) {
   until_at_once(j->io, SOON_OPEN, g_path);
   IS(g_opens.early, 0);
 }
+/* Each thread learns that for itself: while one opens none at once any more, here for 1000 s, the next one does so with its first. */
+static void opens_none(fjob *j) {
+  pion_aio_test_refuse_names(0);
+  memset(&g_opens, 0, sizeof g_opens);
+  for (int i = 0; i < 2; i++) until_at_once(j->io, SLOW_THERE, "/proc");
+  g_opens.how = SOON_OPEN;
+}
+static void opens_its_first(fjob *j) {
+  int opened = g_opens.opened;
+  (void)opens_name(j->io, g_path);
+  IS(g_opens.opened, opened + 1);
+}
+static void *is_the_next(void *io) {
+  fjob j = {.f = opens_its_first, .io = *(int64_t *)io};
+  IS(pion_aio_group_enter(j.io), 0);
+  fgo(&j);
+  pion_aio_group_exit();
+  return NULL;
+}
 static void test_names_elsewhere(void) {
   if (can_be_known(g_path) != KNOWN || can_be_known("/proc") != MAY_BE_OLD) { CHECK(!getenv("PION_AIO_REQUIRE_URING")); return; } /* CI knows that they are */
   int64_t io = pion_aio_open(PION_AIO_FIBERS, 4);
@@ -252,6 +271,17 @@ static void test_names_elsewhere(void) {
   IS(pion_aio_group_enter(io), 0);
   fgo(&j);
   pion_aio_group_exit();
+  pthread_t next;
+  pion_aio_test_takes(0); /* else the task of one may go on at another */
+  pion_aio_test_rests(1000000);
+  j.f = opens_none;
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&j);
+  pion_aio_group_exit();
+  CHECK(!pthread_create(&next, NULL, is_the_next, &io) && !pthread_join(next, NULL));
+  pion_aio_test_rests(100);
+  pion_aio_test_refuse_names(0);
+  pion_aio_test_takes(1);
   pion_aio_test_gap(NULL);
   IS(pion_aio_shutdown(io), 0);
 }

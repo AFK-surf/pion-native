@@ -2901,7 +2901,8 @@ static void test_set_seen(void) {
   static fjob j[NEVER_STOP + 1];
   int64_t io = pion_aio_open(PION_AIO_FIBERS, NEVER_STOP + 1), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
   int64_t c = pion_aio_connect(io, "127.0.0.1", 9, pion_aio_port(io, l), 5000), peer = pion_aio_accept(io, l, 5000);
-  CHECK(c > 0 && peer > 0); /* one that it made: so with crews it goes on soon each time, and waits for the next byte */
+  IS_OPEN(c); /* one that it made: so with crews it goes on soon each time, and waits for the next byte */
+  IS_OPEN(peer);
   feed_on(io, 16);
   enum { TOLD = 1000000 };
   for (int crews = 0; crews < 2; crews++) for (int kind = 0; kind < 3; kind++) for (int tick = SHORTEST; tick <= (crews ? 1000 : TOLD); tick = tick == 1000 ? TOLD : tick * 10) {
@@ -3066,7 +3067,8 @@ static void test_fiber_amid(int64_t io) {
   int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), f = own_file(io, at, 8 * PIECES, 0);
   int64_t mine = pion_aio_connect(io, "127.0.0.1", 9, pion_aio_port(io, l), 5000), peer = pion_aio_accept(io, l, 5000);
   int64_t to[4], from = pion_aio_udp_open(io, "127.0.0.1", 9, 0), nobody = udp_at(io, "127.0.0.1", to); /* who never looks */
-  CHECK(f > 0 && mine > 0 && peer > 0 && from > 0 && nobody > 0);
+  IS_OPEN(mine);
+  CHECK(f > 0 && peer > 0 && from > 0 && nobody > 0);
   IS(pion_aio_send(io, peer, much, PIECES, 5000), 0);
   for (int i = 0; i < CROWDED; i++) { j[i] = (fjob){.f = eats_until, .io = io, .a = pair(io, l, &raw[i])}; CHECK(put(raw[i], much, sizeof much) == sizeof much); }
   for (int i = 0; i < CROWDED; i++) is_there(pion_aio_test_fd(j[i].a));
@@ -5301,7 +5303,7 @@ static void does_one(fjob *j) {
   case 0: IS(pion_aio_sleep(j->io, 1 + j->nth % 5), 0); break;
   case 1: case 2:
     c = j->nth % 8 == 1 ? pion_aio_accept(j->io, g_left.l, 20000) : pion_aio_connect(j->io, "127.0.0.1", 9, pion_aio_port(j->io, g_left.l), 20000);
-    CHECK(c > 0);
+    IS_OPEN(c);
     IS(pion_aio_send(j->io, c, p, 4, 20000), 0);
     IS(pion_aio_recv(j->io, c, p, 8, 20000), 4);
     v = pion_aio_recv(j->io, c, p, 8, 1); /* what it asked the system is taken back, unless the other one was faster */
@@ -8132,7 +8134,7 @@ static void test_cores(int32_t cores) {
 }
 #endif
 #ifdef __linux__
-/* As `test_cancel_behind`, but of a task: the kernel is asked again. */
+/* As `test_cancel_behind`, but of a task: the kernel is asked again. That goes by a timer, so the limit that two of three have here has to make room for it. */
 static void waits_in_ring(fjob *j) {
   char c;
   j->got = j->nth ? pion_aio_recv(j->io, j->a, &c, 1, j->limit) : pion_aio_accept(j->io, j->a, j->limit);
@@ -8147,7 +8149,7 @@ static void test_fiber_cancel_again(void) {
     fjob j[3];
     IS(pion_aio_group_enter(io), 0);
     for (int k = 0; k < 3; k++) {
-      j[k] = (fjob){.f = waits_in_ring, .io = io, .nth = i >> 1 & 1, .limit = in_time ? 1 : -1};
+      j[k] = (fjob){.f = waits_in_ring, .io = io, .nth = i >> 1 & 1, .limit = in_time ? 1 : k ? 60000 : -1};
       j[k].a = j[k].nth ? c : l;
       fgo(&j[k]);
     }

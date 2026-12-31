@@ -121,6 +121,7 @@ scripts/c-suite.sh               # All packages' C11 tests: -O2 -Werror, ASan+UB
   sh scripts/c-suite.sh   # every package's native/pion_<pkg>_test.c three ways in parallel: -O2 -Wall -Wextra -Werror, ASan+UBSan (-fno-sanitize-recover=undefined), TSan (Linux: under setarch -R)
   pionc run packages/netwatch/e2e/threads
   pionc run packages/aio/e2e/docs
+  python3 packages/aio/e2e/refused/run.py pionc /tmp
   pionc run packages/aio/e2e/threads
   pionc run packages/aio/e2e/fibers
   pionc run packages/aio/e2e/least

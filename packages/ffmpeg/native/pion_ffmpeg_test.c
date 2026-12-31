@@ -14506,7 +14506,7 @@ static const test_t TESTS[] = {
 #if defined(PION_FFMPEG_TESTING)
     {test_avi_dated_feed, "AVI dated feed", MAY_WAIT},
 #endif
-    {test_avi_dated_parts, "AVI dated parts", ONE_THREAD},
+    {test_avi_dated_parts, "AVI dated parts", 0},
     {test_avi_dated_long, "AVI dated long", ONE_THREAD},
     {test_avi_subtitles, "AVI subtitles", ONE_THREAD},
     {test_seek_nearest, "seek nearest", ONE_THREAD},

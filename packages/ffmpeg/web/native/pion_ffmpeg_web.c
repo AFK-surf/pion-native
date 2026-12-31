@@ -11501,6 +11501,7 @@ int32_t pion_ffmpeg_web_reader_video(int64_t h, int64_t cut_end_us, int64_t stop
     for (;;) {
         int rc = avcodec_receive_frame(d->ctx, r->frame);
         if (rc == 0) {
+            avi_best_effort(r, d->index, r->frame);
             if (r->frame->format != AV_PIX_FMT_YUV420P && r->frame->format != AV_PIX_FMT_YUVJ420P) {
                 av_frame_unref(r->frame);
                 out = web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: raw bridge decoder returned non-yuv420p frame");

@@ -8,6 +8,13 @@
  * AFD. When that happens `AWAY_FOR` times in a row, the home is asked to let go of the socket, and who waits next is its next
  * one. What the home of a socket left behind, whose thread is over, the next one takes over by itself.
  *
+ * And right behind that packet the system may refuse the socket all the same, even at the port that had it: when something comes
+ * just as the note is dropped, it says that this is gone before it is through with it. That took 0.2 ms at most (Server 2025). So a
+ * refusal holds for one wait, which asks AFD, and at the `AWAY_FOR`th behind it the socket has a home again. The call that tells of
+ * the socket is the one that waits, too, and says that it was refused only when it comes back. So where that may be, since the socket
+ * had a home before or was refused, it does not wait (`anew`), or the task would sleep until something else came for its thread, though
+ * its data are there.
+ *
  * Whoever waits keeps the socket open, and `wants` names none for which nobody does: another thread may be closing it, or have
  * the next one of that number by now. A packet has the handle for its key, so one that comes late counts for nothing. The
  * system does not tell when this side closes the socket or sends no more: `asks_end` puts a packet there.
@@ -19,7 +26,7 @@ enum { NOTE_ASK = 1, NOTE_DROP = 4 };
 #define DROPPED (-1)      /* `armed` when the note was dropped: nobody asks for anything until the packet that says so came */
 #define AWAY_FOR 3
 #ifdef PION_AIO_TESTING
-enum { NOTE_WAITS, NOTE_ELSEWHERE, NOTE_HOMES, NOTE_REFUSED, NOTE_LEAVES, HOMES_LEFT, NOTE_COUNTS };
+enum { NOTE_WAITS, NOTE_ELSEWHERE, NOTE_HOMES, NOTE_REFUSED, NOTE_LEAVES, HOMES_LEFT, NOTE_LATE, NOTE_COUNTS };
 static _Atomic int32_t g_no_notes, g_spoil;
 static _Atomic int64_t g_noted[NOTE_COUNTS];
 void pion_aio_test_no_notes(int32_t yes) { atomic_store(&g_no_notes, yes); }
@@ -37,7 +44,7 @@ typedef struct home {
   _Atomic int32_t over; /* its thread is */
   mu mu;                /* then of whoever takes packets there */
 } home;
-static home g_nowhere; /* of a socket that the system refuses to watch */
+static home g_nowhere; /* of a socket that the system refused a moment ago */
 static void home_drop(home *h) {
   if (!h || h == &g_nowhere || atomic_fetch_sub(&h->uses, 1) != 1) return;
   CloseHandle(h->port);
@@ -88,12 +95,12 @@ static void home_empty(home *h, slot *s) {
   for (ULONG n = 0;; n = 0) {
     if (GetQueuedCompletionStatusEx(h->port, got, TURN, &n, looks > 0, FALSE)) {
       for (ULONG i = 0; i < n; i++)
-        if (got[i].lpCompletionKey == (ULONG_PTR)key && got[i].dwNumberOfBytesTransferred & NOTE_GONE) looks = 0;
+        if (got[i].lpCompletionKey == (ULONG_PTR)key && got[i].dwNumberOfBytesTransferred & NOTE_GONE) { looks = 0; s->let_go = key; }
     } else if (looks-- <= 0) break;
   }
   mu_unlock(&h->mu);
 }
-/* Whether this thread is the home of `s` from now on, which it was not. */
+/* Whether this thread is the home of `s` from now on, which it was not. 2: and `s` had another home before, or was refused. */
 static int home_here(ring *r, slot *s) {
   if (NO_NOTES()) return 0;
   mu_lock(&s->mu);
@@ -102,10 +109,13 @@ static int home_here(ring *r, slot *s) {
   if (h && atomic_load(&h->over)) {
     home_empty(h, s);
     left = h;
-    here = 1;
-  } else if (h && h != &g_nowhere && atomic_fetch_add(&s->elsewhere, 1) + 1 == AWAY_FOR) {
-    if (!PostQueuedCompletionStatus(h->port, NOTE_LEAVE, (ULONG_PTR)key_of(s), NULL)) atomic_store(&s->elsewhere, 0);
-    NOTED(NOTE_LEAVES, 1);
+    here = 2;
+  } else if (h && atomic_fetch_add(&s->elsewhere, 1) + 1 == AWAY_FOR) {
+    if (h == &g_nowhere) here = 2;
+    else {
+      if (!PostQueuedCompletionStatus(h->port, NOTE_LEAVE, (ULONG_PTR)key_of(s), NULL)) atomic_store(&s->elsewhere, 0);
+      NOTED(NOTE_LEAVES, 1);
+    }
   }
   if (here) {
     atomic_fetch_add(&r->home->uses, 1);
@@ -128,6 +138,7 @@ static void note_want(ring *r, slot *s) {
     if (!(events & ~s->armed)) return;
     if (r->nwants == WANTS) notes_pass(r);
     r->wants[r->nwants] = (note){.socket = sock_of(s->fd), .key = key_of(s), .op = NOTE_ASK, .trigger = NOTE_ONCE};
+    r->anew |= s->let_go == r->wants[r->nwants].key;
     s->wanted = ++r->nwants;
   }
   r->wants[s->wanted - 1].events = (UINT16)events;
@@ -188,6 +199,7 @@ static int note_came(ring *r, int64_t key, int32_t events) {
     } else if (s->armed != DROPPED || events & NOTE_GONE) {
       goes = s->armed == DROPPED && !here;
       s->armed = 0;
+      if (events & NOTE_GONE) s->let_go = key;
     }
     if (events & (NOTE_GONE | NOTE_LEAVE)) atomic_store(&s->elsewhere, INT32_MIN); /* nobody asks again before whoever waits here is through (`note_rests`), or it has another home */
     if (goes) atomic_store(&s->home, NULL);
@@ -214,13 +226,18 @@ static void notes_passed(ring *r, DWORD e) {
       DWORD one = g_win.notify(r->port, 1, x, 0, 0, NULL, NULL);
       if (one && one != WAIT_TIMEOUT) x->result = one;
     }
-    if (!x->result) { s->armed = x->events; continue; }
+    if (!x->result) { s->armed = x->events; s->let_go = 0; continue; }
+    NOTED(x->result == WSAEINVAL && s->let_go == x->key ? NOTE_LATE : NOTE_REFUSED, 1);
+    on_fd *in = s->waits[0], *out = s->waits[1];
+    s->waits[0] = s->waits[1] = NULL; /* before another thread may be the next home, whose own tasks stand there then */
     mu_lock(&s->mu);
     home *left = atomic_exchange(&s->home, &g_nowhere);
+    atomic_store(&s->elsewhere, 0); /* others may have waited meanwhile: with `AWAY_FOR` of them it would never have a home again */
     mu_unlock(&s->mu);
+    gap(52);
     home_drop(left);
-    NOTED(NOTE_REFUSED, 1);
-    notes_told(r, s, NOTE_ERR, -EAGAIN); /* all of them ask AFD, so nothing comes to `wants` meanwhile */
+    notes_wake(in, -EAGAIN); /* they ask AFD, so nothing comes to `wants` meanwhile. With the last of them the socket may be gone */
+    notes_wake(out, -EAGAIN);
   }
   r->nwants = 0;
 }
@@ -232,6 +249,8 @@ static DWORD port_ask(ring *r, OVERLAPPED_ENTRY *got, ULONG room, ULONG *n, DWOR
 #ifdef PION_AIO_TESTING
   if (new && atomic_exchange(&g_spoil, 0)) r->wants[0].socket = INVALID_SOCKET;
 #endif
+  if (new && r->anew) ms = 0;
+  r->anew = 0;
   DWORD e = g_win.notify(r->port, new, new ? r->wants : NULL, ms, room, got, room ? &came : NULL);
   if (!e) *n = came;
   if (!new) return e;
@@ -245,13 +264,15 @@ static void notes_pass(ring *r) {
 /* The running task waits for `of`, whose home is here. 0: it is elsewhere, and somebody else has to be asked. */
 static int note_wait(sched *s, slot *of, int side) {
   ring *r = &s->r;
+  int here = 1;
   if (atomic_load(&of->home) == r->home) {
     if (atomic_load_explicit(&of->elsewhere, memory_order_relaxed)) atomic_store(&of->elsewhere, 0);
-  } else if (!home_here(r, of)) { NOTED(NOTE_ELSEWHERE, 1); return 0; }
+  } else if (!(here = home_here(r, of))) { NOTED(NOTE_ELSEWHERE, 1); return 0; }
   on_fd *x = &s->cur->w.at;
   *x = (on_fd){.f = s->cur, .of = of, .side = side};
   fd_join(&of->waits[side], x);
   note_want(r, of);
+  r->anew |= here == 2; /* else `let_go` says it */
   NOTED(NOTE_WAITS, 1);
   return 1;
 }

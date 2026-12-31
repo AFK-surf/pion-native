@@ -835,7 +835,7 @@ ios_package() { # pkg
         ios_source opus "opus_$unit" "$ROOT/packages/opus/native/pion_opus_$unit.c" -std=c11 -w -fsyntax-only $OPUS_INC
       done ;;
     # }}}
-    aio) ios_source aio aio "$ROOT/packages/aio/native/pion_aio.c" -std=c11 -fsyntax-only ;; # no assembly there: it has no `Fibers`
+    aio) ios_source aio aio "$ROOT/packages/aio/native/pion_aio.c" -std=c11 -fsyntax-only -Wno-unused-command-line-argument ;; # no assembly there: it has no `Fibers`; Xcode 27 minds the `-c`
     zstd) ;; # its library is not in the iOS SDK
     ffmpeg) ;; # nor is FFmpeg
     updater_sys) ;; # an app of iOS is updated by its store alone

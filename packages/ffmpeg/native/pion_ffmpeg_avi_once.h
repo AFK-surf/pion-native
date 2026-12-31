@@ -15,32 +15,72 @@ static int avi_is_unmet(const AVStream *st) {
     return st->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE && st->codecpar->codec_id == AV_CODEC_ID_NONE;
 }
 
-// FFmpeg may come by a text once more: behind a jump back, in the order of the file, or behind another text that it meets. Before 8.0 (or
-// 6.1.3, 7.1.3) it read that anew: its subtitles came again from the first one on, and what it had made of them before was never freed. It
-// takes a chunk for a text only as long as the stream has no tag, so here one gets a tag as soon as FFmpeg has met it. Nobody hears of that
-// (`codec_tag_of_fmt`).
+// FFmpeg may come by a text once more: behind a jump back, in the order of the file, or behind another text that it meets. Before 5.1.7,
+// 6.1.3, 7.0.3, 7.1.2 and 8.0 it read that anew: its subtitles came again from the first one on, and what it had made of them before was
+// never freed. It takes a chunk for a text only as long as the stream has no tag, so here one gets a tag as soon as FFmpeg has met it.
+// Nobody hears of that (`codec_tag_of_fmt`).
 static const uint32_t AVI_MET = MKTAG('G', 'A', 'B', '2');
 
-static void avi_keep_text(AVFormatContext *f) {
+// Whether FFmpeg has met a subtitles-as-text stream in this AVI.
+static int avi_has_met_text(const reader_t *r) {
+    if (!is_avi(r)) {
+        return 0;
+    }
+    for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
+        if (r->fmt->streams[i]->codecpar->codec_tag == AVI_MET) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// How many texts have got their tag just now.
+static int avi_keep_text(AVFormatContext *f) {
+    int met = 0;
     for (unsigned i = 0; i < f->nb_streams; i++) {
         AVCodecParameters *par = f->streams[i]->codecpar;
         if (par->codec_type == AVMEDIA_TYPE_SUBTITLE && par->codec_id != AV_CODEC_ID_NONE && par->codec_tag == 0) {
             par->codec_tag = AVI_MET;
+            met++;
         }
     }
+    return met;
 }
 
-// Has FFmpeg go to the text of `st` and meet it. By the index nothing that is later comes before it. Where something does, FFmpeg goes in
-// the order of the file, where nothing is lost, and may meet it whenever it comes there.
+// Has FFmpeg go to the text of `st` and meet it. By the index another stream may still give one packet later than `begins` behind empty
+// chunks or a finer clock; a second from the same stream means FFmpeg goes in the order of the file, where nothing is lost, and may meet
+// it whenever it comes there. Where it met another text on the way that says nothing: what it gives behind that may be later too, and
+// behind the last chunk of the file it gives no more. So it goes once more.
 static void avi_meet(reader_t *r, AVStream *st) {
     AVFormatContext *f = r->fmt;
     const int64_t begins = avi_begins_us(st);
-    int on = avformat_seek_file(f, st->index, 0, 0, INT64_MAX, AVSEEK_FLAG_ANY) >= 0;
-    while (on && avi_is_unmet(st)) {
-        COUNT_READ();
-        on = av_read_frame(f, r->pkt) >= 0 && near_us(r->pkt->dts, f->streams[r->pkt->stream_index]->time_base) <= begins;
-        av_packet_unref(r->pkt);
-        avi_keep_text(f);
+    uint8_t stack[64];
+    uint8_t *late = f->nb_streams <= sizeof(stack) ? stack : av_malloc(f->nb_streams);
+    if (late == NULL) {
+        return;
+    }
+    int others;
+    do {
+        int on = avformat_seek_file(f, st->index, 0, 0, INT64_MAX, AVSEEK_FLAG_ANY) >= 0;
+        memset(late, 0, f->nb_streams);
+        others = 0;
+        while (on && avi_is_unmet(st)) {
+            COUNT_READ();
+            on = av_read_frame(f, r->pkt) >= 0;
+            if (on) {
+                const unsigned idx = (unsigned)r->pkt->stream_index;
+                const AVStream *got = f->streams[idx];
+                // An already-met text stream has its own cue clock and may return a later cue before `st` is reached; ignore its time here.
+                if (got->codecpar->codec_tag != AVI_MET && near_us(r->pkt->dts, got->time_base) > begins) {
+                    on = ++late[idx] < 2;
+                }
+            }
+            av_packet_unref(r->pkt);
+            others += avi_keep_text(f);
+        }
+    } while (others > 0 && avi_is_unmet(st));
+    if (late != stack) {
+        av_free(late);
     }
 }
 
@@ -73,6 +113,10 @@ static int avi_meet_text(reader_t *r) {
     if (unmet == 0 || lead == NULL) {
         return 0;
     }
+    // At the first subtitle of a text FFmpeg looks for its codec once more, and hands out nothing until it has read `probesize` bytes ahead
+    // or as many packets of that stream as this says. One will do, wherever in the film that subtitle lies. The streams get the number with
+    // the next jump, and an AVI has no others that FFmpeg looks at like that.
+    f->max_probe_packets = 1;
     const int flags = f->flags;
     f->flags |= AVFMT_FLAG_NOFILLIN | AVFMT_FLAG_NOPARSE;
     for (unsigned i = 0; i < f->nb_streams; i++) {
@@ -98,12 +142,23 @@ typedef struct avi_colours {
     int64_t pos;                                         // ... with the packet that lies there in the file
 } avi_colours_t;
 
-// Those of the header, just as FFmpeg finds them there. Some have a word behind them.
+// Those of the header. Some have one or more `BottomUp` words behind them (possibly RIFF-padded), of which FFmpeg itself passes over one.
 static void avi_colours_of(const AVCodecParameters *par, uint8_t *colours) {
-    const int most = 4 << par->bits_per_coded_sample, end = par->extradata_size, size = FFMIN(most, end), word = 9;
-    const int turned = end - size >= word && memcmp(par->extradata + end - word, "BottomUp", (size_t)word) == 0;
+    const int most = 4 << par->bits_per_coded_sample, word = 9;
+    int end = par->extradata_size;
+    while (end >= word) {
+        if (memcmp(par->extradata + end - word, "BottomUp", (size_t)word) == 0) {
+            end -= word;
+        } else if (end > word && par->extradata[end - 1] == 0 &&
+                   memcmp(par->extradata + end - 1 - word, "BottomUp", (size_t)word) == 0) {
+            end -= word + 1;
+        } else {
+            break;
+        }
+    }
+    const int size = FFMIN(most, end);
     for (int i = 0; i + 4 <= size; i += 4) {
-        AV_WN32(colours + i, 0xFFU << 24 | AV_RL32(par->extradata + end - size - (turned ? word : 0) + i));
+        AV_WN32(colours + i, 0xFFU << 24 | AV_RL32(par->extradata + end - size + i));
     }
 }
 

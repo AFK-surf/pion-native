@@ -920,6 +920,33 @@ static void test_avi_subtitles(void) {
         make_edited(at(worded, "worded.avi"), path, ways[i / 2], (edited_t){.from = i % 2 * 500, .unmarked = i % 2});
         check_reads(bitmap_reader(worded, -1), cues, 4, W, H, 1);
     }
+    // An AVI without text subtitles still reopens on rewind, so a damaged XSUB index entry does not lose earlier subtitles after seek(0).
+    {
+        int64_t len = 0;
+        uint8_t *bytes = slurp(path, &len);
+        uint8_t *e = indexed_first(bytes, len), *first_sb = NULL;
+        for (; e + 16 <= bytes + len; e += 16) {
+            if (memcmp(e + 2, "sb", 2) == 0) {
+                first_sb = e;
+                break;
+            }
+        }
+        CHECK(first_sb != NULL);
+        // Drop subtitle 0 from idx1 so entry 0 points to subtitle 1; reopening reads movi sequentially and keeps cue 0, whereas index seek skips it.
+        first_sb[0] = '9';
+        rewrite(at(worded, "damaged_xsub.avi"), bytes, (size_t)len);
+        free(bytes);
+        int64_t r = bitmap_reader(worded, -1);
+        CHECK(next_subtitle(r, &s) > 0);
+        check_subtitle(&s, &cues[0], cues[0].end_us, W, H, 1);
+        pion_ffmpeg_free(s.data);
+        CHECK(next_subtitle(r, &s) > 0);
+        check_subtitle(&s, &cues[1], cues[1].end_us, W, H, 1);
+        pion_ffmpeg_free(s.data);
+        EQ(pion_ffmpeg_reader_seek(r, 0), 0);
+        check_reads(r, cues, 4, W, H, 1);
+        CHECK(unlink(worded) == 0);
+    }
     cue_t far[4];
     for (int i = 0; i < 4; i++) {
         far[i] = cues[i];

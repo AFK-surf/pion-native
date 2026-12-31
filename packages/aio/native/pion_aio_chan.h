@@ -868,8 +868,8 @@ static void give_up(channel *c, waiter *w, int side) {
 }
 /* Once turns take long at this thread, one that is on its way stands in line for as long as all others there compute. So nothing is left for it then,
  * and what comes goes to whoever waits next. Else the task that brought it takes it again at once, as often as it likes, and of many that share a few
- * tokens most get none (`test_woken_tokens`). */
-QUICK int is_long_way(const sched *me) { return me && me->seats && ARE_LONG(me); }
+ * tokens most get none (`test_woken_tokens`). And of several that wait each would be called only once the one before it had its turn (`test_how_late`). */
+QUICK int is_long_way(const sched *me) { return me && ARE_LONG(me); }
 QUICK int long_way(void) { return is_long_way(t_sched); }
 /* Who is to be woken next, or NULL: nobody waits, or of each party that does one is on its way, and will look. */
 static waiter *next_of(channel *c, int side) {

@@ -908,6 +908,42 @@ static void test_woken_tokens(int64_t io, int sends, int its) {
   IS(pion_aio_test_inside(c, -1), its);
   pion_rc_dec(c);
 }
+/* One that only asks for something each time that somebody wakes it, and computes for long once it has the answer, as with a connection of a pool. That it took long behind its wait for the system
+ * says nothing about what it does when it is woken (`turn_ends`): so it goes in front of all that compute in line, and waits for its answer while they do. */
+enum { ASKS = 20, IN_LINE = 5 };
+static struct { int turns, told_at, late, waits, over; } g_asking; /* `turns`: so many had those in line; `late`: and the most of these that came between its wake and its turn */
+static void asks_then_computes(fjob *j) {
+  for (int i = 0; i < ASKS; i++) {
+    g_asking.waits = 1;
+    one_token(j->in, 0);
+    if (i && g_asking.turns - g_asking.told_at > g_asking.late) g_asking.late = g_asking.turns - g_asking.told_at;
+    IS(pion_aio_sleep(j->io, 1), 0);
+    has_it_for(1000);
+  }
+  g_asking.over = 1;
+}
+static void computes_in_line(fjob *j) {
+  while (!g_asking.over) {
+    g_asking.turns++;
+    has_it_for(1000);
+    if (g_asking.waits) {
+      g_asking.waits = 0;
+      g_asking.told_at = g_asking.turns;
+      one_token(j->in, 1);
+    }
+    IS(pion_aio_check(j->io), 0);
+  }
+}
+static void test_woken_asks(int64_t io) {
+  static fjob j[IN_LINE + 1];
+  chan *c = CHAN(1);
+  memset(&g_asking, 0, sizeof g_asking);
+  for (int i = 0; i <= IN_LINE; i++) j[i] = (fjob){.f = i ? computes_in_line : asks_then_computes, .io = io, .in = c};
+  by_that_clock(io, j, IN_LINE + 1);
+  if (getenv("SHOW")) fprintf(stderr, "one that asks as soon as it is woken, and computes once it has the answer, let %d of %d in line go first\n", g_asking.late, IN_LINE);
+  IS(g_asking.late, 0);
+  pion_rc_dec(c);
+}
 /* Tasks that never have to wait: each takes the only value out of a `Channel`, computes and puts it back, as those do that all want the same `Lock` (`soft` 0), or with `io.put` (1).
  * Each has as many in a row as take `STRAIGHT_NS`, one at least, or as `STRAIGHT` calls make. The one behind which its turn ends has put the value back, or all others would find none
  * and from then on have a turn for each piece. That is so while each turn is measured (`told`), and beside `quick` ones, so many that `stall_watch` does not find any of them long. Of

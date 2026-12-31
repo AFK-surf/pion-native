@@ -2646,8 +2646,8 @@ static void test_fiber_long(int64_t io) {
     {2, {0, 0, 0, 0, 19000, 19000}, 2, 33, 33}, /* two that are quick have all their turns beside one that computes */
     {2, {0, 0, 0, 0, 19000, 200000}, 30, 33, 33}, /* and again once it took ten times as long, */
     {2, {0, 10000, 334, 1, 19000, 19000}, 30, 33, 33}, {2, {0, 100000, 344, 1, 19000, 19000}, 30, 33, 33}, /* or one of them did */
-    {2, {200, 0, 0, 0, 19000, 19000}, 30, 33, 33}, {2, {400, 0, 0, 0, 19000, 19000}, 2, 1, 1}, /* quick is what takes less than `LONG_TURN` */
-    {2, {5000, 0, 0, 0, 0, 0}, 2, 1, 1}, /* two that compute have as many as whoever stands in line */
+    {2, {200, 0, 0, 0, 19000, 19000}, 30, 33, 33}, {2, {400, 0, 0, 0, 19000, 19000}, 4, 1, 1}, /* quick is what takes less than `LONG_TURN` */
+    {2, {5000, 0, 0, 0, 0, 0}, 4, 1, 1}, /* two that compute have as many as whoever stands in line. In row 3 one of them goes in front once more: its first long turn was one in line, and that says nothing (`turn_ends`) */
     {40, {0, 10000, 330, 100000, 0, 0}, 12, 0, 2}, /* and so have many, one after the other, that nobody has measured yet */
   };
   for (int k = 0; k < (int)(sizeof of / sizeof *of); k++) {
@@ -4118,8 +4118,10 @@ static void test_fiber_crowd(int64_t io) {
   }
   for (int i = 0; i < CROWD; i++)
     while (j[i].limit && j[i].got != -1) IS(pion_aio_sleep(io, 1), 0);
+  pion_aio_test_tick(1000); /* turns are short here, however long the machine takes for them: else many are called at once, and the last of these goes on first (`long_way`) */
   for (int i = leaves; i < CROWD; i++) IS(__wrap_pion_chan_send(c, i), 1);
   pion_aio_group_exit();
+  pion_aio_test_tick(0);
   for (int i = 0, n = 0; i < CROWD; i++)
     if (!j[i].limit) IS(j[i].got, n++);
   /* The same with those that send. */
@@ -5440,7 +5442,7 @@ static void test_fibers_alone(int64_t io) {
   RUN(test_fiber_crowd(io));
 }
 /* One thread does all of these too, and they are about its tasks alone. */
-static void test_woken_ends(int64_t io); /* `pion_aio_woken_test.h` */
+static void test_woken_ends(int64_t io), test_woken_tokens(int64_t io, int sends, int its), test_woken_asks(int64_t io); /* `pion_aio_woken_test.h` */
 static void test_fibers_by_turns(int64_t io) {
   RUN(test_fiber_stacks(io));
   RUN(test_own_ends());
@@ -5464,6 +5466,8 @@ static void test_fibers_by_turns(int64_t io) {
   RUN(test_fiber_long(io));
   RUN(test_fiber_late(io));
   RUN(test_woken_ends(io));
+  for (int sends = 0; sends < 2; sends++) RUN(test_woken_tokens(io, sends, pion_aio_test_halts()));
+  RUN(test_woken_asks(io));
   RUN(test_fiber_begins(io, 300, 2000));
   RUN(test_fiber_begins(io, 300, 22000));
   RUN(test_fiber_begins(io, 64, 2000));

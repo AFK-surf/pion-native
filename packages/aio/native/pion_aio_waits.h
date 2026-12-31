@@ -473,7 +473,7 @@ static AWAY int mutex_looks(void *m, int64_t *v) {
  * without tasks or a task whose thread has nothing else to do, and for one that came in vain, twice as long each time, or that could go on for ever.
  *
  * All the others wait for whoever has it next. So that one goes in front of what else its thread has to do, also when it took long the last time (`fiber.awaited`), and
- * where nobody goes in front any more at least behind the next turn of the line (`fiber_soon`).
+ * where nobody goes in front any more at least behind the next turn of the line (`fiber_soon`). On a thread without `seats` these go on in the order in which they were called while turns take long (`line_called`).
  *
  * Still its thread may be at something else for long, and that may even wait for somebody who wants the lock, too. So nobody waits for it longer than `LOCK_COMES`: behind
  * that whoever lets go of the lock calls the one behind it as well, and so on (`line_calls`), and each of them has the lock as it comes.

@@ -161,7 +161,10 @@ struct fiber {
   struct owns *owns; /* `pion_aio_own.h` */
   fiber *posted;  /* woken by another thread */
   fiber *before, *behind; /* `here`: those that run a task on this thread, once `waited` */
-  int32_t res, in_ring; /* in_ring: 1 the kernel tells when it goes on, ONLY_TIME it waits for `lim` alone, IN_SET it is in the list of an `in_set` */
+  int32_t res;
+  int8_t in_ring;  /* 1 the kernel tells when it goes on, ONLY_TIME it waits for `lim` alone, IN_SET it is in the list of an `in_set` */
+  int8_t awaited;  /* it waits for a `Mutex`, and once it is called all others who want that wait for it: so it goes in front as if it were quick */
+  int8_t sent;     /* it lies where it is to begin, and counts there, see `fresh_share`; 0 once it does begin */
 #if defined(HELD) && defined(__linux__)
   slot *ring_slot; /* socket slot while `in_ring == 1` in io_uring, so `ring_drain_taken` can mark it */
 #endif
@@ -173,8 +176,7 @@ struct fiber {
   int8_t is_long;  /* the last of its turns that was measured took long, see `turn_ends` */
   uint16_t gives;  /* in so many of its next turns it gives the others away as soon as it asks the system for something, see `keeps_turn` */
   _Atomic int32_t loose; /* with 2: its stack is at rest, so whoever wakes it may take it along, see `fiber_along` */
-  int8_t awaited;  /* it waits for a `Mutex`, and once it is called all others who want that wait for it: so it goes in front as if it were quick */
-  int8_t sent;     /* it lies where it is to begin, and counts there, see `fresh_share`; 0 once it does begin */
+  uint32_t called; /* its number among those that were called for a `Mutex` at its thread, see `line_called` */
   seat *from;     /* another thread took it from there, and it counts in `taken` */
   /* `bare_at` of `pion_aio_chan.h`, for one that waits at a thread without a bit. Not on its stack, which in the child of a
    * `fork` may be another thread's by then. */
@@ -230,6 +232,7 @@ struct sched {
   int32_t nready, owed;         /* so many can go on; so many do before the ring has to be asked again */
   int32_t crewed;               /* there are crews, see `pion_aio_fiber_turns.h` */
   int32_t nled;                 /* so many went in front since one had its turn from the queue */
+  uint32_t ncalled;             /* so many were called here for a `Mutex`, see `line_called` */
   uint64_t fp;                  /* the controls that the current task must put back */
   int64_t write_rest, write_watch; /* no write is done at once before the first, see `file_at_once` */
   int32_t far;                  /* the kernel tells of more at once than a turn has room for, or there is no ring: a task does itself what it waited for */
@@ -317,6 +320,7 @@ struct sched {
   uint32_t as, base;            /* whose counts are this thread's now, see `fiber.as`; what 0 stands for there: 0, its own, or the `tid` lent to it (`aside.as`), or that of a task which goes on here without its others */
   uint32_t woke_last;           /* which task was woken here last while turns take long, see `is_slow` */
   uint32_t called_in;           /* the turn here in which a steady task had somebody called last, see `woken_ring` */
+  uint32_t due;                 /* the `ncalled` when the line was owed nothing last (`owes`), see `line_called` */
   fiber *left;                  /* the one that stopped last, until the next one is on its own stack */
   pthread_mutex_t mu;           /* of `here`, `rests` and `robbed`: others may take a task from here (`fiber_fetch`, `soon_rob`) or leave one. A leaf */
   struct {
@@ -1388,6 +1392,7 @@ static inline __attribute__((always_inline)) void fiber_first(sched *s, fiber *f
  * goes behind the next one there if that turn is to come yet. */
 static void fiber_soon(sched *s, fiber *f) {
   if (f->queued) return;
+  f->called = s->ncalled++;
   uint32_t place;
   fiber *next = s->ready ? line_unled(s, &place) : NULL, *last = s->ready_last;
   if (s->crewed || !next || s->nled < IN_A_ROW) { fiber_first(s, f); return; }
@@ -2966,7 +2971,7 @@ static fiber *fiber_new(sched *s, tray *of, slot **used) { /* `s` NULL: by a thr
     f->shadow = NULL;
 #ifdef PION_AIO_TESTING /* the last one may have run at another thread, by whose turns and rounds all of this counted: whoever goes by it is lost */
     f->turn = f->able = f->until = INT64_MAX / 2;
-    f->seen = f->lap = f->nth = UINT32_MAX / 2;
+    f->seen = f->lap = f->nth = f->called = UINT32_MAX / 2;
     f->more = INT32_MAX / 2;
 #endif
   } else {

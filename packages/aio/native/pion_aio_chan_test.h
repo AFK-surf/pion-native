@@ -825,6 +825,7 @@ static void test_chan_sent_here(int64_t io, int bare) {
   pthread_t t;
   g_came = 0;
   watch_waits();
+  pion_aio_test_tick(1000); /* turns are short here, however long the machine takes for them: else it calls each of them (`long_way`) */
   IS(pion_aio_group_enter(io), 0);
   for (int i = 0; i < 3; i++) { j[i] = (fjob){.f = sends_its, .io = io, .in = c, .nth = i + 1}; fgo(&j[i]); }
   while (g_waits < 2) IS(pion_aio_check(io), 0);
@@ -834,6 +835,7 @@ static void test_chan_sent_here(int64_t io, int bare) {
   for (int i = 2; i < 4; i++) { IS(__wrap_pion_chan_recv(c, &v), 1); IS(v, i); }
   CHECK(g_came >= 2); /* the second one was on its way when only the third one's was left */
   pion_aio_group_exit();
+  pion_aio_test_tick(0);
   pion_aio_test_gap(NULL);
   IS(!bare || pion_aio_test_parties(all) == 0, 1);
   pion_rc_dec(c);
@@ -1132,6 +1134,7 @@ static void test_chan_brought_in(int64_t io, int none, int here) {
   pthread_t t[2];
   g_second = g_computes = g_came = 0;
   watch_waits();
+  pion_aio_test_tick(1000); /* `stall_watch` finds no turns long, or each value would go to the next one that waits, and nobody would wait to send (`long_way`) */
   if (here) IS(__wrap_pion_chan_send(c, 0), 1);
   else for (int i = 0; i < SENDERS; i++) j[i] = (fjob){.f = takes_next, .io = io, .in = c};
   for (int i = 0; i < here; i++) j[i] = (fjob){.f = sends_its, .io = io, .in = c, .nth = i + 1};
@@ -1145,6 +1148,7 @@ static void test_chan_brought_in(int64_t io, int none, int here) {
   CHECK(!pthread_join(t[0], NULL));
   g_second = 1; /* so long the other one computes */
   CHECK(!pthread_join(t[1], NULL));
+  pion_aio_test_tick(0);
   pion_aio_test_gap(NULL);
   bits(&gone, 1);
   for (fjob *one = j; one != last; one++) got += here ? 0 : one->got;

@@ -1806,7 +1806,7 @@ int32_t pion_aio_test_ring_places(uint64_t seed, int32_t steps) {
     if (what >= busy) { /* one more can go on */
       for (int32_t k = 0; at[i].in != GONE && k < ALL; k++) i = i + 1 < ALL ? i + 1 : 0;
       if (at[i].in != GONE) continue;
-      at[i] = (place_of){.in = HAND, .slow = how < 8 && NEXT(3) == 0, .came = came += 2};
+      at[i] = (place_of){.in = HAND, .slow = NEXT(3) == 0, .came = came += 2};
       f[i].is_long = (int8_t)at[i].slow;
       f[i].awaited = how == 8;
       if (how == 8) {
@@ -1855,7 +1855,9 @@ int32_t pion_aio_test_ring_places(uint64_t seed, int32_t steps) {
     UNASK(s, 0);
     SWITCHED(s);
     if (known) { s->turn_at = s->switches + 1; s->turn_from = 1; }
+    const fiber *called = s->ready && s->ready->led && s->ready->awaited && !(are_long && owes) ? s->ready : NULL;
     fiber *held = soon_of(s), *x = sched_next(s, are_long);
+    HOLDS(!called || s->ready == called); /* others wait for that one and nothing is owed: so it goes on now, also if it took long before it began to wait */
     if (held) { at[held - f].in = held->queued ? LINE : RING; at[held - f].came = came += 2; }
     int32_t before = 0;
     for (const fiber *y = s->ready; y; y = y->next) {
@@ -1878,7 +1880,7 @@ int32_t pion_aio_test_ring_places(uint64_t seed, int32_t steps) {
       int doubted = x->led && !x->is_long && doubts, measured = x->is_long || doubted;
       HOLDS(x->is_long == at[x - f].slow && s->doubts == doubts - doubted);
       HOLDS((s->turn_at == s->switches + 1) == (known || measured) && UNASKED(s) == (x->is_long ? LONG_TURNS + TURN - 1 : doubted ? TURN - 1 : 0)); /* only one that took long makes this a thread with long turns */
-      if (measured) HOLDS(known ? s->turn_from == 1 && s->owes == owes : s->turn_from == turns_now() && !s->owes);
+      if (measured) HOLDS(known ? s->turn_from == 1 && s->owes == owes : s->turn_from == turns_now() && !s->owes && s->due == s->ncalled);
     } else if (s->ready) {
       x = ready_take(s, 1);
       HOLDS(at[x - f].in == FRONT || at[x - f].came == line);

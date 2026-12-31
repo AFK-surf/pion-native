@@ -1,4 +1,4 @@
-/* OpenGL ES 3.0 backend of the GPU bridge (Linux, Android): an offscreen EGL context per
+/* OpenGL ES 3.0 backend of the GPU bridge (Linux, Android, OHOS): an offscreen EGL context per
  * device (Mesa's surfaceless platform when present, else the default display; no window
  * system needed), drawing into framebuffer objects.
  *
@@ -20,7 +20,7 @@
  * v = 0 at its top, `gl_FragCoord` starts at the top-left, and viewport / scissor rectangles
  * given from the top-left are GL window rectangles as they are. The flip reverses winding, so
  * the front face is swapped. */
-#if defined(__linux__) || defined(__ANDROID__)
+#if defined(__linux__) || defined(__ANDROID__) || defined(__OHOS__)
 
 #define _GNU_SOURCE 1
 
@@ -607,7 +607,7 @@ static void init_gl_once_locked(void) {
   if (g_gl_state != 0) {
     return;
   }
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(__OHOS__)
   const char *egl_names[] = {"libEGL.so", NULL};
   const char *gles_names[] = {"libGLESv3.so", "libGLESv2.so", NULL};
 #else
@@ -3111,5 +3111,5 @@ int pgb_render_pass_host(void *dev, void *rt, const pgb_pass *pass, const pgb_dr
 }
 
 #else
-typedef int pion_gpu_gles3_unused; /* not a Linux / Android build */
+typedef int pion_gpu_gles3_unused; /* not a Linux / Android / OHOS build */
 #endif

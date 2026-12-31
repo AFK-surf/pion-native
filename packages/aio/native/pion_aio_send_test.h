@@ -375,6 +375,77 @@ static void test_send_shut(int64_t io, int64_t l, int kind) {
   free(w);
 }
 
+#ifdef _WIN32
+/* Whoever ends that side waits until the system has let go of whoever sends there (`end_sending`): else Windows gives up the connection now and
+ * then, and with it what the peer has not read yet. And nobody else goes in meanwhile, or it might wait for long. What goes out goes one of
+ * these three ways. */
+int32_t pion_aio_test_send_ends(int64_t h);
+static struct { int64_t io, c; _Atomic int sends, shut; int32_t said; } g_shuts;
+static void shuts_amid(int32_t at) {
+  if (at != 54 || atomic_fetch_add(&g_shuts.sends, 1)) return;
+  UNTIL(pion_aio_test_send_ends(g_shuts.c));
+  nap(20);
+  IS(g_shuts.shut, 0);
+}
+static void *shuts_side(void *p) {
+  UNTIL(g_shuts.sends);
+  g_shuts.said = pion_aio_shutdown_send(g_shuts.io, g_shuts.c);
+  g_shuts.shut = 1;
+  return p;
+}
+static void s_twice(sends *s) { for (int i = 0; i < 2; i++) s->res[i] = s_send(s, i, s->len, s->ms); }
+static void s_tries_twice(sends *s) {
+  for (int i = 0; i < 2; i++) {
+    uint8_t *p = s_part(s->who, i, s->len);
+    int32_t n = pion_aio_try_send(s->io, s->c, p, s->len);
+    s->res[i] = n == s->len ? 0 : n;
+    free(p);
+  }
+}
+static void s_batches_twice(sends *s) {
+  int64_t b = pion_aio_batch_open(s->io, 2, 1024);
+  for (int i = 0; i < 2; i++) {
+    int64_t h = buf_of(b);
+    uint8_t *p = s_part(s->who, i, s->len);
+    IS(pion_aio_batch_copy_in(b, h, 0, p, s->len), 0);
+    free(p);
+    CHECK(pion_aio_batch_submit(b, PION_AIO_SEND, s->c, h, 0, s->len, 0, i) > 0);
+    s->res[i] = one(b).res;
+  }
+  pion_aio_batch_close(b);
+}
+static void test_send_shut_amid(int64_t io, int64_t l, int kind) {
+  static void (*const ways[])(sends *) = {s_twice, s_tries_twice, s_batches_twice};
+  for (int way = 0; way < 3; way++) {
+    other_side o;
+    pthread_t t;
+    char p[4];
+    int64_t c = s_pair(io, l, &o, 0);
+    sends s = {.f = ways[way], .io = io, .c = c, .ms = -1, .len = 100, .kind = kind, .res = {1, 1}};
+    memset(&g_shuts, 0, sizeof g_shuts);
+    g_shuts.io = io;
+    g_shuts.c = c;
+    pion_aio_test_gap(shuts_amid);
+    CHECK(!pthread_create(&t, NULL, shuts_side, NULL));
+    s_enter(io, kind);
+    s_go(&s);
+    s_wait(&s);
+    s_leave(kind);
+    CHECK(!pthread_join(t, NULL));
+    pion_aio_test_gap(NULL);
+    IS(g_shuts.said, 0);
+    IS(s.res[0], 0);
+    IS(s.res[1], -EPIPE);
+    IS(g_shuts.sends, 1); /* the second one did not get as far as the system */
+    CHECK(put(o.fd, "abc", 3) == 3);
+    IS(pion_aio_recv(io, c, p, 4, -1), 3);
+    s_end(io, c, &o);
+    CHECK(!o.broken && !o.half);
+    IS(o.n, 1);
+  }
+}
+#endif
+
 /* ---- Whoever goes hands the lead on ---- */
 enum { CANCELED_THEN = 1, LATE_THEN, CLOSED_THEN };
 static struct { _Atomic int what, wants, missed; int at; int64_t io, c, id, called; } g_befalls;
@@ -1500,6 +1571,9 @@ static void test_sends(int64_t io, int kind) {
   RUN(test_send_rest(io, l, kind));
   RUN(test_send_too_much(io, l, kind));
   RUN(test_send_shut(io, l, kind));
+#ifdef _WIN32
+  RUN(test_send_shut_amid(io, l, kind));
+#endif
   RUN(test_send_passed_on(io, l, kind));
   RUN(test_send_pieces(io, l, kind));
   RUN(test_send_fails(io, l, kind));

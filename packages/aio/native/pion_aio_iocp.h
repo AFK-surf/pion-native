@@ -247,10 +247,45 @@ static int start_recv(int fd, uint8_t *p, int32_t len, OVERLAPPED *ov) {
   DWORD flags = 0;
   return !WSARecv(sock_of(fd), &v, 1, NULL, &flags, ov, NULL);
 }
-static int start_send(int fd, const uint8_t *p, int32_t len, OVERLAPPED *ov) {
-  WSABUF v = {(ULONG)len, (char *)(uintptr_t)p};
-  return !WSASend(sock_of(fd), &v, 1, NULL, 0, ov, NULL);
+/* Windows breaks a connection now and then if its sending side is shut while another thread is inside of a `send` there: on Server 2025 1,088 of
+ * 281,124 times, in a program without this library. From then on each call says WSAECONNABORTED, what the peer sends does not come any more,
+ * and it loses what it has not read yet. So who ends that side waits for those who are inside. They are there for one call each, and that waits
+ * for nothing: the system takes what there is room for, or all of an overlapped one. From `ends` on no other one goes in, since Windows gives
+ * a lock to whoever asks first: one that sent without a pause had it back again and again, and a `shutdown_send` waited for 10 ms. */
+static int send_goes_in(slot *s) { /* 0: that side ends, and the last error says so */
+  if (atomic_load_explicit(&s->ends, memory_order_relaxed)) { WSASetLastError(WSAESHUTDOWN); return 0; }
+  AcquireSRWLockShared(&s->out);
+  gap(54);
+  return 1;
 }
+static int32_t sends_out(slot *s, WSABUF *v, DWORD n) { /* how much went, or -errno */
+  DWORD went;
+  if (!send_goes_in(s)) return last_error();
+  int32_t r = WSASend(sock_of(s->fd), v, n, &went, 0, NULL, NULL) ? last_error() : (int32_t)went;
+  ReleaseSRWLockShared(&s->out);
+  return r;
+}
+static int start_send(slot *s, const uint8_t *p, int32_t len, OVERLAPPED *ov) {
+  WSABUF v = {(ULONG)len, (char *)(uintptr_t)p};
+  if (!send_goes_in(s)) return 0;
+  int ok = !WSASend(sock_of(s->fd), &v, 1, NULL, 0, ov, NULL);
+  int e = WSAGetLastError(); /* whoever called this reads it */
+  ReleaseSRWLockShared(&s->out);
+  WSASetLastError(e);
+  return ok;
+}
+static int32_t end_sending(slot *s) {
+  atomic_store(&s->ends, 1);
+  mu_lock(&s->out);
+  int32_t e = shutdown(sock_of(s->fd), SD_SEND) ? last_error() : 0;
+  atomic_store(&s->ends, !e); /* with an error it is as before. Another one that had one may have taken it back meanwhile */
+  mu_unlock(&s->out);
+  return e;
+}
+#ifdef PION_AIO_TESTING
+int32_t pion_aio_test_send_ends(int64_t h);
+int32_t pion_aio_test_send_ends(int64_t h) { return atomic_load(&slot_at(h)->ends); }
+#endif
 
 /* Owns `fd`. */
 static int64_t conn_new(int64_t io, int fd) {
@@ -385,9 +420,8 @@ static int32_t do_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t 
 #endif
   for (*done = 0; *done < len;) {
     if (take_cancel(t)) return CANCELED;
-    int32_t left = len - *done, n = send(sock_of(s->fd), (const char *)p + *done, left < SEND_PIECE ? left : SEND_PIECE, 0);
+    int32_t left = len - *done, n = sends_out(s, &(WSABUF){(ULONG)(left < SEND_PIECE ? left : SEND_PIECE), (char *)(uintptr_t)(p + *done)}, 1);
     if (n >= 0) { *done += n; continue; }
-    n = last_error();
     if (is_closing(s)) return CLOSED;
     if (n != -EAGAIN) return n;
 #ifdef FIBERS
@@ -572,7 +606,7 @@ static void port_start(batch *b, int32_t i) {
     case PION_AIO_ACCEPT: ok = start_accept(o->s, o->fd, &o->addr, &o->ov); break; /* a connect's address and this never meet */
     case PION_AIO_CONNECT: ok = start_connect(o->fd, &o->addr, o->addr_len, &o->ov); break;
     case PION_AIO_RECV: ok = start_recv(o->s->fd, o->all ? NULL : op_ptr(b, o), o->all ? 0 : o->len, &o->ov); break;
-    case PION_AIO_SEND: ok = start_send(o->s->fd, op_ptr(b, o), o->len - o->done, &o->ov); break;
+    case PION_AIO_SEND: ok = start_send(o->s, op_ptr(b, o), o->len - o->done, &o->ov); break;
     default:
       o->ov.Offset = (DWORD)(o->at + o->done);
       o->ov.OffsetHigh = (DWORD)((uint64_t)(o->at + o->done) >> 32);

@@ -131,6 +131,7 @@ static int home_here(ring *r, slot *s) {
 
 /* ---- Who waits ---- */
 static void notes_pass(ring *r);
+_Static_assert(WANTS <= INT16_MAX, "`slot.wanted` holds each place in `wants`");
 /* Whoever waits for `s` here has asked for something that the system does not look for yet. */
 static void note_want(ring *r, slot *s) {
   int32_t events = (s->waits[0] ? NOTE_IN | NOTE_HANGUP : 0) | (s->waits[1] ? NOTE_OUT : 0);

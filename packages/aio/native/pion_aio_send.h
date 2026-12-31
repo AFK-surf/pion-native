@@ -44,13 +44,13 @@ typedef WSABUF part;
 typedef ULONG part_len;
 #define PART_LEN len
 #define PART(at, n) ((part){(part_len)(n), (CHAR *)(uintptr_t)(at)})
-#define END_SENDING(fd) shutdown(sock_of(fd), SD_SEND)
+#define END_SENDING(s) end_sending(s)
 #else
 typedef struct iovec part;
 typedef size_t part_len;
 #define PART_LEN iov_len
 #define PART(at, n) ((part){(void *)(uintptr_t)(at), (part_len)(n)})
-#define END_SENDING(fd) shutdown(fd, SHUT_WR)
+#define END_SENDING(s) shutdown((s)->fd, SHUT_WR)
 #endif
 
 #ifdef PION_AIO_TESTING
@@ -304,7 +304,7 @@ static sending *rest_of(slot *s, const sending *me, int32_t why) {
   sending *k = NULL;
   if (SEND_BREAKS(1)) return NULL;
   if ((why == CANCELED || why == TIMED_OUT) && n <= REST_MOST) k = malloc(sizeof *k + (size_t)n);
-  if (!k && !(s->shared && why == CLOSED)) END_SENDING(s->fd);
+  if (!k && !(s->shared && why == CLOSED)) END_SENDING(s);
   if (!k) return NULL;
   *k = (sending){.p = (const uint8_t *)(k + 1), .len = n, .left = 1, .fd = -1};
   memcpy(k + 1, me->p + me->done, (size_t)n);
@@ -335,8 +335,7 @@ static AWAY int32_t send_now(slot *s, part *v, int32_t n) {
   for (int32_t i = 0; i < n; has -= (int64_t)v[i++].PART_LEN) if (has <= (int64_t)v[i].PART_LEN) { v[i].PART_LEN = (part_len)has; n = i + 1; }
 #endif
 #ifdef _WIN32
-  DWORD went;
-  return WSASend(sock_of(s->fd), v, (DWORD)n, &went, 0, NULL, NULL) ? last_error() : (int32_t)went;
+  return sends_out(s, v, (DWORD)n);
 #else
   int32_t all = 0;
   for (int32_t i = 0; i < n; i++) all += (int32_t)v[i].iov_len;

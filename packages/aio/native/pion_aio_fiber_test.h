@@ -4358,7 +4358,7 @@ int32_t pion_aio_test_asides(void);
 static void lists_aside(fjob *j) {
   int32_t before = pion_aio_test_asides();
   int kind;
-  j->got = count_names(j->io, ".", "", &kind);
+  j->got = count_names(j->io, ".", "", &kind) >= 0; /* there may be nothing in it */
   IS(pion_aio_test_asides(), before + 1); /* the ring cannot list a directory */
 }
 /* Another thread opens a file, and the others go on however long that takes. One to read a task opens by itself if the system has the name in memory, which only

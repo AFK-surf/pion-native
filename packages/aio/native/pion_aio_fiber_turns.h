@@ -919,8 +919,9 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
       if (!s->crewed) p->own = 0;
       if (!s->crewed && !g->led && !g->run && p->asked) VOTES(i);
       HOLDS(s->nfar == far);
-      if (!s->crewed || (far && t_clock - fed <= round)) spoke = t_clock;
-      HOLDS((against = t_clock - spoke > round / 2 ? against + 1 : 0) <= (AGAIN + 2) * n + 6 * (CREW + TURN)); /* then they are over */
+      if (!s->crewed || ((some || far) && t_clock - fed <= round)) spoke = t_clock; /* `some`: a crew has its time also when the last vote for it goes as it joins */
+      /* Then they are over. But while nobody can go on but those at the door they stay as they are, and keep nobody out. */
+      HOLDS((against = t_clock - spoke > round / 2 ? against + (p->in != &s->doors) : 0) <= (AGAIN + 2) * n + 6 * (CREW + TURN));
       p->turn = p->early ? 0 : s->switches;
       p->until = g->until;
       HOLDS(s->crewed == crewed || !many || !some || t_clock - fed >= round); /* they are not over before */

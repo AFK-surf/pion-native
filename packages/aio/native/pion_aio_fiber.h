@@ -2008,6 +2008,7 @@ int32_t pion_aio_test_look_pending(void) { return atomic_load(&g_look_now); }
 int32_t pion_aio_test_brisk(void);
 int32_t pion_aio_test_brisk(void) {
   pthread_mutex_lock(&g_watch_lock); /* `soon_seen` takes it back for as long as it looks */
+  if (!g_watching) atomic_store(&g_brisk, 0); /* that thread ended meanwhile, since there was nothing left to look at. So nobody else takes it back */
   int32_t is = atomic_load(&g_brisk);
   pthread_mutex_unlock(&g_watch_lock);
   return is;

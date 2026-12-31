@@ -886,11 +886,15 @@ static void no_wait(int fd) {
 #define SHUT_WR SD_SEND
 #define SHUT_RDWR SD_BOTH
 #else
+/* But for the file that glibc looks into once in a program, when a thread gives memory back: that is open for a moment, and whoever counts just then had one too many. */
 static int count_fds(void) {
   pion_aio_test_rings_back();
   DIR *d = opendir("/dev/fd");
   int n = 0;
-  while (readdir(d)) n++;
+  for (const struct dirent *e; (e = readdir(d));) {
+    char to[64] = {0};
+    n += readlinkat(dirfd(d), e->d_name, to, sizeof to - 1) < 0 ? errno != ENOENT : strcmp(to, "/proc/sys/vm/overcommit_memory") != 0;
+  }
   closedir(d);
   return n;
 }
@@ -1560,6 +1564,7 @@ static void test_looks_awake(int64_t io, int64_t l) {
       if (i) sub(b, PION_AIO_RECV, c, 1);
       CHECK(put(raw, "x", 1) == 1);
       for (int there = 0; !there;) CHECK(!ioctl(pion_aio_test_fd(c), FIONREAD, &there));
+      for (int64_t till = now_us() + 20; now_us() < till;) {} /* the system's thread that brought it still has the socket for a moment, and whoever asks for that then sleeps: on an M5 nearly always */
       before = slept();
       d = one(b);
       behind += slept() - before;
@@ -4124,8 +4129,7 @@ static void test_task_limit(void) {
 static void left_nothing(int handles, int fds) {
   int still_open;
   IS(pion_aio_test_open_handles(), handles);
-  /* Pool threads let go of the last things. One look decides, and no other one behind it: when a thread gives memory back glibc has a file
-   * open for a moment, once in a program. */
+  /* Pool threads let go of the last things. */
   for (int i = 0; (still_open = count_fds()) != fds && i < 500; i++) nap(10);
   IS(still_open, fds);
 }

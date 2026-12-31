@@ -218,6 +218,7 @@ QUICK void chan_empty(channel *c, int64_t room) {
 static void chans_forked(void) { if (++g_mark == g_marks + sizeof g_marks) g_mark = g_marks; }
 static void chan_here(channel *c) {
   const int amid = lock_is_taken(&c->mu) || atomic_load(&c->inside);
+  gap(55);
   lock_new(&c->mu);
   lock_take(&c->mu); /* so whoever comes behind this one sees all of it */
   nobody_waits(c);

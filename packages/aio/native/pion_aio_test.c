@@ -955,12 +955,33 @@ static void is_child(void) {
   g_worn = 0;
   if (g_in_child) g_in_child();
 }
+/* What the parent waits in is not open in the child: no ring, no epoll set and no bell. It would keep them from being freed, and what it takes from there its parent never hears. But an operation of a batch has its own
+ * until that batch is closed there, and so has a thread without tasks that waits until another one has sent: nothing leads to that one. And a batch whose ring broke stays for good (`end_ring`). */
+static int g_some_come; /* there are so many tests that have one of these three */
+#ifdef __linux__
+static void has_none_of_these(void) {
+  if (g_some_come) return;
+  DIR *d = opendir("/proc/self/fd");
+  CHECK(d);
+  for (const struct dirent *e; (e = readdir(d));) {
+    char path[300], is[100] = "";
+    snprintf(path, sizeof path, "/proc/self/fd/%s", e->d_name);
+    if (readlink(path, is, sizeof is - 1) <= 0 || strncmp(is, "anon_inode:", 11)) continue;
+    fprintf(stderr, "[%s] %s: the child of a `fork` has descriptor %s of its parent, %s\n", g_name, atomic_load(&g_test), e->d_name, is);
+    CHECK(!"it has none of these");
+  }
+  closedir(d);
+}
+#else
+static void has_none_of_these(void) { (void)g_some_come; } /* no kqueue comes along anyway */
+#endif
 static pid_t forks(void) {
   while (!others_sleep()) usleep(50);
   t_forks = 1;
   pid_t child = fork();
   t_forks = 0;
   CHECK(child >= 0);
+  if (!child) has_none_of_these();
   return child;
 }
 static void cut_file(int size) {
@@ -2234,6 +2255,7 @@ static void end_ring(void) {
   CHECK(ring > 0);
   CHECK(dup2(null, ring) == ring);
   close(null);
+  g_some_come++;
 }
 /* The ring is lost under a batch: whoever waits is told, nothing hangs, no descriptor is lost and the handle is over. */
 static void test_lost_ring(void) {
@@ -4560,7 +4582,8 @@ static void test_forked(void) {
   if (g_mode == (ON_MAC ? PION_AIO_KQUEUE : PION_AIO_THREADS) && !(TSAN && ON_MAC)) { /* a task is a thread, and the same one with each that gives it one */
     RUN(test_fork_alone(g_mode, 1));
     RUN(test_fork_in_release(g_mode, 1));
-#if !defined(__SANITIZE_THREAD__)
+#if !defined(__SANITIZE_THREAD__) /* it cannot follow a thread there to its end */
+    RUN(test_fork_ends(g_mode, 1));
     RUN(test_fork_stops(g_mode, 1));
     RUN(test_fork_amid_its_end(g_mode, 1));
 #endif

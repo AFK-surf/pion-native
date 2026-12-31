@@ -6824,8 +6824,10 @@ static void takes_turns(fjob *j) {
  * quick one if it stopped at once, and take the other along the next time. */
 #ifdef PION_AIO_SLOW
 #define LONG_ENOUGH 500 /* us: more than twice `QUICK_NS` */
+#define LONG_BEHIND 1000 /* and more than four times: with less one that need not wait behind it is steady (`pace_of`) */
 #else
 #define LONG_ENOUGH 20
+#define LONG_BEHIND 30
 #endif
 enum { APART_IN = 5000 }; /* rounds: so many only when they never part, or nobody else sends */
 static _Atomic int64_t g_side[2];

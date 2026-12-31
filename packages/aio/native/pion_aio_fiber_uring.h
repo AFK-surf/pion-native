@@ -33,7 +33,6 @@ static void fiber_got(fiber *f, int32_t res) {
   fiber_ready(f);
   gap(13);
 }
-#define ASKS_AGAIN INT64_C(10000000) /* ns */
 static void op_cancel(fiber *f) {
   if (f->in_ring != 1) {
     if (f->in_ring == IN_SET) epoll_part(f->wait);

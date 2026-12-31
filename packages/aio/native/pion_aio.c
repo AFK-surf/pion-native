@@ -2883,7 +2883,7 @@ static int32_t set_step(batch *b, int64_t deadline) {
 static _Atomic int32_t g_refuse_uring;
 #ifdef PION_AIO_TESTING
 static _Atomic int32_t g_uring_answer, g_lose_ring, g_old_ring, g_small_ring;
-static _Atomic uint32_t g_cancels; /* so many of tasks, see `op_cancel` */
+static _Atomic uint32_t g_cancels; /* so many, see `op_cancel` and `uring_cancel` */
 static _Atomic uint32_t g_far_turn;
 #define OLD_RING() atomic_load(&g_old_ring) /* as Linux 5.15 has it */
 #define ROOM(n) (atomic_load(&g_small_ring) ? (unsigned)atomic_load(&g_small_ring) : (n))
@@ -3027,6 +3027,28 @@ static uint64_t name_of(const batch *b, int32_t i) { return (uint64_t)b->ops[i].
 static uint64_t name_new(batch *b, int32_t i) {
   b->ops[i].named = ++b->r.named;
   return name_of(b, i);
+}
+/* Up to Linux 5.16 a cancel finds nothing while a thread of the kernel only just takes the request up. A receive, a send or a connect gets there
+ * once it was woken for nothing (128 times as a rule), or without memory to wait with, and would then wait for ever. So there the kernel is asked
+ * again until the answer has come, as for a task (`op_cancel`). Not for work at a file: that ends by itself, and `at` is its place there. */
+#define ASKS_AGAIN INT64_C(10000000) /* ns */
+static void uring_cancel(batch *b, int32_t i) {
+  op *o = &b->ops[i];
+  const int again = !b->r.tells && o->state == RUN && (side_of(o->kind) >= 0 || o->kind == PION_AIO_CONNECT);
+  struct io_uring_sqe *q = ring_sqe(&b->r);
+  if (!q) return;
+  q->opcode = IORING_OP_ASYNC_CANCEL;
+  q->addr = name_of(b, i);
+  q->user_data = UD_IGNORE;
+#ifdef PION_AIO_TESTING
+  int32_t stage = atomic_load(&g_refuse_uring);
+  const int waits = o->state == RUN && o->kind != PION_AIO_READ && o->kind != PION_AIO_WRITE && o->kind != PION_AIO_SYNC;
+  if ((stage == 11 && q->addr == b->r.worked) || (stage == 12 && waits && !(atomic_fetch_add(&g_cancels, 1) & 1)))
+    q->addr = UD_IGNORE; /* nothing waits by that name */
+#endif
+  if (!again) return;
+  o->at = now_ns() + ASKS_AGAIN;
+  heap_add(b, i);
 }
 static int uring_poll(batch *b, int fd, unsigned events, uint64_t id) {
   struct io_uring_sqe *q = ring_sqe(&b->r);
@@ -3237,6 +3259,7 @@ static void uring_result(batch *b, uint64_t id, int32_t res, unsigned flags) {
   if (id == UD_TASK) { drain_task(); b->watched_task = 0; b->nwatched--; return; }
   int32_t i = (int32_t)id; /* see `name_of` */
   op *o = &b->ops[i];
+  if (o->heap >= 0) heap_remove(b, i); /* here is what the kernel would be asked for again, see `uring_cancel` */
 #ifdef PION_AIO_TESTING
   int32_t lie = o->state == POLLING ? 0 : atomic_exchange(&g_uring_answer, 0);
   if (lie) res = lie;
@@ -3450,6 +3473,9 @@ static int32_t batch_run(batch *b, task *t, int64_t deadline, int last) {
         int32_t i = b->heap[0];
         heap_remove(b, i);
         if (b->ops[i].kind == PION_AIO_TIMER) finish(b, i, 0);
+#ifdef __linux__
+        else if (b->ops[i].canceled) uring_cancel(b, i);
+#endif
         else start(b, i); /* a send, see `attempt` */
       }
     }
@@ -3547,8 +3573,12 @@ static void cancel_op(batch *b, int32_t i) {
   op *o = &b->ops[i];
   io_t *io = b->io;
   if (o->state == DONE || o->state == FREE || (o->canceled && !b->left)) return;
+  const int asked = o->canceled;
   o->canceled = 1;
-  if (o->heap >= 0) { heap_remove(b, i); finish(b, i, CANCELED); return; }
+  if (o->heap >= 0) {
+    heap_remove(b, i);
+    if (!asked) { finish(b, i, CANCELED); return; } /* else see `uring_cancel` */
+  }
   int side = side_of(o->kind);
   if (o->all && o->state == QUEUED && watch_of(b, o->target)->head[0] == i && !b->left) return; /* `start` ends it */
   if (chain_of(b, o->kind) >= 0) { /* not started yet: out of the chain */
@@ -3570,15 +3600,7 @@ static void cancel_op(batch *b, int32_t i) {
 #ifdef __linux__
   if (on_ring(io)) {
     if (b->left) { op_fd_close(o); finish(b, i, CANCELED); return; }
-    struct io_uring_sqe *q = o->state == RUN || o->state == POLLING ? ring_sqe(&b->r) : NULL;
-    if (q) {
-      q->opcode = IORING_OP_ASYNC_CANCEL;
-      q->addr = name_of(b, i);
-      q->user_data = UD_IGNORE;
-#ifdef PION_AIO_TESTING
-      if (atomic_load(&g_refuse_uring) == 11 && q->addr == b->r.worked) q->addr = UD_IGNORE; /* nothing waits by that name */
-#endif
-    }
+    if (o->state == RUN || o->state == POLLING) uring_cancel(b, i);
     return; /* its own completion ends it; one that waits to be started again sees `canceled` */
   }
 #endif

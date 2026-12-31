@@ -2156,6 +2156,50 @@ static void test_cancel_behind(void) {
   IS(pion_aio_shutdown(io), 0);
   pion_aio_test_refuse_uring(0);
 }
+/* A door that nobody opens, with room for one before it, who is there already: whoever comes next waits as long as the system tries. Its port. */
+static int shut_door(int raw[2]) {
+  struct sockaddr_in a = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+  socklen_t len = sizeof a;
+  raw[0] = socket(AF_INET, SOCK_STREAM, 0);
+  CHECK(!bind(raw[0], (struct sockaddr *)&a, len) && !listen(raw[0], 0) && !getsockname(raw[0], (struct sockaddr *)&a, &len));
+  raw[1] = raw_to(ntohs(a.sin_port));
+  return ntohs(a.sin_port);
+}
+/* As Linux before 5.17 has it: a thread of the kernel just takes up what is canceled, so the first cancel finds nothing. It is asked again, and
+ * what is over for the program is over for the kernel, too: the byte or the client that comes behind it is there for whoever waits next. */
+static void test_cancel_again(void) {
+  pion_aio_test_old_ring(1);
+  pion_aio_test_refuse_uring(12);
+  int64_t io = io_open(4), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  int raw, other, door[2], port = shut_door(door);
+  char x[8];
+  int64_t c = pair(io, l, &raw);
+  for (int i = 0; i < 12; i++) {
+    int64_t b = pion_aio_batch_open(io, 1, 8), o;
+    pion_aio_done d;
+    if (i % 3 == 2) CHECK((o = pion_aio_batch_connect(b, "127.0.0.1", 9, port, 1)) > 0);
+    else o = i % 3 ? sub(b, PION_AIO_ACCEPT, l, 1) : sub(b, PION_AIO_RECV, c, 1);
+    if (i & 1) IS(pion_aio_batch_wait(b, &d, 1, 1), 0);
+    if (i < 6) {
+      pion_aio_batch_cancel(b, o);
+      IS(one(b).res, PION_AIO_E_CANCELED);
+      IS(pion_aio_test_batch(b, 1), 0);
+      if (i % 3 == 0) {
+        CHECK(put(raw, "x", 1) == 1);
+        IS(pion_aio_recv(io, c, x, 8, 5000), 1);
+      } else if (i % 3 == 1) {
+        pion_aio_close(io, pair(io, l, &other));
+        hang_up(other);
+      }
+    }
+    pion_aio_batch_close(b);
+  }
+  for (int i = 0; i < 2; i++) hang_up(door[i]);
+  hang_up(raw);
+  IS(pion_aio_shutdown(io), 0);
+  pion_aio_test_refuse_uring(0);
+  pion_aio_test_old_ring(0);
+}
 /* From now on the kernel takes nothing from the one ring there is: that of a batch which was opened behind
  * `pion_aio_test_rings_back`, so that no other is kept and it did not get one with more room than it has to have. */
 static void end_ring(void) {
@@ -4864,6 +4908,7 @@ static void test_fakes(void) {
 static void test_kernels(void) {
   RUN(test_kernel_answers());
   RUN(test_cancel_behind());
+  RUN(test_cancel_again());
   RUN(test_ring_fails_once());
   test_old_kernel();
   test_far(5);

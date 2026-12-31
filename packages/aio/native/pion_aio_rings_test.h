@@ -645,6 +645,32 @@ static void test_rings_fork(void) {
   CHECK(!pthread_join(t, NULL));
   IS(pion_aio_shutdown(io), 0);
 }
+/* The kernel is to be asked for a cancel again (Linux before 5.17). In the child nobody asks, and the socket that was still to be connected is
+ * closed with the batch. */
+static struct { int64_t b; int fds; } g_canceled;
+static void closes_canceled(void) {
+  pion_aio_batch_close(g_canceled.b);
+  IS(open_now(), g_canceled.fds);
+}
+static void test_rings_fork_canceled(void) {
+  int door[2], port = shut_door(door);
+  pion_aio_done d;
+  pion_aio_test_old_ring(1);
+  pion_aio_test_refuse_uring(12);
+  int64_t io = pion_aio_open(PION_AIO_URING, 4), o;
+  g_canceled.fds = open_in_child();
+  CHECK((g_canceled.b = pion_aio_batch_open(io, 1, 8)) > 0);
+  CHECK((o = pion_aio_batch_connect(g_canceled.b, "127.0.0.1", 9, port, 1)) > 0);
+  IS(pion_aio_batch_wait(g_canceled.b, &d, 1, 1), 0);
+  pion_aio_batch_cancel(g_canceled.b, o);
+  child_does(forks(), closes_canceled);
+  IS(one(g_canceled.b).res, PION_AIO_E_CANCELED);
+  pion_aio_batch_close(g_canceled.b);
+  IS(pion_aio_shutdown(io), 0);
+  pion_aio_test_refuse_uring(0);
+  pion_aio_test_old_ring(0);
+  for (int i = 0; i < 2; i++) hang_up(door[i]);
+}
 /* How a task waits goes by its thread, and what a batch works with by its `Io`: each kind in a group of the other. There the
  * second batch gets the ring of the first, which the epoll set of the thread knows already. */
 static void test_rings_two_kinds(void) {
@@ -813,6 +839,7 @@ static void test_rings(void) {
   RUN(test_rings_io_each());
   RUN(test_rings_taken_away());
   RUN(test_rings_fork());
+  RUN(test_rings_fork_canceled());
   RUN(test_rings_two_kinds());
   RUN(test_rings_mixed());
   pion_aio_test_as_child(1); /* so there no ring reads or sends, and each wait has a bell */

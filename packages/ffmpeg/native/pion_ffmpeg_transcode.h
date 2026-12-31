@@ -150,6 +150,8 @@ typedef struct tc_lane {
     int64_t samples;
     int64_t last_dts, clip_dts, perm_pts, clip_pos;
     int mov_copy, crossed, seen_vis;
+    packets_t ends; // as in `lane_t`
+    int64_t end;    // where all is over that is shown, in ticks of the output
     int turn; // as in `lane_t`
     int gave; // the encoder gave something
     AVDictionary *late; // options of the caller's that only opening the encoder can judge
@@ -608,6 +610,9 @@ static void take_sound(tc_stream_t *s, AVFrame *f) {
 }
 
 // Keeps the packet for its stream.
+// Where it is over. A cue may say that it lasts for ever.
+static int64_t shown_until(const AVPacket *pkt) { return av_sat_add64(shown_at(pkt), FFMAX(pkt->duration, 0)); }
+
 static int32_t keep_packet(int64_t *all, packets_t *q, AVPacket *pkt, int64_t most) {
     int64_t bytes = (int64_t)pkt->size + COPY_HELD_EACH;
     if (*all + bytes > most) {
@@ -923,6 +928,9 @@ static int32_t copy_packet(transcode_t *t, tc_source_t *c, tc_stream_t *s, AVPac
             pkt->dts = av_rescale_q(s->dts, US, tb);
             pkt->dts = pkt->pts == AV_NOPTS_VALUE ? pkt->dts : FFMIN(pkt->dts, pkt->pts);
         }
+    }
+    if (goes && mov_video) {
+        fix_duration(s->st, pkt);
     }
     if (goes && s->left > 0 && !disc) {
         int64_t by = av_sat_add64(av_rescale_q(c->offset_us, US, tb), av_rescale_q(c->jump_us, US, tb));
@@ -2652,6 +2660,43 @@ static void filter_thread(transcode_t *t) {
 // Encoding and writing: the caller's thread
 // ---------------------------------------------------------------------------------------------
 
+static int32_t tc_pass_on(tc_output_t *o, tc_lane_t *l, AVPacket *pkt) {
+    writer_t *w = o->w;
+    if (is_mov(w->fmt->oformat) && pkt->pts != AV_NOPTS_VALUE && pkt->dts != AV_NOPTS_VALUE && av_sat_sub64(pkt->pts, pkt->dts) > INT32_MAX) {
+        return PION_FFMPEG_E_CONTAINER;
+    }
+    int rc = w->n_subtitles > 0 && pkt->dts != AV_NOPTS_VALUE ? write_cues(w, near_us(pkt->dts, l->e.st->time_base)) : 0;
+    rc = rc >= 0 && l->copied ? headers_in_band(w->fmt->oformat, l->e.st, pkt) : rc;
+    rc = rc >= 0 && l->copied ? sets_turn(w->fmt->oformat, l->e.st, &l->turn, pkt) : rc;
+    rc = rc < 0 ? rc : WHY(write_next(w->fmt, l->e.st, pkt));
+    return rc < 0 ? status_of(rc) : 0;
+}
+
+// As `put_ends`, of the only piece.
+static int32_t tc_put_ends(tc_output_t *o, tc_lane_t *l, int over) {
+    writer_t *w = o->w;
+    packets_t *q = &l->ends;
+    if (over) {
+        trim_hidden_tail(NULL, q);
+    }
+    if (over && q->n > 0) {
+        const int hides = w->outlet == NULL && is_mp4(w->fmt->oformat);
+        if (hides) {
+            end_exactly(w->fmt, l->e.st);
+        }
+        move_behind(q, l->end, !hides);
+    }
+    int32_t st = 0;
+    for (int i = 0; i < q->n; i++) {
+        l->end = over ? l->end : FFMAX(l->end, shown_until(q->at[i]));
+        st = st == 0 ? tc_pass_on(o, l, q->at[i]) : st;
+        av_packet_free(&q->at[i]);
+    }
+    q->n = 0;
+    q->bytes = 0;
+    return st;
+}
+
 static int32_t tc_write(tc_output_t *o, tc_lane_t *l, AVPacket *pkt) {
     writer_t *w = o->w;
     const AVCodecParameters *par = l->e.st->codecpar;
@@ -2710,15 +2755,20 @@ static int32_t tc_write(tc_output_t *o, tc_lane_t *l, AVPacket *pkt) {
                 return PION_FFMPEG_E_COPY_EDITS;
             }
         }
+        const int unseen = l->seen_vis && is_hidden(pkt);
+        const int64_t end = FFMAX(l->end, shown_until(pkt));
+        l->end = unseen ? l->end : end;
+        int32_t st = awaits_end(&l->ends, pkt, unseen) ? keep_packet(&l->ends.bytes, &l->ends, pkt, COPY_HELD_BYTES) : PION_FFMPEG_E_LIMIT;
+        if (st != PION_FFMPEG_E_LIMIT) {
+            return st;
+        }
+        st = tc_put_ends(o, l, 0);
+        l->end = FFMAX(l->end, end);
+        if (st != 0) {
+            return st;
+        }
     }
-    if (is_mov(w->fmt->oformat) && pkt->pts != AV_NOPTS_VALUE && pkt->dts != AV_NOPTS_VALUE && av_sat_sub64(pkt->pts, pkt->dts) > INT32_MAX) {
-        return PION_FFMPEG_E_CONTAINER;
-    }
-    int rc = w->n_subtitles > 0 && pkt->dts != AV_NOPTS_VALUE ? write_cues(w, near_us(pkt->dts, l->e.st->time_base)) : 0;
-    rc = rc >= 0 && l->copied ? headers_in_band(w->fmt->oformat, l->e.st, pkt) : rc;
-    rc = rc >= 0 && l->copied ? sets_turn(w->fmt->oformat, l->e.st, &l->turn, pkt) : rc;
-    rc = rc < 0 ? rc : WHY(av_interleaved_write_frame(w->fmt, pkt));
-    return rc < 0 ? status_of(rc) : 0;
+    return tc_pass_on(o, l, pkt);
 }
 
 // Now, or once there is a header.
@@ -3125,10 +3175,11 @@ static int32_t tc_copied(transcode_t *t, tc_lane_t *l, AVPacket *pkt) {
         if (st == 0 && l->mov_copy && l->perm_pts != AV_NOPTS_VALUE && !l->seen_vis) {
             return PION_FFMPEG_E_COPY_EDITS;
         }
-        return st;
+        return st == 0 && l->out->header ? tc_put_ends(l->out, l, 1) : st;
     }
-    int64_t over = av_sat_add64(shown_at(pkt), FFMAX(pkt->duration, 0)); // a cue may say it lasts for ever
-    l->came_us = FFMAX(l->came_us, near_us(over, t->streams[l->from].st->time_base));
+    if (!l->mov_copy || !is_hidden(pkt)) {
+        l->came_us = FFMAX(l->came_us, near_us(shown_until(pkt), t->streams[l->from].st->time_base));
+    }
     if (st == 0 && l->cues != NULL) {
         st = convert_cue(l, pkt);
         if (pkt->data == NULL) {
@@ -3328,6 +3379,12 @@ static int32_t finish_output(transcode_t *t, tc_output_t *o) {
         int rc = end_stats(o);
         rc = rc >= 0 && tc_is_closed(t) ? AVERROR_EXIT : rc;
         return rc < 0 ? status_of(rc) : 0;
+    }
+    for (int i = 0; i < o->n_lanes; i++) { // of a copy that `stop` ended, or that was over before there was a header
+        int32_t st = tc_put_ends(o, o->lanes[i], 1);
+        if (st != 0) {
+            return st;
+        }
     }
     int rc = w->n_subtitles > 0 ? write_cues(w, INT64_MAX) : 0;
     if (rc >= 0) {
@@ -3595,6 +3652,10 @@ static void output_free(tc_output_t *o) {
         avcodec_free_context(&l->cues);
         encoder_free(&l->e);
         av_dict_free(&l->late);
+        for (int k = 0; k < l->ends.n; k++) {
+            av_packet_free(&l->ends.at[k]);
+        }
+        free(l->ends.at);
         free(l);
     }
     free(o->lanes);
@@ -4173,6 +4234,7 @@ static tc_lane_t *new_lane(tc_output_t *o, enum AVMediaType type, int from) {
     l->range = AVCOL_RANGE_UNSPECIFIED;
     l->fps = (AVRational){0, 1};
     l->last_dts = l->clip_dts = l->perm_pts = AV_NOPTS_VALUE;
+    l->end = INT64_MIN;
     l->clip_pos = -1;
     o->lanes[o->n_lanes++] = l;
     l->rescale = AV_NOPTS_VALUE;

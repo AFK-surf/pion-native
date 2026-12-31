@@ -13734,6 +13734,7 @@ typedef struct lane {
     rest_t rest;       // ... and what is known of it in one that is `apart`
     packets_t held;    // past the end, so far
     packets_t tail;    // trailing MOV AV_PKT_FLAG_DISCARD packets held until needed by a visible picture
+    packets_t ends;    // what comes from one that was needed on, until it is known how the piece ends (`awaits_end`)
     packets_t undated; // no dts yet
     bsf_chain_t *bsf;  // what its packets go through at the very end, or NULL
     int turn;          // how they are, and have to be turned for the file (`sets_stay`)
@@ -13929,6 +13930,31 @@ static int open_fresh(AVIOContext **pb, const char *url, const AVIOInterruptCB *
     return rc;
 }
 
+// Whether it is only there to be decoded.
+static int is_hidden(const AVPacket *pkt) { return (pkt->flags & AV_PKT_FLAG_DISCARD) != 0; }
+
+// When the first of those in `q` would be shown that are hidden.
+static int64_t first_hidden(const packets_t *q) {
+    int64_t at = INT64_MAX;
+    for (int i = 0; i < q->n; i++) {
+        at = is_hidden(q->at[i]) ? FFMIN(at, q->at[i]->pts) : at;
+    }
+    return at;
+}
+
+// Drops trailing hidden packets that no later visible packet in `q` needs to decode.
+static void trim_hidden_tail(int64_t *all, packets_t *q) {
+    while (q->n > 0 && is_hidden(q->at[q->n - 1])) {
+        AVPacket *pkt = q->at[--q->n];
+        int64_t bytes = (int64_t)pkt->size + COPY_HELD_EACH;
+        q->bytes -= bytes;
+        if (all != NULL) {
+            *all -= bytes;
+        }
+        av_packet_free(&pkt);
+    }
+}
+
 static int hold(remux_t *m, packets_t *q, AVPacket *pkt) {
     int64_t bytes = (int64_t)pkt->size + COPY_HELD_EACH;
     if (m->held_bytes + bytes > COPY_HELD_BYTES) {
@@ -13998,9 +14024,11 @@ static void remux_free(remux_t *m) {
     for (int i = 0; i < m->n_lanes; i++) {
         drop_held(m, &m->lanes[i].held);
         drop_held(m, &m->lanes[i].tail);
+        drop_held(m, &m->lanes[i].ends);
         drop_held(m, &m->lanes[i].undated);
         free(m->lanes[i].held.at);
         free(m->lanes[i].tail.at);
+        free(m->lanes[i].ends.at);
         free(m->lanes[i].undated.at);
         free(m->lanes[i].vis.pos);
         bsf_free(&m->lanes[i].bsf);
@@ -14186,11 +14214,15 @@ static int packet_samples(const AVCodecParameters *par, const AVPacket *pkt, int
 // A duration that is none counts as unknown: a picture then lasts as long as most do, and what a packet
 // of sound decodes to says its own. So it does when the duration is far beyond that: MP4 counts a gap in the
 // sound as part of the packet before it. Twice as long is not: HE-AAC may state half its sample rate.
+// Before 8.0 FFmpeg does not read how long the pictures of an MP4 last where there are B-pictures. With ticks longer than a thousandth
+// of a second, as QuickTime has 600 in one, it says one tick for each.
 static void fix_duration(const AVStream *st, AVPacket *pkt) {
     const AVCodecParameters *par = st->codecpar;
+    const int guessed = LIBAVFORMAT_VERSION_MAJOR < 62 && par->video_delay > 0 && st->time_base.num > 0 && st->time_base.den > 0 &&
+                        st->time_base.num * INT64_C(1000) > st->time_base.den;
     pkt->duration = pkt->duration > 0 ? pkt->duration : 0;
-    if (par->codec_type == AVMEDIA_TYPE_VIDEO && pkt->duration == 0 && st->avg_frame_rate.num > 0 && st->avg_frame_rate.den > 0) {
-        pkt->duration = av_rescale_q(1, av_inv_q(st->avg_frame_rate), st->time_base); // else the last has none
+    if (par->codec_type == AVMEDIA_TYPE_VIDEO && pkt->duration <= guessed && st->avg_frame_rate.num > 0 && st->avg_frame_rate.den > 0) {
+        pkt->duration = FFMAX(av_rescale_q(1, av_inv_q(st->avg_frame_rate), st->time_base), pkt->duration); // else the last has none
     } else if (par->codec_type == AVMEDIA_TYPE_AUDIO) {
         int rate = 0;
         int samples = packet_samples(par, pkt, &rate);
@@ -16546,6 +16578,9 @@ static int read_stop(remux_t *m, reader_t *r, const clip_t *c, int64_t *stop) {
         if (index == primary && !begun) {
             begun = !c->skip_video && starts_clip(c, m->pkt, t);
         }
+        if (is_hidden(m->pkt) && in->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && is_container(r, "mov")) {
+            ours = 0; // nobody sees it
+        }
         if (ours && ts != AV_NOPTS_VALUE && in->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE && (index != primary || begun)) {
             if (bounded && t >= c->end_us) {
                 beyond |= video && index == primary;
@@ -17167,6 +17202,7 @@ static int place_lanes(remux_t *m, const clip_t *c) {
         lane->left = m->clip == 0 ? lane->left : 0;
         lane->is_seen = lane->crossed = lane->seen_vis = lane->out_vis = lane->in_new_edit = lane->tail_lost = 0;
         drop_held(m, &lane->tail);
+        drop_held(m, &lane->ends);
         free(lane->vis.pos);
         lane->vis = (vis_pos_t){0};
         lane->key_pts = lane->reach = lane->edit_reach = lane->clip_dts = lane->clip_max_pts = PION_FFMPEG_UNKNOWN;
@@ -17258,17 +17294,169 @@ static int rides(const remux_t *m, const lane_t *lane) {
     return lane != &m->lanes[m->primary] && m->fmt->streams[lane->out]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE;
 }
 
+// FFmpeg gives a picture without a length that of the frame rate. A hidden one has none, and the film would last as much longer.
+static int write_next(AVFormatContext *fmt, AVStream *st, AVPacket *pkt) {
+    const AVRational rate = st->avg_frame_rate;
+    if (is_hidden(pkt) && pkt->duration == 0) {
+        st->avg_frame_rate = (AVRational){0, 1};
+    }
+    int rc = av_interleaved_write_frame(fmt, pkt); // takes the packet, also when it fails
+    st->avg_frame_rate = rate;
+    return rc;
+}
+
 static int write_packet(remux_t *m, lane_t *lane, AVPacket *pkt) {
     pkt->stream_index = lane->out;
     pkt->pos = -1;
     int rc = headers_in_band(m->fmt->oformat, m->fmt->streams[lane->out], pkt);
     rc = rc < 0 ? rc : sets_turn(m->fmt->oformat, m->fmt->streams[lane->out], &lane->turn, pkt);
     if (rc >= 0) {
-        rc = WHY(av_interleaved_write_frame(m->fmt, pkt)); // takes the packet, also when it fails
+        rc = WHY(write_next(m->fmt, m->fmt->streams[lane->out], pkt));
     }
     if (rc >= 0 && m->fmt->pb->error < 0) {
         rc = m->fmt->pb->error;
     }
+    return rc;
+}
+
+static int pass_on(remux_t *m, lane_t *lane, AVPacket *pkt) {
+    return lane->bsf != NULL ? bsf_put(m, lane, pkt) : write_packet(m, lane, pkt);
+}
+
+// The output shows or plays `pkt` for `dur`. `cfr_end_us`: where that ends by a constant frame rate, or UNKNOWN.
+static void add_shown(remux_t *m, lane_t *lane, const AVPacket *pkt, int64_t dur, int cfr_set, int64_t cfr_end_us) {
+    const AVStream *out = m->fmt->streams[lane->out];
+    const int first = lane->last_dts == PION_FFMPEG_UNKNOWN;
+    if (first || pkt->pts + dur > lane->end) {
+        lane->end = pkt->pts + dur;
+    }
+    int64_t pkt_end_us = near_us(lane->end, out->time_base);
+    int64_t end_us = pkt_end_us;
+    if (cfr_set && cfr_end_us != PION_FFMPEG_UNKNOWN && llabs(cfr_end_us - pkt_end_us) <= near_us(1, out->time_base) * 2) {
+        end_us = cfr_end_us;
+    }
+    if (cfr_set || first || end_us > lane->end_us) {
+        lane->end_us = end_us;
+    }
+    if (out->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+        int64_t dur_us = dur > 0 ? near_us(dur, out->time_base) : 0;
+        if (dur_us > 0) {
+            lane->last_step_us = dur_us;
+        } else if (lane->clip_max_pts != PION_FFMPEG_UNKNOWN && pkt->pts > lane->clip_max_pts) {
+            int64_t step_us = near_us(pkt->pts - lane->clip_max_pts, out->time_base);
+            if (step_us > 0) {
+                lane->last_step_us = step_us;
+            }
+        }
+        if (lane->clip_max_pts == PION_FFMPEG_UNKNOWN || pkt->pts > lane->clip_max_pts) {
+            lane->clip_max_pts = pkt->pts;
+            lane->clip_max_dur = dur;
+        } else if (pkt->pts == lane->clip_max_pts && dur > lane->clip_max_dur) {
+            lane->clip_max_dur = dur;
+        }
+    }
+    int64_t shown = lane->end_us;
+    if (shown > m->shown_us && !lane->beside && !rides(m, lane)) {
+        m->shown_us = shown;
+    }
+}
+
+// Where an edit list ends among B-pictures, the last of them need one that it hides: that comes before them, and would be shown
+// behind them. A copy has it as well, and gives it another time (`move_behind`). Which one it is shows only as the piece ends, so
+// such a picture waits until then, and what needs it with it.
+static int awaits_end(const packets_t *q, const AVPacket *pkt, int unseen) {
+    enum { MOST = 256 }; // no decoder holds so many back
+    return q->n < MOST && (unseen || (q->n > 0 && (pkt->flags & AV_PKT_FLAG_KEY) == 0 && pkt->pts < first_hidden(q)));
+}
+
+// The piece ends at `at`. What is hidden in `q` comes behind that and takes no time, or with `step` it is on for the last ticks of
+// the piece, one for each.
+static void move_behind(packets_t *q, int64_t at, int step) {
+    const int64_t behind = first_hidden(q);
+    AVPacket *last = NULL;
+    int n = 0;
+    for (int i = 0; i < q->n; i++) {
+        AVPacket *pkt = q->at[i];
+        if (!is_hidden(pkt)) {
+            last = last == NULL || pkt->pts > last->pts ? pkt : last;
+            continue;
+        }
+        n++;
+        pkt->duration = 0; // for now, how many come before it
+        for (int k = 0; k < q->n; k++) {
+            pkt->duration += is_hidden(q->at[k]) && (q->at[k]->pts < pkt->pts || (q->at[k]->pts == pkt->pts && k < i));
+        }
+    }
+    if (last != NULL && last->duration <= 0) { // FFmpeg would guess how long it is on
+        at = at > last->pts ? at : FFMAX(behind, last->pts + 1);
+        last->duration = at - last->pts;
+    }
+    at = !step ? at : last == NULL ? at - n : FFMAX(at - n, last->pts + 1);
+    for (int i = 0; i < q->n; i++) {
+        AVPacket *pkt = q->at[i];
+        if (is_hidden(pkt)) {
+            pkt->pts = av_sat_add64(at, pkt->duration * step);
+            if (pkt->dts != AV_NOPTS_VALUE && pkt->pts < pkt->dts) {
+                pkt->pts = pkt->dts;
+            }
+            pkt->duration = step;
+            pkt->flags &= ~AV_PKT_FLAG_KEY; // nobody begins with it, and FFmpeg ends an edit at the second keyframe behind it
+        }
+    }
+}
+
+// An MP4 says in ticks of the whole film how long a stream is shown, by default in thousandths of a second and rounded up. It hides
+// what comes right behind that only where those are ticks of the stream as well.
+static void end_exactly(AVFormatContext *fmt, const AVStream *st) {
+    int64_t ticks = 0;
+    if (st->time_base.num == 1 && st->time_base.den > 0 &&
+        av_opt_get_int(fmt->priv_data, "movie_timescale", 0, &ticks) >= 0 && ticks > 0 && ticks % st->time_base.den != 0) {
+        if (ticks == 1000 && st->time_base.den >= 1000) {
+            ticks = st->time_base.den;
+        } else {
+            int64_t g = av_gcd(ticks, st->time_base.den);
+            if (ticks / g > INT_MAX / st->time_base.den) {
+                return;
+            }
+            ticks = (ticks / g) * st->time_base.den;
+        }
+        if (ticks <= INT_MAX) {
+            av_opt_set_int(fmt->priv_data, "movie_timescale", ticks, 0);
+        }
+    }
+}
+
+// Whether a later clip has pictures for `lane`.
+static int shows_more(const remux_t *m, const lane_t *lane) {
+    int more = 0;
+    for (int i = m->clip + 1; i < m->n_clips && !m->ended; i++) {
+        more |= !m->clips[i].skip_video || lane != &m->lanes[m->primary];
+    }
+    return more;
+}
+
+// Writes what waits for the end of a piece: that has come and is at `m->base_us`, or (`!over`) pictures follow that are shown later.
+static int put_ends(remux_t *m, lane_t *lane, int over) {
+    const AVStream *out = m->fmt->streams[lane->out];
+    packets_t *q = &lane->ends;
+    if (over) {
+        trim_hidden_tail(&m->held_bytes, q);
+    }
+    if (over && q->n > 0 && can_hide(m) && !shows_more(m, lane)) {
+        end_exactly(m->fmt, out);
+        move_behind(q, lane->end, 0);
+    } else if (over && q->n > 0) {
+        move_behind(q, av_rescale_q_rnd(m->base_us, US, out->time_base, AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX), 1);
+    }
+    int rc = 0;
+    for (int i = 0; i < q->n && rc >= 0; i++) {
+        AVPacket *pkt = q->at[i];
+        if (!over && is_hidden(pkt)) {
+            add_shown(m, lane, pkt, pkt->duration, 0, PION_FFMPEG_UNKNOWN);
+        }
+        rc = pass_on(m, lane, pkt);
+    }
+    drop_held(m, q);
     return rc;
 }
 
@@ -17363,10 +17551,9 @@ static int put_raw(remux_t *m, lane_t *lane, AVPacket *pkt) {
         dur = full > dur ? full : dur;
     }
     int cfr_set = 0;
-    int64_t tick_us = 0;
     int64_t cfr_end_us = PION_FFMPEG_UNKNOWN;
     if (type == AVMEDIA_TYPE_VIDEO && lane->cfr_ok) {
-        tick_us = near_us(1, out->time_base);
+        int64_t tick_us = near_us(1, out->time_base);
         AVRational inv = {lane->cfr_rate.den, lane->cfr_rate.num};
         int64_t frame_us = near_us(1, inv);
         int64_t off_us = near_us(lane->cfr_frames, inv);
@@ -17393,41 +17580,21 @@ static int put_raw(remux_t *m, lane_t *lane, AVPacket *pkt) {
             cfr_set = 1;
         }
     }
+    const int unseen = mov_video && lane->seen_vis && is_hidden(pkt);
+    if (!unseen) {
+        add_shown(m, lane, pkt, dur, cfr_set, cfr_end_us);
+    }
     lane->last_dts = pkt->dts;
-    if (first || pkt->pts + dur > lane->end) {
-        lane->end = pkt->pts + dur;
-    }
-    int64_t pkt_end_us = near_us(lane->end, out->time_base);
-    int64_t end_us = pkt_end_us;
-    if (cfr_set && cfr_end_us != PION_FFMPEG_UNKNOWN && llabs(cfr_end_us - pkt_end_us) <= tick_us * 2) {
-        end_us = cfr_end_us;
-    }
-    if (cfr_set || first || end_us > lane->end_us) {
-        lane->end_us = end_us;
-    }
-    if (type == AVMEDIA_TYPE_VIDEO) {
-        int64_t dur_us = dur > 0 ? near_us(dur, out->time_base) : 0;
-        if (dur_us > 0) {
-            lane->last_step_us = dur_us;
-        } else if (lane->clip_max_pts != PION_FFMPEG_UNKNOWN && pkt->pts > lane->clip_max_pts) {
-            int64_t step_us = near_us(pkt->pts - lane->clip_max_pts, out->time_base);
-            if (step_us > 0) {
-                lane->last_step_us = step_us;
-            }
-        }
-        if (lane->clip_max_pts == PION_FFMPEG_UNKNOWN || pkt->pts > lane->clip_max_pts) {
-            lane->clip_max_pts = pkt->pts;
-            lane->clip_max_dur = dur;
-        } else if (pkt->pts == lane->clip_max_pts && dur > lane->clip_max_dur) {
-            lane->clip_max_dur = dur;
-        }
-    }
-    int64_t shown = lane->end_us;
-    if (shown > m->shown_us && !lane->beside && !rides(m, lane)) {
-        m->shown_us = shown;
-    }
     m->wrote += !lane->beside;
-    return lane->bsf != NULL ? bsf_put(m, lane, pkt) : write_packet(m, lane, pkt);
+    int rc = awaits_end(&lane->ends, pkt, unseen) ? hold(m, &lane->ends, pkt) : PION_FFMPEG_E_LIMIT;
+    if (rc != PION_FFMPEG_E_LIMIT) {
+        return rc;
+    }
+    rc = put_ends(m, lane, 0);
+    if (unseen) {
+        add_shown(m, lane, pkt, dur, 0, PION_FFMPEG_UNKNOWN);
+    }
+    return rc < 0 ? rc : pass_on(m, lane, pkt);
 }
 
 // Whether no picture from this one on needs any that an edit list hides before it.
@@ -17979,9 +18146,12 @@ static int end_clip(remux_t *m, clip_t *c) {
         }
     }
     m->base_us = c->skip_video ? m->shown_us : next_start(m->lanes[m->primary].end_us, m->shown_us);
+    rc = rc >= 0 && is_far(m->base_us) ? AVERROR_INVALIDDATA : rc;
+    for (int i = 0; i < m->n_lanes && rc >= 0; i++) {
+        rc = put_ends(m, &m->lanes[i], 1);
+    }
     close_input(m);
     m->clip++;
-    rc = rc >= 0 && is_far(m->base_us) ? AVERROR_INVALIDDATA : rc;
     return rc;
 }
 

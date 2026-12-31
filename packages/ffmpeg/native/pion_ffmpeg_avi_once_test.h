@@ -268,6 +268,124 @@ static void words_do_not_show(const char *worded, const char *plain, int by) {
     }
 }
 
+// Builds a 25 fps interleaved AVI with `want` GAB2 SRT cues spaced every 2 s (`place`: 0 = front,
+// 1 = directly behind the first chunk of each other stream, 2 = end).
+static void make_cued_avi(const char *path, int secs, int want, int has_sound, int place) {
+    const int sub_idx = has_sound ? 2 : 1;
+    const int put_after = place == 0 ? 0 : place == 1 ? (has_sound ? 2 : 1) : INT_MAX;
+    const int fps = 25, sr = 8000, achunk = 800;
+    char srt[20480];
+    size_t srt_len = 0;
+    for (int q = 1; q <= want; q++) {
+        const int s0 = q * 2, s1 = s0 + 1;
+        const int w = snprintf(srt + srt_len, sizeof(srt) - srt_len,
+                               "%d\n%02d:%02d:%02d,000 --> %02d:%02d:%02d,000\nCue %d\n\n",
+                               q, s0 / 3600, (s0 / 60) % 60, s0 % 60, s1 / 3600, (s1 / 60) % 60, s1 % 60, q);
+        CHECK(w > 0 && (size_t)w < sizeof(srt) - srt_len);
+        srt_len += (size_t)w;
+    }
+    AVFormatContext *out = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(pkt != NULL && avformat_alloc_output_context2(&out, NULL, "avi", path) >= 0);
+    AVStream *vs = avformat_new_stream(out, NULL);
+    CHECK(vs != NULL);
+    vs->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
+    vs->codecpar->codec_id = AV_CODEC_ID_RAWVIDEO;
+    vs->codecpar->format = AV_PIX_FMT_BGR24;
+    vs->codecpar->bits_per_coded_sample = 24;
+    vs->codecpar->width = vs->codecpar->height = 16;
+    vs->time_base = (AVRational){1, fps};
+    if (has_sound) {
+        AVStream *as = avformat_new_stream(out, NULL);
+        CHECK(as != NULL);
+        as->codecpar->codec_type = AVMEDIA_TYPE_AUDIO;
+        as->codecpar->codec_id = AV_CODEC_ID_PCM_S16LE;
+        as->codecpar->sample_rate = sr;
+#if LIBAVUTIL_VERSION_INT >= AV_VERSION_INT(57, 24, 100)
+        av_channel_layout_default(&as->codecpar->ch_layout, 1);
+#else
+        as->codecpar->channels = 1;
+        as->codecpar->channel_layout = AV_CH_LAYOUT_MONO;
+#endif
+        as->codecpar->bits_per_coded_sample = 16;
+        as->codecpar->block_align = 2;
+        as->codecpar->bit_rate = (int64_t)sr * 16;
+        as->time_base = (AVRational){1, sr};
+    }
+    AVStream *ts = avformat_new_stream(out, NULL);
+    CHECK(ts != NULL);
+    ts->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
+    ts->codecpar->codec_id = AV_CODEC_ID_MJPEG;
+    ts->codecpar->width = ts->codecpar->height = 16;
+    ts->time_base = (AVRational){1, fps};
+    CHECK(avio_open(&out->pb, path, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
+    const int64_t vtot = (int64_t)secs * fps, atot = has_sound ? (int64_t)secs * sr : 0;
+    int64_t v = 0, a = 0;
+    int emitted = 0, written = 0;
+    while (v < vtot || a < atot || !emitted) {
+        if (!emitted && (written >= put_after || (v >= vtot && a >= atot))) {
+            CHECK(av_new_packet(pkt, 25 + (int)srt_len) >= 0);
+            memcpy(pkt->data, "GAB2", 5);
+            AV_WL16(pkt->data + 5, 2);
+            AV_WL32(pkt->data + 7, 8);
+            memcpy(pkt->data + 11, "e\0n\0g\0\0", 8);
+            AV_WL16(pkt->data + 19, 4);
+            AV_WL32(pkt->data + 21, (uint32_t)srt_len);
+            memcpy(pkt->data + 25, srt, srt_len);
+            pkt->stream_index = sub_idx;
+            pkt->pts = pkt->dts = 0;
+            CHECK(av_write_frame(out, pkt) >= 0);
+            av_packet_unref(pkt);
+            emitted = 1;
+        }
+        if (v >= vtot && a >= atot) {
+            break;
+        }
+        const int do_a = has_sound && a < atot && (v >= vtot || a * fps < v * sr);
+        if (do_a) {
+            const int n = (int)FFMIN((int64_t)achunk, atot - a);
+            CHECK(av_new_packet(pkt, n * 2) >= 0);
+            memset(pkt->data, 0, (size_t)(n * 2));
+            pkt->stream_index = 1;
+            pkt->pts = pkt->dts = a;
+            pkt->flags = AV_PKT_FLAG_KEY;
+            CHECK(av_write_frame(out, pkt) >= 0);
+            av_packet_unref(pkt);
+            a += n;
+        } else {
+            CHECK(av_new_packet(pkt, 16 * 16 * 3) >= 0);
+            memset(pkt->data, (uint8_t)(v & 0xFF), 16 * 16 * 3);
+            pkt->stream_index = 0;
+            pkt->pts = pkt->dts = v;
+            pkt->flags = AV_PKT_FLAG_KEY;
+            CHECK(av_write_frame(out, pkt) >= 0);
+            av_packet_unref(pkt);
+            v++;
+        }
+        written++;
+    }
+    CHECK(emitted && av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    av_packet_free(&pkt);
+    int64_t len = 0;
+    uint8_t *bytes = slurp(path, &len);
+    for (int64_t pos = 0, seen = 0; seen <= sub_idx; pos++) {
+        CHECK(pos + 56 <= len);
+        if (memcmp(bytes + pos, "strh", 4) != 0) {
+            continue;
+        }
+        if (seen == sub_idx) {
+            CHECK(memcmp(bytes + pos + 8, "vids", 4) == 0);
+            memcpy(bytes + pos + 8, "txts\0\0\0\0", 8);
+            AV_WL32(bytes + pos + 8 + 28, 0);
+        }
+        seen++;
+    }
+    rewrite(path, bytes, (size_t)len);
+    free(bytes);
+}
+
 // The pictures and the sound of a film with subtitles as text, wherever that lies and whichever stream it is, are those that the film has
 // without it. FFmpeg by itself loses a picture and a piece of sound at the beginning, where it goes by the index: that is so where the
 // text lies before all others or behind them, or farther than 2 s from its time, and with two texts.
@@ -351,6 +469,75 @@ static void test_avi_text(void) {
         CHECK(unlink(film) == 0 && unlink(plain) == 0 && (copies != 0 || unlink(copied[0]) == 0));
     }
     CHECK(unlink(beside) == 0);
+    // Interleaved AVI with GAB2 text subtitles placed behind the first chunk of each other stream (and
+    // at start / end): `pion_ffmpeg_subtitles` and single-stream `PacketReader` must read every cue,
+    // while audio-only `PacketReader` seeks still keep video discarded so seeking lands on what is playing.
+    {
+        static const struct {
+            int seconds, cues, with_sound, place;
+        } cases[] = {
+            {60, 29, 1, 1},
+            {60, 29, 0, 1},
+            {600, 299, 1, 1},
+            {60, 29, 1, 0},
+            {60, 29, 1, 2},
+        };
+        char cued[512];
+        at(cued, "cued.avi");
+        for (size_t ci = 0; ci < FF_ARRAY_ELEMS(cases); ci++) {
+            const int want = cases[ci].cues, sub_idx = cases[ci].with_sound ? 2 : 1;
+            make_cued_avi(cued, cases[ci].seconds, want, cases[ci].with_sound, cases[ci].place);
+            said_t got_cues[320];
+            uint8_t *cue_buf = NULL;
+            EQ(read_cues_of(cued, sub_idx, got_cues, 320, &cue_buf), want);
+            EQ(got_cues[0].start, 2000000);
+            EQ(got_cues[0].end, 3000000);
+            CHECK(strcmp(got_cues[0].text, "Cue 1") == 0);
+            EQ(got_cues[want - 1].start, (int64_t)want * 2000000);
+            EQ(got_cues[want - 1].end, (int64_t)(want * 2 + 1) * 1000000);
+            char last_txt[32];
+            snprintf(last_txt, sizeof(last_txt), "Cue %d", want);
+            CHECK(strcmp(got_cues[want - 1].text, last_txt) == 0);
+            pion_ffmpeg_free(cue_buf);
+
+            const int64_t ph = pion_ffmpeg_inspect_open(cued, (int64_t)strlen(cued), NULL, 0, 0, sub_idx, U, U, 0);
+            CHECK(ph > 0);
+            int64_t pinfo[8], pkts = 0, last_pts = -1;
+            int32_t prc;
+            while ((prc = pion_ffmpeg_inspect_next_packet(ph, pinfo)) > 0) {
+                EQ(pinfo[0], sub_idx);
+                EQ(pinfo[1], PION_FFMPEG_KIND_SUBTITLE);
+                if (pkts == 0) {
+                    EQ(pinfo[2], 2000000);
+                }
+                last_pts = pinfo[2];
+                pkts++;
+            }
+            EQ(prc, 0);
+            EQ(pkts, want);
+            EQ(last_pts, (int64_t)want * 2000000);
+            EQ(pion_ffmpeg_inspect_close(ph), 0);
+            CHECK(unlink(cued) == 0);
+        }
+        // Audio-only PacketReader on an AVI with a long video GOP must keep video discarded so seeking
+        // by `start_us` begins with the audio packet playing at `start_us` (neither jumping back to the
+        // opening video keyframe nor skipping past `start_us`).
+        if (pion_ffmpeg_has_codec("mpeg4", 5, 1)) {
+            char long_gop[512];
+            make_frames_wh(at(long_gop, "long_gop.avi"),
+                           NAMES("avi\0\0mpeg4\0\0g=200\nsc_threshold=1000000000\0pcm_s16le\0"),
+                           4000000, 150, 16, 16);
+            const int64_t target_us = 3000000;
+            const int64_t ph = pion_ffmpeg_inspect_open(long_gop, (int64_t)strlen(long_gop), NULL, 0, 0, 1, target_us, U, 0);
+            CHECK(ph > 0);
+            int64_t pinfo[8];
+            EQ(pion_ffmpeg_inspect_next_packet(ph, pinfo), 1);
+            EQ(pinfo[0], 1);
+            CHECK(pinfo[2] <= target_us && pinfo[4] > 0 && pinfo[2] + pinfo[4] > target_us);
+            EQ(pion_ffmpeg_inspect_close(ph), 0);
+            CHECK(unlink(long_gop) == 0);
+        }
+    }
 }
 
 // Some films FFmpeg reads in the order of the file, where nothing is lost: out of a pipe, where the text lies among packets of its time, and
@@ -418,6 +605,53 @@ static void test_avi_text_left(void) {
         EQ(pion_ffmpeg_reader_seek(r, 0), 0);
     }
     EQ(pion_ffmpeg_reader_close(r), 0);
+    // Transcoder mapping only the AVI subtitle stream (`0:s:0`) must copy every cue (whole film and
+    // mid-film 20 s..40 s cut), and mapping `audio + subtitle` from a start time must seek on audio just
+    // like audio-only so sound begins at the cut rather than snapping to a video keyframe.
+    {
+        char cued[512], sub_mkv[512], cut_mkv[512];
+        make_cued_avi(at(cued, "tc_cued.avi"), 60, 29, 1, 1);
+        EQ(tc_one(cued, 0, 0, (tc_out_t){.path = at(sub_mkv, "tc_sub.mkv"), .format = "matroska", .maps = {"0:s:0"}}), 0);
+        said_t got_cues[64];
+        uint8_t *cue_buf = NULL;
+        EQ(read_cues_of(sub_mkv, 0, got_cues, 64, &cue_buf), 29);
+        EQ(got_cues[0].start, 2000000);
+        EQ(got_cues[28].start, 58000000);
+        pion_ffmpeg_free(cue_buf);
+
+        EQ(tc_one(cued, 20000, 40000, (tc_out_t){.path = at(cut_mkv, "tc_cut.mkv"), .format = "matroska", .maps = {"0:s:0"}}), 0);
+        EQ(read_cues_of(cut_mkv, 0, got_cues, 64, &cue_buf), 10);
+        EQ(got_cues[0].start, 0);
+        EQ(got_cues[9].start, 18000000);
+        pion_ffmpeg_free(cue_buf);
+        CHECK(unlink(cued) == 0 && unlink(sub_mkv) == 0 && unlink(cut_mkv) == 0);
+
+        if (pion_ffmpeg_has_codec("mpeg4", 5, 1) && pion_ffmpeg_has_codec("mp2", 3, 1)) {
+            char lg_film[512], lg_worded[512], a_only[512], a_sub[512];
+            make_frames_wh(at(lg_film, "tc_lg.avi"),
+                           NAMES("avi\0\0mpeg4\0\0g=200\nsc_threshold=1000000000\0mp2\0"),
+                           4000000, 150, 16, 16);
+            make_edited(at(lg_worded, "tc_lg_w.avi"), lg_film, (worded_t){1, 0, {2, 0}, 2, 0}, (edited_t){0});
+            EQ(tc_one(lg_worded, 3000, 5000,
+                      (tc_out_t){.path = at(a_only, "tc_a_only.mkv"), .format = "matroska", .audio = "pcm_s16le", .maps = {"0:a:0"}}),
+               0);
+            EQ(tc_one(lg_worded, 3000, 5000,
+                      (tc_out_t){.path = at(a_sub, "tc_a_sub.mkv"),
+                                 .format = "matroska",
+                                 .audio = "pcm_s16le",
+                                 .maps = {"0:a:0", "0:s:0"}}),
+               0);
+            tc_seen_t sa, sas;
+            tc_see(a_only, &sa);
+            tc_see(a_sub, &sas);
+            EQ(sas.samples, sa.samples);
+            EQ(sas.sound_us, sa.sound_us);
+            CHECK(sa.samples > 0 && memcmp(sas.pcm, sa.pcm, (size_t)sa.samples * sizeof(*sa.pcm)) == 0);
+            free(sa.pcm);
+            free(sas.pcm);
+            CHECK(unlink(lg_film) == 0 && unlink(lg_worded) == 0 && unlink(a_only) == 0 && unlink(a_sub) == 0);
+        }
+    }
     CHECK(unlink(film) == 0 && unlink(path[0]) == 0 && unlink(path[1]) == 0);
 }
 

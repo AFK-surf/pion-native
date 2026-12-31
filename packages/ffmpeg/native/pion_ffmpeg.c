@@ -14126,9 +14126,12 @@ static int failed_read(const reader_t *r, int rc) {
 static int next_packet(reader_t *r, AVPacket *pkt) { return failed_read(r, read_any(r, pkt)); }
 
 // Has the demuxer pass over all but `stream`: an MP4 is then read only where that one lies.
+// AVI keeps its other streams when reading subtitles so `avidec.c` keeps advancing interleaved `GAB2` text.
 static void read_only(reader_t *r, int stream) {
+    const int keep = is_avi(r) && stream >= 0 && (unsigned)stream < r->fmt->nb_streams &&
+                     r->fmt->streams[stream]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE;
     for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
-        r->fmt->streams[i]->discard = (int)i == stream ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
+        r->fmt->streams[i]->discard = (int)i == stream || keep ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
     }
 }
 

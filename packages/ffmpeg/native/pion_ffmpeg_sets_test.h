@@ -131,7 +131,7 @@ static void test_sets_stay(void) {
             EQ(pion_ffmpeg_remux_close(h), 0);
         }
         shows_halves(to, &all, first, INSIDE);
-        EQ(more_headers(to), since8 && (way == FILTER || way == TAKEN_OUT)); // each has a description of its own
+        EQ(more_headers(to), since8 && (way == COPIED || way == TRANSCODER || way == FILTER || way == TAKEN_OUT)); // each has a description of its own
         is = load(to);
         EQ(is->n, 2 * SHOWN - first);
         for (int k = 0; k < is->n; k++) {
@@ -947,7 +947,7 @@ static void test_sets_opened(void) {
             at(to, WITH_HVCC[way == 2 ? 0 : way]);
             EQ(way == 2 ? copy_with(from, to, PION_FFMPEG_COPY_ALL, "v", "hevc_mp4toannexb") : copy_by(way == 1, from, to), 0);
             shows_all(to, &three);
-            EQ(more_headers(to), way == 2 && since91 ? 0 : 2);
+            EQ(more_headers(to), 2);
             if (way != 2) { // the filter leaves finished headers beside start codes, and those lose the layer
                 EQ(headers_with(to, units + at_, size), way == 3 ? 0 : from_headers); // all in an FLV do
             }

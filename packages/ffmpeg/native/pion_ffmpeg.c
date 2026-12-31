@@ -13717,6 +13717,16 @@ typedef struct {
     int64_t pos, until;
 } rest_t;
 
+// Second sample descriptions on mid-stream size changes: pion_ffmpeg_stsd.h, at the end.
+typedef struct stsd_lane {
+    int64_t w, h;       // currently active shown size; 0 = not seen yet
+    uint64_t descs[64]; // hashes of distinct emitted AV_PKT_DATA_NEW_EXTRADATA records
+    int n_descs;        // number of entries in `descs` (capped at 64)
+    int active;         // 1 if H.264/HEVC into MP4/MOV
+    int multi;          // 1 if any packet carried or emitted AV_PKT_DATA_NEW_EXTRADATA
+    int frag;           // 1 if output is fragmented (moov written before packets; no second stsd)
+} stsd_lane_t;
+
 // One output stream, and where the current clip is in it.
 typedef struct lane {
     int out;         // stream of the output
@@ -13759,6 +13769,7 @@ typedef struct lane {
     packets_t undated; // no dts yet
     bsf_chain_t *bsf;  // what its packets go through at the very end, or NULL
     int turn;          // how they are, and have to be turned for the file (`sets_stay`)
+    stsd_lane_t stsd;  // mid-stream size changes into MP4/MOV (`pion_ffmpeg_stsd.h`)
 } lane_t;
 
 typedef struct clip {
@@ -13877,6 +13888,11 @@ static int clocks_move(remux_t *m, const reader_t *r, int64_t at_us);
 // Headers of HEVC on the way: pion_ffmpeg_sets.h, at the end.
 static int sets_stay(const AVOutputFormat *of, AVStream *st, int taken);
 static int sets_turn(const AVOutputFormat *of, AVStream *st, int *turn, AVPacket *pkt);
+// Second sample descriptions on mid-stream size changes: pion_ffmpeg_stsd.h, behind it.
+static void stsd_init(AVFormatContext *fmt, const AVStream *st, int has_outlet, stsd_lane_t *s);
+static int stsd_packet(const AVOutputFormat *of, const AVStream *st, int turn, stsd_lane_t *s, AVPacket *pkt);
+static void stsd_before_trailer(const AVOutputFormat *of, AVStream *st, const stsd_lane_t *s);
+static int stsd_fix_file(const char *path);
 
 #if defined(_WIN32)
 static wchar_t *wide(const char *s) {
@@ -17156,6 +17172,9 @@ static int32_t remux_start(remux_t *m) {
     av_dict_free(&opts);
     m->header = rc >= 0; // without it there is no trailer to write
     m->header_open = m->header;
+    for (int i = 0; rc >= 0 && i < m->n_lanes; i++) {
+        stsd_init(m->fmt, m->fmt->streams[m->lanes[i].out], m->outlet != NULL, &m->lanes[i].stsd);
+    }
     for (int i = 0; rc >= 0 && i < m->n_tracks; i++) {
         track_t *t = &m->tracks[i]; // the muxer has just chosen the ticks
         t->lane.off = av_rescale_q(t->in->start_us - t->offset_us, US, m->fmt->streams[t->lane.out]->time_base);
@@ -17330,6 +17349,7 @@ static int write_packet(remux_t *m, lane_t *lane, AVPacket *pkt) {
     pkt->stream_index = lane->out;
     pkt->pos = -1;
     int rc = headers_in_band(m->fmt->oformat, m->fmt->streams[lane->out], pkt);
+    rc = rc < 0 ? rc : stsd_packet(m->fmt->oformat, m->fmt->streams[lane->out], lane->turn, &lane->stsd, pkt);
     rc = rc < 0 ? rc : sets_turn(m->fmt->oformat, m->fmt->streams[lane->out], &lane->turn, pkt);
     if (rc >= 0) {
         rc = WHY(write_next(m->fmt, m->fmt->streams[lane->out], pkt));
@@ -18316,6 +18336,9 @@ static int finish_file(remux_t *m) {
     if (m->was_cut) {
         cut_chapters(m->fmt, m->shown_us);
     }
+    for (int i = 0; i < m->n_lanes; i++) {
+        stsd_before_trailer(m->fmt->oformat, m->fmt->streams[m->lanes[i].out], &m->lanes[i].stsd);
+    }
     m->ending = 1;
     m->header_open = 0;
     rc = WHY(av_write_trailer(m->fmt));
@@ -18334,6 +18357,15 @@ static int finish_file(remux_t *m) {
     m->bytes = size > 0 ? size : 0;
     int closed = avio_closep(&m->fmt->pb); // where a full disk shows at the latest
     rc = rc < 0 ? rc : closed;
+    if (rc >= 0 && is_mov(m->fmt->oformat)) {
+        int multi = 0;
+        for (int i = 0; i < m->n_lanes; i++) {
+            multi |= m->lanes[i].stsd.multi;
+        }
+        if (multi) {
+            rc = stsd_fix_file(m->temp);
+        }
+    }
     if (rc >= 0) {
         rc = file_special(m->path) ? AVERROR(EEXIST) : file_replace(m->temp, m->path);
     }
@@ -18476,6 +18508,7 @@ int32_t pion_ffmpeg_remux_close(int64_t h) {
 
 #include "pion_ffmpeg_bsf.h"
 #include "pion_ffmpeg_sets.h" // headers of HEVC on the way
+#include "pion_ffmpeg_stsd.h" // second sample descriptions on mid-stream size changes
 #include "pion_ffmpeg_captions.h"
 #include "pion_ffmpeg_command.h"
 #include "pion_ffmpeg_pieces.h"

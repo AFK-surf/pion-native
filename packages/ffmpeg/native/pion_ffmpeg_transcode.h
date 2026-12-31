@@ -153,6 +153,7 @@ typedef struct tc_lane {
     packets_t ends; // as in `lane_t`
     int64_t end;    // where all is over that is shown, in ticks of the output
     int turn; // as in `lane_t`
+    stsd_lane_t stsd; // as in `lane_t`
     int gave; // the encoder gave something
     AVDictionary *late; // options of the caller's that only opening the encoder can judge
     int64_t at_us;   // how far the encoder is
@@ -2667,6 +2668,7 @@ static int32_t tc_pass_on(tc_output_t *o, tc_lane_t *l, AVPacket *pkt) {
     }
     int rc = w->n_subtitles > 0 && pkt->dts != AV_NOPTS_VALUE ? write_cues(w, near_us(pkt->dts, l->e.st->time_base)) : 0;
     rc = rc >= 0 && l->copied ? headers_in_band(w->fmt->oformat, l->e.st, pkt) : rc;
+    rc = rc >= 0 && l->copied ? stsd_packet(w->fmt->oformat, l->e.st, l->turn, &l->stsd, pkt) : rc;
     rc = rc >= 0 && l->copied ? sets_turn(w->fmt->oformat, l->e.st, &l->turn, pkt) : rc;
     rc = rc < 0 ? rc : WHY(write_next(w->fmt, l->e.st, pkt));
     return rc < 0 ? status_of(rc) : 0;
@@ -3092,6 +3094,11 @@ static int32_t begin_output(tc_output_t *o) {
     w->fmt->nb_chapters = o->chapters;
     if (rc >= 0) {
         w->header_open = 1;
+        for (int i = 0; i < o->n_lanes; i++) {
+            if (o->lanes[i]->copied) {
+                stsd_init(w->fmt, o->lanes[i]->e.st, w->outlet != NULL, &o->lanes[i]->stsd);
+            }
+        }
     }
     if (rc >= 0 && w->cover != NULL) {
         rc = write_cover(w->fmt, (int)w->fmt->nb_streams - 1, w->cover);
@@ -3388,6 +3395,9 @@ static int32_t finish_output(transcode_t *t, tc_output_t *o) {
     }
     int rc = w->n_subtitles > 0 ? write_cues(w, INT64_MAX) : 0;
     if (rc >= 0) {
+        for (int i = 0; i < o->n_lanes; i++) {
+            stsd_before_trailer(w->fmt->oformat, o->lanes[i]->e.st, &o->lanes[i]->stsd);
+        }
         w->header_open = 0;
         rc = WHY(av_write_trailer(w->fmt));
     }
@@ -3397,6 +3407,15 @@ static int32_t finish_output(transcode_t *t, tc_output_t *o) {
     o->bytes = FFMAX(size, 0);
     int closed = w->outlet != NULL ? outlet_flush(w->fmt) : avio_closep(&w->fmt->pb);
     rc = rc < 0 ? rc : closed;
+    if (rc >= 0 && w->outlet == NULL && is_mov(w->fmt->oformat)) {
+        int multi = 0;
+        for (int i = 0; i < o->n_lanes; i++) {
+            multi |= o->lanes[i]->stsd.multi;
+        }
+        if (multi) {
+            rc = stsd_fix_file(o->temp);
+        }
+    }
     return rc < 0 ? status_of(rc) : 0;
 }
 

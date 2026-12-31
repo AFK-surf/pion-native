@@ -1,6 +1,6 @@
 [package]
 name = "audio_stems"
-version = "0.1.0"
+version = "0.1.1"
 license = "MIT"
 description = "Takes music apart on the user's own Mac: the voice from the rest with Leap Xe Vocal, or voice, bass, drums and the rest with SubRoformer, on the graphics processor and without Python"
 
@@ -43,8 +43,8 @@ c_sources = ["native/pion_audio_stems_fake.c"]
 
 # The engine (engine/README.md): `pionc` loads it down, checks it and puts it beside the program. No model is in it.
 [prebuilt.default.arm64_apple]
-url = "https://github.com/AFK-surf/pion-native/releases/download/audio-stems-engine-1.9.6-1/audio_stems-macos-arm64.tar.xz"
-sha256 = "55d65b35882027b2ed5020ca645dcdc65cc0b9eaed0a79d6a3736057c571311e"
+url = "https://github.com/AFK-surf/pion-native/releases/download/audio-stems-engine-1.9.6-2/audio_stems-macos-arm64.tar.xz"
+sha256 = "41fb812bee665d46a69e968126fc1619368eba5d5d25c66c82ae72fe91b1239c"
 
 # For the tests of this package, which run on every system. A program that is built for others too writes the same (README.md).
 [link.dep.audio_stems]

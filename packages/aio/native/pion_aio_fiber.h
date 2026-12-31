@@ -3063,6 +3063,14 @@ static void stack_begins(sched *s) {
 }
 static void stack_ends(void *alt) { (void)alt; }
 #else
+#ifdef PION_AIO_TESTING
+static _Atomic int32_t g_alts;
+int32_t pion_aio_test_alts(void);
+int32_t pion_aio_test_alts(void) { return atomic_load(&g_alts); }
+#define ALTS(n) atomic_fetch_add(&g_alts, n)
+#else
+#define ALTS(n) (void)0
+#endif
 static void *alt_new(void) {
   void *at = NULL;
 #if !defined(__APPLE__) || !defined(__SANITIZE_ADDRESS__) /* that one has its own at each thread, but in the child of a `fork`, where macOS leaves none; and at a thread's end it gives back what lay there last, ours too */
@@ -3073,13 +3081,16 @@ static void *alt_new(void) {
     at = NULL;
   }
 #endif
+  if (at) ALTS(1);
   return at;
 }
 static void stack_begins(sched *s) { s->alt = alt_new(); }
 /* As long as the system knows of that stack it writes to it for a signal, whoever has the memory by then: so that goes only behind it. What counts is the flag
  * alone, but without a size that would do for a stack macOS says ENOMEM and keeps it. */
 static void stack_ends(void *alt) {
-  if (alt && !sigaltstack(&(stack_t){.ss_size = ALT_STACK, .ss_flags = SS_DISABLE}, NULL)) free(alt);
+  if (!alt || sigaltstack(&(stack_t){.ss_size = ALT_STACK, .ss_flags = SS_DISABLE}, NULL)) return;
+  free(alt);
+  ALTS(-1);
 }
 #endif
 /* With `g_watch_lock`: a number that no other thread has, nor had until so many others came. 0: all of them have one. By that a copy of what

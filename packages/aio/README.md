@@ -1265,9 +1265,17 @@ On macOS only tasks that talk to each other were measured, in C: with `Fibers` o
 and a task that does nothing takes 0.05 to 0.06 µs with its start (an M4 with macOS 27.2, and GitHub's virtual M1 with macOS 15). On Windows nothing was measured but what [stands above](#fibers-on-windows). What was checked there is that it works: the test suite
 runs on GitHub's Windows Server 2025 and macOS 15 machines, for every change, the C part and a program in Pion on every
 implementation, and ran on a Mac with macOS 27.3. `Fibers` runs in the same tests, on macOS on
-arm64 alone (for a Mac with an Intel processor it was only compiled), on Windows on x86-64 with MinGW. A part of them also runs
-there in a program that clang compiles for MSVC. For iOS the
-C part was compiled, for devices and for the simulator; nothing ever ran there, neither on a device nor in the simulator.
+arm64, on Windows on x86-64 with MinGW. A part of them also runs
+there in a program that clang compiles for MSVC.
+
+For a Mac with an Intel processor and for iOS each change is only compiled. The tests were run there by hand, in December 2026. On an Intel
+Mac with macOS 15 all of the C part passed, and once more with AddressSanitizer and with ThreadSanitizer, and so did three programs in
+Pion (`e2e/threads`, `e2e/fibers`, and `e2e/mix` for some minutes). In the simulator of iOS 27 the C part passed, and once more with
+AddressSanitizer. On an iOS device nothing ever ran.
+
+A program for an Intel Mac needs [Pion 0.4.6](https://github.com/AFK-surf/pion/releases/tag/v0.4.6) or later, with this library or without.
+In one that an older Pion built, a `match` with many arms can go to a wrong one, or end the program with a crash
+([pion#1970](https://github.com/AFK-surf/pion/pull/1970)).
 
 ## Limits
 

@@ -68,6 +68,13 @@ static void names_calls(int64_t io) {
   IS(on_path(io, PION_AIO_MAKE_DIR, deep, "", NULL), -ENOENT);
   IS(on_path(io, PION_AIO_MAKE_DIRS, deep, "", NULL), 0);
   IS(on_path(io, PION_AIO_MAKE_DIRS, deep, "", NULL), 0);
+  int at = snprintf(a, sizeof a, "%s/new/", base);
+  CHECK(at + 300 < (int)sizeof a);
+  memset(a + at, 'x', 300); /* longer than a name may be, which the system says once `new` is there */
+  a[at + 300] = 0;
+  CHECK(on_path(io, PION_AIO_MAKE_DIRS, a, "", NULL) < 0);
+  a[at - 1] = 0;
+  on_path(io, PION_AIO_DELETE_DIR, a, "", NULL);
   IS(kind_at(io, deep, 1), 1);
   IS(count_names(io, base, "one", &kind), 1);
   IS(kind, 1);

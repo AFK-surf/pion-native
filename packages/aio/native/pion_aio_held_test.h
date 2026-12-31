@@ -2037,7 +2037,13 @@ static void sleeps_beside(fjob *j) {
     if (v == GOES_FOR_GOOD) { one_call(j, 1000); return; }
   }
 }
+#ifdef _WIN32
+static int32_t pion_aio_test_alts(void) { return 0; } /* no thread has one there */
+#else
+int32_t pion_aio_test_alts(void); /* so many stacks for signals are out */
+#endif
 static void test_held_looks(int how) {
+  int32_t alts = pion_aio_test_alts();
   int64_t io = held_open(1); /* anew, see `test_held_spins` */
   g_beside.go = CHAN(1);
   g_beside.here = CHAN(2);
@@ -2046,6 +2052,7 @@ static void test_held_looks(int how) {
   at_one_thread(io, (fjob[]){{.f = looks_beside, .io = io, .nth = how}, {.f = sleeps_beside, .io = io, .nth = how}}, 2, 0);
   pion_aio_test_takes(1);
   IS(pion_aio_shutdown(io), 0);
+  UNTIL(pion_aio_test_alts() <= alts); /* the one that kept its tasks for want of a thread kept its stack for signals, too */
   pion_rc_dec(g_beside.go);
   pion_rc_dec(g_beside.here);
 }

@@ -252,6 +252,7 @@ fn ready_to_advance(c : PlayerCore) -> Bool {
 /// caller's to close. Also says whether to expect surfaces. After a failure the reader is gone and cannot be asked.
 fn play_through(p : Player, sink : FakeAudioOut, each : (PictureDecodedResult) -> Unit, keep : Bool = false) -> (PlayerState, Bool) {
   let deadline = mono_us() + 60000000L
+  let sink_buf_us = sink.buffer_us()
   let mut began = false
   let mut on_card = false
   let mut heard = 0L
@@ -275,20 +276,53 @@ fn play_through(p : Player, sink : FakeAudioOut, each : (PictureDecodedResult) -
       ok_pl(p.play(), "play")
     }
     st = p.state()
-    let can_advance = st.status is Playing && p.core.with_lock(fn(c) {
-      let ready = ready_to_advance(c) || (keep && on_card && !c.video_q.is_empty())
-      ready
-    })
-    let sink_dry = if can_advance && p.core.with_lock(fn(c) { c.has_audio && !c.audio_eof && !c.audio_drained_to_sys }) {
+    let (can_advance, base_step_us, check_dry) = if st.status is Playing {
+      p.core.with_lock(fn(c) {
+        let ready = ready_to_advance(c) || (keep && on_card && !c.video_q.is_empty())
+        let dur = if !c.video_q.is_empty() && c.video_q[0].duration_us > 0L {
+          c.video_q[0].duration_us
+        } else if !c.has_video || c.video_eof {
+          40000L
+        } else {
+          16000L
+        }
+        let mut rate = c.rate.to_double().max(0.25)
+        for seg in c.segments {
+          let sr = seg.rate.to_double()
+          if sr > rate {
+            rate = sr
+          }
+        }
+        let half_frame = (dur.to_double() / rate / 2.0).to_int64()
+        let max_buf = (sink_buf_us / 2L).max(5000L)
+        let step = half_frame.min(max_buf).min(50000L).max(2000L)
+        let dry = ready && c.has_audio && !c.audio_eof && !c.audio_drained_to_sys
+        (ready, step, dry)
+      })
+    } else {
+      (false, 5000L, false)
+    }
+    let (sink_dry, step_us) = if check_dry {
       match sink.clock() {
-        Ok(clk) => !clk.advancing
-        Err(_) => false
+        Ok(clk) => {
+          if !clk.advancing {
+            (true, base_step_us)
+          } else {
+            let rem_us = if clk.sample_rate > 0 {
+              ((clk.limit_frames - clk.position_frames) * 1000000L) / clk.sample_rate.to_int64()
+            } else {
+              base_step_us
+            }
+            (false, base_step_us.min((rem_us / 2L).max(5000L)))
+          }
+        }
+        Err(_) => (false, base_step_us)
       }
     } else {
-      false
+      (false, base_step_us)
     }
     if can_advance && !sink_dry {
-      sink.advance_us(5000L)
+      sink.advance_us(step_us)
     } else {
       if let Some(n) = p.bell.wait(heard, Some(1L)) {
         heard = n

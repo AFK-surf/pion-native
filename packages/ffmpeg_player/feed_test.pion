@@ -808,3 +808,31 @@ test "local joined recordings clear video_skip_before at segment boundary" {
   assert_msg(seg0 >= 8 && seg0 <= 20, "expected tail of seg0 (~13 frames), got \{seg0}")
   assert_eq(seg1, 125, "segment 2 must not be skipped by segment 1's video_skip_before threshold")
 }
+
+test "play_through respects faster queued audio rate before slower set_rate" {
+  let whole = feed_recording(50, 50).to_imm()
+  let middle = feed_recording(50, 0).to_imm()
+  let third = feed_recording(50, 50).to_imm()
+  let film = concat_recordings([whole, middle, third])
+  let sink = FakeAudioOut::new(buffer_ms=1000, latency_ms=0, virtual_clock=true)
+  let (p, _) = open_local_ts(1, film, sink, "prefetched")
+  let deadline = mono_us() + 2000000L
+  while ok_str(sink.clock(), "prefill").written_frames < 24000L && mono_us() < deadline {
+    unsafe { pion_ffmpeg_player_sleep_ms(1) }
+  }
+  assert_true(ok_str(sink.clock(), "prefill").written_frames >= 24000L)
+  ok_pl(p.set_rate(0.25f), "speed")
+  let mut seen = 0
+  let (st, _) = play_through(p, sink, fn(got) {
+    if let Rgba(pic) = got {
+      let index = if seen < 50 { seen } else if seen < 100 { seen - 50 } else { seen - 100 }
+      assert_eq_i64(pic.pts_us / 40000L, index.to_int64(), "picture \{seen} with 1x audio queued and 0.25x requested")
+      seen += 1
+    }
+  })
+  p.close()
+  assert_true(wait_workers_zero(2000))
+  assert_status(st, PlaybackStatus::Ended, "prefetched")
+  assert_eq(seen, 150, "pictures")
+  assert_eq_i64(st.dropped_frames, 0L, "drops")
+}

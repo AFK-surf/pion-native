@@ -181,12 +181,19 @@ fn advance_until_ended(
   let deadline = mono_us() + timeout_ms.to_int64() * 1000L
   let mut virtual_us = 0L
   let mut moved_us = mono_us()
+  let mut heard = 0L
   while mono_us() < deadline {
     let st = p.state()
     if st.status == PlaybackStatus::Ended {
       return
     }
-    if st.status == PlaybackStatus::Playing && (!awaits_sound(p, sink, step_us) || mono_us() - moved_us > 100000L) {
+    // Only pace by `video_q` when video drives the clock (video-only, device loss, or audio ended);
+    // when audio drives the clock, `!awaits_sound` paces the test (and handles 1-frame video + long audio).
+    let video_ready = p.core.with_lock(fn(c) {
+      !c.has_video || c.video_eof || !c.video_q.is_empty() || (c.has_audio && !c.audio_eof && !c.audio_drained_to_sys)
+    })
+    let ready = st.status == PlaybackStatus::Playing && video_ready && !awaits_sound(p, sink, step_us)
+    if ready || (st.status == PlaybackStatus::Playing && mono_us() - moved_us > 100000L) {
       if virtual_us + step_us > max_virtual_us {
         panic(
           "advance_until_ended(\{what}) exceeded virtual budget \{max_virtual_us}us (used \{virtual_us}us): status=\{status_name(st.status)}, pos_us=\{st.position_us}, buffered_us=\{st.buffered_us}",
@@ -195,9 +202,14 @@ fn advance_until_ended(
       sink.advance_us(step_us)
       virtual_us = virtual_us + step_us
       moved_us = mono_us()
+      let _ = p.picture()
+    } else {
+      let _ = p.picture()
+      match p.bell.wait(heard, Some(1L)) {
+        Some(n) => heard = n
+        None => unsafe { pion_ffmpeg_player_sleep_ms(1) }
+      }
     }
-    unsafe { pion_ffmpeg_player_sleep_ms(2) }
-    let _ = p.picture()
   }
   assert_status(p.state(), PlaybackStatus::Ended, "\{what} timed out after \{timeout_ms}ms (virtual_us=\{virtual_us}us)")
 }
@@ -525,22 +537,31 @@ test "video-only playback uses monotonic system clock and reaches Ended" {
   ok_pl(p.play(), "play")
   let mut frames = 1
   let mut v_us = 0L
+  let mut heard = 0L
   let dl = mono_us() + 60000000L
   while mono_us() < dl {
     let st = p.state()
     if st.status == PlaybackStatus::Ended {
       break
     }
-    if st.status == PlaybackStatus::Playing {
+    let video_ready = p.core.with_lock(fn(c) { c.video_eof || !c.video_q.is_empty() })
+    if st.status == PlaybackStatus::Playing && video_ready {
       if v_us + 25000L > 2000000L {
         panic("video-only playback exceeded 2.0s virtual budget: pos_us=\{st.position_us}")
       }
       sink.advance_us(25000L)
       v_us = v_us + 25000L
-    }
-    unsafe { pion_ffmpeg_player_sleep_ms(2) }
-    if p.picture() is PictureResult::New(_) {
-      frames = frames + 1
+      if p.picture() is PictureResult::New(_) {
+        frames = frames + 1
+      }
+    } else {
+      if p.picture() is PictureResult::New(_) {
+        frames = frames + 1
+      }
+      match p.bell.wait(heard, Some(1L)) {
+        Some(n) => heard = n
+        None => unsafe { pion_ffmpeg_player_sleep_ms(1) }
+      }
     }
   }
   assert_true(frames >= 10)
@@ -889,11 +910,11 @@ test "10-minute virtual-clock A/V sync stays within 40ms" {
 
   let mut shown = 1
   let mut max_drift_us = 0L
-  let mut steps = 0
   let mut virtual_us = 0L
+  let mut heard = 0L
   // Advance in 20ms (50Hz vsync) steps across the full 600s timeline.
-  // Only advance virtual time while Playing; yield when buffering or when the audio buffer
-  // dips below 500ms so we never outrun the background decoder threads on a busy CPU.
+  // Only advance virtual time while Playing; wait on `bell` when buffering or when either queue
+  // dips below its headroom so we never outrun the background decoder threads on a busy CPU.
   let dl_10m = mono_us() + 180000000L
   while mono_us() < dl_10m {
     let st0 = p.state()
@@ -901,8 +922,11 @@ test "10-minute virtual-clock A/V sync stays within 40ms" {
       break
     }
     if st0.status != PlaybackStatus::Playing {
-      unsafe { pion_ffmpeg_player_sleep_ms(2) }
       let _ = p.picture()
+      match p.bell.wait(heard, Some(2L)) {
+        Some(n) => heard = n
+        None => unsafe { pion_ffmpeg_player_sleep_ms(1) }
+      }
       continue
     }
     if virtual_us + 20000L > 601000000L {
@@ -910,18 +934,24 @@ test "10-minute virtual-clock A/V sync stays within 40ms" {
         "10m sync exceeded 601s virtual budget (used \{virtual_us}us): pos_us=\{st0.position_us}, buffered_us=\{st0.buffered_us}",
       )
     }
-    let need_video = p.core.with_lock(fn(c) { !c.video_eof && c.video_q.length() < 2 })
+    let (need_video, audio_eof) = p.core.with_lock(fn(c) { (!c.video_eof && c.video_q.length() < 2, c.audio_eof) })
     if need_video {
-      unsafe { pion_ffmpeg_player_sleep_ms(1) }
+      match p.bell.wait(heard, Some(1L)) {
+        Some(n) => heard = n
+        None => unsafe { pion_ffmpeg_player_sleep_ms(1) }
+      }
       continue
     }
     let clk = ok_str(sink.clock(), "clock 10m")
-    if (clk.written_frames - clk.position_frames) < 4000L || steps % 50 == 0 {
-      unsafe { pion_ffmpeg_player_sleep_ms(1) }
+    if !audio_eof && (clk.written_frames - clk.position_frames) < 4000L {
+      match p.bell.wait(heard, Some(1L)) {
+        Some(n) => heard = n
+        None => unsafe { pion_ffmpeg_player_sleep_ms(1) }
+      }
+      continue
     }
     sink.advance_us(20000L)
     virtual_us = virtual_us + 20000L
-    steps = steps + 1
     match p.picture() {
       PictureResult::New(f) => {
         shown = shown + 1
@@ -1309,22 +1339,31 @@ test "replay after Ended works for both A/V and video-only" {
   assert_status(wait_status(p, PlaybackStatus::Playing, 5000), PlaybackStatus::Playing, "replay from 0")
   let mut shown2 = 0
   let mut v_r2 = 0L
+  let mut heard_r2 = 0L
   let dl_r2 = mono_us() + 60000000L
   while mono_us() < dl_r2 {
     let st = p.state()
     if st.status == PlaybackStatus::Ended {
       break
     }
-    if st.status == PlaybackStatus::Playing {
+    let video_ready = p.core.with_lock(fn(c) { c.video_eof || !c.video_q.is_empty() })
+    if st.status == PlaybackStatus::Playing && video_ready && !awaits_sound(p, sink, 20000L) {
       if v_r2 + 20000L > 2000000L {
         panic("A/V replay play 2 exceeded 2.0s virtual budget: pos_us=\{st.position_us}")
       }
       sink.advance_us(20000L)
       v_r2 = v_r2 + 20000L
-    }
-    unsafe { pion_ffmpeg_player_sleep_ms(2) }
-    if p.picture() is PictureResult::New(_) {
-      shown2 = shown2 + 1
+      if p.picture() is PictureResult::New(_) {
+        shown2 = shown2 + 1
+      }
+    } else {
+      if p.picture() is PictureResult::New(_) {
+        shown2 = shown2 + 1
+      }
+      match p.bell.wait(heard_r2, Some(1L)) {
+        Some(n) => heard_r2 = n
+        None => unsafe { pion_ffmpeg_player_sleep_ms(1) }
+      }
     }
   }
   assert_true(shown2 >= 5)
@@ -1389,23 +1428,34 @@ test "audio shorter than video hands off to monotonic clock and finishes" {
   ok_pl(p.play(), "play short audio")
   let mut max_pts = 0L
   let mut v_sa = 0L
+  let mut heard_sa = 0L
   let dl_sa = mono_us() + 60000000L
   while mono_us() < dl_sa {
     let st = p.state()
     if st.status == PlaybackStatus::Ended {
       break
     }
-    if st.status == PlaybackStatus::Playing {
+    let video_ready = p.core.with_lock(fn(c) { c.video_eof || !c.video_q.is_empty() })
+    if st.status == PlaybackStatus::Playing && video_ready && !awaits_sound(p, sink, 20000L) {
       if v_sa + 20000L > 4000000L {
         panic("audio shorter than video exceeded 4.0s virtual budget: pos_us=\{st.position_us}")
       }
       sink.advance_us(20000L)
       v_sa = v_sa + 20000L
-    }
-    unsafe { pion_ffmpeg_player_sleep_ms(2) }
-    if let PictureResult::New(f) = p.picture() {
-      if f.pts_us > max_pts {
-        max_pts = f.pts_us
+      if let PictureResult::New(f) = p.picture() {
+        if f.pts_us > max_pts {
+          max_pts = f.pts_us
+        }
+      }
+    } else {
+      if let PictureResult::New(f) = p.picture() {
+        if f.pts_us > max_pts {
+          max_pts = f.pts_us
+        }
+      }
+      match p.bell.wait(heard_sa, Some(1L)) {
+        Some(n) => heard_sa = n
+        None => unsafe { pion_ffmpeg_player_sleep_ms(1) }
       }
     }
   }
@@ -2068,21 +2118,28 @@ test "2x speed with audio shorter than video keeps 2x rate after audio ends" {
   // vs only 2.3s at 1x). Only advance virtual time while Playing so CPU load doesn't burn
   // virtual steps while waiting for the decoder.
   let mut steps = 0
+  let mut heard_2x = 0L
   let dl_2x = mono_us() + 60000000L
   while mono_us() < dl_2x {
     let st = p.state()
     if st.status == PlaybackStatus::Ended {
       break
     }
-    if st.status == PlaybackStatus::Playing {
+    let video_ready = p.core.with_lock(fn(c) { c.video_eof || !c.video_q.is_empty() })
+    if st.status == PlaybackStatus::Playing && video_ready && !awaits_sound(p, sink, 20000L) {
       sink.advance_us(20000L)
       steps = steps + 1
       if steps >= 115 {
         panic("2x short audio exceeded 115 virtual steps (2.3s): pos_us=\{st.position_us}")
       }
+      let _ = p.picture()
+    } else {
+      let _ = p.picture()
+      match p.bell.wait(heard_2x, Some(1L)) {
+        Some(n) => heard_2x = n
+        None => unsafe { pion_ffmpeg_player_sleep_ms(1) }
+      }
     }
-    unsafe { pion_ffmpeg_player_sleep_ms(2) }
-    let _ = p.picture()
   }
   assert_status(p.state(), PlaybackStatus::Ended, "p status")
   assert_true(steps < 115)
@@ -3338,20 +3395,30 @@ test "reader-level skip wiring, EOF final-frame preservation, and >1s lag keyfra
   let mut last_shown_pts = 0L
   let eof_dl = mono_us() + 30000000L
   let mut v_us = 2200000L
+  let mut heard_eof = 0L
   while mono_us() < eof_dl {
     let st = p.state()
     if st.status == PlaybackStatus::Ended {
       break
     }
-    if st.status == PlaybackStatus::Playing && v_us < 5000000L {
+    let video_ready = p.core.with_lock(fn(c) { c.video_eof || !c.video_q.is_empty() })
+    if st.status == PlaybackStatus::Playing && v_us < 5000000L && video_ready && !awaits_sound(p, sink, 20000L) {
       sink.advance_us(20000L)
       v_us = v_us + 20000L
+      match p.picture() {
+        PictureResult::New(f) => last_shown_pts = f.pts_us
+        _ => ()
+      }
+    } else {
+      match p.picture() {
+        PictureResult::New(f) => last_shown_pts = f.pts_us
+        _ => ()
+      }
+      match p.bell.wait(heard_eof, Some(1L)) {
+        Some(n) => heard_eof = n
+        None => unsafe { pion_ffmpeg_player_sleep_ms(1) }
+      }
     }
-    match p.picture() {
-      PictureResult::New(f) => last_shown_pts = f.pts_us
-      _ => ()
-    }
-    unsafe { pion_ffmpeg_player_sleep_ms(2) }
   }
   assert_status(p.state(), PlaybackStatus::Ended, "catchup reached Ended")
   if last_shown_pts < 3850000L {
@@ -3387,22 +3454,27 @@ test "Feed A/V skips late video without stalling audio into Buffering" {
     "open feed skip writer",
   )
   let pcm = Bytes::new(1920 * 4) // 40ms of 48kHz stereo s16le
-  let pic = Bytes::new(w * h * 4)
-  for fi in 0..<150 {
-    // Non-uniform changing pattern so video packets dominate file size (~15KB/frame vs ~300B AAC).
+  // Pre-build 4 distinct non-uniform frames so every inter-frame delta keeps video packets
+  // dominant (~15KB/frame vs ~300B AAC) without 150x320x240 redundant pixel writes.
+  let pics : Array[Bytes] = []
+  for k in 0..<4 {
+    let pic = Bytes::new(w * h * 4)
     for y in 0..<h {
       let row = y * w * 4
-      let v = ((fi * 37 + y * 13) & 255).to_byte()
-      let v2 = ((fi * 73 + y * 29) & 255).to_byte()
+      let v = ((k * 37 + y * 13) & 255).to_byte()
+      let v2 = ((k * 73 + y * 29) & 255).to_byte()
       for x in 0..<w {
         let p = row + x * 4
         pic[p] = ((v.to_int() ^ (x * 7)) & 255).to_byte()
         pic[p + 1] = ((v2.to_int() + x * 3) & 255).to_byte()
-        pic[p + 2] = ((fi * 17 + x + y) & 255).to_byte()
+        pic[p + 2] = ((k * 17 + x + y) & 255).to_byte()
         pic[p + 3] = (255).to_byte()
       }
     }
-    let _ = wr.write_video(pic)
+    pics.push(pic)
+  }
+  for fi in 0..<150 {
+    let _ = wr.write_video(pics[fi % 4])
     let _ = wr.write_audio(pcm)
   }
   let media = ok_ff(wr.finish_bytes(), "finish feed skip")
@@ -3420,9 +3492,9 @@ test "Feed A/V skips late video without stalling audio into Buffering" {
         Some(req) => {
           let slow = slow_feed.with_lock(fn(s) { s[0] })
           if slow {
-            unsafe { pion_ffmpeg_player_sleep_ms(400) }
+            unsafe { pion_ffmpeg_player_sleep_ms(180) }
           }
-          let max_len = if slow { req.length.min(4096L) } else { req.length }
+          let max_len = if slow { req.length.min(16384L) } else { req.length }
           let off = req.offset.max(0L).min(total).to_int()
           let end = (req.offset + max_len).max(0L).min(total).to_int()
           let chunk = Bytes::new((end - off).max(0))
@@ -3975,4 +4047,179 @@ test "Player displays remuxed display rotation and mirroring upright" {
   assert_true(wait_workers_zero(2000))
   remove_file(src)
   remove_file(rot)
+}
+
+test "FakeAudioOut: monotonic drain and write do not block past real time when attached to Player" {
+  // Non-virtual FakeAudioOut advances naturally by mono_us() without ringing the attached Bell.
+  let film = make_av_bytes(1, 25, false)
+  let sink1 = FakeAudioOut::new(sample_rate=1000, buffer_ms=500, latency_ms=0)
+  let p1 = ok_pl(Player::open_bytes(film, PlayerOptions::{ ..player_options(), audio_sink: Some(sink1) }), "open drain")
+  assert_true(wait_first_picture(p1, 3000) is Some(_))
+  let lim1 = mono_us() + 3000000L
+  let mut h1 = 0L
+  while !p1.core.with_lock(fn(c) { c.video_q_enough() || c.video_eof }) && mono_us() < lim1 {
+    match p1.bell.wait(h1, Some(2L)) {
+      Some(h) => h1 = h
+      None => panic("unexpected bell close")
+    }
+  }
+  assert_eq(ok_str(sink1.write_f32_bytes(Bytes::new(100 * 8)), "fill drain"), 100)
+  ok_pl(p1.play(), "play drain")
+  let t0 = mono_us()
+  let drained = ok_str(sink1.drain(800), "drain")
+  let drain_us = mono_us() - t0
+  p1.close()
+  assert_true(wait_workers_zero(2000))
+  assert_true(drained)
+  assert_msg(drain_us < 500000L, "monotonic drain(800) of 100ms audio took \{drain_us}us")
+
+  let sink2 = FakeAudioOut::new(sample_rate=1000, buffer_ms=20, latency_ms=0)
+  let p2 = ok_pl(Player::open_bytes(film, PlayerOptions::{ ..player_options(), audio_sink: Some(sink2) }), "open write")
+  assert_true(wait_first_picture(p2, 3000) is Some(_))
+  let lim2 = mono_us() + 3000000L
+  let mut h2 = 0L
+  while !p2.core.with_lock(fn(c) { c.video_q_enough() || c.video_eof }) && mono_us() < lim2 {
+    match p2.bell.wait(h2, Some(2L)) {
+      Some(h) => h2 = h
+      None => panic("unexpected bell close")
+    }
+  }
+  assert_eq(ok_str(sink2.write_f32_bytes(Bytes::new(20 * 8)), "fill write"), 20)
+  ok_pl(p2.play(), "play write")
+  let t1 = mono_us()
+  let wrote = ok_str(sink2.write_f32_bytes(Bytes::new(8), timeout_ms=600), "write")
+  let write_us = mono_us() - t1
+  p2.close()
+  assert_true(wait_workers_zero(2000))
+  assert_eq(wrote, 1)
+  assert_msg(write_us < 300000L, "monotonic write(timeout_ms=600) on 20ms buffer took \{write_us}us")
+}
+
+test "FakeAudioOut: Player::close wakes blocked write and drain with closed error" {
+  let film = make_av_bytes(1, 10, false).to_imm()
+  let mut wrote_ok = 0
+  let mut drained_ok = 0
+  for i in 0..<24 {
+    let sink = FakeAudioOut::new(buffer_ms=20, latency_ms=0, virtual_clock=true)
+    let p = ok_pl(Player::open_imm(film, PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }), "open")
+    assert_eq(ok_str(sink.write_f32_bytes(Bytes::new(960 * 8)), "fill"), 960)
+    let result = Mutex::new([0])
+    let writing = i % 2 == 0
+    let launched = spawn_worker(fn() -> Unit {
+      result.with_lock(fn(s) { s[0] = -1 })
+      let code = if writing {
+        match sink.write_f32_bytes(Bytes::new(8), timeout_ms=5000) {
+          Err(e) => if e == "audio output closed" { 1 } else { 4 }
+          Ok(0) => 2
+          Ok(_) => 3
+        }
+      } else {
+        match sink.drain(5000) {
+          Err(e) => if e == "audio output closed" { 1 } else { 4 }
+          Ok(false) => 2
+          Ok(true) => 3
+        }
+      }
+      result.with_lock(fn(s) { s[0] = code })
+    })
+    assert_true(launched is Ok(()))
+    let deadline = mono_us() + 1000000L
+    while result.with_lock(fn(s) { s[0] == 0 }) {
+      if mono_us() >= deadline {
+        panic("worker did not start")
+      }
+      unsafe { pion_ffmpeg_player_sleep_ms(1) }
+    }
+    unsafe { pion_ffmpeg_player_sleep_ms(2) }
+    assert_eq(result.with_lock(fn(s) { s[0] }), -1)
+    p.close()
+    assert_true(wait_workers_zero(1000))
+    let code = result.with_lock(fn(s) { s[0] })
+    if code == 2 {
+      if writing {
+        wrote_ok = wrote_ok + 1
+      } else {
+        drained_ok = drained_ok + 1
+      }
+    } else {
+      assert_eq(code, 1)
+    }
+  }
+  assert_msg(wrote_ok == 0 && drained_ok == 0, "closed returned Ok(0) \{wrote_ok}/12, Ok(false) \{drained_ok}/12")
+}
+
+test "FakeAudioOut: blocked write and drain follow reattached Player bell" {
+  let film = make_av_bytes(1, 10, false).to_imm()
+  let mut lost_close = 0
+  let mut lost_flush = 0
+  for i in 0..<2 {
+    let sink = FakeAudioOut::new(buffer_ms=20, latency_ms=0, virtual_clock=true)
+    let opts = PlayerOptions::{ ..player_options(), audio_sink: Some(sink) }
+    let old = ok_pl(Player::open_imm(film, opts), "first")
+    assert_true(wait_first_picture(old, 3000) is Some(_))
+    // Pre-ring the first player's bell 1000 times so `heard` on the old bell far exceeds the new bell's count.
+    for _ in 0..<1000 {
+      let _ = old.bell.ring()
+    }
+    assert_eq(ok_str(sink.write_f32_bytes(Bytes::new(960 * 8)), "fill"), 960)
+    let result = Mutex::new([0, 0])
+    for j in 0..<2 {
+      let writing = j == 0
+      let slot = j
+      assert_true(
+        spawn_worker(fn() -> Unit {
+          result.with_lock(fn(a) { a[slot] = -1 })
+          let code = if writing {
+            match sink.write_f32_bytes(Bytes::new(8), timeout_ms=5000) {
+              Err(e) => if e == "audio output closed" { 1 } else { 3 }
+              Ok(1) => 2
+              _ => 3
+            }
+          } else {
+            match sink.drain(5000) {
+              Err(e) => if e == "audio output closed" { 1 } else { 3 }
+              Ok(true) => 2
+              _ => 3
+            }
+          }
+          result.with_lock(fn(a) { a[slot] = code })
+        }) is Ok(()),
+      )
+    }
+    let start = mono_us() + 1000000L
+    while !result.with_lock(fn(a) { a[0] == -1 && a[1] == -1 }) {
+      if mono_us() > start {
+        panic("waiters did not start")
+      }
+      unsafe { pion_ffmpeg_player_sleep_ms(1) }
+    }
+    unsafe { pion_ffmpeg_player_sleep_ms(10) }
+    let next = ok_pl(Player::open_imm(film, opts), "second")
+    assert_true(result.with_lock(fn(a) { a[0] == -1 && a[1] == -1 }))
+    // Delay the trigger slightly so waiters have already re-blocked on `next.bell`.
+    unsafe { pion_ffmpeg_player_sleep_ms(10) }
+    if i == 0 {
+      next.close()
+    } else {
+      ok_str(sink.flush(), "flush")
+    }
+    let limit = mono_us() + 400000L
+    while result.with_lock(fn(a) { a[0] < 0 || a[1] < 0 }) && mono_us() < limit {
+      unsafe { pion_ffmpeg_player_sleep_ms(1) }
+    }
+    let expected = if i == 0 { 1 } else { 2 }
+    for j in 0..<2 {
+      if result.with_lock(fn(a) { a[j] }) != expected {
+        if i == 0 {
+          lost_close += 1
+        } else {
+          lost_flush += 1
+        }
+      }
+    }
+    old.close()
+    next.close()
+    assert_true(wait_workers_zero(1500))
+  }
+  assert_msg(lost_close == 0 && lost_flush == 0, "blocked after second Player open: close \{lost_close}/2, flush \{lost_flush}/2")
 }

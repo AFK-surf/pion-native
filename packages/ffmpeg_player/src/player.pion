@@ -1131,7 +1131,11 @@ fn write_pcm_all(
       return false
     }
     let slice = if off == 0 { pcm } else { pcm.slice(off, pcm.length()) }
-    match sink.write_f32_bytes(slice, timeout_ms = 10) {
+    let write_res = match sink {
+      AudioSink::Fake(f) => f.write_f32_bytes(slice, timeout_ms = 0)
+      _ => sink.write_f32_bytes(slice, timeout_ms = 10)
+    }
+    match write_res {
       Ok(n) => {
         if n > 0 {
           off = off + n * frame_bytes
@@ -1141,7 +1145,16 @@ fn write_pcm_all(
             None => return false
           }
         } else {
-          unsafe { pion_ffmpeg_player_sleep_ms(5) }
+          match sink {
+            AudioSink::Fake(f) => {
+              let wait_ms = if f.is_virtual_clock() { 25L } else { 2L }
+              match bell.wait(heard, Some(wait_ms)) {
+                Some(h) => heard = h
+                None => return false
+              }
+            }
+            _ => unsafe { pion_ffmpeg_player_sleep_ms(5) }
+          }
         }
       }
       Err(msg) => {
@@ -1617,6 +1630,8 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
         let woke = core.with_lock(fn(c) {
           if !c.closed && c.seek_gen == my_seek_gen {
             let was_seeking = c.is_seeking()
+            let was_empty = c.video_q.is_empty()
+            let was_enough = c.video_q_enough()
             if skipped_n + jump_dropped > 0L {
               c.dropped_frames = c.dropped_frames + skipped_n + jump_dropped
             }
@@ -1634,6 +1649,7 @@ fn video_worker_loop(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : ffm
               c.sync_sink_paused(sink)
               return true
             }
+            return was_empty || (!was_enough && c.video_q_enough())
           } else {
             qvf.discard()
           }
@@ -2478,8 +2494,10 @@ fn combined_feed_worker(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : 
         if qvf.duration_us > 0L {
           last_frame_dur_us = qvf.duration_us
         }
-        core.with_lock(fn(c) {
+        let woke = core.with_lock(fn(c) {
           if !c.closed && c.seek_gen == my_seek_gen {
+            let was_empty = c.video_q.is_empty()
+            let was_enough = c.video_q_enough()
             if skipped_n > 0L {
               c.dropped_frames = c.dropped_frames + skipped_n
             }
@@ -2491,10 +2509,15 @@ fn combined_feed_worker(core : Mutex[PlayerCore], bell : ffmpeg::Bell, reader : 
             c.video_last_pts_us = qvf.pts_us
             c.video_last_end_us = qvf.pts_us + qvf.duration_us.max(0L)
             c.recordings.picture = recording
+            return was_empty || (!was_enough && c.video_q_enough())
           } else {
             qvf.discard()
           }
+          false
         })
+        if woke {
+          let _ = bell.ring()
+        }
       }
       Ok(Some(Next::Sound(af))) => {
         let qaf = QueuedAudio::from_frame(af, my_seek_gen, recording, track_gen = my_track_gen)
@@ -2672,8 +2695,10 @@ fn combined_stream_worker(
         if qvf.duration_us > 0L {
           last_frame_dur_us = qvf.duration_us
         }
-        core.with_lock(fn(c) {
+        let woke = core.with_lock(fn(c) {
           if !c.closed && c.seek_gen == my_seek_gen {
+            let was_empty = c.video_q.is_empty()
+            let was_enough = c.video_q_enough()
             if skipped_n > 0L {
               c.dropped_frames = c.dropped_frames + skipped_n
             }
@@ -2681,8 +2706,13 @@ fn combined_stream_worker(
             c.work_us = work.us
             c.video_last_pts_us = qvf.pts_us
             c.video_last_end_us = qvf.pts_us + qvf.duration_us.max(0L)
+            return was_empty || (!was_enough && c.video_q_enough())
           }
+          false
         })
+        if woke {
+          let _ = bell.ring()
+        }
       }
       Ok(Some(ffmpeg::Frame::Audio(af))) => {
         let qaf = QueuedAudio::from_frame(af, my_seek_gen, 0L)
@@ -3141,6 +3171,7 @@ fn open_dual_source(source : PlayerSource, options : PlayerOptions) -> Result[Pl
       return Err(PlayerError::Media(e))
     }
   }
+  sink.attach_bell(bell)
 
   let single = has_video && may_join_recordings(info.format)
 
@@ -3422,6 +3453,7 @@ fn open_feed_with_budget(feed : ffmpeg::Feed, options : PlayerOptions, packet_by
       return Err(PlayerError::Media(e))
     }
   }
+  sink.attach_bell(bell)
   let t0 = sink.now_us()
   let core = Mutex::new(PlayerCore::{
     source: PlayerSource::Feed(feed),
@@ -3526,6 +3558,7 @@ pub fn Player::open_stream(
       return Err(PlayerError::Media(e))
     }
   }
+  sink.attach_bell(bell)
   let t0 = sink.now_us()
   let core = Mutex::new(PlayerCore::{
     source: PlayerSource::Stream,

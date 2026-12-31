@@ -6,6 +6,13 @@ int32_t pion_aio_test_hold(int32_t kind, _Atomic int32_t *has), pion_aio_test_lo
 void pion_aio_test_lock_unlisted(void), pion_aio_test_lock_backwards(void), pion_aio_test_lock_says(void);
 void pion_aio_test_as_child(int32_t yes);
 int32_t pion_aio_test_unlike(int64_t h, int64_t fresh), pion_aio_test_batches(int64_t h);
+/* A `fork` takes a Mac of CI 0.05 to 0.1 s of a processor with AddressSanitizer and 0.3 to 0.5 s with ThreadSanitizer, even while the
+ * program is small, and nothing else there gets on while three programs are at it. And with the latter nobody can wait in the child. */
+#ifdef __SANITIZE_THREAD__
+#define FORKS(all, some) 1
+#else
+#define FORKS(all, some) TIMES(all, some)
+#endif
 /* The child ends well, or this test does not. One that stands still ends by its alarm, and one whose only thread ended somewhere else with 0. */
 enum { WENT_WELL = 17 };
 static void child_does(pid_t child, void (*f)(void)) {
@@ -18,10 +25,11 @@ static void child_does(pid_t child, void (*f)(void)) {
   CHECK(waitpid(child, &how, 0) == child);
   IS(WIFEXITED(how) ? WEXITSTATUS(how) : -how, WENT_WELL);
 }
-/* The same in a child of the child, before that one does it: Pion's `std/proc` starts what is to outlive the program that way. */
+/* The same in a child of the child, before that one does it: Pion's `std/proc` starts what is to outlive the program that way. Not
+ * with ThreadSanitizer, which compares what threads do: the child has one, so it would say nothing there. */
 static void (*g_does)(void);
 static void twice(void) {
-  child_does(forks(), g_does);
+  if (!TSAN) child_does(forks(), g_does);
   g_does();
 }
 static void fork_does(void (*first)(void), void (*f)(void)) {
@@ -349,7 +357,7 @@ static int forks_there(int64_t io, int open) {
     IS(pion_aio_shutdown(as), 0);
   }
   g_worn = io;
-  child = forks(); /* what it does there can the child of the child, too */
+  child = TSAN ? 0 : forks(); /* what it does there can the child of the child, too */
   g_worn = 0;
   if (child) child_does(child, NULL);
   else alarm(20);
@@ -1992,13 +2000,6 @@ static void both_have(int parent, int child) {
   goes_now(s);
   IS(pion_aio_shutdown(g_ours.io), 0);
 }
-/* A `fork` takes a Mac of CI 0.03 s with AddressSanitizer and 0.2 s with ThreadSanitizer, even while the program is small. And with
- * the latter nobody can wait in the child. */
-#ifdef __SANITIZE_THREAD__
-#define FORKS(all, some) 1
-#else
-#define FORKS(all, some) TIMES(all, some)
-#endif
 static void test_fork_open(void) {
   int its = g_mode == PION_AIO_FIBERS ? AS_TASKS : BY_CALLS;
   const int cases[][2] = { /* who waits in the parent, and who in the child */

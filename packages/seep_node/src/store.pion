@@ -103,6 +103,14 @@ fn NodeStore::check_version(self : NodeStore) -> Result[Bool, NodeError] {
   ))
 }
 
+fn NodeStore::has_required_tables(self : NodeStore) -> Result[Bool, NodeError] {
+  let tables = self.count(
+    "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('versions', 'ctx', 'blobs', 'stages');",
+    sqlite::Params::new(),
+  )?
+  Ok(tables == 4L)
+}
+
 ///| The integer that a query for one value returns.
 fn NodeStore::count(self : NodeStore, sql : String, params : sqlite::Params) -> Result[Int64, NodeError] {
   let stmt = sq(self.db.prepare(sql))?
@@ -129,6 +137,20 @@ fn NodeStore::init_schema(self : NodeStore) -> Result[Unit, NodeError] {
   }, sq_err)
 }
 
+fn NodeStore::verify_existing_schema(self : NodeStore) -> Result[Unit, NodeError] {
+  if self.check_version()? {
+    return Err(NodeError::Invalid("the store is empty or uninitialized"))
+  }
+  if !self.has_required_tables()? {
+    return Err(NodeError::Invalid("the store is missing required seep_node tables"))
+  }
+  sq(self.db.exec_all("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;"))?
+  if sq(self.db.pragma_int("synchronous"))? != 2L {
+    return Err(NodeError::Sqlite("synchronous=FULL was refused"))
+  }
+  Ok(())
+}
+
 ///| Wrap an open connection, which is closed again if it cannot be used.
 fn NodeStore::from_db(db : sqlite::Db) -> Result[NodeStore, NodeError] {
   let store = NodeStore::{ db }
@@ -141,10 +163,29 @@ fn NodeStore::from_db(db : sqlite::Db) -> Result[NodeStore, NodeError] {
   }
 }
 
+///| Wrap an open connection for an existing initialized store; closed again if unusable.
+fn NodeStore::from_existing_db(db : sqlite::Db) -> Result[NodeStore, NodeError] {
+  let store = NodeStore::{ db }
+  match store.verify_existing_schema() {
+    Ok(_) => Ok(store)
+    Err(e) => {
+      let _ = db.close()
+      Err(e)
+    }
+  }
+}
+
 ///| Open a durable file-backed SQLite store at `path` with `WAL + synchronous=FULL`.
 ///| A database of another schema version is refused and left as it is.
 pub fn NodeStore::open(path : String) -> Result[NodeStore, NodeError] {
   NodeStore::from_db(sq(sqlite::Db::open(path))?)
+}
+
+///| Open an existing, already-initialized durable SQLite store at `path` without `OPEN_CREATE`.
+///| Missing files, empty files, unsupported schema versions, and stores missing required tables
+///| are refused fail-closed without creating any files or modifying the database.
+pub fn NodeStore::open_existing(path : String) -> Result[NodeStore, NodeError] {
+  NodeStore::from_existing_db(sq(sqlite::Db::open_existing(path))?)
 }
 
 ///| Open an in-memory SQLite store (useful for ephemeral or unit tests).

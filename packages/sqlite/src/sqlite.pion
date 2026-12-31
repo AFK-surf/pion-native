@@ -201,6 +201,10 @@ pub fn default_open_flags() -> Int {
   OPEN_READWRITE | OPEN_CREATE | OPEN_FULLMUTEX
 }
 
+pub fn existing_open_flags() -> Int {
+  OPEN_READWRITE | OPEN_FULLMUTEX
+}
+
 pub fn is_valid_checkpoint_mode(mode : Int) -> Bool {
   mode >= CKPT_PASSIVE && mode <= CKPT_TRUNCATE
 }
@@ -295,6 +299,15 @@ pub fn Db::open_with_flags(
 
 pub fn Db::open(path : String, busy_timeout_ms : Int = 5000) -> Result[Db, SqliteError] {
   Db::open_with_flags(path, default_open_flags(), busy_timeout_ms=busy_timeout_ms)
+}
+
+/// Open an existing SQLite database at `path` for reading and writing without `OPEN_CREATE`.
+/// Returns `Err` when `path` does not exist, without creating the database or sidecar files.
+pub fn Db::open_existing(path : String, busy_timeout_ms : Int = 5000) -> Result[Db, SqliteError] {
+  if path.length() == 0 {
+    return Err(SqliteError::{ code: SQLITE_CANTOPEN, message: "path must not be empty" })
+  }
+  Db::open_with_flags(path, existing_open_flags(), busy_timeout_ms=busy_timeout_ms)
 }
 
 pub fn Db::open_in_memory(busy_timeout_ms : Int = 5000) -> Result[Db, SqliteError] {

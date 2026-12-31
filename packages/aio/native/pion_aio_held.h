@@ -191,20 +191,11 @@ int32_t pion_aio_test_ring_told(void) {
 static void old_ring_clean(helm *h) {
   if (h->old_ring.fd < 0) return;
   int saved = errno;
-  pthread_mutex_lock(&g_watch_lock);
   ring r = h->old_ring;
-  int32_t ops = h->old_ops;
-  h->old_ring.fd = -1;
-  h->old_ops = 0;
-  for (helm **at = &g_old_rings; *at; at = &(*at)->old_next)
-    if (*at == h) { *at = h->old_next; h->old_next = NULL; break; }
-  pthread_mutex_unlock(&g_watch_lock);
-  if (r.fd >= 0) {
-    ring_cancel_all(&r, ops);
-    atomic_fetch_sub(&g_rings_left, 1);
-    if (!r.broken) ring_keep(&r, -1, 0);
-    else ring_close(&r);
-  }
+  h->old_ring = (ring){.fd = -1};
+  ring_cancel_all(&r, h->old_ops);
+  atomic_fetch_sub(&g_rings_left, 1);
+  ring_keep(&r, -1, 0);
   errno = saved;
 }
 #else
@@ -411,8 +402,6 @@ static int helm_takes(const sched *whose, int64_t call, int needs_ring) {
       if (!was) say_last("aio: io_uring takeover without owner\n");
 #endif
       was->old_ring = s->r;
-      was->old_next = g_old_rings;
-      g_old_rings = was;
       atomic_fetch_add(&g_rings_left, 1);
       was->old_ops = ring_drain_taken(s, &was->old_ring);
       s->r = new_r;

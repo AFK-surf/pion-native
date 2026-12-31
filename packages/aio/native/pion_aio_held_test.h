@@ -3330,6 +3330,17 @@ static void test_held_ring_reuse(void) {
   IS(pion_aio_test_rings_kept(), 0);
 }
 
+/* The held one itself may fork, while its ring lies there until it comes back. In the child that is closed with the others, and so there is none to be cleaned. */
+static void ring_fork_body(int64_t io, void *arg) {
+  (void)arg;
+  IS(pion_aio_group_enter(io), 0);
+  IS(pion_aio_sleep(io, 1), 0);
+  until_alone();
+  child_does(forks(), child_of_held);
+  pion_aio_group_exit();
+}
+static void test_held_ring_fork(void) { run_on_hired_ring(1, ring_fork_body, NULL); }
+
 /* With no descriptor left whoever is called gets no ring, and the tasks stay where they are. That is tried again and again, but no more often than where the
  * system has no thread, and the kernel is not asked for a ring: it would make all of it for nothing. With one again they go on elsewhere. This one computes itself,
  * as in `ring_reuse_body`: a task that it starts may go to the thread that opened the first group, and nobody takes that one over. */
@@ -3663,6 +3674,7 @@ static void test_held_ring(void) {
   RUN(test_held_ring_overflow());
   RUN(test_held_ring_pending_cqes());
   RUN(test_held_ring_reuse());
+  RUN(test_held_ring_fork());
   RUN(test_held_ring_no_fd());
   RUN(test_held_ring_direct_io());
   RUN(test_held_auto_epoll());

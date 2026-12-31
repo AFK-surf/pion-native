@@ -69,7 +69,7 @@ static kept *kept_take(kept **at) {
 }
 static void kept_close(kept **at) {
   kept *x = kept_take(at);
-  ring_close(&x->r);
+  ring_out(&x->r);
   if (x->wake_fd >= 0) close(x->wake_fd);
   free(x);
 }
@@ -147,20 +147,13 @@ static void rings_forked(void) {
    * hears. Nobody there uses any of this again (`held_forked`), but who wakes a task that is not there still asks for the bell. */
   for (sched *s = g_watched; s; s = s->next) {
     if (RINGLESS(s)) close(s->set.fd);
-    else ring_close(&s->r);
+    else ring_out(&s->r);
     if (s->aio.fd >= 0) close(s->aio.fd);
     wake_left(s->wake_fd);
     s->wake_fd = -1;
   }
 #ifdef HELD
-  for (helm *h = g_old_rings; h; h = h->old_next) {
-    if (h->old_ring.fd >= 0) {
-      ring_left(&h->old_ring);
-      h->old_ring.fd = -1;
-      h->old_ops = 0;
-    }
-  }
-  g_old_rings = NULL;
+  ring_out(&t_helm.old_ring); /* that of another thread nobody leads to: `open_rings_forked` closes it */
   atomic_store(&g_rings_left, 0);
 #endif
 }

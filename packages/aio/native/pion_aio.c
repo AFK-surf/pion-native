@@ -274,8 +274,8 @@ static _Atomic int32_t g_as_deaf, g_deaf_asked;
 #define AS_DEAF() 0
 #endif
 
-/* So many locks are shared by the lines of all connections (`pion_aio_send.h`), and as many by all that tasks wait for
- * (`pion_aio_waits.h`). Whoever forks takes them all, and ThreadSanitizer knows of no more than 64 that one thread has. */
+/* So many locks are shared by the lines of all connections (`pion_aio_send.h`), as many by all that tasks wait for
+ * (`pion_aio_waits.h`), and as many by those who open a ring. Whoever forks takes them all, and ThreadSanitizer knows of no more than 64 that one thread has. */
 #ifdef __SANITIZE_THREAD__
 #define SHARED_BITS 3
 #else
@@ -701,6 +701,7 @@ typedef struct {
   struct io_uring_cqe *cqes;
   void *map;
   size_t map_len, sqes_len;
+  struct open_ring *own; /* where it stands in `g_open_rings`; NULL: nothing of it is open */
 #ifdef PION_AIO_TESTING
   uint64_t worked; /* the name of the last one of a batch that a thread of the kernel does */
 #endif
@@ -728,7 +729,8 @@ static _Thread_local group *t_holds; /* of a task's thread: the group that waits
  * taken off its count yet; 49: on macOS one that is at a channel is about to wait, since another thread forks; 50: a call has looked whether somebody canceled it, and
  * is about to have what a cancel rings; 51: a thread without tasks was called for a `Mutex`, and is not there yet; 52: on Windows
  * the system does not take a socket, and whoever waits there has not heard of it yet; 53: a file is about to be asked how it is closed;
- * 54: on Windows something is about to be handed to the system to send. What others do right then is what the tests are after. */
+ * 54: on Windows something is about to be handed to the system to send; 56: the kernel has made a ring, which does not stand among those that are open yet.
+ * What others do right then is what the tests are after. */
 static void (*_Atomic g_gap)(int32_t);
 void pion_aio_test_gap(void (*f)(int32_t));
 void pion_aio_test_gap(void (*f)(int32_t)) { atomic_store(&g_gap, f); }
@@ -741,6 +743,9 @@ static void gap(int32_t at) {
 }
 #else
 #define gap(at) ((void)0)
+#endif
+#if defined(FIBERS) || defined(__linux__)
+static pthread_mutex_t g_watch_lock = PTHREAD_MUTEX_INITIALIZER; /* of `stall_watch` and all that it looks at (`pion_aio_fiber.h`), and of the rings that are open */
 #endif
 #ifdef FIBERS
 static void fiber_tell(task *t);
@@ -2908,17 +2913,42 @@ int32_t pion_aio_test_rings_asked(void) { return atomic_load(&g_rings_asked); } 
 #define ROOM(n) (n)
 #endif
 
-static void ring_close(ring *r) {
+/* Every ring that is open: that of a batch, one in which a thread waits, one that is kept, and one that somebody has in hand between these. The child of a
+ * `fork` has to close them all, or the kernel cannot free them as long as it lives. So whoever opens one has one of
+ * `g_setup_locks` until it stands here, and whoever closes one has `g_watch_lock` until it is gone from here. The kernel takes its time to make one: with
+ * `g_watch_lock` nobody waits for that, and as many are made at once as there are threads that need one. */
+typedef struct open_ring {
+  struct open_ring *next, **at;
+  ring r; /* as it was opened */
+} open_ring;
+static open_ring *g_open_rings; /* `g_watch_lock` */
+static mu g_setup_locks[SHARED] = {[0 ... SHARED - 1] = MU_INIT};
+static void ring_shut(ring *r) {
   if (r->sqes) munmap(r->sqes, r->sqes_len);
   if (r->map) munmap(r->map, r->map_len);
   if (r->fd >= 0) close(r->fd);
   memset(r, 0, sizeof *r);
   r->fd = -1;
 }
+/* With `g_watch_lock`. */
+static void ring_out(ring *r) {
+  open_ring *o = r->own;
+  if (!o) return;
+  ring_shut(r);
+  if ((*o->at = o->next)) o->next->at = o->at;
+  free(o);
+}
+static void ring_close(ring *r) {
+  pthread_mutex_lock(&g_watch_lock);
+  ring_out(r);
+  pthread_mutex_unlock(&g_watch_lock);
+}
+/* In the child of a `fork`, behind all that knows where its rings are: those that another thread had in hand. */
+static void open_rings_forked(void) { while (g_open_rings) ring_out(&g_open_rings->r); }
 /* In the child of a `fork`: it is its parent's. For whoever has it here it is broken, and nothing ever ends in it. */
 static void ring_left(ring *r) {
   static unsigned none;
-  ring_close(r);
+  ring_out(r);
   r->sq_head = r->sq_tail = r->cq_head = r->cq_tail = &none;
   r->broken = -EBADF;
 }
@@ -2960,7 +2990,7 @@ static int32_t ring_try(ring *r, unsigned entries, unsigned completions, int use
   if (r->fd < 0) return -errno;
   r->few = (p.features & FEAT_RW_ATTR) != 0;
   r->lends = (p.features & FEAT_MIN_TIMEOUT) != 0;
-  if ((p.features & need) != need) { ring_close(r); return -ENOSYS; }
+  if ((p.features & need) != need) { ring_shut(r); return -ENOSYS; }
   size_t sq = p.sq_off.array + p.sq_entries * sizeof(unsigned), cq = p.cq_off.cqes + p.cq_entries * sizeof *r->cqes;
   r->map_len = sq > cq ? sq : cq;
   r->sqes_len = p.sq_entries * sizeof *r->sqes;
@@ -2969,7 +2999,7 @@ static int32_t ring_try(ring *r, unsigned entries, unsigned completions, int use
   int err = errno;
   if (m != MAP_FAILED) r->map = m;
   if (q != MAP_FAILED) r->sqes = q;
-  if (!r->map || !r->sqes) { ring_close(r); return -err; }
+  if (!r->map || !r->sqes) { ring_shut(r); return -err; }
   r->sq_head = (unsigned *)(void *)(m + p.sq_off.head);
   r->sq_tail = (unsigned *)(void *)(m + p.sq_off.tail);
   r->cq_head = (unsigned *)(void *)(m + p.cq_off.head);
@@ -2986,9 +3016,29 @@ static int32_t ring_try(ring *r, unsigned entries, unsigned completions, int use
 #endif
   return 0;
 }
-static int32_t ring_open(ring *r, unsigned entries, unsigned completions, int use) {
+static int32_t ring_new(ring *r, unsigned entries, unsigned completions, int use) {
+  static _Atomic unsigned turn;
+  open_ring *o = malloc(sizeof *o);
+  if (!o) return -ENOMEM;
+  mu *l = &g_setup_locks[atomic_fetch_add(&turn, 1) % SHARED];
+  mu_lock(l);
   int32_t e = ring_try(r, entries, completions, use);
-  return e < 0 && rings_give_way(-e) ? ring_try(r, entries, completions, use) : e;
+  if (!e) {
+    gap(56);
+    r->own = o;
+    pthread_mutex_lock(&g_watch_lock);
+    *o = (open_ring){.next = g_open_rings, .at = &g_open_rings, .r = *r};
+    if (o->next) o->next->at = &o->next;
+    g_open_rings = o;
+    pthread_mutex_unlock(&g_watch_lock);
+  }
+  mu_unlock(l);
+  if (e) free(o);
+  return e;
+}
+static int32_t ring_open(ring *r, unsigned entries, unsigned completions, int use) {
+  int32_t e = ring_new(r, entries, completions, use);
+  return e < 0 && rings_give_way(-e) ? ring_new(r, entries, completions, use) : e;
 }
 static unsigned ring_ready(ring *r) {
   return atomic_load_explicit((_Atomic unsigned *)r->cq_tail, memory_order_acquire) - *r->cq_head;
@@ -3764,9 +3814,9 @@ static int slots_find(void) { return 0; }
 #ifdef __linux__
 /* For each `Io`, since what is allowed may change; but with hundreds of them in a second it is as when it worked last. */
 static int32_t uring_tried(char *why, size_t cap) {
+  hear_forks();
 #ifdef FIBERS
   static _Atomic int32_t works;
-  hear_forks();
   if (!ring_to_try() && atomic_load(&works)) return 0;
   int32_t e = uring_works(why, cap);
   atomic_store(&works, !e);

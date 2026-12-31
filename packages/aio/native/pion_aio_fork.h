@@ -12,7 +12,8 @@
  * A lock that another thread had just then stays locked there for good, and what it guards may be half done. So whoever forks first
  * takes every lock that threads share, in the order of `g_shared`, and lets go of them behind it, in both processes: it is the same
  * thread there, and macOS allows it to nobody else. What others have noted under these locks is then taken out in the child:
- * threads that rest (`hands_forked`), who waits (`waits_forked`), and what they sleep in (`rings_forked`, `beds_forked`).
+ * threads that rest (`hands_forked`), who waits (`waits_forked`), and what they sleep in (`rings_forked`, `beds_forked`). A ring that another thread
+ * just opens or closes, or has in hand, is in none of that, so all that are open stand in a list of their own (`open_rings_forked`).
  *
  * `g_shared` is the only place where these locks stand, and where their order does: one that is taken while somebody has another
  * comes behind that. A new one has to go in there. One that does not ends the tests where it is first taken (`lock_known`), and so does
@@ -29,8 +30,13 @@
  * operation, and take what the parent waits for. So a batch from before gives an error there. */
 #define KINDS (sizeof g_shared / sizeof *g_shared)
 static const struct { mu *first; size_t n, step; } g_shared[] = {
-#ifdef FIBERS
+#ifdef __linux__
+    {g_setup_locks, SHARED, sizeof *g_setup_locks},
+#endif
+#if defined(FIBERS) || defined(__linux__)
     {&g_watch_lock, 1, sizeof(mu)},
+#endif
+#ifdef FIBERS
 #ifdef __linux__
     {&g_open_lock, 1, sizeof(mu)},
     {&g_area_lock, 1, sizeof(mu)},
@@ -189,6 +195,9 @@ static void fork_child(void) {
   beds_forked();
 #endif
 #endif
+#ifdef __linux__
+  open_rings_forked();
+#endif
   groups_forked();
   fork_after();
 }
@@ -230,7 +239,7 @@ static void lock_known(const void *m, const char *name) {
 }
 /* What this thread has of `g_shared`, the last one at the end. Whoever wants one that stands in front of that goes the other way than
  * a `fork`, and each of the two can wait for the other for ever. */
-static _Thread_local struct { int32_t place; const char *name; } t_has[2 * SHARED + KINDS];
+static _Thread_local struct { int32_t place; const char *name; } t_has[3 * SHARED + KINDS];
 static _Thread_local int32_t t_nhas;
 static AWAY void lock_in_order(const void *m, const char *name) {
   int32_t place = place_of(m), n = t_nhas;
@@ -301,6 +310,9 @@ int32_t pion_aio_test_hold(int32_t kind, _Atomic int32_t *has) {
     case 6: first = (char *)&g_area_lock; break;
     case 8: first = (char *)&g_open_lock; break;
 #endif
+#endif
+#ifdef __linux__
+    case 9: first = (char *)g_setup_locks; n = SHARED; step = sizeof *g_setup_locks; break;
 #endif
     default: break;
   }

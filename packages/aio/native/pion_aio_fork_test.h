@@ -125,7 +125,7 @@ static void test_fork_locks(void) {
   pion_aio_test_words(0); /* as before macOS 14.4: only there somebody needs a bed */
 #endif
   needs_all(2);
-  for (g_holds.kind = 0; g_holds.kind < 9; g_holds.kind++) {
+  for (g_holds.kind = 0; g_holds.kind < 10; g_holds.kind++) {
     if (!pion_aio_test_hold(g_holds.kind, NULL)) continue;
     pthread_t t;
     fjob j = {.f = goes_outside, .io = io};
@@ -144,7 +144,7 @@ static void test_fork_locks(void) {
   IS(kinds, 7);
   pion_aio_test_words(1);
 #else
-  IS(kinds, 7);
+  IS(kinds, 8);
 #endif
   needs_all(2); /* nor did the parent keep one */
   IS(pion_aio_shutdown(io), 0);

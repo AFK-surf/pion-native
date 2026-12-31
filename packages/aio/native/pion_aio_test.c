@@ -143,6 +143,13 @@ static int since_linux(int major, int minor) { /* this kernel is as new, or newe
   CHECK(sscanf(u.release, "%d.%d", &a, &b) == 2);
   return a > major || (a == major && b >= minor);
 }
+/* These tell a ring of all that came since it was last asked in the reverse order: so nobody can say there who waited longest. */
+static int tells_backwards(void) { return since_linux(6, 0) && !since_linux(6, 5); }
+/* And before this one a thread that has a ring is stopped in the middle of anything to receive what came for it: whoever looks for it at the socket finds nothing. */
+static int takes_at_once(void) { return !since_linux(5, 19); }
+#else
+static int tells_backwards(void) { return 0; }
+static int takes_at_once(void) { return 0; }
 #endif
 
 static int64_t now_us(void) {
@@ -3142,6 +3149,7 @@ static void test_no_jump(int64_t io, int64_t l, int all) {
   (void)io, (void)l, (void)all;
 #ifndef _WIN32 /* there and with the threads the wait starts again only after the hand-out */
   if (g_mode == PION_AIO_THREADS || (all && g_mode == PION_AIO_URING && !lends(io, l))) return; /* the latter: see `test_far` */
+  if (g_mode == PION_AIO_URING && tells_backwards()) return;
   int raw[2];
   int64_t c[2], b = pion_aio_batch_open(io, 8, 16);
   pion_aio_done d;

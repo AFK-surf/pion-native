@@ -1731,3 +1731,41 @@ test "capacity one never lends an active entry and stale database cleanup drains
   expect(many.stats().len == 0, "drain despite error")
   unwrap_ok(many.close())
 }
+
+test "Db::open_existing refuses missing files without creating them and opens existing databases" {
+  let flags = existing_open_flags()
+  expect((flags & OPEN_READWRITE) != 0, "OPEN_READWRITE")
+  expect((flags & OPEN_CREATE) == 0, "must not set OPEN_CREATE")
+  expect((flags & OPEN_FULLMUTEX) != 0, "OPEN_FULLMUTEX")
+
+  expect_err_code(Db::open_existing(""), SQLITE_CANTOPEN, "empty path refused")
+
+  let (dir, path) = make_tmp_db("existing.db")
+  expect_err_code(Db::open_existing(path), SQLITE_CANTOPEN, "missing db fails")
+  expect_err_code(
+    Db::open_with_flags(path, OPEN_READONLY),
+    SQLITE_CANTOPEN,
+    "missing db was not created",
+  )
+  expect_err_code(
+    Db::open_with_flags(path + "-wal", OPEN_READONLY),
+    SQLITE_CANTOPEN,
+    "wal sidecar was not created",
+  )
+  expect_err_code(
+    Db::open_with_flags(path + "-shm", OPEN_READONLY),
+    SQLITE_CANTOPEN,
+    "shm sidecar was not created",
+  )
+
+  let created = unwrap_db(Db::open(path))
+  unwrap_ok(created.exec("CREATE TABLE items (k TEXT PRIMARY KEY, v INTEGER); INSERT INTO items VALUES ('a', 1);"))
+  unwrap_ok(created.close())
+
+  let reopened = unwrap_db(Db::open_existing(path))
+  expect(query_i64(reopened, "SELECT v FROM items WHERE k = 'a'") == 1L, "existing row readable")
+  unwrap_ok(reopened.exec("INSERT INTO items VALUES ('b', 2)"))
+  expect(query_i64(reopened, "SELECT COUNT(*) FROM items") == 2L, "existing db writable")
+  unwrap_ok(reopened.close())
+  cleanup_tmp_db(dir, path)
+}

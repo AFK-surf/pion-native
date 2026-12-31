@@ -250,3 +250,89 @@ test "a store of another schema version is refused and left as it is" {
     }
   })
 }
+
+fn dir_entry_names(dir : String) -> Array[String] {
+  let names : Array[String] = []
+  for item in on_disk(fs_ops::read_dir(dir)) {
+    names.push(item.name)
+  }
+  names.sort()
+  names
+}
+
+test "open_existing refuses missing file without creating anything in the directory" {
+  with_scratch(fn(base) {
+    let before = dir_entry_names(base)
+    let path = base + "/seep.db"
+    match NodeStore::open_existing(path) {
+      Err(NodeError::Sqlite(_)) => ()
+      Err(e) => panic("expected Sqlite error for missing file, got " + e.to_string())
+      Ok(store) => {
+        let _ = store.close()
+        panic("open_existing succeeded on missing file")
+      }
+    }
+    let after = dir_entry_names(base)
+    expect(after == before, "open_existing created files in directory")
+  })
+}
+
+test "open_existing refuses 0-byte empty file without writing or creating sidecars" {
+  with_scratch(fn(base) {
+    let path = base + "/seep.db"
+    on_disk(fs_ops::write_file_atomic(path, Bytes::new(0)))
+    let before = dir_entry_names(base)
+    match NodeStore::open_existing(path) {
+      Err(NodeError::Invalid(_)) => ()
+      Err(e) => panic("expected Invalid error for empty file, got " + e.to_string())
+      Ok(store) => {
+        let _ = store.close()
+        panic("open_existing succeeded on 0-byte file")
+      }
+    }
+    let after = dir_entry_names(base)
+    expect(after == before, "open_existing created sidecar files for 0-byte file")
+    expect(on_disk(fs_ops::read_file(path)).length() == 0, "open_existing wrote to 0-byte file")
+  })
+}
+
+test "open_existing refuses database missing required seep_node tables" {
+  with_scratch(fn(base) {
+    let path = base + "/partial.db"
+    let db = raw(sqlite::Db::open(path))
+    raw(db.exec_all("PRAGMA journal_mode=DELETE; PRAGMA user_version=2;"))
+    raw(db.close())
+    let before = dir_entry_names(base)
+    match NodeStore::open_existing(path) {
+      Err(NodeError::Invalid(msg)) => expect(msg.contains("missing required seep_node tables"), msg)
+      Err(e) => panic("expected Invalid error for missing tables, got " + e.to_string())
+      Ok(store) => {
+        let _ = store.close()
+        panic("open_existing succeeded without required tables")
+      }
+    }
+    let after = dir_entry_names(base)
+    expect(after == before, "open_existing created sidecar files on incomplete schema")
+  })
+}
+
+test "open_existing opens an initialized store and supports read/write" {
+  with_scratch(fn(base) {
+    let path = base + "/seep.db"
+    let author = Author::new(3600)
+    let group = det_bytes(3601, 32)
+    let first = ok(NodeStore::open(path))
+    let _ = ok(first.persist_delta(group, author.put("k1", number(1)), [], []))
+    ok(first.close())
+
+    let existing = ok(NodeStore::open_existing(path))
+    expect(ok(existing.pragmas()) == ("wal", 2L), "open_existing must keep WAL + synchronous=FULL")
+    expect(same_state(ok(existing.load_sync_store(group)), author.state), "initial state readable")
+    let _ = ok(existing.persist_delta(group, author.put("k2", number(2)), [], []))
+    ok(existing.close())
+
+    let again = ok(NodeStore::open_existing(path))
+    expect(same_state(ok(again.load_sync_store(group)), author.state), "written state persisted")
+    ok(again.close())
+  })
+}

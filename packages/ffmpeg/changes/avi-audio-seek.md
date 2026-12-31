@@ -1,2 +1,0 @@
-| On an AVI whose default stream starts late or has no leading keyframe, a `Reader` opened for audio alone failed with an error when seeking to `0` or before the default stream's first packet | Seeking back to `0` or before the default stream's first packet rewinds cleanly to the earliest selected audio track's first chunk and returns the same samples as reading straight through | No change needed |
-| 在默认流晚起或首帧非关键帧的 AVI 上，仅读音频打开的 `Reader` 跳转到 `0` 或默认流首包之前时会直接报错 | 跳转到 `0` 或默认流首包之前时会正常回退到最早所选音轨的首块，解码结果与顺读一致 | 不用改 |

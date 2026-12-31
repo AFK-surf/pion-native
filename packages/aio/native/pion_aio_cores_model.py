@@ -132,6 +132,7 @@ FIXES = {
     'rests':    ('home',  'a woken one is left at its thread only if that has nothing to do'),
     'at once':  ('home',  'whoever leaves it there finds that out and does it in one go, with that thread\'s `mu`'),
     'after':    ('home',  'who has something to do again says so, and then looks what was left there'),
+    'in line':  ('home',  'who slept goes on with the one that stands in line, not with one of its ring: others get at that meanwhile, and at nobody in line'),
     'own seat': ('out1',  'who sleeps is called for what lies at its own seat, too: a thread without one puts it there'),
     'outside':  ('out2',  'who hires the first one calls again as well: its own task may be refused behind that'),
     'counts':   ('sent',  'what is on its way to another seat counts where it lay until it lies there: nobody gets at it meanwhile'),
@@ -191,7 +192,7 @@ class Model:
         self.of_io = [[i for i, s in enumerate(self.seats) if s[0] == k] for k in range(self.nio)]
         # seat: idle, on the list, tuple of roots that lie there, how many in the ring, one in the hand, seen there by whoever
         # looks. io: lock, watched, nfresh, nidle, hiring, nhired, laid, guests
-        # thread: pc, poked, posted, ready (2: it has not begun, 3: see `line_begins`), rests, find, how many were left there
+        # thread: pc, poked, posted, ready (2: it has not begun, 3: see `line_begins`, 4: only without 'in line'), rests, find, how many were left there
         S = []
         T = []
         left = [n for n, _ in ios]
@@ -400,7 +401,7 @@ class Model:
         if op == 'back': # the end of `sched_rests`
             if pc[1] == 0: return [('rests no longer', go(('back', 1), rests=0))]
             if pc[1] == 1: return [('looks what was left here', go(('heard', home, ('back', 2)), home=0))] if home and self.on['after'] else [('.', go(('back', 2)))]
-            return [('runs', go(('run',), ready=0, W=(1 if self.on['says'] else W[0], *W[1:])))]
+            return [('runs', go(('run',), ready=int(ready == 4), W=(1 if self.on['says'] else W[0], *W[1:])))]
         if op == 'leave': # `seat_leave`, of a guest with a seat in one Io
             v = own[0]; k = self.seats[v][0]
             if pc[1] == 0: return lock(k, ('leave', 1))
@@ -410,7 +411,11 @@ class Model:
                 return [('sees nothing', go(('none',)))]
         if op == 'begin': # `fresh_begin` of a thread that waits; those it gives away are left out, they begin elsewhere
             i, idle = pc[1], pc[2]
-            if ready and i == len(own) or i > len(own): return [('goes on', go(('busy', 0) if idle else ('run',), ready=int(idle and bool(W))))]
+            if ready and i == len(own) or i > len(own): # `ready_await`
+                r = [('goes on', go(('busy', 0) if idle else ('run',), ready=int(idle and bool(W))))]
+                for v in own if ready == 1 and idle and W and not self.on['in line'] else ():
+                    if S[v][RING]: S_ = list(S); seat(v, RING, S[v][RING] - 1); r.append(('goes on with one of its ring, though one stands in line', go(('busy', 0), ready=4)))
+                return r
             if i == len(own): return [('rests', go(('idle', 0, 0), rests=1))] if W and not rests else [('has nothing to do', go(('idle', 0, 0)))]
             v = own[i]
             if i == 0 and posted and W: return [('has the one that was given to it', go(pc, posted=0, ready=ready or 2))] # 2: it has not begun

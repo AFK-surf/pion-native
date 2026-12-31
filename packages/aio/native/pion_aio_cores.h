@@ -566,10 +566,11 @@ static void woken_shift(const sched *s, uint32_t place, int32_t by) {
       }
 }
 /* Those in front of the line go on before all that lies in a ring here, so this has its place behind them: also behind one that is there only since others left the line
- * (`line_leave`). Without that it was one place late for each of these from then on, and whoever gave its turn went on behind all of them, not behind the first (`line_begins`). */
-static void woken_behind(const sched *s) {
-  uint32_t place;
-  line_unled(s, &place);
+ * (`line_leave`), and, if the first one `goes` on in any case, behind that one (`ready_await`). Without that it was one place late for each of these from then on, and whoever gave its turn went
+ * on behind all of them, not behind the first (`line_begins`). */
+static void woken_behind(const sched *s, int goes) {
+  uint32_t place = s->place;
+  for (const fiber *f = s->ready; f && (f->led || goes); f = f->next, goes = 0) place++;
   for (seat *v = s->seats; v; v = v->beside)
     for (int k = 0; k < 2; k++)
       for (uint32_t h = atomic_load_explicit(&v->head[k], memory_order_relaxed), t = atomic_load_explicit(&v->tail[k], memory_order_relaxed); h != t; h++) {
@@ -775,6 +776,18 @@ static lies woken_first(const sched *s, int rings) {
     }
   return x;
 }
+#ifdef PION_AIO_TESTING
+/* The first one in line goes on. Whatever lies in a ring here has its place behind that one, or would be late from now on. */
+static void line_goes(const sched *s) {
+  for (const seat *v = s->seats; v; v = v->beside)
+    for (int k = 0; k < 2; k++) {
+      const uint32_t h = atomic_load(&v->head[k]);
+      if (h == atomic_load(&v->tail[k]) || (int32_t)(v->stood[k][h % WOKEN].place - s->place) > 0) continue;
+      fprintf(stderr, "aio: one that was woken has its place before the one in line that goes on now\n");
+      abort();
+    }
+}
+#endif
 /* It leaves the ring, unless others took some just now. */
 static fiber *woken_out(lies x) {
   fiber *f = atomic_load_explicit(&x.v->woken[x.k][x.at % WOKEN], memory_order_relaxed);
@@ -1876,6 +1889,13 @@ int32_t pion_aio_test_ring_places(uint64_t seed, int32_t steps) {
       if (first) begun[held != NULL]++;
       if (first && !held) first->in = LINE;
       fiber_ready(&f[i]);
+      continue;
+    }
+    if (how == 0 && s->ready && !soon_of(s)) { /* the first one in line has it at once, as behind a sleep */
+      ready_await(s);
+      fiber *x = ready_take(s, 1);
+      at[x - f].in = GONE;
+      s->cur->led = x->led;
       continue;
     }
     /* Somebody has a turn. */

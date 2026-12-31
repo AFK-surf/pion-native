@@ -270,7 +270,7 @@ static fiber *line_leave(sched *s, int32_t n) {
   }
   s->ready = kept;
   s->ready_last = last;
-  woken_behind(s);
+  woken_behind(s, 0);
   return go;
 }
 static void sched_give(sched *s, int32_t n) {

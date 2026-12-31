@@ -1116,6 +1116,13 @@ static int has_flag(const void *p, const char *flag) {
 }
 #define NOT_FORKED " dc" /* "do not copy area on fork" */
 static int may_be_large(const void *p) { return !access("/sys/kernel/mm/transparent_hugepage", F_OK) && !has_flag(p, " nh"); }
+static long mapped_pages(void) {
+  long n = 0;
+  FILE *f = fopen("/proc/self/statm", "r");
+  CHECK(f && fscanf(f, "%ld", &n) == 1);
+  fclose(f);
+  return n;
+}
 #endif
 /* A direct call reads and writes through whole pages with nothing else on them: a write of the program's to one of them, behind a `fork`, would lose what comes. Before
  * Linux 5.8 so would one to the same 2 MiB, so there they are small ones, and the child does not get them. That a container may refuse. */
@@ -1163,6 +1170,21 @@ static void has_room(int64_t io, int64_t f, char *a) {
     pion_aio_test_refuse_apart(ENOMEM, times);
     IS(pion_aio_read_at(io, f, 0, a, 4096), times == 2 ? -ENOMEM : 13);
   }
+  pion_aio_test_on_room(NULL);
+  /* What it took it gives back each time, also what it had when it was refused. A thread that is new to `malloc` takes much at once, so the smallest of three counts. */
+  char *much = malloc(1 << 20);
+  int64_t most = INT64_MAX;
+  for (int i = 0; i < 3; i++) {
+    long had = mapped_pages();
+    for (int k = 0; k < 16; k++) {
+      pion_aio_test_refuse_apart(ENOMEM, 1);
+      IS(pion_aio_read_at(io, f, 0, much, 1 << 20), 13);
+    }
+    int64_t more = mapped_pages() - had;
+    if (more < most) most = more;
+  }
+  CHECK(most * sysconf(_SC_PAGESIZE) < 8 << 20);
+  free(much);
   pion_aio_test_copies_large(0);
 #endif
   pion_aio_test_on_room(NULL);

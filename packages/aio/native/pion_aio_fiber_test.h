@@ -491,9 +491,9 @@ static void test_fiber_batches(int64_t io) {
       SAY_WHY(i == 1000, "its set does not have the batch\n");
       IS(pion_aio_batch_wait(b, &d, 1, 1), 0);
     }
-    int64_t was = pion_aio_test_in_vain();
+    int64_t was = pion_aio_test_in_vain(b); /* for the batch alone: a set may just then be told of something else in vain */
     for (int i = 0; i < 10; i++) { CHECK(put(raw[0], "x", 1) == 1); IS(pion_aio_sleep(io, 1), 0); }
-    IS(pion_aio_test_in_vain() - was, g_ringless ? 4 : 0);
+    IS(pion_aio_test_in_vain(b) - was, g_ringless ? 4 : 0);
     for (int got = 0; got < 10; got += d.res) {
       if (got) CHECK(pion_aio_batch_submit(b, PION_AIO_RECV, j[0].a, buf_of(b), 0, -1, 0, 0) > 0);
       IS(pion_aio_batch_wait(b, &d, 1, 20000), 1);
@@ -2307,12 +2307,18 @@ static void test_fiber_fair_late(int64_t io) {
  * goes by its turns, `tick` for each (`pion_aio_test_tick`): so a slow machine or a busy one finds the same. Without a tool it
  * also goes by the system's clock (`tick` 0), and then what counts is how long the thread itself worked. */
 #define CROWDED 300
+enum { LAID = 20000 }; /* so many bytes lie there for each */
 static struct {
   int64_t end, asked, late, hog, round; /* us */
   int turns, left, last[CROWDED], gap, older, kind, tick, fd, stay; /* `left`: so many had no turn yet; `stay`: a crew had so many */
   int32_t peer;
+  int raw[CROWDED], ate[CROWDED]; /* where more comes from, and how much each had */
 } g_rush;
 static chan *g_talk[1000];
+static void lays_out(int fd, int n) {
+  static char p[LAID];
+  CHECK(put(fd, p, (size_t)n) == n);
+}
 static int64_t rush_us(void) { return g_rush.tick ? pion_aio_test_now(0) / 1000 : worked_us(); }
 /* What each of them does all the time: something new comes for it (`EATS`), which it answers (`ANSWERS`), or half of them sleep for
  * 1 ms behind that and the other half eats (`THINKS`). Those that sleep would be no crowd by themselves, since without crews only a
@@ -2330,6 +2336,7 @@ static int rush(fjob *j) {
     return !pion_aio_check(j->io);
   }
   IS(pion_aio_recv(j->io, j->a, &x, 1, 20000), 1);
+  if (!(++g_rush.ate[j->nth] % (LAID / 2))) lays_out(g_rush.raw[j->nth], LAID / 2); /* the few of a crew that do not sleep have all of its turns: one had 42459 */
   if (g_rush.kind == ANSWERS) IS(pion_aio_send(j->io, j->a, &x, 1, 20000), 0);
   if (g_rush.kind == THINKS && j->nth & 2) IS(pion_aio_sleep(j->io, 1), 0);
   return 1;
@@ -2976,7 +2983,6 @@ static void test_fiber_begins(int64_t io, int n, int tick) {
 /* `round`: us that nobody should wait longer, 0 as it is by itself: then a few hundred take a few ms; `hog`: ms that one of
  * them computes in between; `kind`: see `EATS`. Whatever puts tasks in line must keep to this. */
 static void crews_by(int64_t io, int round, int hog, int kind, int tick) {
-  static char much[20000];
   static fjob j[CROWDED + 1];
   static int raw[CROWDED + 1];
   int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), most = 0;
@@ -2984,7 +2990,9 @@ static void crews_by(int64_t io, int round, int hog, int kind, int tick) {
   for (int i = 0; i <= CROWDED; i++) {
     j[i] = (fjob){.f = i < CROWDED ? rushes : comes_once, .io = io, .a = pair(io, l, &raw[i]), .nth = i};
     if (i < CROWDED) g_talk[i] = CHAN(1);
-    if (i < CROWDED && kind < COMPUTES) CHECK(put(raw[i], much, sizeof much) == sizeof much);
+    if (i == CROWDED || kind >= COMPUTES) continue;
+    g_rush.raw[i] = raw[i];
+    lays_out(raw[i], LAID);
   }
   for (int i = 0; i < CROWDED && kind < COMPUTES; i++) is_there(pion_aio_test_fd(j[i].a));
   pion_aio_test_turns(0, 100, (int64_t)round * 1000);
@@ -6619,15 +6627,15 @@ static void leaves_behind(fjob *j) {
     pion_aio_test_move_all(1);
     while (this_thread() == at) { atomic_store(&g_behind.at, at); IS(__wrap_pion_chan_recv(g_behind.away, &v), 1); }
     pion_aio_test_move_all(0);
-    int64_t was = pion_aio_test_in_vain();
+    int64_t was = pion_aio_test_in_vain(j->a);
     for (int i = 0, more = 20; more && i < 5000; i++) {
-      if (pion_aio_test_in_vain() - was == 4) more--;
+      if (pion_aio_test_in_vain(j->a) - was == 4) more--;
       CHECK(put(g_behind.raw, "x", 1) == 1);
       is_there(pion_aio_test_fd(j->a)); /* so this one never waits for it */
       IS(pion_aio_recv(j->io, j->a, &x, 1, 20000), 1);
       IS(pion_aio_sleep(j->io, 1), 0);
     }
-    IS(pion_aio_test_in_vain() - was, 4);
+    IS(pion_aio_test_in_vain(j->a) - was, 4);
   }
   atomic_store(&g_behind.over, 1);
 }
@@ -8406,13 +8414,6 @@ static void short_batch(void) {
   pion_aio_test_room = 0;
   /* The two places at the end that got no guard have to go back too. */
   IS(area_maps((uintptr_t)p, (uintptr_t)p + 4 * pion_aio_test_span), 0);
-}
-static long mapped_pages(void) {
-  long n = 0;
-  FILE *f = fopen("/proc/self/statm", "r");
-  CHECK(f && fscanf(f, "%ld", &n) == 1);
-  fclose(f);
-  return n;
 }
 /* At the limit there may be no mapping left for the first guard of an area, nor one to take the area out again. So the
  * next ones try with the same one, and once there is room for a guard it is an area like any other. */

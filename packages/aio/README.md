@@ -373,7 +373,9 @@ b.close()
   there when the read began, and Linux gives the program another one as soon as it writes to a page that the child of a `fork` has as well.
   So the child gets none of the buffers, and direct calls read into pages of their own. Until then such a read could say that all had come, with
   what was there before in its place: on every Linux before 6.5, where something else lay on the same page and the program wrote to that.
-  Should the rules of a container refuse `MADV_DONTFORK`, that still holds for buffers whose size is no multiple of 4096.
+  Should the rules of a container refuse `MADV_DONTFORK`, that still holds for buffers that are no whole number of pages (of 4096 bytes; on ARM
+  Linux may have some of 16 or 64 KiB). Before Linux 5.8 a direct call takes such pages for itself and gives them back, four calls of the system
+  more each time. For many small ones take a `Batch`, which keeps its buffers.
 - `examples/echo` is a whole server, written three ways: `pionc run packages/aio/examples/echo -- auto standing 7000`
 
 ### One receive for the whole connection

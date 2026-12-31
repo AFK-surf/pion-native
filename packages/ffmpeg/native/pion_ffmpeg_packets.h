@@ -358,6 +358,8 @@ int64_t pion_ffmpeg_inspect_open(const char *path, int64_t path_len, const uint8
         st = PION_FFMPEG_E_NO_STREAM;
     }
     unsigned nb = st == 0 ? r->fmt->nb_streams : 0;
+    const int keep_avi = st == 0 && stream >= 0 && is_avi(r) &&
+                         r->fmt->streams[stream]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE;
     if (st == 0) {
         r->fmt->error_recognition |= AV_EF_EXPLODE;
         st = inspect_ensure_streams(in, nb > 0 ? nb : 1);
@@ -388,12 +390,13 @@ int64_t pion_ffmpeg_inspect_open(const char *path, int64_t path_len, const uint8
         } else {
             // Preserve FFmpeg's own AVDISCARD_ALL on auxiliary tracks (e.g. MP4/M4A chapter text tracks)
             // when reading all streams. When reading a single stream with `end_us`, keep other active
-            // streams readable so `max_dts_us` can stop a sparse subtitle track without reading to EOF.
+            // streams readable so `max_dts_us` can stop a sparse subtitle track without reading to EOF;
+            // on AVI also keep other streams when reading a subtitle stream so interleaved `GAB2` text advances.
             for (unsigned i = 0; i < nb; i++) {
                 if (stream >= 0) {
                     if ((int)i == stream) {
                         r->fmt->streams[i]->discard = AVDISCARD_DEFAULT;
-                    } else if (end_us == PION_FFMPEG_UNKNOWN) {
+                    } else if (end_us == PION_FFMPEG_UNKNOWN && !keep_avi) {
                         r->fmt->streams[i]->discard = AVDISCARD_ALL;
                     }
                 }
@@ -471,7 +474,7 @@ int64_t pion_ffmpeg_inspect_open(const char *path, int64_t path_len, const uint8
                             for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
                                 if ((int)i == stream) {
                                     r->fmt->streams[i]->discard = AVDISCARD_DEFAULT;
-                                } else if (end_us == PION_FFMPEG_UNKNOWN) {
+                                } else if (end_us == PION_FFMPEG_UNKNOWN && !keep_avi) {
                                     r->fmt->streams[i]->discard = AVDISCARD_ALL;
                                 }
                             }

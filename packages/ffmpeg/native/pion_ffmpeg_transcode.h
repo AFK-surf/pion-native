@@ -4796,10 +4796,12 @@ static int32_t seek_sources(transcode_t *t) {
     for (int i = 0; i < t->n_sources; i++) {
         tc_source_t *c = &t->sources[i];
         int lead = -1;
+        int has_sub = 0;
         for (unsigned k = 0; k < c->r->fmt->nb_streams; k++) {
             int used = stream_at(t, i, (int)k) != NULL;
             AVStream *st = c->r->fmt->streams[k];
             st->discard = used ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
+            has_sub |= used && st->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE;
             if (used && (lead < 0 || (st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
                                       c->r->fmt->streams[lead]->codecpar->codec_type != AVMEDIA_TYPE_VIDEO))) {
                 lead = (int)k;
@@ -4826,6 +4828,11 @@ static int32_t seek_sources(transcode_t *t) {
             int rc = others ? go_along(c->r, lead, from_us, c->start_us) : go_near(c->r, lead, from_us, c->start_us);
             if (rc < 0) {
                 return status_of(rc);
+            }
+        }
+        if (is_avi(c->r) && has_sub) {
+            for (unsigned k = 0; k < c->r->fmt->nb_streams; k++) {
+                c->r->fmt->streams[k]->discard = AVDISCARD_DEFAULT;
             }
         }
         for (int k = 0; k < t->n_streams; k++) { // once the index is known

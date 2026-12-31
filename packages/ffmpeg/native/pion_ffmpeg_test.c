@@ -12991,6 +12991,7 @@ static void test_avi_pieces(void) {
 #include "pion_ffmpeg_avi_once_test.h"
 #include "pion_ffmpeg_avi_test.h"
 #endif
+#include "pion_ffmpeg_mpegts_test.h"
 
 // A seek in an MP4 takes no more pictures than from the last keyframe on, wherever it goes: just before a keyframe that pictures
 // shown before it refer to, and just behind one in a film that was trimmed without encoding it anew. For both FFmpeg guesses
@@ -14859,6 +14860,9 @@ static const test_t TESTS[] = {
     {test_nvidia, "nvidia", 0},
 #if defined(__APPLE__) && TARGET_OS_OSX
     {test_who_decodes, "who decodes", 0},
+#endif
+#if !WITH_TSAN
+    {test_mpegts_high_bitrate, "mpegts high bitrate", 0},
 #endif
 #if defined(PION_FFMPEG_TESTING)
     {test_signs, "signs", ONE_THREAD},

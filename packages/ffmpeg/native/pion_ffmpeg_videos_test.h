@@ -635,6 +635,104 @@ static void test_videos_matroska(void) {
     unlink(film);
 }
 
+// A discarded video packet inside a hidden-start clip must not count as a shown picture (`is_seen`), or `look_for_key` /
+// `end_clip` skips the missed-picture check and leaves the copy without video.
+static void check_seen_discard(void) {
+    static const char fmt[] = "mp4\0\0mpeg4\0\0g=3\nbf=0\nqmax=4\nsc_threshold=1000000000\n\0mp2\0";
+    static const int at_ms[5] = {0, 500, 540, 620, 1120};
+    static const piece_t list[3] = {{100, 680}, {60, 1360}, {1320, 240}};
+    char src[512], film[512], out[512];
+    AVFormatContext *in = NULL, *dst = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    make_frames_wh(at(src, "vfr_src.mp4"), fmt, sizeof(fmt), 4000000, 65, VIDEO_WIDE, 32);
+    CHECK(pkt != NULL && avformat_open_input(&in, src, NULL, NULL) == 0 && avformat_find_stream_info(in, NULL) >= 0);
+    CHECK(avformat_alloc_output_context2(&dst, NULL, NULL, at(film, "vfr_disc.mp4")) >= 0);
+    for (unsigned i = 0; i < in->nb_streams; i++) {
+        AVStream *st = avformat_new_stream(dst, NULL);
+        CHECK(st != NULL && avcodec_parameters_copy(st->codecpar, in->streams[i]->codecpar) >= 0);
+        st->codecpar->codec_tag = 0;
+        st->time_base = i == 0 ? (AVRational){1, 1000} : in->streams[i]->time_base;
+    }
+    CHECK(avio_open(&dst->pb, film, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(dst, NULL) >= 0);
+    for (int v = 0; av_read_frame(in, pkt) >= 0;) {
+        const int k = pkt->stream_index;
+        if (k == 0) {
+            if (v < 5) {
+                CHECK((v == 0 || v == 3) == ((pkt->flags & AV_PKT_FLAG_KEY) != 0));
+                const AVRational tb = dst->streams[0]->time_base;
+                pkt->pts = pkt->dts = av_rescale_q(at_ms[v], (AVRational){1, 1000}, tb);
+                pkt->duration = av_rescale_q(v < 4 ? at_ms[v + 1] - at_ms[v] : 500, (AVRational){1, 1000}, tb);
+                pkt->pos = -1;
+                CHECK(av_interleaved_write_frame(dst, pkt) >= 0);
+            }
+            v++;
+        } else {
+            av_packet_rescale_ts(pkt, in->streams[k]->time_base, dst->streams[k]->time_base);
+            pkt->pos = -1;
+            CHECK(av_interleaved_write_frame(dst, pkt) >= 0);
+        }
+        av_packet_unref(pkt);
+    }
+    CHECK(av_write_trailer(dst) >= 0);
+    avio_closep(&dst->pb);
+    avformat_free_context(dst);
+    avformat_close_input(&in);
+    av_packet_free(&pkt);
+    unlink(src);
+
+    int64_t len = 0;
+    const int n = (int)(sizeof(list) / sizeof(list[0])), elst_size = 16 + 12 * n, edts_size = 8 + elst_size;
+    uint8_t *raw = slurp(film, &len);
+    raw = realloc(raw, (size_t)len + (size_t)edts_size);
+    CHECK(raw != NULL);
+    uint8_t *moov = find_box(raw, len, "moov"), *trak = find_box(moov, raw + len - moov, "trak");
+    uint8_t *trak_end = trak - 8 + read_be32(trak - 8), *edts = NULL, *mdia = NULL;
+    for (uint8_t *p = trak; p + 8 <= trak_end && read_be32(p) >= 8; p += read_be32(p)) {
+        if (memcmp(p + 4, "edts", 4) == 0) {
+            edts = p;
+        } else if (memcmp(p + 4, "mdia", 4) == 0) {
+            mdia = p;
+        }
+    }
+    CHECK(mdia != NULL);
+    const uint8_t *mvhd = find_box(moov, raw + len - moov, "mvhd"), *mdhd = find_box(mdia + 8, trak_end - (mdia + 8), "mdhd");
+    CHECK(mvhd[0] == 0 && mdhd[0] == 0);
+    const int64_t film_ticks = read_be32(mvhd + 12), ticks = read_be32(mdhd + 12);
+    uint8_t *ins = edts != NULL ? edts : mdia;
+    const int old_size = edts != NULL ? (int)read_be32(edts) : 0, delta = edts_size - old_size;
+    memmove(ins + edts_size, ins + old_size, (size_t)(raw + len - (ins + old_size)));
+    len += delta;
+    write_be32(ins, edts_size);
+    memcpy(ins + 4, "edts", 4);
+    write_be32(ins + 8, elst_size);
+    memcpy(ins + 12, "elst", 4);
+    write_be32(ins + 16, 0);
+    write_be32(ins + 20, n);
+    for (int k = 0; k < n; k++) {
+        write_be32(ins + 24 + 12 * k, (uint32_t)((int64_t)list[k].ms * film_ticks / 1000));
+        write_be32(ins + 28 + 12 * k, (uint32_t)((int64_t)list[k].at * ticks / 1000));
+        write_be32(ins + 32 + 12 * k, 0x00010000);
+    }
+    write_be32(moov - 8, read_be32(moov - 8) + delta);
+    write_be32(trak - 8, read_be32(trak - 8) + delta);
+    put_file(film, raw, len);
+    free(raw);
+
+    const tc_out_t o = {.path = at(out, "vfr_disc_out.mp4"), .video = "copy", .audio = "copy"};
+    EQ(tc_hiding(film, 2020, 2320, o), PION_FFMPEG_E_COPY_KEY);
+    no_trace("vfr_disc_out.mp4");
+    EQ(tc_hiding(film, 2040, 2320, o), PION_FFMPEG_E_COPY_KEY);
+    no_trace("vfr_disc_out.mp4");
+    int64_t zero = 0, h = remuxer(out, PION_FFMPEG_COPY_ALL);
+    int32_t rc = pion_ffmpeg_remux_add(h, film, (int64_t)strlen(film), NULL, 0, 2040 * INT64_C(1000), 2320 * INT64_C(1000),
+                                       PION_FFMPEG_CLIP_HIDE, &zero);
+    rc = rc == 0 ? run(h) : rc;
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    EQ(rc, PION_FFMPEG_E_COPY_KEY);
+    no_trace("vfr_disc_out.mp4");
+    unlink(film);
+}
+
 // The second video shows two pictures a second. The one that is on where a part begins came long before, and is all that is
 // shown of it there, or in the whole part.
 static void test_videos_slow(void) {
@@ -755,6 +853,7 @@ static void test_videos_slow(void) {
         unlink(whole);
     }
     unlink(film);
+    check_seen_discard();
 }
 
 // A part of a film behind the beginning of it, where a slide may be on that lasts for longer than that. Each video has to begin

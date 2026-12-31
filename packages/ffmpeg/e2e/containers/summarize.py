@@ -74,6 +74,7 @@ def main():
 
     # Aggregate stats by (kind, subcat)
     stats = defaultdict(lambda: {"total": 0, "same": 0, "improved": 0, "regress": 0})
+    both_bad = defaultdict(int)
     examples = defaultdict(list)
 
     # 1. Standard REC records
@@ -90,6 +91,8 @@ def main():
             continue
         ot, oval = ov
         nt, nval = nv
+        if ot == "BAD" and nt == "BAD":
+            both_bad[(kind, subcat)] += 1
         if ot == nt and oval == nval:
             st["same"] += 1
         elif ot == "BAD" and nt == "OK":
@@ -115,6 +118,8 @@ def main():
             continue
         ow, op = ov
         nw, np_ = nv
+        if ow != op and nw != np_:
+            both_bad[group] += 1
         if ow == nw and op == np_:
             st["same"] += 1
         elif (ow != op) and (nw == np_) and (op == np_):
@@ -188,6 +193,13 @@ def main():
         print(f"{kind:<6} {subcat:<14} {st['total']:>7} {st['same']:>7} {st['improved']:>6} {st['regress']:>8}")
     print("-" * 54)
     print(f"{'TOTAL':<21} {tot_checks:>7} {tot_same:>7} {tot_impr:>6} {tot_reg:>8}")
+
+    tot_both_bad = sum(both_bad.values())
+    if tot_both_bad > 0:
+        cats = ", ".join(f"{k}/{s}: {n}" for (k, s), n in sorted(both_bad.items()))
+        print(f"\nBAD in both states: {tot_both_bad} ({cats})")
+    else:
+        print("\nBAD in both states: 0")
 
     if byte_totals:
         print()

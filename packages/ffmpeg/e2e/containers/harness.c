@@ -18,6 +18,7 @@
 #include <limits.h>
 #include <math.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1052,6 +1053,27 @@ static void avi_run_film(int seed) {
     // 5. XSUB bitmaps on W (when present).
     if (f.x_n > 0) avi_check_xsub(cid, "xsub", wp, w_xidx, &f, 0);
 
+    // 6. Remuxer copy of plain AVI (video + audio) into MKV and decoded frame-by-frame CRC check.
+    {
+        char cp[512];
+        tmp_path(cp, sizeof(cp), "avi_copy.mkv");
+        const char *p1[1] = {pp};
+        int64_t s1[1] = {0}, e1[1] = {U};
+        int32_t rc = run_remux_clips(cp, PION_FFMPEG_COPY_ALL, p1, s1, e1, 1);
+        sum_t cs[2] = {{0}, {0}};
+        int32_t cerr = 0;
+        int64_t rcp = (rc == 0) ? open_reader(cp, 1, f.sound) : -1;
+        if (rcp > 0) {
+            avi_read_reader(rcp, 4000, cs, &cerr);
+            pion_ffmpeg_reader_close(rcp);
+        }
+        int cok = (rc == 0 && rcp > 0 && cerr == 0 && cs[0].n > 0 && (!f.sound || cs[1].n > 0));
+        printf("REC\tavi\tremux\t%s\tremux_copy\t%s\trc=%d rd=%d v=%d:%08x a=%d:%08x\n",
+               cid, cok ? "OK" : "BAD", rc, rcp > 0 ? cerr : (int32_t)rcp,
+               cs[0].n, cs[0].crc, cs[1].n, cs[1].crc);
+        unlink(cp);
+    }
+
     unlink(wp);
     unlink(pp);
     free(wbytes);
@@ -1262,12 +1284,14 @@ typedef struct {
     int n;
     int64_t pts[128];
     uint32_t crc[128];
+    int a_n;
+    uint32_t a_crc;
 } shown_t;
 
 static int mp4_play(const char *path, shown_t *s) {
-    int64_t r = open_reader(path, 1, 0);
+    memset(s, 0, sizeof(*s));
+    int64_t r = open_reader(path, 1, 1);
     if (r <= 0) return (int)r;
-    s->n = 0;
     int64_t info[9] = {0}, got = 0;
     uint8_t *out = NULL;
     while ((got = pion_ffmpeg_reader_next(r, &out, info)) > 0) {
@@ -1275,6 +1299,11 @@ static int mp4_play(const char *path, shown_t *s) {
             s->pts[s->n] = info[1];
             s->crc[s->n] = crc_add(0, out, (size_t)got);
             s->n++;
+        } else if (info[0] == PION_FFMPEG_KIND_AUDIO) {
+            s->a_n++;
+            info[8] = 0;
+            s->a_crc = crc_add(s->a_crc, info, sizeof(info));
+            s->a_crc = crc_add(s->a_crc, out, (size_t)got);
         }
         pion_ffmpeg_free(out);
     }
@@ -1284,7 +1313,10 @@ static int mp4_play(const char *path, shown_t *s) {
 
 static uint32_t shown_digest(const shown_t *s, int64_t shift_us) {
     uint32_t c = 0;
-    for (int i = 0; i < s->n; i++) {
+    int lim = s->n;
+    if (lim < 0) lim = 0;
+    if (lim > 128) lim = 128;
+    for (int i = 0; i < lim; i++) {
         int64_t p = (s->pts[i] - shift_us) / 1000; // ms granularity for container parity
         c = crc_add(c, &p, sizeof(p));
         c = crc_add(c, &s->crc[i], sizeof(s->crc[i]));
@@ -1387,17 +1419,39 @@ static void mp4_run_seed(int seed) {
     write_av_film(src, "mp4", "mpeg4", vopts, audio_ms > 0 ? "mp2" : "", 48, 32, fps_num, fps_den, frames, audio_ms);
     mp4_patch_elst_1(src, shown, fps_num, fps_den);
 
-    shown_t want, got;
-    CHECK(mp4_play(src, &want) == 0 && want.n == shown);
+    shown_t want = {0}, got = {0};
+    int wrc = mp4_play(src, &want);
+    {
+        int src_ok = (wrc == 0 && want.n == shown && (audio_ms == 0 || want.a_n > 0));
+        printf("REC\tmp4\treader\t%s\tsrc_read\t%s\trc=%d v=%d:%08x a=%d:%08x\n",
+               cid, src_ok ? "OK" : "BAD", wrc, want.n, shown_digest(&want, 0), want.a_n, want.a_crc);
+
+        // 0. Reader seeks (4 jumps across the shown video duration, checking video + audio CRC).
+        int64_t r = open_reader(src, 1, audio_ms > 0);
+        int64_t vdur = av_rescale(shown * INT64_C(1000000), fps_den, fps_num);
+        int64_t jumps[4] = {vdur / 4, vdur / 2, (vdur * 3) / 4, 0};
+        for (int j = 0; j < 4; j++) {
+            int32_t jrc = (r > 0) ? pion_ffmpeg_reader_seek(r, jumps[j]) : (int32_t)r;
+            sum_t js[2] = {{0}, {0}};
+            int32_t jerr = 0;
+            if (r > 0 && jrc == 0) avi_read_reader(r, 4000, js, &jerr);
+            int jok = (r > 0 && jrc == 0 && jerr == 0 && js[0].n > 0);
+            printf("REC\tmp4\tseek\t%s\tseek_%d\t%s\ts=%d rc=%d v=%d:%08x a=%d:%08x\n",
+                   cid, j, jok ? "OK" : "BAD", jrc, jerr, js[0].n, js[0].crc, js[1].n, js[1].crc);
+        }
+        if (r > 0) pion_ffmpeg_reader_close(r);
+    }
     int64_t zero = 0, end_u = U;
 
     // 1. Remuxer single MP4 (+ tail lag check when audio_ms >= 10000).
     tmp_path(out, sizeof(out), "mp4_rmx.mp4");
     const char *p1[1] = {src};
+    memset(&got, 0, sizeof(got));
     int32_t rc = run_remux_clips(out, PION_FFMPEG_COPY_ALL, p1, &zero, &end_u, 1);
-    int ok = (rc == 0 && mp4_play(out, &got) == 0 && mp4_check_frames(&got, &want, 2, 0));
-    printf("REC\tmp4\tremux\t%s\tsingle_mp4\t%s\trc=%d n=%d/%d crc=%08x\n",
-           cid, ok ? "OK" : "BAD", rc, got.n, want.n, shown_digest(&got, 0));
+    int ok = (rc == 0 && mp4_play(out, &got) == 0 && mp4_check_frames(&got, &want, 2, 0) &&
+              (audio_ms == 0 || got.a_n > 0));
+    printf("REC\tmp4\tremux\t%s\tsingle_mp4\t%s\trc=%d n=%d/%d crc=%08x a=%d:%08x\n",
+           cid, ok ? "OK" : "BAD", rc, got.n, want.n, shown_digest(&got, 0), got.a_n, got.a_crc);
     if (rc == 0 && audio_ms >= 10000) {
         int64_t lag = mp4_max_audio_before_last_video(out);
         int64_t expected_end = av_rescale(shown * INT64_C(1000000), fps_den, fps_num);
@@ -1412,10 +1466,12 @@ static void mp4_run_seed(int seed) {
         tmp_path(out, sizeof(out), "mp4_join.mp4");
         const char *p2[2] = {src, src};
         int64_t s2[2] = {0, 0}, e2[2] = {U, U};
+        memset(&got, 0, sizeof(got));
         rc = run_remux_clips(out, PION_FFMPEG_COPY_ALL, p2, s2, e2, 2);
         int jplay = rc == 0 ? mp4_play(out, &got) : -1;
         // Between clip 0 and clip 1 in MP4, the hidden reference may appear once (2*shown or 2*shown+1).
-        int jok = (rc == 0 && jplay == 0 && (got.n == 2 * shown || got.n == 2 * shown + 1));
+        int jok = (rc == 0 && jplay == 0 && (got.n == 2 * shown || got.n == 2 * shown + 1) &&
+                   (audio_ms == 0 || got.a_n > 0));
         for (int i = 0; jok && i < shown; i++) {
             if (got.crc[i] != want.crc[i]) jok = 0;
         }
@@ -1423,18 +1479,20 @@ static void mp4_run_seed(int seed) {
         for (int i = 0; jok && i < shown; i++) {
             if (got.crc[clip1_off + i] != want.crc[i]) jok = 0;
         }
-        printf("REC\tmp4\tremux\t%s\tjoin2_mp4\t%s\trc=%d n=%d crc=%08x\n",
-               cid, jok ? "OK" : "BAD", rc, got.n, shown_digest(&got, 0));
+        printf("REC\tmp4\tremux\t%s\tjoin2_mp4\t%s\trc=%d n=%d crc=%08x a=%d:%08x\n",
+               cid, jok ? "OK" : "BAD", rc, got.n, shown_digest(&got, 0), got.a_n, got.a_crc);
         unlink(out);
     }
 
     // 3. Transcoder video copy (+ audio copy or mp2 re-encode) into MP4 and MOV/MKV.
     tmp_path(out, sizeof(out), (seed % 3 == 1) ? "mp4_tc.mov" : "mp4_tc.mp4");
     const char *aenc = audio_ms > 0 ? ((seed % 2 == 0) ? "copy" : "mp2") : "";
+    memset(&got, 0, sizeof(got));
     rc = run_tc_one(src, 0, U, out, "copy", aenc);
-    ok = (rc == 0 && mp4_play(out, &got) == 0 && mp4_check_frames(&got, &want, 2, 0));
-    printf("REC\tmp4\ttranscode\t%s\ttc_copy\t%s\trc=%d n=%d/%d crc=%08x\n",
-           cid, ok ? "OK" : "BAD", rc, got.n, want.n, shown_digest(&got, 0));
+    ok = (rc == 0 && mp4_play(out, &got) == 0 && mp4_check_frames(&got, &want, 2, 0) &&
+          (audio_ms == 0 || got.a_n > 0));
+    printf("REC\tmp4\ttranscode\t%s\ttc_copy\t%s\trc=%d n=%d/%d crc=%08x a=%d:%08x\n",
+           cid, ok ? "OK" : "BAD", rc, got.n, want.n, shown_digest(&got, 0), got.a_n, got.a_crc);
     if (rc == 0 && audio_ms >= 10000) {
         int64_t lag = mp4_max_audio_before_last_video(out);
         int64_t expected_end = av_rescale(shown * INT64_C(1000000), fps_den, fps_num);
@@ -1447,15 +1505,17 @@ static void mp4_run_seed(int seed) {
     // 4. Transcoder video copy into MKV (checks non-MP4 container path too).
     if (seed < 4) {
         tmp_path(out, sizeof(out), "mp4_tc.mkv");
+        memset(&got, 0, sizeof(got));
         rc = run_tc_one(src, 0, U, out, "copy", audio_ms > 0 ? "copy" : "");
         int mplay = rc == 0 ? mp4_play(out, &got) : -1;
         int64_t shift = (mplay == 0 && got.n > 0) ? got.pts[0] : 0;
-        int mok = (rc == 0 && mplay == 0 && (got.n == shown || got.n == shown + 1) && shift >= 0 && shift <= 25000);
+        int mok = (rc == 0 && mplay == 0 && (got.n == shown || got.n == shown + 1) &&
+                   shift >= 0 && shift <= 25000 && (audio_ms == 0 || got.a_n > 0));
         for (int i = 0; mok && i < shown; i++) {
             if (got.crc[i] != want.crc[i] || llabs((got.pts[i] - shift) - want.pts[i]) > 2005) mok = 0;
         }
-        printf("REC\tmp4\ttranscode\t%s\ttc_mkv\t%s\trc=%d n=%d crc=%08x\n",
-               cid, mok ? "OK" : "BAD", rc, got.n, shown_digest(&got, shift));
+        printf("REC\tmp4\ttranscode\t%s\ttc_mkv\t%s\trc=%d n=%d crc=%08x a=%d:%08x\n",
+               cid, mok ? "OK" : "BAD", rc, got.n, shown_digest(&got, shift), got.a_n, got.a_crc);
         unlink(out);
     }
     unlink(src);
@@ -1513,12 +1573,13 @@ static void mp4_run_specials(void) {
         mp4_set_elst_ms(film, 160);
 
         printf("DESC\tmp4\tmp4_held_order\tout-of-order B-frames [I0,P4,B2,B3,B1] cut at 60ms\n");
-        shown_t want, got;
-        CHECK(mp4_play(film, &want) == 0 && want.n == 4);
+        shown_t want = {0}, got = {0};
+        int wrc = mp4_play(film, &want);
         const char *p1[1] = {film};
         int64_t s1[1] = {0}, e1[1] = {60000};
+        memset(&got, 0, sizeof(got));
         int32_t rc = run_remux_clips(out, PION_FFMPEG_COPY_ALL, p1, s1, e1, 1);
-        int ok = (rc == 0 && mp4_play(out, &got) == 0 && mp4_check_frames(&got, &want, 2, 0));
+        int ok = (wrc == 0 && want.n == 4 && rc == 0 && mp4_play(out, &got) == 0 && mp4_check_frames(&got, &want, 2, 0));
         printf("REC\tmp4\tspecial\tmp4_held_order\tremux_60ms\t%s\trc=%d n=%d/%d crc=%08x\n",
                ok ? "OK" : "BAD", rc, got.n, want.n, shown_digest(&got, 0));
         unlink(out);
@@ -1564,17 +1625,19 @@ static void mp4_run_specials(void) {
         mp4_set_elst_ms(film, 120);
 
         printf("DESC\tmp4\tmp4_two_hidden\ttwo out-of-PTS-order hidden packets before visible B2\n");
-        shown_t want, got;
-        CHECK(mp4_play(film, &want) == 0 && want.n == 2);
+        shown_t want = {0}, got = {0};
+        int wrc = mp4_play(film, &want);
         const char *p1[1] = {film};
         int64_t s1[1] = {0}, e1[1] = {U};
+        memset(&got, 0, sizeof(got));
         int32_t rc = run_remux_clips(out, PION_FFMPEG_COPY_ALL, p1, s1, e1, 1);
-        int ok = (rc == 0 && mp4_play(out, &got) == 0 && mp4_check_frames(&got, &want, 2, 0));
+        int ok = (wrc == 0 && want.n == 2 && rc == 0 && mp4_play(out, &got) == 0 && mp4_check_frames(&got, &want, 2, 0));
         printf("REC\tmp4\tspecial\tmp4_two_hidden\tremux_mp4\t%s\trc=%d n=%d/%d crc=%08x\n",
                ok ? "OK" : "BAD", rc, got.n, want.n, shown_digest(&got, 0));
         unlink(out);
+        memset(&got, 0, sizeof(got));
         rc = run_tc_one(film, 0, U, out, "copy", "");
-        ok = (rc == 0 && mp4_play(out, &got) == 0 && mp4_check_frames(&got, &want, 2, 0));
+        ok = (wrc == 0 && want.n == 2 && rc == 0 && mp4_play(out, &got) == 0 && mp4_check_frames(&got, &want, 2, 0));
         printf("REC\tmp4\tspecial\tmp4_two_hidden\ttc_mp4\t%s\trc=%d n=%d/%d crc=%08x\n",
                ok ? "OK" : "BAD", rc, got.n, want.n, shown_digest(&got, 0));
         unlink(out);
@@ -1638,25 +1701,33 @@ static void mp4_run_specials(void) {
         mp4_set_elst_ms(film, 1600);
 
         printf("DESC\tmp4\tmp4_stop_two_hidden\tTranscoder::stop behind [P4,B3] hidden pair\n");
-        shown_t want, got;
-        CHECK(mp4_play(film, &want) == 0 && want.n == 4);
+        shown_t want = {0}, got = {0};
+        int wrc = mp4_play(film, &want);
         char mkv[512];
         tmp_path(mkv, sizeof(mkv), "mp4_stop2.mkv");
         int64_t h = pion_ffmpeg_transcode_open(1), info[4] = {0};
         const char *maps[2] = {"0:1", "0:0"};
-        CHECK(add_tc_output(h, mkv, "copy", "mp2", maps, 2) == 0);
-        CHECK(pion_ffmpeg_transcode_input(h, film, (int64_t)strlen(film), NULL, 0, 0, U, 0, NULL, 0) == 0);
-        CHECK(pion_ffmpeg_transcode_start(h, "", 1, 0) == 0);
-        int32_t rc = 1;
-        while (rc == 1 && info[0] < 1060000) rc = pion_ffmpeg_transcode_step(h, 0, info);
-        CHECK(rc == 1 && info[0] < 1160000);
-        CHECK(pion_ffmpeg_transcode_stop(h) == 0);
-        do { rc = pion_ffmpeg_transcode_step(h, 20, info); } while (rc == 1);
-        pion_ffmpeg_transcode_close(h);
-        int ok = (rc == 0 && mp4_play(mkv, &got) == 0 && got.n == 2 &&
-                  got.crc[0] == want.crc[0] && got.crc[1] == want.crc[1]);
-        printf("REC\tmp4\tspecial\tmp4_stop_two_hidden\ttc_stop\t%s\trc=%d n=%d/2 crc=%08x\n",
-               ok ? "OK" : "BAD", rc, got.n, shown_digest(&got, 0));
+        int32_t rc = h > 0 ? add_tc_output(h, mkv, "copy", "mp2", maps, 2) : (int32_t)h;
+        if (rc == 0) rc = pion_ffmpeg_transcode_input(h, film, (int64_t)strlen(film), NULL, 0, 0, U, 0, NULL, 0);
+        if (rc == 0) rc = pion_ffmpeg_transcode_start(h, "", 1, 0);
+        if (rc == 0) {
+            rc = 1;
+            while (rc == 1 && info[0] < 1060000) rc = pion_ffmpeg_transcode_step(h, 0, info);
+            if (rc == 1 && info[0] < 1160000) {
+                rc = pion_ffmpeg_transcode_stop(h);
+                if (rc == 0) {
+                    do { rc = pion_ffmpeg_transcode_step(h, 20, info); } while (rc == 1);
+                }
+            } else if (rc == 1) {
+                rc = -999;
+            }
+        }
+        if (h > 0) pion_ffmpeg_transcode_close(h);
+        memset(&got, 0, sizeof(got));
+        int ok = (wrc == 0 && want.n == 4 && rc == 0 && mp4_play(mkv, &got) == 0 && got.n == 2 &&
+                  got.crc[0] == want.crc[0] && got.crc[1] == want.crc[1] && got.a_n > 0);
+        printf("REC\tmp4\tspecial\tmp4_stop_two_hidden\ttc_stop\t%s\trc=%d n=%d/2 crc=%08x a=%d:%08x\n",
+               ok ? "OK" : "BAD", rc, got.n, shown_digest(&got, 0), got.a_n, got.a_crc);
         unlink(mkv);
         unlink(film);
     }
@@ -2149,8 +2220,9 @@ static void ts_run_one(const char *cid, const char *subcat, const ts_film_t *f, 
         printf("REC\tts\t%s\t%s\tpath_info\t%s\tns=%d dur=%.1f(truth=%.1f) v=%" PRId64 " a=%" PRId64 "%s\n",
                subcat, cid, (dur_ok && audio_ok) ? "OK" : "BAD", ns, dur_ms, truth_ms, info[2], info[3], sdesc);
 
-        // Decode all frames and count tail frames starting at/past reported `dur`.
-        int nv = 0, lost = 0, bad = 0;
+        // Decode all frames, hash timestamps + decoded pixels/samples, and count tail frames >= dur.
+        int nv = 0, na = 0, lost = 0, bad = 0;
+        uint32_t v_crc = 0, a_crc = 0;
         int64_t samples = 0, last_v_end = 0;
         for (int i = 0; i < 6000; i++) {
             int64_t fi[9] = {0};
@@ -2160,17 +2232,37 @@ static void ts_run_one(const char *cid, const char *subcat, const ts_film_t *f, 
             if (n <= 0) break;
             if (fi[0] == PION_FFMPEG_KIND_VIDEO) {
                 nv++;
+                v_crc = crc_add(v_crc, fi, sizeof(fi));
+                v_crc = crc_add(v_crc, out, (size_t)n);
                 if (fi[1] + fi[2] > last_v_end) last_v_end = fi[1] + fi[2];
                 if (dur_us != U && f->join_n == 0 && fi[1] >= dur_us - 500) lost++;
             } else if (fi[0] == PION_FFMPEG_KIND_AUDIO) {
+                na++;
+                a_crc = crc_add(a_crc, fi, sizeof(fi));
+                a_crc = crc_add(a_crc, out, (size_t)n);
                 samples += fi[7];
             }
             pion_ffmpeg_free(out);
         }
-        pion_ffmpeg_reader_close(r);
         int read_ok = (nv > 0 && lost == 0 && (f->audio == TS_NO_A || samples > 0));
-        printf("REC\tts\t%s\t%s\tpath_read\t%s\tv=%d lost=%d a_samp=%" PRId64 " bad=%d\n",
-               subcat, cid, (f->join_n == 0 ? (read_ok ? "OK" : "BAD") : "NA"), nv, lost, samples, bad);
+        printf("REC\tts\t%s\t%s\tpath_read\t%s\tv=%d:%08x lost=%d a=%d:%08x samp=%" PRId64 " bad=%d\n",
+               subcat, cid, (f->join_n == 0 ? (read_ok ? "OK" : "BAD") : "NA"),
+               nv, v_crc, lost, na, a_crc, samples, bad);
+
+        // 4 seeks across deterministic targets derived from the generated first part (not reported dur).
+        int64_t part1_us = (int64_t)((double)f->n * 1e6 * f->den / f->num);
+        int64_t jumps[4] = {part1_us / 4, part1_us / 2, (part1_us * 3) / 4, 0};
+        for (int j = 0; j < 4; j++) {
+            int32_t jrc = pion_ffmpeg_reader_seek(r, jumps[j]);
+            sum_t js[2] = {{0}, {0}};
+            int32_t jerr = 0;
+            if (jrc == 0) avi_read_reader(r, 4000, js, &jerr);
+            int jok = (jrc == 0 && jerr == 0 && js[0].n > 0);
+            printf("REC\tts\t%s\t%s\tseek_%d\t%s\ts=%d rc=%d v=%d:%08x a=%d:%08x\n",
+                   subcat, cid, j, (f->join_n == 0 ? (jok ? "OK" : "BAD") : "NA"),
+                   jrc, jerr, js[0].n, js[0].crc, js[1].n, js[1].crc);
+        }
+        pion_ffmpeg_reader_close(r);
     }
 
     // 2. Open via memory bytes (`reader_open_bytes`).
@@ -2195,14 +2287,18 @@ static void ts_run_one(const char *cid, const char *subcat, const ts_film_t *f, 
                subcat, cid, fns, fdur == U ? -1.0 : (double)fdur / 1000.0, fv, fa);
     }
 
-    // 4. Remuxer copy up-to-`dur` on named cases.
-    if (check_copy && dur_us != U) {
+    // 4. Remuxer copy up-to-`dur` on named cases (packet + decoded content/timestamp CRC).
+    if (check_copy) {
         char out[512];
         tmp_path(out, sizeof(out), "ts_copy.ts");
         const char *p1[1] = {path};
-        int64_t s1[1] = {0}, e1[1] = {dur_us};
+        int64_t s1[1] = {0}, e1[1] = {dur_us != U ? dur_us : U};
         int32_t rc = run_remux_clips(out, PION_FFMPEG_COPY_ALL, p1, s1, e1, 1);
         int nv = 0, na = 0, ns = 0;
+        uint32_t vp_crc = 0, ap_crc = 0;
+        sum_t ds[2] = {{0}, {0}};
+        int32_t derr = 0;
+        int64_t rd = -1;
         if (rc == 0) {
             AVFormatContext *in = NULL;
             if (avformat_open_input(&in, out, NULL, NULL) == 0 && avformat_find_stream_info(in, NULL) >= 0) {
@@ -2210,16 +2306,31 @@ static void ts_run_one(const char *cid, const char *subcat, const ts_film_t *f, 
                 AVPacket *p = av_packet_alloc();
                 while (av_read_frame(in, p) >= 0) {
                     enum AVMediaType mt = in->streams[p->stream_index]->codecpar->codec_type;
-                    if (mt == AVMEDIA_TYPE_VIDEO) nv++;
-                    else if (mt == AVMEDIA_TYPE_AUDIO) na++;
+                    int64_t meta[5] = {p->pts, p->dts, p->duration, p->flags, p->size};
+                    if (mt == AVMEDIA_TYPE_VIDEO) {
+                        nv++;
+                        vp_crc = crc_add(vp_crc, meta, sizeof(meta));
+                        if (p->size > 0) vp_crc = crc_add(vp_crc, p->data, (size_t)p->size);
+                    } else if (mt == AVMEDIA_TYPE_AUDIO) {
+                        na++;
+                        ap_crc = crc_add(ap_crc, meta, sizeof(meta));
+                        if (p->size > 0) ap_crc = crc_add(ap_crc, p->data, (size_t)p->size);
+                    }
                     av_packet_unref(p);
                 }
                 av_packet_free(&p);
             }
             if (in) avformat_close_input(&in);
-            unlink(out);
+            rd = open_reader(out, 1, f->audio != TS_NO_A);
+            if (rd > 0) {
+                avi_read_reader(rd, 4000, ds, &derr);
+                pion_ffmpeg_reader_close(rd);
+            }
         }
-        printf("REC\tts\t%s\t%s\tremux_copy\tNA\trc=%d ns=%d v=%d a=%d\n", subcat, cid, rc, ns, nv, na);
+        unlink(out);
+        printf("REC\tts\t%s\t%s\tremux_copy\tNA\trc=%d ns=%d vp=%d:%08x ap=%d:%08x rd=%d dv=%d:%08x da=%d:%08x\n",
+               subcat, cid, rc, ns, nv, vp_crc, na, ap_crc,
+               rd > 0 ? derr : (int32_t)rd, ds[0].n, ds[0].crc, ds[1].n, ds[1].crc);
     }
 
     unlink(path);
@@ -2310,10 +2421,29 @@ static void cmd_ts(int from, int count, int extras) {
 // Entry point
 // ---------------------------------------------------------------------------------------------
 
+static void on_alarm(int sig) {
+    (void)sig;
+    static const char msg[] = "harness: worker timed out\n";
+    ssize_t ignored = write(STDERR_FILENO, msg, sizeof(msg) - 1);
+    (void)ignored;
+    _exit(124);
+}
+
 int main(int argc, char **argv) {
     if (argc < 4) {
         fprintf(stderr, "usage: %s <avi|mp4|ts> <from> <count> [extras=0|1]\n", argv[0]);
         return 2;
+    }
+    const char *tmo_env = getenv("PION_CONTAINERS_TIMEOUT");
+    if (tmo_env && *tmo_env) {
+        long secs = strtol(tmo_env, NULL, 10);
+        if (secs > 0 && secs <= 86400) {
+            struct sigaction sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_handler = on_alarm;
+            sigaction(SIGALRM, &sa, NULL);
+            alarm((unsigned int)secs);
+        }
     }
     const char *tmp = getenv("TMPDIR");
     snprintf(g_dir, sizeof(g_dir), "%s/pion_cnt.XXXXXX", (tmp && *tmp) ? tmp : "/tmp");

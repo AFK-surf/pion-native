@@ -4,6 +4,7 @@
 # AVI, MP4/MOV and MPEG-TS films in under a minute on 4 cores, and exits non-zero on
 # any regression or unexpected behavioral difference.
 #
+#   sh packages/ffmpeg/e2e/containers/compare.sh "$(git merge-base origin/main HEAD)" [new-dir]
 #   sh packages/ffmpeg/e2e/containers/compare.sh <old-ref-or-dir> [new-dir]
 #
 # Environment variables:
@@ -14,12 +15,13 @@
 #   CC                  C compiler (default: cc)
 #   SHOW                Max mismatch examples printed per category (default: 5)
 #   MAX_BYTE_GROWTH_PCT Allowed feed open-read byte growth percentage (default: 10)
+#   WORKER_TIMEOUT      Per-worker timeout in seconds, 0 disables (default: 120)
 #   FFMPEG_CFLAGS       Optional override for FFmpeg compiler flags
 #   FFMPEG_LIBS         Optional override for FFmpeg linker flags
 set -eu
 
 if [ $# -lt 1 ] || [ $# -gt 2 ]; then
-  echo "usage: sh $0 <old-ref-or-dir> [new-dir]" >&2
+  echo "usage: sh $0 <old-ref-or-dir> [new-dir]  (e.g. \"\$(git merge-base origin/main HEAD)\")" >&2
   exit 2
 fi
 
@@ -33,6 +35,7 @@ KINDS=${KINDS:-avi,mp4,ts}
 CC=${CC:-cc}
 SHOW=${SHOW:-5}
 MAX_BYTE_GROWTH_PCT=${MAX_BYTE_GROWTH_PCT:-10}
+WORKER_TIMEOUT=${WORKER_TIMEOUT:-120}
 OS=$(uname -s)
 
 if [ -z "${JOBS:-}" ]; then
@@ -44,8 +47,46 @@ if [ -z "${JOBS:-}" ]; then
   [ "$JOBS" -le 4 ] || JOBS=4
 fi
 
+strip_zeros() { # positive-or-zero decimal string -> canonical decimal (avoids dash octal parsing)
+  v=$1
+  while :; do
+    case "$v" in
+      0?*) v=${v#0} ;;
+      *) break ;;
+    esac
+  done
+  printf '%s' "$v"
+}
+
 case "$SEEDS" in ''|*[!0-9]*) echo "invalid SEEDS: $SEEDS" >&2; exit 2 ;; esac
-case "$JOBS" in 0*|''|*[!0-9]*) echo "invalid JOBS: $JOBS" >&2; exit 2 ;; esac
+SEEDS=$(strip_zeros "$SEEDS")
+case "$JOBS" in ''|*[!0-9]*) echo "invalid JOBS: $JOBS" >&2; exit 2 ;; esac
+JOBS=$(strip_zeros "$JOBS")
+[ "$JOBS" -ge 1 ] || { echo "invalid JOBS: $JOBS" >&2; exit 2; }
+case "$SHOW" in ''|*[!0-9]*) echo "invalid SHOW: $SHOW" >&2; exit 2 ;; esac
+SHOW=$(strip_zeros "$SHOW")
+case "$WORKER_TIMEOUT" in ''|*[!0-9]*) echo "invalid WORKER_TIMEOUT: $WORKER_TIMEOUT" >&2; exit 2 ;; esac
+WORKER_TIMEOUT=$(strip_zeros "$WORKER_TIMEOUT")
+
+# Validate KINDS before creating temporary directories or starting compilation.
+case "$KINDS" in
+  ''|,*|*,|*,,*) echo "error: invalid KINDS '$KINDS' (expected comma-separated subset of avi,mp4,ts)" >&2; exit 2 ;;
+esac
+OLD_IFS=$IFS
+IFS=,
+set -- $KINDS
+IFS=$OLD_IFS
+seen_kinds=""
+for kind in "$@"; do
+  case "$kind" in
+    avi|mp4|ts) ;;
+    *) echo "error: unknown kind '$kind' (expected avi,mp4,ts)" >&2; exit 2 ;;
+  esac
+  case ",$seen_kinds," in
+    *,"$kind",*) echo "error: duplicate kind '$kind'" >&2; exit 2 ;;
+  esac
+  seen_kinds="${seen_kinds:+$seen_kinds,}$kind"
+done
 
 if ! command -v python3 >/dev/null 2>&1; then
   echo "error: python3 is required" >&2
@@ -70,8 +111,16 @@ case "$OS" in
   *) SYS_LIBS="-ldl -lm -lpthread" ;;
 esac
 
+pids=""
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/pion-ffmpeg-containers.XXXXXX")
-trap 'rm -rf "$WORK"' EXIT
+cleanup() {
+  if [ -n "$pids" ]; then
+    for pid in $pids; do kill "$pid" 2>/dev/null || true; done
+    for pid in $pids; do wait "$pid" 2>/dev/null || true; done
+  fi
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 mkdir -p "$WORK/old_src" "$WORK/new_src" "$WORK/build" "$WORK/out/old" "$WORK/out/new" "$WORK/run"
 
@@ -157,7 +206,6 @@ while [ "$i" -lt "$JOBS" ]; do
   i=$((i + 1))
 done
 
-pids=""
 submit() { # side kind from count extras slot
   side=$1; kind=$2; from=$3; count=$4; extras=$5; slot=$6
   read -r _ <&3
@@ -165,7 +213,8 @@ submit() { # side kind from count extras slot
     trap 'echo >&3' EXIT
     rdir="$WORK/run/${side}_${kind}_${slot}"
     mkdir -p "$rdir"
-    TMPDIR="$rdir" "$WORK/build/${side}.run" "$kind" "$from" "$count" "$extras" \
+    TMPDIR="$rdir" PION_CONTAINERS_TIMEOUT="$WORKER_TIMEOUT" \
+      "$WORK/build/${side}.run" "$kind" "$from" "$count" "$extras" \
       >"$WORK/out/$side/${kind}_${slot}.tsv" 2>"$WORK/out/$side/${kind}_${slot}.err"
   ) &
   pids="$pids $!"
@@ -215,6 +264,7 @@ run_rc=0
 for pid in $pids; do
   wait "$pid" || run_rc=1
 done
+pids=""
 
 T1=$(date +%s)
 ELAPSED=$((T1 - T0))

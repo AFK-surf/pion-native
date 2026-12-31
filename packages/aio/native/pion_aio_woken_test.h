@@ -770,6 +770,54 @@ static void test_woken_rested(int64_t io) {
   pion_aio_test_tick(0);
   for (int i = 0; i < 2 * RESTS; i++) pion_rc_dec(g_rests.c[i / 2][i & 1]);
 }
+/* A thread with nothing to do goes on with the first one that stands in line, though others came into its ring before that one. These come next from then on: whoever gives its turn has it again
+ * behind three of them, not behind all (`ready_await`). Here all are woken in one go and seen from the last one on. The first has to stay, since it waits with a limit: so it stands in line, and
+ * all others lie in the ring by then. */
+enum { SLEPT = 30 };
+static struct { chan *c; _Atomic int came; int lay, before, most, ran; } g_slept; /* so many lay there as it went on; had been there before it; and were there at most each time that it gave its turn */
+static void slept_in_line(fjob *j) {
+  int64_t v;
+  atomic_fetch_add(&g_slept.came, 1);
+  IS(__wrap_pion_chan_recv_timeout(g_slept.c, 60000, &v), 0);
+  pion_aio_test_quick(1); /* else it may count as slow here: the last one looked on for a moment in front of its wait, and that goes by the system's clock */
+  g_slept.lay = HERE(RING);
+  g_slept.before = g_slept.ran;
+  for (int had; (had = g_slept.ran) < SLEPT;) {
+    IS(pion_aio_check(j->io), 0);
+    if (g_slept.ran - had > g_slept.most) g_slept.most = g_slept.ran - had;
+  }
+}
+static void slept_in_ring(fjob *j) {
+  int64_t v;
+  (void)j;
+  while (!atomic_load(&g_slept.came)) IS(pion_aio_check(j->io), 0);
+  atomic_fetch_add(&g_slept.came, 1);
+  IS(__wrap_pion_chan_recv(g_slept.c, &v), 0);
+  g_slept.ran++;
+}
+static void *ends_sleep(void *io) {
+  UNTIL(atomic_load(&g_slept.came) == SLEPT + 1 && pion_aio_test_all_asleep(*(const int64_t *)io));
+  __wrap_pion_chan_close(g_slept.c);
+  return NULL;
+}
+static void test_woken_slept(int64_t io) {
+  fjob j[SLEPT + 1];
+  pthread_t t;
+  memset(&g_slept, 0, sizeof g_slept);
+  g_slept.c = CHAN(1);
+  pion_aio_test_tick(500);
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i <= SLEPT; i++) { j[i] = (fjob){.f = i ? slept_in_ring : slept_in_line, .io = io}; fgo(&j[i]); }
+  CHECK(!pthread_create(&t, NULL, ends_sleep, &io));
+  pion_aio_group_exit();
+  CHECK(!pthread_join(t, NULL));
+  pion_aio_test_tick(0);
+  if (getenv("SHOW")) fprintf(stderr, "woken with %d in the ring: %d of them went on before the one in line, then %d at most each time that it gave its turn\n", g_slept.lay, g_slept.before, g_slept.most);
+  IS(g_slept.lay, SLEPT);
+  IS(g_slept.before, 0);
+  IS(g_slept.most, 3);
+  pion_rc_dec(g_slept.c);
+}
 /* One that lets the others go first while none can stays in the same turn. Each part of that counts by itself, since nobody would have waited for more than one: what took long
  * is not undone by the rest, and a few short ones are not long together. */
 static const struct { int us[3], is_long; } g_parts[] = {{{2000, 0, 0}, 1}, {{0, 2000, 0}, 1}, {{0, 0, 2000}, 1}, {{200, 200, 200}, 0}};
@@ -2155,6 +2203,7 @@ static void test_woken_order(int64_t own) {
   RUN(test_woken_giver(own));
   RUN(test_woken_marks(own));
   RUN(test_woken_rested(own));
+  RUN(test_woken_slept(own));
   RUN(test_woken_parts(own));
   RUN(test_woken_between(own, ALL_LONG, 0));
   RUN(test_woken_between(own, ALL_SHORT, 0));

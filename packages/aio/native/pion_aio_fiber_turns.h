@@ -560,10 +560,14 @@ static __attribute__((noinline)) void line_turn(sched *s, fiber *f) {
   fiber_votes(s, f);
   fetch_ahead(s->ready);
 }
+#ifdef PION_AIO_TESTING
+static void line_goes(const sched *s);
+#endif
 /* Who goes on next. There is one. */
 static inline __attribute__((always_inline)) fiber *ready_take(sched *s, const int cores) {
 #ifdef PION_AIO_TESTING
   t_clock += t_tick;
+  if (cores) line_goes(s);
 #endif
   fiber *f = s->ready;
   s->ready = f->next;

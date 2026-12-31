@@ -930,6 +930,7 @@ static void taken_over(fiber *f);
 static int32_t woken_here(const sched *s);
 static fiber *sched_next(sched *s, int are_long);
 static void line_begins(sched *s);
+static void woken_behind(const sched *s, int goes);
 static void sched_idle(sched *s);
 static void sched_busy(sched *s);
 /* As with a batch: the ring is asked each turn, but not while a turn's worth can go on already. What it tells of is read
@@ -1089,10 +1090,11 @@ static void rest_over(sched *s) {
   atomic_store_explicit(&s->rested, (uint32_t)s->switches, memory_order_relaxed);
   atomic_store_explicit(&s->paused, 1, memory_order_relaxed);
 }
+/* Until somebody stands in line. The first one there goes on at once, though some may have come into a ring before it: others get at these meanwhile, and at nobody in line. */
 static __attribute__((noinline)) void ready_await(sched *s) {
   for (; !s->ready; crew_take(s))
     if (!s->nready) sched_ask(s, FOREVER);
-  if (s->seats) return;
+  if (s->seats) { woken_behind(s, 1); return; }
   rest_over(s);
   if (atomic_load_explicit(&s->busy, memory_order_relaxed)) tasks_go_on(s);
 }

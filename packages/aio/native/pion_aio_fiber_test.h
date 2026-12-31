@@ -2590,7 +2590,7 @@ static void test_fiber_order(void) {
 int32_t pion_aio_test_long(int32_t now), pion_aio_test_seen(int32_t had), pion_aio_test_ready(void);
 void pion_aio_test_quick(int32_t yes);
 enum { ROWS = 60, LOOK = 32 };
-static struct way { int ring, odd, from, odds, line, late; } g_way; /* us: a turn of the ring, but from that turn on so many take `odd`; one of the one in line, but `late` in row 20 */
+static struct way { int ring, odd, from, odds, line, late, beside; } g_way; /* us: a turn of the ring, but from that turn on so many take `odd`; one of the one in line, but `late` in row 20; so many stand there beside it, and below 0 not even that one */
 static struct { int turns, row, rows[ROWS], over, looks, told, had; int64_t looked; } g_rows;
 static void has_it_for(int us) {
   int64_t now = pion_aio_test_now((int64_t)us * 1000);
@@ -2604,6 +2604,7 @@ static void in_a_ring(fjob *j) {
       int odd = g_rows.turns++ - g_way.from;
       if (g_rows.told && (odd == -g_rows.told || odd == 330)) g_rows.looks += pion_aio_test_long(1);
       has_it_for(odd >= 0 && odd < g_way.odds ? g_way.odd : g_way.ring);
+      if (g_way.beside < 0 && g_rows.turns == ROWS * LOOK) { g_rows.looks += pion_aio_test_long(0); g_rows.over = 1; }
     }
     pion_aio_test_quick(1); /* so the next one lies in the hand of its thread, where there is one, however fast this machine is just then */
     IS(__wrap_pion_chan_send(j->out, 1), 1);
@@ -2619,9 +2620,10 @@ static void in_line(fjob *j) {
   g_rows.looks += pion_aio_test_long(0);
   g_rows.over = 1;
 }
+static void beside_it(fjob *j) { while (!g_rows.over) IS(pion_aio_check(j->io), 0); }
 /* `told`: nobody looks at the clock. The thread is told that turns take long so many turns of the ring before `from`, and once more 330 behind it. */
 static void rows_of(int64_t io, int n, int told) {
-  static fjob j[41];
+  static fjob j[42];
   static chan *c[40];
   memset(&g_rows, 0, sizeof g_rows);
   g_rows.told = told;
@@ -2631,8 +2633,7 @@ static void rows_of(int64_t io, int n, int told) {
   pion_aio_test_long(0);
   g_rows.looked = pion_aio_test_now(0);
   g_rows.had = pion_aio_test_switches();
-  j[n] = (fjob){.f = in_line, .io = io};
-  fgo(&j[n]);
+  for (int i = 0; i <= g_way.beside; i++) { j[n + i] = (fjob){.f = i ? beside_it : in_line, .io = io}; fgo(&j[n + i]); }
   for (int i = 0; i < n; i++) { j[i] = (fjob){.f = in_a_ring, .io = io, .in = c[i], .out = c[(i + 1) % n], .nth = i}; fgo(&j[i]); }
   pion_aio_group_exit();
   pion_aio_test_tick(0);
@@ -2645,12 +2646,12 @@ static void rows_of(int64_t io, int n, int told) {
 }
 static void test_fiber_long(int64_t io) {
   static const struct { int n; struct way way; int after, least, most; } of[] = {
-    {2, {0, 0, 0, 0, 19000, 19000}, 2, 33, 33}, /* two that are quick have all their turns beside one that computes */
-    {2, {0, 0, 0, 0, 19000, 200000}, 30, 33, 33}, /* and again once it took ten times as long, */
-    {2, {0, 10000, 334, 1, 19000, 19000}, 30, 33, 33}, {2, {0, 100000, 344, 1, 19000, 19000}, 30, 33, 33}, /* or one of them did */
-    {2, {200, 0, 0, 0, 19000, 19000}, 30, 33, 33}, {2, {400, 0, 0, 0, 19000, 19000}, 4, 1, 1}, /* quick is what takes less than `LONG_TURN` */
-    {2, {5000, 0, 0, 0, 0, 0}, 4, 1, 1}, /* two that compute have as many as whoever stands in line. In row 3 one of them goes in front once more: its first long turn was one in line, and that says nothing (`turn_ends`) */
-    {40, {0, 10000, 330, 100000, 0, 0}, 12, 0, 2}, /* and so have many, one after the other, that nobody has measured yet */
+    {2, {0, 0, 0, 0, 19000, 19000, 0}, 2, 33, 33}, /* two that are quick have all their turns beside one that computes */
+    {2, {0, 0, 0, 0, 19000, 200000, 0}, 30, 33, 33}, /* and again once it took ten times as long, */
+    {2, {0, 10000, 334, 1, 19000, 19000, 0}, 30, 33, 33}, {2, {0, 100000, 344, 1, 19000, 19000, 0}, 30, 33, 33}, /* or one of them did */
+    {2, {200, 0, 0, 0, 19000, 19000, 0}, 30, 33, 33}, {2, {400, 0, 0, 0, 19000, 19000, 0}, 4, 1, 1}, /* quick is what takes less than `LONG_TURN` */
+    {2, {5000, 0, 0, 0, 0, 0, 0}, 4, 1, 1}, /* two that compute have as many as whoever stands in line. In row 3 one of them goes in front once more: its first long turn was one in line, and that says nothing (`turn_ends`) */
+    {40, {0, 10000, 330, 100000, 0, 0, 0}, 12, 0, 2}, /* and so have many, one after the other, that nobody has measured yet */
   };
   for (int k = 0; k < (int)(sizeof of / sizeof *of); k++) {
     g_way = of[k].way;
@@ -2658,17 +2659,26 @@ static void test_fiber_long(int64_t io) {
     for (int i = of[k].after; i < ROWS; i++) CHECK(g_rows.rows[i] >= of[k].least && g_rows.rows[i] <= of[k].most);
   }
   /* Of what was found out nothing counts behind the 32 looks that find it. One of the ring takes long, once, in row 11, so many turns after the thread was told that they
-   * do: early among these 32, as one of the last, or as they are over. When it is told again, in row 22, there is no debt any more, and only that one goes to
-   * the end of the line, once. */
+   * do: early among these 32, as one of the last, or as they are over. As one of the last it has more of them come, until both that stood in line then had a turn: two looks for the one that lets the others go
+   * first, one for the other one of the ring. When it is told again, in row 22, there is no debt any more. */
   static const int told[] = {1, 10, 27, 28, 29, 30, 31, 32, 33};
   g_way = (struct way){.odd = 100000, .from = 340, .odds = 1};
   for (int k = 0; k < (int)(sizeof told / sizeof *told); k++) {
     rows_of(io, 2, told[k]);
-    IS(g_rows.looks, 2 * LOOK);
+    const int more = told[k] < 30 && told[k] > 26 ? told[k] - 26 : 0;
+    IS(g_rows.looks, 2 * LOOK + more);
     IS(g_rows.rows[1], 34);
     for (int i = 2; i < ROWS; i++)
-      if (told[k] >= 30 || (i != 11 && i != 22 && (told[k] >= 27 || i < 11 || i > 22))) IS(g_rows.rows[i], 33);
+      if (told[k] > 26 || i < 11 || i > 22) IS(g_rows.rows[i], !more || i < 11 || i > 12 ? 33 : i == 11 ? 10 : 1);
   }
+  /* With nobody in line the two go on in front of nobody. Their turns count as well: else what the one took would be owed for ever, and the kernel asked behind each turn from then on. */
+  g_way.beside = -1;
+  rows_of(io, 2, 10);
+  IS(g_rows.looks, 2 * LOOK);
+  /* One that has all of what is owed by itself is enough, though two more that stood in line then had no turn yet: the look in the middle of its turn is the last one. */
+  g_way = (struct way){.odd = 100000, .from = 660, .odds = 1, .late = 200000, .beside = 1};
+  rows_of(io, 2, 31);
+  IS(g_rows.looks, 2 * LOOK + 1);
 }
 /* So nobody is late: neither whoever stands in line beside two that wake each other and compute for long, nor one of a hundred that somebody wakes at once. The clock
  * goes by the turns and by what each of them takes, as above. */

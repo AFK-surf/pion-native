@@ -237,6 +237,14 @@ static void row_look(sched *s) {
   s->row_from = now;
   s->row_at = s->switches;
 }
+/* So many have their turn from the line while something is owed to it: all that can go on but those that were called for a `Mutex` and stand in front, or behind the next one there (`line_behind`). Whoever something else
+ * woke stands in front, too, but goes to the end of the line then (`line_first`). With crews nobody goes in front for long, and with `seats` nobody asks. */
+static int32_t line_stands(const sched *s) {
+  int32_t n = s->seats || s->crewed ? 0 : s->nready;
+  const fiber *f = s->ready;
+  for (int behind = 0; n && f && (f->led || !behind++); f = f->next) n -= f->led && f->awaited;
+  return n;
+}
 /* From here on the line is owed nothing. So all that were called for a `Mutex` so far are due, not only those that had been when somebody looked last (`line_called`): while turns are short nobody
  * does, and that may be for long. */
 static void owes_none(sched *s) {
@@ -267,8 +275,11 @@ static void turn_ends(sched *s) {
     /* One that lets the others go first goes on in the same turn if none can (`turn_for`). Each part of such a turn counts by itself, since nobody
      * would have waited for more than one, and what took long is not undone by the rest. */
     int is_long = took >= LONG_TURN || (me->is_long && s->switches < s->turn_at);
-    if (me->led) s->owes += is_long ? took : 0;
-    else {
+    if (me->led && is_long) {
+      s->owes += took;
+      s->stood = line_stands(s);
+    } else s->stood -= s->stood && s->switches == s->turn_at; /* a turn counts once, however many parts it has */
+    if (!me->led) {
       s->owes = s->owes > took ? s->owes - took : 0;
       if (s->seats && is_long && s->nled == TURN) s->nled--;
     }
@@ -362,6 +373,13 @@ static void line_first(sched *s) { /* with crews there is one at most */
     f->next = NULL;
     f->led = 0;
   }
+}
+/* A thread without `seats` looks while turns take long. `last`: it does not look behind the next ones, so nobody would see what the line has then, and what is owed ends here. When it was kept, each one in front that took
+ * long while the others had short turns came on top of it, for as long as that went on. Once turns took long again whoever was next for a `Mutex` stood in line until all of it was paid: for 12 s, though nobody had
+ * that lock (`test_fiber_order`, `test_how_late`). */
+static void line_looked(sched *s, int last) {
+  line_first(s);
+  if (last) owes_none(s);
 }
 /* The kernel was asked and has told of something, or not (`fed`): there are crews from now on, or soon none. */
 static void crews_fed(sched *s, int fed) {
@@ -745,7 +763,8 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
   line ready = {0}; /* the long one */
   int64_t given = 0, called = 0, joined = t_clock, fed = 0; /* the numbers in there; when the last crew began; when the kernel told of something */
   int64_t votes = 0, spoke = t_clock; /* so many such turns; until when nothing spoke against crews */
-  int64_t began = -1, debt = 0; /* when the turn began that is to be measured; so long those in front took that the line has to have first */
+  int64_t began = -1, debt = 0; /* when the turn began that is to be measured; so long those in front took that the line has to have first, */
+  int32_t stood = 0, stands[2] = {0}; /* and so many stood there then, less the turns since; so many do now, and did in the middle of this turn */
   int64_t locks = 0, due = 0;   /* so many were called for a `Mutex`, and had been when there was no debt last */
   int32_t told = 0; /* so many turns are measured from now on */
   int32_t bad = 0, nready = 0, asked = 0, row = 0, ahead = 0, against = 0, turns = 0, far = 0; /* `far`: so many votes for crews */
@@ -760,6 +779,8 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
 #define NEXT(k) ((int32_t)(((seed = seed * UINT64_C(6364136223846793005) + UINT64_C(1442695040888963407)) >> 33) % (uint64_t)(k)))
   /* A new one where another one has been: what is known of that one says nothing about it. */
 #define BEGINS(i) do { fiber_give(&f[i], &new_one); f[i].run = begins_none; at[i].voted = at[i].slow = at[i].lock = 0; } while (0)
+  /* Whoever was called for a `Mutex` has no turn from the line. With crews nobody goes in front for long. */
+#define STANDS(k) do { stands[k] = 0; for (int32_t t = 0; t < n && !s->crewed; t++) stands[k] += at[t].is == READY && !(f[t].led && at[t].lock); } while (0)
 #define VOTES(i) do { \
     if (at[i].voted) far = votes - at[i].voted >= (s->crewed ? apart - apart / 8 : apart) ? far + (far < crew) : far - (far > 0); \
     at[i].voted = ++votes; \
@@ -865,6 +886,7 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
       int32_t nled = 0;
       const fiber *next = NULL; /* but of those that were called for a `Mutex` before there was a debt the first one goes on */
       told -= told > 0;
+      if (!told && debt && stood > 0) told = 1; /* somebody waits for a turn that is owed: so there is one more of them */
       if (!debt) due = locks;
       for (fiber *x = s->ready; x && x->led; x = x->next) {
         const int64_t nth = at[x - f].lock;
@@ -872,7 +894,7 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
         if (nth && nth <= due && (!next || nth < at[next - f].lock)) next = x;
       }
       int in_line = nled < s->nready;
-      line_first(s);
+      line_looked(s, !told);
       HOLDS(s->crewed || !next || s->ready == next);
       for (int32_t k = 0; k < nled; k++) {
         place_of *p = &at[led[k] - f];
@@ -883,8 +905,9 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
         p->ticket = ++given;
       }
       HOLDS(next || !s->ready || !s->ready->next || !s->ready->led || !((at[s->ready - f].slow && !at[s->ready - f].lock) || debt));
+      if (!told) { debt = 0; due = locks; } /* the last one of them: nobody sees what the line has from here on */
     }
-    if (!told && NEXT(100) == 0) told = TURN;
+    if (!told && NEXT(looks ? 4 : 100) == 0) told = TURN; /* one long turn right behind the last of them is enough for that */
     if (s->nready) {
       int64_t gone = s->gone;
       int32_t crewed = s->crewed, many = is_crowd(s), some = far;
@@ -947,6 +970,7 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
       s->switches++;
       const int32_t led_amid = g->led; /* with crews that changes once it wakes somebody */
       if (rest) { /* `turn_for`: the thread looks in the middle of this turn, too */
+        STANDS(1);
         turn_ends(s);
         if (began < 0) due = locks; /* nobody saw it begin, so nothing is owed here */
         t_clock += rest;
@@ -973,16 +997,18 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
         }
       if (told > 0) { /* it stops: how long that took is known if the thread looked as it began */
         if (p->is == GONE) turn_remains(s);
+        STANDS(0);
         turn_ends(s);
         for (int64_t part = took - rest, seen = began >= 0, more = 0;; part = rest, seen = more = 1) {
           const int lasts = part >= TURN_MOST / 2 || (more && p->slow), front = more || !rest ? g->led : led_amid;
           if (!seen) debt = 0;
-          else if (!front) debt = debt > part ? debt - part : 0;
-          else if (lasts) debt += part;
+          else if (front && lasts) { debt += part; stood = stands[!more && rest]; }
+          else { debt = front ? debt : debt > part ? debt - part : 0; stood -= stood > 0 && !more; }
           if (seen) p->slow = lasts && (front || p->slow); /* only in front it shows that it takes long there, and in any turn that it no longer does */
           if (more || !rest) break;
         }
         HOLDS(began < 0 || t_clock - began == took);
+        HOLDS(s->stood == stood);
       }
       began = told > 0 ? t_clock : -1;
       if (told < 0) told = 0;
@@ -1020,6 +1046,7 @@ out:
   return bad;
 }
 #undef BEGINS
+#undef STANDS
 #undef VOTES
 #undef NOW_READY
 #undef SEES_ITSELF

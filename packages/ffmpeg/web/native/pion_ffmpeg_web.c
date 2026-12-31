@@ -6699,17 +6699,19 @@ static int smart_probe_plain_aac_lc_fmt(AVFormatContext *pfmt, int audio_index, 
 
     int decoded = 0;
     int mismatch = 0;
-    int scanned = 0;
-    while (decoded < 3 && !mismatch && scanned < 256) {
+    int audio_scanned = 0;
+    int total_scanned = 0;
+    while (decoded < 3 && !mismatch && audio_scanned < 256 && total_scanned < 16384) {
         int rc = av_read_frame(pfmt, pkt);
         if (rc < 0) {
             break;
         }
-        scanned++;
+        total_scanned++;
         if (pkt->stream_index != audio_index || pkt->size <= 0) {
             av_packet_unref(pkt);
             continue;
         }
+        audio_scanned++;
         // Strip container priming/discard metadata (e.g. Apple CoreAudio 2112-sample Skip Samples)
         // so the AAC decoder yields raw 1024-sample AAC-LC frames instead of trimmed priming frames.
         av_packet_free_side_data(pkt);
@@ -6747,14 +6749,22 @@ done:
     return ok;
 }
 
-static int smart_probe_plain_aac_lc(const char *in_url, int audio_index, const AVCodecParameters *par) {
+static int smart_probe_plain_aac_lc(const char *in_url, int audio_index, const AVCodecParameters *par, int64_t probesize) {
     AVFormatContext *pfmt = NULL;
     AVDictionary *opts = NULL;
     av_dict_set(&opts, "protocol_whitelist", "file", 0);
     int orc = avformat_open_input(&pfmt, in_url, NULL, &opts);
     av_dict_free(&opts);
     int ok = 0;
+    if (orc >= 0 && probesize > pfmt->probesize) {
+        pfmt->probesize = probesize;
+    }
     if (orc >= 0 && avformat_find_stream_info(pfmt, NULL) >= 0) {
+        if (pfmt->iformat == NULL || strstr(pfmt->iformat->name, "avi") == NULL) {
+            for (unsigned s = 0; s < pfmt->nb_streams; s++) {
+                pfmt->streams[s]->discard = (int)s == audio_index ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
+            }
+        }
         ok = smart_probe_plain_aac_lc_fmt(pfmt, audio_index, par);
     }
     avformat_close_input(&pfmt);
@@ -6861,7 +6871,7 @@ static int smart_init(job_t *j, const char *in_url, const AVCodecParameters *par
     if (!smart_aac_eligible(par, fallback_bitrate, &br)) {
         return 0;
     }
-    if (!smart_probe_plain_aac_lc(in_url, j->r->audio[0].index, par)) {
+    if (!smart_probe_plain_aac_lc(in_url, j->r->audio[0].index, par, j->r->fmt->probesize)) {
         return 0;
     }
 
@@ -8316,7 +8326,7 @@ static int32_t open_file(job_t *j, int i) {
             } else {
                 const AVCodecParameters *apar = j->r->fmt->streams[j->r->audio[0].index]->codecpar;
                 if (!smart_par_compatible(apar, j->copy.audio->codecpar) ||
-                    !smart_probe_plain_aac_lc(url, j->r->audio[0].index, apar)) {
+                    !smart_probe_plain_aac_lc(url, j->r->audio[0].index, apar, j->r->fmt->probesize)) {
                     st = web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: joined input AAC parameters differ from first input");
                 }
             }

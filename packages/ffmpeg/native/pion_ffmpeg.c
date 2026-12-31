@@ -3489,6 +3489,7 @@ static input_t *input_keep(input_t *in);
 static void input_drop(input_t **in);
 static void input_copied(input_t *in, int keep_cut);
 static int32_t input_choose(const reader_t *r, const char *url, const AVInputFormat **format);
+static const char *input_given(const input_t *in, const char *name);
 static int input_options(const reader_t *r, AVDictionary **opts);
 static int32_t input_opened(reader_t *r, const AVDictionary *left);
 static int32_t input_of_network(const net_t *n);
@@ -4674,6 +4675,8 @@ static int32_t reader_choose(reader_t *r, const int64_t *cfg) {
     return 0;
 }
 
+#include "pion_ffmpeg_mpegts.h"
+
 // Opens `url`, or `r->feed`, `r->parts` or `r->mem` when it is NULL.
 static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
     int32_t ready = reader_setup(r, cfg);
@@ -4787,6 +4790,12 @@ static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
         }
         rc = WHY(avi_meet_text(r));
         rc = rc < 0 ? rc : WHY(avformat_find_stream_info(r->fmt, NULL));
+        if (rc >= 0) {
+            int32_t ts_st = mpegts_reopen(r, url, without);
+            if (ts_st != 0) {
+                return ts_st;
+            }
+        }
         NET_LOOK(r); // it may have gone to the end of the file and back
     }
     if (rc < 0) {

@@ -5039,3 +5039,87 @@ test('joined MPEG-TS copies whole when same size, preserves mid-stream HEVC sets
     assert.equal((await pictures(outPath)).length, 50, `${label}: frame count`);
   }
 });
+
+test('high-bitrate MPEG-TS keeps late audio beyond 5 MB and trailing video frames beyond 250 KB', async () => {
+  // 1. 160 Mbps H.264 (B-frames, 30 frames @ 25 fps = 1.2 s) + AAC from t=0:
+  //    last video frame is ~800 KB (> FFmpeg's 250 KB DURATION_MAX_READ_SIZE tail scan).
+  await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=25:duration=1.2',
+    '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=1.2',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-g', '25', '-bf', '2',
+    '-b:v', '160M', '-minrate', '160M', '-maxrate', '160M', '-bufsize', '160M',
+    '-x264-params', 'nal-hrd=cbr:filler=1',
+    '-c:a', 'aac', '-b:a', '128k',
+    '-f', 'mpegts', at('hbr-160m.ts'),
+  );
+  // 2. 80 Mbps H.264 (B-frames, 50 frames @ 25 fps = 2.0 s) + AAC delayed 0.7 s (~7.5 MB > 5 MB probesize).
+  await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=25:duration=2',
+    '-itsoffset', '0.7', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=1.3',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-g', '25', '-bf', '2',
+    '-b:v', '80M', '-minrate', '80M', '-maxrate', '80M', '-bufsize', '80M',
+    '-x264-params', 'nal-hrd=cbr:filler=1',
+    '-c:a', 'aac', '-b:a', '128k',
+    '-f', 'mpegts', at('hbr-80m-late.ts'),
+  );
+
+  for (const [name, wantFrames, minDurUs, expectCopyAll] of [
+    ['hbr-160m.ts', 30, 1_190_000, true],
+    ['hbr-80m-late.ts', 50, 1_990_000, false],
+  ]) {
+    const r = await page.run(async (file) => {
+      const media = await load(file);
+      try {
+        const meta = { durationUs: media.durationUs, audio: media.audio };
+        const { file: out, copied, sound, fellBack } = await media.export({}, { sink: 'memory' });
+        const b64 = await new Promise((resolve) => {
+          const fr = new FileReader();
+          fr.onload = () => resolve(fr.result.slice(fr.result.indexOf(',') + 1));
+          fr.readAsDataURL(out);
+        });
+        await out.release?.();
+        return { meta, copied, sound, fellBack, b64 };
+      } finally {
+        await media.close();
+      }
+    }, name);
+    assert.equal(r.meta.audio?.decodable, true, `${name}: audio must be decodable, got ${JSON.stringify(r.meta.audio)}`);
+    assert.equal(r.meta.audio?.sampleRate, 48000, `${name}: sampleRate`);
+    assert.ok(r.meta.durationUs >= minDurUs, `${name}: durationUs=${r.meta.durationUs} must cover final video frame`);
+    assert.notEqual(r.sound, 'none', `${name}: export must keep audio, fellBack=${r.fellBack}`);
+    if (expectCopyAll) {
+      assert.deepEqual([r.copied, r.sound, r.fellBack], [true, 'copy', null], `${name}: expected full copy`);
+    }
+    const outPath = at(`out-${name}.mp4`);
+    await writeFile(outPath, Buffer.from(r.b64, 'base64'));
+    const { stderr } = await ffmpeg('-xerror', '-i', outPath, '-f', 'null', '-');
+    assert.equal(stderr.toString(), '', `${name}: ffmpeg -xerror`);
+    assert.equal((await pictures(outPath)).length, wantFrames, `${name}: all ${wantFrames} video frames must be preserved`);
+    const info = await streams(outPath);
+    assert.ok(info.audio, `${name}: output must contain an audio stream`);
+  }
+
+  // 3. Trimmed export on the >5 MB delayed-audio TS must also keep audio and stay clean (exercises smart_probe_plain_aac_lc).
+  const trim = await page.run(async (file) => {
+    const media = await load(file);
+    try {
+      const { file: out, copied, sound, fellBack } = await media.export({ parts: [{ startUs: 800_000, endUs: 1_800_000 }] }, { sink: 'memory' });
+      const b64 = await new Promise((resolve) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(fr.result.slice(fr.result.indexOf(',') + 1));
+        fr.readAsDataURL(out);
+      });
+      await out.release?.();
+      return { copied, sound, fellBack, b64 };
+    } finally {
+      await media.close();
+    }
+  }, 'hbr-80m-late.ts');
+  assert.notEqual(trim.sound, 'none', `trimmed late TS must keep audio, fellBack=${trim.fellBack}`);
+  const trimPath = at('out-hbr-80m-late-trim.mp4');
+  await writeFile(trimPath, Buffer.from(trim.b64, 'base64'));
+  const { stderr: trimErr } = await ffmpeg('-xerror', '-i', trimPath, '-f', 'null', '-');
+  assert.equal(trimErr.toString(), '', 'trimmed late TS: ffmpeg -xerror');
+  const trimInfo = await streams(trimPath);
+  assert.ok(trimInfo.audio, 'trimmed late TS: output must contain an audio stream');
+});

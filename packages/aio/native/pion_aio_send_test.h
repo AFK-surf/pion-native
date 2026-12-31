@@ -444,6 +444,55 @@ static void test_send_shut_amid(int64_t io, int64_t l, int kind) {
     IS(o.n, 1);
   }
 }
+/* The library ends that side by itself where too much is left of a part that has begun (`rest_of`), and waits there as well: here for a batch
+ * that is just handing something over. */
+static struct { int64_t io, c; _Atomic int holds, over; } g_too_much;
+static _Thread_local int t_hands;
+static void rests_amid(int32_t at) {
+  if (at != 54 || !t_hands || pion_aio_test_send_ends(g_too_much.c) || atomic_exchange(&g_too_much.holds, 1)) return; /* else it came too late */
+  UNTIL(pion_aio_test_send_ends(g_too_much.c) || g_too_much.over);
+  nap(20);
+  IS(g_too_much.over, 0);
+}
+static void s_too_much(sends *s) { s->got = s_send(s, 0, s->len, s->ms); g_too_much.over = 1; }
+static void *hands_over(void *p) {
+  int64_t b = pion_aio_batch_open(g_too_much.io, 1, 1024);
+  t_hands = 1;
+  CHECK(pion_aio_batch_submit(b, PION_AIO_SEND, g_too_much.c, buf_of(b), 0, 100, 0, 0) > 0);
+  t_hands = 0;
+  one(b);
+  pion_aio_batch_close(b);
+  return p;
+}
+static void test_send_rest_amid(int64_t io, int64_t l, int kind) {
+  memset(&g_too_much, 0, sizeof g_too_much);
+  for (int64_t ms = 50; !g_too_much.holds; ms *= 2) { /* until the batch came before the limit was over */
+    other_side o;
+    pthread_t t;
+    char p[4];
+    int64_t c = s_pair(io, l, &o, 0);
+    sends s = {.f = s_too_much, .io = io, .c = c, .ms = ms, .len = 8 << 20, .kind = kind, .got = 1};
+    g_too_much.io = io;
+    g_too_much.c = c;
+    g_too_much.over = 0;
+    o.reads = 1;
+    pion_aio_test_gap(rests_amid);
+    s_enter(io, kind);
+    s_go(&s);
+    TILL(o.bytes);
+    CHECK(!pthread_create(&t, NULL, hands_over, NULL));
+    s_wait(&s);
+    s_leave(kind);
+    IS(s.got, PION_AIO_E_TIMED_OUT);
+    IS(pion_aio_send(io, c, "a", 1, -1), -EPIPE);
+    CHECK(put(o.fd, "abc", 3) == 3);
+    IS(pion_aio_recv(io, c, p, 4, -1), 3);
+    o.reads = EVER;
+    CHECK(!pthread_join(t, NULL));
+    pion_aio_test_gap(NULL);
+    s_end(io, c, &o);
+  }
+}
 #endif
 
 /* ---- Whoever goes hands the lead on ---- */
@@ -1573,6 +1622,7 @@ static void test_sends(int64_t io, int kind) {
   RUN(test_send_shut(io, l, kind));
 #ifdef _WIN32
   RUN(test_send_shut_amid(io, l, kind));
+  if (g_mode != PION_AIO_THREADS || kind == FIBER) RUN(test_send_rest_amid(io, l, kind)); /* there the pool does it, in the same line */
 #endif
   RUN(test_send_passed_on(io, l, kind));
   RUN(test_send_pieces(io, l, kind));

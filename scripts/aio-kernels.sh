@@ -146,7 +146,7 @@ limit=${AIO_KERNELS_LIMIT:-120}
 machine() { # runs one until it is over. The kernels have drivers for an IDE disk in them; those for the disks that virtual machines have instead are modules.
   kernel "$1"
   at=$tmp/$1
-  mkfs.ext4 -q -d "$tmp/root" "$at/disk" 1G
+  mkfs.ext4 -q -d "$tmp/root" "$at/disk" 1G >"$at/qemu" 2>&1 || return 0 # it is told below, as a machine that said nothing
   timeout -k 5 $((limit + 10)) qemu-system-x86_64 -accel kvm -cpu host -smp "$cores,sockets=1,cores=$cores,threads=1" -m 3G -nodefaults -display none \
     -no-reboot -kernel "$at"/boot/vmlinuz-* -drive "file=$at/disk,if=ide,format=raw,cache=unsafe" \
     -serial "file:$at/console" -serial "file:$at/said" \
@@ -159,6 +159,7 @@ machine() { # runs one until it is over. The kernels have drivers for an IDE dis
 }
 for name in "$@"; do
   : >"$tmp/$name/said"
+  : >"$tmp/$name/console"
   echo nothing >"$tmp/$name/rc"
 done
 lane=0

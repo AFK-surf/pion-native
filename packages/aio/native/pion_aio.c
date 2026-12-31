@@ -82,8 +82,10 @@ static ssize_t read_cached(int fd, void *p, size_t len, int64_t at) {
 #define HANGS (-6001) /* fake: this operation does not end by itself */
 #define FOREVER INT64_MAX
 /* Tasks that are no threads. Whether the linker led what Pion itself waits with to this library, which MSVC's own cannot do,
- * the program finds out once it runs (`pion_aio_waits.h`). */
-#if (defined(__linux__) || (defined(__APPLE__) && TARGET_OS_OSX)) && (defined(__x86_64__) || defined(__aarch64__))
+ * the program finds out once it runs (`pion_aio_waits.h`). With `PION_AIO_NO_FIBERS` the library is what iOS and Windows on ARM get, so that its
+ * tests can run anywhere. */
+#ifdef PION_AIO_NO_FIBERS
+#elif (defined(__linux__) || (defined(__APPLE__) && TARGET_OS_OSX)) && (defined(__x86_64__) || defined(__aarch64__))
 #define FIBERS 1
 #elif defined(_WIN32) && defined(__x86_64__)
 #define FIBERS 1
@@ -135,7 +137,7 @@ static void say(const char *line) {
 #ifdef PION_AIO_TESTING
 void pion_aio_test_say(const char *line) { say(line); }
 #endif
-#ifdef FIBERS
+#if defined(FIBERS) || defined(PION_AIO_TESTING)
 /* Where it cannot go on. Also with nobody to read that line the program ends as `abort` has it end. */
 static _Noreturn void say_last(const char *line) {
   say_line(line);
@@ -724,8 +726,9 @@ static _Thread_local group *t_holds; /* of a task's thread: the group that waits
  * settled that another thread does it for a task; 40: a thread is about to open a group of an `Io` that may be over by now; 41: there is room for new
  * stacks, without their guards yet; 42: in the child of a `fork` a call has come to a channel from before, and is about to put it right; 47: a value was taken out of a channel, and is not
  * taken off its count yet; 49: on macOS one that is at a channel is about to wait, since another thread forks; 50: a call has looked whether somebody canceled it, and
- * is about to have what a cancel rings; 51: a thread without tasks was called for a `Mutex`, and is not there yet; 54: on Windows
- * something is about to be handed to the system to send. What others do right then is what the tests are after. */
+ * is about to have what a cancel rings; 51: a thread without tasks was called for a `Mutex`, and is not there yet; 52: on Windows
+ * the system does not take a socket, and whoever waits there has not heard of it yet; 53: a file is about to be asked how it is closed;
+ * 54: on Windows something is about to be handed to the system to send. What others do right then is what the tests are after. */
 static void (*_Atomic g_gap)(int32_t);
 void pion_aio_test_gap(void (*f)(int32_t));
 void pion_aio_test_gap(void (*f)(int32_t)) { atomic_store(&g_gap, f); }

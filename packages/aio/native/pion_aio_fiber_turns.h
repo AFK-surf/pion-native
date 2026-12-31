@@ -77,6 +77,7 @@
 static _Thread_local int64_t t_clock, t_tick; /* the time there, in tests, and how long each turn takes */
 static _Atomic int g_ticks; /* so many threads have such a clock */
 #define turns_now() (t_clock ? t_clock : now_ns())
+#define by_turns(ns) (t_clock ? t_clock : (ns)) /* what that clock says when the system's says `ns`, for a time in which no task runs: it stands still meanwhile */
 #define TICKS() atomic_load(&g_ticks)
 void pion_aio_test_tick(int64_t ns);
 int64_t pion_aio_test_now(int64_t more);
@@ -143,6 +144,7 @@ AS_WIDE(LONG_TURN, g_long_turn);
 #define COUNTS(what) atomic_fetch_add_explicit(&g_##what, 1, memory_order_relaxed)
 #else
 #define turns_now now_ns
+#define by_turns(ns) (ns)
 #define TICKS() 0
 #define COUNTS(what) ((void)0)
 #endif

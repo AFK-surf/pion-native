@@ -673,8 +673,8 @@ static void turns_over(sched *s, int64_t now) {
 static void looked_on(int64_t from) {
   sched *s = t_sched;
   if (!s || !s->seats) return;
-  int64_t now = now_ns();
-  s->slept += now - from;
+  int64_t now = turns_now();
+  s->slept += now - by_turns(from);
   same_turn(s);
   if (s->switches >= SHARED_AT(s)) turns_over(s, now);
 }
@@ -689,7 +689,7 @@ static void pace_from(sched *s, const fiber *f) {
   sched_talks(s);
   if (s->slow) s->woke_last = WHICH(f);
   if (s->cur->due > 0) s->cur->due--;
-  else if (!s->since) { s->since = now_ns(); s->calls = 0; }
+  else if (!s->since) { s->since = turns_now(); s->calls = 0; }
   else pace_on(s);
 }
 /* The turn of the running task, by a number that no other one has at any thread. What comes behind a wait without a switch (`same_turn`) is one by itself, and each of the two counts one on. */
@@ -984,7 +984,7 @@ static int32_t group_home(group *g) {
 /* A call of the system to tell another thread of something: that is no part of what the running task does by itself. */
 static void told_since(int64_t from) {
   sched *s = t_sched;
-  int64_t took = now_ns() - from;
+  int64_t took = turns_now() - by_turns(from);
   s->slept += took;
   if (s->since) s->since += took;
 }
@@ -1659,7 +1659,7 @@ void pion_aio_test_measured(void) {
   s->slow = 0;
   s->slept = 0;
   s->turns_at = s->switches;
-  s->turns_from = now_ns();
+  s->turns_from = turns_now();
   SHARE_AT(s, s->switches + 64);
 }
 /* A task wakes somebody, goes on behind `calls` more calls with `each` between one and the next, and then for `last` until it stops, in 1/1000 of `QUICK_NS`. 1: that is

@@ -332,6 +332,7 @@ struct sched {
     uint32_t nth;               /* so many rounds, times `NUMBERS`, and its number */
     int32_t give, hired;        /* so many are still to go to `to`, before `until` */
     int32_t uneven;             /* by the last measure it should have given some away */
+    int32_t more;               /* a turn ended though its task had something else to do: behind a call that never waits, see `fiber_turn_spin` */
     int32_t apart;              /* turns take long here, so the only one that can go on is given away, too */
     int32_t waits;              /* since its last look somebody waited while another one had a turn */
     const seat *to;
@@ -1296,8 +1297,8 @@ static inline __attribute__((always_inline)) int others_can(sched *s) {
   sched_look(s, s->seats != NULL);
   return can_go(s) || (s->seats && fresh_begin(s));
 }
-static inline __attribute__((always_inline)) void others_first(sched *s, int asked) {
-  if (s->seats) line_begins(s);
+static inline __attribute__((always_inline)) void others_first(sched *s, int asked, int more) { /* `more`: it goes on with something else behind that, see `lap.more` */
+  if (s->seats) { s->lap.more |= more; line_begins(s); }
   s->cur->asked = asked;
   fiber_ready(s->cur);
   fiber_park(s);
@@ -1310,12 +1311,13 @@ static void turn_for(int asked, int spins) {
 #else
   (void)spins;
 #endif
-  others_first(s, asked);
+  others_first(s, asked, spins);
 }
 /* Lets the others go first. Whatever may go round without waiting calls it. */
 static void fiber_turn(void) { turn_for(1, 0); }
-/* The same at the end of a call that never waits, so a program may go round with it alone (`io.check`, `try_recv`): behind this the thread
- * may have no tasks any more, see `keeps_turn`. */
+/* The same at the end of a call that never waits, so a program may go round with it alone (`io.check`, `sleep(0)`, `try_recv`): behind this the thread
+ * may have no tasks any more, see `keeps_turn`. And only here it is known that the task goes on with something else. In front of a call that may wait it
+ * may have nothing left to do, as a server without a ring, which lets the others go first before each receive. */
 static void fiber_turn_spin(void) { turn_for(1, 1); }
 /* The same where one of the runtime's own calls does not wait and found nothing: not in the middle of a release (`in_release`). */
 static void fiber_turn_vain(void) { if (!in_release()) fiber_turn_spin(); }
@@ -1335,7 +1337,7 @@ static AWAY void fiber_turn_tries(void) {
   }
   gap(34);
   if (!others_can(s) || (is_bound(s) && keeps_turn(s, 1, now))) return; /* by one look at the clock: the first call keeps its turn, however long the system holds it up in here */
-  others_first(s, 1);
+  others_first(s, 1, 0);
   stretch_begins(me, stretch_now());
 }
 #endif

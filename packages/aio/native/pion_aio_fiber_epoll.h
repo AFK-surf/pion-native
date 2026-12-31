@@ -22,8 +22,11 @@
 #endif
 #define IN_VAIN 4 /* a power of two, or `in_set.of` has no room for it: handles have 62 bits */
 #ifdef PION_AIO_TESTING
-static _Atomic int64_t g_in_vain;
-int64_t pion_aio_test_in_vain(void) { return atomic_load(&g_in_vain); }
+static _Atomic int64_t g_in_vain, g_in_vain_of;
+int64_t pion_aio_test_in_vain(int64_t h) {
+  if (atomic_exchange(&g_in_vain_of, h) != h) atomic_store(&g_in_vain, 0);
+  return atomic_load(&g_in_vain);
+}
 static _Atomic int32_t g_no_pwait2;
 void pion_aio_test_no_pwait2(int32_t yes) { atomic_store(&g_no_pwait2, yes); }
 #define NO_PWAIT2() atomic_load(&g_no_pwait2)
@@ -84,7 +87,7 @@ static void epoll_told(epoll_set *e, uint64_t h, uint32_t what) {
   on_fd *last = is_in ? at->last : NULL;
   if (!last) {
 #ifdef PION_AIO_TESTING
-    atomic_fetch_add(&g_in_vain, 1);
+    if ((uint64_t)atomic_load(&g_in_vain_of) == h) atomic_fetch_add(&g_in_vain, 1);
 #endif
     if (!is_in || ++at->of % IN_VAIN) return;
     at->of = 0;

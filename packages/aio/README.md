@@ -862,7 +862,7 @@ functions of the program in another order. "More" is against in order. The table
 | 5000 | 6.8 | 44% more | 42% more | 49 ms | 219 ms | 221 ms | 226 ms |
 
 - **In groups most answers come sooner, the slowest ones later.** With 5000 connections half of them take less than 1 ms, where it is 46 ms in order, and the slowest 1% take more than four times as long.
-- **Nobody who has something to do waits for more than 0.3 s**, as long as the core can serve everybody once in 0.15 s. With more to do than that somebody may wait for about as long as it takes to serve everybody twice.
+- **Nobody who has something to do waits for more than 0.3 s**, as long as the core can serve everybody once in 0.15 s. With more to do than that somebody may wait for about as long as it takes to serve everybody twice. There is an exception with `Fibers` by name: where tasks compute for 0.3 ms or more at a time, whoever is next for a `Mutex` may wait for some 0.4 s, and for longer if another one takes it first and then waits, or lets others run, before it gives it back.
 - **With fewer connections all take turns in order.** What a task needs is still in the cache then, and to go from one group to the next costs more than that saves. The border is
   where both ways were equally fast on six kinds of processors: about 900 connections with io_uring and 600 with epoll. 700 lies in between and is taken for both.
 - Tasks that compute, wake each other or wait for a `Channel` go on in order, however many there are: groups begin when the system tells of something, as of what a client sent.

@@ -1029,7 +1029,7 @@ static void late_sleep(int64_t io) { IS(pion_aio_test_in_pool(io, 1), 0); }
 static int late_otherwise(int64_t io, int k, int timer, int as_auto) {
   const int64_t known = g_programs[k].most[as_auto][timer] * INT64_C(1000000), tenth = known / 10, most = known <= LATE_PROMISED && known + tenth > LATE_PROMISED ? LATE_PROMISED : known + tenth;
   pion_aio_test_fair(0, 0); /* a lock is kept for whoever waits for it first, each time and until that one is there: so it does not matter how fast this machine is */
-  pion_aio_test_lock_times(-1, AN_HOUR, -1, -1);
+  pion_aio_test_lock_times(AN_HOUR, AN_HOUR, -1, -1); /* also for one that came in vain before: it is for 50 us then, and on a machine with too much to do that was over now and then before that one came */
   const int64_t late = how_late(io, g_programs[k].of, timer);
   pion_aio_test_lock_times(-1, -1, -1, -1);
   pion_aio_test_fair(500000, 1);

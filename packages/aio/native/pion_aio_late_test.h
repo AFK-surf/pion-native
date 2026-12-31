@@ -9,9 +9,11 @@
  *   q1 a1   asks, and waits for the answer
  *   h1 r1   waits for the question, and answers
  *   n1 g1   tells, and waits until it is told
+ *   p1      tells as well, but by `io.put`: so it lets others go first once it sees that its turn lasts
  *   +500    starts a task that computes for 500 us and is over
  *   z       sleeps until nobody else at its thread can go on, and somebody outside wakes it
  *   t       waits for an hour at most, so that its thread has a time to look at
+ *   (c1.)9  does what is in there 9 times
  * Without a number it is 0. */
 #define LATE_PROMISED INT64_C(300000000) /* ns: so says the README */
 enum { LATE_TASKS = 25, LATE_THINGS = 12, LATE_CHANS = 3 };
@@ -62,8 +64,8 @@ static int late_lock(int m, int what, int nth) {
   return is;
 }
 static void does_by_letters(fjob *j) {
-  const char *at = strchr(g_letters.does[j->nth], ' ') + 1, *const again = strchr(at, '|') ? strchr(at, '|') + 1 : at;
-  int has[LATE_THINGS] = {0}, computed = 0;
+  const char *at = strchr(g_letters.does[j->nth], ' ') + 1, *const again = strchr(at, '|') ? strchr(at, '|') + 1 : at, *from = at;
+  int has[LATE_THINGS] = {0}, computed = 0, times = 0;
   const int starts = strchr(at, '+') != NULL;
   int64_t end = 0, began = late_now();
   if (atomic_compare_exchange_strong(&g_letters.end, &end, began + LATE_FOR)) end = began + LATE_FOR;
@@ -84,6 +86,8 @@ static void does_by_letters(fjob *j) {
     int64_t asked = late_now(), since = asked;
     switch (what) {
     case '|': continue;
+    case '(': from = at; continue;
+    case ')': times = (times + 1) % n; if (times) at = from; continue;
     case 's': case 'c': has_it_for(what == 'c' || g_letters.turns[j->nth] % 600 >= 540 ? n : 1); computed = 1; continue;
     case '.': IS(pion_aio_check(j->io), 0); break;
     case 'z': late_sleep(j->io); since = late_now(); break;
@@ -97,6 +101,7 @@ static void does_by_letters(fjob *j) {
     case 'U': has[n] = 0; late_lock(n, LEAVES_IT, j->nth); __wrap_pion_mutex_unlock(&g_letters.m[n]); continue;
     case 't': __wrap_pion_chan_recv_timeout(g_letters.none, 3600000, &since); continue;
     case '+': starts_one(j, n); continue;
+    case 'p': g_letters.lies[n][k]++; if (pion_aio_chan_send(j->io, g_letters.c[n][k], asked)) IS(g_letters.over > 0, 1); break; /* closed */
     default:
       if (!hears) { g_letters.lies[n][k]++; __wrap_pion_chan_send(g_letters.c[n][k], asked); continue; }
       if (!__wrap_pion_chan_recv(g_letters.c[n][k], &since)) continue;
@@ -130,18 +135,37 @@ static int64_t how_late(int64_t io, const char *const *of, int timer) {
   for (int i = 0; i < g_letters.n; i++) if (g_letters.most[i] > most) most = g_letters.most[i];
   return most;
 }
-/* In ms, how long it was on `main` on 30 December 2026: with `Fibers` by name on one core, without and with a timer, and the same with `Auto` on one core. There is no number for `Auto` where somebody stops
+/* In ms, how long it is since 31 December 2026: with `Fibers` by name on one core, without and with a timer, and the same with `Auto` on one core. There is no number for `Auto` where somebody stops
  * while it has a lock: such a one gives its thread away, and the clock of this test is that thread's. */
 static const struct { int most[2][2]; const char *of[12]; } g_programs[] = {
-  /* More than 0.3 s, and nobody has mended it so far. Whoever is called for a lock lets the next one of the line go first, but each time that anybody looks, and meanwhile the others take that lock (`line_first`). */
-  {{{1061, 1061}}, {"1 L.c500U", "1 Lc500U.", "1 c2000."}},
-  /* Nor this: of those that wait for one `Channel` the next one is only called once the one before it had its turn (`is_long_way` asks for `seats`). */
-  {{{600, 500}, {100, 100}}, {"2 c50000.", "8 c1n.", "8 gc1"}},
+  /* Two locks, each handed on between two tasks. All four go in front of the line, where nobody stands. When whoever was called last went first each time (`line_called`), one of them never had its turn (1.5 s). */
+  {{{15, 15}}, {"1 Lc5U", "1 L1c5000U1", "1 L.|c5UL", "1 L1.|c5U1L1"}},
+  /* Two locks as well. Then whoever wants both of them never had its turn (1.4 s). */
+  {{{21, 22}}, {"1 Lc20000Un", "2 L1c500U1", "1 LL1.c500UU1", "1 gc500"}},
+  /* One lock that is handed on, and a `Channel` where several wait for a question. Whoever is called for the lock lets the line go first while something is owed. But in the very turn that paid the last of it one
+   * of the `Channel` was called, went in front and computed for long, and so on until the end (1.5 s). */
+  {{{40, 40}}, {"1 L.|c5UL", "1 c5qa", "1 hc10000r", "1 c5qa", "1 hc10000r", "1 hc20000r", "1 Lc5U."}},
+  /* So it was where two ask and answer each other and nobody else waits there, */
+  {{{21, 21}}, {"1 qac310.", "1 hc10000r", "1 L.c200U.", "1 Lc310U"}},
+  /* and here once a turn from the line said nothing about how long somebody takes (`turn_ends`). Before that it was as long as now. */
+  {{{6, 6}}, {"1 qac5000.", "1 hc5000Lc500Ur.", "2 L.c310U."}},
+  /* Four locks that are handed on, beside one that computes for long. When the line had its time behind each of those that were called the last of them waited for 0.56 s. */
+  {{{142, 142}}, {"2 L.|c310UL", "2 L1.|c310U1L1", "2 L2.|c310U2L2", "2 L3.|c310U3L3", "1 c140000."}},
+  /* One of those that hand on a lock took long before it began to wait for it. When that counted while it was called (`line_first`), it never had its turn either (1.06 s). */
+  {{{2, 2}}, {"1 L.c500U", "1 Lc500U.", "1 c2000."}},
+  /* Eight that wait for one `Channel`, beside turns that take long. When the next one was only called once the one before it had its turn (`is_long_way`), the last one waited for 0.6 s. */
+  {{{100, 100}, {100, 100}}, {"2 c50000.", "8 c1n.", "8 gc1"}},
   /* A lock that is handed on, with somebody in line. */
   {{{2, 2}}, {"1 L.c500U", "1 Lc500U", "1 c2000."}},
   {{{17, 17}}, {"2 L.|c500UL", "1 L.|c500nUL", "1 gc500", "4 c500."}},
-  /* One that was quick so far computes for long with such a lock, and has two of these turns before anybody in line has one. If the next one went first only once, which would mend the first program here, it would have three (447 ms). */
+  /* One that was quick so far computes for long with such a lock, and has two of these turns before anybody in line has one. If the next one went first only once, as was tried, it would have three (447 ms). */
   {{{299, 299}}, {"1 L|s149000UL", "1 L.|c10UL", "3 c1."}},
+  /* One was quick so far, and now computes for 45 ms with a lock. Two wait for that one, and have it for 20 ms each. Somebody else was called for another lock before all that, and so goes in front of the line.
+   * But who had been called by then was noted only when somebody looked, and while turns are short nobody does: so that one went behind the first of the two, who was called last (65 ms; `owes_none`). */
+  {{{45, 45}}, {"1 L.(c1UL)9n2|c1UL", "1 L.|c1UL", "1 L1g2p1p1p1c45000U1p1|g1", "2 L1|c20000U1L1", "1 c1."}},
+  /* The same, when 40,000 were called for that other lock before. With 16 bits for their number each of the two passed for one who had been called before the debt then, too, whenever that was. So they went in front
+   * by turns, and somebody in line waited for 0.36 s. */
+  {{{45, 45}}, {"1 L.(c1UL)20000n2|c1UL", "1 L.|c1UL", "1 L1g2p1p1p1c45000U1p1|g1", "2 L1|c20000U1L1", "1 c1."}},
   /* Two that talk to each other go in front of the line, but not for ever, and not once one of them takes long. */
   {{{22, 27}, {28, 28}}, {"4 c5000.", "1 c200qa", "1 hc200r"}},
   {{{170, 185}, {170, 185}}, {"1 c85000qa", "1 hc1r", "1 c15000."}},

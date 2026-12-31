@@ -26,6 +26,7 @@ CI_LINUX_EXCLUDED_WORKFLOWS = frozenset({
     ".github/workflows/ci-cache-prune.yml",
 })
 FFMPEG_WORKFLOWS = frozenset({
+    ".github/workflows/aio-kernels.yml",
     ".github/workflows/ffmpeg-macos.yml",
     ".github/workflows/ffmpeg-devices-macos.yml",
     ".github/workflows/ffmpeg-web.yml",
@@ -56,6 +57,7 @@ MACOS_EXCLUDED_FILES = frozenset({
     "index/ffmpeg_stream.toml",
     "index/ffmpeg_devices.toml",
     "index/whisper.toml",
+    "scripts/aio-kernels.sh",
     "scripts/ci-apt.sh",
     "scripts/ci-c-suite-linux.sh",
     "scripts/ci-cc.sh",
@@ -212,6 +214,16 @@ def in_scope(scope, path):
         return (
             path in (".github/workflows/ffmpeg-oldest.yml", "scripts/main_reuse.py")
             or path.startswith("packages/ffmpeg/native/")
+        )
+    if scope == "aio-kernels":
+        return (
+            path in (
+                ".github/workflows/aio-kernels.yml",
+                "scripts/aio-kernels.sh",
+                "scripts/ci-apt.sh",
+                "scripts/main_reuse.py",
+            )
+            or path.startswith("packages/aio/native/")
         )
     if scope == "whisper":
         return (
@@ -1289,6 +1301,17 @@ def workflow_output(name, env, fetch=api, now=None):
             skip = decide_ffmpeg_oldest_reuse(env, fetch)
         except Exception as error:
             print(f"Run ffmpeg-oldest: incomplete reuse evidence ({type(error).__name__})")
+            skip = False
+        return [("skip", skip)]
+    if name == "aio-kernels":
+        try:
+            skip = decide_multi_job_workflow_reuse(
+                env, "aio-kernels.yml",
+                [("Linux 5.4 to 6.12", "reuse-aio-kernels-pr{number}")],
+                "aio-kernels", fetch,
+            )
+        except Exception as error:
+            print(f"Run aio-kernels: incomplete reuse evidence ({type(error).__name__})")
             skip = False
         return [("skip", skip)]
     if name == "whisper":

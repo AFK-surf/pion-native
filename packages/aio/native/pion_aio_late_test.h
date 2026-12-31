@@ -166,6 +166,14 @@ static const struct { int most[2][2]; const char *of[12]; } g_programs[] = {
   /* The same, when 40,000 were called for that other lock before. With 16 bits for their number each of the two passed for one who had been called before the debt then, too, whenever that was. So they went in front
    * by turns, and somebody in line waited for 0.36 s. */
   {{{45, 45}}, {"1 L.(c1UL)20000n2|c1UL", "1 L.|c1UL", "1 L1g2p1p1p1c45000U1p1|g1", "2 L1|c20000U1L1", "1 c1."}},
+  /* A lock that is handed on, beside one that has short turns and then a few long ones. What was owed to the line was kept while nobody looked, and each time that somebody did it was more. So once turns took long
+   * whoever was next for the lock stood in line until all of that was paid (0.43 s, and 12 s where turns had been short for 12 s before). */
+  {{{43, 43}}, {"2 L.|c21353UL", "1 s7123."}},
+  /* A lock that is handed on, beside many that are quick. Somebody looked for 32 turns and no longer, however many stood in line, and behind that the two with the lock went in front again (200 ms, and 600 beside 95). */
+  {{{100, 100}}, {"2 L.|c50000UL", "22 c10."}},
+  /* Somebody waits for a `Channel` beside two that hand on a lock. That nothing is owed any more as soon as all in line had a turn was tried: here nobody stands there, so these two went first 32 times, and whoever the
+   * `Channel` woke waited in front (595 ms). */
+  {{{35, 35}}, {"1 hc1r", "2 L1.|c17503U1L1", "1 qac3901."}},
   /* Two that talk to each other go in front of the line, but not for ever, and not once one of them takes long. */
   {{{22, 27}, {28, 28}}, {"4 c5000.", "1 c200qa", "1 hc200r"}},
   {{{170, 185}, {170, 185}}, {"1 c85000qa", "1 hc1r", "1 c15000."}},

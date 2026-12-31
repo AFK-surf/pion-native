@@ -1,2 +1,0 @@
-| A copy by `Remuxer` of the sound alone could go on for up to 10 s behind the end of its clip, without an error, where the times of the packets are rounded for the new file: Opus into Matroska, or the sound of an MPEG-TS file into MP4 or Matroska | The clip ends with the packet that is playing at the end asked for | No change needed |
-| 用 `Remuxer` 只复制声音时，如果数据包的时间写进新文件要取整（例如把 Opus 放进 Matroska，或者把 MPEG-TS 里的声音放进 MP4 或 Matroska），一个片段可能比要求的结束时间多出最多 10 秒，也不报错 | 片段到要求的结束时间正在播放的那个数据包为止 | 不用改 |

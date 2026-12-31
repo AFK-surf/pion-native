@@ -8105,14 +8105,18 @@ static void test_cores_soon(void) {
 }
 /* The same in front of a call that may wait. There a task lets the others go first, too, but has nothing else to do: without a ring before each receive, everywhere before
  * one of a datagram and before the `wait` of a `Batch`. All of it is there already, so nobody does wait, and the two go by turns. But where somebody had more to do that holds
- * for the whole round, whoever has a turn behind it. */
+ * for the whole round, whoever has a turn behind it: whoever opened the group, or one of its tasks. */
 enum { FROM_STREAM, FROM_DATAGRAMS, FROM_BATCH };
+enum { NOBODY_HAS_MORE, OPENER_CHECKS, OPENER_SLEEPS, TASK_CHECKS, TASK_SLEEPS, TASK_SLEEPS_ITSELF, MORE_KINDS };
 static void soon_receives(fjob *j) {
   char x;
   int64_t at[4], h = j->nth == FROM_STREAM ? j->a : j->nth == FROM_DATAGRAMS ? udp_at(j->io, "127.0.0.1", at) : pion_aio_batch_open(j->io, 1, 8);
   from_t who;
   pion_aio_done d;
   CHECK(h > 0);
+  if (j->limit == TASK_CHECKS) IS(pion_aio_check(j->io), 0);
+  if (j->limit == TASK_SLEEPS) IS(pion_aio_sleep(j->io, 0), 0);
+  if (j->limit == TASK_SLEEPS_ITSELF) __wrap_pion_sleep_ms(NULL, 0); /* `sleep` of the runtime, not of an `Io` */
   for (int i = 0; i < 5; i++) {
     if (j->nth == FROM_STREAM) IS(pion_aio_recv(j->io, h, &x, 1, 5000), 1);
     else if (j->nth == FROM_DATAGRAMS) IS(arrives(j->io, h, h, at, "x", 1, &x, 1, &who), 1);
@@ -8129,14 +8133,14 @@ static void test_cores_no_hurry(void) {
   IS(pion_aio_group_enter(io), 0);
   pion_aio_test_get_on(1);
   pion_aio_test_tick(100);
-  for (int kind = 0; kind <= FROM_BATCH; kind++) for (int more = 0; more < 3; more++) {
+  for (int kind = 0; kind <= FROM_BATCH; kind++) for (int more = 0; more < MORE_KINDS; more++) {
     fjob j[2];
     for (int i = 0; i < 2 && kind == FROM_STREAM; i++) c[i] = pair(io, l, &raw[i]);
     if (kind == FROM_STREAM) put_there(raw, c, 2, "12345", 5);
     IS(pion_aio_group_enter(io), 0);
     pion_aio_test_lap(1, NULL);
-    for (int i = 0; i < 2; i++) { j[i] = (fjob){.f = soon_receives, .io = io, .a = c[i], .nth = kind}; fgo(&j[i]); }
-    if (more) IS(more == 1 ? pion_aio_check(io) : pion_aio_sleep(io, 0), 0);
+    for (int i = 0; i < 2; i++) { j[i] = (fjob){.f = soon_receives, .io = io, .a = c[i], .nth = kind, .limit = i ? 0 : more}; fgo(&j[i]); }
+    if (more == OPENER_CHECKS || more == OPENER_SLEEPS) IS(more == OPENER_CHECKS ? pion_aio_check(io) : pion_aio_sleep(io, 0), 0);
     pion_aio_group_exit();
     IS(pion_aio_test_lap_least(ROUNDERS), more ? 1000000 : 20000000);
     for (int i = 0; i < 2 && kind == FROM_STREAM; i++) hang_up(raw[i]);

@@ -793,7 +793,7 @@ enum { UNKNOWN, QUICK_ONE, STEADY_ONE, LONG_ONE };
 #define PACE_MOST 64
 static __attribute__((noinline)) void pace_of(sched *s) {
   fiber *me = s->cur;
-  const int64_t took = now_ns() - s->since;
+  const int64_t took = turns_now() - s->since;
   const int quick = took < QUICK_NS;
   s->since = 0;
   me->step = !quick ? 0 : me->pace != QUICK_ONE ? 1 : me->step < PACE_MOST ? 2 * me->step : PACE_MOST;
@@ -1145,7 +1145,7 @@ PLAINLY void fiber_some(sched *s, int over, const int cores) { /* `cores`: the t
       if (!atomic_load_explicit(&s->rests, memory_order_relaxed)) sched_rests(s, 1);
       do sched_idle(s); while (!s->ready && !(f = sched_next(s, ARE_LONG(s))) && !s->ready); /* what has not begun it puts into the line */
       sched_busy(s);
-      if (from) s->slept += now_ns() - from;
+      if (from) s->slept += turns_now() - by_turns(from);
     }
     if (!f) ready_await(s);
   }

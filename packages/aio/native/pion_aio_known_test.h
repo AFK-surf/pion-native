@@ -66,11 +66,11 @@ static void asks_for_known(fjob *j) {
   int tells = can_be_known(name);
   for (int round = 0;; round++) {
     int bad = -1, could = 0, asked = 0, opens = 0;
-    pion_aio_test_refuse_names(0);
     for (int i = 0; i < 2 * (int)(sizeof g_names / sizeof *g_names) && bad < 0; i++) {
       const int follow = g_names[i / 2].follow;
       if ((opens = i & 1) && !follow) continue; /* there is no way to open a link */
       snprintf(name, sizeof name, "%s/%s", g_known, g_names[i / 2].name);
+      pion_aio_test_refuse_names(0); /* what the system may have old, as before Linux 6.1 all in memory (`tmpfs`), does not count here: see `asks_in_vain` */
       (void)stat_says(name, follow, (int64_t[7]){0}); /* so that it lies there */
       could = is_known(name, follow);
       asked = opens ? opens_name(j->io, name) : asks_name(j->io, name, follow);
@@ -497,7 +497,7 @@ static _Noreturn void asks_slow(void) {
   CHECK(!kill(serving, SIGKILL) && waitpid(serving, NULL, 0) == serving && !umount2(g_known, MNT_DETACH)); /* so the next one gets its number */
   if (mount("pion", g_known, "tmpfs", MS_NOSUID | MS_NODEV, "")) has_none("no `tmpfs` may be mounted there");
   snprintf(g_path, sizeof g_path, "%.250s/file", g_known);
-  test_fiber_closes(io); /* there it takes no time to close what was written anew */
+  if (since_linux(6, 1)) test_fiber_closes(io); /* there it takes no time to close what was written anew. Before, `tmpfs` says no more of itself than the one whose number it has got (`closes_how`) */
   IS(pion_aio_shutdown(io), 0);
   _exit(0);
 }

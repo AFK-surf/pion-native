@@ -347,7 +347,7 @@ static void test_rings_give_way(int mode, int no_ring) {
   pion_aio_test_as_child(0);
   IS(pion_aio_recv(io, g_quiet.c, addr, 1, 1), PION_AIO_E_TIMED_OUT); /* its bell is there by now */
   two_begin(&j);
-  for (int i = 0; i < 3 * WANTS; i++) {
+  for (int i = 0, again = 0; i < 3 * WANTS; i++) {
     int what = i / 3, kept = i % 3 != 2, spare = i % 3 == 1;
     if ((what == W_GROUP && mode != PION_AIO_FIBERS) || (spare && what < (mode == PION_AIO_THREADS ? W_IO : W_BATCH))) continue;
     if (what == W_WAITS && (no_ring || (mode != PION_AIO_FIBERS && mode != PION_AIO_URING))) continue;
@@ -357,6 +357,8 @@ static void test_rings_give_way(int mode, int no_ring) {
     int64_t got = asks_for(what, io, l, b);
     int32_t left = pion_aio_test_rings_kept();
     unfill();
+    if (kept && got == -EMFILE && what >= W_TASKS && again++ < 100) { i--; continue; } /* these do not even wait for the lock of the kept rings, which somebody had just then (`room_retry`) */
+    again = 0;
     int fine = kept ? got >= 0 && !left : got == -EMFILE;
     if (!fine) fprintf(stderr, "want %d, %s kept, %d to spare: %lld, %d are left\n", what, kept ? "two" : "none", spare, (long long)got, left);
     CHECK(fine);

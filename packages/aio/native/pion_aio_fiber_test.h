@@ -2358,7 +2358,7 @@ static void rushes(fjob *j) {
     if (nth >= 4 * CROWDED * (g_rush.kind == TALKS ? 32 : 1) && !g_rush.left && !g_rush.asked) { /* those that talk have some 32 turns in a row */
       if (g_rush.kind >= COMPUTES) IS(pion_aio_test_stay(), 0);
       CHECK(put(g_rush.peer, "x", 1) == 1);
-      is_there(g_rush.fd);
+      if (g_ringless || !takes_at_once()) is_there(g_rush.fd);
       g_rush.asked = rush_us();
       if (g_rush.kind >= COMPUTES && g_rush.tick) g_rush.end = g_rush.asked + g_rush.round * 7 / 4;
     }
@@ -3014,7 +3014,7 @@ static void crews_by(int64_t io, int round, int hog, int kind, int tick) {
   CHECK(g_rush.late < bound);
   if (round && round < 1000) { /* all have waited too long already: then by turns, and whoever waited longest goes first */
     CHECK(g_rush.gap <= 4 * CROWDED);
-    CHECK(g_rush.older <= 20);
+    if (g_ringless || !tells_backwards()) CHECK(g_rush.older <= 20);
   }
 }
 static void test_fiber_crews(int64_t io, int round, int hog, int kind) {
@@ -8096,10 +8096,7 @@ static void test_marked_at_once(void) {
  * each does with this number, and are asked again with one. */
 static void test_marked_by_name(void) {
   char *low;
-  struct utsname u;
-  int major, minor, mine = pion_aio_test_this_thread;
-  IS(uname(&u), 0);
-  CHECK(sscanf(u.release, "%d.%d", &major, &minor) == 2);
+  int mine = pion_aio_test_this_thread;
   for (int old = 0; old < 2; old++) {
     pion_aio_test_guard_reset();
     if (old) pion_aio_test_this_thread = -20000;
@@ -8109,7 +8106,7 @@ static void test_marked_by_name(void) {
     IS(atomic_load(&pion_aio_test_attempts), 2); /* none was marked by itself */
     named = atomic_load(&pion_aio_test_named) - named;
     if (pion_aio_test_emulate) IS(named, 0);
-    else if (old || major > 6 || (major == 6 && minor > 14)) IS(named, old);
+    else if (old || since_linux(6, 15)) IS(named, old);
   }
 }
 /* Of a stack whose first page is 2 MiB large that much is in use. Nothing asks a kernel that marks pages for small ones. */

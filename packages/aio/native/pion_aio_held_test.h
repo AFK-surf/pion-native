@@ -437,6 +437,8 @@ static void test_held_shares(void) {
     good += are_shared(j, SENDS_MANY, OUTSIDE, pion_aio_test_given() - given, pion_aio_test_sends() - gives, round);
   }
   as_usual();
+  /* Here nobody takes over. When the system holds that thread up for long between two starts, another one would have all others, and what it starts from then on does not count (`own` in `fresh_add`). */
+  pion_aio_test_takes(0);
   for (int64_t nth = 0; !nth;) {
     brought w = {0};
     fjob first = {.f = is_at_it, .io = io, .a = (int64_t)(uintptr_t)&w}, j = first;
@@ -448,6 +450,7 @@ static void test_held_shares(void) {
     pion_aio_group_exit();
     nth = j.got;
   }
+  pion_aio_test_takes(1);
   IS(pion_aio_shutdown(io), 0);
 }
 /* ---- Another thread shuts the Io down, and is through with that before the one with the group leaves it: the threads that ran its
@@ -3622,7 +3625,7 @@ static void ring_iowq_body(int64_t io, void *arg) {
   IS(put(raw[0], "a", 1), 1);
   UNTIL(h->b == 'a');
   IS(atomic_load(&h->n), 0);
-  nobody_comes();
+  if (since_linux(6, 2)) nobody_comes(); /* before, that thread tells the ring itself, and then somebody may go on */
   IS(put(raw[0], "b", 1), 1);
   while (atomic_load(&h->n) < 2) IS(pion_aio_sleep(io, 1), 0);
   all_listed(io, others + 1);
@@ -3676,6 +3679,7 @@ static void test_held_ring_fflush(void) { run_on_hired_ring(1, ring_fflush_body,
 
 static void test_held_ring(void) {
   pion_aio_test_rings_back();
+  if (!since_linux(6, 1)) { RUN(test_held_auto_epoll()); return; } /* there nobody takes over from a thread that has a ring (`ring_all_wait`) */
   RUN(test_held_by_name(0));
   RUN(test_held_by_name(1));
   RUN(test_held_ring_data());

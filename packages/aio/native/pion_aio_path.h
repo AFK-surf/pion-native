@@ -217,12 +217,20 @@ static int32_t path_run(void *with) {
  * threads that do it for them go from one name to the next. But with a look in vain before each of these they are through too soon, and have to be called
  * again and again: names in `/proc` took three times the processor time, and less than half of what came on top was the look itself. */
 static _Thread_local uint32_t t_unknown;
+/* No file is opened at once before then, see `open_at_once`. 0: none that this thread opened lay elsewhere, so it does not ask for the time. */
+static _Thread_local int64_t t_elsewhere;
+#define RESTS 100 /* for so many times as long as it took to open one that lies elsewhere */
 #ifdef PION_AIO_TESTING
-static _Atomic int32_t g_refuse_names;
+static _Atomic int32_t g_refuse_names, g_rests = RESTS;
+AS_WIDE(RESTS, g_rests);
 void pion_aio_test_refuse_names(int32_t code) {
   atomic_store(&g_refuse_names, code);
   t_unknown = 0;
+  t_elsewhere = 0;
 }
+void pion_aio_test_rests(int32_t times) { atomic_store(&g_rests, times); }
+#undef RESTS
+#define RESTS atomic_load(&g_rests)
 static int refused(int32_t code) { return code > 0 && (errno = code); }
 #define REFUSED(sign) refused(atomic_load(&g_refuse_names) * (sign))
 #else
@@ -265,13 +273,17 @@ static AWAY int look_at_once(path_job *j) {
 /* The same to open a file for reading: then it is open already, or there is none, and that took no longer than `open`. -EAGAIN: a thread has to do it.
  *
  * Whether the file lies on this machine nobody can say before that: to ask first would take two thirds as long again. Where it does not, whoever has it
- * was asked just now, and this thread waited for that. So then the next names go to a thread, as behind eight that the system does not know.
+ * was asked just now, and this thread waited for that. So then the next names go to a thread, as behind eight that the system does not know. But one in
+ * 64 comes round soon where many tasks open files, and each file on this machine ends that count. So from the second one on it is timed, and none is
+ * opened at once for a hundred times as long: this thread waits for some hundredth of the time.
  *
  * One to write goes to a thread each time: it may have to be made, and that the system does not do from memory. Whoever calls does not ask for that by itself:
  * a branch on it in front of `CALL` tells what `at_once` is behind it, so clang goes two ways with a `comes_in` each, and asks in front of both where the
  * thread's data are (`pion_aio_moved.py`). */
 static AWAY int open_at_once(const char *name, int direct, int write, uint8_t *drags) {
   if (write || !may_be_known()) return -EAGAIN;
+  int64_t from = t_elsewhere ? now_ns() : 0;
+  if (from < t_elsewhere) return -EAGAIN;
   struct open_how how = {.flags = (uint64_t)opens_with(0, direct), .resolve = RESOLVE_CACHED};
   file_says x;
   int fd = REFUSED(1) ? -1 : (int)syscall(__NR_openat2, AT_FDCWD, name, &how, sizeof how), e = fd < 0 ? errno : 0;
@@ -282,9 +294,13 @@ static AWAY int open_at_once(const char *name, int direct, int write, uint8_t *d
     return -EAGAIN;
   }
   if (e || (x.attributes_mask & HERE)) t_unknown = 0;
-  else if (t_unknown < 8) t_unknown = 8;
   if (e) return -e;
-  *drags = drags_as(fd, 0, &x);
+  *drags = drags_as(fd, 0, &x); /* where nobody knows yet what has it, that is asked as well */
+  if (!(x.attributes_mask & HERE)) {
+    if (t_unknown < 8) t_unknown = 8;
+    int64_t now = now_ns();
+    t_elsewhere = now + (from ? RESTS * (now - from) : 0);
+  }
   return opened(fd, x.mode, direct);
 }
 #else

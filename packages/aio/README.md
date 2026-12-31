@@ -499,7 +499,9 @@ own `Channel`, `Mutex`, `scope` and `sleep_ms`. On Linux and macOS, `Auto` takes
 - `open_file` goes to those threads as well (since 0.15.1), since to open or make a file can take seconds while the disk is busy. Only on
   Linux, and only to read, a task opens at once what the system has in memory. The rules are those of `stat_file` but for one: whether the
   file lies on this machine shows only once it is open. So the first one on NFS, SMB or FUSE may hold up the others for as long as the server
-  takes; after it only one in 64 is tried at once. With `write` a thread opens each file, since it may have to be made.
+  takes; after it only one in 64 is tried at once, until a file on this machine is opened that way. Each later one on a server is timed
+  (after 0.15.6): for a hundred times as long as it took none is tried at once. With `write` a thread opens each file, since it may have to be
+  made.
 - An `Io` has 32 of those threads, for all its files and names together. So no more than 32 of these calls are under way at a time, however
   many tasks make one. A thread that is at the same call for longer than 0.1 s does not count (since 0.15.6): another one takes its place, up to
   512 in all. So while 40 tasks wait for a server that does not answer, a file on this machine is opened after 0.1 to 0.2 s, and behind 200 of

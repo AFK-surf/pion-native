@@ -5216,7 +5216,7 @@ int main(int argc, char **argv) {
 #endif
   SECTION(PION_AIO_EPOLL, "fallback", RUN(test_fallback(io > 0)));
 #ifdef FIBERS
-  if (!TSAN) SECTION(PION_AIO_FIBERS, "names", RUN(test_names_known()); RUN(test_names_in_vain()); for (int i = 0; i < 2; i++) RUN(test_names_held_up(i)); RUN(test_names_bound()); RUN(test_names_too_late()); RUN(test_names_served()));
+  if (!TSAN) SECTION(PION_AIO_FIBERS, "names", RUN(test_names_known()); RUN(test_names_in_vain()); RUN(test_names_elsewhere()); for (int i = 0; i < 2; i++) RUN(test_names_held_up(i)); RUN(test_names_bound()); RUN(test_names_too_late()); RUN(test_names_served()));
 #endif
   if (io > 0) {
 #ifdef FIBERS

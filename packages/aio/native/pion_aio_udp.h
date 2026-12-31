@@ -109,7 +109,7 @@ int32_t pion_aio_shutdown_send(int64_t io, int64_t c) {
   int32_t e = 0;
   if (s->p) e = 0; /* what the test feeds does not wait for it */
 #ifdef _WIN32
-  else if (shutdown(SOCK(s->fd), SD_SEND)) e = last_error();
+  else e = end_sending(s);
   poke(atomic_load(&s->bell)); /* one that waits until it can send: the system lets it sleep on */
 #ifdef FIBERS
   if (!s->p) asks_end(s, !e);

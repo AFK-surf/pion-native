@@ -297,8 +297,8 @@ enum { IF_DELETED = 1, DRAGS, LARGE_FILE = 256 << 10 }; /* `slot.drags`: only if
 #define GEN_AT (SLOT_BITS + 1)
 #define CHUNK 65536 /* tables with a place for each slot grow by so many */
 #define CHUNKS (SLOTS / CHUNK)
-#if defined(_WIN32) && defined(FIBERS)
-#define SLOT_SIZE 128 /* the second line is for tasks that wait there */
+#ifdef _WIN32
+#define SLOT_SIZE 128 /* the second line is for tasks that wait there, and for `out` */
 #else
 #define SLOT_SIZE 64 /* a line of the cache (one of Apple's holds two slots): a call finds there all that it asks of a connection */
 #endif
@@ -314,6 +314,9 @@ typedef struct {
   union {
     _Atomic int32_t has;     /* an Io: so many things open that its `shutdown` closes, so 0 in the end; changed under the table's lock */
     _Atomic int32_t whole;   /* a connection on macOS: see `whole_of` */
+#ifdef _WIN32
+    _Atomic int32_t ends;    /* a connection: its sending side is about to end, or has. See `end_sending` */
+#endif
 #ifdef __linux__
     _Atomic int32_t held_in_ring; /* Linux io_uring: set while an abandoned ring may still hold an op on this socket */
 #endif
@@ -333,16 +336,20 @@ typedef struct {
    * `shutdown` wakes nobody who waits there. Linux: of a listener, where that is so too (`is_deaf`). In the child of a `fork`: of
    * all that was open before, once somebody waited there (`bell_in`). Windows: of a connection, see `room_bell`. */
   _Atomic int32_t bell;
-#if defined(_WIN32) && defined(FIBERS)
-  _Alignas(64) mu mu;         /* of the next four. Only that of a `home` is taken with it */
+#ifdef _WIN32
+  _Alignas(64) mu out;        /* of a connection: all who hand the system something to send have it together, and who ends that side has it alone */
+#ifdef FIBERS
+  mu mu;                      /* of the next four. Only that of a `home` is taken with it */
   struct asked *asks;         /* about this socket: `ask_again` */
   struct home *_Atomic home;  /* the thread whose port tells of it: `pion_aio_fiber_notes.h` */
-  _Atomic int32_t mute;       /* this side sends no more: nobody waits until it can */
   _Atomic int32_t elsewhere;  /* so many waits in a row were not at its `home` */
+  _Atomic uint8_t mute;       /* this side sends no more: nobody waits until it can */
   /* The rest is its home's alone. */
-  int32_t wanted, armed;      /* its place in `wants`, from 1 on; what the system is to tell of next */
+  int8_t armed;               /* what the system is to tell of next */
+  int16_t wanted;             /* its place in `wants`, from 1 on */
   struct on_fd *waits[2];     /* who waits there, to read and to write: the last one */
   int64_t let_go;             /* the handle, from the packet that says that its note is gone until the system takes a new one: it may refuse that */
+#endif
 #endif
 } slot;
 /* `slot.line`, used by `pion_aio_fiber.h` and `pion_aio_send.h`. */
@@ -717,8 +724,8 @@ static _Thread_local group *t_holds; /* of a task's thread: the group that waits
  * settled that another thread does it for a task; 40: a thread is about to open a group of an `Io` that may be over by now; 41: there is room for new
  * stacks, without their guards yet; 42: in the child of a `fork` a call has come to a channel from before, and is about to put it right; 47: a value was taken out of a channel, and is not
  * taken off its count yet; 49: on macOS one that is at a channel is about to wait, since another thread forks; 50: a call has looked whether somebody canceled it, and
- * is about to have what a cancel rings; 51: a thread without tasks was called for a `Mutex`, and is not there yet. What others do right then is
- * what the tests are after. */
+ * is about to have what a cancel rings; 51: a thread without tasks was called for a `Mutex`, and is not there yet; 54: on Windows
+ * something is about to be handed to the system to send. What others do right then is what the tests are after. */
 static void (*_Atomic g_gap)(int32_t);
 void pion_aio_test_gap(void (*f)(int32_t));
 void pion_aio_test_gap(void (*f)(int32_t)) { atomic_store(&g_gap, f); }

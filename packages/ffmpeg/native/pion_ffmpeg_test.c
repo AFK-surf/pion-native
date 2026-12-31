@@ -9018,6 +9018,40 @@ static void test_sound_overlap(void) {
     EQ(remove(path), 0);
 }
 
+// A clip of the sound alone ends with the packet that is on where it ends, also where the output's clock has each one end just
+// behind the beginning of the next.
+static void test_sound_end(void) {
+    static const char *const outs[] = {"ends.mka", "ends.mp4", "ends.ts"};
+    char sound[512], out[512];
+    if (avcodec_find_encoder_by_name("opus") == NULL) {
+        printf("skipped: the end of a clip of the sound alone, no encoder of Opus\n");
+        return;
+    }
+    sound_alone(at(sound, "ends.ogg"), NAMES("\0\0\0\0\0opus\0strict=-2"), RATE); // 20 ms each, the first one from -2.5 ms on
+    media_t *in = load(sound);
+    for (int i = 0; i < 3; i++) {
+        for (int64_t end = 100000; end < 900000; end += 77000) {
+            int64_t actual = 0, h = remuxer(at(out, outs[i]), PION_FFMPEG_COPY_AUDIO);
+            EQ(add(h, sound, 0, end, &actual), 0);
+            EQ(run(h), 0);
+            EQ(pion_ffmpeg_remux_close(h), 0);
+            media_t *copy = load(out);
+            int want = 0;
+            for (int k = 0; k < count(in, 0); k++) {
+                want += in->p[nth(in, 0, k)].pts - in->f->start_time < end;
+            }
+            if (count(copy, 0) != want) {
+                fprintf(stderr, "%s up to %lld us: %d packets instead of %d\n", outs[i], (long long)end, count(copy, 0), want);
+                exit(1);
+            }
+            unload(copy);
+            unlink(out);
+        }
+    }
+    unload(in);
+    unlink(sound);
+}
+
 // 10 ms of Opus are one packet, the first and the last: what is to be left out at its end hides nothing of what lies before
 // the beginning.
 static void test_delay_of_one(void) {
@@ -14556,6 +14590,7 @@ static const test_t TESTS[] = {
     {test_carried, "carried", ONE_THREAD},
     {test_cancel, "cancel", 0},
     {test_copy_sound, "copy sound", ONE_THREAD},
+    {test_sound_end, "sound end", ONE_THREAD},
     {test_copy_damaged, "copy damaged", ONE_THREAD},
     {test_hidden, "hidden", ONE_THREAD},
     {test_join_ts, "join ts", ONE_THREAD},

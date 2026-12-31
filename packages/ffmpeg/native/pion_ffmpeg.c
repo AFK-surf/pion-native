@@ -17812,8 +17812,10 @@ static int take(remux_t *m, clip_t *c, lane_t *lane, AVPacket *pkt) {
         if (video && !lead->done) {
             return hold(m, &lane->held, pkt);
         }
+        // The others go on for as long as the last packet of the primary one does. Where that is the sound itself, each packet would
+        // make place for the next one: rounded to another clock, it may begin just before the one before it is over.
         int rc = give_held(m, lane, last_shown(m, c));
-        if (rc < 0 || t >= last_shown(m, c)) {
+        if (rc < 0 || lane == lead || t >= last_shown(m, c)) {
             lane->done = 1;
             return rc;
         }

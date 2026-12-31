@@ -144,7 +144,7 @@ int32_t pion_aio_is_open(int64_t handle);
  * late when it looks for the answer to the first one; 8: as 5, but it lends; 9: as 8, by turns, each time that the kernel is asked;
  * 10: a standing receive that may not wait and finds nothing names a buffer that stays in the ring (Linux 6.13 to 6.17); 11: a cancel ends
  * nothing if it is for a request of the same name as the last one of that batch which a thread of the kernel did, and of tasks only every
- * other one does (before 5.17). */
+ * other one does (before 5.17); 12: every other cancel of an accept, a connect, a receive or a send of a batch ends nothing (before 5.17). */
 void pion_aio_test_refuse_uring(int32_t stage);
 /* Whether the end of a listener wakes nobody who waits there, as in gVisor. The library has to find out anew; how often it asked since the
  * last call of this is told. */

@@ -4756,7 +4756,7 @@ int32_t pion_aio_sleep(int64_t h, int64_t ms) {
   /* It sleeps from now on: a turn for the others first would come on top of its time, and that takes as long as all who stand in
    * line do. Only a task that has not waited yet lets them go first. So those that were started with it begin too, all of them sleep
    * until about the same time, and the thread wakes up for them once. */
-  if (t_sched && ms <= 0) fiber_turn();
+  if (t_sched && ms <= 0) fiber_turn_spin();
   else if (t_sched && t_sched->cur->of && !t_sched->cur->waited) fiber_turn_amid();
 #endif
   return sleeps(h, ms);

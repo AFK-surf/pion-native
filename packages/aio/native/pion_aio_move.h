@@ -24,13 +24,24 @@
  * time in use alone, a thread with thirty busy clients would look as full as one with three thousand. A thread with a seat in
  * several `Io`s tries them in turns.
  *
+ * It measures over three turns of each task, and for `LAP_LEAST` at least. But where some stand in line (`LINE_LONG`), and a turn ended
+ * though its task had something else to do (`lap.more`), it takes only `LAP_SOON`: there a thread may gather tasks as fast as that, while
+ * the others sleep. One that sends on what others put into its `Channel` goes along with whoever puts something in while it waits. At a
+ * thread with much to do something always is in it, so there it never waits again. Where each turn ends with a wait nobody is in such a
+ * hurry: one that waits for another task goes along with the one that wakes it, so it leaves by itself, and once it was given away it is
+ * back with the next answer, which costs more than it brings. Nor where a task lets the others go first in front of a call that may
+ * wait, as before each receive where there is no ring: that is all it has left to do then. Nor where it only does so for what it has
+ * begun, as whoever starts many does: most of these are over soon.
+ *
  * One that could be hired and is not there yet has all of its time left. So it is hired for that where nobody else has.
  *
  * As a rule somebody has to be left who can go on here. Two that wait for each other over the kernel, as both ends of a
  * connection do, have a turn one after the other, and apart each would have to wake a thread for it. But where turns take long
  * (`APART_TURN`) that is little, and two that compute have a core for each. There the kernel is asked before some are given away,
  * since what it told of last is one that computed meanwhile. */
-#define LAP_LEAST 20000000  /* ns: no shorter than that is measured */
+#define LAP_LEAST 20000000  /* ns: no shorter than that is measured, */
+#define LAP_SOON 1000000    /* or than that where some have more to do than one turn, */
+#define LINE_LONG 4         /* and so many stand in line */
 #define LAP_MOST 100000000  /* and no longer */
 #define LAP_OLD (LAP_MOST + LAP_MOST / 2) /* so old a round says nothing any more */
 #define LAP_ROOM 640 /* of 1024: one that uses more of its time, but not all of it, takes no more tasks */
@@ -74,6 +85,7 @@ static void lap_begin(sched *s, int64_t now) {
   s->lap.waits = 0;
   s->lap.idle = 0;
   s->lap.tasks = 0;
+  s->lap.more = 0;
   s->lap.nth += NUMBERS;
   if (s->lap.nth == NUMBERS) s->lap.nth += NUMBERS; /* keep NUMBERS free as the held-task sentinel */
   s->lap.give = 0;
@@ -111,6 +123,7 @@ int64_t pion_aio_test_lap(int32_t begin, int32_t *tasks) {
   sched *s = t_sched;
   if (begin) {
     lap_begin(s, INT64_MAX / 2);
+    s->lap.uneven = 0;
     if (begin < 0) s->lap.since = 0;
     return 0;
   }
@@ -375,6 +388,27 @@ static void sched_even(sched *s, int64_t now, int64_t lap) {
   while ((v = seat_behind(s, v)) != first);
   s->lap.uneven = uneven;
 }
+/* So long it measures at least. */
+static int64_t lap_least(const sched *s) { return s->lap.more && s->nready >= LINE_LONG ? LAP_SOON : LAP_LEAST; }
+#ifdef PION_AIO_TESTING
+/* As if so many stood in line here. */
+int64_t pion_aio_test_lap_least(int32_t in_line);
+int64_t pion_aio_test_lap_least(int32_t in_line) {
+  CALL(WAITS);
+  sched *s = t_sched;
+  const int32_t had = s->nready;
+  s->nready = in_line;
+  const int64_t least = lap_least(s);
+  s->nready = had;
+  return least;
+}
+/* So many are to go from here yet. */
+int32_t pion_aio_test_lap_gives(void);
+int32_t pion_aio_test_lap_gives(void) {
+  CALL(WAITS);
+  return t_sched->lap.give;
+}
+#endif
 /* From time to time, between two tasks. */
 static void sched_share(sched *s) {
   int64_t now = turns_now();
@@ -395,12 +429,13 @@ static void sched_share(sched *s) {
   lap_look(s, now);
   int64_t took = now - s->lap.since, ran = s->lap.turns[0] + s->lap.turns[1];
   int32_t tasks = lap_tasks(s);
-  if (!MOVE_ALL() && (took < LAP_LEAST || (ran < 3 * (int64_t)tasks && took < LAP_MOST))) return;
+  const int64_t least = lap_least(s);
+  if (!MOVE_ALL() && (took < least || (ran < 3 * (int64_t)tasks && took < LAP_MOST))) return;
   s->lap.tasks = tasks;
   int64_t used = took > 0 ? (busy_time() - s->lap.busy) * 1024 / took : 1024;
   int full = !s->lap.idle || used >= 922; /* nine tenths: with few clients there is nothing to do for a moment now and then */
   int64_t lap = full ? lap_ns(s, tasks) : 0;
-  if (full && took >= LAP_LEAST) takes_time(lap); /* less only with `MOVE_ALL`, which may be over by now */
+  if (full && took >= least) takes_time(lap); /* less only with `MOVE_ALL`, which may be over by now */
   atomic_store(&s->lap.ns, lap);
   atomic_store(&s->lap.used, full ? 1024 : used < 0 ? 0 : (int32_t)used);
   atomic_store(&s->lap.told, now);

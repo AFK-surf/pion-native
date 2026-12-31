@@ -7142,6 +7142,7 @@ static void test_cores_crowd(int64_t io) {
  * or nobody had one, a round still takes some time. The only other thread computes meanwhile, so all begin here. */
 int64_t pion_aio_test_lap(int32_t begin, int32_t *tasks);
 int64_t pion_aio_test_lap_look(int64_t each);
+int64_t pion_aio_test_lap_least(int32_t in_line);
 #define ROUNDERS 20
 static struct { _Atomic int busy, over, done, gone, alone; int64_t took[2]; } g_round;
 static void round_computes(fjob *j) {
@@ -7238,6 +7239,18 @@ static void test_cores_round(void) {
   IS(pion_aio_test_lap(0, &tasks), (ROUNDERS + 1) * 10);
   IS(tasks, ROUNDERS + 1);
   CHECK(two[0].got > had); /* they did go in front meanwhile */
+  /* So long it measures at least: shorter where some stand in line, as all of these only let the others go first (`test_cores_soon`). */
+  IS(pion_aio_test_lap_least(3), 20000000);
+  IS(pion_aio_test_lap_least(4), 1000000);
+  /* That is how long it takes to tell, by this thread's own clock: with its next look 1 ms after it began to measure, not after 20. */
+  IS(HERE(USED), -1);
+  pion_aio_test_tick(2000);
+  int64_t began = pion_aio_test_now(0);
+  while (HERE(USED) < 0) IS(pion_aio_check(io), 0);
+  CHECK(pion_aio_test_now(0) - began >= 1000000);
+  CHECK(pion_aio_test_now(0) - began < 5000000);
+  pion_aio_test_tick(100);
+  pion_aio_test_lap(1, NULL);
   atomic_store(&g_round.over, 1);
   pion_aio_group_exit();
   atomic_store(&g_round.alone, 1);
@@ -7977,9 +7990,115 @@ static void test_cores_use(int64_t io) {
   pion_aio_group_exit();
   IS(j.got, 1);
 }
+/* How soon a thread with too much to do gives some away. While each task waits behind its turn, or has only let the others go first for what
+ * it has begun, it measures over 20 ms, however many stand in line. Once one had more to do than its turn it is over 1 ms, and over three turns of
+ * each task where that takes longer: by the thread's own clock, so that it is the same on every machine. Whatever it finds has to show twice
+ * in a row. */
+int32_t pion_aio_test_lap_gives(void);
+static void soon_waits(fjob *j) {
+  int64_t v;
+  if (j->out) IS(__wrap_pion_chan_send(j->out, 1), 1); /* the last one: all of them are here */
+  IS(__wrap_pion_chan_recv(j->in, &v), 0);
+}
+static void test_cores_soon(void) {
+  static const int32_t none[1][2];
+  static fjob j[ROUNDERS * 5], more;
+  int64_t io = (pion_aio_open)(PION_AIO_FIBERS, 1000, 2), v;
+  int32_t to;
+  chan *ends = CHAN(1), *all = CHAN(1);
+  CHECK(io > 0);
+  all_there(io, 2);
+  atomic_store(&g_round.over, 0);
+  IS(pion_aio_group_enter(io), 0);
+  pion_aio_test_get_on(1); /* what begins from here on does so at this thread */
+  pion_aio_test_tick(100);
+  pion_aio_test_lap(1, NULL);
+  for (int i = 0; i < ROUNDERS * 5; i++) { j[i] = (fjob){.f = soon_waits, .io = io, .in = ends, .out = i == ROUNDERS * 5 - 1 ? all : NULL}; fgo(&j[i]); } /* behind 64 of them this one gives way */
+  IS(__wrap_pion_chan_recv(all, &v), 1);
+  IS(pion_aio_test_lap_least(ROUNDERS), 20000000);
+  more = (fjob){.f = round_turns, .io = io};
+  fgo(&more);
+  while (!more.got) IS(pion_aio_check(io), 0);
+  IS(pion_aio_test_lap_least(ROUNDERS), 1000000);
+  pion_aio_test_lap(1, NULL);
+  IS(pion_aio_test_lap_least(ROUNDERS), 20000000);
+  atomic_store(&g_round.over, 1);
+  __wrap_pion_chan_close(ends);
+  pion_aio_group_exit();
+  for (int are_long = 0; are_long < 2; are_long++) { /* a round takes 10 us, or 1 ms */
+    atomic_store(&g_round.over, 0);
+    IS(pion_aio_group_enter(io), 0);
+    pion_aio_test_tick(are_long ? 10000 : 100);
+    pion_aio_test_lap(1, NULL);
+    for (int i = 0; i < ROUNDERS * 5; i++) { j[i] = (fjob){.f = round_turns, .io = io}; fgo(&j[i]); }
+    while (!j[ROUNDERS * 5 - 1].got) IS(pion_aio_check(io), 0);
+    UNTIL(HERE(ASLEEP) == 1);
+    IS(pion_aio_test_even(none, 1, 0, &to), 0); /* and what the other one told before says nothing any more */
+    const int64_t from = pion_aio_test_now(0);
+    int rounds = 0, n;
+    pion_aio_test_lap(-1, NULL);
+    for (; !(n = pion_aio_test_lap_gives()); rounds++) IS(pion_aio_check(io), 0);
+    const int64_t took = pion_aio_test_now(0) - from;
+    if (getenv("SHOW")) fprintf(stderr, "gives %d of %d after %d us and %d rounds\n", n, ROUNDERS * 5 + 1, (int)(took / 1000), rounds);
+    IS(n, (ROUNDERS * 5 + 1) / 2);
+    CHECK(took >= 2 * 1000000 && took < 20000000);
+    CHECK(rounds >= 2 * 3);
+    atomic_store(&g_round.over, 1);
+    pion_aio_group_exit();
+  }
+  pion_aio_test_tick(0);
+  pion_aio_test_get_on(0);
+  pion_rc_dec(ends);
+  pion_rc_dec(all);
+  IS(pion_aio_shutdown(io), 0);
+}
+/* The same in front of a call that may wait. There a task lets the others go first, too, but has nothing else to do: without a ring before each receive, everywhere before
+ * one of a datagram and before the `wait` of a `Batch`. All of it is there already, so nobody does wait, and the two go by turns. But where somebody had more to do that holds
+ * for the whole round, whoever has a turn behind it. */
+enum { FROM_STREAM, FROM_DATAGRAMS, FROM_BATCH };
+static void soon_receives(fjob *j) {
+  char x;
+  int64_t at[4], h = j->nth == FROM_STREAM ? j->a : j->nth == FROM_DATAGRAMS ? udp_at(j->io, "127.0.0.1", at) : pion_aio_batch_open(j->io, 1, 8);
+  from_t who;
+  pion_aio_done d;
+  CHECK(h > 0);
+  for (int i = 0; i < 5; i++) {
+    if (j->nth == FROM_STREAM) IS(pion_aio_recv(j->io, h, &x, 1, 5000), 1);
+    else if (j->nth == FROM_DATAGRAMS) IS(arrives(j->io, h, h, at, "x", 1, &x, 1, &who), 1);
+    else IS(pion_aio_batch_wait(h, &d, 1, 0), 0);
+  }
+  if (j->nth == FROM_BATCH) pion_aio_batch_close(h);
+  else pion_aio_close(j->io, h);
+}
+static void test_cores_no_hurry(void) {
+  int64_t io = (pion_aio_open)(PION_AIO_FIBERS, 100, 2), l = pion_aio_listen(io, "127.0.0.1", 9, 0), c[2];
+  int raw[2];
+  CHECK(io > 0 && l > 0);
+  all_there(io, 2);
+  IS(pion_aio_group_enter(io), 0);
+  pion_aio_test_get_on(1);
+  pion_aio_test_tick(100);
+  for (int kind = 0; kind <= FROM_BATCH; kind++) for (int more = 0; more < 3; more++) {
+    fjob j[2];
+    for (int i = 0; i < 2 && kind == FROM_STREAM; i++) c[i] = pair(io, l, &raw[i]);
+    if (kind == FROM_STREAM) put_there(raw, c, 2, "12345", 5);
+    IS(pion_aio_group_enter(io), 0);
+    pion_aio_test_lap(1, NULL);
+    for (int i = 0; i < 2; i++) { j[i] = (fjob){.f = soon_receives, .io = io, .a = c[i], .nth = kind}; fgo(&j[i]); }
+    if (more) IS(more == 1 ? pion_aio_check(io) : pion_aio_sleep(io, 0), 0);
+    pion_aio_group_exit();
+    IS(pion_aio_test_lap_least(ROUNDERS), more ? 1000000 : 20000000);
+    for (int i = 0; i < 2 && kind == FROM_STREAM; i++) hang_up(raw[i]);
+  }
+  pion_aio_group_exit();
+  pion_aio_test_tick(0);
+  pion_aio_test_get_on(0);
+  IS(pion_aio_shutdown(io), 0);
+}
 /* What needs just two cores. */
 static void test_cores_of_two(int64_t io) {
   RUN(test_cores_pull_canceled(io)); /* with four a canceled task that is pulled shows only now and then */
+  RUN(test_cores_no_hurry());
   if (g_again) return; /* the rest is among the tasks themselves */
 #if TIMES(0, 1) /* a quick build does all with two as well */
   RUN(test_woken_many(io)); /* with four a ring that loses one shows only now and then */
@@ -7987,6 +8106,7 @@ static void test_cores_of_two(int64_t io) {
   RUN(test_cores_two_looks());
   if (!LINUX_HAS_IT) RUN(test_cores_two_even());
   RUN(test_cores_round());
+  RUN(test_cores_soon());
   RUN(test_cores_use(io));
   for (int are_long = 0; are_long < 2; are_long++) RUN(test_woken_free(io, are_long));
   RUN(test_cores_handed_on());

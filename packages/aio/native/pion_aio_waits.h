@@ -967,7 +967,7 @@ static AWAY int task_sleeps(int32_t ms) { /* 0: this is none, or in the middle o
   if (!s || in_release()) return 0;
   fiber *me = s->cur;
   int64_t end = now_ns() + (ms > 0 ? ms * INT64_C(1000000) : 0);
-  if (ms <= 0) fiber_turn();
+  if (ms <= 0) fiber_turn_spin();
   me->firm = 1;
   while (now_ns() < end) fiber_sleep(end);
   me->firm = 0;

@@ -20,9 +20,10 @@
 #   fallback), which floods the loopback interface; macOS then silently drops datagrams of other processes (see `run_test`
 #   in c-suite.sh);
 # - after them LATE_E2E (`packages/tcp/e2e/threads`, `packages/seep_runtime/e2e/threads`, whose relays have limits of 2 to
-#   3 s), `packages/ffmpeg/e2e/net`, and the screen and the sound (`run_devices`, `record_both`), which measure live
-#   capture clocks. When C_SUITE_PASSED is set, the screen and the sound are skipped on identical inputs just like
-#   scripts/c-suite.sh.
+#   3 s), `packages/ffmpeg/e2e/net`, `scripts/web-check/share.test.mjs` + `packages/ffmpeg/web/test/own.test.mjs` (whose
+#   multi-worker Node harness has a 15 s timeout), and the screen and the sound (`run_devices`, `record_both`), which
+#   measure live capture clocks. When C_SUITE_PASSED is set, the screen and the sound are skipped on identical inputs
+#   just like scripts/c-suite.sh.
 # On Linux they run as soon as they are built (`clocked`), whatever else goes on: side by side, since they do little but
 # wait, and each gets a processor before all else that wants one (`first`). A datagram is lost only where its own socket
 # is full.
@@ -462,6 +463,7 @@ run_late() {
   for pkg in $LATE_E2E; do
     late "run-$pkg" "$DIR/e2e-$pkg"
   done
+  late web-check node --test scripts/web-check/share.test.mjs packages/ffmpeg/web/test/own.test.mjs
   if with_ffmpeg; then
     late run-ffmpeg-net "$DIR/e2e-ffmpeg-net"
     if [ -n "$DEVICES_SAME" ]; then
@@ -633,11 +635,9 @@ run_web_host_tests() {
 run_web() {
   if [ "$(uname -s)" = Linux ]; then
     node --test packages/ffmpeg/web/test/unit.test.mjs || return 1 # the rest needs what build.sh makes, and Chrome
-    node --test scripts/web-check/share.test.mjs packages/ffmpeg/web/test/own.test.mjs || return 1
     lint_web || return 1
   else
     run_web_host_tests || return 1
-    node --test scripts/web-check/share.test.mjs packages/ffmpeg/web/test/own.test.mjs || return 1
   fi
   if [ "${CI_WEBGL2:-0}" = 1 ]; then
     run_webgl2 || return 1

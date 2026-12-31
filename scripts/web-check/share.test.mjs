@@ -1,7 +1,7 @@
 // Fast unit tests for share.mjs and run.mjs (forward + reverse claiming, native semantics, failure/cleanup, ONLY, skips, and lock-crash cleanup).
 
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -46,7 +46,83 @@ function runWorker(file, env) {
   });
 }
 
-async function runViaHarness(base, name, source, workers) {
+function killGroup(pid) {
+  if (!Number.isInteger(pid) || pid <= 1) return;
+  try {
+    process.kill(process.platform === 'win32' ? pid : -pid, 'SIGKILL');
+  } catch {}
+}
+
+function directChildrenOf(parentPid) {
+  if (process.platform === 'win32' || !Number.isInteger(parentPid) || parentPid <= 1) return [];
+  try {
+    const raw = execFileSync('ps', ['-axo', 'pid=,ppid='], { encoding: 'utf8' });
+    const pids = [];
+    for (const line of raw.split('\n')) {
+      const m = line.trim().match(/^(\d+)\s+(\d+)$/);
+      if (m && Number(m[2]) === parentPid) pids.push(Number(m[1]));
+    }
+    return pids;
+  } catch {
+    return [];
+  }
+}
+
+async function waitGroupGone(pid, limitMs = 5_000) {
+  if (process.platform === 'win32' || !Number.isInteger(pid) || pid <= 1) return;
+  const deadline = Date.now() + limitMs;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+function collectOutDiagnostics(out) {
+  if (!existsSync(out)) return '';
+  const chunks = [];
+  for (const name of readdirSync(out).sort()) {
+    if (!/\.(log|ndjson)$/.test(name)) continue;
+    try {
+      const text = readFileSync(join(out, name), 'utf8');
+      chunks.push(`--- ${name} ---\n${text.slice(-2_000)}`);
+    } catch (error) {
+      chunks.push(`--- ${name} (unreadable: ${error.message}) ---`);
+    }
+  }
+  return chunks.join('\n');
+}
+
+function isAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    return error.code !== 'ESRCH';
+  }
+  if (process.platform === 'win32') return true;
+  // On POSIX (notably macOS before launchd reaps an orphan), a zombie still answers kill(pid, 0).
+  const res = spawnSync('ps', ['-o', 'state=', '-p', String(pid)], { encoding: 'utf8' });
+  if (res.error) return true;
+  const state = (res.stdout ?? '').trim();
+  return state.length > 0 && !state.startsWith('Z');
+}
+
+async function waitForFile(path, child, timeoutMs = 5_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!existsSync(path)) {
+    if (child && (child.exitCode !== null || child.signalCode !== null)) {
+      throw new Error(`runner exited (${child.signalCode ?? child.exitCode}) before ${path} appeared`);
+    }
+    if (Date.now() >= deadline) throw new Error(`timed out waiting for ${path}`);
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+}
+
+async function runViaHarness(base, name, source, workers, { timeoutMs = 15_000, graceMs = 5_000, preloadExtra = '', onSpawn } = {}) {
   const web = join(base, `web-${name}`);
   const out = join(base, `out-${name}`);
   const bin = join(base, `bin-${name}`);
@@ -58,31 +134,82 @@ async function runViaHarness(base, name, source, workers) {
   const noDarwin = join(bin, 'no-darwin.mjs');
   await writeFile(fakeChrome, '#!/bin/sh\necho "FakeChrome 1.0"\n', { mode: 0o755 });
   await writeFile(fakeFfmpeg, '#!/bin/sh\necho "ffmpeg version 1.0"\n', { mode: 0o755 });
-  await writeFile(noDarwin, "Object.defineProperty(process, 'platform', { value: 'linux' });\n");
+  // Only run.mjs loads this preload: split negative-PGID SIGKILL into an immediate leader kill and a 250 ms delayed
+  // group kill (deduplicated per PGID) so tests deterministically catch any runner that exits without waiting.
+  await writeFile(noDarwin, [
+    "Object.defineProperty(process, 'platform', { value: 'linux' });",
+    'const origKill = process.kill.bind(process);',
+    'const pendingGroups = new Set();',
+    'process.kill = (pid, signal) => {',
+    "  if (signal !== 'SIGKILL' || typeof pid !== 'number' || pid >= -1) return origKill(pid, signal);",
+    '  origKill(pid, 0);',
+    '  if (!pendingGroups.has(pid)) {',
+    '    pendingGroups.add(pid);',
+    '    try { origKill(-pid, signal); } catch {}',
+    '    const t = setTimeout(() => {',
+    '      pendingGroups.delete(pid);',
+    '      try { origKill(pid, signal); } catch {}',
+    '    }, 250);',
+    '    t.unref?.();',
+    '  }',
+    '  return true;',
+    '};',
+    preloadExtra,
+  ].join('\n') + '\n');
   await writeFile(join(web, 'test', `${name}.test.mjs`), source);
   const res = await new Promise((resolve, reject) => {
     const child = spawn(
       process.execPath,
       ['--import', noDarwin, runPath, 'test', String(Math.floor(Date.now() / 1000)), web, out, `${name}:${workers}`],
-      { env: childEnv({ CHROME: fakeChrome, PATH: `${bin}:${process.env.PATH ?? ''}` }), stdio: ['ignore', 'pipe', 'pipe'] },
+      {
+        env: childEnv({ CHROME: fakeChrome, PATH: `${bin}:${process.env.PATH ?? ''}` }),
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
     );
     let stdout = '';
     let stderr = '';
     let timedOut = false;
-    const timer = setTimeout(() => {
+    let killTimer;
+    let fallbackReap = Promise.resolve();
+    const triggerTimeout = () => {
+      if (timedOut) return;
       timedOut = true;
-      child.kill('SIGKILL');
-    }, 15_000);
+      clearTimeout(timer);
+      child.kill('SIGTERM');
+      killTimer = setTimeout(() => {
+        // Snapshot detached worker process groups before force-killing run.mjs so workers cannot orphan.
+        const workerPids = directChildrenOf(child.pid);
+        try { child.kill('SIGKILL'); } catch {}
+        for (const wpid of workerPids) killGroup(wpid);
+        fallbackReap = Promise.all(workerPids.map((wpid) => waitGroupGone(wpid)));
+      }, graceMs);
+      killTimer.unref?.();
+    };
+    const timer = setTimeout(triggerTimeout, timeoutMs);
+    onSpawn?.(child, out, triggerTimeout);
     child.stdout.on('data', (chunk) => { stdout += chunk; });
     child.stderr.on('data', (chunk) => { stderr += chunk; });
     child.on('error', (err) => {
       clearTimeout(timer);
+      clearTimeout(killTimer);
       reject(err);
     });
-    child.on('close', (status) => {
+    child.on('close', async (status) => {
       clearTimeout(timer);
-      if (timedOut) reject(new Error(`harness timeout: ${name}`));
-      else resolve({ status, stdout, stderr });
+      clearTimeout(killTimer);
+      await fallbackReap;
+      if (timedOut) {
+        const diag = collectOutDiagnostics(out);
+        const detail = [
+          `harness timeout: ${name}`,
+          stdout && `--- stdout ---\n${stdout.slice(-2_000)}`,
+          stderr && `--- stderr ---\n${stderr.slice(-2_000)}`,
+          diag,
+        ].filter(Boolean).join('\n');
+        reject(new Error(detail));
+      } else {
+        resolve({ status, stdout, stderr });
+      }
     });
   });
   const files = existsSync(out) ? readdirSync(out).filter((n) => n.endsWith('.ndjson')) : [];
@@ -426,5 +553,298 @@ test('run.mjs reports exit code 71 to the waiting worker and cleans lock/tmp', a
     const follower = res.parts[`${other}.ndjson`].find((r) => r.name === 'follower');
     assert.equal(follower?.is, 'failed');
     assert.equal(follower.message, `shared fixture base failed: ${reason}`);
+  });
+});
+
+test('run.mjs waits for workers and grandchildren to exit on SIGTERM so immediate rm never hits ENOTEMPTY', async () => {
+  await withDir(async (dir) => {
+    const pidsDir = join(dir, 'pids');
+    await mkdir(pidsDir);
+    const readyFile = join(dir, 'ready');
+    const source = `
+      import { spawn } from 'node:child_process';
+      import { rmSync, writeFileSync } from 'node:fs';
+      import { join } from 'node:path';
+      import { test } from 'node:test';
+      const pidsDir = ${JSON.stringify(pidsDir)};
+      const readyFile = ${JSON.stringify(readyFile)};
+      const shared = process.env.SHARED_DIR;
+      const grandchildScript = [
+        "const { rmSync, writeFileSync } = require('node:fs');",
+        "const { join } = require('node:path');",
+        "const shared = process.env.SHARED_DIR;",
+        "const pidsDir = process.env.PIDS_DIR;",
+        "const readyFile = process.env.READY_FILE;",
+        "writeFileSync(join(pidsDir, 'grand-' + process.pid), String(process.pid));",
+        "let i = 0;",
+        "const tick = () => {",
+        "  const f = join(shared, 'g-' + process.pid + '-' + (i++));",
+        "  writeFileSync(f, 'x');",
+        "  if (i === 1) writeFileSync(readyFile, 'ok');",
+        "  rmSync(f, { force: true });",
+        "};",
+        "tick();",
+        "setInterval(tick, 5);",
+        "setTimeout(() => process.exit(0), 10000);",
+      ].join('\\n');
+      test('active-writer', async () => {
+        writeFileSync(join(pidsDir, 'worker-' + process.pid), String(process.pid));
+        const g = spawn(process.execPath, ['-e', grandchildScript], {
+          stdio: 'ignore',
+          env: { ...process.env, PIDS_DIR: pidsDir, READY_FILE: readyFile },
+        });
+        g.unref();
+        let i = 0;
+        const iv = setInterval(() => {
+          const f = join(shared, 'w-' + process.pid + '-' + (i++));
+          writeFileSync(f, 'x');
+          rmSync(f, { force: true });
+        }, 5);
+        await new Promise((resolve) => setTimeout(resolve, 10_000));
+        clearInterval(iv);
+      });
+    `;
+    let harnessOut = '';
+    let readyErr = null;
+    const res = await runViaHarness(dir, 'sigterm-reap', source, 2, {
+      timeoutMs: 60_000,
+      onSpawn: (child, out) => {
+        harnessOut = out;
+        waitForFile(readyFile, child, 55_000).then(
+          () => child.kill('SIGTERM'),
+          (err) => {
+            readyErr = err;
+            child.kill('SIGTERM');
+          },
+        );
+      },
+    });
+    if (readyErr) throw readyErr;
+    assert.equal(res.code, 143, `expected SIGTERM exit 143, got ${res.code}, stderr=${res.stderr}`);
+    const recorded = readdirSync(pidsDir).map((f) => Number(readFileSync(join(pidsDir, f), 'utf8').trim()));
+    assert.ok(recorded.length >= 2, `expected worker and grandchild pids, got ${JSON.stringify(recorded)}`);
+    for (const pid of recorded) {
+      assert.equal(isAlive(pid), false, `descendant pid ${pid} survived run.mjs exit`);
+    }
+    await rm(harnessOut, { recursive: true, force: true });
+  });
+});
+
+test('runViaHarness timeout cleanly reaps detached workers and grandchildren without ENOTEMPTY', async () => {
+  await withDir(async (dir) => {
+    const pidsDir = join(dir, 'pids');
+    await mkdir(pidsDir);
+    const readyFile = join(dir, 'ready');
+    const source = `
+      import { spawn } from 'node:child_process';
+      import { rmSync, writeFileSync } from 'node:fs';
+      import { join } from 'node:path';
+      import { test } from 'node:test';
+      const pidsDir = ${JSON.stringify(pidsDir)};
+      const readyFile = ${JSON.stringify(readyFile)};
+      const shared = process.env.SHARED_DIR;
+      const grandchildScript = [
+        "const { rmSync, writeFileSync } = require('node:fs');",
+        "const { join } = require('node:path');",
+        "const shared = process.env.SHARED_DIR;",
+        "const pidsDir = process.env.PIDS_DIR;",
+        "const readyFile = process.env.READY_FILE;",
+        "writeFileSync(join(pidsDir, 'grand-' + process.pid), String(process.pid));",
+        "let i = 0;",
+        "const tick = () => {",
+        "  const f = join(shared, 'tg-' + process.pid + '-' + (i++));",
+        "  writeFileSync(f, 'x');",
+        "  if (i === 1) writeFileSync(readyFile, 'ok');",
+        "  rmSync(f, { force: true });",
+        "};",
+        "tick();",
+        "setInterval(tick, 5);",
+        "setTimeout(() => process.exit(0), 10000);",
+      ].join('\\n');
+      test('hangs', async () => {
+        console.log('worker-diag-marker');
+        writeFileSync(join(pidsDir, 'worker-' + process.pid), String(process.pid));
+        const g = spawn(process.execPath, ['-e', grandchildScript], {
+          stdio: 'ignore',
+          env: { ...process.env, PIDS_DIR: pidsDir, READY_FILE: readyFile },
+        });
+        g.unref();
+        let i = 0;
+        const iv = setInterval(() => {
+          const f = join(shared, 't-' + process.pid + '-' + (i++));
+          writeFileSync(f, 'x');
+          rmSync(f, { force: true });
+        }, 5);
+        await new Promise((resolve) => setTimeout(resolve, 10_000));
+        clearInterval(iv);
+      });
+    `;
+    let readyErr = null;
+    await assert.rejects(
+      runViaHarness(dir, 'timeout-reap', source, 2, {
+        timeoutMs: 60_000,
+        onSpawn: (child, _out, triggerTimeout) => {
+          waitForFile(readyFile, child, 55_000).then(
+            () => triggerTimeout(),
+            (err) => {
+              readyErr = err;
+              triggerTimeout();
+            },
+          );
+        },
+      }),
+      (err) => {
+        assert.match(err.message, /harness timeout: timeout-reap/);
+        assert.match(err.message, /worker-diag-marker/);
+        return true;
+      },
+    );
+    if (readyErr) throw readyErr;
+    const recorded = readdirSync(pidsDir).map((f) => Number(readFileSync(join(pidsDir, f), 'utf8').trim()));
+    assert.ok(recorded.length >= 2, `expected worker and grandchild pids, got ${JSON.stringify(recorded)}`);
+    for (const pid of recorded) {
+      assert.equal(isAlive(pid), false, `timed-out descendant pid ${pid} survived runViaHarness rejection`);
+    }
+  });
+});
+
+test('runViaHarness fallback SIGKILL reaps detached workers when run.mjs ignores SIGTERM', async () => {
+  await withDir(async (dir) => {
+    const pidsDir = join(dir, 'pids');
+    await mkdir(pidsDir);
+    const readyFile = join(dir, 'ready');
+    const source = `
+      import { spawn } from 'node:child_process';
+      import { rmSync, writeFileSync } from 'node:fs';
+      import { join } from 'node:path';
+      import { test } from 'node:test';
+      const pidsDir = ${JSON.stringify(pidsDir)};
+      const readyFile = ${JSON.stringify(readyFile)};
+      const shared = process.env.SHARED_DIR;
+      const grandchildScript = [
+        "const { rmSync, writeFileSync } = require('node:fs');",
+        "const { join } = require('node:path');",
+        "const shared = process.env.SHARED_DIR;",
+        "const pidsDir = process.env.PIDS_DIR;",
+        "const readyFile = process.env.READY_FILE;",
+        "writeFileSync(join(pidsDir, 'grand-' + process.pid), String(process.pid));",
+        "let i = 0;",
+        "const tick = () => {",
+        "  const f = join(shared, 'fg-' + process.pid + '-' + (i++));",
+        "  writeFileSync(f, 'x');",
+        "  if (i === 1) writeFileSync(readyFile, 'ok');",
+        "  rmSync(f, { force: true });",
+        "};",
+        "tick();",
+        "setInterval(tick, 5);",
+        "setTimeout(() => process.exit(0), 10000);",
+      ].join('\\n');
+      test('hangs-under-stubborn-runner', async () => {
+        writeFileSync(join(pidsDir, 'worker-' + process.pid), String(process.pid));
+        const g = spawn(process.execPath, ['-e', grandchildScript], {
+          stdio: 'ignore',
+          env: { ...process.env, PIDS_DIR: pidsDir, READY_FILE: readyFile },
+        });
+        g.unref();
+        await new Promise((resolve) => setTimeout(resolve, 10_000));
+      });
+    `;
+    const ignoreSigterm = [
+      'const origOn = process.on.bind(process);',
+      "process.on = (ev, fn) => (ev === 'SIGTERM' ? origOn(ev, () => {}) : origOn(ev, fn));",
+    ].join('\n');
+    let readyErr = null;
+    await assert.rejects(
+      runViaHarness(dir, 'fallback-reap', source, 2, {
+        timeoutMs: 60_000,
+        graceMs: 250,
+        preloadExtra: ignoreSigterm,
+        onSpawn: (child, _out, triggerTimeout) => {
+          waitForFile(readyFile, child, 55_000).then(
+            () => triggerTimeout(),
+            (err) => {
+              readyErr = err;
+              triggerTimeout();
+            },
+          );
+        },
+      }),
+      /harness timeout: fallback-reap/,
+    );
+    if (readyErr) throw readyErr;
+    const recorded = readdirSync(pidsDir).map((f) => Number(readFileSync(join(pidsDir, f), 'utf8').trim()));
+    assert.ok(recorded.length >= 2, `expected worker and grandchild pids, got ${JSON.stringify(recorded)}`);
+    for (const pid of recorded) {
+      assert.equal(isAlive(pid), false, `fallback-killed descendant pid ${pid} survived runViaHarness rejection`);
+    }
+  });
+});
+
+test('run.mjs surfaces log write errors and does not hang when a worker emits 4 MiB', async () => {
+  await withDir(async (dir) => {
+    const outDir = join(dir, 'out-logerr');
+    await mkdir(join(outDir, 'logerr-1.log'), { recursive: true });
+    const source = `
+      import { test } from 'node:test';
+      test('noisy', () => {
+        const chunk = 'x'.repeat(65536) + '\\n';
+        for (let i = 0; i < 64; i++) process.stdout.write(chunk);
+      });
+    `;
+    const res = await runViaHarness(dir, 'logerr', source, 1, { timeoutMs: 15_000 });
+    assert.equal(res.code, 1, `expected non-zero exit on log write failure, stdout=${res.stdout}\nstderr=${res.stderr}`);
+    assert.match(res.stdout, /RED:/, `expected RED verdict, got ${res.stdout}`);
+    assert.match(res.stdout, /log write failed:.*EISDIR/, `expected EISDIR log failure in stdout, got ${res.stdout}`);
+  });
+});
+
+test('run.mjs reaps lingering stdio-ignored grandchildren before normal exit', async () => {
+  await withDir(async (dir) => {
+    const pidsDir = join(dir, 'pids');
+    await mkdir(pidsDir);
+    const readyFile = join(dir, 'ready');
+    const source = `
+      import { spawn } from 'node:child_process';
+      import { existsSync, rmSync, writeFileSync } from 'node:fs';
+      import { join } from 'node:path';
+      import { test } from 'node:test';
+      const pidsDir = ${JSON.stringify(pidsDir)};
+      const readyFile = ${JSON.stringify(readyFile)};
+      const grandchildScript = [
+        "const { rmSync, writeFileSync } = require('node:fs');",
+        "const { join } = require('node:path');",
+        "const shared = process.env.SHARED_DIR;",
+        "const pidsDir = process.env.PIDS_DIR;",
+        "const readyFile = process.env.READY_FILE;",
+        "writeFileSync(join(pidsDir, 'grand-' + process.pid), String(process.pid));",
+        "let i = 0;",
+        "const tick = () => {",
+        "  const f = join(shared, 'l-' + process.pid + '-' + (i++));",
+        "  writeFileSync(f, 'x');",
+        "  if (i === 1) writeFileSync(readyFile, 'ok');",
+        "  rmSync(f, { force: true });",
+        "};",
+        "tick();",
+        "setInterval(tick, 5);",
+        "setTimeout(() => process.exit(0), 10000);",
+      ].join('\\n');
+      test('spawns-lingering-grandchild', async () => {
+        const g = spawn(process.execPath, ['-e', grandchildScript], {
+          stdio: 'ignore',
+          env: { ...process.env, PIDS_DIR: pidsDir, READY_FILE: readyFile },
+        });
+        g.unref();
+        const deadline = Date.now() + 5000;
+        while (!existsSync(readyFile)) {
+          if (Date.now() >= deadline) throw new Error('grandchild never started');
+          await new Promise((resolve) => setTimeout(resolve, 15));
+        }
+      });
+    `;
+    const res = await runViaHarness(dir, 'normal-reap', source, 1);
+    assert.equal(res.code, 0, `expected normal exit 0, stdout=${res.stdout}\nstderr=${res.stderr}`);
+    const recorded = readdirSync(pidsDir).map((f) => Number(readFileSync(join(pidsDir, f), 'utf8').trim()));
+    assert.equal(recorded.length, 1, `expected 1 grandchild pid, got ${JSON.stringify(recorded)}`);
+    assert.equal(isAlive(recorded[0]), false, `lingering grandchild pid ${recorded[0]} survived normal run.mjs exit`);
   });
 });

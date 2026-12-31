@@ -24,50 +24,134 @@ const PROCESSES = { engine: many ? 4 : 2, copy: many ? 2 : 1, sides: many ? 2 : 
 for (const [file, processes = 1] of only) PROCESSES[file] = Number(processes);
 const FILES = only.length > 0 ? only.map(([file]) => file) : readdirSync(join(web, 'test')).filter((name) => name.endsWith('.test.mjs')).map((name) => name.slice(0, -'.test.mjs'.length)).sort();
 
-const children = new Set();
+const active = new Set();
+const stopController = new AbortController();
+let stopping = false;
 let webview;
 // With the browser that it started. A pid that is no pid would mean the processes of somebody else.
-const end = ({ pid }) => {
+const killGroup = (pid) => {
   if (!Number.isInteger(pid) || pid <= 1) return;
   try {
-    process.kill(-pid, 'SIGKILL');
+    process.kill(process.platform === 'win32' ? pid : -pid, 'SIGKILL');
   } catch {} // it has just ended
 };
-const stop = () => (children.forEach(end), webview?.kill());
-for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => (stop(), process.exit(130)));
+async function waitPgidGone(pid, limitMs = 5_000) {
+  if (process.platform === 'win32' || !Number.isInteger(pid) || pid <= 1) return;
+  const deadline = Date.now() + limitMs;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch {
+      // ESRCH (gone) or EPERM (macOS zombie group) means no live member remains.
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  console.error(`web-check: worker process group ${pid} still existed after ${limitMs} ms`);
+}
+function closeStream(stream) {
+  if (stream.closed || stream.destroyed || stream.errored) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => resolve();
+    stream.once('close', done);
+    stream.once('error', done);
+    stream.end();
+  });
+}
+async function shutdown(code) {
+  if (stopping) return;
+  stopping = true;
+  stopController.abort();
+  webview?.kill();
+  for (const entry of active) {
+    clearTimeout(entry.timer);
+    killGroup(entry.pid);
+  }
+  await Promise.allSettled([...active].map((entry) => entry.settled));
+  process.exit(code);
+}
+for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+  process.on(signal, () => {
+    void shutdown(code);
+  });
+}
 
 /** One process with tests of `file`. Gives what it wrote, and what went wrong outside of any test. */
 async function part(file, id, env) {
+  if (stopping) return { count: undefined, tests: [], trouble: null };
   const results = join(dir, `${id}.ndjson`);
   const log = join(dir, `${id}.log`);
   const child = spawn(process.execPath, ['--import', share, join('test', `${file}.test.mjs`)], {
     cwd: web, detached: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, BUILD_DIR: join(dir, 'build'), RESULTS: results, ...env },
   });
-  children.add(child);
   const out = createWriteStream(log);
+  let logError = null;
+  out.on('error', (error) => {
+    logError ??= error;
+    // Drain pipes so a worker writing large output cannot block on a full pipe buffer after log failure.
+    child.stdout.unpipe(out);
+    child.stderr.unpipe(out);
+    child.stdout.resume();
+    child.stderr.resume();
+  });
   child.stdout.pipe(out, { end: false });
   child.stderr.pipe(out, { end: false });
   let isLate = false;
   const timer = setTimeout(() => {
     isLate = true;
-    end(child);
+    killGroup(child.pid);
   }, LIMIT_MS);
-  const code = await new Promise((resolve) => child.on('close', resolve));
-  clearTimeout(timer);
-  children.delete(child);
+  const closed = new Promise((resolve) => {
+    let done = false;
+    const finish = (code) => {
+      if (done) return;
+      done = true;
+      resolve(code);
+    };
+    child.once('exit', () => {
+      killGroup(child.pid);
+    });
+    child.once('close', finish);
+    child.once('error', () => finish(1));
+  });
+  const settled = closed.then(async (code) => {
+    clearTimeout(timer);
+    killGroup(child.pid);
+    await waitPgidGone(child.pid);
+    await closeStream(out);
+    if (!logError && out.errored) logError = out.errored;
+    return code;
+  });
+  const entry = { pid: child.pid, timer, settled };
+  active.add(entry);
+  const code = await settled;
+  active.delete(entry);
+  if (stopping) return { count: undefined, tests: [], trouble: null };
   const lines = (existsSync(results) ? readFileSync(results, 'utf8') : '').split('\n').slice(0, -1).map((line) => JSON.parse(line)); // the last may be cut off
   const count = lines.find((line) => 'count' in line)?.count;
   const tests = lines.filter((line) => 'n' in line);
   const hasFailed = tests.some((test) => test.is === 'failed');
+  const logText = () => {
+    try {
+      return existsSync(log) ? readFileSync(log, 'utf8') : '';
+    } catch {
+      return '';
+    }
+  };
   let trouble = null;
   if (isLate) trouble = `not done after ${LIMIT_MS / 60_000} minutes`;
-  else if (count === undefined || (code !== 0 && !hasFailed)) trouble = `it ended with ${code}:\n${readFileSync(log, 'utf8').split('\n').filter((line) => /error|not ok|cannot|chrome/i.test(line)).slice(0, 8).join('\n')}`;
+  else if (count === undefined || (code !== 0 && !hasFailed)) {
+    const excerpt = logText().split('\n').filter((line) => /error|not ok|cannot|chrome/i.test(line)).slice(0, 8).join('\n');
+    trouble = `it ended with ${code}:${excerpt ? `\n${excerpt}` : ''}${logError ? `\nlog write failed: ${logError.message}` : ''}`;
+  } else if (logError) {
+    trouble = `log write failed: ${logError.message}`;
+  }
   if ((code !== 0 || isLate) && env.SHARED_DIR && Number.isInteger(child.pid)) {
     const reason = isLate
       ? `worker ${id} did not finish after ${LIMIT_MS / 60_000} minutes`
       : [
           `worker ${id} ended with ${code}`,
-          ...readFileSync(log, 'utf8').split('\n').filter((line) => /error|not ok|cannot|chrome/i.test(line)).slice(0, 8),
+          ...logText().split('\n').filter((line) => /error|not ok|cannot|chrome/i.test(line)).slice(0, 8),
         ].join('\n');
     for (const name of existsSync(env.SHARED_DIR) ? readdirSync(env.SHARED_DIR) : []) {
       if (!name.endsWith('.lock')) continue;
@@ -131,19 +215,23 @@ async function inWebKit() {
 
 const isMac = process.platform === 'darwin';
 const files = await Promise.all([...FILES.map((file) => whole(file, PROCESSES[file] ?? 1)), ...(isMac ? [inWebKit()] : [])]);
+if (stopping) await new Promise(() => {});
 
 // Whether a red one is red by itself too tells what the tests beside it did to it (those of playing need a machine that keeps up)
 // from a plain mistake. One mistake in a few shows only now and then, so it has to be green three times, and is never called green.
 const AGAIN = 3;
 for (const { file, tests } of files) {
+  if (stopping) break;
   let red = tests.filter((test) => test.is === 'failed');
   if (file === 'WebKit' || red.length > 5) continue;
-  for (let i = 1; i <= AGAIN && red.length > 0; i++) {
+  for (let i = 1; i <= AGAIN && red.length > 0 && !stopping; i++) {
     const { tests: again, trouble } = await part(file, `${file}-again-${i}`, { ONLY: red.map((test) => test.n).join() });
+    if (stopping) break;
     for (const test of red) test.again = (!trouble && again.find(({ n }) => n === test.n)?.is) || 'failed';
     red = red.filter((test) => test.again === 'passed');
   }
 }
+if (stopping) await new Promise(() => {});
 
 const indent = (text) => text.split('\n').map((line) => `    ${line}`).join('\n');
 const counts = files.map(({ file, count, tests, troubles, seconds }) => {
@@ -169,8 +257,9 @@ const counts = files.map(({ file, count, tests, troubles, seconds }) => {
   return { isGreen, isRed, seconds, text: `${file} ${passed.length}/${count}${notes.length ? ` (${notes.join(', ')})` : ''}` };
 });
 
-const first = async (program, flag) => (await promisify(execFile)(program, [flag])).stdout.split('\n')[0].trim();
+const first = async (program, flag) => (await promisify(execFile)(program, [flag], { signal: stopController.signal })).stdout.split('\n')[0].trim();
 const [chrome, ffmpeg] = await Promise.all([first(process.env.CHROME, '--version'), first('ffmpeg', '-version')]);
+if (stopping) await new Promise(() => {});
 const isGreen = counts.every((count) => count.isGreen);
 const verdict = isGreen ? 'GREEN' : counts.some((count) => count.isRed) ? 'RED' : 'UNSTEADY'; // all that was red is green by itself
 console.log(`\n${counts.map(({ text, seconds }) => `${text.split(' ')[0]} ${Math.round(seconds)} s`).join(', ')}`);

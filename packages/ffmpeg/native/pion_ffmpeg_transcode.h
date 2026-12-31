@@ -610,10 +610,10 @@ static void take_sound(tc_stream_t *s, AVFrame *f) {
     *frame_ticks(f) = f->nb_samples;
 }
 
-// Keeps the packet for its stream.
 // Where it is over. A cue may say that it lasts for ever.
 static int64_t shown_until(const AVPacket *pkt) { return av_sat_add64(shown_at(pkt), FFMAX(pkt->duration, 0)); }
 
+// Keeps the packet for its stream.
 static int32_t keep_packet(int64_t *all, packets_t *q, AVPacket *pkt, int64_t most) {
     int64_t bytes = (int64_t)pkt->size + COPY_HELD_EACH;
     if (*all + bytes > most) {
@@ -999,7 +999,8 @@ static int32_t copy_packet(transcode_t *t, tc_source_t *c, tc_stream_t *s, AVPac
             s->seen_vis = 1;
         }
         void *opaque = pkt->opaque;
-        pkt->opaque = perm ? (void *)(intptr_t)1 : NULL;
+        const int last = leads_nowhere(c->r, s->st, &s->edit, s->vis0_ts, PION_FFMPEG_UNKNOWN); // as in `put_raw`
+        pkt->opaque = (void *)(intptr_t)(perm | last << 1);
         st = st == 0 ? hand_copy(t, s, pkt) : st;
         pkt->opaque = opaque;
     } else if (goes) {
@@ -2674,12 +2675,22 @@ static int32_t tc_pass_on(tc_output_t *o, tc_lane_t *l, AVPacket *pkt) {
     return rc < 0 ? status_of(rc) : 0;
 }
 
+// Drops trailing hidden packets that no later visible packet in `q` needs to decode
+// (possible when `stop` cuts between a hidden reference and its B-pictures).
+static void trim_hidden_tail(packets_t *q) {
+    while (q->n > 0 && is_hidden(q->at[q->n - 1])) {
+        AVPacket *pkt = q->at[--q->n];
+        q->bytes -= (int64_t)pkt->size + COPY_HELD_EACH;
+        av_packet_free(&pkt);
+    }
+}
+
 // As `put_ends`, of the only piece.
 static int32_t tc_put_ends(tc_output_t *o, tc_lane_t *l, int over) {
     writer_t *w = o->w;
     packets_t *q = &l->ends;
     if (over) {
-        trim_hidden_tail(NULL, q);
+        trim_hidden_tail(q);
     }
     if (over && q->n > 0) {
         const int hides = w->outlet == NULL && is_mp4(w->fmt->oformat);
@@ -2739,7 +2750,7 @@ static int32_t tc_write(tc_output_t *o, tc_lane_t *l, AVPacket *pkt) {
     }
     l->last_dts = pkt->dts;
     if (l->mov_copy) {
-        int perm = pkt->opaque != NULL;
+        const int perm = ((intptr_t)pkt->opaque & 1) != 0, last = ((intptr_t)pkt->opaque & 2) != 0; // `last`: the film shows none behind it
         pkt->opaque = NULL;
         int hidden_ok = w->outlet == NULL && is_mp4(w->fmt->oformat) && pkt->pts != AV_NOPTS_VALUE && pkt->pts < 0;
         if (l->crossed && in_pts != AV_NOPTS_VALUE && pkt->pts > in_pts && !hidden_ok) {
@@ -2762,7 +2773,7 @@ static int32_t tc_write(tc_output_t *o, tc_lane_t *l, AVPacket *pkt) {
         l->end = unseen ? l->end : end;
         int32_t st = awaits_end(&l->ends, pkt, unseen) ? keep_packet(&l->ends.bytes, &l->ends, pkt, COPY_HELD_BYTES) : PION_FFMPEG_E_LIMIT;
         if (st != PION_FFMPEG_E_LIMIT) {
-            return st;
+            return st == 0 && last ? tc_put_ends(o, l, 1) : st;
         }
         st = tc_put_ends(o, l, 0);
         l->end = FFMAX(l->end, end);

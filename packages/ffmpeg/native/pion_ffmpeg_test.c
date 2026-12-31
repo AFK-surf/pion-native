@@ -14740,6 +14740,7 @@ static const test_t TESTS[] = {
     {test_video_unseen, "a video that shows nothing yet", 0},
     {test_videos_kept, "videos as far as they came", 0},
     {test_video_ended, "a video that ends among B-pictures", 0},
+    {test_video_ended_ahead, "a video that ends among B-pictures behind its sound in the file", 0},
     {test_set_back, "set back", ONE_THREAD},
     {test_edits, "edits", ONE_THREAD},
     {test_flood, "flood", ONE_THREAD},

@@ -565,6 +565,19 @@ static void woken_shift(const sched *s, uint32_t place, int32_t by) {
         if ((int32_t)(at->place - place) > 0) at->place += (uint32_t)by;
       }
 }
+/* Those in front of the line go on before all that lies in a ring here, so this has its place behind them: also behind one that is there only since others left the line
+ * (`line_leave`). Without that it was one place late for each of these from then on, and whoever gave its turn went on behind all of them, not behind the first (`line_begins`). */
+static void woken_behind(const sched *s) {
+  uint32_t place;
+  line_unled(s, &place);
+  for (seat *v = s->seats; v; v = v->beside)
+    for (int k = 0; k < 2; k++)
+      for (uint32_t h = atomic_load_explicit(&v->head[k], memory_order_relaxed), t = atomic_load_explicit(&v->tail[k], memory_order_relaxed); h != t; h++) {
+        place_at *at = &v->stood[k][h % WOKEN];
+        if ((int32_t)(at->place - place) >= 0) break; /* nor is any that was laid there later */
+        at->place = place;
+      }
+}
 static int32_t woken_half(seat *v, fiber **out) { /* another one does, first of those that take long: they gain most by a thread of their own */
   for (int k = 1; k >= 0;) {
     uint32_t h = atomic_load(&v->head[k]), n = atomic_load(&v->tail[k]) - h;
@@ -1761,6 +1774,21 @@ int32_t pion_aio_test_gives_way(int32_t are_long, int32_t fewer) {
   return between;
 }
 static fiber *line_leave(sched *s, int32_t n);
+/* All that lies in a ring has its place behind those in front of the line and none beyond the end of the line, and whoever was laid there later has none before anybody else there. */
+static int places_right(const sched *s) {
+  uint32_t first;
+  line_unled(s, &first);
+  for (const seat *v = s->seats; v; v = v->beside)
+    for (int k = 0; k < 2; k++) {
+      uint32_t least = first;
+      for (uint32_t h = atomic_load(&v->head[k]), t = atomic_load(&v->tail[k]); h != t; h++) {
+        const uint32_t place = v->stood[k][h % WOKEN].place;
+        if ((int32_t)(place - least) < 0 || (int32_t)(s->place + (uint32_t)s->nready - place) < 0) return 0;
+        least = place;
+      }
+    }
+  return 1;
+}
 /* `steps` at random of a thread with a line and with seats in two Ios. Tasks come into the line or in front of it, into the hand or
  * into a ring, some because others wait for them (`fiber_soon`), and some took long the last time. Others go to another thread, out of
  * the line or out of a ring, or the running task gives its turn. In between somebody has a turn, and that has to be whoever is due by
@@ -1793,6 +1821,7 @@ int32_t pion_aio_test_ring_places(uint64_t seed, int32_t steps) {
 #define HOLDS(what) do { if (!(what)) { bad = __LINE__; goto out; } } while (0)
 #define NEXT(k) ((int32_t)(((seed = seed * UINT64_C(6364136223846793005) + UINT64_C(1442695040888963407)) >> 33) % (uint64_t)(k)))
   for (int32_t step = 0; step < steps; step++) {
+    HOLDS(places_right(s));
     int32_t what = NEXT(16), i = NEXT(ALL), how = NEXT(9);
     if (NEXT(500) == 0) { busy = 2 + NEXT(12); often = NEXT(4) == 0; }
     if (NEXT(40) == 0) are_long = NEXT(2);

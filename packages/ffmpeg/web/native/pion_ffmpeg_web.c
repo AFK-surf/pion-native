@@ -424,6 +424,13 @@ typedef struct copied {
     enum AVCodecID video_codec_id; // AV_CODEC_ID_H264 or AV_CODEC_ID_HEVC when smart_video == 1
     int is_avcc; // 1 when output packets use 4-byte AVCC/HVCC length prefixes, 0 for Annex B
     int input_is_annexb_hevc; // 1 when current HEVC input packets are Annex B and converted to HVCC on copy
+    int hevc_turn; // `sets_stay` / `sets_turn` state for non-smart_video HEVC copies into MP4
+    uint8_t *base_vps; // packed [u32be len][nalu] baseline HEVC VPS NALUs of the current input
+    int base_vps_len;
+    uint8_t *base_sps; // packed [u32be len][nalu] baseline H.264/HEVC SPS NALUs of the current input
+    int base_sps_len;
+    int audio_hdr_seen; // 1 once the first ADTS or MPEG audio frame header of the output track was recorded
+    uint8_t audio_hdr_cfg[3];
     uint8_t *src_sps_pps; // pre-formatted source SPS+PPS (AVCC/HVCC or Annex B) prepended before copied keyframes
     int src_sps_pps_len;
     uint8_t *src_hevc_ed; // current input's ISO/IEC 14496-15 hvcC extradata for HEVC smart-cut
@@ -474,6 +481,7 @@ typedef struct copied {
     int passed;          // a picture was left out that is shown after the run
     int find_last;       // the demuxer went back: what comes up to `last_pts` was taken
     int64_t video_dts, audio_dts; // the last of each, in ticks of the output
+    int64_t max_video_pts;    // largest output video pts written so far; AV_NOPTS_VALUE = none
     int64_t audio_last_pts;   // input pts of the last audio packet taken
     int audio_started;        // this run has taken its first audio packet
     int audio_find_last;      // continuing a run: skip audio packets already taken up to audio_last_pts
@@ -733,6 +741,8 @@ static void job_free(job_t *j) {
     for (int i = 0; i < j->copy.n_undated; i++) {
         av_packet_free(&j->copy.undated[i]);
     }
+    free(j->copy.base_vps);
+    free(j->copy.base_sps);
     free(j->copy.src_sps_pps);
     free(j->copy.src_hevc_ed);
     free(j->copy.active_hevc_ed);
@@ -2833,9 +2843,15 @@ typedef struct h264_sps_info {
     int profile_idc;
     int constraint_flags;
     int level_idc;
+    int chroma_format;
+    int separate_colour_plane;
+    int bit_depth_luma;
+    int bit_depth_chroma;
     int pic_order_cnt_type;
     int max_num_ref_frames;
     int frame_mbs_only;
+    int width;
+    int height;
     int vui_flag_bit;
     int has_vui;
     int vst_start_bit;
@@ -2885,13 +2901,25 @@ static int h264_parse_sps(const uint8_t *nalu, int nalu_len, h264_sps_info_t *ou
     out->constraint_flags = (int)h264_br_u(&br, 8);
     out->level_idc = (int)h264_br_u(&br, 8);
     (void)h264_br_ue(&br); // seq_parameter_set_id
+    uint32_t cf = 1;
+    int sep = 0;
+    int bd_luma = 8;
+    int bd_chroma = 8;
     if (h264_is_high_profile(out->profile_idc)) {
-        uint32_t cf = h264_br_ue(&br);
-        if (cf == 3) {
-            (void)h264_br_u(&br, 1);
+        cf = h264_br_ue(&br);
+        if (cf > 3) {
+            return 0;
         }
-        (void)h264_br_ue(&br);
-        (void)h264_br_ue(&br);
+        if (cf == 3) {
+            sep = (int)h264_br_u(&br, 1);
+        }
+        uint32_t bd_luma_m8 = h264_br_ue(&br);
+        uint32_t bd_chroma_m8 = h264_br_ue(&br);
+        if (bd_luma_m8 > 8 || bd_chroma_m8 > 8) {
+            return 0;
+        }
+        bd_luma = (int)bd_luma_m8 + 8;
+        bd_chroma = (int)bd_chroma_m8 + 8;
         (void)h264_br_u(&br, 1);
         if (h264_br_u(&br, 1) != 0) {
             int count = cf != 3 ? 8 : 12;
@@ -2910,6 +2938,10 @@ static int h264_parse_sps(const uint8_t *nalu, int nalu_len, h264_sps_info_t *ou
             }
         }
     }
+    out->chroma_format = (int)cf;
+    out->separate_colour_plane = sep;
+    out->bit_depth_luma = bd_luma;
+    out->bit_depth_chroma = bd_chroma;
     (void)h264_br_ue(&br); // log2_max_frame_num_minus4
     out->pic_order_cnt_type = (int)h264_br_ue(&br);
     if (out->pic_order_cnt_type == 0) {
@@ -2928,18 +2960,31 @@ static int h264_parse_sps(const uint8_t *nalu, int nalu_len, h264_sps_info_t *ou
     }
     out->max_num_ref_frames = (int)h264_br_ue(&br); // max_num_ref_frames
     (void)h264_br_u(&br, 1); // gaps_in_frame_num_value_allowed_flag
-    (void)h264_br_ue(&br); // pic_width_in_mbs_minus1
-    (void)h264_br_ue(&br); // pic_height_in_map_units_minus1
+    uint32_t pic_w_mbs = h264_br_ue(&br) + 1; // pic_width_in_mbs_minus1
+    uint32_t pic_h_map = h264_br_ue(&br) + 1; // pic_height_in_map_units_minus1
     out->frame_mbs_only = (int)h264_br_u(&br, 1);
     if (!out->frame_mbs_only) {
         (void)h264_br_u(&br, 1); // mb_adaptive_frame_field_flag
     }
     (void)h264_br_u(&br, 1); // direct_8x8_inference_flag
+    uint32_t cl = 0, cr = 0, ct = 0, cb = 0;
     if (h264_br_u(&br, 1) != 0) {
-        (void)h264_br_ue(&br);
-        (void)h264_br_ue(&br);
-        (void)h264_br_ue(&br);
-        (void)h264_br_ue(&br);
+        cl = h264_br_ue(&br);
+        cr = h264_br_ue(&br);
+        ct = h264_br_ue(&br);
+        cb = h264_br_ue(&br);
+    }
+    if (!br.err && pic_w_mbs <= 4096 && pic_h_map <= 4096) {
+        int sub_w = (cf == 1 || cf == 2) ? 2 : 1;
+        int sub_h = cf == 1 ? 2 : 1;
+        int ux = (cf == 0 || sep) ? 1 : sub_w;
+        int uy = ((cf == 0 || sep) ? 1 : sub_h) * (2 - out->frame_mbs_only);
+        int64_t w = (int64_t)pic_w_mbs * 16 - ((int64_t)cl + (int64_t)cr) * ux;
+        int64_t h = (int64_t)(2 - out->frame_mbs_only) * (int64_t)pic_h_map * 16 - ((int64_t)ct + (int64_t)cb) * uy;
+        if (w > 0 && w <= 65535 && h > 0 && h <= 65535) {
+            out->width = (int)w;
+            out->height = (int)h;
+        }
     }
     out->vui_flag_bit = br.pos;
     out->has_vui = (int)h264_br_u(&br, 1);
@@ -3307,7 +3352,13 @@ typedef struct hevc_ps_info {
     int max_reorder;
     int chroma_format;
     int bit_depth;
+    int bit_depth_luma;
+    int bit_depth_chroma;
     int interlaced;
+    int width;
+    int height;
+    int separate_colour_plane;
+    int log2_ctu_size;
     int vui_flag_bit;
     int has_vui;
     int vst_start_bit;
@@ -3431,19 +3482,40 @@ static int hevc_parse_sps(const uint8_t *nalu, int nalu_len, hevc_ps_info_t *out
     hevc_parse_ptl(&br, out->max_sub_m1, &out->level_bit, &out->level_idc, &prog, &intl);
     (void)h264_br_ue(&br); // sps_seq_parameter_set_id
     out->chroma_format = (int)h264_br_ue(&br);
+    if (out->chroma_format < 0 || out->chroma_format > 3) {
+        return 0;
+    }
     if (out->chroma_format == 3) {
-        (void)h264_br_u(&br, 1);
+        out->separate_colour_plane = (int)h264_br_u(&br, 1);
     }
-    (void)h264_br_ue(&br); // pic_width_in_luma_samples
-    (void)h264_br_ue(&br); // pic_height_in_luma_samples
+    uint32_t pic_w = h264_br_ue(&br); // pic_width_in_luma_samples
+    uint32_t pic_h = h264_br_ue(&br); // pic_height_in_luma_samples
+    uint32_t cl = 0, cr = 0, ct = 0, cb = 0;
     if (h264_br_u(&br, 1) != 0) {
-        (void)h264_br_ue(&br);
-        (void)h264_br_ue(&br);
-        (void)h264_br_ue(&br);
-        (void)h264_br_ue(&br);
+        cl = h264_br_ue(&br);
+        cr = h264_br_ue(&br);
+        ct = h264_br_ue(&br);
+        cb = h264_br_ue(&br);
     }
-    int bd_luma = (int)h264_br_ue(&br) + 8;
-    int bd_chroma = (int)h264_br_ue(&br) + 8;
+    if (!br.err && pic_w <= 65535 && pic_h <= 65535) {
+        int sub_w = (out->chroma_format == 1 || out->chroma_format == 2) ? 2 : 1;
+        int sub_h = out->chroma_format == 1 ? 2 : 1;
+        int64_t w = (int64_t)pic_w - ((int64_t)cl + (int64_t)cr) * sub_w;
+        int64_t h = (int64_t)pic_h - ((int64_t)ct + (int64_t)cb) * sub_h;
+        if (w > 0 && w <= 65535 && h > 0 && h <= 65535) {
+            out->width = (int)w;
+            out->height = (int)h;
+        }
+    }
+    uint32_t bd_luma_m8 = h264_br_ue(&br);
+    uint32_t bd_chroma_m8 = h264_br_ue(&br);
+    if (bd_luma_m8 > 8 || bd_chroma_m8 > 8) {
+        return 0;
+    }
+    int bd_luma = (int)bd_luma_m8 + 8;
+    int bd_chroma = (int)bd_chroma_m8 + 8;
+    out->bit_depth_luma = bd_luma;
+    out->bit_depth_chroma = bd_chroma;
     out->bit_depth = bd_luma > bd_chroma ? bd_luma : bd_chroma;
     int log2_poc = (int)h264_br_ue(&br) + 4;
     if (log2_poc < 4 || log2_poc > 16) {
@@ -3466,7 +3538,13 @@ static int hevc_parse_sps(const uint8_t *nalu, int nalu_len, hevc_ps_info_t *out
         }
     }
     out->ord_end_bit = br.pos;
-    for (int i = 0; i < 6 && !br.err; i++) {
+    uint32_t log2_min_cb_m3 = h264_br_ue(&br);
+    uint32_t log2_diff_cb = h264_br_ue(&br);
+    if (log2_min_cb_m3 > 3 || log2_diff_cb > 6) {
+        return 0;
+    }
+    out->log2_ctu_size = (int)(log2_min_cb_m3 + 3 + log2_diff_cb);
+    for (int i = 0; i < 4 && !br.err; i++) {
         (void)h264_br_ue(&br);
     }
     if (h264_br_u(&br, 1) != 0 && !br.err) { // scaling_list_enabled_flag
@@ -5199,6 +5277,719 @@ static int is_mp4_eof_half_packet(const reader_t *r, const AVPacket *p) {
     return fsize >= 0 && p->pos >= 0 && p->pos + p->size >= fsize;
 }
 
+// Returns 1 if a 188-byte TS packet carries payload plus adaptation-field stuffing (0-byte af_len for 183-byte
+// payload, 1-byte zero flags for 182-byte payload, or explicit 0xFF stuffing bytes past all optional fields).
+// Complete PES units end with a stuffed final TS packet (except the ~1/184 exact 184-byte fit); a recording cut
+// off mid-picture ends on an unstuffed full-payload (or PCR-only) packet and is refused.
+static int ts_pkt_has_stuffing(const uint8_t *pkt) {
+    int afc = (pkt[3] >> 4) & 3;
+    if (afc != 3) {
+        return 0;
+    }
+    int af_len = pkt[4];
+    if (af_len > 182) {
+        return 0;
+    }
+    if (af_len == 0) {
+        return 1;
+    }
+    uint8_t flags = pkt[5];
+    if (af_len == 1) {
+        return flags == 0;
+    }
+    int pos = 1;
+    if ((flags & 0x10) != 0) {
+        pos += 6; // PCR
+    }
+    if ((flags & 0x08) != 0) {
+        pos += 6; // OPCR
+    }
+    if ((flags & 0x04) != 0) {
+        pos += 1; // splice_countdown
+    }
+    if ((flags & 0x02) != 0) { // transport_private_data
+        if (pos >= af_len) {
+            return 0;
+        }
+        pos += 1 + pkt[5 + pos];
+    }
+    if ((flags & 0x01) != 0) { // adaptation_field_extension
+        if (pos >= af_len) {
+            return 0;
+        }
+        pos += 1 + pkt[5 + pos];
+    }
+    if (pos >= af_len) {
+        return 0;
+    }
+    for (int i = pos; i < af_len; i++) {
+        if (pkt[5 + i] != 0xff) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// Appends one NALU (with trailing Annex B zero-padding stripped) as [u32be len][bytes] unless already present.
+static int copy_ps_push(uint8_t *buf, int *len, int cap, const uint8_t *nalu, int n) {
+    while (n > 0 && nalu[n - 1] == 0) {
+        n--;
+    }
+    if (n <= 0) {
+        return 1;
+    }
+    int pos = 0;
+    while (pos + 4 <= *len) {
+        int cur_n = ((int)buf[pos] << 24) | ((int)buf[pos + 1] << 16) | ((int)buf[pos + 2] << 8) | (int)buf[pos + 3];
+        if (cur_n < 0 || pos + 4 + cur_n > *len) {
+            return 0;
+        }
+        if (cur_n == n && memcmp(buf + pos + 4, nalu, (size_t)n) == 0) {
+            return 1;
+        }
+        pos += 4 + cur_n;
+    }
+    if (*len + 4 + n > cap) {
+        return 0;
+    }
+    buf[*len] = (uint8_t)((n >> 24) & 0xff);
+    buf[*len + 1] = (uint8_t)((n >> 16) & 0xff);
+    buf[*len + 2] = (uint8_t)((n >> 8) & 0xff);
+    buf[*len + 3] = (uint8_t)(n & 0xff);
+    memcpy(buf + *len + 4, nalu, (size_t)n);
+    *len += 4 + n;
+    return 1;
+}
+
+static int copy_extract_ps_annexb(const uint8_t *data, int len, int is_hevc,
+                                  uint8_t *vps, int *vps_len, int vps_cap,
+                                  uint8_t *sps, int *sps_len, int sps_cap, int stop_at_vcl) {
+    int sc_len = 0;
+    int p = smart_h264_find_start_code(data, len, 0, &sc_len);
+    while (p >= 0) {
+        int nalu_start = p + sc_len;
+        int next_sc = 0;
+        int next = smart_h264_find_start_code(data, len, nalu_start, &next_sc);
+        int nalu_end = next >= 0 ? next : len;
+        int n = nalu_end - nalu_start;
+        if (n >= (is_hevc ? 2 : 1)) {
+            int nt = is_hevc ? ((data[nalu_start] >> 1) & 0x3f) : (data[nalu_start] & 0x1f);
+            if (stop_at_vcl && (is_hevc ? (nt < 32) : (nt >= 1 && nt <= 5))) {
+                break;
+            }
+            if (is_hevc && nt == 32) {
+                if (!copy_ps_push(vps, vps_len, vps_cap, data + nalu_start, n)) {
+                    return 0;
+                }
+            } else if ((is_hevc && nt == 33) || (!is_hevc && nt == 7)) {
+                if (!copy_ps_push(sps, sps_len, sps_cap, data + nalu_start, n)) {
+                    return 0;
+                }
+            }
+        }
+        p = next;
+        sc_len = next_sc;
+    }
+    return 1;
+}
+
+// Records the baseline H.264 SPS (and HEVC VPS+SPS) raw NALU bytes from `par->extradata` (avcC/hvcC or Annex B).
+static void copy_init_base_ps(copied_t *c, const AVCodecParameters *par) {
+    free(c->base_vps);
+    free(c->base_sps);
+    c->base_vps = NULL;
+    c->base_vps_len = 0;
+    c->base_sps = NULL;
+    c->base_sps_len = 0;
+    if (par == NULL || par->extradata == NULL || par->extradata_size <= 0) {
+        return;
+    }
+    int is_hevc = par->codec_id == AV_CODEC_ID_HEVC;
+    if (!is_hevc && par->codec_id != AV_CODEC_ID_H264) {
+        return;
+    }
+    const uint8_t *ed = par->extradata;
+    int len = par->extradata_size;
+    uint8_t vps[8192], sps[8192];
+    int vps_len = 0, sps_len = 0;
+    if (is_hevc && len >= 23 && ed[0] == 1) {
+        int num_arrays = ed[22];
+        int pos = 23;
+        for (int a = 0; a < num_arrays; a++) {
+            if (pos + 3 > len) {
+                break;
+            }
+            int cnt = ((int)ed[pos + 1] << 8) | ed[pos + 2];
+            pos += 3;
+            for (int i = 0; i < cnt; i++) {
+                if (pos + 2 > len) {
+                    pos = len;
+                    break;
+                }
+                int n = ((int)ed[pos] << 8) | ed[pos + 1];
+                pos += 2;
+                if (n <= 0 || pos + n > len) {
+                    pos = len;
+                    break;
+                }
+                if (n >= 2) {
+                    int nt = (ed[pos] >> 1) & 0x3f;
+                    if (nt == 32) {
+                        copy_ps_push(vps, &vps_len, (int)sizeof(vps), ed + pos, n);
+                    } else if (nt == 33) {
+                        copy_ps_push(sps, &sps_len, (int)sizeof(sps), ed + pos, n);
+                    }
+                }
+                pos += n;
+            }
+        }
+    } else if (!is_hevc && len >= 7 && ed[0] == 1) {
+        int pos = 5;
+        int n_sps = ed[pos++] & 0x1f;
+        for (int i = 0; i < n_sps; i++) {
+            if (pos + 2 > len) {
+                break;
+            }
+            int n = ((int)ed[pos] << 8) | ed[pos + 1];
+            pos += 2;
+            if (n <= 0 || pos + n > len) {
+                break;
+            }
+            copy_ps_push(sps, &sps_len, (int)sizeof(sps), ed + pos, n);
+            pos += n;
+        }
+    } else {
+        copy_extract_ps_annexb(ed, len, is_hevc, vps, &vps_len, (int)sizeof(vps), sps, &sps_len, (int)sizeof(sps), 0);
+    }
+    if (vps_len > 0) {
+        c->base_vps = malloc((size_t)vps_len);
+        if (c->base_vps != NULL) {
+            memcpy(c->base_vps, vps, (size_t)vps_len);
+            c->base_vps_len = vps_len;
+        }
+    }
+    if (sps_len > 0) {
+        c->base_sps = malloc((size_t)sps_len);
+        if (c->base_sps != NULL) {
+            memcpy(c->base_sps, sps, (size_t)sps_len);
+            c->base_sps_len = sps_len;
+        }
+    }
+}
+
+static int copy_ps_matches(const copied_t *c, int is_hevc,
+                           const uint8_t *vps, int vps_len, const uint8_t *sps, int sps_len, int require_present) {
+    if (require_present) {
+        if (sps_len <= 0 || c->base_sps_len <= 0) {
+            return 0;
+        }
+        if (is_hevc && (vps_len <= 0 || c->base_vps_len <= 0)) {
+            return 0;
+        }
+    }
+    if (sps_len > 0 && c->base_sps_len > 0) {
+        if (sps_len != c->base_sps_len || memcmp(sps, c->base_sps, (size_t)sps_len) != 0) {
+            return 0;
+        }
+    }
+    if (is_hevc && vps_len > 0 && c->base_vps_len > 0) {
+        if (vps_len != c->base_vps_len || memcmp(vps, c->base_vps, (size_t)vps_len) != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int ts_pkt_payload(const uint8_t *pkt, const uint8_t **out_ptr, int *out_len) {
+    int afc = (pkt[3] >> 4) & 3;
+    if ((afc & 1) == 0) {
+        *out_ptr = NULL;
+        *out_len = 0;
+        return 1;
+    }
+    int off = 4;
+    if ((afc & 2) != 0) {
+        int af_len = pkt[4];
+        if (af_len > 183) {
+            return 0;
+        }
+        off = 5 + af_len;
+    }
+    if (off > 188) {
+        return 0;
+    }
+    *out_ptr = pkt + off;
+    *out_len = 188 - off;
+    return 1;
+}
+
+static int ts_head_has_vcl(const uint8_t *buf, int len, int is_hevc) {
+    int sc_len = 0;
+    int p = smart_h264_find_start_code(buf, len, 0, &sc_len);
+    while (p >= 0) {
+        int nalu_start = p + sc_len;
+        if (nalu_start + (is_hevc ? 2 : 1) <= len) {
+            int nt = is_hevc ? ((buf[nalu_start] >> 1) & 0x3f) : (buf[nalu_start] & 0x1f);
+            if (is_hevc ? (nt < 32) : (nt >= 1 && nt <= 5)) {
+                return 1;
+            }
+        }
+        p = smart_h264_find_start_code(buf, len, nalu_start, &sc_len);
+    }
+    return 0;
+}
+
+// Verifies the first picture behind a clean MPEG-TS segment join:
+// 1. It must be a clean random-access break (`can_start(..., 0)` — rejects open-GOP recovery points/CRA and mid-GOP).
+// 2. Its SPS (and VPS for HEVC) must match the input's opening parameter sets byte-for-byte (PPS may differ).
+static int mpegts_check_join_head(const copied_t *c, const AVCodecParameters *par, const uint8_t *head, int head_len) {
+    if (par == NULL || par->codec_type != AVMEDIA_TYPE_VIDEO) {
+        return 1;
+    }
+    int is_hevc = par->codec_id == AV_CODEC_ID_HEVC;
+    if (!is_hevc && par->codec_id != AV_CODEC_ID_H264) {
+        return 1;
+    }
+    if (head == NULL || head_len < 5) {
+        return 0;
+    }
+    AVCodecParameters annexb_par = *par;
+    annexb_par.extradata = NULL;
+    annexb_par.extradata_size = 0;
+    AVPacket tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.data = (uint8_t *)head;
+    tmp.size = head_len;
+    tmp.flags = AV_PKT_FLAG_KEY;
+    if (!can_start(&annexb_par, &tmp, 0)) {
+        return 0;
+    }
+    uint8_t vps[8192], sps[8192];
+    int vps_len = 0, sps_len = 0;
+    if (!copy_extract_ps_annexb(head, head_len, is_hevc, vps, &vps_len, (int)sizeof(vps), sps, &sps_len, (int)sizeof(sps), 1)) {
+        return 0;
+    }
+    return copy_ps_matches(c, is_hevc, vps, vps_len, sps, sps_len, 1);
+}
+
+// When two MPEG-TS files are joined with `cat`, the second segment restarts its PID continuity counters at 0
+// on a new PES start (PUSI=1) right after a PAT/PMT reset (or RAI=1). FFmpeg's mpegts demuxer flags the
+// preceding completed PES packet with AV_PKT_FLAG_CORRUPT (which the parser then copies onto the packet it
+// just finished). Stream raw TS packets across `[p->pos - 64*204, tell + 64*204]` without disturbing `pb`:
+// allow through only when there are zero TEI errors, zero mid-PES (PUSI=0) CC jumps, every CC jump is a
+// clean segment-join reset to 0 after a stuffed PES-end packet, and (for H.264/HEVC video) the first picture
+// behind each clean join is a clean break (`can_start(..., 0)`) with byte-identical opening SPS (and HEVC VPS).
+static int is_mpegts_join_corrupt(const job_t *j, const AVStream *in, const AVPacket *p) {
+    if ((p->flags & AV_PKT_FLAG_CORRUPT) == 0 || p->pos < 0 || !is_container(j->r, "mpegts") || j->r->fmt->pb == NULL) {
+        return 0;
+    }
+    const char *path = j->texts[j->input == 0 ? 0 : 3 + j->input];
+    if (path == NULL || path[0] == '\0') {
+        return 0;
+    }
+    int64_t fsize = avio_size(j->r->fmt->pb);
+    int64_t tell = avio_tell(j->r->fmt->pb);
+    if (fsize <= 0 || tell < p->pos) {
+        return 0;
+    }
+    int64_t scan_start = p->pos > 64 * 204 ? p->pos - 64 * 204 : 0;
+    int64_t scan_end = tell + 64 * 204;
+    if (scan_end > fsize) {
+        scan_end = fsize;
+    }
+    int64_t span = scan_end - scan_start;
+    if (span < 188 * 3 || span > 32 * 1024 * 1024) {
+        return 0;
+    }
+    FILE *fp = fopen(path, "rb");
+    if (fp == NULL) {
+        return 0;
+    }
+    uint8_t probe[4096];
+    size_t probe_want = span < (int64_t)sizeof(probe) ? (size_t)span : sizeof(probe);
+    size_t probe_got = 0;
+    if (fseeko(fp, (off_t)scan_start, SEEK_SET) == 0) {
+        probe_got = fread(probe, 1, probe_want, fp);
+    }
+    if (probe_got < 188 * 3) {
+        fclose(fp);
+        return 0;
+    }
+    static const int STRIDES[3] = {188, 192, 204};
+    int stride = 0;
+    size_t off = 0;
+    for (int s = 0; s < 3 && stride == 0; s++) {
+        int st = STRIDES[s];
+        for (size_t k = 0; k < (size_t)st && k + (size_t)(2 * st) < probe_got; k++) {
+            if (probe[k] == 0x47 && probe[k + st] == 0x47 && probe[k + 2 * st] == 0x47) {
+                stride = st;
+                off = k;
+                break;
+            }
+        }
+    }
+    if (stride == 0 || fseeko(fp, (off_t)(scan_start + (int64_t)off), SEEK_SET) != 0) {
+        fclose(fp);
+        return 0;
+    }
+    size_t chunk_bytes = (65536 / (size_t)stride) * (size_t)stride;
+    uint8_t *buf = malloc(chunk_bytes);
+    const int is_video_check = in->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
+                               (in->codecpar->codec_id == AV_CODEC_ID_H264 || in->codecpar->codec_id == AV_CODEC_ID_HEVC);
+    const int is_hevc = in->codecpar->codec_id == AV_CODEC_ID_HEVC;
+    const int HEAD_CAP = 65536;
+    uint8_t *head_buf = is_video_check ? malloc((size_t)HEAD_CAP) : NULL;
+    if (buf == NULL || (is_video_check && head_buf == NULL)) {
+        free(head_buf);
+        free(buf);
+        fclose(fp);
+        return 0;
+    }
+    int target_pid = in->id & 0x1fff;
+    int last_cc = -1;
+    int last_had_stuffing = 0;
+    int saw_pat_reset = 0;
+    int saw_clean_join = 0;
+    int collecting = 0; // 0 = idle, 1 = skipping PES header, 2 = collecting ES bytes up to first VCL NALU
+    int head_len = 0;
+    uint8_t pes_hdr[272];
+    int pes_hdr_len = 0;
+    int pes_need = 0;
+    int ok = 1;
+    int64_t collect_limit = scan_end + 2 * 1024 * 1024;
+    if (collect_limit > fsize) {
+        collect_limit = fsize;
+    }
+    int64_t cur_pos = scan_start + (int64_t)off;
+    while (ok && cur_pos + 188 <= (collecting ? collect_limit : scan_end)) {
+        int64_t limit = collecting ? collect_limit : scan_end;
+        int64_t rem = limit - cur_pos;
+        size_t want = rem < (int64_t)chunk_bytes ? (size_t)rem : chunk_bytes;
+        size_t got = fread(buf, 1, want, fp);
+        if (got < want) {
+            ok = 0;
+            break;
+        }
+        size_t k = 0;
+        for (; k + 188 <= got; k += (size_t)stride) {
+            const uint8_t *pkt = buf + k;
+            int64_t pkt_pos = cur_pos + (int64_t)k;
+            if (pkt_pos >= scan_end && !collecting) {
+                break;
+            }
+            if (pkt[0] != 0x47) {
+                ok = 0;
+                break;
+            }
+            int tei = (pkt[1] >> 7) & 1;
+            int pusi = (pkt[1] >> 6) & 1;
+            int pid = ((pkt[1] & 0x1f) << 8) | pkt[2];
+            int afc = (pkt[3] >> 4) & 3;
+            int cc = pkt[3] & 0xf;
+            int has_payload = (afc & 1) != 0;
+            int has_adapt = (afc & 2) != 0;
+            int disc = has_adapt && pkt[4] > 0 && (pkt[5] & 0x80) != 0;
+            int rai = has_adapt && pkt[4] > 0 && (pkt[5] & 0x40) != 0;
+            if (pkt_pos < scan_end && pid == 0 && pusi && cc == 0 && pkt_pos >= p->pos) {
+                saw_pat_reset = 1;
+            }
+            if (pid != target_pid) {
+                continue;
+            }
+            if (tei && pkt_pos >= p->pos) {
+                ok = 0;
+                break;
+            }
+            if (collecting != 0 && pusi) {
+                if (!mpegts_check_join_head(&j->copy, in->codecpar, head_buf, head_len)) {
+                    ok = 0;
+                    break;
+                }
+                collecting = 0;
+                head_len = 0;
+                if (pkt_pos >= scan_end) {
+                    break;
+                }
+            }
+            if (last_cc >= 0 && !disc) {
+                int expected = has_payload ? ((last_cc + 1) & 0x0f) : last_cc;
+                if (cc != expected) {
+                    if (pkt_pos >= p->pos) {
+                        if (pkt_pos < scan_end && pusi && has_payload && cc == 0 && (saw_pat_reset || rai) && last_had_stuffing) {
+                            saw_clean_join = 1;
+                            saw_pat_reset = 0;
+                            if (is_video_check) {
+                                collecting = 1;
+                                head_len = 0;
+                                pes_hdr_len = 0;
+                                pes_need = 9;
+                            }
+                        } else {
+                            ok = 0;
+                            break;
+                        }
+                    }
+                }
+            }
+            last_cc = cc;
+            if (has_payload) {
+                last_had_stuffing = ts_pkt_has_stuffing(pkt);
+            }
+            if (collecting != 0 && has_payload) {
+                const uint8_t *pay = NULL;
+                int pay_len = 0;
+                if (!ts_pkt_payload(pkt, &pay, &pay_len)) {
+                    ok = 0;
+                    break;
+                }
+                int pay_off = 0;
+                if (collecting == 1) {
+                    while (pay_off < pay_len && pes_hdr_len < pes_need) {
+                        if (pes_hdr_len < (int)sizeof(pes_hdr)) {
+                            pes_hdr[pes_hdr_len] = pay[pay_off];
+                        }
+                        pes_hdr_len++;
+                        pay_off++;
+                        if (pes_hdr_len == 9) {
+                            if (pes_hdr[0] != 0 || pes_hdr[1] != 0 || pes_hdr[2] != 1 || (pes_hdr[6] & 0xc0) != 0x80) {
+                                ok = 0;
+                                break;
+                            }
+                            pes_need = 9 + pes_hdr[8];
+                        }
+                    }
+                    if (!ok) {
+                        break;
+                    }
+                    if (pes_hdr_len >= pes_need) {
+                        collecting = 2;
+                    }
+                }
+                if (collecting == 2 && pay_off < pay_len) {
+                    int take = pay_len - pay_off;
+                    if (take > HEAD_CAP - head_len) {
+                        take = HEAD_CAP - head_len;
+                    }
+                    if (take > 0) {
+                        memcpy(head_buf + head_len, pay + pay_off, (size_t)take);
+                        head_len += take;
+                    }
+                    if (ts_head_has_vcl(head_buf, head_len, is_hevc) || head_len >= HEAD_CAP) {
+                        if (!mpegts_check_join_head(&j->copy, in->codecpar, head_buf, head_len)) {
+                            ok = 0;
+                            break;
+                        }
+                        collecting = 0;
+                        head_len = 0;
+                        if (pkt_pos >= scan_end) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (k == 0 || (cur_pos + (int64_t)k >= scan_end && !collecting)) {
+            break;
+        }
+        cur_pos += (int64_t)k;
+    }
+    if (ok && collecting != 0) {
+        if (!mpegts_check_join_head(&j->copy, in->codecpar, head_buf, head_len)) {
+            ok = 0;
+        }
+    }
+    free(head_buf);
+    free(buf);
+    fclose(fp);
+    return ok && saw_clean_join;
+}
+
+// Rejects mid-stream H.264/HEVC VPS/SPS byte changes on copied keyframes against the current input's baseline
+// parameter sets (PPS may differ) so single-stsd MP4 output never breaks Safari/AVFoundation; caller re-encodes.
+static int copy_check_keyframe_ps(copied_t *c, const AVCodecParameters *par, const AVPacket *p, int is_lp) {
+    if (c->video == NULL || p->data == NULL || p->size < 5) {
+        return 0;
+    }
+    int is_hevc = par->codec_id == AV_CODEC_ID_HEVC;
+    if (!is_hevc && par->codec_id != AV_CODEC_ID_H264) {
+        return 0;
+    }
+    int nal_len_size = 4;
+    if (is_lp && !c->smart_video && par->extradata != NULL) {
+        if (is_hevc && par->extradata_size >= 23 && par->extradata[0] == 1) {
+            nal_len_size = (par->extradata[21] & 3) + 1;
+        } else if (!is_hevc && par->extradata_size >= 7 && par->extradata[0] == 1) {
+            nal_len_size = (par->extradata[4] & 3) + 1;
+        }
+    }
+    uint8_t vps[8192], sps[8192];
+    int vps_len = 0, sps_len = 0;
+    if (is_lp) {
+        const uint8_t *data = p->data;
+        int len = p->size, pos = 0;
+        while (pos + nal_len_size <= len) {
+            uint32_t n = 0;
+            for (int b = 0; b < nal_len_size; b++) {
+                n = (n << 8) | data[pos + b];
+            }
+            pos += nal_len_size;
+            if (n == 0 || n > (uint32_t)(len - pos)) {
+                break;
+            }
+            int nalu_start = pos, nalu_len = (int)n;
+            pos += nalu_len;
+            if (nalu_len < (is_hevc ? 2 : 1)) {
+                continue;
+            }
+            int nt = is_hevc ? ((data[nalu_start] >> 1) & 0x3f) : (data[nalu_start] & 0x1f);
+            if (is_hevc ? (nt < 32) : (nt >= 1 && nt <= 5)) {
+                break;
+            }
+            if (is_hevc && nt == 32) {
+                if (!copy_ps_push(vps, &vps_len, (int)sizeof(vps), data + nalu_start, nalu_len)) {
+                    return web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: parameter sets change on the way");
+                }
+            } else if ((is_hevc && nt == 33) || (!is_hevc && nt == 7)) {
+                if (!copy_ps_push(sps, &sps_len, (int)sizeof(sps), data + nalu_start, nalu_len)) {
+                    return web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: parameter sets change on the way");
+                }
+            }
+        }
+    } else {
+        if (!copy_extract_ps_annexb(p->data, p->size, is_hevc, vps, &vps_len, (int)sizeof(vps), sps, &sps_len, (int)sizeof(sps), 1)) {
+            return web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: parameter sets change on the way");
+        }
+    }
+    if (c->base_sps_len == 0 && sps_len > 0) {
+        c->base_sps = malloc((size_t)sps_len);
+        if (c->base_sps != NULL) {
+            memcpy(c->base_sps, sps, (size_t)sps_len);
+            c->base_sps_len = sps_len;
+        }
+        if (is_hevc && vps_len > 0 && c->base_vps_len == 0) {
+            c->base_vps = malloc((size_t)vps_len);
+            if (c->base_vps != NULL) {
+                memcpy(c->base_vps, vps, (size_t)vps_len);
+                c->base_vps_len = vps_len;
+            }
+        }
+        return 0;
+    }
+    if (!copy_ps_matches(c, is_hevc, vps, vps_len, sps, sps_len, 0)) {
+        return web_fail(PION_FFMPEG_E_JOIN_OPEN, "video: parameter sets change on the way");
+    }
+    return 0;
+}
+
+// Rejects mid-stream audio header changes on copied raw-ADTS AAC (profile/rate/channels) and MP3/MP2
+// (version/layer/rate/mono-vs-stereo). Caller retries COPY_PICTURES (re-encoding audio while copying video).
+static int copy_check_audio_frame(copied_t *c, const AVCodecParameters *par, const AVPacket *p) {
+    if (par == NULL) {
+        return 0;
+    }
+    if (par->codec_id == AV_CODEC_ID_AAC && par->extradata_size == 0) {
+        const uint8_t *d = p->data;
+        int len = p->size;
+        if (d == NULL || len < 7) {
+            return web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: invalid ADTS packet");
+        }
+        int pos = 0;
+        while (pos < len) {
+            if (pos + 7 > len) {
+                return web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: truncated ADTS header");
+            }
+            const uint8_t *h = d + pos;
+            if (h[0] != 0xff || (h[1] & 0xf6) != 0xf0) {
+                return web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: non-ADTS packet in AAC stream");
+            }
+            int hdr_len = (h[1] & 1) ? 7 : 9;
+            int frame_len = ((int)(h[3] & 3) << 11) | ((int)h[4] << 3) | ((h[5] >> 5) & 7);
+            if (frame_len < hdr_len || pos + frame_len > len) {
+                return web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: invalid ADTS frame length");
+            }
+            uint8_t prof = (uint8_t)((h[2] >> 6) & 3);
+            uint8_t sr = (uint8_t)((h[2] >> 2) & 0x0f);
+            uint8_t ch = (uint8_t)(((h[2] & 1) << 2) | ((h[3] >> 6) & 3));
+            if (sr >= 13) {
+                return web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: invalid ADTS sample rate");
+            }
+            if (!c->audio_hdr_seen) {
+                c->audio_hdr_seen = 1;
+                c->audio_hdr_cfg[0] = prof;
+                c->audio_hdr_cfg[1] = sr;
+                c->audio_hdr_cfg[2] = ch;
+            } else if (prof != c->audio_hdr_cfg[0] || sr != c->audio_hdr_cfg[1] || ch != c->audio_hdr_cfg[2]) {
+                return web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: ADTS parameters change on the way");
+            }
+            pos += frame_len;
+        }
+        return 0;
+    }
+    if (par->codec_id == AV_CODEC_ID_MP3 || par->codec_id == AV_CODEC_ID_MP2) {
+        static const int SR_TAB[4][3] = {
+            {11025, 12000, 8000},  // MPEG 2.5 (ver=0)
+            {0, 0, 0},             // reserved (ver=1)
+            {22050, 24000, 16000}, // MPEG 2   (ver=2)
+            {44100, 48000, 32000}, // MPEG 1   (ver=3)
+        };
+        static const int BR_V1[3][15] = {
+            {0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320},  // Layer III (layer=1)
+            {0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384}, // Layer II  (layer=2)
+            {0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448}, // Layer I (layer=3)
+        };
+        static const int BR_V2[2][15] = {
+            {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160},      // Layer II/III
+            {0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256}, // Layer I
+        };
+        const uint8_t *d = p->data;
+        int len = p->size;
+        if (d == NULL || len < 4) {
+            return web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: invalid MPEG audio packet");
+        }
+        int pos = 0;
+        while (pos + 4 <= len) {
+            const uint8_t *h = d + pos;
+            if (h[0] != 0xff || (h[1] & 0xe0) != 0xe0) {
+                return pos == 0 ? web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: invalid MPEG audio frame header") : 0;
+            }
+            uint8_t ver = (uint8_t)((h[1] >> 3) & 3);
+            uint8_t layer = (uint8_t)((h[1] >> 1) & 3);
+            uint8_t br_idx = (uint8_t)((h[2] >> 4) & 0x0f);
+            uint8_t sr_idx = (uint8_t)((h[2] >> 2) & 3);
+            uint8_t pad = (uint8_t)((h[2] >> 1) & 1);
+            uint8_t mono = (uint8_t)((((h[3] >> 6) & 3) == 3) ? 1 : 0);
+            if (ver == 1 || layer == 0 || br_idx == 0x0f || sr_idx == 3) {
+                return pos == 0 ? web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: invalid MPEG audio frame header") : 0;
+            }
+            uint8_t cfg2 = (uint8_t)((sr_idx << 1) | mono);
+            if (!c->audio_hdr_seen) {
+                c->audio_hdr_seen = 1;
+                c->audio_hdr_cfg[0] = ver;
+                c->audio_hdr_cfg[1] = layer;
+                c->audio_hdr_cfg[2] = cfg2;
+            } else if (ver != c->audio_hdr_cfg[0] || layer != c->audio_hdr_cfg[1] || cfg2 != c->audio_hdr_cfg[2]) {
+                return web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: MPEG audio parameters change on the way");
+            }
+            if (br_idx == 0) {
+                break;
+            }
+            int sr = SR_TAB[ver][sr_idx];
+            int br_kbps = ver == 3 ? BR_V1[layer - 1][br_idx] : BR_V2[layer == 3 ? 1 : 0][br_idx];
+            int frame_len = layer == 3 ? ((12 * br_kbps * 1000 / sr + pad) * 4)
+                                       : (((layer == 1 && ver != 3) ? 72 : 144) * br_kbps * 1000 / sr + pad);
+            if (frame_len < 4 || pos + frame_len > len) {
+                if (pos == 0) {
+                    return web_fail(PION_FFMPEG_E_JOIN_OPEN, "audio: truncated MPEG audio frame");
+                }
+                break;
+            }
+            pos += frame_len;
+        }
+        return 0;
+    }
+    return 0;
+}
+
 // Computes a video stream's B-frame reorder DTS advance (keyframe pts - dts) in `out_tb` ticks, or 0 if no reorder.
 static int64_t smart_video_dts_shift(AVStream *in, AVRational fr, AVRational out_tb) {
     if (in == NULL) {
@@ -5370,7 +6161,7 @@ static int copy_video(job_t *j, AVPacket *p) {
     if (c->smart_video && j->speed != 1000000) {
         return PION_FFMPEG_E_BAD_ARG;
     }
-    if ((p->flags & AV_PKT_FLAG_CORRUPT) != 0) {
+    if ((p->flags & AV_PKT_FLAG_CORRUPT) != 0 && !is_mpegts_join_corrupt(j, in, p)) {
         return AVERROR_INVALIDDATA; // truncated or damaged packet: fall back to re-encoding
     }
     int rc = check_copied(in, p);
@@ -5543,11 +6334,20 @@ static int copy_video(job_t *j, AVPacket *p) {
         return AVERROR_INVALIDDATA;
     }
     p->pts = from + pts;
+    if (c->max_video_pts != AV_NOPTS_VALUE && is_clean_break(in->codecpar, p) && p->pts <= c->max_video_pts) {
+        return PION_FFMPEG_E_NO_TIMES;
+    }
     p->duration = av_rescale_q(p->duration, in->time_base, tb);
     if (c->mode != PION_FFMPEG_JOB_COPY_ALL) {
         // Up to where the next run or tail bridge begins.
         int64_t room = av_rescale_q(c->run_from_us + want_end - rel_us(j->r, in, c->from_pts), US, tb) - p->pts;
         p->duration = room > 0 && p->duration > room ? room : p->duration;
+    }
+    if ((p->flags & AV_PKT_FLAG_KEY) != 0 && is_container(j->r, "mpegts")) {
+        rc = copy_check_keyframe_ps(c, in->codecpar, p, 0);
+        if (rc < 0) {
+            return rc;
+        }
     }
     if (c->smart_video && (p->flags & AV_PKT_FLAG_KEY) != 0) {
         rc = smart_check_packet_inline_sps(c, in->codecpar, p->data, p->size, c->is_avcc && !c->input_is_annexb_hevc, 1, NULL);
@@ -5557,6 +6357,12 @@ static int copy_video(job_t *j, AVPacket *p) {
     }
     if (c->smart_video && c->input_is_annexb_hevc) {
         rc = smart_annexb_to_hvcc_packet(p);
+        if (rc < 0) {
+            return rc;
+        }
+    }
+    if (!c->smart_video && c->hevc_turn != 0) {
+        rc = sets_turn(j->w->fmt->oformat, c->video, &c->hevc_turn, p);
         if (rc < 0) {
             return rc;
         }
@@ -5592,8 +6398,12 @@ static int copy_video(job_t *j, AVPacket *p) {
     if (rc < 0) {
         return rc;
     }
+    int64_t written_pts = p->pts;
     rc = put_copied(j, c->video, p, &c->video_dts);
     if (rc >= 0) {
+        if (c->max_video_pts == AV_NOPTS_VALUE || written_pts > c->max_video_pts) {
+            c->max_video_pts = written_pts;
+        }
         c->copied_packets_written++;
         c->run_copied_written++;
     }
@@ -6904,10 +7714,14 @@ static int copy_audio(job_t *j, AVPacket *p) {
     if (p->size <= 0) {
         return 0;
     }
-    if ((p->flags & AV_PKT_FLAG_CORRUPT) != 0) {
+    if ((p->flags & AV_PKT_FLAG_CORRUPT) != 0 && !is_mpegts_join_corrupt(j, in, p)) {
         return AVERROR_INVALIDDATA;
     }
     int rc = check_copied(in, p);
+    if (rc < 0) {
+        return rc;
+    }
+    rc = copy_check_audio_frame(c, in->codecpar, p);
     if (rc < 0) {
         return rc;
     }
@@ -7489,6 +8303,10 @@ static int32_t open_file(job_t *j, int i) {
                         int64_t sh = smart_video_dts_shift(vst, j->copy.rate, j->copy.video->time_base);
                         j->copy.input_dts_extra = j->copy.bridge_dts_shift > sh ? j->copy.bridge_dts_shift - sh : 0;
                     }
+                }
+                if (st == 0) {
+                    // Each joined input has its own compatibility check in open_file; reset the per-input baseline for H.264 and HEVC.
+                    copy_init_base_ps(&j->copy, vpar);
                 }
             }
         }
@@ -8422,7 +9240,7 @@ static int32_t open_beside(const job_t *j, int i, reader_t **out) {
 static int32_t start_copy(job_t *j, const char *in_url, const char *url, const int64_t *cfg) {
     writer_t *w = j->w;
     copied_t *c = &j->copy;
-    c->video_dts = c->audio_dts = AV_NOPTS_VALUE;
+    c->video_dts = c->audio_dts = c->max_video_pts = AV_NOPTS_VALUE;
     c->patch_audio_limit_us = AV_NOPTS_VALUE;
     const AVStream *in = j->r->fmt->streams[j->video_index];
     enum AVCodecID id = in->codecpar->codec_id;
@@ -8449,6 +9267,7 @@ static int32_t start_copy(job_t *j, const char *in_url, const char *url, const i
     }
     c->video_codec_id = id;
     c->rate = stream_frame_rate(j->r->fmt, j->r->fmt->streams[j->video_index]);
+    copy_init_base_ps(c, in->codecpar);
     if (c->smart_video) {
         if (id != AV_CODEC_ID_H264 && id != AV_CODEC_ID_HEVC) {
             return PION_FFMPEG_E_BAD_ARG;
@@ -8548,6 +9367,12 @@ static int32_t start_copy(job_t *j, const char *in_url, const char *url, const i
             }
         }
         c->input_dts_extra = c->bridge_dts_shift > shift0 ? c->bridge_dts_shift - shift0 : 0;
+    } else if (id == AV_CODEC_ID_HEVC) {
+        rc = sets_stay(w->fmt->oformat, c->video, 0);
+        if (rc < 0) {
+            return status_of(rc);
+        }
+        c->hevc_turn = rc;
     }
     if (j->r->audio[0].index >= 0) {
         const AVStream *in_a = j->r->fmt->streams[j->r->audio[0].index];

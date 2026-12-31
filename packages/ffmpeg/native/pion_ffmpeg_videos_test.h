@@ -315,7 +315,7 @@ static void copy_seen(const media_t *o, int64_t moved, int video, const view_t *
     }
 }
 
-// Whether that is `want`, and behind it no more than the last B-pictures need. NULL, or what is wrong with it.
+// Whether that is `want`, and behind it no more than the last B-pictures need, from `end_us` on. NULL, or what is wrong with it.
 static const char *differs(const view_t *want, const view_t *got, int64_t end_us) {
     int k = 0;
     while (k < got->n && got->at[k] < -1001) {
@@ -383,10 +383,12 @@ static void check_videos(const media_t *whole, const media_t *film, const char *
         hides |= v == 0 && got.n > 0 && got.at[0] < -1001;
         film_shows(whole, film, v, &shown);
         want.n = 0;
+        int64_t over = begin; // when the last one is that the film shows there
         const int64_t lasts = v == 1 && p->holds ? INT64_MAX / 2 : step_of(whole, v);
         for (int i = 0; i < shown.n && shown.at[i] < end - 1001; i++) {
             const int64_t at_us = shown.at[i];
             const int64_t next = FFMIN(at_us + lasts, i + 1 < shown.n ? shown.at[i + 1] : INT64_MAX);
+            over = FFMAX(over, next);
             if (at_us >= begin + (v == 1 ? late * INT64_C(1000) : 0) - 1001) {
                 put_view(&want, shown.number[i], at_us - begin, 0);
             } else if (at_us < begin - 1001 && next > begin + 1001 && (v == 0 || late == 0)) {
@@ -401,13 +403,15 @@ static void check_videos(const media_t *whole, const media_t *film, const char *
             CHECK(want.n > 0 && want.at[0] > 1001 && want.at[0] <= 100000);
             want.at[0] = 0;
         }
-        wrong = wrong == NULL ? differs(&want, &got, end - begin) : wrong;
+        wrong = wrong == NULL ? differs(&want, &got, FFMIN(end, over) - begin) : wrong;
         if (wrong != NULL) {
             fprintf(stderr, "%s, video %d, %d to %d ms, from %d on: %s\n", path, v + 1, p->from, p->to, start, wrong);
             exit(1);
         }
         copy_seen(by_itself, moved, v, &got, &seen);
-        wrong = seen.n > 0 && seen.at[0] < -1001 ? "it shows what lies before the part" : differs(&want, &seen, end - begin);
+        const int hidden = over < end - 1001 && strstr(path, ".mp4") != NULL; // what comes behind the video's own end
+        wrong = seen.n > 0 && seen.at[0] < -1001 ? "it shows what lies before the part"
+                                                 : differs(&want, &seen, hidden ? INT64_MAX : FFMIN(end, over) - begin);
         if (wrong != NULL) {
             fprintf(stderr, "%s, video %d, %d to %d ms, from %d on, by itself: %s\n", path, v + 1, p->from, p->to, start, wrong);
             exit(1);
@@ -1238,6 +1242,226 @@ static void test_videos_half_known(void) {
             unlink(film);
         }
     }
+}
+
+// Self-contained reader helper (works without `PION_FFMPEG_TESTING` too, e.g. on Windows).
+typedef struct {
+    int n;
+    int64_t when[256];
+    uint32_t what[256];
+} ended_shown_t;
+
+static void ended_play(const char *path, int video_stream, ended_shown_t *s) {
+    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {video_stream < 0 ? 1 : video_stream + 2, 0, 0, 0, 0, 0, 1}, info[9], got = 0;
+    int64_t h = pion_ffmpeg_reader_open(path, (int64_t)strlen(path), cfg);
+    CHECK(h > 0);
+    s->n = 0;
+    uint8_t *x = NULL;
+    while ((got = pion_ffmpeg_reader_next(h, &x, info)) > 0) {
+        if (info[0] == PION_FFMPEG_KIND_VIDEO) {
+            CHECK(s->n < 256);
+            s->when[s->n] = info[1];
+            s->what[s->n] = av_crc(av_crc_get_table(AV_CRC_32_IEEE), 0, x, (size_t)got);
+            s->n++;
+        }
+        pion_ffmpeg_free(x);
+    }
+    EQ(got, 0);
+    EQ(pion_ffmpeg_reader_close(h), 0);
+}
+
+// A film at that rate with a keyframe every `gop` pictures and two B-pictures before each other one, all of which `all` gets.
+// With `audio_ms > 0`, adds stereo MP2 sound lasting that long. Its video edit list shows the first `shown`.
+static void make_ended_av(const char *path, AVRational rate, int gop, int shown, int audio_ms, ended_shown_t *all) {
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS + PION_FFMPEG_ACFG_CELLS] = {
+        1, W, H, rate.num, rate.den, 4000000, 1, 0, 0, audio_ms > 0 ? 1 : 0, 0, 0, 0, 0,
+        [PION_FFMPEG_WCFG_CELLS] = RATE, 2, 0};
+    static uint8_t rgba[W * H * 4];
+    char names[160];
+    int size = 0;
+    if (audio_ms > 0) {
+        size = snprintf(names, sizeof(names), "mp4%c%cmpeg4%c%cg=%d\nbf=2\nqmax=4\nsc_threshold=1000000000\n%cmp2%c", 0, 0, 0, 0, gop, 0, 0);
+    } else {
+        size = snprintf(names, sizeof(names), "mp4%c%cmpeg4%c%cg=%d\nbf=2\nqmax=4\nsc_threshold=1000000000\n", 0, 0, 0, 0, gop);
+    }
+    int64_t h = writer(path, names, size + 1, cfg);
+    CHECK(h > 0);
+    for (int i = 0; i < 48; i++) {
+        paint(rgba, i);
+        EQ(pion_ffmpeg_writer_video(h, rgba, sizeof(rgba), -1), 1);
+    }
+    if (audio_ms > 0) {
+        static int16_t pcm[PER * 2];
+        const int need = (int)((int64_t)audio_ms * RATE / (1000 * PER)) + 1;
+        for (int i = 0; i < need; i++) {
+            sound(pcm, i * PER, PER);
+            EQ(pion_ffmpeg_writer_audio(h, 0, (const uint8_t *)pcm, sizeof(pcm)), 0);
+        }
+    }
+    EQ(pion_ffmpeg_writer_finish(h), 0);
+    EQ(pion_ffmpeg_writer_close(h), 0);
+    ended_play(path, 0, all);
+    int64_t len = 0;
+    uint8_t *raw = slurp(path, &len), *list = find_box(raw, len, "elst");
+    const uint8_t *film = find_box(raw, len, "mvhd");
+    CHECK(list != NULL && film != NULL && list[0] == 0 && list[7] == 1 && film[0] == 0);
+    write_be32(list + 8, av_rescale_rnd(shown * (int64_t)rate.den, read_be32(film + 12), rate.num, AV_ROUND_DOWN));
+    put_file(path, raw, len);
+    free(raw);
+}
+
+static void make_ended(const char *path, AVRational rate, int gop, int shown, ended_shown_t *all) {
+    make_ended_av(path, rate, gop, shown, 0, all);
+}
+
+// The edit list of a film ends among B-pictures. The picture that the last of them need comes before them in the file and is
+// not shown. So it is in a copy: an MP4 does not show it, and elsewhere, or before the next clip, it is on for the last tick.
+static void test_video_ended(void) {
+    static const struct {
+        AVRational rate;
+        int gop, shown, needs; // the last one, or -1
+    } films[] = {{{25, 1}, 12, 26, 27}, {{30000, 1001}, 12, 26, 27}, {{30000, 1001}, 12, 29, 30}, {{30000, 1001}, 12, 28, -1},
+                 {{24, 1}, 3, 8, 9},    {{60, 1}, 3, 11, 12},        {{24000, 1001}, 24, 35, 36}, {{10, 1}, 12, 14, 15}};
+    static const char *const outs[] = {"ended.mp4", "ended.mov", "ended.mkv", "ended.ts"};
+    static ended_shown_t all, want, got;
+    char film[512], out[512];
+    at(film, "ends.mp4");
+    for (int i = 0; i < (int)(sizeof(films) / sizeof(films[0])); i++) {
+        const int shown = films[i].shown, needs = films[i].needs;
+        const int64_t end = av_rescale(shown * INT64_C(1000000), films[i].rate.den, films[i].rate.num);
+        make_ended(film, films[i].rate, films[i].gop, shown, &all);
+        ended_play(film, 0, &want);
+        EQ(want.n, shown);
+        for (int k = 0; k < 12; k++) { // each way into each kind of file, and twice in a row
+            const int turns = k / 4 == 1, twice = k / 4 == 2, is_mp4 = k % 4 < 2;
+            const int64_t near_by = is_mp4 ? 1 : 2001; // Matroska counts in ms
+            if (!takes(PLAIN, i * 12 + k, 5)) {
+                continue;
+            }
+            at(out, outs[k % 4]);
+            if (turns) {
+                EQ(tc_one(film, 0, 0, (tc_out_t){.path = out, .video = "copy"}), 0);
+            } else {
+                int64_t start = 0, h = remuxer(out, PION_FFMPEG_COPY_ALL);
+                EQ(add(h, film, 0, PION_FFMPEG_UNKNOWN, &start), 0);
+                EQ(twice ? add(h, film, 0, PION_FFMPEG_UNKNOWN, &start) : 0, 0);
+                EQ(run(h), 0);
+                EQ(pion_ffmpeg_remux_close(h), 0);
+            }
+            ended_play(out, 0, &got);
+            int n = 0;
+            for (int clip = 0; clip < 1 + twice; clip++) {
+                const int more = needs >= 0 && (!is_mp4 || clip < twice);
+                for (int p = 0; p < shown + more; p++, n++) {
+                    const int64_t when = clip * end + (p < shown ? want.when[p] : end);
+                    if (n >= got.n || got.what[n] != all.what[p < shown ? p : needs] || got.when[n] > when + near_by ||
+                        got.when[n] < when - near_by - (p < shown ? 0 : 1000)) {
+                        fprintf(stderr, "film %d, copy %d, clip %d: picture %d is another, or at %lld us, not %lld\n", i, k, clip, p,
+                                (long long)(n < got.n ? got.when[n] : -1), (long long)when);
+                        exit(1);
+                    }
+                }
+            }
+            EQ(got.n, n);
+            unlink(out);
+        }
+    }
+    // With sound (shorter, equal, and longer than the video), copying or re-encoding sound: interleaving must not expose the hidden picture.
+    static const int audio_lens[] = {600, 1040, 2200};
+    for (int i = 0; i < 3; i++) {
+        make_ended_av(film, (AVRational){30000, 1001}, 12, 26, audio_lens[i], &all);
+        ended_play(film, 0, &want);
+        EQ(want.n, 26);
+        for (int k = 0; k < 3; k++) { // Remuxer, Transcoder video copy + audio copy, Transcoder video copy + audio re-encode
+            at(out, "ended_av.mp4");
+            if (k == 0) {
+                int64_t start = 0, h = remuxer(out, PION_FFMPEG_COPY_ALL);
+                EQ(add(h, film, 0, PION_FFMPEG_UNKNOWN, &start), 0);
+                EQ(run(h), 0);
+                EQ(pion_ffmpeg_remux_close(h), 0);
+            } else {
+                EQ(tc_one(film, 0, 0, (tc_out_t){.path = out, .video = "copy", .audio = k == 1 ? "copy" : "mp2"}), 0);
+            }
+            ended_play(out, 0, &got);
+            EQ(got.n, 26);
+            for (int p = 0; p < 26; p++) {
+                CHECK(got.what[p] == want.what[p] && llabs(got.when[p] - want.when[p]) <= 1);
+            }
+            unlink(out);
+        }
+    }
+    // Two videos of different timescales in one MP4, both ending among B-pictures: `end_exactly` combines both timescales.
+    char film2[512], two[512];
+    static ended_shown_t all2, want2, got2;
+    make_ended(film, (AVRational){25, 1}, 12, 26, &all);
+    make_ended(at(film2, "ends2.mp4"), (AVRational){30000, 1001}, 12, 26, &all2);
+    ended_play(film, 0, &want);
+    ended_play(film2, 0, &want2);
+    {
+        int64_t h = pion_ffmpeg_transcode_open(1), start = 0, info[4] = {0};
+        const tc_out_t o = {.path = at(two, "ends_two.mp4"), .video = "copy", .maps = {"0:0", "1:0"}};
+        EQ(tc_output(h, &o), 0);
+        EQ(tc_input(h, film, 0, 0), 0);
+        EQ(tc_input(h, film2, 0, 0), 0);
+        EQ(tc_start(h, ""), 0);
+        int32_t rc = 1;
+        while (rc == 1) {
+            rc = pion_ffmpeg_transcode_step(h, 20, info);
+        }
+        EQ(rc, 0);
+        EQ(pion_ffmpeg_transcode_close(h), 0);
+        ended_play(two, 0, &got);
+        ended_play(two, 1, &got2);
+        EQ(got.n, 26);
+        EQ(got2.n, 26);
+        for (int p = 0; p < 26; p++) {
+            CHECK(got.what[p] == want.what[p] && llabs(got.when[p] - want.when[p]) <= 1);
+            CHECK(got2.what[p] == want2.what[p] && llabs(got2.when[p] - want2.when[p]) <= 1);
+        }
+        // Copy that two-video MP4 once more through `Remuxer` so both streams go through `ends` in a single clip.
+        at(out, "ends_two_copy.mp4");
+        h = remuxer(out, PION_FFMPEG_COPY_ALL);
+        EQ(add(h, two, 0, PION_FFMPEG_UNKNOWN, &start), 0);
+        EQ(run(h), 0);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        ended_play(out, 0, &got);
+        ended_play(out, 1, &got2);
+        EQ(got.n, 26);
+        EQ(got2.n, 26);
+        for (int p = 0; p < 26; p++) {
+            CHECK(got.what[p] == want.what[p] && llabs(got.when[p] - want.when[p]) <= 1);
+            CHECK(got2.what[p] == want2.what[p] && llabs(got2.when[p] - want2.when[p]) <= 1);
+        }
+        unlink(out);
+        unlink(two);
+    }
+    unlink(film2);
+    // `Transcoder::stop()` while copying a B-frame ended film alongside re-encoded audio must not fail on trailing hidden packets.
+    make_ended_av(film, (AVRational){25, 1}, 12, 26, 2000, &all);
+    {
+        at(out, "ended_stop.mp4");
+        int64_t h = pion_ffmpeg_transcode_open(1), info[4] = {0};
+        const tc_out_t o = {.path = out, .video = "copy", .audio = "mp2"};
+        EQ(tc_output(h, &o), 0);
+        EQ(tc_input(h, film, 0, 0), 0);
+        EQ(tc_start(h, ""), 0);
+        int32_t rc = 1;
+        while (rc == 1 && info[0] < 400000) {
+            rc = pion_ffmpeg_transcode_step(h, 0, info);
+        }
+        if (rc == 1) {
+            EQ(pion_ffmpeg_transcode_stop(h), 0);
+            do {
+                rc = pion_ffmpeg_transcode_step(h, 20, info);
+            } while (rc == 1);
+        }
+        EQ(rc, 0);
+        EQ(pion_ffmpeg_transcode_close(h), 0);
+        ended_play(out, 0, &got);
+        CHECK(got.n >= 1 && got.n <= 26);
+        unlink(out);
+    }
+    unlink(film);
 }
 
 // Of a part in which the only video shows nothing yet a `Transcoder` copies the sound if it begins with the film, and none of

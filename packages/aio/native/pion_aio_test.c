@@ -4512,7 +4512,7 @@ static void test_fork_waker(void) {
   CHECK((g_both.b = pion_aio_batch_open(io, 2, 64)) > 0);
   pion_aio_batch_waker(g_both.b);
   for (int i = 0; i < 3; i++) IS(pthread_create(&t[i], NULL, bw_hammer, &r), 0);
-  for (int i = 0; i < 20; i++) {
+  for (int i = 0; i < FORKS(20, 4); i++) {
     atomic_store(&r.b, g_both.b);
     nap(1); /* now they are at it, and not only about to be */
     pid_t child = fork(); /* not `forks`, which waits until all others sleep */

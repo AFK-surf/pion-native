@@ -1563,6 +1563,140 @@ static void make_ended_multi_edit(const char *path) {
     set_video_elst(path, edits, 4);
 }
 
+// Writes a single-GOP MP4 (`mpeg4`, `bf=3`, 25 fps, timescale 1000) whose B-frames arrive out of display order
+// (`[I0, P4, B2, B3, B1]`, `pts = 0, 160, 80, 120, 40`) with an edit list ending before `P4` (`ms = 160`).
+// Cutting at 60 ms buffers `[P4, B2, B3]` in `lane->held` while `lane->edit` moves past `B1`, exercising `lane->held.n == 0`.
+static void make_ended_held_order(const char *path) {
+    char raw_path[512];
+    at(raw_path, "ends_held_src.mp4");
+    int64_t cfg[PION_FFMPEG_WCFG_CELLS] = {1, W, H, 25, 1, 4000000, 1, 0, 0, 0, 0, 0, 0, 0};
+    static uint8_t rgba[W * H * 4];
+    int64_t h = writer(raw_path, NAMES("mp4\0\0mpeg4\0\0g=12\nbf=3\nqmax=4\nsc_threshold=1000000000\n"), cfg);
+    CHECK(h > 0);
+    for (int i = 0; i < 8; i++) {
+        paint(rgba, i);
+        EQ(pion_ffmpeg_writer_video(h, rgba, sizeof(rgba), -1), 1);
+    }
+    EQ(pion_ffmpeg_writer_finish(h), 0);
+    EQ(pion_ffmpeg_writer_close(h), 0);
+    AVFormatContext *in = NULL, *out = NULL;
+    AVPacket *pkts[5] = {NULL};
+    CHECK(avformat_open_input(&in, raw_path, NULL, NULL) == 0 && avformat_find_stream_info(in, NULL) >= 0);
+    for (int n = 0; n < 5;) {
+        AVPacket *p = av_packet_alloc();
+        CHECK(p != NULL && av_read_frame(in, p) >= 0);
+        if (p->stream_index == 0) {
+            pkts[n++] = p;
+        } else {
+            av_packet_free(&p);
+        }
+    }
+    CHECK(avformat_alloc_output_context2(&out, NULL, "mp4", path) >= 0);
+    AVStream *st = avformat_new_stream(out, NULL);
+    CHECK(st != NULL && avcodec_parameters_copy(st->codecpar, in->streams[0]->codecpar) >= 0);
+    st->codecpar->codec_tag = 0;
+    st->time_base = (AVRational){1, 1000};
+    AVDictionary *opts = NULL;
+    CHECK(av_dict_set(&opts, "video_track_timescale", "1000", 0) >= 0);
+    CHECK(avio_open(&out->pb, path, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, &opts) >= 0);
+    av_dict_free(&opts);
+    // Original decode order is `[I0, P4, B1, B2, B3]`; reorder B-frames to `[I0, P4, B2, B3, B1]` with `pts >= dts`.
+    static const int order[5] = {0, 1, 3, 4, 2};
+    static const int64_t dts_map[5] = {-120, -80, -40, 0, 40};
+    static const int64_t pts_map[5] = {0, 160, 80, 120, 40};
+    for (int i = 0; i < 5; i++) {
+        AVPacket *p = pkts[order[i]];
+        p->dts = dts_map[i];
+        p->pts = pts_map[i];
+        p->duration = 40;
+        p->stream_index = 0;
+        p->pos = -1;
+        CHECK(av_interleaved_write_frame(out, p) >= 0);
+        av_packet_free(&pkts[order[i]]);
+    }
+    CHECK(av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    avformat_close_input(&in);
+    unlink(raw_path);
+    const piece_t one = {.at = 0, .ms = 160};
+    set_video_elst(path, &one, 1);
+}
+
+// Writes a 5 fps MP4 with 8 s of audio where a leading keyframe `I0` (`dts=-200, pts=0`) is followed by GOP `[I0, P4, B3, B1, B2]`
+// placing two consecutive hidden packets (`P4` at 1800 ms, `B3` at 1600 ms; `elst` ends at 1600 ms) at `dts = 800, 1000 ms` ahead
+// of visible `B1, B2` (`dts = 1200, 1400 ms`). Audio > `2 * TC_BLOCKS` keeps `filter_ended == 0` so `Transcoder::stop()` at
+// `~1060 ms` leaves `[P4, B3]` in `l->ends`.
+static void make_ended_two_hidden_stop(const char *path) {
+    static ended_shown_t dummy;
+    char raw_path[512];
+    at(raw_path, "ends_two_hid_src.mp4");
+    make_ended_ex(raw_path, (AVRational){5, 1}, 12, 3, 8, 8000, "", 12, &dummy);
+    AVFormatContext *in = NULL, *out = NULL;
+    AVPacket *vpkts[5] = {NULL};
+    CHECK(avformat_open_input(&in, raw_path, NULL, NULL) == 0 && avformat_find_stream_info(in, NULL) >= 0);
+    CHECK(avformat_alloc_output_context2(&out, NULL, "mp4", path) >= 0);
+    for (int s = 0; s < 2; s++) {
+        AVStream *st = avformat_new_stream(out, NULL);
+        CHECK(st != NULL && avcodec_parameters_copy(st->codecpar, in->streams[s]->codecpar) >= 0);
+        st->codecpar->codec_tag = 0;
+        st->time_base = s == 0 ? (AVRational){1, 1000} : in->streams[s]->time_base;
+    }
+    AVDictionary *opts = NULL;
+    CHECK(av_dict_set(&opts, "video_track_timescale", "1000", 0) >= 0);
+    CHECK(avio_open(&out->pb, path, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, &opts) >= 0);
+    av_dict_free(&opts);
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(pkt != NULL);
+    int vn = 0, wrote_v = 0;
+    while (av_read_frame(in, pkt) >= 0) {
+        if (pkt->stream_index == 0) {
+            if (vn < 5) {
+                vpkts[vn] = av_packet_clone(pkt);
+                CHECK(vpkts[vn] != NULL);
+                vn++;
+                if (vn == 5 && !wrote_v) {
+                    // Leading `I0` (`dts < pts` so `movenc` emits `elst`) followed by `[I0, P4, B3, B1, B2]`, all `pts >= dts`.
+                    static const int order[6] = {0, 0, 1, 4, 2, 3};
+                    static const int64_t dts_map[6] = {-200, 600, 800, 1000, 1200, 1400};
+                    static const int64_t pts_map[6] = {0, 1000, 1800, 1600, 1200, 1400};
+                    static const int64_t dur_map[6] = {800, 200, 200, 200, 200, 200};
+                    CHECK((vpkts[0]->flags & AV_PKT_FLAG_KEY) != 0);
+                    for (int i = 0; i < 6; i++) {
+                        AVPacket *p = av_packet_clone(vpkts[order[i]]);
+                        CHECK(p != NULL);
+                        p->dts = dts_map[i];
+                        p->pts = pts_map[i];
+                        p->duration = dur_map[i];
+                        p->stream_index = 0;
+                        p->pos = -1;
+                        CHECK(av_interleaved_write_frame(out, p) >= 0);
+                        av_packet_free(&p);
+                    }
+                    wrote_v = 1;
+                }
+            }
+        } else if (pkt->stream_index == 1) {
+            av_packet_rescale_ts(pkt, in->streams[1]->time_base, out->streams[1]->time_base);
+            pkt->pos = -1;
+            CHECK(av_interleaved_write_frame(out, pkt) >= 0);
+        }
+        av_packet_unref(pkt);
+    }
+    EQ(wrote_v, 1);
+    for (int i = 0; i < vn; i++) {
+        av_packet_free(&vpkts[i]);
+    }
+    av_packet_free(&pkt);
+    CHECK(av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    avformat_close_input(&in);
+    unlink(raw_path);
+    const piece_t one = {.at = 0, .ms = 1600};
+    set_video_elst(path, &one, 1);
+}
+
 // The edit list of a film ends among B-pictures. The picture that the last of them need comes before them in the file and is
 // not shown. So it is in a copy: an MP4 does not show it, and elsewhere, or before the next clip, it is on for the last tick.
 static void test_video_ended(void) {
@@ -1961,6 +2095,57 @@ static void test_video_ended(void) {
         unlink(out);
     }
     unlink(film);
+    // Out-of-order B-frames (`[I0, P4, B2, B3, B1]`) cut at 60 ms: `give_held` delivers `[P4, B2, B3]` while `lane->held.n > 0`
+    // and `lane->edit` is already past `B1`; `put_raw` must wait until `lane->held.n == 0` so `P4` stays hidden.
+    {
+        char held_film[512];
+        make_ended_held_order(at(held_film, "ends_held.mp4"));
+        ended_play(held_film, 0, &want);
+        EQ(want.n, 4);
+        at(out, "ended_held.mp4");
+        int64_t start = 0, h = remuxer(out, PION_FFMPEG_COPY_ALL);
+        EQ(add(h, held_film, 0, 60000, &start), 0);
+        EQ(run(h), 0);
+        EQ(pion_ffmpeg_remux_close(h), 0);
+        ended_play(out, 0, &got);
+        EQ(got.n, 4);
+        for (int p = 0; p < 4; p++) {
+            CHECK(got.what[p] == want.what[p] && llabs(got.when[p] - want.when[p]) <= 1);
+        }
+        unlink(out);
+        unlink(held_film);
+    }
+    // `Transcoder::stop()` right behind TWO consecutive hidden packets (`[P4, B3]` before `[B1, B2]`): `while` in `trim_hidden_tail`
+    // drops both instead of leaking `P4`.
+    {
+        char two_hid[512];
+        make_ended_two_hidden_stop(at(two_hid, "ends_two_hid_stop.mp4"));
+        ended_play(two_hid, 0, &want);
+        EQ(want.n, 4);
+        at(out, "ended_stop2.mkv");
+        int64_t h = pion_ffmpeg_transcode_open(1), info[4] = {0};
+        const tc_out_t o = {.path = out, .video = "copy", .audio = "mp2", .maps = {"0:1", "0:0"}};
+        EQ(tc_output(h, &o), 0);
+        EQ(tc_input(h, two_hid, 0, 0), 0);
+        EQ(tc_start(h, ""), 0);
+        int32_t rc = 1;
+        // `P4.dts = 800 ms`, `B3.dts = 1000 ms`, `B1.dts = 1200 ms`: stop after `B3.dts` and before `B1.dts`.
+        while (rc == 1 && info[0] < 1060000) {
+            rc = pion_ffmpeg_transcode_step(h, 0, info);
+        }
+        CHECK(rc == 1 && info[0] < 1160000);
+        EQ(pion_ffmpeg_transcode_stop(h), 0);
+        do {
+            rc = pion_ffmpeg_transcode_step(h, 20, info);
+        } while (rc == 1);
+        EQ(rc, 0);
+        EQ(pion_ffmpeg_transcode_close(h), 0);
+        ended_play(out, -1, &got);
+        EQ(got.n, 2);
+        CHECK(got.what[0] == want.what[0] && got.what[1] == want.what[1]);
+        unlink(out);
+        unlink(two_hid);
+    }
 }
 
 // The next packet of that stream. 0: there is none.

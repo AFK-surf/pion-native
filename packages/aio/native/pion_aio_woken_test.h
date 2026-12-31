@@ -1467,14 +1467,15 @@ static void test_woken_calm(int64_t io, int far) {
 }
 /* One that goes on for long after each wake is known for that soon, though it was quick until now, and for so long that it is
  * measured as rarely as can be: then whom it wakes has another thread. Also where its thread does so much else in between that
- * turns are short there (`among`). */
+ * turns are short there (`among`). The answer may be there before it has computed, on a machine that has nothing else to do each
+ * time: so that has to take long enough for one that goes on behind it (`LONG_BEHIND`). */
 static void slows_down(fjob *j) {
   int64_t at = 0, v;
   pion_aio_stay(1);
   pion_aio_test_quick(1);
   for (j->got = 0; j->got < 200 && (at == this_thread() || HERE(PACE) != IS_LONG); j->got++) {
     IS(__wrap_pion_chan_send(j->out, 1), 1);
-    computes_for(j->nth ? LONG_ENOUGH : 1000);
+    computes_for(j->nth ? LONG_BEHIND : 1000);
     IS(__wrap_pion_chan_recv(j->in, &at), 1);
     for (int i = 0; i < j->nth; i++) { IS(__wrap_pion_chan_send(j->in, 1), 1); IS(__wrap_pion_chan_recv(j->in, &v), 1); }
   }

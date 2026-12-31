@@ -196,26 +196,34 @@ static void test_led_bound(int64_t io, int64_t l) {
     led_over(x);
   }
 }
-/* It is not taken along where its own thread comes to it soon: that one goes round here, from one task to another. */
+/* It is not taken along where its own thread comes to it soon: that one goes round here, from one task to another. Both of them
+ * stay: `FIRST` holds its thread up until it goes round, and would wait for ever for one that this very thread had taken. */
 static void led_turns(fjob *j) {
   is_called(j->in, j->out);
+  pion_aio_stay(1);
+  j->a = this_thread();
   atomic_fetch_add(&g_led->waits, 1);
   while (!g_led->over) { gives_way(j->in); g_led->ready = 1; }
+  pion_aio_stay(-1);
 }
-static void test_led_soon(int64_t io, int64_t l) {
-  meet(&(fjob){.io = io});
-  for (int round = 0; round < TIMES(5, 2); round++) {
-    led *x = led_line(io, l, MOVES);
-    fjob j = {.f = led_turns, .io = io, .in = CHAN(1), .out = CHAN(1)};
-    fgo(&j);
-    CHECK(comes_here(j.in, j.out, &x->waits));
+static int led_soon(int64_t io, int64_t l) { /* 0: another thread took that one before, so this tells nothing */
+  led *x = led_line(io, l, MOVES);
+  fjob j = {.f = led_turns, .io = io, .in = CHAN(1), .out = CHAN(1)};
+  fgo(&j);
+  int here = comes_here(j.in, j.out, &x->waits) && j.a == this_thread();
+  if (here) {
     x->w.o.reads = EVER;
     while (!x->w.s[L_NEXT].over) gives_way(j.in);
     IS(x->then_pulled, x->pulled);
-    led_over(x);
-    pion_rc_dec(j.in);
-    pion_rc_dec(j.out);
   }
+  led_over(x);
+  pion_rc_dec(j.in);
+  pion_rc_dec(j.out);
+  return here;
+}
+static void test_led_soon(int64_t io, int64_t l) {
+  meet(&(fjob){.io = io});
+  for (int round = 0; round < TIMES(5, 2);) round += led_soon(io, l);
 }
 /* The same in numbers. What is read of its last rest may be newer than the count, which is told by its lower half alone. */
 static void test_led_counts(void) {

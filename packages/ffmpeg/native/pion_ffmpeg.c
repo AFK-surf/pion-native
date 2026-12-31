@@ -17624,8 +17624,9 @@ static int put_raw(remux_t *m, lane_t *lane, AVPacket *pkt) {
     m->wrote += !lane->beside;
     int rc = awaits_end(&lane->ends, pkt, unseen) ? hold(m, &lane->ends, pkt) : PION_FFMPEG_E_LIMIT;
     // The last picture that the film shows does not wait for the end of a longer sound. Never ask that of the clip: one that
-    // begins less than 1 ms before its end is no longer due, but still comes.
-    if (rc >= 0 && !unseen && can_hide(m) && !shows_more(m, lane) &&
+    // begins less than 1 ms before its end is no longer due, but still comes; and while `give_held` is still draining `held`,
+    // `lane->edit` is already past those packets, so wait until `held` is empty and the packet behind it asks again.
+    if (rc >= 0 && !unseen && lane->held.n == 0 && can_hide(m) && !shows_more(m, lane) &&
         leads_nowhere(m->in, m->in->fmt->streams[lane->in], &lane->edit, lane->vis0_ts, PION_FFMPEG_UNKNOWN)) {
         return put_ends(m, lane, 1);
     }

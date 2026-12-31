@@ -645,6 +645,88 @@ static void test_rings_fork(void) {
   CHECK(!pthread_join(t, NULL));
   IS(pion_aio_shutdown(io), 0);
 }
+/* Whatever the others are at while one forks, the child has none of their rings: also not one that is just being opened or closed, or that somebody has in hand between a
+ * group and the next. */
+static int rings_here(void) { /* asks for no memory: another thread may have been doing so just then */
+  int n = 0;
+  for (int fd = 0; fd < 1024; fd++) {
+    char path[40], is[64] = "";
+    snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+    n += readlink(path, is, sizeof is - 1) > 0 && !strcmp(is, "anon_inode:[io_uring]");
+  }
+  return n;
+}
+static void *opens_and_closes(void *p) {
+  fjob *j = p;
+  while (!atomic_load(&g_no_more)) {
+    one_group(j->io, 0);
+    one_batch(j->io, j->a, 8);
+    int64_t io = pion_aio_open(PION_AIO_URING, 2);
+    CHECK(io > 0);
+    IS(pion_aio_shutdown(io), 0);
+  }
+  return NULL;
+}
+static void test_rings_fork_amid(void) {
+  enum { N = 3, FORKED = 200 };
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 100), l[N];
+  fjob j[N];
+  pthread_t t[N], away;
+  int found = 0;
+  CHECK(io > 0);
+  atomic_store(&g_no_more, 0);
+  CHECK(!pthread_create(&away, NULL, takes_away, NULL)); /* so there are always some to be opened */
+  for (int i = 0; i < N; i++) {
+    CHECK((l[i] = pion_aio_listen(io, "127.0.0.1", 9, 0)) > 0);
+    j[i] = (fjob){.io = io, .a = l[i]};
+    CHECK(!pthread_create(&t[i], NULL, opens_and_closes, &j[i]));
+  }
+  for (int i = 0; i < TIMES(FORKED, FORKED / 10); i++) {
+    int how;
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (!child) _exit(rings_here());
+    CHECK(waitpid(child, &how, 0) == child && WIFEXITED(how));
+    found += WEXITSTATUS(how);
+  }
+  atomic_store(&g_no_more, 1);
+  for (int i = 0; i < N; i++) CHECK(!pthread_join(t[i], NULL));
+  CHECK(!pthread_join(away, NULL));
+  IS(found, 0);
+  for (int i = 0; i < N; i++) pion_aio_close(io, l[i]);
+  IS(pion_aio_shutdown(io), 0);
+}
+/* The kernel takes its time to make a ring. Whoever closes others meanwhile does not wait for that, since it has the lock that who takes over the tasks of a
+ * held thread needs. Here it is the same thread, in the middle of that. Nor does another one that opens its own. */
+static struct { int64_t io; int kept; } g_making;
+static void *opens_one(void *p) {
+  one_group(g_making.io, -1);
+  return p;
+}
+static void closes_kept(int32_t at) {
+  if (at != 56) return;
+  pthread_t t;
+  pion_aio_test_gap(NULL);
+  g_making.kept = pion_aio_test_rings_kept();
+  pion_aio_test_rings_back();
+  IS(pion_aio_test_rings_kept(), 0);
+  CHECK(!pthread_create(&t, NULL, opens_one, NULL) && !pthread_join(t, NULL));
+}
+static void test_rings_meanwhile(void) {
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 100);
+  fjob j = {.io = io};
+  CHECK(io > 0);
+  two_begin(&j);
+  g_making.io = io;
+  for (g_making.kept = 0; !g_making.kept;) { /* `stall_watch` may be faster on a busy machine */
+    keep_two();
+    pion_aio_test_gap(closes_kept);
+    one_group(io, -1);
+    pion_aio_test_gap(NULL);
+  }
+  two_end();
+  IS(pion_aio_shutdown(io), 0);
+}
 /* The kernel is to be asked for a cancel again (Linux before 5.17). In the child nobody asks, and the socket that was still to be connected is
  * closed with the batch. */
 static struct { int64_t b; int fds; } g_canceled;
@@ -839,6 +921,8 @@ static void test_rings(void) {
   RUN(test_rings_io_each());
   RUN(test_rings_taken_away());
   RUN(test_rings_fork());
+  RUN(test_rings_fork_amid());
+  RUN(test_rings_meanwhile());
   RUN(test_rings_fork_canceled());
   RUN(test_rings_two_kinds());
   RUN(test_rings_mixed());

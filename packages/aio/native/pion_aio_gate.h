@@ -102,7 +102,6 @@ typedef struct helm {
 #ifdef __linux__
   ring old_ring;  /* abandoned io_uring of this thread, to cancel and keep once it returns (fd < 0 if none) */
   int32_t old_ops; /* so many tasks waited in it whose operations the kernel still has */
-  struct helm *old_next; /* list `g_old_rings`, under `g_watch_lock`, so `fork` closes every thread's abandoned ring */
 #endif
 } helm;
 #ifdef _WIN32
@@ -143,7 +142,6 @@ static void helm_gone(const helm *h) { (void)h; *my_word(MY_HELM) = NULL; }
 #ifdef __linux__
 static _Thread_local helm t_helm = {.in = GATE_SHUT, .shut = 1, .old_ring = {.fd = -1}};
 static _Atomic int32_t g_rings_left; /* how many threads currently hold an abandoned `old_ring` */
-static helm *g_old_rings; /* under `g_watch_lock`: every `helm` with `old_ring.fd >= 0` */
 #else
 static _Thread_local helm t_helm = {.in = GATE_SHUT, .shut = 1};
 #endif

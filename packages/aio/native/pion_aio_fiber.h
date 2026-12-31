@@ -1953,7 +1953,6 @@ static void watch_stacks(void) {
 #ifndef FIBER_STALL
 #define FIBER_STALL 5
 #endif
-static pthread_mutex_t g_watch_lock = PTHREAD_MUTEX_INITIALIZER;
 #ifdef __linux__
 static pthread_mutex_t g_open_lock = PTHREAD_MUTEX_INITIALIZER; /* of the thread that makes places for stacks */
 static pthread_mutex_t g_area_lock = PTHREAD_MUTEX_INITIALIZER; /* of the list of these places */

@@ -132,6 +132,7 @@ class ScopeHash(unittest.TestCase):
             ".github/workflows/ffmpeg-oldest.yml",
             ".github/workflows/ffmpeg-text.yml",
             ".github/workflows/whisper.yml",
+            ".github/workflows/aio-kernels.yml",
         ):
             self.assertTrue(m.in_scope("ci-linux", kept), kept)
         for excluded in (
@@ -141,6 +142,8 @@ class ScopeHash(unittest.TestCase):
         ):
             self.assertFalse(m.in_scope("ci-linux", excluded), excluded)
         for mac_win_excluded in (
+            ".github/workflows/aio-kernels.yml",
+            "scripts/aio-kernels.sh",
             ".github/workflows/ffmpeg-oldest.yml",
             ".github/workflows/ffmpeg-text.yml",
             ".github/workflows/whisper.yml",
@@ -341,6 +344,19 @@ class ScopeHash(unittest.TestCase):
             "pion.lock",
         ):
             self.assertFalse(m.in_scope("ffmpeg-oldest", miss), miss)
+
+        # aio-kernels covers packages/aio/native/**, the workflow, what it runs, and main_reuse.py.
+        for hit in (
+            ".github/workflows/aio-kernels.yml",
+            "scripts/aio-kernels.sh",
+            "scripts/ci-apt.sh",
+            "scripts/main_reuse.py",
+            "packages/aio/native/pion_aio.c",
+            "packages/aio/native/pion_aio_held_test.h",
+        ):
+            self.assertTrue(m.in_scope("aio-kernels", hit), hit)
+        for miss in ("packages/aio/src/aio.pion", "packages/aio/AGENTS.md", "scripts/c-suite.sh", "pion.lock"):
+            self.assertFalse(m.in_scope("aio-kernels", miss), miss)
 
         # whisper covers packages/whisper/**, ffmpeg (excluding web/, bench/, *.md), locks, workflow, and main_reuse.py.
         for hit in (
@@ -1311,7 +1327,7 @@ class Reuse(unittest.TestCase):
     def test_multi_job_and_oldest_workflow_outputs(self):
         scopes = {
             name: m.scope_tree_hash(name, "HEAD")
-            for name in ("ffmpeg-text", "ffmpeg-windows", "ffmpeg-oldest", "whisper", "seep-blind-interop")
+            for name in ("ffmpeg-text", "ffmpeg-windows", "ffmpeg-oldest", "aio-kernels", "whisper", "seep-blind-interop")
         }
 
         def make_fetch(wf_file, job_names, art_proofs):
@@ -1356,6 +1372,12 @@ class Reuse(unittest.TestCase):
                 "ffmpeg-windows.yml",
                 ["H.264 through Media Foundation", "Screen through gdigrab"],
                 ["reuse-ffmpeg-windows-pr7-h264", "reuse-ffmpeg-windows-pr7-devices"],
+            ),
+            (
+                "aio-kernels",
+                "aio-kernels.yml",
+                ["Linux 5.4 to 6.12"],
+                ["reuse-aio-kernels-pr7"],
             ),
             (
                 "whisper",
@@ -1579,6 +1601,12 @@ class Reuse(unittest.TestCase):
                 ],
             ),
             (
+                "aio-kernels",
+                ["kernels"],
+                False,
+                ["reuse-aio-kernels-pr${{ github.event.pull_request.number }}"],
+            ),
+            (
                 "whisper",
                 ["hear"],
                 True,
@@ -1624,6 +1652,8 @@ class Reuse(unittest.TestCase):
                 if wf_name == "ffmpeg-oldest":
                     self.assertIn("printf '%s\\n' \"$GITHUB_SHA\" > \"$RUNNER_TEMP/reuse.txt\"", text)
                     self.assertIn("printf '%s\\n%s\\n' \"$GITHUB_SHA\" \"$SCOPE\" > \"$RUNNER_TEMP/reuse.txt\"", text)
+                if wf_name == "aio-kernels":
+                    self.assertIn("    name: Linux 5.4 to 6.12\n", text)
                 if wf_name == "whisper":
                     self.assertIn("target: macos-arm64", text)
 

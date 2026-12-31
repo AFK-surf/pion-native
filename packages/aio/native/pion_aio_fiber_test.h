@@ -5370,6 +5370,11 @@ static void test_fiber_rung(int64_t io) {
     pion_rc_dec(c);
   }
 }
+/* `fds` was counted right behind something that is over, and the system may count what a thread had open for a moment after that one ended. So it may be too many, and then
+ * fewer are open in the end (Windows). */
+static void no_more_open(int still_open, int fds) {
+  if (still_open > fds) IS(still_open, fds);
+}
 static void test_fiber_gives_back(void) {
   static fjob j[THINGS];
   int handles = pion_aio_test_open_handles(), fds = 0, threads = 0;
@@ -5397,7 +5402,7 @@ static void test_fiber_gives_back(void) {
   }
   int still_open;
   for (int i = 0; ((still_open = count_fds()) > fds || count_threads() > threads) && i < 20000; i++) nap(1); /* the system takes a moment for a thread */
-  IS(still_open, fds);
+  no_more_open(still_open, fds);
   CHECK(count_threads() <= threads);
   if (getenv("SHOW")) fprintf(stderr, "%d handles, %d threads (%d before), %lld KB more\n", count_fds(), count_threads(), threads, (long long)(memory_taken() - memory) / 1024);
   CHECK(memory_taken() - memory < MUCH);
@@ -5588,7 +5593,7 @@ static void test_fibers_part(int part) {
 #ifdef _WIN32
   int still_open;
   for (int i = 0; (still_open = count_fds()) > fds && i < 2000; i++) nap(1);
-  IS(still_open, fds);
+  no_more_open(still_open, fds);
   RUN(test_notes_over());
 #endif
 }
@@ -8110,7 +8115,7 @@ static void test_cores_part(int32_t cores, int part) {
   no_stacks();
   int still_open;
   for (int i = 0; (still_open = count_fds()) > fds && i < 2000; i++) nap(1); /* as in `test_fiber_gives_back` */
-  IS(still_open, fds);
+  no_more_open(still_open, fds);
   IS(pion_aio_test_missed(), 0);
 #ifdef _WIN32
   RUN(test_notes_over());

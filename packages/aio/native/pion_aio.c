@@ -5571,6 +5571,21 @@ void pion_aio_test_skip_slots(int32_t to) {
   if (!open) g_sweep_from = to;
   mu_unlock(&g_table_lock);
 }
+static uint64_t g_not_used_up; /* the state of that slot before */
+void pion_aio_test_used_up(int32_t at, int32_t yes) {
+  slot *s = slot_at(at);
+  mu_lock(&g_table_lock);
+  if (yes) {
+    g_not_used_up = atomic_load(&s->state);
+    atomic_store(&s->state, (uint64_t)(MAX_GEN - 1) << GEN_AT | (g_not_used_up & CLOSING));
+  } else {
+    atomic_store(&s->state, g_not_used_up);
+    s->next_free = g_free;
+    g_free = at;
+    FREED(1);
+  }
+  mu_unlock(&g_table_lock);
+}
 int32_t pion_aio_test_parked(int64_t io) { return atomic_load(&((io_t *)slot_at(io)->p)->nparked); }
 int64_t pion_aio_test_pool_ops(void) {
   return atomic_load(&g_pool_ops);

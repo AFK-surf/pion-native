@@ -184,10 +184,14 @@ static int64_t now_us(void) {
 static const char *_Atomic g_awaited; /* what this test waited for last, if that took a while */
 #define UNTIL(what) for (int64_t since_ = now_us(); !(what);) if (now_us() - since_ > 200) { atomic_store(&g_awaited, #what); usleep(50); }
 
+/* A random test that takes the same way in each run takes another one with SEED=.., for whoever looks for more by hand. */
+static uint64_t seed_or(uint64_t own) {
+  const char *said = getenv("SEED");
+  return said ? strtoull(said, NULL, 10) : own;
+}
 /* What a test begins with that goes by chance. It says so, or nobody could do the same again: with SEED=.. it does. */
 static unsigned by_chance(void) {
-  const char *said = getenv("SEED");
-  unsigned x = (said ? (unsigned)strtoul(said, NULL, 10) : (unsigned)now_us()) | 1;
+  unsigned x = (unsigned)seed_or((uint64_t)now_us()) | 1;
   fprintf(stderr, "[%s] by chance, SEED=%u\n", g_name, x);
   return x;
 }
@@ -538,6 +542,32 @@ static void test_handles(void) {
   IS(pion_aio_listen(io, "127.0.0.1", 9, 0), PION_AIO_E_INVALID);
   pion_aio_batch_close(b);
   IS(pion_aio_shutdown(io), 0);
+}
+/* The generations of a slot are used up one day. Its last handle is like any other, and after that one nobody ever gets the slot again: else they would begin anew, and
+ * a handle from long ago would reach what is open there now. */
+static void test_slot_used_up(void) {
+  int handles = pion_aio_test_open_handles();
+  int64_t io = pion_aio_fake_open(NULL, 0, 4), first = pion_aio_fake_file(io, "old", 3, -1);
+  int32_t at = first & 0xfffff;
+  char p[4];
+  CHECK(io > 0 && first > 0);
+  pion_aio_close(io, first);
+  pion_aio_test_used_up(at, 1);
+  int64_t last = pion_aio_fake_file(io, "new", 3, -1);
+  IS(last, ((INT64_C(1) << 42) - 1) << 20 | at);
+  IS(pion_aio_read_at(io, last, 0, p, 3), 3);
+  CHECK(!memcmp(p, "new", 3));
+  IS(pion_aio_read_at(io, first, 0, p, 3), PION_AIO_E_CLOSED);
+  pion_aio_close(io, last);
+  IS(pion_aio_read_at(io, last, 0, p, 3), PION_AIO_E_CLOSED);
+  for (int i = 0; i < 2; i++) {
+    int64_t next = pion_aio_fake_file(io, "abc", 3, -1);
+    CHECK(next > 0 && (next & 0xfffff) != at);
+  }
+  IS(pion_aio_shutdown(io), 0);
+  IS(pion_aio_test_open_handles(), handles + 1); /* nobody has it, nor can */
+  pion_aio_test_used_up(at, 0);
+  IS(pion_aio_test_open_handles(), handles);
 }
 static void fake_try_cancel(void *p) {
   job *j = p;
@@ -3273,7 +3303,7 @@ static void test_standing_random(int64_t io, int64_t l) {
   int raw[CONNS], nheld = 0;
   int64_t c[CONNS], op[CONNS] = {0}, held[OPS], b = pion_aio_batch_open(io, OPS, 256);
   counted n[CONNS] = {{0, 0}};
-  unsigned seed = 4711;
+  unsigned seed = (unsigned)seed_or(4711);
 #define RND(n) ((int)((seed = seed * 1103515245u + 12345u) >> 16) % (n))
   for (int i = 0; i < CONNS; i++) { c[i] = pair(io, l, &raw[i]); no_wait(raw[i]); }
   for (int round = 0, busy = 1; round < 4000 || busy; round++) {
@@ -3400,7 +3430,7 @@ static void test_random(int64_t io, int64_t l) {
   int raw[CONNS];
   int64_t c[CONNS], b = pion_aio_batch_open(io, OPS, SIZE), op[OPS] = {0}, kept[OPS];
   int under_way = 0, nkept = 0, seen[OPS] = {0};
-  unsigned seed = 12345;
+  unsigned seed = (unsigned)seed_or(12345);
   static char x[SIZE], y[SIZE];
 #define RND(n) ((int)((seed = seed * 1103515245u + 12345u) >> 16) % (n))
   for (int i = 0; i < CONNS; i++) { c[i] = pair(io, l, &raw[i]); no_wait(raw[i]); }
@@ -4933,10 +4963,11 @@ static void test_skip_slots_keeps_free(void) {
 
 static void test_fakes(void) {
   RUN(test_fake());
-  for (unsigned seed = 1; seed <= TIMES(20, 5); seed++) RUN(test_fake_random(seed));
+  for (unsigned k = 0; k < TIMES(20, 5); k++) RUN(test_fake_random((unsigned)seed_or(1) + k));
   g_name = "fake";
   RUN(test_fake_parked());
   RUN(test_handles());
+  RUN(test_slot_used_up());
   RUN(test_fake_owned());
   RUN(test_fake_names());
   {

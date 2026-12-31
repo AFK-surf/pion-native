@@ -230,6 +230,7 @@ void pion_aio_test_pause(int64_t us); /* Windows: waits that long */
 void pion_aio_test_late(int64_t ns); /* how late whoever slept has to be to go on in any case with `Fibers`; 0 is as without a test */
 void pion_aio_test_full(int32_t full);
 void pion_aio_test_skip_slots(int32_t to); /* no new handle gets a slot below `to` */
+void pion_aio_test_used_up(int32_t at, int32_t yes); /* nobody has the slot `at`: its next handle is the last one there, or (0) it was retired since and is as before */
 int32_t pion_aio_test_parked(int64_t io);
 void pion_aio_test_on_full(void (*f)(void));
 int32_t pion_aio_test_asked(int32_t lost); /* Windows: so many questions of this thread's tasks the system still has, or (1) so many got lost for good */

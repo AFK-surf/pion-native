@@ -631,7 +631,7 @@ static void test_woken_gives_way(void) {
 /* Whoever lies in a ring has its place among those in line, whatever becomes of these. */
 int32_t pion_aio_test_ring_places(uint64_t seed, int32_t steps);
 static void test_woken_places(void) {
-  uint64_t seed = getenv("SEED") ? strtoull(getenv("SEED"), NULL, 10) : 1;
+  uint64_t seed = seed_or(1);
   for (int k = 0; k < TIMES(20, 4); k++, seed++) {
     int32_t line = pion_aio_test_ring_places(seed, 20000);
     if (line) fprintf(stderr, "places: seed %llu, line %d\n", (unsigned long long)seed, line);

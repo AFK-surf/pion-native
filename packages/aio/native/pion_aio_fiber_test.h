@@ -2579,7 +2579,7 @@ static void test_fiber_order(void) {
   static const int32_t of[][4] = {{6, 2, 200000, 300}, {40, 4, 400000, 400}, {90, 8, 400000, 1000}, {300, 16, 300000, 3000}, {1000, 64, 200000, 20000}, {3000, 64, 300000, 60000}};
   for (int k = 0; k < 6; k++) {
     int64_t most = 0;
-    uint64_t seed = (uint64_t)k + (getenv("SEED") ? strtoull(getenv("SEED"), NULL, 10) : 1);
+    uint64_t seed = seed_or(1) + (uint64_t)k;
     int32_t line = pion_aio_test_order(seed, of[k][0], of[k][1], of[k][3] * 1000, of[k][2] / TIMES(1, 5), &most); /* the first ones of them */
     if (line || getenv("SHOW")) fprintf(stderr, "order: seed %llu, %d tasks, crews of %d: line %d, longest wait %lld of %d us\n", (unsigned long long)seed, of[k][0], of[k][1], line, (long long)most / 1000, of[k][3]);
     IS(line, 0);
@@ -5196,6 +5196,46 @@ static void test_record_pinned(int outlives, int later) {
   pion_aio_test_gap(NULL);
   IS(pion_aio_test_open_handles(), handles);
 }
+/* A thread keeps the slot of a task for its next one, but not when that was the last handle there (`test_slot_used_up`): then neither it nor the table gives the slot
+ * away again. `later`: the thread has a tray by then, on which what is left of nearly each task is laid without a call. */
+static void test_record_used_up(int later) {
+  int kept = pion_aio_test_saved(), handles = pion_aio_test_open_handles();
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 4), before;
+  fjob j = {.f = took_turn, .io = io};
+  CHECK(io > 0);
+  IS(pion_aio_group_enter(io), 0);
+  if (later) {
+    fgo(&j);
+    IS(pion_aio_check(io), 0);
+    IS(j.got, 1);
+    before = j.id;
+  } else {
+    before = pion_aio_fake_open(NULL, 0, 1);
+    IS(pion_aio_shutdown(before), 0);
+  }
+  IS(pion_aio_test_saved(), kept + later);
+  pion_aio_test_used_up(SLOT_OF(before), 1);
+  fgo(&j);
+  int64_t last = j.id;
+  IS(last, ((INT64_C(1) << 42) - 1) << 20 | SLOT_OF(before));
+  IS(pion_aio_is_open(before), 0);
+  IS(pion_aio_is_open(last), 1);
+  IS(pion_aio_check(io), 0);
+  IS(j.got, 1 + later);
+  IS(pion_aio_is_open(last), 0);
+  IS(pion_aio_test_saved(), kept);
+  fgo(&j);
+  CHECK(SLOT_OF(j.id) != SLOT_OF(last));
+  IS(pion_aio_check(io), 0);
+  IS(j.got, 2 + later);
+  IS(pion_aio_test_saved(), kept + 1);
+  pion_aio_group_exit();
+  IS(pion_aio_shutdown(io), 0);
+  IS(pion_aio_test_saved(), kept);
+  IS(pion_aio_test_open_handles(), handles + 1);
+  pion_aio_test_used_up(SLOT_OF(last), 0);
+  IS(pion_aio_test_open_handles(), handles);
+}
 /* Tasks of two callers that round in opposite ways start others on the threads they share. So a slot there, and the record
  * that goes with it, serves both by turns, and each task rounds as whoever started it all the same. */
 static int64_t g_inner;                  /* an Io of one core, whose tasks begin where they were started */
@@ -5563,6 +5603,7 @@ static void test_fibers_part(int part) {
 #endif
     RUN(test_fiber_slots_closing());
     for (int i = 0; i < 4; i++) RUN(test_record_pinned(i & 1, i >> 1));
+    for (int i = 0; i < 2; i++) RUN(test_record_used_up(i));
     if (!g_again) RUN(test_trays_left());
     RUN(test_trays_gone());
   } else {

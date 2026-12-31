@@ -832,3 +832,39 @@ test('behind on pictures, FFmpeg leaves time to decode the next part from its ke
     assert.ok(first !== null && first <= cut + 500_000, `from ${startUs}, first blue picture at ${first}, cut at ${cut}`);
   }
 });
+
+test('seeking back in an AVI whose reorder delay rose keeps the first part on its original times through readVideo', async () => {
+  // 17 grey 32x32 H.264 pictures (25 fps): first 4 have reorder delay 1, later 13 have reorder delay 2.
+  const growsH264 = Buffer.from([
+    'AAAAAWdkAAqs7JbARAAAAwAEAAADAMg8SJTgAAAAAWjvjyyLAAABZYiEAK/+9nN8CmtOYJUsVZj/AAAAAUGaKGIV/4ejf/+OKxUrZTBiw+Fe0QEiDsAAAAAB',
+    'AZ5EEK9awQAAAAFBmkxiFf+Ho3//LKZrkleYGJIgJEHYAAAAAWdkAAqs2UlsBEAAAAMAQAAADIPEiWWAAAAAAWjq48siwAAAAWWIhAAv//72rvzLKsF+lSzV',
+    'hU+BAAAAAUGaJGxC/783+VAf/+P7L8FpkCCZ4AAAAAFBnkI4hf9VwQAAAAEBnmE0Qr9awAAAAAEBnmNEK/9awQAAAAFBmmheoQUmUwhf/783+VAf/+P5l8Fp',
+    'kCCZ4QAAAAFBnoYFESwv/1XBAAAAAQGepTRCv1rBAAAAAQGep0Qr/1rAAAAAAUGarF6hBSZTCFf/vIfyKD//j9l79EJtMA4AAAABQZ7KBRUsL/9VwQAAAAEB',
+    'nuk0Qr9awAAAAAEBnutEK/9awA==',
+  ].join(''), 'base64');
+  const dir = await mkdtemp(join(tmpdir(), 'skip-avi-'));
+  let avi;
+  try {
+    await writeFile(join(dir, 'grows.h264'), growsH264);
+    execFileSync('ffmpeg', ['-v', 'error', '-f', 'h264', '-r', '25', '-i', join(dir, 'grows.h264'), '-c:v', 'copy', join(dir, 'grows.avi')]);
+    avi = new Film(new Uint8Array(await readFile(join(dir, 'grows.avi'))));
+  } finally {
+    await rm(dir, { recursive: true });
+  }
+  const want = Array.from({ length: 17 }, (_, i) => (i + (i < 5 ? 1 : 2)) * 40_000);
+  const reader = ff.openReader(avi, { audio: false });
+  try {
+    for (let pass = 0; pass < 2; pass++) {
+      if (pass === 1) reader.seekVideo(0);
+      const got = [];
+      for (let picture; (picture = reader.readVideo());) got.push(picture.ptsUs);
+      assert.deepEqual(got, want, `pass ${pass}`);
+    }
+    reader.seekVideo(want[4]);
+    const tail = [];
+    for (let picture; (picture = reader.readVideo());) tail.push(picture.ptsUs);
+    assert.deepEqual(tail, want.slice(4), 'seek to part 2 keyframe');
+  } finally {
+    reader.close();
+  }
+});

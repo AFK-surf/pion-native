@@ -557,6 +557,95 @@ static void test_avi_dated_feed(void) {
 }
 #endif
 
+// Drops Annex B parameter sets (SPS/PPS for H.264; VPS/SPS/PPS for HEVC) in place so later keyframes in a joined part rely on the
+// decoder keeping the parameter sets learned from the start of that part.
+static int strip_annexb_param_sets(AVPacket *pkt, int hevc) {
+    uint8_t *d = pkt->data;
+    int len = pkt->size, out = 0, dropped = 0, pos = 0;
+    while (pos < len) {
+        int sc = 0;
+        while (pos + 3 <= len) {
+            if (d[pos] == 0 && d[pos + 1] == 0 && d[pos + 2] == 1) {
+                sc = 3;
+                break;
+            }
+            if (pos + 4 <= len && d[pos] == 0 && d[pos + 1] == 0 && d[pos + 2] == 0 && d[pos + 3] == 1) {
+                sc = 4;
+                break;
+            }
+            pos++;
+        }
+        if (sc == 0) {
+            break;
+        }
+        int start = pos;
+        int nalu = pos + sc;
+        pos = nalu;
+        while (pos + 3 <= len) {
+            if (d[pos] == 0 && d[pos + 1] == 0 && (d[pos + 2] == 1 || (pos + 4 <= len && d[pos + 2] == 0 && d[pos + 3] == 1))) {
+                break;
+            }
+            pos++;
+        }
+        if (pos + 3 > len) {
+            pos = len;
+        }
+        int nt = nalu < pos ? (hevc ? ((d[nalu] >> 1) & 0x3f) : (d[nalu] & 0x1f)) : -1;
+        int is_ps = hevc ? (nt == 32 || nt == 33 || nt == 34) : (nt == 7 || nt == 8);
+        if (is_ps) {
+            dropped++;
+        } else {
+            memmove(d + out, d + start, (size_t)(pos - start));
+            out += pos - start;
+        }
+    }
+    pkt->size = out;
+    return dropped;
+}
+
+// Joins two embedded Annex B streams into one AVI where the second part's parameter sets appear only on its first picture.
+static void join_two_undated_once_ps(const char *path, const char *first_b64, int first_n, const char *second_b64, int second_n, int hevc) {
+    char raw[2][512];
+    const char *b64[2] = {first_b64, second_b64};
+    int want[2] = {first_n, second_n};
+    AVFormatContext *in[2] = {NULL, NULL}, *out = NULL;
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(pkt != NULL && avformat_alloc_output_context2(&out, NULL, "avi", path) >= 0);
+    for (int k = 0; k < 2; k++) {
+        uint8_t bytes[1024];
+        int size = av_base64_decode(bytes, b64[k], sizeof(bytes));
+        CHECK(size > 0);
+        rewrite(at(raw[k], k == 0 ? (hevc ? "once0.hevc" : "once0.h264") : (hevc ? "once1.hevc" : "once1.h264")), bytes, (size_t)size);
+        CHECK(avformat_open_input(&in[k], raw[k], NULL, NULL) >= 0 && avformat_find_stream_info(in[k], NULL) >= 0);
+    }
+    AVStream *st = avformat_new_stream(out, NULL);
+    CHECK(st != NULL && avcodec_parameters_copy(st->codecpar, in[0]->streams[0]->codecpar) >= 0);
+    st->codecpar->codec_tag = hevc ? MKTAG('H', 'E', 'V', 'C') : MKTAG('H', '2', '6', '4');
+    st->time_base = (AVRational){1, FPS};
+    CHECK(avio_open(&out->pb, path, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
+    int n = 0, stripped = 0;
+    for (int k = 0; k < 2; k++) {
+        for (int i = 0; i < want[k]; i++) {
+            CHECK(av_read_frame(in[k], pkt) >= 0);
+            if (k == 1 && i > 0) {
+                stripped += strip_annexb_param_sets(pkt, hevc);
+            }
+            pkt->pts = pkt->dts = n++;
+            pkt->duration = 1;
+            pkt->stream_index = 0;
+            CHECK(av_interleaved_write_frame(out, pkt) >= 0);
+        }
+    }
+    CHECK(stripped > 0);
+    CHECK(av_write_trailer(out) >= 0);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+    avformat_close_input(&in[0]);
+    avformat_close_input(&in[1]);
+    av_packet_free(&pkt);
+    CHECK(unlink(raw[0]) == 0 && unlink(raw[1]) == 0);
+}
+
 // A film that is over before the decoder gave anything, and films of two parts.
 static void test_avi_dated_parts(void) {
     static read_on_t all[READ_ON], joined[READ_ON];
@@ -595,13 +684,15 @@ static void test_avi_dated_parts(void) {
     }
 
     // From the fifth picture on the decoder has one more wait, which nobody knows before one comes that is late. That one is shown at
-    // once. Only the one in front of it, which is gone by then, has a time that is too early.
+    // once. Only the one in front of it, which is gone by then, has a time that is too early. Jumping back before that point returns to
+    // the earlier delay, while jumping behind it keeps the higher one.
     int64_t info[16], us = 0;
-    int grey[2] = {-1, -1};
+    int grey[2] = {-1, -1}, greys[UNDATED_GROWN + UNDATED_GROWN - 4];
     uint8_t red[4];
-    join_undated(path, 2, 1, NULL, (int[]){0, UNDATED_GROWN, 0, 0});
-    EQ(read_on_all(path, 0, PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, all), UNDATED_GROWN);
-    for (int k = 0; k < UNDATED_GROWN; k++) {
+    const int grown2 = UNDATED_GROWN + UNDATED_GROWN - 4;
+    join_undated(path, 2, 1, NULL, (int[]){0, UNDATED_GROWN, 4, UNDATED_GROWN});
+    EQ(read_on_all(path, 0, PION_FFMPEG_UNKNOWN, PION_FFMPEG_UNKNOWN, all), grown2);
+    for (int k = 0; k < grown2; k++) {
         CHECK(all[k].info[2] >= all[k].info[3]);
         for (int i = 0; i < k; i++) {
             CHECK(all[i].info[2] != all[k].info[2]);
@@ -609,16 +700,142 @@ static void test_avi_dated_parts(void) {
     }
     int64_t r = reader(path, 1, 0);
     CHECK(r > 0);
-    for (int i = 0; i < UNDATED_GROWN; i++) {
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1) {
+            EQ(pion_ffmpeg_reader_seek(r, 0), 0);
+        }
+        us = 0;
+        grey[0] = -1;
+        for (int i = 0; i < grown2; i++) {
+            EQ(picture(r, info, &grey[1], red), 1);
+            CHECK(i == UNDATED_GROWN || grey[1] > grey[0]);
+            CHECK(info[1] > us);
+            EQ(info[1], (i + (i < 5 ? 1 : 2)) * 40000);
+            if (pass == 0) {
+                greys[i] = grey[1];
+            } else {
+                EQ(grey[1], greys[i]);
+            }
+            grey[0] = grey[1];
+            us = info[1];
+        }
+        EQ(picture(r, info, &grey[1], red), 0);
+    }
+    // Seeking to individual pictures in the first part (before delay rose) returns the exact picture and time.
+    for (int i = 0; i < 4; i++) {
+        EQ(pion_ffmpeg_reader_seek(r, (i + 1) * 40000), 0);
         EQ(picture(r, info, &grey[1], red), 1);
-        CHECK(grey[1] > grey[0] && info[1] > us);
-        EQ(info[1], (i + (i < 5 ? 1 : 2)) * 40000);
-        grey[0] = grey[1];
-        us = info[1];
+        EQ(info[1], (i + 1) * 40000);
+        EQ(grey[1], greys[i]);
+    }
+    // Seeking directly to the later keyframe (after delay rose) keeps the raised delay from its first picture on.
+    EQ(pion_ffmpeg_reader_seek(r, (UNDATED_GROWN + 2) * 40000), 0);
+    for (int i = UNDATED_GROWN; i < grown2; i++) {
+        EQ(picture(r, info, &grey[1], red), 1);
+        EQ(info[1], (i + 2) * 40000);
+        EQ(grey[1], greys[i]);
     }
     EQ(picture(r, info, &grey[1], red), 0);
     EQ(pion_ffmpeg_reader_close(r), 0);
+    // Visiting the later part first records its later raise; rewinding still uses the base delay for the first part and tightens the
+    // remembered DTS when reading through the middle part, so jumping back to the later part then keeps the raised delay from its start.
+    r = reader(path, 1, 0);
+    CHECK(r > 0);
+    EQ(pion_ffmpeg_reader_seek(r, (UNDATED_GROWN + 2) * 40000), 0);
+    while (picture(r, info, &grey[1], red) == 1) {
+    }
+    EQ(pion_ffmpeg_reader_seek(r, 0), 0);
+    for (int i = 0; i < grown2; i++) {
+        EQ(picture(r, info, &grey[1], red), 1);
+        EQ(info[1], (i + (i < 5 ? 1 : 2)) * 40000);
+        EQ(grey[1], greys[i]);
+    }
+    EQ(picture(r, info, &grey[1], red), 0);
+    EQ(pion_ffmpeg_reader_seek(r, (UNDATED_GROWN + 2) * 40000), 0);
+    for (int i = UNDATED_GROWN; i < grown2; i++) {
+        EQ(picture(r, info, &grey[1], red), 1);
+        EQ(info[1], (i + 2) * 40000);
+        EQ(grey[1], greys[i]);
+    }
+    EQ(picture(r, info, &grey[1], red), 0);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    // Stream-copying out of the deeper-delay part with Transcoder must keep even 40 ms picture intervals from its leading keyframe on.
+    char copied[512];
+    at(copied, "parts_copy.mkv");
+    EQ(tc_one(path, (UNDATED_GROWN + 6) * 40, 0, (tc_out_t){.path = copied, .video = "copy"}), 0);
+    r = reader(copied, 1, 0);
+    CHECK(r > 0);
+    for (int i = UNDATED_GROWN; i < grown2; i++) {
+        EQ(picture(r, info, &grey[1], red), 1);
+        EQ(info[1], (i - UNDATED_GROWN) * 40000);
+        EQ(grey[1], greys[i]);
+    }
+    EQ(picture(r, info, &grey[1], red), 0);
+    EQ(pion_ffmpeg_reader_close(r), 0);
+    CHECK(unlink(copied) == 0);
     CHECK(unlink(path) == 0);
+
+    // A second part whose parameter sets appear only on its first picture (no repeat-headers): after reading straight through raises
+    // the reorder delay (from 1 to 2 for H.264, and by two from 0 to 2 for HEVC with a 1-picture final keyframe group), seeking inside
+    // the second part's later GOPs must restore the full delay at once, keep the decoder's learned parameter sets, and land on the
+    // exact picture and time, for both H.264 and HEVC.
+    for (int hevc = 0; hevc < 2; hevc++) {
+        const int first_n = hevc ? 12 : 4, second_n = hevc ? 22 : 24, total = first_n + second_n;
+        int64_t times[48];
+        int pgreys[48];
+        join_two_undated_once_ps(path, hevc ? UNDATED_KEEPS : UNDATED_GROWS, first_n, hevc ? UNDATED_HEVC : UNDATED_H264, second_n, hevc);
+        r = reader(path, 1, 0);
+        CHECK(r > 0);
+        for (int i = 0; i < total; i++) {
+            EQ(picture(r, info, &pgreys[i], red), 1);
+            times[i] = info[1];
+            CHECK(i == 0 || times[i] > times[i - 1]);
+        }
+        EQ(picture(r, info, &grey[1], red), 0);
+        // Seek inside the second part's later GOPs (no inline parameter sets) while the decoder holds part 2's parameter sets.
+        // For HEVC, k = total - 1 is a lone final keyframe where delay must rise by two (0 -> 2) on that single packet.
+        for (int k = first_n + 12; k < total; k++) {
+            EQ(pion_ffmpeg_reader_seek(r, times[k]), 0);
+            EQ(picture(r, info, &grey[1], red), 1);
+            EQ(info[1], times[k]);
+            EQ(grey[1], pgreys[k]);
+        }
+        EQ(pion_ffmpeg_reader_seek(r, times[first_n + 12]), 0);
+        for (int k = first_n + 12; k < total; k++) {
+            EQ(picture(r, info, &grey[1], red), 1);
+            EQ(info[1], times[k]);
+            EQ(grey[1], pgreys[k]);
+        }
+        EQ(picture(r, info, &grey[1], red), 0);
+        // Seek back into the first part (base delay), then back to part 2's start (which carries part 2's parameter sets).
+        for (int k = 0; k < 4; k++) {
+            EQ(pion_ffmpeg_reader_seek(r, times[k]), 0);
+            EQ(picture(r, info, &grey[1], red), 1);
+            EQ(info[1], times[k]);
+            EQ(grey[1], pgreys[k]);
+        }
+        EQ(pion_ffmpeg_reader_seek(r, times[first_n]), 0);
+        for (int k = first_n; k < total; k++) {
+            EQ(picture(r, info, &grey[1], red), 1);
+            EQ(info[1], times[k]);
+            EQ(grey[1], pgreys[k]);
+        }
+        EQ(picture(r, info, &grey[1], red), 0);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        // Stream-copying out of part 2's first GOP with Transcoder must also keep even 40 ms intervals from its leading keyframe on.
+        EQ(tc_one(path, (int)(times[first_n + 6] / 1000), 0, (tc_out_t){.path = copied, .video = "copy"}), 0);
+        r = reader(copied, 1, 0);
+        CHECK(r > 0);
+        for (int k = 0; k < second_n; k++) {
+            EQ(picture(r, info, &grey[1], red), 1);
+            EQ(info[1], k * 40000);
+            EQ(grey[1], pgreys[first_n + k]);
+        }
+        EQ(picture(r, info, &grey[1], red), 0);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        CHECK(unlink(copied) == 0);
+        CHECK(unlink(path) == 0);
+    }
 }
 
 // Behind the last pictures nothing comes that would date them, but 36 MiB of sound. They do not wait for all of that.

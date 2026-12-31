@@ -25,7 +25,9 @@
 typedef struct avi_lane { // of one stream
     AVCodecParserContext *parser; // reads the headers. NULL = nobody can, ...
     AVCodecContext *ctx;          // ... with what the container says of the stream; NULL = nobody tried yet
-    int delay;                    // `avi_waits`, or more once a picture came that should have been shown already
+    int base_delay;               // `avi_waits` where the film begins
+    int delay;                    // `base_delay`, or more once a picture came that should have been shown already
+    int64_t raised[AVI_HELD_MOST + 1]; // earliest DTS where `delay` had to be at least this much; AV_NOPTS_VALUE = never
     int n;                        // so many wait to be dated
     struct {
         AVPacket *pkt; // which `wait` has
@@ -41,6 +43,10 @@ typedef struct avi_lane { // of one stream
     int64_t lasts;             // ... and how long it is shown as its packets have it
     int is_counted;            // `parser` counts right. Behind a jump it counts on from where it was before, up to a keyframe
     int64_t since;             // the last keyframe that came
+    int64_t last_pts;          // of the last decoded picture, for `avi_best_effort`
+    int64_t last_dts;
+    int64_t faulty_pts;        // how often each went back since the last jump
+    int64_t faulty_dts;
     int64_t halves[AVI_HALVES]; // where the last chunks are that have only the first field of a picture: ...
     unsigned n_halves;          // ... there were so many
 } avi_lane_t;
@@ -53,8 +59,38 @@ typedef struct avi_order {
     int32_t lost;          // ... for this reason (`reader_t.lost`)
 } avi_order_t;
 
+// Picks `f->best_effort_timestamp` for a picture of a lane dated here using FFmpeg's `guess_correct_pts`
+// rule with per-lane counts that `avi_forget` resets on each jump (before FFmpeg 9.0, `avcodec_flush_buffers`
+// leaves `pts_correction_num_faulty_pts` behind).
+static void avi_best_effort(const reader_t *r, int stream_index, AVFrame *f) {
+    avi_lane_t *l = r->avi != NULL && stream_index >= 0 && stream_index < 64 ? r->avi->lanes[stream_index] : NULL;
+    if (l == NULL) {
+        return;
+    }
+    const int64_t pts = f->pts;
+    const int64_t dts = f->pkt_dts;
+    if (dts != AV_NOPTS_VALUE) {
+        l->faulty_dts += dts <= l->last_dts;
+        l->last_dts = dts;
+    } else if (pts != AV_NOPTS_VALUE) {
+        l->last_dts = pts;
+    }
+    if (pts != AV_NOPTS_VALUE) {
+        l->faulty_pts += pts <= l->last_pts;
+        l->last_pts = pts;
+    } else if (dts != AV_NOPTS_VALUE) {
+        l->last_pts = dts;
+    }
+    if ((l->faulty_pts <= l->faulty_dts || dts == AV_NOPTS_VALUE) && pts != AV_NOPTS_VALUE) {
+        f->best_effort_timestamp = pts;
+    } else {
+        f->best_effort_timestamp = dts;
+    }
+}
+
 // None waits any more, and a keyframe has to come before one does again.
 static void avi_stop(avi_lane_t *l) {
+    l->delay = l->base_delay;
     l->n = l->is_counted = l->is_alone = 0;
     l->half = NULL;
     l->shown = AVI_NOWHERE;
@@ -75,6 +111,8 @@ static void avi_forget(reader_t *r) {
     for (int i = 0; i < 64; i++) {
         if (o->lanes[i] != NULL) {
             avi_stop(o->lanes[i]);
+            o->lanes[i]->last_pts = o->lanes[i]->last_dts = INT64_MIN;
+            o->lanes[i]->faulty_pts = o->lanes[i]->faulty_dts = 0;
         }
     }
 }
@@ -130,8 +168,12 @@ static int avi_lane(reader_t *r, const AVPacket *pkt, avi_lane_t **lane) {
         if (l == NULL) {
             return AVERROR(ENOMEM);
         }
-        l->delay = avi_waits(r, r->fmt->streams[i]);
+        l->base_delay = l->delay = avi_waits(r, r->fmt->streams[i]);
+        for (int d = 0; d <= AVI_HELD_MOST; d++) {
+            l->raised[d] = AV_NOPTS_VALUE;
+        }
         l->shown = AVI_NOWHERE;
+        l->last_pts = l->last_dts = INT64_MIN;
         r->avi->lanes[i] = l;
     }
     if (l->ctx == NULL) {
@@ -233,6 +275,9 @@ static int avi_hold(reader_t *r, avi_lane_t *l) {
     }
     l->dts = now;
     l->lasts = pkt->duration;
+    while (l->delay < AVI_HELD_MOST && l->raised[l->delay + 1] != AV_NOPTS_VALUE && now >= l->raised[l->delay + 1]) {
+        l->delay++;
+    }
     const int is_b = l->parser->pict_type == AV_PICTURE_TYPE_B, is_h264 = par->codec_id == AV_CODEC_ID_H264;
     const int64_t last = l->n > 0 ? l->held[l->n - 1].place : l->shown;
     int is_taken = place == l->shown;
@@ -249,7 +294,14 @@ static int avi_hold(reader_t *r, avi_lane_t *l) {
         avi_stop(l); // a new count without a keyframe, since only a B picture is late, behind another one. Who is next nobody knows
         return 0;
     } else if (place < l->shown) { // it is late: the decoder brings it out at once, and has one more wait from here on
-        l->delay = FFMIN(FFMAX(l->delay, l->n + 1), AVI_HELD_MOST);
+        const int next = FFMIN(FFMAX(l->delay, l->n + 1), AVI_HELD_MOST);
+        if (next > l->delay) {
+            const int64_t at = r->avi_from_key ? l->since : now;
+            if (l->raised[next] == AV_NOPTS_VALUE || at < l->raised[next]) {
+                l->raised[next] = at;
+            }
+        }
+        l->delay = next;
         pkt->pts = now;
         return 0;
     }

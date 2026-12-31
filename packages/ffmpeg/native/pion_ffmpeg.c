@@ -2912,6 +2912,7 @@ typedef struct reader {
     int avi_jumped; // what FFmpeg gives only once may be behind the reader, which did not see it
     struct avi_colours *avi_colours[64]; // of each of the first 64 streams, for `avi_colour`; NULL = it asked for none yet
     struct avi_order *avi; // packets that wait until it is known when their pictures are shown (pion_ffmpeg_avi.h); NULL = none ever did
+    int avi_from_key; // 1 once `find_start` ran: record raised AVI reorder delay at its leading keyframe (`l->since`)
     int mov_rewind; // 0: usual seek, -1: note the first packet, >0: its stream index plus one
     int video_multi_edit; // 1 = MOV/MP4 video track has >=2 non-empty `elst` entries, 0 = single-piece, -1 = unknown
     int64_t video_pkt_dts; // dts of the last video packet sent to `video.ctx`; AV_NOPTS_VALUE = none
@@ -6376,7 +6377,11 @@ static int can_hold_undated(const reader_t *r) {
 
 static int receive_frame(const reader_t *r, decoder_t *d, AVFrame *f) {
     if (d == &r->video) {
-        return avcodec_receive_frame(d->ctx, f);
+        int rc = avcodec_receive_frame(d->ctx, f);
+        if (rc == 0) {
+            avi_best_effort(r, d->index, f);
+        }
+        return rc;
     }
     return undated_receive(d->ctx, r->fmt->streams[d->index]->time_base, can_hold_undated(r), &d->undated, f);
 }
@@ -14402,6 +14407,9 @@ static int find_start(reader_t *r, AVPacket *pkt, int stream, int64_t at_us, int
     AVStream *st = r->fmt->streams[stream];
     int video = st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO;
     int got = 0;
+    if (video) {
+        r->avi_from_key = 1;
+    }
     st->discard = AVDISCARD_DEFAULT;
     int rc = video ? go_near(r, stream, at_us, PION_FFMPEG_UNKNOWN) : go_near(r, stream, at_us - COPY_MARGIN_US, at_us - COPY_WHOLE_US);
     if (rc < 0) {

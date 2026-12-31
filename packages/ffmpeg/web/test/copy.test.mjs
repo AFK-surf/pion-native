@@ -4652,3 +4652,390 @@ test('WASM FFmpeg raw bridge decode (prefer.decode=ffmpeg) and HEVC smart-cut pr
     }
   }
 });
+
+test('joined MPEG-TS copies whole when same size, preserves mid-stream HEVC sets, and falls back on incompatible SPS, ADTS change, truncation, or real corruption', async () => {
+  const lastPidCC = (buf, wantPid) => {
+    let cc = -1;
+    for (let i = 0; i < Math.floor(buf.length / 188); i++) {
+      const o = i * 188;
+      if ((((buf[o + 1] & 0x1f) << 8) | buf[o + 2]) === wantPid) cc = buf[o + 3] & 0xf;
+    }
+    return cc;
+  };
+  // Shifts every packet's CC on `wantPid` by a constant delta mod 16 so intra-segment continuity stays valid
+  // while guaranteeing the last CC is never 15 (forcing a CC jump into the next segment's CC=0 regardless of x264/x265 version).
+  const forceJoinJump = (src, wantPid = 0x0100) => {
+    if (lastPidCC(src, wantPid) !== 15) return src;
+    const out = Buffer.from(src);
+    for (let i = 0; i < Math.floor(out.length / 188); i++) {
+      const o = i * 188;
+      if ((((out[o + 1] & 0x1f) << 8) | out[o + 2]) === wantPid) {
+        out[o + 3] = (out[o + 3] & 0xf0) | (((out[o + 3] & 0x0f) + 5) & 0x0f);
+      }
+    }
+    return out;
+  };
+  const cutMidLastPicture = (buf, wantPid = 0x0100) => {
+    const starts = [];
+    for (let i = 0; i < Math.floor(buf.length / 188); i++) {
+      const o = i * 188;
+      if ((((buf[o + 1] & 0x1f) << 8) | buf[o + 2]) === wantPid && (buf[o + 1] & 0x40)) starts.push(i);
+    }
+    const last = starts.at(-1);
+    const tail = [];
+    for (let i = last; i < Math.floor(buf.length / 188); i++) {
+      const o = i * 188;
+      if ((((buf[o + 1] & 0x1f) << 8) | buf[o + 2]) === wantPid) tail.push(i);
+    }
+    assert.ok(tail.length >= 2, 'expected multi-packet last picture');
+    return buf.subarray(0, tail[Math.floor(tail.length / 2)] * 188);
+  };
+  // Two H.264 MPEG-TS segments concatenated with continuous non-overlapping timestamps: CC resets at the join seam.
+  const h264A = forceJoinJump((await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=25:d=1.8',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '25', '-bf', '0',
+    '-output_ts_offset', '0', '-f', 'mpegts', '-',
+  )).stdout);
+  assert.notEqual(lastPidCC(h264A, 0x0100), 15, 'expected H.264 segment 1 to force a CC jump at the join seam');
+  const h264B = (await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=25:d=2',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '25', '-bf', '0',
+    '-output_ts_offset', '1.8', '-f', 'mpegts', '-',
+  )).stdout;
+  const joinedH264 = Buffer.concat([h264A, h264B]);
+  await writeFile(at('joined-same-264.ts'), joinedH264);
+
+  // Drop one mid-PES (PUSI=0) video TS packet and flip TEI=1 on another copy: both must still fall back.
+  let midIdx = -1;
+  for (let i = 50; i < Math.floor(joinedH264.length / 188) - 20; i++) {
+    const o = i * 188;
+    const pid = ((joinedH264[o + 1] & 0x1f) << 8) | joinedH264[o + 2];
+    const pusi = (joinedH264[o + 1] >> 6) & 1;
+    if (pid === 0x0100 && pusi === 0) {
+      midIdx = i;
+      break;
+    }
+  }
+  assert.ok(midIdx > 0, 'expected a mid-PES video TS packet');
+  await writeFile(at('joined-drop-264.ts'), Buffer.concat([joinedH264.subarray(0, midIdx * 188), joinedH264.subarray((midIdx + 1) * 188)]));
+  const teiBuf = Buffer.from(joinedH264);
+  teiBuf[midIdx * 188 + 1] |= 0x80;
+  await writeFile(at('joined-tei-264.ts'), teiBuf);
+
+  // First segment cut off mid-last-picture must fall back instead of passing as a clean join.
+  await writeFile(at('joined-cutlast-264.ts'), Buffer.concat([forceJoinJump(cutMidLastPicture(h264A)), h264B]));
+
+  // Mid-stream H.264 incompatibilities (size, 4:2:2, interlaced) must all fall back to re-encoding.
+  const h264Small = (await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=s=240x320:r=25:d=2',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '25', '-bf', '0',
+    '-output_ts_offset', '1.8', '-f', 'mpegts', '-',
+  )).stdout;
+  const h264_422 = (await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=25:d=2',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv422p', '-g', '25', '-bf', '0',
+    '-output_ts_offset', '1.8', '-f', 'mpegts', '-',
+  )).stdout;
+  const h264Inter = (await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=25:d=2',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '25', '-bf', '0',
+    '-flags', '+ilme+ildct', '-x264-params', 'tff=1',
+    '-output_ts_offset', '1.8', '-f', 'mpegts', '-',
+  )).stdout;
+  await writeFile(at('joined-size-264.ts'), Buffer.concat([h264A, h264Small]));
+  await writeFile(at('joined-422-264.ts'), Buffer.concat([h264A, h264_422]));
+  await writeFile(at('joined-inter-264.ts'), Buffer.concat([h264A, h264Inter]));
+
+  // Joined H.264 + AAC: same ADTS copies both; changed sample rate or channel count re-encodes audio while copying video.
+  const sndA = forceJoinJump((await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=25:d=2',
+    '-f', 'lavfi', '-i', 'sine=f=1000:r=48000:d=1.93',
+    '-map', '0:v', '-map', '1:a',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '25', '-bf', '0',
+    '-c:a', 'aac', '-ac', '2', '-b:a', '96k',
+    '-output_ts_offset', '10', '-f', 'mpegts', '-',
+  )).stdout);
+  const sndSame = (await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=25:d=2',
+    '-f', 'lavfi', '-i', 'sine=f=1000:r=48000:d=2',
+    '-map', '0:v', '-map', '1:a',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '25', '-bf', '0',
+    '-c:a', 'aac', '-ac', '2', '-b:a', '96k',
+    '-output_ts_offset', '12', '-f', 'mpegts', '-',
+  )).stdout;
+  const snd44 = (await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=25:d=2',
+    '-f', 'lavfi', '-i', 'sine=f=1000:r=44100:d=2',
+    '-map', '0:v', '-map', '1:a',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '25', '-bf', '0',
+    '-c:a', 'aac', '-ac', '2', '-ar', '44100', '-b:a', '96k',
+    '-output_ts_offset', '12', '-f', 'mpegts', '-',
+  )).stdout;
+  const sndMono = (await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=25:d=2',
+    '-f', 'lavfi', '-i', 'sine=f=1000:r=48000:d=2',
+    '-map', '0:v', '-map', '1:a',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '25', '-bf', '0',
+    '-c:a', 'aac', '-ac', '1', '-b:a', '64k',
+    '-output_ts_offset', '12', '-f', 'mpegts', '-',
+  )).stdout;
+  await writeFile(at('joined-snd-same.ts'), Buffer.concat([sndA, sndSame]));
+  await writeFile(at('joined-snd-44.ts'), Buffer.concat([sndA, snd44]));
+  await writeFile(at('joined-snd-mono.ts'), Buffer.concat([sndA, sndMono]));
+
+  // Container-cropped MP4 whose stsd height (232) is smaller than its inline SPS height (240) must still copy.
+  const croppedMp4 = Buffer.from((await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=25:d=1',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '25', '-bf', '0',
+    '-x264-params', 'repeat-headers=1',
+    '-movflags', 'frag_keyframe+empty_moov', '-f', 'mp4', '-',
+  )).stdout);
+  const stsdOff = croppedMp4.indexOf(Buffer.from('stsd'));
+  const avc1Off = stsdOff > 0 ? croppedMp4.indexOf(Buffer.from('avc1'), stsdOff) : -1;
+  assert.ok(avc1Off > 0 && croppedMp4.readUInt16BE(avc1Off + 30) === 240, 'expected avc1 height 240');
+  croppedMp4.writeUInt16BE(232, avc1Off + 30);
+  await writeFile(at('cropped-inline-sps.mp4'), croppedMp4);
+
+  // Large >512 KiB pictures joined cleanly must copy; dropping 8 TS packets past 512 KiB from the seam's preceding
+  // picture start must still be seen and fall back rather than being truncated by a fixed scan window.
+  const bigA = forceJoinJump((await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=s=800x450:r=25:d=0.12,noise=alls=80:allf=t',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-qp', '2', '-pix_fmt', 'yuv420p', '-g', '3', '-bf', '0',
+    '-output_ts_offset', '10', '-f', 'mpegts', '-',
+  )).stdout);
+  const bigB = (await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=s=800x450:r=25:d=0.12,noise=alls=80:allf=t,negate',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-qp', '2', '-pix_fmt', 'yuv420p', '-g', '3', '-bf', '0',
+    '-output_ts_offset', '10.12', '-f', 'mpegts', '-',
+  )).stdout;
+  const bigBStarts = [];
+  for (let i = 0; i < Math.floor(bigB.length / 188); i++) {
+    const o = i * 188;
+    if ((((bigB[o + 1] & 0x1f) << 8) | bigB[o + 2]) === 0x0100 && (bigB[o + 1] & 0x40)) bigBStarts.push(i);
+  }
+  assert.ok(bigBStarts.length >= 2 && (bigBStarts[1] - bigBStarts[0]) * 188 > 512 * 1024, 'expected >512 KiB picture');
+  const dropAt = bigBStarts[0] + Math.floor((80 * 1024) / 184);
+  await writeFile(at('joined-big-clean.ts'), Buffer.concat([bigA, bigB]));
+  await writeFile(at('joined-big-dmg.ts'), Buffer.concat([bigA, bigB.subarray(0, dropAt * 188), bigB.subarray((dropAt + 8) * 188)]));
+
+  // Open-GOP H.264 cuts concatenated with continuous timestamps: the second part starts on an open-GOP
+  // recovery point (not an IDR), so it must fall back to re-encoding instead of copying broken references.
+  const open264Whole = (await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=25:d=6',
+    '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p',
+    '-g', '27', '-keyint_min', '27', '-sc_threshold', '0', '-bf', '2', '-b_strategy', '0',
+    '-x264-params', 'open-gop=1', '-f', 'mpegts', '-',
+  )).stdout;
+  await writeFile(at('open264-whole.ts'), open264Whole);
+  const open264A = forceJoinJump((await ffmpeg('-copyts', '-i', at('open264-whole.ts'), '-t', '2', '-c', 'copy', '-f', 'mpegts', '-')).stdout);
+  const open264B = (await ffmpeg('-copyts', '-ss', '4.5', '-i', at('open264-whole.ts'), '-c', 'copy', '-f', 'mpegts', '-')).stdout;
+  await writeFile(at('joined-opengop-264.ts'), Buffer.concat([open264A, open264B]));
+
+  // [name, wantCopied, wantSound ('none'|'copy'|'encode'|null), wantFrames]
+  const cases = [
+    ['joined-same-264.ts', true, 'none', 95],
+    ['joined-size-264.ts', false, null, 95],
+    ['joined-422-264.ts', false, null, 95],
+    ['joined-inter-264.ts', false, null, null],
+    ['joined-opengop-264.ts', false, null, null],
+    ['joined-cutlast-264.ts', false, null, null],
+    ['joined-drop-264.ts', false, null, null],
+    ['joined-tei-264.ts', false, null, null],
+    ['joined-big-clean.ts', true, 'none', 6],
+    ['joined-big-dmg.ts', false, null, null],
+    ['joined-snd-same.ts', true, 'copy', 100],
+    ['joined-snd-44.ts', true, 'encode', 100],
+    ['joined-snd-mono.ts', true, 'encode', 100],
+    ['cropped-inline-sps.mp4', true, 'none', 25],
+  ];
+
+  // MP3 sample-rate or channel change across a join must copy video and re-encode audio.
+  const encList = (await ffmpeg('-hide_banner', '-encoders')).stdout.toString();
+  if (encList.includes('libmp3lame')) {
+    const mp3A = forceJoinJump((await ffmpeg(
+      '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=25:d=2',
+      '-f', 'lavfi', '-i', 'sine=f=440:r=48000:d=2',
+      '-map', '0:v', '-map', '1:a',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '25', '-bf', '0',
+      '-c:a', 'libmp3lame', '-ac', '2', '-ar', '48000', '-b:a', '128k',
+      '-output_ts_offset', '10', '-f', 'mpegts', '-',
+    )).stdout);
+    const mp3Same = (await ffmpeg(
+      '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=25:d=2',
+      '-f', 'lavfi', '-i', 'sine=f=880:r=48000:d=2',
+      '-map', '0:v', '-map', '1:a',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '25', '-bf', '0',
+      '-c:a', 'libmp3lame', '-ac', '2', '-ar', '48000', '-b:a', '128k',
+      '-output_ts_offset', '12.1', '-f', 'mpegts', '-',
+    )).stdout;
+    const mp3Rate44 = (await ffmpeg(
+      '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=25:d=2',
+      '-f', 'lavfi', '-i', 'sine=f=880:r=44100:d=2',
+      '-map', '0:v', '-map', '1:a',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '25', '-bf', '0',
+      '-c:a', 'libmp3lame', '-ac', '2', '-ar', '44100', '-b:a', '128k',
+      '-output_ts_offset', '12.1', '-f', 'mpegts', '-',
+    )).stdout;
+    const mp3Mono = (await ffmpeg(
+      '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=25:d=2',
+      '-f', 'lavfi', '-i', 'sine=f=880:r=48000:d=2',
+      '-map', '0:v', '-map', '1:a',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '25', '-bf', '0',
+      '-c:a', 'libmp3lame', '-ac', '1', '-ar', '48000', '-b:a', '96k',
+      '-output_ts_offset', '12.1', '-f', 'mpegts', '-',
+    )).stdout;
+    await writeFile(at('joined-mp3-same.ts'), Buffer.concat([mp3A, mp3Same]));
+    await writeFile(at('joined-mp3-44.ts'), Buffer.concat([mp3A, mp3Rate44]));
+    await writeFile(at('joined-mp3-mono.ts'), Buffer.concat([mp3A, mp3Mono]));
+    cases.push(
+      ['joined-mp3-same.ts', true, 'copy', 100],
+      ['joined-mp3-44.ts', true, 'encode', 100],
+      ['joined-mp3-mono.ts', true, 'encode', 100],
+    );
+  }
+
+  // Also test joined HEVC MPEG-TS (same VPS/SPS with different PPS -> copy; different size / CTU / 10-bit / level / stored height / open-GOP / truncated -> fall back).
+  if (encList.includes('libx265')) {
+    const hevcA = forceJoinJump((await ffmpeg(
+      '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=25:d=2',
+      '-c:v', 'libx265', '-pix_fmt', 'yuv420p', '-preset', 'ultrafast',
+      '-x265-params', 'keyint=25:min-keyint=25:bframes=0:ref=1:level-idc=2.0:info=0:log-level=error',
+      '-output_ts_offset', '0', '-f', 'mpegts', '-',
+    )).stdout);
+    assert.notEqual(lastPidCC(hevcA, 0x0100), 15, 'expected HEVC segment 1 to force a CC jump at the join seam');
+    const hevcB = (await ffmpeg(
+      '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=25:d=2',
+      '-c:v', 'libx265', '-pix_fmt', 'yuv420p', '-preset', 'ultrafast',
+      '-x265-params', 'keyint=25:min-keyint=25:bframes=0:ref=1:level-idc=2.0:deblock=-1,-1:info=0:log-level=error',
+      '-output_ts_offset', '2', '-f', 'mpegts', '-',
+    )).stdout;
+    const hevcLevel = (await ffmpeg(
+      '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=25:d=2',
+      '-c:v', 'libx265', '-pix_fmt', 'yuv420p', '-preset', 'ultrafast',
+      '-x265-params', 'keyint=25:min-keyint=25:bframes=0:ref=1:level-idc=2.1:info=0:log-level=error',
+      '-output_ts_offset', '2', '-f', 'mpegts', '-',
+    )).stdout;
+    const hevcSmall = (await ffmpeg(
+      '-f', 'lavfi', '-i', 'testsrc2=s=240x320:r=25:d=2',
+      '-c:v', 'libx265', '-pix_fmt', 'yuv420p', '-preset', 'ultrafast',
+      '-x265-params', 'keyint=25:min-keyint=25:bframes=0:ref=1:level-idc=2.0:info=0:log-level=error',
+      '-output_ts_offset', '2', '-f', 'mpegts', '-',
+    )).stdout;
+    const hevcCtu16 = (await ffmpeg(
+      '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=25:d=2',
+      '-c:v', 'libx265', '-pix_fmt', 'yuv420p', '-preset', 'ultrafast',
+      '-x265-params', 'keyint=25:min-keyint=25:bframes=0:ctu=16:max-tu-size=16:info=0:log-level=error',
+      '-output_ts_offset', '2', '-f', 'mpegts', '-',
+    )).stdout;
+    const hevc10 = (await ffmpeg(
+      '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=25:d=2',
+      '-c:v', 'libx265', '-pix_fmt', 'yuv420p10le', '-preset', 'ultrafast',
+      '-x265-params', 'keyint=25:min-keyint=25:bframes=0:info=0:log-level=error',
+      '-output_ts_offset', '2', '-f', 'mpegts', '-',
+    )).stdout;
+    // Same 320x248 display size, chroma, depth, CTU, and level, but 248 vs 256 stored lines (min-cu-size 8 vs 16).
+    const hevcStored248 = forceJoinJump((await ffmpeg(
+      '-f', 'lavfi', '-i', 'testsrc2=s=320x248:r=25:d=2',
+      '-c:v', 'libx265', '-pix_fmt', 'yuv420p', '-preset', 'ultrafast',
+      '-x265-params', 'keyint=25:min-keyint=25:bframes=0:ref=1:min-cu-size=8:info=0:log-level=error',
+      '-output_ts_offset', '0', '-f', 'mpegts', '-',
+    )).stdout);
+    const hevcStored256 = (await ffmpeg(
+      '-f', 'lavfi', '-i', 'testsrc2=s=320x248:r=25:d=2',
+      '-c:v', 'libx265', '-pix_fmt', 'yuv420p', '-preset', 'ultrafast',
+      '-x265-params', 'keyint=25:min-keyint=25:bframes=0:ref=1:min-cu-size=16:info=0:log-level=error',
+      '-output_ts_offset', '2', '-f', 'mpegts', '-',
+    )).stdout;
+    // Open-GOP HEVC cuts concatenated: second part begins on a CRA (not IDR/BLA), so it must fall back.
+    const open265Whole = (await ffmpeg(
+      '-f', 'lavfi', '-i', 'testsrc2=s=320x240:r=25:d=6',
+      '-c:v', 'libx265', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-x265-params', 'keyint=27:min-keyint=27:scenecut=0:bframes=2:b-adapt=0:open-gop=1:info=0:log-level=error',
+      '-f', 'mpegts', '-',
+    )).stdout;
+    await writeFile(at('open265-whole.ts'), open265Whole);
+    const open265A = forceJoinJump((await ffmpeg('-copyts', '-i', at('open265-whole.ts'), '-t', '2', '-c', 'copy', '-f', 'mpegts', '-')).stdout);
+    const open265B = (await ffmpeg('-copyts', '-ss', '4.5', '-i', at('open265-whole.ts'), '-c', 'copy', '-f', 'mpegts', '-')).stdout;
+    await writeFile(at('joined-same-265.ts'), Buffer.concat([hevcA, hevcB]));
+    await writeFile(at('joined-level-265.ts'), Buffer.concat([hevcA, hevcLevel]));
+    await writeFile(at('joined-stored-265.ts'), Buffer.concat([hevcStored248, hevcStored256]));
+    await writeFile(at('joined-opengop-265.ts'), Buffer.concat([open265A, open265B]));
+    await writeFile(at('joined-size-265.ts'), Buffer.concat([hevcA, hevcSmall]));
+    await writeFile(at('joined-ctu-265.ts'), Buffer.concat([hevcA, hevcCtu16]));
+    await writeFile(at('joined-10bit-265.ts'), Buffer.concat([hevcA, hevc10]));
+    await writeFile(at('joined-cutlast-265.ts'), Buffer.concat([forceJoinJump(cutMidLastPicture(hevcA)), hevcB]));
+    cases.push(
+      ['joined-same-265.ts', true, 'none', 100],
+      ['joined-level-265.ts', false, null, 100],
+      ['joined-stored-265.ts', false, null, 100],
+      ['joined-opengop-265.ts', false, null, null],
+      ['joined-size-265.ts', false, null, 100],
+      ['joined-ctu-265.ts', false, null, 100],
+      ['joined-10bit-265.ts', false, null, 100],
+      ['joined-cutlast-265.ts', false, null, null],
+    );
+  }
+
+  for (const [name, wantCopied, wantSound, wantFrames] of cases) {
+    const r = await page.run(async (file) => {
+      const media = await load(file);
+      try {
+        const { file: out, copied, sound, fellBack } = await media.export({}, { sink: 'memory' });
+        return { copied, sound, fellBack, bytes: Array.from(new Uint8Array(await out.arrayBuffer())) };
+      } finally {
+        await media.close();
+      }
+    }, name);
+    assert.equal(r.copied, wantCopied, `${name}: copied=${r.copied}, sound=${r.sound}, fellBack=${r.fellBack}`);
+    if (wantSound !== null) {
+      assert.equal(r.sound, wantSound, `${name}: sound=${r.sound}, fellBack=${r.fellBack}`);
+    }
+    if (wantCopied && wantSound !== 'encode') {
+      assert.equal(r.fellBack, null, `${name}: unexpected fellBack=${r.fellBack}`);
+    } else {
+      assert.equal(typeof r.fellBack, 'string', `${name}: expected fellBack string`);
+    }
+    const outPath = at(`${name}.mp4`);
+    await writeFile(outPath, Buffer.from(r.bytes));
+    const { stderr } = await ffmpeg('-xerror', '-i', outPath, '-f', 'null', '-');
+    assert.equal(stderr.toString(), '', `${name}: ffmpeg -xerror`);
+    if (wantFrames !== null) {
+      assert.equal((await pictures(outPath)).length, wantFrames, `${name}: frame count`);
+    }
+  }
+
+  // Joining a container-cropped H.264 MP4 (display 232, SPS 240) with a true 232-line H.264 MP4 must still copy in both orders.
+  const true232Mp4 = (await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=s=320x232:r=25:d=1',
+    '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '25', '-bf', '0',
+    '-x264-params', 'repeat-headers=1',
+    '-movflags', 'frag_keyframe+empty_moov', '-f', 'mp4', '-',
+  )).stdout;
+  await writeFile(at('true-232-inline-sps.mp4'), true232Mp4);
+  for (const [f1, f2, label] of [
+    ['cropped-inline-sps.mp4', 'true-232-inline-sps.mp4', 'cropped-then-true'],
+    ['true-232-inline-sps.mp4', 'cropped-inline-sps.mp4', 'true-then-cropped'],
+  ]) {
+    const r = await page.run(async (aName, bName) => {
+      const [a, b] = await Promise.all([aName, bName].map(load));
+      const reel = engine.join({ 1: a, 2: b });
+      try {
+        const e = { parts: [{ file: 1, startUs: 0, endUs: 1_000_000 }, { file: 2, startUs: 0, endUs: 1_000_000 }] };
+        const out = await reel.export(e, { sink: 'memory' });
+        const bytes = Array.from(new Uint8Array(await out.file.arrayBuffer()));
+        await out.release?.();
+        return { copied: out.copied, fellBack: out.fellBack, bytes };
+      } finally {
+        await reel.close();
+        await a.close();
+        await b.close();
+      }
+    }, f1, f2);
+    assert.deepEqual([r.copied, r.fellBack], [true, null], `${label}: fellBack=${r.fellBack}`);
+    const outPath = at(`join-${label}.mp4`);
+    await writeFile(outPath, Buffer.from(r.bytes));
+    const { stderr } = await ffmpeg('-xerror', '-i', outPath, '-f', 'null', '-');
+    assert.equal(stderr.toString(), '', `${label}: ffmpeg -xerror`);
+    assert.equal((await pictures(outPath)).length, 50, `${label}: frame count`);
+  }
+});

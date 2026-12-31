@@ -1,2 +1,0 @@
-| After a jump back, an H.264 or HEVC AVI joined of parts showed its earlier pictures one or more pictures too late, and a seek landed on the wrong one, if a later part had been read whose pictures wait for more others than those at the beginning | A jump back gives the same pictures with the same times as reading straight through | No change needed |
-| 由几段拼成的 H.264 或 HEVC AVI，只要读到过后面 B 帧重排更深的一段，再往回跳时前面的画面就会晚一帧或几帧，跳转也会落到错误的画面上 | 往回跳得到的画面和时间与从头顺读一致 | 不用改 |

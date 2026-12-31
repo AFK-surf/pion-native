@@ -686,10 +686,14 @@ typedef struct {
   int32_t lends; /* that a standing receive gains by buffers it was lent, see `lent_open` */
   int32_t broken; /* why the kernel takes no more operations; for good */
   int32_t use;    /* as `ring_open` was asked, whatever the kernel knew of that */
+  uint32_t named; /* so many requests of batches it was given, see `name_of` */
   struct io_uring_sqe *sqes;
   struct io_uring_cqe *cqes;
   void *map;
   size_t map_len, sqes_len;
+#ifdef PION_AIO_TESTING
+  uint64_t worked; /* the name of the last one of a batch that a thread of the kernel does */
+#endif
 } ring;
 #endif
 #include "pion_aio_gate.h"
@@ -1865,6 +1869,7 @@ struct op {
   int32_t resting; /* its last piece was not handed out yet */
   int32_t single; /* it met an empty pool: a piece at a time */
   int32_t pause;  /* a send: so many ms until it is tried again when the system has no memory for it, see `until_memory` */
+  uint32_t named; /* io_uring: the upper half of what its last request is called, see `name_of` */
   int64_t gen, target, made, at, tag, order, ret; /* ret: what a pool thread got */
   slot *s;
   void *obj; /* what Pion has for `target`, counted, see `pion_aio_batch_keep` */
@@ -2878,6 +2883,7 @@ static int32_t set_step(batch *b, int64_t deadline) {
 static _Atomic int32_t g_refuse_uring;
 #ifdef PION_AIO_TESTING
 static _Atomic int32_t g_uring_answer, g_lose_ring, g_old_ring, g_small_ring;
+static _Atomic uint32_t g_cancels; /* so many of tasks, see `op_cancel` */
 static _Atomic uint32_t g_far_turn;
 #define OLD_RING() atomic_load(&g_old_ring) /* as Linux 5.15 has it */
 #define ROOM(n) (atomic_load(&g_small_ring) ? (unsigned)atomic_load(&g_small_ring) : (n))
@@ -3013,6 +3019,15 @@ static struct io_uring_sqe *ring_sqe(ring *r) {
   memset(q, 0, sizeof *q);
   return q;
 }
+/* What the last request of an operation is called, as no other one of this ring was before. The lower half is its place in the batch. That alone
+ * will not do: a thread of the kernel may still be at what it has just done there (a `sync`, a write or a read) when that place has its next
+ * operation. A cancel looks among those threads first, and up to Linux 5.16 nowhere else once it found one of that name. So the operation that
+ * it was for would wait for ever, and whoever closes the batch as well. */
+static uint64_t name_of(const batch *b, int32_t i) { return (uint64_t)b->ops[i].named << 32 | (uint32_t)i; }
+static uint64_t name_new(batch *b, int32_t i) {
+  b->ops[i].named = ++b->r.named;
+  return name_of(b, i);
+}
 static int uring_poll(batch *b, int fd, unsigned events, uint64_t id) {
   struct io_uring_sqe *q = ring_sqe(&b->r);
   if (!q) return 0;
@@ -3050,7 +3065,7 @@ static void uring_wait(batch *b, int32_t i) {
     events = POLLIN;
   }
   o->state = POLLING;
-  if (uring_poll(b, o->fd >= 0 ? o->fd : o->s->fd, events, (uint64_t)i)) return;
+  if (uring_poll(b, o->fd >= 0 ? o->fd : o->s->fd, events, name_new(b, i))) return;
   op_fd_close(o);
   finish(b, i, b->r.broken);
 }
@@ -3142,7 +3157,10 @@ static void uring_start(batch *b, int32_t i) {
   }
   q->opcode = code[o->kind];
   q->fd = o->s ? o->s->fd : o->fd;
-  q->user_data = (uint64_t)i;
+  q->user_data = name_new(b, i);
+#ifdef PION_AIO_TESTING
+  if (o->kind == PION_AIO_READ || o->kind == PION_AIO_WRITE || o->kind == PION_AIO_SYNC) b->r.worked = q->user_data;
+#endif
   if (o->all) {
     b->nring++;
     q->flags = IOSQE_BUFFER_SELECT;
@@ -3217,7 +3235,7 @@ static void uring_result(batch *b, uint64_t id, int32_t res, unsigned flags) {
   if (id == UD_IGNORE) return;
   if (id == UD_WAKE) { drain(b->wake_fd); uring_poll(b, b->wake_fd, POLLIN, UD_WAKE); return; }
   if (id == UD_TASK) { drain_task(); b->watched_task = 0; b->nwatched--; return; }
-  int32_t i = (int32_t)id;
+  int32_t i = (int32_t)id; /* see `name_of` */
   op *o = &b->ops[i];
 #ifdef PION_AIO_TESTING
   int32_t lie = o->state == POLLING ? 0 : atomic_exchange(&g_uring_answer, 0);
@@ -3555,8 +3573,11 @@ static void cancel_op(batch *b, int32_t i) {
     struct io_uring_sqe *q = o->state == RUN || o->state == POLLING ? ring_sqe(&b->r) : NULL;
     if (q) {
       q->opcode = IORING_OP_ASYNC_CANCEL;
-      q->addr = (uint64_t)i;
+      q->addr = name_of(b, i);
       q->user_data = UD_IGNORE;
+#ifdef PION_AIO_TESTING
+      if (atomic_load(&g_refuse_uring) == 11 && q->addr == b->r.worked) q->addr = UD_IGNORE; /* nothing waits by that name */
+#endif
     }
     return; /* its own completion ends it; one that waits to be started again sees `canceled` */
   }
@@ -5438,6 +5459,7 @@ void pion_aio_test_refuse_uring(int32_t stage) {
   pion_aio_test_rings_back();
 #ifdef __linux__
   atomic_store(&g_refuse_uring, stage);
+  atomic_store(&g_cancels, 0);
 #else
   (void)stage;
 #endif

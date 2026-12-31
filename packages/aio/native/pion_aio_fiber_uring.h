@@ -33,15 +33,27 @@ static void fiber_got(fiber *f, int32_t res) {
   fiber_ready(f);
   gap(13);
 }
+#define ASKS_AGAIN INT64_C(10000000) /* ns */
 static void op_cancel(fiber *f) {
   if (f->in_ring != 1) {
     if (f->in_ring == IN_SET) epoll_part(f->wait);
     fiber_got(f, -ECANCELED);
     return;
   }
-  struct io_uring_sqe *q = fiber_sqe(f->on);
+  sched *s = f->on;
+  /* All requests of a task have one name, so up to Linux 5.16 a cancel may stop at one that is over (`name_of`). That is rare here: a thread of
+   * the kernel gets a request of a task only when there was no memory to wait with, or once it was woken for nothing, as a rule 128 times. A
+   * name of its own for each would cost every wait something. So the kernel is asked again until this wait is over. */
+  if (!s->r.tells) {
+    timer_off(s, f);
+    timer_on(s, f, now_ns() + ASKS_AGAIN);
+  }
+  struct io_uring_sqe *q = fiber_sqe(s);
   q->opcode = IORING_OP_ASYNC_CANCEL;
   q->addr = (uint64_t)(uintptr_t)f;
+#ifdef PION_AIO_TESTING
+  if (atomic_load(&g_refuse_uring) == 11 && !(atomic_fetch_add(&g_cancels, 1) & 1)) q->addr = 0; /* nothing waits by that name */
+#endif
 }
 
 /* How many of those told of from `had` on had been waiting since before the ring was asked last, that is until turn `before`. */

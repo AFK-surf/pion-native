@@ -8127,6 +8127,34 @@ static void test_cores(int32_t cores) {
 }
 #endif
 #ifdef __linux__
+/* As `test_cancel_behind`, but of a task: the kernel is asked again. */
+static void waits_in_ring(fjob *j) {
+  char c;
+  j->got = j->nth ? pion_aio_recv(j->io, j->a, &c, 1, j->limit) : pion_aio_accept(j->io, j->a, j->limit);
+}
+static void test_fiber_cancel_again(void) {
+  pion_aio_test_refuse_uring(11);
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 8), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  int raw;
+  int64_t c = pair(io, l, &raw);
+  for (int i = 0; i < 8; i++) {
+    const int in_time = i & 1;
+    fjob j[3];
+    IS(pion_aio_group_enter(io), 0);
+    for (int k = 0; k < 3; k++) {
+      j[k] = (fjob){.f = waits_in_ring, .io = io, .nth = i >> 1 & 1, .limit = in_time ? 1 : -1};
+      j[k].a = j[k].nth ? c : l;
+      fgo(&j[k]);
+    }
+    IS(pion_aio_sleep(io, i >> 2 ? 2 : 0), 0);
+    for (int k = 0; k < 3 && !in_time; k++) pion_aio_task_cancel(j[k].id);
+    pion_aio_group_exit();
+    for (int k = 0; k < 3; k++) IS(j[k].got, in_time ? PION_AIO_E_TIMED_OUT : PION_AIO_E_CANCELED);
+  }
+  hang_up(raw);
+  IS(pion_aio_shutdown(io), 0);
+  pion_aio_test_refuse_uring(0);
+}
 /* Where io_uring is as old as Linux 5.15 has it, or an epoll set is only asked in whole milliseconds, as before Linux 5.11. */
 static void test_fibers_old(void) {
   if (g_ringless) pion_aio_test_no_pwait2(1);
@@ -8151,6 +8179,7 @@ static void test_fibers_old(void) {
   RUN(test_fiber_datagrams(io));
   IS(pion_aio_shutdown(io), 0);
   if (!g_ringless) { /* this ring does not show whether the kernel has something to tell */
+    RUN(test_fiber_cancel_again());
     int32_t was = g_cores;
     g_cores = 2;
     CHECK((io = pion_aio_open(PION_AIO_FIBERS, 1000)) > 0);

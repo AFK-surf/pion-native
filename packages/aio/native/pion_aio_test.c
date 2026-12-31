@@ -2124,6 +2124,38 @@ static void test_kernel_answers(void) {
   hang_up(raw);
   IS(pion_aio_shutdown(io), 0);
 }
+/* What a thread of the kernel did may still be in its hands when that place of the batch has its next operation, also in the next batch, which
+ * gets the same ring. Each is canceled all the same, and by `close` as well. */
+static void test_cancel_behind(void) {
+  static const int32_t did[] = {PION_AIO_SYNC, PION_AIO_WRITE, PION_AIO_READ}, waits[] = {PION_AIO_ACCEPT, PION_AIO_RECV, PION_AIO_RECV_ALL};
+  pion_aio_test_refuse_uring(11);
+  int64_t io = io_open(4), l = pion_aio_listen(io, "127.0.0.1", 9, 0), f = pion_aio_open_file(io, g_path, (int32_t)strlen(g_path), 0, 1);
+  int raw;
+  int64_t c = pair(io, l, &raw);
+  CHECK(f > 0);
+  for (int i = 0; i < 36; i++) {
+    int64_t b = pion_aio_batch_open(io, 1, 8), before = sub(b, did[i % 3], f, 0);
+    pion_aio_done d = one(b);
+    CHECK(d.res >= 0);
+    if (d.buf) pion_aio_batch_free(b, d.buf);
+    if (i / 18) {
+      pion_aio_batch_close(b);
+      b = pion_aio_batch_open(io, 1, 8);
+    }
+    const int k = i / 3 % 3;
+    int64_t o = sub(b, waits[k], k ? c : l, 1);
+    IS(o & 0xfffff, before & 0xfffff);
+    if (i / 9 % 2) {
+      IS(pion_aio_batch_wait(b, &d, 1, i % 2), 0);
+      pion_aio_batch_cancel(b, o);
+      IS(one(b).res, PION_AIO_E_CANCELED);
+    }
+    pion_aio_batch_close(b);
+  }
+  hang_up(raw);
+  IS(pion_aio_shutdown(io), 0);
+  pion_aio_test_refuse_uring(0);
+}
 /* From now on the kernel takes nothing from the one ring there is: that of a batch which was opened behind
  * `pion_aio_test_rings_back`, so that no other is kept and it did not get one with more room than it has to have. */
 static void end_ring(void) {
@@ -4831,6 +4863,7 @@ static void test_fakes(void) {
 /* Kernels that know less or answer otherwise, and rings that fail. */
 static void test_kernels(void) {
   RUN(test_kernel_answers());
+  RUN(test_cancel_behind());
   RUN(test_ring_fails_once());
   test_old_kernel();
   test_far(5);

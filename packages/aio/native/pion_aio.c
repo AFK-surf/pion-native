@@ -5647,7 +5647,7 @@ int32_t pion_aio_test_batch(int64_t h, int32_t idle) {
   nlent = b->nlent;
 #endif
   MUST(nall == b->nall && in[0] == b->nfree_bufs && in[LENT_OUT] == nlent && (nall || !nlent));
-  MUST(b->owed >= 0 && b->passed >= 0 && b->npieces <= b->ndone);
+  MUST(b->owed >= 0 && b->passed >= 0 && b->npieces >= 0 && b->npieces <= b->ndone);
   for (int32_t i = 0; i < b->timers; i++) MUST(b->ops[b->heap[i]].heap == i && b->ops[b->heap[i]].state == RUN);
 #undef MUST
   free(where);

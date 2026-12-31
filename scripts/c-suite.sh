@@ -1161,6 +1161,10 @@ fi
 if [ "$OS" = Linux ] && has aio; then # it is the same C on macOS
   submit aio piece "$WORK/aio_plain.asan" aio_plain
 fi
+if [ "$OS" = Darwin ] && has aio; then # no Mac here has such a processor
+  submit aio piece "$WORK/aio_intel.o2" $CC -arch x86_64 -std=c11 -O2 -Wall -Wextra -Werror \
+    -c "$ROOT/packages/aio/native/pion_aio.c" -o "$WORK/aio_intel.o"
+fi
 # }}}
 for pkg in $PKGS; do
   case "$pkg" in
@@ -1199,6 +1203,9 @@ fi
 # {{{ aio
 if [ "$OS" = Linux ] && has aio; then
   summarize "$WORK/aio_plain" "aio plain" "nothing undefined without what is there for the tests"
+fi
+if [ "$OS" = Darwin ] && has aio; then
+  summarize "$WORK/aio_intel" "aio for an Intel Mac" "compiles"
 fi
 # }}}
 if [ -n "${ios_count:-}" ]; then

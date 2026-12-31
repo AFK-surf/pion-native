@@ -348,6 +348,8 @@ static int forks_there(int64_t io, int open) {
   }
   alarm(20);
   CHECK(!atexit(ends_well));
+  int anew[64]; /* these get the numbers of what the parent's threads are woken by */
+  for (int i = 0; i < 64; i += 2) CHECK(!socketpair(AF_UNIX, SOCK_STREAM, 0, &anew[i]));
   pion_aio_test_gap(NULL);
   int64_t had[STATES], v;
   for (int i = 0; i < STATES; i++) had[i] = g_lone.turns[i];
@@ -396,6 +398,8 @@ static int forks_there(int64_t io, int open) {
     pion_aio_group_exit();
     IS(late.got, PION_AIO_E_CANCELED);
   }
+  for (int i = 0; i < 64; i++) IS(recv(anew[i], &x, 1, MSG_DONTWAIT), -1); /* and nobody woke anybody there */
+  for (int i = 0; i < 64; i++) close(anew[i]);
   if (as_task && !(TSAN && g_mode != PION_AIO_FIBERS)) { /* which cannot follow a thread there to its end */
     g_lone.own = own;
     atomic_store(&g_on_dec, knows_its_own);

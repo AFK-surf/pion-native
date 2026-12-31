@@ -334,7 +334,14 @@ static void slowly(const void *o) {
   for (int i = 0; i < 20 && !atomic_load(&g_appeared); i++) nap(1);
   IS(atomic_load(&g_appeared), 0);
 }
-void pion_rc_freeze(void *o) { slowly(o); t_frozen = o; t_freezes++; t_at_freeze = t_enters; }
+static void *_Atomic g_unfrozen; /* a test waits for this one to be frozen: NULL once it is */
+void pion_rc_freeze(void *o) {
+  slowly(o);
+  t_frozen = o;
+  t_freezes++;
+  t_at_freeze = t_enters;
+  if (atomic_load_explicit(&g_unfrozen, memory_order_relaxed) == o) atomic_store(&g_unfrozen, NULL);
+}
 void *pion_alloc(uint32_t size, uint16_t tag, void (*drop)(void *)) { /* a handle, a `Future`, or a channel */
   made *m = calloc(1, sizeof *m + size);
   CHECK(!t_releases);
@@ -2060,13 +2067,13 @@ typedef struct { int64_t io, id; _Atomic int go; void *place[2]; } returns;
 static void returns_run(void *p) {
   returns *r = p;
   while (!r->go) IS(pion_aio_sleep(r->io, 1), 0);
-  r->place[1] = pion_alloc(8, 4, gone);
+  atomic_store(&g_unfrozen, r->place[1] = pion_alloc(8, 4, gone));
 }
 typedef struct { returns *of; _Atomic int saw; } awaits;
 static void awaits_run(void *p) {
   awaits *a = p;
   pion_aio_task_wait(a->of->id);
-  a->saw = ((void **)a->of->place[0])[1] == a->of->place[1] && a->of->place[1] ? 1 : -1;
+  a->saw = ((void **)a->of->place[0])[1] == a->of->place[1] && a->of->place[1] && !atomic_load(&g_unfrozen) ? 1 : -1;
 }
 static void *awaits_main(void *p) { awaits_run(p); return NULL; }
 static void *awaits_elsewhere(void *p) { /* as a task of another Io */

@@ -779,7 +779,6 @@ static void slept_in_line(fjob *j) {
   int64_t v;
   atomic_fetch_add(&g_slept.came, 1);
   IS(__wrap_pion_chan_recv_timeout(g_slept.c, 60000, &v), 0);
-  pion_aio_test_quick(1); /* else it may count as slow here: the last one looked on for a moment in front of its wait, and that goes by the system's clock */
   g_slept.lay = HERE(RING);
   g_slept.before = g_slept.ran;
   for (int had; (had = g_slept.ran) < SLEPT;) {

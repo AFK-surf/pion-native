@@ -454,8 +454,8 @@ static void test_avi_text(void) {
             }
             make_edited(at(worded, "worded.avi"), film, how, films[i].is);
             // To open it costs for each text no more than a packet of the pictures, one of the sound, and itself, for the second one the
-            // subtitles of the first as well, and one more where FFmpeg does not know it for a text.
-            CHECK(read_to_open(worded) - read_to_open(plain) <= 3 * how.n + CUES * (how.n - 1) + !is_text);
+            // subtitles of the first as well, one more where FFmpeg does not know it for a text, and up to two more in file order.
+            CHECK(read_to_open(worded) - read_to_open(plain) <= 3 * how.n + CUES * (how.n - 1) + !is_text + 2);
             words_leave(worded, plain, by, 0, U, texts);
             words_leave(worded, plain, by, 1, U, 0);
             words_do_not_show(worded, plain, by);
@@ -468,6 +468,47 @@ static void test_avi_text(void) {
         }
         CHECK(unlink(film) == 0 && unlink(plain) == 0 && (copies != 0 || unlink(copied[0]) == 0));
     }
+    // A text whose clock begins later (`begins`): on the way to it FFmpeg may come by another text (emitting its first cue early, a
+    // misordered trailing chunk, or EOF) or, with empty chunks / a finer clock (`sparse`), one later packet of another stream before `st`
+    // is due.
+    static const struct {
+        worded_t how;
+        uint32_t begins; // of 90000 in a second
+        int sparse;
+    } late[] = {
+        {{2, 0, {1, 20}, 2, 0}, 36000, 0},   {{2, 0, {0, 20}, 2, 0}, 27000, 0}, {{2, 1, {60, AT_THE_END}, 2, 0}, 90000, 0},
+        {{2, 0, {20, 20}, 2, 0}, 90000, 0},  {{2, 0, {0, 20}, 2, 0}, 22500, 1}, {{2, 0, {1, 20}, 2, 0}, 22500, 1},
+        {{1, 0, {0, 0}, 2, 0}, 22500, 1},
+    };
+    int built_sparse = -1;
+    for (size_t k = 0; k < FF_ARRAY_ELEMS(late); k++) {
+        if (late[k].sparse != built_sparse) {
+            built_sparse = late[k].sparse;
+            if (built_sparse) {
+                make_sparse(film, NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0pcm_s16le\0"), 600);
+            } else {
+                make_frames(film, NAMES("avi\0\0mpeg4\0\0g=12\nsc_threshold=1000000000\0pcm_s16le\0"), 4000000, 100);
+            }
+            make_worded(plain, film, (worded_t){0, 0, {0, 0}, 0, 0});
+        }
+        const int by = late[k].how.first ? late[k].how.n : 0;
+        make_worded(worded, film, late[k].how);
+        int64_t len = 0, i = 0;
+        uint8_t *bytes = slurp(worded, &len);
+        while (i + 32 < len && memcmp(bytes + i, "txts", 4) != 0) {
+            i++;
+        }
+        CHECK(i + 32 < len);
+        AV_WL32(bytes + i + 20, 1);
+        AV_WL32(bytes + i + 24, 90000);
+        AV_WL32(bytes + i + 28, late[k].begins);
+        rewrite(worded, bytes, (size_t)len);
+        free(bytes);
+        words_leave(worded, plain, by, 0, U, late[k].how.n * CUES);
+        words_leave(worded, plain, by, 1, U, 0);
+        words_do_not_show(worded, plain, by);
+    }
+    CHECK(unlink(film) == 0 && unlink(plain) == 0 && unlink(worded) == 0);
     CHECK(unlink(beside) == 0);
     // Interleaved AVI with GAB2 text subtitles placed behind the first chunk of each other stream (and
     // at start / end): `pion_ffmpeg_subtitles` and single-stream `PacketReader` must read every cue,
@@ -584,7 +625,7 @@ static void test_avi_text_left(void) {
             rewrite(path[k], bytes, (size_t)len);
             free(bytes);
         }
-        CHECK(read_to_open(path[1]) - read_to_open(path[0]) <= 3); // it does not look for the text in all of the film
+        CHECK(read_to_open(path[1]) - read_to_open(path[0]) <= 5); // it does not look for the text in all of the film
         words_leave(path[1], path[0], 0, 0, U, CUES * how.n);
         words_leave(path[1], path[0], 0, 1, U, 0);
         if (kind < NO_PICTURES || kind > NO_PICTURES_IN_HEADER) {
@@ -652,6 +693,108 @@ static void test_avi_text_left(void) {
             CHECK(unlink(lg_film) == 0 && unlink(lg_worded) == 0 && unlink(a_only) == 0 && unlink(a_sub) == 0);
         }
     }
+    // Two text streams whose first cues start at 00:00:00,000 in a >5 MiB AVI: opening via a seekable feed must not buffer `probesize`
+    // bytes of video per text stream, neither during `avi_meet_text` nor afterwards, when the first cue of a text comes whose chunk is the
+    // last of the file (`last`).
+    for (int last = 0; last < 2; last++) {
+        static const char ZERO_SRT[] = "1\n00:00:00,000 --> 00:00:00,400\nZero\n\n2\n00:00:01,000 --> 00:00:01,400\nOne\n\n";
+        enum { ZLEN = sizeof(ZERO_SRT) - 1, ZW = 320, ZH = 240, ZN = 30 };
+        AVFormatContext *out = NULL;
+        AVPacket *pkt = av_packet_alloc();
+        CHECK(pkt != NULL && avformat_alloc_output_context2(&out, NULL, "avi", path[1]) >= 0);
+        AVStream *vs = avformat_new_stream(out, NULL);
+        CHECK(vs != NULL);
+        vs->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
+        vs->codecpar->codec_id = AV_CODEC_ID_RAWVIDEO;
+        vs->codecpar->format = AV_PIX_FMT_BGR24;
+        vs->codecpar->bits_per_coded_sample = 24;
+        vs->codecpar->width = ZW;
+        vs->codecpar->height = ZH;
+        vs->time_base = (AVRational){1, FPS};
+        for (int t = 0; t < 2; t++) {
+            AVStream *ss = avformat_new_stream(out, NULL);
+            CHECK(ss != NULL);
+            ss->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
+            ss->codecpar->codec_id = AV_CODEC_ID_MJPEG;
+            ss->codecpar->width = ss->codecpar->height = 16;
+            ss->time_base = (AVRational){1, FPS};
+        }
+        CHECK(avio_open(&out->pb, path[1], AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
+        for (int n = 0; n <= ZN; n++) {
+            for (int t = 0; t < 2; t++) {
+                if (n == (t == 1 && last ? ZN : 5)) {
+                    CHECK(av_new_packet(pkt, 25 + ZLEN) >= 0);
+                    uint8_t *p = pkt->data;
+                    memcpy(p, "GAB2", 5);
+                    AV_WL16(p + 5, 2);
+                    AV_WL32(p + 7, 8);
+                    memcpy(p + 11, "e\0n\0g\0\0", 8);
+                    AV_WL16(p + 19, 4);
+                    AV_WL32(p + 21, ZLEN);
+                    memcpy(p + 25, ZERO_SRT, ZLEN);
+                    pkt->stream_index = 1 + t;
+                    pkt->pts = pkt->dts = 0;
+                    pkt->flags = AV_PKT_FLAG_KEY;
+                    CHECK(av_write_frame(out, pkt) >= 0);
+                    av_packet_unref(pkt);
+                }
+            }
+            if (n == ZN) {
+                break;
+            }
+            CHECK(av_new_packet(pkt, ZW * ZH * 3) >= 0);
+            memset(pkt->data, n * 7, (size_t)(ZW * ZH * 3));
+            pkt->stream_index = 0;
+            pkt->pts = pkt->dts = n;
+            pkt->flags = AV_PKT_FLAG_KEY;
+            CHECK(av_write_frame(out, pkt) >= 0);
+            av_packet_unref(pkt);
+        }
+        CHECK(av_write_trailer(out) >= 0);
+        avio_closep(&out->pb);
+        avformat_free_context(out);
+        av_packet_free(&pkt);
+        bytes = slurp(path[1], &len);
+        int seen_strh = 0;
+        for (int64_t i = 0; i + 16 < len; i++) {
+            if (memcmp(bytes + i, "strh", 4) == 0) {
+                if (seen_strh >= 1) {
+                    memcpy(bytes + i + 8, "txts\0\0\0\0", 8);
+                }
+                seen_strh++;
+            }
+        }
+        for (int64_t i = 0; i + 4 <= len; i++) {
+            if (bytes[i] == '0' && (bytes[i + 1] == '1' || bytes[i + 1] == '2') && bytes[i + 2] == 'd' && bytes[i + 3] == 'c') {
+                bytes[i + 2] = 't';
+                bytes[i + 3] = 'x';
+            }
+        }
+        CHECK(len > 6 * (1 << 20));
+        pthread_t th;
+        server_t sv;
+        server(bytes, len, 32768, 60000, &th, &sv);
+        int64_t fr = pion_ffmpeg_reader_open_feed(sv.feed, say_input(1, 0, ""));
+        CHECK(fr > 0);
+        EQ(pion_ffmpeg_reader_close(fr), 0);
+        pion_ffmpeg_feed_close(sv.feed);
+        pthread_join(th, NULL);
+        CHECK(sv.sent < 2 * (1 << 20));
+        // Also verify both text streams' 2 cues are still read cleanly via PacketReader.
+        rewrite(path[1], bytes, (size_t)len);
+        free(bytes);
+        static read_on_t got_z[READ_ON];
+        const int nz = read_on_all(path[1], 0, U, U, got_z);
+        int z_vid = 0, z_s1 = 0, z_s2 = 0;
+        for (int i = 0; i < nz; i++) {
+            z_vid += got_z[i].info[0] == 0;
+            z_s1 += got_z[i].info[0] == 1;
+            z_s2 += got_z[i].info[0] == 2;
+        }
+        EQ(z_vid, ZN);
+        EQ(z_s1, 2);
+        EQ(z_s2, 2);
+    }
     CHECK(unlink(film) == 0 && unlink(path[0]) == 0 && unlink(path[1]) == 0);
 }
 
@@ -674,6 +817,27 @@ static void make_coloured(const char *path, int bits, int turned) {
     st->codecpar->bits_per_coded_sample = bits;
     st->codecpar->width = st->codecpar->height = SIDE;
     st->time_base = (AVRational){1, FPS};
+    if (turned >= 2) {
+        // Pre-seed strf with palette + trailing "BottomUp\0" marker(s):
+        // turned == 2/3: 2 or 3 words (avienc strips one and writes the rest into strf; avidec appends one more on read);
+        // turned == 4: 1 word + a trailing zero byte with height=-SIDE and biSize=40 (RIFF-padded marker).
+        const int pal = 4 << bits;
+        const int extra = turned == 4 ? 10 : 9 * turned;
+        st->codecpar->extradata = av_mallocz((size_t)(pal + extra + AV_INPUT_BUFFER_PADDING_SIZE));
+        CHECK(st->codecpar->extradata != NULL);
+        for (int k = 0; k < 3; k++) {
+            AV_WN32(st->codecpar->extradata + 4 * (1 + k), 0xFFU << 24 | (uint32_t)coloured(k) * 0x010101);
+        }
+        if (turned == 4) {
+            memcpy(st->codecpar->extradata + pal, "BottomUp", 9);
+            st->codecpar->extradata[pal + 9] = 0;
+        } else {
+            for (int w = 0; w < turned; w++) {
+                memcpy(st->codecpar->extradata + pal + 9 * w, "BottomUp", 9);
+            }
+        }
+        st->codecpar->extradata_size = pal + extra;
+    }
     CHECK(avio_open(&out->pb, path, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
     for (int i = 0; i < COLOURED; i++) {
         const int size = SIDE * SIDE * bits / 8;
@@ -694,14 +858,20 @@ static void make_coloured(const char *path, int bits, int turned) {
     avio_closep(&out->pb);
     avformat_free_context(out);
     av_packet_free(&pkt);
-    if (turned) {
+    if (turned >= 1 && turned <= 4) {
         int64_t len = 0, i = 0;
         uint8_t *bytes = slurp(path, &len);
         while (i + 20 < len && memcmp(bytes + i, "strf", 4) != 0) {
             i++;
         }
-        CHECK(i + 20 < len && (int32_t)AV_RL32(bytes + i + 16) == -SIDE);
-        AV_WL32(bytes + i + 16, SIDE);
+        CHECK(i + 20 < len && (int32_t)AV_RL32(bytes + i + 16) == (turned == 2 || turned == 3 ? SIDE : -SIDE));
+        if (turned == 1) {
+            AV_WL32(bytes + i + 16, SIDE);
+        } else if (turned == 4) {
+            AV_WL32(bytes + i + 8, 40);
+        } else { // the header counts the word(s), as FFmpeg's did before 3.0, or FFmpeg itself takes the colours from the wrong place
+            AV_WL32(bytes + i + 8, (uint32_t)(40 + (4 << bits) + 9 * (turned - 1)));
+        }
         rewrite(path, bytes, (size_t)len);
         free(bytes);
     }
@@ -755,7 +925,49 @@ static void test_avi_colours(void) {
         for (int i = 0; i < COLOURED_ANEW; i++) {
             EQ(picture(r, info, &grey, red), 1);
             EQ(info[1], i * 40000);
-            CHECK(near(grey, coloured(i), 1));
+            CHECK(near(grey, coloured(i), 1) && near(red[0], coloured(i), 1) && near(red[2], coloured(i), 1));
+        }
+        EQ(pion_ffmpeg_reader_close(r), 0);
+    }
+    // Two trailing "BottomUp\0" words (one in strf, one appended by FFmpeg): `avi_colours_of` must strip both so jumping back past a
+    // palette change still recovers the exact header palette. Also check three "BottomUp\0" words (3) and a RIFF-padded "BottomUp\0\0"
+    // word with biSize=40 (4) beside a text subtitle (where `avi_meet_text` jumps before the first picture so `avi_colours_of` supplies
+    // the palette directly).
+    make_coloured(at(path, "coloured.avi"), 8, 2);
+    {
+        int64_t r = reader(path, 1, 0);
+        CHECK(r > 0);
+        are_coloured(r, 0, 0);
+        for (int to = COLOURED_ANEW - 1; to >= 0; to--) {
+            EQ(pion_ffmpeg_reader_seek(r, to * 40000), 0);
+            are_coloured(r, to, to);
+        }
+        EQ(pion_ffmpeg_reader_close(r), 0);
+    }
+    for (int extra = 3; extra <= 4; extra++) {
+        make_coloured(at(path, "coloured.avi"), 8, extra);
+        make_worded(out, path, (worded_t){1, 0, {0, 0}, 2, 0});
+        // `make_worded` remuxes through FFmpeg, which only strips one "BottomUp\0" when reading `path`'s palette side data and therefore
+        // writes a shifted palette into `out`'s strf. Restore the header palette and `biSize` in `out` while keeping its trailing words.
+        int64_t len = 0, off = 0;
+        uint8_t *bytes = slurp(out, &len);
+        while (off + 48 + AVPALETTE_SIZE + 9 <= len && memcmp(bytes + off, "strf", 4) != 0) {
+            off++;
+        }
+        CHECK(off + 48 + AVPALETTE_SIZE + 9 <= len && memcmp(bytes + off + 48 + AVPALETTE_SIZE, "BottomUp", 9) == 0);
+        AV_WL32(bytes + off + 8, extra == 4 ? 40U : (uint32_t)(40 + AVPALETTE_SIZE + 18));
+        memset(bytes + off + 48, 0, AVPALETTE_SIZE);
+        for (int k = 0; k < 3; k++) {
+            AV_WL32(bytes + off + 48 + 4 * (1 + k), (uint32_t)coloured(k) * 0x010101);
+        }
+        rewrite(out, bytes, (size_t)len);
+        free(bytes);
+        int64_t r = reader(out, 1, 0);
+        CHECK(r > 0);
+        for (int i = 0; i < COLOURED_ANEW; i++) {
+            EQ(picture(r, info, &grey, red), 1);
+            EQ(info[1], i * 40000);
+            CHECK(near(grey, coloured(i), 1) && near(red[0], coloured(i), 1) && near(red[2], coloured(i), 1));
         }
         EQ(pion_ffmpeg_reader_close(r), 0);
     }

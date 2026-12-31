@@ -232,25 +232,66 @@ static LONG WINAPI says_where(EXCEPTION_POINTERS *e) {
   return EXCEPTION_CONTINUE_SEARCH;
 }
 #endif
-#if defined(__APPLE__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
-/* Nor on macOS: which calls it was in is only in a report of the system, which CI does not keep. What a stack without room raises (`GUARD_HIT`) stays
- * the library's. A thread whose stack is gone cannot run this: then the system says "Illegal instruction", and nothing else is said. */
+#if defined(__APPLE__) && !defined(__SANITIZE_THREAD__)
+/* Nor on macOS: which calls it was in is only in a report of the system, which CI does not keep. And there is none at all of a child of a `fork` that stands still until its alarm ends it: that says where each of its
+ * threads is. What a stack without room raises (`GUARD_HIT`) stays the library's. A thread whose stack is gone cannot run this: then the system says "Illegal instruction", and nothing else is said. */
 #include <execinfo.h>
-static void says_where(int sig, siginfo_t *what, void *context) {
-  (void)context;
+#include <sys/ucontext.h>
+#ifdef __aarch64__
+typedef arm_thread_state64_t its_regs;
+enum { ITS_REGS = ARM_THREAD_STATE64, SO_MANY_REGS = ARM_THREAD_STATE64_COUNT };
+#else
+typedef x86_thread_state64_t its_regs;
+enum { ITS_REGS = x86_THREAD_STATE64, SO_MANY_REGS = x86_THREAD_STATE64_COUNT };
+#endif
+static __attribute__((no_sanitize("address", "undefined"))) void says_calls(const its_regs *at) { /* `backtrace` does not follow the stack of a task */
   void *calls[64];
-  char line[300];
-  int n = snprintf(line, sizeof line, "[%s] %s: signal %d at %p\n", g_name, atomic_load(&g_test), sig, what->si_addr);
-  if (write(2, line, (size_t)n) < 0) {}
-  backtrace_symbols_fd(calls, backtrace(calls, 64), 2);
-  signal(sig, SIG_DFL); /* it happens again, and ends the program as it always would */
+  int n = 0;
+#ifdef __aarch64__
+  uintptr_t frame = (uintptr_t)__darwin_arm_thread_state64_get_fp(*at);
+  calls[n++] = (void *)__darwin_arm_thread_state64_get_pc(*at);
+  calls[n++] = (void *)__darwin_arm_thread_state64_get_lr(*at);
+#else
+  uintptr_t frame = (uintptr_t)at->__rbp;
+  calls[n++] = (void *)(uintptr_t)at->__rip;
+#endif
+  for (uintptr_t next; n < 64 && frame && !(frame % 16); frame = next) {
+    next = *(uintptr_t *)frame;
+    calls[n++] = ((void **)frame)[1];
+    if (next <= frame || next - frame > 1 << 20) break;
+  }
+  backtrace_symbols_fd(calls, n, 2);
+}
+static void says_where(int sig, siginfo_t *what, void *context) {
+  char line[600];
+  const char *waits = atomic_load(&g_awaited);
+  signal(sig, SIG_DFL); /* behind this it happens again, and ends the program as it always would */
+  alarm(5);             /* and so does one that cannot even say this */
+  int n = snprintf(line, sizeof line, "[%s] %s: signal %d at %p in process %d of %d%s%s\n", g_name, atomic_load(&g_test), sig, what->si_addr, (int)getpid(), (int)getppid(), waits ? ", which waited last for " : "", waits ? waits : "");
+  if (write(2, line, n < (int)sizeof line ? (size_t)n : sizeof line - 1) < 0) {}
+  says_calls(&((ucontext_t *)context)->uc_mcontext->__ss);
+  if (sig != SIGALRM) return;
+  thread_act_array_t all;
+  mach_msg_type_number_t threads;
+  if (task_threads(mach_task_self(), &all, &threads) != KERN_SUCCESS) threads = 0;
+  for (mach_msg_type_number_t i = 0; i < threads; i++) {
+    its_regs its;
+    mach_msg_type_number_t size = SO_MANY_REGS;
+    if (all[i] == pthread_mach_thread_np(pthread_self()) || thread_get_state(all[i], ITS_REGS, (thread_state_t)&its, &size) != KERN_SUCCESS) continue;
+    if (write(2, "beside it:\n", 11) < 0) {}
+    says_calls(&its);
+  }
+  raise(sig);
 }
 #endif
+static void begins_now(const char *what) { /* the last one that a red program said the C suite repeats */
+  if (getenv("SHOW")) fprintf(stderr, "%8lld ms [%s] %s\n", (long long)(now_us() / 1000 % 10000000), g_name, what);
+}
 static void test_begins(const char *test) {
   atomic_store(&g_test, test);
   atomic_store(&g_awaited, NULL);
   atomic_store(&g_seconds, 61);
-  if (getenv("SHOW")) fprintf(stderr, "%8lld ms [%s] %s\n", (long long)(now_us() / 1000 % 10000000), g_name, test);
+  begins_now(test);
 }
 /* PION_AIO_TEST=test_fiber_mix, for whoever works on that one: only tests with this in their call, as it stands there, and all that they call. */
 static int g_ran, g_within;
@@ -972,7 +1013,7 @@ static _Thread_local int t_forks; /* this one does, by `forks` */
 static void amid_fork(void) {
   if (g_amid_fork) g_amid_fork();
   if (!t_forks) return;
-#if defined(__SANITIZE_ADDRESS__) && defined(__linux__)
+#ifdef __SANITIZE_ADDRESS__
   /* `stall_watch` wakes by the clock, and may have had a thread begin since the look before. From here on it comes first to a lock that this one has. */
   for (int i = 0; i < 1000 && !others_sleep(); i++) poll(NULL, 0, 1);
 #endif
@@ -5295,9 +5336,12 @@ int main(int argc, char **argv) {
   SetUnhandledExceptionFilter(says_where);
   leave_out_ws2();
 #endif
-#if defined(__APPLE__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
-  struct sigaction tells = {.sa_sigaction = says_where, .sa_flags = SA_SIGINFO | SA_ONSTACK};
+#if defined(__APPLE__) && !defined(__SANITIZE_THREAD__)
+  struct sigaction tells = {.sa_sigaction = says_where, .sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER};
+  CHECK(!sigaction(SIGALRM, &tells, NULL));
+#ifndef __SANITIZE_ADDRESS__ /* that says it by itself */
   CHECK(!sigaction(SIGSEGV, &tells, NULL));
+#endif
 #endif
 #ifndef _WIN32
   CHECK(!pthread_atfork(amid_fork, NULL, is_child)); /* before the library does that: so the first one comes behind it, and the last one in front of it */

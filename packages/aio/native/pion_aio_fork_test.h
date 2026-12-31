@@ -360,7 +360,7 @@ static int forks_there(int64_t io, int open) {
   child = TSAN ? 0 : forks(); /* what it does there can the child of the child, too */
   g_worn = 0;
   if (child) child_does(child, NULL);
-  else alarm(20);
+  else alarm(18); /* before that of its parent, which then says that it was this one who stood still */
   int raw, as_task = g_lone.who > A_THREAD && (g_lone.who != OUTSIDE_OF_IT || g_mode != PION_AIO_FIBERS); /* a thread for each task is the task's there, too */
   char x;
   chan *c = CHAN(1);
@@ -453,6 +453,9 @@ static void test_fork_alone(int32_t mode, int32_t cores) {
   for (int who = 0; who < WHO_FORKS; who++) {
     pthread_t t;
     if ((who == ONE_HELD || (who == INSIDE_ANOTHER && g_mode == PION_AIO_FIBERS)) && !(mode == PION_AIO_AUTO && cores == 1)) continue;
+    char is[80];
+    snprintf(is, sizeof is, "test_fork_alone: mode %d, %d cores, who %d", mode, cores, who);
+    begins_now(is);
     g_lone.who = who;
     g_lone.m = g_lone.its = (lock){.mu = PTHREAD_MUTEX_INITIALIZER};
     g_lone.over = g_lone.begun = 0;

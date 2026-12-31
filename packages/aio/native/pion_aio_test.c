@@ -58,6 +58,14 @@
 #define OWN_ERRNO errno
 #endif
 #include "pion_aio_sanitize.h"
+/* As in `pion_aio.c`. */
+#ifdef PION_AIO_NO_FIBERS
+#elif ((defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))) || (defined(_WIN32) && defined(__x86_64__))
+#define FIBERS 1
+#endif
+#ifndef FIBERS
+#pragma GCC diagnostic ignored "-Wunused-function" /* what only the tests of `Fibers` use */
+#endif
 
 /* So many rounds, or so few with a sanitizer. The plain build has to meet a rare moment, so its rounds are many. A sanitizer tells of
  * what two threads share, or of memory that is gone, whenever a round comes by there at all, and takes several times as long for it. */
@@ -130,7 +138,7 @@ static int g_ringless; /* `PION_AIO_FIBERS` has an epoll set here, since io_urin
     if (g_ != w_) { fprintf(stderr, "%s:%d [%s]: %s is %lld, not %lld (last refused: %s)\n", __FILE__, __LINE__, g_name, #got, g_, w_, pion_aio_test_why()); test_failed(); } \
   } while (0)
 /* A handle, or it says which error came in its place. */
-#define IS_OPEN(h) IS((h) > 0 ? 0 : (h), 0)
+#define IS_OPEN(h) IS((h) > 0 ? 0 : (h) ? (h) : -1, 0)
 
 #ifdef _WIN32
 static void nap(int ms) {
@@ -272,8 +280,6 @@ static _Thread_local void *t_frozen;
 /* The runtime calls a drop function in the middle of what it does as the last count goes (`SPEC.md` of Pion, `pion_alloc`): so nothing is made in there, no other
  * task goes on at that thread, and its own goes to no other one (`pion_prof_stack_switch`). It may hold up its thread. */
 static _Thread_local int32_t t_releases; /* so many this one is in the middle of */
-static _Atomic int g_says_release = 1; /* 0: an older runtime, which does not say */
-static _Atomic int g_held_up; /* so many times a thread began to wait there */
 static __attribute__((noinline)) void release_by(void (*f)(void *), void *o) { t_releases++; f(o); t_releases--; }
 void pion_enter_mt(void) { CHECK(!t_releases); t_enters++; }
 static void *_Atomic g_slowly; /* what is done with the counts of this closure takes long (`test_kept_first`) */
@@ -1172,11 +1178,17 @@ static void has_room(int64_t io, int64_t f, char *a) {
     IS(atomic_load(&g_rooms), 1);
   }
 #ifdef __linux__
-  /* Where there is no memory for that it says so, but asks twice: the library itself may have had some to give back (`test_rings_give_way`). */
+  /* Where there is no memory for that it says so, but asks twice: the library itself may have had some to give back (`test_rings_give_way`).
+   * Without `Fibers` it never has. */
+#ifdef FIBERS
+  enum { ASKS = 2 };
+#else
+  enum { ASKS = 1 };
+#endif
   atomic_store(&g_room_from, APART);
   for (int times = 2; times; times--) {
     pion_aio_test_refuse_apart(ENOMEM, times);
-    IS(pion_aio_read_at(io, f, 0, a, 4096), times == 2 ? -ENOMEM : 13);
+    IS(pion_aio_read_at(io, f, 0, a, 4096), times < ASKS ? 13 : -ENOMEM);
   }
   pion_aio_test_on_room(NULL);
   /* What it took it gives back each time, also what it had when it was refused. A thread that is new to `malloc` takes much at once, so the smallest of three counts. */
@@ -1185,7 +1197,7 @@ static void has_room(int64_t io, int64_t f, char *a) {
   for (int i = 0; i < 3; i++) {
     long had = mapped_pages();
     for (int k = 0; k < 16; k++) {
-      pion_aio_test_refuse_apart(ENOMEM, 1);
+      pion_aio_test_refuse_apart(ENOMEM, ASKS - 1);
       IS(pion_aio_read_at(io, f, 0, much, 1 << 20), 13);
     }
     int64_t more = mapped_pages() - had;
@@ -4106,7 +4118,7 @@ static void test_large_pages(int64_t io) {
 
 #include "pion_aio_names_test.h"
 #include "pion_aio_send_test.h"
-#if ((defined(__linux__) || defined(__APPLE__)) && (defined(__x86_64__) || defined(__aarch64__))) || (defined(_WIN32) && defined(__x86_64__))
+#ifdef FIBERS
 #include "pion_aio_fiber_test.h"
 #include "pion_aio_tasks_test.h"
 #ifdef __linux__
@@ -4115,7 +4127,6 @@ static void test_large_pages(int64_t io) {
 #ifndef _WIN32
 #include "pion_aio_fork_test.h"
 #endif
-#define FIBERS 1
 #endif
 #include "pion_aio_pool_test.h"
 /* Slot zero is unused and the Io itself takes one. Opening it reserves no place in advance. */
@@ -4596,6 +4607,7 @@ static void expect_backend(int asked, int got, const char *first, const char *wh
 }
 static void say_tasks(const char *is);
 static void expect_fallback(const char *why, int32_t error, int use) {
+  (void)use;
 #if defined(__linux__) && defined(FIBERS)
   char lacks[200];
   lacks[pion_aio_why_not(PION_AIO_FIBERS, lacks, sizeof lacks - 1)] = 0;

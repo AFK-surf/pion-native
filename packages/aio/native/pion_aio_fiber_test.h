@@ -62,6 +62,8 @@ int32_t pion_mutex_try_lock(void *m, int64_t *v) {
   if (v) *v = l->v;
   return 1;
 }
+static _Atomic int g_says_release = 1; /* 0: an older runtime, which does not say when it is in the middle of a release */
+static _Atomic int g_held_up; /* so many times a thread began to wait there */
 #define MADE(type, name, ...) type __real_pion_##name(__VA_ARGS__); type __wrap_pion_##name(__VA_ARGS__); type __real_pion_##name(__VA_ARGS__)
 MADE(int64_t, mutex_lock, void *m) {
   lock *l = m;

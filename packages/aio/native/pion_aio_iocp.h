@@ -251,7 +251,7 @@ static int start_recv(int fd, uint8_t *p, int32_t len, OVERLAPPED *ov) {
  * 281,124 times, in a program without this library. From then on each call says WSAECONNABORTED, what the peer sends does not come any more,
  * and it loses what it has not read yet. So who ends that side waits for those who are inside. They are there for one call each, and that waits
  * for nothing: the system takes what there is room for, or all of an overlapped one. From `ends` on no other one goes in, since Windows gives
- * a lock to whoever asks first: one that sent without a pause had it back again and again, and a `shutdown_send` waited for 10 ms. */
+ * a lock to whoever asks first: one that sent without a pause had it back again and again, and a `shutdown_send` waited for up to 0.4 s. */
 static int send_goes_in(slot *s) { /* 0: that side ends, and the last error says so */
   if (atomic_load_explicit(&s->ends, memory_order_relaxed)) { WSASetLastError(WSAESHUTDOWN); return 0; }
   AcquireSRWLockShared(&s->out);

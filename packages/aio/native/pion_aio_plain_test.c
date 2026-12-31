@@ -43,6 +43,10 @@ static void by_that_clock(int64_t io, fjob *j, int n) {
 int main(int argc, char **argv) {
   IS(argc, 3);
   alarm(120);
+#if defined(PION_AIO_NO_FIBERS) || !(defined(__x86_64__) || defined(__aarch64__))
+  IS(pion_aio_open(PION_AIO_FIBERS, 100, 1), PION_AIO_E_UNSUPPORTED);
+  return 0; /* what follows is of tasks that are no threads */
+#endif
   const int64_t io = pion_aio_open(strcmp(argv[1], "auto") ? PION_AIO_FIBERS : PION_AIO_AUTO, 100, atoi(argv[2]));
   IS(pion_aio_backend(io), PION_AIO_FIBERS);
   for (int k = 0; k < 2 * PROGRAMS; k++) {

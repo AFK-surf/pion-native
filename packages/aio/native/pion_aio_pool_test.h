@@ -476,7 +476,7 @@ static void test_pool_closes_asleep(int32_t mode) {
   pion_aio_test_gap(NULL);
   pion_aio_test_pool_held(0, 0);
 }
-#ifndef _WIN32
+#if !defined(_WIN32) && defined(FIBERS)
 /* In the child of a `fork` none of these threads is there, nor the one that looks. There all of it begins anew, with the same `Io`. */
 static held_by g_held_there;
 static void held_up_in_child(void) {
@@ -544,12 +544,16 @@ static void test_pool(void) {
   RUN(test_pool_held_up(PION_AIO_EPOLL));
   RUN(test_pool_closes(PION_AIO_EPOLL));
   RUN(test_pool_closes_asleep(PION_AIO_EPOLL));
+#ifdef FIBERS
   if (!TSAN) RUN(test_pool_held_up_at_a_fork(PION_AIO_EPOLL)); /* it allows the child no threads */
+#endif
 #elif defined(__APPLE__)
   RUN(test_pool_held_up(PION_AIO_KQUEUE));
   RUN(test_pool_closes(PION_AIO_KQUEUE));
   RUN(test_pool_closes_asleep(PION_AIO_KQUEUE));
+#ifdef FIBERS
   if (!TSAN) RUN(test_pool_held_up_at_a_fork(PION_AIO_KQUEUE));
+#endif
 #elif defined(_WIN32)
   RUN(test_pool_held_up(PION_AIO_IOCP));
   RUN(test_pool_closes(PION_AIO_IOCP));

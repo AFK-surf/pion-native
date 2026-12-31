@@ -1,6 +1,7 @@
 ///| Audio clock, real `audio_out::AudioOut` adapter, and `FakeAudioOut` for deterministic tests.
 
 import "audio_out"
+import "ffmpeg"
 
 extern "C" fn pion_ffmpeg_player_mono_us() -> Int64
 extern "C" fn pion_ffmpeg_player_sleep_ms(ms : Int) -> Unit
@@ -112,6 +113,9 @@ struct FakeAudioState {
   mut closed : Bool
   mut flush_count : Int64
   mut records : Array[AudioWriteRecord]
+  mut wake : Option[ffmpeg::Bell]
+  mut wake_gen : Int64
+  mut want_wake : Bool
 }
 
 fn FakeAudioState::current_mono_us(self : FakeAudioState) -> Int64 {
@@ -234,8 +238,42 @@ pub fn FakeAudioOut::new(
       closed: false,
       flush_count: 0L,
       records: [],
+      wake: None,
+      wake_gen: 0L,
+      want_wake: false,
     }),
   }
+}
+
+fn FakeAudioOut::attach_bell(self : FakeAudioOut, bell : ffmpeg::Bell) -> Unit {
+  let prev = self.state.with_lock(fn(s) {
+    if !s.closed {
+      let old = s.wake
+      s.wake = Some(bell)
+      s.wake_gen = s.wake_gen + 1L
+      s.want_wake = false
+      old
+    } else {
+      None
+    }
+  })
+  if let Some(old) = prev {
+    let _ = old.ring()
+  }
+}
+
+fn FakeAudioOut::is_virtual_clock(self : FakeAudioOut) -> Bool {
+  self.state.with_lock(fn(s) { s.virtual_clock })
+}
+
+fn FakeAudioOut::buffer_us(self : FakeAudioOut) -> Int64 {
+  self.state.with_lock(fn(s) {
+    if s.sample_rate > 0 {
+      (s.buffer_frames * 1000000L) / s.sample_rate.to_int64()
+    } else {
+      0L
+    }
+  })
 }
 
 /// Advance the virtual clock by `delta_us` microseconds (for `virtual_clock = true` tests).
@@ -243,12 +281,22 @@ pub fn FakeAudioOut::advance_us(self : FakeAudioOut, delta_us : Int64) -> Unit {
   if delta_us <= 0L {
     return
   }
-  self.state.with_lock(fn(s) {
-    if s.virtual_clock {
-      s.now_us = s.now_us + delta_us
-      s.step_to(s.now_us)
+  let ring = self.state.with_lock(fn(s) {
+    if !s.virtual_clock {
+      return None
+    }
+    s.now_us = s.now_us + delta_us
+    s.step_to(s.now_us)
+    if !s.paused && (s.want_wake || (s.device_frames + s.queued_frames == 0L)) {
+      s.want_wake = false
+      s.wake
+    } else {
+      None
     }
   })
+  if let Some(b) = ring {
+    let _ = b.ring()
+  }
 }
 
 /// Current monotonic time seen by this fake device.
@@ -301,8 +349,10 @@ fn read_f32_le(b : Bytes, off : Int) -> Float {
 /// Write interleaved f32 PCM bytes, returning the number of frames accepted.
 pub fn FakeAudioOut::write_f32_bytes(self : FakeAudioOut, pcm : Bytes, timeout_ms : Int = 0) -> Result[Int, String] {
   let deadline = mono_us() + timeout_ms.max(0).to_int64() * 1000L
+  let mut heard = 0L
+  let mut wake_gen = 0L
   while true {
-    let res : Result[Option[Int], String] = self.state.with_lock(fn(s) {
+    let res : Result[(Option[Int], Option[ffmpeg::Bell], Int64, Bool), String] = self.state.with_lock(fn(s) {
       if s.closed {
         return Err("audio output closed")
       }
@@ -314,11 +364,12 @@ pub fn FakeAudioOut::write_f32_bytes(self : FakeAudioOut, pcm : Bytes, timeout_m
       }
       let nframes = pcm.length() / frame_bytes
       if nframes == 0 {
-        return Ok(Some(0))
+        return Ok((Some(0), None, 0L, false))
       }
       let space = (s.buffer_frames - s.queued_frames).max(0L).to_int()
       if space <= 0 {
-        return Ok(None)
+        s.want_wake = true
+        return Ok((None, s.wake, s.wake_gen, s.virtual_clock))
       }
       let take = nframes.min(space)
       let start_f = s.written_frames
@@ -352,16 +403,35 @@ pub fn FakeAudioOut::write_f32_bytes(self : FakeAudioOut, pcm : Bytes, timeout_m
           peak: peak,
         })
       }
-      Ok(Some(take))
+      Ok((Some(take), None, 0L, false))
     })
     match res {
       Err(e) => return Err(e)
-      Ok(Some(n)) => return Ok(n)
-      Ok(None) => {
+      Ok((Some(n), _, _, _)) => return Ok(n)
+      Ok((None, wake, gen, is_virtual)) => {
         if timeout_ms <= 0 || mono_us() >= deadline {
           return Ok(0)
         }
-        unsafe { pion_ffmpeg_player_sleep_ms(2) }
+        match wake {
+          Some(b) => {
+            if gen != wake_gen {
+              wake_gen = gen
+              heard = 0L
+            }
+            let rem_ms = ((deadline - mono_us() + 999L) / 1000L).max(1L)
+            let wait_ms = if is_virtual { rem_ms } else { rem_ms.min(2L) }
+            match b.wait(heard, Some(wait_ms)) {
+              Some(h) => heard = h
+              None => {
+                if self.state.with_lock(fn(s) { s.closed }) {
+                  return Err("audio output closed")
+                }
+                unsafe { pion_ffmpeg_player_sleep_ms(2) }
+              }
+            }
+          }
+          None => unsafe { pion_ffmpeg_player_sleep_ms(2) }
+        }
       }
     }
   }
@@ -398,18 +468,28 @@ pub fn FakeAudioOut::clock(self : FakeAudioOut) -> Result[AudioClock, String] {
 }
 
 pub fn FakeAudioOut::set_paused(self : FakeAudioOut, paused : Bool) -> Result[Unit, String] {
-  self.state.with_lock(fn(s) {
+  let ring = self.state.with_lock(fn(s) {
     if s.closed {
       return Err("audio output closed")
     }
     let now = s.current_mono_us()
     s.step_to(now)
+    let was_paused = s.paused
     s.paused = paused
     if paused {
       s.was_advancing = false
+      Ok(None)
+    } else if was_paused && s.want_wake {
+      s.want_wake = false
+      Ok(s.wake)
+    } else {
+      Ok(None)
     }
-    Ok(())
-  })
+  })?
+  if let Some(b) = ring {
+    let _ = b.ring()
+  }
+  Ok(())
 }
 
 pub fn FakeAudioOut::set_volume(self : FakeAudioOut, volume : Float) -> Result[Unit, String] {
@@ -425,7 +505,7 @@ pub fn FakeAudioOut::set_volume(self : FakeAudioOut, volume : Float) -> Result[U
 /// Discard ring-buffered frames (frames already handed to the device still finish playing).
 /// `written_frames` never resets.
 pub fn FakeAudioOut::flush(self : FakeAudioOut) -> Result[Unit, String] {
-  self.state.with_lock(fn(s) {
+  let ring = self.state.with_lock(fn(s) {
     if s.closed {
       return Err("audio output closed")
     }
@@ -438,8 +518,13 @@ pub fn FakeAudioOut::flush(self : FakeAudioOut) -> Result[Unit, String] {
       s.position_frames = s.post_flush_base
     }
     s.flush_count = s.flush_count + 1L
-    Ok(())
-  })
+    s.want_wake = false
+    Ok(s.wake)
+  })?
+  if let Some(b) = ring {
+    let _ = b.ring()
+  }
+  Ok(())
 }
 
 /// Wait until all frames written so far have sounded.
@@ -451,14 +536,20 @@ pub fn FakeAudioOut::drain(self : FakeAudioOut, timeout_ms : Int) -> Result[Bool
     Ok(s.written_frames)
   })?
   let deadline = mono_us() + timeout_ms.max(0).to_int64() * 1000L
+  let mut heard = 0L
+  let mut wake_gen = 0L
   while true {
-    let done = self.state.with_lock(fn(s) {
+    let (done, wake, gen, is_virtual) = self.state.with_lock(fn(s) {
       if s.closed {
         return Err("audio output closed")
       }
       let now = s.current_mono_us()
       s.step_to(now)
-      Ok(s.position_frames >= target || (s.device_frames == 0L && s.queued_frames == 0L))
+      let is_done = s.position_frames >= target || (s.device_frames == 0L && s.queued_frames == 0L)
+      if !is_done {
+        s.want_wake = true
+      }
+      Ok((is_done, s.wake, s.wake_gen, s.virtual_clock))
     })?
     if done {
       return Ok(true)
@@ -466,17 +557,43 @@ pub fn FakeAudioOut::drain(self : FakeAudioOut, timeout_ms : Int) -> Result[Bool
     if timeout_ms <= 0 || mono_us() >= deadline {
       return Ok(false)
     }
-    unsafe { pion_ffmpeg_player_sleep_ms(2) }
+    match wake {
+      Some(b) => {
+        if gen != wake_gen {
+          wake_gen = gen
+          heard = 0L
+        }
+        let rem_ms = ((deadline - mono_us() + 999L) / 1000L).max(1L)
+        let wait_ms = if is_virtual { rem_ms } else { rem_ms.min(2L) }
+        match b.wait(heard, Some(wait_ms)) {
+          Some(h) => heard = h
+          None => {
+            if self.state.with_lock(fn(s) { s.closed }) {
+              return Err("audio output closed")
+            }
+            unsafe { pion_ffmpeg_player_sleep_ms(2) }
+          }
+        }
+      }
+      None => unsafe { pion_ffmpeg_player_sleep_ms(2) }
+    }
   }
   Ok(false)
 }
 
 pub fn FakeAudioOut::close(self : FakeAudioOut) -> Unit {
-  self.state.with_lock(fn(s) {
+  let ring = self.state.with_lock(fn(s) {
     s.closed = true
     s.queued_frames = 0L
     s.device_frames = 0L
+    s.want_wake = false
+    let b = s.wake
+    s.wake = None
+    b
   })
+  if let Some(b) = ring {
+    let _ = b.ring()
+  }
 }
 
 /// Internal audio output abstraction: real `audio_out::AudioOut`, deterministic `FakeAudioOut`,
@@ -485,6 +602,13 @@ enum AudioSink {
   Real(audio_out::AudioOut)
   Fake(FakeAudioOut)
   Silent
+}
+
+fn AudioSink::attach_bell(self : AudioSink, bell : ffmpeg::Bell) -> Unit {
+  match self {
+    Fake(f) => f.attach_bell(bell)
+    Real(_) | Silent => ()
+  }
 }
 
 fn AudioSink::now_us(self : AudioSink) -> Int64 {

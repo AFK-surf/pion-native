@@ -135,6 +135,14 @@ static int32_t answer_of(const asked *q) {
  * to set it takes three calls. */
 #define FINE 1000000000 /* ns */
 #define LOOK_UP 5000    /* ms: should a wake have failed for want of memory, the thread sees it then */
+#ifdef PION_AIO_TESTING
+static _Atomic int32_t g_look_up = LOOK_UP;
+AS_WIDE(LOOK_UP, g_look_up);
+void pion_aio_test_look_up(int32_t ms) { atomic_store(&g_look_up, ms ? ms : LOOK_UP); }
+#define LOOKS_UP() atomic_load(&g_look_up)
+#else
+#define LOOKS_UP() LOOK_UP
+#endif
 static int fine_begin(ring *r) {
   if (!r->timer) {
     if (r->coarse || !g_win.packet || !g_win.bind || !g_win.unbind) return 0;
@@ -166,7 +174,8 @@ static void ring_ask(sched *s, int64_t wait) {
   UNASK(s, 0);
   if (has_enough(s)) return;
   wait = timer_wait(s, wait);
-  int64_t ms = wait >= LOOK_UP * INT64_C(1000000) || (wait && wait <= FINE && fine_set(r, wait)) ? LOOK_UP : (wait + 999999) / 1000000;
+  const int32_t most = LOOKS_UP();
+  int64_t ms = wait >= most * INT64_C(1000000) || (wait && wait <= FINE && fine_set(r, wait)) ? most : (wait + 999999) / 1000000;
   if (wait) falls_asleep(s);
   DWORD e = port_ask(r, got, TURN, &n, (DWORD)ms);
   if (wait) wakes_up(s);

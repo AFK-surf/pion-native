@@ -59,7 +59,7 @@ typedef struct {
 typedef struct {
   HANDLE port;
   struct home *home;          /* it, for the sockets that tell it of themselves. NULL: this system has none that do */
-  int32_t nwants;
+  int32_t nwants, anew;       /* anew: one of them had a home before, or was refused, so the system may refuse it */
   _Atomic int32_t rung;       /* a packet that wakes the thread is on its way */
   int32_t flying;             /* so many questions the system still has, also those that nobody waits for any more */
   asked *spare;

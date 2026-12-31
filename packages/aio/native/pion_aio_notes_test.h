@@ -1,6 +1,6 @@
 /* Windows: who tells a thread of its sockets, these themselves (`pion_aio_fiber_notes.h`) or AFD. A part of
  * `pion_aio_fiber_test.h`. */
-enum { NOTES_TOLD, NOTES_ASKED, NOTES_HOMES, NOTES_REFUSED, NOTES_LEAVE, HOMES_THERE }; /* `pion_aio_test_noted` */
+enum { NOTES_TOLD, NOTES_ASKED, NOTES_HOMES, NOTES_REFUSED, NOTES_LEAVE, HOMES_THERE, NOTES_LATE }; /* `pion_aio_test_noted` */
 static int64_t noted(int32_t what) { return pion_aio_test_noted(what); }
 static int32_t g_by_afd;
 /* As on a Windows before 11 and Server 2022. */
@@ -48,7 +48,7 @@ typedef struct { int64_t io, c; int raw, quiet, told; fjob *there; } moving;
 static void *becomes_home(void *p) {
   const moving *m = p;
   IS(pion_aio_group_enter(m->io), 0);
-  int64_t asked = noted(NOTES_ASKED), homes = noted(NOTES_HOMES), leave = noted(NOTES_LEAVE);
+  int64_t asked = noted(NOTES_ASKED), homes = noted(NOTES_HOMES), leave = noted(NOTES_LEAVE), late = noted(NOTES_LATE);
   hear(m->io, m->c, m->raw, 2);
   IS(noted(NOTES_ASKED) - asked, 2);
   IS(noted(NOTES_LEAVE), leave);
@@ -57,11 +57,12 @@ static void *becomes_home(void *p) {
     hear(m->io, m->c, m->raw, 1);
   }
   IS(noted(NOTES_LEAVE) - leave, 1);
+  late = noted(NOTES_LATE) - late; /* did a byte come just as the other thread let go of it, the system may have refused it now: that one asked AFD, and so does the next */
   asked = noted(NOTES_ASKED);
   int64_t told = noted(NOTES_TOLD);
   hear(m->io, m->c, m->raw, 10);
-  IS(noted(NOTES_ASKED), asked);
-  IS(noted(NOTES_TOLD) - told, 10);
+  IS(noted(NOTES_ASKED) - asked, late);
+  IS(noted(NOTES_TOLD) - told, 10 - late);
   IS(put(m->quiet, "x", 1), 1);
   pion_aio_group_exit();
   return p;
@@ -362,7 +363,8 @@ static void test_notes_back(int64_t io, int told) {
   hang_up(m.raw);
   hang_up(m.quiet);
 }
-/* The system refuses all that it is told of at once for the sake of one. The others are told of all the same, and that one asks AFD. */
+/* The system refuses all that it is told of at once for the sake of one. The others are told of all the same, and that one asks AFD, as
+ * does the next wait there. The third has a home. */
 static void test_notes_refused(int64_t io) {
   enum { N = 3 };
   int raw[N];
@@ -377,11 +379,215 @@ static void test_notes_refused(int64_t io) {
   g_refused++;
   int64_t asked = noted(NOTES_ASKED), told = noted(NOTES_TOLD);
   for (int i = 0; i < N; i++) hear(io, c[i], raw[i], 5);
-  IS(noted(NOTES_ASKED) - asked, 5);
-  IS(noted(NOTES_TOLD) - told, 5 * (N - 1));
+  IS(noted(NOTES_ASKED) - asked, 1);
+  IS(noted(NOTES_TOLD) - told, 5 * N - 1);
   pion_aio_group_exit();
   for (int i = 0; i < N; i++) { pion_aio_close(io, c[i]); hang_up(raw[i]); }
   pion_aio_close(io, l);
+}
+/* The system itself refuses a socket that another port has, here one of this test's own, with the error that it also gives right behind the
+ * packet that says that a note is gone. Each time that holds for this wait and the next one, however often others waited there before the
+ * first time: a thread had just been asked to let go of the socket. Once the test's port has let go of it, its own thread tells of it again. */
+static DWORD at_own_port(HANDLE port, int64_t c, UINT8 op) {
+  struct { SOCKET socket; void *key; UINT16 events; UINT8 op, trigger; DWORD result; } x = {(SOCKET)pion_aio_test_fd(c), NULL, op == 1, op, op == 1 ? 5 : 0, 0};
+  DWORD(WINAPI *notify)(HANDLE, UINT32, void *, UINT32, ULONG, OVERLAPPED_ENTRY *, UINT32 *);
+  FARPROC f = GetProcAddress(GetModuleHandleW(L"ws2_32.dll"), "ProcessSocketNotifications");
+  memcpy(&notify, &f, sizeof f);
+  DWORD e = notify(port, 1, &x, 0, 0, NULL, NULL);
+  return e && e != WAIT_TIMEOUT ? e : x.result;
+}
+static void own_port_ends(HANDLE port, int64_t c) {
+  OVERLAPPED_ENTRY got = {0};
+  IS(at_own_port(port, c, 4), 0);
+  for (ULONG n; !(got.dwNumberOfBytesTransferred & 0x80 /* NOTE_GONE */);) CHECK(GetQueuedCompletionStatusEx(port, &got, 1, &n, 60000, FALSE));
+  CloseHandle(port);
+}
+/* The call that tells the system of a socket is the one that waits, too, and says only as it comes back that the socket was refused. So where that
+ * may be it does not wait, though its thread has nothing else to do: else the byte would lie there until the thread looks up, after 5 s in the
+ * library and never here. How often the thread asked its port meanwhile. */
+typedef struct { int raw; int64_t waits; } byte_later;
+static int64_t all_waits(void) { return noted(NOTES_TOLD) + noted(NOTES_ASKED); }
+static void *a_byte_comes(void *p) {
+  const byte_later *l = p;
+  UNTIL(all_waits() > l->waits);
+  usleep(20000); /* it sleeps by now, as a rule */
+  IS(put(l->raw, "x", 1), 1);
+  return p;
+}
+static int32_t hears_at_once(int64_t io, int64_t c, int raw) {
+  byte_later l = {raw, all_waits()};
+  int32_t shown, asks = pion_aio_test_asks(&shown);
+  pthread_t t;
+  char x;
+  pion_aio_test_look_up(INT32_MAX);
+  CHECK(!pthread_create(&t, NULL, a_byte_comes, &l));
+  IS(pion_aio_recv(io, c, &x, 1, -1), 1);
+  pion_aio_test_look_up(0);
+  asks = pion_aio_test_asks(&shown) - asks;
+  CHECK(asks < 10); /* and it slept meanwhile */
+  CHECK(!pthread_join(t, NULL));
+  return asks;
+}
+typedef struct { fjob j; moving m; } asker;
+static void *waits_thrice(void *p) {
+  const moving *m = p;
+  char x;
+  int64_t leave = noted(NOTES_LEAVE);
+  IS(pion_aio_group_enter(m->io), 0);
+  for (int i = 0; i < 3; i++) IS(pion_aio_recv(m->io, m->c, &x, 1, 1), PION_AIO_E_TIMED_OUT);
+  pion_aio_group_exit();
+  IS(noted(NOTES_LEAVE) - leave, 1);
+  return p;
+}
+static void has_it_asked(fjob *j) { /* its thread does nothing else meanwhile, so the system has not heard yet that somebody waits there */
+  pthread_t t;
+  CHECK(!pthread_create(&t, NULL, waits_thrice, &((asker *)(void *)j)->m) && !pthread_join(t, NULL));
+}
+static void test_notes_taken(int64_t io) {
+  int raw;
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), c = pair(io, l, &raw), refused = noted(NOTES_REFUSED);
+  HANDLE port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+  IS(at_own_port(port, c, 1), 0);
+  fjob first = {.f = hears_one, .io = io, .a = c};
+  asker next = {.j = {.f = has_it_asked, .io = io}, .m = {.io = io, .c = c}};
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&first);
+  fgo(&next.j);
+  while (noted(NOTES_REFUSED) == refused) IS(pion_aio_sleep(io, 1), 0);
+  IS(put(raw, "x", 1), 1);
+  while (!first.got) IS(pion_aio_sleep(io, 1), 0);
+  IS(first.got, 1);
+  for (int i = 0; i < 5; i++) hears_at_once(io, c, raw);
+  IS(noted(NOTES_REFUSED) - refused, 3);
+  g_refused += 3;
+  own_port_ends(port, c);
+  int64_t asked = noted(NOTES_ASKED);
+  hear(io, c, raw, 3);
+  IS(noted(NOTES_ASKED), asked);
+  pion_aio_group_exit();
+  pion_aio_close(io, c);
+  pion_aio_close(io, l);
+  hang_up(raw);
+}
+/* As soon as a refused socket has no home another thread may be the next one, before the first has told its own tasks that waited there. It
+ * tells those alone, and whoever waits at the new home goes on waiting. */
+static struct { int64_t io, c; HANDLE port; pthread_t t; _Atomic int step; } g_next;
+static void *next_home(void *p) {
+  char x;
+  IS(pion_aio_group_enter(g_next.io), 0);
+  for (int i = 0; i < 2; i++) IS(pion_aio_recv(g_next.io, g_next.c, &x, 1, 1), PION_AIO_E_TIMED_OUT);
+  own_port_ends(g_next.port, g_next.c);
+  int64_t told = noted(NOTES_TOLD);
+  fjob j = {.f = hears_one, .io = g_next.io, .a = g_next.c};
+  fgo(&j);
+  waits_noted(g_next.io);
+  atomic_store(&g_next.step, 2);
+  pion_aio_group_exit();
+  IS(j.got, 1);
+  IS(noted(NOTES_TOLD) - told, 1);
+  return p;
+}
+static void comes_next(int32_t at) {
+  int none = 0;
+  if (at != 52 || !atomic_compare_exchange_strong(&g_next.step, &none, 1)) return;
+  CHECK(!pthread_create(&g_next.t, NULL, next_home, NULL));
+  UNTIL(atomic_load(&g_next.step) == 2);
+}
+static void test_notes_next(int64_t io) {
+  int raw;
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), c = pair(io, l, &raw);
+  g_next.io = io;
+  g_next.c = c;
+  g_next.port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+  atomic_store(&g_next.step, 0);
+  IS(at_own_port(g_next.port, c, 1), 0);
+  fjob j = {.f = hears_one, .io = io, .a = c};
+  pion_aio_test_gap(comes_next);
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&j);
+  while (atomic_load(&g_next.step) < 2) IS(pion_aio_sleep(io, 1), 0);
+  pion_aio_test_gap(NULL);
+  g_refused++;
+  IS(put(raw, "xy", 2), 2); /* a byte for each */
+  pion_aio_group_exit();
+  IS(j.got, 1);
+  CHECK(!pthread_join(g_next.t, NULL));
+  pion_aio_close(io, c);
+  pion_aio_close(io, l);
+  hang_up(raw);
+}
+/* A socket has another home, and right behind the packet that says that its last note is gone the system refuses it: here a port of this test's own
+ * takes it just then. That is noticed at once, whether the first home let go of it (`alive`) or its thread is over. Once the system took the socket
+ * the call that tells of it waits again. */
+static struct { int64_t c, homes; HANDLE port; } g_other;
+static void takes_it(int32_t at) {
+  int64_t c = g_other.c;
+  if (at != 12 || !c || noted(NOTES_HOMES) == g_other.homes) return;
+  g_other.c = 0;
+  UNTIL(!at_own_port(g_other.port, c, 1)); /* for a moment the system may refuse it to this port as well */
+}
+static void *next_is_refused(void *p) {
+  const moving *m = p;
+  int64_t late = noted(NOTES_LATE);
+  IS(pion_aio_group_enter(m->io), 0);
+  g_other.port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 0);
+  g_other.homes = noted(NOTES_HOMES);
+  g_other.c = m->c;
+  pion_aio_test_gap(takes_it);
+  while (g_other.c) hears_at_once(m->io, m->c, m->raw);
+  pion_aio_test_gap(NULL);
+  CHECK(noted(NOTES_LATE) > late);
+  own_port_ends(g_other.port, m->c);
+  int32_t asks = 99;
+  for (int i = 0; i < 6; i++) { /* the first one asks AFD, the second one has a home again, and from then on the system is known to take it */
+    int32_t n = hears_at_once(m->io, m->c, m->raw);
+    if (i > 1 && n < asks) asks = n;
+  }
+  IS(asks, 1);
+  IS(put(m->quiet, "x", 1), 1);
+  pion_aio_group_exit();
+  return p;
+}
+static void test_notes_at_once(int64_t io, int alive) {
+  moving m = {.io = io};
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), quiet = pair(io, l, &m.quiet);
+  m.c = pair(io, l, &m.raw);
+  fjob sleeps = {.f = hears_one, .io = io, .a = quiet};
+  pthread_t t;
+  IS(pion_aio_group_enter(io), 0);
+  hear(io, m.c, m.raw, 1);
+  if (alive) { fgo(&sleeps); waits_noted(io); }
+  else pion_aio_group_exit();
+  CHECK(!pthread_create(&t, NULL, next_is_refused, &m));
+  if (alive) pion_aio_group_exit();
+  CHECK(!pthread_join(t, NULL));
+  IS(sleeps.got, alive);
+  pion_aio_close(io, m.c);
+  pion_aio_close(io, quiet);
+  pion_aio_close(io, l);
+  hang_up(m.raw);
+  hang_up(m.quiet);
+}
+/* Whoever waits for room where the socket is refused goes on, too, and asks AFD. */
+static void test_notes_refused_both(int64_t io) {
+  static char some[1 << 16];
+  int raw;
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0), c = pair(io, l, &raw), refused = noted(NOTES_REFUSED);
+  fjob j[2] = {{.f = waits_room, .io = io, .a = c, .got = 99}, {.f = hears_one, .io = io, .a = c}};
+  no_wait(raw);
+  IS(pion_aio_group_enter(io), 0);
+  pion_aio_test_spoil_note();
+  for (int i = 0; i < 2; i++) fgo(&j[i]);
+  while (noted(NOTES_REFUSED) == refused) IS(pion_aio_sleep(io, 1), 0);
+  g_refused++;
+  while (j[0].got == 99) if (get(raw, some, sizeof some) < 0) IS(pion_aio_sleep(io, 1), 0);
+  IS(put(raw, "x", 1), 1);
+  pion_aio_group_exit();
+  IS(j[0].got, 0);
+  IS(j[1].got, 1);
+  pion_aio_close(io, c);
+  pion_aio_close(io, l);
+  hang_up(raw);
 }
 /* A wait is over before the system has heard of it, and its socket closed: it must not hear of that one any more. */
 static void closes_that(fjob *j) {
@@ -533,13 +739,13 @@ static void test_notes_by_chance(int64_t io, int tasks) { /* so many in each thr
   for (int i = 0; i < 3; i++) CHECK(!pthread_create(&t[i], NULL, many_wait, (void *)(uintptr_t)(x + (unsigned)i)));
   many_wait((void *)(uintptr_t)(x + 3));
   for (int i = 0; i < 3; i++) CHECK(!pthread_join(t[i], NULL));
-  if (getenv("SHOW")) fprintf(stderr, "%d closed; so far %lld told, %lld asked, %lld homes, %lld times to leave\n", atomic_load(&g_sockets.first), (long long)noted(NOTES_TOLD), (long long)noted(NOTES_ASKED), (long long)noted(NOTES_HOMES), (long long)noted(NOTES_LEAVE));
+  if (getenv("SHOW")) fprintf(stderr, "%d closed; so far %lld told, %lld asked, %lld homes, %lld times to leave, %lld refused right behind that\n", atomic_load(&g_sockets.first), (long long)noted(NOTES_TOLD), (long long)noted(NOTES_ASKED), (long long)noted(NOTES_HOMES), (long long)noted(NOTES_LEAVE), (long long)noted(NOTES_LATE));
   for (int i = 0; i < IN_ROW; i++) { pion_aio_close(io, g_sockets.c[i]); hang_up(g_sockets.raw[i]); }
   pion_aio_close(io, l);
   IS(noted(NOTES_REFUSED), g_refused);
 }
-/* The system has refused nothing but what a test saw to. And whichever thread is over, its port was closed with the last socket that had
- * it for its home. */
+/* The system has refused nothing but what a test saw to, or right behind a note that was gone (`NOTES_LATE`). And whichever thread is over,
+ * its port was closed with the last socket that had it for its home. */
 static void test_notes_over(void) {
   IS(noted(NOTES_REFUSED), g_refused);
   UNTIL(!noted(HOMES_THERE));
@@ -562,6 +768,11 @@ static void test_notes(int64_t io) {
   RUN(test_notes_back(io, 0));
   RUN(test_notes_back(io, 1));
   RUN(test_notes_refused(io));
+  RUN(test_notes_taken(io));
+  RUN(test_notes_next(io));
+  RUN(test_notes_at_once(io, 0));
+  RUN(test_notes_at_once(io, 1));
+  RUN(test_notes_refused_both(io));
   RUN(test_notes_by_chance(io, 1));
   RUN(test_notes_by_chance(io, 5));
 }

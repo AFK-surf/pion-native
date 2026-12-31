@@ -235,10 +235,12 @@ void pion_aio_test_on_full(void (*f)(void));
 int32_t pion_aio_test_asked(int32_t lost); /* Windows: so many questions of this thread's tasks the system still has, or (1) so many got lost for good */
 void pion_aio_test_no_notes(int32_t yes); /* Windows: sockets get no `home`, as before Windows 11 and Server 2022 */
 /* Windows: so many waits that a port was told of (0), or that asked AFD though there are notes (1); so many sockets that got a
- * `home` (2), were refused (3) or are to leave theirs (4); so many homes there are (5). */
+ * `home` (2), were refused (3) or are to leave theirs (4); so many homes there are (5); so many refusals that do not count
+ * among those of (3), since the system had only just said that the last note of the socket is gone (6). */
 int64_t pion_aio_test_noted(int32_t what);
 void pion_aio_test_note(int64_t handle, int32_t events); /* Windows: this thread finds a packet that says this of a socket, now */
 void pion_aio_test_spoil_note(void); /* Windows: a thread names a socket next that there is not, to be told of it */
+void pion_aio_test_look_up(int32_t ms); /* Windows: a thread that nobody wakes looks up after so long, 0: as in the library */
 const char *pion_aio_test_why(void);
 void pion_aio_test_on_room(void (*f)(void *, int64_t)); /* called with the pages that a direct call has taken for what it reads or writes */
 int64_t pion_aio_test_pool_ops(void); /* how many operations batches gave to threads */

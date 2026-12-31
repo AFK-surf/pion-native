@@ -342,6 +342,7 @@ typedef struct {
   /* The rest is its home's alone. */
   int32_t wanted, armed;      /* its place in `wants`, from 1 on; what the system is to tell of next */
   struct on_fd *waits[2];     /* who waits there, to read and to write: the last one */
+  int64_t let_go;             /* the handle, from the packet that says that its note is gone until the system takes a new one: it may refuse that */
 #endif
 } slot;
 /* `slot.line`, used by `pion_aio_fiber.h` and `pion_aio_send.h`. */

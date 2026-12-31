@@ -1619,8 +1619,10 @@ static int ask_file(int fd, file_says *x) {
 #endif
   return e;
 }
-/* What `close` has to do with a file of that system. `fstatfs` goes where the files are, too, so the answer is kept for each device. After an
- * `umount` the next system may get its number: one that lies on this machine never gets the answer of one that does not, nor the other way round. */
+/* What `close` has to do with a file of that system. `fstatfs` goes where the files are, too, and not only with those that are named here (CephFS asks its monitors each time):
+ * so the answer is kept for each device. After an `umount` the next system may get its number: one that says that it lies on this machine never gets the
+ * answer of one that does not say so, nor the other way round. But both kinds may come behind a `tmpfs`: before Linux 6.1 it does not say so, and Btrfs has
+ * such a number, too. With its answer a task would wait for the server, or for the disk. So that one is not kept: to ask a `tmpfs` takes no time. */
 enum { HAS_NO_DISK = 1, ASKS_THERE, HAS_ANY };
 #ifdef PION_AIO_TESTING
 enum { DEVICES = 1 }; /* so each takes the place of the one before */
@@ -1635,16 +1637,17 @@ static int closes_how(int fd, const file_says *x) {
   if (known >> 2 == dev && (known & 3)) return (int)(known & 3);
   struct statfs fs;
   int how = HAS_ANY;
+  gap(53);
   switch (fstatfs(fd, &fs) ? 0x65735546 : (uint32_t)fs.f_type) { /* that fails only where somebody else has to answer */
     case 0x01021994: how = HAS_NO_DISK; break; /* TMPFS_MAGIC */
     case 0x6969: case 0xff534d42: case 0xfe534d42: case 0x65735546: case 0x01021997: how = ASKS_THERE; /* NFS_SUPER_MAGIC, CIFS_SUPER_MAGIC, SMB2_SUPER_MAGIC, FUSE_SUPER_MAGIC, V9FS_MAGIC */
   }
-  atomic_store_explicit(at, dev << 2 | (uint64_t)how, memory_order_relaxed);
+  if (how != HAS_NO_DISK) atomic_store_explicit(at, dev << 2 | (uint64_t)how, memory_order_relaxed);
   return how;
 }
 /* Whether the system may take long to close this file, which was just opened. One on NFS, SMB, 9P or FUSE it asks the server for, and that has to have all that was written before. One that `O_TRUNC`
  * emptied ext4, XFS and Btrfs begin to write to the disk then, and `close` is back once the disk has taken all of it: half a second for 128 MiB, and up to 60 ms for 4 KiB. That there was
- * one is told by when it was made. Any other takes some µs (but see `may_drag`); one to write counts as slow where the system does not say that it lies on this machine, as `tmpfs` before Linux 6.1. */
+ * one is told by when it was made. Any other takes some µs (but see `may_drag`); one to write counts as slow where the system does not say that it lies on this machine, but for a `tmpfs`, which does so only since Linux 6.1. */
 static int closes_slowly(int fd, int write, const file_says *x) {
   const int emptied = (write & 2) && (x->btime.tv_sec != x->ctime.tv_sec || x->btime.tv_nsec != x->ctime.tv_nsec);
   if ((x->attributes_mask & HERE) && !emptied) return 0;

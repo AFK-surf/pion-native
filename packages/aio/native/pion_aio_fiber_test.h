@@ -4545,6 +4545,38 @@ static void do_go_on(fjob *j) {
     IS(pion_aio_sleep(j->io, 1), 0);
   }
 }
+#ifdef __linux__
+static _Atomic int g_asked_what;
+static void counts_questions(int32_t at) { if (at == 53) atomic_fetch_add(&g_asked_what, 1); }
+/* What a system is whoever has the files is asked, so that is done once for each: on CephFS it takes as long as to open a file. Only a `tmpfs` is asked each time. That takes no time, and
+ * with its number the next one may be a server's (`test_names_served`), or lie on a disk. */
+static void test_asked_once(int64_t io) {
+  enum { OPENED = 8 };
+  struct statfs fs;
+  char name[320];
+  int64_t f;
+  snprintf(name, sizeof name, "%s.asked", g_path);
+  int32_t len = (int32_t)strlen(name);
+  CHECK((f = pion_aio_open_file(io, name, len, 0, 3)) > 0 && !statfs(name, &fs));
+  do IS(pion_aio_write_at(io, f, 0, (const uint8_t *)"x", 1), 0);
+  while (!is_old(name) && !pion_aio_sleep(io, 1)); /* what is new needs no question where the system says that it lies here */
+  pion_aio_close_file(io, f);
+  pion_aio_test_gap(counts_questions);
+  for (int elsewhere = 0; elsewhere < 2; elsewhere++) {
+    pion_aio_test_not_here(elsewhere);
+    atomic_store(&g_asked_what, 0);
+    for (int i = 0; i < OPENED; i++) {
+      CHECK((f = pion_aio_open_file(io, name, len, 0, 3)) > 0);
+      pion_aio_close_file(io, f);
+    }
+    if (fs.f_type == 0x01021994 /* TMPFS_MAGIC */) IS(atomic_load(&g_asked_what), OPENED);
+    else if (atomic_load(&g_asked_what)) IS(atomic_load(&g_asked_what), 1); /* or it was known already */
+  }
+  pion_aio_test_not_here(0);
+  pion_aio_test_gap(NULL);
+  CHECK(!unlink(name));
+}
+#endif
 static void test_fiber_closes(int64_t io) {
   int late;
   pion_aio_test_gap(is_closed);
@@ -4567,6 +4599,9 @@ static void test_fiber_closes(int64_t io) {
   IS(is_closed_by_other(io, f, CLOSES_IT), 0); /* a thread without tasks may wait */
   IS(pion_aio_test_asides(), before);
   pion_aio_test_gap(NULL);
+#ifdef __linux__
+  test_asked_once(io);
+#endif
 }
 /* Once a change of names has begun it is not broken off, so a cancel never hides that it was made. */
 static void makes_dir(fjob *j) {

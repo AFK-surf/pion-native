@@ -207,7 +207,8 @@ int32_t pion_aio_test_translator(const char *hypervisor, const char *cpu); /* wh
 #endif
 #ifdef __linux__
 void pion_aio_test_refuse_names(int32_t code); /* `openat2` answers this error, or with a minus `statx`, as the rules of a container do; 0: no longer.
-                                                * And this thread forgets how many names it looked at in vain */
+                                                * And this thread forgets how many names it looked at in vain, and how long that took */
+void pion_aio_test_rests(int32_t times); /* So many times as long as it took to open a file that lies elsewhere none is opened at once: 100, or 0 for a test that counts them */
 #endif
 void pion_aio_test_unmet_unsaid(void); /* what a process says once of `PION_AIO_TASKS`, it says again */
 void pion_aio_test_say(const char *line); /* as the library says something itself */

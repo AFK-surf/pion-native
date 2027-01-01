@@ -978,10 +978,13 @@ static void test_fork_channels(int32_t mode, int32_t cores, int by_task, int bar
   pthread_t t[FIRST_ALL + 1][2], u[ON_THE_WAY][3];
   CHECK(io > 0);
   g_from.stops = g_from.stopped = g_from.over = g_waits = 0;
+  chan *slow = CHAN(1);
+  feed_chan_took(slow, 4000000, 1); /* who waited there took long: the child begins anew with that as well */
+  g_waits = 0;
   pion_aio_test_gap(stays_on_its_way);
   IS(pion_aio_group_enter(io), 0);
   for (int by = 0; by <= FIRST_ALL; by++) for (int full = 0; full < 2; full++) {
-    chan *c = g_from.c[by][full] = chan_after(1, full ? "7" : "");
+    chan *c = g_from.c[by][full] = by == FIRST_SEND && !full ? slow : chan_after(1, full ? "7" : "");
     for (int i = 0; i < AT_EACH; i++) { j[by][full][i] = (fjob){.f = waits_at_one, .io = io, .in = c, .nth = full}; fgo(&j[by][full][i]); }
     begins_at(c, 8, &a[by][full], &t[by][full], full ? sends_one : takes_one);
   }

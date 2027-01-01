@@ -1958,6 +1958,295 @@ static void test_chan_in_beds(void) {
   g_in_words = pion_aio_test_words(1);
 }
 #endif
+/* Plain threads that take long after waking are woken directly instead of waiting for the first to run `arrive()`;
+ * fast ones stay throttled to one in flight, and flip back from slow to throttled after a fast wakeup. */
+static _Atomic int g_woke_before_arrive, g_let_arrive, g_task_wakes_on;
+static void wakes_threads(int32_t at) {
+  counts_waits(at);
+  if (at == 3 && atomic_load(&g_task_wakes_on)) {
+    g_woke_before_arrive++;
+    UNTIL(atomic_load(&g_let_arrive));
+  }
+}
+static void spin_until_us(int64_t us) {
+  int64_t t0 = now_us();
+  while (now_us() - t0 < us) {}
+}
+void pion_aio_test_chan_took(int64_t ns);
+int32_t pion_aio_test_chan_slow(void *ch);
+typedef struct { chan *c; int n; } took_arg;
+static void *wakes_and_marks_slow(void *p) {
+  chan *c = p;
+  int64_t v = 0;
+  IS(__wrap_pion_chan_recv(c, &v), 1);
+  IS(v, 100);
+  spin_until_us(200); /* 200 us, well above `SLOW_BASE << SLOW_SHIFT` (~8 us) */
+  chan *made = CHAN(1); /* what most threads make of it goes to another channel: that is nothing given back (`gives_back`) */
+  IS(__wrap_pion_chan_send(made, v), 1);
+  pion_rc_dec(made);
+  parray none = {.stride = 8};
+  IS(__wrap_pion_chan_try_drain(c, &none, 1), 0); /* commits `c->slow > 0`, as the next receive of `feeds_took` does */
+  return NULL;
+}
+static void *feeds_took(void *p) {
+  took_arg *a = p;
+  int64_t v = 0;
+  for (int i = 0; i < a->n; i++) {
+    IS(i & 1 ? __wrap_pion_chan_recv_timeout(a->c, 3600000, &v) : __wrap_pion_chan_recv(a->c, &v), 1); /* one with a limit counts as well */
+    IS(v, 100 + i);
+    IS(__wrap_pion_chan_recv_timeout(a->c, 0, &v), -1); /* commits `slow_note` using overridden `took` */
+  }
+  return NULL;
+}
+static void mark_chan_slow(chan *c) {
+  pthread_t t;
+  g_waits = g_parks = 0;
+  pion_aio_test_gap(counts_waits);
+  CHECK(!pthread_create(&t, NULL, wakes_and_marks_slow, c));
+  until_parks(1);
+  IS(__wrap_pion_chan_send(c, 100), 1);
+  CHECK(!pthread_join(t, NULL));
+  pion_aio_test_gap(NULL);
+}
+static void feed_chan_took(chan *c, int64_t ns, int n) {
+  took_arg a = {.c = c, .n = n};
+  pthread_t t;
+  g_waits = g_parks = 0;
+  pion_aio_test_chan_took(ns);
+  pion_aio_test_gap(counts_waits);
+  CHECK(!pthread_create(&t, NULL, feeds_took, &a));
+  for (int i = 0; i < n; i++) {
+    until_waits(i + 1); /* not `until_parks`: one that is called a second time for the value before lies down twice */
+    IS(__wrap_pion_chan_send(c, 100 + i), 1);
+  }
+  CHECK(!pthread_join(t, NULL));
+  pion_aio_test_gap(NULL);
+  pion_aio_test_chan_took(-1);
+}
+static void sends_four(fjob *j) {
+  int64_t v = 0;
+  for (int i = 0; i < 4; i++) IS(__wrap_pion_chan_send(j->in, 10 + i), 1);
+  IS(__wrap_pion_chan_recv_timeout(j->in, 0, &v), -1); /* all four went straight to waiting threads */
+  UNTIL(g_woke_before_arrive == 4); /* all four woke before any ran `arrive()` */
+  g_let_arrive = 1;
+  IS(__wrap_pion_chan_send(j->in, 14), 1); /* the fifth still wakes across concurrent `arrive()` */
+  j->got = 1;
+}
+static void check_parallel_burst(int64_t io, chan *c) {
+  enum { SOME = 5 };
+  call a[SOME];
+  pthread_t t[SOME];
+  fjob j = {.f = sends_four, .io = io, .in = c};
+  int seen = 0;
+  g_woke_before_arrive = g_let_arrive = 0;
+  g_task_wakes_on = 1;
+  g_waits = g_parks = 0;
+  pion_aio_test_gap(wakes_threads);
+  pion_aio_test_tick(1000); /* keep turns short so `long_way` does not mask a throttled wake */
+  for (int i = 0; i < SOME; i++) {
+    a[i] = (call){.c = c, .ms = i & 1 ? 3600000 : 0};
+    CHECK(!pthread_create(&t[i], NULL, takes_one, &a[i]));
+  }
+  until_parks(SOME);
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&j);
+  pion_aio_group_exit();
+  for (int i = 0; i < SOME; i++) {
+    CHECK(!pthread_join(t[i], NULL));
+    IS(a[i].r, 1);
+    CHECK(a[i].v >= 10 && a[i].v < 10 + SOME);
+    seen |= 1 << (a[i].v - 10);
+  }
+  pion_aio_test_tick(0);
+  pion_aio_test_gap(NULL);
+  g_task_wakes_on = 0;
+  IS(j.got, 1);
+  IS(seen, (1 << SOME) - 1);
+}
+static void test_chan_task_wakes_threads(int64_t io) {
+  chan *c = CHAN(5);
+  mark_chan_slow(c);
+  check_parallel_burst(io, c);
+  pion_rc_dec(c);
+}
+static void sends_burst_throttled(fjob *j) {
+  int64_t v = 0;
+  int drained = 0;
+  for (int i = 0; i < 32; i++) IS(__wrap_pion_chan_send(j->in, 10 + i), 1);
+  UNTIL(g_woke_before_arrive >= 1);
+  while (__wrap_pion_chan_recv_timeout(j->in, 0, &v) == 1) drained++;
+  IS(drained, 31); /* only the first waiter got a value before `arrive()` */
+  IS(g_woke_before_arrive, 1);
+  g_let_arrive = 1;
+  j->got = 1;
+}
+static void check_throttled_burst(int64_t io, chan *c) {
+  enum { SOME = 4 };
+  call a[SOME];
+  pthread_t t[SOME];
+  fjob j = {.f = sends_burst_throttled, .io = io, .in = c};
+  int got_one = 0, got_zero = 0;
+  g_woke_before_arrive = g_let_arrive = 0;
+  g_task_wakes_on = 1;
+  g_waits = g_parks = 0;
+  pion_aio_test_gap(wakes_threads);
+  pion_aio_test_tick(1000);
+  for (int i = 0; i < SOME; i++) {
+    a[i] = (call){.c = c, .ms = i & 1 ? 3600000 : 0};
+    CHECK(!pthread_create(&t[i], NULL, takes_one, &a[i]));
+  }
+  until_parks(SOME);
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&j);
+  pion_aio_group_exit();
+  __wrap_pion_chan_close(c);
+  for (int i = 0; i < SOME; i++) {
+    CHECK(!pthread_join(t[i], NULL));
+    if (a[i].r == 1) { IS(a[i].v, 10); got_one++; }
+    else { IS(a[i].r, 0); got_zero++; }
+  }
+  pion_aio_test_tick(0);
+  pion_aio_test_gap(NULL);
+  g_task_wakes_on = 0;
+  IS(j.got, 1);
+  IS(got_one, 1);
+  IS(got_zero, SOME - 1);
+}
+static void *asks_another(void *p) { /* woken at the first one, and asks the second one next */
+  chan **c = p;
+  int64_t v = 0;
+  IS(__wrap_pion_chan_recv(c[0], &v), 1);
+  IS(__wrap_pion_chan_recv_timeout(c[1], 0, &v), -1);
+  return NULL;
+}
+static void *gives_it_back(void *p) {
+  int64_t v = 0;
+  IS(__wrap_pion_chan_recv(p, &v), 1);
+  IS(__wrap_pion_chan_send(p, v), 1);
+  IS(__wrap_pion_chan_recv_timeout(p, 0, &v), 1);
+  return NULL;
+}
+static void test_chan_fast_threads_stay_throttled(int64_t io) {
+  /* 1. Fresh channel (`slow == 0`) stays throttled. */
+  chan *c = CHAN(32);
+  check_throttled_burst(io, c);
+  pion_rc_dec(c);
+  /* 2. 99% 0.1 us + 1% 9 us (`step=0` + `99*-4`) stays 0; 11 us (`+1`) + 0.1 us (`-4`) returns to 0. */
+  c = CHAN(32);
+  feed_chan_took(c, 9000, 1);
+  feed_chan_took(c, 100, 99);
+  check_throttled_burst(io, c);
+  pion_rc_dec(c);
+  c = CHAN(32);
+  feed_chan_took(c, 11000, 1);
+  feed_chan_took(c, 100, 1);
+  check_throttled_burst(io, c);
+  pion_rc_dec(c);
+  /* 3. 95% 0.1 us + 5% 260 us (`+122` + `19*-4` = `+46 > 0`) stays parallel. */
+  c = CHAN(32);
+  feed_chan_took(c, 260000, 1);
+  feed_chan_took(c, 100, 19);
+  check_parallel_burst(io, c);
+  pion_rc_dec(c);
+  /* 4. 0.1 us and 20 us 1-for-1 alternating (`+5` - `4` = `+1` per pair) stays parallel. */
+  c = CHAN(32);
+  for (int i = 0; i < 4; i++) {
+    feed_chan_took(c, 20000, 1);
+    feed_chan_took(c, 100, 1);
+  }
+  check_parallel_burst(io, c);
+  pion_rc_dec(c);
+  /* 5. 4 ms spike caps at 255; 63 x 0.1 us leaves 3 (parallel), 64th drains to 0 (throttled). */
+  c = CHAN(32);
+  feed_chan_took(c, 4000000, 1);
+  feed_chan_took(c, 100, 63);
+  check_parallel_burst(io, c);
+  feed_chan_took(c, 100, 1);
+  check_throttled_burst(io, c);
+  pion_rc_dec(c);
+  /* 6. One more at the roof stays there: behind it the count would begin anew. */
+  c = CHAN(32);
+  feed_chan_took(c, 4000000, 1);
+  feed_chan_took(c, 11000, 1);
+  check_parallel_burst(io, c);
+  pion_rc_dec(c);
+  /* 7. What one took of another channel says nothing of this one. */
+  chan *both[2] = {CHAN(1), CHAN(32)};
+  pthread_t t;
+  watch_waits();
+  pion_aio_test_chan_took(4000000);
+  CHECK(!pthread_create(&t, NULL, asks_another, both));
+  until_parks(1);
+  IS(__wrap_pion_chan_send(both[0], 100), 1);
+  CHECK(!pthread_join(t, NULL));
+  pion_aio_test_gap(NULL);
+  pion_aio_test_chan_took(-1);
+  check_throttled_burst(io, both[1]);
+  for (int i = 0; i < 2; i++) pion_rc_dec(both[i]);
+  /* 8. Nor does how long one had what it gave back, as a permit of a pool. */
+  c = CHAN(32);
+  watch_waits();
+  pion_aio_test_chan_took(4000000);
+  CHECK(!pthread_create(&t, NULL, gives_it_back, c));
+  until_parks(1);
+  IS(__wrap_pion_chan_send(c, 100), 1);
+  CHECK(!pthread_join(t, NULL));
+  pion_aio_test_gap(NULL);
+  pion_aio_test_chan_took(-1);
+  check_throttled_burst(io, c);
+  pion_rc_dec(c);
+  /* 9. By the real clock, too, who asks again at once took no half a millisecond, unless the machine held it up just then. */
+  c = CHAN(1);
+  for (int round = 1;; round++) {
+    feed_chan_took(c, -1, 1);
+    if (pion_aio_test_chan_slow(c) < 255) break;
+    SAY_WHY(round == 100, "who asked again at once took half a millisecond each time\n");
+    feed_chan_took(c, 100, 64);
+  }
+  pion_rc_dec(c);
+}
+/* One is on its way, and a value more was left for it (`MORE`), when the channel turns out to be slow: what comes then wakes the next one all the same. */
+static _Atomic int g_turns_slow;
+static void *turns_it_slow(void *p) {
+  int64_t v = 0;
+  IS(__wrap_pion_chan_recv(p, &v), 1);
+  IS(v, 100);
+  g_turns_slow = 1;
+  UNTIL(g_turns_slow == 2);
+  IS(__wrap_pion_chan_recv_timeout(p, 0, &v), 1);
+  IS(v, 2);
+  return NULL;
+}
+static void test_chan_slow_behind_more(void) {
+  enum { SOME = 3 }; /* the last one that waits gets it in any case */
+  chan *c = CHAN(8);
+  call a[SOME];
+  pthread_t t[SOME], slow;
+  int64_t v, sum = 0;
+  g_waits = g_parks = g_woke_before_arrive = g_let_arrive = g_task_wakes_on = g_turns_slow = 0;
+  pion_aio_test_gap(wakes_threads);
+  pion_aio_test_chan_took(4000000);
+  CHECK(!pthread_create(&slow, NULL, turns_it_slow, c));
+  until_parks(1);
+  IS(__wrap_pion_chan_send(c, 100), 1);
+  UNTIL(g_turns_slow == 1);
+  g_task_wakes_on = 1;
+  for (int i = 0; i < SOME; i++) { a[i] = (call){.c = c}; CHECK(!pthread_create(&t[i], NULL, takes_one, &a[i])); until_parks(2 + i); }
+  for (int i = 1; i < 3; i++) IS(__wrap_pion_chan_send(c, i), 1); /* the first one wakes one, which comes to `arrive` only later; the second one is left for it */
+  UNTIL(g_woke_before_arrive == 1);
+  g_turns_slow = 2;
+  CHECK(!pthread_join(slow, NULL));
+  IS(__wrap_pion_chan_send(c, 3), 1);
+  IS(__wrap_pion_chan_recv_timeout(c, 0, &v), -1); /* it went to another one */
+  g_let_arrive = 1;
+  IS(__wrap_pion_chan_send(c, 4), 1);
+  for (int i = 0; i < SOME; i++) { CHECK(!pthread_join(t[i], NULL)); IS(a[i].r, 1); sum += a[i].v; }
+  IS(sum, 1 + 3 + 4);
+  pion_aio_test_gap(NULL);
+  pion_aio_test_chan_took(-1);
+  g_task_wakes_on = 0;
+  pion_rc_dec(c);
+}
 static void test_chan(int64_t io) {
   RUN(test_chan_own_object(io));
   RUN(test_chan_buffered(io));
@@ -1967,6 +2256,9 @@ static void test_chan(int64_t io) {
   RUN(test_chan_in_time(io));
   RUN(test_chan_just_then(io));
   RUN(test_chan_all_woken(io));
+  RUN(test_chan_task_wakes_threads(io));
+  RUN(test_chan_fast_threads_stay_throttled(io));
+  RUN(test_chan_slow_behind_more());
   RUN(test_chan_deaf(io));
   RUN(test_chan_asks(io));
   RUN(test_chan_busy(io, 0));

@@ -1,0 +1,1 @@
+| Failed HTTP connection attempts left `last_dial_ip()` unset or reporting an earlier target | `last_dial_ip()` reports the last address attempted, including when the connection fails | No caller changes needed |

@@ -1575,9 +1575,9 @@ fn HttpHop::dial_target(self : HttpHop, w : World, target : ParsedTarget) -> Res
     if remaining <= 0L { break }
     let timeout = connect_attempt_timeout(remaining.to_int(), hosts.length() - attempts)
     attempts = attempts + 1
+    self.last_dial_ip = Some(host)
     match dial::tcp_connect_timeout(w, host, target.port, timeout) {
       Ok(fd) => {
-        self.last_dial_ip = Some(host)
         if hosts.length() > 1 {
           self.preferred_family.set(target.pool_key, is_ipv6_literal(host))
         }
@@ -1712,9 +1712,9 @@ fn HttpHop::open_connection(
       write_timeout_ms: self.policy.write_timeout_ms,
       alpn: ["http/1.1"],
     }
+    self.last_dial_ip = Some(target.connect_host)
     match tls::tls_connect_with(w, target.connect_host, target.port, cfg) {
       Ok(tc) => {
-        self.last_dial_ip = Some(target.connect_host)
         self.connections_opened = self.connections_opened + 1
         Ok(
           PooledConn::{

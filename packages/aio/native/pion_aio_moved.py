@@ -40,6 +40,8 @@ COMPILERS = {"gcc-linux": [os.environ.get("GCC", "gcc")], "gcc-linux-arm64": [os
 # On Linux a variable of the thread is reached in one way in a program, and in another in a library, for which `pionc` says -fPIC.
 COMPILERS |= {n + "-lib": [*COMPILERS[n], "-fPIC"] for n in ("gcc-linux", "gcc-linux-arm64")}
 COMPILERS |= {n + "-program": [*COMPILERS[n], "-ftls-model=local-exec"] for n in ("clang-x86_64-linux-gnu", "clang-aarch64-linux-gnu")}
+# For newer processors alone, as some distributions have their GCC do by itself, and GitHub's Ubuntu 26.04 does.
+COMPILERS |= {"gcc-linux-v3": [*COMPILERS["gcc-linux"], "-march=x86-64-v3"], "clang-x86_64-linux-gnu-v3": [*COMPILERS["clang-x86_64-linux-gnu"], "-mcpu=x86_64_v3"]}
 # With ThreadSanitizer, which is told of each look at memory by a call. So GCC keeps the address over a call on arm64, and then works it out before a wait already.
 TOLD = "gcc-linux-arm64-tsan"
 COMPILERS[TOLD] = [*COMPILERS["gcc-linux-arm64"], "-fsanitize=thread"]
@@ -145,6 +147,9 @@ int broken_one_of_two(int64_t io, int *q) { MINE(p); int *a = p, *b = 0, **w = q
 int broken_taken_out(int64_t io) { MINE(q); int *there = q; __asm__("" : "+m"(there)); int *p = __atomic_exchange_n(&there, 0, 5); WAIT; return *p; }
 static APART int *b_takes_out(int **there) { return __atomic_exchange_n(there, 0, 5); }
 int broken_taken_out_there(int64_t io) { MINE(q); int *there = q; __asm__("" : "+m"(there)); int *p = b_takes_out(&there); WAIT; return *p; }
+/* With what lies beside it, which newer processors take along in one step. */
+struct b_four { long a, b; int *p; long c; };
+int broken_taken_along(int64_t io) { MINE(q); struct b_four s = {1, 2, q, 3}, t; __asm__("" : "+m"(s)); t = s; __asm__("" : "+m"(t)); WAIT; return *t.p; }
 /* Given on the stack, or in memory. */
 APART int b_waits_long(int64_t io, long a, long b, long c, long d, long e, long f, long g, long h, int *p) { WAIT; return *p + a; }
 int broken_lent_last(int64_t io) { MINE(p); return b_waits_long(io, 1, 2, 3, 4, 5, 6, 7, 8, p) + 1; }
@@ -193,11 +198,12 @@ FOLLOWED = re.compile(r"\btpidr_el0\b|%fs:(?=0$|(?:\d+)?\(%r|(?:\d+\+)?[\w.$]+(?
                       r"|^\*?(?:__imp_)?_?(?:" + "|".join(ANSWERS) + r")\b(?=$|@PLT$|(?:@GOTPCREL)?\(%rip\)$)", re.I)
 X86 = {n: "r" + n for n in ("ax", "bx", "cx", "dx", "si", "di", "bp", "sp")}
 REGISTERS = {"fp": "x29", "lr": "x30", "sp": "sp", "wsp": "sp", "wzr": "#0", "xzr": "#0", **{f"{k}{i}": f"x{i}" for i in range(31) for k in "xw"},
-             **{f"{k}{i}": f"v{i}" for i in range(32) for k in "vqdshb"}, **{f"%xmm{i}": f"v{i}" for i in range(16)},
+             **{f"{k}{i}": f"v{i}" for i in range(32) for k in "vqdshb"}, **{f"%{k}mm{i}": f"v{i}" for i in range(16) for k in "xy"},
              **{f"%{r}{s}": r for r in (f"r{i}" for i in range(8, 16)) for s in ("", "d", "w", "b")},
              **{f"%{k}{n}": r for n, r in X86.items() for k in ("", "e", "r")}, **{f"%{n}l": r for n, r in X86.items()},
              **{f"%{n[0]}{k}": r for n, r in X86.items() if n[1] == "x" for k in "lh"}}
-PLACES = set(REGISTERS.values()) - {"#0"} | {f"v{i}h" for i in range(32)} | {"tmp"} # `v3h`: the upper half of a vector; `tmp`: for what an instruction holds meanwhile
+MEANWHILE = ["tmp", "tmph", "tmpi", "tmpj"] # for what an instruction holds meanwhile
+PLACES = set(REGISTERS.values()) - {"#0"} | {f"v{i}{k}" for i in range(32) for k in "hij"} | {*MEANWHILE} # `v3h`: the upper half of a vector; `v3i`, `v3j`: what one of 32 bytes has above that
 
 # What is known of what stands somewhere: a set of these, for it may be one or another. None: or something that is not followed.
 At = collections.namedtuple("At", "base off") # an address on the task's own stack, `off` from where that stood at `base`, or in memory that begins where a register showed (`base`). None: somewhere there
@@ -316,25 +322,62 @@ def is_vector(x): return isinstance(x, str) and x[0] == "v" and x in PLACES
 def is_one(names, op): return re.fullmatch(names, op)
 
 
-def halves(x):
-    if isinstance(x, Mem): return x._replace(size=8), x._replace(size=8, off=None if x.off is None else x.off + 8)
-    return (x, x + "h") if is_vector(x) and x[-1] != "h" else (x, x)
+def halves(x, n=2):
+    """Each 8 bytes of a vector, or of as many in memory. `n`: 4 where it is one of 32 bytes."""
+    if isinstance(x, Mem): return [x._replace(size=8, off=None if x.off is None else x.off + 8 * i) for i in range(n)]
+    return [x + k for k in ("", "h", "i", "j")[:n]] if is_vector(x) and x[-1] != "h" else [x] * n
 
 
-def copies(to, x): return [("copy", t, (h,)) for t, h in zip(halves(to), halves(x))]
+def copies(to, x, n=2): return [("copy", t, (h,)) for t, h in zip(halves(to, n), halves(x, n))]
 
 
-def works_out(to, *of):
+def works_out(to, *of, n=2):
     """`to` is made out of these."""
-    if any(map(is_vector, (to, *of))): of = [h for x in of for h in halves(x)]
-    return [("mix", "tmp", tuple(of))] + [("copy", t, ("tmp",)) for t in (halves(to) if is_vector(to) else (to,))]
+    if any(map(is_vector, (to, *of))): of = [h for x in of for h in halves(x, n)]
+    return [("mix", "tmp", tuple(of))] + [("copy", t, ("tmp",)) for t in (halves(to, n) if is_vector(to) else (to,))]
+
+
+WORKED = (r"p(abs|ack|add|align|and|andn|avg|blend|broadcast|cmp|extr|h?add|h?sub|insr|madd|max|min|movmsk|mov[sz]x|mul|or|perm|sad|shuf|sign|s[lr][la]|sub|unpck|xor)[a-z\d]*"
+          r"|(add|sub|mul|div|sqrt|min|max|andn?|x?or|cmp[a-z]*|shuf|unpck[lh]|h(add|sub)|addsub|blendv?|dp|rcp|round|rsqrt|permil|perm|insert|extract|broadcast|fn?m(add|sub)[a-z\d]*)[ps][sd]"
+          r"|cvt[a-z\d]+|movmskp[sd]|mov(d|s[lh])dup|permd|perm2[if]128|broadcast[if]128")
+
+
+def avx(op, ops, raw):
+    """What an instruction does whose name begins with a `v`, given without that. It may be about 32 bytes, most take from two places what they put into a third one,
+    and of a register that they write the rest is 0 then."""
+    if op == "zeroupper": return [("copy", f"v{i}{k}", (None,)) for i in range(16) for k in "ij"]
+    if any(isinstance(x, str) and re.match(r"%([xyz]mm|k)\d", x) for x in ops): return None # AVX-512
+    *of, to = ops
+    n, most = (4 if "%ymm" in x else 2 for x in (raw[-1], "".join(raw)))
+    rest = [("copy", to + k, (None,)) for k in "ij"] if is_vector(to) and n == 2 else []
+    if len(of) == 1 and is_one(r"mov([au]p[sd]|dq[au]|ntdq|ntp[sd])|lddqu", op): return copies(to, of[0], most) + rest
+    if len(of) == 1 and is_one(r"mov([dq]|s[sd]|[lh]p[sd])", op): return x86(op, ops, raw) + rest
+    if is_one(r"u?comis[sd]|ptest|testp[sd]", op): return [("look", None, tuple(h for x in ops for h in halves(x, most)))]
+    if len(of) == 2 and of[0] == of[1] and is_one(r"p?xor(p[sd])?|psub[bwdq]|pcmpeq[bwdq]", op): return copies(to, None, n) + rest
+    which, comes = number(of[0]), None # where each 8 bytes come from, if nothing else is done with them
+    if is_one(r"extract[if]128", op): return [("copy", t, (h,)) for t, h in zip(halves(to), halves(of[1], 4)[which * 2:])] + rest
+    if is_one(r"insert[if]128", op): comes = halves(of[1]) + halves(of[2], 4)[2:] if which == 0 else halves(of[2]) + halves(of[1])
+    elif op == "pextrq": return [("copy", to, (halves(of[1])[which],))]
+    elif op == "pinsrq": comes = [of[1], halves(of[2])[1]] if which == 0 else [halves(of[2])[0], of[1]]
+    elif is_one(r"p?broadcast(q|sd)", op) or op == "movddup" and n == 2: comes = halves(of[0])[:1] * n
+    elif is_one(r"perm(q|pd)", op): comes = [halves(of[1], 4)[which >> 2 * k & 3] for k in range(4)]
+    elif len(of) == 2 and most == 2:
+        second, first = map(halves, of)
+        if is_one(r"punpcklqdq|unpcklpd|movlhps|movhp[sd]", op): comes = [first[0], second[0]]
+        elif is_one(r"punpckhqdq|unpckhpd", op): comes = [first[1], second[1]]
+        elif is_one(r"movlp[sd]|movsd", op): comes = [second[0], first[1]]
+        elif op == "movhlps": comes = [second[1], first[1]]
+    if comes: return [("copy", t, (x,)) for t, x in [*zip(MEANWHILE, comes), *zip(halves(to, n), MEANWHILE)]] + rest
+    if is_one(WORKED, op): return works_out(to, *of, *[to] * (op[0] == "f"), n=most) + rest
 
 
 def x86(op, ops, raw):
     """What an instruction of x86-64 does. None: it is not in the lists."""
     wide = {"b": 1, "w": 2, "l": 4, "q": 8}
+    if is_one(r"sh[lr]x|sarx|rorx|andn|bextr|bzhi|mulx|pdep|pext|bls([ri]|msk)", op): op += "l" if re.match(r"%(e|r\d+d)", raw[-1]) else "q" # GCC leaves it at that
     ops = [x._replace(size=wide.get(op[-1], 8)) if isinstance(x, Mem) else x for x in ops]
     a, b, vectors = ops[0] if ops else None, ops[-1] if ops else None, any(map(is_vector, ops))
+    if op[0] == "v": return avx(op[1:], ops, raw)
     if is_one(r"callq?|jmpq?|j[a-z]{1,3}|retq?|ud2|int3|hlt|nop[wl]?|endbr64|pause|f?wait|fn?clex|[lms]fence", op): return []
     if is_one(r"(cmp|test|bt)[bwlq]|u?comis[sd]|prefetch\w+|ldmxcsr|fldcw", op): return [("look", None, tuple(ops))]
     if is_one(r"set[a-z]{1,3}|fnstcw|fnstsw|stmxcsr|rdsspq", op): return [("copy", b._replace(size=4 if op == "stmxcsr" else 2 if op[0] == "f" else 1) if isinstance(b, Mem) else b, (None,))]
@@ -351,8 +394,7 @@ def x86(op, ops, raw):
     if vectors and is_one(r"movhlps", op): return [("copy", b, (a + "h",))]
     if vectors and is_one(r"punpckhqdq|unpckhpd", op): return [("copy", b, (b + "h",)), ("copy", b + "h", (halves(a)[1],))]
     if vectors and len(ops) == 2 and a == b and is_one(r"p?xor(p[sd])?|psub[bwdq]|pcmpeq[bwdq]", op): return copies(b, None)
-    if vectors and is_one(r"p(add|sub|and|andn|or|xor|cmp|shuf|unpck|s[lr][la]|mul|max|min|ack|movmsk|extr|insr|avg|sad|madd)[a-z]*|(add|sub|mul|div|sqrt|min|max|andn?|x?or|cmp[a-z]*|shuf|unpck[lh])[ps][sd]|cvt[a-z\d]+|movmskp[sd]", op):
-        return works_out(b, *ops)
+    if vectors and is_one(WORKED, op): return works_out(b, *ops)
     if is_one(r"(add|sub)q", op) and number(a) is not None: return [("sum", b, (b, None, number(a) if op[0] == "a" else -number(a)))]
     if is_one(r"add[bwlq]", op): return [("sum", b, (b, a, None))]
     if len(ops) == 1 and is_one(r"(inc|dec)[bwlq]", op): return [("sum", b, (b, None, None if op[3] != "q" else 1 if op[0] == "i" else -1))]
@@ -361,6 +403,8 @@ def x86(op, ops, raw):
     if len(ops) == 1 and is_one(r"(i?mul|i?div)[bwlq]", op): return [*works_out("rax", "rax", a, *(["rdx"] if "div" in op else [])), ("copy", "rdx", ("tmp",))]
     if len(ops) in (1, 2) and is_one(r"(sub|and|or|xor|adc|sbb|imul|sh[lr]|sa[lr]|ro[lr]|rc[lr]|bt[src]|neg|not|bswap)[bwlq]?", op): return works_out(b, *ops)
     if len(ops) == 3 and is_one(r"imul[wlq]|sh[lr]d[wlq]", op) or len(ops) == 2 and is_one(r"(bs[fr]|[tl]zcnt|popcnt)[wlq]", op): return works_out(b, *(ops if op[0] == "s" else ops[:-1]))
+    if is_one(r"(sh[lr]x|sarx|rorx|andn|bextr|bzhi|pdep|pext|bls([ri]|msk)|movbe)[wlq]", op): return works_out(b, *ops[:-1])
+    if is_one(r"mulx[lq]", op): return [*works_out(ops[1], "rdx", a), ("copy", b, ("tmp",))]
     if is_one(r"cltq|cwtl|cbtw", op): return works_out("rax", "rax")
     if is_one(r"cqto|cltd|cwtd", op): return [("copy", "rdx", (None,))]
     if is_one(r"rdtscp?|cpuid|xgetbv", op): return [("copy", r, (None,)) for r in ("rax", "rdx", "rcx", "rbx")]
@@ -667,7 +711,7 @@ class Walk:
                 if how in ("look", "mix"): [self.use(v) for v in values]
                 values = values[0] if how == "copy" else somewhere(together(*values)) if how == "mix" else together(*values)
             if to: self.put(to, values)
-        self.known.pop("tmp", None)
+        for t in MEANWHILE: self.known.pop(t, None)
         if whom and not is_quiet(whom): self.call(whom)
         elif self.now.kind == "ends" or whom and self.now.kind == "goes": self.give({r: self.known.get(r, NOTHING) for r in self.outs})
 

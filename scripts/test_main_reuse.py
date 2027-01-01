@@ -144,6 +144,7 @@ class ScopeHash(unittest.TestCase):
         for mac_win_excluded in (
             ".github/workflows/aio-kernels.yml",
             "scripts/aio-kernels.sh",
+            "scripts/aio-models.sh",
             ".github/workflows/ffmpeg-oldest.yml",
             ".github/workflows/ffmpeg-text.yml",
             ".github/workflows/whisper.yml",
@@ -349,6 +350,7 @@ class ScopeHash(unittest.TestCase):
         for hit in (
             ".github/workflows/aio-kernels.yml",
             "scripts/aio-kernels.sh",
+            "scripts/aio-models.sh",
             "scripts/ci-apt.sh",
             "scripts/main_reuse.py",
             "packages/aio/native/pion_aio.c",
@@ -1376,8 +1378,8 @@ class Reuse(unittest.TestCase):
             (
                 "aio-kernels",
                 "aio-kernels.yml",
-                ["Linux 5.4 to 6.12"],
-                ["reuse-aio-kernels-pr7"],
+                ["Linux 5.4 to 6.12", "Models and machine code"],
+                ["reuse-aio-kernels-pr7", "reuse-aio-kernels-pr7-models"],
             ),
             (
                 "whisper",
@@ -1602,9 +1604,12 @@ class Reuse(unittest.TestCase):
             ),
             (
                 "aio-kernels",
-                ["kernels"],
+                ["kernels", "models"],
                 False,
-                ["reuse-aio-kernels-pr${{ github.event.pull_request.number }}"],
+                [
+                    "reuse-aio-kernels-pr${{ github.event.pull_request.number }}\n",
+                    "reuse-aio-kernels-pr${{ github.event.pull_request.number }}-models\n",
+                ],
             ),
             (
                 "whisper",
@@ -1654,6 +1659,7 @@ class Reuse(unittest.TestCase):
                     self.assertIn("printf '%s\\n%s\\n' \"$GITHUB_SHA\" \"$SCOPE\" > \"$RUNNER_TEMP/reuse.txt\"", text)
                 if wf_name == "aio-kernels":
                     self.assertIn("    name: Linux 5.4 to 6.12\n", text)
+                    self.assertIn("    name: Models and machine code\n", text)
                 if wf_name == "whisper":
                     self.assertIn("target: macos-arm64", text)
 

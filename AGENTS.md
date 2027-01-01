@@ -89,10 +89,11 @@ scripts/devices-test.sh          # Runs a command with an Xvfb screen and a Puls
 scripts/late-loopback.sh         # Runs a command while loopback is some ms late, which finds tests that count on a quick one (never in CI)
 scripts/slow-machine.sh          # Runs single C tests of aio as on a machine that is slow and has too much to do, which finds limits that only a quick one keeps (never in CI)
 scripts/aio-kernels.sh           # Runs the C tests of aio under older kernels of Linux, in virtual machines (CI: aio-kernels.yml)
+scripts/aio-models.sh            # Runs the models of what threads do in aio, and looks through its machine code (CI: aio-kernels.yml)
 scripts/web-check.sh             # Builds the browser's engine at a commit and runs its tests in Chrome, on a Mac a few films in WebKit too (CI runs two files of them, in ffmpeg-web.yml; web-check/ holds its parts)
 scripts/c-suite.sh               # All packages' C11 tests: -O2 -Werror, ASan+UBSan, TSan, in parallel
 .github/workflows/whisper.yml    # Hears with a real model on Linux, macOS and Windows when `packages/whisper` changes
-.github/workflows/aio-kernels.yml # The C tests of `packages/aio` under Linux 5.4, 5.15, 6.1 and 6.12 when its `native/` changes
+.github/workflows/aio-kernels.yml # The C tests of `packages/aio` under Linux 5.4, 5.15, 6.1 and 6.12 when its `native/` changes, and its models
 .github/workflows/ffmpeg-oldest.yml # The C tests of `packages/ffmpeg` on Debian 12, with the oldest FFmpeg it supports; compiles them with the versions up to the newest
 .github/workflows/ffmpeg-text.yml # Draws Chinese subtitles with the system's fonts on Linux, macOS and Windows and looks at the pictures, when the builds of `packages/ffmpeg/bundled` change
 .github/workflows/ffmpeg-web.yml # Builds the browser's package, runs two files of its tests in Chrome, follows its README in Chrome and Safari, and releases a new version of it from `main`

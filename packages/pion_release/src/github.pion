@@ -191,6 +191,116 @@ fn rename_asset(w : World, github : GitHub, asset_id : Int64, name : String) -> 
   Ok(())
 }
 
+fn is_redirect_status(status : Int) -> Bool {
+  status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+fn is_allowed_asset_redirect(location : String, allow_http : Bool) -> Bool {
+  location.starts_with("https://") || (allow_http && location.starts_with("http://127.0.0.1:"))
+}
+
+fn github_download_asset_with(
+  github : GitHub,
+  asset_id : Int64,
+  api_get_fn : (String) -> Result[fetch::Response, String],
+  redirect_get_fn : (String) -> Result[fetch::Response, String],
+) -> Result[fetch::Response, String] {
+  let url = github.api + "/assets/" + asset_id.to_string()
+  let response = api_get_fn(url)?
+  if response.status == 200 {
+    return Ok(response)
+  }
+  if is_redirect_status(response.status) {
+    let location = match fetch::header(response, "location") {
+      Some(value) => value
+      None => return Err("GitHub asset redirect missing Location header")
+    }
+    if !is_allowed_asset_redirect(location, github.allow_http) {
+      return Err("GitHub asset redirect URL must use HTTPS")
+    }
+    return redirect_get_fn(location)
+  }
+  Err(status_error("read GitHub manifest asset", response.status))
+}
+
+fn github_download_asset(w : World, github : GitHub, asset_id : Int64) -> Result[fetch::Response, String] {
+  github_download_asset_with(
+    github,
+    asset_id,
+    fn(url) {
+      let headers = [
+        ("authorization", "Bearer " + github.token),
+        ("accept", "application/octet-stream"),
+        ("user-agent", USER_AGENT),
+      ]
+      send(w, "GET", url, headers, Bytes::new(0), MANIFEST_LIMIT, github.allow_http, false)
+    },
+    fn(location) {
+      // Fresh unauthenticated GET so GH_TOKEN is never sent to
+      // release-assets.githubusercontent.com or any redirect target.
+      let headers = [
+        ("accept", "application/octet-stream"),
+        ("user-agent", USER_AGENT),
+      ]
+      send(w, "GET", location, headers, Bytes::new(0), MANIFEST_LIMIT, github.allow_http, false)
+    },
+  )
+}
+
+fn verify_github_public_with(
+  feed : Feed,
+  body : Bytes,
+  candidate_build : Int64,
+  ring : updater::KeyRing,
+  previous_body : Option[Bytes],
+  staged_id : Int64,
+  public_fetch_fn : () -> Result[fetch::Response, String],
+  sleep_fn : (Int) -> Unit,
+  delays_ms : Array[Int],
+  find_asset_fn : () -> Result[Option[Int64], String],
+  asset_fetch_fn : (Int64) -> Result[fetch::Response, String],
+  warn_fn : (String) -> Unit,
+) -> Result[Unit, String] {
+  match verify_public_outcome_with(feed, body, candidate_build, ring, previous_body, public_fetch_fn, sleep_fn, delays_ms) {
+    VerifyPublicOutcome::Verified => Ok(())
+    VerifyPublicOutcome::Failed(error) => Err(error)
+    VerifyPublicOutcome::StaleOldManifest(stale_error, seen_build) => {
+      let live_id = match find_asset_fn()? {
+        Some(id) => id
+        None => return Err(stale_error + "; GitHub API fallback could not find live manifest asset " + feed.name)
+      }
+      if live_id != staged_id {
+        return Err(
+          stale_error + "; GitHub API fallback saw live asset id " + live_id.to_string() +
+          ", expected staged asset id " + staged_id.to_string(),
+        )
+      }
+      let api_resp = asset_fetch_fn(staged_id)?
+      if api_resp.status != 200 {
+        return Err(stale_error + "; " + status_error("GitHub API fallback asset read", api_resp.status))
+      }
+      if !bytes_equal(api_resp.body, body) {
+        return Err(stale_error + "; GitHub API fallback asset bytes differ from the just-published manifest")
+      }
+      let verified = verify_manifest(feed, api_resp.body, ring)?
+      if verified.build != candidate_build {
+        return Err(stale_error + "; GitHub API fallback verified unexpected build " + verified.build.to_string())
+      }
+      let saw_note = match seen_build {
+        Some(b) => "cached build " + b.to_string()
+        None => "cached pre-publish manifest"
+      }
+      warn_fn(
+        "pion-release: public redirect still returned " + saw_note +
+        " (expected build " + candidate_build.to_string() +
+        "); verified live asset id " + staged_id.to_string() +
+        " and manifest bytes via GitHub API",
+      )
+      Ok(())
+    }
+  }
+}
+
 fn publish_github(
   w : World, config : json::JsonValue, os : String, arch : String, input : String,
   archive_path : String, seed : Bytes, ring : updater::KeyRing, live_keys : updater::KeyRing, initial : Bool, options : DeltaOptions,
@@ -239,6 +349,7 @@ fn publish_github(
         },
       )
       let mut manifest = initial_manifest
+      let mut staged_id_opt : Option[Int64] = None
       if initial {
         let _ = upload_asset(w, github, feed, release_id, feed.name, manifest, "application/json")?
       } else {
@@ -271,9 +382,22 @@ fn publish_github(
             return Err(error + "; previous GitHub manifest restored")
           }
         }
+        staged_id_opt = Some(staged_id)
       }
       let previous_body = if current.status == 200 { Some(current.body) } else { None }
-      verify_public(w, feed, manifest, release.build, ring, previous_body)
+      match staged_id_opt {
+        None => verify_public(w, feed, manifest, release.build, ring, previous_body)
+        Some(staged_id) =>
+        verify_github_public_with(
+          feed, manifest, release.build, ring, previous_body, staged_id,
+          fn() { public_get(w, feed, feed.name, MANIFEST_LIMIT) },
+          fn(ms) { sleep_ms(w, ms) },
+          GITHUB_VERIFY_PUBLIC_RETRY_DELAYS_MS,
+          fn() { find_asset(w, github, release_id, feed.name) },
+          fn(id) { github_download_asset(w, github, id) },
+          fn(msg) { io_eprintln(w, msg) },
+        )
+      }
     }
   }
 }

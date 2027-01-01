@@ -5341,42 +5341,97 @@ test('fast MPEG-TS probe preserves non-BT.709 primaries on re-encode, detects SE
   assert.equal(lateM2ts.reencOut.copied, false);
   assert.ok(lateM2ts.reencOut.bytes > 0 && lateM2ts.reencOut.lengthUs >= 2_900_000, `late-audio M2TS re-encode failed: ${JSON.stringify(lateM2ts.reencOut)}`);
 
-  // 4. H.264 B-frame pyramid TS without `bitstream_restriction` trimmed from start: per-input measured
-  //    reorder must match `bridge_dts_shift` so copied video track duration is not shortened by a frame.
+  // 4. H.264 stream without `bitstream_restriction` whose keyframes lead DTS by 2 frames even though
+  //    post-cut GOPs only reorder by 1 frame (matching Apple VideoToolbox `-bf 2` at 50/60 fps):
+  //    both fragmented MP4 and MPEG-TS trims must keep full video track duration and uniform DTS spacing.
   await ffmpeg(
-    '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=25:duration=4',
+    '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=50:duration=4',
     '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=4',
-    '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-g', '15', '-bf', '3',
-    '-x264-params', 'b-adapt=0:scenecut=0:b-pyramid=normal:colorprim=bt709:transfer=bt709:colormatrix=bt709',
-    '-c:a', 'aac', '-b:a', '96k', at('ts-h264-br.mp4'),
+    '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-g', '25', '-bf', '1',
+    '-x264-params', 'b-adapt=0:scenecut=0:colorprim=bt709:transfer=bt709:colormatrix=bt709',
+    '-c:a', 'aac', '-b:a', '96k', at('ts-h264-br50.mp4'),
   );
-  await stripMp4BitstreamRestriction(at('ts-h264-br.mp4'), at('ts-h264-nobr.mp4'));
-  await ffmpeg('-i', at('ts-h264-nobr.mp4'), '-c', 'copy', '-f', 'mpegts', at('ts-h264-nobr.ts'));
-  const nobr = await page.run(async (file) => {
-    const media = await load(file);
-    try {
-      const res = await media.export({ parts: [{ startUs: 500_000, endUs: 3_500_000 }] }, { sink: 'memory' });
-      const b64 = await new Promise((resolve) => {
-        const fr = new FileReader();
-        fr.onload = () => resolve(fr.result.slice(fr.result.indexOf(',') + 1));
-        fr.readAsDataURL(res.file);
-      });
-      await res.release();
-      return { copied: res.copied, lengthUs: res.lengthUs, b64 };
-    } finally {
-      await media.close();
-    }
-  }, 'ts-h264-nobr.ts');
-  assert.equal(nobr.copied, true, 'no-BR B-frame H.264 TS trim should smart-copy');
-  const nobrOut = at('out-ts-h264-nobr.mp4');
-  await writeFile(nobrOut, Buffer.from(nobr.b64, 'base64'));
-  {
-    const { stdout } = await run('ffprobe', [
+  await stripMp4BitstreamRestriction(at('ts-h264-br50.mp4'), at('ts-h264-nobr50.mp4'));
+  // Shift PTS +1 frame (+1800 ticks @ 90 kHz, +256 @ 12800 Hz) relative to DTS so keyframes carry 2-frame
+  // `pts - dts` while GOPs only have 1-frame B-reorder.
+  await ffmpeg('-i', at('ts-h264-nobr50.mp4'), '-c', 'copy', '-bsf:v', 'setts=pts=PTS+1800', '-f', 'mpegts', at('ts-h264-lead2.ts'));
+  await ffmpeg('-i', at('ts-h264-lead2.ts'), '-c', 'copy', '-bsf:a', 'aac_adtstoasc', '-movflags', 'frag_keyframe+empty_moov', at('ts-h264-lead2.fmp4.mp4'));
+  for (const name of ['ts-h264-lead2.ts', 'ts-h264-lead2.fmp4.mp4']) {
+    const r = await page.run(async (file) => {
+      const media = await load(file);
+      try {
+        const res = await media.export({ parts: [{ startUs: 600_000, endUs: 3_600_000 }] }, { sink: 'memory' });
+        const b64 = await new Promise((resolve) => {
+          const fr = new FileReader();
+          fr.onload = () => resolve(fr.result.slice(fr.result.indexOf(',') + 1));
+          fr.readAsDataURL(res.file);
+        });
+        await res.release();
+        return { copied: res.copied, lengthUs: res.lengthUs, b64 };
+      } finally {
+        await media.close();
+      }
+    }, name);
+    assert.equal(r.copied, true, `${name}: should smart-copy`);
+    const outPath = at(`out-${name}.mp4`);
+    await writeFile(outPath, Buffer.from(r.b64, 'base64'));
+    const { stdout: sOut } = await run('ffprobe', [
       '-v', 'error', '-select_streams', 'v:0',
-      '-show_entries', 'stream=duration',
-      '-of', 'json', nobrOut,
+      '-show_entries', 'stream=duration,nb_frames,time_base',
+      '-of', 'json', outPath,
     ]);
-    const dur = Number(JSON.parse(stdout.toString()).streams[0].duration);
-    assert.ok(dur >= 2.995 && dur <= 3.05, `no-BR trimmed video track duration=${dur}s (shortened by DTS shift bug?)`);
+    const st = JSON.parse(sOut.toString()).streams[0];
+    const nFrames = Number(st.nb_frames);
+    const dur = Number(st.duration);
+    const frameDur = 1 / 50;
+    assert.ok(Math.abs(dur - nFrames * frameDur) < frameDur * 0.5,
+      `${name}: track duration ${dur}s differs from ${nFrames} * ${frameDur}s = ${(nFrames * frameDur).toFixed(4)}s`);
+    const { stdout: pOut } = await run('ffprobe', [
+      '-v', 'error', '-select_streams', 'v:0',
+      '-show_entries', 'packet=dts_time',
+      '-of', 'csv=p=0', outPath,
+    ]);
+    const dts = pOut.toString().trim().split('\n').map(Number);
+    assert.equal(dts.length, nFrames, `${name}: packet count matches nb_frames`);
+    for (let k = 1; k < dts.length; k++) {
+      const step = dts[k] - dts[k - 1];
+      assert.ok(Math.abs(step - frameDur) < 0.004,
+        `${name}: non-uniform DTS step ${step.toFixed(4)}s at packet ${k} (want ~${frameDur}s)`);
+    }
+  }
+
+  // 5. Concatenated TS (10 s B-frame + 2 s zerolatency non-B-frame, silent and with audio):
+  //    tail scan must skip second segment's pre-start_time PTS within 60 s instead of wrapping +26.5 h.
+  for (const withAudio of [false, true]) {
+    const tag = withAudio ? 'aud' : 'sil';
+    const audioIn = withAudio ? ['-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=10'] : [];
+    const audioInB = withAudio ? ['-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2'] : [];
+    const audioEnc = withAudio ? ['-c:a', 'aac', '-b:a', '96k'] : [];
+    await ffmpeg(
+      '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=25:duration=10,noise=alls=40:allf=t',
+      ...audioIn,
+      '-c:v', 'libx264', '-preset', 'superfast', '-g', '50', '-b:v', '12M', '-maxrate', '12M', '-bufsize', '12M',
+      '-pix_fmt', 'yuv420p', ...audioEnc, '-f', 'mpegts', at(`cat-a-${tag}.ts`),
+    );
+    await ffmpeg(
+      '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=25:duration=2,noise=alls=40:allf=t',
+      ...audioInB,
+      '-c:v', 'libx264', '-preset', 'superfast', '-tune', 'zerolatency', '-g', '50', '-b:v', '12M', '-maxrate', '12M', '-bufsize', '12M',
+      '-pix_fmt', 'yuv420p', ...audioEnc, '-f', 'mpegts', at(`cat-b-${tag}.ts`),
+    );
+    await writeFile(at(`cat-ab-${tag}.ts`), Buffer.concat([
+      await readFile(at(`cat-a-${tag}.ts`)),
+      await readFile(at(`cat-b-${tag}.ts`)),
+    ]));
+    const cat = await page.run(async (file) => {
+      const media = await load(file);
+      try {
+        return { durationUs: media.info.durationUs };
+      } finally {
+        await media.close();
+      }
+    }, `cat-ab-${tag}.ts`);
+    assert.ok(cat.durationUs >= 9_950_000 && cat.durationUs <= 10_100_000,
+      `concatenated ${tag} TS durationUs=${cat.durationUs}, want ~10s (pre-start_time wrap bug?)`);
   }
 });

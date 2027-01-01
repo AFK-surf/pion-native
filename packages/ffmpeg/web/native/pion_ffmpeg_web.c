@@ -446,6 +446,7 @@ typedef struct copied {
     int sps_silent;      // an SPS of the input looked at last does not say how far its pictures are out of order
     int cur_input_reorder; // max explicit SPS reorder depth seen while scanning the current input (-1 if none)
     int *input_reorder;  // per-input measured reorder depth from `smart_measure_order` (-1 if not measured)
+    int64_t *input_key_shift; // per-input measured keyframe `pts - dts` in `c->video->time_base` ticks (-1 if unseen)
     order_t order;       // of the pictures copied since the run began
     int64_t bridge_dts_shift; // global DTS advance (in c->video->time_base ticks) matching max input B-frame reorder delay
     int64_t input_dts_extra;  // extra DTS advance for copied packets of the current input (= bridge_dts_shift - input shift)
@@ -749,6 +750,7 @@ static void job_free(job_t *j) {
     free(j->copy.src_hevc_ed);
     free(j->copy.active_hevc_ed);
     free(j->copy.input_reorder);
+    free(j->copy.input_key_shift);
     free(j->copy.win_starts);
     free(j->copy.win_ends);
     free(j->copy.pending_win_starts);
@@ -5252,10 +5254,17 @@ static int smart_measure_order(copied_t *c, reader_t *r, int stream, const int64
     int64_t bytes = 0;
     int rc = 0;
     int max_after = 0;
+    int64_t max_key_shift = -1;
     for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
         r->fmt->streams[i]->discard = (int)i == stream ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
     }
-    const AVStream *st = r->fmt->streams[stream];
+    AVStream *st = r->fmt->streams[stream];
+    const AVRational fr = stream_frame_rate(r->fmt, st);
+    const int64_t max_plausible = c->video != NULL
+        ? (fr.num > 0 && fr.den > 0
+               ? av_rescale_q(MOST_AHEAD, (AVRational){fr.den, fr.num}, c->video->time_base)
+               : av_rescale_q(2, (AVRational){1, 1}, c->video->time_base))
+        : 0;
     for (int i = 0; i < n_parts && rc >= 0; i++) {
         const int64_t *p = parts + (size_t)i * PION_FFMPEG_PART_CELLS;
         if (p[6] != input) {
@@ -5273,6 +5282,13 @@ static int smart_measure_order(copied_t *c, reader_t *r, int stream, const int64
             if (r->pkt->stream_index != stream || r->pkt->pts == AV_NOPTS_VALUE) {
                 continue;
             }
+            if (c->video != NULL && can_start(st->codecpar, r->pkt, 0) &&
+                r->pkt->dts != AV_NOPTS_VALUE && r->pkt->pts >= r->pkt->dts) {
+                int64_t gap = av_rescale_q(r->pkt->pts - r->pkt->dts, st->time_base, c->video->time_base);
+                if (gap >= 0 && gap <= max_plausible && gap > max_key_shift) {
+                    max_key_shift = gap;
+                }
+            }
             n++;
             int after = order_add(&order, r->pkt->pts);
             if (after > MOST_AHEAD) {
@@ -5289,8 +5305,13 @@ static int smart_measure_order(copied_t *c, reader_t *r, int stream, const int64
         }
         rc = rc == AVERROR_EOF ? 0 : rc;
     }
-    if (rc >= 0 && c->input_reorder != NULL && input >= 0 && input < c->n_files) {
-        c->input_reorder[input] = max_after;
+    if (rc >= 0 && input >= 0 && input < c->n_files) {
+        if (c->input_reorder != NULL) {
+            c->input_reorder[input] = max_after;
+        }
+        if (c->input_key_shift != NULL) {
+            c->input_key_shift[input] = (max_key_shift == 0 && max_after > 0) ? -1 : max_key_shift;
+        }
     }
     av_packet_unref(r->pkt);
     return rc;
@@ -6024,16 +6045,20 @@ static int copy_check_audio_frame(copied_t *c, const AVCodecParameters *par, con
 }
 
 // Computes a video stream's B-frame reorder DTS advance (keyframe pts - dts) in `out_tb` ticks, or 0 if no reorder.
-// When `measured_reorder >= 0` (from `smart_measure_order`), trust it directly instead of decoder-guessed `video_delay`.
-static int64_t smart_video_dts_shift(AVStream *in, AVRational fr, AVRational out_tb, int measured_reorder) {
+// When `key_shift >= 0` (measured directly from keyframe `pts - dts` in `out_tb`), trust it directly; otherwise fall
+// back to `video_delay` / `measured_reorder` and the container index's initial delay.
+static int64_t smart_video_dts_shift(AVStream *in, AVRational fr, AVRational out_tb, int64_t key_shift, int measured_reorder) {
     if (in == NULL) {
         return 0;
     }
-    const int delay = measured_reorder >= 0 ? measured_reorder : in->codecpar->video_delay;
+    if (key_shift >= 0) {
+        return key_shift;
+    }
+    const int delay = measured_reorder >= 0 ? FFMAX(measured_reorder, in->codecpar->video_delay) : in->codecpar->video_delay;
     int64_t est = delay > 0 && fr.num > 0 && fr.den > 0
         ? av_rescale_q(delay, (AVRational){fr.den, fr.num}, out_tb)
         : 0;
-    if (measured_reorder < 0 && in->start_time != AV_NOPTS_VALUE && avformat_index_get_entries_count(in) > 0) {
+    if (in->start_time != AV_NOPTS_VALUE && avformat_index_get_entries_count(in) > 0) {
         const AVIndexEntry *e0 = avformat_index_get_entry(in, 0);
         if (e0 != NULL && e0->timestamp != AV_NOPTS_VALUE && in->start_time > e0->timestamp) {
             int64_t measured = av_rescale_q(in->start_time - e0->timestamp, in->time_base, out_tb);
@@ -8346,7 +8371,16 @@ static int web_scan_atc_sei(enum AVCodecID codec, const uint8_t *data, int len, 
                                  ? h264_ebsp_to_rbsp(data + nalu_start, n, rbsp, n)
                                  : hevc_ebsp_to_rbsp(data + nalu_start, n, rbsp, n);
             int trc = 0;
-            for (int off = 0; off < rlen && rbsp[off] != 0x80;) {
+            for (int off = 0; off < rlen;) {
+                if (rbsp[off] == 0x80) {
+                    int trail = off + 1;
+                    while (trail < rlen && rbsp[trail] == 0) {
+                        trail++;
+                    }
+                    if (trail == rlen) {
+                        break; // RBSP trailing bits, not SEI payload type 128
+                    }
+                }
                 int ptype = 0, psize = 0;
                 while (off < rlen && rbsp[off] == 0xff) {
                     ptype += 255;
@@ -8796,7 +8830,8 @@ static int32_t open_file(job_t *j, int i) {
                         st = rc == PION_FFMPEG_E_JOIN_OPEN ? rc : status_of(rc);
                     } else {
                         const int mr = j->copy.input_reorder != NULL && i >= 0 && i < j->copy.n_files ? j->copy.input_reorder[i] : -1;
-                        int64_t sh = smart_video_dts_shift(vst, j->copy.rate, j->copy.video->time_base, mr);
+                        const int64_t ks = j->copy.input_key_shift != NULL && i >= 0 && i < j->copy.n_files ? j->copy.input_key_shift[i] : -1;
+                        int64_t sh = smart_video_dts_shift(vst, j->copy.rate, j->copy.video->time_base, ks, mr);
                         j->copy.input_dts_extra = j->copy.bridge_dts_shift > sh ? j->copy.bridge_dts_shift - sh : 0;
                     }
                 }
@@ -9462,9 +9497,11 @@ static int job_step(job_t *j, int for_sound, int64_t *info) {
         if (j->video_over) {
             AVStream *vin = r->fmt->streams[j->video_index];
             const int mr = j->copy.input_reorder != NULL && j->input >= 0 && j->input < j->copy.n_files ? j->copy.input_reorder[j->input] : -1;
+            const int64_t ks_tb = j->copy.input_key_shift != NULL && j->input >= 0 && j->input < j->copy.n_files ? j->copy.input_key_shift[j->input] : -1;
+            const int64_t ks_us = ks_tb >= 0 && j->copy.video != NULL ? av_rescale_q(ks_tb, j->copy.video->time_base, US) : -1;
             int64_t stop_us = p->pts != AV_NOPTS_VALUE
                 ? rel_us(r, vin, p->pts)
-                : (p->dts != AV_NOPTS_VALUE ? rel_us(r, vin, p->dts) + smart_video_dts_shift(vin, j->copy.rate, US, mr) : AV_NOPTS_VALUE);
+                : (p->dts != AV_NOPTS_VALUE ? rel_us(r, vin, p->dts) + smart_video_dts_shift(vin, j->copy.rate, US, ks_us, mr) : AV_NOPTS_VALUE);
             if (j->copy.mode != 0 && !j->copy.passed && !goes_on(j, j->part + 1)) {
                 j->copy.run_end_pos = p->pos;
                 j->copy.run_end_dts = p->dts;
@@ -9784,12 +9821,15 @@ static int32_t start_copy(job_t *j, const char *in_url, const char *url, const i
         }
         c->n_files = j->n_inputs;
         free(c->input_reorder);
+        free(c->input_key_shift);
         c->input_reorder = malloc((size_t)j->n_inputs * sizeof(*c->input_reorder));
-        if (c->input_reorder == NULL) {
+        c->input_key_shift = malloc((size_t)j->n_inputs * sizeof(*c->input_key_shift));
+        if (c->input_reorder == NULL || c->input_key_shift == NULL) {
             return PION_FFMPEG_E_NOMEM;
         }
         for (int idx = 0; idx < j->n_inputs; idx++) {
             c->input_reorder[idx] = -1;
+            c->input_key_shift[idx] = -1;
         }
         c->cur_input_reorder = -1;
         c->said = headers_of(in->codecpar);
@@ -9834,7 +9874,7 @@ static int32_t start_copy(job_t *j, const char *in_url, const char *url, const i
                 return st;
             }
         }
-        int64_t shift0 = smart_video_dts_shift(vst0, c->rate, c->video->time_base, c->input_reorder[j->input]);
+        int64_t shift0 = smart_video_dts_shift(vst0, c->rate, c->video->time_base, c->input_key_shift[j->input], c->input_reorder[j->input]);
         c->bridge_dts_shift = shift0;
         // Pre-scan all other joined inputs so every bridge VPS/SPS (including the very first run) uses the
         // global maximum reorder/DPB/level and DTS reorder shift across all inputs in the export.
@@ -9870,7 +9910,7 @@ static int32_t start_copy(job_t *j, const char *in_url, const char *url, const i
                         c->video->codecpar->video_delay = vst->codecpar->video_delay;
                     }
                     AVRational other_fr = stream_frame_rate(tmp->fmt, vst);
-                    int64_t sh = smart_video_dts_shift(vst, other_fr, c->video->time_base, c->input_reorder[idx]);
+                    int64_t sh = smart_video_dts_shift(vst, other_fr, c->video->time_base, c->input_key_shift[idx], c->input_reorder[idx]);
                     if (sh > c->bridge_dts_shift) {
                         c->bridge_dts_shift = sh;
                     }
@@ -9954,6 +9994,11 @@ static int32_t start_copy(job_t *j, const char *in_url, const char *url, const i
         (c->video->time_base.num != pre_tb.num || c->video->time_base.den != pre_tb.den)) {
         c->bridge_dts_shift = av_rescale_q(c->bridge_dts_shift, pre_tb, c->video->time_base);
         c->input_dts_extra = av_rescale_q(c->input_dts_extra, pre_tb, c->video->time_base);
+        for (int idx = 0; c->input_key_shift != NULL && idx < c->n_files; idx++) {
+            if (c->input_key_shift[idx] > 0) {
+                c->input_key_shift[idx] = av_rescale_q(c->input_key_shift[idx], pre_tb, c->video->time_base);
+            }
+        }
     }
     return rc < 0 ? status_of(rc) : 0;
 }

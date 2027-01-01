@@ -5003,6 +5003,8 @@ static void test_skip_slots_keeps_free(void) {
   }
   IS(c, -ENFILE);
   CHECK(n >= 1 && n <= 7);
+  const int32_t order[] = {2, 0, 1};
+  IS(pion_aio_fake_open(order, 3, 10), -ENFILE); /* and the list that it took of this is given back once */
   IS(pion_aio_shutdown(io), 0); /* freed slots remain on `g_free`, while `g_used == SLOTS` */
   pion_aio_test_skip_slots(65530);
   io = pion_aio_fake_open(NULL, 0, 1);
@@ -5425,8 +5427,10 @@ int main(int argc, char **argv) {
   if (!TSAN) SECTION(PION_AIO_AUTO, "no memory", g_cores = 2; RUN(test_memory(PION_AIO_AUTO)); g_cores = 1; RUN(test_memory_ends()));
   if (!TSAN && io > 0) SECTION(PION_AIO_URING, "no memory", RUN(test_memory(PION_AIO_URING)));
   if (!TSAN) SECTION(PION_AIO_EPOLL, "no memory", RUN(test_memory(PION_AIO_EPOLL)));
-  if (!TSAN) SECTION(PION_AIO_FIBERS, "no memory", RUN(test_memory(PION_AIO_FIBERS)));
 #ifdef FIBERS
+  if (!TSAN) SECTION(PION_AIO_FIBERS, "no memory", RUN(test_memory(PION_AIO_FIBERS)));
+  SECTION(PION_AIO_AUTO, "no memory", RUN(test_memory_batch(PION_AIO_AUTO)); RUN(test_batch_untold(PION_AIO_AUTO)));
+  SECTION(PION_AIO_FIBERS, "no memory", RUN(test_batch_untold(PION_AIO_FIBERS)); without_ring(RUN(test_memory_batch(PION_AIO_FIBERS)); RUN(test_batch_untold(PION_AIO_FIBERS))));
   if (!TSAN) SECTION(PION_AIO_FIBERS, "names", RUN(test_names_known()); RUN(test_names_in_vain()); RUN(test_names_elsewhere()); for (int i = 0; i < 2; i++) RUN(test_names_held_up(i)); RUN(test_names_bound()); RUN(test_names_too_late()); RUN(test_names_served()));
 #endif
   if (io > 0) {
@@ -5516,8 +5520,10 @@ int main(int argc, char **argv) {
   ALWAYS(test_system_opens(PION_AIO_KQUEUE));
   if (!TSAN) SECTION(PION_AIO_AUTO, "no memory", g_cores = 2; RUN(test_memory(PION_AIO_AUTO)); g_cores = 1; RUN(test_memory_ends()));
   if (!TSAN) SECTION(PION_AIO_KQUEUE, "no memory", RUN(test_memory(PION_AIO_KQUEUE)));
-  if (!TSAN) SECTION(PION_AIO_FIBERS, "no memory", RUN(test_memory(PION_AIO_FIBERS)));
 #ifdef FIBERS
+  if (!TSAN) SECTION(PION_AIO_FIBERS, "no memory", RUN(test_memory(PION_AIO_FIBERS)));
+  SECTION(PION_AIO_AUTO, "no memory", RUN(test_memory_batch(PION_AIO_AUTO)); RUN(test_batch_untold(PION_AIO_AUTO)));
+  SECTION(PION_AIO_FIBERS, "no memory", RUN(test_memory_batch(PION_AIO_FIBERS)); RUN(test_batch_untold(PION_AIO_FIBERS)));
   SECTION(PION_AIO_FIBERS, "fork", test_forks());
   SECTION(PION_AIO_FIBERS, "fork", test_forked());
   SECTION(PION_AIO_KQUEUE, "fork", test_forked());

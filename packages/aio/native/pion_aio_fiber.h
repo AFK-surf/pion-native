@@ -1612,6 +1612,9 @@ static int batch_fd(const batch *b) {
 #endif
   return b->ep >= 0 ? b->ep : b->wake_fd;
 }
+#ifdef PION_AIO_TESTING
+int32_t pion_aio_test_batch_fd(int64_t h) { return batch_fd(slot_at(h)->p); }
+#endif
 #endif
 /* What each of the three rings has: `ring_ask`, `op_cancel`, `fiber_sleep` until a time, `fiber_poll` until something can be
  * read or written (0 or an error; `fd` is of the handle of `of`, whose close ends it too), `fiber_file`. */
@@ -1745,12 +1748,15 @@ static int32_t fiber_send(slot *s, task *t, const uint8_t *p, int32_t len, int64
 }
 #endif
 #ifndef _WIN32
-/* Until something came for the batch, the time is over or the task was canceled: the caller looks which. */
+/* Until something came for the batch, the time is over or the task was canceled: the caller looks which. With no room for what the task waits with
+ * (memory, or a place in the epoll set) it looks each millisecond: the `close` of a batch has to wait for what is under way. Any other error is for the
+ * program, since nobody would ever tell of this batch. */
 static int32_t fiber_until(batch *b, int64_t deadline) {
   sched *s = t_sched; /* a batch keeps its task at this one */
   s->batches++;
   int32_t r = fiber_poll(batch_fd(b), POLLIN, slot_at(b->self), deadline);
   s->batches--;
+  if (r == -ENOMEM || r == -ENOSPC) { fiber_rest(); return 0; }
   return r >= 0 || r == -ECANCELED || r == -EINTR || r == -EAGAIN ? 0 : r;
 }
 #endif

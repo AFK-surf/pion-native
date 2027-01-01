@@ -121,6 +121,136 @@ static void test_memory(int32_t as) {
     left_nothing(handles, fds);
   }
 }
+#if defined(FIBERS) && !defined(_WIN32)
+/* No room, for memory or in an epoll set, while a task waits for its batch: what it asked for comes all the same, and a close goes on until the file is done with. Given up
+ * there, a batch, its buffers, the file and the `Io` stayed open for good, and one with a ring failed ever after. */
+enum { M_EACH = -2 };
+static struct { void (*what)(fjob *); int64_t io; int32_t in_set, behind, left; } g_lack;
+static int32_t m_lacks(int32_t behind) {
+#ifdef __linux__
+  if (g_lack.in_set) return pion_aio_test_set_full(behind);
+#endif
+  return pion_aio_test_no_room(behind);
+}
+static void m_waits_for_it(fjob *j) {
+  pion_aio_done d;
+  int64_t b = pion_aio_batch_open(j->io, 2, 64);
+  CHECK(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 1, 7) > 0);
+  m_lacks(g_lack.behind);
+  IS(pion_aio_batch_wait(b, &d, 1, M_LONG), 1);
+  g_lack.left = m_lacks(-1);
+  IS(d.tag, 7);
+  pion_aio_batch_close(b);
+}
+static void m_closes_it(fjob *j) {
+  enum { LONG = 32 << 20 }; /* that takes some ms, and what nobody has begun yet would only be canceled */
+  int64_t f = pion_aio_open_file(j->io, g_path, (int32_t)strlen(g_path), 0, 1), b = pion_aio_batch_open(j->io, 1, LONG);
+  CHECK(pion_aio_batch_submit(b, PION_AIO_WRITE, f, buf_of(b), 0, LONG, 0, 0) > 0);
+  IS(pion_aio_sleep(j->io, 1), 0);
+  m_lacks(g_lack.behind);
+  pion_aio_batch_close(b);
+  g_lack.left = m_lacks(-1);
+  pion_aio_close_file(j->io, f);
+}
+/* As long as there is none the others of its thread have their turn between two looks, also with nobody to take them over. One of them gives the room back. */
+static void m_gives_it_back(fjob *j) {
+  while (!j->got) IS(pion_aio_sleep(j->io, 1), 0);
+  IS(pion_aio_sleep(j->io, 3), 0);
+  IS(m_lacks(-1), M_EACH);
+  j->got = 2;
+  IS(pion_aio_batch_wake(j->a), 0);
+}
+static void m_lets_others(fjob *j) {
+  pion_aio_done d;
+  fjob other = {.f = m_gives_it_back, .io = g_lack.io, .a = pion_aio_batch_open(j->io, 1, 64)};
+  pion_aio_batch_waker(other.a);
+  pion_aio_test_takes(0);
+  fgo(&other);
+  IS(pion_aio_sleep(j->io, 1), 0); /* it has begun, which takes memory */
+  m_lacks(M_EACH);
+  other.got = 1;
+  IS(pion_aio_batch_wait(other.a, &d, 1, M_LONG), 0);
+  IS(other.got, 2);
+  pion_aio_test_takes(1);
+  pion_aio_batch_close(other.a);
+  g_lack.left = 0;
+}
+/* Any other error the program hears of, each time: here what tells of the batch is gone, and a task that only looked at it would wait for good. */
+static void m_hears_of_it(fjob *j) {
+  pion_aio_done d;
+  int low[8];
+  (void)j;
+  for (int i = 0; i < 8; i++) CHECK((low[i] = dup(2)) >= 0);
+  int64_t io = pion_aio_open(PION_AIO_THREADS, 1), b = pion_aio_batch_open(io, 1, 64);
+  pion_aio_batch_waker(b);
+  int fd = pion_aio_test_batch_fd(b), kept = dup(fd);
+  CHECK(kept >= 0);
+  for (int i = 0; i < 8; i++) CHECK(!close(low[i])); /* so nobody gets its number meanwhile */
+  CHECK(!close(fd));
+  for (int i = 0; i < 3; i++) IS(pion_aio_batch_wait(b, &d, 1, M_LONG), -EBADF);
+  CHECK(dup2(kept, fd) == fd && !close(kept));
+  IS(pion_aio_batch_wake(b), 0);
+  IS(pion_aio_batch_wait(b, &d, 1, M_LONG), 0);
+  pion_aio_batch_close(b);
+  IS(pion_aio_shutdown(io), 0);
+  g_lack.left = 0;
+}
+#ifdef __linux__
+/* And where it is the thread's own epoll set that failed the batch goes on, with its ring. */
+static void m_blames_no_ring(fjob *j) {
+  pion_aio_done d;
+  int64_t b = pion_aio_batch_open(j->io, 1, 64);
+  CHECK(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 20, 7) > 0);
+  pion_aio_test_set_says(-EBADF);
+  pion_aio_test_set_full(0);
+  int32_t r = pion_aio_batch_wait(b, &d, 1, M_LONG);
+  if (pion_aio_test_set_full(-1) < 0) { /* not where the tasks of a thread wait by a ring */
+    IS(r, -EBADF);
+    r = pion_aio_batch_wait(b, &d, 1, M_LONG);
+  }
+  pion_aio_test_set_says(-ENOSPC);
+  IS(r, 1);
+  IS(d.tag, 7);
+  pion_aio_batch_close(b);
+  g_lack.left = 0;
+}
+#endif
+/* With `Auto` the others leave the thread of a task with a batch before it waits, which it then does as a thread without tasks. Not while the task has a group of another `Io` open. */
+static void m_within(fjob *j) {
+  g_lack.io = pion_aio_open(PION_AIO_FIBERS, 1);
+  IS(pion_aio_group_enter(g_lack.io), 0);
+  g_lack.what(j);
+  pion_aio_group_exit();
+  IS(pion_aio_shutdown(g_lack.io), 0);
+}
+static void m_rounds(int32_t as, void (*what)(fjob *)) {
+  int fds = count_fds(), handles = pion_aio_test_open_handles();
+  g_lack.what = what;
+  for (g_lack.left = -1, g_lack.behind = 0; g_lack.left < 0; g_lack.behind++) {
+    fjob j = {.f = m_within, .io = pion_aio_open(as, 10)}; /* of its own: the thread of another one has that room already */
+    IS(pion_aio_group_enter(j.io), 0);
+    fgo(&j);
+    pion_aio_group_exit();
+    IS(pion_aio_shutdown(j.io), 0);
+    left_nothing(handles, fds);
+  }
+}
+static void test_memory_batch(int32_t as) {
+#ifdef __linux__
+  enum { LACKS = 2 };
+#else
+  enum { LACKS = 1 }; /* there are no such sets */
+#endif
+  for (g_lack.in_set = 0; g_lack.in_set < LACKS; g_lack.in_set++) { m_rounds(as, m_waits_for_it); m_rounds(as, m_closes_it); m_rounds(as, m_lets_others); }
+  cut_file(0);
+}
+static void test_batch_untold(int32_t as) {
+  m_rounds(as, m_hears_of_it);
+#ifdef __linux__
+  m_rounds(as, m_blames_no_ring);
+#endif
+}
+#endif
 #if defined(FIBERS) && !defined(__SANITIZE_THREAD__) && !defined(_WIN32)
 static void m_locks(fjob *j) { /* one after the other: first what tests before this one let go of is used up (`shard.spare`) */
   static lock m[1 << 16];

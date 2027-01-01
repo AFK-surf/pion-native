@@ -30,9 +30,10 @@ int64_t pion_aio_test_in_vain(int64_t h) {
 static _Atomic int32_t g_no_pwait2;
 void pion_aio_test_no_pwait2(int32_t yes) { atomic_store(&g_no_pwait2, yes); }
 #define NO_PWAIT2() atomic_load(&g_no_pwait2)
-static _Atomic int32_t g_set_full = -1;
-void pion_aio_test_set_full(int32_t behind) { atomic_store(&g_set_full, behind); }
-#define SET_FULL() falls_on(&g_set_full)
+static _Atomic int32_t g_set_full = -1, g_set_says = -ENOSPC;
+int32_t pion_aio_test_set_full(int32_t behind) { return atomic_exchange(&g_set_full, behind); }
+void pion_aio_test_set_says(int32_t e) { atomic_store(&g_set_says, e); }
+#define SET_FULL() (falls_on(&g_set_full) ? atomic_load(&g_set_says) : 0)
 #else
 #define NO_PWAIT2() 0
 #define SET_FULL() 0
@@ -177,7 +178,8 @@ static void epoll_ask(sched *s, int64_t wait) {
 /* EEXIST: the ring of a batch that is over, which the thread kept for this one. */
 static int32_t epoll_put(int set, int fd, uint32_t what, uint64_t h) {
   struct epoll_event ev = {.events = what | EPOLLET, .data.u64 = h};
-  if (SET_FULL()) return -ENOSPC; /* as when this user has `max_user_watches` of them */
+  int32_t full = SET_FULL(); /* as when this user has `max_user_watches` of them */
+  if (full) return full;
   return epoll_ctl(set, EPOLL_CTL_ADD, fd, &ev) && (errno != EEXIST || epoll_ctl(set, EPOLL_CTL_MOD, fd, &ev)) ? -errno : 0;
 }
 /* Only for whoever has just tried and got EAGAIN, or has just made `fd`: see above. */

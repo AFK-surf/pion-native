@@ -8752,6 +8752,7 @@ static int32_t open_file(job_t *j, int i) {
     rcfg[PION_FFMPEG_RCFG_AUDIO] = (j->inputs[i] & PION_FFMPEG_INPUT_SOUND) != 0;
     rcfg[PION_FFMPEG_RCFG_THREADS] = j->threads;
     j->r->fast_video_probe = j->decode;
+    j->r->io_buf_size = j->copy.mode != 0 ? 524288 : 0;
     int32_t st = reader_start(j->r, url, rcfg);
     if (st == PION_FFMPEG_E_NO_STREAM && j->want_video && j->decode && j->r->fmt != NULL) {
         st = 0; // there is no sound; the video is looked for below
@@ -8784,6 +8785,7 @@ static int32_t open_file(job_t *j, int i) {
             return PION_FFMPEG_E_NOMEM;
         }
         j->video_index = -1;
+        j->r->io_buf_size = j->copy.mode != 0 ? 524288 : 0;
         st = reader_start(j->r, url, rcfg);
         if (st == PION_FFMPEG_E_NO_STREAM && j->want_video && j->decode && j->r->fmt != NULL) {
             st = 0;

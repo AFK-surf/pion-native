@@ -736,8 +736,8 @@ class Job {
     this.check(this.ff.core._pion_ffmpeg_web_job_finish(this.handle));
   }
 
-  enablePrefetch() {
-    for (const f of this.files) f.file?.enablePrefetch?.();
+  enablePrefetch(compact = false) {
+    for (const f of this.files) f.file?.enablePrefetch?.(compact);
   }
 
   /** For whoever keeps a job that has nothing to do for now: it forgets what it read of its files. */

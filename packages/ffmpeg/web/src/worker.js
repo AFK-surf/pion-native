@@ -663,7 +663,7 @@ const ops = {
   },
 
   /** Streams the file's audio through RNNoise v0.1.1 Wasm in bounded 30 s chunks into OPFS (or memory fallback) as a 48 kHz WAV. */
-  denoiseSound({ file: { blob, info }, target, signal, tell }) {
+  denoiseSound({ file: { blob, info }, target, compact = compactMode, signal, tell }) {
     return outliving(async () => {
       const ff = await ffmpeg();
       const srcChannels = info.audio === null ? 0 : (info.streams[info.audio]?.channels || 0);
@@ -681,7 +681,7 @@ const ops = {
       }
       let output;
       try {
-        output = await openOutput(null, target, null, 'wav');
+        output = await openOutput(null, target, null, 'wav', { compact });
         const expectedSamples = Math.max(1, Math.round((Math.max(info.durationUs, 1) / 1e6) * LOUDNESS_RATE));
         await streamDenoise({
           nextPiece: () => {
@@ -842,12 +842,12 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
       retryAudio = false;
       signal.throwIfAborted();
       const useSoundEnc = copyHasOutSound ? await getAudioInfo() : null;
-      const output = await openOutput(handle, target, sink, format);
+      const output = await openOutput(handle, target, sink, format, { reserveBytes: copyPlan.reserveBytes ?? 0, compact });
       try {
         const done = copyPlan.patch
           ? await patchExport(ff, {
             file, plan: copyPlan, output, edit, size, copy: what, sound, sounds,
-            soundEncoder: useSoundEnc, overlays, signal,
+            soundEncoder: useSoundEnc, overlays, compact, signal,
             onProgress: (progress) => tell({ progress, bytes: output.size, decodedBy: null, encodedBy: null }),
           })
           : await copyPictures(ff, {
@@ -855,6 +855,7 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
             soundEncoder: useSoundEnc,
             smartRuns: copyPlan.runs ?? null, smartDecoders: copyPlan.smartDecoders ?? null, smartEncoder: copyPlan.smartEncoder ?? null,
             smartBridgeDecode: copyPlan.smartBridgeDecode ?? 'browser',
+            compact,
             signal,
             onProgress: (progress) => tell({ progress, bytes: output.size, decodedBy: null, encodedBy: null }),
           });
@@ -884,7 +885,7 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
   for (;;) {
     signal.throwIfAborted();
     const useSoundEnc = transcodeHasOutSound ? await getAudioInfo() : null;
-    const output = await openOutput(handle, target, sink, format);
+    const output = await openOutput(handle, target, sink, format, { compact });
     try {
       const done = await naming(how, () => (isGif ? makeGif : transcode)(ff, {
         ...how, output, edit, size, prefer: { ...file.prefer, draw: preferDraw }, sound, sounds, soundEncoder: useSoundEnc, overlays, encoder, compact, signal,

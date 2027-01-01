@@ -14,7 +14,7 @@ let release;
 // the graphics card, those of them that the worker read back from it, the most of these that it still had to draw, decoders and pictures
 // of theirs that nobody closed yet, the most decoders at once, bytes read of files, pictures that an encoder gave ahead of others, the
 // milliseconds spent in FFmpeg, and its memory.
-const counts = { fault: 'counts', decoded: 0, submitted: 0, copied: 0, drawn: 0, readBack: 0, asked: 0, decoders: 0, mostDecoders: 0, held: 0, read: 0, swapped: 0, readers: 0, ffmpegMs: 0, memoryBytes: 0 };
+const counts = { fault: 'counts', decoded: 0, submitted: 0, copied: 0, drawn: 0, readBack: 0, asked: 0, decoders: 0, mostDecoders: 0, held: 0, read: 0, swapped: 0, readers: 0, ffmpegMs: 0, memoryBytes: 0, asyncWriters: 0, syncWrites: 0 };
 let memory = null;
 // And `bitmaps`: those that the worker made, and neither closed nor gave away.
 let bitmaps = [];
@@ -418,6 +418,7 @@ if (typeof FileSystemSyncAccessHandle !== 'undefined') {
     if (armed.has('trace-file')) postMessage({ fault: 'closed-file' });
   };
   FileSystemSyncAccessHandle.prototype.write = function (data, options) {
+    counts.syncWrites++;
     if (take('lose-file')) close.call(this); // as when site data disappears during the write
     const fault = tooMuch(data.length);
     if (fault === null) return write.call(this, data, options);
@@ -447,6 +448,25 @@ if (typeof FileSystemSyncAccessHandle !== 'undefined') {
     const fault = take('store');
     if (fault) refuse(fault, 0);
     return createSyncAccessHandle.apply(this, args);
+  };
+}
+if (typeof Worker !== 'undefined') {
+  const RealWorker = Worker;
+  globalThis.Worker = class extends RealWorker {
+    constructor(url, options) {
+      if (String(url).endsWith('/src/opfs-writer.js')) {
+        counts.asyncWriters++;
+        const hold = take('hold-nested-close');
+        if (hold) {
+          const next = new URL('../test/opfs-writer-fault.js', url);
+          next.searchParams.set('holdCloseMs', String(hold.ms ?? 8000));
+          postMessage({ fault: 'async-writer-opened', heldClose: true });
+          super(next, options);
+          return;
+        }
+      }
+      super(url, options);
+    }
   };
 }
 if (typeof FileSystemWritableFileStream !== 'undefined') {

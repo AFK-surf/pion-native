@@ -444,6 +444,8 @@ typedef struct copied {
     int n_files;         // how many files the export reads
     colours_t said;      // what the headers of every picture that an encoder gives are to say, in a job without copies too
     int sps_silent;      // an SPS of the input looked at last does not say how far its pictures are out of order
+    int cur_input_reorder; // max explicit SPS reorder depth seen while scanning the current input (-1 if none)
+    int *input_reorder;  // per-input measured reorder depth from `smart_measure_order` (-1 if not measured)
     order_t order;       // of the pictures copied since the run began
     int64_t bridge_dts_shift; // global DTS advance (in c->video->time_base ticks) matching max input B-frame reorder delay
     int64_t input_dts_extra;  // extra DTS advance for copied packets of the current input (= bridge_dts_shift - input shift)
@@ -746,6 +748,7 @@ static void job_free(job_t *j) {
     free(j->copy.src_sps_pps);
     free(j->copy.src_hevc_ed);
     free(j->copy.active_hevc_ed);
+    free(j->copy.input_reorder);
     free(j->copy.win_starts);
     free(j->copy.win_ends);
     free(j->copy.pending_win_starts);
@@ -3201,6 +3204,9 @@ static int smart_record_src_sps(copied_t *c, const AVCodecParameters *par, const
     note_colours(c, &sps.colours);
     c->src_sps_parsed = 1;
     c->sps_silent |= !sps.has_br && sps.pic_order_cnt_type != 2;
+    if (sps.has_br && sps.max_num_reorder_frames > c->cur_input_reorder) {
+        c->cur_input_reorder = sps.max_num_reorder_frames;
+    }
     if (sps.level_idc > c->src_max_level) {
         c->src_max_level = sps.level_idc;
     }
@@ -3691,6 +3697,9 @@ static int smart_record_src_hevc_sps(copied_t *c, const AVCodecParameters *par, 
         c->src_max_level = sps.level_idc;
     }
     int reorder = sps.max_reorder;
+    if (sps.max_reorder > c->cur_input_reorder) {
+        c->cur_input_reorder = sps.max_reorder;
+    }
     int dpb = sps.max_dpb;
     if (par != NULL && par->video_delay > reorder) {
         reorder = par->video_delay;
@@ -5242,6 +5251,7 @@ static void smart_wait_for(copied_t *c, int after) {
 static int smart_measure_order(copied_t *c, reader_t *r, int stream, const int64_t *parts, int n_parts, int input) {
     int64_t bytes = 0;
     int rc = 0;
+    int max_after = 0;
     for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
         r->fmt->streams[i]->discard = (int)i == stream ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
     }
@@ -5269,12 +5279,18 @@ static int smart_measure_order(copied_t *c, reader_t *r, int stream, const int64
                 rc = PION_FFMPEG_E_NO_TIMES; // no film is that much out of order: its times are wrong
             } else {
                 smart_wait_for(c, after);
+                if (after > max_after) {
+                    max_after = after;
+                }
             }
             if (r->pkt->dts != AV_NOPTS_VALUE && rel_us(r, st, r->pkt->dts) > p[1]) {
                 break;
             }
         }
         rc = rc == AVERROR_EOF ? 0 : rc;
+    }
+    if (rc >= 0 && c->input_reorder != NULL && input >= 0 && input < c->n_files) {
+        c->input_reorder[input] = max_after;
     }
     av_packet_unref(r->pkt);
     return rc;
@@ -6008,14 +6024,16 @@ static int copy_check_audio_frame(copied_t *c, const AVCodecParameters *par, con
 }
 
 // Computes a video stream's B-frame reorder DTS advance (keyframe pts - dts) in `out_tb` ticks, or 0 if no reorder.
-static int64_t smart_video_dts_shift(AVStream *in, AVRational fr, AVRational out_tb) {
+// When `measured_reorder >= 0` (from `smart_measure_order`), trust it directly instead of decoder-guessed `video_delay`.
+static int64_t smart_video_dts_shift(AVStream *in, AVRational fr, AVRational out_tb, int measured_reorder) {
     if (in == NULL) {
         return 0;
     }
-    int64_t est = in->codecpar->video_delay > 0 && fr.num > 0 && fr.den > 0
-        ? av_rescale_q(in->codecpar->video_delay, (AVRational){fr.den, fr.num}, out_tb)
+    const int delay = measured_reorder >= 0 ? measured_reorder : in->codecpar->video_delay;
+    int64_t est = delay > 0 && fr.num > 0 && fr.den > 0
+        ? av_rescale_q(delay, (AVRational){fr.den, fr.num}, out_tb)
         : 0;
-    if (in->start_time != AV_NOPTS_VALUE && avformat_index_get_entries_count(in) > 0) {
+    if (measured_reorder < 0 && in->start_time != AV_NOPTS_VALUE && avformat_index_get_entries_count(in) > 0) {
         const AVIndexEntry *e0 = avformat_index_get_entry(in, 0);
         if (e0 != NULL && e0->timestamp != AV_NOPTS_VALUE && in->start_time > e0->timestamp) {
             int64_t measured = av_rescale_q(in->start_time - e0->timestamp, in->time_base, out_tb);
@@ -8281,10 +8299,226 @@ static int same_video_range(const reader_t *r, const AVPacket *p, const ahead_t 
     return offset >= 2;
 }
 
+// Scans Annex-B SEI NAL units (H.264 NAL 6, HEVC prefix SEI NAL 39) preceding the first VCL slice for
+// payload 147 (alternative_transfer_characteristics, e.g. broadcast HLG `atc-sei=18`).
+// Returns a valid AVColorTransferCharacteristic (> 0), 0 when absent, or -1 if an SEI NALU is too large.
+static int web_scan_atc_sei(enum AVCodecID codec, const uint8_t *data, int len, int *saw_vcl) {
+    if (saw_vcl != NULL) {
+        *saw_vcl = 0;
+    }
+    if (data == NULL || len < 4) {
+        return 0;
+    }
+    uint8_t stack_rbsp[4096];
+    int sc_len = 0;
+    int p = smart_h264_find_start_code(data, len, 0, &sc_len);
+    while (p >= 0) {
+        const int nalu_start = p + sc_len;
+        int next_sc = 0;
+        const int next = smart_h264_find_start_code(data, len, nalu_start, &next_sc);
+        int nalu_end = next >= 0 ? next : len;
+        while (nalu_end > nalu_start && data[nalu_end - 1] == 0) {
+            nalu_end--;
+        }
+        const int n = nalu_end - nalu_start;
+        if (n >= 1) {
+            const int h264_t = data[nalu_start] & 0x1f;
+            const int hevc_t = (data[nalu_start] >> 1) & 0x3f;
+            if ((codec == AV_CODEC_ID_H264 && h264_t >= 1 && h264_t <= 5) ||
+                (codec == AV_CODEC_ID_HEVC && hevc_t <= 31)) {
+                if (saw_vcl != NULL) {
+                    *saw_vcl = 1;
+                }
+                break;
+            }
+        }
+        const int is_sei = (codec == AV_CODEC_ID_H264 && n >= 4 && (data[nalu_start] & 0x1f) == 6) ||
+                           (codec == AV_CODEC_ID_HEVC && n >= 5 && ((data[nalu_start] >> 1) & 0x3f) == 39);
+        if (is_sei) {
+            if (n > 65536) {
+                return -1;
+            }
+            uint8_t *rbsp = n <= (int)sizeof(stack_rbsp) ? stack_rbsp : malloc((size_t)n);
+            if (rbsp == NULL) {
+                return -1;
+            }
+            const int rlen = codec == AV_CODEC_ID_H264
+                                 ? h264_ebsp_to_rbsp(data + nalu_start, n, rbsp, n)
+                                 : hevc_ebsp_to_rbsp(data + nalu_start, n, rbsp, n);
+            int trc = 0;
+            for (int off = 0; off < rlen && rbsp[off] != 0x80;) {
+                int ptype = 0, psize = 0;
+                while (off < rlen && rbsp[off] == 0xff) {
+                    ptype += 255;
+                    off++;
+                }
+                if (off >= rlen) {
+                    break;
+                }
+                ptype += rbsp[off++];
+                while (off < rlen && rbsp[off] == 0xff) {
+                    psize += 255;
+                    off++;
+                }
+                if (off >= rlen) {
+                    break;
+                }
+                psize += rbsp[off++];
+                if (psize < 0 || off + psize > rlen) {
+                    break;
+                }
+                if (ptype == 147 && psize >= 1) {
+                    const int v = rbsp[off];
+                    if (v > 0 && v < AVCOL_TRC_NB && v != AVCOL_TRC_UNSPECIFIED) {
+                        trc = v;
+                        break;
+                    }
+                }
+                off += psize;
+            }
+            if (rbsp != stack_rbsp) {
+                free(rbsp);
+            }
+            if (trc > 0) {
+                return trc;
+            }
+        }
+        p = next;
+        sc_len = next_sc;
+    }
+    return 0;
+}
+
+// Peeks the first video PES access unit directly from `fmt->pb` (saving & restoring the byte offset
+// without touching FFmpeg's buffered probe packets) to detect SEI payload 147 (`atc-sei=18` HLG).
+static int web_apply_mpegts_atc_sei(AVFormatContext *fmt, AVStream *st) {
+    AVCodecParameters *par = st->codecpar;
+    if (par->color_trc == AVCOL_TRC_ARIB_STD_B67 || par->color_trc == AVCOL_TRC_SMPTE2084) {
+        return 1;
+    }
+    int trc = web_scan_atc_sei(par->codec_id, par->extradata, par->extradata_size, NULL);
+    if (trc < 0) {
+        return 0;
+    }
+    if (trc == 0) {
+        AVIOContext *pb = fmt != NULL ? fmt->pb : NULL;
+        if (pb == NULL || (pb->seekable & AVIO_SEEKABLE_NORMAL) == 0) {
+            return 0;
+        }
+        const int64_t saved = avio_tell(pb);
+        if (saved < 0 || avio_seek(pb, 0, SEEK_SET) < 0) {
+            return 0;
+        }
+        enum { SCAN_CHUNK = 65536, MAX_SCAN_BYTES = 1048576, ES_CAP = 16384 };
+        uint8_t *buf = malloc(SCAN_CHUNK);
+        uint8_t *es = malloc(ES_CAP);
+        if (buf == NULL || es == NULL) {
+            free(buf);
+            free(es);
+            avio_seek(pb, saved, SEEK_SET);
+            return 0;
+        }
+        int stride = 0, carry = 0, es_len = 0, in_pes = 0, done = 0;
+        int64_t scanned = 0;
+        while (!done && scanned < MAX_SCAN_BYTES) {
+            const int want = (int)FFMIN((int64_t)(SCAN_CHUNK - carry), MAX_SCAN_BYTES - scanned);
+            const int got = avio_read(pb, buf + carry, want);
+            if (got <= 0) {
+                break;
+            }
+            scanned += got;
+            const int total = carry + got;
+            int pos = 0;
+            if (stride == 0 && !mpegts_detect_stride(buf, total, &stride, &pos)) {
+                break;
+            }
+            while (pos + stride <= total) {
+                const uint8_t *pkt = buf + pos;
+                if (pkt[0] != 0x47) {
+                    int found = -1;
+                    for (int q = pos + 1; q + 2 * stride < total; q++) {
+                        if (buf[q] == 0x47 && buf[q + stride] == 0x47 && buf[q + 2 * stride] == 0x47) {
+                            found = q;
+                            break;
+                        }
+                    }
+                    if (found < 0) {
+                        pos = total - (total - pos < stride ? total - pos : stride - 1);
+                        break;
+                    }
+                    pos = found;
+                    continue;
+                }
+                if ((pkt[1] & 0x80) == 0 && (pkt[3] & 0x10) != 0) {
+                    const int pid = ((pkt[1] & 0x1f) << 8) | pkt[2];
+                    if (pid == st->id) {
+                        int off = 4;
+                        if ((pkt[3] & 0x20) != 0) {
+                            off += 1 + pkt[4];
+                        }
+                        if (off < 188) {
+                            if ((pkt[1] & 0x40) != 0) {
+                                if (in_pes) {
+                                    done = 1;
+                                    break;
+                                }
+                                if (off + 9 <= 188 && pkt[off] == 0x00 && pkt[off + 1] == 0x00 && pkt[off + 2] == 0x01) {
+                                    const int hdr = 9 + pkt[off + 8];
+                                    if (off + hdr <= 188) {
+                                        in_pes = 1;
+                                        off += hdr;
+                                    }
+                                }
+                            }
+                            if (in_pes && off < 188) {
+                                const int take = FFMIN(188 - off, ES_CAP - es_len);
+                                if (take > 0) {
+                                    memcpy(es + es_len, pkt + off, (size_t)take);
+                                    es_len += take;
+                                }
+                                if (es_len >= ES_CAP) {
+                                    done = 1;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                pos += stride;
+            }
+            carry = total - pos;
+            if (carry > 0 && pos > 0) {
+                memmove(buf, buf + pos, (size_t)carry);
+            }
+        }
+        const int64_t restored = avio_seek(pb, saved, SEEK_SET);
+        int saw_vcl = 0;
+        if (restored >= 0 && es_len > 0) {
+            trc = web_scan_atc_sei(par->codec_id, es, es_len, &saw_vcl);
+        } else {
+            trc = -1;
+        }
+        const int truncated_before_vcl = (trc == 0 && es_len >= ES_CAP && !saw_vcl);
+        free(buf);
+        free(es);
+        if (trc < 0 || truncated_before_vcl) {
+            return 0;
+        }
+    }
+    if (trc > 0) {
+        par->color_trc = (enum AVColorTransferCharacteristic)trc;
+    } else if (par->color_primaries == AVCOL_PRI_BT2020 || par->color_trc == AVCOL_TRC_BT2020_10 ||
+               par->color_trc == AVCOL_TRC_BT2020_12) {
+        // BT.2020 without explicit PQ/HLG or first-AU SEI 147: fall back to full probe rather than assuming SDR.
+        return 0;
+    }
+    return 1;
+}
+
 // Populates the decoder-derived video `codecpar` fields that `skip_frame=all` skips on MPEG-TS
-// directly from the H.264/HEVC SPS already extracted into `par->extradata`. Returns 1 when filled
-// completely, or 0 so `open_file` falls back to a full probe.
-static int web_fill_mpegts_video_par(AVStream *st) {
+// directly from the H.264/HEVC SPS already extracted into `par->extradata`, plus first-AU SEI payload 147.
+// Returns 1 when filled completely, or 0 so callers fall back to a full probe.
+static int web_fill_mpegts_video_par(AVFormatContext *fmt, AVStream *st) {
     AVCodecParameters *par = st->codecpar;
     if (par->format != AV_PIX_FMT_NONE) {
         return 1;
@@ -8315,22 +8549,23 @@ static int web_fill_mpegts_video_par(AVStream *st) {
                 par->width <= 0 || par->height <= 0 || par->profile < 0 || par->level < 0) {
                 return 0;
             }
-            enum AVPixelFormat fmt = AV_PIX_FMT_NONE;
+            enum AVPixelFormat pix_fmt = AV_PIX_FMT_NONE;
             const int full = sps.has_vst && sps.full_range;
+            const int is_rgb = sps.has_vst && sps.colours.matrix == AVCOL_SPC_RGB;
             if (sps.chroma_format == 1 && sps.bit_depth_luma == 8) {
-                fmt = full ? AV_PIX_FMT_YUVJ420P : AV_PIX_FMT_YUV420P;
+                pix_fmt = full ? AV_PIX_FMT_YUVJ420P : AV_PIX_FMT_YUV420P;
             } else if (sps.chroma_format == 1 && sps.bit_depth_luma == 10) {
-                fmt = AV_PIX_FMT_YUV420P10LE;
+                pix_fmt = AV_PIX_FMT_YUV420P10LE;
             } else if (sps.chroma_format == 2 && sps.bit_depth_luma == 8) {
-                fmt = full ? AV_PIX_FMT_YUVJ422P : AV_PIX_FMT_YUV422P;
+                pix_fmt = full ? AV_PIX_FMT_YUVJ422P : AV_PIX_FMT_YUV422P;
             } else if (sps.chroma_format == 2 && sps.bit_depth_luma == 10) {
-                fmt = AV_PIX_FMT_YUV422P10LE;
+                pix_fmt = AV_PIX_FMT_YUV422P10LE;
             } else if (sps.chroma_format == 3 && sps.bit_depth_luma == 8) {
-                fmt = full ? AV_PIX_FMT_YUVJ444P : AV_PIX_FMT_YUV444P;
+                pix_fmt = is_rgb ? AV_PIX_FMT_GBRP : (full ? AV_PIX_FMT_YUVJ444P : AV_PIX_FMT_YUV444P);
             } else {
                 return 0;
             }
-            par->format = fmt;
+            par->format = pix_fmt;
             if (sps.has_vst) {
                 par->color_range = full ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
                 if (sps.colours.primaries > 0 && sps.colours.primaries < AVCOL_PRI_NB &&
@@ -8355,7 +8590,7 @@ static int web_fill_mpegts_video_par(AVStream *st) {
             if (sps.has_br && sps.max_num_reorder_frames > par->video_delay) {
                 par->video_delay = sps.max_num_reorder_frames;
             }
-            return 1;
+            return web_apply_mpegts_atc_sei(fmt, st);
         }
         if (par->codec_id == AV_CODEC_ID_HEVC && n >= 15 && ((ed[nalu_start] >> 1) & 0x3f) == 33) {
             hevc_ps_info_t sps;
@@ -8366,21 +8601,23 @@ static int web_fill_mpegts_video_par(AVStream *st) {
                 par->width <= 0 || par->height <= 0 || par->profile < 0 || par->level < 0) {
                 return 0;
             }
-            enum AVPixelFormat fmt = AV_PIX_FMT_NONE;
+            enum AVPixelFormat pix_fmt = AV_PIX_FMT_NONE;
+            const int full = sps.has_vst && sps.full_range;
+            const int is_rgb = sps.has_vst && sps.colours.matrix == AVCOL_SPC_RGB;
             if (sps.chroma_format == 1 && sps.bit_depth_luma == 8) {
-                fmt = AV_PIX_FMT_YUV420P;
+                pix_fmt = full ? AV_PIX_FMT_YUVJ420P : AV_PIX_FMT_YUV420P;
             } else if (sps.chroma_format == 1 && sps.bit_depth_luma == 10) {
-                fmt = AV_PIX_FMT_YUV420P10LE;
+                pix_fmt = AV_PIX_FMT_YUV420P10LE;
             } else if (sps.chroma_format == 2 && sps.bit_depth_luma == 8) {
-                fmt = AV_PIX_FMT_YUV422P;
+                pix_fmt = full ? AV_PIX_FMT_YUVJ422P : AV_PIX_FMT_YUV422P;
             } else if (sps.chroma_format == 2 && sps.bit_depth_luma == 10) {
-                fmt = AV_PIX_FMT_YUV422P10LE;
+                pix_fmt = AV_PIX_FMT_YUV422P10LE;
             } else if (sps.chroma_format == 3 && sps.bit_depth_luma == 8) {
-                fmt = AV_PIX_FMT_YUV444P;
+                pix_fmt = is_rgb ? AV_PIX_FMT_GBRP : (full ? AV_PIX_FMT_YUVJ444P : AV_PIX_FMT_YUV444P);
             } else {
                 return 0;
             }
-            par->format = fmt;
+            par->format = pix_fmt;
             if (sps.has_vst) {
                 par->color_range = sps.full_range ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
                 if (sps.colours.primaries > 0 && sps.colours.primaries < AVCOL_PRI_NB &&
@@ -8405,7 +8642,7 @@ static int web_fill_mpegts_video_par(AVStream *st) {
             if (sps.max_reorder > par->video_delay) {
                 par->video_delay = sps.max_reorder;
             }
-            return 1;
+            return web_apply_mpegts_atc_sei(fmt, st);
         }
         p = next;
         sc_len = next_sc;
@@ -8434,26 +8671,26 @@ int64_t pion_ffmpeg_web_reader_open_fast(const char *path, int64_t path_len, con
     }
     r->fast_video_probe = 1;
     st = reader_start(r, url, cfg);
-    if (st == 0 && need_video_meta != 0 && is_container(r, "mpegts")) {
-        int filled = 1;
+    int fallback = st != 0 && st != PION_FFMPEG_E_NOMEM && r->fast_video_used;
+    if (!fallback && st == 0 && need_video_meta != 0 && is_container(r, "mpegts")) {
         for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
             AVStream *vst = r->fmt->streams[i];
             if (vst->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
                 (vst->disposition & AV_DISPOSITION_ATTACHED_PIC) == 0 &&
-                mpegts_is_known(vst) > 0 && !web_fill_mpegts_video_par(vst)) {
-                filled = 0;
+                mpegts_is_known(vst) > 0 && !web_fill_mpegts_video_par(r->fmt, vst)) {
+                fallback = 1;
                 break;
             }
         }
-        if (!filled) {
-            reader_free(r);
-            r = calloc(1, sizeof(*r));
-            if (r == NULL) {
-                av_free(url);
-                return PION_FFMPEG_E_NOMEM;
-            }
-            st = reader_start(r, url, cfg);
+    }
+    if (fallback) {
+        reader_free(r);
+        r = calloc(1, sizeof(*r));
+        if (r == NULL) {
+            av_free(url);
+            return PION_FFMPEG_E_NOMEM;
         }
+        st = reader_start(r, url, cfg);
     }
     av_free(url);
     return publish_reader(r, st);
@@ -8481,39 +8718,50 @@ static int32_t open_file(job_t *j, int i) {
     rcfg[PION_FFMPEG_RCFG_THREADS] = j->threads;
     j->r->fast_video_probe = j->decode;
     int32_t st = reader_start(j->r, url, rcfg);
-    if (st == PION_FFMPEG_E_NO_STREAM && j->want_video && j->decode) {
+    if (st == PION_FFMPEG_E_NO_STREAM && j->want_video && j->decode && j->r->fmt != NULL) {
         st = 0; // there is no sound; the video is looked for below
     }
-    if (st == 0 && j->want_video) {
+    int need_full = st != 0 && st != PION_FFMPEG_E_NOMEM && j->r->fast_video_used;
+    if (!need_full && st == 0 && j->want_video) {
         j->video_index = j->r->video.index;
         if (j->decode) {
             int index = av_find_best_stream(j->r->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
             if (index < 0 || (j->r->fmt->streams[index]->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0) {
-                st = PION_FFMPEG_E_NO_STREAM;
+                if (j->r->fast_video_used) {
+                    need_full = 1;
+                } else {
+                    st = PION_FFMPEG_E_NO_STREAM;
+                }
             } else {
                 j->video_index = index;
                 j->r->fmt->streams[index]->discard = AVDISCARD_DEFAULT;
-                if (j->copy.mode != 0 && is_container(j->r, "mpegts") &&
-                    !web_fill_mpegts_video_par(j->r->fmt->streams[index])) {
-                    reader_free(j->r);
-                    j->r = calloc(1, sizeof(*j->r));
-                    if (j->r == NULL) {
-                        av_free(url);
-                        return PION_FFMPEG_E_NOMEM;
-                    }
-                    st = reader_start(j->r, url, rcfg);
-                    if (st == PION_FFMPEG_E_NO_STREAM) {
-                        st = 0;
-                    }
-                    if (st == 0) {
-                        index = av_find_best_stream(j->r->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
-                        if (index < 0 || (j->r->fmt->streams[index]->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0) {
-                            st = PION_FFMPEG_E_NO_STREAM;
-                        } else {
-                            j->video_index = index;
-                            j->r->fmt->streams[index]->discard = AVDISCARD_DEFAULT;
-                        }
-                    }
+                if (is_container(j->r, "mpegts") && !web_fill_mpegts_video_par(j->r->fmt, j->r->fmt->streams[index])) {
+                    need_full = 1;
+                }
+            }
+        }
+    }
+    if (need_full) {
+        reader_free(j->r);
+        j->r = calloc(1, sizeof(*j->r));
+        if (j->r == NULL) {
+            av_free(url);
+            return PION_FFMPEG_E_NOMEM;
+        }
+        j->video_index = -1;
+        st = reader_start(j->r, url, rcfg);
+        if (st == PION_FFMPEG_E_NO_STREAM && j->want_video && j->decode && j->r->fmt != NULL) {
+            st = 0;
+        }
+        if (st == 0 && j->want_video) {
+            j->video_index = j->r->video.index;
+            if (j->decode) {
+                int index = av_find_best_stream(j->r->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+                if (index < 0 || (j->r->fmt->streams[index]->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0) {
+                    st = PION_FFMPEG_E_NO_STREAM;
+                } else {
+                    j->video_index = index;
+                    j->r->fmt->streams[index]->discard = AVDISCARD_DEFAULT;
                 }
             }
         }
@@ -8547,7 +8795,8 @@ static int32_t open_file(job_t *j, int i) {
                     if (rc < 0) {
                         st = rc == PION_FFMPEG_E_JOIN_OPEN ? rc : status_of(rc);
                     } else {
-                        int64_t sh = smart_video_dts_shift(vst, j->copy.rate, j->copy.video->time_base);
+                        const int mr = j->copy.input_reorder != NULL && i >= 0 && i < j->copy.n_files ? j->copy.input_reorder[i] : -1;
+                        int64_t sh = smart_video_dts_shift(vst, j->copy.rate, j->copy.video->time_base, mr);
                         j->copy.input_dts_extra = j->copy.bridge_dts_shift > sh ? j->copy.bridge_dts_shift - sh : 0;
                     }
                 }
@@ -9212,9 +9461,10 @@ static int job_step(job_t *j, int for_sound, int64_t *info) {
         j->video_over = past && j->begun && ts >= j->first_pts;
         if (j->video_over) {
             AVStream *vin = r->fmt->streams[j->video_index];
+            const int mr = j->copy.input_reorder != NULL && j->input >= 0 && j->input < j->copy.n_files ? j->copy.input_reorder[j->input] : -1;
             int64_t stop_us = p->pts != AV_NOPTS_VALUE
                 ? rel_us(r, vin, p->pts)
-                : (p->dts != AV_NOPTS_VALUE ? rel_us(r, vin, p->dts) + smart_video_dts_shift(vin, j->copy.rate, US) : AV_NOPTS_VALUE);
+                : (p->dts != AV_NOPTS_VALUE ? rel_us(r, vin, p->dts) + smart_video_dts_shift(vin, j->copy.rate, US, mr) : AV_NOPTS_VALUE);
             if (j->copy.mode != 0 && !j->copy.passed && !goes_on(j, j->part + 1)) {
                 j->copy.run_end_pos = p->pos;
                 j->copy.run_end_dts = p->dts;
@@ -9476,8 +9726,14 @@ static int32_t open_beside(const job_t *j, int i, reader_t **out) {
         r->fast_video_probe = 1;
     }
     int32_t st = r == NULL || url == NULL ? PION_FFMPEG_E_NOMEM : reader_start(r, url, rcfg);
+    st = st == PION_FFMPEG_E_NO_STREAM && r != NULL && r->fmt != NULL ? 0 : st; // no sound was asked for
+    if (st != 0 && st != PION_FFMPEG_E_NOMEM && r != NULL && r->fast_video_used) {
+        reader_free(r);
+        r = calloc(1, sizeof(*r));
+        st = r == NULL ? PION_FFMPEG_E_NOMEM : reader_start(r, url, rcfg);
+        st = st == PION_FFMPEG_E_NO_STREAM && r != NULL && r->fmt != NULL ? 0 : st;
+    }
     av_free(url);
-    st = st == PION_FFMPEG_E_NO_STREAM ? 0 : st; // no sound was asked for
     if (st != 0) {
         reader_free(r);
         r = NULL;
@@ -9527,6 +9783,15 @@ static int32_t start_copy(job_t *j, const char *in_url, const char *url, const i
             c->video->time_base = (AVRational){1, 90000};
         }
         c->n_files = j->n_inputs;
+        free(c->input_reorder);
+        c->input_reorder = malloc((size_t)j->n_inputs * sizeof(*c->input_reorder));
+        if (c->input_reorder == NULL) {
+            return PION_FFMPEG_E_NOMEM;
+        }
+        for (int idx = 0; idx < j->n_inputs; idx++) {
+            c->input_reorder[idx] = -1;
+        }
+        c->cur_input_reorder = -1;
         c->said = headers_of(in->codecpar);
         rc = id == AV_CODEC_ID_HEVC ? smart_extract_hevc_vps_sps_pps(c, in->codecpar)
                                     : smart_extract_h264_sps_pps(c, in->codecpar);
@@ -9553,18 +9818,23 @@ static int32_t start_copy(job_t *j, const char *in_url, const char *url, const i
         if (rc < 0) {
             return rc == PION_FFMPEG_E_JOIN_OPEN ? rc : status_of(rc);
         }
+        if (c->cur_input_reorder > vst0->codecpar->video_delay) {
+            vst0->codecpar->video_delay = c->cur_input_reorder;
+        }
         if (c->sps_silent && !knows_order(j->r->fmt, vst0)) {
             reader_t *beside = NULL;
             int32_t st = open_beside(j, j->input, &beside);
             if (st == 0) {
-                st = status_of(smart_measure_order(c, beside, j->video_index, j->parts, j->n_parts, j->input));
+                int bvi = av_find_best_stream(beside->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+                st = bvi < 0 ? PION_FFMPEG_E_NO_STREAM
+                             : status_of(smart_measure_order(c, beside, bvi, j->parts, j->n_parts, j->input));
                 reader_free(beside);
             }
             if (st != 0) {
                 return st;
             }
         }
-        int64_t shift0 = smart_video_dts_shift(vst0, c->rate, c->video->time_base);
+        int64_t shift0 = smart_video_dts_shift(vst0, c->rate, c->video->time_base, c->input_reorder[j->input]);
         c->bridge_dts_shift = shift0;
         // Pre-scan all other joined inputs so every bridge VPS/SPS (including the very first run) uses the
         // global maximum reorder/DPB/level and DTS reorder shift across all inputs in the export.
@@ -9581,10 +9851,14 @@ static int32_t start_copy(job_t *j, const char *in_url, const char *url, const i
             if (ost == 0) {
                 AVStream *vst = tmp->fmt->streams[vi];
                 c->sps_silent = 0;
+                c->cur_input_reorder = -1;
                 int sps_rc = id == AV_CODEC_ID_HEVC ? smart_scan_hevc_sps_info(c, vst->codecpar)
                                                     : smart_scan_h264_sps_info(c, vst->codecpar);
                 if (sps_rc >= 0) {
                     sps_rc = smart_scan_inline_sps(c, tmp->fmt, vst, tmp->start_us, j->parts, j->n_parts, idx);
+                }
+                if (sps_rc >= 0 && c->cur_input_reorder > vst->codecpar->video_delay) {
+                    vst->codecpar->video_delay = c->cur_input_reorder;
                 }
                 if (sps_rc >= 0 && c->sps_silent && !knows_order(tmp->fmt, vst)) {
                     sps_rc = smart_measure_order(c, tmp, vi, j->parts, j->n_parts, idx);
@@ -9596,7 +9870,7 @@ static int32_t start_copy(job_t *j, const char *in_url, const char *url, const i
                         c->video->codecpar->video_delay = vst->codecpar->video_delay;
                     }
                     AVRational other_fr = stream_frame_rate(tmp->fmt, vst);
-                    int64_t sh = smart_video_dts_shift(vst, other_fr, c->video->time_base);
+                    int64_t sh = smart_video_dts_shift(vst, other_fr, c->video->time_base, c->input_reorder[idx]);
                     if (sh > c->bridge_dts_shift) {
                         c->bridge_dts_shift = sh;
                     }

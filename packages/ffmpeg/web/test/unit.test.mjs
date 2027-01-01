@@ -15,7 +15,7 @@ import { cellsOf, coverContains, coverGrid, coverRect, coverStrength, heldBy } f
 import { encodeWavInt16, interleaveInt16, isIdenticalChannels, makeSilentWavBlob, makeWavHeader, planChunks, prependReverseWarmup, RNNOISE_FRAME, WARMUP_FRAMES } from '../src/denoise.js';
 import { inputFile, sweepPrivate } from '../src/files.js';
 import { dirtyIntervalsOf, patchExport, planPatch } from '../src/patch.js';
-import { COPY, CUT, FfmpegError, Reader, STEP } from '../src/ffmpeg.js';
+import { COPY, CUT, Ffmpeg, FfmpegError, NO_MEMORY, Reader, STEP } from '../src/ffmpeg.js';
 import { StallWatch } from '../src/stall.js';
 import { bicubicDownscaleStrip, copyPictures, Pump, push, transcode } from '../src/transcode.js';
 import { atCut, BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, coversAt, cubicOf, editedSize, entersOf, fadedTo, flipped, frameStartUs, framesUntil, gifSize, isSeen, jobParts, jobViews, joinOf, LOOKS, overAt, overBox, overlayBox, overlayLayout, oversOf, paintFor, picturesAsNeeded, picturesStay, placeBehind, placeOf, shapeFilters, shownAt, soundFilters, surfaceReadSize, turned, uprightSize, videoFilters, viewsOf, withPicture, withPictures } from '../src/edit.js';
@@ -7511,4 +7511,43 @@ test('all pictures of a frame are asked of the card before one is waited for, an
     const { hows, ...left } = await run(failing);
     assert.deepEqual(left, { askedAtOnce: names, name: failing, open: [], said: [] }, failing);
   }
+});
+
+test('Ffmpeg closes readers opened by both _pion_ffmpeg_reader_open and _pion_ffmpeg_web_reader_open_fast on OOM', () => {
+  const closed = [];
+  let oom = 0;
+  const stubFs = {
+    ErrnoError: class ErrnoError extends Error {
+      constructor(errno) { super(String(errno)); this.errno = errno; }
+    },
+    mkdir() {},
+    mount() {},
+    createNode: () => ({ id: 1, mode: 0o40777 }),
+    destroyNode() {},
+  };
+  const core = {
+    FS: stubFs,
+    _malloc: () => 0,
+    _pion_ffmpeg_web_ran_out: () => {
+      const was = oom;
+      oom = 0;
+      return was;
+    },
+    _pion_ffmpeg_reader_open: () => {
+      oom = 1;
+      return 11n;
+    },
+    _pion_ffmpeg_web_reader_open_fast: () => {
+      oom = 1;
+      return 22n;
+    },
+    _pion_ffmpeg_reader_close: (h) => {
+      closed.push(h);
+      return 0;
+    },
+  };
+  new Ffmpeg(core);
+  assert.equal(core._pion_ffmpeg_reader_open(0, 0, 0), BigInt(NO_MEMORY));
+  assert.equal(core._pion_ffmpeg_web_reader_open_fast(0, 0, 0, 1), BigInt(NO_MEMORY));
+  assert.deepEqual(closed, [11n, 22n]);
 });

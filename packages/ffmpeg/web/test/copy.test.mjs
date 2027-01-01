@@ -5187,7 +5187,7 @@ test('fast MPEG-TS SPS probe preserves BT.709 full-range colours, non-square SAR
     '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2',
     '-vf', 'setsar=4/3',
     '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuvj420p',
-    '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'pc', '-bf', '2',
+    '-x264-params', 'colorprim=bt709:transfer=bt709:colormatrix=bt709:fullrange=on', '-bf', '2',
     '-c:a', 'aac', '-b:a', '128k', '-f', 'mpegts', at('ts-bt709-sar.ts'),
   );
   await ffmpeg(
@@ -5225,8 +5225,158 @@ test('fast MPEG-TS SPS probe preserves BT.709 full-range colours, non-square SAR
       ]);
       const st = JSON.parse(stdout.toString()).streams[0];
       assert.equal(st.color_space, 'bt709');
+      assert.equal(st.color_primaries, 'bt709');
+      assert.equal(st.color_transfer, 'bt709');
       assert.equal(st.color_range, 'pc');
       assert.equal(st.sample_aspect_ratio, '4:3');
     }
+  }
+});
+
+test('fast MPEG-TS probe preserves non-BT.709 primaries on re-encode, detects SEI-only HLG, aligns late-audio M2TS and no-BR H.264 trims', async () => {
+  // 1. BT.601 H.264 MPEG-TS re-encoded (not stream-copied) must preserve smpte170m primaries & matrix.
+  await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=25:duration=1.5',
+    '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=1.5',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+    '-x264-params', 'colorprim=smpte170m:transfer=smpte170m:colormatrix=smpte170m',
+    '-c:a', 'aac', '-b:a', '128k', '-f', 'mpegts', at('ts-bt601-reenc.ts'),
+  );
+  const reenc = await page.run(async (file) => {
+    const media = await load(file);
+    try {
+      const res = await media.export({}, { sink: 'memory', copy: 'never' });
+      const b64 = await new Promise((resolve) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(fr.result.slice(fr.result.indexOf(',') + 1));
+        fr.readAsDataURL(res.file);
+      });
+      await res.release();
+      return { copied: res.copied, b64 };
+    } finally {
+      await media.close();
+    }
+  }, 'ts-bt601-reenc.ts');
+  assert.equal(reenc.copied, false, 'copy: never must re-encode');
+  const reencOut = at('out-ts-bt601-reenc.mp4');
+  await writeFile(reencOut, Buffer.from(reenc.b64, 'base64'));
+  {
+    const { stdout } = await run('ffprobe', [
+      '-v', 'error', '-select_streams', 'v:0',
+      '-show_entries', 'stream=color_space,color_primaries,color_transfer',
+      '-of', 'json', reencOut,
+    ]);
+    const st = JSON.parse(stdout.toString()).streams[0];
+    assert.equal(st.color_primaries, 'smpte170m');
+    assert.equal(st.color_space, 'smpte170m');
+  }
+
+  // 2. Broadcast HLG signalled only via SEI payload 147 (`atc-sei=18`, SPS says bt2020-10 transfer 14):
+  //    must be detected as HDR on fast open AND re-encoded to BT.709 on whole-file export.
+  await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=25:duration=1.5',
+    '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=1.5',
+    '-c:v', 'libx265', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p10le',
+    '-x265-params', 'log-level=error:info=0:pools=1:frame-threads=1:colorprim=bt2020:transfer=bt2020-10:colormatrix=bt2020nc:atc-sei=18',
+    '-c:a', 'aac', '-b:a', '128k', '-f', 'mpegts', at('ts-hlg-sei.ts'),
+  );
+  const hlg = await page.run(async (file) => {
+    const media = await load(file);
+    try {
+      const v = media.info.streams[media.info.video];
+      const plan = await media.plan({});
+      const res = await media.export({}, { sink: 'memory' });
+      const b64 = await new Promise((resolve) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(fr.result.slice(fr.result.indexOf(',') + 1));
+        fr.readAsDataURL(res.file);
+      });
+      await res.release();
+      return { hdr: v.hdr, planPossible: plan.copy.possible, planBecause: plan.copy.because, copied: res.copied, b64 };
+    } finally {
+      await media.close();
+    }
+  }, 'ts-hlg-sei.ts');
+  assert.equal(hlg.hdr?.transfer, 18, `expected HLG (transfer 18) detected from SEI payload 147, got ${JSON.stringify(hlg.hdr)}`);
+  assert.equal(hlg.planPossible, false, 'SEI-only HLG must not plan stream copy');
+  assert.equal(hlg.planBecause, 'hdr');
+  assert.equal(hlg.copied, false, 'SEI-only HLG whole-file export must re-encode to BT.709');
+  const hlgOut = at('out-ts-hlg-sei.mp4');
+  await writeFile(hlgOut, Buffer.from(hlg.b64, 'base64'));
+  {
+    const { stdout } = await run('ffprobe', [
+      '-v', 'error', '-select_streams', 'v:0',
+      '-show_entries', 'stream=color_space,color_primaries,color_transfer',
+      '-of', 'json', hlgOut,
+    ]);
+    const st = JSON.parse(stdout.toString()).streams[0];
+    assert.equal(st.color_primaries, 'bt709');
+    assert.equal(st.color_transfer, 'bt709');
+  }
+
+  // 3. Late-audio M2TS (HEVC 3 s, AAC starting at 1.2 s): page fast open and export job open must see
+  //    the same streams so both trimmed export and `copy: 'never'` export succeed without invalid argument.
+  await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=25:duration=3',
+    '-itsoffset', '1.2', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=1.8',
+    '-c:v', 'libx265', '-preset', 'ultrafast', '-b:v', '2M', '-pix_fmt', 'yuv420p',
+    '-x265-params', 'log-level=error:info=0:pools=1:frame-threads=1',
+    '-c:a', 'aac', '-b:a', '96k', '-f', 'mpegts', '-mpegts_m2ts_mode', '1', at('ts-late-audio.m2ts'),
+  );
+  const lateM2ts = await page.run(async (file) => {
+    const media = await load(file);
+    try {
+      const rTrim = await media.export({ parts: [{ startUs: 500_000, endUs: 2_500_000 }] }, { sink: 'memory' });
+      const trimOut = { bytes: rTrim.bytes, lengthUs: rTrim.lengthUs };
+      await rTrim.release();
+      const rReenc = await media.export({}, { sink: 'memory', copy: 'never' });
+      const reencOut = { bytes: rReenc.bytes, copied: rReenc.copied, lengthUs: rReenc.lengthUs };
+      await rReenc.release();
+      return { trimOut, reencOut };
+    } finally {
+      await media.close();
+    }
+  }, 'ts-late-audio.m2ts');
+  assert.ok(lateM2ts.trimOut.bytes > 0 && lateM2ts.trimOut.lengthUs >= 1_900_000, `late-audio M2TS trim failed: ${JSON.stringify(lateM2ts.trimOut)}`);
+  assert.equal(lateM2ts.reencOut.copied, false);
+  assert.ok(lateM2ts.reencOut.bytes > 0 && lateM2ts.reencOut.lengthUs >= 2_900_000, `late-audio M2TS re-encode failed: ${JSON.stringify(lateM2ts.reencOut)}`);
+
+  // 4. H.264 B-frame pyramid TS without `bitstream_restriction` trimmed from start: per-input measured
+  //    reorder must match `bridge_dts_shift` so copied video track duration is not shortened by a frame.
+  await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=25:duration=4',
+    '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=4',
+    '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p', '-g', '15', '-bf', '3',
+    '-x264-params', 'b-adapt=0:scenecut=0:b-pyramid=normal:colorprim=bt709:transfer=bt709:colormatrix=bt709',
+    '-c:a', 'aac', '-b:a', '96k', at('ts-h264-br.mp4'),
+  );
+  await stripMp4BitstreamRestriction(at('ts-h264-br.mp4'), at('ts-h264-nobr.mp4'));
+  await ffmpeg('-i', at('ts-h264-nobr.mp4'), '-c', 'copy', '-f', 'mpegts', at('ts-h264-nobr.ts'));
+  const nobr = await page.run(async (file) => {
+    const media = await load(file);
+    try {
+      const res = await media.export({ parts: [{ startUs: 500_000, endUs: 3_500_000 }] }, { sink: 'memory' });
+      const b64 = await new Promise((resolve) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(fr.result.slice(fr.result.indexOf(',') + 1));
+        fr.readAsDataURL(res.file);
+      });
+      await res.release();
+      return { copied: res.copied, lengthUs: res.lengthUs, b64 };
+    } finally {
+      await media.close();
+    }
+  }, 'ts-h264-nobr.ts');
+  assert.equal(nobr.copied, true, 'no-BR B-frame H.264 TS trim should smart-copy');
+  const nobrOut = at('out-ts-h264-nobr.mp4');
+  await writeFile(nobrOut, Buffer.from(nobr.b64, 'base64'));
+  {
+    const { stdout } = await run('ffprobe', [
+      '-v', 'error', '-select_streams', 'v:0',
+      '-show_entries', 'stream=duration',
+      '-of', 'json', nobrOut,
+    ]);
+    const dur = Number(JSON.parse(stdout.toString()).streams[0].duration);
+    assert.ok(dur >= 2.995 && dur <= 3.05, `no-BR trimmed video track duration=${dur}s (shortened by DTS shift bug?)`);
   }
 });

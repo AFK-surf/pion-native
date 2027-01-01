@@ -52,6 +52,11 @@ export class Ffmpeg {
       if (name[0] !== '_' || typeof call !== 'function') continue;
       const letsGo = /_(free|close)$/.test(name); // of what went with the instance
       const works = /_(reader|job|gif)_/.test(name) && !letsGo;
+      const closeName = name === '_pion_ffmpeg_web_reader_open_fast'
+        ? '_pion_ffmpeg_reader_close'
+        : name.endsWith('_open')
+          ? name.replace(/open$/, 'close')
+          : null;
       core[name] = (...args) => {
         if (this.crash !== null && letsGo) return 0;
         if (this.crash !== null) throw new CrashError(this.crash, true);
@@ -61,7 +66,7 @@ export class Ffmpeg {
           const value = call(...args);
           if (!ranOut()) return value;
           // Even if it says that all went well, something may be missing. What it opened nobody will close.
-          if (name.endsWith('_open') && value > 0) core[name.replace(/open$/, 'close')](value);
+          if (closeName && value > 0) core[closeName](value);
           return typeof value === 'bigint' ? BigInt(NO_MEMORY) : NO_MEMORY;
         } catch (error) {
           this.crash = error;

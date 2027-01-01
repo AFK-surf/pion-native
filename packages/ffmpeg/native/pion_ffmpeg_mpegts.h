@@ -53,22 +53,32 @@ static int64_t mpegts_look_back(const reader_t *r) {
 // `was` (a Pass-1 context of the same file) already decoded that video stream, pass `skip_frame=all`
 // to those video streams so headers, extradata, dimensions and timestamps are still parsed without
 // decoding pixels, and restore decoder-derived fields from `was` afterwards.
-static int mpegts_find_stream_info(const reader_t *r, const AVFormatContext *was, int skip_all_video) {
+//
+// Setting a sentinel `AV_PIX_FMT_PAL8` on skipped streams before `avformat_find_stream_info` (and
+// clearing it right after) lets FFmpeg's `has_codec_parameters` stop as soon as headers, dimensions
+// and frame rate are known instead of reading the full 5 MB / 7 s probe window into later segments
+// of concatenated MPEG-TS files.
+static int mpegts_find_stream_info(reader_t *r, const AVFormatContext *was, int skip_all_video) {
     AVFormatContext *fmt = r->fmt;
     const unsigned orig_n = fmt->nb_streams;
     AVDictionary **opts = NULL;
+    uint8_t *sentinel = NULL;
     int any = 0;
     if (orig_n > 0 && is_container(r, "mpegts") && (was != NULL || skip_all_video != 0)) {
         opts = calloc(orig_n, sizeof(*opts));
-        if (opts == NULL) {
+        sentinel = calloc(orig_n, 1);
+        if (opts == NULL || sentinel == NULL) {
+            free(opts);
+            free(sentinel);
             return AVERROR(ENOMEM);
         }
         for (unsigned i = 0; i < orig_n; i++) {
-            const AVStream *st = fmt->streams[i];
+            AVStream *st = fmt->streams[i];
             if (st->codecpar->codec_type != AVMEDIA_TYPE_VIDEO || (st->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0) {
                 continue;
             }
-            int skip = skip_all_video != 0;
+            int skip = skip_all_video != 0 &&
+                       (st->codecpar->codec_id == AV_CODEC_ID_H264 || st->codecpar->codec_id == AV_CODEC_ID_HEVC);
             for (unsigned k = 0; !skip && was != NULL && k < was->nb_streams; k++) {
                 const AVStream *ws = was->streams[k];
                 if (ws->id == st->id && ws->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && mpegts_is_known(ws) > 0 &&
@@ -81,15 +91,36 @@ static int mpegts_find_stream_info(const reader_t *r, const AVFormatContext *was
                 if (av_dict_set(&opts[i], "skip_frame", "all", 0) < 0) {
                     for (unsigned j = 0; j < orig_n; j++) {
                         av_dict_free(&opts[j]);
+                        if (sentinel[j] && fmt->streams[j]->codecpar->format == AV_PIX_FMT_PAL8) {
+                            fmt->streams[j]->codecpar->format = AV_PIX_FMT_NONE;
+                        }
                     }
                     free(opts);
+                    free(sentinel);
                     return AVERROR(ENOMEM);
+                }
+                if (st->codecpar->format == AV_PIX_FMT_NONE) {
+                    st->codecpar->format = AV_PIX_FMT_PAL8;
+                    sentinel[i] = 1;
                 }
                 any = 1;
             }
         }
     }
+#if defined(__EMSCRIPTEN__)
+    if (any && skip_all_video != 0) {
+        r->fast_video_used = 1;
+    }
+#endif
     const int rc = avformat_find_stream_info(fmt, any ? opts : NULL);
+    if (sentinel != NULL) {
+        for (unsigned i = 0; i < orig_n && i < fmt->nb_streams; i++) {
+            if (sentinel[i] && fmt->streams[i]->codecpar->format == AV_PIX_FMT_PAL8) {
+                fmt->streams[i]->codecpar->format = AV_PIX_FMT_NONE;
+            }
+        }
+        free(sentinel);
+    }
     if (opts != NULL) {
         for (unsigned i = 0; i < orig_n; i++) {
             av_dict_free(&opts[i]);
@@ -378,6 +409,117 @@ static int mpegts_scan_tail_window(AVIOContext *pb, int64_t scan_start, int64_t 
     return stride != 0;
 }
 
+#if defined(PION_FFMPEG_TESTING)
+static _Thread_local int t_mpegts_tail_scans = 0;
+static _Thread_local int t_mpegts_tail_second_win = 0;
+static _Thread_local int t_mpegts_reopens = 0;
+
+void pion_ffmpeg_test_mpegts_counters(int *tail_scans, int *second_win, int *reopens) {
+    if (tail_scans != NULL) {
+        *tail_scans = t_mpegts_tail_scans;
+    }
+    if (second_win != NULL) {
+        *second_win = t_mpegts_tail_second_win;
+    }
+    if (reopens != NULL) {
+        *reopens = t_mpegts_reopens;
+    }
+    t_mpegts_tail_scans = 0;
+    t_mpegts_tail_second_win = 0;
+    t_mpegts_reopens = 0;
+}
+
+int pion_ffmpeg_test_mpegts_detect_stride(const uint8_t *buf, int len, int *stride_out, int *offset_out) {
+    return mpegts_detect_stride(buf, len, stride_out, offset_out);
+}
+
+int pion_ffmpeg_test_mpegts_scan_tail_buf(const uint8_t *buf, int64_t len, int pid, int64_t start_time, int64_t pkt_dur,
+                                          int64_t *raw_dur_out) {
+    reader_t mem = {0};
+    mem.mem = buf;
+    mem.mem_len = len;
+    uint8_t *iobuf = av_malloc(32768);
+    uint8_t *scanbuf = malloc(65536);
+    if (iobuf == NULL || scanbuf == NULL) {
+        av_free(iobuf);
+        free(scanbuf);
+        return -1;
+    }
+    AVIOContext *pb = avio_alloc_context(iobuf, 32768, 0, &mem, mem_read, NULL, mem_seek);
+    if (pb == NULL) {
+        av_free(iobuf);
+        free(scanbuf);
+        return -1;
+    }
+    mpegts_tail_track_t tr = {0};
+    tr.pid = pid;
+    tr.active = 1;
+    tr.start_time = start_time;
+    tr.pkt_dur = pkt_dur;
+    int ok = mpegts_scan_tail_window(pb, 0, len, &tr, 1, scanbuf, 65536);
+    if (raw_dur_out != NULL) {
+        *raw_dur_out = tr.seen ? tr.raw_dur : 0;
+    }
+    av_freep(&pb->buffer);
+    avio_context_free(&pb);
+    free(scanbuf);
+    return ok;
+}
+
+int pion_ffmpeg_test_mpegts_restore(const char *path, int *out_fields) {
+    AVFormatContext *was = NULL;
+    if (avformat_open_input(&was, path, NULL, NULL) < 0) {
+        return -1;
+    }
+    if (avformat_find_stream_info(was, NULL) < 0) {
+        avformat_close_input(&was);
+        return -2;
+    }
+    int vidx = -1;
+    for (unsigned i = 0; i < was->nb_streams; i++) {
+        if (was->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+            vidx = (int)i;
+            break;
+        }
+    }
+    if (vidx < 0) {
+        avformat_close_input(&was);
+        return -3;
+    }
+    AVCodecParameters *wpar = was->streams[vidx]->codecpar;
+    wpar->format = AV_PIX_FMT_YUV422P;
+    wpar->video_delay = 3;
+    wpar->color_primaries = AVCOL_PRI_BT2020;
+    wpar->color_trc = AVCOL_TRC_ARIB_STD_B67;
+    wpar->color_space = AVCOL_SPC_BT2020_NCL;
+    wpar->color_range = AVCOL_RANGE_JPEG;
+    wpar->sample_aspect_ratio = (AVRational){16, 9};
+    wpar->field_order = AV_FIELD_BB;
+
+    reader_t r = {0};
+    if (avformat_open_input(&r.fmt, path, NULL, NULL) < 0) {
+        avformat_close_input(&was);
+        return -4;
+    }
+    int rc = mpegts_find_stream_info(&r, was, 0);
+    if (rc >= 0 && (unsigned)vidx < r.fmt->nb_streams) {
+        const AVCodecParameters *par = r.fmt->streams[vidx]->codecpar;
+        out_fields[0] = (int)par->format;
+        out_fields[1] = par->video_delay;
+        out_fields[2] = (int)par->color_primaries;
+        out_fields[3] = (int)par->color_trc;
+        out_fields[4] = (int)par->color_space;
+        out_fields[5] = (int)par->color_range;
+        out_fields[6] = par->sample_aspect_ratio.num;
+        out_fields[7] = par->sample_aspect_ratio.den;
+        out_fields[8] = (int)par->field_order;
+    }
+    avformat_close_input(&r.fmt);
+    avformat_close_input(&was);
+    return rc < 0 ? rc : 0;
+}
+#endif
+
 // Fast tail-only duration scan when all streams are already known from Pass 1 (`probe <= probesize`
 // and `back > 0`). Scans the last `back / 2` bytes (expanding once to `back` if any known A/V stream
 // had no PTS there), updates stream/container durations identically to `mpegts_keep_ends`, and
@@ -442,6 +584,7 @@ static int mpegts_scan_tail(reader_t *r, int64_t back) {
     }
     const int64_t half = back / 2 >= ((int64_t)2 << 20) ? back / 2 : back;
     int64_t window = FFMIN(file_size, half);
+    int used_second = 0;
     int ok = mpegts_scan_tail_window(pb, file_size - window, file_size, tr, n, buf, buf_cap);
     if (ok && window < FFMIN(file_size, back)) {
         int missing = 0;
@@ -453,6 +596,7 @@ static int mpegts_scan_tail(reader_t *r, int64_t back) {
         }
         if (missing) {
             window = FFMIN(file_size, back);
+            used_second = 1;
             ok = mpegts_scan_tail_window(pb, file_size - window, file_size, tr, n, buf, buf_cap);
         }
     }
@@ -462,6 +606,14 @@ static int mpegts_scan_tail(reader_t *r, int64_t back) {
         free(buf);
         return 0;
     }
+#if defined(PION_FFMPEG_TESTING)
+    t_mpegts_tail_scans++;
+    if (used_second) {
+        t_mpegts_tail_second_win++;
+    }
+#else
+    (void)used_second;
+#endif
     const int64_t was_dur = fmt->duration;
     const int64_t most = was_dur + 10 * AV_TIME_BASE;
     for (unsigned i = 0; i < n; i++) {
@@ -505,6 +657,9 @@ static int32_t mpegts_reopen(reader_t *r, const char *url, int without) {
     AVIOContext *io = r->io; // of a film in memory
     r->fmt = NULL;
     r->io = NULL;
+#if defined(PION_FFMPEG_TESTING)
+    t_mpegts_reopens++;
+#endif
     const int32_t st = mpegts_open_again(r, was, url, was->iformat, without, probe, back);
     if (st == 0) {
         mpegts_keep_ends(was, r->fmt);

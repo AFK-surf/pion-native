@@ -2853,6 +2853,8 @@ typedef struct reader {
     int ahead;   // so many pictures among them `film_on` knows already
 #if !defined(__EMSCRIPTEN__)
     int no_wait; // 1 while `reader_next_sound(..., wait=0)` reads: `fix_vob_ac3` must not block on `feed`/`parts`
+#else
+    int fast_video_probe; // 1 when caller already probed video metadata and wants `skip_frame=all` on MPEG-TS
 #endif
     // Where it went back for the sound the pictures of the stream `key_of` are left out until the keyframe that it chose:
     int passes;
@@ -4789,7 +4791,11 @@ static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
             par->video_delay = FFMAX(par->video_delay, waits_by_header(par));
         }
         rc = WHY(avi_meet_text(r));
-        rc = rc < 0 ? rc : WHY(avformat_find_stream_info(r->fmt, NULL));
+#if defined(__EMSCRIPTEN__)
+        rc = rc < 0 ? rc : WHY(mpegts_find_stream_info(r, NULL, r->fast_video_probe));
+#else
+        rc = rc < 0 ? rc : WHY(mpegts_find_stream_info(r, NULL, 0));
+#endif
         if (rc >= 0) {
             int32_t ts_st = mpegts_reopen(r, url, without);
             if (ts_st != 0) {

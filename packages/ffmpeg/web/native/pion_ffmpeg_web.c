@@ -2860,6 +2860,8 @@ typedef struct h264_sps_info {
     int video_format;
     int full_range;
     colours_t colours;
+    int sar_num;
+    int sar_den;
     int has_br;
     int br_flag_bit;
     int reorder_bit;
@@ -2881,6 +2883,23 @@ static colours_t read_colours(h264_br_t *br) {
 static int h264_is_high_profile(int p) {
     return p == 100 || p == 110 || p == 122 || p == 244 || p == 44 || p == 83 || p == 86 ||
            p == 118 || p == 128 || p == 138 || p == 139 || p == 134 || p == 135;
+}
+
+static void read_itu_sar(h264_br_t *br, int *sar_num, int *sar_den) {
+    static const int nums[17] = {0, 1, 12, 10, 16, 40, 24, 20, 32, 80, 18, 15, 64, 160, 4, 3, 2};
+    static const int dens[17] = {1, 1, 11, 11, 11, 33, 11, 11, 11, 33, 11, 11, 33, 99, 3, 2, 1};
+    uint32_t idc = h264_br_u(br, 8);
+    if (idc == 255) {
+        int w = (int)h264_br_u(br, 16);
+        int h = (int)h264_br_u(br, 16);
+        if (w > 0 && h > 0) {
+            *sar_num = w;
+            *sar_den = h;
+        }
+    } else if (idc >= 1 && idc <= 16) {
+        *sar_num = nums[idc];
+        *sar_den = dens[idc];
+    }
 }
 
 static int h264_parse_sps(const uint8_t *nalu, int nalu_len, h264_sps_info_t *out, uint8_t *rbsp_out, int rbsp_cap, int *rbsp_len_out) {
@@ -2990,9 +3009,7 @@ static int h264_parse_sps(const uint8_t *nalu, int nalu_len, h264_sps_info_t *ou
     out->has_vui = (int)h264_br_u(&br, 1);
     if (out->has_vui && !br.err) {
         if (h264_br_u(&br, 1) != 0) { // aspect_ratio_info_present_flag
-            if (h264_br_u(&br, 8) == 255) {
-                (void)h264_br_u(&br, 32);
-            }
+            read_itu_sar(&br, &out->sar_num, &out->sar_den);
         }
         if (h264_br_u(&br, 1) != 0) { // overscan_info_present_flag
             (void)h264_br_u(&br, 1);
@@ -3367,6 +3384,8 @@ typedef struct hevc_ps_info {
     int video_format;
     int full_range;
     colours_t colours;
+    int sar_num;
+    int sar_den;
 } hevc_ps_info_t;
 
 static void hevc_parse_ptl(h264_br_t *br, int max_sub_m1, int *level_bit, int *level_idc, int *prog, int *intl) {
@@ -3630,9 +3649,7 @@ static int hevc_parse_sps(const uint8_t *nalu, int nalu_len, hevc_ps_info_t *out
     out->has_vui = (int)h264_br_u(&br, 1); // vui_parameters_present_flag
     if (out->has_vui && !br.err) {
         if (h264_br_u(&br, 1) != 0) {
-            if (h264_br_u(&br, 8) == 255) {
-                (void)h264_br_u(&br, 32);
-            }
+            read_itu_sar(&br, &out->sar_num, &out->sar_den);
         }
         if (h264_br_u(&br, 1) != 0) {
             (void)h264_br_u(&br, 1);
@@ -6759,7 +6776,26 @@ static int smart_probe_plain_aac_lc(const char *in_url, int audio_index, const A
     if (orc >= 0 && probesize > pfmt->probesize) {
         pfmt->probesize = probesize;
     }
-    if (orc >= 0 && avformat_find_stream_info(pfmt, NULL) >= 0) {
+    int frc = -1;
+    if (orc >= 0) {
+        const unsigned orig_n = pfmt->nb_streams;
+        AVDictionary **sopts = orig_n > 0 ? calloc(orig_n, sizeof(*sopts)) : NULL;
+        int any = 0;
+        for (unsigned s = 0; sopts != NULL && s < orig_n; s++) {
+            if (pfmt->streams[s]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+                av_dict_set(&sopts[s], "skip_frame", "all", 0);
+                any = 1;
+            }
+        }
+        frc = avformat_find_stream_info(pfmt, any ? sopts : NULL);
+        if (sopts != NULL) {
+            for (unsigned s = 0; s < orig_n; s++) {
+                av_dict_free(&sopts[s]);
+            }
+            free(sopts);
+        }
+    }
+    if (orc >= 0 && frc >= 0) {
         if (pfmt->iformat == NULL || strstr(pfmt->iformat->name, "avi") == NULL) {
             for (unsigned s = 0; s < pfmt->nb_streams; s++) {
                 pfmt->streams[s]->discard = (int)s == audio_index ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
@@ -8245,6 +8281,184 @@ static int same_video_range(const reader_t *r, const AVPacket *p, const ahead_t 
     return offset >= 2;
 }
 
+// Populates the decoder-derived video `codecpar` fields that `skip_frame=all` skips on MPEG-TS
+// directly from the H.264/HEVC SPS already extracted into `par->extradata`. Returns 1 when filled
+// completely, or 0 so `open_file` falls back to a full probe.
+static int web_fill_mpegts_video_par(AVStream *st) {
+    AVCodecParameters *par = st->codecpar;
+    if (par->format != AV_PIX_FMT_NONE) {
+        return 1;
+    }
+    const uint8_t *ed = par->extradata;
+    const int len = par->extradata_size;
+    if (ed == NULL || len < 4 || (par->codec_id != AV_CODEC_ID_H264 && par->codec_id != AV_CODEC_ID_HEVC)) {
+        return 0;
+    }
+    int sc_len = 0;
+    int p = smart_h264_find_start_code(ed, len, 0, &sc_len);
+    uint8_t rbsp[4096];
+    while (p >= 0) {
+        const int nalu_start = p + sc_len;
+        int next_sc = 0;
+        const int next = smart_h264_find_start_code(ed, len, nalu_start, &next_sc);
+        int nalu_end = next >= 0 ? next : len;
+        while (nalu_end > nalu_start && ed[nalu_end - 1] == 0) {
+            nalu_end--;
+        }
+        const int n = nalu_end - nalu_start;
+        if (par->codec_id == AV_CODEC_ID_H264 && n >= 4 && (ed[nalu_start] & 0x1f) == 7) {
+            h264_sps_info_t sps;
+            if (!h264_parse_sps(ed + nalu_start, n, &sps, rbsp, (int)sizeof(rbsp), NULL)) {
+                return 0;
+            }
+            if (!sps.frame_mbs_only || sps.separate_colour_plane || sps.bit_depth_luma != sps.bit_depth_chroma ||
+                par->width <= 0 || par->height <= 0 || par->profile < 0 || par->level < 0) {
+                return 0;
+            }
+            enum AVPixelFormat fmt = AV_PIX_FMT_NONE;
+            const int full = sps.has_vst && sps.full_range;
+            if (sps.chroma_format == 1 && sps.bit_depth_luma == 8) {
+                fmt = full ? AV_PIX_FMT_YUVJ420P : AV_PIX_FMT_YUV420P;
+            } else if (sps.chroma_format == 1 && sps.bit_depth_luma == 10) {
+                fmt = AV_PIX_FMT_YUV420P10LE;
+            } else if (sps.chroma_format == 2 && sps.bit_depth_luma == 8) {
+                fmt = full ? AV_PIX_FMT_YUVJ422P : AV_PIX_FMT_YUV422P;
+            } else if (sps.chroma_format == 2 && sps.bit_depth_luma == 10) {
+                fmt = AV_PIX_FMT_YUV422P10LE;
+            } else if (sps.chroma_format == 3 && sps.bit_depth_luma == 8) {
+                fmt = full ? AV_PIX_FMT_YUVJ444P : AV_PIX_FMT_YUV444P;
+            } else {
+                return 0;
+            }
+            par->format = fmt;
+            if (sps.has_vst) {
+                par->color_range = full ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+                if (sps.colours.primaries > 0 && sps.colours.primaries < AVCOL_PRI_NB &&
+                    sps.colours.primaries != AVCOL_PRI_UNSPECIFIED) {
+                    par->color_primaries = (enum AVColorPrimaries)sps.colours.primaries;
+                }
+                if (sps.colours.transfer > 0 && sps.colours.transfer < AVCOL_TRC_NB &&
+                    sps.colours.transfer != AVCOL_TRC_UNSPECIFIED) {
+                    par->color_trc = (enum AVColorTransferCharacteristic)sps.colours.transfer;
+                }
+                if (sps.colours.matrix >= 0 && sps.colours.matrix < AVCOL_SPC_NB &&
+                    sps.colours.matrix != AVCOL_SPC_UNSPECIFIED) {
+                    par->color_space = (enum AVColorSpace)sps.colours.matrix;
+                }
+            }
+            if (par->sample_aspect_ratio.num <= 0 && sps.sar_num > 0 && sps.sar_den > 0) {
+                par->sample_aspect_ratio = (AVRational){sps.sar_num, sps.sar_den};
+            }
+            if (par->field_order == AV_FIELD_UNKNOWN && sps.frame_mbs_only) {
+                par->field_order = AV_FIELD_PROGRESSIVE;
+            }
+            if (sps.has_br && sps.max_num_reorder_frames > par->video_delay) {
+                par->video_delay = sps.max_num_reorder_frames;
+            }
+            return 1;
+        }
+        if (par->codec_id == AV_CODEC_ID_HEVC && n >= 15 && ((ed[nalu_start] >> 1) & 0x3f) == 33) {
+            hevc_ps_info_t sps;
+            if (!hevc_parse_sps(ed + nalu_start, n, &sps, rbsp, (int)sizeof(rbsp), NULL)) {
+                return 0;
+            }
+            if (sps.interlaced || sps.separate_colour_plane || sps.bit_depth_luma != sps.bit_depth_chroma ||
+                par->width <= 0 || par->height <= 0 || par->profile < 0 || par->level < 0) {
+                return 0;
+            }
+            enum AVPixelFormat fmt = AV_PIX_FMT_NONE;
+            if (sps.chroma_format == 1 && sps.bit_depth_luma == 8) {
+                fmt = AV_PIX_FMT_YUV420P;
+            } else if (sps.chroma_format == 1 && sps.bit_depth_luma == 10) {
+                fmt = AV_PIX_FMT_YUV420P10LE;
+            } else if (sps.chroma_format == 2 && sps.bit_depth_luma == 8) {
+                fmt = AV_PIX_FMT_YUV422P;
+            } else if (sps.chroma_format == 2 && sps.bit_depth_luma == 10) {
+                fmt = AV_PIX_FMT_YUV422P10LE;
+            } else if (sps.chroma_format == 3 && sps.bit_depth_luma == 8) {
+                fmt = AV_PIX_FMT_YUV444P;
+            } else {
+                return 0;
+            }
+            par->format = fmt;
+            if (sps.has_vst) {
+                par->color_range = sps.full_range ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+                if (sps.colours.primaries > 0 && sps.colours.primaries < AVCOL_PRI_NB &&
+                    sps.colours.primaries != AVCOL_PRI_UNSPECIFIED) {
+                    par->color_primaries = (enum AVColorPrimaries)sps.colours.primaries;
+                }
+                if (sps.colours.transfer > 0 && sps.colours.transfer < AVCOL_TRC_NB &&
+                    sps.colours.transfer != AVCOL_TRC_UNSPECIFIED) {
+                    par->color_trc = (enum AVColorTransferCharacteristic)sps.colours.transfer;
+                }
+                if (sps.colours.matrix >= 0 && sps.colours.matrix < AVCOL_SPC_NB &&
+                    sps.colours.matrix != AVCOL_SPC_UNSPECIFIED) {
+                    par->color_space = (enum AVColorSpace)sps.colours.matrix;
+                }
+            }
+            if (par->sample_aspect_ratio.num <= 0 && sps.sar_num > 0 && sps.sar_den > 0) {
+                par->sample_aspect_ratio = (AVRational){sps.sar_num, sps.sar_den};
+            }
+            if (par->field_order == AV_FIELD_UNKNOWN && !sps.interlaced) {
+                par->field_order = AV_FIELD_PROGRESSIVE;
+            }
+            if (sps.max_reorder > par->video_delay) {
+                par->video_delay = sps.max_reorder;
+            }
+            return 1;
+        }
+        p = next;
+        sc_len = next_sc;
+    }
+    return 0;
+}
+
+int64_t pion_ffmpeg_web_reader_open_fast(const char *path, int64_t path_len, const int64_t *cfg, int32_t need_video_meta) {
+    int32_t st = check_reader_cfg(cfg);
+    if (st != 0) {
+        return st;
+    }
+    if (!is_text(path, path_len) || path_len == 0) {
+        return PION_FFMPEG_E_BAD_ARG;
+    }
+    st = begin();
+    if (st != 0) {
+        return st;
+    }
+    char *url = file_url(path);
+    reader_t *r = calloc(1, sizeof(*r));
+    if (url == NULL || r == NULL) {
+        av_free(url);
+        free(r);
+        return PION_FFMPEG_E_NOMEM;
+    }
+    r->fast_video_probe = 1;
+    st = reader_start(r, url, cfg);
+    if (st == 0 && need_video_meta != 0 && is_container(r, "mpegts")) {
+        int filled = 1;
+        for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
+            AVStream *vst = r->fmt->streams[i];
+            if (vst->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
+                (vst->disposition & AV_DISPOSITION_ATTACHED_PIC) == 0 &&
+                mpegts_is_known(vst) > 0 && !web_fill_mpegts_video_par(vst)) {
+                filled = 0;
+                break;
+            }
+        }
+        if (!filled) {
+            reader_free(r);
+            r = calloc(1, sizeof(*r));
+            if (r == NULL) {
+                av_free(url);
+                return PION_FFMPEG_E_NOMEM;
+            }
+            st = reader_start(r, url, cfg);
+        }
+    }
+    av_free(url);
+    return publish_reader(r, st);
+}
+
 // Opens input `i`, in the place of the one before.
 static int32_t open_file(job_t *j, int i) {
     reader_free(j->r);
@@ -8265,6 +8479,7 @@ static int32_t open_file(job_t *j, int i) {
     rcfg[PION_FFMPEG_RCFG_VIDEO] = j->want_video && !j->decode;
     rcfg[PION_FFMPEG_RCFG_AUDIO] = (j->inputs[i] & PION_FFMPEG_INPUT_SOUND) != 0;
     rcfg[PION_FFMPEG_RCFG_THREADS] = j->threads;
+    j->r->fast_video_probe = j->decode;
     int32_t st = reader_start(j->r, url, rcfg);
     if (st == PION_FFMPEG_E_NO_STREAM && j->want_video && j->decode) {
         st = 0; // there is no sound; the video is looked for below
@@ -8278,6 +8493,28 @@ static int32_t open_file(job_t *j, int i) {
             } else {
                 j->video_index = index;
                 j->r->fmt->streams[index]->discard = AVDISCARD_DEFAULT;
+                if (j->copy.mode != 0 && is_container(j->r, "mpegts") &&
+                    !web_fill_mpegts_video_par(j->r->fmt->streams[index])) {
+                    reader_free(j->r);
+                    j->r = calloc(1, sizeof(*j->r));
+                    if (j->r == NULL) {
+                        av_free(url);
+                        return PION_FFMPEG_E_NOMEM;
+                    }
+                    st = reader_start(j->r, url, rcfg);
+                    if (st == PION_FFMPEG_E_NO_STREAM) {
+                        st = 0;
+                    }
+                    if (st == 0) {
+                        index = av_find_best_stream(j->r->fmt, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+                        if (index < 0 || (j->r->fmt->streams[index]->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0) {
+                            st = PION_FFMPEG_E_NO_STREAM;
+                        } else {
+                            j->video_index = index;
+                            j->r->fmt->streams[index]->discard = AVDISCARD_DEFAULT;
+                        }
+                    }
+                }
             }
         }
     }
@@ -9235,6 +9472,9 @@ static int32_t open_beside(const job_t *j, int i, reader_t **out) {
     char *url = file_url(j->texts[i == 0 ? 0 : 3 + i]);
     int64_t rcfg[PION_FFMPEG_RCFG_CELLS] = {0};
     rcfg[PION_FFMPEG_RCFG_THREADS] = j->threads;
+    if (r != NULL) {
+        r->fast_video_probe = 1;
+    }
     int32_t st = r == NULL || url == NULL ? PION_FFMPEG_E_NOMEM : reader_start(r, url, rcfg);
     av_free(url);
     st = st == PION_FFMPEG_E_NO_STREAM ? 0 : st; // no sound was asked for

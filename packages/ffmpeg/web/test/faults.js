@@ -14,7 +14,7 @@ let release;
 // the graphics card, those of them that the worker read back from it, the most of these that it still had to draw, decoders and pictures
 // of theirs that nobody closed yet, the most decoders at once, bytes read of files, pictures that an encoder gave ahead of others, the
 // milliseconds spent in FFmpeg, and its memory.
-const counts = { fault: 'counts', decoded: 0, submitted: 0, copied: 0, drawn: 0, readBack: 0, asked: 0, decoders: 0, mostDecoders: 0, held: 0, read: 0, swapped: 0, ffmpegMs: 0, memoryBytes: 0 };
+const counts = { fault: 'counts', decoded: 0, submitted: 0, copied: 0, drawn: 0, readBack: 0, asked: 0, decoders: 0, mostDecoders: 0, held: 0, read: 0, swapped: 0, readers: 0, ffmpegMs: 0, memoryBytes: 0 };
 let memory = null;
 // And `bitmaps`: those that the worker made, and neither closed nor gave away.
 let bitmaps = [];
@@ -32,8 +32,14 @@ if (typeof OffscreenCanvas !== 'undefined') {
 let rangeKeys = 0;
 let made = 0; // decoders since a fault was armed that is for one of them
 let encoders = 0; // and encoders
+const PLAN_FAULTS = ['sound-plan-budget', 'reorder', 'range', 'full-range-decode', 'encoder', 'unreadable', 'crash'];
 addEventListener('message', (event) => {
-  if (event.data.fault === undefined) return;
+  if (event.data.fault === undefined) {
+    if (event.data.op === 'export' && event.data.cachedCopyPlan && PLAN_FAULTS.some((name) => armed.has(name))) {
+      delete event.data.cachedCopyPlan;
+    }
+    return;
+  }
   event.stopImmediatePropagation();
   if (event.data.fault === 'release') release();
   // The browser calls itself `as` from now on, by which the worker knows Firefox.
@@ -248,6 +254,12 @@ if (typeof VideoEncoder !== 'undefined') {
     return encode.call(this, picture, options);
   };
 }
+
+const { openReader } = Ffmpeg.prototype;
+Ffmpeg.prototype.openReader = function (...args) {
+  counts.readers++;
+  return openReader.apply(this, args);
+};
 
 // `slow-step`: each `job.step()` keeps the worker busy for `ms` (optionally once `part >= fromPart`, for `count` steps), as under heavy CPU load.
 // With `decode` only steps that send a picture to FFmpeg's decoder take longer. Reading a packet ahead stays fast.

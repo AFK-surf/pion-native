@@ -221,7 +221,7 @@ export async function planPatch(ff, given, baseRefusal = null) {
   const readers = new Map();
   try {
     for (const src of used) {
-      readers.set(joined ? src.number : undefined, ff.openReader(src.blob, { video: false, audio: false }));
+      readers.set(joined ? src.number : undefined, ff.openReader(src.blob, { video: false, audio: false, probeVideo: false }));
     }
     if (edit.covers !== null) {
       const spans = await coveredSpans(readers, ref, edit, signal);

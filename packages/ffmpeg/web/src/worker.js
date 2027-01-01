@@ -2,7 +2,7 @@
 // and { id, progress } on the way. One worker answers what the page shows, one plays and one exports.
 
 import { cardFor, hasSharedCard, releaseSharedCard } from './card.js';
-import { isWholeFile, planCopy } from './copy.js';
+import { copyPlanKey, isWholeFile, planCopy, usedSources } from './copy.js';
 import { streamDenoise } from './denoise.js';
 import { patchExport, planPatch } from './patch.js';
 import { COPY, CUT_SHORT, EOF, FfmpegError, INVALID_DATA, NO_MEMORY, NO_PICTURE, NO_SOUND } from './ffmpeg.js';
@@ -176,11 +176,11 @@ async function missingOf(reader, blob, info, isLengthSaid) {
   return isLengthSaid ? { fromUs: null, lengthUs: info.durationUs } : { fromUs: info.durationUs, lengthUs: null };
 }
 
-function anyReader(ff, blob) {
+function anyReader(ff, blob, probeVideo = 'sps') {
   // One stream without a decoder is not to hide that there is one for the other.
   for (const [video, audio] of [[true, true], [false, true], [true, false], [false, false]]) {
     try {
-      return ff.openReader(blob, { video, audio, sampleRate: 48000, channels: 2 });
+      return ff.openReader(blob, { video, audio, sampleRate: 48000, channels: 2, probeVideo });
     } catch (error) {
       if (error.code !== NO_DECODER && (error.code !== NO_STREAM || (video && audio) || (!video && !audio))) throw error;
     }
@@ -189,7 +189,7 @@ function anyReader(ff, blob) {
 
 /** When the last packet ends, for a file that does not say how long it is, as recordings of a browser. */
 async function lengthOf(ff, blob, signal) {
-  const reader = anyReader(ff, blob); // another one, since `probe` may have read the first packets
+  const reader = anyReader(ff, blob, false); // another one, since `probe` may have read the first packets
   let until = 0;
   try {
     for (let more = true; more; ) {
@@ -223,7 +223,7 @@ function stopLooking() {
 /** Keep one file open during playback, an export or a series of stills. Never share a seek with a decoder. */
 function readTimes(ff, { media, blob }) {
   if (looking && (looking.media !== media || looking.ff !== ff)) stopLooking();
-  looking ??= { ff, media, latest: [], reader: ff.openReader(blob, { video: false, audio: false }) };
+  looking ??= { ff, media, latest: [], reader: ff.openReader(blob, { video: false, audio: false, probeVideo: false }) };
   clearTimeout(looking.timer);
   if (!playheads.size) looking.timer = setTimeout(stopLooking, 1000);
   return looking;
@@ -297,7 +297,7 @@ async function picturesIn(ff, file, edit, signal) {
 function firstOf({ media, blob, info }) {
   if (!firsts.has(media)) {
     const first = outliving(async () => {
-      const reader = (await ffmpeg()).openReader(blob, { video: false, audio: false });
+      const reader = (await ffmpeg()).openReader(blob, { video: false, audio: false, probeVideo: false });
       try {
         return info.video === null ? 0 : reader.firstAt(info.video);
       } finally {
@@ -732,7 +732,15 @@ const ops = {
         return finalPlan;
       });
     const { runs, inputs: copyInputs, smartDecoders, smartEncoder, smartBridgeDecode, cleanWindows, dirtySpans, patchColorSpace, ...copy } = raw;
-    return { ...madeBy(inputs, format === 'gif' ? null : await outsideEncoder(size, file.prefer)), copy, _probeCache: outCache, _encoderMemory: readEncoderMemory() };
+    const encMem = readEncoderMemory();
+    const cachedCopyPlan = raw.possible && wanted === 'auto' && format !== 'gif'
+      ? {
+        key: copyPlanKey({ file, edit: all, size, format, copy: wanted, sound, sounds, overlays, encoderMemory: encMem }),
+        plan: { ...copy, runs, smartDecoders, smartEncoder, smartBridgeDecode, cleanWindows, dirtySpans, patchColorSpace },
+      }
+      : null;
+    void copyInputs;
+    return { ...madeBy(inputs, format === 'gif' ? null : await outsideEncoder(size, file.prefer)), copy, _copyPlan: cachedCopyPlan, _probeCache: outCache, _encoderMemory: encMem };
   },
 
   async play({ playback, without = [], file, prefer, edit, compact = compactMode, ...what }) {
@@ -792,7 +800,7 @@ async function finishOutput(output, tell) {
   }
 }
 
-async function exported({ file, edit: given, size, format, copy, sound, sounds = [], overlays = [], handle, target, sink, compact = false, probeCache = null, soundCalibration = null, encoderMemory = null, signal, tell }) {
+async function exported({ file, edit: given, size, format, copy, sound, sounds = [], overlays = [], handle, target, sink, compact = false, cachedCopyPlan = null, probeCache = null, soundCalibration = null, encoderMemory = null, signal, tell }) {
   const ff = await ffmpeg();
   seedProbeCache(ff, probeCache);
   seedSoundCalibration(soundCalibration);
@@ -803,9 +811,19 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
   // First without encoding anything (whole file or multi-part cut, with H.264 GOP bridges when cuts are non-keyframe),
   // then with new sound (WebCodecs AudioEncoder with FFmpeg AAC fallback), and only then with new pictures.
   const isGif = format === 'gif';
-  let copyPlan = copy === 'auto' && !isGif ? await planCopy(ff, { ...file, edit, size, sound, sounds, overlays, signal }) : { possible: false, because: isGif ? 'gif' : 'never' };
-  if (copy === 'auto' && !isGif && !copyPlan.possible) {
-    copyPlan = await planPatch(ff, { ...file, edit, size, sound, sounds, overlays, signal }, copyPlan);
+  let copyPlan = null;
+  if (copy === 'auto' && !isGif && cachedCopyPlan?.plan?.possible) {
+    const wantKey = copyPlanKey({ file, edit, size, format, copy, sound, sounds, overlays, encoderMemory: readEncoderMemory() });
+    if (cachedCopyPlan.key === wantKey) {
+      const ref = usedSources(file, edit);
+      if (ref && ref.used.length > 0) copyPlan = { ...cachedCopyPlan.plan, inputs: ref.used };
+    }
+  }
+  if (copyPlan === null) {
+    copyPlan = copy === 'auto' && !isGif ? await planCopy(ff, { ...file, edit, size, sound, sounds, overlays, signal }) : { possible: false, because: isGif ? 'gif' : 'never' };
+    if (copy === 'auto' && !isGif && !copyPlan.possible) {
+      copyPlan = await planPatch(ff, { ...file, edit, size, sound, sounds, overlays, signal }, copyPlan);
+    }
   }
   const can = copyPlan.possible;
   const copyReason = can ? null : (copyPlan.because ?? 'changed');
@@ -903,7 +921,7 @@ async function measureSound({ blob, info }, count, { signal, tell } = {}) {
   const sampleRate = info.streams[info.audio]?.sampleRate === 44100 ? 44100 : LOUDNESS_RATE;
   let reader;
   try {
-    reader = ff.openReader(blob, { video: false, sampleRate, channels: wantedChannels, float: true });
+    reader = ff.openReader(blob, { video: false, sampleRate, channels: wantedChannels, float: true, probeVideo: false });
   } catch (error) {
     throw error.code === NO_STREAM ? new FfmpegError(NO_SOUND, 'there is no sound that says what it is') : error;
   }

@@ -564,6 +564,34 @@ export function planSoundCopy(ff, runs, used, readers, joined, whole, places) {
   return ff.soundPlan(readerList, cRuns, whole, places);
 }
 
+/** Deterministic cache key for a copy/patch plan so `export()` can reuse a matching `plan()` result. */
+export function copyPlanKey({ file, edit, size, format, copy, sound, sounds = [], overlays = [], encoderMemory = null }) {
+  const srcKey = (s) => ({
+    number: s.number ?? null,
+    media: s.media ?? null,
+    size: s.blob?.size ?? 0,
+    lm: s.blob?.lastModified ?? 0,
+    denoised: Boolean(s.denoisedBlob),
+    denoisedSize: s.denoisedBlob?.size ?? 0,
+    sound: Boolean(s.sound),
+  });
+  const sources = Array.isArray(file?.files) ? file.files.map(srcKey) : [srcKey(file ?? {})];
+  const soundList = sounds.map(({ blob, ...rest }) => ({ ...rest, blobSize: blob?.size ?? 0, blobLm: blob?.lastModified ?? 0 }));
+  const overlayList = overlays.map((o) => Object.fromEntries(Object.entries(o).filter(([k]) => k !== 'image')));
+  return JSON.stringify({
+    sources,
+    prefer: file?.prefer ?? null,
+    edit,
+    size,
+    format,
+    copy,
+    sound: Boolean(sound),
+    sounds: soundList,
+    overlays: overlayList,
+    broken: encoderMemory?.broken ?? [],
+  });
+}
+
 /** Whether `edit` keeps a single entire file in one unbroken piece. */
 export function isWholeFile(infoOrFile, edit) {
   if (edit.canvas !== null) return false;
@@ -637,7 +665,7 @@ export async function planCopy(ff, given) {
   const readers = new Map();
   try {
     for (const src of used) {
-      readers.set(joined ? src.number : undefined, ff.openReader(src.blob, { video: false, audio: false }));
+      readers.set(joined ? src.number : undefined, ff.openReader(src.blob, { video: false, audio: false, probeVideo: false }));
     }
     if (edit.covers !== null) {
       const spans = await coveredSpans(readers, ref, edit, signal);

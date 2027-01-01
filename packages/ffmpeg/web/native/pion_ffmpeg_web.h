@@ -11,7 +11,7 @@
 //
 // The exported functions, read by build.sh:
 // export: pion_ffmpeg_version pion_ffmpeg_license pion_ffmpeg_strerror pion_ffmpeg_free
-// export: pion_ffmpeg_set_log_level pion_ffmpeg_reader_open pion_ffmpeg_reader_close pion_ffmpeg_reader_info
+// export: pion_ffmpeg_set_log_level pion_ffmpeg_reader_open pion_ffmpeg_web_reader_open_fast pion_ffmpeg_reader_close pion_ffmpeg_reader_info
 // export: pion_ffmpeg_reader_stream pion_ffmpeg_web_reader_sound pion_ffmpeg_web_reader_times pion_ffmpeg_web_reader_edits
 // export: pion_ffmpeg_web_reader_seek_video pion_ffmpeg_web_reader_video
 // export: pion_ffmpeg_web_reader_cut pion_ffmpeg_web_reader_next_to pion_ffmpeg_web_reader_bytes pion_ffmpeg_web_reader_keyframe_bytes pion_ffmpeg_web_sound_plan
@@ -27,6 +27,11 @@
 // export: pion_ffmpeg_web_gif_open pion_ffmpeg_web_gif_push pion_ffmpeg_web_gif_colours pion_ffmpeg_web_gif_finish
 // export: pion_ffmpeg_web_gif_close
 // export: pion_ffmpeg_web_ran_out pion_ffmpeg_web_last_why
+
+// Same as `pion_ffmpeg_reader_open`, except on MPEG-TS video streams are probed with `skip_frame=all`.
+// When `need_video_meta` is non-zero, fills decoder-derived H.264/HEVC codecpar fields from the SPS
+// in `extradata` and falls back to a full decode probe if any known video stream cannot be filled.
+int64_t pion_ffmpeg_web_reader_open_fast(const char *path, int64_t path_len, const int64_t *cfg, int32_t need_video_meta);
 
 // Whether FFmpeg was refused memory since this was asked last. If so during a call, what that call gives cannot be
 // relied on, whatever its status says.

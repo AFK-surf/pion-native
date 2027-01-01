@@ -1,0 +1,145 @@
+///| Reads or writes 4 KB of a file again and again, at places drawn at random, and prints how many there were and how long it took:
+///| `files KIND read|write MANY DIRECT PATH MS [CORES]`. With `auto`, `fibers` or `threads` for KIND there are MANY tasks, each of which does
+///| one after the other, on as many processors as there are or on CORES. With `uring` or `epoll` it is one `Batch`, which has MANY under way.
+///| DIRECT: 1 goes past the page cache.
+
+import "aio"
+
+let SIZE : Int = 4096
+
+/// The same places each time for the same seed.
+struct Places {
+  mut x : UInt64
+  of : UInt64
+}
+
+fn places(seed : Int, of : UInt64) -> Places { Places::{ x: 88172645463325252UL + seed.to_int64().to_uint64() * 7919UL, of } }
+
+fn next(p : Places) -> Int64 {
+  let mut x = p.x
+  x = x ^ (x << 13)
+  x = x ^ (x >> 7)
+  x = x ^ (x << 17)
+  p.x = x
+  (x % p.of).to_int64() * SIZE.to_int64()
+}
+
+fn must[T](r : Result[T, aio::IoError]) -> T {
+  match r {
+    Ok(v) => v
+    Err(e) => panic(e.message())
+  }
+}
+
+fn whole(n : Int) -> Unit {
+  if n != SIZE {
+    panic("a read gave \{n} bytes")
+  }
+}
+
+/// Each task looks at the clock after 8 of them.
+fn by_tasks(io : aio::Io, file : aio::File, writes : Bool, many : Int, of : UInt64, end : Int64) -> Int {
+  let done = AtomicInt::new(0)
+  io.group(fn(g) {
+    for i in 0..<many {
+      must(
+        io.start(g, fn() {
+          let data = Bytes::new(SIZE)
+          let p = places(i, of)
+          let mut n = 0
+          while clock_monotonic_us() < end {
+            for _ in 0..<8 {
+              if writes {
+                must(io.write_at(file, next(p), data))
+              } else {
+                whole(must(io.read_at(file, next(p), data)))
+              }
+            }
+            n = n + 8
+          }
+          let _ = done.fetch_add(n)
+        }),
+      )
+    }
+  })
+  done.load()
+}
+
+/// As many as it can have under way, until the time is over.
+fn by_batch(io : aio::Io, file : aio::File, writes : Bool, many : Int, of : UInt64, end : Int64) -> Result[Int, aio::IoError] {
+  let b = io.batch(ops=many, buf_size=SIZE)?
+  let p = places(0, of)
+  let mut done = 0
+  let mut under_way = 0
+  for _ in 0..<many {
+    let _ = if writes { b.write_at(file, next(p), b.buf()?)? } else { b.read_at(file, next(p), b.buf()?)? }
+    under_way = under_way + 1
+  }
+  while under_way > 0 {
+    let goes_on = clock_monotonic_us() < end
+    for d in b.wait()? {
+      under_way = under_way - 1
+      done = done + 1
+      match d.event {
+        aio::Event::Read(_, _, buf, n) => {
+          whole(n?)
+          if goes_on {
+            let _ = b.read_at(file, next(p), move buf)?
+            under_way = under_way + 1
+          } else {
+            b.free(move buf)
+          }
+        }
+        aio::Event::Wrote(_, _, buf, n) => {
+          n?
+          if goes_on {
+            let _ = b.write_at(file, next(p), move buf)?
+            under_way = under_way + 1
+          } else {
+            b.free(move buf)
+          }
+        }
+        _ => ()
+      }
+    }
+  }
+  b.close()
+  Ok(done)
+}
+
+fn run(w : World) -> Result[Unit, aio::IoError] {
+  let args = args_get(w)
+  if args.length() != 7 && args.length() != 8 {
+    panic("files auto|fibers|threads|uring|epoll read|write MANY DIRECT PATH MS [CORES]")
+  }
+  let number = fn(i : Int) -> Int { args[i].to_int().unwrap_or(0) }
+  let (backend, tasks) = match args[1] {
+    "uring" => (aio::Backend::Uring, false)
+    "epoll" => (aio::Backend::Epoll, false)
+    "threads" => (aio::Backend::Threads, true)
+    "fibers" => (aio::Backend::Fibers, true)
+    _ => (aio::Backend::Auto, true)
+  }
+  let writes = args[2] == "write"
+  let many = number(3)
+  let cores = if args.length() == 8 { number(7) } else { 0 }
+  let io = aio::Io::open(w, backend~, tasks=many + 1, cores~)?
+  let file = io.open_file(args[5], direct=args[4] == "1", write=writes)?
+  let of = (io.size(file)? / SIZE.to_int64()).to_uint64()
+  let from = clock_monotonic_us()
+  let end = from + number(6).to_int64() * 1000L
+  let done = if tasks { by_tasks(io, file, writes, many, of, end) } else { by_batch(io, file, writes, many, of, end)? }
+  io_println(w, "ops \{done} us \{clock_monotonic_us() - from}")
+  io.close_file(file)
+  io.shutdown()
+}
+
+pub fn main(world : World) -> Int {
+  match run(world) {
+    Ok(_) => 0
+    Err(e) => {
+      io_eprintln(world, "files: " + e.message())
+      1
+    }
+  }
+}

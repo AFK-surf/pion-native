@@ -9,6 +9,7 @@
 #   ROUNDS=6  SECS=3  PROFILES="baseline limited-conn async"   also async-8192 (so many connections, not 4096), and
 #                 latency-10k and latency-1m, where "CPU each" is what counts
 #   OTHERS="velvet tokio"   entries of HttpArena that take turns with them
+#   AUTO="auto"   in the server with these copies `Io::open` is given no backend, as in most programs
 #   WHERE="new"   where the time goes in these copies, by function and by line of source (needs perf)
 # Needs Docker, sudo and a machine with nothing else to do: it changes settings of the kernel, as HttpArena does.
 set -u
@@ -47,6 +48,7 @@ for v; do
   (cd "$from" && tar c -C "${v#*=}" --exclude=./bench .) | tar x -C "$d/aio" || exit 1 # not `bench`, where all of this may lie
   cp -r "$here/pion-aio" "$d/app" && rm "$d/app/pion.lock" || exit 1
   sed -i 's#^aio = .*#aio = { path = "../aio" }#' "$d/app/pion.toml"
+  [[ " ${AUTO:-} " != *" $n "* ]] || sed -i 's/backend=aio::Backend::Fibers, //' "$d/app/src/main.pion"
   printf '\n[link.dep.aio]\ncc_flags = ["-g"]\n' >> "$d/app/pion.toml"
   docker run --rm -v "$d:/v" -w /v/app pion-aio-build /opt/pion/bin/pionc build --release -o /v/server . > "$d/log" 2>&1 ||
     { echo "$n does not build"; tail -20 "$d/log"; exit 1; }
@@ -64,7 +66,9 @@ free="--network host --security-opt seccomp=unconfined --ulimit memlock=-1:-1 --
 start() { # NAME
   if [ -d "v/$1" ]; then taskset -c 0,1 "v/$1/server" > server.log 2>&1 & S=$!; return; fi
   docker rm -f -v aio-compare > /dev/null 2>&1
-  docker run -d --name aio-compare --cpuset-cpus 0-1 $free "httparena-$1" > server.log 2>&1 && S=$(docker inspect -f '{{.State.Pid}}' aio-compare)
+  # some do not start without the files that HttpArena gives to all of them
+  docker run -d --name aio-compare --cpuset-cpus 0-1 $free -v "$work/arena/data/dataset.json:/data/dataset.json:ro" -v "$work/arena/data/static:/data/static:ro" \
+    -v "$work/arena/certs:/certs:ro" "httparena-$1" > server.log 2>&1 && S=$(docker inspect -f '{{.State.Pid}}' aio-compare)
 }
 begin() { # NAME
   for _ in $(seq 100); do
@@ -76,7 +80,7 @@ begin() { # NAME
     fi
     sleep 0.05
   done
-  echo "$1 does not answer"; tail -5 server.log; exit 1
+  echo "$1 does not answer"; if [ -d "v/$1" ]; then tail -5 server.log; else docker logs --tail 5 aio-compare 2>&1; fi; exit 1
 }
 end() { # NAME
   if [ -d "v/$1" ]; then kill "$S"; wait "$S" 2> /dev/null; else docker rm -f -v aio-compare > /dev/null; fi

@@ -1,11 +1,11 @@
-// Reads of one file. README.md lists the kinds and explains the line it prints.
-// file <kind> <rand|seq> <reads at once> <O_DIRECT: 0|1> <bytes a read> <path> <seconds>
+// Reads of one file, and writes by `pread`. README.md lists the kinds and explains the line it prints.
+// file <kind> <rand|seq|write> <how many at once> <O_DIRECT: 0|1> <bytes each> <path> <seconds>
 #include "sys.h"
 
 #include "ctr.h"
 #include "pion_aio.h"
 #include <sys/stat.h>
-static int fd, qd, bs, seq;
+static int fd, qd, bs, seq, wr;
 static int64_t nblk, stop_at;
 static atomic_llong next_, total;
 static __thread uint64_t rs;
@@ -33,7 +33,7 @@ static void *t_pread(void *v) {
   int64_t n = 0;
   do {
     for (int i = 0; i < 8; i++) {
-      bad((int)pread(fd, b, (size_t)bs, off_next()));
+      bad((int)(wr ? pwrite(fd, b, (size_t)bs, off_next()) : pread(fd, b, (size_t)bs, off_next())));
       n++;
     }
   } while (now_ns() < stop_at);
@@ -50,7 +50,9 @@ int main(int c, char **v) {
   qd = atoi(v[3]);
   bs = atoi(v[5]);
   seq = v[2][0] == 's';
-  fd = open(v[6], O_RDONLY | (atoi(v[4]) ? O_DIRECT : 0));
+  wr = v[2][0] == 'w'; /* at places drawn at random, `pwrite` */
+  if (wr && strcmp(v[1], "pread")) return 2;
+  fd = open(v[6], (wr ? O_WRONLY : O_RDONLY) | (atoi(v[4]) ? O_DIRECT : 0));
   if (fd < 0) DIE("open");
   struct stat st;
   fstat(fd, &st);

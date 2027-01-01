@@ -90,172 +90,127 @@ It prints a line for each cell, number of cores and kind of processor:
 
 ## What came out
 
-On 27 December 2026 [we ran](https://github.com/AFK-surf/pion-native/actions/runs/52123198132) zio 0.20.1 (Zig 0.17.1) and `aio` 0.14.0
-(Pion 0.2.1) on the same GitHub x86-64 machines, with Linux 6.8 and 7.0. The `aio` package at `12a5ce5c` was identical
-to the release. We chose `Backend::Fibers` explicitly (at 0.14.0 `Backend::Auto` still gave each task a thread of its own; Linux and macOS now default `Auto` to `Fibers`).
+On 1 January 2027 we ran `aio` 0.15.10 (commit `1df65c2b`, Pion 0.4.6) beside zio 0.20.1 (Zig 0.17.1), Go 1.27.5 and Tokio 1.52.3 on GitHub's
+x86-64 machines with Linux 6.8 and 7.0. Each row was measured on four machines, and the programs that stand beside each other in it ran on the
+same ones. +100% means that `aio` gets twice as much done in the same time, −50% half as much, and **bold** that it is behind.
+
+### Tasks and channels
+
+`aio` with `Backend::Fibers`, the middle one of 16 layouts on each machine ([the run](https://github.com/AFK-surf/pion-native/actions/runs/53098383802)):
 
 ```sh
-python3 compare.py zio 12a5ce5cc1332e14f6846154b97602afec7f329f all --github --machines 24 --at-once 9
+V=1df65c2be481795e234a6e0a8417b6cb470f0b02@df6a9e964020692f7adae99fbf1f4fcbc715ed92   # of `aio` and of Pion
+python3 compare.py zio $V "spawn,sleep,1 pair,100 pairs,fan_in,fan_out,fan_in-cpu,fan_out-cpu" --others go,tokio --machines 4 --minutes 1.5 --at-once 6 --github
 ```
 
-Each of the [17 workloads](#what-each-cell-does) ran on one core and on all four. For `spawn` and `sleep` we show both
-`io.start` (like zio's `group.spawn`, it gives no result) and `io.concurrent` (it returns a Future). Of 240 jobs, 239 ran
-the benchmarks. [One timed out downloading the programs](https://github.com/AFK-surf/pion-native/actions/runs/52123198132/job/161173020451),
-so GitHub marked the run `cancelled`. That leaves 23 machines each for `send1` and `send8` and 24 for the rest.
+Against zio on each kind of processor, of which there were one to three for a row. ≈ means that the 95% interval includes zero or that the difference is no larger than
+one side's [difference from itself](#which-of-two-versions-is-faster). Against Go and Tokio from the machine where `aio` did worst to the one where it did best:
 
-On each machine we took the median of 16 layouts per side for tasks and channels, 2 to 8 for TCP and 2 for HTTP.
-The table gives the geometric mean of the ratios on each kind of processor. +100% means `aio` gets twice as much
-done in the same time, −50% half as much. **Bold** marks a loss. ≈ means the 95% interval includes zero or the
-difference is no larger than one side's [difference from itself](#which-of-two-versions-is-faster). Parentheses give
-the estimate and machine count where we had fewer than three machines. The Xeons 8370C and 6973P-C never reached three.
+| cell | cores | EPYC 7763 | EPYC 9V74 | EPYC 9V45 | Xeon 8573C | Xeon 6973P-C | Go | Tokio |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `spawn`, `io.start` | one |  | **−12%** | +33% | +32% |  | +956 to +1527% | +207 to +489% |
+| `spawn`, `io.start` | all |  | +330% | +162% | +209% |  | −40 to +18% | +71 to +281% |
+| `spawn`, `io.concurrent` | one |  | **−48%** | **−11%** | **−18%** |  | +605 to +854% | +105 to +246% |
+| `spawn`, `io.concurrent` | all |  | +129% | +56% | +90% |  | **−64 to −38%** | +2 to +100% |
+| `sleep`, `io.start` | one |  | ≈ +11% | 0% | +10% |  | **−35 to −12%** | **−64 to −53%** |
+| `sleep`, `io.start` | all |  | +54% | +41% | +52% |  | **−42 to −28%** | **−58 to −49%** |
+| `sleep`, `io.concurrent` | one |  | ≈ +9% | **−1%** | +8% |  | **−35 to −13%** | **−64 to −54%** |
+| `sleep`, `io.concurrent` | all |  | +50% | +37% | +46% |  | **−43 to −30%** | **−59 to −51%** |
+| `1 pair` | one | +27% | +30% |  |  | +136% | +295 to +501% | +154 to +355% |
+| `1 pair` | all | **−4%** | 0% |  |  | +28% | +207 to +221% | +309 to +359% |
+| `100 pairs` | one | +27% | +38% |  |  | +97% | +136 to +287% | +69 to +203% |
+| `100 pairs` | all | +15% | +23% |  |  | +29% | +48 to +136% | −5 to +49% |
+| `fan_in` | one |  | ≈ −1% | +155% |  |  | +221 to +300% | +831 to +1888% |
+| `fan_in` | all |  | +143% | +162% |  |  | +104 to +149% | +89 to +110% |
+| `fan_out` | one |  | +33% | +52% |  |  | **−54 to −1%** | +44 to +443% |
+| `fan_out` | all |  | +184% | +164% |  |  | +47 to +101% | +115 to +170% |
+| `fan_in-cpu` | one | +6% | +6% | +4% |  |  | +1 to +14% | +2 to +7% |
+| `fan_in-cpu` | all | +5% | +4% | +7% |  |  | −4 to +6% | +11 to +20% |
+| `fan_out-cpu` | one | 0% | +1% | +1% | **−1%** |  | −6 to +8% | −6 to +2% |
+| `fan_out-cpu` | all | +16% | +18% | +16% | +13% |  | **−12 to −5%** | −12 to +3% |
 
-| cell | cores | EPYC 7763 | EPYC 9V74 | EPYC 9V45 | Xeon 8573C |
-|---|---|---|---|---|---|
-| `spawn`, `io.start` | one | **−4.1%** | +6.5% | +60% | +58% |
-| `spawn`, `io.start` | all | +267% | +320% | +164% | +189% |
-| `spawn`, `io.concurrent` | one | **−47%** | **−42%** | +13% | +3.2% |
-| `spawn`, `io.concurrent` | all | +81% | +106% | +51% | +73% |
-| `sleep`, `io.start` | one | +4.6% | +15% | +5.8% | +7.4% |
-| `sleep`, `io.start` | all | +42% | +47% | +37% | +29% |
-| `sleep`, `io.concurrent` | one | ≈ +3.1% | +13% | ≈ +4.2% | +5.3% |
-| `sleep`, `io.concurrent` | all | +37% | +42% | +33% | +23% |
-| `1 pair` | one | +30% | +31% | +141% | (+143%, 2) |
-| `1 pair` | all | ≈ −0.9% | +3.0% | +24% | (+29%, 2) |
-| `100 pairs` | one | +31% | +36% | +89% | (+106%, 2) |
-| `100 pairs` | all | +18% | +12% | +9.5% | (+29%, 2) |
-| `fan_in` | one | +14% | +17% | +220% | +195% |
-| `fan_in` | all | +151% | +147% | +154% | +252% |
-| `fan_out` | one | +20% | +38% | +47% | +50% |
-| `fan_out` | all | +164% | +174% | +149% | +220% |
-| `fan_in-cpu` | one | +5.4% | +5.6% | +4.1% | +3.7% |
-| `fan_in-cpu` | all | +7.4% | +6.5% | +9.0% | +3.0% |
-| `fan_out-cpu` | one | +1.2% | +1.4% | ≈ +0.4% | +0.9% |
-| `fan_out-cpu` | all | +15% | +12% | +5.9% | +11% |
-| `lat` | one | ≈ +0.8% | ≈ +0.4% | ≈ +1.4% | ≈ −0.5% |
-| `lat` | all | ≈ +1.0% | ≈ +1.4% | ≈ +1.2% | +7.2% |
-| `many` | one | ≈ +2.5% | ≈ −1.1% | ≈ −6.2% | **−2.8%** |
-| `many` | all | ≈ +1.2% | ≈ −2.3% | ≈ −0.9% | ≈ −1.1% |
-| `pipe` | one | ≈ +0.6% | ≈ −0.3% | ≈ +0.4% | ≈ +0.2% |
-| `pipe` | all | ≈ +2.1% | ≈ +2.0% | ≈ +2.6% | +3.0% |
-| `send1` | one | ≈ −0.8% | ≈ −0.2% | ≈ −2.1% | ≈ +0.2% |
-| `send1` | all | ≈ −2.6% | ≈ −0.1% | ≈ −2.3% | ≈ −0.4% |
-| `send8` | one | +6.0% | ≈ +0.4% | ≈ +1.8% | ≈ +1.6% |
-| `send8` | all | ≈ −0.4% | ≈ −1.2% | ≈ −3.0% | ≈ −0.8% |
-| `recv1` | one | ≈ +0.8% | ≈ −0.1% | ≈ +0.6% | ≈ +0.7% |
-| `recv1` | all | ≈ −1.4% | ≈ +0.8% | ≈ +1.8% | ≈ −2.4% |
-| `recv8` | one | ≈ −0.2% | ≈ −0.1% | ≈ −1.3% | ≈ +1.7% |
-| `recv8` | all | **−7.5%** | ≈ −0.5% | ≈ −7.5% | ≈ −3.4% |
-| `c128` | one | ≈ −3.9% | ≈ −1.7% | ≈ −5.8% | ≈ −2.1% |
-| `c128` | all | ≈ +0.1% | +2.4% | ≈ −2.0% | ≈ +1.2% |
-| `c512` | one | ≈ −1.0% | ≈ +1.2% | ≈ +6.2% | ≈ +7.8% |
-| `c512` | all | +3.6% | +3.8% | ≈ +1.1% | +1.6% |
+### Over the network
 
-### Where `aio` trails zio
+The same with one to three layouts on each machine, which is too few for a small difference, so here zio's column has the worst and the best machine as well
+([the run](https://github.com/AFK-surf/pion-native/actions/runs/53099769812)). Go and Tokio had all four cores:
 
-- On one core of the EPYC 7763, `io.start` falls 4.1% behind with `spawn`. With `io.concurrent`, which also gives back
-  a Future, `aio` falls 47% behind on the 7763 and 42% on the 9V74.
-- On one core of the Xeon 8573C, `many` falls 2.8% behind. Across all processors the interval includes zero.
-- On four cores of the EPYC 7763, `recv8` (the server sends, eight clients receive) falls 7.5% behind. Across all
-  processors it falls 5.1% behind. With `send1` (the server receives) the 1.4% gap shows up only when we take all
-  the machines together.
+```sh
+python3 compare.py zio $V "lat,many,pipe,send1,send8,recv1,recv8,c128,c512" --others go,tokio --machines 4 --minutes 1.5 --at-once 6 --github
+```
 
-For these network results we kept the pairs on each machine and combined all processor types, including the rare ones.
-The rates are geometric means. The 95% intervals come from resampling both machines and layouts 500 times, as above.
-The last column counts machines on which `aio` was slower. The mix of processors varies by workload.
+| cell | cores | zio | Go | Tokio |
+| --- | --- | --- | --- | --- |
+| `lat` | one | −1 to +3% |  |  |
+| `lat` | all | 0 to +10% | +4 to +13% | −1 to +6% |
+| `many` | one | −2 to +2% |  |  |
+| `many` | all | −1 to 0% | +5 to +16% | −2 to +4% |
+| `pipe` | one | −3 to 0% |  |  |
+| `pipe` | all | 0 to +3% | −3 to 0% | **−8 to −6%** |
+| `send1` | one | −4 to +2% |  |  |
+| `send1` | all | −2 to +1% | −1 to +7% | +1 to +4% |
+| `send8` | one | 0 to +16% |  |  |
+| `send8` | all | −2 to +1% | −5 to +1% | −8 to 0% |
+| `recv1` | one | −5 to +2% |  |  |
+| `recv1` | all | −3 to +8% | **−13 to −1%** | −11 to 0% |
+| `recv8` | one | −2 to +4% |  |  |
+| `recv8` | all | **−7 to −2%** | −11 to +1% | −7 to +4% |
+| `c128` | one | −9 to +12% |  |  |
+| `c128` | all | −5 to +5% | +1 to +7% | −5 to +5% |
+| `c512` | one | 0 to +7% |  |  |
+| `c512` | all | −2 to +2% | +1 to +5% | −4 to +2% |
 
-| cell | cores | unit | zio | `aio` | difference | 95% interval | slower |
-|---|---|---|---:|---:|---:|---:|---:|
-| `recv8` | all | GB/s | 9.423 | 8.939 | **−5.1%** | −9.1 to −2.4% | 21/24 |
-| `send1` | all | GB/s | 3.823 | 3.768 | **−1.4%** | −3.2 to −0.1% | 17/23 |
-| `c128` | one | requests/s | 179,328 | 173,780 | ≈ −3.1% | −6.7 to +0.8% | 16/24 |
-| `many` | one | messages/s | 124,852 | 122,940 | ≈ −1.5% | −4.6 to +0.9% | 16/24 |
-| `send8` | all | GB/s | 9.381 | 9.275 | ≈ −1.1% | −4.2 to +0.7% | 15/23 |
-| `c512` | all | requests/s | 200,308 | 206,104 | +2.9% | +1.2 to +4.1% | 1/24 |
-| `pipe` | all | messages/s | 374,455 | 383,870 | +2.5% | +0.9 to +3.6% | 1/24 |
-| `lat` | all | messages/s | 29,811 | 30,555 | +2.5% | +0.1 to +4.7% | 4/24 |
+### With `Auto`
 
-We also ran the same benchmarks with the functions in their usual order. On four cores with two tasks passing a message
-back and forth (`1 pair`), `aio` trailed zio on **all 15 machines** with an EPYC 7763 or 9V74. On 12 of them that
-`aio` program was slower than even the slowest of its 16 shuffled versions. We ran each version 101 to 149 times per machine.
-The figures below compare throughput on the same machines. The last column counts losses with the usual order.
+An `Io` that is asked for nothing waits with epoll, and who opens a group runs none of its tasks: they are for another thread, so that
+one can take over from it ([why](../../README.md#auto-or-fibers-by-name)). Against zio, which waits with io_uring, on four machines again
+([the run](https://github.com/AFK-surf/pion-native/actions/runs/53100909637)):
 
-| cell | processor | median of 16 layouts | usual order | 95% interval for usual order | slower |
-|---|---|---:|---:|---:|---:|
-| `1 pair` | EPYC 7763 | ≈ −0.9% | **−21.4%** | −28.8 to −13.3% | 9/9 |
-| `1 pair` | EPYC 9V74 | +3.0% | **−25.4%** | −29.6 to −20.3% | 6/6 |
-| `100 pairs` | EPYC 7763 | +17.9% | +7.4% | +3.2 to +11.1% | 2/9 |
-| `100 pairs` | EPYC 9V74 | +12.4% | ≈ +3.7% | −2.2 to +9.9% | 3/6 |
+```sh
+python3 compare.py zio $V "spawn,sleep,1 pair,100 pairs,fan_in,fan_out,many,c128" --auto --machines 4 --minutes 1.5 --at-once 6 --github
+```
 
-To get the intervals for the usual order we resampled machines, keeping each pair of programs together. We do not yet
-know why [the order of the functions](#which-of-two-versions-is-faster) mattered so much here.
+| cell | cores | zio |
+| --- | --- | --- |
+| `spawn`, `io.start` | one | **−68 to −56%** |
+| `spawn`, `io.start` | all | +95 to +156% |
+| `spawn`, `io.concurrent` | one | **−78 to −62%** |
+| `spawn`, `io.concurrent` | all | +63 to +105% |
+| `sleep`, `io.start` | one | −3 to +20% |
+| `sleep`, `io.start` | all | +48 to +78% |
+| `sleep`, `io.concurrent` | one | −6 to +17% |
+| `sleep`, `io.concurrent` | all | +47 to +75% |
+| `1 pair` | one | +1 to +90% |
+| `1 pair` | all | −5 to +31% |
+| `100 pairs` | one | +2 to +69% |
+| `100 pairs` | all | +15 to +49% |
+| `fan_in` | one | **−39 to −32%** |
+| `fan_in` | all | +117 to +167% |
+| `fan_out` | one | −5 to +32% |
+| `fan_out` | all | +189 to +270% |
+| `many` | one | **−29 to −1%** |
+| `many` | all | −10 to +3% |
+| `c128` | one | **−9 to −6%** |
+| `c128` | all | −1 to +4% |
 
-Of the 76 task and channel results with at least three machines, six changed the throughput ratio by more than 4%.
-Besides these four, the other two were on the 7763. In the usual order `aio` led by 24% with `1 pair` on one core
-and by 297% with `spawn` and `io.start` on four. In the eight network rows above, the difference moved by at most
-about one percentage point.
+### Where `aio` trails
 
-### Go and Tokio
+- **Tasks that do nothing, on one core.** With `io.concurrent`, which also gives back a Future, it gets 11 to 49% less done than zio. With `io.start`, which like zio's `group.spawn` gives
+  none, it is 12% behind on the EPYC 9V74 and a third ahead on the 9V45 and the Xeon 8573C.
+- **Ten thousand tasks that sleep.** Each has a stack of its own, and most of the time goes into making new stacks. Go's `go` gives no result, as `io.start`: against that `aio` takes
+  1.1 to 1.5 times as long on one core and 1.4 to 1.7 times on all. Tokio's `spawn` gives a handle, as `io.concurrent`: 2.2 to 2.8 times as long on one and 2.0 to 2.4 times on all.
+- **One task that sends to a thousand.** On one core Go gets up to 2.2 times as much done, and on all cores 5 to 14% more where each of the thousand works on what it gets.
+- **Two tasks that send a number to and fro on four cores**: 4% behind zio on the EPYC 7763.
+- **The server sends.** To eight clients on four cores it gets 2 to 7% less out than zio, to a single one 1 to 13% less than Go.
+- **Many small messages at once** (`pipe`): 6 to 8% less than Tokio.
 
-We last ran Go 1.27.5 and Tokio 1.52.3 on 26 and 27 December 2026 with these earlier builds of `aio`.
-
-| cells | machines | layouts of each side on each of them | `main` | Pion |
-|---|---|---|---|---|
-| `spawn`, `sleep`, `fan_in-cpu`, `fan_out-cpu` | 24 | 16 | `d9488c54` | `1a85c58f` |
-| `1 pair`, `100 pairs` | 48 | 16 | `d9488c54` | `1a85c58f` |
-| `fan_in`, `fan_out` | 36 | 16 | `d9488c54` | `1a85c58f` |
-| `lat`, `many`, `pipe`, `recv1`, `recv8` | 24 | 1 to 6 | `d9488c54` | `1a85c58f` |
-| `send1`, `send8` | 24 | 2 or 3 | `720d1728` | `de69fb3e` |
-| `c128`, `c512` | 72 | 1, on 48 of them 2 of `aio` | `720d1728` | `de69fb3e` |
-
-The range runs from the kind of processor where `aio` did worst to the one where it did best. **Bold** means it was
-slower on all of them. A single figure gives the result across all machines where no processor alone showed a clear
-difference. The network tests here used all four cores.
-
-| cell | cores | Go | Tokio |
-|---|---|---|---|
-| `spawn`, `io.start` | one | +1224 to +1851% | +290 to +513% |
-| `spawn`, `io.start` | all | −32 to +16% | +95 to +234% |
-| `spawn`, `io.concurrent` | one | +743 to +956% | +163 to +232% |
-| `spawn`, `io.concurrent` | all | **−60 to −46%** | +13 to +54% |
-| `sleep`, `io.start` | one | **−35 to −23%** | **−64 to −56%** |
-| `sleep`, `io.start` | all | **−46 to −36%** | **−63 to −57%** |
-| `sleep`, `io.concurrent` | one | **−36 to −24%** | **−64 to −57%** |
-| `sleep`, `io.concurrent` | all | **−48 to −39%** | **−65 to −58%** |
-| `1 pair` | one | +286 to +531% | +159 to +414% |
-| `1 pair` | all | +167 to +213% | +300 to +432% |
-| `100 pairs` | one | +125 to +320% | +70 to +237% |
-| `100 pairs` | all | +43 to +112% | −5.6 to +48% |
-| `fan_in` | one | +176 to +280% | +770 to +1679% |
-| `fan_in` | all | +60 to +227% | +38 to +95% |
-| `fan_out` | one | **−55 to −18%** | +41 to +307% |
-| `fan_out` | all | +33 to +146% | +53 to +125% |
-| `fan_in-cpu` | one | +1.2 to +14% | +2.1 to +6.7% |
-| `fan_in-cpu` | all | −5.1 to +7.7% | +13 to +23% |
-| `fan_out-cpu` | one | **−5.4 to −2.9%** | **−5.1 to −2.1%** |
-| `fan_out-cpu` | all | **−11 to −7.9%** | −15 to +1.2% |
-| `lat` | all | +5.9 to +13% | the same |
-| `many` | all | +5.2 to +7.9% | the same |
-| `pipe` | all | −1.9 to 0% | **−7.0 to −6.2%** |
-| `send1` | all | −1.2 to +8.8% | 0 to +2.3% |
-| `send8` | all | −7.4 to −1.8% | −8.0 to −3.8% |
-| `recv1` | all | −6.3 to +0.9% | −4.9% |
-| `recv8` | all | **−9.1 to −6.1%** | **−11 to −5.3%** |
-| `c128` | all | +1.2 to +3.9% | −3.4 to +5.2% |
-| `c512` | all | +3.6 to +6.6% | −2.1 to 0% |
-
-- **`sleep` is where `aio` is furthest behind.** Each task has a stack of its own, ten thousand sleep at once, and most of the
-  time goes into making new stacks. Go's `go` gives no result, as `io.start`: against that `aio` takes 1.3 to 1.5 times as long
-  on one core and 1.6 to 1.9 times on all. Tokio's `spawn` gives a handle, as `io.concurrent`: 2.3 to 2.8 times as long on one
-  and 2.4 to 2.9 times on all.
-- With `fan_out` on one core Go gets 1.2 to 2.2 times as much done, and with `fan_out-cpu` on all cores 9 to 12% more.
-- Many bytes through eight connections: Go sends (`recv8`) 7 to 10% more than `aio` and Tokio 6 to 13%. With `pipe` Tokio gets
-  7% more done.
+With 0.14.0 it mattered how a program was linked: with its functions in their usual order `aio` got 21 to 25% less done with `1 pair` on four cores than in the middle of 16 other orders. Now
+the program as everybody gets it takes at most 2% longer than that middle, in each row with tasks and channels.
 
 ## On one core it depends on the processor
 
 In the earlier comparison (`aio` at `d9488c54`, Pion at `1a85c58f`), zio took the channel lock for each message even
 on one thread. An `aio` channel used by one thread took no lock. These are instructions per message from `callgrind`
-with the functions in their original order. We have not repeated the counts for 0.14.0.
+with the functions in their original order. We have not repeated the counts since.
 
 | | `1 pair` | `100 pairs` | `fan_out` | `fan_in` |
 |---|---|---|---|---|
@@ -268,9 +223,8 @@ And what a lock costs, though nobody else wants it, differs by a factor of three
 |---|---|---|---|---|---|
 | one `lock cmpxchg`, ns | 2.1 | 2.4 | 4.7 to 5.6 | 4.7 | 6.2 |
 
-In the [0.14.0 run](#what-came-out), `aio` passed 30% and 31% more messages than zio with `1 pair` on one core of the
-7763 and 9V74, and 141% more on the 9V45. Of these three processors the 9V45 had both the most expensive uncontended
-lock and the largest lead for `aio`. Only two machines ran this test on the 8573C.
+So with `1 pair` on one core `aio` passes [27 and 30% more messages](#what-came-out) than zio on the 7763 and the 9V74, where such a lock costs least, and 136% more on
+the Xeon 6973P-C, where it costs twice as much. With 0.14.0 it was 141% more on the 9V45.
 
 ## What is the same, and what is not
 

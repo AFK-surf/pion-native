@@ -3,7 +3,7 @@
 
 #include "pion_aio.h"
 enum { MSG = 4096 };
-static int own, bufsz = 4096, two, nodelay, evs = 256, want, et;
+static int own, bufsz = 4096, two, nodelay, evs = 256, want, et, listener;
 static char *each;
 static void came(void) {
   static int n;
@@ -17,12 +17,11 @@ static void came(void) {
   if (n == 1) first = now;
   fprintf(stderr, "T%d %.1f %.1f\n", n, now / 1e6, (now - first) / 1e6);
 }
-static void poller(int l) {
-  int ep = epoll_create1(0);
-  struct epoll_event e = {.events = EPOLLIN, .data.fd = l}, ev[256];
-  epoll_ctl(ep, EPOLL_CTL_ADD, l, &e);
-  fcntl(l, F_SETFL, O_NONBLOCK);
-  static char b[MSG];
+static int sets[16], nsets = 1; // THREADS: each has a set of its own, and the first deals the clients out
+static void *poll_set(void *at) {
+  int ep = *(int *)at, l = ep == sets[0] ? listener : -1, dealt = 0;
+  struct epoll_event e = {.events = EPOLLIN}, ev[256];
+  static _Thread_local char b[MSG];
   for (;;) {
     int n = epoll_wait(ep, ev, evs, -1);
     if (two) {
@@ -51,7 +50,7 @@ static void poller(int l) {
           }
           e.data.fd = c;
           e.events = et ? EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET : EPOLLIN;
-          epoll_ctl(ep, EPOLL_CTL_ADD, c, &e);
+          epoll_ctl(sets[dealt++ % nsets], EPOLL_CTL_ADD, c, &e);
         }
         continue;
       }
@@ -69,6 +68,16 @@ static void poller(int l) {
       }
     }
   }
+}
+static void poller(int l) {
+  listener = l;
+  fcntl(l, F_SETFL, O_NONBLOCK);
+  for (int i = 0; i < nsets; i++) sets[i] = epoll_create1(0);
+  struct epoll_event e = {.events = EPOLLIN, .data.fd = l};
+  epoll_ctl(sets[0], EPOLL_CTL_ADD, l, &e);
+  pthread_t t;
+  for (int i = 1; i < nsets; i++) pthread_create(&t, 0, poll_set, &sets[i]);
+  poll_set(&sets[0]);
 }
 #ifndef IORING_RECV_MULTISHOT
 #define IORING_RECV_MULTISHOT (1U << 1)
@@ -315,6 +324,7 @@ int main(int c, char **v) {
   want = n;
   et = !!getenv("ET");
   if (getenv("TWO")) two = 1;
+  if (getenv("THREADS")) nsets = atoi(getenv("THREADS"));
   if (getenv("NODELAY")) nodelay = 1;
   if (getenv("EV")) evs = atoi(getenv("EV"));
   if (getenv("BUF")) bufsz = atoi(getenv("BUF"));

@@ -1,0 +1,66 @@
+// A successful dial refreshes the entry and moves it to the end of the queue.
+// Lookups never extend its lifetime, so a stale preference expires even when read.
+let origin_family_capacity : Int = 256
+let origin_family_ttl_ms : Int64 = 600000L
+
+struct OriginFamilyEntry {
+  origin : String
+  allow_private_net : Bool
+  ipv6 : Bool
+  expires_ms : Int64
+}
+
+struct OriginFamilyCache {
+  entries : Mutex[Array[OriginFamilyEntry]]
+}
+
+fn OriginFamilyCache::new() -> OriginFamilyCache {
+  OriginFamilyCache::{ entries: Mutex::new([]) }
+}
+
+let origin_family_cache : OriginFamilyCache = OriginFamilyCache::new()
+
+fn family_entry_index(entries : Array[OriginFamilyEntry], origin : String, allow_private_net : Bool) -> Int {
+  for i in 0..<entries.length() {
+    let entry = entries[i]
+    if entry.origin == origin && entry.allow_private_net == allow_private_net { return i }
+  }
+  -1
+}
+
+fn OriginFamilyCache::get(self : OriginFamilyCache, origin : String, allow_private_net : Bool, now_ms : Int64) -> Option[Bool] {
+  self.entries.with_lock(fn(entries : Array[OriginFamilyEntry]) -> Option[Bool] {
+    let i = family_entry_index(entries, origin, allow_private_net)
+    if i < 0 { return None }
+    if now_ms >= entries[i].expires_ms {
+      let _ = entries.remove(i)
+      return None
+    }
+    Some(entries[i].ipv6)
+  })
+}
+
+fn OriginFamilyCache::record(
+  self : OriginFamilyCache,
+  origin : String,
+  allow_private_net : Bool,
+  ipv6 : Bool,
+  now_ms : Int64,
+) -> Unit {
+  self.entries.with_lock(fn(entries : Array[OriginFamilyEntry]) -> Unit {
+    let i = family_entry_index(entries, origin, allow_private_net)
+    if i >= 0 {
+      let _ = entries.remove(i)
+    } else if entries.length() == origin_family_capacity {
+      let _ = entries.remove(0)
+    }
+    entries.push(OriginFamilyEntry::{ origin, allow_private_net, ipv6, expires_ms: now_ms + origin_family_ttl_ms })
+  })
+}
+
+fn OriginFamilyCache::forget(self : OriginFamilyCache, origin : String, allow_private_net : Bool) -> Unit {
+  self.entries.with_lock(fn(entries : Array[OriginFamilyEntry]) -> Unit {
+    let i = family_entry_index(entries, origin, allow_private_net)
+    if i >= 0 { let _ = entries.remove(i) }
+  })
+}

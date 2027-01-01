@@ -1,0 +1,73 @@
+test "new HTTP hops reuse and replace the process-wide family preference" {
+  let policy = HttpHopPolicy::local_http()
+  let origin = "http://family-cache-test.invalid:80"
+  let resolver = fn(_host : String) -> Result[Array[String], String] { Ok(["::1", "127.0.0.1"]) }
+  guard parse_and_check_target(origin, policy, Some(resolver)) is Ok(target) else {
+    panic("parse dual-stack target")
+  }
+  origin_family_cache.forget(origin, true)
+  let first = HttpHop::new(policy)
+  let tried : Array[String] = []
+  let v4_only = fn(host : String, _port : Int, _timeout : Int) -> Result[Int, String] {
+    tried.push(host)
+    if host == "127.0.0.1" { Ok(1) } else { Err("unreachable") }
+  }
+  expect(first.dial_target_with(target, v4_only) is Ok((1, "127.0.0.1")), "fall back to IPv4")
+  expect(tried == ["::1", "127.0.0.1"], "test starts with an empty preference")
+  tried.clear()
+
+  let second = HttpHop::new(policy)
+  expect(second.dial_target_with(target, v4_only) is Ok((1, "127.0.0.1")), "new hop shares the learned family")
+  expect(tried == ["127.0.0.1"], "no attempt on the failed family")
+  tried.clear()
+
+  let v6_only = fn(host : String, _port : Int, _timeout : Int) -> Result[Int, String] {
+    tried.push(host)
+    if host == "::1" { Ok(2) } else { Err("unreachable") }
+  }
+  expect(second.dial_target_with(target, v6_only) is Ok((2, "::1")), "fallback after network change")
+  expect(tried == ["127.0.0.1", "::1"], "the formerly working family was tried first")
+  tried.clear()
+
+  let third = HttpHop::new(policy)
+  expect(third.dial_target_with(target, v6_only) is Ok((2, "::1")), "new preference replaces the previous one")
+  expect(tried == ["::1"], "no attempt on IPv4 after switching")
+
+  // Seed a preference other than resolver order, then make every address fail.
+  expect(third.dial_target_with(target, v4_only) is Ok((1, "127.0.0.1")), "relearn IPv4")
+  expect(third.dial_target_with(target, fn(_, _, _) { Err("unreachable") }) is Err(_), "both families fail")
+  expect(third.last_dial_ip() is Some("::1"), "last failed attempt is still recorded")
+  expect(HttpHop::new(policy).ordered_connect_hosts(target)[0] == "::1", "all failures restore resolver order")
+}
+
+test "origin family cache bounds size, expires, and isolates network policy" {
+  let cache = OriginFamilyCache::new()
+  let origin = "https://example.invalid:443"
+  cache.record(origin, true, true, 0L)
+  expect(cache.get(origin, false, 0L) is None, "private net preference cannot affect strict public")
+  expect(cache.get(origin, true, origin_family_ttl_ms - 1L) is Some(true), "preference is valid before expiry")
+  expect(cache.get(origin, true, origin_family_ttl_ms) is None, "a read does not extend the TTL")
+  cache.record(origin, true, true, 0L)
+  for i in 0..<origin_family_capacity - 1 {
+    cache.record("https://other-" + i.to_string() + ".invalid:443", true, true, 1L)
+  }
+  cache.record(origin, true, false, 2L)
+  cache.record("https://new.invalid:443", true, true, 3L)
+  expect(cache.get("https://other-0.invalid:443", true, 3L) is None, "evict the oldest success at capacity")
+  expect(cache.get(origin, true, origin_family_ttl_ms + 1L) is Some(false), "success updates and refreshes the entry")
+  expect(cache.get(origin, true, origin_family_ttl_ms + 2L) is None, "refreshed entry also expires")
+}
+
+test "a cached IPv6 preference preserves Fake-IPv4 priority and strict DNS validation" {
+  let origin = "https://family-cache-policy.invalid:443"
+  let policy = HttpHopPolicy::strict_public()
+  let hop = HttpHop::new(policy)
+  origin_family_cache.record(origin, false, true, monotonic_ms())
+  guard parse_and_check_target(origin, policy, Some(fn(_) { Ok(["fc00::1", "198.18.1.42"]) })) is Ok(target) else {
+    panic("parse homogeneous Fake-IP result")
+  }
+  expect(hop.ordered_connect_hosts(target)[0] == "198.18.1.42", "Fake-IPv4 stays first")
+  let blocked = parse_and_check_target(origin, policy, Some(fn(_) { Ok(["127.0.0.1", "::1"]) }))
+  expect(blocked is Err(RuntimeError::SsrfBlocked(_)), "a learned family does not authorize a new DNS result")
+  origin_family_cache.forget(origin, false)
+}

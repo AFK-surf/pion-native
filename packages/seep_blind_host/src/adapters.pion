@@ -11,6 +11,7 @@ import "seep_mailbox"
 import "seep_runtime"
 import "seep_s3"
 import "seep_webdav"
+import "thread"
 import "url"
 
 ///| Snapshot of passive-storage HTTP traffic counters.
@@ -509,8 +510,8 @@ pub fn sign_s3_put_unsigned_payload(
 pub trait ConcurrentBlindStore {
   supports_delete(self : Self) -> Bool
   ///| Run `body` while a bounded worker pool of at most `max_concurrent` independent
-  ///| Keep-Alive connections is active. All workers and their connections are joined
-  ///| and closed before `with_effect_pool` returns, even on error.
+  ///| Keep-Alive connections is active. Each batch drains its results before it returns.
+  ///| S3 and WebDAV retain their workers and idle connections until adapter close.
   with_effect_pool(
     self : Self,
     max_concurrent : Int,
@@ -523,7 +524,6 @@ enum NetWorkItem {
   Exists(Int, String)
   Create(Int, String, ImmBytes)
   Delete(Int, String)
-  Stop
 }
 
 enum NetWorkOutcome {
@@ -663,38 +663,80 @@ fn preresolve_host(
   }
 }
 
-fn build_worker_hop(
-  allow_http : Bool,
-  allow_private : Bool,
-  allow_redirects : Bool,
-  max_redirects : Int,
-  connect_ms : Int,
-  read_ms : Int,
-  write_ms : Int,
-  max_body : Int64,
-  max_retries : Int,
-  max_retry_delay_ms : Int64,
-  verify_tls : Bool,
+// Workers own their HttpHop and receive only Send request data. The store
+// owns the handles and joins the workers before releasing its credentials.
+struct WorkerHops {
+  threads : Array[thread::Thread]
+  mut queue : Channel[WorkerRequest]
+}
+
+struct WorkerBatch {
+  done : Channel[NetWorkOutcome]
+  peak : Mutex[ConcurrencyTracker]
+  extra_headers : ImmArray[(String, String)]
+  has_resolver : Bool
+  resolved_host : String
+  resolved_ips : Result[ImmArray[String], String]
+}
+
+struct WorkerRequest {
+  item : NetWorkItem
+  batch : WorkerBatch
+}
+
+fn WorkerHops::new() -> WorkerHops {
+  WorkerHops::{ threads: [], queue: Channel::new(16) }
+}
+
+fn WorkerHops::close(self : WorkerHops) -> Unit {
+  self.queue.close()
+  for worker in self.threads { worker.join() }
+  self.threads.clear()
+  self.queue = Channel::new(16)
+}
+
+fn WorkerHops::ensure(
+  self : WorkerHops,
+  w : World,
+  policy : seep_runtime::HttpHopPolicy,
+  backend : PoolBackend,
+  traffic : Mutex[BlindTrafficCounters],
+  limit : Int,
+) -> Int {
+  let queue = self.queue
+  while self.threads.length() < limit {
+    match thread::start(fn() -> Unit {
+      let hop = seep_runtime::HttpHop::new(policy)
+      while queue.recv() is Some(req) {
+        let batch = req.batch
+        batch.peak.with_lock(fn(st : ConcurrencyTracker) -> Unit {
+          st.cur = st.cur + 1
+          if st.cur > st.peak { st.peak = st.cur }
+        })
+        configure_worker_resolver(hop, batch.has_resolver, batch.resolved_host, batch.resolved_ips)
+        let extra = imm_extra_headers_to_array(batch.extra_headers)
+        let outcome = pool_exec_item(w, backend, hop, extra, traffic, req.item)
+        batch.peak.with_lock(fn(st : ConcurrencyTracker) -> Unit { st.cur = st.cur - 1 })
+        let _ = batch.done.send(outcome)
+      }
+      hop.close(w)
+    }) {
+      Ok(worker) => self.threads.push(worker)
+      Err(_) => break
+    }
+  }
+  let count = self.threads.length()
+  if count < limit { count } else { limit }
+}
+
+fn configure_worker_resolver(
+  hop : seep_runtime::HttpHop,
   has_resolver : Bool,
   resolved_host : String,
   resolved_ips : Result[ImmArray[String], String],
-) -> seep_runtime::HttpHop {
-  let local_policy = seep_runtime::HttpHopPolicy::{
-    allow_http: allow_http,
-    allow_private_net: allow_private,
-    allow_redirects: allow_redirects,
-    max_redirects: max_redirects,
-    connect_timeout_ms: connect_ms,
-    read_timeout_ms: read_ms,
-    write_timeout_ms: write_ms,
-    max_response_bytes: max_body,
-    max_retries: max_retries,
-    max_retry_delay_ms: max_retry_delay_ms,
-    verify_tls: verify_tls,
-  }
-  let mut hop = seep_runtime::HttpHop::new(local_policy)
+) -> Unit {
   if has_resolver {
-    hop = hop.with_resolver(fn(host : String) -> Result[Array[String], String] {
+    let _ = hop.with_resolver(fn(host : String) -> Result[Array[String], String] {
       if ascii_lower_str(host) == resolved_host {
         match resolved_ips {
           Ok(ips) => {
@@ -711,7 +753,6 @@ fn build_worker_hop(
       }
     })
   }
-  hop
 }
 
 fn imm_extra_headers_to_array(extra : ImmArray[(String, String)]) -> Array[(String, String)] {
@@ -734,49 +775,40 @@ fn pool_exec_item(
   worker_extra : Array[(String, String)],
   traffic : Mutex[BlindTrafficCounters],
   item : NetWorkItem,
-) -> Option[NetWorkOutcome] {
+) -> NetWorkOutcome {
   match (backend, item) {
-    (_, NetWorkItem::Stop) => None
     (PoolBackend::S3(cfg, skew_mu, _), NetWorkItem::Get(idx, name)) =>
-    Some(
-      match s3_get_with_hop(w, cfg, hop, worker_extra, skew_mu, traffic, name) {
-        Ok(Some(b)) => NetWorkOutcome::Got(idx, name, Ok(Some(b.to_imm())))
-        Ok(None) => NetWorkOutcome::Got(idx, name, Ok(None))
-        Err(f) => NetWorkOutcome::Got(idx, name, Err(f))
-      },
-    )
+    match s3_get_with_hop(w, cfg, hop, worker_extra, skew_mu, traffic, name) {
+      Ok(Some(b)) => NetWorkOutcome::Got(idx, name, Ok(Some(b.to_imm())))
+      Ok(None) => NetWorkOutcome::Got(idx, name, Ok(None))
+      Err(f) => NetWorkOutcome::Got(idx, name, Err(f))
+    }
     (PoolBackend::S3(cfg, skew_mu, _), NetWorkItem::Exists(idx, name)) =>
-    Some(NetWorkOutcome::Existed(idx, name, s3_exists_with_hop(w, cfg, hop, worker_extra, skew_mu, traffic, name)))
+    NetWorkOutcome::Existed(idx, name, s3_exists_with_hop(w, cfg, hop, worker_extra, skew_mu, traffic, name))
     (PoolBackend::S3(cfg, skew_mu, prefer_mu), NetWorkItem::Create(idx, name, data_imm)) =>
-    Some(
-      NetWorkOutcome::Created(
-        idx,
-        name,
-        s3_create_with_hop(w, cfg, hop, worker_extra, skew_mu, prefer_mu, traffic, name, data_imm.to_bytes()),
-      ),
+    NetWorkOutcome::Created(
+      idx,
+      name,
+      s3_create_with_hop(w, cfg, hop, worker_extra, skew_mu, prefer_mu, traffic, name, data_imm.to_bytes()),
     )
     (PoolBackend::S3(cfg, skew_mu, _), NetWorkItem::Delete(idx, name)) =>
-    Some(NetWorkOutcome::Deleted(idx, name, s3_delete_with_hop(w, cfg, hop, worker_extra, skew_mu, traffic, name)))
+    NetWorkOutcome::Deleted(idx, name, s3_delete_with_hop(w, cfg, hop, worker_extra, skew_mu, traffic, name))
     (PoolBackend::WebDav(cfg, _), NetWorkItem::Get(idx, name)) =>
-    Some(
-      match webdav_get_with_hop(w, cfg, hop, worker_extra, traffic, name) {
-        Ok(Some(b)) => NetWorkOutcome::Got(idx, name, Ok(Some(b.to_imm())))
-        Ok(None) => NetWorkOutcome::Got(idx, name, Ok(None))
-        Err(f) => NetWorkOutcome::Got(idx, name, Err(f))
-      },
-    )
+    match webdav_get_with_hop(w, cfg, hop, worker_extra, traffic, name) {
+      Ok(Some(b)) => NetWorkOutcome::Got(idx, name, Ok(Some(b.to_imm())))
+      Ok(None) => NetWorkOutcome::Got(idx, name, Ok(None))
+      Err(f) => NetWorkOutcome::Got(idx, name, Err(f))
+    }
     (PoolBackend::WebDav(cfg, _), NetWorkItem::Exists(idx, name)) =>
-    Some(NetWorkOutcome::Existed(idx, name, webdav_exists_with_hop(w, cfg, hop, worker_extra, traffic, name)))
+    NetWorkOutcome::Existed(idx, name, webdav_exists_with_hop(w, cfg, hop, worker_extra, traffic, name))
     (PoolBackend::WebDav(cfg, prefer_mu), NetWorkItem::Create(idx, name, data_imm)) =>
-    Some(
-      NetWorkOutcome::Created(
-        idx,
-        name,
-        webdav_create_prepared_with_hop(w, cfg, hop, worker_extra, prefer_mu, traffic, name, data_imm.to_bytes()),
-      ),
+    NetWorkOutcome::Created(
+      idx,
+      name,
+      webdav_create_prepared_with_hop(w, cfg, hop, worker_extra, prefer_mu, traffic, name, data_imm.to_bytes()),
     )
     (PoolBackend::WebDav(cfg, _), NetWorkItem::Delete(idx, name)) =>
-    Some(NetWorkOutcome::Deleted(idx, name, webdav_delete_with_hop(w, cfg, hop, worker_extra, traffic, name)))
+    NetWorkOutcome::Deleted(idx, name, webdav_delete_with_hop(w, cfg, hop, worker_extra, traffic, name))
   }
 }
 
@@ -784,6 +816,7 @@ fn run_effect_pool[S : seep::BlindStore](
   store : S,
   w : World,
   policy : seep_runtime::HttpHopPolicy,
+  worker_hops : WorkerHops,
   host_opt : Option[String],
   resolver : Option[(String) -> Result[Array[String], String]],
   extra_headers : Array[(String, String)],
@@ -796,99 +829,61 @@ fn run_effect_pool[S : seep::BlindStore](
   max_concurrent : Int,
   body : ((Array[seep::BlindEffect]) -> Result[(Array[seep::BlindEvent], Int), seep::SeepError]) -> Result[Unit, BlindHostError],
 ) -> Result[Unit, BlindHostError] {
-  let limit = clamp_concurrency(max_concurrent)
-  if limit <= 1 {
+  let requested = clamp_concurrency(max_concurrent)
+  if requested <= 1 {
     return body(fn(effects : Array[seep::BlindEffect]) -> Result[(Array[seep::BlindEvent], Int), seep::SeepError] {
       exec_store_effects_seq(store, effects)
     })
   }
-  let extra_imm = ImmArray::from_array(extra_headers)
   let (has_resolver, resolved_host, resolved_ips) = preresolve_host(host_opt, resolver)
-  let allow_http = policy.allow_http
-  let allow_private = policy.allow_private_net
-  let allow_redirects = policy.allow_redirects
-  let max_redirects = policy.max_redirects
-  let connect_ms = policy.connect_timeout_ms
-  let read_ms = policy.read_timeout_ms
-  let write_ms = policy.write_timeout_ms
-  let max_body = policy.max_response_bytes
-  let max_retries = policy.max_retries
-  let max_retry_delay_ms = policy.max_retry_delay_ms
-  let verify_tls = policy.verify_tls
+  let extra_imm = ImmArray::from_array(extra_headers)
 
-  let chan_cap = if limit * 4 > 64 { limit * 4 } else { 64 }
-  let work_ch : Channel[NetWorkItem] = Channel::new(chan_cap)
-  let done_ch : Channel[NetWorkOutcome] = Channel::new(chan_cap)
-  let peak_mu : Mutex[ConcurrencyTracker] = Mutex::new(ConcurrencyTracker::{ cur: 0, peak: 0 })
-  let mut body_res : Result[Unit, BlindHostError] = Ok(())
+  body(fn(effects : Array[seep::BlindEffect]) -> Result[(Array[seep::BlindEvent], Int), seep::SeepError] {
+    let n = effects.length()
+    if n == 0 { return Ok(([], 0)) }
+    if n == 1 { return exec_store_effects_seq(store, effects) }
+    let limit = worker_hops.ensure(w, policy, backend, traffic, if requested < n { requested } else { n })
+    if limit <= 1 { return exec_store_effects_seq(store, effects) }
 
-  scope(w, fn(s : Scope) -> Unit {
-    for _ in 0..<limit {
-      let _ = spawn(s, fn() -> Unit {
-        let hop = build_worker_hop(
-          allow_http,
-          allow_private,
-          allow_redirects,
-          max_redirects,
-          connect_ms,
-          read_ms,
-          write_ms,
-          max_body,
-          max_retries,
-          max_retry_delay_ms,
-          verify_tls,
-          has_resolver,
-          resolved_host,
-          resolved_ips,
-        )
-        let worker_extra = imm_extra_headers_to_array(extra_imm)
-        while true {
-          match work_ch.recv() {
-            None | Some(NetWorkItem::Stop) => break
-            Some(item) => {
-              peak_mu.with_lock(fn(st : ConcurrencyTracker) -> Unit {
-                let cur = st.cur + 1
-                if cur > st.peak { st.peak = cur }
-                st.cur = cur
-              })
-              let out_opt = pool_exec_item(w, backend, hop, worker_extra, traffic, item)
-              peak_mu.with_lock(fn(st : ConcurrencyTracker) -> Unit {
-                st.cur = st.cur - 1
-              })
-              match out_opt {
-                Some(out) => { let _ = done_ch.send(out) }
-                None => break
-              }
-            }
-          }
-        }
-        hop.close(w)
-      })
+    let work_ch = worker_hops.queue
+    let batch = WorkerBatch::{
+      done: Channel::new(limit),
+      peak: Mutex::new(ConcurrencyTracker::{ cur: 0, peak: 0 }),
+      extra_headers: extra_imm,
+      has_resolver,
+      resolved_host,
+      resolved_ips,
     }
-
-    body_res = body(fn(effects : Array[seep::BlindEffect]) -> Result[(Array[seep::BlindEvent], Int), seep::SeepError] {
-      let n = effects.length()
-      if n == 0 {
-        return Ok(([], 0))
+    set_last_failure(last_err, None)
+    before_batch(effects)?
+    let ordered : Array[Option[Result[seep::BlindEvent, StoreFailure]]] = []
+    for _ in 0..<n {
+      ordered.push(None)
+    }
+    let mut dispatched = 0
+    let mut received = 0
+    let mut had_seq = false
+    let mut i = 0
+    while i < n {
+      let item = match effects[i] {
+        seep::BlindEffect::List(prefix, cursor, lim) => {
+          had_seq = true
+          match list_op(prefix, cursor, lim) {
+            Ok(page) => ordered[i] = Some(Ok(seep::BlindEvent::Listed(prefix, page)))
+            Err(f) => ordered[i] = Some(Err(f))
+          }
+          None
+        }
+        seep::BlindEffect::Get(name) => Some(NetWorkItem::Get(i, name))
+        seep::BlindEffect::Exists(name) => Some(NetWorkItem::Exists(i, name))
+        seep::BlindEffect::Create(name, data) => Some(NetWorkItem::Create(i, name, data.to_imm()))
+        seep::BlindEffect::Delete(name) => Some(NetWorkItem::Delete(i, name))
+        _ => None
       }
-      if n == 1 {
-        return exec_store_effects_seq(store, effects)
-      }
-      set_last_failure(last_err, None)
-      before_batch(effects)?
-      peak_mu.with_lock(fn(st : ConcurrencyTracker) -> Unit { st.peak = 0 })
-      let ordered : Array[Option[Result[seep::BlindEvent, StoreFailure]]] = []
-      for _ in 0..<n {
-        ordered.push(None)
-      }
-      let mut dispatched = 0
-      let mut received = 0
-      let mut had_seq = false
-      let mut i = 0
-      while i < n {
-        // Bound in-flight count strictly below chan_cap so neither work_ch nor done_ch can ever deadlock.
-        while dispatched - received >= chan_cap {
-          match store_net_outcome(ordered, done_ch.recv()) {
+      if item is Some(work) {
+        // Bound in-flight work by this call's concurrency, even when the store has more workers.
+        while dispatched - received >= limit {
+          match store_net_outcome(ordered, batch.done.recv()) {
             Ok(_) => ()
             Err(f) => {
               set_last_failure(last_err, Some(f))
@@ -897,66 +892,41 @@ fn run_effect_pool[S : seep::BlindStore](
           }
           received = received + 1
         }
-        match effects[i] {
-          seep::BlindEffect::List(prefix, cursor, lim) => {
-            had_seq = true
-            match list_op(prefix, cursor, lim) {
-              Ok(page) => ordered[i] = Some(Ok(seep::BlindEvent::Listed(prefix, page)))
-              Err(f) => ordered[i] = Some(Err(f))
-            }
-          }
-          seep::BlindEffect::Get(name) => {
-            let _ = work_ch.send(NetWorkItem::Get(i, name))
-            dispatched = dispatched + 1
-          }
-          seep::BlindEffect::Exists(name) => {
-            let _ = work_ch.send(NetWorkItem::Exists(i, name))
-            dispatched = dispatched + 1
-          }
-          seep::BlindEffect::Create(name, data) => {
-            let _ = work_ch.send(NetWorkItem::Create(i, name, data.to_imm()))
-            dispatched = dispatched + 1
-          }
-          seep::BlindEffect::Delete(name) => {
-            let _ = work_ch.send(NetWorkItem::Delete(i, name))
-            dispatched = dispatched + 1
-          }
-          _ => ()
+        if !work_ch.send(WorkerRequest::{ item: work, batch }) {
+          let f = storage_failure()
+          set_last_failure(last_err, Some(f))
+          return Err(f.to_seep())
         }
-        i = i + 1
+        dispatched = dispatched + 1
       }
-      while received < dispatched {
-        match store_net_outcome(ordered, done_ch.recv()) {
-          Ok(_) => ()
-          Err(f) => {
-            set_last_failure(last_err, Some(f))
-            return Err(f.to_seep())
-          }
-        }
-        received = received + 1
-      }
-      after_batch(effects, had_seq)
-      let events : Array[seep::BlindEvent] = []
-      for slot in ordered {
-        match slot {
-          Some(Ok(ev)) => events.push(ev)
-          Some(Err(f)) => {
-            set_last_failure(last_err, Some(f))
-            return Err(f.to_seep())
-          }
-          None => ()
-        }
-      }
-      let mut wave_peak = peak_mu.with_lock(fn(st : ConcurrencyTracker) -> Int { st.peak })
-      if had_seq && wave_peak < 1 { wave_peak = 1 }
-      Ok((events, wave_peak))
-    })
-
-    for _ in 0..<limit {
-      let _ = work_ch.send(NetWorkItem::Stop)
+      i = i + 1
     }
+    while received < dispatched {
+      match store_net_outcome(ordered, batch.done.recv()) {
+        Ok(_) => ()
+        Err(f) => {
+          set_last_failure(last_err, Some(f))
+          return Err(f.to_seep())
+        }
+      }
+      received = received + 1
+    }
+    after_batch(effects, had_seq)
+    let events : Array[seep::BlindEvent] = []
+    for slot in ordered {
+      match slot {
+        Some(Ok(ev)) => events.push(ev)
+        Some(Err(f)) => {
+          set_last_failure(last_err, Some(f))
+          return Err(f.to_seep())
+        }
+        None => ()
+      }
+    }
+    let mut wave_peak = batch.peak.with_lock(fn(st : ConcurrencyTracker) -> Int { st.peak })
+    if had_seq && wave_peak < 1 { wave_peak = 1 }
+    Ok((events, wave_peak))
   })
-  body_res
 }
 
 struct BoolCell {
@@ -973,6 +943,7 @@ pub struct S3BlindStore {
   pub cfg : seep_s3::S3Config
   pub hop : seep_runtime::HttpHop
   priv policy : seep_runtime::HttpHopPolicy
+  priv worker_hops : WorkerHops
   priv resolver : Option[(String) -> Result[Array[String], String]]
   priv extra_headers : Array[(String, String)]
   priv clock_skew_mu : Mutex[Int64Cell]
@@ -1003,6 +974,7 @@ pub fn S3BlindStore::new(
     cfg: cfg,
     hop: hop,
     policy: policy,
+    worker_hops: WorkerHops::new(),
     resolver: resolver,
     extra_headers: extra_headers,
     clock_skew_mu: Mutex::new(Int64Cell::{ value: 0L }),
@@ -1042,8 +1014,10 @@ pub fn S3BlindStore::last_http_status(self : S3BlindStore) -> Option[Int] {
   }
 }
 
+///| Stop and join the concurrent workers, and close the store's idle HTTP connections.
 pub fn S3BlindStore::close(self : S3BlindStore) -> Unit {
   self.list_cursors.clear()
+  self.worker_hops.close()
   self.hop.close(self.world)
 }
 
@@ -1658,6 +1632,7 @@ impl ConcurrentBlindStore for S3BlindStore {
       self,
       self.world,
       self.policy,
+      self.worker_hops,
       s3_effective_host(self.cfg),
       self.resolver,
       self.extra_headers,
@@ -1801,6 +1776,7 @@ pub struct WebDavBlindStore {
   pub cfg : seep_webdav::WebDavConfig
   pub hop : seep_runtime::HttpHop
   priv policy : seep_runtime::HttpHopPolicy
+  priv worker_hops : WorkerHops
   priv resolver : Option[(String) -> Result[Array[String], String]]
   priv extra_headers : Array[(String, String)]
   priv known_dirs : Map[String, Bool]
@@ -1831,6 +1807,7 @@ pub fn WebDavBlindStore::new(
     cfg: cfg,
     hop: hop,
     policy: policy,
+    worker_hops: WorkerHops::new(),
     resolver: resolver,
     extra_headers: extra_headers,
     known_dirs: Map::new(),
@@ -1874,8 +1851,10 @@ fn WebDavBlindStore::invalidate_list_cache(self : WebDavBlindStore) -> Unit {
   self.list_cursor = None
 }
 
+///| Stop and join the concurrent workers, and close the store's idle HTTP connections.
 pub fn WebDavBlindStore::close(self : WebDavBlindStore) -> Unit {
   self.invalidate_list_cache()
+  self.worker_hops.close()
   self.hop.close(self.world)
 }
 
@@ -2509,6 +2488,7 @@ impl ConcurrentBlindStore for WebDavBlindStore {
       self,
       self.world,
       self.policy,
+      self.worker_hops,
       normalized_url_host(self.cfg.endpoint),
       self.resolver,
       self.extra_headers,

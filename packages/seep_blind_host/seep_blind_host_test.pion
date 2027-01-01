@@ -4232,3 +4232,62 @@ test "BlindHost publishes one small first segment and persists its cursor until 
   cleanup_db(seed_path)
   cleanup_db(path)
 }
+
+fn exercise_worker_keepalive[S : ConcurrentBlindStore](store : S) -> Unit {
+  for round in 0..<2 {
+    let result = store.with_effect_pool(2, fn(exec_batch) -> Result[Unit, BlindHostError] {
+      guard exec_batch([seep::BlindEffect::Get("first"), seep::BlindEffect::Get("second")]) is Ok((events, peak)) else {
+        panic("both worker GETs should succeed")
+      }
+      expect(events.length() == 2 && peak == 2, "two workers served the wave")
+      expect(events[0] is seep::BlindEvent::Got("first", Some(data)) && data == "ok".to_bytes(), "first object")
+      expect(events[1] is seep::BlindEvent::Got("second", Some(data)) && data == "ok".to_bytes(), "second object")
+      if round == 0 { Err(BlindHostError::InvalidState("stop after the first wave")) } else { Ok(()) }
+    })
+    expect(result.is_ok() == (round == 1), "the pool preserves the body result")
+  }
+}
+
+test "S3 and WebDAV worker connections survive consecutive effect pools until close" (w : World) {
+  for use_s3 in [true, false] {
+    let listener = tcp_listen(w, "127.0.0.1", 0)
+    expect(listener >= 0, "listen for worker requests")
+    let endpoint = "http://127.0.0.1:" + tcp_local_port(w, listener).to_string()
+    scope(w, fn(s : Scope) -> Unit {
+      let _ = spawn(s, fn() -> Unit {
+        let first = tcp_accept(w, listener)
+        let second = tcp_accept(w, listener)
+        expect(first >= 0 && second >= 0, "accept two worker connections")
+        let a = http::new_conn(first)
+        let b = http::new_conn(second)
+        for _ in 0..<2 {
+          // Wait for both requests before replying, so each wave uses both workers.
+          expect(http::conn_read_request_timeout(w, a, 3000) is Ok(Some(_)), "request on the first connection")
+          expect(http::conn_read_request_timeout(w, b, 3000) is Ok(Some(_)), "request on the second connection")
+          let reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+          let _ = tcp_write(w, first, reply)
+          let _ = tcp_write(w, second, reply)
+        }
+        expect(http::conn_read_request_timeout(w, a, 3000) is Ok(None), "store close releases the first socket")
+        expect(http::conn_read_request_timeout(w, b, 3000) is Ok(None), "store close releases the second socket")
+        tcp_close(w, first)
+        tcp_close(w, second)
+        tcp_close(w, listener)
+      })
+      let policy = seep_runtime::HttpHopPolicy::{ ..seep_runtime::HttpHopPolicy::local_http(), read_timeout_ms: 3000 }
+      if use_s3 {
+        let cfg = seep_s3::S3Config::new(endpoint, "us-east-1", "test-bucket", "test-key", "test-secret")
+        .with_policy(seep_s3::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+        guard S3BlindStore::new(w, cfg, policy) is Ok(store) else { panic("create S3 adapter") }
+        exercise_worker_keepalive(store)
+        store.close()
+      } else {
+        let cfg = seep_webdav::WebDavConfig::new(endpoint, seep_webdav::WebDavAuth::NoAuth)
+        .with_policy(seep_webdav::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+        guard WebDavBlindStore::new(w, cfg, policy) is Ok(store) else { panic("create WebDAV adapter") }
+        exercise_worker_keepalive(store)
+        store.close()
+      }
+    })
+  }
+}

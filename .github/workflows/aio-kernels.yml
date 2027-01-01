@@ -1,13 +1,14 @@
 # The C tests of packages/aio under older kernels of Linux, in virtual machines. The Linux job of ci.yml runs them, with the
 # sanitizers too, on the kernel of its Ubuntu, a new one. scripts/aio-kernels.sh says which these are and what each is here for.
+# Beside them, what looks through the same files without running them (scripts/aio-models.sh).
 name: aio-kernels
 
 on:
   push:
     branches: [main]
-    paths: ["packages/aio/native/**", "scripts/aio-kernels.sh", ".github/workflows/aio-kernels.yml"]
+    paths: ["packages/aio/native/**", "scripts/aio-kernels.sh", "scripts/aio-models.sh", ".github/workflows/aio-kernels.yml"]
   pull_request:
-    paths: ["packages/aio/native/**", "scripts/aio-kernels.sh", ".github/workflows/aio-kernels.yml"]
+    paths: ["packages/aio/native/**", "scripts/aio-kernels.sh", "scripts/aio-models.sh", ".github/workflows/aio-kernels.yml"]
   workflow_dispatch:
 
 permissions:
@@ -54,7 +55,7 @@ jobs:
             echo "::warning title=CI duration > 60s::main-reuse took ${ELAPSED}s (target <= 60s, hard timeout 60s)"
           fi
 
-  # `workflow_output` in scripts/main_reuse.py names this job too.
+  # `workflow_output` in scripts/main_reuse.py names both jobs too.
   kernels:
     needs: main-reuse
     if: ${{ !cancelled() && (needs.main-reuse.result != 'success' || needs.main-reuse.outputs.skip != 'true') }}
@@ -115,4 +116,57 @@ jobs:
           echo "Job kernels duration: ${ELAPSED}s"
           if [ "$ELAPSED" -gt 60 ]; then
             echo "::warning title=CI duration > 60s::kernels took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
+          fi
+
+  # By itself, since the machines of `kernels` have all four processors for as long as they run.
+  models:
+    needs: main-reuse
+    if: ${{ !cancelled() && (needs.main-reuse.result != 'success' || needs.main-reuse.outputs.skip != 'true') }}
+    name: Models and machine code
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Run
+        run: sh scripts/aio-models.sh
+
+      - name: Record reuse proof
+        id: reuse_proof
+        if: "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.run_attempt == 1"
+        continue-on-error: true
+        timeout-minutes: 1
+        run: |
+          set -eu
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          if [ "$ELAPSED" -gt 130 ]; then
+            echo "Skipping reuse proof: ${ELAPSED}s elapsed (limit 130s)"
+            exit 0
+          fi
+          python3 -B scripts/main_reuse.py --scope aio-kernels > "$RUNNER_TEMP/reuse.txt"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Keep reuse proof
+        if: "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.run_attempt == 1 && steps.reuse_proof.outputs.ready == 'true'"
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reuse-aio-kernels-pr${{ github.event.pull_request.number }}-models
+          path: ${{ runner.temp }}/reuse.txt
+          retention-days: 7
+          overwrite: true
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job models duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::models took ${ELAPSED}s (target <= 60s, hard timeout 180s)"
           fi

@@ -2856,6 +2856,7 @@ typedef struct reader {
 #else
     int fast_video_probe; // 1 when caller already probed video metadata and wants `skip_frame=all` on MPEG-TS
     int fast_video_used;  // 1 when `mpegts_find_stream_info` actually skipped video decoding on this open
+    int io_buf_size;      // > 0 sets `file:` protocol `pkt_size` (AVIO read buffer) for sequential copy jobs
 #endif
     // Where it went back for the sound the pictures of the stream `key_of` are left out until the keyframe that it chose:
     int passes;
@@ -4743,6 +4744,11 @@ static int32_t reader_start(reader_t *r, const char *url, const int64_t *cfg) {
 #endif
     {
         rc = only_files(url, &opts);
+#if defined(__EMSCRIPTEN__)
+        if (rc >= 0 && url != NULL && r->io_buf_size > 0) {
+            rc = av_dict_set_int(&opts, "pkt_size", r->io_buf_size, 0);
+        }
+#endif
     }
 #if !defined(__EMSCRIPTEN__)
     rc = rc >= 0 ? input_options(r, &opts) : rc;

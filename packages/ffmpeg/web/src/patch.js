@@ -671,7 +671,7 @@ async function encodeDirtySpan(ff, { allSources, edit, size, overlays, span, cod
  * through `job.setCopyWindows` and writes re-encoded dirty spans at `STEP.PATCH` / `STEP.PART` / `STEP.DONE`,
  * while running audio independently via lossless AAC smart-cut (`COPY.PARTS`) or `#272` (`COPY.PICTURES`).
  */
-export async function patchExport(ff, { file, plan, output, edit, size, copy, sound = true, sounds = [], soundEncoder = null, overlays = [], signal, onProgress }) {
+export async function patchExport(ff, { file, plan, output, edit, size, copy, sound = true, sounds = [], soundEncoder = null, overlays = [], compact = false, signal, onProgress }) {
   const allSources = sourcesOf(file);
   const sources = plan.inputs;
   const joined = Array.isArray(file?.files);
@@ -719,7 +719,7 @@ export async function patchExport(ff, { file, plan, output, edit, size, copy, so
     mix?.close();
     throw error;
   }
-  job.enablePrefetch();
+  job.enablePrefetch(compact);
 
   const { aborted, letGo } = abortOf(signal);
   let audioPipe = null;

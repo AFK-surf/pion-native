@@ -1671,7 +1671,7 @@ export function openAudioPipe(job, { mix, ownSoundJob = null, soundEncoderInfo, 
  * Gives what `transcode` gives. Where FFmpeg or a bridge codec finds on the way that it cannot be, the error has `copying`.
  */
 export async function copyPictures(ff, {
-  blob, denoisedBlob = null, output, info, inputs = null, edit, size, copy, sound, sounds = [], soundEncoder = null, smartRuns = null, smartDecoders = null, smartDecoder = null, smartEncoder = null, smartBridgeDecode = 'browser', signal, onProgress,
+  blob, denoisedBlob = null, output, info, inputs = null, edit, size, copy, sound, sounds = [], soundEncoder = null, smartRuns = null, smartDecoders = null, smartDecoder = null, smartEncoder = null, smartBridgeDecode = 'browser', compact = false, signal, onProgress,
 }) {
   const sources = inputs && inputs.length > 0 ? inputs : [{ number: undefined, blob, denoisedBlob, info }];
   const joined = inputs !== null && inputs.length > 0 && edit.parts.some((p) => p.file !== null && p.file !== undefined);
@@ -1719,7 +1719,7 @@ export async function copyPictures(ff, {
     mix?.close();
     throw error;
   }
-  job.enablePrefetch();
+  job.enablePrefetch(compact);
   const bridgeAbort = new AbortController();
   let abort;
   const aborted = new Promise((_, reject) => {

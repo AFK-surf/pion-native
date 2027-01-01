@@ -6,16 +6,24 @@ const EPERM = 63;
 const EINVAL = 28;
 const BLOCK = 1 << 20;
 const SEQ_BLOCK = 16 * BLOCK;
-const WRITE_BUF = 4 * BLOCK;
+const PREF_BLOCK = 8 * BLOCK;
+const PREF_SLOTS = 3;
+const WRITE_BUF = 16 * BLOCK;
+const COMPACT_WRITE_BUF = 4 * BLOCK;
+const ASYNC_BUF = 8 * BLOCK;
+const ASYNC_MAX_INFLIGHT = 3;
+const ASYNC_THRESHOLD = 16 * BLOCK;
+const ASYNC_SCRIPT_MS = 10_000;
+const JUMP_READ = 32 << 10; // what FFmpeg asks for on its own
 // The memory of a block goes back at once. One that is only forgotten stays until the worker next sweeps.
 const letGo = (bytes) => bytes?.buffer.transfer?.(0);
 
 /** What an export may take up in memory when the browser can keep it nowhere else. */
 export const MEMORY_LIMIT = 1 << 30;
 
-// The last few blocks read. FFmpeg asks for 32 KiB at a time and goes back and forth between the
+// The last few blocks read. FFmpeg asks for small chunks at a time and goes back and forth between the
 // sound and the picture of a file that keeps them apart. Once a caller streams sequentially past
-// 2 MiB (export/copy), switch to 16 MiB blocks with one async prefetch overlapped with WASM work.
+// 2 MiB, switch to larger blocks; copy exports pipeline up to 3 async 8 MiB read-ahead slots (<= 40 MiB read-ahead cache).
 class BlobFile {
   constructor(blob) {
     this.blob = blob;
@@ -30,23 +38,28 @@ class BlobFile {
     this.seqRun = 0;
     this.lastAt = 0;
     this.asyncPrefetch = false;
-    this.prefStart = -1;
-    this.prefBuf = null;
-    this.prefPending = -1;
-    this.prefPromise = null;
+    this.prefLimit = PREF_SLOTS;
+    this.pref = [];
+    this.prefGen = 0;
+    this.readEnd = -1;
+    this.ahead = 0;
   }
 
-  enablePrefetch() {
+  enablePrefetch(compact = false) {
     this.asyncPrefetch = true;
+    this.prefLimit = compact ? 1 : PREF_SLOTS;
   }
 
   settle() {
-    if (this.seqBuf === null || this.prefPromise === null) return null;
-    if (this.seqStart + this.seqBuf.length - this.lastAt <= 6 * BLOCK) return this.prefPromise;
+    if (this.seqBuf === null || this.pref.length === 0) return null;
+    const head = this.pref[0];
+    const seqEnd = this.seqStart + this.seqBuf.length;
+    if (head.start !== seqEnd || head.buf !== null || head.promise === null) return null;
+    if (seqEnd - this.lastAt <= (this.seqBuf.length >> 1)) return head.promise;
     return null;
   }
 
-  /** Forgets what was read, up to 48 MiB, where nothing more is for now: what is asked for next is read again. */
+  /** Forgets what was read, up to 40 MiB (32 MiB without prefetch), where nothing more is for now: what is asked for next is read again. */
   rest() {
     this.resetSeq();
     this.clearBlocks();
@@ -69,43 +82,46 @@ class BlobFile {
   }
 
   dropPrefetch() {
-    letGo(this.prefBuf);
-    this.prefStart = -1;
-    this.prefBuf = null;
-    this.prefPending = -1;
-    this.prefPromise = null;
+    this.prefGen++;
+    for (const slot of this.pref) letGo(slot.buf);
+    this.pref = [];
   }
 
-  prefetch(start) {
-    if (!this.asyncPrefetch || start >= this.size || start === this.prefStart || start === this.prefPending || typeof this.blob.arrayBuffer !== 'function') return;
-    this.prefPending = start;
-    const end = Math.min(this.size, start + SEQ_BLOCK);
-    const p = this.blob.slice(start, end).arrayBuffer().then((buf) => {
-      if (this.prefPending === start) {
-        this.prefStart = start;
-        this.prefBuf = new Uint8Array(buf);
-        this.prefPending = -1;
-        this.prefPromise = null;
-      } else {
-        buf.transfer?.(0); // it comes too late
-      }
-    }, () => {
-      if (this.prefPending === start) {
-        this.prefPending = -1;
-        this.prefPromise = null;
-      }
-    });
-    this.prefPromise = p;
+  fillPrefetch() {
+    if (!this.asyncPrefetch || this.seqBuf === null || typeof this.blob.arrayBuffer !== 'function') return;
+    let next = this.pref.length > 0 ? this.pref[this.pref.length - 1].end : this.seqStart + this.seqBuf.length;
+    while (this.pref.length < this.prefLimit && next < this.size) {
+      const start = next;
+      const end = Math.min(this.size, start + PREF_BLOCK);
+      const gen = this.prefGen;
+      const slot = { start, end, buf: null, promise: null };
+      slot.promise = this.blob.slice(start, end).arrayBuffer().then((buf) => {
+        if (this.prefGen === gen && this.pref.includes(slot)) {
+          slot.buf = new Uint8Array(buf);
+          slot.promise = null;
+        } else {
+          buf.transfer?.(0); // it comes too late
+        }
+      }, () => {
+        if (this.prefGen === gen) {
+          const idx = this.pref.indexOf(slot);
+          if (idx >= 0) this.pref.splice(idx, 1);
+        }
+      });
+      this.pref.push(slot);
+      next = end;
+    }
   }
 
   enterSeq(at) {
     this.rest();
     const base = Math.floor(at / BLOCK) * BLOCK;
-    const end = Math.min(this.size, base + SEQ_BLOCK);
+    const span = this.asyncPrefetch ? PREF_BLOCK : SEQ_BLOCK;
+    const end = Math.min(this.size, base + span);
     this.seqStart = base;
     this.seqBuf = new Uint8Array(this.reader.readAsArrayBuffer(this.blob.slice(base, end)));
     this.lastAt = at;
-    this.prefetch(base + this.seqBuf.length);
+    this.fillPrefetch();
   }
 
   readSeqSlice(at) {
@@ -117,25 +133,28 @@ class BlobFile {
       return this.prevSeqBuf.subarray(at - this.prevSeqStart);
     }
     const seqEnd = this.seqStart + this.seqBuf.length;
-    if (at >= seqEnd && at < seqEnd + SEQ_BLOCK) {
+    const span = this.asyncPrefetch ? PREF_BLOCK : SEQ_BLOCK;
+    if (at >= seqEnd && at < seqEnd + span) {
       letGo(this.prevSeqBuf);
       this.prevSeqStart = this.seqStart;
       this.prevSeqBuf = this.seqBuf;
       this.seqBuf = null; // the next one may fail to be read
-      if (this.prefBuf !== null && at >= this.prefStart && at < this.prefStart + this.prefBuf.length) {
-        this.seqStart = this.prefStart;
-        this.seqBuf = this.prefBuf;
-        this.prefStart = -1;
-        this.prefBuf = null;
+      const hitIdx = this.pref.findIndex((s) => s.buf !== null && at >= s.start && at < s.start + s.buf.length);
+      if (hitIdx >= 0) {
+        for (let i = 0; i < hitIdx; i++) letGo(this.pref[i].buf);
+        const hit = this.pref[hitIdx];
+        this.pref.splice(0, hitIdx + 1);
+        this.seqStart = hit.start;
+        this.seqBuf = hit.buf;
       } else {
         this.dropPrefetch();
         const base = Math.floor(at / BLOCK) * BLOCK;
-        const end = Math.min(this.size, base + SEQ_BLOCK);
+        const end = Math.min(this.size, base + span);
         this.seqStart = base;
         this.seqBuf = new Uint8Array(this.reader.readAsArrayBuffer(this.blob.slice(base, end)));
       }
       this.lastAt = at;
-      this.prefetch(this.seqStart + this.seqBuf.length);
+      this.fillPrefetch();
       return this.seqBuf.subarray(at - this.seqStart);
     }
     this.resetSeq();
@@ -159,6 +178,9 @@ class BlobFile {
   }
 
   read(buffer, offset, length, position) {
+    // A large request is given in full only to who reads on: a file that keeps sound and picture apart jumps all the time.
+    this.ahead = position === this.readEnd ? Math.min(Math.max(2 * this.ahead, JUMP_READ), length) : JUMP_READ;
+    length = Math.min(length, this.ahead);
     let done = 0;
     while (done < length && position + done < this.size) {
       const at = position + done;
@@ -187,6 +209,7 @@ class BlobFile {
       buffer.set(part, offset + done);
       done += part.length;
     }
+    this.readEnd = position + done;
     return done;
   }
 }
@@ -509,13 +532,32 @@ export async function sweepPrivate(root = null, bucket = false, ours = null) {
 
 // A file of the origin's own storage: on disk, but the browser has to hand it over as a download.
 class PrivateOutput {
-  static async open(root, target) {
+  static async open(root, target, { reserveBytes = 0, compact = false } = {}) {
     await sweepPrivate(root, target.bucket, target.name);
     if (target.bucket) await root.getFileHandle(marker(target.name)); // a new bucket lost our reservation
-    const out = Object.assign(new PrivateOutput(), { target });
+    if (!compact && reserveBytes >= ASYNC_THRESHOLD && typeof Worker === 'function') {
+      try {
+        return await AsyncPrivateOutput.open(target, reserveBytes);
+      } catch (error) {
+        if (error?.markerLost) throw error;
+        // Nested module workers may be unavailable (e.g. restricted CSP/Safari); fall back to sync OPFS writes.
+      }
+    }
+    const out = Object.assign(new PrivateOutput(), {
+      target,
+      writeBufSize: compact ? COMPACT_WRITE_BUF : WRITE_BUF,
+    });
     try {
       const handle = await root.getFileHandle(target.name, { create: true });
       out.access = await handle.createSyncAccessHandle();
+      if (reserveBytes > 0 && typeof out.access.truncate === 'function') {
+        try {
+          out.access.truncate(reserveBytes);
+          out.preallocated = reserveBytes;
+        } catch {
+          out.preallocated = 0;
+        }
+      }
       return out;
     } catch (error) {
       await out.abort();
@@ -524,6 +566,8 @@ class PrivateOutput {
   }
 
   size = 0;
+  preallocated = 0;
+  writeBufSize = WRITE_BUF;
   kind = 'private';
   held = null;
   heldAt = 0;
@@ -540,7 +584,7 @@ class PrivateOutput {
   }
 
   write(bytes, position) {
-    this.held ??= new Uint8Array(WRITE_BUF);
+    this.held ??= new Uint8Array(this.writeBufSize);
     if (position !== this.heldAt + this.heldSize || this.heldSize + bytes.length > this.held.length) {
       this.flush();
       this.heldAt = position;
@@ -561,7 +605,11 @@ class PrivateOutput {
 
   async close(onWritten) {
     this.flush();
+    letGo(this.held);
     this.held = null;
+    if (this.preallocated > this.size && typeof this.access.truncate === 'function') {
+      this.access.truncate(this.size);
+    }
     this.access.flush();
     // A large flush may take longer than the wait for a reply. close() itself
     // can block indefinitely after the browser has removed the storage bucket.
@@ -584,9 +632,205 @@ class PrivateOutput {
   }
 
   async abort() {
+    letGo(this.held);
     this.held = null;
     this.heldSize = 0;
     this.access?.close();
+    this.access = null;
+    await removePrivate(this.target).catch(() => {});
+  }
+}
+
+class AsyncPrivateOutput {
+  static async open(target, reserveBytes) {
+    const out = Object.assign(new AsyncPrivateOutput(), { target });
+    // Inline `new URL(...)` inside `new Worker(...)` so Vite/bundlers recognize it as a module worker.
+    out.worker = new Worker(new URL('./opfs-writer.js', import.meta.url), { type: 'module' });
+    out.worker.onmessage = (event) => out.onReply(event.data);
+    out.worker.onerror = (event) => out.fail(new Error(event?.message || 'OPFS writer worker failed.'));
+    let timer;
+    try {
+      // Wait only until the script announces itself; never time out `open` itself, or a slow disk could leave it holding the file lock.
+      await new Promise((resolve, reject) => {
+        out.pending.set(0, { resolve, reject });
+        timer = setTimeout(() => reject(new Error('The OPFS writer did not load.')), ASYNC_SCRIPT_MS);
+      });
+      clearTimeout(timer);
+      timer = undefined;
+      await out.send('open', { target, reserveBytes });
+      return out;
+    } catch (error) {
+      out.cleanupWorker();
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  size = 0;
+  kind = 'private';
+  worker = null;
+  workerDead = false;
+  held = null;
+  heldAt = 0;
+  heldSize = 0;
+  pool = [];
+  nextId = 1;
+  pending = new Map();
+  inflight = 0;
+  error = null;
+  closedByStorage = false;
+  waiters = [];
+
+  wake() {
+    if (this.waiters.length === 0) return;
+    const list = this.waiters;
+    this.waiters = [];
+    for (const done of list) done();
+  }
+
+  fail(error) {
+    this.workerDead = true;
+    this.error ??= error;
+    for (const entry of this.pending.values()) entry.reject(this.error);
+    this.pending.clear();
+    this.inflight = 0;
+    this.wake();
+  }
+
+  onReply(msg) {
+    const entry = this.pending.get(msg.id);
+    if (!entry) {
+      if (msg.buf) msg.buf.transfer?.(0);
+      return;
+    }
+    if (msg.written) {
+      entry.onWritten?.();
+      entry.onWritten = null;
+      return;
+    }
+    this.pending.delete(msg.id);
+    if (msg.buf) {
+      if (!this.error && msg.buf.byteLength === ASYNC_BUF && this.pool.length < ASYNC_MAX_INFLIGHT + 1) {
+        this.pool.push(new Uint8Array(msg.buf));
+      } else {
+        msg.buf.transfer?.(0);
+      }
+    }
+    if (msg.error) {
+      const err = new DOMException(msg.error.message, msg.error.name);
+      if (msg.error.wasClosed) this.closedByStorage = true;
+      if (msg.error.markerLost) err.markerLost = true;
+      this.error ??= err;
+      entry.reject(err);
+    } else {
+      entry.resolve();
+    }
+    if (entry.isWrite) {
+      this.inflight = Math.max(0, this.inflight - 1);
+      if (this.inflight < ASYNC_MAX_INFLIGHT || this.inflight === 0 || this.error) this.wake();
+    }
+  }
+
+  send(op, payload, transfer = [], isWrite = false, onWritten = null) {
+    if (!this.worker) return Promise.reject(this.error ?? new Error('OPFS writer is closed.'));
+    if (this.error && op !== 'abort') return Promise.reject(this.error);
+    const id = this.nextId++;
+    if (isWrite) this.inflight++;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject, isWrite, onWritten });
+      this.worker.postMessage({ id, op, ...payload }, transfer);
+    });
+  }
+
+  alloc(minSize) {
+    if (minSize <= ASYNC_BUF && this.pool.length > 0) return this.pool.pop();
+    return new Uint8Array(Math.max(ASYNC_BUF, minSize));
+  }
+
+  flush() {
+    if (this.heldSize === 0) return;
+    const buf = this.held;
+    const len = this.heldSize;
+    const at = this.heldAt;
+    this.held = null;
+    this.heldAt = at + len;
+    this.heldSize = 0;
+    this.send('write', { buf: buf.buffer, len, at }, [buf.buffer], true).catch(() => {});
+  }
+
+  write(bytes, position) {
+    if (this.error) throw this.error;
+    if (this.held !== null && (position !== this.heldAt + this.heldSize || this.heldSize + bytes.length > this.held.length)) {
+      this.flush();
+    }
+    if (this.held === null) {
+      this.held = this.alloc(bytes.length);
+      this.heldAt = position;
+      this.heldSize = 0;
+    }
+    this.held.set(bytes, this.heldSize);
+    this.heldSize += bytes.length;
+    if (this.heldSize >= ASYNC_BUF) this.flush();
+    this.size = Math.max(this.size, position + bytes.length);
+  }
+
+  settle() {
+    if (this.error) throw this.error;
+    if (this.inflight >= ASYNC_MAX_INFLIGHT) {
+      return new Promise((resolve) => this.waiters.push(resolve)).then(() => {
+        if (this.error) throw this.error;
+      });
+    }
+    return null;
+  }
+
+  cleanupWorker() {
+    letGo(this.held);
+    this.held = null;
+    this.heldSize = 0;
+    for (const buf of this.pool) letGo(buf);
+    this.pool = [];
+    if (this.worker) {
+      this.worker.onmessage = null;
+      this.worker.onerror = null;
+      this.worker.terminate();
+      this.worker = null;
+    }
+    this.pending.clear();
+    this.inflight = 0;
+    this.wake();
+  }
+
+  async close(onWritten) {
+    try {
+      this.flush();
+      while (this.inflight > 0 && !this.error) {
+        await new Promise((resolve) => this.waiters.push(resolve));
+      }
+      if (this.error) throw this.error;
+      await this.send('close', { size: this.size }, [], false, onWritten);
+    } finally {
+      this.cleanupWorker();
+    }
+    return privateFile(this.target);
+  }
+
+  wasClosed(error) {
+    return Boolean(this.closedByStorage && error?.name === 'InvalidStateError');
+  }
+
+  async abort() {
+    this.error ??= new Error('The export was given up.');
+    letGo(this.held);
+    this.held = null;
+    this.heldSize = 0;
+    if (this.worker && !this.workerDead) {
+      // No timeout here: an in-flight write keeps the file locked in Chrome even after terminate(),
+      // which would break a retry reusing the same name; cancellation has its own 5 s page deadline.
+      try { await this.send('abort', {}); } catch {}
+    }
+    this.cleanupWorker();
     await removePrivate(this.target).catch(() => {});
   }
 }
@@ -629,13 +873,13 @@ class MemoryOutput {
 }
 
 /** The best place for an export, an `mp4` or a `gif`: the file the person chose, else `target` in private storage, else memory. */
-export async function openOutput(handle, target, only, format = 'mp4') {
+export async function openOutput(handle, target, only, format = 'mp4', options = {}) {
   if (handle) return HandleOutput.open(handle);
   if (!target || only === 'memory' || !globalThis.FileSystemFileHandle?.prototype.createSyncAccessHandle) return new MemoryOutput(format);
   try {
     const root = await privateStorage(target.bucket);
     if (!root) throw new DOMException('Cannot open the temporary directory.', 'NotReadableError');
-    return await PrivateOutput.open(root, target);
+    return await PrivateOutput.open(root, target, options);
   } catch (error) {
     if (error.name === 'NotFoundError' || error.name === 'NotReadableError') {
       throw Object.assign(new Error(error.message, { cause: error }), { outside: 'storage' });

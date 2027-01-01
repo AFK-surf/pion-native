@@ -1145,21 +1145,107 @@ test('of a film no more stays in memory than what is being read, and nothing onc
   preview.rest();
   assert.equal(held(), 0);
 
-  // An export has the next block read meanwhile. That comes in time, or once it was read here, or when nobody wants it any more.
+  // An export pipelines up to 3 async 8 MiB prefetches (<= 40 MiB total: prev + cur + 3 prefetches).
   film.enablePrefetch();
   const comes = () => new Promise(setImmediate);
   for (const [from, to] of [[0, 11], [11, 44], [44, 64]]) {
-    readsOn(from * MIB, to * MIB, (at) => assert.ok(held() <= 48, `${held()} MiB at ${at / MIB} of an export`));
+    readsOn(from * MIB, to * MIB, (at) => assert.ok(held() <= 40, `${held()} MiB at ${at / MIB} of an export`));
     await comes();
   }
-  assert.ok(held() > 32 && held() <= 48);
+  assert.ok(held() > 24 && held() <= 40);
   film.rest();
   assert.equal(held(), 0);
   readsOn(0, 8 * MIB);
-  assert.equal(held(), 16);
+  assert.equal(held(), 8);
   film.rest();
   await comes();
   assert.equal(held(), 0);
+
+  // Compact mode caps prefetch depth to 1 slot (<= 24 MiB total).
+  film.enablePrefetch(true);
+  for (const [from, to] of [[0, 11], [11, 30]]) {
+    readsOn(from * MIB, to * MIB, (at) => assert.ok(held() <= 24, `${held()} MiB in compact mode at ${at / MIB}`));
+    await comes();
+  }
+  assert.ok(held() <= 24);
+  film.rest();
+  await comes();
+  assert.equal(held(), 0);
+});
+
+test('a large request is given in full only to who reads on', (t) => {
+  const { film } = numberedFilm(t);
+  const large = new Uint8Array(512 << 10);
+  const given = (at, len = large.length) => film.read(large, 0, len, at) >> 10;
+  assert.deepEqual([0, 32, 96, 224, 480, 992].map((at) => given(at << 10)), [32, 64, 128, 256, 512, 512]);
+  for (const at of [40, 3, 41, 4]) assert.equal(given(at * MIB), 32);
+  // Small sequential header reads do not trap a subsequent large read below 32 KiB.
+  assert.equal(film.read(large, 0, 4096, 10 * MIB), 4096);
+  assert.equal(film.read(large, 0, 4096, 10 * MIB + 4096), 4096);
+  assert.equal(given(10 * MIB + 8192), 32);
+  assert.equal(given(10 * MIB + 8192 + (32 << 10)), 64);
+});
+
+test('multi-slot prefetch drops in-flight buffers on seek or rest and falls back cleanly on async read error', async (t) => {
+  const it = numberedFilm(t);
+  const { film, held, reads, readsOn } = it;
+  const comes = () => new Promise(setImmediate);
+
+  film.enablePrefetch();
+  // Enter sequential mode (2..10 MiB) which launches 3 in-flight async prefetches (10..34 MiB).
+  readsOn(0, 6 * MIB);
+  assert.equal(held(), 8);
+  // Seek far forward before those prefetches resolve; stale prefetches must be discarded when they arrive.
+  reads(60 * MIB);
+  assert.equal(held(), 1);
+  await comes();
+  assert.equal(held(), 1, 'stale prefetches must be released immediately on arrival');
+
+  // Re-enter sequential mode, let prefetches settle, then verify mid-flight rejection falls back to sync read.
+  readsOn(0, 6 * MIB);
+  await comes();
+  assert.ok(held() > 24 && held() <= 40);
+  film.rest();
+  assert.equal(held(), 0);
+
+  // Trigger async rejection while sync reads still succeed.
+  let rejectNext = true;
+  const origSlice = film.blob.slice;
+  film.blob.slice = (from, to) => {
+    const part = origSlice(from, to);
+    return {
+      ...part,
+      arrayBuffer: () => {
+        if (rejectNext) {
+          rejectNext = false;
+          return Promise.reject(new Error('transient async read failure'));
+        }
+        return part.arrayBuffer();
+      },
+    };
+  };
+  readsOn(0, 12 * MIB);
+  await comes();
+  assert.equal(film.settle(), null, 'failed head slot must not stall settle()');
+  readsOn(12 * MIB, 24 * MIB);
+  await comes();
+  assert.ok(held() <= 40);
+  film.rest();
+  await comes();
+  assert.equal(held(), 0);
+});
+
+test('a large request is given in full only to who reads on', (t) => {
+  const { film } = numberedFilm(t);
+  const large = new Uint8Array(512 << 10);
+  const given = (at, len = large.length) => film.read(large, 0, len, at) >> 10;
+  assert.deepEqual([0, 32, 96, 224, 480, 992].map((at) => given(at << 10)), [32, 64, 128, 256, 512, 512]);
+  for (const at of [40, 3, 41, 4]) assert.equal(given(at * MIB), 32);
+  // Small sequential header reads do not trap a subsequent large read below 32 KiB.
+  assert.equal(film.read(large, 0, 4096, 10 * MIB), 4096);
+  assert.equal(film.read(large, 0, 4096, 10 * MIB + 4096), 4096);
+  assert.equal(given(10 * MIB + 8192), 32);
+  assert.equal(given(10 * MIB + 8192 + (32 << 10)), 64);
 });
 
 test('a film that cannot be read for a moment gives the right bytes after it, and nothing of it stays', (t) => {
@@ -1227,6 +1313,304 @@ test('an export into a file that is given up does not write what waits', async (
   await new Promise((resolve) => setTimeout(resolve, 20));
   await output.abort();
   assert.deepEqual(log, ['written', 'aborted']);
+});
+
+test('PrivateOutput pre-allocates, trims on close, and degrades silently if truncate throws', async (t) => {
+  const prevStorage = Object.getOwnPropertyDescriptor(globalThis.navigator, 'storage');
+  const [prevHandle, prevWorker] = [globalThis.FileSystemFileHandle, globalThis.Worker];
+  t.after(() => {
+    if (prevStorage) Object.defineProperty(globalThis.navigator, 'storage', prevStorage);
+    else delete globalThis.navigator.storage;
+    if (prevHandle === undefined) delete globalThis.FileSystemFileHandle; else globalThis.FileSystemFileHandle = prevHandle;
+    if (prevWorker === undefined) delete globalThis.Worker; else globalThis.Worker = prevWorker;
+  });
+  globalThis.FileSystemFileHandle = { prototype: { createSyncAccessHandle() {} } };
+  globalThis.Worker = undefined;
+
+  for (const throwTruncate of [false, true]) {
+    const truncates = [];
+    let [closed, flushed, data] = [false, false, new Uint8Array(0)];
+    const access = {
+      truncate(sz) {
+        truncates.push(sz);
+        if (throwTruncate) throw new DOMException('Quota exceeded', 'QuotaExceededError');
+        const next = new Uint8Array(sz);
+        next.set(data.subarray(0, Math.min(data.length, sz)));
+        data = next;
+      },
+      write(buf, { at }) {
+        if (at + buf.length > data.length) { const n = new Uint8Array(at + buf.length); n.set(data); data = n; }
+        data.set(buf, at);
+        return buf.length;
+      },
+      flush() { flushed = true; },
+      close() { closed = true; },
+      getSize() { return data.length; },
+    };
+    const root = { async *keys() {}, async getFileHandle() { return { createSyncAccessHandle: async () => access, getFile: async () => new Blob([data]) }; }, async removeEntry() {} };
+    Object.defineProperty(globalThis.navigator, 'storage', { configurable: true, value: { getDirectory: async () => root } });
+    const out = await openOutput(null, { name: `pion-ffmpeg-export-tr-${throwTruncate}.mp4`, bucket: false }, null, 'mp4', { reserveBytes: 1000 });
+    out.write(new Uint8Array([1, 2, 3, 4, 5]), 0);
+    const file = await out.close();
+    assert.deepEqual(truncates, throwTruncate ? [1000] : [1000, 5]);
+    assert.deepEqual(new Uint8Array(await file.arrayBuffer()), new Uint8Array([1, 2, 3, 4, 5]));
+    assert.equal(flushed && closed, true);
+  }
+});
+
+test('AsyncPrivateOutput pipelines writes with backpressure, propagates errors/abort, and falls back if nested Worker fails', async (t) => {
+  const prevStorage = Object.getOwnPropertyDescriptor(globalThis.navigator, 'storage');
+  const [prevHandle, prevWorker] = [globalThis.FileSystemFileHandle, globalThis.Worker];
+  t.after(() => {
+    if (prevStorage) Object.defineProperty(globalThis.navigator, 'storage', prevStorage);
+    else delete globalThis.navigator.storage;
+    if (prevHandle === undefined) delete globalThis.FileSystemFileHandle; else globalThis.FileSystemFileHandle = prevHandle;
+    if (prevWorker === undefined) delete globalThis.Worker; else globalThis.Worker = prevWorker;
+  });
+
+  let [removed, syncFallback, stored] = [[], 0, new Uint8Array(0)];
+  const putBytes = (view, at) => {
+    if (at + view.length > stored.length) { const n = new Uint8Array(at + view.length); n.set(stored); stored = n; }
+    stored.set(view, at);
+  };
+  const root = {
+    async *keys() {},
+    async getFileHandle() {
+      return {
+        createSyncAccessHandle: async () => (syncFallback++, { truncate() {}, write(b, { at }) { putBytes(b, at); return b.length; }, flush() {}, close() {}, getSize() { return stored.length; } }),
+        getFile: async () => new Blob([stored]),
+      };
+    },
+    async removeEntry(name) { removed.push(name); },
+  };
+  globalThis.FileSystemFileHandle = { prototype: { createSyncAccessHandle() {} } };
+  Object.defineProperty(globalThis.navigator, 'storage', { configurable: true, value: { getDirectory: async () => root } });
+
+  // 1. Happy path: 3 in-flight 8 MiB chunks trigger settle(), onWritten fires on `written` before close finishes.
+  const [events, replies] = [[], []];
+  let terminated = 0;
+  let finishClose = null;
+  class Loaded { constructor() { setImmediate(() => this.onmessage?.({ data: { id: 0, ok: true } })); } } // the script is there
+  globalThis.Worker = class extends Loaded {
+    postMessage(m) {
+      events.push(m.op);
+      if (m.op === 'write') replies.push(() => { putBytes(new Uint8Array(m.buf, 0, m.len), m.at); this.onmessage?.({ data: { id: m.id, ok: true, buf: m.buf } }); });
+      else if (m.op === 'close') {
+        setImmediate(() => {
+          events.push('flushed');
+          this.onmessage?.({ data: { id: m.id, written: true } });
+          finishClose = () => { events.push('closed'); this.onmessage?.({ data: { id: m.id, ok: true } }); };
+        });
+      } else setImmediate(() => this.onmessage?.({ data: { id: m.id, ok: true } }));
+    }
+    terminate() { terminated++; }
+  };
+  const out = await openOutput(null, { name: 'pion-ffmpeg-export-async1.mp4', bucket: false }, null, 'mp4', { reserveBytes: 32 * MIB });
+  const chunk = new Uint8Array(8 * MIB).fill(42);
+  out.write(chunk, 0);
+  out.write(chunk, 8 * MIB);
+  assert.equal(out.settle(), null);
+  out.write(chunk, 16 * MIB);
+  const stalled = out.settle();
+  assert.ok(stalled instanceof Promise);
+  while (replies.length) replies.shift()();
+  await stalled;
+  const closing = out.close(() => { events.push('onWritten'); });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(events, ['open', 'write', 'write', 'write', 'close', 'flushed', 'onWritten'], 'onWritten must fire after flush even if access.close() hangs');
+  finishClose();
+  const closedFile = await closing;
+  assert.equal(syncFallback === 0 && terminated === 1 && closedFile.size === 24 * MIB, true);
+  assert.deepEqual(events, ['open', 'write', 'write', 'write', 'close', 'flushed', 'onWritten', 'closed']);
+
+  // 2. Write error mid-export (InvalidStateError with wasClosed) propagates, skips onWritten, terminates worker.
+  terminated = 0;
+  globalThis.Worker = class extends Loaded {
+    postMessage(m) {
+      setImmediate(() => this.onmessage?.({
+        data: m.op === 'write'
+          ? { id: m.id, error: { name: 'InvalidStateError', message: 'closed', wasClosed: true }, buf: m.buf }
+          : { id: m.id, ok: true },
+      }));
+    }
+    terminate() { terminated++; }
+  };
+  const outFail = await openOutput(null, { name: 'pion-ffmpeg-export-async2.mp4', bucket: false }, null, 'mp4', { reserveBytes: 32 * MIB });
+  outFail.write(new Uint8Array(8 * MIB), 0);
+  let [onWrittenFail, caught] = [false, null];
+  try { await outFail.close(() => { onWrittenFail = true; }); } catch (e) { caught = e; }
+  assert.equal(caught?.name === 'InvalidStateError' && outFail.wasClosed(caught) && !onWrittenFail && terminated === 1, true);
+
+  // 3. Abort waits for the worker to finish an in-flight write (>500 ms) and release the lock before terminating.
+  terminated = 0;
+  const abortOps = [];
+  globalThis.Worker = class extends Loaded {
+    postMessage(m) {
+      abortOps.push(m.op);
+      const answer = () => {
+        if (m.op === 'abort') abortOps.push('let go');
+        this.onmessage?.({ data: { id: m.id, ok: true } });
+      };
+      if (m.op === 'abort') setTimeout(answer, 700);
+      else setImmediate(answer);
+    }
+    terminate() { terminated++; abortOps.push('terminated'); }
+  };
+  const outAbort = await openOutput(null, { name: 'pion-ffmpeg-export-async3.mp4', bucket: false }, null, 'mp4', { reserveBytes: 32 * MIB });
+  outAbort.write(new Uint8Array(1024), 0);
+  await outAbort.abort();
+  assert.deepEqual([terminated, abortOps, removed], [1, ['open', 'abort', 'let go', 'terminated'], ['pion-ffmpeg-export-async3.mp4']]);
+
+  // 4. Nested Worker constructor throws -> falls back transparently to sync PrivateOutput.
+  stored = new Uint8Array(0);
+  globalThis.Worker = class { constructor() { throw new DOMException('Nested workers disallowed', 'SecurityError'); } };
+  const outFb = await openOutput(null, { name: 'pion-ffmpeg-export-async4.mp4', bucket: false }, null, 'mp4', { reserveBytes: 32 * MIB });
+  outFb.write(new Uint8Array([7, 6, 5]), 0);
+  assert.equal((await outFb.close()).size, 3);
+  assert.equal(syncFallback, 1);
+
+  // 5. Its script never comes: after ten seconds it terminates without sending `open` and falls back to sync.
+  stored = new Uint8Array(0);
+  terminated = 0;
+  globalThis.Worker = class { postMessage() { assert.fail('must not send open before script is ready'); } terminate() { terminated++; } };
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const opening = openOutput(null, { name: 'pion-ffmpeg-export-async5.mp4', bucket: false }, null, 'mp4', { reserveBytes: 32 * MIB });
+  await new Promise(setImmediate);
+  t.mock.timers.tick(9_999);
+  await new Promise(setImmediate);
+  assert.deepEqual([terminated, syncFallback], [0, 1]);
+  t.mock.timers.tick(1);
+  const outLate = await opening;
+  t.mock.timers.reset();
+  outLate.write(new Uint8Array([7, 6, 5, 4]), 0);
+  assert.equal((await outLate.close()).size, 4);
+  assert.deepEqual([terminated, syncFallback], [1, 2]);
+
+  // 6. close() never returns, as after site data was cleared: onWritten still fires so the page starts its deadline.
+  globalThis.Worker = class extends Loaded {
+    postMessage(m) { setImmediate(() => this.onmessage?.({ data: m.op === 'close' ? { id: m.id, written: true } : { id: m.id, ok: true, buf: m.buf } })); }
+    terminate() {}
+  };
+  const outStuck = await openOutput(null, { name: 'pion-ffmpeg-export-async6.mp4', bucket: false }, null, 'mp4', { reserveBytes: 32 * MIB });
+  outStuck.write(new Uint8Array(1024), 0);
+  await new Promise((written) => { outStuck.close(written); });
+
+  // 7. Worker crashes via onerror mid-export: abort() does not hang waiting for a dead worker.
+  terminated = 0;
+  let crashWorker = null;
+  globalThis.Worker = class extends Loaded {
+    constructor() { super(); crashWorker = this; }
+    postMessage(m) { if (m.op === 'open') setImmediate(() => this.onmessage?.({ data: { id: m.id, ok: true } })); }
+    terminate() { terminated++; }
+  };
+  const outDead = await openOutput(null, { name: 'pion-ffmpeg-export-async7.mp4', bucket: false }, null, 'mp4', { reserveBytes: 32 * MIB });
+  crashWorker.onerror?.({ message: 'worker crashed' });
+  await outDead.abort();
+  assert.equal(terminated, 1);
+});
+
+test('the OPFS writer itself: every byte at its place, cut to size, written before close, errors & missing bucket marker told', async (t) => {
+  const prevStorage = Object.getOwnPropertyDescriptor(globalThis.navigator, 'storage');
+  const prevBuckets = Object.getOwnPropertyDescriptor(globalThis.navigator, 'storageBuckets');
+  const [prevHandle, prevWorker] = [globalThis.FileSystemFileHandle, globalThis.Worker];
+  t.after(() => {
+    if (prevStorage) Object.defineProperty(globalThis.navigator, 'storage', prevStorage);
+    else delete globalThis.navigator.storage;
+    if (prevBuckets) Object.defineProperty(globalThis.navigator, 'storageBuckets', prevBuckets);
+    else delete globalThis.navigator.storageBuckets;
+    if (prevHandle === undefined) delete globalThis.FileSystemFileHandle; else globalThis.FileSystemFileHandle = prevHandle;
+    if (prevWorker === undefined) delete globalThis.Worker; else globalThis.Worker = prevWorker;
+  });
+  const script = readFileSync(new URL('../src/opfs-writer.js', import.meta.url), 'utf8');
+  let [log, data, room, bucketHasMarker, markerChecks] = [[], new Uint8Array(0), Infinity, true, 0];
+  const sized = (n) => { const next = new Uint8Array(n); next.set(data.subarray(0, n)); data = next; };
+  const access = {
+    truncate(n) { log.push(`truncate ${n}`); sized(n); },
+    write(bytes, { at }) {
+      const n = Math.min(bytes.length, Math.max(0, room - at));
+      if (at + n > data.length) sized(at + n);
+      data.set(bytes.subarray(0, n), at);
+      return n;
+    },
+    flush() { log.push('flush'); },
+    close() { log.push('close'); },
+    getSize: () => data.length,
+  };
+  const root = {
+    async *keys() {},
+    async getFileHandle(name, opts) {
+      if (name.endsWith('.lock') && !opts?.create) {
+        markerChecks++;
+        if (!bucketHasMarker) throw new DOMException('Marker missing.', 'NotFoundError');
+        return {};
+      }
+      return { createSyncAccessHandle: async () => access, getFile: async () => new Blob([data]) };
+    },
+    async removeEntry() { log.push('removed'); },
+  };
+  Object.defineProperty(globalThis.navigator, 'storage', { configurable: true, value: { getDirectory: async () => root } });
+  Object.defineProperty(globalThis.navigator, 'storageBuckets', {
+    configurable: true,
+    value: {
+      open: async () => ({
+        getDirectory: async () => ({
+          ...root,
+          async getFileHandle(name, opts) {
+            if (name.endsWith('.lock') && !opts?.create) {
+              markerChecks++;
+              // First check is in PrivateOutput.open (passes); second check is inside opfs-writer.js (loses marker).
+              if (markerChecks >= 2 && !bucketHasMarker) throw new DOMException('Bucket cleared.', 'NotFoundError');
+              return {};
+            }
+            return root.getFileHandle(name, opts);
+          },
+        }),
+      }),
+    },
+  });
+  globalThis.FileSystemFileHandle = { prototype: { createSyncAccessHandle() {} } };
+  // Run the real opfs-writer.js script in-process with structuredClone transfer semantics.
+  globalThis.Worker = class {
+    constructor() {
+      const self = {
+        postMessage: (msg, move) => {
+          if (msg.written) log.push('written');
+          const copy = structuredClone(msg, { transfer: move ?? [] });
+          setImmediate(() => this.onmessage?.({ data: copy }));
+        },
+      };
+      new Function('self', script)(self);
+      this.postMessage = (msg, move) => {
+        const copy = structuredClone(msg, { transfer: move ?? [] });
+        setImmediate(() => self.onmessage({ data: copy }));
+      };
+    }
+    terminate() { log.push('terminated'); }
+  };
+  const open = (bucket = false) => openOutput(null, { name: 'pion-ffmpeg-export-writer.mp4', bucket }, null, 'mp4', { reserveBytes: 48 * MIB });
+  const film = new Uint8Array(33 * MIB + 77);
+  for (let i = 0; i < film.length; i += 4093) film[i] = i % 251 + 1;
+  const put = async (out) => {
+    for (let at = 0; at < film.length; at += 3 * MIB) { out.write(film.subarray(at, at + 3 * MIB), at); await out.settle(); }
+    out.write(film.subarray(0, 900), 0); // the head of an MP4 comes last
+  };
+  const out = await open();
+  await put(out);
+  const file = await out.close(() => log.push('onWritten'));
+  assert.deepEqual(log, ['truncate 50331648', `truncate ${film.length}`, 'flush', 'written', 'close', 'onWritten', 'terminated']);
+  assert.ok(Buffer.from(await file.arrayBuffer()).equals(film));
+
+  // A disk that is full in the midst of it: the export hears of it, and nothing is left.
+  [log, data, room] = [[], new Uint8Array(0), 20 * MIB];
+  const full = await open();
+  await assert.rejects(async () => { await put(full); await full.close(() => log.push('onWritten')); }, { name: 'QuotaExceededError' });
+  await full.abort();
+  assert.deepEqual(log, ['truncate 50331648', 'terminated', 'removed']);
+
+  // A bucket cleared between PrivateOutput.open and opfs-writer.js open fails as storage loss without falling back.
+  [log, data, room, bucketHasMarker, markerChecks] = [[], new Uint8Array(0), Infinity, false, 0];
+  await assert.rejects(() => open(true), (err) => err?.outside === 'storage');
+  assert.equal(markerChecks, 2);
 });
 
 // A page with a clock that the test moves.

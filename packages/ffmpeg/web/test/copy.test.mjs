@@ -5435,3 +5435,127 @@ test('fast MPEG-TS probe preserves non-BT.709 primaries on re-encode, detects SE
       `concatenated ${tag} TS durationUs=${cat.durationUs}, want ~10s (pre-start_time wrap bug?)`);
   }
 });
+
+test('a >=16 MiB copy runs through the real async OPFS writer byte-for-byte and reports file-gone if its close() hangs', async () => {
+  await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=25:duration=5,noise=alls=50:allf=t',
+    '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=5',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-g', '25', '-b:v', '32M', '-maxrate', '32M', '-bufsize', '32M',
+    '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k', '-ac', '2',
+    at('big18.mp4'),
+  );
+  const srcSize = (await stat(at('big18.mp4'))).size;
+  assert.ok(srcSize >= 16 * 1024 * 1024, `expected >=16 MiB input, got ${srcSize}`);
+
+  const result = await page.run(async () => {
+    const shaHex = async (blob) => {
+      const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+      return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+    };
+    const askCounts = (eng) => new Promise((resolve) => {
+      const onMsg = ({ data }) => {
+        if (data.fault === 'counts') {
+          eng.exporter.worker.removeEventListener('message', onMsg);
+          resolve(data);
+        }
+      };
+      eng.exporter.worker.addEventListener('message', onMsg);
+      eng.fail('exporter', { fault: 'counts' });
+    });
+
+    // 1. >=16 MiB private OPFS export must run through real opfs-writer.js (zero sync fallback) and match memory export byte-for-byte.
+    const blob = await bytes('big18.mp4');
+    const eng1 = faulty();
+    let memBytes, memSha, privBytes, privSha, privStoredIn, privCopied, reopenInfo, counts1;
+    try {
+      const media = await eng1.open(blob);
+      const mem = await media.export({}, { sink: 'memory' });
+      memBytes = mem.bytes;
+      memSha = await shaHex(mem.file);
+      await mem.release();
+
+      const priv = await media.export({});
+      privBytes = priv.bytes;
+      privSha = await shaHex(priv.file);
+      privStoredIn = priv.storedIn;
+      privCopied = priv.copied;
+      counts1 = await askCounts(eng1);
+      const reopened = await eng1.open(priv.file);
+      reopenInfo = { durationUs: reopened.info.durationUs, hasVideo: reopened.info.video !== null, hasAudio: reopened.info.audio !== null };
+      await reopened.close();
+      await priv.release();
+      await media.close();
+    } finally {
+      eng1.close();
+    }
+
+    // 2. Holding close() inside the real opfs-writer.js on a >=16 MiB export must still send closing:true and trigger file-gone promptly.
+    const eng2 = faulty();
+    const timeout = window.setTimeout;
+    const clear = window.clearTimeout;
+    const stop = new AbortController();
+    let guard;
+    let stuckReason = null, stuckElapsed = 0, heldCloseOpened = false;
+    const closingSignals = [];
+    let nextBytes = 0, nextSha = '', nextStoredIn = '', nextCopied = false, leftover = -1;
+    try {
+      const media = await eng2.open(blob);
+      eng2.exporter.worker.addEventListener('message', ({ data }) => {
+        if (data.progress?.closing !== undefined) closingSignals.push(data.progress.closing);
+        if (data.fault === 'async-writer-opened' && data.heldClose) heldCloseOpened = true;
+      });
+      eng2.fail('exporter', { fault: 'hold-nested-close', ms: 8000 });
+      window.setTimeout = (f, ms, ...args) => timeout(f, ms === 30_000 ? 250 : ms, ...args);
+      guard = timeout(() => stop.abort(), 4000);
+      const t0 = performance.now();
+      try {
+        await media.export({}, { signal: stop.signal });
+      } catch (e) {
+        stuckReason = e.reason ?? e.name ?? String(e);
+      }
+      stuckElapsed = performance.now() - t0;
+      clear(guard);
+      window.setTimeout = timeout;
+
+      // Subsequent >=16 MiB export after file-gone succeeds byte-identically and leaves no temporary files behind.
+      const next = await media.export({});
+      nextBytes = next.bytes;
+      nextSha = await shaHex(next.file);
+      nextStoredIn = next.storedIn;
+      nextCopied = next.copied;
+      await next.release();
+      await media.close();
+      leftover = await storedFiles();
+    } finally {
+      clear(guard);
+      window.setTimeout = timeout;
+      eng2.close();
+    }
+
+    return {
+      memBytes, memSha, privBytes, privSha, privStoredIn, privCopied, reopenInfo,
+      asyncWriters: counts1.asyncWriters, syncWrites: counts1.syncWrites,
+      heldCloseOpened, closingSignals, stuckReason, stuckElapsed,
+      nextBytes, nextSha, nextStoredIn, nextCopied, leftover,
+    };
+  });
+
+  assert.equal(result.privCopied, true);
+  assert.equal(result.privStoredIn, 'private');
+  assert.ok(result.privBytes >= 16 * 1024 * 1024, `expected >=16 MiB output, got ${result.privBytes}`);
+  assert.equal(result.privBytes, result.memBytes);
+  assert.equal(result.privSha, result.memSha, 'async OPFS output must be byte-identical to memory export');
+  assert.equal(result.asyncWriters, 1, 'must use the nested opfs-writer.js worker');
+  assert.equal(result.syncWrites, 0, 'must not silently fall back to synchronous OPFS writes');
+  assert.ok(result.reopenInfo.durationUs >= 4_900_000 && result.reopenInfo.hasVideo && result.reopenInfo.hasAudio);
+
+  assert.equal(result.heldCloseOpened, true, 'must reach hold-nested-close wrapper around real opfs-writer.js');
+  assert.ok(result.closingSignals.includes(true), `expected closing:true before close() returns, got ${JSON.stringify(result.closingSignals)}`);
+  assert.equal(result.stuckReason, 'file-gone');
+  assert.ok(result.stuckElapsed < 3500, `expected prompt file-gone on shortened timer, took ${result.stuckElapsed.toFixed(1)} ms`);
+  assert.equal(result.nextCopied, true);
+  assert.equal(result.nextStoredIn, 'private');
+  assert.equal(result.nextBytes, result.memBytes);
+  assert.equal(result.nextSha, result.memSha);
+  assert.equal(result.leftover, 0);
+});

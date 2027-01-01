@@ -1,0 +1,2 @@
+| On Linux with io_uring: when io_uring itself broke under a `Batch` while a `connect` was under way, the kernel could go on with it for a while after `b.close()`. If that took more than a second, it asked the other side once more, and by then somebody else could be at that port. They got a client that hung up at once | `b.close()` ends that `connect` as well | Nothing |
+| Linux 上用 io_uring 时：如果 io_uring 本身在一个 `Batch` 用到一半时坏了，而这时还有 `connect` 没连上，`b.close()` 以后内核可能还会接着连一会儿。超过一秒时，它会再向对方请求一次连接，而那个端口这时可能已经是别人的：对方会收到一个一连上就断开的客户端 | `b.close()` 会把这个 `connect` 也一起结束 | 不用改 |

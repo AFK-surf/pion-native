@@ -1019,6 +1019,7 @@ static void (*g_amid_fork)(void); /* what a test does behind the library's `fork
 static _Thread_local int t_forks; /* this one does, by `forks` */
 static void amid_fork(void) {
   if (g_amid_fork) g_amid_fork();
+  pthread_mutex_lock(&g_made_lock); /* the one lock that the tests have for themselves. Somebody else may have it just then, and nobody in the child would let go of it */
   if (!t_forks) return;
 #ifdef __SANITIZE_ADDRESS__
   /* `stall_watch` wakes by the clock, and may have had a thread begin since the look before. From here on it comes first to a lock that this one has. */
@@ -1028,7 +1029,9 @@ static void amid_fork(void) {
 void pion_aio_test_worn(int64_t h);
 static int64_t g_worn; /* an Io, and the next child has it as if others had been in the middle of all of it */
 static void (*g_in_child)(void); /* what a test does there first, before the library has done anything */
+static void is_parent(void) { pthread_mutex_unlock(&g_made_lock); }
 static void is_child(void) {
+  pthread_mutex_unlock(&g_made_lock);
   if (g_worn) pion_aio_test_worn(g_worn);
   g_worn = 0;
   if (g_in_child) g_in_child();
@@ -5438,7 +5441,7 @@ int main(int argc, char **argv) {
 #endif
 #endif
 #ifndef _WIN32
-  CHECK(!pthread_atfork(amid_fork, NULL, is_child)); /* before the library does that: so the first one comes behind it, and the last one in front of it */
+  CHECK(!pthread_atfork(amid_fork, is_parent, is_child)); /* before the library does that: so the first one comes behind it, and the last one in front of it */
 #endif
   pthread_t watcher;
   CHECK(!pthread_create(&watcher, NULL, watch_over, NULL));

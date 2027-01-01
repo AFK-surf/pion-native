@@ -1001,6 +1001,17 @@ static void *ends_late(void *p) {
   j->got = now_us();
   return NULL;
 }
+/* Whether the kernel still asks to be let in where this one is connected, though nobody has such a socket any more. */
+static int still_asks(int fd) {
+  char line[512], to[16];
+  int n = 0;
+  FILE *f = fopen("/proc/self/net/tcp", "re");
+  CHECK(f != NULL);
+  snprintf(to, sizeof to, ":%04X 02 ", (unsigned)port_of(fd, 1)); /* the port there, and SYN_SENT */
+  while (fgets(line, sizeof line, f)) n += strstr(line, to) != NULL;
+  fclose(f);
+  return n;
+}
 static void fails_amid(fjob *j) {
   const int32_t kind = g_fails[j->limit].kind, how = g_fails[j->limit].how, when = g_fails[j->limit].when, over = g_fails[j->limit].over;
   const int reads = kind == PION_AIO_RECV || kind == PION_AIO_RECV_ALL, of_file = kind == PION_AIO_READ || kind == PION_AIO_WRITE;
@@ -1074,6 +1085,7 @@ static void fails_amid(fjob *j) {
   const int64_t from = now_us();
   pion_aio_batch_close(b);
   if (fails) IS(pion_aio_test_ring_short(0, 0, 0), fails);
+  if (kind == PION_AIO_CONNECT) IS(still_asks(door[1]), 0);
   if (beside) {
     CHECK(!pthread_join(t, NULL));
     if (late.got - from < 900000) IS(pion_aio_is_open(f), 1); /* else it came too late */
@@ -1202,6 +1214,7 @@ static void fails_again(fjob *j) {
     if (kept >= 0) close(kept);
     pion_aio_batch_close(b);
     IS(pion_aio_test_ring_short(0, 0, 0), how == SHORT ? 3 : 0);
+    IS(still_asks(fd[6]), 0);
     hang_up_all(&fd[5], 2);
     for (int k = 0; k < 4; k++) IS(pion_aio_is_open((int64_t[]){c, l, f[0], f[1]}[k]), how != GONE);
     if (how != GONE) { still_talks(io, c, fd[0], "", i % 2); continue; }

@@ -172,7 +172,13 @@ fn prepare_publish(
   }
 }
 
-fn verify_public_with(
+enum VerifyPublicOutcome {
+  Verified
+  StaleOldManifest(String, Option[Int64])
+  Failed(String)
+}
+
+fn verify_public_outcome_with(
   feed : Feed,
   body : Bytes,
   candidate_build : Int64,
@@ -181,11 +187,12 @@ fn verify_public_with(
   fetch_fn : () -> Result[fetch::Response, String],
   sleep_fn : (Int) -> Unit,
   delays_ms : Array[Int],
-) -> Result[Unit, String] {
+) -> VerifyPublicOutcome {
   let mut attempt = 0
   while true {
     let mut retryable = false
     let mut last_error = ""
+    let mut last_stale : Option[Option[Int64]] = None
     match fetch_fn() {
       Err(error) => {
         retryable = true
@@ -206,15 +213,19 @@ fn verify_public_with(
               // authenticated pre-publish manifest during a signing key rotation.
               last_error = error
               retryable = is_prev
+              if is_prev {
+                last_stale = Some(None)
+              }
             }
             Ok(seen) => {
               if bytes_equal(response.body, body) {
-                return Ok(())
+                return VerifyPublicOutcome::Verified
               }
               if seen.build < candidate_build || is_prev {
                 last_error = "public manifest differs from the just-published manifest (saw build " +
                 seen.build.to_string() + ", expected " + candidate_build.to_string() + ")"
                 retryable = true
+                last_stale = Some(Some(seen.build))
               } else {
                 last_error = "public manifest conflicts with candidate build " + candidate_build.to_string() + " (saw build " + seen.build.to_string() + ")"
                 retryable = false
@@ -225,12 +236,35 @@ fn verify_public_with(
       }
     }
     if !retryable || attempt >= delays_ms.length() {
-      return Err(last_error)
+      if retryable {
+        match last_stale {
+          Some(seen_build) => return VerifyPublicOutcome::StaleOldManifest(last_error, seen_build)
+          None => return VerifyPublicOutcome::Failed(last_error)
+        }
+      }
+      return VerifyPublicOutcome::Failed(last_error)
     }
     sleep_fn(delays_ms[attempt])
     attempt = attempt + 1
   }
-  Err("public manifest verification retry loop terminated unexpectedly")
+  VerifyPublicOutcome::Failed("public manifest verification retry loop terminated unexpectedly")
+}
+
+fn verify_public_with(
+  feed : Feed,
+  body : Bytes,
+  candidate_build : Int64,
+  ring : updater::KeyRing,
+  previous_body : Option[Bytes],
+  fetch_fn : () -> Result[fetch::Response, String],
+  sleep_fn : (Int) -> Unit,
+  delays_ms : Array[Int],
+) -> Result[Unit, String] {
+  match verify_public_outcome_with(feed, body, candidate_build, ring, previous_body, fetch_fn, sleep_fn, delays_ms) {
+    VerifyPublicOutcome::Verified => Ok(())
+    VerifyPublicOutcome::StaleOldManifest(error, _) => Err(error)
+    VerifyPublicOutcome::Failed(error) => Err(error)
+  }
 }
 
 fn verify_public(

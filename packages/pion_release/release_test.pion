@@ -1364,3 +1364,258 @@ test "is_strong_etag accepts quoted strong ETags and rejects empty, weak, or mal
   assert(!is_strong_etag("abc123"), "unquoted ETag must be rejected")
   assert(!is_strong_etag("\"ab\"cd\""), "embedded quote ETag must be rejected")
 }
+
+fn test_response_with_headers(status : Int, body : Bytes, headers : Array[(String, String)]) -> fetch::Response {
+  let h = fetch::headers_new()
+  for pair in headers {
+    let _ = expect_ok(fetch::headers_add(h, pair.0, pair.1))
+  }
+  fetch::Response::{
+    status: status,
+    status_text: "",
+    headers: h,
+    body: body,
+    url: "https://api.github.com/repos/publisher/updates/releases/assets/42",
+    redirects: 0,
+    received: body.length().to_int64(),
+  }
+}
+
+test "GitHub short verify window skips API fallback when public URL updates in time" {
+  let feed = test_feed()
+  let (seed, _, ring) = test_keys()
+  let old_body = expect_ok(manifest_bytes(feed, test_release(124L, "0.1.32"), seed))
+  let new_body = expect_ok(manifest_bytes(feed, test_release(127L, "0.1.33"), seed))
+  let sleeps : Array[Int] = []
+  let warnings : Array[String] = []
+  let mut pub_calls = 0
+  let mut api_find_calls = 0
+  let mut api_get_calls = 0
+  let res = verify_github_public_with(
+    feed, new_body, 127L, ring, Some(old_body), 9001L,
+    fn() {
+      pub_calls = pub_calls + 1
+      if pub_calls == 1 { Ok(test_response(200, old_body)) } else { Ok(test_response(200, new_body)) }
+    },
+    fn(ms) { sleeps.push(ms) },
+    [5, 10],
+    fn() {
+      api_find_calls = api_find_calls + 1
+      Ok(Some(9001L))
+    },
+    fn(_) {
+      api_get_calls = api_get_calls + 1
+      Ok(test_response(200, new_body))
+    },
+    fn(msg) { warnings.push(msg) },
+  )
+  assert(res.is_ok(), "expected public retry success without fallback")
+  assert(pub_calls == 2 && sleeps.length() == 1 && sleeps[0] == 5, "expected 1 short retry")
+  assert(api_find_calls == 0 && api_get_calls == 0, "API fallback must not run when public URL updated")
+  assert(warnings.length() == 0, "no warning expected when public URL verified directly")
+}
+
+test "GitHub verify falls back to strongly-consistent API on stale 200 old manifest" {
+  let feed = test_feed()
+  let (seed, _, ring) = test_keys()
+  let old_body = expect_ok(manifest_bytes(feed, test_release(124L, "0.1.32"), seed))
+  let new_body = expect_ok(manifest_bytes(feed, test_release(127L, "0.1.33"), seed))
+  let sleeps : Array[Int] = []
+  let warnings : Array[String] = []
+  let mut pub_calls = 0
+  let mut api_find_calls = 0
+  let mut api_get_id = 0L
+  let res = verify_github_public_with(
+    feed, new_body, 127L, ring, Some(old_body), 9001L,
+    fn() {
+      pub_calls = pub_calls + 1
+      Ok(test_response(200, old_body))
+    },
+    fn(ms) { sleeps.push(ms) },
+    [5, 10, 20],
+    fn() {
+      api_find_calls = api_find_calls + 1
+      Ok(Some(9001L))
+    },
+    fn(id) {
+      api_get_id = id
+      Ok(test_response(200, new_body))
+    },
+    fn(msg) { warnings.push(msg) },
+  )
+  assert(res.is_ok(), "expected API fallback to confirm staged manifest")
+  assert(pub_calls == 4 && sleeps.length() == 3, "expected full short retry window before fallback")
+  assert(api_find_calls == 1 && api_get_id == 9001L, "expected single find_asset + asset GET for staged_id")
+  assert(warnings.length() == 1 && warnings[0].index_of("9001") >= 0 && warnings[0].index_of("124") >= 0,
+    "expected clear stderr warning mentioning stale build and staged_id")
+
+  let (old_seed, _, _) = test_other_keys()
+  let prev_rot_body = expect_ok(manifest_bytes(feed, test_release(126L, "0.1.32"), old_seed))
+  let rot_warnings : Array[String] = []
+  let mut rot_find = 0
+  let rot_res = verify_github_public_with(
+    feed, new_body, 127L, ring, Some(prev_rot_body), 9002L,
+    fn() { Ok(test_response(200, prev_rot_body)) },
+    fn(_) { () },
+    [1],
+    fn() {
+      rot_find = rot_find + 1
+      Ok(Some(9002L))
+    },
+    fn(_) { Ok(test_response(200, new_body)) },
+    fn(msg) { rot_warnings.push(msg) },
+  )
+  assert(rot_res.is_ok() && rot_find == 1 && rot_warnings.length() == 1,
+    "exact authenticated pre-rotation manifest must also qualify for API fallback")
+}
+
+test "GitHub API fallback fails closed on missing asset, mismatched id, or byte mismatch" {
+  let feed = test_feed()
+  let (seed, _, ring) = test_keys()
+  let old_body = expect_ok(manifest_bytes(feed, test_release(124L, "0.1.32"), seed))
+  let new_body = expect_ok(manifest_bytes(feed, test_release(127L, "0.1.33"), seed))
+  let warnings : Array[String] = []
+
+  let err_missing = expect_err(verify_github_public_with(
+    feed, new_body, 127L, ring, Some(old_body), 9001L,
+    fn() { Ok(test_response(200, old_body)) },
+    fn(_) { () },
+    [1],
+    fn() { Ok(None) },
+    fn(_) { panic("must not download when live asset is missing") },
+    fn(msg) { warnings.push(msg) },
+  ))
+  assert(err_missing.index_of("could not find live manifest asset") >= 0, "unexpected missing error: " + err_missing)
+
+  let err_id = expect_err(verify_github_public_with(
+    feed, new_body, 127L, ring, Some(old_body), 9001L,
+    fn() { Ok(test_response(200, old_body)) },
+    fn(_) { () },
+    [1],
+    fn() { Ok(Some(9999L)) },
+    fn(_) { panic("must not download when live_id != staged_id") },
+    fn(msg) { warnings.push(msg) },
+  ))
+  assert(err_id.index_of("9999") >= 0 && err_id.index_of("9001") >= 0, "unexpected mismatched id error: " + err_id)
+
+  let err_bytes = expect_err(verify_github_public_with(
+    feed, new_body, 127L, ring, Some(old_body), 9001L,
+    fn() { Ok(test_response(200, old_body)) },
+    fn(_) { () },
+    [1],
+    fn() { Ok(Some(9001L)) },
+    fn(_) { Ok(test_response(200, old_body)) },
+    fn(msg) { warnings.push(msg) },
+  ))
+  assert(err_bytes.index_of("bytes differ") >= 0, "unexpected byte mismatch error: " + err_bytes)
+  assert(warnings.length() == 0, "failed fallback must not emit success warning")
+}
+
+test "GitHub verify never triggers API fallback on higher build, conflict, 404, 5xx, or bad signature" {
+  let feed = test_feed()
+  let (seed, _, ring) = test_keys()
+  let old_body = expect_ok(manifest_bytes(feed, test_release(124L, "0.1.32"), seed))
+  let candidate = expect_ok(manifest_bytes(feed, test_release(127L, "0.1.33"), seed))
+  let higher = expect_ok(manifest_bytes(feed, test_release(128L, "0.1.34"), seed))
+  let conflict = expect_ok(manifest_bytes(feed, test_release(127L, "0.1.33-alt"), seed))
+  let (other_seed, _, _) = test_other_keys()
+  let foreign = expect_ok(manifest_bytes(feed, test_release(124L, "0.1.32"), other_seed))
+
+  let mut fallback_calls = 0
+  let no_find = fn() -> Result[Option[Int64], String] {
+    fallback_calls = fallback_calls + 1
+    Ok(Some(9001L))
+  }
+  let no_get = fn(_ : Int64) -> Result[fetch::Response, String] {
+    fallback_calls = fallback_calls + 1
+    Ok(test_response(200, candidate))
+  }
+
+  let err_higher = expect_err(verify_github_public_with(
+    feed, candidate, 127L, ring, Some(old_body), 9001L,
+    fn() { Ok(test_response(200, higher)) },
+    fn(_) { () },
+    [1, 2],
+    no_find, no_get, fn(_) { () },
+  ))
+  assert(err_higher.index_of("conflicts with candidate build 127") >= 0, "unexpected higher-build error: " + err_higher)
+
+  let err_same = expect_err(verify_github_public_with(
+    feed, candidate, 127L, ring, Some(old_body), 9001L,
+    fn() { Ok(test_response(200, conflict)) },
+    fn(_) { () },
+    [1, 2],
+    no_find, no_get, fn(_) { () },
+  ))
+  assert(err_same.index_of("conflicts with candidate build 127") >= 0, "unexpected conflict error: " + err_same)
+
+  let err_404 = expect_err(verify_github_public_with(
+    feed, candidate, 127L, ring, Some(old_body), 9001L,
+    fn() { Ok(test_response(404, Bytes::new(0))) },
+    fn(_) { () },
+    [1, 2],
+    no_find, no_get, fn(_) { () },
+  ))
+  assert(err_404 == "public manifest verification returned HTTP 404", "unexpected 404 error: " + err_404)
+
+  let err_503 = expect_err(verify_github_public_with(
+    feed, candidate, 127L, ring, Some(old_body), 9001L,
+    fn() { Ok(test_response(503, Bytes::new(0))) },
+    fn(_) { () },
+    [1, 2],
+    no_find, no_get, fn(_) { () },
+  ))
+  assert(err_503 == "public manifest verification returned HTTP 503", "unexpected 503 error: " + err_503)
+
+  let err_foreign = expect_err(verify_github_public_with(
+    feed, candidate, 127L, ring, Some(old_body), 9001L,
+    fn() { Ok(test_response(200, foreign)) },
+    fn(_) { () },
+    [1, 2],
+    no_find, no_get, fn(_) { () },
+  ))
+  assert(err_foreign.index_of("untrusted signing key id") >= 0, "unexpected foreign error: " + err_foreign)
+  assert(fallback_calls == 0, "API fallback must never run for conflict, 404, 5xx, or untrusted signature")
+}
+
+test "github_download_asset_with validates redirect schemes and missing Location" {
+  let github = GitHub::{
+    api: "https://api.github.com/repos/publisher/updates/releases",
+    uploads: "https://uploads.github.com/repos/publisher/updates/releases",
+    token: "secret-token",
+    allow_http: false,
+  }
+  let mut redirected_to = ""
+  let ok = expect_ok(github_download_asset_with(
+    github, 9001L,
+    fn(_) { Ok(test_response_with_headers(302, Bytes::new(0), [("location", "https://release-assets.githubusercontent.com/blob?sig=1")])) },
+    fn(loc) {
+      redirected_to = loc
+      Ok(test_response(200, "manifest".to_bytes()))
+    },
+  ))
+  assert(ok.status == 200 && redirected_to == "https://release-assets.githubusercontent.com/blob?sig=1",
+    "expected HTTPS redirect target to be fetched via redirect_get_fn")
+
+  let err_http = expect_err(github_download_asset_with(
+    github, 9001L,
+    fn(_) { Ok(test_response_with_headers(302, Bytes::new(0), [("location", "http://example.com/blob")])) },
+    fn(_) { panic("must not follow plain HTTP redirect when allow_http=false") },
+  ))
+  assert(err_http.index_of("HTTPS") >= 0, "plain HTTP redirect must be rejected")
+
+  let err_missing = expect_err(github_download_asset_with(
+    github, 9001L,
+    fn(_) { Ok(test_response(302, Bytes::new(0))) },
+    fn(_) { panic("must not follow redirect without Location") },
+  ))
+  assert(err_missing.index_of("Location") >= 0, "missing Location must be rejected")
+
+  assert(is_allowed_asset_redirect("http://127.0.0.1:8080/blob?x=1", true), "loopback HTTP allowed with allow_http=true")
+  assert(!is_allowed_asset_redirect("http://127.0.0.1.evil.com/blob", true), "spoofed loopback prefix must be rejected")
+  assert(!is_allowed_asset_redirect("http://127.0.0.1:8080/blob", false), "loopback HTTP rejected with allow_http=false")
+
+  let mut short_delay = 0
+  for ms in GITHUB_VERIFY_PUBLIC_RETRY_DELAYS_MS { short_delay = short_delay + ms }
+  assert(short_delay == 15500, "GitHub short verify window should be 15.5s")
+}

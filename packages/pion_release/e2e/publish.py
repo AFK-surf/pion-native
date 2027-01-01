@@ -328,7 +328,19 @@ class GitHub(Storage):
                 return self.reply(404)
             if state["bad_public"] and name == LATEST and any(e[0] == "rename" for e in state["events"]):
                 return self.reply(200, state["bad_public"])
+            if state.get("stale_public") and name == LATEST and any(e[0] == "rename" for e in state["events"]):
+                return self.reply(200, state["stale_public"])
             return self.reply(200, asset[1])
+        if url.path.startswith("/asset-blob/"):
+            assert self.headers.get("Authorization") is None, "GH_TOKEN leaked on asset redirect"
+            assert self.headers.get("Accept") == "application/octet-stream", self.headers.get("Accept")
+            asset_id = int(url.path.split("/")[-1])
+            for release_assets in state["assets"].values():
+                for aid, body in release_assets.values():
+                    if aid == asset_id:
+                        state["events"].append(("asset-blob", asset_id))
+                        return self.reply(200, body)
+            return self.reply(404)
         assert self.headers.get("Authorization") == "Bearer example-github-token"
         if url.path.startswith(self.API + "/tags/"):
             tag = unquote(url.path[len(self.API + "/tags/"):])
@@ -337,6 +349,12 @@ class GitHub(Storage):
             return self.json_reply(200, {
                 "id": state["tags"][tag], "draft": False, "assets": state.get("tag_assets", []),
             })
+        if url.path.startswith(self.API + "/assets/"):
+            assert self.headers.get("Accept") == "application/octet-stream", self.headers.get("Accept")
+            asset_id = int(url.path.split("/")[-1])
+            state["events"].append(("api-asset", asset_id))
+            loc = f"http://127.0.0.1:{self.server.server_port}/asset-blob/{asset_id}"
+            return self.reply(302, b"", [("Location", loc)])
         assert url.path.startswith(self.API + "/") and url.path.endswith("/assets")
         release_id = int(url.path.split("/")[-2])
         items = [{"name": name, "id": asset[0]} for name, asset in state["assets"][release_id].items()]
@@ -479,6 +497,23 @@ def check_github(binary, directory, server):
     state["bad_public"] = old[1]
     run(44, *PREV, key=NEW_KEY, seed=NEW_SEED, error=UNTRUSTED)
     print("PASS GitHub rotation: 42 → 43, idempotent rerun, old-key readback rejected")
+
+    # Persistent stale 200 redirect past the short window falls back to the
+    # strongly-consistent GitHub API and follows the 302 without Authorization.
+    stale_43 = stable[LATEST][1]
+    state["bad_public"] = False
+    state["stale_public"] = stale_43
+    state["events"].clear()
+    config.write_text(json.dumps(options))
+    result = publish(binary, config, metadata, archive, environment, 45, (), key=NEW_KEY, seed=NEW_SEED)
+    state["stale_public"] = False
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "verified live asset id" in result.stderr, result.stderr
+    events = list(state["events"])
+    staged_id = stable[LATEST][0]
+    assert ("api-asset", staged_id) in events, events
+    assert ("asset-blob", staged_id) in events, events
+    print("PASS GitHub stale redirect fallback: 302 followed without Authorization")
 
 
 def compile_replayer(directory):

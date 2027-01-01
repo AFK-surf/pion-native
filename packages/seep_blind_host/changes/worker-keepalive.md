@@ -1,0 +1,1 @@
+| S3 and WebDAV closed worker connections after each effect pool run | Workers keep connections for later batches on the same store | Call the adapter’s `close()` when finished to release its workers and connections |

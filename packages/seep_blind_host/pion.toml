@@ -21,3 +21,4 @@ crypto = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "baf1dfa
 crypto_accel = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "baf1dfa3ce09ce49d27666501f298862ff85b6c1", subdir = "packages/crypto_accel", version = ">= 0.1.21" }
 url = { git = "https://github.com/AFK-surf/pion-packages.git", rev = "baf1dfa3ce09ce49d27666501f298862ff85b6c1", subdir = "packages/url" }
 http = { std = true }
+thread = { std = true }

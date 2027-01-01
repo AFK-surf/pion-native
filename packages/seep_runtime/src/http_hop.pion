@@ -166,7 +166,6 @@ struct HttpTrafficCounters {
 pub struct HttpHop {
   priv policy : HttpHopPolicy
   priv pool : Map[String, PooledConn]
-  priv preferred_family : Map[String, Bool]
   priv mut connections_opened : Int
   priv mut requests_sent : Int
   priv mut resolver : Option[(String) -> Result[Array[String], String]]
@@ -183,7 +182,6 @@ pub fn HttpHop::new(policy : HttpHopPolicy) -> HttpHop {
   HttpHop::{
     policy: policy,
     pool: Map::new(),
-    preferred_family: Map::new(),
     connections_opened: 0,
     requests_sent: 0,
     resolver: None,
@@ -1548,7 +1546,7 @@ fn read_http11_response_counted(
 
 fn HttpHop::ordered_connect_hosts(self : HttpHop, target : ParsedTarget) -> Array[String] {
   if target.connect_hosts.length() > 1 && !target.prefer_fake_v4 {
-    if self.preferred_family.get(target.pool_key) is Some(is_v6) {
+    if origin_family_cache.get(ascii_lower(target.origin), self.policy.allow_private_net, monotonic_ms()) is Some(is_v6) {
       if is_v6 != is_ipv6_literal(target.connect_host) {
         return interleave_connect_hosts(target.connect_hosts, is_v6)
       }
@@ -1566,7 +1564,23 @@ fn connect_attempt_timeout(remaining_ms : Int, attempts_left : Int) -> Int {
 }
 
 fn HttpHop::dial_target(self : HttpHop, w : World, target : ParsedTarget) -> Result[(Int, String), RuntimeError] {
+  self.dial_target_with(target, fn(host, port, timeout) {
+    match dial::tcp_connect_timeout(w, host, port, timeout) {
+      Ok(fd) => Ok(fd)
+      Err(e) => Err(e.message)
+    }
+  })
+}
+
+fn HttpHop::dial_target_with(
+  self : HttpHop,
+  target : ParsedTarget,
+  connect : (String, Int, Int) -> Result[Int, String],
+) -> Result[(Int, String), RuntimeError] {
   let hosts = self.ordered_connect_hosts(target)
+  let cacheable = !target.prefer_fake_v4 && !is_ip_literal(target.host) && is_ip_literal(target.connect_host)
+  let origin = if cacheable { ascii_lower(target.origin) } else { "" }
+  let allow_private_net = self.policy.allow_private_net
   let budget = DialBudget::new(self.policy.connect_timeout_ms)
   let mut attempts = 0
   let mut last_error = "connect deadline expired"
@@ -1576,16 +1590,17 @@ fn HttpHop::dial_target(self : HttpHop, w : World, target : ParsedTarget) -> Res
     let timeout = connect_attempt_timeout(remaining.to_int(), hosts.length() - attempts)
     attempts = attempts + 1
     self.last_dial_ip = Some(host)
-    match dial::tcp_connect_timeout(w, host, target.port, timeout) {
+    match connect(host, target.port, timeout) {
       Ok(fd) => {
-        if hosts.length() > 1 {
-          self.preferred_family.set(target.pool_key, is_ipv6_literal(host))
+        if cacheable {
+          origin_family_cache.record(origin, allow_private_net, is_ipv6_literal(host), monotonic_ms())
         }
         return Ok((fd, host))
       }
-      Err(e) => last_error = e.message
+      Err(e) => last_error = e
     }
   }
+  if cacheable { origin_family_cache.forget(origin, allow_private_net) }
   Err(RuntimeError::Network("tcp connect failed after " + attempts.to_string() + " attempt(s): " + last_error))
 }
 

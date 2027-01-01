@@ -1074,6 +1074,19 @@ export function surfaceReadSize(stream, edit, part, size) {
   return { width, height };
 }
 
+/**
+ * Whether `part` passes decoded pixels straight through without scaling, tilting, zooming, or blurred bars
+ * (at most cropping or rotating by 90-degree turns), so FFmpeg filters preserve 4:2:0 chroma without resampling.
+ */
+export function keepsPixels(stream, edit, part, size) {
+  if (edit.way || edit.zooms !== null || part.tilt !== 0) return false;
+  const { picture, w, h, isBlack, inner, behind } = layoutOf(stream, edit, part, size);
+  if (isBlack) return true;
+  if (behind !== null) return false;
+  const [width, height] = quartersOf(stream, edit) % 2 === 0 ? [stream.width, stream.height] : [stream.height, stream.width];
+  return Math.abs((w * width) / picture.width - inner.width) < 1 && Math.abs((h * height) / picture.height - inner.height) < 1;
+}
+
 /** What says where in the turned and flipped picture a point is, changed so that it says where in the decoded one. */
 function unturned([ax, bx, cx, ay, by, cy], edit, quarters) {
   if (edit.flip) [ax, bx, cx] = [-ax, -bx, 1 - cx];

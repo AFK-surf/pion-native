@@ -500,13 +500,30 @@ test('what is read back from the graphics card, as in Firefox on a Mac, has the 
   }
 });
 
-test('GPU-accelerated export matches FFmpeg filters across BT.709, BT.601, odd-4 sizes, overlays, and recovers on GPU loss', async () => {
+test('GPU-accelerated export matches FFmpeg filters plane-by-plane across sizes, colours, sub-pixel overlays, routing, and fault fallbacks', async () => {
   await Promise.all([
     film('gpu-hd.mkv', LARGE, 1),
     film('gpu-sd.mkv', SMALL, 1, ['smpte170m', 'smpte170m']),
+    film('gpu-port.mkv', { width: 720, height: 1280, fps: 10 }, 1),
+    ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=1280x720:r=10:d=1', '-f', 'lavfi', '-i', 'sine=f=440:r=48000:d=1',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuvj420p',
+      '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709', '-color_range', 'pc',
+      '-x264-params', 'colorprim=bt709:transfer=bt709:colormatrix=bt709:fullrange=on',
+      '-c:a', 'aac', '-b:a', '96k', at('gpu-full.mp4')),
+    ffmpeg('-f', 'lavfi', '-i', 'color=black:s=640x360:r=30:d=1.5', '-f', 'lavfi', '-i', 'sine=f=440:r=48000:d=1.5',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p',
+      '-x264-params', 'colorprim=bt709:transfer=bt709:colormatrix=bt709',
+      '-c:a', 'aac', '-b:a', '96k', at('gpu-black.mp4')),
+    ffmpeg('-f', 'lavfi', '-i', 'color=0x0000ff:s=640x360:r=10:d=0.5',
+      '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p10le',
+      '-x264-params', 'colorprim=bt709:transfer=bt709:colormatrix=bt709',
+      at('gpu-10b-blue.mp4')),
   ]);
   await exported('gpu-hd.mkv', 'gpu-hd.mp4');
   await exported('gpu-sd.mkv', 'gpu-sd.mp4');
+  await exported('gpu-port.mkv', 'gpu-port.mp4');
+  await ffmpeg('-display_rotation', '-90', '-i', at('gpu-hd.mp4'), '-c', 'copy', at('gpu-rot.mp4'));
+
   const withCard = await launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
   try {
     const cardPage = await withCard.page(`http://localhost:${server.address().port}/test/engine.html`);
@@ -532,83 +549,268 @@ test('GPU-accelerated export matches FFmpeg filters across BT.709, BT.601, odd-4
         w.addEventListener('message', onMsg);
         w.postMessage({ fault: 'counts' });
       });
-      const makeOverlay = async () => {
-        const c = new OffscreenCanvas(120, 48);
+      const makeSolidOverlay = async (w, h, color) => {
+        const c = new OffscreenCanvas(w, h);
         const ctx = c.getContext('2d');
-        ctx.fillStyle = 'rgba(220, 40, 40, 0.75)';
-        ctx.fillRect(0, 0, 120, 48);
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
-        ctx.fillRect(10, 10, 100, 28);
+        ctx.fillStyle = color;
+        ctx.fillRect(0, 0, w, h);
         return c.convertToBlob({ type: 'image/png' });
       };
-      const [hdBlob, sdBlob, ovBlob] = await Promise.all([
+      const makeTextOverlay = async () => {
+        const c = new OffscreenCanvas(320, 80);
+        const ctx = c.getContext('2d');
+        ctx.fillStyle = 'rgba(20, 20, 20, 0.8)';
+        ctx.fillRect(0, 0, 320, 80);
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 48px sans-serif';
+        ctx.fillText('HELLO 123', 16, 56);
+        return c.convertToBlob({ type: 'image/png' });
+      };
+      const captureExport = async (eng, blobs, edit, opts, faults = [], expectedW = null, expectedH = null) => {
+        const w = eng.exporter.worker;
+        const captured = [];
+        const pending = [];
+        const onMsg = ({ data }) => {
+          if (data.fault === 'encoded') {
+            const pic = data.picture;
+            const { codedWidth: pw, codedHeight: ph, timestamp: ts } = pic;
+            if ((expectedW === null || pw === expectedW) && (expectedH === null || ph === expectedH)) {
+              const buf = new Uint8Array((pw * ph * 3) >> 1);
+              const idx = captured.length;
+              captured.push({ w: pw, h: ph, ts, buf });
+              pending.push(pic.copyTo(buf).finally(() => pic.close()));
+              void idx;
+            } else {
+              pic.close();
+            }
+          }
+        };
+        w.addEventListener('message', onMsg);
+        w.postMessage({ fault: 'pictures' });
+        for (const f of faults) w.postMessage(f);
+        const list = Array.isArray(blobs) ? blobs : [blobs];
+        const medias = await Promise.all(list.map((b) => eng.open(b)));
+        const src = list.length > 1 || edit.canvas ? eng.join(Object.fromEntries(medias.map((m, i) => [i + 1, m]))) : medias[0];
+        try {
+          const res = await src.export(edit, { copy: 'never', videoBitRate: 4_000_000, ...opts });
+          await Promise.all(pending);
+          const counts = await countsOf(eng);
+          const bytes = res.file.size;
+          await res.release?.();
+          // Keep only the final (post-fallback, if any) run starting at timestamp 0.
+          let start = 0;
+          for (let i = captured.length - 1; i >= 0; i--) {
+            if (captured[i].ts === 0) { start = i; break; }
+          }
+          return { frames: captured.slice(start), fellBack: res.fellBack, counts, bytes };
+        } finally {
+          w.removeEventListener('message', onMsg);
+          if (src !== medias[0]) await src.close();
+          for (const m of medias) await m.close();
+        }
+      };
+      const planeDiff = (aFrames, bFrames) => {
+        if (aFrames.length !== bFrames.length || aFrames.length === 0) {
+          return { countMatch: false, aLen: aFrames.length, bLen: bFrames.length };
+        }
+        const { w, h } = aFrames[0];
+        const yLen = w * h;
+        const cw = w >> 1;
+        const ch = h >> 1;
+        const uvLen = cw * ch;
+        let maxY = 0, maxU = 0, maxV = 0, maxLeftU = 0, maxLeftV = 0, totalExact = 0;
+        for (let f = 0; f < aFrames.length; f++) {
+          const a = aFrames[f].buf, b = bFrames[f].buf;
+          let ySum = 0, uSum = 0, vSum = 0, luSum = 0, lvSum = 0, exact = 0;
+          for (let i = 0; i < yLen; i++) { const d = Math.abs(a[i] - b[i]); ySum += d; exact += d; }
+          for (let i = 0; i < uvLen; i++) {
+            const du = Math.abs(a[yLen + i] - b[yLen + i]);
+            const dv = Math.abs(a[yLen + uvLen + i] - b[yLen + uvLen + i]);
+            uSum += du; vSum += dv; exact += du + dv;
+            if ((i % cw) < 2) { luSum += du; lvSum += dv; }
+          }
+          maxY = Math.max(maxY, ySum / yLen);
+          maxU = Math.max(maxU, uSum / uvLen);
+          maxV = Math.max(maxV, vSum / uvLen);
+          maxLeftU = Math.max(maxLeftU, luSum / (ch * 2));
+          maxLeftV = Math.max(maxLeftV, lvSum / (ch * 2));
+          totalExact += exact;
+        }
+        return { countMatch: true, n: aFrames.length, w, h, maxY, maxU, maxV, maxLeftU, maxLeftV, totalExact };
+      };
+      const lightBoxY = (buf, w, h) => {
+        const across = new Float64Array(w);
+        let light = 0;
+        for (let y = 0; y < h; y++) {
+          for (let x = 0; x < w; x++) {
+            const more = buf[y * w + x] - 16;
+            if (more <= 0) continue;
+            light += more;
+            across[x] += more;
+          }
+        }
+        if (light === 0) return null;
+        let mean = 0;
+        for (let x = 0; x < w; x++) mean += across[x] * (x + 0.5);
+        mean /= light;
+        let varSum = 0;
+        for (let x = 0; x < w; x++) varSum += across[x] * (x + 0.5 - mean) ** 2;
+        const width = Math.sqrt((12 * varSum) / light + 1);
+        return { x: mean - width / 2, width };
+      };
+
+      const [hdBlob, sdBlob, portBlob, fullBlob, rotBlob, blackBlob, blue10Blob, whiteOv, textOv] = await Promise.all([
         (await fetch('/media/gpu-hd.mp4')).blob(),
         (await fetch('/media/gpu-sd.mp4')).blob(),
-        makeOverlay(),
+        (await fetch('/media/gpu-port.mp4')).blob(),
+        (await fetch('/media/gpu-full.mp4')).blob(),
+        (await fetch('/media/gpu-rot.mp4')).blob(),
+        (await fetch('/media/gpu-black.mp4')).blob(),
+        (await fetch('/media/gpu-10b-blue.mp4')).blob(),
+        makeSolidOverlay(128, 64, '#ffffff'),
+        makeTextOverlay(),
       ]);
-      const cases = [
-        ['bt709-grade', hdBlob, { look: 'film', brightness: 0.1, contrast: 1.15, saturation: 1.2 }, {}],
-        ['odd4-scale', hdBlob, {}, { shortSide: 480 }], // 854x480 (854 % 4 == 2)
-        ['bt601-sd', sdBlob, { brightness: 0.05, contrast: 1.1 }, {}],
-        ['overlay-move', hdBlob, {}, { overlays: [{ image: ovBlob, x: 0.05, y: 0.1, width: 0.25, height: 0.15, fromUs: 100_000, untilUs: 900_000, move: { x: 0.45, y: 0.35, width: 0.3, height: 0.2, easeUs: 400_000 } }] }],
-        ['cover-zoom', hdBlob, { covers: [{ startUs: 0, endUs: 1_000_000, x: 0.1, y: 0.1, width: 0.25, height: 0.25, shape: 'round', look: 'blocks', strength: 2 }], zooms: [{ fromUs: 0, untilUs: 1_000_000, x: 0.1, y: 0.1, width: 0.6, easeUs: 300_000 }], fadeInUs: 250_000 }, {}],
+
+      // 1. Plane-by-plane accuracy across odd-4, W%8==4 (540x960 & 852x480), BT.601, full-range, rotated, fit:blur, joined canvas, cover+zoom.
+      const planeCases = [
+        ['mod8-4-port', portBlob, {}, { shortSide: 540 }, 540, 960],
+        ['mod8-4-land', hdBlob, { canvas: { width: 852, height: 480, fps: 10 }, parts: [{ file: 1, startUs: 0, endUs: 1_000_000 }] }, {}, 852, 480],
+        ['odd4-scale', hdBlob, {}, { shortSide: 480 }, 854, 480],
+        ['bt709-grade', hdBlob, { look: 'film', brightness: 0.1, contrast: 1.15, saturation: 1.2 }, { shortSide: 480 }, 854, 480],
+        ['bt601-sd', sdBlob, { brightness: 0.05, contrast: 1.1 }, { shortSide: 120 }, 214, 120],
+        ['full-range', fullBlob, {}, { shortSide: 480 }, 854, 480],
+        ['rotated-90', rotBlob, {}, { shortSide: 480 }, 480, 854],
+        ['fit-blur', hdBlob, { canvas: { width: 360, height: 640, fps: 10 }, parts: [{ file: 1, startUs: 0, endUs: 1_000_000, fit: 'blur' }] }, {}, 360, 640],
+        ['joined-canvas', [hdBlob, portBlob], { canvas: { width: 640, height: 360, fps: 10 }, parts: [{ file: 1, startUs: 0, endUs: 500_000 }, { file: 2, startUs: 0, endUs: 500_000, fit: 'blur' }] }, {}, 640, 360],
+        ['cover-zoom', hdBlob, { covers: [{ startUs: 0, endUs: 1_000_000, x: 0.1, y: 0.1, width: 0.25, height: 0.25, shape: 'round', look: 'blocks', strength: 2 }], zooms: [{ fromUs: 0, untilUs: 1_000_000, x: 0.1, y: 0.1, width: 0.6, easeUs: 300_000 }], fadeInUs: 250_000 }, { shortSide: 480 }, 854, 480],
       ];
-      const toB64 = async (blob) => {
-        const buf = new Uint8Array(await blob.arrayBuffer());
-        let text = '';
-        for (let i = 0; i < buf.length; i += 32768) text += String.fromCharCode(...buf.subarray(i, i + 32768));
-        return btoa(text);
-      };
-      const results = {};
-      for (const [name, blob, edit, opts] of cases) {
+      const planes = {};
+      for (const [name, blobs, edit, opts, ew, eh] of planeCases) {
         const [eGpu, eFf] = [faulty({ draw: 'card' }), faulty({ draw: 'ffmpeg' })];
-        const [mGpu, mFf] = await Promise.all([eGpu.open(blob), eFf.open(blob)]);
         const [rGpu, rFf] = await Promise.all([
-          mGpu.export(edit, { copy: 'never', videoBitRate: 4_000_000, ...opts }),
-          mFf.export(edit, { copy: 'never', videoBitRate: 4_000_000, ...opts }),
+          captureExport(eGpu, blobs, edit, opts, [], ew, eh),
+          captureExport(eFf, blobs, edit, opts, [], ew, eh),
         ]);
-        const [cGpu, cFf] = await Promise.all([countsOf(eGpu), countsOf(eFf)]);
-        results[name] = {
-          gpuB64: await toB64(rGpu.file), ffB64: await toB64(rFf.file),
-          gpuFellBack: rGpu.fellBack, gpuCopied: cGpu.copied, gpuDrawn: cGpu.drawn, ffCopied: cFf.copied,
+        planes[name] = {
+          diff: planeDiff(rGpu.frames, rFf.frames),
+          gpuFellBack: rGpu.fellBack, gpuCopied: rGpu.counts.copied, gpuDrawn: rGpu.counts.drawn, ffCopied: rFf.counts.copied,
         };
-        await Promise.all([rGpu.release?.(), rFf.release?.(), mGpu.close(), mFf.close()]);
         eGpu.close();
         eFf.close();
       }
-      // Mid-export WebGL context loss ('gone') must seamlessly fall back to FFmpeg filters with zero frame loss.
-      const eGone = faulty({ draw: 'card' });
-      eGone.exporter.worker.postMessage({ fault: 'gone', after: 2 });
-      const mGone = await eGone.open(hdBlob);
-      const rGone = await mGone.export({ brightness: 0.1 }, { copy: 'never', videoBitRate: 4_000_000 });
-      results.gone = { b64: await toB64(rGone.file), fellBack: rGone.fellBack };
-      await rGone.release?.();
-      await mGone.close();
-      eGone.close();
-      return results;
-    });
-    for (const [name, r] of Object.entries(out)) {
-      if (name === 'gone') {
-        assert.match(r.fellBack ?? '', /draw:/, 'gone must record draw fallback');
-        await writeFile(at('gpu-gone.mp4'), Buffer.from(r.b64, 'base64'));
-        assert.equal((await pictures('gpu-gone.mp4')).length, 10);
-        continue;
+
+      // 2. P1-3: Sub-pixel moving box & shrinking text overlay on GPU export.
+      const moveOv = [{ image: whiteOv, x: 0.1, y: 0.2, width: 0.2, height: 0.2, fromUs: 0, untilUs: 1_500_000, move: { x: 0.1 + 25.6 / 640, y: 0.2, width: 0.2, height: 0.2, easeUs: 1_400_000 } }];
+      const shrinkOv = [{ image: textOv, x: 0.1, y: 0.2, width: 0.5, height: 0.25, fromUs: 0, untilUs: 1_500_000, move: { x: 0.1, y: 0.2, width: 0.2, height: 0.1, easeUs: 1_400_000 } }];
+      const [eOvGpu, eOvFf] = [faulty({ draw: 'card' }), faulty({ draw: 'ffmpeg' })];
+      const [rMoveGpu, rMoveFf] = await Promise.all([
+        captureExport(eOvGpu, blackBlob, {}, { overlays: moveOv }, [], 640, 360),
+        captureExport(eOvFf, blackBlob, {}, { overlays: moveOv }, [], 640, 360),
+      ]);
+      const gpuBoxes = rMoveGpu.frames.map((f) => lightBoxY(f.buf, 640, 360));
+      const ffBoxes = rMoveFf.frames.map((f) => lightBoxY(f.buf, 640, 360));
+      let maxEdgeDiff = 0, stalledSteps = 0, maxStepUneven = 0;
+      for (let i = 1; i < gpuBoxes.length; i++) {
+        maxEdgeDiff = Math.max(maxEdgeDiff, Math.abs(gpuBoxes[i].x - ffBoxes[i].x));
+        const dxGpu = gpuBoxes[i].x - gpuBoxes[i - 1].x;
+        const dxFf = ffBoxes[i].x - ffBoxes[i - 1].x;
+        if (dxFf > 0.1 && Math.abs(dxGpu) < 0.02) stalledSteps++;
+        maxStepUneven = Math.max(maxStepUneven, Math.abs(dxGpu - dxFf));
       }
+      const [rShrinkGpu, rShrinkFf] = await Promise.all([
+        captureExport(eOvGpu, blackBlob, {}, { overlays: shrinkOv }, [], 640, 360),
+        captureExport(eOvFf, blackBlob, {}, { overlays: shrinkOv }, [], 640, 360),
+      ]);
+      const shrinkDiff = planeDiff(rShrinkGpu.frames, rShrinkFf.frames);
+      eOvGpu.close();
+      eOvFf.close();
+
+      // 3. P1-4: Default `prefer: {}` with hardware GPU routes unscaled exports to FFmpeg (0 byte diff) and scaled exports to GPU.
+      const [eDefUnscaled, eDefScaled, eRefUnscaled] = [faulty({}), faulty({}), faulty({ draw: 'ffmpeg' })];
+      const [rDefUnscaled, rDefScaled, rRefUnscaled] = await Promise.all([
+        captureExport(eDefUnscaled, hdBlob, { brightness: 0.1 }, {}, [{ fault: 'hardware-card' }], 1280, 720),
+        captureExport(eDefScaled, hdBlob, {}, { shortSide: 480 }, [{ fault: 'hardware-card' }], 854, 480),
+        captureExport(eRefUnscaled, hdBlob, { brightness: 0.1 }, {}, [], 1280, 720),
+      ]);
+      const routing = {
+        unscaledDrawn: rDefUnscaled.counts.drawn, unscaledCopied: rDefUnscaled.counts.copied,
+        unscaledDiff: planeDiff(rDefUnscaled.frames, rRefUnscaled.frames),
+        scaledDrawn: rDefScaled.counts.drawn, scaledCopied: rDefScaled.counts.copied, scaledFellBack: rDefScaled.fellBack,
+      };
+      eDefUnscaled.close();
+      eDefScaled.close();
+      eRefUnscaled.close();
+
+      // 4. P1-5: Software-decoded 10-bit H.264 pure blue falls back cleanly and preserves pure blue (no libyuv 255 -> 241 drop).
+      const [e10Gpu, e10Ff] = [faulty({ draw: 'card' }), faulty({ draw: 'ffmpeg' })];
+      const [r10Gpu, r10Ff] = await Promise.all([
+        captureExport(e10Gpu, blue10Blob, {}, { shortSide: 240 }, [], 426, 240),
+        captureExport(e10Ff, blue10Blob, {}, { shortSide: 240 }, [], 426, 240),
+      ]);
+      const tenBit = { fellBack: r10Gpu.fellBack, diff: planeDiff(r10Gpu.frames, r10Ff.frames) };
+      e10Gpu.close();
+      e10Ff.close();
+
+      // 5. P1-2 (OUT_OF_MEMORY without context loss at upload/draw/readPixels/readBack), P2-1 (upload throw), and mid-export context loss with overlay & audio.
+      const faultCases = [
+        ['oom-upload', { fault: 'gl-oom', on: 'upload', after: 2 }],
+        ['oom-draw', { fault: 'gl-oom', on: 'draw', after: 4 }],
+        ['oom-readPixels', { fault: 'gl-oom', on: 'readPixels', after: 2 }],
+        ['oom-readBack', { fault: 'gl-oom', on: 'readBack', after: 2 }],
+        ['oom-readBack-last', { fault: 'gl-oom', on: 'readBack', after: 9 }],
+        ['throw-upload', { fault: 'gl-throw-upload', after: 2 }],
+        ['gone-mid', { fault: 'gone', after: 8 }],
+      ];
+      const eFaultRef = faulty({ draw: 'ffmpeg' });
+      const faultOv = [{ image: whiteOv, x: 0.1, y: 0.1, width: 0.2, height: 0.2, fromUs: 0, untilUs: 1_000_000 }];
+      const rFaultRef = await captureExport(eFaultRef, fullBlob, {}, { shortSide: 360, overlays: faultOv }, [], 640, 360);
+      eFaultRef.close();
+      const faultsOut = {};
+      for (const [name, fault] of faultCases) {
+        const eF = faulty({ draw: 'card' });
+        const rF = await captureExport(eF, fullBlob, {}, { shortSide: 360, overlays: faultOv }, [fault], 640, 360);
+        faultsOut[name] = { fellBack: rF.fellBack, bytes: rF.bytes, diff: planeDiff(rF.frames, rFaultRef.frames) };
+        eF.close();
+      }
+
+      return { planes, overlayMotion: { maxEdgeDiff, stalledSteps, maxStepUneven, shrinkDiff, gpuDrawn: rMoveGpu.counts.drawn }, routing, tenBit, faultsOut };
+    });
+
+    for (const [name, r] of Object.entries(out.planes)) {
       assert.equal(r.gpuFellBack, null, `${name}: unexpected fallback ${r.gpuFellBack}`);
-      assert.equal(r.gpuCopied, 0, `${name}: GPU export must not copy decoded frames to CPU`);
+      assert.ok(r.gpuCopied <= (name === 'full-range' ? 1 : 0), `${name}: GPU export copied ${r.gpuCopied} frames to CPU`);
       assert.ok(r.gpuDrawn > 0, `${name}: GPU export must draw on WebGL`);
-      assert.ok(r.ffCopied > 0, `${name}: FFmpeg baseline must use CPU copy`);
-      const [gp, fp] = [`gpu-${name}.mp4`, `ff-${name}.mp4`];
-      await Promise.all([writeFile(at(gp), Buffer.from(r.gpuB64, 'base64')), writeFile(at(fp), Buffer.from(r.ffB64, 'base64'))]);
-      assert.deepEqual(await says(gp), await says(fp), `${name}: colour headers mismatch`);
-      assert.equal((await pictures(gp)).length, (await pictures(fp)).length, `${name}: frame count mismatch`);
-      const raw = async (file) => (await ffmpeg('-i', at(file), '-vf', 'select=eq(n\\,5)', '-vframes', '1', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-')).stdout;
-      const [a, b] = await Promise.all([raw(gp), raw(fp)]);
-      assert.equal(a.length, b.length, `${name}: decoded frame byte size mismatch`);
-      let sum = 0;
-      for (let i = 0; i < a.length; i++) sum += Math.abs(a[i] - b[i]);
-      const mae = sum / a.length;
-      assert.ok(mae < 2.0, `${name}: mean absolute RGB diff ${mae.toFixed(2)} >= 2.0`);
+      assert.ok(r.ffCopied >= r.diff.n, `${name}: FFmpeg baseline must copy all frames to CPU (${r.ffCopied} < ${r.diff.n})`);
+      assert.equal(r.diff.countMatch, true, `${name}: frame count mismatch ${JSON.stringify(r.diff)}`);
+      assert.ok(r.diff.maxY < 2.0, `${name}: max frame Y MAE ${r.diff.maxY.toFixed(2)} >= 2.0`);
+      assert.ok(r.diff.maxU < 2.0, `${name}: max frame U MAE ${r.diff.maxU.toFixed(2)} >= 2.0`);
+      assert.ok(r.diff.maxV < 2.0, `${name}: max frame V MAE ${r.diff.maxV.toFixed(2)} >= 2.0`);
+      assert.ok(r.diff.maxLeftU < 2.0, `${name}: left-2-col U MAE ${r.diff.maxLeftU.toFixed(2)} >= 2.0`);
+      assert.ok(r.diff.maxLeftV < 2.0, `${name}: left-2-col V MAE ${r.diff.maxLeftV.toFixed(2)} >= 2.0`);
+    }
+
+    assert.ok(out.overlayMotion.gpuDrawn > 0, 'overlay motion must run on GPU');
+    assert.equal(out.overlayMotion.stalledSteps, 0, `moving overlay froze on ${out.overlayMotion.stalledSteps} steps`);
+    assert.ok(out.overlayMotion.maxEdgeDiff < 0.1, `moving overlay edge diff ${out.overlayMotion.maxEdgeDiff.toFixed(3)} >= 0.1 px`);
+    assert.ok(out.overlayMotion.maxStepUneven < 0.05, `moving overlay step error ${out.overlayMotion.maxStepUneven.toFixed(3)} >= 0.05 px`);
+    assert.ok(out.overlayMotion.shrinkDiff.maxY < 1.5, `shrinking text overlay Y MAE ${out.overlayMotion.shrinkDiff.maxY.toFixed(2)} >= 1.5`);
+
+    assert.equal(out.routing.unscaledDrawn, 0, 'unscaled export must stay on FFmpeg filters');
+    assert.ok(out.routing.unscaledCopied > 0, 'unscaled export must use FFmpeg filter copy');
+    assert.equal(out.routing.unscaledDiff.totalExact, 0, 'unscaled default export must match FFmpeg filters byte-for-byte');
+    assert.ok(out.routing.scaledDrawn > 0, 'scaled default export must use GPU');
+    assert.equal(out.routing.scaledCopied, 0, 'scaled default export must not copy frames to CPU');
+    assert.equal(out.routing.scaledFellBack, null, `scaled default export unexpectedly fell back: ${out.routing.scaledFellBack}`);
+
+    assert.match(out.tenBit.fellBack ?? '', /draw:/, 'software 10-bit H.264 must fall back to FFmpeg filters');
+    assert.equal(out.tenBit.diff.countMatch, true, 'software 10-bit frame count mismatch');
+    assert.equal(out.tenBit.diff.totalExact, 0, 'software 10-bit fallback must match FFmpeg filters byte-for-byte');
+
+    for (const [name, r] of Object.entries(out.faultsOut)) {
+      assert.match(r.fellBack ?? '', /draw:/, `${name}: must record draw fallback`);
+      assert.ok(r.bytes > 0, `${name}: output file empty`);
+      assert.equal(r.diff.countMatch, true, `${name}: frame count mismatch ${JSON.stringify(r.diff)}`);
+      assert.equal(r.diff.totalExact, 0, `${name}: fallback output must match FFmpeg filters byte-for-byte (no stale/frozen frames)`);
     }
   } finally {
     await withCard.close();

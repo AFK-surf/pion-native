@@ -10008,7 +10008,7 @@ static int32_t job_start(job_t *j, const int64_t *cfg) {
     const char *const *text = j->texts;
     int64_t enc_mode = cfg[PION_FFMPEG_JCFG_ENCODE] & 3;
     j->encode = enc_mode != 0;
-    j->draw_outside = text[1][0] != 0 && j->encode && (cfg[PION_FFMPEG_JCFG_ENCODE] & PION_FFMPEG_JCFG_DRAW_OUTSIDE) != 0;
+    j->draw_outside = text[1][0] != 0 && j->encode && (cfg[PION_FFMPEG_JCFG_ENCODE] & PION_FFMPEG_ENCODE_DRAWN) != 0;
     j->want_video = cfg[PION_FFMPEG_JCFG_VIDEO] != 0;
     j->threads = (int)cfg[PION_FFMPEG_JCFG_THREADS];
     j->joined = cfg[PION_FFMPEG_JCFG_INPUTS] != 0;

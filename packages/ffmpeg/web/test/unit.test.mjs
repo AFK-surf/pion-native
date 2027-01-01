@@ -18,7 +18,7 @@ import { dirtyIntervalsOf, patchExport, planPatch } from '../src/patch.js';
 import { COPY, CUT, Ffmpeg, FfmpegError, NO_MEMORY, Reader, STEP } from '../src/ffmpeg.js';
 import { StallWatch } from '../src/stall.js';
 import { bicubicDownscaleStrip, copyPictures, Pump, push, transcode } from '../src/transcode.js';
-import { atCut, BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, coversAt, cubicOf, editedSize, entersOf, fadedTo, flipped, frameStartUs, framesUntil, gifSize, isSeen, jobParts, jobViews, joinOf, LOOKS, overAt, overBox, overlayBox, overlayLayout, oversOf, paintFor, picturesAsNeeded, picturesStay, placeBehind, placeOf, shapeFilters, shownAt, soundFilters, surfaceReadSize, turned, uprightSize, videoFilters, viewsOf, withPicture, withPictures } from '../src/edit.js';
+import { atCut, BEHIND, besideAt, besideEdit, besideOf, canvasOf, colourTables, complete, completeOverlay, completeSound, coversAt, cubicOf, editedSize, entersOf, fadedTo, flipped, frameStartUs, framesUntil, gifSize, isSeen, jobParts, jobViews, joinOf, keepsPixels, LOOKS, overAt, overBox, overlayBox, overlayLayout, oversOf, paintFor, picturesAsNeeded, picturesStay, placeBehind, placeOf, shapeFilters, shownAt, soundFilters, surfaceReadSize, turned, uprightSize, videoFilters, viewsOf, withPicture, withPictures } from '../src/edit.js';
 import { Engine, EngineError, isConstrainedMemory } from '../src/engine.js';
 import { openOutput } from '../src/files.js';
 import { Duck, DUCK_WARMUP_SPANS_US, heard, Mix, mixFor } from '../src/mix.js';
@@ -7550,4 +7550,28 @@ test('Ffmpeg closes readers opened by both _pion_ffmpeg_reader_open and _pion_ff
   assert.equal(core._pion_ffmpeg_reader_open(0, 0, 0), BigInt(NO_MEMORY));
   assert.equal(core._pion_ffmpeg_web_reader_open_fast(0, 0, 0, 1), BigInt(NO_MEMORY));
   assert.deepEqual(closed, [11n, 22n]);
+});
+
+test('keepsPixels distinguishes unscaled exports from resampled exports', () => {
+  const hd = { width: 1920, height: 1080, rotation: 0, sarNum: 1, sarDen: 1, fpsNum: 30, fpsDen: 1 };
+  const hdSize = { width: 1920, height: 1080, fpsNum: 30, fpsDen: 1 };
+  const sdSize = { width: 1280, height: 720, fpsNum: 30, fpsDen: 1 };
+  const baseEdit = complete({ parts: [{ startUs: 0, endUs: 1e6 }] }, 1e6);
+  assert.equal(keepsPixels(hd, baseEdit, baseEdit.parts[0], hdSize), true);
+  assert.equal(keepsPixels(hd, baseEdit, baseEdit.parts[0], sdSize), false);
+
+  const graded = complete({ parts: [{ startUs: 0, endUs: 1e6, brightness: 0.1, contrast: 1.2 }] }, 1e6);
+  assert.equal(keepsPixels(hd, graded, graded.parts[0], hdSize), true);
+
+  const turned90 = complete({ rotate: 1, parts: [{ startUs: 0, endUs: 1e6 }] }, 1e6);
+  assert.equal(keepsPixels(hd, turned90, turned90.parts[0], { width: 1080, height: 1920, fpsNum: 30, fpsDen: 1 }), true);
+
+  const tilted = complete({ parts: [{ startUs: 0, endUs: 1e6, tilt: 5 }] }, 1e6);
+  assert.equal(keepsPixels(hd, tilted, tilted.parts[0], hdSize), false);
+
+  const zoomed = complete({ parts: [{ startUs: 0, endUs: 1e6 }], zooms: [{ fromUs: 0, untilUs: 1e6, x: 0.1, y: 0.1, width: 0.5 }] }, 1e6);
+  assert.equal(keepsPixels(hd, zoomed, zoomed.parts[0], hdSize), false);
+
+  const blurred = complete({ canvas: { width: 1080, height: 1920, fps: 30 }, parts: [{ file: 1, startUs: 0, endUs: 1e6, fit: 'blur' }] }, { 1: 1e6 });
+  assert.equal(keepsPixels(hd, blurred, blurred.parts[0], { width: 1080, height: 1920, fpsNum: 30, fpsDen: 1 }), false);
 });

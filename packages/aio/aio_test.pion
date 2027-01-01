@@ -305,7 +305,7 @@ test "parts of buffers" {
   expect(buf.to_string() == "..abcde.", "into its place: " + buf.to_string())
   must(io.send(c, buf, from=3, len=2), "send")
   expect(f.sent(c).to_string() == "bc", "only that part")
-  for bad in [(-1, 1), (0, 9), (8, 1), (8, -1), (3, 6), (0, 0)] {
+  for bad in [(-1, 1), (0, 9), (8, 1), (8, -1), (3, 6), (0, 0), (0, -2), (3, -2147483648)] {
     let (from, len) = bad
     refused(io.recv(c, buf, from~, len~), Invalid, "recv outside")
     refused(io.send(c, buf, from~, len~), Invalid, "send outside")
@@ -325,9 +325,12 @@ test "parts of buffers" {
   must(b.copy_out(x, 2, out, from=3, to=1), "copy out")
   expect(out[1] == 49.to_byte() && out[2] == 50.to_byte(), "copied")
   refused(b.copy_in(x, text("012345678")), Invalid, "larger than the buffer")
+  refused(b.copy_in(x, text("0123"), len=-2), Invalid, "only -1 is the rest of it")
   refused(b.copy_out(x, 5, out), Invalid, "larger than the target")
   refused(b.copy_out(x, 2, out, from=7), Invalid, "past the end of the buffer")
-  b.free(move x)
+  refused(b.send(c, move x, len=-2), Invalid, "nor is that the rest of the buffer")
+  refused(io.write_at(file, 0L, buf, len=-2), Invalid, "nor in a file")
+  refused(io.read_at(file, 0L, buf, len=-2), Invalid, "nor from one")
   b.close()
   must(io.shutdown(), "shutdown")
 }
@@ -448,6 +451,11 @@ test "without a World nothing runs side by side, and `concurrent` says so" {
   let info = io.info()
   expect(info.backend == Scripted, "backend")
   must(io.shutdown(), "shutdown")
+  io.group(fn(g) {
+    refused(io.start(g, fn() { panic("ran") }), Closed, "start after shutdown")
+    refused(io.concurrent(g, fn() { 1 }), Closed, "concurrent after shutdown")
+    io.cancel_group(g)
+  })
 }
 
 test "batch waker coalesces wakes, sleeps when empty, and fails closed" {
@@ -496,6 +504,7 @@ test "try_send on Fake covers full, partial, zero, closed, errors, and slice bou
   refused(io.try_send(part, text("abc"), from=4), Invalid, "from past end")
   refused(io.try_send(part, text("abc"), from=2, len=2), Invalid, "len past end")
   refused(io.try_send(part, text("abc"), from=1, len=0), Invalid, "zero len")
+  refused(io.try_send(part, text("abc"), len=-2), Invalid, "only -1 is the rest")
 
   expect(must(io.try_send(part, text("xabcdef"), from=1, len=6), "first partial") == 3, "capped to 3")
   expect(must(io.try_send(part, text("defg")), "second partial") == 2, "capped to remaining send_limit")

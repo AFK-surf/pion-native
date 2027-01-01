@@ -40,6 +40,7 @@ int32_t pion_aio_backend(int64_t io);
 int32_t pion_aio_reason(int64_t io, void *out, int32_t cap);
 int32_t pion_aio_shutdown(int64_t io);
 
+/* Anything but 0: there is no such group, and what follows is for the one around it. So then nothing is started, canceled or left. */
 int32_t pion_aio_group_enter(int64_t io);
 void pion_aio_group_exit(void);
 int32_t pion_aio_group_cancel(int64_t io);
@@ -112,7 +113,7 @@ int32_t pion_aio_batch_copy_in(int64_t batch, int64_t buf, int32_t to, const voi
 int32_t pion_aio_batch_copy_out(int64_t batch, int64_t buf, int32_t from, void *into, int32_t len);
 /* RECV_ALL: a standing receive. It takes no buffer; every piece of data is a completion of kind RECV_ALL with a buffer of
  * its own, and the operation ends with one of kind RECV that has none: 0, the peer has finished, or an error.
- * `len` < 0: up to the end of the buffer. `at` is the file position, or the milliseconds of a timer. */
+ * `len` -1: up to the end of the buffer. `at` is the file position, or the milliseconds of a timer. */
 int64_t pion_aio_batch_submit(int64_t batch, int32_t kind, int64_t target, int64_t buf, int32_t from, int32_t len,
                               int64_t at, int64_t tag);
 /* Right after a submit: the batch takes the object of the target out of `place` (as in `pion_aio_own`), so that it stays open
@@ -159,6 +160,7 @@ void pion_aio_test_rings_back(void); /* closes the rings that threads keep for t
  * for another one the last time; and there is no `epoll_pwait2` (before Linux 5.11). */
 int64_t pion_aio_test_in_vain(int64_t h);
 void pion_aio_test_no_pwait2(int32_t yes);
+void pion_aio_test_set_full(int32_t behind); /* and the kernel has no room in a set for the descriptor that comes behind so many others, -1: it has */
 /* `f` runs once, when the next client has come and before the library looks whether the listener is still open. Unless
  * it gives 0, Windows is taken to answer that when it is told which listener the client came from. */
 void pion_aio_test_on_client(int32_t (*f)(void));
@@ -218,6 +220,9 @@ int32_t pion_aio_test_stalls(void); /* so often was said that a task holds up it
 int32_t pion_aio_test_open_handles(void);
 int32_t pion_aio_test_fd(int64_t h); /* the descriptor behind a handle that is open */
 void pion_aio_test_no_thread(void);
+/* The next allocation of the library behind so many others finds no memory, -1: none of them. Gives what was left: -1 once that came, and then where. */
+int32_t pion_aio_test_no_room(int32_t behind);
+const char *pion_aio_test_no_room_at(void);
 /* Not on Windows, and not where the kernel sends (io_uring). The next so many calls that send find no memory in the system, or
  * with -1 all of them. Or the next one that has more than so many bytes to send, but these go first. Each gives what was left. */
 int32_t pion_aio_test_no_memory(int32_t times);

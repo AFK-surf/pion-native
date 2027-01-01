@@ -73,6 +73,36 @@ static ssize_t read_cached(int fd, void *p, size_t len, int64_t at) {
 #ifndef OWN_ERRNO
 #define OWN_ERRNO errno
 #endif
+#ifdef PION_AIO_TESTING
+/* Whether this is the one behind so many others, which a test counts down. -1: none is. */
+static int falls_on(_Atomic int32_t *behind) {
+  int32_t n = atomic_load(behind);
+  while (n >= 0 && !atomic_compare_exchange_weak(behind, &n, n - 1)) {}
+  return !n;
+}
+static _Atomic int32_t g_room_behind = -1;
+static const char *_Atomic g_no_room_at;
+static int no_room(const char *at) {
+  if (!falls_on(&g_room_behind)) return 0;
+  atomic_store(&g_no_room_at, at);
+  return 1;
+}
+int32_t pion_aio_test_no_room(int32_t behind) { return atomic_exchange(&g_room_behind, behind); }
+const char *pion_aio_test_no_room_at(void) { return atomic_load(&g_no_room_at); }
+#define IN_WORDS(line) #line
+#define LINE_OF(line) IN_WORDS(line)
+#define NO_ROOM() no_room(__FILE__ ":" LINE_OF(__LINE__))
+#define malloc(n) (NO_ROOM() ? NULL : malloc(n))
+#define calloc(n, size) (NO_ROOM() ? NULL : calloc(n, size))
+#define realloc(p, n) (NO_ROOM() ? NULL : realloc(p, n))
+#ifdef _WIN32
+#define _aligned_malloc(n, at) (NO_ROOM() ? NULL : _aligned_malloc(n, at))
+#define VirtualAlloc(...) (NO_ROOM() ? (SetLastError(ERROR_NOT_ENOUGH_MEMORY), NULL) : VirtualAlloc(__VA_ARGS__))
+#else
+#define posix_memalign(to, at, n) (NO_ROOM() ? ENOMEM : posix_memalign(to, at, n))
+#define mmap(...) (NO_ROOM() ? (OWN_ERRNO = ENOMEM, MAP_FAILED) : mmap(__VA_ARGS__))
+#endif
+#endif
 
 #define CANCELED PION_AIO_E_CANCELED
 #define TIMED_OUT PION_AIO_E_TIMED_OUT
@@ -3844,15 +3874,11 @@ static int64_t io_new(int32_t mode, int32_t no_ring, int32_t strict, int32_t tas
   cv_init(&io->cond);
   cv_init(&io->work);
   cv_init(&io->minder);
+  int64_t h = cores > 1 && !io->hired ? -ENOMEM : 0;
 #ifdef _WIN32
-  if ((mode == PION_AIO_IOCP || mode == PION_AIO_SINGLE || mode == PION_AIO_FIBERS) && !(io->port = port_new())) {
-    int32_t e = last_error();
-    io->order = NULL;
-    io_unref(io);
-    return e;
-  }
+  if (!h && (mode == PION_AIO_IOCP || mode == PION_AIO_SINGLE || mode == PION_AIO_FIBERS) && !(io->port = port_new())) h = last_error();
 #endif
-  int64_t h = slot_new(K_IO, 0, -1, io, 1);
+  if (!h) h = slot_new(K_IO, 0, -1, io, 1);
   if (h < 0) { io->order = NULL; io_unref(io); return h; }
   io->self = h;
 #ifdef FIBERS
@@ -5146,7 +5172,7 @@ static int64_t submit(batch *b, int32_t kind, int64_t target, int64_t buf, int32
   slot *s = NULL;
   int64_t r = 0;
   if (has_buf && bi < 0) return PION_AIO_E_STALE;
-  if (has_buf && len < 0 && from >= 0) len = b->buf_size - from;
+  if (has_buf && len == -1 && from >= 0) len = b->buf_size - from;
   if (kind < PION_AIO_ACCEPT || kind > PION_AIO_TIMER || at < 0) r = INVALID;
   else if (has_buf && (from < 0 || len <= 0 || from > b->buf_size - len)) r = INVALID;
   else if (atomic_load(&io->closing)) r = CLOSED;

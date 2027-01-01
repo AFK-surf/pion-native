@@ -4227,8 +4227,23 @@ static void test_fiber_door(int64_t io) {
   IS(closed, CROWD - 40 - 4);
 }
 #ifdef __linux__
-/* Where the end of a listener wakes nobody who waits there (`is_deaf`) its bell does. That lies in the set of their thread too, and still
- * does when the listener was taken out, since clients came that nobody waited for. */
+static int sets_have(int64_t h) { /* so many descriptors in the epoll sets of this program are there for `h` */
+  char at[300], line[200];
+  unsigned long long of;
+  int n = 0;
+  DIR *all = opendir("/proc/self/fdinfo");
+  CHECK(all);
+  for (struct dirent *e; (e = readdir(all));) {
+    snprintf(at, sizeof at, "/proc/self/fdinfo/%s", e->d_name);
+    FILE *f = fopen(at, "r");
+    while (f && fgets(line, sizeof line, f)) n += sscanf(line, "tfd: %*d events: %*x data: %llx", &of) == 1 && (int64_t)of == h;
+    if (f) fclose(f);
+  }
+  closedir(all);
+  return n;
+}
+/* Where the end of a listener wakes nobody who waits there (`is_deaf`) its bell does. That lies in the set of their thread too, and both are
+ * taken out when clients came that nobody waited for. */
 static void test_fiber_deaf(int64_t io) {
   pion_aio_test_deaf(1);
   int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
@@ -4236,6 +4251,7 @@ static void test_fiber_deaf(int64_t io) {
   pthread_t t;
   IS(pion_aio_group_enter(io), 0);
   do IS(pion_aio_accept(io, l, 1), PION_AIO_E_TIMED_OUT); while (!pion_aio_test_set_has(l)); /* on a busy machine that is over before it waits */
+  IS(sets_have(l), 2);
   while (pion_aio_test_set_has(l)) {
     int raw = raw_to(pion_aio_port(io, l));
     is_there(pion_aio_test_fd(l));
@@ -4243,12 +4259,30 @@ static void test_fiber_deaf(int64_t io) {
     pion_aio_close(io, pion_aio_accept(io, l, 0));
     hang_up(raw);
   }
+  IS(sets_have(l), 0);
   for (int i = 0; i < 3; i++) { j[i] = (fjob){.f = at_door, .io = io, .a = l}; fgo(&j[i]); }
   g_at.io = io;
   CHECK(!pthread_create(&t, NULL, late_close, &l));
   pion_aio_group_exit();
   CHECK(!pthread_join(t, NULL));
   for (int i = 0; i < 3; i++) IS(j[i].got, PION_AIO_E_CLOSED);
+  pion_aio_test_deaf(0);
+}
+/* When there is room for one of the two and not for the other, neither stays: nobody would know of it, and each client would wake this thread for nothing. */
+static void test_fiber_set_full(int64_t io) {
+  pion_aio_test_deaf(1);
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  IS(pion_aio_group_enter(io), 0);
+  for (int behind = 0; behind < 2; behind++) {
+    pion_aio_test_set_full(behind);
+    IS(pion_aio_accept(io, l, 10000), -ENOSPC);
+    IS(sets_have(l), 0);
+  }
+  pion_aio_test_set_full(-1);
+  do IS(pion_aio_accept(io, l, 1), PION_AIO_E_TIMED_OUT); while (!pion_aio_test_set_has(l));
+  IS(sets_have(l), 2);
+  pion_aio_group_exit();
+  pion_aio_close(io, l);
   pion_aio_test_deaf(0);
 }
 #endif
@@ -5591,7 +5625,7 @@ static void test_fibers_part(int part) {
     if (!g_again && !LINUX_HAS_IT) ALWAYS(test_chan(io));
     RUN(test_fiber_door(io));
 #ifdef __linux__
-    if (g_ringless) RUN(test_fiber_deaf(io));
+    if (g_ringless) { RUN(test_fiber_deaf(io)); RUN(test_fiber_set_full(io)); }
 #endif
     RUN(test_fiber_door_busy(io));
     RUN(test_fiber_nested_cancel(io));

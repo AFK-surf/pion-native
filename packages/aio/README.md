@@ -135,7 +135,9 @@ let sizes = io.all(files, fn(f) { io.size(f) })?
 `all` gives what each one returned, in the order of the items, however many there are. The first error stops the rest and comes
 back once all of them have ended.
 
-- `group` waits for every task started in it.
+- `group` waits for every task started in it. Where the `Io` was shut down, or the system has no memory or descriptor left for a
+  group, `g` is `None` (after 0.15.8): `async` and `all` then run what they are given at once, `start` and `concurrent` answer
+  with an error.
 - `async(g, f)` may run `f` at once, before it returns, or side by side.
 - `start(g, f)` runs a task that returns nothing, like `echo` above. The group waits for it. Use `cancel_group(g)` to ask
   all of them to stop. It can fail to start for the same reasons as `concurrent`.
@@ -1299,6 +1301,9 @@ What only `Fibers` has is [above](#fibers).
   refuses the usual ways to do that, but not this one.
 - `Io::connect`, `lookup` and `bind` look names up with the system's resolver, which nothing can cancel or limit. `Batch::connect` takes an
   address only.
+- When the system has no memory left, the calls of this library say so with an error that is `busy()`. A `Channel`, a `Mutex` and a
+  `#thread_local` value of a task have no way to: where the few bytes that one of these needs are missing, the program ends with
+  `out of memory`, as it does in Pion's own runtime.
 - With `direct=true` (past the page cache), positions and lengths have to be multiples of 512 bytes (4096 on some disks), else
   `Invalid`. A `Bytes` of your own may lie anywhere: what a direct call reads or writes is copied, in pieces of up to 1 MiB. The buffers
   of a batch always lie right, from 512 bytes up (whatever `buf_size` is).

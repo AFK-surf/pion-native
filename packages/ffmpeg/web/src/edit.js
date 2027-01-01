@@ -1082,8 +1082,8 @@ export function surfaceReadSize(stream, edit, part, size) {
 export function keepsPixels(stream, edit, part, size) {
   if (edit.way || part.tilt !== 0) return false;
   const { picture, w, h, isBlack, inner, behind } = layoutOf(stream, edit, part, size);
-  if (isBlack) return true;
   if (behind !== null) return false;
+  if (isBlack) return true;
   const [width, height] = quartersOf(stream, edit) % 2 === 0 ? [stream.width, stream.height] : [stream.height, stream.width];
   return Math.abs((w * width) / picture.width - inner.width) < 1 && Math.abs((h * height) / picture.height - inner.height) < 1;
 }

@@ -735,7 +735,8 @@ test('GPU-accelerated export matches FFmpeg filters plane-by-plane across sizes,
         unscaledDiff: planeDiff(rDefUnscaled.frames, rRefUnscaled.frames),
         scaledDrawn: rDefScaled.counts.drawn, scaledCopied: rDefScaled.counts.copied, scaledFellBack: rDefScaled.fellBack,
       };
-      // Exports where any part keeps its pixel size (including zooms at source size) also stay on FFmpeg filters.
+      // Exports where any part keeps its pixel size (including zooms at source size) also stay on FFmpeg filters,
+      // while a fully blurred off-screen crop (`isBlack && behind !== null`) still resamples and stays on GPU.
       const ePartly = faulty({});
       const rPartly = await captureExport(ePartly, hdBlob, {
         parts: [{ startUs: 0, endUs: 500_000 }, { startUs: 500_000, endUs: 1_000_000, tilt: 2 }],
@@ -743,6 +744,18 @@ test('GPU-accelerated export matches FFmpeg filters plane-by-plane across sizes,
       }, {}, [{ fault: 'hardware-card' }], 1280, 720);
       routing.partlyDrawn = rPartly.counts.drawn;
       ePartly.close();
+      const eBlurOnly = faulty({});
+      const rBlurOnly = await captureExport(eBlurOnly, hdBlob, {
+        canvas: { width: 360, height: 640, fps: 10 },
+        parts: [
+          { file: 1, startUs: 0, endUs: 500_000, fit: 'blur', zoom: 4, center: { x: 0.5, y: 0 } },
+          { file: 1, startUs: 500_000, endUs: 1_000_000, tilt: 2 },
+        ],
+      }, {}, [{ fault: 'hardware-card' }], 360, 640);
+      routing.blurOnlyDrawn = rBlurOnly.counts.drawn;
+      routing.blurOnlyCopied = rBlurOnly.counts.copied;
+      routing.blurOnlyFellBack = rBlurOnly.fellBack;
+      eBlurOnly.close();
       eDefUnscaled.close();
       eDefScaled.close();
       eRefUnscaled.close();
@@ -805,6 +818,9 @@ test('GPU-accelerated export matches FFmpeg filters plane-by-plane across sizes,
     assert.ok(out.routing.unscaledCopied > 0, 'unscaled export must use FFmpeg filter copy');
     assert.equal(out.routing.unscaledDiff.totalExact, 0, 'unscaled default export must match FFmpeg filters byte-for-byte');
     assert.equal(out.routing.partlyDrawn, 0, 'mixed/zoom export with unscaled frames must stay on FFmpeg filters');
+    assert.ok(out.routing.blurOnlyDrawn > 0, 'blur-only off-screen crop + tilted export must stay on GPU');
+    assert.equal(out.routing.blurOnlyCopied, 0, 'blur-only off-screen crop + tilted export must not copy frames to CPU');
+    assert.equal(out.routing.blurOnlyFellBack, null, `blur-only off-screen crop unexpectedly fell back: ${out.routing.blurOnlyFellBack}`);
     assert.ok(out.routing.scaledDrawn > 0, 'scaled default export must use GPU');
     assert.equal(out.routing.scaledCopied, 0, 'scaled default export must not copy frames to CPU');
     assert.equal(out.routing.scaledFellBack, null, `scaled default export unexpectedly fell back: ${out.routing.scaledFellBack}`);

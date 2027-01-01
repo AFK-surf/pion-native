@@ -40,6 +40,24 @@ void pion_aio_test_lose_ring(void) {
   atomic_store(&g_lose_ring, 1);
 #endif
 }
+void pion_aio_test_lose_answer(int32_t of_none) {
+#ifdef __linux__
+  atomic_store(&g_lose_ring, 2 + of_none);
+#else
+  (void)of_none;
+#endif
+}
+int32_t pion_aio_test_ring_short(int32_t of_tasks, int32_t error, int32_t calls) {
+#ifdef __linux__
+  atomic_store(&g_short_tasks, of_tasks);
+  atomic_store(&g_short_error, error);
+  atomic_store(&g_short_calls, calls);
+  return atomic_exchange(&g_short_told, 0);
+#else
+  (void)of_tasks, (void)error, (void)calls;
+  return 0;
+#endif
+}
 void pion_aio_test_on_client(int32_t (*f)(void)) { atomic_store(&g_on_client, f); }
 void pion_aio_test_on_ready(void (*f)(void)) { atomic_store(&g_on_ready, f); }
 void pion_aio_test_abort_next(void) {

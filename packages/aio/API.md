@@ -1177,9 +1177,9 @@ Wakes the batch's `Batch::wait`. Multiple calls before `wait` returns coalesce i
 pub fn Batch::wait(self : Batch, timeout_ms~ : Int64 = -1L) -> Result[Array[Done], IoError]
 ```
 
-What has finished; waits for the first one. Empty: nothing under way (unless `Batch::waker` was called), the time is over, or `BatchWaker::wake` woke the wait. Always check your own queue after every return regardless of which events came back. It gives a few dozen at most, so that everyone has a turn: call it again for the rest.
+What has finished; waits for the first one. That comes before any error, and `Canceled` before `Closed`. Empty: nothing under way while the `Io` is open (unless `Batch::waker` was called), and that does not tell of a cancel; or, without either of these errors, the time is over, or `BatchWaker::wake` woke the wait. Always check your own queue after every return regardless of which events came back. It gives a few dozen at most, so that everyone has a turn: call it again for the rest.
 
-- **Errors**: `Canceled` (the task that waits; its operations go on), `Closed` (also when the `Io` was shut down), `Full` (without a limit of time and only when `Batch::waker` was never called: receives of `Batch::recv_all` wait for a free buffer, and nothing else is under way), `NoConcurrency` (`Fibers` on Windows only, where a task needs a thread to wait here: there was none; its operations go on), `Os` (the waiting itself failed; when io_uring did, it stays so: close the batch).
+- **Errors**: `Canceled` (the task that waits; its operations go on), `Closed` (also when the `Io` was shut down: the system is not asked again then, so an operation that it finished just before may go untold), `Full` (without a limit of time and only when `Batch::waker` was never called: receives of `Batch::recv_all` wait for a free buffer, and nothing else is under way), `NoConcurrency` (`Fibers` on Windows only, where a task needs a thread to wait here: there was none; its operations go on), `Os` (the waiting itself failed; when io_uring did, it stays so, and is none of `IoError::busy`: close the batch).
 - **Buffer**: each event brings back the one of its operation.
 
 ### `Batch::close`
@@ -1188,7 +1188,7 @@ What has finished; waits for the first one. Empty: nothing under way (unless `Ba
 pub fn Batch::close(self : Batch) -> Unit
 ```
 
-Cancels everything, waits until the system let go of every buffer, then frees them. Connections it accepted or made and did not report yet are closed.
+Cancels everything, waits until the system let go of every buffer, then frees them. Connections it accepted or made and did not report yet are closed. What it received and did not report yet is lost: to keep that, cancel the receive and wait for its event first. What it sent or wrote and did not report yet may be done, in part or not at all. When `wait` gave an error of io_uring itself before, a connection on which something came or went that was not reported is closed, too, as is whatever the kernel does not give back: everyone who uses that gets `Closed`.
 
 - **Buffer**: every `Buf` of the batch is over, also those you hold.
 

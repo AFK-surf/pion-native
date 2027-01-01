@@ -1034,8 +1034,8 @@ static void is_child(void) {
   if (g_in_child) g_in_child();
 }
 /* What the parent waits in is not open in the child: no ring, no epoll set and no bell. It would keep them from being freed, and what it takes from there its parent never hears. But an operation of a batch has its own
- * until that batch is closed there, and so has a thread without tasks that waits until another one has sent: nothing leads to that one. And a batch whose ring broke stays for good (`end_ring`). */
-static int g_some_come; /* there are so many tests that have one of these three */
+ * until that batch is closed there, and so has a thread without tasks that waits until another one has sent: nothing leads to that one. */
+static int g_some_come; /* there are so many tests that have one of these two */
 #ifdef __linux__
 static void has_none_of_these(void) {
   if (g_some_come) return;
@@ -2316,6 +2316,15 @@ static void test_cancel_again(void) {
     }
     pion_aio_batch_close(b);
   }
+  /* The ring fails before that, and the close cancels all of them anew. Each is to be asked for again once, not twice: the second is, when the first is
+   * long over. */
+  int64_t b = pion_aio_batch_open(io, 3, 8), o[3];
+  pion_aio_done d;
+  for (int i = 0; i < 3; i++) o[i] = sub(b, PION_AIO_ACCEPT, l, 1);
+  for (int i = 0; i < 3; i++) pion_aio_batch_cancel(b, o[i * 2 % 3]);
+  pion_aio_test_lose_ring();
+  while (pion_aio_batch_wait(b, &d, 1, 1) >= 0) {} /* what is over already comes first */
+  pion_aio_batch_close(b);
   for (int i = 0; i < 2; i++) hang_up(door[i]);
   hang_up(raw);
   IS(pion_aio_shutdown(io), 0);
@@ -2334,28 +2343,34 @@ static void end_ring(void) {
   CHECK(ring > 0);
   CHECK(dup2(null, ring) == ring);
   close(null);
-  g_some_come++;
 }
-/* The ring is lost under a batch: whoever waits is told, nothing hangs, no descriptor is lost and the handle is over. */
-static void test_lost_ring(void) {
-  pion_aio_test_rings_back();
-  int64_t io = io_open(4), b = pion_aio_batch_open(io, 6, 1), o[3];
-  end_ring();
-  /* Room for 8: one waits for wake-ups, 3 connect, 3 cancel them, one more connects. Then there is none, for good. */
+/* Room for 8: one waits for wake-ups, 3 connect, 3 cancel them, one more connects, or waits for a cancel of the task that waits for this batch. Then there is
+ * none, for good: the next one fails, and so does the batch. */
+static void fills_ring(int64_t b, int task, int32_t why) {
+  int64_t o[3];
   for (int i = 0; i < 3; i++) o[i] = pion_aio_batch_connect(b, "127.0.0.1", 9, 1, i);
   for (int i = 0; i < 3; i++) pion_aio_batch_cancel(b, o[i]);
-  CHECK(pion_aio_batch_connect(b, "127.0.0.1", 9, 1, 8) > 0);
+  if (!task) CHECK(pion_aio_batch_connect(b, "127.0.0.1", 9, 1, 8) > 0);
   int fds = count_fds();
   CHECK(pion_aio_batch_connect(b, "127.0.0.1", 9, 1, 9) > 0);
   IS(count_fds(), fds);
   pion_aio_done d = one(b);
   IS(d.tag, 9);
-  CHECK(d.res < 0);
-  CHECK(pion_aio_batch_wait(b, &d, 1, -1) < 0);
+  IS(d.res, why);
+  IS(pion_aio_batch_wait(b, &d, 1, -1), why);
   pion_aio_batch_close(b);
+}
+/* The ring is lost under a batch: whoever waits is told, nothing hangs, no descriptor is lost and the handle is over. */
+static void test_lost_ring(void) {
+  int had = count_fds(), handles = pion_aio_test_open_handles();
+  int64_t io = io_open(4), b = pion_aio_batch_open(io, 6, 1);
+  end_ring();
+  fills_ring(b, 0, -EOPNOTSUPP);
   IS(pion_aio_batch_buf(b), PION_AIO_E_CLOSED);
   IS(pion_aio_is_open(b), 0);
   IS(pion_aio_shutdown(io), 0);
+  IS(pion_aio_test_open_handles(), handles);
+  IS(count_fds(), had);
 }
 /* The table really full, not only said to be: the client stays outside until there is room. */
 static void test_table(void) {
@@ -2469,6 +2484,42 @@ static void *shut(void *p) {
   IS(pion_aio_shutdown(*(int64_t *)p), 0);
   return NULL;
 }
+/* Nothing can begin once the `Io` is shut down: whoever waits hears that, also with nothing under way. What is over comes first, and that a task was canceled next. */
+static void t_shut_batch(void *p) {
+  job *j = p;
+  int64_t b = pion_aio_batch_open(j->io, 1, 1), more;
+  pion_aio_done d;
+  j->step = 1;
+  while ((more = pion_aio_batch_open(j->io, 1, 1)) > 0) pion_aio_batch_close(more);
+  for (int i = 0; i < 2; i++) j->got[i] = pion_aio_batch_wait(b, &d, 1, -1);
+  pion_aio_batch_close(b);
+}
+static void test_shut_batch(int64_t io) {
+  int64_t b[3];
+  pthread_t t;
+  job j = {0};
+  pion_aio_done d;
+  for (int i = 0; i < 3; i++) CHECK((b[i] = pion_aio_batch_open(io, 1, 1)) > 0);
+  CHECK(pion_aio_batch_submit(b[0], PION_AIO_TIMER, 0, 0, 0, 0, 0, 7) > 0);
+  IS(pion_aio_batch_wait(b[1], &d, 1, -1), 0);
+  pion_aio_batch_waker(b[2]);
+  if (g_mode != PION_AIO_SINGLE) {
+    IS(pion_aio_group_enter(io), 0);
+    go(&j, io, t_shut_batch, 0, 0);
+    while (!j.step) nap(1);
+  }
+  CHECK(!pthread_create(&t, NULL, shut, &io));
+  pthread_join(t, NULL);
+  IS(one(b[0]).tag, 7);
+  for (int i = 0; i < 6; i++) IS(pion_aio_batch_wait(b[i % 3], &d, 1, i / 3 - 1), PION_AIO_E_CLOSED);
+  if (g_mode != PION_AIO_SINGLE) {
+    done_with(&j);
+    IS(j.got[0], PION_AIO_E_CANCELED);
+    IS(j.got[1], PION_AIO_E_CLOSED);
+    pion_aio_group_exit();
+  }
+  for (int i = 0; i < 3; i++) pion_aio_batch_close(b[i]);
+}
 /* Shutdown ends what waits, also in a thread that is no task, and refuses what comes later. */
 static void test_shutdown(void) {
   int64_t io = io_open(8), l = pion_aio_listen(io, "127.0.0.1", 9, 0);
@@ -2568,6 +2619,26 @@ static void test_unheard_accept(int64_t io, int64_t l) {
   }
 }
 
+/* A batch is closed with a receive that is over and that nobody heard of: what that took is lost, as `close` says, but its connection goes on. */
+static void test_unheard_receive(int64_t io, int64_t l) {
+  int64_t c[2], b = pion_aio_batch_open(io, 2, 8);
+  int raw[2];
+  pion_aio_done d;
+  for (int i = 0; i < 2; i++) {
+    c[i] = pair(io, l, &raw[i]);
+    sub(b, PION_AIO_RECV, c[i], i);
+    CHECK(put(raw[i], "a", 1) == 1);
+  }
+  IS(pion_aio_batch_wait(b, &d, 1, 5000), 1);
+  pion_aio_batch_close(b);
+  for (int i = 0; i < 2; i++) {
+    char x = 0;
+    CHECK(put(raw[i], "z", 1) == 1);
+    while (x != 'z') IS(pion_aio_recv(io, c[i], &x, 1, 5000), 1);
+    pion_aio_close(io, c[i]);
+    hang_up(raw[i]);
+  }
+}
 /* What Pion has closes its handle once the last count is gone, also behind a close by hand, and an operation of a batch
  * counts until its event was handed out. */
 static void *of(pion_aio_done d, int64_t h) {
@@ -4093,8 +4164,7 @@ static void test_far_told_late(int64_t io, int64_t l) {
 }
 /* The ring takes no more waits: who asks for one is told, not left to wait. */
 static void test_far_broken(int64_t io, int64_t l) {
-  int raw[6];
-  pion_aio_test_rings_back();
+  int raw[6], had = count_fds(), handles = pion_aio_test_open_handles();
   int64_t c[6], o[6], b = far_batch(io, 6);
   for (int i = 0; i < 6; i++) c[i] = pair(io, l, &raw[i]);
   end_ring();
@@ -4107,6 +4177,8 @@ static void test_far_broken(int64_t io, int64_t l) {
   CHECK(d.res < 0);
   pion_aio_batch_close(b);
   for (int i = 0; i < 6; i++) { pion_aio_close(io, c[i]); hang_up(raw[i]); }
+  IS(pion_aio_test_open_handles(), handles);
+  IS(count_fds(), had);
 }
 /* A kernel that reads far ahead, or here: says that it does. Receives and accepts only wait in the ring.
  * Without `test_no_jump`: a wait for what is there already ends as it is handed over, before the kernel tells of those
@@ -4285,6 +4357,7 @@ static void test_without_tasks(int64_t io, int64_t l) {
   RUN(test_standing_fair(io, l));
   RUN(test_cancel_at_once(io, l));
   RUN(test_unheard_accept(io, l));
+  RUN(test_unheard_receive(io, l));
   RUN(test_reset_under_sends(io, l));
   RUN(test_random(io, l));
 }
@@ -4624,6 +4697,7 @@ static void test_backend(void) {
   IS(pion_aio_shutdown(io), 0);
   RUN(test_batch_waker_shutdown(io_open(4)));
   RUN(test_shutdown());
+  RUN(test_shut_batch(io_open(4)));
   if (BY_THREADS) RUN(test_close_own());
 #ifdef __linux__
   RUN(test_deaf());
@@ -4738,6 +4812,13 @@ static void test_fallback(int uring) {
     pion_aio_test_refuse_uring(7); /* this thread stood still for as long as the answer may take, but there it is */
     int64_t io = pion_aio_open(PION_AIO_URING, 4);
     CHECK(io > 0);
+    IS(pion_aio_shutdown(io), 0);
+    pion_aio_test_ring_short(0, EAGAIN, -1); /* and all the while it had no memory: then it may work later */
+    IS(pion_aio_open(PION_AIO_URING, 4), -ENOMEM);
+    pion_aio_test_refuse_uring(0);
+    pion_aio_test_ring_short(0, ENOMEM, 3);
+    CHECK((io = pion_aio_open(PION_AIO_URING, 4)) > 0);
+    IS(pion_aio_test_ring_short(0, 0, 0), 3);
     IS(pion_aio_shutdown(io), 0);
   }
   pion_aio_test_refuse_uring(0);
@@ -5028,6 +5109,7 @@ static void test_fakes(void) {
     RUN(test_batch_waker(fio));
     IS(pion_aio_shutdown(fio), 0);
     RUN(test_batch_waker_shutdown(pion_aio_fake_open(NULL, 0, 4)));
+    RUN(test_shut_batch(pion_aio_fake_open(NULL, 0, 4)));
   }
   printf("fake ok\n");
 }
@@ -5331,7 +5413,8 @@ static int is_asked(const char *name) {
 }
 #define SECTION(mode, name, what) do { if (is_asked(name) && is_mine(__LINE__)) { g_mode = mode; g_name = name; what; } } while (0)
 /* `Fibers` as where the kernel gives no io_uring. */
-/* The tests of several cores hold threads up, and count on what is there to stay there. */
+/* The tests of several cores hold threads up, and count on what is there to stay there. Those that list the tasks count on it, too: a task whose thread was held
+ * up waits without the others, and is listed as one that runs. */
 #define where_it_is(what) do { pion_aio_test_takes(getenv("TAKES") != NULL); what; pion_aio_test_takes(1); } while (0)
 #define without_ring(what) do { pion_aio_test_refuse_uring(g_ringless = 1); g_again = io > 0; what; g_again = 0; pion_aio_test_refuse_uring(g_ringless = 0); } while (0)
 
@@ -5411,7 +5494,7 @@ int main(int argc, char **argv) {
     SECTION(PION_AIO_FIBERS, "fork", test_forks());
     SECTION(PION_AIO_FIBERS, "fork", test_forked());
     SECTION(PION_AIO_URING, "fork", test_forked());
-    SECTION(PION_AIO_FIBERS, "tasks", ALWAYS(test_tasks_all()));
+    SECTION(PION_AIO_FIBERS, "tasks", where_it_is(ALWAYS(test_tasks_all())));
   }
   SECTION(PION_AIO_FIBERS, "fork on epoll", without_ring(test_forks()));
   SECTION(PION_AIO_FIBERS, "fork on epoll", without_ring(test_forked()));
@@ -5421,7 +5504,7 @@ int main(int argc, char **argv) {
   SECTION(PION_AIO_EPOLL, "fork", test_forked());
   SECTION(PION_AIO_THREADS, "fork", test_forked());
   SECTION(PION_AIO_SINGLE, "fork", test_forked());
-  SECTION(PION_AIO_FIBERS, "tasks on epoll", without_ring(ALWAYS(test_tasks_all())));
+  SECTION(PION_AIO_FIBERS, "tasks on epoll", without_ring(where_it_is(ALWAYS(test_tasks_all()))));
 #endif
   SECTION(PION_AIO_EPOLL, "fallback", RUN(test_fallback(io > 0)));
   if (!TSAN) SECTION(PION_AIO_AUTO, "no memory", g_cores = 2; RUN(test_memory(PION_AIO_AUTO)); g_cores = 1; RUN(test_memory_ends()));
@@ -5441,8 +5524,6 @@ int main(int argc, char **argv) {
     SECTION(PION_AIO_URING, "2 cores", where_it_is(ALWAYS(test_cores(2))));
     SECTION(PION_AIO_URING, "4 cores", where_it_is(ALWAYS(test_cores(4))));
     SECTION(PION_AIO_FIBERS, "fibers", test_backend());
-    /* Before every `test_kernels`: what is kept goes with the last `Io`, and there two stay for ever (`test_far_broken`,
-     * `test_lost_ring`), since the kernel may still write into a batch whose ring broke. */
     SECTION(PION_AIO_FIBERS, "rings", test_rings());
     SECTION(PION_AIO_URING, "old fibers", RUN(test_cores_usable()); ALWAYS(test_fibers_old()));
 #endif
@@ -5491,7 +5572,7 @@ int main(int argc, char **argv) {
   SECTION(PION_AIO_FIBERS, "held", test_held_3());
   SECTION(PION_AIO_FIBERS, "held", test_held_7());
   SECTION(PION_AIO_FIBERS, "held", test_held_6());
-  SECTION(PION_AIO_FIBERS, "tasks", ALWAYS(test_tasks_all()));
+  SECTION(PION_AIO_FIBERS, "tasks", where_it_is(ALWAYS(test_tasks_all())));
   SECTION(PION_AIO_FIBERS, "held", test_held_5());
   SECTION(PION_AIO_FIBERS, "held", test_held_2());
   SECTION(PION_AIO_FIBERS, "fibers", test_backend());
@@ -5529,7 +5610,7 @@ int main(int argc, char **argv) {
   SECTION(PION_AIO_KQUEUE, "fork", test_forked());
   if (!LINUX_HAS_IT) SECTION(PION_AIO_THREADS, "fork", test_forked());
   if (!LINUX_HAS_IT) SECTION(PION_AIO_SINGLE, "fork", test_forked());
-  SECTION(PION_AIO_FIBERS, "tasks", ALWAYS(test_tasks_all()));
+  SECTION(PION_AIO_FIBERS, "tasks", where_it_is(ALWAYS(test_tasks_all())));
   SECTION(PION_AIO_KQUEUE, "channels", g_in_words = pion_aio_test_words(1); test_chan_alone());
   SECTION(PION_AIO_KQUEUE, "channels in beds", test_chan_in_beds());
   SECTION(PION_AIO_KQUEUE, "fibers", ALWAYS(test_fibers()));

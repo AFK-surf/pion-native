@@ -175,7 +175,7 @@ What a task will return.
 pub fn Io::group[R](self : Io, body : (Option[Scope]) -> R) -> R
 ```
 
-Runs `body`, then waits for every task started in it. Hand `g` to functions as it is. It is `None` where there can be no group: the `Io` was shut down, has no memory or no descriptor left for one, or is a `Fake` without `w`. Then `start` and `concurrent` answer with an error, `async` and `all` run what they are given at once, and `cancel_group` cancels nothing.
+Runs `body`, then waits for every task started in it. Hand `g` to functions as it is. Pion's own `scope` opens no group: a task that is started with the `Scope` from there belongs to the innermost group around it, and without one `start` and `concurrent` answer `Invalid`. `g` is `None` where there can be no group: the `Io` was shut down, has no memory or no descriptor left for one, or is a `Fake` without `w`. Then `async` runs `f` at once, `cancel_group` cancels nothing, and `start` and `concurrent` answer with an error, also when there is room again: open another group.
 
 ### `Io::start`
 
@@ -437,7 +437,7 @@ pub fn Io::send(
 ) -> Result[Unit, IoError]
 ```
 
-Sends all of that part. Several tasks may send on one connection at once: each part goes out whole and in the order of the calls, and those that had to wait go out together. After `Canceled` or `TimedOut` the part may still arrive: either nothing of it was sent, or the rest goes out with the next part, in front of it, and which of the two is not told. When more than 1 MiB of it is left, nothing can be sent on this connection any more, and `Io::send` fails with `Os` (32). A `Batch` does not wait for these: send on a connection with one or the other.
+Sends all of that part. Several tasks may send on one connection at once: each part goes out whole and in the order of the calls, and those that had to wait go out together. After `Canceled` or `TimedOut` the part may still arrive: either nothing of it was sent, or the rest goes out with the next part, in front of it, and which of the two is not told. When more than 1 MiB of it is left, or there is no memory to keep it, nothing can be sent on this connection any more, and `Io::send` fails with `Os` (32). A `Batch` does not wait for these: send on a connection with one or the other.
 
 - **Errors**: `Invalid` (the part is empty or outside of `data`), `Closed`, `Canceled`, `TimedOut`, `Os` (32 or 104: the peer is gone; 32 also: nothing can be sent here any more; 105, only on macOS: the system had no memory for all of it, and nothing can be sent here any more).
 - **Buffer**: `data` stays yours. It is read before the call returns, never after.

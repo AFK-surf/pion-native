@@ -2855,6 +2855,7 @@ typedef struct reader {
     int no_wait; // 1 while `reader_next_sound(..., wait=0)` reads: `fix_vob_ac3` must not block on `feed`/`parts`
 #else
     int fast_video_probe; // 1 when caller already probed video metadata and wants `skip_frame=all` on MPEG-TS
+    int fast_video_used;  // 1 when `mpegts_find_stream_info` actually skipped video decoding on this open
 #endif
     // Where it went back for the sound the pictures of the stream `key_of` are left out until the keyframe that it chose:
     int passes;

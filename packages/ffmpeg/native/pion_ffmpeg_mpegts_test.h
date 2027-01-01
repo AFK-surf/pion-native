@@ -1,6 +1,14 @@
 // Tests for MPEG-TS of a high bit rate, whose sound begins behind 5 MB or whose last pictures begin more than 250 KB before its end:
 // included once in pion_ffmpeg_test.c. Uses only built-in LGPL encoders (`mpeg2video` + `aac`).
 
+#if defined(PION_FFMPEG_TESTING)
+extern void pion_ffmpeg_test_mpegts_counters(int *tail_scans, int *second_win, int *reopens);
+extern int pion_ffmpeg_test_mpegts_detect_stride(const uint8_t *buf, int len, int *stride_out, int *offset_out);
+extern int pion_ffmpeg_test_mpegts_scan_tail_buf(const uint8_t *buf, int64_t len, int pid, int64_t start_time, int64_t pkt_dur,
+                                                 int64_t *raw_dur_out);
+extern int pion_ffmpeg_test_mpegts_restore(const char *path, int *out_fields);
+#endif
+
 // Writes a valid MPEG-TS with `n_frames` 25 fps MPEG-2 frames (optionally with B-frames) and optional AAC audio:
 //   - `head_pad_frames` / `head_pad_bytes`: pads the first N video packets with legal MPEG-2 zero-byte stuffing so
 //     audio delayed until `audio_delay_frames` lands past FFmpeg's default 5 MB `probesize`.
@@ -599,8 +607,17 @@ static void test_mpegts_high_bitrate(void) {
         rewrite(m2ts, bdav, (size_t)(pkts * 192));
         free(bdav);
         free(bytes);
+#if defined(PION_FFMPEG_TESTING)
+        int tc = 0, sw = 0, ro = 0;
+        pion_ffmpeg_test_mpegts_counters(NULL, NULL, NULL);
+#endif
         int64_t r = reader(m2ts, 1, 1);
         CHECK(r > 0);
+#if defined(PION_FFMPEG_TESTING)
+        pion_ffmpeg_test_mpegts_counters(&tc, &sw, &ro);
+        EQ(tc, 1);
+        EQ(ro, 0);
+#endif
         char fmt[PION_FFMPEG_NAME_CAP] = {0};
         CHECK(pion_ffmpeg_reader_info(r, info, fmt) >= 2);
         CHECK(info[0] >= least && info[0] <= most);
@@ -620,6 +637,280 @@ static void test_mpegts_high_bitrate(void) {
         EQ(pion_ffmpeg_reader_close(r), 0);
         CHECK(unlink(m2ts) == 0);
     }
+
+#if defined(PION_FFMPEG_TESTING)
+    // 10. Direct unit checks on `mpegts_find_stream_info` field restoration, stride detection (188/192/204),
+    //     mid-stream resync, TEI skip, 60-second jump guard, and second tail-scan window expansion.
+    {
+        // 10a. `mpegts_find_stream_info` restores all decoder-derived fields from `was` on second open.
+        //      Use MPEG-4 in MPEG-TS whose parser leaves pix_fmt, video_delay, colour, SAR and field_order unset.
+        char mp4_ts[512];
+        at(mp4_ts, "hbr_restore_mp4.ts");
+        {
+            AVFormatContext *out = NULL;
+            CHECK(avformat_alloc_output_context2(&out, NULL, "mpegts", mp4_ts) >= 0 && out != NULL);
+            const AVCodec *vc = avcodec_find_encoder(AV_CODEC_ID_MPEG4);
+            CHECK(vc != NULL);
+            AVCodecContext *vctx = avcodec_alloc_context3(vc);
+            AVFrame *vf = av_frame_alloc();
+            AVPacket *pkt = av_packet_alloc();
+            CHECK(vctx != NULL && vf != NULL && pkt != NULL);
+            vctx->width = vf->width = 160;
+            vctx->height = vf->height = 120;
+            vctx->pix_fmt = AV_PIX_FMT_YUV420P;
+            vf->format = AV_PIX_FMT_YUV420P;
+            vctx->time_base = (AVRational){1, 25};
+            vctx->framerate = (AVRational){25, 1};
+            vctx->bit_rate = 200000;
+            vctx->thread_count = 1;
+            CHECK(avcodec_open2(vctx, vc, NULL) == 0 && av_frame_get_buffer(vf, 0) == 0);
+            AVStream *vst = avformat_new_stream(out, NULL);
+            CHECK(vst != NULL && avcodec_parameters_from_context(vst->codecpar, vctx) >= 0);
+            vst->time_base = (AVRational){1, 90000};
+            CHECK(avio_open(&out->pb, mp4_ts, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
+            for (int f = 0; f <= 8; f++) {
+                if (f < 8) {
+                    CHECK(av_frame_make_writable(vf) == 0);
+                    memset(vf->data[0], (f * 19) & 0xFF, (size_t)vf->linesize[0] * (size_t)vf->height);
+                    memset(vf->data[1], 128, (size_t)vf->linesize[1] * (size_t)(vf->height / 2));
+                    memset(vf->data[2], 128, (size_t)vf->linesize[2] * (size_t)(vf->height / 2));
+                    vf->pts = f;
+                }
+                CHECK(avcodec_send_frame(vctx, f < 8 ? vf : NULL) == 0);
+                while (avcodec_receive_packet(vctx, pkt) == 0) {
+                    pkt->stream_index = vst->index;
+                    av_packet_rescale_ts(pkt, vctx->time_base, vst->time_base);
+                    CHECK(av_interleaved_write_frame(out, pkt) == 0);
+                    av_packet_unref(pkt);
+                }
+            }
+            CHECK(av_write_trailer(out) == 0);
+            avio_closep(&out->pb);
+            av_packet_free(&pkt);
+            av_frame_free(&vf);
+            avcodec_free_context(&vctx);
+            avformat_free_context(out);
+        }
+        int restored[9] = {0};
+        EQ(pion_ffmpeg_test_mpegts_restore(mp4_ts, restored), 0);
+        EQ(restored[0], (int)AV_PIX_FMT_YUV422P);
+        EQ(restored[1], 3);
+        EQ(restored[2], (int)AVCOL_PRI_BT2020);
+        EQ(restored[3], (int)AVCOL_TRC_ARIB_STD_B67);
+        EQ(restored[4], (int)AVCOL_SPC_BT2020_NCL);
+        EQ(restored[5], (int)AVCOL_RANGE_JPEG);
+        EQ(restored[8], (int)AV_FIELD_BB);
+        CHECK(unlink(mp4_ts) == 0);
+
+        // Also test H.264 Annex-B TS without VUI SAR so `sample_aspect_ratio` stays unset on Pass 2
+        // and MUST be restored from `was` (mpeg4 VOL always advertises 1:1 SAR to its parser).
+        char h264_ts[512];
+        at(h264_ts, "hbr_restore_h264.ts");
+        {
+            uint8_t avcc[128] = {0};
+            int avcc_len = put_avcc(avcc);
+            int sps_len = avcc[7], pps_len = avcc[8 + sps_len + 2];
+            const uint8_t *sps = avcc + 8, *pps = avcc + 8 + sps_len + 3;
+            CHECK(8 + sps_len + 3 + pps_len == avcc_len);
+            AVFormatContext *out = NULL;
+            AVPacket *pkt = av_packet_alloc();
+            CHECK(pkt != NULL && avformat_alloc_output_context2(&out, NULL, "mpegts", h264_ts) >= 0 && out != NULL);
+            AVStream *vst = avformat_new_stream(out, NULL);
+            CHECK(vst != NULL);
+            vst->time_base = (AVRational){1, 90000};
+            vst->codecpar->codec_type = AVMEDIA_TYPE_VIDEO;
+            vst->codecpar->codec_id = AV_CODEC_ID_H264;
+            vst->codecpar->width = vst->codecpar->height = 16;
+            CHECK(avio_open(&out->pb, h264_ts, AVIO_FLAG_WRITE) >= 0 && avformat_write_header(out, NULL) >= 0);
+            for (int f = 0; f < 4; f++) {
+                bits_t idr = {{0, 0, 0, 1, 0x65}, 40};
+                put_ue(&idr, 0);
+                put_ue(&idr, 7);
+                put_ue(&idr, 0);
+                put_bits(&idr, 4, 0);
+                put_ue(&idr, (uint32_t)(f & 1));
+                put_bits(&idr, 4, 0);
+                put_bits(&idr, 2, 0);
+                put_ue(&idr, 0);
+                put_ue(&idr, 25);
+                idr.bits = (idr.bits + 7) / 8 * 8;
+                memset(idr.at + idr.bits / 8, 128, 384);
+                idr.bits += 384 * 8;
+                int idr_len = end_bits(&idr);
+                int total = 4 + sps_len + 4 + pps_len + idr_len;
+                CHECK(av_new_packet(pkt, total) >= 0);
+                uint8_t *q = pkt->data;
+                static const uint8_t sc[4] = {0, 0, 0, 1};
+                memcpy(q, sc, 4); q += 4;
+                memcpy(q, sps, (size_t)sps_len); q += sps_len;
+                memcpy(q, sc, 4); q += 4;
+                memcpy(q, pps, (size_t)pps_len); q += pps_len;
+                memcpy(q, idr.at, (size_t)idr_len);
+                pkt->stream_index = vst->index;
+                pkt->pts = pkt->dts = (int64_t)f * 3600;
+                pkt->flags = AV_PKT_FLAG_KEY;
+                CHECK(av_interleaved_write_frame(out, pkt) == 0);
+                av_packet_unref(pkt);
+            }
+            CHECK(av_write_trailer(out) == 0);
+            avio_closep(&out->pb);
+            av_packet_free(&pkt);
+            avformat_free_context(out);
+        }
+        memset(restored, 0, sizeof(restored));
+        EQ(pion_ffmpeg_test_mpegts_restore(h264_ts, restored), 0);
+        EQ(restored[0], (int)AV_PIX_FMT_YUV422P);
+        EQ(restored[1], 3);
+        EQ(restored[2], (int)AVCOL_PRI_BT2020);
+        EQ(restored[3], (int)AVCOL_TRC_ARIB_STD_B67);
+        EQ(restored[4], (int)AVCOL_SPC_BT2020_NCL);
+        EQ(restored[5], (int)AVCOL_RANGE_JPEG);
+        EQ(restored[6], 16);
+        EQ(restored[7], 9);
+        CHECK(unlink(h264_ts) == 0);
+
+        // 10b. Direct stride detection & tail-window scan tests on 188, 192, and 204-byte packets,
+        //      mid-stream sync loss resync, TEI skip, and the 60-second PTS jump guard.
+        int64_t len = 0;
+        uint8_t *ts = slurp(tail_only, &len);
+        CHECK(ts != NULL && len > 0 && len % 188 == 0);
+        const int64_t pkts = len / 188;
+
+        // Find the first video PTS of `tail_only` as `start_time`.
+        int64_t start_pts = AV_NOPTS_VALUE;
+        for (int64_t i = 0; i < pkts; i++) {
+            const uint8_t *p = ts + i * 188;
+            if (ts_pid(p) == 0x100 && (p[1] & 0x40) != 0 && (p[3] & 0x10) != 0) {
+                int off = 4 + ((p[3] & 0x20) != 0 ? 1 + p[4] : 0);
+                const uint8_t *pes = p + off, *t = pes + 9;
+                if (off + 14 <= 188 && pes[0] == 0 && pes[1] == 0 && pes[2] == 1 && (pes[7] & 0x80) != 0) {
+                    start_pts = ((int64_t)((t[0] >> 1) & 7) << 30) | (AV_RB16(t + 1) >> 1 << 15) | (AV_RB16(t + 3) >> 1);
+                    break;
+                }
+            }
+        }
+        CHECK(start_pts != AV_NOPTS_VALUE);
+
+        int stride = 0, offset = -1;
+        EQ(pion_ffmpeg_test_mpegts_detect_stride(ts, (int)FFMIN(len, 4096), &stride, &offset), 1);
+        EQ(stride, 188);
+        EQ(offset, 0);
+
+        int64_t dur188 = 0;
+        EQ(pion_ffmpeg_test_mpegts_scan_tail_buf(ts, len, 0x100, start_pts, 3600, &dur188), 1);
+        CHECK(dur188 >= 359000 && dur188 <= 362000); // ~4.0 s in 90 kHz ticks
+
+        // 192-byte M2TS buffer
+        uint8_t *b192 = malloc((size_t)(pkts * 192));
+        CHECK(b192 != NULL);
+        for (int64_t i = 0; i < pkts; i++) {
+            AV_WB32(b192 + i * 192, (uint32_t)i);
+            memcpy(b192 + i * 192 + 4, ts + i * 188, 188);
+        }
+        stride = 0;
+        offset = -1;
+        EQ(pion_ffmpeg_test_mpegts_detect_stride(b192, (int)FFMIN(pkts * 192, 4096), &stride, &offset), 1);
+        EQ(stride, 192);
+        EQ(offset, 4);
+        int64_t dur192 = 0;
+        EQ(pion_ffmpeg_test_mpegts_scan_tail_buf(b192, pkts * 192, 0x100, start_pts, 3600, &dur192), 1);
+        EQ(dur192, dur188);
+        free(b192);
+
+        // 204-byte TS buffer (188-byte TS + 16-byte Reed-Solomon trailer)
+        uint8_t *b204 = malloc((size_t)(pkts * 204));
+        CHECK(b204 != NULL);
+        for (int64_t i = 0; i < pkts; i++) {
+            memcpy(b204 + i * 204, ts + i * 188, 188);
+            memset(b204 + i * 204 + 188, 0xa5, 16);
+        }
+        stride = 0;
+        offset = -1;
+        EQ(pion_ffmpeg_test_mpegts_detect_stride(b204, (int)FFMIN(pkts * 204, 4096), &stride, &offset), 1);
+        EQ(stride, 204);
+        EQ(offset, 0);
+        int64_t dur204 = 0;
+        EQ(pion_ffmpeg_test_mpegts_scan_tail_buf(b204, pkts * 204, 0x100, start_pts, 3600, &dur204), 1);
+        EQ(dur204, dur188);
+        free(b204);
+
+        // Mid-stream sync loss: splice 13 garbage bytes just before the last video PUSI packet.
+        int64_t last_vpusi = -1;
+        for (int64_t i = pkts - 1; i >= 0; i--) {
+            const uint8_t *p = ts + i * 188;
+            if (ts_pid(p) == 0x100 && (p[1] & 0x40) != 0) {
+                last_vpusi = i;
+                break;
+            }
+        }
+        CHECK(last_vpusi > 10 && last_vpusi + 4 < pkts);
+        {
+            const int64_t cut = (last_vpusi - 4) * 188;
+            uint8_t *spliced = malloc((size_t)(len + 13));
+            CHECK(spliced != NULL);
+            memcpy(spliced, ts, (size_t)cut);
+            memset(spliced + cut, 0x5a, 13);
+            memcpy(spliced + cut + 13, ts + cut, (size_t)(len - cut));
+            int64_t dur_resync = 0;
+            EQ(pion_ffmpeg_test_mpegts_scan_tail_buf(spliced, len + 13, 0x100, start_pts, 3600, &dur_resync), 1);
+            EQ(dur_resync, dur188);
+            free(spliced);
+        }
+
+        // Transport Error Indicator (0x80) on a corrupted packet with +5 s PTS must be skipped.
+        {
+            uint8_t *tei = malloc((size_t)len);
+            CHECK(tei != NULL);
+            memcpy(tei, ts, (size_t)len);
+            move_pts(tei, len, 0x100, 1, 5 * 90000);
+            tei[last_vpusi * 188 + 1] |= 0x80;
+            int64_t dur_tei = 0;
+            EQ(pion_ffmpeg_test_mpegts_scan_tail_buf(tei, len, 0x100, start_pts, 3600, &dur_tei), 1);
+            CHECK(dur_tei <= dur188);
+            free(tei);
+        }
+
+        // 60-second rule: +90 s jump on last video PUSI is rejected; +30 s jump is accepted.
+        {
+            uint8_t *j90 = malloc((size_t)len);
+            CHECK(j90 != NULL);
+            memcpy(j90, ts, (size_t)len);
+            move_pts(j90, len, 0x100, 1, 90 * 90000);
+            int64_t dur_j90 = 0;
+            EQ(pion_ffmpeg_test_mpegts_scan_tail_buf(j90, len, 0x100, start_pts, 3600, &dur_j90), 1);
+            CHECK(dur_j90 <= dur188);
+            free(j90);
+
+            uint8_t *j30 = malloc((size_t)len);
+            CHECK(j30 != NULL);
+            memcpy(j30, ts, (size_t)len);
+            move_pts(j30, len, 0x100, 1, 30 * 90000);
+            int64_t dur_j30 = 0;
+            EQ(pion_ffmpeg_test_mpegts_scan_tail_buf(j30, len, 0x100, start_pts, 3600, &dur_j30), 1);
+            CHECK(dur_j30 >= dur188 + 29 * 90000);
+            free(j30);
+        }
+        free(ts);
+
+        // 10c. Second scan window: pad the last video packet to 2.5 MB while tiny AAC packets continue
+        //      to EOF so `back = 4 MiB` misses video in `back / 2 = 2 MiB` and expands to full `back`.
+        if (ts_looks_back()) {
+            char win2[512];
+            at(win2, "hbr_win2.ts");
+            make_high_bitrate_ts(win2, 100, 0, 1, 0, 100, 0, 0, 1, 2600000, 0, 0);
+            int tc = 0, sw = 0, ro = 0;
+            pion_ffmpeg_test_mpegts_counters(NULL, NULL, NULL);
+            read_ts_ends(win2, say_input(1, 1, ""), info, lasts, 2);
+            pion_ffmpeg_test_mpegts_counters(&tc, &sw, &ro);
+            EQ(tc, 1);
+            EQ(sw, 1);
+            EQ(ro, 0);
+            CHECK(info[0] >= least && info[0] <= most);
+            CHECK(lasts[0] >= least && lasts[0] <= most);
+            CHECK(unlink(win2) == 0);
+        }
+    }
+#endif
 
     CHECK(unlink(film) == 0 && unlink(late) == 0 && unlink(tail_only) == 0 && unlink(vonly) == 0 &&
           unlink(part_a) == 0 && unlink(part_b) == 0 && unlink(reset_ts) == 0);

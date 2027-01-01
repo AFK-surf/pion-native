@@ -4,7 +4,7 @@
 import { COPY, CUT_SHORT, FfmpegError, FRAME_COUNT, NO_MEMORY, NO_PICTURE, NO_SOUND, STEP } from './ffmpeg.js';
 import { bridgeRangeMatches, browserError, colorSpaceOf, isMadeRgb, isShortOfBlue, matrixOf, normalizeBridgeChunk, RGB, videoSpsInfo, Decoder, decoderFor, encoderFor, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder, simplerEncoder } from './codecs.js';
 import { STALL_QUEUE, STALL_TICK_MS, StallWatch } from './stall.js';
-import { AUDIO_BIT_RATE, audioFilters, coversAt, CUT_NEAR_US, cutWindow, framesUntil, jobCovers, jobParts, jobViews, layered, lengthUs, mpeg4Rate, OTHER_PRIMARIES, outputRate, overlayLayout, SOUND_RATE, surfaceReadSize, videoBitRate, videoFilters } from './edit.js';
+import { AUDIO_BIT_RATE, audioFilters, coversAt, CUT_NEAR_US, cutWindow, framesUntil, jobCovers, jobParts, jobViews, keepsPixels, layered, lengthUs, mpeg4Rate, OTHER_PRIMARIES, outputRate, overlayLayout, SOUND_RATE, surfaceReadSize, videoBitRate, videoFilters } from './edit.js';
 import { AHEAD_US, ENOUGH } from './pace.js';
 import { cardFor, ExportCard, isFirefox, isWebKit } from './card.js';
 import { framesOf, Timeline } from './timeline.js';
@@ -1999,7 +1999,10 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
   const audioInfo = hasOutSound ? soundEncoder : null;
   const usedInputs = stream === null ? [] : [...new Set(edit.parts.map((part) => ofPart(part)))].map((i) => inputs[i]);
   const outMatrix = joined || size.height >= 720 ? 1 : 6;
-  const canGpu = stream !== null && encoder !== null && prefer.draw !== 'ffmpeg' && !isFirefox() && !layered(edit) && totalFrames > 0
+  // Unscaled exports stay on FFmpeg filters to preserve 4:2:0 chroma sharpness on fine coloured text;
+  // GPU export runs when at least one part scales, tilts, zooms, or blurs behind (or `prefer.draw === 'card'`).
+  const needsResample = stream !== null && edit.parts.some((part) => !keepsPixels(inputs[ofPart(part)].stream, edit, part, size));
+  const canGpu = stream !== null && encoder !== null && prefer.draw !== 'ffmpeg' && (needsResample || prefer.draw === 'card') && !isFirefox() && !layered(edit) && totalFrames > 0
     && usedInputs.every((one) => one.decoder !== null && !one.stream.hdr && !one.stream.isSquashed
       && (joined || (one.stream.primaries ?? 2) !== 12) && cardFor(one.stream, prefer) !== null);
   const gpuCard = canGpu ? cardFor(usedInputs[0].stream, prefer) : null;
@@ -2072,7 +2075,7 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
     });
   };
   // GPU double-PBO export state: overlap GPU draw+pack of run N with CPU readback+encode of run N-1.
-  const gpuColorSpace = gpu !== null ? spaceOf(outMatrix) : null;
+  const gpuColorSpace = gpu !== null ? spaceOf(outMatrix, joined ? undefined : stream.primaries) : null;
   const frameDurUs = Math.round(1e6 / fps);
   let activeStretch = null; // { part, next, until, light, view, times, rendered }
   let pboPending = null; // { idx, from, to }
@@ -2252,6 +2255,7 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
         }
         pump.check();
         audioPipe?.soundEncoder?.check();
+        if (gpu !== null && encodedCount !== totalFrames) throw browserError('draw', new Error(`encoded ${encodedCount} of ${totalFrames} frames`));
         // Before it is asked whether there is any picture at all: an encoder that gave none is no decoder that did.
         if (enc === null || (receivedCount === encodedCount && pendingFrames.size === 0 && packets.length === 0)) return;
         const missing = [...pendingFrames].slice(0, 8).join(',');

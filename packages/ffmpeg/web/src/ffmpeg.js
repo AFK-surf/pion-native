@@ -19,6 +19,7 @@ const IO_ERROR = -29;
 const READER_CELLS = 32; // of numbers for a reader; the core checks that it takes no more
 const MOST_WAITING = 2; // pictures, of 12 MB each where the file is 4K
 export const COPY = { NONE: 0, PICTURES: 1, ALL: 2, PARTS: 3, SMART_VIDEO: 4 };
+const ENCODE_DRAWN = 4; // bit in JCFG_ENCODE: caller draws video frames on GPU outside FFmpeg filters
 export const CUT = { OK: 0, NO: 1, HIDDEN: 2, LATE: 3, TIMES: 4 };
 
 export class FfmpegError extends Error {
@@ -193,7 +194,7 @@ export class Ffmpeg {
     const files = target ? [...opened, target] : opened;
     const [first, ...others] = opened.map((file) => file.path);
     const work = jobWork([first, target?.path ?? '', o.videoFilters, o.audioFilters, ...others], o.parts);
-    const encodeOutside = Number(o.encodeOutside) | (o.encodeOutside && o.drawOutside ? 4 : 0);
+    const encodeOutside = Number(o.encodeOutside) | (o.encodeOutside && o.drawOutside ? ENCODE_DRAWN : 0);
     const cfg = [
       Number(inputs[0].decodeOutside), encodeOutside, Number(o.video), Number(o.audio),
       o.width, o.height, o.fpsNum, o.fpsDen, o.videoBitRate, o.audioBitRate, o.threads ?? 1, o.copy ?? COPY.NONE, o.joined ? inputs.length : 0,

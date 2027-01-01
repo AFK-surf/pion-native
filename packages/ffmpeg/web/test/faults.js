@@ -151,18 +151,63 @@ if (typeof OffscreenCanvasRenderingContext2D !== 'undefined') {
 }
 
 // `no-room`: the graphics card has no memory for a picture that it is to draw into, which has nothing in it then.
+// `gl-oom`: `{ on: 'upload' | 'draw' | 'readPixels' | 'readBack', after }`: injects `OUT_OF_MEMORY` without losing context.
+// `gl-throw-upload`: `{ after }`: throws an `OperationError` on the `after`-th VideoFrame upload in `texImage2D`.
+// `hardware-card`: masks software WebGL renderer caveats so `prefer: {}` tests default GPU routing on SwiftShader CI.
+if (typeof OffscreenCanvas !== 'undefined') {
+  const { getContext } = OffscreenCanvas.prototype;
+  OffscreenCanvas.prototype.getContext = function (kind, opts) {
+    if (armed.has('hardware-card') && kind === 'webgl2' && opts?.failIfMajorPerformanceCaveat) {
+      return getContext.call(this, kind, { ...opts, failIfMajorPerformanceCaveat: false });
+    }
+    return getContext.call(this, kind, opts);
+  };
+}
 if (typeof WebGL2RenderingContext !== 'undefined') {
-  const { texImage2D, getError } = WebGL2RenderingContext.prototype;
+  const { texImage2D, drawArrays, readPixels, getBufferSubData, getError, getParameter } = WebGL2RenderingContext.prototype;
   let isFull = false;
+  const hitOom = (where) => {
+    const fault = armed.get('gl-oom');
+    if (fault === undefined || fault.on !== where || fault.after-- > 0) return false;
+    take('gl-oom');
+    isFull = true;
+    return true;
+  };
   Object.assign(WebGL2RenderingContext.prototype, {
     texImage2D(...args) {
+      const src = args[args.length - 1];
+      const isFrame = typeof VideoFrame !== 'undefined' && src instanceof VideoFrame;
+      if (isFrame) {
+        const up = armed.get('gl-throw-upload');
+        if (up !== undefined && up.after-- <= 0) {
+          take('gl-throw-upload');
+          throw new DOMException('The picture could not be taken.', 'OperationError');
+        }
+        if (hitOom('upload')) return;
+      }
       if (args[2] === this.RGBA8 && args[8] === null && take('no-room')) isFull = true;
       else texImage2D.apply(this, args);
+    },
+    drawArrays(...args) {
+      if (hitOom('draw')) return;
+      return drawArrays.apply(this, args);
+    },
+    readPixels(...args) {
+      if (hitOom('readPixels')) return;
+      return readPixels.apply(this, args);
+    },
+    getBufferSubData(...args) {
+      if (hitOom('readBack')) return;
+      return getBufferSubData.apply(this, args);
     },
     getError() {
       const error = isFull ? this.OUT_OF_MEMORY : getError.call(this);
       isFull = false;
       return error;
+    },
+    getParameter(p) {
+      if (armed.has('hardware-card') && (p === this.RENDERER || p === 0x9246)) return 'Test GPU';
+      return getParameter.call(this, p);
     },
   });
 }

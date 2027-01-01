@@ -121,8 +121,7 @@ int32_t pion_ffmpeg_web_reader_video(int64_t reader, int64_t cut_end_us, int64_t
 
 // Job configuration cells.
 #define PION_FFMPEG_JCFG_DECODE    0 // 1: the caller decodes the video, 0: FFmpeg
-#define PION_FFMPEG_JCFG_ENCODE    1 // bits 0..1: 1 caller encodes (default matrix), 2 BT.601, 3 BT.709, 0 FFmpeg; bit 2 (4): caller draws frames
-#define PION_FFMPEG_JCFG_DRAW_OUTSIDE 4
+#define PION_FFMPEG_JCFG_ENCODE    1 // bits 0..1: 1 caller encodes (default matrix), 2 BT.601, 3 BT.709, 0 FFmpeg; bit 2: PION_FFMPEG_ENCODE_DRAWN
 #define PION_FFMPEG_JCFG_VIDEO     2 // take the video / the sound, where the input has them
 #define PION_FFMPEG_JCFG_AUDIO     3
 #define PION_FFMPEG_JCFG_WIDTH     4 // of the output; the video filters must end in this size
@@ -140,6 +139,7 @@ int32_t pion_ffmpeg_web_reader_video(int64_t reader, int64_t cut_end_us, int64_t
 #define PION_FFMPEG_JCFG_AUDIO_PADDING 16 // initial encoder priming samples (in 48 kHz ticks) when JCFG_ENCODE_AUDIO is 1
 #define PION_FFMPEG_JCFG_CELLS         17
 
+#define PION_FFMPEG_ENCODE_DRAWN         4 // bit flag in JCFG_ENCODE: caller draws video frames on GPU outside FFmpeg filters
 #define PION_FFMPEG_JOB_COPY_PICTURES    1
 #define PION_FFMPEG_JOB_COPY_ALL         2
 #define PION_FFMPEG_JOB_COPY_PARTS       3

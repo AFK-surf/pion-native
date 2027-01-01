@@ -1,5 +1,6 @@
-// Pictures of the browser's decoder made on the graphics card, as FFmpeg's filters would make them: nothing is copied
-// into FFmpeg's memory nor read back. What is to be done to them, and with which numbers, says edit.js for both.
+// Pictures of the browser's decoder made on the graphics card, as FFmpeg's filters would make them: preview and playback
+// never copy into FFmpeg's memory, and ExportCard packs studio-range I420 via PBOs for WebCodecs VideoEncoder. What is to
+// be done to them, and with which numbers, says edit.js for both.
 
 import { isMadeRgb, matrixOf } from './codecs.js';
 import { BEFORE_SMALL, BEHIND, colourTables, cubicOf, frameStartUs, overlayLayout, placeBehind, placeOf } from './edit.js';
@@ -151,19 +152,55 @@ void main() {
   result = vec4(rgb, 1.0);
 }`;
 
-// Composites a premultiplied overlay texture onto a top-down RGBA8 target.
+// Composites a premultiplied overlay texture onto a top-down RGBA8 target. Moving or scaled overlays integrate each
+// source texel with the exact curve of `overlay_until` / `overlay_line` in `native/pion_ffmpeg_web_overlay.h` so
+// edges move smoothly without snapping to whole pixels and shrinking images retain fine detail.
 const OVERLAY = `#version 300 es
 precision highp float;
+precision highp int;
 out vec4 result;
 uniform sampler2D picture;
 uniform vec4 rect;
 uniform float share;
+uniform bool isWhole;
+
+float overlayUntil(float x) {
+  float beyond = abs(x) - 0.5;
+  if (beyond <= 0.0) return 0.5 + x;
+  float reach = beyond < 1.0 ? 1.0 + 0.4 * beyond * (1.0 - beyond) : 1.0;
+  return x > 0.0 ? reach : 1.0 - reach;
+}
+
+float overlayWeight(float from, float each, float apart) {
+  return 0.5 * (
+    overlayUntil((from + 1.0 - apart) / each) + overlayUntil((from + 1.0 + apart) / each) -
+    overlayUntil((from - apart) / each) - overlayUntil((from + apart) / each)
+  );
+}
 
 void main() {
-  vec2 uv = (gl_FragCoord.xy - rect.xy) / rect.zw;
-  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) discard;
-  vec4 c = texture(picture, uv);
-  result = vec4(c.rgb * share, c.a * share);
+  if (isWhole) {
+    result = texelFetch(picture, ivec2(gl_FragCoord.xy - rect.xy), 0) * share;
+    return;
+  }
+  vec2 texSize = vec2(textureSize(picture, 0));
+  vec2 each = texSize / rect.zw;
+  vec2 apart = max(vec2(0.0), 1.0 - each) * 0.5;
+  vec2 middle = (gl_FragCoord.xy - rect.xy) * each;
+  vec2 reach = 1.5 * max(vec2(1.0), each);
+  ivec2 first = max(ivec2(floor(middle - reach)), ivec2(0));
+  ivec2 last = min(ivec2(ceil(middle + reach)), ivec2(texSize) - 1);
+  vec4 sum = vec4(0.0);
+  for (int y = first.y; y <= last.y; y++) {
+    vec4 row = vec4(0.0);
+    for (int x = first.x; x <= last.x; x++) {
+      row += overlayWeight(float(x) - middle.x, each.x, apart.x) * texelFetch(picture, ivec2(x, y), 0);
+    }
+    sum += overlayWeight(float(y) - middle.y, each.y, apart.y) * row;
+  }
+  vec4 clamped = clamp(sum, 0.0, 1.0);
+  clamped.rgb = min(clamped.rgb, vec3(clamped.a));
+  result = clamped * share;
 }`;
 
 // Packs a top-down RGBA8 image (W x H, both even) into planar studio-range I420 bytes inside an RGBA8 FBO.
@@ -189,6 +226,11 @@ vec3 sample2x2(int cx, int cy) {
     texelFetch(picture, ivec2(x, y + 1), 0).rgb +
     texelFetch(picture, ivec2(x + 1, y + 1), 0).rgb
   );
+}
+
+vec3 chromaSample(int linearIdx, int halfW) {
+  int cy = linearIdx / halfW;
+  return sample2x2(linearIdx - cy * halfW, cy);
 }
 
 float byteAt(int idx, int W, int H) {
@@ -232,9 +274,11 @@ void main() {
     int cRow = isV ? rel - quarterH : rel;
     int halfW = W >> 1;
     int lin = cRow * W + p.x * 4;
-    int cy = lin / halfW;
-    int cx = lin - cy * halfW;
-    vec3 c0 = sample2x2(cx, cy), c1 = sample2x2(cx + 1, cy), c2 = sample2x2(cx + 2, cy), c3 = sample2x2(cx + 3, cy);
+    // When W % 8 == 4, a chroma row has (W / 2) % 4 == 2 bytes and wraps mid-texel.
+    vec3 c0 = chromaSample(lin, halfW);
+    vec3 c1 = chromaSample(lin + 1, halfW);
+    vec3 c2 = chromaSample(lin + 2, halfW);
+    vec3 c3 = chromaSample(lin + 3, halfW);
     result = isV ? vec4(cr(c0), cr(c1), cr(c2), cr(c3)) : vec4(cb(c0), cb(c1), cb(c2), cb(c3));
     return;
   }
@@ -754,7 +798,7 @@ class ExportTools {
     gl.useProgram(this.sep);
     gl.uniform1i(this.sepAt.tables, 1);
     this.overlay = card.link(OVERLAY);
-    this.overlayAt = card.places(this.overlay, ['rect', 'share']);
+    this.overlayAt = card.places(this.overlay, ['rect', 'share', 'isWhole']);
     this.pack = card.link(PACK_I420);
     this.packAt = card.places(this.pack, ['outSize', 'packWidth', 'aligned4', 'yRow', 'uRow', 'vRow']);
     gl.useProgram(card.program);
@@ -868,10 +912,16 @@ export class ExportCard {
     if (error !== gl.NO_ERROR) throw cardError(`WebGL ${error}`);
   }
 
-  /** Uploads a browser-decoded VideoFrame; rejects software-converted RGB so FFmpeg handles libyuv blue quirks. */
+  /** Uploads a browser-decoded VideoFrame; rejects software RGB and software 10/12-bit YUV (libyuv short-blue) and wraps upload errors for FFmpeg fallback. */
   load(frame, stream) {
     if (isMadeRgb(frame, stream)) throw cardError('RGB decoder output');
-    this.painter.load(frame, stream);
+    if (/P1[02]$/.test(frame.format ?? '')) throw cardError(`high-bit-depth software frame ${frame.format}`);
+    try {
+      this.painter.load(frame, stream);
+    } catch (error) {
+      this.card.check();
+      throw error?.outside ? error : cardError(error?.message ?? String(error));
+    }
   }
 
   /** Advances active overlays and their pose cursors to frame `number`, freeing textures of expired overlays. */
@@ -1090,18 +1140,20 @@ export class ExportCard {
         const share = Math.round(o.layout.poses[off + 1] * 256) / 256;
         if (share <= 0 || o.texture === null) continue;
         const [x, y, w, h] = [o.layout.poses[off + 2], o.layout.poses[off + 3], o.layout.poses[off + 4], o.layout.poses[off + 5]];
-        const sx = Math.max(0, Math.floor(x));
-        const sy = Math.max(0, Math.floor(y));
-        const ex = Math.min(W, Math.ceil(x + w));
-        const ey = Math.min(H, Math.ceil(y + h));
-        if (ex <= sx || ey <= sy) continue;
+        if (w < 0.5 || h < 0.5) continue;
         const isWhole = w === o.layout.width && h === o.layout.height && x === Math.floor(x) && y === Math.floor(y);
+        const marginX = isWhole ? 0 : Math.ceil(1.5 * Math.max(1, w / o.layout.width) + 0.5);
+        const marginY = isWhole ? 0 : Math.ceil(1.5 * Math.max(1, h / o.layout.height) + 0.5);
+        const sx = Math.max(0, Math.floor(x) - marginX);
+        const sy = Math.max(0, Math.floor(y) - marginY);
+        const ex = Math.min(W, Math.ceil(x + w) + marginX);
+        const ey = Math.min(H, Math.ceil(y + h) + marginY);
+        if (ex <= sx || ey <= sy) continue;
         gl.bindTexture(gl.TEXTURE_2D, o.texture);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, isWhole ? gl.NEAREST : gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, isWhole ? gl.NEAREST : gl.LINEAR);
         gl.scissor(sx, sy, ex - sx, ey - sy);
         gl.uniform4f(tools.overlayAt.rect, x, y, w, h);
         gl.uniform1f(tools.overlayAt.share, share);
+        gl.uniform1i(tools.overlayAt.isWhole, isWhole ? 1 : 0);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
       }
       gl.disable(gl.SCISSOR_TEST);
@@ -1132,14 +1184,16 @@ export class ExportCard {
     card.check();
   }
 
-  /** Completes the PBO readback for `pboIdx` into the reusable I420 view. */
+  /** Completes the PBO readback for `pboIdx` into the reusable I420 view; checks `getError()` so non-context-loss OOM falls back instead of repeating stale pixels. */
   readPbo(pboIdx) {
     const { card } = this;
     const { gl } = card;
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, this.pbos[pboIdx]);
     gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, this.buf);
+    const error = gl.getError();
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
     card.check();
+    if (error !== gl.NO_ERROR) throw cardError(`WebGL ${error}`);
     return this.buf.subarray(0, this.totalBytes);
   }
 

@@ -5123,3 +5123,110 @@ test('high-bitrate MPEG-TS keeps late audio beyond 5 MB and trailing video frame
   const trimInfo = await streams(trimPath);
   assert.ok(trimInfo.audio, 'trimmed late TS: output must contain an audio stream');
 });
+
+test('media.plan() caches copy plan for matching export() and invalidates on edit changes', async () => {
+  const fn = 'plan-cache-check.mp4';
+  await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=25:duration=2',
+    '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-g', '25',
+    '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', at(fn),
+  );
+  const r = await page.run(async (file) => {
+    const own = faulty();
+    try {
+      const countsOf = () => new Promise((resolve) => {
+        const w = own.exporter.worker;
+        const onMsg = (ev) => {
+          if (ev.data?.fault === 'counts') {
+            w.removeEventListener('message', onMsg);
+            resolve(ev.data);
+          }
+        };
+        w.addEventListener('message', onMsg);
+        own.fail('exporter', { fault: 'counts' });
+      });
+      const media = await own.open(await bytes(file));
+      try {
+        const p = await media.plan();
+        const beforeHit = await countsOf();
+        const res1 = await media.export({}, { sink: 'memory' });
+        const afterHit = await countsOf();
+        await res1.release();
+
+        // Changing edit without calling plan() must miss cache and re-plan cleanly.
+        const res2 = await media.export({ parts: [{ startUs: 0, endUs: 1_000_000 }] }, { sink: 'memory' });
+        const afterMiss = await countsOf();
+        await res2.release();
+
+        return {
+          planPossible: p.copy.possible,
+          hitReaders: afterHit.readers - beforeHit.readers,
+          missReaders: afterMiss.readers - afterHit.readers,
+          res1: { copied: res1.copied, sound: res1.sound, lengthUs: res1.lengthUs },
+          res2: { copied: res2.copied, sound: res2.sound, lengthUs: res2.lengthUs },
+        };
+      } finally {
+        await media.close();
+      }
+    } finally {
+      own.close();
+    }
+  }, fn);
+  assert.equal(r.planPossible, true);
+  assert.equal(r.hitReaders, 0, 'matching export after plan must reuse cached copy plan without opening exporter readers');
+  assert.ok(r.missReaders > 0, 'modified edit without re-planning must miss cache and re-plan');
+  assert.deepEqual([r.res1.copied, r.res1.sound], [true, 'copy']);
+  assert.equal(r.res2.copied, true);
+  assert.ok(r.res2.lengthUs >= 950_000 && r.res2.lengthUs <= 1_100_000, `trimmed lengthUs=${r.res2.lengthUs}`);
+});
+
+test('fast MPEG-TS SPS probe preserves BT.709 full-range colours, non-square SAR, and interlaced fallback', async () => {
+  await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=30:duration=2',
+    '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=2',
+    '-vf', 'setsar=4/3',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuvj420p',
+    '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'pc', '-bf', '2',
+    '-c:a', 'aac', '-b:a', '128k', '-f', 'mpegts', at('ts-bt709-sar.ts'),
+  );
+  await ffmpeg(
+    '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=25:duration=1.5',
+    '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=1.5',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-flags', '+ilme+ildct',
+    '-c:a', 'aac', '-b:a', '128k', '-f', 'mpegts', at('ts-interlaced.ts'),
+  );
+  for (const name of ['ts-bt709-sar.ts', 'ts-interlaced.ts']) {
+    const r = await page.run(async (file) => {
+      const media = await load(file);
+      try {
+        const res = await media.export({}, { sink: 'memory' });
+        const b64 = await new Promise((resolve) => {
+          const fr = new FileReader();
+          fr.onload = () => resolve(fr.result.slice(fr.result.indexOf(',') + 1));
+          fr.readAsDataURL(res.file);
+        });
+        await res.release();
+        return { copied: res.copied, sound: res.sound, fellBack: res.fellBack, b64 };
+      } finally {
+        await media.close();
+      }
+    }, name);
+    assert.deepEqual([r.copied, r.sound, r.fellBack], [true, 'copy', null], `${name} copy`);
+    const outPath = at(`out-${name}.mp4`);
+    await writeFile(outPath, Buffer.from(r.b64, 'base64'));
+    const { stderr } = await ffmpeg('-xerror', '-i', outPath, '-f', 'null', '-');
+    assert.equal(stderr.toString(), '', `${name} ffmpeg -xerror`);
+    if (name === 'ts-bt709-sar.ts') {
+      const { stdout } = await run('ffprobe', [
+        '-v', 'error', '-select_streams', 'v:0',
+        '-show_entries', 'stream=pix_fmt,color_space,color_primaries,color_transfer,color_range,sample_aspect_ratio',
+        '-of', 'json', outPath,
+      ]);
+      const st = JSON.parse(stdout.toString()).streams[0];
+      assert.equal(st.color_space, 'bt709');
+      assert.equal(st.color_range, 'pc');
+      assert.equal(st.sample_aspect_ratio, '4:3');
+    }
+  }
+});

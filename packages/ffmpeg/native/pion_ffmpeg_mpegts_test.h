@@ -581,6 +581,46 @@ static void test_mpegts_high_bitrate(void) {
         free(bytes);
     }
 
+    // 9. 192-byte M2TS (4-byte BDAV header + 188-byte TS packet) of `tail_only`: tail scan detects
+    //    stride 192, reports the full ~4 s duration, and restores `pb` so all 100 frames decode cleanly.
+    if (ts_looks_back()) {
+        char m2ts[512];
+        at(m2ts, "hbr_tail.m2ts");
+        int64_t len = 0;
+        uint8_t *bytes = slurp(tail_only, &len);
+        CHECK(bytes != NULL && len > 0 && len % 188 == 0);
+        const int64_t pkts = len / 188;
+        uint8_t *bdav = malloc((size_t)(pkts * 192));
+        CHECK(bdav != NULL);
+        for (int64_t i = 0; i < pkts; i++) {
+            AV_WB32(bdav + i * 192, (uint32_t)(i * 100));
+            memcpy(bdav + i * 192 + 4, bytes + i * 188, 188);
+        }
+        rewrite(m2ts, bdav, (size_t)(pkts * 192));
+        free(bdav);
+        free(bytes);
+        int64_t r = reader(m2ts, 1, 1);
+        CHECK(r > 0);
+        char fmt[PION_FFMPEG_NAME_CAP] = {0};
+        CHECK(pion_ffmpeg_reader_info(r, info, fmt) >= 2);
+        CHECK(info[0] >= least && info[0] <= most);
+        int pictures = 0;
+        for (;;) {
+            uint8_t *data = NULL;
+            int64_t frame[16] = {0};
+            const int64_t rc = pion_ffmpeg_reader_next(r, &data, frame);
+            pion_ffmpeg_free(data);
+            if (rc == 0) {
+                break;
+            }
+            CHECK(rc > 0);
+            pictures += frame[0] == PION_FFMPEG_KIND_VIDEO;
+        }
+        EQ(pictures, 100);
+        EQ(pion_ffmpeg_reader_close(r), 0);
+        CHECK(unlink(m2ts) == 0);
+    }
+
     CHECK(unlink(film) == 0 && unlink(late) == 0 && unlink(tail_only) == 0 && unlink(vonly) == 0 &&
           unlink(part_a) == 0 && unlink(part_b) == 0 && unlink(reset_ts) == 0);
 }

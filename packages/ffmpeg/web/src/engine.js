@@ -319,6 +319,7 @@ class Media {
     this._denoiseJob = null;
     this._denoisedLoudness = undefined;
     this._denoisedLoudnessPending = null;
+    this._lastCopyPlan = null;
     const video = info.video === null ? null : info.streams[info.video];
     const audio = info.audio === null ? null : info.streams[info.audio];
     this.stream = video;
@@ -512,6 +513,7 @@ class Media {
           if (signal.aborted) throw cancelled();
           if (file) {
             this._denoisedBlob = file;
+            this._lastCopyPlan = null;
             for (const fn of job.listeners) fn(1);
             return file;
           }
@@ -559,6 +561,7 @@ class Media {
           await place?.letGo();
         }
         this._denoisedBlob = result.blob;
+        this._lastCopyPlan = null;
         return result.blob;
       })().catch((error) => {
         if (this.engine.closed) throw closed('engine');
@@ -786,7 +789,8 @@ class Media {
     const ownSound = this.hasSound(all);
     const hasSound = others.length > 0 || ownSound;
     const length = lengthUs(all);
-    const { _probeCache, _encoderMemory, ...how } = await this.ask('plan', { edit: this.given(edit), size, format, sound: ownSound, sounds: others, overlays: places, copy, probeCache: this.engine.probeCache, encoderMemory: this.engine.encoderMemory });
+    const { _copyPlan, _probeCache, _encoderMemory, ...how } = await this.ask('plan', { edit: this.given(edit), size, format, sound: ownSound, sounds: others, overlays: places, copy, probeCache: this.engine.probeCache, encoderMemory: this.engine.encoderMemory });
+    this._lastCopyPlan = _copyPlan ?? null;
     if (_probeCache) Object.assign(this.engine.probeCache, _probeCache);
     this.engine.mergeEncoderMemory(_encoderMemory);
     const video = this.stream ? videoBitRate(size, how.encodedBy === 'browser') : 0;
@@ -984,7 +988,7 @@ class Media {
         engine.screen.tell('rest', { keepGpu: true });
       }
       const rawResult = await engine.exporter.call('export', {
-        file: this.fileFor(all), edit: this.given(edit), size, format, copy, sound: format !== 'gif' && this.hasSound(all), sounds: readySounds, overlays, handle, target: place?.target, sink, compact: engine.compact, probeCache: engine.probeCache, soundCalibration: engine.soundCalibration, encoderMemory: engine.encoderMemory,
+        file: this.fileFor(all), edit: this.given(edit), size, format, copy, sound: format !== 'gif' && this.hasSound(all), sounds: readySounds, overlays, handle, target: place?.target, sink, compact: engine.compact, cachedCopyPlan: this._lastCopyPlan, probeCache: engine.probeCache, soundCalibration: engine.soundCalibration, encoderMemory: engine.encoderMemory,
       }, {
         onProgress: emitProgress && denoiseShare > 0
           ? (info) => emitProgress({ ...info, progress: denoiseShare + (info.progress ?? 0) * (1 - denoiseShare) })
@@ -1023,6 +1027,7 @@ class Media {
 
   /** Ends what is made of the file, but not an export. */
   close() {
+    this._lastCopyPlan = null;
     this.asked?.abort();
     const { playing } = this.engine;
     if (playing?.media.uses(this, playing.edit) || playing?.takingOver?.media.uses(this, playing.takingOver.edit)) playing.stop();
@@ -1059,6 +1064,7 @@ class Reel extends Media {
     this.files.set(number, media);
     this.durationUs[number] = media.durationUs;
     this.stream ??= media.stream;
+    this._lastCopyPlan = null;
   }
 
   get file() {

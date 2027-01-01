@@ -97,7 +97,7 @@ export class Preview {
 
   /** From when until when the picture is on screen in the file that is there `atUs`, see `Reader.stayAt`. */
   stayAt(atUs) {
-    this.reader ??= this.ff.openReader(this.blob, { video: false, audio: false });
+    this.reader ??= this.ff.openReader(this.blob, { video: false, audio: false, probeVideo: false });
     return this.reader.stayAt(this.info.video, atUs);
   }
 

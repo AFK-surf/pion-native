@@ -153,7 +153,7 @@ export class Ffmpeg {
   }
 
   openReader(blob, options = {}) {
-    const o = { video: true, audio: true, width: 0, height: 0, sampleRate: 0, channels: 0, threads: 1, upright: false, float: false, ...options };
+    const o = { video: true, audio: true, width: 0, height: 0, sampleRate: 0, channels: 0, threads: 1, upright: false, float: false, probeVideo: true, ...options };
     const file = this.files.add(inputFile(blob));
     try {
       // The options after these stay off. `upright` is for tests: here edit.js turns the pictures.
@@ -161,7 +161,14 @@ export class Ffmpeg {
       [o.video, o.audio, o.width, o.height, o.sampleRate, o.channels, o.threads, o.upright].forEach((v, i) => { cfg[i] = Number(v); });
       cfg[11] = Number(o.float);
       const h = this.withBytes(encode(file.path), (p, n) =>
-        this.withNumbers(cfg, (c) => this.check(this.core._pion_ffmpeg_reader_open(p, n, c), [file])));
+        this.withNumbers(cfg, (c) => this.check(
+          o.probeVideo === false
+            ? this.core._pion_ffmpeg_web_reader_open_fast(p, n, c, 0)
+            : o.probeVideo === 'sps'
+              ? this.core._pion_ffmpeg_web_reader_open_fast(p, n, c, 1)
+              : this.core._pion_ffmpeg_reader_open(p, n, c),
+          [file],
+        )));
       return new Reader(this, h, file);
     } catch (error) {
       file.remove();

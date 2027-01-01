@@ -5497,7 +5497,9 @@ static void uring_again(batch *b, ring_fate *c) {
 }
 /* It takes not even that, or an answer is lost and nothing more came for a second. Whatever the kernel may still be at is closed: nobody goes on with a
  * connection on which something may be missing. The ring goes with the batch, and then the kernel ends the rest in its own time. Until then it may
- * write into the buffers, so their place is nobody's any more. */
+ * write into the buffers, so their place is nobody's any more. And it has the socket of a `connect`, so that is shut down as well: in a crowd it takes
+ * the kernel more than a second, and after one TCP asks once more to be let in, when somebody else may be at that port. (Linux 5.15 only begins that
+ * `connect` once more then, but ends it with the ring at once.) */
 static void uring_gives_up(batch *b) {
   for (int32_t i = 0; i < b->nslots; i++)
     if (b->ops[i].state == RUN && b->ops[i].s) close_handle(b->ops[i].target);
@@ -5506,6 +5508,7 @@ static void uring_gives_up(batch *b) {
     op *o = &b->ops[i];
     if (o->state != RUN && o->state != POLLING) continue;
     if (o->state == RUN && (o->all || o->buf >= 0)) b->mem = NULL;
+    if (o->fd >= 0) shutdown(o->fd, SHUT_RDWR);
     op_fd_close(o);
     finish(b, i, CANCELED);
   }

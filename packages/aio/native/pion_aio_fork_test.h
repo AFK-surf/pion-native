@@ -2332,10 +2332,8 @@ static void test_fork_any_time(void) {
   for (int i = 0; i < 3; i++) CHECK(!pthread_create(&t[i], NULL, does_all, NULL));
   for (int i = 0; i < 40; i++) {
     nap(1);
-    CHECK(!pthread_mutex_lock(&g_made_lock)); /* the one lock that the tests have for themselves */
     pid_t child = fork();
     CHECK(child >= 0);
-    CHECK(!pthread_mutex_unlock(&g_made_lock));
     child_does(child, needs_one);
   }
   g_any.over = 1;

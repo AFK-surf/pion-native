@@ -834,7 +834,8 @@ static void test_mpegts_high_bitrate(void) {
         EQ(dur204, dur188);
         free(b204);
 
-        // Mid-stream sync loss: splice 13 garbage bytes just before the last video PUSI packet.
+        // Mid-stream sync loss: splice 13 garbage bytes right after the initial sync lock (packet 8,
+        // well BEFORE the maximum-PTS video frame near EOF) so deleting resync fails immediately.
         int64_t last_vpusi = -1;
         for (int64_t i = pkts - 1; i >= 0; i--) {
             const uint8_t *p = ts + i * 188;
@@ -843,9 +844,9 @@ static void test_mpegts_high_bitrate(void) {
                 break;
             }
         }
-        CHECK(last_vpusi > 10 && last_vpusi + 4 < pkts);
+        CHECK(last_vpusi > 20 && last_vpusi + 4 < pkts);
         {
-            const int64_t cut = (last_vpusi - 4) * 188;
+            const int64_t cut = 8 * 188;
             uint8_t *spliced = malloc((size_t)(len + 13));
             CHECK(spliced != NULL);
             memcpy(spliced, ts, (size_t)cut);
@@ -855,6 +856,75 @@ static void test_mpegts_high_bitrate(void) {
             EQ(pion_ffmpeg_test_mpegts_scan_tail_buf(spliced, len + 13, 0x100, start_pts, 3600, &dur_resync), 1);
             EQ(dur_resync, dur188);
             free(spliced);
+        }
+
+        // Concatenated B-frame segment (10 s, start_time = 1.48 s) + non-B-frame segment (2 s,
+        // first PTS = 1.40 s, 1.44 s < start_time): pre-start_time packets within 60 s must be skipped
+        // instead of wrapping to +26.5 h and discarding the 10 s duration (both silent and with audio).
+        if (ts_looks_back()) {
+            for (int with_a = 0; with_a <= 1; with_a++) {
+                char seg_a[512], seg_b[512], seg_ab[512];
+                at(seg_a, "hbr_cat_a.ts");
+                at(seg_b, "hbr_cat_b.ts");
+                at(seg_ab, "hbr_cat_ab.ts");
+                // ~12 Mbit/s (60 KB/frame * 25 fps = 1.5 MB/s) so tail scan triggers over part_b + end of part_a.
+                make_high_bitrate_ts(seg_a, 250, 2, with_a, 0, 250, 250, 60000, 0, 0, 0, 0);
+                make_high_bitrate_ts(seg_b, 50, 0, with_a, 0, 50, 50, 60000, 0, 0, 0, 0);
+                int64_t la = 0, lb = 0;
+                uint8_t *ba = slurp(seg_a, &la), *bb = slurp(seg_b, &lb);
+                CHECK(ba != NULL && bb != NULL);
+                FILE *fp = fopen(seg_ab, "wb");
+                CHECK(fp != NULL && fwrite(ba, 1, (size_t)la, fp) == (size_t)la &&
+                      fwrite(bb, 1, (size_t)lb, fp) == (size_t)lb && fclose(fp) == 0);
+                free(ba);
+                free(bb);
+                int tc = 0, sw = 0, ro = 0;
+                pion_ffmpeg_test_mpegts_counters(NULL, NULL, NULL);
+                read_ts_ends(seg_ab, say_input(1, with_a, ""), info, lasts, with_a ? 2 : 1);
+                pion_ffmpeg_test_mpegts_counters(&tc, &sw, &ro);
+                EQ(tc, 1);
+                EQ(ro, 0);
+                CHECK(info[0] >= 9950000 && info[0] <= 10120000);
+                CHECK(lasts[0] >= 9950000 && lasts[0] <= 10050000);
+                // Recomputed container bit_rate must match total file size / updated tail duration.
+                const int64_t expected_br = av_rescale(la + lb, 8 * AV_TIME_BASE, info[0]);
+                CHECK(llabs(info[1] - expected_br) <= 1000);
+                CHECK(unlink(seg_a) == 0 && unlink(seg_b) == 0 && unlink(seg_ab) == 0);
+            }
+        }
+
+        // Packet straddling the 64 KiB read chunk boundary (packet 348 spans bytes 65424..65612):
+        // place the unique max-PTS video PUSI packet there so losing `carry` drops its duration.
+        {
+            const int64_t n_pkts = 400;
+            const int64_t straddle = 348; // 348 * 188 = 65424 < 65536 < 65612 = 349 * 188
+            uint8_t *chunk = malloc((size_t)(n_pkts * 188));
+            CHECK(chunk != NULL);
+            for (int64_t i = 0; i < n_pkts; i++) {
+                memset(chunk + i * 188, 0xff, 188);
+                chunk[i * 188] = 0x47;
+                chunk[i * 188 + 1] = 0x1f;
+                chunk[i * 188 + 2] = 0xff; // null PID 0x1fff
+                chunk[i * 188 + 3] = 0x10;
+            }
+            memcpy(chunk + straddle * 188, ts + last_vpusi * 188, 188);
+            int64_t dur_chunk = 0;
+            EQ(pion_ffmpeg_test_mpegts_scan_tail_buf(chunk, n_pkts * 188, 0x100, start_pts, 3600, &dur_chunk), 1);
+            CHECK(dur_chunk >= 350000 && dur_chunk <= 362000);
+            free(chunk);
+        }
+
+        // Shorter valid positive PTS trailing a longer one (within 60 s) must not overwrite `raw_dur`.
+        {
+            uint8_t *shorter = malloc((size_t)(len + 188));
+            CHECK(shorter != NULL);
+            memcpy(shorter, ts, (size_t)len);
+            memcpy(shorter + len, ts + last_vpusi * 188, 188);
+            move_pts(shorter + len, 188, 0x100, 1, -180000); // 2 s earlier than last_vpusi
+            int64_t dur_shorter = 0;
+            EQ(pion_ffmpeg_test_mpegts_scan_tail_buf(shorter, len + 188, 0x100, start_pts, 3600, &dur_shorter), 1);
+            EQ(dur_shorter, dur188);
+            free(shorter);
         }
 
         // Transport Error Indicator (0x80) on a corrupted packet with +5 s PTS must be skipped.

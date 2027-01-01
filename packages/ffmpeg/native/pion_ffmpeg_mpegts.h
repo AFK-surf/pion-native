@@ -384,14 +384,22 @@ static int mpegts_scan_tail_window(AVIOContext *pb, int64_t scan_start, int64_t 
                                                     ((int64_t)((t[2] >> 1) & 0x7f) << 15) |
                                                     ((int64_t)t[3] << 7) |
                                                     ((int64_t)(t[4] >> 1) & 0x7f);
-                                const int64_t dur = ((pts - tr[i].start_time) & wrap_mask) + tr[i].pkt_dur;
-                                if (dur > 0) {
-                                    if (tr[i].raw_dur <= 0 || tr[i].last_dur <= 0 ||
-                                        (tr[i].raw_dur < dur && llabs(dur - tr[i].last_dur) < (int64_t)60 * 90000)) {
-                                        tr[i].raw_dur = dur;
+                                int64_t delta = (pts - tr[i].start_time) & wrap_mask;
+                                if (delta >= (INT64_C(1) << 33) - (int64_t)60 * 90000) {
+                                    // Within 60 s before start_time (e.g. concatenated non-B-frame segment or
+                                    // open-GOP preroll): negative relative to start_time, not a 26.5 h wrap.
+                                    delta -= (INT64_C(1) << 33);
+                                }
+                                if (delta >= 0) {
+                                    const int64_t dur = delta + tr[i].pkt_dur;
+                                    if (dur > 0) {
+                                        if (tr[i].raw_dur <= 0 || tr[i].last_dur <= 0 ||
+                                            (tr[i].raw_dur < dur && llabs(dur - tr[i].last_dur) < (int64_t)60 * 90000)) {
+                                            tr[i].raw_dur = dur;
+                                        }
+                                        tr[i].last_dur = dur;
+                                        tr[i].seen = 1;
                                     }
-                                    tr[i].last_dur = dur;
-                                    tr[i].seen = 1;
                                 }
                             }
                         }

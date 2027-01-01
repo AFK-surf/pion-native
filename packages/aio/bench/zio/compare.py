@@ -364,15 +364,26 @@ def show(where):
     head = ["", "cores", f"processor (machines with Linux {' + '.join(systems)})", f"A: {about['A']}", "not shuffled", f"B: {about['B']}", "not shuffled", "B is faster by",
             "A against itself", "B against itself", *(x for o in others for x in (o, *["not shuffled"] * (o not in OTHERS), f"B is faster than {o} by"))]
     print("| " + " | ".join(head) + " |\n|" + "---|" * len(head))
-    few = False
+    def all_sides(c, start, cores, path):
+        sides = middles(results[c, start, cores][path])
+        if start:   # zio and the others have one way to start a task, which stands beside both of ours
+            sides.update({s: ls for s, ls in middles(results[c, "", cores][path]).items() if s in OTHERS or about.get(s) in ZIO})
+        return sides
+    few, short = False, []
     for (c, start, cores), machines in sorted(results.items(), key=lambda x: (CELLS.index(x[0][0]), not x[0][1], x[0][2] == "all")):
         rate = c in NET
+        called = c + (", `io.start`" if start else ", `io.concurrent`" if TASKS.get(c) == "sleep" else "")
+        def from_to(s):   # the machine where B does worst against that one, and the one where it does best
+            pairs = ([st.median(shuffled(m[x]).values()) for x in ("B", s)] for m in everywhere if s in m)
+            by = sorted(100 * ((b / x if rate else x / b) - 1) for b, x in pairs)
+            return f"{by[0]:+.0f} to {by[-1]:+.0f} %" if by else "–"
+        everywhere = [m for m in (all_sides(c, start, cores, path) for path in machines) if "A" in m and "B" in m]
+        if everywhere:
+            short.append([called, cores, str(len(everywhere)), *map(from_to, ["A", *others])])
         for kind in sorted(set(map(cpu.get, machines))):
             on, systems_on = [], collections.Counter()
             for path in (p for p in machines if cpu[p] == kind):
-                sides = middles(machines[path])
-                if start:   # zio and the others have one way to start a task, which stands beside both of ours
-                    sides.update({s: ls for s, ls in middles(results[c, "", cores][path]).items() if s in OTHERS or about.get(s) in ZIO})
+                sides = all_sides(c, start, cores, path)
                 if "A" in sides and "B" in sides:
                     on.append(sides)
                     systems_on[linux[path]] += 1
@@ -394,7 +405,7 @@ def show(where):
                 return words(faster([(shuffled(m["B"]), shuffled(m.get(s, {}))) for m in on], rate))
             def itself(s):
                 return words(faster([[{l: v for l, v in m[s].items() if l and l % 2 == odd} for odd in (1, 0)] for m in on], rate))
-            row = [c + (", `io.start`" if start else ", `io.concurrent`" if TASKS.get(c) == "sleep" else ""), cores,
+            row = [called, cores,
                    f"{kind} ({' + '.join(str(systems_on[v]) for v in systems)}{' †' * few_here})"]
             few |= few_here
             row += [worth("A"), plain("A"), worth("B"), plain("B"), against("A"), itself("A"), itself("B")]
@@ -404,6 +415,9 @@ def show(where):
           "\nNot shuffled: the one program that everybody else gets, whose functions stand in the order in which they came. By itself it proves little."
           "\nThat of zio is built with a section for each function, too, as the shuffled ones: without, some of them lie elsewhere, and it is as fast."
           "\nBehind each difference: between what it lies nineteen times in twenty. Against itself: half of its layouts against the other half.")
+    print("\nHow much more B gets done in the same time, from the machine where it does worst to the one where it does best:\n")
+    print("| | cores | machines | " + " | ".join([about["A"], *others]) + " |\n|" + "---|" * (4 + len(others)))
+    print("\n".join("| " + " | ".join(row) + " |" for row in short))
     if "auto" in about:
         print("\nOur programs asked for no backend" + f", and ran with `PION_AIO_TASKS={about['auto']}`" * bool(about["auto"]) + ".")
     if few:

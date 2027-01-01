@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""compare.py LOG...: from the logs of compare.sh, each copy of aio against the first one that was named.
+"""compare.py [--against NAME] LOG...: from the logs of compare.sh, each copy of aio against the first one that was named, or against NAME.
 
 A ratio is taken in the same round on the same machine: its median over the rounds of a machine, then over the machines.
 "from..to" are the lowest and the highest machine."""
@@ -30,7 +30,7 @@ def row(name, profile, turn, cpu, memory):
                                     p99=us(late[4]), memory=int(memory) / 1024, wrong=sum(map(int, codes.groups()))))
 
 
-def table(paths):
+def table(paths, against=None):
     rows, names = {}, []
     for path in paths:
         for line in open(path, errors="replace"):
@@ -44,7 +44,7 @@ def table(paths):
         for name in names:
             own, ratio = collections.defaultdict(list), collections.defaultdict(list)
             for (path, turn, p, n), r in rows.items():
-                base = rows.get((path, turn, profile, names[0]))
+                base = rows.get((path, turn, profile, against or names[0]))
                 if p == profile and n == name and base:
                     own[path].append(r)
                     ratio[path].append({k: 100 * r[k] / base[k] for k in ("rate", "each", "p99")})
@@ -60,5 +60,7 @@ def table(paths):
 
 if sys.argv[1] == "--row":
     print(row(*sys.argv[2:]))
+elif sys.argv[1] == "--against":
+    table(sys.argv[3:], sys.argv[2])
 else:
     table(sys.argv[1:])

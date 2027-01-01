@@ -1,6 +1,7 @@
 # Measuring `aio`
 
 The programs behind the numbers in the package's README. Linux only but for `small`, `fair` and `locked`, and everything stays on `127.0.0.1`.
+[`tables/`](#the-tables-of-the-readme) makes the README's tables of an echo server and of reads and writes of a file.
 [`zio/`](zio/README.md) runs the benchmarks of another library, zio, with `aio` beside Go, Tokio, Asio and Photon.
 What tells which of two versions of `aio` is faster is there, too: `zio/compare.py`.
 [`http-arena/`](http-arena/README.md) runs HttpArena, a comparison of HTTP servers, with one on `aio` among them.
@@ -13,7 +14,7 @@ What tells which of two versions of `aio` is faster is there, too: `zio/compare.
 ```
 
 - **`srv.c`**: echo servers.
-  - `poller`: `epoll` by hand. `uring`: io_uring by hand. `uring-ms`: the same with multishot receives.
+  - `poller`: `epoll` by hand, on one thread or as many as `THREADS` says. `uring`: io_uring by hand. `uring-ms`: the same with multishot receives.
   - `pkg-uring`, `pkg-epoll`, `pkg-threads`, `pkg-single`: a `Batch` with `recv`. `all-uring`, `all-epoll`: with `recv_all`.
   - `dir`: a thread for each connection and direct calls, which is what a program with one task a connection does.
 - **`load.c`**: starts the server, connects, sends 64 bytes on each connection, waits for the answer and sends again.
@@ -22,7 +23,7 @@ What tells which of two versions of `aio` is faster is there, too: `zio/compare.
   `HOT=1` lets only half of the clients go on talking, those that one thread of the server has; with `HOT=3` it is any half,
   drawn by `SEED`.
 - **`file.c`**: reads of one file. `pread` (blocking, one thread for each read under way), `uring` (by hand),
-  `pkg-direct`, `pkg-uring`, `pkg-epoll`, `pkg-single`, `pkg-threads`.
+  `pkg-direct`, `pkg-uring`, `pkg-epoll`, `pkg-single`, `pkg-threads`. With `write` in place of `rand`, `pread` writes, with `pwrite`.
 - **`send.c`**: several tasks that send on one connection at once, with a lock of the program around each `send` or without.
   `send fibers 1 100 2000 200 lock`: 100 tasks of `Fibers` on one core, 2000 times 200 bytes each. It prints the time for each.
 - **`names.c`**: tasks that ask for the size and the times of a file again and again (`stat_file`), each of one of its own. With `open` behind it
@@ -45,6 +46,19 @@ is not allowed.
 Compare only numbers of the same run on the same machine, with server and clients on CPUs of their own that share no
 core, and repeat: on a busy machine two runs of one program differ by more than most of the differences here.
 Backends change with the kernel: before 6.14 io_uring's reads ahead cost more.
+
+## The tables of the README
+
+`tables/` measures an echo server and 4 KB of a file at random places: written in Pion with `Auto`, `Fibers`, `Threads` and as a `Batch`, in C by hand
+(`poller` of `srv.c`, `pread` of `file.c`), and in Zig on its own `std.Io` (`std_io.zig`), once with the newest release and once with a version that is not
+released yet, since only that has an `Evented` that compiles on Linux. `run.sh` goes through all of it in another order each round.
+
+```sh
+tables/build.sh /tmp/built path/to/pionc             # x86-64. It fetches both versions of Zig
+tables/run.sh /tmp/built 3 /tmp/data.bin > one.log   # three rounds, some 12 minutes, on a machine with four processors and nothing else to do
+ONLY=file tables/run.sh /tmp/built 4 /tmp/data.bin > files.log   # more rounds of a part: `file`, or the server on `one` core or on `two`
+python3 tables/table.py one.log another.log          # the tables, from as many machines as there are. `zh` behind that: in Chinese
+```
 
 ## A few small tasks
 

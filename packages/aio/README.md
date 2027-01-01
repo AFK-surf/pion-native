@@ -179,15 +179,15 @@ that had to wait go out together, in one call to the system, so it is also faste
   another group; or the sender or one in front cannot [change its thread](#fibers), since it has a time limit, holds a
   `Mutex`, has a `Batch` or a group of its own open, or is in `aio::on_one_thread`.
 
-| µs for each `send` on one connection, Linux | `io.lock` around it, 0.12.1 | 0.13.0 |
+| µs for each `send` on one connection, Linux | `io.lock` around it | without a lock |
 | --- | --- | --- |
 | One task alone | 5.6 | 5.7 |
-| 100 tasks of `Fibers` on one core, 200 bytes each | 5.6 | 0.30 |
-| 100 tasks of `Fibers` on one core, 3000 bytes each | 6.8 | 0.69 |
-| 100 tasks of `Fibers` on four cores, 200 bytes each | 23.3 | 0.76 |
-| 30 tasks that are threads, 8 bytes each | 20.1 | 8.3 |
+| 100 tasks of `Fibers` on one core, 200 bytes each | 5.7 | 0.29 |
+| 100 tasks of `Fibers` on one core, 3000 bytes each | 7.3 | 0.79 |
+| 100 tasks of `Fibers` on four cores, 200 bytes each | 21.7 | 0.76 |
+| 30 tasks that are threads, 8 bytes each | 19.4 | 8.6 |
 
-The middle one of 8 machines of GitHub with 4 cores, Linux 6.8 and 7.0, `bench/send.c`.
+The middle one of 6 machines of GitHub with 4 cores, Linux 6.8 and 7.0, `aio` 0.15.10, `bench/send.c`.
 
 ## Files by name
 
@@ -383,8 +383,8 @@ b.close()
 ### One receive for the whole connection
 
 `recv_all(c)` is submitted once and brings a `Received` for every piece that comes, each in a buffer of the batch.
-A connection that waits holds no buffer. With io_uring and a thousand connections or more it cost less processor time than a `recv`
-for every message on Linux 7.0 and 6.8, and from 7% less to 15% more on four machines with 6.12 ([the numbers](#what-was-measured)); elsewhere it costs the same. It works the same on every implementation:
+A connection that waits holds no buffer. With io_uring and a thousand busy connections or more it takes 10 to 14% less processor time than a `recv`
+for every message on Linux 7.0 and 6.8, and 10 to 13% more with a hundred ([the numbers](#what-was-measured)). On four machines with 6.12 it was from 7% less to 15% more, and with other implementations both cost the same. It is used in the same way with each:
 
 ```pion
 aio::Event::Received(c, buf, Ok(n)) if n > 0 => {
@@ -813,274 +813,244 @@ It works without them, too. Then only the stretch through this library's C part 
 
 ### What was measured of `Fibers`
 
-`Fibers` are asked for by name in all that follows, unless it says `Auto`. That is the fastest way, and [the one without a bound](#auto-or-fibers-by-name) on how long a task can hold up the others.
+Measured in January 2027 with `aio` 0.15.10, on Linux only: for each of two kernels two to four machines of GitHub with four virtual processors (x86-64, ext4), three to five
+rounds on each. A number is the middle one of the machines, and everything stays on the loopback. [The programs, and how to run them](bench/README.md#the-tables-of-the-readme).
 
-On Linux only, as [below](#what-was-measured): three idle machines of GitHub (ext4) for each of two kernels, one core for the server
-unless a row says two, everything on the loopback, medians of nine rounds. The same echo server, written in Pion, on `Fibers`, on `Threads` and as a `Batch`, and
-one written in Zig. The clock starts when all clients were taken and answered once. Processor time for one answer, against
-a loop over epoll by hand in C; clients that answer at once keep the core busy, in the last two rows they send 40,000
-messages a second:
+The same echo server each time:
 
-| Connections | Linux | `Fibers` | `Threads` | `Batch`, `recv`, `Uring` | Zig 0.17.1 `Threaded` | Zig 0.18-dev `Evented` |
-| --- | --- | --- | --- | --- | --- | --- |
-| 100 | 7.0 | 10% less | **75% more** | the same | **45% more** | **19% more** |
-| 100 | 6.8 | 7% less | **79% more** | 3% less | **77% more** | 8% more |
-| 5000 | 7.0 | 7% more | **80% more** | the same | **56% more** | **51% more** |
-| 5000 | 6.8 | 7% more | **56% more** | 6% more | **39% more** | **33% more** |
-| 5000, not busy all the time | 7.0 | **15% more** | **57% more** | **12% more** | **39% more** | **21% more** |
-| 5000, not busy all the time | 6.8 | 1% more | **56% more** | 7% more | **45% more** | **12% more** |
+- **By hand**: a loop over epoll in C that shares one buffer among all connections.
+- **`Auto`**: an `Io` that asks for nothing. Its tasks are `Fibers` on threads of the library and wait with epoll.
+- **`Fibers`**: asked for by name. The tasks wait with io_uring, and the thread that opened the group runs them, too. [Nothing bounds](#auto-or-fibers-by-name) there how long
+  one of them can hold up the others.
+- **`Threads`**: a thread for each task. **`Batch`**: one thread without tasks, with `recv` and `Uring`.
+- **Zig**: on `std.Io` of its standard library, as threads (`Threaded`) and as fibers (`Evented`, from the development version 0.18.0-dev.2074, since that of 0.17.1 does not compile on
+  Linux; it has no sockets yet, so a thread takes the clients for it).
+
+Processor time for one answer to 64 bytes, against the loop by hand. The server has one core, and clients who ask again at once keep it busy; in the last two rows all together
+send 40,000 messages a second, which do not. "The same" is where the rounds do not tell which takes less:
+
+| Connections | Linux | `Auto` | `Fibers` | `Threads` | `Batch`, `Uring` | Zig 0.17.1 `Threaded` | Zig 0.18-dev `Evented` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 100 | 7.0 | the same | the same | **76% more** | the same | **61% more** | the same |
+| 100 | 6.8 | the same | 14% less | **54% more** | 6% less | **34% more** | the same |
+| 1000 | 7.0 | the same | the same | **40% more** | the same | **16% more** | the same |
+| 1000 | 6.8 | the same | 14% less | **29% more** | the same | **13% more** | the same |
+| 5000 | 7.0 | **24% more** | 10% less | **56% more** | the same | **38% more** | **31% more** |
+| 5000 | 6.8 | **15% more** | 17% less | **57% more** | the same | **32% more** | **21% more** |
+| 5000, not busy all the time | 7.0 | **14% more** | **12% more** | **50% more** | **15% more** | **33% more** | **15% more** |
+| 5000, not busy all the time | 6.8 | **17% more** | **14% more** | **45% more** | 6% more | **43% more** | **14% more** |
 
 With 5000 clients who talk without a pause:
 
-| 5000 connections | Linux | By hand | `Fibers` | `Threads` | `Batch`, `recv`, `Uring` | Zig 0.17.1 `Threaded` | Zig 0.18-dev `Evented` |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| One core, answers a second | 7.0 | 99,000 | 92,000 | 55,000 | 98,000 | 63,000 | 64,000 |
-| One core, answers a second | 6.8 | 81,000 | 75,000 | 52,000 | 76,000 | 58,000 | 59,000 |
-| One core, the slowest 1% | 7.0 | 52 ms | 56 ms | 180 ms | 52 ms | 181 ms | 81 ms |
-| One core, the slowest 1% | 6.8 | 63 ms | 68 ms | 222 ms | 67 ms | 1201 ms | 88 ms |
-| Two cores, answers a second | 7.0 |  | 176,000 with `cores=2` | 96,000 |  | 107,000 | 112,000 |
-| Two cores, answers a second | 6.8 |  | 209,000 with `cores=2` | 115,000 |  | 127,000 | 161,000 |
-| Memory, page tables too | 7.0 | 2 MB | 65 MB | 113 MB | 29 MB | 1332 MB | 80 MB |
-| Memory, page tables too | 6.8 | 2 MB | 65 MB | 113 MB | 29 MB | 1332 MB | 80 MB |
+| 5000 connections | Linux | By hand | `Auto` | `Fibers` | `Threads` | `Batch`, `Uring` | Zig 0.17.1 `Threaded` | Zig 0.18-dev `Evented` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| One core, answers a second | 7.0 | 71,000 | 57,000 | 78,000 | 45,000 | 70,000 | 51,000 | 54,000 |
+| One core, answers a second | 6.8 | 66,000 | 57,000 | 80,000 | 43,000 | 65,000 | 50,000 | 54,000 |
+| One core, half of the answers within | 7.0 | 71 ms | 88 ms | 0.8 ms | 45 ms | 72 ms | 83 ms | 94 ms |
+| One core, half of the answers within | 6.8 | 76 ms | 86 ms | 0.8 ms | 108 ms | 77 ms | 78 ms | 90 ms |
+| One core, the slowest 1% | 7.0 | 73 ms | 89 ms | 228 ms | 86 ms | 74 ms | 1329 ms | 96 ms |
+| One core, the slowest 1% | 6.8 | 81 ms | 91 ms | 228 ms | 227 ms | 80 ms | 1307 ms | 765 ms |
+| One core, 4000 come at once beside 1000: until all had an answer | 7.0 | 242 ms | 260 ms | 283 ms | more than 2 s | 146 ms | more than 2 s | 1748 ms |
+| One core, 4000 come at once beside 1000: until all had an answer | 6.8 | 307 ms | 298 ms | 312 ms | more than 2 s | 257 ms | more than 2 s | 1806 ms |
+| Two cores, answers a second | 7.0 | 181,000 | 146,000 | 158,000 | 97,000 |  | 103,000 | 108,000 |
+| Two cores, answers a second | 6.8 | 159,000 | 111,000 | 148,000 | 87,000 |  | 93,000 | 102,000 |
+| Memory, page tables too | 7.0 | 2 MB | 65 MB | 65 MB | 48 MB | 32 MB | 1299 MB | 80 MB |
+| Memory, page tables too | 6.8 | 2 MB | 65 MB | 65 MB | 106 MB | 32 MB | 1206 MB | 80 MB |
 
-Another machine gave other numbers in places, for the memory of Zig's `Evented` and for `Threads` above all: [see there](#one-more-machine).
+- **`Auto` takes as much processor time as the loop by hand with up to 1000 connections**, and 15 to 24% more with 5000. `Fibers` by name take the same or up to 17% less. Where the
+  server is not busy all the time, both take 12 to 17% more.
+- **4000 clients who come at once**, beside 1000 who talk without a pause, all had an answer after 0.26 to 0.31 s, and after 0.24 to 0.31 s with the loop by hand. With a thread for each
+  it took more than 2 s.
+- **On two cores with 5000 busy connections it depends on 40 ms.** When an answer takes longer than that, Linux first tells the client in a packet of its own that the question has come, and
+  the server gets some 30% less done. Two cores come close to that: with Linux 6.8 `Auto` was beyond it in 21 of 48 rounds and `Fibers` in 3, and with 7.0 neither ever was, nor the loop by
+  hand. Zig's `Evented` was in 57 of all 96. With one core everybody is beyond it but `Fibers`.
 
-Processor time for 4 KB of a file on ext4, through the page cache unless it says `direct`:
+Processor time for 4 KB of a file at random places, through the page cache unless it says `direct`. The tasks may use all four processors unless the row says `cores=1`:
 
-| 4 KB each, µs | Linux | `pread`, `pwrite` | `Fibers` | `Threads` | Zig 0.17.1 `Threaded` | Zig 0.18-dev `Evented` |
-| --- | --- | --- | --- | --- | --- | --- |
-| Read, in memory, one at a time | 7.0 | 0.6 | 0.9 | 0.8 | 0.7 | 1.1 |
-| Read, in memory, one at a time | 6.8 | 0.9 | 1.1 | 1.0 | 1.0 | 1.3 |
-| Read, in memory, 32 at a time | 7.0 | 0.9 | 0.9 | 1.0 | 1.0 | 1.1 |
-| Read, in memory, 32 at a time | 6.8 | 1.4 | 1.1 | 1.6 | 1.5 | 1.7 |
-| Write, one at a time | 7.0 | 3.5 | 3.5 | 3.3 | 3.2 | 16.5 |
-| Write, one at a time | 6.8 | 1.4 | 1.4 | 1.4 | 1.5 | 16.7 |
-| Write, 32 at a time | 7.0 | 12.7 | 3.5 | 12.9 | 13.0 | 13.9 |
-| Write, 32 at a time | 6.8 | 5.7 | 1.5 | 5.7 | 5.6 | 6.8 |
-| `direct` read, 32 at a time | 7.0 | 8.0 | 3.7 | 8.3 | 8.1 | 6.1 |
-| `direct` read, 32 at a time | 6.8 | 11.7 | 5.0 | 12.6 | 11.5 | 9.0 |
-| `direct` write, 32 at a time | 7.0 | 9.3 | 3.7 | 8.9 | 9.0 | 5.6 |
-| `direct` write, 32 at a time | 6.8 | 14.9 | 3.8 | 13.0 | 14.7 | 7.7 |
+| 4 KB each, µs | Linux | By hand, `pread`, `pwrite` | `Auto` | `Fibers` | `Threads` | `Batch`, `Uring` | Zig 0.17.1 `Threaded` | Zig 0.18-dev `Evented` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Read, in memory, one at a time | 7.0 | 0.9 | 1.2 | 1.2 | 1.1 | 1.6 | 1.0 | 1.4 |
+| Read, in memory, one at a time | 6.8 | 1.3 | 1.7 | 1.9 | 1.5 | 2.2 | 1.4 | 1.9 |
+| Read, in memory, 32 at a time | 7.0 | 1.2 | 1.7 | 1.8 | 1.4 | 1.1 | 1.3 | 1.5 |
+| Read, in memory, 32 at a time | 6.8 | 1.7 | 2.2 | 2.1 | 1.9 | 1.2 | 1.8 | 1.6 |
+| the same, `cores=1` | 7.0 |  | 1.3 | 1.2 |  |  |  |  |
+| the same, `cores=1` | 6.8 |  | 1.7 | 1.6 |  |  |  |  |
+| Write, one at a time | 7.0 | 1.4 | 1.6 | 1.6 | 1.5 | 14.3 | 1.5 | 16.4 |
+| Write, one at a time | 6.8 | 1.9 | 2.3 | 2.4 | 2.1 | 16.7 | 2.1 | 15.4 |
+| Write, 32 at a time | 7.0 | 5.9 | 6.1 | 6.1 | 6.0 | 3.1 | 6.0 | 6.3 |
+| Write, 32 at a time | 6.8 | 6.4 | 8.8 | 9.0 | 6.4 | 3.9 | 6.4 | 8.6 |
+| the same, `cores=1` | 7.0 |  | 1.7 | 1.7 |  |  |  |  |
+| the same, `cores=1` | 6.8 |  | 2.3 | 2.3 |  |  |  |  |
+| `direct` read, one at a time | 7.0 | 7.8 | 10.9 | 11.3 | 8.8 | 9.2 | 8.1 | 8.9 |
+| `direct` read, one at a time | 6.8 | 9.3 | 14.2 | 13.6 | 10.2 | 10.8 | 10.1 | 10.2 |
+| `direct` read, 32 at a time | 7.0 | 9.6 | 9.2 | 9.3 | 11.2 | 4.0 | 10.2 | 7.7 |
+| `direct` read, 32 at a time | 6.8 | 13.0 | 13.1 | 13.3 | 14.5 | 5.5 | 13.4 | 9.2 |
+| the same, `cores=1` | 7.0 |  | 5.7 | 5.6 |  |  |  |  |
+| the same, `cores=1` | 6.8 |  | 6.6 | 7.6 |  |  |  |  |
+| `direct` write, one at a time | 7.0 | 7.9 | 10.5 | 10.9 | 8.6 | 9.5 | 8.1 | 8.8 |
+| `direct` write, one at a time | 6.8 | 9.2 | 12.3 | 13.3 | 10.2 | 10.3 | 9.6 | 9.2 |
+| `direct` write, 32 at a time | 7.0 | 9.1 | 8.5 | 8.6 | 10.3 | 4.2 | 9.9 | 6.9 |
+| `direct` write, 32 at a time | 6.8 | 13.4 | 11.2 | 11.4 | 14.8 | 5.1 | 14.2 | 8.2 |
+| the same, `cores=1` | 7.0 |  | 5.3 | 5.0 |  |  |  |  |
+| the same, `cores=1` | 6.8 |  | 7.0 | 6.2 |  |  |  |  |
+
+- **32 tasks that write to one file at once** take as much as 32 threads, and with Linux 6.8 some 40% more. Linux lets one at a time write to a file, and on four cores the others use up
+  their processors until it is their turn. With `cores=1` nobody waits for that, and a write takes 64 to 72% less than with threads.
+- **Through the page cache** the way through this library costs 0.2 to 0.6 µs for each read or write.
+- **`direct`, one at a time**, takes a task 3 to 5 µs more than a thread that calls `pread` or `pwrite` itself. 32 at a time take as much or up to 16% less, and with `cores=1` 40 to 54% less.
+- **io_uring takes 14 to 17 µs for a write through the page cache that comes alone**, as the columns of `Batch` and Zig's `Evented` show. So tasks make such a write themselves, `Fibers` by
+  name as well.
 
 #### Many busy connections on one core
 
-An echo server with `Fibers` by name on one core (the one of [zio's benchmarks](bench/zio/README.md), 64 bytes to and fro, `bench/load.c`), all clients without a pause, on four machines of GitHub, two for
-each kernel: with all in order, as before 0.13.0; with groups from 112 busy tasks on, as 0.13.0 and 0.13.1 had them; and as it is now. By turns on the same machine, 16 rounds, each with the
-functions of the program in another order. "More" is against in order. The tables above and [that of one more machine](#one-more-machine) are from before there were groups.
+With `Fibers` by name and one core the tasks go on [in groups of 64](#fibers) once 700 others have a turn between two of their own. `Auto` has all take turns in order.
 
-| Connections | Linux | Answers a second: 0.13.0 and 0.13.1 | now | The slowest 1%: in order | 0.13.0 and 0.13.1 | now | The longest wait now |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| 100 | 7.0 | the same | 7% more | 0.9 ms | 0.9 ms | 0.8 ms | 3.0 ms |
-| 100 | 6.8 | the same | 20% more | 1.2 ms | 1.2 ms | 0.8 ms | 2.6 ms |
-| 128 | 7.0 | 5% more | 6% more | 1.3 ms | 1.8 ms | 1.1 ms | 2.9 ms |
-| 128 | 6.8 | 14% more | 20% more | 1.6 ms | 1.9 ms | 1.2 ms | 3.5 ms |
-| 500 | 7.0 | 4% more | 5% more | 4.8 ms | 9.8 ms | 4.8 ms | 6.6 ms |
-| 500 | 6.8 | 13% more | 16% more | 4.5 ms | 8.8 ms | 4.1 ms | 5.5 ms |
-| 1000 | 7.0 | 18% more | 17% more | 12 ms | 34 ms | 34 ms | 35 ms |
-| 1000 | 6.8 | 22% more | 21% more | 9.0 ms | 32 ms | 33 ms | 34 ms |
-| 5000 | 7.0 | 31% more | 30% more | 55 ms | 227 ms | 227 ms | 230 ms |
-| 5000 | 6.8 | 44% more | 42% more | 49 ms | 219 ms | 221 ms | 226 ms |
-
-- **In groups most answers come sooner, the slowest ones later.** With 5000 connections half of them take less than 1 ms, where it is 46 ms in order, and the slowest 1% take more than four times as long.
+- **In groups most answers come sooner, the slowest ones later.** With 5000 connections, as in the table above, half of the answers take less than 1 ms, where with `Auto` it is
+  86 to 88 ms, and the slowest 1% take 228 ms, where it is 89 to 91.
 - **Nobody waited for more than 0.3 s here, but that is no promise.** It is so as long as every task soon waits again and the core can serve everybody once in 0.15 s. With more to do than that somebody may wait for about as long as it takes to serve everybody twice. Where tasks compute for 0.3 ms or more at a time, whoever is next for a `Mutex` may wait for some 0.4 s, and for longer if another one takes it first and then waits, or lets others run, before it gives it back. And while one task computes for 10 s without a call of this library, everybody waits for 10 s, since nobody takes over the thread that opened the group. With [`Auto`](#auto-or-fibers-by-name) the others go on after some 40 ms then.
 - **With fewer connections all take turns in order.** What a task needs is still in the cache then, and to go from one group to the next costs more than that saves. The border is
   where both ways were equally fast on six kinds of processors: about 900 connections with io_uring and 600 with epoll. 700 lies in between and is taken for both.
 - Tasks that compute, wake each other or wait for a `Channel` go on in order, however many there are: groups begin when the system tells of something, as of what a client sent.
-- [Without io_uring](#without-io_uring) groups help, too: with epoll 5 to 23% more answers a second with 1000 connections and 66 to 96% with 5000, and the slowest ones take about as long as above.
 
 #### More than one core
 
-The same server with `cores=2` and Zig 0.18-dev `Evented` on the same two cores, answers a second, medians of 27 rounds
-on three machines for each kernel. "The same" is where the rounds do not tell which is faster:
+The same server on two cores and Zig 0.18-dev `Evented` on the same two, answers a second. The last column is `Fibers` against Zig, and "the same" where the rounds do not tell:
 
-| Clients | Who talks | Linux | `Fibers` | Zig 0.18-dev `Evented` | |
-| --- | --- | --- | --- | --- | --- |
-| 100 | all | 7.0 | 272,000 | 251,000 | 10% more |
-| 100 | all | 6.8 | 238,000 | 239,000 | the same |
-| 100 | half of them, drawn at random | 7.0 | 271,000 | 256,000 | 7% more |
-| 100 | half of them, drawn at random | 6.8 | 236,000 | 238,000 | the same |
-| 100 | half of them, all on one core | 7.0 | 269,000 | 255,000 | 7% more |
-| 100 | half of them, all on one core | 6.8 | 236,000 | 238,000 | the same |
-| 5000 | all | 7.0 | 189,000 | 144,000 | 35% more |
-| 5000 | all | 6.8 | 168,000 | 130,000 | 35% more |
-| 5000 | half of them, drawn at random | 7.0 | 222,000 | 189,000 | 15% more |
-| 5000 | half of them, drawn at random | 6.8 | 173,000 | 168,000 | the same |
-| 5000 | half of them, all on one core | 7.0 | 218,000 | 206,000 | 11% more |
-| 5000 | half of them, all on one core | 6.8 | 176,000 | 170,000 | the same |
+| Clients | Who talks | Linux | `Auto` | `Fibers` | Zig 0.18-dev `Evented` |  |
+| --- | --- | --- | --- | --- | --- | --- |
+| 100 | all | 7.0 | 225,000 | 242,000 | 218,000 | 11% more |
+| 100 | all | 6.8 | 175,000 | 183,000 | 180,000 | 2% more |
+| 5000 | all | 7.0 | 146,000 | 158,000 | 108,000 | 37% more |
+| 5000 | all | 6.8 | 111,000 | 148,000 | 102,000 | 40% more |
+| 5000 | half of them, drawn at random | 7.0 | 144,000 | 160,000 | 112,000 | 36% more |
+| 5000 | half of them, drawn at random | 6.8 | 113,000 | 148,000 | 103,000 | 45% more |
+| 5000 | half of them, all on one core | 7.0 | 149,000 | 159,000 | 111,000 | 39% more |
+| 5000 | half of them, all on one core | 6.8 | 134,000 | 146,000 | 106,000 | 40% more |
 
 Drawn at random is what a program sees as a rule. All on one core is an accident: nobody knows beforehand which clients will
 talk. Then some of those tasks go on at the other core, once a round over all of its tasks took one core half as long again as
 the other, twice in a row; measuring that takes some 40 ms, up to 0.2 s with thousands of clients, and the numbers here are from after that.
 Where a few tasks compute a lot, let them start new tasks for that: those go to whoever has time at once.
 
-Small tasks that never wait, all of one `io.all` in a group that is open already, µs for the whole call (since 0.14.0; medians of GitHub's machines,
-with AMD and Intel processors and with Linux 6.8 and 7.0: six of them for one core, 16 for the others):
+Small tasks that never wait, all of one `io.all` in a group that is open already, µs for the whole call with `Fibers` (medians of six machines of GitHub's, three for each kernel):
 
 | Tasks | Each computes | One core | `cores=2` | `cores=4` |
 | --- | --- | --- | --- | --- |
-| 1 | nothing | 0.6 | 1.0 | 1.0 |
-| 4 | nothing | 1.5 | 3.6 | 3.3 |
-| 16 | nothing | 4.9 | 11.0 | 10.7 |
-| 4 | 2 µs | 9.6 | 12.2 | 12.0 |
-| 16 | 2 µs | 37.2 | 45.1 | 45.0 |
-| 1 | 5 µs | 5.6 | 6.0 | 6.0 |
-| 2 | 5 µs | 11.0 | 10.8 | 12.3 |
-| 4 | 5 µs | 21.7 | 21.3 | 24.2 |
-| 16 | 5 µs | 85.8 | 61.0 | 54.8 |
-| 1 | 12 µs | 12.7 | 13.0 | 13.0 |
-| 2 | 12 µs | 25.1 | 16.0 | 22.3 |
-| 4 | 12 µs | 50.0 | 34.3 | 33.1 |
-| 16 | 12 µs | 199 | 118 | 83.9 |
+| 1 | nothing | 0.8 | 1.3 | 1.3 |
+| 2 | nothing | 1.1 | 2.9 | 2.2 |
+| 4 | nothing | 1.7 | 3.5 | 3.5 |
+| 16 | nothing | 5.5 | 10.7 | 10.5 |
+| 1 | 2 µs | 2.7 | 3.3 | 3.3 |
+| 2 | 2 µs | 5.2 | 7.8 | 7.3 |
+| 4 | 2 µs | 9.8 | 12.9 | 12.8 |
+| 16 | 2 µs | 37.7 | 44.7 | 43.7 |
+| 1 | 5 µs | 5.8 | 6.3 | 6.3 |
+| 2 | 5 µs | 11.2 | 9.6 | 10.6 |
+| 4 | 5 µs | 21.8 | 20.2 | 21.2 |
+| 16 | 5 µs | 85.7 | 58.2 | 47.4 |
+| 1 | 12 µs | 12.8 | 13.4 | 13.4 |
+| 2 | 12 µs | 25.3 | 15.7 | 19.4 |
+| 4 | 12 µs | 50.0 | 33.6 | 31.8 |
+| 16 | 12 µs | 198 | 114 | 78.5 |
 
-A group of its own around such a call adds 0.5 to 2 µs (up to 0.11.0 26 to 96 µs each time). The first one of a thread takes some 110 to
+A group of its own around such a call adds 0.5 to 2 µs. The first one of a thread takes some 110 to
 200 µs, and so does one after a second or two without any, since it opens a ring.
 
 So more cores are worth it for several tasks of some 10 µs or more at a time, for many of 5 µs, or with many connections. What takes less than
 about 5 µs is better not split up: with several cores each task costs some 0.5 µs more than with one, and to wake a thread that is to help takes 5 to 12 µs, longer than such a task itself.
 
-Where tasks last some 5 to 20 µs, a thread that is through with one stays awake for up to 10 µs for the next (since 0.14.0), but not on macOS, where that brought less than it cost.
-It takes processor time: calls as in the table, one behind the other without a pause, take 21 to 24% more of it in the same time with two cores than in 0.13.1, and 32 to 40% more with four.
-In a server on four cores that is half idle a request takes as much as before, to within 3% (10,000 and 100,000 requests a second, 2 µs of work in each). With an `io.all` of four
-tasks of 5 µs in each request half of the answers come 3 to 18% sooner, and the slowest 1% 10 to 31%. With 10,000 of these a second each takes 9% less to 4% more processor time, but 9 to 11%
-more on an EPYC 9V45; with 40,000 it is 1% less to 7% more, most on a Xeon 6973P-C. With more of them than it can answer, the server answers as many as before, to within 1.3%.
+Where tasks last some 5 to 20 µs, a thread that is through with one stays awake for up to 10 µs for the next, but not on macOS, where that brought less than it cost.
+Where such calls follow each other without a pause, that takes processor time: 21 to 24% more with two cores and 32 to 40% more with four. In a server that is half idle a request
+takes as much as without it, to within 3%. Where each request hands four tasks of 5 µs to an `io.all`, half of the answers come 3 to 18% sooner and the slowest 1% 10 to 31%, for 9% less
+to 11% more processor time.
 
 A single task that is waited for at once, as here, begins on the thread that waits, without waking another one. One that you `start`
 while you compute yourself goes to another core: 20 ms there and 20 ms here take 20 ms together with `cores=2`.
 
+#### Against servers written by hand
+
+How far is it to what somebody can write by hand for one purpose? Two benchmarks by others, each round with all three programs on the same machine, one behind the other.
+
+[HttpArena](https://github.com/http-arena/HttpArena) has an HTTP server in C23 that uses io_uring and nothing else. Against it the same answers from a server in Pion, on four machines of
+GitHub's with Linux 7.0, where the server has two of the four processors. In the last row each request waits on a timer before its answer:
+
+| HTTP | By hand, requests a second | `Auto` | `Fibers` | By hand, the slowest 1% | `Auto` | `Fibers` |
+| --- | --- | --- | --- | --- | --- | --- |
+| 512 connections that stay | 239,000 | **−17 to −7%** | **−9 to −5%** | 2.6 ms | 2.9 ms | 2.8 ms |
+| 512 connections, a new one after each 10 requests | 148,000 | 0 to +1% | +2 to +6% | 5.1 ms | 6.1 ms | 4.6 ms |
+| 4096 connections, each answer after a pause | 91,000 | +41 to +86% | +53 to +87% | 59.3 ms | 37.4 ms | 32.6 ms |
+
+[netbench](https://github.com/AFK-surf/netbench) (commit `66106b51`) has services of several processes each. By hand they are loops over epoll in Pion, with `aio` tasks that read as if each were
+alone. Two machines for each row, with Linux 7.0:
+
+| Services | By hand, a second | `Auto` | `Fibers` | By hand, the slowest 1% | `Auto` | `Fibers` |
+| --- | --- | --- | --- | --- | --- | --- |
+| A gateway before three services, 128 connections | 57,000 | −2 to +2% | 0 to +7% | 5.1 ms | 5.0 ms | 4.9 ms |
+| the same, one request in 20 computes ten times as long | 15,000 | −2 to +1% | −2 to +2% | 22.2 ms | 22.5 ms | 22.1 ms |
+| Keys and values in three parts, 256 connections | 83,000 | +7 to +11% | +16 to +19% | 7.7 ms | 7.1 ms | 6.6 ms |
+| Three brokers that pass messages on to 600 receivers | 558,000 | +37 to +40% | +19 to +20% | 23.2 ms | 69.6 ms | 38.1 ms |
+| A log written to two followers as well, 64 connections | 85,000 | **−3%** | 0% | 1.9 ms | 2.1 ms | 2.0 ms |
+
+- **C by hand is ahead with connections that stay and always have a request**: `Fibers` answer 5 to 9% fewer requests a second and `Auto` 7 to 17%. With a new connection after each 10
+  requests both are level or ahead, and where each answer waits for a timer they answer 41 to 87% more.
+- **Both are as fast as loops over epoll by hand or faster**, except that the log with `Auto` takes 3% fewer entries. The brokers pass on 19 to 40% more messages, but the slowest 1% of
+  these take longer: 38 ms with `Fibers` and 70 ms with `Auto` in place of 23 ms.
+
+How to run them: [HttpArena](bench/http-arena/README.md#after-a-change-to-aio), [netbench](https://github.com/AFK-surf/netbench/blob/main/docs/PION_AIO.md).
+
 #### Against zio
 
-[zio](https://github.com/lalinsky/zio) implements `std.Io` in Zig. We ran [its benchmarks](bench/zio/README.md) with
-`Backend::Fibers` on one and four cores on GitHub's x86-64 machines with Linux 6.8 and 7.0. Explicit `Backend::Fibers`
-uses io_uring on Linux; the tasks of `Backend::Auto` are `Fibers` that wait with epoll on Linux and with a kqueue on macOS.
+[zio](https://github.com/lalinsky/zio) implements `std.Io` in Zig. We ran [its benchmarks](bench/zio/README.md) in January 2027 with `aio` 0.15.10, zio 0.20.1, Go 1.27.5 and Tokio 1.52.3 on
+one and four cores of GitHub's x86-64 machines with Linux 6.8 and 7.0, with `Fibers` by name, which wait with io_uring.
 
-- [27 December 2026](https://github.com/AFK-surf/pion-native/actions/runs/52123198132) — `aio` 0.14.0 (`12a5ce5c`, Pion 0.2.1) against zio 0.20.1 (Zig 0.17.1).
-- The Go 1.27.5 and Tokio 1.52.3 columns are from [earlier runs](bench/zio/README.md#go-and-tokio) with
-  `aio` at `d9488c54` and `720d1728`.
+How much more `Fibers` gets done in the same time than the others, from the machine where it does worst to the one where it does best, four machines for each row. **Bold** means behind
+on every one:
 
-The percentages show how much more or less `Fibers` gets done in the same time. The range covers the EPYC 7763, 9V74
-and 9V45 and the Xeon 8573C wherever we had enough machines. It includes uncertain estimates. **Bold** means behind on
-every processor. If no processor alone shows a clear difference, we give the result across all machines or “the same”
-if that too is uncertain. We round differences below 0.5% to zero in the ranges.
-
-| | zio, one core | zio, four cores | Go, four cores (earlier) | Tokio, four cores (earlier) |
+|  | zio, one core | zio, four cores | Go, four cores | Tokio, four cores |
 | --- | --- | --- | --- | --- |
-| 10,000 tasks that do nothing, `start` | −4.1 to +60% | +164 to +320% | −32 to +16% | +95 to +234% |
-| the same, `concurrent` | −47 to +13% | +51 to +106% | **−60 to −46%** | +13 to +54% |
-| 10,000 tasks that sleep for 10 ms, `start` | +4.6 to +15% | +29 to +47% | **−46 to −36%** | **−63 to −57%** |
-| the same, `concurrent` | +3.1 to +13% | +23 to +42% | **−48 to −39%** | **−65 to −58%** |
-| Two tasks send a number to and fro | +30 to +141% | −0.9 to +24% | +167 to +213% | +300 to +432% |
-| 100 such pairs | +31 to +89% | +9.5 to +18% | +43 to +112% | −5.6 to +48% |
-| 1000 tasks send to one | +14 to +220% | +147 to +252% | +60 to +227% | +38 to +95% |
-| One task sends to 1000 | +20 to +50% | +149 to +220% | +33 to +146% | +53 to +125% |
-| 1000 send to one, which works on each number | +3.7 to +5.6% | +3.0 to +9.0% | −5.1 to +7.7% | +13 to +23% |
-| One sends to 1000, which work on each number | 0 to +1.4% | +5.9 to +15% | **−11 to −7.9%** | −15 to +1.2% |
-| 1 connection, 4 KB to and fro | the same | +1.0 to +7.2% | +5.9 to +13% | the same |
-| 1000 connections, 64 bytes to and fro | −6.2 to +2.5% | the same | +5.2 to +7.9% | the same |
-| 64 connections, 16 messages of 64 bytes at once | the same | +2.0 to +3.0% | −1.9 to 0% | **−7.0 to −6.2%** |
-| 1 connection, the server only receives | the same | −1.4% | −1.2 to +8.8% | 0 to +2.3% |
-| 8 connections, the server only receives | 0 to +6.0% | the same | −7.4 to −1.8% | −8.0 to −3.8% |
-| 1 connection, the server only sends | the same | the same | −6.3 to +0.9% | −4.9% |
-| 8 connections, the server only sends | the same | −7.5 to 0% | **−9.1 to −6.1%** | **−11 to −5.3%** |
-| HTTP, 128 connections | the same | −2.0 to +2.4% | +1.2 to +3.9% | −3.4 to +5.2% |
-| HTTP, 512 connections | the same | +1.1 to +3.8% | +3.6 to +6.6% | −2.1 to 0% |
+| 10,000 tasks that do nothing, `start` | −13 to +33% | +161 to +390% | −40 to +18% | +71 to +281% |
+| the same, `concurrent` | **−49 to −11%** | +56 to +157% | **−64 to −38%** | +2 to +100% |
+| 10,000 tasks that sleep for 10 ms, `start` | 0 to +24% | +41 to +64% | **−42 to −28%** | **−58 to −49%** |
+| the same, `concurrent` | −2 to +22% | +37 to +60% | **−43 to −30%** | **−59 to −51%** |
+| Two tasks send a number to and fro | +27 to +136% | −4 to +28% | +207 to +221% | +309 to +359% |
+| 100 such pairs | +23 to +97% | +9 to +29% | +48 to +136% | −5 to +49% |
+| 1000 tasks send to one | −2 to +155% | +134 to +162% | +104 to +149% | +89 to +110% |
+| One task sends to 1000 | +6 to +52% | +151 to +214% | +47 to +101% | +115 to +170% |
+| 1000 send to one, which works on each number | +4 to +6% | +4 to +7% | −4 to +6% | +11 to +20% |
+| One sends to 1000, which work on each number | −1 to +1% | +13 to +17% | **−12 to −5%** | −12 to +3% |
+| 1 connection, 4 KB to and fro | −1 to +3% | 0 to +10% | +4 to +13% | −1 to +6% |
+| 1000 connections, 64 bytes to and fro | −2 to +2% | −1 to 0% | +5 to +16% | −2 to +4% |
+| 64 connections, 16 messages of 64 bytes at once | −3 to 0% | 0 to +3% | −3 to 0% | **−8 to −6%** |
+| 1 connection, the server only receives | −4 to +2% | −2 to +1% | −1 to +7% | +1 to +4% |
+| 8 connections, the server only receives | 0 to +16% | −2 to +1% | −5 to +1% | −8 to 0% |
+| 1 connection, the server only sends | −5 to +2% | −3 to +8% | **−13 to −1%** | −11 to 0% |
+| 8 connections, the server only sends | −2 to +4% | **−7 to −2%** | −11 to +1% | −7 to +4% |
+| HTTP, 128 connections | −9 to +12% | −5 to +5% | +1 to +7% | −5 to +5% |
+| HTTP, 512 connections | 0 to +7% | −2 to +2% | +1 to +5% | −4 to +2% |
 
-- **10,000 tasks that sleep for 10 ms.** With `io.start`, `aio` gets 4.6 to 15% more done than zio on one core and
-  29 to 47% more on four. In the earlier four-core runs this workload took 1.6 to 1.9 times as long in `aio` as in Go
-  and 2.4 to 2.9 times as long as in Tokio.
-- **1,000 tasks sending to one.** On one core `aio` gets 14% more done than zio on the EPYC 7763 and 17% more on the 9V74.
-  With two tasks sending to each other on four cores, the difference is unclear on the 7763 and `aio` gets 3% more done on the 9V74.
-  That is the middle of 16 programs with their functions shuffled. The program as it is usually linked gets 21% less done
-  than zio's on the 7763 and 25% less on the 9V74 ([more on that](bench/zio/README.md#where-aio-trails-zio)).
+- **With four cores `Fibers` start tasks and pass on messages faster than zio**, in all rows but two tasks that talk to each other, where it depends on the processor. With one core zio is
+  ahead where tasks do nothing and each gives a Future.
+- **Over the network the four are close together**, from 13% less to 16% more.
+- **With four cores `Auto` is ahead of zio in the same rows, and level with it over the network. With one core it is behind in half of the rows** ([the numbers](bench/zio/README.md#with-auto)),
+  since another thread has to run its tasks there and they wait with epoll: 10,000 tasks that do nothing take 2.3 to 3.1 times as long, 1000 that send to one pass on 32 to 39% less, 1000
+  connections get up to 29% less done and HTTP 6 to 9%.
 - **`concurrent` gives a Future that somebody may wait for, `start` does not.** Nor do the tasks of `zio` and Go, so the rows with `start` hold against these two, and those with
   `concurrent` against Tokio.
-- [All cells for each kind of processor](bench/zio/README.md#what-came-out), on how many machines they were measured, and how.
-- **The default, `Auto`,** gets less done on one core than `Fibers` by name: whoever opens a group there runs none of its tasks, so each
-  goes to another thread first, and all wait with epoll. With `cores=1`, 10,000 tasks that do nothing take 7 to 12 times as long as zio
-  (4.7 ms with `io.start` and 8.1 ms with `io.concurrent` against 0.68 ms for zio, median of 11 rounds on a Ryzen 7 PRO 8845HS, Linux 6.12;
-  7 to 15 ms against 1 to 2 on three GitHub machines on [28 December 2026](https://github.com/AFK-surf/pion-native/actions/runs/52242947380)),
-  while 1,000 tasks sending to one take about 1.7 times as long as zio (1.70 ms against 0.99 ms on that same Ryzen; since 0.14.3, single-core
-  `Auto` channels on Linux and Windows no longer take the queue lock). In that 28 December GitHub run (three machines for each row), `cores=1` also got 17 to 45%
-  less done where tasks sleep and 3 to 14% less with HTTP or 1,000 connections; on four cores 10,000 tasks that do nothing got 4 to 33% less
-  done than with zio and 1,000 connections 5 to 11% less, while the other rows were within 8% or ahead, by up to three times.
-
-#### Without io_uring
-
-Where the system refuses io_uring, as in most containers, `Fibers` waits with epoll. The servers of [zio's benchmarks](bench/zio/README.md) with
-all four cores of a machine of GitHub's (x86-64): how much others get done in a second against `Fibers` with epoll in the same round, and "the same"
-where the rounds do not tell which is faster. `zio` uses epoll here, too. The mean of 8 machines (HTTP: 12), half of them with Linux 6.8 and half with
-7.0, for each the median of 9 to 14 rounds; Go 1.27.5, Tokio 1.52.3, `zio` 0.20.1. Measured on 26 December 2026.
-
-| | `Fibers` with io_uring | Go | Tokio | `zio` |
-| --- | --- | --- | --- | --- |
-| 1 connection, 4 KB to and fro | the same | 9% less | the same | 1% less |
-| 1000 connections, 64 bytes to and fro | 5% more | the same | 10% more | the same |
-| 64 connections, 16 messages of 64 bytes at once | 2% more | 3% more | 9% more | 2% less |
-| 1 connection, the server only sends | 3% less | 3% less | 2% more | 4% less |
-| 8 connections, the server only sends | 6% less | the same | 2% more | 1% less |
-| 1 connection, the server only receives | 2% more | 4% less | 1% more | the same |
-| 8 connections, the server only receives | 2% less | 1% more | 4% more | the same |
-| HTTP, 128 connections | the same | 3% less | the same | 2% less |
-| HTTP, 512 connections | 1% more | 4% less | 2% more | 1% less |
-
-With one core io_uring gets more done where many clients ask for little: 10% with 1000 connections or with HTTP and 128, 11% with HTTP and 512. That is 1 to
-15% with Linux 7.0 or on an Intel Xeon 8573C, and 10 to 28% on AMD's processors with Linux 6.8: with epoll each receive and each send is a system call of its
-own, and io_uring is given many at once. The other rows are within 3% there. Tasks that only talk to each other, begin, end or sleep take as long as with
-io_uring on one core, and up to 10% less time on all four.
-
-#### One more machine
-
-An AMD Ryzen 7 PRO 8845HS with Linux 6.12.122 and btrfs, medians of seven rounds, measured by somebody who did not write the
-library. It does not agree with the tables above everywhere, so measure on yours. 5000 clients that talk without a pause, one
-core for the server:
-
-| | Answers a second | The slowest 1% | Memory, page tables too |
-| --- | --- | --- | --- |
-| A loop over epoll by hand, C | 167,000 | | |
-| `Fibers` | 152,000 | | 66 MB |
-| `Batch`, `recv`, `Uring` | 172,000 | | |
-| `Batch`, `recv_all`, `Uring` | 144,000 | | |
-| `Threads` | 63,000 | 546 ms | 114 MB |
-| Zig 0.17 `Threaded` | 95,000 | 195 ms | 1522 MB |
-| Zig 0.18-dev `Evented` | 112,000 | | 180 MB |
-
-- **`Threads` gives a third fewer answers than Zig's threads**, where the machines of GitHub had 10 to 13% fewer.
-  The time goes into how a task waits: it tries `recv`, then `poll`s its socket together with a word of a cancel, while Zig
-  sleeps in one `recv` and breaks that off with a signal. On a third machine (6.12, noisy, medians of 7 runs) a C program
-  that only waits like that gave 40,500 answers a second, the library 39,000, one that sleeps in `recv` 46,600, and Zig
-  44,300, there with 9% of the clients left without any answer for 2 s.
-- **`recv_all` costs 15% more than `recv`** (6.1 µs an answer against 5.3), where it had cost less on 6.8 and 7.0.
-
-Processor time for 4 KB of a file through the page cache, µs: btrfs does far more for a write than ext4, so there is less to gain.
-
-| | `Fibers` | Zig 0.18-dev `Evented` |
-| --- | --- | --- |
-| Write, one at a time | 13.8 | 17.5 |
-| Write, 32 at a time | 14.0 | **12.1** |
-| Read, in memory, one at a time | 1.3 | |
-| Read, in memory, 32 at a time | 1.0 | |
+- [How it is measured](bench/zio/README.md), and what each machine gave.
 
 Where it loses:
 
-- **Tasks of up to some 2 µs take longer with several cores than with one**, and a few of 5 µs gain nothing, see [the table](#more-than-one-core).
-- **In the earlier runs against Go and Tokio**, with four cores ten thousand tasks that sleep at once take 1.6 to 1.9 times as long as in Go, and 2.4 to 2.9 times as long as in Tokio. With eight connections that
-  only send or only receive these two get 2 to 13% more done, and Go 9 to 12% more where one task sends to a thousand that work on what they get. With one core Go passes messages from one
-  task to a thousand 1.2 to 2.2 times as fast. See [the full table](bench/zio/README.md#what-came-out).
-- **Against zio on one core**, starting empty tasks with `io.start` falls 4.1% behind on the EPYC 7763. With `io.concurrent`,
-  which also returns a Future, it falls 47% behind on the 7763 and 42% on the 9V74. With 1,000 connections (`many`),
-  `aio` gets 2.8% less done on the Xeon 8573C.
-- **Against zio on four cores**, the server sending on eight connections (`recv8`) trails by 7.5% on the EPYC 7763 and
-  5.1% across all machines. With the server receiving on one connection (`send1`), only the combined result shows a gap of 1.4%.
-  Two tasks sending to each other get 21% less done on the 7763 and 25% less on the 9V74 when the program is linked as
-  usual ([more on that](bench/zio/README.md#where-aio-trails-zio)).
-- **Against a loop by hand** it takes some 7% more with 5000 busy clients, up to 15% more when they are not busy, and
-  some 13 KB for each client where that takes nothing.
-- **One small read from memory** costs 0.2 to 0.3 µs more than `pread`, which is a sixth on Linux 6.8 and two fifths
-  on 7.0.
-- One round differs from the next by 10 to 20%, so a few percent mean nothing. On Linux 6.8 the 7% more with 5000 busy clients
-  are the middle of rounds from 10% less to 59% more; the three machines by themselves gave 6, 6 and 24% more.
-
-Zig's `Evented` of the development version 0.18.0-dev.2015 cannot listen yet; an ordinary thread took the clients for it. That
-of the releases 0.17.0 and 0.17.1 does not compile on Linux.
+- **Tasks of up to some 2 µs take longer with several cores than with one**, and a few of 5 µs gain little, see [the table](#more-than-one-core).
+- **Starting tasks with `concurrent`** gets 11 to 49% less done than zio on one core. With `start`, which gives no result, as with zio and Go, it is between 13% less and 33% more, and against Go
+  on four cores between 40% less and 18% more.
+- **10,000 tasks that sleep at once** get 28 to 42% less done than with Go and 51 to 59% less than with Tokio, since each has a stack of its own.
+- **One task that sends to 1000 which compute** gets 5 to 12% less done than with Go on four cores.
+- **Over the network with four cores** it is 2 to 7% less than with zio where the server sends to 8 connections, 1 to 13% less than with Go where it sends to one, and 6 to 8% less than with
+  Tokio where 16 messages come at once.
+- **Against a loop over epoll by hand** `Auto` takes 15 to 24% more with 5000 busy connections, both take 12 to 17% more where the server is not busy, and each connection takes some 13 KB
+  where that loop needs nothing. Against C by hand over io_uring see [above](#against-servers-written-by-hand).
+- **One small read from memory** takes 0.3 to 0.6 µs more than `pread`, which is 30 to 42%, and a `direct` one that comes alone 3 to 5 µs more.
+- One round differs from the next by 10 to 20%, so a few percent mean nothing.
 
 ## What every implementation guarantees
 
@@ -1206,42 +1176,24 @@ aio: PION_AIO_TASKS is "fibres", neither `fibers` nor `threads`. So `Auto` took 
 
 ### What was measured
 
-On Linux only: three idle machines of GitHub for each of two kernels, 7.0 and 6.8 (4 virtual processors, ext4), one thread
-serving, everything on the loopback; medians. "By hand" is a loop over epoll that shares one buffer among all connections, as `std/net` does it.
-
-Processor time for one answer of an echo server with 64-byte messages, against the loop by hand. The clients send the next
-message as soon as they have the answer, so the server's processor is always busy; only in the last row they send 40,000
-messages a second, a third to two thirds of what it can do:
+The echo server of [the tables above](#what-was-measured-of-fibers), on the same machines and at the same time, as a `Batch` in four ways. Processor time for one answer to 64 bytes,
+against the loop over epoll by hand in C. One thread serves, and clients who ask again at once keep its processor busy; in the last two rows all together send 40,000 messages a second:
 
 | Connections | Linux | `recv`, `Uring` | `recv`, `Epoll` | `recv_all`, `Uring` | `recv_all`, `Epoll` |
 | --- | --- | --- | --- | --- | --- |
-| 100 | 7.0 | 5% less | **12% more** | 3% more | **13% more** |
-| 100 | 6.8 | 15% less | **10% more** | **19% more** | **11% more** |
-| 1000 | 7.0 | 11% less | 11% less | 20% less | 10% less |
-| 1000 | 6.8 | the same | 17% less | 17% less | 19% less |
-| 2500 | 7.0 | 1% less | 6% less | 14% less | 5% less |
-| 2500 | 6.8 | the same | 10% less | 16% less | 10% less |
-| 5000 | 7.0 | 3% less | 5% less | 16% less | 6% less |
-| 5000 | 6.8 | 6% more | 4% less | 13% less | 7% less |
-| 5000, not busy all the time | 7.0 | 8% more | 8% more | 3% more | the same |
-| 5000, not busy all the time | 6.8 | **10% more** | 1% more | the same | 4% more |
+| 100 | 7.0 | the same | the same | the same | the same |
+| 100 | 6.8 | 6% less | the same | the same | the same |
+| 1000 | 7.0 | the same | the same | the same | the same |
+| 1000 | 6.8 | the same | the same | the same | the same |
+| 5000 | 7.0 | the same | 3% less | 13% less | 5% less |
+| 5000 | 6.8 | the same | the same | 9% less | the same |
+| 5000, not busy all the time | 7.0 | **15% more** | 8% more | 7% more | 9% more |
+| 5000, not busy all the time | 6.8 | 6% more | **12% more** | 8% more | **10% more** |
 
-These are numbers of the C part. The same server written in Pion, as `examples/echo` is:
+While the clients keep the processor busy, a `Batch` with `recv` takes as much as the loop by hand or a little less. With 1000 connections or more `recv_all` with `Uring` takes 10 to 14% less
+than `recv`, with 100 it takes 10 to 13% more. Where the server is not busy all the time a `Batch` takes 6 to 15% more than the loop by hand, whichever way it receives.
 
-| Connections | Linux | `recv`, `Uring` | `recv`, `Epoll` | `recv_all`, `Uring` | `recv_all`, `Epoll` |
-| --- | --- | --- | --- | --- | --- |
-| 1000 | 7.0 | 6% less | 7% less | 20% less | 3% less |
-| 1000 | 6.8 | 1% less | 14% less | 14% less | 13% less |
-| 5000 | 7.0 | 2% more | 1% less | 14% less | the same |
-| 5000 | 6.8 | 2% more | 3% less | 9% less | 3% less |
-| 5000, not busy all the time | 7.0 | **13% more** | **15% more** | 4% more | **10% more** |
-| 5000, not busy all the time | 6.8 | 9% more | **12% more** | 6% more | 6% more |
-
-One round differed from the next by 10 to 20%, with 100 connections by more, so a few percent mean nothing. With a single
-connection the difference was smaller than that. So with many connections and the processor at its limit, `recv` costs
-about what the loop by hand does, and `recv_all` with `Uring` less. With 100 connections, or with time to spare, a batch
-mostly uses more. Between 6.8 and 7.0 the kernel changed how much io_uring reads at once (6.14 or so); the library works
-differently on each side of that.
+Between 6.8 and 7.0 the kernel changed how much io_uring reads at once (6.14 or so); the library works differently on each side of that.
 
 From 6.12 on the kernel puts what `recv_all` gets into the buffers itself (since 0.15.6, from 6.14 on until then), which saves a system
 call for each message. Three machines of GitHub's with 6.12, one core for the server, answers a second:
@@ -1253,33 +1205,9 @@ call for each message. Three machines of GitHub's with 6.12, one core for the se
 | 1000 | 1 to 2% more | 4 to 6% more |
 | 5000 | the same | from 5% less to 8% more |
 
-With thousands of connections the library still reads most of them itself there, each in its turn. On [one more machine](#one-more-machine)
-with 6.12 and 5000 of them `recv_all` was slower than `recv`.
+With thousands of connections the library still reads most of them itself there, each in its turn.
 
-5000 clients at once, all of whom talk without a pause: until the last one had its first answer.
-
-| | Linux | `recv`, `Uring` | `recv`, `Epoll` | `recv_all`, `Uring` | `recv_all`, `Epoll` | By hand |
-| --- | --- | --- | --- | --- | --- | --- |
-| All connected, then all begin to talk | 7.0 | 0.09 s | 0.09 s | 0.07 s | 0.08 s | 0.09 s |
-| All connected, then all begin to talk | 6.8 | 0.09 s | 0.09 s | 0.11 s | 0.08 s | 0.09 s |
-| 1000 are talking, 4000 more come; 64 `accept` under way | 7.0 | 0.12 s | 0.13 s | 0.11 s | 0.13 s | 0.17 s |
-| 1000 are talking, 4000 more come; 64 `accept` under way | 6.8 | 0.22 s | 0.18 s | 0.24 s | 0.17 s | 0.28 s |
-| The same, written in Pion | 7.0 | 0.12 s | 0.13 s | 0.11 s | 0.13 s |  |
-| The same, written in Pion | 6.8 | 0.21 s | 0.15 s | 0.18 s | 0.14 s |  |
-| The same in C with one `accept` under way | 7.0 | 1.40 s | 0.80 s |  |  |  |
-| The same in C with one `accept` under way | 6.8 | 0.79 s | 0.76 s |  |  |  |
-
-Processor time for one read of 4 KB at a random place, in µs (range over three machines, Linux 7.0, ext4):
-
-| | `pread` | `Uring` | `Epoll` |
-| --- | --- | --- | --- |
-| In memory, one at a time | 0.7 to 0.9 | 1.1 to 1.4 | 0.9 to 1.1 |
-| In memory, 32 at a time | 1.1 | 0.8 to 0.9 | 0.9 to 1.0 |
-| `direct`, one at a time | 6 to 11 | 6 to 11 | 20 to 31 |
-| `direct`, 32 at a time | 9 to 10 | 3.5 to 4.2 | 27 to 29 |
-
-Reading a file from front to back is no faster with io_uring. The numbers for reading are those of the C part;
-the Pion side adds a little to each operation.
+Have several `accept` under way, 64 for instance. With a single one each new client waits until the one before was taken and the next `accept` was asked for.
 
 On macOS only tasks that talk to each other were measured, in C: with `Fibers` on one core a value goes from one task to another and back in 0.13 to 0.16 µs,
 and a task that does nothing takes 0.05 to 0.06 µs with its start (an M4 with macOS 27.2, and GitHub's virtual M1 with macOS 15). On Windows nothing was measured but what [stands above](#fibers-on-windows). What was checked there is that it works: the test suite

@@ -49,3 +49,11 @@ use the Pion release in `pion-aio/Dockerfile`. When `aio` needs a newer one, upd
 `WHERE="new"` adds where the time goes in that copy, by function and by line of the source. `OTHERS="velvet tokio"` lets
 other entries take turns with them, and `PROFILES="async async-8192"` has the second one with 8192 connections: what
 helps at one number may cost at another.
+
+The server asks for `Backend::Fibers`. `AUTO="NAME.."` builds it for these copies with an `Io` that is given no backend. So this
+compares both with the entry that was written by hand in C23 on io_uring:
+
+```sh
+AUTO=auto OTHERS=httparena-io_uring ./compare.sh fibers=../.. auto=../.. > hand.log
+python3 compare.py --against httparena-io_uring hand.log
+```

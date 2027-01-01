@@ -93,7 +93,7 @@ void pion_aio_test_tick(int64_t ns) {
   t_tick = ns;
   t_clock = ns ? now_ns() : 0;
   if (!s) return;
-  s->row_from = s->turns_from = s->turn_at = s->lap.since = s->looked_at = s->fewer = s->crowd = s->doubts = 0;
+  s->since = s->row_from = s->turns_from = s->turn_at = s->lap.since = s->looked_at = s->fewer = s->crowd = s->doubts = 0;
   UNASK(s, 0);
 }
 /* The time there, after `more` ns. */
@@ -239,10 +239,10 @@ static void row_look(sched *s) {
   s->row_from = now;
   s->row_at = s->switches;
 }
-/* So many have their turn from the line while something is owed to it: all that can go on but those that were called for a `Mutex` and stand in front, or behind the next one there (`line_behind`). Whoever something else
- * woke stands in front, too, but goes to the end of the line then (`line_first`). With crews nobody goes in front for long, and with `seats` nobody asks. */
+/* So many have their turn from the line while something is owed to it: all that can go on, wherever they lie (`can_go`), but those that were called for a `Mutex` and stand in front, or behind the next one there
+ * (`line_behind`). Whoever something else woke stands in front, too, but goes to the end of the line then (`line_first`). With crews nobody goes in front for long. */
 static int32_t line_stands(const sched *s) {
-  int32_t n = s->seats || s->crewed ? 0 : s->nready;
+  int32_t n = s->crewed ? 0 : can_go(s);
   const fiber *f = s->ready;
   for (int behind = 0; n && f && (f->led || !behind++); f = f->next) n -= f->led && f->awaited;
   return n;

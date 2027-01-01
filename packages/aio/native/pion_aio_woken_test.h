@@ -1325,7 +1325,7 @@ static void test_soft_doubts(int64_t io) {
   }
 }
 /* And whoever was quick after all goes in front as ever: of two that wake each other one goes there each other time, however long they compute, and behind each of their turns the line has one. (With turns that count as long the
- * line would have one behind 32 of theirs, and a hundred in line waited more than twice as long for that.) Where one of them takes long `once` that turn alone is one of these, and the next one of the same task. */
+ * line would have one behind 32 of theirs, and a hundred in line waited more than twice as long for that.) Where one of them takes long `once`, all in line have a turn before its partner goes on, and again before it does. */
 static struct { int others, once, begun, over, row, most, turns, told; } g_each_other;
 static void each_other(fjob *j) {
   int64_t v;
@@ -1343,7 +1343,7 @@ static void in_line_beside(fjob *j) {
   for (g_each_other.begun++; !g_each_other.over; g_each_other.turns++, g_each_other.row = 0) IS(pion_aio_check(j->io), 0);
 }
 static void test_soft_two(int64_t io) {
-  static const struct { int us, others, once; } of[] = {{80, 100, 0}, {100, 100, 0}, {200, 100, 0}, {290, 100, 0}, {100, 3, 0}, {100, 3, 350}};
+  static const struct { int us, others, once; } of[] = {{80, 100, 0}, {100, 100, 0}, {200, 100, 0}, {290, 100, 0}, {100, 3, 0}, {100, 4, 350}};
   for (int k = 0; k < (int)(sizeof of / sizeof *of); k++) {
     static fjob j[102];
     chan *c[2] = {CHAN(1), CHAN(1)};
@@ -1354,7 +1354,7 @@ static void test_soft_two(int64_t io) {
     by_that_clock(io, j, 2 + of[k].others);
     if (getenv("SHOW")) fprintf(stderr, "two that wake each other and compute for %d us (and %d once) beside %d: %d times in a row, and the others had %d turns beside 600 of theirs; %d counted as long\n", of[k].us, of[k].once, of[k].others, g_each_other.most, g_each_other.turns, g_each_other.told);
     IS(g_each_other.most, of[k].once ? 2 : 1); /* behind that next one its partner goes on at once, and each other time from there on (with a hundred in line it depends: once 64 of their turns are over in a row, the thread counts as quick) */
-    IS(g_each_other.told, of[k].once ? 2 : 0);
+    IS(g_each_other.told, of[k].once ? 2 * of[k].others + 3 : 0); /* these, and the three that one of the two has meanwhile. With `seats` nobody counted who stands there, and the partner went on at once */
     CHECK(g_each_other.turns >= 595);
     for (int i = 0; i < 2; i++) pion_rc_dec(c[i]);
   }

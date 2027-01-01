@@ -577,14 +577,6 @@ you get: a bound on how long one task can hold up the others, or the most that a
 So leave it at `Auto` as long as you do not know how long each of your tasks computes. Name `Fibers` where every task soon waits again, or calls
 `io.check()`, and what counts is how much gets done.
 
-**This version has two known exceptions, which the next one is to repair.** Though no task computes for long at a time, and with `Auto` as well, somebody may
-wait for 1 to 3 s there:
-
-- Two or more tasks hand on a `Mutex` and compute for some ms each time that they have it, beside a thousand or more short tasks. With 10 ms each time and
-  2,400 short tasks the longest wait was 2.7 s, with 1,200 some 1 s. With `Fibers` by name it is so on several cores.
-- On one core, several hundred tasks take from one `Channel` and compute for 0.1 ms or more for each value. With 300 tasks the longest wait was 0.9 s, with
-  900 it was 1.6 s.
-
 ### An `Io` for each thread
 
 An `Io` with several cores moves its tasks from thread to thread. Where clients have nothing to do with each other, each thread can

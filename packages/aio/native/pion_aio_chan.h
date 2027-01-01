@@ -9,7 +9,7 @@
  *
  * Not everybody is woken at once. While one is on its way (`coming`), what comes next stays in the channel: it will go on
  * with that by itself, and a switch to somebody else for each value would cost more than all the rest. (Not where turns take
- * long, see `long_way`.) Once it runs it looks whether something was left for others, and then wakes the next (`arrive`).
+ * long or many stand in line, see `long_way`.) Once it runs it looks whether something was left for others, and then wakes the next (`arrive`).
  * Whatever ended its wait, it does so: else values would lie there and everybody sleep. That goes by the thread at which
  * each of them waits: one that is busy for long must not keep others from what they could do now. So the tasks of one thread
  * are a party, all plain threads are one, the parties are a ring, and whether there is anybody to wake is one look at two
@@ -867,10 +867,9 @@ static void give_up(channel *c, waiter *w, int side) {
   leave(c, w, side);
   if (one) bare_next(c, w, side);
 }
-/* Once turns take long at this thread, one that is on its way stands in line for as long as all others there compute. So nothing is left for it then,
- * and what comes goes to whoever waits next. Else the task that brought it takes it again at once, as often as it likes, and of many that share a few
- * tokens most get none (`test_woken_tokens`). And of several that wait each would be called only once the one before it had its turn (`test_how_late`). */
-QUICK int is_long_way(const sched *me) { return me && ARE_LONG(me); }
+/* Once turns take long at this thread, or so many stand in line there that fewer go in front (`fewer`), one that is on its way comes only when all others there have computed. So nothing is left for it then, and what
+ * comes goes to whoever waits next. Else whoever runs takes it again at once, as often as it likes, and of many that share a few tokens most get none (`test_woken_tokens`). And each would be called only once the one before it had its turn (`test_how_late`). */
+QUICK int is_long_way(const sched *me) { return me && (ARE_LONG(me) || me->fewer); }
 QUICK int long_way(void) { return is_long_way(t_sched); }
 /* Who is to be woken next, or NULL: nobody waits, or of each party that does one is on its way, and will look. */
 static waiter *next_of(channel *c, int side) {

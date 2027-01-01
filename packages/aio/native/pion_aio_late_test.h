@@ -16,7 +16,7 @@
  *   (c1.)9  does what is in there 9 times
  * Without a number it is 0. */
 #define LATE_PROMISED INT64_C(300000000) /* ns: so says the README */
-enum { LATE_TASKS = 25, LATE_THINGS = 12, LATE_CHANS = 3 };
+enum { LATE_TASKS = 302, LATE_THINGS = 12, LATE_CHANS = 3 };
 static struct {
   const char *does[LATE_TASKS];
   int64_t most[LATE_TASKS];  /* ns that this one could go on and did not, */
@@ -153,8 +153,9 @@ static const struct { int most[2][2]; const char *of[12]; } g_programs[] = {
   {{{142, 142}}, {"2 L.|c310UL", "2 L1.|c310U1L1", "2 L2.|c310U2L2", "2 L3.|c310U3L3", "1 c140000."}},
   /* One of those that hand on a lock took long before it began to wait for it. When that counted while it was called (`line_first`), it never had its turn either (1.06 s). */
   {{{2, 2}}, {"1 L.c500U", "1 Lc500U.", "1 c2000."}},
-  /* Eight that wait for one `Channel`, beside turns that take long. When the next one was only called once the one before it had its turn (`is_long_way`), the last one waited for 0.6 s. */
+  /* Eight that wait for one `Channel`, beside turns that take long, and 300 whose own are short. When the next one was only called once the one before it had its turn (`is_long_way`), the last one waited for 0.6 and 1.1 s. */
   {{{100, 100}, {100, 100}}, {"2 c50000.", "8 c1n.", "8 gc1"}},
+  {{{97, 97}, {104, 104}}, {"300 g1c290", "1 (n1)300."}},
   /* A lock that is handed on, with somebody in line. */
   {{{2, 2}}, {"1 L.c500U", "1 Lc500U", "1 c2000."}},
   {{{17, 17}}, {"2 L.|c500UL", "1 L.|c500nUL", "1 gc500", "4 c500."}},

@@ -3,6 +3,7 @@
 ///| PION_AIO_TASKS does to a program that leaves the choice to the library: `auto`. `profile.sh` looks at what
 ///| `pionc run --profile` tells of `profile`. `print.py` asks `serve` what each task waits for while clients come and go.
 ///| `held` wants PION_AIO_TASKS=fibers. On Linux `Auto` has epoll then and explicit `Fibers` io_uring, elsewhere both have the same.
+///| `late` looks at how long a task of `Auto` waits for its turn.
 ///| `debug.sh` stops `places` to see what the debugger says of its tasks.
 ///| PION_AIO_REQUIRE_URING=1 and PION_AIO_REQUIRE_EPOLL=1 say what the tasks have to wait with, where that is known, and
 ///| PION_AIO_REQUIRE_GCC=11 which GCC has to have compiled the C part. PION_AIO_FIBERS_CORES picks one of the rounds with 1, 2
@@ -1057,6 +1058,10 @@ pub fn main(world : World) -> Int {
       held_hired(world)
       io_println(world, "held, hired: ok, " + ((clock_monotonic_us() - t) / 1000L).to_string() + " ms")
     }
+    return 0
+  }
+  if what == "late" {
+    late(world)
     return 0
   }
   let io = match aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000, cores=1) {

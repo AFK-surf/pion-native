@@ -193,8 +193,9 @@ export class Ffmpeg {
     const files = target ? [...opened, target] : opened;
     const [first, ...others] = opened.map((file) => file.path);
     const work = jobWork([first, target?.path ?? '', o.videoFilters, o.audioFilters, ...others], o.parts);
+    const encodeOutside = Number(o.encodeOutside) | (o.encodeOutside && o.drawOutside ? 4 : 0);
     const cfg = [
-      Number(inputs[0].decodeOutside), Number(o.encodeOutside), Number(o.video), Number(o.audio),
+      Number(inputs[0].decodeOutside), encodeOutside, Number(o.video), Number(o.audio),
       o.width, o.height, o.fpsNum, o.fpsDen, o.videoBitRate, o.audioBitRate, o.threads ?? 1, o.copy ?? COPY.NONE, o.joined ? inputs.length : 0,
       Number(o.mix ?? false), Number(inputs[0].cutShort ?? false),
       Number(o.encodeAudio ?? false), o.audioPadding ?? 0,

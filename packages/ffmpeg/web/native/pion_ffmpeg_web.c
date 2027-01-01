@@ -562,6 +562,7 @@ typedef struct job {
     int several_ranges; // the file has an edit list that joins parts of the video track
     int decode;      // the caller decodes
     int encode;      // the caller encodes
+    int draw_outside; // the caller draws and encodes video frames without FFmpeg's video filters
     int encode_audio; // the caller encodes the output sound as raw 48 kHz stereo AAC-LC packets
     int audio_padding; // priming samples for out_audio->codecpar->initial_padding
     AVStream *out_video; // the caller's stream
@@ -10005,7 +10006,9 @@ static int32_t start_copy(job_t *j, const char *in_url, const char *url, const i
 
 static int32_t job_start(job_t *j, const int64_t *cfg) {
     const char *const *text = j->texts;
-    j->encode = cfg[PION_FFMPEG_JCFG_ENCODE] != 0;
+    int64_t enc_mode = cfg[PION_FFMPEG_JCFG_ENCODE] & 3;
+    j->encode = enc_mode != 0;
+    j->draw_outside = text[1][0] != 0 && j->encode && (cfg[PION_FFMPEG_JCFG_ENCODE] & PION_FFMPEG_JCFG_DRAW_OUTSIDE) != 0;
     j->want_video = cfg[PION_FFMPEG_JCFG_VIDEO] != 0;
     j->threads = (int)cfg[PION_FFMPEG_JCFG_THREADS];
     j->joined = cfg[PION_FFMPEG_JCFG_INPUTS] != 0;
@@ -10102,7 +10105,7 @@ static int32_t job_start(job_t *j, const int64_t *cfg) {
             j->width = (int)wcfg[PION_FFMPEG_WCFG_WIDTH];
             j->height = (int)wcfg[PION_FFMPEG_WCFG_HEIGHT];
             // An encoder of FFmpeg's says by itself which matrix it is, by the height, unless the caller chose it.
-            int64_t enc_mode = cfg[PION_FFMPEG_JCFG_ENCODE];
+            int64_t enc_mode = cfg[PION_FFMPEG_JCFG_ENCODE] & 3;
             j->force_matrix = enc_mode == 2 || enc_mode == 3;
             j->bt709 = enc_mode == 2 ? 0
                      : enc_mode == 3 ? 1
@@ -10124,7 +10127,7 @@ static int32_t job_start(job_t *j, const int64_t *cfg) {
         }
     }
     if (st == 0) {
-        j->video.done = j->video_index < 0;
+        j->video.done = j->video_index < 0 || j->draw_outside;
         int rc = enter_part(j);
         st = rc < 0 ? status_of(rc) : 0;
     }
@@ -10608,6 +10611,9 @@ int32_t pion_ffmpeg_web_job_push_end(int64_t h) {
     ENTER_JOB(j)
     if (j->copy.mode != 0) {
         return leave(s, PION_FFMPEG_E_BAD_ARG);
+    }
+    if (j->draw_outside) {
+        return leave(s, 0);
     }
     int rc = pass_last(j);
     if (rc >= 0) {
@@ -11109,7 +11115,7 @@ int32_t pion_ffmpeg_web_job_finish(int64_t h) {
                 rc = PION_FFMPEG_E_FRAME_COUNT;
             }
         } else if (j->encode && j->out_video != NULL) {
-            if (j->video_packets_written != j->video_frames_in ||
+            if ((j->draw_outside ? j->video_packets_written <= 0 : j->video_packets_written != j->video_frames_in) ||
                 j->out_video->nb_frames != j->video_packets_written) {
                 rc = PION_FFMPEG_E_FRAME_COUNT;
             }

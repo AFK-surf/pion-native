@@ -499,3 +499,118 @@ test('what is read back from the graphics card, as in Firefox on a Mac, has the 
     await withCard.close();
   }
 });
+
+test('GPU-accelerated export matches FFmpeg filters across BT.709, BT.601, odd-4 sizes, overlays, and recovers on GPU loss', async () => {
+  await Promise.all([
+    film('gpu-hd.mkv', LARGE, 1),
+    film('gpu-sd.mkv', SMALL, 1, ['smpte170m', 'smpte170m']),
+  ]);
+  await exported('gpu-hd.mkv', 'gpu-hd.mp4');
+  await exported('gpu-sd.mkv', 'gpu-sd.mp4');
+  const withCard = await launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
+  try {
+    const cardPage = await withCard.page(`http://localhost:${server.address().port}/test/engine.html`);
+    await cardPage.until(() => window.ready);
+    const out = await cardPage.run(async () => {
+      const Real = Worker;
+      const faulty = (prefer) => {
+        window.Worker = class extends Real {
+          constructor(url, options) {
+            super(String(url).replace('/src/worker.js', '/test/worker.js'), options);
+          }
+        };
+        const eng = new Engine({ prefer });
+        eng.exporter.start();
+        window.Worker = Real;
+        return eng;
+      };
+      const countsOf = (eng) => new Promise((resolve) => {
+        const w = eng.exporter.worker;
+        const onMsg = ({ data }) => {
+          if (data.fault === 'counts') { w.removeEventListener('message', onMsg); resolve(data); }
+        };
+        w.addEventListener('message', onMsg);
+        w.postMessage({ fault: 'counts' });
+      });
+      const makeOverlay = async () => {
+        const c = new OffscreenCanvas(120, 48);
+        const ctx = c.getContext('2d');
+        ctx.fillStyle = 'rgba(220, 40, 40, 0.75)';
+        ctx.fillRect(0, 0, 120, 48);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+        ctx.fillRect(10, 10, 100, 28);
+        return c.convertToBlob({ type: 'image/png' });
+      };
+      const [hdBlob, sdBlob, ovBlob] = await Promise.all([
+        (await fetch('/media/gpu-hd.mp4')).blob(),
+        (await fetch('/media/gpu-sd.mp4')).blob(),
+        makeOverlay(),
+      ]);
+      const cases = [
+        ['bt709-grade', hdBlob, { look: 'film', brightness: 0.1, contrast: 1.15, saturation: 1.2 }, {}],
+        ['odd4-scale', hdBlob, {}, { shortSide: 480 }], // 854x480 (854 % 4 == 2)
+        ['bt601-sd', sdBlob, { brightness: 0.05, contrast: 1.1 }, {}],
+        ['overlay-move', hdBlob, {}, { overlays: [{ image: ovBlob, x: 0.05, y: 0.1, width: 0.25, height: 0.15, fromUs: 100_000, untilUs: 900_000, move: { x: 0.45, y: 0.35, width: 0.3, height: 0.2, easeUs: 400_000 } }] }],
+        ['cover-zoom', hdBlob, { covers: [{ startUs: 0, endUs: 1_000_000, x: 0.1, y: 0.1, width: 0.25, height: 0.25, shape: 'round', look: 'blocks', strength: 2 }], zooms: [{ fromUs: 0, untilUs: 1_000_000, x: 0.1, y: 0.1, width: 0.6, easeUs: 300_000 }], fadeInUs: 250_000 }, {}],
+      ];
+      const toB64 = async (blob) => {
+        const buf = new Uint8Array(await blob.arrayBuffer());
+        let text = '';
+        for (let i = 0; i < buf.length; i += 32768) text += String.fromCharCode(...buf.subarray(i, i + 32768));
+        return btoa(text);
+      };
+      const results = {};
+      for (const [name, blob, edit, opts] of cases) {
+        const [eGpu, eFf] = [faulty({ draw: 'card' }), faulty({ draw: 'ffmpeg' })];
+        const [mGpu, mFf] = await Promise.all([eGpu.open(blob), eFf.open(blob)]);
+        const [rGpu, rFf] = await Promise.all([
+          mGpu.export(edit, { copy: 'never', videoBitRate: 4_000_000, ...opts }),
+          mFf.export(edit, { copy: 'never', videoBitRate: 4_000_000, ...opts }),
+        ]);
+        const [cGpu, cFf] = await Promise.all([countsOf(eGpu), countsOf(eFf)]);
+        results[name] = {
+          gpuB64: await toB64(rGpu.file), ffB64: await toB64(rFf.file),
+          gpuFellBack: rGpu.fellBack, gpuCopied: cGpu.copied, gpuDrawn: cGpu.drawn, ffCopied: cFf.copied,
+        };
+        await Promise.all([rGpu.release?.(), rFf.release?.(), mGpu.close(), mFf.close()]);
+        eGpu.close();
+        eFf.close();
+      }
+      // Mid-export WebGL context loss ('gone') must seamlessly fall back to FFmpeg filters with zero frame loss.
+      const eGone = faulty({ draw: 'card' });
+      eGone.exporter.worker.postMessage({ fault: 'gone', after: 2 });
+      const mGone = await eGone.open(hdBlob);
+      const rGone = await mGone.export({ brightness: 0.1 }, { copy: 'never', videoBitRate: 4_000_000 });
+      results.gone = { b64: await toB64(rGone.file), fellBack: rGone.fellBack };
+      await rGone.release?.();
+      await mGone.close();
+      eGone.close();
+      return results;
+    });
+    for (const [name, r] of Object.entries(out)) {
+      if (name === 'gone') {
+        assert.match(r.fellBack ?? '', /draw:/, 'gone must record draw fallback');
+        await writeFile(at('gpu-gone.mp4'), Buffer.from(r.b64, 'base64'));
+        assert.equal((await pictures('gpu-gone.mp4')).length, 10);
+        continue;
+      }
+      assert.equal(r.gpuFellBack, null, `${name}: unexpected fallback ${r.gpuFellBack}`);
+      assert.equal(r.gpuCopied, 0, `${name}: GPU export must not copy decoded frames to CPU`);
+      assert.ok(r.gpuDrawn > 0, `${name}: GPU export must draw on WebGL`);
+      assert.ok(r.ffCopied > 0, `${name}: FFmpeg baseline must use CPU copy`);
+      const [gp, fp] = [`gpu-${name}.mp4`, `ff-${name}.mp4`];
+      await Promise.all([writeFile(at(gp), Buffer.from(r.gpuB64, 'base64')), writeFile(at(fp), Buffer.from(r.ffB64, 'base64'))]);
+      assert.deepEqual(await says(gp), await says(fp), `${name}: colour headers mismatch`);
+      assert.equal((await pictures(gp)).length, (await pictures(fp)).length, `${name}: frame count mismatch`);
+      const raw = async (file) => (await ffmpeg('-i', at(file), '-vf', 'select=eq(n\\,5)', '-vframes', '1', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-')).stdout;
+      const [a, b] = await Promise.all([raw(gp), raw(fp)]);
+      assert.equal(a.length, b.length, `${name}: decoded frame byte size mismatch`);
+      let sum = 0;
+      for (let i = 0; i < a.length; i++) sum += Math.abs(a[i] - b[i]);
+      const mae = sum / a.length;
+      assert.ok(mae < 2.0, `${name}: mean absolute RGB diff ${mae.toFixed(2)} >= 2.0`);
+    }
+  } finally {
+    await withCard.close();
+  }
+});

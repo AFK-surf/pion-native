@@ -2,7 +2,7 @@
 // into FFmpeg's memory nor read back. What is to be done to them, and with which numbers, says edit.js for both.
 
 import { isMadeRgb, matrixOf } from './codecs.js';
-import { BEFORE_SMALL, BEHIND, colourTables, cubicOf, placeBehind, placeOf } from './edit.js';
+import { BEFORE_SMALL, BEHIND, colourTables, cubicOf, frameStartUs, overlayLayout, placeBehind, placeOf } from './edit.js';
 import { Hider } from './hider.js';
 import { AREA, BICUBIC, cardError, CUBIC, SCALED, SPLINE, TENT } from './shaders.js';
 import { breathe, isSurface, spaceOf } from './transcode.js';
@@ -99,6 +99,149 @@ void main() {
   result = vec4(scaled(picture, gl_FragCoord.xy / target, max(vec2(1), vec2(textureSize(picture, 0)) / target), kind, vec4(0, 0, 1, 1)), 1);
 }`;
 
+// 1D separable bicubic downscale (top-down): pass 0 horizontal (srcW x srcH -> outW x srcH), pass 1 vertical + grade + fade.
+const SEP_BICUBIC = `#version 300 es
+precision highp float;
+precision highp int;
+out vec4 result;
+uniform sampler2D picture;
+uniform sampler2D tables;
+uniform float scale;
+uniform int dir;
+uniform vec2 target;
+uniform bool tabled, wide;
+uniform mat3 toYuv, toRgb, to709;
+uniform float light;
+
+vec3 lightOf(vec3 x) { return mix(x / 12.92, pow((x + 0.055) / 1.055, vec3(2.4)), step(0.04045, x)); }
+vec3 signalOf(vec3 x) { return mix(x * 12.92, 1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, x)); }
+
+float bicubic(float x) {
+  x = abs(x);
+  if (x < 1.0) return 1.0 + x * x * (1.4 * x - 2.4);
+  return x < 2.0 ? 2.4 + x * (-4.8 + x * (3.0 - 0.6 * x)) : 0.0;
+}
+
+void main() {
+  ivec2 size = textureSize(picture, 0);
+  int limit = (dir == 0 ? size.x : size.y) - 1;
+  float coord = (dir == 0 ? gl_FragCoord.x / target.x * float(size.x) : gl_FragCoord.y / target.y * float(size.y)) - 0.5;
+  int fixedC = dir == 0 ? int(gl_FragCoord.y) : int(gl_FragCoord.x);
+  float reach = scale * 2.0;
+  int first = int(floor(coord - reach)) + 1;
+  int last = int(ceil(coord + reach)) - 1;
+  vec3 sum = vec3(0);
+  float all = 0.0;
+  for (int i = first; i <= last; i++) {
+    float w = bicubic((float(i) - coord) / scale);
+    int c = clamp(i, 0, limit);
+    sum += w * texelFetch(picture, dir == 0 ? ivec2(c, fixedC) : ivec2(fixedC, c), 0).rgb;
+    all += w;
+  }
+  vec3 rgb = clamp(sum / all, 0.0, 1.0);
+  if (dir == 1) {
+    if (wide) rgb = signalOf(clamp(to709 * lightOf(rgb), 0.0, 1.0));
+    if (tabled) {
+      ivec3 n = ivec3(clamp(floor(toYuv * rgb * vec3(219, 224, 224) + vec3(16.5, 128.5, 128.5)), 0.0, 255.0));
+      vec3 yuv = vec3(texelFetch(tables, ivec2(n.x, 0), 0).r, texelFetch(tables, ivec2(n.y, 1), 0).r, texelFetch(tables, ivec2(n.z, 2), 0).r) * 255.0;
+      rgb = toRgb * ((yuv - vec3(16, 128, 128)) / vec3(219, 224, 224));
+    }
+    rgb = clamp(rgb * light, 0.0, 1.0);
+  }
+  result = vec4(rgb, 1.0);
+}`;
+
+// Composites a premultiplied overlay texture onto a top-down RGBA8 target.
+const OVERLAY = `#version 300 es
+precision highp float;
+out vec4 result;
+uniform sampler2D picture;
+uniform vec4 rect;
+uniform float share;
+
+void main() {
+  vec2 uv = (gl_FragCoord.xy - rect.xy) / rect.zw;
+  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) discard;
+  vec4 c = texture(picture, uv);
+  result = vec4(c.rgb * share, c.a * share);
+}`;
+
+// Packs a top-down RGBA8 image (W x H, both even) into planar studio-range I420 bytes inside an RGBA8 FBO.
+const PACK_I420 = `#version 300 es
+precision highp float;
+precision highp int;
+out vec4 result;
+uniform sampler2D picture;
+uniform ivec2 outSize;
+uniform int packWidth;
+uniform bool aligned4;
+uniform vec3 yRow, uRow, vRow;
+
+float luma(vec3 c) { return clamp(dot(yRow, c) * 219.0 + 16.0, 16.0, 235.0) / 255.0; }
+float cb(vec3 c) { return clamp(dot(uRow, c) * 224.0 + 128.0, 16.0, 240.0) / 255.0; }
+float cr(vec3 c) { return clamp(dot(vRow, c) * 224.0 + 128.0, 16.0, 240.0) / 255.0; }
+
+vec3 sample2x2(int cx, int cy) {
+  int x = cx * 2, y = cy * 2;
+  return 0.25 * (
+    texelFetch(picture, ivec2(x, y), 0).rgb +
+    texelFetch(picture, ivec2(x + 1, y), 0).rgb +
+    texelFetch(picture, ivec2(x, y + 1), 0).rgb +
+    texelFetch(picture, ivec2(x + 1, y + 1), 0).rgb
+  );
+}
+
+float byteAt(int idx, int W, int H) {
+  int yBytes = W * H;
+  if (idx < yBytes) {
+    int y = idx / W;
+    return luma(texelFetch(picture, ivec2(idx - y * W, y), 0).rgb);
+  }
+  int halfW = W >> 1;
+  int uvBytes = halfW * (H >> 1);
+  int rel = idx - yBytes;
+  if (rel < uvBytes) {
+    int cy = rel / halfW;
+    return cb(sample2x2(rel - cy * halfW, cy));
+  }
+  int vRel = rel - uvBytes;
+  if (vRel < uvBytes) {
+    int cy = vRel / halfW;
+    return cr(sample2x2(vRel - cy * halfW, cy));
+  }
+  return 0.0;
+}
+
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  int W = outSize.x, H = outSize.y;
+  if (aligned4) {
+    if (p.y < H) {
+      int x = p.x * 4;
+      result = vec4(
+        luma(texelFetch(picture, ivec2(x, p.y), 0).rgb),
+        luma(texelFetch(picture, ivec2(x + 1, p.y), 0).rgb),
+        luma(texelFetch(picture, ivec2(x + 2, p.y), 0).rgb),
+        luma(texelFetch(picture, ivec2(x + 3, p.y), 0).rgb)
+      );
+      return;
+    }
+    int quarterH = H >> 2;
+    int rel = p.y - H;
+    bool isV = rel >= quarterH;
+    int cRow = isV ? rel - quarterH : rel;
+    int halfW = W >> 1;
+    int lin = cRow * W + p.x * 4;
+    int cy = lin / halfW;
+    int cx = lin - cy * halfW;
+    vec3 c0 = sample2x2(cx, cy), c1 = sample2x2(cx + 1, cy), c2 = sample2x2(cx + 2, cy), c3 = sample2x2(cx + 3, cy);
+    result = isV ? vec4(cr(c0), cr(c1), cr(c2), cr(c3)) : vec4(cb(c0), cb(c1), cb(c2), cb(c3));
+    return;
+  }
+  int base = (p.y * packWidth + p.x) * 4;
+  result = vec4(byteAt(base, W, H), byteAt(base + 1, W, H), byteAt(base + 2, W, H), byteAt(base + 3, W, H));
+}`;
+
 // Column by column, as WebGL wants them.
 const toYuv = ([r, b]) => {
   const g = 1 - r - b;
@@ -160,6 +303,9 @@ export function cardFor(stream, { draw } = {}) {
 /** Which of its ways are Firefox's own no page can ask, only for the name. The one on an iPhone is Safari and does not say this. */
 export const isFirefox = () => /\bGecko\/\d/.test(globalThis.navigator?.userAgent);
 
+/** WebKit (Safari / WKWebView), whose VideoDecoder labels BT.601 streams as BT.709 regardless of container/height. */
+export const isWebKit = () => /\bAppleWebKit\b/.test(globalThis.navigator?.userAgent) && !/Chrome\/|Chromium\/|CriOS\/|Edg\/|OPR\/|FxiOS\//.test(globalThis.navigator?.userAgent);
+
 /**
  * Whether a worker had better not ask for what WebGL has drawn by `transferToImageBitmap`. Firefox (162) reads all of it back while the
  * worker waits. With little else to do that takes 40 ms on a Mac for 1280 x 720 and 60 to 80 for 1920 x 1080, on a busy one several
@@ -197,7 +343,8 @@ class Card {
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     const curve = curveOf();
-    gl.uniform1i(this.at.bent, curve !== null);
+    this.hasCurve = curve !== null;
+    gl.uniform1i(this.at.bent, this.hasCurve);
     if (curve === null) return;
     gl.activeTexture(gl.TEXTURE2);
     this.texture(gl.LINEAR);
@@ -595,5 +742,427 @@ export class Painter {
 
   close() {
     this.rest();
+  }
+}
+
+/** Shared shader programs on `Card` for GPU-accelerated video export (separable bicubic, overlays, I420 packer). */
+class ExportTools {
+  constructor(card) {
+    const { gl } = card;
+    this.sep = card.link(SEP_BICUBIC);
+    this.sepAt = card.places(this.sep, ['tables', 'scale', 'dir', 'target', 'tabled', 'wide', 'toYuv', 'toRgb', 'to709', 'light']);
+    gl.useProgram(this.sep);
+    gl.uniform1i(this.sepAt.tables, 1);
+    this.overlay = card.link(OVERLAY);
+    this.overlayAt = card.places(this.overlay, ['rect', 'share']);
+    this.pack = card.link(PACK_I420);
+    this.packAt = card.places(this.pack, ['outSize', 'packWidth', 'aligned4', 'yRow', 'uRow', 'vRow']);
+    gl.useProgram(card.program);
+  }
+}
+
+/** Renders an overlay image into an OffscreenCanvas sized by `overlayLayout` for premultiplied GPU upload. */
+async function overlayCanvas(given, { width, height, image: box }) {
+  const image = given instanceof Blob ? await createImageBitmap(given) : given;
+  try {
+    const canvas = new OffscreenCanvas(width, height);
+    const ctx = canvas.getContext('2d', { willReadFrequently: false });
+    if (ctx === null) throw cardError('no canvas');
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(image, box.left, box.top, box.width, box.height);
+    return canvas;
+  } finally {
+    if (image !== given) image.close();
+  }
+}
+
+/**
+ * Renders decoded pictures on the graphics card directly into studio-range planar I420 bytes via double-buffered PBOs,
+ * matching FFmpeg's scaling, colour grading, covers, blurs, fades, zooms and overlays without CPU frame readback.
+ */
+export class ExportCard {
+  constructor(card, size, outMatrix) {
+    const { gl } = card;
+    this.card = card;
+    this.size = size;
+    this.outMatrix = outMatrix;
+    this.painter = new Painter(card);
+    this.tools = (card.exportTools ??= new ExportTools(card));
+    const { width: W, height: H } = size;
+    this.totalBytes = (W * H * 3) >> 1;
+    this.aligned4 = (W & 3) === 0 && (H & 3) === 0;
+    this.packW = this.aligned4 ? W >> 2 : Math.min(card.largest, Math.max(1, (W + 3) >> 2));
+    this.packH = this.aligned4 ? (H * 3) >> 1 : Math.ceil(Math.ceil(this.totalBytes / 4) / this.packW);
+    if (Math.max(W, H, this.packW, this.packH) > card.largest) throw cardError('too large for the card');
+    this.buf = new Uint8Array(this.packW * this.packH * 4);
+    this.rgbTex = this.allocTex(W, H);
+    this.fboRgb = this.makeFbo(this.rgbTex);
+    this.videoTex = null;
+    this.fboVideo = null;
+    this.midTex = null;
+    this.fboMid = null;
+    this.midSize = null;
+    this.i420Tex = this.allocTex(this.packW, this.packH);
+    this.fboPack = this.makeFbo(this.i420Tex);
+    this.pbos = [gl.createBuffer(), gl.createBuffer()];
+    for (const pbo of this.pbos) {
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo);
+      gl.bufferData(gl.PIXEL_PACK_BUFFER, this.buf.byteLength, gl.STREAM_READ);
+    }
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    this.overlays = [];
+    this.activeOverlays = [];
+    this.nextOverlay = 0;
+    const m = toYuv(MATRICES[outMatrix] ?? HD);
+    this.yRow = [m[0], m[3], m[6]];
+    this.uRow = [m[1], m[4], m[7]];
+    this.vRow = [m[2], m[5], m[8]];
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.useProgram(card.program);
+    const error = gl.getError();
+    card.check();
+    if (error !== gl.NO_ERROR) {
+      this.close();
+      throw cardError(`WebGL ${error}`);
+    }
+  }
+
+  allocTex(width, height) {
+    const { gl } = this.card;
+    gl.activeTexture(gl.TEXTURE0);
+    const texture = this.card.texture();
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    return texture;
+  }
+
+  makeFbo(texture) {
+    const { gl } = this.card;
+    const fbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+    return fbo;
+  }
+
+  /** Computes layouts for all overlays; textures are uploaded lazily when active and freed as soon as they end. */
+  prepareOverlays(overlays, end) {
+    if (overlays.length === 0) return;
+    const items = [];
+    for (const [nth, { image, ...overlay }] of overlays.entries()) {
+      const layout = overlayLayout(overlay, this.size, 0, end);
+      if (layout.poses.length === 0) continue;
+      items.push({ nth, image, fromUs: overlay.fromUs, untilUs: overlay.untilUs, layout, at: 0, texture: null });
+    }
+    items.sort((a, b) => a.fromUs - b.fromUs || a.nth - b.nth);
+    this.overlays = items;
+  }
+
+  /** Allocates the video cache texture lazily, only when a decoded picture is reused across overlay changes. */
+  ensureVideoTex() {
+    if (this.videoTex !== null) return;
+    const { gl } = this.card;
+    this.videoTex = this.allocTex(this.size.width, this.size.height);
+    this.fboVideo = this.makeFbo(this.videoTex);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    const error = gl.getError();
+    this.card.check();
+    if (error !== gl.NO_ERROR) throw cardError(`WebGL ${error}`);
+  }
+
+  /** Uploads a browser-decoded VideoFrame; rejects software-converted RGB so FFmpeg handles libyuv blue quirks. */
+  load(frame, stream) {
+    if (isMadeRgb(frame, stream)) throw cardError('RGB decoder output');
+    this.painter.load(frame, stream);
+  }
+
+  /** Advances active overlays and their pose cursors to frame `number`, freeing textures of expired overlays. */
+  advanceOverlays(number) {
+    if (this.overlays.length === 0) return;
+    const us = frameStartUs(this.size, number);
+    while (this.nextOverlay < this.overlays.length && this.overlays[this.nextOverlay].fromUs <= us) {
+      const o = this.overlays[this.nextOverlay++];
+      if (us < o.untilUs) {
+        let pos = this.activeOverlays.length;
+        while (pos > 0 && this.activeOverlays[pos - 1].nth > o.nth) pos--;
+        this.activeOverlays.splice(pos, 0, o);
+      }
+    }
+    const { gl } = this.card;
+    for (let i = this.activeOverlays.length - 1; i >= 0; i--) {
+      if (us >= this.activeOverlays[i].untilUs) {
+        const [dead] = this.activeOverlays.splice(i, 1);
+        if (dead.texture !== null) {
+          gl.deleteTexture(dead.texture);
+          dead.texture = null;
+        }
+      }
+    }
+    for (const o of this.activeOverlays) {
+      const { poses } = o.layout;
+      while ((o.at + 1) * 6 < poses.length && poses[(o.at + 1) * 6] <= number) o.at++;
+    }
+  }
+
+  /**
+   * Read-only: first frame in `(from, limit]` where any overlay starts, ends, or moves to its next pose,
+   * so consecutive frames in `[from, to)` share identical overlay pixels without re-rendering or re-reading.
+   */
+  overlayRunEnd(from, limit) {
+    if (this.overlays.length === 0 || limit <= from + 1) return limit;
+    let to = limit;
+    for (const o of this.activeOverlays) {
+      const nextPose = (o.at + 1) * 6;
+      if (nextPose < o.layout.poses.length) to = Math.min(to, o.layout.poses[nextPose]);
+    }
+    let nextTimeUs = this.nextOverlay < this.overlays.length ? this.overlays[this.nextOverlay].fromUs : Infinity;
+    for (const o of this.activeOverlays) if (o.untilUs < nextTimeUs) nextTimeUs = o.untilUs;
+    if (nextTimeUs < Infinity) {
+      const { fpsNum, fpsDen } = this.size;
+      let k = Math.max(from + 1, Math.floor((nextTimeUs * fpsNum) / (1e6 * fpsDen)));
+      while (k > from + 1 && frameStartUs(this.size, k - 1) >= nextTimeUs) k--;
+      while (k < to && frameStartUs(this.size, k) < nextTimeUs) k++;
+      to = Math.min(to, k);
+    }
+    return Math.max(from + 1, to);
+  }
+
+  /** Renders the loaded video frame (scaled, graded, covered, zoomed, faded) into `fboVideo` (when reused) or `fboRgb`. */
+  renderVideo(edit, part, light, { view = null, covers = [], preserveVideo = false } = {}) {
+    const { card, painter, size, tools } = this;
+    const { gl, at } = card;
+    const { picture } = painter;
+    const { stream } = picture;
+    const joined = edit.canvas !== null;
+    const matrix = joined ? HD : picture.matrix;
+    card.check();
+    if (preserveVideo) this.ensureVideoTex();
+    if (covers.length > 0) painter.hider ??= new Hider(card);
+    const texture = covers.length > 0 ? painter.hider.cover(painter.texture, picture, covers) : painter.texture;
+    const behind = placeBehind(stream, edit, part, size, view);
+    if (behind !== null) painter.useBehind(behind, texture, covers.length > 0 ? painter.hider.key : '');
+    const key = colourKey(part);
+    if (key !== null) painter.useTables(key, part);
+    const targetFbo = preserveVideo ? this.fboVideo : this.fboRgb;
+    const { ax, bx, cx, ay, by, cy, piece } = placeOf(stream, edit, part, size, picture, view);
+    const pixels = [
+      Math.hypot(ax / size.width, bx / size.height) * picture.width,
+      Math.hypot(ay / size.width, by / size.height) * picture.height,
+    ];
+    const canSep = part.tilt === 0 && view === null && behind === null && edit.rotate === 0 && !edit.flip
+      && (stream.rotation % 360) === 0 && Math.max(pixels[0], pixels[1]) > 1.05
+      && piece[0] === 0 && piece[1] === 0 && piece[2] === 1 && piece[3] === 1
+      && Math.abs(ax - 1) < 1e-6 && Math.abs(by - 1) < 1e-6 && Math.abs(bx) < 1e-6 && Math.abs(ay) < 1e-6
+      && Math.abs(cx) < 1e-6 && Math.abs(cy) < 1e-6 && Math.max(size.width, picture.height) <= card.largest;
+    if (canSep) {
+      if (this.midTex === null || this.midSize.width !== size.width || this.midSize.height !== picture.height) {
+        if (this.midTex !== null) gl.deleteTexture(this.midTex);
+        if (this.fboMid !== null) gl.deleteFramebuffer(this.fboMid);
+        this.midTex = this.allocTex(size.width, picture.height);
+        this.fboMid = this.makeFbo(this.midTex);
+        this.midSize = { width: size.width, height: picture.height };
+        const error = gl.getError();
+        card.check();
+        if (error !== gl.NO_ERROR) throw cardError(`WebGL ${error}`);
+      }
+      const s = tools.sepAt;
+      gl.useProgram(tools.sep);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboMid);
+      gl.viewport(0, 0, size.width, picture.height);
+      gl.uniform1f(s.scale, Math.max(1, picture.width / size.width));
+      gl.uniform1i(s.dir, 0);
+      gl.uniform2f(s.target, size.width, picture.height);
+      gl.uniform1i(s.tabled, 0);
+      gl.uniform1i(s.wide, 0);
+      gl.uniform1f(s.light, 1);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+      gl.bindTexture(gl.TEXTURE_2D, this.midTex);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
+      gl.viewport(0, 0, size.width, size.height);
+      gl.uniform1f(s.scale, Math.max(1, picture.height / size.height));
+      gl.uniform1i(s.dir, 1);
+      gl.uniform2f(s.target, size.width, size.height);
+      gl.uniform1i(s.tabled, key !== null);
+      gl.uniformMatrix3fv(s.toYuv, false, toYuv(matrix));
+      gl.uniformMatrix3fv(s.toRgb, false, toRgb(matrix));
+      gl.uniform1i(s.wide, stream.wide !== undefined);
+      if (stream.wide) gl.uniformMatrix3fv(s.to709, false, TO_709[stream.wide.primaries]);
+      gl.uniform1f(s.light, light);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.useProgram(card.program);
+      return;
+    }
+
+    // Standard Painter fragment shader, rendered top-down (flipY) with bent/american disabled for export.
+    const across = (x, y, from) => [x, -y, y + from];
+    gl.useProgram(card.program);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
+    gl.viewport(0, 0, size.width, size.height);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.uniform3f(at.placeX, ...across(ax, bx, cx));
+    gl.uniform3f(at.placeY, ...across(ay, by, cy));
+    gl.uniform4f(at.piece, ...piece);
+    gl.uniform2f(at.pixels, Math.max(1, pixels[0]), Math.max(1, pixels[1]));
+    const each = Math.sqrt(pixels[0] * pixels[1]);
+    gl.uniform2f(at.edge, ...(view === null || pixels[0] === 0 ? [0, 0] : [picture.width / pixels[0], picture.height / pixels[1]]));
+    gl.uniform1i(at.kind, view === null ? BICUBIC : CUBIC);
+    if (view !== null) gl.uniform2f(at.cubic, ...cubicOf(view, each / view.width));
+    gl.uniform1i(at.isBlurred, behind !== null);
+    if (behind !== null) {
+      const { place } = behind;
+      gl.uniform3f(at.behindX, ...across(place.ax, place.bx, place.cx));
+      gl.uniform3f(at.behindY, ...across(place.ay, place.by, place.cy));
+    }
+    gl.uniform1i(at.tabled, key !== null);
+    gl.uniformMatrix3fv(at.toYuv, false, toYuv(matrix));
+    gl.uniformMatrix3fv(at.toRgb, false, toRgb(matrix));
+    gl.uniform1f(at.light, light);
+    gl.uniform1i(at.bent, 0);
+    gl.uniform1i(at.american, 0);
+    gl.uniform1i(at.wide, stream.wide !== undefined);
+    if (stream.wide) gl.uniformMatrix3fv(at.to709, false, TO_709[stream.wide.primaries]);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (card.hasCurve) gl.uniform1i(at.bent, 1);
+  }
+
+  /** Whether any currently visible active overlay still needs its image uploaded to a texture. */
+  hasUnloadedOverlay() {
+    for (const o of this.activeOverlays) {
+      if (o.texture === null && Math.round(o.layout.poses[o.at * 6 + 1] * 256) > 0) return true;
+    }
+    return false;
+  }
+
+  /** Lazily decodes and uploads any active overlays that do not yet have GPU textures. */
+  async ensureOverlays(signal) {
+    const { card } = this;
+    const { gl } = card;
+    for (const o of this.activeOverlays) {
+      if (o.texture !== null) continue;
+      if (Math.round(o.layout.poses[o.at * 6 + 1] * 256) === 0) continue;
+      const canvas = await overlayCanvas(o.image, o.layout).catch((error) => {
+        if (error?.outside === 'draw') throw error;
+        throw new RangeError(`edit.overlays has an image that cannot be read: ${error.message}`);
+      });
+      signal?.throwIfAborted();
+      gl.activeTexture(gl.TEXTURE0);
+      const tex = card.texture(gl.LINEAR);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      canvas.width = canvas.height = 0;
+      const error = gl.getError();
+      card.check();
+      if (error !== gl.NO_ERROR) {
+        gl.deleteTexture(tex);
+        throw cardError(`WebGL ${error}`);
+      }
+      o.texture = tex;
+    }
+  }
+
+  /**
+   * Synchronously composites active overlays (if any) onto `fboRgb`, packs to planar I420, and starts an async PBO readback.
+   * When `fromVideoCache` is true, blits from `fboVideo` first so `videoTex` remains clean for subsequent overlay poses.
+   */
+  compositeAndPack(pboIdx, fromVideoCache = false) {
+    const { card, size, tools } = this;
+    const { gl } = card;
+    const { width: W, height: H } = size;
+    let sourceTex = fromVideoCache ? this.videoTex : this.rgbTex;
+    if (this.activeOverlays.length > 0) {
+      if (fromVideoCache) {
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.fboVideo);
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.fboRgb);
+        gl.blitFramebuffer(0, 0, W, H, 0, 0, W, H, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboRgb);
+      gl.viewport(0, 0, W, H);
+      gl.useProgram(tools.overlay);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.enable(gl.SCISSOR_TEST);
+      gl.activeTexture(gl.TEXTURE0);
+      for (const o of this.activeOverlays) {
+        const off = o.at * 6;
+        const share = Math.round(o.layout.poses[off + 1] * 256) / 256;
+        if (share <= 0 || o.texture === null) continue;
+        const [x, y, w, h] = [o.layout.poses[off + 2], o.layout.poses[off + 3], o.layout.poses[off + 4], o.layout.poses[off + 5]];
+        const sx = Math.max(0, Math.floor(x));
+        const sy = Math.max(0, Math.floor(y));
+        const ex = Math.min(W, Math.ceil(x + w));
+        const ey = Math.min(H, Math.ceil(y + h));
+        if (ex <= sx || ey <= sy) continue;
+        const isWhole = w === o.layout.width && h === o.layout.height && x === Math.floor(x) && y === Math.floor(y);
+        gl.bindTexture(gl.TEXTURE_2D, o.texture);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, isWhole ? gl.NEAREST : gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, isWhole ? gl.NEAREST : gl.LINEAR);
+        gl.scissor(sx, sy, ex - sx, ey - sy);
+        gl.uniform4f(tools.overlayAt.rect, x, y, w, h);
+        gl.uniform1f(tools.overlayAt.share, share);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+      }
+      gl.disable(gl.SCISSOR_TEST);
+      gl.disable(gl.BLEND);
+      sourceTex = this.rgbTex;
+    }
+
+    // Pack top-down RGBA8 -> studio-range planar I420 and initiate async PBO readPixels.
+    const pk = tools.packAt;
+    gl.useProgram(tools.pack);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, sourceTex);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboPack);
+    gl.viewport(0, 0, this.packW, this.packH);
+    gl.uniform2i(pk.outSize, W, H);
+    gl.uniform1i(pk.packWidth, this.packW);
+    gl.uniform1i(pk.aligned4, this.aligned4);
+    gl.uniform3f(pk.yRow, ...this.yRow);
+    gl.uniform3f(pk.uRow, ...this.uRow);
+    gl.uniform3f(pk.vRow, ...this.vRow);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, this.pbos[pboIdx]);
+    gl.readPixels(0, 0, this.packW, this.packH, gl.RGBA, gl.UNSIGNED_BYTE, 0);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.useProgram(card.program);
+    gl.flush();
+    card.check();
+  }
+
+  /** Completes the PBO readback for `pboIdx` into the reusable I420 view. */
+  readPbo(pboIdx) {
+    const { card } = this;
+    const { gl } = card;
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, this.pbos[pboIdx]);
+    gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, this.buf);
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    card.check();
+    return this.buf.subarray(0, this.totalBytes);
+  }
+
+  close() {
+    const { card } = this;
+    if (!card.released && !card.gl.isContextLost()) {
+      const { gl } = card;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      gl.disable(gl.BLEND);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.useProgram(card.program);
+      if (card.hasCurve) gl.uniform1i(card.at.bent, 1);
+      for (const tex of [this.rgbTex, this.videoTex, this.midTex, this.i420Tex]) if (tex) gl.deleteTexture(tex);
+      for (const fbo of [this.fboRgb, this.fboVideo, this.fboMid, this.fboPack]) if (fbo) gl.deleteFramebuffer(fbo);
+      for (const pbo of this.pbos ?? []) gl.deleteBuffer(pbo);
+      for (const o of this.activeOverlays ?? []) if (o.texture) gl.deleteTexture(o.texture);
+    }
+    this.painter.close();
+    this.rgbTex = this.videoTex = this.midTex = this.i420Tex = null;
+    this.fboRgb = this.fboVideo = this.fboMid = this.fboPack = null;
+    this.pbos = [];
+    this.overlays = [];
+    this.activeOverlays = [];
   }
 }

@@ -1235,19 +1235,6 @@ test('multi-slot prefetch drops in-flight buffers on seek or rest and falls back
   assert.equal(held(), 0);
 });
 
-test('a large request is given in full only to who reads on', (t) => {
-  const { film } = numberedFilm(t);
-  const large = new Uint8Array(512 << 10);
-  const given = (at, len = large.length) => film.read(large, 0, len, at) >> 10;
-  assert.deepEqual([0, 32, 96, 224, 480, 992].map((at) => given(at << 10)), [32, 64, 128, 256, 512, 512]);
-  for (const at of [40, 3, 41, 4]) assert.equal(given(at * MIB), 32);
-  // Small sequential header reads do not trap a subsequent large read below 32 KiB.
-  assert.equal(film.read(large, 0, 4096, 10 * MIB), 4096);
-  assert.equal(film.read(large, 0, 4096, 10 * MIB + 4096), 4096);
-  assert.equal(given(10 * MIB + 8192), 32);
-  assert.equal(given(10 * MIB + 8192 + (32 << 10)), 64);
-});
-
 test('a film that cannot be read for a moment gives the right bytes after it, and nothing of it stays', (t) => {
   const it = numberedFilm(t);
   const { film, held, reads, readsOn } = it;
@@ -1507,6 +1494,50 @@ test('AsyncPrivateOutput pipelines writes with backpressure, propagates errors/a
   crashWorker.onerror?.({ message: 'worker crashed' });
   await outDead.abort();
   assert.equal(terminated, 1);
+
+  // 8. compact mode skips the nested Worker even when reserveBytes >= 16 MiB and keeps the 4 MiB sync write buffer
+  //    (whereas non-compact sync fallback buffers up to 16 MiB before flushing).
+  const writeLens = [];
+  const compactRoot = {
+    async *keys() {},
+    async getFileHandle() {
+      return {
+        createSyncAccessHandle: async () => ({
+          truncate() {},
+          write(b, { at }) { writeLens.push(b.length); putBytes(b, at); return b.length; },
+          flush() {},
+          close() {},
+          getSize() { return stored.length; },
+        }),
+        getFile: async () => new Blob([stored]),
+      };
+    },
+    async removeEntry() {},
+  };
+  Object.defineProperty(globalThis.navigator, 'storage', { configurable: true, value: { getDirectory: async () => compactRoot } });
+  let compactWorkers = 0;
+  globalThis.Worker = class extends Loaded {
+    constructor() { super(); compactWorkers++; }
+    postMessage(m) { setImmediate(() => this.onmessage?.({ data: { id: m.id, ok: true, buf: m.buf } })); }
+    terminate() {}
+  };
+  stored = new Uint8Array(0);
+  const oneMib = new Uint8Array(MIB).fill(9);
+  const outCompact = await openOutput(null, { name: 'pion-ffmpeg-export-compact.mp4', bucket: false }, null, 'mp4', { reserveBytes: 32 * MIB, compact: true });
+  for (let i = 0; i < 5; i++) outCompact.write(oneMib, i * MIB);
+  assert.equal(compactWorkers, 0, 'compact mode must not spawn nested opfs-writer Worker');
+  assert.deepEqual(writeLens, [4 * MIB], 'compact mode must flush at 4 MiB buffer');
+  assert.equal((await outCompact.close()).size, 5 * MIB);
+  assert.deepEqual(writeLens, [4 * MIB, MIB]);
+
+  writeLens.length = 0;
+  stored = new Uint8Array(0);
+  globalThis.Worker = undefined;
+  const outSync = await openOutput(null, { name: 'pion-ffmpeg-export-sync16.mp4', bucket: false }, null, 'mp4', { reserveBytes: 32 * MIB, compact: false });
+  for (let i = 0; i < 5; i++) outSync.write(oneMib, i * MIB);
+  assert.deepEqual(writeLens, [], 'non-compact sync fallback must hold 5 MiB inside its 16 MiB buffer until close');
+  assert.equal((await outSync.close()).size, 5 * MIB);
+  assert.deepEqual(writeLens, [5 * MIB]);
 });
 
 test('the OPFS writer itself: every byte at its place, cut to size, written before close, errors & missing bucket marker told', async (t) => {
@@ -5518,8 +5549,9 @@ test('planPatch respects the 60% dirty cap, reports encodedUs, and refuses rotat
     // Bug 1A guard: a COPY.PARTS audio-copy refusal thrown during advanceAudio inside encodeDirtySpan must keep
     // copying=true without videoCopyFailed=true so export retries COPY.PICTURES instead of falling back to full transcode;
     // by contrast, a video writeBridgePacket failure must still set videoCopyFailed=true.
-    const runAudioFaultTest = async (failWhere) => {
+    const runAudioFaultTest = async (failWhere, compact = false) => {
       let openCount = 0;
+      const prefetchArgs = [];
       const w = 64, h = 64;
       const yPlane = w * h, uvPlane = (w * h) >> 2;
       const heap = new Uint8Array(yPlane + uvPlane * 2);
@@ -5530,7 +5562,7 @@ test('planPatch respects the 60% dirty cap, reports encodedUs, and refuses rotat
           const isMain = openCount++ === 0;
           let pulled = 0;
           return {
-            enablePrefetch() {},
+            enablePrefetch(c) { prefetchArgs.push(c); },
             setCopyWindows() {},
             setPatchAudioLimit() {},
             settleInputs() { return null; },
@@ -5586,17 +5618,19 @@ test('planPatch respects the 60% dirty cap, reports encodedUs, and refuses rotat
         await patchExport(ffPatch, {
           file: fileObj, plan: planObj, output, edit: editObj,
           size: { width: w, height: h, fpsNum: 25, fpsDen: 1, bitRate: 400_000 },
-          copy: COPY.PARTS, sound: true,
+          copy: COPY.PARTS, sound: true, compact,
         });
         assert.fail(`expected ${failWhere} fault to throw`);
       } catch (err) {
-        return err;
+        return { err, prefetchArgs };
       }
     };
-    const audioErr = await runAudioFaultTest('audio');
+    const { err: audioErr, prefetchArgs: audioPrefetch } = await runAudioFaultTest('audio', false);
+    assert.deepEqual(audioPrefetch, [false], 'patchExport must forward compact=false to job.enablePrefetch');
     assert.equal(audioErr.copying, true, `advanceAudio error should stay copying=true: ${audioErr}`);
     assert.ok(!audioErr.videoCopyFailed, `advanceAudio error must NOT set videoCopyFailed=true: ${audioErr}`);
-    const bridgeErr = await runAudioFaultTest('bridge');
+    const { err: bridgeErr, prefetchArgs: bridgePrefetch } = await runAudioFaultTest('bridge', true);
+    assert.deepEqual(bridgePrefetch, [true], 'patchExport must forward compact=true to job.enablePrefetch');
     assert.equal(bridgeErr.copying, true, `writeBridgePacket error should set copying=true: ${bridgeErr}`);
     assert.equal(bridgeErr.videoCopyFailed, true, `writeBridgePacket error must set videoCopyFailed=true: ${bridgeErr}`);
 

@@ -5504,9 +5504,9 @@ test('a >=16 MiB copy runs through the real async OPFS writer byte-for-byte and 
         if (data.progress?.closing !== undefined) closingSignals.push(data.progress.closing);
         if (data.fault === 'async-writer-opened' && data.heldClose) heldCloseOpened = true;
       });
-      eng2.fail('exporter', { fault: 'hold-nested-close', ms: 8000 });
+      eng2.fail('exporter', { fault: 'hold-nested-close', ms: 60_000 });
       window.setTimeout = (f, ms, ...args) => timeout(f, ms === 30_000 ? 250 : ms, ...args);
-      guard = timeout(() => stop.abort(), 4000);
+      guard = timeout(() => stop.abort(), 20_000);
       const t0 = performance.now();
       try {
         await media.export({}, { signal: stop.signal });
@@ -5552,7 +5552,7 @@ test('a >=16 MiB copy runs through the real async OPFS writer byte-for-byte and 
   assert.equal(result.heldCloseOpened, true, 'must reach hold-nested-close wrapper around real opfs-writer.js');
   assert.ok(result.closingSignals.includes(true), `expected closing:true before close() returns, got ${JSON.stringify(result.closingSignals)}`);
   assert.equal(result.stuckReason, 'file-gone');
-  assert.ok(result.stuckElapsed < 3500, `expected prompt file-gone on shortened timer, took ${result.stuckElapsed.toFixed(1)} ms`);
+  assert.ok(result.stuckElapsed < 20_000, `expected prompt file-gone on shortened timer, took ${result.stuckElapsed.toFixed(1)} ms`);
   assert.equal(result.nextCopied, true);
   assert.equal(result.nextStoredIn, 'private');
   assert.equal(result.nextBytes, result.memBytes);

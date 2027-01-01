@@ -12,6 +12,9 @@
 #   C_SUITE_PASSED.
 # - If either snapshot fails or they differ, WAVE1's staged outputs are discarded and the full
 #   scripts/c-suite.sh suite runs cleanly (with caching disabled if env.after failed).
+#
+# It runs every package but aio: that one has a job of its own, which begins with a change to it (`suite` in
+# .github/workflows/aio-kernels.yml).
 set -eu
 
 if [ $# -ne 1 ] || [ -z "$1" ]; then
@@ -56,7 +59,7 @@ esac
 
 # Zero-apt, pure-libc candidates with zero pkg_env dpkg_vers/pkg-config dependencies.
 # (opus, keyring and sysproxy stay in WAVE2 alongside sqlite, zstd, audio_*, gpu and ffmpeg.)
-EARLY_CANDIDATES="aio udp tcp netwatch fs_ops win_ops whisper audio_stems"
+EARLY_CANDIDATES="udp tcp netwatch fs_ops win_ops whisper audio_stems"
 WAVE1=""
 for cand in $EARLY_CANDIDATES; do
   case " $ALL_PKGS " in
@@ -72,7 +75,7 @@ WAVE1=${WAVE1# }
 
 WAVE2=""
 for pkg in $ALL_PKGS; do
-  case " $WAVE1 " in
+  case " $WAVE1 aio " in
     *" $pkg "*) ;;
     *) WAVE2="$WAVE2 $pkg" ;;
   esac
@@ -493,8 +496,9 @@ sync_passed() {
 run_full() { # cache_dir udp_done
   full_passed=$1
   full_udp_done=$2
+  # shellcheck disable=SC2086 # word-split validated package names
   TMPDIR="$WORK/tf" CI_C_SUITE_WAVE_TAG="$FULL_TAG" C_SUITE_PASSED="$full_passed" C_SUITE_UDP_DONE="$full_udp_done" \
-    sh "$C_SUITE_SCRIPT" >"$WORK/full.log" 2>&1 &
+    sh "$C_SUITE_SCRIPT" $WAVE1 $WAVE2 >"$WORK/full.log" 2>&1 &
   full_pid=$!
   full_rc=0
   wait "$full_pid" || full_rc=$?

@@ -97,12 +97,12 @@ static void test_held_round(int32_t cores, int n, int way) {
   if (sets.in) pion_rc_dec(sets.in);
   IS(pion_aio_shutdown(io), 0);
 }
-/* ---- One that computes for long among a hundred that sleep shortly again and again ---- */
+/* ---- One that computes for long among many that sleep shortly again and again ---- */
 static void sleeps_short(fjob *j) {
   while (!atomic_load(&g_alone.over)) {
     int64_t from = now_us();
-    IS(pion_aio_sleep(j->io, TIMES(1, 5)), 0);
-    int64_t late = now_us() - from - TIMES(1, 5) * 1000;
+    IS(pion_aio_sleep(j->io, j->a), 0);
+    int64_t late = now_us() - from - j->a * 1000;
     if (late > j->got) j->got = late;
   }
 }
@@ -115,6 +115,9 @@ static void keeps_it_long(fjob *j) {
 }
 static void test_held_late(int32_t cores) {
   static fjob j[100];
+  /* Without `Fibers` each of them is a thread of the system. A hundred of those that wake up every millisecond keep several processors busy, and on a machine
+   * that has no time they make each other late, round after round. */
+  const int threads = g_mode == PION_AIO_THREADS, n = threads ? 20 : 100;
   int64_t io = held_open(cores);
   for (int round = 0, good = 0; !good; round++) { /* no machine is so quick that all go well */
     fjob one = {.f = keeps_it_long, .io = io};
@@ -122,14 +125,14 @@ static void test_held_late(int32_t cores) {
     int many = 0;
     atomic_store(&g_alone.over, 0);
     IS(pion_aio_group_enter(io), 0);
-    for (int i = 0; i < 100; i++) { j[i] = (fjob){.f = sleeps_short, .io = io}; fgo(&j[i]); }
+    for (int i = 0; i < n; i++) { j[i] = (fjob){.f = sleeps_short, .io = io, .a = threads ? 5 : TIMES(1, 5)}; fgo(&j[i]); }
     fgo(&one);
     pion_aio_group_exit();
-    for (int i = 0; i < 100; i++) { many += j[i].got > HELD_LATE; if (j[i].got > worst) worst = j[i].got; }
+    for (int i = 0; i < n; i++) { many += j[i].got > HELD_LATE; if (j[i].got > worst) worst = j[i].got; }
     good = !many;
-    if (getenv("SHOW")) fprintf(stderr, "%d cores: %d of 100 were more than %d ms late, the worst %lld ms\n",
-                                cores, many, HELD_LATE / 1000, (long long)(worst / 1000));
-    SAY_WHY(round == 10, "%d of 100 were more than %d ms late, the worst %lld ms\n", many, HELD_LATE / 1000, (long long)(worst / 1000));
+    if (getenv("SHOW")) fprintf(stderr, "%d cores: %d of %d were more than %d ms late, the worst %lld ms\n",
+                                cores, many, n, HELD_LATE / 1000, (long long)(worst / 1000));
+    SAY_WHY(round == 10, "%d of %d were more than %d ms late, the worst %lld ms\n", many, n, HELD_LATE / 1000, (long long)(worst / 1000));
   }
   IS(pion_aio_shutdown(io), 0);
 }

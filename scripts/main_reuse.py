@@ -220,8 +220,10 @@ def in_scope(scope, path):
         return (
             path in (
                 ".github/workflows/aio-kernels.yml",
+                "packages/aio/bench/rt.c",
                 "scripts/aio-kernels.sh",
                 "scripts/aio-models.sh",
+                "scripts/c-suite.sh",
                 "scripts/ci-apt.sh",
                 "scripts/main_reuse.py",
             )
@@ -1312,6 +1314,7 @@ def workflow_output(name, env, fetch=api, now=None):
                 [
                     ("Linux 5.4 to 6.12", "reuse-aio-kernels-pr{number}"),
                     ("Models and machine code", "reuse-aio-kernels-pr{number}-models"),
+                    ("C suite", "reuse-aio-kernels-pr{number}-suite"),
                 ],
                 "aio-kernels", fetch,
             )

@@ -1,2 +1,0 @@
-| `b.wait()` on a `Batch` with nothing under way gave an empty answer after `io.shutdown()`, as if that `Io` were still open. With something under way, or after `b.waker()`, it gave `Closed` | It always gives `Closed` then, behind what this `Batch` had already got from the system | Nothing, unless you took the empty answer for the end: that is `Closed` now |
-| `io.shutdown()` 之后，在没有任何操作的 `Batch` 上调用 `b.wait()`，得到的是空结果，好像这个 `Io` 还开着；有操作没做完，或者调用过 `b.waker()` 时，得到的却是 `Closed` | 先交出这个 `Batch` 已经从系统拿到的，之后一律返回 `Closed` | 不用改；只有把空结果当作结束的程序，现在会得到 `Closed` |

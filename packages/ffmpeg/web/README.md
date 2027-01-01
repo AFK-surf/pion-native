@@ -485,10 +485,10 @@ by `bench/bench.mjs` in Chrome 159 on an Apple M5 Pro that was busy with other w
 keeps that clock still, and the playback stays `waiting` until it is stopped.
 
 **The graphics card**: frames, thumbnails and what plays are drawn with WebGL 2 from the picture of the browser's
-decoder (`src/card.js`), without a copy into FFmpeg's memory. Exports that scale, tilt, zoom or blur behind (when the
+decoder (`src/card.js`), without a copy into FFmpeg's memory. Exports where every part scales, tilts or blurs behind (when the
 browser decodes and encodes, outside Firefox, and without HDR or layered picture-in-picture) also draw on the graphics
-card and read back planar studio-range I420 via double-buffered PBOs for `VideoEncoder`; exports that keep the source
-pixel dimensions stay on FFmpeg's filters so 4:2:0 fine colour stays sharp. Both come out the same, but for rounding,
+card and read back planar studio-range I420 via double-buffered PBOs for `VideoEncoder`; exports where any part keeps the source
+pixel dimensions (including zooms at source size) stay on FFmpeg's filters so 4:2:0 fine colour stays sharp. Both come out the same, but for rounding,
 sharp edges where the size changes, and super-white or out-of-gamut grade values (which the card clips to display gamut
 as players do, whereas FFmpeg's filters keep them until display): the place, the fades, the moving overlay weights and
 the colour filter tables (`colourTables`) come from the same rules (`src/edit.js`), matching FFmpeg's `lutyuv` tables

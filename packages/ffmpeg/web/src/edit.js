@@ -1075,11 +1075,12 @@ export function surfaceReadSize(stream, edit, part, size) {
 }
 
 /**
- * Whether `part` passes decoded pixels straight through without scaling, tilting, zooming, or blurred bars
+ * Whether `part` passes decoded pixels straight through without scaling, tilting, or blurred bars
  * (at most cropping or rotating by 90-degree turns), so FFmpeg filters preserve 4:2:0 chroma without resampling.
+ * `zooms` do not change this: frames before and after a zoom remain at source pixel dimensions.
  */
 export function keepsPixels(stream, edit, part, size) {
-  if (edit.way || edit.zooms !== null || part.tilt !== 0) return false;
+  if (edit.way || part.tilt !== 0) return false;
   const { picture, w, h, isBlack, inner, behind } = layoutOf(stream, edit, part, size);
   if (isBlack) return true;
   if (behind !== null) return false;

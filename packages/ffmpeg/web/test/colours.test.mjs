@@ -559,9 +559,7 @@ test('GPU-accelerated export matches FFmpeg filters plane-by-plane across sizes,
       const makeTextOverlay = async () => {
         const c = new OffscreenCanvas(320, 80);
         const ctx = c.getContext('2d');
-        ctx.fillStyle = 'rgba(20, 20, 20, 0.8)';
-        ctx.fillRect(0, 0, 320, 80);
-        ctx.fillStyle = '#ffffff';
+        ctx.fillStyle = '#e08030'; // non-white without a backing plate catches edge brightening
         ctx.font = 'bold 48px sans-serif';
         ctx.fillText('HELLO 123', 16, 56);
         return c.convertToBlob({ type: 'image/png' });
@@ -618,11 +616,11 @@ test('GPU-accelerated export matches FFmpeg filters plane-by-plane across sizes,
         const cw = w >> 1;
         const ch = h >> 1;
         const uvLen = cw * ch;
-        let maxY = 0, maxU = 0, maxV = 0, maxLeftU = 0, maxLeftV = 0, totalExact = 0;
+        let maxY = 0, maxU = 0, maxV = 0, maxLeftU = 0, maxLeftV = 0, totalExact = 0, mostY = 0;
         for (let f = 0; f < aFrames.length; f++) {
           const a = aFrames[f].buf, b = bFrames[f].buf;
           let ySum = 0, uSum = 0, vSum = 0, luSum = 0, lvSum = 0, exact = 0;
-          for (let i = 0; i < yLen; i++) { const d = Math.abs(a[i] - b[i]); ySum += d; exact += d; }
+          for (let i = 0; i < yLen; i++) { const d = Math.abs(a[i] - b[i]); ySum += d; exact += d; if (d > mostY) mostY = d; }
           for (let i = 0; i < uvLen; i++) {
             const du = Math.abs(a[yLen + i] - b[yLen + i]);
             const dv = Math.abs(a[yLen + uvLen + i] - b[yLen + uvLen + i]);
@@ -636,7 +634,7 @@ test('GPU-accelerated export matches FFmpeg filters plane-by-plane across sizes,
           maxLeftV = Math.max(maxLeftV, lvSum / (ch * 2));
           totalExact += exact;
         }
-        return { countMatch: true, n: aFrames.length, w, h, maxY, maxU, maxV, maxLeftU, maxLeftV, totalExact };
+        return { countMatch: true, n: aFrames.length, w, h, maxY, maxU, maxV, maxLeftU, maxLeftV, totalExact, mostY };
       };
       const lightBoxY = (buf, w, h) => {
         const across = new Float64Array(w);
@@ -737,6 +735,14 @@ test('GPU-accelerated export matches FFmpeg filters plane-by-plane across sizes,
         unscaledDiff: planeDiff(rDefUnscaled.frames, rRefUnscaled.frames),
         scaledDrawn: rDefScaled.counts.drawn, scaledCopied: rDefScaled.counts.copied, scaledFellBack: rDefScaled.fellBack,
       };
+      // Exports where any part keeps its pixel size (including zooms at source size) also stay on FFmpeg filters.
+      const ePartly = faulty({});
+      const rPartly = await captureExport(ePartly, hdBlob, {
+        parts: [{ startUs: 0, endUs: 500_000 }, { startUs: 500_000, endUs: 1_000_000, tilt: 2 }],
+        zooms: [{ fromUs: 0, untilUs: 300_000, x: 0.25, y: 0.25, width: 0.5 }],
+      }, {}, [{ fault: 'hardware-card' }], 1280, 720);
+      routing.partlyDrawn = rPartly.counts.drawn;
+      ePartly.close();
       eDefUnscaled.close();
       eDefScaled.close();
       eRefUnscaled.close();
@@ -793,11 +799,12 @@ test('GPU-accelerated export matches FFmpeg filters plane-by-plane across sizes,
     assert.equal(out.overlayMotion.stalledSteps, 0, `moving overlay froze on ${out.overlayMotion.stalledSteps} steps`);
     assert.ok(out.overlayMotion.maxEdgeDiff < 0.1, `moving overlay edge diff ${out.overlayMotion.maxEdgeDiff.toFixed(3)} >= 0.1 px`);
     assert.ok(out.overlayMotion.maxStepUneven < 0.05, `moving overlay step error ${out.overlayMotion.maxStepUneven.toFixed(3)} >= 0.05 px`);
-    assert.ok(out.overlayMotion.shrinkDiff.maxY < 1.5, `shrinking text overlay Y MAE ${out.overlayMotion.shrinkDiff.maxY.toFixed(2)} >= 1.5`);
+    assert.ok(out.overlayMotion.shrinkDiff.mostY < 4, `shrinking text overlay max Y diff ${out.overlayMotion.shrinkDiff.mostY} >= 4`);
 
     assert.equal(out.routing.unscaledDrawn, 0, 'unscaled export must stay on FFmpeg filters');
     assert.ok(out.routing.unscaledCopied > 0, 'unscaled export must use FFmpeg filter copy');
     assert.equal(out.routing.unscaledDiff.totalExact, 0, 'unscaled default export must match FFmpeg filters byte-for-byte');
+    assert.equal(out.routing.partlyDrawn, 0, 'mixed/zoom export with unscaled frames must stay on FFmpeg filters');
     assert.ok(out.routing.scaledDrawn > 0, 'scaled default export must use GPU');
     assert.equal(out.routing.scaledCopied, 0, 'scaled default export must not copy frames to CPU');
     assert.equal(out.routing.scaledFellBack, null, `scaled default export unexpectedly fell back: ${out.routing.scaledFellBack}`);

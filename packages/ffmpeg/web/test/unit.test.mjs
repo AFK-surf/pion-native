@@ -7570,7 +7570,8 @@ test('keepsPixels distinguishes unscaled exports from resampled exports', () => 
   assert.equal(keepsPixels(hd, tilted, tilted.parts[0], hdSize), false);
 
   const zoomed = complete({ parts: [{ startUs: 0, endUs: 1e6 }], zooms: [{ fromUs: 0, untilUs: 1e6, x: 0.1, y: 0.1, width: 0.5 }] }, 1e6);
-  assert.equal(keepsPixels(hd, zoomed, zoomed.parts[0], hdSize), false);
+  assert.equal(keepsPixels(hd, zoomed, zoomed.parts[0], hdSize), true);
+  assert.equal(keepsPixels(hd, zoomed, zoomed.parts[0], sdSize), false);
 
   const blurred = complete({ canvas: { width: 1080, height: 1920, fps: 30 }, parts: [{ file: 1, startUs: 0, endUs: 1e6, fit: 'blur' }] }, { 1: 1e6 });
   assert.equal(keepsPixels(hd, blurred, blurred.parts[0], { width: 1080, height: 1920, fpsNum: 30, fpsDen: 1 }), false);

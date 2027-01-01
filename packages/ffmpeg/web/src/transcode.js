@@ -1999,9 +1999,9 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
   const audioInfo = hasOutSound ? soundEncoder : null;
   const usedInputs = stream === null ? [] : [...new Set(edit.parts.map((part) => ofPart(part)))].map((i) => inputs[i]);
   const outMatrix = joined || size.height >= 720 ? 1 : 6;
-  // Unscaled exports stay on FFmpeg filters to preserve 4:2:0 chroma sharpness on fine coloured text;
-  // GPU export runs when at least one part scales, tilts, zooms, or blurs behind (or `prefer.draw === 'card'`).
-  const needsResample = stream !== null && edit.parts.some((part) => !keepsPixels(inputs[ofPart(part)].stream, edit, part, size));
+  // Exports where any part keeps source pixels stay on FFmpeg filters to preserve 4:2:0 chroma sharpness on fine coloured text;
+  // GPU export runs when every part scales, tilts, or blurs behind (or `prefer.draw === 'card'`), since it draws all frames or none.
+  const needsResample = stream !== null && edit.parts.every((part) => !keepsPixels(inputs[ofPart(part)].stream, edit, part, size));
   const canGpu = stream !== null && encoder !== null && prefer.draw !== 'ffmpeg' && (needsResample || prefer.draw === 'card') && !isFirefox() && !layered(edit) && totalFrames > 0
     && usedInputs.every((one) => one.decoder !== null && !one.stream.hdr && !one.stream.isSquashed
       && (joined || (one.stream.primaries ?? 2) !== 12) && cardFor(one.stream, prefer) !== null);

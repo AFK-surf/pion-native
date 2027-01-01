@@ -384,8 +384,9 @@ out:
 void pion_aio_test_ready_next(void);
 void pion_aio_test_ready_next(void) {
   CALL(WAITS);
-  fresh_begin(t_sched);
-  t_sched->odd = 0;
+  sched *s = t_sched;
+  fresh_begin(s);
+  s->odd = 0;
 }
 /* From here on the one that looks sleeps for so long until its next look (0: as usual). Whoever has nothing to do looks now. */
 void pion_aio_test_doze(int64_t ns);

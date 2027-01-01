@@ -76,8 +76,9 @@
 #ifdef PION_AIO_TESTING
 static _Thread_local int64_t t_clock, t_tick; /* the time there, in tests, and how long each turn takes */
 static _Atomic int g_ticks; /* so many threads have such a clock */
-#define turns_now() (t_clock ? t_clock : now_ns())
-#define by_turns(ns) (t_clock ? t_clock : (ns)) /* what that clock says when the system's says `ns`, for a time in which no task runs: it stands still meanwhile */
+/* What that clock says when the system's says `ns`, for a time in which no task runs: it stands still meanwhile. `AWAY`, since whoever asks may be at another thread than before its wait. */
+static AWAY int64_t by_turns(int64_t ns) { return t_clock ? t_clock : ns; }
+#define turns_now() by_turns(now_ns())
 #define TICKS() atomic_load(&g_ticks)
 void pion_aio_test_tick(int64_t ns);
 int64_t pion_aio_test_now(int64_t more);

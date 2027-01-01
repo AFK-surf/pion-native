@@ -133,7 +133,16 @@ jobs:
         with:
           persist-credentials: false
 
+      # GCC 14 for arm64: what it gets wrong with a thread's own things 15 and 16 do in fewer places (packages/aio/AGENTS.md).
+      - name: Name the missing system packages
+        id: apt
+        run: sh scripts/ci-apt.sh missing gcc-14-aarch64-linux-gnu libc6-dev-arm64-cross
+
       - name: Run
+        env:
+          ARM64_CC: aarch64-linux-gnu-gcc-14
+          PACKAGES: ${{ steps.apt.outputs.packages }}
+          AIO_MODELS_SETUP: '[ -z "$PACKAGES" ] || sh scripts/ci-apt.sh install "$RUNNER_TEMP/debs" "$PACKAGES"'
         run: sh scripts/aio-models.sh
 
       - name: Record reuse proof

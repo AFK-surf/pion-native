@@ -288,6 +288,40 @@ test "SSRF private/special host classification and Keep-Alive retry safety" {
   }
 }
 
+test "http hop dual-stack interleaves unique addresses and slices one budget" {
+  let ips = ["2001:db8::1", "2001:0db8::1", "2001:db8::2", "198.51.100.1", "198.51.100.1", "198.51.100.2"]
+  let ordered = interleave_connect_hosts(ips, true)
+  expect(ordered.length() == 4, "deduplicate even equivalent IPv6 spellings")
+  expect(ordered[0] == "2001:db8::1" && ordered[1] == "198.51.100.1" &&
+    ordered[2] == "2001:db8::2" && ordered[3] == "198.51.100.2", "alternate address families")
+  let only_v4 = interleave_connect_hosts(["198.51.100.2", "198.51.100.1"], true)
+  expect(only_v4.length() == 2 && only_v4[0] == "198.51.100.2", "preserve single-family order")
+  guard parse_and_check_target("https://[2001:db8::1]/", HttpHopPolicy::default(), None) is Ok(literal) else {
+    panic("parse IPv6 literal")
+  }
+  expect(literal.connect_hosts.length() == 1 && literal.connect_host == "2001:db8::1", "one unbracketed literal")
+
+  let budget = 10000
+  let first = connect_attempt_timeout(budget, 2)
+  expect(first == 3000 && connect_attempt_timeout(budget - first, 1) == 7000, "reserve time for IPv4 after IPv6 timeout")
+  expect(connect_attempt_timeout(100, 2) == 50, "short budget still leaves time for fallback")
+  expect(connect_attempt_timeout(budget, 1) == budget, "one address gets the full budget")
+}
+
+test "strict_public validates resolver entries beyond the dial limit" {
+  let calls = AtomicInt::new(0)
+  let resolver : Option[(String) -> Result[Array[String], String]] = Some(fn(host : String) {
+    expect(host == "example.com", "resolve the original hostname")
+    let _ = calls.fetch_add(1)
+    // Homogeneous Fake-IP is permitted over verified HTTPS, but the last IP is private.
+    Ok(["198.18.0.1", "198.18.0.2", "198.18.0.3", "198.18.0.4", "198.18.0.5",
+      "198.18.0.6", "198.18.0.7", "198.18.0.8", "fc00::1", "127.0.0.1"])
+  })
+  let result = parse_and_check_target("https://example.com/", HttpHopPolicy::strict_public(), resolver)
+  expect(result is Err(RuntimeError::SsrfBlocked(_)), "validate every DNS answer before dialing")
+  expect(calls.load() == 1, "resolve each target exactly once")
+}
+
 test "SSRF strict_public allows ff/fc/fd/fe8-feb domains and blocks transition/special IPv6/IPv4" {
   let strict = HttpHopPolicy::strict_public()
   let pub_resolver : Option[(String) -> Result[Array[String], String]] = Some(fn(_h : String) {
@@ -909,7 +943,7 @@ test "http hop PinnedTls13 does not pool connection when AppData arrives coalesc
         fn() -> Unit {
           let trust = WssTrustMode::PinnedLeafSha256(crypto::sha256(leaf_imm.to_bytes()), Some("example.com"))
           let hop = HttpHop::new(HttpHopPolicy::default())
-          .with_resolver(fn(_h : String) { Ok(["127.0.0.1"]) })
+          .with_resolver(fn(_h : String) { Ok(["::1", "127.0.0.1"]) })
           .with_tls_trust(trust)
           let base = "https://example.com:" + port.to_string()
           let r1 = match hop.send(
@@ -926,6 +960,7 @@ test "http hop PinnedTls13 does not pool connection when AppData arrives coalesc
             Err(e) => panic("first PinnedTls13 request failed: " + e.to_string())
           }
           expect(r1.status == 200 && r1.body == "hello".to_bytes(), "first response body mismatch")
+          expect(hop.last_dial_ip() is Some("127.0.0.1"), "HTTPS fallback reports IPv4")
           expect(hop.connections_opened() == 1, "expected 1 opened connection after first request")
           expect(hop.pool.get(base).is_none(), "coalesced PeerClosed conn must not be pooled after send")
 
@@ -1142,7 +1177,7 @@ test "http hop discards server-closed idle pooled conn before non-idempotent MOV
   expect(ok_flag.load() == 1, "stale-probe MOVE test did not complete")
 }
 
-test "http hop reuses fresh pooled conn and evicts past idle TTL without retry" (w : World) {
+test "http hop dual-stack fallback reuses pooled IPv4 and prefers it on redial" (w : World) {
   let lfd = tcp_listen(w, "127.0.0.1", 0)
   expect(lfd >= 0, "listen ttl server")
   let port = tcp_local_port(w, lfd)
@@ -1179,8 +1214,15 @@ test "http hop reuses fresh pooled conn and evicts past idle TTL without retry" 
       spawn(
         s,
         fn() -> Unit {
-          let hop = HttpHop::new(HttpHopPolicy::local_http())
-          let pool_key = "http://127.0.0.1:" + port.to_string()
+          let calls = AtomicInt::new(0)
+          let resolver = fn(host : String) -> Result[Array[String], String] {
+            expect(host == "example.com", "resolve the original hostname")
+            let _ = calls.fetch_add(1)
+            Ok(["::1", "127.0.0.1"])
+          }
+          let policy = HttpHopPolicy::local_http()
+          let hop = HttpHop::new(policy).with_resolver(resolver)
+          let pool_key = "http://example.com:" + port.to_string()
           // 1. First MOVE opens conn 1 and pools it.
           let (res1, att1) = hop.send_with_attempts(
             w,
@@ -1198,6 +1240,9 @@ test "http hop reuses fresh pooled conn and evicts past idle TTL without retry" 
           }
           expect(r1.status == 200 && r1.body == "one".to_bytes(), "first TTL response mismatch")
           expect(hop.connections_opened() == 1 && att1.length() == 1 && !att1[0].is_retry, "step1 conn/attempts")
+
+          expect(hop.last_dial_ip() is Some("127.0.0.1"), "report the IP that connected")
+          expect(calls.load() == 1, "fallback uses the original resolver answer")
 
           // 2. Second MOVE before TTL reuses conn 1 (non-idempotent, proves healthy reuse).
           let (res2, att2) = hop.send_with_attempts(
@@ -1222,6 +1267,11 @@ test "http hop reuses fresh pooled conn and evicts past idle TTL without retry" 
             Some(pc) => pc.last_used_ms = monotonic_ms() - http_pool_idle_ttl_ms - 1000L
             None => panic("expected healthy connection in pool")
           }
+          guard parse_and_check_target(pool_key, policy, Some(resolver)) is Ok(target) else {
+            panic("parse dual-stack target")
+          }
+          expect(target.connect_host == "::1", "resolver still returns IPv6 first")
+          expect(hop.ordered_connect_hosts(target)[0] == "127.0.0.1", "redial must try IPv4 first")
           let (res3, att3) = hop.send_with_attempts(
             w,
             HttpHopRequest::{
@@ -1238,6 +1288,7 @@ test "http hop reuses fresh pooled conn and evicts past idle TTL without retry" 
           }
           expect(r3.status == 200 && r3.body == "fresh".to_bytes(), "third TTL response mismatch")
           expect(hop.connections_opened() == 2 && att3.length() == 1 && !att3[0].is_retry, "expired pooled conn must be evicted without retry")
+          expect(calls.load() == 4, "each parse resolves once")
           hop.close(w)
           let _ = done_ch.send(true)
           ok_flag.store(1)

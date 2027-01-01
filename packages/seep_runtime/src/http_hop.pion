@@ -166,6 +166,7 @@ struct HttpTrafficCounters {
 pub struct HttpHop {
   priv policy : HttpHopPolicy
   priv pool : Map[String, PooledConn]
+  priv preferred_family : Map[String, Bool]
   priv mut connections_opened : Int
   priv mut requests_sent : Int
   priv mut resolver : Option[(String) -> Result[Array[String], String]]
@@ -182,6 +183,7 @@ pub fn HttpHop::new(policy : HttpHopPolicy) -> HttpHop {
   HttpHop::{
     policy: policy,
     pool: Map::new(),
+    preferred_family: Map::new(),
     connections_opened: 0,
     requests_sent: 0,
     resolver: None,
@@ -504,11 +506,40 @@ struct ParsedTarget {
   scheme : String
   host : String
   connect_host : String
+  connect_hosts : Array[String]
+  prefer_fake_v4 : Bool
   host_header : String
   port : Int
   request_target : String
   pool_key : String
   origin : String
+}
+
+// Preserve resolver order within each family. Bound the dial list only after
+// validation so even an answer we will never dial can cause SSRF rejection.
+fn interleave_connect_hosts(ips : Array[String], first_is_v6 : Bool) -> Array[String] {
+  let first : Array[String] = []
+  let second : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  for host in ips {
+    guard netaddr::IpAddr::parse(host) is Some(ip) else { continue }
+    let key = ip.to_string()
+    if seen.get(key).is_some() { continue }
+    seen.set(key, true)
+    if (ip.bit_width() == 128) == first_is_v6 {
+      if first.length() < 8 { first.push(host) }
+    } else {
+      if second.length() < 8 { second.push(host) }
+    }
+  }
+  let ordered : Array[String] = []
+  let mut i = 0
+  while ordered.length() < 8 && (i < first.length() || i < second.length()) {
+    if i < first.length() { ordered.push(first[i]) }
+    if i < second.length() && ordered.length() < 8 { ordered.push(second[i]) }
+    i = i + 1
+  }
+  ordered
 }
 
 fn is_fake_ip_v4(ip : netaddr::IpAddr) -> Bool {
@@ -571,7 +602,8 @@ fn parse_and_check_target_with_trust(
   } else {
     raw_host
   }
-  let mut connect_host = host_for_connect
+  let mut connect_hosts = [host_for_connect]
+  let mut prefer_fake_v4 = false
   if !policy.allow_private_net && is_private_or_special_host(raw_host) {
     return Err(RuntimeError::SsrfBlocked("private/special host blocked: " + raw_host))
   }
@@ -584,61 +616,38 @@ fn parse_and_check_target_with_trust(
       if ips.length() == 0 {
         return Err(RuntimeError::Network("dns resolve returned no addresses"))
       }
-      if !policy.allow_private_net {
-        let can_use_fake_ip = scheme == "https" &&
-        policy.verify_tls &&
-        !is_ip_literal(host_for_connect) &&
-        tls_trust_binds_host(tls_trust, host_for_connect)
-        let mut global_count = 0
-        let mut fake_count = 0
-        let mut first_fake_v4 : Option[String] = None
-        let mut idx = 0
-        while idx < ips.length() {
-          let ip = match netaddr::IpAddr::parse(ips[idx]) {
-            Some(parsed_ip) => parsed_ip
-            None =>
-            return Err(
-              RuntimeError::InvalidConfig(
-                "resolver must return numeric IP literals under strict_public policy",
-              ),
-            )
-          }
-          if !is_private_or_special_host(ips[idx]) {
-            global_count = global_count + 1
-          } else if can_use_fake_ip && (is_fake_ip_v4(ip) || is_fake_ip_v6(ip)) {
-            fake_count = fake_count + 1
-            if is_fake_ip_v4(ip) && first_fake_v4 is None {
-              first_fake_v4 = Some(ips[idx])
-            }
-          } else {
-            return Err(
-              RuntimeError::SsrfBlocked(
-                "dns rebinding blocked: " + raw_host + " resolved to private/special IP " + ips[idx],
-              ),
-            )
-          }
-          idx = idx + 1
+      let can_use_fake_ip = scheme == "https" &&
+      policy.verify_tls &&
+      !is_ip_literal(host_for_connect) &&
+      tls_trust_binds_host(tls_trust, host_for_connect)
+      let mut has_public = false
+      let mut has_fake = false
+      for host in ips {
+        guard netaddr::IpAddr::parse(host) is Some(ip) else {
+          return Err(RuntimeError::InvalidConfig("resolver must return numeric IP literals"))
         }
-        if fake_count > 0 && global_count > 0 {
+        if policy.allow_private_net { continue }
+        if !is_private_or_special_host(host) {
+          has_public = true
+        } else if can_use_fake_ip && (is_fake_ip_v4(ip) || is_fake_ip_v6(ip)) {
+          has_fake = true
+          prefer_fake_v4 = prefer_fake_v4 || is_fake_ip_v4(ip)
+        } else {
           return Err(
             RuntimeError::SsrfBlocked(
-              "dns rebinding blocked: " + raw_host + " resolved to mixed public and fake-IP addresses",
+              "dns rebinding blocked: " + raw_host + " resolved to private/special IP " + host,
             ),
           )
         }
-        // Pin the exact validated IP for TCP dial so no second DNS lookup can rebind (zero TOCTOU).
-        connect_host = if fake_count > 0 {
-          match first_fake_v4 {
-            Some(v4) => v4
-            None => ips[0]
-          }
-        } else {
-          ips[0]
-        }
-      } else {
-        // Pin the exact validated IP for TCP dial so no second DNS lookup can rebind (zero TOCTOU).
-        connect_host = ips[0]
       }
+      if has_fake && has_public {
+        return Err(
+          RuntimeError::SsrfBlocked(
+            "dns rebinding blocked: " + raw_host + " resolved to mixed public and fake-IP addresses",
+          ),
+        )
+      }
+      connect_hosts = interleave_connect_hosts(ips, !prefer_fake_v4 && is_ipv6_literal(ips[0]))
     }
     None =>
     if !policy.allow_private_net && !is_ip_literal(host_for_connect) {
@@ -673,7 +682,9 @@ fn parse_and_check_target_with_trust(
     ParsedTarget::{
       scheme: scheme,
       host: host_for_connect,
-      connect_host: connect_host,
+      connect_host: connect_hosts[0],
+      connect_hosts: connect_hosts,
+      prefer_fake_v4: prefer_fake_v4,
       host_header: host_header,
       port: port,
       request_target: req_target,
@@ -1535,22 +1546,61 @@ fn read_http11_response_counted(
   res
 }
 
+fn HttpHop::ordered_connect_hosts(self : HttpHop, target : ParsedTarget) -> Array[String] {
+  if target.connect_hosts.length() > 1 && !target.prefer_fake_v4 {
+    if self.preferred_family.get(target.pool_key) is Some(is_v6) {
+      if is_v6 != is_ipv6_literal(target.connect_host) {
+        return interleave_connect_hosts(target.connect_hosts, is_v6)
+      }
+    }
+  }
+  target.connect_hosts
+}
+
+fn connect_attempt_timeout(remaining_ms : Int, attempts_left : Int) -> Int {
+  if attempts_left == 1 { return remaining_ms }
+  // Allocate an equal share of the remaining budget, capped for fast
+  // fallback. Even a short overall deadline leaves time for the next IP.
+  let share = remaining_ms / attempts_left
+  if share < 1 { 1 } else if share > 3000 { 3000 } else { share }
+}
+
+fn HttpHop::dial_target(self : HttpHop, w : World, target : ParsedTarget) -> Result[(Int, String), RuntimeError] {
+  let hosts = self.ordered_connect_hosts(target)
+  let budget = DialBudget::new(self.policy.connect_timeout_ms)
+  let mut attempts = 0
+  let mut last_error = "connect deadline expired"
+  for host in hosts {
+    let remaining = budget.deadline - monotonic_ms()
+    if remaining <= 0L { break }
+    let timeout = connect_attempt_timeout(remaining.to_int(), hosts.length() - attempts)
+    attempts = attempts + 1
+    match dial::tcp_connect_timeout(w, host, target.port, timeout) {
+      Ok(fd) => {
+        self.last_dial_ip = Some(host)
+        if hosts.length() > 1 {
+          self.preferred_family.set(target.pool_key, is_ipv6_literal(host))
+        }
+        return Ok((fd, host))
+      }
+      Err(e) => last_error = e.message
+    }
+  }
+  Err(RuntimeError::Network("tcp connect failed after " + attempts.to_string() + " attempt(s): " + last_error))
+}
+
 fn HttpHop::open_connection(
   self : HttpHop,
   w : World,
   target : ParsedTarget,
 ) -> Result[PooledConn, RuntimeError] {
-  self.last_dial_ip = Some(target.connect_host)
   if target.scheme == "https" {
     if !self.policy.verify_tls && !self.policy.allow_private_net {
       return Err(RuntimeError::InvalidConfig("strict_public policy requires verify_tls"))
     }
-    if target.connect_host != target.host {
+    if target.connect_hosts.length() > 1 || target.connect_host != target.host {
       // Connect strictly to the pre-validated IP while keeping original hostname for TLS SNI & cert SAN.
-      let fd = match dial::tcp_connect_timeout(w, target.connect_host, target.port, self.policy.connect_timeout_ms) {
-        Ok(f) => f
-        Err(e) => return Err(RuntimeError::Network("tcp connect to validated IP failed: " + e.message))
-      }
+      let (fd, connected_host) = self.dial_target(w, target)?
       let tc = match build_wss_tls_client(w, target.host, self.tls_trust) {
         Ok(c) => c
         Err(e) => {
@@ -1648,7 +1698,7 @@ fn HttpHop::open_connection(
       return Ok(
         PooledConn::{
           conn: TransportConn::PinnedTls13(fd, tc),
-          connect_host: target.connect_host,
+          connect_host: connected_host,
           leftover: Bytes::new(0),
           peer_closed: false,
           last_used_ms: monotonic_ms(),
@@ -1657,13 +1707,14 @@ fn HttpHop::open_connection(
     }
     let cfg = tls::TlsConfig::{
       verify_cert: self.policy.verify_tls,
-      connect_timeout_ms: self.policy.connect_timeout_ms,
+      connect_timeout_ms: if self.policy.connect_timeout_ms > 0 { self.policy.connect_timeout_ms } else { 10000 },
       read_timeout_ms: self.policy.read_timeout_ms,
       write_timeout_ms: self.policy.write_timeout_ms,
       alpn: ["http/1.1"],
     }
     match tls::tls_connect_with(w, target.connect_host, target.port, cfg) {
       Ok(tc) => {
+        self.last_dial_ip = Some(target.connect_host)
         self.connections_opened = self.connections_opened + 1
         Ok(
           PooledConn::{
@@ -1678,21 +1729,17 @@ fn HttpHop::open_connection(
       Err(msg) => Err(RuntimeError::Network("tls connect failed: " + msg))
     }
   } else {
-    match dial::tcp_connect_timeout(w, target.connect_host, target.port, self.policy.connect_timeout_ms) {
-      Ok(fd) => {
-        self.connections_opened = self.connections_opened + 1
-        Ok(
-          PooledConn::{
-            conn: TransportConn::Plain(fd),
-            connect_host: target.connect_host,
-            leftover: Bytes::new(0),
-            peer_closed: false,
-            last_used_ms: monotonic_ms(),
-          },
-        )
-      }
-      Err(e) => Err(RuntimeError::Network("tcp connect failed: " + e.message))
-    }
+    let (fd, connected_host) = self.dial_target(w, target)?
+    self.connections_opened = self.connections_opened + 1
+    Ok(
+      PooledConn::{
+        conn: TransportConn::Plain(fd),
+        connect_host: connected_host,
+        leftover: Bytes::new(0),
+        peer_closed: false,
+        last_used_ms: monotonic_ms(),
+      },
+    )
   }
 }
 
@@ -1719,7 +1766,7 @@ fn HttpHop::take_pooled_conn(
       let idle_ms = monotonic_ms() - existing.last_used_ms
       let stale = if existing.peer_closed ||
       existing.leftover.length() > 0 ||
-      existing.connect_host != target.connect_host ||
+      !target.connect_hosts.contains(existing.connect_host) ||
       idle_ms > http_pool_idle_ttl_ms {
         true
       } else {

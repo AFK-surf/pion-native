@@ -1,0 +1,1 @@
+| HTTP used only the first validated DNS answer | HTTP interleaves validated IPv4 and IPv6 candidates within one connect timeout and remembers the last successful address family per origin | No caller changes needed |

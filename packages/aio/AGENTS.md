@@ -90,6 +90,7 @@ These rules come on top of those in the `AGENTS.md` at the root of the repositor
 
 - A socket counts as readable until a `recv` says `EAGAIN`, or `poll` that there is nothing, never because one was short: an edge-triggered event does not come again for what arrived together with urgent data or a hang-up.
 - A ring that fails, or has no place for an entry, is `broken` for good: `wait` drains what is ready and then gives that error, so nothing is dropped without a word.
+- When the scheduler has no room to watch a batch for its task (memory, or a place in the thread's epoll set), the task looks at the batch each millisecond instead (`fiber_until`). Were that an error, a `close` would give up what is under way, with its buffers, the file and the `Io` (`test_memory_batch`). Any other error is passed on, since nobody would ever tell of that batch, but it does not make its ring `broken` (`test_batch_untold`). What the batch itself needs to hear of a cancel (`set_task`) still fails for want of room: nothing is lost then, and the program can wait again.
 - An operation that needs a thread and finds no place is refused (`NO_CONCURRENCY`), never queued: queued behind the one it should wake, it would hang for ever. For the same reason the library never declares a deadlock: `STUCK` is only a `shutdown` from a task of that very `Io`.
 
 ### Rings that are kept (`native/pion_aio_rings.h`, Linux)

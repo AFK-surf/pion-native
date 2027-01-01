@@ -160,7 +160,10 @@ void pion_aio_test_rings_back(void); /* closes the rings that threads keep for t
  * for another one the last time; and there is no `epoll_pwait2` (before Linux 5.11). */
 int64_t pion_aio_test_in_vain(int64_t h);
 void pion_aio_test_no_pwait2(int32_t yes);
-void pion_aio_test_set_full(int32_t behind); /* and the kernel has no room in a set for the descriptor that comes behind so many others, -1: it has */
+/* And the kernel has no room in a set for the descriptor that comes behind so many others, -1: it has, -2: for none. Returns what it was; and what the kernel says then, if not
+ * -ENOSPC. */
+int32_t pion_aio_test_set_full(int32_t behind);
+void pion_aio_test_set_says(int32_t e);
 /* `f` runs once, when the next client has come and before the library looks whether the listener is still open. Unless
  * it gives 0, Windows is taken to answer that when it is told which listener the client came from. */
 void pion_aio_test_on_client(int32_t (*f)(void));
@@ -219,8 +222,9 @@ void pion_aio_test_say(const char *line); /* as the library says something itsel
 int32_t pion_aio_test_stalls(void); /* so often was said that a task holds up its thread */
 int32_t pion_aio_test_open_handles(void);
 int32_t pion_aio_test_fd(int64_t h); /* the descriptor behind a handle that is open */
+int32_t pion_aio_test_batch_fd(int64_t b); /* and the one that tells a task among others of its batch */
 void pion_aio_test_no_thread(void);
-/* The next allocation of the library behind so many others finds no memory, -1: none of them. Gives what was left: -1 once that came, and then where. */
+/* The next allocation of the library behind so many others finds no memory, -1: none of them, -2: each. Gives what was left: -1 once that came, and then where. */
 int32_t pion_aio_test_no_room(int32_t behind);
 const char *pion_aio_test_no_room_at(void);
 /* Not on Windows, and not where the kernel sends (io_uring). The next so many calls that send find no memory in the system, or

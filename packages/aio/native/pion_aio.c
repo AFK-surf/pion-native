@@ -74,11 +74,11 @@ static ssize_t read_cached(int fd, void *p, size_t len, int64_t at) {
 #define OWN_ERRNO errno
 #endif
 #ifdef PION_AIO_TESTING
-/* Whether this is the one behind so many others, which a test counts down. -1: none is. */
+/* Whether this is the one behind so many others, which a test counts down. -1: none is, -2: each. */
 static int falls_on(_Atomic int32_t *behind) {
   int32_t n = atomic_load(behind);
   while (n >= 0 && !atomic_compare_exchange_weak(behind, &n, n - 1)) {}
-  return !n;
+  return !n || n == -2;
 }
 static _Atomic int32_t g_room_behind = -1;
 static const char *_Atomic g_no_room_at;
@@ -3408,7 +3408,7 @@ static int32_t uring_step(batch *b, int64_t deadline) {
 #ifdef FIBERS
     if (want && t_sched) { /* the thread has more to do than this batch */
       e = ring_enter(r, 0, -1, IORING_ENTER_GETEVENTS);
-      if (!e && !ring_ready(r)) e = fiber_until(b, deadline);
+      if (!e && !ring_ready(r) && (e = fiber_until(b, deadline))) return e; /* no fault of the ring */
       if (!e) e = ring_enter(r, 0, -1, IORING_ENTER_GETEVENTS);
     } else
 #endif

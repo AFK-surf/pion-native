@@ -9,7 +9,7 @@
  *
  * Not everybody is woken at once. While one is on its way (`coming`), what comes next stays in the channel: it will go on
  * with that by itself, and a switch to somebody else for each value would cost more than all the rest. (Not where turns take
- * long or many stand in line, see `long_way`.) Once it runs it looks whether something was left for others, and then wakes the next (`arrive`).
+ * long or many stand in line, see `long_way`, nor for plain threads that have much to do with each value, see `slow_step`.) Once it runs it looks whether something was left for others, and then wakes the next (`arrive`).
  * Whatever ended its wait, it does so: else values would lie there and everybody sleep. That goes by the thread at which
  * each of them waits: one that is busy for long must not keep others from what they could do now. So the tasks of one thread
  * are a party, all plain threads are one, the parties are a ring, and whether there is anybody to wake is one look at two
@@ -156,8 +156,8 @@ typedef struct {
   _Atomic uint64_t coming[2]; /* those with a woken one that did not run yet, and `MORE` */
   int64_t *at;                /* a ring of `room` places */
   int64_t head, room, most, count; /* the first not beside the last: GCC would add the two in a register for vectors, with five instructions for two */
-  int16_t closed;
-  int8_t objects, plain;      /* `plain`: `at` is no object, see `grow` */
+  int8_t closed, objects, plain; /* `plain`: `at` is no object, see `grow` */
+  uint8_t slow;                  /* leaky bucket of plain threads' time after waking; see `slow_step` */
   int32_t left;               /* so many more values a thread's tasks take out before it is theirs, while `whose` is SO_FAR. With the lock */
   fiber *bare;                /* the OTHERS, a tree, see `bare_at` */
   waiter *behind;             /* who stands behind one of these and waits to send: a ring by `right`, the oldest first */
@@ -203,6 +203,7 @@ QUICK void nobody_waits(channel *c) {
   c->there[RECV] = c->there[SEND] = 0;
   atomic_init(&c->coming[RECV], 0);
   atomic_init(&c->coming[SEND], 0);
+  c->slow = 0;
   c->bare = NULL;
   c->behind = NULL;
 }
@@ -871,13 +872,57 @@ static void give_up(channel *c, waiter *w, int side) {
  * comes goes to whoever waits next. Else whoever runs takes it again at once, as often as it likes, and of many that share a few tokens most get none (`test_woken_tokens`). And each would be called only once the one before it had its turn (`test_how_late`). */
 QUICK int is_long_way(const sched *me) { return me && (ARE_LONG(me) || me->fewer); }
 QUICK int long_way(void) { return is_long_way(t_sched); }
-/* Who is to be woken next, or NULL: nobody waits, or of each party that does one is on its way, and will look. */
+/* Plain threads' first item after waking feeds a 1-byte leaky bucket (`uint8_t slow`, 2048 ns per step, 8192 ns
+ * drain per item): fast threads stay throttled to one in flight, slower or mixed ones wake in parallel without
+ * waiting for `arrive()`, and a preemption spike drains back to 0 within 64 fast items. */
+#ifdef PION_AIO_TESTING
+static _Atomic int64_t g_chan_took = -1; /* >= 0: override measured `took` ns */
+void pion_aio_test_chan_took(int64_t ns);
+void pion_aio_test_chan_took(int64_t ns) { atomic_store(&g_chan_took, ns); }
+QUICK int64_t chan_took(int64_t since) {
+  int64_t o = atomic_load(&g_chan_took);
+  return o >= 0 ? o : now_ns() - since;
+}
+#else
+QUICK int64_t chan_took(int64_t since) { return now_ns() - since; }
+#endif
+#define SLOW_SHIFT 11 /* 2048 ns per step */
+#define SLOW_BASE 4   /* falls below 8.2 us, rises from 10.2 us */
+#define SLOW_NONE (-128)
+#ifdef _WIN32 /* as `t_far`: GCC's `_Thread_local` is a call there, and every receive and `send` of a plain thread asks */
+#define t_woke_c (*(const channel **)(void *)my_word(MY_WOKE))
+#else
+static _Thread_local const channel *t_woke_c;
+#endif
+static _Thread_local int64_t t_woke_at;
+QUICK int32_t slow_step(const channel *c) {
+  if (__builtin_expect(!t_woke_c, 1)) return SLOW_NONE;
+  const channel *was = t_woke_c;
+  int64_t since = t_woke_at;
+  t_woke_c = NULL;
+  if (was != c) return SLOW_NONE;
+  int64_t took = chan_took(since);
+  if (took < 0) return -SLOW_BASE;
+  if (took >= ((int64_t)(255 + SLOW_BASE) << SLOW_SHIFT)) return 255;
+  return (int32_t)(took >> SLOW_SHIFT) - SLOW_BASE;
+}
+/* Who puts something into the very channel from which it was woken hands things round, as the permits of a pool, and is no worker: how long it had one says nothing of how soon it asks for more. */
+QUICK void gives_back(const channel *c) {
+  if (__builtin_expect(t_woke_c == c, 0)) t_woke_c = NULL;
+}
+QUICK void slow_note(channel *c, int32_t step) {
+  int32_t next = (int32_t)c->slow + step;
+  uint8_t val = next <= 0 ? 0 : next >= 255 ? 255 : (uint8_t)next;
+  if (c->slow != val) c->slow = val;
+}
+/* Who is to be woken next, or NULL: nobody waits, or of each party that does one is on its way, and will look. Of plain threads that are `slow` there is always a next one. */
 static waiter *next_of(channel *c, int side) {
   uint64_t there = c->there[side], coming = atomic_load_explicit(&c->coming[side], memory_order_relaxed);
   gap(14);
   if (!there) return NULL;
   if (!(there & ~coming)) {
     if (long_way()) return c->first[side];
+    if (side == RECV && c->slow && (there & THREADS)) return party_in(c, side, THREADS);
     if (coming & MORE) return NULL;
     coming = atomic_fetch_or(&c->coming[side], MORE); /* unless it has just looked */
     if (!(there & ~coming)) return NULL;
@@ -887,7 +932,7 @@ static waiter *next_of(channel *c, int side) {
 /* That nobody is to be woken, as `next_of` finds it, for the most frequent cases. `near`: behind `is_far`, so that on Windows, too, no call is in it. */
 QUICK int all_told(const channel *c, int side, const int near) {
   uint64_t there = c->there[side], coming;
-  return !there || ((coming = atomic_load_explicit(&c->coming[side], memory_order_relaxed)) & MORE && !(there & ~coming) && !is_long_way(near ? NEAR_SCHED : t_sched));
+  return !there || ((coming = atomic_load_explicit(&c->coming[side], memory_order_relaxed)) & MORE && !(there & ~coming) && !is_long_way(near ? NEAR_SCHED : t_sched) && !(side == RECV && c->slow && (there & THREADS)));
 }
 static void take_leave(channel *c, waiter *w, int side) { /* it is woken for what it waits for */
   waiter *right = w->right;
@@ -1307,6 +1352,7 @@ QUICK int32_t chan_sends(channel *c, int64_t v, int64_t until, task *soft, const
   waiter w;
   bell b = {0};
   if (own != -2 && c->objects && v && !soft) pion_rc_freeze((void *)(uintptr_t)v); /* `send_via` and `chan_send_locked` have done that, `send` not with every type */
+  if (tasks <= 0 && own <= 0) gives_back(c);
   b.own = enter_for(c, own, until == NOT_AT_ALL, tasks, 0);
   int32_t r = c->closed ? 0 : c->count < c->most ? 1 : WAITING;
   waiter *one = c->first[RECV];
@@ -1367,9 +1413,17 @@ static __attribute__((noinline)) int32_t take_next(channel *c, int64_t *out, con
   next_in(c, &b);
   return c->count ? takes(c, out, &b, 0, -1) : 0;
 }
+/* By itself: a wait lies before it, and the address of a thread's own things may not be kept over that (`pion_aio_moved.py`). */
+static AWAY void woke_just_now(const channel *c) {
+  if (t_sched) return; /* in the middle of a release it only waited as one without tasks */
+  t_woke_c = c;
+  t_woke_at = now_ns();
+}
 QUICK int32_t chan_recvs(channel *c, int64_t *out, int64_t until, task *soft, const int own, const int tasks) {
   waiter w;
+  int32_t step = tasks <= 0 && own <= 0 ? slow_step(c) : SLOW_NONE;
   const int mine = enter_for(c, own, until != FOREVER, tasks, 1);
+  if (tasks <= 0 && own <= 0 && !mine && __builtin_expect(step != SLOW_NONE, 0)) slow_note(c, step);
   int32_t r = c->count ? 1 : c->closed ? 0 : WAITING;
   if (r > 0) {
     bell b = {.own = mine};
@@ -1406,7 +1460,10 @@ QUICK int32_t chan_recvs(channel *c, int64_t *out, int64_t until, task *soft, co
   else queue(c, &w, RECV);
   leave_it(c, mine);
   if (own <= 0 && tasks <= 0 && !MINE(tasks) && pion_slab_idle) pion_slab_idle();
-  if ((r = chan_wait(c, &w, RECV, until, soft, tasks)) > 0 && out) *out = w.v;
+  if ((r = chan_wait(c, &w, RECV, until, soft, tasks)) > 0) {
+    if (out) *out = w.v;
+    if (tasks <= 0 && own <= 0 && !w.f) woke_just_now(c);
+  }
   return r;
 }
 
@@ -1677,7 +1734,9 @@ int32_t __wrap_pion_chan_try_drain(void *ch, void *into, int64_t max) {
   bell b = {0};
   if (max <= 0) return 0;
   if (max > INT32_MAX) max = INT32_MAX;
+  int32_t step = !t_sched ? slow_step(c) : SLOW_NONE;
   b.own = enter(c, -1);
+  if (!b.own && __builtin_expect(step != SLOW_NONE, 0)) slow_note(c, step);
   if (!c->count && !c->closed) { /* as in `take_next` */
     while (c->first[SEND] && c->count < c->most) let_in(c, c->first[SEND], &b);
     bare_in(c, c->most, &b);
@@ -1713,6 +1772,8 @@ void __wrap_pion_chan_close(void *ch) {
   unlock_and_ring(c, &b);
 }
 #ifdef PION_AIO_TESTING
+int32_t pion_aio_test_chan_slow(void *ch);
+int32_t pion_aio_test_chan_slow(void *ch) { return known(ch)->slow; } /* while nobody is at it */
 /* The first byte in which these two differ, but for where their values lie, and for what only counts while it is SO_FAR; -1: they are alike. */
 int32_t pion_aio_test_chan_unlike(const void *a, const void *b);
 int32_t pion_aio_test_chan_unlike(const void *a, const void *b) {

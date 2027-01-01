@@ -1964,4 +1964,152 @@ void pion_aio_test_doze(int64_t ns) {
     if (atomic_load(&v->idle)) { atomic_store(&v->on->find, 1); sched_poke(v->on); }
   mu_unlock(&io->lock);
 }
+#ifdef __linux__
+/* With seats on io_uring, `takes_at_once` holds and `ring_ask` places `f->turn <= before` before `f->turn > before` within each
+ * drained batch of at most `TURN` CQEs, keeping timers, `ring_ops`, and 32-bit head/tail wraparound intact. Returns 0, or the
+ * line that failed. */
+int32_t pion_aio_test_cores_ring_ask(void);
+int32_t pion_aio_test_cores_ring_ask(void) {
+  enum { N = 2 * TURN + 2 };
+  struct io_uring_cqe events[128];
+  int32_t bad = 0;
+  for (int kind = 0; kind < 3; kind++) {
+    seat at;
+    memset(&at, 0, sizeof at);
+    model m = model_new(N);
+    sched *s = m.s;
+    at.on = s;
+    s->seats = &at;
+    s->armed = 1;
+    s->switches = 160;
+    s->asked = 95;
+    unsigned head = ~0u - 2, tail = head, shown = 0;
+    ring *r = &s->r;
+    r->fd = 0;
+    r->cq_head = &head;
+    r->cq_tail = &tail;
+    r->cq_mask = 127;
+    r->cqes = events;
+    r->shown = &shown;
+    r->few = 1;
+    int count = kind == 0 ? 4 : kind == 1 ? TURN + 1 : N;
+    const unsigned start = head;
+    for (int i = 0; i < count; i++) {
+      fiber *f = &m.f[i];
+      f->in_ring = 1;
+      f->turn = kind == 0 ? (i & 1 ? 96 - i : 96 + i) : (i == count - 1 ? 95 : 96 + i);
+      timer_on(s, f, INT64_C(1000100000) + i);
+      s->ring_ops++;
+      events[tail++ & 127] = (struct io_uring_cqe){.user_data = (uintptr_t)f, .res = i + 1};
+    }
+#define HOLDS(what) do { if (!(what)) { bad = __LINE__; goto done; } } while (0)
+    HOLDS(takes_at_once(s, m.f) == 1);
+    HOLDS(ring_waited(r, 0, (unsigned)count, 95) == (unsigned)(kind == 0 ? 2 : 1));
+    int batches = 0;
+    while (ring_ready(r)) {
+      unsigned old = head;
+      ring_ask(s, 0);
+      unsigned took = head - old;
+      unsigned want = kind == 0 ? 4u : (batches == 0 || (kind == 2 && batches == 1)) ? (unsigned)TURN : (unsigned)(count - batches * TURN);
+      HOLDS(took == want && took <= (unsigned)TURN);
+      HOLDS((int)(tail - head) == s->ring_ops && s->nready == (int)(head - start));
+      batches++;
+    }
+    HOLDS(batches == (kind == 0 ? 1 : kind == 1 ? 2 : 3));
+    HOLDS(s->ring_ops == 0 && !s->timers && s->enters == 0);
+    static const int expect[4] = {1, 3, 0, 2};
+    int seen = 0, oldest_pos = -1;
+    for (fiber *f = s->ready; f; f = f->next) {
+      int id = (int)(f - m.f);
+      HOLDS(seen < count && id >= 0 && id < count && f->in_ring == 0 && f->queued && f->res == id + 1 && !f->lim.until);
+      if (kind == 0) HOLDS(id == expect[seen]);
+      if (id == count - 1) oldest_pos = seen;
+      seen++;
+    }
+    HOLDS(seen == count);
+    if (kind > 0) HOLDS(oldest_pos == count - 1);
+#undef HOLDS
+  done:
+    model_over(m);
+    if (bad) return bad;
+  }
+  /* Multi-round `r->few = 1` case: hot fibers turn for two full batches advancing `s->asked`, then a long-waiting quiet fiber
+   * (`turn = 10 <= before`) arrives behind 20 fresh hot completions in round 3 and is promoted to the head of that batch. */
+  {
+    enum { M = 3 * TURN + 1 };
+    seat at;
+    memset(&at, 0, sizeof at);
+    model m = model_new(M);
+    sched *s = m.s;
+    at.on = s;
+    s->seats = &at;
+    s->armed = 1;
+    s->asked = 95;
+    unsigned head = ~0u - 5, tail = head, shown = 0;
+    ring *r = &s->r;
+    r->fd = 0;
+    r->cq_head = &head;
+    r->cq_tail = &tail;
+    r->cq_mask = 127;
+    r->cqes = events;
+    r->shown = &shown;
+    r->few = 1;
+    fiber *quiet = &m.f[M - 1];
+    quiet->in_ring = 1;
+    quiet->turn = 10;
+    timer_on(s, quiet, INT64_C(1000100999));
+    s->ring_ops++;
+#define HOLDS(what) do { if (!(what)) { bad = __LINE__; goto done2; } } while (0)
+    for (int rnd = 0; rnd < 2; rnd++) {
+      s->switches = 160 + rnd * 60;
+      for (int i = 0; i < TURN; i++) {
+        int id = rnd * TURN + i;
+        fiber *f = &m.f[id];
+        f->in_ring = 1;
+        f->turn = (rnd == 0 ? 120 : 161) + i;
+        timer_on(s, f, INT64_C(1000100000) + id);
+        s->ring_ops++;
+        events[tail++ & 127] = (struct io_uring_cqe){.user_data = (uintptr_t)f, .res = id + 1};
+      }
+      ring_ask(s, 0);
+      HOLDS(s->nready == (rnd + 1) * TURN && s->ring_ops == 1);
+    }
+    s->switches = 280;
+    for (int i = 0; i < 20; i++) {
+      int id = 2 * TURN + i;
+      fiber *f = &m.f[id];
+      f->in_ring = 1;
+      f->turn = 240 + i;
+      timer_on(s, f, INT64_C(1000100000) + id);
+      s->ring_ops++;
+      events[tail++ & 127] = (struct io_uring_cqe){.user_data = (uintptr_t)f, .res = id + 1};
+    }
+    events[tail++ & 127] = (struct io_uring_cqe){.user_data = (uintptr_t)quiet, .res = M};
+    for (int i = 20; i < TURN - 1; i++) {
+      int id = 2 * TURN + i;
+      fiber *f = &m.f[id];
+      f->in_ring = 1;
+      f->turn = 240 + i;
+      timer_on(s, f, INT64_C(1000100000) + id);
+      s->ring_ops++;
+      events[tail++ & 127] = (struct io_uring_cqe){.user_data = (uintptr_t)f, .res = id + 1};
+    }
+    HOLDS(ring_waited(r, 0, (unsigned)TURN, 220) == 1);
+    ring_ask(s, 0);
+    HOLDS(s->ring_ops == 0 && !s->timers && s->enters == 0 && s->nready == 3 * TURN);
+    int idx = 0;
+    for (fiber *f = s->ready; f; f = f->next, idx++) {
+      int id = (int)(f - m.f);
+      HOLDS(f->in_ring == 0 && f->queued && f->res == id + 1 && !f->lim.until);
+      if (idx == 2 * TURN) HOLDS(f == quiet);
+      else if (idx > 2 * TURN) HOLDS(id == 2 * TURN + (idx - 2 * TURN - 1));
+    }
+    HOLDS(idx == 3 * TURN);
+#undef HOLDS
+  done2:
+    model_over(m);
+  }
+  return bad;
+}
+#endif
 #endif

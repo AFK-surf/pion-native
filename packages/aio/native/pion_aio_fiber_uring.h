@@ -118,7 +118,7 @@ static void ring_ask(sched *s, int64_t wait) {
   }
   if (wait && can_go(s)) wait = 0;
   unsigned told = ring_ready(r), had = told;
-  int alone = !s->crewed && !s->seats, fed = 0, later = has_enough(s); /* `later`: the kernel only takes what is new */
+  int alone = !s->crewed, fed = 0, later = has_enough(s); /* `later`: the kernel only takes what is new */
   const int64_t before = s->asked;
   s->asked = s->switches;
   if (!told) wait = timer_wait(s, wait);
@@ -188,8 +188,9 @@ static void ring_ask(sched *s, int64_t wait) {
 }
 
 /* What lies there already is given to it at once, and does not only wake it up to fetch that when its turn has come. In one line
- * nobody goes in front of anybody else by that (`ring_ask`), and those of a crew have their time and no more. */
-static int takes_at_once(const sched *s, const fiber *f) { return s->crewed ? s->now < f->until : !s->seats; }
+ * nobody in the same drained batch goes in front of a waiter by that (`ring_ask`, up to `turns_of(s)` entries), and those of a
+ * crew have their time and no more. */
+static int takes_at_once(const sched *s, const fiber *f) { return s->crewed ? s->now < f->until : 1; }
 /* One operation of the kernel: what it answered. `deadline`: it is canceled then. The kernel is not told of that: a second
  * entry for a limit that hardly ever passes would cost two thirds of the wait. Nothing here asks the ring, so what others
  * tell this thread meanwhile is heard once the task has stopped. */

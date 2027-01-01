@@ -163,6 +163,9 @@ static void values_go(void) { /* as this thread's end lets go of them */
 }
 
 int32_t pion_aio_test_at_once(int32_t slow, int32_t waited), pion_aio_test_switches(void), pion_aio_test_asks(int32_t *shown), pion_aio_test_waits_first(void), pion_aio_test_counted(void);
+#ifdef __linux__
+int32_t pion_aio_test_cores_ring_ask(void);
+#endif
 void pion_aio_test_small_ring(int32_t room);
 int32_t pion_aio_test_owned(void), pion_aio_test_looks_after(int fd);
 void pion_aio_test_turns(int32_t crew, int32_t far, int64_t round), pion_aio_test_tick(int64_t ns);
@@ -8152,11 +8155,54 @@ static void test_cores_no_hurry(void) {
   pion_aio_test_get_on(0);
   IS(pion_aio_shutdown(io), 0);
 }
+#ifdef __linux__
+/* With several cores and io_uring, receives on unshared sockets take data that already lies there at once (`takes_at_once`,
+ * neither setting `IORING_RECVSEND_POLL_FIRST` when `r->tells` nor falling back via `s->far`), while `ring_ask` partitions each
+ * drained batch of at most `TURN` (32) CQEs (`alone`, `f->turn <= before` before `f->turn > before`). First check that batch
+ * ordering, `takes_at_once`, wraparound, and accounting deterministically on a seated scheduler; then run 300 hot sockets
+ * against a quiet one (matching `test_fiber_fair` so Linux < 6.14 also hits `told > 2 * TURN` / `s->far`). */
+static void test_cores_uring_fair(int64_t io) {
+  IS(pion_aio_test_cores_ring_ask(), 0);
+  if (g_ringless) return;
+  enum { HOT = 300 };
+  static char much[600];
+  static fjob j[HOT + 1];
+  static int raw[HOT + 1];
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  int ok = 0;
+  for (int round = 0; !ok; round++) {
+    SAY_WHY(round == 20, "multi-core io_uring fair: last before=%d (limit %d)\n", atomic_load(&g_before), 2 * HOT);
+    for (int i = 0; i <= HOT; i++) {
+      j[i] = (fjob){.f = i < HOT ? eats : quiet_one, .io = io, .a = pair(io, l, &raw[i])};
+      if (i < HOT) CHECK(put(raw[i], much, sizeof much) == sizeof much);
+    }
+    pion_aio_test_turns(0, 1 << 30, 0);
+    pion_aio_test_waits_first();
+    g_peer = raw[HOT];
+    atomic_store(&g_eaten, 0);
+    atomic_store(&g_before, -1);
+    IS(pion_aio_group_enter(io), 0);
+    fgo(&j[HOT]);
+    for (int i = 0; i < HOT; i++) fgo(&j[i]);
+    pion_aio_group_exit();
+    int32_t waits = pion_aio_test_waits_first();
+    pion_aio_test_turns(0, 0, 0);
+    for (int i = 0; i <= HOT; i++) { pion_aio_close(io, j[i].a); hang_up(raw[i]); }
+    IS(waits, 0);
+    int bef = atomic_load(&g_before);
+    ok = bef >= 0 && bef <= 2 * HOT;
+  }
+  pion_aio_close(io, l);
+}
+#endif
 /* What needs just two cores. */
 static void test_cores_of_two(int64_t io) {
   RUN(test_cores_pull_canceled(io)); /* with four a canceled task that is pulled shows only now and then */
   RUN(test_cores_no_hurry());
   if (g_again) return; /* the rest is among the tasks themselves */
+#ifdef __linux__
+  RUN(test_cores_uring_fair(io));
+#endif
 #if TIMES(0, 1) /* a quick build does all with two as well */
   RUN(test_woken_many(io)); /* with four a ring that loses one shows only now and then */
 #endif

@@ -18,6 +18,7 @@ extern "C" fn pion_fs_ops_realpath(path : Ptr, path_len : Int64, out_len : Ptr, 
 extern "C" fn pion_fs_ops_readlink(path : Ptr, path_len : Int64, out_len : Ptr, out_status : Ptr) -> Ptr
 extern "C" fn pion_fs_ops_symlink(target : Ptr, target_len : Int64, link : Ptr, link_len : Int64, is_dir : Int) -> Int
 extern "C" fn pion_fs_ops_hard_link(from : Ptr, from_len : Int64, to : Ptr, to_len : Int64) -> Int
+extern "C" fn pion_fs_ops_link_or_copy(from : Ptr, from_len : Int64, to : Ptr, to_len : Int64) -> Int
 extern "C" fn pion_fs_ops_chmod(path : Ptr, path_len : Int64, mode : Int) -> Int
 extern "C" fn pion_fs_ops_utimes(
   path : Ptr,
@@ -226,6 +227,7 @@ extern "C" fn pion_fs_ops_watch_close(handle : Int64) -> Int
 extern "C" fn pion_fs_ops_monotonic_ns() -> Int64
 
 extern "C" fn pion_fs_ops_unix_time_ns() -> Int64
+extern "C" fn pion_fs_ops_is_cross_device_status(status : Int) -> Int
 extern "C" fn pion_fs_ops_strerror(code : Int, out_len : Ptr) -> Ptr
 extern "C" fn pion_fs_ops_free(ptr : Ptr) -> Unit
 
@@ -241,6 +243,10 @@ pub let STATUS_BUSY : Int = -1
 /// `clone_file_status` success values.
 pub let CLONE_COW : Int = 1
 pub let CLONE_COPY : Int = 2
+
+/// `link_or_copy_status` success values.
+pub let LINK_HARD : Int = 1
+pub let LINK_COPY : Int = 2
 
 let E_BUSY : Int = -1
 let E_NOT_FOUND : Int = -2
@@ -364,6 +370,15 @@ pub fn FsError::os_code(self : FsError) -> Option[Int] {
   match self {
     Os(code) => Some(code)
     _ => None
+  }
+}
+
+/// Whether this error is the current platform's cross-device / cross-volume error
+/// (POSIX `EXDEV`, Windows `ERROR_NOT_SAME_DEVICE`).
+pub fn FsError::is_cross_device(self : FsError) -> Bool {
+  match self {
+    Os(_) => unsafe { pion_fs_ops_is_cross_device_status(self.status()) } == 1
+    _ => false
   }
 }
 
@@ -831,6 +846,41 @@ pub fn hard_link(from : String, to : String) -> Result[Unit, FsError] {
   let rc = unsafe { pion_fs_ops_hard_link(str_data_ptr(from), plen(from), str_data_ptr(to), plen(to)) }
   let _ = from.length() + to.length()
   status_unit(rc)
+}
+
+/// How `link_or_copy` created the destination.
+#derive(Eq)
+pub enum LinkKind {
+  /// A hard link to the source inode.
+  HardLink
+  /// A byte copy (used only when hard linking failed due to cross-device,
+  /// unsupported filesystem, or link-count limit).
+  Copy
+}
+
+/// Links regular file `from` to `to` (refusing a symlink at the source leaf, never overwriting
+/// an existing `to`; component-by-component parent-directory symlink confinement is the contract
+/// of `*_under` operations). Falls back to streaming copy into an exclusive sibling temporary +
+/// atomic no-replace publish only when hard linking fails due to cross-device (`EXDEV` /
+/// `ERROR_NOT_SAME_DEVICE`), unsupported filesystem (`EOPNOTSUPP` / `ENOTSUP` / `ENOSYS` /
+/// `ERROR_NOT_SUPPORTED` / `ERROR_INVALID_FUNCTION`), or link-count limit (`EMLINK` /
+/// `ERROR_TOO_MANY_LINKS`).
+pub fn link_or_copy(from : String, to : String) -> Result[LinkKind, FsError] {
+  let rc = link_or_copy_status(from, to)
+  if rc == LINK_HARD {
+    Ok(LinkKind::HardLink)
+  } else if rc == LINK_COPY {
+    Ok(LinkKind::Copy)
+  } else {
+    Err(error_from_status(rc))
+  }
+}
+
+/// `link_or_copy` returning `LINK_HARD`, `LINK_COPY` or a negative status (no Pion-side allocation).
+pub fn link_or_copy_status(from : String, to : String) -> Int {
+  let rc = unsafe { pion_fs_ops_link_or_copy(str_data_ptr(from), plen(from), str_data_ptr(to), plen(to)) }
+  let _ = from.length() + to.length()
+  rc
 }
 
 /// Sets the permission bits (`0..=0o7777`; Windows maps the owner write bit to read-only).

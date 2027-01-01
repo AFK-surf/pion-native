@@ -59,6 +59,10 @@ extern "C" {
 #define PION_FS_OPS_CLONE_COW  1
 #define PION_FS_OPS_CLONE_COPY 2
 
+// `pion_fs_ops_link_or_copy` success values.
+#define PION_FS_OPS_LINK_HARD 1
+#define PION_FS_OPS_LINK_COPY 2
+
 // `pion_fs_ops_stat` writes one PION_FS_OPS_STAT_SIZE-byte record:
 //   0  i32 kind        4  u32 mode (st_mode & 07777)   8  i64 size
 //   16 u64 dev         24 u64 ino
@@ -98,6 +102,14 @@ void *pion_fs_ops_readlink(const char *path, int64_t path_len, int64_t *out_len,
 // `is_dir` only matters on Windows (directory symbolic link).
 int32_t pion_fs_ops_symlink(const char *target, int64_t target_len, const char *link, int64_t link_len, int32_t is_dir);
 int32_t pion_fs_ops_hard_link(const char *from, int64_t from_len, const char *to, int64_t to_len);
+// Links regular file `from` to `to` (never following a symlink at the source leaf, never
+// overwriting an existing `to`; component-by-component parent-directory symlink confinement is the
+// contract of `*_under` operations). Falls back to streaming copy into an exclusive sibling
+// temporary + atomic no-replace publish ONLY when hard linking fails due to cross-device (EXDEV /
+// ERROR_NOT_SAME_DEVICE), unsupported filesystem (EOPNOTSUPP / ENOTSUP / ENOSYS /
+// ERROR_NOT_SUPPORTED / ERROR_INVALID_FUNCTION), or link-count limit (EMLINK /
+// ERROR_TOO_MANY_LINKS). Returns PION_FS_OPS_LINK_HARD, PION_FS_OPS_LINK_COPY or a negative status.
+int32_t pion_fs_ops_link_or_copy(const char *from, int64_t from_len, const char *to, int64_t to_len);
 int32_t pion_fs_ops_chmod(const char *path, int64_t path_len, int32_t mode);
 // Times are signed fractional Unix milliseconds; `nofollow` changes a link itself.
 int32_t pion_fs_ops_utimes(const char *path, int64_t path_len, double atime_ms, double mtime_ms, int32_t nofollow);
@@ -348,6 +360,9 @@ int64_t pion_fs_ops_monotonic_ns(void);
 // Wall clock: nanoseconds since 1970-01-01 UTC. The system can step it either way. Times that do not
 // fit saturate at INT64_MIN / INT64_MAX. 0 when the system cannot read its clock.
 int64_t pion_fs_ops_unix_time_ns(void);
+// Returns 1 when `status` is this platform's cross-device OS error (POSIX EXDEV, Windows
+// ERROR_NOT_SAME_DEVICE), else 0.
+int32_t pion_fs_ops_is_cross_device_status(int32_t status);
 // Human-readable message for a status code (malloc'd, free with pion_fs_ops_free).
 void *pion_fs_ops_strerror(int32_t code, int64_t *out_len);
 void pion_fs_ops_free(void *ptr);
@@ -364,6 +379,8 @@ uint64_t pion_fs_ops_test_filetime_from_unix_ns(int64_t ns);
 // for n + 6): the status, the long-path form, the length of the volume part, and the length without
 // trailing separators.
 int32_t pion_fs_ops_test_status_of_win(uint32_t code);
+int32_t pion_fs_ops_test_is_cross_device_win(uint32_t code);
+int32_t pion_fs_ops_test_link_fallback_win(uint32_t code);
 size_t pion_fs_ops_test_verbatim_path(const uint16_t *p, size_t n, uint16_t *out);
 size_t pion_fs_ops_test_root_units(const uint16_t *p, size_t n);
 size_t pion_fs_ops_test_trimmed_units(const uint16_t *p, size_t n);
@@ -374,6 +391,18 @@ int64_t pion_fs_ops_test_full_syncs(void);
 void pion_fs_ops_test_fail_next_sync(int32_t dir_error, int32_t full_error);
 // The errno the next exchange of this thread fails with, with nothing changed.
 void pion_fs_ops_test_fail_next_exchange(int32_t error);
+// The errno / Win32 error the next hard-link attempt inside pion_fs_ops_link_or_copy fails with.
+void pion_fs_ops_test_fail_next_link(int32_t error);
+// One-shot hook invoked right before atomic no-replace publish in pion_fs_ops_link_or_copy's fallback.
+void pion_fs_ops_test_set_link_before_publish(void (*hook)(void));
+// One-shot hook invoked right after linkat commits in publish_noreplace_at and before unlinkat.
+void pion_fs_ops_test_set_link_after_commit(void (*hook)(void));
+// One-shot fault controls for pion_fs_ops_link_or_copy: `force_fallback_publish` skips renameat2 /
+// renameatx_np to exercise the linkat+unlinkat publish path; `copy_error` fails the copy mid-flight;
+// `force_stage` skips /proc/self/fd to exercise staged hard-link verification; `tmp_fstat_error`
+// fails the initial fstat of the copy temporary.
+void pion_fs_ops_test_link_faults(int32_t force_fallback_publish, int32_t copy_error, int32_t force_stage,
+                                  int32_t tmp_fstat_error);
 #if !defined(_WIN32)
 // pion_fs_ops_unix_time_ns read from another clock id.
 int64_t pion_fs_ops_test_unix_ns_of_clock(int32_t clock);

@@ -1187,3 +1187,103 @@ test "links and directories under a root never lead out of it" {
   cleanup(root)
   cleanup(outside)
 }
+
+test "FsError::is_cross_device classifies platform cross-device errors without EEXIST collision" {
+  // Non-Os variants are never cross-device.
+  let non_os : Array[FsError] = [
+    FsError::Busy,
+    FsError::NotFound,
+    FsError::PermissionDenied,
+    FsError::IsDirectory,
+    FsError::SymlinkLoop,
+    FsError::InvalidInput,
+    FsError::AlreadyExists,
+    FsError::Unsupported,
+    FsError::BadHandle,
+    FsError::NoMemory,
+    FsError::TableFull,
+    FsError::NotRegular,
+    FsError::NotEmpty,
+    FsError::TooLarge,
+    FsError::NotDirectory,
+  ]
+  for e in non_os {
+    expect(!e.is_cross_device(), "non-Os variant must not be cross-device")
+  }
+  expect(!FsError::Os(0).is_cross_device(), "Os(0)")
+  expect(!FsError::Os(5).is_cross_device(), "Os(5)")
+  expect(!FsError::Os(28).is_cross_device(), "Os(28)")
+  expect(!FsError::Os(-1).is_cross_device(), "Os(-1)")
+
+  if is_windows() {
+    expect(FsError::Os(17).is_cross_device(), "Windows ERROR_NOT_SAME_DEVICE=17")
+    expect(!FsError::Os(18).is_cross_device(), "Windows ERROR_NO_MORE_FILES=18 is not EXDEV")
+  } else {
+    // POSIX EEXIST=17 must never be misclassified as Windows ERROR_NOT_SAME_DEVICE=17.
+    expect(!FsError::Os(17).is_cross_device(), "POSIX EEXIST=17 must not collide with Windows 17")
+    if is_linux() || is_macos() {
+      expect(FsError::Os(18).is_cross_device(), "POSIX EXDEV=18")
+    }
+  }
+}
+
+test "link_or_copy hard-links regular files, refuses overwrites and symlinks, and falls back across volumes" {
+  let root = tmp_dir()
+  let src = root + "/src.txt"
+  let hard = root + "/hard.txt"
+  let existing = root + "/existing.txt"
+  let sub = root + "/sub"
+  ok_or_panic(write_file_atomic(src, b("link-or-copy payload")), "write src")
+  ok_or_panic(write_file_atomic(existing, b("do-not-overwrite")), "write existing")
+  ok_or_panic(mkdir_exclusive(sub), "mkdir")
+
+  // Same-volume regular file creates a hard link.
+  expect(ok_or_panic(link_or_copy(src, hard), "hard link") == LinkKind::HardLink, "HardLink")
+  let st_src = ok_or_panic(stat(src), "stat src")
+  let st_hard = ok_or_panic(stat(hard), "stat hard")
+  expect(st_src.dev == st_hard.dev && st_src.ino == st_hard.ino, "same inode")
+  expect(st_src.nlink == 2, "nlink == 2")
+  expect(read_text(hard) == "link-or-copy payload", "content matches")
+
+  // Existing destination is refused without overwriting.
+  expect_err(link_or_copy(src, existing), FsError::AlreadyExists, "existing target refused")
+  expect(read_text(existing) == "do-not-overwrite", "existing target intact")
+
+  // Missing source, directory source, symlink source, invalid paths, missing destination parent.
+  expect_err(link_or_copy(root + "/missing", root + "/out1"), FsError::NotFound, "missing src")
+  expect_err(link_or_copy(sub, root + "/out2"), FsError::IsDirectory, "dir src")
+  expect_err(link_or_copy("", root + "/out3"), FsError::InvalidInput, "empty src")
+  expect_err(link_or_copy(src, root + "/no_parent/out4"), FsError::NotFound, "missing parent does not copy")
+  expect_err(lstat(root + "/out1"), FsError::NotFound, "no output created on error")
+  if !is_windows() {
+    let sym = root + "/sym.txt"
+    ok_or_panic(symlink(src, sym), "symlink")
+    expect_err(link_or_copy(sym, root + "/out_sym"), FsError::SymlinkLoop, "symlink src refused")
+    expect_err(lstat(root + "/out_sym"), FsError::NotFound, "no output created for symlink")
+  }
+
+  // Real cross-device test when a second writable volume (e.g. /dev/shm on Linux) is available.
+  if is_linux() {
+    match same_volume(root, "/dev/shm") {
+      Ok(false) => {
+        if probe_writable("/dev/shm") == Ok(()) {
+          let xdir = "/dev/shm/pion-fs-ops-xdev-" + monotonic_ns().to_string()
+          if mkdir_exclusive(xdir) == Ok(()) {
+            let xdst = xdir + "/copied.txt"
+            match hard_link(src, xdst) {
+              Err(e) => expect(e.is_cross_device(), "real cross-device hard_link reports is_cross_device")
+              Ok(_) => panic("expected cross-device hard_link to fail")
+            }
+            expect(ok_or_panic(link_or_copy(src, xdst), "xdev fallback copy") == LinkKind::Copy, "Copy fallback")
+            expect(read_text(xdst) == "link-or-copy payload", "xdev content matches")
+            expect_err(link_or_copy(src, xdst), FsError::AlreadyExists, "xdev existing target refused")
+            ok_or_panic(remove(xdir, recursive=true), "cleanup xdir")
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+
+  cleanup(root)
+}

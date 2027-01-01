@@ -217,6 +217,23 @@ static int32_t status_of_win(uint32_t e) {
     }
 }
 
+// Whether a Win32 GetLastError() code is a cross-device error (ERROR_NOT_SAME_DEVICE).
+static int32_t is_cross_device_win(uint32_t e) { return e == 17u ? 1 : 0; }
+
+// Whether a CreateHardLinkW error warrants falling back to streaming copy + no-replace publish:
+// cross-device, unsupported filesystem, or too many links.
+static int32_t link_fallback_win(uint32_t e) {
+    switch (e) {
+    case 17u:   // ERROR_NOT_SAME_DEVICE
+    case 1u:    // ERROR_INVALID_FUNCTION
+    case 50u:   // ERROR_NOT_SUPPORTED
+    case 1142u: // ERROR_TOO_MANY_LINKS
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 // Paths as UTF-16 code units (`wchar_t` on Windows).
 static int is_sep16(uint16_t c) { return c == '/' || c == '\\'; }
 static int is_drive16(const uint16_t *p, size_t n) {
@@ -300,6 +317,20 @@ static _Thread_local int32_t t_dir_sync_error = 0;
 static _Thread_local int32_t t_full_sync_error = 0;
 // The errno this thread's next exchange of two names fails with (0: none).
 static _Thread_local int32_t t_exchange_error = 0;
+// The errno / Win32 error this thread's next hard-link attempt in link_or_copy fails with (0: none).
+static _Thread_local int32_t t_link_error = 0;
+// One-shot hook invoked right before atomic no-replace publish in link_or_copy's copy fallback.
+static _Thread_local void (*t_link_before_publish)(void) = NULL;
+// One-shot hook invoked right after linkat commits in publish_noreplace_at and before unlinkat.
+static _Thread_local void (*t_link_after_commit)(void) = NULL;
+// One-shot flag to skip renameat2/renameatx_np in publish_noreplace_at (exercises linkat+unlinkat).
+static _Thread_local int32_t t_link_force_fallback_publish = 0;
+// One-shot errno / Win32 error injected mid-copy in link_or_copy.
+static _Thread_local int32_t t_link_copy_error = 0;
+// One-shot flag to skip /proc/self/fd in link_or_copy (exercises staged hard-link verification).
+static _Thread_local int32_t t_link_force_stage = 0;
+// One-shot errno injected on the initial fstat of the copy temporary in link_or_copy.
+static _Thread_local int32_t t_link_tmp_fstat_error = 0;
 #endif
 
 // ---------------------------------------------------------------------------------------------
@@ -2245,6 +2276,14 @@ static int32_t copy_fd(int sfd, int dfd) {
             rc = map_errno(errno);
             break;
         }
+#ifdef PION_FS_OPS_TESTING
+        if (t_link_copy_error != 0) {
+            int ce = t_link_copy_error;
+            t_link_copy_error = 0;
+            rc = map_errno(ce);
+            break;
+        }
+#endif
     }
     free(buf);
     return rc;
@@ -2398,6 +2437,345 @@ int32_t pion_fs_ops_clone_file(const char *from, int64_t from_len, const char *t
     }
     free(tc);
     return kind;
+}
+
+static int link_fallback_errno(int e) {
+    return e == EXDEV || e == EOPNOTSUPP
+#if defined(ENOTSUP) && ENOTSUP != EOPNOTSUPP
+           || e == ENOTSUP
+#endif
+           || e == ENOSYS || e == EMLINK;
+}
+
+static int32_t verify_tmp_at(int dirfd, const char *tmp_name, const struct stat *want) {
+    struct stat ps;
+    if (fstatat(dirfd, tmp_name, &ps, AT_SYMLINK_NOFOLLOW) != 0) {
+        int e = errno;
+        return e == ENOENT ? PION_FS_OPS_E_SYMLINK_LOOP : map_errno(e);
+    }
+    if (!S_ISREG(ps.st_mode) || ps.st_dev != want->st_dev || ps.st_ino != want->st_ino) {
+        return PION_FS_OPS_E_SYMLINK_LOOP;
+    }
+    return 0;
+}
+
+// Publishes `tmp_name` to `dst_name` inside `dirfd` without overwriting an existing `dst_name`.
+// Sets `*committed = 1` once `dst_name` is published (so the caller never unlinks `dst_name`).
+static int32_t publish_noreplace_at(int dirfd, const char *tmp_name, const char *dst_name,
+                                    const struct stat *want_tmp, int *committed) {
+    int done = 0;
+    int32_t rc = 0;
+    int skip_rename = 0;
+    *committed = 0;
+#ifdef PION_FS_OPS_TESTING
+    if (t_link_force_fallback_publish != 0) {
+        skip_rename = 1;
+        t_link_force_fallback_publish = 0;
+    }
+#endif
+    if (!skip_rename) {
+#if defined(__APPLE__) && defined(RENAME_EXCL)
+        if (renameatx_np(dirfd, tmp_name, dirfd, dst_name, RENAME_EXCL) == 0) {
+            done = 1;
+            *committed = 1;
+        } else if (errno != ENOTSUP && errno != EINVAL) {
+            rc = map_errno(errno);
+        }
+#elif defined(__linux__) && defined(SYS_renameat2)
+        if (syscall(SYS_renameat2, dirfd, tmp_name, dirfd, dst_name, 1 /* RENAME_NOREPLACE */) == 0) {
+            done = 1;
+            *committed = 1;
+        } else if (errno != EINVAL && errno != ENOSYS && errno != ENOTSUP && errno != EOPNOTSUPP) {
+            rc = map_errno(errno);
+        }
+#endif
+    }
+    if (!done && rc == 0) {
+        if (linkat(dirfd, tmp_name, dirfd, dst_name, 0) != 0) {
+            int e = errno;
+            rc = (e == EOPNOTSUPP || e == ENOSYS
+#if defined(ENOTSUP) && ENOTSUP != EOPNOTSUPP
+                  || e == ENOTSUP
+#endif
+                  )
+                     ? PION_FS_OPS_E_UNSUPPORTED
+                     : map_errno(e);
+        } else {
+            // Commit point: `dst_name` is now visible; never unlink `dst_name` on cleanup error,
+            // and verify `tmp_name` still refers to our inode before unlinking it.
+            *committed = 1;
+#ifdef PION_FS_OPS_TESTING
+            if (t_link_after_commit != NULL) {
+                void (*hook)(void) = t_link_after_commit;
+                t_link_after_commit = NULL;
+                hook();
+            }
+#endif
+            int32_t vrc = verify_tmp_at(dirfd, tmp_name, want_tmp);
+            if (vrc == 0) {
+                if (unlinkat(dirfd, tmp_name, 0) != 0 && errno != ENOENT) {
+                    rc = map_errno(errno);
+                }
+            } else if (vrc != PION_FS_OPS_E_SYMLINK_LOOP) {
+                rc = vrc;
+            }
+        }
+    }
+    return rc;
+}
+
+// Opens the parent directory of `path` and sets `*leaf_out` to the non-empty basename.
+static int open_parent_dir(const char *path, size_t len, const char **leaf_out, int32_t *st) {
+    if (len == 0 || path[len - 1] == '/') {
+        *st = PION_FS_OPS_E_INVALID_INPUT;
+        return -1;
+    }
+    size_t cut = len;
+    while (cut > 0 && path[cut - 1] != '/') {
+        cut--;
+    }
+    const char *leaf = path + cut;
+    if (leaf[0] == '\0' || (leaf[0] == '.' && (leaf[1] == '\0' || (leaf[1] == '.' && leaf[2] == '\0')))) {
+        *st = PION_FS_OPS_E_INVALID_INPUT;
+        return -1;
+    }
+    *leaf_out = leaf;
+    if (cut == 0) {
+        int dfd = retry_open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+        if (dfd < 0) {
+            *st = map_errno(errno);
+        }
+        return dfd;
+    }
+    size_t dir_len = cut == 1 ? 1 : cut - 1;
+    char small[512];
+    char *own = dir_len < sizeof(small) ? small : (char *)malloc(dir_len + 1);
+    if (own == NULL) {
+        *st = PION_FS_OPS_E_NOMEM;
+        return -1;
+    }
+    memcpy(own, path, dir_len);
+    own[dir_len] = '\0';
+    int dfd = retry_open(own, O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (dfd < 0) {
+        *st = map_errno(errno);
+    }
+    if (own != small) {
+        free(own);
+    }
+    return dfd;
+}
+
+int32_t pion_fs_ops_link_or_copy(const char *from, int64_t from_len, const char *to, int64_t to_len) {
+    if (!path_ok(from, from_len) || !path_ok(to, to_len)) {
+        return PION_FS_OPS_E_INVALID_INPUT;
+    }
+    // Open `from` once (no-follow, non-blocking) so both hard-link identity verification and
+    // fallback copy operate on the exact same regular-file inode without reopening `from`.
+    int sfd = retry_open(from, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+    if (sfd < 0) {
+        int e = errno;
+        struct stat ls;
+        if ((e == ELOOP || e == EMLINK) && lstat(from, &ls) == 0 && S_ISLNK(ls.st_mode)) {
+            return PION_FS_OPS_E_SYMLINK_LOOP;
+        }
+        return map_errno(e);
+    }
+    struct stat sst;
+    if (fstat(sfd, &sst) != 0) {
+        int e = errno;
+        close(sfd);
+        return map_errno(e);
+    }
+    if (!S_ISREG(sst.st_mode)) {
+        close(sfd);
+        return nonreg_status(sst.st_mode);
+    }
+    const char *dst_leaf = NULL;
+    int32_t dir_st = 0;
+    int dirfd = open_parent_dir(to, (size_t)to_len, &dst_leaf, &dir_st);
+    if (dirfd < 0) {
+        close(sfd);
+        return dir_st;
+    }
+
+    int link_err = 0;
+    int linked = 0;
+#ifdef PION_FS_OPS_TESTING
+    if (t_link_error != 0) {
+        link_err = t_link_error;
+        t_link_error = 0;
+    } else
+#endif
+    {
+        int tried_proc = 0;
+#if defined(__linux__)
+        int skip_proc = 0;
+#ifdef PION_FS_OPS_TESTING
+        if (t_link_force_stage != 0) {
+            skip_proc = 1;
+            t_link_force_stage = 0;
+        }
+#endif
+        if (!skip_proc) {
+            char proc_fd[64];
+            snprintf(proc_fd, sizeof(proc_fd), "/proc/self/fd/%d", sfd);
+            if (linkat(AT_FDCWD, proc_fd, dirfd, dst_leaf, AT_SYMLINK_FOLLOW) == 0) {
+                linked = 1;
+                tried_proc = 1;
+            } else if (errno != ENOENT && errno != ENOTDIR && errno != EACCES && errno != EPERM) {
+                link_err = errno;
+                tried_proc = 1;
+            }
+        }
+#endif
+        if (!tried_proc) {
+            // Stage through a random sibling name and verify `(st_dev, st_ino)` before publishing
+            // to `dst_leaf`, so an unverified object is never exposed at the final destination.
+            struct stat pre_dst;
+            if (fstatat(dirfd, dst_leaf, &pre_dst, AT_SYMLINK_NOFOLLOW) == 0) {
+                close(dirfd);
+                close(sfd);
+                return PION_FS_OPS_E_ALREADY_EXISTS;
+            } else if (errno != ENOENT) {
+                int e = errno;
+                close(dirfd);
+                close(sfd);
+                return map_errno(e);
+            }
+            char stage[96];
+            int staged = 0;
+            for (int attempt = 0; attempt < 8 && !staged; attempt++) {
+                char hex[17];
+                rand_hex16(hex);
+                snprintf(stage, sizeof(stage), ".pion-fs-link.%ld.%s", (long)getpid(), hex);
+                if (linkat(AT_FDCWD, from, dirfd, stage, 0) == 0) {
+                    staged = 1;
+                } else {
+                    link_err = errno;
+                    if (link_err != EEXIST) {
+                        break;
+                    }
+                }
+            }
+            if (staged) {
+#ifdef PION_FS_OPS_TESTING
+                if (t_link_before_publish != NULL) {
+                    void (*hook)(void) = t_link_before_publish;
+                    t_link_before_publish = NULL;
+                    hook();
+                }
+#endif
+                int32_t vrc = verify_tmp_at(dirfd, stage, &sst);
+                if (vrc != 0) {
+                    // Ownership unverified: never blindly unlink `stage`.
+                    close(dirfd);
+                    close(sfd);
+                    return vrc;
+                }
+                int stage_committed = 0;
+                int32_t prc = publish_noreplace_at(dirfd, stage, dst_leaf, &sst, &stage_committed);
+                if (prc != 0 && !stage_committed && verify_tmp_at(dirfd, stage, &sst) == 0) {
+                    (void)unlinkat(dirfd, stage, 0);
+                }
+                close(dirfd);
+                close(sfd);
+                return prc == 0 ? PION_FS_OPS_LINK_HARD : prc;
+            }
+        }
+    }
+    if (linked) {
+        close(dirfd);
+        close(sfd);
+        return PION_FS_OPS_LINK_HARD;
+    }
+    if (!link_fallback_errno(link_err)) {
+        close(dirfd);
+        close(sfd);
+        return map_errno(link_err);
+    }
+
+    // Fast-path existence check before streaming copy: proceed ONLY on explicit ENOENT.
+    struct stat dst_st;
+    if (fstatat(dirfd, dst_leaf, &dst_st, AT_SYMLINK_NOFOLLOW) == 0) {
+        close(dirfd);
+        close(sfd);
+        return PION_FS_OPS_E_ALREADY_EXISTS;
+    } else if (errno != ENOENT) {
+        int e = errno;
+        close(dirfd);
+        close(sfd);
+        return map_errno(e);
+    }
+
+    mode_t fmode = sst.st_mode & 0777;
+    char tmp_name[96];
+    int dfd = -1;
+    for (int attempt = 0; attempt < 8 && dfd < 0; attempt++) {
+        char hex[17];
+        rand_hex16(hex);
+        snprintf(tmp_name, sizeof(tmp_name), ".pion-fs-link.%ld.%s", (long)getpid(), hex);
+        dfd = retry_openat(dirfd, tmp_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, fmode);
+        if (dfd < 0 && errno != EEXIST) {
+            int e = errno;
+            close(dirfd);
+            close(sfd);
+            return map_errno(e);
+        }
+    }
+    if (dfd < 0) {
+        close(dirfd);
+        close(sfd);
+        return PION_FS_OPS_E_ALREADY_EXISTS;
+    }
+    struct stat tmp_fs;
+    int has_tmp_id = 0;
+    int32_t rc = 0;
+#ifdef PION_FS_OPS_TESTING
+    if (t_link_tmp_fstat_error != 0) {
+        int fe = t_link_tmp_fstat_error;
+        t_link_tmp_fstat_error = 0;
+        rc = map_errno(fe);
+    } else
+#endif
+    {
+        if (fstat(dfd, &tmp_fs) == 0) {
+            has_tmp_id = 1;
+        } else {
+            rc = map_errno(errno);
+        }
+    }
+    if (rc == 0) {
+        rc = copy_fd(sfd, dfd);
+    }
+    if (rc == 0 && fchmod(dfd, fmode) != 0) {
+        rc = map_errno(errno);
+    }
+    close(sfd);
+#ifdef PION_FS_OPS_TESTING
+    if (rc == 0 && t_link_before_publish != NULL) {
+        void (*hook)(void) = t_link_before_publish;
+        t_link_before_publish = NULL;
+        hook();
+    }
+#endif
+    // Keep `dfd` open across verification, publish, and error cleanup so the kernel cannot
+    // recycle `tmp_fs.st_ino` if `tmp_name` is unlinked and replaced concurrently.
+    int committed = 0;
+    if (rc == 0) {
+        rc = verify_tmp_at(dirfd, tmp_name, &tmp_fs);
+        if (rc == 0) {
+            rc = publish_noreplace_at(dirfd, tmp_name, dst_leaf, &tmp_fs, &committed);
+        }
+    }
+    if (rc != 0 && !committed && has_tmp_id && verify_tmp_at(dirfd, tmp_name, &tmp_fs) == 0) {
+        (void)unlinkat(dirfd, tmp_name, 0);
+    }
+    if (close(dfd) != 0 && rc == 0) {
+        rc = map_errno(errno);
+    }
+    close(dirfd);
+    return rc == 0 ? PION_FS_OPS_LINK_COPY : rc;
 }
 
 // ---- root-confined walks ------------------------------------------------------------------------
@@ -3918,8 +4296,10 @@ static void os_message(int32_t os, char *buf, size_t cap);
 #define SH_ALL (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
 #define SH_RW (FILE_SHARE_READ | FILE_SHARE_WRITE)
 
-#if ERROR_SHARING_VIOLATION != 32 || ERROR_LOCK_VIOLATION != 33 || ERROR_CANT_RESOLVE_FILENAME != 1921
-#error "status_of_win spells out other numbers than the Windows headers"
+#if ERROR_SHARING_VIOLATION != 32 || ERROR_LOCK_VIOLATION != 33 || ERROR_CANT_RESOLVE_FILENAME != 1921 || \
+    ERROR_NOT_SAME_DEVICE != 17 || ERROR_INVALID_FUNCTION != 1 || ERROR_NOT_SUPPORTED != 50 ||            \
+    ERROR_TOO_MANY_LINKS != 1142
+#error "status_of_win / link_fallback_win spell out other numbers than the Windows headers"
 #endif
 static int32_t map_win(DWORD e) { return status_of_win((uint32_t)e); }
 static int32_t last_win(void) { return map_win(GetLastError()); }
@@ -5229,6 +5609,249 @@ int32_t pion_fs_ops_clone_file(const char *from, int64_t from_len, const char *t
     free(f);
     free(t);
     return rc == 0 ? PION_FS_OPS_CLONE_COPY : rc;
+}
+
+static int32_t verify_file_win(const wchar_t *path, const BY_HANDLE_FILE_INFORMATION *want) {
+    HANDLE h = CreateFileW(path, FILE_READ_ATTRIBUTES, SH_ALL, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD e = GetLastError();
+        return e == ERROR_FILE_NOT_FOUND ? PION_FS_OPS_E_SYMLINK_LOOP : map_win(e);
+    }
+    BY_HANDLE_FILE_INFORMATION fi;
+    int ok = GetFileInformationByHandle(h, &fi);
+    DWORD ge = ok ? 0 : GetLastError();
+    CloseHandle(h);
+    if (!ok) {
+        return map_win(ge);
+    }
+    if ((fi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+        (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+        fi.dwVolumeSerialNumber != want->dwVolumeSerialNumber || fi.nFileIndexHigh != want->nFileIndexHigh ||
+        fi.nFileIndexLow != want->nFileIndexLow) {
+        return PION_FS_OPS_E_SYMLINK_LOOP;
+    }
+    return 0;
+}
+
+static int32_t rename_handle_noreplace_win(HANDLE h, const wchar_t *dst_path) {
+    size_t dst_len = wcslen(dst_path);
+    size_t name_bytes = dst_len * sizeof(wchar_t);
+    size_t sz = offsetof(FILE_RENAME_INFO, FileName) + name_bytes + sizeof(wchar_t);
+    FILE_RENAME_INFO *info = (FILE_RENAME_INFO *)calloc(1, sz);
+    if (info == NULL) {
+        return PION_FS_OPS_E_NOMEM;
+    }
+    info->ReplaceIfExists = FALSE;
+    info->RootDirectory = NULL;
+    info->FileNameLength = (DWORD)name_bytes;
+    memcpy(info->FileName, dst_path, name_bytes);
+    int32_t rc = SetFileInformationByHandle(h, FileRenameInfo, info, (DWORD)sz) ? 0 : last_win();
+    free(info);
+    return rc;
+}
+
+static void delete_handle_win(HANDLE h) {
+    FILE_DISPOSITION_INFO disp;
+    disp.DeleteFile = TRUE;
+    (void)SetFileInformationByHandle(h, FileDispositionInfo, &disp, sizeof(disp));
+}
+
+int32_t pion_fs_ops_link_or_copy(const char *from, int64_t from_len, const char *to, int64_t to_len) {
+    WPATH(f, from, from_len);
+    if (f == NULL) {
+        return f_st;
+    }
+    WPATH(t, to, to_len);
+    if (t == NULL) {
+        free(f);
+        return t_st;
+    }
+    // Hold `src` without FILE_SHARE_DELETE so `f` cannot be unlinked or swapped while linked/copied.
+    HANDLE src = CreateFileW(f, GENERIC_READ, SH_RW, NULL, OPEN_EXISTING,
+                             FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (src == INVALID_HANDLE_VALUE) {
+        int32_t rc = last_win();
+        free(f);
+        free(t);
+        return rc;
+    }
+    int32_t rc = check_reg_h(src);
+    BY_HANDLE_FILE_INFORMATION src_info;
+    if (rc == 0 && !GetFileInformationByHandle(src, &src_info)) {
+        rc = last_win();
+    }
+    if (rc != 0) {
+        CloseHandle(src);
+        free(f);
+        free(t);
+        return rc;
+    }
+    // Fast-path existence check before hard link / streaming copy: proceed ONLY on explicit
+    // ERROR_FILE_NOT_FOUND so an unverified staging link is never created when `t` exists.
+    if (GetFileAttributesW(t) != INVALID_FILE_ATTRIBUTES) {
+        CloseHandle(src);
+        free(f);
+        free(t);
+        return PION_FS_OPS_E_ALREADY_EXISTS;
+    } else {
+        DWORD pe = GetLastError();
+        if (pe != ERROR_FILE_NOT_FOUND) {
+            CloseHandle(src);
+            free(f);
+            free(t);
+            return map_win(pe);
+        }
+    }
+    DWORD link_err = 0;
+#ifdef PION_FS_OPS_TESTING
+    if (t_link_error != 0) {
+        link_err = (DWORD)t_link_error;
+        t_link_error = 0;
+    } else
+#endif
+    {
+        // Stage the hard link under a sibling temporary name, verify it matches `src_info`, then
+        // publish atomically without replacing `t`.
+        wchar_t *stage = NULL;
+        int staged = 0;
+        for (int attempt = 0; attempt < 8 && !staged; attempt++) {
+            stage = sibling_tmp_w(t, "link");
+            if (stage == NULL) {
+                CloseHandle(src);
+                free(f);
+                free(t);
+                return PION_FS_OPS_E_NOMEM;
+            }
+            if (CreateHardLinkW(stage, f, NULL)) {
+                staged = 1;
+            } else {
+                link_err = GetLastError();
+                free(stage);
+                stage = NULL;
+                if (link_err != ERROR_FILE_EXISTS && link_err != ERROR_ALREADY_EXISTS) {
+                    break;
+                }
+            }
+        }
+        if (staged) {
+            int32_t vrc = verify_file_win(stage, &src_info);
+            if (vrc != 0) {
+                // Ownership unverified: never blindly delete `stage`.
+                free(stage);
+                CloseHandle(src);
+                free(f);
+                free(t);
+                return vrc;
+            }
+            // Release `src` (which was held without FILE_SHARE_DELETE during CreateHardLinkW)
+            // before renaming `stage`, so NTFS does not reject MoveFileExW with sharing violation.
+            CloseHandle(src);
+            int32_t prc = move_retry(stage, t, 0) ? 0 : last_win();
+            if (prc != 0 && verify_file_win(stage, &src_info) == 0) {
+                (void)DeleteFileW(stage);
+            }
+            free(stage);
+            free(f);
+            free(t);
+            return prc == 0 ? PION_FS_OPS_LINK_HARD : prc;
+        }
+    }
+    if (!link_fallback_win((uint32_t)link_err)) {
+        CloseHandle(src);
+        free(f);
+        free(t);
+        return map_win(link_err);
+    }
+    wchar_t *tc = NULL;
+    HANDLE dst = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < 8 && dst == INVALID_HANDLE_VALUE; attempt++) {
+        tc = sibling_tmp_w(t, "link");
+        if (tc == NULL) {
+            CloseHandle(src);
+            free(f);
+            free(t);
+            return PION_FS_OPS_E_NOMEM;
+        }
+        dst = CreateFileW(tc, GENERIC_WRITE | DELETE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (dst == INVALID_HANDLE_VALUE) {
+            DWORD ce = GetLastError();
+            free(tc);
+            tc = NULL;
+            if (ce != ERROR_FILE_EXISTS && ce != ERROR_ALREADY_EXISTS) {
+                CloseHandle(src);
+                free(f);
+                free(t);
+                return map_win(ce);
+            }
+        }
+    }
+    if (dst == INVALID_HANDLE_VALUE) {
+        CloseHandle(src);
+        free(f);
+        free(t);
+        return PION_FS_OPS_E_ALREADY_EXISTS;
+    }
+    BY_HANDLE_FILE_INFORMATION tmp_info;
+    int has_tmp_id = 0;
+    if (GetFileInformationByHandle(dst, &tmp_info)) {
+        has_tmp_id = 1;
+    } else {
+        rc = last_win();
+    }
+    uint8_t *buf = rc == 0 ? (uint8_t *)malloc(256 * 1024) : NULL;
+    if (rc == 0 && buf == NULL) {
+        rc = PION_FS_OPS_E_NOMEM;
+    }
+    int64_t at = 0;
+    while (rc == 0) {
+        size_t got = 0;
+        if (!read_at(src, buf, 256 * 1024, at, &got)) {
+            rc = last_win();
+            break;
+        }
+        if (got == 0) {
+            break;
+        }
+        if (!write_seq(dst, buf, got)) {
+            rc = last_win();
+            break;
+        }
+#ifdef PION_FS_OPS_TESTING
+        if (t_link_copy_error != 0) {
+            DWORD ce = (DWORD)t_link_copy_error;
+            t_link_copy_error = 0;
+            rc = map_win(ce);
+            break;
+        }
+#endif
+        at += (int64_t)got;
+    }
+    free(buf);
+    CloseHandle(src);
+#ifdef PION_FS_OPS_TESTING
+    if (rc == 0 && t_link_before_publish != NULL) {
+        void (*hook)(void) = t_link_before_publish;
+        t_link_before_publish = NULL;
+        hook();
+    }
+#endif
+    // Keep `dst` open (exclusive share mode 0) across verification, no-replace rename by handle,
+    // and disposition-based deletion on error so NTFS can never recycle the file index or delete a
+    // replacement file.
+    if (rc == 0 && has_tmp_id) {
+        rc = verify_file_win(tc, &tmp_info);
+        if (rc == 0) {
+            rc = rename_handle_noreplace_win(dst, t);
+        }
+    }
+    if (rc != 0) {
+        delete_handle_win(dst);
+    }
+    CloseHandle(dst);
+    free(tc);
+    free(f);
+    free(t);
+    return rc == 0 ? PION_FS_OPS_LINK_COPY : rc;
 }
 
 // ---- root-confined walks ------------------------------------------------------------------------
@@ -8353,6 +8976,18 @@ void *pion_fs_ops_strerror(int32_t code, int64_t *out_len) {
     return dup_bytes(msg, len, out_len);
 }
 
+int32_t pion_fs_ops_is_cross_device_status(int32_t status) {
+    if (status > PION_FS_OPS_E_OS_BASE) {
+        return 0;
+    }
+    int64_t code = (int64_t)PION_FS_OPS_E_OS_BASE - (int64_t)status;
+#if defined(_WIN32)
+    return (code >= 0 && code <= (int64_t)UINT32_MAX) ? is_cross_device_win((uint32_t)code) : 0;
+#else
+    return code == (int64_t)EXDEV ? 1 : 0;
+#endif
+}
+
 void pion_fs_ops_free(void *ptr) { free(ptr); }
 
 #ifdef PION_FS_OPS_TESTING
@@ -8362,6 +8997,8 @@ int64_t pion_fs_ops_test_unix_ns_from_timespec(int64_t sec, int64_t nsec) { retu
 int64_t pion_fs_ops_test_unix_ns_from_filetime(uint64_t ticks) { return unix_ns_from_filetime(ticks); }
 uint64_t pion_fs_ops_test_filetime_from_unix_ns(int64_t ns) { return filetime_from_unix_ns(ns); }
 int32_t pion_fs_ops_test_status_of_win(uint32_t code) { return status_of_win(code); }
+int32_t pion_fs_ops_test_is_cross_device_win(uint32_t code) { return is_cross_device_win(code); }
+int32_t pion_fs_ops_test_link_fallback_win(uint32_t code) { return link_fallback_win(code); }
 size_t pion_fs_ops_test_verbatim_path(const uint16_t *p, size_t n, uint16_t *out) { return verbatim_path(p, n, out); }
 size_t pion_fs_ops_test_root_units(const uint16_t *p, size_t n) { return root_units(p, n); }
 size_t pion_fs_ops_test_trimmed_units(const uint16_t *p, size_t n) { return trimmed_units(p, n); }
@@ -8373,6 +9010,16 @@ void pion_fs_ops_test_fail_next_sync(int32_t dir_error, int32_t full_error) {
 }
 
 void pion_fs_ops_test_fail_next_exchange(int32_t error) { t_exchange_error = error; }
+void pion_fs_ops_test_fail_next_link(int32_t error) { t_link_error = error; }
+void pion_fs_ops_test_set_link_before_publish(void (*hook)(void)) { t_link_before_publish = hook; }
+void pion_fs_ops_test_set_link_after_commit(void (*hook)(void)) { t_link_after_commit = hook; }
+void pion_fs_ops_test_link_faults(int32_t force_fallback_publish, int32_t copy_error, int32_t force_stage,
+                                  int32_t tmp_fstat_error) {
+    t_link_force_fallback_publish = force_fallback_publish;
+    t_link_copy_error = copy_error;
+    t_link_force_stage = force_stage;
+    t_link_tmp_fstat_error = tmp_fstat_error;
+}
 int32_t pion_fs_ops_test_watch_inject_overflow(int64_t handle) {
     pion_fs_ops_slot_t *s = acquire(handle, 1 << KIND_WATCH);
     if (s == NULL) {

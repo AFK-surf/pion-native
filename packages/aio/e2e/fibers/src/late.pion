@@ -9,12 +9,13 @@ fn computes(us : Int64) -> Unit {
 }
 
 /// Two tasks hand on a `Mutex` and compute with it, beside many others that compute for 5 µs at a time. How many turns did
-/// the two have at most while one of the others could go on and did not? With `told` each of these waits at a `Channel` of
+/// the two have at most while one of the others could go on, or begin, and did not? With `told` each of these waits at a `Channel` of
 /// its own, and every 50 ms somebody outside tells all of them something. Else it lets the others go on behind each turn.
 fn waited(world : World, cores : Int, others : Int, told : Bool) -> Int {
   let io = must(aio::Io::open(world, tasks=others + 2, cores~), "open")
   let over = AtomicInt::new(0)
   let turns = AtomicInt::new(0)
+  let ran = AtomicInt::new(0)
   let shared = Mutex::new(0)
   let most = Mutex::new(0)
   let ears : Array[Channel[Int]] = []
@@ -26,8 +27,8 @@ fn waited(world : World, cores : Int, others : Int, told : Bool) -> Int {
       let ear = ears[i]
       must(
         io.start(g, fn() {
-          let mut longest = 0
-          let mut since = turns.load()
+          let mut longest = turns.load() // all of these were started before the two
+          let mut since = longest
           while over.load() == 0 {
             if told {
               since = ear.recv().unwrap_or(turns.load())
@@ -43,6 +44,7 @@ fn waited(world : World, cores : Int, others : Int, told : Bool) -> Int {
           }
           let had = most.lock()
           most.unlock(if longest > had { longest } else { had })
+          let _ = ran.fetch_add(1)
         }),
         "one of many",
       )
@@ -56,6 +58,7 @@ fn waited(world : World, cores : Int, others : Int, told : Bool) -> Int {
             shared.unlock(had + 1)
             let _ = turns.fetch_add(1)
           }
+          let _ = ran.fetch_add(1)
         }),
         "one of the two",
       )
@@ -73,6 +76,7 @@ fn waited(world : World, cores : Int, others : Int, told : Bool) -> Int {
       ear.close()
     }
   })
+  expect(ran.load() == others + 2, "late: " + ran.load().to_string() + " ran")
   must(io.shutdown(), "shutdown")
   let longest = most.lock()
   most.unlock(longest)
@@ -82,18 +86,19 @@ fn waited(world : World, cores : Int, others : Int, told : Bool) -> Int {
 /// With `Auto` nobody is to wait for more than 0.3 s where one turn of each takes no more than 0.15 s together. Here that takes
 /// 32 ms at most. So 2 to 8 turns of the two pass as a rule, and 12 did at most, beside 24 other programs on 4 processors. While
 /// nobody at a thread with `seats` asked who had no turn yet (`line_stands`), it was 34 to 50. 20 may. How fast the machine is
-/// hardly matters for that count. But the system may stop one of the threads for long while the others go on, so three good
-/// rounds in a row are enough, whenever they come.
+/// hardly matters for that count. But the system may stop one of the threads for long while the others go on. So a bad round is
+/// no failure yet, but it takes back two good ones, and there have to be three more than that. With two and four cores 0.15.8 had
+/// 23 to 80 turns in about every second round, but up to twelve good ones in a row, too: only with one core it always fails.
 fn late(world : World) -> Unit {
-  for cores in [1, 4] {
+  for cores in [1, 2, 4] {
     let began = clock_monotonic_us()
     let mut good = 0
     let mut all = ""
     while good < 3 {
       let n = waited(world, cores, if cores == 1 { 1200 } else { 2400 }, cores == 1)
       all = all + " " + n.to_string()
-      good = if n <= 20 { good + 1 } else { 0 }
-      expect(good > 0 || clock_monotonic_us() - began < 30000000L, "late, " + cores.to_string() + " cores: somebody waited for so many turns of 10 ms:" + all)
+      good = if n <= 20 { good + 1 } else { good - 2 }
+      expect(n <= 20 || clock_monotonic_us() - began < 30000000L, "late, " + cores.to_string() + " cores: somebody waited for so many turns of 10 ms:" + all)
     }
     io_println(world, "late, " + cores.to_string() + " cores: ok, somebody waited for so many turns of 10 ms:" + all)
   }

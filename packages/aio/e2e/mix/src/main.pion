@@ -119,10 +119,13 @@ struct All {
   asks : Channel[Ask]
   tasks : AtomicInt // so many may still begin
   wanted : ImmArray[AtomicInt] // so many wait for each of `locks`
-  longest : AtomicInt // anybody waited for one of them, µs
-  others : AtomicInt // so often others had that one meanwhile
+  longest : ImmArray[AtomicInt] // anybody waited for each of them, µs; whoever has the lock writes this
+  others : ImmArray[AtomicInt] // and so often others had it meanwhile
   free : AtomicInt // so long one was free though somebody waited for it, µs
   did : AtomicInt
+  started : AtomicInt // so many tasks
+  entered : AtomicInt
+  ended : AtomicInt
 }
 
 /// Before a wait for the lock `i`: when that was, and how often somebody had it so far.
@@ -131,13 +134,14 @@ fn wants(a : All, i : Int) -> (Int64, Int) {
   (clock_monotonic_us(), a.had[i].load())
 }
 
+/// With that lock.
 fn waited(a : All, i : Int, since : (Int64, Int)) -> Unit {
   let _ = a.wanted[i].fetch_add(-1)
   let (from, had) = since
   let us = (clock_monotonic_us() - from).to_int()
-  if us > a.longest.load() {
-    a.longest.store(us)
-    a.others.store(a.had[i].load() - had)
+  if us > a.longest[i].load() {
+    a.longest[i].store(us)
+    a.others[i].store(a.had[i].load() - had)
   }
 }
 
@@ -236,6 +240,7 @@ fn begins(a : All, g : Option[Scope], move f : () -> Unit) -> Bool {
     return false
   }
   must(a.io.start(g, f), "start")
+  let _ = a.started.fetch_add(1)
   true
 }
 
@@ -676,12 +681,14 @@ fn act(a : All, d : Dice, from : Int, depth : Int) -> Unit {
 }
 
 fn task(a : All, seed : Int, from : Int, depth : Int, steps : Int) -> Unit {
+  let _ = a.entered.fetch_add(1)
   expect(MINE.fetch_add(seed) == 0, "it begins with a value of its own")
   let d = dice(seed)
   for _ in 0..<steps {
     act(a, d, from, depth)
     expect(MINE.load() == seed, "it keeps its own value")
   }
+  let _ = a.ended.fetch_add(1)
 }
 
 /// A plain thread that answers.
@@ -731,8 +738,8 @@ fn many[T](n : Int, f : () -> T) -> ImmArray[T] {
   ImmArray::from_array(all)
 }
 
-/// How much was done, the longest wait for a `Mutex`, how often others had it meanwhile, and how long one was free though somebody waited, µs.
-fn round(world : World, io : aio::Io, id : String, seed : Int, keeps : Bool, without : String) -> (Int, Int, Int, Int) {
+/// How many tasks ran and how much they did, the longest wait for a `Mutex`, how often others had it meanwhile, and how long one was free though somebody waited, µs.
+fn round(world : World, io : aio::Io, id : String, seed : Int, keeps : Bool, without : String) -> (Int, Int, Int, Int, Int) {
   let d = dice(seed)
   let n = 1 + below(d, 4)
   let m = 1 + below(d, 2)
@@ -749,10 +756,13 @@ fn round(world : World, io : aio::Io, id : String, seed : Int, keeps : Bool, wit
     asks: Channel::new(below(d, 3)),
     tasks: AtomicInt::new(300),
     wanted: many(n, fn() { AtomicInt::new(0) }),
-    longest: AtomicInt::new(0),
-    others: AtomicInt::new(0),
+    longest: many(n, fn() { AtomicInt::new(0) }),
+    others: many(n, fn() { AtomicInt::new(0) }),
     free: AtomicInt::new(0),
     did: AtomicInt::new(0),
+    started: AtomicInt::new(0),
+    entered: AtomicInt::new(0),
+    ended: AtomicInt::new(0),
   }
   let over = AtomicInt::new(0)
   let tasks = [2, 8, 30, 80][below(d, 4)]
@@ -781,7 +791,15 @@ fn round(world : World, io : aio::Io, id : String, seed : Int, keeps : Bool, wit
     expect(v == a.had[i].load(), "each counts once: " + v.to_string() + ", " + a.had[i].load().to_string())
   }
   expect(unsafe { foreign_things(1) } == 0L, "something else happened where an object was about to go")
-  (a.did.load(), a.longest.load(), a.others.load(), a.free.load())
+  let ran = a.ended.load()
+  expect(a.started.load() == ran && a.entered.load() == ran, a.started.load().to_string() + " tasks were started, " + a.entered.load().to_string() + " began and " + ran.to_string() + " ended")
+  let mut worst = 0
+  for i in 1..<n {
+    if a.longest[i].load() > a.longest[worst].load() {
+      worst = i
+    }
+  }
+  (ran, a.did.load(), a.longest[worst].load(), a.others[worst].load(), a.free.load())
 }
 
 /// Never 0. The clock itself would not do: an `Int` holds 24 days of it, and a machine may run for longer.
@@ -812,6 +830,7 @@ pub fn main(world : World) -> Int {
   let id = begun.to_string() + "-" + os::pid(world).to_string() // several may begin at once in one directory
   let mut seed = if first != 0 { first } else { (begun % 1000000007L).to_int() + 1 }
   let mut rounds = 0
+  let mut ran = 0
   let mut did = 0
   let mut longest = 0
   let mut unused = 0
@@ -836,9 +855,10 @@ pub fn main(world : World) -> Int {
         ROUND.store(rounds)
         let from = clock_monotonic_us()
         since.store(ms_since(begun))
-        let (n, l, others, free) = round(world, io, id, seed, !named, without)
+        let (tasks, n, l, others, free) = round(world, io, id, seed, !named, without)
         since.store(0)
         let took = (clock_monotonic_us() - from).to_int()
+        ran = ran + tasks
         did = did + n
         if l > longest {
           longest = l
@@ -859,6 +879,6 @@ pub fn main(world : World) -> Int {
     })
     must(io.shutdown(), "shutdown")
   }
-  io_println(world, said + ": " + rounds.to_string() + " rounds, " + did.to_string() + " things done; longest wait for a Mutex " + (longest / 1000).to_string() + " ms, one free but wanted " + (unused / 1000).to_string() + " ms, longest round " + (slowest / 1000).to_string() + " ms")
+  io_println(world, said + ": " + rounds.to_string() + " rounds, " + ran.to_string() + " tasks started and ended, " + did.to_string() + " things done; longest wait for a Mutex " + (longest / 1000).to_string() + " ms, one free but wanted " + (unused / 1000).to_string() + " ms, longest round " + (slowest / 1000).to_string() + " ms")
   0
 }

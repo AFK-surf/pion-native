@@ -1777,6 +1777,76 @@ test "strict_public gates Fake-IP on HTTPS scheme, verify_tls, and host-bound TL
   }
 }
 
+test "HTTP records the last attempted address when all dials fail" (w : World) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "allocate a loopback port")
+  let port = tcp_local_port(w, lfd)
+  tcp_close(w, lfd)
+  expect(port > 0, "read the allocated loopback port")
+
+  let suffix = ":" + port.to_string() + "/"
+  let req = HttpHopRequest::{
+    method: "GET",
+    url: "https://ipv6-first.invalid" + suffix,
+    headers: [],
+    body: Bytes::new(0),
+    allow_redirects: false,
+  }
+  let policy = HttpHopPolicy::default()
+  let hop = HttpHop::new(policy).with_resolver(fn(host : String) {
+    if host == "ipv6-first.invalid" { Ok(["::1", "127.0.0.1"]) } else { Ok(["127.0.0.1", "::1"]) }
+  })
+  for entry in [(req.url, "127.0.0.1"), ("https://ipv4-first.invalid" + suffix, "::1")] {
+    let (url, last_ip) = entry
+    match hop.send(w, HttpHopRequest::{ ..req, url, }) {
+      Err(RuntimeError::Network(msg)) =>
+      expect(msg.starts_with("tcp connect failed after 2 attempt(s):"), "expected two failed dials: " + msg)
+      Err(e) => panic("expected Network from failed dials, got: " + e.to_string())
+      Ok(_) => panic("closed loopback port must fail")
+    }
+    expect(hop.last_dial_ip() == Some(last_ip), "expected last attempted address " + last_ip)
+  }
+  let blocked = hop.send(w, HttpHopRequest::{ ..req, url: "http://ipv4-first.invalid" + suffix })
+  expect(blocked is Err(RuntimeError::InvalidConfig(_)), "plain HTTP must be rejected")
+  expect(hop.last_dial_ip() is Some("::1"), "rejected request must preserve the last attempted address")
+  hop.close(w)
+
+  let direct = HttpHop::new(policy)
+  let failed = direct.send(w, HttpHopRequest::{ ..req, url: "https://127.0.0.1" + suffix })
+  expect(failed is Err(RuntimeError::Network(_)), "direct TLS dial to the closed port must fail")
+  expect(direct.last_dial_ip() is Some("127.0.0.1"), "failed direct TLS dial must record the address")
+  direct.close(w)
+}
+
+test "strict_public records a failed Fake-IP dial and skips blocked targets" (w : World) {
+  let policy = HttpHopPolicy::{
+    ..HttpHopPolicy::strict_public(),
+    connect_timeout_ms: 50,
+    read_timeout_ms: 50,
+    write_timeout_ms: 50,
+  }
+  let fake_ip = "fc00::1"
+  let hop = HttpHop::new(policy).with_resolver(fn(_host : String) { Ok([fake_ip]) })
+  let req = HttpHopRequest::{
+    method: "GET",
+    url: "https://example.invalid:65535/",
+    headers: [],
+    body: Bytes::new(0),
+    allow_redirects: false,
+  }
+  let blocked = hop.send(w, HttpHopRequest::{ ..req, url: "https://[fc00::1]:65535/" })
+  expect(blocked is Err(RuntimeError::SsrfBlocked(_)), "literal Fake-IP must be blocked")
+  expect(hop.last_dial_ip() is None, "blocked request must not record a dial")
+
+  let failed = hop.send(w, req)
+  expect(
+    !(failed is Ok(_)) && !(failed is Err(RuntimeError::SsrfBlocked(_))) && !(failed is Err(RuntimeError::InvalidConfig(_))),
+    "resolved Fake-IP request must get past policy checks and fail",
+  )
+  expect(hop.last_dial_ip() is Some("fc00::1"), "failed dial must record the attempted IP")
+  hop.close(w)
+}
+
 test "strict_public redirect hops allow cross-origin Fake-IP with Authorization stripped and block literal Fake-IP or HTTP downgrade" (w : World) {
   let lfd_a = tcp_listen(w, "127.0.0.1", 0)
   let lfd_b = tcp_listen(w, "127.0.0.1", 0)

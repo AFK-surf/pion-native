@@ -286,7 +286,7 @@ struct sched {
   int64_t crowd_at;             /* and when it saw that */
   int64_t turn_at, turn_from;   /* while turns take long: the last one that was seen to begin, by `switches`, and when */
   int64_t owes;                 /* and so long one took that stood in front of the line: until that had as much time nobody goes there */
-  int32_t stood;                /* on a thread without `seats`: so many stood there then, less the turns since (`line_stands`, `sched_turn`) */
+  int32_t stood;                /* so many stood there then, less the turns since (`line_stands`, `sched_turn`) */
   /* All of this is empty while there are no crews. */
   line news, crew, back, doors; /* the long line; those of the crew; the short line; those that take clients */
   int32_t backs, beside;        /* so many turns the short line still has in a row; so many the crew had since */
@@ -1000,8 +1000,8 @@ static void sched_heard(sched *s);
 /* The kernel is asked after `TURN` turns, which is soon enough while they are short. Where they take long, whoever waits for a time or for a client would
  * wait for that many of them, as long as others compute. `soon_seen` sees that, and then it is asked at each of the next `TURN`, whatever else there is to do, and
  * each of these is measured (`turn_ends`). What comes back: this one was, see `sched_next`.
- * A thread without `seats` goes on with that as long as something is owed to the line and somebody there had no turn since (`stood`). When it stopped after `TURN` in any case, the line had no more turns than these before
- * whoever was called for a `Mutex` went in front again: beside two that hand one on and compute for 20 ms with it, 900 that compute for 1 us waited for more than a second (`test_how_late`). Each turn counts for that, also one
+ * It goes on with that as long as something is owed to the line and somebody there had no turn since (`stood`). When it stopped after `TURN` in any case, the line had no more turns than these before whoever was called for a
+ * `Mutex` went in front again: beside two that hand one on and compute for 20 ms with it, 900 that compute for 1 us waited for more than a second (`test_how_late`, `test_held_how_late`). Each turn counts for that, also one
  * in front that was short: else two that only wake each other would have the kernel asked behind each of their turns for ever, once one of these had taken long. */
 static __attribute__((noinline)) int sched_turn(sched *s) {
   int32_t n = UNASKED(s);

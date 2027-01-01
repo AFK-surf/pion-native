@@ -15,6 +15,7 @@ fits() { PION_AIO_FIBERS_DO=fits "$f"; }
 by="" # what `Auto` takes by itself
 [ "$(uname -s)" = Linux ] || [ "$(uname -s)" = Darwin ] || by=fibers
 held() { PION_AIO_TASKS=$by PION_AIO_FIBERS_DO=held "$f"; }
+late() { PION_AIO_FIBERS_DO=late "$f"; }
 stall() { PION_AIO_FIBERS_DO=stall "$f" >"$f.stall" 2>&1 && grep "held up its thread" "$f.stall" || { cat "$f.stall"; return 1; }; }
 ends() { # what, a part of what it says then
   if (ulimit -c 0; PION_AIO_FIBERS_DO=$1 "$f" >"$f.$1" 2>&1); then echo "$1: did not end"; return 1; fi
@@ -47,6 +48,7 @@ beside wide ends wide "needs more stack"
 beside panic ends panic "on purpose"
 beside choice choice
 beside held held
+[ -n "$by" ] || beside late late # elsewhere `Auto` has a thread for each task, and the system says whose turn it is
 if [ "$(uname -s)" = Linux ]; then
   beside test_aio_tasks python3 -B "$(dirname "$0")/../../tools/test_aio_tasks.py"
   beside print python3 "$(dirname "$0")/print.py" "$f"

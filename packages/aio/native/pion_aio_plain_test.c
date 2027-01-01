@@ -47,7 +47,7 @@ int main(int argc, char **argv) {
   IS(pion_aio_open(PION_AIO_FIBERS, 100, 1), PION_AIO_E_UNSUPPORTED);
   return 0; /* what follows is of tasks that are no threads */
 #endif
-  const int64_t io = pion_aio_open(strcmp(argv[1], "auto") ? PION_AIO_FIBERS : PION_AIO_AUTO, 100, atoi(argv[2]));
+  const int64_t io = pion_aio_open(strcmp(argv[1], "auto") ? PION_AIO_FIBERS : PION_AIO_AUTO, LATE_TASKS, atoi(argv[2]));
   IS(pion_aio_backend(io), PION_AIO_FIBERS);
   for (int k = 0; k < 2 * PROGRAMS; k++) {
     const int64_t late = how_late(io, g_programs[k / 2].of, k % 2);

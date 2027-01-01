@@ -1400,6 +1400,7 @@ static void test_files(int64_t io) {
   CHECK(!memcmp(p, "89abc", 5));
   IS(pion_aio_batch_submit(b, PION_AIO_READ, f, d.buf, 60, 41, 0, 0), PION_AIO_E_INVALID);
   IS(pion_aio_batch_copy_out(b, d.buf, 0, p, 1), PION_AIO_E_STALE); /* refused at once: free again */
+  for (int i = 0; i < 2; i++) IS(pion_aio_batch_submit(b, PION_AIO_WRITE, f, buf_of(b), 60, i ? INT32_MIN : -2, 0, 0), PION_AIO_E_INVALID); /* -1 alone is all behind that */
   /* A file closed while an operation is under way: that one still ends with its own result. */
   sub(b, PION_AIO_READ, f, 0);
   pion_aio_close(io, f);
@@ -4244,6 +4245,7 @@ static void left_nothing(int handles, int fds) {
   for (int i = 0; (still_open = count_fds()) != fds && i < 500; i++) nap(10);
   IS(still_open, fds);
 }
+#include "pion_aio_memory_test.h"
 /* What no task has a part in. A thread without tasks calls the very same functions where its `Io` has `Fibers`, but for files. */
 static void test_without_tasks(int64_t io, int64_t l) {
   RUN(test_order(io, l));
@@ -5420,6 +5422,10 @@ int main(int argc, char **argv) {
   SECTION(PION_AIO_FIBERS, "tasks on epoll", without_ring(ALWAYS(test_tasks_all())));
 #endif
   SECTION(PION_AIO_EPOLL, "fallback", RUN(test_fallback(io > 0)));
+  if (!TSAN) SECTION(PION_AIO_AUTO, "no memory", g_cores = 2; RUN(test_memory(PION_AIO_AUTO)); g_cores = 1; RUN(test_memory_ends()));
+  if (!TSAN && io > 0) SECTION(PION_AIO_URING, "no memory", RUN(test_memory(PION_AIO_URING)));
+  if (!TSAN) SECTION(PION_AIO_EPOLL, "no memory", RUN(test_memory(PION_AIO_EPOLL)));
+  if (!TSAN) SECTION(PION_AIO_FIBERS, "no memory", RUN(test_memory(PION_AIO_FIBERS)));
 #ifdef FIBERS
   if (!TSAN) SECTION(PION_AIO_FIBERS, "names", RUN(test_names_known()); RUN(test_names_in_vain()); RUN(test_names_elsewhere()); for (int i = 0; i < 2; i++) RUN(test_names_held_up(i)); RUN(test_names_bound()); RUN(test_names_too_late()); RUN(test_names_served()));
 #endif
@@ -5486,7 +5492,9 @@ int main(int argc, char **argv) {
   SECTION(PION_AIO_FIBERS, "held", test_held_2());
   SECTION(PION_AIO_FIBERS, "fibers", test_backend());
   SECTION(PION_AIO_IOCP, "channels", test_chan_alone());
+  SECTION(PION_AIO_FIBERS, "no memory", g_cores = 2; RUN(test_memory(PION_AIO_FIBERS)); g_cores = 1);
 #endif
+  SECTION(PION_AIO_IOCP, "no memory", RUN(test_memory(PION_AIO_IOCP)));
   SECTION(PION_AIO_IOCP, "iocp", test_backend());
   SECTION(PION_AIO_IOCP, "aborted", RUN(test_aborted_late()); RUN(test_port_for_all()));
   SECTION(PION_AIO_IOCP, "lost port", RUN(test_lost_port()));
@@ -5506,6 +5514,9 @@ int main(int argc, char **argv) {
 #endif
   IS(pion_aio_shutdown(io), 0);
   ALWAYS(test_system_opens(PION_AIO_KQUEUE));
+  if (!TSAN) SECTION(PION_AIO_AUTO, "no memory", g_cores = 2; RUN(test_memory(PION_AIO_AUTO)); g_cores = 1; RUN(test_memory_ends()));
+  if (!TSAN) SECTION(PION_AIO_KQUEUE, "no memory", RUN(test_memory(PION_AIO_KQUEUE)));
+  if (!TSAN) SECTION(PION_AIO_FIBERS, "no memory", RUN(test_memory(PION_AIO_FIBERS)));
 #ifdef FIBERS
   SECTION(PION_AIO_FIBERS, "fork", test_forks());
   SECTION(PION_AIO_FIBERS, "fork", test_forked());

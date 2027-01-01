@@ -30,8 +30,12 @@ int64_t pion_aio_test_in_vain(int64_t h) {
 static _Atomic int32_t g_no_pwait2;
 void pion_aio_test_no_pwait2(int32_t yes) { atomic_store(&g_no_pwait2, yes); }
 #define NO_PWAIT2() atomic_load(&g_no_pwait2)
+static _Atomic int32_t g_set_full = -1;
+void pion_aio_test_set_full(int32_t behind) { atomic_store(&g_set_full, behind); }
+#define SET_FULL() falls_on(&g_set_full)
 #else
 #define NO_PWAIT2() 0
+#define SET_FULL() 0
 #endif
 
 static void epoll_close(epoll_set *e) {
@@ -93,7 +97,9 @@ static void epoll_told(epoll_set *e, uint64_t h, uint32_t what) {
     at->of = 0;
     slot *s = pin((int64_t)h, 0);
     if (!s) return; /* it is being closed, and leaves by itself */
+    int bell = atomic_load(&s->bell);
     epoll_ctl(e->fd, EPOLL_CTL_DEL, s->kind == K_BATCH ? batch_fd(s->p) : s->fd, NULL);
+    if (bell >= 0) epoll_ctl(e->fd, EPOLL_CTL_DEL, bell, NULL); /* as they are closed they would leave by themselves, but not while the child of a `fork` has them, too */
     unpin(s);
     return;
   }
@@ -168,9 +174,10 @@ static void epoll_ask(sched *s, int64_t wait) {
   if (s->crewed) s->owed = 0; /* it is asked each turn */
 }
 
-/* EEXIST: the ring of a batch that is over, which the thread kept for this one, or the bell of a listener that was taken out. */
+/* EEXIST: the ring of a batch that is over, which the thread kept for this one. */
 static int32_t epoll_put(int set, int fd, uint32_t what, uint64_t h) {
   struct epoll_event ev = {.events = what | EPOLLET, .data.u64 = h};
+  if (SET_FULL()) return -ENOSPC; /* as when this user has `max_user_watches` of them */
   return epoll_ctl(set, EPOLL_CTL_ADD, fd, &ev) && (errno != EEXIST || epoll_ctl(set, EPOLL_CTL_MOD, fd, &ev)) ? -errno : 0;
 }
 /* Only for whoever has just tried and got EAGAIN, or has just made `fd`: see above. */
@@ -185,7 +192,7 @@ static AWAY int32_t epoll_poll(int fd, short events, slot *of, int64_t deadline)
     int32_t held, e = bell_in(of, &bell, &held);
     if (e) return e;
     e = epoll_put(s->set.fd, fd, EPOLLIN | EPOLLOUT | EPOLLRDHUP, h);
-    if (!e && bell >= 0) e = epoll_put(s->set.fd, bell, EPOLLIN | EPOLLOUT, h); /* so whoever waits to send hears it, too */
+    if (!e && bell >= 0 && (e = epoll_put(s->set.fd, bell, EPOLLIN | EPOLLOUT, h))) epoll_ctl(s->set.fd, EPOLL_CTL_DEL, fd, NULL); /* so whoever waits to send hears it, too */
     bell_out(of, held);
     if (e) return e;
     at->of = h * IN_VAIN;

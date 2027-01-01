@@ -374,6 +374,7 @@ run_docs() { # aio, audio_out, audio_stems, whisper and the packages of FFmpeg: 
 run_aio() {
   hello && "$PIONC" build -o "$DIR/e2e-aio" packages/aio/e2e/threads &&
     PION_AIO_REQUIRE_URING=1 "$DIR/e2e-aio" &&
+    (ulimit -n 64 && PION_AIO_FEW_DESCRIPTORS=1 "$DIR/e2e-aio") &&
     "$PIONC" check --json packages/aio/e2e/other_package/app &&
     "$PIONC" check --json packages/aio/e2e/mix &&
     python3 -B packages/aio/e2e/refused/run.py "$PIONC" "$DIR" &&

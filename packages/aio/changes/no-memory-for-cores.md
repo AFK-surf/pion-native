@@ -1,0 +1,2 @@
+| Where the system had no memory for what `Io::open` keeps of its threads, `Auto` on Linux and macOS opened all the same, and the first task ended the program with a crash. `Fibers` with several cores ran all its tasks on one and did not say so | `Io::open` answers `Os(12)` (`busy()`) | Nothing |
+| 系统没有内存给 `Io::open` 记录自己的线程时，Linux 和 macOS 上的 `Auto` 照样打开，开第一个任务时程序就崩溃；用几个核的 `Fibers` 把所有任务放在一个核上跑，也不说明 | `Io::open` 返回 `Os(12)`（`busy()` 为真） | 不用改 |

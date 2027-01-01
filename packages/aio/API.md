@@ -175,7 +175,7 @@ What a task will return.
 pub fn Io::group[R](self : Io, body : (Option[Scope]) -> R) -> R
 ```
 
-Runs `body`, then waits for every task started in it. Hand `g` to functions as it is.
+Runs `body`, then waits for every task started in it. Hand `g` to functions as it is. It is `None` where there can be no group: the `Io` was shut down, has no memory or no descriptor left for one, or is a `Fake` without `w`. Then `start` and `concurrent` answer with an error, `async` and `all` run what they are given at once, and `cancel_group` cancels nothing.
 
 ### `Io::start`
 
@@ -199,7 +199,7 @@ pub fn Io::concurrent[T : Send](
 
 Runs `f` side by side with the caller, or refuses with `NoConcurrency`.
 
-- **Errors**: `NoConcurrency` (`tasks` of them run already, or the implementation runs one thing at a time), `Closed` (the `Io` was shut down), `Invalid` (`g` is a group of another `Io`), `Os` (no thread, memory or handles left, all of them `IoError::busy`). `f` was not run then.
+- **Errors**: `NoConcurrency` (`tasks` of them run already, `g` is `None`, or the implementation runs one thing at a time), `Closed` (the `Io` was shut down), `Invalid` (`g` is a group of another `Io`), `Os` (no thread, memory or handles left, all of them `IoError::busy`). `f` was not run then.
 
 ### `Io::async`
 
@@ -242,10 +242,10 @@ Asks the task to stop, waits until it has returned, and gives what it returned.
 ### `Io::cancel_group`
 
 ```pion
-pub fn Io::cancel_group(self : Io, _g : Option[Scope]) -> Unit
+pub fn Io::cancel_group(self : Io, g : Option[Scope]) -> Unit
 ```
 
-Cancels every task of the innermost group and waits for them. The group can be used again.
+Cancels every task of the innermost group, which is that of `g`, and waits for them. The group can be used again. With `None` there is nothing to cancel.
 
 ### `Io::check`
 
@@ -454,7 +454,7 @@ pub fn Io::try_send(
 ) -> Result[Int, IoError]
 ```
 
-Sends as much of `data` (from `from`, `len` bytes, or to the end when `len < 0`) as fits right now, without waiting. Returns how many bytes of this call went out: `Ok(0)` when another task is sending on `c` or the system has no room.
+Sends as much of `data` (from `from`, `len` bytes, or to the end when `len` is -1) as fits right now, without waiting. Returns how many bytes of this call went out: `Ok(0)` when another task is sending on `c` or the system has no room.
 
 Never leaves the unsent rest in the connection: when `Ok(n)` has `n < len`, the caller owns the remaining bytes. On one connection, `try_send` together with queuing any remainder must sit under one lock or run from one writer, and must not be called while a slow-writer queue is non-empty, or bytes will interleave or reorder.
 

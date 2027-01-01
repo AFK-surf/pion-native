@@ -775,6 +775,80 @@ fn mixed_up(io : aio::Io) -> Unit {
   io.close_listener(l)
 }
 
+/// `gone` gives no group, and says `why` when a task is to start all the same. What the body of that group does is nothing to the one around it: no task of
+/// its own comes in there, and none that is there is canceled.
+fn in_no_group(io : aio::Io, gone : aio::Io, why : aio::IoError) -> Unit {
+  let n = gone.group(fn(g) {
+    expect(g is None, "there is none")
+    refused(gone.start(g, fn() { panic("ran in no group") }), why, "start")
+    refused(gone.concurrent(g, fn() -> Int { panic("ran in no group") }), why, "concurrent")
+    refused(io.start(g, fn() { panic("ran in the group around it") }), aio::IoError::NoConcurrency, "start, with another Io")
+    refused(io.concurrent(g, fn() -> Int { panic("ran in the group around it") }), aio::IoError::NoConcurrency, "concurrent, with another Io")
+    gone.cancel_group(g)
+    io.cancel_group(g)
+    gone.wait(gone.async(g, fn() { 20 })) + io.wait(io.async(g, fn() { 22 }))
+  })
+  expect(n == 42, "async runs at once")
+}
+
+fn groupless(io : aio::Io, gone : aio::Io) -> Unit {
+  let gift : Channel[Int] = Channel::new(1)
+  io.group(fn(g) {
+    let waits = must(io.concurrent(g, fn() { io.take(gift) }), "a task in the group around it")
+    in_no_group(io, gone, aio::IoError::Closed)
+    expect(must(io.put(gift, 5), "put"), "somebody takes it")
+    expect(must(io.wait(waits), "nobody canceled that one") == Some(5), "the task goes on")
+  })
+}
+
+/// Run where few descriptors can be open (scripts/ci-tests.sh). With none left a thread that has no tasks yet gets no group of `Fibers`.
+fn no_descriptors(w : World) -> Unit {
+  let io = must(aio::Io::open(w, backend=aio::Backend::Threads), "open")
+  let other = must(aio::Io::open(w, backend=aio::Backend::Fibers, cores=1), "open")
+  let began : Channel[Unit] = Channel::new(1)
+  let gift : Channel[Int] = Channel::new(1)
+  io.group(fn(g) {
+    let waits = must(
+      io.concurrent(
+        g,
+        fn() {
+          must(io.sleep(1L), "sleep") // from here on it has what it waits with
+          let _ = began.send(())
+          io.take(gift)
+        },
+      ),
+      "a task in the group around it",
+    )
+    let _ = began.recv()
+    with_none_left(io, other)
+    expect(other.group(fn(g) { other.wait(must(other.concurrent(g, fn() { 3 }), "a group again")) }) == 3, "it ran")
+    expect(must(io.put(gift, 5), "put"), "somebody takes it")
+    expect(must(io.wait(waits), "nobody canceled that one") == Some(5), "the task goes on")
+  })
+  must(other.shutdown(), "shutdown")
+  must(io.shutdown(), "shutdown")
+  io_println(w, "no descriptors: ok")
+}
+
+/// Files, since each has one descriptor: a listener has two on macOS.
+fn opens_all(io : aio::Io, all : Array[aio::File]) -> aio::IoError {
+  while true {
+    match io.open_file("/etc/passwd") {
+      Ok(f) => all.push(f)
+      Err(e) => return e
+    }
+  }
+  aio::IoError::Invalid
+}
+
+fn with_none_left(io : aio::Io, other : aio::Io) -> Unit {
+  let all : Array[aio::File] = []
+  let last = opens_all(io, all)
+  expect(last == aio::IoError::Os(24) && last.busy() && all.length() > 0, "no descriptor is left: " + last.message())
+  in_no_group(io, other, aio::IoError::NoConcurrency)
+  expect(must(other.all([1, 2, 3], fn(n) { Ok(n * 2) }), "all") == [2, 4, 6], "all runs them one after the other")
+}
+
 /// Run where the system lets no thread start (scripts/ci-tests.sh): `start` and `concurrent` say so, `async` works all the same.
 fn no_threads(w : World) -> Unit {
   let io = must(aio::Io::open(w), "open")
@@ -1382,6 +1456,13 @@ fn run(w : World, backend : aio::Backend, name : String, cores : Int, dir : Stri
       })
     }
   }
+  let gone = must(aio::Io::open(w, backend~, cores~), "open another one")
+  must(gone.shutdown(), "shutdown of the other one")
+  if backend == aio::Backend::Single {
+    io.group(fn(_) { in_no_group(io, gone, aio::IoError::Closed) })
+  } else {
+    groupless(io, gone)
+  }
   must(io.shutdown(), "shutdown")
   refused(io.check(), aio::IoError::Closed, "after shutdown")
   io.group(fn(g) { refused(io.start(g, fn() { panic("ran") }), aio::IoError::Closed, "start after shutdown") })
@@ -1392,6 +1473,10 @@ fn run(w : World, backend : aio::Backend, name : String, cores : Int, dir : Stri
 pub fn main(world : World) -> Int {
   if env_get(world, "PION_AIO_NO_THREADS") == Some("1") {
     no_threads(world)
+    return 0
+  }
+  if env_get(world, "PION_AIO_FEW_DESCRIPTORS") == Some("1") {
+    no_descriptors(world)
     return 0
   }
   let base = match env_get(world, "TMPDIR") {

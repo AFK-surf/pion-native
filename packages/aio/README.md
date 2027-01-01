@@ -1007,6 +1007,8 @@ The same while four other programs compute without a pause on the same four proc
   more messages, but the slowest 1% of these take longer: 38 ms with `Fibers` and 70 ms with `Auto` in place of 23 ms.
 - **Beside programs that compute, the log falls behind**: it takes 16 to 22% fewer entries than by hand, and the gateway with heavy requests answers 4 to 7% fewer. The other three are
   between 9% behind and 19% ahead.
+- **The log needs more threads beside such programs**, since whoever has more of them is given more of the processors. It is opened with `cores=3` here, and by hand it has six threads
+  at work. By hand with three it takes 23 to 25% fewer entries as well. With `cores=6` `aio` takes 5 to 11% fewer, but 9 to 14% fewer while nothing else computes.
 
 How to run them: [HttpArena](bench/http-arena/README.md#after-a-change-to-aio), [netbench](https://github.com/AFK-surf/netbench/blob/main/docs/PION_AIO.md).
 

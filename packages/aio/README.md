@@ -136,8 +136,8 @@ let sizes = io.all(files, fn(f) { io.size(f) })?
 back once all of them have ended.
 
 - `group` waits for every task started in it. Where the `Io` was shut down, or the system has no memory or descriptor left for a
-  group, `g` is `None` (after 0.15.8): `async` and `all` then run what they are given at once, `start` and `concurrent` answer
-  with an error.
+  group, `g` is `None` (after 0.15.8). Then `async` runs `f` at once, and `start` and `concurrent` answer with an error. That stays
+  so for this `g` when there is room again, though `busy()` says to try again: leave the group and open another one.
 - `async(g, f)` may run `f` at once, before it returns, or side by side.
 - `start(g, f)` runs a task that returns nothing, like `echo` above. The group waits for it. Use `cancel_group(g)` to ask
   all of them to stop. It can fail to start for the same reasons as `concurrent`.
@@ -168,8 +168,8 @@ that had to wait go out together, in one call to the system, so it is also faste
 - One message is one `send`. Between two of them another task's may come.
 - After a cancel or a time limit **the message may still arrive**: either nothing of it was sent, or the rest goes out with
   the next one, in front of it. You are not told which, so whoever tries again may send it twice.
-- When more than 1 MiB of it is left then, nothing can be sent on that connection any more: each `send` fails with
-  `Os(32)`. Close it.
+- When more than 1 MiB of it is left then, or there is no memory to keep the rest, nothing can be sent on that connection any
+  more: each `send` fails with `Os(32)`. Close it.
 - A `Batch` does not wait for these. Send on a connection with one or the other.
 - `try_send(c, data)` (since 0.15.3) sends what fits right now and returns how many bytes went out (`Ok(0)` when another task is sending on `c` or there is no room), without waiting, leaving a remainder in `c`, or consuming a cancel. If a canceled or timed-out `send` left bytes on `c`, `try_send` sends those first and counts only its own bytes. Guard `try_send` together with queuing any remainder under one lock or one writer, and do not call `try_send` while a slow-writer queue is non-empty.
 - With more than one core (since 0.13.1) a message does not wait for a task that computes at the thread of its sender, or of one in
@@ -420,7 +420,7 @@ let many = aio::Io::open(world, backend=aio::Backend::Fibers, tasks=20000, cores
 With `Fibers` the server above, not a word of it changed, holds thousands of clients on one thread, and io_uring does all
 its waiting; epoll where io_uring is refused, as in most containers (since 0.13.1; [what is different then](#what-differs)); a kqueue
 on macOS (since 0.11.0), a completion port on [Windows](#fibers-on-windows) (since 0.13.0). Every task has a stack of its own. While it waits, others run: in a call of this library, and also in Pion's
-own `Channel`, `Mutex`, `scope` and `sleep_ms`. On Linux and macOS, `Auto` takes `Fibers` by default where the program can have them; on Windows it stays on `Iocp` unless [`PION_AIO_TASKS`](#pion_aio_tasks) asks for `fibers`. What to know:
+own `Channel`, `Mutex`, `scope` and `sleep_ms`. On Linux and macOS, `Auto` takes `Fibers` by default where the program can have them ([what differs from `Fibers` by name](#auto-or-fibers-by-name)); on Windows it stays on `Iocp` unless [`PION_AIO_TASKS`](#pion_aio_tasks) asks for `fibers`. What to know:
 
 - **Use Pion 0.2.1 or later for `Fibers`.** A task can wait even for a `Mutex` that another thread took before the first
   `Io` opened. With an older runtime, `open` for `Fibers` returns `Unsupported`, and `Auto` uses
@@ -437,10 +437,10 @@ own `Channel`, `Mutex`, `scope` and `sleep_ms`. On Linux and macOS, `Auto` takes
   5 GB of the machine's memory within two seconds. Up to 0.9.1 a task that waited for a `Channel` with `recv_timeout` could run twice,
   and the program's memory was damaged, when another thread sent to it just as some 255 operations of its thread had not gone to the system yet.
 - **By default `Fibers` uses the cores available to the process** (`cores=0`). On Linux it takes account of CPU affinity and the container's CPU quota, rounded up. On macOS it uses the machine's logical cores, on Windows those that the program may run on, whatever processor time its container may have (since 0.14.1; before, one thread for each group). Threads start as needed and stay until `shutdown`. Use `cores=4` to allow up to four or `cores=1` to keep the tasks on the thread that opened the group, as in the example above (where `Auto` took `Fibers`, on [one beside it](#a-task-that-keeps-its-thread)). One core can be faster for [small tasks](#more-than-one-core) that do little work between waits.
-- **On one core, tasks go on in groups when very many are busy** (since 0.13.0). Once 700 others have a turn before a task has its next one,
+- **With `Fibers` by name and `cores=1`, tasks go on in groups when very many are busy** (since 0.13.0). Once 700 others have a turn before a task has its next one,
   most of what it needs is no longer in the processor's cache. So 64 of them go on again and again for 1 to 4 ms, then the next ones. Where the next turn comes
   sooner, all take turns in order. With 1000 to 5000 busy connections groups give 17 to 42% more answers a second, and [some come later](#many-busy-connections-on-one-core).
-  Up to 0.13.1 there were groups from 112 busy tasks on. With more than one core all take turns in order, as before.
+  Up to 0.13.1 there were groups from 112 busy tasks on. With `Auto`, and with more than one core, all take turns in order.
 - **With more than one core a task may change its thread** (since 0.12.0), but only while it waits: in `recv` or `send` for its connection
   (on macOS and Windows in a `send` only while it waits for others that send there), in `sleep`, for a `Channel` without a time limit, in `io.take` or `io.put`, or for a lock. When those who are busy happen to be on
   one core, some of them go on at another. One that another task wakes goes on at the thread of that task, if that one does little after each wake
@@ -560,6 +560,30 @@ own `Channel`, `Mutex`, `scope` and `sleep_ms`. On Linux and macOS, `Auto` takes
   the two differ. No task could have a stack of its own then, so `open` answers `Unsupported` in a program that has this turned on.
   Windows does that for a program when it is told to, and calls it "hardware-enforced stack protection". On Linux the C library or the
   program itself does (since 0.14.0; before, the first task ended such a program).
+
+### `Auto` or `Fibers` by name
+
+On Linux and macOS the tasks of `Auto`, the default, are `Fibers` too where the program can have them. What differs is who runs them, and that decides what
+you get: a bound on how long one task can hold up the others, or the most that a core gets done.
+
+| | `Auto` | `backend=aio::Backend::Fibers` |
+| --- | --- | --- |
+| Who runs the tasks | Other threads. The one that opened the `group` only waits for them | That one as well. With `cores=1` it is the only one |
+| A task computes for long, or sleeps in a C library | The others there go on after [some 40 ms](#a-task-that-keeps-its-thread) | **No bound** on the thread that opened the `group`: the others there wait until it is through, and with `cores=1` that is everybody. On the other threads they go on after some 40 ms (with io_uring only from Linux 6.1.7 on) |
+| Thousands of busy connections on one core | All take turns in order | They go on [in groups](#many-busy-connections-on-one-core): more answers a second, and the slowest of them later |
+| What tasks wait with on Linux | epoll | io_uring, or epoll where that is refused |
+| Speed | On one core [less](#against-zio), above all where tasks talk to each other or many begin at once | The most on one core |
+
+So leave it at `Auto` as long as you do not know how long each of your tasks computes. Name `Fibers` where every task soon waits again, or calls
+`io.check()`, and what counts is how much gets done.
+
+**This version has two known exceptions, which the next one is to repair.** Though no task computes for long at a time, and with `Auto` as well, somebody may
+wait for 1 to 3 s there:
+
+- Two or more tasks hand on a `Mutex` and compute for some ms each time that they have it, beside a thousand or more short tasks. With 10 ms each time and
+  2,400 short tasks the longest wait was 2.7 s, with 1,200 some 1 s. With `Fibers` by name it is so on several cores.
+- On one core, several hundred tasks take from one `Channel` and compute for 0.1 ms or more for each value. With 300 tasks the longest wait was 0.9 s, with
+  900 it was 1.6 s.
 
 ### An `Io` for each thread
 
@@ -797,6 +821,8 @@ It works without them, too. Then only the stretch through this library's C part 
 
 ### What was measured of `Fibers`
 
+`Fibers` are asked for by name in all that follows, unless it says `Auto`. That is the fastest way, and [the one without a bound](#auto-or-fibers-by-name) on how long a task can hold up the others.
+
 On Linux only, as [below](#what-was-measured): three idle machines of GitHub (ext4) for each of two kernels, one core for the server
 unless a row says two, everything on the loopback, medians of nine rounds. The same echo server, written in Pion, on `Fibers`, on `Threads` and as a `Batch`, and
 one written in Zig. The clock starts when all clients were taken and answered once. Processor time for one answer, against
@@ -846,7 +872,7 @@ Processor time for 4 KB of a file on ext4, through the page cache unless it says
 
 #### Many busy connections on one core
 
-An echo server on one core (the one of [zio's benchmarks](bench/zio/README.md), 64 bytes to and fro, `bench/load.c`), all clients without a pause, on four machines of GitHub, two for
+An echo server with `Fibers` by name on one core (the one of [zio's benchmarks](bench/zio/README.md), 64 bytes to and fro, `bench/load.c`), all clients without a pause, on four machines of GitHub, two for
 each kernel: with all in order, as before 0.13.0; with groups from 112 busy tasks on, as 0.13.0 and 0.13.1 had them; and as it is now. By turns on the same machine, 16 rounds, each with the
 functions of the program in another order. "More" is against in order. The tables above and [that of one more machine](#one-more-machine) are from before there were groups.
 
@@ -864,7 +890,7 @@ functions of the program in another order. "More" is against in order. The table
 | 5000 | 6.8 | 44% more | 42% more | 49 ms | 219 ms | 221 ms | 226 ms |
 
 - **In groups most answers come sooner, the slowest ones later.** With 5000 connections half of them take less than 1 ms, where it is 46 ms in order, and the slowest 1% take more than four times as long.
-- **Nobody who has something to do waits for more than 0.3 s**, as long as the core can serve everybody once in 0.15 s. With more to do than that somebody may wait for about as long as it takes to serve everybody twice. There is an exception with `Fibers` by name: where tasks compute for 0.3 ms or more at a time, whoever is next for a `Mutex` may wait for some 0.4 s, and for longer if another one takes it first and then waits, or lets others run, before it gives it back.
+- **Nobody waited for more than 0.3 s here, but that is no promise.** It is so as long as every task soon waits again and the core can serve everybody once in 0.15 s. With more to do than that somebody may wait for about as long as it takes to serve everybody twice. Where tasks compute for 0.3 ms or more at a time, whoever is next for a `Mutex` may wait for some 0.4 s, and for longer if another one takes it first and then waits, or lets others run, before it gives it back. And while one task computes for 10 s without a call of this library, everybody waits for 10 s, since nobody takes over the thread that opened the group. With [`Auto`](#auto-or-fibers-by-name) the others go on after some 40 ms then.
 - **With fewer connections all take turns in order.** What a task needs is still in the cache then, and to go from one group to the next costs more than that saves. The border is
   where both ways were equally fast on six kinds of processors: about 900 connections with io_uring and 600 with epoll. 700 lies in between and is taken for both.
 - Tasks that compute, wake each other or wait for a `Channel` go on in order, however many there are: groups begin when the system tells of something, as of what a client sent.
@@ -1302,8 +1328,9 @@ What only `Fibers` has is [above](#fibers).
 - `Io::connect`, `lookup` and `bind` look names up with the system's resolver, which nothing can cancel or limit. `Batch::connect` takes an
   address only.
 - When the system has no memory left, the calls of this library say so with an error that is `busy()`. A `Channel`, a `Mutex` and a
-  `#thread_local` value of a task have no way to: where the few bytes that one of these needs are missing, the program ends with
-  `out of memory`, as it does in Pion's own runtime.
+  `#thread_local` value of a task have no way to: where the memory that one of these needs is missing (a few bytes; 8 for each place where a `Channel` grows), the program ends with
+  `out of memory`, as it does in Pion's own runtime. So does on Windows the first call of this library on a thread, where the program's DLLs took all 64
+  of the thread-local words (`TlsAlloc`) that each thread has from the beginning, and there is no memory for more.
 - With `direct=true` (past the page cache), positions and lengths have to be multiples of 512 bytes (4096 on some disks), else
   `Invalid`. A `Bytes` of your own may lie anywhere: what a direct call reads or writes is copied, in pieces of up to 1 MiB. The buffers
   of a batch always lie right, from 512 bytes up (whatever `buf_size` is).

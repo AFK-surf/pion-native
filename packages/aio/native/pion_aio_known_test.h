@@ -553,7 +553,7 @@ enum { NOT_ALLOWED = 77, ANOTHER_NUMBER };
 static _Noreturn void has_none(const char *why) {
   printf("names served skipped: %s: %s\n", why, strerror(errno));
   fflush(stdout);
-  CHECK(!getenv("PION_AIO_REQUIRE_URING")); /* CI's Linux job lets every program do all of this */
+  CHECK(!getenv("PION_AIO_REQUIRE_URING")); /* CI lets every program do all of this */
   _exit(NOT_ALLOWED);
 }
 /* A `tmpfs` that is gone again, and did not say that it lies on this machine, as before Linux 6.1. The next system gets its number, but not what is known of it. */

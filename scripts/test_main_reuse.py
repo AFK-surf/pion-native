@@ -351,13 +351,15 @@ class ScopeHash(unittest.TestCase):
             ".github/workflows/aio-kernels.yml",
             "scripts/aio-kernels.sh",
             "scripts/aio-models.sh",
+            "scripts/c-suite.sh",
             "scripts/ci-apt.sh",
             "scripts/main_reuse.py",
+            "packages/aio/bench/rt.c",
             "packages/aio/native/pion_aio.c",
             "packages/aio/native/pion_aio_held_test.h",
         ):
             self.assertTrue(m.in_scope("aio-kernels", hit), hit)
-        for miss in ("packages/aio/src/aio.pion", "packages/aio/AGENTS.md", "scripts/c-suite.sh", "pion.lock"):
+        for miss in ("packages/aio/src/aio.pion", "packages/aio/AGENTS.md", "scripts/ci-c-suite-linux.sh", "pion.lock"):
             self.assertFalse(m.in_scope("aio-kernels", miss), miss)
 
         # whisper covers packages/whisper/**, ffmpeg (excluding web/, bench/, *.md), locks, workflow, and main_reuse.py.
@@ -1378,8 +1380,8 @@ class Reuse(unittest.TestCase):
             (
                 "aio-kernels",
                 "aio-kernels.yml",
-                ["Linux 5.4 to 6.12", "Models and machine code"],
-                ["reuse-aio-kernels-pr7", "reuse-aio-kernels-pr7-models"],
+                ["Linux 5.4 to 6.12", "Models and machine code", "C suite"],
+                ["reuse-aio-kernels-pr7", "reuse-aio-kernels-pr7-models", "reuse-aio-kernels-pr7-suite"],
             ),
             (
                 "whisper",
@@ -1604,11 +1606,12 @@ class Reuse(unittest.TestCase):
             ),
             (
                 "aio-kernels",
-                ["kernels", "models"],
+                ["kernels", "models", "suite"],
                 False,
                 [
                     "reuse-aio-kernels-pr${{ github.event.pull_request.number }}\n",
                     "reuse-aio-kernels-pr${{ github.event.pull_request.number }}-models\n",
+                    "reuse-aio-kernels-pr${{ github.event.pull_request.number }}-suite\n",
                 ],
             ),
             (
@@ -1660,6 +1663,7 @@ class Reuse(unittest.TestCase):
                 if wf_name == "aio-kernels":
                     self.assertIn("    name: Linux 5.4 to 6.12\n", text)
                     self.assertIn("    name: Models and machine code\n", text)
+                    self.assertIn("    name: C suite\n", text)
                 if wf_name == "whisper":
                     self.assertIn("target: macos-arm64", text)
 

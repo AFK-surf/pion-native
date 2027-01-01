@@ -7575,4 +7575,10 @@ test('keepsPixels distinguishes unscaled exports from resampled exports', () => 
 
   const blurred = complete({ canvas: { width: 1080, height: 1920, fps: 30 }, parts: [{ file: 1, startUs: 0, endUs: 1e6, fit: 'blur' }] }, { 1: 1e6 });
   assert.equal(keepsPixels(hd, blurred, blurred.parts[0], { width: 1080, height: 1920, fpsNum: 30, fpsDen: 1 }), false);
+
+  const blurOnly = complete({ canvas: { width: 360, height: 640, fps: 10 }, parts: [{ file: 1, startUs: 0, endUs: 1e6, fit: 'blur', zoom: 4, center: { x: 0.5, y: 0 } }] }, { 1: 1e6 });
+  assert.equal(keepsPixels(hd, blurOnly, blurOnly.parts[0], { width: 360, height: 640, fpsNum: 10, fpsDen: 1 }), false);
+
+  const blackOnly = complete({ canvas: { width: 360, height: 640, fps: 10 }, parts: [{ file: 1, startUs: 0, endUs: 1e6, fit: 'whole', zoom: 4, center: { x: 0.5, y: 0 } }] }, { 1: 1e6 });
+  assert.equal(keepsPixels(hd, blackOnly, blackOnly.parts[0], { width: 360, height: 640, fpsNum: 10, fpsDen: 1 }), true);
 });

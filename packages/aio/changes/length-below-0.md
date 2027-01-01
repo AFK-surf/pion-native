@@ -1,2 +1,0 @@
-| Any `len` below 0 meant all the rest of the buffer. So where a program computed a wrong one, `send`, `write_at` and the others sent or wrote what an earlier use had left in the buffer behind its data | Only -1 does, which is also what you get without `len`. Any other one below 0 is `Invalid` | If you pass another negative `len` to mean all the rest: leave it out |
-| `len` 只要小于 0，就表示缓冲区剩下的全部。所以程序把长度算错成负数时，`send`、`write_at` 等会把数据后面、以前用过留下的内容也发出去或写进文件 | 只有 -1 表示剩下的全部，不写 `len` 也是这样。其他负数返回 `Invalid` | 如果用别的负数表示「剩下的全部」：去掉 `len` |

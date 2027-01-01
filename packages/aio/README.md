@@ -991,10 +991,22 @@ alone. Two machines for each row, with Linux 7.0:
 | Three brokers that pass messages on to 600 receivers | 558,000 | +37 to +40% | +19 to +20% | 23.2 ms | 69.6 ms | 38.1 ms |
 | A log written to two followers as well, 64 connections | 85,000 | **−3%** | 0% | 1.9 ms | 2.1 ms | 2.0 ms |
 
+The same while four other programs compute without a pause on the same four processors:
+
+| Services | By hand, a second | `Auto` | `Fibers` | By hand, the slowest 1% | `Auto` | `Fibers` |
+| --- | --- | --- | --- | --- | --- | --- |
+| A gateway before three services, 128 connections | 33,000 | −6 to +8% | −1 to +13% | 8.6 ms | 8.4 ms | 8.2 ms |
+| the same, one request in 20 computes ten times as long | 9,000 | **−7 to −4%** | **−5%** | 40.7 ms | 43.8 ms | 42.7 ms |
+| Keys and values in three parts, 256 connections | 73,000 | +2 to +7% | +17 to +19% | 8.7 ms | 8.2 ms | 7.8 ms |
+| Three brokers that pass messages on to 600 receivers | 599,000 | −9 to +7% | +2 to +8% | 19.3 ms | 45.3 ms | 28.6 ms |
+| A log written to two followers as well, 64 connections | 32,000 | **−20 to −16%** | **−22 to −17%** | 5.1 ms | 5.0 ms | 5.0 ms |
+
 - **C by hand is ahead with connections that stay and always have a request**: `Fibers` answer 5 to 9% fewer requests a second and `Auto` 7 to 17%. With a new connection after each 10
   requests both are level or ahead, and where each answer waits for a timer they answer 41 to 87% more.
-- **Both are as fast as loops over epoll by hand or faster**, except that the log with `Auto` takes 3% fewer entries. The brokers pass on 19 to 40% more messages, but the slowest 1% of
-  these take longer: 38 ms with `Fibers` and 70 ms with `Auto` in place of 23 ms.
+- **While nothing else needs the processors, both are as fast as loops over epoll by hand or faster**, except that the log with `Auto` takes 3% fewer entries. The brokers pass on 19 to 40%
+  more messages, but the slowest 1% of these take longer: 38 ms with `Fibers` and 70 ms with `Auto` in place of 23 ms.
+- **Beside programs that compute, the log falls behind**: it takes 16 to 22% fewer entries than by hand, and the gateway with heavy requests answers 4 to 7% fewer. The other three are
+  between 9% behind and 19% ahead.
 
 How to run them: [HttpArena](bench/http-arena/README.md#after-a-change-to-aio), [netbench](https://github.com/AFK-surf/netbench/blob/main/docs/PION_AIO.md).
 
@@ -1048,7 +1060,8 @@ Where it loses:
 - **Over the network with four cores** it is 2 to 7% less than with zio where the server sends to 8 connections, 1 to 13% less than with Go where it sends to one, and 6 to 8% less than with
   Tokio where 16 messages come at once.
 - **Against a loop over epoll by hand** `Auto` takes 15 to 24% more with 5000 busy connections, both take 12 to 17% more where the server is not busy, and each connection takes some 13 KB
-  where that loop needs nothing. Against C by hand over io_uring see [above](#against-servers-written-by-hand).
+  where that loop needs nothing. Beside programs that compute, a log written to two followers takes 16 to 22% fewer entries. For this, and for C by hand over io_uring, see
+  [above](#against-servers-written-by-hand).
 - **One small read from memory** takes 0.3 to 0.6 µs more than `pread`, which is 30 to 42%, and a `direct` one that comes alone 3 to 5 µs more.
 - One round differs from the next by 10 to 20%, so a few percent mean nothing.
 

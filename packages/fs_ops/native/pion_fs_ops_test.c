@@ -12,6 +12,7 @@
 
 #include "pion_fs_ops.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -2612,6 +2613,285 @@ static void test_windows_codes_and_times(void) {
     CHECK_EQ(pion_fs_ops_test_filetime_from_unix_ns(-1), 116444735999999999LL);
 }
 
+static char g_race_target[800];
+static void plant_race_target(void) { (void)write_plain(g_race_target, "RACING", 6, 0644); }
+
+static char g_swap_dir[600];
+static char g_swapped_tmp[800];
+static void swap_link_tmp(void) {
+    g_swapped_tmp[0] = '\0';
+    DIR *dp = opendir(g_swap_dir);
+    if (dp == NULL) {
+        return;
+    }
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (strncmp(de->d_name, ".pion-fs-link.", 14) == 0) {
+            join(g_swapped_tmp, sizeof g_swapped_tmp, g_swap_dir, de->d_name);
+            (void)unlink(g_swapped_tmp);
+            (void)write_plain(g_swapped_tmp, "SWAPPED", 7, 0644);
+            break;
+        }
+    }
+    closedir(dp);
+}
+
+static int count_link_tmps(const char *dir) {
+    DIR *dp = opendir(dir);
+    if (dp == NULL) {
+        return -1;
+    }
+    int n = 0;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (strncmp(de->d_name, ".pion-fs-link.", 14) == 0) {
+            n++;
+        }
+    }
+    closedir(dp);
+    return n;
+}
+
+static void test_cross_device_and_link_or_copy(void) {
+    // Platform cross-device classification (including anti-collision check for POSIX EEXIST=17 vs
+    // Windows ERROR_NOT_SAME_DEVICE=17).
+    CHECK_EQ(pion_fs_ops_is_cross_device_status(PION_FS_OPS_E_OS_BASE - EXDEV), 1);
+    CHECK_EQ(pion_fs_ops_is_cross_device_status(PION_FS_OPS_E_OS_BASE - EEXIST), 0);
+    CHECK_EQ(pion_fs_ops_is_cross_device_status(PION_FS_OPS_E_OS_BASE - 17), 0);
+    CHECK_EQ(pion_fs_ops_is_cross_device_status(PION_FS_OPS_E_OS_BASE - EIO), 0);
+    CHECK_EQ(pion_fs_ops_is_cross_device_status(PION_FS_OPS_E_OS_BASE - ENOSPC), 0);
+    CHECK_EQ(pion_fs_ops_is_cross_device_status(PION_FS_OPS_E_OS_BASE), 0);
+    CHECK_EQ(pion_fs_ops_is_cross_device_status(PION_FS_OPS_E_ALREADY_EXISTS), 0);
+    CHECK_EQ(pion_fs_ops_is_cross_device_status(PION_FS_OPS_E_NOT_FOUND), 0);
+    CHECK_EQ(pion_fs_ops_is_cross_device_status(PION_FS_OPS_E_PERMISSION), 0);
+    CHECK_EQ(pion_fs_ops_is_cross_device_status(PION_FS_OPS_E_UNSUPPORTED), 0);
+    CHECK_EQ(pion_fs_ops_is_cross_device_status(0), 0);
+    CHECK_EQ(pion_fs_ops_is_cross_device_status(INT32_MIN), 0);
+
+    // Windows classification helpers compiled & verified on every platform.
+    CHECK_EQ(pion_fs_ops_test_is_cross_device_win(17), 1);  // ERROR_NOT_SAME_DEVICE
+    CHECK_EQ(pion_fs_ops_test_is_cross_device_win(18), 0);  // ERROR_NO_MORE_FILES (not POSIX EXDEV)
+    CHECK_EQ(pion_fs_ops_test_is_cross_device_win(0), 0);
+    CHECK_EQ(pion_fs_ops_test_is_cross_device_win(5), 0);
+    CHECK_EQ(pion_fs_ops_test_is_cross_device_win(80), 0);
+    CHECK_EQ(pion_fs_ops_test_is_cross_device_win(183), 0);
+    CHECK_EQ(pion_fs_ops_test_link_fallback_win(17), 1);    // ERROR_NOT_SAME_DEVICE
+    CHECK_EQ(pion_fs_ops_test_link_fallback_win(1), 1);     // ERROR_INVALID_FUNCTION
+    CHECK_EQ(pion_fs_ops_test_link_fallback_win(50), 1);    // ERROR_NOT_SUPPORTED
+    CHECK_EQ(pion_fs_ops_test_link_fallback_win(1142), 1);  // ERROR_TOO_MANY_LINKS
+    CHECK_EQ(pion_fs_ops_test_link_fallback_win(2), 0);     // ERROR_FILE_NOT_FOUND
+    CHECK_EQ(pion_fs_ops_test_link_fallback_win(3), 0);     // ERROR_PATH_NOT_FOUND
+    CHECK_EQ(pion_fs_ops_test_link_fallback_win(5), 0);     // ERROR_ACCESS_DENIED
+    CHECK_EQ(pion_fs_ops_test_link_fallback_win(19), 0);    // ERROR_WRITE_PROTECT
+    CHECK_EQ(pion_fs_ops_test_link_fallback_win(32), 0);    // ERROR_SHARING_VIOLATION
+    CHECK_EQ(pion_fs_ops_test_link_fallback_win(80), 0);    // ERROR_FILE_EXISTS
+    CHECK_EQ(pion_fs_ops_test_link_fallback_win(112), 0);   // ERROR_DISK_FULL
+    CHECK_EQ(pion_fs_ops_test_link_fallback_win(183), 0);   // ERROR_ALREADY_EXISTS
+    CHECK_EQ(pion_fs_ops_test_link_fallback_win(0), 0);
+
+    char d[600], src[800], big[800], dst[800], sym[800], sub[800], existing[800];
+    tmpdir(d, sizeof d);
+    join(src, sizeof src, d, "src.bin");
+    join(big, sizeof big, d, "big.bin");
+    join(dst, sizeof dst, d, "hard.bin");
+    join(sym, sizeof sym, d, "sym.bin");
+    join(sub, sizeof sub, d, "subdir");
+    join(existing, sizeof existing, d, "existing.bin");
+
+    CHECK_EQ(write_plain(src, "hello-link", 10, 0640), 0);
+    CHECK_EQ(write_plain(existing, "KEEPME", 6, 0644), 0);
+    CHECK_EQ(pion_fs_ops_mkdir(L(sub), 0700, 0), 0);
+    CHECK_EQ(pion_fs_ops_symlink(L(src), L(sym), 0), 0);
+
+    // Build a >256 KiB payload to exercise multi-chunk streaming copy.
+    enum { BIG_LEN = 300 * 1024 + 17 };
+    uint8_t *payload = (uint8_t *)malloc(BIG_LEN);
+    CHECK(payload != NULL);
+    for (int i = 0; i < BIG_LEN; i++) {
+        payload[i] = (uint8_t)((i * 31 + 7) & 0xff);
+    }
+    CHECK_EQ(pion_fs_ops_write_file_atomic(L(big), payload, BIG_LEN, 0640, 0), 0);
+
+    // 1. Hard link success on same filesystem.
+    CHECK_EQ(pion_fs_ops_link_or_copy(L(src), L(dst)), PION_FS_OPS_LINK_HARD);
+    struct stat st_src, st_dst;
+    CHECK(lstat(src, &st_src) == 0 && lstat(dst, &st_dst) == 0);
+    CHECK(st_src.st_dev == st_dst.st_dev && st_src.st_ino == st_dst.st_ino);
+    CHECK_EQ((int64_t)st_src.st_nlink, 2);
+    CHECK(read_eq(dst, "hello-link", 10));
+
+    // 2. Existing destination is refused without overwriting.
+    CHECK_EQ(pion_fs_ops_link_or_copy(L(src), L(existing)), PION_FS_OPS_E_ALREADY_EXISTS);
+    CHECK(read_eq(existing, "KEEPME", 6));
+
+    // 3. No-follow / non-regular / missing / invalid input refusals.
+    char missing[800], out_no[800];
+    join(missing, sizeof missing, d, "no_such_file");
+    join(out_no, sizeof out_no, d, "should_not_exist");
+    CHECK_EQ(pion_fs_ops_link_or_copy(L(missing), L(out_no)), PION_FS_OPS_E_NOT_FOUND);
+    CHECK_EQ(pion_fs_ops_link_or_copy(L(sym), L(out_no)), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK_EQ(pion_fs_ops_link_or_copy(L(sub), L(out_no)), PION_FS_OPS_E_IS_DIR);
+    CHECK_EQ(pion_fs_ops_link_or_copy("", 0, L(out_no)), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK_EQ(pion_fs_ops_link_or_copy("a\0b", 3, L(out_no)), PION_FS_OPS_E_INVALID_INPUT);
+    CHECK(lstat(out_no, &st_dst) != 0 && errno == ENOENT);
+
+    // 4. Every fallback errno falls back to streaming copy + atomic no-replace publish.
+    const int fb_errs[] = {EXDEV, EOPNOTSUPP, ENOSYS, EMLINK};
+    struct stat st_big;
+    CHECK(lstat(big, &st_big) == 0);
+    for (size_t i = 0; i < sizeof fb_errs / sizeof fb_errs[0]; i++) {
+        char fb_dst[800];
+        snprintf(fb_dst, sizeof fb_dst, "%s/fb_%zu.bin", d, i);
+        pion_fs_ops_test_fail_next_link(fb_errs[i]);
+        CHECK_EQ(pion_fs_ops_link_or_copy(L(big), L(fb_dst)), PION_FS_OPS_LINK_COPY);
+        struct stat st_fb;
+        CHECK(lstat(fb_dst, &st_fb) == 0);
+        CHECK(st_fb.st_ino != st_big.st_ino);
+        CHECK_EQ((int64_t)st_fb.st_size, BIG_LEN);
+        CHECK_EQ((int)(st_fb.st_mode & 0777), 0640);
+        int64_t rn = 0;
+        int32_t rst = 0;
+        uint8_t *got = (uint8_t *)pion_fs_ops_read_file(L(fb_dst), BIG_LEN, &rn, &rst);
+        CHECK(got != NULL && rst == 0 && rn == BIG_LEN && memcmp(got, payload, BIG_LEN) == 0);
+        pion_fs_ops_free(got);
+        CHECK_EQ(count_link_tmps(d), 0);
+    }
+
+    // 5. Fallback refuses existing destination (fast path) and concurrent race right before publish.
+    pion_fs_ops_test_fail_next_link(EXDEV);
+    CHECK_EQ(pion_fs_ops_link_or_copy(L(src), L(existing)), PION_FS_OPS_E_ALREADY_EXISTS);
+    CHECK(read_eq(existing, "KEEPME", 6));
+    CHECK_EQ(count_link_tmps(d), 0);
+
+    join(g_race_target, sizeof g_race_target, d, "raced.bin");
+    pion_fs_ops_test_fail_next_link(EXDEV);
+    pion_fs_ops_test_set_link_before_publish(plant_race_target);
+    CHECK_EQ(pion_fs_ops_link_or_copy(L(src), L(g_race_target)), PION_FS_OPS_E_ALREADY_EXISTS);
+    CHECK(read_eq(g_race_target, "RACING", 6));
+    CHECK_EQ(count_link_tmps(d), 0);
+
+    // 5b. Temp file replaced before publish: refused without publishing or deleting the replacement.
+    char swap_dst[800];
+    join(swap_dst, sizeof swap_dst, d, "swapped_dst.bin");
+    snprintf(g_swap_dir, sizeof g_swap_dir, "%s", d);
+    pion_fs_ops_test_fail_next_link(EXDEV);
+    pion_fs_ops_test_set_link_before_publish(swap_link_tmp);
+    CHECK_EQ(pion_fs_ops_link_or_copy(L(src), L(swap_dst)), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK(lstat(swap_dst, &st_dst) != 0 && errno == ENOENT);
+    CHECK(g_swapped_tmp[0] != '\0' && read_eq(g_swapped_tmp, "SWAPPED", 7));
+    CHECK_EQ(unlink(g_swapped_tmp), 0);
+    CHECK_EQ(count_link_tmps(d), 0);
+
+    // 5c. Fallback publish path (linkat + unlinkat) succeeds and refuses racing overwrite.
+    char fbpub_dst[800], fbpub_race[800];
+    join(fbpub_dst, sizeof fbpub_dst, d, "fbpub_ok.bin");
+    pion_fs_ops_test_fail_next_link(EXDEV);
+    pion_fs_ops_test_link_faults(1, 0, 0, 0);
+    CHECK_EQ(pion_fs_ops_link_or_copy(L(src), L(fbpub_dst)), PION_FS_OPS_LINK_COPY);
+    CHECK(read_eq(fbpub_dst, "hello-link", 10));
+    CHECK_EQ(count_link_tmps(d), 0);
+
+    join(fbpub_race, sizeof fbpub_race, d, "fbpub_race.bin");
+    snprintf(g_race_target, sizeof g_race_target, "%s", fbpub_race);
+    pion_fs_ops_test_fail_next_link(EXDEV);
+    pion_fs_ops_test_link_faults(1, 0, 0, 0);
+    pion_fs_ops_test_set_link_before_publish(plant_race_target);
+    CHECK_EQ(pion_fs_ops_link_or_copy(L(src), L(fbpub_race)), PION_FS_OPS_E_ALREADY_EXISTS);
+    CHECK(read_eq(fbpub_race, "RACING", 6));
+    CHECK_EQ(count_link_tmps(d), 0);
+
+    // 5c2. Fallback publish path: temp name replaced AFTER linkat commits and BEFORE unlinkat:
+    // both the published target and the replacement file are preserved.
+    char fbpub_post[800];
+    join(fbpub_post, sizeof fbpub_post, d, "fbpub_post_swap.bin");
+    snprintf(g_swap_dir, sizeof g_swap_dir, "%s", d);
+    pion_fs_ops_test_fail_next_link(EXDEV);
+    pion_fs_ops_test_link_faults(1, 0, 0, 0);
+    pion_fs_ops_test_set_link_after_commit(swap_link_tmp);
+    CHECK_EQ(pion_fs_ops_link_or_copy(L(src), L(fbpub_post)), PION_FS_OPS_LINK_COPY);
+    CHECK(read_eq(fbpub_post, "hello-link", 10));
+    CHECK(g_swapped_tmp[0] != '\0' && read_eq(g_swapped_tmp, "SWAPPED", 7));
+    CHECK_EQ(unlink(g_swapped_tmp), 0);
+    CHECK_EQ(count_link_tmps(d), 0);
+
+    // 5d. Partial-write copy failure mid-flight (after first 256 KiB chunk written to temp) returns
+    // the exact error, leaves no destination and no temp file.
+    const int copy_errs[] = {ENOSPC, EIO};
+    for (size_t i = 0; i < sizeof copy_errs / sizeof copy_errs[0]; i++) {
+        char cf_dst[800];
+        snprintf(cf_dst, sizeof cf_dst, "%s/copy_fail_%zu.bin", d, i);
+        pion_fs_ops_test_fail_next_link(EXDEV);
+        pion_fs_ops_test_link_faults(0, copy_errs[i], 0, 0);
+        CHECK_EQ(pion_fs_ops_link_or_copy(L(big), L(cf_dst)), PION_FS_OPS_E_OS_BASE - copy_errs[i]);
+        CHECK(lstat(cf_dst, &st_dst) != 0 && errno == ENOENT);
+        CHECK_EQ(count_link_tmps(d), 0);
+    }
+
+    // 5e. Staged hard-link name replaced before verification: returns SYMLINK_LOOP, never exposes
+    // destination, and never blindly deletes the replacement file.
+    char stage_dst[800];
+    join(stage_dst, sizeof stage_dst, d, "stage_swapped_dst.bin");
+    snprintf(g_swap_dir, sizeof g_swap_dir, "%s", d);
+    pion_fs_ops_test_link_faults(0, 0, 1, 0);
+    pion_fs_ops_test_set_link_before_publish(swap_link_tmp);
+    CHECK_EQ(pion_fs_ops_link_or_copy(L(src), L(stage_dst)), PION_FS_OPS_E_SYMLINK_LOOP);
+    CHECK(lstat(stage_dst, &st_dst) != 0 && errno == ENOENT);
+    CHECK(g_swapped_tmp[0] != '\0' && read_eq(g_swapped_tmp, "SWAPPED", 7));
+    CHECK_EQ(unlink(g_swapped_tmp), 0);
+    CHECK_EQ(count_link_tmps(d), 0);
+
+    // 5f. Initial fstat(dfd) failure leaves ownership unverified: preserves the real OS error and
+    // skips blind unlink-by-name.
+    char fstat_dst[800];
+    join(fstat_dst, sizeof fstat_dst, d, "fstat_fail_dst.bin");
+    pion_fs_ops_test_fail_next_link(EXDEV);
+    pion_fs_ops_test_link_faults(0, 0, 0, EIO);
+    CHECK_EQ(pion_fs_ops_link_or_copy(L(src), L(fstat_dst)), PION_FS_OPS_E_OS_BASE - EIO);
+    CHECK(lstat(fstat_dst, &st_dst) != 0 && errno == ENOENT);
+    CHECK_EQ(count_link_tmps(d), 1);
+    // Clean up the unverified temp file left by the fault injection.
+    {
+        DIR *dp = opendir(d);
+        CHECK(dp != NULL);
+        if (dp != NULL) {
+            struct dirent *de;
+            while ((de = readdir(dp)) != NULL) {
+                if (strncmp(de->d_name, ".pion-fs-link.", 14) == 0) {
+                    char tp[800];
+                    join(tp, sizeof tp, d, de->d_name);
+                    CHECK_EQ(unlink(tp), 0);
+                }
+            }
+            closedir(dp);
+        }
+    }
+    CHECK_EQ(count_link_tmps(d), 0);
+
+    // 6. Non-fallback errors (including EPERM) are returned verbatim without copying or temp files.
+    static const struct {
+        int err;
+        int32_t want;
+    } no_fb[] = {
+        {EACCES, PION_FS_OPS_E_PERMISSION},
+        {EPERM, PION_FS_OPS_E_PERMISSION},
+        {ENOSPC, PION_FS_OPS_E_OS_BASE - ENOSPC},
+        {ENOENT, PION_FS_OPS_E_NOT_FOUND},
+        {EEXIST, PION_FS_OPS_E_ALREADY_EXISTS},
+        {EIO, PION_FS_OPS_E_OS_BASE - EIO},
+    };
+    for (size_t i = 0; i < sizeof no_fb / sizeof no_fb[0]; i++) {
+        char nf_dst[800];
+        snprintf(nf_dst, sizeof nf_dst, "%s/nofb_%zu.bin", d, i);
+        pion_fs_ops_test_fail_next_link(no_fb[i].err);
+        CHECK_EQ(pion_fs_ops_link_or_copy(L(src), L(nf_dst)), no_fb[i].want);
+        CHECK(lstat(nf_dst, &st_dst) != 0 && errno == ENOENT);
+        CHECK_EQ(count_link_tmps(d), 0);
+    }
+
+    free(payload);
+    CHECK_EQ(pion_fs_ops_remove(L(d), 1), 0);
+}
+
 int main(int argc, char **argv) {
     const char *t = getenv("TMPDIR");
     char tmpl[sizeof g_base];
@@ -2672,6 +2952,7 @@ int main(int argc, char **argv) {
     test_links_and_dirs_under();
     test_windows_paths();
     test_windows_codes_and_times();
+    test_cross_device_and_link_or_copy();
     test_watch();
 
     CHECK_EQ(pion_fs_ops_remove(L(g_base), 1), 0);

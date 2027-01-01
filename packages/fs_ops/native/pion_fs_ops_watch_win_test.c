@@ -240,6 +240,54 @@ static void test_under_root(const char *root) {
     CHECK_EQ(pion_fs_ops_sync_dir_under(L(root), L("links/way"), 0), PION_FS_OPS_E_SYMLINK_LOOP);
 }
 
+static void test_link_or_copy_win(const char *root) {
+    char dir[600], src[800], dst[800];
+    snprintf(dir, sizeof dir, "%s\\loc", root);
+    CHECK_EQ(pion_fs_ops_mkdir(L(dir), 0700, 0), 0);
+    snprintf(src, sizeof src, "%s\\src.txt", dir);
+    snprintf(dst, sizeof dst, "%s\\dst.txt", dir);
+    const uint8_t payload[] = "win-link-or-copy";
+    CHECK_EQ(pion_fs_ops_write_file_atomic(L(src), payload, 16, -1, 0), 0);
+
+    // Same-volume hard link succeeds (proves staged hard-link rename works cleanly on NTFS) and
+    // leaves no staging temporary behind.
+    CHECK_EQ(pion_fs_ops_link_or_copy(L(src), L(dst)), PION_FS_OPS_LINK_HARD);
+    CHECK_EQ(pion_fs_ops_link_or_copy(L(src), L(dst)), PION_FS_OPS_E_ALREADY_EXISTS);
+    int64_t rn = 0;
+    int32_t rst = 0;
+    uint8_t *got = (uint8_t *)pion_fs_ops_read_file(L(dst), 64, &rn, &rst);
+    CHECK(got != NULL && rst == 0 && rn == 16 && memcmp(got, payload, 16) == 0);
+    pion_fs_ops_free(got);
+
+    // Verify only src.txt and dst.txt exist in dir (zero leftover .pion-fs-link.* temporaries).
+    int64_t dn = 0;
+    int32_t dst_st = 0;
+    uint8_t *ents = (uint8_t *)pion_fs_ops_read_dir(L(dir), 1, &dn, &dst_st);
+    CHECK(ents != NULL && dst_st == 0);
+    int count = 0;
+    if (ents != NULL) {
+        int64_t at = 0;
+        while (at + PION_FS_OPS_DIRENT_HEADER < dn) {
+            int32_t nl = 0;
+            memcpy(&nl, ents + at, sizeof nl);
+            int64_t next = at + PION_FS_OPS_DIRENT_HEADER + nl + 1;
+            if (nl < 0 || next > dn) {
+                break;
+            }
+            const char *name = (const char *)(ents + at + PION_FS_OPS_DIRENT_HEADER);
+            CHECK(strncmp(name, ".pion-fs-link.", 14) != 0);
+            count++;
+            at = next;
+        }
+        pion_fs_ops_free(ents);
+    }
+    CHECK_EQ(count, 2);
+
+    // Cross-device classification on Windows: ERROR_NOT_SAME_DEVICE (17) is true, 18 is false.
+    CHECK_EQ(pion_fs_ops_is_cross_device_status(PION_FS_OPS_E_OS_BASE - 17), 1);
+    CHECK_EQ(pion_fs_ops_is_cross_device_status(PION_FS_OPS_E_OS_BASE - 18), 0);
+}
+
 int main(void) {
     char tmp[MAX_PATH];
     DWORD tn = GetTempPathA((DWORD)sizeof(tmp), tmp);
@@ -334,6 +382,7 @@ int main(void) {
     test_long_paths(root);
     test_in_use(root);
     test_under_root(root);
+    test_link_or_copy_win(root);
     CHECK_EQ(pion_fs_ops_remove(L(root), 1), 0);
 
     // Wall clock: nanoseconds from the Unix epoch, agreeing with time() to the second.

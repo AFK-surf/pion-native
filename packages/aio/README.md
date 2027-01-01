@@ -365,7 +365,8 @@ b.close()
   behind all the work of those inside.
 - `cancel(op)`: the operation still reports once, with its result if it was faster.
 - `waker()` (since 0.15.4) returns a `BatchWaker` (`Send`, holds no strong reference) whose `wake()` wakes `wait` from any thread. Once `waker()` has been called, `wait` sleeps even with nothing in flight (honoring `timeout_ms`) until `wake()`, cancel, or close, and does not return `Full` when every buffer is lent. Multiple calls coalesce into one; no new event variant is added, so check your own queue after every `wait` regardless of what it returned. After close `wake()` returns `Closed`, and in a `fork` child `Os(9)`. Batches that never call `waker()` keep returning `[]` immediately when nothing is in flight.
-- `close` waits until the system has let go of every buffer.
+- `close` waits until the system has let go of every buffer. What a receive had taken and no `wait` gave you is lost with it: to
+  lose nothing, cancel the receive and wait for its event first.
 - `ops` counts the operations without a buffer (`accept`, `connect`, `sync`, `timer`, `recv_all`), and there are as many
   buffers. So whoever holds a buffer can always start something with it.
 - Of the buffers only what was used takes memory. On Linux (since 0.15.5, since 0.15.7 before Linux 5.8 too) a batch with buffers of more than
@@ -1308,7 +1309,12 @@ What only `Fibers` has is [above](#fibers).
   `Io`, and at once when this library gets no descriptor or no memory for something else. At most 64 stay, more only while hundreds
   are closed within a second.
 - When io_uring itself fails under a batch, `wait` gives what had finished, then that error every time: close the batch
-  and open another.
+  and open another. It is none of those that `busy()` names, so do not wait for it to pass. `close` takes back all that was
+  still under way. A connection on which something came or went that no event told of is closed with it, as is whatever the
+  kernel does not give back: everyone who uses that gets `Closed` from then on, so nothing is ever missing without a word.
+  Connect again then. Nobody can say whether the other side has what you sent last, so send it again only if it may come
+  twice. On all other connections nothing came or went unheard. A write of a file that no event told of may be done or not:
+  write the same at the same place again.
 - In the child of a `fork` (Linux and macOS) only the task that called it goes on, as only the calling thread does. It can wait, start
   others and leave its groups, and when it is over the child ends with exit code 0. None of the other tasks is there, whichever
   thread ran them: a `Mutex` that one of them had stays locked, and to wait for the `Future` of one ends the child with a message. A

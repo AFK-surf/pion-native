@@ -721,10 +721,11 @@ typedef struct {
   int fd;
   unsigned *sq_head, *sq_tail, *cq_head, *cq_tail, sq_mask, sq_size, cq_mask, tail, sent;
   unsigned *shown; /* where the kernel shows that it has something to tell to one who asks; NULL: it does not */
+  unsigned *lost, lost_told; /* so many answers it lost, by its own count, and of so many a batch was told, see `answers_lost` */
   int32_t tells; /* whether something lies behind what was received */
   int32_t few;   /* that it moves only some 20 operations when asked, see `uring_step` */
   int32_t lends; /* that a standing receive gains by buffers it was lent, see `lent_open` */
-  int32_t broken; /* why the kernel takes no more operations; for good */
+  int32_t broken; /* why it takes no more operations; for good, only the close of its batch asks it again (`uring_again`) */
   int32_t use;    /* as `ring_open` was asked, whatever the kernel knew of that */
   uint32_t named; /* so many requests of batches it was given, see `name_of` */
   struct io_uring_sqe *sqes;
@@ -2928,7 +2929,7 @@ static int32_t set_step(batch *b, int64_t deadline) {
 #define UD_TASK (UINT64_MAX - 2)
 static _Atomic int32_t g_refuse_uring;
 #ifdef PION_AIO_TESTING
-static _Atomic int32_t g_uring_answer, g_lose_ring, g_old_ring, g_small_ring;
+static _Atomic int32_t g_uring_answer, g_lose_ring, g_old_ring, g_small_ring, g_short_calls, g_short_error, g_short_tasks, g_short_told;
 static _Atomic uint32_t g_cancels; /* so many, see `op_cancel` and `uring_cancel` */
 static _Atomic uint32_t g_far_turn;
 #define OLD_RING() atomic_load(&g_old_ring) /* as Linux 5.15 has it */
@@ -2979,7 +2980,7 @@ static void open_rings_forked(void) { while (g_open_rings) ring_out(&g_open_ring
 static void ring_left(ring *r) {
   static unsigned none;
   ring_out(r);
-  r->sq_head = r->sq_tail = r->cq_head = r->cq_tail = &none;
+  r->sq_head = r->sq_tail = r->cq_head = r->cq_tail = r->lost = &none;
   r->broken = -EBADF;
 }
 /* What a ring is for, and what is asked for then: the first from there on that the kernel knows.
@@ -3034,6 +3035,7 @@ static int32_t ring_try(ring *r, unsigned entries, unsigned completions, int use
   r->sq_tail = (unsigned *)(void *)(m + p.sq_off.tail);
   r->cq_head = (unsigned *)(void *)(m + p.cq_off.head);
   r->cq_tail = (unsigned *)(void *)(m + p.cq_off.tail);
+  r->lost = (unsigned *)(void *)(m + p.cq_off.overflow);
   if (p.flags & IORING_SETUP_TASKRUN_FLAG) r->shown = (unsigned *)(void *)(m + p.sq_off.flags);
   r->cqes = (struct io_uring_cqe *)(void *)(m + p.cq_off.cqes);
   r->sq_mask = p.sq_entries - 1;
@@ -3073,12 +3075,27 @@ static int32_t ring_open(ring *r, unsigned entries, unsigned completions, int us
 static unsigned ring_ready(ring *r) {
   return atomic_load_explicit((_Atomic unsigned *)r->cq_tail, memory_order_acquire) - *r->cq_head;
 }
+/* So many answers will never come, since the kernel had neither room nor memory for them. It says so (EBADR) only to a thread that waits in it, so to no task, and
+ * before Linux 5.19 to nobody. But it counts them. The ring was full then, so whoever waits for its news has woken up. */
+static unsigned answers_lost(const ring *r) { return atomic_load_explicit((_Atomic unsigned *)r->lost, memory_order_relaxed) - r->lost_told; }
 #ifdef FIBERS
 /* The kernel has nothing to tell, and that is known without asking it. Only a glance: what comes just then is seen by the
  * next one. */
 static int ring_quiet(ring *r) {
   return r->shown && !(atomic_load_explicit((_Atomic unsigned *)r->shown, memory_order_relaxed) & (IORING_SQ_TASKRUN | IORING_SQ_CQ_OVERFLOW));
 }
+#endif
+#ifdef PION_AIO_TESTING
+/* What the kernel says when it has no memory for what is handed over now, see `pion_aio_test_ring_short`. 0: it has. */
+static int no_memory_for(const ring *r) {
+  const int32_t calls = atomic_load(&g_short_calls);
+  if (!calls || r->tail == r->sent || (r->use == OF_TASKS) != atomic_load(&g_short_tasks)) return 0;
+  if (calls > 0) atomic_fetch_sub(&g_short_calls, 1);
+  atomic_fetch_add(&g_short_told, 1);
+  return atomic_load(&g_short_error);
+}
+#else
+#define no_memory_for(r) 0
 #endif
 /* Hands over what was prepared and waits for `want` completions, at most `left` ns (negative: no limit). Without the flag
  * GETEVENTS it only hands over: the kernel then moves nothing for operations that waited. */
@@ -3092,17 +3109,21 @@ static int32_t ring_enter(ring *r, unsigned want, int64_t left, unsigned flags) 
     if (r->sqes[i & r->sq_mask].ioprio) abort();
 #endif
   atomic_store_explicit((_Atomic unsigned *)r->sq_tail, r->tail, memory_order_release);
-  long n = syscall(__NR_io_uring_enter, r->fd, r->tail - r->sent, want, flags, timed ? (void *)&arg : NULL, timed ? sizeof arg : 0);
-  int err = n < 0 ? errno : 0;
+  int err = no_memory_for(r);
+  if (!err && syscall(__NR_io_uring_enter, r->fd, r->tail - r->sent, want, flags, timed ? (void *)&arg : NULL, timed ? sizeof arg : 0) < 0) err = errno;
   /* The kernel's own count of what it took, also when it took some and then failed to wait. */
   r->sent = atomic_load_explicit((_Atomic unsigned *)r->sq_head, memory_order_acquire);
-  return err == ETIME || err == EINTR || err == EBUSY || err == EAGAIN ? 0 : -err;
+  if (err && err != ETIME && err != EINTR && err != EBUSY && err != EAGAIN && err != ENOMEM) return -err;
+  /* Without memory it takes nothing (EAGAIN, and ENOMEM for the first call of a thread) or not all, and then it does not wait. Whoever waits asks again, a
+   * millisecond later. */
+  if (want && r->tail != r->sent && !ring_ready(r)) nanosleep(&(struct timespec){0, timed && left < 1000000 ? (long)left : 1000000}, NULL);
+  return 0;
 }
-/* NULL once the kernel takes nothing any more, for good: whoever waits is told by `uring_step`. */
+/* NULL once the kernel takes nothing any more, for good: whoever waits is told by `uring_step`, and by none of the errors that say to try again (`IoError::busy`). */
 static struct io_uring_sqe *ring_sqe(ring *r) {
   for (int tries = 0; !r->broken && r->tail - r->sent >= r->sq_size; tries++) {
     r->broken = ring_enter(r, 0, -1, IORING_ENTER_GETEVENTS);
-    if (tries > 1000) r->broken = -EAGAIN;
+    if (tries > 1000) r->broken = -EIO;
     if (tries > 10) nanosleep(&(struct timespec){0, 100000}, NULL); /* short of memory: the kernel said to try again */
   }
   if (r->broken) return NULL;
@@ -3404,20 +3425,38 @@ static int32_t uring_step(batch *b, int64_t deadline) {
   if (!r->broken && (r->tail != r->sent || (!later && !ring_ready(r)))) {
     int64_t left = deadline == FOREVER ? -1 : deadline == 0 ? 0 : deadline - now_ns();
     if (deadline != FOREVER && left < 0) left = 0;
-    int32_t want = deadline == 0 || ring_ready(r) ? 0 : 1, e;
+    const unsigned lost = answers_lost(r); /* nobody waits for these: then only a look, by which newer kernels can say so themselves */
+    int32_t want = !ring_ready(r) && (lost || deadline != 0), e;
+    if (lost) left = 0;
 #ifdef FIBERS
-    if (want && t_sched) { /* the thread has more to do than this batch */
+    if (want && !lost && t_sched) { /* the thread has more to do than this batch */
       e = ring_enter(r, 0, -1, IORING_ENTER_GETEVENTS);
-      if (!e && !ring_ready(r) && (e = fiber_until(b, deadline))) return e; /* no fault of the ring */
+      if (!e && !ring_ready(r)) {
+        /* Without memory the kernel did not take all of it, and it never tells of what it did not take: that is handed over again soon. */
+        if (r->tail != r->sent) fiber_rest();
+        else if ((e = fiber_until(b, deadline))) return e; /* no fault of the ring */
+      }
       if (!e) e = ring_enter(r, 0, -1, IORING_ENTER_GETEVENTS);
     } else
 #endif
       e = ring_enter(r, want, left, later ? 0 : IORING_ENTER_GETEVENTS);
 #ifdef PION_AIO_TESTING
-    if (atomic_exchange(&g_lose_ring, 0)) e = -EBADF;
+    const int32_t loses = atomic_load(&g_lose_ring);
+    if (loses == 1) { atomic_store(&g_lose_ring, 0); e = -EBADF; }
+    for (unsigned n = 0; loses > 1 && n < ring_ready(r); n++) {
+      struct io_uring_cqe *first = &r->cqes[*r->cq_head & r->cq_mask], *c = &r->cqes[(*r->cq_head + n) & r->cq_mask];
+      if (((int32_t)c->user_data < 0) != (loses == 3)) continue;
+      *c = *first;
+      atomic_store_explicit((_Atomic unsigned *)r->cq_head, *r->cq_head + 1, memory_order_release);
+      ++*r->lost;
+      atomic_store(&g_lose_ring, 0);
+      break;
+    }
 #endif
-    if (e < 0) return r->broken = e;
-    asked = !later;
+    if (!e && lost && !later && !ring_ready(r)) e = -EBADR;
+    if (e == -EBADR) r->lost_told += answers_lost(r);
+    if (e < 0) r->broken = e; /* and what is ready comes first */
+    else asked = !later;
   }
   unsigned told = ring_ready(r);
   /* Kernels before 6.14 or so move everything there is when asked: with thousands of connections each request would be
@@ -3472,7 +3511,7 @@ static int32_t uring_works(char *why, size_t cap) {
     int64_t end = now_ns() + (atomic_load(&g_refuse_uring) == 7 ? -1 : 1000000000);
     while (!e && !ring_ready(&r)) {
       e = ring_enter(&r, 1, 100000000, IORING_ENTER_GETEVENTS);
-      if (!e && !ring_ready(&r) && now_ns() > end) e = -ETIMEDOUT; /* the answer may be there, and only this thread was late */
+      if (!e && !ring_ready(&r) && now_ns() > end) e = r.tail != r.sent ? -ENOMEM : -ETIMEDOUT; /* the answer may be there, and only this thread was late */
     }
     if (!e) { int32_t res = r.cqes[*r.cq_head & r.cq_mask].res; e = res < 0 ? res : res == 1 && got == 'x' ? 0 : -EIO; }
     if (e < 0) snprintf(why, cap, "io_uring_enter: %s", strerror(-e));
@@ -3571,10 +3610,11 @@ static int32_t batch_run(batch *b, task *t, int64_t deadline, int last) {
       }
     }
     if (io->mode == PION_AIO_FAKE) {
-      if (any_done(b) || (!b->pending && !waker)) { if (waker) take_wake(b); return 0; }
+      if (any_done(b) || (!b->pending && !waker && (last || !atomic_load(&io->closing)))) { if (waker) take_wake(b); return 0; }
       if (take_cancel(t)) return CANCELED;
       if (fake_step(b)) { if (waker) take_wake(b); return 0; }
       if (unpark(b, 1)) continue; /* before a wake is taken, as below */
+      if (!last && atomic_load(&io->closing)) return CLOSED;
       if (waker && take_wake(b)) return 0;
       if (deadline != FOREVER && (b->pending || deadline == 0)) return 0;
       if (!last && !waker && b->nparked == b->pending) return PION_AIO_E_FULL; /* as below */
@@ -3591,13 +3631,12 @@ static int32_t batch_run(batch *b, task *t, int64_t deadline, int last) {
         }
       }
       mu_unlock(&io->lock);
-      if (!last && atomic_load(&io->closing) && !(t && atomic_load(&t->cancel) == 1)) return CLOSED;
       if (!last && take_wake(b)) return 0;
       if (deadline != FOREVER && !b->pending && now_ns() >= deadline) return 0;
       continue;
     }
     int have = any_done(b);
-    if (!have && !b->pending && !waker) return 0;
+    if (!have && !b->pending && !waker && (last || !atomic_load(&io->closing))) return 0;
     if (!have && take_cancel(t)) return CANCELED;
     if (!have && !last && atomic_load(&io->closing)) return CLOSED;
     if (!have && unpark(b, 1)) continue; /* before a wake is taken: whoever wakes often would keep out these, too */
@@ -3880,6 +3919,7 @@ static int32_t batch_ring(batch *b) {
 static void batch_ring_keep(batch *b) {
   ring *r = &b->r;
   struct { uint64_t addr; uint32_t entries; uint16_t group, flags; uint64_t resv[3]; } reg = {0};
+  if (answers_lost(r)) return; /* of none of its operations, but the next batch would be told */
   while (b->nwatched) { /* one by one: a second cancel would find the same wait as the first until that one is over */
     int32_t had = b->nwatched;
     struct io_uring_sqe *q = ring_sqe(r);
@@ -3888,7 +3928,7 @@ static void batch_ring_keep(batch *b) {
     q->addr = UD_TASK;
     q->user_data = UD_IGNORE;
     while (b->nwatched == had) {
-      if (!ring_ready(r) && ring_enter(r, 1, -1, IORING_ENTER_GETEVENTS)) return;
+      if (!ring_ready(r) && (ring_enter(r, 1, -1, IORING_ENTER_GETEVENTS) || r->tail != r->sent)) return; /* or it has no memory for that now */
       while (ring_ready(r)) uring_next(b);
     }
   }
@@ -5431,20 +5471,84 @@ int32_t pion_aio_batch_wake(int64_t h) {
   unpin(s);
   return 0;
 }
+/* ---- The close of a batch whose ring failed ----
+ * `wait` asked that ring for nothing more, but the kernel goes on with what it has: a receive that nobody takes back gets what comes next on its
+ * connection, for nobody. So the ring is asked once more, since mostly only one call failed: without memory the kernel took nothing for a while
+ * (EIO, see `ring_sqe`), or it lost an answer and says so, but not whose (EBADR). What it never took is not under way, and all the rest is canceled. */
+typedef struct { int32_t failed, lost, error; } ring_fate; /* so often the ring did, whether an answer will never come, and what `wait` said */
+#ifdef __linux__
+static void uring_again(batch *b, ring_fate *c) {
+  ring *r = &b->r;
+  if (!c->failed++) c->error = r->broken;
+  c->lost |= r->broken == -EBADR;
+  for (; r->tail != r->sent; r->tail--) {
+    const int32_t i = (int32_t)r->sqes[(r->tail - 1) & r->sq_mask].user_data; /* see `name_of`; below 0 it is of no operation */
+    if (i < 0) continue;
+    op_fd_close(&b->ops[i]);
+    finish(b, i, CANCELED);
+  }
+  r->broken = 0;
+  for (int32_t i = 0; i < b->nslots; i++) {
+    const op *o = &b->ops[i];
+    if (!o->canceled || (o->state != RUN && o->state != POLLING)) continue; /* `cancel_op` has the others before it */
+    if (o->heap >= 0) heap_remove(b, i);
+    uring_cancel(b, i);
+  }
+}
+/* It takes not even that, or an answer is lost and nothing more came for a second. Whatever the kernel may still be at is closed: nobody goes on with a
+ * connection on which something may be missing. The ring goes with the batch, and then the kernel ends the rest in its own time. Until then it may
+ * write into the buffers, so their place is nobody's any more. */
+static void uring_gives_up(batch *b) {
+  for (int32_t i = 0; i < b->nslots; i++)
+    if (b->ops[i].state == RUN && b->ops[i].s) close_handle(b->ops[i].target);
+  while (ring_ready(&b->r)) uring_next(b); /* a client that it let in before that would else stay open, with a descriptor that nobody knows */
+  for (int32_t i = 0; i < b->nslots; i++) {
+    op *o = &b->ops[i];
+    if (o->state != RUN && o->state != POLLING) continue;
+    if (o->state == RUN && (o->all || o->buf >= 0)) b->mem = NULL;
+    op_fd_close(o);
+    finish(b, i, CANCELED);
+  }
+}
+#endif
+/* Until something of a batch that is being closed is over. 0: nobody will ever say so. */
+static int closing_wait(batch *b, ring_fate *c) {
+  const int32_t e = batch_run(b, NULL, c->lost ? now_ns() + INT64_C(1000000000) : FOREVER, 1);
+#ifdef __linux__
+  if (!any_done(b) && on_ring(b->io) && !b->left) {
+    if (e < 0 && c->failed < 3) uring_again(b, c);
+    else uring_gives_up(b);
+    return 1;
+  }
+#endif
+  return e >= 0;
+}
+/* Something came or went on a connection, or the system said once that it broke, and no event will tell of that. What has the error of the ring never got
+ * to the kernel. */
+static int goes_untold(const batch *b, const pion_aio_done *d, const ring_fate *c) {
+  const int sends = d->kind == PION_AIO_SEND;
+  if (!sends && d->kind != PION_AIO_RECV && d->kind != PION_AIO_RECV_ALL) return 0;
+  return (d->res && d->res != CANCELED && d->res != c->error) || (sends && b->ops[d->op & ((1 << BUF_BITS) - 1)].done > 0);
+}
 void pion_aio_batch_close(int64_t h) {
   CALL(WAITS);
   slot *s;
   batch *b = batch_of(h, &s);
   if (!b) return;
   io_t *io = b->io;
+  ring_fate c = {0};
+#ifdef __linux__
+  if (on_ring(io) && !b->left && b->r.broken) uring_again(b, &c);
+#endif
   for (int32_t i = 0; i < b->nslots; i++) cancel_op(b, i);
   /* Until the kernel and the pool let go of every buffer; a file operation under way runs to its end. */
   while (b->pending > 0) {
-    if (!any_done(b) && batch_run(b, NULL, FOREVER, 1) < 0) break;
+    if (!any_done(b) && !closing_wait(b, &c)) break;
     while (any_done(b)) {
       pion_aio_done d;
       hand_out(b, &d);
       if (d.made) close_handle(d.made); /* nobody will ever hear of it */
+      if (c.failed && goes_untold(b, &d, &c)) close_handle(d.target); /* else whoever closes did not wait for it */
       if (d.obj) pion_rc_dec((void *)(intptr_t)d.obj);
     }
   }
@@ -5460,7 +5564,7 @@ void pion_aio_batch_close(int64_t h) {
   close_handle(h); /* before its ring goes: from here on a `fork` leaves that alone (`things_forked`) */
 #ifdef FIBERS
 #ifdef __linux__
-  if (on_ring(io) && b->pending == 0) batch_ring_keep(b);
+  if (on_ring(io) && b->pending == 0 && !c.failed) batch_ring_keep(b); /* one that failed may not even wait for wake-ups any more */
 #endif
   if (b->keeps && b->keeps == runs_inside()) stays_add(-1);
 #endif

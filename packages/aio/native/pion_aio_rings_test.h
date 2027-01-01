@@ -587,8 +587,7 @@ static int open_now(void) {
   closedir(d);
   return n;
 }
-/* How many a child has as it begins. The parent may have more than that says: it alone has what it is just closing, and a batch
- * whose ring broke keeps such ones for ever (`test_lost_ring`). */
+/* How many a child has as it begins. The parent may have more than that says: it alone has what it is just closing. */
 static int open_in_child(void) {
   int how;
   pid_t child = forks();
@@ -911,7 +910,465 @@ static void test_rings_direct(void) {
   if (f >= 0) pion_aio_close(io, f);
   IS(pion_aio_shutdown(io), 0);
 }
+static void left_nothing(int handles, int fds);
+/* ---- A ring that fails ----
+ * What a batch has under way then is taken back when it is closed. WORKS: it does not fail. SHORT: nor here, but the kernel has no memory when the close
+ * begins. LOST: only the call fails, the kernel did what it was told. UNTOLD: an answer is lost. REFUSED: the kernel is told nothing more before the close.
+ * GONE: nor then, nor ever. Whatever comes for a connection is there for whoever waits next, or that one hears that it is closed: nothing is ever missing
+ * without a word. And nothing stays open. */
+enum { WORKS, SHORT, LOST, UNTOLD, REFUSED, GONE };
+/* Something comes before the call that fails, or only then; it is the end of the connection, by a reset or in good order. The program has canceled, sends more
+ * than there is room for, keeps all buffers, or submits another one behind the failure. HEARD: what was ready is told before the error. UNHEARD: that of another
+ * operation is, and then the program closes. Or the call that fails is one of the close. THRICE: two more fail there, and only the third is heard. */
+enum { BEFORE = 1, AFTER = 2, PEER_RESETS = 4, HAS_CANCELED = 8, HEARD = 16, BIG = 32, NO_ROOM = 64, IN_CLOSE = 128, UNHEARD = 256, PEER_ENDS = 512, BEHIND = 1024, THRICE = 2048 };
+static const struct { int32_t kind, how, when, over; } g_fails[] = { /* `over`: whether what it was for is closed then; -1: with some kernels */
+    {PION_AIO_RECV, WORKS, 0, 0}, {PION_AIO_RECV_ALL, WORKS, 0, 0}, {PION_AIO_ACCEPT, WORKS, 0, 0}, {PION_AIO_TIMER, LOST, 0, 0}, {PION_AIO_TIMER, GONE, 0, 0},
+    {PION_AIO_RECV, LOST, 0, 0}, {PION_AIO_RECV, LOST, BEFORE | UNHEARD, 1}, {PION_AIO_RECV, LOST, AFTER, -1}, {PION_AIO_RECV, LOST, BEHIND, 0},
+    {PION_AIO_RECV, LOST, BEFORE | HEARD, 0}, {PION_AIO_RECV, LOST, HAS_CANCELED, 0}, {PION_AIO_RECV, LOST, THRICE, 0},
+    {PION_AIO_RECV, UNTOLD, BEFORE, 1}, {PION_AIO_RECV, UNTOLD, IN_CLOSE, 1}, {PION_AIO_RECV, LOST, BEFORE | PEER_ENDS | UNHEARD, 0},
+    {PION_AIO_RECV, REFUSED, 0, 0}, {PION_AIO_RECV, REFUSED, BEFORE, 0}, {PION_AIO_RECV, REFUSED, HAS_CANCELED, 0},
+    {PION_AIO_RECV, GONE, 0, 1}, {PION_AIO_RECV, GONE, AFTER, 1}, {PION_AIO_RECV, GONE, HAS_CANCELED, 1},
+    {PION_AIO_RECV, LOST, IN_CLOSE, 0}, {PION_AIO_RECV, LOST, BEFORE | PEER_RESETS | UNHEARD, 1}, {PION_AIO_RECV_ALL, GONE, 0, -1}, {PION_AIO_RECV_ALL, GONE, NO_ROOM, 0},
+    {PION_AIO_RECV_ALL, LOST, 0, 0}, {PION_AIO_RECV_ALL, LOST, BEFORE | UNHEARD, 1}, {PION_AIO_RECV_ALL, LOST, AFTER, -1},
+    {PION_AIO_RECV_ALL, LOST, BEFORE | HEARD, 0}, {PION_AIO_RECV_ALL, REFUSED, BEFORE, 0}, {PION_AIO_RECV_ALL, GONE, AFTER, -1},
+    {PION_AIO_SEND, LOST, UNHEARD, 1}, {PION_AIO_SEND, LOST, HEARD, 0}, {PION_AIO_SEND, LOST, BIG | UNHEARD, 1}, {PION_AIO_SEND, REFUSED, 0, 0}, {PION_AIO_SEND, GONE, BIG, 1},
+    {PION_AIO_ACCEPT, LOST, 0, 0}, {PION_AIO_ACCEPT, LOST, BEFORE | UNHEARD, 0}, {PION_AIO_ACCEPT, REFUSED, BEFORE, 0}, {PION_AIO_ACCEPT, GONE, 0, 1}, {PION_AIO_ACCEPT, GONE, AFTER, -1},
+    {PION_AIO_CONNECT, LOST, 0, 0}, {PION_AIO_CONNECT, REFUSED, 0, 0}, {PION_AIO_CONNECT, GONE, 0, 0},
+    {PION_AIO_READ, LOST, 0, 0}, {PION_AIO_READ, REFUSED, 0, 0}, {PION_AIO_READ, GONE, 0, 1},
+    {PION_AIO_WRITE, LOST, 0, 0}, {PION_AIO_WRITE, LOST, HEARD, 0}, {PION_AIO_WRITE, LOST, UNHEARD, 0}, {PION_AIO_WRITE, REFUSED, 0, 0}, {PION_AIO_WRITE, GONE, 0, 1},
+    {PION_AIO_RECV, SHORT, 0, 0}, {PION_AIO_RECV_ALL, SHORT, 0, 0}, {PION_AIO_ACCEPT, SHORT, 0, 0}};
+/* From now on the kernel takes nothing from the ring of this batch, until what this gives is put back there. */
+static int ring_apart(int64_t b) {
+  int fd = pion_aio_test_batch_fd(b), kept = dup(fd), null = open("/dev/null", O_RDWR | O_CLOEXEC);
+  CHECK(kept >= 0 && dup2(null, fd) == fd && !close(null));
+  return kept;
+}
+static void hang_up_all(const int *fd, size_t n) { for (size_t i = 0; i < n; i++) if (fd[i] >= 0) hang_up(fd[i]); }
+/* A file whose reads wait, or its writes, unless there is `room`: these are the ends of a pipe. */
+static int64_t slow_file(int64_t io, int writes, int room, int ends[2]) {
+  static const char some[4096];
+  int64_t f = pion_aio_open_file(io, g_path, (int32_t)strlen(g_path), 0, 1);
+  CHECK(f > 0 && !pipe(ends));
+  no_wait(ends[1]);
+  while (writes && !room && write(ends[1], some, sizeof some) > 0) {}
+  CHECK(!fcntl(ends[1], F_SETFL, 0) && dup2(ends[writes], pion_aio_test_fd(f)) >= 0);
+  return f;
+}
+/* Whatever comes on this connection is what was sent, `due` of it before, and there is a way back. With `anew` a new batch is next, and waits before the last of it comes. */
+static void still_talks(int64_t io, int64_t c, int raw, const char *due, int anew) {
+  const int64_t b = anew ? pion_aio_batch_open(io, 2, 16) : 0;
+  char x[32] = "", all[32];
+  pion_aio_done d;
+  snprintf(all, sizeof all, "%smore", due);
+  if (b) sub(b, PION_AIO_RECV, c, 1);
+  CHECK(put(raw, "more", 4) == 4);
+  for (size_t n = 0; n < strlen(all);) {
+    if (b && n) sub(b, PION_AIO_RECV, c, 1);
+    if (b) d = one(b);
+    const int32_t r = b ? d.res : pion_aio_recv(io, c, x + n, (int32_t)(sizeof x - n), 5000);
+    CHECK(r > 0);
+    if (b) IS(pion_aio_batch_copy_out(b, d.buf, 0, x + n, r), 0);
+    n += (size_t)r;
+  }
+  CHECK(!strcmp(x, all));
+  if (b) pion_aio_batch_close(b);
+  IS(pion_aio_send(io, c, "back", 4, 5000), 0);
+  raw_read(raw, x, 4);
+  CHECK(!memcmp(x, "back", 4));
+}
+/* Everyone who comes to it hears that it is closed: a batch, and a call of its own. */
+static void hears_closed(int64_t io, int64_t of, int32_t kind) {
+  char x[32];
+  const int64_t b = pion_aio_batch_open(io, 1, 16);
+  const int buf = kind != PION_AIO_ACCEPT && kind != PION_AIO_RECV_ALL;
+  IS(pion_aio_batch_submit(b, kind, of, buf ? buf_of(b) : 0, 0, buf ? -1 : 0, 0, 1), PION_AIO_E_CLOSED);
+  pion_aio_batch_close(b);
+  IS(kind == PION_AIO_ACCEPT ? pion_aio_accept(io, of, 0) : kind == PION_AIO_READ ? pion_aio_read_at(io, of, 0, x, 32) : kind == PION_AIO_WRITE ? pion_aio_write_at(io, of, 0, x, 32) :
+     kind == PION_AIO_SEND ? pion_aio_send(io, of, x, 32, 0) : pion_aio_recv(io, of, x, 32, 0), PION_AIO_E_CLOSED);
+}
+static void can_read(int fd) { IS(poll(&(struct pollfd){.fd = fd, .events = POLLIN}, 1, 10000), 1); }
+static void clients_there(int fd, unsigned n) { /* so many wait to be let in */
+  struct tcp_info x;
+  for (x.tcpi_unacked = 0; x.tcpi_unacked < n; sched_yield()) IS(getsockopt(fd, IPPROTO_TCP, TCP_INFO, &x, &(socklen_t){sizeof x}), 0);
+}
+/* All that somebody reads from a file, after a while. Until then the kernel does not cancel that (11): it finds nothing of that name. */
+static void *ends_late(void *p) {
+  static const char all[16];
+  fjob *j = p;
+  nap(j->limit);
+  pion_aio_test_refuse_uring(0);
+  CHECK(write((int)j->a, all, sizeof all) == sizeof all);
+  j->got = now_us();
+  return NULL;
+}
+static void fails_amid(fjob *j) {
+  const int32_t kind = g_fails[j->limit].kind, how = g_fails[j->limit].how, when = g_fails[j->limit].when, over = g_fails[j->limit].over;
+  const int reads = kind == PION_AIO_RECV || kind == PION_AIO_RECV_ALL, of_file = kind == PION_AIO_READ || kind == PION_AIO_WRITE;
+  const int works = how == WORKS || how == SHORT, before = how == GONE || works || when & (HAS_CANCELED | IN_CLOSE); /* whether the kernel has it, and then the ring fails */
+  int raw, other = -1, next_to = -1, kept = -1, door[2] = {-1, -1}, ends[2] = {-1, -1};
+  char x[32] = "", due[32] = "";
+  pion_aio_done d;
+  int64_t io = j->io, l = pion_aio_listen(io, "127.0.0.1", 9, 0), c = pair_with(io, l, &raw, when & BIG ? 4096 : 0);
+  const int beside = how == UNTOLD && (when & BEFORE); /* then a file is read as well, and that only ends while the close waits */
+  int64_t f = of_file || beside ? slow_file(io, kind == PION_AIO_WRITE, when & (HEARD | UNHEARD), ends) : 0, b = pion_aio_batch_open(io, 2, when & BIG ? 8 << 20 : 16);
+  const int64_t of = kind == PION_AIO_ACCEPT ? l : of_file ? f : c, near = (when & (UNHEARD | BEHIND)) && kind != PION_AIO_ACCEPT ? pair(io, l, &next_to) : 0;
+  CHECK(b > 0);
+  if (when & UNHEARD) {
+    if (near) { /* what it has is there first */
+      CHECK(put(next_to, "x", 1) == 1);
+      can_read(pion_aio_test_fd(near));
+    }
+    sub(b, near ? PION_AIO_RECV : kind, near ? near : l, 2);
+  }
+  if (how == REFUSED && !before) kept = ring_apart(b);
+  if (when & NO_ROOM) { buf_of(b); buf_of(b); }
+  int64_t o = kind == PION_AIO_CONNECT ? pion_aio_batch_connect(b, "127.0.0.1", 9, shut_door(door), 1) : kind == PION_AIO_RECV_ALL ? all_of(b, c, 1) :
+              kind == PION_AIO_TIMER ? pion_aio_batch_submit(b, kind, 0, 0, 0, 0, 60000, 1) : sub(b, kind, of, 1);
+  CHECK(o > 0);
+  if (beside) sub(b, PION_AIO_READ, f, 2);
+  if (before) {
+    IS(pion_aio_batch_wait(b, &d, 1, 1), 0);
+    if (how == REFUSED || how == GONE) kept = ring_apart(b);
+    if (when & HAS_CANCELED) pion_aio_batch_cancel(b, o);
+  }
+  for (int after = 0; after < 2; after++) {
+    if (when & (after ? AFTER : BEFORE)) {
+      if (kind == PION_AIO_ACCEPT) {
+        if (when & UNHEARD) next_to = raw_to(pion_aio_port(io, l));
+        other = raw_to(pion_aio_port(io, l));
+        if (!after && how == LOST) clients_there(pion_aio_test_fd(l), when & UNHEARD ? 2 : 1);
+      } else if (when & PEER_RESETS) { reset_by_peer(raw); raw = -1; }
+      else if (when & PEER_ENDS) CHECK(!shutdown(raw, SHUT_WR));
+      else CHECK(put(raw, "some ", 5) == 5);
+      if (!after && how == LOST && kind != PION_AIO_ACCEPT) can_read(pion_aio_test_fd(of));
+      if (reads && !(when & (HEARD | PEER_ENDS))) strcat(due, "some ");
+    }
+    if (after) break;
+    if (how == LOST) pion_aio_test_lose_ring();
+    if (how == UNTOLD) pion_aio_test_lose_answer(0);
+    if (works || (when & IN_CLOSE)) continue;
+    /* If something comes, the call that fails waits for it: with an older kernel a thread of its own does the write, and may have to wait for a processor. */
+    const int32_t n = pion_aio_batch_wait(b, &d, 1, when & (BEFORE | HEARD | UNHEARD) ? 10000 : 10);
+    if (when & (HEARD | UNHEARD)) {
+      IS(n, 1);
+      IS(d.tag, when & HEARD ? 1 : 2);
+      if (when & HEARD) IS(d.res, reads ? 5 : 0);
+      if (d.made) pion_aio_close(io, d.made);
+      if (kind == PION_AIO_RECV_ALL && (when & HEARD)) CHECK(pion_aio_batch_wait(b, &d, 1, 10) < 0 || d.res < 0); /* it only waited, and cannot any more */
+      if (kind == PION_AIO_WRITE && (when & UNHEARD)) can_read(ends[0]); /* it is done */
+    } else CHECK(n < 0 || ((when & HAS_CANCELED) && d.res == PION_AIO_E_CANCELED));
+  }
+  if (when & BEHIND) sub(b, PION_AIO_RECV, near, 2); /* the kernel never hears of it, nor does the program of that */
+  if (how == REFUSED) CHECK(dup2(kept, pion_aio_test_batch_fd(b)) >= 0);
+  if (kept >= 0) close(kept);
+  void *place = (void *)(uintptr_t)pion_aio_test_bufs(b);
+  const int32_t rings = pion_aio_test_rings_kept();
+  const int32_t fails = how == SHORT ? 3 : when & THRICE ? 2 : 0;
+  if (fails) pion_aio_test_ring_short(0, when & THRICE ? EBADF : (j->limit + j->nth) % 2 ? EAGAIN : ENOMEM, fails);
+  fjob late = {.a = ends[1], .limit = 100};
+  pthread_t t;
+  if (beside) {
+    pion_aio_test_refuse_uring(11);
+    CHECK(!pthread_create(&t, NULL, ends_late, &late));
+  }
+  const int64_t from = now_us();
+  pion_aio_batch_close(b);
+  if (fails) IS(pion_aio_test_ring_short(0, 0, 0), fails);
+  if (beside) {
+    CHECK(!pthread_join(t, NULL));
+    if (late.got - from < 900000) IS(pion_aio_is_open(f), 1); /* else it came too late */
+  }
+  if (!works) CHECK(pion_aio_test_rings_kept() <= rings); /* the next batch gets another one */
+  const int is_over = !pion_aio_is_open(of), only_waits = j->waits && kind == PION_AIO_RECV_ALL && !(when & UNHEARD);
+  if (only_waits || over >= 0) IS(is_over, only_waits ? 0 : over);
+  /* The kernel may still be at that: nobody heard of its end, closing a file ends nothing, and since Linux 6.1 the first of these rings ends nothing by itself. */
+  if (is_over && !(when & AFTER) && (how == UNTOLD || (how == GONE && (of_file || (reads && !j->nth && since_linux(6, 1)))))) CHECK(!msync(place, 1, MS_ASYNC));
+  if (kind == PION_AIO_SEND && (when & HEARD)) raw_read(raw, x, 16);
+  if (is_over) hears_closed(io, of, kind);
+  if (of == c && is_over) {
+    static char much[1 << 16];
+    while (raw >= 0 && get(raw, much, sizeof much) > 0) {} /* whoever is at its other end hears that, too */
+  } else if (when & PEER_ENDS) { /* that is there for whoever asks next, and there is a way back */
+    IS(pion_aio_recv(io, c, x, 32, 5000), 0);
+    IS(pion_aio_send(io, c, "back", 4, 5000), 0);
+    raw_read(raw, x, 4);
+  } else still_talks(io, c, raw, due, (j->limit + j->nth) % 2);
+  if (near) still_talks(io, near, next_to, "", j->nth % 2);
+  if (kind == PION_AIO_ACCEPT && (how == LOST || how == GONE) && other >= 0) { /* it was let in, and nobody heard of that */
+    CHECK(get(other, x, 1) <= 0);
+    hang_up(other);
+    other = -1;
+  }
+  if (of != l || !is_over) { /* a connection that is made then is as good as any */
+    if (other < 0) other = raw_to(pion_aio_port(io, l));
+    int64_t next = pion_aio_accept(io, l, 5000);
+    CHECK(next > 0);
+    still_talks(io, next, other, "", (j->limit + j->nth) % 2);
+    pion_aio_close(io, next);
+  }
+  pion_aio_close(io, c);
+  pion_aio_close(io, l);
+  if (f) pion_aio_close(io, f);
+  if (near) pion_aio_close(io, near);
+  hang_up_all((const int[]){raw, other, next_to, door[0], door[1], ends[0], ends[1]}, 7);
+}
+/* Only a lost answer has a limit of time: without one what the kernel does not cancel runs to its end. */
+static void runs_to_its_end(void) {
+  int ends[2];
+  pthread_t t;
+  pion_aio_done d;
+  int64_t io = pion_aio_open(PION_AIO_URING, 4), f = slow_file(io, 0, 0, ends), b = pion_aio_batch_open(io, 1, 16);
+  pion_aio_test_refuse_uring(11);
+  sub(b, PION_AIO_READ, f, 1);
+  pion_aio_test_lose_ring();
+  CHECK(pion_aio_batch_wait(b, &d, 1, 1) < 0);
+  fjob late = {.a = ends[1], .limit = 1200};
+  CHECK(!pthread_create(&t, NULL, ends_late, &late));
+  pion_aio_batch_close(b);
+  CHECK(!pthread_join(t, NULL));
+  IS(pion_aio_is_open(f), 1);
+  pion_aio_close(io, f);
+  hang_up_all(ends, 2);
+  IS(pion_aio_shutdown(io), 0);
+}
+/* A call of its own, at a connection or a listener. */
+static void own_call(fjob *j) {
+  char x[4];
+  j->got = j->limit == PION_AIO_ACCEPT ? pion_aio_accept(j->io, j->a, 20000) : pion_aio_recv(j->io, j->a, x, 4, 20000);
+}
+static void *own_call_outside(void *p) { own_call(p); return NULL; }
+/* Whoever else waits at what the close of such a batch closes hears that: another batch, in both directions, and a call of its own. */
+static void fails_for_others(fjob *j) {
+  for (int sends = 0; sends < 2; sends++) {
+    const int32_t kind = sends ? PION_AIO_RECV : PION_AIO_ACCEPT;
+    int raw;
+    pthread_t t;
+    pion_aio_done d;
+    int64_t io = j->io, l = pion_aio_listen(io, "127.0.0.1", 9, 0), c = pair_with(io, l, &raw, 4096), of = sends ? c : l;
+    int64_t b = pion_aio_batch_open(io, 1, 8), others = pion_aio_batch_open(io, 2, 8 << 20);
+    fjob call = {.f = own_call, .io = io, .a = of, .limit = kind};
+    sub(b, kind, of, 1);
+    sub(others, kind, of, 1);
+    if (sends) sub(others, PION_AIO_SEND, of, 1);
+    IS(pion_aio_batch_wait(b, &d, 1, 1), 0);
+    IS(pion_aio_batch_wait(others, &d, 1, 1), 0);
+    if (j->id) {
+      IS(pion_aio_group_enter(io), 0);
+      fgo(&call);
+    } else CHECK(!pthread_create(&t, NULL, own_call_outside, &call));
+    IS(pion_aio_sleep(io, 5), 0);
+    int kept = ring_apart(b);
+    CHECK(pion_aio_batch_wait(b, &d, 1, 1) < 0);
+    IS(pion_aio_is_open(of), 1);
+    close(kept);
+    pion_aio_batch_close(b);
+    for (int i = 0; i <= sends; i++) IS(one(others).res, PION_AIO_E_CLOSED);
+    if (j->id) pion_aio_group_exit();
+    else CHECK(!pthread_join(t, NULL));
+    IS(call.got, PION_AIO_E_CLOSED);
+    hears_closed(io, of, kind);
+    pion_aio_batch_close(others);
+    pion_aio_close(io, c);
+    pion_aio_close(io, l);
+    hang_up(raw);
+  }
+}
+/* Something of each kind under way at once, and one failure after the other on the same `Io`: none leaves more open than the one before. What it was for goes on, but for
+ * the last of four each time, and then all is made anew. */
+static void fails_again(fjob *j) {
+  int64_t io = j->io, l = 0, c = 0, f[2] = {0};
+  int fd[7], handles = 0, fds = 0;
+  for (int i = 0; i < 12; i++) {
+    const int how = (int[]){LOST, REFUSED, SHORT, GONE}[i % 4];
+    pion_aio_done d;
+    if (i % 4 == 0) {
+      l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+      c = pair(io, l, &fd[0]);
+      for (int k = 0; k < 2; k++) f[k] = slow_file(io, k, 0, &fd[1 + 2 * k]);
+    }
+    int64_t b = pion_aio_batch_open(io, 6, 16);
+    sub(b, PION_AIO_RECV, c, 1);
+    sub(b, PION_AIO_ACCEPT, l, 1);
+    sub(b, PION_AIO_READ, f[0], 1);
+    sub(b, PION_AIO_WRITE, f[1], 1);
+    CHECK(pion_aio_batch_connect(b, "127.0.0.1", 9, shut_door(&fd[5]), 1) > 0);
+    CHECK(pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 60000, 1) > 0);
+    IS(pion_aio_batch_wait(b, &d, 1, 1), 0);
+    int kept = how == LOST || how == SHORT ? -1 : ring_apart(b);
+    if (how == LOST) pion_aio_test_lose_ring();
+    if (how == SHORT) pion_aio_test_ring_short(0, i / 4 % 2 ? EAGAIN : ENOMEM, 3);
+    else CHECK(pion_aio_batch_wait(b, &d, 1, 1) < 0);
+    if (how == REFUSED) CHECK(dup2(kept, pion_aio_test_batch_fd(b)) >= 0);
+    if (kept >= 0) close(kept);
+    pion_aio_batch_close(b);
+    IS(pion_aio_test_ring_short(0, 0, 0), how == SHORT ? 3 : 0);
+    hang_up_all(&fd[5], 2);
+    for (int k = 0; k < 4; k++) IS(pion_aio_is_open((int64_t[]){c, l, f[0], f[1]}[k]), how != GONE);
+    if (how != GONE) { still_talks(io, c, fd[0], "", i % 2); continue; }
+    hang_up_all(fd, 5);
+    if (i > 3) left_nothing(handles, fds);
+    handles = pion_aio_test_open_handles();
+    fds = count_fds();
+  }
+}
+/* The next one of this batch, without an end to the wait, and so often the kernel had no memory until then. */
+static void next_is(int64_t b, int64_t tag, int32_t res, int32_t calls) {
+  pion_aio_done d;
+  IS(pion_aio_batch_wait(b, &d, 1, -1), 1);
+  IS(d.tag, tag);
+  IS(d.res, res);
+  IS(pion_aio_test_ring_short(0, 0, 0), calls);
+}
+static void wakes_batch(fjob *j) { /* as another task of its thread, or without tasks as another thread: both go on meanwhile */
+  if (j->limit) nap(5);
+  else IS(pion_aio_sleep(j->io, 5), 0);
+  IS(pion_aio_batch_wake(j->a), 0);
+}
+static void *wakes_outside(void *p) { wakes_batch(p); return NULL; }
+/* The kernel has no memory for what it is told, once, a few times or until further notice. Then it takes nothing and never tells of that, so whoever waits
+ * may not sleep until it does. */
+static void runs_short(fjob *j) {
+  const int64_t io = j->io, l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  const int at_tasks = j->nth > 2;
+  int raw;
+  const int64_t c = pair(io, l, &raw);
+  for (int k = 0; k < 4; k++) {
+    const int32_t error = k % 2 ? ENOMEM : EAGAIN, calls = k < 2 ? 1 : 3;
+    int64_t b = pion_aio_batch_open(io, 8, 16), o;
+    pthread_t t;
+    pion_aio_done d;
+    char x[2];
+    CHECK(put(raw, "a", 1) == 1); /* what it is for is there already */
+    sub(b, PION_AIO_RECV, c, 1);
+    pion_aio_test_ring_short(0, error, calls);
+    next_is(b, 1, 1, calls);
+    sub(b, PION_AIO_RECV, c, 2);
+    pion_aio_test_ring_short(0, error, calls);
+    IS(pion_aio_batch_wait(b, &d, 1, 5), 0); /* or comes when the time was over */
+    CHECK(put(raw, "b", 1) == 1);
+    next_is(b, 2, 1, calls);
+    o = sub(b, PION_AIO_RECV, c, 3);
+    IS(pion_aio_batch_wait(b, &d, 1, 1), 0);
+    pion_aio_batch_cancel(b, o);
+    pion_aio_test_ring_short(0, error, calls);
+    next_is(b, 3, PION_AIO_E_CANCELED, calls);
+    sub(b, PION_AIO_RECV, c, 4);
+    pion_aio_batch_waker(b);
+    for (int of_tasks = 0; of_tasks <= (j->nth == 3); of_tasks++) { /* then it is the ring of the thread that has no news for this task, and only that `Io` has one */
+      pion_aio_test_ring_short(of_tasks, error, of_tasks ? calls : -1);
+      IS(pion_aio_batch_wait(b, &d, 1, 5), 0);
+      fjob other = {.f = wakes_batch, .io = io, .a = b, .limit = !at_tasks};
+      if (at_tasks) {
+        IS(pion_aio_group_enter(io), 0);
+        fgo(&other);
+      } else CHECK(!pthread_create(&t, NULL, wakes_outside, &other));
+      const int64_t from = now_us();
+      CHECK(pion_aio_test_ring_short(of_tasks, error, of_tasks ? calls : -1) > 0);
+      IS(pion_aio_batch_wait(b, &d, 1, -1), 0);
+      const int32_t again = pion_aio_test_ring_short(0, 0, 0);
+      CHECK(again > 0 && again <= 4 + 2 * (now_us() - from) / 1000); /* it rests in between */
+      if (at_tasks) pion_aio_group_exit();
+      else CHECK(!pthread_join(t, NULL));
+    }
+    sub(b, PION_AIO_RECV, c, 5); /* and the close comes before the kernel has heard of it */
+    pion_aio_test_ring_short(0, error, calls);
+    pion_aio_batch_close(b);
+    IS(pion_aio_test_ring_short(0, 0, 0), calls);
+    /* With nothing under way the ring is kept for the next batch, but not if the kernel first has to hear that it waits for a cancel of this task no more. */
+    b = pion_aio_batch_open(io, 1, 16);
+    CHECK(put(raw, "c", 1) == 1);
+    sub(b, PION_AIO_RECV, c, 6);
+    next_is(b, 6, 1, 0);
+    pion_aio_test_ring_short(0, error, -1);
+    pion_aio_batch_close(b);
+    IS(pion_aio_test_ring_short(0, 0, 0), at_tasks);
+    CHECK(put(raw, "d", 1) == 1);
+    IS(pion_aio_recv(io, c, x, 2, 5000), 1);
+    CHECK(x[0] == 'd');
+  }
+  /* Nor for the answer to a cancel: that is missed by nobody, but a batch that took over this ring would be told of it. */
+  for (int i = 0; i < 2; i++) {
+    const int64_t b = pion_aio_batch_open(io, 1, 16), o = sub(b, PION_AIO_RECV, c, 1);
+    pion_aio_done d;
+    IS(pion_aio_batch_wait(b, &d, 1, 1), 0);
+    if (i) CHECK(put(raw, "e", 1) == 1);
+    else {
+      pion_aio_batch_cancel(b, o);
+      pion_aio_test_lose_answer(1);
+    }
+    IS(one(b).res, i ? 1 : PION_AIO_E_CANCELED);
+    pion_aio_batch_close(b);
+  }
+  still_talks(io, c, raw, "", 1);
+  pion_aio_close(io, c);
+  pion_aio_close(io, l);
+  hang_up(raw);
+}
+static void test_rings_fail(void) {
+  static const struct { int32_t as, old, task; } at[] = {{PION_AIO_URING, 0, 0}, {PION_AIO_URING, 1, 0}, {PION_AIO_FIBERS, 0, 0}, {PION_AIO_FIBERS, 0, 1}, {PION_AIO_AUTO, 0, 1}};
+  const int cases = (int)(sizeof g_fails / sizeof *g_fails);
+  for (int w = 0; w < 5; w++) {
+    pion_aio_test_old_ring(at[w].old);
+    for (int i = 0; i < cases + 3; i++) {
+      if (i < cases && g_fails[i].how == UNTOLD && w % 3) continue; /* it takes a second */
+      int handles = pion_aio_test_open_handles(), fds = count_fds();
+      fjob j = {.f = i < cases ? fails_amid : i == cases ? fails_for_others : i == cases + 1 ? fails_again : runs_short, .io = pion_aio_open(at[w].as, 4), .limit = i, .nth = w, .waits = at[w].old}; /* an old ring takes nothing for a standing receive, it only waits */
+      if (getenv("SHOW")) fprintf(stderr, "ring %d fails, case %d\n", w, i);
+      if (at[w].task) {
+        IS(pion_aio_group_enter(j.io), 0);
+        fgo(&j);
+        pion_aio_group_exit();
+      } else j.f(&j);
+      IS(pion_aio_shutdown(j.io), 0);
+      left_nothing(handles, fds);
+    }
+    pion_aio_test_old_ring(0);
+  }
+  runs_to_its_end();
+}
+/* Without memory the kernel takes nothing, here because a filter says so to this thread, and for the ring of its tasks as well. Whoever waits goes on with that.
+ * Where there is no room for more a batch gives up after a while, and by none of the errors that say to try again (`IoError::busy`), since it never works again. */
+static void has_no_memory(fjob *j) {
+  struct sock_filter f[] = {
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_io_uring_enter, 0, 1),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | (uint32_t)j->a),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+  };
+  struct sock_fprog prog = {sizeof f / sizeof *f, f};
+  pion_aio_done d;
+  int64_t b = pion_aio_batch_open(j->io, 6, 1), o = pion_aio_batch_submit(b, PION_AIO_TIMER, 0, 0, 0, 0, 60000, 0);
+  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) || prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog)) {
+    printf("io_uring without memory skipped: no filter allowed here\n");
+    pion_aio_batch_close(b);
+    return;
+  }
+  IS(pion_aio_batch_wait(b, &d, 1, 20), 0);
+  pion_aio_batch_cancel(b, o);
+  IS(one(b).res, PION_AIO_E_CANCELED);
+  fills_ring(b, j->nth, -EIO);
+}
+static void *no_memory_for_thread(void *p) {
+  fjob *j = p;
+  if (!j->nth) { has_no_memory(j); return NULL; }
+  IS(pion_aio_group_enter(j->io), 0);
+  fgo(j);
+  pion_aio_group_exit();
+  return NULL;
+}
+static void test_ring_no_memory(void) {
+  for (int i = 0; i < 4; i++) {
+    int handles = pion_aio_test_open_handles(), fds = count_fds();
+    pthread_t t;
+    fjob j = {.f = has_no_memory, .io = pion_aio_open(i < 2 ? PION_AIO_URING : PION_AIO_FIBERS, 4), .nth = i / 2, .a = i % 2 ? ENOMEM : EAGAIN}; /* the former from the first call of a thread */
+    CHECK(!pthread_create(&t, NULL, no_memory_for_thread, &j) && !pthread_join(t, NULL));
+    IS(pion_aio_shutdown(j.io), 0);
+    left_nothing(handles, fds);
+  }
+}
 static void test_rings(void) {
+  RUN(test_rings_fail());
+  RUN(test_ring_no_memory());
   RUN(test_rings_direct());
   RUN(test_rings_few(PION_AIO_FIBERS, 1));
   RUN(test_rings_few(PION_AIO_FIBERS, 2));

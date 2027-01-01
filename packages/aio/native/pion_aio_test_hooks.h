@@ -14,6 +14,11 @@ int32_t pion_aio_test_deaf(int32_t yes);
 void pion_aio_test_uring_answer(int32_t res);
 /* `wait` finds the ring failed, once: the kernel itself is fine again at once. */
 void pion_aio_test_lose_ring(void);
+/* Or it has no memory for the next answer to an operation, or (`of_none`) to something else, as to a cancel. It loses that, and only its count tells. */
+void pion_aio_test_lose_answer(int32_t of_none);
+/* Or it has none for what it is told: so many calls that hand something over to the ring of a batch get `error`, and it takes nothing; -1: all of them, until
+ * this is called again. With `of_tasks` it is those for the ring of a thread with tasks. Returns how many did since it was called before. */
+int32_t pion_aio_test_ring_short(int32_t of_tasks, int32_t error, int32_t calls);
 void pion_aio_test_old_ring(int32_t old); /* rings are opened as Linux 5.15 has them */
 void pion_aio_test_rings_back(void); /* closes the rings that threads keep for their next group or batch */
 /* `Fibers` without io_uring: so often an epoll set told of something for `h` that no task waited for there, since this was asked

@@ -6,6 +6,7 @@ block lie somewhere else there. But a compiler works such an address out once an
 register or on the stack: glibc even tells it that `__errno_location` always answers the same. The source does not show that,
 and a test does only if a task moves at just that wait. So this compiles the library as it is released with each compiler for
 each system, follows every such address on every way through the functions, and tells where one is used behind such a wait.
+One row is the library as the C tests have it, with their hooks.
 
   pion_aio_moved.py [gcc-linux ...]     with all of COMPILERS, or only with these. Ends with 1 if there is a use that is not in KNOWN
 
@@ -42,6 +43,9 @@ COMPILERS |= {n + "-lib": [*COMPILERS[n], "-fPIC"] for n in ("gcc-linux", "gcc-l
 COMPILERS |= {n + "-program": [*COMPILERS[n], "-ftls-model=local-exec"] for n in ("clang-x86_64-linux-gnu", "clang-aarch64-linux-gnu")}
 # For newer processors alone, as some distributions have their GCC do by itself, and GitHub's Ubuntu 26.04 does.
 COMPILERS |= {"gcc-linux-v3": [*COMPILERS["gcc-linux"], "-march=x86-64-v3"], "clang-x86_64-linux-gnu-v3": [*COMPILERS["clang-x86_64-linux-gnu"], "-mcpu=x86_64_v3"]}
+# As the C tests have it, whose clock is a thing of the thread's as well: with two of these in a function GCC worked out before the wait where they are, and a test crashed there now and then.
+# The last flag Ubuntu's GCC has by itself: without it GCC did so in one of the two places alone.
+COMPILERS["gcc-linux-arm64-tests"] = [*COMPILERS["gcc-linux-arm64"], "-DPION_AIO_TESTING", "-fstack-protector-strong"]
 # With ThreadSanitizer, which is told of each look at memory by a call. So GCC keeps the address over a call on arm64, and then works it out before a wait already.
 TOLD = "gcc-linux-arm64-tsan"
 COMPILERS[TOLD] = [*COMPILERS["gcc-linux-arm64"], "-fsanitize=thread"]
@@ -70,6 +74,7 @@ RUNS = {"fiber_once"} # calls the task's own code, and behind that another task 
 THEIRS = {"*", "pion_rc_dec"}
 STILL = {
     "__wrap_pion_chan_try_drain": "it lets go of a box, and what lies in that was counted once more just before: so nothing else goes",
+    "elf_part": "it reads the program's own file, for which a test may give another function",
     "fiber_jump": "that is the switch itself",
     "fiber_pool": "it calls what the library does with a file, where no thread is left for that",
     "grow": "it lets go of plain memory, with nothing to be called at its end",
@@ -757,6 +762,13 @@ class Walk:
             if values: known[r] = together(values)
 
 
+def is_hook(told, at):
+    """Whether what that line calls through a pointer is what a test wants done there, by `f = atomic_load(&g_gap)` a few lines further up."""
+    file, _, no = at.rpartition(":")
+    near = " ".join(told.lines.get(f"{file}:{k}", "") for k in range(int(no) - 6, int(no) + 1))
+    return any(re.search(rf"\b{f}\(", told.lines.get(at, "")) for f in re.findall(r"\*(\w+)\)?[^=;]* = [^;]*&\(?g_\w+", near))
+
+
 def those_that_wait(code, offset, size, told, every):
     """For each function: behind whom its task may be at another thread, of those that it calls. With `every`: behind all that switch.
     `offset`, `size`: where `roams` is."""
@@ -770,7 +782,9 @@ def those_that_wait(code, offset, size, told, every):
     theirs = {f for f in calls if calls[f] & THEIRS and plain(f) not in STILL and (calls[f] & THEIRS != {"*"} or Walk(code, nobody, f).anywhere)}
     switches = and_their_callers({f for f in calls if "fiber_jump" in f} | theirs)
     writes = {f: code.sets(f, offset, size, told) for f in calls}
-    sets, others = ({f: x[k] for f, x in writes.items()} for k in (0, 1))
+    hooks = {at for at in moves.union(*(x for x, _ in writes.values())) if "pion_aio_test_" in told.lines.get(told.homes.get(at), "")} # in a `fiber` of a test's own, which no thread ever runs
+    moves -= hooks
+    sets, others = ({f: x[k] - hooks for f, x in writes.items()} for k in (0, 1))
     lets = {f: calls[f] & switches for f in calls if (plain(f) in RUNS or sets[f]) and calls[f] & switches}
     for f, body in code.funcs.items(): # those of them that became a part of this one
         here = (all_here := {code.source[s.line] for s in body}) & moves
@@ -792,6 +806,8 @@ def those_that_wait(code, offset, size, told, every):
 def look_through(text, source):
     """All uses in what a compiler wrote, each as (function, line in the source, whose address it is, what is wrong), and how many functions wait. `source`: what it was made of."""
     code, told = Code(text), told_by(source)
+    if "pion_aio_test_gap(" in source: # what a test wants done in the middle of a call comes back at its thread
+        for f, whoms in code.whoms.items(): whoms[:] = ["a hook" if w == "*" and is_hook(told, code.source[s.line]) else w for w, s in zip(whoms, code.funcs[f])]
     offset, size = map(int, re.search(r"pion_aio_roams\"?:\s*\.(?:long|word)\s+(\d+).*\s+\.(?:long|word)\s+(\d+)", text).groups())
     waits = those_that_wait(code, offset, size, told, "helm_takes(" in source)
     known = Known(waits, {(f, code.outs[0]) for f in ANSWERS}, set(), {(f, code.given[0], w, code.outs[0]) for f in SAME for w in (False, True)}, told.answers)

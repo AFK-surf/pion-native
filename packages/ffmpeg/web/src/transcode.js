@@ -2,11 +2,12 @@
 // the pictures are decoded and encoded by the browser where it can, else by FFmpeg.
 
 import { COPY, CUT_SHORT, FfmpegError, FRAME_COUNT, NO_MEMORY, NO_PICTURE, NO_SOUND, STEP } from './ffmpeg.js';
-import { bridgeRangeMatches, browserError, colorSpaceOf, isMadeRgb, isShortOfBlue, normalizeBridgeChunk, RGB, videoSpsInfo, Decoder, decoderFor, encoderFor, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder, simplerEncoder } from './codecs.js';
+import { bridgeRangeMatches, browserError, colorSpaceOf, isMadeRgb, isShortOfBlue, matrixOf, normalizeBridgeChunk, RGB, videoSpsInfo, Decoder, decoderFor, encoderFor, nextEncoder, rememberBrokenEncoder, rememberGoodEncoder, simplerEncoder } from './codecs.js';
 import { STALL_QUEUE, STALL_TICK_MS, StallWatch } from './stall.js';
-import { AUDIO_BIT_RATE, audioFilters, CUT_NEAR_US, cutWindow, framesUntil, jobCovers, jobParts, jobViews, layered, lengthUs, mpeg4Rate, OTHER_PRIMARIES, outputRate, overlayLayout, SOUND_RATE, surfaceReadSize, videoBitRate, videoFilters } from './edit.js';
+import { AUDIO_BIT_RATE, audioFilters, coversAt, CUT_NEAR_US, cutWindow, framesUntil, jobCovers, jobParts, jobViews, layered, lengthUs, mpeg4Rate, OTHER_PRIMARIES, outputRate, overlayLayout, SOUND_RATE, surfaceReadSize, videoBitRate, videoFilters } from './edit.js';
 import { AHEAD_US, ENOUGH } from './pace.js';
-import { framesOf } from './timeline.js';
+import { cardFor, ExportCard, isFirefox, isWebKit } from './card.js';
+import { framesOf, Timeline } from './timeline.js';
 import { mixFor, openDenoisedSound, pullOwnSound } from './mix.js';
 import { Sides } from './side.js';
 import { SoundEncoder } from './sound-encoder.js';
@@ -905,7 +906,7 @@ export class Pump {
       }
       if (this.card?.isBusy) {
         // Those that are late by the time it can go on are left out, and the sound comes first as ever.
-        pace.leaveOut(this.pictures, rest);
+        pace?.leaveOut(this.pictures, rest);
         this.card.ready().then(this.bell.ring);
         await this.move();
         await this.bell.wait();
@@ -933,7 +934,7 @@ export class Pump {
         continue;
       }
       let room = await this.move();
-      if (isFull && !this.timeline && !this.job.isFull) continue; // nothing else rings for the pictures that had to wait
+      if (isFull && !(this.timeline ?? this.job).isFull) continue; // nothing else rings for the pictures that had to wait
       // A decoder that has nothing left to do gives no more by itself.
       if (!room && (this.dec?.waiting ?? 0) === 0) room = pace?.lacksPictures() ?? false;
       if (room && this.pictures.length <= (rest === 'one' ? 0 : (pace ?? this).kept) && (this.dec?.waiting ?? 0) < this.enough) return;
@@ -1952,9 +1953,9 @@ export function openExport(ff, { inputs, ofPart, joined, stream, edit, size }, o
   return { job, parts };
 }
 
-export const pumpOf = (ff, job, { inputs, parts, edit = null, size, signal, move, compact = false }) => {
-  const targets = edit === null ? null : parts.map((part) => surfaceReadSize(inputs[part.input].stream, edit, part.of, size));
-  return new Pump(ff, job, { inputs, fps: size.fpsNum / size.fpsDen, signal, move, parts, targets, frameOf: framesOf(parts, size), compact });
+export const pumpOf = (ff, job, { inputs, parts, edit = null, size, signal, move, timeline = null, compact = false }) => {
+  const targets = edit === null || timeline !== null ? null : parts.map((part) => surfaceReadSize(inputs[part.input].stream, edit, part.of, size));
+  return new Pump(ff, job, { inputs, fps: size.fpsNum / size.fpsDen, signal, move, parts, timeline, targets, frameOf: framesOf(parts, size), compact });
 };
 
 /**
@@ -1986,31 +1987,51 @@ export async function runExport(pump, { tick, isDone, flush, hasPictures }) {
  * Runs the export into `output`: `inputs`, `ofPart`, `joined` and `stream` are as `inputsOf` gives them. Returns what was
  * done; throws the signal's reason when it is aborted.
  */
-export async function transcode(ff, { inputs, ofPart, joined, stream, output, edit, size: wanted, encoder, sound = true, sounds = [], soundEncoder = null, overlays = [], compact = false, signal, onProgress, stall: stallOpts = null }) {
+export async function transcode(ff, { inputs, ofPart, joined, stream, output, edit, size: wanted, encoder, prefer = {}, sound = true, sounds = [], soundEncoder = null, overlays = [], compact = false, signal, onProgress, stall: stallOpts = null }) {
   const size = encoder === null ? { ...wanted, ...mpeg4Rate(wanted) } : wanted;
   const total = lengthUs(edit);
+  const totalFrames = framesUntil(size, total);
   const fps = size.fpsNum / size.fpsDen;
   const hasOwnSound = sound && inputs.some((one) => one.info.audio !== null);
   const useDenoised = hasOwnSound && edit.denoise && inputs.some((one) => one.denoisedBlob);
   const mix = mixFor(ff, sounds, edit, hasOwnSound);
   const hasOutSound = hasOwnSound || mix !== null;
   const audioInfo = hasOutSound ? soundEncoder : null;
+  const usedInputs = stream === null ? [] : [...new Set(edit.parts.map((part) => ofPart(part)))].map((i) => inputs[i]);
+  const outMatrix = joined || size.height >= 720 ? 1 : 6;
+  const canGpu = stream !== null && encoder !== null && prefer.draw !== 'ffmpeg' && !isFirefox() && !layered(edit) && totalFrames > 0
+    && usedInputs.every((one) => one.decoder !== null && !one.stream.hdr && !one.stream.isSquashed
+      && (joined || (one.stream.primaries ?? 2) !== 12) && cardFor(one.stream, prefer) !== null);
+  const gpuCard = canGpu ? cardFor(usedInputs[0].stream, prefer) : null;
+  // WebKit's VideoDecoder labels BT.601 streams (H.264 and HEVC) as BT.709; skip GPU export up front to avoid a guaranteed draw fallback.
+  const gpuReady = gpuCard !== null && usedInputs.every((one) => !((gpuCard.hasCurve || isWebKit()) && matrixOf(one.stream) !== 1));
+  let gpu = null;
+  if (gpuReady) {
+    try {
+      gpu = new ExportCard(gpuCard, size, outMatrix);
+    } catch {
+      gpu = null; // e.g. output exceeds card.largest; stay on FFmpeg filters without a retry
+    }
+  }
   let job, parts, ownSoundJob = null;
   try {
     ({ job, parts } = openExport(ff, { inputs, ofPart, joined, stream, edit, size }, output, {
-      audio: hasOwnSound && !useDenoised, mix: mix !== null, encodeOutside: encoder !== null,
+      audio: hasOwnSound && !useDenoised, mix: mix !== null, encodeOutside: encoder !== null, drawOutside: gpu !== null,
       encodeAudio: audioInfo !== null, audioPadding: audioInfo?.priming ?? 0,
       videoBitRate: videoBitRate(size, encoder !== null), audioBitRate: audioInfo?.bitRate ?? AUDIO_BIT_RATE,
       audioFilters: audioFilters(edit),
+      ...(gpu !== null ? { videoFilters: '', views: [], covers: [] } : {}),
     }));
     if (useDenoised) ownSoundJob = openDenoisedSound(ff, inputs, parts, joined, edit, audioFilters(edit));
   } catch (error) {
+    gpu?.close();
     ownSoundJob?.close();
     job?.close();
     mix?.close();
     throw error;
   }
 
+  const timeline = gpu !== null ? new Timeline({ parts, edit, size, fromNumber: 0 }) : null;
   const packets = []; // encoded, not yet in the file
   let numberDue = 0; // no picture before this one can still go into the file
   let keyAt = -Infinity;
@@ -2050,6 +2071,62 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
       }
     });
   };
+  // GPU double-PBO export state: overlap GPU draw+pack of run N with CPU readback+encode of run N-1.
+  const gpuColorSpace = gpu !== null ? spaceOf(outMatrix) : null;
+  const frameDurUs = Math.round(1e6 / fps);
+  let activeStretch = null; // { part, next, until, light, view, times, rendered }
+  let pboPending = null; // { idx, from, to }
+  let pboFlip = 0;
+  let drainRun = null; // { view, next, to }
+  const encodeI420Frame = (view, number) => {
+    const keyFrame = number - keyAt >= fps * 2;
+    if (keyFrame) keyAt = number;
+    encoding(() => {
+      const ts = Math.round((number * 1e6) / fps);
+      const vf = new VideoFrame(view, {
+        format: 'I420', codedWidth: size.width, codedHeight: size.height, timestamp: ts, duration: frameDurUs, colorSpace: gpuColorSpace,
+      });
+      try {
+        enc.encode(vf, { keyFrame });
+        encodedCount++;
+        pendingFrames.add(number);
+        watch?.fed(enc.encodeQueueSize, now());
+      } finally {
+        vf.close();
+      }
+    });
+  };
+  const drainPendingPbo = () => {
+    const { idx, from, to } = pboPending;
+    pboPending = null;
+    drainRun = { view: gpu.readPbo(idx), next: from, to };
+  };
+  const nextGpuRun = () => {
+    if (activeStretch === null) {
+      const taken = timeline.take(0);
+      if (taken === null) return null;
+      if (taken.isNew) {
+        try {
+          gpu.load(taken.picture, inputs[parts[taken.part].input].stream);
+        } finally {
+          taken.picture.close();
+        }
+      }
+      activeStretch = { part: taken.part, next: taken.number, until: taken.until, light: taken.light, view: taken.view, times: taken.times, rendered: false };
+    }
+    const s = activeStretch;
+    const from = s.next;
+    gpu.advanceOverlays(from);
+    const to = gpu.overlayRunEnd(from, s.until);
+    const needVideo = !s.rendered;
+    // Only preserve rendered video in `fboVideo` when overlays split a single video frame into multiple runs.
+    const preserveVideo = s.preserved || (needVideo && to < s.until);
+    s.rendered = true;
+    s.preserved = preserveVideo;
+    s.next = to;
+    if (s.next >= s.until) activeStretch = null;
+    return { stretch: s, needVideo, preserveVideo, from, to };
+  };
   const move = async () => {
     while (packets.length > 0) {
       const { bytes, number, key } = packets.shift();
@@ -2060,12 +2137,46 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
     if (audioPipe !== null) await audioPipe.drain(undefined, ended && enc !== null ? total : null);
     // Where FFmpeg encodes, that goes on within `join`.
     if (sides !== null && encoder === null) while (job.waits && sides.join());
-    while (!ended && enc.encodeQueueSize < STALL_QUEUE) {
-      const f = job.pull();
-      if (f === null && sides !== null && job.waits && sides.join()) continue;
-      if (f === null) break;
-      if (f === false) ended = true;
-      else give(f);
+    if (gpu !== null) {
+      while (!ended && enc.encodeQueueSize < STALL_QUEUE) {
+        if (drainRun !== null) {
+          encodeI420Frame(drainRun.view, drainRun.next++);
+          if (drainRun.next >= drainRun.to) drainRun = null;
+          continue;
+        }
+        const run = nextGpuRun();
+        if (run === null) {
+          if (timeline.isDone) {
+            if (pboPending !== null) {
+              drainPendingPbo();
+              continue;
+            }
+            ended = true;
+          }
+          break;
+        }
+        if (gpu.hasUnloadedOverlay()) await gpu.ensureOverlays(signal);
+        if (run.needVideo) {
+          const { stretch } = run;
+          const partOf = parts[stretch.part].of;
+          gpu.renderVideo(edit, partOf, stretch.light, {
+            view: stretch.view, covers: coversAt(edit, partOf, stretch.times), preserveVideo: run.preserveVideo,
+          });
+        }
+        const idx = pboFlip;
+        pboFlip ^= 1;
+        gpu.compositeAndPack(idx, run.preserveVideo);
+        if (pboPending !== null) drainPendingPbo();
+        pboPending = { idx, from: run.from, to: run.to };
+      }
+    } else {
+      while (!ended && enc.encodeQueueSize < STALL_QUEUE) {
+        const f = job.pull();
+        if (f === null && sides !== null && job.waits && sides.join()) continue;
+        if (f === null) break;
+        if (f === false) ended = true;
+        else give(f);
+      }
     }
     const written = output.settle();
     if (written) await Promise.race([written, aborted]);
@@ -2073,11 +2184,12 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
     return (enc?.encodeQueueSize ?? 0) < STALL_QUEUE && !(sides !== null && job.waits);
   };
   const { aborted, letGo } = abortOf(signal);
-  const pump = pumpOf(ff, job, { inputs, parts, edit, size, signal, move, compact });
+  const pump = pumpOf(ff, job, { inputs, parts, edit, size, signal, move, timeline, compact });
   const sides = sidesOf(ff, pump, { inputs, ofPart, joined, stream, edit, size, signal });
 
   try {
-    await layOver(job, overlays, { size, end: Math.max(1, framesUntil(size, total)) }, signal);
+    if (gpu !== null) gpu.prepareOverlays(overlays, Math.max(1, totalFrames));
+    else await layOver(job, overlays, { size, end: Math.max(1, totalFrames) }, signal);
     if (mix !== null || audioInfo !== null) {
       audioPipe = openAudioPipe(job, {
         mix, ownSoundJob, soundEncoderInfo: audioInfo, total, hasOwnSound, signal,
@@ -2168,6 +2280,7 @@ export async function transcode(ff, { inputs, ofPart, joined, stream, output, ed
     if (stallTimer !== null) clearInterval(stallTimer);
     letGo();
     pump.close();
+    gpu?.close();
     if (enc !== null && enc.state !== 'closed') enc.close();
     await sides?.close();
     audioPipe?.close();

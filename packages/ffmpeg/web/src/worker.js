@@ -878,6 +878,7 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
   const how = await inputsOf(sourcesOf(file), edit, file.prefer, { likeJoined: isGif }); // a GIF cannot say that its colours are others
   const { inputs } = how;
   let encoder = isGif || inputs[0].stream === null ? null : await inOrder(await outsideEncoder(size, file.prefer), signal);
+  let preferDraw = file.prefer?.draw;
   let firstBroken = null;
   const transcodeHasOutSound = !isGif && (sounds.length > 0 || (sound && inputs.some((one) => one.info.audio !== null)));
   for (;;) {
@@ -886,7 +887,7 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
     const output = await openOutput(handle, target, sink, format);
     try {
       const done = await naming(how, () => (isGif ? makeGif : transcode)(ff, {
-        ...how, output, edit, size, sound, sounds, soundEncoder: useSoundEnc, overlays, encoder, compact, signal,
+        ...how, output, edit, size, prefer: { ...file.prefer, draw: preferDraw }, sound, sounds, soundEncoder: useSoundEnc, overlays, encoder, compact, signal,
         onProgress: (progress) => tell({ progress, bytes: output.size, ...madeBy(inputs, encoder) }),
       }));
       const made = await finishOutput(output, tell);
@@ -896,7 +897,8 @@ async function exported({ file, edit: given, size, format, copy, sound, sounds =
       await discardOutput(output, tell, error, signal);
       // The browser said it can and then could not: once more with FFmpeg in its place, for that file.
       const failed = error.input === undefined ? inputs : [inputs[error.input]];
-      if (error.outside === 'decode' && failed.some((one) => one.decoder !== null)) for (const one of failed) one.decoder = null;
+      if (error.outside === 'draw' && preferDraw !== 'ffmpeg') preferDraw = 'ffmpeg';
+      else if (error.outside === 'decode' && failed.some((one) => one.decoder !== null)) for (const one of failed) one.decoder = null;
       else if (error.outside === 'encode' && encoder !== null) {
         if (error.stalled) {
           rememberBrokenEncoder(encoder);

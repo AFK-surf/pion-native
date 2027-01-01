@@ -31,6 +31,10 @@ vec3 scaled(sampler2D from, vec2 where, vec2 pixels, int kind, vec4 piece) {
   ivec2 least = ivec2(round(piece.xy * vec2(size)));
   ivec2 most = ivec2(round(piece.zw * vec2(size))) - 1;
   vec2 centre = where * vec2(size) - 0.5;
+  if (kind == BICUBIC && pixels.x <= 1.0001 && pixels.y <= 1.0001) {
+    vec2 near = round(centre);
+    if (all(lessThan(abs(centre - near), vec2(1e-4)))) return texelFetch(from, clamp(ivec2(near), least, most), 0).rgb;
+  }
   vec2 reach = kind == AREA ? 0.5 * pixels + 0.5 : pixels * (kind == TENT ? 1.0 : 2.0);
   ivec2 first = ivec2(floor(centre - reach)) + 1;
   ivec2 last = ivec2(ceil(centre + reach)) - 1;

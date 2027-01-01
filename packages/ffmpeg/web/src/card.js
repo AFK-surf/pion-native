@@ -198,9 +198,14 @@ void main() {
     }
     sum += overlayWeight(float(y) - middle.y, each.y, apart.y) * row;
   }
-  vec4 clamped = clamp(sum, 0.0, 1.0);
-  clamped.rgb = min(clamped.rgb, vec3(clamped.a));
-  result = clamped * share;
+  // Divide out premultiplied alpha before clamping, matching native/pion_ffmpeg_web_overlay.h:
+  // otherwise sharp weights > 1.0 at edges brighten non-white colours.
+  if (sum.a <= 0.5 / 255.0) {
+    result = vec4(0.0);
+    return;
+  }
+  float all = min(sum.a, 1.0);
+  result = vec4(clamp(sum.rgb / sum.a, 0.0, 1.0) * all, all) * share;
 }`;
 
 // Packs a top-down RGBA8 image (W x H, both even) into planar studio-range I420 bytes inside an RGBA8 FBO.
@@ -810,7 +815,8 @@ async function overlayCanvas(given, { width, height, image: box }) {
   const image = given instanceof Blob ? await createImageBitmap(given) : given;
   try {
     const canvas = new OffscreenCanvas(width, height);
-    const ctx = canvas.getContext('2d', { willReadFrequently: false });
+    // Match `overlayPixels`: a GPU-backed 2D canvas downscales images differently from software 2D.
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
     if (ctx === null) throw cardError('no canvas');
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(image, box.left, box.top, box.width, box.height);

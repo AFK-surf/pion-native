@@ -607,6 +607,8 @@ fn on_threads(world : World, port : Int, threads : Int) -> Unit {
 
 On four of GitHub's processors (EPYC 7763 and 9V45, Linux 7.0) a service with 128 clients that asks three others before each answer gave 8 to 11%
 more answers this way than with one `Io` and `cores=4`, and 11 to 20% more beside programs that kept half of the processors busy.
+On two processors, with clients who ask again at once, it gave 9 to 35% more over 5000 connections, where the slowest 1% waited four to six times as long, and
+3 to 4% more HTTP requests over 512 ([the tables](#against-servers-written-by-hand)). With `Auto` it brought nothing there.
 
 - **A client stays with the listener that it came to**, also while the thread there is busy and the others have nothing to do. Linux
   draws which one it is: of 128 clients the fullest of 4 listeners had 38 on average, and once 52. So this is for many clients that
@@ -1012,7 +1014,35 @@ The same while four other programs compute without a pause on the same four proc
 - **The log needs more threads beside such programs**, since whoever has more of them is given more of the processors. It is opened with `cores=3` here, and by hand it has six threads
   at work. By hand with three it takes 23 to 25% fewer entries as well. With `cores=6` `aio` takes 5 to 11% fewer, but 9 to 14% fewer while nothing else computes.
 
-How to run them: [HttpArena](bench/http-arena/README.md#after-a-change-to-aio), [netbench](https://github.com/AFK-surf/netbench/blob/main/docs/PION_AIO.md).
+In all of that a process has one `Io`. With [an `Io` for each thread](#an-io-for-each-thread) `Fibers` answer more. Two of four processors serve here, each row is one machine, and the three servers take turns on it in
+each round. The echo server [from above](#what-was-measured-of-fibers), while 5000 clients talk without a pause, against the loop over epoll in C with two threads, in eight rounds:
+
+| 5000 connections | Linux | By hand, answers a second | One `Io` | An `Io` for each thread | By hand, the slowest 1% | One `Io` | An `Io` for each thread |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| EPYC 9V45 | 7.0 | 216,000 | **−12%** | +21% | 27 ms | 28 ms | 128 ms |
+| EPYC 7763 | 7.0 | 168,000 | **−11%** | +2% | 35 ms | 37 ms | 142 ms |
+| Xeon 8573C | 6.8 | 251,000 | **−21%** | +1% | 21 ms | 29 ms | 116 ms |
+| Xeon 6973P-C | 6.8 | 399,000 | **−18%** | **−13%** | 21 ms | 18 ms | 111 ms |
+
+The HTTP server against the one in C23, which has a ring and a listener for each of its threads as well. Fourteen rounds with Linux 7.0, and both of ours built with Pion 0.4.6:
+
+| 512 connections that stay | By hand, requests a second | One `Io` | An `Io` for each thread | By hand, the slowest 1% | One `Io` | An `Io` for each thread |
+| --- | --- | --- | --- | --- | --- | --- |
+| EPYC 9V45 | 299,000 | **−6%** | **−3%** | 2.0 ms | 2.1 ms | 2.1 ms |
+| EPYC 9V74 | 261,000 | **−5%** | **−2%** | 2.2 ms | 2.3 ms | 2.3 ms |
+| Xeon 8370C | 250,000 | **−8%** | **−5%** | 2.5 ms | 2.7 ms | 2.6 ms |
+| Xeon 8573C | 297,000 | **−10%** | **−6%** | 1.9 ms | 2.2 ms | 2.2 ms |
+
+- **An `Io` for each thread answers more than one `Io` on all eight**: 9 to 35% more over 5000 connections, and 3 to 4% more with HTTP. Against the loop over epoll that is 21% more on one machine, about as many on two, and
+  13% fewer on one. Against C over io_uring it is still 2 to 6% fewer.
+- **Over 5000 connections the slowest 1% take longer**: 111 to 142 ms, where by hand it is 21 to 35 ms. Half of the answers come within 0.7 to 1.3 ms, where by hand it is 12 to 30 ms. Both come from the
+  [groups of 64](#many-busy-connections-on-one-core) in which so many tasks go on when an `Io` has one core.
+- **Elsewhere it changes little.** The echo server over 512 connections: −2 to +2% against by hand, and −5 to +1% with one `Io`. HTTP with a new connection after each 10 requests: +2 to +12%, and +1 to +12% with one `Io`. HTTP over
+  4096 connections with a pause before each answer: +44 to +98%, and +48 to +99% with one `Io`, and there the slowest 1% take 43 to 72 ms, where it is 32 to 49 ms with one `Io` and 58 to 70 ms by hand.
+- **With `Auto` it brings nothing**: 17 to 28% fewer answers than by hand over 5000 connections, where one `Io` gives 17 to 23% fewer, and 8 to 16% fewer HTTP requests over connections that stay, where it is 8 to 15%. So ask for
+  `Fibers` by name there.
+
+How to run them: [HttpArena](bench/http-arena/README.md#after-a-change-to-aio), [the servers with an `Io` for each thread](bench/README.md#the-tables-of-the-readme), [netbench](https://github.com/AFK-surf/netbench/blob/main/docs/PION_AIO.md).
 
 #### Against zio
 

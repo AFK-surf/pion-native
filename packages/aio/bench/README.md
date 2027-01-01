@@ -60,7 +60,7 @@ ONLY=file tables/run.sh /tmp/built 4 /tmp/data.bin > files.log   # more rounds o
 python3 tables/table.py one.log another.log          # the tables, from as many machines as there are. `zh` behind that: in Chinese
 ```
 
-What the README has of Linux was measured on 1 January 2027 with the code of 0.15.10 and Pion 0.4.6, but for the HTTP servers, which are of Pion 0.2.1, and for `recv_all` with Linux 6.12. The
+What the README has of Linux was measured on 1 January 2027 with the code of 0.15.10 and Pion 0.4.6, but for the HTTP servers of run 53099246813, which are of Pion 0.2.1, and for `recv_all` with Linux 6.12. The
 machines are GitHub's, with four processors, and GitHub keeps what they printed for 90 days.
 
 | In the README | Run | Machines, and rounds on each |
@@ -71,11 +71,15 @@ machines are GitHub's, with four processors, and GitHub keeps what they printed 
 | Small tasks; several tasks that send on one connection | [53100489642](https://github.com/AFK-surf/pion-native/actions/runs/53100489642) | three for each kernel; 41 or 42 rounds, and five |
 | A group of its own around a call | [53130228527](https://github.com/AFK-surf/pion-native/actions/runs/53130228527) | two for each kernel, three rounds |
 | HTTP against C by hand | [53099246813](https://github.com/AFK-surf/pion-native/actions/runs/53099246813) | four, six rounds of 3 s |
+| An `Io` for each thread, against servers by hand | [53131370722](https://github.com/AFK-surf/pion-native/actions/runs/53131370722) for the echo server, [53117662350](https://github.com/AFK-surf/pion-native/actions/runs/53117662350) for HTTP | four for each, eight rounds of 1.5 s, and fourteen of 2 s |
 | netbench alone, and beside programs that compute | [53097967231](https://github.com/AFK-surf/pion-native/actions/runs/53097967231), [53104418228](https://github.com/AFK-surf/pion-native/actions/runs/53104418228) | two for each row |
 | zio, Go and Tokio | [53098383802](https://github.com/AFK-surf/pion-native/actions/runs/53098383802), [53099769812](https://github.com/AFK-surf/pion-native/actions/runs/53099769812), [53100909637](https://github.com/AFK-surf/pion-native/actions/runs/53100909637) | four for each row |
 
 `tables/table.py` writes the first three again from the `rows.log` of these runs, [`http-arena/compare.py`](http-arena/README.md#after-a-change-to-aio) and [`zio/compare.py`](zio/README.md) the
 numbers of theirs. A round in which a server gave no answer is left out, and `table.py` says how many there were: none.
+
+With an `Io` for each thread the servers are the other ones, with `cores=1`, `share_port=true` and two threads, as [the README writes it](../README.md#an-io-for-each-thread). Of the HTTP run the log has no numbers:
+they are in its files `apart-m1` to `apart-m4`, which GitHub keeps for seven days.
 
 ## A few small tasks
 

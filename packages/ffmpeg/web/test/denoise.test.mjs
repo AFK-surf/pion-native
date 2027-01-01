@@ -843,3 +843,56 @@ test('denoise-worker.js 404 falls back in-thread, close mid-export finishes byte
     await new Promise((resolve) => proxy.close(resolve));
   }
 });
+
+test('denoiseSound passes compact to openOutput so compact mode flushes at 4 MiB instead of 16 MiB', async () => {
+  // 24 s stereo @ 48 kHz 16-bit PCM WAV is ~4.6 MiB: > 4 MiB compact write buffer, < 16 MiB desktop write buffer.
+  await ffmpeg(
+    '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=24',
+    '-ac', '2', '-c:a', 'aac', '-b:a', '64k',
+    join(dir, 'long24.m4a'),
+  );
+  const res = await page.run(async () => {
+    const blob = await (await fetch('/media/long24.m4a')).blob();
+    const runOne = async (compact) => {
+      const Real = Worker;
+      const eng = new Engine();
+      eng.compact = compact;
+      window.Worker = class extends Real {
+        constructor(url, options) {
+          super(String(url).replace('/src/worker.js', '/test/worker.js'), options);
+        }
+      };
+      eng.screen.start();
+      window.Worker = Real;
+      const askCounts = () => new Promise((resolve) => {
+        const onMsg = ({ data }) => {
+          if (data.fault === 'counts') {
+            eng.screen.worker.removeEventListener('message', onMsg);
+            resolve(data);
+          }
+        };
+        eng.screen.worker.addEventListener('message', onMsg);
+        eng.screen.worker.postMessage({ fault: 'counts' });
+      });
+      try {
+        const media = await eng.open(blob);
+        try {
+          const wav = await media.denoise();
+          const counts = await askCounts();
+          return { size: wav.size, syncWrites: counts.syncWrites };
+        } finally {
+          await media.close();
+        }
+      } finally {
+        eng.close();
+      }
+    };
+    return { desktop: await runOne(false), compact: await runOne(true) };
+  });
+  assert.ok(res.desktop.size > 4 * 1024 * 1024 && res.desktop.size < 16 * 1024 * 1024, `expected 4..16 MiB WAV, got ${res.desktop.size}`);
+  assert.equal(res.compact.size, res.desktop.size);
+  // Desktop buffers all ~4.6 MiB in 16 MiB writeBuf -> 1 flush before header rewrite + 1 on close = 2 syncWrites.
+  // Compact flushes at 4 MiB mid-stream -> 1 mid-stream flush + 1 remainder flush + 1 header rewrite on close >= 3 syncWrites.
+  assert.equal(res.desktop.syncWrites, 2, `expected 2 syncWrites in desktop mode (16 MiB buffer), got ${res.desktop.syncWrites}`);
+  assert.ok(res.compact.syncWrites >= 3, `expected >=3 syncWrites in compact mode (4 MiB buffer), got ${res.compact.syncWrites}`);
+});

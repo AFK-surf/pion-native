@@ -638,7 +638,7 @@ QUICK void wake(waiter *w, int32_t got, bell *b, const int tasks) {
   fiber *f = w->f;
   sched *s = MINE(tasks);
   b->woke = 1;
-  if (!f || f->on != s) wake_far(w, got, b);
+  if (!tasks || !f || f->on != s) wake_far(w, got, b); /* !tasks: none of them can be this thread's, which GCC does not see */
   else if (!atomic_load_explicit(&f->loose, memory_order_relaxed)) wake_here(w, got);
   else if (b->calm || f->is_long || !soon_quick(s)) wake_far(w, got, b);
   else wake_quickly(w, got, s);

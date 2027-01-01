@@ -60,6 +60,23 @@ ONLY=file tables/run.sh /tmp/built 4 /tmp/data.bin > files.log   # more rounds o
 python3 tables/table.py one.log another.log          # the tables, from as many machines as there are. `zh` behind that: in Chinese
 ```
 
+What the README has of Linux was measured on 1 January 2027 with the code of 0.15.10 and Pion 0.4.6, but for the HTTP servers, which are of Pion 0.2.1, and for `recv_all` with Linux 6.12. The
+machines are GitHub's, with four processors, and GitHub keeps what they printed for 90 days.
+
+| In the README | Run | Machines, and rounds on each |
+| --- | --- | --- |
+| The echo server on one core, `Batch` | [53097960754](https://github.com/AFK-surf/pion-native/actions/runs/53097960754) | two for each kernel, three rounds |
+| The echo server on two cores | the same and [53100321106](https://github.com/AFK-surf/pion-native/actions/runs/53100321106) | four for each kernel, three or five rounds |
+| 4 KB of a file | 53100321106 alone, since the first run has no `direct` with `cores=1` | two for each kernel, four rounds |
+| Small tasks; several tasks that send on one connection | [53100489642](https://github.com/AFK-surf/pion-native/actions/runs/53100489642) | three for each kernel; 41 or 42 rounds, and five |
+| A group of its own around a call | [53130228527](https://github.com/AFK-surf/pion-native/actions/runs/53130228527) | two for each kernel, three rounds |
+| HTTP against C by hand | [53099246813](https://github.com/AFK-surf/pion-native/actions/runs/53099246813) | four, six rounds of 3 s |
+| netbench alone, and beside programs that compute | [53097967231](https://github.com/AFK-surf/pion-native/actions/runs/53097967231), [53104418228](https://github.com/AFK-surf/pion-native/actions/runs/53104418228) | two for each row |
+| zio, Go and Tokio | [53098383802](https://github.com/AFK-surf/pion-native/actions/runs/53098383802), [53099769812](https://github.com/AFK-surf/pion-native/actions/runs/53099769812), [53100909637](https://github.com/AFK-surf/pion-native/actions/runs/53100909637) | four for each row |
+
+`tables/table.py` writes the first three again from the `rows.log` of these runs, [`http-arena/compare.py`](http-arena/README.md#after-a-change-to-aio) and [`zio/compare.py`](zio/README.md) the
+numbers of theirs. A round in which a server gave no answer is left out, and `table.py` says how many there were: none.
+
 ## A few small tasks
 
 `small CORES MS` measures `io.all` with 1, 2, 4 and 16 tasks that compute for 0, 2, 5 and 12 µs each, and prints how long the

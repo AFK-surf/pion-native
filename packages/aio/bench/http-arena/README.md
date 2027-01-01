@@ -43,9 +43,9 @@ python3 compare.py compare.log
 ```
 
 This builds the server once with each copy of `packages/aio` and lets them take turns, with HttpArena's requests,
-connections and CPUs of `split`, but without its scripts around each run: a measurement takes 5 s, not 15. The server runs
+connections and CPUs of `split`, but without its scripts around each run: a measurement takes 3 s, not 15. The server runs
 outside of the container that built it, so the machine's C library must be no older than that of Ubuntu 24.04. All copies
-use the Pion release in `pion-aio/Dockerfile`. When `aio` needs a newer one, update `PION_VERSION` and `PION_SHA256` together.
+use the Pion release in `pion-aio/Dockerfile` (0.2.1), and each takes the place of the `aio` that `pion-aio/pion.toml` names (0.13.0). When `aio` needs a newer one, update `PION_VERSION` and `PION_SHA256` together.
 `WHERE="new"` adds where the time goes in that copy, by function and by line of the source. `OTHERS="velvet tokio"` lets
 other entries take turns with them, and `PROFILES="async async-8192"` has the second one with 8192 connections: what
 helps at one number may cost at another.
@@ -57,3 +57,7 @@ compares both with the entry that was written by hand in C23 on io_uring:
 AUTO=auto OTHERS=httparena-io_uring ./compare.sh fibers=../.. auto=../.. > hand.log
 python3 compare.py --against httparena-io_uring hand.log
 ```
+
+`compare.py` counts an answer as wrong when its status is not 2xx, and looks at nothing else in it. Where there are such, or where a server
+gave no answer or has no numbers in a round that others have, it says so and exits with 1. HttpArena's own check of what lies in the answers is `VALIDATE=1 ./run.sh`.
+This is a quick comparison of copies of `aio` and no place in HttpArena's own list.

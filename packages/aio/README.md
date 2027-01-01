@@ -716,7 +716,7 @@ it, beside what stands above:
   | the server sends to one client, GB/s | 4.92 | 5.25 | 1.07× |
   | the server sends to eight, GB/s | 9.62 | 11.5 | 1.19× |
 
-  Slower is only a single connection that brings the server as much as it can.
+  Clearly slower is only a single connection that brings the server as much as it can.
 - **Tasks that compute** and never wait hold up the others there as on the [other systems](#a-task-that-keeps-its-thread). Beside 32 that compute for 1 ms at a time on four cores, one that sleeps for 1 ms
   went on up to 0.17 to 0.24 s late, with a thread for each task 0.05 to 0.2. Put what computes for long into `io.blocking`.
 - **How fast it is.** An echo server on this library and what one writes for the same with Go 1.26 and with Tokio, each with its clients on
@@ -862,10 +862,12 @@ With 5000 clients who talk without a pause:
 - **4000 clients who come at once**, beside 1000 who talk without a pause, all had an answer after 0.26 to 0.31 s, and after 0.24 to 0.31 s with the loop by hand. With a thread for each
   it took more than 2 s.
 - **On two cores with 5000 busy connections it depends on 40 ms.** When an answer takes longer than that, Linux first tells the client in a packet of its own that the question has come, and
-  the server gets some 30% less done. Two cores come close to that: with Linux 6.8 `Auto` was beyond it in 21 of 48 rounds and `Fibers` in 3, and with 7.0 neither ever was, nor the loop by
-  hand. Zig's `Evented` was in 57 of all 96. With one core everybody is beyond it but `Fibers`.
+  the server gets some 30% less done. Two cores come close to that: with Linux 6.8 `Auto` was beyond it in 21 of 48 rounds and `Fibers` in 3, and with 7.0 neither ever was. Zig's `Evented` was in
+  78 of all 96. In a third of these rounds all clients talk, in a third only half of them, and in a third those that one core serves. The loop by hand was only measured where all do: it never was
+  beyond in these 32, `Auto` in 8, `Fibers` in 3 and Zig in 26. With one core everybody is beyond it but `Fibers`.
 
-Processor time for 4 KB of a file at random places, through the page cache unless it says `direct`. The tasks may use all four processors unless the row says `cores=1`:
+Processor time for 4 KB of a file at random places, through the page cache unless it says `direct`. The tasks may use all four processors unless the row says `cores=1`.
+Two machines for each kernel, four rounds on each:
 
 | 4 KB each, µs | Linux | By hand, `pread`, `pwrite` | `Auto` | `Fibers` | `Threads` | `Batch`, `Uring` | Zig 0.17.1 `Threaded` | Zig 0.18-dev `Evented` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -953,8 +955,8 @@ Small tasks that never wait, all of one `io.all` in a group that is open already
 | 4 | 12 µs | 50.0 | 33.6 | 31.8 |
 | 16 | 12 µs | 198 | 114 | 78.5 |
 
-A group of its own around such a call adds 0.5 to 2 µs. The first one of a thread takes some 110 to
-200 µs, and so does one after a second or two without any, since it opens a ring.
+A group of its own around such a call adds 1 to 2 µs with one core. With `cores=4` it adds 2 to 4 µs to one task and 8 to 15 µs to 16. The first
+group of a thread takes some 40 to 60 µs, since it opens a ring, and one after more than two seconds without any 90 to 150 µs, since that ring was closed.
 
 So more cores are worth it for several tasks of some 10 µs or more at a time, for many of 5 µs, or with many connections. What takes less than
 about 5 µs is better not split up: with several cores each task costs some 0.5 µs more than with one, and to wake a thread that is to help takes 5 to 12 µs, longer than such a task itself.
@@ -971,8 +973,8 @@ while you compute yourself goes to another core: 20 ms there and 20 ms here take
 
 How far is it to what somebody can write by hand for one purpose? Two benchmarks by others, each round with all three programs on the same machine, one behind the other.
 
-[HttpArena](https://github.com/http-arena/HttpArena) has an HTTP server in C23 that uses io_uring and nothing else. Against it the same answers from a server in Pion, on four machines of
-GitHub's with Linux 7.0, where the server has two of the four processors. In the last row each request waits on a timer before its answer:
+[HttpArena](https://github.com/http-arena/HttpArena) has an HTTP server in C23 that uses io_uring and nothing else. Against it the same answers from a server in Pion (built with Pion 0.2.1), on four
+machines of GitHub's with Linux 7.0, where the server has two of the four processors. In the last row each request waits on a timer before its answer:
 
 | HTTP | By hand, requests a second | `Auto` | `Fibers` | By hand, the slowest 1% | `Auto` | `Fibers` |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -1251,7 +1253,8 @@ What only `Fibers` has is [above](#fibers).
   A connection with a task of its own takes two. With none left, everything that opens something answers `Os(23)`
   (`busy()`), and new clients wait in the listener's queue instead of being taken and dropped; only those of an `accept`
   that was under way in a batch by then are lost.
-- Direct calls take `timeout_ms`; a single operation of a batch has no limit of time: use `timer` and `cancel`.
+- Direct calls for connections, listeners and UDP sockets take `timeout_ms`, which does not count while a name is looked up (see below). Those for files do not, and once they run they go to
+  their end. A single operation of a batch has no limit of time either: use `timer` and `cancel`.
 - A cancel, and the end of an `Io`, wake what waits in a call of this library, not a task inside a `Channel`'s own `recv` or
   `send` or a `Mutex` (nor with `Fibers`): use [`io.take`, `io.put` and `io.lock`](#waiting-for-other-tasks).
 - An `Io` and a `Batch` do not close by themselves, since that may have to wait: `io.shutdown()`, `b.close()`. What is

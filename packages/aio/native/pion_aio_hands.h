@@ -27,7 +27,7 @@ struct hand {
   aside *a;            /* what it has to do, itself guarded by nothing: the task waits for it */
   const sched *whose;  /* and for `g_relief` whose tasks it was called for, */
   int64_t call;        /* which call number, */
-  int needs_ring;      /* and whether the relief thread needs an io_uring of its own */
+  int needs_ring;      /* and whether the relief thread needs an epoll set to switch a held io_uring thread over */
   int over;
   pthread_t th;
   cv cond;

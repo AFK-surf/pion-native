@@ -5421,7 +5421,9 @@ static void test_tasks_said(void) {
 #if (defined(__linux__) || defined(__APPLE__)) && defined(FIBERS)
     if (!*lacks) {
 #ifdef __linux__
-      snprintf(why, sizeof why, "epoll, since %s", *no ? no : "io_uring cannot hand its ring over");
+      if (*no) snprintf(why, sizeof why, "epoll, since %s", no);
+      else if (!since_linux(6, 1)) snprintf(why, sizeof why, "epoll, since io_uring cannot hand its ring over");
+      else why[0] = 0;
 #else
       why[0] = 0;
 #endif
@@ -5453,7 +5455,9 @@ static void test_tasks_said(void) {
   gives(PION_AIO_AUTO, threads, why);
   say_tasks("fibers");
 #if defined(__linux__) && defined(FIBERS)
-  snprintf(why, sizeof why, "PION_AIO_TASKS=fibers; epoll, since %s", *no ? no : "io_uring cannot hand its ring over");
+  if (*no) snprintf(why, sizeof why, "PION_AIO_TASKS=fibers; epoll, since %s", no);
+  else if (!since_linux(6, 1)) snprintf(why, sizeof why, "PION_AIO_TASKS=fibers; epoll, since io_uring cannot hand its ring over");
+  else snprintf(why, sizeof why, "PION_AIO_TASKS=fibers");
 #else
   snprintf(why, sizeof why, "PION_AIO_TASKS=fibers%s%s%s", and, since, no);
 #endif
@@ -5715,6 +5719,15 @@ int main(int argc, char **argv) {
   if (io > 0) {
 #ifdef FIBERS
     SECTION(PION_AIO_FIBERS, "held", test_held_ring());
+    if (since_linux(6, 1)) {
+      SECTION(PION_AIO_FIBERS, "held on a ring", test_held_1());
+      SECTION(PION_AIO_FIBERS, "held on a ring", test_held_2());
+      SECTION(PION_AIO_FIBERS, "held on a ring", test_held_3());
+      SECTION(PION_AIO_FIBERS, "held on a ring", test_held_4());
+      SECTION(PION_AIO_FIBERS, "held on a ring", test_held_5());
+      SECTION(PION_AIO_FIBERS, "held on a ring", test_held_6());
+      SECTION(PION_AIO_FIBERS, "held on a ring", test_held_7());
+    }
     SECTION(PION_AIO_URING, "channels", test_chan_alone());
     SECTION(PION_AIO_URING, "fibers", ALWAYS(test_fibers()));
     SECTION(PION_AIO_URING, "2 cores", where_it_is(ALWAYS(test_cores(2))));

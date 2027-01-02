@@ -529,17 +529,45 @@ static void test_rings_crowd(void) {
   IS(pion_aio_test_rings_kept(), 0);
   IS(pion_aio_shutdown(io), 0);
 }
-/* Each `Io` is the last one, so it gives all back; but not one after the other without an end. */
-static void test_rings_io_each(void) {
+/* Each `Io` is the last one, so it gives all back; but not one after the other without an end. Whom it hires ends with it, and so does the ring that this one waits in: all
+ * tasks of `Auto` are at such a thread. */
+static void test_rings_io_each(int32_t mode, int cores) {
   rings before = rings_now();
   enum { IOS = 600 };
+  g_cores = cores;
   for (int i = 0; i < IOS; i++) {
-    int64_t io = pion_aio_open(PION_AIO_FIBERS, 4);
+    int64_t io = pion_aio_open(mode, 4);
     CHECK(io > 0);
-    one_group(io, -1);
+    one_group(io, mode == PION_AIO_FIBERS && cores == 1 ? -1 : 0);
     IS(pion_aio_shutdown(io), 0);
   }
+  g_cores = 1;
   few_rings(before, 1 + MOST_CLOSED); /* those too with which it tries whether io_uring works */
+}
+/* io_uring works as the `Io` opens, and then the kernel has no ring for a thread that it hires (`sched_enter`). Its tasks run all the same, at both of its threads.
+ * `begun`: the first one has its ring by then. */
+static _Atomic int g_seats;
+static void tells_seat(fjob *j) {
+  atomic_fetch_or(&g_seats, 1 << pion_aio_test_here(14));
+  for (int64_t end = now_us() + 1000; now_us() < end;) {}
+  IS(pion_aio_sleep(j->io, 1), 0);
+}
+static void test_rings_none_for_threads(int begun) {
+  int64_t io = (pion_aio_open)(PION_AIO_AUTO, 1000, 2);
+  CHECK(io > 0);
+  if (begun) one_group(io, 0);
+  pion_aio_test_refuse_uring(1);
+  atomic_store(&g_seats, 0);
+  enum { TASKS = 8 };
+  for (int64_t end = now_us() + 5000000; atomic_load(&g_seats) != 3 && now_us() < end;) {
+    fjob j[TASKS];
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < TASKS; i++) { j[i] = (fjob){.f = tells_seat, .io = io}; fgo(&j[i]); }
+    pion_aio_group_exit();
+  }
+  IS(atomic_load(&g_seats), 3);
+  pion_aio_test_refuse_uring(0);
+  IS(pion_aio_shutdown(io), 0);
 }
 /* One that is taken away is never one that is in use. */
 static _Atomic int g_no_more;
@@ -1388,7 +1416,11 @@ static void test_rings(void) {
   RUN(test_rings_few(PION_AIO_URING, 1));
   RUN(test_rings_given_back());
   RUN(test_rings_crowd());
-  RUN(test_rings_io_each());
+  RUN(test_rings_io_each(PION_AIO_FIBERS, 1));
+  RUN(test_rings_io_each(PION_AIO_FIBERS, 2));
+  RUN(test_rings_io_each(PION_AIO_AUTO, 1));
+  RUN(test_rings_none_for_threads(0));
+  RUN(test_rings_none_for_threads(1));
   RUN(test_rings_taken_away());
   RUN(test_rings_fork());
   RUN(test_rings_fork_amid());

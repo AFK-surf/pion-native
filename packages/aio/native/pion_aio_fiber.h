@@ -3227,8 +3227,16 @@ static int32_t sched_enter(int no_ring, int hired) {
     if (!(s = sched_new(hired))) return -ENOMEM;
 #ifdef __linux__
     s->aio.fd = -1;
+    /* A hired thread ends with its `Io`, and its ring goes with it (`keeper_end`): with one `Io` after the other the kernel would get behind. So
+     * beyond `RINGS_CLOSED` of them in a second the next ones begin with an epoll set. */
+    if (hired && !no_ring && !ring_to_try()) no_ring = 1;
 #endif
     int32_t e = ring_begin(s, no_ring);
+#ifdef __linux__
+    /* The kernel may refuse it although `open` got one: that is a small one for the try, this one wants 256 KB in one piece before Linux 6.10. Or the
+     * program has locked itself in since. */
+    if (e < 0 && hired && !no_ring) e = ring_begin(s, 1);
+#endif
     if (e < 0) { sched_free(s); return e; }
     if (!idler_new(s)) {
       room_back(s);

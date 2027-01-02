@@ -131,36 +131,7 @@ static void helm_begin(int strict) {
   t_helm.may = 1;
 }
 #ifdef __linux__
-/* So many operations wait by what the `fdinfo` of a ring says, from `fd` to its end; -1: not all of that could be read. It comes in parts, and a
- * line that begins in one may go on in the next. Never by stdio: this happens with `g_watch_lock`, and `fopen` waits for the lock of the list of all
- * streams, which a held task has that is in the middle of `fflush(NULL)`. */
-static int32_t waits_listed(int fd) {
-  char part[4096], line[9]; /* how that line begins, as much as is asked for */
-  size_t at = 0;
-  int32_t n = 0;
-  ssize_t got;
-  for (int in = 0; (got = read(fd, part, sizeof part)) > 0;)
-    for (ssize_t i = 0; i < got; i++) {
-      if (part[i] != '\n') {
-        if (at < sizeof line) line[at] = part[i];
-        at++;
-        continue;
-      }
-      if (at > 5 && !memcmp(line, "  op=", 5)) n += in;
-      else in = at == 9 && !memcmp(line, "PollList:", 9);
-      at = 0;
-    }
-  return got ? -1 : n;
-}
-static int32_t ring_waits(const ring *r) {
-  char path[48];
-  snprintf(path, sizeof path, "/proc/thread-self/fdinfo/%d", r->fd);
-  int fd = open(path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return -1;
-  int32_t n = waits_listed(fd);
-  close(fd);
-  return n;
-}
+/* `waits_listed` and `ring_waits` live in `pion_aio.c` so `uring_works` can probe `PollList:` support too. */
 static uint32_t ring_has(const ring *r) { return r->sent - atomic_load_explicit((_Atomic unsigned *)r->cq_tail, memory_order_acquire); }
 /* Whether all that `r` was handed and has not told of waits for its socket. If not, some of it may be with a thread of the kernel: a receive goes
  * there once it was woken 128 times for nothing, or when there is no memory to wait with. That thread may be in the middle of it, or
@@ -197,6 +168,21 @@ static void old_ring_clean(helm *h) {
   atomic_fetch_sub(&g_rings_left, 1);
   ring_keep(&r, -1, 0);
   errno = saved;
+}
+/* With `g_watch_lock`: from here on `s` asks the epoll set `ep_fd`, for good, and its ring stays with `h`, whose thread it belongs to. */
+static void ring_to_set(helm *h, sched *s, int ep_fd) {
+  h->old_ring = s->r;
+  atomic_fetch_add(&g_rings_left, 1);
+  h->old_ops = ring_drain_taken(s, &h->old_ring);
+  s->r = (ring){.fd = -1};
+  s->set.fd = ep_fd;
+  s->far = 1;
+  s->armed = 0;
+  s->bell_missed = 1;
+  if (s->aio.fd >= 0) {
+    s->aio.armed = 1;
+    if (s->aio.inflight) s->aio_missed = 1;
+  }
 }
 #else
 static inline void old_ring_clean(helm *h) { (void)h; }
@@ -364,8 +350,7 @@ static void helm_over(void) {
 static int helm_takes(const sched *whose, int64_t call, int needs_ring) {
   helm *h = &t_helm;
 #ifdef __linux__
-  ring new_r = {.fd = -1};
-  if (needs_ring) ring_for_relief(&new_r);
+  int ep_fd = needs_ring ? epoll_new() : -1;
 #else
   (void)needs_ring;
 #endif
@@ -378,11 +363,15 @@ static int helm_takes(const sched *whose, int64_t call, int needs_ring) {
   while (s && s != whose) s = s->next;
   if (s && !s->wants) s = NULL;
 #ifdef __linux__
-  if (s && needs_ring && new_r.fd < 0) {
-    if (s->wants == call) s->wants = 0; /* a later look tries again, and none comes sooner for that */
-    g_held_wait = HELD_MOST;
+  if (s && RING_TIED(s) && (ep_fd < 0 || epoll_begins(ep_fd, s) < 0)) {
+    int mine = s->wants == call;
+    if (mine) {
+      s->wants = 0; /* a later look tries again, and none comes sooner for that */
+      g_held_wait = HELD_MOST;
+    }
     pthread_mutex_unlock(&g_watch_lock);
-    say_no_relief();
+    if (ep_fd >= 0) close(ep_fd);
+    if (mine) say_no_relief();
     return 0;
   }
 #else
@@ -401,13 +390,8 @@ static int helm_takes(const sched *whose, int64_t call, int needs_ring) {
 #ifdef PION_AIO_TESTING
       if (!was) say_last("aio: io_uring takeover without owner\n");
 #endif
-      was->old_ring = s->r;
-      atomic_fetch_add(&g_rings_left, 1);
-      was->old_ops = ring_drain_taken(s, &was->old_ring);
-      s->r = new_r;
-      new_r.fd = -1;
-      s->armed = 0;
-      s->aio.armed = 0;
+      ring_to_set(was, s, ep_fd);
+      ep_fd = -1;
     }
 #endif
     if (was) __atomic_store_n(&SCHED_OF(was), NULL, __ATOMIC_RELEASE);
@@ -431,7 +415,7 @@ static int helm_takes(const sched *whose, int64_t call, int needs_ring) {
   }
   pthread_mutex_unlock(&g_watch_lock);
 #ifdef __linux__
-  if (new_r.fd >= 0) ring_keep(&new_r, -1, 0);
+  if (ep_fd >= 0) close(ep_fd);
 #endif
   if (!s) return 0;
 #ifdef _WIN32
@@ -542,26 +526,49 @@ static void held_forked(void) {
 }
 #endif
 /* The running task is bound to this thread and about to wait. 0: the others are at another thread from here on, and it waits as a thread
- * does. 1: they have to stay, and it waits among them. Only `strict` (`Auto` + `Fibers`, always epoll on Linux) calls this. */
+ * does. 1: they have to stay, and it waits among them. Only `strict` (`Auto` + `Fibers`) calls this.
+ * On Linux, if `s` still uses io_uring, switch it once to epoll here before handing off so subsequent bound handoffs move a single
+ * epoll descriptor in O(1) instead of draining and re-submitting every waiting io_uring operation each time. */
 static AWAY int helm_give(void) {
   helm *h = &t_helm;
   sched *s = t_sched;
   fiber *me = s->cur;
   int stay = !may_part(s); /* nearly as in `helm_seen` */
   uint32_t nth = me->nth;
+#ifdef __linux__
+  int ep_fd = -1;
+  if (!stay && RING_TIED(s)) {
+    if (s->ring_ops > 0 && !ring_quiet(&s->r))
+      (void)syscall(__NR_io_uring_enter, s->r.fd, 0, 0, IORING_ENTER_GETEVENTS, NULL, 0);
+    if (!s->r.shown || (atomic_load_explicit((_Atomic unsigned *)s->r.shown, memory_order_relaxed) & IORING_SQ_CQ_OVERFLOW))
+      stay = 1;
+    else if (s->ring_ops > 0 && !ring_all_wait(&s->r)) { TOOK(3); stay = 1; }
+    else if ((ep_fd = epoll_open_fd(s)) < 0) { say_no_relief(); stay = 1; }
+  }
+#endif
   if (!stay) {
     pthread_mutex_lock(&g_watch_lock);
     helm_parts(h, s);
+#ifdef __linux__
+    if (ep_fd >= 0) {
+      ring_to_set(h, s, ep_fd);
+    }
+#endif
     int64_t call = s->wants = ++g_helm_calls;
     __atomic_store_n(&t_sched, NULL, __ATOMIC_RELAXED);
     gate_closes(1);
     hands_call();
     pthread_mutex_unlock(&g_watch_lock);
-    if (!hand_take_ex(&g_relief, s, call, 0)) { TOOK(2); return 0; }
+    if (!hand_take_ex(&g_relief, s, call, 0)) {
+      old_ring_clean(h);
+      TOOK(2);
+      return 0;
+    }
     gap(18);
+    old_ring_clean(h);
     pthread_mutex_lock(&g_watch_lock);
     stay = s->wants == call; /* else one has them that was called before, when this thread was held up, or had them */
-    if (stay) { /* all as it was */
+    if (stay) { /* all as it was (now on epoll if we just switched) */
       me->nth = nth;
       s->wants = 0;
       s->by = h;
@@ -573,6 +580,12 @@ static AWAY int helm_give(void) {
     }
     pthread_mutex_unlock(&g_watch_lock);
     if (!stay) { TOOK(2); return 0; }
+#ifdef __linux__
+    if (ep_fd >= 0) {
+      if (s->bell_missed) { s->bell_missed = 0; sched_heard(s); }
+      if (s->aio.inflight || s->aio_missed) { s->aio_missed = 0; aio_drain(s); }
+    }
+#endif
     say_no_relief();
   }
   if (stay) me->stuck = (uint32_t)s->switches; /* it tries again before its next wait */

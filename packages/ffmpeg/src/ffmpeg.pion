@@ -2649,6 +2649,7 @@ extern "C" fn pion_ffmpeg_remux_track(
   n_tags : Int64,
 ) -> Int
 extern "C" fn pion_ffmpeg_remux_options(h : Int64, text : Ptr, text_len : Int64) -> Int
+extern "C" fn pion_ffmpeg_remux_copy_unknown(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_remux_start(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_remux_step(h : Int64, budget_ms : Int, info : Ptr) -> Int
 extern "C" fn pion_ffmpeg_remux_stream(h : Int64, index : Int) -> Int
@@ -2831,7 +2832,7 @@ pub val struct TranscodeHardware {
   pub zero_copy : Bool
 }
 
-/// Sound or subtitles of another file, beside all the clips. Make one with `track`.
+/// Sound, subtitles, or (when `stream` is named) a data stream of another file, beside all the clips. Make one with `track`.
 pub struct Track {
   pub source : Source
   /// `StreamInfo.index`. `None` is the best sound, else the first subtitles.
@@ -2851,13 +2852,15 @@ pub fn track(path : String) -> Track {
 
 /// Which streams to copy.
 pub enum Streams {
-  /// All video and audio; subtitles and covers where the container takes them.
+  /// All video and audio; subtitles and covers where the container takes them (plus data and unknown streams when
+  /// `copy_unknown=true`).
   All
   /// No sound and no subtitles.
   Video
   /// Every audio stream, no video.
   Audio
-  /// These of the first input (`StreamInfo.index`); one that the container cannot hold is an error.
+  /// These of the first input (`StreamInfo.index`), including data and attachment streams; one that the container cannot
+  /// hold is an error.
   Only(Array[Int])
 }
 
@@ -2947,6 +2950,11 @@ fn or_unknown(v : Option[Int64]) -> Int64 {
 /// `INPUT_CUT`, and nothing is written. With `keep_cut` it is copied up to its last whole packet instead, the file is
 /// finished as ever, and `CopyProgress.cut` says so.
 ///
+/// `copy_unknown` also copies data and unknown streams (such as QuickTime timecode `tmcd`, GoPro `gpmd`/`bin_data`,
+/// or MPEG-TS `timed_id3`/`klv`/private data) alongside `Streams::All` where the output container accepts them.
+/// With `Streams::Only`, explicitly listed data streams are copied either way (`COPY_CONTAINER` when the output
+/// container cannot hold them).
+///
 /// The data goes to a temporary file beside `path`, which takes its place only once complete: until
 /// then, and after a failure or an early `close`, whatever was at `path` is untouched.
 pub fn Remuxer::create(
@@ -2963,11 +2971,26 @@ pub fn Remuxer::create(
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
   keep_cut : Bool = false,
+  copy_unknown : Bool = false,
   rotation : Option[Int] = None,
   mirrored : Option[Bool] = None,
 ) -> Result[Remuxer, FfmpegError] {
   let h = open_copy(CopyTo::File(path), format, streams, index_first)?
-  copy_clips(h, clips, tracks, metadata, bsf, dispositions, codec_tags, attachments, options, keep_cut, rotation, mirrored)
+  copy_clips(
+    h,
+    clips,
+    tracks,
+    metadata,
+    bsf,
+    dispositions,
+    codec_tags,
+    attachments,
+    options,
+    keep_cut,
+    copy_unknown,
+    rotation,
+    mirrored,
+  )
 }
 
 fn open_copy(to : CopyTo, format : String, streams : Streams, index_first : Bool) -> Result[Int64, FfmpegError] {
@@ -3062,6 +3085,14 @@ fn begin_copy(h : Int64, failed : Int, starts : Array[Int64]) -> Result[Remuxer,
   Ok(Remuxer::{ handle: h, starts })
 }
 
+fn copy_unknown_of(h : Int64, copy_unknown : Bool) -> Int {
+  if copy_unknown {
+    unsafe { pion_ffmpeg_remux_copy_unknown(h) }
+  } else {
+    0
+  }
+}
+
 fn copy_clips(
   h : Int64,
   clips : Array[Clip],
@@ -3073,6 +3104,7 @@ fn copy_clips(
   attachments : Array[Attachment],
   options : Array[(String, String)],
   keep_cut : Bool,
+  copy_unknown : Bool,
   rotation : Option[Int],
   mirrored : Option[Bool],
 ) -> Result[Remuxer, FfmpegError] {
@@ -3081,6 +3113,9 @@ fn copy_clips(
   let mut rc = describe_copy(h, metadata, bsf, options)
   if rc == 0 {
     rc = keep_cut_of(h, keep_cut)
+  }
+  if rc == 0 {
+    rc = copy_unknown_of(h, copy_unknown)
   }
   for c in clips {
     if rc == 0 {
@@ -3204,6 +3239,7 @@ pub fn remux(
   codec_tags : Array[(String, String)] = [],
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
+  copy_unknown : Bool = false,
   rotation : Option[Int] = None,
   mirrored : Option[Bool] = None,
 ) -> Result[Array[Int64], FfmpegError] {
@@ -3220,6 +3256,7 @@ pub fn remux(
     codec_tags=codec_tags,
     attachments=attachments,
     options=options,
+    copy_unknown=copy_unknown,
     rotation=rotation,
     mirrored=mirrored,
   )?

@@ -2290,7 +2290,7 @@ pub struct Track {
 }
 ```
 
-Sound or subtitles of another file, beside all the clips. Make one with `track`.
+Sound, subtitles, or (when `stream` is named) a data stream of another file, beside all the clips. Make one with `track`.
 
 ### `track`
 
@@ -2304,13 +2304,15 @@ The best sound of the file at `path`, from the beginning on.
 
 ```pion
 pub enum Streams {
-  /// All video and audio; subtitles and covers where the container takes them.
+  /// All video and audio; subtitles and covers where the container takes them (plus data and unknown streams when
+  /// `copy_unknown=true`).
   All
   /// No sound and no subtitles.
   Video
   /// Every audio stream, no video.
   Audio
-  /// These of the first input (`StreamInfo.index`); one that the container cannot hold is an error.
+  /// These of the first input (`StreamInfo.index`), including data and attachment streams; one that the container cannot
+  /// hold is an error.
   Only(Array[Int])
 }
 ```
@@ -2360,6 +2362,7 @@ pub fn Remuxer::create(
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
   keep_cut : Bool = false,
+  copy_unknown : Bool = false,
   rotation : Option[Int] = None,
   mirrored : Option[Bool] = None,
 ) -> Result[Remuxer, FfmpegError]
@@ -2382,6 +2385,8 @@ The files inside Matroska clips and tracks go along into a Matroska file with `S
 `options` are the container's, as in `WriterConfig`: `[("movflags", "+frag_keyframe")]`.
 
 An input that breaks off before its end makes `step`, or `create` where nothing of it can be copied, fail with `INPUT_CUT`, and nothing is written. With `keep_cut` it is copied up to its last whole packet instead, the file is finished as ever, and `CopyProgress.cut` says so.
+
+`copy_unknown` also copies data and unknown streams (such as QuickTime timecode `tmcd`, GoPro `gpmd`/`bin_data`, or MPEG-TS `timed_id3`/`klv`/private data) alongside `Streams::All` where the output container accepts them. With `Streams::Only`, explicitly listed data streams are copied either way (`COPY_CONTAINER` when the output container cannot hold them).
 
 The data goes to a temporary file beside `path`, which takes its place only once complete: until then, and after a failure or an early `close`, whatever was at `path` is untouched.
 
@@ -2433,6 +2438,7 @@ pub fn remux(
   codec_tags : Array[(String, String)] = [],
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
+  copy_unknown : Bool = false,
   rotation : Option[Int] = None,
   mirrored : Option[Bool] = None,
 ) -> Result[Array[Int64], FfmpegError]
@@ -3534,6 +3540,7 @@ pub fn remux_keep_cut(
   codec_tags : Array[(String, String)] = [],
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
+  copy_unknown : Bool = false,
   rotation : Option[Int] = None,
   mirrored : Option[Bool] = None,
 ) -> Result[Remuxed, FfmpegError]
@@ -3655,6 +3662,7 @@ pub fn Remuxer::create_outlet(
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
   keep_cut : Bool = false,
+  copy_unknown : Bool = false,
   rotation : Option[Int] = None,
   mirrored : Option[Bool] = None,
 ) -> Result[Remuxer, FfmpegError]
@@ -3679,6 +3687,7 @@ pub fn Remuxer::open_url(
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
   input : Option[Input] = None,
+  copy_unknown : Bool = false,
   rotation : Option[Int] = None,
   mirrored : Option[Bool] = None,
 ) -> Result[Remuxer, FfmpegError]

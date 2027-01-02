@@ -768,3 +768,309 @@ static void test_streams_outlet(void) {
     }
     printf("ok marks and attachments in an outlet\n");
 }
+
+// Writes a short video + one or two data streams into `path` (MP4/MOV/MPEG-TS).
+static void make_data_film(const char *path, enum AVCodecID cid1, uint32_t tag1, enum AVCodecID cid2, uint32_t tag2,
+                           int n_data) {
+    AVFormatContext *out = NULL;
+    CHECK(avformat_alloc_output_context2(&out, NULL, NULL, path) >= 0);
+    const AVCodec *enc = avcodec_find_encoder(AV_CODEC_ID_MPEG4);
+    CHECK(enc != NULL);
+    AVStream *sv = avformat_new_stream(out, NULL);
+    CHECK(sv != NULL);
+    AVCodecContext *c = avcodec_alloc_context3(enc);
+    CHECK(c != NULL);
+    c->width = 64;
+    c->height = 48;
+    c->pix_fmt = AV_PIX_FMT_YUV420P;
+    c->time_base = (AVRational){1, 25};
+    c->framerate = (AVRational){25, 1};
+    c->gop_size = 10;
+    c->max_b_frames = 0;
+    c->bit_rate = 400000;
+    if ((out->oformat->flags & AVFMT_GLOBALHEADER) != 0) {
+        c->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
+    }
+    CHECK(avcodec_open2(c, enc, NULL) >= 0);
+    CHECK(avcodec_parameters_from_context(sv->codecpar, c) >= 0);
+    sv->time_base = c->time_base;
+
+    AVStream *sd1 = avformat_new_stream(out, NULL);
+    CHECK(sd1 != NULL);
+    sd1->codecpar->codec_type = AVMEDIA_TYPE_DATA;
+    sd1->codecpar->codec_id = cid1;
+    sd1->codecpar->codec_tag = tag1;
+    sd1->time_base = (AVRational){1, 1000};
+
+    AVStream *sd2 = NULL;
+    if (cid2 != AV_CODEC_ID_NONE || tag2 != 0) {
+        sd2 = avformat_new_stream(out, NULL);
+        CHECK(sd2 != NULL);
+        sd2->codecpar->codec_type = AVMEDIA_TYPE_DATA;
+        sd2->codecpar->codec_id = cid2;
+        sd2->codecpar->codec_tag = tag2;
+        sd2->time_base = (AVRational){1, 1000};
+    }
+
+    CHECK(avio_open(&out->pb, path, AVIO_FLAG_WRITE) >= 0);
+    CHECK(avformat_write_header(out, NULL) >= 0);
+
+    AVFrame *f = av_frame_alloc();
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(f != NULL && pkt != NULL);
+    f->format = AV_PIX_FMT_YUV420P;
+    f->width = 64;
+    f->height = 48;
+    CHECK(av_frame_get_buffer(f, 0) >= 0);
+    for (int i = 0; i < 20; i++) {
+        CHECK(av_frame_make_writable(f) >= 0);
+        memset(f->data[0], 40 + i * 5, (size_t)f->linesize[0] * 48u);
+        memset(f->data[1], 128, (size_t)f->linesize[1] * 24u);
+        memset(f->data[2], 128, (size_t)f->linesize[2] * 24u);
+        f->pts = i;
+        CHECK(avcodec_send_frame(c, f) >= 0);
+        while (avcodec_receive_packet(c, pkt) == 0) {
+            pkt->stream_index = sv->index;
+            av_packet_rescale_ts(pkt, c->time_base, sv->time_base);
+            CHECK(av_interleaved_write_frame(out, pkt) >= 0);
+        }
+    }
+    CHECK(avcodec_send_frame(c, NULL) >= 0);
+    while (avcodec_receive_packet(c, pkt) == 0) {
+        pkt->stream_index = sv->index;
+        av_packet_rescale_ts(pkt, c->time_base, sv->time_base);
+        CHECK(av_interleaved_write_frame(out, pkt) >= 0);
+    }
+    for (int k = 0; k < n_data; k++) {
+        char payload[16];
+        int plen = snprintf(payload, sizeof(payload), "DAT%02d_%02d", k, (int)(tag1 & 0xFFu));
+        CHECK(av_new_packet(pkt, plen) >= 0);
+        memcpy(pkt->data, payload, (size_t)plen);
+        pkt->stream_index = sd1->index;
+        pkt->pts = pkt->dts = av_rescale_q((int64_t)k * 200, (AVRational){1, 1000}, sd1->time_base);
+        pkt->duration = av_rescale_q(200, (AVRational){1, 1000}, sd1->time_base);
+        CHECK(av_interleaved_write_frame(out, pkt) >= 0);
+        if (sd2 != NULL) {
+            static const uint8_t id3_hdr[10] = {'I', 'D', '3', 4, 0, 0, 0, 0, 0, 8};
+            char id3_body[32];
+            snprintf(id3_body, sizeof(id3_body), "ID3%02dXYZ", k % 100);
+            CHECK(av_new_packet(pkt, 18) >= 0);
+            memcpy(pkt->data, id3_hdr, 10);
+            memcpy(pkt->data + 10, id3_body, 8);
+            pkt->stream_index = sd2->index;
+            pkt->pts = pkt->dts = av_rescale_q((int64_t)k * 200, (AVRational){1, 1000}, sd2->time_base);
+            pkt->duration = av_rescale_q(200, (AVRational){1, 1000}, sd2->time_base);
+            CHECK(av_interleaved_write_frame(out, pkt) >= 0);
+        }
+    }
+    CHECK(av_write_trailer(out) >= 0);
+    av_packet_free(&pkt);
+    av_frame_free(&f);
+    avcodec_free_context(&c);
+    avio_closep(&out->pb);
+    avformat_free_context(out);
+}
+
+static int count_data_packets(const char *path, int stream_idx, uint8_t *first_payload, size_t cap, size_t *first_len) {
+    AVFormatContext *in = NULL;
+    CHECK(avformat_open_input(&in, path, NULL, NULL) >= 0 && avformat_find_stream_info(in, NULL) >= 0);
+    CHECK(stream_idx >= 0 && (unsigned)stream_idx < in->nb_streams);
+    AVPacket *pkt = av_packet_alloc();
+    CHECK(pkt != NULL);
+    int n = 0;
+    if (first_len != NULL) {
+        *first_len = 0;
+    }
+    while (av_read_frame(in, pkt) >= 0) {
+        if (pkt->stream_index == stream_idx) {
+            if (n == 0 && first_payload != NULL && cap > 0) {
+                size_t copy = (size_t)pkt->size < cap ? (size_t)pkt->size : cap;
+                memcpy(first_payload, pkt->data, copy);
+                if (first_len != NULL) {
+                    *first_len = copy;
+                }
+            }
+            n++;
+        }
+        av_packet_unref(pkt);
+    }
+    av_packet_free(&pkt);
+    avformat_close_input(&in);
+    return n;
+}
+
+static void test_remux_data(void) {
+    char gpmd_mp4[512], gpmd_mov[512], mebx_mov[512], klv_ts[512], tc_mov[512], out[512];
+    make_data_film(at(gpmd_mp4, "data_gpmd.mp4"), AV_CODEC_ID_BIN_DATA, MKTAG('g', 'p', 'm', 'd'), AV_CODEC_ID_NONE, 0, 4);
+    make_data_film(at(gpmd_mov, "data_gpmd.mov"), AV_CODEC_ID_BIN_DATA, MKTAG('g', 'p', 'm', 'd'), AV_CODEC_ID_NONE, 0, 4);
+    make_data_film(at(mebx_mov, "data_mebx.mov"), AV_CODEC_ID_BIN_DATA, MKTAG('m', 'e', 'b', 'x'), AV_CODEC_ID_NONE, 0, 4);
+    make_data_film(at(klv_ts, "data_klv.ts"), AV_CODEC_ID_SMPTE_KLV, 0, AV_CODEC_ID_TIMED_ID3, 0, 4);
+    make_clocked(at(tc_mov, "data_tc.mov"), (AVRational){25, 1}, 10, 20, 0, "01:00:00:00");
+
+    // 1. Default COPY_ALL without copy_unknown skips data streams.
+    int64_t actual = 0;
+    int64_t h = remuxer(at(out, "data_def.mp4"), PION_FFMPEG_COPY_ALL);
+    EQ(add(h, gpmd_mp4, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    EQ(run(h), 0);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    {
+        media_t *o = load(out);
+        EQ(o->f->nb_streams, 1);
+        unload(o);
+    }
+
+    // 2. COPY_ALL + copy_unknown preserves gpmd in MP4 and MOV, tmcd in MOV and TS, and KLV+ID3 in TS.
+    uint8_t first[32];
+    size_t flen = 0;
+    h = remuxer(at(out, "data_out.mp4"), PION_FFMPEG_COPY_ALL);
+    EQ(pion_ffmpeg_remux_copy_unknown(h), 0);
+    EQ(add(h, gpmd_mp4, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    EQ(pion_ffmpeg_remux_copy_unknown(h), PION_FFMPEG_E_STATE); // refused after first clip
+    EQ(run(h), 0);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    {
+        media_t *o = load(out);
+        EQ(o->f->nb_streams, 2);
+        EQ(o->f->streams[1]->codecpar->codec_type, AVMEDIA_TYPE_DATA);
+        EQ(o->f->streams[1]->codecpar->codec_id, AV_CODEC_ID_BIN_DATA);
+        EQ(o->f->streams[1]->codecpar->codec_tag, MKTAG('g', 'p', 'm', 'd'));
+        unload(o);
+    }
+    EQ(count_data_packets(out, 1, first, sizeof(first), &flen), 4);
+    CHECK(flen >= 6 && memcmp(first, "DAT00_", 6) == 0);
+
+    // MOV tmcd copied once (no duplicate tmcd track from movenc).
+    h = remuxer(at(out, "data_out_tc.mov"), PION_FFMPEG_COPY_ALL);
+    EQ(pion_ffmpeg_remux_copy_unknown(h), 0);
+    EQ(add(h, tc_mov, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    EQ(run(h), 0);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    {
+        media_t *o = load(out);
+        EQ(o->f->nb_streams, 2);
+        EQ(o->f->streams[1]->codecpar->codec_type, AVMEDIA_TYPE_DATA);
+        EQ(o->f->streams[1]->codecpar->codec_tag, MKTAG('t', 'm', 'c', 'd'));
+        unload(o);
+    }
+
+    // MPEG-TS KLV + TIMED_ID3 preserved byte-for-byte (compare against demuxed input payload across FFmpeg versions).
+    uint8_t want_klv[32], want_id3[32];
+    size_t want_klv_len = 0, want_id3_len = 0;
+    EQ(count_data_packets(klv_ts, 1, want_klv, sizeof(want_klv), &want_klv_len), 4);
+    EQ(count_data_packets(klv_ts, 2, want_id3, sizeof(want_id3), &want_id3_len), 4);
+    CHECK(want_klv_len >= 6 && want_id3_len >= 18);
+    h = remuxer(at(out, "data_out_klv.ts"), PION_FFMPEG_COPY_ALL);
+    EQ(pion_ffmpeg_remux_copy_unknown(h), 0);
+    EQ(add(h, klv_ts, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    EQ(run(h), 0);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    {
+        media_t *o = load(out);
+        EQ(o->f->nb_streams, 3);
+        EQ(o->f->streams[1]->codecpar->codec_type, AVMEDIA_TYPE_DATA);
+        EQ(o->f->streams[1]->codecpar->codec_id, AV_CODEC_ID_SMPTE_KLV);
+        EQ(o->f->streams[2]->codecpar->codec_type, AVMEDIA_TYPE_DATA);
+        EQ(o->f->streams[2]->codecpar->codec_id, AV_CODEC_ID_TIMED_ID3);
+        unload(o);
+    }
+    EQ(count_data_packets(out, 1, first, sizeof(first), &flen), 4);
+    EQ(flen, want_klv_len);
+    CHECK(memcmp(first, want_klv, flen) == 0);
+    EQ(count_data_packets(out, 2, first, sizeof(first), &flen), 4);
+    EQ(flen, want_id3_len);
+    CHECK(memcmp(first, want_id3, flen) == 0);
+
+    // COPY_ALL + copy_unknown into Matroska silently skips data (container cannot hold it) and keeps video.
+    h = remuxer(at(out, "data_skip.mkv"), PION_FFMPEG_COPY_ALL);
+    EQ(pion_ffmpeg_remux_copy_unknown(h), 0);
+    EQ(add(h, gpmd_mp4, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    EQ(run(h), 0);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    {
+        media_t *o = load(out);
+        EQ(o->f->nb_streams, 1);
+        unload(o);
+    }
+
+    // 3. COPY_ONLY copies data streams without copy_unknown (including data-only), and refuses unsupported containers.
+    static const int64_t only_d[] = {1};
+    at(out, "data_only.mp4");
+    h = pion_ffmpeg_remux_open(out, (int64_t)strlen(out), "", 0, PION_FFMPEG_COPY_ONLY, only_d, 1, 0);
+    CHECK(h > 0);
+    EQ(add(h, gpmd_mp4, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    EQ(run(h), 0);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    {
+        media_t *o = load(out);
+        EQ(o->f->nb_streams, 1);
+        EQ(o->f->streams[0]->codecpar->codec_type, AVMEDIA_TYPE_DATA);
+        unload(o);
+    }
+    EQ(count_data_packets(out, 0, first, sizeof(first), &flen), 4);
+    CHECK(flen >= 6 && memcmp(first, "DAT00_", 6) == 0);
+
+    static const int64_t only_vd[] = {0, 1};
+    at(out, "data_bad.mkv");
+    h = pion_ffmpeg_remux_open(out, (int64_t)strlen(out), "", 0, PION_FFMPEG_COPY_ONLY, only_vd, 2, 0);
+    CHECK(h > 0);
+    EQ(add(h, gpmd_mp4, 0, PION_FFMPEG_UNKNOWN, &actual), PION_FFMPEG_E_CONTAINER);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+
+    at(out, "data_bad_tc.mp4");
+    h = pion_ffmpeg_remux_open(out, (int64_t)strlen(out), "", 0, PION_FFMPEG_COPY_ONLY, only_vd, 2, 0);
+    CHECK(h > 0);
+    EQ(add(h, tc_mov, 0, PION_FFMPEG_UNKNOWN, &actual), PION_FFMPEG_E_CONTAINER);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+
+    at(out, "data_bad_klv.mp4");
+    h = pion_ffmpeg_remux_open(out, (int64_t)strlen(out), "", 0, PION_FFMPEG_COPY_ONLY, only_vd, 2, 0);
+    CHECK(h > 0);
+    EQ(add(h, klv_ts, 0, PION_FFMPEG_UNKNOWN, &actual), PION_FFMPEG_E_CONTAINER);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+
+    // 4. Trimming (end_us) cuts data packets; joining two clips concatenates data; mismatched codec_tag is refused.
+    h = remuxer(at(out, "data_trim.mp4"), PION_FFMPEG_COPY_ALL);
+    EQ(pion_ffmpeg_remux_copy_unknown(h), 0);
+    EQ(add(h, gpmd_mp4, 0, 350000, &actual), 0);
+    EQ(run(h), 0);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    EQ(count_data_packets(out, 1, NULL, 0, NULL), 2);
+
+    h = remuxer(at(out, "data_join.mp4"), PION_FFMPEG_COPY_ALL);
+    EQ(pion_ffmpeg_remux_copy_unknown(h), 0);
+    EQ(add(h, gpmd_mp4, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    EQ(add(h, gpmd_mp4, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    EQ(run(h), 0);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    EQ(count_data_packets(out, 1, NULL, 0, NULL), 8);
+
+    h = remuxer(at(out, "data_mismatch.mov"), PION_FFMPEG_COPY_ALL);
+    EQ(pion_ffmpeg_remux_copy_unknown(h), 0);
+    EQ(add(h, gpmd_mov, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    EQ(add(h, mebx_mov, 0, PION_FFMPEG_UNKNOWN, &actual), PION_FFMPEG_E_JOIN_CODEC);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+
+    // 5. Explicit Track data stream muxed beside video + bsf on data stream.
+    h = remuxer(at(out, "data_track.mp4"), PION_FFMPEG_COPY_VIDEO);
+    static const char bsf_d[] = "d\0null";
+    EQ(pion_ffmpeg_remux_bsf(h, bsf_d, (int64_t)sizeof(bsf_d), 1), 0);
+    EQ(add(h, gpmd_mp4, 0, PION_FFMPEG_UNKNOWN, &actual), 0);
+    EQ(pion_ffmpeg_remux_track(h, gpmd_mp4, (int64_t)strlen(gpmd_mp4), NULL, 0, 1, 0, NULL, 0, 0), 0);
+    EQ(run(h), 0);
+    EQ(pion_ffmpeg_remux_close(h), 0);
+    EQ(count_data_packets(out, 1, first, sizeof(first), &flen), 4);
+    CHECK(flen >= 6 && memcmp(first, "DAT00_", 6) == 0);
+
+    // 6. Bad handle check.
+    EQ(pion_ffmpeg_remux_copy_unknown(0), PION_FFMPEG_E_BAD_HANDLE);
+
+    static const char *const made[] = {
+        "data_gpmd.mp4", "data_gpmd.mov", "data_mebx.mov", "data_klv.ts",   "data_tc.mov",
+        "data_def.mp4",  "data_out.mp4",  "data_out_tc.mov", "data_out_klv.ts", "data_skip.mkv",
+        "data_only.mp4", "data_trim.mp4", "data_join.mp4", "data_track.mp4",
+    };
+    for (size_t i = 0; i < sizeof(made) / sizeof(made[0]); i++) {
+        CHECK(unlink(at(out, made[i])) == 0);
+    }
+    printf("ok remux data streams\n");
+}

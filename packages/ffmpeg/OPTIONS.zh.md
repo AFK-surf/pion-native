@@ -53,11 +53,11 @@
 | `-vn` | 不要画面 | `ffmpeg::transcode("in.mp4", "out.m4a", map=["0:a"])` | 能，比过 |
 | `-an` | 不要声音 | `ffmpeg::transcode("in.mp4", "out.mp4", map=["0:v"])` | 能，比过 |
 | `-sn` | 不要字幕 | 写出要的就行：`map=["0:v", "0:a:0"]` | 能，比过 |
-| `-dn` | 不要其他数据流 | 本来就不带 | 用不着 |
-| `-ignore_unknown` | 跳过不认识的流 | 本来就跳过 | 用不着 |
-| `-copy_unknown` | 把不认识的流也原样带上 | 数据流一律不带 | 还不能（先不做） |
-| `-dcodec` | 数据流的 `-c` | 同 `-copy_unknown`；[`PacketReader`](API.md#packetreader) 能读出里面的字节 | 还不能（先不做） |
-| `-dframes` | 数据流的 `-frames` | 同 `-copy_unknown` | 还不能（先不做） |
+| `-dn` | 不要其他数据流 | 默认不带，除非设 `copy_unknown=true` 或在 [`Streams::Only`](API.md#streams) 里点名 | 用不着 |
+| `-ignore_unknown` | 跳过不认识的流 | 默认跳过，除非设 `copy_unknown=true` | 用不着 |
+| `-copy_unknown` | 把不认识的流也原样带上 | `ffmpeg::remux("out.mov", [ffmpeg::clip("data.mov")], copy_unknown=true)`（指定某条流则用 `streams=ffmpeg::Streams::Only([0, 1])`） | 能，比过 |
+| `-dcodec` | 数据流的 `-c` | 直拷同 `-copy_unknown`（[`remux`](API.md#remux) 里用 `copy_unknown=true` 或 `streams=ffmpeg::Streams::Only([0, 1])`）；[`PacketReader`](API.md#packetreader) 能读出里面的字节 | 能，比过 |
+| `-dframes` | 数据流的 `-frames` | `ffmpeg::Clip::{ ..ffmpeg::clip("data.mov"), end_us: Some(1000000L) }` 配 [`remux`](API.md#remux) 的 `copy_unknown=true`（按时间截，不是按包数） | 能 |
 | `-discard` | 让它读的时候就丢掉一部分帧，比如只留关键帧 | 只有 [`Reader`](API.md#readerset_video_discard) 有，而且只能丢没人参考的帧 | 还不能（先不做） |
 | `-program` | 在传输流里编出一个节目 | 所有流都在同一个节目里 | 还不能（先不做） |
 | `-stream_group` 7.1 起 | 把几路流编成一组（拼图、分层的声音） | 只有 HEIF 拼图和 IAMF 用得到 | 还不能（先不做） |

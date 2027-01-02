@@ -269,8 +269,8 @@ static int outlet_pb(outlet_t *o, AVFormatContext *fmt, int has_video) {
     o->has_video = has_video;
     for (unsigned i = 0; i < fmt->nb_streams; i++) {
         const AVStream *st = fmt->streams[i];
-        if (st->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE) {
-            fmt->max_interleave_delta = 1000000; // FFmpeg waits 10 s for the next cue, and holds all the rest until then
+        if (st->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE || is_data_type(st->codecpar->codec_type)) {
+            fmt->max_interleave_delta = 1000000; // FFmpeg waits 10 s for the next cue or data packet, and holds all the rest until then
         }
         if (av_match_name(fmt->oformat->name, "matroska,webm") && st->codecpar->codec_id == AV_CODEC_ID_AAC &&
             st->codecpar->extradata_size == 0) {

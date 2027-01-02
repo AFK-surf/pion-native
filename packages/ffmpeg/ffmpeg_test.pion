@@ -2791,3 +2791,90 @@ test "copy: Matroska CFR join, PNG video, VFR, and SubRip" {
     clean(sd, ["sa.mkv", "sb.mkv", "sr.mkv", "so.mkv"])
   }
 }
+
+test "remux copy_unknown and Streams::Only preserve data streams" {
+  let dir = tmp_dir()
+  let src = dir + "/data_in.mov"
+  let out_def = dir + "/data_def.ts"
+  let out_ts = dir + "/data_copy.ts"
+  let out_mov = dir + "/data_only.mov"
+  let out_mkv = dir + "/data_bad.mkv"
+  let out_kc = dir + "/data_kc.ts"
+  let vc = VideoConfig::{ ..video_config(64, 48, 25), encoder: "mpeg4", bit_rate: 400000L }
+  let meta = Metadata::{ ..metadata(), tags: [("timecode", "01:00:00:00")] }
+  let w = ok_or_panic(Writer::open(src, WriterConfig::{ ..writer_config(), video: Some(vc), metadata: meta }), "open mov tc")
+  let frame = Bytes::new(64 * 48 * 4)
+  for _ in 0..<15 {
+    ok_or_panic(w.write_video(frame), "write mov tc")
+  }
+  ok_or_panic(w.finish(), "finish mov tc")
+  ok_or_panic(w.close(), "close mov tc")
+
+  let src_info = ok_or_panic(probe(src), "probe mov tc")
+  expect(src_info.streams.length() == 2, "mov has video + tmcd")
+  expect(src_info.streams[1].kind == StreamKind::Other, "stream 1 is data")
+  expect(src_info.streams[1].codec_tag == "tmcd", "stream 1 tag is tmcd")
+
+  // Default copy_unknown=false skips data streams.
+  let _ = ok_or_panic(remux(out_def, [clip(src)]), "remux default")
+  expect(ok_or_panic(probe(out_def), "probe default").streams.length() == 1, "default skips data stream")
+
+  // copy_unknown=true copies data stream into MPEG-TS and keeps packet bytes readable.
+  let _ = ok_or_panic(remux(out_ts, [clip(src)], copy_unknown=true), "remux copy_unknown ts")
+  let ts_info = ok_or_panic(probe(out_ts), "probe ts")
+  expect(ts_info.streams.length() == 2, "ts has 2 streams")
+  expect(ts_info.streams[1].kind == StreamKind::Other, "ts stream 1 is data")
+  let pr = ok_or_panic(PacketReader::open(Source::File(out_ts), stream=Some(1), data=true), "open packet reader")
+  let mut data_pkts = 0
+  while ok_or_panic(pr.next(), "next data pkt") is Some(p) {
+    expect(p.data.length() > 0, "data packet non-empty")
+    data_pkts = data_pkts + 1
+  }
+  ok_or_panic(pr.close(), "close packet reader")
+  expect(data_pkts >= 1, "copied at least one data packet")
+
+  // Streams::Only copies listed data stream without copy_unknown, and rejects containers that cannot hold it.
+  let _ = ok_or_panic(remux(out_mov, [clip(src)], streams=Streams::Only([0, 1])), "remux only mov")
+  let mov_info = ok_or_panic(probe(out_mov), "probe only mov")
+  expect(mov_info.streams.length() == 2 && mov_info.streams[1].codec_tag == "tmcd", "mov keeps single tmcd stream")
+  expect_err(remux(out_mkv, [clip(src)], streams=Streams::Only([0, 1])), FfmpegError::Other(COPY_CONTAINER), "mkv refuses data")
+
+  // remux_keep_cut and Remuxer::create_outlet also propagate copy_unknown.
+  let saved = ok_or_panic(remux_keep_cut(out_kc, [clip(src)], copy_unknown=true), "remux_keep_cut copy_unknown")
+  expect(!saved.cut && ok_or_panic(probe(out_kc), "probe kc").streams.length() == 2, "keep_cut copies data")
+
+  let outlet = ok_or_panic(Outlet::new(), "new outlet")
+  let r = ok_or_panic(Remuxer::create_outlet(outlet, [clip(src)], "mpegts", copy_unknown=true), "create_outlet copy_unknown")
+  let chunks : Array[Bytes] = []
+  let mut done = false
+  while !done {
+    let p = ok_or_panic(r.step(budget_ms=50), "outlet step")
+    done = p.done
+    while ok_or_panic(outlet.next(timeout_ms=Some(0L)), "outlet next") is Taken::Piece(piece) {
+      chunks.push(piece.data)
+    }
+  }
+  ok_or_panic(r.close(), "close outlet remuxer")
+  while ok_or_panic(outlet.next(timeout_ms=Some(0L)), "outlet drain") is Taken::Piece(piece) {
+    chunks.push(piece.data)
+  }
+  ok_or_panic(outlet.close(), "close outlet")
+  let mut total = 0
+  for c in chunks {
+    total = total + c.length()
+  }
+  let buf = Bytes::new(total)
+  let mut off = 0
+  for c in chunks {
+    for i in 0..<c.length() {
+      buf[off + i] = c[i]
+    }
+    off = off + c.length()
+  }
+  let rd = ok_or_panic(Reader::open_bytes(buf, read_options()), "open outlet ts")
+  let out_info = ok_or_panic(rd.info(), "info outlet ts")
+  ok_or_panic(rd.close(), "close outlet rd")
+  expect(out_info.streams.length() == 2 && out_info.streams[1].kind == StreamKind::Other, "outlet ts keeps data stream")
+
+  clean(dir, ["data_in.mov", "data_def.ts", "data_copy.ts", "data_only.mov", "data_bad.mkv", "data_kc.ts"])
+}

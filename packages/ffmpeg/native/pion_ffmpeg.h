@@ -748,6 +748,9 @@ int32_t pion_ffmpeg_remux_extras(int64_t h, void *extras);
 // An input or track that breaks off (PION_FFMPEG_E_INPUT_CUT from `remux_add` or `remux_step`, and nothing is written) is
 // copied up to its last whole packet instead. Before the first input; not for an address.
 int32_t pion_ffmpeg_remux_keep_cut(int64_t h);
+// With COPY_ALL, also copies streams of data or an unknown kind where the output container takes them (as subtitles).
+// With COPY_ONLY, listed data/unknown streams are copied either way. Before the first input.
+int32_t pion_ffmpeg_remux_copy_unknown(int64_t h);
 // 1: with `keep_cut`, one of them did. Known once `remux_step` says 0.
 int32_t pion_ffmpeg_remux_was_cut(int64_t h);
 // Creates a temporary file beside the output and writes the header. No input can be added after it.

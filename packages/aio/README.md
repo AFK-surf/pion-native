@@ -189,6 +189,36 @@ that had to wait go out together, in one call to the system, so it is also faste
 
 The middle one of 6 machines of GitHub with 4 cores, Linux 6.8 and 7.0, `aio` 0.15.10, `bench/send.c`.
 
+**Or one task sends for all others**, as in a server with many requests under way on each connection. They put theirs into a
+channel, with `out.send(b.to_imm())`. It waits for the first one, takes along all that lie behind that, and sends them in one
+call:
+
+```pion
+/// Sends what other tasks put into `out`, and in one call all that has come by then.
+pub fn sends_for_all(io : aio::Io, c : aio::Conn, out : Channel[ImmBytes]) -> Result[Unit, aio::IoError] {
+  while out.recv() is Some(first) {
+    let all = [first]
+    let _ = out.try_drain(all, 100)
+    let mut size = 0
+    for m in all {
+      size = size + m.length()
+    }
+    let one = Bytes::new(size)
+    let mut at = 0
+    for m in all {
+      m.blit_to(one, 0, at, m.length())
+      at = at + m.length()
+    }
+    io.send(c, one)?
+  }
+  Ok(())
+}
+```
+
+With 64 requests under way on each of 16 connections, a server answered 1.8 to 1.9 times as many in a second as when each task
+sent its own answer. One that sends each message by itself is what to avoid: then it was less than half as many. (The middle one
+of 4 machines of GitHub, Linux 6.8 and 7.0, one and two cores, 200 bytes each.)
+
 ## Files by name
 
 ```pion

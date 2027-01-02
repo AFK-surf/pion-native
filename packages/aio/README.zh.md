@@ -155,6 +155,32 @@ let sizes = io.all(files, fn(f) { io.size(f) })?
 
 6 台 GitHub 的 4 核机器（Linux 6.8 和 7.0）的中位数，用的是 `aio` 0.15.10，程序是 `bench/send.c`。
 
+**也可以由一个任务替大家发**，比如每条连接上同时有很多请求的服务器。大家用 `out.send(b.to_imm())` 把消息放进一个 `Channel`；它等到第一条，把后面排着的都拿上，一次 `send` 发走：
+
+```pion
+/// Sends what other tasks put into `out`, and in one call all that has come by then.
+pub fn sends_for_all(io : aio::Io, c : aio::Conn, out : Channel[ImmBytes]) -> Result[Unit, aio::IoError] {
+  while out.recv() is Some(first) {
+    let all = [first]
+    let _ = out.try_drain(all, 100)
+    let mut size = 0
+    for m in all {
+      size = size + m.length()
+    }
+    let one = Bytes::new(size)
+    let mut at = 0
+    for m in all {
+      m.blit_to(one, 0, at, m.length())
+      at = at + m.length()
+    }
+    io.send(c, one)?
+  }
+  Ok(())
+}
+```
+
+16 条连接、每条上同时有 64 个请求时，这样每秒答的是各发各的 1.8 到 1.9 倍。要避免的是让它一条消息一次 `send`：那样还不到各发各的一半。（4 台 GitHub 机器的中位数，Linux 6.8 和 7.0，一个核和两个核，每条 200 字节。）
+
 ## 按名字操作文件
 
 ```pion

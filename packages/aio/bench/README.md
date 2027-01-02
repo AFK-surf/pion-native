@@ -126,6 +126,15 @@ the most got done.
 | `mutex`, `lock` | wants the one `Mutex` or `aio::Lock` that they all have, and computes while it has it | that of each, for the lock |
 | `pool` | wants one of a few values in a queue, computes and puts it back | that of each, for a value |
 | `room` | wants room in a queue for a few, computes and takes one out | that of each, for room |
+| `ask` | asks over the one connection that they all share. At its other end a task for each question computes and answers | that of each, for its answer |
+| `box` | the same, but at each end one task sends for all others: they leave what they have in a list | the same |
+
+`ask` and `box` stand for all that has many requests under way on one connection, on both sides of it: HTTP/2, an RPC protocol, the client of a database. Either each task sends by itself or one
+sends for all, and what decides about both is how often the system is asked to send: all that many tasks have at the same time can go in one call, or in one for each. So for these two ways
+`compare.py` prints that too (`sends for a piece`; each piece has a question and an answer, and a single one under way takes 2). It hardly depends on the machine. A row is in bold there if a
+version asks more than twice as often as the first one, and the exit code is 1 if it does by the middle of all rows of a way with as many cores. All other ways here have no connection, and
+`load.c` and `http-arena` have one task for each: so nobody saw it when each message went by itself, twice, and half to a tenth as much got done. A version from before there were these two needs
+this `fair` in its `bench`.
 
 `compare.py` goes through pieces of 1 µs to 10 ms, 1, 2 and 4 cores and up to 32 tasks for each core, with each version, and with a thread for each task as well. In bold is where
 somebody waited for more than 0.1 s, and for more than twice as long as with threads. A row where a run failed says so and does not count for that version, and the exit code is 1 then. With
@@ -137,6 +146,7 @@ half as long, that second time in 55 of 360 rows of a single round, and in 5 of 
 pionc build --release -o /tmp/old OLD/packages/aio/bench/fair
 pionc build --release -o /tmp/new NEW/packages/aio/bench/fair
 python3 fair/compare.py 200 recv,mutex old=/tmp/old new=/tmp/new again=/tmp/old   # two rounds, some 4 minutes
+python3 fair/compare.py 200 ask,box old=/tmp/old new=/tmp/new again=/tmp/old      # many tasks on one connection: the exit code says whether what they send still goes together
 ```
 
 ## A call made with a lock

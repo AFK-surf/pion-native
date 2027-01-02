@@ -159,7 +159,7 @@ static void things_forked(void) {
       if (kind == K_FILE) continue;
       share(s);
       line_forked(s);
-      s->asked = 0; /* a task that is not here had the turn to ask for all (`turn_wait`) */
+      if (kind == K_LISTENER) s->asked = 0; /* a task that is not here had the turn to ask for all (`turn_wait`) */
     }
     if (over) continue;
     if (kind == K_IO) io_here(s->p);

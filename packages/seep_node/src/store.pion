@@ -681,6 +681,52 @@ pub fn NodeStore::persist_chunk(
   }, sq_err)
 }
 
+///| Check whether a persisted chunk exists in `stages` without reading its payload blob.
+pub fn NodeStore::has_chunk(
+  self : NodeStore,
+  group_id : Bytes,
+  digest : Bytes,
+  chunk_index : Int,
+) -> Result[Bool, NodeError] {
+  let stmt = sq(self.db.prepare(
+    "SELECT 1 FROM stages WHERE group_id = ? AND digest = ? AND chunk_index = ? LIMIT 1;"
+  ))?
+  let params = sqlite::Params::new()
+  .push_blob(group_id.as_view())
+  .push_blob(digest.as_view())
+  .push_int64(chunk_index.to_int64())
+  let rows = stmt.query_all_binary(params=params)
+  let _ = stmt.finalize()
+  Ok(sq(rows)?.rows() > 0)
+}
+
+///| Return the sorted list of chunk indices persisted in `stages` for `(group_id, digest)`.
+pub fn NodeStore::stage_chunk_indices(
+  self : NodeStore,
+  group_id : Bytes,
+  digest : Bytes,
+) -> Result[Array[Int], NodeError] {
+  let stmt = sq(self.db.prepare(
+    "SELECT chunk_index FROM stages WHERE group_id = ? AND digest = ? ORDER BY chunk_index ASC;"
+  ))?
+  let params = sqlite::Params::new()
+  .push_blob(group_id.as_view())
+  .push_blob(digest.as_view())
+  let rows_res = stmt.query_all_binary(params=params)
+  let _ = stmt.finalize()
+  let rows = sq(rows_res)?
+  let out : Array[Int] = []
+  let n = rows.rows()
+  let mut i = 0
+  while i < n {
+    if rows.int64(i, 0) is Some(idx) {
+      out.push(idx.to_int())
+    }
+    i = i + 1
+  }
+  Ok(out)
+}
+
 ///| Read a persisted chunk from `stages`.
 ///| `file_offset` is the chunk's byte offset in the blob; each row in `stages` holds the full chunk.
 pub fn NodeStore::read_chunk(

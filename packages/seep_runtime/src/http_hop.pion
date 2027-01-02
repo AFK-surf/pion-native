@@ -166,6 +166,7 @@ struct HttpTrafficCounters {
 pub struct HttpHop {
   priv policy : HttpHopPolicy
   priv pool : Map[String, PooledConn]
+  priv pool_validated_hosts : Map[String, Array[String]]
   priv mut connections_opened : Int
   priv mut requests_sent : Int
   priv mut resolver : Option[(String) -> Result[Array[String], String]]
@@ -182,6 +183,7 @@ pub fn HttpHop::new(policy : HttpHopPolicy) -> HttpHop {
   HttpHop::{
     policy: policy,
     pool: Map::new(),
+    pool_validated_hosts: Map::new(),
     connections_opened: 0,
     requests_sent: 0,
     resolver: None,
@@ -198,6 +200,17 @@ pub fn HttpHop::new(policy : HttpHopPolicy) -> HttpHop {
   }
 }
 
+fn HttpHop::invalidate_pool_for_policy_change(self : HttpHop) -> Unit {
+  for key in self.pool.keys() {
+    if self.pool.get(key) is Some(pc) {
+      pc.peer_closed = true
+    }
+  }
+  for key in self.pool_validated_hosts.keys() {
+    self.pool_validated_hosts.remove(key)
+  }
+}
+
 ///| Attach an optional host resolver used before connecting to pin the exact dialed IP
 ///| (eliminating DNS-rebinding TOCTOU while preserving original hostname for TLS SNI and `Host`).
 pub fn HttpHop::with_resolver(
@@ -205,12 +218,14 @@ pub fn HttpHop::with_resolver(
   resolver : (String) -> Result[Array[String], String],
 ) -> HttpHop {
   self.resolver = Some(resolver)
+  self.invalidate_pool_for_policy_change()
   self
 }
 
 ///| Override the `WssTrustMode` used when dialing a resolver-pinned HTTPS IP via pure Pion `tls13`.
 pub fn HttpHop::with_tls_trust(self : HttpHop, trust : WssTrustMode) -> HttpHop {
   self.tls_trust = trust
+  self.invalidate_pool_for_policy_change()
   self
 }
 
@@ -279,6 +294,9 @@ pub fn HttpHop::close(self : HttpHop, w : World) -> Unit {
       None => ()
     }
     self.pool.remove(key)
+  }
+  for key in self.pool_validated_hosts.keys() {
+    self.pool_validated_hosts.remove(key)
   }
 }
 
@@ -566,20 +584,22 @@ fn tls_trust_binds_host(trust : WssTrustMode, host : String) -> Bool {
   }
 }
 
-fn parse_and_check_target(
-  raw_url : String,
-  policy : HttpHopPolicy,
-  resolver : Option[(String) -> Result[Array[String], String]],
-) -> Result[ParsedTarget, RuntimeError] {
-  parse_and_check_target_with_trust(raw_url, policy, resolver, WssTrustMode::WebPki)
+struct ParsedUrlBase {
+  scheme : String
+  raw_host : String
+  host : String
+  host_header : String
+  port : Int
+  request_target : String
+  pool_key : String
+  origin : String
 }
 
-fn parse_and_check_target_with_trust(
+fn parse_target_url_and_policy(
   raw_url : String,
   policy : HttpHopPolicy,
-  resolver : Option[(String) -> Result[Array[String], String]],
-  tls_trust : WssTrustMode,
-) -> Result[ParsedTarget, RuntimeError] {
+  has_resolver : Bool,
+) -> Result[ParsedUrlBase, RuntimeError] {
   let parsed = match url::Url::parse(raw_url) {
     Ok(u) => u
     Err(e) => return Err(RuntimeError::InvalidConfig("invalid url: " + e.to_string()))
@@ -600,61 +620,15 @@ fn parse_and_check_target_with_trust(
   } else {
     raw_host
   }
-  let mut connect_hosts = [host_for_connect]
-  let mut prefer_fake_v4 = false
   if !policy.allow_private_net && is_private_or_special_host(raw_host) {
     return Err(RuntimeError::SsrfBlocked("private/special host blocked: " + raw_host))
   }
-  match resolver {
-    Some(resolve_fn) => {
-      let ips = match resolve_fn(host_for_connect) {
-        Ok(list) => list
-        Err(msg) => return Err(RuntimeError::Network("dns resolve failed: " + msg))
-      }
-      if ips.length() == 0 {
-        return Err(RuntimeError::Network("dns resolve returned no addresses"))
-      }
-      let can_use_fake_ip = scheme == "https" &&
-      policy.verify_tls &&
-      !is_ip_literal(host_for_connect) &&
-      tls_trust_binds_host(tls_trust, host_for_connect)
-      let mut has_public = false
-      let mut has_fake = false
-      for host in ips {
-        guard netaddr::IpAddr::parse(host) is Some(ip) else {
-          return Err(RuntimeError::InvalidConfig("resolver must return numeric IP literals"))
-        }
-        if policy.allow_private_net { continue }
-        if !is_private_or_special_host(host) {
-          has_public = true
-        } else if can_use_fake_ip && (is_fake_ip_v4(ip) || is_fake_ip_v6(ip)) {
-          has_fake = true
-          prefer_fake_v4 = prefer_fake_v4 || is_fake_ip_v4(ip)
-        } else {
-          return Err(
-            RuntimeError::SsrfBlocked(
-              "dns rebinding blocked: " + raw_host + " resolved to private/special IP " + host,
-            ),
-          )
-        }
-      }
-      if has_fake && has_public {
-        return Err(
-          RuntimeError::SsrfBlocked(
-            "dns rebinding blocked: " + raw_host + " resolved to mixed public and fake-IP addresses",
-          ),
-        )
-      }
-      connect_hosts = interleave_connect_hosts(ips, !prefer_fake_v4 && is_ipv6_literal(ips[0]))
-    }
-    None =>
-    if !policy.allow_private_net && !is_ip_literal(host_for_connect) {
-      return Err(
-        RuntimeError::InvalidConfig(
-          "strict_public policy requires HttpHop::with_resolver(...) for hostnames to prevent DNS rebinding",
-        ),
-      )
-    }
+  if !has_resolver && !policy.allow_private_net && !is_ip_literal(host_for_connect) {
+    return Err(
+      RuntimeError::InvalidConfig(
+        "strict_public policy requires HttpHop::with_resolver(...) for hostnames to prevent DNS rebinding",
+      ),
+    )
   }
   let default_port = if scheme == "https" { 443 } else { 80 }
   let port = match parsed.port() {
@@ -677,12 +651,10 @@ fn parse_and_check_target_with_trust(
   }
   let origin = scheme + "://" + raw_host + ":" + port.to_string()
   Ok(
-    ParsedTarget::{
+    ParsedUrlBase::{
       scheme: scheme,
+      raw_host: raw_host,
       host: host_for_connect,
-      connect_host: connect_hosts[0],
-      connect_hosts: connect_hosts,
-      prefer_fake_v4: prefer_fake_v4,
       host_header: host_header,
       port: port,
       request_target: req_target,
@@ -690,6 +662,112 @@ fn parse_and_check_target_with_trust(
       origin: origin,
     },
   )
+}
+
+fn resolve_target_ips(
+  base : ParsedUrlBase,
+  policy : HttpHopPolicy,
+  resolver : Option[(String) -> Result[Array[String], String]],
+  tls_trust : WssTrustMode,
+) -> Result[ParsedTarget, RuntimeError] {
+  let mut connect_hosts = [base.host]
+  let mut prefer_fake_v4 = false
+  match resolver {
+    Some(resolve_fn) => {
+      let ips = match resolve_fn(base.host) {
+        Ok(list) => list
+        Err(msg) => return Err(RuntimeError::Network("dns resolve failed: " + msg))
+      }
+      if ips.length() == 0 {
+        return Err(RuntimeError::Network("dns resolve returned no addresses"))
+      }
+      let can_use_fake_ip = base.scheme == "https" &&
+      policy.verify_tls &&
+      !is_ip_literal(base.host) &&
+      tls_trust_binds_host(tls_trust, base.host)
+      let mut has_public = false
+      let mut has_fake = false
+      for host in ips {
+        guard netaddr::IpAddr::parse(host) is Some(ip) else {
+          return Err(RuntimeError::InvalidConfig("resolver must return numeric IP literals"))
+        }
+        if policy.allow_private_net { continue }
+        if !is_private_or_special_host(host) {
+          has_public = true
+        } else if can_use_fake_ip && (is_fake_ip_v4(ip) || is_fake_ip_v6(ip)) {
+          has_fake = true
+          prefer_fake_v4 = prefer_fake_v4 || is_fake_ip_v4(ip)
+        } else {
+          return Err(
+            RuntimeError::SsrfBlocked(
+              "dns rebinding blocked: " + base.raw_host + " resolved to private/special IP " + host,
+            ),
+          )
+        }
+      }
+      if has_fake && has_public {
+        return Err(
+          RuntimeError::SsrfBlocked(
+            "dns rebinding blocked: " + base.raw_host + " resolved to mixed public and fake-IP addresses",
+          ),
+        )
+      }
+      connect_hosts = interleave_connect_hosts(ips, !prefer_fake_v4 && is_ipv6_literal(ips[0]))
+    }
+    None =>
+    if !policy.allow_private_net && !is_ip_literal(base.host) {
+      return Err(
+        RuntimeError::InvalidConfig(
+          "strict_public policy requires HttpHop::with_resolver(...) for hostnames to prevent DNS rebinding",
+        ),
+      )
+    }
+  }
+  Ok(
+    ParsedTarget::{
+      scheme: base.scheme,
+      host: base.host,
+      connect_host: connect_hosts[0],
+      connect_hosts: connect_hosts,
+      prefer_fake_v4: prefer_fake_v4,
+      host_header: base.host_header,
+      port: base.port,
+      request_target: base.request_target,
+      pool_key: base.pool_key,
+      origin: base.origin,
+    },
+  )
+}
+
+fn parsed_base_from_target(target : ParsedTarget) -> ParsedUrlBase {
+  ParsedUrlBase::{
+    scheme: target.scheme,
+    raw_host: if is_ipv6_literal(target.host) { "[" + target.host + "]" } else { target.host },
+    host: target.host,
+    host_header: target.host_header,
+    port: target.port,
+    request_target: target.request_target,
+    pool_key: target.pool_key,
+    origin: target.origin,
+  }
+}
+
+fn parse_and_check_target(
+  raw_url : String,
+  policy : HttpHopPolicy,
+  resolver : Option[(String) -> Result[Array[String], String]],
+) -> Result[ParsedTarget, RuntimeError] {
+  parse_and_check_target_with_trust(raw_url, policy, resolver, WssTrustMode::WebPki)
+}
+
+fn parse_and_check_target_with_trust(
+  raw_url : String,
+  policy : HttpHopPolicy,
+  resolver : Option[(String) -> Result[Array[String], String]],
+  tls_trust : WssTrustMode,
+) -> Result[ParsedTarget, RuntimeError] {
+  let base = parse_target_url_and_policy(raw_url, policy, resolver.is_some())?
+  resolve_target_ips(base, policy, resolver, tls_trust)
 }
 
 fn contains_crlf(s : String) -> Bool {
@@ -706,11 +784,12 @@ fn contains_crlf(s : String) -> Bool {
 
 fn build_http11_head_bytes(
   method : String,
-  target : ParsedTarget,
+  request_target : String,
+  host_header : String,
   headers : Array[(String, String)],
   body_len : Int64,
 ) -> Result[Bytes, RuntimeError] {
-  if contains_crlf(method) || contains_crlf(target.request_target) || contains_crlf(target.host_header) {
+  if contains_crlf(method) || contains_crlf(request_target) || contains_crlf(host_header) {
     return Err(RuntimeError::InvalidConfig("CRLF injection in request line"))
   }
   if body_len < 0L {
@@ -719,7 +798,7 @@ fn build_http11_head_bytes(
   let sb = StringBuilder::with_capacity(256)
   sb.write_string(method)
   sb.write_byte(b' ')
-  sb.write_string(target.request_target)
+  sb.write_string(request_target)
   sb.write_string(" HTTP/1.1\r\n")
   let mut has_host = false
   let mut has_conn = false
@@ -748,7 +827,7 @@ fn build_http11_head_bytes(
   }
   if !has_host {
     sb.write_string("Host: ")
-    sb.write_string(target.host_header)
+    sb.write_string(host_header)
     sb.write_string("\r\n")
   }
   if !has_conn {
@@ -1770,27 +1849,29 @@ fn request_wants_close(headers : Array[(String, String)]) -> Bool {
   false
 }
 
+fn is_pooled_conn_alive(w : World, existing : PooledConn) -> Bool {
+  let idle_ms = monotonic_ms() - existing.last_used_ms
+  if existing.peer_closed || existing.leftover.length() > 0 || idle_ms > http_pool_idle_ttl_ms {
+    return false
+  }
+  match existing.conn {
+    Plain(fd) => is_fd_idle_clean(w, fd)
+    PinnedTls13(fd, _) => is_fd_idle_clean(w, fd)
+    Secure(_) => true
+  }
+}
+
 fn HttpHop::take_pooled_conn(
   self : HttpHop,
   w : World,
   target : ParsedTarget,
 ) -> Result[(PooledConn, Bool), RuntimeError] {
+  self.pool_validated_hosts.remove(target.pool_key)
   match self.pool.get(target.pool_key) {
     Some(existing) => {
       self.pool.remove(target.pool_key)
-      let idle_ms = monotonic_ms() - existing.last_used_ms
-      let stale = if existing.peer_closed ||
-      existing.leftover.length() > 0 ||
-      !target.connect_hosts.contains(existing.connect_host) ||
-      idle_ms > http_pool_idle_ttl_ms {
-        true
-      } else {
-        match existing.conn {
-          Plain(fd) => !is_fd_idle_clean(w, fd)
-          PinnedTls13(fd, _) => !is_fd_idle_clean(w, fd)
-          Secure(_) => false
-        }
-      }
+      let stale = !is_pooled_conn_alive(w, existing) ||
+      !target.connect_hosts.contains(existing.connect_host)
       if stale {
         close_transport(w, existing.conn)
         let fresh = self.open_connection(w, target)?
@@ -1802,6 +1883,79 @@ fn HttpHop::take_pooled_conn(
     None => {
       let fresh = self.open_connection(w, target)?
       Ok((fresh, false))
+    }
+  }
+}
+
+///| Acquire a connection for `base`.
+///| When `pre_resolved` is `None` and a live, previously SSRF-validated Keep-Alive socket is
+///| already pooled for `base.pool_key`, reuse it directly without re-invoking `resolve_fn`.
+///| Any fresh dial, reconnect/eviction, policy/resolver/trust change, or redirect hop runs full
+///| DNS resolution and SSRF validation.
+fn HttpHop::acquire_conn(
+  self : HttpHop,
+  w : World,
+  base : ParsedUrlBase,
+  pre_resolved : Option[ParsedTarget],
+) -> Result[(PooledConn, ParsedTarget, Bool), RuntimeError] {
+  match pre_resolved {
+    Some(target) => {
+      let (pc, reused) = self.take_pooled_conn(w, target)?
+      Ok((pc, target, reused))
+    }
+    None =>
+    match self.pool.get(base.pool_key) {
+      Some(existing) => {
+        self.pool.remove(base.pool_key)
+        let valid_hosts_opt = self.pool_validated_hosts.get(base.pool_key)
+        self.pool_validated_hosts.remove(base.pool_key)
+        let alive = is_pooled_conn_alive(w, existing)
+        if alive {
+          match valid_hosts_opt {
+            Some(valid_hosts) if valid_hosts.contains(existing.connect_host) => {
+              let reused_target = ParsedTarget::{
+                scheme: base.scheme,
+                host: base.host,
+                connect_host: existing.connect_host,
+                connect_hosts: valid_hosts,
+                prefer_fake_v4: false,
+                host_header: base.host_header,
+                port: base.port,
+                request_target: base.request_target,
+                pool_key: base.pool_key,
+                origin: base.origin,
+              }
+              return Ok((existing, reused_target, true))
+            }
+            None => {
+              let target = match resolve_target_ips(base, self.policy, self.resolver, self.tls_trust) {
+                Ok(t) => t
+                Err(e) => {
+                  close_transport(w, existing.conn)
+                  return Err(e)
+                }
+              }
+              if target.connect_hosts.contains(existing.connect_host) {
+                return Ok((existing, target, true))
+              }
+              close_transport(w, existing.conn)
+              let fresh = self.open_connection(w, target)?
+              return Ok((fresh, target, false))
+            }
+            _ => ()
+          }
+        }
+        close_transport(w, existing.conn)
+        let target = resolve_target_ips(base, self.policy, self.resolver, self.tls_trust)?
+        let fresh = self.open_connection(w, target)?
+        Ok((fresh, target, false))
+      }
+      None => {
+        self.pool_validated_hosts.remove(base.pool_key)
+        let target = resolve_target_ips(base, self.policy, self.resolver, self.tls_trust)?
+        let fresh = self.open_connection(w, target)?
+        Ok((fresh, target, false))
+      }
     }
   }
 }
@@ -1824,7 +1978,21 @@ fn HttpHop::return_pooled_conn(
     pc.last_used_ms = monotonic_ms()
     self.pool.set(pool_key, pc)
   } else {
+    self.pool_validated_hosts.remove(pool_key)
     close_transport(w, pc.conn)
+  }
+}
+
+fn HttpHop::return_validated_pooled_conn(
+  self : HttpHop,
+  w : World,
+  target : ParsedTarget,
+  pc : PooledConn,
+  keep_alive : Bool,
+) -> Unit {
+  self.return_pooled_conn(w, target.pool_key, pc, keep_alive)
+  if keep_alive && !pc.peer_closed && pc.leftover.length() == 0 {
+    self.pool_validated_hosts.set(target.pool_key, target.connect_hosts)
   }
 }
 
@@ -1843,15 +2011,16 @@ fn HttpHop::send_once(
   self : HttpHop,
   w : World,
   method : String,
-  target : ParsedTarget,
+  base : ParsedUrlBase,
+  pre_resolved : Option[ParsedTarget],
   headers : Array[(String, String)],
   body : Bytes,
   is_retry : Bool,
   attempts : Array[HttpAttemptTraffic],
 ) -> Result[HttpHopResponse, RuntimeError] {
-  let head = build_http11_head_bytes(method, target, headers, body.length().to_int64())?
+  let head = build_http11_head_bytes(method, base.request_target, base.host_header, headers, body.length().to_int64())?
   let req_close = request_wants_close(headers)
-  let (pc, reused) = self.take_pooled_conn(w, target)?
+  let (pc, target, reused) = self.acquire_conn(w, base, pre_resolved)?
   let fp = FdPoller::new()
   let (write_res, written_wire, body_sent) = write_head_and_body_counted(
     w,
@@ -1870,10 +2039,11 @@ fn HttpHop::send_once(
     Ok((resp, keep_alive)) => {
       self.requests_sent = self.requests_sent + 1
       self.record_attempt(attempts, resp.status, body_sent, body_recv, is_retry)
-      self.return_pooled_conn(w, target.pool_key, pc, keep_alive && !req_close)
+      self.return_validated_pooled_conn(w, target, pc, keep_alive && !req_close)
       Ok(resp)
     }
     Err(err) => {
+      self.pool_validated_hosts.remove(base.pool_key)
       close_transport(w, pc.conn)
       if reused && is_safe_keepalive_retry_method(method) {
         let stale_zero_io = written_wire == 0 && body_recv == 0L
@@ -1881,7 +2051,8 @@ fn HttpHop::send_once(
           self.record_attempt(attempts, parsed_status, body_sent, body_recv, is_retry)
         }
         let next_is_retry = if stale_zero_io { is_retry } else { true }
-        let fresh = self.open_connection(w, target)?
+        let redial_target = resolve_target_ips(base, self.policy, self.resolver, self.tls_trust)?
+        let fresh = self.open_connection(w, redial_target)?
         let fp2 = FdPoller::new()
         let (write_res2, _written_wire2, body_sent2) = write_head_and_body_counted(
           w,
@@ -1900,7 +2071,7 @@ fn HttpHop::send_once(
           Ok((resp, keep_alive)) => {
             self.requests_sent = self.requests_sent + 1
             self.record_attempt(attempts, resp.status, body_sent2, body_recv2, next_is_retry)
-            self.return_pooled_conn(w, target.pool_key, fresh, keep_alive && !req_close)
+            self.return_validated_pooled_conn(w, redial_target, fresh, keep_alive && !req_close)
             Ok(resp)
           }
           Err(err2) => {
@@ -1978,17 +2149,17 @@ fn HttpHop::send_stream_impl(
   on_chunk : (Bytes) -> Result[Unit, RuntimeError],
 ) -> (Result[HttpHopStreamResponse, RuntimeError], Array[HttpAttemptTraffic]) {
   let attempts : Array[HttpAttemptTraffic] = []
-  let target = match parse_and_check_target_with_trust(url_str, self.policy, self.resolver, self.tls_trust) {
-    Ok(t) => t
+  let base = match parse_target_url_and_policy(url_str, self.policy, self.resolver.is_some()) {
+    Ok(b) => b
     Err(e) => return (Err(e), attempts)
   }
-  let head = match build_http11_head_bytes(method, target, headers, body_len) {
+  let head = match build_http11_head_bytes(method, base.request_target, base.host_header, headers, body_len) {
     Ok(h) => h
     Err(e) => return (Err(e), attempts)
   }
   let req_close = request_wants_close(headers)
-  let (pc, reused) = match self.take_pooled_conn(w, target) {
-    Ok(pair) => pair
+  let (pc, target, reused) = match self.acquire_conn(w, base, None) {
+    Ok(triple) => triple
     Err(e) => return (Err(e), attempts)
   }
   let fp = FdPoller::new()
@@ -2010,13 +2181,18 @@ fn HttpHop::send_stream_impl(
     Ok((resp, keep_alive)) => {
       self.requests_sent = self.requests_sent + 1
       self.record_attempt(attempts, resp.status, body_sent, body_recv, false)
-      self.return_pooled_conn(w, target.pool_key, pc, keep_alive && !req_close)
+      self.return_validated_pooled_conn(w, target, pc, keep_alive && !req_close)
       (Ok(resp), attempts)
     }
     Err(err) => {
+      self.pool_validated_hosts.remove(base.pool_key)
       close_transport(w, pc.conn)
       if reused && written_wire == 0 && body_recv == 0L && body_len == 0L && is_safe_keepalive_retry_method(method) {
-        let fresh = match self.open_connection(w, target) {
+        let redial_target = match resolve_target_ips(base, self.policy, self.resolver, self.tls_trust) {
+          Ok(t) => t
+          Err(e) => return (Err(e), attempts)
+        }
+        let fresh = match self.open_connection(w, redial_target) {
           Ok(c) => c
           Err(e) => return (Err(e), attempts)
         }
@@ -2038,7 +2214,7 @@ fn HttpHop::send_stream_impl(
           Ok((resp, keep_alive)) => {
             self.requests_sent = self.requests_sent + 1
             self.record_attempt(attempts, resp.status, body_sent2, body_recv2, false)
-            self.return_pooled_conn(w, target.pool_key, fresh, keep_alive && !req_close)
+            self.return_validated_pooled_conn(w, redial_target, fresh, keep_alive && !req_close)
             return (Ok(resp), attempts)
           }
           Err(err2) => {
@@ -2150,16 +2326,18 @@ pub fn HttpHop::send_with_attempts(
   let mut cur_headers = req.headers
   let mut cur_body = req.body
   let allow_redir = req.allow_redirects && self.policy.allow_redirects
-  let mut target = match parse_and_check_target_with_trust(cur_url, self.policy, self.resolver, self.tls_trust) {
-    Ok(t) => t
+  let mut base = match parse_target_url_and_policy(cur_url, self.policy, self.resolver.is_some()) {
+    Ok(b) => b
     Err(e) => return (Err(e), attempts)
   }
+  let mut pre_resolved : Option[ParsedTarget] = None
   let mut redirects = 0
   while true {
     let mut attempt = 0
     let mut resp : Option[HttpHopResponse] = None
     while true {
-      let r = match self.send_once(w, cur_method, target, cur_headers, cur_body, attempt > 0, attempts) {
+      let hop_resolved = if attempt == 0 { pre_resolved } else { None }
+      let r = match self.send_once(w, cur_method, base, hop_resolved, cur_headers, cur_body, attempt > 0, attempts) {
         Ok(v) => v
         Err(e) => return (Err(e), attempts)
       }
@@ -2210,10 +2388,10 @@ pub fn HttpHop::send_with_attempts(
         Ok(t) => t
         Err(e) => return (Err(e), attempts)
       }
-      if target.scheme == "https" && next_target.scheme != "https" {
+      if base.scheme == "https" && next_target.scheme != "https" {
         return (Err(RuntimeError::RedirectBlocked("HTTPS->HTTP downgrade blocked")), attempts)
       }
-      if next_target.origin != target.origin {
+      if next_target.origin != base.origin {
         cur_headers = strip_auth_headers(cur_headers)
       } else {
         cur_headers = strip_host_header(cur_headers)
@@ -2224,7 +2402,8 @@ pub fn HttpHop::send_with_attempts(
         cur_headers = strip_body_headers(cur_headers)
       }
       cur_url = next_url
-      target = next_target
+      base = parsed_base_from_target(next_target)
+      pre_resolved = Some(next_target)
       redirects = redirects + 1
       continue
     }

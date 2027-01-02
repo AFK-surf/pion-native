@@ -3,6 +3,7 @@ import "dstate_sync"
 import "fs_ops"
 import "seep"
 import "seep_fs_host"
+import "sqlite"
 
 fn ok[T](result : Result[T, NodeError]) -> T {
   match result {
@@ -241,4 +242,83 @@ test "a node keeps several folders in step over one connection" (w : World) {
     for host in hosts { done(host.close()) }
   })
   on_disk(fs_ops::remove(base, true))
+}
+
+test "has_chunk and stage_chunk_indices check chunk existence via covering index without reading payloads" {
+  let store = ok(NodeStore::open_in_memory())
+  let group1 = det_bytes(2500, 32)
+  let group2 = det_bytes(2501, 32)
+  let digest1 = det_bytes(2502, 32)
+  let digest2 = det_bytes(2503, 32)
+
+  // Empty store: misses and empty index list.
+  expect(!ok(store.has_chunk(group1, digest1, 0)), "empty store must not report chunk 0")
+  expect(ok(store.stage_chunk_indices(group1, digest1)) == [], "empty store must return no chunk indices")
+
+  // Persist multiple chunks out of order for (group1, digest1) plus isolated entries in other keys.
+  let c3 = det_bytes(2513, 65536)
+  let c0 = det_bytes(2510, 65536)
+  let c5 = det_bytes(2515, 65536)
+  let c1 = det_bytes(2511, 65536)
+  ok(store.persist_chunk(group1, digest1, 3, 0L, c3))
+  ok(store.persist_chunk(group1, digest1, 0, 0L, c0))
+  ok(store.persist_chunk(group1, digest1, 5, 0L, c5))
+  ok(store.persist_chunk(group1, digest1, 1, 0L, c1))
+  ok(store.persist_chunk(group1, digest2, 0, 0L, det_bytes(2520, 4096)))
+  ok(store.persist_chunk(group2, digest1, 2, 0L, det_bytes(2521, 4096)))
+
+  // Batch index lookup returns sorted indices strictly scoped to (group_id, digest).
+  expect(
+    ok(store.stage_chunk_indices(group1, digest1)) == [0, 1, 3, 5],
+    "stage_chunk_indices must return sorted persisted indices",
+  )
+  expect(ok(store.stage_chunk_indices(group1, digest2)) == [0], "digest isolation")
+  expect(ok(store.stage_chunk_indices(group2, digest1)) == [2], "group isolation")
+
+  // Point existence checks agree with read_chunk presence and preserve read_chunk payload semantics.
+  for idx in 0..<7 {
+    let expected = idx == 0 || idx == 1 || idx == 3 || idx == 5
+    expect(ok(store.has_chunk(group1, digest1, idx)) == expected, "has_chunk mismatch at index " + idx.to_string())
+    let read = ok(store.read_chunk(group1, digest1, idx, 0L, 131072))
+    expect(read.is_some() == expected, "read_chunk presence mismatch at index " + idx.to_string())
+  }
+  expect(ok(store.read_chunk(group1, digest1, 3, 0L, 131072)) == Some(c3), "read_chunk must keep full payload semantics")
+
+  // Dropping a chunk updates both has_chunk and stage_chunk_indices.
+  let (manifest, _) = reference_of(det_bytes(2530, 1024))
+  let md = manifest.digest
+  ok(store.save_manifest(group1, manifest))
+  ok(store.persist_chunk(group1, md, 0, 0L, det_bytes(2531, 512)))
+  ok(store.persist_chunk(group1, md, 1, 0L, det_bytes(2532, 512)))
+  expect(ok(store.has_chunk(group1, md, 0)) && ok(store.has_chunk(group1, md, 1)), "seeded chunks present")
+  let _ = ok(store.drop_chunk(group1, md, 0))
+  expect(!ok(store.has_chunk(group1, md, 0)) && ok(store.has_chunk(group1, md, 1)), "dropped chunk absent")
+  expect(ok(store.stage_chunk_indices(group1, md)) == [1], "stage_chunk_indices reflects drop_chunk")
+
+  // Verify SQLite answers both queries via COVERING INDEX (zero table/BLOB payload reads).
+  let plan_has = ok(sq(store.db.prepare(
+    "EXPLAIN QUERY PLAN SELECT 1 FROM stages WHERE group_id = ? AND digest = ? AND chunk_index = ? LIMIT 1;"
+  )))
+  let mut has_covering = false
+  while ok(sq(plan_has.step())) is sqlite::StepResult::Row {
+    if ok(sq(plan_has.column_text(3))).contains("COVERING INDEX") {
+      has_covering = true
+    }
+  }
+  let _ = plan_has.finalize()
+  expect(has_covering, "has_chunk must use a covering index without reading blob payload")
+
+  let plan_list = ok(sq(store.db.prepare(
+    "EXPLAIN QUERY PLAN SELECT chunk_index FROM stages WHERE group_id = ? AND digest = ? ORDER BY chunk_index ASC;"
+  )))
+  let mut list_covering = false
+  while ok(sq(plan_list.step())) is sqlite::StepResult::Row {
+    if ok(sq(plan_list.column_text(3))).contains("COVERING INDEX") {
+      list_covering = true
+    }
+  }
+  let _ = plan_list.finalize()
+  expect(list_covering, "stage_chunk_indices must use a covering index without reading blob payload")
+
+  ok(store.close())
 }

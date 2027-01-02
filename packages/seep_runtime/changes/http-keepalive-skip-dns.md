@@ -1,0 +1,1 @@
+| `HttpHop` invoked its configured `resolve_fn` on every request even when reusing a live validated Keep-Alive connection | `HttpHop` skips `resolve_fn` when reusing a live previously validated Keep-Alive socket while still running full DNS and SSRF checks on new dials, reconnects, redirects, and resolver or TLS trust changes | No caller changes needed |

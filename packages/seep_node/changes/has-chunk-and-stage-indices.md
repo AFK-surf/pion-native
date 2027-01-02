@@ -1,0 +1,1 @@
+| Checking whether a chunk was staged required `NodeStore::read_chunk`, reading the chunk payload blob from SQLite | `NodeStore::has_chunk` and `NodeStore::stage_chunk_indices` query the `stages` covering index without reading chunk payloads | Callers checking chunk presence can switch to `has_chunk` or `stage_chunk_indices`; `read_chunk` is unchanged |

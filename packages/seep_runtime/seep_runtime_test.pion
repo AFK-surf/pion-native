@@ -1288,7 +1288,7 @@ test "http hop dual-stack fallback reuses pooled IPv4 and prefers it on redial" 
           }
           expect(r3.status == 200 && r3.body == "fresh".to_bytes(), "third TTL response mismatch")
           expect(hop.connections_opened() == 2 && att3.length() == 1 && !att3[0].is_retry, "expired pooled conn must be evicted without retry")
-          expect(calls.load() == 4, "each parse resolves once")
+          expect(calls.load() == 3, "reused Keep-Alive skips resolve; dial, explicit parse, and redial resolve once each")
           hop.close(w)
           let _ = done_ch.send(true)
           ok_flag.store(1)
@@ -2092,4 +2092,410 @@ test "is_private_or_special_host and ShareHost::dial_pex still reject Fake-IP ad
   }
 
   cleanup_root(root)
+}
+
+test "http hop Keep-Alive reuses validated connection across 6 requests with single resolve_fn call and re-resolves on redial" (w : World) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "listen keepalive dns reuse server")
+  let port = tcp_local_port(w, lfd)
+  let closed_c2 : Channel[Bool] = Channel::new(1)
+  let ok_flag = AtomicInt::new(0)
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          // Conn 1 serves 6 consecutive Keep-Alive requests and closes on the 6th.
+          let cfd1 = tcp_accept(w, lfd)
+          if cfd1 >= 0 {
+            let mut i = 0
+            while i < 6 {
+              let _ = read_full_http_head(w, cfd1)
+              let body = "r" + i.to_string()
+              let conn_hdr = if i == 5 { "Connection: close\r\n" } else { "Connection: keep-alive\r\n" }
+              let _ = tcp_write(
+                w,
+                cfd1,
+                "HTTP/1.1 200 OK\r\nContent-Length: " + body.length().to_string() + "\r\n" + conn_hdr + "\r\n" + body,
+              )
+              i = i + 1
+            }
+            tcp_close(w, cfd1)
+          }
+          // Conn 2 serves request 7, then immediately closes the socket while idle in client pool.
+          let cfd2 = tcp_accept(w, lfd)
+          if cfd2 >= 0 {
+            let _ = read_full_http_head(w, cfd2)
+            let _ = tcp_write(w, cfd2, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nr6")
+            tcp_close(w, cfd2)
+            let _ = closed_c2.send(true)
+          }
+          // Conn 3 serves request 8 after client detects closed Conn 2 and redials.
+          let cfd3 = tcp_accept(w, lfd)
+          if cfd3 >= 0 {
+            let _ = read_full_http_head(w, cfd3)
+            let _ = tcp_write(w, cfd3, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nr7")
+            tcp_close(w, cfd3)
+          }
+          tcp_close(w, lfd)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let resolve_calls = AtomicInt::new(0)
+          let hop = HttpHop::new(HttpHopPolicy::local_http()).with_resolver(fn(host : String) -> Result[Array[String], String] {
+            expect(host == "reuse.example", "unexpected resolve host: " + host)
+            let _ = resolve_calls.fetch_add(1)
+            Ok(["127.0.0.1"])
+          })
+          let base = "http://reuse.example:" + port.to_string()
+
+          // Requests 1..4 via send, requests 5..6 via send_stream — all on one Keep-Alive socket.
+          for i in 0..<4 {
+            let resp = match hop.send(
+              w,
+              HttpHopRequest::{
+                method: "GET",
+                url: base + "/item/" + i.to_string(),
+                headers: [],
+                body: Bytes::new(0),
+                allow_redirects: false,
+              },
+            ) {
+              Ok(r) => r
+              Err(e) => panic("request " + i.to_string() + " failed: " + e.to_string())
+            }
+            expect(resp.status == 200 && resp.body == ("r" + i.to_string()).to_bytes(), "body mismatch at " + i.to_string())
+          }
+          for i in 4..<6 {
+            let got = StringBuilder::with_capacity(8)
+            let sresp = match hop.send_stream(
+              w,
+              "GET",
+              base + "/stream/" + i.to_string(),
+              [],
+              0L,
+              fn() -> Result[Option[Bytes], RuntimeError] { Ok(None) },
+              fn(chunk : Bytes) -> Result[Unit, RuntimeError] {
+                got.write_bytes(chunk)
+                Ok(())
+              },
+            ) {
+              Ok(r) => r
+              Err(e) => panic("stream request " + i.to_string() + " failed: " + e.to_string())
+            }
+            expect(sresp.status == 200 && got.to_string() == "r" + i.to_string(), "stream body mismatch at " + i.to_string())
+          }
+          expect(resolve_calls.load() == 1, "6 Keep-Alive requests must resolve only once, got " + resolve_calls.load().to_string())
+          expect(hop.connections_opened() == 1, "6 Keep-Alive requests must open only 1 connection")
+
+          // Request 7 must re-resolve and open Conn 2 (Conn 1 received Connection: close).
+          let r6 = match hop.send(
+            w,
+            HttpHopRequest::{
+              method: "GET",
+              url: base + "/after-close",
+              headers: [],
+              body: Bytes::new(0),
+              allow_redirects: false,
+            },
+          ) {
+            Ok(r) => r
+            Err(e) => panic("request 7 failed: " + e.to_string())
+          }
+          expect(r6.status == 200 && r6.body == "r6".to_bytes(), "request 7 mismatch")
+          expect(resolve_calls.load() == 2, "new dial after Connection: close must re-resolve")
+          expect(hop.connections_opened() == 2, "new dial opens conn 2")
+
+          // Wait deterministically for server to close Conn 2, then send Request 8 -> redial & re-resolve.
+          expect(closed_c2.recv_timeout(2000L) is Ok(Some(true)), "server closed conn 2")
+          let r7 = match hop.send(
+            w,
+            HttpHopRequest::{
+              method: "GET",
+              url: base + "/after-eof",
+              headers: [],
+              body: Bytes::new(0),
+              allow_redirects: false,
+            },
+          ) {
+            Ok(r) => r
+            Err(e) => panic("request 8 failed: " + e.to_string())
+          }
+          expect(r7.status == 200 && r7.body == "r7".to_bytes(), "request 8 mismatch")
+          expect(resolve_calls.load() == 3, "redial after server disconnect must re-resolve")
+          expect(hop.connections_opened() == 3, "redial opens conn 3")
+          hop.close(w)
+          ok_flag.store(1)
+        }
+      )
+    }
+  )
+  expect(ok_flag.load() == 1, "Keep-Alive DNS reuse test did not complete")
+}
+
+test "http hop redirect to new host re-resolves and enforces SSRF private-IP rejection" (w : World) {
+  let lfd_a = tcp_listen(w, "127.0.0.1", 0)
+  let lfd_b = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd_a >= 0 && lfd_b >= 0, "listen redirect host servers")
+  let port_a = tcp_local_port(w, lfd_a)
+  let port_b = tcp_local_port(w, lfd_b)
+  let ok_flag = AtomicInt::new(0)
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          // Server A serves one 200 OK (warming Keep-Alive pool), then 302 to host-b.
+          let cfd1 = tcp_accept(w, lfd_a)
+          if cfd1 >= 0 {
+            let _ = read_full_http_head(w, cfd1)
+            let _ = tcp_write(w, cfd1, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nwarm")
+            let _ = read_full_http_head(w, cfd1)
+            let _ = tcp_write(
+              w,
+              cfd1,
+              "HTTP/1.1 302 Found\r\nLocation: http://host-b.example:" + port_b.to_string() + "/dest\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            tcp_close(w, cfd1)
+          }
+          // Second connection for strict_public SSRF redirect check.
+          let cfd2 = tcp_accept(w, lfd_a)
+          if cfd2 >= 0 {
+            let _ = read_full_http_head(w, cfd2)
+            let _ = tcp_write(
+              w,
+              cfd2,
+              "HTTP/1.1 302 Found\r\nLocation: https://private-redir.example/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            tcp_close(w, cfd2)
+          }
+          tcp_close(w, lfd_a)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let cfd = tcp_accept(w, lfd_b)
+          if cfd >= 0 {
+            let _ = read_full_http_head(w, cfd)
+            let _ = tcp_write(w, cfd, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nfrom-b")
+            tcp_close(w, cfd)
+          }
+          tcp_close(w, lfd_b)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let calls_a = AtomicInt::new(0)
+          let calls_b = AtomicInt::new(0)
+          let policy = HttpHopPolicy::{ ..HttpHopPolicy::local_http(), allow_redirects: true }
+          let hop = HttpHop::new(policy).with_resolver(fn(host : String) -> Result[Array[String], String] {
+            if host == "host-a.example" {
+              let _ = calls_a.fetch_add(1)
+              Ok(["127.0.0.1"])
+            } else if host == "host-b.example" {
+              let _ = calls_b.fetch_add(1)
+              Ok(["127.0.0.1"])
+            } else {
+              Err("unexpected host: " + host)
+            }
+          })
+          let url_a = "http://host-a.example:" + port_a.to_string()
+          // 1. Warm Keep-Alive connection on host-a.
+          let warm = match hop.send(
+            w,
+            HttpHopRequest::{
+              method: "GET",
+              url: url_a + "/warm",
+              headers: [],
+              body: Bytes::new(0),
+              allow_redirects: true,
+            },
+          ) {
+            Ok(r) => r
+            Err(e) => panic("warm request failed: " + e.to_string())
+          }
+          expect(warm.status == 200 && warm.body == "warm".to_bytes(), "warm body mismatch")
+          expect(calls_a.load() == 1 && calls_b.load() == 0, "only host-a resolved during warm")
+
+          // 2. Request on host-a reuses conn A without re-resolving host-a, then redirects to host-b which MUST resolve.
+          let redir = match hop.send(
+            w,
+            HttpHopRequest::{
+              method: "GET",
+              url: url_a + "/go",
+              headers: [],
+              body: Bytes::new(0),
+              allow_redirects: true,
+            },
+          ) {
+            Ok(r) => r
+            Err(e) => panic("redirect request failed: " + e.to_string())
+          }
+          expect(redir.status == 200 && redir.body == "from-b".to_bytes(), "redirect body mismatch")
+          expect(calls_a.load() == 1, "reused host-a conn must not re-resolve host-a")
+          expect(calls_b.load() == 1, "redirect target host-b must be resolved")
+          expect(hop.connections_opened() == 2, "redirect opened second connection to host-b")
+          hop.close(w)
+
+          // 3. Under strict_public, redirect to a hostname resolving to a private IP MUST be SsrfBlocked.
+          let evil_calls = AtomicInt::new(0)
+          guard dial::tcp_connect_timeout(w, "127.0.0.1", port_a, 2000) is Ok(fd_strict) else {
+            panic("connect strict redirect mock")
+          }
+          let strict_policy = HttpHopPolicy::{ ..HttpHopPolicy::strict_public(), allow_redirects: true }
+          let strict_hop = HttpHop::new(strict_policy).with_resolver(fn(host : String) -> Result[Array[String], String] {
+            if host == "origin-a.example" {
+              Ok(["93.184.216.34"])
+            } else if host == "private-redir.example" {
+              let _ = evil_calls.fetch_add(1)
+              Ok(["10.0.0.5"])
+            } else {
+              Err("unexpected strict host: " + host)
+            }
+          })
+          strict_hop.pool.set(
+            "https://origin-a.example:443",
+            PooledConn::{
+              conn: TransportConn::Plain(fd_strict),
+              connect_host: "93.184.216.34",
+              leftover: Bytes::new(0),
+              peer_closed: false,
+              last_used_ms: monotonic_ms(),
+            },
+          )
+          strict_hop.pool_validated_hosts.set("https://origin-a.example:443", ["93.184.216.34"])
+          match strict_hop.send(
+            w,
+            HttpHopRequest::{
+              method: "GET",
+              url: "https://origin-a.example/go-private",
+              headers: [],
+              body: Bytes::new(0),
+              allow_redirects: true,
+            },
+          ) {
+            Err(RuntimeError::SsrfBlocked(_)) => ()
+            Ok(_) => panic("redirect to private IP must be SsrfBlocked")
+            Err(e) => panic("expected SsrfBlocked on private redirect, got: " + e.to_string())
+          }
+          expect(evil_calls.load() == 1, "redirect target must be resolved before SSRF rejection")
+          strict_hop.close(w)
+          ok_flag.store(1)
+        }
+      )
+    }
+  )
+  expect(ok_flag.load() == 1, "redirect re-resolve + SSRF test did not complete")
+}
+
+test "http hop with_resolver and with_tls_trust changes invalidate pooled connections and re-check SSRF" (w : World) {
+  let lfd = tcp_listen(w, "127.0.0.1", 0)
+  expect(lfd >= 0, "listen invalidation server")
+  let port = tcp_local_port(w, lfd)
+  let ok_flag = AtomicInt::new(0)
+  scope(
+    w,
+    fn(s : Scope) -> Unit {
+      spawn(
+        s,
+        fn() -> Unit {
+          // Expect 3 separate TCP connections (initial, after with_resolver, after with_tls_trust).
+          for i in 0..<3 {
+            let cfd = tcp_accept(w, lfd)
+            if cfd >= 0 {
+              let _ = read_full_http_head(w, cfd)
+              let body = "c" + i.to_string()
+              let _ = tcp_write(
+                w,
+                cfd,
+                "HTTP/1.1 200 OK\r\nContent-Length: " + body.length().to_string() + "\r\nConnection: keep-alive\r\n\r\n" + body,
+              )
+              // Wait for client invalidation/close so sockets drain cleanly.
+              let _ = tcp_read(w, cfd, 16)
+              tcp_close(w, cfd)
+            }
+          }
+          tcp_close(w, lfd)
+        }
+      )
+      spawn(
+        s,
+        fn() -> Unit {
+          let calls1 = AtomicInt::new(0)
+          let calls2 = AtomicInt::new(0)
+          let hop = HttpHop::new(HttpHopPolicy::local_http()).with_resolver(fn(_h : String) -> Result[Array[String], String] {
+            let _ = calls1.fetch_add(1)
+            Ok(["127.0.0.1"])
+          })
+          let url = "http://inval.example:" + port.to_string() + "/ping"
+          let r0 = match hop.send(w, HttpHopRequest::{ method: "GET", url, headers: [], body: Bytes::new(0), allow_redirects: false }) {
+            Ok(r) => r
+            Err(e) => panic("r0 failed: " + e.to_string())
+          }
+          expect(r0.status == 200 && r0.body == "c0".to_bytes(), "r0 mismatch")
+          expect(calls1.load() == 1 && hop.connections_opened() == 1, "initial conn pooled")
+
+          // Swapping resolver must invalidate the pooled connection and invoke the new resolver.
+          let _ = hop.with_resolver(fn(_h : String) -> Result[Array[String], String] {
+            let _ = calls2.fetch_add(1)
+            Ok(["127.0.0.1"])
+          })
+          let r1 = match hop.send(w, HttpHopRequest::{ method: "GET", url, headers: [], body: Bytes::new(0), allow_redirects: false }) {
+            Ok(r) => r
+            Err(e) => panic("r1 failed: " + e.to_string())
+          }
+          expect(r1.status == 200 && r1.body == "c1".to_bytes(), "r1 mismatch")
+          expect(calls1.load() == 1 && calls2.load() == 1 && hop.connections_opened() == 2, "with_resolver invalidated pool")
+
+          // Changing tls_trust must also invalidate the pooled connection and force re-resolution.
+          let _ = hop.with_tls_trust(WssTrustMode::SingleCaDer(Bytes::new(0)))
+          let r2 = match hop.send(w, HttpHopRequest::{ method: "GET", url, headers: [], body: Bytes::new(0), allow_redirects: false }) {
+            Ok(r) => r
+            Err(e) => panic("r2 failed: " + e.to_string())
+          }
+          expect(r2.status == 200 && r2.body == "c2".to_bytes(), "r2 mismatch")
+          expect(calls2.load() == 2 && hop.connections_opened() == 3, "with_tls_trust invalidated pool")
+          hop.close(w)
+
+          // Under strict_public, swapping to a resolver returning a private IP must reject immediately without reusing pool.
+          let strict_hop = HttpHop::new(HttpHopPolicy::strict_public()).with_resolver(fn(_h : String) { Ok(["93.184.216.34"]) })
+          strict_hop.pool.set(
+            "https://secure.example:443",
+            PooledConn::{
+              conn: TransportConn::Plain(-1),
+              connect_host: "93.184.216.34",
+              leftover: Bytes::new(0),
+              peer_closed: false,
+              last_used_ms: monotonic_ms(),
+            },
+          )
+          strict_hop.pool_validated_hosts.set("https://secure.example:443", ["93.184.216.34"])
+          let _ = strict_hop.with_resolver(fn(_h : String) { Ok(["127.0.0.1"]) })
+          match strict_hop.send(
+            w,
+            HttpHopRequest::{
+              method: "GET",
+              url: "https://secure.example/check",
+              headers: [],
+              body: Bytes::new(0),
+              allow_redirects: false,
+            },
+          ) {
+            Err(RuntimeError::SsrfBlocked(_)) => ()
+            Ok(_) => panic("swapped private resolver must be SsrfBlocked")
+            Err(e) => panic("expected SsrfBlocked after resolver swap, got: " + e.to_string())
+          }
+          strict_hop.close(w)
+          ok_flag.store(1)
+        }
+      )
+    }
+  )
+  expect(ok_flag.load() == 1, "policy/resolver invalidation test did not complete")
 }

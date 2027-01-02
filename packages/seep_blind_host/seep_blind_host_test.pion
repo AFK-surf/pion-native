@@ -11,6 +11,7 @@ import "seep_runtime"
 import "seep_s3"
 import "seep_webdav"
 import "sqlite"
+import "url"
 
 fn expect(cond : Bool, msg : String) -> Unit {
   if !cond {
@@ -2269,11 +2270,12 @@ test "WebDavBlindStore tells why its last operation failed" (w : World) {
     let sink = fn(_c : Bytes) -> Result[Unit, seep_runtime::RuntimeError] { Ok(()) }
     let said = fn() -> String { failure_text(dav.last_error(), dav.last_http_status()) }
     expect(dav.last_error().is_none() && dav.last_http_status().is_none(), "nothing failed yet")
-    // It makes the folders and remembers them, so that the PUT itself fails below.
-    status.store(201)
-    expect(dav.put_stream("v4/e/a", 4L, one_chunk(body)) is Ok(seep::BlindCreate::Created), "put_stream succeeds: " + said())
 
     for code in [404, 405, 507] {
+      // Prime the directory cache before each status so the streaming PUT itself sees `code`
+      // (a 404 on PUT clears the cached parent dir to self-heal via MKCOL on the next write).
+      status.store(201)
+      expect(dav.put_stream("v4/e/a", 4L, one_chunk(body)) is Ok(seep::BlindCreate::Created), "put_stream succeeds: " + said())
       let at = " " + code.to_string()
       status.store(code)
       let put = dav.put_stream("v4/e/a", 4L, one_chunk(body))
@@ -4290,4 +4292,392 @@ test "S3 and WebDAV worker connections survive consecutive effect pools until cl
       }
     })
   }
+}
+
+struct MockWebDavDirState {
+  dirs : Map[String, Bool]
+  files : Map[String, ImmBytes]
+  mkcol_counts : Map[String, Int]
+  mut put_tmp_count : Int
+  mut move_overwrite_f_count : Int
+  mut missing_parent_status : Int
+}
+
+fn mock_dav_trim_slashes(path : String) -> String {
+  let mut s = path
+  while s.starts_with("/") {
+    s = s.slice(1, s.length())
+  }
+  while s.ends_with("/") {
+    s = s.slice(0, s.length() - 1)
+  }
+  s
+}
+
+fn mock_dav_dest_rel(dest_hdr : String) -> String {
+  match url::Url::parse(dest_hdr) {
+    Ok(u) => mock_dav_trim_slashes(u.path())
+    Err(_) => mock_dav_trim_slashes(dest_hdr)
+  }
+}
+
+fn mock_dav_depth0_collection_xml(dir : String) -> String {
+  let href = if dir.length() == 0 { "/" } else { "/" + dir + "/" }
+  "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
+  "<D:multistatus xmlns:D=\"DAV:\"><D:response><D:href>" + href + "</D:href>" +
+  "<D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>" +
+  "<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"
+}
+
+test "WebDavBlindStore caches known_dirs across objects, reconnects, and shared caches, and self-heals on 404/409" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  expect(listener >= 0, "listen stateful mock webdav")
+  let port = tcp_local_port(w, listener)
+  let endpoint = "http://127.0.0.1:" + port.to_string()
+  let state_mu = Mutex::new(MockWebDavDirState::{
+    dirs: Map::new(),
+    files: Map::new(),
+    mkcol_counts: Map::new(),
+    put_tmp_count: 0,
+    move_overwrite_f_count: 0,
+    missing_parent_status: 404,
+  })
+  let stop_flag = AtomicInt::new(0)
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      while true {
+        let cfd = tcp_accept(w, listener)
+        if cfd < 0 { break }
+        if stop_flag.load() != 0 {
+          tcp_close(w, cfd)
+          break
+        }
+        let _ = spawn(s, fn() -> Unit {
+          let conn = http::new_conn(cfd)
+          while true {
+            let req = match http::conn_read_request_timeout(w, conn, 5000) {
+              Ok(Some(r)) => r
+              _ => break
+            }
+            let rel = mock_dav_trim_slashes(req.path)
+            let reply = state_mu.with_lock(fn(st : MockWebDavDirState) -> String {
+              if req.method == "MKCOL" {
+                let prev = st.mkcol_counts.get(rel).unwrap_or(0)
+                st.mkcol_counts.set(rel, prev + 1)
+                let parent = parent_dir_of(rel)
+                if parent.length() > 0 && st.dirs.get(parent).is_none() {
+                  "HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                } else if st.dirs.get(rel).is_some() {
+                  "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                } else {
+                  st.dirs.set(rel, true)
+                  "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                }
+              } else if req.method == "PROPFIND" {
+                if rel.length() == 0 || st.dirs.get(rel).is_some() {
+                  let xml = mock_dav_depth0_collection_xml(rel)
+                  "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: " +
+                  xml.length().to_string() + "\r\nConnection: keep-alive\r\n\r\n" + xml
+                } else {
+                  "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                }
+              } else if req.method == "PUT" {
+                let parent = parent_dir_of(rel)
+                if parent.length() > 0 && st.dirs.get(parent).is_none() {
+                  if st.missing_parent_status == 409 {
+                    "HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                  } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                  }
+                } else {
+                  if rel.starts_with(".tmp/") {
+                    st.put_tmp_count = st.put_tmp_count + 1
+                  }
+                  st.files.set(rel, req.body.to_bytes().to_imm())
+                  "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                }
+              } else if req.method == "MOVE" {
+                let mut dest_hdr = ""
+                let mut overwrite_hdr = ""
+                for hk in req.headers.keys() {
+                  let lk = ascii_lower_str(hk)
+                  let hv = req.headers.get(hk).unwrap_or("")
+                  if lk == "destination" { dest_hdr = hv }
+                  if lk == "overwrite" { overwrite_hdr = hv }
+                }
+                if overwrite_hdr == "F" {
+                  st.move_overwrite_f_count = st.move_overwrite_f_count + 1
+                }
+                let dest_rel = mock_dav_dest_rel(dest_hdr)
+                let dest_parent = parent_dir_of(dest_rel)
+                if st.files.get(rel).is_none() {
+                  "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                } else if dest_parent.length() > 0 && st.dirs.get(dest_parent).is_none() {
+                  if st.missing_parent_status == 409 {
+                    "HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                  } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                  }
+                } else if overwrite_hdr == "F" && st.files.get(dest_rel).is_some() {
+                  "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                } else {
+                  match st.files.get(rel) {
+                    Some(data) => {
+                      st.files.remove(rel)
+                      st.files.set(dest_rel, data)
+                      "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                    }
+                    None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                  }
+                }
+              } else if req.method == "GET" {
+                match st.files.get(rel) {
+                  Some(data_imm) => {
+                    let data = data_imm.to_bytes()
+                    "HTTP/1.1 200 OK\r\nContent-Length: " + data.length().to_string() +
+                    "\r\nConnection: keep-alive\r\n\r\n" + bytes_to_raw(data)
+                  }
+                  None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                }
+              } else if req.method == "DELETE" {
+                st.files.remove(rel)
+                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+              } else {
+                "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+              }
+            })
+            let _ = tcp_write(w, cfd, reply)
+          }
+          tcp_close(w, cfd)
+        })
+      }
+      tcp_close(w, listener)
+    })
+
+    let cfg = seep_webdav::WebDavConfig::new(endpoint, seep_webdav::WebDavAuth::NoAuth)
+    .with_policy(seep_webdav::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+    let policy = seep_runtime::HttpHopPolicy::{ ..seep_runtime::HttpHopPolicy::local_http(), read_timeout_ms: 5000 }
+    let shared_dirs = WebDavDirCache::new()
+    guard WebDavBlindStore::new(w, cfg, policy, known_dirs=Some(shared_dirs)) is Ok(store1) else {
+      panic("create store1")
+    }
+
+    // 1. Write 4 objects into the same nested directory: MKCOL must run exactly once per dir.
+    for i in 0..<4 {
+      let key = "v4/p/ab/obj-" + i.to_string()
+      let payload = ("payload-" + i.to_string()).to_bytes()
+      expect(store1.create(key, payload) is Ok(seep::BlindCreate::Created), "create " + key)
+    }
+    state_mu.with_lock(fn(st : MockWebDavDirState) -> Unit {
+      expect(st.mkcol_counts.get("v4").unwrap_or(0) == 1, "MKCOL v4 once")
+      expect(st.mkcol_counts.get("v4/p").unwrap_or(0) == 1, "MKCOL v4/p once")
+      expect(st.mkcol_counts.get("v4/p/ab").unwrap_or(0) == 1, "MKCOL v4/p/ab once")
+      expect(st.mkcol_counts.get(".tmp").unwrap_or(0) == 1, "MKCOL .tmp once")
+      expect(st.put_tmp_count == 4 && st.move_overwrite_f_count == 4, "atomic PUT .tmp + MOVE Overwrite: F preserved")
+    })
+
+    // 2. Close (reconnect) store1 and write another object: known_dirs survives close with 0 new MKCOLs.
+    store1.close()
+    expect(store1.create("v4/p/ab/obj-4", "payload-4".to_bytes()) is Ok(seep::BlindCreate::Created), "create after close")
+    state_mu.with_lock(fn(st : MockWebDavDirState) -> Unit {
+      expect(st.mkcol_counts.get("v4/p/ab").unwrap_or(0) == 1, "0 extra MKCOL after reconnect")
+      expect(st.mkcol_counts.get(".tmp").unwrap_or(0) == 1, "0 extra MKCOL .tmp after reconnect")
+    })
+
+    // 3. Construct a second store sharing store1.dir_cache(): 0 extra MKCOLs across instances.
+    guard WebDavBlindStore::new(w, cfg, policy, known_dirs=Some(store1.dir_cache())) is Ok(store2) else {
+      panic("create store2")
+    }
+    expect(store2.create("v4/p/ab/obj-5", "payload-5".to_bytes()) is Ok(seep::BlindCreate::Created), "create on shared cache")
+    state_mu.with_lock(fn(st : MockWebDavDirState) -> Unit {
+      expect(st.mkcol_counts.get("v4").unwrap_or(0) == 1, "shared cache avoids MKCOL v4")
+      expect(st.mkcol_counts.get("v4/p").unwrap_or(0) == 1, "shared cache avoids MKCOL v4/p")
+      expect(st.mkcol_counts.get("v4/p/ab").unwrap_or(0) == 1, "shared cache avoids MKCOL v4/p/ab")
+      expect(st.mkcol_counts.get(".tmp").unwrap_or(0) == 1, "shared cache avoids MKCOL .tmp")
+    })
+
+    // 4. External server wipe returning 404 on PUT (.tmp missing) and MOVE (v4/p/ab missing) self-heals!
+    state_mu.with_lock(fn(st : MockWebDavDirState) -> Unit {
+      st.missing_parent_status = 404
+      st.dirs.remove(".tmp")
+      st.dirs.remove("v4/p/ab")
+    })
+    expect(store2.create("v4/p/ab/obj-404", "healed-404".to_bytes()) is Ok(seep::BlindCreate::Created), "404 self-heal create")
+    expect(store2.get("v4/p/ab/obj-404") == Ok(Some("healed-404".to_bytes())), "404 healed object readable")
+    state_mu.with_lock(fn(st : MockWebDavDirState) -> Unit {
+      expect(st.mkcol_counts.get(".tmp").unwrap_or(0) == 2, ".tmp re-created on 404")
+      expect(st.mkcol_counts.get("v4/p/ab").unwrap_or(0) == 2, "v4/p/ab re-created on 404")
+    })
+
+    // 5. Multi-level external wipe returning 409 on PUT and MOVE self-heals full ancestor chain!
+    state_mu.with_lock(fn(st : MockWebDavDirState) -> Unit {
+      st.missing_parent_status = 409
+      st.dirs.remove(".tmp")
+      st.dirs.remove("v4/p")
+      st.dirs.remove("v4/p/ab")
+    })
+    expect(store2.create("v4/p/ab/obj-409", "healed-409".to_bytes()) is Ok(seep::BlindCreate::Created), "409 self-heal create")
+    expect(store2.get("v4/p/ab/obj-409") == Ok(Some("healed-409".to_bytes())), "409 healed object readable")
+    state_mu.with_lock(fn(st : MockWebDavDirState) -> Unit {
+      expect(st.mkcol_counts.get(".tmp").unwrap_or(0) == 3, ".tmp re-created on 409")
+      expect(st.mkcol_counts.get("v4/p").unwrap_or(0) >= 2, "ancestor v4/p re-created on 409")
+      expect(st.mkcol_counts.get("v4/p/ab").unwrap_or(0) == 3, "v4/p/ab re-created on 409")
+    })
+
+    // 6. put_stream MOVE 409 self-heals destination collection after temp upload.
+    state_mu.with_lock(fn(st : MockWebDavDirState) -> Unit {
+      st.missing_parent_status = 409
+      st.dirs.remove("v4/p/ab")
+    })
+    let stream_body = "stream-healed-409".to_bytes()
+    let mut sent_stream = false
+    let stream_res = store2.put_stream(
+      "v4/p/ab/obj-stream-409",
+      stream_body.length().to_int64(),
+      fn() -> Result[Option[Bytes], seep_runtime::RuntimeError] {
+        if sent_stream {
+          Ok(None)
+        } else {
+          sent_stream = true
+          Ok(Some(stream_body))
+        }
+      },
+    )
+    expect(stream_res is Ok(seep::BlindCreate::Created), "put_stream MOVE 409 self-heals")
+    expect(store2.get("v4/p/ab/obj-stream-409") == Ok(Some(stream_body)), "stream healed object readable")
+
+    store1.close()
+    store2.close()
+    stop_flag.store(1)
+    // Wake the blocking tcp_accept deterministically without sleep_ms.
+    let wake = seep_runtime::HttpHop::new(policy)
+    let _ = wake.send(
+      w,
+      seep_runtime::HttpHopRequest::{
+        method: "GET",
+        url: endpoint + "/wake",
+        headers: [],
+        body: Bytes::new(0),
+        allow_redirects: false,
+      },
+    )
+    wake.close(w)
+  })
+}
+
+fn find_s3_spec_header(spec : seep_s3::HttpRequestSpec, name : String) -> Option[String] {
+  let target = ascii_lower_str(name)
+  for h in spec.headers {
+    if ascii_lower_str(h.name) == target {
+      return Some(h.value)
+    }
+  }
+  None
+}
+
+test "S3BlindStore create uses UNSIGNED-PAYLOAD on HTTPS unless checksum is required and keeps SHA-256 on HTTP" (w : World) {
+  let payload = Bytes::new(8192)
+  for i in 0..<payload.length() {
+    payload[i] = ((i * 29 + 11) & 255).to_byte()
+  }
+  let payload_sha = crypto::sha256_hex(payload)
+  let amz_date = "20270102T030405Z"
+
+  // 1. HTTPS + send_checksum_sha256=false -> UNSIGNED-PAYLOAD with valid SigV4 signature (PathStyle & VirtualHostStyle).
+  for style in [seep_s3::AddressingStyle::PathStyle, seep_s3::AddressingStyle::VirtualHostStyle] {
+    let https_cfg = seep_s3::S3Config::{
+      endpoint: "https://storage.example.com",
+      region: "us-east-1",
+      bucket: "blind-bucket",
+      access_key: "AKIAEXAMPLE",
+      secret_key: "secret-example-key",
+      session_token: Some("tok-123"),
+      addressing: style,
+      policy: seep_s3::EndpointPolicy::{ allow_http: false, allow_private_net: false },
+      send_checksum_sha256: false,
+    }
+    let spec = match s3_create_request_spec(https_cfg, "v4/p/ab/pack1", payload, amz_date) {
+      Ok(s) => s
+      Err(e) => panic("https create spec: " + e.to_string())
+    }
+    expect(
+      find_s3_spec_header(spec, "x-amz-content-sha256") == Some("UNSIGNED-PAYLOAD"),
+      "HTTPS S3 create must use x-amz-content-sha256: UNSIGNED-PAYLOAD",
+    )
+    expect(find_s3_spec_header(spec, "if-none-match") == Some("*"), "If-None-Match preserved")
+    expect(find_s3_spec_header(spec, "content-type") == Some("application/octet-stream"), "Content-Type preserved")
+    expect(find_s3_spec_header(spec, "x-amz-security-token") == Some("tok-123"), "session token preserved")
+    expect(spec.body == payload, "payload preserved")
+
+    // Recompute SigV4 signature via sign_s3_put_unsigned_payload and assert exact match.
+    let base_spec = match seep_s3::put_object_request(https_cfg, "v4/p/ab/pack1", Bytes::new(0), true, amz_date) {
+      Ok(s) => s
+      Err(e) => panic("base spec: " + e.to_string())
+    }
+    let expected_hdrs = match sign_s3_put_unsigned_payload(https_cfg, base_spec, amz_date) {
+      Ok(hs) => hs
+      Err(e) => panic("expected unsigned sigv4: " + e.to_string())
+    }
+    expect(
+      find_s3_spec_header(spec, "authorization") == find_header_ci(expected_hdrs, "authorization"),
+      "HTTPS UNSIGNED-PAYLOAD Authorization signature must match SigV4",
+    )
+  }
+
+  // 2. HTTPS + send_checksum_sha256=true -> preserves full SHA-256 payload hash.
+  let strict_cs_cfg = seep_s3::S3Config::{
+    endpoint: "https://storage.example.com",
+    region: "us-east-1",
+    bucket: "blind-bucket",
+    access_key: "AKIAEXAMPLE",
+    secret_key: "secret-example-key",
+    session_token: None,
+    addressing: seep_s3::AddressingStyle::PathStyle,
+    policy: seep_s3::EndpointPolicy::{ allow_http: false, allow_private_net: false },
+    send_checksum_sha256: true,
+  }
+  let cs_spec = match s3_create_request_spec(strict_cs_cfg, "v4/p/ab/pack2", payload, amz_date) {
+    Ok(s) => s
+    Err(e) => panic("https checksum create spec: " + e.to_string())
+  }
+  expect(
+    find_s3_spec_header(cs_spec, "x-amz-content-sha256") == Some(payload_sha),
+    "HTTPS with send_checksum_sha256=true must keep full SHA-256 payload hash",
+  )
+
+  // 3. Plain HTTP -> preserves full SHA-256 payload hash on wire via S3BlindStore::create.
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  expect(listener >= 0, "listen plain http s3")
+  let port = tcp_local_port(w, listener)
+  let endpoint = "http://127.0.0.1:" + port.to_string()
+  let seen_sha : Channel[String] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let cfd = tcp_accept(w, listener)
+      if cfd >= 0 {
+        let conn = http::new_conn(cfd)
+        if http::conn_read_request_timeout(w, conn, 5000) is Ok(Some(req)) {
+          let mut sha_val = ""
+          for hk in req.headers.keys() {
+            if ascii_lower_str(hk) == "x-amz-content-sha256" {
+              sha_val = req.headers.get(hk).unwrap_or("")
+            }
+          }
+          let _ = seen_sha.send(sha_val)
+          let _ = tcp_write(w, cfd, "HTTP/1.1 200 OK\r\nETag: \"ok\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        }
+        tcp_close(w, cfd)
+      }
+      tcp_close(w, listener)
+    })
+    let http_cfg = seep_s3::S3Config::new(endpoint, "us-east-1", "blind-bucket", "AKIAEXAMPLE", "secret-example-key")
+    .with_policy(seep_s3::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+    guard S3BlindStore::new(w, http_cfg, seep_runtime::HttpHopPolicy::local_http()) is Ok(store) else {
+      panic("create http s3 store")
+    }
+    expect(store.create("v4/p/ab/http-pack", payload) is Ok(seep::BlindCreate::Created), "http s3 create")
+    expect(seen_sha.recv_timeout(2000L) == Ok(Some(payload_sha)), "plain HTTP S3 create must sign full SHA-256 payload")
+    store.close()
+  })
 }

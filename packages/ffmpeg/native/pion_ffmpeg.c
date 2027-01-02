@@ -2960,6 +2960,7 @@ typedef struct reader {
     int want_w, want_h, want_rate, want_channels, want_float, threads, upright, to_sdr, hardware, deep;
     int by_command; // opens an MPEG-TS as the `ffmpeg` command does, which looks for the streams of every programme
     int uncut; // the decoders leave the edge that the codec wants cut off to the caller
+    int no_crop; // caller explicitly set `apply_cropping = false` (`PION_FFMPEG_RCFG_UNCUT`)
 
     struct SwsContext *sws;
     apart_t apart; // before `sws`
@@ -3717,9 +3718,9 @@ static int copy_from_cuda_flags(AVFrame *to, const AVFrame *from, int odd_h, int
     return rc;
 }
 
-static int copy_from_cuda(AVFrame *to, const AVFrame *from, const AVCodecContext *c) {
+static int copy_from_cuda(AVFrame *to, const AVFrame *from, const AVCodecContext *c, int uncut) {
     int odd_h = c->height % 2 != 0;
-    int trim_w = c->width % 2 != 0 && from->width == c->width + (int)from->crop_left + 1;
+    int trim_w = !uncut && c->width % 2 != 0 && from->width == c->width + (int)from->crop_left + 1;
     return copy_from_cuda_flags(to, from, odd_h, trim_w);
 }
 
@@ -3762,7 +3763,7 @@ static int fetch(reader_t *r) {
         return 0;
     }
     int cuda = r->frame->format == AV_PIX_FMT_CUDA && r->frame->hw_frames_ctx != NULL;
-    int rc = cuda ? copy_from_cuda(r->fetched, r->frame, r->video.ctx) : av_hwframe_transfer_data(r->fetched, r->frame, 0);
+    int rc = cuda ? copy_from_cuda(r->fetched, r->frame, r->video.ctx, r->uncut) : av_hwframe_transfer_data(r->fetched, r->frame, 0);
     rc = rc < 0 ? rc : av_frame_copy_props(r->fetched, r->frame);
     // Of a picture in a device's memory FFmpeg cuts off the right and the bottom only, and leaves the rest to the caller.
     rc = rc < 0 || r->uncut ? rc : av_frame_apply_cropping(r->fetched, AV_FRAME_CROP_UNALIGNED);
@@ -3846,7 +3847,8 @@ static int32_t new_decoder_with(reader_t *r, const AVStream *st, int device, AVB
 #if LIBAVCODEC_VERSION_MAJOR >= 60
     c->flags |= AV_CODEC_FLAG_COPY_OPAQUE; // for `packet_of`
 #endif
-    int32_t offered = device ? offer_device_with(r, c, codec, begins_inside(st->codecpar, NULL), get_dev, opaque) : 0;
+    int32_t offered =
+        device ? offer_device_with(r, c, codec, begins_inside(st->codecpar, NULL) || r->no_crop, get_dev, opaque) : 0;
     if (offered != 0) {
         return offered;
     }
@@ -4476,7 +4478,8 @@ static int32_t check_reader_cfg(const int64_t *cfg) {
     if (w < 0 || h < 0 || cfg[PION_FFMPEG_RCFG_RATE] < 0 || cfg[PION_FFMPEG_RCFG_CHANNELS] < 0 ||
         cfg[PION_FFMPEG_RCFG_RATE] > PION_FFMPEG_MAX_RATE || cfg[PION_FFMPEG_RCFG_CHANNELS] > PION_FFMPEG_MAX_CHANNELS ||
         cfg[PION_FFMPEG_RCFG_THREADS] < 0 || cfg[PION_FFMPEG_RCFG_THREADS] > 1024 ||
-        cfg[PION_FFMPEG_RCFG_VIDEO] < 0 || cfg[PION_FFMPEG_RCFG_AUDIO] < 0 || cfg[PION_FFMPEG_RCFG_TRACKS] < 0) {
+        cfg[PION_FFMPEG_RCFG_VIDEO] < 0 || cfg[PION_FFMPEG_RCFG_AUDIO] < 0 || cfg[PION_FFMPEG_RCFG_TRACKS] < 0 ||
+        (cfg[PION_FFMPEG_RCFG_UNCUT] != 0 && cfg[PION_FFMPEG_RCFG_UNCUT] != 1)) {
         return PION_FFMPEG_E_BAD_ARG;
     }
     int64_t surfaces = cfg[PION_FFMPEG_RCFG_SURFACES];
@@ -4603,6 +4606,8 @@ static int32_t reader_setup(reader_t *r, const int64_t *cfg) {
     r->deep = cfg[PION_FFMPEG_RCFG_DEEP] != 0;
     r->hardware = cfg[PION_FFMPEG_RCFG_HARDWARE] != 0;
     r->surfaces = (int)cfg[PION_FFMPEG_RCFG_SURFACES];
+    r->no_crop |= cfg[PION_FFMPEG_RCFG_UNCUT] != 0;
+    r->uncut |= r->no_crop;
     r->held = r->surfaces > 0 ? av_buffer_allocz(1) : NULL;
     r->pkt = av_packet_alloc();
     r->edit_pkt = av_packet_alloc();
@@ -7934,12 +7939,14 @@ int64_t pion_ffmpeg_reader_take_skipped_video(int64_t h) {
 
 int32_t pion_ffmpeg_reader_video_discard(int64_t h, int32_t mode) {
     enum AVDiscard d;
-    if (mode == PION_FFMPEG_DISCARD_DEFAULT) {
-        d = AVDISCARD_DEFAULT;
-    } else if (mode == PION_FFMPEG_DISCARD_NONREF) {
-        d = AVDISCARD_NONREF;
-    } else {
-        return PION_FFMPEG_E_BAD_ARG;
+    switch (mode) {
+    case PION_FFMPEG_DISCARD_DEFAULT:  d = AVDISCARD_DEFAULT; break;
+    case PION_FFMPEG_DISCARD_NONREF:   d = AVDISCARD_NONREF; break;
+    case PION_FFMPEG_DISCARD_BIDIR:    d = AVDISCARD_BIDIR; break;
+    case PION_FFMPEG_DISCARD_NONINTRA: d = AVDISCARD_NONINTRA; break;
+    case PION_FFMPEG_DISCARD_NONKEY:   d = AVDISCARD_NONKEY; break;
+    case PION_FFMPEG_DISCARD_ALL:      d = AVDISCARD_ALL; break;
+    default: return PION_FFMPEG_E_BAD_ARG;
     }
     pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_READER);
     if (s == NULL) {
@@ -14706,7 +14713,7 @@ static int add_cue(const AVSubtitle *sub, enum AVCodecID id, AVBPrint *texts) {
 // Gives the cues their final times: one of which the file did not say how long it is shown (its end is UNKNOWN) stays
 // until one that starts after it. What was over before the file starts is left out, with its two strings in `texts`,
 // and so is what lies beyond FAR_US. Answers how many are left.
-static int64_t settle_cues(int64_t *times, int64_t n, char *texts, unsigned *len) {
+static int64_t settle_cues(int64_t *times, int64_t n, char *texts, unsigned *len, int fix_duration) {
     int64_t after = PION_FFMPEG_UNKNOWN, kept = 0;
     for (int64_t i = n - 1; i >= 0; i--) {
         int64_t start = times[2 * i];
@@ -14715,7 +14722,8 @@ static int64_t settle_cues(int64_t *times, int64_t n, char *texts, unsigned *len
         } else if (after <= start) {
             after = PION_FFMPEG_UNKNOWN;
         }
-        if (times[2 * i + 1] == PION_FFMPEG_UNKNOWN) {
+        if (times[2 * i + 1] == PION_FFMPEG_UNKNOWN ||
+            (fix_duration && after != PION_FFMPEG_UNKNOWN && times[2 * i + 1] > after)) {
             times[2 * i + 1] = after != PION_FFMPEG_UNKNOWN ? after : clamp_us(start + CUE_OPEN_US);
         }
     }
@@ -14750,13 +14758,14 @@ static uint8_t *pack_cues(const int64_t *times, int64_t n, const AVBPrint *texts
     return out;
 }
 
-int64_t pion_ffmpeg_subtitles(const char *path, int64_t path_len, const uint8_t *data, int64_t data_len, int32_t stream,
-                              uint8_t **out) {
+int64_t pion_ffmpeg_subtitles_ex(const char *path, int64_t path_len, const uint8_t *data, int64_t data_len, int32_t stream,
+                                 int32_t fix_duration, uint8_t **out) {
     if (out == NULL) {
         return PION_FFMPEG_E_BAD_ARG;
     }
     *out = NULL;
-    if ((path == NULL ? data == NULL || data_len <= 0 : !is_text(path, path_len) || path_len == 0) || stream < -1) {
+    if ((path == NULL ? data == NULL || data_len <= 0 : !is_text(path, path_len) || path_len == 0) || stream < -1 ||
+        (fix_duration != 0 && fix_duration != 1)) {
         return PION_FFMPEG_E_BAD_ARG;
     }
     int32_t st = begin();
@@ -14819,7 +14828,7 @@ int64_t pion_ffmpeg_subtitles(const char *path, int64_t path_len, const uint8_t 
     }
     if (st == 0) {
         int complete = av_bprint_is_complete(&texts);
-        n = complete ? settle_cues(times, n, texts.str, &texts.len) : 0;
+        n = complete ? settle_cues(times, n, texts.str, &texts.len, fix_duration) : 0;
         *out = complete ? pack_cues(times, n, &texts) : NULL;
         st = *out == NULL ? PION_FFMPEG_E_NOMEM : 0;
     }
@@ -14829,6 +14838,11 @@ int64_t pion_ffmpeg_subtitles(const char *path, int64_t path_len, const uint8_t 
     close_source(&r);
     av_packet_free(&pkt);
     return st != 0 ? st : n;
+}
+
+int64_t pion_ffmpeg_subtitles(const char *path, int64_t path_len, const uint8_t *data, int64_t data_len, int32_t stream,
+                              uint8_t **out) {
+    return pion_ffmpeg_subtitles_ex(path, path_len, data, data_len, stream, 0, out);
 }
 
 static int is_closing(void *arg) { return (a_load64(&((remux_t *)arg)->slot->state) & PION_FFMPEG_ST_CLOSING) != 0; }

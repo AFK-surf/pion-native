@@ -156,6 +156,8 @@ int32_t pion_ffmpeg_has_codec(const char *name, int64_t len, int32_t encoder);
 #define PION_FFMPEG_LIST_SAMPLE_FORMATS  5
 #define PION_FFMPEG_LIST_CHANNEL_LAYOUTS 6
 #define PION_FFMPEG_LIST_HWACCELS        7
+#define PION_FFMPEG_LIST_DISPOSITIONS    8
+#define PION_FFMPEG_LIST_COLORS          9
 
 int64_t pion_ffmpeg_list(int32_t kind, uint8_t **out);
 
@@ -184,7 +186,9 @@ void pion_ffmpeg_free(void *p);
 // How many pictures the caller may hold where the video hardware put them (`reader_next_decoded`); 0 = none. Needs HARDWARE,
 // and E_BAD_ARG with what only RGBA can have: WIDTH, HEIGHT, DEEP.
 #define PION_FFMPEG_RCFG_SURFACES 14
-#define PION_FFMPEG_RCFG_CELLS    15
+// 1 = leave codec conformance cropping unapplied (`-apply_cropping 0`); 0 = apply cropping (default).
+#define PION_FFMPEG_RCFG_UNCUT    15
+#define PION_FFMPEG_RCFG_CELLS    16
 
 // What the caller says of an input. Right after one of these, `strerror` on the same thread names the option or format,
 // and for a refused one what to do instead.
@@ -339,6 +343,9 @@ int64_t pion_ffmpeg_reader_cover(int64_t h, uint8_t **out);
 // pictures of `transfer` have them (PION_FFMPEG_TRANSFER_*): in HDR white is 203 cd/m2. pion_ffmpeg_reader_seek then goes
 // to what is on at that time; pion_ffmpeg_reader_next gives nothing.
 int32_t pion_ffmpeg_reader_bitmaps(int64_t h, int32_t stream, int32_t transfer);
+// Same as `pion_ffmpeg_reader_bitmaps`, with an optional explicit canvas size (`width` and `height` both 0 = infer from
+// the subtitle stream or a sibling video stream, else both positive within `PION_FFMPEG_MAX_SIDE`/`PION_FFMPEG_MAX_PIXELS`).
+int32_t pion_ffmpeg_reader_bitmaps_canvas(int64_t h, int32_t stream, int32_t transfer, int32_t width, int32_t height);
 // The next subtitle: info[5] = start, end (us; UNKNOWN = the input ends without saying), width and height of the canvas
 // that places are in, number of rectangles. `*out` (free it with pion_ffmpeg_free) holds x, y, width, height and whether
 // it is forced (int64) of each, then their pictures, RGBA with 4 bytes a pixel. Returns its length, 0 at the end. It reads
@@ -352,6 +359,10 @@ int64_t pion_ffmpeg_reader_bitmap(int64_t h, uint8_t **out, int64_t *info);
 // with a NUL. Returns how many there are.
 int64_t pion_ffmpeg_subtitles(const char *path, int64_t path_len, const uint8_t *data, int64_t data_len, int32_t stream,
                               uint8_t **out);
+// Same as `pion_ffmpeg_subtitles`, with `fix_duration` (0 or 1): when 1, clamps each cue's end time to the next strictly
+// later cue's start time when open-ended or overlapping (`-fix_sub_duration`).
+int64_t pion_ffmpeg_subtitles_ex(const char *path, int64_t path_len, const uint8_t *data, int64_t data_len, int32_t stream,
+                                 int32_t fix_duration, uint8_t **out);
 
 // The closed captions (CEA-608) in the pictures of stream `stream`, or in a track of their own; -1: such a track, or else the
 // best video. `channel`: 1 to 4 as in CC1 to CC4, 0 = the one that says something first. As pion_ffmpeg_subtitles, but never
@@ -441,8 +452,12 @@ int32_t pion_ffmpeg_reader_skip_video(int64_t h, int64_t min_pts_us);
 int64_t pion_ffmpeg_reader_take_skipped_video(int64_t h);
 
 // Video decoder frame-discard modes for `pion_ffmpeg_reader_video_discard`.
-#define PION_FFMPEG_DISCARD_DEFAULT 0
-#define PION_FFMPEG_DISCARD_NONREF  1
+#define PION_FFMPEG_DISCARD_DEFAULT  0
+#define PION_FFMPEG_DISCARD_NONREF   1
+#define PION_FFMPEG_DISCARD_BIDIR    2
+#define PION_FFMPEG_DISCARD_NONINTRA 3
+#define PION_FFMPEG_DISCARD_NONKEY   4
+#define PION_FFMPEG_DISCARD_ALL      5
 
 // Controls which video frames the decoder itself skips (`AVCodecContext::skip_frame`).
 // `pion_ffmpeg_reader_seek` resets it to `PION_FFMPEG_DISCARD_DEFAULT`.
@@ -813,6 +828,9 @@ int64_t pion_ffmpeg_transcode_fonts(int64_t h, uint8_t **out);
 // Enables hardware-accelerated decoding (and zero-copy GPU scaling/encoding when compatible) for input `index`
 // (`-1` = the input added last). `hardware`: 0 = off, 1 = auto (falls back to CPU silently).
 int32_t pion_ffmpeg_transcode_set_hardware(int64_t h, int32_t index, int32_t hardware);
+// Controls codec/container conformance cropping (`-apply_cropping`) for input `index` (`-1` = last added).
+// `apply`: 1 = apply cropping (default), 0 = leave uncropped coded frames intact.
+int32_t pion_ffmpeg_transcode_set_cropping(int64_t h, int32_t index, int32_t apply);
 // Reports which stages of a transcoder used hardware acceleration: info[4] = {decode, scale, encode, zero_copy} (0 or 1).
 int32_t pion_ffmpeg_transcode_hardware(int64_t h, int64_t *info);
 // Ends a step that runs on another thread at its next frame. Removes the temporary files unless complete.
@@ -891,6 +909,10 @@ int64_t pion_ffmpeg_writer_open_outlet_with(void *extras, int64_t outlet, const 
 // index. `start_us` / `end_us` = UNKNOWN for open-ended. `threads` = 0 for automatic (decode only).
 int64_t pion_ffmpeg_inspect_open(const char *path, int64_t path_len, const uint8_t *data, int64_t data_len,
                                  int32_t decode, int32_t stream, int64_t start_us, int64_t end_us, int32_t threads);
+// Same as `pion_ffmpeg_inspect_open`, with optional packed `Input` specification (`input`, `input_len`; 0 = default).
+int64_t pion_ffmpeg_inspect_open_input(const char *path, int64_t path_len, const uint8_t *data, int64_t data_len,
+                                       int32_t decode, int32_t stream, int64_t start_us, int64_t end_us, int32_t threads,
+                                       const char *input, int64_t input_len);
 int32_t pion_ffmpeg_inspect_clock(int64_t h, int64_t *start_us);
 int32_t pion_ffmpeg_inspect_info(int64_t h, int64_t *info, char *format);
 int32_t pion_ffmpeg_inspect_stream(int64_t h, int32_t index, int64_t *info, char *codec, char *pixel_format);

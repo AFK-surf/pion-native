@@ -223,7 +223,7 @@ static int32_t inspect_add_decoder(inspect_t *in, int index) {
         in->dec_cap = ncap;
     }
     AVStream *s = in->r->fmt->streams[index];
-    const AVCodec *codec = avcodec_find_decoder(s->codecpar->codec_id);
+    const AVCodec *codec = input_decoder_for(in->r, s);
     if (codec == NULL) {
         return no_decoder(s->codecpar->codec_id);
     }
@@ -256,7 +256,7 @@ static int32_t inspect_add_decoder(inspect_t *in, int index) {
     rc = avcodec_open2(ctx, codec, NULL);
     if (rc < 0) {
         avcodec_free_context(&ctx);
-        return status_of(rc);
+        return input_decode_err(in->r, s, codec, status_of(rc));
     }
     in->decs[in->n_decs++] = (inspect_dec_t){.index = index, .ctx = ctx, .defer_explode = defer_explode, .first.delay = delay};
     s->discard = AVDISCARD_DEFAULT;
@@ -309,10 +309,12 @@ static void inspect_drain_all(inspect_t *in) {
     }
 }
 
-int64_t pion_ffmpeg_inspect_open(const char *path, int64_t path_len, const uint8_t *data, int64_t data_len,
-                                 int32_t decode, int32_t stream, int64_t start_us, int64_t end_us, int32_t threads) {
+int64_t pion_ffmpeg_inspect_open_input(const char *path, int64_t path_len, const uint8_t *data, int64_t data_len,
+                                       int32_t decode, int32_t stream, int64_t start_us, int64_t end_us, int32_t threads,
+                                       const char *input, int64_t input_len) {
     if ((path == NULL ? data == NULL || data_len <= 0 || (uint64_t)data_len > SIZE_MAX : !is_text(path, path_len) || path_len == 0) ||
         (decode != 0 && decode != 1) || stream < -1 || threads < 0 || threads > 1024 ||
+        input_len < 0 || (input_len > 0 && input == NULL) ||
         (start_us != PION_FFMPEG_UNKNOWN && (start_us < -FAR_US / 2 || start_us > FAR_US / 2)) ||
         (end_us != PION_FFMPEG_UNKNOWN && (end_us < -FAR_US / 2 || end_us > FAR_US / 2)) ||
         (start_us != PION_FFMPEG_UNKNOWN && end_us != PION_FFMPEG_UNKNOWN && end_us <= start_us)) {
@@ -349,8 +351,17 @@ int64_t pion_ffmpeg_inspect_open(const char *path, int64_t path_len, const uint8
         inspect_free(in);
         return PION_FFMPEG_E_NOMEM;
     }
+    if (input_len > 0) {
+#if !defined(__EMSCRIPTEN__)
+        st = input_learn(input, input_len, &r->input);
+#else
+        st = AVERROR(ENOSYS);
+#endif
+    }
     int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {0, 0, 0, 0, 0, 0, threads};
-    st = reader_start(r, url, cfg);
+    if (st == 0) {
+        st = reader_start(r, url, cfg);
+    }
     if (st == 0 && (is_far(r->start_us) || (r->fmt->duration != AV_NOPTS_VALUE && is_far(r->fmt->duration)))) {
         st = AVERROR_INVALIDDATA;
     }
@@ -458,6 +469,10 @@ int64_t pion_ffmpeg_inspect_open(const char *path, int64_t path_len, const uint8
                     again->let_go = r->let_go;
                     again->keeper = r->keeper;
                     r->let_go = NULL; // that is up to the new one
+#if !defined(__EMSCRIPTEN__)
+                    again->input = r->input;
+                    r->input = NULL;
+#endif
                     reader_free(r);
                     in->r = r = again;
                     st = reader_start(r, url, cfg);
@@ -490,6 +505,12 @@ int64_t pion_ffmpeg_inspect_open(const char *path, int64_t path_len, const uint8
         inspect_free(in);
     }
     return h;
+}
+
+int64_t pion_ffmpeg_inspect_open(const char *path, int64_t path_len, const uint8_t *data, int64_t data_len,
+                                 int32_t decode, int32_t stream, int64_t start_us, int64_t end_us, int32_t threads) {
+    return pion_ffmpeg_inspect_open_input(path, path_len, data, data_len, decode, stream, start_us, end_us, threads,
+                                          NULL, 0);
 }
 
 int32_t pion_ffmpeg_inspect_clock(int64_t h, int64_t *start_us) {

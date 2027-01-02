@@ -1,6 +1,6 @@
 // Streaming packet and frame inspection.
 
-extern "C" fn pion_ffmpeg_inspect_open(
+extern "C" fn pion_ffmpeg_inspect_open_input(
   path : Ptr,
   path_len : Int64,
   data : Ptr,
@@ -10,6 +10,8 @@ extern "C" fn pion_ffmpeg_inspect_open(
   start_us : Int64,
   end_us : Int64,
   threads : Int,
+  input : Ptr,
+  input_len : Int64,
 ) -> Int64
 extern "C" fn pion_ffmpeg_inspect_clock(h : Int64, start_us : Ptr) -> Int
 extern "C" fn pion_ffmpeg_inspect_info(h : Int64, info : Ptr, format : Ptr) -> Int
@@ -142,16 +144,24 @@ fn inspect_open_raw(
   start_us : Option[Int64],
   end_us : Option[Int64],
   threads : Int,
+  input : Option[Input],
 ) -> Result[Int64, FfmpegError] {
   let si = match stream {
     Some(i) => if i < 0 { return Err(FfmpegError::BadArg) } else { i }
     None => -1
   }
+  let text = match input {
+    None => Bytes::new(0)
+    Some(i) => match input_text(i) {
+      Some(text) => text
+      None => return Err(FfmpegError::BadArg)
+    }
+  }
   let h = with_source(
     source,
     fn(s : Given) -> Int64 {
-      unsafe {
-        pion_ffmpeg_inspect_open(
+      let r = unsafe {
+        pion_ffmpeg_inspect_open_input(
           s.path,
           s.path_len,
           s.data,
@@ -161,8 +171,12 @@ fn inspect_open_raw(
           or_unknown(start_us),
           or_unknown(end_us),
           threads,
+          bytes_data_ptr(text),
+          text.length().to_int64(),
         )
       }
+      let _ = text.length()
+      r
     },
   )
   if h > 0L {
@@ -243,14 +257,16 @@ unsafe fn light_from_cells(cells : Ptr) -> Option[Light] {
 /// its own DTS reaches `end_us` (so B-frames whose PTS precedes `end_us` and wide-interleaved tracks are not
 /// missed; sparse tracks stop once another stream is 10 s past `end_us`). Set `data: true` to copy each
 /// packet's raw compressed bytes and packet side data into `PacketInfo`.
+/// `input` optionally specifies the demuxer format, demuxer options, or per-stream decoders (`Input`).
 pub fn PacketReader::open(
   source : Source,
   stream : Option[Int] = None,
   start_us : Option[Int64] = None,
   end_us : Option[Int64] = None,
   data : Bool = false,
+  input : Option[Input] = None,
 ) -> Result[PacketReader, FfmpegError] {
-  let h = inspect_open_raw(source, 0, stream, start_us, end_us, 0)?
+  let h = inspect_open_raw(source, 0, stream, start_us, end_us, 0, input)?
   Ok(PacketReader::{ handle: h, want_data: data })
 }
 
@@ -363,6 +379,7 @@ pub fn PacketReader::close(self : PacketReader) -> Result[Unit, FfmpegError] {
 /// the nearest keyframe at or before `start_us`, and only frames at or after `start_us` are returned.
 /// `threads`: decoder threads (`0` = automatic). Set `side_data: true` to copy each frame's raw FFmpeg
 /// side data into `FrameInfo.side_data`.
+/// `input` optionally specifies the demuxer format, demuxer options, or per-stream decoders (`ffprobe -c` / `-codec`).
 pub fn FrameReader::open(
   source : Source,
   stream : Option[Int] = None,
@@ -370,8 +387,9 @@ pub fn FrameReader::open(
   end_us : Option[Int64] = None,
   threads : Int = 0,
   side_data : Bool = false,
+  input : Option[Input] = None,
 ) -> Result[FrameReader, FfmpegError] {
-  let h = inspect_open_raw(source, 1, stream, start_us, end_us, threads)?
+  let h = inspect_open_raw(source, 1, stream, start_us, end_us, threads, input)?
   Ok(FrameReader::{ handle: h, want_side_data: side_data })
 }
 

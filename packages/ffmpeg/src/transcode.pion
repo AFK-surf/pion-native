@@ -49,6 +49,7 @@ extern "C" fn pion_ffmpeg_transcode_stop(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_transcode_missing(h : Int64, out : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_transcode_fonts(h : Int64, out : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_transcode_set_hardware(h : Int64, index : Int, hardware : Int) -> Int
+extern "C" fn pion_ffmpeg_transcode_set_cropping(h : Int64, index : Int, apply : Int) -> Int
 extern "C" fn pion_ffmpeg_transcode_hardware(h : Int64, info : Ptr) -> Int
 extern "C" fn pion_ffmpeg_transcode_close(h : Int64) -> Int
 
@@ -292,6 +293,12 @@ fn give_clip(h : Int64, c : Clip) -> Int {
         }
       }
       Hardware::Off => ()
+    }
+    if !c.apply_cropping {
+      let crc = unsafe { pion_ffmpeg_transcode_set_cropping(h, -1, 0) }
+      if crc != 0 {
+        return crc
+      }
     }
   }
   rc

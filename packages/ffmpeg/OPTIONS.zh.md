@@ -58,7 +58,7 @@
 | `-copy_unknown` | 把不认识的流也原样带上 | 数据流一律不带 | 还不能（先不做） |
 | `-dcodec` | 数据流的 `-c` | 同 `-copy_unknown`；[`PacketReader`](API.md#packetreader) 能读出里面的字节 | 还不能（先不做） |
 | `-dframes` | 数据流的 `-frames` | 同 `-copy_unknown` | 还不能（先不做） |
-| `-discard` | 让它读的时候就丢掉一部分帧，比如只留关键帧 | 只有 [`Reader`](API.md#readerset_video_discard) 有，而且只能丢没人参考的帧 | 还不能（先不做） |
+| `-discard` | 让它读的时候就丢掉一部分帧，比如只留关键帧 | [`Reader::set_video_discard`](API.md#readerset_video_discard) 配 [`VideoDiscard`](API.md#videodiscard)（`Default`、`NonRef`、`Bidir`、`NonIntra`、`NonKey`、`All`） | 能 |
 | `-program` | 在传输流里编出一个节目 | 所有流都在同一个节目里 | 还不能（先不做） |
 | `-stream_group` 7.1 起 | 把几路流编成一组（拼图、分层的声音） | 只有 HEIF 拼图和 IAMF 用得到 | 还不能（先不做） |
 | `-streamid` | 指定流在文件里的编号（MPEG-TS 的 PID） | [`WriterConfig`](API.md#writerconfig) 里 `options: [("mpegts_start_pid", "300")]`：第一路是 300，往后 301、302 | 能，比过 |
@@ -112,7 +112,7 @@
 | `-top` 到 7.1 | 隔行画面先放哪一场 | `filter="setfield=tff"` | 能，比过 |
 | `-autorotate` | 手机竖拍的自动转正（默认开） | 编码时一直会转。不想转：[`Reader`](API.md#readeropen) 不写 `upright` | 能，比过 |
 | `-autoscale` | 画面中途变尺寸时，都缩成第一帧那么大（默认开） | 一直会缩，关不掉 | 还不能（先不做） |
-| `-apply_cropping` 7.1 起 | 按文件说的裁掉不显示的边（默认开） | 一直会裁，关不掉 | 还不能（先不做） |
+| `-apply_cropping` 7.1 起 | 按文件说的裁掉不显示的边（默认开） | [`ReadOptions`](API.md#readoptions) 或 [`Clip`](API.md#clip) 里写 `apply_cropping: false` | 能，比过 |
 | `-display_rotation` 7.1 起 | 不重编，只改「播放时转多少度」 | [`remux`](API.md#remux) / [`Remuxer`](API.md#remuxercreate) 或 copy [`VideoConfig`](API.md#videoconfig) 的 `rotation`（顺时针，只收 0、90、180、270；`-display_rotation 90` → `Some(270)`）；未传的那项保持原片值（MP4、MOV、M4V、3GP、Matroska、WebM） | 能，比过 |
 | `-display_hflip` 7.1 起 | 同上，左右翻 | [`remux`](API.md#remux) / [`Remuxer`](API.md#remuxercreate) 或 copy [`VideoConfig`](API.md#videoconfig) 传 `mirrored=Some(true), rotation=Some(0)`（未传另一项时保持原片值） | 能，比过 |
 | `-display_vflip` 7.1 起 | 同上，上下翻 | [`remux`](API.md#remux) / [`Remuxer`](API.md#remuxercreate) 或 copy [`VideoConfig`](API.md#videoconfig) 传 `mirrored=Some(true), rotation=Some(180)`（未传另一项时保持原片值） | 能，比过 |
@@ -208,9 +208,9 @@
 
 | 选项 | 干什么 | 我们怎么写 | 状态 |
 | --- | --- | --- | --- |
-| `-fix_sub_duration` | 下一条字幕出来时，上一条就收掉 | 文字字幕：在 `read_subtitles` 和 `write_subtitles` 之间改每条 [`Cue`](API.md#cue) 的 `end_us` | 还不能（先不做） |
+| `-fix_sub_duration` | 下一条字幕出来时，上一条就收掉 | [`read_subtitles`](API.md#read_subtitles) 传 `fix_duration=true`；图片字幕的 [`SubtitleReader`](API.md#subtitlereader) 默认如此 | 能 |
 | `-fix_sub_duration_heartbeat` 7.1 起 | 直播时，每到关键帧也收一次 | 同 `-fix_sub_duration` | 还不能（先不做） |
-| `-canvas_size` | 图片字幕按多大的画面来摆 | 从流里读；流里没写就报 `NO_CANVAS` | 还不能（先不做） |
+| `-canvas_size` | 图片字幕按多大的画面来摆 | [`SubtitleReader::open`](API.md#subtitlereaderopen) 或 [`open_feed`](API.md#subtitlereaderopen_feed) 传 `canvas=Some((720, 576))` | 能 |
 
 ### 运行的时候
 
@@ -267,8 +267,8 @@
 | `-pix_fmts` | 列出像素格式 | `ffmpeg::pixel_formats()` | 能，比过 |
 | `-sample_fmts` | 列出采样格式 | `ffmpeg::sample_formats()` | 能，比过 |
 | `-layouts` | 列出声道布局 | `ffmpeg::channel_layouts()` | 能，比过 |
-| `-dispositions` | 列出 `-disposition` 能用的标记 | 写在 [`Remuxer::create`](API.md#remuxercreate) 的说明里 | 还不能（先不做） |
-| `-colors` | 列出滤镜能用的颜色名 | 颜色可以写成数字：`color=0x336699` | 还不能（先不做） |
+| `-dispositions` | 列出 `-disposition` 能用的标记 | `ffmpeg::dispositions()` | 能，比过 |
+| `-colors` | 列出滤镜能用的颜色名 | `ffmpeg::colors()` | 能，比过 |
 | `-devices` | 列出能从哪几类设备录 | 摄像头、话筒和屏幕：[`ffmpeg_devices`](../ffmpeg_devices/README.zh.md) | 能 |
 | `-sources` | 列出能录的设备 | `ffmpeg_devices` 的 [`list`](../ffmpeg_devices/API.md#list) | 能 |
 | `-sinks` | 列出能放声音的设备 | [`audio_out`](../audio_out/README.zh.md) 用系统里选定的那个 | 还不能（先不做） |
@@ -296,8 +296,8 @@
 | --- | --- | --- | --- |
 | `-i` | 看哪个文件 | [`probe`](API.md#probe)；网址用 [`Reader::open_url`](API.md#readeropen_url)，再 [`Reader::info`](API.md#readerinfo) | 能 |
 | `-f` | 指明是哪种格式，不让它自己猜 | [`ReadOptions`](API.md#readoptions) 里写 `input: Some(ffmpeg::raw_video("yuv420p", 640, 360, 25))`，别的格式用 [`input`](API.md#input-1) 写名字；再 [`Reader::open`](API.md#readeropen)、[`Reader::info`](API.md#readerinfo) | 能，比过 |
-| `-c` 9.0 起 | 用哪个解码器看每一帧 | 用这种编码默认的那个 | 还不能（先不做） |
-| `-codec` 9.0 起 | 同上 | 同 `-c` | 还不能（先不做） |
+| `-c` 9.0 起 | 用哪个解码器看每一帧 | [`FrameReader::open`](API.md#framereaderopen) 或 [`PacketReader::open`](API.md#packetreaderopen) 传 `input=Some(ffmpeg::input(decoders=[("v", "h264")]))` | 能 |
+| `-codec` 9.0 起 | 同上 | 同 `-c` | 能 |
 | `-select_streams` | 只看这几路 | [`PacketReader::open`](API.md#packetreaderopen) 和 [`FrameReader::open`](API.md#framereaderopen) 的 `stream` | 能，比过 |
 | `-read_intervals` | 只看从哪到哪 | 同样两个的 `start_us` 和 `end_us` | 能，比过，有差别：结尾多两个 B 帧 |
 | `-show_format` | 格式、时长、码率、标签 | `probe` 返回的 [`MediaInfo`](API.md#mediainfo) | 能，比过 |

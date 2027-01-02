@@ -24,6 +24,7 @@ typedef struct bitmaps {
     int stream;
     AVCodecContext *ctx;
     int transfer;
+    int canvas_w, canvas_h; // caller-supplied canvas size (`-canvas_size`); 0 = infer from stream/video
     bitmap_set_t now;  // the last set that shows something; its end may still come
     bitmap_set_t next; // read already, by a seek
     int has_next, held; // held: the reader's packet was not used yet
@@ -56,7 +57,7 @@ static int is_bitmap_codec(enum AVCodecID id) {
     return d != NULL && (d->props & AV_CODEC_PROP_BITMAP_SUB) != 0;
 }
 
-static int32_t open_bitmap_decoder(const reader_t *r, const AVStream *st, AVCodecContext **out) {
+static int32_t open_bitmap_decoder(const reader_t *r, const AVStream *st, int canvas_w, int canvas_h, AVCodecContext **out) {
     const AVCodec *codec = input_decoder_for(r, st);
     if (codec == NULL) {
         return no_decoder(st->codecpar->codec_id);
@@ -64,6 +65,10 @@ static int32_t open_bitmap_decoder(const reader_t *r, const AVStream *st, AVCode
     AVCodecContext *c = avcodec_alloc_context3(codec);
     int rc = c == NULL ? AVERROR(ENOMEM) : avcodec_parameters_to_context(c, st->codecpar);
     if (rc >= 0) {
+        if (canvas_w > 0 && canvas_h > 0) {
+            c->width = canvas_w;
+            c->height = canvas_h;
+        }
         c->pkt_timebase = st->time_base;
         c->err_recognition |= AV_EF_EXPLODE; // PGS otherwise leaves out what it cannot decode
         rc = avcodec_open2(c, codec, NULL);
@@ -79,7 +84,7 @@ static int32_t open_bitmap_decoder(const reader_t *r, const AVStream *st, AVCode
 // Forgets all that came so far. These decoders have no flush, so this takes a new one.
 static int32_t bitmaps_reset(const reader_t *r, bitmaps_t *b) {
     AVCodecContext *c = NULL;
-    int32_t st = open_bitmap_decoder(r, r->fmt->streams[b->stream], &c);
+    int32_t st = open_bitmap_decoder(r, r->fmt->streams[b->stream], b->canvas_w, b->canvas_h, &c);
     if (st == 0) {
         avcodec_free_context(&b->ctx);
         b->ctx = c;
@@ -189,7 +194,7 @@ static int spu_is_clear(const AVStream *st, const AVPacket *pkt) {
     AVCodecContext *c = NULL;
     int clear = 0;
     if (copy != NULL && first != NULL && av_packet_make_writable(copy) >= 0 && spu_cover(copy->data, copy->size) &&
-        open_bitmap_decoder(NULL, st, &c) == 0) {
+        open_bitmap_decoder(NULL, st, 0, 0, &c) == 0) {
         AVSubtitle sub = {0};
         first->data = opaque;
         first->size = 14;
@@ -262,8 +267,14 @@ static void to_hdr(int transfer, const uint8_t *from, uint8_t *to) {
     }
 }
 
-// The canvas: what the subtitles say, else the size of the picture beside them, as `ffmpeg` has it. 0 when nobody says.
+// The canvas: caller's explicit canvas, else what the subtitles say, else the size of the picture beside them, as `ffmpeg`
+// has it. 0 when nobody says.
 static int bitmap_size(const reader_t *r, const bitmaps_t *b, int *w, int *h) {
+    if (b->canvas_w > 0 && b->canvas_h > 0) {
+        *w = b->canvas_w;
+        *h = b->canvas_h;
+        return 1;
+    }
     const AVCodecParameters *par = r->fmt->streams[b->stream]->codecpar;
     *w = b->ctx->width > 0 && b->ctx->height > 0 ? b->ctx->width : par->width;
     *h = b->ctx->width > 0 && b->ctx->height > 0 ? b->ctx->height : par->height;
@@ -672,9 +683,13 @@ static int32_t seek_bitmaps(reader_t *r, const pion_ffmpeg_slot_t *slot, int64_t
     return st;
 }
 
-int32_t pion_ffmpeg_reader_bitmaps(int64_t h, int32_t stream, int32_t transfer) {
-    if (stream < -1 || transfer < PION_FFMPEG_TRANSFER_SDR || transfer > PION_FFMPEG_TRANSFER_HLG) {
+int32_t pion_ffmpeg_reader_bitmaps_canvas(int64_t h, int32_t stream, int32_t transfer, int32_t width, int32_t height) {
+    if (stream < -1 || transfer < PION_FFMPEG_TRANSFER_SDR || transfer > PION_FFMPEG_TRANSFER_HLG ||
+        width < 0 || height < 0 || (width == 0) != (height == 0)) {
         return PION_FFMPEG_E_BAD_ARG;
+    }
+    if (width > 0 && !size_ok(width, height)) {
+        return PION_FFMPEG_E_LIMIT;
     }
     pion_ffmpeg_slot_t *slot = acquire(h, PION_FFMPEG_SLOT_READER);
     if (slot == NULL) {
@@ -709,8 +724,11 @@ int32_t pion_ffmpeg_reader_bitmaps(int64_t h, int32_t stream, int32_t transfer) 
     if (st == 0) {
         b->stream = found;
         b->transfer = transfer;
+        b->canvas_w = width;
+        b->canvas_h = height;
         b->spu = av_packet_alloc();
-        st = b->spu == NULL ? PION_FFMPEG_E_NOMEM : open_bitmap_decoder(r, r->fmt->streams[found], &b->ctx);
+        st = b->spu == NULL ? PION_FFMPEG_E_NOMEM
+                            : open_bitmap_decoder(r, r->fmt->streams[found], width, height, &b->ctx);
     }
     int alone = 1;
     for (unsigned i = 0; i < r->fmt->nb_streams; i++) {
@@ -727,6 +745,10 @@ int32_t pion_ffmpeg_reader_bitmaps(int64_t h, int32_t stream, int32_t transfer) 
     }
     release(slot);
     return st;
+}
+
+int32_t pion_ffmpeg_reader_bitmaps(int64_t h, int32_t stream, int32_t transfer) {
+    return pion_ffmpeg_reader_bitmaps_canvas(h, stream, transfer, 0, 0);
 }
 
 int64_t pion_ffmpeg_reader_bitmap(int64_t h, uint8_t **out, int64_t *info) {

@@ -587,6 +587,24 @@ static void test_bitmaps_dvd(void) {
         EQ(next_subtitle(r, &s), PION_FFMPEG_E_NO_CANVAS);
     }
     EQ(pion_ffmpeg_reader_close(r), 0);
+    // Explicit canvas_size (`-canvas_size`) supplies the size when neither the stream nor a video track says it,
+    // and persists across seeks (bitmaps_reset).
+    r = reader(path, 0, 0);
+    EQ(pion_ffmpeg_reader_bitmaps_canvas(r, -1, 0, W, 0), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_reader_bitmaps_canvas(r, -1, 0, 0, H), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_reader_bitmaps_canvas(r, -1, 0, -1, H), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_reader_bitmaps_canvas(r, -1, 0, PION_FFMPEG_MAX_SIDE + 1, H), PION_FFMPEG_E_LIMIT);
+    EQ(pion_ffmpeg_reader_bitmaps_canvas(r, -1, 0, W, H), 0);
+    check_reads(r, want, 4, W, H, 1);
+    // Explicit canvas_size also overrides a different size from the stream/video.
+    f.pictures = FRAMES;
+    f.named = 1;
+    f.w = 720;
+    f.h = 576;
+    make_film(path, &f, cues, 4);
+    r = reader(path, 0, 0);
+    EQ(pion_ffmpeg_reader_bitmaps_canvas(r, -1, 0, 640, 480), 0);
+    check_reads(r, want, 4, 640, 480, 1);
 }
 
 static void test_bitmaps_dvb(void) {

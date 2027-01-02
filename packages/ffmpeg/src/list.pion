@@ -60,3 +60,13 @@ pub fn channel_layouts() -> Array[String] {
 pub fn hwaccels() -> Array[String] {
   list_names(7)
 }
+
+/// Stream disposition names known to this FFmpeg build (`-dispositions`), sorted by name.
+pub fn dispositions() -> Array[String] {
+  list_names(8)
+}
+
+/// Named colours known to this FFmpeg build (`-colors`), sorted by name.
+pub fn colors() -> Array[String] {
+  list_names(9)
+}

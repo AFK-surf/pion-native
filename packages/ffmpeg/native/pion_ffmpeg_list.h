@@ -243,6 +243,22 @@ int64_t pion_ffmpeg_list(int32_t kind, uint8_t **out) {
         }
         break;
     }
+    case PION_FFMPEG_LIST_DISPOSITIONS: {
+        for (int bit = 0; bit < 31; bit++) {
+            list_add(&b, av_disposition_to_string(1 << bit));
+        }
+        break;
+    }
+    case PION_FFMPEG_LIST_COLORS: {
+        for (int i = 0;; i++) {
+            const char *name = av_get_known_color_name(i, NULL);
+            if (name == NULL) {
+                break;
+            }
+            list_add(&b, name);
+        }
+        break;
+    }
     default:
         return PION_FFMPEG_E_BAD_ARG;
     }

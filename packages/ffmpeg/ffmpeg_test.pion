@@ -2791,3 +2791,147 @@ test "copy: Matroska CFR join, PNG video, VFR, and SubRip" {
     clean(sd, ["sa.mkv", "sb.mkv", "sr.mkv", "so.mkv"])
   }
 }
+
+test "dispositions, colors, fix_duration, canvas, apply_cropping, extended discard, inspect input" {
+  // 1. dispositions() and colors()
+  let disp = dispositions()
+  expect(disp.length() >= 10, "dispositions non-empty")
+  expect(disp.contains("default") && disp.contains("forced") && disp.contains("comment"), "core dispositions")
+  for i in 1..<disp.length() {
+    expect(disp[i - 1] < disp[i], "dispositions sorted and unique")
+  }
+  let cols = colors()
+  expect(cols.length() >= 100, "colors non-empty")
+  expect(cols.contains("Red") && cols.contains("Blue") && cols.contains("White") && cols.contains("Black"), "core colors")
+  for i in 1..<cols.length() {
+    expect(cols[i - 1] < cols[i], "colors sorted and unique")
+  }
+
+  // 2. read_subtitles(fix_duration=true) clamps overlapping cues to the next start
+  if has_decoder("subrip") || has_decoder("srt") {
+    let srt =
+    "1\n00:00:01,000 --> 00:00:05,000\nFirst\n\n2\n00:00:02,500 --> 00:00:06,000\nSecond\n\n3\n00:00:04,000 --> 00:00:04,500\nThird\n\n"
+    let raw = ok_or_panic(read_subtitles(Source::Data(srt.to_bytes())), "read raw srt")
+    expect(raw.length() == 3 && raw[0].end_us == 5000000L && raw[1].end_us == 6000000L && raw[2].end_us == 4500000L, "raw overlaps kept")
+    let fixed = ok_or_panic(read_subtitles(Source::Data(srt.to_bytes()), fix_duration=true), "read fixed srt")
+    expect(fixed.length() == 3 && fixed[0].end_us == 2500000L && fixed[1].end_us == 4000000L && fixed[2].end_us == 4500000L, "fixed overlaps clamped")
+  }
+
+  // 3. SubtitleReader::open canvas validation (bad canvas rejected with BadArg)
+  let dir = tmp_dir()
+  let film = dir + "/c2_b.mp4"
+  let vc = VideoConfig::{ ..video_config(64, 64, 25), encoder: "mpeg4", bit_rate: 400000L, options: [("g", "10"), ("bf", "2")] }
+  let w = ok_or_panic(Writer::open(film, WriterConfig::{ ..writer_config(), video: Some(vc) }), "open b")
+  let frame = Bytes::new(64 * 64 * 4)
+  for _ in 0..<25 {
+    ok_or_panic(w.write_video(frame), "write b")
+  }
+  ok_or_panic(w.finish(), "finish b")
+  ok_or_panic(w.close(), "close b")
+  expect_err(SubtitleReader::open(Source::File(film), canvas=Some((0, 480))), FfmpegError::BadArg, "zero canvas width")
+  expect_err(SubtitleReader::open(Source::File(film), canvas=Some((640, -1))), FfmpegError::BadArg, "neg canvas height")
+
+  // 4. Extended VideoDiscard modes: Bidir, NonIntra, NonKey, All
+  let r = ok_or_panic(Reader::open(film, ReadOptions::{ ..read_options(), threads: 1 }), "open discard")
+  let mut ref_n = 0
+  while ok_or_panic(r.read_frame(), "ref") is Some(_) {
+    ref_n += 1
+  }
+  expect(ref_n == 25, "ref 25 frames")
+
+  ok_or_panic(r.seek(0L), "seek bidir")
+  ok_or_panic(r.set_video_discard(VideoDiscard::Bidir), "set Bidir")
+  let mut bidir_n = 0
+  while ok_or_panic(r.read_frame(), "bidir") is Some(_) {
+    bidir_n += 1
+  }
+  expect(bidir_n > 0 && bidir_n < ref_n, "Bidir skips B-frames")
+
+  ok_or_panic(r.seek(0L), "seek nonintra")
+  ok_or_panic(r.set_video_discard(VideoDiscard::NonIntra), "set NonIntra")
+  let mut nonintra_n = 0
+  while ok_or_panic(r.read_frame(), "nonintra") is Some(_) {
+    nonintra_n += 1
+  }
+  expect(nonintra_n > 0 && nonintra_n <= bidir_n, "NonIntra <= Bidir")
+
+  ok_or_panic(r.seek(0L), "seek nonkey")
+  ok_or_panic(r.set_video_discard(VideoDiscard::NonKey), "set NonKey")
+  let mut nonkey_n = 0
+  while ok_or_panic(r.read_frame(), "nonkey") is Some(_) {
+    nonkey_n += 1
+  }
+  expect(nonkey_n > 0 && nonkey_n <= nonintra_n, "NonKey <= NonIntra")
+
+  ok_or_panic(r.seek(0L), "seek all")
+  ok_or_panic(r.set_video_discard(VideoDiscard::All), "set All")
+  let mut all_n = 0
+  while ok_or_panic(r.read_frame(), "all") is Some(_) {
+    all_n += 1
+  }
+  expect(all_n == 0, "All decodes 0 frames")
+  ok_or_panic(r.close(), "close discard")
+
+  // 5. PacketReader & FrameReader with explicit Input (decoders + rawvideo)
+  let fr = ok_or_panic(FrameReader::open(Source::File(film), stream=Some(0), input=Some(input(decoders=[("v", "mpeg4")]))), "open fr dec")
+  let mut fr_n = 0
+  while ok_or_panic(fr.next(), "fr next") is Some(_) {
+    fr_n += 1
+  }
+  expect(fr_n == 25, "FrameReader with explicit decoder")
+  ok_or_panic(fr.close(), "close fr")
+  expect_err(FrameReader::open(Source::File(film), stream=Some(0), input=Some(input(decoders=[("v", "no_such_dec_xyz")]))), FfmpegError::NoCodec, "bad decoder")
+
+  let raw_yuv = Bytes::new(3 * 16 * 16 * 3 / 2)
+  let pr = ok_or_panic(PacketReader::open(Source::Data(raw_yuv), input=Some(raw_video("yuv420p", 16, 16, 25))), "open pr raw")
+  let mut pr_n = 0
+  while ok_or_panic(pr.next(), "pr next") is Some(_) {
+    pr_n += 1
+  }
+  expect(pr_n == 3, "PacketReader rawvideo")
+  ok_or_panic(pr.close(), "close pr raw")
+
+  // 6. apply_cropping: false on Reader and Clip (Transcoder)
+  if has_encoder("libx264") && has_bsf("h264_metadata") {
+    let h264 = dir + "/c2_h264.mp4"
+    let cropped = dir + "/c2_crop.mp4"
+    let out_uncut = dir + "/c2_tc_uncut.mkv"
+    let out_cut = dir + "/c2_tc_cut.mkv"
+    let v264 = VideoConfig::{ ..video_config(64, 64, 25), encoder: "libx264", pixel_format: "yuv420p" }
+    let w2 = ok_or_panic(Writer::open(h264, WriterConfig::{ ..writer_config(), video: Some(v264) }), "open h264")
+    for _ in 0..<5 {
+      ok_or_panic(w2.write_video(frame), "write h264")
+    }
+    ok_or_panic(w2.finish(), "finish h264")
+    ok_or_panic(w2.close(), "close h264")
+    let _ = ok_or_panic(remux(cropped, [clip(h264)], bsf=[("v", "h264_metadata=crop_left=4:crop_right=8:crop_top=2:crop_bottom=6")]), "remux crop")
+
+    let rc = ok_or_panic(Reader::open(cropped, read_options()), "open cropped")
+    let fc = match ok_or_panic(rc.read_frame(), "next cropped") {
+      Some(Frame::Video(v)) => v
+      _ => panic("expected cropped video")
+    }
+    expect(fc.width == 52 && fc.height == 56, "default cropped 52x56")
+    ok_or_panic(rc.close(), "close cropped")
+
+    let ru = ok_or_panic(Reader::open(cropped, ReadOptions::{ ..read_options(), apply_cropping: false }), "open uncut")
+    let fu = match ok_or_panic(ru.read_frame(), "next uncut") {
+      Some(Frame::Video(v)) => v
+      _ => panic("expected uncut video")
+    }
+    expect(fu.width == 64 && fu.height == 64, "apply_cropping=false keeps 64x64")
+    ok_or_panic(ru.close(), "close uncut")
+
+    let tc1 = ok_or_panic(Transcoder::open([clip(cropped)], [output(out_cut)]), "open tc cropped")
+    ok_or_panic(tc1.run(), "run tc cropped")
+    let ic = ok_or_panic(probe(out_cut), "probe tc cut")
+    expect(ic.streams[0].width == 52 && ic.streams[0].height == 56, "tc default cropped 52x56")
+
+    let tc2 = ok_or_panic(Transcoder::open([Clip::{ ..clip(cropped), apply_cropping: false }], [output(out_uncut)]), "open tc uncut")
+    ok_or_panic(tc2.run(), "run tc uncut")
+    let iu = ok_or_panic(probe(out_uncut), "probe tc uncut")
+    expect(iu.streams[0].width == 64 && iu.streams[0].height == 64, "tc apply_cropping=false keeps 64x64")
+    clean(dir, ["c2_h264.mp4", "c2_crop.mp4", "c2_tc_cut.mkv", "c2_tc_uncut.mkv"])
+  }
+  clean(dir, ["c2_b.mp4"])
+}

@@ -1,0 +1,2 @@
+| On macOS, where one task received on a connection by a `Batch` while another thread received on the same one, the `Batch` could wait for good, although bytes or the end had come. For as long as one thread is inside of such a call, macOS told the others that nothing was there | It gets what is there | Nothing |
+| 在 macOS 上，一个任务用 `Batch` 从一条连接接收，另一个线程同时也从这条连接接收时，这个 `Batch` 可能一直等下去，尽管数据或者结束已经到了。一个线程正在接收的那一刻，macOS 会告诉别的线程「什么也没有」 | 到了什么就收到什么 | 不用改 |

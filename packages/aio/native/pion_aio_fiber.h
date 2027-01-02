@@ -1694,7 +1694,7 @@ static int32_t fiber_wait_fd(int fd, short events, slot *s, io_t *io, task *t, i
   }
 }
 /* Behind a wait that may come back on another thread. */
-static AWAY int32_t recv_away(int fd, uint8_t *p, int32_t len) { return recv_now(fd, p, len); }
+static AWAY int32_t recv_away(slot *s, uint8_t *p, int32_t len) { return recv_now(s, p, len); }
 /* Without a ring a task tries at once, but the others go first, unless they just did (`at_once`): 0. */
 static AWAY int32_t turn_away(int asked, int at_once) {
 #ifdef __linux__
@@ -1724,7 +1724,7 @@ static int32_t fiber_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t dea
     { /* the kernel only waits, and it is read when its turn has come */
       WAITS_FIRST();
       n = tries_first(me, s) && n != -EAGAIN ? turn_away(asked, takes_first(me)) : fiber_poll(s->fd, POLLIN, s, deadline);
-      if (n >= 0) n = is_closing(s) ? 0 : recv_away(s->fd, p, len);
+      if (n >= 0) n = is_closing(s) ? 0 : recv_away(s, p, len);
     }
     me->roams = 0;
     if (n > 0) {

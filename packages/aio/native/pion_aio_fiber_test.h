@@ -3358,12 +3358,7 @@ static int calls_for_all(int64_t io, int64_t l, int way) {
 static void test_fiber_shared(int64_t io) {
   static const char *const way[] = {"each sends by itself", "one sends for all", "each answers by turns"};
   int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
-#ifdef _WIN32 /* gives threads that receive at one connection at the same moment wrong bytes: some come twice, and others never */
-  const int ways = g_cores > 1 ? BY_TURNS : SHARINGS;
-#else
-  const int ways = SHARINGS;
-#endif
-  for (int k = 0; k < ways; k++) for (int round = 1, calls;; round++) {
+  for (int k = 0; k < SHARINGS; k++) for (int round = 1, calls;; round++) {
     calls = calls_for_all(io, l, k);
     if (getenv("SHOW")) fprintf(stderr, "%s: %d calls of the system for %d questions and answers\n", way[k], calls, (int)MESSAGES);
     if (calls <= MESSAGES * 3 / 8) break;
@@ -3938,6 +3933,47 @@ static void test_fiber_both_ways(int64_t io) {
     pion_aio_close(io, c);
   }
   pion_aio_test_gap(NULL);
+  pion_aio_close(io, l);
+}
+/* As `test_bytes_once`, with tasks that are no threads. */
+static void takes_its_way(fjob *j) { j->got = takes_bytes(j->io, j->a, j->limit, j->nth); }
+static void test_fiber_bytes_once(int64_t io) {
+  const int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  for (int way = 0; way < TAKES; way++) {
+    int raw;
+    const int64_t c = pair(io, l, &raw);
+    fjob j[TAKERS];
+    pthread_t t;
+    IS(pion_aio_group_enter(io), 0);
+    CHECK(!pthread_create(&t, NULL, puts_bytes, &raw));
+    for (int i = 0; i < TAKERS; i++) { j[i] = (fjob){.f = takes_its_way, .io = io, .a = c, .limit = way, .nth = i, .got = 1}; fgo(&j[i]); }
+    pion_aio_group_exit();
+    CHECK(!pthread_join(t, NULL));
+    for (int i = 0; i < TAKERS; i++) IS(j[i].got, 0);
+    came_once(0, way, OF_EACH);
+    hang_up(raw);
+    pion_aio_close(io, c);
+  }
+  pion_aio_close(io, l);
+}
+static void gives_its_way(fjob *j) { gives_bytes(j->io, j->a, j->limit, j->nth); j->got = 0; }
+static void test_fiber_bytes_sent_once(int64_t io) {
+  const int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  for (int way = 0; way < TAKES; way++) {
+    int raw;
+    const int64_t c = pair(io, l, &raw);
+    fjob j[TAKERS];
+    pthread_t t;
+    CHECK(!pthread_create(&t, NULL, gets_bytes, &raw));
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < TAKERS; i++) { j[i] = (fjob){.f = gives_its_way, .io = io, .a = c, .limit = way, .nth = i, .got = 1}; fgo(&j[i]); }
+    pion_aio_group_exit();
+    for (int i = 0; i < TAKERS; i++) IS(j[i].got, 0);
+    pion_aio_close(io, c);
+    CHECK(!pthread_join(t, NULL));
+    came_once(1, way, OF_EACH_SENT);
+    hang_up(raw);
+  }
   pion_aio_close(io, l);
 }
 #ifdef _WIN32
@@ -5773,6 +5809,8 @@ static void test_led_again(int64_t io);
 static void test_fibers_alone(int64_t io) {
   RUN(test_fiber_times(io));
   RUN(test_fiber_overdue(io));
+  RUN(test_fiber_bytes_once(io));
+  RUN(test_fiber_bytes_sent_once(io));
   RUN(test_fiber_both_ways(io));
   RUN(test_fiber_quiet(io, 0, 0));
   RUN(test_fiber_quiet(io, 0, 1));
@@ -5889,7 +5927,7 @@ static void test_fibers_part(int part) {
     if (!TSAN && !LINUX_HAS_IT) test_fibers_alone(io);
     if (!TSAN && !g_again) test_fibers_by_turns(io);
   } else if (part == 2) {
-    RUN(test_fiber_shared(io));
+    if (!LINUX_HAS_IT) RUN(test_fiber_shared(io));
     RUN(test_fiber_channels(io));
     if (!g_again && !LINUX_HAS_IT) ALWAYS(test_chan(io));
     RUN(test_fiber_door(io));
@@ -8527,6 +8565,8 @@ static void test_cores_all_1(int64_t io) {
   RUN(test_cores_cancel_one(io));
   RUN(test_cores_shutdown());
   RUN(test_cores_close(io));
+  RUN(test_fiber_bytes_once(io));
+  RUN(test_fiber_bytes_sent_once(io));
   RUN(test_fiber_both_ways(io));
   RUN(test_cores_move(io, 0));
   RUN(test_cores_move_out(io));
@@ -8552,7 +8592,7 @@ static void test_cores_all_1(int64_t io) {
   RUN(test_fiber_full_ring(io));
   if (!LINUX_HAS_IT) RUN(test_fiber_times(io));
   RUN(test_fiber_time_among_busy(io));
-  RUN(test_fiber_shared(io));
+  if (!LINUX_HAS_IT) RUN(test_fiber_shared(io));
   RUN(test_fiber_channels(io));
   RUN(test_fiber_cancels(io));
 #ifdef __APPLE__

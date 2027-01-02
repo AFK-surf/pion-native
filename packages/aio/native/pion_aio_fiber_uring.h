@@ -69,10 +69,9 @@ static unsigned ring_waited(const ring *r, unsigned had, unsigned told, int64_t 
 static void ring_drain_overflow(sched *s) {
   ring *r = &s->r;
   while (!r->broken && r->shown && (atomic_load_explicit((_Atomic unsigned *)r->shown, memory_order_relaxed) & IORING_SQ_CQ_OVERFLOW)) {
-    unsigned n = ring_ready(r);
-    for (; n > 0; n--) {
-      struct io_uring_cqe c = r->cqes[*r->cq_head & r->cq_mask];
-      atomic_store_explicit((_Atomic unsigned *)r->cq_head, *r->cq_head + 1, memory_order_release);
+    unsigned head = *r->cq_head, n = ring_ready(r);
+    for (unsigned i = 0; i < n; i++) {
+      struct io_uring_cqe c = r->cqes[(head + i) & r->cq_mask];
       if (c.user_data == UD_BELL) {
         s->armed = 0;
         drain(s->wake_fd);
@@ -85,6 +84,7 @@ static void ring_drain_overflow(sched *s) {
         fiber_got((fiber *)(uintptr_t)c.user_data, c.res);
       }
     }
+    if (n) atomic_store_explicit((_Atomic unsigned *)r->cq_head, head + n, memory_order_release);
     r->broken = ring_enter(r, 0, -1, IORING_ENTER_GETEVENTS);
     s->enters++;
   }
@@ -95,18 +95,10 @@ static void ring_ask(sched *s, int64_t wait) {
   if (RINGLESS(s)) { epoll_ask(s, wait); return; }
   ring *r = &s->r;
   UNASK(s, 0);
-  /* Arm bells and drain any deferred notifications until both bells are armed and no deferred notification remains. */
-  while (s->bell_missed || s->aio_missed || !s->armed || (s->aio.inflight && !s->aio.armed)) {
+  /* Drain any deferred notifications and arm UD_AIO if needed; UD_BELL is armed lazily right before sleeping. */
+  while (s->bell_missed || s->aio_missed || (s->aio.inflight && !s->aio.armed)) {
     if (s->bell_missed) { s->bell_missed = 0; sched_heard(s); }
     if (s->aio_missed) { s->aio_missed = 0; aio_drain(s); }
-    if (!s->armed) {
-      struct io_uring_sqe *q = fiber_sqe(s);
-      q->opcode = IORING_OP_POLL_ADD;
-      q->fd = s->wake_fd;
-      q->poll32_events = POLLIN;
-      q->user_data = UD_BELL;
-      s->armed = 1;
-    }
     if (s->aio.inflight && !s->aio.armed) {
       struct io_uring_sqe *q = fiber_sqe(s);
       q->opcode = IORING_OP_POLL_ADD;
@@ -116,6 +108,9 @@ static void ring_ask(sched *s, int64_t wait) {
       s->aio.armed = 1;
     }
   }
+  /* While UD_BELL is unarmed, pick up cross-thread wakes and cancels in userspace with zero syscalls. */
+  if (!s->armed && (atomic_load_explicit(&s->posted, memory_order_relaxed) || atomic_load_explicit(&s->told, memory_order_relaxed)))
+    sched_heard(s);
   if (wait && can_go(s)) wait = 0;
   unsigned told = ring_ready(r), had = told;
   int alone = !s->crewed, fed = 0, later = has_enough(s); /* `later`: the kernel only takes what is new */
@@ -123,6 +118,28 @@ static void ring_ask(sched *s, int64_t wait) {
   s->asked = s->switches;
   if (!told) wait = timer_wait(s, wait);
   int32_t sleeps = !told && wait;
+  if (sleeps && !s->armed) {
+    /* Arm UD_BELL lazily only right before sleeping. If wake_fd already holds an unconsumed count (from a busy-phase
+     * wake, seat_call_by, soon_seen or stacks_lack), level-triggered POLL_ADD completes immediately in ring_enter,
+     * which drains wake_fd and returns to sched_idle without blocking — avoiding a drain() syscall on every sleep. */
+    sched_heard(s);
+    if (can_go(s)) { wait = 0; sleeps = 0; }
+    else {
+      struct io_uring_sqe *q = fiber_sqe(s);
+      q->opcode = IORING_OP_POLL_ADD;
+      q->fd = s->wake_fd;
+      q->poll32_events = POLLIN;
+      q->user_data = UD_BELL;
+      s->armed = 1;
+      while (s->bell_missed || s->aio_missed) {
+        if (s->bell_missed) { s->bell_missed = 0; sched_heard(s); }
+        if (s->aio_missed) { s->aio_missed = 0; aio_drain(s); }
+      }
+      told = ring_ready(r);
+      had = told;
+      if (told || can_go(s) || (s->aio.inflight && !s->aio.armed)) { wait = 0; sleeps = 0; }
+    }
+  }
   int quiet = ring_quiet(r) && !s->batches; /* what comes for a batch waits until this thread enters the kernel, and shows nowhere */
   if (!r->broken && (sleeps || r->tail != r->sent || !(later || quiet))) {
     if (sleeps) falls_asleep(s);
@@ -146,9 +163,9 @@ static void ring_ask(sched *s, int64_t wait) {
   if (r->broken) ring_lost(r);
   if (s->crewed || s->timers) s->now = turns_now(); /* nobody else needs it */
   fiber *others = NULL, **end = &others;
-  for (unsigned n = s->crewed || told < (unsigned)turns_of(s) ? told : (unsigned)turns_of(s); n > 0; n--) {
-    struct io_uring_cqe c = r->cqes[*r->cq_head & r->cq_mask];
-    atomic_store_explicit((_Atomic unsigned *)r->cq_head, *r->cq_head + 1, memory_order_release);
+  unsigned head = *r->cq_head, n = s->crewed || told < (unsigned)turns_of(s) ? told : (unsigned)turns_of(s);
+  for (unsigned i = 0; i < n; i++) {
+    struct io_uring_cqe c = r->cqes[(head + i) & r->cq_mask];
     if (c.user_data == UD_BELL) {
       s->armed = 0;
       drain(s->wake_fd);
@@ -169,6 +186,7 @@ static void ring_ask(sched *s, int64_t wait) {
       } else fiber_got(f, c.res);
     }
   }
+  if (n) atomic_store_explicit((_Atomic unsigned *)r->cq_head, head + n, memory_order_release);
   *end = NULL;
   for (fiber *f = others, *next; f; f = next) {
     next = f->next;

@@ -5404,6 +5404,9 @@ static void test_tasks_said(void) {
   const char *name = "Kqueue";
 #ifdef __linux__
   no[pion_aio_why_not(PION_AIO_URING, no, sizeof no - 1)] = 0; /* why there is no ring */
+#ifdef FIBERS
+  int can_take = !*no && pion_aio_test_can_take();
+#endif
   threads = *no ? PION_AIO_EPOLL : PION_AIO_URING;
   name = *no ? "Epoll" : "Uring";
 #elif defined(_WIN32)
@@ -5422,7 +5425,7 @@ static void test_tasks_said(void) {
     if (!*lacks) {
 #ifdef __linux__
       if (*no) snprintf(why, sizeof why, "epoll, since %s", no);
-      else if (!since_linux(6, 1)) snprintf(why, sizeof why, "epoll, since io_uring cannot hand its ring over");
+      else if (!can_take) snprintf(why, sizeof why, "epoll, since io_uring cannot hand its ring over");
       else why[0] = 0;
 #else
       why[0] = 0;
@@ -5456,7 +5459,7 @@ static void test_tasks_said(void) {
   say_tasks("fibers");
 #if defined(__linux__) && defined(FIBERS)
   if (*no) snprintf(why, sizeof why, "PION_AIO_TASKS=fibers; epoll, since %s", no);
-  else if (!since_linux(6, 1)) snprintf(why, sizeof why, "PION_AIO_TASKS=fibers; epoll, since io_uring cannot hand its ring over");
+  else if (!can_take) snprintf(why, sizeof why, "PION_AIO_TASKS=fibers; epoll, since io_uring cannot hand its ring over");
   else snprintf(why, sizeof why, "PION_AIO_TASKS=fibers");
 #else
   snprintf(why, sizeof why, "PION_AIO_TASKS=fibers%s%s%s", and, since, no);

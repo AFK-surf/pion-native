@@ -743,6 +743,7 @@ typedef struct {
   int32_t few;   /* that it moves only some 20 operations when asked, see `uring_step` */
   int32_t lends; /* that a standing receive gains by buffers it was lent, see `lent_open` */
   int32_t defer; /* that the kernel accepted DEFER_TASKRUN (Linux 6.1+), so `OF_TASKS` can hand its ring over */
+  int32_t reg_slot; /* 1-based slot from IORING_REGISTER_RING_FDS (Linux 5.18+), 0: unregistered */
   int32_t broken; /* why it takes no more operations; for good, only the close of its batch asks it again (`uring_again`) */
   int32_t use;    /* as `ring_open` was asked, whatever the kernel knew of that */
   uint32_t named; /* so many requests of batches it was given, see `name_of` */
@@ -2946,6 +2947,11 @@ static int32_t set_step(batch *b, int64_t deadline) {
 #ifndef IORING_RECV_MULTISHOT
 #define IORING_RECV_MULTISHOT (1U << 1)
 #endif
+#ifndef IORING_ENTER_REGISTERED_RING
+#define IORING_ENTER_REGISTERED_RING (1U << 4)
+#endif
+#define REGISTER_RING_FDS 20 /* Linux 5.18 enumerators */
+#define UNREGISTER_RING_FDS 21
 #define REGISTER_PBUF_RING 22 /* an enumerator, so nobody can ask whether the headers have it */
 #define UNREGISTER_PBUF_RING 23
 #define UD_IGNORE UINT64_MAX
@@ -2998,6 +3004,20 @@ static void ring_close(ring *r) {
   ring_out(r);
   pthread_mutex_unlock(&g_watch_lock);
 }
+#ifdef FIBERS
+typedef struct { uint32_t offset, resv; uint64_t data; } ring_fd_reg;
+static void ring_reg(ring *r) {
+  if (r->fd < 0 || r->reg_slot > 0) return;
+  ring_fd_reg up = {.offset = UINT32_MAX, .data = (uint64_t)(uint32_t)r->fd};
+  if (syscall(__NR_io_uring_register, r->fd, REGISTER_RING_FDS, &up, 1) == 1) r->reg_slot = (int32_t)up.offset + 1;
+}
+static void ring_unreg(ring *r) {
+  if (r->fd < 0 || r->reg_slot <= 0) { r->reg_slot = 0; return; }
+  ring_fd_reg up = {.offset = (uint32_t)(r->reg_slot - 1)};
+  syscall(__NR_io_uring_register, r->fd, UNREGISTER_RING_FDS, &up, 1);
+  r->reg_slot = 0;
+}
+#endif
 /* In the child of a `fork`, behind all that knows where its rings are: those that another thread had in hand. */
 static void open_rings_forked(void) { while (g_open_rings) ring_out(&g_open_rings->r); }
 /* In the child of a `fork`: it is its parent's. For whoever has it here it is broken, and nothing ever ends in it. */
@@ -3050,8 +3070,8 @@ static int32_t ring_try(ring *r, unsigned entries, unsigned completions, int use
   size_t sq = p.sq_off.array + p.sq_entries * sizeof(unsigned), cq = p.cq_off.cqes + p.cq_entries * sizeof *r->cqes;
   r->map_len = sq > cq ? sq : cq;
   r->sqes_len = p.sq_entries * sizeof *r->sqes;
-  char *m = mmap(NULL, r->map_len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, r->fd, IORING_OFF_SQ_RING);
-  void *q = mmap(NULL, r->sqes_len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, r->fd, IORING_OFF_SQES);
+  char *m = mmap(NULL, r->map_len, PROT_READ | PROT_WRITE, MAP_SHARED, r->fd, IORING_OFF_SQ_RING);
+  void *q = mmap(NULL, r->sqes_len, PROT_READ | PROT_WRITE, MAP_SHARED, r->fd, IORING_OFF_SQES);
   int err = errno;
   if (m != MAP_FAILED) r->map = m;
   if (q != MAP_FAILED) r->sqes = q;
@@ -3134,8 +3154,10 @@ static int32_t ring_enter(ring *r, unsigned want, int64_t left, unsigned flags) 
     if (r->sqes[i & r->sq_mask].ioprio) abort();
 #endif
   atomic_store_explicit((_Atomic unsigned *)r->sq_tail, r->tail, memory_order_release);
+  int fd = r->reg_slot > 0 ? r->reg_slot - 1 : r->fd;
+  if (r->reg_slot > 0) flags |= IORING_ENTER_REGISTERED_RING;
   int err = no_memory_for(r);
-  if (!err && syscall(__NR_io_uring_enter, r->fd, r->tail - r->sent, want, flags, timed ? (void *)&arg : NULL, timed ? sizeof arg : 0) < 0) err = errno;
+  if (!err && syscall(__NR_io_uring_enter, fd, r->tail - r->sent, want, flags, timed ? (void *)&arg : NULL, timed ? sizeof arg : 0) < 0) err = errno;
   /* The kernel's own count of what it took, also when it took some and then failed to wait. */
   r->sent = atomic_load_explicit((_Atomic unsigned *)r->sq_head, memory_order_acquire);
   if (err && err != ETIME && err != EINTR && err != EBUSY && err != EAGAIN && err != ENOMEM) return -err;
@@ -3966,6 +3988,14 @@ static int32_t uring_tried(char *why, size_t cap, int *can_take) {
   return uring_works(why, cap, NULL);
 #endif
 }
+#ifdef PION_AIO_TESTING
+int32_t pion_aio_test_can_take(void);
+int32_t pion_aio_test_can_take(void) {
+  char why[80] = "";
+  int can_take = 0;
+  return uring_tried(why, sizeof why, &can_take) == 0 && can_take;
+}
+#endif
 /* The ring of a batch, and what wakes it. */
 static int32_t batch_ring(batch *b) {
   unsigned entries = b->nops < 4094 ? (unsigned)b->nops + 2 : 4096, completions = (unsigned)b->nslots + 8;

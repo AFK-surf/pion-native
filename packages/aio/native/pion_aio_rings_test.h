@@ -545,19 +545,30 @@ static void test_rings_io_each(int32_t mode, int cores) {
   few_rings(before, 1 + MOST_CLOSED); /* those too with which it tries whether io_uring works */
 }
 /* io_uring works as the `Io` opens, and then the kernel has no ring for a thread that it hires (`sched_enter`). Its tasks run all the same, at both of its threads.
- * `begun`: the first one has its ring by then. */
-static _Atomic int g_seats;
+ * `begun`: the first one has its ring by then, and the second falls back to epoll (one ring seat, one epoll seat). */
+static _Atomic int g_seats, g_seat_rings, g_hired_seen;
+static void refuse_second_ring(int32_t at) {
+  if (at == 29 && atomic_fetch_add(&g_hired_seen, 1) >= 1) pion_aio_test_refuse_uring(1);
+}
 static void tells_seat(fjob *j) {
-  atomic_fetch_or(&g_seats, 1 << pion_aio_test_here(14));
+  int seat = pion_aio_test_here(14), shown = 0;
+  pion_aio_test_asks(&shown);
+  atomic_fetch_or(&g_seats, 1 << seat);
+  if (shown) atomic_fetch_or(&g_seat_rings, 1 << seat);
   for (int64_t end = now_us() + 1000; now_us() < end;) {}
   IS(pion_aio_sleep(j->io, 1), 0);
 }
 static void test_rings_none_for_threads(int begun) {
+  char why[100] = "";
   int64_t io = (pion_aio_open)(PION_AIO_AUTO, 1000, 2);
   CHECK(io > 0);
-  if (begun) one_group(io, 0);
-  pion_aio_test_refuse_uring(1);
+  why[pion_aio_reason(io, why, sizeof why - 1)] = 0;
+  int auto_ring = !*why;
+  atomic_store(&g_hired_seen, 0);
+  if (begun) pion_aio_test_gap(refuse_second_ring);
+  else pion_aio_test_refuse_uring(1);
   atomic_store(&g_seats, 0);
+  atomic_store(&g_seat_rings, 0);
   enum { TASKS = 8 };
   for (int64_t end = now_us() + 5000000; atomic_load(&g_seats) != 3 && now_us() < end;) {
     fjob j[TASKS];
@@ -566,6 +577,8 @@ static void test_rings_none_for_threads(int begun) {
     pion_aio_group_exit();
   }
   IS(atomic_load(&g_seats), 3);
+  IS(atomic_load(&g_seat_rings), (begun && auto_ring) ? 1 : 0);
+  pion_aio_test_gap(NULL);
   pion_aio_test_refuse_uring(0);
   IS(pion_aio_shutdown(io), 0);
 }
@@ -1407,7 +1420,50 @@ static void test_ring_no_memory(void) {
     left_nothing(handles, fds);
   }
 }
+/* With lazy UD_BELL arming, a busy io_uring thread that never sleeps (s->armed == 0) still observes cross-thread cancels via
+ * userspace `s->told` checks in `ring_ask`. */
+static struct {
+  _Atomic int32_t turns, done;
+  _Atomic int64_t sleeper;
+} g_busy_cancel;
+static void busy_cancel_sleeper(fjob *j) {
+  atomic_store(&g_busy_cancel.sleeper, j->id);
+  j->got = pion_aio_sleep(j->io, 60000);
+  atomic_store(&g_busy_cancel.done, 1);
+}
+static void busy_cancel_spinner(fjob *j) {
+  while (!atomic_load(&g_busy_cancel.done)) {
+    pion_aio_check(j->io);
+    atomic_fetch_add(&g_busy_cancel.turns, 1);
+  }
+}
+static void *busy_cancel_from_outside(void *p) {
+  (void)p;
+  UNTIL(atomic_load(&g_busy_cancel.sleeper) > 0 && atomic_load(&g_busy_cancel.turns) >= 200);
+  pion_aio_task_cancel(atomic_load(&g_busy_cancel.sleeper));
+  return NULL;
+}
+static void test_rings_busy_cancel(void) {
+  int64_t io = pion_aio_open(PION_AIO_FIBERS, 100);
+  CHECK(io > 0);
+  atomic_store(&g_busy_cancel.turns, 0);
+  atomic_store(&g_busy_cancel.done, 0);
+  atomic_store(&g_busy_cancel.sleeper, 0);
+  fjob sleeper = {.f = busy_cancel_sleeper, .io = io}, spinner = {.f = busy_cancel_spinner, .io = io};
+  pthread_t t;
+  CHECK(!pthread_create(&t, NULL, busy_cancel_from_outside, NULL));
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&sleeper);
+  fgo(&spinner);
+  pion_aio_group_exit();
+  CHECK(!pthread_join(t, NULL));
+  IS(sleeper.got, PION_AIO_E_CANCELED);
+  IS(pion_aio_shutdown(io), 0);
+}
 static void test_rings(void) {
+  RUN(test_rings_busy_cancel());
+  RUN(test_rings_none_for_threads(0));
+  RUN(test_rings_none_for_threads(1));
   RUN(test_rings_fail());
   RUN(test_ring_no_memory());
   RUN(test_rings_direct());
@@ -1419,8 +1475,6 @@ static void test_rings(void) {
   RUN(test_rings_io_each(PION_AIO_FIBERS, 1));
   RUN(test_rings_io_each(PION_AIO_FIBERS, 2));
   RUN(test_rings_io_each(PION_AIO_AUTO, 1));
-  RUN(test_rings_none_for_threads(0));
-  RUN(test_rings_none_for_threads(1));
   RUN(test_rings_taken_away());
   RUN(test_rings_fork());
   RUN(test_rings_fork_amid());

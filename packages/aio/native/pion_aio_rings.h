@@ -221,6 +221,7 @@ static kept *ring_take(int use, unsigned entries, unsigned completions) {
 /* Nothing is under way in it but the wait for `wake_fd`. What was not told to the kernel yet, or not looked at, are cancels of
  * what is over: they go first when the ring is used again, and find nothing. */
 static void ring_keep(ring *r, int wake_fd, int32_t armed) {
+  ring_unreg(r);
   kept *x = t_keeper && !r->broken ? malloc(sizeof *x) : NULL;
   if (x) {
     *x = (kept){.r = *r, .wake_fd = wake_fd, .armed = armed};
@@ -298,6 +299,7 @@ static int32_t ring_begin(sched *s, int no_ring) {
       return wake;
     }
     s->r = x->r;
+    ring_reg(&s->r);
     s->wake_fd = wake;
     s->armed = x->wake_fd >= 0 ? x->armed : 0;
     free(x);
@@ -306,6 +308,7 @@ static int32_t ring_begin(sched *s, int no_ring) {
   if ((s->wake_fd = wake_new()) < 0) return s->wake_fd;
   int32_t e = no_ring ? epoll_open(s) : ring_open(&s->r, ROOM(256), ROOM(8192), OF_TASKS);
   if (e < 0) close(s->wake_fd);
+  else if (!no_ring) ring_reg(&s->r);
   return e;
 }
 static void ring_end(sched *s) {

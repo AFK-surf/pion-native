@@ -8,6 +8,9 @@
  * other one does (before 5.17); 12: every other cancel of an accept, a connect, a receive or a send of a batch ends nothing (before 5.17); 13: the `fdinfo` of a
  * ring lists nobody who waits in it (before 6.1.7). */
 void pion_aio_test_refuse_uring(int32_t stage);
+#ifdef __linux__
+int32_t pion_aio_test_can_take(void); /* whether Auto's io_uring probe currently reports PollList/DEFER_TASKRUN support */
+#endif
 /* Whether the end of a listener wakes nobody who waits there, as in gVisor. The library has to find out anew; how often it asked since the
  * last call of this is told. */
 int32_t pion_aio_test_deaf(int32_t yes);

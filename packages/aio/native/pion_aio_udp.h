@@ -256,7 +256,7 @@ static int32_t udp_recv(slot *s, task *t, uint8_t *p, int32_t len, struct sockad
     if (take_cancel(t)) return CANCELED;
     struct iovec v = {p, (size_t)len};
     struct msghdr m = {.msg_name = from, .msg_namelen = sizeof *from, .msg_iov = &v, .msg_iovlen = 1};
-    ssize_t n = recvmsg(s->fd, &m, MSG_DONTWAIT);
+    ssize_t n = recvmsg(s->fd, &m, RECV_FLAGS);
     int e = this_errno();
     if (is_closing(s)) return CLOSED;
     /* A socket that `close` shut down reads as an empty one from nowhere, which the look above has seen. */

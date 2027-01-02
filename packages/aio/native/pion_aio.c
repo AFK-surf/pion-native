@@ -338,19 +338,23 @@ typedef struct {
   _Alignas(SLOT_SIZE) _Atomic uint64_t state;
   _Atomic int64_t owner; /* handle of the Io it belongs to */
   int32_t fd;
-  union {
-    int32_t next_free;
-    _Atomic int32_t mine;    /* in the child of a `fork`, see `bell_in` */
-  };
   int32_t at;                /* which slot this is */
   union {
-    _Atomic int32_t has;     /* an Io: so many things open that its `shutdown` closes, so 0 in the end; changed under the table's lock */
-    _Atomic int32_t whole;   /* a connection on macOS: see `whole_of` */
-#ifdef _WIN32
-    _Atomic int32_t ends;    /* a connection: its sending side is about to end, or has. See `end_sending` */
-#endif
+    struct {
+      union {
+        int32_t next_free;
+        _Atomic int32_t mine;  /* in the child of a `fork`, see `bell_in` */
+      };
+      union {
+        _Atomic int32_t has;   /* an Io: so many things open that its `shutdown` closes, so 0 in the end; changed under the table's lock */
+        _Atomic int32_t whole; /* a connection on macOS: see `whole_of` */
 #ifdef __linux__
-    _Atomic int32_t held_in_ring; /* Linux io_uring: set while an abandoned ring may still hold an op on this socket */
+        _Atomic int32_t held_in_ring; /* Linux io_uring: set while an abandoned ring may still hold an op on this socket */
+#endif
+      };
+    };
+#ifdef _WIN32
+    mu in;                   /* a connection: who receives there has it alone, see `recv_now` */
 #endif
   };
   _Atomic uint8_t kind;
@@ -359,6 +363,9 @@ typedef struct {
     uint8_t drags;           /* a file: whether it may take long to close it, see `may_drag` */
   };
   uint8_t shared;            /* a socket in the child of a `fork` that its parent has, too: MSG_DONTWAIT, else 0 (see `bell_in`) */
+#ifdef _WIN32
+  _Atomic uint8_t ends;      /* a connection: its sending side is about to end, or has. See `end_sending` */
+#endif
   union {                    /* a connection has nothing of the first four */
     struct {
       uint8_t direct, six, over; /* six: an IPv6 listener; over: an Io that takes no new handles, under the table's lock */
@@ -502,7 +509,12 @@ static int64_t slot_new(int32_t kind, int64_t owner, int fd, void *p, unsigned p
     if (atomic_load(&g_as_child) && is_thing(kind) && kind != K_FILE) share(s);
 #endif
     if (is_thing(kind)) atomic_fetch_add(&io->has, 1);
+#ifdef _WIN32
+    atomic_store(&s->ends, 0);
+    mu_init(&s->in); /* and with it `has` */
+#else
     atomic_store_explicit(&s->whole, 0, memory_order_relaxed);
+#endif
     atomic_store(&s->bell, -1);
     atomic_store(&s->kind, kind);
     h = slot_publish(s, owner, pins);
@@ -765,7 +777,8 @@ static _Thread_local group *t_holds; /* of a task's thread: the group that waits
  * taken off its count yet; 49: on macOS one that is at a channel is about to wait, since another thread forks; 50: a call has looked whether somebody canceled it, and
  * is about to have what a cancel rings; 51: a thread without tasks was called for a `Mutex`, and is not there yet; 52: on Windows
  * the system does not take a socket, and whoever waits there has not heard of it yet; 53: a file is about to be asked how it is closed;
- * 54: on Windows something is about to be handed to the system to send; 56: the kernel has made a ring, which does not stand among those that are open yet.
+ * 54: on Windows something is about to be handed to the system to send; 56: the kernel has made a ring, which does not stand among those that are open yet;
+ * 57: on Windows somebody is about to receive at a connection.
  * What others do right then is what the tests are after. */
 static void (*_Atomic g_gap)(int32_t);
 void pion_aio_test_gap(void (*f)(int32_t));
@@ -1191,9 +1204,13 @@ static const char *backend_lacks(int32_t mode) {
 #ifndef _WIN32
 /* ---- What Linux says in one call ----
  * A socket: TCP_NODELAY, not blocking, closed in child processes, and no signal when the peer is gone. Those of
- * macOS stay that way, since `send` does not heed MSG_DONTWAIT there; a client gets it from its listener. */
+ * macOS stay that way, since `send` does not heed MSG_DONTWAIT there; a client gets it from its listener.
+ * And no call says that flag there. While another thread is inside of such a call at the same socket, macOS answers one that says it with
+ * EAGAIN, whatever lies there or has room. A batch that believes this waits for good: of what it was told already nobody tells it again.
+ * Without the flag a call waits until that other one is out, which waits for nothing. */
 #ifdef __APPLE__
-#define SEND_FLAGS MSG_DONTWAIT
+#define RECV_FLAGS 0
+#define SEND_FLAGS 0
 static int tcp_socket(int family) {
   int one = 1, fd = socket(family, SOCK_STREAM, 0);
   if (fd < 0) return -errno;
@@ -1212,6 +1229,7 @@ static int take_client(int listener) {
 static int settle(int fd) { (void)fd; return 0; }
 static int is_deaf(void) { return 1; }
 #else
+#define RECV_FLAGS MSG_DONTWAIT
 #define SEND_FLAGS (MSG_DONTWAIT | MSG_NOSIGNAL)
 static int tcp_socket(int family) {
   int one = 1, how = SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, fd = socket(family, how, 0);
@@ -1365,9 +1383,9 @@ static int64_t do_accept(slot *s, task *t, int64_t deadline) {
   return r;
 }
 /* What is there; -EAGAIN: nothing. */
-static int32_t recv_now(int fd, uint8_t *p, int32_t len) {
+static int32_t recv_now(slot *s, uint8_t *p, int32_t len) {
   ssize_t n;
-  do n = recv(fd, p, (size_t)len, MSG_DONTWAIT);
+  do n = recv(s->fd, p, (size_t)len, RECV_FLAGS);
   while (n < 0 && errno == EINTR);
   return n < 0 ? -errno : (int32_t)n;
 }
@@ -1381,7 +1399,7 @@ static int32_t do_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t deadli
 #endif
   for (;;) {
     if (take_cancel(t)) return CANCELED;
-    ssize_t n = recv(s->fd, p, (size_t)len, MSG_DONTWAIT);
+    ssize_t n = recv(s->fd, p, (size_t)len, RECV_FLAGS);
     if (n > 0) return (int32_t)n;
     int e = errno;
     if (is_closing(s)) return CLOSED;
@@ -2205,14 +2223,14 @@ static void op_fd_close(op *o) {
 static uint8_t *op_ptr(batch *b, const op *o) {
   return buf_ptr(b, o->buf) + o->from + o->done;
 }
-static int32_t recv_now(int fd, uint8_t *p, int32_t len);
+static int32_t recv_now(slot *s, uint8_t *p, int32_t len);
 /* The step of a standing receive where the kernel does not do it all: takes what is there into a free buffer. 1: there
  * is nothing, wait until it can be read. So one that waits holds no buffer. The next piece is taken after this one was
  * handed out: whoever sends fast cannot fill the pool. */
 static int take(batch *b, int32_t i) {
   op *o = &b->ops[i];
   if (!b->nfree_bufs) { park(b, i); return 0; }
-  int32_t x = b->free_bufs[b->nfree_bufs - 1], n = recv_now(o->s->fd, buf_ptr(b, x), b->buf_size);
+  int32_t x = b->free_bufs[b->nfree_bufs - 1], n = recv_now(o->s, buf_ptr(b, x), b->buf_size);
   if (n == -EAGAIN) return 1;
   if (n <= 0) { finish(b, i, n); return 0; }
   b->nfree_bufs--;
@@ -2745,7 +2763,7 @@ static void look_behind(int fd, int64_t got, int32_t asked, watch *w) {
   if (got <= 0 || got >= asked) return;
 #ifdef __APPLE__ /* where a `poll` that finds nothing sleeps, see `kq_ask` */
   char c;
-  if (recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) w->can[0] = 0;
+  if (recv(fd, &c, 1, MSG_PEEK | RECV_FLAGS) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) w->can[0] = 0;
 #else
   struct pollfd p = {.fd = fd, .events = POLLIN};
   if (!poll(&p, 1, 0)) w->can[0] = 0;
@@ -2765,7 +2783,7 @@ static int attempt(batch *b, int32_t i, watch *w) {
     }
     if (o->kind == PION_AIO_ACCEPT && table_full()) { finish(b, i, -ENFILE); return 1; }
     if (o->kind == PION_AIO_SEND) n = send_some(o->s, &(struct iovec){.iov_base = op_ptr(b, o), .iov_len = (size_t)(o->len - o->done)}, 1, o->len - o->done);
-    else if (o->kind == PION_AIO_RECV) n = recv_now(o->s->fd, op_ptr(b, o), o->len);
+    else if (o->kind == PION_AIO_RECV) n = recv_now(o->s, op_ptr(b, o), o->len);
     else if ((n = take_client(o->s->fd)) < 0) n = -errno;
     if (n >= 0) {
       if (o->kind == PION_AIO_ACCEPT) { finish(b, i, conn_new(b->io->self, (int)n)); return 1; }
@@ -3364,7 +3382,7 @@ static void poll_ended(batch *b, int32_t i, int32_t res) {
   if (o->all) {
     if (!take(b, i)) return;
   } else {
-    int32_t n = recv_now(o->s->fd, op_ptr(b, o), o->len);
+    int32_t n = recv_now(o->s, op_ptr(b, o), o->len);
     if (n != -EAGAIN) { finish(b, i, n); return; }
   }
   uring_wait(b, i); /* another reader was faster */

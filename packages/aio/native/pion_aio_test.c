@@ -2427,6 +2427,192 @@ static void *late_sender(void *p) {
   CHECK(put(*(int *)p, "late", 4) == 4);
   return NULL;
 }
+/* However many receive at a connection at the same time, each byte comes to one of them, and once. They are counted by their value: from Windows as many come as were sent even where
+ * one of them comes twice and another one never (`recv_now`). */
+enum { DIFFERENT = 240, OF_EACH = 60, TAKERS = 6 };
+enum { WITH_RECV, WITH_BATCHES, WITH_BOTH, TAKES };
+static _Atomic int32_t g_of[DIFFERENT + 1];
+static void are_taken(const uint8_t *b, int64_t n) {
+  for (int64_t i = 0; i < n; i++) {
+    CHECK(b[i] && b[i] <= DIFFERENT);
+    atomic_fetch_add(&g_of[b[i]], 1);
+  }
+}
+static int64_t takes_bytes(int64_t io, int64_t c, int way, int nth) { /* up to 1, 3, 5 or 7 at a time, until the end */
+  const int32_t size = nth % 4 * 2 + 1;
+  uint8_t x[8];
+  if (way == WITH_RECV || (way == WITH_BOTH && nth % 2)) {
+    int64_t n;
+    while ((n = pion_aio_recv(io, c, x, size, 20000)) > 0) are_taken(x, n);
+    return n;
+  }
+  const int64_t b = pion_aio_batch_open(io, 2, size);
+  int64_t last = 0;
+  CHECK(b > 0);
+  for (int i = 0; i < 2; i++) sub(b, PION_AIO_RECV, c, 0);
+  for (int left = 2; left;) {
+    const pion_aio_done d = one(b);
+    if (d.res > 0) {
+      IS(pion_aio_batch_copy_out(b, d.buf, 0, x, (int32_t)d.res), 0);
+      are_taken(x, d.res);
+    }
+    if (d.buf) pion_aio_batch_free(b, d.buf);
+    if (d.res > 0) sub(b, PION_AIO_RECV, c, 0);
+    else { last = d.res; left--; }
+  }
+  pion_aio_batch_close(b);
+  return last;
+}
+static void *puts_bytes(void *p) {
+  const int raw = *(int *)p;
+  uint8_t all[DIFFERENT];
+  for (int i = 0; i < DIFFERENT; i++) all[i] = (uint8_t)(i + 1);
+  for (int i = 0; i < OF_EACH; i++) IS(put(raw, all, DIFFERENT), DIFFERENT);
+  IS(shutdown(raw, SHUT_WR), 0);
+  return NULL;
+}
+static void came_once(int sent, int way, int each) {
+  static const char *const how[][TAKES] = {{"with recv", "with batches", "with both"}, {"with send", "with batches that send", "with both that send"}};
+  int again = 0, never = 0;
+  for (int i = 1; i <= DIFFERENT; i++) {
+    const int n = atomic_exchange(&g_of[i], 0) - each;
+    if (n > 0) again += n;
+    else never -= n;
+  }
+  SAY_WHY(again || never, "%s: of %d bytes %d came once more, and %d never\n", how[sent][way], DIFFERENT * each, again, never);
+  CHECK(!again && !never);
+}
+static void t_takes(void *p) {
+  job *j = p;
+  j->got[0] = takes_bytes(j->io, j->a, (int)j->b % TAKES, (int)j->b / TAKES);
+}
+static void test_bytes_once(int64_t io, int64_t l) {
+  for (int way = 0; way < TAKES; way++) {
+    int raw;
+    const int64_t c = pair(io, l, &raw);
+    job j[TAKERS] = {{0}};
+    pthread_t t;
+    IS(pion_aio_group_enter(io), 0);
+    CHECK(!pthread_create(&t, NULL, puts_bytes, &raw));
+    for (int i = 0; i < TAKERS; i++) go(&j[i], io, t_takes, c, way + i * TAKES);
+    for (int i = 0; i < TAKERS; i++) { done_with(&j[i]); IS(j[i].got[0], 0); }
+    pion_aio_group_exit();
+    CHECK(!pthread_join(t, NULL));
+    came_once(0, way, OF_EACH);
+    hang_up(raw);
+    pion_aio_close(io, c);
+  }
+}
+/* And the other way round: as many send there at the same time, each of them bytes of 40 values of its own, up to 1, 3, 5 or 7 at a time. Each of these sends ends, and each byte
+ * comes once. */
+enum { ITS_VALUES = DIFFERENT / TAKERS, OF_EACH_SENT = 10 };
+static int32_t next_bytes(uint8_t *x, int nth, int at) {
+  const int size = nth % 4 * 2 + 1, left = ITS_VALUES * OF_EACH_SENT - at, n = left < size ? left : size;
+  for (int i = 0; i < n; i++) x[i] = (uint8_t)(nth * ITS_VALUES + (at + i) % ITS_VALUES + 1);
+  return n;
+}
+static void gives_bytes(int64_t io, int64_t c, int way, int nth) {
+  uint8_t x[8];
+  int32_t n;
+  if (way == WITH_RECV || (way == WITH_BOTH && nth % 2)) {
+    for (int at = 0; (n = next_bytes(x, nth, at)); at += n) IS(pion_aio_send(io, c, x, n, 20000), 0);
+    return;
+  }
+  const int64_t b = pion_aio_batch_open(io, 2, sizeof x);
+  int under_way = 0;
+  CHECK(b > 0);
+  for (int at = 0; (n = next_bytes(x, nth, at)) || under_way; at += n) {
+    if (!n || under_way == 2) {
+      const pion_aio_done d = one(b);
+      IS(d.res, 0);
+      pion_aio_batch_free(b, d.buf);
+      under_way--;
+    }
+    if (!n) continue;
+    const int64_t h = buf_of(b);
+    IS(pion_aio_batch_copy_in(b, h, 0, x, n), 0);
+    CHECK(pion_aio_batch_submit(b, PION_AIO_SEND, c, h, 0, n, 0, 0) > 0);
+    under_way++;
+  }
+  pion_aio_batch_close(b);
+}
+static void *gets_bytes(void *p) {
+  const int raw = *(int *)p;
+  uint8_t x[512];
+  int n;
+  while ((n = get(raw, x, sizeof x)) > 0) are_taken(x, n);
+  IS(n, 0);
+  return NULL;
+}
+static void t_gives(void *p) {
+  job *j = p;
+  gives_bytes(j->io, j->a, (int)j->b % TAKES, (int)j->b / TAKES);
+}
+static void test_bytes_sent_once(int64_t io, int64_t l) {
+  for (int way = 0; way < TAKES; way++) {
+    int raw;
+    const int64_t c = pair(io, l, &raw);
+    job j[TAKERS] = {{0}};
+    pthread_t t;
+    CHECK(!pthread_create(&t, NULL, gets_bytes, &raw));
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < TAKERS; i++) go(&j[i], io, t_gives, c, way + i * TAKES);
+    for (int i = 0; i < TAKERS; i++) done_with(&j[i]);
+    pion_aio_group_exit();
+    pion_aio_close(io, c);
+    CHECK(!pthread_join(t, NULL));
+    came_once(1, way, OF_EACH_SENT);
+    hang_up(raw);
+  }
+}
+#ifdef _WIN32
+/* Whoever receives there has the connection alone for that call, whichever way it does that (`recv_now`), and nobody waits for one at another connection. */
+void pion_aio_test_gap(void (*f)(int32_t));
+enum { RECEIVES = 5 };
+static struct { int64_t io, c[2]; _Atomic int inside, together, other; } g_goes_in;
+static _Thread_local int t_receives; /* 1: at the first of the two, 2: at the other one */
+static void holds_inside(int32_t at) {
+  if (at != 57 || !t_receives) return;
+  if (t_receives == 2) { g_goes_in.other = 1; return; }
+  if (atomic_fetch_add(&g_goes_in.inside, 1)) g_goes_in.together = 1;
+  UNTIL(g_goes_in.other);
+  nap(2);
+  atomic_fetch_sub(&g_goes_in.inside, 1);
+}
+static void *receives_there(void *p) {
+  const int way = (int)(intptr_t)p;
+  const int64_t b = way == 2 ? pion_aio_batch_open(g_goes_in.io, 1, 1) : 0;
+  char x;
+  t_receives = way == 3 ? 2 : 1;
+  if (way == 3) UNTIL(g_goes_in.inside);
+  for (int i = 0; i < (way == 3 ? 1 : RECEIVES); i++) {
+    if (way != 2) { IS(pion_aio_recv(g_goes_in.io, g_goes_in.c[way == 3], &x, 1, way == 1 ? 0 : -1), 1); continue; }
+    sub(b, PION_AIO_RECV, g_goes_in.c[0], 0);
+    const pion_aio_done d = one(b);
+    IS(d.res, 1);
+    pion_aio_batch_free(b, d.buf);
+  }
+  if (b) pion_aio_batch_close(b);
+  t_receives = 0;
+  return NULL;
+}
+static void test_receives_alone(int64_t io, int64_t l) {
+  int raw[2];
+  pthread_t t[4];
+  memset(&g_goes_in, 0, sizeof g_goes_in);
+  g_goes_in.io = io;
+  for (int i = 0; i < 2; i++) g_goes_in.c[i] = pair(io, l, &raw[i]);
+  IS(put(raw[0], "abcdefghijklmno", 3 * RECEIVES), 3 * RECEIVES);
+  IS(put(raw[1], "x", 1), 1);
+  are_through(raw, 2);
+  pion_aio_test_gap(holds_inside);
+  for (int i = 0; i < 4; i++) CHECK(!pthread_create(&t[i], NULL, receives_there, (void *)(intptr_t)i));
+  for (int i = 0; i < 4; i++) CHECK(!pthread_join(t[i], NULL));
+  pion_aio_test_gap(NULL);
+  IS(g_goes_in.together, 0);
+  for (int i = 0; i < 2; i++) { hang_up(raw[i]); pion_aio_close(io, g_goes_in.c[i]); }
+}
+#endif
 static void test_tasks(int64_t io, int64_t l) {
   int raw;
   job j[4] = {{0}};
@@ -4689,6 +4875,13 @@ static void test_backend(void) {
 #endif
   }
   if (BY_THREADS) RUN(test_names_and_datagrams(io));
+  if (mode != PION_AIO_SINGLE) {
+    RUN(test_bytes_once(io, l));
+    RUN(test_bytes_sent_once(io, l));
+#ifdef _WIN32
+    RUN(test_receives_alone(io, l));
+#endif
+  }
   RUN(test_tasks(io, l));
   RUN(test_full(io));
   if (BY_THREADS) RUN(test_six(io));

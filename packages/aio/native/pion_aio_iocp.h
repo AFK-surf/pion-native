@@ -242,10 +242,28 @@ static int start_accept(slot *l, int fd, void *room, OVERLAPPED *ov) {
 static int start_connect(int fd, const struct sockaddr_storage *a, int len, OVERLAPPED *ov) {
   return g_net.connect[a->ss_family == AF_INET6](sock_of(fd), (const struct sockaddr *)a, len, NULL, 0, NULL, ov);
 }
-static int start_recv(int fd, uint8_t *p, int32_t len, OVERLAPPED *ov) {
+/* Windows gives wrong bytes to threads that receive at one connection at the same moment: as many as came, but some of them twice, and others nobody gets. On
+ * Server 2025 that was so in 25 of 115 rounds in which two threads took 32 bytes one by one, in a program without this library. So whoever receives there has it
+ * alone for one call, and that waits for nothing: an overlapped one takes what lies there, or it stays and the system fills it later. */
+static int start_recv(slot *s, uint8_t *p, int32_t len, OVERLAPPED *ov) {
   WSABUF v = {(ULONG)len, (char *)p};
   DWORD flags = 0;
-  return !WSARecv(sock_of(fd), &v, 1, NULL, &flags, ov, NULL);
+  mu_lock(&s->in);
+  gap(57);
+  int ok = !WSARecv(sock_of(s->fd), &v, 1, NULL, &flags, ov, NULL);
+  int e = WSAGetLastError(); /* whoever called this reads it */
+  mu_unlock(&s->in);
+  WSASetLastError(e);
+  return ok;
+}
+/* What is there; -EAGAIN: nothing. */
+static int32_t recv_now(slot *s, uint8_t *p, int32_t len) {
+  mu_lock(&s->in);
+  gap(57);
+  int n = recv(sock_of(s->fd), (char *)p, len, 0);
+  int32_t r = n < 0 ? last_error() : n;
+  mu_unlock(&s->in);
+  return r;
 }
 /* Windows breaks a connection now and then if its sending side is shut while another thread is inside of a `send` there: on Server 2025 1,088 of
  * 281,124 times, in a program without this library. From then on each call says WSAECONNABORTED, what the peer sends does not come any more,
@@ -354,16 +372,11 @@ static int64_t do_accept(slot *s, task *t, int64_t deadline) {
   unpin(si);
   return r;
 }
-/* What is there; -EAGAIN: nothing. */
-static int32_t recv_now(int fd, uint8_t *p, int32_t len) {
-  int n = recv(sock_of(fd), (char *)p, len, 0);
-  return n < 0 ? last_error() : n;
-}
 /* A receive of no bytes ends when there are some, and holds no buffer until then. */
 static int32_t until_readable(slot *s, task *t) {
   single o;
   int32_t e = single_new(&o, 0);
-  if (!e) e = single_end(&o, start_recv(s->fd, NULL, 0, &o.ov), s, t, FOREVER);
+  if (!e) e = single_end(&o, start_recv(s, NULL, 0, &o.ov), s, t, FOREVER);
   return e == ANEW ? 0 : e;
 }
 static int32_t do_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t deadline) {
@@ -375,11 +388,10 @@ static int32_t do_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t deadli
 #endif
   for (;;) {
     if (take_cancel(t)) return CANCELED;
-    int n = recv(sock_of(s->fd), (char *)p, len, 0);
-    int32_t e = n < 0 ? last_error() : 0;
+    int32_t n = recv_now(s, p, len), e;
     if (n > 0) return n;
     if (is_closing(s)) return CLOSED;
-    if (e != -EAGAIN) return e;
+    if (n != -EAGAIN) return n;
     if (deadline == 0) return TIMED_OUT;
 #ifdef FIBERS
     if (waits_among()) {
@@ -389,7 +401,7 @@ static int32_t do_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t deadli
 #endif
     single o;
     e = single_new(&o, 0);
-    if (!e) e = single_end(&o, start_recv(s->fd, p, len, &o.ov), s, t, deadline);
+    if (!e) e = single_end(&o, start_recv(s, p, len, &o.ov), s, t, deadline);
     if (e != ANEW) return e == 0 && is_closing(s) ? CLOSED : e;
   }
 }
@@ -605,7 +617,7 @@ static void port_start(batch *b, int32_t i) {
   switch (o->kind) {
     case PION_AIO_ACCEPT: ok = start_accept(o->s, o->fd, &o->addr, &o->ov); break; /* a connect's address and this never meet */
     case PION_AIO_CONNECT: ok = start_connect(o->fd, &o->addr, o->addr_len, &o->ov); break;
-    case PION_AIO_RECV: ok = start_recv(o->s->fd, o->all ? NULL : op_ptr(b, o), o->all ? 0 : o->len, &o->ov); break;
+    case PION_AIO_RECV: ok = start_recv(o->s, o->all ? NULL : op_ptr(b, o), o->all ? 0 : o->len, &o->ov); break;
     case PION_AIO_SEND: ok = start_send(o->s, op_ptr(b, o), o->len - o->done, &o->ov); break;
     default:
       o->ov.Offset = (DWORD)(o->at + o->done);

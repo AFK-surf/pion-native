@@ -6,6 +6,9 @@ static inline __attribute__((always_inline)) void fiber_first(sched *s, fiber *f
 static model model_new(int32_t n) {
   model m = {.s = calloc(1, sizeof(sched)), .was = t_sched, .f = calloc((size_t)n, sizeof(fiber))};
   if (!m.s || !m.f) abort();
+#ifdef __linux__
+  m.s->r.fd = -1;
+#endif
   m.s->now = t_clock = 1000000000;
   m.s->cur = &m.s->none;
   for (int32_t i = 0; i < n; i++) {
@@ -17,7 +20,7 @@ static model model_new(int32_t n) {
 }
 /* The kernel is asked: these can go on. */
 static void model_told(model m, int32_t from, int32_t to) {
-  m.s->now = t_clock;
+  crews_clock(m.s);
   for (int32_t i = from; i < to; i++) fiber_ready(&m.f[i]);
   crews_fed(m.s, 1);
 }
@@ -42,6 +45,7 @@ int64_t pion_aio_test_crew(int32_t n, int32_t before, int32_t early, int64_t us)
   model_next(m);
   s->nready -= s->crew.n;
   s->crew = (line){0};
+  t_clock += STAY_MOST; /* so that first crew's time is over before the tested tasks arrive */
   for (int32_t i = 0; i < n; i++) m.f[i].asked = QUESTION;
   for (int32_t k = 0, i = 0; k < 3; k++) {
     int32_t to = k == 0 ? before : k == 1 ? before + early : n;
@@ -55,7 +59,36 @@ int64_t pion_aio_test_crew(int32_t n, int32_t before, int32_t early, int64_t us)
     if (k < 2) t_clock += k ? us * 1000 : 1000000;
   }
   model_next(m);
-  int64_t r = (s->until - s->now) / 1000;
+  int64_t r = (s->until - s->share) / 1000;
+  model_over(m);
+  return r;
+}
+int64_t pion_aio_test_side(int32_t n, int32_t crews, int64_t us, int32_t anew);
+/* Of `n` in the long line one crew after the other joins, `us` apart, and each waits for its clients as soon as it is there: how long the last of these `crews` goes on, in us. `anew`: just before that one all
+ * stood in one line again, and then there were crews as before. All of them have something to do from then on. */
+int64_t pion_aio_test_side(int32_t n, int32_t crews, int64_t us, int32_t anew) {
+  model m = model_new(n + CREW);
+  sched *s = m.s;
+  s->nfar = CREW;
+  model_told(m, n, n + CREW); /* others for whom there are crews already, and whose time is over when these come */
+  for (int32_t k = 0;; k++) {
+    if (k == 1) {
+      for (int32_t i = 0; i < n; i++) m.f[i].asked = QUESTION;
+      model_told(m, 0, n);
+    }
+    if (k == crews && anew) {
+      crews_over(s);
+      crews_fed(s, 1);
+    }
+    model_next(m);
+    if (k == crews) break;
+    s->nready -= s->crew.n;
+    s->crew = (line){0};
+    t_clock += k ? us * 1000 : STAY_MOST;
+  }
+  int64_t from = t_clock;
+  while (is_hot(s, &(fiber){.until = s->until})) { t_clock += 1000; crews_clock(s); }
+  int64_t r = (t_clock - from) / 1000;
   model_over(m);
   return r;
 }
@@ -95,7 +128,7 @@ int32_t pion_aio_test_votes(int32_t n, const int32_t (*of)[4], int32_t steps) {
       }
       model_told(m, of[k][0], of[k][1]);
       while (m.s->nready) model_next(m);
-      t_clock += STAY_MOST;
+      t_clock += (BESIDE + 1) * STAY_MOST; /* so the time of all crews is over */
     }
   int32_t r = m.s->crewed ? -1 : m.s->nfar;
   model_over(m);
@@ -228,7 +261,7 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
     else if (g->led) l = &s->crew; \
     else if (g->door && (s->doors.n < CREW || s->doors.last == g)) l = &s->doors; \
     else if (g->run) l = is_hot(s, g) ? &s->crew : &s->back; \
-    else if (g->asked == QUESTION) l = is_hot(s, g) && p->own <= AGAIN / 2 ? &s->crew : &ready; \
+    else if (g->asked == QUESTION) { if (is_hot(s, g) && p->own <= AGAIN / 2) { p->own = 0; l = &s->crew; } else l = &ready; } \
     else if (p->own < AGAIN) { \
       p->own++; \
       p->early = s->switches - p->turn + s->crew.n - (s->crew.n && s->crew.last == g) < EARLY; \
@@ -283,7 +316,7 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
         told = began = -1;
         s->turn_at = 0; /* as `sched_idle` does */
       }
-      s->now = t_clock;
+      crews_clock(s);
       if (!together || !s->nready)
         for (int32_t k = 0, i = NEXT(n); k < n; k++, i = i + 1 < n ? i + 1 : 0)
           if (at[i].is != READY && ((together && at[i].is == WAITS) || NEXT(100) < (at[i].is == WAITS ? back : 5))) {
@@ -370,7 +403,7 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
       HOLDS(s->nfar == far);
       if (!s->crewed || ((some || far) && t_clock - fed <= round)) spoke = t_clock; /* `some`: a crew has its time also when the last vote for it goes as it joins */
       /* Then they are over. But while nobody can go on but those at the door they stay as they are, and keep nobody out. */
-      HOLDS((against = t_clock - spoke > round / 2 ? against + (p->in != &s->doors) : 0) <= (AGAIN + 2) * n + 6 * (CREW + TURN));
+      HOLDS((against = t_clock - spoke > round ? against + (p->in != &s->doors) : 0) <= (AGAIN + 2) * n + 6 * (CREW + TURN));
       p->turn = p->early ? 0 : s->switches;
       p->until = g->until;
       HOLDS(s->crewed == crewed || !many || !some || t_clock - fed >= round); /* they are not over before */
@@ -381,7 +414,7 @@ int32_t pion_aio_test_order(uint64_t seed, int32_t n, int32_t crew, int64_t roun
       if (p->in == &s->back) HOLDS(turns - p->since <= (p->before / TURN + 2) * 4 * TURN * (crew + 1) / crew);
       if (!s->crewed || !s->news.n) joined = t_clock;
       /* No crew keeps the others out: once its time is over each that is there has a turn, and the short line as many. */
-      HOLDS(t_clock - joined <= round / 2 + (2 * (int64_t)n + 6 * (CREW + TURN)) * TURN_MOST);
+      HOLDS(t_clock - joined <= round + (2 * (int64_t)n + 6 * (CREW + TURN)) * TURN_MOST);
       HOLDS((row = g->led && s->crewed + crewed == 0 ? row + !p->lock : 0) <= 2 * TURN); /* those that stood in front when the crews were over may still do so */
       HOLDS((ahead = p->ahead ? ahead + 1 : g->led ? ahead : 0) <= crew / 2);
       if (t_clock - p->from > *most) *most = t_clock - p->from;
@@ -468,6 +501,251 @@ out:
   atomic_store(&g_long_turn, was_long);
   free(led);
   free(at);
+  model_over(m);
+  return bad;
+}
+/* Deterministic check of the `worth` probe state machine: pays=1 (crews faster), pays=0 (one line faster, exits crews
+ * and disables `drains_all`), exponential hold backoff up to the 32x cap and flip reset on re-probe, sleep invalidation
+ * in `ONE_LINE` and `IN_CREWS` (including stale 4x samples before `crew_next` and multi-core `lap.idle` resets), early
+ * growth re-probe when `!pays`, 1.25x depth-mismatch retry guard (`n0` vs `n1`), and shallow-queue multi-lap ringless
+ * depth accounting (`N < CREW`). Returns 0 or the failing line number. */
+int32_t pion_aio_test_worth(void);
+int32_t pion_aio_test_worth(void) {
+  int32_t bad = 0;
+  const int32_t was_crew = atomic_exchange(&g_crew, 16);
+  const int32_t was_far = atomic_exchange(&g_far, 32);
+  const int32_t was_pct = atomic_exchange(&g_worth_pct, 104);
+  const int32_t was_sample = atomic_exchange(&g_worth_sample, 24);
+  const int64_t was_hold = atomic_exchange(&g_worth_hold, 500000000);
+  const int64_t was_lns = atomic_exchange(&g_worth_line_ns, 2000);
+  const int64_t was_cns = atomic_exchange(&g_worth_crews_ns, 1500);
+  enum { N = 96 };
+  model m = model_new(N);
+  model m2 = {0};
+  sched *s = m.s;
+  s->nfar = CREW;
+  for (int32_t i = 0; i < N; i++) {
+    m.f[i].asked = QUESTION;
+    m.f[i].seen = 1;
+  }
+  s->gone = 100;
+  model_told(m, 0, N);
+  /* 1. Sleep during ONE_LINE immediately discards prior samples, even if multi-core `lap_begin` zeroes `lap.idle`. */
+  for (int step = 0; step < 240 && !(s->worth.step == ONE_LINE && s->worth.on && s->worth.n >= 5); step++) {
+    fiber *g = s->cur = model_next(m);
+    s->switches++;
+    worth_got();
+    g->asked = QUESTION;
+    fiber_ready(g);
+    if (step % 16 == 0) model_told(m, 0, 0);
+  }
+  HOLDS(s->worth.step == ONE_LINE && s->worth.on && s->worth.n >= 5);
+  s->lap.idle++;
+  worth_slept(s);
+  s->lap.idle = 0;
+  HOLDS(s->worth.step == ONE_LINE && !s->worth.on && s->worth.n == 0);
+  {
+    fiber *g = s->cur = model_next(m);
+    s->switches++;
+    worth_got();
+    g->asked = QUESTION;
+    fiber_ready(g);
+  }
+  HOLDS(s->worth.step == ONE_LINE && s->worth.on && s->worth.n == 0);
+  /* 2. Sleep at 4x sample in IN_CREWS (before crew_next, with lap.idle zeroed) must not decide on the stale sample. */
+  for (int step = 0; step < 600 && !(s->worth.step == IN_CREWS && s->worth.on); step++) {
+    if (step % 8 == 0) { t_clock += 1000000; model_told(m, 0, 0); }
+    fiber *g = s->cur = model_next(m);
+    s->switches++;
+    worth_got();
+    g->asked = QUESTION;
+    fiber_ready(g);
+    if (s->crewed && s->crew.n == 0) t_clock += STAY_MOST;
+  }
+  HOLDS(s->worth.step == IN_CREWS && s->worth.on && s->worth.n == 0);
+  for (int32_t k = 0; k < N; k++) {
+    if (s->crewed && s->crew.n == 0) t_clock += STAY_MOST;
+    fiber *g = s->cur = model_next(m);
+    s->switches++;
+    worth_got();
+    g->asked = QUESTION;
+  }
+  HOLDS(s->worth.step == IN_CREWS && s->worth.on && s->worth.n == 4 * WORTH_SAMPLE && s->nready == 0);
+  s->lap.idle++;
+  worth_slept(s);
+  s->lap.idle = 0;
+  t_clock += 2 * ROUND;
+  for (int32_t i = 0; i < N; i++) {
+    m.f[i].asked = QUESTION;
+    fiber_ready(&m.f[i]);
+  }
+  {
+    fiber *g = s->cur = model_next(m);
+    s->switches++;
+    HOLDS(s->worth.step == IN_CREWS && !s->worth.on && s->worth.warm == 1 && s->worth.n == 0);
+    g->asked = QUESTION;
+    fiber_ready(g);
+  }
+  /* After re-warming post-sleep, IN_CREWS decides KNOWN, pays=1, drains_all=1. */
+  for (int step = 0; step < 1200 && s->worth.step != KNOWN; step++) {
+    if (step % 8 == 0) { t_clock += 1000000; model_told(m, 0, 0); }
+    fiber *g = s->cur = model_next(m);
+    s->switches++;
+    worth_got();
+    g->asked = QUESTION;
+    fiber_ready(g);
+    if (s->crewed && s->crew.n == 0) t_clock += STAY_MOST;
+  }
+  HOLDS(s->worth.step == KNOWN && s->worth.pays == 1);
+  HOLDS(s->worth.hold == 500000000);
+  HOLDS(s->crewed && drains_all(s));
+  /* 3. Advance past `until` with crews slower/flat (line=1500ns, crews=1500ns -> 100% < 104%): pays=0, exits crews, drains_all=0. */
+  atomic_store(&g_worth_line_ns, 1500);
+  atomic_store(&g_worth_crews_ns, 1500);
+  t_clock = s->worth.until + 1000;
+  model_told(m, 0, 0);
+  /* Advance one crew boundary so crew_next() calls crews_pay() and transitions KNOWN -> ONE_LINE. */
+  for (int step = 0; step < 128 && s->worth.step == KNOWN; step++) {
+    if (s->crewed && s->crew.n == 0) t_clock += STAY_MOST;
+    fiber *g = s->cur = model_next(m);
+    s->switches++;
+    g->asked = QUESTION;
+    fiber_ready(g);
+    if (step % 8 == 0) model_told(m, 0, 0);
+  }
+  HOLDS(s->worth.step == ONE_LINE && !s->crewed);
+  for (int step = 0; step < 1200 && s->worth.step != KNOWN; step++) {
+    if (step % 8 == 0) { t_clock += 1000000; model_told(m, 0, 0); }
+    fiber *g = s->cur = model_next(m);
+    s->switches++;
+    worth_got();
+    g->asked = QUESTION;
+    fiber_ready(g);
+    if (s->crewed && s->crew.n == 0) t_clock += STAY_MOST;
+  }
+  HOLDS(s->worth.step == KNOWN && s->worth.pays == 0);
+  HOLDS(s->worth.hold == 500000000);
+  for (int step = 0; step < 64 && s->crewed; step++) {
+    t_clock += STAY_MOST;
+    model_told(m, 0, 0);
+    fiber *g = s->cur = model_next(m);
+    s->switches++;
+    g->asked = QUESTION;
+    fiber_ready(g);
+  }
+  HOLDS(!s->crewed && !drains_all(s));
+  /* 4. Repeated agreement (pays=0) doubles hold all the way through the 32x cap (2x, 4x, 8x, 16x, 32x, 32x). */
+  for (int round = 1; round <= 6; round++) {
+    const int64_t expected = round < 5 ? (INT64_C(500000000) << round) : INT64_C(500000000) * 32;
+    t_clock = s->worth.until + 1000;
+    model_told(m, 0, 0);
+    for (int step = 0; step < 1200 && s->worth.step != KNOWN; step++) {
+      if (step % 8 == 0) { t_clock += 1000000; model_told(m, 0, 0); }
+      fiber *g = s->cur = model_next(m);
+      s->switches++;
+      worth_got();
+      g->asked = QUESTION;
+      fiber_ready(g);
+      if (s->crewed && s->crew.n == 0) t_clock += STAY_MOST;
+    }
+    HOLDS(s->worth.step == KNOWN && s->worth.pays == 0 && s->worth.hold == expected);
+    for (int step = 0; step < 64 && s->crewed; step++) {
+      t_clock += STAY_MOST;
+      model_told(m, 0, 0);
+      fiber *g = s->cur = model_next(m);
+      s->switches++;
+      g->asked = QUESTION;
+      fiber_ready(g);
+    }
+    HOLDS(!s->crewed);
+  }
+  /* 5. Growth re-probe while KNOWN && !pays: >1.5x ready depth growth after ROUND re-probes before `until`. */
+  s->worth.n0 = 40;
+  t_clock = s->worth.until - s->worth.hold + ROUND + 1000;
+  HOLDS(t_clock < s->worth.until);
+  model_told(m, 0, 0);
+  HOLDS(s->worth.step == ONE_LINE);
+  /* 6. Depth mismatch (>1.25x drop, e.g. 98 -> 71 = 1.38x, between ONE_LINE and IN_CREWS): retries once (`tries == 1`). */
+  atomic_store(&g_worth_line_ns, 2000);
+  atomic_store(&g_worth_crews_ns, 1000);
+  for (int step = 0; step < 600 && s->worth.step != IN_CREWS; step++) {
+    if (step % 8 == 0) { t_clock += 1000000; model_told(m, 0, 0); }
+    fiber *g = s->cur = model_next(m);
+    s->switches++;
+    worth_got();
+    g->asked = QUESTION;
+    fiber_ready(g);
+  }
+  HOLDS(s->worth.step == IN_CREWS && s->worth.n0 >= 64);
+  /* Park 24 of 96 ready tasks before IN_CREWS completes so depth drops ~1.38x (98 -> 71), triggering the 1.25x retry guard. */
+  for (int drop = 0; drop < 24; drop++) {
+    fiber *g = s->cur = model_next(m);
+    s->switches++;
+    (void)g;
+  }
+  for (int step = 0; step < 600 && s->worth.tries == 0 && s->worth.step == IN_CREWS; step++) {
+    if (step % 8 == 0) { t_clock += 1000000; model_told(m, 0, 0); }
+    fiber *g = s->cur = model_next(m);
+    s->switches++;
+    worth_got();
+    g->asked = QUESTION;
+    fiber_ready(g);
+    if (s->crewed && s->crew.n == 0) t_clock += STAY_MOST;
+  }
+  HOLDS(s->worth.tries == 1 && s->worth.step == ONE_LINE);
+  /* Restore all tasks, exit crews into ONE_LINE, and let it commit flip to pays=1, resetting hold to 1x. */
+  for (int32_t i = 0; i < N; i++)
+    if (!m.f[i].queued) { m.f[i].asked = QUESTION; fiber_ready(&m.f[i]); }
+  for (int step = 0; step < 64 && s->crewed; step++) {
+    t_clock += STAY_MOST;
+    model_told(m, 0, 0);
+    fiber *g = s->cur = model_next(m);
+    s->switches++;
+    g->asked = QUESTION;
+    fiber_ready(g);
+  }
+  for (int step = 0; step < 1200 && s->worth.step != KNOWN; step++) {
+    if (step % 8 == 0) { t_clock += 1000000; model_told(m, 0, 0); }
+    fiber *g = s->cur = model_next(m);
+    s->switches++;
+    worth_got();
+    g->asked = QUESTION;
+    fiber_ready(g);
+    if (s->crewed && s->crew.n == 0) t_clock += STAY_MOST;
+  }
+  HOLDS(s->worth.step == KNOWN && s->worth.pays == 1 && s->worth.hold == 500000000 && s->worth.tries == 0);
+  /* 7. Shallow ready queue (N2=8 < CREW=16, RINGLESS) across multiple laps: worth_crowd still admits ONE_LINE and n0 records last-lap depth, not cumulative n. */
+  {
+    enum { N2 = 8 };
+    atomic_store(&g_far, 4);
+    m2 = model_new(N2);
+    sched *s2 = m2.s;
+    s2->nfar = CREW;
+    for (int32_t i = 0; i < N2; i++) {
+      m2.f[i].asked = QUESTION;
+      m2.f[i].seen = 1;
+    }
+    s2->gone = 100;
+    model_told(m2, 0, N2);
+    for (int step = 0; step < 240 && s2->worth.step != IN_CREWS; step++) {
+      fiber *g = s2->cur = model_next(m2);
+      s2->switches++;
+      worth_got();
+      g->asked = QUESTION;
+      fiber_ready(g);
+      if (step % 8 == 0) model_told(m2, 0, 0);
+    }
+    HOLDS(s2->worth.step == IN_CREWS && s2->worth.n0 > 0 && s2->worth.n0 <= N2 + CREW / 8 && s2->worth.n0 < 24);
+  }
+out:
+  atomic_store(&g_crew, was_crew);
+  atomic_store(&g_far, was_far);
+  atomic_store(&g_worth_pct, was_pct);
+  atomic_store(&g_worth_sample, was_sample);
+  atomic_store(&g_worth_hold, was_hold);
+  atomic_store(&g_worth_line_ns, was_lns);
+  atomic_store(&g_worth_crews_ns, was_cns);
+  if (m2.s) model_over(m2);
   model_over(m);
   return bad;
 }

@@ -380,6 +380,206 @@ out:
   model_over(m);
   return bad;
 }
+/* The same for a thread whose tasks are far apart, so that it has crews, by the clock of the tests: `steps` turns of `n` tasks with a crew of `crew`, when nobody should stand in the long line for longer
+ * than `round`. Each waits for the system or for another one. Whoever can go on again comes into a line, into the hand or into the ring. Some are new, and now and then another thread takes some of the line
+ * or half of the ring, or some come from there, with what they had counted at that one. Everybody is at one place at a time, each place has its number, and all have their turn: 0, or the line of what was wrong.
+ * `crewed`: so many of the turns were a crew's thread's. `most`: so long one waited for its turn at most, ns. */
+static fiber *news_leave(sched *s, int32_t n);
+static int may_leave(const sched *s, const fiber *f, const io_t *io);
+static int one_may_go(const sched *s, const io_t *io, const seat *to);
+int32_t pion_aio_test_ring_crews(uint64_t seed, int32_t n, int32_t crew, int64_t round, int32_t steps, int32_t *crewed, int64_t *most);
+int32_t pion_aio_test_ring_crews(uint64_t seed, int32_t n, int32_t crew, int64_t round, int32_t steps, int32_t *crewed, int64_t *most) {
+  enum { GONE, WAITS, LINE, RING, HAND, TURN_MOST = 8000 };
+  typedef struct { int32_t in, seen; int64_t from; } place_of;
+  model m = model_new(n);
+  sched *s = m.s;
+  fiber *f = m.f;
+  place_of *at = calloc((size_t)n, sizeof *at);
+  static seat v;
+  static task new_one;
+  io_t io = {0};
+  group g = {.root = &v};
+  task t = {.io = &io, .in = &g};
+  int32_t bad = 0, lines = 0, asked = 0, turns = 0, back = 50, news = 50, wakes = 50, comes = 0, leaves = 0, tells = 1, gives = 0, turn = 2000, passed = 0;
+  const int32_t was_crew = atomic_load(&g_crew), was_far = atomic_load(&g_far);
+  const int64_t was_round = atomic_load(&g_round), was_stay = atomic_load(&g_stay);
+  if (!at) abort();
+  memset(&v, 0, sizeof v);
+  v.io = &io;
+  v.on = s;
+  s->seats = &v;
+  s->lap.to = &v;
+  s->lap.io = &io;
+  pthread_mutex_init(&s->mu, NULL);
+  atomic_store(&g_crew, crew);
+  atomic_store(&g_far, 1);
+  atomic_store(&g_round, round);
+  atomic_store(&g_stay, round / 2);
+  s->place = s->laid = (uint32_t)(-steps / 64); /* all that is counted goes past the last number soon, and is 0 again */
+#define HOLDS(what) do { if (!(what)) { bad = __LINE__; goto out; } } while (0)
+#define NEXT(k) ((int32_t)(((seed = seed * UINT64_C(6364136223846793005) + UINT64_C(1442695040888963407)) >> 33) % (uint64_t)(k)))
+  /* Where `i` came to, and since when it can go on. */
+#define CAN_GO(i) do { at[i].in = f[i].queued ? LINE : soon_of(s) == &f[i] ? HAND : RING; at[i].from = t_clock; } while (0)
+  for (int32_t i = 0; i < n; i++) { f[i].of = &t; f[i].as = 1; f[i].roams = 2; at[i].in = WAITS; }
+  for (int32_t step = 1; step <= steps; step++) {
+    if (NEXT(1000) == 0) { /* another kind of program */
+      static const int32_t of[] = {0, 3, 50, 97, 100};
+      back = 1 + NEXT(100);
+      news = of[NEXT(5)];
+      wakes = of[NEXT(5)];
+      comes = NEXT(3) ? 0 : NEXT(20);
+      leaves = NEXT(3) ? 0 : NEXT(20);
+      gives = of[NEXT(5)];
+      tells = NEXT(4) != 0;
+      turn = 200 + NEXT(TURN_MOST - 200);
+      for (int32_t i = 0, doors = NEXT(3) ? 0 : NEXT(4); i < n; i++) f[i].door = i < doors;
+      const int32_t far = NEXT(4);
+      atomic_store(&g_far, far == 0 ? 1 : far == 1 ? n / 8 + 1 : far == 2 ? n / 4 + 1 : 1 << 30);
+    }
+    if (++asked >= TURN || !can_go(s)) { /* the system is asked, or this thread sleeps until there is something */
+      asked = 0;
+      if (!can_go(s)) { t_clock += NEXT(300000); s->turn_at = 0; }
+      s->now = t_clock;
+      for (int32_t k = 0, i = NEXT(n); k < n; k++, i = i + 1 < n ? i + 1 : 0)
+        if (at[i].in == WAITS && NEXT(100) < back) { fiber_ready(&f[i]); CAN_GO(i); HOLDS(at[i].in == LINE); }
+      const int had = s->crewed;
+      crews_fed(s, tells);
+      if (!had && s->crewed) { /* those that have not begun are no reason for it */
+        int32_t begun = 0;
+        for (const fiber *x = s->news.first; x; x = x->next) begun += !x->run;
+        HOLDS(begun >= crew);
+      }
+    }
+    for (int32_t k = NEXT(100) < comes ? 1 + NEXT(crew) : 0, i = NEXT(n), first = 1; k; k--, i = i + 1 < n ? i + 1 : 0) /* another thread gave some to this one, or this one took them */
+      if (at[i].in == GONE) {
+        f[i].able = t_clock - NEXT(1000); /* so it was there */
+        f[i].until = t_clock + round;
+        f[i].more = AGAIN;
+        f[i].turn = s->switches;
+        f[i].seen = (uint32_t)NEXT(1 << 30);
+        f[i].over_at = NEXT(2) ? t_clock - NEXT(round / 6) : 0;
+        fiber_arrived(s, &f[i]);
+        if (first || !woken_put(&v, &f[i])) fiber_ready(&f[i]);
+        first = 0;
+        CAN_GO(i);
+        HOLDS(!s->crewed || at[i].in != LINE || (!is_hot(s, &f[i]) && !f[i].seen && ((f[i].asked == QUESTION ? s->news : s->back).last == &f[i] || s->doors.last == &f[i])));
+      }
+    if (NEXT(100) < leaves) { /* and some go there, out of the line or out of the ring */
+      fiber *half[WOKEN], *go;
+      int32_t k = 0;
+      const int had = s->crewed;
+      if (NEXT(2)) k = woken_half(&v, half);
+      else for (go = had ? news_leave(s, 1 + NEXT(2 * crew)) : line_leave(s, 1 + NEXT(crew)); go; go = go->next) { HOLDS(k < WOKEN && (!had || go->over_at)); half[k++] = go; }
+      while (k--) {
+        const int32_t i = (int32_t)(half[k] - f);
+        HOLDS(at[i].in == LINE || at[i].in == RING);
+        here_drop(s, &f[i]);
+        at[i].in = GONE;
+      }
+    }
+    if (s->switches >= SHARED_AT(s)) turns_over(s, t_clock);
+    int32_t many = 0; /* each of them is at one place */
+    if (n < 100 || step % 64 == 0) {
+      const line ready = {s->ready, s->ready_last, s->nready}, *of[] = {s->crewed ? &s->news : &ready, &s->crew, &s->back, &s->doors};
+      for (int32_t k = 0; k < (s->crewed ? 4 : 1); k++) {
+        int32_t had = many;
+        for (const fiber *x = of[k]->first, *last = of[k]->last; had + of[k]->n > many; x = x->next) {
+          HOLDS(x >= f && x < f + n && at[x - f].in == LINE && at[x - f].seen != step && x->queued);
+          at[x - f].seen = step;
+          HOLDS(++many < had + of[k]->n || x == last);
+        }
+      }
+      HOLDS(many == s->nready && (!s->crewed || !s->ready));
+      for (int k = 0; k < 2; k++)
+        for (uint32_t h = atomic_load(&v.head[k]), end = atomic_load(&v.tail[k]); h != end; h++, many++) {
+          const fiber *x = atomic_load(&v.woken[k][h % WOKEN]);
+          HOLDS(x >= f && x < f + n && at[x - f].in == RING && at[x - f].seen != step && !x->queued);
+          at[x - f].seen = step;
+        }
+      if (soon_of(s)) { HOLDS(at[soon_of(s) - f].in == HAND); many++; }
+      for (int32_t i = 0; i < n; i++) many -= at[i].in >= LINE;
+      HOLDS(!many && places_right(s));
+      for (int k = 0; k < MARKS && s->crewed; k++) HOLDS(s->marks[k].at <= s->gone + s->news.n);
+      int may = 0;
+      for (const fiber *x = s->crewed ? s->news.first : s->ready; x && !may; x = x->next) may = may_leave(s, x, &io);
+      HOLDS(one_may_go(s, &io, NULL) == may);
+    }
+    if (!can_go(s)) continue;
+    /* Somebody has a turn, as in `fiber_some`. */
+    const int quick = woken_first(s, 1).v && s->nready && s->fewer < IN_A_ROW;
+    fiber *x = s->nled < IN_A_ROW ? soon_take(s) : NULL;
+    if (x) s->nled++;
+    else {
+      fiber *held = soon_of(s);
+      x = sched_next(s, 0);
+      if (held && held != x) CAN_GO(held - f);
+      passed = s->crewed && quick && !x ? passed + 1 : 0;
+      HOLDS(passed < 2); /* each other time one that was quick goes in front of the others */
+      if (!x) {
+        if (!s->ready) ready_await(s);
+        x = ready_take(s, 1);
+        HOLDS(x->led || s->nled == s->fewer);
+      }
+      lap_turn(s, x);
+    }
+    const int32_t i = (int32_t)(x - f);
+    HOLDS(i >= 0 && i < n && at[i].in >= LINE && !x->queued);
+    if (t_clock - at[i].from > *most) *most = t_clock - at[i].from;
+    lines += s->crewed;
+    at[i].in = WAITS;
+    if (x->run) { s->nnew -= x->brought; x->run = NULL; x->as = 1; x->roams = 2; }
+    x->awaited = 0;
+    s->cur = x;
+    SWITCHED(s);
+    turns++;
+    t_clock += turn / 2 + NEXT(turn / 2);
+    for (int32_t k = NEXT(100) >= wakes ? 0 : NEXT(20) ? 1 : NEXT(2 * crew), j = NEXT(2) && (i ^ 1) < n ? i ^ 1 : NEXT(n); k; k--, j = j + 1 < n ? j + 1 : 0)
+      if (at[j].in == WAITS && j != i) { /* two that wake each other, or anybody */
+        fiber *held = NULL;
+        switch (NEXT(4)) {
+        case 0: fiber_first(s, &f[j]); break;
+        case 1: f[j].awaited = 1; fiber_soon(s, &f[j]); break;
+        case 2: held = soon_of(s); seats_told(soon_put(s, &f[j])); break;
+        default: seats_told(woken_lay(s, &f[j], 0));
+        }
+        CAN_GO(j);
+        if (held) at[held - f].in = held->queued ? LINE : RING;
+      }
+    x->asked = NEXT(100) < news ? QUESTION : NEXT(3) ? 0 : ANSWER;
+    for (int32_t k = NEXT(30) ? 0 : NEXT(2 * crew), j = NEXT(n); k; k--, j = j + 1 < n ? j + 1 : 0) /* it has started some, which lie here now */
+      if (at[j].in == WAITS && j != i) {
+        fiber_give(&f[j], &new_one);
+        f[j].of = &t;
+        f[j].run = begins_none;
+        f[j].brought = 1;
+        s->nnew++;
+        fiber_ready(&f[j]);
+        CAN_GO(j);
+      }
+    if (NEXT(100) < gives) { /* it goes on by itself, behind the others */
+      const int32_t lay = woken_here(s), had = s->crewed;
+      line_begins(s);
+      HOLDS(!had || woken_here(s) == lay);
+      for (int32_t j = 0; j < n; j++) if (at[j].in == RING && f[j].queued) at[j].in = LINE;
+      fiber_ready(x);
+      CAN_GO(i);
+    }
+  }
+  *crewed = lines;
+  HOLDS(turns > steps / 4);
+out:
+#undef CAN_GO
+#undef NEXT
+#undef HOLDS
+  atomic_store(&g_crew, was_crew);
+  atomic_store(&g_far, was_far);
+  atomic_store(&g_round, was_round);
+  atomic_store(&g_stay, was_stay);
+  pthread_mutex_destroy(&s->mu);
+  free(at);
+  model_over(m);
+  return bad;
+}
 /* One that has not begun stands in line from now on, and the next turn here is the line's: so it comes before whoever is woken from now on. */
 void pion_aio_test_ready_next(void);
 void pion_aio_test_ready_next(void) {

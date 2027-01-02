@@ -468,10 +468,9 @@ own `Channel`, `Mutex`, `scope` and `sleep_ms`. On Linux and macOS, `Auto` takes
   5 GB of the machine's memory within two seconds. Up to 0.9.1 a task that waited for a `Channel` with `recv_timeout` could run twice,
   and the program's memory was damaged, when another thread sent to it just as some 255 operations of its thread had not gone to the system yet.
 - **By default `Fibers` uses the cores available to the process** (`cores=0`). On Linux it takes account of CPU affinity and the container's CPU quota, rounded up. On macOS it uses the machine's logical cores, on Windows those that the program may run on, whatever processor time its container may have (since 0.14.1; before, one thread for each group). Threads start as needed and stay until `shutdown`. Use `cores=4` to allow up to four or `cores=1` to keep the tasks on the thread that opened the group, as in the example above (where `Auto` took `Fibers`, on [one beside it](#a-task-that-keeps-its-thread)). One core can be faster for [small tasks](#more-than-one-core) that do little work between waits.
-- **With `Fibers` by name and `cores=1`, tasks go on in groups when very many are busy** (since 0.13.0). Once 700 others have a turn before a task has its next one,
-  most of what it needs is no longer in the processor's cache. So 64 of them go on again and again for 1 to 4 ms, then the next ones. Where the next turn comes
-  sooner, all take turns in order. With 1000 to 5000 busy connections groups give 17 to 42% more answers a second, and [some come later](#many-busy-connections-on-one-core).
-  Up to 0.13.1 there were groups from 112 busy tasks on. With `Auto`, and with more than one core, all take turns in order.
+- **With `Fibers` (and `Auto` where it uses `Fibers`), tasks go on in groups when very many are busy and grouping pays** (since 0.13.0 on one core; on multiple cores and with self-tuning, after 0.15.12). Once 700 others have a turn before a task has its next one,
+  most of what it needs is no longer in the processor's cache. Each thread measures whether running 64 at a time (for 1 to 12 ms per crew, shortened when older waiters approach 240 ms; on Linux, setting `TCP_QUICKACK` to `0` after waits past 38 ms to favor piggybacking subsequent ACKs on replies) delivers at least 4% more requests per CPU second (~3.85% lower CPU time per receive) than one line; where it does, groups run and [some answers come later](#many-busy-connections-on-one-core), while threads that do not meet that threshold stay in one line.
+  Up to 0.13.1 there were groups from 112 busy tasks on; up to 0.15.12 only explicit `Fibers` with `cores=1` used groups.
 - **With more than one core a task may change its thread** (since 0.12.0), but only while it waits: in `recv` or `send` for its connection
   (on macOS and Windows in a `send` only while it waits for others that send there), in `sleep`, for a `Channel` without a time limit, in `io.take` or `io.put`, or for a lock. When those who are busy happen to be on
   one core, some of them go on at another. One that another task wakes goes on at the thread of that task, if that one does little after each wake
@@ -601,7 +600,7 @@ you get: a bound on how long one task can hold up the others, or the most that a
 | --- | --- | --- |
 | Who runs the tasks | Other threads. The one that opened the `group` only waits for them | That one as well. With `cores=1` it is the only one |
 | A task computes for long, or sleeps in a C library | The others there go on after [some 40 ms](#a-task-that-keeps-its-thread) (on Linux with io_uring, the first time takes a free file descriptor, for an epoll set) | **No bound** on the thread that opened the `group`: the others there wait until it is through, and with `cores=1` that is everybody. On the other threads they go on after some 40 ms (with io_uring only from Linux 6.1.7 on) |
-| Thousands of busy connections on one core | All take turns in order | They go on [in groups](#many-busy-connections-on-one-core): more answers a second, and the slowest of them later |
+| Thousands of busy connections | They go on [in groups](#many-busy-connections-on-one-core) when each thread measures that grouping saves CPU | Same: [in groups](#many-busy-connections-on-one-core) when grouping saves CPU |
 | What tasks wait with on Linux | io_uring on Linux 6.1.7+ (with `/proc`), epoll otherwise | io_uring, or epoll where that is refused |
 | Speed | On one core [less](#against-zio), above all where tasks talk to each other or many begin at once | The most on one core |
 
@@ -897,7 +896,7 @@ With 5000 clients who talk without a pause:
 - **4000 clients who come at once**, beside 1000 who talk without a pause, all had an answer after 0.26 to 0.31 s, and after 0.24 to 0.31 s with the loop by hand. With a thread for each
   it took more than 2 s.
 - **On two cores with 5000 busy connections it depends on 40 ms.** When an answer takes longer than that, Linux first tells the client in a packet of its own that the question has come, and
-  the server gets some 30% less done. Two cores come close to that: with Linux 6.8 `Auto` was beyond it in 21 of 48 rounds and `Fibers` in 3, and with 7.0 neither ever was. Zig's `Evented` was in
+  the server gets some 30% less done. Two cores come close to that: with Linux 6.8 `Auto` was beyond it in 21 of 48 rounds and `Fibers` in 3, and with 7.0 neither ever was (measured before multi-core groups; when a crew waits past 38 ms on Linux, `TCP_QUICKACK` is also temporarily set to `0` on the next receive to favor piggybacking subsequent ACKs on replies, after 0.15.12). Zig's `Evented` was in
   78 of all 96. In a third of these rounds all clients talk, in a third only half of them, and in a third those that one core serves. The loop by hand was only measured where all do: it never was
   beyond in these 32, `Auto` in 8, `Fibers` in 3 and Zig in 26. With one core everybody is beyond it but `Fibers`.
 
@@ -940,7 +939,7 @@ Two machines for each kernel, four rounds on each:
 
 #### Many busy connections on one core
 
-With `Fibers` by name and one core the tasks go on [in groups of 64](#fibers) once 700 others have a turn between two of their own. `Auto` has all take turns in order.
+With `Fibers` (including `Auto` where it uses `Fibers`), on one core and across multiple cores, each thread checks whether running tasks [in groups of 64](#fibers) pays once 700 others have a turn between two of their own. Where groups save at least 4% thread CPU per request over one line they stay on; on large-cache processors where all connections fit in cache, the thread stays in one line and re-checks with exponential backoff.
 
 - **In groups most answers come sooner, the slowest ones later.** With 5000 connections, as in the table above, half of the answers take less than 1 ms, where with `Auto` it is
   86 to 88 ms, and the slowest 1% take 228 ms, where it is 89 to 91.
@@ -1072,8 +1071,7 @@ The HTTP server against the one in C23, which has a ring and a listener for each
   [groups of 64](#many-busy-connections-on-one-core) in which so many tasks go on when an `Io` has one core.
 - **Elsewhere it changes little.** The echo server over 512 connections: −2 to +2% against by hand, and −5 to +1% with one `Io`. HTTP with a new connection after each 10 requests: +2 to +12%, and +1 to +12% with one `Io`. HTTP over
   4096 connections with a pause before each answer: +44 to +98%, and +48 to +99% with one `Io`, and there the slowest 1% take 43 to 72 ms, where it is 32 to 49 ms with one `Io` and 58 to 70 ms by hand.
-- **With `Auto` it brings nothing**: 17 to 28% fewer answers than by hand over 5000 connections, where one `Io` gives 17 to 23% fewer, and 8 to 16% fewer HTTP requests over connections that stay, where it is 8 to 15%. So ask for
-  `Fibers` by name there.
+- **With `Auto` (up to 0.15.12, when `Auto` used epoll and no groups) it brought nothing**: 17 to 28% fewer answers than by hand over 5000 connections, where one `Io` gave 17 to 23% fewer, and 8 to 16% fewer HTTP requests over connections that stay, where it was 8 to 15%. On Linux 6.1.7+ (after 0.15.12), `Auto` uses io_uring and self-tuning groups as well, while explicit `Fibers` avoids hired-thread handoff overhead when every task yields promptly.
 
 How to run them: [HttpArena](bench/http-arena/README.md#after-a-change-to-aio), [the servers with an `Io` for each thread](bench/README.md#the-tables-of-the-readme), [netbench](https://github.com/AFK-surf/netbench/blob/main/docs/PION_AIO.md).
 

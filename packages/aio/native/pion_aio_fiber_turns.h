@@ -5,7 +5,8 @@
  * then a crew of `CREW` goes on again and again for a while, and only after that the next ones do. Until the time of a task is over
  * (`until`) it is hot: what it receives it takes at once if it is there (`takes_at_once`). When nobody of the crew can go on, since
  * all wait for their clients, the next ones join it, with a time of their own. So the crew becomes as large as it takes to have work
- * all the time, and with clients that take their time nobody loses.
+ * all the time, and with clients that take their time nobody loses. With several crews side by side each has only a part of the turns,
+ * and the time of each passes as many times slower (`crews_clock`).
  *
  * Whether they are that far apart they say by one count, the same with crews and without (`fiber_votes`). Crews begin when the
  * kernel tells of something and most say yes (`crews_fed`). They are over when most say no, when fewer than a crew can go on, or
@@ -15,8 +16,11 @@
  * Nothing is handed over when they begin or end. Whoever can go on stands in line, before and after in the order in which it could,
  * and what the others wait for the kernel tells this thread, whichever way it was asked: so nothing is lost, and nobody is left out.
  *
- * Only a thread that has its tasks for itself does this. With several cores (`seats`) all stand in one line as ever: what makes
- * the threads even goes by how long it takes until everybody has had a turn (`sched_share`).
+ * A thread that has seats does all of this, too. What makes the threads even goes by how long it takes until everybody has had a turn
+ * (`sched_share`), and with crews that is as many turns as there stand in line (`lap_tasks`), since only some of them had any. Whoever
+ * goes to another thread then leaves the end of the long line (`news_leave`): it has hardly waited, and nothing that it needs is at
+ * hand. It takes along since when it waits. What it has counted so far were turns of the other thread, so it begins anew (`moves_in`).
+ * Those that lie in a ring are in no line. They have their turns in between, as without crews (`sched_next`).
  *
  * With crews there are four lines, in each of which nobody goes past anybody else:
  * `news`, the long one. Here stands whoever has something new to do (`asked`), a question of a client above all. Only from
@@ -68,11 +72,14 @@
 #define DOOR 8 /* so of a flood about as many come in as without crews, while those that are in still get more done */
 #define AGAIN 16
 #define EARLY (CREW + TURN) /* turns: until the ring is asked, and with a crew in front */
-#define STAY 2000 /* ns; with half of it 2000 connections get a twentieth less done */
 #define STAY_LEAST 1000000
-#define STAY_MOST 4000000 /* some six answers for each of the crew: more of them make hardly any difference */
+#define STAY_SHORT INT64_C(38000000) /* ns: stay below 40 ms delayed ACK when n <= 1000, and clear TCP_QUICKACK (0) past it */
+#define STAY_MOST INT64_C(12000000)  /* ns: cap crew stay so a few connections still rotate cleanly */
 #define ROUND INT64_C(240000000) /* ns: with the last turns of a crew, 300 ms */
 #define LONG_TURN INT64_C(300000) /* ns: a turn that long is a long one, see `turn_ends`; about where `soon_seen` finds them long */
+#define WORTH_PCT 104 /* crews must deliver >=4% more QUESTIONs per CPU second (line / each >= 1.04, ~3.85% lower CPU/q) */
+#define WORTH_SAMPLE 1024 /* minimum completed QUESTION receives in each worth window */
+#define WORTH_HOLD INT64_C(8000000000) /* ns: initial hold after a worth decision; doubles up to 32x on agreement */
 #ifdef PION_AIO_TESTING
 static _Thread_local int64_t t_clock, t_tick; /* the time there, in tests, and how long each turn takes */
 static _Atomic int g_ticks; /* so many threads have such a clock */
@@ -104,6 +111,8 @@ int64_t pion_aio_test_now(int64_t more) {
 }
 static _Atomic int32_t g_crew = CREW, g_far = FAR_APART;
 static _Atomic int64_t g_round = ROUND, g_stay, g_long_turn = LONG_TURN; /* `g_stay`: so long whoever is there, unless 0 */
+static _Atomic int32_t g_worth_pct = -1, g_worth_sample = WORTH_SAMPLE;
+static _Atomic int64_t g_worth_hold = WORTH_HOLD, g_worth_line_ns, g_worth_crews_ns;
 static _Atomic int64_t g_crews, g_turns, g_overdue, g_clocked;
 void pion_aio_test_turns(int32_t crew, int32_t far, int64_t round);
 /* So many in a crew, so many others in between that a task is far apart, and so long that nobody waits longer; 0: as it is by itself. */
@@ -134,14 +143,23 @@ AS_WIDE(CREW, g_crew);
 AS_WIDE(FAR_APART, g_far);
 AS_WIDE(ROUND, g_round);
 AS_WIDE(LONG_TURN, g_long_turn);
+AS_WIDE(WORTH_PCT, g_worth_pct);
+AS_WIDE(WORTH_SAMPLE, g_worth_sample);
+AS_WIDE(WORTH_HOLD, g_worth_hold);
 #undef CREW
 #undef FAR_APART
 #undef ROUND
 #undef LONG_TURN
+#undef WORTH_PCT
+#undef WORTH_SAMPLE
+#undef WORTH_HOLD
 #define CREW atomic_load_explicit(&g_crew, memory_order_relaxed)
 #define FAR_APART atomic_load_explicit(&g_far, memory_order_relaxed)
 #define ROUND atomic_load_explicit(&g_round, memory_order_relaxed)
 #define LONG_TURN atomic_load_explicit(&g_long_turn, memory_order_relaxed)
+#define WORTH_PCT atomic_load_explicit(&g_worth_pct, memory_order_relaxed)
+#define WORTH_SAMPLE atomic_load_explicit(&g_worth_sample, memory_order_relaxed)
+#define WORTH_HOLD atomic_load_explicit(&g_worth_hold, memory_order_relaxed)
 #define COUNTS(what) atomic_fetch_add_explicit(&g_##what, 1, memory_order_relaxed)
 #else
 #define turns_now now_ns
@@ -180,11 +198,11 @@ static void line_join(line *l, line *behind) {
 }
 /* So many can go on that there is a next crew. Those that have not begun need nothing yet, and whoever starts tasks has 64 of
  * them (`AHEAD`). */
-static int is_crowd(const sched *s) { return s->nready - s->nahead >= CREW; }
+static int is_crowd(const sched *s) { return s->nready - s->nahead - s->nnew >= CREW; }
 /* Most say that they are far apart (`fiber_votes`), or it is so already. Then the kernel is asked for all that can go on: whoever is
  * still there has no place in the line, and its time does not count. */
 static int is_apart(const sched *s) { return s->crewed || s->nfar >= CREW; }
-static int is_hot(const sched *s, const fiber *f) { return s->crewed && s->now < f->until; }
+static int is_hot(const sched *s, const fiber *f) { return s->crewed && s->share < f->until; }
 /* `f` has a turn from the line, with crews from the long one, for something that came to it (`fiber.asked`). If `FAR_APART` others had one
  * since its last, that is a vote for crews, else one against them. The votes are counted up to `CREW`: so they change only when most
  * say so, and neither a few that ask all the time do that nor some that come once in a while. Only what came over a socket has a vote:
@@ -192,8 +210,11 @@ static int is_hot(const sched *s, const fiber *f) { return s->crewed && s->now <
  * - Whoever comes for the first time has no vote yet.
  * - Nor has whoever came from another thread (`fiber_arrived`): that one counted its own turns.
  * - Whoever comes after a long time votes for crews, once. When many of these come together they are far apart indeed. */
+enum { ONE_LINE, IN_CREWS, KNOWN };
 static void fiber_votes(sched *s, fiber *f) {
   int32_t far = s->crewed ? FAR_APART - FAR_APART / 8 : FAR_APART; /* or, where just about so many go on, crews would begin and end again and again */
+  if (!s->crewed && s->worth.step == ONE_LINE && (s->worth.on || s->worth.warm) && f->seen && (int32_t)(f->seen - s->worth.lap) >= 0)
+    s->worth.seen++;
   if (f->seen && (uint32_t)s->gone - f->seen >= (uint32_t)far) s->nfar += s->nfar < CREW;
   else if (f->seen) s->nfar -= s->nfar > 0;
   f->seen = (uint32_t)++s->gone;
@@ -384,17 +405,193 @@ static void line_looked(sched *s, int last) {
   line_first(s);
   if (last) owes_none(s);
 }
+/* Reads the clock, and goes on with that of the crews. When all of one wait for their clients the next one joins, and then both have something to do. So where clients need as long for an answer as the
+ * server there are always two or three, and each has only its part of the turns. While the time of each passed as if it were there alone, a connection had two or three answers for each time that it was in a
+ * crew. Six or more are worth it: its memory has to come from far away once, and the last answer before it has to wait costs its client a packet of its own. So the time of the crews (`share`) passes as
+ * many times slower as there are crews that have time left. Each then has as much for itself as if it were there alone, and all together need as long as one after the other would: `crew_join` counts on that. */
+static void crews_clock(sched *s) {
+  s->now = turns_now();
+  if (!s->crewed) return;
+  for (int64_t left = s->now - s->shared; left > 0;) {
+    int64_t next = INT64_MAX;
+    int n = 0;
+    for (int i = 0; i < BESIDE; i++)
+      if (s->ends[i] > s->share) { n++; if (s->ends[i] < next) next = s->ends[i]; }
+    if (n < 2) { s->share += left; break; }
+    if (left < n * (next - s->share)) {
+      s->share += left / n;
+      s->shared = s->now - left % n;
+      return;
+    }
+    left -= n * (next - s->share);
+    s->share = next; /* there is one less from here on */
+  }
+  s->shared = s->now;
+}
+/* Whether crews are worth it on this thread, measured in thread CPU time per completed QUESTION receive across a full lap of one
+ * line vs settled crews. Where grouping does not beat the CPU threshold over one line, probing automatically stays in one line and
+ * re-checks with exponential backoff (`WORTH_HOLD` .. `32 * WORTH_HOLD`). */
+static int64_t worth_busy(const sched *s) {
+#ifdef PION_AIO_TESTING
+  if (atomic_load_explicit(&g_worth_line_ns, memory_order_relaxed) > 0 ||
+      atomic_load_explicit(&g_worth_crews_ns, memory_order_relaxed) > 0)
+    return s->worth.fake_ns;
+#endif
+  (void)s;
+  return busy_time();
+}
+static void worth_step(sched *s, int step, int warm) {
+  s->worth.step = (int8_t)step;
+  s->worth.on = 0;
+  s->worth.warm = (int8_t)warm;
+  s->worth.n = 0;
+  s->worth.seen = 0;
+  s->worth.lap_n = 0;
+  s->worth.lap = (uint32_t)s->gone + 1;
+}
+static void worth_slept(sched *s) {
+  if (s->worth.step == ONE_LINE) worth_step(s, ONE_LINE, s->worth.warm);
+  else if (s->worth.step == IN_CREWS) worth_step(s, IN_CREWS, 1);
+}
+static int worth_crowd(const sched *s) {
+#ifdef __linux__
+  if (!RINGLESS(s)) return s->nready - s->nahead - s->nnew + (int32_t)ring_ready(&s->r) >= CREW;
+#endif
+  return is_apart(s) && s->nready > 0;
+}
+static int32_t worth_depth(const sched *s) {
+  int32_t n = s->nready;
+#ifdef __linux__
+  if (!RINGLESS(s)) n += (int32_t)ring_ready(&s->r);
+#endif
+  return n;
+}
+static void worth_begin_crews(sched *s) {
+  s->worth.warm = 0;
+  s->worth.on = 1;
+  s->worth.n = 0;
+  s->worth.at = worth_busy(s);
+}
+static void worth_decide(sched *s, int64_t now, int64_t took) {
+  if (took <= 0 || s->worth.n <= 0) { worth_step(s, IN_CREWS, 1); return; }
+  const int32_t n1 = worth_depth(s), n0 = s->worth.n0;
+  if (s->worth.tries < 2 && n0 > 0 && (n1 * 4 > n0 * 5 || n0 * 4 > n1 * 5)) {
+    s->worth.tries++;
+    worth_step(s, ONE_LINE, 1);
+    return;
+  }
+  s->worth.tries = 0;
+  const int64_t each = took / s->worth.n, hold = WORTH_HOLD;
+  const int pays = s->worth.line * 100 >= each * WORTH_PCT;
+  s->worth.hold = !s->worth.hold || pays != s->worth.pays ? hold : s->worth.hold < 32 * hold ? 2 * s->worth.hold : s->worth.hold;
+  s->worth.pays = (int8_t)pays;
+  s->worth.until = now + s->worth.hold;
+  s->worth.n0 = n1;
+  worth_step(s, KNOWN, 0);
+}
+static __attribute__((noinline)) void worth_turn(sched *s) {
+  const int32_t sample = WORTH_SAMPLE;
+  if (!s->worth.began) { s->worth.began = turns_now(); s->worth.warm = 1; s->worth.lap = (uint32_t)s->gone + 1; s->worth.lap_n = 0; s->worth.seen = 0; s->worth.n = 0; }
+  if (s->worth.step == ONE_LINE) {
+    if (s->crewed) { s->worth.on = 0; return; }
+    if (s->worth.warm) {
+      if (!worth_crowd(s)) return;
+      s->worth.n++;
+      if (s->worth.seen >= CREW || s->worth.n >= 6 * sample) {
+        s->worth.warm = 0;
+        s->worth.on = 1;
+        s->worth.n = 0;
+        s->worth.lap_n = 0;
+        s->worth.seen = 0;
+        s->worth.lap = (uint32_t)s->gone + 1;
+        s->worth.at = worth_busy(s);
+      }
+      return;
+    }
+    if (!s->worth.on) {
+      if (!worth_crowd(s)) return;
+      s->worth.at = worth_busy(s);
+      s->worth.lap = (uint32_t)s->gone + 1;
+      s->worth.lap_n = 0;
+      s->worth.n = 0;
+      s->worth.seen = 0;
+      s->worth.on = 1;
+      return;
+    }
+    s->worth.n++;
+#ifdef PION_AIO_TESTING
+    { int64_t ns = atomic_load_explicit(&g_worth_line_ns, memory_order_relaxed); if (ns > 0) s->worth.fake_ns += ns; }
+#endif
+    const int32_t lap_done = s->worth.seen >= (CREW >= 8 ? CREW / 8 : 1);
+    if (lap_done) {
+      if (s->worth.n < sample) {
+        s->worth.lap = (uint32_t)s->gone + 1;
+        s->worth.lap_n = s->worth.n;
+        s->worth.seen = 0;
+        return;
+      }
+    } else if (s->worth.n < 6 * sample) {
+      return;
+    }
+    const int64_t took = worth_busy(s) - s->worth.at;
+    if (took <= 0) { s->worth.on = 0; return; }
+    s->worth.line = took / s->worth.n;
+#ifdef __linux__
+    if (!RINGLESS(s)) s->worth.n0 = worth_depth(s);
+    else
+#endif
+      s->worth.n0 = lap_done ? s->worth.n - s->worth.lap_n : 0;
+    worth_step(s, IN_CREWS, 1);
+    return;
+  }
+  if (s->worth.step == IN_CREWS) {
+    if (!s->crewed) return;
+    if (s->worth.warm) {
+      if (++s->worth.n >= 3 * sample) worth_begin_crews(s);
+      return;
+    }
+    if (!s->worth.on) return;
+#ifdef PION_AIO_TESTING
+    { int64_t ns = atomic_load_explicit(&g_worth_crews_ns, memory_order_relaxed); if (ns > 0) s->worth.fake_ns += ns; }
+#endif
+    if (++s->worth.n >= 6 * sample) worth_decide(s, turns_now(), worth_busy(s) - s->worth.at);
+  }
+}
+static AWAY void worth_got(void) {
+  sched *s = t_sched;
+  if (s && WORTH_PCT >= 0 && s->worth.step != KNOWN && is_apart(s)) worth_turn(s);
+}
+static int crews_wants(const sched *s) {
+  if (WORTH_PCT < 0) return 1;
+  return s->worth.step == KNOWN ? s->worth.pays : s->worth.step == IN_CREWS;
+}
+static int drains_all(const sched *s) { return s->crewed || (s->nfar >= CREW && crews_wants(s)); }
+static int crews_pay(sched *s, int64_t now) {
+  if (WORTH_PCT < 0) return 1;
+  if (s->worth.step == KNOWN) {
+    if (now >= s->worth.until) {
+      s->worth.tries = 0;
+      worth_step(s, ONE_LINE, s->worth.pays ? 1 : 0);
+    } else if (!s->worth.pays && s->worth.n0 > 0 && now - (s->worth.until - s->worth.hold) >= ROUND &&
+               worth_depth(s) * 2 > s->worth.n0 * 3) {
+      s->worth.tries = 0;
+      worth_step(s, ONE_LINE, 0);
+    }
+  }
+  return crews_wants(s);
+}
 /* The kernel was asked and has told of something, or not (`fed`): there are crews from now on, or soon none. */
 static void crews_fed(sched *s, int fed) {
   if (!s->crewed) {
-    row_look(s);
-    if (!fed || !is_apart(s) || !is_crowd(s)) return;
+    if (!s->seats) row_look(s); /* else `turns_over` does */
+    if (!fed || !is_apart(s) || !crews_pay(s, turns_now()) || !is_crowd(s)) return;
     s->crewed = 1;
     s->news = (line){s->ready, s->ready_last, s->nready};
     s->ready = NULL;
-    s->began = s->now = turns_now();
+    s->began = s->shared = s->now = turns_now();
     s->cur->until = 0; /* whoever runs just now is in no crew, and what is left there is from others before */
     marks_none(s);
+    memset(s->ends, 0, sizeof s->ends);
   }
   if (fed) s->fed = s->now;
   s->unfed = s->now - s->fed >= ROUND;
@@ -410,6 +607,7 @@ static void crews_over(sched *s) {
   s->crew = (line){0};
   s->crewed = s->backs = s->beside = 0;
   s->until = 0;
+  if (s->worth.step == IN_CREWS) worth_step(s, IN_CREWS, 1);
 }
 /* How long a crew goes on at most, when `n` stand in line. */
 static int64_t stay_of(int32_t n) {
@@ -417,39 +615,48 @@ static int64_t stay_of(int32_t n) {
   int64_t set = atomic_load_explicit(&g_stay, memory_order_relaxed);
   if (set) return set;
 #endif
-  int64_t stay = (int64_t)n * STAY;
-  return stay < STAY_LEAST ? STAY_LEAST : stay < STAY_MOST ? stay : STAY_MOST;
+  int64_t each = (n <= 1000 ? STAY_SHORT : ROUND) * CREW / n;
+  return each < STAY_LEAST ? STAY_LEAST : each < STAY_MOST ? each : STAY_MOST;
 }
 /* The first `CREW` of the long line are the next crew, or as many as there are, for as long as everybody behind them can wait. */
 static void crew_join(sched *s) {
   int32_t n = s->news.n;
-  int64_t last = since_of(s, s->news.last), each = (last + ROUND - s->now) / n; /* so much time there is for each of them */
+  int64_t has = s->now; /* when those that are there have had theirs */
+  for (int i = 0; i < BESIDE; i++) if (s->ends[i] > s->share) has += s->ends[i] - s->share;
+  int64_t last = since_of(s, s->news.last), each = (last + ROUND - has) / n; /* so much time there is for each of them */
   marks_add(s, last, s->gone + n);
   for (int i = 0; i < MARKS; i++) {
-    int64_t before = s->marks[i].at - s->gone, left = s->marks[i].able + ROUND - s->now;
+    int64_t before = s->marks[i].at - s->gone, left = s->marks[i].able + ROUND - has;
     if (before > CREW && left / before < each) each = left / before;
   }
   int64_t stay = stay_of(n);
   if (each * CREW < stay) stay = each * CREW;
   const fiber *behind = s->news.first;
   for (int32_t i = 0; i < CREW && behind; i++) behind = behind->next;
-  if (behind && since_of(s, behind) + ROUND - s->now < stay) stay = since_of(s, behind) + ROUND - s->now;
-  s->until = s->now + (stay > 0 ? stay : 0);
+  if (behind && since_of(s, behind) + ROUND - has < stay) stay = since_of(s, behind) + ROUND - has;
+  s->until = s->share + (stay > 0 ? stay : 0);
+  s->ends[s->nends++ % BESIDE] = s->until;
   while (s->news.first != behind) {
     fiber *f = line_take(&s->news);
     fiber_votes(s, f);
+    const int64_t since = since_of(s, f);
     f->able = s->now; /* so these two count when it comes back, see `crew_ready` */
     f->until = s->until;
     f->more = AGAIN;
+    f->late = s->now - since > STAY_SHORT;
     line_add(&s->crew, f);
   }
+  if (WORTH_PCT >= 0 && s->worth.step == IN_CREWS && s->worth.warm && s->worth.n >= 2 * WORTH_SAMPLE)
+    worth_begin_crews(s);
   COUNTS(crews);
 }
 /* Nobody of the crew can go on: the next ones join it. 0: they are not that far apart, so few can go on, or the kernel tells of so
  * little, that all stand in one line again. */
 static int crew_next(sched *s) {
-  s->now = turns_now();
-  if (!s->unfed && s->nfar && (is_crowd(s) || s->now < s->until)) crew_join(s);
+  crews_clock(s);
+  if (WORTH_PCT >= 0 && s->worth.step == IN_CREWS && s->worth.on && s->worth.n >= 4 * WORTH_SAMPLE)
+    worth_decide(s, turns_now(), worth_busy(s) - s->worth.at);
+  if (!s->unfed && s->nfar && (is_crowd(s) || s->share < s->until) && crews_pay(s, turns_now())) crew_join(s);
   else crews_over(s);
   return s->crewed;
 }
@@ -481,7 +688,10 @@ static __attribute__((noinline)) void crew_ready(sched *s, fiber *f) {
     f->until = s->until;
     l = is_hot(s, f) ? &s->crew : &s->back;
   } else if (f->asked == QUESTION) {
-    if (is_hot(s, f) && f->more >= AGAIN / 2) l = &s->crew;
+    if (is_hot(s, f) && f->more >= AGAIN / 2) {
+      f->more = AGAIN;
+      l = &s->crew;
+    }
   } else if (f->more > 0) {
     f->more--;
     f->early = s->switches - f->turn + s->crew.n < EARLY;
@@ -572,11 +782,11 @@ static inline __attribute__((always_inline)) fiber *ready_take(sched *s, const i
 #endif
   fiber *f = s->ready;
   s->ready = f->next;
-  if (__builtin_expect(!cores && f->asked, 0)) line_turn(s, f);
+  if (__builtin_expect(f->asked, 0)) line_turn(s, f);
   f->asked = f->early = f->queued = 0;
   s->nready--;
   if (cores) s->place++; /* the next one has that */
-  if (!f->led && !s->crewed) s->nled = s->fewer; /* a turn from the line, and that counts once, however many this one wakes. With crews see `crew_first` */
+  if (!f->led && (cores || !s->crewed)) s->nled = s->fewer; /* a turn from the line, and that counts once, however many this one wakes. With crews see `crew_first` */
   return f;
 }
 #ifdef PION_AIO_TESTING

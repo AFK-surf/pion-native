@@ -135,7 +135,7 @@ struct fiber {
   /* These only with crews. */
   int64_t able;   /* it can go on since then */
   int64_t over_at; /* 0, or its time was over then: `able` since, however late the thread saw it */
-  int64_t until;  /* so long it is hot */
+  int64_t until;  /* so long it is hot, by `sched.share` */
   int32_t more;   /* so many times it may wait for something else and need not stand in the long line again */
   /* `pion_aio_move.h` */
   uint32_t lap;   /* the last round of its thread's for which it counts, see `lap_turn` */
@@ -180,6 +180,7 @@ struct fiber {
   _Atomic int32_t loose; /* with 2: its stack is at rest, so whoever wakes it may take it along, see `fiber_along` */
   uint32_t called; /* its number among those that were called for a `Mutex` at its thread, see `line_called` */
   uint32_t owes_at; /* with `owes`: the lower half of `this_turn` when something came for it */
+  int8_t late;      /* waited past `LATE_ACK` in a crew: drop delayed ACK on Linux on its next read */
   seat *from;     /* another thread took it from there, and it counts in `taken` */
   /* `bare_at` of `pion_aio_chan.h`, for one that waits at a thread without a bit. Not on its stack, which in the child of a
    * `fork` may be another thread's by then. */
@@ -212,6 +213,7 @@ struct tray {
 };
 
 typedef struct { fiber *first, *last; int32_t n; } line;
+#define BESIDE 8
 #define MARKS 16
 #ifdef __linux__
 typedef struct {
@@ -294,11 +296,24 @@ struct sched {
   line news, crew, back, doors; /* the long line; those of the crew; the short line; those that take clients */
   int32_t backs, beside;        /* so many turns the short line still has in a row; so many the crew had since */
   int32_t outside;              /* so many everybody had since the last one of `doors` */
-  int64_t now, until;           /* when the clock was read last; so long is the time of those who joined the crew last */
+  int64_t now;                  /* when the clock was read last */
+  int64_t share, shared;        /* how much each crew had for itself until then, and when that was worked out: `crews_clock` */
+  int64_t until;                /* by `share`: so long is the time of those who joined the crew last */
   int64_t began, fed;           /* since when there are crews; when the kernel told of something last */
   int32_t unfed;                /* and it has told of nothing for long */
   int32_t mark;                 /* the newest of these: with so many before it, the last one in the long line stood there since then */
   struct { int64_t at, able; } marks[MARKS];
+  int64_t ends[BESIDE];         /* by `share`: when the time of the last crews is over */
+  uint32_t nends;
+  struct {
+    int8_t step, pays, on, tries, warm;
+    uint32_t lap;
+    int32_t n, seen, lap_n, n0;
+    int64_t at, line, until, hold, began;
+#ifdef PION_AIO_TESTING
+    int64_t fake_ns;
+#endif
+  } worth;
   fiber *timers;                /* whose time is over first */
   seat *seats;                  /* one for each Io with more cores that has a group here */
   _Atomic int64_t seated;       /* and for `stall_watch` the handle of the first one's, 0: it has none */
@@ -650,11 +665,22 @@ static void fp_check(const sched *s) {
   if (!atomic_flag_test_and_set(&g_fp_said))
     say("aio: a task changed the floating-point controls of its thread. Restore them before calling aio, waiting or returning.\n");
 }
+#ifdef _WIN32
+#define busy_time() thread_ns()
+#else
+static int64_t busy_time(void) {
+  struct timespec t;
+  return clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) ? 0 : (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+#endif
 #define TURNS 256 /* as many as a ring has places for (`ring_begin`), see `turns_of` */
 #include "pion_aio_fiber_turns.h"
 static void fiber_ready(fiber *f) {
   sched *s = f->on;
   if (f->queued) return;
+#ifdef PION_AIO_TESTING
+  if (s->crewed && s->ready) { fprintf(stderr, "aio: one comes into line while the next one of a crew is chosen already\n"); abort(); }
+#endif
   s->nready++;
   if (s->ready) s->ready_last->next = f;
   else if (s->crewed) { crew_ready(s, f); return; }
@@ -897,7 +923,7 @@ void *_AddressOfReturnAddress(void); /* clang has it built in there, and makes n
 #define GOES_UP_FROM() ((uintptr_t)__builtin_frame_address(0))
 #endif
 /* Around the call in which a thread waits. It counts `enters` right behind that, and only then goes on. */
-#define falls_asleep(s) ((s)->lap.idle++, atomic_store_explicit(&(s)->asleep, GOES_UP_FROM(), memory_order_relaxed))
+#define falls_asleep(s) ((s)->lap.idle++, worth_slept(s), atomic_store_explicit(&(s)->asleep, GOES_UP_FROM(), memory_order_relaxed))
 #define wakes_up(s) (atomic_store_explicit(&(s)->asleep, 0, memory_order_relaxed), atomic_signal_fence(memory_order_seq_cst))
 static void ring_ask(sched *s, int64_t wait);
 static void stacks_tidy(sched *s);
@@ -1076,6 +1102,14 @@ static void here_drop(sched *s, fiber *f) {
   here_left(s, f);
   if (s->seats) pthread_mutex_unlock(&s->mu);
 }
+/* It goes on at this thread from now on: what it has counted so far are turns of another one. */
+static void moves_in(sched *s, fiber *f) {
+  f->nth = 0;
+  f->seen = 0;
+  f->able = 0;
+  f->late = 0;
+  here_add(s, f);
+}
 /* The task gives up its turn for the first time, and from here on a cancel has to find it. One that never does is not on
  * that list: to go there and leave again took a tenth of all that such a task costs. */
 static __attribute__((noinline)) void fiber_waits(sched *s, fiber *f) {
@@ -1114,7 +1148,7 @@ static __attribute__((noinline)) void ready_await(sched *s) {
  * that only talk to each other do so thousands of times while everybody else waits for one, and a thread that has them would
  * seem to be through with all its tasks at once. Nor has one that goes in front out of the ring of a seat (`woken_next`). */
 static inline __attribute__((always_inline)) void lap_turn(sched *s, fiber *f) {
-  if (f->led) return;
+  if (f->led && !s->crewed) return;
   s->lap.ran++;
   if (!s->lap.waits && can_go(s)) s->lap.waits = 1;
   if (f->lap != s->lap.nth) { f->lap = s->lap.nth; s->lap.tasks++; }
@@ -1137,8 +1171,8 @@ PLAINLY void fiber_some(sched *s, int over, const int cores) { /* `cores`: the t
     f = sched_next(s, are_long);
   }
   if (!f && !s->ready) {
-    if (!cores) crew_take(s); /* with `seats` there are none */
-    if (!s->ready && (over || (cores && may_loose(s->cur)))) {
+    if (!cores) crew_take(s);
+    if (!s->nready && (over || (cores && may_loose(s->cur)))) {
       if (cores) sched_rests(s, 1); /* first: from there on whoever wakes the one that stops here may leave it to this thread */
       if (over) stack_put(s, s->cur->stack);
       stack_enter(&s->idler, s->idler.stack);
@@ -1146,13 +1180,16 @@ PLAINLY void fiber_some(sched *s, int over, const int cores) { /* `cores`: the t
       return;
     }
     if (cores) {
-      int64_t from = s->talks ? now_ns() : 0;
-      if (!atomic_load_explicit(&s->rests, memory_order_relaxed)) sched_rests(s, 1);
-      do sched_idle(s); while (!s->ready && !(f = sched_next(s, ARE_LONG(s))) && !s->ready); /* what has not begun it puts into the line */
-      sched_busy(s);
-      if (from) s->slept += turns_now() - by_turns(from);
+      if (!s->nready) {
+        int64_t from = s->talks ? now_ns() : 0;
+        if (!atomic_load_explicit(&s->rests, memory_order_relaxed)) sched_rests(s, 1);
+        do sched_idle(s); while (!s->nready && !(f = sched_next(s, ARE_LONG(s))) && !s->nready); /* what has not begun it puts into the line */
+        sched_busy(s);
+        if (from) s->slept += turns_now() - by_turns(from);
+      }
+      if (atomic_load_explicit(&s->rests, memory_order_relaxed)) sched_rests(s, 0); /* before one of a crew is `ready`: from there on nobody may come into line */
     }
-    if (!f) ready_await(s);
+    if (!f && (cores || !s->ready)) ready_await(s);
   }
   if (cores && atomic_load_explicit(&s->rests, memory_order_relaxed)) sched_rests(s, 0);
   for (;;) {
@@ -1603,6 +1640,12 @@ int32_t pion_aio_test_long(int32_t now) {
   if (now) { SHARE_AT(t_sched, 0); UNASK(t_sched, LONG_TURNS); }
   return n;
 }
+/* Whether this thread had nothing to do for a while since this was called last, as far as `soon_seen` knows. */
+int32_t pion_aio_test_paused(void);
+int32_t pion_aio_test_paused(void) {
+  CALL(WAITS);
+  return atomic_exchange(&t_sched->paused, 0);
+}
 /* As `soon_seen` looks at it, for a test with a clock of its own: it is told so where it had fewer than 64 turns since `had`. What comes back: as many as it had now. Whoever computes just then may
  * have a lock, and would give its thread away in a call that may wait. */
 int32_t pion_aio_test_seen(int32_t had);
@@ -1727,7 +1770,14 @@ static int32_t fiber_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t dea
       if (n >= 0) n = is_closing(s) ? 0 : recv_away(s, p, len);
     }
     me->roams = 0;
+#ifdef __linux__
+    if (me->late) {
+      me->late = 0;
+      if (n > 0) setsockopt(s->fd, IPPROTO_TCP, TCP_QUICKACK, &(int){0}, sizeof(int));
+    }
+#endif
     if (n > 0) {
+      if (asked == QUESTION) worth_got();
       is_asked(s, me);
       return n;
     }
@@ -3066,6 +3116,7 @@ static void fiber_give(fiber *f, task *t) {
   f->is_long = 0;
   f->gives = 0;
   f->seen = 0;
+  f->late = 0;
   t->fib = f;
 }
 /* It begins when the caller waits next, or somewhere else before that. Even on this thread, a task of another Io

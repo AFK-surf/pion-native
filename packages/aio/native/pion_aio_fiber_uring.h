@@ -153,7 +153,7 @@ static void ring_ask(sched *s, int64_t wait) {
     }
     /* Linux 7.0 tells of some 20 at a time that had to wait, and does not say that there are more. For crews all need a place
      * in the line. Else this only matters where it is so, and counts those that waited: the others were done at once. */
-    while (!later && !r->broken && (is_apart(s) ? told - had : alone && r->few ? ring_waited(r, had, told, before) : 0) >= 16) {
+    while (!later && !r->broken && (drains_all(s) ? told - had : alone && r->few ? ring_waited(r, had, told, before) : 0) >= 16) {
       had = told;
       r->broken = ring_enter(r, 0, 0, IORING_ENTER_GETEVENTS);
       s->enters++;
@@ -161,9 +161,9 @@ static void ring_ask(sched *s, int64_t wait) {
     }
   }
   if (r->broken) ring_lost(r);
-  if (s->crewed || s->timers) s->now = turns_now(); /* nobody else needs it */
+  if (s->crewed || s->timers) crews_clock(s); /* nobody else needs it */
   fiber *others = NULL, **end = &others;
-  unsigned head = *r->cq_head, n = s->crewed || told < (unsigned)turns_of(s) ? told : (unsigned)turns_of(s);
+  unsigned head = *r->cq_head, n = drains_all(s) || told < (unsigned)turns_of(s) ? told : (unsigned)turns_of(s);
   for (unsigned i = 0; i < n; i++) {
     struct io_uring_cqe c = r->cqes[(head + i) & r->cq_mask];
     if (c.user_data == UD_BELL) {
@@ -198,7 +198,7 @@ static void ring_ask(sched *s, int64_t wait) {
     if (s->bell_missed) { s->bell_missed = 0; sched_heard(s); }
     if (s->aio_missed) { s->aio_missed = 0; aio_drain(s); }
   }
-  if (!s->seats) crews_fed(s, fed);
+  crews_fed(s, fed);
   fiber *f;
   for (int left = timer_turn((int32_t)told); (f = timer_due(s, left)); left--)
     op_cancel(f); /* the kernel takes it back with the next question, and only then the task goes on */
@@ -208,7 +208,7 @@ static void ring_ask(sched *s, int64_t wait) {
 /* What lies there already is given to it at once, and does not only wake it up to fetch that when its turn has come. In one line
  * nobody in the same drained batch goes in front of a waiter by that (`ring_ask`, up to `turns_of(s)` entries), and those of a
  * crew have their time and no more. */
-static int takes_at_once(const sched *s, const fiber *f) { return s->crewed ? s->now < f->until : 1; }
+static int takes_at_once(const sched *s, const fiber *f) { return s->crewed ? s->share < f->until : 1; }
 /* One operation of the kernel: what it answered. `deadline`: it is canceled then. The kernel is not told of that: a second
  * entry for a limit that hardly ever passes would cost two thirds of the wait. Nothing here asks the ring, so what others
  * tell this thread meanwhile is heard once the task has stopped. */

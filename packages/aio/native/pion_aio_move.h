@@ -18,7 +18,10 @@
  * Who gives how many to whom: one round is how long a thread takes to come back to the same task (`lap`), and that is what a
  * client waits for. Each thread that never has nothing to do measures its own: the time that passed, divided by how often
  * each of its tasks had a turn. Only a turn from the queue is one (`lap_turn`), what passes while nobody waits for one is left
- * out (`lap_look`), and only who is still there counts (`busy_less`, `lap_tasks`). It gives to one whose round is shorter, or
+ * out (`lap_look`), and only who is still there counts (`busy_less`, `lap_tasks`, which with crews counts the whole line so
+ * `sched_share` still measures a full round). With crews, tasks handed to another thread leave from the tail of `news`
+ * (`news_leave`) carrying `since_of` in `over_at`, and clear `seen`/`able` on arrival (`moves_in`) so votes start fresh on the
+ * new thread. It gives to one whose round is shorter, or
  * that has time left (`LAP_ROOM`), as many as make both the same. Only so many are ready at once, so that takes some looks, and
  * then both measure anew. Only one half as long again is too long, and only when it was so twice: moving costs, too. By the
  * time in use alone, a thread with thirty busy clients would look as full as one with three thousand. A thread with a seat in
@@ -70,14 +73,6 @@ static void still_rests(const sched *s) { /* with its `mu` */
 #define still_rests(s) ((void)0)
 #endif
 
-#ifdef _WIN32
-#define busy_time() thread_ns()
-#else
-static int64_t busy_time(void) {
-  struct timespec t;
-  return clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t) ? 0 : (int64_t)t.tv_sec * 1000000000 + t.tv_nsec;
-}
-#endif
 static void lap_begin(sched *s, int64_t now) {
   s->lap.since = s->lap.at = now;
   s->lap.busy = busy_time();
@@ -93,6 +88,7 @@ static void lap_begin(sched *s, int64_t now) {
 /* So many had a turn since then and are still here. One that another thread took along is not taken off `lap.tasks`, and counts
  * once more when it comes back from a turn there. */
 static int32_t lap_tasks(const sched *s) {
+  if (s->crewed) return s->nready + 1; /* only some had a turn: so a round is one turn for each who stands in line */
   int32_t here = atomic_load_explicit(&s->busy, memory_order_relaxed) + 1; /* what the thread did before has turns, too */
   return s->lap.tasks < here ? s->lap.tasks : here;
 }
@@ -150,9 +146,8 @@ static void takes_time(int64_t lap) { /* that of a thread which is never without
 /* It came with `fiber_post`. */
 static void fiber_arrived(sched *s, fiber *f) {
   f->moves = 0;
-  f->nth = 0;
-  f->seen = 0;
-  here_add(s, f);
+  moves_in(s, f);
+  if (!s->crewed) f->over_at = 0; /* here nobody asks since when it waits */
   s->lap.since = 0; /* with more to do than what it measured so far */
 }
 /* `f` waits at another thread, and a task of this one wakes it: if that one is quick, `f` goes on here, next, and if it is steady, `f`
@@ -196,8 +191,7 @@ static __attribute__((noinline)) int fiber_fetch(sched *s, fiber *f, io_t **call
   if (how != ALONG) return how;
   atomic_fetch_sub_explicit(&from->busy, 1, memory_order_relaxed);
   atomic_fetch_add_explicit(&s->busy, 1, memory_order_relaxed);
-  f->nth = 0;
-  here_add(s, f);
+  moves_in(s, f);
 #ifdef PION_AIO_TESTING
   atomic_fetch_add(&g_pulled, 1);
 #endif
@@ -233,7 +227,7 @@ static int may_leave(const sched *s, const fiber *f, const io_t *io) {
 /* Whether one of those that can go on here may go to `to`, or, if that is NULL, to a thread that is not there yet. Of several
  * guests each may run its own tasks alone. */
 static int one_may_go(const sched *s, const io_t *io, const seat *to) {
-  const fiber *f = s->ready;
+  const fiber *f = s->crewed ? s->news.first : s->ready;
   while (f && !(may_leave(s, f, io) && (!to || to->hired || f->of->in->root == to))) f = f->next;
   return f != NULL;
 }
@@ -273,8 +267,29 @@ static fiber *line_leave(sched *s, int32_t n) {
   woken_behind(s, 0);
   return go;
 }
+/* With crews those leave that came last, up to `n`: they have hardly waited here, and nothing that they need is at hand. When every other one went from the front, whoever had waited for the longest began
+ * anew at the end of the other thread's line. */
+static fiber *news_leave(sched *s, int32_t n) {
+  fiber *go = NULL, *last = NULL, **at = &s->news.first;
+  for (int32_t i = s->news.n - n; i > 0; i--) at = &(last = *at)->next;
+  for (fiber *f; (f = *at);) {
+    if (!may_move(s, f)) { at = &(last = f)->next; continue; }
+    *at = f->next;
+    s->nready--;
+    s->news.n--;
+    f->queued = 0;
+    f->over_at = since_of(s, f); /* it waits since then, wherever it goes on */
+    f->next = go;
+    go = f;
+  }
+  s->news.last = last;
+  for (int i = 0; i < MARKS; i++) if (s->marks[i].at > s->gone + s->news.n) s->marks[i].at = s->gone + s->news.n;
+  woken_within(s);
+  s->lap.give = 0; /* and only now: to look through thousands again would take longer than a few more of them are worth */
+  return go;
+}
 static void sched_give(sched *s, int32_t n) {
-  for (fiber *f = line_leave(s, n), *next; f; f = next) {
+  for (fiber *f = s->crewed ? news_leave(s, n) : line_leave(s, n), *next; f; f = next) {
     next = f->next;
     here_drop(s, f);
     sched *to = s->lap.to->on;
@@ -390,7 +405,7 @@ static void sched_even(sched *s, int64_t now, int64_t lap) {
   s->lap.uneven = uneven;
 }
 /* So long it measures at least. */
-static int64_t lap_least(const sched *s) { return s->lap.more && s->nready >= LINE_LONG ? LAP_SOON : LAP_LEAST; }
+static int64_t lap_least(const sched *s) { return s->crewed ? LAP_MOST : s->lap.more && s->nready >= LINE_LONG ? LAP_SOON : LAP_LEAST; }
 #ifdef PION_AIO_TESTING
 /* As if so many stood in line here. */
 int64_t pion_aio_test_lap_least(int32_t in_line);
@@ -441,7 +456,7 @@ static void sched_share(sched *s) {
   atomic_store(&s->lap.used, full ? 1024 : used < 0 ? 0 : (int32_t)used);
   atomic_store(&s->lap.told, now);
   s->lap.apart = lap > (int64_t)tasks * APART_TURN;
-  if (s->lap.apart && !s->ready) sched_ask(s, 0);
+  if (s->lap.apart && !s->nready) sched_ask(s, 0);
   if (lap || (MOVE_ALL() && s->nready >= 2)) sched_even(s, now, lap);
   else s->lap.uneven = 0;
   if (s->lap.give > 0) {

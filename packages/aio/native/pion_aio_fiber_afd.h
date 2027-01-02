@@ -189,7 +189,7 @@ static void ring_ask(sched *s, int64_t wait) {
     if (atomic_load(&s->posted) || atomic_load(&s->told)) sched_heard(s);
   }
   s->owed = 2 * TURN;
-  if (s->crewed || s->timers) s->now = turns_now(); /* nobody else needs it */
+  if (s->crewed || s->timers) crews_clock(s); /* nobody else needs it */
   int32_t told = 0, fed = r->fed;
   r->fed = 0;
   while (n > 0) {
@@ -209,9 +209,9 @@ static void ring_ask(sched *s, int64_t wait) {
       }
     }
     told += (int32_t)n;
-    if (n < TURN || !is_apart(s) || port_ask(r, got, TURN, &n, 0)) n = 0;
+    if (n < TURN || !drains_all(s) || port_ask(r, got, TURN, &n, 0)) n = 0;
   }
-  if (!s->seats) crews_fed(s, fed);
+  crews_fed(s, fed);
   fiber *f;
   for (int left = timer_turn(told); (f = timer_due(s, left)); left--) fiber_got(f, -ECANCELED);
   if (s->crewed) s->owed = 0; /* it is asked each turn */

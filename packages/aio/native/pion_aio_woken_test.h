@@ -638,6 +638,24 @@ static void test_woken_places(void) {
     IS(line, 0);
   }
 }
+/* And where the tasks are far apart, so that there are crews: nobody is lost or left behind, whoever goes to another thread or comes from there. The steps are the same in each build. */
+int32_t pion_aio_test_ring_crews(uint64_t seed, int32_t n, int32_t crew, int64_t round, int32_t steps, int32_t *crewed, int64_t *most);
+static void test_woken_crews(void) {
+  static const int32_t of[][4] = {{6, 2, 100000, 300}, {40, 4, 100000, 400}, {90, 8, 100000, 1000}, {300, 16, 100000, 3000}, {1000, 64, 60000, 20000}, {3000, 64, 60000, 60000}};
+  int64_t all = 0, with = 0;
+  for (int k = 0; k < 12; k++) {
+    const int32_t *is = of[k % 6], steps = is[2] / TIMES(1, 5);
+    const uint64_t seed = seed_or(1) + (uint64_t)k;
+    int32_t crewed = 0;
+    int64_t most = 0;
+    const int32_t line = pion_aio_test_ring_crews(seed, is[0], is[1], is[3] * INT64_C(1000), steps, &crewed, &most);
+    if (line || getenv("SHOW")) fprintf(stderr, "crews with seats: seed %llu, %d tasks, crews of %d: line %d, %d of %d turns with crews, longest wait %lld of %d us\n", (unsigned long long)seed, is[0], is[1], line, crewed, steps, (long long)most / 1000, is[3]);
+    IS(line, 0);
+    all += steps;
+    with += crewed;
+  }
+  CHECK(with > all / 10); /* or little of this was there to see */
+}
 /* Whoever gives its turn while nobody stands in line has it again after three of those that lie in a ring, however many these are, and
  * each of them goes on when it is due or one turn later (`line_begins`). The one in the hand goes before all of these, and until it did all
  * of them lie where other threads get at them, since it may compute for long. Where turns take so long that another thread comes for them in
@@ -2195,6 +2213,7 @@ static void test_woken_straight(int64_t io, int stays) {
 /* Who goes on next at a thread that has nobody to share with: the same steps in every build. */
 static void test_woken_order(int64_t own) {
   RUN(test_woken_places());
+  RUN(test_woken_crews());
   RUN(test_woken_rows());
   RUN(test_woken_gives_way());
   RUN(test_woken_apart());

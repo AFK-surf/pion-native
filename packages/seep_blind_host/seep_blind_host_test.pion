@@ -593,16 +593,17 @@ test "streaming S3 put_stream and get_stream plus bounded HTTP concurrency over 
       }
       expect(created is seep::BlindCreate::Created, "put_stream created")
 
-      // Verify SigV4 UNSIGNED-PAYLOAD header and recomputed Authorization signature match!
+      // Verify plain HTTP put_stream signs the real payload SHA-256 and recomputed Authorization signature match!
       let seen_sha = captured_put_sha.with_lock(fn(v) { v })
       let seen_auth = captured_put_auth.with_lock(fn(v) { v })
       let seen_date = captured_put_date.with_lock(fn(v) { v })
-      expect(seen_sha == "UNSIGNED-PAYLOAD", "put_stream must sign with UNSIGNED-PAYLOAD, got " + seen_sha)
+      let expected_sha = crypto::sha256_hex(src)
+      expect(seen_sha == expected_sha, "plain HTTP put_stream must sign real payload SHA-256, got " + seen_sha)
       let base_spec = match seep_s3::put_object_request(cfg, "v4/pack/stream-test", Bytes::new(0), true, seen_date) {
         Ok(sp) => sp
         Err(e) => panic("base_spec: " + e.to_string())
       }
-      let expected_hdrs = match sign_s3_put_unsigned_payload(cfg, base_spec, seen_date) {
+      let expected_hdrs = match sign_s3_put_with_payload_hash(cfg, base_spec, seen_date, expected_sha) {
         Ok(hs) => hs
         Err(e) => panic("recompute sigv4: " + e.to_string())
       }
@@ -1369,10 +1370,11 @@ test "S3 adapter UploadCheck skips GET on verified HEAD, handles SSE-KMS/mismatc
         Ok(sp) => sp
         Err(e) => panic("check_base: " + e.to_string())
       }
-      let check_hdrs = match sign_s3_put_unsigned_payload(
+      let check_hdrs = match sign_s3_put_with_payload_hash(
         base_cfg.with_checksum_sha256(true),
         check_base,
         seen_put_date,
+        crypto::sha256_hex(stream_body),
         checksum_sha256_b64=Some(real_cs_b64),
       ) {
         Ok(hs) => hs
@@ -4678,6 +4680,321 @@ test "S3BlindStore create uses UNSIGNED-PAYLOAD on HTTPS unless checksum is requ
     }
     expect(store.create("v4/p/ab/http-pack", payload) is Ok(seep::BlindCreate::Created), "http s3 create")
     expect(seen_sha.recv_timeout(2000L) == Ok(Some(payload_sha)), "plain HTTP S3 create must sign full SHA-256 payload")
+    store.close()
+  })
+}
+
+test "S3BlindStore put_stream preserves sanitized S3 XML error codes and messages" (w : World) {
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  expect(listener >= 0, "listen xml error s3 server")
+  let port = tcp_local_port(w, listener)
+  let endpoint = "http://127.0.0.1:" + port.to_string()
+
+  let long_msg_sb = StringBuilder::with_capacity(400)
+  for _ in 0..<80 {
+    long_msg_sb.write_string("quota ")
+  }
+  let long_msg = long_msg_sb.to_string()
+
+  let cases : ImmArray[(Int, String, String)] = ImmArray::from_array([
+    (
+      503,
+      "Service Unavailable",
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Error><Code>SlowDown</Code><Message>Please reduce your request rate.</Message><AWSAccessKeyId>AKIASECRETKEY</AWSAccessKeyId><SignatureProvided>deadbeef1234</SignatureProvided><HostId>hidden-host</HostId></Error>",
+    ),
+    (
+      403,
+      "Forbidden",
+      "<Error><Code>RequestTimeout</Code><Message>socket\r\nidle\ttimeout</Message></Error>",
+    ),
+    (
+      403,
+      "Forbidden",
+      "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>",
+    ),
+    (
+      400,
+      "Bad Request",
+      "<Error><Code>EntityTooLarge</Code><Message>" + long_msg + "</Message></Error>",
+    ),
+    (
+      502,
+      "Bad Gateway",
+      "<html><body>Bad Gateway</body></html>",
+    ),
+  ])
+
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      for i in 0..<cases.length() {
+        let c = cases[i]
+        let cfd = tcp_accept(w, listener)
+        if cfd < 0 { break }
+        let conn = http::new_conn(cfd)
+        if http::conn_read_request_timeout(w, conn, 5000) is Ok(Some(_)) {
+          let body = c.2
+          let resp = "HTTP/1.1 " + c.0.to_string() + " " + c.1 +
+          "\r\nContent-Type: application/xml\r\nContent-Length: " + body.length().to_string() +
+          "\r\nConnection: close\r\n\r\n" + body
+          let _ = tcp_write(w, cfd, resp)
+        }
+        tcp_close(w, cfd)
+      }
+      tcp_close(w, listener)
+    })
+
+    let cfg = seep_s3::S3Config::new(endpoint, "us-east-1", "blind-bucket", "AKIAEXAMPLE", "secret-example-key")
+    .with_policy(seep_s3::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+    guard S3BlindStore::new(w, cfg, seep_runtime::HttpHopPolicy::local_http()) is Ok(store) else {
+      panic("create s3 store for xml error test")
+    }
+    let payload = "stream-err-body".to_bytes()
+
+    // 1. 503 SlowDown: includes Code/Message, excludes sensitive sibling XML fields.
+    match store.put_stream("v4/p/err/slowdown", payload.length().to_int64(), one_chunk(payload)) {
+      Err(BlindHostError::HttpStatus(code, msg)) => {
+        expect(code == 503, "503 SlowDown status")
+        expect(msg.contains("SlowDown") && msg.contains("Please reduce your request rate."), "SlowDown detail: " + msg)
+        expect(!msg.contains("AKIASECRETKEY") && !msg.contains("deadbeef1234") && !msg.contains("hidden-host"), "sensitive XML tags stripped: " + msg)
+      }
+      other => panic("expected 503 HttpStatus, got: " + (match other { Ok(_) => "ok"; Err(e) => e.to_string() }))
+    }
+    expect(store.last_http_status() == Some(503), "last_http_status 503")
+
+    // 2. 403 RequestTimeout: preserves code and collapses CRLF/tab control characters.
+    match store.put_stream("v4/p/err/timeout", payload.length().to_int64(), one_chunk(payload)) {
+      Err(BlindHostError::HttpStatus(code, msg)) => {
+        expect(code == 403, "403 RequestTimeout status")
+        expect(msg.contains("RequestTimeout") && msg.contains("socket idle timeout"), "RequestTimeout detail: " + msg)
+        expect(!msg.contains("\r") && !msg.contains("\n") && !msg.contains("\t"), "control chars sanitized: " + msg)
+      }
+      other => panic("expected 403 RequestTimeout HttpStatus, got: " + (match other { Ok(_) => "ok"; Err(e) => e.to_string() }))
+    }
+
+    // 3. 403 AccessDenied: distinct from transient timeout/throttle.
+    match store.put_stream("v4/p/err/denied", payload.length().to_int64(), one_chunk(payload)) {
+      Err(BlindHostError::HttpStatus(code, msg)) => {
+        expect(code == 403, "403 AccessDenied status")
+        expect(msg.contains("AccessDenied") && msg.contains("Access Denied"), "AccessDenied detail: " + msg)
+      }
+      other => panic("expected 403 AccessDenied HttpStatus, got: " + (match other { Ok(_) => "ok"; Err(e) => e.to_string() }))
+    }
+
+    // 4. 400 EntityTooLarge: includes code and caps overly long XML message cleanly.
+    match store.put_stream("v4/p/err/too-large", payload.length().to_int64(), one_chunk(payload)) {
+      Err(BlindHostError::HttpStatus(code, msg)) => {
+        expect(code == 400, "400 EntityTooLarge status")
+        expect(msg.contains("EntityTooLarge"), "EntityTooLarge code preserved: " + msg)
+        expect(msg.length() <= "S3 streaming PUT failed: ".length() + 256, "overlong message bounded: " + msg.length().to_string())
+      }
+      other => panic("expected 400 EntityTooLarge HttpStatus, got: " + (match other { Ok(_) => "ok"; Err(e) => e.to_string() }))
+    }
+
+    // 5. 502 non-XML HTML body: falls back cleanly without leaking raw HTML.
+    match store.put_stream("v4/p/err/html", payload.length().to_int64(), one_chunk(payload)) {
+      Err(BlindHostError::HttpStatus(code, msg)) => {
+        expect(code == 502, "502 status")
+        expect(msg == "S3 streaming PUT failed", "non-XML fallback: " + msg)
+      }
+      other => panic("expected 502 HttpStatus, got: " + (match other { Ok(_) => "ok"; Err(e) => e.to_string() }))
+    }
+
+    store.close()
+  })
+}
+
+test "S3BlindStore put_stream keeps UNSIGNED-PAYLOAD on HTTPS without pre-reading and signs real SHA-256 on HTTP" (
+  w : World,
+) {
+  let payload = Bytes::new(20000)
+  for i in 0..<payload.length() {
+    payload[i] = ((i * 53 + 7) & 255).to_byte()
+  }
+  let payload_sha = crypto::sha256_hex(payload)
+  let payload_cs_b64 = base64::encode(crypto::sha256(payload))
+  let amz_date = "20270102T030405Z"
+
+  // 1. HTTPS (PathStyle & VirtualHostStyle, with and without checksum): UNSIGNED-PAYLOAD and 0 reads during prepare.
+  for style in [seep_s3::AddressingStyle::PathStyle, seep_s3::AddressingStyle::VirtualHostStyle] {
+    let https_cfg = seep_s3::S3Config::{
+      endpoint: "https://storage.example.com",
+      region: "us-east-1",
+      bucket: "blind-bucket",
+      access_key: "AKIAEXAMPLE",
+      secret_key: "secret-example-key",
+      session_token: Some("tok-stream"),
+      addressing: style,
+      policy: seep_s3::EndpointPolicy::{ allow_http: false, allow_private_net: false },
+      send_checksum_sha256: false,
+    }
+    let mut read_calls = 0
+    let prepared = match s3_prepare_put_stream_request(
+      https_cfg,
+      "v4/p/ab/stream1",
+      payload.length().to_int64(),
+      fn() -> Result[Option[Bytes], seep_runtime::RuntimeError] {
+        read_calls = read_calls + 1
+        Ok(None)
+      },
+      true,
+      None,
+      fn() -> String { amz_date },
+    ) {
+      Ok(p) => p
+      Err(e) => panic("https prepare: " + e.to_string())
+    }
+    expect(read_calls == 0, "HTTPS put_stream prepare must not read or hash payload")
+    expect(
+      find_header_ci(prepared.1, "x-amz-content-sha256") == Some("UNSIGNED-PAYLOAD"),
+      "HTTPS put_stream must keep UNSIGNED-PAYLOAD",
+    )
+    let base_spec = match seep_s3::put_object_request(https_cfg, "v4/p/ab/stream1", Bytes::new(0), true, amz_date) {
+      Ok(s) => s
+      Err(e) => panic("https base_spec: " + e.to_string())
+    }
+    let want_hdrs = match sign_s3_put_unsigned_payload(https_cfg, base_spec, amz_date) {
+      Ok(hs) => hs
+      Err(e) => panic("https want_hdrs: " + e.to_string())
+    }
+    expect(
+      find_header_ci(prepared.1, "authorization") == find_header_ci(want_hdrs, "authorization"),
+      "HTTPS put_stream Authorization must match UNSIGNED-PAYLOAD SigV4",
+    )
+  }
+
+  // 2. Plain HTTP with caller-supplied checksum_sha256_b64: real hex SHA-256 and 0 reads during prepare!
+  let http_dummy_cfg = seep_s3::S3Config::new(
+    "http://127.0.0.1:9",
+    "us-east-1",
+    "blind-bucket",
+    "AKIAEXAMPLE",
+    "secret-example-key",
+  )
+  .with_policy(seep_s3::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+  let mut cs_read_calls = 0
+  let cs_prepared = match s3_prepare_put_stream_request(
+    http_dummy_cfg,
+    "v4/p/ab/http-cs",
+    payload.length().to_int64(),
+    fn() -> Result[Option[Bytes], seep_runtime::RuntimeError] {
+      cs_read_calls = cs_read_calls + 1
+      Ok(None)
+    },
+    true,
+    Some(payload_cs_b64),
+    fn() -> String { amz_date },
+  ) {
+    Ok(p) => p
+    Err(e) => panic("http checksum prepare: " + e.to_string())
+  }
+  expect(cs_read_calls == 0, "HTTP put_stream with valid 32-byte checksum_sha256_b64 must avoid buffering")
+  expect(
+    find_header_ci(cs_prepared.1, "x-amz-content-sha256") == Some(payload_sha),
+    "HTTP put_stream with checksum_sha256_b64 must sign real payload SHA-256",
+  )
+
+  // 3. Plain HTTP with 0-byte body: empty SHA-256 and 0 reads during prepare.
+  let mut empty_read_calls = 0
+  let empty_prepared = match s3_prepare_put_stream_request(
+    http_dummy_cfg,
+    "v4/p/ab/http-empty",
+    0L,
+    fn() -> Result[Option[Bytes], seep_runtime::RuntimeError] {
+      empty_read_calls = empty_read_calls + 1
+      Ok(None)
+    },
+    true,
+    None,
+    fn() -> String { amz_date },
+  ) {
+    Ok(p) => p
+    Err(e) => panic("http empty prepare: " + e.to_string())
+  }
+  expect(empty_read_calls == 0, "HTTP 0-byte put_stream prepare must not read")
+  expect(
+    find_header_ci(empty_prepared.1, "x-amz-content-sha256") == Some(crypto::sha256_hex(Bytes::new(0))),
+    "HTTP 0-byte put_stream must sign empty SHA-256",
+  )
+
+  // 4. Plain HTTP end-to-end wire test: multi-chunk stream reusing a single mutable scratch buffer!
+  let listener = tcp_listen(w, "127.0.0.1", 0)
+  expect(listener >= 0, "listen plain http put_stream s3")
+  let port = tcp_local_port(w, listener)
+  let endpoint = "http://127.0.0.1:" + port.to_string()
+  let seen : Channel[(String, String, String, String)] = Channel::new(1)
+  scope(w, fn(s : Scope) -> Unit {
+    let _ = spawn(s, fn() -> Unit {
+      let cfd = tcp_accept(w, listener)
+      if cfd >= 0 {
+        let conn = http::new_conn(cfd)
+        if http::conn_read_request_timeout(w, conn, 5000) is Ok(Some(req)) {
+          let mut sha_val = ""
+          let mut auth_val = ""
+          let mut date_val = ""
+          for hk in req.headers.keys() {
+            let kl = ascii_lower_str(hk)
+            let hv = req.headers.get(hk).unwrap_or("")
+            if kl == "x-amz-content-sha256" { sha_val = hv }
+            if kl == "authorization" { auth_val = hv }
+            if kl == "x-amz-date" { date_val = hv }
+          }
+          let body_sha = crypto::sha256_hex(req.body.to_bytes())
+          let _ = seen.send((sha_val, auth_val, date_val, body_sha))
+          let _ = tcp_write(w, cfd, "HTTP/1.1 200 OK\r\nETag: \"ok\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        }
+        tcp_close(w, cfd)
+      }
+      tcp_close(w, listener)
+    })
+
+    let http_cfg = seep_s3::S3Config::new(endpoint, "us-east-1", "blind-bucket", "AKIAEXAMPLE", "secret-example-key")
+    .with_policy(seep_s3::EndpointPolicy::{ allow_http: true, allow_private_net: true })
+    guard S3BlindStore::new(w, http_cfg, seep_runtime::HttpHopPolicy::local_http()) is Ok(store) else {
+      panic("create http s3 store for put_stream")
+    }
+    let scratch = Bytes::new(4096)
+    let mut off = 0
+    let created = store.put_stream(
+      "v4/p/ab/http-stream-pack",
+      payload.length().to_int64(),
+      fn() -> Result[Option[Bytes], seep_runtime::RuntimeError] {
+        if off >= payload.length() {
+          return Ok(None)
+        }
+        let take = (4096).min(payload.length() - off)
+        for i in 0..<take {
+          scratch[i] = payload[off + i]
+        }
+        off = off + take
+        if take == scratch.length() {
+          Ok(Some(scratch))
+        } else {
+          Ok(Some(scratch.slice(0, take)))
+        }
+      },
+    )
+    expect(created is Ok(seep::BlindCreate::Created), "plain HTTP put_stream succeeded")
+    guard seen.recv_timeout(2000L) is Ok(Some((wire_sha, wire_auth, wire_date, wire_body_sha))) else {
+      panic("missing server capture for plain HTTP put_stream")
+    }
+    expect(wire_body_sha == payload_sha, "reused mutable scratch buffer chunks must arrive uncorrupted")
+    expect(wire_sha == payload_sha, "plain HTTP put_stream wire x-amz-content-sha256 must be real SHA-256")
+    let check_base = match seep_s3::put_object_request(http_cfg, "v4/p/ab/http-stream-pack", Bytes::new(0), true, wire_date) {
+      Ok(sp) => sp
+      Err(e) => panic("http check_base: " + e.to_string())
+    }
+    let want_hdrs = match sign_s3_put_with_payload_hash(http_cfg, check_base, wire_date, payload_sha) {
+      Ok(hs) => hs
+      Err(e) => panic("http want_hdrs: " + e.to_string())
+    }
+    expect(
+      find_header_ci(want_hdrs, "authorization") == Some(wire_auth),
+      "plain HTTP put_stream Authorization must match real-SHA-256 SigV4",
+    )
+
+    // 5. Short stream length mismatch rejected before network send.
+    let short_res = store.put_stream("v4/p/ab/short", 10L, one_chunk("abc".to_bytes()))
+    expect(short_res is Err(BlindHostError::Runtime(_)), "plain HTTP short stream must fail")
     store.close()
   })
 }

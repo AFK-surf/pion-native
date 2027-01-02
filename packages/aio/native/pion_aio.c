@@ -3117,7 +3117,7 @@ static int32_t ring_open(ring *r, unsigned entries, unsigned completions, int us
   int32_t e = ring_new(r, entries, completions, use);
   return e < 0 && rings_give_way(-e) ? ring_new(r, entries, completions, use) : e;
 }
-static unsigned ring_ready(ring *r) {
+static unsigned ring_ready(const ring *r) {
   return atomic_load_explicit((_Atomic unsigned *)r->cq_tail, memory_order_acquire) - *r->cq_head;
 }
 /* So many answers will never come, since the kernel had neither room nor memory for them. It says so (EBADR) only to a thread that waits in it, so to no task, and

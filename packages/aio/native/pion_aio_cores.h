@@ -451,8 +451,6 @@ static void seat_take(group *g, seat *spare) {
     v = spare;
     v->on = t_sched;
     v->beside = t_sched->seats;
-    crews_over(t_sched); /* from here on they are not this thread's alone, */
-    t_sched->nfar = t_sched->fewer = 0; /* and what it counted while they were is over */
     t_sched->seats = v;
     atomic_store(&t_sched->seated, io->self);
     v->next = io->seats;
@@ -577,6 +575,16 @@ static void woken_behind(const sched *s, int goes) {
         place_at *at = &v->stood[k][h % WOKEN];
         if ((int32_t)(at->place - place) >= 0) break; /* nor is any that was laid there later */
         at->place = place;
+      }
+}
+/* Some left the end of the line: nothing that lies in a ring here has its place behind more than are there. */
+static void woken_within(const sched *s) {
+  const uint32_t end = s->place + (uint32_t)s->nready;
+  for (seat *v = s->seats; v; v = v->beside)
+    for (int k = 0; k < 2; k++)
+      for (uint32_t h = atomic_load_explicit(&v->head[k], memory_order_relaxed), t = atomic_load_explicit(&v->tail[k], memory_order_relaxed); h != t; h++) {
+        place_at *at = &v->stood[k][h % WOKEN];
+        if ((int32_t)(at->place - end) > 0) at->place = end;
       }
 }
 static int32_t woken_half(seat *v, fiber **out) { /* another one does, first of those that take long: they gain most by a thread of their own */
@@ -821,7 +829,7 @@ static fiber *woken_next(sched *s, int front, int may) {
  * a thread that is `slow`, nor where one of the last turns took long, nor for one that did the last time. And while one lies in the hand
  * nobody is taken out, since that one goes on first, and nobody knows for how long: the running task only has its place before the rings. */
 static void line_begins(sched *s) {
-  if (s->ready || s->slow || ARE_LONG(s) || s->fewer >= IN_A_ROW) return;
+  if (s->ready || s->crewed || s->slow || ARE_LONG(s) || s->fewer >= IN_A_ROW) return;
   for (lies x; (x = woken_first(s, 2)).v && !x.k;) {
     if (soon_of(s)) { s->place--; return; }
     fiber *f = woken_out(x);
@@ -851,10 +859,10 @@ static fiber *sched_next(sched *s, const int are_long) {
   if (are_long) line_first(s);
   if (s->ready && s->ready->led) return NULL;
   int may = s->nled < IN_A_ROW && !(are_long && s->owes);
-  f = woken_next(s, are_long ? may : s->fewer < IN_A_ROW && s->ready && !(s->odd = !s->odd), may);
+  f = woken_next(s, are_long ? may : s->fewer < IN_A_ROW && s->nready && !(s->odd = !s->odd), may);
   if (f) s->nled = f->led ? s->nled + 1 : s->fewer; /* else that was a turn of the line, as in `ready_take` */
 #ifdef PION_AIO_TESTING
-  if (!f && !s->ready && woken_here(s)) { fprintf(stderr, "aio: one that was woken waits for its place though nobody stands in line\n"); abort(); }
+  if (!f && !s->nready && woken_here(s)) { fprintf(stderr, "aio: one that was woken waits for its place though nobody stands in line\n"); abort(); }
 #endif
   return f;
 }
@@ -1393,8 +1401,7 @@ static int woken_look(seat *w) {
   }
   mu_unlock(&io->lock);
   for (int32_t i = 0; i < n; i++) {
-    got[i]->nth = 0;
-    here_add(me, got[i]);
+    moves_in(me, got[i]);
     if (!i || !woken_put(w, got[i])) fiber_ready(got[i]);
   }
   return n > 0;

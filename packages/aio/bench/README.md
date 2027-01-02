@@ -45,7 +45,7 @@ is not allowed.
 
 Compare only numbers of the same run on the same machine, with server and clients on CPUs of their own that share no
 core, and repeat: on a busy machine two runs of one program differ by more than most of the differences here.
-Backends change with the kernel: before 6.14 io_uring's reads ahead cost more.
+Backends change with the kernel: before 6.14 io_uring's reads ahead cost more. On >700 busy connections, `Fibers` and `Auto` probe whether grouping pays during the first ~0.1–0.3 s per thread (then hold with exponential backoff from 8 s, re-probing early if ready depth grows >1.5× while in one line), so measure steady state after warmup.
 
 ## The tables of the README
 

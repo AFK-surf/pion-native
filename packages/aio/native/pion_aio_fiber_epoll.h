@@ -169,7 +169,7 @@ static void epoll_ask(sched *s, int64_t wait) {
     s->enters++;
     s->owed = 2 * TURN;
   }
-  if (s->crewed || s->timers) s->now = turns_now(); /* nobody else needs it */
+  if (s->crewed || s->timers) crews_clock(s); /* nobody else needs it */
   while (n > 0) {
     for (int i = 0; i < n; i++) {
       if (ev[i].data.u64 == UD_AIO) { drain(s->aio.fd); aio_drain(s); }
@@ -178,13 +178,13 @@ static void epoll_ask(sched *s, int64_t wait) {
       fed |= ev[i].data.u64 != 0;
     }
     told += n;
-    if (n < TURN || !is_apart(s)) break;
+    if (n < TURN || !drains_all(s)) break;
     n = epoll_wait_ns(e->fd, ev, 0);
     s->enters++;
   }
   if (n < 0 && errno != EINTR) wait_failed("epoll", errno);
   if (!rests) e->asked = n == TURN ? 0 : now; /* 0, and the next look asks: there may be more, or nobody has read the clock */
-  if (!s->seats) crews_fed(s, fed);
+  crews_fed(s, fed);
   fiber *f;
   for (int left = timer_turn(told); (f = timer_due(s, left)); left--) op_cancel(f);
   if (s->crewed) s->owed = 0; /* it is asked each turn */

@@ -88,7 +88,7 @@ static void ring_ask(sched *s, int64_t wait) {
       if (k < 0) fd_told(r, &one, -errno);
     }
   }
-  if (s->crewed || s->timers) s->now = turns_now(); /* nobody else needs it */
+  if (s->crewed || s->timers) crews_clock(s); /* nobody else needs it */
   int32_t told = 0, fed = 0;
   while (n > 0) {
     for (int i = 0; i < n; i++) {
@@ -97,9 +97,9 @@ static void ring_ask(sched *s, int64_t wait) {
       fed |= ev[i].filter != EVFILT_USER;
     }
     told += n;
-    n = n == TURN && is_apart(s) ? kq_ask(r->fd, NULL, 0, ev, TURN, 0) : 0;
+    n = n == TURN && drains_all(s) ? kq_ask(r->fd, NULL, 0, ev, TURN, 0) : 0;
   }
-  if (!s->seats) crews_fed(s, fed);
+  crews_fed(s, fed);
   fiber *f;
   for (int left = timer_turn(told); (f = timer_due(s, left)); left--) fiber_got(f, -ECANCELED);
   if (s->crewed) s->owed = 0; /* it is asked each turn */

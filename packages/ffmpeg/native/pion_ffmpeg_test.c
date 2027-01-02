@@ -23,6 +23,7 @@
 #include <libavutil/intreadwrite.h>
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/opt.h>
+#include <libavutil/parseutils.h>
 #include <libavutil/pixdesc.h>
 #include <libavutil/sha.h>
 #if defined(__GLIBC__)
@@ -10017,6 +10018,37 @@ static void test_cue_times(void) {
         unlink(path);
         unlink(at(path, "times.mkv"));
     }
+    // `fix_duration` (`-fix_sub_duration`): clamps overlapping cue end times to the next strictly later cue's start,
+    // keeping simultaneous cues together and leaving non-overlapping cues intact.
+    static const int64_t overlap[][2] = {
+        {1000000, 5000000}, {1000000, 5000000}, {2500000, 6000000}, {4000000, 4500000}, {5000000, 7000000},
+    };
+    static const int64_t fixed[][2] = {
+        {1000000, 2500000}, {1000000, 2500000}, {2500000, 4000000}, {4000000, 4500000}, {5000000, 7000000},
+    };
+    make_words(at(path, "overlap.mkv"), "matroska", (AVRational){1, 1000}, 0, overlap, 5);
+    uint8_t *raw = NULL;
+    EQ(pion_ffmpeg_subtitles_ex(path, (int64_t)strlen(path), NULL, 0, -1, 0, &raw), 5);
+    for (int i = 0; i < 5; i++) {
+        int64_t s = 0, e = 0;
+        memcpy(&s, raw + i * 16, 8);
+        memcpy(&e, raw + i * 16 + 8, 8);
+        EQ(s, overlap[i][0]);
+        EQ(e, overlap[i][1]);
+    }
+    pion_ffmpeg_free(raw);
+    EQ(pion_ffmpeg_subtitles_ex(path, (int64_t)strlen(path), NULL, 0, -1, 1, &raw), 5);
+    for (int i = 0; i < 5; i++) {
+        int64_t s = 0, e = 0;
+        memcpy(&s, raw + i * 16, 8);
+        memcpy(&e, raw + i * 16 + 8, 8);
+        EQ(s, fixed[i][0]);
+        EQ(e, fixed[i][1]);
+    }
+    pion_ffmpeg_free(raw);
+    EQ(pion_ffmpeg_subtitles_ex(path, (int64_t)strlen(path), NULL, 0, -1, 2, &raw), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_subtitles_ex(path, (int64_t)strlen(path), NULL, 0, -1, -1, &raw), PION_FFMPEG_E_BAD_ARG);
+    unlink(path);
 }
 
 // Beside picture and sound the cues lie among the packets of their time, in every one of several tracks.
@@ -11384,9 +11416,50 @@ static void test_video_decode_catchup(void) {
     EQ(info[0], 1);
     pion_ffmpeg_free(out);
 
+    // 5b. Extended video discard modes: BIDIR, NONINTRA, NONKEY, ALL.
+    EQ(pion_ffmpeg_reader_seek(rh, 0), 0);
+    EQ(pion_ffmpeg_reader_video_discard(rh, PION_FFMPEG_DISCARD_BIDIR), 0);
+    int bidir_v = 0;
+    while ((got = pion_ffmpeg_reader_next(rh, &out, info)) > 0) {
+        if (info[0] == 1) bidir_v++;
+        pion_ffmpeg_free(out);
+    }
+    EQ(got, 0);
+    CHECK(bidir_v > 0 && bidir_v < ref_v);
+
+    EQ(pion_ffmpeg_reader_seek(rh, 0), 0);
+    EQ(pion_ffmpeg_reader_video_discard(rh, PION_FFMPEG_DISCARD_NONINTRA), 0);
+    int nonintra_v = 0;
+    while ((got = pion_ffmpeg_reader_next(rh, &out, info)) > 0) {
+        if (info[0] == 1) nonintra_v++;
+        pion_ffmpeg_free(out);
+    }
+    EQ(got, 0);
+    CHECK(nonintra_v > 0 && nonintra_v <= bidir_v && nonintra_v < ref_v);
+
+    EQ(pion_ffmpeg_reader_seek(rh, 0), 0);
+    EQ(pion_ffmpeg_reader_video_discard(rh, PION_FFMPEG_DISCARD_NONKEY), 0);
+    int nonkey_v = 0;
+    while ((got = pion_ffmpeg_reader_next(rh, &out, info)) > 0) {
+        if (info[0] == 1) nonkey_v++;
+        pion_ffmpeg_free(out);
+    }
+    EQ(got, 0);
+    CHECK(nonkey_v > 0 && nonkey_v <= nonintra_v);
+
+    EQ(pion_ffmpeg_reader_seek(rh, 0), 0);
+    EQ(pion_ffmpeg_reader_video_discard(rh, PION_FFMPEG_DISCARD_ALL), 0);
+    int all_v = 0;
+    while ((got = pion_ffmpeg_reader_next(rh, &out, info)) > 0) {
+        if (info[0] == 1) all_v++;
+        pion_ffmpeg_free(out);
+    }
+    EQ(got, 0);
+    EQ(all_v, 0);
+
     // 6. Error handling.
     EQ(pion_ffmpeg_reader_video_discard(rh, -1), PION_FFMPEG_E_BAD_ARG);
-    EQ(pion_ffmpeg_reader_video_discard(rh, 2), PION_FFMPEG_E_BAD_ARG);
+    EQ(pion_ffmpeg_reader_video_discard(rh, 6), PION_FFMPEG_E_BAD_ARG);
     EQ(pion_ffmpeg_reader_video_discard(0, PION_FFMPEG_DISCARD_NONREF), PION_FFMPEG_E_BAD_HANDLE);
     EQ(pion_ffmpeg_reader_seek_keyframe(rh, -1), PION_FFMPEG_E_BAD_ARG);
     EQ(pion_ffmpeg_reader_seek_keyframe(0, 200000), PION_FFMPEG_E_BAD_HANDLE);
@@ -14604,6 +14677,7 @@ static const test_t TESTS[] = {
     {test_hevc_tag, "hevc tag", ONE_THREAD},
 #if !WITH_TSAN
     {test_cut_edges, "cut edges", ONE_THREAD},
+    {test_cut_edges_transcode, "cut edges transcode", 0},
     {test_sets_stay, "HEVC headers on the way", 0},
     {test_sets_lengths, "lengths for start codes", ONE_THREAD},
     {test_sets_endless, "HEVC headers that end too early", MAY_WAIT | ONE_THREAD},

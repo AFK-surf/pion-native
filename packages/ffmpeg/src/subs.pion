@@ -1,6 +1,12 @@
 ///| Subtitles that are pictures (PGS, DVD, DVB): read one by one, and given to a filter graph.
 
-extern "C" fn pion_ffmpeg_reader_bitmaps(h : Int64, stream : Int, transfer : Int) -> Int
+extern "C" fn pion_ffmpeg_reader_bitmaps_canvas(
+  h : Int64,
+  stream : Int,
+  transfer : Int,
+  width : Int,
+  height : Int,
+) -> Int
 extern "C" fn pion_ffmpeg_reader_bitmap(h : Int64, out : Ptr, info : Ptr) -> Int64
 extern "C" fn pion_ffmpeg_filter_bitmap(
   h : Int64,
@@ -55,7 +61,12 @@ pub val struct SubtitleReader {
   priv handle : Int64
 }
 
-fn subtitle_reader(r : Reader, stream : Option[Int], transfer : Transfer) -> Result[SubtitleReader, FfmpegError] {
+fn subtitle_reader(
+  r : Reader,
+  stream : Option[Int],
+  transfer : Transfer,
+  canvas : Option[(Int, Int)],
+) -> Result[SubtitleReader, FfmpegError] {
   let index = match stream {
     Some(i) => if i < 0 { -2 } else { i } // -2 is refused
     None => -1
@@ -65,7 +76,17 @@ fn subtitle_reader(r : Reader, stream : Option[Int], transfer : Transfer) -> Res
     Pq => 1
     Hlg => 2
   }
-  let rc = unsafe { pion_ffmpeg_reader_bitmaps(r.handle, index, kind) }
+  let (cw, ch) = match canvas {
+    Some((w, h)) => {
+      if w <= 0 || h <= 0 {
+        let _ = r.close()
+        return Err(FfmpegError::BadArg)
+      }
+      (w, h)
+    }
+    None => (0, 0)
+  }
+  let rc = unsafe { pion_ffmpeg_reader_bitmaps_canvas(r.handle, index, kind, cw, ch) }
   if rc < 0 {
     let _ = r.close()
     return Err(error_from_status(rc))
@@ -83,16 +104,20 @@ fn nothing_else() -> ReadOptions {
 ///
 /// `transfer` is what the pictures are to be drawn on. For a film with HDR give its `StreamInfo.transfer`: their white
 /// becomes as bright as white is there, 203 cd/m2, and their colours those of BT.2020; else they would glare.
+///
+/// `canvas` sets an explicit `(width, height)` for the subtitle canvas (`-canvas_size`), avoiding `NO_CANVAS` when
+/// neither the subtitle stream nor a sibling video stream specifies dimensions.
 pub fn SubtitleReader::open(
   source : Source,
   stream : Option[Int] = None,
   transfer : Transfer = Transfer::Sdr,
+  canvas : Option[(Int, Int)] = None,
 ) -> Result[SubtitleReader, FfmpegError] {
   let r = match source {
     File(path) => Reader::open(path, nothing_else())?
     Data(data) => Reader::open_bytes(data, nothing_else())?
   }
-  subtitle_reader(r, stream, transfer)
+  subtitle_reader(r, stream, transfer, canvas)
 }
 
 /// `open` on an input that the program fetches itself; see `Reader::open_feed`.
@@ -100,8 +125,9 @@ pub fn SubtitleReader::open_feed(
   feed : Feed,
   stream : Option[Int] = None,
   transfer : Transfer = Transfer::Sdr,
+  canvas : Option[(Int, Int)] = None,
 ) -> Result[SubtitleReader, FfmpegError] {
-  subtitle_reader(Reader::open_feed(feed, nothing_else())?, stream, transfer)
+  subtitle_reader(Reader::open_feed(feed, nothing_else())?, stream, transfer, canvas)
 }
 
 /// The next subtitle, or `None` when there are no more. It reads on until it knows when this one is over, which most

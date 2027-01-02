@@ -58,7 +58,7 @@ The lines are pieces of [one program](e2e/options/src/main.pion), each with its 
 | `-copy_unknown` | Copies streams of an unknown kind | Streams of other data are never copied | not yet (not planned) |
 | `-dcodec` | `-c` for streams of other data | As `-copy_unknown`; [`PacketReader`](API.md#packetreader) reads their bytes | not yet (not planned) |
 | `-dframes` | `-frames` for streams of other data | As `-copy_unknown` | not yet (not planned) |
-| `-discard` | Has the demuxer or decoder leave out frames, such as all but keyframes | Only for a [`Reader`](API.md#readerset_video_discard), and only pictures that no other needs | not yet (not planned) |
+| `-discard` | Has the demuxer or decoder leave out frames, such as all but keyframes | [`Reader::set_video_discard`](API.md#readerset_video_discard) with [`VideoDiscard`](API.md#videodiscard) (`Default`, `NonRef`, `Bidir`, `NonIntra`, `NonKey`, `All`) | yes |
 | `-program` | Makes a program (channel) of a transport stream | All streams go into one | not yet (not planned) |
 | `-stream_group` from 7.1 | Makes a group of streams (tiles of a picture, layers of sound) | For HEIF tiles and IAMF alone | not yet (not planned) |
 | `-streamid` | Sets the number a stream has in the container (the PID of MPEG-TS) | `options: [("mpegts_start_pid", "300")]` in [`WriterConfig`](API.md#writerconfig): the first stream is 300, the next 301 and so on | yes, compared |
@@ -112,7 +112,7 @@ The lines are pieces of [one program](e2e/options/src/main.pion), each with its 
 | `-top` until 7.1 | Which field comes first | `filter="setfield=tff"` | yes, compared |
 | `-autorotate` | Turns films of phones upright (that is so) | Always, when it encodes. Not turned: [`Reader`](API.md#readeropen) without `upright` | yes, compared |
 | `-autoscale` | All pictures in the size of the first (that is so) | Always; it cannot be turned off | not yet (not planned) |
-| `-apply_cropping` from 7.1 | Cuts off the edges that the file says are not shown (that is so) | Always; it cannot be turned off | not yet (not planned) |
+| `-apply_cropping` from 7.1 | Cuts off the edges that the file says are not shown (that is so) | `apply_cropping: false` in [`ReadOptions`](API.md#readoptions) or [`Clip`](API.md#clip) | yes, compared |
 | `-display_rotation` from 7.1 | Says how players should turn the film, without encoding | `rotation` on [`remux`](API.md#remux) / [`Remuxer`](API.md#remuxercreate) or copy [`VideoConfig`](API.md#videoconfig) (clockwise, only 0, 90, 180 and 270; `-display_rotation 90` → `Some(270)`). Unset keeps the input's value (MP4, MOV, M4V, 3GP, Matroska, WebM) | yes, compared |
 | `-display_hflip` from 7.1 | The same, mirrored left and right | `mirrored=Some(true), rotation=Some(0)` on [`remux`](API.md#remux) / [`Remuxer`](API.md#remuxercreate) or copy [`VideoConfig`](API.md#videoconfig). Unset keeps the input's value | yes, compared |
 | `-display_vflip` from 7.1 | The same, upside down | `mirrored=Some(true), rotation=Some(180)` on [`remux`](API.md#remux) / [`Remuxer`](API.md#remuxercreate) or copy [`VideoConfig`](API.md#videoconfig). Unset keeps the input's value | yes, compared |
@@ -208,9 +208,9 @@ The lines are pieces of [one program](e2e/options/src/main.pion), each with its 
 
 | Option | What it does | With this package | State |
 | --- | --- | --- | --- |
-| `-fix_sub_duration` | Ends each subtitle where the next begins | For text: set `end_us` of each [`Cue`](API.md#cue) between `read_subtitles` and `write_subtitles` | not yet (not planned) |
+| `-fix_sub_duration` | Ends each subtitle where the next begins | `fix_duration=true` on [`read_subtitles`](API.md#read_subtitles); [`SubtitleReader`](API.md#subtitlereader) always does for bitmap subtitles | yes |
 | `-fix_sub_duration_heartbeat` from 7.1 | The same at each keyframe of a live stream | As `-fix_sub_duration` | not yet (not planned) |
-| `-canvas_size` | How large the picture is that subtitles made of pictures belong to | Read from the stream; `NO_CANVAS` where it does not say | not yet (not planned) |
+| `-canvas_size` | How large the picture is that subtitles made of pictures belong to | `canvas=Some((720, 576))` on [`SubtitleReader::open`](API.md#subtitlereaderopen) or [`open_feed`](API.md#subtitlereaderopen_feed) | yes |
 
 ### While it runs
 
@@ -267,8 +267,8 @@ The lines are pieces of [one program](e2e/options/src/main.pion), each with its 
 | `-pix_fmts` | Lists the pixel formats | `ffmpeg::pixel_formats()` | yes, compared |
 | `-sample_fmts` | Lists the formats of samples | `ffmpeg::sample_formats()` | yes, compared |
 | `-layouts` | Lists the layouts of channels | `ffmpeg::channel_layouts()` | yes, compared |
-| `-dispositions` | Lists the marks of `-disposition` | In the text of [`Remuxer::create`](API.md#remuxercreate) | not yet (not planned) |
-| `-colors` | Lists the names of colours for filters | A colour may be written as a number: `color=0x336699` | not yet (not planned) |
+| `-dispositions` | Lists the marks of `-disposition` | `ffmpeg::dispositions()` | yes, compared |
+| `-colors` | Lists the names of colours for filters | `ffmpeg::colors()` | yes, compared |
 | `-devices` | Lists the kinds of cameras, microphones and screens it can read | Cameras, microphones and screens: [`ffmpeg_devices`](../ffmpeg_devices/README.md) | yes |
 | `-sources` | Lists the devices to record from | [`list`](../ffmpeg_devices/API.md#list) of `ffmpeg_devices` | yes |
 | `-sinks` | Lists the devices to play on | [`audio_out`](../audio_out/README.md) plays on the one that the system is set to | not yet (not planned) |
@@ -296,8 +296,8 @@ The lines are pieces of [one program](e2e/options/src/main.pion), each with its 
 | --- | --- | --- | --- |
 | `-i` | Which file | [`probe`](API.md#probe); an address: [`Reader::open_url`](API.md#readeropen_url), then [`Reader::info`](API.md#readerinfo) | yes |
 | `-f` | Names the format instead of finding it out | `input: Some(ffmpeg::raw_video("yuv420p", 640, 360, 25))` in [`ReadOptions`](API.md#readoptions), or [`input`](API.md#input-1) with the name of any other format; then [`Reader::open`](API.md#readeropen) and [`Reader::info`](API.md#readerinfo) | yes, compared |
-| `-c` from 9.0 | Which decoder looks at the frames | FFmpeg's usual one for the codec | not yet (not planned) |
-| `-codec` from 9.0 | The same | As `-c` | not yet (not planned) |
+| `-c` from 9.0 | Which decoder looks at the frames | `input=Some(ffmpeg::input(decoders=[("v", "h264")]))` on [`FrameReader::open`](API.md#framereaderopen) or [`PacketReader::open`](API.md#packetreaderopen) | yes |
+| `-codec` from 9.0 | The same | As `-c` | yes |
 | `-select_streams` | Only these streams | `stream` of [`PacketReader::open`](API.md#packetreaderopen) and [`FrameReader::open`](API.md#framereaderopen) | yes, compared |
 | `-read_intervals` | Only from here to there | `start_us` and `end_us` of the same two | yes, compared, differs: two more B pictures at the end |
 | `-show_format` | Format, length, size, tags | [`MediaInfo`](API.md#mediainfo) of `probe` | yes, compared |

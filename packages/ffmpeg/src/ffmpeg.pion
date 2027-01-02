@@ -463,6 +463,8 @@ pub val struct ReadOptions {
   pub surfaces : Int
   /// What the program says of the input: `raw_video`, `raw_audio` or `input`. `None`: FFmpeg finds out.
   pub input : Option[Input]
+  /// Whether the decoder applies conformance-window cropping from the bitstream (`-apply_cropping`; `true` by default).
+  pub apply_cropping : Bool
 }
 
 /// Both streams, pictures and samples as the source has them, but HDR as SDR.
@@ -484,6 +486,7 @@ pub fn read_options() -> ReadOptions {
     hardware: Hardware::Off,
     surfaces: 0,
     input: None,
+    apply_cropping: true,
   }
 }
 
@@ -692,6 +695,7 @@ fn read_cells(o : ReadOptions) -> Result[Ptr, FfmpegError] {
   }
   values.push(text.length().to_int64())
   values.push(o.surfaces.to_int64())
+  values.push(flag(!o.apply_cropping))
   for i in o.audio_streams {
     values.push(i.to_int64())
   }
@@ -1582,7 +1586,7 @@ pub fn Reader::take_skipped_video(self : Reader) -> Result[Int64, FfmpegError] {
   if n < 0L { Err(error_from_status(n.to_int())) } else { Ok(n) }
 }
 
-/// Which video frames the decoder itself may skip (`Reader::set_video_discard`).
+/// Which video frames the decoder itself may skip (`Reader::set_video_discard`, `-discard`).
 #derive(Eq)
 pub enum VideoDiscard {
   /// Decode every frame (default).
@@ -1591,6 +1595,14 @@ pub enum VideoDiscard {
   /// VP9 and AV1 have almost no non-reference frames, so this saves little or nothing there; use
   /// `Reader::seek_keyframe_after` directly to catch up on those codecs.
   NonRef
+  /// Skip bidirectional (B) frames.
+  Bidir
+  /// Skip all non-intra frames.
+  NonIntra
+  /// Skip all frames except keyframes.
+  NonKey
+  /// Skip all frames.
+  All
 }
 
 /// Controls which video frames the decoder skips inside the codec (`AVCodecContext::skip_frame`).
@@ -1601,6 +1613,10 @@ pub fn Reader::set_video_discard(self : Reader, mode : VideoDiscard) -> Result[U
   let m = match mode {
     VideoDiscard::Default => 0
     VideoDiscard::NonRef => 1
+    VideoDiscard::Bidir => 2
+    VideoDiscard::NonIntra => 3
+    VideoDiscard::NonKey => 4
+    VideoDiscard::All => 5
   }
   status_unit(unsafe { pion_ffmpeg_reader_video_discard(self.handle, m) })
 }
@@ -2653,7 +2669,15 @@ extern "C" fn pion_ffmpeg_remux_start(h : Int64) -> Int
 extern "C" fn pion_ffmpeg_remux_step(h : Int64, budget_ms : Int, info : Ptr) -> Int
 extern "C" fn pion_ffmpeg_remux_stream(h : Int64, index : Int) -> Int
 extern "C" fn pion_ffmpeg_remux_close(h : Int64) -> Int
-extern "C" fn pion_ffmpeg_subtitles(path : Ptr, path_len : Int64, data : Ptr, data_len : Int64, stream : Int, out : Ptr) -> Int64
+extern "C" fn pion_ffmpeg_subtitles_ex(
+  path : Ptr,
+  path_len : Int64,
+  data : Ptr,
+  data_len : Int64,
+  stream : Int,
+  fix_duration : Int,
+  out : Ptr,
+) -> Int64
 extern "C" fn pion_ffmpeg_keyframes(
   path : Ptr,
   path_len : Int64,
@@ -2809,11 +2833,14 @@ pub struct Clip {
   /// Whether `Transcoder` may decode this clip on video hardware (and stay in GPU memory when scaling and encoding on
   /// the same device). Ignored by `Remuxer`, which never decodes. Default: `Hardware::Off`.
   pub hardware : Hardware
+  /// Apply codec and container conformance cropping (such as H.264/HEVC crop rectangles) when decoding (`-apply_cropping`).
+  /// Set `false` to keep the full uncropped coded frames. Ignored by `Remuxer`, which never decodes. Default: `true`.
+  pub apply_cropping : Bool
 }
 
 /// The whole file at `path`.
 pub fn clip(path : String) -> Clip {
-  Clip::{ source: Source::File(path), start_us: 0L, end_us: None, hide_before_start: false, input: None, hardware: Hardware::Off }
+  Clip::{ source: Source::File(path), start_us: 0L, end_us: None, hide_before_start: false, input: None, hardware: Hardware::Off, apply_cropping: true }
 }
 
 /// Which stages of a `Transcoder` ran on video hardware.
@@ -3247,15 +3274,23 @@ fn Remuxer::run_out(self : Remuxer) -> Result[CopyProgress, FfmpegError] {
 ///
 /// Fonts, colours and places that an ASS file keeps in its styles are not in the cues: copy the stream (`remux`) to
 /// keep them.
-pub fn read_subtitles(source : Source, stream : Option[Int] = None) -> Result[Array[Cue], FfmpegError] {
+/// Reads the text cues of subtitle `stream` (`None` = default or first text subtitle stream).
+/// Set `fix_duration: true` (`-fix_sub_duration`) to clamp each cue's end time to the next strictly
+/// later cue's start time when open-ended or overlapping.
+pub fn read_subtitles(
+  source : Source,
+  stream : Option[Int] = None,
+  fix_duration : Bool = false,
+) -> Result[Array[Cue], FfmpegError] {
   let index = match stream {
     Some(i) => if i < 0 { return Err(FfmpegError::BadArg) } else { i }
     None => -1
   }
+  let fix = if fix_duration { 1 } else { 0 }
   cues_of(
     source,
     fn(s : Given, to : Cell) -> Int64 {
-      unsafe { pion_ffmpeg_subtitles(s.path, s.path_len, s.data, s.len, index, to.at) }
+      unsafe { pion_ffmpeg_subtitles_ex(s.path, s.path_len, s.data, s.len, index, fix, to.at) }
     },
   )
 }

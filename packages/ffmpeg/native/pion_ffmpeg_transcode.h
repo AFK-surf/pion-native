@@ -98,6 +98,7 @@ typedef struct tc_source {
     int apart;                // several videos are copied: each has an `opening` of its own, but what is above is `lead`'s
     int64_t copy_seek_us;     // where to seek when hide_lead or apart is set
     int hardware;             // 1: offer hardware decoding (and zero-copy GPU path when compatible)
+    int no_crop;              // 1: leave codec & container conformance cropping unapplied (`-apply_cropping 0`)
     int lead;                 // the stream of pictures that is copied, or -1
     int moved;                // looking for its keyframe has read some
     int waits;                // of an address: the keyframe it starts with has not come yet
@@ -423,7 +424,7 @@ static int tc_download_frame(AVFrame *f) {
     int cuda = f->format == AV_PIX_FMT_CUDA && f->hw_frames_ctx != NULL;
     int rc = cuda ? copy_from_cuda_flags(sw, f, (flags & 1) != 0, (flags & 2) != 0) : av_hwframe_transfer_data(sw, f, 0);
     rc = rc < 0 ? rc : av_frame_copy_props(sw, f);
-    rc = rc < 0 ? rc : av_frame_apply_cropping(sw, AV_FRAME_CROP_UNALIGNED);
+    rc = rc < 0 || (flags & 4) != 0 ? rc : av_frame_apply_cropping(sw, AV_FRAME_CROP_UNALIGNED);
     if (rc < 0) {
         av_frame_free(&sw);
         return rc;
@@ -568,6 +569,10 @@ static int take_picture(const tc_source_t *c, tc_stream_t *s, AVFrame *f) {
     s->tick = f->time_base;
     if (s->st->sample_aspect_ratio.num != 0) {
         f->sample_aspect_ratio = s->st->sample_aspect_ratio;
+    }
+    if (c->no_crop) {
+        f->crop_top = f->crop_bottom = f->crop_left = f->crop_right = 0;
+        return 0;
     }
     if (tc_is_hw_frame(f) && (f->crop_left | f->crop_top) != 0) {
         return 0; // left/top crop is applied when downloaded to RAM
@@ -1199,12 +1204,12 @@ static int decode_one(transcode_t *t, tc_stream_t *s, AVFrame *f) {
             } else {
                 take_sound(s, f);
             }
-            int cuda_flags = 0;
+            int cuda_flags = c->no_crop ? 4 : 0;
             if (f->format == AV_PIX_FMT_CUDA) {
                 if (s->ctx->height % 2 != 0) {
                     cuda_flags |= 1;
                 }
-                if (s->ctx->width % 2 != 0 && f->width == s->ctx->width + (int)f->crop_left + 1) {
+                if (!c->no_crop && s->ctx->width % 2 != 0 && f->width == s->ctx->width + (int)f->crop_left + 1) {
                     cuda_flags |= 2;
                 }
             }
@@ -1575,7 +1580,7 @@ static int tc_graph_can_stay_hw(const transcode_t *t, const tc_graph_t *g, const
     if (l->type != AVMEDIA_TYPE_VIDEO || l->palette || tc_hw_dev_type_for_fmt(f->format) == AV_HWDEVICE_TYPE_NONE) {
         return 0;
     }
-    if ((f->crop_left | f->crop_top) != 0 || tc_frame_has_matrix(t, in, f)) {
+    if (t->sources[t->streams[in->stream].source].no_crop || (f->crop_left | f->crop_top) != 0 || tc_frame_has_matrix(t, in, f)) {
         return 0;
     }
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 10, 100)
@@ -1720,7 +1725,7 @@ static int add_source(transcode_t *t, tc_graph_t *g, tc_end_t *in, const AVFilte
     rc = rc < 0 ? rc : put_mix(in);
     AVFilterContext *last = in->src;
 #if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(61, 10, 100)
-    const uint8_t *edge = video ? stream_data(s->st, AV_PKT_DATA_FRAME_CROPPING, 16) : NULL;
+    const uint8_t *edge = video && !c->no_crop ? stream_data(s->st, AV_PKT_DATA_FRAME_CROPPING, 16) : NULL;
     if (rc >= 0 && edge != NULL) { // the container's, on top of the codec's
         uint32_t top = AV_RL32(edge), bottom = AV_RL32(edge + 4), left = AV_RL32(edge + 8), right = AV_RL32(edge + 12);
         if ((top | bottom | left | right) != 0) {
@@ -5034,6 +5039,7 @@ static int32_t add_input(transcode_t *t, const char *path, const uint8_t *data, 
     if (st == 0) {
         c->r->threads = t->threads;
         c->r->uncut = 1;
+        c->r->no_crop = c->no_crop;
         c->r->fmt->interrupt_callback = (AVIOInterruptCB){tc_is_over, t};
     }
     return st;
@@ -5442,6 +5448,28 @@ int32_t pion_ffmpeg_transcode_set_hardware(int64_t h, int32_t index, int32_t har
             st = PION_FFMPEG_E_BAD_ARG;
         } else {
             t->sources[i].hardware = hardware;
+        }
+    }
+    release(s);
+    return st;
+}
+
+int32_t pion_ffmpeg_transcode_set_cropping(int64_t h, int32_t index, int32_t apply) {
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_TRANSCODE);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    transcode_t *t = s->obj;
+    int32_t st = t->started || t->over ? PION_FFMPEG_E_STATE : 0;
+    if (st == 0) {
+        int i = index < 0 ? t->n_sources - 1 : index;
+        if (i < 0 || i >= t->n_sources || (apply != 0 && apply != 1)) {
+            st = PION_FFMPEG_E_BAD_ARG;
+        } else {
+            t->sources[i].no_crop = !apply;
+            if (t->sources[i].r != NULL) {
+                t->sources[i].r->no_crop = !apply;
+            }
         }
     }
     release(s);

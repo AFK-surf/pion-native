@@ -936,6 +936,35 @@ static void test_cut_edges(void) {
                     }
                     unsee(&s);
                 }
+                // Public PION_FFMPEG_RCFG_UNCUT (`apply_cropping = false`) works for both CPU and hardware=Auto
+                // (even on VideoToolbox), and rejects values other than 0/1.
+                for (int device = 0; device < 2; device++) {
+                    int64_t cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1}, info[16];
+                    cfg[PION_FFMPEG_RCFG_HARDWARE] = device;
+                    cfg[PION_FFMPEG_RCFG_UNCUT] = 1;
+                    int64_t h = pion_ffmpeg_reader_open(cut, (int64_t)strlen(cut), cfg);
+                    CHECK(h > 0);
+                    memset(&s, 0, sizeof(s));
+                    int64_t got = 0;
+                    while (s.n < MOST_SHOWN && (got = pion_ffmpeg_reader_next(h, &s.rgba[s.n], info)) > 0) {
+                        s.w[s.n] = (int)info[3];
+                        s.h[s.n] = (int)info[4];
+                        EQ(got, info[3] * info[4] * 4);
+                        s.n++;
+                    }
+                    EQ(got, 0);
+                    EQ(s.n, SHOWN);
+                    for (int i = 0; i < SHOWN; i++) {
+                        is_part(&s, i, &all, i, none);
+                    }
+                    unsee(&s);
+                    EQ(pion_ffmpeg_reader_close(h), 0);
+                }
+                {
+                    int64_t bad_cfg[PION_FFMPEG_RCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1};
+                    bad_cfg[PION_FFMPEG_RCFG_UNCUT] = 2;
+                    EQ(pion_ffmpeg_reader_open(cut, (int64_t)strlen(cut), bad_cfg), PION_FFMPEG_E_BAD_ARG);
+                }
             }
             for (int layer = 0; layer <= hevc; layer++) { // whatever the first set says
                 if (!takes(PLAIN, hevc * 4 + ts * 2 + layer, 7)) {
@@ -994,6 +1023,61 @@ static void test_cut_edges(void) {
         CHECK(unlink(at(tiny, made[i])) == 0);
     }
     printf("ok edges cut off\n");
+}
+
+static void test_cut_edges_transcode(void) {
+    static const int crop[4] = {6, 10, 4, 8};
+    char tiny[512], cut[512], out_cut[512], out_uncut[512], file_url_buf[600];
+    make_tiny(at(tiny, "tiny_tc.mp4"), 0, GROUPS, 0, 12800);
+    cut_edges(tiny, at(cut, "cut_tc.mp4"), 0, crop);
+    at(out_cut, "tc_cropped.mkv");
+    at(out_uncut, "tc_uncut.mkv");
+    snprintf(file_url_buf, sizeof(file_url_buf), "file:%s", cut);
+    for (int via_url = 0; via_url < 2; via_url++) {
+        for (int apply = 0; apply < 2; apply++) {
+            int64_t th = pion_ffmpeg_transcode_open(1), tinfo[4];
+            CHECK(th > 0);
+            const char *dst = apply ? out_cut : out_uncut;
+            int64_t wcells[PION_FFMPEG_WCFG_CELLS] = {1, 0, 0, 0, 0, 0, 1};
+            const char tnames[] = "matroska\0\0ffv1\0\0";
+            const char tmaps[] = "\0";
+            int64_t mcells[2] = {0, 0};
+            EQ(pion_ffmpeg_transcode_output(NULL, th, dst, (int64_t)strlen(dst), 0, tnames, (int64_t)sizeof(tnames),
+                                            wcells, tmaps, (int64_t)sizeof(tmaps), "", 0, mcells, NULL, 0, 0),
+               0);
+            if (via_url) {
+                static const char net_file[] = "file\0";
+                EQ(pion_ffmpeg_transcode_input_url(th, file_url_buf, (int64_t)strlen(file_url_buf), net_file,
+                                                   (int64_t)sizeof(net_file), 5000, 0, NULL, 0),
+                   0);
+            } else {
+                EQ(pion_ffmpeg_transcode_input(th, cut, (int64_t)strlen(cut), NULL, 0, 0, PION_FFMPEG_UNKNOWN, 0, "",
+                                               0),
+                   0);
+            }
+            EQ(pion_ffmpeg_transcode_set_cropping(th, -1, 2), PION_FFMPEG_E_BAD_ARG);
+            EQ(pion_ffmpeg_transcode_set_cropping(th, 9, 0), PION_FFMPEG_E_BAD_ARG);
+            EQ(pion_ffmpeg_transcode_set_cropping(th, -1, apply), 0);
+            EQ(pion_ffmpeg_transcode_start(th, "", 1, 0), 0);
+            int32_t rc = 1;
+            while (rc == 1) {
+                rc = pion_ffmpeg_transcode_step(th, 50, tinfo);
+            }
+            EQ(rc, 0);
+            EQ(pion_ffmpeg_transcode_close(th), 0);
+            int64_t r = reader(dst, 0, 0);
+            int64_t sinfo[16];
+            char scodec[PION_FFMPEG_NAME_CAP], sfmt[PION_FFMPEG_NAME_CAP];
+            EQ(pion_ffmpeg_reader_stream(r, 0, sinfo, scodec, sfmt), 0);
+            EQ(sinfo[1], apply ? 64 - crop[0] - crop[1] : 64);
+            EQ(sinfo[2], apply ? 64 - crop[2] - crop[3] : 64);
+            EQ(pion_ffmpeg_reader_close(r), 0);
+            CHECK(unlink(dst) == 0);
+        }
+    }
+    CHECK(unlink(tiny) == 0);
+    CHECK(unlink(cut) == 0);
+    printf("ok edges cut off transcode\n");
 }
 #endif
 

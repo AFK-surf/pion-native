@@ -101,7 +101,7 @@ How they work together, with examples: [README.md](README.md), [中文说明](RE
   - Types: [`Keyframes`](#keyframes-2)
 
 - **[list](#list)**
-  - Functions: [`demuxers`](#demuxers), [`muxers`](#muxers), [`filters`](#filters), [`pixel_formats`](#pixel_formats), [`sample_formats`](#sample_formats), [`channel_layouts`](#channel_layouts), [`hwaccels`](#hwaccels)
+  - Functions: [`demuxers`](#demuxers), [`muxers`](#muxers), [`filters`](#filters), [`pixel_formats`](#pixel_formats), [`sample_formats`](#sample_formats), [`channel_layouts`](#channel_layouts), [`hwaccels`](#hwaccels), [`dispositions`](#dispositions), [`colors`](#colors)
 
 - **[live](#live)**
   - Types: [`CopyTo`](#copyto)
@@ -894,6 +894,8 @@ pub val struct ReadOptions {
   pub surfaces : Int
   /// What the program says of the input: `raw_video`, `raw_audio` or `input`. `None`: FFmpeg finds out.
   pub input : Option[Input]
+  /// Whether the decoder applies conformance-window cropping from the bitstream (`-apply_cropping`; `true` by default).
+  pub apply_cropping : Bool
 }
 ```
 
@@ -1562,10 +1564,18 @@ pub enum VideoDiscard {
   /// VP9 and AV1 have almost no non-reference frames, so this saves little or nothing there; use
   /// `Reader::seek_keyframe_after` directly to catch up on those codecs.
   NonRef
+  /// Skip bidirectional (B) frames.
+  Bidir
+  /// Skip all non-intra frames.
+  NonIntra
+  /// Skip all frames except keyframes.
+  NonKey
+  /// Skip all frames.
+  All
 }
 ```
 
-Which video frames the decoder itself may skip (`Reader::set_video_discard`).
+Which video frames the decoder itself may skip (`Reader::set_video_discard`, `-discard`).
 
 ### `Reader::set_video_discard`
 
@@ -2242,6 +2252,9 @@ pub struct Clip {
   /// Whether `Transcoder` may decode this clip on video hardware (and stay in GPU memory when scaling and encoding on
   /// the same device). Ignored by `Remuxer`, which never decodes. Default: `Hardware::Off`.
   pub hardware : Hardware
+  /// Apply codec and container conformance cropping (such as H.264/HEVC crop rectangles) when decoding (`-apply_cropping`).
+  /// Set `false` to keep the full uncropped coded frames. Ignored by `Remuxer`, which never decodes. Default: `true`.
+  pub apply_cropping : Bool
 }
 ```
 
@@ -2443,12 +2456,16 @@ pub fn remux(
 ### `read_subtitles`
 
 ```pion
-pub fn read_subtitles(source : Source, stream : Option[Int] = None) -> Result[Array[Cue], FfmpegError]
+pub fn read_subtitles(
+  source : Source,
+  stream : Option[Int] = None,
+  fix_duration : Bool = false,
+) -> Result[Array[Cue], FfmpegError]
 ```
 
 The text of subtitles: `stream` is a `StreamInfo.index`; `None` is the default one, or the first that is text. Reads the file to its end. Cues that say nothing (drawings) are left out; one of which the file does not say the end lasts until the next, the last for 5 seconds. Text that is not UTF-8 is `InvalidData`, subtitles that are pictures are `NO_TEXT`.
 
-Fonts, colours and places that an ASS file keeps in its styles are not in the cues: copy the stream (`remux`) to keep them.
+Fonts, colours and places that an ASS file keeps in its styles are not in the cues: copy the stream (`remux`) to keep them. Reads the text cues of subtitle `stream` (`None` = default or first text subtitle stream). Set `fix_duration: true` (`-fix_sub_duration`) to clamp each cue's end time to the next strictly later cue's start time when open-ended or overlapping.
 
 ### `write_subtitles`
 
@@ -2604,12 +2621,15 @@ pub fn SubtitleReader::open(
   source : Source,
   stream : Option[Int] = None,
   transfer : Transfer = Transfer::Sdr,
+  canvas : Option[(Int, Int)] = None,
 ) -> Result[SubtitleReader, FfmpegError]
 ```
 
 Opens the subtitles of a film or of a file of their own (`.sup`, `.idx` beside its `.sub`). `stream` is a `StreamInfo.index`; `None` is the default one of those that are pictures, or else the first. `NO_BITMAPS` when they are text, `NoStream` when there are none.
 
 `transfer` is what the pictures are to be drawn on. For a film with HDR give its `StreamInfo.transfer`: their white becomes as bright as white is there, 203 cd/m2, and their colours those of BT.2020; else they would glare.
+
+`canvas` sets an explicit `(width, height)` for the subtitle canvas (`-canvas_size`), avoiding `NO_CANVAS` when neither the subtitle stream nor a sibling video stream specifies dimensions.
 
 ### `SubtitleReader::open_feed`
 
@@ -2618,6 +2638,7 @@ pub fn SubtitleReader::open_feed(
   feed : Feed,
   stream : Option[Int] = None,
   transfer : Transfer = Transfer::Sdr,
+  canvas : Option[(Int, Int)] = None,
 ) -> Result[SubtitleReader, FfmpegError]
 ```
 
@@ -2992,10 +3013,11 @@ pub fn PacketReader::open(
   start_us : Option[Int64] = None,
   end_us : Option[Int64] = None,
   data : Bool = false,
+  input : Option[Input] = None,
 ) -> Result[PacketReader, FfmpegError]
 ```
 
-Opens `source` to inspect demuxed packets one by one. `stream` limits output to one `StreamInfo.index` (`None` = all streams). When `start_us` is given, reading starts from the nearest keyframe at or before `start_us` so packets can be fed straight to a decoder. When `end_us` is given, each stream finishes once its own DTS reaches `end_us` (so B-frames whose PTS precedes `end_us` and wide-interleaved tracks are not missed; sparse tracks stop once another stream is 10 s past `end_us`). Set `data: true` to copy each packet's raw compressed bytes and packet side data into `PacketInfo`.
+Opens `source` to inspect demuxed packets one by one. `stream` limits output to one `StreamInfo.index` (`None` = all streams). When `start_us` is given, reading starts from the nearest keyframe at or before `start_us` so packets can be fed straight to a decoder. When `end_us` is given, each stream finishes once its own DTS reaches `end_us` (so B-frames whose PTS precedes `end_us` and wide-interleaved tracks are not missed; sparse tracks stop once another stream is 10 s past `end_us`). Set `data: true` to copy each packet's raw compressed bytes and packet side data into `PacketInfo`. `input` optionally specifies the demuxer format, demuxer options, or per-stream decoders (`Input`).
 
 ### `PacketReader::info`
 
@@ -3049,10 +3071,11 @@ pub fn FrameReader::open(
   end_us : Option[Int64] = None,
   threads : Int = 0,
   side_data : Bool = false,
+  input : Option[Input] = None,
 ) -> Result[FrameReader, FfmpegError]
 ```
 
-Opens `source` to inspect decoded frame metadata one by one. `stream` limits decoding to one `StreamInfo.index` (`None` = all video and audio streams). When `start_us` is given, decoding begins at the nearest keyframe at or before `start_us`, and only frames at or after `start_us` are returned. `threads`: decoder threads (`0` = automatic). Set `side_data: true` to copy each frame's raw FFmpeg side data into `FrameInfo.side_data`.
+Opens `source` to inspect decoded frame metadata one by one. `stream` limits decoding to one `StreamInfo.index` (`None` = all video and audio streams). When `start_us` is given, decoding begins at the nearest keyframe at or before `start_us`, and only frames at or after `start_us` are returned. `threads`: decoder threads (`0` = automatic). Set `side_data: true` to copy each frame's raw FFmpeg side data into `FrameInfo.side_data`. `input` optionally specifies the demuxer format, demuxer options, or per-stream decoders (`ffprobe -c` / `-codec`).
 
 ### `FrameReader::info`
 
@@ -3623,6 +3646,22 @@ pub fn hwaccels() -> Array[String]
 ```
 
 Hardware acceleration kinds known to this FFmpeg build (`-hwaccels`), sorted by name. Of the FFmpeg that comes along `cuda` is one only where this machine has a card of NVIDIA.
+
+### `dispositions`
+
+```pion
+pub fn dispositions() -> Array[String]
+```
+
+Stream disposition names known to this FFmpeg build (`-dispositions`), sorted by name.
+
+### `colors`
+
+```pion
+pub fn colors() -> Array[String]
+```
+
+Named colours known to this FFmpeg build (`-colors`), sorted by name.
 
 ## live
 

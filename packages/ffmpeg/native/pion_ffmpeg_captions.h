@@ -535,7 +535,7 @@ static int64_t cap_all(const char *path, const uint8_t *data, int64_t data_len, 
         if (!av_bprint_is_complete(&ch->texts)) {
             st = PION_FFMPEG_E_NOMEM;
         }
-        ch->n = st == 0 && ch->n > 0 ? settle_cues(ch->times, ch->n, ch->texts.str, &ch->texts.len) : 0;
+        ch->n = st == 0 && ch->n > 0 ? settle_cues(ch->times, ch->n, ch->texts.str, &ch->texts.len, 0) : 0;
         if (ch->n > 0 && (best < 0 || ch->times[0] < c->of[best].times[0])) {
             best = i;
         }

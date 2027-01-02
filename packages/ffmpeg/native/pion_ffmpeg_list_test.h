@@ -223,6 +223,50 @@ static void test_list_caps(void) {
         at += (int64_t)strlen(name) + 1;
     }
     pion_ffmpeg_free(buf);
+
+    // 8. Dispositions: every bit known to av_disposition_to_string, sorted and unique.
+    n = pion_ffmpeg_list(PION_FFMPEG_LIST_DISPOSITIONS, &buf);
+    CHECK(n > 0);
+    size_t ndisp = list_check_sorted_unique(buf, n);
+    size_t expected_disp = 0;
+    for (int bit = 0; bit < 31; bit++) {
+        const char *name = av_disposition_to_string(1 << bit);
+        if (name != NULL && name[0] != '\0') {
+            CHECK(list_has(buf, n, name));
+            expected_disp++;
+        }
+    }
+    CHECK(ndisp == expected_disp);
+    CHECK(list_has(buf, n, "default"));
+    CHECK(list_has(buf, n, "forced"));
+    for (int64_t at = 0; at < n;) {
+        const char *name = (const char *)(buf + at);
+        CHECK(av_disposition_from_string(name) > 0);
+        at += (int64_t)strlen(name) + 1;
+    }
+    pion_ffmpeg_free(buf);
+
+    // 9. Named colours: matches av_get_known_color_name, sorted and unique.
+    n = pion_ffmpeg_list(PION_FFMPEG_LIST_COLORS, &buf);
+    CHECK(n > 0);
+    size_t ncolors = list_check_sorted_unique(buf, n);
+    size_t expected_colors = 0;
+    for (int i = 0;; i++) {
+        const char *name = av_get_known_color_name(i, NULL);
+        if (name == NULL) {
+            break;
+        }
+        CHECK(list_has(buf, n, name));
+        expected_colors++;
+    }
+    CHECK(ncolors == expected_colors);
+    CHECK(list_has(buf, n, "Black"));
+    CHECK(list_has(buf, n, "White"));
+    pion_ffmpeg_free(buf);
+
+    // Out-of-range kind is still rejected.
+    EQ(pion_ffmpeg_list(10, &buf), PION_FFMPEG_E_BAD_ARG);
+    CHECK(buf == NULL);
 }
 
 #endif

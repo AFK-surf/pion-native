@@ -835,6 +835,59 @@ static void test_inspect_packets_and_frames(void) {
     EQ(rc, 0);
     EQ(b_before_200, 5);
     EQ(pion_ffmpeg_inspect_close(ph), 0);
+
+    // Explicit input format/decoders (`ffprobe -f` / `-c`) via pion_ffmpeg_inspect_open_input.
+    {
+        static const char dec_spec[] = "\0" "0\0" "v\0mpeg4\0" "a\0aac";
+        fh = pion_ffmpeg_inspect_open_input(mp4, (int64_t)strlen(mp4), NULL, 0, 1, 0, PION_FFMPEG_UNKNOWN, 400000, 1,
+                                            dec_spec, (int64_t)sizeof(dec_spec));
+        CHECK(fh > 0);
+        int cnt = 0;
+        while ((rc = pion_ffmpeg_inspect_next_frame(fh, finfo, names)) == 1) {
+            CHECK(finfo[3] < 400000);
+            cnt++;
+        }
+        EQ(rc, 0);
+        EQ(cnt, 10);
+        EQ(pion_ffmpeg_inspect_close(fh), 0);
+
+        // Raw video input via inspect_open_input (no container header).
+        static const char raw_spec[] = "rawvideo\0pixel_format\0yuv420p\0video_size\0" "16x16\0framerate\0" "25/1";
+        uint8_t raw[3 * 16 * 16 * 3 / 2];
+        memset(raw, 0x80, sizeof(raw));
+        fh = pion_ffmpeg_inspect_open_input(NULL, 0, raw, (int64_t)sizeof(raw), 1, 0, PION_FFMPEG_UNKNOWN,
+                                            PION_FFMPEG_UNKNOWN, 1, raw_spec, (int64_t)sizeof(raw_spec));
+        CHECK(fh > 0);
+        int rcnt = 0;
+        while ((rc = pion_ffmpeg_inspect_next_frame(fh, finfo, names)) == 1) {
+            EQ(finfo[5], 16);
+            EQ(finfo[6], 16);
+            rcnt++;
+        }
+        EQ(rc, 0);
+        EQ(rcnt, 3);
+        EQ(pion_ffmpeg_inspect_close(fh), 0);
+
+        // Error cases: unknown decoder, wrong media type, unmatched stream specifier, bad input_len.
+        static const char bad_dec[] = "\0" "0\0" "v\0no_such_decoder_xyz";
+        EQ(pion_ffmpeg_inspect_open_input(mp4, (int64_t)strlen(mp4), NULL, 0, 1, 0, PION_FFMPEG_UNKNOWN,
+                                          PION_FFMPEG_UNKNOWN, 1, bad_dec, (int64_t)sizeof(bad_dec)),
+           PION_FFMPEG_E_NO_CODEC);
+        static const char wrong_type[] = "\0" "0\0" "v\0aac";
+        EQ(pion_ffmpeg_inspect_open_input(mp4, (int64_t)strlen(mp4), NULL, 0, 1, 0, PION_FFMPEG_UNKNOWN,
+                                          PION_FFMPEG_UNKNOWN, 1, wrong_type, (int64_t)sizeof(wrong_type)),
+           PION_FFMPEG_E_BAD_ARG);
+        static const char no_match[] = "\0" "0\0" "a:5\0aac";
+        EQ(pion_ffmpeg_inspect_open_input(mp4, (int64_t)strlen(mp4), NULL, 0, 1, 0, PION_FFMPEG_UNKNOWN,
+                                          PION_FFMPEG_UNKNOWN, 1, no_match, (int64_t)sizeof(no_match)),
+           PION_FFMPEG_E_NO_STREAM);
+        EQ(pion_ffmpeg_inspect_open_input(mp4, (int64_t)strlen(mp4), NULL, 0, 1, 0, PION_FFMPEG_UNKNOWN,
+                                          PION_FFMPEG_UNKNOWN, 1, NULL, 1),
+           PION_FFMPEG_E_BAD_ARG);
+        EQ(pion_ffmpeg_inspect_open_input(mp4, (int64_t)strlen(mp4), NULL, 0, 1, 0, PION_FFMPEG_UNKNOWN,
+                                          PION_FFMPEG_UNKNOWN, 1, dec_spec, -1),
+           PION_FFMPEG_E_BAD_ARG);
+    }
 }
 
 // Writes a wide-interleave MKV (audio lags video by 1.5s in file order + sparse subtitle track) so sharded tests are self-contained.

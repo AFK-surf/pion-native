@@ -14,7 +14,7 @@ typedef struct {
     AVFrame *frame;    // it says itself which colours it has and how it lies, also where only the container knew
     AVBufferRef *held; // for its reader's count
     int64_t pts, dur;
-    int to_sdr, upright; // what the reader makes of its pictures as RGBA
+    int to_sdr, upright, uncut; // what the reader makes of its pictures as RGBA
     int64_t light[PION_FFMPEG_LIGHT_CELLS];
 } surface_t;
 
@@ -139,6 +139,7 @@ static int64_t give_surface(reader_t *r, int64_t pts, int64_t dur, uint8_t **out
     memcpy(s->light, r->light, sizeof(s->light));
     s->to_sdr = r->to_sdr;
     s->upright = r->upright;
+    s->uncut = r->uncut;
     s->pts = pts;
     s->dur = dur;
 #if defined(__APPLE__)
@@ -242,6 +243,7 @@ int64_t pion_ffmpeg_surface_rgba(int64_t h, uint8_t **out, int64_t *info) {
         (r->frame = av_frame_clone(s->frame)) != NULL && (r->fetched = av_frame_alloc()) != NULL) {
         r->to_sdr = s->to_sdr;
         r->upright = s->upright;
+        r->uncut = s->uncut;
         r->lit = 1;
         r->threads = 1;
         memcpy(r->light, s->light, sizeof(r->light));

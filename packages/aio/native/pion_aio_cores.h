@@ -1,8 +1,8 @@
 /* More than one core for the tasks of `pion_aio_fiber.h`. A part of `pion_aio.c`, behind it.
  *
  * Each thread that runs tasks of an Io has a `seat` there: whoever has a group open in it (a guest), and the threads the Io
- * hires, at most one less than it may use cores. A task may run on a hired thread or on the guest that waits for it in the
- * end (`group.root`): nobody else's thread would stay for it. Once it has begun it moves only as
+ * hires, at most one less than it may use cores. A task may run on a hired thread or on the guest that waits for its group,
+ * or for whoever opened that on a hired one (`group.root`): nobody else's thread would stay for it. Once it has begun it moves only as
  * `pion_aio_move.h` says. Until then it lies at the seat where it was started (`fresh`), and there are two ways from there:
  *
  * - When its turn comes, that thread gives it to another one that has less to do, by the number of tasks that have begun
@@ -463,9 +463,9 @@ static void seat_take(group *g, seat *spare) {
 #endif
   }
   if (!v->hired) v->groups++;
-  g->at = v;
-  g->root = g->owner ? g->owner->in->root : NULL;
-  if (!g->root) g->root = v; /* and in the child of a `fork` whoever forked is in a group without one */
+  /* This thread waits for the group, so it may run all of it. That holds for a task, too, that has a thread for itself by now (`pion_aio_held.h`): with the guest that waits for
+   * that task as its `root`, what it started lay at a thread that might not begin it, until another one had nothing to do. Where none ever had, it never began. */
+  g->at = g->root = v;
 }
 /* 1: `seat_call` is due, without the lock. The guest that is left may take what was woken from here on (`takes_woken`). */
 static AWAY int seat_leave(group *g) { /* behind the group's wait */

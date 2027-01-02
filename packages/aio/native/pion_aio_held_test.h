@@ -2401,6 +2401,45 @@ static void test_held_by_name(int bound) {
   }
   IS(pion_aio_shutdown(io), 0);
 }
+/* ---- Alone at its thread, it opens a group ---- */
+/* By name it is a guest of its Io there, as a thread without tasks is. What it starts lies at that very thread, and has to begin right there: all others are at something that
+ * never waits, and is over only once that has begun. (What starts in an Io that `Auto` opened lies at a thread that it hired, see `group_home`.) */
+static struct { _Atomic int alone, there, begun; } g_by_itself;
+static void only_gives_way(fjob *j) {
+  atomic_fetch_add(&g_by_itself.there, 1);
+  UNTIL(atomic_load(&g_by_itself.there) == 2); /* so each of the two has a thread */
+  while (!atomic_load(&g_by_itself.begun)) IS(pion_aio_sleep(j->io, 0), 0);
+}
+static void is_begun(fjob *j) { (void)j; atomic_store(&g_by_itself.begun, 1); }
+static void opens_alone(fjob *j) {
+  fjob k = {.f = is_begun, .io = j->io};
+  pion_aio_stay(1);
+  UNTIL(pion_aio_test_alone());
+  atomic_store(&g_by_itself.alone, 1);
+  UNTIL(atomic_load(&g_by_itself.there) == 2);
+  IS(pion_aio_group_enter(j->io), 0);
+  fgo(&k);
+  pion_aio_group_exit();
+  CHECK(pion_aio_test_alone());
+  pion_aio_stay(-1);
+}
+static void test_held_opens(void) {
+  int64_t io = (pion_aio_open)(PION_AIO_FIBERS, 1000, 2);
+  fjob j[3] = {{.f = opens_alone, .io = io}, {.f = only_gives_way, .io = io}, {.f = only_gives_way, .io = io}};
+  CHECK(io > 0);
+  atomic_store(&g_by_itself.alone, 0);
+  atomic_store(&g_by_itself.there, 0);
+  atomic_store(&g_by_itself.begun, 0);
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&j[0]);
+  UNTIL(atomic_load(&g_by_itself.alone)); /* this thread begins none until then, so that one is at the one that the Io hired */
+  pion_aio_test_takes(0);            /* and the other two keep theirs */
+  fgo(&j[1]);
+  fgo(&j[2]);
+  pion_aio_group_exit();
+  pion_aio_test_takes(1);
+  IS(pion_aio_shutdown(io), 0);
+}
 #ifndef _WIN32
 /* In the child there are no others, so it goes on by itself, and may do whatever a thread does. */
 static void child_of_held(void) {
@@ -3669,6 +3708,7 @@ static void test_held_ring(void) {
   if (!since_linux(6, 1)) { RUN(test_held_auto_epoll()); return; } /* there nobody takes over from a thread that has a ring (`ring_all_wait`) */
   RUN(test_held_by_name(0));
   RUN(test_held_by_name(1));
+  RUN(test_held_opens());
   RUN(test_held_ring_data());
   RUN(test_held_ring_close_fin());
 #if !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_ADDRESS__)
@@ -3983,6 +4023,7 @@ static void test_held_5(void) {
   RUN(test_held_in_time());
   RUN(test_held_by_name(0));
   RUN(test_held_by_name(1));
+  RUN(test_held_opens());
   RUN(test_held_told());
   RUN(test_held_told_between());
   RUN(test_held_waits_first());

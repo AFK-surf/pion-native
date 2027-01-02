@@ -67,6 +67,26 @@ pub fn sizes(io : aio::Io, files : Array[aio::File]) -> Result[Array[Int64], aio
   Ok(sizes)
 }
 
+/// Sends what other tasks put into `out`, and in one call all that has come by then.
+pub fn sends_for_all(io : aio::Io, c : aio::Conn, out : Channel[ImmBytes]) -> Result[Unit, aio::IoError] {
+  while out.recv() is Some(first) {
+    let all = [first]
+    let _ = out.try_drain(all, 100)
+    let mut size = 0
+    for m in all {
+      size = size + m.length()
+    }
+    let one = Bytes::new(size)
+    let mut at = 0
+    for m in all {
+      m.blit_to(one, 0, at, m.length())
+      at = at + m.length()
+    }
+    io.send(c, one)?
+  }
+  Ok(())
+}
+
 /// Keeps `data` under a name: whoever reads it finds all of the old content or all of the new.
 pub fn save(io : aio::Io, dir : String, data : Bytes) -> Result[Unit, aio::IoError] {
   io.create_dir_path(dir)?

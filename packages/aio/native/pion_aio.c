@@ -354,13 +354,18 @@ typedef struct {
 #endif
   };
   _Atomic uint8_t kind;
-  uint8_t direct, six, over; /* six: an IPv6 listener; over: an Io that takes no new handles, under the table's lock */
-  uint8_t asked;             /* a listener: see `turn_wait` */
   union {
     uint8_t ours;            /* a connection that this side opened: what comes there is an answer */
     uint8_t drags;           /* a file: whether it may take long to close it, see `may_drag` */
   };
   uint8_t shared;            /* a socket in the child of a `fork` that its parent has, too: MSG_DONTWAIT, else 0 (see `bell_in`) */
+  union {                    /* a connection has nothing of the first four */
+    struct {
+      uint8_t direct, six, over; /* six: an IPv6 listener; over: an Io that takes no new handles, under the table's lock */
+      uint8_t asked;         /* a listener: see `turn_wait` */
+    };
+    _Atomic uint32_t user;   /* a connection: the task that has it to itself, or that several use it: see `has_to_itself` */
+  };
   void *p; /* an io, task, batch or fake object */
   struct sending *first;     /* of a connection: those that wait to send, see `pion_aio_send.h` */
   _Atomic int32_t line;      /* and whether one does: LINE_* below */
@@ -487,7 +492,7 @@ static int64_t slot_new(int32_t kind, int64_t owner, int fd, void *p, unsigned p
     else s->at = g_used++; /* once: `shutdown` reads it without the lock */
     s->fd = fd;
     s->p = p;
-    s->direct = s->six = s->over = s->asked = s->ours = s->shared = 0;
+    s->direct = s->six = s->over = s->asked = s->ours = s->shared = 0; /* and with the first four `user` */
     s->first = NULL;
     atomic_store(&s->line, 0);
 #if defined(_WIN32) && defined(FIBERS)
@@ -789,7 +794,7 @@ static int32_t fiber_file(int32_t kind, slot *s, uint8_t *p, int32_t len, int64_
 static void fiber_turn(void);
 static fiber *door_open(void);
 static void door_shut(fiber *me);
-static void fiber_turn_amid(void);
+static void fiber_turn_amid(void), fiber_turn_send(slot *s);
 static const char *waits_lack(void);
 static int32_t turn_wait(slot *s, task *t, int64_t deadline);
 static void turn_over(slot *s);
@@ -1505,7 +1510,7 @@ static int32_t do_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t 
 #ifdef __linux__
     if (deadline) return fiber_send(s, t, p, len, deadline, done);
 #endif
-    fiber_turn_amid();
+    fiber_turn_send(s);
   }
 #endif
   int32_t pause = 1;

@@ -11,15 +11,23 @@
 ///| - `mutex`, `lock`: there is one lock for all of them, a `Mutex` or an `aio::Lock`, and each computes while it has it.
 ///| - `pool`: a fourth as many values as tasks lie in a queue, and whoever takes one out computes and puts it back.
 ///| - `room`: a queue has room for a fourth as many values as there are tasks, and whoever puts one in computes and takes one out.
+///| - `ask`: all of them share one connection. Each asks over it, and at its other end, which is in this program too, a task for each question
+///|   computes and answers: as with HTTP/2, or with the client of a database.
+///| - `box`: the same, but at each end one task sends for all others. They leave what they have in a list, and whoever finds that empty tells it so.
 ///|
 ///| Behind that each computes for BETWEEN µs without it, and then wants it again: how long does each wait for it? The first time that counts
 ///| from before the first of them was started, or one that never begins would not show.
 ///|
 ///| All of it is printed in one line, in µs: the middle one of those waits, the 99th percentile and the longest, how many there were, how
-///| many pieces were done, by the task with the fewest and by the one with the most, and how long that took from the first one on.
+///| many pieces were done, by the task with the fewest and by the one with the most, how long that took from the first one on, and how often
+///| the system was asked to send something (`sends`; -1 on Windows, where nobody counts that). With `ask` and `box` that is what tells whether
+///| those that share a connection still send together: each piece takes two messages, and where all go at the same time two calls take along what all
+///| have.
 
 import "aio"
 import "os"
+
+extern "C" fn fair_sends() -> Int64
 
 fn work(seed : UInt64, times : Int) -> UInt64 {
   let mut x = seed
@@ -106,11 +114,115 @@ struct What {
   mutex : Mutex[UInt64]
   lock : aio::Lock[UInt64]
   places : Channel[UInt64]
+  line : Option[Line] // for `ask` and `box` alone
+}
+
+/// Both ends of a connection, and for each of those that ask over it where it hears that its answer is there.
+struct Line {
+  near : End
+  far : End
+  came : ImmArray[Channel[Int]]
+}
+
+struct End {
+  conn : aio::Conn
+  outbox : Option[Outbox] // with `box`
+}
+
+/// What the others have left for the one task that sends for all of them at this end, and how that one hears that there is something.
+struct Outbox {
+  whose : Mutex[Array[Int]]
+  some : Channel[Unit]
+}
+
+/// So many bytes has a question, and its answer. The first two say whose it is.
+let MESSAGE : Int = 16
+
+fn messages(whose : Array[Int]) -> Bytes {
+  let b = Bytes::new(MESSAGE * whose.length())
+  for i in 0..<whose.length() {
+    b[MESSAGE * i] = (whose[i] % 256).to_byte()
+    b[MESSAGE * i + 1] = (whose[i] / 256).to_byte()
+  }
+  b
+}
+
+/// Sends a message, or leaves it for the one that sends for all.
+fn says(io : aio::Io, end : End, whose : Int) -> Bool {
+  match end.outbox {
+    Some(outbox) => {
+      let first = outbox.whose.with_lock(fn(all) {
+        all.push(whose)
+        all.length() == 1
+      })
+      !first || outbox.some.send(())
+    }
+    None => io.send(end.conn, messages([whose])) is Ok(_)
+  }
+}
+
+/// All that lies there goes in one call, again and again until nobody leaves anything any more.
+fn sends_for_all(io : aio::Io, conn : aio::Conn, outbox : Outbox) -> Unit {
+  while outbox.some.recv() is Some(_) {
+    let whose = outbox.whose.with_lock(fn(all) {
+      let mine = all.copy()
+      all.clear()
+      mine
+    })
+    let _ = io.send(conn, messages(whose))
+  }
+}
+
+/// Whose the messages are that came. What is there of one that is not complete goes to the front.
+fn whose_are(into : Bytes, has : Int) -> Array[Int] {
+  let whose : Array[Int] = []
+  let mut at = 0
+  while at + MESSAGE <= has {
+    whose.push(into[at].to_int() + 256 * into[at + 1].to_int())
+    at = at + MESSAGE
+  }
+  for i in at..<has {
+    into[i - at] = into[i]
+  }
+  whose
+}
+
+/// The other end: a task for each question, which computes and answers. Once the time is over it only answers.
+fn answers(io : aio::Io, line : Line, turns : Int, until : Int64) -> Unit {
+  let into = Bytes::new(65536)
+  io.group(fn(g) {
+    let mut has = 0
+    while io.recv(line.far.conn, into, from=has) is Ok(n) && n > 0 {
+      for whose in whose_are(into, has + n) {
+        let _ = io.start(g, fn() {
+          if clock_monotonic_us() >= until || work(whose.to_int64().to_uint64(), turns) != 1UL { // it never is: the work must not be left out
+            let _ = says(io, line.far, whose)
+          }
+        })
+      }
+      has = (has + n) % MESSAGE
+    }
+  })
+}
+
+/// Tells each of them that its answer is there.
+fn hands_out(io : aio::Io, line : Line) -> Unit {
+  let into = Bytes::new(65536)
+  let mut has = 0
+  while io.recv(line.near.conn, into, from=has) is Ok(n) && n > 0 {
+    for whose in whose_are(into, has + n) {
+      let _ = line.came[whose].send(1)
+    }
+    has = (has + n) % MESSAGE
+  }
 }
 
 /// Waits until it has it, computes and gives it back. The result says when it had it. Once the time is over it computes no more.
-fn when_it_had(io : aio::Io, way : String, what : What, turns : Int, until : Int64) -> () -> Int64 {
+fn when_it_had(io : aio::Io, way : String, what : What, nth : Int, turns : Int, until : Int64) -> () -> Int64 {
   let compute = fn(had : Int64, v : UInt64) { if had < until { work(v, turns) } else { v } }
+  if what.line is Some(line) {
+    return fn() { if says(io, line.near, nth) && line.came[nth].recv() is Some(_) { clock_monotonic_us() } else { until } }
+  }
   match way {
     "mutex" => fn() {
       what.mutex.with_lock(fn(v) {
@@ -143,8 +255,8 @@ fn when_it_had(io : aio::Io, way : String, what : What, turns : Int, until : Int
 
 /// Waits until it has it, computes, gives it back and does without it for a while, again and again. A wait that is not over with the time
 /// counts until then, and what comes behind it is no piece.
-fn waits_for(io : aio::Io, way : String, what : What, turns : Int, between : Int, from : Int64, until : Int64) -> Had {
-  let one = when_it_had(io, way, what, turns, until)
+fn waits_for(io : aio::Io, way : String, what : What, nth : Int, turns : Int, between : Int, from : Int64, until : Int64) -> Had {
+  let one = when_it_had(io, way, what, nth, turns, until)
   let waits : Array[Int] = []
   let mut now = from
   let mut pieces = 0
@@ -224,17 +336,50 @@ fn shared(io : aio::Io, way : String, turns : Int, tasks : Int, ms : Int, betwee
       let _ = queue.send(i.to_int64().to_uint64())
     }
   }
-  let what = What::{ mutex: Mutex::new(1UL), lock: aio::Lock::new(1UL), places: queue }
+  let line = if way == "ask" || way == "box" {
+    let door = io.listen("127.0.0.1", 0)?
+    let near = io.connect("127.0.0.1", io.port(door)?)?
+    let far = io.accept(door)?
+    io.close_listener(door)
+    let came : Array[Channel[Int]] = []
+    for _ in 0..<tasks {
+      came.push(Channel::new(1))
+    }
+    let end = fn(conn : aio::Conn) {
+      End::{ conn: conn, outbox: if way == "box" { Some(Outbox::{ whose: Mutex::new([]), some: Channel::new(1) }) } else { None } }
+    }
+    Some(Line::{ near: end(near), far: end(far), came: ImmArray::from_array(came) })
+  } else {
+    None
+  }
+  let what = What::{ mutex: Mutex::new(1UL), lock: aio::Lock::new(1UL), places: queue, line: line }
   io.group(fn(g) -> Result[Array[Had], aio::IoError] {
     let from = clock_monotonic_us()
     let until = from + (ms * 1000).to_int64()
+    if line is Some(l) {
+      io.start(g, fn() { answers(io, l, turns, until) })?
+      io.start(g, fn() { hands_out(io, l) })?
+      for end in [l.near, l.far] {
+        if end.outbox is Some(outbox) {
+          io.start(g, fn() { sends_for_all(io, end.conn, outbox) })?
+        }
+      }
+    }
     let all : Array[aio::Future[Had]] = []
-    for _ in 0..<tasks {
-      all.push(io.concurrent(g, fn() { waits_for(io, way, what, turns, between, from, until) })?)
+    for i in 0..<tasks {
+      all.push(io.concurrent(g, fn() { waits_for(io, way, what, i, turns, between, from, until) })?)
     }
     let had : Array[Had] = []
     for f in all {
       had.push(io.wait(f))
+    }
+    if line is Some(l) {
+      for end in [l.near, l.far] {
+        if end.outbox is Some(outbox) {
+          outbox.some.close()
+        }
+        io.close(end.conn)
+      }
     }
     Ok(had)
   })
@@ -254,7 +399,7 @@ fn run(world : World, args : Array[String]) -> Result[Unit, aio::IoError] {
   let of_us = turns_of_us()
   let io = aio::Io::open(world, cores=cores)?
   let had = match way {
-    "mutex" | "lock" | "pool" | "room" => shared(io, way, of_us * us, tasks, ms, of_us * number(args, 1))?
+    "mutex" | "lock" | "pool" | "room" | "ask" | "box" => shared(io, way, of_us * us, tasks, ms, of_us * number(args, 1))?
     _ => beside(io, way, us, of_us * us, tasks, ms, os::cpu_count(world))?
   }
   let waits : Array[Int] = []
@@ -287,7 +432,7 @@ fn run(world : World, args : Array[String]) -> Result[Unit, aio::IoError] {
   waits.sort()
   let n = waits.length()
   let kind = if io.info().backend == aio::Backend::Fibers { "fibers" } else { "threads" }
-  io_println(world, "\{kind} middle \{waits[n / 2]} p99 \{waits[n - 1 - n / 100]} longest \{waits[n - 1]} waits \{n} pieces \{pieces} fewest \{fewest} most \{most} took \{to - from}")
+  io_println(world, "\{kind} middle \{waits[n / 2]} p99 \{waits[n - 1 - n / 100]} longest \{waits[n - 1]} waits \{n} pieces \{pieces} fewest \{fewest} most \{most} took \{to - from} sends \{unsafe { fair_sends() }}")
   io.shutdown()
 }
 

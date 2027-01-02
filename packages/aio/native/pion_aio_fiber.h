@@ -165,6 +165,8 @@ struct fiber {
   int8_t in_ring;  /* 1 the kernel tells when it goes on, ONLY_TIME it waits for `lim` alone, IN_SET it is in the list of an `in_set` */
   int8_t awaited;  /* it waits for a `Mutex`, and once it is called all others who want that wait for it: so it goes in front as if it were quick */
   int8_t sent;     /* it lies where it is to begin, and counts there, see `fresh_share`; 0 once it does begin */
+  int8_t took;     /* the task has received once, see `takes_first` */
+  int8_t owes;     /* it has received something, and sent nothing since: see `is_answer` */
 #if defined(HELD) && defined(__linux__)
   slot *ring_slot; /* socket slot while `in_ring == 1` in io_uring, so `ring_drain_taken` can mark it */
 #endif
@@ -177,6 +179,7 @@ struct fiber {
   uint16_t gives;  /* in so many of its next turns it gives the others away as soon as it asks the system for something, see `keeps_turn` */
   _Atomic int32_t loose; /* with 2: its stack is at rest, so whoever wakes it may take it along, see `fiber_along` */
   uint32_t called; /* its number among those that were called for a `Mutex` at its thread, see `line_called` */
+  uint32_t owes_at; /* with `owes`: the lower half of `this_turn` when something came for it */
   seat *from;     /* another thread took it from there, and it counts in `taken` */
   /* `bare_at` of `pion_aio_chan.h`, for one that waits at a thread without a bit. Not on its stack, which in the child of a
    * `fork` may be another thread's by then. */
@@ -1348,8 +1351,49 @@ static AWAY void fiber_turn_tries(void) {
   stretch_begins(me, stretch_now());
 }
 #endif
-/* The same with something left to do that it has begun: an answer to be sent, or what came of a file. */
+/* The same with something left to do that it has begun: the rest of an answer, or what came of a file. */
 static void fiber_turn_amid(void) { turn_for(0, 0); }
+/* An answer goes at once. The others went first for the question that it belongs to (`fiber_recv`), and go first again before the next one. When they did
+ * before the answer too, each request took two turns, and where thousands stand in line all that the second one needs came from memory once more: with 5000
+ * connections a server answered a fifth less on one processor and an eighth less on two.
+ *
+ * But where several tasks work for one connection, whoever lets the others go first before it sends gets more out with each call. They stand in line behind
+ * it with what they have by then, and all of that goes together (`pion_aio_send.h`). Or they leave it for the one that sends for all of them, and that one
+ * finds the more there the next time. When each message went at once instead, half to a tenth as much got done. So an answer is only the first thing that a
+ * task sends in the very turn in which something came for it, and only where it has the connection to itself. Who waited for another task meanwhile is in a
+ * later turn: that one may not be the last that has something to send. And once a second task has received or sent on a connection nothing goes at once there
+ * any more, for as long as it is open. So whatever a program does, that is one call more at most for each receive that brought something.
+ *
+ * `slot.user`: 0, or the one task that has used the connection so far, by where its record lies, or SEVERAL. The next task gets the record of one that is
+ * over, so those that come one after the other count as one. If two come at the same moment one of them may be overlooked, until the next time. What a batch
+ * does there, or a receive that does not wait, is not seen. */
+enum { SEVERAL = 2 };
+static int has_to_itself(slot *s, const fiber *me) { /* `me` has received something there, or is about to send: whether nobody else ever did */
+  const uint32_t was = atomic_load_explicit(&s->user, memory_order_relaxed), is = (uint32_t)((uintptr_t)me >> 3) | 1;
+  if (was != is && was != SEVERAL) atomic_store_explicit(&s->user, was ? SEVERAL : is, memory_order_relaxed);
+  return !was || was == is;
+}
+static uint64_t this_turn(const sched *s);
+static uint32_t turn_at(const fiber *me) { return (uint32_t)this_turn(atomic_load_explicit(&me->on, memory_order_relaxed)); }
+static void is_asked(slot *s, fiber *me) { /* it has received something there */
+  has_to_itself(s, me);
+  me->owes = 1;
+  me->owes_at = turn_at(me);
+}
+static int is_answer(slot *s, fiber *me) { /* what it is about to send there */
+  const int alone = has_to_itself(s, me), owes = me->owes && me->owes_at == turn_at(me);
+  me->owes = 0;
+  return alone && owes;
+}
+static void fiber_turn_send(slot *s) { /* before a send that does not wait for the kernel in here */
+  if (!is_answer(s, t_sched->cur)) fiber_turn_amid();
+}
+/* And a new task does not let the others go first for what it receives first: it stood in line behind them to begin. */
+static int takes_first(fiber *me) {
+  const int first = !me->waited && !me->took;
+  me->took = 1;
+  return first;
+}
 /* Around each client that a task takes. With many it would never wait, but if it let the others go first before each one, with
  * a crowd every client would wait for a turn of all that are in already. So as many may come in one turn as may be started in
  * one, and with crews `DOOR`, since the next turn of the `doors` is never far. */
@@ -1651,12 +1695,12 @@ static int32_t fiber_wait_fd(int fd, short events, slot *s, io_t *io, task *t, i
 }
 /* Behind a wait that may come back on another thread. */
 static AWAY int32_t recv_away(int fd, uint8_t *p, int32_t len) { return recv_now(fd, p, len); }
-/* Without a ring a task tries at once, but the others go first: 0. */
-static AWAY int32_t turn_away(int asked) {
+/* Without a ring a task tries at once, but the others go first, unless they just did (`at_once`): 0. */
+static AWAY int32_t turn_away(int asked, int at_once) {
 #ifdef __linux__
   t_sched->set.tried = 1;
 #endif
-  turn_for(asked, 0);
+  if (!at_once) turn_for(asked, 0);
   return 0;
 }
 /* A set tells only of what is new. And in the child of a `fork` nothing may stay with a ring at a socket that the parent has, too:
@@ -1679,11 +1723,14 @@ static int32_t fiber_recv(slot *s, task *t, uint8_t *p, int32_t len, int64_t dea
 #endif
     { /* the kernel only waits, and it is read when its turn has come */
       WAITS_FIRST();
-      n = tries_first(me, s) && n != -EAGAIN ? turn_away(asked) : fiber_poll(s->fd, POLLIN, s, deadline);
+      n = tries_first(me, s) && n != -EAGAIN ? turn_away(asked, takes_first(me)) : fiber_poll(s->fd, POLLIN, s, deadline);
       if (n >= 0) n = is_closing(s) ? 0 : recv_away(s->fd, p, len);
     }
     me->roams = 0;
-    if (n > 0) return n;
+    if (n > 0) {
+      is_asked(s, me);
+      return n;
+    }
     if (n == 0) return is_closing(s) ? CLOSED : 0;
     if ((e = fiber_why(n, s, NULL, t, deadline))) return e;
   }
@@ -1737,7 +1784,7 @@ static int32_t fiber_send(slot *s, task *t, const uint8_t *p, int32_t len, int64
     if (!tries_first(me, s))
       n = fiber_op(IORING_OP_SEND, s->fd, (uint64_t)(uintptr_t)(p + *done), (uint32_t)(len - *done), 0, MSG_NOSIGNAL, s, deadline);
     else {
-      n = n == -EAGAIN ? fiber_poll(s->fd, POLLOUT, s, deadline) : turn_away(0);
+      n = n == -EAGAIN ? fiber_poll(s->fd, POLLOUT, s, deadline) : turn_away(0, is_answer(s, me));
       if (n >= 0) n = is_closing(s) ? 0 : send_away(s->fd, p + *done, len - *done);
     }
     me->roams = 0;
@@ -2957,7 +3004,7 @@ static JUMP PLAIN void fiber_once(void) {
   fiber *me = t_sched->cur, *volatile over = me;
   void (*run)(void *) = me->run;
   me->run = NULL; /* it has begun */
-  me->waited = 0;
+  me->waited = me->took = me->owes = 0;
   GATE_OUT();
   run(me->closure);
   fiber_done(over); /* comes back as another task */
@@ -2986,8 +3033,9 @@ static fiber *fiber_new(sched *s, tray *of, slot **used) { /* `s` NULL: by a thr
     f->shadow = NULL;
 #ifdef PION_AIO_TESTING /* the last one may have run at another thread, by whose turns and rounds all of this counted: whoever goes by it is lost */
     f->turn = f->able = f->until = INT64_MAX / 2;
-    f->seen = f->lap = f->nth = f->called = UINT32_MAX / 2;
+    f->seen = f->lap = f->nth = f->called = f->owes_at = UINT32_MAX / 2;
     f->more = INT32_MAX / 2;
+    f->took = f->owes = 1;
 #endif
   } else {
     f->owns = &g_owns_none;

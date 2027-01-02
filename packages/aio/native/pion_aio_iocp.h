@@ -416,7 +416,7 @@ static int32_t do_send(slot *s, task *t, const uint8_t *p, int32_t len, int64_t 
   HANDLE on[2];
   int ready = 0;
 #ifdef FIBERS
-  if (AMONG()) fiber_turn_amid();
+  if (AMONG()) fiber_turn_send(s);
 #endif
   for (*done = 0; *done < len;) {
     if (take_cancel(t)) return CANCELED;

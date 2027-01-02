@@ -3109,6 +3109,269 @@ static void test_fiber_amid(int64_t io) {
 #endif
   pion_aio_close(io, l);
 }
+/* An answer goes at once: the first thing that a task sends in the turn in which something came for it, on a connection that it has to itself. That may be a
+ * question to somebody else, of whom it has to ask something first. All else lets the others go first: what it sends before that or behind it, or once it has
+ * waited for another task, and each receive. Only what a new task receives first of all it takes at once over epoll, since it stood in line to begin
+ * (elsewhere each receive waits for the kernel's word). Each of these has something to do all the time: all questions are there before it begins. */
+enum { ANSWERERS = 3, QUESTIONS = 40, SENDS = 3 };
+static struct { _Atomic int on; int waited, pushed, began; } g_answers;
+static int32_t turns_to_send(fjob *j, int64_t to) {
+  const int32_t from = pion_aio_test_switches();
+  IS(pion_aio_send(j->io, to, "x", 1, j->limit), 0);
+  return pion_aio_test_switches() - from;
+}
+static int32_t turns_to_take(fjob *j, int64_t of) {
+  char x;
+  const int32_t from = pion_aio_test_switches();
+  IS(pion_aio_recv(j->io, of, &x, 1, 20000), 1);
+  return pion_aio_test_switches() - from;
+}
+static void goes_behind(fjob *j, int32_t (*call)(fjob *, int64_t), int64_t conn) { /* as long as all of them are there that takes a turn of each, or more */
+  const int all = atomic_load(&g_answers.on) == ANSWERERS;
+  const int32_t turns = call(j, conn);
+  if (all) g_answers.pushed += turns < ANSWERERS;
+}
+static void helps(fjob *j) {
+  for (int64_t v; __wrap_pion_chan_recv(j->in, &v);) IS(__wrap_pion_chan_send(j->out, v), 1);
+}
+static void answers_at_once(fjob *j) {
+  int64_t v;
+  if (j->nth) { /* then the first receive is not the first thing any more */
+    goes_behind(j, turns_to_send, j->a);
+    goes_behind(j, turns_to_take, j->a);
+  } else g_answers.began += turns_to_take(j, j->a) != 0;
+  for (int i = 1; i < QUESTIONS; i++) {
+    goes_behind(j, turns_to_take, j->a); /* the first time that is the second one in a row */
+    if (i % 3 == 1) { /* it asks somebody else first */
+      g_answers.waited += turns_to_send(j, j->got) != 0;
+      goes_behind(j, turns_to_take, j->got);
+    }
+    if (i % 3 == 2) { /* or another task, as one does that gathers what others have for this connection */
+      IS(__wrap_pion_chan_send(j->in, i), 1);
+      IS(__wrap_pion_chan_recv(j->out, &v), 1);
+      goes_behind(j, turns_to_send, j->a);
+    } else g_answers.waited += turns_to_send(j, j->a) != 0;
+    for (int k = 1; k < SENDS; k++) goes_behind(j, turns_to_send, j->a);
+  }
+  atomic_fetch_sub(&g_answers.on, 1);
+  __wrap_pion_chan_close(j->in);
+}
+static void test_fiber_answers(int64_t io) {
+  fjob j[2 * ANSWERERS];
+  int raw[2 * ANSWERERS];
+  char much[QUESTIONS] = {0};
+#ifdef __linux__
+  if (!g_ringless) return; /* there the ring is handed all of them, and a task goes on once the kernel has done what it asked for */
+#endif
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  for (int how = 0; how < 4; how++) { /* 1: each says something first. 2: each send has a limit of 0, and on Linux that goes another way */
+    memset(&g_answers, 0, sizeof g_answers);
+    atomic_store(&g_answers.on, ANSWERERS);
+    for (int i = 0; i < ANSWERERS; i++) {
+      j[i] = (fjob){.f = answers_at_once, .io = io, .a = pair(io, l, &raw[i]), .got = pair(io, l, &raw[ANSWERERS + i]), .nth = how & 1, .limit = how & 2 ? 0 : 20000};
+      j[ANSWERERS + i] = (fjob){.f = helps, .io = io, .in = j[i].in = CHAN(1), .out = j[i].out = CHAN(1)};
+      for (int k = i; k < 2 * ANSWERERS; k += ANSWERERS) IS(put(raw[k], much, sizeof much), sizeof much);
+      is_there(pion_aio_test_fd(j[i].a));
+      is_there(pion_aio_test_fd(j[i].got));
+    }
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < 2 * ANSWERERS; i++) fgo(&j[i]);
+    pion_aio_group_exit();
+    if (getenv("SHOW"))
+      fprintf(stderr, "%s%s: %d of %d answers stood in line, %d calls went before the others, %d let them begin first\n", how & 1 ? "says something first" : "is asked first",
+              how & 2 ? ", with a limit of 0" : "", g_answers.waited, ANSWERERS * (QUESTIONS - 1), g_answers.pushed, g_answers.began);
+    IS(g_answers.waited, 0);
+    IS(g_answers.pushed, 0);
+#ifdef __linux__
+    IS(g_answers.began, 0);
+#endif
+    for (int i = 0; i < ANSWERERS; i++) {
+      pion_aio_close(io, j[i].a);
+      pion_aio_close(io, j[i].got);
+      pion_rc_dec(j[i].in);
+      pion_rc_dec(j[i].out);
+    }
+    for (int i = 0; i < 2 * ANSWERERS; i++) hang_up(raw[i]);
+  }
+  pion_aio_close(io, l);
+}
+/* Who has a connection to itself, and so answers at once there (`y`), and who does not (`n`). A large letter receives something and answers it, a small one
+ * only sends, or only receives (`.`). `a` and `b` stay. Each `n` is a new task, and the one before it is over: so it has the same record, and they count as
+ * one. Every one of them waits before, so there always is somebody in line. */
+static struct { const char *who, *at_once; _Atomic int at; int wrong; } g_comes;
+static void who_comes(fjob *j) {
+  const int at = atomic_load(&g_comes.at);
+  const char how = g_comes.at_once[at];
+  char x;
+  if (g_comes.who[at] < 'a' || how == '.') IS(pion_aio_recv(j->io, j->a, &x, 1, 20000), 1);
+  if (how != '.') {
+    const int32_t from = pion_aio_test_switches();
+    IS(pion_aio_send(j->io, j->a, "x", 1, 20000), 0);
+    g_comes.wrong += (pion_aio_test_switches() == from) != (how == 'y');
+  }
+  atomic_store(&g_comes.at, at + 1);
+}
+static void comes_again(fjob *j) {
+  for (char who; (who = g_comes.who[atomic_load(&g_comes.at)]);) {
+    if ((who | 32) == j->nth) who_comes(j);
+    IS(pion_aio_sleep(j->io, 0), 0);
+  }
+}
+static void comes_anew(fjob *j) {
+  for (char who; (who = g_comes.who[atomic_load(&g_comes.at)]);) {
+    if ((who | 32) != 'n') { IS(pion_aio_sleep(j->io, 0), 0); continue; }
+    fjob one = {.f = who_comes, .io = j->io, .a = j->a};
+    IS(pion_aio_group_enter(j->io), 0);
+    fgo(&one);
+    pion_aio_group_exit();
+  }
+}
+static void test_fiber_who_comes(int64_t io) {
+  static const char *const of[][2] = {
+    {"AaAaaA", "yny.ny"}, /* alone. It may receive in one turn and send in another */
+    {"AAbAB", "yynnn"},   /* somebody else says something, for once */
+    {"AAbAB", "yy.nn"},   /* or receives something */
+    {"ABA", "ynn"},
+    {"abAB", ".nnn"},     /* one that sends for all others */
+    {"baBA", "nnnn"},
+    {"NNNnN", "yyyny"},   /* one after the other */
+    {"NNANA", "yynnn"},
+    {"A", "y"},           /* each has the slot of the one before, whose users say nothing here */
+  };
+#ifdef __linux__
+  if (!g_ringless) return;
+#endif
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  for (size_t k = 0; k < sizeof of / sizeof *of; k++) {
+    fjob j[3];
+    int raw;
+    const int64_t a = pair(io, l, &raw);
+    IS(put(raw, "0123456789", 10), 10);
+    g_comes.who = of[k][0], g_comes.at_once = of[k][1], g_comes.wrong = 0;
+    atomic_store(&g_comes.at, 0);
+    j[0] = (fjob){.f = comes_again, .io = io, .a = a, .nth = 'a'};
+    j[1] = (fjob){.f = comes_again, .io = io, .a = a, .nth = 'b'};
+    j[2] = (fjob){.f = comes_anew, .io = io, .a = a};
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i < 3; i++) fgo(&j[i]);
+    pion_aio_group_exit();
+    if (getenv("SHOW")) fprintf(stderr, "%s: %d of them wrong\n", g_comes.who, g_comes.wrong);
+    IS(g_comes.wrong, 0);
+    pion_aio_close(io, a);
+    hang_up(raw);
+  }
+  pion_aio_close(io, l);
+}
+/* Many tasks share one connection, on both sides of it: each asks over it and waits for its answer, and one more reads these and hands them out. What that
+ * costs are the calls of the system. All that many have at the same time can go in two, or in one for each, and then half to a tenth as much got done. So
+ * whoever changes when a task sends hears of it here, whatever the machine is, and `ask` and `box` of `bench/fair` tell what it makes of that in a second.
+ *
+ * At the other end there is a task for each question, as with HTTP/2 or an RPC protocol. It sends its answer itself. Or both there and here one task sends
+ * for all: they leave what they have in a list, and whoever finds that empty tells it so. Or there are as many tasks as ask, and each receives one question
+ * after the other and answers it.
+ *
+ * With one core on Linux each round takes as many calls as the one before it. With several, or on macOS, where the loopback has a thread of its own, the
+ * tasks are not always there at the same time, and a round may take a lot more than the next. But now and then one goes well, and none does where each
+ * message goes by itself. Each round has a connection of its own, since this one may not know of any other. */
+enum { ASKERS = 32, ASKED = 100, MESSAGES = 2 * ASKERS * ASKED };
+enum { BY_ITSELF, ONE_FOR_ALL, BY_TURNS, SHARINGS };
+typedef struct { lock m; char b[ASKERS]; int n; chan *some; } outbox; /* what lies there for the one that sends for all, and how it hears of that */
+static struct { int way; _Atomic int sends; chan *came[ASKERS]; outbox left[2]; fjob by[ASKERS * ASKED]; } g_ask;
+static void sends_it(fjob *j, const char *b, int n) {
+  atomic_fetch_add(&g_ask.sends, 1);
+  IS(pion_aio_send(j->io, j->a, b, n, 20000), 0);
+}
+static void says_it(fjob *j, outbox *l) { /* whose it is */
+  const char whose = (char)j->nth;
+  if (g_ask.way != ONE_FOR_ALL) { sends_it(j, &whose, 1); return; }
+  __wrap_pion_mutex_lock(&l->m);
+  const int first = !l->n;
+  l->b[l->n++] = whose;
+  __wrap_pion_mutex_unlock(&l->m);
+  if (first) IS(__wrap_pion_chan_send(l->some, 1), 1);
+}
+static void sends_for_all(fjob *j) {
+  outbox *l = &g_ask.left[j->nth];
+  char b[ASKERS];
+  int64_t v;
+  for (int all = 0, n; all < ASKERS * ASKED; all += n) {
+    IS(__wrap_pion_chan_recv(l->some, &v), 1);
+    __wrap_pion_mutex_lock(&l->m);
+    memcpy(b, l->b, (size_t)(n = l->n));
+    l->n = 0;
+    __wrap_pion_mutex_unlock(&l->m);
+    sends_it(j, b, n);
+  }
+}
+static void asks_over_it(fjob *j) {
+  int64_t v;
+  for (int i = 0; i < ASKED; i++) {
+    says_it(j, &g_ask.left[0]);
+    IS(__wrap_pion_chan_recv(j->in, &v), 1);
+  }
+}
+static void answers_it(fjob *j) { says_it(j, &g_ask.left[1]); }
+static void answers_by_turns(fjob *j) {
+  char whose;
+  for (int i = 0; i < ASKED; i++) {
+    IS(pion_aio_recv(j->io, j->a, &whose, 1, 20000), 1);
+    sends_it(j, &whose, 1);
+  }
+}
+static void reads_over_it(fjob *j) { /* the questions, or (`nth`) the answers */
+  char b[ASKERS];
+  IS(pion_aio_group_enter(j->io), 0);
+  for (int at = 0, n; at < ASKERS * ASKED; at += n) {
+    CHECK((n = pion_aio_recv(j->io, j->a, b, sizeof b, 20000)) > 0);
+    for (int i = 0; i < n; i++) {
+      const int whose = b[i];
+      if (j->nth) { IS(__wrap_pion_chan_send(g_ask.came[whose], 1), 1); continue; }
+      g_ask.by[at + i] = (fjob){.f = answers_it, .io = j->io, .a = j->a, .nth = whose};
+      fgo(&g_ask.by[at + i]);
+    }
+  }
+  pion_aio_group_exit();
+}
+static int calls_for_all(int64_t io, int64_t l, int way) {
+  int64_t end[2] = {pion_aio_connect(io, "127.0.0.1", 9, pion_aio_port(io, l), 5000), 0}, together = s_count(S_TOGETHER), parts = s_count(S_PARTS);
+  fjob j[2 * ASKERS + 3];
+  int n = 0;
+  CHECK(end[0] > 0 && (end[1] = pion_aio_accept(io, l, 5000)) > 0);
+  g_ask.way = way;
+  atomic_store(&g_ask.sends, 0);
+  j[n++] = (fjob){.f = reads_over_it, .io = io, .a = end[0], .nth = 1};
+  if (way != BY_TURNS) j[n++] = (fjob){.f = reads_over_it, .io = io, .a = end[1]};
+  for (int i = 0; i < 2; i++) {
+    g_ask.left[i] = (outbox){.m = {.mu = PTHREAD_MUTEX_INITIALIZER}, .some = CHAN(1)};
+    if (way == ONE_FOR_ALL) j[n++] = (fjob){.f = sends_for_all, .io = io, .a = end[i], .nth = i};
+  }
+  for (int i = 0; i < ASKERS && way == BY_TURNS; i++) j[n++] = (fjob){.f = answers_by_turns, .io = io, .a = end[1]};
+  for (int i = 0; i < ASKERS; i++) j[n++] = (fjob){.f = asks_over_it, .io = io, .a = end[0], .in = g_ask.came[i] = CHAN(1), .nth = i};
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < n; i++) fgo(&j[i]);
+  pion_aio_group_exit();
+  together = s_count(S_TOGETHER) - together, parts = s_count(S_PARTS) - parts;
+  for (int i = 0; i < ASKERS; i++) pion_rc_dec(g_ask.came[i]);
+  for (int i = 0; i < 2; i++) { pion_rc_dec(g_ask.left[i].some); pion_aio_close(io, end[i]); }
+  return (int)(atomic_load(&g_ask.sends) - parts + together); /* whoever was in none of these went alone */
+}
+static void test_fiber_shared(int64_t io) {
+  static const char *const way[] = {"each sends by itself", "one sends for all", "each answers by turns"};
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+#ifdef _WIN32 /* gives threads that receive at one connection at the same moment wrong bytes: some come twice, and others never */
+  const int ways = g_cores > 1 ? BY_TURNS : SHARINGS;
+#else
+  const int ways = SHARINGS;
+#endif
+  for (int k = 0; k < ways; k++) for (int round = 1, calls;; round++) {
+    calls = calls_for_all(io, l, k);
+    if (getenv("SHOW")) fprintf(stderr, "%s: %d calls of the system for %d questions and answers\n", way[k], calls, (int)MESSAGES);
+    if (calls <= MESSAGES * 3 / 8) break;
+    SAY_WHY(round == 100, "%s: %d calls of the system for %d questions and answers\n", way[k], calls, (int)MESSAGES);
+    CHECK(round < 100);
+  }
+  pion_aio_close(io, l);
+}
 /* Four that go on among 300 that all wait: few can go on, however many there are and however far apart. So there is no crew, and the
  * kernel is not asked more often than for four: once for 32 looks, of which each of these turns has two (`turn_for`, `fiber_next`). */
 static void waits_quietly(fjob *j) {
@@ -5519,6 +5782,8 @@ static void test_fibers_alone(int64_t io) {
   RUN(test_fiber_crews(io, 100000, 150, TALKS));
   RUN(test_fiber_crews(io, 100000, 150, HALVES));
   RUN(test_fiber_amid(io));
+  RUN(test_fiber_answers(io));
+  RUN(test_fiber_who_comes(io));
   RUN(test_fiber_tide(io));
 #ifdef __linux__
   if (g_ringless) RUN(test_set_seen());
@@ -5624,6 +5889,7 @@ static void test_fibers_part(int part) {
     if (!TSAN && !LINUX_HAS_IT) test_fibers_alone(io);
     if (!TSAN && !g_again) test_fibers_by_turns(io);
   } else if (part == 2) {
+    RUN(test_fiber_shared(io));
     RUN(test_fiber_channels(io));
     if (!g_again && !LINUX_HAS_IT) ALWAYS(test_chan(io));
     RUN(test_fiber_door(io));
@@ -8286,6 +8552,7 @@ static void test_cores_all_1(int64_t io) {
   RUN(test_fiber_full_ring(io));
   if (!LINUX_HAS_IT) RUN(test_fiber_times(io));
   RUN(test_fiber_time_among_busy(io));
+  RUN(test_fiber_shared(io));
   RUN(test_fiber_channels(io));
   RUN(test_fiber_cancels(io));
 #ifdef __APPLE__

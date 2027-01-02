@@ -248,7 +248,7 @@ static AWAY int32_t fiber_poll(int fd, short events, slot *of, int64_t deadline)
 
 #ifdef HELD
 /* With `g_watch_lock`: drain completions already in `old` (userspace only, no syscall) and wake all other fibers that waited in `old`
- * with `-EINTR` so they re-submit on the relief thread's new ring. Returns how many fiber operations the kernel still holds. */
+ * with `-EINTR` so they re-submit on the epoll set that replaced `old`. Returns how many fiber operations the kernel still holds. */
 static int32_t ring_drain_taken(sched *s, ring *old) {
   unsigned n = ring_ready(old);
   for (; n > 0; n--) {

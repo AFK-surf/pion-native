@@ -284,31 +284,11 @@ static void ring_cancel_all(ring *r, int32_t ops) { /* `ops`: of so many tasks. 
     }
   }
 }
-/* A clean `OF_TASKS` ring with DEFER_TASKRUN for a relief thread, with no wake_fd armed in it. */
-static int32_t ring_for_relief(ring *out) {
-  memset(out, 0, sizeof *out);
-  out->fd = -1;
-  kept *x = ring_take(OF_TASKS, ROOM(256), ROOM(8192));
-  if (x) {
-    if (x->armed) ring_cancel_all(&x->r, 0);
-    if (x->wake_fd >= 0) close(x->wake_fd);
-    if (!x->r.broken && x->r.shown) {
-      *out = x->r;
-      free(x);
-      return 0;
-    }
-    ring_close(&x->r);
-    free(x);
-  }
-  int32_t e = ring_open(out, ROOM(256), ROOM(8192), OF_TASKS);
-  if (e < 0) return e;
-  if (!out->shown) { ring_close(out); return -ENOSYS; }
-  return 0;
-}
 #endif
 
 /* What a thread with tasks of its own waits in. An epoll set, if there is no ring, is not kept: the kernel frees it at once. */
 static int32_t ring_begin(sched *s, int no_ring) {
+  s->r.fd = s->set.fd = -1;
   kept *x = no_ring ? NULL : ring_take(OF_TASKS, ROOM(256), ROOM(8192));
   if (x) {
     int wake = x->wake_fd >= 0 ? x->wake_fd : wake_new();
@@ -323,7 +303,6 @@ static int32_t ring_begin(sched *s, int no_ring) {
     free(x);
     return 0;
   }
-  s->r.fd = s->set.fd = -1;
   if ((s->wake_fd = wake_new()) < 0) return s->wake_fd;
   int32_t e = no_ring ? epoll_open(s) : ring_open(&s->r, ROOM(256), ROOM(8192), OF_TASKS);
   if (e < 0) close(s->wake_fd);

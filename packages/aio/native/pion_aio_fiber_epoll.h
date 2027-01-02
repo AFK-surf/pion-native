@@ -1,7 +1,8 @@
-/* Where the kernel gives no io_uring (a container's rules, `kernel.io_uring_disabled`), a thread with tasks of its own asks an
- * epoll set. A part of `pion_aio_fiber.h`. Which of the two it is is settled when an `Io` is opened (`io_t.no_ring`), for each
- * thread that begins with it. One that has a group of another `Io` open already keeps what it has, so there may be both kinds in
- * an `Io`, and a task goes from one to the other: how it waits goes by the thread where it is (`RINGLESS`).
+/* Where the kernel gives no io_uring (a container's rules, `kernel.io_uring_disabled`), or after a thread switches
+ * off io_uring on its first takeover or bound handoff (`helm_takes`, `helm_give`), a thread with tasks of its own asks an epoll set. A part of
+ * `pion_aio_fiber.h`. Which of the two it begins with is settled when an `Io` is opened (`io_t.no_ring`), for each thread that
+ * begins with it. One that has a group of another `Io` open already keeps what it has, and one may switch later, so
+ * there may be both kinds in an `Io`, and a task goes from one to the other: how it waits goes by the thread where it is (`RINGLESS`).
  *
  * As a kqueue, the set only says that something can be read or written now. But a descriptor stays in it, for both directions
  * (EPOLLET), so a wait costs no system call: the kernel tells once of each thing that is new, whoever waits. So a task
@@ -43,16 +44,30 @@ static void epoll_close(epoll_set *e) {
   close(e->fd);
   for (int i = 0; i < CHUNKS; i++) if (e->places[i]) munmap(e->places[i], CHUNK * sizeof(in_set));
 }
+static int epoll_new(void) {
+  int fd = epoll_create1(EPOLL_CLOEXEC);
+  if (fd < 0 && rings_give_way(errno)) fd = epoll_create1(EPOLL_CLOEXEC);
+  return fd < 0 ? -errno : fd;
+}
+/* What a thread with tasks waits for besides sockets. Opens nothing, so it may be with `g_watch_lock`. */
+static int32_t epoll_begins(int fd, const sched *s) {
+  /* Nobody reads that one: each time that it is written is told of once. No handle is 0. */
+  if (epoll_ctl(fd, EPOLL_CTL_ADD, s->wake_fd, &(struct epoll_event){.events = EPOLLIN | EPOLLET})) return -errno;
+  return s->aio.fd >= 0 ? epoll_put(fd, s->aio.fd, EPOLLIN, UD_AIO) : 0;
+}
+static int epoll_open_fd(const sched *s) {
+  int fd = epoll_new();
+  if (fd < 0) return fd;
+  int32_t e = epoll_begins(fd, s);
+  if (e < 0) { close(fd); return e; }
+  return fd;
+}
 static int32_t epoll_open(sched *s) {
   s->far = 1; /* for good, see `fiber_recv` */
-  s->set.fd = epoll_create1(EPOLL_CLOEXEC);
-  if (s->set.fd < 0 && rings_give_way(errno)) s->set.fd = epoll_create1(EPOLL_CLOEXEC);
-  if (s->set.fd < 0) return -errno;
-  /* Nobody reads that one: each time that it is written is told of once. No handle is 0. */
-  if (!epoll_ctl(s->set.fd, EPOLL_CTL_ADD, s->wake_fd, &(struct epoll_event){.events = EPOLLIN | EPOLLET})) return 0;
-  int32_t e = -errno;
-  epoll_close(&s->set);
-  return e;
+  int fd = epoll_open_fd(s);
+  if (fd < 0) return fd;
+  s->set.fd = fd;
+  return 0;
 }
 /* 1 MiB, of which only what is used takes memory. `calloc` would write to all of it, once it has given one back before. */
 static in_set *places_new(void) {

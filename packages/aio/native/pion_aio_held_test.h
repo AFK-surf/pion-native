@@ -3137,7 +3137,7 @@ void pion_aio_test_rings_back(void);
 int32_t pion_aio_test_rings_asked(void); /* so many times the kernel was asked for a ring */
 int64_t pion_aio_test_held_wait(void);
 
-/* Run `body(io, arg)` inside a hired worker thread of an explicit `Backend::Fibers` `Io` using io_uring (since `Auto` uses epoll).
+/* Run `body(io, arg)` inside a hired worker thread of an explicit `Backend::Fibers` `Io` using io_uring.
  * Tasks that land on the opener stay pinned there with normal `pion_aio_sleep` (never blocking the opener's loop) so the opener stays
  * responsive if any task is shared onto it, while `body` runs on a hired thread whose `io_uring` supports takeover. */
 typedef struct {
@@ -3416,10 +3416,14 @@ static void ring_no_fd_body(int64_t io, void *arg) {
 }
 static void test_held_ring_no_fd(void) { run_on_hired_ring(1, ring_no_fd_body, NULL); }
 
-/* Default `Auto` always picks epoll for `Fibers` on Linux so `strict` handoffs stay O(1). A batch never leaves its thread, so it has io_uring all the same. */
-static void test_held_auto_epoll(void) {
+/* Before Linux 6.1 (no DEFER_TASKRUN), `Auto` falls back to epoll for `Fibers` so takeover works; batches still use io_uring. `unlisted`: and before 6.1.7, where the kernel has it but does not say who
+ * waits in a ring. */
+static void test_held_auto_epoll(int unlisted) {
   say_tasks(NULL);
   pion_aio_test_rings_back();
+  int old = since_linux(6, 1);
+  if (old && unlisted) pion_aio_test_refuse_uring(13);
+  else if (old) pion_aio_test_old_ring(1);
   int64_t io = (pion_aio_open)(PION_AIO_AUTO, 1000, 1);
   CHECK(io > 0);
   IS(pion_aio_backend(io), PION_AIO_FIBERS);
@@ -3437,6 +3441,243 @@ static void test_held_auto_epoll(void) {
   pion_aio_group_exit();
   CHECK(pion_aio_test_took(0) > before);
   IS(pion_aio_shutdown(io), 0);
+  if (old && unlisted) pion_aio_test_refuse_uring(0);
+  else if (old) pion_aio_test_old_ring(0);
+}
+/* With hundreds of them in a second none is tried any more, and what the last one said holds (`uring_tried`): also which of the two its tasks wait with. */
+static void test_held_auto_many(int unlisted) {
+  say_tasks(NULL);
+  pion_aio_test_refuse_uring(unlisted ? 13 : 0);
+  for (int i = 0; i < 400; i++) {
+    int64_t io = (pion_aio_open)(PION_AIO_AUTO, 4, 1);
+    char why[200] = {0};
+    CHECK(io > 0);
+    pion_aio_reason(io, why, sizeof why);
+    IS(strcmp(why, unlisted ? "epoll, since io_uring cannot hand its ring over" : ""), 0);
+    IS(pion_aio_shutdown(io), 0);
+  }
+  pion_aio_test_refuse_uring(0);
+}
+
+/* On Linux 6.1.7+ (with `/proc`), `Auto` starts with io_uring for `Fibers`, and on a thread's first `helm_give` switches that thread once
+ * to epoll so subsequent bound handoffs move a single epoll descriptor in O(1) without re-submitting waiting io_uring operations. */
+typedef struct {
+  int64_t io, c, f;
+  int raw;
+  _Atomic int ready, done;
+  int mode; /* 0: first helm_give switches ring->epoll (+ O_DIRECT across switch), 1: second helm_give stays on epoll (0 rings asked),
+             * 2: no_thread rollback stays cleanly on epoll + cancels old recv, 3: epoll_open_fd EMFILE keeps io_uring then recovers */
+} auto_give_ctx;
+
+static void auto_give_direct(fjob *j) {
+  auto_give_ctx *x = (auto_give_ctx *)(uintptr_t)j->a;
+  char *w = aligned(4096), *r = aligned(4096);
+  for (int i = 0; i < 4096; i++) w[i] = (char)(i * 7 + 3);
+  int32_t e = pion_aio_write_at(x->io, x->f, 0, w, 4096);
+  if (e == 0) {
+    for (int round = 0; round < 6; round++) {
+      w[0] = (char)round;
+      IS(pion_aio_write_at(x->io, x->f, 0, w, 4096), 0);
+      memset(r, 0, 4096);
+      IS(pion_aio_read_at(x->io, x->f, 0, r, 4096), 4096);
+      CHECK(!memcmp(w, r, 4096));
+    }
+  } else CHECK(e == -EINVAL);
+  aligned_free(w);
+  aligned_free(r);
+}
+
+static void auto_give_peer(fjob *j) {
+  auto_give_ctx *x = (auto_give_ctx *)(uintptr_t)j->a;
+  atomic_store(&x->ready, 1);
+  if (x->mode == 3) {
+    while (!atomic_load(&x->done)) IS(pion_aio_sleep(x->io, 1), 0);
+    return;
+  }
+  char b1 = 0, b2 = 0;
+  IS(pion_aio_recv(x->io, x->c, &b1, 1, 5000), 1);
+  IS(b1, 'y');
+  IS(pion_aio_recv(x->io, x->c, &b2, 1, 5000), 1);
+  IS(b2, 'z');
+  atomic_store(&x->done, 1);
+}
+
+static void auto_give_bound(fjob *j) {
+  auto_give_ctx *x = (auto_give_ctx *)(uintptr_t)j->a;
+  int32_t shown = -1;
+  if (x->mode == 3) {
+    while (!atomic_load(&x->ready)) IS(pion_aio_sleep(x->io, 1), 0);
+    pion_aio_test_asks(&shown);
+    IS(shown, 1);
+    struct rlimit had;
+    CHECK(!getrlimit(RLIMIT_NOFILE, &had) && !setrlimit(RLIMIT_NOFILE, &(struct rlimit){0, had.rlim_max}));
+    int64_t me = this_thread(), g0 = pion_aio_test_took(2);
+    pion_aio_stay(1);
+    IS(pion_aio_sleep(x->io, 5), 0);
+    CHECK(this_thread() == me && pion_aio_test_took(2) == g0);
+    pion_aio_stay(-1);
+    CHECK(!setrlimit(RLIMIT_NOFILE, &had));
+    IS(pion_aio_sleep(x->io, 2), 0); /* let peer advance `switches` so `stuck` clears */
+    pion_aio_test_asks(&shown);
+    IS(shown, 1);
+    pion_aio_stay(1);
+    IS(pion_aio_sleep(x->io, 5), 0);
+    CHECK(this_thread() == me && pion_aio_test_took(2) > g0);
+    pion_aio_stay(-1);
+    IS(pion_aio_sleep(x->io, 1), 0);
+    pion_aio_test_asks(&shown);
+    IS(shown, 0);
+    atomic_store(&x->done, 1);
+    return;
+  }
+  while (!atomic_load(&x->ready)) IS(pion_aio_sleep(x->io, 1), 0);
+  IS(pion_aio_sleep(x->io, 2), 0); /* ensure peer's recv is armed */
+  pion_aio_test_asks(&shown);
+  IS(shown, x->mode == 1 ? 0 : 1);
+  if (x->mode == 2) pion_aio_test_no_thread();
+  int32_t asked0 = pion_aio_test_rings_asked();
+  int64_t me = this_thread(), g0 = pion_aio_test_took(2);
+  pion_aio_stay(1);
+  IS(pion_aio_sleep(x->io, 10), 0);
+  CHECK(this_thread() == me);
+  if (x->mode == 2) IS(pion_aio_test_took(2), g0);
+  else CHECK(pion_aio_test_took(2) > g0);
+  pion_aio_stay(-1);
+  IS(pion_aio_sleep(x->io, 1), 0); /* return to the sched thread */
+  pion_aio_test_asks(&shown);
+  IS(shown, 0);
+  if (x->mode == 1) IS(pion_aio_test_rings_asked(), asked0);
+  CHECK(put(x->raw, "y", 1) == 1);
+  IS(pion_aio_sleep(x->io, 1), 0);
+  CHECK(put(x->raw, "z", 1) == 1);
+  while (!atomic_load(&x->done)) IS(pion_aio_sleep(x->io, 1), 0);
+}
+
+static void auto_takes_once(fjob *j) {
+  int32_t shown = -1;
+  pion_aio_test_asks(&shown);
+  IS(shown, 1);
+  until_alone();
+  IS(pion_aio_sleep(j->io, 0), 0); /* returns to the sched thread, now on epoll */
+  pion_aio_test_asks(&shown);
+  IS(shown, 0);
+  int32_t asked0 = pion_aio_test_rings_asked();
+  int64_t took0 = pion_aio_test_took(0);
+  until_alone();
+  IS(pion_aio_sleep(j->io, 0), 0);
+  CHECK(pion_aio_test_took(0) > took0);
+  pion_aio_test_asks(&shown);
+  IS(shown, 0);
+  IS(pion_aio_test_rings_asked(), asked0); /* second takeover stays on epoll, no new ring */
+}
+
+static void test_held_auto_uring(void) {
+  say_tasks(NULL);
+  pion_aio_test_rings_back();
+  int64_t io = (pion_aio_open)(PION_AIO_AUTO, 1000, 1);
+  CHECK(io > 0);
+  IS(pion_aio_backend(io), PION_AIO_FIBERS);
+  char why[200] = {0};
+  pion_aio_reason(io, why, sizeof why);
+  IS(why[0], 0);
+  /* First stall takeover switches the thread once from io_uring to epoll; later takeovers stay on epoll with 0 new rings. */
+  int64_t before = pion_aio_test_took(0);
+  fjob j = {.f = auto_takes_once, .io = io};
+  IS(pion_aio_group_enter(io), 0);
+  fgo(&j);
+  pion_aio_group_exit();
+  CHECK(pion_aio_test_took(0) >= before + 2);
+  pion_aio_test_takes(0);
+  for (int mode = 0; mode <= 3; mode++) {
+    int32_t made = 0;
+    if (mode != 1) {
+      IS(pion_aio_shutdown(io), 0);
+      if (mode == 2) pion_aio_test_hands(0, &made);
+      io = (pion_aio_open)(PION_AIO_AUTO, 1000, 1);
+      CHECK(io > 0);
+    }
+    int64_t l = -1, c = -1, df = -1;
+    int raw = -1;
+    if (mode < 3) {
+      l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+      CHECK(l > 0);
+      c = pair(io, l, &raw);
+    }
+    if (mode == 0) df = pion_aio_open_file(io, g_path, (int32_t)strlen(g_path), 1, 3);
+    auto_give_ctx ctx = {.io = io, .c = c, .f = df, .raw = raw, .mode = mode};
+    fjob peer = {.f = auto_give_peer, .io = io, .a = (int64_t)(uintptr_t)&ctx};
+    fjob bound = {.f = auto_give_bound, .io = io, .a = (int64_t)(uintptr_t)&ctx};
+    fjob dio = {.f = auto_give_direct, .io = io, .a = (int64_t)(uintptr_t)&ctx};
+    IS(pion_aio_group_enter(io), 0);
+    if (df > 0) fgo(&dio);
+    fgo(&peer);
+    fgo(&bound);
+    pion_aio_group_exit();
+    IS(atomic_load(&ctx.done), 1);
+    if (mode == 2) pion_aio_test_hands(-1, &made);
+    if (df > 0) pion_aio_close(io, df);
+    if (mode < 3) {
+      pion_aio_close(io, c);
+      pion_aio_close(io, l);
+      hang_up(raw);
+    }
+  }
+  pion_aio_test_takes(1);
+  IS(pion_aio_shutdown(io), 0);
+}
+
+/* The kernel gives a receive that was woken 128 times for nothing to a thread of its own (`ring_iowq_body`). What comes then lies with the task before the ring was
+ * told, so one that is bound keeps the others meanwhile, and waits among them: its thread stays with the ring. */
+static void auto_keeps_hears(fjob *j) {
+  auto_give_ctx *x = (auto_give_ctx *)(uintptr_t)j->a;
+  char b[3] = {0};
+  for (int i = 0; i < 3; i++) IS(pion_aio_recv(x->io, x->c, &b[i], 1, 3600000), 1);
+  IS(memcmp(b, "abc", 3), 0);
+  atomic_store(&x->done, 1);
+}
+static void auto_keeps_bound(fjob *j) {
+  auto_give_ctx *x = (auto_give_ctx *)(uintptr_t)j->a;
+  uint32_t of;
+  int32_t shown = -1;
+  char b;
+  for (int n = 1, gone = 0; gone < 2; n++) {
+    SAY_WHY(n == 1000, "it was woken for nothing %d times and still waits in the ring\n", n);
+    if (!gone && n > 2) {
+      put_there(&x->raw, &x->c, 1, "x", 1);
+      IS(recv(pion_aio_test_fd(x->c), &b, 1, MSG_DONTWAIT), 1);
+    }
+    IS(pion_aio_sleep(x->io, 1), 0);
+    int32_t waits = pion_aio_test_ring_waits(&of);
+    gone = waits >= 0 && of > 1 && (uint32_t)waits + 1 == of ? gone + 1 : 0;
+  }
+  int64_t gave = pion_aio_test_took(2), left = pion_aio_test_took(3);
+  pion_aio_stay(1);
+  IS(pion_aio_sleep(x->io, 2), 0);
+  IS(pion_aio_test_took(2), gave);
+  CHECK(pion_aio_test_took(3) > left && !pion_aio_test_alone());
+  pion_aio_stay(-1);
+  pion_aio_test_asks(&shown);
+  IS(shown, 1);
+  for (int i = 0; i < 3; i++) { IS(put(x->raw, &"abc"[i], 1), 1); IS(pion_aio_sleep(x->io, 1), 0); }
+}
+static void test_held_auto_keeps(void) {
+  say_tasks(NULL);
+  int64_t io = (pion_aio_open)(PION_AIO_AUTO, 1000, 1);
+  CHECK(io > 0);
+  int64_t l = pion_aio_listen(io, "127.0.0.1", 9, 0);
+  auto_give_ctx x = {.io = io};
+  x.c = pair(io, l, &x.raw);
+  fjob j[2] = {{.f = auto_keeps_hears, .io = io, .a = (int64_t)(uintptr_t)&x}, {.f = auto_keeps_bound, .io = io, .a = (int64_t)(uintptr_t)&x}};
+  pion_aio_test_takes(0);
+  IS(pion_aio_group_enter(io), 0);
+  for (int i = 0; i < 2; i++) fgo(&j[i]);
+  pion_aio_group_exit();
+  pion_aio_test_takes(1);
+  IS(atomic_load(&x.done), 1);
+  pion_aio_close(io, x.c);
+  pion_aio_close(io, l);
+  hang_up(x.raw);
+  IS(pion_aio_shutdown(io), 0);
 }
 
 /* `O_DIRECT` reads (`io_submit`) go on across a takeover: the thread that comes watches for their answers with its own ring (guards `s->aio.armed = 0`).
@@ -3453,8 +3694,8 @@ static void ring_direct_worker(fjob *j) {
   }
   aligned_free(r);
 }
-static void ring_direct_body(int64_t io, void *arg) {
-  (void)arg;
+/* A file with a page for each of them, or -1: nothing begins a read of it without waiting. By a task. */
+static int64_t ring_direct_file(int64_t io) {
   int wfd = open(g_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
   CHECK(wfd >= 0);
   char *buf = aligned(RING_DIRECT_SZ);
@@ -3468,10 +3709,14 @@ static void ring_direct_body(int64_t io, void *arg) {
   for (int i = 0; f >= 0 && i < 100 && pion_aio_test_direct_aio() == direct0; i++)
     if (pion_aio_read_at(io, f, 0, buf, RING_DIRECT_SZ) != RING_DIRECT_SZ) break;
   aligned_free(buf);
-  if (pion_aio_test_direct_aio() == direct0) { /* a file system without `O_DIRECT`, or that begins none without waiting (`tmpfs`) */
-    if (f >= 0) pion_aio_close(io, f);
-    return;
-  }
+  if (pion_aio_test_direct_aio() != direct0) return f;
+  if (f >= 0) pion_aio_close(io, f); /* a file system without `O_DIRECT`, or that begins none without waiting (`tmpfs`) */
+  return -1;
+}
+static void ring_direct_body(int64_t io, void *arg) {
+  (void)arg;
+  int64_t f = ring_direct_file(io);
+  if (f < 0) return;
   for (int round = 0; round < 4; round++) {
     fjob w[RING_DIRECT_N];
     int64_t took0 = pion_aio_test_took(0);
@@ -3488,6 +3733,65 @@ static void ring_direct_body(int64_t io, void *arg) {
   pion_aio_close(io, f);
 }
 static void test_held_ring_direct_io(void) { run_on_hired_ring(1, ring_direct_body, NULL); }
+/* And so they do when one that is bound gives the others away, and their thread goes on with an epoll set (`epoll_open_fd`): what was begun before is told there, and what is begun after that. */
+static struct { _Atomic int64_t f, done; _Atomic int over; } g_gives_direct;
+static void gives_direct_reads(fjob *j) {
+  int64_t f;
+  while (!(f = atomic_load(&g_gives_direct.f))) IS(pion_aio_sleep(j->io, 1), 0);
+  if (f < 0) return;
+  char *r = aligned(RING_DIRECT_SZ), want = (char)(j->nth * 17 + 5);
+  while (!atomic_load(&g_gives_direct.over)) {
+    r[0] = r[RING_DIRECT_SZ - 1] = 0;
+    IS(pion_aio_read_at(j->io, f, (int64_t)j->nth * RING_DIRECT_SZ, r, RING_DIRECT_SZ), RING_DIRECT_SZ);
+    CHECK(r[0] == want && r[RING_DIRECT_SZ - 1] == want);
+    atomic_fetch_add(&g_gives_direct.done, 1);
+  }
+  aligned_free(r);
+}
+static void gives_direct_more(int64_t io) { /* they read on */
+  const int64_t had = atomic_load(&g_gives_direct.done);
+  for (int i = 0; atomic_load(&g_gives_direct.done) < had + 4 * RING_DIRECT_N; i++) {
+    CHECK(i < 20000);
+    IS(pion_aio_sleep(io, 1), 0);
+  }
+}
+static void gives_direct(fjob *j) {
+  int64_t gave = pion_aio_test_took(2), f = ring_direct_file(j->io);
+  int32_t shown = -1;
+  atomic_store(&g_gives_direct.f, f);
+  if (f < 0) return;
+  gives_direct_more(j->io);
+  pion_aio_test_asks(&shown);
+  IS(shown, 1);
+  for (int i = 0; i < 3; i++) {
+    pion_aio_stay(1);
+    IS(pion_aio_sleep(j->io, 1), 0);
+    pion_aio_stay(-1);
+    gives_direct_more(j->io);
+  }
+  CHECK(pion_aio_test_took(2) > gave);
+  pion_aio_test_asks(&shown);
+  IS(shown, 0);
+  atomic_store(&g_gives_direct.over, 1);
+}
+static void test_held_auto_direct_io(void) {
+  say_tasks(NULL);
+  pion_aio_test_takes(0); /* or the thread has changed over before that, since the system held it up */
+  for (int round = 0; round < 10; round++) { /* a thread changes over once */
+    int64_t io = (pion_aio_open)(PION_AIO_AUTO, 1000, 1);
+    CHECK(io > 0);
+    atomic_store(&g_gives_direct.f, 0);
+    atomic_store(&g_gives_direct.done, 0);
+    atomic_store(&g_gives_direct.over, 0);
+    fjob j[1 + RING_DIRECT_N];
+    IS(pion_aio_group_enter(io), 0);
+    for (int i = 0; i <= RING_DIRECT_N; i++) { j[i] = (fjob){.f = i ? gives_direct_reads : gives_direct, .io = io, .nth = i - 1}; fgo(&j[i]); }
+    pion_aio_group_exit();
+    if (atomic_load(&g_gives_direct.f) > 0) pion_aio_close(io, atomic_load(&g_gives_direct.f));
+    IS(pion_aio_shutdown(io), 0);
+  }
+  pion_aio_test_takes(1);
+}
 
 /* What the kernel says of a ring, as the library reads it: in pieces of `k` bytes, of which each `read` gives one, or for 0 from a file. */
 static int32_t waits_by(const char *text, int n, int k) {
@@ -3705,7 +4009,7 @@ static void test_held_ring_fflush(void) { run_on_hired_ring(1, ring_fflush_body,
 
 static void test_held_ring(void) {
   pion_aio_test_rings_back();
-  if (!since_linux(6, 1)) { RUN(test_held_auto_epoll()); return; } /* there nobody takes over from a thread that has a ring (`ring_all_wait`) */
+  if (!since_linux(6, 1)) { RUN(test_held_auto_epoll(0)); return; } /* there nobody takes over from a thread that has a ring (`ring_all_wait`) */
   RUN(test_held_by_name(0));
   RUN(test_held_by_name(1));
   RUN(test_held_opens());
@@ -3720,7 +4024,13 @@ static void test_held_ring(void) {
   RUN(test_held_ring_fork());
   RUN(test_held_ring_no_fd());
   RUN(test_held_ring_direct_io());
-  RUN(test_held_auto_epoll());
+  RUN(test_held_auto_epoll(0));
+  RUN(test_held_auto_epoll(1));
+  RUN(test_held_auto_many(0));
+  RUN(test_held_auto_many(1));
+  RUN(test_held_auto_uring());
+  RUN(test_held_auto_keeps());
+  RUN(test_held_auto_direct_io());
   RUN(test_held_released_in_time(1));
   RUN(test_held_asked(SLEEPS, 1));
   RUN(test_held_asked(HEARS, 1));

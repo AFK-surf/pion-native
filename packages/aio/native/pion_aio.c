@@ -596,7 +596,7 @@ typedef struct {
   cv cond;  /* a task ended, a pool thread ended, something was canceled or closed */
   int32_t live, placed; /* tasks; places kept for operations of a threads batch. `max_tasks` holds for both */
   int32_t active; /* what the groups wait for, including closures still being let go of */
-  int32_t no_ring; /* fibers: whoever begins with it gets an epoll set. 1: the kernel gives it no io_uring, 2: only its batches use one (`Auto`); never changes */
+  int32_t no_ring; /* fibers: whoever begins with it gets an epoll set. 1: the kernel gives it no io_uring, 2: only its batches use one (`Auto` before Linux 6.1.7, or without `/proc`); never changes */
   int32_t strict; /* fibers: they run on hired threads alone, and nobody waits for long there who is bound to one, see `pion_aio_held.h` */
   uint32_t look; /* of the pool, and here since there was room: so many times one looked whom of its threads something holds up. See `pool_minds` */
   group *groups;
@@ -742,6 +742,7 @@ typedef struct {
   int32_t tells; /* whether something lies behind what was received */
   int32_t few;   /* that it moves only some 20 operations when asked, see `uring_step` */
   int32_t lends; /* that a standing receive gains by buffers it was lent, see `lent_open` */
+  int32_t defer; /* that the kernel accepted DEFER_TASKRUN (Linux 6.1+), so `OF_TASKS` can hand its ring over */
   int32_t broken; /* why it takes no more operations; for good, only the close of its batch asks it again (`uring_again`) */
   int32_t use;    /* as `ring_open` was asked, whatever the kernel knew of that */
   uint32_t named; /* so many requests of batches it was given, see `name_of` */
@@ -3044,6 +3045,7 @@ static int32_t ring_try(ring *r, unsigned entries, unsigned completions, int use
   if (r->fd < 0) return -errno;
   r->few = (p.features & FEAT_RW_ATTR) != 0;
   r->lends = (p.features & FEAT_MIN_TIMEOUT) != 0;
+  r->defer = (p.flags & IORING_SETUP_DEFER_TASKRUN) != 0;
   if ((p.features & need) != need) { ring_shut(r); return -ENOSYS; }
   size_t sq = p.sq_off.array + p.sq_entries * sizeof(unsigned), cq = p.cq_off.cqes + p.cq_entries * sizeof *r->cqes;
   r->map_len = sq > cq ? sq : cq;
@@ -3498,10 +3500,43 @@ static int32_t uring_step(batch *b, int64_t deadline) {
   return r->broken;
 }
 
+/* So many operations wait by what the `fdinfo` of a ring says, from `fd` to its end; -1: not all of that could be read. It comes in parts, and a
+ * line that begins in one may go on in the next. Never by stdio: this happens with `g_watch_lock`, and `fopen` waits for the lock of the list of all
+ * streams, which a held task has that is in the middle of `fflush(NULL)`. */
+static int32_t waits_listed(int fd) {
+  char part[4096], line[9]; /* how that line begins, as much as is asked for */
+  size_t at = 0;
+  int32_t n = 0;
+  ssize_t got;
+  for (int in = 0; (got = read(fd, part, sizeof part)) > 0;)
+    for (ssize_t i = 0; i < got; i++) {
+      if (part[i] != '\n') {
+        if (at < sizeof line) line[at] = part[i];
+        at++;
+        continue;
+      }
+      if (at > 5 && !memcmp(line, "  op=", 5)) n += in;
+      else in = at == 9 && !memcmp(line, "PollList:", 9);
+      at = 0;
+    }
+  return got ? -1 : n;
+}
+static int32_t ring_waits(const ring *r) {
+  if (atomic_load(&g_refuse_uring) == 13) return 0;
+  char path[48];
+  snprintf(path, sizeof path, "/proc/thread-self/fdinfo/%d", r->fd);
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return -1;
+  int32_t n = waits_listed(fd);
+  close(fd);
+  return n;
+}
+
 /* Whether io_uring really works here: a container may allow the setup and refuse the rest. */
-static int32_t uring_works(char *why, size_t cap) {
+static int32_t uring_works(char *why, size_t cap, int *can_take) {
   static const uint8_t used[] = {IORING_OP_ACCEPT, IORING_OP_CONNECT, IORING_OP_RECV, IORING_OP_SEND, IORING_OP_READ,
                                  IORING_OP_WRITE, IORING_OP_FSYNC, IORING_OP_POLL_ADD, IORING_OP_ASYNC_CANCEL};
+  if (can_take) *can_take = 0;
   ring r;
   int32_t e = ring_open(&r, 4, 8, OF_BATCH);
   if (e < 0) { snprintf(why, cap, "io_uring_setup: %s", strerror(-e)); return e; }
@@ -3538,6 +3573,14 @@ static int32_t uring_works(char *why, size_t cap) {
     }
     if (!e) { int32_t res = r.cqes[*r.cq_head & r.cq_mask].res; e = res < 0 ? res : res == 1 && got == 'x' ? 0 : -EIO; }
     if (e < 0) snprintf(why, cap, "io_uring_enter: %s", strerror(-e));
+  }
+  /* Takeover also requires `/proc/thread-self/fdinfo` to list waiting ops (`PollList:`, Linux 6.1.7+ with `/proc`). */
+  if (!e && can_take && r.defer) {
+    struct io_uring_sqe *pq = ring_sqe(&r);
+    pq->opcode = IORING_OP_POLL_ADD;
+    pq->fd = sv[0];
+    pq->poll32_events = POLLIN;
+    *can_take = !ring_enter(&r, 0, -1, 0) && ring_waits(&r) == 1;
   }
   ring_close(&r); /* before `got` goes away */
   if (sv[0] >= 0) { close(sv[0]); close(sv[1]); }
@@ -3905,16 +3948,22 @@ static int slots_find(void) { return 0; }
 
 #ifdef __linux__
 /* For each `Io`, since what is allowed may change; but with hundreds of them in a second it is as when it worked last. */
-static int32_t uring_tried(char *why, size_t cap) {
+static int32_t uring_tried(char *why, size_t cap, int *can_take) {
   hear_forks();
 #ifdef FIBERS
-  static _Atomic int32_t works;
-  if (!ring_to_try() && atomic_load(&works)) return 0;
-  int32_t e = uring_works(why, cap);
-  atomic_store(&works, !e);
+  static _Atomic int32_t works; /* 0: no/untested, 1: works without `shown`, 2: works with `shown` (DEFER_TASKRUN) */
+  if (!ring_to_try()) {
+    int32_t w = atomic_load(&works);
+    if (w) { if (can_take) *can_take = w == 2; return 0; }
+  }
+  int take = 0;
+  int32_t e = uring_works(why, cap, &take);
+  atomic_store(&works, e ? 0 : 1 + take);
+  if (can_take) *can_take = take;
   return e;
 #else
-  return uring_works(why, cap);
+  if (can_take) *can_take = 0;
+  return uring_works(why, cap, NULL);
 #endif
 }
 /* The ring of a batch, and what wakes it. */
@@ -4063,11 +4112,12 @@ int64_t pion_aio_open(int32_t backend, int32_t tasks, int32_t cores) {
 #ifdef __linux__
   if (backend == PION_AIO_AUTO || backend == PION_AIO_URING || backend == PION_AIO_FIBERS) {
     char no[80] = "";
-    e = uring_tried(no, sizeof no);
+    int can_take = 0;
+    e = uring_tried(no, sizeof no, &can_take);
     if (e < 0 && backend == PION_AIO_URING) return e;
     no_ring = e < 0;
 #ifdef HELD
-    if (!no_ring && by_auto && backend == PION_AIO_FIBERS) {
+    if (!no_ring && by_auto && backend == PION_AIO_FIBERS && !can_take) {
       no_ring = 2; /* its tasks alone: a batch never leaves its thread */
       snprintf(no, sizeof no, "io_uring cannot hand its ring over");
     }
@@ -4102,7 +4152,7 @@ int32_t pion_aio_why_not(int32_t backend, void *out, int32_t cap) {
   const char *says = is_backend(backend) ? backend_lacks(backend) : "it cannot be opened by its name";
 #ifdef __linux__
   char why[96] = "";
-  if (!*says && backend == PION_AIO_URING && uring_tried(why, sizeof why) < 0) says = why;
+  if (!*says && backend == PION_AIO_URING && uring_tried(why, sizeof why, NULL) < 0) says = why;
 #endif
   int32_t n = (int32_t)strlen(says);
   if (n > cap) n = cap < 0 ? 0 : cap;

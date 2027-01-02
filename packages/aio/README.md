@@ -6,7 +6,7 @@ One interface for sockets, files and tasks, with exchangeable implementations, a
 ([compared here](ZIG.zh.md), in Chinese). A program takes
 an `Io` and never asks how it works.
 
-**On Linux and macOS, `Auto` runs tasks as [`Fibers`](#fibers) by default** (they wait with epoll on Linux and with a kqueue on macOS),
+**On Linux and macOS, `Auto` runs tasks as [`Fibers`](#fibers) by default** (they wait with io_uring on Linux 6.1.7+ with `/proc`, epoll on older Linux or where io_uring is refused, and a kqueue on macOS),
 so ordinary calls (`io.recv(c, buf)`) and tasks share the available cores without blocking a thread per task. A [`Batch`](#batch) goes by io_uring on Linux as before.
 On Windows, iOS, and where `Fibers` cannot run (or with `PION_AIO_TASKS=threads`), `Uring`, `Epoll`, `Kqueue` and `Iocp`
 drive [`Batch`](#batch) alone: ordinary calls block their thread and each task is a thread.
@@ -600,9 +600,9 @@ you get: a bound on how long one task can hold up the others, or the most that a
 | | `Auto` | `backend=aio::Backend::Fibers` |
 | --- | --- | --- |
 | Who runs the tasks | Other threads. The one that opened the `group` only waits for them | That one as well. With `cores=1` it is the only one |
-| A task computes for long, or sleeps in a C library | The others there go on after [some 40 ms](#a-task-that-keeps-its-thread) | **No bound** on the thread that opened the `group`: the others there wait until it is through, and with `cores=1` that is everybody. On the other threads they go on after some 40 ms (with io_uring only from Linux 6.1.7 on) |
+| A task computes for long, or sleeps in a C library | The others there go on after [some 40 ms](#a-task-that-keeps-its-thread) (on Linux with io_uring, the first time takes a free file descriptor, for an epoll set) | **No bound** on the thread that opened the `group`: the others there wait until it is through, and with `cores=1` that is everybody. On the other threads they go on after some 40 ms (with io_uring only from Linux 6.1.7 on) |
 | Thousands of busy connections on one core | All take turns in order | They go on [in groups](#many-busy-connections-on-one-core): more answers a second, and the slowest of them later |
-| What tasks wait with on Linux | epoll | io_uring, or epoll where that is refused |
+| What tasks wait with on Linux | io_uring on Linux 6.1.7+ (with `/proc`), epoll otherwise | io_uring, or epoll where that is refused |
 | Speed | On one core [less](#against-zio), above all where tasks talk to each other or many begin at once | The most on one core |
 
 So leave it at `Auto` as long as you do not know how long each of your tasks computes. Name `Fibers` where every task soon waits again, or calls
@@ -684,22 +684,24 @@ io_uring on Linux 6.1.7 and later) and on macOS since 0.14.1, and on Windows sin
   the processors it may run on, it has from the one that opened a group while no other was open. On Windows it has what every new thread
   has there: normal priority, and all processors that the program may use.
 - Where `Auto` took `Fibers` (the default on Linux and macOS; see [`PION_AIO_TASKS`](#pion_aio_tasks)) this holds for every task. So whoever opens a group there runs none of
-  its tasks but only waits for them, and one thread more is started. On Linux those tasks wait with epoll, so that
-  handing a thread over when a task waits with a `Mutex`, a `Batch` or `aio::on_one_thread` moves one descriptor instead of every waiting task.
-  A batch never leaves its thread, so it has io_uring all the same where the kernel gives it.
+  its tasks but only waits for them, and one thread more is started. On Linux 6.1.7+ (with `/proc`) those tasks begin with io_uring; the first time a
+  thread is taken over or hands off its others because a task waits with a `Mutex`, an open `Batch` or `aio::on_one_thread`, that thread switches to
+  epoll for good (paying the ring-drain cost below at most once) so every later takeover or bound handoff moves one descriptor instead of every
+  waiting task. While a thread is on io_uring, switching it to epoll needs one free descriptor (if the process is out of descriptors, other tasks wait until the held one returns or a descriptor frees up, as below). Before Linux 6.1.7 or without `/proc` they start on epoll while batches keep io_uring where the kernel gives it.
 - Where a program asks for `Fibers` by name, the thread that opened the group runs tasks as well, and nobody takes those over. With
   `cores=1` that is all of them. Else it holds for the other threads, but not while one of the others there waits with a `Mutex`,
   an open `Batch` or `aio::on_one_thread`, since that one cannot leave.
 - With io_uring, the held thread keeps its old ring until it comes back to the library or ends. A TCP connection closed meanwhile
   that had an operation in that ring still shuts down at once so its peer sees EOF, while a closed UDP socket's port stays in use
-  until that thread comes back. Taking over a thread with 10,000 waiting connections costs some 25 to 30 ms of processor time with
-  io_uring (against about 1 ms with epoll), since each waiting operation is re-submitted on the new ring and canceled on the old one.
+  until that thread comes back. The first takeover or bound handoff on a thread with 10,000 waiting connections switches it from
+  io_uring to epoll, costing some 15 to 30 ms of processor time once while each waiting operation is moved off the old ring and
+  canceled there; every later takeover on that thread moves the epoll descriptor alone (under 1 ms).
   The kernel has a receive or send done by a thread of its own (`iou-wrk`) once it was woken 128 times for nothing, or when there is
   no memory to wait with. While one of the held thread's is there nobody takes over, and the others wait until that thread comes
   back (since 0.14.3). To see that, the other thread reads in `/proc` what still waits in that ring. When it cannot, since `/proc` is
   not there or the program has no descriptor left, nobody takes over either.
-- Meanwhile such a task has a thread for itself, as with `Threads`. If the system has none left, or with io_uring no descriptor for the
-  ring of that thread, the others go on waiting, and a line on stderr says so. For those who wait 40 ms are a long time all the same: what
+- Meanwhile such a task has a thread for itself, as with `Threads`. If the system has none left, or the program has no descriptor left for the
+  epoll set that a thread with io_uring goes over to, the others go on waiting, and a line on stderr says so. For those who wait 40 ms are a long time all the same: what
   may take that long still belongs into `io.blocking`.
 
 ### `Fibers` on Windows
@@ -852,7 +854,7 @@ rounds on each. A number is the middle one of the machines, and everything stays
 The same echo server each time:
 
 - **By hand**: a loop over epoll in C that shares one buffer among all connections.
-- **`Auto`**: an `Io` that asks for nothing. Its tasks are `Fibers` on threads of the library and wait with epoll.
+- **`Auto`**: an `Io` that asks for nothing. In 0.15.10, its tasks were `Fibers` on threads of the library and waited with epoll (on Linux 6.1.7+ with `/proc`, they now start with io_uring).
 - **`Fibers`**: asked for by name. The tasks wait with io_uring, and the thread that opened the group runs them, too. [Nothing bounds](#auto-or-fibers-by-name) there how long
   one of them can hold up the others.
 - **`Threads`**: a thread for each task. **`Batch`**: one thread without tasks, with `recv` and `Uring`.
@@ -1108,8 +1110,8 @@ on every one:
 - **With four cores `Fibers` start tasks and pass on messages faster than zio**, in all rows but two tasks that talk to each other, where it depends on the processor. With one core zio is
   ahead where tasks do nothing and each gives a Future.
 - **Over the network the four are close together**, from 13% less to 16% more.
-- **With four cores `Auto` is ahead of zio in the same rows, and level with it over the network. With one core it is behind in half of the rows** ([the numbers](bench/zio/README.md#with-auto)),
-  since another thread has to run its tasks there and they wait with epoll: 10,000 tasks that do nothing take 2.3 to 3.1 times as long, 1000 that send to one pass on 32 to 39% less, 1000
+- **With four cores `Auto` is ahead of zio in the same rows, and level with it over the network. With one core in 0.15.10 it was behind in half of the rows** ([the numbers](bench/zio/README.md#with-auto)),
+  since another thread has to run its tasks there and in 0.15.10 they waited with epoll: 10,000 tasks that do nothing take 2.3 to 3.1 times as long, 1000 that send to one pass on 32 to 39% less, 1000
   connections get up to 29% less done and HTTP 6 to 9%.
 - **`concurrent` gives a Future that somebody may wait for, `start` does not.** Nor do the tasks of `zio` and Go, so the rows with `start` hold against these two, and those with
   `concurrent` against Tokio.
@@ -1162,8 +1164,9 @@ Order, speed and what overtakes what differ everywhere. A program that needs two
 with `start`, `concurrent` or a batch.
 
 On Linux `Fibers` is like `Uring` here, or like `Epoll` where the kernel or a container refuses io_uring. `info()` tells: then the
-reason is `epoll, since io_uring_setup: Operation not permitted`. Where `Auto` took `Fibers` it is
-`epoll, since io_uring cannot hand its ring over`: its tasks wait with epoll, and its batches are like those of `Uring`.
+reason is `epoll, since io_uring_setup: Operation not permitted`. Where `Auto` took `Fibers` on Linux 6.1.7+ (with `/proc`) it uses io_uring as well
+(with an empty `reason`); before Linux 6.1.7 or without `/proc` the reason is `epoll, since io_uring cannot hand its ring over`: its tasks wait with epoll,
+and its batches are like those of `Uring`.
 Tasks do the same with both, except:
 
 - With epoll, while other tasks keep a thread busy, what comes from the network is seen up to 10 µs later.
@@ -1212,8 +1215,10 @@ called `shutdown` on the `Io` it runs in.
 
 ## Which one runs
 
-On Linux and macOS, `Auto` takes [`Fibers`](#fibers) by default where the program can have them (on Linux its tasks wait with epoll, so
-that [thread takeover](#a-task-that-keeps-its-thread) stays O(1), and its batches have io_uring where it works; on macOS both go by a kqueue). Where `Fibers` or takeover is unavailable
+On Linux and macOS, `Auto` takes [`Fibers`](#fibers) by default where the program can have them (on Linux 6.1.7+ with `/proc`,
+its tasks start with io_uring and switch once to epoll on their first [thread takeover](#a-task-that-keeps-its-thread) or bound
+handoff so later handoffs stay O(1); before 6.1.7, without `/proc`, or where io_uring is refused, its tasks wait with epoll while
+its batches keep io_uring where it works; on macOS both go by a kqueue). Where `Fibers` or takeover is unavailable
 (or with `PION_AIO_TASKS=threads`), `Auto` falls back to one thread per task: on Linux it tries io_uring with a real operation
 and takes epoll where the kernel or a container refuses it (many containers do: the seccomp rules of Docker and others leave
 io_uring out), and on macOS it takes `Kqueue`. On Windows `Auto` takes `Iocp` ([why not `Fibers`](#fibers-on-windows)), and on iOS `Kqueue`. `io.info()` tells which
@@ -1234,7 +1239,7 @@ PION_AIO_TASKS=threads ./server
 
 | `PION_AIO_TASKS` | What `Auto` takes | How `io.info().reason` begins |
 | --- | --- | --- |
-| unset or empty | `Fibers` on Linux and macOS where available (else threads, silently); `Iocp` on Windows, `Kqueue` on iOS | `epoll, since ...` on Linux, empty on macOS/Windows/iOS, or why `Fibers` fell back |
+| unset or empty | `Fibers` on Linux and macOS where available (else threads, silently); `Iocp` on Windows, `Kqueue` on iOS | empty on Linux 6.1.7+ with `/proc` (`epoll, since ...` when falling back to epoll), empty on macOS/Windows/iOS, or why `Fibers` fell back |
 | `fibers` | `Fibers`. By default it uses all available cores. Pass `cores=1` for one core | `PION_AIO_TASKS=fibers` |
 | `fibers`, and this program cannot have them | threads (`Uring`/`Epoll`/`Kqueue`/`Iocp`) | `PION_AIO_TASKS=fibers, but`, then why |
 | `threads` | threads (`Uring`/`Epoll`/`Kqueue`/`Iocp`) | `PION_AIO_TASKS=threads` |
@@ -1245,7 +1250,8 @@ PION_AIO_TASKS=threads ./server
 - `Auto` takes `Fibers` only where another thread can go on with the others when one task
   [keeps its thread](#a-task-that-keeps-its-thread). On Linux that needs the call `membarrier`, of Linux 4.14, which a container may refuse.
   On Linux and Windows it needs a processor that runs the program itself: a container for amd64 on an arm64 machine has an emulator for that (QEMU, Rosetta),
-  and so has Windows on Arm for a program for x86-64. And on Linux its tasks wait with epoll, so handing a thread over costs one descriptor rather than every waiting task.
+  and so has Windows on Arm for a program for x86-64. On Linux 6.1.7+ with `/proc`, a thread's tasks begin with io_uring and switch
+  once to epoll on its first takeover or bound handoff so later handoffs move one descriptor rather than every waiting task.
 - `open` never fails for it. When `PION_AIO_TASKS` is unset or empty and `Fibers` falls back on Linux or macOS, `io.info().reason` records why without writing to stderr. In the third and the last row one line on stderr tells what runs instead, once in a process:
 
 ```text

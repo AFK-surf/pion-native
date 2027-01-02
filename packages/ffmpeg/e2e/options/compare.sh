@@ -32,6 +32,7 @@ printf '1\n00:00:00,500 --> 00:00:02,000\nHello there\n\n2\n00:00:02,500 --> 00:
 $q $film $tone -c:v mpeg2video -b:v 3M -c:a mp2 -ac 2 -program title=One:program_num=7:st=0:st=1 -output_ts_offset 10 in/clock.ts &
 $q -f lavfi -i testsrc2=s=320x180:r=30:d=1 -pix_fmt yuv420p10le -c:v libx265 -color_primaries bt2020 -color_trc smpte2084 -colorspace bt2020nc \
   -x265-params "log-level=error:hdr10=1:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,50):max-cll=1000,400" in/hdr.mkv &
+$q $film -c:v libx264 -timecode 01:00:00:00 in/data.mov &
 printf 'not really a font' >in/font.ttf
 printf hflip >in/graph.txt
 printf ';FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1500\ntitle=One\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=1500\nEND=4000\ntitle=Two\n' >in/parts.txt

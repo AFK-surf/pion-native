@@ -14797,6 +14797,7 @@ static const test_t TESTS[] = {
     {test_attachments, "attachments", ONE_THREAD},
     {test_timecode, "timecode", ONE_THREAD},
     {test_streams_outlet, "streams outlet", ONE_THREAD},
+    {test_remux_data, "remux data streams", 0},
 #if !WITH_TSAN
     {test_codec_tags, "codec tags", ONE_THREAD},
 #endif

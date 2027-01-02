@@ -52,6 +52,7 @@ pub fn remux_keep_cut(
   codec_tags : Array[(String, String)] = [],
   attachments : Array[Attachment] = [],
   options : Array[(String, String)] = [],
+  copy_unknown : Bool = false,
   rotation : Option[Int] = None,
   mirrored : Option[Bool] = None,
 ) -> Result[Remuxed, FfmpegError] {
@@ -69,6 +70,7 @@ pub fn remux_keep_cut(
     attachments=attachments,
     options=options,
     keep_cut=true,
+    copy_unknown=copy_unknown,
     rotation=rotation,
     mirrored=mirrored,
   )?

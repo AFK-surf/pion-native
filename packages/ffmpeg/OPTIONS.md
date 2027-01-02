@@ -53,11 +53,11 @@ The lines are pieces of [one program](e2e/options/src/main.pion), each with its 
 | `-vn` | No pictures | `ffmpeg::transcode("in.mp4", "out.m4a", map=["0:a"])` | yes, compared |
 | `-an` | No sound | `ffmpeg::transcode("in.mp4", "out.mp4", map=["0:v"])` | yes, compared |
 | `-sn` | No subtitles | Name what you do want: `map=["0:v", "0:a:0"]` | yes, compared |
-| `-dn` | No other data | They never go along | not needed |
-| `-ignore_unknown` | Passes over streams of an unknown kind | They are always passed over | not needed |
-| `-copy_unknown` | Copies streams of an unknown kind | Streams of other data are never copied | not yet (not planned) |
-| `-dcodec` | `-c` for streams of other data | As `-copy_unknown`; [`PacketReader`](API.md#packetreader) reads their bytes | not yet (not planned) |
-| `-dframes` | `-frames` for streams of other data | As `-copy_unknown` | not yet (not planned) |
+| `-dn` | No other data | They never go along unless `copy_unknown=true` or named in [`Streams::Only`](API.md#streams) | not needed |
+| `-ignore_unknown` | Passes over streams of an unknown kind | They are passed over unless `copy_unknown=true` | not needed |
+| `-copy_unknown` | Copies streams of an unknown kind | `ffmpeg::remux("out.mov", [ffmpeg::clip("data.mov")], copy_unknown=true)` (or `streams=ffmpeg::Streams::Only([0, 1])` for a named stream) | yes, compared |
+| `-dcodec` | `-c` for streams of other data | Copy as `-copy_unknown` (`copy_unknown=true` or `streams=ffmpeg::Streams::Only([0, 1])` in [`remux`](API.md#remux)); [`PacketReader`](API.md#packetreader) reads their bytes | yes, compared |
+| `-dframes` | `-frames` for streams of other data | `ffmpeg::Clip::{ ..ffmpeg::clip("data.mov"), end_us: Some(1000000L) }` with `copy_unknown=true` in [`remux`](API.md#remux) (by time, not a packet count) | yes |
 | `-discard` | Has the demuxer or decoder leave out frames, such as all but keyframes | Only for a [`Reader`](API.md#readerset_video_discard), and only pictures that no other needs | not yet (not planned) |
 | `-program` | Makes a program (channel) of a transport stream | All streams go into one | not yet (not planned) |
 | `-stream_group` from 7.1 | Makes a group of streams (tiles of a picture, layers of sound) | For HEIF tiles and IAMF alone | not yet (not planned) |

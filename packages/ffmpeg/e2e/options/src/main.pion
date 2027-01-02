@@ -298,6 +298,14 @@ fn run(world : World, option : String) -> Result[Unit, ffmpeg::FfmpegError] {
     "-an" => ffmpeg::transcode("in.mp4", "out.mp4", map=["0:v"])?
     // -sn: ffmpeg -i two.mkv -sn out.mkv
     "-sn" => ffmpeg::transcode("two.mkv", "out.mkv", map=["0:v", "0:a:0"])?
+    // -copy_unknown: ffmpeg -i data.mov -map 0 -c copy -copy_unknown out.mov
+    "-copy_unknown" => {
+      let _ = ffmpeg::remux("out.mov", [ffmpeg::clip("data.mov")], copy_unknown=true)?
+    }
+    // -dcodec: ffmpeg -i data.mov -map 0:0 -map 0:1 -c:v copy -dcodec copy -copy_unknown out.mov
+    "-dcodec" => {
+      let _ = ffmpeg::remux("out.mov", [ffmpeg::clip("data.mov")], streams=ffmpeg::Streams::Only([0, 1]))?
+    }
     // -timecode: ffmpeg -i in.mp4 -timecode 01:00:00:00 out.mov
     "-timecode" => {
       let start = ffmpeg::Metadata::{ ..ffmpeg::metadata(), tags: [("timecode", "01:00:00:00")] }
@@ -571,7 +579,14 @@ fn others(world : World) -> Result[Unit, ffmpeg::FfmpegError] {
   let cues = ffmpeg::read_subtitles(ffmpeg::Source::File("two.mkv"))?
   let subtitles = ffmpeg::SubtitlesConfig::{ ..ffmpeg::subtitles_config(cues), encoder: "webvtt" }
   let config = ffmpeg::WriterConfig::{ ..ffmpeg::writer_config(), subtitles: [subtitles] }
-  ffmpeg::Writer::open("titles.vtt", config)?.finish()
+  ffmpeg::Writer::open("titles.vtt", config)?.finish()?
+  let _ = ffmpeg::remux("only_data.mov", [ffmpeg::clip("data.mov")], streams=ffmpeg::Streams::Only([0, 1]))?
+  let _ = ffmpeg::remux(
+    "short_data.mov",
+    [ffmpeg::Clip::{ ..ffmpeg::clip("data.mov"), end_us: Some(1000000L) }],
+    copy_unknown=true,
+  )?
+  Ok(())
 }
 
 /// `1.500000`, as `ffprobe` writes a time.

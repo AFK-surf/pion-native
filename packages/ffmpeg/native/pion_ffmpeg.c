@@ -13854,8 +13854,9 @@ typedef struct remux {
     clip_t *clips;
     int n_clips;
     int header, header_open, over, complete;
-    int keep_cut;    // an input that breaks off is copied as far as it goes
-    int was_cut;     // there was one
+    int keep_cut;     // an input that breaks off is copied as far as it goes
+    int copy_unknown; // with COPY_ALL, also copy data/unknown streams the container accepts
+    int was_cut;      // there was one
     int own;         // the caller says what the file says of itself, not the inputs
     bsf_rules_t *bsf;
     extras_t *extras; // what goes in behind the tracks
@@ -14895,6 +14896,18 @@ int64_t pion_ffmpeg_remux_open(const char *path, int64_t path_len, const char *f
                                                      : remux_new(path, NULL, format, format_len, which, only, n_only, flags);
 }
 
+int32_t pion_ffmpeg_remux_copy_unknown(int64_t h) {
+    pion_ffmpeg_slot_t *s = acquire(h, PION_FFMPEG_SLOT_REMUX);
+    if (s == NULL) {
+        return PION_FFMPEG_E_BAD_HANDLE;
+    }
+    remux_t *m = s->obj;
+    int32_t st = m->over || m->header || m->n_clips > 0 || m->lanes != NULL ? PION_FFMPEG_E_STATE : 0;
+    m->copy_unknown |= st == 0;
+    release(s);
+    return st;
+}
+
 int32_t pion_ffmpeg_remux_options(int64_t h, const char *text, int64_t text_len) {
     if (!is_text(text, text_len)) {
         return PION_FFMPEG_E_BAD_ARG;
@@ -15033,6 +15046,48 @@ static int32_t add_lane(remux_t *m, const reader_t *r, int index, bsf_chain_t **
     return rc < 0 ? status_of(rc) : 0;
 }
 
+static int is_data_type(enum AVMediaType type) {
+    return type == AVMEDIA_TYPE_DATA || type == AVMEDIA_TYPE_UNKNOWN;
+}
+
+static int is_fourcc(unsigned int tag) {
+    for (int i = 0; i < 4; i++) {
+        unsigned int c = (tag >> (8 * i)) & 0xFFu;
+        if (c < 0x20u || c > 0x7Eu) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// Whether a container takes a data or unknown stream of this codec and tag: 1, 0.
+static int takes_data(const AVOutputFormat *of, const AVStream *st, enum AVCodecID id) {
+    if (av_match_name("mpegts", of->name)) {
+        return 1;
+    }
+    if (st->codecpar->codec_type == AVMEDIA_TYPE_UNKNOWN) {
+        return 0;
+    }
+    int takes = avformat_query_codec(of, id, FF_COMPLIANCE_NORMAL);
+    if (av_match_name("mp4", of->name)) {
+        return takes > 0 || id == AV_CODEC_ID_BIN_DATA || id == AV_CODEC_ID_TIMED_ID3;
+    }
+    if (av_match_name("mov", of->name)) {
+        if (takes > 0 || id == AV_CODEC_ID_TIMED_ID3) {
+            return 1;
+        }
+        unsigned int tag = st->codecpar->codec_tag;
+        if (id == AV_CODEC_ID_BIN_DATA) {
+            return is_fourcc(tag);
+        }
+        return id == AV_CODEC_ID_NONE && tag == MKTAG('t', 'm', 'c', 'd');
+    }
+    if (av_match_name("nut", of->name)) {
+        return is_fourcc(st->codecpar->codec_tag);
+    }
+    return takes > 0;
+}
+
 // Whether a container takes pictures, sound or subtitles of this codec: 1, 0.
 static int takes_codec(const AVOutputFormat *of, enum AVMediaType type, enum AVCodecID id) {
     int takes = avformat_query_codec(of, id, FF_COMPLIANCE_NORMAL); // below 0: it does not know
@@ -15055,6 +15110,9 @@ static int container_takes(const remux_t *m, const AVStream *st, const bsf_chain
                (place == COVER_PACKET ||
                 (place == COVER_ATTACHMENT && (id == AV_CODEC_ID_MJPEG || id == AV_CODEC_ID_PNG)));
     }
+    if (is_data_type(st->codecpar->codec_type)) {
+        return takes_data(of, st, bsf_codec(bsf, st));
+    }
     return takes_codec(of, st->codecpar->codec_type, bsf_codec(bsf, st));
 }
 
@@ -15075,6 +15133,7 @@ static int32_t choose_streams(remux_t *m, const reader_t *r) {
         const AVStream *st = r->fmt->streams[i];
         enum AVMediaType type = st->codecpar->codec_type;
         int main_type = type == AVMEDIA_TYPE_VIDEO || type == AVMEDIA_TYPE_AUDIO;
+        int data_type = is_data_type(type);
         int must = main_type && !is_cover(st);
         int want = 0;
         for (int k = 0; k < m->n_only; k++) {
@@ -15084,7 +15143,7 @@ static int32_t choose_streams(remux_t *m, const reader_t *r) {
         case PION_FFMPEG_COPY_ONLY: must = want; break;
         case PION_FFMPEG_COPY_VIDEO: want = type == AVMEDIA_TYPE_VIDEO; break;
         case PION_FFMPEG_COPY_AUDIO: want = type == AVMEDIA_TYPE_AUDIO || is_cover(st); break;
-        default: want = main_type || type == AVMEDIA_TYPE_SUBTITLE; break;
+        default: want = main_type || type == AVMEDIA_TYPE_SUBTITLE || (m->copy_unknown && data_type); break;
         }
         if (!want || (m->own && is_cover(st) && m->which != PION_FFMPEG_COPY_ONLY)) {
             continue;
@@ -15097,7 +15156,7 @@ static int32_t choose_streams(remux_t *m, const reader_t *r) {
             continue;
         }
         bsf_chain_t *bsf = NULL;
-        int32_t rc = main_type || type == AVMEDIA_TYPE_SUBTITLE ? bsf_for(m, st, &bsf) : PION_FFMPEG_E_CONTAINER;
+        int32_t rc = main_type || type == AVMEDIA_TYPE_SUBTITLE || data_type ? bsf_for(m, st, &bsf) : PION_FFMPEG_E_CONTAINER;
         if (rc == 0) {
             rc = container_takes(m, st, bsf) ? add_lane(m, r, i, &bsf) : PION_FFMPEG_E_CONTAINER;
         }
@@ -15113,8 +15172,10 @@ static int32_t choose_streams(remux_t *m, const reader_t *r) {
     if (media == 0) {
         return PION_FFMPEG_E_NO_STREAM;
     }
-    static const enum AVMediaType order[] = {AVMEDIA_TYPE_VIDEO, AVMEDIA_TYPE_AUDIO, AVMEDIA_TYPE_SUBTITLE};
-    for (int k = 0; k < 3 && m->primary < 0; k++) {
+    static const enum AVMediaType order[] = {
+        AVMEDIA_TYPE_VIDEO, AVMEDIA_TYPE_AUDIO, AVMEDIA_TYPE_SUBTITLE, AVMEDIA_TYPE_DATA, AVMEDIA_TYPE_UNKNOWN,
+    };
+    for (int k = 0; k < 5 && m->primary < 0; k++) {
         for (int i = 0; i < m->n_lanes && m->primary < 0; i++) {
             if (!m->lanes[i].cover && m->fmt->streams[i]->codecpar->codec_type == order[k]) {
                 m->primary = i;
@@ -15166,6 +15227,10 @@ static int32_t check_join(const AVStream *a, const AVStream *b) {
             (p->ch_layout.order != AV_CHANNEL_ORDER_UNSPEC && q->ch_layout.order != AV_CHANNEL_ORDER_UNSPEC &&
              av_channel_layout_compare(&p->ch_layout, &q->ch_layout) != 0)) {
             return PION_FFMPEG_E_JOIN_AUDIO;
+        }
+    } else if (is_data_type(p->codec_type)) {
+        if (p->codec_tag != q->codec_tag) {
+            return PION_FFMPEG_E_JOIN_CODEC;
         }
     }
     if (p->codec_id == AV_CODEC_ID_FLAC && p->extradata_size >= FLAC_INFO && q->extradata_size >= FLAC_INFO) {
@@ -16116,7 +16181,9 @@ static int go_by_index(reader_t *r, AVStream *st, int64_t at_us) {
     int64_t to = its.timestamp, pos = -1;
     for (unsigned k = 0; i == n - 1 && k < r->fmt->nb_streams; k++) {
         AVStream *other = r->fmt->streams[k];
-        for (int j = avformat_index_get_entries_count(other) - 2; other->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE && j >= 0; j--) {
+        for (int j = avformat_index_get_entries_count(other) - 2;
+             other->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE && !is_data_type(other->codecpar->codec_type) && j >= 0;
+             j--) {
             const AVIndexEntry *e = avformat_index_get_entry(other, j);
             if (e->pos <= its.pos && av_compare_ts(e->timestamp, other->time_base, its.timestamp, st->time_base) <= 0) {
                 lead = e->pos > pos ? other : lead;
@@ -16638,7 +16705,8 @@ static int read_stop(remux_t *m, reader_t *r, const clip_t *c, int64_t *stop) {
         if (is_hidden(m->pkt) && in->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && is_container(r, "mov")) {
             ours = 0; // nobody sees it
         }
-        if (ours && ts != AV_NOPTS_VALUE && in->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE && (index != primary || begun)) {
+        if (ours && ts != AV_NOPTS_VALUE && in->codecpar->codec_type != AVMEDIA_TYPE_SUBTITLE &&
+            !is_data_type(in->codecpar->codec_type) && (index != primary || begun)) {
             if (bounded && t >= c->end_us) {
                 beyond |= video && index == primary;
             } else {
@@ -16666,12 +16734,13 @@ static int read_stop(remux_t *m, reader_t *r, const clip_t *c, int64_t *stop) {
 // not tell, since subtitles that go on longer count in it: only its last packets do, or all of them where those
 // cannot be found. Reads the clip once at most: a stream may have been announced and never come.
 static int32_t find_stop(remux_t *m, clip_t *c, int beside) {
-    int subtitles = beside;
+    int rides_any = beside;
     for (int i = 0; i < m->n_lanes; i++) {
-        subtitles |= !m->lanes[i].cover && m->like->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE;
+        enum AVMediaType t = m->like->streams[i]->codecpar->codec_type;
+        rides_any |= !m->lanes[i].cover && (t == AVMEDIA_TYPE_SUBTITLE || is_data_type(t));
     }
-    if (!subtitles || c->over_us != PION_FFMPEG_UNKNOWN ||
-        m->like->streams[m->primary]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE) {
+    enum AVMediaType pt = m->like->streams[m->primary]->codecpar->codec_type;
+    if (!rides_any || c->over_us != PION_FFMPEG_UNKNOWN || pt == AVMEDIA_TYPE_SUBTITLE || is_data_type(pt)) {
         return 0;
     }
     int found = 0;
@@ -16995,6 +17064,7 @@ static int32_t track_open(remux_t *m, track_t *t, const char *url, int64_t mem_l
         return st;
     }
     AVFormatContext *in = t->in->fmt;
+    int asked = stream >= 0;
     if (stream < 0) {
         stream = av_find_best_stream(in, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
         stream = stream < 0 ? av_find_best_stream(in, AVMEDIA_TYPE_SUBTITLE, -1, -1, NULL, 0) : stream;
@@ -17004,7 +17074,7 @@ static int32_t track_open(remux_t *m, track_t *t, const char *url, int64_t mem_l
     }
     AVStream *from = in->streams[stream], *to = NULL;
     enum AVMediaType type = from->codecpar->codec_type;
-    if (type != AVMEDIA_TYPE_AUDIO && type != AVMEDIA_TYPE_SUBTITLE) {
+    if (type != AVMEDIA_TYPE_AUDIO && type != AVMEDIA_TYPE_SUBTITLE && !(asked && is_data_type(type))) {
         return PION_FFMPEG_E_NO_STREAM;
     }
     st = bsf_for(m, from, &t->lane.bsf);
@@ -17349,9 +17419,10 @@ static int headers_in_band(const AVOutputFormat *of, const AVStream *out, AVPack
     return rc;
 }
 
-// Subtitles beside pictures or sound: they last as long as those, and say nothing about the length.
+// Subtitles and data beside pictures or sound: they last as long as those, and say nothing about the length.
 static int rides(const remux_t *m, const lane_t *lane) {
-    return lane != &m->lanes[m->primary] && m->fmt->streams[lane->out]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE;
+    enum AVMediaType type = m->fmt->streams[lane->out]->codecpar->codec_type;
+    return lane != &m->lanes[m->primary] && (type == AVMEDIA_TYPE_SUBTITLE || is_data_type(type));
 }
 
 // FFmpeg gives a picture without a length that of the frame rate. A hidden one has none, and the film would last as much longer.
@@ -17882,7 +17953,7 @@ static int take(remux_t *m, clip_t *c, lane_t *lane, AVPacket *pkt) {
         return 0;
     }
     // Before anything is left out for lying before the clip: behind a clock that was set back, that is no reason.
-    int back = type == AVMEDIA_TYPE_SUBTITLE ? 0 : set_back(m, lane, pkt);
+    int back = type == AVMEDIA_TYPE_SUBTITLE || is_data_type(type) ? 0 : set_back(m, lane, pkt);
     if (back < 0) {
         return back;
     }
@@ -18017,7 +18088,7 @@ static int take(remux_t *m, clip_t *c, lane_t *lane, AVPacket *pkt) {
     // Behind a hidden start one more packet of sound: the first one a decoder gets is not whole.
     int hiding = c->hide || (m->clip == 0 && c->zero_us > c->start_us);
     int64_t start = !hiding ? c->start_us : type == AVMEDIA_TYPE_AUDIO ? c->zero_us - dur : c->zero_us;
-    if (!c->whole_start && !back && t < start && t + dur <= start) {
+    if (!c->whole_start && !back && t < start && (is_data_type(type) || t + dur <= start)) {
         return 0;
     }
     if (!c->whole_start && type == AVMEDIA_TYPE_SUBTITLE && t < start) {
@@ -18030,12 +18101,14 @@ static int take(remux_t *m, clip_t *c, lane_t *lane, AVPacket *pkt) {
         t = start;
         dur = near_us(pkt->duration, in->time_base);
     }
-    if (type == AVMEDIA_TYPE_SUBTITLE) { // never held back: they have to lie among the pictures they belong to
+    if (type == AVMEDIA_TYPE_SUBTITLE || is_data_type(type)) { // never held back: they have to lie among the pictures they belong to
         int64_t stop = m->clip + 1 < m->n_clips ? c->stop_us : c->end_us;
         if (stop != PION_FFMPEG_UNKNOWN && t >= stop) {
             return 0;
         }
-        int rc = stop != PION_FFMPEG_UNKNOWN && t + dur > stop ? cut_subtitle(m->in, in, pkt, stop) : 0;
+        int rc = type == AVMEDIA_TYPE_SUBTITLE && stop != PION_FFMPEG_UNKNOWN && t + dur > stop
+                     ? cut_subtitle(m->in, in, pkt, stop)
+                     : 0;
         return rc < 0 ? rc : give(m, m->in, lane, pkt);
     }
     if (bounded && t >= c->end_us) {
@@ -18250,7 +18323,8 @@ static int track_read(track_t *t) {
     int64_t end = t->at_us + near_us(t->pkt->duration, in->time_base);
     t->end_us = end;
     int words = in->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE;
-    if (t->at_us < 0 && end <= 0 && (words || t->offset_us < 0)) { // a decoder needs the sound before a file's start
+    int data_track = is_data_type(in->codecpar->codec_type);
+    if (t->at_us < 0 && (data_track || (end <= 0 && (words || t->offset_us < 0)))) { // a decoder needs the sound before a file's start
         av_packet_unref(t->pkt);
         return 0;
     }
@@ -18447,8 +18521,9 @@ static int remux_one(remux_t *m) {
 #endif
     int done = 1;
     for (int i = 0; i < m->n_lanes; i++) {
-        // Subtitles are rare: they do not keep a clip open.
-        done &= m->lanes[i].done || m->fmt->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE;
+        // Subtitles and data are rare: they do not keep a clip open.
+        enum AVMediaType t = m->fmt->streams[i]->codecpar->codec_type;
+        done &= m->lanes[i].done || t == AVMEDIA_TYPE_SUBTITLE || is_data_type(t);
     }
     done &= m->lanes[m->primary].done;
     if (rc >= 0 && (over || done)) {

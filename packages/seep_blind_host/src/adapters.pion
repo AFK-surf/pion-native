@@ -5,6 +5,7 @@
 
 import "base64"
 import "crypto"
+import "crypto_accel"
 import "fs_ops"
 import "seep"
 import "seep_mailbox"
@@ -356,6 +357,22 @@ pub fn sign_s3_put_unsigned_payload(
   amz_date : String,
   checksum_sha256_b64 : Option[String] = None,
 ) -> Result[Array[(String, String)], BlindHostError] {
+  sign_s3_put_with_payload_hash(
+    cfg,
+    base_spec,
+    amz_date,
+    "UNSIGNED-PAYLOAD",
+    checksum_sha256_b64=checksum_sha256_b64,
+  )
+}
+
+fn sign_s3_put_with_payload_hash(
+  cfg : seep_s3::S3Config,
+  base_spec : seep_s3::HttpRequestSpec,
+  amz_date : String,
+  payload_hash : String,
+  checksum_sha256_b64 : Option[String] = None,
+) -> Result[Array[(String, String)], BlindHostError] {
   if amz_date.length() != 16 {
     return Err(BlindHostError::InvalidConfig("amz_date must be YYYYMMDDTHHMMSSZ"))
   }
@@ -383,7 +400,6 @@ pub fn sign_s3_put_unsigned_payload(
     }
   }
   let date_stamp = amz_date.slice(0, 8)
-  let payload_hash = "UNSIGNED-PAYLOAD"
   let norm : Array[(String, String)] = []
   let out_headers : Array[(String, String)] = []
   let mut has_amz_date = false
@@ -1228,8 +1244,232 @@ fn S3BlindStore::get_stream_op(
   }
 }
 
-///| Stream an S3 PUT directly from `read_chunk` using SigV4 `UNSIGNED-PAYLOAD`,
-///| avoiding full-object copies in memory.
+fn s3_sha256_hex_from_b64(checksum_b64 : String) -> Option[String] {
+  match base64::decode(checksum_b64) {
+    Ok(raw) if raw.length() == 32 => Some(base64::hex_encode(raw))
+    _ => None
+  }
+}
+
+fn sanitize_s3_error_detail(raw : String) -> String {
+  let max_bytes = 256
+  let n = raw.length()
+  let sb = StringBuilder::with_capacity(if n < max_bytes { n } else { max_bytes })
+  let mut out_len = 0
+  let mut i = 0
+  let mut pending_space = false
+  while i < n {
+    let b = raw.code_unit_at(i) & 0xFF
+    if b == 9 || b == 10 || b == 13 || b == 32 {
+      if out_len > 0 {
+        pending_space = true
+      }
+      i = i + 1
+    } else if b < 32 || b == 127 {
+      i = i + 1
+    } else {
+      let seq_len = if b < 0x80 {
+        1
+      } else if b >= 0xC2 && b <= 0xDF {
+        2
+      } else if b >= 0xE0 && b <= 0xEF {
+        3
+      } else if b >= 0xF0 && b <= 0xF4 {
+        4
+      } else {
+        1
+      }
+      let avail = if i + seq_len <= n { seq_len } else { n - i }
+      let need = (if pending_space { 1 } else { 0 }) + avail
+      if out_len + need > max_bytes {
+        break
+      }
+      if pending_space {
+        sb.write_byte(b' ')
+        out_len = out_len + 1
+        pending_space = false
+      }
+      let mut j = 0
+      while j < avail {
+        sb.write_byte((raw.code_unit_at(i + j) & 0xFF).to_byte())
+        j = j + 1
+      }
+      out_len = out_len + avail
+      i = i + avail
+    }
+  }
+  sb.to_string()
+}
+
+fn s3_streaming_put_error_detail(
+  status : Int,
+  headers : Array[(String, String)],
+  err_body : Bytes,
+) -> Option[String] {
+  if err_body.length() == 0 {
+    return None
+  }
+  let view = seep_s3::HttpResponseView::{
+    status: status,
+    headers: s3_headers_from_hop(headers),
+    body: err_body,
+  }
+  let raw_detail = match seep_s3::parse_put_object_response(view) {
+    Ok(_) => return None
+    Err(seep_s3::S3Error::AuthFailed(_, detail)) => detail
+    Err(seep_s3::S3Error::NotFound(_, detail)) => detail
+    Err(seep_s3::S3Error::PreconditionFailed(detail)) => detail
+    Err(seep_s3::S3Error::Conflict(detail)) => detail
+    Err(seep_s3::S3Error::RateLimited(_, _, _, detail)) => detail
+    Err(seep_s3::S3Error::QuotaExceeded(detail)) => detail
+    Err(seep_s3::S3Error::InvalidResponse(msg)) => {
+      let prefix = "unexpected status " + status.to_string() + ": "
+      if msg.starts_with(prefix) {
+        msg.slice(prefix.length(), msg.length())
+      } else {
+        msg
+      }
+    }
+    Err(_) => return None
+  }
+  let fallback = "HTTP " + status.to_string()
+  if raw_detail == fallback {
+    return None
+  }
+  let cleaned = sanitize_s3_error_detail(raw_detail)
+  if cleaned.length() == 0 {
+    None
+  } else {
+    Some(cleaned)
+  }
+}
+
+fn s3_prepare_put_stream_request(
+  cfg : seep_s3::S3Config,
+  name : String,
+  content_length : Int64,
+  read_chunk : () -> Result[Option[Bytes], seep_runtime::RuntimeError],
+  if_none_match : Bool,
+  checksum_sha256_b64 : Option[String],
+  current_amz_date : () -> String,
+) -> Result[
+  (String, Array[(String, String)], () -> Result[Option[Bytes], seep_runtime::RuntimeError]),
+  BlindHostError,
+] {
+  if content_length < 0L {
+    return Err(BlindHostError::InvalidConfig("negative content_length"))
+  }
+  let effective_cs = match checksum_sha256_b64 {
+    Some(raw) => {
+      let trimmed = s3_trim_and_collapse_spaces(raw)
+      if trimmed.length() == 0 {
+        if cfg.send_checksum_sha256 {
+          return Err(BlindHostError::InvalidConfig("empty x-amz-checksum-sha256 for streaming PUT"))
+        }
+        None
+      } else {
+        Some(trimmed)
+      }
+    }
+    None =>
+    if cfg.send_checksum_sha256 {
+      if content_length == 0L {
+        Some(base64::encode(crypto::sha256(Bytes::new(0))))
+      } else {
+        return Err(
+          BlindHostError::InvalidConfig(
+            "streaming PUT requires checksum_sha256_b64 when send_checksum_sha256 is enabled",
+          ),
+        )
+      }
+    } else {
+      None
+    }
+  }
+  let initial_amz_date = current_amz_date()
+  let base_cfg = cfg.with_checksum_sha256(false)
+  let base_spec = match seep_s3::put_object_request(base_cfg, name, Bytes::new(0), if_none_match, initial_amz_date) {
+    Ok(s) => s
+    Err(e) => return Err(BlindHostError::S3(e))
+  }
+  if s3_endpoint_is_https(cfg.endpoint) {
+    let req_headers = sign_s3_put_unsigned_payload(
+      cfg,
+      base_spec,
+      initial_amz_date,
+      checksum_sha256_b64=effective_cs,
+    )?
+    return Ok((base_spec.url, req_headers, read_chunk))
+  }
+  // Plain HTTP endpoints sign the real payload SHA-256 to match strict SigV4 gateways
+  // (aligned with `s3_create_request_spec`). Reuse a caller-supplied 32-byte SHA-256
+  // checksum when present; otherwise hash chunks incrementally without flattening into
+  // one contiguous copy.
+  let (payload_hash, sign_date, stream_reader) = if content_length == 0L {
+    (crypto::sha256_hex(Bytes::new(0)), initial_amz_date, read_chunk)
+  } else {
+    match effective_cs {
+      Some(cs) if s3_sha256_hex_from_b64(cs) is Some(hex) => (hex, initial_amz_date, read_chunk)
+      _ => {
+        let hasher = crypto_accel::Sha256Accel::new()
+        let chunks : Array[Bytes] = []
+        let mut total = 0L
+        while true {
+          let chunk = match read_chunk() {
+            Ok(Some(b)) => b
+            Ok(None) => break
+            Err(e) => return Err(BlindHostError::Runtime(e))
+          }
+          let clen = chunk.length()
+          if clen == 0 {
+            continue
+          }
+          let n = clen.to_int64()
+          if total + n > content_length {
+            return Err(
+              BlindHostError::Runtime(
+                seep_runtime::RuntimeError::Http("streaming request body exceeded Content-Length"),
+              ),
+            )
+          }
+          hasher.update(chunk)
+          chunks.push(chunk.slice(0, clen))
+          total = total + n
+        }
+        if total != content_length {
+          return Err(
+            BlindHostError::Runtime(
+              seep_runtime::RuntimeError::Http("streaming request body shorter than Content-Length"),
+            ),
+          )
+        }
+        let mut idx = 0
+        let replay = fn() -> Result[Option[Bytes], seep_runtime::RuntimeError] {
+          if idx >= chunks.length() {
+            return Ok(None)
+          }
+          let c = chunks[idx]
+          chunks[idx] = Bytes::new(0)
+          idx = idx + 1
+          Ok(Some(c))
+        }
+        (hasher.finalize_hex(), current_amz_date(), replay)
+      }
+    }
+  }
+  let req_headers = sign_s3_put_with_payload_hash(
+    cfg,
+    base_spec,
+    sign_date,
+    payload_hash,
+    checksum_sha256_b64=effective_cs,
+  )?
+  Ok((base_spec.url, req_headers, stream_reader))
+}
+
+///| Stream an S3 PUT directly from `read_chunk`: uses SigV4 `UNSIGNED-PAYLOAD` on `https://`
+///| endpoints (zero extra hashing or buffering) and signs the real payload SHA-256 on plain
+///| `http://` endpoints.
 ///| When `cfg.send_checksum_sha256` is `true` and `content_length > 0`, callers must pass
 ///| the real payload's base64 SHA-256 digest in `checksum_sha256_b64`.
 pub fn S3BlindStore::put_stream(
@@ -1251,52 +1491,41 @@ fn S3BlindStore::put_stream_op(
   if_none_match : Bool,
   checksum_sha256_b64 : Option[String],
 ) -> Result[seep::BlindCreate, StoreFailure] {
-  if content_length < 0L {
-    return Err(local_failure(BlindHostError::InvalidConfig("negative content_length")))
-  }
-  let effective_cs = match checksum_sha256_b64 {
-    Some(cs) => Some(cs)
-    None =>
-    if self.cfg.send_checksum_sha256 && content_length == 0L {
-      Some(base64::encode(crypto::sha256(Bytes::new(0))))
-    } else {
-      None
-    }
-  }
-  let amz_date = self.current_amz_date()
-  let base_cfg = self.cfg.with_checksum_sha256(false)
-  let base_spec = match seep_s3::put_object_request(base_cfg, name, Bytes::new(0), if_none_match, amz_date) {
-    Ok(s) => s
-    Err(e) => return Err(local_failure(BlindHostError::S3(e)))
-  }
-  let req_headers = match sign_s3_put_unsigned_payload(
+  let (url_str, req_headers, stream_reader) = match s3_prepare_put_stream_request(
     self.cfg,
-    base_spec,
-    amz_date,
-    checksum_sha256_b64=effective_cs,
+    name,
+    content_length,
+    read_chunk,
+    if_none_match,
+    checksum_sha256_b64,
+    fn() -> String { self.current_amz_date() },
   ) {
-    Ok(headers) => headers
+    Ok(prepared) => prepared
     Err(e) => return Err(local_failure(e))
   }
   let all_headers = merge_extra_headers(req_headers, self.extra_headers)
-  let (res, attempts) = self.hop.send_stream_with_attempts(
+  let (res, attempts) = self.hop.send_stream_with_error_body(
     self.world,
     "PUT",
-    base_spec.url,
+    url_str,
     all_headers,
     content_length,
-    read_chunk,
+    stream_reader,
     fn(_chunk : Bytes) -> Result[Unit, seep_runtime::RuntimeError] { Ok(()) },
   )
   blind_traffic_record(self.traffic, attempts)
   match res {
-    Ok(r) =>
+    Ok((r, err_body)) =>
     if r.status == 412 || r.status == 409 {
       Ok(seep::BlindCreate::Exists)
     } else if r.status >= 200 && r.status < 300 {
       Ok(seep::BlindCreate::Created)
     } else {
-      Err(status_failure(r.status, "S3 streaming PUT failed"))
+      let msg = match s3_streaming_put_error_detail(r.status, r.headers, err_body) {
+        Some(detail) => "S3 streaming PUT failed: " + detail
+        None => "S3 streaming PUT failed"
+      }
+      Err(status_failure(r.status, msg))
     }
     Err(e) => Err(local_failure(BlindHostError::Runtime(e)))
   }

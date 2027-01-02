@@ -695,6 +695,23 @@ fn WorkerHops::close(self : WorkerHops) -> Unit {
   self.queue = Channel::new(16)
 }
 
+fn resolved_ips_equal(
+  a : Result[ImmArray[String], String],
+  b : Result[ImmArray[String], String],
+) -> Bool {
+  match (a, b) {
+    (Ok(ia), Ok(ib)) => {
+      if ia.length() != ib.length() { return false }
+      for i in 0..<ia.length() {
+        if ia[i] != ib[i] { return false }
+      }
+      true
+    }
+    (Err(ea), Err(eb)) => ea == eb
+    _ => false
+  }
+}
+
 fn WorkerHops::ensure(
   self : WorkerHops,
   w : World,
@@ -707,13 +724,24 @@ fn WorkerHops::ensure(
   while self.threads.length() < limit {
     match thread::start(fn() -> Unit {
       let hop = seep_runtime::HttpHop::new(policy)
+      let mut last_resolver : Option[(String, Result[ImmArray[String], String])] = None
       while queue.recv() is Some(req) {
         let batch = req.batch
         batch.peak.with_lock(fn(st : ConcurrencyTracker) -> Unit {
           st.cur = st.cur + 1
           if st.cur > st.peak { st.peak = st.cur }
         })
-        configure_worker_resolver(hop, batch.has_resolver, batch.resolved_host, batch.resolved_ips)
+        if batch.has_resolver {
+          let unchanged = match last_resolver {
+            Some((prev_host, prev_ips)) =>
+            prev_host == batch.resolved_host && resolved_ips_equal(prev_ips, batch.resolved_ips)
+            None => false
+          }
+          if !unchanged {
+            configure_worker_resolver(hop, true, batch.resolved_host, batch.resolved_ips)
+            last_resolver = Some((batch.resolved_host, batch.resolved_ips))
+          }
+        }
         let extra = imm_extra_headers_to_array(batch.extra_headers)
         let outcome = pool_exec_item(w, backend, hop, extra, traffic, req.item)
         batch.peak.with_lock(fn(st : ConcurrencyTracker) -> Unit { st.cur = st.cur - 1 })
@@ -765,7 +793,7 @@ fn imm_extra_headers_to_array(extra : ImmArray[(String, String)]) -> Array[(Stri
 
 enum PoolBackend {
   S3(seep_s3::S3Config, Mutex[Int64Cell], Mutex[BoolCell])
-  WebDav(seep_webdav::WebDavConfig, Mutex[BoolCell])
+  WebDav(seep_webdav::WebDavConfig, Mutex[BoolCell], WebDavDirCache)
 }
 
 fn pool_exec_item(
@@ -793,21 +821,31 @@ fn pool_exec_item(
     )
     (PoolBackend::S3(cfg, skew_mu, _), NetWorkItem::Delete(idx, name)) =>
     NetWorkOutcome::Deleted(idx, name, s3_delete_with_hop(w, cfg, hop, worker_extra, skew_mu, traffic, name))
-    (PoolBackend::WebDav(cfg, _), NetWorkItem::Get(idx, name)) =>
+    (PoolBackend::WebDav(cfg, _, _), NetWorkItem::Get(idx, name)) =>
     match webdav_get_with_hop(w, cfg, hop, worker_extra, traffic, name) {
       Ok(Some(b)) => NetWorkOutcome::Got(idx, name, Ok(Some(b.to_imm())))
       Ok(None) => NetWorkOutcome::Got(idx, name, Ok(None))
       Err(f) => NetWorkOutcome::Got(idx, name, Err(f))
     }
-    (PoolBackend::WebDav(cfg, _), NetWorkItem::Exists(idx, name)) =>
+    (PoolBackend::WebDav(cfg, _, _), NetWorkItem::Exists(idx, name)) =>
     NetWorkOutcome::Existed(idx, name, webdav_exists_with_hop(w, cfg, hop, worker_extra, traffic, name))
-    (PoolBackend::WebDav(cfg, prefer_mu), NetWorkItem::Create(idx, name, data_imm)) =>
+    (PoolBackend::WebDav(cfg, prefer_mu, known_dirs), NetWorkItem::Create(idx, name, data_imm)) =>
     NetWorkOutcome::Created(
       idx,
       name,
-      webdav_create_prepared_with_hop(w, cfg, hop, worker_extra, prefer_mu, traffic, name, data_imm.to_bytes()),
+      webdav_create_prepared_with_hop(
+        w,
+        cfg,
+        hop,
+        worker_extra,
+        prefer_mu,
+        known_dirs,
+        traffic,
+        name,
+        data_imm.to_bytes(),
+      ),
     )
-    (PoolBackend::WebDav(cfg, _), NetWorkItem::Delete(idx, name)) =>
+    (PoolBackend::WebDav(cfg, _, _), NetWorkItem::Delete(idx, name)) =>
     NetWorkOutcome::Deleted(idx, name, webdav_delete_with_hop(w, cfg, hop, worker_extra, traffic, name))
   }
 }
@@ -1445,6 +1483,43 @@ fn s3_get_with_hop(
   }
 }
 
+fn s3_endpoint_is_https(endpoint : String) -> Bool {
+  match url::Url::parse(endpoint) {
+    Ok(u) => ascii_lower_str(u.scheme()) == "https"
+    Err(_) => false
+  }
+}
+
+fn s3_create_request_spec(
+  cfg : seep_s3::S3Config,
+  name : String,
+  data : Bytes,
+  amz_date : String,
+) -> Result[seep_s3::HttpRequestSpec, seep_s3::S3Error] {
+  if !cfg.send_checksum_sha256 && s3_endpoint_is_https(cfg.endpoint) {
+    let base_spec = seep_s3::put_object_request(cfg, name, Bytes::new(0), true, amz_date)?
+    let unsigned_headers = match sign_s3_put_unsigned_payload(
+      cfg,
+      base_spec,
+      amz_date,
+      checksum_sha256_b64=None,
+    ) {
+      Ok(hs) => hs
+      Err(e) => return Err(seep_s3::S3Error::InvalidConfig(e.to_string()))
+    }
+    Ok(seep_s3::HttpRequestSpec::{
+      method: base_spec.method,
+      url: base_spec.url,
+      path: base_spec.path,
+      headers: s3_headers_from_hop(unsigned_headers),
+      body: data,
+      allow_redirects: base_spec.allow_redirects,
+    })
+  } else {
+    seep_s3::put_object_request(cfg, name, data, true, amz_date)
+  }
+}
+
 fn s3_create_with_hop(
   w : World,
   cfg : seep_s3::S3Config,
@@ -1473,7 +1548,7 @@ fn s3_create_with_hop(
     extra_headers,
     skew_mu,
     traffic,
-    fn(d : String) { seep_s3::put_object_request(cfg, name, data, true, d) },
+    fn(d : String) { s3_create_request_spec(cfg, name, data, d) },
   )?
   if view.status == 412 || view.status == 409 {
     if !is_content_addressed_blind_path(name) {
@@ -1770,6 +1845,89 @@ fn forget_dir_tree(known : Map[String, Bool], path : String) -> Unit {
   }
 }
 
+fn forget_dir_ancestors_and_tree(known : Map[String, Bool], path : String) -> Bool {
+  let base = if path.ends_with("/") { path.slice(0, path.length() - 1) } else { path }
+  if base.length() == 0 { return false }
+  let prefix = base + "/"
+  let remove : Array[String] = []
+  for k in known.keys() {
+    if k == base || k.starts_with(prefix) {
+      remove.push(k)
+    }
+  }
+  let mut cur = parent_dir_of(base)
+  while cur.length() > 0 {
+    if known.get(cur).is_some() {
+      remove.push(cur)
+    }
+    cur = parent_dir_of(cur)
+  }
+  for k in remove {
+    known.remove(k)
+  }
+  remove.length() > 0
+}
+
+///| Thread-safe directory existence cache shared across `WebDavBlindStore` operations,
+///| reconnects, and sibling store instances to avoid redundant `MKCOL` round trips.
+///| Stale entries automatically self-heal when the server responds with `404` or `409`.
+pub struct WebDavDirCache {
+  priv dirs : Mutex[Map[String, Bool]]
+}
+
+///| Create an empty `WebDavDirCache`.
+pub fn WebDavDirCache::new() -> WebDavDirCache {
+  WebDavDirCache::{ dirs: Mutex::new(Map::new()) }
+}
+
+///| Remove all cached directory entries.
+pub fn WebDavDirCache::clear(self : WebDavDirCache) -> Unit {
+  self.dirs.with_lock(fn(m : Map[String, Bool]) -> Unit {
+    let keys : Array[String] = []
+    for k in m.keys() {
+      keys.push(k)
+    }
+    for k in keys {
+      m.remove(k)
+    }
+  })
+}
+
+///| Number of known directories currently cached.
+pub fn WebDavDirCache::len(self : WebDavDirCache) -> Int {
+  self.dirs.with_lock(fn(m : Map[String, Bool]) -> Int { m.length() })
+}
+
+///| Check whether `dir` is currently cached as known.
+pub fn WebDavDirCache::contains(self : WebDavDirCache, dir : String) -> Bool {
+  self.dirs.with_lock(fn(m : Map[String, Bool]) -> Bool { m.get(dir) is Some(true) })
+}
+
+fn WebDavDirCache::mark_known(self : WebDavDirCache, dir : String) -> Unit {
+  if dir.length() == 0 { return }
+  self.dirs.with_lock(fn(m : Map[String, Bool]) -> Unit { mark_dir_known(m, dir) })
+}
+
+fn WebDavDirCache::forget_tree(self : WebDavDirCache, path : String) -> Unit {
+  self.dirs.with_lock(fn(m : Map[String, Bool]) -> Unit { forget_dir_tree(m, path) })
+}
+
+fn WebDavDirCache::forget_ancestors_and_tree(self : WebDavDirCache, path : String) -> Bool {
+  self.dirs.with_lock(fn(m : Map[String, Bool]) -> Bool { forget_dir_ancestors_and_tree(m, path) })
+}
+
+fn WebDavDirCache::snapshot(self : WebDavDirCache) -> Map[String, Bool] {
+  self.dirs.with_lock(fn(m : Map[String, Bool]) -> Map[String, Bool] {
+    let copy : Map[String, Bool] = Map::new()
+    for k in m.keys() {
+      if m.get(k) is Some(true) {
+        copy.set(k, true)
+      }
+    }
+    copy
+  })
+}
+
 ///| WebDAV passive-storage adapter backed by `seep_runtime::HttpHop` and `seep_webdav`.
 pub struct WebDavBlindStore {
   pub world : World
@@ -1779,7 +1937,7 @@ pub struct WebDavBlindStore {
   priv worker_hops : WorkerHops
   priv resolver : Option[(String) -> Result[Array[String], String]]
   priv extra_headers : Array[(String, String)]
-  priv known_dirs : Map[String, Bool]
+  priv known_dirs : WebDavDirCache
   priv mut list_cursor : Option[WebDavListCursor]
   priv prefer_precheck_mu : Mutex[BoolCell]
   priv traffic : Mutex[BlindTrafficCounters]
@@ -1787,12 +1945,15 @@ pub struct WebDavBlindStore {
 }
 
 ///| Construct a validated `WebDavBlindStore`.
+///| Optionally pass an existing `known_dirs` cache to share known parent collections
+///| across store instances or reconnects without repeating `MKCOL` calls.
 pub fn WebDavBlindStore::new(
   w : World,
   cfg : seep_webdav::WebDavConfig,
   policy : seep_runtime::HttpHopPolicy,
   resolver : Option[(String) -> Result[Array[String], String]] = None,
   extra_headers : Array[(String, String)] = [],
+  known_dirs : Option[WebDavDirCache] = None,
 ) -> Result[WebDavBlindStore, BlindHostError] {
   match seep_webdav::validate_config(cfg) {
     Ok(_) => ()
@@ -1802,6 +1963,10 @@ pub fn WebDavBlindStore::new(
   if resolver is Some(r) {
     hop = hop.with_resolver(r)
   }
+  let dir_cache = match known_dirs {
+    Some(cache) => cache
+    None => WebDavDirCache::new()
+  }
   Ok(WebDavBlindStore::{
     world: w,
     cfg: cfg,
@@ -1810,12 +1975,17 @@ pub fn WebDavBlindStore::new(
     worker_hops: WorkerHops::new(),
     resolver: resolver,
     extra_headers: extra_headers,
-    known_dirs: Map::new(),
+    known_dirs: dir_cache,
     list_cursor: None,
     prefer_precheck_mu: Mutex::new(BoolCell::{ value: false }),
     traffic: Mutex::new(blind_traffic_new()),
     last_err: last_failure_new(),
   })
+}
+
+///| Return this store's shareable `WebDavDirCache` (persists across `close()` and reconnects).
+pub fn WebDavBlindStore::dir_cache(self : WebDavBlindStore) -> WebDavDirCache {
+  self.known_dirs
 }
 
 pub fn WebDavBlindStore::prefer_precheck(self : WebDavBlindStore) -> Bool {
@@ -1927,31 +2097,131 @@ fn webdav_delete_with_hop(
   }
 }
 
+fn webdav_ensure_parent_dirs_with_hop(
+  w : World,
+  cfg : seep_webdav::WebDavConfig,
+  hop : seep_runtime::HttpHop,
+  extra_headers : Array[(String, String)],
+  known_dirs : WebDavDirCache,
+  traffic : Mutex[BlindTrafficCounters],
+  rel_path : String,
+) -> Result[Unit, StoreFailure] {
+  let parent = parent_dir_of(rel_path)
+  if parent.length() == 0 || known_dirs.contains(parent) {
+    return Ok(())
+  }
+  let limits = seep_webdav::PropfindLimits::default()
+  let mut attempt = 0
+  while attempt < 2 {
+    let reqs = match seep_webdav::plan_mkcol_requests(cfg, rel_path, known_dirs.snapshot()) {
+      Ok(rs) => rs
+      Err(e) => return Err(local_failure(BlindHostError::WebDav(e)))
+    }
+    let mut needs_retry = false
+    for pair in reqs {
+      let (dir_path, spec) = pair
+      let view = webdav_send_spec_with_hop(w, hop, extra_headers, traffic, spec)?
+      match seep_webdav::parse_mkcol_response(view) {
+        Ok(seep_webdav::MkcolOutcome::Ready) => known_dirs.mark_known(dir_path)
+        Ok(seep_webdav::MkcolOutcome::VerifyExisting) => {
+          let pf_req = match seep_webdav::propfind_request(cfg, dir_path, seep_webdav::DavDepth::Zero) {
+            Ok(r) => r
+            Err(e) => return Err(local_failure(BlindHostError::WebDav(e)))
+          }
+          let pf_view = webdav_send_spec_with_hop(w, hop, extra_headers, traffic, pf_req)?
+          match seep_webdav::verify_collection_depth0(cfg, dir_path, pf_view, limits) {
+            Ok(_) => known_dirs.mark_known(dir_path)
+            Err(e) => return Err(webdav_failure(e, pf_view.status))
+          }
+        }
+        Ok(seep_webdav::MkcolOutcome::NeedsParent) => {
+          let dir_parent = parent_dir_of(dir_path)
+          let had_cached_ancestor = dir_parent.length() > 0 && known_dirs.forget_ancestors_and_tree(dir_parent)
+          known_dirs.forget_tree(dir_path)
+          if attempt == 0 && had_cached_ancestor {
+            needs_retry = true
+            break
+          }
+          return Err(StoreFailure::{ ..storage_failure(), status: Some(view.status) })
+        }
+        Err(e) => {
+          if attempt == 0 && (view.status == 404 || view.status == 409) {
+            let dir_parent = parent_dir_of(dir_path)
+            let had_cached_ancestor = dir_parent.length() > 0 && known_dirs.forget_ancestors_and_tree(dir_parent)
+            known_dirs.forget_tree(dir_path)
+            if had_cached_ancestor {
+              needs_retry = true
+              break
+            }
+          }
+          return Err(webdav_failure(e, view.status))
+        }
+      }
+    }
+    if !needs_retry {
+      known_dirs.mark_known(parent)
+      return Ok(())
+    }
+    attempt = attempt + 1
+  }
+  Err(storage_failure())
+}
+
+fn webdav_send_move_with_lock_retry(
+  w : World,
+  hop : seep_runtime::HttpHop,
+  extra_headers : Array[(String, String)],
+  traffic : Mutex[BlindTrafficCounters],
+  move_req : seep_webdav::HttpRequestSpec,
+) -> Result[seep_webdav::HttpResponseView, StoreFailure] {
+  let mut response = webdav_send_spec_with_hop(w, hop, extra_headers, traffic, move_req)
+  for delay in [10, 25, 50] {
+    if response is Ok(view) && view.status == 423 {
+      sleep_ms(w, delay)
+      response = webdav_send_spec_with_hop(w, hop, extra_headers, traffic, move_req)
+    } else {
+      break
+    }
+  }
+  response
+}
+
 fn webdav_finish_atomic_publish_with_hop(
   w : World,
   cfg : seep_webdav::WebDavConfig,
   hop : seep_runtime::HttpHop,
   extra_headers : Array[(String, String)],
   prefer_precheck_mu : Mutex[BoolCell],
+  known_dirs : WebDavDirCache,
   traffic : Mutex[BlindTrafficCounters],
   plan : seep_webdav::AtomicPublishPlan,
   name : String,
   expected_len : Int64,
 ) -> Result[seep::BlindCreate, StoreFailure] {
-  let mut response = webdav_send_spec_with_hop(w, hop, extra_headers, traffic, plan.move_request)
-  for delay in [10, 25, 50] {
-    if response is Ok(view) && view.status == 423 {
-      sleep_ms(w, delay)
-      response = webdav_send_spec_with_hop(w, hop, extra_headers, traffic, plan.move_request)
-    } else {
-      break
-    }
-  }
-  let view = match response {
-    Ok(view) => view
+  let mut view = match webdav_send_move_with_lock_retry(w, hop, extra_headers, traffic, plan.move_request) {
+    Ok(v) => v
     Err(error) => {
       let _ = webdav_delete_with_hop(w, cfg, hop, extra_headers, traffic, plan.temp_rel_path)
       return Err(error)
+    }
+  }
+  if view.status == 404 || view.status == 409 {
+    let dest_parent = parent_dir_of(name)
+    if dest_parent.length() > 0 && known_dirs.forget_ancestors_and_tree(dest_parent) {
+      match webdav_ensure_parent_dirs_with_hop(w, cfg, hop, extra_headers, known_dirs, traffic, name) {
+        Ok(_) =>
+        match webdav_send_move_with_lock_retry(w, hop, extra_headers, traffic, plan.move_request) {
+          Ok(retried) => view = retried
+          Err(error) => {
+            let _ = webdav_delete_with_hop(w, cfg, hop, extra_headers, traffic, plan.temp_rel_path)
+            return Err(error)
+          }
+        }
+        Err(error) => {
+          let _ = webdav_delete_with_hop(w, cfg, hop, extra_headers, traffic, plan.temp_rel_path)
+          return Err(error)
+        }
+      }
     }
   }
   match seep_webdav::parse_move_response(view) {
@@ -2028,6 +2298,7 @@ fn webdav_create_prepared_with_hop(
   hop : seep_runtime::HttpHop,
   extra_headers : Array[(String, String)],
   prefer_precheck_mu : Mutex[BoolCell],
+  known_dirs : WebDavDirCache,
   traffic : Mutex[BlindTrafficCounters],
   name : String,
   data : Bytes,
@@ -2044,6 +2315,7 @@ fn webdav_create_prepared_with_hop(
       Err(_) => ()
     }
   }
+  webdav_ensure_parent_dirs_with_hop(w, cfg, hop, extra_headers, known_dirs, traffic, name)?
   let rnd = match fs_ops::random_bytes(8) {
     Ok(b) => base64::hex_encode(b)
     Err(_) => return Err(storage_failure())
@@ -2052,12 +2324,31 @@ fn webdav_create_prepared_with_hop(
     Ok(p) => p
     Err(e) => return Err(local_failure(BlindHostError::WebDav(e)))
   }
-  let put_view = webdav_send_spec_with_hop(w, hop, extra_headers, traffic, plan.put_request)?
+  webdav_ensure_parent_dirs_with_hop(w, cfg, hop, extra_headers, known_dirs, traffic, plan.temp_rel_path)?
+  let mut put_view = webdav_send_spec_with_hop(w, hop, extra_headers, traffic, plan.put_request)?
+  if put_view.status == 404 || put_view.status == 409 {
+    let temp_parent = parent_dir_of(plan.temp_rel_path)
+    if temp_parent.length() > 0 && known_dirs.forget_ancestors_and_tree(temp_parent) {
+      webdav_ensure_parent_dirs_with_hop(w, cfg, hop, extra_headers, known_dirs, traffic, plan.temp_rel_path)?
+      put_view = webdav_send_spec_with_hop(w, hop, extra_headers, traffic, plan.put_request)?
+    }
+  }
   match seep_webdav::parse_put_response(put_view) {
     Ok(_) => ()
     Err(e) => return Err(webdav_failure(e, put_view.status))
   }
-  webdav_finish_atomic_publish_with_hop(w, cfg, hop, extra_headers, prefer_precheck_mu, traffic, plan, name, expected_len)
+  webdav_finish_atomic_publish_with_hop(
+    w,
+    cfg,
+    hop,
+    extra_headers,
+    prefer_precheck_mu,
+    known_dirs,
+    traffic,
+    plan,
+    name,
+    expected_len,
+  )
 }
 
 fn WebDavBlindStore::send_spec(
@@ -2068,40 +2359,15 @@ fn WebDavBlindStore::send_spec(
 }
 
 fn WebDavBlindStore::ensure_parent_dirs(self : WebDavBlindStore, rel_path : String) -> Result[Unit, StoreFailure] {
-  let parent = parent_dir_of(rel_path)
-  if parent.length() == 0 || self.known_dirs.get(parent).is_some() {
-    return Ok(())
-  }
-  let reqs = match seep_webdav::plan_mkcol_requests(self.cfg, rel_path, self.known_dirs) {
-    Ok(rs) => rs
-    Err(e) => return Err(local_failure(BlindHostError::WebDav(e)))
-  }
-  let limits = seep_webdav::PropfindLimits::default()
-  for pair in reqs {
-    let (dir_path, spec) = pair
-    let view = self.send_spec(spec)?
-    match seep_webdav::parse_mkcol_response(view) {
-      Ok(seep_webdav::MkcolOutcome::Ready) => mark_dir_known(self.known_dirs, dir_path)
-      Ok(seep_webdav::MkcolOutcome::VerifyExisting) => {
-        let pf_req = match seep_webdav::propfind_request(self.cfg, dir_path, seep_webdav::DavDepth::Zero) {
-          Ok(r) => r
-          Err(e) => return Err(local_failure(BlindHostError::WebDav(e)))
-        }
-        let pf_view = self.send_spec(pf_req)?
-        match seep_webdav::verify_collection_depth0(self.cfg, dir_path, pf_view, limits) {
-          Ok(_) => mark_dir_known(self.known_dirs, dir_path)
-          Err(e) => return Err(webdav_failure(e, pf_view.status))
-        }
-      }
-      Ok(seep_webdav::MkcolOutcome::NeedsParent) => {
-        forget_dir_tree(self.known_dirs, dir_path)
-        return Err(StoreFailure::{ ..storage_failure(), status: Some(view.status) })
-      }
-      Err(e) => return Err(webdav_failure(e, view.status))
-    }
-  }
-  mark_dir_known(self.known_dirs, parent)
-  Ok(())
+  webdav_ensure_parent_dirs_with_hop(
+    self.world,
+    self.cfg,
+    self.hop,
+    self.extra_headers,
+    self.known_dirs,
+    self.traffic,
+    rel_path,
+  )
 }
 
 fn WebDavBlindStore::list_all_under(self : WebDavBlindStore, prefix : String) -> Result[Array[String], StoreFailure] {
@@ -2145,7 +2411,7 @@ fn WebDavBlindStore::list_all_under(self : WebDavBlindStore, prefix : String) ->
     sort_webdav_scan_items(items)
     for item in items {
       if item.is_dir {
-        mark_dir_known(self.known_dirs, item.path)
+        self.known_dirs.mark_known(item.path)
         let dir_prefix = item.path + "/"
         if dir_prefix.starts_with(prefix) || prefix.starts_with(dir_prefix) {
           stack.push(item.path)
@@ -2292,6 +2558,12 @@ fn WebDavBlindStore::put_stream_op(
   match put_res {
     Ok(r) =>
     if r.status < 200 || r.status >= 300 {
+      if r.status == 404 || r.status == 409 {
+        let temp_parent = parent_dir_of(plan.temp_rel_path)
+        if temp_parent.length() > 0 {
+          let _ = self.known_dirs.forget_ancestors_and_tree(temp_parent)
+        }
+      }
       return Err(status_failure(r.status, "WebDAV streaming PUT temp failed"))
     }
     Err(e) => return Err(local_failure(BlindHostError::Runtime(e)))
@@ -2311,6 +2583,7 @@ fn WebDavBlindStore::finish_atomic_publish(
     self.hop,
     self.extra_headers,
     self.prefer_precheck_mu,
+    self.known_dirs,
     self.traffic,
     plan,
     name,
@@ -2391,47 +2664,23 @@ fn WebDavBlindStore::create_op(
   data : Bytes,
 ) -> Result[seep::BlindCreate, StoreFailure] {
   self.invalidate_list_cache()
-  let expected_len = data.length().to_int64()
-  if seep::should_precheck_blind_create(name, data.length(), false, self.prefer_precheck()) {
-    match webdav_verify_existing_len_with_hop(
-      self.world,
-      self.cfg,
-      self.hop,
-      self.extra_headers,
-      self.traffic,
-      name,
-      expected_len,
-    ) {
-      Ok(Some(existing)) => return Ok(existing)
-      Ok(None) =>
-      if name.starts_with("v4/p/") {
-        self.set_prefer_precheck(false)
-      }
-      Err(_) => ()
-    }
-  }
-  self.ensure_parent_dirs(name)?
-  let rnd = match fs_ops::random_bytes(8) {
-    Ok(b) => base64::hex_encode(b)
-    Err(_) => return Err(storage_failure())
-  }
-  let plan = match seep_webdav::plan_atomic_publish(self.cfg, ".tmp", "blind", rnd, name, data, false) {
-    Ok(p) => p
-    Err(e) => return Err(local_failure(BlindHostError::WebDav(e)))
-  }
-  self.ensure_parent_dirs(plan.temp_rel_path)?
-  let put_view = self.send_spec(plan.put_request)?
-  match seep_webdav::parse_put_response(put_view) {
-    Ok(_) => ()
-    Err(e) => return Err(webdav_failure(e, put_view.status))
-  }
-  self.finish_atomic_publish(plan, name, expected_len)
+  webdav_create_prepared_with_hop(
+    self.world,
+    self.cfg,
+    self.hop,
+    self.extra_headers,
+    self.prefer_precheck_mu,
+    self.known_dirs,
+    self.traffic,
+    name,
+    data,
+  )
 }
 
 fn WebDavBlindStore::delete_op(self : WebDavBlindStore, name : String) -> Result[Unit, StoreFailure] {
   self.invalidate_list_cache()
   webdav_delete_with_hop(self.world, self.cfg, self.hop, self.extra_headers, self.traffic, name)?
-  forget_dir_tree(self.known_dirs, name)
+  self.known_dirs.forget_tree(name)
   Ok(())
 }
 
@@ -2494,7 +2743,7 @@ impl ConcurrentBlindStore for WebDavBlindStore {
       self.extra_headers,
       self.traffic,
       self.last_err,
-      PoolBackend::WebDav(self.cfg, self.prefer_precheck_mu),
+      PoolBackend::WebDav(self.cfg, self.prefer_precheck_mu, self.known_dirs),
       fn(prefix, cursor, lim) { self.list_op(prefix, cursor, lim) },
       fn(effects : Array[seep::BlindEffect]) -> Result[Unit, seep::SeepError] {
         // Pre-ensure parent directories on the coordinator so workers never race on MKCOL.
@@ -2522,7 +2771,7 @@ impl ConcurrentBlindStore for WebDavBlindStore {
             seep::BlindEffect::Create(_, _) => has_write = true
             seep::BlindEffect::Delete(dname) => {
               has_write = true
-              forget_dir_tree(self.known_dirs, dname)
+              self.known_dirs.forget_tree(dname)
             }
             _ => ()
           }
